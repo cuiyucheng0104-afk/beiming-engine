@@ -15,7 +15,7 @@
     "conformance": { "enum": ["full", "limited"] },
     "outputs": {
       "type": "object",
-      "description": "六个键必填。别的键只收 PS 3.1 的固定通道名和 lightgroup:*；名字在不在 PS 的登记表里由条文管，这里只管写法。",
+      "description": "六个键必填。别的键只收 PS 3.1 登记表里的通道名（具体的 lightgroup:<名> 不得作键，用 lightgroup:*）；名字在不在 PS 的登记表里由条文管，这里只管写法。",
       "required": ["color", "meta", "depth", "objectId", "normal", "motion"],
       "additionalProperties": false,
       "patternProperties": {
