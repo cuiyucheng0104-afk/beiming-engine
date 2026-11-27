@@ -20,7 +20,7 @@ import { ApiError, estimateTokens, fail, fitEnvelope, httpStatusOf, isRegistered
 import { candidate, fixesIntoOps, hasStoredPath, scaffold, unknownKeyFixes, wholeFilmPatch } from './films.mjs';
 import { guideData } from './guide.mjs';
 import { layerL1 } from './pipeline.mjs';
-import { ensureLut, loadCardLibrary, monotonicMs } from './runtime.mjs';
+import { ensureLut, ensureViewChain, loadCardLibrary, monotonicMs } from './runtime.mjs';
 import { createStore } from './store.mjs';
 import { createWork, planOf } from './work.mjs';
 
@@ -99,7 +99,7 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
   const work = createWork({ store, library: loadCardLibrary, scheduler, reviewer: reviewer === undefined ? reviewerFromEnv({ ledgerPath: join(dataDir, 'external-ledger.jsonl') }) : reviewer });
 
   async function commit(id, film, rev, files = {}) {
-    return store.commit(id, film, rev, { files, library: loadCardLibrary(), lut: await ensureLut(dataDir) });
+    return store.commit(id, film, rev, { files, library: loadCardLibrary(), lut: await ensureLut(dataDir), chain: await ensureViewChain(dataDir) });
   }
 
   async function createFilm(body, who, bearer) {

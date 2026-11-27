@@ -539,6 +539,29 @@ describe('真实 ffmpeg：母带与交付六件套', NEED_FFMPEG, () => {
     assert.throws(() => deliver({ ...base, film: f2, events: eventsTable(f2), lock: lockFor(fx.warm) }), /不认识/);
     assert.throws(() => deliver({ ...base, lock: lockFor(fx.warm), view: {} }), /view\.lutPath/);
   });
+
+  test('锁带 viewChain：照算子链的次序出片、逐个核 sha256，run.json 记链不记目录；没有 viewChain 的锁照旧', () => {
+    const film = smallFilm();
+    const dir = join(root, "view chain, it's [c]");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, '00-ops.json'), `${JSON.stringify([{ op: 'matrix', m: [0.25, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 1], offset: [0, 0, 0, 0], forward: true }])}\n`);
+    writeFileSync(join(dir, '01-warm.cube'), readFileSync(fx.warm));
+    const chain = ['00-ops.json', '01-warm.cube'].map((file) => ({ file, sha256: sha(readFileSync(join(dir, file))) }));
+    const lock = lockFor(fx.warm);
+    lock.viewChain = { 'agx-mhc': chain };
+    lock.view['agx-mhc'] = `sha256:${sha(JSON.stringify(chain))}`;
+    const base = { film, events: eventsTable(film), lock, frames: framesFor(), view: { shaper: SHAPER, chainDir: dir } };
+    const r = deliver({ ...base, outDir: join(root, 'deliver-chain') });
+    const run = JSON.parse(readFileSync(join(r.dir, 'run.json'), 'utf8'));
+    assert.deepEqual(run.view.chain, chain);
+    assert.equal(run.view.lut, null);
+    const text = JSON.stringify(run);
+    assert.ok(text.includes('<view-chain>') && !text.includes(dir) && !text.includes(escapeFilterValue(dir)), '算子目录换成占位符');
+    assert.throws(() => deliver({ ...base, view: { shaper: SHAPER }, outDir: join(root, 'deliver-chain-x') }), /view\.chainDir/);
+    writeFileSync(join(dir, '00-ops.json'), '[]\n');
+    assert.throws(() => deliver({ ...base, outDir: join(root, 'deliver-chain-x') }), code('contract.delivery-mismatch'));
+    assert.equal(Object.hasOwn(JSON.parse(readFileSync(join(first.dir, 'run.json'), 'utf8')).view, 'chain'), false, '旧锁的 run.json 不多出 chain');
+  });
 });
 
 function audioDelivery(fps, frames, event, mode = 'script') {

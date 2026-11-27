@@ -167,7 +167,7 @@ export async function agxChain({ blenderBin, workDir, limitMs }) {
     op.lut = cache.get(hit).lut;
     if (!files.some((x) => x.file === hit)) files.push({ file: hit, sha256: cache.get(hit).sha256 });
   }
-  return { blender: desc.blender, ocio: desc.ocio, display: desc.display, view: desc.view, look: desc.look, ops: desc.ops, files };
+  return { blender: desc.blender, ocio: desc.ocio, display: desc.display, view: desc.view, look: desc.look, luts: desc.luts, ops: desc.ops, files };
 }
 
 /** 照 OCIO 的 ExponentWithLinear（moncurve）：编码值 e > o / (g − 1) 时 l = ((e + o) / (1 + o))^g，以下是过原点的切线 */

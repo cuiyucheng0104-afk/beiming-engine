@@ -631,6 +631,33 @@
       "gitPaths": [
         "beiming/bench/seeds/ccore-concepts/**"
       ]
+    },
+    {
+      "id": "R19",
+      "title": "Blender 自带的 AgX 色彩配置：config.ocio 与 AgX 的两张三维表（交付链的 agx-mhc 算子链取本机 Blender 安装里的那一份，不入仓、不分发）",
+      "kind": "upstream-runtime",
+      "holder": "待补",
+      "holderBasis": "Blender 5.2.0 安装里 datafiles/colormanagement/config.ocio 的文件头：注明 AgX 的原作与后续开发者和版本出处，许可写「See ocio-license.txt for details」，但 Blender 5.2.0 的安装里没有 ocio-license.txt；两张 .cube 的文件头只写用途，不写许可；Blender 的第三方许可说明 text/license/license.md 只列 OpenColorIO 库本身，没有这份配置",
+      "licensor": "待补",
+      "scope": "待补",
+      "term": "待补",
+      "writtenEvidence": "待补（要找到 config.ocio 文件头所指的 ocio-license.txt 或配置的上游许可原文）",
+      "status": "unverified",
+      "statusNote": "交付链场景参考分支的显示变换（显示 sRGB、视图 AgX、外观 AgX - Medium High Contrast）：beiming/comp/lut/view-chain.mjs 从本机 Blender 的这份配置派生算子链（luminance_compensation_bt2020.cube、AgX_Base_sRGB.cube 原样复制，三段算子参数从 OCIO 处理器取出写成 JSON），逐个按 sha256 钉在 beiming/comp/lut/view-chain-lock.json；旧的 65³ 表（bake-agx.mjs）也由同一份配置烘出。配置、表与派生物都不入 git、不随仓库分发，只放在被忽略的 out/ 或服务的数据目录里；成片里只有用它算出的像素",
+      "evidence": [
+        "THIRD-PARTY.md 第 16 节",
+        "beiming/comp/lut/view-chain-lock.json（算子文件的次序、来源与 sha256，核过的 Blender 版本与 config.ocio 的 sha256）",
+        "beiming/comp/lut/README.md"
+      ],
+      "obligations": "许可补齐之前：不把 config.ocio、两张 .cube 或派生的算子文件复制进仓库、随仓库分发或对外提供下载；许可补齐后照它的条款补署名与随附文件",
+      "agentRule": "只用 view-chain-lock.json 钉住的那一份，sha256 对不上就停，不换配置、不改清单；不把算子文件拷进仓库；要对外分发算子文件或配置先问用户",
+      "distribution": "不随 git 仓库分发：取本机 Blender 安装自带的那一份，派生物放在被忽略的 out/ 或服务的数据目录下",
+      "gitPaths": [
+        "beiming/comp/lut/view-chain-lock.json",
+        "beiming/comp/lut/view-chain.mjs",
+        "beiming/comp/lut/bake_agx.py",
+        "beiming/comp/lut/bake-agx.mjs"
+      ]
     }
   ],
   "appendix": [

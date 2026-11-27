@@ -12,6 +12,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { FFMPEG, FFPROBE } from './ffmpeg-bins.mjs';
+import { chainFilter } from './lut/view-chain.mjs';
 
 export class CompError extends Error {
   constructor(code, message, hint = '') {
@@ -198,10 +199,10 @@ export function branchFilter(shot, { size, fps, view, index = 0 }) {
   ];
   const resize = `scale=${w}:${h}:flags=bicubic`;
   if (shot.colorRef === 'scene') {
-    if (!view?.lutPath) {
+    if (!view?.chain && !view?.lutPath) {
       throw bad(`场景参考镜头 ${shot.id} 要显式给 .cube 查找表 view.lutPath`, '查找表由显示变换的查找表目录提供，本模块不内置；把文件路径传进来');
     }
-    if (!existsSync(view.lutPath)) throw bad(`查找表不存在：${view.lutPath}`);
+    if (!view.chain && !existsSync(view.lutPath)) throw bad(`查找表不存在：${view.lutPath}`);
     // xstack 在浮点平面右下方接上目标大小的空帧，因此 W-w、H-h 是原尺寸。
     // geq 在原图上按像素中心双线性采样，保留负值与超白。裁出目标区域后再整形。
     const x = `clip((X+0.5)*(W-${w})/${w}-0.5,0,W-${w}-1)`;
@@ -210,6 +211,8 @@ export function branchFilter(shot, { size, fps, view, index = 0 }) {
     const floatResize = `${head.join(',')}[src${index}];nullsrc=s=${w}x${h}:r=${fps.num}/${fps.den},format=gbrpf32le[canvas${index}];`
       + `[src${index}][canvas${index}]xstack=layout=0_0|w0_h0:shortest=1,format=gbrpf32le,`
       + `geq=r='${sample('r')}':g='${sample('g')}':b='${sample('b')}',crop=${w}:${h}:0:0`;
+    // view.chain（{ dir, chain }，锁里带 viewChain 时）：照算子链出片，不过对数整形和单张表
+    if (view.chain) return [floatResize, chainFilter(view.chain)].join(',');
     return [floatResize, shaperFilter(view.shaper), `lut3d=file=${escapeFilterValue(view.lutPath)}:interp=tetrahedral`].join(',');
   }
   return shot.transfer === 'linear' ? [...head, resize, displayEncodeFilter()].join(',') : [...head, resize].join(',');
@@ -219,7 +222,7 @@ export function branchFilter(shot, { size, fps, view, index = 0 }) {
  * 拼接图：返回 { inputs, filter, label }。
  *   inputs  每个底图镜头一组参数（输入编号 = 镜头下标），可选的 PNG 叠加序列随后按镜头顺序追加
  *   filter  -filter_complex 的串；末尾输出 [label]，像素格式 yuv420p、有限范围 BT.709 矩阵（色彩标注由编码那步挂 setparams）
- * spec：{ shots, size: [宽, 高]（像素）, fps: "num/den", view: { lutPath, shaper }, finish: { grain, vignette }, transitions, seed, checkFiles }
+ * spec：{ shots, size: [宽, 高]（像素）, fps: "num/den", view: { lutPath, shaper } 或 { chain: { dir, chain } }, finish: { grain, vignette }, transitions, seed, checkFiles }
  * 硬切之外的转场报错；镜头必须首尾相接、从 0 帧起。
  */
 export function stitchGraph(spec) {

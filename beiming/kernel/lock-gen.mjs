@@ -75,6 +75,7 @@ function verify(lock, film) {
 //   cards { 卡名: { version, impl, files: { 路径: 字节 }, status: [{ level, host, source, gpu }] } }
 //   tools { data | bake | comp: { host, version } }：装着的求值核、烘焙工具、合成工具；data 的 host 必须是 kernel-eval
 //   assets { 资产引用: 字节 }；view { 查找表名: 字节 }；templates { 名字: 三段版本 }
+//   viewChain? { 查找表名: [{ file, bytes }] }：交付链照算子链出片时给，按作用次序；给了的查找表名不再读 view
 // 交回的锁是序列化之后再读回来的对象，和 serializeLock 写出去的字节是同一份内容。
 export function generateLock(film, context) {
   const issuer = need(context, 'issuer');
@@ -176,7 +177,15 @@ export function generateLock(film, context) {
     }
   }
   const scene = text(need(style, 'view'), 'scene');
-  lock.view[scene] = digest(need(need(context, 'view'), scene));
+  const chain = get(get(context, 'viewChain'), scene);
+  if (chain === undefined) lock.view[scene] = digest(need(need(context, 'view'), scene));
+  else {
+    // 锁契约 3.7、5.9：链里每项记文件和内容的 sha256，view 里是整条链规范化 JSON 的汇总哈希
+    if (!Array.isArray(chain) || !chain.length) throw new TypeError(`算子链 ${scene} 必须是不空的数组`);
+    lock.viewChain = map();
+    lock.viewChain[scene] = chain.map((op) => ({ file: text(op, 'file'), sha256: hash(need(op, 'bytes')).toString('hex') }));
+    lock.view[scene] = digest(Buffer.from(JSON.stringify(canonical(lock.viewChain[scene]))));
+  }
   const contextTemplates = need(context, 'templates');
   for (const ref of need(need(film, 'predicates'), 'base')) {
     const [name] = String(ref).replace(/^template:/, '').split('@');
