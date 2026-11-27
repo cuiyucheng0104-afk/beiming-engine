@@ -938,6 +938,7 @@ fn film_add_direct(c: vec3<f32>, lightgroup: u32) {
     }
     @if(sample_clamp) dl = film_clamp_contribution(dl, i32(state.bounce));
     film_add_light(dl, state.bounce, lightgroup);
+    @if(light_passes) film_lp_shadow(dl, film_lp.lamp_diffuse_weight, film_lp.lamp_glossy_weight);
 }
 
 // 材质采样的射线在路上打到的一盏灯（已乘 MIS 权重，没乘通量）写进颜色与它的灯组：乘通量，照积分器路上找到的发光一处的规矩
@@ -950,6 +951,7 @@ fn film_add_forward(c: vec3<f32>, lightgroup: u32) {
     }
     @if(sample_clamp) e = film_clamp_contribution(e, i32(state.bounce) - 1);
     film_add_light(e, state.bounce, lightgroup);
+    @if(light_passes) film_lp_forward(e, false);
 }
 
 // 北冥：参数从 (Surface, Lobes, 视线) 换成着色点。
@@ -962,6 +964,8 @@ fn film_add_forward(c: vec3<f32>, lightgroup: u32) {
 fn direct_light(sd: ShadingPoint) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     state.legacy.dl_spec = vec3<f32>(0.0);
+    // 北冥：光路通道：逐盏的灯加进 dl_spec 的那些（返回值里不含它们），末尾减掉，剩下的就是返回值里光泽那一份
+    @if(light_passes) var lamp_spec = vec3<f32>(0.0);
     let o = offset_origin(sd.P, sd.Ng);
     let ported = sd.closure[0].kind != CLOSURE_LEGACY;
     // Directional lights: uniformly sampled cone (soft shadows), MIS against BSDF sampling.
@@ -1060,6 +1064,11 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
         // （上游 --signals 的高光份额，照 surface_shader_bsdf_eval_legacy 的写法）
         state.legacy.split_frac = e.glossy / max(e.sum, vec3<f32>(1e-12));
         state.legacy.dl_spec += c * state.legacy.split_frac;
+        @if(light_passes) {
+            lamp_spec += c * state.legacy.split_frac;
+            film_lp.lamp_diffuse_weight = film_lp_share(e.diffuse, e.sum);
+            film_lp.lamp_glossy_weight = film_lp_share(e.glossy, e.sum);
+        }
         film_add_direct(c, light_lightgroup(li));
     }
     @if(!light_pick) if (!lamp_local) { sum += local_lights(sd, o, sd.P, false, vec3<f32>(0.0), rng_legacy(D_LOCAL)); }
@@ -1104,5 +1113,7 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
         sum = sum_sun + (sum - sum_sun) * pick_w;
         state.legacy.dl_spec = spec_sun + (state.legacy.dl_spec - spec_sun) * pick_w;
     }
+    // （light_pick 的 pick_w 只在第 0 次弹射之后不是 1，那时直接光不按这一次的份额分，用不到它）
+    @if(light_passes) { film_lp.nee_glossy = state.legacy.dl_spec - lamp_spec; }
     return sum;
 }

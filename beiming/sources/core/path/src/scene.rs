@@ -563,6 +563,9 @@ pub struct Scene {
     /// The light tree keeps a slot for emitters added in place (`ltree::build_slotted`): set by the live view for a
     /// scene whose geometry it can edit (gpu.rs `EditRoom::editable`); offline renders build without it.
     pub emitter_slot: bool,
+    /// 北冥：发光面做不做直接光采样（Cycles 材质的 emission_sampling）。true：发光的三角形进灯的列表（上游的做法）；false：不进，
+    /// 只在射线打中时计入（Cycles 的 NONE；灯的列表空着，材质采样打中发光面时权重取 1）。场景包那一路是 false（pack::build）。
+    pub sample_emission: bool,
     /// Per object (with geometry): (pivot (world position), power), (world bounds size, time of the last power
     /// edit); indexed by GpuTriAttr.x[1].
     pub objects: Vec<[f32; 4]>,
@@ -1928,6 +1931,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
     Ok(Scene {
         name: st.name.clone(),
         emitter_slot: false,
+        sample_emission: true,
         objects,
         shaders,
         time: st.time,

@@ -344,6 +344,15 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 - `src/gpu.rs`：三角形 BLAS 跨上传复用（`Gpu::tri_blases`）：键是分组号（网格另记一个号）、建法、各段三角形数与是否不透明、各段顶点字节的 SHA-256，键相同就用上一次建好的，只建新的；每次上传之后只留这一次用到的。`upload` 多报 `blas_key_ms`、`blas_built`、`blas_reused`。库测试 `blases_are_reused_across_uploads`：再传一次全部复用、画面逐位相同；挪动一块之后那一组重建，画面与新开一个 `Gpu` 渲的逐位相同。
 - `src/scene.rs`：`Kind::Instanced` 的镜像副本不再平铺，与原件共用网格；加 `swap_corners`。`src/lib.rs` 的 `flatten_instances`（软件求交）对带镜像位的实例换绕序。`shaders/shader.wgsl` 的 `shader_setup_from_hit` 与 `surface`：命中实例、物体扩展表带镜像位时几何法线取反。`src/pack.rs` 的核对记录照内核的做法对调镜像实例的顶点次序。条文见 [STRUCTURES.md](STRUCTURES.md)「与 Cycles、与上游不一样的地方」第 56 条。
 
+### 光路通道与场景包的自发光
+
+照 Cycles 的 `kernel/film/light_passes.h`（`film_write_direct_light`、`film_write_emission_or_background_pass`）、`kernel/integrator/shade_surface.h`（第 0 次弹射写 `pass_diffuse_weight`、`pass_glossy_weight`）、`kernel/film/data_passes.h`（三类表面颜色）、`kernel/film/read.h` 与 `util/color.h`（读出时除以表面颜色的 `safe_divide_even_color`），读的是 Blender v5.2.3 的源码。条文见 [STRUCTURES.md](STRUCTURES.md)「输出通道」的「光路通道」与第 61 到 63 条。
+
+- `shaders/film.wgsl`：编译开关 `light_passes` 下加光路通道那一块的位置常数 `FILM_LP_*`、一个样本的光路状态 `film_lp` 与 `film_lp_*` 一组函数。`shaders/pathtrace.wgsl`：`KernelFilm` 的预留格起名 `film_lightpath_first`，开头的开关表加一行。
+- `shaders/integrator.wgsl` 的主循环、`shaders/light.wgsl` 的 `film_add_direct`、`film_add_forward`、`direct_light`：在加进颜色的那几处（相机命中处的表面颜色、介质里的第一次散射、背景、发光、直接光、第一次散射的份额）各加一句 `@if(light_passes)`，原有语句没动；关着这个开关时内核的源码逐字不变（库测试 `the_light_passes_switch_is_only_the_light_paths`）。`shaders/closure.wgsl` 在同一个开关下加 `surface_shader_diffuse`、`_glossy`、`_transmission`。
+- `src/gpu.rs`：`KernelFilm::with_light_paths`、`FILM_LP_*`、`light_path_divide`、`Frame::light_paths` 与读回；`KernelVariant`、`FilmSwitches` 加 `light_passes`。`src/main.rs`：`render-pack --light-paths`，`write_passes` 出八个光路通道与三类表面颜色。
+- `src/pack.rs`：场景包材质的 `emissionColor`、`emissionStrength` 进内核材质的发光量；`src/scene.rs` 加 `Scene::sample_emission`，`src/lib.rs` 的 `prepare` 在它为假时清空灯的列表（发光面不做直接光采样，Cycles 材质的 `emission_sampling = NONE`）。
+
 ## 沿用上游名字的地方
 
 - **环境变量**。内核读的开关仍叫上游的名字（`THREERT_` 开头），例如 `THREERT_SEED`（随机数种子）、`THREERT_HWRT`、`THREERT_MERGED`、`THREERT_LOOP_GUARD`、`THREERT_PIPELINE_CACHE`、`THREERT_INSTANCING` 等。这次不改：上游自带的 JavaScript 工具还在给它们赋值，改名要和场景入口一起换。

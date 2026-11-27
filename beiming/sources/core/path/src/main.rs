@@ -14,9 +14,10 @@
 //!   core-render render-pack <pack dir> -o out.png [--frame k] [--spp N] [--width W --height H] [--hdr out.raw]
 //!                         [--signals PREFIX] [--no-denoise] [--stats out.json] [--preset name] [--override JSON]
 //!                         [--passes DIR] [--pixel-filter box|gaussian|blackman-harris] [--filter-width PX]
-//!                         [--clamp-direct X] [--clamp-indirect X] [--filter-glossy X]
+//!                         [--clamp-direct X] [--clamp-indirect X] [--filter-glossy X] [--light-paths]
 //!                         (北冥：读场景包、渲一帧。读不对时 stderr 一行 {"error":{code,at,message}}，退出码照错误码的前缀。
-//!                         --passes：照输出通道出层，每个通道一个文件，加通道声明 passes.json，见 write_passes。
+//!                         --passes：照输出通道出层，每个通道一个文件，加通道声明 passes.json，见 write_passes；
+//!                         --light-paths（要同时给 --passes）：另出八个光路通道，只在这时内核才多写光路通道那一块。
 //!                         像素滤波、夹取、滤光泽照 Cycles 的口径，见 CyclesFilm；上游的亮度夹取在这一路关掉)
 //!   core-render denoise --width W --height H --color c.f32 --albedo a.f32 --normal n.f32 -o out.f32 [--device cpu|cuda|metal|default]
 //!                         [--prefilter accurate|fast|none]   # 北冥：现成的三张图走同一个 OIDN 降噪（编进了 oidn 或 oidn23 特性时），给对拍用
@@ -67,6 +68,8 @@ struct Job {
     motion: Option<beiming_core_path::motion::Step>,
     /// 北冥：要出的分灯组（render-pack 带 --passes 时是场景包里的全部组名，下标就是灯记录里的槽位）。空：不请求灯组。
     lightgroups: Vec<String>,
+    /// 北冥：`render-pack --passes DIR --light-paths`：另出八个光路通道（输出通道契约 3.1、5.11）。只在这时内核才多写光路通道那一块。
+    light_paths: bool,
 }
 
 /// 北冥：render-pack 的像素滤波、夹取与滤光泽，照 Cycles 宿主一侧写进内核的口径（scene/film.cpp、scene/integrator.cpp:
@@ -228,6 +231,7 @@ fn main() -> Result<()> {
                 cycles_film: None,
                 motion: None,
                 lightgroups: vec![],
+                light_paths: false,
             };
             let stats = render(&g, &job, &presets, init_ms, &mut Hosts::default())?;
             println!("{}", serde_json::to_string(&stats)?);
@@ -319,6 +323,7 @@ fn main() -> Result<()> {
                         cycles_film: None,
                         motion: None,
                 lightgroups: vec![],
+                light_paths: false,
                     };
                     // (A `live` job asks for the real-time renderer, which this build does not have.)
                     match v["live"].as_u64() {
@@ -433,6 +438,10 @@ fn pack_command(cmd: &str, args: &[String], presets: &Path) -> Result<()> {
         sample_clamp_indirect: times3(real("--clamp-indirect", 0.0, 1e8, 0.0)?),
         filter_glossy: if glossy == 0.0 { 0.0 } else { 1.0 / glossy },
     };
+    let light_paths = args.iter().any(|a| a == "--light-paths");
+    if light_paths && flag("--passes").is_none() {
+        return Err(usage("--light-paths", "光路通道随 --passes 出层，要同时给 --passes DIR".into()));
+    }
     let t_total = Instant::now();
     let p = pack::load(&dir)?;
     if cmd == "pack-info" {
@@ -500,6 +509,7 @@ fn pack_command(cmd: &str, args: &[String], presets: &Path) -> Result<()> {
         cycles_film: Some(film),
         motion,
         lightgroups: if args.iter().any(|a| a == "--passes") { p.lightgroups() } else { vec![] },
+        light_paths,
     };
     let mut stats = finish(&g, b.scene, &job, init_ms, timings, t_total)?;
     stats["pack"] = serde_json::json!({ "id": p.id, "frame": frame, "frames": p.count });
@@ -519,7 +529,9 @@ fn pack_command(cmd: &str, args: &[String], presets: &Path) -> Result<()> {
 /// motion 照输出通道契约 5.6（快门角为 0）：辅助样本的命中点在相邻一帧的屏幕位置之差，宿主一侧用双精度求（`motion::layer`），
 /// `motion` 是 None（只有一帧的包）时全 0。分灯组 `lightgroup:<名>` 每组一个文件 `lightgroup-<名>.f32`（RGB；文件名里冒号换成连字符，
 /// Windows 不收冒号），名字与次序照 `lightgroups`（场景包里的全部组）。另写一份通道声明 passes.json（passes/0.1，列交出的七个固定通道
-/// 与各分灯组）。返回给 stdout 统计的一段：每个通道的文件、形状 [高, 宽, 分量数]、分量名与类型。
+/// 与各分灯组）。带 --light-paths 时另出八个光路通道 `<通道名>.f32`（RGB，照输出通道契约 5.11：直接光、间接光是光的累加和除以同类表面颜色的
+/// 累加和），三类表面颜色（样本均值，不是登记的通道）写进 `diffuseColor.f32`、`glossyColor.f32`、`transmissionColor.f32`，文件名记在通道声明的
+/// `ext."core.surfaceColors"` 里。返回给 stdout 统计的一段：每个通道的文件、形状 [高, 宽, 分量数]、分量名与类型。
 fn write_passes(dir: &Path, frame: &gpu::Frame, params: &gpu::Params, motion: Option<&beiming_core_path::motion::Step>, lightgroups: &[String]) -> Result<serde_json::Value> {
     let aux = frame.aux.as_ref().ok_or_else(|| anyhow!("要出层，渲染却没有带辅助层"))?;
     std::fs::create_dir_all(dir)?;
@@ -552,6 +564,20 @@ fn write_passes(dir: &Path, frame: &gpu::Frame, params: &gpu::Params, motion: Op
         std::fs::write(dir.join(&file), bytemuck::cast_slice::<f32, u8>(&flat(group)))?;
         layers.insert(format!("lightgroup:{name}"), entry(&file, 3, &["R", "G", "B"], "f32"));
     }
+    // 光路通道：每个通道一个文件「通道名.f32」（RGB）；三类表面颜色不是登记的通道，文件名记在通道声明的私有数据 ext 里
+    let mut surface_colors = serde_json::Map::new();
+    if let Some(lp) = &frame.light_paths {
+        for (name, layer) in gpu::LIGHT_PATH_NAMES.iter().zip(&lp.layers) {
+            let file = format!("{name}.f32");
+            std::fs::write(dir.join(&file), bytemuck::cast_slice::<f32, u8>(&flat(layer)))?;
+            layers.insert(name.to_string(), entry(&file, 3, &["R", "G", "B"], "f32"));
+        }
+        for (name, layer) in ["diffuseColor", "glossyColor", "transmissionColor"].iter().zip(&lp.colors) {
+            let file = format!("{name}.f32");
+            std::fs::write(dir.join(&file), bytemuck::cast_slice::<f32, u8>(&flat(layer)))?;
+            surface_colors.insert(name.to_string(), file.into());
+        }
+    }
     std::fs::write(dir.join("objectId.u32"), bytemuck::cast_slice::<u32, u8>(&aux.id))?;
     layers.insert("objectId".into(), entry("objectId.u32", 1, &["id"], "u32"));
     // 通道声明：各通道的属性照输出通道契约 3.1 的登记表
@@ -573,7 +599,11 @@ fn write_passes(dir: &Path, frame: &gpu::Frame, params: &gpu::Params, motion: Op
     });
     let mut table = table;
     if let Some(chs) = table["channels"].as_array_mut() {
+        chs.extend(gpu::LIGHT_PATH_NAMES.iter().filter(|_| frame.light_paths.is_some()).map(|name| ch(name, &[("R", f), ("G", f), ("B", f)], lin, "accumulate")));
         chs.extend(lightgroups.iter().map(|name| ch(&format!("lightgroup:{name}"), &[("R", f), ("G", f), ("B", f)], lin, "accumulate")));
+    }
+    if !surface_colors.is_empty() {
+        table["ext"] = serde_json::json!({ "core.surfaceColors": surface_colors });
     }
     std::fs::write(dir.join("passes.json"), serde_json::to_vec_pretty(&table)?)?;
     Ok(serde_json::json!({ "dir": dir, "table": "passes.json", "layers": layers }))
@@ -679,7 +709,9 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
     if let Some(f) = &job.cycles_film {
         f.write(&mut params);
     }
-    if !job.lightgroups.is_empty() {
+    if job.light_paths {
+        params.film = gpu::KernelFilm::with_light_paths(job.lightgroups.len() as u32);
+    } else if !job.lightgroups.is_empty() {
         params.film = gpu::KernelFilm::new(job.lightgroups.len() as u32);
     }
     let frame = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, beiming_core_path::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, params, spp, job.passes.is_some(), &mut timings)?;

@@ -183,7 +183,7 @@ mod tests {
         assert_eq!(members(&m, "Params"), (want, std::mem::size_of::<Params>()));
         let want = fields!(KernelIntegrator; max_bounce, max_diffuse_bounce, max_glossy_bounce, max_transmission_bounce, transparent_max_bounce, transparent_min_bounce, min_bounce, sampling_pattern, sample_clamp_direct, sample_clamp_indirect, filter_glossy, light_inv_rr_threshold, seed, sobol_index_mask, pass_kind, background_transparent);
         assert_eq!(members(&m, "KernelIntegrator"), (want, std::mem::size_of::<KernelIntegrator>()));
-        let want = fields!(KernelFilm; film_stride, film_lightgroup_first, num_lightgroups, reserved);
+        let want = fields!(KernelFilm; film_stride, film_lightgroup_first, num_lightgroups, film_lightpath_first);
         assert_eq!(members(&m, "KernelFilm"), (want, std::mem::size_of::<KernelFilm>()));
         assert_eq!((std::mem::size_of::<KernelIntegrator>(), std::mem::size_of::<KernelFilm>()), (4 * 16, 16));
         let want = fields!(KernelFilterTable; use_filter_table, reserved0, reserved1, reserved2, table);
@@ -202,9 +202,9 @@ mod tests {
         assert_eq!(i, KernelIntegrator { seed: crate::sample::hash_hp(0x5eed), sobol_index_mask: SOBOL_INDEX_MASK, ..Default::default() });
         assert_eq!((SOBOL_INDEX_MASK, constant(&m, "PASS_KIND_COLOR"), constant(&m, "PASS_KIND_AUX")), (0xffff_0000, 0, 1));
         // 输出缓冲的形状：灯组从固定部分之后开始，步长是固定部分加请求的灯组数。
-        assert_eq!(KernelFilm::new(0), KernelFilm { film_stride: 12, film_lightgroup_first: FILM_FIXED, num_lightgroups: 0, reserved: 0 });
-        assert_eq!(KernelFilm::new(2), KernelFilm { film_stride: 12, film_lightgroup_first: FILM_FIXED, num_lightgroups: 2, reserved: 0 });
-        assert_eq!(KernelFilm::new(3), KernelFilm { film_stride: 16, film_lightgroup_first: FILM_FIXED, num_lightgroups: 3, reserved: 0 });
+        assert_eq!(KernelFilm::new(0), KernelFilm { film_stride: 12, film_lightgroup_first: FILM_FIXED, num_lightgroups: 0, film_lightpath_first: 0 });
+        assert_eq!(KernelFilm::new(2), KernelFilm { film_stride: 12, film_lightgroup_first: FILM_FIXED, num_lightgroups: 2, film_lightpath_first: 0 });
+        assert_eq!(KernelFilm::new(3), KernelFilm { film_stride: 16, film_lightgroup_first: FILM_FIXED, num_lightgroups: 3, film_lightpath_first: 0 });
     }
 
     /// 北冥：输出缓冲 film 两侧是同一个布局：固定部分各通道的位置与固定部分的长度两侧各一份，数值逐个相同；
@@ -229,6 +229,25 @@ mod tests {
             assert_eq!(constant(&m, name), value, "{name}");
         }
         assert_eq!([gpu::FILM_COMBINED, gpu::FILM_DENOISE_ALBEDO, gpu::FILM_DENOISE_NORMAL, gpu::FILM_LEGACY_VARIANCE, gpu::FILM_LEGACY_EMIT, gpu::FILM_LEGACY_SPEC, gpu::FILM_AUX_DATA, gpu::FILM_AUX_NORMAL, gpu::FILM_AUX_HIT, gpu::FILM_FIXED], [0, 1, 2, 3, 4, 5, 6, 7, 8, 10]);
+        // 北冥：光路通道那一块只在编译开关 light_passes 的变体里，各格的位置两侧逐个相同；它排在固定部分后面、灯组前面
+        let (lp, _) = parse(&kernel_wgsl(&kernel_template(), &KernelVariant { light_passes: true, ..KernelVariant::new(false, Default::default(), 0) }));
+        for (name, value) in [
+            ("FILM_LP_DIFFUSE_DIRECT", gpu::FILM_LP_DIFFUSE_DIRECT),
+            ("FILM_LP_DIFFUSE_INDIRECT", gpu::FILM_LP_DIFFUSE_INDIRECT),
+            ("FILM_LP_GLOSSY_DIRECT", gpu::FILM_LP_GLOSSY_DIRECT),
+            ("FILM_LP_GLOSSY_INDIRECT", gpu::FILM_LP_GLOSSY_INDIRECT),
+            ("FILM_LP_TRANSMISSION_DIRECT", gpu::FILM_LP_TRANSMISSION_DIRECT),
+            ("FILM_LP_TRANSMISSION_INDIRECT", gpu::FILM_LP_TRANSMISSION_INDIRECT),
+            ("FILM_LP_EMISSION", gpu::FILM_LP_EMISSION),
+            ("FILM_LP_ENVIRONMENT", gpu::FILM_LP_ENVIRONMENT),
+            ("FILM_LP_DIFFUSE_COLOR", gpu::FILM_LP_DIFFUSE_COLOR),
+            ("FILM_LP_GLOSSY_COLOR", gpu::FILM_LP_GLOSSY_COLOR),
+            ("FILM_LP_TRANSMISSION_COLOR", gpu::FILM_LP_TRANSMISSION_COLOR),
+            ("FILM_LIGHT_PATHS", gpu::FILM_LIGHT_PATHS),
+        ] {
+            assert_eq!(constant(&lp, name), value, "{name}");
+        }
+        assert_eq!(KernelFilm::with_light_paths(2), KernelFilm { film_stride: 24, film_lightgroup_first: gpu::FILM_FIXED + gpu::FILM_LIGHT_PATHS, num_lightgroups: 2, film_lightpath_first: gpu::FILM_FIXED });
         // film 只在 film.wgsl 里下标，内核别处不碰；固定部分的长度只出现在定义那一行。
         let template = kernel_template();
         let film = include_str!("../shaders/film.wgsl");
@@ -243,7 +262,11 @@ mod tests {
         assert!(e.contains("最多能要 6 个灯组") && e.contains("请求了 7 个"), "{e}");
         // 形状不是 KernelFilm::new 填的：全 0、步长放不下灯组。
         assert!(film_bytes(64, 36, &KernelFilm::default(), limit).is_err());
-        assert!(film_bytes(64, 36, &KernelFilm { film_stride: 11, film_lightgroup_first: 10, num_lightgroups: 2, reserved: 0 }, limit).is_err());
+        assert!(film_bytes(64, 36, &KernelFilm { film_stride: 11, film_lightgroup_first: 10, num_lightgroups: 2, film_lightpath_first: 0 }, limit).is_err());
+        // 光路通道那一块要在固定部分之后、整块放在灯组之前
+        assert!(film_bytes(64, 36, &KernelFilm::with_light_paths(3), limit).is_ok());
+        assert!(film_bytes(64, 36, &KernelFilm { film_lightpath_first: 4, ..KernelFilm::with_light_paths(0) }, limit).is_err());
+        assert!(film_bytes(64, 36, &KernelFilm { film_lightpath_first: 12, ..KernelFilm::with_light_paths(0) }, limit).is_err());
     }
 
     /// 北冥：闭包种类号的快照。种类号是内核自己的编号（名字照 Cycles，数值不照）：往后追加，已有的数值不许变，

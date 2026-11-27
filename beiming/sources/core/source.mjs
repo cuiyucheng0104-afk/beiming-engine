@@ -15,16 +15,17 @@ import { answerQuery, clipStats, lumaStats, measureEntity } from '../../host/pag
 import { killProcessTree, runWithWatchdog } from '../../jobs/watchdog.mjs';
 import { renderingOf } from '../../kernel/eval/input.mjs';
 import { SourceError, declared, planFrame, planOpen, planQuery } from '../three/plan.mjs';
-import { HOST, caps } from './caps.mjs';
+import { HOST, LIGHT_PATHS, caps } from './caps.mjs';
 import { OUT, PRESETS, buildRenderer, sourceKey } from './chassis/build.mjs';
 
 export { SourceError };
 const { structuredClone } = globalThis;
 const ENV_KEYS = ['lock', 'tier', 'workspace', 'filmDir'];
 export const NOT_YET = '核心帧源还没过门：只进看板、不出成片';
-/** 内核出的层文件（render-pack --passes 的文件名与分量，见 path/README.md「读场景包」）。输出通道契约 3.1 的光路通道内核还没出，
- *  能力声明里不写（不写就是交不出），这里没有它们的文件 */
+/** 内核出的层文件（render-pack --passes 的文件名与分量，见 path/README.md「读场景包」）。光路通道只在要了其中一个时才出
+ *  （render-pack 加 --light-paths） */
 const LAYERS = {
+  ...Object.fromEntries(LIGHT_PATHS.map((n) => [n, [`${n}.f32`, ['R', 'G', 'B']]])),
   color: ['color.f32', ['R', 'G', 'B', 'A']],
   depth: ['depth.f32', ['Z']],
   objectId: ['objectId.u32', ['id']],
@@ -299,7 +300,7 @@ export async function startSource({ bin = process.env.BEIMING_CORE_RENDER, maxWa
           const sub = `r${pad(renders++, 3)}-f${pad(f, 4)}`, out = join(resolve(env.workspace), sub);
           await mkdir(out, { recursive: true });
           const [w, h] = plan.size;
-          res = await run(bin, ['render-pack', dir, '--frame', String(f), '--spp', String(plan.samples), '--width', String(w), '--height', String(h), '--no-denoise', '-o', join(out, 'preview.png'), '--passes', out], locked.seed, deadline, procs);
+          res = await run(bin, ['render-pack', dir, '--frame', String(f), '--spp', String(plan.samples), '--width', String(w), '--height', String(h), '--no-denoise', '-o', join(out, 'preview.png'), '--passes', out, ...(plan.layers.some((n) => LIGHT_PATHS.includes(n)) ? ['--light-paths'] : [])], locked.seed, deadline, procs);
           for (const name of plan.layers) {
             const [file, components] = LAYERS[name];
             layers[name] = { file: `${sub}/${file}`, shape: [h, w, components.length], components, hash: sha256(await readFile(join(out, file))) };

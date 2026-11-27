@@ -35,6 +35,8 @@
 //                         P.filter_table。没有它时偏移就是像素滤波的两个随机数本身（盒式宽 1）
 //   sample_clamp          北冥：这次渲染照 Cycles 的口径夹取（gpu.rs `KernelVariant::sample_clamp`，成像一路）：每次贡献经
 //                         film_clamp_contribution。没有它时只有上游的亮度夹取
+//   light_passes          北冥：这次渲染请求了光路通道（gpu.rs `KernelVariant::light_passes`，P.film.film_lightpath_first 不是 0）：
+//                         每次贡献另按光路分进 film 里光路通道那一块（film.wgsl）。没有它时内核里没有这几样
 // The numbers a variant is compiled for are WESL constants (`import constants::`, gpu.rs `KernelVariant::constants`): the
 // uniform tables' lengths, the loop guard's limit.
 //
@@ -157,10 +159,10 @@ const PASS_KIND_COLOR: u32 = 0u;
 const PASS_KIND_AUX: u32 = 1u;
 // 输出缓冲 film 的形状（film.wgsl）。1 个 vec4。
 struct KernelFilm {
-    @align(16) film_stride: u32,    // 每个像素占几个 vec4：固定部分加这次渲染请求的灯组数
-    film_lightgroup_first: u32,     // 第 0 个灯组在像素里的位置（固定部分的长度）
+    @align(16) film_stride: u32,    // 每个像素占几个 vec4：固定部分加这次渲染请求的光路通道那一块与灯组数
+    film_lightgroup_first: u32,     // 第 0 个灯组在像素里的位置（固定部分的长度，请求了光路通道时再加那一块的长度）
     num_lightgroups: u32,           // 这次渲染请求的灯组数（不是场景里的灯组数）
-    reserved: u32,
+    film_lightpath_first: u32,      // 光路通道那一块在像素里的位置（film.wgsl 的 FILM_LP_*）；0：没请求光路通道
 };
 
 // 像素滤波的重要性采样表（成像一路）。表照 Cycles 的 scene/film.cpp 在宿主一侧建（src/pixel_filter.rs），内核拿像素滤波的
