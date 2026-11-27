@@ -136,6 +136,9 @@ def build(ctx):
     base.data.materials.append(paint)
     metal = bpy.data.materials.new('metal')
     metal.use_nodes = True
+    glow = next(n for n in metal.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    glow.inputs['Emission Color'].default_value = (1, 0.5, 0.25, 1)
+    glow.inputs['Emission Strength'].default_value = 2.5
     base.data.materials.append(metal)
     base.data.polygons[0].material_index = 1
     mirror, array = base.copy(), base.copy()
@@ -179,6 +182,10 @@ test('S19 内建：跨帧换轴、镜像共享、求值修改器、分材质与�
       assert.deepEqual(pack.world, { color: [0, 0, 0], visibleToCamera: false });
       assert.deepEqual(pack.materials.find((m) => m.name === 'paint').pattern.map((n) => n.node), ['bevel', 'ao', 'smoothstep', 'mix']);
       assert.ok(pack.ext['blender.unexported'].paint.IOR > 1.7);
+      const material = (name) => pack.materials.find((m) => m.name === name);
+      assert.deepEqual([material('metal').params.emissionColor, material('metal').params.emissionStrength], [[1, 0.5, 0.25], 2.5]);
+      assert.ok(!('emissionStrength' in material('paint').params) && !('emissionColor' in material('paint').params));
+      assert.equal(pack.ext['blender.unexported'].metal?.['Emission Strength'], undefined);
       assert.deepEqual(pack.lights.map((l) => [l.type, l.link]), [['point', undefined], ['area-rect', ['mirror']]]);
       for (const sample of frameInstances.filter(({ row }) => pack.instances.names[row] === 'base')) {
         assert.deepEqual(Array.from(sample.mat16).slice(12, 15), [1 + sample.frame, 3, -2]);
