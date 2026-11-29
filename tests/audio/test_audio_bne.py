@@ -88,13 +88,13 @@ FG_TABLE = ([3000, 20, -20, 0, -1, 0]                              # 前景模�
             + [-12, -9, -6, -3, -1, 0, -2, -5, -9, -14, -20, -27])  # ca（dB 相对峰）
 
 
-def fg_packed(version, trains, knock=False, partner=-1):
+def fg_packed(version, trains, knock=False, partner=-1, dtype=np.int16):
     """含一个模板的前景层，trains 每项为（模板号，拍数）。"""
     table = FG_TABLE[:4] + [partner, 0] + FG_TABLE[6:]
     rows = [[5, k, cnt, 350, 128, 128] + ([20] if version != 1 else []) for k, cnt in trains]
     head = [version, 1, 12, len(rows), int(knock)] + [0] * (version - 1)
     atom = [0] * 22 + [0, 20, 0, 0, 0, 0] if knock else []              # 敲击原子：kb×22、kp、kd(20 ms)、ks×4
-    return np.array(head + table + sum(rows, []) + atom, np.int16)
+    return np.array(head + table + sum(rows, []) + atom, dtype=dtype)
 
 
 def pack_file(d, name, z):
@@ -446,6 +446,55 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertEqual(H.envelope(r)['error']['code'], 'usage.bad-pack')
         self.assertFalse(os.path.exists(out))
+
+    def test_node_cli_fg_raw_refs(self):
+        # 分数若先转 int64，就会变成合法模板号、敲击标记或无伴音标记。
+        cases = (
+            ('v1-train', 1, 255.5, -1, False),
+            ('v2-train', 2, 0.5, -1, False),
+            ('v3-train', 3, -0.5, -1, False),
+            ('v3-partner', 3, 0, -1.5, False),
+            ('v1-knock', 1, 255.0, -2, True),
+            ('v2-template', 2, 0.0, -2, True),
+            ('v3-template', 3, 0.0, -2, True),
+        )
+        for name, version, ref, partner, valid in cases:
+            with self.subTest(name=name):
+                fg = fg_packed(version, [(ref, 2)], knock=version == 1, partner=partner, dtype=np.float32)
+                tex = pack_file(self.tmp, f'{name}.bne', {**self.zt, 'fg': fg})
+                stored = load_bne(tex)['fg']
+                self.assertEqual(stored.dtype, np.float32)
+                np.testing.assert_array_equal(stored, fg)
+                out = os.path.join(self.tmp, f'{name}.wav')
+                r = H.run(['node', 'tools/audio/bne.mjs', '--tex', tex, '--evt', self.pe,
+                           '--out', out, '--json'], BEIMING_PYTHON=sys.executable)
+                if valid:
+                    self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+                    self.assertTrue(os.path.isfile(out))
+                else:
+                    self.assertEqual(r.returncode, 2, (r.stdout, r.stderr))
+                    env = H.envelope(r)
+                    self.assertEqual(env['exitCode'], 2)
+                    self.assertEqual(env['error']['code'], 'usage.bad-pack')
+                    self.assertFalse(os.path.exists(out))
+
+    def test_fg_raw_ref_values(self):
+        for value in (np.nan, np.inf, -np.inf):
+            with self.subTest(value=value):
+                for fg in (fg_packed(3, [(value, 2)], dtype=np.float64),
+                           fg_packed(3, [(0, 2)], partner=value, dtype=np.float64)):
+                    with self.assertRaisesRegex(ValueError, '有限整数'):
+                        render.fg_unpack(fg)
+        fg = fg_packed(3, [(0, 2)], partner=0).astype(np.uint64)
+        fg[7 + 4] = 2 ** 64 - 1  # v3 头之后的伴音号，转 int64 会绕回 -1
+        with self.assertRaisesRegex(ValueError, '模板号'):
+            render.fg_unpack(fg)
+
+        # float16 能精确表示最后一个索引 2048，但不能精确表示模板数 2049。
+        fg = np.array([3, 2049, 12, 1, 0, 0, 0] + FG_TABLE * 2049 + [5.5, 2048, 2, 350, 128, 128, 20], np.float32)
+        out = render.fg_unpack(fg)
+        np.testing.assert_array_equal(out['fg_tr'][0, :2], [5, 2048])  # 非引用字段仍按旧契约截断
+        render._check_fg_refs({**out, 'fg_tr': out['fg_tr'].astype(np.float16)}, 3)
 
     def test_render_negative_inputs(self):
         with self.assertRaises(ValueError):

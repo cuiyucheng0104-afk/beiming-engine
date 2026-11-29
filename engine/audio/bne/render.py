@@ -1162,24 +1162,8 @@ def _fg_fail(msg):
     raise ValueError(f"fg 前景层数据非法：{msg}")
 
 
-def _unpack3(b):
-    if len(b) < 7:
-        _fg_fail("v3 头不足 7 项")
-    ver, K, P, ntr, hk, nb, fl = (int(v) for v in b[:7])
-    p = 7
-    out = {"fg_ver": 3}
-    if P != P_CT or K < 0 or ntr < 0 or hk not in (0, 1) or nb < 0:
-        _fg_fail("头参数非法")
-    if K:
-        if p + K * _TCOL > len(b):
-            _fg_fail("模板表截断")
-        T = b[p:p + K * _TCOL].reshape(K, _TCOL)
-        p += K * _TCOL
-        out.update(fg_c0=T[:, 0], fg_cd=T[:, 1], fg_cl=T[:, 2], fg_ct=T[:, 3], fg_cq=T[:, 4:6], fg_cs=T[:, 6:14], fg_cf=T[:, 14:14 + P], fg_ca=T[:, 14 + P:])
-    if p + 7 * ntr > len(b):
-        _fg_fail("串表截断")
-    out["fg_tr"] = b[p:p + 7 * ntr].reshape(ntr, 7)
-    p += 7 * ntr
+def _unpack3(b, out, K, ntr, hk, nb, fl):
+    p = 0
 
     def by(nby):
         nw = (nby + 1) // 2
@@ -1248,23 +1232,36 @@ def _unpack3(b):
     return out
 
 
+def _check_fg_ref_values(refs, count, *, partner=False, knock=False):
+    kind = refs.dtype.kind
+    if (kind not in "biuf" or
+            (kind == "f" and (not np.isfinite(refs).all() or (refs != np.trunc(refs)).any()))):
+        _fg_fail("串表和伴音的模板号必须为有限整数")
+    if kind == "f":
+        count = np.float64(count)  # 不让 float16 引用把模板数舍入到较小的整数
+    bad = refs >= count if partner else (refs < 0) | (refs >= count)
+    if knock:
+        bad &= refs != 255
+    if bad.any():
+        _fg_fail(f"串表的模板号不在模板表内（模板数 {count}）")
+
+
 def fg_unpack(b):
-    """fg int16 数组 → fg_* 字段（int64，数值与打包前逐个相同）。坏数据抛 ValueError。"""
-    b = np.asarray(b, np.int64)
+    """fg 数组 → fg_* 字段（int64）。模板引用在整数转换前校验。"""
+    b = np.asarray(b)
     if b.ndim != 1 or len(b) < 1:
         _fg_fail("数据为空或维度非法")
-    ver = int(b[0])
-    if ver == 3:
-        return _unpack3(b)
-    if ver not in (1, 2):
+    ver = int(b[:1].astype(np.int64)[0])
+    if ver not in (1, 2, 3):
         _fg_fail("布局版本不符")
-    hdr = 6 if ver == 2 else 5
+    hdr = 4 + ver
     if len(b) < hdr:
-        _fg_fail("头长度不足")
-    ver, K, P, ntr, hk = (int(v) for v in b[:5])
-    nb = int(b[5]) if ver == 2 else 0
+        _fg_fail("v3 头不足 7 项" if ver == 3 else "头长度不足")
+    head = b[:hdr].astype(np.int64)
+    _, K, P, ntr, hk = (int(v) for v in head[:5])
+    nb = int(head[5]) if ver != 1 else 0
     p = hdr
-    nc = 7 if ver == 2 else 6
+    nc = 6 if ver == 1 else 7
     out = {"fg_ver": ver}
     if P != P_CT or K < 0 or ntr < 0 or hk not in (0, 1) or nb < 0:
         _fg_fail("头参数非法")
@@ -1272,12 +1269,19 @@ def fg_unpack(b):
         if p + K * _TCOL > len(b):
             _fg_fail("模板表截断")
         T = b[p:p + K * _TCOL].reshape(K, _TCOL)
+        _check_fg_ref_values(T[:, 4], K, partner=True)
+        T = T.astype(np.int64)
         p += K * _TCOL
         out.update(fg_c0=T[:, 0], fg_cd=T[:, 1], fg_cl=T[:, 2], fg_ct=T[:, 3], fg_cq=T[:, 4:6], fg_cs=T[:, 6:14], fg_cf=T[:, 14:14 + P], fg_ca=T[:, 14 + P:])
     if p + nc * ntr > len(b):
         _fg_fail("串表截断")
-    out["fg_tr"] = b[p:p + nc * ntr].reshape(ntr, nc)
-    p += nc * ntr
+    tr = b[p:p + nc * ntr].reshape(ntr, nc)
+    _check_fg_ref_values(tr[:, 1], K, knock=ver == 1)
+    out["fg_tr"] = tr.astype(np.int64)
+    b = b[p + nc * ntr:].astype(np.int64)
+    if ver == 3:
+        return _unpack3(b, out, K, ntr, hk, nb, int(head[6]))
+    p = 0
     if hk:
         if p + 28 > len(b):
             _fg_fail("敲击头截断")
@@ -1489,21 +1493,16 @@ def _check_fg_refs(z, version):
     """进入渲染前验证串表的模板引用（否则越界模板号会漏出 IndexError，负数会静默取到倒数的模板）。
     v1 的模板号 255 = 敲击串标记，不引用模板（v2/v3 的脚步走 fg_kh，串表模板号没有标记）；伴音号 -1 = 无伴音。"""
     count = len(z.get("fg_c0", ()))
-    refs = partners = np.zeros(0, np.int64)
     if "fg_tr" in z and len(z["fg_tr"]):
         tr = np.asarray(z["fg_tr"])
         if tr.ndim != 2 or tr.shape[1] < 2:
             _fg_fail("串表形状非法")
-        refs = tr[:, 1].astype(np.int64)               # 与渲染的 int(k) 同一取值
-        if version not in (2, 3):
-            refs = refs[refs != 255]
+        _check_fg_ref_values(tr[:, 1], count, knock=version not in (2, 3))
     if "fg_cq" in z and len(z["fg_cq"]):
         cq = np.asarray(z["fg_cq"])
         if cq.ndim != 2 or cq.shape[1] < 1:
             _fg_fail("伴音表形状非法")
-        partners = cq[:, 0].astype(np.int64)
-    if ((refs < 0) | (refs >= count)).any() or (partners >= count).any():
-        _fg_fail(f"串表的模板号不在模板表内（模板数 {count}）")
+        _check_fg_ref_values(cq[:, 0], count, partner=True)
 
 
 def fg_render(z, n, seed=None):
