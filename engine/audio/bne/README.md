@@ -46,7 +46,7 @@ x = ms_to_lr(y, s)                    # (n, 2) float32 立体声
 - 8 个 `np.random.default_rng` 种子偏移：激励 `seed + crc32(kind+str(p|rate)) % 100000`、
   侧声道 `seed+99`、tile2 主流 `seed+0x7115`、事件备选 `seed+0x7117`、fg 槽位 `seed+0x7118`、
   下滑音 `seed+0x61C`、fg 主流 `uint32(seed)+uint32(0x8F6)`、fg 自然度 `uint32(seed)+uint32(0x51A)`。
-- 跨机器逐位一致要求同版本 numpy/scipy 且 BLAS 单线程（`OPENBLAS_NUM_THREADS=1` 等）。
+- 逐位核验时记录 numpy/scipy、BLAS 版本及实际线程数。本机的四个冻结包在 OpenBLAS 4 线程下与基线逐位一致。A05 在单线程下的哈希与 4 线程不同，核对该基线时请使用 4 线程。
 
 ## am 周期调幅
 
