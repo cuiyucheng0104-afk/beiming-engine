@@ -20,10 +20,7 @@ import tempfile
 from engine.audio import _cli, _env
 
 stage, scratch = sys.argv[1:]
-repeat = stage in ('cleanup', 'cli-cleanup')
 child_code = 'print("child-ready", flush=True); print(input())'
-if repeat:
-    child_code = 'import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); ' + child_code
 command = [sys.executable, '-c', child_code]
 child = None
 round_no = 0
@@ -56,7 +53,7 @@ class ObservedPopen(subprocess.Popen):
                 checkpoint()
 
     def communicate(self, *args, **kw):
-        if self is child and stage in ('communicate', 'cleanup', 'cli-cleanup', 'cli-int', 'cli-term'):
+        if self is child and stage in ('communicate', 'cli-int', 'cli-term'):
             checkpoint()
         return super().communicate(*args, **kw)
 
@@ -73,35 +70,14 @@ def assert_reaped():
             print('not reaped', flush=True)
 
 
-kill_tree = _env.kill_tree
-send_signal = os.kill
-signals_sent = []
-
-
 def seal():
-    # 管理流程的结论已定：之后到达的游离取消信号（共享 CI 上的 pid 复用、组信号误伤等协议外来源）
-    # 不再改变退出码——_cli.run 收尾时会恢复原处理器，那个窗口里 SIGTERM 的默认动作会把 143 打成 -15
+    # 只隔离已返回或已向外抛出之后的取证。
     for s in (signal.SIGTERM, signal.SIGINT):
         signal.signal(s, signal.SIG_IGN)
 
 
-def observe_signal(pid, sig):
-    if child is not None and pid == child.pid:
-        signals_sent.append(sig)
-        if repeat and sig == signal.SIGTERM:
-            checkpoint()
-    return send_signal(pid, sig)
-
-
-def short_cleanup(p):
-    kill_tree(p, grace=0.1)
-
-
 def main(*_):
     with tempfile.TemporaryDirectory(dir=scratch):
-        if stage == 'cli-cleanup':
-            # 清理回调中也要合并后续取消。
-            _[1].on_cleanup(checkpoint)
         result = _env.run(command, input='done\n', capture_output=True, text=True)
         assert (result.returncode, result.stdout, result.stderr) == (0, 'done\n', '')
         if not stage.startswith('cli-'):
@@ -109,17 +85,12 @@ def main(*_):
 
 
 subprocess.Popen = ObservedPopen
-if repeat:
-    _env.kill_tree = short_cleanup
-    os.kill = observe_signal
 signal.signal(signal.SIGUSR1, lambda *_: os.write(1, b'unrelated\n'))
 try:
     if stage.startswith('cli-'):
         code = _cli.run(main, _cli.ArgumentParser(prog='probe'), argv=['--json'])
         seal()
         assert_reaped()
-        if repeat:
-            print('signals', *map(int, signals_sent), flush=True)
         raise SystemExit(code)
     _env.exit_on_sigterm()
     try:
@@ -127,8 +98,6 @@ try:
     except SystemExit:
         seal()
         assert_reaped()
-        if repeat:
-            print('signals', *map(int, signals_sent), flush=True)
         raise
     seal()
 finally:
@@ -173,6 +142,7 @@ class AudioRunSignals(unittest.TestCase):
             with self.subTest(stage=stage):
                 code, out, err = self.run_probe(stage, signal.SIGTERM)
                 self.assertEqual(err, b'')
+                self.assertEqual(code, 143)
                 if stage == 'before_spawn' and out == b'no child\n':
                     continue
                 self.assertEqual((code, out), (143, b'reaped -15\n'))
@@ -188,16 +158,76 @@ class AudioRunSignals(unittest.TestCase):
     def test_unrelated_signal_runs_during_launch_and_afterward(self):
         self.assertEqual(self.run_probe('after_spawn', signal.SIGUSR1), (0, b'unrelated\n', b''))
 
+    def assert_receipts(self, entry, sequence, expected, child=-9):
+        read_fd, write_fd = os.pipe()
+        probe = Path(__file__).with_name('_cancel_probe.py')
+        with os.fdopen(read_fd, 'rb', buffering=0) as events, os.fdopen(write_fd, 'wb') as writer, \
+                tempfile.TemporaryDirectory() as scratch, subprocess.Popen(
+                    [sys.executable, str(probe), entry, scratch, str(write_fd), *(s for s, _ in sequence)],
+                    pass_fds=(write_fd,), start_new_session=True, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE) as parent:
+            writer.close()
+
+            def require(text):
+                with selectors.DefaultSelector() as selector:
+                    selector.register(events, selectors.EVENT_READ)
+                    self.assertTrue(selector.select(4), f'缺少 {text}')
+                    actual = events.readline().decode().rstrip()
+                    self.assertEqual(actual, text, f'缺少 {text}，收到 {actual!r}')
+
+            try:
+                for n, (stage, sig) in enumerate(sequence, 1):
+                    require(f'ready {n} {stage}')
+                    parent.send_signal(sig)
+                    receiver = 'caller' if entry == 'caller-int' and sig == signal.SIGINT else 'ack'
+                    require(f'{receiver} {n} {stage} {sig}')
+                    parent.stdin.write(f'{n}\n'.encode())
+                    parent.stdin.flush()
+                sent = [15, 9] if child == -9 else []
+                callbacks = ['second', 'first'] if entry.startswith('cli') or entry == 'caller-int' else []
+                require(f'result {expected} {child} {sent} {callbacks}')
+                _, err = parent.communicate(timeout=5)
+                self.assertEqual(parent.returncode, expected, err)
+                if callbacks:
+                    self.assertIn(b'callback-marker', err)
+                if entry.startswith('cli-hard'):
+                    self.assertIn(b'hard-marker', err)
+                    self.assertIn(b'SIGTERM', err)
+                    self.assertNotIn(b'signal.sigterm', err)
+            finally:
+                if parent.returncode is None:
+                    try:
+                        os.killpg(parent.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
     def test_repeated_cancel_during_cleanup_completes(self):
-        code, out, err = self.run_probe('cleanup', signal.SIGTERM, rounds=2)
-        self.assertEqual((code, out, err), (143, b'reaped -9\nsignals 15 9\n', b''))
+        self.assert_receipts('audio', [(s, signal.SIGTERM) for s in ('communicate', 'handoff', 'kill', 'wait')], 143)
 
     def test_repeated_cancel_during_cli_cleanup_completes(self):
-        code, out, err = self.run_probe('cli-cleanup', signal.SIGTERM, rounds=3)
-        ctx = f'探针输出：out={out!r} err={err!r}'      # 偶发失败时在 CI 日志里保留现场
-        self.assertEqual(code, 143, ctx)
-        self.assertIn(b'reaped -9\nsignals 15 9\n', out, ctx)
-        self.assertIn(b'signal.sigterm', err, ctx)
+        self.assert_receipts('cli', [(s, signal.SIGTERM) for s in ('communicate', 'term', 'callbacks', 'callback')], 143)
+
+    def test_first_managed_signal_survives_handoff_escalation_and_wait(self):
+        for first, second, code in ((signal.SIGTERM, signal.SIGINT, 143), (signal.SIGINT, signal.SIGTERM, 130)):
+            for stage in ('constructing', 'handoff', 'kill', 'wait'):
+                with self.subTest(first=first, stage=stage):
+                    self.assert_receipts('audio', [('launched', first), (stage, second)], code)
+
+    def test_communicate_unwind_before_cleanup_and_hard_errors(self):
+        self.assert_receipts('audio', [('communicate', signal.SIGTERM), ('unwind', signal.SIGINT)], 143)
+        self.assert_receipts('retry-wait', [('communicate', signal.SIGTERM)], 143)
+        for entry in ('audio-hard-wait', 'cli-hard-wait', 'audio-hard-kill', 'cli-hard-kill'):
+            with self.subTest(entry=entry):
+                self.assert_receipts(entry, [('communicate', signal.SIGTERM)], 1)
+
+    def test_caller_int_during_term_callback(self):
+        self.assert_receipts('caller-int', [('communicate', signal.SIGTERM), ('callback', signal.SIGINT)], 143)
+
+    def test_creation_failure_and_completed_child(self):
+        self.assert_receipts('audio', [('before', signal.SIGTERM)], 143)
+        self.assert_receipts('missing', [], 0, None)
+        self.assert_receipts('missing-term', [('before', signal.SIGTERM)], 143, None)
+        self.assert_receipts('audio', [('completed', signal.SIGTERM)], 143, 0)
 
     def test_cli_entry_interrupt_codes(self):
         for stage, sig, expected in (('cli-term', signal.SIGTERM, 143), ('cli-int', signal.SIGINT, 130)):
@@ -210,61 +240,24 @@ class AudioRunSignals(unittest.TestCase):
 @unittest.skipUnless(hasattr(signal, 'siginterrupt') and hasattr(signal, 'pthread_sigmask'),
                      '需要 POSIX 的 siginterrupt / pthread_sigmask')
 class AudioRunSignalState(unittest.TestCase):
-    def test_handlers_mask_and_restart_behavior_survive_run(self):
-        """run() 不触碰调用者的信号状态：处理器对象、siginterrupt(False) 的重启行为、屏蔽字在返回后原样。"""
-        import ctypes
-        import threading
-        import time
-
-        libc = ctypes.CDLL(None, use_errno=True)
-        buf = ctypes.create_string_buffer(64)
-
-        def restart_works(sig):
-            r, w = os.pipe()
-            try:
-                def sender():
-                    time.sleep(0.15)
-                    os.kill(os.getpid(), sig)
-                    time.sleep(0.35)
-                    os.write(w, b'x')
-                t = threading.Thread(target=sender)
-                t.start()
-                ctypes.set_errno(0)
-                n = libc.read(r, buf, 64)
-                t.join()
-                return n == 1
-            finally:
-                os.close(r)
-                os.close(w)
-
-        def h(_s, _f):
-            pass
-
-        old_term, old_hup = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)
-        signal.signal(signal.SIGTERM, h)          # 第三方可调用处理器：保留对象与语义
-        signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        signal.siginterrupt(signal.SIGTERM, False)
-        mask_before = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    def test_external_handlers_mask_and_child_inheritance(self):
+        sig = signal.SIGUSR1
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, {sig})
+        old_hup = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        mask = before | {sig}
+        handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+        child = 'import signal; print(int(signal.SIGUSR1 in signal.pthread_sigmask(signal.SIG_BLOCK, set())), int(signal.getsignal(signal.SIGHUP) == signal.SIG_IGN))'
         try:
-            self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
-            self.assertTrue(restart_works(signal.SIGTERM), '前置：siginterrupt(False) 应让阻塞 read 重启')
-
-            _env.run([sys.executable, '-c', 'pass'])
-            self.assertIs(signal.getsignal(signal.SIGTERM), h)
-            self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
-            self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
-            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, set()), mask_before)
-            self.assertTrue(restart_works(signal.SIGTERM), '正常返回后重启行为应与调用前一致')
-
+            result = _env.run([sys.executable, '-c', child], capture_output=True, text=True)
+            self.assertEqual((result.returncode, result.stdout), (0, '1 1\n'))
             with self.assertRaises(subprocess.TimeoutExpired):
-                _env.run([sys.executable, '-c', 'import time; time.sleep(30)'], timeout=0.2)
-            self.assertIs(signal.getsignal(signal.SIGTERM), h)
-            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, set()), mask_before)
-            self.assertTrue(restart_works(signal.SIGTERM), '异常返回后重启行为应与调用前一致')
+                _env.run([sys.executable, '-c', 'import signal; signal.pause()'], timeout=0.1)
+            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, set()), mask)
+            for s, h in handlers.items():
+                self.assertIs(signal.getsignal(s), h)
         finally:
-            signal.signal(signal.SIGTERM, old_term)
-            signal.siginterrupt(signal.SIGTERM, True)
             signal.signal(signal.SIGHUP, old_hup)
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
     def test_run_from_non_main_thread(self):
         """非主线程：不碰任何信号接口，正常与取消路径都不报 ValueError。"""

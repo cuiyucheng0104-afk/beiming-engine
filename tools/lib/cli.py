@@ -37,7 +37,7 @@ import signal
 import sys
 import threading
 import traceback
-from contextlib import ExitStack
+from contextlib import contextmanager
 
 __all__ = ['EXIT', 'EXIT_MEANING', 'CliError', 'ArgumentParser', 'envelope', 'exit_code_for', 'run']
 
@@ -90,44 +90,132 @@ class _Terminated(BaseException):
     pass
 
 
-class CancelHandler:
-    """可协作的取消处理器：受管代码段用 ``with h.defer():`` 暂存信号、出段时按序重放。
+class CleanupError(RuntimeError):
+    """清理或归还信号处理器失败。保留原始错误与已收到的首信号。"""
 
-    协作状态只在这个对象上（主线程的受管调用生命周期内），不临时替换处理器：
-    调用者的 siginterrupt 策略、屏蔽字与子进程继承的信号状态都不被触碰。
-    暂存期间同信号多次到达只记一次（取消已是既成事实，重放一次就够）。
-    """
+    def __init__(self, signum, error):
+        self.signum = signum
+        self.error = error
+        prefix = f'收到 {signal.Signals(signum).name}，' if signum else ''
+        super().__init__(f'{prefix}清理失败：{error}')
+
+
+class CancelHandler:
+    """一次安装共用一个首因。首次收件可打断工作；其后的信号不能打断交接、回收或回调。"""
 
     def __init__(self, fire):
         self._fire = fire
-        self._defer_to = None
+        self._first = {}
+        self._held = False
+        self._delivered = False
+
+    @property
+    def signum(self):
+        first = self._first.get('signal')
+        return first[0] if first else None
 
     def __call__(self, signum, frame):
-        if self._defer_to is not None:
-            self._defer_to(signum, frame)
+        receipt = (signum,)
+        if self._first.setdefault('signal', receipt) is receipt and not self._held:
+            self.deliver()
+
+    def deliver(self):
+        if self.signum and not self._delivered:
+            self._delivered = True
+            self._fire(self.signum)
+
+    @contextmanager
+    def hold(self):
+        previous = self._held
+        try:
+            self._held = True
+            yield
+        finally:
+            self._held = previous
+            if not previous and not isinstance(sys.exc_info()[1], CleanupError):
+                self.deliver()
+
+    @contextmanager
+    def interruptible(self):
+        previous = self._held
+        try:
+            self._held = False
+            self.deliver()
+            yield
+        finally:
+            self._held = previous
+
+    @contextmanager
+    def installed(self, signals, *, permanent=False):
+        previous = []
+        try:
+            if threading.current_thread() is threading.main_thread():
+                with self.hold():
+                    for sig in signals:
+                        old = signal.getsignal(sig)
+                        if old is None:
+                            continue
+                        restore = _native_restore(sig)
+                        if restore is None:
+                            continue
+                        # 先登记，安装可能在系统调用成功、Python 返回之前被打断。
+                        previous.append((sig, old, restore))
+                        signal.signal(sig, self)
+            self.deliver()
+            yield
+            if permanent:
+                previous.clear()
+        finally:
+            errors = []
+            with self.hold():
+                for sig, old, restore in reversed(previous):
+                    try:
+                        if signal.getsignal(sig) is self:
+                            try:
+                                signal.signal(sig, old)
+                            finally:
+                                if signal.getsignal(sig) is old:
+                                    restore()
+                    except Exception as exc:
+                        errors.append(exc)
+                if errors:
+                    raise CleanupError(self.signum, errors[0]) from errors[0]
+
+
+def _native_restore(sig):
+    """CPython 的 signal.signal 会重置 SA_RESTART。保存 libc 原始动作供归还时原样写回。"""
+    if os.name == 'nt':  # CRT 没有 POSIX sigaction 标志
+        return lambda: None
+    if sys.platform not in ('linux', 'darwin'):
+        return None
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform == 'linux':
+            # glibc 的 sigaction 写回时会自行添加 SA_RESTORER，即使原来是全零的 SIG_DFL。
+            # 这里按已知 Linux UAPI 直接往返 rt_sigaction。未知 ABI 保留调用者的动作。
+            abi = (os.uname().machine, ctypes.sizeof(ctypes.c_void_p))
+            number = {('x86_64', 8): 13, ('aarch64', 8): 134, ('riscv64', 8): 134,
+                      ('i686', 4): 174, ('armv7l', 4): 174}.get(abi)
+            if number is None:
+                return None
+
+            def action(signum, new, old):
+                return libc.syscall(number, signum, new, old, ctypes.c_size_t(8))
         else:
-            self._fire(signum, frame)
+            action = libc.sigaction
+    except (AttributeError, OSError):
+        return None
+    # 内核动作与 Darwin 的 struct sigaction 均放入对齐缓冲区，字段由读取它的同一接口写回。
+    saved = (ctypes.c_ulong * 128)()
+    if action(sig, None, ctypes.byref(saved)) != 0:
+        return None
 
-    def defer(self):
-        return _Defer(self)
-
-
-class _Defer:
-    def __init__(self, handler):
-        self._handler = handler
-        self._calls = []
-
-    def __enter__(self):
-        self._outer = self._handler._defer_to
-        self._handler._defer_to = lambda s, f: self._calls.append((s, f))
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        self._handler._defer_to = self._outer
-        calls, self._calls = self._calls, []
-        for signum, frame in calls:          # 嵌套时先转交给外层暂存；最外层重放给处理器
-            self._handler(signum, frame)
-        return False
+    def restore():
+        if action(sig, ctypes.byref(saved), None) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+    return restore
 
 
 def cooperative_cancel(sig):
@@ -252,12 +340,18 @@ class _Context:
         return lambda: self._cleanups.remove(fn) if fn in self._cleanups else None
 
     def run_cleanups(self):
+        failure = None
         while self._cleanups:
             fn = self._cleanups.pop()
             try:
                 fn()
-            except Exception as exc:  # 清理失败只报告，不掩盖原错误
+            except CleanupError as exc:
+                if failure is None:
+                    failure = exc
+            except Exception as exc:  # 普通回调错误只报告，继续执行其余回调
                 print(f'清理失败：{exc}', file=self._stderr)
+        if failure is not None:
+            raise failure
 
 
 def run(main, parser, argv=None, command=None, stdout=None, stderr=None):
@@ -297,65 +391,41 @@ def run(main, parser, argv=None, command=None, stdout=None, stderr=None):
 
     ctx = _Context(args, command, stdout, stderr)
 
-    def _on_term(signum, frame):
+    def _on_term(signum):
         raise _Terminated()
 
-    def _on_int(signum, frame):
-        raise KeyboardInterrupt()
-
-    installed = []
-    for sig, handler in ((signal.SIGTERM, CancelHandler(_on_term)), (signal.SIGINT, CancelHandler(_on_int))):
-        try:
-            previous = signal.getsignal(sig)
-            signal.signal(sig, handler)
-            installed.append((sig, previous))
-        except (ValueError, OSError):  # 非主线程或平台不支持
-            pass
-    try:
+    def invoke():
         result = main(args, ctx)
-        if result is None:
-            return finish(EXIT.OK)
-        if isinstance(result, int):
-            return finish(result)
-        code = result.get('exitCode')
+        if result is None or isinstance(result, int):
+            return (EXIT.OK if result is None else result,)
         error = result.get('error')
+        code = result.get('exitCode')
         if code is None:
             code = exit_code_for(error['code']) if error else EXIT.OK
         ctx.warnings.extend(_norm_warning(w) for w in result.get('warnings', []))
-        return finish(code, error, result.get('data'), result.get('outputs'), result.get('runJson'))
+        return code, error, result.get('data'), result.get('outputs'), result.get('runJson')
+
+    handler = CancelHandler(_on_term)
+    try:
+        with handler.hold(), handler.installed((signal.SIGTERM,)):
+            try:
+                with handler.interruptible():
+                    response = invoke()
+            except BaseException:
+                ctx.run_cleanups()
+                raise
+        return finish(*response)
     except CliError as e:
-        ctx.run_cleanups()
         return finish(e.exit_code, e, e.data)
     except KeyboardInterrupt:
-        _run_cleanups(ctx)
         return finish(EXIT.SIGINT, CliError('signal.sigint', '收到 SIGINT，已停止并清理'))
     except _Terminated:
-        _run_cleanups(ctx)
-        return finish(EXIT.SIGTERM, CliError('signal.sigterm', '收到 SIGTERM，已停止并清理'))
-    except Exception as exc:  # 未预期的错误
         ctx.run_cleanups()
+        return finish(EXIT.SIGTERM, CliError('signal.sigterm', '收到 SIGTERM，已停止并清理'))
+    except Exception as exc:
         if os.environ.get('BEIMING_DEBUG'):
             traceback.print_exc(file=stderr)
             hint = None
         else:
             hint = '设环境变量 BEIMING_DEBUG=1 重跑可看到堆栈；仍出错请把命令与输出一起报告'
         return finish(EXIT.FAILURE, CliError('failure.internal', f'内部错误：{exc}', hint=hint))
-    finally:
-        for sig, previous in reversed(installed):
-            try:
-                signal.signal(sig, previous)
-            except (ValueError, OSError):
-                pass
-
-
-def _run_cleanups(ctx):
-    """取消已成立：清理期间把后续取消合并成一次（幂等），清理全部跑完再按原取消的退出码收尾。"""
-    try:
-        with ExitStack() as stack:
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                h = cooperative_cancel(sig)
-                if h is not None:
-                    stack.enter_context(h.defer())
-            ctx.run_cleanups()
-    except (_Terminated, KeyboardInterrupt):
-        pass

@@ -29,7 +29,7 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import nullcontext
 
 
 def _pick(name, default):
@@ -91,39 +91,34 @@ def utf8_stdio():
             pass
 
 
-def _defer_cancel(stack):
-    """进入仓库管理的协作取消处理器（tools/lib/cli.py 的 CancelHandler）的暂存段。
-
-    只认 exit_on_sigterm / _cli.run 安装的处理器：SIG_DFL、SIG_IGN 和第三方处理器
-    不暂存、不替换，调用者的 siginterrupt 策略与信号屏蔽字全程不变。
-    """
-    from . import _cli
-    for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, 'SIGHUP', None)):
-        if sig is None:
-            continue
-        h = _cli._lib.cooperative_cancel(sig)
-        if h is not None:
-            stack.enter_context(h.defer())
-
-
 def run(cmd, timeout=None, input=None, capture_output=False, **kw):
+    from . import _cli
     if capture_output:
         kw['stdout'] = kw['stderr'] = subprocess.PIPE
     kw.setdefault('stdin', subprocess.PIPE if input is not None else subprocess.DEVNULL)
+    handler = _cli._lib.cooperative_cancel(signal.SIGTERM)
+    if handler is None:
+        handler = _cli._lib.cooperative_cancel(signal.SIGINT)
+    if handler is None and hasattr(signal, 'SIGHUP'):
+        handler = _cli._lib.cooperative_cancel(signal.SIGHUP)
     p = None
-    with ExitStack() as child:
+    with handler.hold() if handler else nullcontext():
         try:
-            with ExitStack() as launch:
-                _defer_cancel(launch)           # 启动交接：构造返回、拿到句柄并登记清理后才重放取消
-                p = subprocess.Popen(cmd, **kw)
-                child.enter_context(p)
-            out, err = p.communicate(input, timeout=timeout)
+            p = subprocess.Popen(cmd, **kw)
+            with handler.interruptible() if handler else nullcontext():
+                out, err = p.communicate(input, timeout=timeout)
         except BaseException:
             if p is not None:
-                with ExitStack() as cleanup:
-                    _defer_cancel(cleanup)      # 清理期间的后续取消合并成一次，不影响终止与回收
+                try:
                     kill_tree(p)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise _cli._lib.CleanupError(handler.signum if handler else None, exc) from exc
             raise
+        finally:
+            if p is not None:
+                for stream in (p.stdout, p.stderr, p.stdin):
+                    if stream is not None:
+                        stream.close()
     return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 
 
@@ -177,34 +172,48 @@ def kill_tree(p, grace=5.0):
         try:
             os.kill(pid, 0)
             return True
-        except OSError:                         # 已退出（或 pid 已归别的用户）
+        except ProcessLookupError:              # 进程已经退出
             return False
+    failure = None
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for pid in tree:
             if alive(pid):
                 try:
                     os.kill(pid, sig)
-                except OSError:
+                except ProcessLookupError:
                     pass
+                except OSError as exc:
+                    # 继续处理其余子孙并尝试升级，同时保留首次硬错误。
+                    if failure is None:
+                        failure = exc
         until = time.monotonic() + grace
         while time.monotonic() < until and any(alive(x) for x in tree):
             time.sleep(0.05)
         if not any(alive(x) for x in tree):
             break
-    p.wait()
+    while True:
+        try:
+            p.wait(timeout=grace if failure else None)
+            break
+        except InterruptedError:
+            continue
+        except subprocess.TimeoutExpired:
+            if failure is None:
+                raise
+            break
+    if failure is not None:
+        raise failure
 
 
 def exit_on_sigterm():
     from . import _cli
 
-    def _raise(signum, frame):
+    def _raise(signum):
         raise SystemExit(130 if signum == signal.SIGINT else 143)
-    # 终端 Ctrl+C、关终端（SIGHUP）现在也直接到子进程：照常清理（临时目录不留下），不打 KeyboardInterrupt 堆栈。
-    # 用协作取消处理器安装一次：run() 的启动交接与清理靠它暂存/合并取消，不再临时替换处理器
+
+    signals = [signal.SIGTERM, signal.SIGINT]
+    if hasattr(signal, 'SIGHUP'):
+        signals.append(signal.SIGHUP)
     handler = _cli._lib.CancelHandler(_raise)
-    for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, 'SIGHUP', None)):
-        try:
-            if sig is not None:                     # Windows 没有 SIGHUP
-                signal.signal(sig, handler)
-        except (ValueError, OSError):               # 非主线程，或平台没有这个信号
-            pass
+    with handler.installed(signals, permanent=True):
+        pass
