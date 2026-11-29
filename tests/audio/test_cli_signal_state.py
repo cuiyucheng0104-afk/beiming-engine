@@ -51,6 +51,56 @@ except SystemExit as exc:
 
 @unittest.skipUnless(os.name == 'posix', '需要 POSIX 信号')
 class PublicCliSignals(unittest.TestCase):
+    def test_constructor_error_survives_pending_term_with_caller_owned_int(self):
+        program = '''
+            import errno, io, json, os, signal, sys
+            from engine.audio import _cli, _env
+            mode, missing = sys.argv[1:]
+            marker = FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), missing)
+            if mode == 'exit': marker = SystemExit(73)
+            if mode == 'runtime': marker = RuntimeError('caller-marker')
+            calls, errors, cleanups = [], [], []
+            def caller(sig, frame):
+                calls.append(sig)
+                if mode in ('caller', 'exit', 'runtime'):
+                    raise marker
+            def audit(event, args):
+                if event == 'subprocess.Popen' and args[0] == missing:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    if mode != 'term-only':
+                        os.kill(os.getpid(), signal.SIGINT)
+            signal.signal(signal.SIGINT, caller)
+            sys.addaudithook(audit)
+            def main(args, ctx):
+                ctx.on_cleanup(lambda: cleanups.append(1))
+                ctx.on_cleanup(lambda: cleanups.append(2))
+                try:
+                    _env.run([missing])
+                except BaseException as exc:
+                    errors.append(exc)
+                    raise
+            out = io.StringIO()
+            try:
+                code = _cli.run(main, _cli.ArgumentParser(prog='probe'), ['--json'], stdout=out)
+            except SystemExit as exc:
+                assert mode == 'exit' and exc is marker and exc.code == 73
+            else:
+                assert code == 1 and json.loads(out.getvalue())['error']['code'] == 'failure.internal'
+            assert cleanups == [2, 1] and calls == ([] if mode == 'term-only' else [signal.SIGINT])
+            assert len(errors) == 1
+            if mode in ('real', 'term-only'):
+                assert isinstance(errors[0], FileNotFoundError) and errors[0].errno == errno.ENOENT
+                assert errors[0].filename == missing
+            else:
+                assert errors[0] is marker
+        '''
+        with tempfile.TemporaryDirectory() as td:
+            for mode in ('real', 'caller', 'exit', 'runtime', 'term-only'):
+                with self.subTest(mode=mode):
+                    p = subprocess.run([sys.executable, '-c', textwrap.dedent(program), mode, str(Path(td, 'missing'))],
+                                       capture_output=True, timeout=10)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+
     def test_real_casebook_caller_int(self):
         for mode, code, count in [('default', 130, 0), ('return', 0, 1), ('raise', 73, 1),
                                   ('ignore', 0, 0), ('dfl', -signal.SIGINT, None)]:

@@ -107,7 +107,7 @@ class CancelHandler:
         self._fire = fire
         self._first = {}
         self._held = False
-        self._delivered = False
+        self._settled = False
 
     @property
     def signum(self):
@@ -119,9 +119,15 @@ class CancelHandler:
         if self._first.setdefault('signal', receipt) is receipt and not self._held:
             self.deliver()
 
+    def preserve_launch_error(self):
+        # 构造交接异常的来源未知。INT 不归本处理器时，这笔暂存 TERM 不再重放；
+        # 保留首信号供 kill/wait/归还失败时诊断，不修改正在展开的异常。
+        if self.signum == signal.SIGTERM and cooperative_cancel(signal.SIGINT) is not self:
+            self._settled = True
+
     def deliver(self):
-        if self.signum and not self._delivered:
-            self._delivered = True
+        if self.signum and not self._settled:
+            self._settled = True
             self._fire(self.signum)
 
     @contextmanager

@@ -15,7 +15,7 @@
       取消的交接只对仓库管理的协作处理器（exit_on_sigterm、_cli.run 安装的 CancelHandler）成立：子进程构造期间
       暂存取消、拿到句柄后重放，清理期间的后续取消合并成一次，终止与回收一定完成。默认、忽略与第三方处理器
       不暂存也不替换：调用者的处理器对象、siginterrupt 重启策略与信号屏蔽字在调用前后都不变；
-      第三方异步异常恰好落在 Popen 构造内部时不新增保证（与历史行为一致）
+      INT 归调用者时，构造交接抛出的异常原样传播，不用暂存的 TERM 替换；未取得句柄不代表未创建或已回收子进程。
   kill_tree(popen, grace=5) → 结束 popen 和它的全部子孙：先按父子关系取下整棵树（Linux 读 /proc，其余用 ps；要在中间一层
       退出、孙进程被系统收养之前取），逐个 SIGTERM，grace 秒后还在的 SIGKILL（同 tools/film/lib/proc.mjs 的 treeOf）；
       Windows：taskkill /T /F
@@ -102,12 +102,16 @@ def run(cmd, timeout=None, input=None, capture_output=False, **kw):
     if handler is None and hasattr(signal, 'SIGHUP'):
         handler = _cli._lib.cooperative_cancel(signal.SIGHUP)
     p = None
+    launching = True
     with handler.hold() if handler else nullcontext():
         try:
             p = subprocess.Popen(cmd, **kw)
             with handler.interruptible() if handler else nullcontext():
+                launching = False
                 out, err = p.communicate(input, timeout=timeout)
         except BaseException:
+            if launching and handler is not None:
+                handler.preserve_launch_error()
             if p is not None:
                 try:
                     kill_tree(p)
