@@ -35,7 +35,9 @@ import os
 import re
 import signal
 import sys
+import threading
 import traceback
+from contextlib import ExitStack
 
 __all__ = ['EXIT', 'EXIT_MEANING', 'CliError', 'ArgumentParser', 'envelope', 'exit_code_for', 'run']
 
@@ -86,6 +88,61 @@ class CliError(Exception):
 
 class _Terminated(BaseException):
     pass
+
+
+class CancelHandler:
+    """可协作的取消处理器：受管代码段用 ``with h.defer():`` 暂存信号、出段时按序重放。
+
+    协作状态只在这个对象上（主线程的受管调用生命周期内），不临时替换处理器：
+    调用者的 siginterrupt 策略、屏蔽字与子进程继承的信号状态都不被触碰。
+    暂存期间同信号多次到达只记一次（取消已是既成事实，重放一次就够）。
+    """
+
+    def __init__(self, fire):
+        self._fire = fire
+        self._defer_to = None
+
+    def __call__(self, signum, frame):
+        if self._defer_to is not None:
+            self._defer_to(signum, frame)
+        else:
+            self._fire(signum, frame)
+
+    def defer(self):
+        return _Defer(self)
+
+
+class _Defer:
+    def __init__(self, handler):
+        self._handler = handler
+        self._calls = []
+
+    def __enter__(self):
+        self._outer = self._handler._defer_to
+        self._handler._defer_to = lambda s, f: self._calls.append((s, f))
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._handler._defer_to = self._outer
+        calls, self._calls = self._calls, []
+        for signum, frame in calls:          # 嵌套时先转交给外层暂存；最外层重放给处理器
+            self._handler(signum, frame)
+        return False
+
+
+def cooperative_cancel(sig):
+    """主线程上 sig 的当前处理器是仓库管理的 CancelHandler 时返回它，否则 None。
+
+    默认、忽略和第三方处理器都不是协作对象：受管代码段不替它们做任何暂存，
+    它们的语义（包括 siginterrupt 重启行为）原样保留。
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    try:
+        h = signal.getsignal(sig)
+    except (ValueError, OSError):
+        return None
+    return h if isinstance(h, CancelHandler) else None
 
 
 _ARGPARSE_PATTERNS = [
@@ -239,15 +296,21 @@ def run(main, parser, argv=None, command=None, stdout=None, stderr=None):
         return e.code if isinstance(e.code, int) else 0
 
     ctx = _Context(args, command, stdout, stderr)
-    previous = signal.getsignal(signal.SIGTERM)
 
     def _on_term(signum, frame):
         raise _Terminated()
 
-    try:
-        signal.signal(signal.SIGTERM, _on_term)
-    except (ValueError, OSError):  # 非主线程或平台不支持
-        previous = None
+    def _on_int(signum, frame):
+        raise KeyboardInterrupt()
+
+    installed = []
+    for sig, handler in ((signal.SIGTERM, CancelHandler(_on_term)), (signal.SIGINT, CancelHandler(_on_int))):
+        try:
+            previous = signal.getsignal(sig)
+            signal.signal(sig, handler)
+            installed.append((sig, previous))
+        except (ValueError, OSError):  # 非主线程或平台不支持
+            pass
     try:
         result = main(args, ctx)
         if result is None:
@@ -264,10 +327,10 @@ def run(main, parser, argv=None, command=None, stdout=None, stderr=None):
         ctx.run_cleanups()
         return finish(e.exit_code, e, e.data)
     except KeyboardInterrupt:
-        ctx.run_cleanups()
+        _run_cleanups(ctx)
         return finish(EXIT.SIGINT, CliError('signal.sigint', '收到 SIGINT，已停止并清理'))
     except _Terminated:
-        ctx.run_cleanups()
+        _run_cleanups(ctx)
         return finish(EXIT.SIGTERM, CliError('signal.sigterm', '收到 SIGTERM，已停止并清理'))
     except Exception as exc:  # 未预期的错误
         ctx.run_cleanups()
@@ -278,8 +341,21 @@ def run(main, parser, argv=None, command=None, stdout=None, stderr=None):
             hint = '设环境变量 BEIMING_DEBUG=1 重跑可看到堆栈；仍出错请把命令与输出一起报告'
         return finish(EXIT.FAILURE, CliError('failure.internal', f'内部错误：{exc}', hint=hint))
     finally:
-        if previous is not None:
+        for sig, previous in reversed(installed):
             try:
-                signal.signal(signal.SIGTERM, previous)
+                signal.signal(sig, previous)
             except (ValueError, OSError):
                 pass
+
+
+def _run_cleanups(ctx):
+    """取消已成立：清理期间把后续取消合并成一次（幂等），清理全部跑完再按原取消的退出码收尾。"""
+    try:
+        with ExitStack() as stack:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                h = cooperative_cancel(sig)
+                if h is not None:
+                    stack.enter_context(h.defer())
+            ctx.run_cleanups()
+    except (_Terminated, KeyboardInterrupt):
+        pass

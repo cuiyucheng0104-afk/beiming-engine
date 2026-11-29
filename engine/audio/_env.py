@@ -11,7 +11,11 @@
   run(cmd, timeout=None, input=None, capture_output=False, **Popen 参数) → CompletedProcess
       subprocess.run 的替身：子进程留在调用方的进程组里（对整组发的 Ctrl+C、SIGHUP、SIGKILL 一起收到，不会被系统收养后
       接着跑），stdin 默认接空设备；超时（抛 subprocess.TimeoutExpired）、Ctrl+C、SIGTERM（由 exit_on_sigterm 或 cli.run
-      转成异常）或任何异常时，连同它起的孙进程（sh → ffmpeg）一起结束再把异常抛上去，不留孤儿进程
+      转成异常）或任何异常时，连同它起的孙进程（sh → ffmpeg）一起结束再把异常抛上去，不留孤儿进程。
+      取消的交接只对仓库管理的协作处理器（exit_on_sigterm、_cli.run 安装的 CancelHandler）成立：子进程构造期间
+      暂存取消、拿到句柄后重放，清理期间的后续取消合并成一次，终止与回收一定完成。默认、忽略与第三方处理器
+      不暂存也不替换：调用者的处理器对象、siginterrupt 重启策略与信号屏蔽字在调用前后都不变；
+      第三方异步异常恰好落在 Popen 构造内部时不新增保证（与历史行为一致）
   kill_tree(popen, grace=5) → 结束 popen 和它的全部子孙：先按父子关系取下整棵树（Linux 读 /proc，其余用 ps；要在中间一层
       退出、孙进程被系统收养之前取），逐个 SIGTERM，grace 秒后还在的 SIGKILL（同 tools/film/lib/proc.mjs 的 treeOf）；
       Windows：taskkill /T /F
@@ -24,7 +28,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import threading
 import time
 from contextlib import ExitStack
 
@@ -88,35 +91,38 @@ def utf8_stdio():
             pass
 
 
+def _defer_cancel(stack):
+    """进入仓库管理的协作取消处理器（tools/lib/cli.py 的 CancelHandler）的暂存段。
+
+    只认 exit_on_sigterm / _cli.run 安装的处理器：SIG_DFL、SIG_IGN 和第三方处理器
+    不暂存、不替换，调用者的 siginterrupt 策略与信号屏蔽字全程不变。
+    """
+    from . import _cli
+    for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, 'SIGHUP', None)):
+        if sig is None:
+            continue
+        h = _cli._lib.cooperative_cancel(sig)
+        if h is not None:
+            stack.enter_context(h.defer())
+
+
 def run(cmd, timeout=None, input=None, capture_output=False, **kw):
     if capture_output:
         kw['stdout'] = kw['stderr'] = subprocess.PIPE
     kw.setdefault('stdin', subprocess.PIPE if input is not None else subprocess.DEVNULL)
     p = None
-    pending = []
-
     with ExitStack() as child:
         try:
-            try:
-                with ExitStack() as handlers:
-                    if threading.current_thread() is threading.main_thread():
-                        # 暂存 Python 信号回调，避免子进程继承屏蔽字。
-                        for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, 'SIGHUP', None)):
-                            if sig is None:
-                                continue
-                            previous = signal.getsignal(sig)
-                            if callable(previous):
-                                handlers.callback(signal.signal, sig, previous)
-                                signal.signal(sig, lambda s, f, handler=previous: pending.append((handler, s, f)))
-                    p = subprocess.Popen(cmd, **kw)
-                    child.enter_context(p)
-            finally:
-                for handler, signum, frame in pending:
-                    handler(signum, frame)
+            with ExitStack() as launch:
+                _defer_cancel(launch)           # 启动交接：构造返回、拿到句柄并登记清理后才重放取消
+                p = subprocess.Popen(cmd, **kw)
+                child.enter_context(p)
             out, err = p.communicate(input, timeout=timeout)
         except BaseException:
             if p is not None:
-                kill_tree(p)
+                with ExitStack() as cleanup:
+                    _defer_cancel(cleanup)      # 清理期间的后续取消合并成一次，不影响终止与回收
+                    kill_tree(p)
             raise
     return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 
@@ -189,12 +195,16 @@ def kill_tree(p, grace=5.0):
 
 
 def exit_on_sigterm():
+    from . import _cli
+
     def _raise(signum, frame):
         raise SystemExit(130 if signum == signal.SIGINT else 143)
-    # 终端 Ctrl+C、关终端（SIGHUP）现在也直接到子进程：照常清理（临时目录不留下），不打 KeyboardInterrupt 堆栈
+    # 终端 Ctrl+C、关终端（SIGHUP）现在也直接到子进程：照常清理（临时目录不留下），不打 KeyboardInterrupt 堆栈。
+    # 用协作取消处理器安装一次：run() 的启动交接与清理靠它暂存/合并取消，不再临时替换处理器
+    handler = _cli._lib.CancelHandler(_raise)
     for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, 'SIGHUP', None)):
         try:
             if sig is not None:                     # Windows 没有 SIGHUP
-                signal.signal(sig, _raise)
+                signal.signal(sig, handler)
         except (ValueError, OSError):               # 非主线程，或平台没有这个信号
             pass
