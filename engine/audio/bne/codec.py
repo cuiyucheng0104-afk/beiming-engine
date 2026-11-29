@@ -19,10 +19,11 @@
 接口：
     pack_bne(z, qscale=0.1) → bytes            dict（numpy 数组/标量）→ .bne 字节；STEPS 里的浮点键按 步长×qscale 量化
     unpack_bne(buf) → dict                     bytes → dict；坏包（magic 错、截断、元数据越界、类型未知）抛 ValueError
-    load_bne(src) → dict                       src 为路径（str/PathLike，.bne 走 unpack_bne，否则 np.load）或 bytes
+    load_bne(src) → dict                       src 为路径（str/PathLike，.bne 走 unpack_bne，否则 np.load 后转 dict）或 bytes
 """
 import json
 import lzma
+import math
 import struct
 
 import numpy as np
@@ -40,6 +41,11 @@ MAGIC = b"BNE1"
 _DT_OK = {np.dtype(t) for t in ("i1", "i2", "i4", "i8", "u1", "u2", "u4", "u8", "f2", "f4", "f8", "b1", "?")}
 _MAX_BLOB = 1 << 31          # 单字段 blob 上限 2 GiB（防恶意 n 值）
 _MAX_ELEMS = 1 << 31         # 单字段元素数上限
+_MAX_RAW = 256 << 20         # 解压后载荷上限 256 MiB（防 LZMA 炸弹）
+
+
+def _reject_const(c):
+    raise ValueError(f"非法 JSON 常量：{c!r}")
 
 
 def _int_dtype(q):
@@ -55,7 +61,8 @@ def pack_bne(z, qscale=0.1):
         for k in ("mod_f", "mod_alpha", "mod_A", "mod_phi", "mod_tau"):
             if k in z:
                 z[k] = z[k][o]
-        z["mod_phi"] = np.angle(np.exp(1j * z["mod_phi"].astype(np.float64)))
+        if "mod_phi" in z:
+            z["mod_phi"] = np.angle(np.exp(1j * z["mod_phi"].astype(np.float64)))
     meta, blobs = {}, []
     for k, a in z.items():
         if k in STEPS and a.dtype.kind == "f" and a.size:
@@ -82,7 +89,7 @@ def pack_bne(z, qscale=0.1):
 
 def _check_shape(m, itemsize):
     sh = m["sh"]
-    if not isinstance(sh, list) or any(not isinstance(d, int) or d < 0 for d in sh):
+    if not isinstance(sh, list) or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in sh):
         raise ValueError(f"字段形状非法：{sh!r}")
     n = 1
     for d in sh:
@@ -96,17 +103,22 @@ def unpack_bne(buf):
     buf = bytes(buf)
     if buf[:4] != MAGIC:
         raise ValueError("不是 .bne 包（magic 不是 BNE1）")
+    dec = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=_LZ)
     try:
-        raw = lzma.decompress(buf[4:], format=lzma.FORMAT_RAW, filters=_LZ)
+        raw = dec.decompress(buf[4:], max_length=_MAX_RAW + 1)
     except lzma.LZMAError as e:
         raise ValueError(f".bne 解压失败（截断或损坏）：{e}") from e
+    if len(raw) > _MAX_RAW:
+        raise ValueError(f".bne 解压后超过上限 {_MAX_RAW} 字节")
+    if not dec.eof:
+        raise ValueError(".bne 解压失败（流未结束或被截断）")
     if len(raw) < 2:
         raise ValueError(".bne 元数据不完整（不足 2 字节）")
     (lm,) = struct.unpack("<H", raw[:2])
     if len(raw) < 2 + lm:
         raise ValueError(f".bne 元数据不完整（声明 {lm} 字节，实际 {len(raw) - 2}）")
     try:
-        meta = json.loads(raw[2:2 + lm])
+        meta = json.loads(raw[2:2 + lm], parse_constant=_reject_const)
     except ValueError as e:
         raise ValueError(f".bne 元数据不是合法 JSON：{e}") from e
     if not isinstance(meta, dict):
@@ -117,12 +129,14 @@ def unpack_bne(buf):
         if not isinstance(m, dict) or "t" not in m:
             raise ValueError(f"字段 {k!r} 的元数据非法")
         if m["t"] == "s":
+            if not isinstance(m.get("v"), str):
+                raise ValueError(f"字段 {k!r} 的字符串值非法")
             z[k] = np.array(m["v"])
             continue
         for f in ("dt", "sh", "n"):
             if f not in m:
                 raise ValueError(f"字段 {k!r} 缺元数据 {f!r}")
-        if not isinstance(m["n"], int) or m["n"] < 0 or m["n"] > _MAX_BLOB:
+        if isinstance(m["n"], bool) or not isinstance(m["n"], int) or m["n"] < 0 or m["n"] > _MAX_BLOB:
             raise ValueError(f"字段 {k!r} 的字节数非法：{m['n']!r}")
         if p + m["n"] > len(raw):
             raise ValueError(f"字段 {k!r} 的 blob 越界（包被截断）")
@@ -137,7 +151,8 @@ def unpack_bne(buf):
         p += m["n"]
         a = np.frombuffer(b, dtype=dt).reshape(m["sh"]).copy()
         if m["t"] == "q":
-            if m.get("tf") not in ("lin", "log") or not isinstance(m.get("st"), (int, float)):
+            st = m.get("st")
+            if m.get("tf") not in ("lin", "log") or isinstance(st, bool) or not isinstance(st, (int, float)) or not math.isfinite(st) or st <= 0:
                 raise ValueError(f"字段 {k!r} 的量化参数非法")
             if dt.kind not in "iu":
                 raise ValueError(f"字段 {k!r} 的量化码不是整型：{m['dt']!r}")
@@ -156,13 +171,14 @@ def unpack_bne(buf):
 
 
 def load_bne(src):
-    """路径（.bne 走 unpack_bne，其他后缀走 np.load）或 bytes → dict。np.load 返回的 NpzFile 原样返回（按键访问）。"""
+    """路径（.bne/.BNE 走 unpack_bne，其他后缀走 np.load 并转为 dict）或 bytes → dict。"""
     if isinstance(src, (bytes, bytearray, memoryview)):
         return unpack_bne(src)
-    if str(src).endswith(".bne"):
+    if str(src).lower().endswith(".bne"):
         with open(src, "rb") as f:
             return unpack_bne(f.read())
-    return np.load(src, allow_pickle=False)
+    with np.load(src, allow_pickle=False) as f:
+        return {k: f[k] for k in f.files}
 
 
 def save_bne(npz_path, out_path, qscale=0.1):

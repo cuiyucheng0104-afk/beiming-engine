@@ -13,6 +13,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -122,13 +123,46 @@ class CodecTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             unpack_bne(good[:-7])                                         # 截断
         for meta in ({"k": {"t": "x"}},                                     # 未知类型
+                     {"k": {"t": "s"}},                                     # 字符串缺 v
+                     {"k": {"t": "s", "v": 123}},                           # 字符串 v 非 str
                      {"k": {"t": "r", "dt": "<f8", "sh": [4], "n": 32}},   # blob 越界（没有 blob）
+                     {"k": {"t": "r", "dt": "<f8", "sh": [True], "n": 8}}, # sh 含 bool
+                     {"k": {"t": "r", "dt": "<f8", "sh": [], "n": True}},  # n 为 bool
+                     {"k": {"t": "q", "tf": "lin", "st": True, "dl": False, "dt": "<i1", "sh": [1], "n": 1}},   # st 为 bool
+                     {"k": {"t": "q", "tf": "lin", "st": 0.0, "dl": False, "dt": "<i1", "sh": [1], "n": 1}},    # st <= 0
                      {"k": {"t": "q", "tf": "log", "st": 0.1, "dl": False, "dt": "<f8", "sh": [2], "n": 16}},  # 量化码非整型
                      {"k": {"t": "r", "dt": "<f8", "sh": [1, 3], "n": 8}}):  # 形状与字节数不符
             mj = json.dumps(meta).encode()
             bad = MAGIC + lzma.compress(struct.pack('<H', len(mj)) + mj, format=lzma.FORMAT_RAW, filters=_LZ)
             with self.assertRaises(ValueError, msg=meta["k"]["t"]):
                 unpack_bne(bad)
+        # JSON NaN/Inf 拒绝 + 解压上限拒绝
+        mj_nan = b'{"k":{"t":"q","tf":"lin","st":NaN,"dl":false,"dt":"<i1","sh":[1],"n":1}}'
+        bad_nan = MAGIC + lzma.compress(struct.pack('<H', len(mj_nan)) + mj_nan + b'\x00', format=lzma.FORMAT_RAW, filters=_LZ)
+        with self.assertRaises(ValueError):
+            unpack_bne(bad_nan)
+        bomb = MAGIC + lzma.compress(b'\x00' * 8192, format=lzma.FORMAT_RAW, filters=_LZ)
+        with mock.patch.object(codec, '_MAX_RAW', 4096):
+            with self.assertRaises(ValueError):
+                unpack_bne(bomb)
+
+    def test_load_uppercase_bne_and_npz_dict(self):
+        z = single_asset()
+        with tempfile.TemporaryDirectory() as d:
+            p_bne = pack_file(d, 'UPPER.BNE', z)
+            self.assertEqual(set(load_bne(p_bne)), set(z))
+            p_npz = os.path.join(d, 'pack.npz')
+            np.savez(p_npz, **z)
+            loaded = load_bne(p_npz)
+            self.assertIsInstance(loaded, dict)
+            self.assertEqual(set(loaded), set(z))
+
+    def test_pack_mod_f_without_mod_phi(self):
+        z = single_asset()
+        del z["mod_phi"]
+        z2 = unpack_bne(pack_bne(z))
+        self.assertNotIn("mod_phi", z2)
+        np.testing.assert_allclose(z2["mod_f"], np.sort(z["mod_f"]), rtol=0, atol=0.01)
 
 
 class RenderTest(unittest.TestCase):
@@ -169,7 +203,17 @@ class RenderTest(unittest.TestCase):
         g = np.random.default_rng(99)
         A = 0.3 * g.standard_normal((5, 3)) + 0.3j * g.standard_normal((5, 3))
         z = dict(self.z1)
-        z["am"] = am_pack(17.0, A)
+        am = am_pack(17.0, A)
+        G = render.am_gains(am, 4096)                                     # 单周期均方功率归一化 ≈ 1
+        fm, _, _ = render.am_unpack(am)
+        tp = np.arange(4096) / 4096 / fm
+        h = np.arange(1, 4)
+        for b in range(5):
+            raw = np.maximum(0.0, 1.0 + (np.exp(2j * np.pi * fm * np.outer(h, tp)) * A[b][:, None]).real.sum(0))
+            c = 1.0 / np.sqrt(np.mean(raw ** 2))
+            self.assertAlmostEqual(float(np.mean((c * raw) ** 2)), 1.0, places=10)
+        self.assertEqual(G.shape, (5, 4096))
+        z["am"] = am
         z["am_t0"] = np.int64(321)
         y, s = render_layer(z, shape=True)
         y0, _ = render_layer(self.z1, shape=True)
@@ -180,9 +224,12 @@ class RenderTest(unittest.TestCase):
         np.testing.assert_array_equal(y, y2)
 
     def test_am_tonal_rejected(self):
-        z = dict(self.z1)
+        z_no_am = dict(self.z1)
+        z_no_am["ton_f"] = np.zeros(4, np.float32)
+        with self.assertRaises(ValueError):
+            render_layer(z_no_am)
+        z = dict(z_no_am)
         z["am"] = am_pack(17.0, np.zeros((5, 2), complex))
-        z["ton_f"] = np.zeros(4, np.float32)
         with self.assertRaises(ValueError):
             render_layer(z)
 
@@ -195,12 +242,67 @@ class RenderTest(unittest.TestCase):
         y2, s2 = full_render(self.zt, self.ze, self.n2)
         np.testing.assert_array_equal(y, y2)
         np.testing.assert_array_equal(s, s2)
+        zt_nofg = {k: v for k, v in self.zt.items() if k != "fg"}
+        y_nofg, _ = full_render(zt_nofg, self.ze, self.n2)
+        self.assertGreater(float(np.abs(y_nofg).max()), 1e-4)             # tile2 纹理本身有贡献
+        self.assertGreater(float(np.abs(y - y_nofg).max()), 1e-4)         # fg 确实改变了混合输出
         ev = render.evt_solo(self.zt, self.ze, self.n2)                   # 事件层 solo 也能出
         self.assertEqual(ev.shape, (self.n2,))
         self.assertTrue(np.isfinite(ev).all())
         x = ms_to_lr(y, s)
         self.assertEqual(x.shape, (self.n2, 2))
         np.testing.assert_allclose(x[:, 0], np.asarray(y + s, np.float32), rtol=0, atol=0)
+
+    def test_fg_v3_end_to_end(self):
+        zt, ze, n = two_layer_assets(n=24000, seed=13)
+        fl = 1 | 2 | 4 | 8 | 16 | 32
+        fg3 = np.array([3, 1, 12, 1, 1, 1, fl]
+                       + [3000, 20, -20, 0, -1, 0]
+                       + [0, 64, 35, 0, 64, 50, 12, 100]
+                       + [0, 2, 4, 6, 8, 10, 12, 10, 8, 6, 4, 2]
+                       + [-12, -9, -6, -3, -1, 0, -2, -5, -9, -14, -20, -27]
+                       + [5, 0, 2, 350, 128, 128, 10]
+                       + [0] * 12                                         # fg_tc (24 bytes -> 12 int16)
+                       + [0] * 22 + [0, 10, 0, 0, 0, 0]                   # fg_kb(22), fg_kp, fg_kd, fg_ks(4)
+                       + [0] * 11                                         # fg_ktau (22 bytes -> 11 int16)
+                       + [10, 2, 110]                                     # fg_kh header: st=10 (50ms), c=2, l=110
+                       + [20]                                             # d (1 byte -> 1 int16)
+                       + [0x88]                                           # acc (1 byte -> 1 int16)
+                       + [0, 0]                                           # fg_nat (2*K)
+                       + [1, 0, 1, 4, 4, 3000, 0, int(np.array([np.float16(0.1)]).view(np.int16)[0]), 10]  # E=1 + fg_exh(8)
+                       + [0, 0, 0, 0], np.int16)                          # fg_exc (8 bytes -> 4 int16)
+        zt["fg"] = fg3
+        y, s = full_render(zt, ze, n)
+        self.assertEqual(y.shape, (n,))
+        self.assertTrue(np.isfinite(y).all() and (s is None or np.isfinite(s).all()))
+        self.assertGreater(float(np.abs(y).max()), 1e-4)
+
+    def test_render_negative_inputs(self):
+        with self.assertRaises(ValueError):
+            render.make_excitation({"kind": "ss", "rate": 0}, 1000)
+        with self.assertRaises(ValueError):
+            render.make_excitation({"kind": "ss", "rate": -5.0}, 1000)
+        with self.assertRaises(ValueError):
+            render.am_gains(am_pack(0.0, np.zeros((5, 2), complex)), 1000)
+        with self.assertRaises(ValueError):
+            render.am_unpack(np.array([10.0, -1.0], np.float32))
+        with self.assertRaises(ValueError):
+            render.tile(np.zeros(100), 1000)
+        with self.assertRaises(ValueError):
+            render.gate_unpack([0, 10, 20])
+        with self.assertRaises(ValueError):
+            render.fg_unpack([])
+        with self.assertRaises(ValueError):
+            render.fg_unpack([3, 0, 12, 0, 0, 0, 32])                   # v3 缺 E
+        zt_short = dict(self.zt)
+        zt_short["c_tile_o"] = np.array([], np.int32)
+        with self.assertRaises(ValueError):
+            full_render(zt_short, self.ze, self.n2)
+        for bad_seed in (-1, 1 << 100, True):
+            with self.assertRaises(ValueError):
+                render_layer(self.z1, seed=bad_seed)
+            with self.assertRaises(ValueError):
+                full_render(self.zt, self.ze, self.n2, seed=bad_seed)
 
     def test_cli_single_json(self):
         out = os.path.join(self.tmp, 'out1.wav')

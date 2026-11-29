@@ -55,7 +55,7 @@ def main_cli(args, ctx):
             for k in ('n', 'c_n'):
                 if k not in zt:
                     raise CliError('usage.bad-pack', f'纹理层资产缺键 {k}：不是两层资产')
-            y, s = full_render(zt, ze, int(zt["c_n"]) if "c_n" in zt else int(zt["n"]), seed=args.seed, shape=shape)
+            y, s = full_render(zt, ze, int(zt["c_n"]), seed=args.seed, shape=shape)
             kind = 'two-layer'
     except CliError:
         raise

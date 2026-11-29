@@ -60,7 +60,9 @@ def make_excitation(spec, n, seed=1234):
         amp = g.laplace(0, 1, n)
         return ((g.random(n) < p) * amp).astype(np.float32)
     if kind == "ss":
-        rate, jitter = spec["rate"], spec.get("jitter", 0.25)
+        rate, jitter = float(spec["rate"]), float(spec.get("jitter", 0.25))
+        if not math.isfinite(rate) or rate <= 0:
+            raise ValueError(f"ss 激励的 rate 必须为正有限数：{rate!r}")
         period = SR / rate
         y = np.zeros(n, dtype=np.float32)
         tpos = 0.0
@@ -335,7 +337,11 @@ def _am_split(x, P=16384):
 def am_unpack(am):
     """am（float32 一维）= [fm, H, 然后 AM_NB 带 × H 个谐波 × (p, q)] → (fm, H, 复系数 A[AM_NB, H])。"""
     am = np.asarray(am, np.float64)
+    if am.ndim != 1 or len(am) < 2:
+        raise ValueError("am 参数长度不足")
     fm, H = float(am[0]), int(am[1])
+    if not math.isfinite(fm) or fm <= 0 or H < 0 or len(am) != 2 + AM_NB * H * 2:
+        raise ValueError(f"am 参数非法：fm={fm!r}, H={H!r}")
     c = am[2:].reshape(AM_NB, H, 2)
     return fm, H, c[..., 0] + 1j * c[..., 1]
 
@@ -354,7 +360,10 @@ def am_gains(am, n, t0=0):
     G = np.empty((AM_NB, n))
     for b in range(AM_NB):
         raw = lambda tt: np.maximum(0.0, 1.0 + (np.exp(2j * np.pi * fm * np.outer(h, tt)) * A[b][:, None]).real.sum(0))
-        c = 1.0 / np.sqrt(np.mean(raw(tp) ** 2))
+        p = float(np.mean(raw(tp) ** 2))
+        if not math.isfinite(p) or p <= 0:
+            raise ValueError(f"am 第 {b} 频带单周期均方功率非法：{p!r}")
+        c = 1.0 / np.sqrt(p)
         G[b] = c * raw(t)
     return G
 
@@ -458,15 +467,24 @@ def _render_base(z, shape=True):
     return y.astype(np.float32), (side.astype(np.float32) if side is not None else None)
 
 
+def _check_seed(seed):
+    if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
+        raise ValueError(f"seed 必须为整数：{seed!r}")
+    s = int(seed)
+    if s < 0 or s > 0x7FFFFFFF:
+        raise ValueError(f"seed 超出非负 int32 范围 [0, 2^31-1]：{s}")
+    return s
+
+
 def render_layer(z, seed=None, shape=True):
     """单层资产 dict（或 NpzFile）→ (M, S|None) float32；seed 覆盖噪声种子。
     带 am 键的资产（宽带）：未整形回放 → am 调幅（M 与 S）→ 整形链 acecece；调性资产（ton_f）抛 ValueError。"""
     z = {k: np.asarray(v) for k, v in dict(z).items()}
     if seed is not None:
-        z["seed"] = np.int32(seed)
+        z["seed"] = np.int32(_check_seed(seed))
+    if "ton_f" in z:
+        raise ValueError("调性资产（ton_f）需要谱线合成，超出 .bne 运行时回放范围")
     if "am" in z:
-        if "ton_f" in z:
-            raise ValueError("am 调性资产（ton_f）需要谱线合成，超出 .bne 运行时回放范围")
         am = z.pop("am")
         t0 = int(z.pop("am_t0", 0))
         y, side = _render_base(z, shape=False)
@@ -486,6 +504,8 @@ GAP = int(0.03 * SR)
 
 def tile(tex, n, k=int(0.25 * SR)):
     """纹理 loop：250 ms 线性交叉淡化，铺满 n 点。"""
+    if len(tex) <= k:
+        raise ValueError(f"tile 纹理长度 {len(tex)} 必须大于交叉淡化窗长 {k}")
     out = np.zeros(n + k)
     wsum = np.zeros_like(out)
     pos = 0
@@ -519,6 +539,8 @@ def tile2(tex, n, seed, k=int(0.25 * SR), hmin=2.2, hmax=3.4, gap_min=0.6, event
     相邻段重叠区在环上相距 ≥gap_min s。fixed（c_tilev=5）时段长只随包内种子、起点取编码端拟合的 c_tile_o；
     events 给定时事件窗内候选起点按 2–12 kHz 局部能量最小选；fg 给定时避开拆/造前景节律串的起点。确定性：PCG64(seed)。"""
     L = len(tex)
+    if L <= k:
+        raise ValueError(f"tile2 纹理长度 {L} 必须大于交叉淡化窗长 {k}")
     Lc = L - k
     w = np.linspace(0, 1, k)
     cyc = tex[:Lc].astype(np.float64).copy()
@@ -533,7 +555,8 @@ def tile2(tex, n, seed, k=int(0.25 * SR), hmin=2.2, hmax=3.4, gap_min=0.6, event
     plan = []
     if fixed is not None:
         hs = tile_lengths(n, seed if plan_seed is None else plan_seed, hmin, hmax)
-        assert len(fixed) >= len(hs)
+        if len(fixed) < len(hs):
+            raise ValueError(f"c_tile_o 长度 {len(fixed)} 小于所需段数 {len(hs)}")
         for h, o in zip(hs, fixed):
             plan.append((pos, h, int(o) * TILE_Q))
             pos += h
@@ -617,7 +640,6 @@ def tile2(tex, n, seed, k=int(0.25 * SR), hmin=2.2, hmax=3.4, gap_min=0.6, event
         seg[h:] *= fo
         out[pos: pos + h + k] += seg
         prev_end = (o + h) % Lc
-        pos += h
     return out[:n]
 
 
@@ -659,7 +681,7 @@ def glide_layer(g, n, seed, ref_rms):
     return out[:n]
 
 
-def compose_layers(zt, ze, n, seed=None):
+def compose_layers(zt, ze, n, seed=None, fg=None):
     """纹理铺满 + 事件片 → (tex_solo, evt_mix, mix)。事件片按原位置放回；纹理在事件窗内按 sqrt(1-w²) 让位（c_duck）。均未 EQ / 未整形。"""
     tm, _ = render_layer(zt, seed=seed, shape=False)
     tm = tm.astype(np.float64)
@@ -668,9 +690,9 @@ def compose_layers(zt, ze, n, seed=None):
     version = int(zt.get("c_tilev", 0))
     windows = (zt["ev_off"], zt["ev_len"]) if version in (3, 4, 5) else None
     fixed = zt["c_tile_o"] if version == 5 else None
+    fg_use = (fg if fg is not None else fg_layer(zt, n, seed)) if version in (4, 5) else None
     tex = tile2(tm, n, int(zt["seed"]) if seed is None else seed, events=windows,
-                fg=fg_layer(zt, n, seed) if version in (4, 5) else None,
-                fixed=fixed, plan_seed=int(zt["seed"])) if version in (2, 3, 4, 5) else tile(tm, n)
+                fg=fg_use, fixed=fixed, plan_seed=int(zt["seed"])) if version in (2, 3, 4, 5) else tile(tm, n)
     if "c_gl" in zt:
         tex = tex + glide_layer(zt["c_gl"], n, int(zt["seed"]) if seed is None else seed, float(np.std(tex)))
     off, ln, cpos = zt["ev_off"].astype(np.int64), zt["ev_len"].astype(np.int64), zt["ev_cpos"].astype(np.int64)
@@ -1051,6 +1073,9 @@ def gate_pack(runs):
 
 
 def gate_unpack(g):
+    g = np.asarray(g)
+    if g.ndim != 1 or len(g) % 2 != 0:
+        raise ValueError(f"gate_unpack 长度必须为偶数一维数组，实际 shape={g.shape}")
     return [(int(g[i]), int(g[i + 1])) for i in range(0, len(g), 2)]
 
 
@@ -1129,25 +1154,36 @@ def _fg_fail(msg):
 
 
 def _unpack3(b):
+    if len(b) < 7:
+        _fg_fail("v3 头不足 7 项")
     ver, K, P, ntr, hk, nb, fl = (int(v) for v in b[:7])
     p = 7
     out = {"fg_ver": 3}
-    if P != P_CT:
-        _fg_fail("布局版本不符")
+    if P != P_CT or K < 0 or ntr < 0 or hk not in (0, 1) or nb < 0:
+        _fg_fail("头参数非法")
     if K:
+        if p + K * _TCOL > len(b):
+            _fg_fail("模板表截断")
         T = b[p:p + K * _TCOL].reshape(K, _TCOL)
         p += K * _TCOL
         out.update(fg_c0=T[:, 0], fg_cd=T[:, 1], fg_cl=T[:, 2], fg_ct=T[:, 3], fg_cq=T[:, 4:6], fg_cs=T[:, 6:14], fg_cf=T[:, 14:14 + P], fg_ca=T[:, 14 + P:])
+    if p + 7 * ntr > len(b):
+        _fg_fail("串表截断")
     out["fg_tr"] = b[p:p + 7 * ntr].reshape(ntr, 7)
     p += 7 * ntr
 
     def by(nby):
-        return (b[p:p + (nby + 1) // 2].astype("<i2").view(np.uint8)[:nby].astype(np.int64), (nby + 1) // 2)
+        nw = (nby + 1) // 2
+        if nby < 0 or p + nw > len(b):
+            _fg_fail("字节流截断")
+        return (b[p:p + nw].astype("<i2").view(np.uint8)[:nby].astype(np.int64), nw)
     if fl & 1:
         v, k = by(ntr * 2 * P_CT)
         out["fg_tc"] = v.astype(np.uint8).view(np.int8).astype(np.int64).reshape(ntr, 2 * P_CT)
         p += k
     if hk:
+        if p + 28 > len(b):
+            _fg_fail("敲击头截断")
         out.update(fg_kb=b[p:p + 22], fg_kp=b[p + 22:p + 23], fg_kd=b[p + 23:p + 24], fg_ks=b[p + 24:p + 28])
         p += 28
     if fl & 4:
@@ -1157,8 +1193,12 @@ def _unpack3(b):
         out["fg_ktau"] = v
         p += k
     if nb:
+        if p + 3 * nb > len(b):
+            _fg_fail("敲击串头截断")
         H = b[p:p + 3 * nb].reshape(nb, 3)
         p += 3 * nb
+        if (H[:, 1] < 1).any():
+            _fg_fail("敲击串节拍数非法")
         nh = int(H[:, 1].sum())
         d, k = by(nh - nb)
         p += k
@@ -1176,11 +1216,17 @@ def _unpack3(b):
             r += c
         out["fg_kh"] = kh
     if fl & 16:
+        if p + 2 * K > len(b):
+            _fg_fail("自然度表截断")
         out["fg_nat"] = b[p:p + 2 * K].reshape(K, 2)
         p += 2 * K
     if fl & 32:
+        if p + 1 > len(b):
+            _fg_fail("样本原子头截断（缺 E）")
         E = int(b[p])
         p += 1
+        if E < 0 or p + 8 * E > len(b):
+            _fg_fail("样本原子表截断")
         out["fg_exh"] = b[p:p + 8 * E].reshape(E, 8)
         p += 8 * E
         out["fg_exc"] = []
@@ -1196,32 +1242,49 @@ def _unpack3(b):
 def fg_unpack(b):
     """fg int16 数组 → fg_* 字段（int64，数值与打包前逐个相同）。坏数据抛 ValueError。"""
     b = np.asarray(b, np.int64)
+    if b.ndim != 1 or len(b) < 1:
+        _fg_fail("数据为空或维度非法")
     ver = int(b[0])
     if ver == 3:
         return _unpack3(b)
     if ver not in (1, 2):
         _fg_fail("布局版本不符")
+    hdr = 6 if ver == 2 else 5
+    if len(b) < hdr:
+        _fg_fail("头长度不足")
     ver, K, P, ntr, hk = (int(v) for v in b[:5])
     nb = int(b[5]) if ver == 2 else 0
-    p = 6 if ver == 2 else 5
+    p = hdr
     nc = 7 if ver == 2 else 6
     out = {"fg_ver": ver}
-    if P != P_CT:
-        _fg_fail("布局版本不符")
+    if P != P_CT or K < 0 or ntr < 0 or hk not in (0, 1) or nb < 0:
+        _fg_fail("头参数非法")
     if K:
+        if p + K * _TCOL > len(b):
+            _fg_fail("模板表截断")
         T = b[p:p + K * _TCOL].reshape(K, _TCOL)
         p += K * _TCOL
         out.update(fg_c0=T[:, 0], fg_cd=T[:, 1], fg_cl=T[:, 2], fg_ct=T[:, 3], fg_cq=T[:, 4:6], fg_cs=T[:, 6:14], fg_cf=T[:, 14:14 + P], fg_ca=T[:, 14 + P:])
+    if p + nc * ntr > len(b):
+        _fg_fail("串表截断")
     out["fg_tr"] = b[p:p + nc * ntr].reshape(ntr, nc)
     p += nc * ntr
     if hk:
+        if p + 28 > len(b):
+            _fg_fail("敲击头截断")
         out.update(fg_kb=b[p:p + 22], fg_kp=b[p + 22:p + 23], fg_kd=b[p + 23:p + 24], fg_ks=b[p + 24:p + 28])
         p += 28
     if nb:
+        if p + 3 * nb > len(b):
+            _fg_fail("敲击串头截断")
         H = b[p:p + 3 * nb].reshape(nb, 3)
         p += 3 * nb
+        if (H[:, 1] < 1).any():
+            _fg_fail("敲击串节拍数非法")
         nd = int((H[:, 1] - 1).sum())
         nw = (nd + 1) // 2
+        if p + nw > len(b):
+            _fg_fail("敲击串截断")
         d = b[p:p + nw].astype("<i2").view(np.uint8)[:nd].astype(np.int64)
         p += nw
         q = 0
@@ -1504,12 +1567,14 @@ def fg_layer(zt, n, seed=None):
 
 def full_render(zt, ze, n, seed=None, shape=True):
     """纹理 zt + 事件 ze → (M, S|None) float64。链：铺满+事件 → c_env 慢包络 → 静态 EQ(M) → 前景原子层 → 侧声道 → EQ(S) → shape_apply_c → 活动门控。"""
-    tex, ev, mix = compose_layers(zt, ze, n, seed)
+    if seed is not None:
+        seed = _check_seed(seed)
+    fg = fg_layer(zt, n, seed)
+    tex, ev, mix = compose_layers(zt, ze, n, seed, fg=fg)
     if "c_env" in zt:
         mix = env_apply(mix, zt["c_env"])
     zc = dict(side_c=zt["side_c"], side_r=zt["side_r"], seed=np.int32(int(zt["seed"]) if seed is None else seed)) if "side_c" in zt else None
     y = eq_apply(mix, zt["c_eq_m"]) if "c_eq_m" in zt else mix
-    fg = fg_layer(zt, n, seed)
     if fg is not None:
         y = y + fg      # 前景原子层在静态 EQ 之后叠加——EQ 只修背景，不在前景叫声的频点上挖坑
     s = None
