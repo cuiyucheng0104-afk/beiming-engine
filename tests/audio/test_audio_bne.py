@@ -127,7 +127,7 @@ class CodecTest(unittest.TestCase):
                      {"k": {"t": "s", "v": 123}},                           # 字符串 v 非 str
                      {"k": {"t": "r", "dt": "<f8", "sh": [4], "n": 32}},   # blob 越界（没有 blob）
                      {"k": {"t": "r", "dt": "<f8", "sh": [True], "n": 8}}, # sh 含 bool
-                     {"k": {"t": "r", "dt": "<f8", "sh": [], "n": True}},  # n 为 bool
+                     {"k": {"t": "r", "dt": "|u1", "sh": [1], "n": True}},   # n 为 bool
                      {"k": {"t": "q", "tf": "lin", "st": True, "dl": False, "dt": "<i1", "sh": [1], "n": 1}},   # st 为 bool
                      {"k": {"t": "q", "tf": "lin", "st": 0.0, "dl": False, "dt": "<i1", "sh": [1], "n": 1}},    # st <= 0
                      {"k": {"t": "q", "tf": "log", "st": 0.1, "dl": False, "dt": "<f8", "sh": [2], "n": 16}},  # 量化码非整型

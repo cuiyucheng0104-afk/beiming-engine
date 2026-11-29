@@ -4,8 +4,8 @@
 用法：
   单层资产：python -m engine.audio.bne --in pack.bne --out out.wav [--seed N] [--no-shape] [--json]
   两层资产：python -m engine.audio.bne --tex texture.bne --evt event.bne --out out.wav [--seed N] [--no-shape] [--json]
-退出码：0 成功、2 用法错误（坏包、缺键、am 调性资产）、3 缺依赖（输入文件不存在）。
-同种子同包重渲染逐样本一致；--seed 覆盖包内噪声种子。
+退出码：0 成功、2 用法错误（坏包、缺键、调性资产、seed 越界）、3 缺依赖（输入文件不存在）。
+同种子同包重渲染逐样本一致；--seed 覆盖包内噪声种子（0 到 2^31-1 的整数）。
 """
 import os
 import sys

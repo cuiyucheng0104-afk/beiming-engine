@@ -16,11 +16,11 @@ npm run audio:bne -- --in pack.bne --out out.wav
 # 两层资产（C 类：纹理去周期铺满 + 事件层 + 前景原子层）
 npm run audio:bne -- --tex texture.bne --evt event.bne --out out.wav
 
-# 选项：--seed N 覆盖包内噪声种子；--no-shape 跳过峰整形；--json 信封
+# 选项：--seed N 覆盖包内噪声种子（0 到 2^31−1 的整数）；--no-shape 跳过峰整形；--json 信封
 ```
 
 输出一律 48 kHz 立体声 PCM_24 WAV（M/S 组装：L=M+S，R=M−S；无侧声道时复制 M）。
-退出码：0 成功、2 用法错误（坏包/缺键/am 调性资产）、3 输入文件不存在。
+退出码：0 成功、2 用法错误（坏包/缺键/调性资产/seed 越界）、3 输入文件不存在。
 
 ## Python 接口
 
@@ -57,5 +57,5 @@ x = ms_to_lr(y, s)                    # (n, 2) float32 立体声
 ## 容器格式（codec.py）
 
 `BNE1` magic + LZMA(raw) 压缩的 `uint16 元数据长 + JSON + blobs`；大数组按 STEPS 表量化
-（log/lin × 步长 × 可选末轴差分 → int8/16/32）。坏包（magic 错、截断、元数据越界、类型未知）
-一律 `ValueError`。
+（log/lin × 步长 × 可选末轴差分 → int8/16/32）。坏包（magic 错、截断、解压后超过 128 MiB、
+元数据越界、类型未知）一律 `ValueError`；`load_bne` 的后缀不分大小写，`.npz` 读成 dict。
