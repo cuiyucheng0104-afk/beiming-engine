@@ -41,7 +41,7 @@ MAGIC = b"BNE1"
 _DT_OK = {np.dtype(t) for t in ("i1", "i2", "i4", "i8", "u1", "u2", "u4", "u8", "f2", "f4", "f8", "b1", "?")}
 _MAX_BLOB = 1 << 31          # 单字段 blob 上限 2 GiB（防恶意 n 值）
 _MAX_ELEMS = 1 << 31         # 单字段元素数上限
-_MAX_RAW = 256 << 20         # 解压后载荷上限 256 MiB（防 LZMA 炸弹）
+_MAX_RAW = 128 << 20         # 解压后载荷上限 128 MiB
 
 
 def _reject_const(c):

@@ -131,17 +131,19 @@ class CodecTest(unittest.TestCase):
                      {"k": {"t": "q", "tf": "lin", "st": True, "dl": False, "dt": "<i1", "sh": [1], "n": 1}},   # st 为 bool
                      {"k": {"t": "q", "tf": "lin", "st": 0.0, "dl": False, "dt": "<i1", "sh": [1], "n": 1}},    # st <= 0
                      {"k": {"t": "q", "tf": "log", "st": 0.1, "dl": False, "dt": "<f8", "sh": [2], "n": 16}},  # 量化码非整型
+                     {"k": {"t": "q", "tf": "lin", "st": float("nan"), "dl": False, "dt": "<i1", "sh": [1], "n": 1}},   # st = NaN
+                     {"k": {"t": "q", "tf": "lin", "st": float("inf"), "dl": False, "dt": "<i1", "sh": [1], "n": 1}},  # st = Infinity
                      {"k": {"t": "r", "dt": "<f8", "sh": [1, 3], "n": 8}}):  # 形状与字节数不符
             mj = json.dumps(meta).encode()
-            bad = MAGIC + lzma.compress(struct.pack('<H', len(mj)) + mj, format=lzma.FORMAT_RAW, filters=_LZ)
+            blob = bytes(meta['k'].get('n', 0)) if meta['k'].get('sh') != [4] else b''
+            bad = MAGIC + lzma.compress(struct.pack('<H', len(mj)) + mj + blob, format=lzma.FORMAT_RAW, filters=_LZ)
             with self.assertRaises(ValueError, msg=meta["k"]["t"]):
                 unpack_bne(bad)
-        # JSON NaN/Inf 拒绝 + 解压上限拒绝
-        mj_nan = b'{"k":{"t":"q","tf":"lin","st":NaN,"dl":false,"dt":"<i1","sh":[1],"n":1}}'
-        bad_nan = MAGIC + lzma.compress(struct.pack('<H', len(mj_nan)) + mj_nan + b'\x00', format=lzma.FORMAT_RAW, filters=_LZ)
-        with self.assertRaises(ValueError):
-            unpack_bne(bad_nan)
-        bomb = MAGIC + lzma.compress(b'\x00' * 8192, format=lzma.FORMAT_RAW, filters=_LZ)
+        # 解压上限：本身是合法包，只在解压后超过上限时被拒
+        big = 5000
+        mj = json.dumps({"pad": {"t": "r", "dt": "u1", "sh": [big], "n": big}}).encode()
+        bomb = MAGIC + lzma.compress(struct.pack('<H', len(mj)) + mj + bytes(big), format=lzma.FORMAT_RAW, filters=_LZ)
+        self.assertEqual(len(unpack_bne(bomb)["pad"]), big)
         with mock.patch.object(codec, '_MAX_RAW', 4096):
             with self.assertRaises(ValueError):
                 unpack_bne(bomb)
@@ -204,15 +206,12 @@ class RenderTest(unittest.TestCase):
         A = 0.3 * g.standard_normal((5, 3)) + 0.3j * g.standard_normal((5, 3))
         z = dict(self.z1)
         am = am_pack(17.0, A)
-        G = render.am_gains(am, 4096)                                     # 单周期均方功率归一化 ≈ 1
-        fm, _, _ = render.am_unpack(am)
-        tp = np.arange(4096) / 4096 / fm
-        h = np.arange(1, 4)
-        for b in range(5):
-            raw = np.maximum(0.0, 1.0 + (np.exp(2j * np.pi * fm * np.outer(h, tp)) * A[b][:, None]).real.sum(0))
-            c = 1.0 / np.sqrt(np.mean(raw ** 2))
-            self.assertAlmostEqual(float(np.mean((c * raw) ** 2)), 1.0, places=10)
-        self.assertEqual(G.shape, (5, 4096))
+        per = am_pack(SR / 1024, 0.1 * A)                                 # 周期恰 1024 样本、幅度不触发截断
+        Gp = render.am_gains(per, 4096)                                   # 4 个整周期 → 行均方即单周期均方
+        np.testing.assert_allclose((Gp ** 2).mean(1), 1.0, rtol=0, atol=1e-9)
+        x = np.random.default_rng(5).standard_normal(14400)
+        G = render.am_gains(am, 14400, 321)
+        np.testing.assert_allclose(render.am_apply(x, am, 321), sum(g * xb for g, xb in zip(G, render._am_split(x))), rtol=1e-12, atol=0)
         z["am"] = am
         z["am_t0"] = np.int64(321)
         y, s = render_layer(z, shape=True)
@@ -244,8 +243,10 @@ class RenderTest(unittest.TestCase):
         np.testing.assert_array_equal(s, s2)
         zt_nofg = {k: v for k, v in self.zt.items() if k != "fg"}
         y_nofg, _ = full_render(zt_nofg, self.ze, self.n2)
-        self.assertGreater(float(np.abs(y_nofg).max()), 1e-4)             # tile2 纹理本身有贡献
-        self.assertGreater(float(np.abs(y - y_nofg).max()), 1e-4)         # fg 确实改变了混合输出
+        self.assertGreater(float(np.abs(y - y_nofg).max()), 1e-4)
+        del zt_nofg["c_gl"]
+        _, evt, mix = render.compose_layers(zt_nofg, self.ze, self.n2)
+        self.assertGreater(float(np.abs(mix - evt).max()), 1e-4)           # 关闭前景和滑音后，差值来自 tile2
         ev = render.evt_solo(self.zt, self.ze, self.n2)                   # 事件层 solo 也能出
         self.assertEqual(ev.shape, (self.n2,))
         self.assertTrue(np.isfinite(ev).all())
