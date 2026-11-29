@@ -48,10 +48,10 @@ def band_masks(sr=SR, nfft=NFFT, nb=NB):
     return M
 
 
-def make_excitation(spec, n, seed=1234):
-    """spec: {"kind": white|sparse|ss, ...} -> float32[n]。.bne 只存 spec，回放端按种子重生成（种子偏移 = crc32(kind+p|rate) % 100000）。"""
+def make_excitation(spec, n, seed=1234, *, offset=0):
+    """spec: {"kind": white|sparse|ss, ...} -> float32[n]。.bne 只存 spec，回放端按种子重生成（种子偏移 = crc32(kind+p|rate) % 100000）；offset 是调用方另加的固定偏移（侧声道 99）。"""
     tag = spec["kind"] + str(spec.get("p", spec.get("rate", 0)))
-    g = np.random.default_rng(seed + zlib.crc32(tag.encode()) % 100000)
+    g = np.random.default_rng(_check_seed(seed) + offset + zlib.crc32(tag.encode()) % 100000)
     kind = spec["kind"]
     if kind == "white":
         return g.standard_normal(n).astype(np.float32)
@@ -133,7 +133,7 @@ def side_render2(y, z):
     rb = mk.T @ z["side_r"].astype(np.float64)
     Ym = _stft(y, NFFT, HOP, _SIDE_WIN)
     w = _frame_w(Ym) if np.abs(Ym).max() > 0 else np.ones(Ym.shape[1])
-    N2 = _stft(make_excitation({"kind": "white"}, n, int(z["seed"]) + 99).astype(np.float64), NFFT, HOP, _SIDE_WIN)
+    N2 = _stft(make_excitation({"kind": "white"}, n, z["seed"], offset=99).astype(np.float64), NFFT, HOP, _SIDE_WIN)
     nf = min(N2.shape[1], Ym.shape[1])
     S = cb[:, None] * Ym[:, :nf] + N2[:, :nf] * rb[:, None] * w[None, :nf]
     return _istft(S, n, NFFT, HOP, _SIDE_WIN)
@@ -339,8 +339,11 @@ def am_unpack(am):
     am = np.asarray(am, np.float64)
     if am.ndim != 1 or len(am) < 2:
         raise ValueError("am 参数长度不足")
-    fm, H = float(am[0]), int(am[1])
-    if not math.isfinite(fm) or fm <= 0 or H < 0 or len(am) != 2 + AM_NB * H * 2:
+    fm, harmonics = map(float, am[:2])
+    if not math.isfinite(harmonics) or harmonics < 0 or not harmonics.is_integer():
+        raise ValueError(f"am 的 H 必须为非负整数：{harmonics!r}")
+    H = int(harmonics)
+    if not math.isfinite(fm) or fm <= 0 or len(am) != 2 + AM_NB * H * 2:
         raise ValueError(f"am 参数非法：fm={fm!r}, H={H!r}")
     c = am[2:].reshape(AM_NB, H, 2)
     return fm, H, c[..., 0] + 1j * c[..., 1]
@@ -416,7 +419,7 @@ def _render_base(z, shape=True):
     Gs = mask.T @ env(z["noise_Gs"]) if "noise_Gs" in z else None
     Y = 0
     for i, spec in enumerate(exc):
-        N = _stft(make_excitation(spec, n, int(z["seed"])), nfft, hop, win)
+        N = _stft(make_excitation(spec, n, z["seed"]), nfft, hop, win)
         G = Gg if env_group[i] == 0 else Gs
         Afine = A_all[i] @ mask_fine
         gain = Afine[:, None] * G
@@ -453,7 +456,7 @@ def _render_base(z, shape=True):
         side = side_render2(y, z)
     elif "side_A" in z:
         gain_side = z["side_A"].astype(np.float64) @ mask
-        N2 = _stft(make_excitation({"kind": "white"}, n, int(z["seed"]) + 99), nfft, hop, win)
+        N2 = _stft(make_excitation({"kind": "white"}, n, z["seed"], offset=99), nfft, hop, win)
         Y2 = N2 * gain_side[:, None]
         s = _istft(Y2, n, nfft, hop, win)
         side_rms = float(z["side_rms"]) if "side_rms" in z else 0.02
@@ -468,7 +471,10 @@ def _render_base(z, shape=True):
 
 
 def _check_seed(seed):
-    if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
+    """种子契约，在转换或偏移之前校验：整数标量（Python/numpy 整数或 0 维整数数组），取值 [0, 2^31-1]；偏移量另算，不占这个范围。"""
+    if isinstance(seed, (np.ndarray, np.generic)) and seed.ndim == 0 and seed.dtype.kind in "iu":
+        seed = seed.item()
+    if isinstance(seed, bool) or not isinstance(seed, int):
         raise ValueError(f"seed 必须为整数：{seed!r}")
     s = int(seed)
     if s < 0 or s > 0x7FFFFFFF:
@@ -524,7 +530,7 @@ def tile(tex, n, k=int(0.25 * SR)):
 
 def tile_lengths(n, seed, hmin=2.2, hmax=3.4):
     """c_tilev=5 的段长序列：只用 PCG64(seed+0x7115) 取段长，编码端与回放共用。"""
-    rng = np.random.default_rng(int(seed) + 0x7115)
+    rng = np.random.default_rng(_check_seed(seed) + 0x7115)
     hs = []
     pos = 0
     while pos < n:
@@ -538,6 +544,7 @@ def tile2(tex, n, seed, k=int(0.25 * SR), hmin=2.2, hmax=3.4, gap_min=0.6, event
     """去周期铺满：loop 首尾 k 点等功率交叉成环；每段从环上取 h∈[hmin,hmax] s（环状取模），段间 k 点等功率重叠；
     相邻段重叠区在环上相距 ≥gap_min s。fixed（c_tilev=5）时段长只随包内种子、起点取编码端拟合的 c_tile_o；
     events 给定时事件窗内候选起点按 2–12 kHz 局部能量最小选；fg 给定时避开拆/造前景节律串的起点。确定性：PCG64(seed)。"""
+    seed = _check_seed(seed)
     L = len(tex)
     if L <= k:
         raise ValueError(f"tile2 纹理长度 {L} 必须大于交叉淡化窗长 {k}")
@@ -545,7 +552,7 @@ def tile2(tex, n, seed, k=int(0.25 * SR), hmin=2.2, hmax=3.4, gap_min=0.6, event
     w = np.linspace(0, 1, k)
     cyc = tex[:Lc].astype(np.float64).copy()
     cyc[:k] = np.sqrt(w) * tex[:k] + np.sqrt(1 - w) * tex[Lc:Lc + k]
-    rng = np.random.default_rng(int(seed) + 0x7115)
+    rng = np.random.default_rng(seed + 0x7115)
     out = np.zeros(n + int(hmax * SR) + 2 * k)
     u = np.linspace(0, 1, k)
     fi = np.sin(0.5 * np.pi * u)
@@ -575,7 +582,7 @@ def tile2(tex, n, seed, k=int(0.25 * SR), hmin=2.2, hmax=3.4, gap_min=0.6, event
         power = band_pass(cyc, 2000, 12000) ** 2
         from scipy.ndimage import uniform_filter1d
         energy = uniform_filter1d(power, SR // 10, mode='wrap')
-        phase_rng = np.random.default_rng(int(seed) + 0x7117)
+        phase_rng = np.random.default_rng(seed + 0x7117)
     if fg is not None:
         # 节律保护：纹理起音落在前景节律串内、且不在前景起音 30 ms 内的为「受保护格」（5 ms 格），候选起点按落入数比较
         st = SR // 200
@@ -603,7 +610,7 @@ def tile2(tex, n, seed, k=int(0.25 * SR), hmin=2.2, hmax=3.4, gap_min=0.6, event
                 rel = rel[rel < h]
                 c += int(m[(pos + rel) // st].sum())
             return c
-        slot_rng = np.random.default_rng(int(seed) + 0x7118)
+        slot_rng = np.random.default_rng(seed + 0x7118)
     prev_end = None
     for i, (pos, h, o) in enumerate(plan):
         if events is not None:
@@ -656,7 +663,7 @@ def glide_layer(g, n, seed, ref_rms):
     """统计式「7→3 kHz 大下滑音」层。g=float32[9]：速率/s、f0 中位 Hz、f0 σ(ln)、降幅中位 oct、降幅 σ(ln)、时长中位 s、时长 σ(ln)、电平 dB、电平 σ dB。
     泊松到达；f(t)=f_end·2^(drop·(1-u)^1.4)；幅度 sin 爬升 + cos 回落；叠 -12 dB 二次谐波（f*2<10 kHz 才加）。PCG64(seed+0x61C)。"""
     rate, f0m, f0s, dm, ds, tm, ts, lv, lsg = [float(v) for v in g]
-    rng = np.random.default_rng(int(seed) + 0x61C)
+    rng = np.random.default_rng(_check_seed(seed) + 0x61C)
     out = np.zeros(n + SR)
     t = 0.0
     while True:
@@ -691,10 +698,12 @@ def compose_layers(zt, ze, n, seed=None, fg=None):
     windows = (zt["ev_off"], zt["ev_len"]) if version in (3, 4, 5) else None
     fixed = zt["c_tile_o"] if version == 5 else None
     fg_use = (fg if fg is not None else fg_layer(zt, n, seed)) if version in (4, 5) else None
-    tex = tile2(tm, n, int(zt["seed"]) if seed is None else seed, events=windows,
-                fg=fg_use, fixed=fixed, plan_seed=int(zt["seed"])) if version in (2, 3, 4, 5) else tile(tm, n)
+    texture_seed = zt["seed"] if seed is None else seed
+    plan_seed = _check_seed(zt["seed"]) if version == 5 else None  # 固定段长只认包内计划种子
+    tex = tile2(tm, n, texture_seed, events=windows, fg=fg_use, fixed=fixed,
+                plan_seed=plan_seed) if version in (2, 3, 4, 5) else tile(tm, n)
     if "c_gl" in zt:
-        tex = tex + glide_layer(zt["c_gl"], n, int(zt["seed"]) if seed is None else seed, float(np.std(tex)))
+        tex = tex + glide_layer(zt["c_gl"], n, texture_seed, float(np.std(tex)))
     off, ln, cpos = zt["ev_off"].astype(np.int64), zt["ev_len"].astype(np.int64), zt["ev_cpos"].astype(np.int64)
     ev = np.zeros(n)
     duck = np.ones(n)
@@ -1476,21 +1485,44 @@ def _render2(z, n, rng, y, v3=False, sd=0):
     return y[:n]
 
 
+def _check_fg_refs(z, version):
+    """进入渲染前验证串表的模板引用（否则越界模板号会漏出 IndexError，负数会静默取到倒数的模板）。
+    v1 的模板号 255 = 敲击串标记，不引用模板（v2/v3 的脚步走 fg_kh，串表模板号没有标记）；伴音号 -1 = 无伴音。"""
+    count = len(z.get("fg_c0", ()))
+    refs = partners = np.zeros(0, np.int64)
+    if "fg_tr" in z and len(z["fg_tr"]):
+        tr = np.asarray(z["fg_tr"])
+        if tr.ndim != 2 or tr.shape[1] < 2:
+            _fg_fail("串表形状非法")
+        refs = tr[:, 1].astype(np.int64)               # 与渲染的 int(k) 同一取值
+        if version not in (2, 3):
+            refs = refs[refs != 255]
+    if "fg_cq" in z and len(z["fg_cq"]):
+        cq = np.asarray(z["fg_cq"])
+        if cq.ndim != 2 or cq.shape[1] < 1:
+            _fg_fail("伴音表形状非法")
+        partners = cq[:, 0].astype(np.int64)
+    if ((refs < 0) | (refs >= count)).any() or (partners >= count).any():
+        _fg_fail(f"串表的模板号不在模板表内（模板数 {count}）")
+
+
 def fg_render(z, n, seed=None):
     """fg_* → 前景原子层（M，float64，长度 n）。种子 = z['seed'] 或传入值（PCG64(uint32(seed) + 0x8F6)）。
     节律串（fg_tr：鸟鸣叫声串 / 脚步串）按原位发；其余鸟鸣按模板的「阵」统计随机成簇发。"""
-    sd = int(z["seed"]) if seed is None else int(seed)
-    rng = np.random.default_rng(np.uint32(sd) + np.uint32(0x8F6))
+    sd = _check_seed(z["seed"] if seed is None else seed)
     if "fg" in z:
         z = {**z, **fg_unpack(z["fg"])}
+    version = z.get("fg_ver", 1)
+    _check_fg_refs(z, version)
+    rng = np.random.default_rng(np.uint32(sd) + np.uint32(0x8F6))
     y = np.zeros(n + SR)
     dur = n / SR
     from collections import defaultdict
     q_ = defaultdict(list)
     kn = []
-    if z.get("fg_ver", 1) == 2:
+    if version == 2:
         return _render2(z, n, rng, y)
-    if z.get("fg_ver", 1) == 3:
+    if version == 3:
         return _render2(z, n, rng, y, v3=True, sd=sd)
     for t0, k, cnt, ioi, lv, pq in z["fg_tr"].astype(np.float64) if "fg_tr" in z else []:
         t0 /= 100
@@ -1573,7 +1605,7 @@ def full_render(zt, ze, n, seed=None, shape=True):
     tex, ev, mix = compose_layers(zt, ze, n, seed, fg=fg)
     if "c_env" in zt:
         mix = env_apply(mix, zt["c_env"])
-    zc = dict(side_c=zt["side_c"], side_r=zt["side_r"], seed=np.int32(int(zt["seed"]) if seed is None else seed)) if "side_c" in zt else None
+    zc = dict(side_c=zt["side_c"], side_r=zt["side_r"], seed=zt["seed"] if seed is None else seed) if "side_c" in zt else None
     y = eq_apply(mix, zt["c_eq_m"]) if "c_eq_m" in zt else mix
     if fg is not None:
         y = y + fg      # 前景原子层在静态 EQ 之后叠加——EQ 只修背景，不在前景叫声的频点上挖坑

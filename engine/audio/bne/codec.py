@@ -112,6 +112,8 @@ def unpack_bne(buf):
         raise ValueError(f".bne 解压后超过上限 {_MAX_RAW} 字节")
     if not dec.eof:
         raise ValueError(".bne 解压失败（流未结束或被截断）")
+    if dec.unused_data:
+        raise ValueError(".bne 压缩流后有尾随数据")
     if len(raw) < 2:
         raise ValueError(".bne 元数据不完整（不足 2 字节）")
     (lm,) = struct.unpack("<H", raw[:2])

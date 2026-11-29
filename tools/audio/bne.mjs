@@ -15,6 +15,7 @@ export const command = pythonCommand({
   module: 'engine.audio.bne',
   description: [
     '单层资产用 --in（模态 + 噪声 + 点击 + 峰整形）；两层资产用 --tex + --evt（纹理去周期铺满 + 事件层 + 前景原子层）。',
+    '支持宽带资产的 AM 周期调幅，带 ton_f 的调性资产需要谱线合成，超出回放范围。',
     '输出 48 kHz 立体声 PCM_24（M/S 组装：L=M+S，R=M−S；无侧声道时复制 M）。--seed 覆盖包内噪声种子，--no-shape 跳过峰整形。',
   ],
   options: {
@@ -22,11 +23,11 @@ export const command = pythonCommand({
     tex: { type: 'string', arg: '<纹理.bne>', describe: '两层资产的纹理层 .bne（须与 --evt 一起给）' },
     evt: { type: 'string', arg: '<事件.bne>', describe: '两层资产的事件层 .bne（须与 --tex 一起给）' },
     out: { type: 'string', arg: '<出.wav>', describe: '输出 WAV（必填，48 kHz、立体声、PCM_24）' },
-    seed: { type: 'number', arg: '<种子>', describe: '覆盖包内噪声种子（默认用包内种子）' },
+    seed: { type: 'number', arg: '<种子>', describe: '覆盖包内噪声种子（0 到 2^31-1 的整数，默认用包内种子）' },
     'no-shape': { type: 'boolean', describe: '不做峰整形（shape_* 字段存在也跳过）' },
   },
   examples: ['node tools/audio/bne.mjs --in pack.bne --out out.wav', 'node tools/audio/bne.mjs --tex tex.bne --evt evt.bne --out out.wav --json'],
-  exitCodes: { 0: '成功', 1: '运行失败', 2: '用法错误（坏包、缺键、am 调性资产）', 3: '输入文件不存在', 130: '收到 SIGINT，已清理', 143: '收到 SIGTERM，已清理' },
+  exitCodes: { 0: '成功', 1: '运行失败', 2: '用法错误（坏包、缺键、调性资产、种子越界）', 3: '输入文件不存在', 130: '收到 SIGINT，已清理', 143: '收到 SIGTERM，已清理' },
 });
 
 if (isMain(import.meta.url)) await runCli(command);

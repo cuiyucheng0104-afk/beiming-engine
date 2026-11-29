@@ -2,8 +2,9 @@
 """engine/audio/bne：.bne 参数拟合音效包的容器编解码与确定性回放。
 
 素材全部是测试里现造的合成参数包（pack_bne 打包的随机参数，不含任何真实录音），不依赖下载文件。
-覆盖：pack/unpack 往返与量化字段、坏包报错、单层（含 shape 峰整形与 am 周期调幅）、
-两层+前景（c_tilev=5 / c_tile_o / fg v1）、同种子逐样本一致、CLI --json 信封与 48 kHz WAV、无 torch。
+覆盖：pack/unpack 往返与量化字段、坏包报错（含压缩流后的尾随数据）、单层（含 shape 峰整形与 am 周期调幅）、
+两层+前景（c_tilev=5 / c_tile_o / fg v1、v2、v3）、同种子逐样本一致、种子契约（各使用点与合法端点）、
+前景串表模板引用、CLI --json 信封与 48 kHz WAV（Python 与 Node 入口）、无 torch。
 """
 import json
 import lzma
@@ -13,6 +14,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import zlib
 from unittest import mock
 
 import numpy as np
@@ -64,12 +66,6 @@ def two_layer_assets(n=24000, seed=11):
     tex_n, ev_n, ev_len = 4 * SR, 4800, 4800      # 纹理 loop 必须长于 250 ms 交叉淡化（真实资产 4 s）
     zt = single_asset(n=tex_n, seed=seed, modal=False, clicks=False)
     ze = single_asset(n=ev_n, seed=seed + 1, modal=True, clicks=True)
-    fg = np.array([1, 1, 12, 1, 0]                                        # v1 头：K=1、1 串、无敲击原子
-                  + [3000, 20, -20, 0, -1, 0]                             # c0 cd cl ct cq×2
-                  + [0, 64, 35, 0, 64, 50, 12, 100]                       # cs×8
-                  + [0, 2, 4, 6, 8, 10, 12, 10, 8, 6, 4, 2]               # cf（1/24 oct 相对 f0）
-                  + [-12, -9, -6, -3, -1, 0, -2, -5, -9, -14, -20, -27]   # ca（dB 相对峰）
-                  + [5, 0, 2, 350, 128, 128], np.int16)                   # 串：t0=0.05 s、模板 0、2 拍、ioi 0.35 s
     zt.update(c_n=np.int32(n), c_tilev=np.int32(5), c_tile_o=np.array([0], np.int32),
               ev_off=np.array([7200], np.int32), ev_len=np.array([ev_len], np.int32), ev_cpos=np.array([0], np.int32),
               c_evwin=np.int32(1), c_duck=np.int32(1),
@@ -78,12 +74,27 @@ def two_layer_assets(n=24000, seed=11):
               c_eq_m=np.clip(np.round(np.linspace(2, -2, len(render.EQ_CEN))), -127, 127).astype(np.int8),
               c_eq_s=np.zeros(len(render.EQ_CEN), np.int8),
               c_gate=np.array([0, n], np.int32),
-              fg=fg,
+              fg=fg_packed(1, [(0, 2)]),
               shape_bd=np.array([1.0, 2.0, 1.0, -1.0], np.float32),
               shape_bq=np.array([[8.0, 14.0], [8.0, 14.0], [8.0, 14.0], [0.0, 0.0]], np.float32),
               shape_kt=np.array([3.0, 1.0, 1.0, 0.5], np.float32), shape_kcap=np.float32(1.5),
               shape_d3=np.float32(4.0), shape_d5=np.float32(1.0))
     return zt, ze, n
+
+
+FG_TABLE = ([3000, 20, -20, 0, -1, 0]                              # 前景模板表一行：c0 cd cl ct cq×2（下标 4 = 伴音号，-1 = 无）
+            + [0, 64, 35, 0, 64, 50, 12, 100]                       # cs×8
+            + [0, 2, 4, 6, 8, 10, 12, 10, 8, 6, 4, 2]               # cf（1/24 oct 相对 f0）
+            + [-12, -9, -6, -3, -1, 0, -2, -5, -9, -14, -20, -27])  # ca（dB 相对峰）
+
+
+def fg_packed(version, trains, knock=False, partner=-1):
+    """含一个模板的前景层，trains 每项为（模板号，拍数）。"""
+    table = FG_TABLE[:4] + [partner, 0] + FG_TABLE[6:]
+    rows = [[5, k, cnt, 350, 128, 128] + ([20] if version != 1 else []) for k, cnt in trains]
+    head = [version, 1, 12, len(rows), int(knock)] + [0] * (version - 1)
+    atom = [0] * 22 + [0, 20, 0, 0, 0, 0] if knock else []              # 敲击原子：kb×22、kp、kd(20 ms)、ks×4
+    return np.array(head + table + sum(rows, []) + atom, np.int16)
 
 
 def pack_file(d, name, z):
@@ -147,6 +158,13 @@ class CodecTest(unittest.TestCase):
         with mock.patch.object(codec, '_MAX_RAW', 4096):
             with self.assertRaises(ValueError):
                 unpack_bne(bomb)
+        # 压缩流是单块：之后不许有任何数据。微小合法包，分别在后面接普通尾随字节、再接一个完整流
+        mj = json.dumps({"k": {"t": "s", "v": "x"}}).encode()
+        tiny = MAGIC + lzma.compress(struct.pack('<H', len(mj)) + mj, format=lzma.FORMAT_RAW, filters=_LZ)
+        self.assertEqual(str(unpack_bne(tiny)["k"]), 'x')
+        for tail in (b'\x00\x01', tiny[4:]):
+            with self.assertRaises(ValueError):
+                unpack_bne(tiny + tail)
 
     def test_load_uppercase_bne_and_npz_dict(self):
         z = single_asset()
@@ -266,7 +284,7 @@ class RenderTest(unittest.TestCase):
                        + [0] * 12                                         # fg_tc (24 bytes -> 12 int16)
                        + [0] * 22 + [0, 10, 0, 0, 0, 0]                   # fg_kb(22), fg_kp, fg_kd, fg_ks(4)
                        + [0] * 11                                         # fg_ktau (22 bytes -> 11 int16)
-                       + [10, 2, 110]                                     # fg_kh header: st=10 (50ms), c=2, l=110
+                       + [10, 2, -10]                                     # fg_kh 段头：40 ms、2 下、-10 dB
                        + [20]                                             # d (1 byte -> 1 int16)
                        + [0x88]                                           # acc (1 byte -> 1 int16)
                        + [0, 0]                                           # fg_nat (2*K)
@@ -277,6 +295,157 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(y.shape, (n,))
         self.assertTrue(np.isfinite(y).all() and (s is None or np.isfinite(s).all()))
         self.assertGreater(float(np.abs(y).max()), 1e-4)
+        with mock.patch.object(render, '_knock3', lambda z, rng, yy, kn: None):
+            y_no, _ = full_render(zt, ze, n)                             # 只去掉 v3 敲击这一步
+        self.assertGreater(float(np.abs(y - y_no).max()), 1e-4)         # 敲击对输出有实际贡献
+        for pos, bad in ((46, 255), (46, 1), (46, -1), (11, 1)):          # 串表模板号（255 在 v3 不是标记）、伴音号越界
+            zt["fg"] = fg3.copy()
+            zt["fg"][pos] = bad
+            with self.assertRaises(ValueError, msg=(pos, bad)):
+                full_render(zt, ze, n)
+
+    def test_fg_template_refs(self):
+        zt, ze, n = two_layer_assets(n=24000, seed=17)
+        zt["fg"] = fg_packed(1, [(0, 2)])
+        y_v1, _ = full_render(zt, ze, n)
+        zt["fg"] = fg_packed(2, [(0, 2)])
+        y_v2, _ = full_render(zt, ze, n)                                 # v2 正向：模板号在表内就能出
+        for y in (y_v1, y_v2):
+            self.assertTrue(np.isfinite(y).all())
+            self.assertGreater(float(np.abs(y).max()), 1e-4)
+        # v1 的模板号 255 = 敲击串：有敲击原子时发出敲击，不当模板引用
+        fg_knock = fg_packed(1, [(255, 2)], knock=True)
+        d = np.abs(render.fg_render({**zt, "fg": fg_knock}, n) - render.fg_render({**zt, "fg": fg_packed(1, [(255, 2)])}, n))
+        self.assertGreater(float(d.max()), 1e-4)
+        for version, trains, partner in ((1, [(1, 2)], -1), (1, [(254, 2)], -1), (1, [(-1, 2)], -1), (1, [(0, 2)], 1),
+                                         (2, [(255, 2)], -1), (2, [(1, 2)], -1), (2, [(-1, 2)], -1), (2, [(0, 2)], 1)):
+            with self.assertRaises(ValueError, msg=(version, trains, partner)):
+                render.fg_render({**zt, "fg": fg_packed(version, trains, partner=partner)}, n)
+
+    def test_seed_contract(self):
+        top = 2 ** 31 - 1
+        for s in (np.int8(0), np.uint32(top), np.int64(top)):              # 合法端点与各种整数 dtype 的 0 维数组
+            self.assertEqual(np.asarray(s).ndim, 0)
+            y, side = render_layer({**self.z1, "seed": np.asarray(s)})
+            y2, side2 = render_layer(self.z1, seed=int(s))              # 包内种子与显式种子走同一条生效路径
+            np.testing.assert_array_equal(y, y2)
+            np.testing.assert_array_equal(side, side2)
+            zt, ze = {**self.zt, "seed": np.asarray(s)}, {**self.ze, "seed": np.asarray(s)}
+            mid, side = full_render(zt, ze, self.n2)
+            expected_mid, expected_side = full_render(zt, self.ze, self.n2, seed=int(s))
+            np.testing.assert_array_equal(mid, expected_mid)
+            np.testing.assert_array_equal(side, expected_side)
+            self.assertTrue(np.isfinite(mid).all() and np.isfinite(side).all())
+        np.testing.assert_array_equal(render.make_excitation({"kind": "white"}, 8), render.make_excitation({"kind": "white"}, 8, 1234))
+        offset = zlib.crc32(b"white0") % 100000 + 99
+        expected = np.random.default_rng(top + offset).standard_normal(8).astype(np.float32)
+        np.testing.assert_array_equal(render.make_excitation({"kind": "white"}, 8, np.int32(top), offset=99), expected)
+        # 显式种子覆盖包内种子；v5 固定段长只认包内计划种子。
+        zt_legacy = {**self.zt, "c_tilev": np.int32(4)}
+        expected = full_render(zt_legacy, self.ze, self.n2, seed=99)
+        actual = full_render({**zt_legacy, "seed": np.array(True)}, {**self.ze, "seed": np.array(True)}, self.n2, seed=99)
+        for a, b in zip(actual, expected):
+            np.testing.assert_array_equal(a, b)
+        with mock.patch.object(render, 'tile_lengths', wraps=render.tile_lengths) as spy:
+            full_render(self.zt, self.ze, self.n2, seed=99)
+        self.assertEqual(spy.call_args.args[1], int(self.zt["seed"]))
+        # 坏的包内种子：每个使用点各自拒绝（显式种子合法也不能让包内计划种子漏过）
+        bad_seeds = (np.float32(1234.0), np.array([1234]), np.array(True), np.array("1234"), np.array(np.inf),
+                     np.array(np.nan), np.int32(-1), np.int64(top + 1), 1234.5)
+        for bad in bad_seeds:
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                render_layer({**self.z1, "seed": bad})
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                full_render({**self.zt, "seed": bad}, self.ze, self.n2, seed=7)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                full_render(self.zt, {**self.ze, "seed": bad}, self.n2)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                render.side_render2(np.zeros(64), dict(side_c=self.z1["side_c"], side_r=self.z1["side_r"], seed=bad))
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                render.fg_render(self.zt, 4800, bad)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                render.fg_render({**self.zt, "seed": bad}, 4800)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                render.tile2(np.zeros(SR), 4800, bad)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                render.tile_lengths(48000, bad)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                render.glide_layer(self.zt["c_gl"], 4800, bad, 1.0)
+
+    def test_am_harmonics_validation(self):
+        A = np.full((5, 4), 1 + 1j)
+        am_f = am_pack(18.0, A)                                           # 合法包：H 存成值为整数的 float32
+        am_i = np.concatenate([[18, 4], np.ones(40)]).astype(np.int64)    # 同一份参数按整数存
+        self.assertEqual(am_f.dtype, np.float32)
+        self.assertEqual(render.am_unpack(am_f)[1], 4)
+        for x, y in zip(render.am_unpack(am_f), render.am_unpack(am_i)):
+            np.testing.assert_array_equal(x, y)
+        z = dict(self.z1)
+        z["am"] = am_f
+        for x, y in zip(render_layer(z), render_layer({**self.z1, "am": am_i})):
+            np.testing.assert_array_equal(x, y)
+        for bad_h in (np.nan, np.inf, -np.inf, 2.5, -1.0, -0.5, 1e30):   # 转整数前拦下，不漏出 OverflowError
+            with self.assertRaises(ValueError, msg=repr(bad_h)):
+                render.am_unpack(np.array([18.0, bad_h] + [0.0] * 20, np.float32))
+        with self.assertRaises(ValueError):
+            render_layer({**self.z1, "am": np.array([np.inf, np.inf] + [0.0] * 40, np.float32)})
+
+    def test_node_cli_contract(self):
+        node = ['node', 'tools/audio/bne.mjs']
+        r = H.run(node + ['--help'], BEIMING_PYTHON='/nonexistent-py-binary')   # --help 不起 Python
+        self.assertEqual(r.returncode, 0, r.stderr[-800:])
+        self.assertIn('ton_f', r.stdout)
+        self.assertIn('0 到 2^31-1', r.stdout)
+        single = single_asset()
+        good = pack_bne(single)
+        zt, ze, _ = two_layer_assets()
+        cases = [
+            ('trailing-bytes', good + b'\x00\x01'),
+            ('extra-stream', good + good[4:]),
+            ('seed-float', pack_bne({**single, "seed": np.float32(1234.0)})),
+            ('seed-negative', pack_bne({**single, "seed": np.int32(-1)})),
+            ('seed-vector', pack_bne({**single, "seed": np.array([1234])})),
+            ('seed-overflow', pack_bne({**single, "seed": np.int64(2 ** 31)})),
+            ('am-inf', pack_bne({**single, "am": np.array([18.0, np.inf], np.float32)})),
+            ('am-fraction', pack_bne({**single, "am": np.array([18.0, 2.5] + [0.0] * 20, np.float32)})),
+            ('am-negative', pack_bne({**single, "am": np.array([18.0, -0.5], np.float32)})),
+        ]
+        for name, buf in cases:
+            with open(os.path.join(self.tmp, f'{name}.bne'), 'wb') as f:
+                f.write(buf)
+        cli_cases = [(name, ['--in', os.path.join(self.tmp, f'{name}.bne')]) for name, _ in cases]
+        for version in (1, 2, 3):
+            name = f'fg-ref-v{version}'
+            ref = -1 if version == 1 else 255
+            tex = pack_file(self.tmp, f'{name}.bne', {**zt, "fg": fg_packed(version, [(ref, 2)])})
+            cli_cases.append((name, ['--tex', tex, '--evt', self.pe]))
+        tex = pack_file(self.tmp, 'bad-plan.bne', {**zt, "seed": np.array(True)})
+        cli_cases.append(('plan-seed', ['--tex', tex, '--evt', self.pe, '--seed', '7']))
+        evt = pack_file(self.tmp, 'bad-event-seed.bne', {**ze, "seed": np.array(True)})
+        cli_cases.append(('event-seed', ['--tex', self.pt, '--evt', evt]))
+        for name, args in cli_cases:
+            with self.subTest(name=name):
+                out = os.path.join(self.tmp, f'{name}.wav')
+                r = H.run(node + args + ['--out', out, '--json'], BEIMING_PYTHON=sys.executable)
+                self.assertEqual(r.returncode, 2, (r.stdout, r.stderr))
+                env = H.envelope(r)
+                self.assertEqual(env['exitCode'], 2)
+                self.assertEqual(env['error']['code'], 'usage.bad-pack')
+                self.assertFalse(os.path.exists(out))
+        # 合法端点照常出片；越界的显式种子同样被拒
+        ends = {name: pack_file(self.tmp, f'{name}.bne', {**single, "seed": np.int64(s)}) for name, s in (('seed-0', 0), ('seed-max', 2 ** 31 - 1))}
+        for name, args in [(name, ['--in', path]) for name, path in ends.items()] + \
+                           [('explicit-0', ['--in', self.p1, '--seed', '0']), ('explicit-max', ['--in', self.p1, '--seed', '2147483647'])]:
+            out = os.path.join(self.tmp, f'{name}.wav')
+            r = H.run(node + args + ['--out', out, '--json'], BEIMING_PYTHON=sys.executable)
+            self.assertEqual(r.returncode, 0, r.stderr[-800:])
+            self.assertEqual(H.envelope(r)['data']['seconds'], 0.3)
+            self.assertTrue(os.path.isfile(out), name)
+        out = os.path.join(self.tmp, 'explicit-overflow.wav')
+        r = H.run(node + ['--in', self.p1, '--seed', '2147483648', '--out', out, '--json'], BEIMING_PYTHON=sys.executable)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(H.envelope(r)['error']['code'], 'usage.bad-pack')
+        self.assertFalse(os.path.exists(out))
 
     def test_render_negative_inputs(self):
         with self.assertRaises(ValueError):
