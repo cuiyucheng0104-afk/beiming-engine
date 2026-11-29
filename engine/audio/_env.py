@@ -24,7 +24,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
+from contextlib import ExitStack
 
 
 def _pick(name, default):
@@ -90,11 +92,31 @@ def run(cmd, timeout=None, input=None, capture_output=False, **kw):
     if capture_output:
         kw['stdout'] = kw['stderr'] = subprocess.PIPE
     kw.setdefault('stdin', subprocess.PIPE if input is not None else subprocess.DEVNULL)
-    with subprocess.Popen(cmd, **kw) as p:
+    p = None
+    pending = []
+
+    with ExitStack() as child:
         try:
+            try:
+                with ExitStack() as handlers:
+                    if threading.current_thread() is threading.main_thread():
+                        # 暂存 Python 信号回调，避免子进程继承屏蔽字。
+                        for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, 'SIGHUP', None)):
+                            if sig is None:
+                                continue
+                            previous = signal.getsignal(sig)
+                            if callable(previous):
+                                handlers.callback(signal.signal, sig, previous)
+                                signal.signal(sig, lambda s, f, handler=previous: pending.append((handler, s, f)))
+                    p = subprocess.Popen(cmd, **kw)
+                    child.enter_context(p)
+            finally:
+                for handler, signum, frame in pending:
+                    handler(signum, frame)
             out, err = p.communicate(input, timeout=timeout)
         except BaseException:
-            kill_tree(p)
+            if p is not None:
+                kill_tree(p)
             raise
     return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 
