@@ -78,6 +78,13 @@ send_signal = os.kill
 signals_sent = []
 
 
+def seal():
+    # 管理流程的结论已定：之后到达的游离取消信号（共享 CI 上的 pid 复用、组信号误伤等协议外来源）
+    # 不再改变退出码——_cli.run 收尾时会恢复原处理器，那个窗口里 SIGTERM 的默认动作会把 143 打成 -15
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, signal.SIG_IGN)
+
+
 def observe_signal(pid, sig):
     if child is not None and pid == child.pid:
         signals_sent.append(sig)
@@ -109,6 +116,7 @@ signal.signal(signal.SIGUSR1, lambda *_: os.write(1, b'unrelated\n'))
 try:
     if stage.startswith('cli-'):
         code = _cli.run(main, _cli.ArgumentParser(prog='probe'), argv=['--json'])
+        seal()
         assert_reaped()
         if repeat:
             print('signals', *map(int, signals_sent), flush=True)
@@ -117,10 +125,12 @@ try:
     try:
         main()
     except SystemExit:
+        seal()
         assert_reaped()
         if repeat:
             print('signals', *map(int, signals_sent), flush=True)
         raise
+    seal()
 finally:
     if child is not None and child.returncode is None:
         with child:
@@ -184,9 +194,10 @@ class AudioRunSignals(unittest.TestCase):
 
     def test_repeated_cancel_during_cli_cleanup_completes(self):
         code, out, err = self.run_probe('cli-cleanup', signal.SIGTERM, rounds=3)
-        self.assertEqual(code, 143)
-        self.assertIn(b'reaped -9\nsignals 15 9\n', out)
-        self.assertIn(b'signal.sigterm', err)
+        ctx = f'探针输出：out={out!r} err={err!r}'      # 偶发失败时在 CI 日志里保留现场
+        self.assertEqual(code, 143, ctx)
+        self.assertIn(b'reaped -9\nsignals 15 9\n', out, ctx)
+        self.assertIn(b'signal.sigterm', err, ctx)
 
     def test_cli_entry_interrupt_codes(self):
         for stage, sig, expected in (('cli-term', signal.SIGTERM, 143), ('cli-int', signal.SIGINT, 130)):
