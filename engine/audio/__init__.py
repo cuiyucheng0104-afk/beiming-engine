@@ -9,6 +9,8 @@
   foley      物理拟音层：子事件复合（Pre/Transient/Body/Tail）、P-Center 锚定放置、防机关枪轮询池与运动学颗粒声床
   erb        96 带 ERB 复基带分析-再合成（子包 erb/，CPU 参考实现 core.py + GPU 执行器 erb_cuda.cu / gpu.py，用法见 erb/README.md）：从一段录音学出不含波形的 ERB 模型，
              按新种子合成「同一件东西的另一下」（起音因果约束与颗粒约束保住「咔」的干脆，多下录音学 take 间变化，连敲每下不同；python -m engine.audio.erb）
+  bne        .bne 参数拟合音效包的确定性解码回放（子包 bne/，codec.py 容器 + render.py 回放核，纯 numpy + scipy、无 torch，用法见 bne/README.md）：
+             单层（模态 + 多激励 ERB 噪声 + 点击 + 峰整形 + am 周期调幅）与两层+前景原子层（纹理去周期铺满 + 事件层 + M/S 侧声道；python -m engine.audio.bne）
   procedural 物理因果与风格化音效程序化合成：刚体模态撞击（含 radiation='accel' 加速度辐射）、PhISEM 随机粒子碰撞、
              Strouhal 涡街破空、Minnaert 气泡共振、卡通原语，以及三维雷电传播（thunder_strike）、时变四分之一波腔注水
              （pouring_vessel）、简并分裂圆片弹跳与欧拉盘滚振（bouncing_disc）、弹道 N 波与 Friedlander 爆破（shock_blast）
