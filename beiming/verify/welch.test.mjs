@@ -837,3 +837,52 @@ test('V18-24 等价下限：均值相对差在 equivalence 以内的单元不参
   assert.deepEqual([same.equivalentUnits, same.testedUnits], [0, 16]);
   for (const bad of [-1e-9, 1, NaN, '1e-7']) assert.throws(() => verify.welchTest(noisy, noisy, { equivalence: bad }), /equivalence 须在/);
 });
+
+test('V18-25 等价下限尺度使用精确求和：种子置换后 equivalentUnits 与 pass 逐位一致', () => {
+  const eq = 2 ** -22;
+  const px64 = v => ({ width: 1, height: 1, channels: 1, data: new Float64Array([v]) });
+
+  // 1) 单单元大数相消：原始顺序与轮换顺序的精确均值皆为 10/3 与 (10 - 1e-7)/3，须均判为等价且结果逐位一致
+  const big = 2 ** 57;
+  const aOrig = [big, -big, 10];
+  const bOrig = [big, -big, 10 - 1e-7];
+  const aRot = [10, big, -big];
+  const bRot = [10 - 1e-7, big, -big];
+  const rOrig = verify.welchTest(aOrig.map(px64), bOrig.map(px64), { equivalence: eq });
+  const rRot = verify.welchTest(aRot.map(px64), bRot.map(px64), { equivalence: eq });
+  assert.deepEqual([rOrig.equivalentUnits, rOrig.testedUnits, rOrig.pass], [1, 0, true]);
+  assert.deepEqual([rRot.equivalentUnits, rRot.testedUnits, rRot.pass], [1, 0, true]);
+  assert.equal(rRot.biasMap[0], rOrig.biasMap[0]);
+  assert.equal(rRot.pMap[0], rOrig.pMap[0]);
+
+  // 2) 多单元场景：1 个确定性有偏单元 + 19 个等价单元；若轮换导致等价单元落入参检，会稀释显著比例并翻转 pass
+  const makeRow = (vals, biasedVal) => vals.map(v => {
+    const data = new Float64Array(20).fill(v);
+    data[0] = biasedVal;
+    return { width: 20, height: 1, channels: 1, data };
+  });
+  const mOrig = verify.welchTest(makeRow(aOrig, 1), makeRow(bOrig, 2), { equivalence: eq });
+  const mRot = verify.welchTest(makeRow(aRot, 1), makeRow(bRot, 2), { equivalence: eq });
+  assert.deepEqual([mOrig.equivalentUnits, mOrig.testedUnits, mOrig.pass], [19, 1, false]);
+  assert.deepEqual([mRot.equivalentUnits, mRot.testedUnits, mRot.pass], [19, 1, false]);
+  assert.deepEqual([...mRot.biasMap], [...mOrig.biasMap]);
+  assert.deepEqual([...mRot.pMap], [...mOrig.pMap]);
+  assert.deepEqual([...mRot.qMap], [...mOrig.qMap]);
+
+  // 3) 顺序累加虚增尺度不得误判等价：精确和为 0 与 1e-7，相对差为 1 远超 equivalence
+  const overA = [big, 17, -17, -big];
+  const overB = [big, 17, -17 + 1e-7, -big];
+  const overOrig = verify.welchTest(overA.map(px64), overB.map(px64), { equivalence: eq });
+  const overRot = verify.welchTest([17, -17, big, -big].map(px64), [17, -17 + 1e-7, big, -big].map(px64), { equivalence: eq });
+  assert.deepEqual([overOrig.equivalentUnits, overOrig.testedUnits], [0, 1]);
+  assert.deepEqual([overRot.equivalentUnits, overRot.testedUnits], [0, 1]);
+  assert.equal(overOrig.pMap[0], overRot.pMap[0]);
+
+  // 4) 触发右移保护的大值路径同样保持置换逐位一致
+  const M = 1.5e308;
+  const gOrig = verify.welchTest([M, -M, 10].map(px64), [M, -M, 10 - 1e-7].map(px64), { equivalence: eq });
+  const gRot = verify.welchTest([10, M, -M].map(px64), [10 - 1e-7, M, -M].map(px64), { equivalence: eq });
+  assert.deepEqual([gOrig.equivalentUnits, gOrig.testedUnits, gOrig.pass], [1, 0, true]);
+  assert.deepEqual([gRot.equivalentUnits, gRot.testedUnits, gRot.pass], [1, 0, true]);
+  assert.equal(gRot.biasMap[0], gOrig.biasMap[0]);
+});
