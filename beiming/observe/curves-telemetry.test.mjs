@@ -296,3 +296,62 @@ test('O5-7 telemetry: 视频文件经 ffmpeg 抽 1/8 亮度平面（本机无 ff
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('O5-8 telemetry: 视频传 range 按全片统计不漏边界硬切，与 frames 路径对齐且无 range 调用结果不变', (t) => {
+  if (spawnSync('ffmpeg', ['-version']).status !== 0) return t.skip('本机没有 ffmpeg');
+  const w = 64, h = 36, total = 30;
+  // 0..19: 等均亮垂直条纹逐帧反相，维持较高帧间差且无亮度闪烁
+  // 20: 硬切至均亮场景；21..29: 静止
+  const frames = Array.from({ length: total }, (_, f) => {
+    const yPlane = new Uint8Array(w * h);
+    if (f < 20) {
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          yPlane[y * w + x] = ((Math.floor(x / 16) + f) % 2 === 0) ? 40 : 86;
+        }
+      }
+    } else {
+      yPlane.fill(180);
+    }
+    return yPlane;
+  });
+
+  const uvSize = (w / 2) * (h / 2);
+  const uvFlat = new Uint8Array(uvSize).fill(128);
+  const raw = Buffer.concat(frames.flatMap((yPlane) => [yPlane, uvFlat, uvFlat]));
+
+  const dir = mkdtempSync(join(tmpdir(), 'o5-tele-range-'));
+  try {
+    const file = join(dir, 'cut-at-20.mkv');
+    const make = spawnSync('ffmpeg', [
+      '-v', 'error', '-y',
+      '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', `${w}x${h}`, '-r', '24', '-color_range', 'tv', '-i', 'pipe:0',
+      '-an', '-c:v', 'ffv1', '-color_range', 'tv', file,
+    ], { input: raw });
+    assert.equal(make.status, 0, String(make.stderr));
+
+    // 带 range: [0, 20] 时，第 20 帧处于摘要上界，必须用全片统计判定硬切并与 frames 路径一致
+    const framesRanged = observe.telemetry({ width: w, height: h, fps: 24, rangeMode: 'tv', frames }, { range: [0, 20] });
+    const videoRanged = observe.telemetry({ videoPath: file, width: w, height: h, fps: 24 }, { range: [0, 20] });
+    assert.equal(framesRanged.ok, true, JSON.stringify(framesRanged));
+    assert.equal(videoRanged.ok, true, JSON.stringify(videoRanged));
+    assert.deepEqual(framesRanged.detectedCuts, [20], `frames 路径应检出第 20 帧硬切，实测: ${JSON.stringify(framesRanged.detectedCuts)}`);
+    assert.deepEqual(videoRanged.detectedCuts, [20], `videoPath 路径带 range:[0,20] 不应漏检第 20 帧硬切，实测: ${JSON.stringify(videoRanged.detectedCuts)}`);
+    assert.deepEqual({ ...videoRanged, source: 'planes' }, framesRanged, 'videoPath 与 frames 路径带相同 range 应产出一致摘要');
+
+    // 不带 range 的调用结果应与全片 frames 路径完全一致，且范围覆盖全片 0..29
+    const framesFull = observe.telemetry({ width: w, height: h, fps: 24, rangeMode: 'tv', frames });
+    const videoFull = observe.telemetry({ videoPath: file, width: w, height: h, fps: 24 });
+    assert.equal(framesFull.ok, true, JSON.stringify(framesFull));
+    assert.equal(videoFull.ok, true, JSON.stringify(videoFull));
+    assert.equal(videoFull.source, 'video');
+    assert.deepEqual(videoFull.range, [0, 29]);
+    assert.equal(videoFull.frames, 30);
+    assert.deepEqual(videoFull.detectedCuts, [20]);
+    assert.deepEqual(videoFull.holdSpans, [[21, 29]]);
+    assert.equal(videoFull.holdFrames, 9);
+    assert.deepEqual({ ...videoFull, source: 'planes' }, framesFull, '不带 range 时 videoPath 与 frames 路径应完全一致');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

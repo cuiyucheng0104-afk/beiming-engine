@@ -38,14 +38,14 @@ export const FLICKER_REVERSALS = 3;
 const HOLD_SPAN_FRAMES = 2;
 // 码值范围 → [黑位, 满幅]
 const RANGE_MODES = { tv: [16, 219], full: [0, 255], linear: [0, 1] };
-// shortcut: 视频的全部平面一次读进内存，上限 512 MiB（1080p 的 1/8 平面约 1.6 万帧）；更长的片子要改成流式读或分段给 range
+// shortcut: 视频的全部平面一次读进内存，上限 512 MiB（1080p 的 1/8 平面约 1.6 万帧）；更长的片子要改成流式读
 const VIDEO_BUFFER_BYTES = 512 * 1024 * 1024;
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const round = (v, d = 4) => (Number.isFinite(v) ? Number(v.toFixed(d)) : null);
 const positiveInt = (v) => Number.isInteger(v) && v > 0;
 
-function planesFromVideo({ videoPath, scaleDiv = 8, width, height }, range) {
+function planesFromVideo({ videoPath, scaleDiv = 8, width, height }) {
   if (typeof videoPath !== 'string' || videoPath === '') throw new Error('videoPath 要是视频文件路径');
   if (!(Number.isFinite(scaleDiv) && scaleDiv >= 1 && scaleDiv <= 32)) throw new Error('scaleDiv 要在 1 到 32 之间，缺省 8');
   const side = (given, axis) => {
@@ -53,10 +53,10 @@ function planesFromVideo({ videoPath, scaleDiv = 8, width, height }, range) {
     if (!positiveInt(given)) throw new Error('width、height 要是正整数（亮度平面的像素数）');
     return String(given);
   };
-  // 统一转成 tv 范围的 8 位 YUV 再取 Y 平面，每帧一张 PGM，头里自带宽高
+  // 统一转成 tv 范围的 8 位 YUV 再取 Y 平面，解全片后由上层按 range 摘要，每帧一张 PGM，头里自带宽高
   const out = runFfmpeg(['-nostdin', '-v', 'error', '-i', resolve(videoPath), '-map', '0:v:0',
     '-vf', `scale=w=${side(width, 'w')}:h=${side(height, 'h')}:flags=area:out_range=tv,format=yuv420p,extractplanes=y`,
-    ...(range ? ['-frames:v', String(range[1] + 1)] : []), '-fps_mode', 'passthrough', '-c:v', 'pgm', '-f', 'image2pipe', '-'], VIDEO_BUFFER_BYTES);
+    '-fps_mode', 'passthrough', '-c:v', 'pgm', '-f', 'image2pipe', '-'], VIDEO_BUFFER_BYTES);
   const frames = [];
   let w = 0, h = 0;
   for (let pos = 0; pos < out.length;) {
@@ -198,7 +198,7 @@ export function telemetry(input, request = {}) {
       fps ??= input.kinematics.fps;
       size = input.kinematics.sampleSize;
     } else {
-      const planes = input.videoPath !== undefined ? planesFromVideo(input, range) : input;
+      const planes = input.videoPath !== undefined ? planesFromVideo(input) : input;
       s = fromPlanes(planes);
       source = input.videoPath !== undefined ? 'video' : 'planes';
       size = [planes.width, planes.height];
