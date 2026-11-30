@@ -109,10 +109,13 @@ fn bounds(vs: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
 /// magnitude, so the radius grows by that and rounds up (a sphere that still holds its emitters).
 fn encode(c: [f32; 3], r: f32) -> [f32; 2] {
     let pack = |a: f32, b: f32| f32::from_bits(half::f16::from_f32(a).to_bits() as u32 | (half::f16::from_f32(b).to_bits() as u32) << 16);
-    let hc = c.map(|v| half::f16::from_f32(v).to_f32());
+    // 北冥：球心与半径都夹在半精度的有限范围里（最大 65504，位是 0x7bff）：超出去会打包成无穷，内核拿它算节点的重要性
+    // 得 0 或非数值，里面的发光体就抽不到。夹过的球不再包得住发光体，只影响抽样的方差，不影响无偏
+    const MAX: f32 = 65504.0;
+    let hc = c.map(|v| half::f16::from_f32(v.clamp(-MAX, MAX)).to_f32());
     let grow = ((hc[0] - c[0]).powi(2) + (hc[1] - c[1]).powi(2) + (hc[2] - c[2]).powi(2)).sqrt();
-    let mut hr = half::f16::from_f32(r + grow);
-    if hr.to_f32() < r + grow {
+    let mut hr = half::f16::from_f32((r + grow).min(MAX));
+    if hr.to_f32() < r + grow && hr.to_bits() < 0x7bff {
         hr = half::f16::from_bits(hr.to_bits() + 1);
     }
     [pack(hc[0], hc[1]), pack(hc[2], hr.to_f32())]
@@ -407,6 +410,27 @@ mod tests {
             t.refit(&|k| if k % 5 == 0 { f32::NAN } else { 2.0 });
             t.set_dynamic((0..300).map(|k| DynItem { e: k, lo: [f32::NAN; 3], hi: [0.0; 3], c: [(k % 3) as f32, f32::INFINITY, 0.0], w: 1.0 }).collect());
             t.check().unwrap();
+        }
+    }
+
+    /// 北冥：坐标超出半精度浮点的范围（±65504）时，节点的球心与半径仍是有限的数：打包成无穷的话，内核算这个节点的
+    /// 重要性得 0 或非数值，里面的发光体就再也抽不到。600 个发光体，一个在 x = 70000，一个在 y = −3e6。
+    #[test]
+    fn far_emitters_keep_finite_spheres() {
+        let n = 600u32;
+        let (mut tris, verts): (Vec<EmitterTri>, Vec<[[f32; 4]; 3]>) = (0..n).map(|i| tri(i, (i % 50) as f32)).unzip();
+        let mut verts: Vec<[f32; 4]> = verts.into_iter().flatten().collect();
+        for (k, axis, at) in [(7usize, 0usize, 70000.0f32), (311, 1, -3.0e6)] {
+            for v in &mut verts[k * 3..k * 3 + 3] {
+                v[axis] += at;
+            }
+            tris[k].c[axis] += at;
+        }
+        let t = build(&tris, &|i| tri_vertices(&verts[i * 3..i * 3 + 3]), &|_| 1.0).unwrap();
+        t.check().unwrap();
+        for (i, node) in t.nodes.iter().enumerate() {
+            let (c, r) = sphere_of(node);
+            assert!(c.iter().all(|v| v.is_finite()) && r.is_finite() && r >= 0.0, "节点 {i}：球心 {c:?}、半径 {r}");
         }
     }
 

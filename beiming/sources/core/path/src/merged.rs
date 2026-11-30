@@ -269,6 +269,20 @@ mod tests {
         assert!(film_bytes(64, 36, &KernelFilm { film_lightpath_first: 12, ..KernelFilm::with_light_paths(0) }, limit).is_err());
     }
 
+    /// 北冥：画幅不合理时报错，不溢出也不放行：宽高相乘超出 64 位（2^30 × 2^30 × 16 字节正好绕回 0）、宽或高是 0。
+    #[test]
+    fn film_bytes_refuses_overflowing_and_empty_sizes() {
+        use crate::gpu::{film_bytes, KernelFilm};
+        let limit = (1u64 << 31) - 1;
+        let e = film_bytes(1 << 30, 1 << 30, &KernelFilm::new(0), limit).unwrap_err().to_string();
+        assert!(e.contains("超过"), "{e}");
+        assert!(film_bytes(u32::MAX, u32::MAX, &KernelFilm::new(6), limit).is_err());
+        for (w, h) in [(0, 100), (100, 0), (0, 0)] {
+            let e = film_bytes(w, h, &KernelFilm::new(0), limit).unwrap_err().to_string();
+            assert!(e.contains("大于 0"), "{w}×{h}：{e}");
+        }
+    }
+
     /// 北冥：闭包种类号的快照。种类号是内核自己的编号（名字照 Cycles，数值不照）：往后追加，已有的数值不许变，
     /// 两个种类不许用同一个号。加种类要在这张表里补一行，并在 ../STRUCTURES.md 的编号登记表里登记；着色器里声明了
     /// 而这里没有的种类，这条测试会红。

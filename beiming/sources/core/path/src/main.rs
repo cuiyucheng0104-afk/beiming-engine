@@ -756,10 +756,12 @@ fn denoise_files(flag: &dyn Fn(&str) -> Option<String>) -> Result<()> {
     let prefilter = flag("--prefilter").unwrap_or_else(|| "accurate".into());
     let dev = denoise::OidnDevice::parse(&device).ok_or_else(|| anyhow!("--device 只认 cpu、cuda、metal、default"))?;
     let pre = denoise::Prefilter::parse(&prefilter).ok_or_else(|| anyhow!("--prefilter 只认 accurate、fast、none"))?;
+    // （宽高是命令行给的任意数：相乘按溢出查，0 也不收）
+    let want = w.checked_mul(h).and_then(|n| n.checked_mul(12)).filter(|n| *n > 0).ok_or_else(|| anyhow!("--width、--height 是 {w}×{h}：都要大于 0，三张图的字节数也不能超出寻址范围"))?;
     let read = |k: &str| -> Result<Vec<Vec3>> {
         let bytes = std::fs::read(need(k)?)?;
-        if bytes.len() != w * h * 12 {
-            return Err(anyhow!("{k} 有 {} 字节，{w}×{h} 的 RGB f32 要 {}", bytes.len(), w * h * 12));
+        if bytes.len() != want {
+            return Err(anyhow!("{k} 有 {} 字节，{w}×{h} 的 RGB f32 要 {want}", bytes.len()));
         }
         Ok(bytemuck::pod_collect_to_vec::<u8, f32>(&bytes).chunks(3).map(|p| Vec3::new(p[0], p[1], p[2])).collect())
     };
@@ -821,6 +823,9 @@ fn render(g: &gpu::Gpu, job: &Job, presets: &Path, init_ms: f64, hosts: &mut Hos
 fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timings: Vec<(String, f64)>, t_total: Instant) -> Result<serde_json::Value> {
     sc.width = job.size.0.unwrap_or(sc.width);
     sc.height = job.size.1.unwrap_or(sc.height);
+    if sc.width == 0 || sc.height == 0 {
+        return Err(usage("--width", "画面的宽和高都要大于 0".into()));
+    }
     if let Some(c) = &job.camera {
         override_camera(&mut sc.camera, c)?;
     }
@@ -970,6 +975,24 @@ fn flip_rows(pixels: &mut [Vec3], width: usize) {
     while let (Some(top), Some(bottom)) = (rows.next(), rows.next_back()) {
         top.swap_with_slice(bottom);
     }
+}
+
+/// 北冥：`denoise` 的宽高乘出界（或是 0）时报错，不溢出。颜色文件确实在（溢出原先出在读到文件之后比字节数的那一步）。
+#[test]
+fn denoise_refuses_sizes_that_overflow_or_are_empty() {
+    let color = std::env::temp_dir().join(format!("beiming-denoise-size-{}.raw", std::process::id()));
+    std::fs::write(&color, [0u8; 12]).unwrap();
+    for (w, h) in [(usize::MAX.to_string(), "2".to_string()), ("0".into(), "4".into())] {
+        let flag = |k: &str| match k {
+            "--width" => Some(w.clone()),
+            "--height" => Some(h.clone()),
+            "--color" | "--albedo" | "--normal" => Some(color.display().to_string()),
+            _ => None,
+        };
+        let e = denoise_files(&flag).unwrap_err().to_string();
+        assert!(e.contains("--width"), "{w}×{h}：{e}");
+    }
+    std::fs::remove_file(&color).unwrap();
 }
 
 #[test]
