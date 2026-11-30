@@ -22,7 +22,8 @@
 //   每一套记核心 16 次渲染的墙钟秒数（含起进程、读场景包、建树），给对拍闸的轮次表。
 //   负对照两条，各出 4 个种子：
 //     生产参考那一套改用物理参考的设置（不夹取、不滤光泽），能量比或 HDR-FLIP 至少一个通道判不过；
-//     场景包抄一份、每盏灯的功率乘 LIGHT_NEGATIVE（分灯组层随之整层乘这个数），每一个分灯组层都必须判不过。
+//     场景包抄一份、每盏灯的功率乘 LIGHT_NEGATIVE，每一个分灯组层都必须从过变成不过：同一批种子（正式那一轮生产参考的前
+//     4 个）没乘之前要过（能量比在门内、HDR-FLIP 过），乘了之后判不过。没乘之前就不过的层不算判出。
 //   node beiming/sources/core/chassis/level5.mjs --root <参考包根目录> [--only <场景包名>] [--no-negative] [--out 报告.json]
 //   不给 --root 时读 BEIMING_CORE_LADDER_ROOT。结果表里两套都没有的帧这里看不见：帧全不全由出参考包的任务表管；参考包清单缺
 //   color、八个光路通道之一或场景包里某盏灯的分灯组，记漏判。报告记下 only 与 negative，局部诊断与完整对拍分得开。核心的出层与参考包抽出的层存在 out/chassis/level5/ 下，读完一套就删核心那一份。
@@ -155,16 +156,36 @@ export function coreLayer(dir, name, n) {
   return readF32(file);
 }
 
-/** 分灯组的负对照用：场景包抄一份到 out，每盏灯的功率乘 factor */
+/** 分灯组的负对照用：场景包抄一份到 out，每盏灯的功率乘 factor。场景包目录是软链接时抄的是它指向的实际目录；副本里的清单先删再
+ *  写成新的普通文件（原包里的清单若本身是软链接，副本里的那个也是，直接写会写回原包） */
 export function scaledLightsPack(packDir, factor, out) {
+  const src = fs.realpathSync(packDir), name = path.basename(packDir);
+  // 删旧副本之前先看清它在哪：副本的位置和原包是同一处、或一个在另一个里面，删了就是删原包
+  const parent = path.dirname(path.resolve(out));
+  fs.mkdirSync(parent, { recursive: true });
+  const dst = fs.existsSync(out) ? fs.realpathSync(out) : path.join(fs.realpathSync(parent), path.basename(out));
+  const within = (a, b) => a === b || a.startsWith(b + path.sep);
+  if (within(dst, src) || within(src, dst)) throw new Error(`${name} 的副本位置（${out}）和原包重叠：分灯组的负对照不动原包`);
   fs.rmSync(out, { recursive: true, force: true });
-  fs.cpSync(packDir, out, { recursive: true });
-  const file = path.join(out, 'pack.json'), pack = JSON.parse(fs.readFileSync(file, 'utf8'));
-  // shortcut: 只认功率写在清单 lights[].watts 里的灯；功率逐帧给（frames.lights 带 watts 列）或平行光的场景包进第 5 级时再补
-  if (!pack.lights?.length || pack.lights.some((l) => typeof l.watts !== 'number')) throw new Error(`${path.basename(packDir)} 的灯不全是清单里写 watts 的：分灯组的负对照改不了它的功率`);
+  fs.cpSync(src, out, { recursive: true, dereference: true });
+  const file = path.join(out, 'pack.json'), pack = JSON.parse(fs.readFileSync(path.join(src, 'pack.json'), 'utf8'));
+  // shortcut: 只认功率写在清单 lights[].watts 里的灯；平行光或功率逐帧给的场景包进第 5 级时再补
+  if (!pack.lights?.length || pack.lights.some((l) => typeof l.watts !== 'number')) throw new Error(`${name} 的灯不全是清单里写 watts 的：分灯组的负对照改不了它的功率`);
+  // 灯表带 watts 列时渲染读的是表里的（场景包契约 5.5），改清单不起作用
+  if (pack.frames?.lights?.fields?.includes('watts')) throw new Error(`${name} 的灯功率逐帧给（frames.lights 带 watts 列），渲染读的是表、不是清单：分灯组的负对照改不了它的功率`);
   for (const l of pack.lights) l.watts *= factor;
+  fs.rmSync(file, { force: true });
   fs.writeFileSync(file, `${JSON.stringify(pack, null, 1)}\n`);
   return out;
+}
+
+/** 分灯组负对照的一层算不算判出：before 是正式那一轮（没乘）这一层的判定，after 是乘了之后的。同一批种子（前 count 个；HDR-FLIP 两边都用
+ *  种子 0）没乘之前要过，乘了之后判不过。没乘之前就不过的层分不出是不是灯变了，不算 */
+export function lightNegativeCaught(before, after, count = NEGATIVE_SEEDS.length) {
+  const part = before?.energySeeds?.slice(0, count) ?? [];
+  const energy = part.length === count ? part.reduce((a, x) => a + x, 0) / count : null;
+  const ok = energy !== null && energy >= LIMITS.energy[0] && energy <= LIMITS.energy[1] && before.floor.status === 'pass';
+  return { before: { energy, floor: before?.floor.status ?? null, ok }, caught: ok && !after.ok };
 }
 
 /** numpy 默认（线性插值）的分位数，p 是 0 到 100 */
@@ -185,13 +206,15 @@ export function lumaPercentiles(core, ref) {
 
 /** 一层的判定：cores 是核心各种子，seeds 是参考包各种子，converged 是收敛图。packFloor 为真（color）时地板照清单的 floor 原样判，
  *  清单没填全就是 unset、不过（参考包契约 RP3）；为假时现算（参考包 seed00 对 seed01）。exposure 是子层用的曝光区间（color 层的，
- *  见文件头），给了就拿它判，这一层自己的曝光区间下的读数记进 floor.ownExposure、不判；不给就用这一层自己的 */
+ *  见文件头），给了就拿它判，这一层自己的曝光区间下的读数记进 floor.ownExposure、不判；不给就用这一层自己的。
+ *  energySeeds 是核心逐种子的能量比（整帧和对收敛图），分灯组的负对照拿前几个种子的重算「没乘之前过不过」 */
 export function judgeChannel(name, w, h, { cores, seeds, converged, ref, packFloor = false, welch = true, exposure = null }) {
   const flip = (a, b, e) => hdrFlip(frame(w, h, a), frame(w, h, b), e ? { exposure: e } : {}).value;
   const value = flip(seeds[0], cores[0], exposure);
   const refBlack = allZero(converged) && seeds.every(allZero);
   const coreBlack = cores.every(allZero);
-  const energy = energyRatio(cores, converged);
+  const energy = energyRatio(cores, converged), total = sum(converged);
+  const energySeeds = total > 0 ? cores.map((c) => sum(c) / total) : null;
   const energyOk = refBlack ? coreBlack : energy !== null && energy >= LIMITS.energy[0] && energy <= LIMITS.energy[1];
   let floor, fl;
   if (packFloor) {
@@ -220,7 +243,7 @@ export function judgeChannel(name, w, h, { cores, seeds, converged, ref, packFlo
   }
   const floorOk = floor.status === 'pass' || floor.status === 'black';
   const welchOk = !wg || wg.recordOnly || wg.pass;
-  return { name, energy, energyOk, floor, welch: wg, ok: energyOk && floorOk && welchOk };
+  return { name, energy, energySeeds, energyOk, floor, welch: wg, ok: energyOk && floorOk && welchOk };
 }
 
 /** 判一套参考：核心出 seeds 个种子，逐层判，color 另判亮度分位 */
@@ -280,8 +303,10 @@ export async function runLevel5({ root, only, negative = true, log = () => {} })
       negatives.push({ name: '生产参考不夹取、不滤光泽', pack: g.pack, frame: g.frame, caught: r.channels.some((c) => !c.ok), channels: r.channels.map(brief) });
       log(`负对照：${g.pack} 每盏灯的功率乘 ${LIGHT_NEGATIVE}，${NEGATIVE_SEEDS.length} 个种子`);
       const scaled = scaledLightsPack(path.join(root, 'scene-packs', g.pack), LIGHT_NEGATIVE, path.join(WORK, 'negative-lights', g.pack));
-      const lit = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, welch: false, packDir: scaled, log }).channels.filter((c) => c.name.startsWith('lightgroup:'));
-      negatives.push({ name: `每盏灯的功率乘 ${LIGHT_NEGATIVE}`, pack: g.pack, frame: g.frame, caught: lit.length > 0 && lit.every((c) => !c.ok), channels: lit.map(brief) });
+      const base = rows.find((r) => r.pack === g.pack && r.frame === g.frame).profiles.production.channels;
+      const lit = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, welch: false, packDir: scaled, log }).channels
+        .filter((c) => c.name.startsWith('lightgroup:')).map((c) => ({ c, ...lightNegativeCaught(base.find((b) => b.name === c.name), c) }));
+      negatives.push({ name: `每盏灯的功率乘 ${LIGHT_NEGATIVE}`, pack: g.pack, frame: g.frame, caught: lit.length > 0 && lit.every((x) => x.caught), channels: lit.map((x) => ({ ...brief(x.c), before: x.before, caught: x.caught })) });
     }
   }
   return {
@@ -322,7 +347,7 @@ export const command = defineCommand({
         ctx.out(`    亮度分位 ${p.percentiles.map((q) => `${q.pass ? '' : '✗'}P${q.p} ${q.core.toPrecision(5)}/${q.ref.toPrecision(5)}（${q.rel === null ? '—' : `${(q.rel * 100).toFixed(2)}%`}）`).join('  ')}`);
       }
     }
-    for (const x of report.negatives) ctx.out(`${x.caught ? '✓' : '✗'} 负对照 ${x.pack} ${x.name}：${x.caught ? '判得出' : '判不出'}（不过的层：${x.channels.filter((c) => !c.energyOk || !['pass', 'black'].includes(c.floor)).map((c) => c.name).join('、') || '无'}）`);
+    for (const x of report.negatives) ctx.out(`${x.caught ? '✓' : '✗'} 负对照 ${x.pack} ${x.name}：${x.caught ? '判得出' : '判不出'}（不过的层：${x.channels.filter((c) => !c.energyOk || !['pass', 'black'].includes(c.floor)).map((c) => c.name).join('、') || '无'}${x.channels.some((c) => c.before && !c.before.ok) ? `；没乘之前就不过、不算数的层：${x.channels.filter((c) => c.before && !c.before.ok).map((c) => c.name).join('、')}` : ''}）`);
     for (const m of report.missing) ctx.out(`✗ 漏判 ${m.pack}#${m.frame} ${m.profile ?? ''}：${m.reason}`);
     ctx.out(`报告：${file}`);
     return { data: report, outputs: [{ path: file, kind: 'report' }], ...(!report.ok && { error: { code: 'contract.chassis-level5', message: report.missing.length ? `第 5 级有不过的项或漏判（漏 ${report.missing.length} 个）` : '第 5 级有不过的项', hint: `明细见 ${file}` } }) };

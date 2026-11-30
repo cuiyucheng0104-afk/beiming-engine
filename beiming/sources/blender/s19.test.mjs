@@ -437,13 +437,14 @@ def plate(name, outline, scale=0.001):
     bpy.context.scene.collection.objects.link(ob)
     return ob
 def measure(ob):
+    bpy.context.view_layer.update()
     ob.data.calc_loop_triangles()
-    faces, area = export_pack.folded_faces(ob.data, 1.0)
-    return [faces, area]
-def export(ob):
+    faces, corners = export_pack.folded_triangles(ob.data)
+    return [faces, export_pack.folded_area(corners, ob.matrix_world)]
+def export(*obs):
     dg = bpy.context.evaluated_depsgraph_get(); dg.update()
     try:
-        export_pack.static_geometry(bpy.context.scene, dg, [{'name': ob.name, '_roots': [ob.name]}], {'face': 0, 'fallbackZ': 0})
+        export_pack.static_geometry(bpy.context.scene, dg, [{'name': ob.name, '_roots': [ob.name]} for ob in obs], {'face': 0, 'fallbackZ': 0})
     except ValueError as err:
         return str(err)
     return 'ok'
@@ -456,6 +457,17 @@ bpy.data.objects.remove(bad)
 good = plate('concave', concave); out['concave'] = measure(good); out['concaveExport'] = export(good)
 bpy.data.objects.remove(good)
 tiny = plate('tiny', crossed, 0.00005); out['tiny'] = measure(tiny); out['tinyExport'] = export(tiny)
+# 实例的非均匀缩放：面在 XY 平面里，X、Y 各放大 10 倍、Z 压到 1/100，行列式还是 1，世界里的面积是 100 倍
+tiny.scale = (10, 10, 0.01); out['stretched'] = measure(tiny); out['stretchedExport'] = export(tiny)
+tiny.scale = (1, 1, 1)
+# 共用网格：先轮到的小实例不到门限，后面放大 20 倍的那个超过，报的是它
+big = bpy.data.objects.new('tiny_big', tiny.data); bpy.context.scene.collection.objects.link(big); big.scale = (20, 20, 20)
+out['sharedExport'] = export(tiny, big)
+bpy.data.objects.remove(big)
+# 旁边有一个只有边、没有面的网格：量出来是 0，不碍事
+wire = bpy.data.meshes.new('wire'); wire.from_pydata([(0, 0, 0), (1, 0, 0)], [(0, 1)], [])
+wire.calc_loop_triangles(); faces, corners = export_pack.folded_triangles(wire)
+out['wire'] = [faces, export_pack.folded_area(corners, [[1, 0, 0], [0, 1, 0], [0, 0, 1]])]
 out['max'] = export_pack.FOLDED_MAX_AREA
 print('S19JSON' + json.dumps(out))
 `;
@@ -471,4 +483,8 @@ print('S19JSON' + json.dumps(out))
   assert.equal(r.concaveExport, 'ok');
   assert.ok(r.tiny[0] === 1 && r.tiny[1] > 0 && r.tiny[1] < r.max, `缩小后的翻面面积 ${r.tiny[1]} m²`);
   assert.equal(r.tinyExport, 'ok');
+  assert.ok(Math.abs(r.stretched[1] / r.tiny[1] - 100) < 0.01 && r.stretched[1] > r.max, `非均匀缩放后照世界里的面积算：${r.stretched[1]} m²`);
+  assert.match(r.stretchedExport, /tiny 有 1 张面自相交/);
+  assert.match(r.sharedExport, /tiny_big 有 1 张面自相交/, '共用网格的每个实例各查一次');
+  assert.deepEqual(r.wire, [0, 0]);
 });

@@ -235,6 +235,10 @@ export function hdrFlip(reference, test, options = {}) {
     check(exposure !== null && typeof exposure === 'object' && Number.isFinite(exposure.startExposure) && Number.isFinite(exposure.stopExposure)
       && exposure.stopExposure >= exposure.startExposure && Number.isInteger(exposure.numExposures) && exposure.numExposures >= 2,
     'exposure 必须是 hdrFlipExposure 的返回值：{ startExposure, stopExposure, numExposures }');
+    // 档数限在单精度图自己能定出的范围里（最亮值到单精度上限时起点约 −128，中位亮度抬到机器精度时终点约 +24）：再大，增益乘上像素
+    // 之后在色调映射里平方会溢出、结果是 NaN；再小，增益下溢成 0、两张不同的图也得 0。档数给个上限，免得一次调用算不完
+    check(exposure.startExposure >= -150 && exposure.stopExposure <= 127 && exposure.numExposures <= 4096,
+      'exposure 的档数超出范围：startExposure 不低于 −150，stopExposure 不超过 127，numExposures 不超过 4096');
   }
   const { startExposure, stopExposure, numExposures } = exposure ?? exposureRange(ref.rgb, n);
   const K = kernels(ppd);

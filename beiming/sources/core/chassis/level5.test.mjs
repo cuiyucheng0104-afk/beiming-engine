@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { THRESHOLDS } from '../../../verify/floorgate.mjs';
 import { hdrFlipExposure } from '../../../verify/hdrflip.mjs';
-import { LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, coreArgs, judgeChannel, judgedChannels, level5Points, lumaPercentiles, percentile, scaledLightsPack } from './level5.mjs';
+import { LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, coreArgs, judgeChannel, judgedChannels, level5Points, lumaPercentiles, percentile, scaledLightsPack, lightNegativeCaught } from './level5.mjs';
 
 const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'level5-')); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
 
@@ -141,4 +141,47 @@ test('分灯组的负对照：场景包抄一份，每盏灯的功率乘 1.05；
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(src, 'pack.json'), 'utf8')).lights[0], { name: 'key', watts: 20 }, '原来的场景包不动');
   fs.writeFileSync(path.join(src, 'pack.json'), JSON.stringify({ lights: [{ name: 'sun' }] }));
   assert.throws(() => scaledLightsPack(src, LIGHT_NEGATIVE, out), /负对照改不了它的功率/);
+  // 灯表带 watts 列：渲染读的是表，改清单不起作用，拒绝
+  fs.writeFileSync(path.join(src, 'pack.json'), JSON.stringify({ lights: [{ name: 'key', watts: 20 }], frames: { lights: { fields: ['mat16', 'watts'] } } }));
+  assert.throws(() => scaledLightsPack(src, LIGHT_NEGATIVE, out), /逐帧给.*负对照改不了它的功率/);
+});
+
+test('分灯组的负对照：场景包目录、里面的文件是软链接时抄的是实际内容，原包一个字节不动', (t) => {
+  const root = tmp(t), real = path.join(root, 'archive', 'p'), link = path.join(root, 'scene-packs', 'p'), out = path.join(root, 'work', 'p');
+  fs.mkdirSync(path.join(real, 'frames'), { recursive: true });
+  fs.mkdirSync(path.dirname(link), { recursive: true });
+  const manifest = JSON.stringify({ lights: [{ name: 'key', watts: 20 }] });
+  fs.writeFileSync(path.join(root, 'archive', 'pack.json'), manifest);
+  fs.symlinkSync(path.join(root, 'archive', 'pack.json'), path.join(real, 'pack.json'));
+  fs.writeFileSync(path.join(real, 'frames', 'lights.f32'), 'x');
+  fs.symlinkSync(real, link, 'dir');
+  scaledLightsPack(link, LIGHT_NEGATIVE, out);
+  assert.ok(fs.lstatSync(out).isDirectory() && fs.lstatSync(path.join(out, 'pack.json')).isFile(), '副本是真目录、清单是普通文件');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(out, 'pack.json'), 'utf8')).lights[0].watts, 21);
+  assert.equal(fs.readFileSync(path.join(root, 'archive', 'pack.json'), 'utf8'), manifest, '原包的清单没被写');
+  assert.ok(fs.lstatSync(path.join(real, 'pack.json')).isSymbolicLink() && fs.lstatSync(link).isSymbolicLink());
+  // 副本的位置和原包重叠（软链接指回原包、原包里面、原包外面一层）：先删旧副本就是删原包，一律拒绝，原包还在
+  fs.symlinkSync(real, path.join(root, 'work', 'loop'), 'dir');
+  for (const bad of [link, real, path.join(root, 'work', 'loop'), path.join(real, 'copy'), path.join(root, 'archive')]) {
+    assert.throws(() => scaledLightsPack(link, LIGHT_NEGATIVE, bad), /和原包重叠/, bad);
+  }
+  assert.equal(fs.readFileSync(path.join(real, 'frames', 'lights.f32'), 'utf8'), 'x');
+  assert.equal(fs.readFileSync(path.join(root, 'archive', 'pack.json'), 'utf8'), manifest);
+});
+
+test('分灯组的负对照：一层要从过变成不过才算判出，没乘之前同一批种子就不过的不算', () => {
+  const layerBefore = (seeds, floor = 'pass') => ({ energySeeds: seeds, floor: { status: floor } });
+  const steady = layerBefore(Array(16).fill(1.0002));
+  assert.deepEqual(lightNegativeCaught(steady, { ok: false }), { before: { energy: 1.0002, floor: 'pass', ok: true }, caught: true });
+  assert.equal(lightNegativeCaught(steady, { ok: true }).caught, false, '乘了之后还过：没判出');
+  // 16 个种子的均值在门内（1.015），前 4 个种子的均值出门（1.06）：没乘之前这 4 个种子就判不过，乘了之后不过说明不了灯变了
+  const noisy = layerBefore([1.06, 1.06, 1.06, 1.06, ...Array(12).fill(1.0)]);
+  const r = lightNegativeCaught(noisy, { ok: false });
+  assert.ok(Math.abs(r.before.energy - 1.06) < 1e-12 && !r.before.ok && !r.caught);
+  assert.equal(lightNegativeCaught(layerBefore(Array(16).fill(1), 'fail'), { ok: false }).caught, false, '没乘之前 HDR-FLIP 就不过：不算');
+  assert.equal(lightNegativeCaught(layerBefore(null), { ok: false }).caught, false, '参考全黑的层没有能量比：不算');
+  assert.equal(lightNegativeCaught(undefined, { ok: false }).caught, false, '正式那一轮没有这一层：不算');
+  // 整条负对照：每一个灯组都判出才算
+  const all = [lightNegativeCaught(steady, { ok: false }), lightNegativeCaught(noisy, { ok: false })];
+  assert.equal(all.every((x) => x.caught), false);
 });

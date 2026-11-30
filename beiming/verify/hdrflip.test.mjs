@@ -199,4 +199,14 @@ test('V17-8 曝光区间可以由另一张图给：给参考图自己的区间�
   for (const bad of [null, {}, { startExposure: 0, stopExposure: -1, numExposures: 2 }, { startExposure: 0, stopExposure: 1, numExposures: 1 }]) {
     assert.throws(() => verify.hdrFlip(f(layer), f(dim), { exposure: bad }), /exposure 必须是 hdrFlipExposure 的返回值/);
   }
+  // 增益溢出（原先返回 NaN）、下溢成 0（原先两张不同的图也得 0）、档数多得算不完的区间都不收
+  for (const bad of [{ startExposure: 1024, stopExposure: 1024, numExposures: 2 }, { startExposure: 600, stopExposure: 600, numExposures: 2 }, { startExposure: -1075, stopExposure: -1075, numExposures: 2 }, { startExposure: 0, stopExposure: 1, numExposures: 4097 }]) {
+    assert.throws(() => verify.hdrFlip(f(layer), f(dim), { exposure: bad }), /exposure 的档数超出范围/);
+  }
+  // 收下的范围两头都算得出有限的数：纯白对纯黑，像素值到单精度上限也一样
+  const one = (v) => ({ width: 1, height: 1, data: new Float32Array([v, v, v]) });
+  for (const e of [127, -150]) for (const v of [1, 3e38]) {
+    const r = verify.hdrFlip(one(v), one(0), { exposure: { startExposure: e, stopExposure: e, numExposures: 2 } }).value;
+    assert.ok(Number.isFinite(r) && r >= 0 && r <= 1, `档数 ${e}、像素 ${v}：${r}`);
+  }
 });
