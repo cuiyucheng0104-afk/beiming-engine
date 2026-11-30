@@ -394,7 +394,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 state.continuation_probability = 1.0;
                 if (depth >= P.counts.w) {
                     state.continuation_probability = min(max(state.throughput.x, max(state.throughput.y, state.throughput.z)), 0.95);
-                    if (path_rng_1D(PRNG_TERMINATE) > state.continuation_probability) { break; }
+                    if (state.continuation_probability <= 0.0 || path_rng_1D(PRNG_TERMINATE) > state.continuation_probability) { break; }
                     state.throughput /= state.continuation_probability;
                 }
                 ray.P = x;
@@ -582,7 +582,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         state.continuation_probability = 1.0;
         if (depth >= P.counts.w) {
             state.continuation_probability = min(max(state.throughput.x, max(state.throughput.y, state.throughput.z)), 0.95);
-            if (path_rng_1D(PRNG_TERMINATE) > state.continuation_probability) { break; }
+            if (state.continuation_probability <= 0.0 || path_rng_1D(PRNG_TERMINATE) > state.continuation_probability) { break; }
             state.throughput /= state.continuation_probability;
         }
         state.mis_origin_P = sd.P;

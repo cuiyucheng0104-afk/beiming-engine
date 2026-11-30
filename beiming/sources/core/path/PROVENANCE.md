@@ -106,7 +106,7 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 | `src/world.rs` | `renderer/src/world.rs` | 删去切掉的几类 |
 | `shaders/pathtrace.wgsl`、`intersect.wgsl`、`shader.wgsl`、`closure.wgsl`、`light.wgsl`、`volume.wgsl`、`integrator.wgsl`、`film.wgsl` | `renderer/shaders/pathtrace.wgsl` | 删去只有实时才走的段；加了北冥的接线（见下一节）；按阶段分成八个文件（见下一节末） |
 | `shaders/sample.wgsl` | `renderer/shaders/sample.wgsl` | 少两个只给辐射缓存用的采样维度常量；随机数的状态换成读路径状态；种子的第一次哈希挪到 CPU 上；加了照 Cycles 的取数接口与维度枚举；编号办法、像素种子的算法换成 Cycles 的，上游的 `rng_dim` 换成 `rng_legacy`，索引掩码改读全局参数（见下一节「随机维度」） |
-| `shaders/trace_hw.wgsl` | `renderer/shaders/trace_hw.wgsl` | `trace_opaque` 的跳过自己（见下文阴影射线一条）；`trace_opaque` 的身体挪进加了起始距离参数的 `trace_opaque_from`（图案节点一节），查询语句仍只有一处 |
+| `shaders/trace_hw.wgsl` | `renderer/shaders/trace_hw.wgsl` | `trace_opaque` 的跳过自己（见下文阴影射线一条）；`trace_opaque` 的身体挪进加了起始距离参数的 `trace_opaque_from`（图案节点一节），查询语句仍只有一处；三处坏输入的守卫（「坏输入的守卫」一节） |
 | `shaders/records.wgsl` | `renderer/shaders/records.wgsl` | 去掉每个像素的输出结构 `Pixel`（换成了 `film.wgsl` 的输出缓冲，见下一节末） |
 | `presets/cinematic.json`、`presets/preview.json` | `presets/` 下同名文件 | 没改 |
 | `tests/render/data/panel-decal.glb` | `tests/render/data/panel-decal.glb` | 没改。库测试里一个实例拍平的用例要读它，3232 字节，是上游仓库 `tests/render/data/` 下的测试素材 |
@@ -354,6 +354,19 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 - `shaders/integrator.wgsl` 的主循环、`shaders/light.wgsl` 的 `film_add_direct`、`film_add_forward`、`direct_light`：在加进颜色的那几处（相机命中处的表面颜色、介质里的第一次散射、背景、发光、直接光、第一次散射的份额）各加一句 `@if(light_passes)`，原有语句没动；关着这个开关时内核的源码逐字不变（库测试 `the_light_passes_switch_is_only_the_light_paths`）。`shaders/closure.wgsl` 在同一个开关下加 `surface_shader_diffuse`、`_glossy`、`_transmission`。
 - `src/gpu.rs`：`KernelFilm::with_light_paths`、`FILM_LP_*`、`light_path_divide`、`Frame::light_paths` 与读回；`KernelVariant`、`FilmSwitches` 加 `light_passes`。`src/main.rs`：`render-pack --light-paths`，`write_passes` 出八个光路通道与三类表面颜色。
 - `src/pack.rs`：场景包材质的 `emissionColor`、`emissionStrength` 进内核材质的发光量；`src/scene.rs` 加 `Scene::sample_emission`，`src/lib.rs` 的 `prepare` 在它为假时清空灯的列表（发光面不做直接光采样，Cycles 材质的 `emission_sampling = NONE`）。
+
+### 坏输入的守卫
+
+下面这些分支只在下标越界、除以零、区间反了、数不是有限的时候才走，合法场景的画面逐位不变（回归基线的第 2 级读数与上游场景两种求交的原始输出都没动）。渲图量不出这些分支在不在，着色器这几条由 `src/gpu.rs` 的 `the_kernel_guards_what_no_valid_scene_reaches` 照编出来的源码原文查，Rust 这几条各有单测。
+
+- `shaders/light.wgsl` 的 `env_pdf`：前一格的下标先夹再读，两份内核都夹。上游只在 `strict` 的那一份里夹，桌面上留着第 0 行、第 0 列时那一次读到缓冲外面的访问（读回来的数不用）。
+- `shaders/trace_hw.wgsl`：`trace` 的镂空步进越过射线终点时照没打到算，不把负的最大距离交给查询；`trace_opaque_from` 跳过自己的图元之后的那一段，起点至少是最小的规格化数（0 往上一位是非规格化数，硬件会冲回 0），起点越过终点就不再查；`trace_query` 把这次查询的起始距离传给 `proc_box`，起始距离之前的过程几何候选不生成命中、不覆写已经记下的那一个。`shaders/intersect.wgsl` 硬件求交的 `trace_local` 的步进起点同样处理。
+- `shaders/shader.wgsl` 的 `shader_setup_from_hit`、`surface`：退化三角形（两条边叉乘是 0）的几何法线退到朝着射线来的方向。`../shaders/util.wgsl` 的五个查表函数与 `../shaders/imaging.wgsl` 的 `filter_table_read`：下标两头都夹（Cycles 只夹上头；输入是非数值时转出来的下标可以是负的）。
+- `shaders/integrator.wgsl`：轮盘赌的存活概率是 0 时结束路径，不拿通量除以它（表面、介质两处）。
+- 还没做的一处：`shaders/film.wgsl` 的 `film_add_light` 应当在入口丢掉非有限的贡献（现在只有灯组不收，颜色等样本结束时整个样本清零，颜色与各灯组之和会对不上）。加这一句会让苹果显卡上 6 个上游场景的原始输出各有 1 到 488 个像素差一个末位（相对差不超过 2.4e-7），要和下一次重记回归基线一起做；`src/gpu.rs` 的 `a_non_finite_contribution_is_dropped_before_the_colour` 标着预期失败等它。
+- `src/pack.rs`：`Pack::light_links` 的集合不再记成 64 位的位图，写了链接的灯可以多于 64 盏；实例表 0 行的包建得出来；相机与灯（平行光除外）的矩阵左上 3×3 行列式是 0 时报 `contract.unsupported-input`。
+- `src/gpu.rs`：`film_bytes` 不收宽或高是 0 的画幅，连乘按饱和算；`Gpu::upload` 建缓冲之前先对设备的上限（`storage_fits`）；着色器模块与管线两个编译缓存各封顶 64 条，满了清掉重来。`src/main.rs`：`denoise` 的宽高相乘按溢出查，场景脚本一路宽或高是 0 时报 `usage.bad-argument`。
+- `src/ltree.rs` 的 `encode`：节点的球心与半径夹在半精度浮点的有限范围里（±65504），坐标再大也不打包成无穷。
 
 ## 沿用上游名字的地方
 

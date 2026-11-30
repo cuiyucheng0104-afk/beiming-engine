@@ -1093,8 +1093,8 @@ pub struct KernelSwitches {
     ///    ray misses. Such a description is undefined behaviour; on Adreno 740 the odd one faulted the GPU's MMU
     ///    thousands of times a second and doubled the trace. (naga's `ray_query_initialization_tracking` would do
     ///    it with bookkeeping around every ray-query call.)
-    ///  - `env_pdf` no longer forms the index before the first entry (`select` evaluates both sides: `y - 1` at
-    ///    y = 0 is 0xffffffff, read and then not used).
+    ///  - (`env_pdf` no longer forms the index before the first entry: `select` evaluates both sides, `y - 1` at
+    ///    y = 0 is 0xffffffff, read and then not used. 北冥：这一条现在不分开关，两份都夹，见 light.wgsl 的 `env_pdf`。)
     pub strict: bool,
     /// THREERT_CUTOUT_LITE=0|1|2 (Android: 1). Hardware traversal: 1 = shadow rays and the other any-hit rays take
     /// alpha cutouts as opaque; 2 = camera rays also step through at most 4 cutouts (16 as written). Alpha-tested
@@ -3347,7 +3347,7 @@ mod tests {
 
     /// Each switch changes what it says, under both traversals (that every combination is valid WGSL:
     /// `every_kernel_variant_is_valid`). Strict guards every ray query the hardware kernel makes; software traversal
-    /// has none and takes only `env_pdf`'s index; the cutout switches are hardware traversal's.
+    /// has none (北冥：`env_pdf` 的下标不再归 strict 管); the cutout switches are hardware traversal's.
     #[test]
     fn the_kernel_switches_change_what_they_say() {
         let t = kernel_template();
@@ -3359,7 +3359,8 @@ mod tests {
             assert_eq!(queries, if hwrt { 1 } else { 0 });
             assert_eq!(strict.matches("ray_bad(o, d, tmax").count(), queries, "every ray query is guarded");
             assert_eq!(strict.matches("fn ray_bad(").count(), hwrt as usize);
-            assert!(!strict.contains("env_cdf_at(y - 1u)") && !strict.contains("env_cdf_at(base + x - 1u)") && plain.contains("env_cdf_at(y - 1u)"));
+            // （北冥：`env_pdf` 的下标两份都不往前越界读，见 `the_kernel_guards_what_no_valid_scene_reaches`。）
+            assert!(!strict.contains("env_cdf_at(y - 1u)") && !strict.contains("env_cdf_at(base + x - 1u)"));
             let lit = v(hwrt, KernelSwitches { strict: true, cutout_lite: 2, last_direct: true, last_sun: false, light_pick: true });
             assert_eq!(lit.matches("film_add_light(dz, depth, LIGHTGROUP_NONE);").count(), 1);
             assert!(!lit.contains("fn sun_light("), "last_direct takes the directional lights already");
@@ -3370,6 +3371,53 @@ mod tests {
             assert_eq!(lit.contains("let steps = 4u;"), hwrt);
             assert_eq!(v(hwrt, KernelSwitches { cutout_lite: 2, ..Default::default() }) == plain, !hwrt);
         }
+    }
+
+    /// 北冥：内核对坏输入的几处守卫都在源码里，两种求交、默认开关（不带 strict、不做越界检查，桌面上跑的就是这一份）都查。
+    /// 这些分支只在下标越界、除以零、区间反了、数不是有限的时候才走，合法场景的画面逐位不变（回归基线守着），渲图量不出
+    /// 它们在不在，所以照源码原文查；每一条的错法写在那一处的注释里。
+    #[test]
+    fn the_kernel_guards_what_no_valid_scene_reaches() {
+        let t = kernel_template();
+        // 查表的下标两头都夹（非数值转成整数是多少各家显卡不一样，可以是负的）：五个查表函数加像素滤波表
+        assert!(!t.contains("min(i32("), "查表的下标只夹了上头");
+        assert_eq!(t.matches("= clamp(i32(").count(), 6);
+        for hwrt in [false, true] {
+            let k = kernel_wgsl(&t, &KernelVariant::new(hwrt, KernelSwitches::default(), 0));
+            // 环境贴图的行、列累积表：第 0 行、第 0 列不往前读一格（无符号下标减 1 会绕成 0xffffffff）
+            assert!(!k.contains("env_cdf_at(y - 1u)") && !k.contains("env_cdf_at(base + x - 1u)"));
+            assert!(k.contains("env_cdf_at(max(y, 1u) - 1u)") && k.contains("env_cdf_at(base + max(x, 1u) - 1u)"));
+            // 轮盘赌（表面、介质两处）：存活概率是 0 就结束这条路径，不拿通量除以它
+            assert_eq!(k.matches("if (state.continuation_probability <= 0.0 || path_rng_1D(PRNG_TERMINATE) > state.continuation_probability) {").count(), 2);
+            assert!(!k.contains("if (path_rng_1D(PRNG_TERMINATE) > state.continuation_probability) {"));
+            // 退化三角形的几何法线（两条边叉乘是 0，归一化出非数值）：着色点、材质求值两处都退到朝向射线来的方向
+            assert_eq!(k.matches("if (non_finite(ng) || dot(ng, ng) < 0.5) {").count(), 2);
+            if !hwrt {
+                continue;
+            }
+            // 硬件求交。镂空面片步进到射线终点之外：照没打到算，不把负的最大距离交给查询
+            assert!(k.contains("if (t0 > tmax_in) {"));
+            // 跳过自己的图元、局部求交的逐次步进：下一段的起点至少是最小的规格化数（位 0x00800000，编出来的源码里写成十进制；
+            // 0 往上一位是非规格化数，硬件会冲回 0）；起点越过终点就没有下一段
+            assert!(!k.contains("bitcast<f32>(bitcast<u32>(ts) + 1u)") && !k.contains("bitcast<f32>(bitcast<u32>(h.t) + 1u)"));
+            assert!(k.contains("lo = bitcast<f32>(max(bitcast<u32>(ts) + 1u, 8388608u));") && k.contains("lo = bitcast<f32>(max(bitcast<u32>(h.t) + 1u, 8388608u));"));
+            assert!(k.contains("if (lo > hi) {"));
+            // 过程几何的候选按这次查询自己的起始距离收：起始距离之前的不生成命中，也不覆写已经记下的那一个
+            assert!(k.contains("c.world_to_object * vec4<f32>(d, 0.0), tmin, tmax);") && !k.contains("c.world_to_object * vec4<f32>(d, 0.0), 0.0, tmax);"));
+        }
+    }
+
+    /// 北冥：预期失败，还没修。一次不是有限数的贡献应当在 `film_add_light` 的入口丢掉，颜色与灯组都不收：现在只有灯组不收，
+    /// 颜色等样本结束时整个样本清零，这个样本先前已经进了灯组的贡献却留着，颜色与各灯组之和就对不上。在入口加一句
+    /// `if (non_finite(L)) { return; }` 试过：语义对，但苹果显卡上编出来的浮点次序变了，回归基线里 6 个上游场景（cache/corner、
+    /// cache/slit、material/glass-transmission-map、material/glass-transmission-map-off、volume/lamp-inside、voxel/fire-light）
+    /// 两种求交的原始输出各有 1 到 488 个像素（每张 14400 个）差一个末位，相对差不超过 2.4e-7，有亮有暗。所以要和下一次重记
+    /// 基线一起做，做了之后去掉 should_panic。
+    #[test]
+    #[should_panic(expected = "film_add_light 还没在入口丢掉非有限的贡献")]
+    fn a_non_finite_contribution_is_dropped_before_the_colour() {
+        let k = kernel_wgsl(&kernel_template(), &KernelVariant::new(false, KernelSwitches::default(), 0));
+        assert!(k.contains("fn film_add_light(L: vec3<f32>, bounce: u32, lightgroup: u32) {\n    if (non_finite(L)) {\n        return;\n"), "film_add_light 还没在入口丢掉非有限的贡献");
     }
 
     /// The uniform tables' buffers: each array fits a uniform binding of 64 KiB, the media's holds every medium a
