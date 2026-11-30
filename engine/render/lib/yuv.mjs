@@ -94,11 +94,12 @@ export function exposureTimes(t, samples, shutter, fps, dur) {
   return Array.from({ length: count }, (_, s) => Math.min(maxT, t + (s / count) * (shutter / fps)));
 }
 
-// 超采样时整次曝光该锁在哪个镜头：按帧取给 { frame: 输出帧号 }，按秒取给 { start: 曝光起点秒 }。
-// 只在出片帧率与页面帧率一致时给：不一致（--any-fps）时输出帧号不是页面的帧号，返回 null，页面照旧按每个样本的时刻选镜。
+// 超采样时整次曝光该锁在哪个镜头（一帧的曝光不混进两个镜头）：出片帧率与页面帧率一致时，按帧取给 { frame: 输出帧号 }；
+// 按秒取，或帧率不一致（--any-fps，输出帧号不是页面的帧号）时，给 { start: 曝光起点秒 }，页面锁在起点时刻单样本会选中的镜头。
 export function shotLock({ frame = null, start = null, fps, pageFps } = {}) {
-  if (!(Math.abs(fps - (pageFps ?? 24)) <= 1e-9)) return null;
-  return frame != null ? { frame } : start != null ? { start } : null;
+  if (frame != null && Math.abs(fps - (pageFps ?? 24)) <= 1e-9) return { frame };
+  const t0 = start ?? (frame != null ? frame / fps : null);
+  return Number.isFinite(t0) ? { start: t0 } : null;
 }
 
 // 注入页面的惰性单例渲染合成与色彩转换代码（完全在浏览器沙盒内运行，不触发任何网络请求）

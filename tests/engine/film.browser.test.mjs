@@ -354,23 +354,45 @@ btest('采集入口 captureGpuFrame 时间超采样（samples=4, shutter=1）：
   }
 });
 
-btest('出片帧率与页面帧率不一致（页面 24、出片 30）：超采样不带帧号，第 71–73 输出帧的 4 个样本照旧按各自时刻选镜', async () => {
-  const pageFps = 24, fps = 30, total = 192, cut = 72, dur = total / pageFps, w = 160, h = 90;
+btest('出片帧率与页面帧率不一致（页面 24、切点第 72 帧，出片 25/30/48/50/60，samples=4, shutter=1）：每个输出帧的 4 个样本都在同一镜，且就是该帧单样本选中的那一镜', async () => {
+  const pageFps = 24, total = 192, cut = 72, dur = total / pageFps, w = 160, h = 90;
   const pg = await B.page('cap-anyfps', capturePage(pageFps, total, cut), { w, h, init: { __RENDER: { fps: pageFps, width: w, height: h } } });
   try {
     await pg.result();
     const film = { page: pg.page, check() {} };
-    for (const f of [71, 72, 73]) {
-      const lock = shotLock({ frame: f, fps, pageFps });
-      assert.equal(lock, null, '帧率不一致：不给选镜依据');
-      await captureGpuFrame(film, f / fps, { w, h, format: 'png', samples: 4, shutter: 1, fps, dur, lock, timeoutMs: B.soft ? 180000 : 60000 });
-      const rec = await pg.page.evaluate(() => window.take());
-      // 输出第 72 帧在 2.4 秒，离页面第 72 帧（3 秒）的切点还远：四个样本都在前一镜，调用与没有帧号下传时完全相同
-      assert.deepEqual(rec.map(x => [x.argc, x.shotId]), Array(4).fill([1, 'S1']), `输出第 ${f} 帧（${(f / fps).toFixed(4)} 秒）`);
-      assert.deepEqual(rec.map(x => x.t), exposureTimes(f / fps, 4, 1, fps, dur));
+    // 第一个单样本就已经选到下一镜的输出帧：帧号镜头表按时刻四舍五入到帧，48 / 50 / 60 下比 3 秒早一帧
+    for (const [fps, firstS2] of [[25, 75], [30, 90], [48, 143], [50, 149], [60, 179]]) {
+      const frames = Math.round(dur * fps);
+      const jobs = Array.from({ length: frames }, (_, f) => ({ t: f / fps, times: exposureTimes(f / fps, 4, 1, fps, dur), lock: shotLock({ frame: f, fps, pageFps }) }));
+      assert.deepEqual(jobs[cut].lock, { start: cut / fps }, `${fps} fps：帧率不一致时按曝光起点锁镜，不把输出帧号当页面帧号`);
+      // 全片每个输出帧：照采集入口的调用方式逐样本调页面的 render，再单样本调一次
+      const rows = await pg.page.evaluate(js => js.map(({ t, times, lock }) => {
+        for (const x of times) window.render(x, lock);
+        window.render(t);
+        return window.take();
+      }), jobs);
+      const mixed = [], drift = [];
+      rows.forEach((r, f) => {
+        const single = r[4], ids = r.slice(0, 4).map(x => x.shotId);
+        if (new Set(ids).size !== 1) mixed.push(`${f}:${ids.join('')}`);
+        if (ids[0] !== single.shotId) drift.push(`${f}:${ids[0]}≠${single.shotId}`);
+        assert.equal(single.argc, 1, `${fps} fps 第 ${f} 帧：单样本只调 render(t)`);
+        assert.equal(single.shotId, frameOf(Math.min(f / fps, dur - 1e-6), pageFps) >= cut ? 'S2' : 'S1', `${fps} fps 第 ${f} 帧：单样本按时刻四舍五入到帧选镜`);
+        assert.deepEqual(r.slice(0, 4).map(x => x.t), jobs[f].times.map(x => Math.min(x, dur - 1e-6)), `${fps} fps 第 ${f} 帧：样本时刻不变`);
+      });
+      assert.deepEqual(mixed, [], `${fps} fps：没有哪个输出帧的曝光跨两个镜头`);
+      assert.deepEqual(drift, [], `${fps} fps：超采样选中的镜头与同一输出帧单样本一致`);
+      assert.equal(rows.findIndex(r => r[4].shotId === 'S2'), firstS2, `${fps} fps：第 ${firstS2} 帧起是下一镜`);
+      // 切点两侧经真实采集入口再核一遍
+      for (const f of [firstS2 - 2, firstS2 - 1, firstS2, firstS2 + 1]) {
+        await captureGpuFrame(film, f / fps, { w, h, format: 'png', samples: 4, shutter: 1, fps, dur, lock: jobs[f].lock, timeoutMs: B.soft ? 180000 : 60000 });
+        const rec = await pg.page.evaluate(() => window.take());
+        assert.deepEqual(rec.map(x => [x.argc, x.shotId]), Array(4).fill([2, rows[f][4].shotId]), `${fps} fps 采集入口第 ${f} 帧`);
+      }
     }
-    assert.deepEqual(shotLock({ frame: 72, fps: 24, pageFps: null }), { frame: 72 }, '页面没声明帧率按 24：一致');
-    assert.equal(shotLock({ start: 2.4, fps: 30, pageFps: 24 }), null, '按秒取也守同一条规则');
+    assert.deepEqual(shotLock({ frame: 72, fps: 24, pageFps: null }), { frame: 72 }, '页面没声明帧率按 24：一致，给输出帧号');
+    assert.deepEqual(shotLock({ frame: 72, start: 2.4, fps: 30, pageFps: 24 }), { start: 2.4 }, '按帧取与按秒取同一时刻给同一个起点');
+    assert.equal(shotLock({ fps: 30, pageFps: 24 }), null);
   } finally { await pg.close(); }
 });
 

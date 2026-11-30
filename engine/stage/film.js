@@ -30,7 +30,7 @@
 //     texts(t)  该时刻画面上的文字。window.TEXTS 每条都带 { id, text, x0, y0, x1, y1, box: [x, y, w, h], alpha }（见 normalizeTexts）
 //     warm      预热时刻：每个镜头渲一帧，提前编译着色器、上传贴图、生成阴影贴图，最后回到 t = 0
 // render(t) 的帧号 f = frameOf(t, fps)，镜头里的一拍二、一拍三都从它量化（engine/core/clock.js）。
-// 渲染器做时间超采样时调 render(样本时刻, { frame: 输出帧号 })（按帧取）或 render(样本时刻, { start: 曝光起点秒 })（按秒取）：
+// 渲染器做时间超采样时调 render(样本时刻, { frame: 输出帧号 })（按帧取）或 render(样本时刻, { start: 曝光起点秒 })（按秒取，或出片帧率与页面帧率不一致）：
 // 整次曝光都用同一个镜头（那一帧 / 起点时刻所属的镜头），样本自己的 t、f 不变。
 //
 // 下面几个是纯函数（Node 里能直接测）：
@@ -71,7 +71,7 @@ function parseShotFrame(opts) {
   if (!(Number.isInteger(v) && v >= 0)) throw new TypeError(`render：输出帧号要是非负整数，收到 ${show(v)}`);
   return v;
 }
-// render(t, { start })：曝光起点（秒）。按秒取的时间超采样用它把整次曝光锁在起点所属的镜头
+// render(t, { start })：曝光起点（秒）。时间超采样用它把整次曝光锁在起点所属的镜头（起点时刻单样本会选中的那一镜）
 function parseShotStart(opts) {
   const v = opts && typeof opts === 'object' ? opts.start : undefined;
   if (v === null || v === undefined) return null;

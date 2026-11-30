@@ -424,20 +424,28 @@ test('时间超采样硬切（--samples 4 --shutter 1）：成片的硬切前一
   }
 });
 
-test('--fps 30 --any-fps（页面固定 24 fps）加时间超采样：输出帧号不当成页面帧号，第 71–73 输出帧仍是前一镜；按帧取的静帧也一样', { skip, timeout: 180000 }, async () => {
+test('--fps 30 --any-fps（页面固定 24 fps）加时间超采样：切点前一个输出帧（第 89 帧）只有前一镜，第 90 帧起是下一镜；远离切点的第 72 帧不受输出帧号影响；按帧取的静帧也一样', { skip, timeout: 180000 }, async () => {
   const m = miniRepo(null, 'anyfps');
   try {
     fs.mkdirSync(m.film, { recursive: true });
-    writeFileSync(join(m.film, 'index.html'), cutPage({ cut: 72, frames: 96 }));   // 页面第 72 帧 = 3 秒切镜；输出第 72 帧在 2.4 秒
-    const out = join(m.base, 'any.mp4'), odd = ['--fps', '30', '--any-fps', '--samples', '4', '--shutter', '1'];
-    const r = await run(m.script('video.mjs'), [m.film, '--size', '64x64', '--capture', 'yuv420', '--frames', '71:74', ...odd, '--out', out, '--progress', 'none'], { cwd: m.repo });
-    assert.equal(r.code, 0, r.log);
-    assert.deepEqual(grayFrames(out), ['黑', '黑', '黑']);
-    const dir = join(m.base, 'still');
-    const s = await run(m.script('still.mjs'), [m.film, '--frame', '72', '--size', '64x64', '--format', 'png', ...odd, '--out', dir], { cwd: m.repo });
-    assert.equal(s.code, 0, s.log);
-    const px = execFileSync('ffmpeg', ['-v', 'error', '-i', join(dir, readdirSync(dir).find(n => n.endsWith('.png'))), '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], { maxBuffer: 1 << 20 });
-    assert.ok(px[32 * 64 + 32] < 40, `输出第 72 帧的静帧仍是前一镜（中心亮度 ${px[32 * 64 + 32]}）`);
+    writeFileSync(join(m.film, 'index.html'), cutPage({ cut: 72, frames: 96 }));   // 页面第 72 帧 = 3 秒切镜 = 输出第 90 帧；输出第 72 帧在 2.4 秒
+    const odd = ['--fps', '30', '--any-fps', '--samples', '4', '--shutter', '1'];
+    const video = async (range, name) => {
+      const out = join(m.base, name);
+      const r = await run(m.script('video.mjs'), [m.film, '--size', '64x64', '--capture', 'yuv420', '--frames', range, ...odd, '--out', out, '--progress', 'none'], { cwd: m.repo });
+      assert.equal(r.code, 0, r.log);
+      return grayFrames(out);
+    };
+    assert.deepEqual(await video('88:91', 'cut.mp4'), ['黑', '黑', '白'], '第 89 帧后两个样本的时刻已四舍五入到下一镜，整帧仍锁在曝光起点的镜头');
+    assert.deepEqual(await video('71:74', 'far.mp4'), ['黑', '黑', '黑']);
+    for (const [frame, want] of [[72, '黑'], [89, '黑'], [90, '白']]) {
+      const dir = join(m.base, `still-${frame}`);
+      const s = await run(m.script('still.mjs'), [m.film, '--frame', String(frame), '--size', '64x64', '--format', 'png', ...odd, '--out', dir], { cwd: m.repo });
+      assert.equal(s.code, 0, s.log);
+      const px = execFileSync('ffmpeg', ['-v', 'error', '-i', join(dir, readdirSync(dir).find(n => n.endsWith('.png'))), '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], { maxBuffer: 1 << 20 });
+      const v = px[32 * 64 + 32];
+      assert.equal(v < 40 ? '黑' : v > 215 ? '白' : `灰 ${v}`, want, `输出第 ${frame} 帧的静帧`);
+    }
   } finally { m.cleanup(); }
 });
 
