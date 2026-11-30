@@ -148,3 +148,298 @@ test('MSAA：msaa = 4 能出画面，与 msaa = 0 只在边缘上不同（深度
   assert.ok(d.psnr > 30, `msaa 4 的画面应该与 msaa 0 相近：PSNR ${d.psnr}`);
   assert.ok(d.maxDelta > 0, 'msaa 4 应该真的改变了边缘（否则没生效）');
 });
+
+async function loadTslMock(t) {
+  let THREE, TSL;
+  try {
+    THREE = await import('three-webgpu/webgpu');
+    TSL = await import('three-webgpu/tsl');
+  } catch (e) {
+    t.skip(`缺少 three-webgpu 可选依赖：${e.message}`);
+    return null;
+  }
+  const makeHarness = () => {
+    const uniforms = [];
+    const spyTSL = new Proxy(TSL, {
+      get(target, prop, recv) {
+        if (prop === 'uniform') {
+          return (...args) => {
+            const u = target.uniform(...args);
+            uniforms.push(u);
+            return u;
+          };
+        }
+        return Reflect.get(target, prop, recv);
+      },
+    });
+    let curRT = null, curMrt = null;
+    const clearColor = new THREE.Color();
+    let clearAlpha = 1;
+    const renderer = {
+      toneMapping: THREE.NoToneMapping,
+      shadowMap: { autoUpdate: false },
+      getRenderTarget: () => curRT,
+      setRenderTarget: rt => { curRT = rt; },
+      getClearColor: c => c.copy(clearColor),
+      getClearAlpha: () => clearAlpha,
+      setClearColor: (c, a = 1) => { clearColor.set(c); clearAlpha = a; },
+      getMRT: () => curMrt,
+      setMRT: m => { curMrt = m; },
+      clear() {},
+      render() {},
+    };
+    return { THREE, TSL: spyTSL, renderer, uniforms };
+  };
+  return { THREE, TSL, makeHarness };
+}
+
+function locateSeeds(look, uniforms, scene, camera) {
+  look.render(scene, camera, { t: 0, outline: false, grain: { amount: 0.4, holdFrames: 1 } });
+  const g0 = uniforms.map(u => u.value);
+  look.render(scene, camera, { t: 10, outline: false, grain: { amount: 0.4, holdFrames: 1 } });
+  const grainNodes = uniforms.filter((u, i) => u.value !== g0[i]);
+  assert.equal(grainNodes.length, 1, '应该唯一识别出颗粒种子 uniform');
+
+  look.render(scene, camera, { t: 0, outline: { width: 2, opacity: 1, boilHold: 2 }, grain: { amount: 0.4, holdFrames: 1 } });
+  const b0 = uniforms.map(u => u.value);
+  look.render(scene, camera, { t: 10, outline: { width: 2, opacity: 1, boilHold: 2 }, grain: { amount: 0.4, holdFrames: 1 } });
+  const boilNodes = uniforms.filter((u, i) => u !== grainNodes[0] && u.value !== b0[i]);
+  assert.equal(boilNodes.length, 1, '应该唯一识别出墨线沸腾种子 uniform');
+  return { grainSeed: grainNodes[0], boilSeed: boilNodes[0] };
+}
+
+test('帧率绑在各自的 look 实例上：不写按 24，bindFps(30) 后颗粒在 t=1/30 按 30 算种子；显式 fps 优先，进程全局帧率不影响', async t => {
+  const env = await loadTslMock(t);
+  if (!env) return;
+  const { createLook } = await import('../../engine/offscreen/tsl/look.js');
+  const { filmFps, setFilmFps } = await import('../../engine/core/clock.js');
+  const prevFps = filmFps();
+  const hAuto = env.makeHarness();
+  const hFixed = env.makeHarness();
+  const lookAuto = createLook(hAuto, { width: 32, height: 18, ss: 1 });
+  const lookFixed = createLook(hFixed, { width: 32, height: 18, ss: 1, fps: 24 });
+  const scene = new env.THREE.Scene();
+  const camera = new env.THREE.PerspectiveCamera(45, 32 / 18, 0.1, 100);
+  const grain = { t: 1 / 30, outline: false, grain: { amount: 0.4, holdFrames: 1 } };
+
+  try {
+    setFilmFps(24);
+    const autoU = locateSeeds(lookAuto, hAuto.uniforms, scene, camera);
+    const fixedU = locateSeeds(lookFixed, hFixed.uniforms, scene, camera);
+
+    lookAuto.render(scene, camera, grain);
+    assert.equal(autoU.grainSeed.value, 0, '不写 fps 按 24：t=1/30 颗粒种子应为 0');
+
+    setFilmFps(30);
+    lookAuto.render(scene, camera, grain);
+    assert.equal(autoU.grainSeed.value, 0, '进程全局帧率改成 30 不影响已建好的实例');
+
+    lookAuto.bindFps(30);
+    lookAuto.render(scene, camera, grain);
+    assert.equal(autoU.grainSeed.value, 1, '绑成 30fps 后 t=1/30 颗粒种子应为 1');
+
+    lookFixed.bindFps(30);
+    lookFixed.render(scene, camera, grain);
+    assert.equal(fixedU.grainSeed.value, 0, '显式 fps: 24 的实例不被 bindFps 改写');
+  } finally {
+    setFilmFps(prevFps);
+    lookAuto.dispose();
+    lookFixed.dispose();
+  }
+});
+
+test('帧率绑在各自的 look 实例上：bindFps(30) 后墨线 boilHold=2 在 t=4/30 与 t=6/30 按 30 算种子，显式 fps 优先', async t => {
+  const env = await loadTslMock(t);
+  if (!env) return;
+  const { createLook } = await import('../../engine/offscreen/tsl/look.js');
+  const { filmFps, setFilmFps } = await import('../../engine/core/clock.js');
+  const prevFps = filmFps();
+  const hAuto = env.makeHarness();
+  const hFixed = env.makeHarness();
+  const lookAuto = createLook(hAuto, { width: 32, height: 18, ss: 1 });
+  const lookFixed = createLook(hFixed, { width: 32, height: 18, ss: 1, fps: 24 });
+  const scene = new env.THREE.Scene();
+  const camera = new env.THREE.PerspectiveCamera(45, 32 / 18, 0.1, 100);
+  const boil = t => ({ t, outline: { width: 2, opacity: 1, boilHold: 2 } });
+
+  try {
+    setFilmFps(24);
+    const autoU = locateSeeds(lookAuto, hAuto.uniforms, scene, camera);
+    const fixedU = locateSeeds(lookFixed, hFixed.uniforms, scene, camera);
+
+    lookAuto.render(scene, camera, boil(4 / 30));
+    assert.equal(autoU.boilSeed.value, 1, '不写 fps 按 24：t=4/30 且 boilHold=2 沸腾种子应为 1');
+
+    setFilmFps(30);
+    lookAuto.render(scene, camera, boil(4 / 30));
+    assert.equal(autoU.boilSeed.value, 1, '进程全局帧率改成 30 不影响已建好的实例');
+
+    lookAuto.bindFps(30);
+    lookAuto.render(scene, camera, boil(4 / 30));
+    assert.equal(autoU.boilSeed.value, 2, '绑成 30fps 后 t=4/30 且 boilHold=2 沸腾种子应为 2');
+
+    lookAuto.render(scene, camera, boil(6 / 30));
+    assert.equal(autoU.boilSeed.value, 3, '绑成 30fps 后 t=6/30 且 boilHold=2 沸腾种子应为 3');
+
+    lookFixed.bindFps(30);
+    lookFixed.render(scene, camera, boil(4 / 30));
+    assert.equal(fixedU.boilSeed.value, 1, '显式 fps: 24 的实例不被 bindFps 改写');
+  } finally {
+    setFilmFps(prevFps);
+    lookAuto.dispose();
+    lookFixed.dispose();
+  }
+});
+
+test('混合帧率同批出片：24 fps 作品同一帧的颗粒种子，单独渲与同一进程里再建一部 30 fps 作品之后渲相同；30 fps 作品按自己的帧率', async t => {
+  const env = await loadTslMock(t);
+  if (!env) return;
+  let createFilm;
+  try {
+    await (await import('../../engine/offscreen/canvas.mjs')).loadCanvas();
+    ({ createFilm } = await import('../../engine/offscreen/film.mjs'));
+  } catch (e) { if (String(e.code).startsWith('env.')) return t.skip(`离屏 Canvas 不可用：${e.message}`); throw e; }
+  const { createLook } = await import('../../engine/offscreen/tsl/look.js');
+  const { filmFps, setFilmFps } = await import('../../engine/core/clock.js');
+  const prevFps = filmFps();
+  const works = [];
+  // 与批量出片同一条路：每部作品各建宿主、各建 look（不写 fps）、各交给 film.work，同一进程里交替出帧
+  const makeWork = async fps => {
+    const h = env.makeHarness();
+    const scene = new env.THREE.Scene();
+    const camera = new env.THREE.PerspectiveCamera(45, 32 / 18, 0.1, 100);
+    const look = createLook(h, { width: 32, height: 18, ss: 1 });
+    const seeds = locateSeeds(look, h.uniforms, scene, camera);
+    const film = await createFilm({ THREE: env.THREE, TSL: h.TSL, renderer: h.renderer, pipeline: () => ({ render() {} }), width: 32, height: 18 });
+    const work = film.work({
+      dur: 2, fps, look,
+      shots: [{ in: 0, shot: { scene, camera, update() {}, look: tt => ({ t: tt, outline: false, grain: { amount: 0.4, holdFrames: 1 } }) } }],
+    });
+    works.push(work);
+    return { work, seeds };
+  };
+
+  try {
+    const a = await makeWork(24);
+    a.work.render(12);
+    const alone = a.seeds.grainSeed.value;
+    assert.equal(alone, 12, '24 fps 作品第 12 帧单独渲：颗粒种子 12');
+
+    const b = await makeWork(30);   // 同批的另一部作品：构建时会把进程全局帧率设成 30
+    assert.equal(filmFps(), 30);
+    b.work.render(12);
+    assert.equal(b.seeds.grainSeed.value, 12, '30 fps 作品第 12 帧按自己的帧率：颗粒种子 12（按 24 算会是 9）');
+
+    a.work.render(12);
+    assert.equal(a.seeds.grainSeed.value, alone, '24 fps 作品第 12 帧同批重渲：颗粒种子不变');
+  } finally {
+    setFilmFps(prevFps);
+    for (const w of works) w.dispose();
+  }
+});
+
+test('混合帧率同批出片：镜头里省略帧率的 heldTime(f, n) 不随同一进程里另一部帧率不同的作品变化', { todo: '省略帧率时读的是进程全局帧率，后建的作品会改掉它；要改时钟模块的取值方式，待单独的修复合入' }, async t => {
+  const env = await loadTslMock(t);
+  if (!env) return;
+  let createFilm;
+  try {
+    await (await import('../../engine/offscreen/canvas.mjs')).loadCanvas();
+    ({ createFilm } = await import('../../engine/offscreen/film.mjs'));
+  } catch (e) { if (String(e.code).startsWith('env.')) return t.skip(`离屏 Canvas 不可用：${e.message}`); throw e; }
+  const { createLook } = await import('../../engine/offscreen/tsl/look.js');
+  const { filmFps, setFilmFps, heldTime } = await import('../../engine/core/clock.js');
+  const prevFps = filmFps();
+  const works = [];
+  const makeWork = async fps => {
+    const h = env.makeHarness(), rec = {};
+    const scene = new env.THREE.Scene(), camera = new env.THREE.PerspectiveCamera(45, 32 / 18, 0.1, 100);
+    const film = await createFilm({ THREE: env.THREE, TSL: h.TSL, renderer: h.renderer, pipeline: () => ({ render() {} }), width: 32, height: 18 });
+    const work = film.work({
+      dur: 2, fps, look: createLook(h, { width: 32, height: 18, ss: 1 }),
+      shots: [{ in: 0, shot: { scene, camera, update(_t, f) { rec.held = heldTime(f, 2); }, look: tt => ({ t: tt, outline: false }) } }],
+    });
+    works.push(work);
+    return { work, rec };
+  };
+  try {
+    const a = await makeWork(24);
+    a.work.render(5);
+    const alone = a.rec.held;
+    assert.equal(alone, 4 / 24, '24 fps 作品第 5 帧一拍二：停在第 4 帧的时刻');
+    await makeWork(30);
+    a.work.render(5);
+    assert.equal(a.rec.held, alone, '同批再建一部 30 fps 作品之后重渲同一帧，量化结果不变');
+  } finally {
+    setFilmFps(prevFps);
+    for (const w of works) w.dispose();
+  }
+});
+
+test('未支持的 stage 显式抛 unsupported.look，关闭状态不误报', async t => {
+  const env = await loadTslMock(t);
+  if (!env) return;
+  const { createLook } = await import('../../engine/offscreen/tsl/look.js');
+  const h = env.makeHarness();
+  const look = createLook(h, { width: 32, height: 18, ss: 1 });
+  const lookStageDefault = createLook(h, { width: 32, height: 18, ss: 1, defaults: { stage: { lights: [{ pos: [0, 2, 0] }] } } });
+  const scene = new env.THREE.Scene();
+  const camera = new env.THREE.PerspectiveCamera(45, 32 / 18, 0.1, 100);
+  const isUnsupportedLook = e => e?.code === 'unsupported.look' && /未支持|不支持|没有/.test(e?.message);
+
+  try {
+    const unsupportedCases = {
+      'stage.lights': { stage: { lights: [{ pos: [0, 2, 0] }] } },
+      'stage.haze': { stage: { haze: [{ y: 0 }] } },
+      'stage.dof': { stage: { dof: { focus: 10 } } },
+      'stage.shaft': { stage: { shaft: 1 } },
+    };
+    for (const [name, p] of Object.entries(unsupportedCases)) {
+      const before = h.renderer.getRenderTarget();
+      assert.throws(() => look.render(scene, camera, p), isUnsupportedLook, `${name} 应抛 unsupported.look`);
+      assert.equal(h.renderer.getRenderTarget(), before, `${name} 抛错后渲染目标应保持不变`);
+    }
+
+    assert.throws(() => lookStageDefault.render(scene, camera, {}), isUnsupportedLook, 'defaults.stage 开启时应抛 unsupported.look');
+    assert.doesNotThrow(() => lookStageDefault.render(scene, camera, { stage: false }), 'p.stage=false 显式关闭 defaults.stage 时不应抛错');
+
+    for (const p of [{ stage: null }, { stage: false }, { stage: { lights: [], haze: [] } }]) {
+      assert.doesNotThrow(() => look.render(scene, camera, p), `关闭 stage 时不应抛错：${JSON.stringify(p)}`);
+    }
+  } finally {
+    look.dispose();
+    lookStageDefault.dispose();
+  }
+});
+
+test('未支持的各向异性 Kuwahara（kuwahara.anisotropy）显式抛 unsupported.look，各向同性与关闭态不误报', async t => {
+  const env = await loadTslMock(t);
+  if (!env) return;
+  const { createLook } = await import('../../engine/offscreen/tsl/look.js');
+  const h = env.makeHarness();
+  const look = createLook(h, { width: 32, height: 18, ss: 1 });
+  const scene = new env.THREE.Scene();
+  const camera = new env.THREE.PerspectiveCamera(45, 32 / 18, 0.1, 100);
+  const isUnsupportedLook = e => e?.code === 'unsupported.look' && /未支持|不支持|没有/.test(e?.message);
+
+  try {
+    const unsupportedCases = {
+      'kuwahara.anisotropy 显式参数': { kuwahara: { radius: 4, strength: 1, anisotropy: 0.8 } },
+      'kuwahara.anisotropy 继承默认强度': { kuwahara: { anisotropy: 1 } },
+    };
+    for (const [name, p] of Object.entries(unsupportedCases)) {
+      const before = h.renderer.getRenderTarget();
+      assert.throws(() => look.render(scene, camera, p), isUnsupportedLook, `${name} 应抛 unsupported.look`);
+      assert.equal(h.renderer.getRenderTarget(), before, `${name} 抛错后渲染目标应保持不变`);
+    }
+
+    for (const p of [
+      { kuwahara: { radius: 4, strength: 1, anisotropy: 0 } },
+      { kuwahara: { radius: 4, strength: 0, anisotropy: 1 } },
+      { kuwahara: false },
+    ]) {
+      assert.doesNotThrow(() => look.render(scene, camera, p), `各向同性或关闭 Kuwahara 不应抛错：${JSON.stringify(p)}`);
+    }
+  } finally {
+    look.dispose();
+  }
+});

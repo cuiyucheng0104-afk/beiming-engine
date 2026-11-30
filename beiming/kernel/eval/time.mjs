@@ -20,5 +20,8 @@ export const hold = (f, n) => int(f, 0, 'f') - (f % int(n, 1, 'n'));
 export function shutterSubs(angleDeg, samples) {
   if (!(angleDeg >= 0 && angleDeg <= 360)) throw new RangeError(`快门角必须在 [0, 360] 度，给的是 ${angleDeg}`);
   int(samples, 1, '子帧采样数');
+  if (angleDeg === 0 && samples > 1) {
+    throw Object.assign(new RangeError(`快门角是 0，子帧采样数却是 ${samples}`), { code: 'contract.shutter-conflict' });
+  }
   return Array.from({ length: samples }, (_, i) => ((i + 0.5) / samples) * (angleDeg / 360));
 }

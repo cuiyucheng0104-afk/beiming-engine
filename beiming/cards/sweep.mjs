@@ -92,10 +92,13 @@ function sampling({ frames, times, fps = 24 }) {
 
 async function dataEvaluator(card, inputs) {
   const entry = card.impl?.find(i => i.livesIn === 'data' && i.shape === 'evaluate')?.entry;
-  if (!/^cards\/[a-z][a-z0-9-]*\/[a-z][a-z0-9-]*\/evaluate\.mjs$/.test(entry) || entry.split('/')[1] !== card.kind) {
+  if (typeof entry !== 'string' || !/^cards\/[a-z][a-z0-9-]*\/[a-z][a-z0-9-]*\/(?:evaluate|index)\.mjs$/.test(entry) || entry.split('/')[1] !== card.kind) {
     throw bad('此卡需要提供 evaluateCell');
   }
   const { evaluate } = await import(new URL(`../${entry}`, import.meta.url));
+  if (typeof evaluate !== 'function') {
+    throw bad('此卡需要提供 evaluateCell');
+  }
   return ({ resolvedParams, frame }) => evaluate(inputs, resolvedParams, frame, 0);
 }
 

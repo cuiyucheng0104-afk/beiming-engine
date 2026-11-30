@@ -44,6 +44,7 @@ const median = xs => { const a = [...xs].sort((x, y) => x - y), m = a.length >> 
 const r3 = x => Math.round(x * 1000) / 1000;
 const SOFTWARE_RE = /swiftshader|llvmpipe|lavapipe|microsoft basic render|\bwarp\b/i;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
+const CLOSE_GRACE_MS = 200;
 const SIG_EXTS = new Set(['.mjs', '.js', '.json', '.png', '.jpg', '.jpeg', '.webp', '.woff2', '.ttf', '.otf', '.wgsl']);
 const SIG_SKIP_DIRS = new Set(['out', 'stills', 'frames', 'node_modules', '.git']);
 
@@ -466,8 +467,8 @@ function createGpuRuntime({
       try { device.removeEventListener?.('uncapturederror', onUncaptured); } catch { /* ignore */ }
       try { device.destroy?.(); } catch { /* ignore */ }
       device = null;
+      deviceResets++;
     }
-    deviceResets++;
   };
 
   async function ensureDevice() {
@@ -498,8 +499,6 @@ function createGpuRuntime({
         if (lostInfo?.reason === 'destroyed') return;   // 主动销毁不算异常丢失
         deviceHealthy = false;
         deviceLostReason = lostInfo?.message || lostInfo?.reason || 'device-lost';
-        clearCache();
-        deviceResets++;
       }).catch(() => {});
     }
     return dev;
@@ -917,8 +916,16 @@ export async function createDaemonServer({
     clearIdleTimer();
     closePromise = (async () => {
       try { await jobChain; } catch { /* ignore */ }
+      const serverClosed = new Promise(resolve => server.close(() => resolve()));
       for (const s of sockets) { try { s.end(); } catch { /* ignore */ } }
-      await new Promise(resolve => server.close(() => resolve()));
+      let graceTimer = null;
+      if (sockets.size > 0) {
+        graceTimer = setTimeout(() => {
+          for (const s of [...sockets]) { try { s.destroy(); } catch { /* ignore */ } }
+        }, CLOSE_GRACE_MS);
+        graceTimer.unref?.();
+      }
+      try { await serverClosed; } finally { if (graceTimer) clearTimeout(graceTimer); }
       try { rt.dispose(); } catch { /* ignore */ }
       // libuv 关闭监听时自己会 unlink 这个路径；这里只补删仍是我们那个 socket（同 inode）的残留，绝不删别的文件。
       // 别的用户换不了这个路径，靠的是父目录 0700（assertPrivateSocketDir）。

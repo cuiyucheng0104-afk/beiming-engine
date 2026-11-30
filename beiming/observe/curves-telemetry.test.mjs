@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { encodeTracks } from '../kernel/eval/tracks.mjs';
 import * as observe from './index.mjs';
 import { estimateTokens, withinBudget } from './query.mjs';
+import { videoStats } from './telemetry.mjs';
 import full from '../kernel/contracts/meta/examples/full.json' with { type: 'json' };
 
 // 以仓库的 meta/0.1 完整样例为底，只换帧号与实体，保证元数据过契约校验
@@ -292,6 +293,98 @@ test('O5-7 telemetry: 视频文件经 ffmpeg 抽 1/8 亮度平面（本机无 ff
     assert.ok(withinBudget(JSON.stringify(r), 600));
     const gone = observe.telemetry({ videoPath: join(dir, 'missing.mkv') });
     assert.equal(gone.ok, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('O5-8 telemetry: 视频传 range 按全片统计不漏边界硬切，与 frames 路径对齐且无 range 调用结果不变', (t) => {
+  if (spawnSync('ffmpeg', ['-version']).status !== 0) return t.skip('本机没有 ffmpeg');
+  const w = 64, h = 36, total = 30;
+  // 0..19: 等均亮垂直条纹逐帧反相，维持较高帧间差且无亮度闪烁
+  // 20: 硬切至均亮场景；21..29: 静止
+  const frames = Array.from({ length: total }, (_, f) => {
+    const yPlane = new Uint8Array(w * h);
+    if (f < 20) {
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          yPlane[y * w + x] = ((Math.floor(x / 16) + f) % 2 === 0) ? 40 : 86;
+        }
+      }
+    } else {
+      yPlane.fill(180);
+    }
+    return yPlane;
+  });
+
+  const uvSize = (w / 2) * (h / 2);
+  const uvFlat = new Uint8Array(uvSize).fill(128);
+  const raw = Buffer.concat(frames.flatMap((yPlane) => [yPlane, uvFlat, uvFlat]));
+
+  const dir = mkdtempSync(join(tmpdir(), 'o5-tele-range-'));
+  try {
+    const file = join(dir, 'cut-at-20.mkv');
+    const make = spawnSync('ffmpeg', [
+      '-v', 'error', '-y',
+      '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-s', `${w}x${h}`, '-r', '24', '-color_range', 'tv', '-i', 'pipe:0',
+      '-an', '-c:v', 'ffv1', '-color_range', 'tv', file,
+    ], { input: raw });
+    assert.equal(make.status, 0, String(make.stderr));
+
+    // 带 range: [0, 20] 时，第 20 帧处于摘要上界，必须用全片统计判定硬切并与 frames 路径一致
+    const framesRanged = observe.telemetry({ width: w, height: h, fps: 24, rangeMode: 'tv', frames }, { range: [0, 20] });
+    const videoRanged = observe.telemetry({ videoPath: file, width: w, height: h, fps: 24 }, { range: [0, 20] });
+    assert.equal(framesRanged.ok, true, JSON.stringify(framesRanged));
+    assert.equal(videoRanged.ok, true, JSON.stringify(videoRanged));
+    assert.deepEqual(framesRanged.detectedCuts, [20], `frames 路径应检出第 20 帧硬切，实测: ${JSON.stringify(framesRanged.detectedCuts)}`);
+    assert.deepEqual(videoRanged.detectedCuts, [20], `videoPath 路径带 range:[0,20] 不应漏检第 20 帧硬切，实测: ${JSON.stringify(videoRanged.detectedCuts)}`);
+    assert.deepEqual({ ...videoRanged, source: 'planes' }, framesRanged, 'videoPath 与 frames 路径带相同 range 应产出一致摘要');
+
+    // 不带 range 的调用结果应与全片 frames 路径完全一致，且范围覆盖全片 0..29
+    const framesFull = observe.telemetry({ width: w, height: h, fps: 24, rangeMode: 'tv', frames });
+    const videoFull = observe.telemetry({ videoPath: file, width: w, height: h, fps: 24 });
+    assert.equal(framesFull.ok, true, JSON.stringify(framesFull));
+    assert.equal(videoFull.ok, true, JSON.stringify(videoFull));
+    assert.equal(videoFull.source, 'video');
+    assert.deepEqual(videoFull.range, [0, 29]);
+    assert.equal(videoFull.frames, 30);
+    assert.deepEqual(videoFull.detectedCuts, [20]);
+    assert.deepEqual(videoFull.holdSpans, [[21, 29]]);
+    assert.equal(videoFull.holdFrames, 9);
+    assert.deepEqual({ ...videoFull, source: 'planes' }, framesFull, '不带 range 时 videoPath 与 frames 路径应完全一致');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('O5-9 telemetry: 全片亮度平面放不进单段上限时分段解码，逐帧统计与一次解完的逐字段一致', (t) => {
+  if (spawnSync('ffmpeg', ['-version']).status !== 0) return t.skip('本机没有 ffmpeg');
+  const w = 64, h = 36, total = 30;
+  const frameBytes = `P5\n${w} ${h}\n255\n`.length + w * h;
+  const dir = mkdtempSync(join(tmpdir(), 'o5-tele-stream-'));
+  try {
+    const file = join(dir, 'moving.mkv');
+    const make = spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `testsrc2=s=${w}x${h}:r=24`, '-frames:v', String(total), '-an', '-c:v', 'ffv1', file]);
+    assert.equal(make.status, 0, String(make.stderr));
+    const input = { videoPath: file, width: w, height: h };
+
+    const whole = videoStats(input);
+    assert.deepEqual(whole.size, [w, h]);
+    assert.equal(whole.s.luma.length, total);
+    assert.ok(whole.s.motion.some((v) => v > 0), '样片要有帧间运动，统计才比得出差别');
+
+    // 29 帧一段：第一帧之后正好一段装满，再解一段是空的；3 帧一段：最后一段不满；1 帧一段：每段只有一帧
+    for (const framesPerRun of [total - 1, 3, 1]) {
+      const cap = framesPerRun * frameBytes;
+      assert.ok(cap < total * frameBytes, '上限要小于全片亮度平面的总字节数');
+      // 这个上限下一次读全片是放不下的
+      const oneShot = spawnSync('ffmpeg', ['-nostdin', '-v', 'error', '-i', file, '-map', '0:v:0', '-c:v', 'pgm', '-f', 'image2pipe', '-'], { maxBuffer: cap });
+      assert.equal(oneShot.error?.code, 'ENOBUFS', `上限 ${cap} 字节时一次读全片应当放不下`);
+      assert.deepEqual(videoStats(input, cap), whole, `每段 ${framesPerRun} 帧时逐帧统计应与一次解完的一致`);
+    }
+
+    // 上限连一帧都放不下：报 ffmpeg 失败，不交回残缺的统计
+    assert.throws(() => videoStats(input, frameBytes - 1), { code: 'failure.ffmpeg' });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

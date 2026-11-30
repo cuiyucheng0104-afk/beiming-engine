@@ -30,7 +30,7 @@ export function poseEyes(eyes, b, look, root, { lidU, lidL, yaw = 0.35, pitch = 
     e.ball.quaternion.identity();
     let dir = null;
     if (look) {
-      root.updateWorldMatrix(true, false); e.group.updateWorldMatrix(false, false);
+      e.group.updateWorldMatrix(true, false);
       _tw.copy(look).applyMatrix4(_inv.copy(e.group.matrixWorld).invert()).normalize();
       const ya = clamp(Math.atan2(_tw.x, _tw.z), -yaw, yaw), pa = clamp(Math.asin(clamp(_tw.y, -1, 1)), -pitch, pitch);
       e.ball.quaternion.setFromEuler(_e.set(-pa, ya, 0, 'YXZ'));

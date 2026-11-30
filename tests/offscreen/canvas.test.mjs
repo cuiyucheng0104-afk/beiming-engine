@@ -2,7 +2,7 @@
 // 缺可选依赖 @napi-rs/canvas 时跳过；没有无头浏览器时只跳过对 Chrome 的那一项。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, copyFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, copyFileSync, rmSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -70,4 +70,35 @@ window.RESULT = { b64: b64(new Uint8Array(x.getImageData(0, 0, W, H).data.buffer
     assert.ok(Math.abs(inkS - inkC) / inkC < inkTol, `两边的墨量应在 ${inkTol * 100}% 以内：${inkS} / ${inkC}`);
     assert.ok(d.psnr > 25, `字形应该基本重合：PSNR ${d.psnr}`);
   } finally { rmSync(dir, { recursive: true, force: true }); await ref.close(); }
+});
+
+test('registerSkiaFont 与 loadFilmFonts 共用去重缓存：同一文件与字族重复注册只调一次 Skia，文件更新后重新注册', async t => {
+  const s = await canvasOrSkip(t); if (!s) return;
+  const dir = fontsDir();
+  const fontPath = join(dir, 'title.woff2');
+  const origReg = s.c.GlobalFonts.registerFromPath;
+  const calls = [];
+  s.c.GlobalFonts.registerFromPath = function (p, fam) {
+    calls.push([p, fam]);
+    return origReg.call(this, p, fam);
+  };
+  try {
+    assert.equal(typeof s.m.registerSkiaFont, 'function', 'canvas.mjs 应导出共享的 registerSkiaFont');
+    assert.equal(await s.m.registerSkiaFont(fontPath, 'BM Title'), true);
+    assert.equal(await s.m.registerSkiaFont(fontPath, 'BM Title'), true);
+    await s.m.loadFilmFonts(dir);
+    assert.equal(calls.filter(([, fam]) => fam === 'BM Title').length, 1, '同一文件与字族在 registerSkiaFont 与 loadFilmFonts 间只应注册 1 次');
+
+    // 更新文件 mtime 后必须重新向 Skia 注册
+    const future = new Date(Date.now() + 5000);
+    utimesSync(fontPath, future, future);
+    assert.equal(await s.m.registerSkiaFont(fontPath, 'BM Title'), true);
+    assert.equal(calls.filter(([, fam]) => fam === 'BM Title').length, 2, '文件更新后应重新向 Skia 注册');
+
+    // 不存在的文件返回 false
+    assert.equal(await s.m.registerSkiaFont(join(dir, 'missing.woff2'), 'BM Title'), false);
+  } finally {
+    s.c.GlobalFonts.registerFromPath = origReg;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

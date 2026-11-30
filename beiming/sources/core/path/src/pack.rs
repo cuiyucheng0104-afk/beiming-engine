@@ -301,6 +301,8 @@ pub struct Material {
     pub name: String,
     pub params: Params,
     pub pattern: Vec<Node>,
+    /// 节点图（nodegraph.rs）。场景包契约还没有这一段，清单里读不出来（恒为 None）；现在只由测试直接填。
+    pub graph: Option<crate::nodegraph::Graph>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -767,7 +769,7 @@ fn material(v: &Value, at: &str) -> R<Material> {
     if closure != "surface" {
         return Err(fail(UNSUPPORTED, &join(at, "closure"), format!("材质 {name} 的闭包 {closure}：契约还没登记它的参数，这个读入器不收")));
     }
-    Ok(Material { name, params: p, pattern })
+    Ok(Material { name, params: p, pattern, graph: None })
 }
 
 fn pattern_node(v: &Value, at: &str) -> R<Node> {
@@ -1516,6 +1518,18 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
             sc.patterns.extend(t);
         }
     }
+    // 节点图：每个带节点图的材质编成一段函数体，连同材质记录的下标交给内核（gpu.rs `Kernel::new`）
+    for (i, m) in p.materials.iter().enumerate() {
+        let Some(g) = &m.graph else { continue };
+        let at = format!("materials[{i}].graph");
+        if !m.pattern.is_empty() {
+            return Err(fail(UNSUPPORTED, &at, format!("材质 {} 同时带图案节点与节点图，内核只求值其中一样", m.name)).into());
+        }
+        let body = crate::nodegraph::compile(g, &m.name, &at)?;
+        if let Some(&slot) = sc.retained.materials.get(&(1 + i as u32)) {
+            sc.graphs.push((slot, body));
+        }
+    }
     let aspect = size.0 as f64 / size.1.max(1) as f64;
     sc.camera = scene::camera_data(p.camera_matrix(k), &p.camera_desc(k, aspect));
     let links = p.light_links()?;
@@ -1916,6 +1930,54 @@ mod tests {
 
     fn presets() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("presets")
+    }
+
+    /// 节点图端到端（要显卡，没有就跳过）：一张算出常数的图渲出来，与把那几个常数直接写进材质参数的包逐字节相同；
+    /// 拿掉图、参数不动就不同（图确实改了材质）。图里的数都取二进制下精确的，两边的浮点结果相同。
+    /// 没有节点图的包编出的内核不带节点图的代码；带了图而又带图案节点的材质不收。
+    #[test]
+    fn a_node_graph_that_computes_constants_renders_like_those_constants() {
+        let graph = serde_json::json!({
+            "nodes": [
+                { "id": "r", "type": "math", "operation": "multiply_add", "clamp": false, "inputs": { "a": 0.5, "b": 0.5, "c": 0.25 } },
+                { "id": "c", "type": "mix", "blend": "mix", "clamp": false, "inputs": { "fac": 0.5, "color1": [1.0, 0.5, 0.25], "color2": [0.0, 0.0, 0.0] } }
+            ],
+            "outputs": { "roughness": { "node": "r", "output": "value" }, "baseColor": { "node": "c", "output": "color" } }
+        });
+        let mut plain = pack(0, false);
+        plain.materials[0].pattern.clear();
+        plain.materials[0].params = Params { base_color: Some([0.5, 0.25, 0.125]), metallic: Some(0.0), roughness: Some(0.5), ..Default::default() };
+        let mut bare = plain.clone();
+        bare.materials[0].params = Params { base_color: Some([0.9, 0.9, 0.9]), metallic: Some(0.0), roughness: Some(0.1), ..Default::default() };
+        let mut graphed = bare.clone();
+        graphed.materials[0].graph = Some(crate::nodegraph::Graph::parse(&graph, "g").unwrap());
+
+        let scene = |p: &Pack| build(p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        let none = crate::gpu::Kernel::new(&scene(&plain), [0; crate::GROUPS]);
+        assert!(none.graph_functions.is_empty() && none.graph_dispatch.is_empty());
+        let some = crate::gpu::Kernel::new(&scene(&graphed), [0; crate::GROUPS]);
+        assert!(some.graph_functions.contains("fn svm_math(") && some.graph_functions.contains("fn node_graph_0(") && some.graph_dispatch.contains("node_graph_0(sd, r.inputs)"));
+        assert_ne!(none.hash, some.hash);
+
+        let mut both = graphed.clone();
+        both.materials[0].pattern = vec![Node::Bevel { radius: 0.01, samples: 4 }];
+        let e = build(&both, 0, (64, 32), None, &presets(), None).err().unwrap();
+        assert_eq!(e.downcast_ref::<PackError>().unwrap().code, UNSUPPORTED);
+
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let render = |p: &Pack| {
+            let mut sc = scene(p);
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, false, &mut vec![]).unwrap();
+            bytemuck::cast_slice::<[f32; 3], u8>(&f.color).to_vec()
+        };
+        let want = render(&plain);
+        assert!(want.chunks(4).any(|x| f32::from_le_bytes(x.try_into().unwrap()) > 0.0), "场景是黑的，比不出东西");
+        assert_eq!(render(&graphed), want, "节点图算出的常数与写进参数的常数应渲得逐字节相同");
+        assert_ne!(render(&bare), want, "拿掉节点图画面应不同");
     }
 
     #[test]

@@ -7,7 +7,17 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 
-const active = new Set();
+const active = new Map();
+
+function isGroupAlive(pid) {
+  if (!pid || process.platform === 'win32') return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
 
 function killTree(child, signal = 'SIGTERM') {
   if (!child?.pid) return;
@@ -17,11 +27,15 @@ function killTree(child, signal = 'SIGTERM') {
 
 /** 结束所有仍在运行的子进程树（供 SIGINT / SIGTERM 清理用）。 */
 export function killAll() {
-  for (const child of active) { killTree(child, 'SIGTERM'); killTree(child, 'SIGKILL'); }
+  for (const [child, stopTimers] of active) {
+    stopTimers();
+    killTree(child, 'SIGTERM');
+    killTree(child, 'SIGKILL');
+  }
   active.clear();
 }
 
-export function runTool(cmd, args, { cwd, timeoutMs = 10 * 60 * 1000, env = process.env, input = null } = {}) {
+export function runTool(cmd, args, { cwd, timeoutMs = 10 * 60 * 1000, killGraceMs = 5000, env = process.env, input = null } = {}) {
   return new Promise(resolve => {
     let stdout = '';
     let stderr = '';
@@ -34,20 +48,51 @@ export function runTool(cmd, args, { cwd, timeoutMs = 10 * 60 * 1000, env = proc
       resolve({ exitCode: null, stdout, stderr, timedOut, error });
       return;
     }
-    active.add(child);
+    let killTimer = null;
+    const clearKillTimer = () => {
+      if (killTimer !== null) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+    };
     const kill = () => {
       killTree(child, 'SIGTERM');
-      if (process.platform !== 'win32') setTimeout(() => killTree(child, 'SIGKILL'), 5000).unref();
+      if (process.platform !== 'win32' && isGroupAlive(child.pid)) {
+        clearKillTimer();
+        // 保持事件循环存活，确保父进程先退出关闭管道时仍能等到宽限期满并向存活进程组发出 SIGKILL
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          active.delete(child);
+          killTree(child, 'SIGKILL');
+        }, killGraceMs);
+      }
     };
     const timer = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
     timer.unref();
+    const stopTimers = () => {
+      clearTimeout(timer);
+      clearKillTimer();
+    };
+    active.set(child, stopTimers);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', d => { if (stdout.length < 64 * 1024 * 1024) stdout += d; });
     child.stderr.on('data', d => { if (stderr.length < 8 * 1024 * 1024) stderr += d; });
-    if (input !== null) { child.stdin.end(input); }
-    child.on('error', error => { if (settled) return; settled = true; active.delete(child); clearTimeout(timer); resolve({ exitCode: null, stdout, stderr, timedOut, error }); });
-    child.on('close', code => { if (settled) return; settled = true; active.delete(child); clearTimeout(timer); resolve({ exitCode: code, stdout, stderr, timedOut, error: null }); });
+    if (input !== null) {
+      child.stdin.on('error', () => { /* 子进程提前退出时忽略 EPIPE/ERR_STREAM_DESTROYED */ });
+      child.stdin.end(input);
+    }
+    child.on('error', error => { if (settled) return; settled = true; active.delete(child); stopTimers(); resolve({ exitCode: null, stdout, stderr, timedOut, error }); });
+    child.on('close', code => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer === null || !isGroupAlive(child.pid)) {
+        clearKillTimer();
+        active.delete(child);
+      }
+      resolve({ exitCode: code, stdout, stderr, timedOut, error: null });
+    });
   });
 }
 

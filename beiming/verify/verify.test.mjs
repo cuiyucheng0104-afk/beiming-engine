@@ -814,3 +814,123 @@ test('noise_residual 与 alias_edge：登记为 0.1 谓词、不改 floor@1 六�
   }
 });
 
+test('inside_frame：拒绝倒置包围盒、非安全整数或无穷画幅尺寸', () => {
+  const film = makeFilm();
+  for (const badBbox of [[1920, 1080, 0, 0], [1300, 300, 600, 800], [600, 800, 1300, 300]]) {
+    const m = goodMeasured();
+    m.frames[0] = { frame: 0, meta: { ...meta(0), entities: [{ id: 1, name: 'kit', class: 'assembly', role: 'hero', bbox2d: badBbox, visible: 0.9, pxArea: 0.2 }] } };
+    const r = evaluateAssertion('inside_frame(hero, margin=0.05)', film, m);
+    assert.equal(r.status, 'fail', `倒置包围盒 ${JSON.stringify(badBbox)} 不应通过`);
+    assert.equal(r.ok, false);
+  }
+  for (const badSize of [[Infinity, Infinity], [1920.5, 1080], [2 ** 53, 1080]]) {
+    const m = goodMeasured();
+    m.frames[0] = { frame: 0, meta: { ...meta(0), size: badSize } };
+    const r = evaluateAssertion('inside_frame(hero, margin=0.05)', film, m);
+    assert.equal(r.status, 'fail', `非法画幅尺寸 ${JSON.stringify(badSize)} 不应通过`);
+    assert.equal(r.ok, false);
+    const badFilm = makeFilm({ output: { size: badSize, fps: '24/1', frames: 240 } });
+    assert.equal(evaluateAssertion('delivery(output)', badFilm, goodMeasured()).status, 'fail');
+  }
+  const f = idFrame(1, [10, 5, 34, 25]);
+  f.meta.size = [2 ** 53, 36];
+  assert.equal(verifySampledBboxes([f]).ok, false);
+});
+
+test('L2 纯函数门：拒绝跨类型字节碰撞与稀疏数组空洞', async () => {
+  // Uint8Array([0, 0, 128, 63]) 与 Float32Array([1.0]) 在小端字节序下完全同字节，但类型与长度不同
+  let openCount = 0;
+  const crossTypeAdapter = {
+    open() {
+      const idx = openCount++;
+      return {
+        render: () => (idx === 0 ? new Uint8Array([0, 0, 128, 63]) : new Float32Array([1.0])),
+      };
+    },
+  };
+  const cross = await runPureFunctionGate(crossTypeAdapter, [0, 1], { compare: 'hash' });
+  assert.equal(cross.ok, false, '跨类型同字节不应在 hash 档通过');
+  assert.ok(cross.mismatches.length > 0);
+
+  let arrOpenCount = 0;
+  const arrayVsTyped = {
+    open() {
+      const idx = arrOpenCount++;
+      return {
+        render: () => (idx === 0 ? new Float64Array([1.0]) : [1.0]),
+      };
+    },
+  };
+  const crossArr = await runPureFunctionGate(arrayVsTyped, [0, 1], { compare: 'hash' });
+  assert.equal(crossArr.ok, false, 'Float64Array 与普通 Array 不应在 hash 档视为同一类型');
+
+  const sparsePartial = new Array(3);
+  sparsePartial[0] = 1;
+  sparsePartial[2] = 2;
+  const sparseAll = new Array(3);
+  for (const sparse of [sparsePartial, sparseAll]) {
+    const sparseAdapter = { open: () => ({ render: () => sparse }) };
+    for (const compare of ['hash', 'relTol']) {
+      const res = await runPureFunctionGate(sparseAdapter, [0, 1], { compare });
+      assert.equal(res.ok, false, `稀疏数组在 ${compare} 档不应通过`);
+      assert.ok(res.mismatches.some((x) => x.error === 'no-color'));
+    }
+  }
+});
+
+test('delivery 与 encoded_readback：交付门接受完整 BT.709 四元组及等价四字段，仍拒绝不完整、非法或冲突标签', () => {
+  const film = makeFilm();
+  const base = goodMeasured();
+
+  // 标准编码读回四元组字符串同时通过 encoded_readback 与 delivery
+  const fullTag = {
+    ...base,
+    output: { size: [W, H], fps: '24/1', frames: 240, durationSec: 10, colorTag: 'bt709/bt709/bt709/tv' },
+  };
+  assert.equal(evaluateAssertion('encoded_readback()', film, fullTag).status, 'pass');
+  assert.equal(evaluateAssertion('delivery(output)', film, fullTag).status, 'pass');
+
+  // 等价四字段（驼峰与下划线别名）同时通过 encoded_readback 与 delivery
+  const camelFields = {
+    ...base,
+    output: { size: [W, H], fps: '24/1', frames: 240, durationSec: 10, colorSpace: 'bt709', colorPrimaries: 'bt709', colorTrc: 'bt709', colorRange: 'tv' },
+  };
+  assert.equal(evaluateAssertion('encoded_readback()', film, camelFields).status, 'pass');
+  assert.equal(evaluateAssertion('delivery(output)', film, camelFields).status, 'pass');
+
+  const snakeFields = {
+    ...base,
+    output: { size: [W, H], fps: '24/1', frames: 240, durationSec: 10, color_space: 'bt709', color_primaries: 'bt709', color_transfer: 'bt709', color_range: 'tv' },
+  };
+  assert.equal(evaluateAssertion('encoded_readback()', film, snakeFields).status, 'pass');
+  assert.equal(evaluateAssertion('delivery(output)', film, snakeFields).status, 'pass');
+
+  // 原有简写 bt709 仍过 delivery，但仍不过 encoded_readback
+  assert.equal(evaluateAssertion('delivery(output)', film, base).status, 'pass');
+  assert.equal(evaluateAssertion('encoded_readback()', film, { ...base, output: { ...base.output, durationSec: 10 } }).status, 'fail');
+
+  // 不完整、非法、非等价或与分字段冲突的标签必须全部判 fail
+  const badOutputs = [
+    { size: [W, H], fps: '24/1', frames: 240, colorTag: 'bt709/bt709/bt709/pc' },
+    { size: [W, H], fps: '24/1', frames: 240, colorTag: 'bt709/bt709/bt709' },
+    { size: [W, H], fps: '24/1', frames: 240, colorTag: 'bt709/bt709' },
+    { size: [W, H], fps: '24/1', frames: 240, colorTag: 'bt709/bt709/bt709/tv/extra' },
+    { size: [W, H], fps: '24/1', frames: 240, colorTag: 'BT709' },
+    { size: [W, H], fps: '24/1', frames: 240, colorTag: 'bt601' },
+    { size: [W, H], fps: '24/1', frames: 240, colorTag: '' },
+    { size: [W, H], fps: '24/1', frames: 240, colorTag: '', colorSpace: 'bt709', colorPrimaries: 'bt709', colorTrc: 'bt709', colorRange: 'tv' },
+    { size: [W, H], fps: '24/1', frames: 240 },
+    { size: [W, H], fps: '24/1', frames: 240, colorSpace: 'bt709', colorPrimaries: 'bt709', colorTrc: 'bt709' },
+    { size: [W, H], fps: '24/1', frames: 240, colorSpace: 'bt709', colorPrimaries: 'bt709', colorTrc: 'bt709', colorRange: 'pc' },
+    { size: [W, H], fps: '24/1', frames: 240, colorTag: 'bt709', colorRange: 'pc' },
+    { size: [W, H], fps: '24/1', frames: 240, colorTag: 'bt709/bt709/bt709/tv', color_space: 'bt601' },
+    { size: [W, H], fps: '24/1', frames: 240, colorTag: 'bt601', colorSpace: 'bt709', colorPrimaries: 'bt709', colorTrc: 'bt709', colorRange: 'tv' },
+    { size: [W, H], fps: '24/1', frames: 240, colorTag: 709 },
+  ];
+  for (const output of badOutputs) {
+    const r = evaluateAssertion('delivery(output)', film, { ...base, output });
+    assert.equal(r.status, 'fail', `非法色彩标签不应通过 delivery：${JSON.stringify(output)}`);
+    assert.ok(r.measured.mismatched.includes('colorTag'), JSON.stringify(r));
+  }
+});
+

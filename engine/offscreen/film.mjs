@@ -8,7 +8,8 @@
 //     overlay / ctx   显示层画布（@napi-rs/canvas，Skia）与它的 2D 上下文；坐标同 A 路线（实际像素，左上原点）
 //   film.work({ dur, fps, shots, look, draw, texts, stateKey }) → 作品模块的返回值 { render(f), texts(f), stateKey?(f), dispose() }
 //     shots   同 film.run：[{ in, out?, shot, id? }]（film.json v2 原样）或 [{ at, shot }]；镜头 = { scene, camera, update(t, f, ctx), look(t, ctx) }
-//     look    tsl/look.js 的 createLook 实例；每帧 look.render(scene, camera, 镜头的后期参数)
+//     look    tsl/look.js 的 createLook 实例；每帧 look.render(scene, camera, 镜头的后期参数)。有 bindFps 的（createLook 的实例都有）
+//             在这里绑上本片帧率：createLook 没写 fps 时，颗粒与墨线按本片帧率换种子
 //     draw(ctx, t, shot, sctx)   每帧在清空的显示层上画；显示层按 sRGB 数值「盖」在后期结果上（同浏览器合成两块画布），不过后期；无绘制调用或返回 false 时走无叠图输出，连续空帧不清画布、不读回/上传全幅纹理
 //     texts(t)  该时刻的文字（页面约定的 TEXTS），work.texts(f) 交出规范化之后的条目
 //     stateKey(f)  可选：返回 string 时，yuv420p 下相邻帧 key 相同将跳过 render(f) 与 clock.tick 直接复用上一帧 YUV；返回 null / 非 string 不复用
@@ -35,6 +36,16 @@ export async function createFilm({ THREE, TSL, renderer, pipeline, width: W, hei
     if (typeof orig !== 'function') continue;
     ctx[name] = function (...args) { drawCalls++; return orig.apply(this, args); };
   }
+  let saveDepth = 0;
+  if (typeof ctx.save === 'function' && typeof ctx.restore === 'function') {
+    const origSave = ctx.save;
+    const origRestore = ctx.restore;
+    ctx.save = function (...args) { saveDepth++; return origSave.apply(this, args); };
+    ctx.restore = function (...args) {
+      if (saveDepth > 0) saveDepth--;
+      return origRestore.apply(this, args);
+    };
+  }
   // 显示层贴图：上传时才读画布；行序自上而下，按屏幕坐标逐像素取（不翻 y、不插值）；数值就是 sRGB，不做色彩空间换算
   const ovTex = new THREE.DataTexture(null, W, H, THREE.RGBAFormat);
   Object.defineProperty(ovTex.image, 'data', {
@@ -49,6 +60,7 @@ export async function createFilm({ THREE, TSL, renderer, pipeline, width: W, hei
   function work({ dur, fps, shots, look, draw = null, texts = null, events = null, timeline = null, stateKey = null }) {
     if (stateKey != null && typeof stateKey !== 'function') throw new TypeError(`film.work 的 stateKey 必须是函数或 null，收到 ${typeof stateKey}`);
     const rate = setFilmFps(fps ?? REF_FPS);
+    look.bindFps?.(rate);
     const table = shotTable(shots, { fps: rate, dur });
     const ov = texture(ovTex).load(ivec2(screenCoordinate.xy));
     const overlayOn = uniform(0);
@@ -69,10 +81,22 @@ export async function createFilm({ THREE, TSL, renderer, pipeline, width: W, hei
         look.render(S.scene, S.camera, globalThis.__LOOKDEV ? mergeParams(rawLook, globalThis.__LOOKDEV) : rawLook);
         if (draw) {
           markGpu(renderer, 'overlay');   // 显示层在 CPU 上画，这一段是 GPU 等它的时间
-          if (dirty) ctx.clearRect(0, 0, W, H);
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.globalAlpha = 1;
+          ctx.globalCompositeOperation = 'source-over';
+          if (dirty) { ctx.clearRect(0, 0, W, H); dirty = false; }
           drawCalls = 0;
-          const result = globalThis.__BMQA_OFFSCREEN?.hide === 'layer' ? false : draw(ctx, t, S, sctx);
-          dirty = drawCalls > 0;
+          let result = false;
+          if (globalThis.__BMQA_OFFSCREEN?.hide !== 'layer') {
+            const baseDepth = saveDepth;
+            ctx.save();
+            try {
+              result = draw(ctx, t, S, sctx);
+            } finally {
+              while (saveDepth > baseDepth) ctx.restore();
+              dirty = drawCalls > 0;
+            }
+          }
           const on = result !== false && drawCalls > 0;
           if (on) ovTex.needsUpdate = true;
           overlayOn.value = on ? 1 : 0;

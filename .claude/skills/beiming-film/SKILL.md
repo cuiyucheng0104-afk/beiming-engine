@@ -1,6 +1,6 @@
 ---
 name: beiming-film
-description: 在北冥仓库（本仓库）里做动画、短片、样片、宣传片、MV、片头或任何风格化渲染时先用它——三渲二、2.5D、水墨、水彩、油画、浮世绘、像素、白板讲解等任意风格，three.js / WebGL / Canvas / 原生 GPU 都算。入口流程：按 routes/README.md 选 A/B/C 路线 → npm run new 建 films/<名字>/ → 照路线手册与 routes/directing/ 的导演方法过结构 → look → animatic → final 四道用户确认关口 → 验收。在本仓库里它优先于全局安装的视频、动画或风格库 skill。
+description: 在北冥仓库（本仓库）里做动画、短片、样片、宣传片、MV、片头或任何风格化渲染时先用它——三渲二、2.5D、水墨、水彩、油画、浮世绘、像素、白板讲解等任意风格，three.js / WebGL / Canvas / 原生 GPU / 物理路径追踪都算。入口流程：按 routes/README.md 选 A/B/C/D 路线 → npm run new 建 films/<名字>/ → 照路线手册与 routes/directing/ 的导演方法推进（终渲默认 automatic 自动交付，人工审片加 --delivery-mode review 过结构 → look → animatic → final 确认关口）→ 验收。在本仓库里它优先于全局安装的视频、动画或风格库 skill。
 ---
 
 # 在北冥仓库里做一部片
@@ -17,19 +17,19 @@ description: 在北冥仓库（本仓库）里做动画、短片、样片、宣�
 
 **0 接需求**　把用途、片长（秒与帧）、画幅与 fps、交付档位（默认 `web-1080p24`：1920×1080、24 fps、H.264 yuv420p、BT.709 tv、AAC 48 kHz 立体声、−14 LUFS ±1 LU、真峰值 ≤ −1.0 dBTP；用户指定的优先）、语言与字幕、素材和授权、brief 原文记下来。对照 `routes/directing/DIRECTING.md` §2「能力边界」：做不到的镜头现在就告诉用户并给替代方案，不在阐述里许诺。
 
-**1 选路线**　读 `routes/README.md`，按它的选路表在 A / B / C 里选；用户点名了就照用户的。开工说明写一句「选了哪条、为什么」，不为路线名反复确认。用户说的是某种风格名（水彩、浮世绘……），先在 `routes/c-style/STYLES.md` 查。
+**1 选路线**　读 `routes/README.md`，按它的选路表在 A / B / C / D 里选；用户点名了就照用户的。开工说明写一句「选了哪条、为什么」，不为路线名反复确认。用户说的是某种风格名（水彩、浮世绘……），先在 `routes/c-style/STYLES.md` 查。
 
-**2 读路线手册**　`routes/<a-webgl|b-native|c-style>/README.md` 先读「这条路线是什么」「最快上手」「边界与常见坑」，动手前再读「契约」「验收」。
+**2 读路线手册**　`routes/<a-webgl|b-native|c-style|d-pathtrace>/README.md` 先读「这条路线是什么」「最快上手」「边界与常见坑」，动手前再读「契约」「验收」。
 
 **3 建作品**　在仓库根目录：
 
 ```sh
-npm run new -- <a|b|c> <名字> --title <片名>      # 等价：node tools/new-film.mjs <a|b|c> <名字> --title <片名>
+npm run new -- <a|b|c|d> <名字> --title <片名>    # 等价：node tools/new-film.mjs <a|b|c|d> <名字> --title <片名>
 ```
 
 名字用小写字母、数字、连字符。生成后只改 `films/<名字>/`。
 
-**4 导演与闸门**　按 `routes/directing/README.md`「按规模选路径」决定读多少；阐述写在 `films/<名字>/TREATMENT.md`（模板 `routes/directing/templates/TREATMENT.md`，小样只填模板开头的必填节）。DIRECTING 的四道用户确认关口，每道都**停下来请用户看**，拿到确认再往下（后三道就是决定 D08 的 look → animatic → final 闸门）：
+**4 导演与闸门**　按 `routes/directing/README.md`「按规模选路径」决定读多少；阐述写在 `films/<名字>/TREATMENT.md`（模板 `routes/directing/templates/TREATMENT.md`，小样只填模板开头的必填节）。`film build --final` 默认 `automatic` 自动交付模式（不查人工前置闸，机器 QA 照常执行）；需要人工审片时加 `--delivery-mode review`，按 DIRECTING 的四道用户确认关口每道**停下来请用户看**，拿到确认再往下（后三道对应决定 D08 的 look → animatic → final 人工闸）：
 
 | 关口 | 交给用户看什么 | 依据 |
 |---|---|---|

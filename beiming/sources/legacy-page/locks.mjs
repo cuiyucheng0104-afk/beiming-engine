@@ -37,9 +37,20 @@ export function loadLegacyLock(workId) {
 
 const fail = (reason) => ({ ok: false, mismatched: [], missing: [], reason });
 const HASH = /^sha256:[0-9a-f]{64}$/;
+const ENV_FIELDS = ['platform', 'arch', 'three', 'renderer'];
+const nonEmpty = (v) => (typeof v === 'string' && v.trim() ? v : '');
 const readOptional = (file) => { try { return readJson(file); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
 
-/** P9 金标和冻结风格参照均只选无调试参数的成片帧。 */
+/** 从金标或风格参照集合解析出片环境。 */
+function referenceEnv(set) {
+  const osParts = typeof set.env?.os === 'string' ? set.env.os.trim().split(/\s+/).filter(Boolean) : [];
+  const platform = nonEmpty(set.env?.platform) || (osParts.length >= 3 ? osParts[0] : '');
+  const arch = nonEmpty(set.env?.arch) || (osParts.length >= 3 ? osParts.at(-1) : '');
+  const renderer = nonEmpty(set.renderer) || nonEmpty(set.env?.renderer);
+  return { platform, arch, three: set.env.three, renderer };
+}
+
+/** 金标和冻结风格参照均只选无调试参数的成片帧；同时解析各集合环境，供显式要求核对环境时校验。 */
 function referenceBaseline(workId, repoRoot, kind) {
   const { baseline } = entryOf(workId);
   if (!baseline) return { problem: 'no-baseline' };
@@ -49,11 +60,23 @@ function referenceBaseline(workId, repoRoot, kind) {
   if (!manifest) return { problem: 'missing-manifest: ' + file };
   const sets = style ? { 'beiming-original-v1': manifest } : manifest.sets;
   const frames = Object.create(null);
+  let env = null;
+  let envProblem = null;
   for (const name of style ? ['beiming-original-v1'] : baseline.sets) {
     const set = sets?.[name];
     if (!set) return { problem: 'missing-set: ' + name };
     if (!set.env?.three) return { problem: 'missing-three: ' + name };
     if (set.env.three !== THREE_VERSION) return { problem: 'three-mismatch: ' + name + ' ' + set.env.three };
+    if (!envProblem) {
+      const setEnv = referenceEnv(set);
+      const missingField = ['platform', 'arch', 'renderer'].find((field) => !setEnv[field]);
+      if (missingField) envProblem = `bad-baseline: ${name} 的 env.${missingField} 缺少有效值`;
+      else if (!env) env = setEnv;
+      else {
+        const diff = ENV_FIELDS.filter((k) => env[k] !== setEnv[k]);
+        if (diff.length) envProblem = `bad-baseline: ${name} 的出片环境与前置集合不一致（${diff.join('、')}）`;
+      }
+    }
     const rows = Array.isArray(set.frames) ? set.frames.filter((fr) => fr?.page === baseline.page && !fr.query) : [];
     if (!rows.length) return { problem: 'empty-baseline: ' + name };
     for (const fr of rows) {
@@ -64,7 +87,7 @@ function referenceBaseline(workId, repoRoot, kind) {
       frames[fr.id] = hash;
     }
   }
-  return { frames: { ...frames } };
+  return { frames: { ...frames }, env: envProblem ? null : env, envProblem };
 }
 
 /** 读取辅助参照。缺少有效清单时返回空表，核对接口保留具体原因。 */
@@ -118,8 +141,10 @@ export function verifyBaselineHashes(workId, renderedHashes, { baseline = 'publi
   if (lock.sources?.three?.version !== THREE_VERSION) return fail(`锁的 three 是 ${lock.sources?.three?.version}，要的是 ${THREE_VERSION}`);
   const want = baseline === 'published' ? publishedBaseline(workId, baselinesFile) : referenceBaseline(workId, repoRoot, baseline);
   if (want.problem) return fail(want.problem);
-  if (env && want.env) {
-    const diff = ['platform', 'arch', 'three', 'renderer'].filter((k) => want.env[k] !== env[k]).map((k) => `${k} 基线是 ${want.env[k]}、出片是 ${env[k]}`);
+  if (env != null) {
+    if (want.envProblem) return fail(want.envProblem);
+    if (!want.env) return fail('bad-baseline: 基线缺少出片环境');
+    const diff = ENV_FIELDS.filter((k) => want.env[k] !== env[k]).map((k) => `${k} 基线是 ${want.env[k]}、出片是 ${env[k]}`);
     if (diff.length) return fail(`env-mismatch: ${diff.join('；')}`);
   }
   const got = renderedHashes ?? {};

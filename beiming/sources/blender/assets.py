@@ -164,6 +164,31 @@ SHAPES_02 = {'lathe': _lathe, 'tube': _tube, 'prism': _prism, 'sphere': _sphere}
 SMOOTH = ('lathe', 'tube', 'sphere')
 
 
+def _settle_order(bm):
+    """把顶点和面排成只由几何决定的次序：顶点按坐标的字典序排，面按各顶点的坐标排（坐标一样再比顶点环和材质下标），
+    五条边以上的面从坐标最小的顶点起头。
+    倒角、带焊接的旋转、合并面这些 bmesh 操作删建元素的先后跟着内存地址走，腾出的位置又被后来的元素占上：
+    同一份说明在一个常驻进程里搭第二遍，顶点和面的先后、多边形面起头的顶点可以和第一遍不同（坐标、面的集合都一样）。
+    Cycles 的采样跟着面的次序和三角剖分走，不排的话同一帧的颜色层就不逐位相同。
+    三角面和四边面不换起头：四边面换起头会换对角线，量到会变的只有合并出来的多边形面。
+    shortcut: 坐标完全重合的顶点之间不分先后（还跟着搭的次序走），棱不排（渲染不读）；有清单在同一点放两个顶点并且量到画面跟着变时，把相邻面的坐标并进顶点的排序键"""
+    def at(v):
+        return tuple(v.co)
+
+    for face in list(bm.faces):
+        ring = list(face.verts)
+        first = min(range(len(ring)), key=lambda i: at(ring[i]))
+        if first and len(ring) > 4:
+            material, smooth = face.material_index, face.smooth
+            bm.faces.remove(face)
+            face = bm.faces.new(ring[first:] + ring[:first])
+            face.material_index, face.smooth = material, smooth
+    for seq, key in ((bm.verts, at), (bm.faces, lambda f: (sorted(at(v) for v in f.verts), [at(v) for v in f.verts], f.material_index))):
+        for i, elem in enumerate(sorted(seq, key=key)):
+            elem.index = i
+        seq.sort()
+
+
 def _kit(path, alias, scene):
     """照 kit-spec 的说明搭：每个零件一个网格物体（几何先在北冥坐标里搭，再整体换到 Blender 坐标），加灯和环境光"""
     with open(path, encoding='utf-8') as f:
@@ -194,6 +219,7 @@ def _kit(path, alias, scene):
                 for face in fresh:
                     face.smooth = True
         bmesh.ops.transform(bm, matrix=TO_BLENDER, verts=bm.verts)
+        _settle_order(bm)
         bm.normal_update()
         mesh = bpy.data.meshes.new('%s.%s' % (alias, part))
         bm.to_mesh(mesh)

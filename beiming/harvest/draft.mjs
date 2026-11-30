@@ -275,7 +275,7 @@ export async function draftHarvestCandidates(input, options = {}) {
   const out = {
     reject(kind, code) { result.rejected.push({ kind, code }); },
     add(fields) {
-      const candidate = { format: HARVEST_FORMAT, authorSessionId: input.authorSessionId ?? null, ...fields };
+      const candidate = { format: HARVEST_FORMAT, authorSessionId: text(input.authorSessionId) ? input.authorSessionId.trim() : null, ...fields };
       if (scanPriorLeaks(candidate).length) this.reject(fields.kind, 'harvest.private-content');
       else result.candidates.push(globalThis.structuredClone(candidate));
     },

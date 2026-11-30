@@ -275,3 +275,111 @@ test('O11 joint-vel 024-1 finger-chain lag and multi-plateau hold-and-move profi
   assert.equal(holdResult.items[0].plateaus, 3);
   approximate(holdResult.items[0].value, 0);
 });
+
+test('O11 joint-vel respects target frame, window, frame order and missing frames/poses', () => {
+  const quatY = (rad) => [0, Math.sin(rad / 2), 0, Math.cos(rad / 2)];
+  const dLead = new Array(61).fill(0);
+  const dFollow = new Array(61).fill(0);
+  // 窗口 8..32 之外植入更大峰值、不同滞后、额外停顿和不同的末帧角速度
+  dLead[3] = 1.0;
+  dFollow[4] = 1.0;
+  // 窗口 8..32（共 24 个间隔，对应帧步 9..32）：主峰在 14->15（索引 6），从峰在 16->17（索引 8），滞后 2 帧；两段停顿；末步 31->32 为 0.15
+  dLead[15] = 0.6;
+  dFollow[17] = 0.5;
+  for (let k = 25; k <= 32; k++) dLead[k] = 0.05;
+  for (let k = 25; k <= 31; k++) dFollow[k] = 0.08;
+  dFollow[32] = 0.15;
+  // 帧 33..60：主峰在 45->46，从峰在 50->51（滞后 5 帧），末步 59->60 为 0.9
+  dLead[46] = 1.2;
+  dFollow[51] = 1.2;
+  dFollow[59] = 0.2;
+  dFollow[60] = 0.9;
+
+  const full = new Map();
+  let leadRad = 0, followRad = 0;
+  for (let f = 0; f <= 60; f++) {
+    leadRad += dLead[f];
+    followRad += dFollow[f];
+    full.set(f, {
+      poses: {
+        lead: { rotation: quatY(leadRad) },
+        follow: { rotation: quatY(followRad) },
+        'rig#leadBone': { rotation: quatY(leadRad) },
+        'rig#followBone': { rotation: quatY(followRad) },
+      },
+      meshes: [],
+    });
+  }
+
+  const plan = { kind: 'probe.joint-vel', of: ['follow'], against: ['lead'], window: 24, tol: 1e-6 };
+  const exactWindow = new Map(Array.from({ length: 25 }, (_, i) => [8 + i, full.get(8 + i)]));
+
+  // 1. 复用 0..60 缓存测 f=32, window=24 及默认 window
+  const fromFull = measureProbe(plan, full, 32);
+  const fromSlice = measureProbe(plan, exactWindow, 32);
+  approximate(fromFull.items[0].value, 0.15);
+  assert.equal(fromFull.items[0].plateaus, 2);
+  assert.equal(fromFull.items[0].lagFrames, 2);
+  assert.deepEqual(fromFull, fromSlice);
+
+  const defaultWindow = measureProbe({ kind: 'probe.joint-vel', of: ['follow'], against: ['lead'], tol: 1e-6 }, full, 32);
+  assert.deepEqual(defaultWindow, fromSlice);
+
+  // f=0 时窗口只有 [0]，即使缓存含 0..60 也应返回空间隔读数
+  assert.deepEqual(measureProbe(plan, full, 0).items[0], { a: 'follow', value: null, plateaus: 0, lagFrames: null });
+
+  // 2. 乱序键（倒序与奇偶交错）测 f=32, window=24 须与顺序窗口完全一致
+  const reversedFull = new Map([...full.entries()].reverse());
+  assert.deepEqual(measureProbe(plan, reversedFull, 32), fromSlice);
+
+  const interleavedKeys = [
+    ...Array.from({ length: 13 }, (_, i) => 8 + i * 2),
+    ...Array.from({ length: 12 }, (_, i) => 9 + i * 2),
+  ];
+  const scrambledWindow = new Map(interleavedKeys.map((f) => [f, full.get(f)]));
+  assert.deepEqual(measureProbe(plan, scrambledWindow, 32), fromSlice);
+
+  // 3. 窗口外缺帧或空 poses 不影响结果
+  const sparseOutside = new Map(full);
+  sparseOutside.delete(5);
+  sparseOutside.set(40, { poses: {}, meshes: [] });
+  assert.deepEqual(measureProbe(plan, sparseOutside, 32), fromSlice);
+
+  // 4. 窗口内缺目标帧、缺起点帧、缺中间帧、缺 pose 或缺骨骼 pose 均返回 unavailable: 'pose'
+  const missingTarget = new Map(exactWindow);
+  missingTarget.delete(32);
+  assert.deepEqual(measureProbe(plan, missingTarget, 32).items[0], { a: 'follow', unavailable: 'pose' });
+
+  const missingStart = new Map(exactWindow);
+  missingStart.delete(8);
+  assert.deepEqual(measureProbe(plan, missingStart, 32).items[0], { a: 'follow', unavailable: 'pose' });
+
+  const missingMiddle = new Map(exactWindow);
+  missingMiddle.delete(20);
+  assert.deepEqual(measureProbe(plan, missingMiddle, 32).items[0], { a: 'follow', unavailable: 'pose' });
+
+  const missingPose = new Map(exactWindow);
+  missingPose.set(20, { poses: { lead: full.get(20).poses.lead }, meshes: [] });
+  assert.deepEqual(measureProbe(plan, missingPose, 32).items[0], { a: 'follow', unavailable: 'pose' });
+
+  const missingBone = new Map(exactWindow);
+  missingBone.set(20, { poses: { 'rig#leadBone': full.get(20).poses['rig#leadBone'] }, meshes: [] });
+  const bonePlan = { kind: 'probe.joint-vel', of: ['rig'], bone: 'followBone', against: ['rig'], againstBone: 'leadBone', window: 24, tol: 1e-6 };
+  assert.deepEqual(measureProbe(bonePlan, missingBone, 32).items[0], { a: 'rig', unavailable: 'pose' });
+
+  // 多目标里单个实体缺 pose 只影响该实体，其他实体正常读数
+  const multiPlan = { kind: 'probe.joint-vel', of: ['follow', 'broken'], against: ['lead'], window: 24, tol: 1e-6 };
+  const multi = measureProbe(multiPlan, full, 32);
+  approximate(multi.items[0].value, 0.15);
+  assert.equal(multi.items[0].plateaus, 2);
+  assert.equal(multi.items[0].lagFrames, 2);
+  assert.deepEqual(multi.items[1], { a: 'broken', unavailable: 'pose' });
+
+  // 仅主关节 against 缺 pose 时，自身角速度与停顿仍正常，lagFrames 为 null
+  const missingDriver = new Map(exactWindow);
+  missingDriver.set(20, { poses: { follow: full.get(20).poses.follow }, meshes: [] });
+  const driverMissingResult = measureProbe(plan, missingDriver, 32);
+  approximate(driverMissingResult.items[0].value, 0.15);
+  assert.equal(driverMissingResult.items[0].plateaus, 2);
+  assert.equal(driverMissingResult.items[0].lagFrames, null);
+});

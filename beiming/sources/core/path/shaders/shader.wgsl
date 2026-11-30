@@ -188,9 +188,16 @@ fn shader_setup_from_hit(sd: ptr<function, ShadingPoint>, o: vec3<f32>, d: vec3<
 // 现在装的是上游的贴图与材质函数逻辑（下面的 surface、surface_proc），它顺带把上游的 Surface 留在 legacy 里给
 // 上游顶替用；上游这一段自己再算一遍几何量，读数不变，随 Surface 一起删。
 // 图案节点接在这里；以后的节点图编译器整段替换它。`width`：光线锥在命中处的宽度（米），贴图取级用。
+// 节点图（gpu.rs `Kernel::new`）：场景里有材质带节点图时，下面两对标记之间各拼进一段生成的代码（src/nodegraph.rs 的
+// `kernel_code`）：前一对放节点的数学（../../shaders/svm.wgsl）与每张图一个的函数 node_graph_<k>，后一对放按材质号调它们的
+// 分发，带节点图的材质在那里返回。标记之间平时是空的，没有节点图的内核与没有这两对标记时逐字相同。
+// @node-graph-functions-begin
+// @node-graph-functions-end
 fn shader_eval_inputs(sd: ptr<function, ShadingPoint>, o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> ShaderInputs {
     let r = surface(o, d, h, width);
     (*sd).legacy.surface = r.surface;
+    // @node-graph-dispatch-begin
+    // @node-graph-dispatch-end
     // 图案节点（F_PATTERN 的内核）：贴图与材质函数之后、闭包之前，照材质记录的 pattern_first、pattern_count 依次求值
     if (has(F_PATTERN) && !is_proc(h)) {
         var a = attrs[h.tri];

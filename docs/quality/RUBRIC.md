@@ -131,17 +131,22 @@
 
 ## 5. 评审记录的写法
 
-每位评审一条，进作品目录的审片记录（P05 的 `films/<名>/review/`，字段与 `creativeAcceptance.reviews[]` 一致）：
+每位评审一条，进作品目录的审片记录 `films/<名>/review/<闸>-<日期>[-n].json`（`engine/production/review.js` 校验，推荐用 `node engine/production/film.js review` 生成）：
 
 ```json
-{ "reviewerKind": "human", "reviewer": "<姓名或代号>", "watchedFull": true, "withSound": true,
-  "file": { "path": "films/<名>/out/<run-id>/master.mp4", "sha256": "<与 qa/report.json 的 input.sha256 一致>" },
-  "scores": { "style": 8, "texture": 7, "narrative": 8, "rhythm": 7, "composition": 8, "soundText": 6 },
+{ "schemaVersion": 1, "film": "<作品 id>", "gate": "final", "decision": "approve",
+  "reviewer": { "kind": "human", "name": "<审片人>" },
+  "recordedBy": { "kind": "ai", "name": "agent" },
+  "at": "2026-11-10T15:40:00+08:00",
+  "reviewed": [ { "path": "out/<run-id>/master.mp4", "sha256": "<与 qa/report.json 的 input.sha256 一致>" } ],
+  "scores": { "style": 8, "texture": 7, "narrative": 8, "camera": 7, "composition": 8, "avText": 6 },
   "vetoes": [],
-  "issues": [ { "dimension": "soundText", "frames": [150, 168], "note": "未能识别 太轻，被鲲鸣盖住" } ],
-  "quote": "<审片人原话>", "source": "<出处>", "date": "2026-11-10" }
+  "issues": [ { "frames": [150, 168], "layer": "sound", "dimension": "avText", "problem": "未能识别 太轻，被鲲鸣盖住", "priority": "P2" } ],
+  "quote": "<审片人原话>",
+  "source": { "kind": "session", "ref": "<出处>", "at": "2026-11-10T15:32:00+08:00" } }
 ```
 
-- `file.sha256` 必须与评审时看的成片一致；重渲后旧评分作废。
-- AI 评审的 `reviewerKind` 写 `ai`，它的分数不进总分。
-- 低于 8 分的维度，`issues` 里至少有一条落到帧号的问题。
+- 必填字段：`schemaVersion`、`film`、`gate`、`decision`、`reviewer: { kind, name }`、`recordedBy: { kind, name }`、`at`（ISO 8601，不早于 `source.at`）；人工决定（`approve` / `reject` / `waive`）还须填 `quote`（非占位符原话）与 `source: { kind, ref, at }`（`kind` 取 `session` / `chat` / `im` / `email` / `meeting` / `document` / `other`）；`look` / `animatic` / `final` 的 `approve` 须填 `reviewed[{ path, sha256 }]`（`path` 相对作品路径基准，`sha256` 须与评审时看的成片一致，重渲后旧评分作废；`look` / `animatic` 另须冻结 `style` / `timing`）。
+- `scores` 的维度 id 与 `vetoes` 的否决项 id 取自 `engine/production/vocab.js`（六维：`style` / `texture` / `narrative` / `camera` / `composition` / `avText`）；低于 8 分的维度，`issues` 里至少有一条落到帧号的问题（`frame` 或半开区间 `frames` 二选一，并填 `layer`、`problem`、`priority`）。
+- AI 评审在 `review/` 里写 `reviewer.kind: "ai"` 且 `decision` 只能是 `comment`，它的分数不进总分。
+- 运行记录 `run.json` 的 `creativeAcceptance.reviews[]` 由 `engine/production/state.js` 从 `review/` 的 `final` 记录生成（`engine/production/render-result.js` 校验），展平为 `{ reviewerKind, reviewer, decision, quote?, source?, scores?, vetoes?, evidenceFrames?, record?, at? }`，共用同一套维度 id、否决项 id 与 `source` 对象结构（人工决定须有 `quote` 与含 `ref` 的 `source` 对象，AI 评审 `reviewerKind` 写 `ai` 且只能 `comment`）。

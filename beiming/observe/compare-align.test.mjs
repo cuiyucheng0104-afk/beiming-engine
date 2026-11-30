@@ -1042,3 +1042,92 @@ test('align.stretch：负偏移浮点舍入边界不应产生负索引 NaN 或�
   assert.ok(resTight.stretch.corr > 0.99, `边界长度下相关性应 > 0.99，实得 ${JSON.stringify(resTight.stretch)}`);
   assert.equal(resTight.stretch.overlapRatio, 0.9);
 });
+
+test('align.stretch：非 music 路径步长过小与网格超限立即拒收，不陷入同步死循环', () => {
+  const runInChild = (expr) => {
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { align } from './beiming/observe/index.mjs';
+      console.log(JSON.stringify(align(${expr})));
+    `], { cwd: new URL('../../', import.meta.url), timeout: 1500, killSignal: 'SIGKILL', encoding: 'utf8' });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+
+  // stretchStep 过小（如 Number.MIN_VALUE）会导致 sSteps = Infinity 同步死循环，必须在进入搜索前拒收
+  const tinyStep = runInChild('{ stretch: { filmEnvelope: [0.1, 0.9, 0.2, 0.8], trackEnvelope: [0.1, 0.9, 0.2, 0.8], stretchStep: Number.MIN_VALUE } }');
+  assert.equal(tinyStep.ok, false, JSON.stringify(tinyStep));
+  assert.equal(tinyStep.error.code, 'usage.bad-argument');
+  assert.match(tinyStep.error.message, /stretchStep/);
+
+  // 上界溢出或候选网格超限同样在搜索或打开媒体前立即拒收
+  for (const expr of [
+    '{ stretch: { filmEnvelope: [0.1, 0.9, 0.2, 0.8], trackEnvelope: [0.1, 0.9, 0.2, 0.8], stretchRange: [1, Number.MAX_VALUE] } }',
+    '{ stretch: { filmEnvelope: [0.1, 0.9, 0.2, 0.8], trackEnvelope: [0.1, 0.9, 0.2, 0.8], stretchRange: [0.99, 1.03], stretchStep: 0.000001 } }',
+    '{ media: { filmPath: "missing-film.wav", trackPath: "missing-track.wav", stretchStep: Number.MIN_VALUE } }',
+  ]) {
+    const bad = runInChild(expr);
+    assert.equal(bad.ok, false, `${expr}: ${JSON.stringify(bad)}`);
+    assert.equal(bad.error.code, 'usage.bad-argument');
+  }
+
+  const env = [0.1, 0.9, 0.2, 0.8];
+  for (const stretch of [
+    { filmEnvelope: env, trackEnvelope: env, stretchRange: [1e-10, 1] },
+    { filmEnvelope: env, trackEnvelope: env, maxOffsetSec: Number.MAX_VALUE },
+    { filmEnvelope: env, trackEnvelope: env, stepSec: Number.MIN_VALUE, maxOffsetSec: 1 },
+  ]) {
+    const bad = observe.align({ stretch });
+    assert.equal(bad.ok, false, JSON.stringify(bad));
+    assert.equal(bad.error.code, 'usage.bad-argument');
+  }
+});
+
+test('align：稀疏数组（含空洞）在各入口一律拒收，不返回含 null 或脏数据的 ok: true', () => {
+  const env = [0.1, 0.9, 0.2, 0.8];
+  const cube = [
+    [-1, 0, -1], [1, 0.2, -1], [-1, 1.4, 1], [1, 1.2, 1],
+    [0, 0.6, 0], [-0.5, 0.3, 1],
+  ];
+  const camPts = synthCamera(cube, [3.6, 2.4, 6.8], [0, 0.6, 0], 38, [1920, 1080]);
+
+  const sparsePts = camPts.slice();
+  delete sparsePts[2];
+  const sparseWorldPts = camPts.map((p, i) => (i === 0 ? { world: Object.assign(new Array(3), { 0: p.world[0], 1: p.world[1] }), screen: p.screen } : p));
+  const sparseScreenPts = camPts.map((p, i) => (i === 0 ? { world: p.world, screen: Object.assign(new Array(2), { 0: p.screen[0] }) } : p));
+
+  const badRequests = [
+    { cuts: { reference: Object.assign(new Array(2), { 0: 10 }), actual: [10] } },
+    { cuts: { reference: new Array(2), actual: [] } },
+    { cuts: { reference: [10], actual: Object.assign(new Array(2), { 0: 10 }) } },
+    { stretch: { filmEnvelope: env, trackEnvelope: env, stretchRange: Object.assign(new Array(2), { 0: 1 }) } },
+    { stretch: { filmEnvelope: env, trackEnvelope: env, stretchRange: new Array(2) } },
+    { stretch: { filmEnvelope: Object.assign(new Array(4), { 0: 0.1, 2: 0.5, 3: 0.2 }), trackEnvelope: env } },
+    { stretch: { filmEnvelope: env, trackEnvelope: Object.assign(new Array(4), { 0: 0.1, 2: 0.5, 3: 0.2 }) } },
+    { composition: { reference: [10, 10, 30, 30], actual: [10, 10, 30, 30], size: Object.assign(new Array(2), { 0: 1000 }) } },
+    { composition: { reference: [10, 10, 30, 30], actual: [10, 10, 30, 30], size: new Array(2) } },
+    { composition: { reference: Object.assign(new Array(4), { 0: 0, 1: 0, 2: 10 }), actual: [0, 0, 10, 10], size: [100, 100] } },
+    { camera: { points: sparsePts, size: [1920, 1080] } },
+    { camera: { points: sparseWorldPts, size: [1920, 1080] } },
+    { camera: { points: sparseScreenPts, size: [1920, 1080] } },
+    { camera: { points: camPts, size: Object.assign(new Array(2), { 0: 1920 }) } },
+  ];
+
+  for (const req of badRequests) {
+    const res = observe.align(req);
+    assert.equal(res.ok, false, `稀疏数组应拒收，实得 ${JSON.stringify(res)}`);
+    assert.equal(res.error.code, 'usage.bad-argument');
+  }
+
+  // camera.initial.pos / target 若为稀疏数组不应作为有效三维初值污染求解
+  const initSparse = observe.align({
+    camera: {
+      points: camPts,
+      size: [1920, 1080],
+      initial: { pos: Object.assign(new Array(3), { 0: 3.6, 1: 2.4 }), target: Object.assign(new Array(3), { 0: 0, 1: 0.6 }) },
+    },
+  });
+  assert.equal(initSparse.ok, true, JSON.stringify(initSparse));
+  assert.equal(initSparse.camera.converged, true, JSON.stringify(initSparse.camera));
+  assert.ok(initSparse.camera.world.every(Number.isFinite));
+});

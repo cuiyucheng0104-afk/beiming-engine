@@ -87,3 +87,95 @@ test('勾线掩膜 IoU：同一条线过门，宽一倍的线（负对照）不�
 test('阈值文件的第 4 级一段：能量比、高光 IoU、圆角剖面、高光带宽、勾线 IoU 的线，半影宽只记', () => {
   assert.deepEqual(G, { energy: [0.97, 1.03], highlightIoU: 0.95, highlightFraction: 0.5, normalAngleRmsDeg: 3, highlightBandRel: 0.15, aoLineIoU: 0.9, recordOnly: ['penumbraWidth'] });
 });
+
+test('圆角法线剖面反例：band 内绝大多数核心法线为零向量或 NaN 时不得静默跳过', () => {
+  const rounded = (r) => field((x) => { const t = Math.max(0, Math.min(1, (x - 20 + r / 2) / r)); const a = t * Math.PI / 2; return [Math.sin(a), 0, Math.cos(a)]; });
+  const ref = rounded(6);
+  const { band } = bevelBand(ref, W, H, all);
+  const first = band.findIndex((x) => x !== 0);
+  assert.ok(first >= 0);
+
+  // 仅 1 个像素匹配，其余带状区核心法线全为 [0, 0, 0]：必须判超差而非返回 0°
+  const mostlyZero = new Float32Array(3 * W * H);
+  mostlyZero.set(ref.subarray(3 * first, 3 * first + 3), 3 * first);
+  const rmsZero = normalAngleRms(mostlyZero, ref, band);
+  assert.ok(Number.isFinite(rmsZero) && rmsZero > G.normalAngleRmsDeg && rmsZero > 170, `零法线占比 99% 时 RMS 应接近 180°，实际 ${rmsZero}`);
+
+  // 带状区核心法线全为 [0, 0, 0]：应记 180°
+  const allZero = new Float32Array(3 * W * H);
+  assert.equal(normalAngleRms(allZero, ref, band), 180);
+
+  // 仅 1 个像素匹配，其余带状区核心法线全为 NaN：必须报错而非返回 0°
+  const mostlyNaN = new Float32Array(3 * W * H).fill(NaN);
+  mostlyNaN.set(ref.subarray(3 * first, 3 * first + 3), 3 * first);
+  assert.throws(() => normalAngleRms(mostlyNaN, ref, band), RangeError);
+
+  // 带状区内即便只有 1 个像素为 NaN，也不得静默跳过
+  const oneNaN = new Float32Array(ref);
+  oneNaN.set([NaN, NaN, NaN], 3 * first);
+  assert.throws(() => normalAngleRms(oneNaN, ref, band), RangeError);
+});
+
+test('非有限法线（Infinity、NaN 与模长溢出）不得产生 NaN 或被静默跳过', () => {
+  const rounded = (r) => field((x) => { const t = Math.max(0, Math.min(1, (x - 20 + r / 2) / r)); const a = t * Math.PI / 2; return [Math.sin(a), 0, Math.cos(a)]; });
+  const ref = rounded(6);
+  const { band } = bevelBand(ref, W, H, all);
+  const first = band.findIndex((x) => x !== 0);
+
+  const infCore = new Float32Array(ref);
+  infCore.set([Infinity, 0, 0], 3 * first);
+  assert.throws(() => normalAngleRms(infCore, ref, band), RangeError);
+
+  const a = field(() => [0, 0, 1]);
+  const infField = new Float32Array(a);
+  infField.set([Infinity, 0, 0], 0);
+  const nanField = new Float32Array(a);
+  nanField.set([NaN, 0, 0], 0);
+  assert.throws(() => normalMismatch(infField, a, all, 0.05), RangeError);
+  assert.throws(() => normalMismatch(nanField, a, all, 0.05), RangeError);
+  assert.throws(() => normalMismatch(a, infField, all, 0.05), RangeError);
+
+  const infRef = new Float32Array(ref);
+  infRef.set([Infinity, 0, 0], 3 * (15 * W + 20));
+  assert.throws(() => bevelBand(infRef, W, H, all), RangeError);
+
+  const overflowField = new Float64Array(3 * W * H);
+  for (let i = 0; i < W * H; i++) overflowField[3 * i + 2] = 1;
+  overflowField.set([1.5e308, 1.5e308, 0], 0);
+  assert.throws(() => normalMismatch(overflowField, a, all, 0.05), RangeError);
+});
+
+test('高光掩膜与亮度分位遇非有限输入时抛错，不静默返回全零', () => {
+  const spot = gray((x, y) => Math.exp(-((x - 20) ** 2 + (y - 15) ** 2) / 8));
+  const withNaN = new Float32Array(spot);
+  withNaN.set([NaN, 0, 0], 0);
+  assert.throws(() => highlightMask(withNaN), RangeError);
+
+  const withInf = new Float32Array(spot);
+  withInf.set([Infinity, 0, 0], 0);
+  assert.throws(() => highlightMask(withInf), RangeError);
+
+  assert.throws(() => highlightMask(spot, { fraction: NaN }), RangeError);
+  assert.throws(() => highlightMask(spot, { fraction: Infinity }), RangeError);
+
+  // region 外的非有限像素不进入统计，region 内正常像素照常工作
+  const region = new Uint8Array(W * H).fill(1);
+  region[0] = 0;
+  assert.equal(maskIoU(highlightMask(withNaN, { region }), highlightMask(spot, { region })), 1);
+
+  assert.throws(() => regionQuantile(withNaN, all, 0.5), RangeError);
+  assert.throws(() => lineMask(withNaN, all), RangeError);
+  assert.throws(() => penumbraWidth(withNaN, all), RangeError);
+});
+
+test('relDiff 遇负分母返回非负相对差，遇非有限输入抛错', () => {
+  assert.ok(Math.abs(relDiff(-8, -10) - 0.2) < 1e-12, `实际 ${relDiff(-8, -10)}`);
+  assert.equal(relDiff(10, -10), 2);
+  assert.ok(Object.is(relDiff(-10, -10), 0));
+  assert.equal(relDiff(0, 0), 0);
+  assert.equal(relDiff(1, 0), null);
+  assert.throws(() => relDiff(NaN, 1), RangeError);
+  assert.throws(() => relDiff(1, NaN), RangeError);
+  assert.throws(() => relDiff(Infinity, 1), RangeError);
+  assert.throws(() => relDiff(1, Infinity), RangeError);
+});

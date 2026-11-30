@@ -139,3 +139,27 @@ test('blur.subframe 自测：场景线性光空间 HDR 能量守恒、L2 纯函�
   assert.throws(() => subframeTimes(0, { in: 0, frames: 24 }, { shutterAngleDeg: 400 }), (err) => err?.code === 'usage.bad-argument');
   assert.throws(() => subframeTimes(0, { in: 0, frames: 24 }, { samples: 0 }), (err) => err?.code === 'usage.bad-argument');
 });
+
+test('blur.subframe 自测：Handle 仅接受镜头局部帧 [0, shotFrames)，越界局部帧拒绝而非倒跳全片帧，正常局部帧逐位不变', () => {
+  const handle = create(
+    { shot: { in: 24, frames: 48 } },
+    { shutterAngleDeg: 180, samples: 8, clampToShot: true },
+  );
+
+  // 正常局部帧 [0, 47] 严格单调映射到 [24, 71]
+  const f0 = handle.apply(0, 0);
+  const f24 = handle.apply(24, 0);
+  const f47 = handle.apply(47, 0);
+  assert.equal(f0.filmFrame, 24);
+  assert.equal(f24.filmFrame, 48);
+  assert.equal(f47.filmFrame, 71);
+  assert.equal(f0.minTime, 24 + (0.5 / 8) * 0.5);
+  assert.equal(f47.maxTime, 71 + (7.5 / 8) * 0.5);
+
+  // 越界局部帧 f = 48（原会命中全片帧分支由 71 倒跳至 48）必须报 usage.bad-argument
+  for (const outOfRange of [48, 49, 71, 72]) {
+    assert.throws(() => handle.apply(outOfRange, 0), (err) => err?.code === 'usage.bad-argument', `f=${outOfRange} 越界局部帧必须拒绝`);
+    assert.throws(() => handle.object.subframeTimes(outOfRange), (err) => err?.code === 'usage.bad-argument');
+    assert.throws(() => handle.meta(outOfRange), (err) => err?.code === 'usage.bad-argument');
+  }
+});

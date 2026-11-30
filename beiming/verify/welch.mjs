@@ -379,6 +379,7 @@ export function welchTest(groupA, groupB, options = {}) {
   const tested = [];
   const [planesA, planesB] = groups;
   const samples = new Float64Array(2 * k); // 一个单元的 2K 个样本：前 K 个是 A，后 K 个是 B 取负
+  const samplesB = samples.subarray(k);
   const centered = new Float64Array(k);
   const guardBits = Math.ceil(Math.log2(2 * k)) + 1;
   let equivalentUnits = 0;
@@ -403,12 +404,9 @@ export function welchTest(groupA, groupB, options = {}) {
     // 被比的两边是单精度渲染器：运算次序、乘加融合不同，近乎无噪声的块会差零点几个末位，t 检验分不出这是舍入还是偏差。
     // 差恰好是 0 的单元照旧走下面的路（无噪声的记不参检，有噪声的照常检验），等价下限只管不为 0 的差。
     if (equivalence > 0 && sum !== 0) {
-      let sa = 0;
-      let sb = 0;
-      for (let i = 0; i < k; i++) {
-        sa += samples[i];
-        sb -= samples[k + i];
-      }
+      // 组和同样用精确求和，避免大数相消时随种子次序改变等价尺度。
+      const sa = exactSum(samples, k);
+      const sb = exactSum(samplesB, k);
       const scale = scale2(Math.max(Math.abs(sa), Math.abs(sb)) / k, guard);
       if (Math.abs(biasMap[j]) <= equivalence * scale) {
         equivalentUnits++;
