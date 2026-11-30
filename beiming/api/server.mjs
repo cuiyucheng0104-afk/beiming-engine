@@ -22,7 +22,7 @@ import { guideData } from './guide.mjs';
 import { layerL1 } from './pipeline.mjs';
 import { ensureLut, ensureViewChain, loadCardLibrary, monotonicMs } from './runtime.mjs';
 import { createStore } from './store.mjs';
-import { createWork, planOf } from './work.mjs';
+import { createWork, hasSceneShots, planOf } from './work.mjs';
 
 const bad = message => new ApiError('usage.bad-argument', message);
 const missing = message => new ApiError('usage.bad-argument', message, { status: 404 });
@@ -99,7 +99,7 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
   const work = createWork({ store, library: loadCardLibrary, scheduler, reviewer: reviewer === undefined ? reviewerFromEnv({ ledgerPath: join(dataDir, 'external-ledger.jsonl') }) : reviewer });
 
   async function commit(id, film, rev, files = {}) {
-    return store.commit(id, film, rev, { files, library: loadCardLibrary(), lut: await ensureLut(dataDir), chain: await ensureViewChain(dataDir) });
+    return store.commit(id, film, rev, { files, library: loadCardLibrary(), lut: await ensureLut(dataDir), chain: hasSceneShots(film.shots) ? await ensureViewChain(dataDir) : null });
   }
 
   async function createFilm(body, who, bearer) {

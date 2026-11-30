@@ -1,5 +1,6 @@
 // 服务端签锁的显示变换：只给单张表时锁和以前逐项相同（没有 viewChain）；给了算子链（ensureViewChain 的结果）才写 viewChain，
 // view 换成 5.9 的汇总哈希，别的字段不变。没有 Blender、也没有派生过的目录时 ensureViewChain 交回 null，签锁照旧用单张表。
+// 执行器挑显示变换的几条路用注入的假 ensureViewChain、ensureLut 逐条走。
 // 算子文件是测试现写的两个小文件，不要 Blender；临时目录跑完删掉。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -11,6 +12,7 @@ import { test } from 'node:test';
 import { generateLock } from '../kernel/lock-gen.mjs';
 import { scaffold } from './films.mjs';
 import { analyticAgxCube, ensureViewChain, loadCardLibrary, lockContext } from './runtime.mjs';
+import { hasSceneShots, pickView } from './work.mjs';
 
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const temp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-api-chain-')); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
@@ -41,4 +43,27 @@ test('没有 Blender、也没有派生过的目录：ensureViewChain 交回 null
   process.env.BEIMING_BLENDER = path.join(os.tmpdir(), 'no-such-blender');
   t.after(() => { if (prev === undefined) delete process.env.BEIMING_BLENDER; else process.env.BEIMING_BLENDER = prev; });
   assert.equal(await ensureViewChain(temp(t)), null);
+});
+
+test('执行器挑显示变换（pickView）：带链的锁四条路，旧锁一条路', async () => {
+  const locked = [{ file: '00-ops.json', sha256: 'a'.repeat(64) }];
+  const lock = { view: { 'agx-mhc': 'sha256:x' }, viewChain: { 'agx-mhc': locked } };
+  const scene = [{ colorRef: 'display' }, { colorRef: 'scene' }], display = [{ colorRef: 'display' }];
+  const never = () => { throw new Error('不该调用'); };
+  const refused = (e) => e.code === 'env.lock-required';
+  // 带链、有场景参考镜头、本机链对得上：照锁里的链，目录取本机的
+  assert.deepEqual(await pickView(lock, scene, { chain: async () => ({ dir: '/d', chain: locked }), lut: never }), { viewChain: { dir: '/d', chain: locked } });
+  // 带链、本机没有链；带链、本机链和锁不一致：都拒收
+  await assert.rejects(pickView(lock, scene, { chain: async () => null, lut: never }), refused);
+  await assert.rejects(pickView(lock, scene, { chain: async () => ({ dir: '/d', chain: [{ ...locked[0], sha256: 'b'.repeat(64) }] }), lut: never }), refused);
+  // 带链、没有场景参考镜头：用不到显示变换，本机的链报什么错都不碰
+  assert.deepEqual(await pickView(lock, display, { chain: never, lut: never }), {});
+  // 旧锁：表的哈希对得上出片；对不上、或只有解析近似表，场景参考镜头拒收，显示参考镜头照常
+  const old = { view: { 'agx-mhc': 'sha256:t' } };
+  const lut = (sha256, fallback = false) => async () => ({ path: '/t.cube', sha256, fallback });
+  assert.deepEqual(await pickView(old, scene, { chain: never, lut: lut('sha256:t') }), { lutPath: '/t.cube' });
+  await assert.rejects(pickView(old, scene, { chain: never, lut: lut('sha256:u') }), refused);
+  await assert.rejects(pickView(old, scene, { chain: never, lut: lut('sha256:t', true) }), refused);
+  assert.deepEqual(await pickView(old, display, { chain: never, lut: lut('sha256:u', true) }), { lutPath: '/t.cube' });
+  assert.equal(hasSceneShots([{}]), true, '没写 colorRef 的按场景参考算');
 });

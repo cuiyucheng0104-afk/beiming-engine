@@ -57,6 +57,11 @@ test('算子参数取 10 位有效数字：两种架构上 OCIO 合并矩阵末�
 test('geq 的拼法：零系数不写，不认识的算子和不支持的方向报错；chainFilter 读文件前核 sha256', (t) => {
   const m = [2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
   assert.equal(opsFilter([{ op: 'matrix', m, offset: [0, 0, 0.5, 0], forward: true }]), "geq=r='2*(r(X,Y))':g='1*(g(X,Y))':b='0.5'");
+  const cross = { op: 'matrix', m: [1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], offset: [0, 0, 0, 0], forward: true };
+  assert.equal(opsFilter([cross, { op: 'log', base: 2, forward: false }]).split('geq=').length - 1, 1, '跨通道矩阵在最前，不切');
+  assert.equal(opsFilter([{ op: 'log', base: 2, forward: false }, cross]),
+    "geq=r='pow(2,r(X,Y))':g='pow(2,g(X,Y))':b='pow(2,b(X,Y))',geq=r='1*(r(X,Y))+1*(g(X,Y))':g='1*(g(X,Y))':b='1*(b(X,Y))'", '跨通道矩阵前已有式子，先落一个 geq');
+  assert.equal(opsFilter([]), 'null');
   assert.throws(() => opsFilter([{ op: 'range' }]), /不认识的算子/);
   assert.throws(() => opsFilter([{ op: 'matrix', m, offset: [0, 0, 0, 0], forward: false }]), /正向/);
   assert.throws(() => opsFilter([{ op: 'exponent', value: [2, 2, 2, 1], negative: 'NEGATIVE_PASS_THRU', forward: true }]), /负数/);

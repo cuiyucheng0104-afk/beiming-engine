@@ -1,8 +1,9 @@
 // agx-mhc 的算子链：交付链的场景参考分支照它出片。
 // 次序照 Blender 自带色彩配置的 OCIO 处理器（默认优化之后，bake_agx.py 的 chain）：两张三维表各是一个算子，原样复制 Blender 自带的 .cube；
 // 表前、两表之间、表后的矩阵、log2、log 式对比度、指数、sRGB 编码各连成一段，参数从处理器取出写成 JSON，也各是一个算子。
-// ffmpeg 里三维表走 lut3d（四面体插值，和 OCIO 同一种），JSON 段走 geq（双精度直算）。第一段里有跨通道的色域矩阵在 log2 之前，
-// 逐通道的一维表表达不了，所以不用 lut1d。
+// ffmpeg 里三维表走 lut3d（四面体插值，和 OCIO 同一种），JSON 段走 geq（双精度直算）。不用 lut1d：log2 作用在线性 HDR 上（样本到 2000），
+// lut1d 最多 65536 个等距点，定义域要么截掉高光、要么格距大到 0.03，暗部的 log2 插值精度达不到色彩门的 1e-4。
+// 跨通道矩阵本身可以用 colorchannelmixer 在浮点上做，这里也照样用 geq，在矩阵处切成几个 geq（见 opsFilter）。
 // 算子文件不进仓库：派生到调用方给的目录（out/ 下或服务的数据目录），逐个对 view-chain-lock.json 核 sha256：
 // 缺文件报 env.missing-tool，内容对不上报 env.lib-mismatch。
 import { Buffer } from 'node:buffer';
@@ -113,13 +114,24 @@ const STEP = {
   },
 };
 
+const RAW = ['r(X,Y)', 'g(X,Y)', 'b(X,Y)'];
+const crossChannel = (op) => op.op === 'matrix' && [0, 1, 2].some((i) => [0, 1, 2].some((j) => i !== j && op.m[4 * i + j] !== 0));
+
+/**
+ * 一段 JSON 算子 → 一个或几个 geq。geq 的三个通道各算各的表达式，跨通道矩阵会把前面的式子在每个通道里各抄一遍，
+ * 两个矩阵就是九遍；所以遇到跨通道矩阵、前面又已经有式子时，先把前面的落成一个 geq，矩阵从新的一帧上读。
+ */
 export function opsFilter(ops) {
-  let e = ['r(X,Y)', 'g(X,Y)', 'b(X,Y)'];
+  const out = [];
+  let e = RAW;
+  const flush = () => { if (e !== RAW) out.push(`geq=r='${e[0]}':g='${e[1]}':b='${e[2]}'`); e = RAW; };
   for (const op of ops) {
     if (!Object.hasOwn(STEP, op.op)) throw no(`不认识的算子 ${op.op}`);
+    if (crossChannel(op)) flush();
     e = STEP[op.op](op, e);
   }
-  return `geq=r='${e[0]}':g='${e[1]}':b='${e[2]}'`;
+  flush();
+  return out.length ? out.join(',') : 'null';
 }
 
 /**

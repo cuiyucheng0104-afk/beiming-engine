@@ -119,6 +119,33 @@ export function planOf(film, { shots, frames, tier }) {
   return tier === 'final' ? wanted.map((shot) => ({ shot: shot.id, frames: span(shot.in, shot.out) })) : samplePlan(film, wanted);
 }
 
+/** 片子里有没有场景参考镜头（没写 colorRef 的按场景参考算）：只有它们要显示变换 */
+export const hasSceneShots = (shots) => shots.some((shot) => (shot.colorRef ?? 'scene') === 'scene');
+
+/**
+ * 这份锁的场景参考镜头用哪种显示变换：锁里 agx-mhc 带 viewChain 的照算子链（本机派生的链必须和锁里的逐项相同），
+ * 不带的照旧用 lut() 那一张表、拿它的哈希和 lock.view 比。chain、lut 是 ensureViewChain、ensureLut 绑好数据目录的函数。
+ * 返回 { lutPath, viewChain }，viewChain 是 { dir, chain } 或 undefined。
+ */
+export async function pickView(lock, shots, { chain, lut: lutOf }) {
+  const scene = hasSceneShots(shots);
+  const locked = lock.viewChain?.['agx-mhc'];
+  if (locked) {
+    // 没有场景参考镜头就用不到显示变换，不碰本机的算子链：本机 Blender 的色彩配置对不上清单也照常出片
+    if (!scene) return {};
+    const have = await chain();
+    if (!have) throw new ApiError('env.lock-required', '修订锁要 Blender 自带的 agx-mhc 算子链，这台机器没有 Blender，也没有派生好的算子文件');
+    if (JSON.stringify(have.chain) !== JSON.stringify(locked)) throw new ApiError('env.lock-required', '当前算子链与修订锁不一致，请重新提交片子签发正式锁');
+    return { viewChain: { dir: have.dir, chain: locked } };
+  }
+  const lut = await lutOf();
+  if (lut?.fallback && scene) throw new ApiError('env.lock-required', '场景参考镜头需要 Blender 烘焙的正式 agx-mhc 查找表');
+  if (lut && lock.view?.['agx-mhc'] && lock.view['agx-mhc'] !== lut.sha256 && scene) {
+    throw new ApiError('env.lock-required', '当前查找表与修订锁不一致，请重新提交片子签发正式锁');
+  }
+  return { lutPath: lut?.path };
+}
+
 /**
  * 建这台服务器的重动词。store 是数据目录，library 是卡库，reviewer 是审片适配器（可以是 null），scheduler 不给就用 jobs 的默认调度器。
  * 交回 { submit, view, wait, cancel, cancelAll, observeQuery, observeSheet, observeMetrics, review }。
@@ -306,27 +333,7 @@ export function createWork({ store, library, reviewer, scheduler }) {
    * run 交回结论 { ok, data, outputs, diagnostics, next, code?, message?, hint? }；ok 是 false 表示作业跑完了但闸门没过。
    * run 抛异常是作业失败：只记公开错误码和阶段。取消也保存累计成本和账本。
    */
-  /**
-   * 这份锁的场景参考镜头用哪种显示变换：锁里 agx-mhc 带 viewChain 的照算子链（本机派生的链必须和锁里的逐项相同），
-   * 不带的照旧用 ensureLut 那一张表、拿它的哈希和 lock.view 比。返回 { lutPath, viewChain }，viewChain 是 { dir, chain } 或 undefined。
-   */
-  async function viewFor(lock, shots) {
-    const scene = shots.some((shot) => (shot.colorRef ?? 'scene') === 'scene');
-    const locked = lock.viewChain?.['agx-mhc'];
-    if (locked) {
-      const have = await ensureViewChain(store.dataDir);
-      if (!scene) return { viewChain: have ? { dir: have.dir, chain: locked } : undefined };
-      if (!have) throw new ApiError('env.lock-required', '修订锁要 Blender 自带的 agx-mhc 算子链，这台机器没有 Blender，也没有派生好的算子文件');
-      if (JSON.stringify(have.chain) !== JSON.stringify(locked)) throw new ApiError('env.lock-required', '当前算子链与修订锁不一致，请重新提交片子签发正式锁');
-      return { viewChain: { dir: have.dir, chain: locked } };
-    }
-    const lut = await ensureLut(store.dataDir);
-    if (lut?.fallback && scene) throw new ApiError('env.lock-required', '场景参考镜头需要 Blender 烘焙的正式 agx-mhc 查找表');
-    if (lut && lock.view?.['agx-mhc'] && lock.view['agx-mhc'] !== lut.sha256 && scene) {
-      throw new ApiError('env.lock-required', '当前查找表与修订锁不一致，请重新提交片子签发正式锁');
-    }
-    return { lutPath: lut?.path };
-  }
+  const viewFor = (lock, shots) => pickView(lock, shots, { chain: () => ensureViewChain(store.dataDir), lut: () => ensureLut(store.dataDir) });
 
   const handler = (name, run) => async (cx) => {
     const { job, signal, snapshot } = cx;
