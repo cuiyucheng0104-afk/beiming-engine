@@ -9,7 +9,7 @@
 //        读 BNE_RT_BIN：运行 <exe> --version 解析版本，与锁比对；算可执行文件 sha256，与锁比对（锁里是 null 记 'unlocked'）
 //   node engine/native/rt.mjs render <场景.json> --out <目录> [--at 秒 | --frames a:b] [--seed N] [--size WxH]
 //        在场景文件所在目录 spawn 外部渲染器（颜色 + 深度 + 物体编号 + 视空间法线，std/final 档），日志原样转出；成功后用 readLayers 核对产物
-//        着色器缓存默认放 ASCII 路径（VORK_CACHE_DIR 的值由本命令设置；路径含非 ASCII 字符时 Windows 改放文件系统根下、非 Windows 改放系统临时目录下的 bne-rt-cache）
+//        着色器缓存默认放 ASCII 路径（VORK_CACHE_DIR 的值由本命令设置；路径含非 ASCII 字符时 Windows 改放文件系统根下、非 Windows 改放系统临时目录下按用户隔离的 bne-rt-cache-<用户>）
 //
 // 代码里：
 //   resolveRt({ env, cwd, lock }) → { exe, version, platform, binarySha256, lock, entry, verified, versionText }
@@ -20,8 +20,9 @@
 //   readLayers(dir, frame = 0) → { dir, frame, files: { color, depth, ids, normal, meta }, depthUnit, objectIds, meta }
 //        校验一帧的四个 PNG 与 meta.json 都在，缺哪个报哪个（exit 4，contract.*）
 // 退出码：0 · 2 用法 · 3 渲染器缺失或不合格 · 4 产物不全 · 1 渲染器非 0 退出 · 124 超时。
+import { createHash } from 'node:crypto';
 import { access, constants, mkdir, readFile, realpath, stat } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { basename, dirname, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXIT, bind, exitWith, fail, log, runQuick, sha256File, spawnStream, warn } from './cli.mjs';
@@ -109,17 +110,31 @@ export async function readLayers(dir, frame = 0) {
   return { dir, frame, files, depthUnit: fr.depth_unit_m, objectIds: meta.object_ids ?? [], meta };
 }
 
-// 缓存与输出默认放 ASCII 路径（Windows 中文路径会让部分工具出编码问题）
-function cacheDir(env) {
-  const base = process.platform === 'win32' ? env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local') : env.XDG_CACHE_HOME || join(homedir(), '.cache');
+function userCacheTag(env, { platform = process.platform, uid, username } = {}) {
+  const resolvedUid = uid !== undefined ? uid : (typeof process.getuid === 'function' ? process.getuid() : null);
+  if (platform !== 'win32' && resolvedUid != null && resolvedUid >= 0) return `u${resolvedUid}`;
+  let name = username;
+  if (!name) {
+    try { name = userInfo().username || ''; } catch { name = ''; }
+  }
+  const raw = String(name || env.USERPROFILE || env.LOCALAPPDATA || homedir() || 'default');
+  if (/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(raw)) return `u-${raw.toLowerCase()}`;
+  return `u-${createHash('sha256').update(raw).digest('hex').slice(0, 12)}`;
+}
+
+// 缓存与输出默认放 ASCII 路径（Windows 中文路径会让部分工具出编码问题）；回退目录按用户隔离
+export function cacheDir(env = process.env, { platform = process.platform, uid, username, tempDir, cwd = process.cwd() } = {}) {
+  const base = platform === 'win32' ? env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local') : env.XDG_CACHE_HOME || join(homedir(), '.cache');
   const dir = join(base, 'beiming', 'rt-shader-cache');
   if (!NON_ASCII.test(dir)) return dir;
+  const folder = `bne-rt-cache-${userCacheTag(env, { platform, uid, username })}`;
   let fallback;
-  if (process.platform === 'win32') {
-    fallback = join(parse(process.cwd()).root, 'bne-rt-cache');
+  if (platform === 'win32') {
+    fallback = join(parse(cwd).root, folder);
   } else {
-    const t = join(tmpdir(), 'bne-rt-cache');
-    fallback = NON_ASCII.test(t) ? join('/tmp', 'bne-rt-cache') : t;
+    const root = tempDir || env.TMPDIR || env.TMP || env.TEMP || tmpdir();
+    const t = join(root, folder);
+    fallback = NON_ASCII.test(t) ? join('/tmp', folder) : t;
   }
   warn(`默认缓存路径含非 ASCII 字符（${dir}），改放 ${fallback}`);
   return fallback;
@@ -142,8 +157,9 @@ async function cmdRender(a, scenePath) {
   if (NON_ASCII.test(out)) warn(`输出目录含非 ASCII 字符（${out}），Windows 上部分工具会出编码问题，建议改用 ASCII 路径`);
   const rt = await resolveRt();
   await mkdir(out, { recursive: true });
+  const useDefaultCache = !process.env.VORK_CACHE_DIR;
   const env = { ...process.env, VORK_CACHE_DIR: process.env.VORK_CACHE_DIR || cacheDir(process.env), VORK_NO_UPDATE_NOTIFIER: '1' };
-  await mkdir(env.VORK_CACHE_DIR, { recursive: true });
+  await mkdir(env.VORK_CACHE_DIR, useDefaultCache ? { recursive: true, mode: 0o700 } : { recursive: true });
   const args = renderArgs({ scene: basename(scene), out: out + '/', at: a.at, frames, seed: a.seed, resolution: a.size });
   log(`${rt.exe} ${args.join(' ')}`);
   const r = await spawnStream(rt.exe, args, { cwd: dirname(scene), env, timeoutMs: (a.timeout ?? 1800) * 1000, label: '光追渲染' });
