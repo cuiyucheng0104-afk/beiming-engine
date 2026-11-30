@@ -864,6 +864,8 @@ function sanitizeResultForReport(result, hiddenIdMap = null) {
   };
 }
 
+const SUITE_REPORT = Symbol('suiteReport');
+
 function writeSuiteAtomic(boardDir, names, buildFn) {
   fs.mkdirSync(boardDir, { recursive: true });
   return withFileLock(path.join(boardDir, 'history.json'), (locked) => {
@@ -1069,7 +1071,7 @@ export async function runExamSuite({
   const hiddenIdMap = maskHiddenIds
     ? buildHiddenIdMap([...allQuestions, ...evalResults, ...plan.runs, ...(plan.expectedFailRuns ?? []), ...results])
     : null;
-  const { historyRows } = writeSuiteAtomic(
+  const { historyRows, suiteReport } = writeSuiteAtomic(
     resolvedBoardDir,
     ['board.json', 'history.json', 'index.html', 'suite-report.json'],
     (existingHistory) => {
@@ -1082,7 +1084,7 @@ export async function runExamSuite({
         ...(existingHistory.length ? { history: existingHistory } : {}),
         ...(maskHiddenIds ? { maskHiddenIds: true } : {}),
       });
-      const history = appendBoardHistory(existingHistory, board);
+      const history = appendBoardHistory(existingHistory, board, maskHiddenIds ? { hiddenIdMap } : undefined);
       const boardWithHistory = { ...board, format: BOARD_FORMAT, history };
       const html = renderBoardHtml(boardWithHistory);
       const summary = { ...baseSummary, historyRows: history.length };
@@ -1105,7 +1107,7 @@ export async function runExamSuite({
         throw contractError('contract.leak-detected', `suite-report.json 检测到 ${leaks.length} 处泄露`, '检查脱敏投影');
       }
       return {
-        meta: { historyRows: history.length },
+        meta: { historyRows: history.length, suiteReport },
         contents: {
           'board.json': `${JSON.stringify(boardWithHistory, null, 2)}\n`,
           'history.json': `${JSON.stringify(history, null, 2)}\n`,
@@ -1123,7 +1125,7 @@ export async function runExamSuite({
     suiteReport: path.join(resolvedBoardDir, 'suite-report.json'),
   };
 
-  return {
+  const out = {
     format: SUITE_FORMAT,
     mode,
     asOf,
@@ -1132,6 +1134,8 @@ export async function runExamSuite({
     summary: { ...baseSummary, historyRows },
     outputs,
   };
+  Object.defineProperty(out, SUITE_REPORT, { value: suiteReport });
+  return out;
 }
 
 function wrapCliError(err) {
@@ -1206,9 +1210,7 @@ const MINI = {
         priors: opts.priors,
         maskHiddenIds: Boolean(opts['mask-hidden-ids']),
       });
-      const data = opts['mask-hidden-ids']
-        ? JSON.parse(fs.readFileSync(res.outputs.suiteReport, 'utf8'))
-        : res;
+      const data = opts['mask-hidden-ids'] ? res[SUITE_REPORT] : res;
       return {
         data,
         outputs: Object.values(data.outputs),
@@ -1321,7 +1323,7 @@ async function runFullCli({ opts }, ctx, mode) {
     });
     const label = mode === 'full-4' ? '全卷四' : mode === 'full-3' ? '全卷三' : mode === 'full-2' ? '全卷二' : '全卷一';
     const data = (mode === 'full-2' || mode === 'full-3' || mode === 'full-4' || opts['mask-hidden-ids'])
-      ? JSON.parse(fs.readFileSync(res.outputs.suiteReport, 'utf8'))
+      ? res[SUITE_REPORT]
       : res;
     return {
       data,

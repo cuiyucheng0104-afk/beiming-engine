@@ -606,3 +606,57 @@ test('runner CLI 收到 SIGTERM 时经 killAll 清理 detached 做题子进程�
   assert.equal(alive, false, 'runner CLI 收到 SIGTERM 后 detached 做题子进程必须已终止');
 });
 
+test('exec.mjs 超时后父进程早退关闭管道但进程组仍有忽略 SIGTERM 的子进程时，保留兜底 SIGKILL 将其清理', { skip: !POSIX && 'POSIX 进程组兜底强杀测试' }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'beiming-exec-pgkill-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const childPidFile = join(dir, 'grandchild.pid');
+  const grandchildScript = join(dir, 'grandchild.mjs');
+  const parentScript = join(dir, 'parent.mjs');
+
+  await writeFile(grandchildScript, `
+    import fs from 'node:fs';
+    process.on('SIGTERM', () => {});
+    fs.writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));
+    setTimeout(() => {}, 60_000);
+  `);
+  await writeFile(parentScript, `
+    import { spawn } from 'node:child_process';
+    const gc = spawn(process.execPath, [${JSON.stringify(grandchildScript)}], { stdio: 'ignore' });
+    gc.unref();
+    process.on('SIGTERM', () => process.exit(0));
+    setTimeout(() => {}, 60_000);
+  `);
+
+  const { runTool, killAll } = await import('./session/exec.mjs');
+  let grandchildPid = null;
+  t.after(() => {
+    killAll();
+    if (grandchildPid) {
+      try { process.kill(grandchildPid, 'SIGKILL'); } catch {}
+    }
+  });
+
+  const res = await runTool(process.execPath, [parentScript], { timeoutMs: 250, killGraceMs: 200 });
+  assert.equal(res.timedOut, true);
+
+  assert.ok(existsSync(childPidFile), '孙进程应已启动并写入 PID');
+  grandchildPid = Number.parseInt(readFileSync(childPidFile, 'utf8').trim(), 10);
+  assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
+
+  // 等待超过 killGraceMs 后，兜底 SIGKILL 必须已将忽略 SIGTERM 的孙进程清理
+  let alive = true;
+  for (let i = 0; i < 30; i += 1) {
+    try {
+      process.kill(grandchildPid, 0);
+    } catch (err) {
+      if (err?.code === 'ESRCH') {
+        alive = false;
+        break;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.equal(alive, false, '父进程关闭管道后，忽略 SIGTERM 的同组孙进程仍须被兜底 SIGKILL 清理');
+});
+
+

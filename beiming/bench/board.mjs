@@ -401,7 +401,7 @@ function buildMatrix({ asOf, questions, results, cards, caps, previous, maskHidd
     .map((value) => ({ [name]: value, ...stat(rows.flatMap((row) => row.cells.filter((_, i) => columns[i][name] === value))) }));
   const { mean: overallMean, scoredCells } = stat(all);
   return {
-    sorted, idMap, calibrationChanges,
+    sorted, idMap, hiddenIdMap, calibrationChanges,
     matrix: {
       unsupportedReason: UNSUPPORTED_REASON,
       columns: columns.map((column, i) => ({ ...column, ...stat(rows.map((row) => row.cells[i])) })),
@@ -1038,6 +1038,49 @@ function diffCalibration(prevCal, curCal, curAsOf) {
   }).map((c) => c.questionId);
 }
 
+function normalizeHiddenIdMap(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (raw instanceof Map) {
+    const out = new Map();
+    for (const [k, v] of raw) out.set(text(k, 'hiddenIdMap 键'), text(v, 'hiddenIdMap 值'));
+    return out;
+  }
+  const plain = obj(intake(raw, 'hiddenIdMap'), 'hiddenIdMap');
+  const out = new Map();
+  for (const [k, v] of Object.entries(plain)) out.set(text(k, 'hiddenIdMap 键'), text(v, 'hiddenIdMap 值'));
+  return out;
+}
+
+function maskHistoryRows(rows, hiddenIdMap) {
+  if (!hiddenIdMap || hiddenIdMap.size === 0) return rows;
+  const maskId = (id) => (hiddenIdMap.has(id) ? hiddenIdMap.get(id) : id);
+  return rows.map((row) => {
+    let next = row;
+    if (Array.isArray(row.calibration)) {
+      const byId = new Map();
+      for (const cal of row.calibration) {
+        if (!isObj(cal)) continue;
+        const mappedId = maskId(cal.questionId);
+        byId.set(mappedId, { ...cal, questionId: mappedId });
+      }
+      next = { ...next, calibration: [...byId.values()] };
+    }
+    if (Array.isArray(row.calibrationChanged)) {
+      const seen = new Set();
+      const maskedChanged = [];
+      for (const id of row.calibrationChanged) {
+        const mappedId = maskId(id);
+        if (!seen.has(mappedId)) {
+          seen.add(mappedId);
+          maskedChanged.push(mappedId);
+        }
+      }
+      next = { ...next, calibrationChanged: maskedChanged };
+    }
+    return next;
+  });
+}
+
 function upsert(rows, row) {
   const sorted = [...rows.filter((old) => old.asOf !== row.asOf), row].sort((a, b) => cmp(a.asOf, b.asOf));
   return sorted.map((cur, i) => {
@@ -1100,7 +1143,7 @@ export function buildBoard(inputs) {
   const earlier = readHistory(input.history, '/history');
   // 和前一天（不是当天上一次）比校准：同一天重跑结果不变
   const previous = earlier.filter((row) => row.asOf < asOf).sort((a, b) => cmp(a.asOf, b.asOf)).at(-1);
-  const { matrix, sorted, idMap, calibrationChanges } = buildMatrix({ asOf, questions: readQuestions(input.questions), results: readResults(input.results), cards, caps: readCapabilities(input.sourceCapabilities), previous, maskHiddenIds });
+  const { matrix, sorted, idMap, hiddenIdMap, calibrationChanges } = buildMatrix({ asOf, questions: readQuestions(input.questions), results: readResults(input.results), cards, caps: readCapabilities(input.sourceCapabilities), previous, maskHiddenIds });
   const rebuild = input.rebuild === undefined ? emptyObj() : only(obj(input.rebuild, '/rebuild'), ['exact', 'tolerance', 'nightlyLegacy'], '/rebuild');
   const scoreboardMetric = readScoreboardMetric(input.scoreboardMetric);
   const coreFrameShare = readFrameMeta(input.frameMeta);
@@ -1130,17 +1173,25 @@ export function buildBoard(inputs) {
     ...(coreVsCycles ? { coreVsCycles } : {}),
   };
   const datedIds = new Set(sorted.filter((q) => q.calibration?.updatedAt === asOf).map((q) => idMap.get(q.id) ?? q.id));
-  return freezeOut({ ...board, history: upsert(earlier, historyRow(board, datedIds)) });
+  const normalizedEarlier = maskHiddenIds ? maskHistoryRows(earlier, hiddenIdMap) : earlier;
+  return freezeOut({ ...board, history: upsert(normalizedEarlier, historyRow(board, datedIds)) });
 }
 
 /** 把看板当天的摘要行并进历史：同一天覆盖，不同天追加，按日期升序。回新数组（深冻结），不改传入的。 */
-export function appendBoardHistory(history, board) {
+export function appendBoardHistory(history, board, options) {
   const rows = readHistory(intake(history, '历史'), '历史');
   const checked = checkBoard(board);
+  let hiddenIdMap = null;
+  if (options !== undefined) {
+    if (!isObj(options)) bad('options 必须是对象');
+    only(options, ['hiddenIdMap'], 'options');
+    hiddenIdMap = normalizeHiddenIdMap(options.hiddenIdMap);
+  }
   const datedIds = datedCalibrationIds(checked);
   const today = shaped(() => historyRow(checked, datedIds));
   readHistory(toPlain([today]), '当日摘要');
-  return freezeOut(upsert(rows, today));
+  const normalizedRows = hiddenIdMap ? maskHistoryRows(rows, hiddenIdMap) : rows;
+  return freezeOut(upsert(normalizedRows, today));
 }
 
 /* ---------------- 静态页 ---------------- */

@@ -418,47 +418,19 @@ export function evaluate(inputs, params = {}, size) {
   return out;
 }
 
-function resolveFps(fps) {
-  if (typeof fps === 'number') {
-    return Number.isFinite(fps) && fps > 0 ? fps : 60;
-  }
-  if (typeof fps === 'string') {
-    const trimmed = fps.trim();
-    const match = /^([0-9]+(?:\.[0-9]+)?)\s*\/\s*([0-9]+(?:\.[0-9]+)?)$/.exec(trimmed);
-    if (match) {
-      const num = Number(match[1]);
-      const den = Number(match[2]);
-      if (Number.isFinite(num) && Number.isFinite(den) && num > 0 && den > 0) {
-        return num / den;
-      }
-    }
-    const parsed = Number(trimmed);
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
-  }
-  return 60;
-}
-
 /** 合成一侧的标准 create 句柄（CF2 要求 comp 落点使用 shape: 'create'） */
 export function create(ctx = {}, params = {}) {
-  const base = Object.freeze({
-    ...DEFAULT_GRADE_PARAMS,
-    ...params,
-    shaftColor: Object.freeze([...(params.shaftColor ?? DEFAULT_GRADE_PARAMS.shaftColor)]),
-    ring: Object.freeze([...(params.ring ?? DEFAULT_GRADE_PARAMS.ring)]),
-    ringShape: Object.freeze([...(params.ringShape ?? DEFAULT_GRADE_PARAMS.ringShape)]),
-    shadowTint: Object.freeze([...(params.shadowTint ?? DEFAULT_GRADE_PARAMS.shadowTint)]),
-    highlightTint: Object.freeze([...(params.highlightTint ?? DEFAULT_GRADE_PARAMS.highlightTint)]),
-  });
+  const base = { ...DEFAULT_GRADE_PARAMS, ...params };
   let frame = 0;
   let subFrame = 0;
   let overrides = {};
-  const fps = resolveFps(ctx.fps);
+  const fps = typeof ctx.fps === 'number' && ctx.fps > 0 ? ctx.fps : 60;
 
   return {
     apply(f, sub = 0, state = null) {
       frame = f;
       subFrame = sub;
-      overrides = state && typeof state === 'object' ? { ...state } : {};
+      if (state && typeof state === 'object') overrides = state;
     },
     object: {
       grade(inputs, size, extra = {}) {

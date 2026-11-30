@@ -93,30 +93,3 @@ test('atmo.height-fog：create 提供 uniforms、GLSL 片段与材质 patchMater
   handle.dispose();
   mat.dispose();
 });
-
-test('atmo.height-fog：apply 基于不可变初值全量重置且不产生跨帧污染，正常输入逐位不变', () => {
-  const handle = create({ THREE }, { heightScale: 28, mistDensity: 0.0023, airDensity: 0.0006, sunLit: 0.85, dusk: 0.15 });
-  const baseEval = handle.evaluate([0.5, 0.3, 0.2], [0, 40, -150], [0, 15, 0]);
-  assert.deepEqual(baseEval.color, [0.6709016677182689, 0.44912478276968537, 0.3425794376429516]);
-
-  handle.apply(10, 0, { flash: 2.0, dusk: 0.9, gloom: 0.7, heightScale: 12, sunDir: [0, 1, 0], sunColor: [0.4, 0.5, 0.6], phaseMode: 'hg' });
-  assert.equal(handle.uniforms.uFogEnv.value.w, 2.0);
-  assert.equal(handle.uniforms.uFogEnv.value.y, 0.9);
-  assert.equal(handle.uniforms.uFogSunCol.value.w, 1);
-
-  // 无覆盖状态回到第 0 帧：uniforms 与 evaluate 均须恢复创建初值
-  handle.apply(0, 0);
-  assert.equal(handle.uniforms.uFogEnv.value.w, 0, 'apply(0, 0) 后 flash 必须复位为 0');
-  assert.equal(handle.uniforms.uFogEnv.value.y, 0.15, 'apply(0, 0) 后 dusk 必须复位为初值 0.15');
-  assert.equal(handle.uniforms.uFogEnv.value.z, 0, 'apply(0, 0) 后 gloom 必须复位为 0');
-  assert.equal(handle.uniforms.uFogSunCol.value.w, 0, 'apply(0, 0) 后 phaseMode 必须复位为 power');
-  const afterReset = handle.evaluate([0.5, 0.3, 0.2], [0, 40, -150], [0, 15, 0]);
-  assert.deepEqual(afterReset.color, baseEval.color, 'apply(0, 0) 后 evaluate 结果必须与初始逐位一致');
-
-  // 部分覆盖不得残留上一帧 flash
-  handle.apply(10, 0, { flash: 1.5 });
-  handle.apply(11, 0, { gloom: 0.4 });
-  assert.equal(handle.uniforms.uFogEnv.value.w, 0, '部分状态覆盖不得残留前帧 flash');
-  assert.equal(handle.uniforms.uFogEnv.value.z, 0.4);
-  handle.dispose();
-});

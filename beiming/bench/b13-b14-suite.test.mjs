@@ -730,4 +730,103 @@ test('suite CLI 收到 SIGTERM 时经 killAll 清理 detached 做题子进程，
   assert.equal(alive, false, 'suite CLI 收到 SIGTERM 后 detached 做题子进程必须已终止');
 });
 
+test('suite 从未掩码输出目录切换到 --mask-hidden-ids 后，新旧历史与全部输出文件零原隐藏题号泄露', async (t) => {
+  const root = makeTempDir(t, 'beiming-suite-mask-switch-');
+  const qDir = path.join(root, 'questions');
+  const hiddenDir = path.join(root, 'hidden');
+  const evalRoot = path.join(root, 'evals');
+  const boardDir = path.join(root, 'board');
+  fs.mkdirSync(qDir);
+  fs.mkdirSync(hiddenDir);
+  fs.mkdirSync(evalRoot);
+
+  const base29 = JSON.parse(fs.readFileSync(path.join(QUESTIONS_DIR, 'level-1/29-1.json'), 'utf8'));
+  const pubQ = {
+    ...structuredClone(base29),
+    id: '29-1',
+    level: 1,
+    flags: { hidden: false, expectedFail: false, blockedBy: [] },
+    calibration: { status: 'calibrated', source: 'B7 测试', noiseFloor: 0, version: 1 },
+  };
+  delete pubQ.refs;
+  fs.writeFileSync(path.join(qDir, '29-1.json'), JSON.stringify(pubQ, null, 2));
+
+  const writeHidden = (id, version) => {
+    const hq = {
+      ...structuredClone(base29),
+      id,
+      level: 2,
+      title: `SECRET-${id}`,
+      flags: { hidden: true, expectedFail: false, blockedBy: [] },
+      calibration: { status: 'calibrated', source: 'B7 测试', noiseFloor: 0, version },
+    };
+    delete hq.refs;
+    fs.writeFileSync(path.join(hiddenDir, `${id}.json`), JSON.stringify(hq, null, 2));
+  };
+  const hiddenIds = ['91-1', '91-2', '91-3'];
+  for (const id of hiddenIds) writeHidden(id, 1);
+
+  const noopSolver = path.join(root, 'noop-solver.mjs');
+  fs.writeFileSync(noopSolver, 'process.exit(0);\n');
+
+  // 第 1 天：未掩码运行，history.json 与 board.json 会记下原始隐藏题号的校准记录
+  const day1 = spawnSync(process.execPath, [
+    SUITE_CLI,
+    'full-1',
+    '--as-of', '2026-11-25',
+    '--questions-dir', qDir,
+    '--hidden-dir', hiddenDir,
+    '--eval-root', evalRoot,
+    '--board-dir', boardDir,
+    '--hidden-count', '3',
+    '--models', 'family-a,family-b',
+    '--solver-cmd', `"${process.execPath}" "${noopSolver}"`,
+    '--json',
+  ], { cwd: REPO, encoding: 'utf8' });
+  assert.equal(day1.status, 0, day1.stderr);
+  assert.ok(fs.readFileSync(path.join(boardDir, 'history.json'), 'utf8').includes('91-1'));
+
+  // 第 2 天：更新 91-2 校准版本，在同一个 boardDir 加 --mask-hidden-ids 重跑
+  writeHidden('91-2', 2);
+  const day2 = spawnSync(process.execPath, [
+    SUITE_CLI,
+    'full-1',
+    '--as-of', '2026-11-26',
+    '--questions-dir', qDir,
+    '--hidden-dir', hiddenDir,
+    '--eval-root', evalRoot,
+    '--board-dir', boardDir,
+    '--hidden-count', '3',
+    '--models', 'family-a,family-b',
+    '--solver-cmd', `"${process.execPath}" "${noopSolver}"`,
+    '--mask-hidden-ids',
+    '--json',
+  ], { cwd: REPO, encoding: 'utf8' });
+  assert.equal(day2.status, 0, day2.stderr);
+
+  // 检查全部输出文件与 CLI stdout 搜不到任何一个隐藏题的原题号
+  const cliOut = day2.stdout;
+  for (const rawId of hiddenIds) {
+    assert.equal(cliOut.includes(rawId), false, `CLI --json 输出不得泄露原隐藏题号 ${rawId}`);
+  }
+  for (const fileName of fs.readdirSync(boardDir)) {
+    const full = path.join(boardDir, fileName);
+    if (!fs.statSync(full).isFile()) continue;
+    const text = fs.readFileSync(full, 'utf8');
+    for (const rawId of hiddenIds) {
+      assert.equal(text.includes(rawId), false, `${fileName} 切换掩码后不得泄露原隐藏题号 ${rawId}`);
+    }
+  }
+  const board = JSON.parse(fs.readFileSync(path.join(boardDir, 'board.json'), 'utf8'));
+  const history = JSON.parse(fs.readFileSync(path.join(boardDir, 'history.json'), 'utf8'));
+  assert.equal(history.length, 2);
+  assert.deepEqual(board.history, history);
+  assert.deepEqual(
+    history[0].calibration.map((c) => c.questionId),
+    ['29-1', 'hidden-L2-1', 'hidden-L2-2', 'hidden-L2-3'],
+  );
+  assert.deepEqual(history[1].calibrationChanged, ['hidden-L2-2']);
+});
+
+
 

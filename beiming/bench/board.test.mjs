@@ -1373,4 +1373,105 @@ test('buildHiddenIdMap 与 buildBoard 共用码点排序编号：同级大写排
   assert.equal(byId.get('hidden-L1-2'), 0);
 });
 
+test('从未掩码历史目录切到 --mask-hidden-ids 时，新旧全部历史的 calibration 与 calibrationChanged 统一掩码且零原题号泄露', (t) => {
+  // 1) 纯函数路径：第 1 天未掩码（带隐藏题校准记录），第 2 天开启 maskHiddenIds
+  const pub = question('1-1', 1, { calibration: { version: 1, status: 'calibrated', updatedAt: '2026-11-25' } });
+  const hidA = question('hid-alpha-91', 2, {
+    flags: { hidden: true, expectedFail: false, blockedBy: [] },
+    calibration: { version: 1, status: 'calibrated', updatedAt: '2026-11-25' },
+  });
+  const hidB = question('hid-beta-92', 2, {
+    flags: { hidden: true, expectedFail: false, blockedBy: [] },
+    calibration: { version: 1, status: 'calibrated', updatedAt: '2026-11-25' },
+  });
+  const day1Unmasked = buildBoard({
+    asOf: '2026-11-25',
+    questions: [pub, hidA, hidB],
+    results: [
+      result('1-1', 'three', 'm1', 'pass', 1, { level: 1 }),
+      result('hid-alpha-91', 'three', 'm1', 'pass', 1, { level: 2, visibility: 'hidden' }),
+      result('hid-beta-92', 'three', 'm1', 'fail', 0, { level: 2, visibility: 'hidden' }),
+    ],
+  });
+  assert.ok(JSON.stringify(day1Unmasked.history).includes('hid-alpha-91'));
+
+  const hidBUpdated = question('hid-beta-92', 2, {
+    flags: { hidden: true, expectedFail: false, blockedBy: [] },
+    calibration: { version: 2, status: 'calibrated', updatedAt: '2026-11-26' },
+  });
+  const day2Masked = buildBoard({
+    asOf: '2026-11-26',
+    questions: [pub, hidA, hidBUpdated],
+    results: [
+      result('1-1', 'three', 'm1', 'pass', 1, { level: 1 }),
+      result('hid-alpha-91', 'three', 'm1', 'pass', 1, { level: 2, visibility: 'hidden' }),
+      result('hid-beta-92', 'three', 'm1', 'pass', 1, { level: 2, visibility: 'hidden' }),
+    ],
+    history: day1Unmasked.history,
+    maskHiddenIds: true,
+  });
+  const day2Text = JSON.stringify(day2Masked) + renderBoardHtml(day2Masked);
+  for (const rawId of ['hid-alpha-91', 'hid-beta-92']) {
+    assert.equal(day2Text.includes(rawId), false, `开启掩码后 board 与 HTML 不得泄露旧历史隐藏题号 ${rawId}`);
+  }
+  assert.deepEqual(
+    day2Masked.history[0].calibration.map((c) => c.questionId),
+    ['1-1', 'hidden-L2-1', 'hidden-L2-2'],
+  );
+  assert.deepEqual(day2Masked.history[0].calibrationChanged, ['1-1', 'hidden-L2-1', 'hidden-L2-2']);
+  assert.deepEqual(day2Masked.history[1].calibrationChanged, ['hidden-L2-2']);
+
+  // appendBoardHistory 传入同一张映射表时同样掩码旧历史
+  const appended = appendBoardHistory(day1Unmasked.history, day2Masked, {
+    hiddenIdMap: new Map([['hid-alpha-91', 'hidden-L2-1'], ['hid-beta-92', 'hidden-L2-2']]),
+  });
+  assert.deepEqual(appended, day2Masked.history);
+  assert.equal(JSON.stringify(appended).includes('hid-alpha-91'), false);
+  assert.equal(JSON.stringify(appended).includes('hid-beta-92'), false);
+
+  // 2) CLI 路径：第 1 天未掩码写盘，第 2 天对同一 --out-dir 加 --mask-hidden-ids 重跑
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-b9-mask-switch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const qDir = join(dir, 'questions');
+  const outDir = join(dir, 'out');
+  mkdirSync(qDir, { recursive: true });
+  const base29 = JSON.parse(readFileSync(join(REPO, 'beiming/bench/questions/level-1/29-1.json'), 'utf8'));
+  const makeFileQ = (id, level, hidden, calVersion) => {
+    const q = {
+      ...structuredClone(base29),
+      id,
+      level,
+      title: hidden ? `SECRET-${id}` : `PUBLIC-${id}`,
+      flags: { hidden, expectedFail: false, blockedBy: [] },
+      calibration: { status: 'calibrated', source: 'B7 测试', noiseFloor: 0, version: calVersion },
+    };
+    delete q.refs;
+    return q;
+  };
+  writeFileSync(join(qDir, '29-1.json'), JSON.stringify(makeFileQ('29-1', 1, false, 1), null, 2));
+  writeFileSync(join(qDir, '91-1.json'), JSON.stringify(makeFileQ('91-1', 2, true, 1), null, 2));
+  writeFileSync(join(qDir, '91-2.json'), JSON.stringify(makeFileQ('91-2', 2, true, 1), null, 2));
+
+  const r1 = run(['build', '--as-of', '2026-11-25', '--out-dir', outDir, '--questions-dir', qDir]);
+  assert.equal(r1.code, 0, r1.stderr);
+  assert.ok(readFileSync(join(outDir, 'history.json'), 'utf8').includes('91-1'));
+
+  // 第 2 天更新 91-2 校准版本并切换 --mask-hidden-ids
+  writeFileSync(join(qDir, '91-2.json'), JSON.stringify(makeFileQ('91-2', 2, true, 2), null, 2));
+  const r2 = run(['build', '--as-of', '2026-11-26', '--out-dir', outDir, '--questions-dir', qDir, '--mask-hidden-ids']);
+  assert.equal(r2.code, 0, r2.stderr);
+
+  for (const name of ['board.json', 'history.json', 'index.html']) {
+    const content = readFileSync(join(outDir, name), 'utf8');
+    for (const rawId of ['91-1', '91-2']) {
+      assert.equal(content.includes(rawId), false, `${name} 切换掩码后不得残留原隐藏题号 ${rawId}`);
+    }
+  }
+  const finalHistory = JSON.parse(readFileSync(join(outDir, 'history.json'), 'utf8'));
+  assert.equal(finalHistory.length, 2);
+  assert.deepEqual(finalHistory[0].calibration.map((c) => c.questionId), ['29-1', 'hidden-L2-1', 'hidden-L2-2']);
+  assert.deepEqual(finalHistory[1].calibrationChanged, ['hidden-L2-2']);
+});
+
+
 

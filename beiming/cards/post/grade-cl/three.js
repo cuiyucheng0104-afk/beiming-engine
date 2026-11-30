@@ -143,83 +143,43 @@ function buildDefines(mode) {
   return mode === 'triangular' ? { GRADE_DITHER_TRIANGULAR: '' } : {};
 }
 
-function resolveFps(fps) {
-  if (typeof fps === 'number') {
-    return Number.isFinite(fps) && fps > 0 ? fps : 60;
-  }
-  if (typeof fps === 'string') {
-    const trimmed = fps.trim();
-    const match = /^([0-9]+(?:\.[0-9]+)?)\s*\/\s*([0-9]+(?:\.[0-9]+)?)$/.exec(trimmed);
-    if (match) {
-      const num = Number(match[1]);
-      const den = Number(match[2]);
-      if (Number.isFinite(num) && Number.isFinite(den) && num > 0 && den > 0) {
-        return num / den;
-      }
-    }
-    const parsed = Number(trimmed);
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
-  }
-  return 60;
-}
-
 export function create(ctx, params = {}) {
   const { THREE, size = [1920, 1080] } = ctx;
   if (!THREE) throw Object.assign(new TypeError('post.grade-cl 需要 ctx.THREE'), { code: 'usage.bad-argument' });
 
-  const init = Object.freeze({
-    shadowTint: Object.freeze([...(params.shadowTint ?? [-0.002, 0.003, 0.012])]),
-    highlightTint: Object.freeze([...(params.highlightTint ?? [0.014, 0.006, -0.010])]),
-    shaftColor: Object.freeze([...(params.shaftColor ?? [0, 0, 0])]),
-    ring: Object.freeze([...(params.ring ?? [0.5, 0.5, 0, 0])]),
-    ringShape: Object.freeze([...(params.ringShape ?? [1, 1, 0, 0.05])]),
-    ditherMode: params.ditherMode ?? 'hash',
-    bloom: params.bloom ?? 0.06,
-    god: params.god ?? 0.55,
-    exposure: params.exposure ?? 1.0,
-    fade: params.fade ?? 1.0,
-    vignette: params.vignette ?? 0.42,
-    caBase: params.caBase ?? 0.006,
-    time: params.time ?? 0.0,
-    shake: params.shake ?? 0.0,
-    flash: params.flash ?? 0.0,
-    kick: params.kick ?? 0.0,
-    fringe: params.fringe ?? 0.0,
-    saturation: params.saturation ?? 1.06,
-    contrast: params.contrast ?? 0.44,
-    invGamma: 1.0 / (params.gamma ?? 2.2),
-    grain: params.grain ?? 0.018,
-  });
-
-  let currentGrain = init.grain;
-  let currentDitherMode = init.ditherMode;
+  const shadowTint = params.shadowTint ?? [-0.002, 0.003, 0.012];
+  const highlightTint = params.highlightTint ?? [0.014, 0.006, -0.010];
+  const shaftColor = params.shaftColor ?? [0, 0, 0];
+  const ring = params.ring ?? [0.5, 0.5, 0, 0];
+  const ringS = params.ringShape ?? [1, 1, 0, 0.05];
+  const mode0 = params.ditherMode ?? 'hash';
 
   const uniforms = {
     tC: { value: null },
     tB: { value: null },
     tG: { value: null },
     tS: { value: null },
-    uShaftC: { value: new THREE.Vector3(init.shaftColor[0], init.shaftColor[1], init.shaftColor[2]) },
-    uShadowTint: { value: new THREE.Vector3(init.shadowTint[0], init.shadowTint[1], init.shadowTint[2]) },
-    uHighlightTint: { value: new THREE.Vector3(init.highlightTint[0], init.highlightTint[1], init.highlightTint[2]) },
+    uShaftC: { value: new THREE.Vector3(shaftColor[0], shaftColor[1], shaftColor[2]) },
+    uShadowTint: { value: new THREE.Vector3(shadowTint[0], shadowTint[1], shadowTint[2]) },
+    uHighlightTint: { value: new THREE.Vector3(highlightTint[0], highlightTint[1], highlightTint[2]) },
     uRes: { value: new THREE.Vector2(size[0], size[1]) },
-    uRing: { value: new THREE.Vector4(init.ring[0], init.ring[1], init.ring[2], init.ring[3]) },
-    uRingS: { value: new THREE.Vector4(init.ringShape[0], init.ringShape[1], init.ringShape[2], init.ringShape[3]) },
-    uBloom: { value: init.bloom },
-    uGod: { value: init.god },
-    uExp: { value: init.exposure },
-    uFade: { value: init.fade },
-    uVignette: { value: init.vignette },
-    uCaBase: { value: init.caBase },
-    uTime: { value: init.time },
-    uShake: { value: init.shake },
-    uFlash: { value: init.flash },
-    uKick: { value: init.kick },
-    uFringe: { value: init.fringe },
-    uSaturation: { value: init.saturation },
-    uContrast: { value: init.contrast },
-    uInvGamma: { value: init.invGamma },
-    uGrain: { value: init.ditherMode === 'none' ? 0.0 : init.grain },
+    uRing: { value: new THREE.Vector4(ring[0], ring[1], ring[2], ring[3]) },
+    uRingS: { value: new THREE.Vector4(ringS[0], ringS[1], ringS[2], ringS[3]) },
+    uBloom: { value: params.bloom ?? 0.06 },
+    uGod: { value: params.god ?? 0.55 },
+    uExp: { value: params.exposure ?? 1.0 },
+    uFade: { value: params.fade ?? 1.0 },
+    uVignette: { value: params.vignette ?? 0.42 },
+    uCaBase: { value: params.caBase ?? 0.006 },
+    uTime: { value: params.time ?? 0.0 },
+    uShake: { value: params.shake ?? 0.0 },
+    uFlash: { value: params.flash ?? 0.0 },
+    uKick: { value: params.kick ?? 0.0 },
+    uFringe: { value: params.fringe ?? 0.0 },
+    uSaturation: { value: params.saturation ?? 1.06 },
+    uContrast: { value: params.contrast ?? 0.44 },
+    uInvGamma: { value: 1.0 / (params.gamma ?? 2.2) },
+    uGrain: { value: mode0 === 'none' ? 0.0 : (params.grain ?? 0.018) },
     uUseLensFx: { value: 0.0 },
     uHasBloom: { value: 1.0 },
     uHasGod: { value: 0.0 },
@@ -242,7 +202,7 @@ export function create(ctx, params = {}) {
   geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3));
   const material = new THREE.ShaderMaterial({
     uniforms,
-    defines: buildDefines(init.ditherMode),
+    defines: buildDefines(mode0),
     vertexShader: VERTEX_SHADER,
     fragmentShader: FRAGMENT_SHADER,
     blending: THREE.NoBlending,
@@ -256,40 +216,6 @@ export function create(ctx, params = {}) {
   mesh.frustumCulled = false;
   mesh.onBeforeRender = syncFlags;
 
-  function syncDither(mode) {
-    currentDitherMode = mode;
-    uniforms.uGrain.value = currentDitherMode === 'none' ? 0.0 : currentGrain;
-    const next = buildDefines(currentDitherMode);
-    if (Boolean(material.defines?.GRADE_DITHER_TRIANGULAR !== undefined) !== Boolean(next.GRADE_DITHER_TRIANGULAR !== undefined)) {
-      material.defines = next;
-      material.needsUpdate = true;
-    }
-  }
-
-  function resetState() {
-    uniforms.uShaftC.value.set(init.shaftColor[0], init.shaftColor[1], init.shaftColor[2]);
-    uniforms.uShadowTint.value.set(init.shadowTint[0], init.shadowTint[1], init.shadowTint[2]);
-    uniforms.uHighlightTint.value.set(init.highlightTint[0], init.highlightTint[1], init.highlightTint[2]);
-    uniforms.uRing.value.set(init.ring[0], init.ring[1], init.ring[2], init.ring[3]);
-    uniforms.uRingS.value.set(init.ringShape[0], init.ringShape[1], init.ringShape[2], init.ringShape[3]);
-    uniforms.uBloom.value = init.bloom;
-    uniforms.uGod.value = init.god;
-    uniforms.uExp.value = init.exposure;
-    uniforms.uFade.value = init.fade;
-    uniforms.uVignette.value = init.vignette;
-    uniforms.uCaBase.value = init.caBase;
-    uniforms.uTime.value = init.time;
-    uniforms.uShake.value = init.shake;
-    uniforms.uFlash.value = init.flash;
-    uniforms.uKick.value = init.kick;
-    uniforms.uFringe.value = init.fringe;
-    uniforms.uSaturation.value = init.saturation;
-    uniforms.uContrast.value = init.contrast;
-    uniforms.uInvGamma.value = init.invGamma;
-    currentGrain = init.grain;
-    syncDither(init.ditherMode);
-  }
-
   function setState(st = {}) {
     if (st.exposure !== undefined) uniforms.uExp.value = st.exposure;
     if (st.bloom !== undefined) uniforms.uBloom.value = st.bloom;
@@ -301,11 +227,14 @@ export function create(ctx, params = {}) {
     if (st.fade !== undefined) uniforms.uFade.value = st.fade;
     if (st.shake !== undefined) uniforms.uShake.value = st.shake;
     if (st.time !== undefined) uniforms.uTime.value = st.time;
-    if (st.grain !== undefined) currentGrain = st.grain;
+    if (st.grain !== undefined) uniforms.uGrain.value = st.grain;
     if (st.ditherMode !== undefined) {
-      syncDither(st.ditherMode);
-    } else if (st.grain !== undefined) {
-      uniforms.uGrain.value = currentDitherMode === 'none' ? 0.0 : currentGrain;
+      if (st.ditherMode === 'none') uniforms.uGrain.value = 0;
+      const next = buildDefines(st.ditherMode);
+      if (Boolean(material.defines?.GRADE_DITHER_TRIANGULAR !== undefined) !== Boolean(next.GRADE_DITHER_TRIANGULAR !== undefined)) {
+        material.defines = next;
+        material.needsUpdate = true;
+      }
     }
     if (Array.isArray(st.shaftColor)) uniforms.uShaftC.value.set(st.shaftColor[0], st.shaftColor[1], st.shaftColor[2]);
     const lens = st.lens ?? st;
@@ -328,11 +257,9 @@ export function create(ctx, params = {}) {
       uniforms.uRes.value.set(w, h);
     },
     apply(f, sub = 0, state = null) {
-      resetState();
-      const fps = resolveFps(ctx.fps);
+      const fps = typeof ctx.fps === 'number' && ctx.fps > 0 ? ctx.fps : 60;
       uniforms.uTime.value = (f + sub) / fps;
       if (state) setState(state);
-      else syncFlags();
     },
     dispose() {
       geometry.dispose();

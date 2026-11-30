@@ -9,6 +9,16 @@ import { spawn, spawnSync } from 'node:child_process';
 
 const active = new Map();
 
+function isGroupAlive(pid) {
+  if (!pid || process.platform === 'win32') return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
 function killTree(child, signal = 'SIGTERM') {
   if (!child?.pid) return;
   if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
@@ -25,7 +35,7 @@ export function killAll() {
   active.clear();
 }
 
-export function runTool(cmd, args, { cwd, timeoutMs = 10 * 60 * 1000, env = process.env, input = null } = {}) {
+export function runTool(cmd, args, { cwd, timeoutMs = 10 * 60 * 1000, killGraceMs = 5000, env = process.env, input = null } = {}) {
   return new Promise(resolve => {
     let stdout = '';
     let stderr = '';
@@ -39,10 +49,21 @@ export function runTool(cmd, args, { cwd, timeoutMs = 10 * 60 * 1000, env = proc
       return;
     }
     let killTimer = null;
+    const clearKillTimer = () => {
+      if (killTimer !== null) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+    };
     const kill = () => {
       killTree(child, 'SIGTERM');
-      if (process.platform !== 'win32') {
-        killTimer = setTimeout(() => killTree(child, 'SIGKILL'), 5000);
+      if (process.platform !== 'win32' && isGroupAlive(child.pid)) {
+        clearKillTimer();
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          active.delete(child);
+          killTree(child, 'SIGKILL');
+        }, killGraceMs);
         killTimer.unref();
       }
     };
@@ -50,10 +71,7 @@ export function runTool(cmd, args, { cwd, timeoutMs = 10 * 60 * 1000, env = proc
     timer.unref();
     const stopTimers = () => {
       clearTimeout(timer);
-      if (killTimer !== null) {
-        clearTimeout(killTimer);
-        killTimer = null;
-      }
+      clearKillTimer();
     };
     active.set(child, stopTimers);
     child.stdout.setEncoding('utf8');
@@ -65,7 +83,16 @@ export function runTool(cmd, args, { cwd, timeoutMs = 10 * 60 * 1000, env = proc
       child.stdin.end(input);
     }
     child.on('error', error => { if (settled) return; settled = true; active.delete(child); stopTimers(); resolve({ exitCode: null, stdout, stderr, timedOut, error }); });
-    child.on('close', code => { if (settled) return; settled = true; active.delete(child); stopTimers(); resolve({ exitCode: code, stdout, stderr, timedOut, error: null }); });
+    child.on('close', code => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer === null || !isGroupAlive(child.pid)) {
+        clearKillTimer();
+        active.delete(child);
+      }
+      resolve({ exitCode: code, stdout, stderr, timedOut, error: null });
+    });
   });
 }
 
