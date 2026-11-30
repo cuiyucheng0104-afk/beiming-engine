@@ -2,6 +2,8 @@
 // 三档都在滤镜链末尾挂 setparams，并在输出参数里写齐 BT.709 有限范围四项标注。
 // 可复现：libx264 固定线程数、关闭非确定性、固定 GOP（2 秒一个关键帧、不按场景插关键帧），封装去掉版本串与时间戳。
 // 显卡编码器只给预览档，并且只在 tier 是 preview 或 draft 时收；终渲（final）传了就报错。
+import { accessSync, constants, lstatSync, mkdtempSync, renameSync, rmSync, statSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { startPipe } from './sink.mjs';
 import { CompError, bad, parseFps, rawCommand, runTool, tools } from './stitch.mjs';
 
@@ -129,7 +131,46 @@ async function encodeToSinks({ graph, outputs, audioPath, tier, hwEncoder, timeo
 export function encode(opts) {
   if (opts.sinkFactory !== undefined) return encodeToSinks(opts);
   const args = encodeCommand(opts);
-  runTool(tools().ffmpeg, args, { timeoutMs: opts.timeoutMs, what: '编码成片' });
+  const stageDirs = [];
+  const staged = [];
+  try {
+    for (const o of opts.outputs) {
+      if (typeof o?.path !== 'string' || !o.path.trim() || o.path.includes('\0')) {
+        throw bad('输出路径必须是不含空字节的非空字符串');
+      }
+      // resolve 会吃掉末尾的分隔符，"master.mp4/" 会变成覆盖 master.mp4，所以先拒
+      if (/[\\/]$/.test(o.path)) throw bad(`输出路径不能以目录分隔符结尾：${o.path}`);
+      const target = resolve(o.path);
+      const existing = lstatSync(target, { throwIfNoEntry: false });
+      if (existing?.isDirectory()) {
+        throw bad(`输出路径是目录：${o.path}`);
+      }
+      // 改名落盘只看目录权限，会越过旧文件自己的只读保护；编码前先按旧文件的写权限拒
+      if (existing) {
+        try { accessSync(target, constants.W_OK); } catch {
+          throw new CompError('failure.ffmpeg', `编码输出已存在且不可写：${o.path}`, '要重出就先改掉旧文件的只读属性，或换一个输出路径');
+        }
+      }
+      const parent = dirname(target);
+      if (!statSync(parent, { throwIfNoEntry: false })?.isDirectory()) {
+        throw new CompError('failure.ffmpeg', `编码输出目录不存在：${parent}`);
+      }
+      const stageDir = mkdtempSync(join(parent, '.beiming-enc-'));
+      stageDirs.push(stageDir);
+      staged.push({ ...o, path: join(stageDir, basename(target)), target });
+    }
+    const stagedArgs = encodeCommand({ ...opts, outputs: staged });
+    runTool(tools().ffmpeg, stagedArgs, { timeoutMs: opts.timeoutMs, what: '编码成片' });
+    for (const o of staged) {
+      const st = statSync(o.path, { throwIfNoEntry: false });
+      if (!st?.isFile() || st.size === 0) {
+        throw new CompError('failure.ffmpeg', `编码输出为空或缺失：${o.target}`);
+      }
+    }
+    for (const o of staged) renameSync(o.path, o.target);
+  } finally {
+    for (const d of stageDirs) rmSync(d, { recursive: true, force: true });
+  }
   return args;
 }
 

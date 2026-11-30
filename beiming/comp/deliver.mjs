@@ -9,7 +9,7 @@
 // delivery.web、delivery.contact 不出现等于不出（片子描述契约 3.5），这时对应的那一件不出、清单里也不列。
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { types } from 'node:util';
 import { checkContract, masterAudio, measureAac, measureLoudness, mixEvents, readEvents, writeWav } from './audio.mjs';
@@ -212,7 +212,10 @@ function deliverBundle(opts) {
     chain = { dir: view.chainDir, chain: lockedChain };
   } else if (hasScene) {
     if (!view.lutPath) throw bad(`有场景参考镜头，要显式给 style.view.scene（${film.style.view.scene}）对应的 .cube 查找表 view.lutPath`);
-    lut = { name: film.style.view.scene, file: basename(view.lutPath), sha256: `sha256:${sha256(readFileSync(view.lutPath))}` };
+    let lutBytes;
+    try { lutBytes = readFileSync(view.lutPath); }
+    catch (err) { throw bad(`无法读取查找表 ${view.lutPath}：${err.message}`); }
+    lut = { name: film.style.view.scene, file: basename(view.lutPath), sha256: `sha256:${sha256(lutBytes)}` };
     const locked = lock.view?.[film.style.view.scene];
     if (locked !== lut.sha256) throw mismatch(`查找表 ${lut.name} 的哈希 ${lut.sha256} 和锁文件里的 ${locked} 不同`);
   }
@@ -235,7 +238,11 @@ function deliverBundle(opts) {
     throw bad('outDir 必须是不含空字节的非空路径');
   }
   const destination = resolve(opts.outDir);
-  if (existsSync(destination) && readdirSync(destination).length) throw bad('交付输出目录必须为空');
+  const destStat = lstatSync(destination, { throwIfNoEntry: false });
+  if (destStat) {
+    if (!destStat.isDirectory()) throw bad('交付输出路径已存在且不是目录');
+    if (readdirSync(destination).length) throw bad('交付输出目录必须为空');
+  }
   mkdirSync(dirname(destination), { recursive: true });
   const work = mkdtempSync(join(dirname(destination), '.beiming-comp-'));
   const dir = join(work, 'out');
@@ -416,10 +423,18 @@ function deliverBundle(opts) {
       run.reportBodySha256 = sha256(jsonBytes(report));
       writeFileSync(join(dir, PIECES.run), jsonBytes(run));
       files[PIECES.run] = fileEntry(join(dir, PIECES.run));
-      writeFileSync(join(dir, PIECES.report), jsonBytes(report));
+      const reportBytes = jsonBytes(report);
+      writeFileSync(join(dir, PIECES.report), reportBytes);
+      files[PIECES.report] = { bytes: reportBytes.length, sha256: sha256(reportBytes) };
       // 同文件系统内一次发布。并发交付已填满目标目录时，rename 会拒绝覆盖。
-      renameSync(dir, destination);
-      files[PIECES.report] = fileEntry(join(destination, PIECES.report));
+      try {
+        renameSync(dir, destination);
+      } catch (err) {
+        if (err?.code === 'ENOTEMPTY' || err?.code === 'EEXIST' || err?.code === 'ENOTDIR' || err?.code === 'EISDIR') {
+          throw bad(`交付输出目录已被占用或不是空目录：${err.code}`);
+        }
+        throw err;
+      }
       return { dir: destination, files, report };
     }
   } catch (e) {

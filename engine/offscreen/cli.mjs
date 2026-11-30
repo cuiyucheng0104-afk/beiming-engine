@@ -11,42 +11,18 @@
 import fs from 'node:fs';
 import process from 'node:process';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { defineCommand, isMain, runCli, usageError } from '../../tools/lib/cli.mjs';
 import { loadGpu } from './load.mjs';
 import { createHost } from './host.mjs';
 import { ENCODER_CHOICES, MASTER_CQ, MODES, resolveEncodeAsync } from './encode.mjs';
+import { parseFrameList, parseSize, resolveWork } from './args.mjs';
 import { parseBatchJobs, runBatch } from './batch.mjs';
 import { createDaemonServer, defaultSocketPath, executeOffscreenJob, resolveDaemonTarget, sendDaemonRequest } from './daemon.mjs';
 
+export { parseFrameList, parseSize, resolveWork };
+
 // --socket：命名管道原样用，文件路径按当前目录解析
 const socketArg = (s, cwd = process.cwd()) => (s.startsWith('\\\\.\\pipe\\') ? s : path.resolve(cwd, s));
-const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'));
-
-/** 解析静帧列表（支持 0,48,96 与 a:b[:step] 混写，按出现顺序去重） */
-export function parseFrameList(spec) {
-  const raw = String(spec ?? '').trim();
-  if (!raw) throw usageError('missing-frames', 'stills 需要 --frames <帧列表或区间>', '例如 --frames 0,48,96 或 --frames 0:24');
-  const seen = new Set(), out = [];
-  for (const tok of raw.split(',')) {
-    const s = tok.trim();
-    if (/^\d+$/.test(s)) {
-      const f = +s;
-      if (!seen.has(f)) { seen.add(f); out.push(f); }
-      continue;
-    }
-    const rm = /^(\d+):(\d+)(?::(\d+))?$/.exec(s);
-    if (rm) {
-      const a = +rm[1], b = +rm[2], step = rm[3] ? +rm[3] : 1;
-      if (b <= a || step < 1) throw usageError('bad-value', `--frames 区间要满足 止 > 起 且步长 ≥ 1，收到「${s}」`, '例如 --frames 0:24 或 0:96:24');
-      for (let f = a; f < b; f += step) if (!seen.has(f)) { seen.add(f); out.push(f); }
-      continue;
-    }
-    throw usageError('bad-value', `--frames 格式不合法：收到「${spec}」`, '例如 --frames 0,48,96 或 --frames 0:24');
-  }
-  if (!out.length) throw usageError('bad-value', `--frames 为空：收到「${spec}」`, '例如 --frames 0,48,96');
-  return out;
-}
 
 /** 校验参数（只读文件系统，不执行作品）；返回解析好的值，有问题抛用法错误 */
 export function resolveArgs({ sub, work, extra = [] }, opts, cwd = process.cwd()) {
@@ -117,22 +93,6 @@ export function resolveArgs({ sub, work, extra = [] }, opts, cwd = process.cwd()
   const fm = /^(\d+):(\d+)$/.exec(opts.frames);
   if (!fm || +fm[2] <= +fm[1]) throw usageError('bad-value', `--frames 要写成 a:b，且止必须大于起，收到「${opts.frames}」`, '例如 --frames 0:96');
   return { sub, file, out, from: +fm[1], to: +fm[2], width, height, fps: opts.fps, inflight: opts.inflight };
-}
-
-/** 作品模块的真实路径（解析符号链接）；不存在 → usage.work-not-found，不在仓库里 → usage.work-outside-repo。只读，不执行作品 */
-export function resolveWork(work, cwd = process.cwd()) {
-  let file;
-  try { file = fs.realpathSync(path.resolve(cwd, work)); } catch { throw usageError('work-not-found', `找不到作品模块：${work}`, '路径相对当前目录；演示作品是 lab/offscreen/ink.mjs'); }
-  const rel = path.relative(ROOT, file);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) throw usageError('work-outside-repo', `作品模块不在仓库里：${file}（解析符号链接之后）`, '离屏出片只执行仓库里的作品；把它放进 films/<名字>/ 或 lab/offscreen/');
-  return file;
-}
-
-/** --size WxH → [w, h]：都是 ≥ 16 的偶数（yuv420p 的要求），否则 usage.bad-value */
-export function parseSize(size) {
-  const sm = /^(\d+)x(\d+)$/.exec(size ?? '');
-  if (!sm || +sm[1] % 2 || +sm[2] % 2 || +sm[1] < 16 || +sm[2] < 16) throw usageError('bad-value', `--size 要写成 WxH，宽高都是 ≥ 16 的偶数（yuv420p 的要求），收到「${size}」`, '例如 --size 1920x1080');
-  return [+sm[1], +sm[2]];
 }
 
 export const command = defineCommand({

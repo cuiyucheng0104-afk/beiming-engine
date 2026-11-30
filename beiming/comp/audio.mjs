@@ -249,8 +249,12 @@ export function readWav(buf) {
     const size = buf.readUInt32LE(at + 4);
     const body = at + 8;
     if (id === 'fmt ') {
+      if (size < 16 || body + 16 > buf.length) throw bad('WAV fmt 段截断或损坏');
       let format = buf.readUInt16LE(body);
-      if (format === 0xfffe) format = buf.readUInt16LE(body + 24);
+      if (format === 0xfffe) {
+        if (size < 40 || body + 26 > buf.length) throw bad('WAV extensible fmt 段截断或损坏');
+        format = buf.readUInt16LE(body + 24);
+      }
       fmt = { format, channels: buf.readUInt16LE(body + 2), rate: buf.readUInt32LE(body + 4), bits: buf.readUInt16LE(body + 14) };
     } else if (id === 'data') {
       data = buf.subarray(body, Math.min(buf.length, body + size));

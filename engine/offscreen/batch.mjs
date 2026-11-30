@@ -17,7 +17,7 @@ import { loadGpu } from './load.mjs';
 import { createHost } from './host.mjs';
 import { renderFrames, renderFrameList } from './frames.mjs';
 import { ENCODER_CHOICES, MASTER_CQ, MODES, PIX_FMTS, resolveEncode, resolveEncodeAsync, startEncoder } from './encode.mjs';
-import { parseFrameList, parseSize, resolveWork } from './cli.mjs';
+import { parseFrameList, parseSize, resolveWork } from './args.mjs';
 
 const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'));
 const sha16 = buf => createHash('sha256').update(buf).digest('hex').slice(0, 16);
