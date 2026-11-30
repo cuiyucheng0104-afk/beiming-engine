@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { parseChangelog, releaseNotes, normalizeVersion, compareVersions, TYPES } from './changelog.mjs';
+import { parseChangelog, releaseNotes, normalizeVersion, compareVersions, TYPES, readFragments, mergeFragments } from './changelog.mjs';
 import { CliError, EXIT } from '../../tools/run-tests.mjs';
 import { makeRepo, runNode, REPO } from './helpers.mjs';
 
@@ -145,4 +145,104 @@ test('命令行：--help 无副作用；子命令与参数错误 exit 2；版本
   assert.equal(b.code, 4);
   assert.equal(b.json.error.code, 'CHANGELOG_INVALID');
   assert.match(b.stderr, /第 \d+ 行：分类只能是/);
+});
+
+// 片段文件：每个 PR 在 changelog.d/ 放一个 <名字>.<分类>.md，发版时 collect 并进 [Unreleased]，避免并行 PR 都改同一处
+const frag = (file, text) => ({ file, type: TYPES.find(t => t.toLowerCase() === file.split('.').at(-2)), text });
+
+test('片段：按文件名认分类，README 不算片段；文件名、分类、标题与空片段逐条报错', () => {
+  const { root, cleanup } = makeRepo({
+    'changelog.d/README.md': '# 说明\n',
+    'changelog.d/b-thing.fixed.md': '- 修好了 B\n',
+    'changelog.d/a-thing.added.md': '- 加了 A\n  续行\n- 又加了 A2\n',
+  });
+  try {
+    const ok = readFragments(path.join(root, 'changelog.d'));
+    assert.deepEqual(ok.errors, []);
+    assert.deepEqual(ok.fragments.map(f => [f.file, f.type, f.entries]), [['a-thing.added.md', 'Added', 2], ['b-thing.fixed.md', 'Fixed', 1]]);
+    assert.deepEqual(readFragments(path.join(root, 'nope')), { fragments: [], errors: [] });
+  } finally { cleanup(); }
+  const bad = makeRepo({
+    'changelog.d/x.md': '- 没分类\n',
+    'changelog.d/x.improved.md': '- 分类不对\n',
+    'changelog.d/中文.added.md': '- 名字不是 ASCII\n',
+    'changelog.d/h.added.md': '### Added\n\n- 带了标题\n',
+    'changelog.d/e.changed.md': '\n\n',
+    'changelog.d/p.removed.md': '只是一段话\n',
+    'changelog.d/sub/y.added.md': '- 子目录\n',
+  });
+  try {
+    const { errors, fragments } = readFragments(path.join(bad.root, 'changelog.d'));
+    assert.equal(fragments.length, 0);
+    for (const re of [/x\.md：文件名要写成/, /x\.improved\.md：文件名要写成/, /中文\.added\.md：文件名要写成/, /h\.added\.md 第 1 行：片段里不写标题/,
+      /e\.changed\.md：没有条目/, /p\.removed\.md 第 1 行：片段要以「- 」开头/, /sub：changelog\.d 下不放子目录/]) {
+      assert.ok(errors.some(e => re.test(e)), `应报 ${re}，实际：${errors.join(' | ')}`);
+    }
+  } finally { bad.cleanup(); }
+});
+
+test('片段并进 [Unreleased]：追加到已有分类末尾，缺的分类按规范顺序新建，已发布版本不动', () => {
+  const merged = mergeFragments(GOOD, [frag('a.added.md', '- 片段 A\n'), frag('b.fixed.md', '- 修了 B\n  续行\n'), frag('c.changed.md', '- 改了 C\n')]);
+  const p = parseChangelog(merged);
+  assert.deepEqual(p.errors, []);
+  const u = p.sections[0];
+  assert.deepEqual(u.types, { Added: 2, Changed: 1, Fixed: 1 });
+  assert.match(u.body, /^### Added\n\n- 新东西\n- 片段 A\n\n### Changed\n\n- 改了 C\n\n### Fixed\n\n- 修了 B\n {2}续行$/);
+  assert.equal(merged.slice(merged.indexOf('## [2.0.0]')), GOOD.slice(GOOD.indexOf('## [2.0.0]')));
+  assert.equal(mergeFragments(GOOD, []), GOOD);
+});
+
+test('命令行：check 同时校验片段并计数；notes --unreleased 带上片段；collect 写回并删掉片段，--dry-run 不动文件', async t => {
+  const { root, cleanup } = makeRepo({ 'CHANGELOG.md': GOOD, 'changelog.d/README.md': '说明\n', 'changelog.d/pr-1.fixed.md': '- 修了一处\n' });
+  t.after(cleanup);
+  const file = path.join(root, 'CHANGELOG.md');
+  const c = await runNode(TOOL, ['check', '--file', file, '--json']);
+  assert.equal(c.code, 0, c.stderr);
+  assert.equal(c.json.unreleasedEntries, 2);
+  assert.equal(c.json.fragments, 1);
+  const n = await runNode(TOOL, ['notes', '--unreleased', '--file', file, '--json']);
+  assert.equal(n.code, 0, n.stderr);
+  assert.match(n.json.notes, /新东西[\s\S]*### Fixed\n\n- 修了一处/);
+  const dry = await runNode(TOOL, ['collect', '--dry-run', '--file', file, '--json']);
+  assert.equal(dry.code, 0, dry.stderr);
+  assert.match(dry.json.changelog, /### Fixed\n\n- 修了一处/);
+  assert.equal(fs.readFileSync(file, 'utf8'), GOOD);
+  assert.ok(fs.existsSync(path.join(root, 'changelog.d/pr-1.fixed.md')));
+  const col = await runNode(TOOL, ['collect', '--file', file, '--json']);
+  assert.equal(col.code, 0, col.stderr);
+  assert.deepEqual(col.json.collected, ['pr-1.fixed.md']);
+  assert.match(fs.readFileSync(file, 'utf8'), /### Fixed\n\n- 修了一处\n\n## \[2\.0\.0\]/);
+  assert.ok(!fs.existsSync(path.join(root, 'changelog.d/pr-1.fixed.md')));
+  assert.ok(fs.existsSync(path.join(root, 'changelog.d/README.md')));
+  fs.writeFileSync(path.join(root, 'changelog.d/bad.md'), '- x\n');
+  for (const cmd of ['check', 'collect']) {
+    const b = await runNode(TOOL, [cmd, '--file', file, '--json']);
+    assert.equal(b.code, 4, `${cmd}：${b.stderr}`);
+    assert.equal(b.json.error.code, 'CHANGELOG_FRAGMENT_INVALID');
+  }
+  assert.ok(fs.readFileSync(file, 'utf8').indexOf('bad') < 0);
+});
+
+test('仓库自己的 changelog.d/ 有说明文件，现存片段都合规', () => {
+  assert.ok(fs.existsSync(path.join(REPO, 'changelog.d/README.md')));
+  assert.deepEqual(readFragments(path.join(REPO, 'changelog.d')).errors, []);
+});
+
+test('评审补洞：没闭合的代码块与片段里的链接定义报错；[Unreleased] 中间的链接定义不截断；文末链接前留空行', () => {
+  const { errors } = parseChangelog(GOOD.replace('- 新东西', '- 新东西\n\n```\n没收尾'));
+  assert.ok(errors.some(e => /代码块没有闭合/.test(e)), errors.join(' | '));
+  const bad = makeRepo({ 'changelog.d/f.added.md': '- A\n```\ncode\n', 'changelog.d/l.added.md': '- B\n[x]: https://example.com\n' });
+  try {
+    const r = readFragments(path.join(bad.root, 'changelog.d'));
+    assert.ok(r.errors.some(e => /f\.added\.md：代码块没有闭合/.test(e)), r.errors.join(' | '));
+    assert.ok(r.errors.some(e => /l\.added\.md 第 2 行：片段里不写链接定义/.test(e)), r.errors.join(' | '));
+  } finally { bad.cleanup(); }
+  const mid = GOOD.replace('- 新东西\n', '- 新东西\n\n[1]: https://doc\n\n### Fixed\n\n- 旧修复\n');
+  const m = parseChangelog(mergeFragments(mid, [frag('z.fixed.md', '- 新修复\n')]));
+  assert.deepEqual(m.errors, []);
+  assert.deepEqual(m.sections[0].types, { Added: 1, Fixed: 2 });
+  const only = '# 更新日志\n\n## [Unreleased]\n\n### Added\n\n- 旧\n[Unreleased]: https://example.com/compare\n';
+  const o = mergeFragments(only, [frag('a.added.md', '- 新\n')]);
+  assert.match(o, /- 旧\n- 新\n\n\[Unreleased\]: https:/);
+  assert.equal(parseChangelog(o).links.unreleased, 'https://example.com/compare');
 });
