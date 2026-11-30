@@ -73,7 +73,7 @@ node beiming/sources/core/chassis/limits.mjs [--bin core-render]   # 写 chassis
 BEIMING_CORE_TEST_PACKS=<包目录>[:<包目录>…] node beiming/sources/core/chassis/rerender.mjs [--bin core-render] [--frame k] [--spp 256] [--width 1280 --height 720] [--seed 0]
 ```
 
-同一个场景包、同一帧、同一个内核种子（`THREERT_SEED`），两个独立的 `render-pack` 进程各渲一遍，比每个产物的 sha256：`--passes` 的每个通道文件（`color.f32` 是未降噪的颜色）、`--hdr` 的线性颜色（降噪之后）、PNG。软件求交（`THREERT_HWRT=0`）与硬件求交（开得起来时）各两遍；第一遍的出层再转一次多层 EXR（`passes-exr.mjs`）读回逐位比。结果写 `chassis/rerender/<显卡加后端>.json`，随提交入库。场景包不进仓库，记录里只有包的 id 与内容摘要（包里全部文件按相对路径排序，路径加内容一起算 sha256），不写目录；`--frame` 不给时取包帧数的一半向下取整。两遍有不同或 EXR 往返不同退出 4（记录照写），没给场景包或拿不到显卡退出 3。
+同一个场景包、同一帧、同一个内核种子（`THREERT_SEED`），两个独立的 `render-pack` 进程各渲一遍，比每个产物的 sha256：`--passes` 的每个通道文件（`color.f32` 是未降噪的颜色；带 `--light-paths`，八个光路通道与三层表面颜色一起出）、`--hdr` 的线性颜色（降噪之后）、PNG；两遍的文件名取并集，只有一遍写了的文件也算不同。软件求交（`THREERT_HWRT=0`）与硬件求交（开得起来时）各两遍；每种求交第一遍的出层各转一次多层 EXR（`passes-exr.mjs`）读回逐位比。结果写 `chassis/rerender/<显卡加后端>.json`，随提交入库（记录格式 `core-rerender/0.2`：EXR 往返记在每种求交名下；仓库里已有的两份记录是 `0.1` 时量的，没有光路通道、EXR 往返只做了软件求交那一遍）。`--hdr` 的降噪器跟着程序走，默认的构建档是小波；要量带 OIDN 的那一档，用 `--bin` 指向带 OIDN 的程序。场景包不进仓库，记录里只有包的 id 与内容摘要（包里全部文件按相对路径排序，路径加内容一起算 sha256），不写目录；`--frame` 不给时取包帧数的一半向下取整。两遍有不同或 EXR 往返不同退出 4（记录照写），没给场景包或拿不到显卡退出 3。
 
 ## 采样批次与读回
 

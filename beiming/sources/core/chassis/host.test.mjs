@@ -97,7 +97,38 @@ console.log(JSON.stringify({ hwrt: false, denoise: 'atrous', timings_ms: { trace
   const item = checkPack(bin, pack, path.join(TMP, 'fake-work'), { frame: 0, spp: 1, size, seed: 0, modes: ['sw'] });
   assert.equal(item.modes.sw.same, false);
   assert.deepEqual(item.modes.sw.differ, ['passes/depth.f32']);
-  assert.equal(item.exr.roundTrip, true);
+  assert.equal(item.modes.sw.exr.roundTrip, true);
+});
+
+test('两遍的比较：只有第二遍多出来的文件也算不同；光路通道一起出；每种求交各做一次 EXR 往返（假程序，不渲）', { skip: process.platform === 'win32' && '假程序是带 #! 的脚本' }, () => {
+  const tpl = path.join(TMP, 'fake-passes-2'), size = [3, 2];
+  fakePasses(tpl, size);
+  const pack = path.join(TMP, 'fake-pack-2');
+  fs.mkdirSync(pack, { recursive: true });
+  fs.writeFileSync(path.join(pack, 'pack.json'), JSON.stringify({ id: 'pack:fake@2', frames: { count: 1 } }));
+  // 每种求交的第二遍多写一个文件；没带 --light-paths 就不出
+  const bin = path.join(TMP, 'fake-render-2.cjs');
+  fs.writeFileSync(bin, `#!${process.execPath}
+const fs = require('fs'), path = require('path');
+const a = process.argv.slice(2), get = k => a[a.indexOf(k) + 1];
+if (!a.includes('--light-paths')) process.exit(9);
+const count = path.join(__dirname, 'fake-render-2.count');
+const n = fs.existsSync(count) ? Number(fs.readFileSync(count, 'utf8')) : 0;
+fs.writeFileSync(count, String(n + 1));
+fs.writeFileSync(get('-o'), 'png');
+fs.writeFileSync(get('--hdr'), 'hdr');
+fs.cpSync(${JSON.stringify(tpl)}, get('--passes'), { recursive: true });
+if (n % 2 === 1) fs.writeFileSync(path.join(get('--passes'), 'extra.f32'), 'x');
+console.log(JSON.stringify({ hwrt: process.env.THREERT_HWRT !== '0', denoise: 'atrous', timings_ms: { trace_ms: 1 } }));
+`, { mode: 0o755 });
+  const item = checkPack(bin, pack, path.join(TMP, 'fake-work-2'), { frame: 0, spp: 1, size, seed: 0, modes: ['sw', 'hw'] });
+  for (const mode of ['sw', 'hw']) {
+    assert.equal(item.modes[mode].same, false, mode);
+    assert.deepEqual(item.modes[mode].differ, ['passes/extra.f32'], mode);
+    assert.equal(item.modes[mode].exr.roundTrip, true, mode);
+    assert.equal(item.modes[mode].exr.channels.length, Object.values(CONTRACT).flat().length, mode);
+  }
+  assert.equal(item.exr, undefined);
 });
 
 test('场景包的内容摘要：与目录在哪无关，改一个字节就变', () => {

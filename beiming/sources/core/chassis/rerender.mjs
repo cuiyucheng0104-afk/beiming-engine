@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // 北冥 · 场景包同帧两遍的逐位检查：同一个场景包、同一帧、同一个内核种子，两个独立的 core-render render-pack 进程各渲一遍，
-// 比每个产物的 sha256：--passes 出的每个通道文件（color.f32 是未降噪的颜色）、--hdr 的线性颜色（降噪之后）、PNG。
-// 软件求交（THREERT_HWRT=0）与硬件求交（这块显卡开得起来时）各两遍。第一遍的出层再转一次多层 EXR、读回逐位比
+// 比每个产物的 sha256：--passes 出的每个通道文件（color.f32 是未降噪的颜色；带 --light-paths，八个光路通道与三层表面颜色一起出）、
+// --hdr 的线性颜色（降噪之后）、PNG；两遍的文件名取并集，只有一遍写了的文件也算不同。
+// 软件求交（THREERT_HWRT=0）与硬件求交（这块显卡开得起来时）各两遍。每种求交第一遍的出层各转一次多层 EXR、读回逐位比
 // （passes-exr.mjs）。结果写 rerender/<显卡加后端>.json（文件名同回归基线），随提交入库。
+// 降噪：--hdr 的降噪器跟着程序走，默认的构建档是小波；要量带 OIDN 的那一档，用 --bin 指向 build.mjs 的 buildOidnRenderer 编出的程序。
 //   BEIMING_CORE_TEST_PACKS=<包目录>[:<包目录>…] node beiming/sources/core/chassis/rerender.mjs [--bin core-render]
 //       [--frame k] [--spp 256] [--width 1280 --height 720] [--seed 0] [--print]
 // 场景包不进仓库：用环境变量 BEIMING_CORE_TEST_PACKS 列目录（同 scenepack.test.mjs，按系统的路径分隔符隔开），记录里只写包的
@@ -56,7 +58,7 @@ function renderOnce(bin, pack, out, { frame, spp, size, seed, mode }) {
   if (mode === 'sw') env.THREERT_HWRT = '0';
   else delete env.THREERT_HWRT;
   const args = ['render-pack', pack, '-o', path.join(out, 'out.png'), '--frame', String(frame), '--spp', String(spp), '--width', String(size[0]), '--height', String(size[1]),
-    '--hdr', path.join(out, 'hdr.raw'), '--passes', path.join(out, 'passes'), '--presets', PRESETS];
+    '--hdr', path.join(out, 'hdr.raw'), '--passes', path.join(out, 'passes'), '--light-paths', '--presets', PRESETS];
   const r = spawnSync(bin, args, { encoding: 'utf8', env, maxBuffer: 1 << 26 });
   if (r.error || r.status !== 0) throw new Error(`render-pack 失败（${mode}）：${(r.stderr || String(r.error)).trim().split('\n').slice(-3).join(' ')}`);
   const stats = JSON.parse(r.stdout.trim().split('\n').pop());
@@ -65,7 +67,7 @@ function renderOnce(bin, pack, out, { frame, spp, size, seed, mode }) {
   return { files, traceMs: stats.timings_ms?.trace_ms ?? null, hwrt: stats.hwrt, denoise: stats.denoise };
 }
 
-/** 一个包：每种求交两遍比，第一遍的出层转 EXR 往返。返回记录的一项 */
+/** 一个包：每种求交两遍比，各自第一遍的出层转 EXR 往返。返回记录的一项 */
 export function checkPack(bin, pack, work, { frame, spp, size, seed, modes }) {
   const manifest = JSON.parse(fs.readFileSync(path.join(pack, 'pack.json'), 'utf8'));
   const k = frame ?? Math.floor(manifest.frames.count / 2);
@@ -73,12 +75,13 @@ export function checkPack(bin, pack, work, { frame, spp, size, seed, modes }) {
   for (const mode of modes) {
     const opts = { frame: k, spp, size, seed, mode };
     const [a, b] = ['a', 'b'].map(run => renderOnce(bin, pack, path.join(work, `${mode}-${run}`), opts));
-    const differ = Object.keys(a.files).filter(f => a.files[f] !== b.files[f]);
-    item.modes[mode] = { same: differ.length === 0, differ, hwrt: a.hwrt, denoise: a.denoise, traceMs: [a.traceMs, b.traceMs], files: a.files, ...(differ.length && { filesB: Object.fromEntries(differ.map(f => [f, b.files[f]])) }) };
-    if (!item.exr) {
-      const x = passesToExr(path.join(work, `${mode}-a`, 'passes'), size);
-      item.exr = { from: mode, sha256: sha256(x.bytes), channels: x.names, roundTrip: x.problems.length === 0, problems: x.problems };
-    }
+    // 两遍的文件名取并集：只有一遍写了的文件也算不同
+    const differ = [...new Set([...Object.keys(a.files), ...Object.keys(b.files)])].filter(f => a.files[f] !== b.files[f]).sort();
+    const x = passesToExr(path.join(work, `${mode}-a`, 'passes'), size);
+    item.modes[mode] = {
+      same: differ.length === 0, differ, hwrt: a.hwrt, denoise: a.denoise, traceMs: [a.traceMs, b.traceMs], files: a.files, ...(differ.length && { filesB: Object.fromEntries(differ.map(f => [f, b.files[f] ?? null])) }),
+      exr: { sha256: sha256(x.bytes), channels: x.names, roundTrip: x.problems.length === 0, problems: x.problems },
+    };
   }
   return item;
 }
@@ -106,18 +109,18 @@ export function main(argv) {
   const gpu = { adapter: limits.adapter.name, backend: limits.adapter.backend, driver: limits.adapter.driver };
   opts.modes = limits.hwrt ? ['sw', 'hw'] : ['sw'];
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'core-rerender-'));
-  const record = { format: 'core-rerender/0.1', gpu, kernel: built.key, binSha256: built.sha256, upstreamCommit: COMMIT, packs: [] };
+  const record = { format: 'core-rerender/0.2', gpu, kernel: built.key, binSha256: built.sha256, upstreamCommit: COMMIT, packs: [] };
   try {
     for (const pack of packs) {
       const item = checkPack(built.bin, pack, work, opts);
       record.packs.push(item);
       for (const [mode, m] of Object.entries(item.modes)) console.log(`${item.id} 第 ${item.frame} 帧 ${mode}：${m.same ? '两遍逐位相同' : `两遍不同：${m.differ.join('、')}`}（trace_ms ${m.traceMs.join(' / ')}，降噪 ${m.denoise}）`);
-      console.log(`${item.id} EXR：${item.exr.roundTrip ? '往返逐位相同' : item.exr.problems.join('；')}，${item.exr.channels.length} 个通道`);
+      for (const [mode, m] of Object.entries(item.modes)) console.log(`${item.id} EXR ${mode}：${m.exr.roundTrip ? '往返逐位相同' : m.exr.problems.join('；')}，${m.exr.channels.length} 个通道`);
     }
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }
-  const bad = record.packs.filter(p => !p.exr.roundTrip || Object.values(p.modes).some(m => !m.same)).map(p => p.id);
+  const bad = record.packs.filter(p => Object.values(p.modes).some(m => !m.same || !m.exr.roundTrip)).map(p => p.id);
   if (o.print) console.log(JSON.stringify(record, null, 1));
   else {
     const file = path.join(RECORDS, baselineName(gpu));
