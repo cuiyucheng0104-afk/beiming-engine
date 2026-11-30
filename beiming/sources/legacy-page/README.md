@@ -35,7 +35,7 @@ await s.close();
 - 元数据：`camera`、`entities` 为 null，`lights` 为空，`texts` 来自 `window.TEXTS(t)`，透明度为 0 或空文字的不算。文字框认 `box: [x, y, w, h]`、`box: { x0, y0, x1, y1 }`、`box: { x, y, w, h }` 和条目顶层的 `x0..y1`，统一换成 `bbox2d: [x0, y0, x1, y1]`；可见文字的坐标不是有限数就报 `failure.render`。序列化后不超过 65536 字节：单条文字截到 1024 个字符，还塞不下的文字框丢弃，数目记在 `ext["legacy-page.texts-trimmed"]`。只取一个子帧时附 `ext["legacy-page.pixelSha256"]`，和 P9 金标清单同口径。
 - 写文件：层文件只写进 `env.workspace`。镜头标识不合 `^[a-z][a-z0-9-]*$`、目标经符号链接或 `..` 落到工作区外，都报 `usage.bad-argument`，外面不留文件。
 - 卡、叠加层、资产、`colorRef: scene` 都装不进旧页面，`open` 时报 `contract.unsupported-input`（没锁时先报 `env.lock-required`）。
-- 进程退出：真浏览器会话共用 `engine/render` 的一个静态服务。开页失败、或最后一个会话 `close()` 之后，服务随即关掉，进程能自己退出；`browserSessions()` 返回还开着的会话数。
+- 进程退出：真浏览器会话共用 `browser/page.mjs` 的一个静态服务。开页失败、或最后一个会话 `close()` 之后，服务随即关掉，进程能自己退出；`browserSessions()` 返回还开着的会话数。
 - 测试和别的宿主可以注入 `open(input, env, { driver })`，接口见 `host.mjs` 文件头。
 
 ## 已发布作品的锁与基线
