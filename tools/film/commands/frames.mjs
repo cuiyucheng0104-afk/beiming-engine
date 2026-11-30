@@ -212,7 +212,7 @@ export async function runFrames(kind, opts, positionals) {
       ctx.gpu = ctx.meta.probe?.gpu || null;
       cacheKey = ctx.hashJson({
         step: 'frames@1', trees: pageTrees(ctx), size: `${ctx.width}x${ctx.height}`, fps: ctx.fps, query: ctx.query || '',
-        renderer: ['page.mjs', 'still.mjs'].map(f => ctx.fileHash(path.join(ROOT, 'engine/render', f))), playwright: ctx.tools.playwright, browser: ctx.tools.browser,
+        renderer: ['page.mjs', 'still.mjs', 'lib/gpu.mjs'].map(f => ctx.fileHash(path.join(ROOT, 'engine/render', f))), playwright: ctx.tools.playwright, browser: ctx.tools.browser,
         angle: process.env.BEIMING_ANGLE || null, chrome: process.env.BEIMING_CHROME || null, platform: `${process.platform}-${process.arch}`,
       });
       const cdir = frameCacheDir(ctx.outRoot, cacheKey);

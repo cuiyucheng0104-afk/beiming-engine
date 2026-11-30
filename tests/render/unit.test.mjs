@@ -40,6 +40,9 @@ test('ANGLE 后端：先转小写再按平台校验；Mac 上的 vulkan、Window
   assert.equal(platformDefaultAngle('freebsd'), 'default');
   assert.deepEqual(chromeArgs('default').filter(a => a.startsWith('--use-angle')), [], 'default 不传 --use-angle');
   assert.ok(chromeArgs('metal').includes('--use-angle=metal'));
+  // Vulkan 下显卡二维画布的模糊不确定（同一帧渲两遍不同，docs/capture-experiment.md）：只在 vulkan 改用处理器画，别的后端画面不变
+  assert.ok(chromeArgs('vulkan').includes('--disable-accelerated-2d-canvas'));
+  for (const a of ['metal', 'swiftshader', 'default', 'gl']) assert.ok(!chromeArgs(a).includes('--disable-accelerated-2d-canvas'), a);
 });
 
 test('GPU 策略：--gpu 优先于 BEIMING_GPU，默认 required；写错是用法错误；software-ok 时软件渲染不报错也不提示', () => {

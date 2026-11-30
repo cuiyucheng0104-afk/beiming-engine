@@ -55,6 +55,7 @@ export function chromeArgs(angle) {
   return [
     ...(angle === 'default' ? [] : [`--use-angle=${angle}`]),
     '--enable-gpu', '--ignore-gpu-blocklist', '--font-render-hinting=none', '--force-color-profile=srgb',
+    ...(angle === 'vulkan' ? ['--disable-accelerated-2d-canvas'] : []),
     ...(inContainer ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
   ];
 }

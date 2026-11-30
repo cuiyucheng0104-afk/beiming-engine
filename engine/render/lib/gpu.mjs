@@ -60,6 +60,8 @@ export function chromeArgs(angle = defaultAngle()) {
   return [
     ...(angle === 'default' ? [] : [`--use-angle=${angle}`]),
     '--enable-gpu', '--ignore-gpu-blocklist', '--font-render-hinting=none', '--force-color-profile=srgb',
+    // Vulkan 下显卡画的二维画布遇到模糊（shadowBlur、filter: blur）会混进上一次的内容，同一帧渲两遍不一样（5090 实测，docs/capture-experiment.md）；改用处理器画
+    ...(angle === 'vulkan' ? ['--disable-accelerated-2d-canvas'] : []),
     ...(inContainer ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
   ];
 }
