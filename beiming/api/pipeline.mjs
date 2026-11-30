@@ -159,7 +159,7 @@ function convertShot(records, shot, { dir, fps, lutPath, viewChain, paperLinear,
   }
   const filter = branchFilter({ id: shot.id, colorRef: shot.colorRef, count: records.length, transfer: 'linear' }, { size: [w, h], fps: parseFps(fps), view: { lutPath, shaper: VIEW_SHAPER, ...(viewChain ? { chain: viewChain } : {}) } });
   runTool(ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-f', 'image2', '-framerate', fps, '-start_number', '0', '-i', join(seq, '%04d.exr'),
-    '-filter_complex', `[0:v]${filter},format=rgb24[o]`, '-map', '[o]', '-start_number', '0', join(seq, '%04d.png')], { what: '预览 PNG' });
+    '-filter_complex', `[0:v]${filter},format=rgb24[o]`, '-map', '[o]', '-start_number', '0', join(seq, '%04d.png')], { what: '预览 PNG', timeoutMs: ffmpegTimeoutMs(records.length, [w, h]) });
   records.forEach((r, i) => {
     r.exr = join(dir, 'exr', `l${pad(r.frame - shot.in)}.exr`);
     r.png = join(dir, 'png', `f${pad(r.frame)}.png`);
@@ -1027,6 +1027,9 @@ export function reviewMaterials({ master, fps, film, outDir }) {
 
 /* ---------------- 交付 ---------------- */
 
+// ffmpeg 的时限跟着帧数和画幅放宽：每个 1080p 当量帧给 2 秒（算子链在 5090 上 1080p 约 0.14 秒一帧，满载的苹果机上到 1 秒），最少 10 分钟
+export const ffmpegTimeoutMs = (frames, [w, h]) => Math.max(600000, Math.ceil(frames * Math.ceil((w * h) / (1920 * 1080)) * 2000));
+
 /** 六件套：final 档全部帧的 EXR 序列 → comp.deliver */
 export function deliverBundle({ film, lock, records, lutPath, viewChain, outDir }) {
   const frames = {};
@@ -1035,7 +1038,8 @@ export function deliverBundle({ film, lock, records, lutPath, viewChain, outDir 
     if (mine.length !== shot.out - shot.in) throw coded('contract.delivery-mismatch', `镜头 ${shot.id} 终渲帧数 ${mine.length}，应为 ${shot.out - shot.in}`);
     frames[shot.id] = { pattern: join(mine[0].exr, '..', 'l%04d.exr'), start: 0, kind: 'exr', transfer: 'linear' };
   }
-  return compDeliver({ film, events: eventsTable(film), lock, frames, view: { lutPath, shaper: VIEW_SHAPER, ...(viewChain ? { chainDir: viewChain.dir } : {}) }, outDir, tier: 'final' });
+  return compDeliver({ film, events: eventsTable(film), lock, frames, view: { lutPath, shaper: VIEW_SHAPER, ...(viewChain ? { chainDir: viewChain.dir } : {}) }, outDir, tier: 'final',
+    timeoutMs: ffmpegTimeoutMs(film.output.frames, film.output.size) });
 }
 
 /**
