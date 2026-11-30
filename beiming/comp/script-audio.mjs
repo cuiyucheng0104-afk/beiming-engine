@@ -8,7 +8,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
-import { SAMPLE_RATE, readWav } from './audio.mjs';
+import { SAMPLE_RATE, parseWavHeader, readWav } from './audio.mjs';
 import { CompError, bad, parseFps } from './stitch.mjs';
 
 export const DEFAULT_SCRIPT_TIMEOUT_MS = 600000;
@@ -120,13 +120,81 @@ function repoVenvCandidates(root = REPO_ROOT) {
 
 const probeCache = new Map();
 
+const CANONICAL_ENV_KEYS = new Set([
+  'PATH',
+  'PYTHONPATH',
+  'PYTHONHOME',
+  'VIRTUAL_ENV',
+  'BEIMING_PYTHON',
+  'BEIMING_PY',
+  'PYTHON',
+  'PYTHONUTF8',
+  'PYTHONIOENCODING',
+  'PYTHONDONTWRITEBYTECODE',
+]);
+
+function mergeEnv(base, override) {
+  const isWin = process.platform === 'win32';
+  const out = {};
+  const keyMap = isWin ? new Map() : null;
+  const apply = (source, allowDelete) => {
+    if (!source) return;
+    for (const [k, v] of Object.entries(source)) {
+      if (isWin) {
+        const upper = k.toUpperCase();
+        const canonical = CANONICAL_ENV_KEYS.has(upper) ? upper : k;
+        const prev = keyMap.get(upper);
+        if (v === undefined) {
+          if (allowDelete && prev !== undefined) {
+            delete out[prev];
+            keyMap.delete(upper);
+          }
+          continue;
+        }
+        if (prev !== undefined && prev !== canonical) delete out[prev];
+        keyMap.set(upper, canonical);
+        out[canonical] = v;
+      } else {
+        if (v === undefined) {
+          if (allowDelete) delete out[k];
+          continue;
+        }
+        out[k] = v;
+      }
+    }
+  };
+  apply(base, false);
+  apply(override, true);
+  return out;
+}
+
 function probeInterpreter(cmd, prefixArgs, env, requireNumpy) {
-  const pathKey = env?.PATH ?? process.env.PATH ?? '';
-  const cacheKey = `${cmd}\0${prefixArgs.join(' ')}\0${requireNumpy ? 'np' : 'sys'}\0${pathKey}`;
-  if (probeCache.has(cacheKey)) return probeCache.get(cacheKey);
+  const effectiveEnv = mergeEnv(env ?? process.env, {
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONDONTWRITEBYTECODE: '1',
+  });
+  const envPart = (name) => (Object.hasOwn(effectiveEnv, name) ? `=${effectiveEnv[name]}` : '');
+  const cacheKey = [
+    cmd,
+    prefixArgs.join(' '),
+    requireNumpy ? 'np' : 'sys',
+    envPart('PATH'),
+    envPart('PYTHONPATH'),
+    envPart('PYTHONHOME'),
+    envPart('VIRTUAL_ENV'),
+  ].join('\0');
+  if (probeCache.has(cacheKey)) {
+    const cached = probeCache.get(cacheKey);
+    const cmdIsPath = cmd.includes('/') || cmd.includes('\\');
+    if ((!cmdIsPath || existsSync(cmd)) && cached.executable && existsSync(cached.executable)) {
+      return cached;
+    }
+    probeCache.delete(cacheKey);
+  }
   const code = requireNumpy ? 'import sys, numpy; print(sys.executable)' : 'import sys; print(sys.executable)';
   const r = spawnSync(cmd, [...prefixArgs, '-c', code], {
-    env: { ...process.env, ...(env ?? {}), PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', PYTHONDONTWRITEBYTECODE: '1' },
+    env: effectiveEnv,
     shell: false,
     windowsHide: true,
     timeout: 15000,
@@ -163,7 +231,7 @@ export function resolvePython(explicitPython) {
     }
   }
 
-  const env = customEnv ? { ...process.env, ...customEnv } : process.env;
+  const env = mergeEnv(process.env, customEnv);
 
   if (explicit !== undefined) {
     const p = probeInterpreter(explicit, [], env, false);
@@ -204,69 +272,6 @@ export function resolvePython(explicitPython) {
   }
 
   throw new CompError('env.python-missing', '找不到可用的 Python 解释器', '运行 npm run setup 建立 .venv 或设置 BEIMING_PYTHON');
-}
-
-function parseWavHeader(buf) {
-  if (buf.length < 44 || buf.toString('latin1', 0, 4) !== 'RIFF' || buf.toString('latin1', 8, 12) !== 'WAVE') {
-    throw new CompError('failure.audio-script', '声音脚本产出的文件不是有效的 RIFF WAVE');
-  }
-  const riffSize = buf.readUInt32LE(4);
-  if (riffSize < 36 || 8 + riffSize > buf.length) {
-    throw new CompError('failure.audio-script', `WAV RIFF 声明长度（${8 + riffSize}）超出文件实际字节数（${buf.length}），文件已截断`);
-  }
-  const riffEnd = 8 + riffSize;
-  let at = 12, fmt = null, data = null, decodeEnd = riffEnd;
-  while (at < riffEnd) {
-    if (at + 8 > riffEnd || at + 8 > buf.length) {
-      throw new CompError('failure.audio-script', 'WAV 子块头部不完整，文件已截断');
-    }
-    const id = buf.toString('latin1', at, at + 4);
-    const size = buf.readUInt32LE(at + 4);
-    const body = at + 8;
-    if (body + size > riffEnd || body + size > buf.length) {
-      throw new CompError('failure.audio-script', `WAV ${id.trim()} 数据块截断：声明 ${size} 字节，实际仅余 ${Math.min(riffEnd, buf.length) - body} 字节`);
-    }
-    if (id === 'fmt ') {
-      if (fmt) throw new CompError('failure.audio-script', 'WAV 含重复 fmt 段');
-      if (size < 16) throw new CompError('failure.audio-script', 'WAV fmt 段损坏');
-      let format = buf.readUInt16LE(body);
-      const channels = buf.readUInt16LE(body + 2);
-      const sampleRate = buf.readUInt32LE(body + 4);
-      const blockAlign = buf.readUInt16LE(body + 12);
-      const bits = buf.readUInt16LE(body + 14);
-      if (format === 0xfffe) {
-        if (size < 40) throw new CompError('failure.audio-script', 'WAV extensible fmt 段损坏');
-        format = buf.readUInt16LE(body + 24);
-      }
-      fmt = { format, channels, sampleRate, blockAlign, bits };
-    } else if (id === 'data') {
-      if (!fmt) throw new CompError('failure.audio-script', 'WAV data 段不能出现在 fmt 段之前');
-      if (data) throw new CompError('failure.audio-script', 'WAV 含重复 data 段');
-      data = buf.subarray(body, body + size);
-      decodeEnd = body + size;
-    }
-    at = body + size + (size & 1);
-  }
-  if (!fmt || !data) throw new CompError('failure.audio-script', 'WAV 缺 fmt 或 data 段');
-  if (fmt.sampleRate !== SAMPLE_RATE) {
-    throw new CompError('failure.audio-script', `声音脚本产出的 WAV 采样率是 ${fmt.sampleRate} Hz，要求 ${SAMPLE_RATE} Hz`);
-  }
-  if (fmt.channels !== 1 && fmt.channels !== 2) {
-    throw new CompError('failure.audio-script', `声音脚本产出的 WAV 声道数是 ${fmt.channels}，只收 1 或 2 声道`);
-  }
-  const supported = (fmt.format === 1 && (fmt.bits === 16 || fmt.bits === 24 || fmt.bits === 32))
-    || (fmt.format === 3 && fmt.bits === 32);
-  if (!supported) {
-    throw new CompError('failure.audio-script', `WAV 的样本格式不支持（格式码 ${fmt.format}，${fmt.bits} 位）`);
-  }
-  const frameBytes = fmt.channels * (fmt.bits / 8);
-  if (fmt.blockAlign !== frameBytes) {
-    throw new CompError('failure.audio-script', `WAV blockAlign (${fmt.blockAlign}) 与声道×位深 (${frameBytes}) 不符`);
-  }
-  if (data.length <= 0 || data.length % frameBytes !== 0) {
-    throw new CompError('failure.audio-script', `WAV data 段字节数（${data.length}）不是完整采样帧（${frameBytes} 字节）的整数倍或为空`);
-  }
-  return { ...fmt, riffEnd, decodeEnd };
 }
 
 function makeTempFilePath(dir) {
@@ -468,9 +473,7 @@ export function runAudioScript(opts) {
       outWavPath,
       ...extraArgs,
     ];
-    const childEnv = {
-      ...process.env,
-      ...customEnv,
+    const childEnv = mergeEnv(mergeEnv(process.env, customEnv), {
       PYTHONUTF8: '1',
       PYTHONIOENCODING: 'utf-8',
       PYTHONDONTWRITEBYTECODE: '1',
@@ -478,7 +481,7 @@ export function runAudioScript(opts) {
       BEIMING_AUDIO_OUT: stagedOutWav,
       ...(framesForEnv !== undefined ? { BEIMING_FRAMES: String(framesForEnv) } : {}),
       ...(fpsForEnv !== undefined ? { BEIMING_FPS: String(fpsForEnv) } : {}),
-    };
+    });
 
     const r = spawnSync(python, spawnArgs, {
       cwd: explicitCwd ?? stagingDir,
@@ -508,11 +511,11 @@ export function runAudioScript(opts) {
     }
 
     const rawWavBytes = readFileSync(stagedOutWav);
-    const fmt = parseWavHeader(rawWavBytes);
+    const fmt = parseWavHeader(rawWavBytes, { errorCode: 'failure.audio-script', checkBlockAlign: true, allowEmpty: false });
     const wavBytes = rawWavBytes.subarray(0, fmt.riffEnd);
     let wav;
     try {
-      wav = readWav(wavBytes.subarray(0, fmt.decodeEnd));
+      wav = readWav(wavBytes);
     } catch (err) {
       throw new CompError('failure.audio-script', `声音脚本产出的 WAV 解析失败：${err.message}`);
     }
@@ -520,11 +523,6 @@ export function runAudioScript(opts) {
     const samples = wav.left.length;
     if (samples <= 0) {
       throw new CompError('failure.audio-script', '声音脚本产出的 WAV 样本数为 0');
-    }
-    for (let i = 0; i < samples; i++) {
-      if (!Number.isFinite(wav.left[i]) || !Number.isFinite(wav.right[i])) {
-        throw new CompError('failure.audio-script', `声音脚本产出的 WAV 在样本 ${i} 处含非有限值（NaN / Infinity）`);
-      }
     }
     if (expectedSamples !== null && Math.abs(samples - expectedSamples) > sampleTolerance) {
       throw new CompError(
