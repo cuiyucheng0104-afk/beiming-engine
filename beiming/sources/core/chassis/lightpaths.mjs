@@ -13,7 +13,8 @@
 //   负对照：直接光与间接光对调、光泽并进漫反射（在 out/ 下的源码副本里改、另编），每一条都必须判不过（有一个通道两道门里有一道不过）。
 //   node beiming/sources/core/chassis/lightpaths.mjs --root <参考包根目录> [--only <场景包名>] [--no-negative] [--out 报告.json]
 //   不给 --root 时读 BEIMING_CORE_LADDER_ROOT。
-//   漏判：任务表里有、结果表里没有结果的（场景包, 帧），覆盖表或结果表指向、参考包清单却不在的，都记进报告的 missing，有漏的不算全部过。
+//   漏判：任务表里有、结果表里没有结果的（场景包, 帧），覆盖表或结果表指向、参考包清单却不在的，参考包缺光路通道的（八层都要验），
+//   根目录里一个光路取值点都没有的，都记进报告的 missing，有漏的不算全部过。
 // 退出码：0 全部过；4 有一项不过或有漏判；3 缺工具链或参考包；2 用法错误。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -67,9 +68,11 @@ function coveragePoints(root) {
 }
 
 /** 参考包根目录里带光路通道的取值点：按（场景包, 帧）一个。{ points: [{ ids, pack, frame, size, ref, channels }], missing: [{ pack, frame, reason }] }；
- *  参考包清单不在的取值点判不了，按（场景包, 帧, 参考包）记一次进 missing */
+ *  参考包清单不在、或只带了一部分光路通道的取值点判不了，按（场景包, 帧, 参考包）记一次进 missing：每个光路取值点八层都要验，
+ *  不由参考包自己说验哪几层。覆盖表里不带光路通道的点是第 3、4 级的，不归这里；从任务表读的根目录是专门的光路参考包，不带的也记漏判 */
 export function lightPathPoints(root) {
   const by = new Map();
+  const dedicated = !fs.existsSync(path.join(root, 'coverage.json'));
   const { points, missing: lost } = coveragePoints(root);
   const gone = new Set();
   for (const p of points) {
@@ -80,13 +83,21 @@ export function lightPathPoints(root) {
       gone.add(`${key}#${p.ref}`);
       continue;
     }
-    const channels = lightPathsOf(JSON.parse(fs.readFileSync(manifest, 'utf8')).channels ?? []);
-    if (!channels.length) continue;
+    const listed = lightPathsOf(JSON.parse(fs.readFileSync(manifest, 'utf8')).channels ?? []);
+    if (!listed.length && !dedicated) continue;
+    const absent = LIGHT_PATHS.filter((n) => !listed.includes(n));
+    if (absent.length) {
+      if (!gone.has(`${key}#${p.ref}`)) lost.push({ pack, frame: p.frame, reason: `参考包 refs/${p.ref} 缺光路通道：${absent.join('、')}` });
+      gone.add(`${key}#${p.ref}`);
+      continue;
+    }
+    const channels = LIGHT_PATHS;
     if (!by.has(key)) by.set(key, { ids: [], pack, frame: p.frame, size: p.size, ref: p.ref, channels });
     const g = by.get(key);
     if (g.ref !== p.ref) throw new Error(`覆盖表里 ${pack} 第 ${p.frame} 帧的取值点指向不同的参考包`);
     g.ids.push(p.id);
   }
+  if (!by.size && !lost.length) lost.push({ pack: null, frame: null, reason: '根目录里没有一个带光路通道的取值点' });
   return { points: [...by.values()], missing: lost };
 }
 

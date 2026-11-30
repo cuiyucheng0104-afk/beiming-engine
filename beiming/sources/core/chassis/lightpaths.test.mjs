@@ -19,18 +19,24 @@ import { IDENTITY, translate, writePack } from './scenepack.mjs';
 const E2E = process.env.BEIMING_CHASSIS_E2E === '1';
 const tmp = (t, name) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), name)); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
 
-test('取值点：只收参考包清单带光路通道的，按（场景包, 帧）归组；参考包清单不在的记漏判；同一组指向不同参考包时拒收', (t) => {
+test('取值点：只收参考包清单带光路通道的，按（场景包, 帧）归组，八层都要验；缺层、参考包清单不在的记漏判；同一组指向不同参考包时拒收', (t) => {
   const root = tmp(t, 'lightpaths-cov-');
   const ref = (address, channels) => { fs.mkdirSync(path.join(root, 'refs', address), { recursive: true }); fs.writeFileSync(path.join(root, 'refs', address, 'ref.json'), JSON.stringify({ channels })); };
-  ref('a', ['color', 'diffuseDirect', 'emission', 'lightgroup:key']);
+  ref('a', ['color', ...LIGHT_PATHS, 'lightgroup:key']);
   ref('b', ['color', 'lightgroup:key']);
+  ref('part', ['color', 'diffuseDirect', 'emission']);
   const pt = (id, pack, frame, r) => ({ id, params: {}, scenePackDir: `scene-packs/${pack}`, frame, size: [8, 4], ref: r });
   const write = (points) => fs.writeFileSync(path.join(root, 'coverage.json'), JSON.stringify({ points }));
-  write([pt('lp/1', 'h', 0, 'a'), pt('lp/2', 'h', 0, 'a'), pt('l4/x', 'p', 0, 'b'), pt('lp/3', 'q', 2, 'gone')]);
+  write([pt('lp/1', 'h', 0, 'a'), pt('lp/2', 'h', 0, 'a'), pt('l4/x', 'p', 0, 'b'), pt('lp/3', 'q', 2, 'gone'), pt('lp/4', 'r', 0, 'part')]);
   const got = lightPathPoints(root);
-  assert.deepEqual(got.points.map((g) => [g.pack, g.frame, g.ref, g.ids, g.channels]), [['h', 0, 'a', ['lp/1', 'lp/2'], ['diffuseDirect', 'emission']]]);
-  assert.deepEqual(got.missing, [{ pack: 'q', frame: 2, reason: '参考包清单 refs/gone/ref.json 不在' }]);
-  ref('c', ['color', 'glossyDirect']);
+  assert.deepEqual(got.points.map((g) => [g.pack, g.frame, g.ref, g.ids, g.channels]), [['h', 0, 'a', ['lp/1', 'lp/2'], LIGHT_PATHS]]);
+  assert.deepEqual(got.missing, [
+    { pack: 'q', frame: 2, reason: '参考包清单 refs/gone/ref.json 不在' },
+    { pack: 'r', frame: 0, reason: '参考包 refs/part 缺光路通道：diffuseIndirect、glossyDirect、glossyIndirect、transmissionDirect、transmissionIndirect、environment' },
+  ]);
+  write([pt('l4/x', 'p', 0, 'b')]);
+  assert.deepEqual(lightPathPoints(root).missing, [{ pack: null, frame: null, reason: '根目录里没有一个带光路通道的取值点' }]);
+  ref('c', ['color', ...LIGHT_PATHS]);
   write([pt('lp/1', 'h', 0, 'a'), pt('lp/2', 'h', 0, 'c')]);
   assert.throws(() => lightPathPoints(root), /指向不同的参考包/);
 });
@@ -39,16 +45,21 @@ test('取值点：没有 coverage.json 时从 jobs.json 与 refs-results.jsonl �
   const root = tmp(t, 'lightpaths-jobs-');
   const ref = (address, channels) => { fs.mkdirSync(path.join(root, 'refs', address), { recursive: true }); fs.writeFileSync(path.join(root, 'refs', address, 'ref.json'), JSON.stringify({ channels })); };
   ref('a', ['color', 'diffuseDirect']);
-  ref('b', ['color', 'emission']);
+  ref('b', ['color', ...LIGHT_PATHS]);
   assert.throws(() => lightPathPoints(root), /没有 coverage.json/);
   fs.writeFileSync(path.join(root, 'jobs.json'), JSON.stringify([
     { pack: 'h', frame: 0, size: [8, 4], points: [{ id: 'lp/1', params: {} }] },
     { pack: 'q', frame: 0, size: [8, 4], points: [{ id: 'lp/2', params: {} }] },
+    { pack: 'old', frame: 0, size: [8, 4], points: [{ id: 'lp/3', params: {} }] },
   ]));
-  fs.writeFileSync(path.join(root, 'refs-results.jsonl'), ['{"pack":"h","frame":0,"address":"a"}', '{"pack":"h","frame":0,"address":"b"}', ''].join('\n'));
+  ref('colorOnly', ['color']);
+  fs.writeFileSync(path.join(root, 'refs-results.jsonl'), ['{"pack":"h","frame":0,"address":"a"}', '{"pack":"h","frame":0,"address":"b"}', '{"pack":"old","frame":0,"address":"colorOnly"}', ''].join('\n'));
   const got = lightPathPoints(root);
-  assert.deepEqual(got.points.map((g) => [g.pack, g.frame, g.size, g.ref, g.ids, g.channels]), [['h', 0, [8, 4], 'b', ['lp/1'], ['emission']]]);
-  assert.deepEqual(got.missing, [{ pack: 'q', frame: 0, reason: 'refs-results.jsonl 里没有这一包这一帧的结果' }]);
+  assert.deepEqual(got.points.map((g) => [g.pack, g.frame, g.size, g.ref, g.ids, g.channels]), [['h', 0, [8, 4], 'b', ['lp/1'], LIGHT_PATHS]]);
+  assert.deepEqual(got.missing, [
+    { pack: 'q', frame: 0, reason: 'refs-results.jsonl 里没有这一包这一帧的结果' },
+    { pack: 'old', frame: 0, reason: `参考包 refs/colorOnly 缺光路通道：${LIGHT_PATHS.join('、')}` },
+  ]);
 });
 
 test('口径差：三类（直接 + 间接）× 表面颜色 + 自发光 + 背景对 color；缺一层是 null', () => {
