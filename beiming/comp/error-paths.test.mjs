@@ -104,9 +104,10 @@ describe('1. 外部程序出错路径（spawn 失败 / ENOENT / 超时 / 非零�
       () => runTool(process.execPath, ['-e', 'console.error("fail-msg"); process.exit(7)']),
       (err) => isCompError('failure.ffmpeg')(err) && /退出码 7/.test(err.message) && /fail-msg/.test(err.message),
     );
+    // Windows 没有信号终止：进程自杀后只有退出码，报错里不会出现信号名
     assert.throws(
       () => runTool(process.execPath, ['-e', 'process.kill(process.pid, "SIGTERM")']),
-      (err) => isCompError('failure.ffmpeg')(err) && /SIGTERM/.test(err.message),
+      (err) => isCompError('failure.ffmpeg')(err) && (process.platform === 'win32' || /SIGTERM/.test(err.message)),
     );
   });
 
