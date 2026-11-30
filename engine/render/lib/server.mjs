@@ -72,7 +72,10 @@ export function createServer({ root, allow = [], middleware = null } = {}) {
       try { st = fs.statSync(x.file); } catch { return done(404); }
       if (st.isDirectory()) {
         const idx = path.join(x.file, 'index.html');
-        try { st = fs.statSync(idx); x = { file: idx, rel: x.rel + '/index.html' }; } catch { return done(404); }
+        const realIdx = real(idx);
+        if (realIdx === null) return done(404);
+        if (![...allowed].some(a => within(realIdx, a))) return done(403);
+        try { st = fs.statSync(realIdx); x = { file: realIdx, rel: x.rel + '/index.html' }; } catch { return done(404); }
       }
       if (!st.isFile()) return done(404);
       const type = MIME[path.extname(x.file).toLowerCase()] || 'application/octet-stream';
