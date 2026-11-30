@@ -1,30 +1,61 @@
 // 成规模盲选套件工具：组套件、前置判定线文件登记与哈希防篡改校验、纯 JS 精确二项检验与三档统计判定。
-// 口径约定：不读墙钟、不调 Math.random、零第三方依赖；公开套件清单与渲染页严格不含参考/候选来源标识；
-// 判定线文件缺失或在第一张选票之后被改动时，揭盲与判定一律明确报错拒绝执行。
-import { createHash } from 'node:crypto';
+// 口径约定：不读墙钟、不调 Math.random、零第三方依赖（默认随机种子经 node:crypto 生成并只写入答案键）；
+// 公开套件清单与渲染页严格不含参考/候选来源标识；判定参数与登记时间只以哈希校验过的判定线文件为准，
+// 判定线文件缺失、被改动或选票缺少绑定承诺哈希时，一律明确报错拒绝执行。
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { isCalendarDate } from '../cards/status.mjs';
 import { isPlainObject, withFileLock } from '../jobs/ledger.mjs';
 import { escapeHtml } from './board.mjs';
 import { scanQuestionLeaks } from './validate-question.mjs';
-import { checkSafeMediaUrl } from './wall.mjs';
+import {
+  checkControlledDir,
+  checkSafeMediaUrl,
+  checkZeroBlindLeak,
+  ensureRegularTarget,
+  freezeDeep,
+  hasDuplicateJsonKeys,
+  normalizeLeakText,
+  normalizeVotes,
+  parseIsoTimestamp,
+  seededBool,
+  sha256Hex,
+} from './wall.mjs';
 
 export const BLIND_SUITE_PUBLIC_FORMAT = 'bench-blind-suite-public/0.1';
 export const BLIND_SUITE_KEY_FORMAT = 'bench-blind-suite-key/0.1';
 export const BLIND_DECISION_LINE_FORMAT = 'bench-blind-decision-line/0.1';
 export const BLIND_SUITE_BALLOT_FORMAT = 'bench-blind-suite-ballot/0.1';
 export const BLIND_SUITE_REPORT_FORMAT = 'bench-blind-suite-report/0.1';
+export const BLIND_TIE_POLICIES = Object.freeze(['exclude', 'split-conservative']);
 
 export const MIN_BLIND_STILL_PAIRS = 30;
 export const MIN_BLIND_CLIP_PAIRS = 3;
 export const REQUIRED_CLIP_DURATION_SEC = 10;
 export const DEFAULT_ALTERNATIVE_RATE = 0.75;
+export const MIN_BLIND_SEED_BITS = 128;
 
-const ISO_TS_RE = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+const MIN_BLIND_SEED_BYTES = MIN_BLIND_SEED_BITS / 8;
+const MIN_BLIND_SEED_HEX_CHARS = MIN_BLIND_SEED_BITS / 4;
 const SHA256_RE = /^sha256:[0-9a-f]{64}$/;
+const HEX_ONLY_RE = /^[0-9a-fA-F]+$/;
 const CONTROLLED_ROUTE_PREFIX = /^\/(?:api|artifacts|media|blind|wall|films|refs)\//;
+
+const DECISION_LINE_PARAM_KEYS = new Set([
+  'decisionLine',
+  'alpha',
+  'testMethod',
+  'method',
+  'sampleSize',
+  'type1Error',
+  'type2Error',
+  'alternativeRate',
+  'nullRate',
+  'tiePolicy',
+  'committedAt',
+  'note',
+]);
 
 const FORBIDDEN_SUITE_WORDS = [
   'beiming',
@@ -49,6 +80,11 @@ const FORBIDDEN_SUITE_WORDS = [
   'gpt',
 ];
 
+const TIE_POLICY_LABEL = {
+  exclude: '从样本中剔除',
+  'split-conservative': '各计半票按保守方向取整',
+};
+
 const SUITE_STYLE = `
 :root{color-scheme:light dark;--line:#8885;--soft:#8882;--accent:#2563eb;--bad:#dc2626;--ok:#16a34a}
 *{box-sizing:border-box}
@@ -66,7 +102,7 @@ input[type=text]{padding:5px 8px;border:1px solid var(--line);border-radius:6px;
 pre.export-box{padding:10px;border:1px solid var(--line);border-radius:6px;overflow-x:auto;font-size:12px;min-height:40px;white-space:pre-wrap}
 `;
 
-/* ---------------- 基础校验与纯日历时间 ---------------- */
+/* ---------------- 基础校验与文件工具 ---------------- */
 
 function bad(message, Type = TypeError, extra = {}) {
   const err = new Type(message);
@@ -101,151 +137,22 @@ const unitProb = (v, at, { openZero = true, openOne = true } = {}) => {
   return v;
 };
 
-function freezeDeep(value) {
-  if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return Object.freeze(value.map(freezeDeep));
-  const out = {};
-  for (const [k, v] of Object.entries(value)) out[k] = freezeDeep(v);
-  return Object.freeze(out);
-}
-
-function dayNumber(date) {
-  const [year, month, d] = date.split('-').map(Number);
-  const y = month <= 2 ? year - 1 : year;
-  const yearOfEra = y - Math.floor(y / 400) * 400;
-  const dayOfYear = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + d - 1;
-  return Math.floor(y / 400) * 146097 + yearOfEra * 365 + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100) + dayOfYear;
-}
-
-function parseIsoTimestamp(value, at) {
-  if (typeof value !== 'string' || !value.isWellFormed()) bad(`${at} 必须是 ISO-8601 时间戳字符串`);
-  const m = ISO_TS_RE.exec(value);
-  if (!m) bad(`${at} 必须是带时区的 ISO-8601 时间戳（如 2026-11-23T10:00:00Z）`, RangeError);
-  const [, datePart, hhRaw, mmRaw, ssRaw, fracRaw = '', tzRaw, tzSign, tzHhRaw, tzMmRaw] = m;
-  if (!isCalendarDate(datePart)) bad(`${at} 中的日历日期无效`, RangeError);
-  const hh = Number(hhRaw), mm = Number(mmRaw), ss = Number(ssRaw);
-  if (hh > 23 || mm > 59 || ss > 59) bad(`${at} 中的时分秒超出范围`, RangeError);
-  let offsetSec = 0;
-  if (tzRaw !== 'Z') {
-    const tzH = Number(tzHhRaw), tzM = Number(tzMmRaw);
-    if (tzH > 23 || tzM > 59) bad(`${at} 中的时区偏移超出范围`, RangeError);
-    offsetSec = (tzSign === '-' ? -1 : 1) * (tzH * 3600 + tzM * 60);
+function normalizeSuiteSeed(seed, at = 'seed') {
+  if (typeof seed !== 'string' || !seed.isWellFormed() || seed.includes('\0')) {
+    bad(`${at} 必须是至少 ${MIN_BLIND_SEED_BITS} 位的非空字符串（不接受数字或空值）`);
   }
-  const epochDays = BigInt(dayNumber(datePart) - 719468);
-  const totalSec = epochDays * 86400n + BigInt(hh * 3600 + mm * 60 + ss - offsetSec);
-  const nanos = BigInt(fracRaw.padEnd(9, '0'));
-  return { raw: value, datePart, epochNs: totalSec * 1_000_000_000n + nanos };
-}
-
-function sha256Hex(input) {
-  return createHash('sha256').update(input).digest('hex');
-}
-
-function normalizeSeed(seed) {
-  if (typeof seed === 'number') {
-    if (!Number.isSafeInteger(seed)) bad('seed 为数字时必须是安全整数', RangeError);
-    return String(seed);
+  const trimmed = seed.trim();
+  if (trimmed.length === 0) {
+    bad(`${at} 必须是非空字符串`);
   }
-  if (typeof seed === 'string' && seed.isWellFormed() && seed.trim().length > 0 && !seed.includes('\0')) return seed;
-  bad('seed 必须显式提供，且必须是非空字符串或安全整数');
-}
-
-function seededBool(seed, index, salt) {
-  const digest = createHash('sha256').update(`${String(seed)}\0${salt}\0${index}`).digest();
-  return (digest.readUInt32BE(0) & 1) === 1;
-}
-
-function safeDecodePercentOnce(str) {
-  try {
-    return decodeURIComponent(str);
-  } catch {
-    return str.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
-      try {
-        return decodeURIComponent(seq);
-      } catch {
-        return seq;
-      }
-    });
-  }
-}
-
-function normalizeLeakText(s) {
-  return String(s).normalize('NFKC').replace(/\p{Cf}/gu, '').toLowerCase();
-}
-
-function expandLeakVariants(value) {
-  const str = String(value);
-  const variants = [str];
-  let cur = str;
-  for (let round = 0; round < 5 && cur.includes('%'); round += 1) {
-    const next = safeDecodePercentOnce(cur);
-    if (next === cur) break;
-    variants.push(next);
-    cur = next;
-  }
-  const extra = [];
-  for (const v of variants) {
-    if (v.includes('+')) extra.push(v.replace(/\+/g, ' '));
-  }
-  return extra.length ? [...variants, ...extra] : variants;
-}
-
-function checkZeroBlindLeak(value, sensitiveTokens, at) {
-  if (value === null || value === undefined) return;
-  for (const variant of expandLeakVariants(value)) {
-    const lower = normalizeLeakText(variant);
-    for (const token of sensitiveTokens) {
-      if (token && lower.includes(token)) {
-        bad(`${at} 含有可能泄露盲选来源或对照关系的标识，请使用已脱敏的中立名称`);
-      }
+  if (HEX_ONLY_RE.test(trimmed)) {
+    if (trimmed.length < MIN_BLIND_SEED_HEX_CHARS) {
+      bad(`${at} 长度不足 ${MIN_BLIND_SEED_BITS} 位（十六进制种子至少需要 ${MIN_BLIND_SEED_HEX_CHARS} 个字符）`, RangeError);
     }
+  } else if (Buffer.byteLength(trimmed, 'utf8') < MIN_BLIND_SEED_BYTES) {
+    bad(`${at} 长度不足 ${MIN_BLIND_SEED_BITS} 位（至少需要 ${MIN_BLIND_SEED_BYTES} 字节）`, RangeError);
   }
-}
-
-function hasDuplicateJsonKeys(raw) {
-  const open = [];
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw.charCodeAt(i);
-    if (ch === 123 || ch === 91) open.push(ch === 123 ? new Set() : null);
-    else if (ch === 125 || ch === 93) open.pop();
-    else if (ch === 34) {
-      const start = i;
-      for (i += 1; i < raw.length && raw.charCodeAt(i) !== 34; i += 1) {
-        if (raw.charCodeAt(i) === 92) i += 1;
-      }
-      let next = i + 1;
-      while (next < raw.length && raw.charCodeAt(next) <= 32) next += 1;
-      if (raw.charCodeAt(next) === 58 && open.at(-1)) {
-        const key = JSON.parse(raw.slice(start, i + 1));
-        if (open.at(-1).has(key)) return true;
-        open.at(-1).add(key);
-        i = next;
-      }
-    }
-  }
-  return false;
-}
-
-function ensureRegularTarget(filePath, what) {
-  const st = fs.lstatSync(filePath, { throwIfNoEntry: false });
-  if (st && (st.isSymbolicLink() || !st.isFile())) {
-    bad(`${what}目标文件必须是普通文件（不接受软链接或目录）`);
-  }
-}
-
-function checkControlledDir(dir, what) {
-  nonEmptyText(dir, `${what}目录`);
-  if (scanQuestionLeaks(dir).some((l) => l.code !== 'local-path')) {
-    bad(`${what}目录路径含有私有标记，拒绝读写`);
-  }
-  const resolved = path.resolve(dir);
-  const existing = fs.lstatSync(resolved, { throwIfNoEntry: false });
-  if (existing) {
-    if (existing.isSymbolicLink() || !existing.isDirectory()) bad(`${what}目录必须是真实目录（不接受软链接或普通文件）`);
-  } else {
-    fs.mkdirSync(resolved, { recursive: true });
-  }
-  return resolved;
+  return seed;
 }
 
 function atomicWriteJson(filePath, data) {
@@ -367,7 +274,7 @@ export function exactBinomialTest({ successes, trials, p0 = 0.5, alternative = '
   } else if (alternative === 'less') {
     pValue = binomTailLower(successes, trials, p0);
   } else if (p0 === 0.5) {
-    if (successes * 2 === trials) {
+    if (Math.abs(successes * 2 - trials) <= 1) {
       pValue = 1;
     } else {
       const hi = Math.max(successes, trials - successes);
@@ -394,27 +301,58 @@ export function exactBinomialTest({ successes, trials, p0 = 0.5, alternative = '
   });
 }
 
-function criticalSuccessThreshold(sampleSize, alpha, p0 = 0.5) {
-  const start = Math.floor(sampleSize / 2) + 1;
-  // 二分查找最小的 k ∈ [start, sampleSize]，使双侧尾部概率 <= alpha
-  let lo = start;
+// 按精确双侧二项检验的实际拒绝域（PMF 从两侧向众数递增归并）求下侧和上侧临界边界。
+function exactTwoSidedRejectionBounds(sampleSize, alpha, p0) {
+  const logPmf = new Float64Array(sampleSize + 1);
+  for (let k = 0; k <= sampleSize; k += 1) {
+    logPmf[k] = logBinomPmf(k, sampleSize, p0);
+  }
+  let lo = 0;
   let hi = sampleSize;
-  let found = null;
+  let lowerCritical = -1;
+  let upperCritical = sampleSize + 1;
+  let accMax = -Infinity;
+  let accSum = 0;
+
   while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const twoSided = Math.min(1, 2 * binomTailUpper(mid, sampleSize, p0));
-    if (twoSided <= alpha) {
-      found = mid;
-      hi = mid - 1;
+    const minLog = Math.min(logPmf[lo], logPmf[hi]);
+    const threshold = minLog + 1e-12;
+    let nextLo = lo;
+    let nextHi = hi;
+    const batchLogs = [];
+    while (nextLo <= nextHi && logPmf[nextLo] <= threshold) {
+      batchLogs.push(logPmf[nextLo]);
+      nextLo += 1;
+    }
+    while (nextHi >= nextLo && logPmf[nextHi] <= threshold) {
+      batchLogs.push(logPmf[nextHi]);
+      nextHi -= 1;
+    }
+    let newMax = accMax;
+    for (let i = 0; i < batchLogs.length; i += 1) {
+      if (batchLogs[i] > newMax) newMax = batchLogs[i];
+    }
+    let newSum = Number.isFinite(accMax) ? accSum * Math.exp(accMax - newMax) : 0;
+    for (let i = 0; i < batchLogs.length; i += 1) {
+      newSum += Math.exp(batchLogs[i] - newMax);
+    }
+    const newProb = nextLo > nextHi ? 1 : Math.min(1, Math.exp(newMax + Math.log(newSum)));
+    if (newProb <= alpha) {
+      accMax = newMax;
+      accSum = newSum;
+      if (nextLo > lo) lowerCritical = nextLo - 1;
+      if (nextHi < hi) upperCritical = nextHi + 1;
+      lo = nextLo;
+      hi = nextHi;
     } else {
-      lo = mid + 1;
+      break;
     }
   }
-  return found;
+  return { lowerCritical, upperCritical };
 }
 
 /**
- * 计算给定样本量下的双侧精确二项检验临界值、实际第一类错误概率与实际第二类错误概率。
+ * 计算给定样本量下的双侧精确二项检验实际拒绝域临界值、实际第一类错误概率、实际第二类错误概率与检验效能。
  */
 export function computeBinomialPower({ sampleSize, alpha, p0 = 0.5, alternativeRate = DEFAULT_ALTERNATIVE_RATE }) {
   safeInt(sampleSize, 'sampleSize', 1);
@@ -423,8 +361,8 @@ export function computeBinomialPower({ sampleSize, alpha, p0 = 0.5, alternativeR
   unitProb(alternativeRate, 'alternativeRate');
   if (alternativeRate <= p0) bad(`alternativeRate (${alternativeRate}) 必须大于 p0 (${p0})`, RangeError);
 
-  const criticalSuccesses = criticalSuccessThreshold(sampleSize, alpha, p0);
-  if (criticalSuccesses === null) {
+  const { lowerCritical, upperCritical } = exactTwoSidedRejectionBounds(sampleSize, alpha, p0);
+  if (lowerCritical < 0 && upperCritical > sampleSize) {
     return freezeDeep({
       sampleSize,
       alpha,
@@ -436,13 +374,19 @@ export function computeBinomialPower({ sampleSize, alpha, p0 = 0.5, alternativeR
       power: 0,
     });
   }
-  const actualType1Error = Math.min(1, 2 * binomTailUpper(criticalSuccesses, sampleSize, p0));
-  const lowerTail = sampleSize - criticalSuccesses;
+  const actualType1Error = Math.max(
+    0,
+    Math.min(1, binomTailLower(lowerCritical, sampleSize, p0) + binomTailUpper(upperCritical, sampleSize, p0)),
+  );
   const power = Math.max(
     0,
-    Math.min(1, binomTailUpper(criticalSuccesses, sampleSize, alternativeRate) + binomTailLower(lowerTail, sampleSize, alternativeRate)),
+    Math.min(
+      1,
+      binomTailLower(lowerCritical, sampleSize, alternativeRate) + binomTailUpper(upperCritical, sampleSize, alternativeRate),
+    ),
   );
   const actualType2Error = Math.max(0, Math.min(1, 1 - power));
+  const criticalSuccesses = upperCritical <= sampleSize ? upperCritical : null;
   return freezeDeep({
     sampleSize,
     alpha,
@@ -533,6 +477,13 @@ function normalizeDecisionLineSpec(rawInput, at = 'decisionLine') {
   if (alternativeRate <= 0.5) {
     bad(`${at}.alternativeRate (${alternativeRate}) 必须大于 0.5`, RangeError);
   }
+  if (dl.nullRate !== undefined && dl.nullRate !== 0.5) {
+    bad(`${at}.nullRate 必须为 0.5`, RangeError);
+  }
+  if (dl.tiePolicy === undefined || dl.tiePolicy === null) {
+    bad(`${at}.tiePolicy 必填，只能是 ${BLIND_TIE_POLICIES.join(' / ')}`, RangeError);
+  }
+  const tiePolicy = oneOf(dl.tiePolicy, BLIND_TIE_POLICIES, `${at}.tiePolicy`);
   const committedTs = parseIsoTimestamp(dl.committedAt, `${at}.committedAt`);
   const note = optText(dl.note, `${at}.note`);
   if (note !== null) {
@@ -548,9 +499,71 @@ function normalizeDecisionLineSpec(rawInput, at = 'decisionLine') {
     type2Error,
     alternativeRate,
     nullRate: 0.5,
+    tiePolicy,
     committedAt: committedTs.raw,
     ...(note !== null ? { note } : {}),
   };
+}
+
+function assertAllowedOptions(opts, allowedKeys, fnName) {
+  for (const key of Object.keys(opts)) {
+    if (DECISION_LINE_PARAM_KEYS.has(key)) {
+      bad(`判定参数只从哈希校验过的判定线文件读取，不接受另外传入的 ${key}`);
+    }
+    if (!allowedKeys.has(key)) {
+      bad(`${fnName} 包含未授权参数: ${key}`);
+    }
+  }
+}
+
+function pickDecisionLineFields(dl) {
+  return {
+    format: dl.format,
+    alpha: dl.alpha,
+    testMethod: dl.testMethod,
+    sampleSize: dl.sampleSize,
+    type1Error: dl.type1Error,
+    type2Error: dl.type2Error,
+    alternativeRate: dl.alternativeRate,
+    nullRate: dl.nullRate,
+    tiePolicy: dl.tiePolicy,
+    committedAt: dl.committedAt,
+    note: dl.note,
+  };
+}
+
+function summarizeDecisionLinePower(spec) {
+  const power = computeBinomialPower({
+    sampleSize: spec.sampleSize,
+    alpha: spec.alpha,
+    p0: spec.nullRate,
+    alternativeRate: spec.alternativeRate,
+  });
+  const requiredSampleSize = computeRequiredSampleSize({
+    alpha: spec.alpha,
+    type2Error: spec.type2Error,
+    p0: spec.nullRate,
+    alternativeRate: spec.alternativeRate,
+  });
+  return { power, requiredSampleSize };
+}
+
+function assertDecisionLineMatchesVerified(candidateSpec, verifiedSpec, where) {
+  const fields = ['alpha', 'testMethod', 'sampleSize', 'type1Error', 'type2Error', 'alternativeRate', 'nullRate', 'tiePolicy', 'committedAt'];
+  for (const field of fields) {
+    if (candidateSpec[field] !== verifiedSpec[field]) {
+      bad(`${where}.${field} 与哈希校验过的判定线文件不一致，拒绝继续`, Error, {
+        code: 'blind.decision-line-tampered',
+        exitCode: 4,
+      });
+    }
+  }
+  if ((candidateSpec.note ?? null) !== (verifiedSpec.note ?? null)) {
+    bad(`${where}.note 与哈希校验过的判定线文件不一致，拒绝继续`, Error, {
+      code: 'blind.decision-line-tampered',
+      exitCode: 4,
+    });
+  }
 }
 
 function readAndHashDecisionLineFile(filePath, what = '判定线文件', expectedSha256 = null) {
@@ -598,7 +611,7 @@ function readAndHashDecisionLineFile(filePath, what = '判定线文件', expecte
 
 /**
  * 看片前登记判定线文件：
- * - 若传入 `decisionLineSpec`，先校验并原子写入 `filePath`；
+ * - 若传入 `decisionLineSpec`，先校验（含必填的 `tiePolicy` 与写入文件的 `committedAt`）并原子写入 `filePath`；
  * - 若省略 `decisionLineSpec`，读取并校验磁盘上已写好的 `filePath`；
  * - 计算并记录文件原字节的 SHA-256，以及精确二项检验的理论误差与所需最小样本量。
  */
@@ -609,18 +622,7 @@ export function registerDecisionLine(filePath, decisionLineSpec) {
     atomicWriteJson(path.resolve(filePath), normalized);
   }
   const { sha256, spec } = readAndHashDecisionLineFile(filePath, '判定线文件');
-  const power = computeBinomialPower({
-    sampleSize: spec.sampleSize,
-    alpha: spec.alpha,
-    p0: spec.nullRate,
-    alternativeRate: spec.alternativeRate,
-  });
-  const requiredSampleSize = computeRequiredSampleSize({
-    alpha: spec.alpha,
-    type2Error: spec.type2Error,
-    p0: spec.nullRate,
-    alternativeRate: spec.alternativeRate,
-  });
+  const { power, requiredSampleSize } = summarizeDecisionLinePower(spec);
 
   return freezeDeep({
     format: BLIND_DECISION_LINE_FORMAT,
@@ -637,7 +639,7 @@ export function registerDecisionLine(filePath, decisionLineSpec) {
 }
 
 /**
- * 核对判定线文件存在且 SHA-256 未被改动。
+ * 核对判定线文件存在且 SHA-256 未被改动，返回经校验的文件内判定参数。
  */
 export function verifyDecisionLineFile(filePath, expectedSha256) {
   if (typeof expectedSha256 !== 'string' || !SHA256_RE.test(expectedSha256)) {
@@ -675,6 +677,7 @@ function computeSuiteLayoutDigest(suite) {
       type1Error: dl.type1Error,
       type2Error: dl.type2Error,
       alternativeRate: dl.alternativeRate,
+      tiePolicy: dl.tiePolicy,
       committedAt: dl.committedAt,
       ...(dl.note !== undefined ? { note: dl.note } : {}),
     },
@@ -702,6 +705,7 @@ function computeSuiteDecisionCommitment({ seed, suiteId, createdAt, layoutDigest
     type1Error: decisionLine.type1Error,
     type2Error: decisionLine.type2Error,
     alternativeRate: decisionLine.alternativeRate,
+    tiePolicy: decisionLine.tiePolicy,
     committedAt: decisionLine.committedAt,
     pairs: pairs.map((p) => ({
       pairId: p.pairId,
@@ -718,44 +722,45 @@ function computeSuiteDecisionCommitment({ seed, suiteId, createdAt, layoutDigest
 /**
  * 组装成规模盲选套件：
  * - 强制要求至少 30 组静帧（still）与至少 3 段 10 秒片段（clip）；
- * - 必须传入显式随机种子 `seed`；
- * - 必须关联已登记的看片前判定线（与磁盘文件核对 SHA-256）；
- * - 公开套件清单 `publicSuite` 严格剔除所有来源、参考/候选角色与原始编号，仅在独立的 `answerKey` 中保留对照表。
+ * - 默认由 node:crypto 生成至少 128 位随机种子，仅存进 answerKey；显式传入 seed 时长度不足 128 位即报错；
+ * - 判定参数与登记时间只从哈希校验过的 decisionLinePath 文件读取，拒绝另传 decisionLine 或任何判定参数；
+ * - 公开套件清单 publicSuite 严格剔除所有来源、参考/候选角色、种子与原始编号。
  */
 export function createBlindSuite(options) {
   const opts = plainObj(options, 'createBlindSuite 入参');
+  assertAllowedOptions(
+    opts,
+    new Set(['suiteId', 'purpose', 'pairs', 'seed', 'decisionLinePath', 'decisionLineSha256', 'createdAt']),
+    'createBlindSuite',
+  );
+
   const suiteId = nonEmptyText(opts.suiteId, 'suiteId');
   const purpose = opts.purpose === undefined ? 'blind-suite-equivalence' : nonEmptyText(opts.purpose, 'purpose');
   const createdTs = parseIsoTimestamp(opts.createdAt, 'createdAt');
-  const seed = normalizeSeed(opts.seed);
+  const seed = opts.seed === undefined
+    ? randomBytes(MIN_BLIND_SEED_BYTES).toString('hex')
+    : normalizeSuiteSeed(opts.seed, 'seed');
 
-  let registration;
-  if (opts.decisionLine !== undefined && opts.decisionLine !== null) {
-    const dlObj = plainObj(opts.decisionLine, 'decisionLine');
-    const dlPayload = isPlainObject(dlObj.decisionLine) ? dlObj.decisionLine : dlObj;
-    const dlSha = dlObj.sha256 ?? dlPayload.sha256;
-    if (typeof dlSha !== 'string' || !SHA256_RE.test(dlSha)) {
-      bad('decisionLine 必须先经过 registerDecisionLine 登记并带有规范 sha256');
-    }
-    const spec = normalizeDecisionLineSpec(dlPayload, 'decisionLine');
-    if (opts.decisionLinePath !== undefined && opts.decisionLinePath !== null) {
-      verifyDecisionLineFile(opts.decisionLinePath, dlSha);
-    }
-    registration = { sha256: dlSha, spec };
-  } else if (opts.decisionLinePath !== undefined && opts.decisionLinePath !== null) {
-    const reg = registerDecisionLine(opts.decisionLinePath);
-    registration = { sha256: reg.sha256, spec: normalizeDecisionLineSpec(reg.decisionLine, 'decisionLine') };
-  } else {
-    bad('必须提供已登记的判定线（decisionLine 或 decisionLinePath），缺失时拒绝组套件', TypeError, {
+  if (opts.decisionLinePath === undefined || opts.decisionLinePath === null) {
+    bad('必须提供已登记的判定线文件路径 decisionLinePath，缺失时拒绝组套件', TypeError, {
       code: 'blind.decision-line-missing',
       exitCode: 4,
     });
   }
 
+  let registration;
+  if (opts.decisionLineSha256 !== undefined) {
+    const verified = verifyDecisionLineFile(opts.decisionLinePath, opts.decisionLineSha256);
+    registration = { sha256: verified.sha256, spec: verified.decisionLine };
+  } else {
+    const read = readAndHashDecisionLineFile(opts.decisionLinePath, '判定线文件');
+    registration = { sha256: read.sha256, spec: read.spec };
+  }
+
   const dlSpec = registration.spec;
-  const committedTs = parseIsoTimestamp(dlSpec.committedAt, 'decisionLine.committedAt');
+  const committedTs = parseIsoTimestamp(dlSpec.committedAt, 'decisionLineFile.committedAt');
   if (committedTs.epochNs > createdTs.epochNs) {
-    bad('decisionLine.committedAt 不得晚于套件创建时间 createdAt', RangeError);
+    bad('判定线登记时间 committedAt 不得晚于套件创建时间 createdAt', RangeError);
   }
 
   if (!Array.isArray(opts.pairs) || opts.pairs.length === 0) {
@@ -787,10 +792,7 @@ export function createBlindSuite(options) {
     let durationSec;
     if (kind === 'clip') {
       clipCount += 1;
-      const dPair = p.durationSec;
-      const dRef = refParty.durationSec;
-      const dCand = candParty.durationSec;
-      for (const [label, dVal] of [['durationSec', dPair], ['reference.durationSec', dRef], ['candidate.durationSec', dCand]]) {
+      for (const [label, dVal] of [['durationSec', p.durationSec], ['reference.durationSec', refParty.durationSec], ['candidate.durationSec', candParty.durationSec]]) {
         if (dVal !== undefined && dVal !== null) {
           if (typeof dVal !== 'number' || !Number.isFinite(dVal) || dVal !== REQUIRED_CLIP_DURATION_SEC) {
             bad(`pairs[${i}].${label} 片段时长必须为 ${REQUIRED_CLIP_DURATION_SEC} 秒`, RangeError);
@@ -846,7 +848,6 @@ export function createBlindSuite(options) {
   parsedPairs.forEach((p, i) => {
     const pairId = `pair-${String(i + 1).padStart(padWidth, '0')}`;
     const swap = seededBool(seed, i, `blind-suite:${suiteId}`);
-    // swap=false: left=reference, right=candidate; swap=true: left=candidate, right=reference
     const left = swap ? p.candidate : p.reference;
     const right = swap ? p.reference : p.candidate;
     const leftRole = swap ? 'candidate' : 'reference';
@@ -876,18 +877,7 @@ export function createBlindSuite(options) {
     });
   });
 
-  const power = computeBinomialPower({
-    sampleSize: dlSpec.sampleSize,
-    alpha: dlSpec.alpha,
-    p0: dlSpec.nullRate,
-    alternativeRate: dlSpec.alternativeRate,
-  });
-  const requiredSampleSize = computeRequiredSampleSize({
-    alpha: dlSpec.alpha,
-    type2Error: dlSpec.type2Error,
-    p0: dlSpec.nullRate,
-    alternativeRate: dlSpec.alternativeRate,
-  });
+  const { power, requiredSampleSize } = summarizeDecisionLinePower(dlSpec);
 
   const publicDecisionLine = {
     format: BLIND_DECISION_LINE_FORMAT,
@@ -899,6 +889,7 @@ export function createBlindSuite(options) {
     type2Error: dlSpec.type2Error,
     alternativeRate: dlSpec.alternativeRate,
     nullRate: dlSpec.nullRate,
+    tiePolicy: dlSpec.tiePolicy,
     committedAt: dlSpec.committedAt,
     requiredSampleSize,
     actualType1Error: power.actualType1Error,
@@ -974,7 +965,7 @@ function validatePublicBlindSuite(suiteInput) {
     'pairs',
   ];
   if (!Object.keys(s).every((k) => allowedTop.includes(k))) {
-    bad('publicSuite 含有未授权字段（严禁混入对照表或来源键）');
+    bad('publicSuite 含有未授权字段（严禁混入对照表、种子或来源键）');
   }
   nonEmptyText(s.suiteId, 'publicSuite.suiteId');
   nonEmptyText(s.purpose, 'publicSuite.purpose');
@@ -987,17 +978,7 @@ function validatePublicBlindSuite(suiteInput) {
   if (stills + clips !== total) bad('publicSuite.counts 合计与分类数量不一致', RangeError);
 
   const dl = plainObj(s.decisionLine, 'publicSuite.decisionLine');
-  const dlSpec = normalizeDecisionLineSpec({
-    format: dl.format,
-    alpha: dl.alpha,
-    testMethod: dl.testMethod,
-    sampleSize: dl.sampleSize,
-    type1Error: dl.type1Error,
-    type2Error: dl.type2Error,
-    alternativeRate: dl.alternativeRate,
-    committedAt: dl.committedAt,
-    note: dl.note,
-  }, 'publicSuite.decisionLine');
+  const dlSpec = normalizeDecisionLineSpec(pickDecisionLineFields(dl), 'publicSuite.decisionLine');
   if (typeof dl.sha256 !== 'string' || !SHA256_RE.test(dl.sha256)) {
     bad('publicSuite.decisionLine.sha256 必须是规范 sha256 摘要');
   }
@@ -1065,7 +1046,7 @@ function validatePublicBlindSuite(suiteInput) {
     bad('publicSuite.decisionCommitment 格式非法');
   }
 
-  return { suite: s, committedTs, layoutDigest, decisionCommitment, decisionLineSha256: dl.sha256, decisionLineSpec: dlSpec };
+  return { suite: s, layoutDigest, decisionCommitment, decisionLineSha256: dl.sha256, decisionLineSpec: dlSpec };
 }
 
 class SafeHtml {
@@ -1167,7 +1148,7 @@ export function renderBlindSuiteHtml(publicSuiteInput) {
 <header>
   <h1>双盲对比套件</h1>
   <p class="note">套件 <code>${suite.suiteId}</code> · 共 ${suite.counts.total} 组（静帧 ${suite.counts.stills} 组 + 10 秒片段 ${suite.counts.clips} 段）· 左右位置随机分配且不标来源</p>
-  <p class="note">判定线已于 <time>${dl.committedAt}</time> 锁定（精确二项检验 · 显著性水平 ${dl.alpha} · 第一类错误上限 ${dl.type1Error} · 第二类错误上限 ${dl.type2Error} · 摘要 <code>${decisionLineSha256}</code>）</p>
+  <p class="note">判定线已于 <time>${dl.committedAt}</time> 锁定（精确二项检验 · 显著性水平 ${dl.alpha} · 第一类错误上限 ${dl.type1Error} · 第二类错误上限 ${dl.type2Error} · 平局处理：${TIE_POLICY_LABEL[dl.tiePolicy]} · 摘要 <code>${decisionLineSha256}</code>）</p>
   ${dl.note ? html`<p class="note">${dl.note}</p>` : rawHtml('')}
 </header>
 <main>
@@ -1185,31 +1166,6 @@ export function renderBlindSuiteHtml(publicSuiteInput) {
 }
 
 /* ---------------- 选票记录与揭盲统计判定 ---------------- */
-
-function normalizeVotes(votesInput, expectedPairIds) {
-  const expectedSet = new Set(expectedPairIds);
-  const voteMap = new Map();
-  if (Array.isArray(votesInput)) {
-    votesInput.forEach((item, idx) => {
-      const o = plainObj(item, `votes[${idx}]`);
-      const pairId = nonEmptyText(o.pairId, `votes[${idx}].pairId`);
-      const choice = oneOf(o.choice, ['left', 'right', 'tie'], `votes[${idx}].choice`);
-      if (!expectedSet.has(pairId)) bad(`votes 含有未知的 pairId: ${pairId}`);
-      if (voteMap.has(pairId)) bad(`votes 重复提交了 ${pairId}`);
-      voteMap.set(pairId, choice);
-    });
-  } else {
-    const o = plainObj(votesInput, 'votes');
-    for (const [pairId, choice] of Object.entries(o)) {
-      if (!expectedSet.has(pairId)) bad(`votes 含有未知的 pairId: ${pairId}`);
-      voteMap.set(pairId, oneOf(choice, ['left', 'right', 'tie'], `votes.${pairId}`));
-    }
-  }
-  for (const id of expectedPairIds) {
-    if (!voteMap.has(id)) bad(`votes 缺少对 ${id} 的投票`);
-  }
-  return Object.fromEntries(expectedPairIds.map((id) => [id, voteMap.get(id)]));
-}
 
 function readExistingStoreBallots(ballotStore) {
   if (Array.isArray(ballotStore)) return ballotStore;
@@ -1231,40 +1187,57 @@ function readExistingStoreBallots(ballotStore) {
   bad('ballotStore 必须是受控目录路径字符串或数组');
 }
 
+function validateBallotCommitmentBinding(b, { suiteId, layoutDigest, decisionCommitment, decisionLineSha256, committedTs, expectedIds, at }) {
+  if (b.format !== undefined && b.format !== BLIND_SUITE_BALLOT_FORMAT) {
+    bad(`${at}.format 必须是 ${BLIND_SUITE_BALLOT_FORMAT}`);
+  }
+  if (b.suiteId !== undefined && b.suiteId !== suiteId) {
+    bad(`${at}.suiteId 与当前盲选套件不匹配`);
+  }
+  for (const [field, expected, label] of [
+    ['decisionLineSha256', decisionLineSha256, '判定线摘要'],
+    ['decisionCommitment', decisionCommitment, '判定承诺哈希'],
+    ['layoutDigest', layoutDigest, '槽位排布摘要'],
+  ]) {
+    if (typeof b[field] !== 'string' || !SHA256_RE.test(b[field])) {
+      bad(`${at} 缺少绑定的${label} ${field}，拒绝导入`, TypeError, { code: 'blind.ballot-unbound', exitCode: 4 });
+    }
+    if (b[field] !== expected) {
+      bad(`${at}.${field} 与当前套件${label}不一致`, Error, { code: 'blind.decision-line-tampered', exitCode: 4 });
+    }
+  }
+  const voter = nonEmptyText(b.voter, `${at}.voter`);
+  const submittedTs = parseIsoTimestamp(b.submittedAt, `${at}.submittedAt`);
+  if (submittedTs.epochNs <= committedTs.epochNs) {
+    bad(`判定线登记时间 committedAt 必须早于 ${at}.submittedAt，判定违规无效`, RangeError);
+  }
+  const votes = normalizeVotes(b.votes, expectedIds);
+  return { voter, submittedTs, votes };
+}
+
 /**
  * 记录盲选套件选票：
- * - 强制要求 `decisionLinePath` 存在且与登记 SHA-256 完全一致；
- * - 若已有更早选票，同时核对其记录的 `decisionLineSha256` 与当前文件一致；
- * - 校验 `submittedAt >= decisionLine.committedAt` 与全量 `votes` 覆盖。
+ * - 强制要求 `decisionLinePath` 存在、SHA-256 与登记摘要一致且文件内参数与套件一致；
+ * - 选票必须自带绑定的 `decisionLineSha256`、`decisionCommitment`、`layoutDigest`，缺任一项即拒绝导入；
+ * - 强制校验判定线文件中的登记时间 `committedAt` 严格早于选票 `submittedAt`，并核对已有选票的绑定一致性。
  */
 export function recordBlindSuiteBallot(ballotStore, publicSuiteInput, ballotInput, { decisionLinePath } = {}) {
-  const { suite, committedTs, layoutDigest, decisionCommitment, decisionLineSha256 } = validatePublicBlindSuite(publicSuiteInput);
-  verifyDecisionLineFile(decisionLinePath, decisionLineSha256);
+  const { suite, layoutDigest, decisionCommitment, decisionLineSha256, decisionLineSpec } = validatePublicBlindSuite(publicSuiteInput);
+  const { decisionLine: verifiedDl } = verifyDecisionLineFile(decisionLinePath, decisionLineSha256);
+  assertDecisionLineMatchesVerified(decisionLineSpec, verifiedDl, 'publicSuite.decisionLine');
+  const committedTs = parseIsoTimestamp(verifiedDl.committedAt, 'decisionLineFile.committedAt');
 
   const b = plainObj(ballotInput, 'ballot');
-  if (b.format !== undefined && b.format !== BLIND_SUITE_BALLOT_FORMAT) {
-    bad(`ballot.format 必须是 ${BLIND_SUITE_BALLOT_FORMAT}`);
-  }
-  if (b.suiteId !== undefined && b.suiteId !== suite.suiteId) {
-    bad('ballot.suiteId 与盲选套件不匹配');
-  }
-  if (b.layoutDigest !== undefined && b.layoutDigest !== layoutDigest) {
-    bad('ballot.layoutDigest 与盲选套件槽位排布不匹配');
-  }
-  if (b.decisionCommitment !== undefined && b.decisionCommitment !== decisionCommitment) {
-    bad('ballot.decisionCommitment 与盲选套件判定承诺不匹配');
-  }
-  if (b.decisionLineSha256 !== undefined && b.decisionLineSha256 !== decisionLineSha256) {
-    bad('ballot.decisionLineSha256 与判定线摘要不匹配');
-  }
-
-  const voter = nonEmptyText(b.voter, 'ballot.voter');
-  const submittedTs = parseIsoTimestamp(b.submittedAt, 'ballot.submittedAt');
-  if (submittedTs.epochNs < committedTs.epochNs) {
-    bad('投票提交时间 submittedAt 早于判定线锁定时间 committedAt，判定违规无效', RangeError);
-  }
   const expectedIds = suite.pairs.map((p) => p.pairId);
-  const votes = normalizeVotes(b.votes, expectedIds);
+  const { voter, submittedTs, votes } = validateBallotCommitmentBinding(b, {
+    suiteId: suite.suiteId,
+    layoutDigest,
+    decisionCommitment,
+    decisionLineSha256,
+    committedTs,
+    expectedIds,
+    at: 'ballot',
+  });
 
   const ballot = freezeDeep({
     format: BLIND_SUITE_BALLOT_FORMAT,
@@ -1277,28 +1250,39 @@ export function recordBlindSuiteBallot(ballotStore, publicSuiteInput, ballotInpu
     votes,
   });
 
+  const checkExistingConsistency = (existing) => {
+    for (let i = 0; i < existing.length; i += 1) {
+      const prev = existing[i];
+      if (!prev || prev.decisionLineSha256 !== decisionLineSha256) {
+        bad('已有选票记录的判定线 SHA-256 与当前判定线不一致，拒绝写入新选票', Error, {
+          code: 'blind.decision-line-tampered',
+          exitCode: 4,
+        });
+      }
+      if (prev.decisionCommitment !== decisionCommitment || prev.layoutDigest !== layoutDigest) {
+        bad('已有选票记录的承诺摘要与当前套件不一致，拒绝写入新选票', Error, {
+          code: 'blind.decision-line-tampered',
+          exitCode: 4,
+        });
+      }
+      const prevTs = parseIsoTimestamp(prev.submittedAt, `existingBallots[${i}].submittedAt`);
+      if (prevTs.epochNs <= committedTs.epochNs) {
+        bad('判定线登记时间 committedAt 必须早于第一张选票提交时间', RangeError);
+      }
+    }
+  };
+
   if (typeof ballotStore === 'string') {
     const dir = checkControlledDir(ballotStore, '盲选选票');
     const ballotsFile = path.join(dir, 'ballots.jsonl');
     withFileLock(ballotsFile, (locked) => {
       const target = locked();
       ensureRegularTarget(target, '盲选选票日志');
-      const existing = readExistingStoreBallots(dir);
-      if (existing.length > 0 && existing[0].decisionLineSha256 !== decisionLineSha256) {
-        bad('第一张选票记录的判定线 SHA-256 与当前判定线不一致，拒绝写入新选票', Error, {
-          code: 'blind.decision-line-tampered',
-          exitCode: 4,
-        });
-      }
+      checkExistingConsistency(readExistingStoreBallots(dir));
       fs.appendFileSync(target, `${JSON.stringify(ballot)}\n`, 'utf8');
     });
   } else if (Array.isArray(ballotStore)) {
-    if (ballotStore.length > 0 && ballotStore[0]?.decisionLineSha256 !== decisionLineSha256) {
-      bad('第一张选票记录的判定线 SHA-256 与当前判定线不一致，拒绝写入新选票', Error, {
-        code: 'blind.decision-line-tampered',
-        exitCode: 4,
-      });
-    }
+    checkExistingConsistency(ballotStore);
     ballotStore.push(ballot);
   } else {
     bad('ballotStore 必须是受控目录路径字符串或数组');
@@ -1307,7 +1291,7 @@ export function recordBlindSuiteBallot(ballotStore, publicSuiteInput, ballotInpu
   return ballot;
 }
 
-function validateAnswerKeyForSuite(answerKeyInput, suite, layoutDigest, decisionCommitment, decisionLineSha256) {
+function validateAnswerKeyForSuite(answerKeyInput, suite, verifiedDl, layoutDigest, decisionCommitment, decisionLineSha256) {
   const key = plainObj(answerKeyInput, 'answerKey');
   if (key.format !== BLIND_SUITE_KEY_FORMAT) bad(`answerKey.format 必须是 ${BLIND_SUITE_KEY_FORMAT}`);
   if (key.suiteId !== suite.suiteId) bad('answerKey.suiteId 与 publicSuite.suiteId 不匹配');
@@ -1317,12 +1301,15 @@ function validateAnswerKeyForSuite(answerKeyInput, suite, layoutDigest, decision
   if (nonEmptyText(key.decisionLineSha256, 'answerKey.decisionLineSha256') !== decisionLineSha256) {
     bad('answerKey.decisionLineSha256 与 publicSuite 不一致');
   }
-  const keySeed = nonEmptyText(key.seed, 'answerKey.seed');
+  const keySeed = normalizeSuiteSeed(key.seed, 'answerKey.seed');
   const keyCreatedAt = nonEmptyText(key.createdAt, 'answerKey.createdAt');
   const keyDl = plainObj(key.decisionLine, 'answerKey.decisionLine');
   if (keyDl.sha256 !== decisionLineSha256) {
     bad('answerKey.decisionLine.sha256 与判定线摘要不一致');
   }
+  const keyDlSpec = normalizeDecisionLineSpec(pickDecisionLineFields(keyDl), 'answerKey.decisionLine');
+  assertDecisionLineMatchesVerified(keyDlSpec, verifiedDl, 'answerKey.decisionLine');
+
   if (!Array.isArray(key.pairs) || key.pairs.length !== suite.pairs.length) {
     bad('answerKey.pairs 数量与 publicSuite.pairs 不一致');
   }
@@ -1355,7 +1342,7 @@ function validateAnswerKeyForSuite(answerKeyInput, suite, layoutDigest, decision
     suiteId: key.suiteId,
     createdAt: keyCreatedAt,
     layoutDigest,
-    decisionLine: suite.decisionLine,
+    decisionLine: { ...verifiedDl, sha256: decisionLineSha256 },
     pairs: parsedKeyPairs,
   });
   if (key.decisionCommitment !== expectedCommitment || decisionCommitment !== expectedCommitment) {
@@ -1364,7 +1351,36 @@ function validateAnswerKeyForSuite(answerKeyInput, suite, layoutDigest, decision
   return parsedKeyPairs;
 }
 
-function summarizeGroupStats(obsList, alpha) {
+function resolveEffectiveCounts(referenceWins, candidateWins, ties, tiePolicy) {
+  if (tiePolicy === 'exclude') {
+    return {
+      effectiveReferenceWins: referenceWins,
+      effectiveCandidateWins: candidateWins,
+      effectiveSampleSize: referenceWins + candidateWins,
+    };
+  }
+  const lowHalf = Math.floor(ties / 2);
+  const highHalf = Math.ceil(ties / 2);
+  let effectiveReferenceWins;
+  let effectiveCandidateWins;
+  if (referenceWins > candidateWins) {
+    effectiveReferenceWins = referenceWins + lowHalf;
+    effectiveCandidateWins = candidateWins + highHalf;
+  } else if (candidateWins > referenceWins) {
+    effectiveReferenceWins = referenceWins + highHalf;
+    effectiveCandidateWins = candidateWins + lowHalf;
+  } else {
+    effectiveReferenceWins = referenceWins + lowHalf;
+    effectiveCandidateWins = candidateWins + highHalf;
+  }
+  return {
+    effectiveReferenceWins,
+    effectiveCandidateWins,
+    effectiveSampleSize: effectiveReferenceWins + effectiveCandidateWins,
+  };
+}
+
+function summarizeGroupStats(obsList, alpha, tiePolicy) {
   let referenceWins = 0;
   let candidateWins = 0;
   let ties = 0;
@@ -1375,34 +1391,60 @@ function summarizeGroupStats(obsList, alpha) {
   }
   const totalObservations = obsList.length;
   const decidedCount = referenceWins + candidateWins;
-  const binom = exactBinomialTest({ successes: referenceWins, trials: decidedCount, p0: 0.5, alternative: 'two-sided' });
+  const { effectiveReferenceWins, effectiveCandidateWins, effectiveSampleSize } = resolveEffectiveCounts(
+    referenceWins,
+    candidateWins,
+    ties,
+    tiePolicy,
+  );
+  const binom = exactBinomialTest({
+    successes: effectiveReferenceWins,
+    trials: effectiveSampleSize,
+    p0: 0.5,
+    alternative: 'two-sided',
+  });
   return {
     totalObservations,
     referenceWins,
     candidateWins,
     ties,
     decidedCount,
+    tiePolicy,
+    effectiveSampleSize,
+    effectiveReferenceWins,
+    effectiveCandidateWins,
     referenceWinRateAmongDecided: decidedCount > 0 ? referenceWins / decidedCount : null,
     tieRate: totalObservations > 0 ? ties / totalObservations : null,
     pValue: binom.pValue,
-    significant: decidedCount > 0 && binom.pValue <= alpha,
+    significant: effectiveSampleSize > 0 && binom.pValue <= alpha,
   };
 }
 
 /**
- * 揭盲并按预登记判定线与精确二项检验给出三档统计结论：
- * - 强制核验 `decisionLinePath` 文件存在，且 SHA-256 与登记摘要及第一张选票记录一致；
- * - 任一条件不满足（文件缺失、哈希不匹配）一律明确报错拒绝执行；
- * - 结论分三档：`distinguishable`（能分出）、`indistinguishable`（分不出）、`insufficient-sample`（样本不够，判不了），均附完整统计数字。
+ * 揭盲并按哈希校验过的判定线文件与精确二项检验给出三档统计结论：
+ * - 判定参数与登记时间只从校验过的 `decisionLinePath` 文件读取，不接受额外覆写参数；
+ * - 每张选票都必须自带绑定的承诺哈希且提交时间严格晚于判定线登记时间；
+ * - 二项检验与效能计算严格使用同一有效样本口径（按登记的 `tiePolicy` 剔除或折算后得到）；
+ * - 结论分三档：`distinguishable`（能分出）、`indistinguishable`（分不出）、`insufficient-sample`（样本不够，判不了）。
  */
-export function unblindBlindSuite({ publicSuite, answerKey, ballots, ballot, decisionLinePath }) {
-  const { suite, committedTs, layoutDigest, decisionCommitment, decisionLineSha256, decisionLineSpec } = validatePublicBlindSuite(publicSuite);
+export function unblindBlindSuite(options) {
+  const opts = plainObj(options, 'unblindBlindSuite 入参');
+  assertAllowedOptions(
+    opts,
+    new Set(['publicSuite', 'answerKey', 'ballots', 'ballot', 'decisionLinePath']),
+    'unblindBlindSuite',
+  );
 
-  // 1. 强校验判定线文件存在且哈希未被改动（与登记摘要一致）
-  verifyDecisionLineFile(decisionLinePath, decisionLineSha256);
+  const { publicSuite, answerKey, ballots, ballot, decisionLinePath } = opts;
+  const { suite, layoutDigest, decisionCommitment, decisionLineSha256, decisionLineSpec } = validatePublicBlindSuite(publicSuite);
 
-  // 2. 校验答案对照表与公开套件的承诺绑定
-  const keyPairs = validateAnswerKeyForSuite(answerKey, suite, layoutDigest, decisionCommitment, decisionLineSha256);
+  // 1. 强校验判定线文件存在且哈希未被改动，后续所有判定参数与登记时间均以此文件为准
+  const { decisionLine: verifiedDl } = verifyDecisionLineFile(decisionLinePath, decisionLineSha256);
+  assertDecisionLineMatchesVerified(decisionLineSpec, verifiedDl, 'publicSuite.decisionLine');
+  const committedTs = parseIsoTimestamp(verifiedDl.committedAt, 'decisionLineFile.committedAt');
+
+  // 2. 校验答案对照表与公开套件、校验后判定线的承诺绑定
+  const keyPairs = validateAnswerKeyForSuite(answerKey, suite, verifiedDl, layoutDigest, decisionCommitment, decisionLineSha256);
 
   // 3. 读取选票（支持目录路径、单张选票或选票数组）
   let rawBallots;
@@ -1419,42 +1461,19 @@ export function unblindBlindSuite({ publicSuite, answerKey, ballots, ballot, dec
     bad('选票为空，至少需要 1 张有效选票才能执行揭盲与判定', RangeError);
   }
 
-  // 4. 校验每张选票与第一张选票锁定的判定线哈希一致（防止第一张选票之后判定线被改动）
+  // 4. 校验每张选票自带完整绑定承诺哈希且登记时间严格早于第一张及全部选票
   const expectedIds = suite.pairs.map((p) => p.pairId);
-  const firstBallotHash = rawBallots[0]?.decisionLineSha256;
-  if (firstBallotHash !== undefined && firstBallotHash !== decisionLineSha256) {
-    bad('判定线文件在第一张选票之后被改动（SHA-256 哈希与第一张选票记录不匹配），拒绝执行揭盲与判定', Error, {
-      code: 'blind.decision-line-tampered',
-      exitCode: 4,
-    });
-  }
-
   const normalizedBallots = rawBallots.map((raw, bIdx) => {
     const b = plainObj(raw, `ballots[${bIdx}]`);
-    if (b.format !== undefined && b.format !== BLIND_SUITE_BALLOT_FORMAT) {
-      bad(`ballots[${bIdx}].format 必须是 ${BLIND_SUITE_BALLOT_FORMAT}`);
-    }
-    if (b.suiteId !== undefined && b.suiteId !== suite.suiteId) {
-      bad(`ballots[${bIdx}].suiteId 与当前盲选套件不匹配`);
-    }
-    if (b.layoutDigest !== layoutDigest) {
-      bad(`ballots[${bIdx}].layoutDigest 缺失或与当前套件槽位排布不一致`);
-    }
-    if (b.decisionCommitment !== decisionCommitment) {
-      bad(`ballots[${bIdx}].decisionCommitment 缺失或与当前套件判定承诺不一致`);
-    }
-    if (b.decisionLineSha256 !== decisionLineSha256) {
-      bad(`ballots[${bIdx}].decisionLineSha256 缺失或与当前判定线摘要不一致（可能已被改动）`, Error, {
-        code: 'blind.decision-line-tampered',
-        exitCode: 4,
-      });
-    }
-    const voter = nonEmptyText(b.voter, `ballots[${bIdx}].voter`);
-    const submittedTs = parseIsoTimestamp(b.submittedAt, `ballots[${bIdx}].submittedAt`);
-    if (submittedTs.epochNs < committedTs.epochNs) {
-      bad(`ballots[${bIdx}].submittedAt 早于判定线锁定时间 committedAt`, RangeError);
-    }
-    const votes = normalizeVotes(b.votes, expectedIds);
+    const { voter, submittedTs, votes } = validateBallotCommitmentBinding(b, {
+      suiteId: suite.suiteId,
+      layoutDigest,
+      decisionCommitment,
+      decisionLineSha256,
+      committedTs,
+      expectedIds,
+      at: `ballots[${bIdx}]`,
+    });
     return { voter, submittedAt: submittedTs.raw, votes };
   });
 
@@ -1477,7 +1496,7 @@ export function unblindBlindSuite({ publicSuite, answerKey, ballots, ballot, dec
       observations.push(entry);
       return entry;
     });
-    const ballotSummary = summarizeGroupStats(ballotObs, decisionLineSpec.alpha);
+    const ballotSummary = summarizeGroupStats(ballotObs, verifiedDl.alpha, verifiedDl.tiePolicy);
     return {
       voter: b.voter,
       submittedAt: b.submittedAt,
@@ -1486,34 +1505,37 @@ export function unblindBlindSuite({ publicSuite, answerKey, ballots, ballot, dec
     };
   });
 
-  // 6. 精确二项检验与三档统计判定
-  const overall = summarizeGroupStats(observations, decisionLineSpec.alpha);
-  const stillStats = summarizeGroupStats(observations.filter((o) => o.kind === 'still'), decisionLineSpec.alpha);
-  const clipStats = summarizeGroupStats(observations.filter((o) => o.kind === 'clip'), decisionLineSpec.alpha);
+  // 6. 精确二项检验与效能计算使用同一有效样本口径 n
+  const overall = summarizeGroupStats(observations, verifiedDl.alpha, verifiedDl.tiePolicy);
+  const stillStats = summarizeGroupStats(observations.filter((o) => o.kind === 'still'), verifiedDl.alpha, verifiedDl.tiePolicy);
+  const clipStats = summarizeGroupStats(observations.filter((o) => o.kind === 'clip'), verifiedDl.alpha, verifiedDl.tiePolicy);
 
-  const totalObservations = overall.totalObservations;
-  const powerInfo = computeBinomialPower({
-    sampleSize: totalObservations,
-    alpha: decisionLineSpec.alpha,
-    p0: 0.5,
-    alternativeRate: decisionLineSpec.alternativeRate,
-  });
-  const requiredSampleSize = computeRequiredSampleSize({
-    alpha: decisionLineSpec.alpha,
-    type2Error: decisionLineSpec.type2Error,
-    p0: 0.5,
-    alternativeRate: decisionLineSpec.alternativeRate,
-  });
-  const decidedPowerInfo = overall.decidedCount > 0
+  const effectiveSampleSize = overall.effectiveSampleSize;
+  const powerInfo = effectiveSampleSize > 0
     ? computeBinomialPower({
-        sampleSize: overall.decidedCount,
-        alpha: decisionLineSpec.alpha,
-        p0: 0.5,
-        alternativeRate: decisionLineSpec.alternativeRate,
+        sampleSize: effectiveSampleSize,
+        alpha: verifiedDl.alpha,
+        p0: verifiedDl.nullRate,
+        alternativeRate: verifiedDl.alternativeRate,
       })
-    : null;
+    : {
+        sampleSize: 0,
+        alpha: verifiedDl.alpha,
+        p0: verifiedDl.nullRate,
+        alternativeRate: verifiedDl.alternativeRate,
+        criticalSuccesses: null,
+        actualType1Error: 0,
+        actualType2Error: 1,
+        power: 0,
+      };
+  const requiredSampleSize = computeRequiredSampleSize({
+    alpha: verifiedDl.alpha,
+    type2Error: verifiedDl.type2Error,
+    p0: verifiedDl.nullRate,
+    alternativeRate: verifiedDl.alternativeRate,
+  });
 
-  const sampleSufficient = powerInfo.actualType2Error <= decisionLineSpec.type2Error;
+  const sampleSufficient = effectiveSampleSize > 0 && powerInfo.actualType2Error <= verifiedDl.type2Error;
   let conclusion;
   let conclusionLabel;
   if (overall.significant) {
@@ -1537,28 +1559,32 @@ export function unblindBlindSuite({ publicSuite, answerKey, ballots, ballot, dec
     conclusion,
     conclusionLabel,
     statistics: {
-      testMethod: 'exact-binomial',
+      testMethod: verifiedDl.testMethod,
+      tiePolicy: verifiedDl.tiePolicy,
       totalPairs: suite.counts.total,
       stillPairs: suite.counts.stills,
       clipPairs: suite.counts.clips,
       ballotCount: normalizedBallots.length,
-      totalObservations,
+      totalObservations: overall.totalObservations,
       referenceWins: overall.referenceWins,
       candidateWins: overall.candidateWins,
       ties: overall.ties,
       decidedCount: overall.decidedCount,
+      effectiveSampleSize,
+      effectiveReferenceWins: overall.effectiveReferenceWins,
+      effectiveCandidateWins: overall.effectiveCandidateWins,
       referenceWinRateAmongDecided: overall.referenceWinRateAmongDecided,
       tieRate: overall.tieRate,
       pValue: overall.pValue,
-      alpha: decisionLineSpec.alpha,
-      registeredType1Error: decisionLineSpec.type1Error,
-      registeredType2Error: decisionLineSpec.type2Error,
-      alternativeRate: decisionLineSpec.alternativeRate,
+      alpha: verifiedDl.alpha,
+      registeredType1Error: verifiedDl.type1Error,
+      registeredType2Error: verifiedDl.type2Error,
+      alternativeRate: verifiedDl.alternativeRate,
       actualType1Error: powerInfo.actualType1Error,
       actualType2Error: powerInfo.actualType2Error,
       power: powerInfo.power,
       requiredSampleSize,
-      criticalSuccesses: decidedPowerInfo?.criticalSuccesses ?? powerInfo.criticalSuccesses,
+      criticalSuccesses: powerInfo.criticalSuccesses,
       sampleSufficient,
       byKind: {
         still: stillStats,
