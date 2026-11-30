@@ -57,13 +57,35 @@ export function frameIndex(sheet, t, start = 0, fps = sheet.fps, loop = false) {
   return Math.max(0, Math.min(sheet.frames - 1, n));
 }
 
+let activePageUsers = 0;
+let closingServer = null;
+
 async function pageFrames(dir, tmp, { from, until, fps, size, query, alpha, crop, frameTimeoutMs }) {
   const { openFilm, closeServer, renderFrame, finalFaultCheck } = await import('../render/page.mjs');
   const [w, h] = size;
+  while (closingServer) await closingServer;
+  activePageUsers += 1;
   let film = null;
+  let released = false;
   const close = onCleanup(async () => {
-    if (film) await film.close().catch(() => {});
-    await closeServer().catch(() => {});
+    if (film) {
+      const f = film;
+      film = null;
+      await f.close().catch(() => {});
+    }
+    if (!released) {
+      released = true;
+      activePageUsers = Math.max(0, activePageUsers - 1);
+      if (activePageUsers === 0) {
+        const closing = Promise.resolve(closeServer()).catch(() => {}).finally(() => {
+          if (closingServer === closing) closingServer = null;
+        });
+        closingServer = closing;
+        await closing;
+      }
+    } else if (closingServer && activePageUsers === 0) {
+      await closingServer;
+    }
   });
   try {
     film = await openFilm(dir, { w, h, query });

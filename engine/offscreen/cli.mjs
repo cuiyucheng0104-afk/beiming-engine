@@ -15,7 +15,7 @@ import { defineCommand, isMain, runCli, usageError } from '../../tools/lib/cli.m
 import { loadGpu } from './load.mjs';
 import { createHost } from './host.mjs';
 import { ENCODER_CHOICES, MASTER_CQ, MODES, resolveEncodeAsync } from './encode.mjs';
-import { parseFrameList, parseSize, resolveWork } from './args.mjs';
+import { parseFrameList, parseFrameRange, parseSize, resolveWork } from './args.mjs';
 import { parseBatchJobs, runBatch } from './batch.mjs';
 import { createDaemonServer, defaultSocketPath, executeOffscreenJob, resolveDaemonTarget, sendDaemonRequest } from './daemon.mjs';
 
@@ -90,9 +90,8 @@ export function resolveArgs({ sub, work, extra = [] }, opts, cwd = process.cwd()
     return { sub, file, out, frameList: parseFrameList(opts.frames), width, height, fps: opts.fps, inflight: opts.inflight };
   }
   if (!opts.frames) throw usageError('missing-frames', 'render 需要 --frames a:b（含 a 不含 b 的整数帧号）', '例如 --frames 0:96');
-  const fm = /^(\d+):(\d+)$/.exec(opts.frames);
-  if (!fm || +fm[2] <= +fm[1]) throw usageError('bad-value', `--frames 要写成 a:b，且止必须大于起，收到「${opts.frames}」`, '例如 --frames 0:96');
-  return { sub, file, out, from: +fm[1], to: +fm[2], width, height, fps: opts.fps, inflight: opts.inflight };
+  const [from, to] = parseFrameRange(opts.frames);
+  return { sub, file, out, from, to, width, height, fps: opts.fps, inflight: opts.inflight };
 }
 
 export const command = defineCommand({

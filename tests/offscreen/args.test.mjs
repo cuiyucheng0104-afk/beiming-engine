@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as argsMod from '../../engine/offscreen/args.mjs';
+import * as batchMod from '../../engine/offscreen/batch.mjs';
 import * as cliMod from '../../engine/offscreen/cli.mjs';
 
 const { parseFrameList, parseSize, resolveWork } = argsMod;
@@ -158,4 +159,66 @@ test('resolveWork：符号链接解析（指向仓库内放行，指向仓库外
 
   assert.equal(resolveWork(linkToInside, ROOT), INK);
   throwsUsage(() => resolveWork(linkToOutside, ROOT), 'usage.work-outside-repo');
+});
+
+test('render --frames a:b：cli.resolveArgs 拒绝超出安全整数或溢出 Infinity 的起止帧', () => {
+  const unsafeRanges = [
+    `0:1${'0'.repeat(400)}`,
+    '0:9007199254740992',
+    '0:9007199254740993',
+    '9007199254740991:9007199254740992',
+    '9007199254740992:9007199254740994',
+    `9007199254740992:1${'0'.repeat(400)}`,
+  ];
+
+  for (const frames of unsafeRanges) {
+    assert.throws(
+      () => cliMod.resolveArgs(
+        { sub: 'render', work: 'lab/offscreen/ink.mjs' },
+        { size: '320x180', fps: 24, inflight: 3, out: 'out/range-check.mp4', frames },
+        ROOT,
+      ),
+      e => e && e.exitCode === 2 && e.code === 'usage.bad-value' && /安全整数/.test(e.message),
+      `cli.resolveArgs 应拒绝超出安全整数范围的 --frames「${frames}」`,
+    );
+  }
+
+  // 安全整数边界内的合法区间仍正常解析
+  const cliOk = cliMod.resolveArgs(
+    { sub: 'render', work: 'lab/offscreen/ink.mjs' },
+    { size: '320x180', fps: 24, inflight: 3, out: 'out/range-ok.mp4', frames: '9007199254740990:9007199254740991' },
+    ROOT,
+  );
+  assert.equal(cliOk.from, 9007199254740990);
+  assert.equal(cliOk.to, 9007199254740991);
+});
+
+test('render --frames a:b：batch.parseBatchJobs 拒绝超出安全整数或溢出 Infinity 的起止帧', () => {
+  const unsafeRanges = [
+    `0:1${'0'.repeat(400)}`,
+    '0:9007199254740992',
+    '0:9007199254740993',
+    '9007199254740991:9007199254740992',
+    '9007199254740992:9007199254740994',
+    `9007199254740992:1${'0'.repeat(400)}`,
+  ];
+
+  for (const frames of unsafeRanges) {
+    assert.throws(
+      () => batchMod.parseBatchJobs(
+        [{ id: 'r1', mode: 'render', work: 'lab/offscreen/ink.mjs', out: 'out/batch-range-check.mp4', frames, size: '320x180' }],
+        { cwd: ROOT },
+      ),
+      e => e && e.exitCode === 2 && e.code === 'usage.bad-value' && /安全整数/.test(e.message),
+      `batch.parseBatchJobs 应拒绝超出安全整数范围的 frames「${frames}」`,
+    );
+  }
+
+  // 安全整数边界内的合法区间仍正常解析
+  const [batchOk] = batchMod.parseBatchJobs(
+    [{ id: 'r-ok', mode: 'render', work: 'lab/offscreen/ink.mjs', out: 'out/batch-range-ok.mp4', frames: '9007199254740990:9007199254740991', size: '320x180' }],
+    { cwd: ROOT },
+  );
+  assert.equal(batchOk.from, 9007199254740990);
+  assert.equal(batchOk.to, 9007199254740991);
 });

@@ -4,13 +4,13 @@
 // 因为 Windows 上 Node 不允许不经 shell 直接启动 .cmd / .bat（spawnSync 报 EINVAL，CI 的 windows-paths 上实测）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { buildScene, loadLock, readLayers, renderArgs, resolveRt } from '../../engine/native/rt.mjs';
+import { buildScene, cacheDir, ensurePrivateDir, loadLock, readLayers, renderArgs, resolveRt } from '../../engine/native/rt.mjs';
 import { platformKey } from '../../engine/native/runtime.mjs';
 import { EXIT } from '../../engine/native/cli.mjs';
 
@@ -176,18 +176,70 @@ test('命令行：render --timeout 0 与负数按用法错误退 2，不静默�
   } finally { cleanup(dir); }
 });
 
-test('命令行：非 Windows 下默认缓存路径含非 ASCII 字符时回退到系统临时目录', { skip: process.platform === 'win32' && '仅测非 Windows 路径回退' }, () => {
+test('命令行：非 Windows 下默认缓存路径含非 ASCII 字符时回退到按用户隔离的临时目录且不越出夹具', { skip: process.platform === 'win32' && '仅测非 Windows 路径回退' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'bne-rt-cache-'));
   try {
     const { exe, scene } = makeFakeRt(dir);
     const out = join(dir, 'out'), rec = join(dir, 'rec.json');
-    const env = envWith({ BNE_RT_BIN: exe, BNE_ALLOW_VERSION: '9.9.9-test', XDG_CACHE_HOME: join(dir, '中文缓存'), FAKE_RT_LOG: rec });
+    const tmpRoot = join(dir, 'tmp');
+    mkdirSync(tmpRoot);
+    const env = envWith({
+      BNE_RT_BIN: exe,
+      BNE_ALLOW_VERSION: '9.9.9-test',
+      XDG_CACHE_HOME: join(dir, '中文缓存'),
+      TMPDIR: tmpRoot,
+      TMP: tmpRoot,
+      TEMP: tmpRoot,
+      FAKE_RT_LOG: rec,
+    });
     delete env.VORK_CACHE_DIR;
     const r = spawnSync(process.execPath, [ENTRY, 'render', scene, '--out', out, '--at', '0', '--json'], { encoding: 'utf8', env, timeout: 30000 });
     assert.equal(r.status, 0, r.stderr);
     const logged = JSON.parse(readFileSync(rec, 'utf8'));
     assert.notEqual(logged.cache, '/bne-rt-cache');
     assert.ok(logged.cache.startsWith(tmpdir()), `缓存应回退到系统临时目录，实际 ${logged.cache}`);
+    assert.ok(logged.cache.startsWith(tmpRoot + sep), `测试回退缓存应留在夹具临时根内，实际 ${logged.cache}`);
+    assert.notEqual(basename(logged.cache), 'bne-rt-cache', `回退缓存目录应按用户隔离，不应共用固定名：${logged.cache}`);
+    assert.ok(basename(logged.cache).includes(String(process.getuid())), `非 Windows 回退缓存目录名应包含当前用户标识，实际 ${logged.cache}`);
     assert.ok(!/[^ -~]/.test(logged.cache), `回退缓存路径应为 ASCII，实际 ${logged.cache}`);
   } finally { cleanup(dir); }
+});
+
+test('cacheDir：非 ASCII 缓存路径回退目录在 POSIX 与 Windows 上均按用户隔离且保持纯 ASCII', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bne-rt-cache-iso-'));
+  try {
+    const tmpRoot = join(dir, 'tmp');
+    mkdirSync(tmpRoot);
+    const posixA = cacheDir({ XDG_CACHE_HOME: join(dir, '中文缓存'), TMPDIR: tmpRoot }, { platform: 'linux', uid: 1000 });
+    const posixB = cacheDir({ XDG_CACHE_HOME: join(dir, '中文缓存'), TMPDIR: tmpRoot }, { platform: 'linux', uid: 1001 });
+    assert.notEqual(posixA, posixB);
+    assert.ok(posixA.startsWith(tmpRoot + sep) && posixB.startsWith(tmpRoot + sep));
+    assert.ok(!/[^ -~]/.test(posixA) && !/[^ -~]/.test(posixB));
+
+    // TMPDIR 本身含非 ASCII 时回退到 /tmp，仍按用户隔离
+    const nonAsciiTmp = cacheDir({ XDG_CACHE_HOME: join(dir, '中文缓存'), TMPDIR: join(dir, '中文临时') }, { platform: 'linux', uid: 2002 });
+    assert.equal(nonAsciiTmp, join('/tmp', 'bne-rt-cache-u2002'));
+
+    // Windows 上不同中文用户名回退目录互相隔离且不含非 ASCII
+    const winA = cacheDir({ LOCALAPPDATA: join(dir, '用户甲', 'Local') }, { platform: 'win32', uid: null, username: '用户甲', cwd: dir });
+    const winB = cacheDir({ LOCALAPPDATA: join(dir, '用户乙', 'Local') }, { platform: 'win32', uid: null, username: '用户乙', cwd: dir });
+    assert.notEqual(winA, winB);
+    assert.notEqual(basename(winA), 'bne-rt-cache');
+    assert.ok(!/[^ -~]/.test(winA) && !/[^ -~]/.test(winB));
+  } finally { cleanup(dir); }
+});
+
+test('默认缓存目录：新建的只有自己能进；别人可写的、符号链接的一律拒用（exit 3）', { skip: process.platform === 'win32' }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-cache-own-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fresh = join(root, 'fresh');
+  assert.equal(await ensurePrivateDir(fresh), fresh);
+  assert.equal(statSync(fresh).mode & 0o777, 0o700);
+  const open = join(root, 'open');
+  mkdirSync(open);
+  chmodSync(open, 0o777);
+  await assert.rejects(ensurePrivateDir(open), (e) => e.exitCode === EXIT.ENV && /别的用户可写/.test(e.message));
+  const link = join(root, 'link');
+  symlinkSync(fresh, link);
+  await assert.rejects(ensurePrivateDir(link), (e) => e.exitCode === EXIT.ENV && /不是目录/.test(e.message));
 });

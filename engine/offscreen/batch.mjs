@@ -17,7 +17,7 @@ import { loadGpu } from './load.mjs';
 import { createHost } from './host.mjs';
 import { renderFrames, renderFrameList } from './frames.mjs';
 import { ENCODER_CHOICES, MASTER_CQ, MODES, PIX_FMTS, resolveEncode, resolveEncodeAsync, startEncoder } from './encode.mjs';
-import { parseFrameList, parseSize, resolveWork } from './args.mjs';
+import { parseFrameList, parseFrameRange, parseSize, resolveWork } from './args.mjs';
 
 const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'));
 const sha16 = buf => createHash('sha256').update(buf).digest('hex').slice(0, 16);
@@ -80,8 +80,7 @@ export function parseBatchJobs(input, { cwd = process.cwd(), manifestDir = null,
     if (mode === 'stills') {
       return { id, mode, file, out, frameList: parseFrameList(framesSpec), width, height, fps, inflight, query };
     }
-    const fm = /^(\d+):(\d+)$/.exec(String(framesSpec).trim());
-    if (!fm || +fm[2] <= +fm[1]) throw usageError('bad-value', `作业 ${id} 的 render frames 要写成 a:b 且止 > 起，收到「${framesSpec}」`, '例如 "0:96"');
+    const [from, to] = parseFrameRange(framesSpec, { label: `作业 ${id} 的 render frames`, hint: '例如 "0:96"' });
     const encodeMode = String(item.encodeMode ?? item['encode-mode'] ?? defaults.encodeMode ?? 'pro');
     const rawEncoder = String(item.encoder ?? defaults.encoder ?? 'auto');
     const rawPix = item.pixFmt ?? item['pix-fmt'] ?? defaults.pixFmt ?? null;
@@ -94,7 +93,7 @@ export function parseBatchJobs(input, { cwd = process.cwd(), manifestDir = null,
     const crf = Number(item.crf ?? defaults.crf ?? 14);
     const cq = Number(item.cq ?? defaults.cq ?? MASTER_CQ);
     const preset = String(item.preset ?? defaults.preset ?? 'medium');
-    return { id, mode, file, out, from: +fm[1], to: +fm[2], width, height, fps, inflight, query, encodeMode: picked.mode, encoder: picked.encoder, pixFmt: picked.pixFmt, requestedPixFmt: rawPix, crf, cq, preset };
+    return { id, mode, file, out, from, to, width, height, fps, inflight, query, encodeMode: picked.mode, encoder: picked.encoder, pixFmt: picked.pixFmt, requestedPixFmt: rawPix, crf, cq, preset };
   });
 }
 

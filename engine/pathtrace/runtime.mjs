@@ -9,9 +9,14 @@
 //   LOCK_PATH                                       默认锁文件绝对路径
 //   detectPlatform(platform?, arch?)                归一化平台键（linux-x64 / macos-arm64 / windows-x64）
 //   loadLock(lockPath?)                             读取并校验 runtime.lock.json，违约抛 CliError（contract.*，退出码 4）
+//   defaultPathtraceCacheDir(version?, opts?)       默认主缓存根目录（优先 XDG_CACHE_HOME，其次 ~/.cache/beiming/pathtrace/<version>）
+//   defaultPathtraceCacheDirs(version?, opts?)      按优先级去重的默认缓存搜索目录（含平台原生缓存回退）
 //   resolvePathtrace({ env, cwd, lock, platform }?) 定位并校验可执行文件，缺失或哈希不符抛 CliError（env.*，退出码 3），
 //                                                   成功返回 { exe, homeDir, presetsDir, sdkDir, version, platform, binarySha256, verified, oidn }
-//   probePathtraceGpu(exe, { env, timeoutMs }?)     运行 `<exe> info` 读取 GPU 适配器与硬件光追状态
+//   parsePathtraceGpuInfo(stdout)                   解析 `<exe> info` 标准输出（兼容单行与多行 JSON）
+//   isSoftwarePathtraceGpu(info)                    判断适配器信息是否属于软件渲染器
+//   probePathtraceGpu(exe, { env, timeoutMs }?)     运行 `<exe> info` 读取 GPU 适配器、软件渲染与硬件光追状态
+//   probePathtraceRuntime(options?)                 统一运行时探测出口（解析二进制、检查 presets/ 与 sdk/、按需探测 GPU）
 //
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
@@ -79,12 +84,60 @@ export function loadLock(lockPath = LOCK_PATH) {
   return raw;
 }
 
-function defaultHomeDir(version, env, cwd) {
-  const homeBase = env.HOME || env.USERPROFILE || os.homedir();
-  const cacheBase = env.XDG_CACHE_HOME
-    ? path.resolve(cwd, env.XDG_CACHE_HOME)
-    : path.join(homeBase, '.cache');
-  return path.join(cacheBase, 'beiming', 'pathtrace', version);
+const SOFTWARE_ADAPTER_RE = /swiftshader|llvmpipe|lavapipe|softpipe|software|basic render|\bwarp\b/i;
+
+function resolveHomeBase(env = process.env) {
+  return (env?.HOME && env.HOME.trim())
+    || (env?.USERPROFILE && env.USERPROFILE.trim())
+    || os.homedir();
+}
+
+/** 返回光追运行时默认主缓存根目录（优先 XDG_CACHE_HOME，其次 ~/.cache/beiming/pathtrace/<version>）。 */
+export function defaultPathtraceCacheDir(version, { env = process.env, cwd = process.cwd() } = {}) {
+  const ver = version || loadLock().version;
+  const xdg = env?.XDG_CACHE_HOME && env.XDG_CACHE_HOME.trim();
+  const cacheBase = xdg
+    ? path.resolve(cwd, xdg)
+    : path.join(resolveHomeBase(env), '.cache');
+  return path.join(cacheBase, 'beiming', 'pathtrace', ver);
+}
+
+/** 返回按优先级去重后的默认缓存搜索目录（首项为 defaultPathtraceCacheDir；未设 XDG_CACHE_HOME 时按平台补充系统缓存目录）。 */
+export function defaultPathtraceCacheDirs(version, { env = process.env, cwd = process.cwd(), platform = detectPlatform() } = {}) {
+  const ver = version || loadLock().version;
+  const primary = defaultPathtraceCacheDir(ver, { env, cwd });
+  const dirs = [primary];
+  const xdg = env?.XDG_CACHE_HOME && env.XDG_CACHE_HOME.trim();
+  if (!xdg) {
+    const homeBase = resolveHomeBase(env);
+    let nativeBase = null;
+    if (platform.startsWith('macos')) {
+      nativeBase = path.join(homeBase, 'Library', 'Caches');
+    } else if (platform.startsWith('windows')) {
+      const localApp = env?.LOCALAPPDATA && env.LOCALAPPDATA.trim();
+      nativeBase = localApp ? path.resolve(cwd, localApp) : path.join(homeBase, 'AppData', 'Local');
+    }
+    if (nativeBase) {
+      const nativeDir = path.join(nativeBase, 'beiming', 'pathtrace', ver);
+      if (!dirs.includes(nativeDir)) dirs.push(nativeDir);
+    }
+  }
+  return dirs;
+}
+
+function formatCacheDirForHint(version, env = process.env) {
+  if (env?.XDG_CACHE_HOME && env.XDG_CACHE_HOME.trim()) {
+    return `$XDG_CACHE_HOME/beiming/pathtrace/${version}`;
+  }
+  return `~/.cache/beiming/pathtrace/${version}`;
+}
+
+function resolveBinaryInHome(homeDir, relBinary) {
+  const nested = path.join(homeDir, ...relBinary.split('/'));
+  if (fs.existsSync(nested)) return nested;
+  const flat = path.join(homeDir, path.basename(relBinary));
+  if (fs.existsSync(flat)) return flat;
+  return nested;
 }
 
 /**
@@ -99,7 +152,8 @@ export async function resolvePathtrace(options = {}) {
   const platform = options.platform ?? detectPlatform();
   const platEntry = lk.platforms?.[platform] ?? null;
   const relBinary = platEntry?.binary ?? (platform.startsWith('windows') ? 'bin/threert-render.exe' : 'bin/threert-render');
-  const cacheHome = defaultHomeDir(lk.version, env, cwd);
+  const cacheDirs = defaultPathtraceCacheDirs(lk.version, { env, cwd, platform });
+  const cacheHome = cacheDirs[0];
 
   let exe;
   let homeDir;
@@ -111,21 +165,30 @@ export async function resolvePathtrace(options = {}) {
       const parent = path.dirname(exe);
       homeDir = path.basename(parent) === 'bin' ? path.dirname(parent) : parent;
     }
+  } else if (options.homeDir && options.homeDir.trim()) {
+    homeDir = path.resolve(cwd, options.homeDir.trim());
+    exe = resolveBinaryInHome(homeDir, relBinary);
   } else {
-    homeDir = options.homeDir && options.homeDir.trim()
-      ? path.resolve(cwd, options.homeDir.trim())
-      : cacheHome;
-    const nested = path.join(homeDir, ...relBinary.split('/'));
-    const flat = path.join(homeDir, path.basename(relBinary));
-    exe = fs.existsSync(nested) ? nested : (fs.existsSync(flat) ? flat : nested);
+    homeDir = cacheHome;
+    exe = resolveBinaryInHome(cacheHome, relBinary);
+    for (const candidateHome of cacheDirs) {
+      const candidateExe = resolveBinaryInHome(candidateHome, relBinary);
+      if (fs.existsSync(candidateExe)) {
+        homeDir = candidateHome;
+        exe = candidateExe;
+        break;
+      }
+    }
   }
 
   const pickDir = (explicit, sub) => {
     if (explicit && explicit.trim()) return path.resolve(cwd, explicit.trim());
     const localSub = path.join(homeDir, sub);
     if (fs.existsSync(localSub)) return localSub;
-    const cacheSub = path.join(cacheHome, sub);
-    if (fs.existsSync(cacheSub)) return cacheSub;
+    for (const dir of cacheDirs) {
+      const cacheSub = path.join(dir, sub);
+      if (fs.existsSync(cacheSub)) return cacheSub;
+    }
     return localSub;
   };
   const presetsDir = pickDir(options.presetsDir, 'presets');
@@ -138,10 +201,11 @@ export async function resolvePathtrace(options = {}) {
     stat = null;
   }
   if (!stat || !stat.isFile()) {
+    const cacheDisplay = formatCacheDirForHint(lk.version, env);
     throw new CliError(
       'env.pathtrace-missing',
       `未找到 D 路线光追渲染器可执行文件（版本 ${lk.version}，平台 ${platform}）`,
-      `将锁定构建放入 ~/.cache/beiming/pathtrace/${lk.version}/${relBinary}，或设置环境变量 BEIMING_PT_BIN 指向 threert-render`,
+      `将锁定构建放入 ${cacheDisplay}/${relBinary}，或设置环境变量 BEIMING_PT_BIN 指向 threert-render`,
     );
   }
 
@@ -175,6 +239,41 @@ export async function resolvePathtrace(options = {}) {
   };
 }
 
+/** 判断 `threert-render info` 返回的适配器信息是否属于软件渲染器。 */
+export function isSoftwarePathtraceGpu(info) {
+  if (!info || typeof info !== 'object') return false;
+  const deviceType = String(info.device_type ?? info.deviceType ?? '').toLowerCase();
+  if (deviceType === 'cpu') return true;
+  return SOFTWARE_ADAPTER_RE.test(String(info.adapter ?? ''));
+}
+
+/** 解析 `threert-render info` 的 stdout：兼容单行 JSON、多行格式化 JSON 以及带前置日志的 JSON。 */
+export function parsePathtraceGpuInfo(stdout) {
+  const trimmed = String(stdout ?? '').trim();
+  if (!trimmed) return { raw: '' };
+  const tryObj = text => {
+    try {
+      const parsed = JSON.parse(text);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+  const whole = tryObj(trimmed);
+  if (whole) return whole;
+  const lines = trimmed.split(/\r?\n/).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const hit = tryObj(lines[i].trim());
+    if (hit) return hit;
+  }
+  const braceIdx = trimmed.lastIndexOf('\n{');
+  if (braceIdx >= 0) {
+    const tail = tryObj(trimmed.slice(braceIdx + 1));
+    if (tail) return tail;
+  }
+  return { raw: lines[lines.length - 1] || trimmed };
+}
+
 /** 调用 `threert-render info` 探测 GPU 适配器；失败返回 `{ ok: false, error }`。 */
 export function probePathtraceGpu(exe, { env = process.env, timeoutMs = 15000 } = {}) {
   const res = spawnSync(exe, ['info'], {
@@ -188,20 +287,39 @@ export function probePathtraceGpu(exe, { env = process.env, timeoutMs = 15000 } 
     const detail = (res.stderr || res.stdout || '').trim().split(/\r?\n/)[0] || `退出码 ${res.status}`;
     return { ok: false, error: detail };
   }
-  const line = (res.stdout || '').trim().split(/\r?\n/).filter(Boolean).pop() || '';
-  try {
-    const parsed = JSON.parse(line);
-    return { ok: true, ...parsed };
-  } catch {
-    return { ok: true, raw: line };
-  }
+  const parsed = parsePathtraceGpuInfo(res.stdout);
+  const software = 'raw' in parsed
+    ? isSoftwarePathtraceGpu({ adapter: parsed.raw })
+    : isSoftwarePathtraceGpu(parsed);
+  return { ...parsed, ok: true, software };
+}
+
+/** 统一运行时探测入口：定位并校验二进制、检查 presets/ 与 sdk/ 完整性，并按需探测 GPU 适配器。 */
+export async function probePathtraceRuntime(options = {}) {
+  const env = options.env ?? process.env;
+  const lock = options.lock ?? (options.lockPath ? loadLock(options.lockPath) : loadLock());
+  const rt = await resolvePathtrace({ ...options, env, lock });
+  const presetsReady = fs.existsSync(path.join(rt.presetsDir, 'cinematic.json'))
+    && fs.existsSync(path.join(rt.presetsDir, 'preview.json'));
+  const sdkReady = fs.existsSync(path.join(rt.sdkDir, 'packages', 'scene'))
+    && fs.existsSync(path.join(rt.sdkDir, 'packages', 'gameplay'));
+  const gpu = options.probeGpu
+    ? probePathtraceGpu(rt.exe, { env, timeoutMs: options.timeoutMs })
+    : null;
+  return {
+    ...rt,
+    lock,
+    presetsReady,
+    sdkReady,
+    gpu,
+  };
 }
 
 function redactForDisplay(targetPath, env) {
   const posix = p => p.split(path.sep).join('/');
   const relRepo = posix(path.relative(REPO_ROOT, targetPath));
   if (!relRepo.startsWith('..') && !path.isAbsolute(relRepo)) return relRepo || '.';
-  const home = env.HOME || env.USERPROFILE || os.homedir();
+  const home = resolveHomeBase(env);
   if (home && (targetPath === home || targetPath.startsWith(home + path.sep))) {
     return '~/' + posix(targetPath.slice(home.length + 1));
   }
@@ -280,32 +398,24 @@ export const command = defineCommand({
         s ? `是不是想写 ${s}？` : '用法见 --help',
       );
     }
-    const lock = ctx.opts.lock ? loadLock(ctx.opts.lock) : loadLock();
     const env = ctx.opts.bin ? { ...ctx.env, BEIMING_PT_BIN: ctx.opts.bin } : ctx.env;
-    const rt = await resolvePathtrace({
+    const rt = await probePathtraceRuntime({
       env,
-      lock,
+      lockPath: ctx.opts.lock || undefined,
       homeDir: ctx.opts.home || undefined,
       presetsDir: ctx.opts.presets || undefined,
       sdkDir: ctx.opts.sdk || undefined,
       allowUnverified: Boolean(ctx.opts['allow-unverified']),
+      probeGpu: Boolean(ctx.opts['probe-gpu']),
     });
+    const { lock, presetsReady, sdkReady, gpu } = rt;
 
-    const presetsReady = fs.existsSync(path.join(rt.presetsDir, 'cinematic.json'))
-      && fs.existsSync(path.join(rt.presetsDir, 'preview.json'));
-    const sdkReady = fs.existsSync(path.join(rt.sdkDir, 'packages', 'scene'))
-      && fs.existsSync(path.join(rt.sdkDir, 'packages', 'gameplay'));
-
-    let gpu = null;
-    if (ctx.opts['probe-gpu']) {
-      gpu = probePathtraceGpu(rt.exe, { env });
-      if (!gpu.ok) {
-        throw new CliError(
-          'env.pathtrace-gpu',
-          `threert-render info 执行失败：${gpu.error}`,
-          '检查当前机器的 Vulkan / Metal / DX12 驱动，或在无 GPU 环境去掉 --probe-gpu',
-        );
-      }
+    if (ctx.opts['probe-gpu'] && !gpu.ok) {
+      throw new CliError(
+        'env.pathtrace-gpu',
+        `threert-render info 执行失败：${gpu.error}`,
+        '检查当前机器的 Vulkan / Metal / DX12 驱动，或在无 GPU 环境去掉 --probe-gpu',
+      );
     }
 
     const data = {
@@ -332,10 +442,11 @@ export const command = defineCommand({
         !presetsReady && 'presets/{cinematic,preview}.json',
         !sdkReady && 'sdk/packages/{scene,gameplay}',
       ].filter(Boolean).join('、');
+      const cacheDisplay = formatCacheDirForHint(rt.version, env);
       throw new CliError(
         'env.pathtrace-incomplete',
         `光追运行时缓存缺少配套目录：${missing}`,
-        `将 presets/ 与 sdk/ 安装到 ~/.cache/beiming/pathtrace/${rt.version}/`,
+        `将 presets/ 与 sdk/ 安装到 ${cacheDisplay}/`,
         { exitCode: EXIT.ENVIRONMENT, data },
       );
     }

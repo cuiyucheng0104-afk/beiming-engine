@@ -340,6 +340,19 @@ function bundleWithBuiltinStripper(virtualEntryCode, entryResolveDir, sdkDir) {
   ].join('\n');
 }
 
+function assertSupportedPathtraceOverlay(film) {
+  const overlay = film?.pathtrace?.overlay;
+  if (overlay === undefined || overlay === null || overlay === '' || overlay === 'none') return;
+  const message = overlay === 'page'
+    ? 'pathtrace.overlay = "page"（封装前叠合透明页面字幕层）尚未实现；当前仅支持 "none"（纯三维直出），请将 film.json 中的 pathtrace.overlay 设为 "none"（改用三维微晶 HUD）或省略该字段。'
+    : `pathtrace.overlay 不支持 ${JSON.stringify(overlay)}；当前仅支持 "none"（透明页面字幕层叠合尚未实现）。`;
+  throw new CliError(
+    'contract.pathtrace-overlay-unsupported',
+    message,
+    '将 film.json 中的 pathtrace.overlay 设为 "none" 或删除该字段',
+  );
+}
+
 function normalizeFilmForBundle(rawFilm, overrides = {}) {
   const base = rawFilm && typeof rawFilm === 'object' ? structuredClone(rawFilm) : {};
   const tm = (() => {
@@ -509,6 +522,7 @@ export async function bundlePathtraceFilm(options = {}) {
     height: options.height,
     fps: options.fps,
   });
+  assertSupportedPathtraceOverlay(normalizedFilm);
   const { width, height, fps, frameCount } = normalizedFilm.output;
 
   const entryRel = options.entry || rawFilm.entry || 'scene.ts';
@@ -543,8 +557,8 @@ export async function bundlePathtraceFilm(options = {}) {
     ? posix(entryAbs)
     : (posix(relEntry).startsWith('.') ? posix(relEntry) : `./${posix(relEntry)}`);
   const bootPayload = { film: normalizedFilm, width, height, fps };
+  const bootBanner = `globalThis.__BEIMING_FILM_BOOT__ = ${JSON.stringify(bootPayload)};`;
   const virtualEntry = [
-    `globalThis.__BEIMING_FILM_BOOT__ = ${JSON.stringify(bootPayload)};`,
     `import mod from ${JSON.stringify(entrySpec)};`,
     `import { defineGame, installNodeHost } from "@threert/gameplay";`,
     `globalThis.__BEIMING_PT_MOD__ = mod;`,
@@ -569,6 +583,7 @@ export async function bundlePathtraceFilm(options = {}) {
           loader: 'ts',
         },
         bundle: true,
+        banner: { js: bootBanner },
         plugins: [makeEsbuildSdkPlugin(sdkDir, presetsDir)],
         nodePaths,
         format: 'iife',
@@ -585,7 +600,7 @@ export async function bundlePathtraceFilm(options = {}) {
       throw new CliError('failure.pathtrace-bundle', `esbuild 打包光追场景失败：${detail}`, '检查 scene.ts 的语法与类型导入', { cause });
     }
   } else {
-    bundleCode = bundleWithBuiltinStripper(virtualEntry, filmDir, sdkDir);
+    bundleCode = `${bootBanner}\n${bundleWithBuiltinStripper(virtualEntry, filmDir, sdkDir)}`;
   }
 
   writeAtomic(bundlePath, bundleCode);

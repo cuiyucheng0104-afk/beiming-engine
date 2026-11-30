@@ -72,15 +72,135 @@ function cacheRoot() {
   return join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'beiming');
 }
 
-async function download(url, file, timeoutMs) {
-  const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), redirect: 'follow' }).catch(e => {
-    throw fail(e.name === 'TimeoutError' ? EXIT.TIMEOUT : EXIT.ENV, 'download', `下载失败：${url}（${e.message}）`, '检查网络；也可以手动下载后用 --from <归档> 安装');
+export async function download(url, file, timeoutMs = 30 * 60 * 1000, { fetchFn = fetch } = {}) {
+  const ac = new AbortController();
+  let timedOut = false;
+  let timer = null;
+  const abortPromise = new Promise((_, rej) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      const err = new Error(`超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒未完成`);
+      err.name = 'TimeoutError';
+      ac.abort(err);
+      rej(err);
+    }, timeoutMs);
   });
-  if (!r.ok) throw fail(EXIT.ENV, 'download', `下载失败：${url}（HTTP ${r.status}）`, '确认发行页仍在；也可以手动下载后用 --from <归档> 安装');
-  await mkdir(dirname(file), { recursive: true });
-  const out = createWriteStream(file);
-  for await (const chunk of r.body) if (!out.write(chunk)) await new Promise(res => out.once('drain', res));
-  await new Promise((res, rej) => out.end(err => (err ? rej(err) : res())));
+  abortPromise.catch(() => {});
+
+  const wrapErr = e => {
+    if (e?.exitCode != null) return e;
+    const isTimeout = timedOut || e?.name === 'TimeoutError' || (e?.name === 'AbortError' && ac.signal.aborted);
+    return fail(isTimeout ? EXIT.TIMEOUT : EXIT.ENV, 'download', `下载失败：${url}（${e?.message ?? e}）`, '检查网络；也可以手动下载后用 --from <归档> 安装');
+  };
+
+  let part = null;
+  let dropPart = null;
+  let out = null;
+  let body = null;
+  try {
+    const r = await Promise.race([fetchFn(url, { signal: ac.signal, redirect: 'follow' }), abortPromise]);
+    if (!r.ok) throw fail(EXIT.ENV, 'download', `下载失败：${url}（HTTP ${r.status}）`, '确认发行页仍在；也可以手动下载后用 --from <归档> 安装');
+    await mkdir(dirname(file), { recursive: true });
+    part = join(dirname(file), `.${basename(file)}.part-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    dropPart = onCleanup(() => rm(part, { force: true }));
+    out = createWriteStream(part);
+    let writeErr = null;
+    out.on('error', err => { writeErr = err; });
+    body = r.body;
+    if (body) {
+      const iter = body[Symbol.asyncIterator]();
+      try {
+        while (true) {
+          const step = await Promise.race([iter.next(), abortPromise]);
+          if (step.done) break;
+          if (writeErr) throw writeErr;
+          if (!out.write(step.value)) {
+            await Promise.race([
+              new Promise((res, rej) => {
+                const onDrain = () => { out.off('error', onErr); res(); };
+                const onErr = err => { out.off('drain', onDrain); rej(err); };
+                out.once('drain', onDrain);
+                out.once('error', onErr);
+              }),
+              abortPromise,
+            ]);
+          }
+        }
+      } catch (err) {
+        await iter.return?.().catch(() => {});
+        throw err;
+      }
+    }
+    if (writeErr) throw writeErr;
+    await Promise.race([
+      new Promise((res, rej) => {
+        out.once('error', rej);
+        out.end(err => (err ? rej(err) : res()));
+      }),
+      abortPromise,
+    ]);
+    await rename(part, file);
+    part = null;
+  } catch (e) {
+    body?.cancel?.().catch(() => {});
+    if (out && !out.destroyed) {
+      const closed = new Promise(res => out.once('close', res));
+      out.destroy();
+      await closed;
+    }
+    if (part) await rm(part, { force: true }).catch(() => {});
+    throw wrapErr(e);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (dropPart) offCleanup(dropPart);
+    if (part) await rm(part, { force: true }).catch(() => {});
+  }
+}
+
+export function extractArchive(archive, staging, { platform = process.platform, timeoutMs = 10 * 60 * 1000, run = runQuick } = {}) {
+  const isZip = /\.zip$/i.test(archive);
+  if (!isZip) {
+    const t = run('tar', ['-xf', archive, '-C', staging], { timeoutMs, label: 'tar 解包' });
+    if (t.status !== 0) throw fail(EXIT.ENV, 'extract', `解包失败：${(t.stderr || t.stdout || '').trim()}`, '确认归档完整后重试；也可以手动解压后用 RAEA_BIN 指向可执行文件');
+    return;
+  }
+  const candidates = platform === 'win32'
+    ? [
+        { cmd: 'tar', args: ['-xf', archive, '-C', staging], label: 'tar 解包' },
+        {
+          cmd: 'powershell',
+          args: ['-NoProfile', '-NonInteractive', '-Command', 'Expand-Archive -LiteralPath $env:BEIMING_ARCHIVE -DestinationPath $env:BEIMING_DEST -Force'],
+          env: { ...process.env, BEIMING_ARCHIVE: archive, BEIMING_DEST: staging },
+          label: 'PowerShell 解包',
+        },
+      ]
+    : platform === 'darwin'
+      ? [
+          { cmd: 'unzip', args: ['-qo', archive, '-d', staging], label: 'unzip 解包' },
+          { cmd: 'tar', args: ['-xf', archive, '-C', staging], label: 'tar 解包' },
+          { cmd: 'python3', args: ['-m', 'zipfile', '-e', archive, staging], label: 'python3 解包' },
+        ]
+      : [
+          { cmd: 'unzip', args: ['-qo', archive, '-d', staging], label: 'unzip 解包' },
+          { cmd: 'bsdtar', args: ['-xf', archive, '-C', staging], label: 'bsdtar 解包' },
+          { cmd: 'python3', args: ['-m', 'zipfile', '-e', archive, staging], label: 'python3 解包' },
+        ];
+  const hint = platform === 'win32'
+    ? 'Windows 10 及以上自带 tar（bsdtar）可解 zip；更旧的系统请手动解压后用 RAEA_BIN 指向 bin/raea.exe'
+    : 'Linux / macOS 解包 .zip 需要 unzip（或 bsdtar / python3）；也可以手动解压后用 RAEA_BIN 指向可执行文件';
+  let lastMissing = null;
+  for (const c of candidates) {
+    let t;
+    try {
+      t = run(c.cmd, c.args, { env: c.env, timeoutMs, label: c.label });
+    } catch (e) {
+      if (e?.code === 'env.missing-program') { lastMissing = e; continue; }
+      throw e;
+    }
+    if (t.status !== 0) throw fail(EXIT.ENV, 'extract', `解包失败：${(t.stderr || t.stdout || '').trim()}`, hint);
+    return;
+  }
+  throw fail(EXIT.ENV, 'missing-program', lastMissing?.message || '找不到可用的 .zip 解包工具', hint);
 }
 
 async function findBinary(dir, name) {
@@ -129,8 +249,7 @@ async function cmdFetch(a) {
   let exe, binSha;
   try {
     log(`解包到 ${staging} ……`);
-    const t = runQuick('tar', ['-xf', archive, '-C', staging], { timeoutMs: 10 * 60 * 1000, label: 'tar 解包' });
-    if (t.status !== 0) throw fail(EXIT.ENV, 'extract', `解包失败：${t.stderr.trim()}`, 'Windows 10 及以上自带 tar（bsdtar）可解 zip；更旧的系统请手动解压后用 RAEA_BIN 指向 bin/raea.exe');
+    extractArchive(archive, staging, { timeoutMs: 10 * 60 * 1000 });
     const found = await findBinary(staging, entry.binary);
     if (!found) throw fail(EXIT.ENV, 'extract', `解包后找不到 ${entry.binary}`, '归档结构与锁里登记的不同：核对上游发行页');
     binSha = await sha256File(found);
