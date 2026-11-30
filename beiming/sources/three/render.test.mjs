@@ -500,3 +500,207 @@ void main() {
     assert.equal(Buffer.compare(a, b), 0, `普通单材质网格的 ${k} 层像素必须与原版逐字节一致`);
   }
 });
+
+test('单材质 visible: false 的普通网格在辅助深度与读深度后期链上与主干逐字节一致', async (t) => {
+  const ORIGINAL_AUX_VS = `
+varying vec3 vView;
+varying vec3 vNormal;
+void main() {
+  vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  vView = mv.xyz;
+  vNormal = normalMatrix * normal;
+  gl_Position = projectionMatrix * mv;
+}`;
+  const ORIGINAL_AUX_FS = `
+uniform float uId;
+uniform int uPass;
+varying vec3 vView;
+varying vec3 vNormal;
+void main() {
+  if (uPass == 0) { gl_FragColor = vec4(-vView.z, uId, 0.0, 1.0); return; }
+  vec3 n = normalize(vNormal);
+  gl_FragColor = vec4(gl_FrontFacing ? n : -n, 1.0);
+}`;
+
+  const res = await withMutedPage(t, (page) => page.evaluate(async ({ origVs, origFs }) => {
+    const THREE = await import('three');
+    const { createThreeSource } = await import('/beiming/sources/three/source.js');
+    const [w, h] = [160, 90];
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(40, w / h, 0.1, 100);
+    camera.position.set(0, 0, 0);
+    camera.lookAt(0, 0, -1);
+    camera.updateMatrixWorld(true);
+
+    // 单材质且 visible: false 的普通网格放在画面正中 z = -4（前表面在 z = -3.5）
+    const geoHidden = new THREE.BoxGeometry(1.0, 1.0, 1.0);
+    const matHidden = new THREE.MeshBasicMaterial({ color: 0xff8800, side: THREE.FrontSide, visible: false });
+    const meshHidden = new THREE.Mesh(geoHidden, matHidden);
+    meshHidden.position.set(0, 0, -4);
+
+    // 另一块可见单材质普通网格放在右侧对照
+    const geoShown = new THREE.BoxGeometry(0.8, 0.8, 0.8);
+    const matShown = new THREE.MeshBasicMaterial({ color: 0x2266aa, side: THREE.FrontSide });
+    const meshShown = new THREE.Mesh(geoShown, matShown);
+    meshShown.position.set(1.3, 0, -4.5);
+
+    scene.add(meshHidden, meshShown);
+
+    // 读深度的后期通道：把 tDepth 的平面深度（R）与命中标记（A）写进输出像素，并带上场景颜色 R
+    const postMat = new THREE.ShaderMaterial({
+      uniforms: { tInput: { value: null }, tDepth: { value: null } },
+      vertexShader: 'void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }',
+      fragmentShader: `
+        uniform sampler2D tInput;
+        uniform sampler2D tDepth;
+        void main() {
+          vec4 c = texelFetch(tInput, ivec2(gl_FragCoord.xy), 0);
+          vec4 d = texelFetch(tDepth, ivec2(gl_FragCoord.xy), 0);
+          gl_FragColor = vec4(d.r, d.a, c.r, 1.0);
+        }`,
+      blending: THREE.NoBlending,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const postPass = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), postMat);
+    postPass.frustumCulled = false;
+
+    let capturedRenderer = null;
+    const host = {
+      now: () => 0,
+      async load(_shot, { renderer }) {
+        capturedRenderer = renderer;
+        return {
+          object: {
+            scene,
+            camera,
+            entities: { hidden: meshHidden, shown: meshShown },
+            dispose() {
+              geoHidden.dispose();
+              geoShown.dispose();
+              matHidden.dispose();
+              matShown.dispose();
+              postPass.geometry.dispose();
+              postMat.dispose();
+            },
+          },
+          size: [w, h],
+          post: [postPass],
+        };
+      },
+      apply() {},
+      async measure() { return {}; },
+    };
+    const shot = { id: 's01', in: 0, out: 1, source: 'three', host: 'page', mode: 'native-code', tiers: { final: { samples: 1, scale: 1 } } };
+    const session = await createThreeSource({ THREE, host }).open(shot, 'final', { seed: 1 });
+    const actual = await session.render(0, {}, ['color', 'depth', 'objectId', 'normal']);
+
+    // 在同一个 WebGLRenderer 上按主干旧版逻辑（不透传 material.visible，默认 visible: true）重渲参考辅助层与读深度后期
+    const gl = capturedRenderer.getContext();
+    const makeRt = () => new THREE.WebGLRenderTarget(w, h, { type: THREE.FloatType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+    const rtColor = makeRt(), rtDepth = makeRt(), rtPost = makeRt();
+    const postCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const readFlip = (target) => {
+      capturedRenderer.setRenderTarget(target);
+      const raw = new Float32Array(w * h * 4);
+      gl.readPixels(0, 0, w, h, gl.RGBA, gl.FLOAT, raw);
+      const out = new Float32Array(raw.length);
+      for (let y = 0; y < h; y++) out.set(raw.subarray((h - 1 - y) * w * 4, (h - y) * w * 4), y * w * 4);
+      return out;
+    };
+    // 1. 场景颜色（隐藏材质在颜色遍不画）
+    capturedRenderer.setRenderTarget(rtColor);
+    capturedRenderer.setClearColor(0x000000, 0);
+    capturedRenderer.render(scene, camera);
+
+    // 2. 主干旧版辅助材质（不带 visible，默认可见；'hidden' < 'shown' 所以编号分别为 1 和 2）
+    const refHidden = new THREE.ShaderMaterial({ uniforms: { uId: { value: 1 }, uPass: { value: 0 } }, vertexShader: origVs, fragmentShader: origFs, side: THREE.FrontSide });
+    const refShown = new THREE.ShaderMaterial({ uniforms: { uId: { value: 2 }, uPass: { value: 0 } }, vertexShader: origVs, fragmentShader: origFs, side: THREE.FrontSide });
+    const renderAuxRef = (pass, into) => {
+      refHidden.uniforms.uPass.value = pass;
+      refShown.uniforms.uPass.value = pass;
+      meshHidden.material = refHidden;
+      meshShown.material = refShown;
+      capturedRenderer.setRenderTarget(into);
+      capturedRenderer.setClearColor(0x000000, 0);
+      capturedRenderer.render(scene, camera);
+      meshHidden.material = matHidden;
+      meshShown.material = matShown;
+    };
+    renderAuxRef(0, rtDepth);
+    const px0 = readFlip(rtDepth);
+    // 3. 读深度后期链
+    postMat.uniforms.tInput.value = rtColor.texture;
+    postMat.uniforms.tDepth.value = rtDepth.texture;
+    capturedRenderer.setRenderTarget(rtPost);
+    capturedRenderer.setClearColor(0x000000, 0);
+    capturedRenderer.render(postPass, postCam);
+    const refColor = readFlip(rtPost);
+
+    renderAuxRef(1, rtDepth);
+    const px1 = readFlip(rtDepth);
+
+    const refDepth = new Float32Array(w * h);
+    const refId = new Uint32Array(w * h);
+    const refNormal = new Float32Array(w * h * 3);
+    for (let i = 0; i < w * h; i++) {
+      refDepth[i] = px0[i * 4 + 3] === 0 ? 1e10 : px0[i * 4];
+      refId[i] = px0[i * 4 + 1];
+      refNormal[i * 3] = px1[i * 4];
+      refNormal[i * 3 + 1] = px1[i * 4 + 1];
+      refNormal[i * 3 + 2] = px1[i * 4 + 2];
+    }
+    const b64 = (a) => {
+      const u = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+      let s = '';
+      for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000));
+      return btoa(s);
+    };
+    const center = Math.floor(h / 2) * w + Math.floor(w / 2);
+    const out = {
+      centerActual: {
+        depth: actual.layers.depth.data[center],
+        id: actual.layers.objectId.data[center],
+        postDepth: actual.layers.color.data[center * 4],
+        postHit: actual.layers.color.data[center * 4 + 1],
+      },
+      centerRef: {
+        depth: refDepth[center],
+        id: refId[center],
+        postDepth: refColor[center * 4],
+        postHit: refColor[center * 4 + 1],
+      },
+      actual: {
+        color: b64(actual.layers.color.data),
+        depth: b64(actual.layers.depth.data),
+        id: b64(actual.layers.objectId.data),
+        normal: b64(actual.layers.normal.data),
+      },
+      ref: {
+        color: b64(refColor),
+        depth: b64(refDepth),
+        id: b64(refId),
+        normal: b64(refNormal),
+      },
+    };
+    rtColor.dispose();
+    rtDepth.dispose();
+    rtPost.dispose();
+    refHidden.dispose();
+    refShown.dispose();
+    await session.close();
+    return out;
+  }, { origVs: ORIGINAL_AUX_VS, origFs: ORIGINAL_AUX_FS }));
+  if (!res) return;
+  // 画面正中是 visible: false 的单材质普通方块（前表面 z = -3.5），辅助深度与读深度后期均须命中并与主干一致
+  assert.equal(res.centerActual.id, 1, `单材质隐藏网格中心像素 objectId 应为 1，实际 ${res.centerActual.id}`);
+  assert.ok(Math.abs(res.centerActual.depth - 3.5) < 0.05, `单材质隐藏网格中心深度应约 3.5，实际 ${res.centerActual.depth}`);
+  assert.equal(res.centerActual.postHit, 1, `读深度后期通道在隐藏网格中心应收到命中 1，实际 ${res.centerActual.postHit}`);
+  assert.ok(Math.abs(res.centerActual.postDepth - 3.5) < 0.05, `读深度后期通道在隐藏网格中心应收到深度约 3.5，实际 ${res.centerActual.postDepth}`);
+  for (const k of ['color', 'depth', 'id', 'normal']) {
+    const a = Buffer.from(res.actual[k], 'base64');
+    const b = Buffer.from(res.ref[k], 'base64');
+    assert.equal(Buffer.compare(a, b), 0, `单材质 visible: false 网格的 ${k} 层（含读深度后期输出）必须与主干逐字节一致`);
+  }
+});

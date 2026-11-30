@@ -161,8 +161,10 @@ export function createThreeSource({ THREE, host }) {
     // 最近一遍场景画了多少三角形：后期链的全屏通道不算在里面
     let sceneTris = null;
     const auxMaterials = new Map();
-    const auxOne = (id, instanced, material) => {
-      const visible = material.visible !== false;
+    // 单材质沿用原有语义（不透传 material.visible，默认可见），保证单材质网格的辅助深度与读深度后期逐字节不变；
+    // 多材质数组逐槽保留各自的 visible
+    const auxOne = (id, instanced, material, respectVisible) => {
+      const visible = respectVisible ? material.visible !== false : true;
       const key = `${id}/${instanced ? 1 : 0}/${material.side}/${visible ? 1 : 0}`;
       if (!auxMaterials.has(key)) {
         auxMaterials.set(key, new THREE.ShaderMaterial({
@@ -178,8 +180,8 @@ export function createThreeSource({ THREE, host }) {
     const auxFor = (mesh) => {
       const id = idOf.get(mesh) ?? 0;
       const instanced = Boolean(mesh.isInstancedMesh);
-      if (Array.isArray(mesh.material)) return mesh.material.map((m) => (m ? auxOne(id, instanced, m) : m));
-      return mesh.material ? auxOne(id, instanced, mesh.material) : mesh.material;
+      if (Array.isArray(mesh.material)) return mesh.material.map((m) => (m ? auxOne(id, instanced, m, true) : m));
+      return mesh.material ? auxOne(id, instanced, mesh.material, false) : mesh.material;
     };
 
     // 每一遍自己定清屏值 (0, 0, 0, 0)，渲完还原，不把状态留给下一次。镜头设了背景色时渲染库改用背景色、透明度 1 清屏
