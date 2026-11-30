@@ -208,7 +208,7 @@ function locateSeeds(look, uniforms, scene, camera) {
   return { grainSeed: grainNodes[0], boilSeed: boilNodes[0] };
 }
 
-test('默认帧率跟随 filmFps()：30fps 下颗粒在 t=1/30 按影片帧率算种子，显式 fps 优先', { todo: '待单独的修复合入' }, async t => {
+test('帧率绑在各自的 look 实例上：不写按 24，bindFps(30) 后颗粒在 t=1/30 按 30 算种子；显式 fps 优先，进程全局帧率不影响', async t => {
   const env = await loadTslMock(t);
   if (!env) return;
   const { createLook } = await import('../../engine/offscreen/tsl/look.js');
@@ -220,21 +220,27 @@ test('默认帧率跟随 filmFps()：30fps 下颗粒在 t=1/30 按影片帧率�
   const lookFixed = createLook(hFixed, { width: 32, height: 18, ss: 1, fps: 24 });
   const scene = new env.THREE.Scene();
   const camera = new env.THREE.PerspectiveCamera(45, 32 / 18, 0.1, 100);
+  const grain = { t: 1 / 30, outline: false, grain: { amount: 0.4, holdFrames: 1 } };
 
   try {
     setFilmFps(24);
     const autoU = locateSeeds(lookAuto, hAuto.uniforms, scene, camera);
     const fixedU = locateSeeds(lookFixed, hFixed.uniforms, scene, camera);
 
-    lookAuto.render(scene, camera, { t: 1 / 30, outline: false, grain: { amount: 0.4, holdFrames: 1 } });
-    assert.equal(autoU.grainSeed.value, 0, '24fps 下 t=1/30 颗粒种子应为 0');
+    lookAuto.render(scene, camera, grain);
+    assert.equal(autoU.grainSeed.value, 0, '不写 fps 按 24：t=1/30 颗粒种子应为 0');
 
     setFilmFps(30);
-    lookAuto.render(scene, camera, { t: 1 / 30, outline: false, grain: { amount: 0.4, holdFrames: 1 } });
-    assert.equal(autoU.grainSeed.value, 1, '30fps 下 t=1/30 颗粒种子应为 1');
+    lookAuto.render(scene, camera, grain);
+    assert.equal(autoU.grainSeed.value, 0, '进程全局帧率改成 30 不影响已建好的实例');
 
-    lookFixed.render(scene, camera, { t: 1 / 30, outline: false, grain: { amount: 0.4, holdFrames: 1 } });
-    assert.equal(fixedU.grainSeed.value, 0, '显式 fps: 24 下 t=1/30 颗粒种子应保持 0');
+    lookAuto.bindFps(30);
+    lookAuto.render(scene, camera, grain);
+    assert.equal(autoU.grainSeed.value, 1, '绑成 30fps 后 t=1/30 颗粒种子应为 1');
+
+    lookFixed.bindFps(30);
+    lookFixed.render(scene, camera, grain);
+    assert.equal(fixedU.grainSeed.value, 0, '显式 fps: 24 的实例不被 bindFps 改写');
   } finally {
     setFilmFps(prevFps);
     lookAuto.dispose();
@@ -242,7 +248,7 @@ test('默认帧率跟随 filmFps()：30fps 下颗粒在 t=1/30 按影片帧率�
   }
 });
 
-test('默认帧率跟随 filmFps()：30fps 下墨线 boilHold=2 在 t=4/30 与 t=6/30 按影片帧率算种子', { todo: '待单独的修复合入' }, async t => {
+test('帧率绑在各自的 look 实例上：bindFps(30) 后墨线 boilHold=2 在 t=4/30 与 t=6/30 按 30 算种子，显式 fps 优先', async t => {
   const env = await loadTslMock(t);
   if (!env) return;
   const { createLook } = await import('../../engine/offscreen/tsl/look.js');
@@ -254,28 +260,118 @@ test('默认帧率跟随 filmFps()：30fps 下墨线 boilHold=2 在 t=4/30 与 t
   const lookFixed = createLook(hFixed, { width: 32, height: 18, ss: 1, fps: 24 });
   const scene = new env.THREE.Scene();
   const camera = new env.THREE.PerspectiveCamera(45, 32 / 18, 0.1, 100);
+  const boil = t => ({ t, outline: { width: 2, opacity: 1, boilHold: 2 } });
 
   try {
     setFilmFps(24);
     const autoU = locateSeeds(lookAuto, hAuto.uniforms, scene, camera);
     const fixedU = locateSeeds(lookFixed, hFixed.uniforms, scene, camera);
 
-    lookAuto.render(scene, camera, { t: 4 / 30, outline: { width: 2, opacity: 1, boilHold: 2 } });
-    assert.equal(autoU.boilSeed.value, 1, '24fps 下 t=4/30 且 boilHold=2 沸腾种子应为 1');
+    lookAuto.render(scene, camera, boil(4 / 30));
+    assert.equal(autoU.boilSeed.value, 1, '不写 fps 按 24：t=4/30 且 boilHold=2 沸腾种子应为 1');
 
     setFilmFps(30);
-    lookAuto.render(scene, camera, { t: 4 / 30, outline: { width: 2, opacity: 1, boilHold: 2 } });
-    assert.equal(autoU.boilSeed.value, 2, '30fps 下 t=4/30 且 boilHold=2 沸腾种子应为 2');
+    lookAuto.render(scene, camera, boil(4 / 30));
+    assert.equal(autoU.boilSeed.value, 1, '进程全局帧率改成 30 不影响已建好的实例');
 
-    lookAuto.render(scene, camera, { t: 6 / 30, outline: { width: 2, opacity: 1, boilHold: 2 } });
-    assert.equal(autoU.boilSeed.value, 3, '30fps 下 t=6/30 且 boilHold=2 沸腾种子应为 3');
+    lookAuto.bindFps(30);
+    lookAuto.render(scene, camera, boil(4 / 30));
+    assert.equal(autoU.boilSeed.value, 2, '绑成 30fps 后 t=4/30 且 boilHold=2 沸腾种子应为 2');
 
-    lookFixed.render(scene, camera, { t: 4 / 30, outline: { width: 2, opacity: 1, boilHold: 2 } });
-    assert.equal(fixedU.boilSeed.value, 1, '显式 fps: 24 下 t=4/30 且 boilHold=2 沸腾种子应保持 1');
+    lookAuto.render(scene, camera, boil(6 / 30));
+    assert.equal(autoU.boilSeed.value, 3, '绑成 30fps 后 t=6/30 且 boilHold=2 沸腾种子应为 3');
+
+    lookFixed.bindFps(30);
+    lookFixed.render(scene, camera, boil(4 / 30));
+    assert.equal(fixedU.boilSeed.value, 1, '显式 fps: 24 的实例不被 bindFps 改写');
   } finally {
     setFilmFps(prevFps);
     lookAuto.dispose();
     lookFixed.dispose();
+  }
+});
+
+test('混合帧率同批出片：24 fps 作品同一帧的颗粒种子，单独渲与同一进程里再建一部 30 fps 作品之后渲相同；30 fps 作品按自己的帧率', async t => {
+  const env = await loadTslMock(t);
+  if (!env) return;
+  let createFilm;
+  try {
+    await (await import('../../engine/offscreen/canvas.mjs')).loadCanvas();
+    ({ createFilm } = await import('../../engine/offscreen/film.mjs'));
+  } catch (e) { if (String(e.code).startsWith('env.')) return t.skip(`离屏 Canvas 不可用：${e.message}`); throw e; }
+  const { createLook } = await import('../../engine/offscreen/tsl/look.js');
+  const { filmFps, setFilmFps } = await import('../../engine/core/clock.js');
+  const prevFps = filmFps();
+  const works = [];
+  // 与批量出片同一条路：每部作品各建宿主、各建 look（不写 fps）、各交给 film.work，同一进程里交替出帧
+  const makeWork = async fps => {
+    const h = env.makeHarness();
+    const scene = new env.THREE.Scene();
+    const camera = new env.THREE.PerspectiveCamera(45, 32 / 18, 0.1, 100);
+    const look = createLook(h, { width: 32, height: 18, ss: 1 });
+    const seeds = locateSeeds(look, h.uniforms, scene, camera);
+    const film = await createFilm({ THREE: env.THREE, TSL: h.TSL, renderer: h.renderer, pipeline: () => ({ render() {} }), width: 32, height: 18 });
+    const work = film.work({
+      dur: 2, fps, look,
+      shots: [{ in: 0, shot: { scene, camera, update() {}, look: tt => ({ t: tt, outline: false, grain: { amount: 0.4, holdFrames: 1 } }) } }],
+    });
+    works.push(work);
+    return { work, seeds };
+  };
+
+  try {
+    const a = await makeWork(24);
+    a.work.render(12);
+    const alone = a.seeds.grainSeed.value;
+    assert.equal(alone, 12, '24 fps 作品第 12 帧单独渲：颗粒种子 12');
+
+    const b = await makeWork(30);   // 同批的另一部作品：构建时会把进程全局帧率设成 30
+    assert.equal(filmFps(), 30);
+    b.work.render(12);
+    assert.equal(b.seeds.grainSeed.value, 12, '30 fps 作品第 12 帧按自己的帧率：颗粒种子 12（按 24 算会是 9）');
+
+    a.work.render(12);
+    assert.equal(a.seeds.grainSeed.value, alone, '24 fps 作品第 12 帧同批重渲：颗粒种子不变');
+  } finally {
+    setFilmFps(prevFps);
+    for (const w of works) w.dispose();
+  }
+});
+
+test('混合帧率同批出片：镜头里省略帧率的 heldTime(f, n) 不随同一进程里另一部帧率不同的作品变化', { todo: '省略帧率时读的是进程全局帧率，后建的作品会改掉它；要改时钟模块的取值方式，待单独的修复合入' }, async t => {
+  const env = await loadTslMock(t);
+  if (!env) return;
+  let createFilm;
+  try {
+    await (await import('../../engine/offscreen/canvas.mjs')).loadCanvas();
+    ({ createFilm } = await import('../../engine/offscreen/film.mjs'));
+  } catch (e) { if (String(e.code).startsWith('env.')) return t.skip(`离屏 Canvas 不可用：${e.message}`); throw e; }
+  const { createLook } = await import('../../engine/offscreen/tsl/look.js');
+  const { filmFps, setFilmFps, heldTime } = await import('../../engine/core/clock.js');
+  const prevFps = filmFps();
+  const works = [];
+  const makeWork = async fps => {
+    const h = env.makeHarness(), rec = {};
+    const scene = new env.THREE.Scene(), camera = new env.THREE.PerspectiveCamera(45, 32 / 18, 0.1, 100);
+    const film = await createFilm({ THREE: env.THREE, TSL: h.TSL, renderer: h.renderer, pipeline: () => ({ render() {} }), width: 32, height: 18 });
+    const work = film.work({
+      dur: 2, fps, look: createLook(h, { width: 32, height: 18, ss: 1 }),
+      shots: [{ in: 0, shot: { scene, camera, update(_t, f) { rec.held = heldTime(f, 2); }, look: tt => ({ t: tt, outline: false }) } }],
+    });
+    works.push(work);
+    return { work, rec };
+  };
+  try {
+    const a = await makeWork(24);
+    a.work.render(5);
+    const alone = a.rec.held;
+    assert.equal(alone, 4 / 24, '24 fps 作品第 5 帧一拍二：停在第 4 帧的时刻');
+    await makeWork(30);
+    a.work.render(5);
+    assert.equal(a.rec.held, alone, '同批再建一部 30 fps 作品之后重渲同一帧，量化结果不变');
+  } finally {
+    setFilmFps(prevFps);
+    for (const w of works) w.dispose();
   }
 });
 

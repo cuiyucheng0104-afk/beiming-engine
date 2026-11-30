@@ -210,7 +210,7 @@ test('A 路线命令：--help 都退出 0、写到 stdout 且不写文件；未�
   }
 });
 
-test('A 模版页面入口按整数帧切镜头：循环小数切点与显示层同帧切换，且首尾不接的镜头表会报错', { todo: '待单独的修复合入' }, () => {
+test('A 模版页面入口按整数帧切镜头：循环小数切点与显示层同帧切换，且首尾不接的镜头表会报错', () => {
   const src = fs.readFileSync(path.join(ROOT, 'routes/a-webgl/template/main.js'), 'utf8');
   const pushMatch = /shots\.push\((\{[^\n]+\})\);/.exec(src);
   assert.ok(pushMatch, '模版 main.js 应通过 shots.push(...) 组装镜头表');
@@ -273,7 +273,7 @@ test('A 模版页面入口按整数帧切镜头：循环小数切点与显示层
   assert.throws(() => shotTable(gappedShots, { fps, dur: frameCount / fps }), /不相接/);
 });
 
-test('A 模版页面入口：时间超采样切镜不串镜（24/25/30 fps），默认单样本 192 帧与旧秒切点逐帧一致', { todo: '待单独的修复合入' }, () => {
+test('A 模版页面入口：时间超采样切镜不串镜（24/25/30 fps），默认单样本 192 帧与旧秒切点逐帧一致', () => {
   const src = fs.readFileSync(path.join(ROOT, 'routes/a-webgl/template/main.js'), 'utf8');
   const pushMatch = /shots\.push\((\{[^\n]+\})\);/.exec(src);
   assert.ok(pushMatch, '模版 main.js 应通过 shots.push(...) 组装镜头表');

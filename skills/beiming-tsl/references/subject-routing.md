@@ -24,7 +24,7 @@
 
 ## look-pipeline　整条后期管线
 
-`engine/offscreen/tsl/look.js` 的 `createLook({ THREE, TSL, renderer }, { width, height, ss, msaa, refHeight, fps, defaults, paper, fogColor })` → `{ render(scene, camera, p), node, output, dispose }`。组合顺序固定（改顺序=改画风，要过风格基线）：
+`engine/offscreen/tsl/look.js` 的 `createLook({ THREE, TSL, renderer }, { width, height, ss, msaa, refHeight, fps, defaults, paper, fogColor })` → `{ render(scene, camera, p), node, output, dispose, bindFps }`。`fps` 是颗粒与墨线换种子的帧率，记在实例上：不写按 24，交给 `createFilm().work({ fps, look })` 时由它用 `bindFps` 绑成本片帧率（不读进程全局帧率）。组合顺序固定（改顺序=改画风，要过风格基线）：
 
 ① 主场景（HalfFloat 线性 HDR + 深度纹理，`ss=1 && msaa=0` 且本帧开墨线时走 MRT 同遍写 ID）→ ② ID 图 → 边缘 → 笔画（ink.js）→ ③ 雾（fog.js）→ bloom（bloom.js）→ 调色（grade.js）→ 输出变换（线性→sRGB 数值）→ ④ Kuwahara（sRGB 空间，远景换半径）→ 叠墨线 → 纸纹 → 暗角 → 颗粒，或 `p.debug` 调试视图。每帧 `look.render(scene, camera, 镜头 look 参数)`；参数键（`outline`、`kuwahara`、`bloom`、`grade`、`fog`、`paper`、`vignette`、`grain`、`grainSize`、`grainHold`、`debug`、`t`）与默认值合并用 `engine/look/index.js` 的 `lookDefaults` / `lookParams`，不要自己抄一份语义。`renderer.toneMapping` 必须是 `NoToneMapping`，否则抛 `unsupported.look`。作品侧的标准接法见 `films/chendu/offscreen.mjs`：`createFilm({ ... })` → `film.work({ shots, look, draw })`。
 
