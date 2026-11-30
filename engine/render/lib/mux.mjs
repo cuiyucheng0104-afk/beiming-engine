@@ -97,8 +97,10 @@ export async function mux({ video, audio, out, fps = null, frames = null, grain 
       const lim = (g, l) => `volume=${g}dB,aresample=192000,alimiter=limit=${l}:attack=1:release=60:level=0:latency=1,aresample=48000`;
       G = fix2(target - Number(I0));
       await enc(`volume=${G}dB`);
-      const P1 = (await measure(path.join(T, 'a.m4a'), signal)).Peak;
-      if (Number(P1) > AIM) {
+      const m1 = await measure(path.join(T, 'a.m4a'), signal);
+      const I1 = Number(m1.I), P1 = Number(m1.Peak);
+      const firstPassOk = strictCeiling && Math.abs(I1 - target) <= tolerance && P1 <= truePeak;
+      if (!firstPassOk && P1 > AIM) {
         // 线性增益后 AAC 的真峰值放不下：过采样限幅。限幅会带走响度，按测得的差值补增益重做，直到落在 ±0.1 LU 内（低上限档位同时不超真峰值上限），最多 5 次（低上限含阈值微调最多 8 次）
         LIMITED = true;
         const maxIter = strictCeiling ? 8 : 5;
