@@ -43,9 +43,18 @@ node tools/remote/cli.mjs compare out/remote/mac/<run-id>.json out/remote/linux/
 两边须是不同主机上的成功运行，取回清单须完整且非空。比较时逐件重算本地产物的 SHA-256 和字节数。默认在各记录旁的 `<run-id>/` 目录读取产物。用过 `run --dest`、`render` 默认原路径取回，或归档到其他位置时，用 `--left-root <目录>` 和 `--right-root <目录>` 指定对应的产物根目录。
 
 - `--mode strict` 是默认规则。交付物的相对路径、类型、字节数和 SHA-256 均须相同。
-- `--mode inventory` 核对相对路径和 C2 声明的产物类型。报告列出两边的 SHA-256、字节数和内容不同项，可用于容差档的交付清单验收。画质和音质容差由对应的验证工具量测。
+- `--mode inventory` 核对相对路径和 C2 声明的产物类型。报告列出两边的 SHA-256、字节数和内容不同项。
+- `--mode tolerance` 在保持同提交、同命令、异主机、清单一致与双边磁盘 SHA-256 验签的基础上，对字节不同的媒体产物按容差验收：
+  - 视频（`.mp4`、`.mov`、`.mkv`、`.webm`）：用 `ffprobe` 核对视频编码、分辨率、帧率、帧数、像素格式、色彩标签（若存在）、音轨规格及音频有无，核对时长差 `<= --max-duration-diff`（默认 `0.05` 秒），再用 `ffmpeg` 测视频平均 PSNR `>= --min-psnr`（默认 `40` dB，支持 `inf`）；双方均有音轨时用 `ebur128` 测积分响度差 `<= --max-lufs-diff`（默认 `0.5` LUFS）与真峰值差 `<= --max-peak-diff`（默认 `0.5` dB）。
+  - 音频（`.wav`、`.flac`、`.aac`、`.m4a`）：核对编码、采样率、声道数、时长差与 `ebur128` 积分响度及真峰值容差。
+  - 图像（`.png`、`.jpg`、`.jpeg`、`.webp`）：核对宽高与 PSNR `>= --min-psnr`。
+  - 非媒体文件（`.json`、`.txt` 等）：默认仍须逐字节一致（否则报 `non-media-diff` 并退出 4），仅接口层显式传入 `allowDiffPaths` 时豁免。
 
-符合所选规则时退出 0，记录或产物核对失败、清单不符以及严格模式下字节不同均退出 4。用法错误退出 2。比较离线进行，摘要包含平台、架构、传输类型与运行号。
+```sh
+node tools/remote/cli.mjs compare out/remote/mac/<run-id>.json out/remote/linux/<run-id>.json --mode tolerance --min-psnr 40 --max-lufs-diff 0.5 --max-peak-diff 0.5 --max-duration-diff 0.05 --json
+```
+
+符合所选规则时退出 0，记录或产物核对失败、清单不符、严格模式下字节不同或容差超限均退出 4。容差模式缺少 `ffmpeg` / `ffprobe` 退出 3，用法错误退出 2。比较离线进行，摘要只包含平台、架构、传输类型、运行号与量化指标，不回显主机名、机器档案名、本机路径或原始命令参数。
 
 ## 机器档案
 

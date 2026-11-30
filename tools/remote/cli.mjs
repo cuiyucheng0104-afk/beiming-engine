@@ -36,7 +36,7 @@ const HELP = `北冥仓库 · 控制机 ↔ 工作站
   node tools/remote/cli.mjs doctor  <机器> [--commit <rev>] [--route a|b|c] [--gpu required] [--json]
   node tools/remote/cli.mjs render  <机器> films/<名> [--commit <rev>] [--profile <档位>] [--json]
   node tools/remote/cli.mjs run     <机器> [--commit <rev>] [--fetch <路径或模式>]… [--dest <本地目录>] -- <命令…>
-  node tools/remote/cli.mjs compare <左运行记录.json> <右运行记录.json> [--mode strict|inventory] [--left-root <目录>] [--right-root <目录>] [--json]
+  node tools/remote/cli.mjs compare <左运行记录.json> <右运行记录.json> [--mode strict|inventory|tolerance] [--min-psnr <dB>] [--max-lufs-diff <LUFS>] [--max-peak-diff <dB>] [--max-duration-diff <sec>] [--left-root <目录>] [--right-root <目录>] [--json]
   node tools/remote/cli.mjs cleanup <机器> [--run <run-id>] [--all] [--json]
 
 通用选项：
@@ -172,6 +172,15 @@ function finish(r, label) {
 
 const SUBS = ['machines', 'check', 'setup', 'doctor', 'render', 'run', 'compare', 'cleanup'];
 
+function parseNonNegFloat(flag, raw) {
+  if (raw === undefined) return undefined;
+  const text = String(raw).trim();
+  if (!text) throw usageError(`${flag} 不能为空`);
+  const n = Number(text);
+  if (!Number.isFinite(n) || n < 0) throw usageError(`${flag} 必须是不小于 0 的有限数值`);
+  return n;
+}
+
 if (isMain(import.meta.url)) {
   const argv = process.argv.slice(2);
   const dd = argv.indexOf('--');
@@ -184,25 +193,44 @@ if (isMain(import.meta.url)) {
       dest: { type: 'string' }, fetch: { type: 'string', multiple: true }, route: { type: 'string', multiple: true }, gpu: { type: 'string' }, profile: { type: 'string' },
       run: { type: 'string' }, all: { type: 'boolean' }, machines: { type: 'string' }, ssh: { type: 'string' }, shell: { type: 'string' }, root: { type: 'string' }, transport: { type: 'string' },
       mode: { type: 'string' }, 'left-root': { type: 'string' }, 'right-root': { type: 'string' },
+      'min-psnr': { type: 'string' }, 'max-lufs-diff': { type: 'string' }, 'max-peak-diff': { type: 'string' }, 'max-duration-diff': { type: 'string' },
     },
     run: async (o, pos) => {
       const [sub, name, target] = pos;
       if (!sub) throw usageError(`缺少子命令（${SUBS.join(' / ')}）`);
       if (!SUBS.includes(sub)) throw usageError(`不认识的子命令 ${sub}（可选：${SUBS.join('、')}）`);
+      const compareOnlyFlags = ['mode', 'left-root', 'right-root', 'min-psnr', 'max-lufs-diff', 'max-peak-diff', 'max-duration-diff'];
       if (sub === 'compare') {
         if (!name || !target) throw usageError('compare 需要两个运行记录文件');
-        const allowed = new Set(['mode', 'left-root', 'right-root', 'json']);
-        if (dd >= 0 || Object.keys(o).some(key => !allowed.has(key))) throw usageError('compare 只接受 --mode、--left-root、--right-root、--json');
-        const comparison = compareRuns(name, target, { mode: o.mode, leftRoot: o['left-root'], rightRoot: o['right-root'] });
+        const allowed = new Set([...compareOnlyFlags, 'json']);
+        if (dd >= 0 || Object.keys(o).some(key => !allowed.has(key))) {
+          throw usageError('compare 只接受 --mode、--min-psnr、--max-lufs-diff、--max-peak-diff、--max-duration-diff、--left-root、--right-root、--json');
+        }
+        const effectiveMode = o.mode ?? 'strict';
+        const hasToleranceFlags = o['min-psnr'] !== undefined || o['max-lufs-diff'] !== undefined || o['max-peak-diff'] !== undefined || o['max-duration-diff'] !== undefined;
+        if (hasToleranceFlags && effectiveMode !== 'tolerance') {
+          throw usageError('容差阈值选项（--min-psnr 等）只能与 --mode tolerance 一起使用');
+        }
+        const comparison = compareRuns(name, target, {
+          mode: effectiveMode,
+          leftRoot: o['left-root'],
+          rightRoot: o['right-root'],
+          ...(o['min-psnr'] !== undefined && { minPsnrDb: parseNonNegFloat('--min-psnr', o['min-psnr']) }),
+          ...(o['max-lufs-diff'] !== undefined && { maxLoudnessDiffLufs: parseNonNegFloat('--max-lufs-diff', o['max-lufs-diff']) }),
+          ...(o['max-peak-diff'] !== undefined && { maxTruePeakDiffDb: parseNonNegFloat('--max-peak-diff', o['max-peak-diff']) }),
+          ...(o['max-duration-diff'] !== undefined && { maxDurationDiffSec: parseNonNegFloat('--max-duration-diff', o['max-duration-diff']) }),
+        });
         const human = `交付清单${comparison.inventoryMatches ? '一致' : '不同'}；产物字节${comparison.byteIdentical ? '一致' : '不同'}` +
-          (comparison.contentDifferences.length ? `\n内容有差异：${comparison.contentDifferences.join('、')}` : '');
+          (comparison.mode === 'tolerance' ? `；容差验收${comparison.ok ? '通过' : '未通过'}` : '') +
+          (comparison.contentDifferences.length ? `\n内容有差异：${comparison.contentDifferences.join('、')}` : '') +
+          (comparison.toleranceFailures?.length ? `\n容差超限：${comparison.toleranceFailures.map(f => `${f.path}（${f.reasons.map(r => r.code).join('、')}）`).join('；')}` : '');
         return {
           comparison, human,
           exitCode: comparison.ok ? EXIT.OK : EXIT.CONTRACT,
           error: comparison.ok ? null : { code: 'remote.parity-mismatch', message: '双机交付物不符合所选比较规则', hint: '用 --json 查看清单差异与摘要' },
         };
       }
-      if (o.mode !== undefined || o['left-root'] !== undefined || o['right-root'] !== undefined) throw usageError('比较选项只能用于 remote compare');
+      if (compareOnlyFlags.some(flag => o[flag] !== undefined)) throw usageError('比较选项只能用于 remote compare');
       if (sub === 'machines') {
         const db = loadMachines({ file: o.machines });
         const list = Object.entries(db.machines).map(([n, mm]) => ({ name: n, transport: mm.transport || 'ssh', ssh: mm.ssh || null, shell: mm.shell || null, root: mm.root || null }));

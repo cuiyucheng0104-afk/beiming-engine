@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { shQuote, psQuote, encodePowerShell, remoteCommand, encodeToken, decodeToken } from '../../tools/remote/lib/shell.mjs';
 import { validateMachine, resolveMachine, machinesFile } from '../../tools/remote/lib/profiles.mjs';
+import { createRemoteJobHandler, loadQueue, openWorkspace } from '../../beiming/jobs/index.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const sha = p => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
@@ -134,5 +135,60 @@ test('remote run（local）：控制机被中断时，远端结束子进程、�
     assert.throws(() => process.kill(remotePid, 0), /ESRCH/, '远端命令在中断后还活着');
     assert.deepEqual(fs.readdirSync(path.join(m.remote, 'runs')).filter(n => !n.endsWith('.json')), []);
     assert.deepEqual(fs.readdirSync(path.join(m.remote, 'locks')), []);
+  } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
+});
+
+test('A7 -> A18 端到端：loadQueue + createRemoteJobHandler 调用真实 tools/remote/cli.mjs（local）并验签写账本', async () => {
+  const m = miniRepo();
+  const wsDir = path.join(m.base, 'workspace');
+  try {
+    const ws = openWorkspace(wsDir);
+    const film = {
+      format: 'film/3.0', id: 'remote-e2e', output: { size: [16, 16], fps: '24', frames: 1 },
+      shots: [{ id: 's01', in: 0, out: 1, source: 'three', host: 'page', mode: 'build-script', entry: 'shots/s01.mjs', colorRef: 'scene' }],
+      style: { view: { scene: 'linear', display: 'srgb' } }, predicates: { base: [] }, delivery: { master: 'test' },
+    };
+    fs.writeFileSync(ws.resolve('film.json'), JSON.stringify(film));
+    fs.writeFileSync(ws.resolve('shots/s01.mjs'), 'export default 1;\n');
+    ws.commitRevision(0);
+
+    const dest = path.join(m.base, 'fetched-outputs');
+    const queue = loadQueue(ws.root, {
+      handlers: {
+        remote: createRemoteJobHandler({
+          cliPath: path.join(m.repo, 'tools/remote/cli.mjs'),
+          cwd: m.repo,
+          transport: 'local',
+          root: m.remote,
+          dest,
+          verify: true,
+        }),
+      },
+    });
+    const job = queue.enqueue({
+      kind: 'draft',
+      handler: 'remote',
+      rev: 0,
+      payload: {
+        machine: 'adhoc',
+        commit: m.head,
+        setup: false,
+        fetch: ['out/a.txt'],
+        command: ['node', '-e', WRITE],
+      },
+    });
+    const done = await queue.runJob(job.id);
+    assert.equal(done.status, 'succeeded', done.error);
+    assert.equal(done.result.ok, true);
+    assert.equal(done.result.sha, m.head);
+    assert.deepEqual(done.result.outputs.map(o => o.path).sort(), ['out/a.txt', 'out/sub/b.bin']);
+    for (const o of done.result.outputs) {
+      assert.equal(sha(path.join(dest, ...o.path.split('/'))), o.sha256);
+    }
+    const ledger = queue.readLedger();
+    assert.equal(ledger.length, 1);
+    assert.equal(ledger[0].jobId, job.id);
+    assert.equal(ledger[0].status, 'succeeded');
+    assert.ok(ledger[0].wallMs >= 0);
   } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
 });
