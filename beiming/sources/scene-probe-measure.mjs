@@ -132,8 +132,9 @@ export function measureProbe(plan, samples, f) {
   if (kind === 'probe.near-clip' || kind === 'probe.tri-budget') return cameraProbe(plan, sample);
 
   const tol = plan.tol ?? 1e-6;
+  const history = kind === 'probe.joint-vel' ? probeFrames(plan, f).map((frame) => samples.get(frame)) : null;
   const items = of.map((a) => {
-    const pose = Object.hasOwn(sample.poses, a) ? sample.poses[a] : undefined;
+    const pose = sample?.poses && Object.hasOwn(sample.poses, a) ? sample.poses[a] : undefined;
     if (kind === 'probe.deform') {
       const reference = samples.get(plan.rest ?? 0);
       const currentRoot = pose?.rootInverse, referenceRoot = Object.hasOwn(reference.poses, a) ? reference.poses[a].rootInverse : undefined;
@@ -160,9 +161,8 @@ export function measureProbe(plan, samples, f) {
       return { a, grounded, value: prev && Object.hasOwn(prev.poses, a) && grounded && onGround(prev)
         ? Math.hypot(pose.position[0] - prev.poses[a].position[0], pose.position[2] - prev.poses[a].position[2]) : null };
     }
-    const history = [...samples.values()];
     function speed(name) {
-      if (history.some((s) => !Object.hasOwn(s.poses, name))) return null;
+      if (!history.length || history.some((s) => !s?.poses || !Object.hasOwn(s.poses, name) || !s.poses[name]?.rotation)) return null;
       return history.slice(1).map((s, i) => angle(history[i].poses[name].rotation, s.poses[name].rotation));
     }
     const own = speed(poseKey(a, plan.bone)), driver = plan.against ? speed(poseKey(plan.against[0], plan.againstBone)) : null;
