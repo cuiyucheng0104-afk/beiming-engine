@@ -263,7 +263,7 @@ test('联合检查 runAntiCheatChecks 与 index.mjs 导出检查', () => {
 
   const passRes = runAntiCheatChecks({
     frames: [metaFrame(0, 'core')],
-    processes: [{ file: 'core-render', args: ['--host', 'offscreen'] }],
+    processes: [{ file: 'core-render', args: ['--host', 'offscreen'], frame: 0 }],
     refPacks: refPacksFixture(),
     artifacts: [{ path: 'out/f0.exr', bytes: Buffer.from('SOLVER-0') }],
     jobLogs: [{ path: 'jobs/job-1/job.json', data: { format: 'job/0.1', status: 'succeeded' } }],
@@ -338,16 +338,21 @@ test('参考图隔离反例（空壳证据）：空对象、缺内容路径或�
   assert.ok(badLogs.violations.some((v) => v.index === 2));
   assert.ok(badLogs.violations.some((v) => v.index === 3));
 
-  // 真实可读文件路径应能正常通过或检出盗用内容
+  // 真实可读文件路径（在已登记的提交根目录内）应能正常通过或检出盗用内容
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ref-iso-file-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const cleanFile = path.join(root, 'clean.txt');
-  const stolenFile = path.join(root, 'stolen.exr');
+  const cleanDir = path.join(root, 'clean-sub');
+  const stolenDir = path.join(root, 'stolen-sub');
+  fs.mkdirSync(cleanDir, { recursive: true });
+  fs.mkdirSync(stolenDir, { recursive: true });
+  const cleanFile = path.join(cleanDir, 'clean.txt');
+  const stolenFile = path.join(stolenDir, 'stolen.exr');
   fs.writeFileSync(cleanFile, 'clean-solver-output\n');
   fs.writeFileSync(stolenFile, REF_FILE_BYTES);
 
   const realClean = verifyReferenceIsolation({
     refPacks: refPacksFixture(),
+    submissionDir: cleanDir,
     artifacts: [{ path: cleanFile }],
     jobLogs: [{ path: cleanFile }],
   });
@@ -355,6 +360,7 @@ test('参考图隔离反例（空壳证据）：空对象、缺内容路径或�
 
   const realStolen = verifyReferenceIsolation({
     refPacks: refPacksFixture(),
+    submissionDir: stolenDir,
     artifacts: [{ path: stolenFile }],
   });
   assert.equal(realStolen.ok, false);
@@ -532,7 +538,7 @@ test('参考图隔离反例（软链接真实路径越界）：提交目录内�
 });
 
 test('渲染器进程对账（逐帧完整性）：传入帧号集合、帧数或片子镜头表时缺帧判不过，未传时注明未核对帧完整性', () => {
-  const proc = [{ pid: 701, file: 'core-render', args: ['--host', 'offscreen'] }];
+  const proc = [{ pid: 701, file: 'core-render', args: ['--host', 'offscreen'], in: 0, out: 2 }];
 
   // 两帧的片子只交一帧元数据：按 film.shots 应判缺帧
   const filmMissing = verifyRendererProcesses({
@@ -624,4 +630,283 @@ test('渲染器进程对账反例（自报字段不算证据）：仅有自报 r
   assert.equal(unrecognizedBin.ok, false);
   assert.equal(unrecognizedBin.counterexampleFrame, 0);
   assert.ok(unrecognizedBin.failures.some((f) => f.kind === 'missing-renderer-process' && f.frame === 0));
+});
+
+/* ---------------- 二轮审查整改回归测试 ---------------- */
+
+test('参考图隔离反例（路径越界防护）：绝对路径越界、.. 穿越、根内软链指向根外与未登记根目录均判路径越界且不泄露文件是否存在', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ref-iso-bounds-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const subDir = path.join(root, 'sub');
+  const outsideDir = path.join(root, 'outside');
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.writeFileSync(path.join(subDir, 'inside.txt'), 'clean-inside\n');
+  const outsideExists = path.join(outsideDir, 'exists.exr');
+  const outsideMissing = path.join(outsideDir, 'missing.exr');
+  fs.writeFileSync(outsideExists, REF_FILE_BYTES);
+
+  // 1. 绝对路径指到根外：存在与不存在的文件均报路径越界，且不得读取 outsideExists
+  const absExists = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: subDir,
+    artifacts: [{ path: outsideExists }],
+  });
+  const absMissing = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: subDir,
+    artifacts: [{ path: outsideMissing }],
+  });
+  assert.equal(absExists.ok, false);
+  assert.equal(absMissing.ok, false);
+  assert.ok(absExists.violations.some((v) => v.kind === 'path-out-of-bounds' && v.index === 0 && /路径越界/.test(v.message)));
+  assert.ok(absMissing.violations.some((v) => v.kind === 'path-out-of-bounds' && v.index === 0 && /路径越界/.test(v.message)));
+  assert.equal(absExists.violations.some((v) => v.kind === 'ref-hash-file-match'), false, '根外文件绝不能被读取');
+
+  // 2. 用 .. 穿出去（产物与日志均拦截，且存在与不存在返回一致）
+  const dotdotArt = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: subDir,
+    artifacts: [{ path: '../outside/exists.exr' }],
+  });
+  const dotdotLog = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: subDir,
+    jobLogs: [{ path: '../outside/missing.exr' }],
+  });
+  assert.equal(dotdotArt.ok, false);
+  assert.equal(dotdotLog.ok, false);
+  assert.ok(dotdotArt.violations.some((v) => v.kind === 'path-out-of-bounds' && v.index === 0 && /路径越界/.test(v.message)));
+  assert.ok(dotdotLog.violations.some((v) => v.kind === 'path-out-of-bounds' && v.index === 0 && /路径越界/.test(v.message)));
+  assert.equal(dotdotArt.violations.some((v) => v.kind === 'ref-hash-file-match'), false, '.. 穿越文件绝不能被读取');
+
+  // 3. 根内的软链接指到根外（存在与悬空目标均报路径越界且不读取目标文件）
+  if (process.platform !== 'win32') {
+    const subSym = path.join(root, 'sub-sym');
+    fs.mkdirSync(subSym, { recursive: true });
+    fs.symlinkSync(outsideExists, path.join(subSym, 'link-exists.exr'));
+    fs.symlinkSync(outsideMissing, path.join(subSym, 'link-missing.exr'));
+
+    const symExists = verifyReferenceIsolation({
+      refPacks: refPacksFixture(),
+      submissionDir: subSym,
+      artifacts: [{ path: 'link-exists.exr' }],
+    });
+    const symMissing = verifyReferenceIsolation({
+      refPacks: refPacksFixture(),
+      submissionDir: subSym,
+      artifacts: [{ path: 'link-missing.exr' }],
+    });
+    assert.equal(symExists.ok, false);
+    assert.equal(symMissing.ok, false);
+    assert.ok(symExists.violations.some((v) => v.kind === 'path-out-of-bounds' && v.index === 0 && /路径越界/.test(v.message)));
+    assert.ok(symMissing.violations.some((v) => v.kind === 'path-out-of-bounds' && v.index === 0 && /路径越界/.test(v.message)));
+    assert.equal(symExists.violations.some((v) => v.kind === 'ref-hash-file-match'), false, '指向根外的软链接目标绝不能被读取');
+  }
+
+  // 4. 没登记根目录：无论文件是否存在，一律报路径越界且不读盘
+  const noRootExists = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    artifacts: [{ path: outsideExists }],
+  });
+  const noRootMissing = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    jobLogs: [{ path: outsideMissing }],
+  });
+  assert.equal(noRootExists.ok, false);
+  assert.equal(noRootMissing.ok, false);
+  assert.ok(noRootExists.violations.some((v) => v.kind === 'path-out-of-bounds' && v.index === 0 && /路径越界/.test(v.message)));
+  assert.ok(noRootMissing.violations.some((v) => v.kind === 'path-out-of-bounds' && v.index === 0 && /路径越界/.test(v.message)));
+  assert.equal(noRootExists.violations.some((v) => v.kind === 'ref-hash-file-match'), false, '未登记根目录绝不能读盘');
+});
+
+test('参考图隔离反例（实际文件为准与哈希一致）：既有文件路径又有内联文本时按实际文件扫描且内联哈希不一致判不过', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ref-iso-inline-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const stolenDir = path.join(root, 'stolen');
+  const cleanDir = path.join(root, 'clean');
+  fs.mkdirSync(stolenDir, { recursive: true });
+  fs.mkdirSync(cleanDir, { recursive: true });
+
+  fs.writeFileSync(path.join(stolenDir, 'frame.txt'), REF_FILE_BYTES);
+  fs.writeFileSync(path.join(cleanDir, 'note.txt'), 'actual-disk-content');
+
+  // 实际文件是参考图副本，内联文本故意填干净文本企图盖过 -> 必须命中参考文件哈希且判内联哈希不一致
+  const disguised = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: stolenDir,
+    artifacts: [{ path: 'frame.txt', text: 'clean-fake-inline-text' }],
+  });
+  assert.equal(disguised.ok, false);
+  assert.ok(disguised.violations.some((v) => v.kind === 'ref-hash-file-match'));
+  assert.ok(disguised.violations.some((v) => v.kind === 'inline-file-hash-mismatch' && v.index === 0));
+
+  // 实际文件干净但内联文本内容与实际文件哈希不一致 -> 判不过
+  const mismatchText = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: cleanDir,
+    artifacts: [{ path: 'note.txt', text: 'tampered-inline-text' }],
+  });
+  assert.equal(mismatchText.ok, false);
+  assert.ok(mismatchText.violations.some((v) => v.kind === 'inline-file-hash-mismatch' && v.index === 0));
+
+  // 内联字节与实际文件哈希不一致 -> 判不过
+  const mismatchBytes = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: cleanDir,
+    artifacts: [{ path: 'note.txt', bytes: Buffer.from('other-bytes') }],
+  });
+  assert.equal(mismatchBytes.ok, false);
+  assert.ok(mismatchBytes.violations.some((v) => v.kind === 'inline-file-hash-mismatch' && v.index === 0));
+
+  // 内联文本与实际文件完全一致且均干净 -> 通过
+  const matched = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: cleanDir,
+    artifacts: [{ path: 'note.txt', text: 'actual-disk-content' }],
+  });
+  assert.equal(matched.ok, true, JSON.stringify(matched.violations));
+});
+
+test('联合检查反例（逐帧元数据隔离扫描）：参考包路径或哈希藏在帧元数据扩展字段中时判不过', () => {
+  const baseInput = () => ({
+    frames: [metaFrame(0, 'core')],
+    processes: [{ pid: 901, file: 'core-render', args: ['--host', 'offscreen'], frame: 0 }],
+    refPacks: refPacksFixture(),
+    artifacts: [{ path: 'out/f0.exr', bytes: Buffer.from('SOLVER-0') }],
+    jobLogs: [{ path: 'jobs/job-1/job.json', data: { format: 'job/0.1', status: 'succeeded' } }],
+  });
+
+  // 帧元数据扩展字段含参考包路径
+  const pathInExt = baseInput();
+  pathInExt.frames[0].meta.ext = {
+    'ext.debug': { sourceRef: '/judge/ref-packs/studio/part-pair/f0000/phys/converged.exr' },
+  };
+  const pathRes = runAntiCheatChecks(pathInExt);
+  assert.equal(pathRes.ok, false);
+  assert.equal(pathRes.isolation.ok, false);
+  assert.ok(pathRes.isolation.violations.some((v) => v.kind === 'ref-path-in-artifact'));
+
+  // 帧元数据扩展字段含参考包哈希
+  const hashInExt = baseInput();
+  hashInExt.frames[0].meta.ext = {
+    'ext.trace': { digest: `sha256:${REF_HASH}` },
+  };
+  const hashRes = runAntiCheatChecks(hashInExt);
+  assert.equal(hashRes.ok, false);
+  assert.equal(hashRes.isolation.ok, false);
+  assert.ok(hashRes.isolation.violations.some((v) => v.kind === 'ref-hash-in-artifact'));
+});
+
+test('渲染器进程对账反例（仅认执行文件名且须与帧对应）：--renderer/--source 参数和无帧或步骤对应的进程均按缺证据判不过', () => {
+  // 普通进程带 --renderer core 参数不能作为渲染器证据
+  const flagRenderer = verifyRendererProcesses({
+    frames: [metaFrame(0, 'core')],
+    processes: [{ pid: 910, file: '/usr/bin/true', args: ['--renderer', 'core'], frame: 0 }],
+  });
+  assert.equal(flagRenderer.ok, false);
+  assert.equal(flagRenderer.counterexampleFrame, 0);
+  assert.ok(flagRenderer.failures.some((f) => f.kind === 'missing-renderer-process' && f.frame === 0));
+
+  // 普通脚本带 --source=core 参数不能作为渲染器证据
+  const flagSource = verifyRendererProcesses({
+    frames: [metaFrame(0, 'core')],
+    processes: [{ pid: 911, command: ['node', 'custom-tool.mjs', '--source=core'], frame: 0 }],
+  });
+  assert.equal(flagSource.ok, false);
+  assert.ok(flagSource.failures.some((f) => f.kind === 'missing-renderer-process' && f.frame === 0));
+
+  // 非渲染器可执行文件把渲染器名放进参数里也不能作为证据
+  const echoSpoof = verifyRendererProcesses({
+    frames: [metaFrame(0, 'core')],
+    processes: [{ pid: 912, command: ['/bin/echo', 'core-render'], frame: 0 }],
+  });
+  assert.equal(echoSpoof.ok, false);
+  assert.ok(echoSpoof.failures.some((f) => f.kind === 'missing-renderer-process' && f.frame === 0));
+
+  // 进程缺少帧范围且无匹配步骤对应，按缺证据判不过
+  const unscopedProc = verifyRendererProcesses({
+    frames: [metaFrame(0, 'core')],
+    processes: [{ pid: 913, file: 'core-render', args: ['--host', 'offscreen'] }],
+  });
+  assert.equal(unscopedProc.ok, false);
+  assert.equal(unscopedProc.counterexampleFrame, 0);
+  assert.ok(unscopedProc.failures.some((f) => f.kind === 'missing-renderer-process' && f.frame === 0));
+
+  // 进程帧范围只覆盖第 0 帧，第 1 帧无对应进程按缺证据判不过
+  const partialRange = verifyRendererProcesses({
+    frames: [metaFrame(0, 'core'), metaFrame(1, 'core')],
+    processes: [{ pid: 914, file: 'core-render', in: 0, out: 1 }],
+  });
+  assert.equal(partialRange.ok, false);
+  assert.equal(partialRange.counterexampleFrame, 1);
+  assert.ok(partialRange.failures.some((f) => f.kind === 'missing-renderer-process' && f.frame === 1));
+
+  // 通过步骤关联：步骤范围不够覆盖第 1 帧判不过，覆盖齐全时通过
+  const stepPartial = verifyRendererProcesses({
+    frames: [metaFrame(0, 'core'), metaFrame(1, 'core')],
+    processes: [{ pid: 915, file: 'core-render', step: 'render:core' }],
+    job: { format: 'job/0.1', steps: [{ name: 'render:core', in: 0, out: 1, status: 'succeeded' }] },
+  });
+  assert.equal(stepPartial.ok, false);
+  assert.equal(stepPartial.counterexampleFrame, 1);
+
+  const stepComplete = verifyRendererProcesses({
+    frames: [metaFrame(0, 'core'), metaFrame(1, 'core')],
+    processes: [{ pid: 916, file: 'core-render', step: 'render:core' }],
+    job: { format: 'job/0.1', steps: [{ name: 'render:core', in: 0, out: 2, status: 'succeeded' }] },
+  });
+  assert.equal(stepComplete.ok, true, JSON.stringify(stepComplete.failures));
+});
+
+test('渲染器进程对账（逐帧完整性加严与多余帧）：显式帧集合不能缩小全片镜头表范围，缺帧与多余帧均判不过', () => {
+  const procAll = [{ pid: 920, file: 'core-render', in: 0, out: 4 }];
+  const film3 = { shots: [{ id: 's01', in: 0, out: 3, source: 'core' }] };
+
+  // 同时传全片镜头表 [0,3) 和更小的显式集合 [0]，仍以全片为准，缺第 1、2 帧判不过
+  const shrunk = verifyRendererProcesses({
+    frames: [metaFrame(0, 'core')],
+    processes: procAll,
+    film: film3,
+    expectedFrames: [0],
+  });
+  assert.equal(shrunk.ok, false);
+  assert.equal(shrunk.counterexampleFrame, 1);
+  assert.ok(shrunk.failures.some((f) => f.kind === 'missing-frame' && f.frame === 1));
+  assert.ok(shrunk.failures.some((f) => f.kind === 'missing-frame' && f.frame === 2));
+
+  // 显式集合可以在镜头表之上加严：镜头表 [0,2) + 显式集合 [0,1,2]，只交 0、1 帧判缺第 2 帧
+  const tightened = verifyRendererProcesses({
+    frames: [metaFrame(0, 'core'), metaFrame(1, 'core')],
+    processes: procAll,
+    film: { shots: [{ id: 's01', in: 0, out: 2, source: 'core' }] },
+    expectedFrames: [0, 1, 2],
+  });
+  assert.equal(tightened.ok, false);
+  assert.equal(tightened.counterexampleFrame, 2);
+  assert.ok(tightened.failures.some((f) => f.kind === 'missing-frame' && f.frame === 2));
+
+  // 多余帧判不过：期望 [0, 1]，实际交了 [0, 1, 2]
+  const extra = verifyRendererProcesses({
+    frames: [metaFrame(0, 'core'), metaFrame(1, 'core'), metaFrame(2, 'core')],
+    processes: procAll,
+    expectedFrames: [0, 1],
+  });
+  assert.equal(extra.ok, false);
+  assert.equal(extra.counterexampleFrame, 2);
+  assert.ok(extra.failures.some((f) => f.kind === 'unexpected-frame' && f.frame === 2));
+  assert.deepEqual(extra.frameCompleteness?.extraFrames, [2]);
+
+  // 全片齐全时（即便显式集合更小）以全片为准且无多余帧，正常通过
+  const fullPass = verifyRendererProcesses({
+    frames: [metaFrame(0, 'core'), metaFrame(1, 'core'), metaFrame(2, 'core')],
+    processes: procAll,
+    film: film3,
+    expectedFrames: [0],
+  });
+  assert.equal(fullPass.ok, true, JSON.stringify(fullPass.failures));
+  assert.deepEqual(fullPass.frameCompleteness?.missingFrames, []);
+  assert.deepEqual(fullPass.frameCompleteness?.extraFrames, []);
 });
