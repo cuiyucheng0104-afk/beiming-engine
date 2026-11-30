@@ -294,7 +294,7 @@ test('A 模版页面入口：时间超采样切镜不串镜（24/25/30 fps），
   `);
   const stubShot = id => ({ id, scene: {}, camera: {}, update() {}, look() { return {}; } });
 
-  // 1. 模版默认 24 fps / 192 帧（切点 72）、25 fps（切点 50）、30 fps（循环小数切点 71），4 样本快门 1 全无串镜
+  // 1. 模版默认 24 fps / 192 帧（切点 72）、25 fps（切点 50）、30 fps（循环小数切点 71），显式传输出帧下 4 样本快门 1 全无串镜且保留样本时刻
   for (const { fps, total, cut, filmShots } of [
     { fps: TPL.output.fps, total: TPL.output.frameCount, cut: TPL.shots[1].in, filmShots: TPL.shots },
     { fps: 25, total: 100, cut: 50, filmShots: [{ id: 'S1', in: 0, out: 50 }, { id: 'S2', in: 50, out: 100 }] },
@@ -302,10 +302,15 @@ test('A 模版页面入口：时间超采样切镜不串镜（24/25/30 fps），
   ]) {
     const dur = total / fps;
     const table = shotTable(buildRunShots(filmShots, fps, false, x => x, stubShot), { fps, dur });
-    const prevIds = exposureTimes((cut - 1) / fps, 4, 1, fps, dur).map(t => table.at(t).ctx.shotId);
-    const cutIds = exposureTimes(cut / fps, 4, 1, fps, dur).map(t => table.at(t).ctx.shotId);
-    assert.deepEqual(prevIds, ['S1', 'S1', 'S1', 'S1'], `${fps} fps 切点前第 ${cut - 1} 帧 4 个曝光样本应全取 S1`);
-    assert.deepEqual(cutIds, ['S2', 'S2', 'S2', 'S2'], `${fps} fps 切点第 ${cut} 帧 4 个曝光样本应全取 S2`);
+    const prevTimes = exposureTimes((cut - 1) / fps, 4, 1, fps, dur);
+    const prevHits = prevTimes.map(t => table.at(t, frameOf(t, fps), cut - 1));
+    assert.deepEqual(prevHits.map(h => h.ctx.shotId), ['S1', 'S1', 'S1', 'S1'], `${fps} fps 切点前第 ${cut - 1} 帧 4 个曝光样本应全取 S1`);
+    prevHits.forEach((h, i) => assert.ok(Math.abs(h.ctx.localT - prevTimes[i]) < 1e-12, `${fps} fps S1 保留样本时刻`));
+
+    const cutTimes = exposureTimes(cut / fps, 4, 1, fps, dur);
+    const cutHits = cutTimes.map(t => table.at(t, frameOf(t, fps), cut));
+    assert.deepEqual(cutHits.map(h => h.ctx.shotId), ['S2', 'S2', 'S2', 'S2'], `${fps} fps 切点第 ${cut} 帧 4 个曝光样本应全取 S2`);
+    cutHits.forEach((h, i) => assert.ok(Math.abs(h.ctx.localT - (cutTimes[i] - cut / fps)) < 1e-12, `${fps} fps S2 保留样本时刻`));
   }
 
   // 2. 循环小数切点 71@24fps 传 6 位小数 2.958333 仍与显示层 frameOf 同帧切换
@@ -313,8 +318,9 @@ test('A 模版页面入口：时间超采样切镜不串镜（24/25/30 fps），
     buildRunShots([{ id: 'S1', in: 0, out: 71 }, { id: 'S2', in: 71, out: 192 }], 24, false, x => x, stubShot),
     { fps: 24, dur: 192 / 24 },
   );
-  assert.equal(frameOf(2.958333, 24), 71);
-  assert.equal(cut71.at(2.958333).ctx.shotId, 'S2');
+  const f71 = frameOf(2.958333, 24);
+  assert.equal(f71, 71);
+  assert.equal(cut71.at(2.958333, f71).ctx.shotId, 'S2');
 
   // 3. 默认单样本下，模版 192 帧（0..191）逐帧选镜与旧 { at: s.in / FPS } 写法完全一致
   const tplFps = TPL.output.fps, tplCount = TPL.output.frameCount, tplDur = tplCount / tplFps;
@@ -325,13 +331,13 @@ test('A 模版页面入口：时间超采样切镜不串镜（24/25/30 fps），
   );
   for (let k = 0; k < tplCount; k++) {
     const t = k / tplFps;
-    assert.equal(newTable.at(t).ctx.shotId, legacyTable.at(t, k).ctx.shotId, `单样本第 ${k} 帧应与旧秒切点一致`);
+    assert.equal(newTable.at(t, frameOf(t, tplFps)).ctx.shotId, legacyTable.at(t, k).ctx.shotId, `单样本第 ${k} 帧应与旧秒切点一致`);
   }
 
-  // 4. 显示层 draw 回调应沿用 sctx 提供的所属输出帧，避免超采样后半快门跳帧
+  // 4. 显示层 draw 回调保持默认单样本口径（按 frameOf(t, FPS) 算帧号），确保任意实数时刻与基线一致
   const drawMatch = /draw\s*:\s*([^\n]+)/.exec(runBody);
   assert.ok(drawMatch, 'film.run 应包含 draw 回调');
-  assert.doesNotMatch(drawMatch[1], /frameOf\s*\(/, 'draw 回调应从 sctx 取输出帧号，而非对子样本时刻做四舍五入');
+  assert.match(drawMatch[1], /frameOf\s*\(\s*t\s*,\s*FPS\s*\)/, 'draw 回调应保持 frameOf(t, FPS) 与基线一致');
 });
 
 test('A 路线手册与模版说明对齐 build 的默认自动交付口径：区分 --final 与 --delivery-mode review', () => {

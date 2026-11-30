@@ -8,6 +8,7 @@ import { aimCamera, project, screenAnchor } from '../../engine/stage/camera.js';
 import { wireOutlines } from '../../engine/stage/outline.js';
 import { loadPlates } from '../../engine/stage/plates.js';
 import { frameOf } from '../../engine/core/clock.js';
+import { mulberry } from '../../engine/core/math.js';
 import { exposureTimes } from '../../engine/render/lib/yuv.mjs';
 
 const shot = (name = 's') => ({ name, scene: {}, camera: {}, update() {}, look: () => ({}) });
@@ -244,7 +245,106 @@ test('loadPlates：检查 plates.json 响应状态并按 dir 与 file 拼接贴�
   }
 });
 
-test('shotTable：时间超采样曝光子样本按所属输出帧选镜头，24/25/30 fps 切点前不串镜，循环小数切点与显示层同帧切换', () => {
+// 与 main 基线 engine/stage/film.js 逐字一致的参照实现，用于锁定默认单样本任意实数时刻的选镜与 ctx 输出
+const refIsPos = v => typeof v === 'number' && Number.isFinite(v) && v > 0;
+const refShow = v => (typeof v === 'string' ? JSON.stringify(v) : `${String(v)}（${typeof v}）`);
+function refFirstFrame(at, fps) {
+  let F = Math.ceil(at * fps - 1e-9);
+  while ((F - 1) / fps >= at) F--;
+  while (F / fps < at) F++;
+  return F === 0 ? 0 : F;
+}
+function refShotTable(shots, { fps, dur } = {}) {
+  if (!refIsPos(fps)) throw new TypeError(`shotTable：fps 要是正数，收到 ${refShow(fps)}`);
+  if (!Array.isArray(shots) || !shots.length) throw new TypeError('film.run：shots 要是非空数组 [{ at: 开始秒, shot }] 或 [{ in: 开始帧, shot }]');
+  const byFrame = shots.some(c => c && c.in !== undefined), byTime = shots.some(c => c && c.at !== undefined);
+  if (byFrame && byTime) throw new TypeError('film.run：镜头表里 at（秒）和 in（帧）只能用一种');
+  const total = refIsPos(dur) ? Math.round(dur * fps) : Infinity;
+  const list = shots.map((c, i) => {
+    const where = `film.run：shots[${i}]`;
+    if (!c || typeof c !== 'object') throw new TypeError(`${where} 要是 { at | in, shot }，收到 ${refShow(c)}`);
+    const S = c.shot;
+    if (!S || typeof S.update !== 'function' || typeof S.look !== 'function' || !S.scene || !S.camera) {
+      throw new TypeError(`${where}.shot 要是 { scene, camera, update(t, f, ctx), look(t, ctx) }`);
+    }
+    if (byFrame && !(Number.isInteger(c.in) && c.in >= 0)) throw new TypeError(`${where}.in 要是不小于 0 的整数帧号，收到 ${refShow(c.in)}`);
+    if (byTime && (typeof c.at !== 'number' || !Number.isFinite(c.at))) throw new TypeError(`${where}.at 要是秒数，收到 ${refShow(c.at)}`);
+    if (!byFrame && !byTime) throw new TypeError(`${where} 缺 at（开始秒）或 in（开始帧）`);
+    if (c.out !== undefined && !byFrame) throw new TypeError(`${where}.out 只能和帧号写法 in 一起用`);
+    if (c.out !== undefined && !(Number.isInteger(c.out) && c.out > c.in)) throw new TypeError(`${where}.out 要是大于 in 的整数帧号，收到 ${refShow(c.out)}`);
+    if (c.id !== undefined && (typeof c.id !== 'string' || !c.id)) throw new TypeError(`${where}.id 要是非空字符串，收到 ${refShow(c.id)}`);
+    const inFrame = byFrame ? c.in : i === 0 ? 0 : refFirstFrame(c.at, fps);
+    return { index: i, id: c.id ?? `S${i + 1}`, shot: S, at: byTime ? c.at : c.in / fps, inFrame, outFrame: total, out: c.out };
+  });
+  if (byFrame && list[0].inFrame !== 0) throw new TypeError(`film.run：镜头表的第一镜要从第 0 帧开始（shots[0].in = 0），收到 ${list[0].inFrame}`);
+  for (let i = 1; i < list.length; i++) {
+    if (list[i].at < list[i - 1].at) throw new TypeError(`film.run：镜头表要按开始时间升序，shots[${i}] 比 shots[${i - 1}] 早`);
+    if (byFrame && list[i].inFrame === list[i - 1].inFrame) throw new TypeError(`film.run：shots[${i}] 与 shots[${i - 1}] 的 in 都是 ${list[i].inFrame}，前一镜一帧也不占`);
+    list[i - 1].outFrame = Math.min(list[i].inFrame, total);
+  }
+  if (byFrame && list.at(-1).inFrame >= total) throw new TypeError(`film.run：shots[${list.length - 1}].in = ${list.at(-1).inFrame} 不在影片里（总帧数 ${total}）`);
+  for (const e of list) {
+    if (e.out !== undefined && e.out !== e.outFrame) {
+      const next = e.index + 1 < list.length ? `下一镜 shots[${e.index + 1}].in = ${e.outFrame}` : `总帧数 round(dur × fps) = ${e.outFrame}`;
+      throw new TypeError(`film.run：shots[${e.index}].out = ${e.out}，与${next}不相接（镜头之间不许有空档或重叠）`);
+    }
+    delete e.out;
+  }
+  const ids = new Set();
+  for (const e of list) { if (ids.has(e.id)) throw new TypeError(`film.run：镜头 id 重复：${e.id}`); ids.add(e.id); }
+  const at = (t, f) => {
+    let e = list[0];
+    for (const c of list) if (byFrame ? f >= c.inFrame : t >= c.at) e = c;
+    const localFrame = Math.max(0, f - e.inFrame);
+    const localT = Math.max(0, (f - e.inFrame) / fps + (t - f / fps));
+    return { entry: e, ctx: { shotId: e.id, index: e.index, inFrame: e.inFrame, outFrame: e.outFrame, localFrame, localT, fps } };
+  };
+  return { list, total, at };
+}
+
+test('shotTable：默认单样本对任意实数时刻（含 9.9 / 切点±1e-6 / 200 随机时刻）与基线参照深度相等', () => {
+  const A = shot('A'), B = shot('B'), Cc = shot('C');
+  const rng = mulberry(20261201);
+  const randTimes = Array.from({ length: 200 }, () => rng() * (10 - 1e-6));
+  const tables = [
+    {
+      name: 'at 10s 三镜',
+      fps: 24,
+      dur: 10,
+      cuts: [3.0, 5.0],
+      shots: [{ at: 0, id: 'A', shot: A }, { at: 3.0, id: 'B', shot: B }, { at: 5.0, id: 'C', shot: Cc }],
+    },
+    {
+      name: 'in/out 10s 三镜',
+      fps: 24,
+      dur: 10,
+      cuts: [72 / 24, 120 / 24],
+      shots: [{ in: 0, out: 72, id: 'A', shot: A }, { in: 72, out: 120, id: 'B', shot: B }, { in: 120, out: 240, id: 'C', shot: Cc }],
+    },
+    {
+      name: 'in/out 循环小数切点 71@24fps',
+      fps: 24,
+      dur: 8,
+      cuts: [71 / 24],
+      shots: [{ in: 0, out: 71, id: 'S1', shot: A }, { in: 71, out: 192, id: 'S2', shot: B }],
+    },
+  ];
+
+  for (const cfg of tables) {
+    const cur = shotTable(cfg.shots, { fps: cfg.fps, dur: cfg.dur });
+    const ref = refShotTable(cfg.shots, { fps: cfg.fps, dur: cfg.dur });
+    const fixed = [9.9, 2.9999, 3.0, 3.0001, 0.0417];
+    const cutBand = cfg.cuts.flatMap(c => [c - 1e-6, c, c + 1e-6]);
+    const times = [...fixed, ...cutBand, ...randTimes].map(t => Math.min(Math.max(t, 0), cfg.dur - 1e-6));
+    for (const t of times) {
+      const f = frameOf(t, cfg.fps);
+      assert.deepStrictEqual(cur.at(t, f), ref.at(t, f), `${cfg.name} t=${t} f=${f} 应与基线参照完全一致`);
+      assert.deepStrictEqual(cur.at(t, f, null), ref.at(t, f), `${cfg.name} shotFrame=null 应与基线参照完全一致`);
+    }
+  }
+});
+
+test('shotTable：显式传入输出帧号 shotFrame 时，24/25/30 fps 超采样子样本按输出帧选镜且保留样本自身时刻', () => {
   const cases = [
     { fps: 24, total: 192, cut: 72 },
     { fps: 25, total: 100, cut: 50 },
@@ -259,37 +359,38 @@ test('shotTable：时间超采样曝光子样本按所属输出帧选镜头，24
     const prevTimes = exposureTimes((cut - 1) / fps, 4, 1, fps, dur);
     assert.equal(prevTimes.length, 4);
     for (const t of prevTimes) {
-      const { entry, ctx } = T.at(t);
+      const f = frameOf(t, fps);
+      const { entry, ctx } = T.at(t, f, cut - 1);
       assert.equal(entry.id, 'S1', `${fps} fps 切点前第 ${cut - 1} 帧子样本 t=${t} 应全部落在 S1`);
-      assert.equal(ctx.localFrame, cut - 1);
-      assert.ok(Math.abs(ctx.localT - t) < 1e-12, `${fps} fps S1 局部时间连续`);
+      assert.ok(Math.abs(ctx.localT - t) < 1e-12, `${fps} fps S1 localT 保持样本自身时刻`);
     }
     const cutTimes = exposureTimes(cut / fps, 4, 1, fps, dur);
     assert.equal(cutTimes.length, 4);
     for (const t of cutTimes) {
-      const { entry, ctx } = T.at(t);
+      const f = frameOf(t, fps);
+      const { entry, ctx } = T.at(t, f, cut);
       assert.equal(entry.id, 'S2', `${fps} fps 切点第 ${cut} 帧子样本 t=${t} 应全部落在 S2`);
-      assert.equal(ctx.localFrame, 0);
-      assert.ok(Math.abs(ctx.localT - (t - cut / fps)) < 1e-12, `${fps} fps S2 局部时间从 0 连续推进`);
+      assert.ok(Math.abs(ctx.localT - (t - cut / fps)) < 1e-12, `${fps} fps S2 localT 保持样本自身时刻`);
     }
   }
 
-  // 循环小数切点传 6 位小数秒（如 71@24fps -> 2.958333、70@30fps -> 2.333333、71@30fps -> 2.366667）仍与显示层 frameOf 同帧切换
+  // 循环小数切点传 6 位小数秒仍与显示层 frameOf 同帧切换
   for (const [fps, cut, t6] of [[24, 71, 2.958333], [30, 70, 2.333333], [30, 71, 2.366667]]) {
     const T = shotTable(
       [{ in: 0, out: cut, id: 'S1', shot: shot('S1') }, { in: cut, out: fps * 4, id: 'S2', shot: shot('S2') }],
       { fps, dur: 4 },
     );
-    assert.equal(frameOf(t6, fps), cut);
-    const hit = T.at(t6);
+    const f = frameOf(t6, fps);
+    assert.equal(f, cut);
+    const hit = T.at(t6, f);
     assert.equal(hit.entry.id, 'S2', `${fps} fps 循环小数切点 ${t6} 应切入 S2`);
     assert.equal(hit.ctx.inFrame, cut);
     assert.equal(hit.ctx.localFrame, 0);
   }
 
-  // 片尾夹紧时刻 dur - 1e-6 留在最后一帧（不越界到 total）
+  // 非法 shotFrame 直接报错
   const T24 = shotTable([{ in: 0, out: 72, id: 'S1', shot: shot('S1') }, { in: 72, out: 192, id: 'S2', shot: shot('S2') }], { fps: 24, dur: 8 });
-  const endHit = T24.at(8 - 1e-6);
-  assert.equal(endHit.entry.id, 'S2');
-  assert.equal(endHit.ctx.localFrame, 191 - 72);
+  for (const bad of [-1, 1.5, NaN, Infinity, '71', {}]) {
+    assert.throws(() => T24.at(3, 72, bad), TypeError, `非法 shotFrame=${String(bad)}`);
+  }
 });

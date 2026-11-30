@@ -140,7 +140,7 @@ window.TIMELINE = { fps: FPS, frameCount: N, shots: FILM.shots.map(({ id, in: a,
 await film.run({
   dur: N / FPS, fps: FPS, post: sil ? silPost : look, debug: q.get('dbg'),
   shots: shots.map(({ in: inFrame, out, id, shot }) => ({ in: inFrame, out, id, shot })),
-  draw: (ctx, t, _shot, sctx) => { const f = sctx.inFrame + sctx.localFrame; if (!sil) drawText(ctx, f); if (animatic) drawTimebar(ctx, f); if (q.has('guides')) drawGuides(ctx, t); },
+  draw: (ctx, t) => { const f = frameOf(t, FPS); if (!sil) drawText(ctx, f); if (animatic) drawTimebar(ctx, f); if (q.has('guides')) drawGuides(ctx, t); },
   texts,
   warm: [0, ...FILM.shots.map(s => (s.in + s.out) / 2 / FPS), eventFrame('sun-break') / FPS, (N - 1) / FPS],
 });
