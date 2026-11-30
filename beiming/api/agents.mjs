@@ -390,15 +390,20 @@ export function normalizeApiPath(rawPath, baseUrl) {
   }
   if (target.origin !== baseOrigin) return null;
   if (target.pathname !== rawPathname || !target.pathname.startsWith('/v1/')) return null;
+  // 只读产物的文件名可以带编码（空格、# 这类，联系表和帧文件名里真有）；片号和动词段照旧一个编码都不许有。
+  // 编码的斜杠、反斜杠和控制字符不收：解码后会变成别的路径。
+  const artifact = /^(\/v1\/films\/[^/%]+\/artifacts\/)(.+)$/.exec(rawPathname);
+  const strictPart = artifact ? artifact[1] : rawPathname;
+  if (artifact && /%(?:2f|5c|[01][0-9a-f]|7f)/i.test(artifact[2])) return null;
   let decoded;
   try {
     decoded = decodeURIComponent(rawPathname);
+    if (decodeURIComponent(strictPart) !== strictPart) return null;
   } catch {
     return null;
   }
-  if (decoded !== rawPathname) return null;
   if (decoded.includes('//') || decoded.includes('\\') || /(?:^|\/)\.\.?(?:\/|$)/.test(decoded)) return null;
-  return { target, pathname: decoded };
+  return { target, pathname: rawPathname };
 }
 
 /**

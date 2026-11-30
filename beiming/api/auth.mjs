@@ -55,6 +55,31 @@ function save(file, data) {
   }
 }
 
+// 读、改、写要在同一把跨进程锁里：命令行签账户令牌和服务端签工作区令牌可能同时发生，各读各写会互相覆盖掉对方刚签的令牌。
+// 锁文件 auth.json.lock 里写持锁进程号；持锁进程已经不在了就接手。
+// shortcut: 两个进程同时接手一把死锁时有极小概率互删对方的新锁（只在持锁进程崩溃之后才可能），要更严就换成 beiming/jobs/ledger.mjs 那套带凭据的锁。
+function withAuthLock(file, fn) {
+  mkdirSync(dirname(file), { recursive: true });
+  const lock = `${file}.lock`;
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  for (let tries = 0; ; tries += 1) {
+    try { writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 }); break; } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+    let alive = true;
+    try {
+      const pid = Number(readFileSync(lock, 'utf8'));
+      if (Number.isSafeInteger(pid) && pid > 0) process.kill(pid, 0);
+    } catch (err) {
+      if (err.code === 'ESRCH') alive = false;
+    }
+    if (!alive) { try { unlinkSync(lock); } catch {} continue; }
+    if (tries >= 750) throw new Error('令牌表正被另一个进程占用，稍后再试');
+    Atomics.wait(sleeper, 0, 0, 20);
+  }
+  try { return fn(); } finally { try { unlinkSync(lock); } catch {} }
+}
+
 /** 令牌表文件放在数据目录下的 auth.json */
 export const authFile = (dataDir) => join(dataDir, 'auth.json');
 
@@ -62,20 +87,24 @@ export const authFile = (dataDir) => join(dataDir, 'auth.json');
 export function issueAccountToken(dataDir, { name = 'account' } = {}) {
   if (typeof name !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(name)) throw new TypeError('账户名只收 1 到 64 个 ASCII 字母、数字、_ . -');
   const file = authFile(dataDir);
-  const data = load(file);
   const token = `bma_${randomBytes(24).toString('hex')}`;
-  data.accounts.push({ name, sha256: digest(token) });
-  save(file, data);
+  withAuthLock(file, () => {
+    const data = load(file);
+    data.accounts.push({ name, sha256: digest(token) });
+    save(file, data);
+  });
   return token;
 }
 
 /** 签发一部片的工作区令牌（建片时由服务器调用） */
 export function issueWorkspaceToken(dataDir, filmId, { account } = {}) {
   const file = authFile(dataDir);
-  const data = load(file);
   const token = `bmw_${randomBytes(24).toString('hex')}`;
-  data.workspaces[filmId] = { sha256: digest(token), ...(account ? { account } : {}) };
-  save(file, data);
+  withAuthLock(file, () => {
+    const data = load(file);
+    data.workspaces[filmId] = { sha256: digest(token), ...(account ? { account } : {}) };
+    save(file, data);
+  });
   return token;
 }
 

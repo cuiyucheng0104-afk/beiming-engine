@@ -122,6 +122,11 @@ test('两个并发子进程反复写入同一令牌文件不会撞名报错，�
         writerLastHashes.push(digest(items[items.length - 1].token));
       }
 
+      // 每一枚成功交回的令牌都必须还认得：并发签发不许互相覆盖
+      for (const item of issuedByHash.values()) {
+        assert.ok(identify(roundDir, `Bearer ${item.token}`), `并发签发后丢了一枚已交回的令牌（${item.name ?? item.filmId}）`);
+      }
+
       if (mode === 'account') {
         assert.ok(parsed.accounts.length >= 1, '最终账户令牌列表不应为空');
         for (const entry of parsed.accounts) {

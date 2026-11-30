@@ -417,3 +417,20 @@ test('callApi 委托建片（POST /v1/films mode=delegate）记录返回作业�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('规范化只对只读产物的文件名放行编码：片号、动词段带编码照拒，编码的斜杠与控制字符照拒', async () => {
+  const { normalizeApiPath } = await import('./agents.mjs');
+  const base = 'http://127.0.0.1:1';
+  const ok = (p) => normalizeApiPath(p, base)?.pathname;
+  assert.equal(ok('/v1/films/f_001/artifacts/contact%232.png'), '/v1/films/f_001/artifacts/contact%232.png');
+  assert.equal(ok('/v1/films/f_001/artifacts/s/rev%201/contact.png'), '/v1/films/f_001/artifacts/s/rev%201/contact.png');
+  for (const bad of [
+    '/v1/films/%66_001/artifacts/a.png',            // 片号带编码
+    '/v1/films/f_001/%61rtifacts/a.png',            // 动词段带编码
+    '/v1/films/f_001/artifacts/a%2Fb.png',          // 编码的斜杠
+    '/v1/films/f_001/artifacts/%2e%2e/film',        // 编码的点段
+    '/v1/films/f_001/artifacts/a%00.png',           // 控制字符
+    '/v1/films/f_001/artifacts/a%5Cb.png',          // 编码的反斜杠
+    '/v1/films/f_001/film%20',                      // 非产物路径带编码
+  ]) assert.equal(normalizeApiPath(bad, base), null, bad);
+});
