@@ -3,6 +3,8 @@
 import json
 import os
 import shutil
+import subprocess
+import sys
 import time
 import unittest
 
@@ -302,6 +304,82 @@ class AudioSpottingTests(unittest.TestCase):
         kin_60 = SP.spot_from_video(mp4_60, sample_w=160, max_fps=30.0)
         self.assertLessEqual(kin_60.fps, 30.0 + 1e-3)
         self.assertEqual(len(kin_60['screen'].channels['luma']), 30)
+
+    def test_spot_from_video_large_stderr_does_not_deadlock(self):
+        """spot_from_video：当 ffmpeg 向 stderr 持续写出超过管道缓冲（>256 KiB）的日志时，不得发生双管道死锁，且失败时仍能带回错误日志。"""
+        dummy_mp4 = os.path.join(self.td, 'dummy_pipe_test.mp4')
+        with open(dummy_mp4, 'wb') as f:
+            f.write(b'fake-mp4')
+
+        fake_ffmpeg = os.path.join(self.td, 'fake_ffmpeg_stderr.py')
+        with open(fake_ffmpeg, 'w', encoding='utf-8') as f:
+            f.write(
+                'import sys\n'
+                'mode = sys.argv[1]\n'
+                'frame_bytes = int(sys.argv[2])\n'
+                'sys.stderr.buffer.write(b"DECODE_WARN_LINE\\n" * 16384)\n'
+                'sys.stderr.buffer.flush()\n'
+                'if mode == "fail":\n'
+                '    sys.stderr.buffer.write(b"FATAL_DECODE_MARKER\\n")\n'
+                '    sys.stderr.buffer.flush()\n'
+                '    sys.exit(1)\n'
+                'for idx in range(4):\n'
+                '    val = 40 if idx < 2 else 180\n'
+                '    sys.stdout.buffer.write(bytes([val]) * frame_bytes)\n'
+                'sys.stdout.buffer.flush()\n'
+            )
+
+        runner = (
+            'import json, subprocess, sys\n'
+            'from unittest.mock import patch\n'
+            'from engine.audio import spotting as SP\n'
+            'mode, vpath, fake_script = sys.argv[1], sys.argv[2], sys.argv[3]\n'
+            'probe_stdout = json.dumps({"streams": [{"width": 320, "height": 180, "avg_frame_rate": "24/1", "duration": "0.166667"}]}).encode("utf-8")\n'
+            'real_popen = subprocess.Popen\n'
+            'def fake_run(cmd, **kw):\n'
+            '    return subprocess.CompletedProcess(cmd, 0, stdout=probe_stdout, stderr=b"")\n'
+            'def wrapped_popen(cmd, *args, **kwargs):\n'
+            '    return real_popen([sys.executable, fake_script, mode, str(32 * 18)], *args, **kwargs)\n'
+            'with patch.object(SP._env, "run", side_effect=fake_run), patch.object(SP.subprocess, "Popen", side_effect=wrapped_popen):\n'
+            '    if mode == "ok":\n'
+            '        kin = SP.spot_from_video(vpath, sample_w=32, max_fps=30.0)\n'
+            '        print(json.dumps({"frames": len(kin["screen"].channels["luma"])}))\n'
+            '    else:\n'
+            '        try:\n'
+            '            SP.spot_from_video(vpath, sample_w=32, max_fps=30.0)\n'
+            '        except RuntimeError as exc:\n'
+            '            print(json.dumps({"error": str(exc)}))\n'
+            '        else:\n'
+            '            sys.exit(2)\n'
+        )
+
+        # 1) 正常输出帧同时向 stderr 写出 >256 KiB 日志：应在时限内顺利返回 4 帧，不死锁
+        try:
+            res_ok = _env.run(
+                [sys.executable, '-c', runner, 'ok', dummy_mp4, fake_ffmpeg],
+                timeout=5,
+                capture_output=True,
+                env=H.env(),
+            )
+        except subprocess.TimeoutExpired:
+            self.fail('spot_from_video 在 stderr 写出超过管道缓冲（>256 KiB）时发生双管道死锁超时')
+        self.assertEqual(res_ok.returncode, 0, (res_ok.stderr or b'').decode('utf-8', errors='replace'))
+        payload_ok = json.loads((res_ok.stdout or b'').decode('utf-8', errors='replace'))
+        self.assertEqual(payload_ok['frames'], 4)
+
+        # 2) 写出 >256 KiB 日志后非零退出：同样不死锁，且抛出的 RuntimeError 包含 stderr 末尾错误标记
+        try:
+            res_fail = _env.run(
+                [sys.executable, '-c', runner, 'fail', dummy_mp4, fake_ffmpeg],
+                timeout=5,
+                capture_output=True,
+                env=H.env(),
+            )
+        except subprocess.TimeoutExpired:
+            self.fail('spot_from_video 在 stderr 写出大量日志后失败退出时发生双管道死锁超时')
+        self.assertEqual(res_fail.returncode, 0, (res_fail.stderr or b'').decode('utf-8', errors='replace'))
+        payload_fail = json.loads((res_fail.stdout or b'').decode('utf-8', errors='replace'))
+        self.assertIn('FATAL_DECODE_MARKER', payload_fail['error'])
 
 
 if __name__ == '__main__':

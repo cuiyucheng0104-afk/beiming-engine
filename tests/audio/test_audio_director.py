@@ -500,6 +500,38 @@ class DirectorScoreAndHdrTests(unittest.TestCase):
         np.testing.assert_allclose(stems_old['music'], stems_off['music'], atol=1e-12, rtol=0)
         self.assertAlmostEqual(M.integrated(master_old), M.integrated(master_off), delta=0.01)
 
+    @unittest.expectedFailure
+    def test_stereo_scene_ambience_extension_preserves_lr_phase_correlation(self):
+        """短立体声底床经 add_scene_ambience 延展后，延展段应保持原有的左右声道同相关系而不发生相位崩塌。"""
+        rng = np.random.default_rng(702)
+        dur = 3.0
+        short_mono = D.bp(D.pink(D.N(0.60), rng), 120.0, 4200.0, 2) * 0.25
+        short_stereo = np.column_stack([short_mono, short_mono])
+
+        mx = DR.HDRMixer(dur, fps=24.0)
+        mx.add_scene_ambience(
+            [{'in_s': 0.0, 'out_s': dur, 'wave': short_stereo, 'transition': 'hard_cut'}],
+            target_lufs=None,
+        )
+        amb = mx.beds['amb']
+
+        def lr_corr(seg):
+            l_ch = seg[:, 0] - np.mean(seg[:, 0])
+            r_ch = seg[:, 1] - np.mean(seg[:, 1])
+            return float(np.dot(l_ch, r_ch) / (np.linalg.norm(l_ch) * np.linalg.norm(r_ch) + 1e-20))
+
+        # 原始未延展段（0.10..0.50s）左右声道严格同相
+        head_corr = lr_corr(amb[D.N(0.10):D.N(0.50)])
+        self.assertGreater(head_corr, 0.99)
+
+        # 延展段（1.00..2.80s）应继续保持高同相度（当前独立延展 L/R 会令相关系数跌近 0）
+        ext_corr = lr_corr(amb[D.N(1.00):D.N(2.80)])
+        self.assertGreater(
+            ext_corr,
+            0.95,
+            f'立体声底床延展段左右声道相关性崩塌：head={head_corr:.4f}, ext={ext_corr:.4f}',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

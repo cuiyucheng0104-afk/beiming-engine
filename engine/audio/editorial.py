@@ -973,6 +973,7 @@ class ThreeStemWorkstation:
         vacuum_dip_db: float = -12.0,
         seed: int = 1,
         _depth_peak_db: float = None,
+        force_foley: bool = False,
     ) -> dict:
         """添加硬效、设计音效或 UI 事件：支持 tonal_hz 自动吸附配乐主调、smart_edit_clip 时值/切点收尾、
         screen_ratio 视觉占比远近纵深映射、couple_motion_trajectory 轨迹贴合，以及 hero 焦点自动挖峰值前负空间。"""
@@ -1069,6 +1070,21 @@ class ThreeStemWorkstation:
                 recover_sec=0.50,
             )
 
+        eff_bus = bus or ('ui' if role in ('ui', 'subtle_ui') else ('foley' if role == 'foley' else 'fx'))
+        allow_foley = bool(force_foley or (not self.suppress_foley))
+        if eff_bus == 'foley' and role == 'foley' and not WORLD_PROFILES[self.world]['foley_enabled'] and not allow_foley:
+            self._suppressed_foley.append(str(cue_id))
+            return {
+                'id': str(cue_id),
+                't_hit': round(t_val, 4),
+                'anchor': round(float(anc_val), 4),
+                'role': role,
+                'bus': eff_bus,
+                'snappedHz': snapped_hz,
+                'musicFocusTrimDb': round(focus_trim, 2),
+                'suppressed': True,
+            }
+
         self.mixer.add_cue(
             cue_id,
             w_arr,
@@ -1089,13 +1105,14 @@ class ThreeStemWorkstation:
             shot_scale=cue_scale,
             curve_points=curve_points,
             _depth_peak_db=traj_depth_peak_db,
+            force_foley=allow_foley,
         )
         entry = {
             'id': str(cue_id),
             't_hit': round(t_val, 4),
             'anchor': round(float(anc_val), 4),
             'role': role,
-            'bus': bus or ('ui' if role in ('ui', 'subtle_ui') else ('foley' if role == 'foley' else 'fx')),
+            'bus': eff_bus,
             'snappedHz': snapped_hz,
             'musicFocusTrimDb': round(focus_trim, 2),
             'suppressed': False,
@@ -1156,6 +1173,7 @@ class ThreeStemWorkstation:
             negative_space=False,
             seed=seed,
             _depth_peak_db=_depth_peak_db,
+            force_foley=bool(force_enable or (not self.suppress_foley)),
         )
 
     def add_foley_series(
@@ -1248,6 +1266,7 @@ class ThreeStemWorkstation:
                 continuous_duck_db=continuous_duck_db,
                 negative_space=False,
                 seed=seed + idx,
+                force_foley=bool(force_enable or (not self.suppress_foley)),
             )
         return scheduled
 
