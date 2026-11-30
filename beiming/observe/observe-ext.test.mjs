@@ -4,7 +4,7 @@ import childProcess, { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { query, estimateTokens, withinBudget, margins, severity, entityFlags,
+import { query, QUERY_TYPES, estimateTokens, withinBudget, margins, severity, entityFlags,
   buildContactSheet, buildCutStrips, collectCuts, encodePng, decodePng, pngSize, drawLabel, compactFrames,
   SUMMARY_TOKEN_LIMIT } from './index.mjs';
 
@@ -666,4 +666,339 @@ test('R01 — 超长文字框 ID 仅中段不同时，32 字符强制截短档�
   assert.deepEqual(r.outside, [r.texts[0].id, r.texts[1].id]);
   assert.deepEqual(r.minGap.pair, [r.texts[0].id, r.texts[1].id]);
   assert.ok(fits400(r));
+});
+
+test('probes：单帧与跨帧查询提取 scene.probes，异常项优先排序并支持 kind 过滤', () => {
+  assert.ok(QUERY_TYPES.includes('probes'));
+  const frames = [
+    meta(0, [], {
+      ext: {
+        'scene.probes': [
+          { kind: 'probe.ground', unit: 'm', items: [] },
+          { kind: 'probe.tri-budget', triangles: 800, limit: 1000, over: false },
+        ],
+      },
+    }),
+    meta(1, [], {
+      ext: {
+        'scene.probes': [
+          { kind: 'probe.ground', unit: 'm', items: [{ a: 'finger', value: 0.0019046, at: [0.1, -0.0019046, 0.2] }] },
+          { kind: 'probe.near-clip', unit: 'm', distance: 1, items: [{ a: 'near', depth: 0.5 }] },
+          { kind: 'probe.joint-vel', unit: 'rad/frame', items: [{ a: 'follow', value: 0.6, plateaus: 1, lagFrames: 2 }] },
+          { kind: 'probe.tri-budget', triangles: 2, limit: 1, over: true },
+        ],
+      },
+    }),
+    meta(2, []),
+  ];
+
+  const all = query(frames, { type: 'probes' });
+  assert.equal(all.ok, true);
+  assert.equal(all.query, 'probes');
+  assert.equal(all.totalFrames, 3);
+  assert.equal(all.framesWithProbes, 2);
+  assert.equal(all.totalReadings, 6);
+  assert.equal(all.returnedReadings, 6);
+  assert.equal(all.truncated, false);
+  // over: true 排第一，随后是有 items 的探针，最后是空 items / over: false 的正常项
+  assert.deepEqual(all.readings[0], { frame: 1, kind: 'probe.tri-budget', triangles: 2, limit: 1, over: true });
+  assert.deepEqual(all.readings.slice(1, 4).map(r => [r.frame, r.kind]), [
+    [1, 'probe.ground'],
+    [1, 'probe.near-clip'],
+    [1, 'probe.joint-vel'],
+  ]);
+  assert.deepEqual(all.readings[1].items, [{ a: 'finger', value: 0.001905 }]);
+  assert.equal(all.readings[1].count, 1);
+  assert.deepEqual(all.readings[2].items, [{ a: 'near', depth: 0.5 }]);
+  assert.deepEqual(all.readings[3].items, [{ a: 'follow', value: 0.6, plateaus: 1, lagFrames: 2 }]);
+  assert.deepEqual(all.readings.slice(4).map(r => [r.frame, r.kind]), [
+    [0, 'probe.ground'],
+    [0, 'probe.tri-budget'],
+  ]);
+  assert.ok(fits400(all));
+
+  const one = query(frames, { type: 'probes', frame: 1 });
+  assert.equal(one.ok, true);
+  assert.equal(one.totalFrames, 1);
+  assert.equal(one.framesWithProbes, 1);
+  assert.equal(one.totalReadings, 4);
+  assert.equal(one.returnedReadings, 4);
+  assert.ok(one.readings.every(r => r.frame === 1));
+  assert.equal(one.readings[0].over, true);
+
+  const byKind = query(frames, { type: 'probes', kind: 'probe.ground' });
+  assert.equal(byKind.ok, true);
+  assert.equal(byKind.kind, 'probe.ground');
+  assert.equal(byKind.totalReadings, 2);
+  assert.equal(byKind.returnedReadings, 2);
+  assert.deepEqual(byKind.readings.map(r => [r.frame, r.count]), [[1, 1], [0, 0]]);
+
+  const singleKind = query(frames, { type: 'probes', frame: 1, kind: 'probe.joint-vel' });
+  assert.equal(singleKind.ok, true);
+  assert.equal(singleKind.totalReadings, 1);
+  assert.deepEqual(singleKind.readings[0].items, [{ a: 'follow', value: 0.6, plateaus: 1, lagFrames: 2 }]);
+
+  const noneMatch = query(frames, { type: 'probes', kind: 'probe.section' });
+  assert.equal(noneMatch.ok, true);
+  assert.equal(noneMatch.totalReadings, 0);
+  assert.equal(noneMatch.returnedReadings, 0);
+  assert.deepEqual(noneMatch.readings, []);
+});
+
+test('probes：无 scene.probes 时返回空列表，非法 kind 或帧号报 usage.bad-argument', () => {
+  const empty = query([meta(0, []), meta(1, [])], { type: 'probes' });
+  assert.deepEqual(empty, {
+    ok: true,
+    query: 'probes',
+    totalFrames: 2,
+    framesWithProbes: 0,
+    totalReadings: 0,
+    returnedReadings: 0,
+    truncated: false,
+    readings: [],
+  });
+  assert.ok(fits400(empty));
+
+  const base = [meta(0, [])];
+  for (const req of [
+    { type: 'probes', kind: '' },
+    { type: 'probes', kind: 42 },
+    { type: 'probes', kind: null },
+    { type: 'probes', kind: ['probe.ground'] },
+    { type: 'probes', frame: 9 },
+    { type: 'probes', frame: -1 },
+  ]) {
+    let r;
+    assert.doesNotThrow(() => { r = query(base, req); });
+    assert.equal(r.ok, false, JSON.stringify(req));
+    assert.equal(r.error.code, 'usage.bad-argument');
+  }
+});
+
+test('probes：大量探针读数、满载 50 项与超长名称均严守 400 token / 1400 字符预算且异常置顶', () => {
+  const many = Array.from({ length: 40 }, (_, f) => meta(f, [], {
+    ext: {
+      'scene.probes': [
+        { kind: 'probe.ground', unit: 'm', items: f === 38 ? [{ a: 'hand.tip', value: 0.0021, at: [0, -0.0021, 0] }] : [] },
+        { kind: 'probe.tri-budget', triangles: f === 39 ? 500000 : 100, limit: 10000, over: f === 39 },
+        { kind: 'probe.near-clip', unit: 'm', distance: 1, items: [] },
+        { kind: 'probe.section', unit: 'm', axis: 'y', offset: 0, items: [] },
+      ],
+    },
+  }));
+  const r = query(many, { type: 'probes' });
+  assert.equal(r.ok, true);
+  assert.equal(r.totalFrames, 40);
+  assert.equal(r.framesWithProbes, 40);
+  assert.equal(r.totalReadings, 160);
+  assert.equal(r.truncated, true);
+  assert.ok(r.returnedReadings > 2 && r.returnedReadings < 160);
+  assert.equal(r.readings[0].frame, 39);
+  assert.equal(r.readings[0].over, true);
+  assert.equal(r.readings[1].frame, 38);
+  assert.equal(r.readings[1].kind, 'probe.ground');
+  assert.deepEqual(r.readings[1].items, [{ a: 'hand.tip', value: 0.0021 }]);
+  assert.ok(fits400(r), `JSON ${JSON.stringify(r).length} chars, ${estimateTokens(JSON.stringify(r))} tokens`);
+
+  // 单条读数带 50 项超长实体名 + 上游 truncated，仍压进预算并保留代表项
+  const heavyItems = Array.from({ length: 50 }, (_, i) => ({
+    a: `entity_${'long_'.repeat(12)}${i}`,
+    value: Number((0.05 - i * 0.0005).toFixed(4)),
+    at: [i, -0.05, 0],
+  }));
+  const heavy = query(meta(5, [], {
+    ext: { 'scene.probes': [{ kind: 'probe.ground', unit: 'm', items: heavyItems, truncated: 7 }] },
+  }), { type: 'probes' });
+  assert.equal(heavy.ok, true);
+  assert.equal(heavy.returnedReadings, 1);
+  assert.equal(heavy.truncated, true);
+  assert.equal(heavy.readings[0].count, 50);
+  assert.ok(heavy.readings[0].items.length > 0 && heavy.readings[0].items.length < 50);
+  assert.ok(heavy.readings[0].truncated > 7);
+  assert.ok(fits400(heavy), `JSON ${JSON.stringify(heavy).length} chars, ${estimateTokens(JSON.stringify(heavy))} tokens`);
+
+  // 超长 kind 字符串也不能撑破预算
+  const longKind = query(meta(0, []), { type: 'probes', kind: 'probe.' + 'k'.repeat(2000) });
+  assert.equal(longKind.ok, true);
+  assert.equal(longKind.truncated, true);
+  assert.ok(fits400(longKind));
+
+  // contact、deform(unavailable)、footslide(grounded/null) 与多字节中文超长实体名
+  const mixed = query(meta(2, [], {
+    ext: {
+      'scene.probes': [
+        { kind: 'probe.contact', unit: 'm', items: [{ a: 'part_a', b: 'part_b', value: 0.0005 }] },
+        { kind: 'probe.deform', unit: 'm', items: [{ a: 'mesh_x', unavailable: 'topology' }] },
+        { kind: 'probe.footslide', unit: 'm/frame', items: [{ a: 'foot', grounded: false, value: null }] },
+        { kind: 'probe.ground', unit: 'm', items: Array.from({ length: 12 }, (_, i) => ({ a: '骨骼'.repeat(30) + i, value: 0.01 })) },
+      ],
+    },
+  }), { type: 'probes' });
+  assert.equal(mixed.ok, true);
+  assert.equal(mixed.totalReadings, 4);
+  assert.deepEqual(mixed.readings.find(x => x.kind === 'probe.contact').items, [{ a: 'part_a', b: 'part_b', value: 0.0005 }]);
+  assert.deepEqual(mixed.readings.find(x => x.kind === 'probe.deform').items, [{ a: 'mesh_x', unavailable: 'topology' }]);
+  assert.ok(fits400(mixed), `JSON ${JSON.stringify(mixed).length} chars, ${estimateTokens(JSON.stringify(mixed))} tokens`);
+});
+
+test('probes：缺陷回归 — 健康零读数不饿死后帧违例，严滤非有限/畸形 ext，保留负滞后、section 与空白 kind 拒收', () => {
+  // (a) 30 帧：前 29 帧全是健康零读数（deform=0、footslide 悬空 null、joint-vel 全 0、section），
+  //     第 29 帧出现真实穿地、近裁剪违例与 unavailable，违例必须全部置顶且不被挤掉
+  const frames30 = Array.from({ length: 30 }, (_, f) => meta(f, [], {
+    ext: {
+      'scene.probes': f < 29
+        ? [
+          { kind: 'probe.deform', unit: 'm', items: [{ a: 'body', value: 0 }] },
+          { kind: 'probe.footslide', unit: 'm/frame', items: [{ a: 'foot', grounded: false, value: null }] },
+          { kind: 'probe.joint-vel', unit: 'rad/frame', items: [{ a: 'arm', value: 0, plateaus: 0, lagFrames: 0 }] },
+          { kind: 'probe.section', unit: 'm', axis: 'y', offset: 0, items: [{ a: 'hull', ends: [[0, 0, 0], [1, 0, 0]] }] },
+        ]
+        : [
+          { kind: 'probe.ground', unit: 'm', items: [{ a: 'finger', value: 0.0025 }] },
+          { kind: 'probe.near-clip', unit: 'm', distance: 1, items: [{ a: 'nose', depth: 0.25 }] },
+          { kind: 'probe.deform', unit: 'm', items: [{ a: 'rig', unavailable: 'topology' }] },
+        ],
+    },
+  }));
+  const ranked = query(frames30, { type: 'probes' });
+  assert.equal(ranked.ok, true);
+  assert.equal(ranked.truncated, true);
+  assert.deepEqual(ranked.readings.slice(0, 3).map(x => [x.frame, x.kind]), [
+    [29, 'probe.ground'],
+    [29, 'probe.near-clip'],
+    [29, 'probe.deform'],
+  ]);
+  assert.ok(fits400(ranked));
+
+  // (b) 未校验 ext 的对抗输入：非数组 scene.probes、空白 kind、NaN/Infinity/嵌套对象、畸形 items、1500 字符 unavailable
+  const adversarial = [
+    meta(0, [], { ext: { 'scene.probes': { bad: true } } }),
+    meta(1, [], {
+      ext: {
+        'scene.probes': [
+          { kind: '   ', items: [{ a: 'ghost', value: 1 }] },
+          { kind: 'probe.tri-budget', triangles: Number.NaN, limit: Infinity, over: false },
+          { kind: 'probe.ground', items: [null, 'bad', 123], truncated: Infinity },
+          {
+            kind: 'probe.ground',
+            items: [
+              null, null, null, null, null,
+              { a: 'real', value: 0.01, depth: Infinity, plateaus: -1, lagFrames: 1.5 },
+              { a: 'dirty', value: { nested: 1 }, depth: 'str', plateaus: 'x', lagFrames: {} },
+            ],
+            truncated: 2.5,
+          },
+          { kind: 'probe.deform', items: [{ a: 'badObj', value: { nested: 1 }, unavailable: 'e'.repeat(1500) }] },
+          { kind: 'probe.custom', over: true, items: [{ a: 'hybrid', value: 0.5 }] },
+        ],
+      },
+    }),
+  ];
+  const adv = query(adversarial, { type: 'probes' });
+  assert.equal(adv.ok, true);
+  assert.equal(adv.framesWithProbes, 1);
+  assert.equal(adv.totalReadings, 5);
+  assert.ok(fits400(adv), `JSON ${JSON.stringify(adv).length} chars, ${estimateTokens(JSON.stringify(adv))} tokens`);
+  // 混合 over:true + items 必须排首位并保留 over 字段
+  assert.equal(adv.readings[0].kind, 'probe.custom');
+  assert.equal(adv.readings[0].over, true);
+  assert.equal(adv.readings[0].count, 1);
+  // 全畸形 items 过滤后 count=0 且不带非法 truncated，非有限与嵌套对象字段一律剔除
+  const emptyMalformed = query(adversarial, { type: 'probes', kind: 'probe.ground' });
+  assert.equal(emptyMalformed.ok, true);
+  assert.equal(emptyMalformed.totalReadings, 2);
+  assert.equal(emptyMalformed.readings[0].count, 2);
+  assert.deepEqual(emptyMalformed.readings[0].items, [{ a: 'real', value: 0.01 }, { a: 'dirty' }]);
+  assert.equal(emptyMalformed.readings[0].truncated, undefined);
+  assert.equal(emptyMalformed.readings[1].count, 0);
+  assert.deepEqual(emptyMalformed.readings[1].items, []);
+  assert.equal(emptyMalformed.readings[1].truncated, undefined);
+  // tri-budget 的 NaN/Infinity 字段被剔除
+  const badTri = query(adversarial, { type: 'probes', kind: 'probe.tri-budget' });
+  assert.deepEqual(badTri.readings[0], { frame: 1, kind: 'probe.tri-budget', over: false });
+  // 1500 字符 unavailable 必须截短且不撑破预算、不泄漏嵌套对象
+  const bigUnavail = query(adversarial, { type: 'probes', kind: 'probe.deform' });
+  assert.equal(bigUnavail.ok, true);
+  assert.equal(bigUnavail.returnedReadings, 1);
+  assert.equal(bigUnavail.truncated, true);
+  assert.ok(bigUnavail.readings[0].items[0].unavailable.length <= 32);
+  assert.equal(bigUnavail.readings[0].items[0].value, undefined);
+  assert.ok(fits400(bigUnavail));
+
+  // (c) probe.joint-vel 保留 value: null、lagFrames: 0、lagFrames: null 与有符号负 lagFrames: -2
+  const jv = query(meta(4, [], {
+    ext: {
+      'scene.probes': [
+        {
+          kind: 'probe.joint-vel',
+          unit: 'rad/frame',
+          items: [
+            { a: 'f0', value: null, plateaus: 0, lagFrames: null },
+            { a: 'sync', value: 0.12, plateaus: 0, lagFrames: 0 },
+            { a: 'lead', value: 0.34, plateaus: 1, lagFrames: -2 },
+          ],
+        },
+      ],
+    },
+  }), { type: 'probes', kind: 'probe.joint-vel' });
+  assert.equal(jv.ok, true);
+  assert.deepEqual(jv.readings[0].items, [
+    { a: 'f0', value: null, plateaus: 0, lagFrames: null },
+    { a: 'sync', value: 0.12, plateaus: 0, lagFrames: 0 },
+    { a: 'lead', value: 0.34, plateaus: 1, lagFrames: -2 },
+  ]);
+
+  // (d) 纯空白 kind 拒收
+  for (const blank of [' ', '   ', '\t\n']) {
+    const r = query([meta(0, [])], { type: 'probes', kind: blank });
+    assert.equal(r.ok, false);
+    assert.equal(r.error.code, 'usage.bad-argument');
+  }
+
+  // (e) probe.section 保留 axis、offset 与紧致 ends，满载时优雅降级且不超预算
+  const sec = query(meta(7, [], {
+    ext: {
+      'scene.probes': [
+        {
+          kind: 'probe.section',
+          unit: 'm',
+          axis: 'y',
+          offset: 0.125,
+          items: [{ a: 'finger', ends: [[0, 0.125, 0], [0.5, 0.125, 1.25]] }],
+        },
+      ],
+    },
+  }), { type: 'probes', kind: 'probe.section' });
+  assert.equal(sec.ok, true);
+  assert.equal(sec.truncated, false);
+  assert.deepEqual(sec.readings[0], {
+    frame: 7,
+    kind: 'probe.section',
+    axis: 'y',
+    offset: 0.125,
+    count: 1,
+    items: [{ a: 'finger', ends: [[0, 0.125, 0], [0.5, 0.125, 1.25]] }],
+  });
+  assert.ok(fits400(sec));
+
+  const bigSec = query(meta(8, [], {
+    ext: {
+      'scene.probes': [
+        {
+          kind: 'probe.section',
+          unit: 'm',
+          axis: 'z',
+          offset: -0.5,
+          items: Array.from({ length: 40 }, (_, i) => ({ a: `seg_${i}`, ends: [[i, 0, -0.5], [i + 0.5, 1, -0.5]] })),
+        },
+      ],
+    },
+  }), { type: 'probes', kind: 'probe.section' });
+  assert.equal(bigSec.ok, true);
+  assert.equal(bigSec.returnedReadings, 1);
+  assert.equal(bigSec.truncated, true);
+  assert.equal(bigSec.readings[0].axis, 'z');
+  assert.equal(bigSec.readings[0].offset, -0.5);
+  assert.equal(bigSec.readings[0].count, 40);
+  assert.ok(fits400(bigSec));
 });
