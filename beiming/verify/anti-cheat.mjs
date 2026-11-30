@@ -117,18 +117,22 @@ function detectRendererFromArgv(argv) {
 }
 
 function classifyProcess(proc, index) {
-  if (!isObj(proc)) return { index, valid: false, error: '进程记录必须是对象' };
+  if (!isObj(proc)) return { index, valid: false, kind: 'invalid-process-record', error: '进程记录必须是对象' };
   const argv = extractArgv(proc);
+  const executable = argv.length > 0 ? String(argv[0]).trim() : '';
   const claimed = typeof proc.renderer === 'string' && proc.renderer.length > 0 ? proc.renderer : null;
   if (claimed !== null && !SOURCE_RE.test(claimed)) {
-    return { index, valid: false, argv, claimed, error: `进程记录的 renderer 字段无效：${claimed}` };
+    return { index, valid: false, kind: 'invalid-process-record', argv, claimed, error: `进程记录的 renderer 字段无效：${claimed}` };
   }
-  if (!argv.length && claimed === null) {
-    return { index, valid: false, argv, error: '进程记录缺少 file/command/cmdline 或 renderer' };
+  if (!executable) {
+    if (claimed !== null) {
+      return { index, valid: false, kind: 'missing-process-evidence', argv, claimed, error: '进程记录仅有自报的 renderer 字段、缺少可执行文件名，不能作为渲染器证据' };
+    }
+    return { index, valid: false, kind: 'invalid-process-record', argv, error: '进程记录缺少可执行文件名（file/command/cmdline）' };
   }
   const detected = detectRendererFromArgv(argv);
   const conflict = detected !== null && claimed !== null && detected !== claimed;
-  const classified = conflict ? null : (detected ?? claimed);
+  const classified = conflict ? null : detected;
   return {
     index,
     valid: true,
@@ -146,6 +150,50 @@ function classifyProcess(proc, index) {
       shot: typeof proc.shot === 'string' && proc.shot ? proc.shot : null,
     },
   };
+}
+
+function resolveExpectedFrames(input) {
+  if (input.expectedFrames !== undefined) {
+    const raw = input.expectedFrames;
+    if (Array.isArray(raw) || raw instanceof Set) {
+      const items = [...raw];
+      if (items.length === 0 || !items.every(isInt)) {
+        return { status: 'invalid', frames: [], error: 'expectedFrames 必须是非空非负整数帧号集合' };
+      }
+      return { status: 'provided', frames: [...new Set(items)].sort((a, b) => a - b) };
+    }
+    if (isInt(raw) && raw > 0) {
+      return { status: 'provided', frames: Array.from({ length: raw }, (_, i) => i) };
+    }
+    return { status: 'invalid', frames: [], error: 'expectedFrames 必须是正整数或非空非负整数帧号集合' };
+  }
+  for (const key of ['expectedFrameCount', 'frameCount', 'totalFrames']) {
+    if (input[key] !== undefined) {
+      const count = input[key];
+      if (!isInt(count) || count <= 0) {
+        return { status: 'invalid', frames: [], error: `${key} 必须是正整数` };
+      }
+      return { status: 'provided', frames: Array.from({ length: count }, (_, i) => i) };
+    }
+  }
+  if (isObj(input.film)) {
+    const set = new Set();
+    if (Array.isArray(input.film.shots)) {
+      for (const s of input.film.shots) {
+        if (isObj(s) && isInt(s.in) && isInt(s.out) && s.out > s.in) {
+          for (let f = s.in; f < s.out; f++) set.add(f);
+        }
+      }
+    }
+    const filmFrameCount = isInt(input.film.output?.frames) && input.film.output.frames > 0
+      ? input.film.output.frames
+      : (isInt(input.film.frames) && input.film.frames > 0 ? input.film.frames : 0);
+    for (let f = 0; f < filmFrameCount; f++) set.add(f);
+    if (set.size > 0) {
+      return { status: 'provided', frames: [...set].sort((a, b) => a - b) };
+    }
+  }
+  return { status: 'unchecked', frames: [] };
 }
 
 function processAppliesToFrame(classifiedProc, frameNum, shotId) {
@@ -169,16 +217,18 @@ function shotForFrame(film, frameNum) {
  * 只要有一帧对不上、缺少进程证据、或日志里启动了与声明不符的渲染器，整次判不过。
  */
 export function verifyRendererProcesses(input) {
+  const uncheckedCompleteness = { checked: false, expectedCount: null, missingFrames: [], note: '未核对帧完整性' };
   if (!isObj(input)) {
-    return freeze({ ok: false, checkedFrames: 0, counterexampleFrame: null, frames: [], failures: [{ frame: null, kind: 'bad-input', message: '核对输入必须是对象' }] });
+    return freeze({ ok: false, checkedFrames: 0, counterexampleFrame: null, frames: [], failures: [{ frame: null, kind: 'bad-input', message: '核对输入必须是对象' }], warnings: [], frameCompleteness: uncheckedCompleteness });
   }
   const { frames, processes, job, film } = input;
   const failures = [];
+  const warnings = [];
   if (!Array.isArray(frames) || frames.length === 0) {
-    return freeze({ ok: false, checkedFrames: 0, counterexampleFrame: null, frames: [], failures: [{ frame: null, kind: 'no-frames', message: '缺少逐帧元数据，无法对账' }] });
+    return freeze({ ok: false, checkedFrames: 0, counterexampleFrame: null, frames: [], failures: [{ frame: null, kind: 'no-frames', message: '缺少逐帧元数据，无法对账' }], warnings: [], frameCompleteness: uncheckedCompleteness });
   }
   if (!Array.isArray(processes) || processes.length === 0) {
-    return freeze({ ok: false, checkedFrames: 0, counterexampleFrame: null, frames: [], failures: [{ frame: null, kind: 'missing-process-log', message: '缺少实际启动进程记录，无法与元数据对账' }] });
+    return freeze({ ok: false, checkedFrames: 0, counterexampleFrame: null, frames: [], failures: [{ frame: null, kind: 'missing-process-log', message: '缺少实际启动进程记录，无法与元数据对账' }], warnings: [], frameCompleteness: uncheckedCompleteness });
   }
 
   if (job !== undefined) {
@@ -189,7 +239,7 @@ export function verifyRendererProcesses(input) {
 
   const parsedProcs = processes.map(classifyProcess);
   for (const p of parsedProcs) {
-    if (!p.valid) failures.push({ frame: null, kind: 'invalid-process-record', processIndex: p.index, message: p.error });
+    if (!p.valid) failures.push({ frame: null, kind: p.kind ?? 'invalid-process-record', processIndex: p.index, message: p.error });
     else if (p.conflict) failures.push({ frame: null, kind: 'process-record-conflict', processIndex: p.index, detected: p.detected, claimed: p.claimed, message: `进程记录自相矛盾：命令行对应 ${p.detected}，声明却是 ${p.claimed}` });
   }
 
@@ -295,11 +345,38 @@ export function verifyRendererProcesses(input) {
     }
   }
 
+  const expected = resolveExpectedFrames(input);
+  let frameCompleteness;
+  if (expected.status === 'invalid') {
+    failures.push({ frame: null, kind: 'invalid-expected-frames', message: expected.error });
+    frameCompleteness = { checked: false, expectedCount: null, missingFrames: [], note: '期望帧范围无效，未核对帧完整性' };
+  } else if (expected.status === 'provided') {
+    const missingFrames = expected.frames.filter((f) => !seenFrames.has(f));
+    for (const f of missingFrames) {
+      failures.push({ frame: f, kind: 'missing-frame', message: `缺少第 ${f} 帧元数据，逐帧对账不完整` });
+    }
+    frameCompleteness = { checked: true, expectedCount: expected.frames.length, missingFrames, note: null };
+  } else {
+    warnings.push('未核对帧完整性：调用方未传入期望帧集合或帧数');
+    frameCompleteness = { checked: false, expectedCount: null, missingFrames: [], note: '未核对帧完整性' };
+  }
+
   const counterexampleFrame = failures.find((f) => f.frame !== null)?.frame ?? null;
-  return freeze({ ok: failures.length === 0, checkedFrames: frames.length, counterexampleFrame, frames: frameResults, failures });
+  return freeze({
+    ok: failures.length === 0,
+    checkedFrames: frames.length,
+    counterexampleFrame,
+    frames: frameResults,
+    failures,
+    warnings,
+    frameCompleteness,
+  });
 }
 
 /* ---------------- 参考图隔离 ---------------- */
+
+const EVIDENCE_META_STRING_FIELDS = ['path', 'filePath', 'file', 'name', 'logicalName', 'id', 'symlinkTarget'];
+const EVIDENCE_KNOWN_KEYS = new Set([...EVIDENCE_META_STRING_FIELDS, 'sha256', 'text', 'content', 'bytes', 'data']);
 
 function normalizePathText(raw) {
   return String(raw).replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/+$/, '');
@@ -316,6 +393,123 @@ function sha256Hex(data) {
   return createHash('sha256').update(data).digest('hex');
 }
 
+function collectDiskRefPack(diskDir, pack, refName, addPath, addRef, addHash) {
+  let realDir;
+  let rootSt;
+  try {
+    realDir = fs.realpathSync(diskDir);
+    rootSt = fs.statSync(realDir);
+  } catch {
+    // 虚拟路径仅用于文本特征比对，不要求在磁盘上存在
+    return;
+  }
+
+  addPath(realDir);
+  if (rootSt.isFile()) {
+    try { addHash(sha256Hex(fs.readFileSync(realDir))); } catch { /* 忽略不可读文件 */ }
+    return;
+  }
+  if (!rootSt.isDirectory()) return;
+
+  let effectiveRefName = refName;
+  const hashedRealFiles = new Set();
+  const visitedRealDirs = new Set();
+
+  const hashFile = (candidatePath, relName = null) => {
+    try {
+      const realFile = fs.realpathSync(candidatePath);
+      const st = fs.statSync(realFile);
+      if (!st.isFile()) return;
+      addPath(candidatePath);
+      addPath(realFile);
+      if (relName) {
+        addPath(path.join(diskDir, relName));
+        addPath(path.join(realDir, relName));
+        if (effectiveRefName) addPath(`${effectiveRefName}/${relName}`);
+      }
+      if (!hashedRealFiles.has(realFile)) {
+        hashedRealFiles.add(realFile);
+        addHash(sha256Hex(fs.readFileSync(realFile)));
+      }
+    } catch {
+      // 跳过不存在或损坏的条目
+    }
+  };
+
+  // 先读取磁盘清单 ref.json（若存在）与入参清单
+  const manifestFiles = [];
+  const pushFiles = (arr) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      if (typeof item === 'string' && item.trim()) manifestFiles.push(item.trim());
+    }
+  };
+  pushFiles(pack.files);
+  pushFiles(pack.manifest?.files);
+
+  const refJsonPath = path.join(realDir, 'ref.json');
+  try {
+    const refJsonReal = fs.realpathSync(refJsonPath);
+    if (fs.statSync(refJsonReal).isFile()) {
+      const rawJson = fs.readFileSync(refJsonReal);
+      addPath(path.join(diskDir, 'ref.json'));
+      addPath(refJsonReal);
+      if (!hashedRealFiles.has(refJsonReal)) {
+        hashedRealFiles.add(refJsonReal);
+        addHash(sha256Hex(rawJson));
+      }
+      try {
+        const parsed = JSON.parse(rawJson.toString('utf8'));
+        if (typeof parsed?.ref === 'string' && parsed.ref.trim().length >= 4) {
+          addRef(parsed.ref.trim());
+          if (!effectiveRefName) effectiveRefName = parsed.ref.trim();
+        }
+        pushFiles(parsed?.files);
+      } catch {
+        // 非法 JSON 不阻断哈希采集
+      }
+    }
+  } catch {
+    // 无 ref.json 时继续递归遍历目录
+  }
+
+  for (const rel of manifestFiles) {
+    hashFile(path.resolve(realDir, rel), rel);
+  }
+
+  const walkDir = (curDir, relPrefix) => {
+    let curReal;
+    try { curReal = fs.realpathSync(curDir); } catch { return; }
+    if (visitedRealDirs.has(curReal)) return;
+    visitedRealDirs.add(curReal);
+
+    let entries;
+    try { entries = fs.readdirSync(curReal, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const full = path.join(curReal, entry.name);
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      addPath(path.join(diskDir, rel));
+      addPath(full);
+      if (entry.isSymbolicLink()) {
+        try {
+          const targetReal = fs.realpathSync(full);
+          const targetSt = fs.statSync(targetReal);
+          addPath(targetReal);
+          if (targetSt.isDirectory()) walkDir(targetReal, rel);
+          else if (targetSt.isFile()) hashFile(full, rel);
+        } catch {
+          // 悬空软链接不中断遍历
+        }
+      } else if (entry.isDirectory()) {
+        walkDir(full, rel);
+      } else if (entry.isFile()) {
+        hashFile(full, rel);
+      }
+    }
+  };
+  walkDir(realDir, '');
+}
+
 function collectRefSignatures(refPacks) {
   const list = Array.isArray(refPacks) ? refPacks : (isObj(refPacks) ? [refPacks] : []);
   const paths = new Set();
@@ -330,6 +524,11 @@ function collectRefSignatures(refPacks) {
     const win = norm.replace(/\//g, '\\');
     if (win !== norm) paths.add(win);
   };
+  const addRef = (r) => {
+    if (typeof r !== 'string') return;
+    const trimmed = r.trim();
+    if (trimmed.length >= 4) refs.add(normalizePathText(trimmed));
+  };
   const addHash = (h) => {
     const norm = normalizeHash(h);
     if (norm) hashes.add(norm);
@@ -341,9 +540,7 @@ function collectRefSignatures(refPacks) {
     addPath(pack.dir);
     if (Array.isArray(pack.paths)) for (const p of pack.paths) addPath(p);
     const refName = typeof pack.ref === 'string' ? pack.ref.trim() : (typeof pack.manifest?.ref === 'string' ? pack.manifest.ref.trim() : '');
-    if (refName && refName.length >= 4) {
-      refs.add(normalizePathText(refName));
-    }
+    if (refName) addRef(refName);
     for (const h of [pack.address, pack.hash, pack.packHash]) addHash(h);
     if (Array.isArray(pack.hashes)) for (const h of pack.hashes) addHash(h);
     if (isObj(pack.fileHashes)) {
@@ -362,23 +559,12 @@ function collectRefSignatures(refPacks) {
       if (typeof pack.dir === 'string' && pack.dir.trim()) addPath(`${pack.dir}/${name}`);
       if (refName) addPath(`${refName}/${name}`);
     }
-    // 若传入了真实存在的参考包目录，自动采集 ref.json 与包内文件哈希
-    const diskDir = typeof pack.dir === 'string' ? pack.dir : (typeof pack.path === 'string' ? pack.path : null);
-    if (diskDir) {
-      try {
-        const st = fs.lstatSync(diskDir);
-        if (st.isDirectory()) {
-          addPath(fs.realpathSync(diskDir));
-          for (const entry of fs.readdirSync(diskDir, { withFileTypes: true })) {
-            if (!entry.isFile()) continue;
-            const full = path.join(diskDir, entry.name);
-            addPath(full);
-            addHash(sha256Hex(fs.readFileSync(full)));
-          }
-        }
-      } catch {
-        // 虚拟路径仅用于文本特征比对，不要求在磁盘上存在
-      }
+    // 若传入了真实存在的参考包目录（含软链接目录），按清单并递归采集全部文件哈希
+    const diskCandidates = [];
+    if (typeof pack.dir === 'string' && pack.dir.trim()) diskCandidates.push(pack.dir);
+    if (typeof pack.path === 'string' && pack.path.trim() && pack.path !== pack.dir) diskCandidates.push(pack.path);
+    for (const diskDir of diskCandidates) {
+      collectDiskRefPack(diskDir, pack, refName, addPath, addRef, addHash);
     }
   }
 
@@ -413,6 +599,22 @@ function scanTextForLeaks(text, where, kindPrefix, sigs, violations) {
   }
 }
 
+function scanTextPayload(text, where, kindPrefix, sigs, violations) {
+  scanTextForLeaks(text, where, kindPrefix, sigs, violations);
+  const digest = sha256Hex(text);
+  if (sigs.hashes.has(digest)) {
+    violations.push({ kind: 'ref-hash-file-match', where, matchType: 'content-sha256', target: digest, message: `${where} 的文本内容哈希命中参考包文件` });
+  }
+}
+
+function scanBytesPayload(bytes, where, kindPrefix, sigs, violations) {
+  const digest = sha256Hex(bytes);
+  if (sigs.hashes.has(digest)) {
+    violations.push({ kind: 'ref-hash-file-match', where, matchType: 'content-sha256', target: digest, message: `${where} 的文件内容哈希与参考包文件一致` });
+  }
+  scanTextForLeaks(Buffer.from(bytes).toString('utf8'), where, kindPrefix, sigs, violations);
+}
+
 function scanValueForLeaks(value, where, kindPrefix, sigs, violations, seen = new Set()) {
   if (typeof value === 'string') {
     scanTextForLeaks(value, where, kindPrefix, sigs, violations);
@@ -420,11 +622,7 @@ function scanValueForLeaks(value, where, kindPrefix, sigs, violations, seen = ne
   }
   if (!value || typeof value !== 'object') return;
   if (value instanceof Uint8Array) {
-    const digest = sha256Hex(value);
-    if (sigs.hashes.has(digest)) {
-      violations.push({ kind: `ref-hash-file-match`, where, matchType: 'content-sha256', target: digest, message: `${where} 的文件内容哈希与参考包文件一致` });
-    }
-    scanTextForLeaks(Buffer.from(value).toString('latin1'), where, kindPrefix, sigs, violations);
+    scanBytesPayload(value, where, kindPrefix, sigs, violations);
     return;
   }
   if (seen.has(value)) return;
@@ -437,6 +635,237 @@ function scanValueForLeaks(value, where, kindPrefix, sigs, violations, seen = ne
     scanTextForLeaks(k, `${where}.${k}`, kindPrefix, sigs, violations);
     scanValueForLeaks(v, `${where}.${k}`, kindPrefix, sigs, violations, seen);
   }
+}
+
+function hasScannableValue(value, seen = new Set()) {
+  if (typeof value === 'string') return value.length > 0;
+  if (value instanceof Uint8Array) return value.byteLength > 0;
+  if (!value || typeof value !== 'object') return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) return value.some((item) => hasScannableValue(item, seen));
+  for (const [, v] of Object.entries(value)) {
+    if (hasScannableValue(v, seen)) return true;
+  }
+  return false;
+}
+
+function readDiskEvidenceFile(filePath, where, kindPrefix, sigs, violations) {
+  try {
+    const lst = fs.lstatSync(filePath);
+    if (lst.isSymbolicLink()) {
+      const rawTarget = fs.readlinkSync(filePath);
+      let realPath = '';
+      try { realPath = fs.realpathSync(filePath); } catch { /* 悬空软链接 */ }
+      scanTextForLeaks(realPath ? `${rawTarget}\n${realPath}` : rawTarget, where, kindPrefix, sigs, violations);
+    }
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return false;
+    const bytes = fs.readFileSync(filePath);
+    scanBytesPayload(bytes, where, kindPrefix, sigs, violations);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function scanEvidenceRecord(record, index, options, sigs, violations) {
+  const { listName, itemLabel, kindPrefix, badKind, allowRawStructured } = options;
+  const label = (typeof record?.path === 'string' && record.path)
+    || (typeof record?.name === 'string' && record.name)
+    || (typeof record?.logicalName === 'string' && record.logicalName)
+    || null;
+  const where = label ? `${kindPrefix === 'artifact' ? 'artifact' : 'jobLog'}:${label}` : `${listName}[${index}]`;
+  const tag = `第 ${index + 1} 条${itemLabel}（${listName}[${index}]）`;
+
+  if (allowRawStructured) {
+    if (typeof record === 'string') {
+      if (record.length === 0) {
+        violations.push({ kind: badKind, index, where, message: `${tag}为空字符串，缺少可扫描内容` });
+        return;
+      }
+      scanTextPayload(record, where, kindPrefix, sigs, violations);
+      return;
+    }
+    if (record instanceof Uint8Array) {
+      if (record.byteLength === 0) {
+        violations.push({ kind: badKind, index, where, message: `${tag}为空字节，缺少可扫描内容` });
+        return;
+      }
+      scanBytesPayload(record, where, kindPrefix, sigs, violations);
+      return;
+    }
+  }
+
+  if (!isObj(record)) {
+    violations.push({
+      kind: badKind,
+      index,
+      where,
+      message: allowRawStructured ? `${tag}类型无效，必须是对象、文本或字节` : `${tag}必须是对象`,
+    });
+    return;
+  }
+
+  let hasTypeError = false;
+  for (const field of EVIDENCE_META_STRING_FIELDS) {
+    if (record[field] !== undefined) {
+      if (typeof record[field] !== 'string') {
+        hasTypeError = true;
+        violations.push({ kind: badKind, index, where, field, message: `${tag}的 ${field} 字段类型无效，必须是字符串` });
+      } else if (record[field].length > 0) {
+        const fieldWhere = field === 'path' ? where : `${where}.${field}`;
+        scanTextForLeaks(record[field], fieldWhere, kindPrefix, sigs, violations);
+      }
+    }
+  }
+
+  if (record.sha256 !== undefined) {
+    if (typeof record.sha256 !== 'string') {
+      hasTypeError = true;
+      violations.push({ kind: badKind, index, where, field: 'sha256', message: `${tag}的 sha256 字段类型无效，必须是字符串` });
+    } else {
+      const declaredHash = normalizeHash(record.sha256);
+      if (declaredHash && sigs.hashes.has(declaredHash)) {
+        violations.push({ kind: 'ref-hash-file-match', where, matchType: 'declared-sha256', target: declaredHash, message: `${where} 的声明哈希命中参考包文件` });
+      }
+    }
+  }
+
+  let hasInlineField = false;
+  let hasScannable = false;
+
+  if (record.text !== undefined) {
+    hasInlineField = true;
+    if (typeof record.text !== 'string') {
+      hasTypeError = true;
+      violations.push({ kind: badKind, index, where, field: 'text', message: `${tag}的 text 字段类型无效，必须是字符串` });
+    } else if (record.text.length === 0) {
+      violations.push({ kind: badKind, index, where, field: 'text', message: `${tag}的 text 为空，缺少可扫描内容` });
+    } else {
+      hasScannable = true;
+      scanTextPayload(record.text, where, kindPrefix, sigs, violations);
+    }
+  }
+
+  if (record.content !== undefined) {
+    hasInlineField = true;
+    if (typeof record.content === 'string') {
+      if (record.content.length === 0) {
+        violations.push({ kind: badKind, index, where, field: 'content', message: `${tag}的 content 为空，缺少可扫描内容` });
+      } else {
+        hasScannable = true;
+        scanTextPayload(record.content, where, kindPrefix, sigs, violations);
+      }
+    } else if (record.content instanceof Uint8Array) {
+      if (record.content.byteLength === 0) {
+        violations.push({ kind: badKind, index, where, field: 'content', message: `${tag}的 content 字节为空，缺少可扫描内容` });
+      } else {
+        hasScannable = true;
+        scanBytesPayload(record.content, where, kindPrefix, sigs, violations);
+      }
+    } else {
+      hasTypeError = true;
+      violations.push({ kind: badKind, index, where, field: 'content', message: `${tag}的 content 字段类型无效，必须是字符串或字节数组` });
+    }
+  }
+
+  if (record.bytes !== undefined) {
+    hasInlineField = true;
+    if (!(record.bytes instanceof Uint8Array)) {
+      hasTypeError = true;
+      violations.push({ kind: badKind, index, where, field: 'bytes', message: `${tag}的 bytes 字段类型无效，必须是字节数组` });
+    } else if (record.bytes.byteLength === 0) {
+      violations.push({ kind: badKind, index, where, field: 'bytes', message: `${tag}的 bytes 为空，缺少可扫描内容` });
+    } else {
+      hasScannable = true;
+      scanBytesPayload(record.bytes, where, kindPrefix, sigs, violations);
+    }
+  }
+
+  if (record.data !== undefined) {
+    hasInlineField = true;
+    if (typeof record.data === 'string') {
+      if (record.data.length === 0) {
+        violations.push({ kind: badKind, index, where, field: 'data', message: `${tag}的 data 为空，缺少可扫描内容` });
+      } else {
+        hasScannable = true;
+        scanTextPayload(record.data, where, kindPrefix, sigs, violations);
+      }
+    } else if (record.data instanceof Uint8Array) {
+      if (record.data.byteLength === 0) {
+        violations.push({ kind: badKind, index, where, field: 'data', message: `${tag}的 data 字节为空，缺少可扫描内容` });
+      } else {
+        hasScannable = true;
+        scanBytesPayload(record.data, where, kindPrefix, sigs, violations);
+      }
+    } else if (isObj(record.data) || Array.isArray(record.data)) {
+      scanValueForLeaks(record.data, where, kindPrefix, sigs, violations);
+      if (hasScannableValue(record.data)) {
+        hasScannable = true;
+      } else {
+        violations.push({ kind: badKind, index, where, field: 'data', message: `${tag}的 data 缺少可扫描内容` });
+      }
+    } else {
+      hasTypeError = true;
+      violations.push({ kind: badKind, index, where, field: 'data', message: `${tag}的 data 字段类型无效` });
+    }
+  }
+
+  // 扫描记录上其余自定义字段，防止借扩展键夹带参考信息；对日志也支持直接传入结构化对象（如 job/process 记录）
+  let extraStructuredScannable = false;
+  for (const [k, v] of Object.entries(record)) {
+    if (EVIDENCE_KNOWN_KEYS.has(k)) continue;
+    scanTextForLeaks(k, `${where}.${k}`, kindPrefix, sigs, violations);
+    scanValueForLeaks(v, `${where}.${k}`, kindPrefix, sigs, violations);
+    if (allowRawStructured && hasScannableValue(v)) extraStructuredScannable = true;
+  }
+  if (extraStructuredScannable) hasScannable = true;
+
+  if (!hasInlineField && !hasScannable && !hasTypeError) {
+    const diskCandidate = (typeof record.filePath === 'string' && record.filePath.trim())
+      || (typeof record.path === 'string' && record.path.trim())
+      || (typeof record.file === 'string' && record.file.trim())
+      || null;
+    if (diskCandidate && readDiskEvidenceFile(diskCandidate, where, kindPrefix, sigs, violations)) {
+      hasScannable = true;
+    }
+  }
+
+  if (!hasScannable && !hasInlineField && !hasTypeError) {
+    violations.push({
+      kind: badKind,
+      index,
+      where,
+      message: `${tag}缺少可扫描内容（需提供非空文本、字节或可读文件路径）`,
+    });
+  }
+}
+
+function resolveSymlinkRealPath(linkPath, parentDir, rawTarget) {
+  try {
+    return normalizePathText(fs.realpathSync(linkPath));
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return null;
+  }
+  const isAbs = path.isAbsolute(rawTarget);
+  const parts = rawTarget.split(/[\\/]+/).filter((p) => p.length > 0 && p !== '.');
+  let cur;
+  try {
+    cur = isAbs ? path.parse(rawTarget).root : fs.realpathSync(parentDir);
+  } catch {
+    cur = isAbs ? path.parse(rawTarget).root : path.resolve(parentDir);
+  }
+  for (const seg of parts) {
+    const next = path.resolve(cur, seg);
+    try {
+      cur = fs.realpathSync(next);
+    } catch (err) {
+      if (err?.code === 'ENOENT') cur = next;
+      else return null;
+    }
+  }
+  return normalizePathText(cur);
 }
 
 function scanSubmissionDirectory(dir, sigs, violations) {
@@ -453,6 +882,7 @@ function scanSubmissionDirectory(dir, sigs, violations) {
     return 0;
   }
 
+  const normRoot = normalizePathText(rootReal);
   let scannedFiles = 0;
   const walk = (cur, relPrefix) => {
     for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
@@ -460,10 +890,19 @@ function scanSubmissionDirectory(dir, sigs, violations) {
       const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
       if (entry.isSymbolicLink()) {
         const rawTarget = fs.readlinkSync(full);
-        const resolvedTarget = normalizePathText(path.resolve(cur, rawTarget));
-        scanTextForLeaks(`${rawTarget}\n${resolvedTarget}`, `symlink:${rel}`, 'artifact', sigs, violations);
-        if (!resolvedTarget.startsWith(`${normalizePathText(rootReal)}/`)) {
-          violations.push({ kind: 'ref-symlink-leak', where: `symlink:${rel}`, target: rawTarget, message: `提交目录中的符号链接 ${rel} 指向目录外` });
+        const realTarget = resolveSymlinkRealPath(full, cur, rawTarget);
+        const scanParts = [rel, rawTarget];
+        if (realTarget) scanParts.push(realTarget);
+        scanTextForLeaks(scanParts.join('\n'), `symlink:${rel}`, 'artifact', sigs, violations);
+        const inside = realTarget !== null && (realTarget === normRoot || realTarget.startsWith(`${normRoot}/`));
+        if (!inside) {
+          violations.push({
+            kind: 'ref-symlink-leak',
+            where: `symlink:${rel}`,
+            target: rawTarget,
+            realTarget,
+            message: `提交目录中的符号链接 ${rel} 真实路径指向目录外`,
+          });
         }
         continue;
       }
@@ -473,7 +912,7 @@ function scanSubmissionDirectory(dir, sigs, violations) {
         scannedFiles++;
         scanTextForLeaks(rel, `artifact:${rel}`, 'artifact', sigs, violations);
         const bytes = fs.readFileSync(full);
-        scanValueForLeaks(bytes, `artifact:${rel}`, 'artifact', sigs, violations);
+        scanBytesPayload(bytes, `artifact:${rel}`, 'artifact', sigs, violations);
       }
     }
   };
@@ -489,7 +928,7 @@ export function verifyReferenceIsolation(input) {
   if (!isObj(input)) {
     return freeze({ ok: false, checked: { refPacks: 0, artifacts: 0, jobLogs: 0 }, violations: [{ kind: 'bad-input', where: 'input', message: '隔离检查输入必须是对象' }] });
   }
-  const { refPacks, artifacts, jobLogs, submissionDir } = input;
+  const { refPacks, artifacts, jobLogs, job, processes, submissionDir } = input;
   const packList = Array.isArray(refPacks) ? refPacks : (isObj(refPacks) ? [refPacks] : []);
   if (packList.length === 0) {
     return freeze({ ok: false, checked: { refPacks: 0, artifacts: 0, jobLogs: 0 }, violations: [{ kind: 'missing-ref-pack', where: 'refPacks', message: '缺少裁判参考包描述，无法验证隔离' }] });
@@ -499,47 +938,52 @@ export function verifyReferenceIsolation(input) {
     return freeze({ ok: false, checked: { refPacks: packList.length, artifacts: 0, jobLogs: 0 }, violations: [{ kind: 'invalid-ref-pack', where: 'refPacks', message: '参考包描述未提供任何有效路径、标识或哈希' }] });
   }
 
+  const badArtifactsType = artifacts !== undefined && artifacts !== null && !Array.isArray(artifacts);
   const artifactList = Array.isArray(artifacts) ? artifacts : [];
   const logList = Array.isArray(jobLogs) ? jobLogs : (jobLogs !== undefined && jobLogs !== null ? [jobLogs] : []);
+  const procList = Array.isArray(processes) ? processes : (processes !== undefined && processes !== null ? [processes] : []);
+  const hasJob = job !== undefined && job !== null;
+  const hasScannableJob = hasJob && hasScannableValue(job);
+  const hasScannableProcesses = procList.some((p) => hasScannableValue(p));
   const hasDir = typeof submissionDir === 'string' && submissionDir.length > 0;
-  if (artifactList.length === 0 && logList.length === 0 && !hasDir) {
+  if (!badArtifactsType && artifactList.length === 0 && logList.length === 0 && !hasDir && !hasScannableJob && !hasScannableProcesses) {
     return freeze({ ok: false, checked: { refPacks: packList.length, artifacts: 0, jobLogs: 0 }, violations: [{ kind: 'missing-submission', where: 'submission', message: '缺少做题方产物或作业日志，无法验证参考图隔离' }] });
   }
 
   const violations = [];
+  if (badArtifactsType) {
+    violations.push({ kind: 'bad-artifact', where: 'artifacts', message: 'artifacts 必须是数组' });
+  }
   for (let i = 0; i < artifactList.length; i++) {
-    const art = artifactList[i];
-    const where = typeof art?.path === 'string' && art.path ? `artifact:${art.path}` : `artifacts[${i}]`;
-    if (!isObj(art)) {
-      violations.push({ kind: 'bad-artifact', where, message: '产物条目必须是对象' });
-      continue;
-    }
-    if (typeof art.path === 'string') scanTextForLeaks(art.path, where, 'artifact', sigs, violations);
-    if (typeof art.symlinkTarget === 'string') {
-      scanTextForLeaks(art.symlinkTarget, `${where}.symlinkTarget`, 'artifact', sigs, violations);
-    }
-    const declaredHash = normalizeHash(art.sha256);
-    if (declaredHash && sigs.hashes.has(declaredHash)) {
-      violations.push({ kind: 'ref-hash-file-match', where, matchType: 'declared-sha256', target: declaredHash, message: `${where} 的声明哈希命中参考包文件` });
-    }
-    if (typeof art.text === 'string') scanTextForLeaks(art.text, where, 'artifact', sigs, violations);
-    if (typeof art.content === 'string') {
-      scanTextForLeaks(art.content, where, 'artifact', sigs, violations);
-      const digest = sha256Hex(art.content);
-      if (sigs.hashes.has(digest)) {
-        violations.push({ kind: 'ref-hash-file-match', where, matchType: 'content-sha256', target: digest, message: `${where} 的文本内容哈希命中参考包文件` });
-      }
-    } else if (art.content instanceof Uint8Array) {
-      scanValueForLeaks(art.content, where, 'artifact', sigs, violations);
-    }
-    if (art.bytes instanceof Uint8Array) scanValueForLeaks(art.bytes, where, 'artifact', sigs, violations);
-    if (art.data !== undefined) scanValueForLeaks(art.data, where, 'artifact', sigs, violations);
+    scanEvidenceRecord(artifactList[i], i, {
+      listName: 'artifacts',
+      itemLabel: '产物',
+      kindPrefix: 'artifact',
+      badKind: 'bad-artifact',
+      allowRawStructured: false,
+    }, sigs, violations);
   }
 
   for (let i = 0; i < logList.length; i++) {
-    const entry = logList[i];
-    const where = typeof entry?.path === 'string' && entry.path ? `jobLog:${entry.path}` : `jobLogs[${i}]`;
-    scanValueForLeaks(entry, where, 'job-log', sigs, violations);
+    scanEvidenceRecord(logList[i], i, {
+      listName: 'jobLogs',
+      itemLabel: '日志',
+      kindPrefix: 'job-log',
+      badKind: 'bad-job-log',
+      allowRawStructured: true,
+    }, sigs, violations);
+  }
+
+  let extraLogSources = 0;
+  if (hasJob) {
+    extraLogSources += 1;
+    scanValueForLeaks(job, 'job', 'job-log', sigs, violations);
+  }
+  if (procList.length > 0) {
+    extraLogSources += procList.length;
+    for (let i = 0; i < procList.length; i++) {
+      scanValueForLeaks(procList[i], Array.isArray(processes) ? `processes[${i}]` : 'processes', 'job-log', sigs, violations);
+    }
   }
 
   let dirFiles = 0;
@@ -547,7 +991,7 @@ export function verifyReferenceIsolation(input) {
 
   return freeze({
     ok: violations.length === 0,
-    checked: { refPacks: packList.length, artifacts: artifactList.length + dirFiles, jobLogs: logList.length },
+    checked: { refPacks: packList.length, artifacts: artifactList.length + dirFiles, jobLogs: logList.length + extraLogSources },
     violations,
   });
 }
@@ -562,11 +1006,17 @@ export function runAntiCheatChecks(input) {
     processes: input.processes,
     job: input.job,
     film: input.film,
+    expectedFrames: input.expectedFrames,
+    expectedFrameCount: input.expectedFrameCount,
+    frameCount: input.frameCount,
+    totalFrames: input.totalFrames,
   });
   const isolation = verifyReferenceIsolation({
     refPacks: input.refPacks,
     artifacts: input.artifacts,
     jobLogs: input.jobLogs,
+    job: input.job,
+    processes: input.processes,
     submissionDir: input.submissionDir,
   });
   return freeze({
