@@ -2,13 +2,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   IS_NODE, REPO_URL, joinRef, readBytes, readJson,
   decodeRgbaPng, decodeRgbaPngSync, decodeLayerPng, decodeLayerPngSync,
-  rangeCoversAny,
+  rangeCoversAny, registerCanvasFontsIso,
 } from '../../engine/offscreen/io.mjs';
 import { decodePng as refDecodePlatePng, encodePng } from '../../tools/plates/png.mjs';
 import { decodePng as refDecodeLayerPng } from '../../engine/look/layers.js';
@@ -121,4 +122,63 @@ test('rangeCoversAny 准确匹配单码位与区间', () => {
   assert.equal(rangeCoversAny('U+0020-007F, U+6668', cps), true);
   assert.equal(rangeCoversAny('U+0020-007F', cps), false);
   assert.equal(rangeCoversAny('U+0020-007F', null), true);
+});
+
+test('registerCanvasFontsIso 复用 Skia 字体去重：单文件与分片清单重复加载只向 Skia 注册 1 次', async t => {
+  let canvasMod, canvas;
+  try {
+    canvasMod = await import('../../engine/offscreen/canvas.mjs');
+    canvas = await canvasMod.loadCanvas();
+  } catch (e) { if (String(e.code).startsWith('env.')) return t.skip(`离屏 Canvas 不可用：${e.message}`); throw e; }
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-io-fonts-'));
+  const origReg = canvas.GlobalFonts.registerFromPath;
+  const calls = [];
+  canvas.GlobalFonts.registerFromPath = function (p, fam) {
+    calls.push([p, fam]);
+    return origReg.call(this, p, fam);
+  };
+  try {
+    const fontFile = path.join(dir, 'sample.woff2');
+    fs.copyFileSync(path.join(ROOT, 'fonts/MaShanZheng-400.woff2'), fontFile);
+    const manifestFile = path.join(dir, 'chunks.json');
+    fs.writeFileSync(manifestFile, JSON.stringify({
+      chunks: [{ file: 'sample.woff2', unicodeRange: 'U+0020-9FFF', weight: '400', style: 'normal' }],
+    }));
+
+    // 1. 单文件重复注册必须去重
+    const r1 = await registerCanvasFontsIso([{ family: 'IsoDedupSrc', src: fontFile }]);
+    const r2 = await registerCanvasFontsIso([{ family: 'IsoDedupSrc', src: fontFile }]);
+    assert.deepEqual(r1, { chunksLoaded: 0, filesLoaded: 1 });
+    assert.deepEqual(r2, { chunksLoaded: 0, filesLoaded: 1 });
+    assert.equal(calls.filter(([, fam]) => fam === 'IsoDedupSrc').length, 1, '同一单文件字体重复调用只应向 Skia 注册 1 次');
+
+    // 2. 分片清单重复注册必须去重
+    const m1 = await registerCanvasFontsIso([{ family: 'IsoDedupChunk', manifest: manifestFile }], { glyphs: '北' });
+    const m2 = await registerCanvasFontsIso([{ family: 'IsoDedupChunk', manifest: manifestFile }], { glyphs: '北' });
+    assert.deepEqual(m1, { chunksLoaded: 1, filesLoaded: 0 });
+    assert.deepEqual(m2, { chunksLoaded: 1, filesLoaded: 0 });
+    assert.equal(calls.filter(([, fam]) => fam === 'IsoDedupChunk').length, 1, '同一分片字体重复调用只应向 Skia 注册 1 次');
+  } finally {
+    canvas.GlobalFonts.registerFromPath = origReg;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('registerCanvasFontsIso 缺省 base / baseDir 时回退到仓库根目录（与浏览器 REPO_URL 口径一致）', async t => {
+  try {
+    const canvasMod = await import('../../engine/offscreen/canvas.mjs');
+    await canvasMod.loadCanvas();
+  } catch (e) { if (String(e.code).startsWith('env.')) return t.skip(`离屏 Canvas 不可用：${e.message}`); throw e; }
+
+  const emptyCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-io-cwd-'));
+  const origCwd = process.cwd();
+  try {
+    process.chdir(emptyCwd);
+    const rf = await registerCanvasFontsIso([{ family: 'IsoRepoFallback', src: 'fonts/MaShanZheng-400.woff2' }]);
+    assert.deepEqual(rf, { chunksLoaded: 0, filesLoaded: 1 });
+  } finally {
+    process.chdir(origCwd);
+    fs.rmSync(emptyCwd, { recursive: true, force: true });
+  }
 });
