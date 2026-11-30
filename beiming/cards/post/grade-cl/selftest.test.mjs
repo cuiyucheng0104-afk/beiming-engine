@@ -1,5 +1,6 @@
 // post.grade-cl 自测：径向色差、线性曝光、ACES 拟合、冷暖分离色调、暗角、闪光/淡入淡出、抖动，以及 comp.mjs 与 three.js 通道一致性。
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -129,4 +130,75 @@ test('post.grade-cl：three.js 构造全屏 ShaderMaterial 通道、统一参数
   assert.equal(material.uniforms.uFlash.value, 0.5);
   assert.equal(material.uniforms.uFade.value, 0.75);
   handle.dispose();
+});
+
+test('post.grade-cl：apply 基于不可变初值全量重置、ditherMode 切回恢复颗粒且支持有理数 fps，正常输入逐位不变', () => {
+  const sha = (buf) => createHash('sha256').update(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)).digest('base64');
+  const w = 16, h = 16;
+  const hdr = new Float32Array(w * h * 4);
+  const bloom = new Float32Array(w * h * 4);
+  for (let i = 0; i < hdr.length; i += 4) {
+    const p = i / 4;
+    hdr[i] = 0.2 + (p % w) / w;
+    hdr[i + 1] = 0.15 + Math.floor(p / w) / h;
+    hdr[i + 2] = 0.3;
+    hdr[i + 3] = 1;
+    bloom[i] = 0.5; bloom[i + 1] = 0.3; bloom[i + 2] = 0.1; bloom[i + 3] = 1;
+  }
+
+  // 正常输入逐位不变基线（60fps 数值）
+  const baseline = createComp({ fps: 60 }, { exposure: 1.1, vignette: 0.42, grain: 0.018 });
+  baseline.apply(0, 0);
+  const baseF0 = baseline.object.grade({ color: hdr, bloom }, [w, h]);
+  assert.equal(sha(baseF0), 'RIpbwFgnYKgyxNvpldXqTX0ApN/dPy5/It3U8whcj8o=');
+  baseline.apply(12, 0);
+  const baseF12 = baseline.object.grade({ color: hdr, bloom }, [w, h]);
+  assert.equal(sha(baseF12), '7Am5E23CEcVc518/DO8gphI1J3TJZWjIRekJd3UjsGk=');
+  baseline.dispose();
+
+  // comp.mjs：先 apply(10, 0, { flash: 4 }) 再 apply(0, 0) 不得残留上一帧状态
+  const compHandle = createComp({ fps: 60 }, { exposure: 1.1, vignette: 0.42, grain: 0.018 });
+  compHandle.apply(10, 0, { flash: 4, exposure: 1.8 });
+  const flashed = compHandle.object.grade({ color: hdr, bloom }, [w, h]);
+  assert.notEqual(sha(flashed), sha(baseF0));
+  compHandle.apply(0, 0);
+  const afterReset = compHandle.object.grade({ color: hdr, bloom }, [w, h]);
+  assert.deepEqual(afterReset, baseF0, 'comp.mjs 回到第 0 帧无覆盖状态时不得残留上一帧 flash/exposure');
+  compHandle.dispose();
+
+  // comp.mjs：支持有理数字符串 fps '24/1'（第 12 帧应为 0.5 秒而非 0.2 秒）
+  const compRational = createComp({ fps: '24/1' }, { exposure: 1.1, vignette: 0.42, grain: 0.018 });
+  compRational.apply(12, 0);
+  const rationalOut = compRational.object.grade({ color: hdr, bloom }, [w, h]);
+  const expectedHalfSec = evaluateComp({ color: hdr, bloom }, { exposure: 1.1, vignette: 0.42, grain: 0.018, time: 0.5 }, [w, h]);
+  assert.deepEqual(rationalOut, expectedHalfSec, "comp.mjs 应按 '24/1' 计算第 12 帧为 0.5 秒");
+  compRational.dispose();
+
+  // three.js：跨帧全量重置、ditherMode 切回恢复 uGrain、有理数 fps '24/1'
+  const threeHandle = createThree({ THREE, size: [1920, 1080], fps: '24/1' }, { exposure: 1.1, grain: 0.024, ditherMode: 'hash' });
+  threeHandle.apply(12, 0, { flash: 4, exposure: 1.6, kick: 0.7, ditherMode: 'none' });
+  assert.equal(threeHandle.uniforms.uTime.value, 0.5, "three.js 应按 '24/1' 计算 uTime");
+  assert.equal(threeHandle.uniforms.uFlash.value, 4);
+  assert.equal(threeHandle.uniforms.uGrain.value, 0);
+  assert.equal(threeHandle.uniforms.uUseLensFx.value, 1);
+
+  threeHandle.apply(0, 0);
+  assert.equal(threeHandle.uniforms.uTime.value, 0);
+  assert.equal(threeHandle.uniforms.uFlash.value, 0, 'three.js apply(0, 0) 必须把 uFlash 复位为初值 0');
+  assert.equal(threeHandle.uniforms.uExp.value, 1.1, 'three.js apply(0, 0) 必须把 uExp 复位为初值 1.1');
+  assert.equal(threeHandle.uniforms.uKick.value, 0, 'three.js apply(0, 0) 必须把 uKick 复位为初值 0');
+  assert.equal(threeHandle.uniforms.uUseLensFx.value, 0, 'three.js apply(0, 0) 复位后 uUseLensFx 应归零');
+  assert.equal(threeHandle.uniforms.uGrain.value, 0.024, 'three.js apply(0, 0) 必须恢复初始颗粒强度');
+
+  // setState 从 ditherMode:'none' 切回 'hash' 或 'triangular' 后颗粒必须恢复
+  threeHandle.setState({ ditherMode: 'none' });
+  assert.equal(threeHandle.uniforms.uGrain.value, 0);
+  threeHandle.setState({ ditherMode: 'hash' });
+  assert.equal(threeHandle.uniforms.uGrain.value, 0.024, "从 ditherMode:'none' 切回 'hash' 后 uGrain 必须恢复");
+  threeHandle.setState({ ditherMode: 'none' });
+  assert.equal(threeHandle.uniforms.uGrain.value, 0);
+  threeHandle.setState({ ditherMode: 'triangular' });
+  assert.equal(threeHandle.uniforms.uGrain.value, 0.024, "从 ditherMode:'none' 切回 'triangular' 后 uGrain 必须恢复");
+  assert.equal(threeHandle.object.material.defines.GRADE_DITHER_TRIANGULAR, '');
+  threeHandle.dispose();
 });

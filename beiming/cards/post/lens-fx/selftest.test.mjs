@@ -1,5 +1,6 @@
 // post.lens-fx 自测：全零强度精确恒等（maxAbs = 0）、冲击波环形折射扭曲、径向缩放拖影能量守恒与边缘色散。
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -131,5 +132,41 @@ test('post.lens-fx：create 返回全屏网格通道、支持 setState/apply 与
   assert.equal(handle.uniforms.uKick.value, 0.85);
   assert.equal(handle.uniforms.uFringe.value, 0.6);
   assert.equal(handle.uniforms.uRing.value.w, 0.02);
+  handle.dispose();
+});
+
+test('post.lens-fx：apply 基于不可变初值全量重置且不产生跨帧污染，正常输入逐位不变', () => {
+  const w = 16, h = 16;
+  const hdr = new Float32Array(w * h * 4);
+  for (let i = 0; i < hdr.length; i += 4) {
+    const p = i / 4;
+    hdr[i] = 0.2 + (p % w) / w;
+    hdr[i + 1] = 0.15 + Math.floor(p / w) / h;
+    hdr[i + 2] = 0.3;
+    hdr[i + 3] = 1;
+  }
+  const out = evaluateLensFx(hdr, w, h, { kick: 0.8, fringe: 0.5, ringStrength: 0.02, ringRadius: 0.25 });
+  const sha = createHash('sha256').update(new Uint8Array(out.buffer, out.byteOffset, out.byteLength)).digest('base64');
+  assert.equal(sha, 'y0r5FBNckRzzTgkA14scGQXuyevkvs20bINTgW/7dwA=');
+
+  const handle = create({ THREE, size: [1280, 720] }, { caBase: 0.004 });
+  handle.apply(10, 0, { kick: 0.9, fringe: 0.6, shake: 0.3, ring: { x: 0.3, y: 0.4, radius: 0.25, strength: 0.03 } });
+  assert.equal(handle.isActive(), true);
+  assert.equal(handle.uniforms.uKick.value, 0.9);
+  assert.equal(handle.uniforms.uRing.value.w, 0.03);
+
+  // 无覆盖状态回到第 0 帧：全部均匀量恢复不可变初值
+  handle.apply(0, 0);
+  assert.equal(handle.uniforms.uKick.value, 0, 'apply(0, 0) 后 uKick 必须恢复初值 0');
+  assert.equal(handle.uniforms.uFringe.value, 0, 'apply(0, 0) 后 uFringe 必须恢复初值 0');
+  assert.equal(handle.uniforms.uShake.value, 0, 'apply(0, 0) 后 uShake 必须恢复初值 0');
+  assert.equal(handle.uniforms.uRing.value.w, 0, 'apply(0, 0) 后 uRing.w 必须恢复初值 0');
+  assert.equal(handle.uniforms.uCaBase.value, 0.004, 'apply(0, 0) 后 uCaBase 必须保留创建初值 0.004');
+
+  // 部分覆盖状态不得残留前帧字段
+  handle.apply(10, 0, { kick: 0.9 });
+  handle.apply(11, 0, { fringe: 0.5 });
+  assert.equal(handle.uniforms.uKick.value, 0, '部分状态覆盖不得残留前帧 kick');
+  assert.equal(handle.uniforms.uFringe.value, 0.5);
   handle.dispose();
 });

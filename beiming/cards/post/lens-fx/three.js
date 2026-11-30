@@ -241,7 +241,7 @@ export function create(ctx, params = {}) {
   const { THREE, size = [1920, 1080] } = ctx;
   if (!THREE) throw Object.assign(new TypeError('post.lens-fx 需要 ctx.THREE'), { code: 'usage.bad-argument' });
 
-  const init = normalizeLensState(params);
+  const init = Object.freeze(normalizeLensState(params));
   const rad0 = (init.ringAngleDeg * Math.PI) / 180;
   const uniforms = {
     tC: { value: null },
@@ -273,8 +273,7 @@ export function create(ctx, params = {}) {
 
   let current = { ...init };
 
-  function setState(st = {}) {
-    current = normalizeLensState({ ...current, ...st });
+  function syncUniforms() {
     const rad = (current.ringAngleDeg * Math.PI) / 180;
     uniforms.uSmearCenter.value.set(current.smearCenterX, current.smearCenterY);
     uniforms.uRing.value.set(current.ringCenterX, current.ringCenterY, current.ringRadius, current.ringStrength);
@@ -283,6 +282,11 @@ export function create(ctx, params = {}) {
     uniforms.uFringe.value = current.fringe;
     uniforms.uShake.value = current.shake;
     uniforms.uCaBase.value = current.caBase;
+  }
+
+  function setState(st = {}) {
+    current = normalizeLensState({ ...current, ...st });
+    syncUniforms();
   }
 
   return {
@@ -296,7 +300,8 @@ export function create(ctx, params = {}) {
       return isLensFxActive(current);
     },
     apply(_f, _sub = 0, state = null) {
-      if (state) setState(state);
+      current = state ? normalizeLensState({ ...init, ...state }) : { ...init };
+      syncUniforms();
     },
     meta() {
       return {

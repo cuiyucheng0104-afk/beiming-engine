@@ -195,7 +195,13 @@ export function evaluateHeightFog(col, worldPos, cameraPos, params = {}) {
 export function create(ctx, params = {}) {
   const { THREE } = ctx;
   if (!THREE) throw Object.assign(new TypeError('atmo.height-fog 需要 ctx.THREE'), { code: 'usage.bad-argument' });
-  const p = { ...DEFAULT_FOG_PARAMS, ...params };
+  const init = Object.freeze({
+    ...DEFAULT_FOG_PARAMS,
+    ...params,
+    sunDir: Object.freeze([...(params.sunDir ?? DEFAULT_FOG_PARAMS.sunDir)]),
+    sunColor: Object.freeze([...(params.sunColor ?? DEFAULT_FOG_PARAMS.sunColor)]),
+  });
+  let p = { ...init, sunDir: [...init.sunDir], sunColor: [...init.sunColor] };
 
   const sVec = new THREE.Vector3(p.sunDir[0], p.sunDir[1], p.sunDir[2]).normalize();
   const uniforms = {
@@ -207,6 +213,14 @@ export function create(ctx, params = {}) {
 
   const anchor = new THREE.Group();
   anchor.name = 'atmo.height-fog';
+
+  function syncUniforms() {
+    sVec.set(p.sunDir[0], p.sunDir[1], p.sunDir[2]).normalize();
+    uniforms.uFogParams.value.set(1 / Math.max(p.heightScale, 1e-4), p.mistDensity, p.airDensity, p.floorY);
+    uniforms.uFogEnv.value.set(p.sunLit, p.dusk, p.gloom, p.flash);
+    uniforms.uFogSunDir.value.set(sVec.x, sVec.y, sVec.z, p.hgG);
+    uniforms.uFogSunCol.value.set(p.sunColor[0], p.sunColor[1], p.sunColor[2], p.phaseMode === 'hg' ? 1 : 0);
+  }
 
   function setState(st = {}) {
     if (st.heightScale !== undefined) { p.heightScale = st.heightScale; uniforms.uFogParams.value.x = 1 / Math.max(st.heightScale, 1e-4); }
@@ -259,6 +273,8 @@ export function create(ctx, params = {}) {
       return evaluateHeightFog(col, worldPos, cameraPos, { ...p, ...overrides });
     },
     apply(_f, _sub = 0, state = null) {
+      p = { ...init, sunDir: [...init.sunDir], sunColor: [...init.sunColor] };
+      syncUniforms();
       if (state) setState(state);
     },
     dispose() {},
