@@ -3,7 +3,7 @@
 //   每个取值点核心照参考包的设置出 16 个种子（带 --passes，读颜色与每个分灯组），两道门照第 3 级（level3.mjs）逐通道判：
 //     floor  核心一个种子对参考包 seed00 的整帧 HDR-FLIP 平均值 ≤ k × 地板。color 的地板读参考包的 floor.seedVsSeedFlipMean；
 //            分灯组的地板参考包里没有，拿参考包 seed00 对 seed01 的同一个通道现算（量法与标准答案机量地板时相同），报告里写明是现算的；
-//            参考包各种子这一层全黑时没有地板可比，核心也全黑记 black、算过，核心有亮度不过
+//            分灯组在参考包各种子都全黑时没有地板可比，核心也全黑记 black、算过，核心有亮度不过；color 主层地板缺项或全黑一律不过
 //     welch  核心 16 个种子对参考包 16 个种子
 //   判 l4/a（高光，27 帧）、l4/b（点光、平行光）、l4/d（倒角与遮蔽这两种图案节点）、l4/e（镜面地面）；别的只记不判：l4/c 链接
 //   （Cycles 有反弹光，比照记录见下）、l4/f 真包。
@@ -161,18 +161,21 @@ export function groupSumError(layers) {
   return worst;
 }
 
-/** 一个通道的两道门。refFloor 为 null 时现算（参考包 seed00 对 seed01） */
-export function gates(w, h, cores, seeds, ref, refFloor) {
-  const computed = refFloor === null;
-  const fl = computed ? hdrFlip(frame(w, h, seeds[0]), frame(w, h, seeds[1])).value : refFloor;
+/** 一个通道的两道门。color 的地板读参考包清单的 floor.seedVsSeedFlipMean，缺项或不是正数不判（记 unset，不过）；
+ *  分灯组的地板现算（参考包 seed00 对 seed01） */
+export function gates(w, h, cores, seeds, ref, name) {
+  const computed = name !== 'color';
+  const fl = computed ? hdrFlip(frame(w, h, seeds[0]), frame(w, h, seeds[1])).value : ref.floor?.seedVsSeedFlipMean;
   const value = hdrFlip(frame(w, h, seeds[0]), frame(w, h, cores[0])).value;
-  // 地板是 0：参考包各种子这一层全黑时核心也要全黑（记 black，算过）；不黑而两个种子出了同一张图是坏包，照旧不判
+  // 分灯组本来就可能整层全黑（这一组的灯照不到画面）：参考包各种子这一层全黑时核心也要全黑（记 black，算过）。
+  // color 主层不走这条：地板缺项或整幅全黑都不判；分灯组不黑而两个种子出了同一张图是坏包，也不判
   const allBlack = (xs) => xs.every((x) => x.every((v) => v === 0));
   const f = fl > 0 ? floorGate({ pack: { ...ref, floor: { ...ref.floor, seedVsSeedFlipMean: Math.min(fl, 1) } }, value })
+    : !computed ? { status: 'unset', value, reason: typeof fl === 'number' ? '参考包清单的地板是 0' : '参考包清单缺 floor.seedVsSeedFlipMean' }
     : allBlack(seeds) ? { status: allBlack(cores) ? 'black' : 'fail', value, reason: '参考包这一层全黑，核心也要全黑' } : { status: 'unset', value, reason: '地板是 0：参考包两个种子出了同一张图' };
   const wg = welchGate(cores.map((c) => frame(w, h, c)), seeds.map((c) => frame(w, h, c)));
   return {
-    floor: { status: f.status, value, threshold: f.threshold ?? null, floor: fl, floorSource: computed ? '现算：参考包 seed00 对 seed01' : '参考包清单 floor.seedVsSeedFlipMean' },
+    floor: { status: f.status, value, threshold: f.threshold ?? null, floor: fl ?? null, floorSource: computed ? '现算：参考包 seed00 对 seed01' : '参考包清单 floor.seedVsSeedFlipMean' },
     welch: { pass: wg.pass, significantRatio: wg.significantRatio, alpha: wg.alpha, flat: wg.pHistogram.flat, testedUnits: wg.testedUnits, equivalentUnits: wg.equivalentUnits },
     ok: (f.status === 'pass' || f.status === 'black') && wg.pass,
   };
@@ -263,7 +266,7 @@ export function judgePoint(root, bin, g, { override } = {}) {
   const channels = cyc.names.map((name) => {
     if (!runs[0].layers[name]) throw new Error(`${g.pack}：核心没有出 ${name} 这一层`);
     const cores = runs.map((r) => r.layers[name]), seeds = cyc.seeds.map((s) => s.layers[name]);
-    return { name, ...gates(w, h, cores, seeds, ref, name === 'color' ? ref.floor.seedVsSeedFlipMean : null), energy: name === 'color' ? null : energyRatio(cores, cyc.converged.layers[name]) };
+    return { name, ...gates(w, h, cores, seeds, ref, name), energy: name === 'color' ? null : energyRatio(cores, cyc.converged.layers[name]) };
   });
   // 自检逐样本做：每像素 1 个样本时一个样本里各次贡献加进颜色与灯组的次序相同；1024 个样本的均值里两边累加的结合次序不同，
   // 单精度的舍入就有 1e-5 量级的相对差

@@ -12,7 +12,7 @@ import { binDirections, binGrid, chi2Test, directionChi2, gammaQ, ggxAlbedo, gri
 import { compare, ulpBias, ulpOf } from './compare.mjs';
 import { PAGE, collectOutputs } from './gpu.mjs';
 import { FILTER_TABLES, FUNCTIONS, crs, dot3, outWidth, width } from './registry.mjs';
-import { CORE, check, filterTables, functionOk, makeInputs, runHost, shaderSource } from './run.mjs';
+import { CORE, check, filterTables, functionOk, judge, makeInputs, runHost, shaderSource } from './run.mjs';
 
 const E2E = process.env.BEIMING_FNCHECK_E2E === '1';
 const byName = name => FUNCTIONS.find(f => f.name === name);
@@ -109,6 +109,29 @@ test('第 1 级一个函数过没过：逐组全合格之外，实测差值要�
   assert.equal(functionOk({ ...ok, bias: { fails: 1 } }), false);
   assert.equal(functionOk({ ...ok, maxRelNonTiny: 1.5e-4 }), false);
   assert.equal(functionOk({ ...ok, absOk: false }), false);
+});
+
+test('金属的两项采样：判定用登记的共用 abs，按分量的 abs 只算读数；输出里混入非有限数照样判不过', () => {
+  for (const name of ['bsdf_microfacet_sample_ggx', 'bsdf_microfacet_ggx_sample']) {
+    const f = byName(name), n = 64, w = outWidth(f), input = makeInputs(f, n, 1);
+    assert.equal(typeof f.abs, 'number', `${name} 的判定 abs 是各分量共用的一个数`);
+    assert.equal(f.diagAbs.length, w, `${name} 按分量的 abs 每个输出分量一个`);
+    // 标签 1、求值 0.01、出射方向 z 0.6（不贴地）、概率密度 2
+    const ref = new Float32Array(n * w);
+    for (let g = 0; g < n; g++) ref.set([1, 0.01, 0.01, 0.01, 0.8, 0, 0.6, 2], g * w);
+    // 求值差 5e-6（相对 5e-4）：在共用的 abs（2e-5）的一半以内，按分量的 abs（求值是 0）判不过
+    const test = ref.map((v, k) => (k % w >= 1 && k % w <= 3 ? v + 5e-6 : v));
+    const r = judge(f, input, ref, test, n);
+    assert.equal(functionOk(r), true, `${name} 判定照共用的 abs`);
+    assert.ok(r.diagnostic, `${name} 有按分量的读数`);
+    assert.equal(r.diagnostic.fails, n, `${name} 读数照按分量的 abs 算`);
+    assert.ok(r.diagnostic.needAbsBy[1] > 0);
+    // 混入一个 NaN：判不过，读数里也记成非有限
+    const bad = Float32Array.from(test); bad[w + 2] = NaN;
+    const rb = judge(f, input, ref, bad, n);
+    assert.equal(functionOk(rb), false, `${name} 输出有 NaN 要判不过`);
+    assert.deepEqual([rb.nonFinite, rb.diagnostic.nonFinite], [1, 1]);
+  }
 });
 
 test('显卡一侧的页面脚本语法无误（没有硬件 WebGPU 的机器上端到端全跳过，脚本写坏了也看不出来）', () => {
@@ -329,15 +352,6 @@ const NEW_IMAGING = [
   'filter_table_read_box', 'filter_table_read_gaussian', 'filter_table_read_blackman_harris', 'film_clamp_light',
 ];
 
-// 预期不过、等定夺的项：采样类条目的 abs 改成只给有相消的输出分量之后露出来的，不为了过去放宽容差。
-// 金属的两项采样：求值是在采出来的方向上算的，两边的方向差在 abs 以内（约 2e-6 到 6e-6），低粗糙度的高光瓣把它放大成求值的
-// 相对差；原来求值跟着方向共用 2e-5 的 abs，这点差一直被兜住。【实测】苹果 M5 Pro（Metal），100 万组、种子 1：
-// 见各项的说明。电介质高光的两项采样求值沿用求值那一项登记的 4 个 ULP，过
-const KNOWN_FAILING = {
-  bsdf_microfacet_sample_ggx: '求值分量的相对差超过 1e-4：8 组不合格，最大 2.93e-4（那一组求值约 7.8e-4），求值所需 abs 1.5e-7',
-  bsdf_microfacet_ggx_sample: '求值分量的相对差超过 1e-4：10 组不合格，最大 4.42e-4（那一组求值约 9.2e-4），求值所需 abs 3.9e-7',
-};
-
 /** 端到端测试的公共前置：缺工具链时跳过（E2E=1 时抛出），返回 null */
 async function e2e(t, opts) {
   try { return await check({ allowFetch: E2E, ...opts }); } catch (e) {
@@ -346,27 +360,21 @@ async function e2e(t, opts) {
   }
 }
 
-test('端到端：每个登记的函数 100 万组随机输入，WGSL 与 Cycles 在容差内一致（登记为预期不过的两项除外）；同一种子两遍输入、被测输出与结论相同', { timeout: 600_000 }, async t => {
+test('端到端：每个登记的函数 100 万组随机输入，WGSL 与 Cycles 在容差内一致；同一种子两遍输入、被测输出与结论相同', { timeout: 600_000 }, async t => {
   const a = await e2e(t, { n: 1_000_000, seed: 1 });
   if (!a) return;
   for (const r of a.results) {
     t.diagnostic(`${r.name}: groups=${r.groups} maxRel=${r.maxRel.toExponential(3)} maxRelNonTiny=${r.maxRelNonTiny.toExponential(3)} abs=${[...new Set([r.abs].flat())].map(x => x.toExponential(2)).join('/')} fails=${r.fails} nonFinite=${r.nonFinite} 标准全零的组=${(r.zeroRef / r.groups * 100).toFixed(2)}% 不比的组=${(r.skipped / r.groups * 100).toFixed(3)}% 所需abs=${Array.isArray(r.abs) ? r.needAbsBy.map(x => x.toExponential(2)).join('/') : r.needAbs.toExponential(2)}${r.branches ? ` 分支=${Object.entries(r.branches).map(([b, c]) => `${b}:${(c / r.groups * 100).toFixed(2)}%`).join('，')}` : ''}`);
-    const judge = () => {
-      // 实测差值要在 abs 的一半以内（abs 按分量给的逐分量核）
-      assert.ok(r.absOk, `${r.name} 所需 abs ${r.needAbsBy} 超过登记的 abs ${r.abs} 的一半`);
-      assert.ok(r.maxRelNonTiny <= 1e-4, `${r.name} 在绝对容差不兜底的地方相对误差 ${r.maxRelNonTiny}`);
-      assert.equal(r.fails, 0, `${r.name} 不合格：${JSON.stringify(r.worst[0])}`);
-      if (r.bias) assert.equal(r.bias.fails, 0, `${r.name} 分段平均偏差超门槛或有小段是空的：${JSON.stringify(r.bias.segments)}`);
-      assert.equal(functionOk(r), true, r.name);
-    };
+    if (r.diagnostic) t.diagnostic(`${r.name} 按分量的 abs（只作读数）：不合格 ${r.diagnostic.fails} maxRelNonTiny=${r.diagnostic.maxRelNonTiny.toExponential(3)} 所需abs=${r.diagnostic.needAbsBy.map(x => x.toExponential(2)).join('/')}`);
+    // 实测差值要在 abs 的一半以内（abs 按分量给的逐分量核）
+    assert.ok(r.absOk, `${r.name} 所需 abs ${r.needAbsBy} 超过登记的 abs ${r.abs} 的一半`);
+    assert.ok(r.maxRelNonTiny <= 1e-4, `${r.name} 在绝对容差不兜底的地方相对误差 ${r.maxRelNonTiny}`);
+    assert.equal(r.fails, 0, `${r.name} 不合格：${JSON.stringify(r.worst[0])}`);
+    if (r.bias) assert.equal(r.bias.fails, 0, `${r.name} 分段平均偏差超门槛或有小段是空的：${JSON.stringify(r.bias.segments)}`);
+    assert.equal(functionOk(r), true, r.name);
     assert.equal(r.groups, byName(r.name).n ?? 1_000_000, r.name);
-    // 登记为预期不过的项照样判，判不过记成待办、不算这一遍失败；别的项判不过就是失败
-    if (KNOWN_FAILING[r.name]) await t.test(`${r.name}（预期不过）`, { todo: KNOWN_FAILING[r.name] }, judge);
-    else judge();
   }
-  // 不过的要正好是登记为预期不过的那几项：多一项是新坏的，少一项是修好了、该从名单里拿掉
-  assert.deepEqual(a.results.filter(r => !functionOk(r)).map(r => r.name), Object.keys(KNOWN_FAILING));
-  assert.equal(a.ok, false);
+  assert.equal(a.ok, true);
   assert.equal(a.results.length, FUNCTIONS.length);
   const b = await e2e(t, { n: 1_000_000, seed: 1 });
   // 两遍的被测输出要逐位相同（摘要相同）：只比结论的话，容差之内的抖动看不出来

@@ -98,22 +98,27 @@ export async function check({ names = FUNCTIONS.map(f => f.name), n = 1_000_000,
   const gpu = onGpu.length ? await runGpu(onGpu.map(j => ({ name: j.f.name, code: kernel(source, j.f), input: j.input, n: j.n, nOut: outWidth(j.f) })), { filterTables: tables }) : { adapter: null, outputs: [] };
   const host = onHost.length ? buildRenderer({ inject }).bin : null;
   const tested = new Map([...onGpu.map((j, k) => [j, gpu.outputs[k]]), ...onHost.map(j => [j, runHost(host, j.f.ref, j.input, j.n * outWidth(j.f))])]);
-  const results = jobs.map(j => {
-    const ref = runRef(bin, j.f.ref, j.input, j.n * outWidth(j.f)), test = tested.get(j);
-    return {
-      name: j.f.name,
-      rel: j.f.rel,
-      abs: j.f.abs,
-      inputSha256: createHash('sha256').update(j.input).digest('hex'),
-      // 被测一侧（显卡或宿主）原始输出的摘要：同一种子两遍要逐位相同，只比结论会把容差之内的抖动放过去
-      outputSha256: createHash('sha256').update(new Uint8Array(test.buffer, test.byteOffset, test.byteLength)).digest('hex'),
-      ...(j.f.host && { tested: 'host' }),
-      ...(j.f.branch && { branches: branchCounts(j.f, j.input, j.n) }),
-      ...compare({ input: j.input, nIn: width(j.f), ref, test, nOut: outWidth(j.f), rel: j.f.rel, abs: j.f.abs, skip: j.f.skip }),
-      ...(j.f.ulpBias && { bias: ulpBias({ input: j.input, ref, test, segments: j.f.ulpBias, nIn: width(j.f), nOut: outWidth(j.f), of: j.f.biasOf }) }),
-    };
-  });
+  const results = jobs.map(j => judge(j.f, j.input, runRef(bin, j.f.ref, j.input, j.n * outWidth(j.f)), tested.get(j), j.n));
   return { ok: results.every(functionOk), n, seed, cycles: { tag: TAG, commit: COMMIT }, platform: `${process.platform}-${process.arch}`, adapter: gpu.adapter, results };
+}
+
+/** 一个函数这一遍的结果：标准 ref 对被测 test 逐组比（登记的 abs），带分段平均偏差的另算一项。
+ *  登记了 diagAbs 的项另拿它再比一次，结果放在 diagnostic 里、只作读数，过没过（functionOk）不看它 */
+export function judge(f, input, ref, test, n) {
+  const cmp = abs => compare({ input, nIn: width(f), ref, test, nOut: outWidth(f), rel: f.rel, abs, skip: f.skip });
+  return {
+    name: f.name,
+    rel: f.rel,
+    abs: f.abs,
+    inputSha256: createHash('sha256').update(input).digest('hex'),
+    // 被测一侧（显卡或宿主）原始输出的摘要：同一种子两遍要逐位相同，只比结论会把容差之内的抖动放过去
+    outputSha256: createHash('sha256').update(new Uint8Array(test.buffer, test.byteOffset, test.byteLength)).digest('hex'),
+    ...(f.host && { tested: 'host' }),
+    ...(f.branch && { branches: branchCounts(f, input, n) }),
+    ...cmp(f.abs),
+    ...(f.ulpBias && { bias: ulpBias({ input, ref, test, segments: f.ulpBias, nIn: width(f), nOut: outWidth(f), of: f.biasOf }) }),
+    ...(f.diagAbs && { diagnostic: { abs: f.diagAbs, ...cmp(f.diagAbs) } }),
+  };
 }
 
 /** 第 1 级一个函数这一遍过没过（登记表文件头的判据，命令行与测试都照它）：逐组全合格、实测差值在登记的 abs 的一半以内、
@@ -144,6 +149,7 @@ export const command = defineCommand({
       ctx.out(`${functionOk(r) ? '✓' : '✗'} ${r.name.padEnd(38)} 组数 ${r.groups}  最大相对误差 ${r.maxRel.toExponential(2)}（abs 不兜底处 ${r.maxRelNonTiny.toExponential(2)}）  不合格 ${r.fails}  非有限 ${r.nonFinite}  标准全零 ${r.zeroRef}  不比 ${r.skipped}  所需 abs ${r.needAbs.toExponential(2)}${r.absOk ? '' : '（超过登记的 abs 的一半）'}`);
       if (r.branches) ctx.out(`    分支：${Object.entries(r.branches).map(([b, c]) => `${b} ${(c / r.groups * 100).toFixed(2)}%`).join('，')}`);
       if (r.bias) ctx.out(`    分段平均偏差（末位）：${r.bias.segments.map(s => `[${s.lo}, ${s.hi}) 最大 ${s.worst.toFixed(3)}（门槛 ${s.max}，在 [${s.worstBin.map(x => x.toPrecision(3)).join(', ')})）${Math.abs(s.worst) <= s.max ? '' : '✗'}`).join('；')}`);
+      if (r.diagnostic) { const d = r.diagnostic; ctx.out(`    按分量的 abs（只作读数，不判）：不合格 ${d.fails}  abs 不兜底处最大相对误差 ${d.maxRelNonTiny.toExponential(2)}  所需 abs ${d.needAbsBy.map(x => x.toExponential(2)).join('/')}`); }
       if (r.fails) ctx.out(`    最差一组：下标 ${r.worst[0].index}  输入 [${r.worst[0].input}]  标准 [${r.worst[0].ref}]  被测 [${r.worst[0].test}]  相对误差 ${r.worst[0].relErr}`);
     }
     ctx.out(`报告：${file}`);

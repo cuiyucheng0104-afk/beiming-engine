@@ -55,18 +55,30 @@ test('内核侧的链接场景：写出的包过读入器能读的写法，灯�
   for (const n of NEGATIVES) for (const i of n.inject) assert.ok(fs.readFileSync(path.join(OUT, '..', '..', 'beiming', 'sources', 'core', i.file), 'utf8').split(i.from).length === 2, `${n.name}：${i.file} 里要恰好有一处「${i.from}」`);
 });
 
-test('两道门：参考包这一层全黑、核心也全黑算过（记 black）；参考全黑而核心有亮度不过；两个种子出了同一张不黑的图照旧不判', () => {
+test('两道门：分灯组参考包这一层全黑、核心也全黑算过（记 black）；参考全黑而核心有亮度不过；两个种子出了同一张不黑的图照旧不判；color 主层全黑或地板缺项不过', () => {
   const [w, h] = [16, 16], n = THRESHOLDS.welch.seeds;
   const flat = (v) => Array.from({ length: n }, () => new Float32Array(3 * w * h).fill(v));
   const ref = { floor: { rerunBitExact: true, seedVsSeedPsnr: 0, seedVsSeedFlipMean: 0.01 } };
-  const black = gates(w, h, flat(0), flat(0), ref, null);
+  const black = gates(w, h, flat(0), flat(0), ref, 'key');
   assert.equal(black.floor.status, 'black');
   assert.equal(black.ok, true);
-  const lit = gates(w, h, flat(0.5), flat(0), ref, null);
+  const lit = gates(w, h, flat(0.5), flat(0), ref, 'key');
   assert.equal(lit.ok, false);
-  const same = gates(w, h, flat(0.5), flat(0.5), ref, null);
+  const same = gates(w, h, flat(0.5), flat(0.5), ref, 'key');
   assert.equal(same.floor.status, 'unset');
   assert.equal(same.ok, false);
+  // color 主层：整幅全黑不走全黑的例外，地板照参考包清单判
+  const colorBlack = gates(w, h, flat(0), flat(0), { floor: { ...ref.floor, seedVsSeedFlipMean: 0 } }, 'color');
+  assert.equal(colorBlack.floor.status, 'unset');
+  assert.equal(colorBlack.ok, false);
+  // 参考包清单缺地板（缺项或写成 null）：不判，不过，也不改拿种子现算
+  for (const floor of [{ rerunBitExact: true }, { rerunBitExact: true, seedVsSeedFlipMean: null }, undefined]) {
+    for (const v of [0, 0.5]) {
+      const g = gates(w, h, flat(v), flat(v), { floor }, 'color');
+      assert.equal(g.floor.status, 'unset', JSON.stringify(floor));
+      assert.equal(g.ok, false, JSON.stringify(floor));
+    }
+  }
 });
 
 /** 假的 core-render denoise：出来的图是 颜色 + 10 × 反照率 + 100 × 法线 + 1000 × 它看到的行号，行序一变结果就变 */
