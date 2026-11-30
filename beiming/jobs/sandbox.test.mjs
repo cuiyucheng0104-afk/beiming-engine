@@ -10,6 +10,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { SHARE_ENV, Worker } from 'node:worker_threads';
 import {
+  assertWin32Cleanup,
   buildContainerSpec,
   detectSandboxBackend,
   enforceAuthorMode,
@@ -17,6 +18,7 @@ import {
   reapWin32,
   resolveWorkspace,
   runInWorkspaceSandbox,
+  sameWin32Identity,
   validateContainerSpec,
   WarmProcessPool,
 } from './sandbox.mjs';
@@ -1451,13 +1453,20 @@ test('A13-35 独立 CLI 顶层 await 超时结算：无额外事件循环句柄�
   }
 });
 
-test('A13-36 Windows 收尾逻辑：正常退出不对旧 PID 调 taskkill、直接走孤儿回收并等待目标退出；超时失败时回退孤儿回收', async () => {
-  // 1) 正常退出（killRoot: false）：不调用 taskkill（防止 PID 复用误杀并跳过孤儿回收），直接调用孤儿回收并确认退净
+test('A13-36 Windows 收尾逻辑：正常退出不对旧 PID 调 taskkill、核对进程身份防 PID 复用误杀、并区分三种清理结果', async () => {
+  const original = {
+    pid: 9002,
+    ppid: 9001,
+    creationTime: '2026-12-01T00:00:01.1234567Z',
+    commandHash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  };
+
+  // 1) 正常退出（killRoot: false）：不调用 taskkill，身份匹配时才按完整身份终止并确认退净
   let taskkillCalls = 0;
   let orphanCalls = 0;
-  const alivePolls = new Map([[9002, 2]]);
-  const signals = [];
-  await reapWin32({
+  let inspectCalls = 0;
+  const killedTargets = [];
+  const res1 = await reapWin32({
     childPid: 9001,
     spawnedAtMs: Date.now(),
     killRoot: false,
@@ -1467,49 +1476,127 @@ test('A13-36 Windows 收尾逻辑：正常退出不对旧 PID 调 taskkill、直
     },
     runOrphanReaper: async () => {
       orphanCalls += 1;
-      return [9002];
+      return { status: 'still-alive', targets: [original], alive: [original], reason: 'still alive' };
     },
-    checkAlive: (pid) => {
-      const left = alivePolls.get(pid) ?? 0;
-      if (left > 0) {
-        alivePolls.set(pid, left - 1);
-        return true;
-      }
-      return false;
+    inspectProcess: async (pid) => {
+      assert.equal(pid, 9002);
+      inspectCalls += 1;
+      return inspectCalls <= 2 ? { ...original } : null;
     },
-    sendSignal: (pid, sig) => {
-      signals.push([pid, sig]);
+    terminateVerified: async (identity) => {
+      killedTargets.push(identity);
       return true;
     },
+    logger: () => {},
     sleep: async () => {},
   });
   assert.equal(taskkillCalls, 0, '主进程已正常退出时不应再按旧 PID 调 taskkill');
   assert.equal(orphanCalls, 1, '正常退出应走孤儿回收路径');
-  assert.deepEqual(signals, [[9002, 'SIGKILL'], [9002, 'SIGKILL']]);
-  assert.equal(alivePolls.get(9002), 0, '返回前应确认被回收进程已全部退出');
+  assert.equal(killedTargets.length, 2);
+  assert.deepEqual(killedTargets[0], original, '终止必须带上完整身份信息而非裸 PID');
+  assert.deepEqual(res1, { status: 'cleaned', alive: [], reason: null });
+  assert.doesNotThrow(() => assertWin32Cleanup(res1));
 
-  // 2) 超时强杀（killRoot: true）但 taskkill 失败（根进程刚退出）：回退到孤儿回收并等待退出
+  // 2) PID 复用防护：首次扫描后 PID 9002 被同用户其他作业复用（创建时间 / 父进程 / 命令行摘要任一不符）→ 绝不终止并记录日志
+  const reusedCases = [
+    { label: 'creationTime-changed', current: { ...original, creationTime: '2026-12-01T00:00:09.0000000Z' } },
+    { label: 'ppid-changed', current: { ...original, ppid: 7777 } },
+    { label: 'commandHash-changed', current: { ...original, commandHash: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' } },
+    { label: 'missing-creationTime', current: { ...original, creationTime: null } },
+  ];
+  for (const item of reusedCases) {
+    assert.equal(sameWin32Identity(original, item.current), false, `${item.label} 应判为身份不匹配`);
+    let killed = 0;
+    const logs = [];
+    const resReuse = await reapWin32({
+      childPid: 9001,
+      spawnedAtMs: Date.now(),
+      killRoot: false,
+      runOrphanReaper: async () => ({ status: 'still-alive', targets: [original], alive: [original], reason: 'still alive' }),
+      inspectProcess: async () => item.current,
+      terminateVerified: async () => {
+        killed += 1;
+        return true;
+      },
+      logger: (msg) => logs.push(msg),
+      sleep: async () => {},
+    });
+    assert.equal(killed, 0, `${item.label}: PID 被复用后绝不能发送终止`);
+    assert.equal(logs.length, 1, `${item.label}: 跳过误杀时应记录日志`);
+    assert.match(logs[0], /9002/, `${item.label}: 日志应包含 PID`);
+    assert.equal(resReuse.status, 'cleaned', `${item.label}: 原进程已消失且新进程未误杀，应视为已清理`);
+  }
+
+  // 3) 扫描失败（如 PowerShell 扫描超时或复查查询抛错）→ 必须返回 scan-failed 且传给调用方，不当成功
+  const resScanTimeout = await reapWin32({
+    childPid: 9010,
+    spawnedAtMs: Date.now(),
+    killRoot: false,
+    runOrphanReaper: async () => ({ status: 'scan-failed', targets: [], alive: [], reason: 'Windows 残留进程扫描超过 15000 ms 超时。' }),
+    logger: () => {},
+  });
+  assert.equal(resScanTimeout.status, 'scan-failed');
+  assert.throws(() => assertWin32Cleanup(resScanTimeout), (error) => error.code === 'sandbox.cleanup-scan-failed' && error.cleanupStatus === 'scan-failed');
+
+  const resInspectErr = await reapWin32({
+    childPid: 9010,
+    spawnedAtMs: Date.now(),
+    killRoot: false,
+    runOrphanReaper: async () => ({ status: 'still-alive', targets: [original], alive: [original], reason: 'still alive' }),
+    inspectProcess: async () => { throw new Error('WMI unavailable'); },
+    terminateVerified: async () => { assert.fail('复查失败时不得盲杀'); },
+    logger: () => {},
+  });
+  assert.equal(resInspectErr.status, 'scan-failed');
+  assert.throws(() => assertWin32Cleanup(resInspectErr), { code: 'sandbox.cleanup-scan-failed' });
+
+  // 4) 复查满 800 ms（测试注入短窗口）后仍有身份匹配的存活进程 → 返回 still-alive 并向调用方抛错
+  let stillKills = 0;
+  const resStillAlive = await reapWin32({
+    childPid: 9010,
+    spawnedAtMs: Date.now(),
+    killRoot: false,
+    reapWaitMs: 30,
+    runOrphanReaper: async () => ({ status: 'still-alive', targets: [original], alive: [original], reason: 'still alive' }),
+    inspectProcess: async () => ({ ...original }),
+    terminateVerified: async () => {
+      stillKills += 1;
+      return true;
+    },
+    logger: () => {},
+    sleep: async () => { await pause(15); },
+  });
+  assert.ok(stillKills >= 1);
+  assert.equal(resStillAlive.status, 'still-alive');
+  assert.deepEqual(resStillAlive.alive, [original]);
+  assert.throws(
+    () => assertWin32Cleanup(resStillAlive),
+    (error) => error.code === 'sandbox.cleanup-still-alive' && error.cleanupStatus === 'still-alive' && error.alivePids[0] === 9002,
+  );
+
+  // 5) 超时强杀（killRoot: true）但 taskkill 失败（根进程刚退出）：回退到孤儿回收并完成清理
   let timeoutTaskkill = 0;
   let timeoutWait = 0;
   let timeoutOrphan = 0;
-  await reapWin32({
+  const resTimeout = await reapWin32({
     childPid: 9010,
     spawnedAtMs: Date.now(),
     killRoot: true,
     waitForExit: async () => { timeoutWait += 1; },
+    isRootExited: () => true,
     runTaskkill: () => {
       timeoutTaskkill += 1;
       return false;
     },
     runOrphanReaper: async () => {
       timeoutOrphan += 1;
-      return [9011];
+      return { status: 'cleaned', targets: [], alive: [], reason: null };
     },
-    checkAlive: () => false,
-    sendSignal: () => true,
+    logger: () => {},
     sleep: async () => {},
   });
   assert.deepEqual([timeoutTaskkill, timeoutWait, timeoutOrphan], [1, 1, 1]);
+  assert.equal(resTimeout.status, 'cleaned');
 });
 
 

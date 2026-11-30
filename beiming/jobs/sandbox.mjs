@@ -382,7 +382,9 @@ const reapPollMs = 20;
 const psTimeoutMs = 3000;
 const psMaxPasses = 3;
 const winReapTimeoutMs = 15000;
+const winInspectTimeoutMs = 5000;
 const winReapMaxPasses = 3;
+const winCreationToleranceMs = 50;
 
 function waitMs(ms) {
   return new Promise((resolve) => {
@@ -607,90 +609,301 @@ function runWin32Taskkill(pid) {
   return result.status === 0;
 }
 
-// Windows 上按父进程链与创建时间多轮扫描并强杀残留后代（只在单次 PowerShell 进程里循环，避免重复冷启动；
-// 用 -Property 只取三列减少 WMI 开销，WMI 偶发异常时下一轮重试，并把命中的 PID 回传给 Node 侧做存活复核）。
-function reapWin32Orphans(rootPid, spawnedAtMs) {
-  if (!Number.isInteger(rootPid) || rootPid <= 1) return Promise.resolve([]);
-  const cutoffMs = Math.max(0, spawnedAtMs - 5000);
-  const script = [
-    `$root = ${rootPid};`,
-    `$self = ${process.pid};`,
-    `$cutoff = [DateTimeOffset]::FromUnixTimeMilliseconds(${cutoffMs}).UtcDateTime;`,
-    '$known = [System.Collections.Generic.HashSet[int]]::new();',
-    '[void]$known.Add($root);',
-    `for ($pass = 0; $pass -lt ${winReapMaxPasses}; $pass++) {`,
-    '  try { $all = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate -ErrorAction Stop) } catch { Start-Sleep -Milliseconds 100; continue };',
-    '  $byPid = @{}; foreach ($p in $all) { $byPid[[int]$p.ProcessId] = $p };',
-    '  $protect = [System.Collections.Generic.HashSet[int]]::new();',
-    '  [void]$protect.Add($PID);',
-    '  $cur = $self;',
-    '  for ($i = 0; $i -lt 64 -and $cur -gt 0; $i++) {',
-    '    if (-not $protect.Add($cur)) { break }',
-    '    if ($byPid.ContainsKey($cur)) { $cur = [int]$byPid[$cur].ParentProcessId } else { break }',
-    '  }',
-    '  $targets = [System.Collections.Generic.HashSet[int]]::new();',
-    '  foreach ($p in $all) {',
-    '    $cid = [int]$p.ProcessId;',
-    '    if ($cid -ne $root -and $known.Contains($cid) -and -not $protect.Contains($cid)) {',
-    '      if ($null -eq $p.CreationDate -or $p.CreationDate.ToUniversalTime() -ge $cutoff) { [void]$targets.Add($cid) }',
-    '    }',
-    '  }',
-    '  $grew = $true;',
-    '  while ($grew) {',
-    '    $grew = $false;',
-    '    foreach ($p in $all) {',
-    '      $cid = [int]$p.ProcessId; $ppid = [int]$p.ParentProcessId;',
-    '      if (($known.Contains($ppid) -or $targets.Contains($ppid)) -and -not $targets.Contains($cid) -and $cid -ne $root -and -not $protect.Contains($cid)) {',
-    '        if ($null -eq $p.CreationDate -or $p.CreationDate.ToUniversalTime() -ge $cutoff) {',
-    '          [void]$known.Add($cid); [void]$targets.Add($cid); $grew = $true;',
-    '        }',
-    '      }',
-    '    }',
-    '  }',
-    '  if ($targets.Count -eq 0) { break }',
-    '  foreach ($t in $targets) {',
-    '    Write-Output $t;',
-    '    try { $proc = Get-Process -Id $t -ErrorAction Stop; $proc.Kill(); [void]$proc.WaitForExit(2000) } catch {}',
-    '  }',
-    '  Start-Sleep -Milliseconds 50;',
-    '}',
-  ].join(' ');
+function normalizeWin32Identity(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const pid = Number(raw.pid);
+  if (!Number.isInteger(pid) || pid <= 1) return null;
+  const ppid = raw.ppid === undefined || raw.ppid === null ? null : Number(raw.ppid);
+  return {
+    pid,
+    ppid: Number.isInteger(ppid) && ppid >= 0 ? ppid : null,
+    creationTime: typeof raw.creationTime === 'string' && raw.creationTime ? raw.creationTime : null,
+    commandHash: typeof raw.commandHash === 'string' && raw.commandHash ? raw.commandHash : null,
+  };
+}
+
+/**
+ * 核对 Windows 进程身份，防止 PID 复用误杀无关作业：
+ * - 必须具备且匹配首次扫描记下的创建时间（CreationDate）；缺任一方都宁可不杀。
+ * - 双方都具备父进程号或命令行摘要时一并核对。
+ */
+export function sameWin32Identity(recorded, current) {
+  const rec = normalizeWin32Identity(recorded);
+  const cur = normalizeWin32Identity(current);
+  if (!rec || !cur || rec.pid !== cur.pid) return false;
+  if (!rec.creationTime || !cur.creationTime || rec.creationTime !== cur.creationTime) return false;
+  if (rec.ppid !== null && cur.ppid !== null && rec.ppid !== cur.ppid) return false;
+  if (rec.commandHash !== null && cur.commandHash !== null && rec.commandHash !== cur.commandHash) return false;
+  return true;
+}
+
+function runWin32Powershell(script, timeoutMs) {
   return new Promise((resolve) => {
     const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
     });
-    const reaped = new Set();
+    const lines = [];
     let carry = '';
+    let timedOut = false;
+    let spawnError = null;
     let settled = false;
-    const handleLine = (line) => {
-      const trimmed = line.trim();
-      if (!/^\d+$/.test(trimmed)) return;
-      const pid = Number(trimmed);
-      if (Number.isInteger(pid) && pid > 1) reaped.add(pid);
-    };
-    const done = () => {
+    const finish = (code = null) => {
       if (settled) return;
       settled = true;
       clearTimeout(guard);
-      if (carry) handleLine(carry);
-      resolve([...reaped]);
+      if (carry) lines.push(carry);
+      resolve({ lines, code, timedOut, spawnError });
     };
     const guard = setTimeout(() => {
+      timedOut = true;
       try { ps.kill('SIGKILL'); } catch { /* 已退出 */ }
       if (ps.stdout && !ps.stdout.destroyed) ps.stdout.destroy();
-      done();
-    }, winReapTimeoutMs);
+      finish(null);
+    }, timeoutMs);
     ps.stdout.setEncoding('utf8');
     ps.stdout.on('data', (chunk) => {
       const text = carry + chunk;
-      const lines = text.split(/\r?\n/);
-      carry = lines.pop() ?? '';
-      for (const line of lines) handleLine(line);
+      const parts = text.split(/\r?\n/);
+      carry = parts.pop() ?? '';
+      for (const line of parts) lines.push(line);
     });
-    ps.once('error', done);
-    ps.once('close', done);
+    ps.once('error', (error) => {
+      spawnError = error;
+      finish(null);
+    });
+    ps.once('close', (code) => finish(code));
   });
+}
+
+const defaultWin32Logger = (message) => {
+  process.stderr.write(`${message}\n`);
+};
+
+// Windows 上按父进程链、创建时间与命令行摘要多轮扫描并强杀残留后代：
+// - 在单次 PowerShell 内先按 Get-Process 持住进程句柄，在句柄上核对 StartTime 与首次扫描的 CreationDate 一致后再 Kill + WaitForExit；
+// - 区分 cleaned / still-alive / scan-failed 三种明确状态，不再把超时或异常当成清理成功。
+async function reapWin32Orphans(rootPid, spawnedAtMs, { logger = defaultWin32Logger } = {}) {
+  if (!Number.isInteger(rootPid) || rootPid <= 1) {
+    return { status: 'cleaned', targets: [], alive: [], reason: null };
+  }
+  const cutoffMs = Math.max(0, spawnedAtMs - 5000);
+  const script = [
+    `$root = ${rootPid};`,
+    `$self = ${process.pid};`,
+    `$cutoff = [DateTimeOffset]::FromUnixTimeMilliseconds(${cutoffMs}).UtcDateTime;`,
+    '$sha = [System.Security.Cryptography.SHA256]::Create();',
+    'function Get-CmdHash([string]$cmd) {',
+    '  if ([string]::IsNullOrEmpty($cmd)) { return $null };',
+    '  return ([System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($cmd)))).Replace(\'-\', \'\').ToLowerInvariant();',
+    '};',
+    '$known = [System.Collections.Generic.HashSet[int]]::new();',
+    '[void]$known.Add($root);',
+    '$identities = @{};',
+    '$scanOk = $false;',
+    '$remaining = @();',
+    'try {',
+    `  for ($pass = 0; $pass -lt ${winReapMaxPasses}; $pass++) {`,
+    '    try { $all = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate,CommandLine -ErrorAction Stop); $scanOk = $true } catch { Start-Sleep -Milliseconds 100; continue };',
+    '    $byPid = @{}; foreach ($p in $all) { $byPid[[int]$p.ProcessId] = $p };',
+    '    $protect = [System.Collections.Generic.HashSet[int]]::new();',
+    '    [void]$protect.Add($PID);',
+    '    $cur = $self;',
+    '    for ($i = 0; $i -lt 64 -and $cur -gt 0; $i++) {',
+    '      if (-not $protect.Add($cur)) { break }',
+    '      if ($byPid.ContainsKey($cur)) { $cur = [int]$byPid[$cur].ParentProcessId } else { break }',
+    '    }',
+    '    $targets = [System.Collections.Generic.HashSet[int]]::new();',
+    '    foreach ($p in $all) {',
+    '      $cid = [int]$p.ProcessId;',
+    '      if ($cid -ne $root -and $known.Contains($cid) -and -not $protect.Contains($cid) -and $null -ne $p.CreationDate) {',
+    '        $rec = $identities[$cid];',
+    '        $cTime = $p.CreationDate.ToUniversalTime().ToString(\'o\');',
+    '        if ($null -ne $rec -and $cTime -eq $rec.creationTime -and [int]$p.ParentProcessId -eq $rec.ppid) { [void]$targets.Add($cid) }',
+    '      }',
+    '    }',
+    '    $grew = $true;',
+    '    while ($grew) {',
+    '      $grew = $false;',
+    '      foreach ($p in $all) {',
+    '        $cid = [int]$p.ProcessId; $ppid = [int]$p.ParentProcessId;',
+    '        if (($known.Contains($ppid) -or $targets.Contains($ppid)) -and -not $targets.Contains($cid) -and $cid -ne $root -and -not $protect.Contains($cid)) {',
+    '          if ($null -ne $p.CreationDate -and $p.CreationDate.ToUniversalTime() -ge $cutoff) {',
+    '            $cUtc = $p.CreationDate.ToUniversalTime();',
+    '            $cTime = $cUtc.ToString(\'o\');',
+    '            if (-not $identities.ContainsKey($cid)) {',
+    '              $identities[$cid] = @{ pid = $cid; ppid = $ppid; creationTime = $cTime; creationUtc = $cUtc; commandHash = (Get-CmdHash $p.CommandLine) };',
+    '            }',
+    '            if ($identities[$cid].creationTime -eq $cTime -and $identities[$cid].ppid -eq $ppid) {',
+    '              [void]$known.Add($cid); [void]$targets.Add($cid); $grew = $true;',
+    '            }',
+    '          }',
+    '        }',
+    '      }',
+    '    }',
+    '    if ($targets.Count -eq 0) { $remaining = @(); break }',
+    '    $remaining = @($targets);',
+    '    foreach ($t in $targets) {',
+    '      $rec = $identities[$t];',
+    '      $pub = @{ pid = $rec.pid; ppid = $rec.ppid; creationTime = $rec.creationTime; commandHash = $rec.commandHash };',
+    '      Write-Output (\'BM_TARGET:\' + ($pub | ConvertTo-Json -Compress));',
+    '      try {',
+    '        $proc = Get-Process -Id $t -ErrorAction Stop;',
+    '        try {',
+    '          $actualStart = $proc.StartTime.ToUniversalTime();',
+    `          if ([Math]::Abs(($actualStart - $rec.creationUtc).TotalMilliseconds) -le ${winCreationToleranceMs}) {`,
+    '            $proc.Kill();',
+    '            [void]$proc.WaitForExit(2000);',
+    '          } else {',
+    '            Write-Output (\'BM_SKIP:\' + (@{ pid = $t; expected = $rec.creationTime; actual = $actualStart.ToString(\'o\') } | ConvertTo-Json -Compress));',
+    '          }',
+    '        } finally { $proc.Dispose() }',
+    '      } catch {}',
+    '    }',
+    '    Start-Sleep -Milliseconds 50;',
+    '  }',
+    '  if (-not $scanOk) { Write-Output \'BM_STATUS:scan-failed\'; exit 1 };',
+    '  if ($remaining.Count -gt 0) {',
+    '    try {',
+    '      $finalAll = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate,CommandLine -ErrorAction Stop);',
+    '      $still = [System.Collections.Generic.List[object]]::new();',
+    '      foreach ($p in $finalAll) {',
+    '        $cid = [int]$p.ProcessId;',
+    '        if ($identities.ContainsKey($cid) -and $null -ne $p.CreationDate) {',
+    '          $rec = $identities[$cid];',
+    '          $cTime = $p.CreationDate.ToUniversalTime().ToString(\'o\');',
+    '          if ($cTime -eq $rec.creationTime -and [int]$p.ParentProcessId -eq $rec.ppid) {',
+    '            $still.Add(@{ pid = $rec.pid; ppid = $rec.ppid; creationTime = $rec.creationTime; commandHash = $rec.commandHash });',
+    '          }',
+    '        }',
+    '      }',
+    '      if ($still.Count -gt 0) {',
+    '        foreach ($s in $still) { Write-Output (\'BM_ALIVE:\' + ($s | ConvertTo-Json -Compress)) };',
+    '        Write-Output \'BM_STATUS:still-alive\';',
+    '      } else { Write-Output \'BM_STATUS:cleaned\' }',
+    '    } catch { Write-Output \'BM_STATUS:scan-failed\'; exit 1 }',
+    '  } else { Write-Output \'BM_STATUS:cleaned\' }',
+    '} finally { $sha.Dispose() }',
+  ].join(' ');
+  const { lines, code, timedOut, spawnError } = await runWin32Powershell(script, winReapTimeoutMs);
+  const targetsByPid = new Map();
+  const aliveByPid = new Map();
+  let status = null;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (line.startsWith('BM_TARGET:')) {
+      try {
+        const parsed = normalizeWin32Identity(JSON.parse(line.slice('BM_TARGET:'.length)));
+        if (parsed) targetsByPid.set(parsed.pid, parsed);
+      } catch { /* 忽略格式异常行 */ }
+    } else if (line.startsWith('BM_ALIVE:')) {
+      try {
+        const parsed = normalizeWin32Identity(JSON.parse(line.slice('BM_ALIVE:'.length)));
+        if (parsed) aliveByPid.set(parsed.pid, parsed);
+      } catch { /* 忽略格式异常行 */ }
+    } else if (line.startsWith('BM_SKIP:')) {
+      logger?.(`[sandbox] 跳过终止可能已复用的 Windows 进程：${line.slice('BM_SKIP:'.length)}`);
+    } else if (line.startsWith('BM_STATUS:')) {
+      status = line.slice('BM_STATUS:'.length).trim();
+    }
+  }
+  const targets = [...targetsByPid.values()];
+  const alive = [...aliveByPid.values()];
+  if (timedOut) {
+    return { status: 'scan-failed', targets, alive, reason: `Windows 残留进程扫描超过 ${winReapTimeoutMs} ms 超时。` };
+  }
+  if (spawnError) {
+    return { status: 'scan-failed', targets, alive, reason: `Windows 残留进程扫描启动失败：${spawnError.message}` };
+  }
+  if (code !== 0 || (status !== 'cleaned' && status !== 'still-alive')) {
+    return { status: 'scan-failed', targets, alive, reason: `Windows 残留进程扫描失败（exitCode=${code ?? 'null'}，status=${status ?? 'missing'}）。` };
+  }
+  return {
+    status,
+    targets,
+    alive,
+    reason: status === 'still-alive'
+      ? `Windows 扫描结束后仍有存活后代进程：${alive.map((item) => item.pid).join(', ')}。`
+      : null,
+  };
+}
+
+// 按 PID 查单个 Windows 进程的当前身份（CreationDate、ParentProcessId、CommandLine 摘要）；进程不存在返回 null，查询失败抛错。
+async function inspectWin32Process(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return null;
+  const script = [
+    '$sha = [System.Security.Cryptography.SHA256]::Create();',
+    'try {',
+    `  $p = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = ${pid}" -Property ProcessId,ParentProcessId,CreationDate,CommandLine -ErrorAction Stop | Select-Object -First 1;`,
+    '  if ($null -eq $p) { Write-Output \'BM_PROC:null\' } else {',
+    '    $cTime = if ($null -ne $p.CreationDate) { $p.CreationDate.ToUniversalTime().ToString(\'o\') } else { $null };',
+    '    $cmdHash = if ([string]::IsNullOrEmpty($p.CommandLine)) { $null } else { ([System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($p.CommandLine)))).Replace(\'-\', \'\').ToLowerInvariant() };',
+    '    Write-Output (\'BM_PROC:\' + (@{ pid = [int]$p.ProcessId; ppid = [int]$p.ParentProcessId; creationTime = $cTime; commandHash = $cmdHash } | ConvertTo-Json -Compress));',
+    '  }',
+    '} catch { exit 1 } finally { $sha.Dispose() }',
+  ].join(' ');
+  const { lines, code, timedOut, spawnError } = await runWin32Powershell(script, winInspectTimeoutMs);
+  if (timedOut) throw new Error(`查询 PID ${pid} 超过 ${winInspectTimeoutMs} ms 超时`);
+  if (spawnError) throw spawnError;
+  if (code !== 0) throw new Error(`查询 PID ${pid} 失败（exitCode=${code ?? 'null'}）`);
+  const line = lines.map((entry) => entry.trim()).find((entry) => entry.startsWith('BM_PROC:'));
+  if (!line) throw new Error(`查询 PID ${pid} 未返回有效结果`);
+  const payload = line.slice('BM_PROC:'.length);
+  if (payload === 'null') return null;
+  return normalizeWin32Identity(JSON.parse(payload));
+}
+
+// 只在按 PID 打开的稳定 Windows 进程句柄上核对 StartTime 与预期创建时间一致后才终止，不凭裸 PID 强杀。
+async function terminateWin32Verified(identity, { logger = defaultWin32Logger } = {}) {
+  const rec = normalizeWin32Identity(identity);
+  if (!rec || !rec.creationTime) {
+    logger?.(`[sandbox] 跳过终止 PID ${identity?.pid ?? 'unknown'}：缺少创建时间凭据。`);
+    return false;
+  }
+  const script = [
+    `$targetPid = ${rec.pid};`,
+    `$expected = [DateTimeOffset]::Parse('${rec.creationTime.replace(/'/g, "''")}').UtcDateTime;`,
+    'try {',
+    '  $proc = Get-Process -Id $targetPid -ErrorAction Stop;',
+    '  try {',
+    '    $actual = $proc.StartTime.ToUniversalTime();',
+    `    if ([Math]::Abs(($actual - $expected).TotalMilliseconds) -le ${winCreationToleranceMs}) {`,
+    '      $proc.Kill();',
+    '      [void]$proc.WaitForExit(1000);',
+    '      Write-Output \'BM_KILL:ok\';',
+    '    } else {',
+    '      Write-Output (\'BM_SKIP:\' + (@{ pid = $targetPid; expected = $expected.ToString(\'o\'); actual = $actual.ToString(\'o\') } | ConvertTo-Json -Compress));',
+    '    }',
+    '  } finally { $proc.Dispose() }',
+    '} catch { Write-Output \'BM_KILL:gone\' }',
+  ].join(' ');
+  const { lines } = await runWin32Powershell(script, winInspectTimeoutMs);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (line.startsWith('BM_SKIP:')) {
+      logger?.(`[sandbox] 跳过终止可能已复用的 Windows 进程：${line.slice('BM_SKIP:'.length)}`);
+      return false;
+    }
+    if (line === 'BM_KILL:ok') return true;
+  }
+  return false;
+}
+
+export function assertWin32Cleanup(reap, context = {}) {
+  if (reap?.status === 'cleaned') return;
+  const status = reap?.status === 'still-alive' ? 'still-alive' : 'scan-failed';
+  const code = status === 'scan-failed' ? 'sandbox.cleanup-scan-failed' : 'sandbox.cleanup-still-alive';
+  const alive = Array.isArray(reap?.alive) ? reap.alive : [];
+  throw codedError(
+    code,
+    reap?.reason || `Windows 沙箱退出清理未完成（${status}）。`,
+    {
+      cleanupStatus: status,
+      alive,
+      alivePids: alive.map((item) => item.pid),
+      ...context,
+    },
+  );
 }
 
 export async function reapWin32({
@@ -698,36 +911,95 @@ export async function reapWin32({
   spawnedAtMs,
   killRoot,
   waitForExit = null,
+  isRootExited = null,
   runTaskkill = runWin32Taskkill,
   runOrphanReaper = reapWin32Orphans,
-  checkAlive = pidAlive,
-  sendSignal = trySignal,
+  inspectProcess = inspectWin32Process,
+  terminateVerified = terminateWin32Verified,
+  logger = defaultWin32Logger,
   sleep = waitMs,
+  reapWaitMs = reapMaxWaitMs,
 }) {
   const validRoot = Number.isInteger(childPid) && childPid > 1;
-  if (!validRoot) return;
-  let killedTree = false;
+  if (!validRoot) return { status: 'cleaned', alive: [], reason: null };
   // 主进程已正常退出后 PID 可能被 Windows 立即复用：此时不再对旧 PID 调 taskkill（避免误杀无关进程，
   // 也避免 taskkill 返回 0 导致跳过孤儿进程回收），直接按父进程链与创建时间清理残留后代。
   if (killRoot) {
-    killedTree = runTaskkill(childPid);
+    const killedTree = runTaskkill(childPid);
     if (waitForExit) await waitForExit();
-  }
-  const killedPids = new Set();
-  if (!killedTree) {
-    const reaped = await runOrphanReaper(childPid, spawnedAtMs);
-    for (const pid of reaped) {
-      if (Number.isInteger(pid) && pid > 1) killedPids.add(pid);
+    if (killedTree && (!isRootExited || isRootExited())) {
+      return { status: 'cleaned', alive: [], reason: null };
     }
   }
-  const deadline = Date.now() + reapMaxWaitMs;
-  while (Date.now() < deadline) {
-    const stillAlive = [...killedPids].filter((pid) => checkAlive(pid));
-    if (killRoot && checkAlive(childPid)) stillAlive.push(childPid);
-    if (!stillAlive.length) break;
-    for (const pid of stillAlive) sendSignal(pid, 'SIGKILL');
+  const scan = await runOrphanReaper(childPid, spawnedAtMs, { logger });
+  if (!scan || scan.status === 'scan-failed') {
+    return {
+      status: 'scan-failed',
+      alive: Array.isArray(scan?.alive) ? scan.alive : [],
+      reason: scan?.reason || 'Windows 残留进程扫描失败或超时。',
+    };
+  }
+  let pending = Array.isArray(scan.alive)
+    ? scan.alive.map(normalizeWin32Identity).filter(Boolean)
+    : [];
+  if (scan.status === 'cleaned' && pending.length === 0) {
+    if (killRoot && isRootExited && !isRootExited()) {
+      return {
+        status: 'still-alive',
+        alive: [{ pid: childPid, ppid: process.pid, creationTime: null, commandHash: null }],
+        reason: `Windows 沙箱主进程 ${childPid} 在超时强杀后仍未退出。`,
+      };
+    }
+    return { status: 'cleaned', alive: [], reason: null };
+  }
+
+  const deadline = Date.now() + reapWaitMs;
+  while (pending.length > 0) {
+    const stillAlive = [];
+    for (const recorded of pending) {
+      let current;
+      try {
+        current = await inspectProcess(recorded.pid);
+      } catch (error) {
+        return {
+          status: 'scan-failed',
+          alive: pending,
+          reason: `Windows 复查进程 ${recorded.pid} 身份失败：${error.message}`,
+        };
+      }
+      if (!current) continue;
+      if (!sameWin32Identity(recorded, current)) {
+        logger?.(
+          `[sandbox] 跳过终止 PID ${recorded.pid}：进程身份与首次扫描不一致（疑似 PID 复用，`
+          + `expected creationTime=${recorded.creationTime ?? 'null'} ppid=${recorded.ppid ?? 'null'}，`
+          + `actual creationTime=${current.creationTime ?? 'null'} ppid=${current.ppid ?? 'null'}）`,
+        );
+        continue;
+      }
+      stillAlive.push(recorded);
+    }
+    pending = stillAlive;
+    if (!pending.length) break;
+    if (Date.now() >= deadline) {
+      return {
+        status: 'still-alive',
+        alive: pending,
+        reason: `Windows 沙箱退出清理复查满 ${reapWaitMs} ms 后仍有存活进程：${pending.map((item) => item.pid).join(', ')}。`,
+      };
+    }
+    for (const target of pending) {
+      await terminateVerified(target, { logger });
+    }
     await sleep(reapPollMs);
   }
+  if (killRoot && isRootExited && !isRootExited()) {
+    return {
+      status: 'still-alive',
+      alive: [{ pid: childPid, ppid: process.pid, creationTime: null, commandHash: null }],
+      reason: `Windows 沙箱主进程 ${childPid} 在超时强杀后仍未退出。`,
+    };
+  }
+  return { status: 'cleaned', alive: [], reason: null };
 }
 
 function collect(plan, timeoutMs, { marker = null, stopContainer = null, onSpawnError = null } = {}) {
@@ -780,6 +1052,16 @@ function collect(plan, timeoutMs, { marker = null, stopContainer = null, onSpawn
       resolve({ code: exitCode, signal: exitSignal ?? (timedOut ? 'SIGKILL' : null), timedOut, ...out });
     };
 
+    const failCleanup = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(drainTimer);
+      wakeExitWaiter();
+      destroyStreams();
+      reject(error);
+    };
+
     const waitForExit = () => (exited ? Promise.resolve() : new Promise((done) => {
       exitWaitResolve = done;
       exitWaitTimer = setTimeout(() => {
@@ -812,11 +1094,17 @@ function collect(plan, timeoutMs, { marker = null, stopContainer = null, onSpawn
           waitForExit: killRoot ? waitForExit : null,
         });
       } else {
-        await reapWin32({
+        const reap = await reapWin32({
           childPid: child.pid,
           spawnedAtMs,
           killRoot,
           waitForExit: killRoot ? waitForExit : null,
+          isRootExited: () => exited,
+        });
+        assertWin32Cleanup(reap, {
+          code: exitCode,
+          signal: exitSignal ?? (timedOut ? 'SIGKILL' : null),
+          timedOut,
         });
       }
     };
@@ -826,12 +1114,14 @@ function collect(plan, timeoutMs, { marker = null, stopContainer = null, onSpawn
       return cleanupPromise;
     };
 
+    const onCleanupReject = posix ? finish : failCleanup;
+
     const timer = setTimeout(() => {
       if (settled || exited) return;
       timedOut = true;
       // 超时立即销毁标准输出与标准错误管道，防止后代进程继承句柄拖住收尾。
       destroyStreams();
-      ensureCleanup({ killRoot: true, includeTree: true }).then(finish, finish);
+      ensureCleanup({ killRoot: true, includeTree: true }).then(finish, onCleanupReject);
     }, timeoutMs);
 
     for (const name of ['stdout', 'stderr']) {
@@ -868,7 +1158,7 @@ function collect(plan, timeoutMs, { marker = null, stopContainer = null, onSpawn
           return;
         }
         drainTimer = setTimeout(finish, drainGraceMs);
-      }, finish);
+      }, onCleanupReject);
     });
 
     child.once('close', (code, signal) => {
@@ -879,7 +1169,7 @@ function collect(plan, timeoutMs, { marker = null, stopContainer = null, onSpawn
         exitSignal = signal;
       }
       if (settled || timedOut) return;
-      ensureCleanup({ killRoot: false, includeTree: false }).then(finish, finish);
+      ensureCleanup({ killRoot: false, includeTree: false }).then(finish, onCleanupReject);
     });
   });
 }

@@ -874,46 +874,98 @@ test('A15-18 M21 四个子进程同时结算同一轮，只记 10 ms', { timeout
   assert.equal(jobs.summarizeJobLedger(rows).wallMs, 10);
 });
 
-test('A15-22 陈旧次级锁 .lock.break（已退出进程或超时空文件）与暂存清理冲突不导致死等超时', t => {
-  const file = join(tempDir(t, 'stale-break'), 'ledger.jsonl');
+test('A15-22 陈旧次级锁 .lock.break 保持失败关闭不破互斥；固定交错下同一 (jobId, attempt) 最多一方持锁且只落一行', t => {
+  const file = join(tempDir(t, 'break-mutex'), 'ledger.jsonl');
   const lock = `${file}.lock`;
   const breaker = `${lock}.break`;
   const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
+  const settlement = { ...baseRow, jobId: 'j-dup', attempt: 1, wallMs: 42, tokensByTier: { opus: 300 } };
 
-  // 1) 已退出进程留下的 .lock 与带 PID 的 .lock.break 都能自动清理
+  // 1) 已有陈旧 .lock.break 时失败关闭：两个等待方都不得按路径删掉 .lock.break，超时报错、不写账
   writeFileSync(lock, `${deadPid} dead-lock\n`);
   writeFileSync(breaker, `${deadPid} dead-break\n`);
-  assert.equal(withFileLock(file, () => 'recovered-pid', 500), 'recovered-pid');
-  assert.equal(existsSync(lock), false);
-  assert.equal(existsSync(breaker), false);
-
-  // 2) 崩溃留下的陈旧空 .lock.break（超过陈旧阈值）也能自动清理
-  writeFileSync(lock, `${deadPid} dead-lock-2\n`);
-  writeFileSync(breaker, '');
-  const old = new Date(Date.now() - 5000);
-  fs.utimesSync(breaker, old, old);
-  assert.equal(withFileLock(file, () => 'recovered-empty', 500), 'recovered-empty');
-  assert.equal(existsSync(lock), false);
-  assert.equal(existsSync(breaker), false);
-
-  // 3) 清理 .lock.break 连续遇 EBUSY 不抛出未捕获异常，故障过后按登记凭据回收
-  writeFileSync(lock, `${deadPid} dead-lock-3\n`);
-  let busyLeft = 6;
+  let rmBreakerByWaiter = 0;
   const realRm = fs.rmSync;
-  t.mock.method(fs, 'rmSync', (target, options) => {
-    if (target === breaker && busyLeft > 0) {
-      busyLeft -= 1;
-      throw Object.assign(new Error('av scanning breaker'), { code: 'EBUSY' });
-    }
+  const rmSpy = t.mock.method(fs, 'rmSync', (target, options) => {
+    if (target === breaker) rmBreakerByWaiter += 1;
     return realRm(target, options);
   });
-  assert.equal(withFileLock(file, () => 'recovered-busy-break', 1500), 'recovered-busy-break');
-  assert.equal(busyLeft, 0);
-  assert.equal(existsSync(lock), false);
-  // 留下的已登记 .break 在下次遇到陈旧锁时被本进程回收
-  writeFileSync(lock, `${deadPid} dead-lock-4\n`);
-  assert.equal(withFileLock(file, () => 'cleaned-abandoned-break', 500), 'cleaned-abandoned-break');
-  assert.equal(existsSync(breaker), false);
+  assert.throws(() => jobs.appendJobLedger(file, settlement, { lockTimeoutMs: 60 }), { code: 'ETIMEDOUT' });
+  assert.throws(() => jobs.appendJobLedger(file, settlement, { lockTimeoutMs: 60 }), { code: 'ETIMEDOUT' });
+  rmSpy.mock.restore();
+  assert.equal(rmBreakerByWaiter, 0, '未持有 .lock.break 的等待方不得按路径删除 .lock.break');
+  assert.equal(existsSync(lock), true);
+  assert.equal(existsSync(breaker), true);
+  assert.deepEqual(jobs.readJobLedger(file), []);
+  rmSync(breaker);
+
+  // 2) 固定交错回归：A 刚拿到 .lock.break 读完陈旧主锁尚未删旧主锁时，B 切入争抢；
+  //    随后 A 删旧主锁、拿到新主锁、通过查重即将追加时，B 再次切入。
+  //    断言任何时刻最多一方持锁，且同一 (jobId, attempt) 只落一行、不重复计费。
+  let activeHolders = 0;
+  let maxHolders = 0;
+  let interleavedAtBreak = false;
+  let interleavedAtAppend = false;
+  let bErrorAtBreak = null;
+  let bErrorAtAppend = null;
+  const realRead = fs.readFileSync;
+  const realAppend = fs.appendFileSync;
+  const realLink = fs.linkSync;
+  const realRm2 = fs.rmSync;
+
+  t.mock.method(fs, 'linkSync', (src, dst) => {
+    const out = realLink(src, dst);
+    if (dst === lock) {
+      activeHolders += 1;
+      maxHolders = Math.max(maxHolders, activeHolders);
+    }
+    return out;
+  });
+  t.mock.method(fs, 'rmSync', (target, options) => {
+    const out = realRm2(target, options);
+    if (target === lock && activeHolders > 0) activeHolders -= 1;
+    return out;
+  });
+  t.mock.method(fs, 'readFileSync', (target, ...rest) => {
+    const data = realRead(target, ...rest);
+    if (!interleavedAtBreak && target === lock && existsSync(breaker)) {
+      interleavedAtBreak = true;
+      try {
+        jobs.appendJobLedger(file, settlement, { lockTimeoutMs: 50 });
+      } catch (error) {
+        bErrorAtBreak = error;
+      }
+      assert.equal(existsSync(breaker), true, 'A 持有 .lock.break 期间，B 不得删掉 A 的 .lock.break');
+    }
+    return data;
+  });
+  t.mock.method(fs, 'appendFileSync', (target, ...rest) => {
+    if (!interleavedAtAppend && target === file) {
+      interleavedAtAppend = true;
+      try {
+        jobs.appendJobLedger(file, settlement, { lockTimeoutMs: 50 });
+      } catch (error) {
+        bErrorAtAppend = error;
+      }
+      assert.equal(existsSync(lock), true, 'A 通过查重准备落盘时，B 不得删掉 A 的新主锁');
+    }
+    return realAppend(target, ...rest);
+  });
+
+  const first = jobs.appendJobLedger(file, settlement, { lockTimeoutMs: 500 });
+  assert.equal(interleavedAtBreak, true);
+  assert.equal(interleavedAtAppend, true);
+  assert.equal(bErrorAtBreak?.code, 'ETIMEDOUT');
+  assert.equal(bErrorAtAppend?.code, 'ETIMEDOUT');
+
+  // A 释锁后 B 正常重放同一 (jobId, attempt)：命中查重返回同一行，不重复计费
+  const second = jobs.appendJobLedger(file, settlement, { lockTimeoutMs: 500 });
+  assert.deepEqual(second, first);
+  assert.equal(maxHolders, 1, '任意时刻最多只能有一方持锁');
+  const rows = jobs.readJobLedger(file);
+  assert.equal(rows.length, 1);
+  const sum = jobs.summarizeJobLedger(file);
+  assert.deepEqual([sum.count, sum.wallMs, sum.totalTokens], [1, 42, 300]);
 });
 
 test('A15-23 活锁持有期间不每轮重复抢 .lock.break 读 .lock，避免句柄争用', t => {

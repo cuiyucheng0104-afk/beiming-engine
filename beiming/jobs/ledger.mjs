@@ -192,11 +192,10 @@ const lockRaceCodes = new Set(['ENOENT', 'EEXIST', 'EPERM', 'EACCES', 'EBUSY']);
 const lockGraceMs = 15;
 const lockMaxBackoffMs = 16;
 const staleRecheckMs = 250;
-const emptyBreakStaleMs = 1000;
 const rapidReacquireWindowMs = 20;
 const rapidReacquireStreakLimit = 1;
 const rapidReacquireYieldMs = 10;
-// 本进程已经退出临界区、却没能删掉的锁或次级锁（.break）的 UUID 凭据。进程还活着，按进程号的陈旧锁清理不会碰它，靠这份登记认出来回收。
+// 本进程已经退出临界区、却没能删掉的锁的 UUID 凭据。进程还活着，按进程号的陈旧锁清理不会碰它，靠这份登记认出来回收。
 const abandonedLocks = new Set();
 // 记录本进程最近一次释放各把锁的时间与连续获取次数，防止单进程紧循环反复抢锁饿死其他等待进程。
 const recentReleases = new Map();
@@ -241,64 +240,18 @@ function removeWithRetry(locate, options) {
   }
 }
 
-function clearStaleBreaker(breaker, lock) {
-  let content;
-  try {
-    content = fs.readFileSync(breaker, 'utf8');
-  } catch (error) {
-    if (isLockRace(error, lock)) return;
-    throw error;
-  }
-  const trimmed = content.trim();
-  let stale = false;
-  let breakToken;
-  if (trimmed) {
-    const [pidText, token] = trimmed.split(/\s+/);
-    const pid = Number(pidText);
-    breakToken = token;
-    if ((token && abandonedLocks.has(token)) || (Number.isSafeInteger(pid) && pid >= 1 && !processIsAlive(pid))) {
-      stale = true;
-    }
-  }
-  if (!stale) {
-    // 刚建好还没写完的 .break 会短暂为空，崩溃留下的空或损坏 .break 超过阈值后按陈旧清掉。
-    let stat;
-    try {
-      stat = fs.lstatSync(breaker, { throwIfNoEntry: false });
-    } catch (error) {
-      if (isLockRace(error, lock)) return;
-      throw error;
-    }
-    if (stat && (!trimmed || !Number.isSafeInteger(Number(trimmed.split(/\s+/)[0]))) && Date.now() - stat.mtimeMs >= emptyBreakStaleMs) {
-      stale = true;
-    }
-  }
-  if (!stale) return;
-  try {
-    fs.rmSync(breaker);
-    if (breakToken) abandonedLocks.delete(breakToken);
-  } catch (error) {
-    if (!isLockRace(error, lock)) throw error;
-  }
-}
-
 // 锁文件第一段是持锁进程号（后面跟本次持锁的 UUID 凭据，旧格式只有进程号）。只有拿到 .break 的进程才能删陈旧锁，而且删之前重读一遍进程号，所以活着的锁不会被误删。
-// .break 本身也写进程号与 UUID 凭据：持有者崩溃或删不掉时，后续等待者可自动回收陈旧 .break，不至于卡死。
+// shortcut: 进程号被系统复用，或进程恰好死在持有 .break 的瞬间，陈旧锁就清不掉、追加会超时报错（不会写坏账），那时手工删掉 .lock 与 .lock.break；要无人值守恢复再换成带租期的锁。
 function clearStaleLock(lock) {
   const breaker = `${lock}.break`;
-  const breakToken = randomUUID();
   try {
-    fs.writeFileSync(breaker, `${process.pid} ${breakToken}\n`, { flag: 'wx' });
+    fs.writeFileSync(breaker, '', { flag: 'wx' });
   } catch (error) {
-    if (error.code === 'EEXIST') {
-      clearStaleBreaker(breaker, lock);
-      return 'contended';
-    }
     if (isLockRace(error, lock)) return 'contended';
     throw error;
   }
   let status = 'contended';
-  let cleanupError;
+  let bodyError;
   try {
     const [pid, token] = fs.readFileSync(lock, 'utf8').trim().split(/\s+/);
     if (abandonedLocks.has(token) || !processIsAlive(Number(pid))) {
@@ -309,16 +262,21 @@ function clearStaleLock(lock) {
       status = 'alive';
     }
   } catch (error) {
-    if (!isLockRace(error, lock)) throw error;
+    if (!isLockRace(error, lock)) {
+      bodyError = error;
+      throw error;
+    }
   } finally {
-    try {
+    if (bodyError) {
+      try {
+        removeWithRetry(() => breaker);
+      } catch {
+        // 主错误优先
+      }
+    } else {
       removeWithRetry(() => breaker);
-    } catch (error) {
-      if (isLockRace(error, lock)) abandonedLocks.add(breakToken);
-      else cleanupError = error;
     }
   }
-  if (cleanupError) throw cleanupError;
   return status;
 }
 
