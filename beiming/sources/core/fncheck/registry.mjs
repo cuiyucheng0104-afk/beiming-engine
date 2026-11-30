@@ -15,9 +15,14 @@
 // abs 只给有相减抵消的函数：两个 O(1) 的数相减得到接近 0 的结果时，两边哪怕只差 1 ULP 的舍入（WGSL 的 sqrt、
 // 除法不保证正确舍入，编译器还可能合成 FMA），相对误差也会大到几十个百分点。这类函数的 abs 取「抵消发生处的
 // 量级上 4 个 ULP」，再乘上相减之后的放大系数；实测的最大差值都在它的一半以内。
+// 一组输出里只有个别分量有相减抵消时，abs 写成每个输出分量各一个数的数组（absFor 按字段给，没提到的字段是 0）：别的分量
+// 不靠它兜底，照 rel 比，也进「abs 不兜底处的相对误差」那一项。
+// 一个函数过没过照 run.mjs 的 functionOk：逐组全合格、实测差值在 abs 的一半以内、abs 不兜底处相对误差不超过 1e-4、分段平均偏差不超门槛。
 export const SHADERS = ['shaders/microfacet.wgsl', 'shaders/util.wgsl', 'shaders/ggx_tables.wgsl', 'shaders/area_light.wgsl', 'shaders/imaging.wgsl'];
 const BSD = SHADERS[0], APACHE = SHADERS[1], LIGHT = SHADERS[3];
 const entry = (name, inputs, out, abs = 0, more = {}) => ({ name, file: BSD, wgsl: name, ref: name, inputs, out, rel: 1e-4, abs, ...more });
+/** 按输出字段给 abs：out 是 { 字段名: 分量数 }，per 是 { 字段名: abs }，没提到的字段是 0。返回每个输出分量各一个数的数组 */
+const absFor = (out, per) => Object.entries(out).flatMap(([k, n]) => Array(n).fill(per[k] ?? 0));
 
 // alpha2 = 粗糙度 alpha 的平方。Cycles 在 alpha_x·alpha_y ≤ 2e-10 时才当成纯镜面、不再求值，所以下限取到它上面一点；
 // 按对数均匀取，抛光金属那一头（alpha 很小）和粗糙那一头拿到一样多的样本。alpha2 = 0 时 bsdf_D 是 0/0，两边都出 NaN。
@@ -89,8 +94,11 @@ const SAMPLE_IN = alpha => [['N', 'dir', NZ], ['Ng', 'dir', NDIR], ['wi', 'dir',
 const EVAL_OUT = { eval: 3, pdf: 1 };
 const SAMPLE_OUT = { label: 1, eval: 3, wo: 3, pdf: 1 };
 // wo = 2(H·wi)·H − wi 的分量是量级 1 的数相减，H 又带着上面说的圆盘边缘附近被放大的 cos、sin 误差。
-// 实测所需 abs 见测试输出，在这个 abs 的一半以内
-const SAMPLE_ABS = 2e-5;
+// 实测所需 abs 见测试输出，在这个 abs 的一半以内。abs 只给 wo：标签与概率密度没有这一步相减，照 rel 比；求值的 abs 取对应的
+// 求值那一项登记的 abs（金属是 0，电介质高光是 4 个 ULP：见 sampleAbs）
+const SAMPLE_WO_ABS = 2e-5;
+const sampleAbs = (evalAbs = 0) => absFor(SAMPLE_OUT, { eval: evalAbs, wo: SAMPLE_WO_ABS });
+const SAMPLE_ABS = sampleAbs();
 // 出射方向贴着地平线（cos_NO < 1e-2，N 固定为 z 轴所以就是 wo.z）的组不逐组比：求值里 λO ∝ 1/cos_NO，
 // cos_NO 的绝对误差（约 4e-7，来自上一条）变成求值结果 δcos/cos 的相对误差，用 abs 兜不住；cos_NO 贴着 0 时
 // 两边还可能一边判在上半球、一边判在下半球。所以任一边给出贴地出射就不比。比例见测试输出，由 χ² 检验覆盖
@@ -119,10 +127,15 @@ FUNCTIONS.push(
   entry('microfacet_fresnel_f82', [['cos_theta_i', 'f32', UNIT], ['f0', 'vec3f', F0], ['b', 'vec3f', B]], 3, 4 * ULP1),
   entry('microfacet_ggx_preserve_energy', [['N', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha', 'f32', ALPHA], ['Fss', 'vec3f', UNIT]], { energy_scale: 1, darkening: 3 }),
   entry('bsdf_microfacet_setup_fresnel_f82_tint', [['N', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha', 'f32', ALPHA], ['f0', 'vec3f', F0], ['f82_tint', 'vec3f', UNIT]], { b: 3, energy_scale: 1, weight: 3 }, 0, { call: a => `bsdf_microfacet_setup_fresnel_f82_tint(${a.join(', ')}, true)` }),
+  // 不做能量补偿（preserve_energy 为假）：energy_scale 与权重恒为 1，b 照算
+  entry('bsdf_microfacet_setup_fresnel_f82_tint_plain', [['N', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha', 'f32', ALPHA], ['f0', 'vec3f', F0], ['f82_tint', 'vec3f', UNIT]], { b: 3, energy_scale: 1, weight: 3 }, 0, { wgsl: 'bsdf_microfacet_setup_fresnel_f82_tint', call: a => `bsdf_microfacet_setup_fresnel_f82_tint(${a.join(', ')}, false)` }),
   entry('bsdf_microfacet_eval_ggx', EVAL_IN(ALPHA_CLOSURE), EVAL_OUT),
   // 纯镜面：没有求值，恒返回 0
   entry('bsdf_microfacet_eval_ggx_singular', EVAL_IN(ALPHA_SINGULAR), EVAL_OUT, 0, { wgsl: 'bsdf_microfacet_eval_ggx', ref: 'bsdf_microfacet_eval_ggx' }),
   entry('bsdf_microfacet_ggx_eval', [...EVAL_IN(ALPHA_CLOSURE), ['energy_scale', 'f32', [1, 2]]], EVAL_OUT),
+  // 金属的两项采样（这一项与下面的 bsdf_microfacet_ggx_sample）求值的 abs 是 0，同金属求值那两项。求值是在采出来的方向上算的，
+  // 方向在 abs 以内的差被低粗糙度的高光瓣放大：100 万组里各有十来组求值的相对差超过 1e-4，这两项现在判不过，登记在
+  // fncheck.test.mjs 的 KNOWN_FAILING 里等定夺（给求值一个 abs、收窄范围还是加不比的条件，都是改判据，不在这里自己定）
   entry('bsdf_microfacet_sample_ggx', [...SAMPLE_IN(ALPHA_CLOSURE), ['rand', 'vec2f', RAND]], SAMPLE_OUT, SAMPLE_ABS, { skip: GRAZING }),
   // 纯镜面：半向量就是法线，概率密度与求值乘 1e6
   entry('bsdf_microfacet_sample_ggx_singular', [...SAMPLE_IN(ALPHA_SINGULAR), ['rand', 'vec2f', UNIT]], SAMPLE_OUT, 4 * ULP1, { wgsl: 'bsdf_microfacet_sample_ggx', ref: 'bsdf_microfacet_sample_ggx' }),
@@ -263,7 +276,7 @@ FUNCTIONS.push(
   entry('sinf_ulp_bias', [['x', 'f32', [1e-6, Math.PI, 'log']]], 1, 0, { file: APACHE, wgsl: 'sincosf', ref: 'sinf', call: a => `sincosf(${a[0]}).x`, ulpBias: SINCOS_BIAS }),
   entry('cosf_ulp_bias', [['x', 'f32', [1e-6, Math.PI, 'log']]], 1, 0, { file: APACHE, wgsl: 'sincosf', ref: 'cosf', call: a => `sincosf(${a[0]}).y`, ulpBias: SINCOS_BIAS }),
   // 概率密度在 WELL 里直接比，abs 只为采样点
-  light('area_light_rect_sample', RECT_IN, { pdf: 1, P: 3 }, ABS_SAMPLE, {
+  light('area_light_rect_sample', RECT_IN, { pdf: 1, P: 3 }, absFor({ pdf: 1, P: 3 }, { P: ABS_SAMPLE }), {
     gen: next => ({ ...lightGeom(next, WELL), rand: [linU(next, RAND_WELL), linU(next, RAND_WELL)] }), branch: rectBranchOf,
     call: a => `area_light_rect_sample(${a.join(', ')}, true)`,
     skip: (ref, test, i) => atPole(at(ref, 1), at(i, 0), at(i, 6), i[9]) || atPole(at(test, 1), at(i, 0), at(i, 6), i[9]),
@@ -302,7 +315,7 @@ FUNCTIONS.push(
     call: a => `1.0 / area_light_rect_sample(${a.join(', ')}, false).pdf`,
   }),
   // 正反两面各半；abs 只为采样点与方向
-  light('area_light_sample', [['rand', 'vec2f'], ['P', 'vec3f'], ...LIGHT_IN], { ok: 1, P: 3, D: 3, t: 1, pdf: 1, eval_fac: 1 }, ABS_SAMPLE, {
+  light('area_light_sample', [['rand', 'vec2f'], ['P', 'vec3f'], ...LIGHT_IN], { ok: 1, P: 3, D: 3, t: 1, pdf: 1, eval_fac: 1 }, absFor({ ok: 1, P: 3, D: 3, t: 1, pdf: 1, eval_fac: 1 }, { P: ABS_SAMPLE, D: ABS_SAMPLE }), {
     gen: next => ({ ...lightGeom(next, WELL), rand: [linU(next, RAND_WELL), linU(next, RAND_WELL)] }),
     branch: i => (dot3(add(at(i, 5), at(i, 2), -1), at(i, 16)) > 0 ? '灯背面' : rectBranch(at(i, 2), at(i, 5), at(i, 8), i[11], at(i, 12), i[15])),
     // ok 为假（灯背面）的组输出全零，照常比；只有两边都采到了点才看是不是在间断上
@@ -469,6 +482,13 @@ const NEAR_CRITICAL = (ref, test, i) => Math.abs(i[1] * i[1] - (1 - i[0] * i[0])
 const GS_IN = [['ior', 'f32', IOR], ['f0', 'vec3f', UNIT], ['f90', 'vec3f', UNIT], ['exponent', 'f32', NEG_EXP], ['reflection_tint', 'vec3f', UNIT], ['transmission_tint', 'vec3f', UNIT]];
 const GS_EVAL_IN = [['N', 'dir', NZ], ['wi', 'dir', HEMI], ['wo', 'dir', [-0.2, 1]], ['alpha', 'f32', ALPHA_CLOSURE], ...GS_IN];
 const GS_SAMPLE_IN = alpha => [['N', 'dir', NZ], ['Ng', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha', 'f32', alpha], ...GS_IN];
+/** 球面上 z 落在 [lo, hi] 的那一圈带上按面积均匀取的单位向量（同 run.mjs 的 makeInputs 对 dir 的取法） */
+const dirIn = (next, [lo, hi]) => { const z = linU(next, [lo, hi]), phi = 2 * Math.PI * next(), rho = Math.sqrt(1 - z * z); return [rho * Math.cos(phi), rho * Math.sin(phi), z]; };
+/** 建立电介质高光那一项的只有反射的变体：输入范围同那一项，transmission_tint 恒为 0（范围退化成一点，所以逐组生成），exponent 取给定的一段 */
+const reflectionOnly = (name, exponent) => entry(name, [['N', 'dir'], ['wi', 'dir'], ['alpha', 'f32'], ['ior', 'f32'], ['f0', 'vec3f'], ['f90', 'vec3f'], ['exponent', 'f32'], ['reflection_tint', 'vec3f'], ['transmission_tint', 'vec3f']], { f0: 3, energy_scale: 1, weight: 3 }, 4 * ULP1, {
+  wgsl: 'bsdf_microfacet_setup_fresnel_generalized_schlick', ref: 'bsdf_microfacet_setup_fresnel_generalized_schlick', call: a => `bsdf_microfacet_setup_fresnel_generalized_schlick(${a.join(', ')}, true)`,
+  gen: next => ({ N: dirIn(next, NDIR), wi: dirIn(next, HEMI), alpha: logU(next, ALPHA), ior: logU(next, IOR), f0: v3(next, 0, 1), f90: v3(next, 0, 1), exponent: linU(next, exponent), reflection_tint: v3(next, 0, 1), transmission_tint: [0, 0, 0] }),
+});
 FUNCTIONS.push(
   // 偏振反射率。条件不好的两处在 float32 下 Cycles 原式本身就不准，照上面金属闭包那一批的做法收窄或跳过（理由【实测】见核对报告）：
   //   - η 贴近 1：r_s = (cosθi − √(cos²θi + η² − 1))/(…) 的分子相消；η 取 [1.01, 4]（原理化 BSDF 的电介质高光 eta 只在
@@ -496,6 +516,16 @@ FUNCTIONS.push(
     branch: i => `${i[0] < 1 ? 'ior<1' : 'ior>1'}/${i[1] === 0 ? '等级0' : i[1] === 0.5 ? '等级0.5' : i[1] > 0.5 ? '等级>0.5' : '等级<0.5'}`,
   }),
   entry('inverse_lerp', [['a', 'f32', [0, 0.5]], ['b', 'f32', [0.6, 1]], ['x', 'f32', [0, 1]]], 1, 4 * ULP1, { file: APACHE }),
+  // 三个分量的平均：内核拿它平均权重与反照率（不为负），取 [0, 1]，没有相消
+  entry('average', [['a', 'vec3f', UNIT]], 1, 0, { file: APACHE }),
+  // alpha = sqr(roughness)：Cycles 里是内联在 svm_node_closure_bsdf 里的一句（kernel/svm/closure.h:307-308、582-583），标准答案程序用它的 sqr
+  entry('roughness_to_alpha', [['roughness', 'f32', UNIT]], 1, 0, { file: APACHE }),
+  // 滤光泽的模糊粗糙度：Cycles 里是 surface_shader_prepare_closures 内联的一段（kernel/integrator/surface_shader.h:189-202），标准答案程序
+  // 照那一段的式子组装。filter_glossy 是 1 / blur_glossy，取 [0.5, 4]；min_ray_pdf 按对数取，两支（模糊、不模糊）都走到。
+  // blur_pdf 贴着 1（差不到 1e-2）的组不比：1 − blur_pdf 相消，乘法的一个末位（编译器把乘减合成一条指令时也在这里）经开方放大
+  entry('filter_glossy_roughness', [['filter_glossy', 'f32', [0.5, 4]], ['min_ray_pdf', 'f32', [1e-3, 10, 'log']]], 1, 0, {
+    file: APACHE, branch: i => (i[0] * i[1] < 1 ? '模糊' : '不模糊'), skip: (ref, test, i) => Math.abs(i[0] * i[1] - 1) < 1e-2,
+  }),
   // 除数取 0 与非 0 各半：分量是 0 的概率不够，用 gen 逐组生成
   entry('safe_divide_color', [['a', 'vec3f'], ['b', 'vec3f']], 3, 0, { file: APACHE, gen: next => ({ a: [next(), next(), next()], b: [0, 1, 2].map(() => (next() < 0.5 ? 0 : 0.01 + next())) }) }),
   // 1 − max(albedo / weight) 在比值接近 1 时相消：量级 1 上的 4 个 ULP，再乘 weight（不超过 1）
@@ -515,14 +545,24 @@ FUNCTIONS.push(
   entry('bsdf_microfacet_estimate_albedo_f82_tint', [['N', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha', 'f32', ALPHA], ['f0', 'vec3f', UNIT]], 3, 0, { call: a => `bsdf_microfacet_estimate_albedo_f82_tint(${a.join(', ')}, true)` }),
   // darkening = (1 + Fms·missing)/energy_scale：Fss = f0 + s·(f90 − f0) 的相减同上
   entry('bsdf_microfacet_setup_fresnel_generalized_schlick', [['N', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha', 'f32', ALPHA], ...GS_IN], { f0: 3, energy_scale: 1, weight: 3 }, 4 * ULP1, { call: a => `bsdf_microfacet_setup_fresnel_generalized_schlick(${a.join(', ')}, true)` }),
+  // 只有反射的电介质高光：原理化 BSDF 给的就是 transmission_tint = 0（kernel/svm/closure.h），能量补偿这时走多重反射的菲涅耳那一支
+  // （bsdf_microfacet.h:963-1000 的 is_zero(transmission_tint)）。上一项的 transmission_tint 在 [0, 1] 里均匀取，三个分量同时是 0
+  // 的组一个也没有，那一支要靠这两项：exponent < 0（用真实菲涅耳的 Fss，原理化 BSDF 走的就是它）与 exponent ≥ 0 各一项
+  reflectionOnly('bsdf_microfacet_setup_fresnel_generalized_schlick_reflection', NEG_EXP),
+  reflectionOnly('bsdf_microfacet_setup_fresnel_generalized_schlick_reflection_regular', [0.5, 8]),
+  // 不做能量补偿（preserve_energy 为假）：energy_scale 与权重恒为 1，只把 f0 夹到 [0, 1]（取到范围外一点）
+  entry('bsdf_microfacet_setup_fresnel_generalized_schlick_plain', [['N', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha', 'f32', ALPHA], ['ior', 'f32', IOR], ['f0', 'vec3f', [-0.1, 1.1]], ['f90', 'vec3f', UNIT], ['exponent', 'f32', NEG_EXP], ['reflection_tint', 'vec3f', UNIT], ['transmission_tint', 'vec3f', UNIT]], { f0: 3, energy_scale: 1, weight: 3 }, 0, {
+    wgsl: 'bsdf_microfacet_setup_fresnel_generalized_schlick', call: a => `bsdf_microfacet_setup_fresnel_generalized_schlick(${a.join(', ')}, false)`,
+  }),
   entry('bsdf_microfacet_eval_ggx_generalized_schlick', GS_EVAL_IN, EVAL_OUT, 4 * ULP1),
   entry('bsdf_microfacet_eval_ggx_generalized_schlick_singular', [['N', 'dir', NZ], ['wi', 'dir', HEMI], ['wo', 'dir', [-0.2, 1]], ['alpha', 'f32', ALPHA_SINGULAR], ...GS_IN], EVAL_OUT, 0, { wgsl: 'bsdf_microfacet_eval_ggx_generalized_schlick', ref: 'bsdf_microfacet_eval_ggx_generalized_schlick' }),
   entry('bsdf_microfacet_ggx_eval_generalized_schlick', [...GS_EVAL_IN, ['energy_scale', 'f32', [1, 2]]], EVAL_OUT, 4 * ULP1),
-  entry('bsdf_microfacet_sample_ggx_generalized_schlick', [...GS_SAMPLE_IN(ALPHA_CLOSURE), ['rand', 'vec2f', RAND]], SAMPLE_OUT, SAMPLE_ABS, { skip: GRAZING }),
+  // 求值的 abs 同上面求值那两项（反射率里 F = f0 + s·(f90 − f0) 的相减），方向的 abs 同金属的采样
+  entry('bsdf_microfacet_sample_ggx_generalized_schlick', [...GS_SAMPLE_IN(ALPHA_CLOSURE), ['rand', 'vec2f', RAND]], SAMPLE_OUT, sampleAbs(4 * ULP1), { skip: GRAZING }),
   // 纯镜面：求值乘了 1e6，反射率里 s = (F_real − F0)/(1 − F0) 在正入射附近的相消（量级 1 上的几个 ULP）跟着放大 1e6 倍；
   // abs 兜不住求值又不能放宽到方向上，所以 f0、f90 取 [0.01, 1]（反射率不低于 0.01 的量级），不取 0 附近
   entry('bsdf_microfacet_sample_ggx_generalized_schlick_singular', [['N', 'dir', NZ], ['Ng', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha', 'f32', ALPHA_SINGULAR], ['ior', 'f32', IOR], ['f0', 'vec3f', [0.01, 1]], ['f90', 'vec3f', [0.01, 1]], ['exponent', 'f32', NEG_EXP], ['reflection_tint', 'vec3f', [0.01, 1]], ['transmission_tint', 'vec3f', UNIT], ['rand', 'vec2f', UNIT]], SAMPLE_OUT, 4 * ULP1, { wgsl: 'bsdf_microfacet_sample_ggx_generalized_schlick', ref: 'bsdf_microfacet_sample_ggx_generalized_schlick' }),
-  entry('bsdf_microfacet_ggx_sample_generalized_schlick', [...GS_SAMPLE_IN(ALPHA_CLOSURE), ['energy_scale', 'f32', [1, 2]], ['rand', 'vec2f', RAND]], SAMPLE_OUT, SAMPLE_ABS, { skip: GRAZING }),
+  entry('bsdf_microfacet_ggx_sample_generalized_schlick', [...GS_SAMPLE_IN(ALPHA_CLOSURE), ['energy_scale', 'f32', [1, 2]], ['rand', 'vec2f', RAND]], SAMPLE_OUT, sampleAbs(4 * ULP1), { skip: GRAZING }),
   // 滤光泽：Cycles 的 bsdf_blur 分发到 bsdf_microfacet_blur（kernel/closure/bsdf.h），alpha 与模糊粗糙度取大
   entry('bsdf_blur', [['alpha_x', 'f32', UNIT], ['alpha_y', 'f32', UNIT], ['roughness', 'f32', [0, 0.5]]], 2, 0, { wgsl: 'bsdf_microfacet_blur' }),
   // 余弦半球采样：随机数离开圆盘边缘（理由同 microfacet_ggx_sample_vndf），方向分量经 make_orthonormals 与 to_global 相加抵消
@@ -605,6 +645,13 @@ FUNCTIONS.push(
   entry('ensure_valid_specular_reflection', [['Ng', 'vec3f'], ['I', 'vec3f'], ['N', 'vec3f']], 3, 16 * ULP1, {
     gen: specularGeom,
     branch: i => { const c = specularCond(at(i, 0), at(i, 3), at(i, 6)); return at(i, 0).every((x, k) => x === i[6 + k]) ? 'N 就是 Ng' : c === null ? '原样' : c >= SPEC_WELL ? '拧法线' : '拧法线·病态（不比）'; },
+    skip: (ref, test, i) => { const c = specularCond(at(i, 0), at(i, 3), at(i, 6)); return c !== null && c < SPEC_WELL; },
+  }),
+  // 带判断的那一层（法线就是几何法线时原样返回，别的交给上一项）：输入、不比的组与 abs 同上一项。标准答案一侧的着色点取三角形、
+  // 凹凸校正标志开着（Blender 材质的默认，内核里视为开）
+  entry('maybe_ensure_valid_specular_reflection', [['Ng', 'vec3f'], ['I', 'vec3f'], ['N', 'vec3f']], 3, 16 * ULP1, {
+    gen: specularGeom,
+    branch: i => (at(i, 0).every((x, k) => x === i[6 + k]) ? 'N 就是 Ng' : '交给换法线'),
     skip: (ref, test, i) => { const c = specularCond(at(i, 0), at(i, 3), at(i, 6)); return c !== null && c < SPEC_WELL; },
   }),
   // 判据 cosNsI·cosNsN·cosNI < 0 在任一个余弦贴近 0 时两边可能一边判正一边判负（各差一两个 ULP），这些组不比。
@@ -695,7 +742,8 @@ FUNCTIONS.push(
   // u、v、t。u、v 是 U/(U+V+W)，贴边时 U 抵消到接近 0，abs 给在 u、v 上。【实测】u、v 的差最大 7.9e-6（苹果显卡；英伟达显卡 7.8e-6；
   // 都在 κ 为 8 到 16 那一档），t 的相对差最大 2.8e-6（英伟达 2.5e-6）。比对外壳按 |差| − rel·|标准| 算的所需 abs：苹果 5.1e-6、
   // 英伟达 7.8e-6；外壳要求它在 abs 的一半以内，abs 取 256 个 [1, 2) 的 ULP（3.1e-5）
-  entry('ray_triangle_intersect', TRI_IN, { hit: 1, u: 1, v: 1, t: 1 }, 256 * ULP1, {
+  // abs 只给 u、v：中没中是 0 或 1，t 没有贴边的相消，照 rel 比
+  entry('ray_triangle_intersect', TRI_IN, { hit: 1, u: 1, v: 1, t: 1 }, absFor({ hit: 1, u: 1, v: 1, t: 1 }, { u: 256 * ULP1, v: 256 * ULP1 }), {
     file: APACHE,
     gen: next => triCase(next, TRI_KINDS[Math.floor(next() * 4)]),
     branch: i => { const { mb } = triCond(i); return i[7] < 1e29 ? 'tmax 截断' : Math.abs(mb) < 1e-5 ? '贴边或贴顶点' : mb < 0 ? '三角形外' : '三角形内'; },

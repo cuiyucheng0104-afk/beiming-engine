@@ -6,11 +6,13 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
 import { test } from 'node:test';
+import vm from 'node:vm';
 import { OUT, buildRenderer, sourceKey } from '../chassis/build.mjs';
-import { chi2Test, directionChi2, gammaQ, ggxAlbedo, gridChi2, mcMean, polygonIrradiance, reciprocity } from './checks.mjs';
+import { binDirections, binGrid, chi2Test, directionChi2, gammaQ, ggxAlbedo, gridChi2, mcMean, polygonIrradiance, reciprocity, reciprocityOf } from './checks.mjs';
 import { compare, ulpBias, ulpOf } from './compare.mjs';
+import { PAGE, collectOutputs } from './gpu.mjs';
 import { FILTER_TABLES, FUNCTIONS, crs, dot3, outWidth, width } from './registry.mjs';
-import { CORE, check, filterTables, makeInputs, runHost, shaderSource } from './run.mjs';
+import { CORE, check, filterTables, functionOk, makeInputs, runHost, shaderSource } from './run.mjs';
 
 const E2E = process.env.BEIMING_FNCHECK_E2E === '1';
 const byName = name => FUNCTIONS.find(f => f.name === name);
@@ -64,6 +66,65 @@ test('容差边界：恰好等于容差算过，超一点不过；任一边非�
   assert.equal(v.worst[0].index, 1);
 });
 
+test('比较：登记了不比的组里出了非有限数照样判不过；两边不一样长、不是整组、输入的组数对不上都拒收', () => {
+  const run = (ref, t, more = {}) => compare({ input: new Float32Array(ref.length), nIn: 1, ref: Float32Array.from(ref), test: Float32Array.from(t), nOut: 1, rel: 1e-4, abs: 0, ...more });
+  const all = { skip: () => true };
+  assert.deepEqual([run([1, 2], [9, 9], all).fails, run([1, 2], [9, 9], all).skipped], [0, 2]);
+  for (const [ref, t] of [[[1], [NaN]], [[NaN], [1]], [[1], [Infinity]], [[-Infinity], [-Infinity]]]) {
+    const r = run(ref, t, all);
+    assert.deepEqual([r.fails, r.nonFinite, r.skipped], [1, 1, 0], `${ref} 对 ${t}`);
+  }
+  assert.throws(() => run(Array(100).fill(1), [1, 1, 1, 1]), /比不了/);
+  assert.throws(() => run([1, 1, 1, 1], Array(100).fill(1)), /比不了/);
+  assert.throws(() => compare({ input: new Float32Array(3), nIn: 1, ref: new Float32Array(3), test: new Float32Array(3), nOut: 2, rel: 0, abs: 0 }), /比不了/);
+  assert.throws(() => compare({ input: new Float32Array(5), nIn: 2, ref: new Float32Array(3), test: new Float32Array(3), nOut: 1, rel: 0, abs: 0 }), /比不了/);
+});
+
+test('比较：abs 可以按输出分量各给一个；没给 abs 的分量不靠别的分量的 abs 兜底，所需 abs 也按分量核', () => {
+  // 一组两个输出：第一个有相消（给 abs），第二个没有。第二个差 2%：共用一个 abs 时被兜住，按分量给就判不过
+  const args = { input: new Float32Array(1), nIn: 1, ref: Float32Array.of(0, 1e-3), test: Float32Array.of(1e-5, 1.02e-3), nOut: 2, rel: 1e-4 };
+  const shared = compare({ ...args, abs: 3.05e-5 });
+  assert.equal(shared.fails, 0);
+  assert.equal(shared.maxRelNonTiny, 0);
+  const split = compare({ ...args, abs: [3.05e-5, 0] });
+  assert.equal(split.fails, 1);
+  assert.ok(Math.abs(split.maxRelNonTiny - 0.02) < 1e-6);
+  assert.equal(split.absOk, false);
+  // 所需 abs 按分量记：第一个 1e-5 在它的 abs 的一半以内；第二个没有 abs，所需 abs 大于 0 就不合
+  assert.ok(Math.abs(split.needAbsBy[0] - 1e-5) < 1e-12 && split.needAbsBy[1] > 1.9e-5);
+  const fine = compare({ ...args, test: Float32Array.of(1e-5, 1e-3), abs: [3.05e-5, 0] });
+  assert.deepEqual([fine.fails, fine.absOk], [0, true]);
+  assert.equal(compare({ ...args, test: Float32Array.of(2e-5, 1e-3), abs: [3.05e-5, 0] }).absOk, false, '实测差值超过 abs 的一半');
+  // 一个数的 abs 照旧各分量共用：每个分量的差都要在它的一半以内
+  assert.equal(shared.needAbsBy.length, 2);
+  assert.equal(compare({ ...args, abs: 6e-5 }).absOk, true);
+  assert.equal(shared.absOk, false, '第二个分量差 2e-5，超过 3.05e-5 的一半');
+});
+
+test('第 1 级一个函数过没过：逐组全合格之外，实测差值要在登记的 abs 的一半以内、abs 不兜底的地方相对误差不超过 1e-4、分段平均偏差不超门槛', () => {
+  const ok = { fails: 0, absOk: true, maxRelNonTiny: 1e-4 };
+  assert.equal(functionOk(ok), true);
+  assert.equal(functionOk({ ...ok, bias: { fails: 0 } }), true);
+  assert.equal(functionOk({ ...ok, fails: 1 }), false);
+  assert.equal(functionOk({ ...ok, bias: { fails: 1 } }), false);
+  assert.equal(functionOk({ ...ok, maxRelNonTiny: 1.5e-4 }), false);
+  assert.equal(functionOk({ ...ok, absOk: false }), false);
+});
+
+test('显卡一侧的页面脚本语法无误（没有硬件 WebGPU 的机器上端到端全跳过，脚本写坏了也看不出来）', () => {
+  const script = PAGE.match(/<script>([\s\S]*)<\/script>/)[1];
+  assert.doesNotThrow(() => new vm.Script(script));
+  for (const scope of ['validation', 'out-of-memory', 'internal']) assert.ok(script.includes(`'${scope}'`), `没有接 ${scope} 错误域`);
+});
+
+test('读回：显卡一侧交回的输出少一项、字节数对不上都拒收', () => {
+  const jobs = [{ name: 'a', n: 2, nOut: 3 }, { name: 'b', n: 1, nOut: 1 }];
+  const outs = new Map([['a', Buffer.from(Float32Array.of(1, 2, 3, 4, 5, 6).buffer)], ['b', Buffer.from(Float32Array.of(7).buffer)]]);
+  assert.deepEqual(collectOutputs(jobs, outs).map(o => [...o]), [[1, 2, 3, 4, 5, 6], [7]]);
+  assert.throws(() => collectOutputs(jobs, new Map([['a', outs.get('a')]])), /b 没有交回输出/);
+  assert.throws(() => collectOutputs(jobs, new Map([['a', outs.get('a').subarray(0, 16)], ['b', outs.get('b')]])), /a 交回 16 字节，应为 24/);
+});
+
 test('分段平均偏差：末位按标准处的 float32 间距算；一段里同号的偏差超门槛判不过，随机正负的同样大小的误差不判', () => {
   assert.equal(ulpOf(1), 2 ** -23);
   assert.equal(ulpOf(0.75), 2 ** -24);
@@ -91,6 +152,10 @@ test('分段平均偏差：末位按标准处的 float32 间距算；一段里�
   assert.equal(ulpBias({ input, ref, test: alt, segments }).fails, 0);
   // 一段里一组都没有算不过（门槛没在查任何东西）
   assert.equal(ulpBias({ input, ref, test: up, segments: [{ lo: 2, hi: 3, bins: 1, max: 1 }] }).fails, 1);
+  // 一段里有小段是空的也算不过：输入只落在 [1e-3, 1) 上，段取到 1000，后两个小段没有组
+  const sparse = ulpBias({ input, ref, test: alt, segments: [{ lo: 1e-3, hi: 1000, bins: 4, max: 0.05 }] });
+  assert.deepEqual([sparse.fails, sparse.segments[0].emptyBins], [1, 2]);
+  assert.equal(a.segments[0].emptyBins, 0);
 });
 
 test('登记表里每个函数在它的 WGSL 文件和标准答案程序里都有，参数个数对得上', async () => {
@@ -110,8 +175,28 @@ test('登记表里每个函数在它的 WGSL 文件和标准答案程序里都�
       for (const [lo, hi] of Array.isArray(r[0]) ? r : [r]) assert.ok(Number.isFinite(lo) && Number.isFinite(hi) && (type === 'dir' ? lo <= hi : lo < hi), f.name);
       if (type === 'dir') assert.ok(r[0] >= -1 && r[1] <= 1, f.name);
     }
-    assert.ok(f.rel <= 1e-4 && f.abs >= 0, f.name);
+    // abs 是一个数，或每个输出分量各一个数
+    assert.ok(f.rel <= 1e-4 && [f.abs].flat().every(a => a >= 0) && (!Array.isArray(f.abs) || f.abs.length === outWidth(f)), f.name);
   }
+});
+
+test('只有反射的电介质高光：两项的 transmission_tint 每一组都是 0，exponent 一项取负、一项取正；别的输入落在建立闭包那一项的范围里', () => {
+  for (const [name, lo, hi] of [['bsdf_microfacet_setup_fresnel_generalized_schlick_reflection', -4, -1.01], ['bsdf_microfacet_setup_fresnel_generalized_schlick_reflection_regular', 0.5, 8]]) {
+    const f = byName(name), w = width(f), a = makeInputs(f, 2000, 1);
+    assert.equal(w, 21, name);
+    for (let g = 0; g < 2000; g++) {
+      const i = a.subarray(g * w, (g + 1) * w);
+      assert.deepEqual([...i.subarray(18, 21)], [0, 0, 0], name);
+      assert.ok(i[14] >= Math.fround(lo) && i[14] <= Math.fround(hi), `${name} exponent ${i[14]}`);
+      assert.ok(Math.abs(Math.hypot(i[0], i[1], i[2]) - 1) < 1e-6 && i[2] >= 0.5 - 1e-6 && Math.abs(Math.hypot(i[3], i[4], i[5]) - 1) < 1e-6 && i[5] >= 0, name);
+      assert.ok(i[6] >= 1.6e-5 * (1 - 1e-6) && i[6] <= 1 && i[7] >= 1.01 * (1 - 1e-6) && i[7] <= 4 * (1 + 1e-6), name);
+    }
+  }
+  // 原来那一项里一组这样的输入也没有
+  const old = byName('bsdf_microfacet_setup_fresnel_generalized_schlick'), b = makeInputs(old, 100_000, 1), wo = width(old);
+  let zero = 0;
+  for (let g = 0; g < 100_000; g++) if (b[g * wo + 18] === 0 && b[g * wo + 19] === 0 && b[g * wo + 20] === 0) zero++;
+  assert.equal(zero, 0);
 });
 
 test('方向输入：由均匀数确定地生成，是单位向量，z 落在登记的范围里', () => {
@@ -181,6 +266,29 @@ test('χ² 检验：p 值与已知值一致，期望过小的箱合并，期望�
   assert.equal(r.dof, 1);
   assert.ok(r.p > 0.5);
   assert.equal(chi2Test([10, 10, 1], [10.5, 10.5, 0]).p, 0);
+  // 期望是负数或不是有限数（概率密度出了负值、NaN）：直接判不过，不让它在合箱时和别的箱抵消掉、连带丢掉真落了样本的箱
+  assert.equal(chi2Test([100, 0, 5], [100, -3, 3]).p, 0);
+  assert.equal(chi2Test([100, 100], [100, NaN]).p, 0);
+});
+
+test('分箱：有效样本的方向不是有限数、是零向量，或落在单位正方形外面，记成坏样本，不悄悄丢掉、也不夹进边上的箱', () => {
+  const dirs = Float32Array.of(0, 0, 1, 1, /* 被拒 */ 9, 9, 9, 0, /* 坏的三个 */ NaN, 0, 1, 1, 0, 0, 0, 1, Infinity, 0, 0, 1, /* 好的 */ 1, 0, 0, 1);
+  const d = binDirections(dirs, 6, 2, 2);
+  assert.equal(d.invalid, 3);
+  assert.deepEqual([...d.observed], [1, 0, 1, 0, 1]);
+  const pts = Float32Array.of(0.25, 0.25, 1, /* 被拒 */ 5, 5, 0, /* 正好在边上算里面 */ 1, 0, 1, 0, 1, 1, /* 坏的四个 */ 1.001, 0.5, 1, 0.5, -0.001, 1, NaN, 0.5, 1, 0.5, Infinity, 1);
+  const g = binGrid(pts, 8, 2, 2);
+  assert.equal(g.invalid, 4);
+  assert.deepEqual([...g.observed], [1, 1, 1, 0, 1]);
+});
+
+test('互易的读数：一组出了非有限数不把前面量到的相对差洗掉，单独计数', () => {
+  const o = Float32Array.of(0.5, 1, 0.3, 0.4, NaN, 1, 0.5, 0.6, 1, 1, 0.7, 0.8, 0, 0, 0.1, 0.2, Infinity, Infinity, 0.9, 0.9);
+  const r = reciprocityOf(o, 5);
+  assert.equal(r.maxRel, 0.5);
+  assert.deepEqual(r.worst.map(x => +x.toFixed(4)), [0.3, 0.4, 0.5, 1]);
+  assert.equal(r.counted, 4);
+  assert.equal(r.nonFinite, 2);
 });
 
 const NEW = [
@@ -207,6 +315,10 @@ const NEW = [
   // 点光、平行光，阴影射线的起点偏移
   'point_light_sample', 'point_light_eval_from_intersection', 'sun_light_sample', 'sun_light_eval_from_intersection',
   'shadow_ray_smooth_surface_offset', 'shadow_ray_offset',
+  // 只有反射的电介质高光那一支、不做能量补偿的两项，原先没登记的四个函数
+  'bsdf_microfacet_setup_fresnel_generalized_schlick_reflection', 'bsdf_microfacet_setup_fresnel_generalized_schlick_reflection_regular',
+  'bsdf_microfacet_setup_fresnel_generalized_schlick_plain', 'bsdf_microfacet_setup_fresnel_f82_tint_plain',
+  'maybe_ensure_valid_specular_reflection', 'average', 'roughness_to_alpha', 'filter_glossy_roughness',
 ];
 
 // 成像一路：像素滤波的滤波函数与建表（宿主一侧），查表与夹取（内核）
@@ -217,6 +329,15 @@ const NEW_IMAGING = [
   'filter_table_read_box', 'filter_table_read_gaussian', 'filter_table_read_blackman_harris', 'film_clamp_light',
 ];
 
+// 预期不过、等定夺的项：采样类条目的 abs 改成只给有相消的输出分量之后露出来的，不为了过去放宽容差。
+// 金属的两项采样：求值是在采出来的方向上算的，两边的方向差在 abs 以内（约 2e-6 到 6e-6），低粗糙度的高光瓣把它放大成求值的
+// 相对差；原来求值跟着方向共用 2e-5 的 abs，这点差一直被兜住。【实测】苹果 M5 Pro（Metal），100 万组、种子 1：
+// 见各项的说明。电介质高光的两项采样求值沿用求值那一项登记的 4 个 ULP，过
+const KNOWN_FAILING = {
+  bsdf_microfacet_sample_ggx: '求值分量的相对差超过 1e-4：8 组不合格，最大 2.93e-4（那一组求值约 7.8e-4），求值所需 abs 1.5e-7',
+  bsdf_microfacet_ggx_sample: '求值分量的相对差超过 1e-4：10 组不合格，最大 4.42e-4（那一组求值约 9.2e-4），求值所需 abs 3.9e-7',
+};
+
 /** 端到端测试的公共前置：缺工具链时跳过（E2E=1 时抛出），返回 null */
 async function e2e(t, opts) {
   try { return await check({ allowFetch: E2E, ...opts }); } catch (e) {
@@ -225,22 +346,32 @@ async function e2e(t, opts) {
   }
 }
 
-test('端到端：每个登记的函数 100 万组随机输入，WGSL 与 Cycles 在容差内一致；同一种子两遍输入字节与结论相同', { timeout: 600_000 }, async t => {
+test('端到端：每个登记的函数 100 万组随机输入，WGSL 与 Cycles 在容差内一致（登记为预期不过的两项除外）；同一种子两遍输入、被测输出与结论相同', { timeout: 600_000 }, async t => {
   const a = await e2e(t, { n: 1_000_000, seed: 1 });
   if (!a) return;
   for (const r of a.results) {
-    t.diagnostic(`${r.name}: groups=${r.groups} maxRel=${r.maxRel.toExponential(3)} maxRelNonTiny=${r.maxRelNonTiny.toExponential(3)} abs=${r.abs.toExponential(2)} fails=${r.fails} nonFinite=${r.nonFinite} 标准全零的组=${(r.zeroRef / r.groups * 100).toFixed(2)}% 不比的组=${(r.skipped / r.groups * 100).toFixed(3)}% 所需abs=${r.needAbs.toExponential(2)}${r.branches ? ` 分支=${Object.entries(r.branches).map(([b, c]) => `${b}:${(c / r.groups * 100).toFixed(2)}%`).join('，')}` : ''}`);
-    // 实测差值要在 abs 的一半以内
-    assert.ok(r.needAbs <= r.abs / 2, `${r.name} 所需 abs ${r.needAbs} 超过登记的 abs 的一半`);
+    t.diagnostic(`${r.name}: groups=${r.groups} maxRel=${r.maxRel.toExponential(3)} maxRelNonTiny=${r.maxRelNonTiny.toExponential(3)} abs=${[...new Set([r.abs].flat())].map(x => x.toExponential(2)).join('/')} fails=${r.fails} nonFinite=${r.nonFinite} 标准全零的组=${(r.zeroRef / r.groups * 100).toFixed(2)}% 不比的组=${(r.skipped / r.groups * 100).toFixed(3)}% 所需abs=${Array.isArray(r.abs) ? r.needAbsBy.map(x => x.toExponential(2)).join('/') : r.needAbs.toExponential(2)}${r.branches ? ` 分支=${Object.entries(r.branches).map(([b, c]) => `${b}:${(c / r.groups * 100).toFixed(2)}%`).join('，')}` : ''}`);
+    const judge = () => {
+      // 实测差值要在 abs 的一半以内（abs 按分量给的逐分量核）
+      assert.ok(r.absOk, `${r.name} 所需 abs ${r.needAbsBy} 超过登记的 abs ${r.abs} 的一半`);
+      assert.ok(r.maxRelNonTiny <= 1e-4, `${r.name} 在绝对容差不兜底的地方相对误差 ${r.maxRelNonTiny}`);
+      assert.equal(r.fails, 0, `${r.name} 不合格：${JSON.stringify(r.worst[0])}`);
+      if (r.bias) assert.equal(r.bias.fails, 0, `${r.name} 分段平均偏差超门槛或有小段是空的：${JSON.stringify(r.bias.segments)}`);
+      assert.equal(functionOk(r), true, r.name);
+    };
     assert.equal(r.groups, byName(r.name).n ?? 1_000_000, r.name);
-    assert.ok(r.maxRelNonTiny <= 1e-4, `${r.name} 在绝对容差不兜底的地方相对误差 ${r.maxRelNonTiny}`);
-    assert.equal(r.fails, 0, `${r.name} 不合格：${JSON.stringify(r.worst[0])}`);
-    if (r.bias) assert.equal(r.bias.fails, 0, `${r.name} 分段平均偏差超门槛：${JSON.stringify(r.bias.segments)}`);
+    // 登记为预期不过的项照样判，判不过记成待办、不算这一遍失败；别的项判不过就是失败
+    if (KNOWN_FAILING[r.name]) await t.test(`${r.name}（预期不过）`, { todo: KNOWN_FAILING[r.name] }, judge);
+    else judge();
   }
-  assert.equal(a.ok, true);
+  // 不过的要正好是登记为预期不过的那几项：多一项是新坏的，少一项是修好了、该从名单里拿掉
+  assert.deepEqual(a.results.filter(r => !functionOk(r)).map(r => r.name), Object.keys(KNOWN_FAILING));
+  assert.equal(a.ok, false);
   assert.equal(a.results.length, FUNCTIONS.length);
   const b = await e2e(t, { n: 1_000_000, seed: 1 });
-  assert.deepEqual(b.results.map(r => [r.name, r.inputSha256, r.fails]), a.results.map(r => [r.name, r.inputSha256, r.fails]));
+  // 两遍的被测输出要逐位相同（摘要相同）：只比结论的话，容差之内的抖动看不出来
+  const digest = x => x.results.map(r => [r.name, r.inputSha256, r.outputSha256, r.fails]);
+  assert.deepEqual(digest(b), digest(a));
   assert.equal(b.ok, a.ok);
 });
 
@@ -261,9 +392,10 @@ test('端到端：故意把一个 WGSL 函数改错一项，报出是哪个函�
     // 一般那一支（exponent ≥ 0）不经它，照旧合格
     ['return (f.x + f.y) * (1.0 / 2.0);', 'return (f.x + f.y) * 0.51;', ['fresnel_dielectric_ccl', 'fresnel_dielectric_ccl_inside', 'generalized_schlick_fresnel', 'microfacet_fresnel_generalized_schlick',
       'bsdf_microfacet_eval_ggx_generalized_schlick', 'bsdf_microfacet_ggx_eval_generalized_schlick', 'bsdf_microfacet_sample_ggx_generalized_schlick', 'bsdf_microfacet_sample_ggx_generalized_schlick_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick'], 2, 1],
-    // 电介质的 F0：(ior − 1)/(ior + 1) 的平方漏掉平方（电介质高光的 (F0, eta) 也经它）。能量补偿那一项也用它（s = (Fss − F0)/(1 − F0)），但改错之后 F0
-    // 总大于 Fss、s 被夹成 0，与对的 s（几个百分点）只在粗糙时差得出 1e-4，10 万组里没有超出的组，所以它不在名单里
-    ['return sqr((ior - 1.0) / (ior + 1.0));', 'return (ior - 1.0) / (ior + 1.0);', ['F0_from_ior', 'principled_specular_f0_eta', 'generalized_schlick_fresnel', 'microfacet_fresnel_generalized_schlick',
+    // 电介质的 F0：(ior − 1)/(ior + 1) 的平方漏掉平方（电介质高光的 (F0, eta) 也经它）。能量补偿也用它（s = (Fss − F0)/(1 − F0)，改错之后 F0
+    // 总大于 Fss、s 被夹成 0）：只有反射的那一项（transmission_tint 全 0、exponent 取负）判得出；建立闭包原来那一项的 transmission_tint
+    // 在 [0, 1] 里取，走不到用 s 的那一支，所以不在名单里
+    ['return sqr((ior - 1.0) / (ior + 1.0));', 'return (ior - 1.0) / (ior + 1.0);', ['F0_from_ior', 'principled_specular_f0_eta', 'generalized_schlick_fresnel', 'microfacet_fresnel_generalized_schlick', 'bsdf_microfacet_setup_fresnel_generalized_schlick_reflection',
       'bsdf_microfacet_eval_ggx_generalized_schlick', 'bsdf_microfacet_ggx_eval_generalized_schlick', 'bsdf_microfacet_sample_ggx_generalized_schlick', 'bsdf_microfacet_sample_ggx_generalized_schlick_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick'], 1, 1],
     // 层间权重：剩下的权重多乘 0.99（标准为 0 的组被测也是 0，最差一组落在标准不为 0 的组上）
     ['return weight * saturate(1.0 - reduce_max(safe_divide_color(layer_albedo, weight)));', 'return 0.99 * weight * saturate(1.0 - reduce_max(safe_divide_color(layer_albedo, weight)));', ['closure_layering_weight'], 6, 3],
@@ -276,6 +408,10 @@ test('端到端：故意把一个 WGSL 函数改错一项，报出是哪个函�
   ]) {
     await breakOne(t, file, src, from, to, expect, nIn, nOut);
   }
+  // 只有反射的电介质高光的能量补偿（transmission_tint 全 0 才走的那一支）：多重反射的菲涅耳里 s 多乘 0.9。只有这一支的两项判得出；
+  // 建立闭包原来那一项的 transmission_tint 在 [0, 1] 里取、走不到这一支，照旧合格（只跑这三项与不做能量补偿的一项）
+  const SETUP = ['bsdf_microfacet_setup_fresnel_generalized_schlick', 'bsdf_microfacet_setup_fresnel_generalized_schlick_reflection', 'bsdf_microfacet_setup_fresnel_generalized_schlick_reflection_regular', 'bsdf_microfacet_setup_fresnel_generalized_schlick_plain'];
+  await breakOne(t, file, src, 'Fss = reflection_tint * (f0 + s * (f90 - f0));', 'Fss = reflection_tint * (f0 + 0.9 * s * (f90 - f0));', SETUP.slice(1, 3), 21, 7, SETUP);
   // 电介质高光的 (F0, eta)：高光等级乘 2 写成乘 2.1；ior < 1 时 eta 漏了取倒数
   const util = 'shaders/util.wgsl', usrc = await readFile(`${CORE}/${util}`, 'utf8');
   await breakOne(t, util, usrc, 'f0 *= 2.0 * specular_ior_level;', 'f0 *= 2.1 * specular_ior_level;', ['principled_specular_f0_eta'], 2, 2);
@@ -493,7 +629,7 @@ test('端到端 χ²：闭包采样的出射方向分布与概率密度配对；
     const r = await gpuOnly(t, () => directionChi2({ source: shaderSource() + CHI2_HELPERS, cases, n: 1_000_000, seed: 1, ...opts }));
     if (!r) return;
     for (const c of r) {
-      t.diagnostic(`${c.name}: χ²=${c.chi2.toFixed(1)} dof=${c.dof} p=${c.p.toExponential(3)} 被拒样本 ${c.lost.observed}（期望 ${c.lost.expected.toFixed(1)}）`);
+      t.diagnostic(`${c.name}: χ²=${c.chi2.toFixed(1)} dof=${c.dof} p=${c.p.toExponential(3)} 被拒样本 ${c.lost.observed}（期望 ${c.lost.expected.toFixed(1)}）；分不进箱的样本 ${c.invalid}`);
       if (c.bad) assert.ok(c.p < level, `${c.name} 应当不过，p=${c.p}`);
       else assert.ok(c.p >= level, `${c.name} 不过：p=${c.p} < ${level}`);
     }
@@ -589,7 +725,7 @@ test('端到端 χ²：面光采样的方向分布与立体角概率密度配对
   const r = await gpuOnly(t, () => gridChi2({ source: shaderSource() + LIGHT_HELPERS, cases, n: 1_000_000, seed: 1, nx: 64, ny: 64, sub: 8 }));
   if (!r) return;
   for (const c of r) {
-    t.diagnostic(`${c.name}: χ²=${c.chi2.toFixed(1)} dof=${c.dof} p=${c.p.toExponential(3)} 被拒（打不中灯或采样点在矩形外）${c.lost.observed}（期望 ${c.lost.expected.toFixed(1)}）`);
+    t.diagnostic(`${c.name}: χ²=${c.chi2.toFixed(1)} dof=${c.dof} p=${c.p.toExponential(3)} 被拒（打不中灯或采样点在矩形外）${c.lost.observed}（期望 ${c.lost.expected.toFixed(1)}）；分不进箱的样本 ${c.invalid}`);
     if (c.bad) { assert.ok(c.p < level, `${c.name} 应当不过，p=${c.p}`); continue; }
     assert.equal(c.lost.observed, 0, `${c.name} 有采样方向打不中灯或采样点落在矩形外`);
     // 极小灯只记读数、不断言分布：立体角约 1e-6 时 rand.x·S 掉到 g2 + g3 的最小浮点间隔以下，采样点在灯面上的位置
@@ -708,7 +844,7 @@ test('端到端 χ²：像素滤波的查表（查宿主一侧建的表）给出
   const r = await gpuOnly(t, () => gridChi2({ source: shaderSource() + FILTER_HELPERS, cases, n: 1_000_000, seed: 1, nx: 64, ny: 1, sub: 64, filterTables: tables }));
   if (!r) return;
   for (const c of r) {
-    t.diagnostic(`${c.name}: χ²=${c.chi2.toFixed(1)} dof=${c.dof} p=${c.p.toExponential(3)} 落在区间外 ${c.lost.observed}（期望 ${c.lost.expected.toFixed(1)}）`);
+    t.diagnostic(`${c.name}: χ²=${c.chi2.toFixed(1)} dof=${c.dof} p=${c.p.toExponential(3)} 落在区间外 ${c.lost.observed}（期望 ${c.lost.expected.toFixed(1)}）；分不进箱的样本 ${c.invalid}`);
     if (c.bad) { assert.ok(c.p < level, `${c.name} 应当不过，p=${c.p}`); continue; }
     assert.ok(c.p >= level, `${c.name} 不过：p=${c.p} < ${level}`);
   }
@@ -751,7 +887,7 @@ test('端到端 χ²：电介质高光与漫反射的采样方向分布与概率
   const r = await gpuOnly(t, () => directionChi2({ source: shaderSource() + PRINCIPLED_HELPERS, cases, n: 1_000_000, seed: 1 }));
   if (!r) return;
   for (const c of r) {
-    t.diagnostic(`${c.name}: χ²=${c.chi2.toFixed(1)} dof=${c.dof} p=${c.p.toExponential(3)} 被拒样本 ${c.lost.observed}（期望 ${c.lost.expected.toFixed(1)}）`);
+    t.diagnostic(`${c.name}: χ²=${c.chi2.toFixed(1)} dof=${c.dof} p=${c.p.toExponential(3)} 被拒样本 ${c.lost.observed}（期望 ${c.lost.expected.toFixed(1)}）；分不进箱的样本 ${c.invalid}`);
     if (c.bad) assert.ok(c.p < level, `${c.name} 应当不过，p=${c.p}`);
     else assert.ok(c.p >= level, `${c.name} 不过：p=${c.p} < ${level}`);
   }
@@ -794,5 +930,6 @@ test('端到端互易：电介质高光与漫反射交换两个方向，BSDF 的
     t.diagnostic(`${c.name}: 最大相对差 ${c.maxRel.toExponential(3)}（参与比较 ${c.counted} 组，最差一组 cos 与两边的值 [${c.worst}]）`);
     if (c.bad) assert.ok(c.maxRel > 1e-4, `${c.name} 应当不互易`);
     else { assert.ok(c.maxRel <= 1e-4, `${c.name} 相对差 ${c.maxRel}`); assert.ok(c.counted > 900_000, c.name); }
+    assert.equal(c.nonFinite, 0, `${c.name} 有 ${c.nonFinite} 组出了非有限数`);
   }
 });

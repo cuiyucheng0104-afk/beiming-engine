@@ -3,7 +3,8 @@
 // 函数在真显卡上算（被测），逐个比，报出不合格的函数、输入和差值。报告写到 out/report.json。
 // 登记 host 的几项（宿主一侧照 Cycles 移植的 Rust，像素滤波建表）被测的是 core-render fncheck-host，要 cargo 现编。
 //   node beiming/sources/core/fncheck/run.mjs [函数名…] [--n 1000000] [--seed 1]
-// 退出码：0 全部合格；4 有函数不合格；3 缺工具链（git、C++ 编译器、网络、硬件 WebGPU）。
+// 退出码：0 全部合格；4 有函数不合格；3 缺工具链（git、C++ 编译器、网络、硬件 WebGPU）。合格照 functionOk。
+// 这里只做逐组比与分段平均偏差；采样一类的统计检验（χ²、反照率、互易、辐照度，checks.mjs）只在 fncheck.test.mjs 里跑，命令行不带。
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -104,14 +105,20 @@ export async function check({ names = FUNCTIONS.map(f => f.name), n = 1_000_000,
       rel: j.f.rel,
       abs: j.f.abs,
       inputSha256: createHash('sha256').update(j.input).digest('hex'),
+      // 被测一侧（显卡或宿主）原始输出的摘要：同一种子两遍要逐位相同，只比结论会把容差之内的抖动放过去
+      outputSha256: createHash('sha256').update(new Uint8Array(test.buffer, test.byteOffset, test.byteLength)).digest('hex'),
       ...(j.f.host && { tested: 'host' }),
       ...(j.f.branch && { branches: branchCounts(j.f, j.input, j.n) }),
       ...compare({ input: j.input, nIn: width(j.f), ref, test, nOut: outWidth(j.f), rel: j.f.rel, abs: j.f.abs, skip: j.f.skip }),
       ...(j.f.ulpBias && { bias: ulpBias({ input: j.input, ref, test, segments: j.f.ulpBias, nIn: width(j.f), nOut: outWidth(j.f), of: j.f.biasOf }) }),
     };
   });
-  return { ok: results.every(r => r.fails === 0 && !r.bias?.fails), n, seed, cycles: { tag: TAG, commit: COMMIT }, platform: `${process.platform}-${process.arch}`, adapter: gpu.adapter, results };
+  return { ok: results.every(functionOk), n, seed, cycles: { tag: TAG, commit: COMMIT }, platform: `${process.platform}-${process.arch}`, adapter: gpu.adapter, results };
 }
+
+/** 第 1 级一个函数这一遍过没过（登记表文件头的判据，命令行与测试都照它）：逐组全合格、实测差值在登记的 abs 的一半以内、
+ *  abs 不兜底的地方相对误差不超过 1e-4、分段平均偏差不超门槛 */
+export const functionOk = r => r.fails === 0 && r.absOk && r.maxRelNonTiny <= 1e-4 && !r.bias?.fails;
 
 export const command = defineCommand({
   name: 'fncheck',
@@ -134,13 +141,13 @@ export const command = defineCommand({
     const file = path.join(OUT, 'report.json');
     fs.writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
     for (const r of report.results) {
-      ctx.out(`${r.fails || r.bias?.fails ? '✗' : '✓'} ${r.name.padEnd(38)} 组数 ${r.groups}  最大相对误差 ${r.maxRel.toExponential(2)}（abs 不兜底处 ${r.maxRelNonTiny.toExponential(2)}）  不合格 ${r.fails}  非有限 ${r.nonFinite}  标准全零 ${r.zeroRef}  不比 ${r.skipped}  所需 abs ${r.needAbs.toExponential(2)}`);
+      ctx.out(`${functionOk(r) ? '✓' : '✗'} ${r.name.padEnd(38)} 组数 ${r.groups}  最大相对误差 ${r.maxRel.toExponential(2)}（abs 不兜底处 ${r.maxRelNonTiny.toExponential(2)}）  不合格 ${r.fails}  非有限 ${r.nonFinite}  标准全零 ${r.zeroRef}  不比 ${r.skipped}  所需 abs ${r.needAbs.toExponential(2)}${r.absOk ? '' : '（超过登记的 abs 的一半）'}`);
       if (r.branches) ctx.out(`    分支：${Object.entries(r.branches).map(([b, c]) => `${b} ${(c / r.groups * 100).toFixed(2)}%`).join('，')}`);
       if (r.bias) ctx.out(`    分段平均偏差（末位）：${r.bias.segments.map(s => `[${s.lo}, ${s.hi}) 最大 ${s.worst.toFixed(3)}（门槛 ${s.max}，在 [${s.worstBin.map(x => x.toPrecision(3)).join(', ')})）${Math.abs(s.worst) <= s.max ? '' : '✗'}`).join('；')}`);
       if (r.fails) ctx.out(`    最差一组：下标 ${r.worst[0].index}  输入 [${r.worst[0].input}]  标准 [${r.worst[0].ref}]  被测 [${r.worst[0].test}]  相对误差 ${r.worst[0].relErr}`);
     }
     ctx.out(`报告：${file}`);
-    const bad = report.results.filter(r => r.fails || r.bias?.fails).map(r => r.name);
+    const bad = report.results.filter(r => !functionOk(r)).map(r => r.name);
     return { data: report, outputs: [{ path: file, kind: 'report' }], ...(bad.length && { error: { code: 'contract.fncheck', message: `不合格：${bad.join('、')}`, hint: `逐组明细见 ${file}` } }) };
   },
 });

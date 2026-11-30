@@ -55,7 +55,7 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgrou
 `;
 }
 
-const PAGE = `<!doctype html><meta charset="utf-8"><script>
+export const PAGE = `<!doctype html><meta charset="utf-8"><script>
 window.runAll = async jobs => {
   const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
   if (!adapter || adapter.info?.isFallbackAdapter) return { error: 'no-adapter' };
@@ -69,9 +69,12 @@ window.runAll = async jobs => {
   const lutB = device.createBuffer({ size: lut.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(lutB, 0, lut);
   for (const j of jobs) {
-    const input = await (await fetch('/in/' + j.name)).arrayBuffer();
+    const got = await fetch('/in/' + j.name);
+    if (!got.ok) return { error: j.name + ' 的输入没取到：HTTP ' + got.status };
+    const input = await got.arrayBuffer();
     const outBytes = j.n * j.nOut * 4;
-    device.pushErrorScope('validation');
+    // 三种错误域都接：显存不够、驱动内部出错时不报的话，读回的是全零或上一项的残留
+    for (const k of ['internal', 'out-of-memory', 'validation']) device.pushErrorScope(k);
     const module = device.createShaderModule({ code: j.code });
     const errs = (await module.getCompilationInfo()).messages.filter(m => m.type === 'error');
     if (errs.length) return { error: j.name + ' 编不过：' + errs.map(m => m.lineNum + ':' + m.linePos + ' ' + m.message).join('；') };
@@ -88,17 +91,29 @@ window.runAll = async jobs => {
     pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(x, y); pass.end();
     enc.copyBufferToBuffer(outB, 0, rb, 0, outBytes);
     device.queue.submit([enc.finish()]);
-    const err = await device.popErrorScope();
-    if (err) return { error: j.name + '：' + err.message };
+    const scoped = (await Promise.all([0, 1, 2].map(() => device.popErrorScope()))).filter(Boolean);
+    if (scoped.length) return { error: j.name + '：' + scoped.map(e => e.message).join('；') };
     await rb.mapAsync(GPUMapMode.READ);
     const out = rb.getMappedRange().slice(0);
     rb.unmap(); inB.destroy(); outB.destroy(); rb.destroy();
-    await fetch('/out/' + j.name, { method: 'POST', body: out });
+    const put = await fetch('/out/' + j.name, { method: 'POST', body: out });
+    if (!put.ok) return { error: j.name + ' 的输出没交回去：HTTP ' + put.status };
   }
   const { vendor, architecture, device: dev, description } = adapter.info;
   return { adapter: { vendor, architecture, device: dev, description } };
 };
 </script>`;
+
+/** 页面交回来的各项输出（outs：项名 → Buffer）转成 Float32Array，与 jobs 同序。少一项、字节数不是 n × nOut × 4 都拒收：
+ *  读回被截断时拿短的那一份去比，等于只比了前面一截 */
+export function collectOutputs(jobs, outs) {
+  return jobs.map(j => {
+    const b = outs.get(j.name), want = j.n * j.nOut * 4;
+    if (!b) throw new Error(`WebGPU：${j.name} 没有交回输出`);
+    if (b.length !== want) throw new Error(`WebGPU：${j.name} 交回 ${b.length} 字节，应为 ${want}`);
+    return new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.length));
+  });
+}
 
 // Linux 上无头 Chrome 默认不开 WebGPU。只加 --enable-unsafe-webgpu 拿到的是软件适配器，再加 Vulkan 才是真显卡（NVIDIA 上实测）
 const WEBGPU_ARGS = process.platform === 'linux' ? ['--enable-unsafe-webgpu', '--enable-features=Vulkan'] : [];
@@ -134,10 +149,7 @@ export async function runGpu(jobs, { filterTables } = {}) {
     const r = await page.evaluate(js => globalThis.runAll(js), jobs.map(({ name, code, n, nOut }) => ({ name, code, n, nOut })));
     if (r.error === 'no-adapter') throw missing('没有硬件 WebGPU 适配器（软件渲染没有 WebGPU）');
     if (r.error) throw new Error(`WebGPU：${r.error}`);
-    return {
-      adapter: r.adapter,
-      outputs: jobs.map(j => { const b = outs.get(j.name); return new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.length)); }),
-    };
+    return { adapter: r.adapter, outputs: collectOutputs(jobs, outs) };
   } finally {
     await browser?.close();
     srv.close();

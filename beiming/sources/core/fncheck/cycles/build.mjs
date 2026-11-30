@@ -115,9 +115,11 @@ export function buildRef(opts) {
   const key = createHash('sha256').update([cxx, COMMIT, ...flags, fs.readFileSync(cpp, 'utf8'), fs.readFileSync(path.join(HERE, 'ref_imaging.h'), 'utf8'), filter, fs.readFileSync(path.join(HERE, 'shim/tbb/spin_mutex.h'), 'utf8'), fs.readFileSync(path.join(HERE, 'shim/atomic_ops.h'), 'utf8')].join('\0')).digest('hex').slice(0, 16);
   const bin = path.join(OUT, `cycles-ref-${key}`);
   if (!fs.existsSync(bin)) {
-    const r = sh(cxx, [...flags, ...sources, '-o', `${bin}.tmp`], { encoding: 'utf8' });
+    // 临时文件带本进程号：几个进程同时冷编（并行的测试文件）时各写各的，不会一个写到一半被另一个改名拿走
+    const tmp = `${bin}.${process.pid}.tmp`;
+    const r = sh(cxx, [...flags, ...sources, '-o', tmp], { encoding: 'utf8' });
     if (r.status !== 0) throw new Error(`标准答案程序编不过（${cxx}）：\n${r.stderr}`);
-    fs.renameSync(`${bin}.tmp`, bin);
+    fs.renameSync(tmp, bin);
   }
   return bin;
 }
