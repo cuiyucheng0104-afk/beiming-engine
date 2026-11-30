@@ -216,6 +216,7 @@
 - O3 新增 `still.match`，调用方可按灰度误差定位最佳与分离次优帧，并可核验有充分重叠的整像素平移。 (#259)
 - O2 新增 `beat.onset-hit`、`pitch.f0` 和 `av.same-frame`，调用方可复算起音命中及随机基线、独唱基频和逐帧声画同步。 (#253)
 - T21 登记 25 张 M4 后候选卡的来源和对应考题。O11 为 Three 与 Blender 增加独立场景探针入口，并可按镜头配置写入逐帧元数据。C13 增加角色、生物与植被的 388 条挂卡参考及 126 条汇总索引，供选卡和标定时检索。 (#245)
+- 仓库规范检查新增 `render.sine-hash`：拦住新增的正弦哈希（fract 套 sin 乘 43758.5453 一类的大常数，GLSL、WGSL、JS、TS、Rust 都认），这种写法在不同显卡上结果不同，同一段代码会出不同画面；报错提示改用 `engine/offscreen/tsl/noise.js` 或 `engine/look/glsl.js` 的 `HASH_NOISE` 整数哈希。存量 19 个文件（21 处）登记在 `tools/repo-check/rules/render/sine-hash.baseline.json`，只减不增，不改存量代码、不影响现有画面；`cases/`、注释、文档与数据文件不扫。
 
 ### Changed
 - 合规与环境工具共用 Node 参数错误诊断和原样帮助标志检查，保留各命令的参数口径。
