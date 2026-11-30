@@ -571,6 +571,31 @@ test('framecrc 显示尺寸解析一致：缺少已解码帧记录时 onTwosCade
   }
 });
 
+test('样本像 MPEG-TS 同步字节的 WAV：audioLoudness 仍按 WAV 读出响度', { skip: !HAS_MEDIA_TOOLS && '环境缺少音视频工具' }, async () => {
+  // 1 kHz 正弦（48 帧一个周期），每 24 帧把一个样本的最低字节改成 0x47：0x47 每 192 字节出现一次，正是 M2TS 的包长；
+  // 不写明输入格式时 FFmpeg 9 把这个文件识别成 mpegts
+  const frames = 48000, data = Buffer.alloc(frames * 8);
+  for (let i = 0; i < frames; i++) {
+    data.writeFloatLE(0.25 * Math.sin(2 * Math.PI * i / 48), i * 8);
+    if (i % 24 === 5) data[i * 8] = 0x47;
+    data.copy(data, i * 8 + 4, i * 8, i * 8 + 4);
+  }
+  const head = Buffer.alloc(44);
+  head.write('RIFF', 0, 'latin1'); head.writeUInt32LE(36 + data.length, 4); head.write('WAVEfmt ', 8, 'latin1');
+  head.writeUInt32LE(16, 16); head.writeUInt16LE(3, 20); head.writeUInt16LE(2, 22); head.writeUInt32LE(48000, 24);
+  head.writeUInt32LE(48000 * 8, 28); head.writeUInt16LE(8, 32); head.writeUInt16LE(32, 34);
+  head.write('data', 36, 'latin1'); head.writeUInt32LE(data.length, 40);
+  const dir = mkdtempSync(join(tmpdir(), 'bm-wav-sync-'));
+  try {
+    const file = join(dir, 'tone.wav');
+    writeFileSync(file, Buffer.concat([head, data]));
+    const loud = await audioLoudness(file);
+    assert.ok(Math.abs(loud.value - -12) < 0.5, JSON.stringify(loud));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('指标模块内所有子进程调用均显式传入 windowsHide: true', () => {
   const files = readdirSync(METRICS_DIR).filter(name => name.endsWith('.mjs') && !name.endsWith('.test.mjs'));
   const violations = [];

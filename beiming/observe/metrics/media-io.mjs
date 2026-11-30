@@ -1,6 +1,7 @@
 // 音视频观察指标共用的内部媒体进程封装、流头探测与逐帧读取模块。
 import { Buffer } from 'node:buffer';
 import { spawn } from 'node:child_process';
+import { closeSync, openSync, readSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { env } from 'node:process';
 import { createInterface } from 'node:readline';
@@ -9,6 +10,22 @@ const STDERR_TAIL = 8192;
 const MAX_Y4M_LINE = 4096;
 
 export const FFMPEG_DECODE_ARGS = Object.freeze(['-nostdin', '-hide_banner', '-v', 'error', '-xerror']);
+
+/**
+ * 文件头是 WAV 时返回 ['-f', 'wav']（放在 -i 前面），其余返回空数组。
+ * 样本按 192 字节周期重复、且周期里恰好有一个字节是 0x47 的 WAV（例如某些幅度的 1 kHz 正弦）
+ * 像一串 MPEG-TS 同步字节，FFmpeg 9 会把它自动识别成 mpegts 而读不出来，所以读 WAV 时把格式写明。
+ */
+export function wavInputArgs(file) {
+  const head = Buffer.alloc(12);
+  try {
+    const fd = openSync(file, 'r');
+    try { readSync(fd, head, 0, 12, 0); } finally { closeSync(fd); }
+  } catch {
+    return [];
+  }
+  return /^(RIFF|RF64|BW64)[^]{4}WAVE$/.test(head.toString('latin1')) ? ['-f', 'wav'] : [];
+}
 
 /** 解析 ffmpeg / ffprobe 可执行路径：优先取对应环境变量，未设或空白时回落默认命令名。 */
 export function resolveMediaTool(tool) {

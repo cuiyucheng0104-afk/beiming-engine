@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { create as createEncode } from '../../cards/delivery/encode/comp.mjs';
+import { wavInputArgs } from '../../observe/metrics/media-io.mjs';
 
 export const SAMPLE_RATE = 48000;
 
@@ -131,7 +132,7 @@ export async function encodeRawFramesStream({
   let audioIdx = null;
   let chapterIdx = null;
   if (audioPath) {
-    args.push('-i', resolve(audioPath));
+    args.push(...wavInputArgs(audioPath), '-i', resolve(audioPath));
     audioIdx = nextInput++;
   }
   if (chaptersPath) {
@@ -205,7 +206,7 @@ export function decodeSelectedFramesRgb(filePath, frameIndices, [width, height])
   const raw = runFfmpegSync([
     '-i', resolve(filePath),
     '-vf', `select='${expr}',format=rgba`,
-    '-vsync', '0',
+    '-fps_mode', 'passthrough',
     '-f', 'rawvideo', '-pix_fmt', 'rgba', '-',
   ], { maxBuffer: unique.length * width * height * 4 + 1024 * 1024 });
   const stride = width * height * 4;
@@ -248,7 +249,7 @@ export function decodeSelectedFramesGray(filePath, frameIndices, [width, height]
   const raw = runFfmpegSync([
     '-i', resolve(filePath),
     '-vf', `select='${expr}',format=gray`,
-    '-vsync', '0',
+    '-fps_mode', 'passthrough',
     '-f', 'rawvideo', '-pix_fmt', 'gray', '-',
   ], { maxBuffer: unique.length * width * height + 1024 * 1024 });
   const stride = width * height;
@@ -270,7 +271,7 @@ export async function scanCroppedGrayFramesAsync(filePath, { x, y, width, height
     '-nostdin', '-hide_banner', '-v', 'error',
     '-i', resolve(filePath),
     '-vf', `format=gray,crop=${width}:${height}:${x}:${y}`,
-    '-vsync', '0',
+    '-fps_mode', 'passthrough',
     '-f', 'rawvideo', '-pix_fmt', 'gray', '-',
   ];
   const child = spawn(ffmpegBin(), args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
@@ -316,7 +317,7 @@ export async function scanCroppedGrayFramesAsync(filePath, { x, y, width, height
 /** 解码音轨为 48 kHz 单声道 Float32Array（用于包络/低频重击/旁白起收声量测） */
 export function decodeAudioMono48k(filePath) {
   const raw = runFfmpegSync([
-    '-i', resolve(filePath),
+    ...wavInputArgs(filePath), '-i', resolve(filePath),
     '-map', '0:a:0',
     '-ar', String(SAMPLE_RATE),
     '-ac', '1',

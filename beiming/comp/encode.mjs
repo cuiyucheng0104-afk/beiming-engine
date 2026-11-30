@@ -71,7 +71,7 @@ export function encodeCommand({ graph, outputs, audioPath, tier = 'final', hwEnc
     : `[${graph.label}]${SETPARAMS}[${labels[0]}]`;
   const args = ['-hide_banner', '-nostdin', '-v', 'error', '-y', ...graph.inputs.flat()];
   const audioIndex = graph.inputs.length;
-  if (audioPath) args.push('-i', audioPath);
+  if (audioPath) args.push('-f', 'wav', '-i', audioPath);
   args.push('-filter_complex', `${graph.filter};${split}`);
   outputs.forEach((o, i) => {
     args.push('-map', `[${labels[i]}]`);
@@ -105,7 +105,7 @@ async function encodeToSinks({ graph, outputs, audioPath, tier, hwEncoder, timeo
     for (const output of outputs) {
       const args = ['-hide_banner', '-nostdin', '-v', 'error', '-f', 'rawvideo', '-pixel_format', 'yuv420p',
         '-video_size', graph.size.join('x'), '-framerate', fps, '-i', 'pipe:0'];
-      if (audioPath) args.push('-i', audioPath);
+      if (audioPath) args.push('-f', 'wav', '-i', audioPath);
       args.push('-map', '0:v:0');
       if (audioPath) args.push('-map', '1:a:0');
       args.push('-vf', `setsar=1,${SETPARAMS}`, ...outputArgs({ preset: output.preset, fps, tier, hwEncoder, audio: Boolean(audioPath) }));

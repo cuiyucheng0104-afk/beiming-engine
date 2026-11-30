@@ -12,6 +12,7 @@
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadContracts } from '../kernel/contracts/validate.mjs';
+import { wavInputArgs } from '../observe/metrics/media-io.mjs';
 import { audioMuxArgs, PRESETS } from './encode.mjs';
 import { FOLEY_VOICES, noise, SAMPLE_RATE } from './foley.mjs';
 import { CompError, bad, parseFps, runTool, tools } from './stitch.mjs';
@@ -283,7 +284,7 @@ export function readWav(buf) {
 
 /** 用 ffmpeg ebur128 量一个文件（第一条音频流）：{ integrated: LUFS, truePeak: dBTP }；全零的 truePeak 是 −Infinity */
 export function measureLoudness(file, { timeoutMs } = {}) {
-  const { stderr } = runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-nostats', '-i', file, '-map', '0:a:0',
+  const { stderr } = runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-nostats', ...wavInputArgs(file), '-i', file, '-map', '0:a:0',
     '-af', 'ebur128=peak=true', '-f', 'null', '-'], { timeoutMs, what: `量响度 ${file}` });
   const summary = stderr.slice(stderr.lastIndexOf('Summary:'));
   const i = /\bI:\s*(-?[\d.]+|-inf|nan)\s*LUFS/.exec(summary);
@@ -340,7 +341,7 @@ export function masterAudio(mix, workDir, { loudness = -14, truePeak = -1, timeo
   function limitOnce(step, prefilter = '', timing = 'attack=5:release=50') {
     const pre = join(workDir, 'gain.wav');
     writeFileSync(pre, writeWav(scaled(mix, db(gainDb))));
-    runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-i', pre,
+    runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-f', 'wav', '-i', pre,
       '-af', `${prefilter}aresample=${SAMPLE_RATE * OVERSAMPLE},alimiter=limit=${limit.toFixed(6)}:${timing}:level=false:latency=true,aresample=${SAMPLE_RATE}`,
       '-c:a', 'pcm_f32le', '-ar', String(SAMPLE_RATE), '-ac', String(CHANNELS), '-bitexact', '-map_metadata', '-1', candidatePath], { timeoutMs, what: '限制器' });
     last = measureLoudness(candidatePath, { timeoutMs });
@@ -367,7 +368,7 @@ export function masterAudio(mix, workDir, { loudness = -14, truePeak = -1, timeo
   for (let attempt = 0; ; attempt++) {
     const levels = [PRESETS['h264-crf14-bt709'], PRESETS.web].map((preset) => {
       const file = join(workDir, `aac-${preset.audioBitrate}.mp4`);
-      runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-i', candidatePath,
+      runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-f', 'wav', '-i', candidatePath,
         ...audioMuxArgs(preset), file], { timeoutMs, what: 'AAC 预检' });
       return measureAac(file, { timeoutMs });
     });

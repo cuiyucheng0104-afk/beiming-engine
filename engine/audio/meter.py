@@ -132,11 +132,22 @@ def _budget(path):
         return 1800.0
 
 
+def _wav_input_args(path):
+    """文件头是 WAV 时返回 ['-f', 'wav']（放在 -i 前面）。样本按 192 字节周期重复、周期里恰好有一个字节是 0x47 的 WAV
+    （例如某些幅度的 1 kHz 正弦）像一串 MPEG-TS 同步字节，FFmpeg 9 会把它自动识别成 mpegts 而读不出来"""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(12)
+    except OSError:
+        return []
+    return ['-f', 'wav'] if head[:4] in (b'RIFF', b'RF64', b'BW64') and head[8:12] == b'WAVE' else []
+
+
 def _ffmpeg(path, af):
     """跑一遍只测量的 ffmpeg，返回 stderr 文本（UTF-8 解码，坏字节替换掉）；超时或被打断时连同 ffmpeg 一起结束"""
     t = _budget(path)
     try:
-        r = _run([_ffmpeg_bin(), '-hide_banner', '-nostats', '-i', path, '-vn', '-af', af, '-f', 'null', '-'],
+        r = _run([_ffmpeg_bin(), '-hide_banner', '-nostats', *_wav_input_args(path), '-i', path, '-vn', '-af', af, '-f', 'null', '-'],
                  capture_output=True, encoding='utf-8', errors='replace', timeout=t)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f'ffmpeg 测量超过 {t:.0f} 秒没有结束（已结束它）：{path}') from None
