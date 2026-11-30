@@ -195,6 +195,7 @@ from math import dist
 from pathlib import Path
 from types import SimpleNamespace
 import bpy
+import numpy as np
 
 source, out, raw = sys.argv[sys.argv.index('--') + 1:]
 sys.path.insert(0, source)
@@ -244,7 +245,12 @@ def render(f):
     path = Path(out) / 'frame.png'
     scene.render.filepath = str(path)
     bpy.ops.render.render(write_still=True)
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    # 哈希解码后的像素：PNG 文本块里有出图时刻（到秒）和 Cycles 渲染耗时，关掉印记也去不掉 Cycles 计时块
+    image = bpy.data.images.load(str(path), check_existing=False)
+    pixels = np.empty(len(image.pixels), np.float32)
+    image.pixels.foreach_get(pixels)
+    bpy.data.images.remove(image)
+    return hashlib.sha256(pixels.tobytes()).hexdigest()
 
 forward = {f: render(f) for f in frames}
 reverse = {f: render(f) for f in reversed(frames)}
@@ -263,5 +269,5 @@ print('CHOREO_RESULT ' + json.dumps(dict(forward=forward, reverse=reverse, event
   assert.equal(Object.keys(forward).length, 5);
   assert.equal(new Set(Object.values(forward)).size, 5, '合成镜头确实在变化');
   assert.deepEqual(forward, reverse);
-  t.diagnostic('Blender 5.2 CPU Cycles：5/5 帧正序和逆序 PNG 哈希相同');
+  t.diagnostic('Blender 5.2 CPU Cycles：5/5 帧正序和逆序像素哈希相同');
 });
