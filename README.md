@@ -2,6 +2,8 @@
 
 # 北冥引擎 · Beiming Engine
 
+简体中文 · [English](README.en.md)
+
 **代码即影片。**
 
 四条出片路线，97 部点开即播的成片，一套给 agent 用的制片接口（开发中）。
@@ -143,7 +145,7 @@ npm run cases:restore -- style-02-watercolor --source-only # 只还原源码到 
 ```sh
 node beiming/api/cli.mjs issue-token --data-dir out/.beiming-api                # 签发账户令牌，只输出这一次
 node beiming/api/cli.mjs serve --data-dir out/.beiming-api --port 8787          # 起服务，默认只监听本机；占用这个终端，下面的命令另开一个
-export BEIMING_API_URL=http://127.0.0.1:8787 BEIMING_API_TOKEN=第一步输出的令牌   # PowerShell 用 $env:NAME = '值'
+export BEIMING_API_URL=http://127.0.0.1:8787 BEIMING_API_TOKEN=bma_xxxx         # 把 bma_xxxx 换成第一步输出的令牌；PowerShell 用 $env:NAME = '值'
 node beiming/api/cli.mjs --list-verbs                                           # 列出全部动词
 node beiming/api/cli.mjs mcp                                                    # 把同一组动词提供成 MCP 工具
 ```
