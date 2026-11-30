@@ -374,6 +374,27 @@ window.READY = true;
   } finally { m.cleanup(); }
 });
 
+test('时间超采样硬切（--samples 4 --shutter 1）：成片的硬切前一帧只有当前镜头，切点帧只有下一镜头（采集入口把输出帧号交给页面）', { skip, timeout: 180000 }, async () => {
+  const m = miniRepo(null, 'cut');
+  try {
+    fs.mkdirSync(m.film, { recursive: true });
+    // 页面按帧号切镜头：第 0–1 帧全黑，第 2 帧起全白。没收到输出帧号就按样本时刻四舍五入（硬切前一帧后半段的样本会落到下一镜）
+    writeFileSync(join(m.film, 'index.html'), `<!doctype html><meta charset="utf-8"><style>html,body{margin:0;background:#000}canvas{display:block}</style>
+<canvas id="c"></canvas><script>
+const c = document.getElementById('c'); c.width = 64; c.height = 64; const g = c.getContext('2d');
+window.DUR = 4 / 24; window.FPS = 24;
+window.render = (t, o) => { g.fillStyle = (o?.frame ?? Math.round(t * 24)) >= 2 ? '#fff' : '#000'; g.fillRect(0, 0, 64, 64); };
+window.READY = true;
+</script>`);
+    const out = join(m.base, 'cut.mp4');
+    const r = await run(m.script('video.mjs'), [m.film, '--size', '64x64', '--capture', 'yuv420', '--samples', '4', '--shutter', '1', '--out', out, '--progress', 'none'], { cwd: m.repo });
+    assert.equal(r.code, 0, r.log);
+    const buf = execFileSync('ffmpeg', ['-v', 'error', '-i', out, '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], { maxBuffer: 1 << 24 });
+    const mid = f => buf[f * 64 * 64 + 32 * 64 + 32];
+    assert.deepEqual([0, 1, 2, 3].map(f => (mid(f) < 40 ? '黑' : mid(f) > 215 ? '白' : `灰 ${mid(f)}`)), ['黑', '黑', '白', '白']);
+  } finally { m.cleanup(); }
+});
+
 test('daemon.mjs + still.mjs --daemon：常驻热浏览器复用、源文件改动自动热重载与干净停机', { skip, timeout: 180000 }, async () => {
   const m = miniRepo(null, 'hot');
   const stateFile = join(m.base, 'daemon-state.json');

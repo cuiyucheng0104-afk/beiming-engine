@@ -33,7 +33,7 @@ node engine/render/video.mjs films/x                          # 出到 films/x/o
 | 字段 | 要求 |
 |---|---|
 | `window.DUR` | 必选。片长（秒），有限正数；帧数 = `round(DUR × fps)`，要等于 film.json 的 `output.frameCount`（不等退出 4） |
-| `window.render(t)` | 必选。把画面画到时刻 `t`（秒），可同步也可返回 Promise。**必须确定**：只依赖 `t`，任意帧可单独、乱序重渲 |
+| `window.render(t)` | 必选。把画面画到时刻 `t`（秒），可同步也可返回 Promise。**必须确定**：只依赖 `t`，任意帧可单独、乱序重渲。时间超采样（`--samples` 大于 1）按帧号出片时，渲染器调的是 `render(样本时刻, { frame: 输出帧号 })`：按帧切镜头的页面用 `frame` 选镜头，硬切前一帧的曝光才不会混进下一镜（`engine/stage/film.js` 已处理）；不认第二个参数的页面照旧 |
 | `window.READY` | 必选。贴图、字体、着色器都就绪后置 `true`；上限 180 秒（`--ready-timeout`），15 秒还没好先打印已看到的报错与没回来的请求 |
 | `window.FPS` | 可选。页面按什么帧率量化一拍二 / 一拍三；不写按 24。与请求的帧率不同退出 4（`--any-fps` 放行并记警告）。**帧率自适应的页面**（跟着交付档位走，例如竖屏 30 fps）写 `window.FPS = window.__RENDER?.fps ?? 24`：只读 `__RENDER.fps` 而不声明 `window.FPS` 时，渲染器仍按 24 核对 |
 | `window.TEXTS(t)` | 推荐。该时刻画面上的文字：`[{ text, box: [x, y, w, h], alpha, font }]`（画布像素、0–1 不透明度、CSS 字体串）。QA 用它查安全区、停留、对比度与缺字。旧写法 `{ id, text, x0, y0, x1, y1 }` 仍认，但会提示补 `alpha`、`font`；`still.mjs --texts` 逐张读回核对 |

@@ -5,7 +5,9 @@
 //   bt709Yuv420ToRgb(yuv, w, h)          Node 端逆变换参考实现：有限范围 BT.709 yuv420p → RGB24（单测核对色度与灰阶）
 //   rawYuvInputArgs(w, h, fps)           FFmpeg 裸 yuv420p 管道输入参数（带 tv / bt709 四项色彩标记）
 //   captureGpuFrame(film, t, opts)       在页面内跑 render(t)（samples > 1 时在线性光下累积子帧运动模糊），并在 WebGL2 中直接
-//                                        输出 yuv420p 裸流或 png/jpeg Buffer；默认 samples=1 且非 yuv420 时外层仍走原 capture 路径
+//                                        输出 yuv420p 裸流或 png/jpeg Buffer；默认 samples=1 且非 yuv420 时外层仍走原 capture 路径。
+//                                        opts.frame（输出帧号）在 samples > 1 时随每个样本交给页面：render(样本时刻, { frame })，
+//                                        页面按它选镜头，硬切前一帧的曝光不混进下一镜；单样本只调 render(t)
 import { RenderError } from './errors.mjs';
 
 const clampByte = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
@@ -93,7 +95,7 @@ export function exposureTimes(t, samples, shutter, fps, dur) {
 
 // 注入页面的惰性单例渲染合成与色彩转换代码（完全在浏览器沙盒内运行，不触发任何网络请求）
 async function browserCaptureStep(arg) {
-  const { times, format, quality, settle, w, h } = arg;
+  const { times, format, quality, settle, w, h, frame } = arg;
   const state = (window.__BEIMING_GPU_CAPTURE ??= (() => {
     const glCanvas = document.createElement('canvas');
     glCanvas.width = 16;
@@ -413,7 +415,8 @@ async function browserCaptureStep(arg) {
 
   const end = arg.phase === 'first' ? 1 : count;
   for (let s = arg.phase === 'remaining' ? 1 : 0; s < end; s++) {
-    await window.render(times[s]);
+    if (count > 1 && frame != null) await window.render(times[s], { frame });   // 样本属于哪个输出帧：页面按它选镜头
+    else await window.render(times[s]);
     if (settle === 'raf2') await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
     compositeDomCanvases();
     if (count > 1) {
@@ -531,7 +534,7 @@ async function browserCaptureStep(arg) {
  */
 export async function captureGpuFrame(film, t, {
   w, h, format = 'yuv420', quality = 95, samples = 1, shutter = 0.5, fps = 24, dur = Infinity,
-  timeoutMs = 60000, settle = 'none', where = `t=${t}`, signal, afterFirstSample,
+  timeoutMs = 60000, settle = 'none', where = `t=${t}`, signal, afterFirstSample, frame = null,
 } = {}) {
   film.check();
   if (signal?.aborted) throw signal.reason;
@@ -550,7 +553,7 @@ export async function captureGpuFrame(film, t, {
   try {
     // 注意：绝不把长生命周期永不决议的 film.failed 直接放进每帧 Promise.race，
     // 否则 V8 会在 film.failed 的内部反应链上永久挂载每帧 4.15MB 的 PromiseResult 造成 20GB 内存泄漏。
-    const args = { times: exposureTimes(t, samples, shutter, fps, dur), format, quality, settle, w, h };
+    const args = { times: exposureTimes(t, samples, shutter, fps, dur), format, quality, settle, w, h, frame };
     // 第一子帧对应时间轴的整数帧；在继续曝光前采文字和投影，保留 GPU 已累积的颜色。
     if (samples > 1 && afterFirstSample) {
       await Promise.race([film.page.evaluate(browserCaptureStep, { ...args, phase: 'first' }), guard]);

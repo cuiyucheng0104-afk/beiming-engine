@@ -362,7 +362,7 @@ async function runServeLoop({ opts, args, stateFile, log, life, signal }) {
             if (samples > 1 || format === 'yuv420') {
               img = await captureGpuFrame(film, body.t, {
                 w: body.w, h: body.h, format, quality: body.quality ?? 92,
-                samples, shutter, fps: body.fps ?? 24, dur: film.contract?.dur ?? Infinity,
+                samples, shutter, fps: body.fps ?? 24, dur: film.contract?.dur ?? Infinity, frame: body.frame ?? null,
                 timeoutMs: body.frameTimeoutMs, settle, where: body.where ?? `t=${body.t}`, signal,
               });
             } else {

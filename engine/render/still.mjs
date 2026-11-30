@@ -155,7 +155,7 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
       const s0 = Date.now();
       const where = p.frame !== null ? `第 ${p.frame} 帧（t=${t.toFixed(4)}s）` : `t=${p.label}s`;
       const res = await requestDaemon(d, '/render', {
-        ...baseSpec, t, format: p.format, quality: opts.quality, samples, shutter, fps, settle, where, texts: Boolean(texts),
+        ...baseSpec, t, frame: p.frame, format: p.format, quality: opts.quality, samples, shutter, fps, settle, where, texts: Boolean(texts),
       }, { signal });
       const img = Buffer.from(res.imgB64, 'base64');
       const file = path.join(outDir, p.name), tmp = `${file}.partial`;
@@ -194,7 +194,7 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
     let img;
     if (samples > 1) {
       img = await captureGpuFrame(f, t, {
-        w, h, format: p.format, quality: opts.quality, samples, shutter, fps: motionFps, dur: f.contract.dur,
+        w, h, format: p.format, quality: opts.quality, samples, shutter, fps: motionFps, dur: f.contract.dur, frame: p.frame,
         timeoutMs: frameTimeoutMs, settle, where, signal,
       });
     } else {

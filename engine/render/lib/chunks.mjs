@@ -238,7 +238,7 @@ export async function renderRange(o) {
         if (qa) await beginPageQaFrame(film);
         if (useGpuCapture) {
           img = await captureGpuFrame(film, t, {
-            w, h, format: intermediate, samples, shutter, fps, dur: film.contract?.dur ?? Infinity,
+            w, h, format: intermediate, samples, shutter, fps, dur: film.contract?.dur ?? Infinity, frame: f,
             timeoutMs: frameTimeoutMs, settle, where, signal, afterFirstSample: qa && recordPage,
           });
         } else {
@@ -273,11 +273,12 @@ export async function renderRange(o) {
     const replayOptions = { timeoutMs: frameTimeoutMs, settle, signal };
     async function replayFrame(probe, f, take, direct) {
       const times = exposureTimes(f / fps, samples, shutter, fps, probe.contract.dur);
+      const own = times.length > 1 ? { ...replayOptions, frame: f } : replayOptions;   // 与母版采集同一种调用：超采样才带输出帧号
       await beginPageQaFrame(probe);
-      await renderFrame(probe, times[0], replayOptions);
+      await renderFrame(probe, times[0], own);
       await samplePageQaFrame(probe, f, fps);
       if (take) await take(probe);
-      if (!direct) for (const t of times.slice(1)) await renderFrame(probe, t, replayOptions);
+      if (!direct) for (const t of times.slice(1)) await renderFrame(probe, t, own);
     }
     async function seek(target, take) {
       seekFilm ??= await openProbe();

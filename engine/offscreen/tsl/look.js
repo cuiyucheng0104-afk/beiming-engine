@@ -26,10 +26,13 @@ const hasStage = st => !!(st && (
 export const LOOKDEV_CACHE_KEYS = Object.freeze(new Set(['grade', 'fog', 'bloom', 'kuwahara', 'paper', 'vignette', 'grain', 'outline']));
 const lookdevCacheSafe = ld => !ld || (typeof ld === 'object' && !Array.isArray(ld) && Object.keys(ld).every(k => LOOKDEV_CACHE_KEYS.has(k)));
 
-export function createLook({ THREE, TSL, renderer }, { width: W, height: H, ss = 2, msaa = 0, refHeight = 1080, fps = 24, defaults, paper: image = null, fogColor } = {}) {
+export function createLook({ THREE, TSL, renderer }, { width: W, height: H, ss = 2, msaa = 0, refHeight = 1080, fps = null, defaults, paper: image = null, fogColor } = {}) {
   const { uniform, texture, select, sRGBTransferEOTF, vec4 } = TSL;
   if (renderer.toneMapping !== THREE.NoToneMapping) throw unsupported('unsupported.look', '离屏 look 只支持 NoToneMapping（renderer.toneMapping 不是）');
   const D = lookDefaults(defaults);
+  // 颗粒与墨线换种子的帧率，记在这个实例上（同一进程里几部帧率不同的作品互不影响）：createLook 写了 fps 就用它；
+  // 没写时按 24，经 film.work 出片的由它用 bindFps 绑成这部片的帧率
+  let rate = fps ?? 24;
   const LW = W * ss, LH = H * ss;
   const fx = createFullscreen({ THREE, renderer });
   const rt = (w, h, o = {}) => new THREE.RenderTarget(w, h, { type: THREE.HalfFloatType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, ...o });
@@ -121,7 +124,7 @@ export function createLook({ THREE, TSL, renderer }, { width: W, height: H, ss =
 
       // ② 墨线：有快照就直接读 sceneMrt 第二附件或保留的 ink.idTarget；首组未开墨线时这里补跑 ID
       if (lineOn) {
-        const maxWidth = ink.render({ scene, camera, p: OL, fog: FG, fogColor, t, k, ss, fps, ids, idPlan });
+        const maxWidth = ink.render({ scene, camera, p: OL, fog: FG, fogColor, t, k, ss, fps: rate, ids, idPlan });
         if (snapshot) snapshot.ids = ids ?? { maxWidth, texture: ink.idTarget.texture, depthTexture: ink.idTarget.depthTexture };
         renderer.setClearColor(prevClear, prevAlpha);
       }
@@ -156,7 +159,7 @@ export function createLook({ THREE, TSL, renderer }, { width: W, height: H, ss =
       } else {
         uDebugOn.value = 0;
         compose.update({ src: col, line: lineOn ? ink.line.texture : null, ink: OL, paper: layer, vignette: VG, grain: GN,
-          grainSeed: grainSeedOf(t, fps, grainHold), grainCell: grainCellOf(grainSize, k, kp) });
+          grainSeed: grainSeedOf(t, rate, grainHold), grainCell: grainCellOf(grainSize, k, kp) });
       }
     } finally { renderer.setClearColor(prevClear, prevAlpha); renderer.setRenderTarget(prev); }
   }
@@ -167,5 +170,7 @@ export function createLook({ THREE, TSL, renderer }, { width: W, height: H, ss =
     for (const m of [ink, fog, grade, bloom, paper, compose, debug]) m.dispose();
   }
 
-  return { render, node, output, dispose };
+  const bindFps = v => { if (fps == null) rate = v; };
+
+  return { render, node, output, dispose, bindFps };
 }
