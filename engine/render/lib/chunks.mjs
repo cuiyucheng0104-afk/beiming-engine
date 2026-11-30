@@ -108,7 +108,6 @@ export async function renderRange(o) {
   const abort = e => { if (!ac.signal.aborted) ac.abort(e); };
   const onOuter = () => abort(outer.reason);
   if (outer.aborted) throw outer.reason;
-  outer.addEventListener('abort', onOuter, { once: true });
   const signal = ac.signal;
   const total = chunks.reduce((s, [a, b]) => s + (b - a), 0);
   const hashes = new Map();
@@ -146,29 +145,35 @@ export async function renderRange(o) {
   const changed = d => Object.entries(d).find(([p, v]) => !Array.isArray(v) || hashOf(p) !== v[1])?.[0] ?? null;   // 第一个变了的文件
 
   // 复用：主输出与所有附加输出都在、帧数对、旁注里的参数键与这次相同，且渲它时加载过的文件一个都没变
+  outer.addEventListener('abort', onOuter, { once: true });
   const todo = [];
-  for (let i = 0; i < chunks.length && !signal.aborted; i++) {
-    const [a, b] = chunks[i];
-    if (reuse) {
-      const videoFiles = outputs.map(x => files[x.kind][i]);
-      const meta = await readMeta(videoFiles[0], qa && [...videoFiles, gray(i)], signal);
-      const ok = meta && meta.a === a && meta.b === b && meta.key === key && Array.isArray(meta.hashes) && meta.deps && typeof meta.deps === 'object'
-        && (!qa || (meta.pageQa && meta.hashes.length === b - a && meta.hashes.every(h => /^[0-9a-f]{64}$/.test(h))
-          && fs.statSync(gray(i), { throwIfNoEntry: false })?.size === graySize.w * graySize.h * (b - a)))
-        && videoFiles.every(file => fs.existsSync(file));
-      const stale = ok ? changed(meta.deps) : null;
-      if (stale) openOptions?.log?.info?.(`第 ${a}–${b - 1} 帧这一块渲好之后 ${stale} 变了：重渲`);
-      if (ok && !stale && (await Promise.all(videoFiles.map(file => probe(file, { signal }).then(p => p.video?.frames === b - a).catch(() => false)))).every(Boolean)) {
-        meta.hashes.forEach((h, k) => hashes.set(a + k, h));
-        for (const [p, [s]] of Object.entries(meta.deps)) deps.set(p, s);
-        if (qa) await readyChunk(i, meta.pageQa);
-        reused++; done += b - a;
-        continue;
+  try {
+    for (let i = 0; i < chunks.length && !signal.aborted; i++) {
+      const [a, b] = chunks[i];
+      if (reuse) {
+        const videoFiles = outputs.map(x => files[x.kind][i]);
+        const meta = await readMeta(videoFiles[0], qa && [...videoFiles, gray(i)], signal);
+        const ok = meta && meta.a === a && meta.b === b && meta.key === key && Array.isArray(meta.hashes) && meta.deps && typeof meta.deps === 'object'
+          && (!qa || (meta.pageQa && meta.hashes.length === b - a && meta.hashes.every(h => /^[0-9a-f]{64}$/.test(h))
+            && fs.statSync(gray(i), { throwIfNoEntry: false })?.size === graySize.w * graySize.h * (b - a)))
+          && videoFiles.every(file => fs.existsSync(file));
+        const stale = ok ? changed(meta.deps) : null;
+        if (stale) openOptions?.log?.info?.(`第 ${a}–${b - 1} 帧这一块渲好之后 ${stale} 变了：重渲`);
+        if (ok && !stale && (await Promise.all(videoFiles.map(file => probe(file, { signal }).then(p => p.video?.frames === b - a).catch(() => false)))).every(Boolean)) {
+          meta.hashes.forEach((h, k) => hashes.set(a + k, h));
+          for (const [p, [s]] of Object.entries(meta.deps)) deps.set(p, s);
+          if (qa) await readyChunk(i, meta.pageQa);
+          reused++; done += b - a;
+          continue;
+        }
       }
+      todo.push(i);
     }
-    todo.push(i);
+    onProgress?.({ done, total, reused });
+  } catch (e) {
+    outer.removeEventListener('abort', onOuter);
+    throw e;
   }
-  onProgress?.({ done, total, reused });
 
   let next = 0;
   const claim = () => (next < todo.length ? todo[next++] : null);
@@ -205,9 +210,18 @@ export async function renderRange(o) {
       for (const p of [...partial, ...(qa ? [tempGray] : [])]) { try { fs.rmSync(p, { force: true }); } catch {} }
     };
     const finish = async meta => {
-      const r = await Promise.race([exited, new Promise((_, reject) => {
-        if (signal.aborted) reject(signal.reason); else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-      })]);
+      let onAbort;
+      const aborted = new Promise((_, reject) => {
+        if (signal.aborted) reject(signal.reason);
+        else { onAbort = () => reject(signal.reason); signal.addEventListener('abort', onAbort, { once: true }); }
+      });
+      aborted.catch(() => {});
+      let r;
+      try {
+        r = await Promise.race([exited, aborted]);
+      } finally {
+        if (onAbort) signal.removeEventListener('abort', onAbort);
+      }
       if (r.code !== 0) throw new RenderError('failure.ffmpeg', `FFmpeg 编码第 ${a}–${b - 1} 帧时${describeExit(r)}`, { hint: 'FFmpeg 自己的报错见上面' });
       for (let j = 0; j < outputs.length; j++) {
         const n = (await probe(partial[j], { signal })).video?.frames;

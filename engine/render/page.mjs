@@ -108,10 +108,51 @@ export const readyTimeoutMs = () => {
   return Number.isFinite(s) && s > 0 ? s * 1000 : 180000;
 };
 const sleep = ms => new Promise(r => setTimeout(r, ms).unref());
-const abortion = signal => new Promise((_, reject) => {
-  if (signal.aborted) reject(signal.reason);
-  else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-});
+const failureHubs = new WeakMap();
+
+function createFailureHub() {
+  const hub = { settled: false, error: null, listeners: new Set() };
+  return {
+    hub,
+    trigger(err) {
+      if (hub.settled) return;
+      hub.settled = true;
+      hub.error = err;
+      const listeners = [...hub.listeners];
+      hub.listeners.clear();
+      for (const fn of listeners) fn(err);
+    },
+  };
+}
+
+// 为长生命周期的 film.failed 提供可退订订阅：每个 failed Promise 至多挂接一次反应链，避免逐帧 Promise.race 泄漏。
+function subscribeFailure(failed, onError) {
+  if (!failed || typeof failed.then !== 'function') return () => {};
+  let hub = failureHubs.get(failed);
+  if (!hub) {
+    const created = createFailureHub();
+    hub = created.hub;
+    failureHubs.set(failed, hub);
+    failed.then(null, err => created.trigger(err));
+  }
+  if (hub.settled) {
+    onError(hub.error);
+    return () => {};
+  }
+  hub.listeners.add(onError);
+  return () => { hub.listeners.delete(onError); };
+}
+
+function subscribeAbort(signal, onAbort) {
+  if (!signal) return () => {};
+  if (signal.aborted) {
+    onAbort(signal.reason);
+    return () => {};
+  }
+  const listener = () => onAbort(signal.reason);
+  signal.addEventListener('abort', listener, { once: true });
+  return () => signal.removeEventListener('abort', listener);
+}
 
 // 致命的控制台消息：着色器编译 / 链接失败（three.js 用 console.error）、WebGL 上下文丢失（three.js 用 console.log，Chrome 用 warning）
 const SHADER_FATAL = /Shader Error|VALIDATE_STATUS false|shader is not compiled|Program Info Log|ERROR: 0:\d+/i;
@@ -170,7 +211,9 @@ export async function openFilm(dir, {
   let fatal = null, rejectFailed;
   const failed = new Promise((_, reject) => { rejectFailed = reject; });
   failed.catch(() => {});
-  const fail = e => { if (!fatal) { fatal = e; rejectFailed(e); } };
+  const { hub: failureHub, trigger: triggerFailure } = createFailureHub();
+  failureHubs.set(failed, failureHub);
+  const fail = e => { if (!fatal) { fatal = e; triggerFailure(e); rejectFailed(e); } };
   const check = () => { if (fatal) throw fatal; };
   const warnings = [], seenWarn = new Set();
   const warn = (msg, code = 'page-warning') => { if (seenWarn.has(msg)) return; seenWarn.add(msg); warnings.push({ code, message: msg }); log.warn(msg, code); };
@@ -259,28 +302,41 @@ export async function openFilm(dir, {
       fail(new RenderError('failure.asset-failed', `加载 /${p} 失败（${why}）`, { hint: '文件读不出来：检查权限、是否被占用，或磁盘是否出错' }));
     });
 
-    const waits = signal ? [failed, abortion(signal)] : [failed];
+    if (signal?.aborted) throw signal.reason;
     const url = `${origin}/${rel ? rel.split(path.sep).map(encodeURIComponent).join('/') + '/' : ''}index.html`;
-    await Promise.race([page.goto(url + (query ? '?' + query : ''), { timeout: readyMs }), ...waits]);
-    phase = `等页面就绪（window.READY，上限 ${readyMs / 1000} 秒）`;
-    const t0 = Date.now();
-    const hint = setTimeout(() => {
-      const pending = [...inflight].map(r => r.url().replace(origin, '')).slice(0, 8);
-      log.error(`[提示] 等 window.READY 已 ${((Date.now() - t0) / 1000).toFixed(0)} 秒：页面要在贴图、字体、着色器都就绪后置 window.READY = true。`
-        + (recent.length ? `\n  目前看到的问题：\n    ${recent.join('\n    ')}` : '\n  控制台没有报错：检查页面是否执行到了置 READY 的那一行')
-        + (pending.length ? `\n  还没回来的请求：${pending.join('、')}` : ''));
-    }, Math.min(hintAfterMs, Math.max(1, readyMs - 1)));
+    let unsubAbort = () => {}, unsubFail = () => {};
+    const interrupted = new Promise((_, reject) => {
+      let settled = false;
+      const stop = err => { if (!settled) { settled = true; reject(err); } };
+      unsubFail = subscribeFailure(failed, stop);
+      if (!settled) unsubAbort = subscribeAbort(signal, stop);
+    });
+    interrupted.catch(() => {});
     try {
-      await Promise.race([page.waitForFunction(() => window.READY === true, null, { timeout: readyMs }), ...waits]);
-    } catch (e) {
-      if (e?.name === 'TimeoutError') {
-        throw new RenderError('timeout.ready', `${phase}超时：${dir}/index.html 在 ${readyMs / 1000} 秒内没有置 window.READY = true`
-          + (recent.length ? `；看到的问题：${recent.slice(-3).join('；')}` : ''), {
-          hint: '页面卡在加载或初始化：先看上面的报错；重场景冷启动确实慢就调大 --ready-timeout（或 BEIMING_READY_TIMEOUT）',
-        });
-      }
-      throw e;
-    } finally { clearTimeout(hint); }
+      await Promise.race([page.goto(url + (query ? '?' + query : ''), { timeout: readyMs }), interrupted]);
+      phase = `等页面就绪（window.READY，上限 ${readyMs / 1000} 秒）`;
+      const t0 = Date.now();
+      const hint = setTimeout(() => {
+        const pending = [...inflight].map(r => r.url().replace(origin, '')).slice(0, 8);
+        log.error(`[提示] 等 window.READY 已 ${((Date.now() - t0) / 1000).toFixed(0)} 秒：页面要在贴图、字体、着色器都就绪后置 window.READY = true。`
+          + (recent.length ? `\n  目前看到的问题：\n    ${recent.join('\n    ')}` : '\n  控制台没有报错：检查页面是否执行到了置 READY 的那一行')
+          + (pending.length ? `\n  还没回来的请求：${pending.join('、')}` : ''));
+      }, Math.min(hintAfterMs, Math.max(1, readyMs - 1)));
+      try {
+        await Promise.race([page.waitForFunction(() => window.READY === true, null, { timeout: readyMs }), interrupted]);
+      } catch (e) {
+        if (e?.name === 'TimeoutError') {
+          throw new RenderError('timeout.ready', `${phase}超时：${dir}/index.html 在 ${readyMs / 1000} 秒内没有置 window.READY = true`
+            + (recent.length ? `；看到的问题：${recent.slice(-3).join('；')}` : ''), {
+            hint: '页面卡在加载或初始化：先看上面的报错；重场景冷启动确实慢就调大 --ready-timeout（或 BEIMING_READY_TIMEOUT）',
+          });
+        }
+        throw e;
+      } finally { clearTimeout(hint); }
+    } finally {
+      unsubAbort();
+      unsubFail();
+    }
     check();
     await patchCheck(page, '页面就绪之前：');
     phase = '读 GPU';
@@ -341,14 +397,24 @@ export async function readContract(page, dir = '') {
  * lock：重放时间超采样的样本时给它的选镜依据（lib/yuv.mjs 的 shotLock），页面收到 render(t, lock)；不给就只调 render(t)。
  */
 export async function renderFrame(film, t, { timeoutMs = frameTimeoutMs(), settle = 'none', where = `t=${t}`, signal, lock = null } = {}) {
+  if (signal?.aborted) throw signal.reason;
   let timer;
-  const stuck = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new RenderError('timeout.frame', `${where}：render(t) 超过 ${timeoutMs / 1000} 秒没有返回`, {
-      hint: '页面卡死（死循环、等永远不来的 Promise）：单独渲这一帧排查；重帧确实慢就调大 --frame-timeout（或 BEIMING_FRAME_TIMEOUT）',
-    })), timeoutMs);
+  let unsubAbort = () => {}, unsubFail = () => {};
+  const guard = new Promise((_, reject) => {
+    let settled = false;
+    const stop = err => { if (!settled) { settled = true; reject(err); } };
+    unsubFail = subscribeFailure(film.failed, stop);
+    if (!settled) unsubAbort = subscribeAbort(signal, stop);
+    if (!settled) {
+      timer = setTimeout(() => {
+        try { film.check?.(); } catch (err) { stop(err); return; }
+        stop(new RenderError('timeout.frame', `${where}：render(t) 超过 ${timeoutMs / 1000} 秒没有返回`, {
+          hint: '页面卡死（死循环、等永远不来的 Promise）：单独渲这一帧排查；重帧确实慢就调大 --frame-timeout（或 BEIMING_FRAME_TIMEOUT）',
+        }));
+      }, timeoutMs);
+    }
   });
-  const waits = [stuck, film.failed];
-  if (signal) waits.push(abortion(signal));
+  guard.catch(() => {});
   let faults;
   try {
     faults = await Promise.race([film.page.evaluate(async ({ t, settle, lock }) => {
@@ -356,13 +422,17 @@ export async function renderFrame(film, t, { timeoutMs = frameTimeoutMs(), settl
       else await window.render(t);
       if (settle === 'raf2') await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       return window.__BEIMING_FAULTS ? window.__BEIMING_FAULTS.length : 0;
-    }, { t, settle, lock }), ...waits]);
+    }, { t, settle, lock }), guard]);
   } catch (e) {
     if (e instanceof RenderError || signal?.aborted) throw signal?.aborted ? signal.reason : e;
     film.check();
     const msg = String(e?.message ?? e).replace(/^page\.evaluate:\s*/, '').split('\n')[0];
     throw new RenderError('failure.render-throw', `${where}render 出错：${msg}`, { hint: '页面的 render(t) 抛了异常：用 node engine/render/still.mjs <目录> --frame <帧号> 单独复现' });
-  } finally { clearTimeout(timer); }
+  } finally {
+    clearTimeout(timer);
+    unsubAbort();
+    unsubFail();
+  }
   if (faults > 0) {
     throw new RenderError('failure.context-lost', `${where}：WebGL 上下文丢失`, { hint: '显存不够、驱动重置（Windows TDR）或页面调用了 loseContext：减少 --workers 或尺寸，查共享 GPU 上的其他任务' });
   }
