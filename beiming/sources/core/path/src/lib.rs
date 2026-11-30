@@ -642,6 +642,12 @@ pub fn prepare_with_seed(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(S
 
     let cam = &sc.camera;
     let aspect = sc.width as f32 / sc.height as f32;
+    // 北冥：薄透镜（景深）的口径照 Cycles（Blender v5.2.3，路径相对 intern/cycles/）。镜头半径 = 焦距 ÷ (2 × f 值)
+    // （blender/camera.cpp 第 290 到 297 行：aperturesize = lens × 1e-3 ÷ (2 × fstop)，lens 是毫米的焦距）；对焦距离沿视线量，
+    // 对焦面垂直于视线（kernel/camera/camera.h 第 75 到 88 行，这里的对应在 integrator.wgsl 的 main）。焦距 = 传感器高度 ÷
+    // (2 tan(垂直视场角 ÷ 2))，就是场景包契约 5.11 的式子；Cycles 那边垂直视场角由焦距与传感器尺寸定（blender/camera.cpp
+    // 第 674 行：fov = 2 atan(0.5 × sensor_size ÷ lens ÷ aspectratio)），是同一个关系反过来用，所以这里的传感器高度指画面这个
+    // 宽高比实际用到的那一段（横向适配时是传感器宽度 ÷ 宽高比）。光圈只有圆形：Cycles 的光圈叶片数与变形镜头的光圈比没有接。
     let (lens_radius, focus) = match &cam.dof {
         Some(d) => {
             let sensor_h = d.sensor_width / aspect;

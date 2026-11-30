@@ -247,6 +247,43 @@ export function movingPack({ count, board, camera }) {
   };
 }
 
+/**
+ * 黑底上一块自发光的矩形（景深与运动模糊的解析测试用），count 帧。网格自己的坐标里 z = 0 上的矩形 rect = [x0, y0, x1, y1]（米），
+ * 第 k 帧的实例矩阵是 object(k)，相机矩阵是 camera(k)、fovY 是 GLOW.fovY；给了 dof = { focusDist, fstop, sensorHeight } 时相机表带
+ * 景深两列。背景全黑、灯的功率是 0：画面上只有相机直接看到的自发光（辐亮度 1），没打到的样本恰好是 0。
+ */
+export const GLOW = { fovY: 0.6 };
+export function glowPack({ count = 1, rect: [x0, y0, x1, y1], object = () => IDENTITY, camera, dof }) {
+  const meshes = [{ name: 'glow', positions: [x0, y0, 0, x1, y0, 0, x1, y1, 0, x0, y1, 0], normals: Array(4).fill([0, 0, 1]).flat(), indices: [0, 1, 2, 0, 2, 3] }];
+  const frames = Array.from({ length: count }, (_, k) => k);
+  const manifest = {
+    format: 'scene-pack/0.1',
+    id: 'pack:chassis-glow@1',
+    units: UNITS,
+    geometry: { file: 'geometry.glb', meshes: meshes.map(mesh) },
+    instances: { file: 'instances.u32', shape: [1, 4], names: ['glow'], class: ['part'] },
+    materials: [{ name: 'glow', closure: 'surface', params: { baseColor: [0, 0, 0], metallic: 0, roughness: 1, emissionColor: [1, 1, 1], emissionStrength: 1 } }],
+    lights: [{ name: 'off', type: 'point', watts: 0, color: [1, 1, 1], visibleToCamera: false }],
+    world: { color: [0, 0, 0], visibleToCamera: true },
+    camera: { type: 'persp', near: 0.05, far: 50, ...(dof ? { sensorHeight: dof.sensorHeight } : {}) },
+    frames: {
+      count,
+      instances: { file: 'frames/instances.f32', shape: [count, 1, 16], fields: ['mat16'] },
+      camera: { file: 'frames/camera.f32', shape: [count, dof ? 19 : 17], fields: ['mat16', 'fovY', ...(dof ? ['focusDist', 'fstop'] : [])] },
+      lights: { file: 'frames/lights.f32', shape: [count, 1, 16], fields: ['mat16'] },
+    },
+    source: SOURCE,
+  };
+  return {
+    manifest, meshes, rows: [[0, 0, 1, 0]],
+    tables: {
+      instances: frames.flatMap(k => object(k)),
+      camera: frames.flatMap(k => [...camera(k), GLOW.fovY, ...(dof ? [dof.focusDist, dof.fstop] : [])]),
+      lights: frames.flatMap(() => translate(0, 5, 0)),
+    },
+  };
+}
+
 // ------------------------------------------------------------------------------------------------ 必填字段
 
 const isObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);
