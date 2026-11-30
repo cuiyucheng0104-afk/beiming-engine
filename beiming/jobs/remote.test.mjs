@@ -699,3 +699,342 @@ test('Phase 4 安全回归：createRemoteJobHandler 宿主钉死传输与目录�
   assert.equal(ledger[0].gpuKnown, true);
   assert.equal(ledger[0].gpuSeconds, 0.5);
 });
+
+function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+function forceCleanupPid(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+  if (process.platform !== 'win32') {
+    try { process.kill(-pid, 'SIGKILL'); } catch { /* 已退出 */ }
+  }
+  try { process.kill(pid, 'SIGKILL'); } catch { /* 已退出 */ }
+}
+
+async function waitForCondition(predicate, timeoutMs = 1500, intervalMs = 15) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise(resolve => {
+      const timer = setTimeout(resolve, intervalMs);
+      timer.unref?.();
+    });
+  }
+  return predicate();
+}
+
+async function raceWithHangSentinel(promise, limitMs, label) {
+  let timer = null;
+  const sentinel = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`${label} 超过 ${limitMs}ms 未结算（疑似挂死）`);
+      err.code = 'test.hang-timeout';
+      reject(err);
+    }, limitMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([promise, sentinel]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function writeGrandchildCli(scriptPath, pidsPath) {
+  fs.writeFileSync(scriptPath, `
+    import { spawn } from 'node:child_process';
+    import fs from 'node:fs';
+    import process from 'node:process';
+    process.on('SIGINT', () => {});
+    const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], {
+      stdio: 'inherit',
+      windowsHide: true,
+    });
+    const tmp = ${JSON.stringify(pidsPath)} + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ childPid: process.pid, grandchildPid: grandchild.pid }));
+    fs.renameSync(tmp, ${JSON.stringify(pidsPath)});
+    setInterval(() => {}, 10000);
+  `);
+}
+
+test('dispatchRemoteJob：CLI 子进程派生继承 stdio 的孙进程时，超时与中止均须清理进程树并及时结算', {
+  skip: process.platform === 'win32' ? 'Windows 进程树行为由独立 Windows 用例验证' : false,
+}, async t => {
+  const dir = makeTempDir(t, 'beiming-remote-tree-');
+  const trackedPids = new Set();
+  const pidFiles = [];
+  const readTrackedPids = pidsPath => {
+    if (!fs.existsSync(pidsPath)) return null;
+    try {
+      const data = JSON.parse(fs.readFileSync(pidsPath, 'utf8'));
+      if (Number.isSafeInteger(data.childPid)) trackedPids.add(data.childPid);
+      if (Number.isSafeInteger(data.grandchildPid)) trackedPids.add(data.grandchildPid);
+      return data;
+    } catch {
+      return null;
+    }
+  };
+  const cleanupAll = () => {
+    for (const file of pidFiles) readTrackedPids(file);
+    for (const pid of trackedPids) forceCleanupPid(pid);
+  };
+  t.after(cleanupAll);
+
+  try {
+    // 1) timeoutMs: 100 超时触发后必须清理整个进程树并及时结算
+    const timeoutCli = path.join(dir, 'grandchild-timeout-cli.mjs');
+    const timeoutPidsPath = path.join(dir, 'timeout-pids.json');
+    pidFiles.push(timeoutPidsPath);
+    writeGrandchildCli(timeoutCli, timeoutPidsPath);
+
+    await assert.rejects(
+      () => raceWithHangSentinel(
+        dispatchRemoteJob(
+          { machine: 'rtx', commit: SHA_A, command: ['node', 'job.mjs'], cliPath: timeoutCli },
+          { timeoutMs: 100 },
+        ),
+        2500,
+        'timeoutMs 进程树超时',
+      ),
+      err => err && err.code === 'remote.timeout' && err.exitCode === 124,
+    );
+
+    const timeoutPids = readTrackedPids(timeoutPidsPath);
+    assert.ok(timeoutPids && Number.isSafeInteger(timeoutPids.grandchildPid), '孙进程应在超时前已启动并记录 PID');
+    assert.equal(
+      await waitForCondition(() => !isPidAlive(timeoutPids.childPid) && !isPidAlive(timeoutPids.grandchildPid), 1000),
+      true,
+      '超时后直接子进程与继承 stdio 的孙进程都应已终止',
+    );
+
+    // 2) 外部 signal 中止触发后同样必须清理进程树并及时结算
+    const abortCli = path.join(dir, 'grandchild-abort-cli.mjs');
+    const abortPidsPath = path.join(dir, 'abort-pids.json');
+    pidFiles.push(abortPidsPath);
+    writeGrandchildCli(abortCli, abortPidsPath);
+    const ac = new AbortController();
+
+    const abortRun = dispatchRemoteJob(
+      { machine: 'rtx', commit: SHA_A, command: ['node', 'job.mjs'], cliPath: abortCli },
+      { signal: ac.signal, timeoutMs: 5000 },
+    );
+    abortRun.catch(() => {});
+
+    const started = await waitForCondition(() => fs.existsSync(abortPidsPath), 2000);
+    const abortPids = readTrackedPids(abortPidsPath);
+    assert.equal(started, true, '中止前孙进程应已启动');
+    ac.abort();
+
+    await assert.rejects(
+      () => raceWithHangSentinel(abortRun, 2500, 'signal 中止进程树'),
+      err => err && err.code === 'remote.aborted',
+    );
+    assert.equal(
+      await waitForCondition(() => !isPidAlive(abortPids.childPid) && !isPidAlive(abortPids.grandchildPid), 1000),
+      true,
+      '中止后直接子进程与继承 stdio 的孙进程都应已终止',
+    );
+  } finally {
+    cleanupAll();
+  }
+});
+
+test('dispatchRemoteJob：Windows 按进程号校验同一子进程后终止进程树且不挂死', {
+  skip: process.platform !== 'win32' ? '仅在 Windows 平台验证真实进程树校验与终止行为' : false,
+}, async t => {
+  const dir = makeTempDir(t, 'beiming-remote-win-tree-');
+  const cli = path.join(dir, 'win-grandchild-cli.mjs');
+  const pidsPath = path.join(dir, 'win-pids.json');
+  writeGrandchildCli(cli, pidsPath);
+  const trackedPids = new Set();
+  const cleanupWin = () => {
+    if (fs.existsSync(pidsPath)) {
+      try {
+        const data = JSON.parse(fs.readFileSync(pidsPath, 'utf8'));
+        if (Number.isSafeInteger(data.childPid)) trackedPids.add(data.childPid);
+        if (Number.isSafeInteger(data.grandchildPid)) trackedPids.add(data.grandchildPid);
+      } catch { /* ignore */ }
+    }
+    for (const pid of trackedPids) forceCleanupPid(pid);
+  };
+  t.after(cleanupWin);
+
+  try {
+    await assert.rejects(
+      () => raceWithHangSentinel(
+        dispatchRemoteJob(
+          { machine: 'rtx', commit: SHA_A, command: ['node', 'job.mjs'], cliPath: cli },
+          { timeoutMs: 250 },
+        ),
+        8000,
+        'Windows 进程树超时',
+      ),
+      err => err && err.code === 'remote.timeout' && err.exitCode === 124,
+    );
+
+    const pids = JSON.parse(fs.readFileSync(pidsPath, 'utf8'));
+    trackedPids.add(pids.childPid);
+    trackedPids.add(pids.grandchildPid);
+    assert.equal(
+      await waitForCondition(() => !isPidAlive(pids.childPid) && !isPidAlive(pids.grandchildPid), 3000),
+      true,
+      'Windows 超时后直接子进程与孙进程都应已终止',
+    );
+  } finally {
+    cleanupWin();
+  }
+});
+
+test('dispatchRemoteJob：runner 遵守 timeoutMs 并联动中止信号', async () => {
+  // 1) runner 挂起配 timeoutMs: 50 必须及时超时并中止传给 runner 的内部信号
+  let timeoutRunnerSignal = null;
+  await assert.rejects(
+    () => raceWithHangSentinel(
+      dispatchRemoteJob(
+        { machine: 'rtx', commit: SHA_A, command: ['node', 'job.mjs'] },
+        {
+          timeoutMs: 50,
+          runner: async (_plan, { signal }) => {
+            timeoutRunnerSignal = signal;
+            return new Promise(() => {});
+          },
+        },
+      ),
+      600,
+      'runner timeoutMs: 50',
+    ),
+    err => err && err.code === 'remote.timeout' && err.exitCode === 124,
+  );
+  assert.ok(timeoutRunnerSignal && timeoutRunnerSignal.aborted === true, '超时后传给 runner 的 signal 应变为 aborted');
+
+  // 2) createRemoteJobHandler 透传 timeoutMs 给 runner 同样必须超时
+  const handler = createRemoteJobHandler({
+    timeoutMs: 50,
+    runner: async () => new Promise(() => {}),
+  });
+  await assert.rejects(
+    () => raceWithHangSentinel(
+      handler({ job: { payload: { machine: 'rtx', commit: SHA_A, command: ['node', 'job.mjs'] } } }),
+      600,
+      'createRemoteJobHandler runner timeoutMs: 50',
+    ),
+    err => err && err.code === 'remote.timeout' && err.exitCode === 124,
+  );
+
+  // 3) 外部 signal 与 timeoutMs 同时存在时：外部先中止应报 remote.aborted 且联动内部 signal
+  const extAc1 = new AbortController();
+  let combinedSignal1 = null;
+  const runExtAbort = dispatchRemoteJob(
+    { machine: 'rtx', commit: SHA_A, command: ['node', 'job.mjs'] },
+    {
+      signal: extAc1.signal,
+      timeoutMs: 5000,
+      runner: async (_plan, { signal }) => {
+        combinedSignal1 = signal;
+        return new Promise(resolve => {
+          const timer = setTimeout(() => resolve({ ok: true, exitCode: 0 }), 30);
+          timer.unref?.();
+        });
+      },
+    },
+  );
+  extAc1.abort();
+  await assert.rejects(
+    () => raceWithHangSentinel(runExtAbort, 600, '外部 signal 中止 runner'),
+    err => err && err.code === 'remote.aborted',
+  );
+  assert.ok(combinedSignal1 && combinedSignal1.aborted === true, '外部中止应同步中止传给 runner 的 signal');
+
+  // 4) 外部 signal 与 timeoutMs 同时存在时：timeoutMs 先到期只中止内部 signal，不污染外部 signal
+  const extAc2 = new AbortController();
+  let combinedSignal2 = null;
+  await assert.rejects(
+    () => raceWithHangSentinel(
+      dispatchRemoteJob(
+        { machine: 'rtx', commit: SHA_A, command: ['node', 'job.mjs'] },
+        {
+          signal: extAc2.signal,
+          timeoutMs: 50,
+          runner: async (_plan, { signal }) => {
+            combinedSignal2 = signal;
+            return new Promise(() => {});
+          },
+        },
+      ),
+      600,
+      '外部 signal + timeoutMs 超时',
+    ),
+    err => err && err.code === 'remote.timeout' && err.exitCode === 124,
+  );
+  assert.ok(combinedSignal2 && combinedSignal2.aborted === true, '超时后内部合并 signal 应已中止');
+  assert.equal(extAc2.signal.aborted, false, '超时不应污染外部 signal');
+});
+
+test('dispatchRemoteJob：runner 与 cliPath 在 signal 中止后退出 0 均须复核中止，不得误判成功', async t => {
+  const dir = makeTempDir(t, 'beiming-remote-abort-exit0-');
+
+  // 1) runner 在外部 signal 已中止后仍返回 ok: true / exitCode: 0，必须复核并拒绝
+  const extAc = new AbortController();
+  await assert.rejects(
+    () => dispatchRemoteJob(
+      { machine: 'rtx', commit: SHA_A, command: ['node', 'job.mjs'] },
+      {
+        signal: extAc.signal,
+        runner: async () => {
+          extAc.abort();
+          return { ok: true, exitCode: 0 };
+        },
+      },
+    ),
+    err => err && err.code === 'remote.aborted',
+  );
+
+  // 2) cliPath 在外部 signal 中止后捕获 SIGINT 并打印 ok: true 后退出 0，必须复核 signal.aborted 并拒绝
+  if (process.platform !== 'win32') {
+    const readyPath = path.join(dir, 'ready.flag');
+    const exitZeroCli = path.join(dir, 'exit-zero-on-abort-cli.mjs');
+    fs.writeFileSync(exitZeroCli, `
+      import fs from 'node:fs';
+      import process from 'node:process';
+      process.on('SIGINT', () => {
+        process.stdout.write(JSON.stringify({ ok: true, exitCode: 0, outputs: [], runJson: null }) + '\\n');
+        process.exit(0);
+      });
+      fs.writeFileSync(${JSON.stringify(readyPath)}, String(process.pid));
+      setInterval(() => {}, 10000);
+    `);
+    let spawnedPid = null;
+    const cleanupCli = () => {
+      if (!spawnedPid && fs.existsSync(readyPath)) {
+        try { spawnedPid = Number(fs.readFileSync(readyPath, 'utf8').trim()); } catch { /* ignore */ }
+      }
+      if (spawnedPid) forceCleanupPid(spawnedPid);
+    };
+    t.after(cleanupCli);
+    try {
+      const cliAc = new AbortController();
+      const cliRun = dispatchRemoteJob(
+        { machine: 'rtx', commit: SHA_A, command: ['node', 'job.mjs'], cliPath: exitZeroCli },
+        { signal: cliAc.signal },
+      );
+      cliRun.catch(() => {});
+      const ready = await waitForCondition(() => fs.existsSync(readyPath), 2000);
+      assert.equal(ready, true, '子进程应先安装好 SIGINT 处理器');
+      spawnedPid = Number(fs.readFileSync(readyPath, 'utf8').trim());
+      cliAc.abort();
+      await assert.rejects(
+        () => raceWithHangSentinel(cliRun, 2000, 'cliPath 中止后退出 0'),
+        err => err && err.code === 'remote.aborted',
+      );
+    } finally {
+      cleanupCli();
+    }
+  }
+});
