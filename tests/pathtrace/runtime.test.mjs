@@ -10,6 +10,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
+import vm from 'node:vm';
 
 import { runCli, sha256 } from '../../tools/lib/cli.mjs';
 import {
@@ -540,4 +541,308 @@ test('真机 GPU 1 帧冒烟（当本地缓存运行时与 GPU 可用时执行�
   });
 
   assert.equal(fs.existsSync(cleanedDir), false, '临时渲染目录应已彻底清理');
+});
+
+function writeTemplateMockSdk(sdkDir) {
+  const sceneDir = path.join(sdkDir, 'packages', 'scene', 'src');
+  const gameplayDir = path.join(sdkDir, 'packages', 'gameplay', 'src');
+  fs.mkdirSync(sceneDir, { recursive: true });
+  fs.mkdirSync(gameplayDir, { recursive: true });
+
+  fs.writeFileSync(
+    path.join(sceneDir, 'index.ts'),
+    [
+      'export class Color { value: number; constructor(v: number = 0) { this.value = v; } }',
+      'export class MaterialFunction {',
+      '  name: string; params: Record<string, number>; code: string;',
+      '  constructor(name: string, spec: { params?: Record<string, number>; code?: string } = {}) {',
+      '    this.name = name; this.params = spec.params ?? {}; this.code = spec.code ?? "";',
+      '  }',
+      '  with(params: Record<string, number>) { return { fn: this, params: { ...this.params, ...params } }; }',
+      '}',
+      'export class SkyGradient {',
+      '  opts: Record<string, unknown>; glow: unknown = null;',
+      '  constructor(opts: Record<string, unknown> = {}) { this.opts = opts; }',
+      '  setGlow(color: number, intensity: number, spread: number) { this.glow = { color, intensity, spread }; }',
+      '}',
+      'export class MeshStandardMaterial {',
+      '  name: string; emissiveIntensity: number; shader: unknown = null;',
+      '  constructor(opts: Record<string, unknown> = {}) {',
+      '    this.name = String(opts.name ?? "");',
+      '    this.emissiveIntensity = Number(opts.emissiveIntensity ?? 0);',
+      '  }',
+      '}',
+      'export class MeshPhysicalMaterial extends MeshStandardMaterial {}',
+      'export class PlaneGeometry { w: number; h: number; constructor(w = 1, h = 1) { this.w = w; this.h = h; } }',
+      'export class BoxGeometry { w: number; h: number; d: number; constructor(w = 1, h = 1, d = 1) { this.w = w; this.h = h; this.d = d; } }',
+      'export class Group {',
+      '  children: unknown[] = []; movable = false;',
+      '  add(...xs: unknown[]) { this.children.push(...xs); return this; }',
+      '}',
+      'export class Scene extends Group { background: unknown = null; environment: unknown = null; fog: unknown = null; }',
+      'export class Mesh {',
+      '  geometry: unknown; material: unknown; visible = true; movable = false;',
+      '  position = { x: 0, y: 0, z: 0, set(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z; } };',
+      '  rotation = { x: 0, y: 0, z: 0 };',
+      '  quaternion = { x: 0, y: 0, z: 0, w: 1, set(x: number, y: number, z: number, w: number) { this.x = x; this.y = y; this.z = z; this.w = w; } };',
+      '  scale = { x: 1, y: 1, z: 1, set(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z; } };',
+      '  constructor(geometry: unknown, material: unknown) { this.geometry = geometry; this.material = material; }',
+      '}',
+      'export class RectAreaLight {',
+      '  color: unknown; intensity: number; width: number; height: number; card = true; movable = false;',
+      '  position = { x: 0, y: 0, z: 0, set(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z; } };',
+      '  target = { x: 0, y: 0, z: 0 };',
+      '  constructor(color: unknown, intensity = 1, width = 1, height = 1) { this.color = color; this.intensity = intensity; this.width = width; this.height = height; }',
+      '  lookAt(x: number, y: number, z: number) { this.target = { x, y, z }; return this; }',
+      '}',
+      'export class SpotLight {',
+      '  color: unknown; intensity: number; movable = false;',
+      '  position = { x: 0, y: 0, z: 0, set(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z; } };',
+      '  target = { position: { x: 0, y: 0, z: 0, set(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z; } } };',
+      '  constructor(color: unknown, intensity = 1) { this.color = color; this.intensity = intensity; }',
+      '}',
+      'export class PerspectiveCamera {',
+      '  fov: number; aspect: number; near: number; far: number; exposure = 1;',
+      '  position = { x: 0, y: 0, z: 5, set(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z; } };',
+      '  up = { x: 0, y: 1, z: 0 };',
+      '  target = { x: 0, y: 0, z: 0 };',
+      '  constructor(fov = 45, aspect = 16 / 9, near = 0.05, far = 200) {',
+      '    this.fov = fov; this.aspect = aspect; this.near = near; this.far = far;',
+      '  }',
+      '  lookAt(x: number, y: number, z: number) { this.target = { x, y, z }; return this; }',
+      '  setManualExposure(v: number) { this.exposure = v; }',
+      '}',
+      'export class Texture { uri: string; constructor(uri: string) { this.uri = uri; } }',
+    ].join('\n') + '\n',
+  );
+
+  fs.writeFileSync(
+    path.join(gameplayDir, 'index.ts'),
+    [
+      'export function defineGame<T>(g: T): T { return g; }',
+      'export function installNodeHost(g: unknown): unknown {',
+      '  (globalThis as Record<string, unknown>).__threert = g;',
+      '  return g;',
+      '}',
+    ].join('\n') + '\n',
+  );
+}
+
+function evalPathtraceBundle(bundlePath) {
+  const code = fs.readFileSync(bundlePath, 'utf8');
+  const sandbox = {
+    console,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    JSON,
+    Error,
+    TypeError,
+    RangeError,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(code, sandbox, { filename: bundlePath, timeout: 60000 });
+  return sandbox.__BEIMING_PT_MOD__;
+}
+
+function findMaterialByName(node, name) {
+  if (!node || typeof node !== 'object') return null;
+  if (node.material?.name === name) return node.material;
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      const hit = findMaterialByName(child, name);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+test('光追模版 scene.ts 按整数帧镜头表与事件表求值：切 30fps / retime 不提前切镜不冻帧、动作时长一致且尊重 film.json 预设', async () => {
+  const repoRoot = path.resolve(LOCK_PATH, '../../..');
+  const tplSceneSrc = fs.readFileSync(path.join(repoRoot, 'routes/d-pathtrace/template/scene.ts'), 'utf8');
+  const tplFilmRaw = JSON.parse(fs.readFileSync(path.join(repoRoot, 'routes/d-pathtrace/template/film.json'), 'utf8'));
+
+  await withTempDir('bm-pt-tpl-timing-', async dir => {
+    const sdkDir = path.join(dir, 'sdk');
+    writeTemplateMockSdk(sdkDir);
+
+    async function runVariant(tag, filmJson) {
+      const filmDir = path.join(dir, tag);
+      fs.mkdirSync(filmDir, { recursive: true });
+      const engineIndexRel = path.relative(filmDir, path.resolve(LOCK_PATH, '..', 'index.js')).split(path.sep).join('/');
+      const patchedScene = tplSceneSrc.replace('../../engine/pathtrace/index.js', engineIndexRel);
+      fs.writeFileSync(path.join(filmDir, 'scene.ts'), patchedScene);
+      fs.writeFileSync(path.join(filmDir, 'film.json'), JSON.stringify(filmJson, null, 2));
+
+      const bundled = await bundlePathtraceFilm({ filmDir, sdkDir, probeOut: path.join(dir, `out-${tag}`) });
+      const mod = evalPathtraceBundle(bundled.bundlePath);
+      const setupRes = mod.setup({});
+      const emberMat = findMaterialByName(setupRes.scene, 'amber-core-seam');
+      assert.ok(emberMat, `${tag}: 应找到暖金导光核材质`);
+      const sampleAt = f => {
+        mod.frame({ time: f / filmJson.output.fps, state: { frame: f, hideTexts: false } });
+        return {
+          fov: setupRes.camera.fov,
+          camZ: setupRes.camera.position.z,
+          ember: emberMat.emissiveIntensity,
+        };
+      };
+      return { bundled, setupRes, sampleAt };
+    }
+
+    // 1. 24fps 基准（72 帧，S01 [0,36)，S02 [36,72)，sweep-strike=12，reveal-lock=40）
+    const film24 = {
+      ...tplFilmRaw,
+      id: 'tpl-24',
+      title: '基准片名',
+    };
+    const r24 = await runVariant('v24', film24);
+
+    // 2. 切 30fps（90 帧，S01 [0,45)，S02 [45,90)，sweep-strike=15，reveal-lock=50，preset=preview）
+    const film30 = {
+      ...tplFilmRaw,
+      id: 'tpl-30',
+      title: '高帧率片名',
+      output: { profile: 'web-1080p30', width: 1920, height: 1080, fps: 30, frameCount: 90 },
+      fps: 30,
+      dur: 3,
+      shots: [
+        { id: 'S01', in: 0, out: 45, evaluation: 'absolute', transition: 'cut' },
+        { id: 'S02', in: 45, out: 90, evaluation: 'absolute', transition: 'cut' },
+      ],
+      events: [
+        { id: 'sweep-strike', frame: 15, shot: 'S01', audio: 'arc-sweep', visual: 'grazing-flare', domain: 'sfx' },
+        { id: 'reveal-lock', frame: 50, shot: 'S02', audio: 'anvil-lock', visual: 'monolith-reveal', domain: 'sfx' },
+      ],
+      pathtrace: { ...tplFilmRaw.pathtrace, preset: 'preview' },
+    };
+    const r30 = await runVariant('v30', film30);
+
+    // preset 不能被模版硬编码 'cinematic' 覆盖
+    assert.equal(r30.setupRes.options.preset, 'preview', 'film.json 的 pathtrace.preset 不应被模版硬编码覆盖');
+
+    // 30fps 第 36 帧仍属于 S01，不得提前切镜或提前出标题
+    assert.equal(r30.sampleAt(36).fov, 36, '30fps 第 36 帧仍应处于 S01（fov 36）');
+    assert.equal(r30.bundled.probe.frames[36].items.length, 0, '30fps 第 36 帧不应提前出现 S02 铭牌文字');
+    assert.equal(r30.sampleAt(44).fov, 36, '30fps 第 44 帧仍应处于 S01');
+    assert.equal(r30.sampleAt(45).fov, 40, '30fps 第 45 帧应切入 S02（fov 40）');
+    assert.equal(r30.bundled.probe.frames[45].items.length, 1, '30fps 第 45 帧应显示铭牌文字');
+    assert.equal(r30.bundled.probe.frames[45].items[0].alpha, 0.94, '30fps 第 45 帧锁止前铭牌透明度应为 0.94');
+    assert.equal(r30.bundled.probe.frames[50].items[0].alpha, 1, '30fps 第 50 帧（reveal-lock）起铭牌透明度应为 1');
+
+    // 30fps 第 71–89 帧不能冻住：相机应持续推进
+    const z71 = r30.sampleAt(71).camZ;
+    const z80 = r30.sampleAt(80).camZ;
+    const z89 = r30.sampleAt(89).camZ;
+    assert.ok(z89 < z80 && z80 < z71, `30fps 第 71–89 帧镜头应持续推进，实际 z=[${z71}, ${z80}, ${z89}]`);
+    assert.ok(Math.abs(z71 - z89) > 0.05, `30fps 第 71–89 帧推进幅度过小（疑似冻帧）：${Math.abs(z71 - z89)}`);
+
+    // 24fps 与 30fps 同物理时刻的动作时长一致
+    assert.ok(Math.abs(r24.sampleAt(12).ember - r30.sampleAt(15).ember) < 1e-6, 't=0.5s 掠射峰值强度在 24fps 与 30fps 下应一致');
+    assert.ok(Math.abs(r24.sampleAt(16).ember - r30.sampleAt(20).ember) < 1e-6, 't=0.5s+1/6s 掠射脉冲衰减宽度在 24fps 与 30fps 下应一致');
+    assert.ok(Math.abs(r24.sampleAt(40).ember - r30.sampleAt(50).ember) < 1e-6, 'reveal-lock 瞬间强度在 24fps 与 30fps 下应一致');
+    assert.ok(Math.abs(r24.sampleAt(52).ember - r30.sampleAt(65).ember) < 1e-6, 'reveal-lock 后 +0.5s 衰减在 24fps 与 30fps 下应一致');
+
+    // 3. retime 改切点后（24fps，S01 [0,48)，S02 [48,96)，sweep-strike=18，reveal-lock=54）
+    const filmRetime = {
+      ...tplFilmRaw,
+      id: 'tpl-retime',
+      title: '改切点片名',
+      output: { profile: 'web-1080p24', width: 1920, height: 1080, fps: 24, frameCount: 96 },
+      fps: 24,
+      dur: 4,
+      shots: [
+        { id: 'S01', in: 0, out: 48, evaluation: 'absolute', transition: 'cut' },
+        { id: 'S02', in: 48, out: 96, evaluation: 'absolute', transition: 'cut' },
+      ],
+      events: [
+        { id: 'sweep-strike', frame: 18, shot: 'S01', audio: 'arc-sweep', visual: 'grazing-flare', domain: 'sfx' },
+        { id: 'reveal-lock', frame: 54, shot: 'S02', audio: 'anvil-lock', visual: 'monolith-reveal', domain: 'sfx' },
+      ],
+    };
+    const rRet = await runVariant('vretime', filmRetime);
+    assert.equal(rRet.sampleAt(36).fov, 36, 'retime 后第 36 帧仍应在 S01');
+    assert.equal(rRet.bundled.probe.frames[47].items.length, 0, 'retime 后第 47 帧仍不应显示 S02 铭牌');
+    assert.equal(rRet.sampleAt(48).fov, 40, 'retime 后第 48 帧才应切至 S02');
+    assert.equal(rRet.bundled.probe.frames[53].items[0].alpha, 0.94, 'retime 后第 53 帧应在锁止前');
+    assert.equal(rRet.bundled.probe.frames[54].items[0].alpha, 1, 'retime 后第 54 帧应锁止');
+    assert.ok(rRet.sampleAt(95).camZ < rRet.sampleAt(71).camZ, 'retime 后第 71–95 帧不得冻住');
+  });
+});
+
+test('pathtrace.overlay = "page" 在场景入口与打包探测阶段明确拒绝（退出码 4），手册亦如实标明未实现', async () => {
+  const repoRoot = path.resolve(LOCK_PATH, '../../..');
+  const dummyCamera = { fov: 42, near: 0.05, position: { x: 0, y: 0, z: 5 }, up: { x: 0, y: 1, z: 0 }, target: { x: 0, y: 0, z: 0 } };
+  const def = definePathtraceFilm(() => ({
+    scene: {},
+    camera: dummyCamera,
+    renderFrame() {},
+  }));
+
+  const pageOverlayFilm = {
+    schemaVersion: 2,
+    id: 'overlay-reject',
+    title: '叠层拒绝测试',
+    route: 'd',
+    backend: 'pathtrace',
+    entry: 'scene.ts',
+    output: { width: 1920, height: 1080, fps: 24, frameCount: 4 },
+    shots: [{ id: 'S01', in: 0, out: 4 }],
+    events: [],
+    pathtrace: { preset: 'cinematic', spp: 8, animaticSpp: 4, denoise: 'auto', seed: 2026, overlay: 'page' },
+  };
+
+  assert.throws(
+    () => def.probeFilm({ film: pageOverlayFilm }),
+    err => err.exitCode === 4 && /overlay/.test(err.message) && /尚未实现/.test(err.message),
+    'probeFilm 应对 pathtrace.overlay="page" 抛出退出码 4 的明确拒绝错误',
+  );
+  assert.throws(
+    () => def.createInstance({ film: pageOverlayFilm }),
+    err => err.exitCode === 4 && /overlay/.test(err.message) && /尚未实现/.test(err.message),
+    'createInstance 应对 pathtrace.overlay="page" 抛出退出码 4 的明确拒绝错误',
+  );
+
+  // overlay="none" 与省略 overlay 保持正常
+  const noneFilm = { ...pageOverlayFilm, pathtrace: { ...pageOverlayFilm.pathtrace, overlay: 'none' } };
+  assert.equal(def.probeFilm({ film: noneFilm }).frameCount, 4);
+
+  // bundlePathtraceFilm 路径同样在探测阶段拒绝并返回退出码 4
+  await withTempDir('bm-pt-overlay-reject-', async dir => {
+    const sdkDir = path.join(dir, 'sdk');
+    writeMockSdk(sdkDir);
+    const filmDir = path.join(dir, 'film-overlay');
+    fs.mkdirSync(filmDir, { recursive: true });
+    const engineIndexRel = path.relative(filmDir, path.resolve(LOCK_PATH, '..', 'index.js')).split(path.sep).join('/');
+    fs.writeFileSync(path.join(filmDir, 'film.json'), JSON.stringify(pageOverlayFilm, null, 2));
+    fs.writeFileSync(
+      path.join(filmDir, 'scene.ts'),
+      [
+        'import { PerspectiveCamera, Scene } from "@threert/scene";',
+        `import { definePathtraceFilm } from ${JSON.stringify(engineIndexRel)};`,
+        'export default definePathtraceFilm(({ width, height }) => ({',
+        '  scene: new Scene(),',
+        '  camera: new PerspectiveCamera(42, width / height, 0.05, 100),',
+        '  renderFrame() {},',
+        '}));',
+      ].join('\n'),
+    );
+
+    await assert.rejects(
+      () => bundlePathtraceFilm({ filmDir, sdkDir, probeOut: path.join(dir, 'out') }),
+      err => err.exitCode === 4 && /overlay/.test(err.message) && /尚未实现/.test(err.message),
+      'bundlePathtraceFilm 应对 pathtrace.overlay="page" 以退出码 4 拒绝',
+    );
+  });
+
+  // 两份 D 路线手册必须如实标明 overlay="page" 尚未实现
+  const routeManual = fs.readFileSync(path.join(repoRoot, 'routes/d-pathtrace/README.md'), 'utf8');
+  const engManual = fs.readFileSync(path.join(repoRoot, 'docs/routes/pathtrace.md'), 'utf8');
+  assert.match(routeManual, /`overlay`[^\n]*尚未实现/, 'routes/d-pathtrace/README.md 应如实标明 overlay="page" 尚未实现');
+  assert.match(engManual, /`overlay`[^\n]*尚未实现/, 'docs/routes/pathtrace.md 应如实标明 overlay="page" 尚未实现');
 });

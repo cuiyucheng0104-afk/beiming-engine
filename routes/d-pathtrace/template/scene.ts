@@ -1,7 +1,7 @@
 // 北冥光追 · 物理路径追踪（D 路线）起步模版场景：
-//   S01 [0, 36)  微距掠射：线性高光灯刃贴面扫过五座斜切拉丝钨钢碑，第 12 帧（sweep-strike）掠过中央主棱
-//   S02 [36, 72) 定格揭示：切至镜面黑曜石底座全景（48 SPP），第 40 帧（reveal-lock）点亮底座暖金能量环与左上安全区三维微晶铭牌
-// 画面是整数帧 frame 的纯函数（evaluation: "absolute"），无跨帧可变状态。
+//   S01（默认 24fps 下 [0, 36)）微距掠射：线性高光灯刃贴面扫过五座斜切拉丝钨钢碑，在 sweep-strike 事件帧掠过中央主棱
+//   S02（默认 24fps 下 [36, 72)）定格揭示：切至镜面黑曜石底座全景（48 SPP），在 reveal-lock 事件帧点亮底座暖金能量环与左上安全区三维微晶铭牌
+// 画面是整数帧 frame 的纯函数（evaluation: "absolute"），切点与事件帧统一从 film.json 的 shots[] / events[] 与上下文读取，无跨帧可变状态。
 
 import {
   BoxGeometry,
@@ -97,7 +97,7 @@ function titleTargetBox(screenW: number, screenH: number): [number, number, numb
   ];
 }
 
-export default definePathtraceFilm(({ width, height, fps, seed, film }) => {
+export default definePathtraceFilm(({ width, height, fps, frameCount, seed, film }) => {
   const scene = new Scene();
   scene.background = new Color(0x090d14);
 
@@ -233,22 +233,82 @@ export default definePathtraceFilm(({ width, height, fps, seed, film }) => {
 
   const baseSeed = Number.isInteger(seed) ? seed : Number(film?.pathtrace?.seed ?? 2026);
   const titleText = String(film?.title || '北冥光追');
+  const rawEvents = Array.isArray(film?.events) ? film.events : [];
 
-  function applyState(frame: number, screenW: number, screenH: number, hideTexts: boolean): void {
-    const f = clamp(Math.round(frame), 0, 71);
+  function findEventFrame(id: string, fallback: number): number {
+    for (const item of rawEvents) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        (item as { id?: unknown }).id === id &&
+        typeof (item as { frame?: unknown }).frame === 'number' &&
+        Number.isFinite((item as { frame?: unknown }).frame)
+      ) {
+        return Math.round((item as { frame: number }).frame);
+      }
+    }
+    return fallback;
+  }
+
+  function resolveTiming(
+    frame: number,
+    ctx: {
+      fps?: number;
+      frameCount?: number;
+      shot?: string;
+      shotInfo?: { id: string; in: number; out: number; index: number; length: number };
+      localFrame?: number;
+    },
+  ) {
+    const totalFrames = Math.max(1, Math.trunc(ctx.frameCount || frameCount || 1));
+    const f = clamp(Math.round(frame), 0, totalFrames - 1);
+    const curFps = Math.max(1, Number(ctx.fps || fps || 24));
+    const fpsScale = curFps / 24;
+    const shotInfo = ctx.shotInfo ?? { id: ctx.shot || 'S01', in: 0, out: totalFrames, index: 0, length: totalFrames };
+    const shotLen = Math.max(1, shotInfo.length || shotInfo.out - shotInfo.in);
+    const localFrame = clamp(
+      typeof ctx.localFrame === 'number' && Number.isFinite(ctx.localFrame)
+        ? Math.round(ctx.localFrame)
+        : f - shotInfo.in,
+      0,
+      shotLen - 1,
+    );
+    const isShot1 = ctx.shot === 'S01' || (shotInfo.index === 0 && ctx.shot !== 'S02');
+    return { f, curFps, fpsScale, shotInfo, shotLen, localFrame, isShot1 };
+  }
+
+  function applyState(
+    frame: number,
+    ctx: {
+      width?: number;
+      height?: number;
+      fps?: number;
+      frameCount?: number;
+      shot?: string;
+      shotInfo?: { id: string; in: number; out: number; index: number; length: number };
+      localFrame?: number;
+    },
+    hideTexts: boolean,
+  ): void {
+    const timing = resolveTiming(frame, ctx);
+    const { f, fpsScale, shotInfo, shotLen, localFrame, isShot1 } = timing;
+    const screenW = ctx.width || width;
+    const screenH = ctx.height || height;
     const rnd01 = (frameSeed(baseSeed, f) & 0xffff) / 65535;
     camera.aspect = screenW / screenH;
 
-    if (f < 36) {
-      // S01 [0, 36)：近景微距掠射，第 12 帧高光灯刃正对中央主钨钢棱面（sweep-strike）
-      const u = f / 35;
+    if (isShot1) {
+      // S01：近景微距掠射，高光灯刃在 sweep-strike 事件帧正对中央主钨钢棱面
+      const u = shotLen > 1 ? localFrame / (shotLen - 1) : 0;
       const ease = smoothstep(0, 1, u);
       camera.fov = 36;
       camera.position.set(lerp(-0.56, 0.36, ease), lerp(0.06, 0.14, ease), lerp(1.66, 1.52, ease));
       camera.lookAt(lerp(-0.08, 0.08, ease), 0.05, 0.02);
 
       const sweepX = lerp(-0.96, 1.04, u);
-      const strikePulse = Math.exp(-Math.pow((f - 12) / 3.2, 2));
+      const strikeFrame = findEventFrame('sweep-strike', shotInfo.in + Math.round(shotLen / 3));
+      const strikeWidth = Math.max(1e-6, 3.2 * fpsScale);
+      const strikePulse = Math.exp(-Math.pow((f - strikeFrame) / strikeWidth, 2));
       wandLight.intensity = 185 + 145 * strikePulse + rnd01 * 4;
       wandLight.position.set(sweepX * 1.45, 0.22, 1.95);
       wandLight.lookAt(sweepX * 0.45, 0.06, 0);
@@ -262,11 +322,13 @@ export default definePathtraceFilm(({ width, height, fps, seed, film }) => {
       emberMat.emissiveIntensity = 14 + 16 * strikePulse;
       waferBadge.visible = false;
     } else {
-      // S02 [36, 72)：全景黑曜石镜面揭示，第 40 帧底座暖金能量环与左上微晶铭牌锁止（reveal-lock）
-      const u = (f - 36) / 35;
+      // S02：全景黑曜石镜面揭示，在 reveal-lock 事件帧点亮底座暖金能量环与左上微晶铭牌
+      const u = shotLen > 1 ? localFrame / (shotLen - 1) : 0;
       const ease = smoothstep(0, 1, u);
-      const lockProgress = smoothstep(36, 40, f);
-      const lockFlash = f >= 40 ? Math.exp(-(f - 40) / 5.5) : 0;
+      const lockFrame = findEventFrame('reveal-lock', shotInfo.in + Math.max(1, Math.round(4 * fpsScale)));
+      const lockProgress = lockFrame <= shotInfo.in ? 1 : smoothstep(shotInfo.in, lockFrame, f);
+      const lockDecay = Math.max(1e-6, 5.5 * fpsScale);
+      const lockFlash = f >= lockFrame ? Math.exp(-(f - lockFrame) / lockDecay) : 0;
 
       camera.fov = 40;
       camera.position.set(lerp(-0.14, 0.14, ease), lerp(0.36, 0.28, ease), lerp(3.78, 3.46, ease));
@@ -298,16 +360,16 @@ export default definePathtraceFilm(({ width, height, fps, seed, film }) => {
   return {
     scene,
     camera,
-    options: { name: String(film?.id || 'pathtrace-film'), preset: 'cinematic' },
+    options: { name: String(film?.id || 'pathtrace-film') },
     renderFrame(frame, ctx) {
-      applyState(frame, ctx.width || width, ctx.height || height, Boolean(ctx.hideTexts));
+      applyState(frame, ctx, Boolean(ctx.hideTexts));
     },
     textsAt(frame, ctx) {
-      const f = clamp(Math.round(frame), 0, 71);
-      if (f < 36) return [];
+      const timing = resolveTiming(frame, ctx);
+      if (timing.isShot1) return [];
       const curW = ctx.width || width;
       const curH = ctx.height || height;
-      applyState(f, curW, curH, false);
+      applyState(timing.f, ctx, false);
       const fallback = titleTargetBox(curW, curH);
       const projected = projectBoxToPixels(waferBadge, camera, curW, curH) ?? fallback;
       const box: [number, number, number, number] = [
@@ -316,12 +378,13 @@ export default definePathtraceFilm(({ width, height, fps, seed, film }) => {
         Math.max(16, Math.round(projected[2])),
         Math.max(12, Math.round(projected[3])),
       ];
+      const lockFrame = findEventFrame('reveal-lock', timing.shotInfo.in + Math.max(1, Math.round(4 * timing.fpsScale)));
       return [
         {
           id: 'title',
           text: titleText,
           box,
-          alpha: f >= 40 ? 1 : 0.94,
+          alpha: timing.f >= lockFrame ? 1 : 0.94,
           font: 'Noto Sans SC',
         },
       ];
