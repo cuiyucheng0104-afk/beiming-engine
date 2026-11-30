@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -313,34 +314,60 @@ describe('resolvePython 缓存失效与环境隔离', () => {
     const dir = makeTempDir(t);
     const realPy = resolvePython();
 
-    // 1. 显式路径删除后缓存失效
-    const explicitLink = join(dir, process.platform === 'win32' ? 'tmp-py.exe' : 'tmp-py');
-    try {
-      symlinkSync(realPy, explicitLink);
-    } catch (err) {
-      if (process.platform === 'win32' && err?.code === 'EPERM') {
-        t.skip('当前 Windows 环境无创建符号链接权限');
-        return;
+    // Windows 下孤立符号链接在收窄 PATH 时找不到 python3xx.dll，且受符号链接权限限制；
+    // 改用最小无 pip 虚拟环境提供原生 python.exe 启动器（不走 .cmd），POSIX 用符号链接。
+    const makeTempPython = (slot, posixName) => {
+      if (process.platform === 'win32') {
+        const venvDir = join(dir, slot);
+        const r = spawnSync(realPy, ['-m', 'venv', '--without-pip', venvDir], {
+          shell: false,
+          windowsHide: true,
+          timeout: 60000,
+          encoding: 'utf8',
+        });
+        assert.equal(r.status, 0, `创建临时虚拟环境失败：${r.stderr || r.error?.message || ''}`);
+        const binDir = join(venvDir, 'Scripts');
+        const cmdName = 'python.exe';
+        return { binDir, cmdName, fullPath: join(binDir, cmdName) };
       }
-      throw err;
-    }
-    assert.equal(resolvePython(explicitLink), explicitLink);
-    rmSync(explicitLink);
-    assert.throws(() => resolvePython(explicitLink), isCode('env.python-missing'));
+      const binDir = join(dir, slot);
+      mkdirSync(binDir);
+      const fullPath = join(binDir, posixName);
+      symlinkSync(realPy, fullPath);
+      return { binDir, cmdName: posixName, fullPath };
+    };
 
-    // 2. 通过 BEIMING_PYTHON + PATH 解析的符号链接删除后缓存失效
-    const binDir = join(dir, 'bin');
-    mkdirSync(binDir);
-    const cmdName = process.platform === 'win32' ? 'cached-py-link.exe' : 'cached-py-link';
-    const pathLink = join(binDir, cmdName);
-    symlinkSync(realPy, pathLink);
-    const found = resolvePython({ env: { BEIMING_PYTHON: cmdName, PATH: binDir } });
+    // 1. 显式路径删除后缓存失效
+    const explicitPy = makeTempPython('explicit-py', 'tmp-py');
+    assert.equal(resolvePython(explicitPy.fullPath), explicitPy.fullPath);
+    rmSync(explicitPy.fullPath);
+    assert.throws(() => resolvePython(explicitPy.fullPath), isCode('env.python-missing'));
+
+    // 2. 通过 BEIMING_PYTHON + PATH 解析的可执行文件删除后缓存失效
+    const pathPy = makeTempPython('path-py', 'cached-py-link');
+    const found = resolvePython({ env: { BEIMING_PYTHON: pathPy.cmdName, PATH: pathPy.binDir } });
     assert.ok(found.length > 0);
-    rmSync(pathLink);
+    rmSync(pathPy.fullPath);
     assert.throws(
-      () => resolvePython({ env: { BEIMING_PYTHON: cmdName, PATH: binDir } }),
+      () => resolvePython({ env: { BEIMING_PYTHON: pathPy.cmdName, PATH: pathPy.binDir } }),
       isCode('env.python-missing'),
     );
+
+    // 3. PATH 中的包装入口删除后，即使 sys.executable 指向的底层解释器仍在，也不得命中旧缓存（POSIX shell 包装脚本）
+    if (process.platform !== 'win32') {
+      const shimDir = join(dir, 'shim-bin');
+      mkdirSync(shimDir);
+      const shimName = 'cached-py-shim';
+      const shimPath = join(shimDir, shimName);
+      writeFileSync(shimPath, `#!/bin/sh\nexec "${realPy}" "$@"\n`, { mode: 0o755 });
+      const shimFound = resolvePython({ env: { BEIMING_PYTHON: shimName, PATH: shimDir } });
+      assert.ok(shimFound.length > 0);
+      rmSync(shimPath);
+      assert.throws(
+        () => resolvePython({ env: { BEIMING_PYTHON: shimName, PATH: shimDir } }),
+        isCode('env.python-missing'),
+      );
+    }
   });
 
   test('切换 PYTHONPATH、PYTHONHOME、VIRTUAL_ENV 时 resolvePython 不串用旧探测缓存', (t) => {

@@ -148,6 +148,28 @@ export async function deriveViewChain({ blenderBin, dir, limitMs }) {
   return { blender, ocio, chain };
 }
 
+function hasNonDirectoryAncestor(targetPath) {
+  let cur = dirname(resolve(targetPath));
+  while (true) {
+    try {
+      const st = statSync(cur);
+      return !st.isDirectory();
+    } catch (err) {
+      if (err.code === 'ENOTDIR') return true;
+      if (err.code === 'ENOENT') {
+        let lst;
+        try { lst = lstatSync(cur, { throwIfNoEntry: false }); } catch (e) { if (e.code === 'ENOTDIR') return true; throw e; }
+        if (lst) return true;
+      } else {
+        throw err;
+      }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+}
+
 /** dir 里的算子文件逐个对清单：多、少、类型不对、哈希对不上都报错。返回进锁的算子链 [{ file, sha256 }] */
 export function verifyViewChain(dir, lock = readChainLock()) {
   const hint = `（要 Blender ${Object.keys(lock.blender).join(' 或 ')} 自带的色彩配置）`;
@@ -162,6 +184,7 @@ export function verifyViewChain(dir, lock = readChainLock()) {
     let linkStat = null;
     try { linkStat = lstatSync(dir, { throwIfNoEntry: false }); } catch (e) { if (e.code !== 'ENOTDIR') throw e; }
     if (linkStat) throw fail('env.lib-mismatch', '算子目录不是目录');
+    if (hasNonDirectoryAncestor(dir)) throw fail('env.lib-mismatch', '算子目录的上级路径不是目录');
   }
   if (dirStat) {
     if (!dirStat.isDirectory()) throw fail('env.lib-mismatch', '算子目录不是目录');

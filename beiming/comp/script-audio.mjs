@@ -3,8 +3,8 @@
 // 校验产出的 48 kHz WAV（声道、有限样本、与片长帧数一致）及可选伴随产物（report.json、stems/*.wav）。
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
@@ -122,6 +122,7 @@ const probeCache = new Map();
 
 const CANONICAL_ENV_KEYS = new Set([
   'PATH',
+  'PATHEXT',
   'PYTHONPATH',
   'PYTHONHOME',
   'VIRTUAL_ENV',
@@ -168,6 +169,46 @@ function mergeEnv(base, override) {
   return out;
 }
 
+function isRunnableFile(p) {
+  try {
+    if (!statSync(p).isFile()) return false;
+    if (process.platform !== 'win32') accessSync(p, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findExecutableFile(candidatePath, pathExts) {
+  if (isRunnableFile(candidatePath)) return resolve(candidatePath);
+  if (process.platform === 'win32') {
+    const lower = candidatePath.toLowerCase();
+    for (const ext of pathExts) {
+      if (lower.endsWith(ext.toLowerCase())) continue;
+      const withExt = `${candidatePath}${ext}`;
+      if (isRunnableFile(withExt)) return resolve(withExt);
+    }
+  }
+  return null;
+}
+
+function resolveCommandPath(cmd, env) {
+  const pathExts = process.platform === 'win32'
+    ? String(env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
+    : [];
+  if (cmd.includes('/') || cmd.includes('\\')) {
+    return findExecutableFile(cmd, pathExts);
+  }
+  const rawPath = env.PATH || '';
+  for (const rawDir of rawPath.split(delimiter)) {
+    const dir = rawDir.trim().replace(/^"(.*)"$/, '$1');
+    if (!dir) continue;
+    const hit = findExecutableFile(join(dir, cmd), pathExts);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 function probeInterpreter(cmd, prefixArgs, env, requireNumpy) {
   const effectiveEnv = mergeEnv(env ?? process.env, {
     PYTHONUTF8: '1',
@@ -180,14 +221,20 @@ function probeInterpreter(cmd, prefixArgs, env, requireNumpy) {
     prefixArgs.join(' '),
     requireNumpy ? 'np' : 'sys',
     envPart('PATH'),
+    process.platform === 'win32' ? envPart('PATHEXT') : '',
     envPart('PYTHONPATH'),
     envPart('PYTHONHOME'),
     envPart('VIRTUAL_ENV'),
   ].join('\0');
+  const resolvedCmd = resolveCommandPath(cmd, effectiveEnv);
   if (probeCache.has(cacheKey)) {
     const cached = probeCache.get(cacheKey);
-    const cmdIsPath = cmd.includes('/') || cmd.includes('\\');
-    if ((!cmdIsPath || existsSync(cmd)) && cached.executable && existsSync(cached.executable)) {
+    if (
+      cached.resolvedCmd
+      && resolvedCmd === cached.resolvedCmd
+      && cached.executable
+      && existsSync(cached.executable)
+    ) {
       return cached;
     }
     probeCache.delete(cacheKey);
@@ -203,7 +250,7 @@ function probeInterpreter(cmd, prefixArgs, env, requireNumpy) {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const exe = !r.error && r.status === 0 ? (r.stdout || '').trim().split(/\r?\n/).pop() || cmd : null;
-  const res = { ok: Boolean(exe), executable: exe, error: r.error, status: r.status, stderr: r.stderr || '' };
+  const res = { ok: Boolean(exe), executable: exe, resolvedCmd, error: r.error, status: r.status, stderr: r.stderr || '' };
   if (res.ok) probeCache.set(cacheKey, res);
   return res;
 }

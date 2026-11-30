@@ -61,8 +61,12 @@ test('目录核对：异常目录项与非目录路径按契约报错，不抛�
   writeFileSync(fileAsDir, 'not-a-dir');
   assert.throws(() => verifyViewChain(fileAsDir, lock), code('env.lib-mismatch'));
 
-  // 算子目录的上级路径是普通文件：不抛裸 ENOTDIR，也不误报缺文件
+  // 算子目录的上级路径是普通文件（含多层子路径）：不抛裸 ENOTDIR，也不在 Windows 返回 ENOENT 时误报缺文件
   assert.throws(() => verifyViewChain(join(fileAsDir, 'agx-mhc'), lock), code('env.lib-mismatch'));
+  assert.throws(() => verifyViewChain(join(fileAsDir, 'nested', 'agx-mhc'), lock), code('env.lib-mismatch'));
+
+  // 正常不存在的算子目录（上级都是目录）：仍报 env.missing-tool
+  assert.throws(() => verifyViewChain(join(work, 'not-created-yet', 'agx-mhc'), lock), code('env.missing-tool'));
 
   if (process.platform !== 'win32') {
     const brokenLinkCase = join(work, 'entry-is-broken-link');
@@ -80,6 +84,7 @@ test('目录核对：异常目录项与非目录路径按契约报错，不抛�
     const brokenRoot = join(work, 'dir-is-broken-link');
     symlinkSync(join(work, 'missing-root-target'), brokenRoot);
     assert.throws(() => verifyViewChain(brokenRoot, lock), code('env.lib-mismatch'));
+    assert.throws(() => verifyViewChain(join(brokenRoot, 'agx-mhc'), lock), code('env.lib-mismatch'));
   }
 });
 
