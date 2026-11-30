@@ -221,7 +221,7 @@ fn rel_path(v: &Value, at: &str, ext: &str) -> R<String> {
 // ------------------------------------------------------------------------------------------ 读出来的包
 
 /// 材质参数（参数登记表：`baseColor`、`metallic`、`roughness`，可选的 `emissionColor`、`emissionStrength`）；`mix` 的 `set` 只列其中几个。
-/// 自发光两项在 `world_at` 里进内核材质的发光量（发光面不做直接光采样）；`mix` 节点这一版不求值。
+/// 自发光两项在 `world_at` 里进内核材质的发光量（发光面不做直接光采样）；`mix` 节点改这两项的那一支不求值（`pattern_table` 只编底色、金属度、粗糙度）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Params {
     pub base_color: Option<[f64; 3]>,
@@ -1492,7 +1492,7 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
         w.settings.preset = name.to_string();
     }
     let mut sc = scene::build(&w, Path::new("."), presets, overrides)?;
-    // 发光面照 Cycles 材质的 emission_sampling = NONE：不进灯的列表，只在相机射线或材质采样的射线打中时计入（STRUCTURES.md 第 61 条）
+    // 发光面照 Cycles 材质的 emission_sampling = NONE：不进灯的列表，只在相机射线或材质采样的射线打中时计入（STRUCTURES.md 第 62 条）
     sc.sample_emission = false;
     // 图案节点表：每个带图案节点的材质一段，材质记录的 pattern_first、pattern_count 指过去（以节点计）
     for (i, m) in p.materials.iter().enumerate().filter(|(_, m)| !m.pattern.is_empty()) {

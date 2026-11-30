@@ -13,7 +13,8 @@
 //   负对照：直接光与间接光对调、光泽并进漫反射（在 out/ 下的源码副本里改、另编），每一条都必须判不过（有一个通道两道门里有一道不过）。
 //   node beiming/sources/core/chassis/lightpaths.mjs --root <参考包根目录> [--only <场景包名>] [--no-negative] [--out 报告.json]
 //   不给 --root 时读 BEIMING_CORE_LADDER_ROOT。
-// 退出码：0 全部过；4 有一项不过；3 缺工具链或参考包；2 用法错误。
+//   漏判：任务表里有、结果表里没有结果的（场景包, 帧），覆盖表或结果表指向、参考包清单却不在的，都记进报告的 missing，有漏的不算全部过。
+// 退出码：0 全部过；4 有一项不过或有漏判；3 缺工具链或参考包；2 用法错误。
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
@@ -44,10 +45,11 @@ const frame = (w, h, data) => ({ width: w, height: h, data, channels: 3 });
 const lightPathsOf = (channels) => LIGHT_PATHS.filter((n) => channels.includes(n));
 
 /** 覆盖表的 points；根目录没有 coverage.json 时，从出参考包的任务表 jobs.json（pack、frame、size、points[].id）与结果表
- *  refs-results.jsonl（每行 pack、frame、address；同一包同一帧有多行时取最后一行）拼出同样的字段 */
+ *  refs-results.jsonl（每行 pack、frame、address；同一包同一帧有多行时取最后一行）拼出同样的字段。
+ *  返回 { points, missing }：missing 是任务表里有、结果表里没有结果的 [{ pack, frame, reason }] */
 function coveragePoints(root) {
   const file = path.join(root, 'coverage.json');
-  if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8')).points;
+  if (fs.existsSync(file)) return { points: JSON.parse(fs.readFileSync(file, 'utf8')).points, missing: [] };
   const jobs = path.join(root, 'jobs.json'), results = path.join(root, 'refs-results.jsonl');
   if (!fs.existsSync(jobs) || !fs.existsSync(results)) throw missing(`参考包根目录 ${root} 里没有 coverage.json，也没有 jobs.json 与 refs-results.jsonl`);
   const address = new Map();
@@ -55,27 +57,37 @@ function coveragePoints(root) {
     const r = JSON.parse(line);
     address.set(`${r.pack}#${r.frame}`, r.address);
   }
-  return JSON.parse(fs.readFileSync(jobs, 'utf8')).flatMap((j) => {
+  const lost = [];
+  const points = JSON.parse(fs.readFileSync(jobs, 'utf8')).flatMap((j) => {
     const ref = address.get(`${j.pack}#${j.frame}`);
+    if (!ref) lost.push({ pack: j.pack, frame: j.frame, reason: 'refs-results.jsonl 里没有这一包这一帧的结果' });
     return ref ? j.points.map((p) => ({ id: p.id, scenePackDir: `scene-packs/${j.pack}`, frame: j.frame, size: j.size, ref })) : [];
   });
+  return { points, missing: lost };
 }
 
-/** 参考包根目录里带光路通道的取值点：按（场景包, 帧）一个。[{ ids, pack, frame, size, ref, channels }] */
+/** 参考包根目录里带光路通道的取值点：按（场景包, 帧）一个。{ points: [{ ids, pack, frame, size, ref, channels }], missing: [{ pack, frame, reason }] }；
+ *  参考包清单不在的取值点判不了，按（场景包, 帧, 参考包）记一次进 missing */
 export function lightPathPoints(root) {
   const by = new Map();
-  for (const p of coveragePoints(root)) {
+  const { points, missing: lost } = coveragePoints(root);
+  const gone = new Set();
+  for (const p of points) {
     const manifest = path.join(root, 'refs', p.ref, 'ref.json');
-    if (!fs.existsSync(manifest)) continue;
+    const pack = path.basename(p.scenePackDir), key = `${pack}#${p.frame}`;
+    if (!fs.existsSync(manifest)) {
+      if (!gone.has(`${key}#${p.ref}`)) lost.push({ pack, frame: p.frame, reason: `参考包清单 refs/${p.ref}/ref.json 不在` });
+      gone.add(`${key}#${p.ref}`);
+      continue;
+    }
     const channels = lightPathsOf(JSON.parse(fs.readFileSync(manifest, 'utf8')).channels ?? []);
     if (!channels.length) continue;
-    const pack = path.basename(p.scenePackDir), key = `${pack}#${p.frame}`;
     if (!by.has(key)) by.set(key, { ids: [], pack, frame: p.frame, size: p.size, ref: p.ref, channels });
     const g = by.get(key);
     if (g.ref !== p.ref) throw new Error(`覆盖表里 ${pack} 第 ${p.frame} 帧的取值点指向不同的参考包`);
     g.ids.push(p.id);
   }
-  return [...by.values()];
+  return { points: [...by.values()], missing: lost };
 }
 
 /** 参考包：清单、每个种子与收敛图的 color、光路通道与（有的话）三层表面颜色（RGB，行主序） */
@@ -158,7 +170,8 @@ export function judgeLightPaths(root, bin, g, { override } = {}) {
 
 export async function runLightPaths({ root, only, negative = true, log = () => {} }) {
   if (!root) throw missing('参考包根目录（--root 或 BEIMING_CORE_LADDER_ROOT）');
-  const points = lightPathPoints(root).filter((g) => !only || g.pack === only);
+  const all = lightPathPoints(root);
+  const points = all.points.filter((g) => !only || g.pack === only), lost = all.missing.filter((m) => !only || m.pack === only);
   if (!points.length) throw new Error(only ? `没有带光路通道的场景包 ${only}` : '覆盖表里没有带光路通道的取值点');
   const { bin } = buildRenderer();
   const rows = [];
@@ -177,7 +190,7 @@ export async function runLightPaths({ root, only, negative = true, log = () => {
   }
   return {
     format: 'beiming.core.lightpaths/1', k: THRESHOLDS.k, alpha: THRESHOLDS.welch.alpha, seeds: SEEDS.length, adapter: rows[0]?.adapter ?? null,
-    rows, negatives, ok: rows.every((r) => r.ok) && negatives.every((n) => n.caught),
+    rows, negatives, missing: lost, ok: rows.every((r) => r.ok) && negatives.every((n) => n.caught) && !lost.length,
   };
 }
 
@@ -209,8 +222,9 @@ export const command = defineCommand({
       ctx.out(`${r.ok ? '✓' : '✗'} ${r.pack}#${r.frame}  ${ch}  口径差（只记）核心 ${pct(r.composition.core?.rel)}，参考包 ${pct(r.composition.oracle?.rel)}`);
     }
     for (const n of report.negatives) ctx.out(`${n.caught ? '✓' : '✗'} 负对照 ${n.name}：${n.caught ? '判得出' : '判不出'}`);
+    for (const m of report.missing) ctx.out(`✗ 漏判 ${m.pack}#${m.frame}：${m.reason}`);
     ctx.out(`报告：${file}`);
-    return { data: report, outputs: [{ path: file, kind: 'report' }], ...(!report.ok && { error: { code: 'contract.chassis-lightpaths', message: '光路通道对拍有不过的项', hint: `明细见 ${file}` } }) };
+    return { data: report, outputs: [{ path: file, kind: 'report' }], ...(!report.ok && { error: { code: 'contract.chassis-lightpaths', message: report.missing.length ? `光路通道对拍有不过的项或漏判（漏 ${report.missing.length} 个）` : '光路通道对拍有不过的项', hint: `明细见 ${file}` } }) };
   },
 });
 

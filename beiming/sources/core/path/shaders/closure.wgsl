@@ -329,7 +329,7 @@ fn surface_shader_denoising_albedo(sd: ShadingPoint) -> vec3<f32> {
 // 北冥：光路通道的三类表面颜色（film.wgsl 的 film_lp_colors），照 Cycles 的 integrator/surface_shader.h：漫反射类闭包、光泽类闭包、
 // 透射类闭包各自的 bsdf_albedo 之和（光泽只算反射，透射只算透射）。只在编译开关 light_passes 的变体里。
 // 漫反射与降噪用的反照率是同一个和（surface_shader_denoising_albedo，上游顶替取上游的底色）；移植的闭包里微表面只有反射，
-// 透射是 0。上游顶替的闭包分不出光泽、透射的反照率，两样都取 1：光路通道里这两类就是乘了反照率的光（见 STRUCTURES.md 第 62 条）
+// 透射是 0。上游顶替的闭包分不出光泽、透射的反照率，两样都取 1：光路通道里这两类就是乘了反照率的光（见 STRUCTURES.md 第 63 条）
 @if(light_passes) {
     fn surface_shader_diffuse(sd: ShadingPoint) -> vec3<f32> { return surface_shader_denoising_albedo(sd); }
 
