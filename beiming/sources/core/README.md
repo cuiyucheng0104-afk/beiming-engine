@@ -27,6 +27,7 @@ await s.close(); await src.stop();
 - 装载之前的判定（宿主、作者模式、锁、卡、资产、叠加层）与 three 帧源共用 `../three/plan.mjs` 的 `planOpen`；卡、资产、叠加层这个帧源都没接，带着来报 `contract.unsupported-input`。
 - 层写在 `env.workspace/r<会话内序号>-f<帧号>/` 下，文件名与格式见 [path/README.md](path/README.md)「读场景包」；同目录另有一张 `preview.png`。
 - 尺寸是镜头输入的 `output.size` 乘生效的缩放再四舍五入；采样数、缩放的取值次序：这次调用 → 镜头条目的 `tiers` → 能力声明。
+- 高光的能量补偿：帧源发给内核的请求不带预设覆盖，用的是内核默认预设（`path/presets/cinematic.json`）的 `energyCompensation: 0`，也就是单次散射的 GGX。Blender 的原理化 BSDF 默认是多重散射 GGX，所以同一个场景包经帧源出的粗糙高光比 Cycles 暗：Cycles 自己的金属白炉读数里，单次散射在粗糙度 0.5 时是多重散射的 0.89 倍，粗糙度 1.0 时是 0.37 倍（`chassis/cycles-furnace-metal.json`）。对拍脚本各自带 `energyCompensation: 1` 的覆盖（[path/README.md](path/README.md)「读场景包」）；帧源还没有接这个开关。
 
 ## 出了哪些通道，没出哪些
 
@@ -36,7 +37,8 @@ await s.close(); await src.stop();
 | `depth`、`objectId`、`normal` | 出 | 取辅助样本（sub = 0、针孔、像素中心，每像素一个），不做平均；`objectId` 的层引用只带 `id`，覆盖率在同目录的 `objectId.coverage.f32`（帧源接口契约 3.3「带覆盖率的 objectId 怎么装进文件」待定，层引用没有放第二个文件的格子） |
 | `denoiseAlbedo`、`denoiseNormal` | 出 | 法线照 Cycles 降噪特征的相机空间；反照率照 Cycles 取相机首次命中处漫反射类闭包的反照率之和（不跟反射、不按粗糙度加权；带清漆或透射的材质还是上游口径的底色） |
 | `motion` | 内核出，帧源还不交 | `core-render render-pack --passes` 照输出通道契约 0.2.0-draft 的 5.6（快门角为 0：下一帧的屏幕位置减这一帧的，最后一帧向后差分，只有一帧的包全 0）出 `motion.f32`，通道声明七个固定通道齐了（PS1 满足），解析对拍见 [path/README.md](path/README.md)「读场景包」。帧源这一侧的能力声明（`caps.mjs`）还写 `false`、`render` 要了照旧拒，等能力声明与 `source.mjs` 跟上。现在只有刚体；动态网格端到端没接，除了场景包契约定动态网格的文件写法，内核的辅助样本还要把命中的三角形号与重心坐标写进输出缓冲第 9 格，冻结标记升版本 |
-| `lightgroup:*` | 不出 | 逐盏写灯组要改直接光的夹取，还没做 |
+| `diffuseDirect`、`diffuseIndirect`、`glossyDirect`、`glossyIndirect`、`transmissionDirect`、`transmissionIndirect`、`emission`、`environment` | 出 | 输出通道契约 3.1 的八个光路通道，各 R、G、B，照 Cycles 的同名渲染层；`render` 要了其中一个，内核才多写这几层（请求带 `lightPaths`），不要时颜色层逐位不变。各通道的口径写在 `caps.mjs` 的说明里 |
+| `lightgroup:*` | 帧源不交 | 能力声明（`caps.mjs`）写 `false`，`render` 要了就拒（见下表）。内核的 `render-pack --passes` 已经按灯组出层（对拍阶梯第 4 级读的就是它），帧源这一侧还没接 |
 
 ## 拒绝的请求
 
