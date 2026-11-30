@@ -324,3 +324,12 @@ await runWithWatchdog({
 拿不到节点号（节点号为 0）的文件系统上这套回收照常成立，只凭名字与内容里的 UUID。缓存另按根目录的设备号与节点号认「同一个根」；节点号为 0 时退回内核给出的真实路径并原样比较，不转小写：区分大小写的卷上只差大小写的是两个缓存根，各用各的锁；本地 APFS、NTFS 上内核已把写法归一。节点号为 0 且内核不归一大小写的卷（个别 FUSE、网络盘）上，同一根的两种写法在临界区里重入会等到锁超时报错，这时统一用一种写法打开缓存。
 
 这是尽力而为：认主之后、删除（或读写）之前的一瞬间再被轮换且新目录里已有别人的锁或文件，按路径操作的接口分不出来。兄弟目录是逐个探的，只在轮换之后才走到；上一级目录极多时会慢。锁文件内容多了 UUID，本次改动之前的代码读不了它，新旧版本不要同时操作同一个工作区或缓存目录。进程在持锁时被杀留下的锁由下一个等锁者按进程号清掉；留在缓存根里的 `.write-*` 由 `prune` 清掉放久了的。
+
+## 多机远程派发（A18）
+
+`remote.mjs` 提供从 A7 作业队列向远端工作站派发作业、独立验签并记入成本账本的协议原语（协议标识 `remote-dispatch/0.1`）。为遵守架构边界守卫（`beiming/kernel/guard.mjs`），本模块不导入 `beiming/` 之外的任何路径；具体 CLI 路径（`cliPath`）或执行回调（`runner`）由宿主显式传入。
+
+- **`planRemoteDispatch({ machine, commit, command, fetch, dest, setup, wait, keep, allowDirty, machinesFile, transport, ssh, shell, root, cliPath })`**：校验 1–64 字符 ASCII 机器标识（不得以 `-` 开头、不得以 `.` 结尾且不得为 Windows 保留设备名）、40 位小写十六进制 `commit`、非空纯字符串数组 `command`（禁止空洞与 NUL 字节）、安全的 `ssh` 目标（禁止以 `-` 开头或含空白）以及安全相对路径 `fetch`（拒绝绝对路径、`..`、`.`、反斜杠、控制字符、Windows 保留设备名及大小写冲突重复路径），生成不经 shell 拼接的 `args` 数组。
+- **`verifyRemoteArtifacts(manifest, artifactRoot, { throwOnError, requireFiles })`**：拒绝非普通对象选项与符号链接根目录；对 `manifest.files` 每条记录逐段 `lstat`、核对 `realpathSync` 落在 `artifactRoot` 内，再以 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` 打开常规文件流式重算字节数与 SHA-256（读完再核 `dev`/`ino` 防替换），并按大小写折叠键交叉核对 `manifest.fetchProblems`、`manifest.fetched` 与 `manifest.envelope.outputs`。返回 `{ ok, root, verified, problems }`；`throwOnError: true` 时抛 `remote.artifact-integrity`。
+- **`dispatchRemoteJob(spec, { runner, cliPath, cwd, env, signal, timeoutMs, verify = true, artifactRoot, cost })`**：调用注入的 `runner(plan, { signal })` 或以 `process.execPath` 启动 `[cliPath, ...plan.args]`（不使用 shell；超时与取消先发 `SIGINT` 再升级 `SIGKILL`），解析 JSON 信封与运行记录，强制校验 `manifest.sha`、`runId` 格式、内层失败状态、声明 `fetch` 完整落盘及 `verifyRemoteArtifacts`，对远端回报的 `tokensByTier` 与 `frameMetas` 按账本白名单清洗，返回纯 JSON 对象 `{ ok, runId, sha, machine, manifestPath, outputs, cost, remote }`（不透出私有 `hostname` 或 `machineProfile`）。远端非 0 退出、被信号终止、超时、提交不符、缺取回项或验签失败时抛出带 `cost` 的结构化错误，确保队列在失败终态仍能记账。
+- **`createRemoteJobHandler(options)`**：返回可直接挂入 `loadQueue(dir, { handlers: { remote } })` 的异步执行器，在 `step('remote-dispatch', ...)` 中运行并把远端回报的 `wallMs`、`gpuSeconds`（仅在实测回报时写入，未回报时保持 `gpuKnown: false`）、`tokensByTier`、`renderedFrames`、`deliveredFrames` 结算进 `jobs/ledger.jsonl`。宿主侧的 `runner`、`cliPath`、`cwd`、`env`、`verify`、`timeoutMs`、`machinesFile`、`transport`、`ssh`、`shell`、`root`、`dest` 均严格由工厂选项钉死，作业 `payload` 不得覆盖传输、目标目录、校验开关或注入成本。
