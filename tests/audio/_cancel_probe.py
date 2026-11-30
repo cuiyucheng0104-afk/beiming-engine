@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -13,16 +14,37 @@ from engine.audio import _cli, _env  # noqa: E402
 
 entry, scratch, channel, *stages = sys.argv[1:]
 channel = int(channel)
+started = time.monotonic()
 sequence = 0
 phase = None
 child = None
 sent = []
 callbacks = []
 life_r, life_w = os.pipe()
+log = []       # (毫秒, 内容)：检查点、控制令牌与处理器收件，按发生顺序
+managed = {}   # 受管调用（main）的进入与返回
+
+
+def elapsed():
+    return round((time.monotonic() - started) * 1000, 1)
 
 
 def event(text):
     os.write(channel, (text + '\n').encode())
+
+
+def diagnose(reason):
+    """只在失败路径输出：按时间顺序列出已收到的令牌、处理器收件、受管调用与子进程终态。"""
+    state = child.poll() if child is not None else None
+    try:
+        reaped = os.waitpid(child.pid, os.WNOHANG) if child is not None else None
+    except ChildProcessError as exc:
+        reaped = f'ECHILD ({exc.errno})'
+    print(f'--- 探针诊断：{reason}（阶段 {phase}）---', file=sys.stderr)
+    print(f'loadavg: {os.getloadavg()}', file=sys.stderr)
+    print(f'受管调用（毫秒）: {managed}', file=sys.stderr)
+    print(f'事件（毫秒, 内容）: {log}', file=sys.stderr)
+    print(f'子进程: pid={getattr(child, "pid", None)} returncode={state} waitpid={reaped}', file=sys.stderr)
 
 
 def checkpoint(name):
@@ -32,12 +54,17 @@ def checkpoint(name):
     sequence += 1
     phase = f'{sequence} {name}'
     event('ready ' + phase)
+    log.append((elapsed(), f'ready {phase}'))
     while True:
         line = sys.stdin.readline()
-        assert line, '控制管道提前关闭'
+        if not line:
+            diagnose('控制管道提前关闭')
+            raise AssertionError('控制管道提前关闭')
         token = int(line)
+        log.append((elapsed(), f'token {token}'))
         if token == sequence:
             return
+        diagnose(f'控制令牌错位 {token} != {sequence}')
         assert token < sequence, (token, sequence)
 
 
@@ -46,6 +73,7 @@ original_handler = _cli._lib.CancelHandler.__call__
 
 def received(handler, sig, frame):
     delivered = frame is sys._getframe(1)
+    log.append((elapsed(), f'handler sig={sig} phase={phase} delivered={delivered}'))
     try:
         return original_handler(handler, sig, frame)
     finally:
@@ -137,8 +165,12 @@ def main(args=None, ctx=None):
     if ctx:
         ctx.on_cleanup(lambda: callback('first'))
         ctx.on_cleanup(lambda: callback('second'))
-    with tempfile.TemporaryDirectory(dir=scratch):
-        _env.run(cmd, pass_fds=(life_w,), capture_output=True, text=True)
+    managed['enter'] = elapsed()
+    try:
+        with tempfile.TemporaryDirectory(dir=scratch):
+            _env.run(cmd, pass_fds=(life_w,), capture_output=True, text=True)
+    finally:
+        managed['exit'] = elapsed()
 
 
 real_callbacks = _cli._lib._Context.run_cleanups
@@ -183,14 +215,20 @@ try:
         signal.signal(sig, signal.SIG_IGN)
     os.close(life_w)
     os.set_blocking(life_r, False)
-    assert os.read(life_r, 1) == b'', '后代仍持有寿命管道'
+    if os.read(life_r, 1) != b'':
+        diagnose('后代仍持有寿命管道')
+        raise AssertionError('后代仍持有寿命管道')
     try:
         status = os.waitpid(-1 if child is None else child.pid, os.WNOHANG)
     except ChildProcessError as exc:
         assert exc.errno == errno.ECHILD
     else:
+        diagnose(f'未在受管期回收 {status}')
         raise AssertionError(f'未在受管期回收 {status}')
-    assert not list(Path(scratch).iterdir())
+    left = list(Path(scratch).iterdir())
+    if left:
+        diagnose('临时目录未清空')
+        raise AssertionError(f'临时目录未清空: {left}')
     event(f'result {code} {child.returncode if child else None} {sent} {callbacks}')
     sys.exit(code)
 finally:

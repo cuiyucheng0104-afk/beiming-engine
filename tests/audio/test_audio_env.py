@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -167,18 +168,47 @@ class AudioRunSignals(unittest.TestCase):
                     pass_fds=(write_fd,), start_new_session=True, stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE) as parent:
             writer.close()
+            started = time.monotonic()
+            received, sends = [], []
+
+            def elapsed():
+                return round((time.monotonic() - started) * 1000, 1)
 
             def require(text):
                 with selectors.DefaultSelector() as selector:
                     selector.register(events, selectors.EVENT_READ)
-                    self.assertTrue(selector.select(4), f'缺少 {text}')
-                    actual = events.readline().decode().rstrip()
+                    got = selector.select(4)
+                    actual = events.readline().decode().rstrip() if got else '<超时>'
+                    received.append((elapsed(), actual))
+                    self.assertTrue(got, f'缺少 {text}')
                     self.assertEqual(actual, text, f'缺少 {text}，收到 {actual!r}')
+
+            def diagnose():
+                # 只在失败路径输出：回执、发送、子进程终态与负载，供间歇失败取证。
+                out = err = b''
+                try:
+                    out, err = parent.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+                try:
+                    reaped = os.waitpid(parent.pid, os.WNOHANG)
+                except ChildProcessError as exc:
+                    reaped = f'ECHILD ({exc.errno})'
+                print(f'\n--- assert_receipts 诊断：{entry} {[(s, int(g)) for s, g in sequence]} ---', file=sys.stderr)
+                print(f'loadavg: {os.getloadavg()}', file=sys.stderr)
+                print(f'已收回执（毫秒, 内容）: {received}', file=sys.stderr)
+                print(f'实际发送（调用前毫秒, 返回毫秒, 目标 PID, 信号, send_signal 身份）: {sends}', file=sys.stderr)
+                print(f'子进程终态: returncode={parent.returncode} waitpid={reaped}', file=sys.stderr)
+                print(f'探针 stdout 尾部: {out[-2000:]!r}', file=sys.stderr)
+                print(f'探针 stderr:\n{err.decode(errors="replace")}', file=sys.stderr)
 
             try:
                 for n, (stage, sig) in enumerate(sequence, 1):
                     require(f'ready {n} {stage}')
-                    parent.send_signal(sig)
+                    before = elapsed()
+                    sender = parent.send_signal
+                    sender(sig)
+                    sends.append((before, elapsed(), parent.pid, int(sig), sender.__qualname__))
                     receiver = 'caller' if entry == 'caller-int' and sig == signal.SIGINT else 'ack'
                     require(f'{receiver} {n} {stage} {sig}')
                     parent.stdin.write(f'{n}\n'.encode())
@@ -194,6 +224,9 @@ class AudioRunSignals(unittest.TestCase):
                     self.assertIn(b'hard-marker', err)
                     self.assertIn(b'SIGTERM', err)
                     self.assertNotIn(b'signal.sigterm', err)
+            except AssertionError:
+                diagnose()
+                raise
             finally:
                 if parent.returncode is None:
                     try:
