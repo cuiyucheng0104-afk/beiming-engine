@@ -185,6 +185,18 @@ def material_entry(material, defaults):
         for value in values.values():
             if any(not 0 <= x <= 1 for x in (value if isinstance(value, list) else [value])):
                 raise ValueError(f'{material.name} 的材质参数超出 [0, 1]')
+    # 场景包契约 3.5：自发光 = emissionColor × emissionStrength；取缺省值（强度 0、颜色 [1, 1, 1]）的不写。
+    # 强度是 0 时不发光，颜色照旧留在 unexported，没有自发光的场景导出结果（含 ext）和加这两项之前相同
+    strength = unexported.pop('Emission Strength', 0)
+    if strength < 0:
+        raise ValueError(f'{material.name} 的自发光强度是负的')
+    if strength:
+        color = unexported.pop('Emission Color', [1, 1, 1, 1])[:3]
+        if min(color) < 0:
+            raise ValueError(f'{material.name} 的自发光颜色是负的')
+        params['emissionStrength'] = strength
+        if color != [1, 1, 1]:
+            params['emissionColor'] = color
     entry = dict(name=material.name, closure='surface', params=params)
     if pattern:
         entry['pattern'] = pattern

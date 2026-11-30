@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { findBlender, loadAssets, loadCards, startSource } from './host.mjs';
 import minimal from '../../kernel/contracts/scene-pack/examples/minimal.json' with { type: 'json' };
@@ -136,6 +137,9 @@ def build(ctx):
     base.data.materials.append(paint)
     metal = bpy.data.materials.new('metal')
     metal.use_nodes = True
+    glow = next(n for n in metal.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    glow.inputs['Emission Color'].default_value = (1, 0.5, 0.25, 1)
+    glow.inputs['Emission Strength'].default_value = 2.5
     base.data.materials.append(metal)
     base.data.polygons[0].material_index = 1
     mirror, array = base.copy(), base.copy()
@@ -179,6 +183,10 @@ test('S19 内建：跨帧换轴、镜像共享、求值修改器、分材质与�
       assert.deepEqual(pack.world, { color: [0, 0, 0], visibleToCamera: false });
       assert.deepEqual(pack.materials.find((m) => m.name === 'paint').pattern.map((n) => n.node), ['bevel', 'ao', 'smoothstep', 'mix']);
       assert.ok(pack.ext['blender.unexported'].paint.IOR > 1.7);
+      const material = (name) => pack.materials.find((m) => m.name === name);
+      assert.deepEqual([material('metal').params.emissionColor, material('metal').params.emissionStrength], [[1, 0.5, 0.25], 2.5]);
+      assert.ok(!('emissionStrength' in material('paint').params) && !('emissionColor' in material('paint').params));
+      assert.equal(pack.ext['blender.unexported'].metal?.['Emission Strength'], undefined);
       assert.deepEqual(pack.lights.map((l) => [l.type, l.link]), [['point', undefined], ['area-rect', ['mirror']]]);
       for (const sample of frameInstances.filter(({ row }) => pack.instances.names[row] === 'base')) {
         assert.deepEqual(Array.from(sample.mat16).slice(12, 15), [1 + sample.frame, 3, -2]);
@@ -207,6 +215,32 @@ test('S19 内建：跨帧换轴、镜像共享、求值修改器、分材质与�
       await writeFile(join(b.outDir, 'junk'), '');
       await assert.rejects(async () => verifyScenePackDir(b.outDir), /SP1/);
     } });
+});
+
+test('S19 自发光参数：白光只写强度，强度 0 时颜色照旧列进 unexported，负强度报错', { skip: SKIP }, () => {
+  const code = `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(fileURLToPath(new URL('.', import.meta.url)))})
+import bpy, export_pack
+defaults = export_pack.principled_defaults()
+def entry(color, strength):
+    m = bpy.data.materials.new('glow')
+    m.use_nodes = True
+    b = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    b.inputs['Emission Color'].default_value = color
+    b.inputs['Emission Strength'].default_value = strength
+    try:
+        e, unexported = export_pack.material_entry(m, defaults)
+    except ValueError as err:
+        return str(err)
+    return [{k: v for k, v in e['params'].items() if k.startswith('emission')}, unexported]
+print('S19JSON' + json.dumps([entry((1, 1, 1, 1), 1.5), entry((1, 0, 0, 1), 0), entry((1, 1, 1, 1), -1)]))
+`;
+  const out = execFileSync(BLENDER, ['-b', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
+  const [white, colorOnly, negative] = JSON.parse(out.split('\n').find((l) => l.startsWith('S19JSON')).slice(7));
+  assert.deepEqual(white, [{ emissionStrength: 1.5 }, {}]);
+  assert.deepEqual(colorOnly, [{}, { 'Emission Color': [1, 0, 0, 1] }]);
+  assert.match(negative, /自发光强度是负的/);
 });
 
 test('S19 cards-data：默认导出全镜头，轨道相机与 render 的世界矩阵一致', { skip: SKIP }, async (t) => {
