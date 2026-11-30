@@ -50,7 +50,7 @@ function referenceEnv(set) {
   return { platform, arch, three: set.env.three, renderer };
 }
 
-/** 金标和冻结风格参照均只选无调试参数的成片帧，并提取且核对集合间一致的出片环境。 */
+/** 金标和冻结风格参照均只选无调试参数的成片帧；同时解析各集合环境，供显式要求核对环境时校验。 */
 function referenceBaseline(workId, repoRoot, kind) {
   const { baseline } = entryOf(workId);
   if (!baseline) return { problem: 'no-baseline' };
@@ -61,19 +61,21 @@ function referenceBaseline(workId, repoRoot, kind) {
   const sets = style ? { 'beiming-original-v1': manifest } : manifest.sets;
   const frames = Object.create(null);
   let env = null;
+  let envProblem = null;
   for (const name of style ? ['beiming-original-v1'] : baseline.sets) {
     const set = sets?.[name];
     if (!set) return { problem: 'missing-set: ' + name };
     if (!set.env?.three) return { problem: 'missing-three: ' + name };
     if (set.env.three !== THREE_VERSION) return { problem: 'three-mismatch: ' + name + ' ' + set.env.three };
-    const setEnv = referenceEnv(set);
-    for (const field of ['platform', 'arch', 'renderer']) {
-      if (!setEnv[field]) return { problem: `bad-baseline: ${name} 的 env.${field} 缺少有效值` };
-    }
-    if (!env) env = setEnv;
-    else {
-      const diff = ENV_FIELDS.filter((k) => env[k] !== setEnv[k]);
-      if (diff.length) return { problem: `bad-baseline: ${name} 的出片环境与前置集合不一致（${diff.join('、')}）` };
+    if (!envProblem) {
+      const setEnv = referenceEnv(set);
+      const missingField = ['platform', 'arch', 'renderer'].find((field) => !setEnv[field]);
+      if (missingField) envProblem = `bad-baseline: ${name} 的 env.${missingField} 缺少有效值`;
+      else if (!env) env = setEnv;
+      else {
+        const diff = ENV_FIELDS.filter((k) => env[k] !== setEnv[k]);
+        if (diff.length) envProblem = `bad-baseline: ${name} 的出片环境与前置集合不一致（${diff.join('、')}）`;
+      }
     }
     const rows = Array.isArray(set.frames) ? set.frames.filter((fr) => fr?.page === baseline.page && !fr.query) : [];
     if (!rows.length) return { problem: 'empty-baseline: ' + name };
@@ -85,7 +87,7 @@ function referenceBaseline(workId, repoRoot, kind) {
       frames[fr.id] = hash;
     }
   }
-  return { frames: { ...frames }, env };
+  return { frames: { ...frames }, env: envProblem ? null : env, envProblem };
 }
 
 /** 读取辅助参照。缺少有效清单时返回空表，核对接口保留具体原因。 */
@@ -139,7 +141,8 @@ export function verifyBaselineHashes(workId, renderedHashes, { baseline = 'publi
   if (lock.sources?.three?.version !== THREE_VERSION) return fail(`锁的 three 是 ${lock.sources?.three?.version}，要的是 ${THREE_VERSION}`);
   const want = baseline === 'published' ? publishedBaseline(workId, baselinesFile) : referenceBaseline(workId, repoRoot, baseline);
   if (want.problem) return fail(want.problem);
-  if (env) {
+  if (env != null) {
+    if (want.envProblem) return fail(want.envProblem);
     if (!want.env) return fail('bad-baseline: 基线缺少出片环境');
     const diff = ENV_FIELDS.filter((k) => want.env[k] !== env[k]).map((k) => `${k} 基线是 ${want.env[k]}、出片是 ${env[k]}`);
     if (diff.length) return fail(`env-mismatch: ${diff.join('；')}`);
