@@ -11,6 +11,7 @@ import { eventsTable, renderingOf } from '../eval/input.mjs';
 import { boundsOf, boxOfIds, centroid, diffLayers, dist, expectedLayers, iou, linearError, predictAccumulation } from './compare.mjs';
 import { observed, readObservation, RNG_RUNS } from './fixtures/observe.js';
 import { effectiveShutter, linearErrBlocked, metaCheck, shotCheck, sourceCheck, timeCheck } from './records.mjs';
+import { checkInvariant } from './invariants.mjs';
 import { importSpecifiers, scanFiles, scanText, shotFiles, sourceFiles, withImports } from './scan.mjs';
 
 const REPO = new URL('../../../', import.meta.url);
@@ -418,4 +419,37 @@ test('linearErr 量不出的情形：每像素多个样本、带景深、没要�
   assert.equal(linearErrBlocked(r(), {}, caps, { camera: { apertureDiameterM: 0.05 } }), '这一帧带景深');
   assert.equal(linearErrBlocked(r({ meta: { camera: { focusDist: 5, fstop: 2.8, sensorHeightM: 0.024 } } }), {}, caps, pinhole), '这一帧带景深');
   assert.equal(linearErrBlocked(r({ meta: undefined }), {}, caps, pinhole), '这次调用没要元数据，看不出带不带景深');
+});
+
+test('INV-02 静态扫描不误杀成员上的同名随机与时间方法', () => {
+  const check = (source) => checkInvariant('INV-02', { seed: 42, language: 'js', source });
+  const D = 'Date', M = 'Math', C = 'crypto';
+  for (const okSrc of [
+    `const seed = ctx.${M}.random();`,
+    `const id = ctx.${C}.randomUUID();`,
+    `const buf = ctx.${C}.randomBytes(8);`,
+    `const v = ctx?.["${M}"]?.["random"]();`,
+    `const v = ctx.globalThis.${M}.random();`,
+    `const t = ctx.${D}();`,
+  ]) {
+    assert.equal(check(okSrc).ok, true, okSrc);
+  }
+  assert.deepEqual(scanText(`clock.${D}();`), []);
+});
+
+test('INV-02 静态扫描能检出展开符后的墙钟与无种子随机调用', () => {
+  const check = (source) => checkInvariant('INV-02', { seed: 42, language: 'js', source });
+  const D = 'Date', M = 'Math', C = 'crypto';
+  for (const [badSrc, call] of [
+    [`const chars = [...${D}()];`, `${D}()`],
+    [`const chars = [...${D}(0)];`, `${D}()`],
+    [`const chars = [...${M}.random().toString()];`, `${M}.random`],
+    [`const chars = [...${C}.randomUUID()];`, `${C}.randomUUID`],
+    [`const chars = [...${C}.randomBytes(4)];`, `${C}.randomBytes`],
+  ]) {
+    const res = check(badSrc);
+    assert.equal(res.ok, false, badSrc);
+    assert.ok(res.reason.includes(call), `${badSrc} -> ${res.reason}`);
+  }
+  assert.deepEqual(scanText(`const chars = [...${D}()];`), [{ kind: 'wallClock', call: `${D}()` }]);
 });

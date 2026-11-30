@@ -9,6 +9,8 @@ const member = (kind, object, prop) => ({
   re: new RegExp(`\\b${object}\\s*(?:\\??\\.\\s*${prop}\\b|(?:\\?\\.)?\\s*\\[\\s*(['"\`])${prop}\\1\\s*\\])`, 'g'),
 });
 const pythonClock = { kind: 'wallClock', call: ['time', 'time'].join('.'), re: /\btime\s*\.\s*time\s*\(/g };
+// 只认接收对象本身，不认 ctx.performance、ctx.Math 等同名属性；展开符 ... 不是属性访问。
+const refStart = '(?:(?<![.#\\w$])|(?<=\\.\\.\\.))';
 const RULES = [
   member('wallClock', 'Date', 'now'),
   member('wallClock', 'performance', 'now'),
@@ -16,19 +18,17 @@ const RULES = [
   // 不带参数的 new：括号省掉也算；带参数的是造一个给定的时刻，不算
   { kind: 'wallClock', call: `new ${'Date'}`, re: /\bnew\s+Date\b(?!\s*\(\s*[^)\s])/g },
   // 不带 new 当函数调：不管传什么，交回的都是当前时刻
-  { kind: 'wallClock', call: `${'Date'}()`, re: /(?<!\bnew\s+)(?<![.\w$])Date\s*\(/g },
+  { kind: 'wallClock', call: `${'Date'}()`, re: new RegExp(`${refStart}(?<!\\bnew\\s+)${'Date'}\\s*\\(`, 'g') },
   pythonClock,
   member('unseededRandom', 'Math', 'random'),
   member('unseededRandom', 'crypto', 'getRandomValues'),
   member('unseededRandom', 'crypto', 'randomUUID'),
 ];
-// INV-02 只认接收对象本身，不认 ctx.performance 等同名属性；展开符 ... 不是属性访问。
-const refStart = '(?:(?<![.#\\w$])|(?<=\\.\\.\\.))';
 const globalPrefixes = /\b(?:(?:globalThis|window|self|global)\s*\.\s*)+(?=Math\b|crypto\b|Date\b|performance\b)/g;
 const renderRules = [
-  ...RULES.filter((r) => r !== pythonClock).map((r) => r.kind !== 'wallClock' ? r : { ...r, re: new RegExp(refStart + r.re.source, 'g') }),
+  ...RULES.filter((r) => r !== pythonClock),
   ...['randomBytes', 'randomInt', 'randomFill', 'randomFillSync'].map((name) => member('unseededRandom', 'crypto', name)),
-];
+].map((r) => (r.re.source.startsWith(refStart) ? r : { ...r, re: new RegExp(refStart + r.re.source, 'g') }));
 const matches = (source, rules) => rules.flatMap(({ kind, call, re }) => Array.from(source.matchAll(re), () => ({ kind, call })));
 
 // 只保留静态成员名、模块名和模板插值。字符串内部的源码示例不能产生绑定或命中。

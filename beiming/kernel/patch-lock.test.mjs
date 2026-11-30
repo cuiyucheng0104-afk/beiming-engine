@@ -770,3 +770,41 @@ test('二审 7 项回归：无净效果操作不改首错、D20 定位项号、�
   assert.match(f8, /rev 8/);
   assert.match(f9, /rev 9/);
 });
+
+test('快门角为 0 且子帧采样数大于 1 时锁生成器拒签并报 contract.shutter-conflict', () => {
+  for (const issuer of ['local', 'server']) {
+    const f = fixture('film-min');
+    f.shots[0].shutter = { angleDeg: 0, samples: 4 };
+    assert.throws(() => generateLock(f, catalog(f, issuer)), { code: 'contract.shutter-conflict' });
+  }
+});
+
+test('explainParam 展开叠加层与旁白时刻算式时校验切点存在', () => {
+  const f = fixture('film-min');
+  f.overlays = [{ id: 'badcut', shot: 's01', anchor: 'screen', pos: [0.5, 0.5], text: '字', in: 'cut(100)', out: 'cut(180)' }];
+  assert.deepEqual(explainParam(f, 'overlays/badcut/text').affects, { shots: ['s01'], frameRange: [0, 180] });
+
+  const fEnd = fixture('film-min');
+  fEnd.overlays = [{ id: 'endcut', shot: 's02', anchor: 'screen', pos: [0.5, 0.5], text: '字', in: 'cut(180)', out: 'cut(180) + 120' }];
+  assert.deepEqual(explainParam(fEnd, 'overlays/endcut/text').affects, { shots: ['s02'], frameRange: [180, 300] });
+
+  const fNar = fixture('film-min');
+  fNar.assets = { vo: 'asset:vo-open@1' };
+  fNar.audio.narration = [{ id: 'vo-bad', at: 'cut(999)', asset: 'vo' }];
+  assert.deepEqual(explainParam(fNar, 'audio/narration/vo-bad/asset').affects, { shots: ['s01', 's02'], frameRange: [0, 300] });
+});
+
+test('explainParam 处理负起点或未解析终点的叠加层区间不因空值比较崩溃', () => {
+  for (const [inVal, outVal] of [
+    ['cut(10) - 20', 'event(missing)'],
+    [-10, 'event(missing)'],
+    ['cut(10) - 20', 30],
+  ]) {
+    const f = fixture('film-min');
+    f.output.frames = 40;
+    f.shots[0].in = 0; f.shots[0].out = 10;
+    f.shots[1].in = 10; f.shots[1].out = 40;
+    f.overlays = [{ id: 'tag', shot: 's02', anchor: 'screen', pos: [0.5, 0.5], text: '字', in: inVal, out: outVal }];
+    assert.deepEqual(explainParam(f, 'overlays/tag/text').affects, { shots: ['s02'], frameRange: [10, 40] });
+  }
+});
