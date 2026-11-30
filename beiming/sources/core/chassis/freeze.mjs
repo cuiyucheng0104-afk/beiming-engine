@@ -26,7 +26,26 @@ export const SCHEMA = 'beiming.core.freeze/1';
 export const STRUCTURES = ['材质记录', '光线负载', '随机维度', '输出通道'];
 const KINDS = ['structs', 'constants', 'functions'];
 
-const stripComments = src => src.replace(/\/\*[\s\S]*?\*\//g, ' ').split('\n').map(l => l.replace(/\/\/.*$/, '')).join('\n');
+/** 去掉注释，从头到尾扫一遍：行注释到行尾，块注释可以嵌套（着色语言规范 3.2），一段块注释换成一个空格。先整段删块注释再删
+ *  行注释的写法会把行注释里的「斜杠星号」当成块注释的开头，把后面的代码一起删掉 */
+function stripComments(src) {
+  let out = '', depth = 0;
+  for (let i = 0; i < src.length; i++) {
+    const two = src.slice(i, i + 2);
+    if (two === '/*') {
+      depth++;
+      i++;
+    } else if (depth) {
+      if (two !== '*/') continue;
+      i++;
+      if (!--depth) out += ' ';
+    } else if (two === '//') {
+      const end = src.indexOf('\n', i);
+      i = (end < 0 ? src.length : end) - 1;
+    } else out += src[i];
+  }
+  return out;
+}
 const squeeze = s => s.replace(/\s+/g, ' ').trim();
 const sha256 = s => createHash('sha256').update(s).digest('hex');
 

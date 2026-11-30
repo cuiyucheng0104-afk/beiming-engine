@@ -216,11 +216,24 @@ function bundle(name, source) {
 // ---------------------------------------------------------------------------------------------------------------
 // 渲染：一个 core-render serve 进程是一个种子（THREERT_SEED 在进程启动时读一次；内核的环境变量沿用上游的名字）
 
+/** 起一个逐行应答的常驻子进程：{ p, lines（标准输出逐行）, close() }；close 关掉它的标准输入、等它退出，交回 { code, signal }
+ *  （起不来时是 { error }）。退出的监听一起来就挂上：进程先退出的话 close 事件不会再发一次，等到要关的时候才挂就永远等不到；
+ *  往已经退出的进程的管道写会报 EPIPE，没人接就成了未捕获的异常 */
+export function lineServer(cmd, args, opts) {
+  const p = spawn(cmd, args, opts);
+  const gone = new Promise(resolve => {
+    p.once('error', error => resolve({ error }));
+    p.once('close', (code, signal) => resolve({ code, signal }));
+  });
+  p.stdin.on('error', () => {});
+  const lines = createInterface({ input: p.stdout })[Symbol.asyncIterator]();
+  return { p, lines, close: () => { p.stdin.end(); return gone; } };
+}
+
 async function serve(bin, seed, env = {}) {
-  const p = spawn(bin, ['serve', '--presets', PRESETS], { cwd: UPSTREAM, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, THREERT_SEED: String(seed), ...env } });
+  const { p, lines, close } = lineServer(bin, ['serve', '--presets', PRESETS], { cwd: UPSTREAM, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, THREERT_SEED: String(seed), ...env } });
   let err = '';
   p.stderr.on('data', d => { err = (err + d).slice(-4000); });
-  const lines = createInterface({ input: p.stdout })[Symbol.asyncIterator]();
   const first = await lines.next();
   if (first.done) throw missing(`core-render serve 没起来（拿不到显卡？）：${err.trim().split('\n').slice(-3).join(' ')}`);
   const adapter = JSON.parse(first.value).adapter;
@@ -236,7 +249,7 @@ async function serve(bin, seed, env = {}) {
       const buf = fs.readFileSync(hdr);
       return { px: new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4), bytes: buf, w: reply.stats.width, h: reply.stats.height };
     },
-    close: () => new Promise(resolve => { p.on('close', resolve); p.stdin.end(); }),
+    close,
   };
 }
 
@@ -411,15 +424,19 @@ export async function analytic(bin, { seeds = ANALYTIC.seeds, geoms = GEOMS } = 
 }
 
 /** 上游自带的漫反射白炉（tests/render/furnace-diffuse.ts），用上游的 tools/test-render.ts 跑我们的程序 */
-function upstreamTest(bin) {
-  const out = path.join(WORK, 'upstream-test');
+export function upstreamTest(bin, { root = UPSTREAM, out = path.join(WORK, 'upstream-test') } = {}) {
+  fs.rmSync(out, { recursive: true, force: true }); // 上一遍留下的结果与原始输出不能算进这一遍
+  fs.mkdirSync(out, { recursive: true });
   return new Promise((resolve, reject) => {
-    const p = spawn(process.execPath, [path.join(UPSTREAM, 'tools', 'test-render.ts'), 'furnace/diffuse', '--out', out, '--json', path.join(out, 'results.json')],
-      { cwd: UPSTREAM, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, THREERT_BIN: bin, THREERT_GPU_LOCK: path.join(WORK, 'gpu.lock') } });
+    const p = spawn(process.execPath, [path.join(root, 'tools', 'test-render.ts'), 'furnace/diffuse', '--out', out, '--json', path.join(out, 'results.json')],
+      { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, THREERT_BIN: bin, THREERT_GPU_LOCK: path.join(WORK, 'gpu.lock') } });
     let log = '';
     p.stdout.on('data', d => { log += d; });
     p.stderr.on('data', d => { log += d; });
-    p.on('close', () => {
+    p.on('error', reject);
+    p.on('close', (code, signal) => {
+      // 场景判不过时它退出 1，结果照样写了；被信号杀掉或别的退出码，这一遍不算数
+      if (signal || (code !== 0 && code !== 1)) { reject(new Error(`上游的漫反射白炉没跑完（${signal ?? `退出码 ${code}`}）\n${log}`)); return; }
       try {
         const r = JSON.parse(fs.readFileSync(path.join(out, 'results.json'), 'utf8')).results.find(x => x.id === 'furnace/diffuse');
         resolve({ ...r, raw: fs.readFileSync(path.join(out, 'furnace-diffuse.raw')) });

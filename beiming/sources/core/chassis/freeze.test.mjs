@@ -80,6 +80,18 @@ test('钉住值：改注释与排版不算改结构；改字段、改常数的�
   assert.deepEqual(familyConstants('/* const K_GONE: u32 = 9u; */ /* 说明 */ const K_KEPT: u32 = 1u;\nconst_assert K_KEPT == 1u;', ['K_']), ['K_KEPT']);
 });
 
+test('去注释：行注释里的块注释开头不算数，块注释可以嵌套，块注释里的行注释记号不吃掉结尾；注释里的声明不算、注释外的照认', () => {
+  const lineOpens = '// 旧写法见 /* 下面\nstruct S { a: f32, b: u32 }\n// */ 到这里\nconst K_X: u32 = 1u;\n';
+  assert.equal(pinOf(lineOpens, 'structs', 'S'), pinOf('struct S { a: f32, b: u32 }', 'structs', 'S'));
+  assert.deepEqual(familyConstants(lineOpens, ['K_']), ['K_X']);
+  const nested = '/* 外 /* 里 */ const K_OLD: u32 = 9u; */\nconst K_Y: u32 = 2u;\n';
+  assert.deepEqual(familyConstants(nested, ['K_']), ['K_Y']);
+  assert.equal(pinOf(nested, 'constants', 'K_OLD'), null);
+  assert.deepEqual(familyConstants('/* 见 // 这里 */ const K_Z: u32 = 3u;', ['K_']), ['K_Z']);
+  // 没收尾的块注释把后面的都盖住：后面的声明一个也认不出来（着色器本身就编不过）
+  assert.deepEqual(familyConstants('/* 没收尾\nconst K_W: u32 = 4u;', ['K_']), []);
+});
+
 test('检查：改了结构而没更新标记不过；加了登记类的编号而没进标记不过；标记缺字段不过；更新之后过', () => {
   const files = { 'a.wgsl': 'struct S { a: u32 };\nconst K_ONE: u32 = 1u;\nfn f(x: S) -> u32 { return x.a; }\n', 'TEXT.md': '# 条文\n' };
   const from = fs => file => fs[file] ?? null;

@@ -215,7 +215,7 @@ export function verifyOidnLibs(env = process.env, build = 'oidn') {
  * 带 OIDN 的构建档（默认档不变）：核对库之后 `cargo rustc --features <build>`，OIDN_DIR 设成库目录的上一级（oidn crate 2.5.1 与
  * 2.3.3 的构建脚本都认它，把 $OIDN_DIR/lib 加进链接路径、链接 OpenImageDenoise；不走 pkg-config，不开 bundled），只给 core-render
  * 这一个程序加 rpath 指向库目录，运行时不靠 DYLD_LIBRARY_PATH / LD_LIBRARY_PATH。构建目录另用 out/chassis/target-oidn（oidn23 是
- * target-oidn23，源码拷在 out/chassis/oidn23/）；程序名的摘要把构建档与锁文件的这一项算进去，与默认档分开存。
+ * target-oidn23，源码拷在 out/chassis/oidn23/）；程序名的摘要把构建档、锁文件的这一项与库目录算进去（oidnKey），与默认档分开存。
  * 返回 { bin, key, shaders, built, oidn: { dir, platform, build } }。
  */
 export function buildOidnRenderer(env = process.env, build = 'oidn') {
@@ -225,7 +225,7 @@ export function buildOidnRenderer(env = process.env, build = 'oidn') {
   const problems = singleCopyProblems();
   if (problems.length) throw new Error(`拒绝编译：${problems.join('；')}`);
   const shaders = SHADERS.map(f => ({ file: `shaders/${f}`, sha256: sha256(fs.readFileSync(path.join(CORE, 'shaders', f))) }));
-  const key = sourceKey([{ build, oidn: lib.platform, files: lib.entry.files }]);
+  const key = oidnKey(lib, build);
   const bin = path.join(OUT, 'bin', `core-render-${key}${EXE}`);
   const oidn = { dir: lib.dir, platform: lib.platform, build };
   if (fs.existsSync(bin)) return { bin, key, shaders, built: false, oidn };
@@ -235,10 +235,23 @@ export function buildOidnRenderer(env = process.env, build = 'oidn') {
   const r = sh(cargoPath(), cargoNet(['rustc', '--locked', '--release', '--features', build, '--bin', 'core-render', '--', '-C', `link-arg=-Wl,-rpath,${lib.dir}`]),
     { cwd: path.join(root, 'path'), stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, CARGO_TARGET_DIR: target, OIDN_DIR: path.dirname(lib.dir) } });
   if (r.status !== 0) throw new Error(`带 OIDN 的内核编不过：\n${r.stderr.split('\n').slice(-40).join('\n')}`);
-  fs.mkdirSync(path.dirname(bin), { recursive: true });
-  fs.copyFileSync(path.join(target, 'release', `core-render${EXE}`), `${bin}.tmp`);
-  fs.renameSync(`${bin}.tmp`, bin);
+  installBin(path.join(target, 'release', `core-render${EXE}`), bin);
   return { bin, key, shaders, built: true, oidn };
+}
+
+/** 带 OIDN 的程序的摘要：源码之外把构建档、锁文件的这一项与库目录算进去。库目录要算：程序里写死了指向它的 rpath，
+ *  库换了地方（内容不变）时缓存里的那份就加载不了，得照新目录另编一份 */
+export function oidnKey(lib, build) {
+  return sourceKey([{ build, oidn: lib.platform, files: lib.entry.files, dir: path.resolve(lib.dir) }]);
+}
+
+/** 把编好的程序放到 bin：先拷到带本进程号的临时名再改名。几个进程同时编同一份（并行的测试文件）时各写各的临时文件，
+ *  不会一个写到一半被另一个改名拿走；改名是原子的，后改名的那份留下，内容相同 */
+export function installBin(from, bin) {
+  fs.mkdirSync(path.dirname(bin), { recursive: true });
+  const tmp = `${bin}.${process.pid}.tmp`;
+  fs.copyFileSync(from, tmp);
+  fs.renameSync(tmp, bin);
 }
 
 /**
@@ -297,9 +310,7 @@ export function buildRenderer({ inject = [] } = {}) {
     freshTarget(target, key, path.join(root, 'path'));
     const r = sh(cargoPath(), cargoNet(['build', '--locked', '--release', '--bin', 'core-render']), { cwd: path.join(root, 'path'), stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, CARGO_TARGET_DIR: target } });
     if (r.status !== 0) throw new Error(`内核编不过：\n${r.stderr.split('\n').slice(-40).join('\n')}`);
-    fs.mkdirSync(path.dirname(bin), { recursive: true });
-    fs.copyFileSync(path.join(target, 'release', `core-render${EXE}`), `${bin}.tmp`);
-    fs.renameSync(`${bin}.tmp`, bin);
+    installBin(path.join(target, 'release', `core-render${EXE}`), bin);
     return { bin, key, shaders, built: true };
   };
   return inject.length ? withInjectLock(compile) : compile();

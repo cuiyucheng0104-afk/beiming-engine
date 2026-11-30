@@ -12,16 +12,15 @@
 //   perf     新进程里第一帧的毫秒数（显卡初始化、着色器与管线的首次编译、场景装载；16×16、1 采样）与一个固定场景
 //            256 采样的稳态秒数，各取三次的中位数。只作记录：比基线慢 10% 以上给告警，不参与判定。
 // 每一遍的原始输出留在 out/chassis/regress/upstream-<sw|hw>/（被忽略），要量两个版本差多少时拿去逐像素比。
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { CliError, defineCommand, isMain, runCli } from '../../../../tools/lib/cli.mjs';
 import { COMMIT, KERNEL, OUT, PRESETS, UPSTREAM, buildRenderer, cargoNet, cargoPath, ensureNodeModules, ensureUpstream, freshTarget, missing, sourceKey } from './build.mjs';
-import { analytic, furnace } from './level2.mjs';
+import { analytic, furnace, lineServer } from './level2.mjs';
 
 const WORK = path.join(OUT, 'regress');
 export const BASELINES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'regress-baseline');
@@ -98,10 +97,17 @@ function cargoTests() {
   freshTarget(path.join(OUT, 'target'), sourceKey());
   const r = spawnSync(cargoPath(), cargoNet(['test', '--locked']), { cwd: KERNEL, encoding: 'utf8', maxBuffer: 1 << 28, env: cleanEnv({ CARGO_TARGET_DIR: path.join(OUT, 'target') }) });
   if (r.error) throw r.error;
-  const sums = [...r.stdout.matchAll(/^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored/gm)];
-  if (!sums.length) throw new Error(`cargo test 没跑起来（编不过？）：\n${r.stderr.split('\n').slice(-30).join('\n')}`);
+  return cargoSummary(r);
+}
+
+/** cargo test 的输出与退出状态 → 通过、失败、忽略的个数。有测试失败时 cargo 也是非零退出，照实数出来；非零退出（或被信号杀掉）
+ *  而一个失败都没数到，是后面的目标没编过或跑到一半崩了：前面目标的汇总行照样在，只看汇总行会当成全过 */
+export function cargoSummary({ status, signal, stdout, stderr }) {
+  const sums = [...stdout.matchAll(/^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored/gm)];
+  if (!sums.length) throw new Error(`cargo test 没跑起来（编不过？）：\n${stderr.split('\n').slice(-30).join('\n')}`);
   const total = k => sums.reduce((s, m) => s + +m[k], 0);
-  return { passed: total(1), failed: total(2), ignored: total(3), failures: [...r.stdout.matchAll(/^test (\S+) \.\.\. FAILED$/gm)].map(m => m[1]) };
+  if ((status !== 0 || signal) && total(2) === 0) throw new Error(`cargo test 没跑完（${signal ?? `退出码 ${status}`}），汇总行里却没有失败的测试：有目标没编过或中途崩了\n${stderr.split('\n').slice(-30).join('\n')}`);
+  return { passed: total(1), failed: total(2), ignored: total(3), failures: [...stdout.matchAll(/^test (\S+) \.\.\. FAILED$/gm)].map(m => m[1]) };
 }
 
 /** 一个新的渲染进程、一份没编过的着色器：先渲 16×16、1 采样（整段耗时几乎全是初始化与编译），再渲 256 采样取采样那一段的耗时 */
@@ -110,8 +116,7 @@ async function perfTrial(bin, nonce) {
   fs.writeFileSync(src, perfScene(nonce));
   const b = spawnSync(process.execPath, [path.join(UPSTREAM, 'tools', 'bundle-game.ts'), src, '-o', game], { cwd: UPSTREAM, encoding: 'utf8' });
   if (b.status !== 0) throw new Error(`打计时场景的包失败：${b.stderr}`);
-  const p = spawn(bin, ['serve', '--presets', PRESETS], { cwd: UPSTREAM, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnv() });
-  const lines = createInterface({ input: p.stdout })[Symbol.asyncIterator]();
+  const { p, lines, close } = lineServer(bin, ['serve', '--presets', PRESETS], { cwd: UPSTREAM, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnv() });
   const render = async job => {
     p.stdin.write(`${JSON.stringify({ game, assets: UPSTREAM, out: path.join(WORK, 'perf.png'), denoise: false, ...job })}\n`);
     const reply = JSON.parse((await lines.next()).value ?? '{"ok":false,"error":"渲染进程退出了"}');
@@ -124,7 +129,7 @@ async function perfTrial(bin, nonce) {
     const steady = await render({ id: 2, spp: PERF.spp, width: PERF.width, height: PERF.height });
     return { firstFrameMs: first.total_ms, steadyS: steady.trace_ms / 1000 };
   } finally {
-    await new Promise(resolve => { p.on('close', resolve); p.stdin.end(); });
+    await close();
   }
 }
 

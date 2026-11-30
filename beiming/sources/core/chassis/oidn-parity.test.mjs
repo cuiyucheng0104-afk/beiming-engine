@@ -5,8 +5,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import process from 'node:process';
 import { CORE, OIDN_BUILDS, OIDN_LOCK, verifyOidnLibs } from './build.mjs';
-import { compare, flipRows, readBlenderExr } from './oidn-parity.mjs';
+import { compare, flipRows, readBlenderExr, runParity } from './oidn-parity.mjs';
 
 test('判据：暗处看绝对差 1e-3，亮处看相对差 1e-3；最大绝对差与相对差照实记', () => {
   assert.equal(compare(new Float32Array([0.5009, 0, 0]), new Float32Array([0.5, 0, 0]), 1).pass, true);
@@ -15,6 +16,9 @@ test('判据：暗处看绝对差 1e-3，亮处看相对差 1e-3；最大绝对�
   assert.equal(bright.pass, true);
   assert.ok(Math.abs(bright.maxAbs - 0.009) < 1e-5 && Math.abs(bright.maxRel - 0.0009) < 1e-6);
   assert.equal(compare(new Float32Array([NaN, 0, 0]), new Float32Array([1, 0, 0]), 1).pass, false);
+  // 两张图不一样大不是「多出来的不看」：拒收
+  assert.throws(() => compare(new Float32Array(6), new Float32Array(3), 1), /大小不同/);
+  assert.throws(() => compare(new Float32Array(3), new Float32Array(6), 1), /大小不同/);
 });
 
 test('行序翻转：翻两次回到原样，一次把第一行换到最后', () => {
@@ -30,6 +34,51 @@ test('读 Blender 的 EXR：不是 EXR、带压缩的都拒绝', () => {
   const box = Buffer.from(Int32Array.of(0, 0, 0, 0).buffer);
   const head = Buffer.concat([Buffer.from(Int32Array.of(20000630, 2).buffer), attr('channels', 'chlist', Buffer.concat([Buffer.from('R\0'), Buffer.from(Int32Array.of(2, 0, 1, 1).buffer), Buffer.from([0])])), attr('compression', 'compression', Buffer.from([3])), attr('dataWindow', 'box2i', box), Buffer.from([0])]);
   assert.throws(() => readBlenderExr(head), /压缩方式 3/);
+});
+
+const i32 = (...v) => Buffer.from(Int32Array.from(v).buffer);
+const attr = (name, type, value) => Buffer.concat([Buffer.from(`${name}\0${type}\0`), i32(value.length), value]);
+/** 照 Blender 的写法造一个不压缩的扫描线 EXR：chans 是 { 通道名: Float32Array }（各 w × h 个数）；multi 时写成多部件（一个部件） */
+function exrBytes(w, h, chans, { multi = false } = {}) {
+  const names = Object.keys(chans);
+  const list = Buffer.concat([...names.map(n => Buffer.concat([Buffer.from(`${n}\0`), i32(2, 0, 1, 1)])), Buffer.from([0])]);
+  const head = [i32(20000630, multi ? 0x1002 : 2), attr('channels', 'chlist', list), attr('compression', 'compression', Buffer.from([0])), attr('dataWindow', 'box2i', i32(0, 0, w - 1, h - 1)), Buffer.from(multi ? [0, 0] : [0])];
+  const lines = Array.from({ length: h }, (_, y) => Buffer.concat([...(multi ? [i32(0)] : []), i32(y, 4 * w * names.length), ...names.map(n => Buffer.from(Float32Array.from(chans[n].subarray(y * w, (y + 1) * w)).buffer))]));
+  return Buffer.concat([...head, Buffer.alloc(8 * h), ...lines]);
+}
+
+test('读 Blender 的 EXR：单部件与多部件都读得回原值；属性的大小是负数、部件号越界、文件被截断都报得出来，不挂死', () => {
+  const R = Float32Array.from([1, 2, 3, 4, 5, 6]), G = Float32Array.from([7, 8, 9, 10, 11, 12]);
+  for (const multi of [false, true]) {
+    const e = readBlenderExr(exrBytes(3, 2, { 'V.Combined.G': G, 'V.Combined.R': R }, { multi }));
+    assert.deepEqual([e.width, e.height, [...e.channels['V.Combined.R']], [...e.channels['V.Combined.G']]], [3, 2, [...R], [...G]]);
+  }
+  const good = exrBytes(3, 2, { R }, { multi: true });
+  // 第一个属性 channels 的大小改成负数，正好让读的位置退回这个属性的开头
+  const back = Buffer.from(good);
+  back.writeInt32LE(-('channels\0chlist\0'.length + 4), 8 + 'channels\0chlist\0'.length);
+  assert.throws(() => readBlenderExr(back), /Blender 的 EXR：属性 channels 的大小/);
+  // 第一条扫描线的部件号改成 5
+  const part = Buffer.from(good), first = good.length - 2 * (12 + 12);
+  part.writeInt32LE(5, first);
+  assert.throws(() => readBlenderExr(part), /Blender 的 EXR：扫描线块头不对/);
+  assert.throws(() => readBlenderExr(good.subarray(0, good.length - 5)), /Blender 的 EXR：文件被截断/);
+});
+
+test('给现成的 EXR 对拍时记录里不写 Blender 版本：这份 EXR 是哪个 Blender 渲的没有核对过', { skip: process.platform === 'win32' && '假程序是带 #! 的脚本' }, t => {
+  try { verifyOidnLibs(); } catch (e) { if (e.missing) return t.skip(`缺 OIDN 库：${e.message}`); throw e; }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-oidn-exr-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const [w, h] = [2, 2], plane = v => new Float32Array(w * h).fill(v), chans = {};
+  for (const [layer, comps] of [['Combined', 'RGB'], ['Noisy Image', 'RGB'], ['Denoising Albedo', 'RGB'], ['Denoising Normal', 'XYZ']]) for (const c of comps) chans[`V.${layer}.${c}`] = plane(0.5);
+  const exr = path.join(dir, 'ref.exr'), bin = path.join(dir, 'core-render');
+  fs.writeFileSync(exr, exrBytes(w, h, chans));
+  // 假的 core-render denoise：把颜色原样写出去
+  fs.writeFileSync(bin, `#!${process.execPath}\nconst fs = require('node:fs'), a = process.argv.slice(2), get = k => a[a.indexOf(k) + 1];\nfs.copyFileSync(get('--color'), get('-o'));\nconsole.log(JSON.stringify({ denoise_ms: 0 }));\n`, { mode: 0o755 });
+  const { record } = runParity({ exr, bin });
+  assert.equal(record.pass, true);
+  assert.equal(record.blender, null);
+  assert.equal(record.sceneSha256, null);
 });
 
 /** 锁文件某一档在这个平台的一项：库目录里放同名的假文件，内容对不上、多一个报 env.lib-mismatch，少一个报 env.missing-tool */
