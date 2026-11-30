@@ -208,7 +208,7 @@ class Errors(unittest.TestCase):
                  speakers={'girl': {'provider': 'say', 'voice': 'Meijia'}, 'Meijia': {'provider': 'minimax'}})
         real = [n for n in PV.PROVIDERS if n != 'synthetic']
         with mock.patch.dict(PV.PROVIDERS, {n: type(n, (Spy,), {'name': n}) for n in real}):
-            for name in real:
+            for name in real + ['']:        # 空串：脚本里变量为空，不能当成没写而去走真实服务
                 with self.assertRaises(DL.DialogueError) as cm:
                     DL.build(self.td, provider=name, log=lambda *_: None)
                 self.assertEqual(cm.exception.code, 'usage.voice-provider-override', name)

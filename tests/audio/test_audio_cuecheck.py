@@ -571,6 +571,7 @@ class SilenceAtFilmEnd(unittest.TestCase):
         code, sil = self.film(frames=96, pad_ms=40)
         self.assertEqual((code, sil['t1']), (0, 4.0), '混音多出来的 40 毫秒封装时截掉，不算片尾')
         self.assertEqual(self.film(frames=96, pad_ms=40, pulse_ms=19)[0], 4, '成片最后 19 毫秒的响声不被多出来的那截冲淡')
+        self.assertEqual(self.film(frames=96, pad_ms=40, notes=(1.0, 4.01))[0], 0, '成片之外的音符起音不算段内')
         self.assertEqual(self.film(notes=(1.0, 3.0))[0], 4, '段内有音符起音')
         self.assertEqual(self.film(tail_db=-12.0)[0], 4, '片尾一直很响')
         self.assertEqual(self.film(pulse_ms=19)[0], 4, '最后 19 毫秒的响声：后面没有下一段，不留收尾 20 毫秒')

@@ -317,7 +317,7 @@ export const cuecheck = {
   id: 'cuecheck', title: '声画拍点核对（engine.audio.cuecheck）',
   when: ctx => (!ctx.film.cuecheck ? 'film.json 没有 cuecheck' : !ctx.art.mix ? '没有混音' : !ctx.art.timeline ? '页面没有导出 window.TIMELINE' : true),
   key: ctx => ctx.hashJson({
-    step: 'cuecheck@1', cfg: ctx.film.cuecheck, events: ctx.fileHash(ctx.art.events), timeline: ctx.fileHash(ctx.art.timeline),
+    step: 'cuecheck@1', cfg: ctx.film.cuecheck, frames: ctx.frames, fps: ctx.fps, events: ctx.fileHash(ctx.art.events), timeline: ctx.fileHash(ctx.art.timeline),
     mix: ctx.fileHash(ctx.art.mix), onsets: ctx.art.onsets ? ctx.fileHash(ctx.art.onsets) : null, code: ctx.hashTree(path.join(ROOT, 'engine/audio')),
   }),
   outputs: () => ({ cuecheckLog: 'audio/cuecheck.txt' }),

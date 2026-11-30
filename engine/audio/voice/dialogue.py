@@ -198,7 +198,7 @@ def PV_call(prov, text, workdir):
 
 
 def build(dialogue, film=None, out=None, cache=None, offline=False, provider=None, log=print):
-    if provider and provider != 'synthetic':     # 真实配音只认 dialogue.json 里绑定的：这里不换服务、不拿角色名当音色
+    if provider is not None and provider != 'synthetic':     # 空串也算写了（脚本里变量为空）；真实配音只认 dialogue.json 里绑定的：这里不换服务、不拿角色名当音色
         raise _err('usage.voice-provider-override', f'--provider 只支持 synthetic（动态预演的临时配音），收到 {provider!r}',
                    '真实配音在 dialogue.json 的 speakers 里绑定：给说话人写 provider、voice（要调的再写 params），然后不带 --provider 构建'
                    '（写法见 engine/audio/voice/README.md）')
