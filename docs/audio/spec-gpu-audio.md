@@ -68,7 +68,7 @@
 | `Qwen/Qwen2.5-Omni-7B` | Apache-2.0（实拉 LICENSE 全文核验）〔评估〕 | 延后至后续阶段离线复核，只有降级标存疑权（§3 原则 2） |
 | 本机 Suno Premier 年付订阅 | 订阅含商业使用权 | 经本机 MCP 调用 v6 Cover；硬禁代码私开 max_mode〔v1.0〕 |
 
-**红灯（禁入默认商业交付链，仅限内部离线科研对照）**〔v1.0〕：`MMAudio`（权重 CC BY-NC 4.0）、`TangoFlux` / `Stable Audio Open 1.0`（Stability AI Community Non-Commercial）、`ThinkSound`（学术研究）、`HunyuanVideo-Foley`（地域排除条款）、`YuE2`（CC BY-NC 4.0）。
+**红灯（禁入默认商业交付链，仅限内部离线科研对照）**〔v1.0〕：`MMAudio`（权重 CC BY-NC 4.0）、`TangoFlux` / `Stable Audio Open 1.0`（Stability AI Community Non-Commercial）、`ThinkSound`（学术研究）、`HunyuanVideo-Foley`（地域排除条款）、`YuE2`（CC BY-NC 4.0）；`PAVAS`（代码 MIT，但训练代码强制要 MMAudio 权重，见 §4.5）。
 
 **已核验但不引入**：`OpenSound/EzAudio` 代码与权重均为 MIT（许可本身绿灯），但选型被否，原因是 24 kHz 单声道的带宽硬伤，见 §4.4；`facebook/audiobox-aesthetics` 为 CC-BY-4.0（商用须署名），现阶段非刚需不引入〔评估〕。
 
@@ -210,6 +210,47 @@
 
 **与 L1 的衔接**：铸造厂输出的干声与 CC0 实录音效同级，都是 ERB 再合成的合格输入（ERB 输入不必是真录音：程序化合成器输出已实测跑通，木 / 铜 / 瓷 / 竹四种材质起音前 +0.0 ~ +0.1 dB、频谱误差 0.04 ~ 1.2 dB）。〔原型实测〕
 
+### 4.5 物理条件拟音（PAVAS 范式）评估：不做，保留 L1 ERB 路线（issue #292）
+
+**结论**〔评估〕：不做。三条各自够否决：（一）自带的训练代码在代码里强制要 MMAudio 预训练权重，而它是 CC BY-NC 4.0，自有数据加 MIT 代码也绕不开；（二）issue 的前提不成立，引擎没有刚体物理模拟，拿不到每帧质量与材质编号；（三）拟音的同步精度本来就是帧级精确，物理条件模型能多给的只有「靠画面猜声音」，北冥不需要猜。本节没有跑任何模型、没有下载任何权重，只读上游仓库的许可文件、README 与本仓代码。
+
+**1. 五个仓库的许可**〔2026-11-30 经 `gh api` 与 HF 公开接口读上游，原文摘句各一句〕
+
+| 仓库 | 代码许可 | 权重与数据 | 结论 |
+|---|---|---|---|
+| `SonyResearch/PAVAS` | `LICENSE` 为 MIT；`NOTICE`：「The original PAVAS code in this repository is released under the MIT License.」 | **没有发布 PAVAS 权重**（README 要求「Use the PAVAS weights produced by your own training run」）；训练数据 VGGSound 需自行下载，其许可本次未读，待补 | 代码可用，整条链不可商用，见下表 |
+| `hkchengrex/MMAudio` | `LICENSE` 为 MIT | README：「The checkpoints are released on Hugging Face under the CC-BY-NC 4.0 license」；另有「We do not guarantee that the pre-trained models are suitable for commercial use.」；HF 卡 `hkchengrex/MMAudio` 的许可字段为 `cc-by-nc-4.0`，`ext_weights/`（VAE、BigVGAN 声码器、Synchformer）与主干权重在同一个仓库里 | 红灯 |
+| `declare-lab/TangoFlux` | `LICENSE.md`（GitHub 识别为 NOASSERTION）：「non-commercial, research-only」，并受 Stability AI 社区许可与 WavCaps「仅限学术」约束 | 同上 | 红灯 |
+| `Tencent-Hunyuan/HunyuanVideo-Foley` | 腾讯混元社区许可（HF 卡 `other / tencent-hunyuan-community`）：地域排除欧盟、英国、韩国；5(b) 禁止用其输出改进其他 AI 模型；5(c) 禁止在地域外使用其输出；月活超 1 亿须另申请 | 同一份许可 | 红灯（地域与输出用途限制，不是单纯非商用） |
+| `QwenAudio/ThinkSound` | 仓库根目录没有 LICENSE 文件（`gh api .../license` 返回 404）；README：「This project is released under the Apache 2.0 License.」但紧接着「Commercial use is NOT permitted.」 | README 说代码、模型、数据都只限研究与教育，并含 Stable Audio Open 微调 VAE（Stability AI 社区许可，商用须事先许可）；HF 上的权重页本次没能核到（两个名字都要登录或跳转），待补 | 红灯；issue 里写的「代码 Apache-2.0、模型限研究」与 README 不符，README 是代码也不让商用 |
+
+**PAVAS 训练链依赖的预训练部件**〔读 `INSTALL.md`、`train.py`、`third_party_licenses/`、`precompute/ppe/README.md`〕：
+
+| 部件 | 用在哪 | 许可（上游文件为准） | 绕得开吗 |
+|---|---|---|---|
+| MMAudio 主干权重 | `train.py` 里 `weights` 为空会直接抛 `ValueError('Provide weights=/path/to/mmaudio_checkpoint.pth …')` | CC BY-NC 4.0 | 按现有代码绕不开；只能改代码从零训练，等于换一个自研模型 |
+| VAE（`v1-16.pth` / `v1-44.pth`）、BigVGAN 声码器（`best_netG.pt`）、Synchformer（`synchformer_state_dict.pth`） | `ext_weights/`，训练与推理都要；`INSTALL.md` 指向 MMAudio 的 `MODELS.md` | 文件在 MMAudio 的 HF 仓库里，该卡为 CC BY-NC 4.0；BigVGAN 与 Synchformer 的代码许可是 MIT（见 `third_party_licenses/`），**权重本身的许可与 VAE 的来源待补** | 要逐个换成自训或有商用许可的同类部件 |
+| `apple/DFN5B-CLIP-ViT-H-14-384` | MMAudio 的视觉特征，首次使用自动下载 | HF 卡许可字段 `apple-amlr`，条款原文本次未读，待补 | 待补 |
+| `laion/CLIP-ViT-B-16-laion2B-s34B-b88K` | PAVAS 的物体块特征 | HF 卡许可字段 `mit` | 可 |
+| PPE（估计质量、分割、速度） | 离线预处理：Qwen2.5-VL-7B、Florence-2、SAM2.1、CUT3R | Qwen2.5-VL、SAM2 为 Apache-2.0；**CUT3R 与 CroCo 为 CC BY-NC-SA 4.0**（`CUT3R_LICENSE`、`CROCO_LICENSE`） | 北冥自己有遥测，不跑 PPE 就不碰 CUT3R；但模型学到的是「视频里估出来的、有噪声的」质量与速度，换成引擎精确值会有分布偏差〔推断〕 |
+
+**2. issue 前提核对：「北冥掌握每帧精确的刚体质量、速度、材质 ID 与碰撞时刻」不成立**〔本分支实测：读代码与 grep〕
+- 北冥仓库里没有刚体物理模拟。`package.json` 没有任何物理库；仓库内唯一的相关字样是光追内核 `beiming/sources/core/path/src/world.rs` 里的 `driven` 标记，注释指向上游的 `renderer/src/physics.rs`，该文件不在本仓（`find` 为空）。Blender 一路的 `contact` 查询只量两个静止实体的最小间隙（`beiming/sources/blender/DETAILS.md`），不是动力学。
+- 拟音现在的时间点来自两处：`film.json` v2 的 `events`（整数帧 / fps，`engine/audio/filmspec.py` 的 `event_times`），或页面遥测 `kinematics.json`。遥测由 `engine/stage/telemetry.js` 产出，字段只有声像 `x`、`y`、画高占比 `scale`、物距 `depth`、可见 `visible`，以及作者自己提供的可选 `impact ∈ [0, 1]`（注释：「2D 画布或自定义角色回调提供」）；`engine/audio/spotting.py` 从中取运动重音峰、径向速度（屏幕与景深的几何量）和 `impulses`（对 `impact` 通道取局部峰）。
+- 因此质量、材质编号、真实 3D 速度、碰撞时刻都不是引擎导出的量：没有质量字段，没有逐帧材质编号，`impact` 是作者标的强度而不是模拟出的接触。要有这些量，得先给引擎补一套刚体模拟，那是比拟音大得多的工程。
+
+**3. 在现有声音链路里的位置**〔评估〕
+- L1 ERB 路线的同步是「事件表帧号 → 秒 → 一条 take」：`engine/audio/erb_foley.py` 的种子只由 cue、事件序号、take 序号决定，输出可复现；L3 的 `sync_kernel` 再拿遥测加速度突峰去核对冲击是否对上。这条链的同步精度是帧级，由画面作者直接给定，不依赖任何模型猜。
+- 物理条件生成式模型多给的东西，是「质量、速度大小影响声音的力度和音色」。北冥里这部分已有等价手段：`forces` 控制力度、`ActionVariationDeck` 按力度叠副层、`shift_material` 管材质脆度；每种材质的音色走素材库与 ERB 的来源声音选取。
+- 要付出的：合规训练数据（带质量、速度标注的有声视频，北冥现有素材没有）；训练算力（PAVAS 默认全局批量 512，一次完整训练要 VGGSound 特征缓存，README 写明「tens of terabytes」存储）；确定性（§3 原则与 §6.4 已实测过生成模型「同参数跨会话输出不逐字节相同」，只能靠缓存复用第一次产物）；以及 PAVAS 自己也还没有「任意视频到音频」的 `generate.py`（README：planned for a later release）。
+- 与已定架构冲突：§3 原则 1「判断模型免训练」只管判断层，但本方案要训练生成模型，属于新增一类长期成本；§2.3 部署红线也要求 GPU 模型走独立 venv 并按需拉起。
+
+**4. 推荐**〔评估，待主人确认〕：只保留 L1 ERB 路线，把 issue 关为「评估后不做」。红灯清单补一条 PAVAS（代码 MIT，训练链依赖 CC BY-NC 的 MMAudio 权重，且不发布自己的权重）。若以后确实要做物理拟音，先做的是给引擎补可导出质量与碰撞事件的刚体模拟，用它去驱动 L1 ERB 的 `forces` 与来源选取，这条路不碰任何预训练权重。
+
+**5. 没验证的项**：VGGSound 数据的许可；VAE、BigVGAN、Synchformer 权重各自的许可；Apple DFN5B 的许可条款原文；ThinkSound 在 HF 上的权重卡；没有跑任何模型，所以「物理条件相对文本条件的同步精度提升」没有读数，只有上面的结构性判断〔未知〕。
+
+**待主人或法务确认的问题**：用我们自己拥有合法权利的数据，加 PAVAS 的 MIT 代码，把 MMAudio 主干、VAE、声码器、Synchformer 全部换成自训或有商用许可的部件后训练出的模型，其权重能否用于商业成片交付，并且是否需要对「训练时曾把 CC BY-NC 的 MMAudio 权重作过初始化」做隔离证明？已查到的事实：PAVAS 与 MMAudio 的代码都是 MIT，但 PAVAS 的 `train.py` 强制要 MMAudio 权重（CC BY-NC 4.0）；MMAudio 自己声明不保证预训练模型可商用；PPE 里的 CUT3R 是 CC BY-NC-SA 4.0。我的推荐：不为这件事投入，等需要时再问。
+
 ## 5. 推进顺序与闸门表
 
 顺序按主人 2026-11-22 裁定（原话「按推荐顺序开工」）：L1 收尾 → L4 → L3 → L2。每层先跑各自的最小可证伪实验（0A / 0B / 0C，不过线当场砍掉），过线后逐层开 PR；**每层合并前都须主人同意**，agent 不得自行批准。
@@ -289,3 +330,4 @@
 3. **L2 方案（已裁定：主人批准建 L2，2026-11-23）**：换型 `MOSS-SoundEffect-v2.0`、按需拉起加空闲卸载；0C 实测见 §6.4（带宽 21/24、`sfx_judge` 严格通过 11/24、通过加存疑 21/24）。本分支已落地开 PR，待独立复核与主人合入确认；亲耳 ≥ 4/6 类的验收原话待补。
 4. **L1 性能目标（仍待拍板）**：原型阶段定的「批量 64 条 < 100 ms」未达成（当前约为 CPU 的 30 ~ 43 倍，瓶颈在时域约束的双精度超越函数），是否继续追这个数，还是按现速度进入收尾。
 5. **验收条目的迁移（仍待拍板）**：实片具体量化条数换别的实片时是否照套，还是逐片重定。
+6. **物理条件拟音（PAVAS 范式，评估已出，待确认）**：推荐不做、只保留 L1 ERB；另需负责人或法务回答「自有数据加 MIT 代码、换掉全部 CC BY-NC 预训练部件后训练的模型能否商用」（§4.5）。
