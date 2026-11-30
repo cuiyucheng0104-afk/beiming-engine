@@ -6,6 +6,8 @@ import { build } from 'vite';
 import { viteSingleFile } from 'vite-plugin-singlefile';
 
 import { CliError, defineCommand, isMain, runCli } from '../lib/cli.mjs';
+import { loadLock } from '../fonts/lock.mjs';
+import { checkExisting, plan, readFilm } from '../fonts/subset.mjs';
 
 export const isFilmEntry = (id, entry) => id.replaceAll('\\', '/') === entry.replaceAll('\\', '/');
 
@@ -28,7 +30,13 @@ export function verifyAssetIntegrity(data, expected, label) {
 }
 
 async function pack(root) {
-  const outDir=path.join(root,'out/standalone');
+  // 字幕改了、旧子集缺字时打包会成功、演示却在启动时报缺字：先用字体子集同一套核对拦下
+  const stale=checkExisting(path.join(root,'fonts'),plan(loadLock(),readFilm(root).fam));
+  if (stale.length) throw new CliError('contract.font',`字体子集过期：${stale.join('；')}`,`先跑 npm run fonts:subset -- ${path.relative(process.cwd(),root)||'.'}`);
+  const finalDir=path.join(root,'out/standalone');
+  // 先打到候选目录，全部检查通过才替换正式成品，失败时上一版可交付的 HTML 和报告都不动
+  const outDir=path.join(root,'out/standalone.tmp');
+  await fs.rm(outDir,{recursive:true,force:true});
   const json=async file=>JSON.parse(await fs.readFile(file,'utf8'));
   const manifest=await json(path.join(root,'fonts/fonts.json'));
   const styles=path.resolve('engine/style');
@@ -97,6 +105,9 @@ async function pack(root) {
   const inlineAssetsBytes=bill.reduce((a,b)=>a+b.inline,0);
   const licensesBytes=Buffer.byteLength(JSON.stringify(embedded.licenses));
   const summary={bytes,sha256,hardCapBytes:5500000,targetRangeBytes:[3100000,3600000],codeAndRuntimeBytes:bytes-inlineAssetsBytes-licensesBytes,licensesBytes,inlineAssetsBytes,byKind,bill};
+  await fs.mkdir(finalDir,{recursive:true});
+  await fs.rename(path.join(outDir,'index.html'),path.join(finalDir,'index.html'));
+  await fs.rm(outDir,{recursive:true,force:true});
   await fs.writeFile(path.join(root,'out/standalone-size.json'),JSON.stringify(summary,null,2)+'\n');
   return summary;
 }
