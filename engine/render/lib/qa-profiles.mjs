@@ -69,17 +69,30 @@ function adapt(raw) {
   return p;
 }
 function sides(v) {
-  if (typeof v === 'number') return { top: v, right: v, bottom: v, left: v };
-  if (isObj(v)) return { top: v.top ?? v.y ?? 0, right: v.right ?? v.x ?? 0, bottom: v.bottom ?? v.y ?? 0, left: v.left ?? v.x ?? 0 };
-  return undefined;
+  if (typeof v === 'number' && Number.isFinite(v)) return { top: v, right: v, bottom: v, left: v };
+  if (!isObj(v)) return undefined;
+  const out = {};
+  const raw = {
+    top: v.top ?? v.y,
+    right: v.right ?? v.x,
+    bottom: v.bottom ?? v.y,
+    left: v.left ?? v.x,
+  };
+  for (const [k, x] of Object.entries(raw)) {
+    if (typeof x === 'number' && Number.isFinite(x)) out[k] = x;
+  }
+  return Object.keys(out).length ? out : undefined;
 }
-// 安全区写法：{ title: 0.05 }、{ title: { top, right, bottom, left } }、{ titleSafe: 0.05 }；百分数（>1）按 % 处理
+// 安全区写法：{ title: 0.05 }、{ title: { top, right, bottom, left } }、{ title: { x, y } }、{ titleSafe: 0.05 }；
+// 仅写入显式指定的边，未写的边留空以保留档位原值；百分数（>1）按 % 处理
 function normalizeSafe(s) {
+  if (!isObj(s)) return {};
   const out = {};
   const t = s.title ?? s.titleSafe ?? s.graphics, a = s.action ?? s.actionSafe;
   const pct = o => o && Object.fromEntries(Object.entries(o).map(([k, x]) => [k, x > 1 ? x / 100 : x]));
-  if (t !== undefined) out.title = pct(sides(t));
-  if (a !== undefined) out.action = pct(sides(a));
+  const ts = sides(t), as = sides(a);
+  if (ts) out.title = pct(ts);
+  if (as) out.action = pct(as);
   return out;
 }
 
@@ -143,7 +156,7 @@ export function resolveProfile(store, id, film = null) {
   let p = structuredClone(base);
   if (!id && !film?.profile) p.warnings.push('没有用 --profile 指定档位，作品描述里也没写 output.profile，按默认档 web-1080p24 判定');
   const q = film?.qa || {};
-  if (q.safeArea) p.safeArea = merge(p.safeArea || {}, normalizeSafe(q.safeArea));
+  if (isObj(q.safeArea)) p.safeArea = merge(p.safeArea || {}, normalizeSafe(q.safeArea));
   for (const k of ['texts', 'visual', 'sync', 'plates']) if (isObj(q[k])) p[k] = merge(p[k] || {}, q[k]);
   if (film && film.audioMode === 'none') p = merge(p, { audio: { required: false } });
   return p;
