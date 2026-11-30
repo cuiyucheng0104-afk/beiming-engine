@@ -34,25 +34,34 @@ export function displayEncodeFilter() {
   return `geq=r='${SRGB('r')}':g='${SRGB('g')}':b='${SRGB('b')}'`;
 }
 
-/** scene 分支的对数整形：y = clip((log2(max(x, ε) / mid) − minEv) / (maxEv − minEv), 0, 1)；ε = mid·2^(minEv−1) 防 log(0) */
-export function shaperFilter(shaper) {
+function resolveShaper(shaper) {
   if (!shaper || typeof shaper !== 'object') throw bad('scene 镜头要显式给对数整形参数 shaper = { minEv, maxEv, mid }');
-  const { minEv, maxEv, mid } = shaper;
+  const hasEv = shaper.minEv !== undefined || shaper.maxEv !== undefined || shaper.mid !== undefined;
+  const { minEv, maxEv, mid } = hasEv
+    ? shaper
+    : { minEv: shaper.minStops, maxEv: shaper.maxStops, mid: shaper.midGray };
   if (![minEv, maxEv, mid].every(Number.isFinite) || !(maxEv > minEv) || !(mid > 0)) {
     throw bad(`对数整形参数不合法：要求 maxEv > minEv、mid > 0，给的是 ${JSON.stringify(shaper)}`);
   }
+  return { minEv, maxEv, mid };
+}
+
+/** scene 分支的对数整形：y = clip((log2(max(x, ε) / mid) − minEv) / (maxEv − minEv), 0, 1)；ε = mid·2^(minEv−1) 防 log(0) */
+export function shaperFilter(shaper) {
+  const { minEv, maxEv, mid } = resolveShaper(shaper);
   const eps = mid * 2 ** (minEv - 1);
   const ch = (c) => `clip((log(max(${c}(X,Y),${num(eps)})/${num(mid)})/log(2)-(${num(minEv)}))/${num(maxEv - minEv)},0,1)`;
   return `geq=r='${ch('r')}':g='${ch('g')}':b='${ch('b')}'`;
 }
 
 /** 对数整形的同一公式（JS 侧，给测试和报告算预期值） */
-export function shaperValue(x, { minEv, maxEv, mid }) {
+export function shaperValue(x, shaper) {
+  const { minEv, maxEv, mid } = resolveShaper(shaper);
   const eps = mid * 2 ** (minEv - 1);
   return Math.min(1, Math.max(0, (Math.log2(Math.max(x, eps) / mid) - minEv) / (maxEv - minEv)));
 }
 
-/** 线性 → sRGB 编码（JS 侧，同上） */
+/** 线性 → sRGB 编码（单通道标量，JS 侧；三通道数组版见 lut/bake-agx.mjs） */
 export function srgbEncode(x) {
   const c = Math.min(1, Math.max(0, x));
   return c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055;
@@ -76,9 +85,18 @@ export function finishFilters(finish = {}, seed = 0) {
   };
 }
 
-/** 帧序列里第 i 个文件的路径：pattern 里的 %d / %0Nd 换成 start + i */
+/** 帧序列里第 i 个文件的路径：只替换文件名里的 %d / %Nd / %0Nd（统一零填充，与 FFmpeg image2 一致） */
 export function framePath(pattern, index) {
-  return pattern.replace(/%(0?)(\d*)d/, (_, zero, width) => String(index).padStart(width ? Number(width) : 0, zero ? '0' : ' '));
+  const sep = Math.max(pattern.lastIndexOf('/'), pattern.lastIndexOf('\\'));
+  const dir = sep >= 0 ? pattern.slice(0, sep + 1) : '';
+  const name = sep >= 0 ? pattern.slice(sep + 1) : pattern;
+  return dir + name.replace(/%0?(\d*)d/, (_, width) => String(index).padStart(width ? Number(width) : 0, '0'));
+}
+
+function hasValidPattern(pattern) {
+  if (typeof pattern !== 'string' || pattern.includes('\0') || dirname(pattern).includes('%')) return false;
+  const width = /^[^%]*%0([1-9]\d*)d[^%]*$/.exec(basename(pattern))?.[1];
+  return Boolean(width) && Number(width) <= 255;
 }
 
 function sequenceKind(seq) {
@@ -92,8 +110,7 @@ function normalizeOverlay({ id, in: from }, overlay, count, checkFiles) {
   if (!overlay || typeof overlay !== 'object' || Array.isArray(overlay)) throw bad(`镜头 ${id} 的 overlay 必须是对象`);
   const { pattern, start = 0, kind = 'png', opacity = 1 } = overlay;
   if (kind !== 'png' || typeof pattern !== 'string' || !/\.png$/i.test(pattern)) throw bad(`镜头 ${id} 的 overlay 只收 PNG 序列`);
-  const width = /^[^%]*%0([1-9]\d*)d[^%]*$/.exec(basename(pattern))?.[1];
-  if (!width || Number(width) > 255 || pattern.includes('\0') || dirname(pattern).includes('%')) {
+  if (!hasValidPattern(pattern)) {
     throw bad(`镜头 ${id} 的 overlay 文件名需要一个有效的 %0Nd 占位符`);
   }
   // image2 用 int 保存帧编号。
@@ -123,19 +140,21 @@ export function normalizeShot(shot, { checkFiles = true } = {}) {
     throw bad(`镜头 ${shot.id} 的区间 [in, out) 不合法：[${shot.in}, ${shot.out})`);
   }
   if (shot.colorRef !== 'scene' && shot.colorRef !== 'display') throw bad(`镜头 ${shot.id} 的 colorRef 只能是 scene 或 display，给的是 ${shot.colorRef}`);
-  if (typeof shot.pattern !== 'string' || !/%0?\d*d/.test(shot.pattern)) throw bad(`镜头 ${shot.id} 的帧序列 pattern 要带 %0Nd`);
+  if (!hasValidPattern(shot.pattern)) throw bad(`镜头 ${shot.id} 的帧序列 pattern 文件名需要一个有效的 %0Nd 占位符`);
   const kind = sequenceKind(shot);
   if (kind !== 'exr' && kind !== 'png') throw bad(`镜头 ${shot.id} 的帧格式只收 exr、png，给的是 ${kind}`);
   const transfer = shot.transfer ?? (kind === 'exr' ? 'linear' : 'srgb');
   if (transfer !== 'linear' && transfer !== 'srgb') throw bad(`镜头 ${shot.id} 的 transfer 只能是 linear 或 srgb`);
   if (shot.colorRef === 'scene' && transfer !== 'linear') throw bad(`场景参考镜头 ${shot.id} 的帧必须是线性光，给的是显示编码的帧`);
   const start = shot.start ?? 0;
-  if (!Number.isInteger(start) || start < 0) throw bad(`镜头 ${shot.id} 的 start 必须是非负整数`);
   const count = shot.out - shot.in;
+  if (!Number.isInteger(start) || start < 0 || start + count - 1 > 2147483647) {
+    throw bad(`镜头 ${shot.id} 的帧编号必须在 [0, 2147483647] 内`);
+  }
   if (checkFiles) {
     for (let i = 0; i < count; i++) {
       const p = framePath(shot.pattern, start + i);
-      if (!existsSync(p)) throw bad(`镜头 ${shot.id} 缺第 ${shot.in + i} 帧（全片帧号）的文件：${p}`);
+      if (!statSync(p, { throwIfNoEntry: false })?.isFile()) throw bad(`镜头 ${shot.id} 缺第 ${shot.in + i} 帧（全片帧号）的文件：${p}`);
     }
   }
   const normalized = { id: shot.id, in: shot.in, out: shot.out, colorRef: shot.colorRef, pattern: shot.pattern, start, kind, transfer, count };

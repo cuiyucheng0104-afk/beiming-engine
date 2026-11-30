@@ -13,6 +13,7 @@ import { delimiter, join } from 'node:path';
 import process from 'node:process';
 import { test } from 'node:test';
 import table from '../../calib/table/blender.json' with { type: 'json' };
+import { escapeFilterValue } from '../tool.mjs';
 import { applyShaperAndLut, bakeAgxLut, displayEncode, ffmpegFilter, parseCube, runBlenderJob, SHAPER, shaperEncode, srgbEncode } from './bake-agx.mjs';
 
 const near = (got, want, tol, what) => assert.ok(Math.abs(got - want) <= tol, `${what}：期望 ${want} ± ${tol}，实际 ${got}`);
@@ -91,13 +92,16 @@ test('.cube 的读法和查表：红最快、四面体插值、坏文件报错',
 
 test('滤镜链的写法：scene 是整形加四面体 lut3d，display 不查表', () => {
   const scene = ffmpegFilter('scene', '/tmp/agx.cube');
-  assert.match(scene, /^geq=r='[^']+':g='[^']+':b='[^']+',lut3d=file='\/tmp\/agx\.cube':interp=tetrahedral$/);
+  assert.match(scene, /^geq=r='[^']+':g='[^']+':b='[^']+',lut3d=file=\/tmp\/agx\.cube:interp=tetrahedral$/);
   for (const n of [SHAPER.midGray, SHAPER.minStops, SHAPER.maxStops - SHAPER.minStops]) assert.ok(scene.includes(String(n)), `滤镜链里没有整形常数 ${n}`);
   const display = ffmpegFilter('display');
   assert.match(display, /^geq=/);
   assert.ok(!display.includes('lut3d'));
   assert.throws(() => ffmpegFilter('log', '/tmp/agx.cube'), /colorRef/);
-  for (const bad of ["/tmp/a'b.cube", ['C:', 'luts', 'agx.cube'].join('\\')]) assert.throws(() => ffmpegFilter('scene', bad), /路径/);
+  for (const p of ["/tmp/a'b,c[1];d.cube", ['C:', 'luts', 'agx.cube'].join('\\')]) {
+    assert.ok(ffmpegFilter('scene', p).endsWith(`,lut3d=file=${escapeFilterValue(p)}:interp=tetrahedral`), p);
+  }
+  for (const bad of ['', null, '/tmp/a\0b.cube']) assert.throws(() => ffmpegFilter('scene', bad), /路径/);
 });
 
 test('没有 Blender：报 env.missing-tool；gridSize 不对当场报错', async () => {
