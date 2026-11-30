@@ -603,6 +603,9 @@ pub struct Scene {
     /// 北冥：图案节点表（pathtrace.wgsl `pattern_node_at`），每个节点 `PATTERN_NODE_VEC4` 个 vec4，材质记录的
     /// `pattern_first`、`pattern_count` 指进来。只有场景包读入器（pack.rs `pattern_table`）填；别的入口是空的。
     pub patterns: Vec<[u32; 4]>,
+    /// 北冥：材质的节点图（材质记录的下标，`nodegraph::compile` 出的函数体）。内核按它编出自己的一份（gpu.rs `Kernel::new`）；
+    /// 空的时候内核与没有节点图这回事时逐字相同。只有场景包读入器（pack.rs `build`）填。
+    pub graphs: Vec<(u32, String)>,
     /// Some object has instance colours (`InstanceTable::colors`): the kernel's F_TINT, 4 vec4s an object
     /// (`object_stride`).
     pub tinted: bool,
@@ -1955,6 +1958,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
         tri_instances,
         object_ext: vec![],
         patterns: vec![],
+        graphs: vec![],
         tinted,
         retained,
         media,

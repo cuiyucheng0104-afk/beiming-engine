@@ -11,6 +11,10 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createContext } from '../../tools/repo-check/core/context.mjs';
 import { loadRules } from '../../tools/repo-check/core/loader.mjs';
+import { shotTable } from '../../engine/stage/film.js';
+import { frameOf } from '../../engine/core/clock.js';
+import { exposureTimes } from '../../engine/render/lib/yuv.mjs';
+import { buildSpec } from '../../tools/film/commands/build.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const RULES_DIR = path.join(ROOT, 'tools/repo-check/rules');
@@ -204,4 +208,163 @@ test('A 路线命令：--help 都退出 0、写到 stdout 且不写文件；未�
     assert.equal(env.ok, false);
     assert.equal(env.error.code, 'usage.unknown-option');
   }
+});
+
+test('A 模版页面入口按整数帧切镜头：循环小数切点与显示层同帧切换，且首尾不接的镜头表会报错', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'routes/a-webgl/template/main.js'), 'utf8');
+  const pushMatch = /shots\.push\((\{[^\n]+\})\);/.exec(src);
+  assert.ok(pushMatch, '模版 main.js 应通过 shots.push(...) 组装镜头表');
+  const runMatch = /await\s+film\.run\(\{([\s\S]*?)\}\);/.exec(src);
+  assert.ok(runMatch, '模版 main.js 应调用 film.run(...)');
+  const runBody = runMatch[1];
+  const shotsPropMatch = /(?:^|,|\n)\s*shots\s*(?::\s*([^\n]+?))?\s*,\s*(?:\n|$)/.exec(runBody);
+  assert.ok(shotsPropMatch, 'film.run(...) 参数应包含 shots 字段');
+  const runShotsExpr = shotsPropMatch[1] ? shotsPropMatch[1].trim() : 'shots';
+
+  // 直接执行 main.js 中的镜头表组装与传参表达式，交给真实 shotTable 校验
+  const buildRunShots = new Function('filmShots', 'FPS', 'animatic', 'draft', 'makeShot', `
+    const shots = [];
+    for (const s of filmShots) {
+      const tuned = makeShot(s.id);
+      shots.push(${pushMatch[1]});
+    }
+    return ${runShotsExpr};
+  `);
+  const stubShot = id => ({ id, scene: {}, camera: {}, update() {}, look() { return {}; } });
+
+  // 1. 切点在 71@24fps：传入 6 位小数秒 2.958333 时，显示层 frameOf 为 71（进入 S2），镜头表必须同步切到 S2
+  const fps = 24, frameCount = 192;
+  const runShots = buildRunShots(
+    [{ id: 'S1', in: 0, out: 71 }, { id: 'S2', in: 71, out: frameCount }],
+    fps,
+    false,
+    x => x,
+    stubShot,
+  );
+  const table = shotTable(runShots, { fps, dur: frameCount / fps });
+  const tCut = 2.958333;
+  const fCut = frameOf(tCut, fps);
+  assert.equal(fCut, 71);
+  const hit = table.at(tCut, fCut);
+  assert.equal(hit.ctx.shotId, 'S2', '循环小数切点传 6 位小数秒时，镜头应与显示层同步切入 S2');
+  assert.equal(hit.ctx.inFrame, 71);
+  assert.equal(hit.ctx.localFrame, 0);
+
+  // 2. 自定义镜头 id 应透传给 shotTable
+  const customShots = buildRunShots(
+    [{ id: 'OPEN', in: 0, out: 71 }, { id: 'DAWN', in: 71, out: frameCount }],
+    fps,
+    false,
+    x => x,
+    stubShot,
+  );
+  const customTable = shotTable(customShots, { fps, dur: frameCount / fps });
+  assert.equal(customTable.at(0, 0).ctx.shotId, 'OPEN');
+  assert.equal(customTable.at(tCut, fCut).ctx.shotId, 'DAWN');
+
+  // 3. 首尾不相接的镜头表（存在空档）必须触发 shotTable 校验报错
+  const gappedShots = buildRunShots(
+    [{ id: 'S1', in: 0, out: 70 }, { id: 'S2', in: 72, out: frameCount }],
+    fps,
+    false,
+    x => x,
+    stubShot,
+  );
+  assert.throws(() => shotTable(gappedShots, { fps, dur: frameCount / fps }), /不相接/);
+});
+
+test('A 模版页面入口：时间超采样切镜不串镜（24/25/30 fps），默认单样本 192 帧与旧秒切点逐帧一致', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'routes/a-webgl/template/main.js'), 'utf8');
+  const pushMatch = /shots\.push\((\{[^\n]+\})\);/.exec(src);
+  assert.ok(pushMatch, '模版 main.js 应通过 shots.push(...) 组装镜头表');
+  const runMatch = /await\s+film\.run\(\{([\s\S]*?)\}\);/.exec(src);
+  assert.ok(runMatch, '模版 main.js 应调用 film.run(...)');
+  const runBody = runMatch[1];
+  const shotsPropMatch = /(?:^|,|\n)\s*shots\s*(?::\s*([^\n]+?))?\s*,\s*(?:\n|$)/.exec(runBody);
+  assert.ok(shotsPropMatch, 'film.run(...) 参数应包含 shots 字段');
+  const runShotsExpr = shotsPropMatch[1] ? shotsPropMatch[1].trim() : 'shots';
+
+  const buildRunShots = new Function('filmShots', 'FPS', 'animatic', 'draft', 'makeShot', `
+    const shots = [];
+    for (const s of filmShots) {
+      const tuned = makeShot(s.id);
+      shots.push(${pushMatch[1]});
+    }
+    return ${runShotsExpr};
+  `);
+  const stubShot = id => ({ id, scene: {}, camera: {}, update() {}, look() { return {}; } });
+
+  // 1. 模版默认 24 fps / 192 帧（切点 72）、25 fps（切点 50）、30 fps（循环小数切点 71），显式传输出帧下 4 样本快门 1 全无串镜且保留样本时刻
+  for (const { fps, total, cut, filmShots } of [
+    { fps: TPL.output.fps, total: TPL.output.frameCount, cut: TPL.shots[1].in, filmShots: TPL.shots },
+    { fps: 25, total: 100, cut: 50, filmShots: [{ id: 'S1', in: 0, out: 50 }, { id: 'S2', in: 50, out: 100 }] },
+    { fps: 30, total: 120, cut: 71, filmShots: [{ id: 'S1', in: 0, out: 71 }, { id: 'S2', in: 71, out: 120 }] },
+  ]) {
+    const dur = total / fps;
+    const table = shotTable(buildRunShots(filmShots, fps, false, x => x, stubShot), { fps, dur });
+    const prevTimes = exposureTimes((cut - 1) / fps, 4, 1, fps, dur);
+    const prevHits = prevTimes.map(t => table.at(t, frameOf(t, fps), cut - 1));
+    assert.deepEqual(prevHits.map(h => h.ctx.shotId), ['S1', 'S1', 'S1', 'S1'], `${fps} fps 切点前第 ${cut - 1} 帧 4 个曝光样本应全取 S1`);
+    prevHits.forEach((h, i) => assert.ok(Math.abs(h.ctx.localT - prevTimes[i]) < 1e-12, `${fps} fps S1 保留样本时刻`));
+
+    const cutTimes = exposureTimes(cut / fps, 4, 1, fps, dur);
+    const cutHits = cutTimes.map(t => table.at(t, frameOf(t, fps), cut));
+    assert.deepEqual(cutHits.map(h => h.ctx.shotId), ['S2', 'S2', 'S2', 'S2'], `${fps} fps 切点第 ${cut} 帧 4 个曝光样本应全取 S2`);
+    cutHits.forEach((h, i) => assert.ok(Math.abs(h.ctx.localT - (cutTimes[i] - cut / fps)) < 1e-12, `${fps} fps S2 保留样本时刻`));
+  }
+
+  // 2. 循环小数切点 71@24fps 传 6 位小数 2.958333 仍与显示层 frameOf 同帧切换
+  const cut71 = shotTable(
+    buildRunShots([{ id: 'S1', in: 0, out: 71 }, { id: 'S2', in: 71, out: 192 }], 24, false, x => x, stubShot),
+    { fps: 24, dur: 192 / 24 },
+  );
+  const f71 = frameOf(2.958333, 24);
+  assert.equal(f71, 71);
+  assert.equal(cut71.at(2.958333, f71).ctx.shotId, 'S2');
+
+  // 3. 默认单样本下，模版 192 帧（0..191）逐帧选镜与旧 { at: s.in / FPS } 写法完全一致
+  const tplFps = TPL.output.fps, tplCount = TPL.output.frameCount, tplDur = tplCount / tplFps;
+  const newTable = shotTable(buildRunShots(TPL.shots, tplFps, false, x => x, stubShot), { fps: tplFps, dur: tplDur });
+  const legacyTable = shotTable(
+    TPL.shots.map(s => ({ at: s.in / tplFps, id: s.id, shot: stubShot(s.id) })),
+    { fps: tplFps, dur: tplDur },
+  );
+  for (let k = 0; k < tplCount; k++) {
+    const t = k / tplFps;
+    assert.equal(newTable.at(t, frameOf(t, tplFps)).ctx.shotId, legacyTable.at(t, k).ctx.shotId, `单样本第 ${k} 帧应与旧秒切点一致`);
+  }
+
+  // 4. 显示层 draw 回调保持默认单样本口径（按 frameOf(t, FPS) 算帧号），确保任意实数时刻与基线一致
+  const drawMatch = /draw\s*:\s*([^\n]+)/.exec(runBody);
+  assert.ok(drawMatch, 'film.run 应包含 draw 回调');
+  assert.match(drawMatch[1], /frameOf\s*\(\s*t\s*,\s*FPS\s*\)/, 'draw 回调应保持 frameOf(t, FPS) 与基线一致');
+});
+
+test('A 路线手册与模版说明对齐 build 的默认自动交付口径：区分 --final 与 --delivery-mode review', () => {
+  assert.ok(buildSpec.options['--delivery-mode'], 'build 命令支持 --delivery-mode');
+  assert.match(buildSpec.options['--final'].help, /--delivery-mode review/);
+
+  const routeDoc = fs.readFileSync(path.join(ROOT, 'routes/a-webgl/README.md'), 'utf8');
+  const tplDoc = fs.readFileSync(path.join(ROOT, 'routes/a-webgl/template/README.md'), 'utf8');
+  const tplFilm = JSON.parse(fs.readFileSync(path.join(ROOT, 'routes/a-webgl/template/film.json'), 'utf8'));
+
+  // 1. A 路线手册：不得暗示 --final 默认必拦人工前置闸，三道闸说明与表格须标明 --delivery-mode review
+  assert.doesNotMatch(routeDoc, /不加\s*`--final`\s*的工作版不查闸门/, '路线手册不应暗示仅工作版不查人工前置闸');
+  const gateParaMatch = /\*\*从定调到交付：三道闸\*\*[^\n]+/.exec(routeDoc);
+  assert.ok(gateParaMatch, '路线手册应包含三道闸说明段');
+  assert.match(gateParaMatch[0], /--delivery-mode review/, '三道闸说明段应区分默认 --final 与 --delivery-mode review');
+  const lookRow = routeDoc.split('\n').find(l => /\*\*look 闸\*\*/.test(l));
+  const animaticRow = routeDoc.split('\n').find(l => /\*\*animatic 闸\*\*/.test(l));
+  assert.ok(lookRow && /--delivery-mode review/.test(lookRow), '流程表 look 闸行应注明人工审阅模式 --delivery-mode review');
+  assert.ok(animaticRow && /--delivery-mode review/.test(animaticRow), '流程表 animatic 闸行应注明人工审阅模式 --delivery-mode review');
+
+  // 2. 模版 README：须区分默认 --final 与 --delivery-mode review
+  assert.match(tplDoc, /--delivery-mode review/, '模版 README 应写明人工审阅模式需加 --delivery-mode review');
+  assert.doesNotMatch(tplDoc, /不加\s*`--final`\s*是不查闸门的工作版/, '模版 README 不应暗示 --final 默认必查人工前置闸');
+
+  // 3. 模版 film.json 的 next[build] 提示：须区分默认 --final 与 --delivery-mode review
+  const buildNext = (tplFilm.next || []).find(s => Array.isArray(s.run) && s.run.includes('build'));
+  assert.ok(buildNext, '模版 film.json 的 next 应包含 build 步骤');
+  assert.match(buildNext.title, /--delivery-mode review/, '模版 film.json 的 build 说明应写明人工闸需加 --delivery-mode review');
+  assert.doesNotMatch(buildNext.title, /终渲加 --final，要先过 look 与 animatic 闸/, '模版 film.json 不应写 --final 默认先过人工前置闸');
 });

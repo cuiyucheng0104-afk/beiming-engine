@@ -873,3 +873,164 @@ test('A15-18 M21 四个子进程同时结算同一轮，只记 10 ms', { timeout
   assert.equal(rows.length, 1);
   assert.equal(jobs.summarizeJobLedger(rows).wallMs, 10);
 });
+
+test('A15-22 陈旧次级锁 .lock.break 保持失败关闭不破互斥；固定交错下同一 (jobId, attempt) 最多一方持锁且只落一行', t => {
+  const file = join(tempDir(t, 'break-mutex'), 'ledger.jsonl');
+  const lock = `${file}.lock`;
+  const breaker = `${lock}.break`;
+  const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
+  const settlement = { ...baseRow, jobId: 'j-dup', attempt: 1, wallMs: 42, tokensByTier: { opus: 300 } };
+
+  // 1) 已有陈旧 .lock.break 时失败关闭：两个等待方都不得按路径删掉 .lock.break，超时报错、不写账
+  writeFileSync(lock, `${deadPid} dead-lock\n`);
+  writeFileSync(breaker, `${deadPid} dead-break\n`);
+  let rmBreakerByWaiter = 0;
+  const realRm = fs.rmSync;
+  const rmSpy = t.mock.method(fs, 'rmSync', (target, options) => {
+    if (target === breaker) rmBreakerByWaiter += 1;
+    return realRm(target, options);
+  });
+  assert.throws(() => jobs.appendJobLedger(file, settlement, { lockTimeoutMs: 60 }), { code: 'ETIMEDOUT' });
+  assert.throws(() => jobs.appendJobLedger(file, settlement, { lockTimeoutMs: 60 }), { code: 'ETIMEDOUT' });
+  rmSpy.mock.restore();
+  assert.equal(rmBreakerByWaiter, 0, '未持有 .lock.break 的等待方不得按路径删除 .lock.break');
+  assert.equal(existsSync(lock), true);
+  assert.equal(existsSync(breaker), true);
+  assert.deepEqual(jobs.readJobLedger(file), []);
+  rmSync(breaker);
+
+  // 2) 固定交错回归：A 刚拿到 .lock.break 读完陈旧主锁尚未删旧主锁时，B 切入争抢；
+  //    随后 A 删旧主锁、拿到新主锁、通过查重即将追加时，B 再次切入。
+  //    断言任何时刻最多一方持锁，且同一 (jobId, attempt) 只落一行、不重复计费。
+  let activeHolders = 0;
+  let maxHolders = 0;
+  let interleavedAtBreak = false;
+  let interleavedAtAppend = false;
+  let bErrorAtBreak = null;
+  let bErrorAtAppend = null;
+  const realRead = fs.readFileSync;
+  const realAppend = fs.appendFileSync;
+  const realLink = fs.linkSync;
+  const realRm2 = fs.rmSync;
+
+  t.mock.method(fs, 'linkSync', (src, dst) => {
+    const out = realLink(src, dst);
+    if (dst === lock) {
+      activeHolders += 1;
+      maxHolders = Math.max(maxHolders, activeHolders);
+    }
+    return out;
+  });
+  t.mock.method(fs, 'rmSync', (target, options) => {
+    const out = realRm2(target, options);
+    if (target === lock && activeHolders > 0) activeHolders -= 1;
+    return out;
+  });
+  t.mock.method(fs, 'readFileSync', (target, ...rest) => {
+    const data = realRead(target, ...rest);
+    if (!interleavedAtBreak && target === lock && existsSync(breaker)) {
+      interleavedAtBreak = true;
+      try {
+        jobs.appendJobLedger(file, settlement, { lockTimeoutMs: 50 });
+      } catch (error) {
+        bErrorAtBreak = error;
+      }
+      assert.equal(existsSync(breaker), true, 'A 持有 .lock.break 期间，B 不得删掉 A 的 .lock.break');
+    }
+    return data;
+  });
+  t.mock.method(fs, 'appendFileSync', (target, ...rest) => {
+    if (!interleavedAtAppend && target === file) {
+      interleavedAtAppend = true;
+      try {
+        jobs.appendJobLedger(file, settlement, { lockTimeoutMs: 50 });
+      } catch (error) {
+        bErrorAtAppend = error;
+      }
+      assert.equal(existsSync(lock), true, 'A 通过查重准备落盘时，B 不得删掉 A 的新主锁');
+    }
+    return realAppend(target, ...rest);
+  });
+
+  const first = jobs.appendJobLedger(file, settlement, { lockTimeoutMs: 500 });
+  assert.equal(interleavedAtBreak, true);
+  assert.equal(interleavedAtAppend, true);
+  assert.equal(bErrorAtBreak?.code, 'ETIMEDOUT');
+  assert.equal(bErrorAtAppend?.code, 'ETIMEDOUT');
+
+  // A 释锁后 B 正常重放同一 (jobId, attempt)：命中查重返回同一行，不重复计费
+  const second = jobs.appendJobLedger(file, settlement, { lockTimeoutMs: 500 });
+  assert.deepEqual(second, first);
+  assert.equal(maxHolders, 1, '任意时刻最多只能有一方持锁');
+  const rows = jobs.readJobLedger(file);
+  assert.equal(rows.length, 1);
+  const sum = jobs.summarizeJobLedger(file);
+  assert.deepEqual([sum.count, sum.wallMs, sum.totalTokens], [1, 42, 300]);
+});
+
+test('A15-23 活锁持有期间不每轮重复抢 .lock.break 读 .lock，避免句柄争用', t => {
+  const file = join(tempDir(t, 'throttle-probe'), 'ledger.jsonl');
+  const lock = `${file}.lock`;
+  const breaker = `${lock}.break`;
+  writeFileSync(lock, `${process.pid} live-holder\n`);
+  let breakWrites = 0;
+  let lockReads = 0;
+  const realWrite = fs.writeFileSync;
+  const realRead = fs.readFileSync;
+  t.mock.method(fs, 'writeFileSync', (...args) => {
+    if (args[0] === breaker) breakWrites += 1;
+    return realWrite(...args);
+  });
+  t.mock.method(fs, 'readFileSync', (...args) => {
+    if (args[0] === lock) lockReads += 1;
+    return realRead(...args);
+  });
+  assert.throws(() => withFileLock(file, assert.fail, 220), { code: 'ETIMEDOUT' });
+  assert.equal(breakWrites, 1, `220 ms 内同一把活锁只应探测一次，实际建 .break ${breakWrites} 次`);
+  assert.equal(lockReads, 1, `220 ms 内同一把活锁只应读一次 PID，实际读 .lock ${lockReads} 次`);
+  rmSync(lock);
+});
+
+test('A15-24 慢刷盘下 4 进程并发追加不因单进程连抢或重复刷锁饿死超时', { timeout: 30000 }, async t => {
+  const file = join(tempDir(t, 'slow-flush'), 'ledger.jsonl');
+  const script = `
+    import fs from 'node:fs';
+    const sab = new Int32Array(new SharedArrayBuffer(4));
+    const origWrite = fs.writeFileSync;
+    const origAppend = fs.appendFileSync;
+    let inAppend = false;
+    fs.writeFileSync = (p, data, opts) => {
+      if (!inAppend && opts && opts.flush) Atomics.wait(sab, 0, 0, 25);
+      return origWrite(p, data, opts);
+    };
+    fs.appendFileSync = (p, data, opts) => {
+      if (opts && opts.flush) Atomics.wait(sab, 0, 0, 25);
+      inAppend = true;
+      try {
+        return origAppend(p, data, opts);
+      } finally {
+        inAppend = false;
+      }
+    };
+    const { appendJobLedger } = await import(${JSON.stringify(api)});
+    const [target, name] = process.argv.slice(1);
+    for (let i = 0; i < 15; i += 1) {
+      appendJobLedger(
+        target,
+        { jobId: name + '-' + i, kind: 'draft', status: 'succeeded', wallMs: 1, renderedFrames: 1, deliveredFrames: 1, diskBytes: 1 },
+        { lockTimeoutMs: 1500 },
+      );
+    }
+  `;
+  const exits = await Promise.all(['a', 'b', 'c', 'd'].map(async name => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, file, name], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const [code] = await once(child, 'exit');
+    return [code, stderr];
+  }));
+  assert.deepEqual(exits, [[0, ''], [0, ''], [0, ''], [0, '']]);
+  const rows = jobs.readJobLedger(file);
+  assert.deepEqual(rows.map(row => row.seq), Array.from({ length: 60 }, (_, index) => index + 1));
+  assert.equal(new Set(rows.map(row => row.jobId)).size, 60);
+});

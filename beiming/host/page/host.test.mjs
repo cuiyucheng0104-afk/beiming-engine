@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright-core';
+import { CliError, RenderError, describeError, exitCodeFor } from './errors.mjs';
+import { chromeArgs, defaultAngle } from './gpu.mjs';
 import { loadCards, resolveServed, startServer, startSource } from './host.mjs';
 import { clipStats, lumaStats, measureEntity, toScreen } from './measure.js';
 
@@ -254,4 +258,97 @@ test('three/page 无全局 Proxy 登记器时，camera.drift@1、camera.fit@1、
   } finally {
     await probe.close();
   }
+});
+
+test('stop 在 browser.close 抛错时仍关闭本地静态服务并保留原始错误', async (t) => {
+  const origLaunch = chromium.launch;
+  const origListen = http.Server.prototype.listen;
+  let capturedServer = null;
+  let closeCalls = 0;
+
+  http.Server.prototype.listen = function spiedListen(...args) {
+    capturedServer = this;
+    const origClose = this.close.bind(this);
+    this.close = (...closeArgs) => {
+      closeCalls++;
+      return origClose(...closeArgs);
+    };
+    return origListen.apply(this, args);
+  };
+  chromium.launch = async () => ({
+    async close() {
+      throw new Error('browser close boom');
+    },
+  });
+  t.after(() => {
+    chromium.launch = origLaunch;
+    http.Server.prototype.listen = origListen;
+    if (capturedServer?.listening) capturedServer.close();
+  });
+
+  const source = await startSource();
+  assert.ok(capturedServer && capturedServer.listening, 'startSource 应已启动本地静态服务');
+  await assert.rejects(() => source.stop(), /browser close boom/);
+  assert.equal(closeCalls, 1, 'browser.close 抛错后仍应调用 server.close');
+  assert.equal(capturedServer.listening, false, '本地静态服务应已关闭');
+});
+
+test('BEIMING_ANGLE 在当前平台非法时 defaultAngle、chromeArgs 与 startSource 均直接报 usage.angle', async (t) => {
+  const invalidAngle = process.platform === 'darwin' ? 'vulkan' : 'metal';
+  const prevAngle = process.env.BEIMING_ANGLE;
+  const origLaunch = chromium.launch;
+  let launchCalls = 0;
+  chromium.launch = async (...args) => {
+    launchCalls++;
+    return origLaunch.apply(chromium, args);
+  };
+  process.env.BEIMING_ANGLE = invalidAngle;
+  t.after(() => {
+    chromium.launch = origLaunch;
+    if (prevAngle === undefined) delete process.env.BEIMING_ANGLE;
+    else process.env.BEIMING_ANGLE = prevAngle;
+  });
+
+  const isUsageAngle = (e) => e instanceof RenderError && e.code === 'usage.angle' && e.exitCode === 2;
+  assert.throws(() => defaultAngle(), isUsageAngle, 'defaultAngle 不得吞掉非法 BEIMING_ANGLE');
+  assert.throws(() => chromeArgs(), isUsageAngle, 'chromeArgs 不得静默回退到非法 BEIMING_ANGLE');
+  await assert.rejects(() => startSource(), isUsageAngle, 'startSource 必须先校验 ANGLE 后端');
+  assert.equal(launchCalls, 0, '非法 BEIMING_ANGLE 时不得启动浏览器');
+});
+
+test('host/page/errors.mjs 派生 errors.json 退出码并识别跨副本 CliError/RenderError', () => {
+  assert.equal(exitCodeFor('auth.base-readonly'), 4);
+  assert.equal(exitCodeFor('timeout.render'), 124);
+  assert.equal(exitCodeFor('timeoutfoo'), 1);
+  assert.equal(new RenderError('auth.base-readonly', '无权写入').exitCode, 4);
+  assert.equal(new RenderError('timeoutfoo', '非超时').exitCode, 1);
+
+  class ForeignCliError extends Error {
+    constructor(code, message, hint = null, exitCode = 2) {
+      super(message);
+      this.name = 'CliError';
+      this.code = code;
+      this.hint = hint;
+      this.exitCode = exitCode;
+    }
+    toJSON() { return { code: this.code, message: this.message, hint: this.hint }; }
+  }
+  Object.defineProperty(ForeignCliError, 'name', { value: 'CliError' });
+  class ForeignRenderError extends ForeignCliError {
+    constructor(code, message, hint = null, exitCode = 2) {
+      super(code, message, hint, exitCode);
+      this.name = 'RenderError';
+    }
+  }
+  Object.defineProperty(ForeignRenderError, 'name', { value: 'RenderError' });
+
+  const foreign = new ForeignRenderError('usage.bad-value', '第一行\n第二行', null, 2);
+  assert.equal(foreign instanceof CliError, true, '独立副本 RenderError 应满足 instanceof CliError');
+  assert.equal(foreign instanceof RenderError, true, '独立副本 RenderError 应满足 instanceof RenderError');
+  assert.deepEqual(describeError(foreign), {
+    code: 'usage.bad-value',
+    message: '第一行\n第二行',
+    hint: null,
+    exitCode: 2,
+  });
 });

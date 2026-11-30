@@ -891,3 +891,80 @@ test('A16 终态回写期间作业目录被轮换：补记诊断的回写落在�
   assert.deepEqual(fs.readdirSync(dir), []);
   assert.equal(fs.existsSync(path.join(retired, 'job.json.lock')), false);
 });
+
+test('核心作业运行中且超预留额大预览排队时，预留池内的小预览与核验不被饿死', { timeout: 30_000 }, async () => {
+  // 1. core(800) 占满主预算，大预览(300)排队，预留池(200)内的小预览(120)与核验(80)应立即获准
+  {
+    const s = new Scheduler({ totalMB: 1000, previewReserveMB: 200 });
+    const coreLease = await s.acquire({ kind: 'core', vramMB: 800 });
+    const bigPreview = s.acquire({ kind: 'preview', vramMB: 300 });
+    const smallPreview = s.acquire({ kind: 'preview', vramMB: 120 });
+    const verifyReq = s.acquire({ kind: 'verify', vramMB: 80 });
+    let smallGranted = false;
+    let verifyGranted = false;
+    smallPreview.then(() => { smallGranted = true; });
+    verifyReq.then(() => { verifyGranted = true; });
+    try {
+      await stillPending(bigPreview);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(smallGranted, true, '核心作业占满主预算时，预留池内小预览不应被饿死');
+      assert.equal(verifyGranted, true, '核心作业占满主预算时，预留池内核验不应被饿死');
+      const [pLease, vLease] = await Promise.all([smallPreview, verifyReq]);
+      pLease.release();
+      vLease.release();
+      await stillPending(bigPreview);
+    } finally {
+      coreLease.release();
+    }
+    (await bigPreview).release();
+  }
+
+  // 2. final(400) 与 core(400) 并行占满主预算，超预留大预览(300)同样不应饿死预留池内的小预览与核验
+  {
+    const s = new Scheduler({ totalMB: 1000, previewReserveMB: 200 });
+    const finalLease = await s.acquire({ kind: 'final', vramMB: 400 });
+    const coreLease = await s.acquire({ kind: 'core', vramMB: 400 });
+    const bigPreview = s.acquire({ kind: 'preview', vramMB: 300 });
+    const smallPreview = s.acquire({ kind: 'preview', vramMB: 120 });
+    const verifyReq = s.acquire({ kind: 'verify', vramMB: 80 });
+    let smallGranted = false;
+    let verifyGranted = false;
+    smallPreview.then(() => { smallGranted = true; });
+    verifyReq.then(() => { verifyGranted = true; });
+    try {
+      await stillPending(bigPreview);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(smallGranted, true, '终渲与核心共同占满主预算时，预留池内小预览不应被饿死');
+      assert.equal(verifyGranted, true, '终渲与核心共同占满主预算时，预留池内核验不应被饿死');
+      const [pLease, vLease] = await Promise.all([smallPreview, verifyReq]);
+      pLease.release();
+      vLease.release();
+      await stillPending(bigPreview);
+    } finally {
+      finalLease.release();
+      coreLease.release();
+    }
+    (await bigPreview).release();
+  }
+
+  // 3. core(500) + draft(300) 运行时，高优预览(400)可抢占草稿运行，等待期间普通预览(200)仍不得插队
+  {
+    const s = new Scheduler({ totalMB: 1000, previewReserveMB: 200 });
+    const coreLease = await s.acquire({ kind: 'core', vramMB: 500 });
+    const draftLease = await s.acquire({ kind: 'draft', vramMB: 300 });
+    const highPrev = s.acquire({ kind: 'preview', vramMB: 400, priority: 'high' });
+    assert.equal(draftLease.signal.reason, 'preempted');
+    const normPrev = s.acquire({ kind: 'preview', vramMB: 200, priority: 'normal' });
+    try {
+      await stillPending(highPrev);
+      await stillPending(normPrev);
+      draftLease.release();
+      const highLease = await highPrev;
+      await stillPending(normPrev);
+      highLease.release();
+      (await normPrev).release();
+    } finally {
+      coreLease.release();
+    }
+  }
+});

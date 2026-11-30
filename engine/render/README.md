@@ -33,7 +33,7 @@ node engine/render/video.mjs films/x                          # 出到 films/x/o
 | 字段 | 要求 |
 |---|---|
 | `window.DUR` | 必选。片长（秒），有限正数；帧数 = `round(DUR × fps)`，要等于 film.json 的 `output.frameCount`（不等退出 4） |
-| `window.render(t)` | 必选。把画面画到时刻 `t`（秒），可同步也可返回 Promise。**必须确定**：只依赖 `t`，任意帧可单独、乱序重渲 |
+| `window.render(t)` | 必选。把画面画到时刻 `t`（秒），可同步也可返回 Promise。**必须确定**：只依赖 `t`，任意帧可单独、乱序重渲。时间超采样（`--samples` 大于 1）时，渲染器调的是 `render(样本时刻, { frame: 输出帧号 })`（按帧取、出片帧率与页面帧率一致）或 `render(样本时刻, { start: 曝光起点秒 })`（按秒取静帧，或 `--any-fps` 下帧率不一致）：页面把整次曝光锁在这一帧 / 起点时刻所属的镜头，也就是同一时刻单样本会选中的那一镜，硬切前一帧的曝光才不会混进下一镜（`engine/stage/film.js` 已处理）；不认第二个参数的页面照旧。单样本只调 `render(t)`。**帧号镜头表按时刻四舍五入到帧选镜**（`f = round(t × fps)`，`f ≥ in` 起用这一镜）：整帧时刻上与按秒切一致，不落在整帧上的时刻（手写秒数取静帧、预览播放、`--any-fps` 换帧率出片）在切点前半帧内已归下一镜 |
 | `window.READY` | 必选。贴图、字体、着色器都就绪后置 `true`；上限 180 秒（`--ready-timeout`），15 秒还没好先打印已看到的报错与没回来的请求 |
 | `window.FPS` | 可选。页面按什么帧率量化一拍二 / 一拍三；不写按 24。与请求的帧率不同退出 4（`--any-fps` 放行并记警告）。**帧率自适应的页面**（跟着交付档位走，例如竖屏 30 fps）写 `window.FPS = window.__RENDER?.fps ?? 24`：只读 `__RENDER.fps` 而不声明 `window.FPS` 时，渲染器仍按 24 核对 |
 | `window.TEXTS(t)` | 推荐。该时刻画面上的文字：`[{ text, box: [x, y, w, h], alpha, font }]`（画布像素、0–1 不透明度、CSS 字体串）。QA 用它查安全区、停留、对比度与缺字。旧写法 `{ id, text, x0, y0, x1, y1 }` 仍认，但会提示补 `alpha`、`font`；`still.mjs --texts` 逐张读回核对 |
@@ -173,7 +173,7 @@ node engine/render/video.mjs films/x                          # 出到 films/x/o
 
 ## 10. 镜头缓存、续跑与估算（R4）
 
-- `shots.mjs` 每个镜头存成 `films/<名>/out/cache/shots/<镜头>.<键>.mp4` 与同名 `.json`。键 = sha256（渲染器版本、浏览器构建与 GPU 后端（ANGLE、是否软件渲染）、画幅、帧率、档位、截图与编码参数、URL 参数、film.json 里与画面有关的作品级字段、这个镜头的条目与它的事件、页面实际加载过的本地文件的内容哈希——减去别的镜头独有的模块）。升级 headless shell 或换后端补渲时，旧缓存全部失效，不会拼出两种后端混在一起的成片。
+- `shots.mjs` 每个镜头存成 `films/<名>/out/cache/shots/<镜头>.<键前12位>.mp4` 与 `<镜头>.json`。键 = sha256（渲染器版本、浏览器构建与 GPU 后端（ANGLE、是否软件渲染）、画幅、帧率、档位、截图与编码参数、URL 参数、film.json 里与画面有关的作品级字段、这个镜头的条目与它的事件、页面实际加载过的本地文件的内容哈希——减去别的镜头独有的模块）。升级 headless shell 或换后端补渲时，旧缓存全部失效，不会拼出两种后端混在一起的成片。
 - 只改镜头 B 的模块只重渲 B；改 B 的 `out` 帧，B 和后面接着的镜头重渲；改共享代码（`main.js`、`engine/`、`node_modules`）或底板贴图，全部重渲（保守、不漏）。约定：镜头模块之间不互相 import，共享的东西放作品级文件。
 - `video.mjs --resume`：块放在 `<输出>.parts/`，失败或中断后保留；再跑只补渲没完成的块，成片与一次跑完逐帧相同。开渲前先写 `parts.json`（参数键：画幅、帧率、区间与切块、截图与编码参数、URL 参数、渲染器版本、浏览器构建与 GPU 后端），键不同就整个清空重渲；每块的旁注 `<块>.mp4.json` 另记渲它时页面加载过的每个本地文件的内容哈希，“先修页面再续跑”时，加载过改动文件的块一律重渲（日志写明是哪个文件变了）。`--keep-segments` 成功后也保留。
 - `--progress ndjson`：stderr 每行一个 JSON 事件（`{event: "progress", done, total, reused, fps, elapsedSec, etaSec}`、`{event: "log", level, …}`）；命令约定库收尾时另打的「错误／提示」两行是纯文本，解析时跳过不以 `{` 开头的行，结果以 `--json` 信封为准。

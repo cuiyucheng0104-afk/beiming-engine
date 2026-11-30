@@ -284,3 +284,40 @@ test('B7-4 媒体实测代表题（严档 23-1/27-1 + 放宽档 15-2）重跑完
     assert.equal(existsSync(workDir), false);
   }
 });
+
+test('30-1 实时负对照重跑输出有效 movedRatio/movableRatio/requiredMovedRatio 观测值', () => {
+  // 实时负对照重跑必须输出有效数值（修复 extractItemObservation 字段名后）
+  const liveNeg = runQuestionNegativeControls('30-1');
+  for (const ctrl of liveNeg.controls) {
+    const obs = ctrl.observations.find((o) => o.metric === 'timeline.bpm-follow');
+    assert.ok(obs, `缺少 timeline.bpm-follow 观测：${ctrl.id}`);
+    assert.equal(typeof obs.movedRatio, 'number', `${ctrl.id} movedRatio 不得为 null`);
+    assert.equal(typeof obs.movableRatio, 'number', `${ctrl.id} movableRatio 不得为 null`);
+    assert.equal(typeof obs.requiredMovedRatio, 'number', `${ctrl.id} requiredMovedRatio 不得为 null`);
+  }
+  const disableCard = liveNeg.controls.find((c) => c.kind === 'disable-card');
+  const liveBpmObs = disableCard.observations.find((o) => o.metric === 'timeline.bpm-follow');
+  assert.equal(liveBpmObs.movedRatio, 0);
+  assert.equal(liveBpmObs.movableRatio, 1);
+  assert.equal(liveBpmObs.requiredMovedRatio, 0);
+});
+
+test(
+  '30-1 已落盘校准记录（预期失败）：补齐历史记录 null 观测需重渲 30-1 并由复核方重签 M3 对拍摘要与 film.lock',
+  { todo: '30-1.json 为 M3 公开证据输入，修改会改变 time.timeline/time.events/time.envelope 的 parityReport 及 film.lock，须经复核方重签' },
+  () => {
+    const saved = loadCalibrationRecord('30-1');
+    for (const ctrl of saved.step3NegativeControls.controls) {
+      const obs = ctrl.observations.find((o) => o.metric === 'timeline.bpm-follow');
+      assert.ok(obs, `缺少 timeline.bpm-follow 观测：${ctrl.id}`);
+      assert.equal(typeof obs.movedRatio, 'number', `${ctrl.id} movedRatio 不得为 null`);
+      assert.equal(typeof obs.movableRatio, 'number', `${ctrl.id} movableRatio 不得为 null`);
+      assert.equal(typeof obs.requiredMovedRatio, 'number', `${ctrl.id} requiredMovedRatio 不得为 null`);
+    }
+    const bpmItem = saved.step4Thresholds.items.find((it) => it.metric === 'timeline.bpm-follow');
+    assert.ok(bpmItem);
+    assert.equal(bpmItem.positiveWorst.movedRatio, 1);
+    assert.equal(bpmItem.negativeBest.movedRatio, 0);
+  },
+);
+

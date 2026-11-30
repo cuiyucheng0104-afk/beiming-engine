@@ -307,7 +307,7 @@ export function auditKit(spec, { tolM = DEFAULT_TOL_M } = {}) {
   const bad = validateKit(spec);
   if (bad.length) throw new TypeError(`清单不合 kit-spec：${bad.join('；')}`);
   if (!(typeof tolM === 'number' && tolM > 0 && Number.isFinite(tolM))) throw new TypeError('tolM 要是正数（米）');
-  const prims = primitivesOf(spec), problems = [], sunk = new Map(), group = prims.map((_, i) => i);
+  const prims = primitivesOf(spec), problems = [], sunk = new Map(), sunkDepth = new Map(), group = prims.map((_, i) => i);
   const find = (i) => { while (group[i] !== i) i = group[i] = group[group[i]]; return i; };
   let pairs = 0;
   for (let i = 0; i < prims.length; i++) for (let j = i + 1; j < prims.length; j++) {
@@ -319,7 +319,11 @@ export function auditKit(spec, { tolM = DEFAULT_TOL_M } = {}) {
     const key = `${a.label}|${b.label}`, seen = sunk.get(key) ?? { kind: 'sunk', a: a.label, b: b.label, count: 0, depthM: 0, at: null };
     if (!sunk.has(key)) { sunk.set(key, seen); problems.push(seen); }
     seen.count++;
-    if (round(-sep.gapM) > seen.depthM) Object.assign(seen, { depthM: round(-sep.gapM), at: sep.at.map(round) });
+    const depth = -sep.gapM;
+    if (seen.at === null || depth > sunkDepth.get(key)) {
+      sunkDepth.set(key, depth);
+      Object.assign(seen, { depthM: round(depth), at: sep.at.map(round) });
+    }
   }
   const sizes = new Map();
   prims.forEach((q, i) => sizes.set(find(i), (sizes.get(find(i)) ?? 0) + (q.max[0] - q.min[0]) * (q.max[1] - q.min[1]) * (q.max[2] - q.min[2])));

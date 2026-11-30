@@ -116,7 +116,7 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 | `rust-toolchain.toml` | `rust-toolchain.toml` | Rust 版本不变（1.100.0）；去掉只给浏览器构建用的 wasm32 目标，注释重写 |
 | `LICENSE-upstream.txt` | `LICENSE` | 原样 |
 
-`PROVENANCE.md`、`README.md`、`STRUCTURES.md`、`FREEZE.json`、`.gitignore` 是北冥新写的。`src/pack.rs`（场景包读入器）与 `src/motion.rs`（motion 层在宿主一侧的求法）也是北冥新写的（MIT，文件头写明）：三种灯的换算是辐射度量学的式子，只对过 Cycles 的口径、没有搬代码，出处写在它的注释里。`shaders/hash.wgsl` 与 `src/cycles_hash.rs` 也不是上游的文件：照 Cycles 移植的哈希函数，见下一节「随机维度」。
+`PROVENANCE.md`、`README.md`、`STRUCTURES.md`、`FREEZE.json`、`.gitignore` 是北冥新写的。`src/pack.rs`（场景包读入器）、`src/motion.rs`（motion 层在宿主一侧的求法）与 `src/nodegraph.rs`（材质节点图编译器）也是北冥新写的（MIT，文件头写明）：三种灯的换算是辐射度量学的式子，只对过 Cycles 的口径、没有搬代码，出处写在它的注释里。`shaders/hash.wgsl` 与 `src/cycles_hash.rs` 也不是上游的文件：照 Cycles 移植的哈希函数，见下一节「随机维度」。
 
 ## 北冥加了什么
 
@@ -354,6 +354,15 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 - `shaders/integrator.wgsl` 的主循环、`shaders/light.wgsl` 的 `film_add_direct`、`film_add_forward`、`direct_light`：在加进颜色的那几处（相机命中处的表面颜色、介质里的第一次散射、背景、发光、直接光、第一次散射的份额）各加一句 `@if(light_passes)`，原有语句没动；关着这个开关时内核的源码逐字不变（库测试 `the_light_passes_switch_is_only_the_light_paths`）。`shaders/closure.wgsl` 在同一个开关下加 `surface_shader_diffuse`、`_glossy`、`_transmission`。
 - `src/gpu.rs`：`KernelFilm::with_light_paths`、`FILM_LP_*`、`light_path_divide`、`Frame::light_paths` 与读回；`KernelVariant`、`FilmSwitches` 加 `light_passes`。`src/main.rs`：`render-pack --light-paths`，`write_passes` 出八个光路通道与三类表面颜色。
 - `src/pack.rs`：场景包材质的 `emissionColor`、`emissionStrength` 进内核材质的发光量；`src/scene.rs` 加 `Scene::sample_emission`，`src/lib.rs` 的 `prepare` 在它为假时清空灯的列表（发光面不做直接光采样，Cycles 材质的 `emission_sampling = NONE`）。
+
+### 材质节点图
+
+把材质的节点图编成 WGSL 拼进内核。只有带节点图的场景会多出这段代码；别的场景的内核文本不变。
+
+- `src/nodegraph.rs`（北冥新写，MIT）：节点图的表示、校验、编译（`compile`）与拼进内核的两段代码（`kernel_code`）。节点怎么编写在 `../node-caps.json`。
+- `../shaders/svm.wgsl`（Apache-2.0）：节点的数学，照 Cycles 的 `kernel/svm/math_util.h`（`svm_math`）、`map_range.h`、`clamp.h`、`color_util.h`（`svm_mix_blend`）、`convert.h` 与 `util/math_base.h` 移植；Math 与 Map Range 勾了夹取时多过的 Clamp 节点照 `scene/shader_nodes.cpp` 的 `MathNode::expand`、`MapRangeNode::expand`。
+- `shaders/shader.wgsl`：`shader_eval_inputs` 前后各加一对只有注释的拼接标记（`node-graph-functions`、`node-graph-dispatch`）。
+- `src/gpu.rs`：`Kernel` 多两段节点图代码（进内核的哈希），`kernel_source` 把它们与上游的三种函数一起拼进模板；`svm.wgsl` 不在内核的文件列表里，只随节点图拼进去。`src/scene.rs`：`Scene::graphs`。`src/pack.rs`：`Material::graph`，`build` 时编译。
 
 ## 沿用上游名字的地方
 

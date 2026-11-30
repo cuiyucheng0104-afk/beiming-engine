@@ -2,7 +2,7 @@
 //   telemetry(input, request)   同步执行；input 三选一：
 //     { width, height, frames, fps?, rangeMode? }  亮度平面序列，每帧是长 width × height 的类型化数组，行优先、原点左上
 //     { kinematics }                               engine/render/events.mjs 写出的 kinematics.json 对象，读 tracks.screen
-//     { videoPath, scaleDiv?, width?, height?, fps? }  视频文件，由 ffmpeg 缩到 1/scaleDiv（缺省 8，边长取偶数且不小于 32）后抽亮度平面；
+//     { videoPath, scaleDiv?, width?, height?, fps? }  视频文件，由 ffmpeg 缩到 1/scaleDiv（缺省 8，边长取偶数且不小于 32）后抽亮度平面，分段解码、逐帧累计全片统计；
 //                                                  width、height 直接指定平面像素数；fps 只照抄进回答，不探测
 //     三种都可带 audio: { loudnessLufs?, truePeakDbtp?, events?, onsets? }，events 与 onsets 成对给，每项是帧号或带 frame 的对象
 //   request.range: [起帧, 止帧]（含端点）只摘要这一段；切点与静止的判定仍按整段序列的统计量。
@@ -38,14 +38,16 @@ export const FLICKER_REVERSALS = 3;
 const HOLD_SPAN_FRAMES = 2;
 // 码值范围 → [黑位, 满幅]
 const RANGE_MODES = { tv: [16, 219], full: [0, 255], linear: [0, 1] };
-// shortcut: 视频的全部平面一次读进内存，上限 512 MiB（1080p 的 1/8 平面约 1.6 万帧）；更长的片子要改成流式读或分段给 range
+// 视频分段解码，每段输出的亮度平面不超过这个字节数；全片不用一次放进内存
 const VIDEO_BUFFER_BYTES = 512 * 1024 * 1024;
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const round = (v, d = 4) => (Number.isFinite(v) ? Number(v.toFixed(d)) : null);
 const positiveInt = (v) => Number.isInteger(v) && v > 0;
 
-function planesFromVideo({ videoPath, scaleDiv = 8, width, height }, range) {
+// 视频的亮度平面按片内顺序逐帧交给 onPlane(plane, width, height)，交回帧数。先解一帧量出每帧字节数，再按 bufferBytes 定每段解多少帧。
+// shortcut: 每一段都从片头解码到这一段末尾，总解码量随段数的平方涨；片子长到单段跑不进 ffmpeg 的限时，就要换成异步管道边解边读
+function eachVideoPlane({ videoPath, scaleDiv = 8, width, height }, onPlane, bufferBytes) {
   if (typeof videoPath !== 'string' || videoPath === '') throw new Error('videoPath 要是视频文件路径');
   if (!(Number.isFinite(scaleDiv) && scaleDiv >= 1 && scaleDiv <= 32)) throw new Error('scaleDiv 要在 1 到 32 之间，缺省 8');
   const side = (given, axis) => {
@@ -53,31 +55,45 @@ function planesFromVideo({ videoPath, scaleDiv = 8, width, height }, range) {
     if (!positiveInt(given)) throw new Error('width、height 要是正整数（亮度平面的像素数）');
     return String(given);
   };
-  // 统一转成 tv 范围的 8 位 YUV 再取 Y 平面，每帧一张 PGM，头里自带宽高
-  const out = runFfmpeg(['-nostdin', '-v', 'error', '-i', resolve(videoPath), '-map', '0:v:0',
-    '-vf', `scale=w=${side(width, 'w')}:h=${side(height, 'h')}:flags=area:out_range=tv,format=yuv420p,extractplanes=y`,
-    ...(range ? ['-frames:v', String(range[1] + 1)] : []), '-fps_mode', 'passthrough', '-c:v', 'pgm', '-f', 'image2pipe', '-'], VIDEO_BUFFER_BYTES);
-  const frames = [];
-  let w = 0, h = 0;
-  for (let pos = 0; pos < out.length;) {
-    const head = /^P5\s+(\d+)\s+(\d+)\s+255\s/.exec(out.toString('latin1', pos, pos + 40));
-    if (!head) throw new Error('ffmpeg 交回的不是 8 位 PGM 序列');
-    [w, h] = [Number(head[1]), Number(head[2])];
-    pos += head[0].length;
-    frames.push(out.subarray(pos, pos + w * h));
-    pos += w * h;
+  // 统一转成 tv 范围的 8 位 YUV 再取 Y 平面，每帧一张 PGM，头里自带宽高；select 只跳过前面各段已经交过的帧
+  const scale = `scale=w=${side(width, 'w')}:h=${side(height, 'h')}:flags=area:out_range=tv,format=yuv420p,extractplanes=y`;
+  let total = 0;
+  for (let count = 1, got; ; count = Math.max(1, Math.floor(bufferBytes / got.frameBytes))) {
+    const out = runFfmpeg(['-nostdin', '-v', 'error', '-i', resolve(videoPath), '-map', '0:v:0',
+      '-vf', `select=gte(n\\,${total}),${scale}`, '-frames:v', String(count),
+      '-fps_mode', 'passthrough', '-c:v', 'pgm', '-f', 'image2pipe', '-'], bufferBytes);
+    got = { frames: 0, frameBytes: 0 };
+    for (let pos = 0; pos < out.length; got.frames++) {
+      const head = /^P5\s+(\d+)\s+(\d+)\s+255\s/.exec(out.toString('latin1', pos, pos + 40));
+      if (!head) throw new Error('ffmpeg 交回的不是 8 位 PGM 序列');
+      const [w, h] = [Number(head[1]), Number(head[2])];
+      pos += head[0].length;
+      onPlane(out.subarray(pos, pos + w * h), w, h);
+      pos += w * h;
+      got.frameBytes = head[0].length + w * h;
+    }
+    total += got.frames;
+    if (got.frames < count) break;
   }
-  if (!frames.length) throw new Error('视频里没有可读的帧');
-  return { width: w, height: h, frames, rangeMode: 'tv' };
+  if (!total) throw new Error('视频里没有可读的帧');
+  return total;
 }
 
-function fromPlanes({ width: w, height: h, frames, rangeMode }) {
-  if (!positiveInt(w) || !positiveInt(h)) throw new Error('width、height 要是正整数（亮度平面的像素数）');
-  if (!Array.isArray(frames) || !frames.length) throw new Error('frames 要是非空的亮度平面数组');
-  const mode = rangeMode ?? (frames[0] instanceof Float32Array ? 'linear' : 'tv');
-  if (!Object.hasOwn(RANGE_MODES, mode)) throw new Error(`rangeMode 要是 ${Object.keys(RANGE_MODES).join('、')} 之一`);
+/** 视频的全片逐帧统计与平面尺寸；bufferBytes 是每段解码输出的字节上限 */
+export function videoStats(input, bufferBytes = VIDEO_BUFFER_BYTES) {
+  let stats, size;
+  eachVideoPlane(input, (plane, w, h) => {
+    stats ??= planeStats(w, h, 'tv');
+    size ??= [w, h];
+    stats.push(plane);
+  }, bufferBytes);
+  return { s: stats.finish(), size };
+}
+
+// 逐帧累计：push 一帧只留上一帧的模糊平面，finish 按全片的统计量判硬切与静止
+function planeStats(w, h, mode) {
   const [black, scale] = RANGE_MODES[mode];
-  const yLen = w * h, n = frames.length;
+  const yLen = w * h;
   const blur = (src) => {
     const dst = new Float32Array(yLen);
     for (let y = 0; y < h; y++) {
@@ -90,10 +106,11 @@ function fromPlanes({ width: w, height: h, frames, rangeMode }) {
     }
     return dst;
   };
-  const s = { luma: [], contrast: [], p05: [], p50: [], p95: [], pan: [], motion: new Array(n).fill(0), cut: new Array(n).fill(0), hold: new Array(n).fill(0) };
+  const s = { luma: [], contrast: [], p05: [], p50: [], p95: [], pan: [] };
   const rawDiff = [], hist = new Uint32Array(256);
   let prev = null, lastPan = 0;
-  for (const [f, plane] of frames.entries()) {
+  const push = (plane) => {
+    const f = rawDiff.length;
     if (!ArrayBuffer.isView(plane) || plane.length !== yLen) throw new Error(`第 ${f} 帧要是长 ${yLen} 的类型化数组`);
     hist.fill(0);
     let sum = 0;
@@ -128,23 +145,38 @@ function fromPlanes({ width: w, height: h, frames, rangeMode }) {
     rawDiff.push(dSum / yLen);
     s.pan.push(Math.max(-1, Math.min(1, lastPan)));
     prev = cur;
-  }
-  // 分离硬切巨跳与连续运动
-  const sorted = rawDiff.slice(1).sort((x, y) => x - y);
-  const med = sorted.length ? sorted[Math.floor(sorted.length * 0.5)] : 0.01;
-  const p92 = sorted.length ? sorted[Math.floor(sorted.length * 0.92)] : 0.05;
-  for (let f = 1; f < n; f++) {
-    const before = f > 1 ? rawDiff[f - 1] : med, after = f + 1 < n ? rawDiff[f + 1] : med;
-    if (rawDiff[f] > CUT_DIFF && rawDiff[f] > Math.max(CUT_FLOOR, Math.min(before, after)) * CUT_RATIO) {
-      s.cut[f] = 1;
-      s.motion[f] = s.motion[f - 1];
-    } else {
-      s.motion[f] = Math.min(1, rawDiff[f] / Math.max(0.025, p92 * 1.35));
-      if (rawDiff[f] < Math.max(HOLD_DIFF, med * HOLD_RATIO)) s.hold[f] = 1;
+  };
+  const finish = () => {
+    const n = rawDiff.length;
+    Object.assign(s, { motion: new Array(n).fill(0), cut: new Array(n).fill(0), hold: new Array(n).fill(0) });
+    // 分离硬切巨跳与连续运动
+    const sorted = rawDiff.slice(1).sort((x, y) => x - y);
+    const med = sorted.length ? sorted[Math.floor(sorted.length * 0.5)] : 0.01;
+    const p92 = sorted.length ? sorted[Math.floor(sorted.length * 0.92)] : 0.05;
+    for (let f = 1; f < n; f++) {
+      const before = f > 1 ? rawDiff[f - 1] : med, after = f + 1 < n ? rawDiff[f + 1] : med;
+      if (rawDiff[f] > CUT_DIFF && rawDiff[f] > Math.max(CUT_FLOOR, Math.min(before, after)) * CUT_RATIO) {
+        s.cut[f] = 1;
+        s.motion[f] = s.motion[f - 1];
+      } else {
+        s.motion[f] = Math.min(1, rawDiff[f] / Math.max(0.025, p92 * 1.35));
+        if (rawDiff[f] < Math.max(HOLD_DIFF, med * HOLD_RATIO)) s.hold[f] = 1;
+      }
     }
-  }
-  if (n > 1) s.motion[0] = s.motion[1];
-  return s;
+    if (n > 1) s.motion[0] = s.motion[1];
+    return s;
+  };
+  return { push, finish };
+}
+
+function fromPlanes({ width: w, height: h, frames, rangeMode }) {
+  if (!positiveInt(w) || !positiveInt(h)) throw new Error('width、height 要是正整数（亮度平面的像素数）');
+  if (!Array.isArray(frames) || !frames.length) throw new Error('frames 要是非空的亮度平面数组');
+  const mode = rangeMode ?? (frames[0] instanceof Float32Array ? 'linear' : 'tv');
+  if (!Object.hasOwn(RANGE_MODES, mode)) throw new Error(`rangeMode 要是 ${Object.keys(RANGE_MODES).join('、')} 之一`);
+  const stats = planeStats(w, h, mode);
+  for (const plane of frames) stats.push(plane);
+  return stats.finish();
 }
 
 function fromKinematics(kin) {
@@ -197,11 +229,13 @@ export function telemetry(input, request = {}) {
       source = 'kinematics';
       fps ??= input.kinematics.fps;
       size = input.kinematics.sampleSize;
+    } else if (input.videoPath !== undefined) {
+      ({ s, size } = videoStats(input));
+      source = 'video';
     } else {
-      const planes = input.videoPath !== undefined ? planesFromVideo(input, range) : input;
-      s = fromPlanes(planes);
-      source = input.videoPath !== undefined ? 'video' : 'planes';
-      size = [planes.width, planes.height];
+      s = fromPlanes(input);
+      source = 'planes';
+      size = [input.width, input.height];
     }
     if (fps !== undefined && !(Number.isFinite(fps) && fps > 0)) throw new Error('fps 要是正数，单位帧每秒');
     const n = s.luma.length;

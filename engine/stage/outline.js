@@ -11,7 +11,7 @@ export function wireOutlines(root, { alpha = 1, group = null } = {}) {
     if (!o.isMesh || !o.userData.outline) return;
     const mat = Array.isArray(o.material) ? o.material[0] : o.material;
     const op = mat?.userData?.toonOpts;
-    if (op && (op.vertexPars || op.vertexBegin || op.vertexMainStart)) {
+    if (!o.userData.outlineVertex && op && (op.vertexPars || op.vertexBegin || op.vertexMainStart)) {
       o.userData.outlineVertex = {
         head: op.vertexPars || '',
         body: (op.vertexMainStart || '') + '\n' + (op.vertexBegin || ''),

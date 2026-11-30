@@ -96,7 +96,7 @@ B 路线调用的原生运行时 RAEA 以 FSL-1.1-ALv2 发布：每个版本发�
 
 ## 9. 署名区块（对外物料的固定写法）
 
-README 署名节与 Release 说明末尾都用这一句（作品站页脚已有同义文字）：
+Release 说明末尾用这一句（作品站页脚已有同义文字）。仓库首页 README 的「权利与许可」一节只写其中运行时与内核的三句；画法库的来源与许可不在首页复述，以本文件第 1、8 节为准：
 
 > 北冥原生 · BNE 基于第三方原生运行时 RAEA（shinyobjectz/raea，FSL-1.1-ALv2，版权人 Shane Murphy）。运行时不随本仓库分发，需单独取得并遵守其许可。北冥光追 · 物理路径追踪调用第三方开源路径追踪运行时 ThreeRT（meshy-dev/ThreeRT，MIT）。核心帧源的路径追踪内核派生自 ThreeRT（MIT，版权人 Meshy LLC）与 Blender Cycles（BSD-3-Clause 与 Apache-2.0，版权人见各文件头）。北冥代码动画风格的画法库部分来自 MIT 开源项目 lemo-opuscar（LemoLab）与 sy-style-100（肖雄 XIAOXIONG），版权与许可原样保留。
 

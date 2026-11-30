@@ -30,13 +30,18 @@
 //     texts(t)  该时刻画面上的文字。window.TEXTS 每条都带 { id, text, x0, y0, x1, y1, box: [x, y, w, h], alpha }（见 normalizeTexts）
 //     warm      预热时刻：每个镜头渲一帧，提前编译着色器、上传贴图、生成阴影贴图，最后回到 t = 0
 // render(t) 的帧号 f = frameOf(t, fps)，镜头里的一拍二、一拍三都从它量化（engine/core/clock.js）。
+// 渲染器做时间超采样时调 render(样本时刻, { frame: 输出帧号 })（按帧取）或 render(样本时刻, { start: 曝光起点秒 })（按秒取，或出片帧率与页面帧率不一致）：
+// 整次曝光都用同一个镜头（那一帧 / 起点时刻所属的镜头），样本自己的 t、f 不变。
 //
 // 下面几个是纯函数（Node 里能直接测）：
 //   renderInfo(win)              读并校验 win.__RENDER → { fps, width, height, profile } 或 null（没注入）；
 //                                字段为 null 或没有时记 null（渲染器没指定）；格式不对（fps 为 0、负数、字符串等）直接抛错。
 //                                frameCount、contract 等其它字段不读：帧数与约定版本由渲染器自己核对
 //   designFit(o)                 { width, height, designWidth, designHeight, fit } → { K, DW, DH, fit, design: { x, y, w, h } }
-//   shotTable(shots, { fps, dur }) → { list, total, at(t, f) }：校验镜头表，at 返回 { entry, ctx }，
+//   shotTable(shots, { fps, dur }) → { list, total, at(t, f, shotFrame = null) }：校验镜头表，at 返回 { entry, ctx }，
+//                                shotFrame 为 null / 未传时走默认路径（老写法按 t ≥ at，帧号写法按 f ≥ in）；
+//                                调用方显式传入非负整数 shotFrame（如时间超采样告知所属输出帧）时，只按 shotFrame ≥ inFrame 选镜，
+//                                传给镜头的样本时刻 t、f 与 localT 保持样本自身的值。
 //                                ctx = { shotId, index, inFrame, outFrame, localFrame, localT, fps }
 //                                inFrame 是镜头的第一帧，outFrame 是下一个镜头的 inFrame（末镜 = 总帧数 round(dur × fps)），
 //                                [inFrame, outFrame) 就是这个镜头占的全部整帧：
@@ -56,6 +61,23 @@ import { frameOf, setFilmFps, filmFps, REF_FPS } from '../core/clock.js';
 const isPos = v => typeof v === 'number' && Number.isFinite(v) && v > 0;
 const isDim = v => Number.isInteger(v) && v > 0;
 const show = v => (typeof v === 'string' ? JSON.stringify(v) : `${String(v)}（${typeof v}）`);
+function parseShotFrame(opts) {
+  if (opts === undefined || opts === null) return null;
+  let v;
+  if (typeof opts === 'number') v = opts;
+  else if (typeof opts === 'object') v = opts.outputFrame ?? opts.frame ?? null;
+  else throw new TypeError(`render：输出帧选项要是对象 { frame | outputFrame } 或非负整数，收到 ${show(opts)}`);
+  if (v === null || v === undefined) return null;
+  if (!(Number.isInteger(v) && v >= 0)) throw new TypeError(`render：输出帧号要是非负整数，收到 ${show(v)}`);
+  return v;
+}
+// render(t, { start })：曝光起点（秒）。时间超采样用它把整次曝光锁在起点所属的镜头（起点时刻单样本会选中的那一镜）
+function parseShotStart(opts) {
+  const v = opts && typeof opts === 'object' ? opts.start : undefined;
+  if (v === null || v === undefined) return null;
+  if (typeof v !== 'number' || !Number.isFinite(v)) throw new TypeError(`render：曝光起点要是秒数，收到 ${show(v)}`);
+  return v;
+}
 
 // 渲染器注入的字段为 null（或没有）= 没指定（engine/render/lib/inject.mjs：没给 --fps、--profile、film.json 时 fps 为 null）
 export function renderInfo(win = globalThis) {
@@ -135,10 +157,18 @@ export function shotTable(shots, { fps, dur } = {}) {
   }
   const ids = new Set();
   for (const e of list) { if (ids.has(e.id)) throw new TypeError(`film.run：镜头 id 重复：${e.id}`); ids.add(e.id); }
-  // 选镜头：老写法按 t ≥ at（逐位同改动前），帧号写法按 f ≥ in
-  const at = (t, f) => {
+  // 选镜头：未显式传 shotFrame 时走默认路径（老写法按 t ≥ at，帧号写法按 f ≥ in）；
+  // 调用方显式传入所属输出帧号 shotFrame 时，仅按 shotFrame ≥ inFrame 选镜，不改样本自身时刻与帧号
+  const at = (t, f, shotFrame = null) => {
+    if (shotFrame !== null && shotFrame !== undefined && !(Number.isInteger(shotFrame) && shotFrame >= 0)) {
+      throw new TypeError(`shotTable.at：shotFrame 要是非负整数或 null，收到 ${show(shotFrame)}`);
+    }
     let e = list[0];
-    for (const c of list) if (byFrame ? f >= c.inFrame : t >= c.at) e = c;
+    if (shotFrame != null) {
+      for (const c of list) if (shotFrame >= c.inFrame) e = c;
+    } else {
+      for (const c of list) if (byFrame ? f >= c.inFrame : t >= c.at) e = c;
+    }
     const localFrame = Math.max(0, f - e.inFrame);
     const localT = Math.max(0, (f - e.inFrame) / fps + (t - f / fps));
     return { entry: e, ctx: { shotId: e.id, index: e.index, inFrame: e.inFrame, outFrame: e.outFrame, localFrame, localT, fps } };
@@ -189,10 +219,17 @@ export function createFilm({ width, height, designWidth, designHeight, fit, fps,
     const table = shotTable(shots, { fps: rate, dur });
     window.DUR = dur;
     window.FPS = rate;   // 页面约定：渲染器据此核对输出帧率，不一致就报错，免得一拍二、一拍三的节奏抖
-    window.render = t => {
+    window.render = (t, opts) => {
       t = Math.min(Math.max(t, 0), dur - 1e-6);
       const f = frameOf(t, rate);
-      const { entry, ctx: sctx } = table.at(t, f);
+      let shotFrame = parseShotFrame(opts);
+      const start = shotFrame === null ? parseShotStart(opts) : null;
+      if (start !== null) {
+        // 起点时刻照默认规则选出的镜头，用它的第一帧锁定。shortcut: 老写法里两个切点挤在同一帧内（不足一帧的镜头）时会锁到后一个，要精确就让 table.at 直接收镜头
+        const t0 = Math.min(Math.max(start, 0), dur - 1e-6);
+        shotFrame = table.at(t0, frameOf(t0, rate)).entry.inFrame;
+      }
+      const { entry, ctx: sctx } = table.at(t, f, shotFrame);
       const S = entry.shot;
       S.update(t, f, sctx);
       const p = S.look(t, sctx);

@@ -22,9 +22,20 @@ export const ALIGN_TOKEN_LIMIT = 500;
 const PCM_MAX_BYTES = 256 * 1024 * 1024;
 const MUSIC_WINDOWS_PER_SECOND = 50;
 const MUSIC_MAX_DURATION_SEC = 300;
-const MUSIC_MAX_CANDIDATES = 100_000;
+const STRETCH_MIN_STEP = 0.000001;
+const STRETCH_MIN_RATIO = 0.000001;
+const STRETCH_MAX_RATIO = 1_000_000;
+const STRETCH_MAX_CANDIDATES = 100_000;
 const MUSIC_MAX_SAMPLE_CHECKS = 100_000_000;
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const isDenseArray = (arr, check, exactLength = null) => {
+  if (!Array.isArray(arr)) return false;
+  if (exactLength !== null && arr.length !== exactLength) return false;
+  for (let i = 0; i < arr.length; i++) {
+    if (!Object.hasOwn(arr, i) || !check(arr[i])) return false;
+  }
+  return true;
+};
 const r = (v, d = 4) => (v == null || !Number.isFinite(v) ? null : Number(v.toFixed(d)));
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -33,10 +44,10 @@ const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 function alignCuts(spec) {
   if (!isPlain(spec)) throw new Error('cuts 必须是对象：{ reference, actual, maxDeltaFrames? }');
   const { reference, actual, maxDeltaFrames = 3 } = spec;
-  if (!Array.isArray(reference) || !reference.every((f) => Number.isInteger(f) && f >= 0)) {
+  if (!isDenseArray(reference, (f) => Number.isInteger(f) && f >= 0)) {
     throw new Error('cuts.reference 必须是非负整数帧号数组');
   }
-  if (!Array.isArray(actual) || !actual.every((f) => Number.isInteger(f) && f >= 0)) {
+  if (!isDenseArray(actual, (f) => Number.isInteger(f) && f >= 0)) {
     throw new Error('cuts.actual 必须是非负整数帧号数组');
   }
   if (!Number.isInteger(maxDeltaFrames) || maxDeltaFrames < 0) {
@@ -151,11 +162,13 @@ function extractEnvelopeFromMedia(filePath, stepSec, sampleRate, music) {
 }
 
 function toEnvelope(arr, label) {
-  if (!(Array.isArray(arr) || ArrayBuffer.isView(arr)) || arr.length < 2) {
+  if (!(Array.isArray(arr) || ArrayBuffer.isView(arr)) || !(arr.length >= 2)) {
     throw new Error(`${label} 必须是长度 >= 2 的有限数数组`);
   }
+  const isArr = Array.isArray(arr);
   const out = new Float64Array(arr.length);
   for (let i = 0; i < arr.length; i++) {
+    if (isArr && !Object.hasOwn(arr, i)) throw new Error(`${label} 包含非有限数`);
     const v = arr[i];
     if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error(`${label} 包含非有限数`);
     out[i] = v;
@@ -165,6 +178,7 @@ function toEnvelope(arr, label) {
 
 function alignStretch(spec, { music = false } = {}) {
   if (!isPlain(spec)) throw new Error('stretch 必须是对象');
+  const scope = music ? 'music' : 'stretch';
   const stepSec = spec.stepSec ?? 0.02;
   const fps = spec.fps ?? 24;
   const stretchRange = spec.stretchRange ?? [0.97, 1.03];
@@ -174,25 +188,23 @@ function alignStretch(spec, { music = false } = {}) {
 
   if (!(typeof stepSec === 'number' && Number.isFinite(stepSec) && stepSec > 0)) throw new Error('stepSec 必须是正数');
   if (!(typeof fps === 'number' && Number.isFinite(fps) && fps > 0)) throw new Error('fps 必须是正数');
-  if (!Array.isArray(stretchRange) || stretchRange.length !== 2 || !stretchRange.every((v) => typeof v === 'number' && Number.isFinite(v) && v > 0) || stretchRange[0] > stretchRange[1]) {
-    throw new Error('stretchRange 必须是 [min, max] 正数区间');
+  if (!isDenseArray(stretchRange, (v) => typeof v === 'number' && Number.isFinite(v) && v > 0, 2) || stretchRange[0] > stretchRange[1]) {
+    throw new Error(`${music ? 'music.' : ''}stretchRange 必须是 [min, max] 正数区间`);
   }
-  if (!(typeof stretchStep === 'number' && Number.isFinite(stretchStep) && stretchStep > 0)) throw new Error('stretchStep 必须是正数');
-  if (!(typeof maxOffsetSec === 'number' && Number.isFinite(maxOffsetSec) && maxOffsetSec >= 0)) throw new Error('maxOffsetSec 必须是非负数');
+  if (!(typeof stretchStep === 'number' && Number.isFinite(stretchStep) && stretchStep > 0)) throw new Error(`${music ? 'music.' : ''}stretchStep 必须是正数`);
+  if (!(typeof maxOffsetSec === 'number' && Number.isFinite(maxOffsetSec) && maxOffsetSec >= 0)) throw new Error(`${music ? 'music.' : ''}maxOffsetSec 必须是非负数`);
   if (!Number.isInteger(sampleRate) || sampleRate < 1000) throw new Error('sampleRate 必须是 >= 1000 的整数');
 
+  if (stretchStep < STRETCH_MIN_STEP) throw new Error(`${scope}.stretchStep 至少为 0.000001`);
+  if (!(stretchRange[0] >= STRETCH_MIN_RATIO && stretchRange[1] <= STRETCH_MAX_RATIO)) {
+    throw new Error(`${scope}.stretchRange 必须在 [0.000001, 1000000] 内`);
+  }
   const nearestOi = Math.round(maxOffsetSec / stepSec);
   // Compare the exact grid point in seconds so a bound equal to a grid point includes it.
   const maxOi = music && nearestOi / MUSIC_WINDOWS_PER_SECOND > maxOffsetSec ? nearestOi - 1 : nearestOi;
   const sSteps = Math.max(0, Math.round((stretchRange[1] - stretchRange[0]) / stretchStep));
   const candidateCount = (sSteps + 1) * (2 * maxOi + 1);
-  if (music) {
-    if (stretchStep < 0.000001) throw new Error('music.stretchStep 至少为 0.000001');
-    if (!(stretchRange[0] >= 0.000001 && stretchRange[1] <= 1_000_000)) {
-      throw new Error('music.stretchRange 必须在 [0.000001, 1000000] 内');
-    }
-    if (candidateCount > MUSIC_MAX_CANDIDATES) throw new Error(`music 搜索候选上限为 ${MUSIC_MAX_CANDIDATES} 个`);
-  }
+  if (!(candidateCount <= STRETCH_MAX_CANDIDATES)) throw new Error(`${scope} 搜索候选上限为 ${STRETCH_MAX_CANDIDATES} 个`);
 
   let film;
   let track;
@@ -295,7 +307,7 @@ function alignMusic(spec) {
 
 // ---------- 3. 构图包围盒对位 ----------
 
-const isBox = (b) => Array.isArray(b) && b.length === 4 && b.every((v) => typeof v === 'number' && Number.isFinite(v)) && b[0] <= b[2] && b[1] <= b[3];
+const isBox = (b) => isDenseArray(b, (v) => typeof v === 'number' && Number.isFinite(v), 4) && b[0] <= b[2] && b[1] <= b[3];
 
 function alignComposition(spec) {
   if (!isPlain(spec)) throw new Error('composition 必须是对象：{ reference, actual, size }');
@@ -303,7 +315,7 @@ function alignComposition(spec) {
   const act = spec.actual ?? spec.b;
   const size = spec.size;
   if (!isBox(ref) || !isBox(act)) throw new Error('composition 的 reference 与 actual 必须是合法 bbox2d [x0, y0, x1, y1]');
-  if (!Array.isArray(size) || size.length !== 2 || !size.every((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) {
+  if (!isDenseArray(size, (v) => typeof v === 'number' && Number.isFinite(v) && v > 0, 2)) {
     throw new Error('composition.size 必须是正数 [width, height]');
   }
   const [w, h] = size;
@@ -695,13 +707,12 @@ function alignCamera(spec) {
     throw new Error('camera.points 至少需要 4 组对应点以求解 7 参数相机');
   }
   for (let i = 0; i < points.length; i++) {
-    const p = points[i];
-    if (!isPlain(p) || !Array.isArray(p.world) || p.world.length !== 3 || !p.world.every(Number.isFinite)
-      || !Array.isArray(p.screen) || p.screen.length !== 2 || !p.screen.every(Number.isFinite)) {
+    const p = Object.hasOwn(points, i) ? points[i] : undefined;
+    if (!isPlain(p) || !isDenseArray(p.world, Number.isFinite, 3) || !isDenseArray(p.screen, Number.isFinite, 2)) {
       throw new Error(`camera.points[${i}] 需要有限数 world[3] 与 screen[2]`);
     }
   }
-  if (!Array.isArray(size) || size.length !== 2 || !size.every((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) {
+  if (!isDenseArray(size, (v) => typeof v === 'number' && Number.isFinite(v) && v > 0, 2)) {
     throw new Error('camera.size 必须是正数 [width, height]');
   }
   if (!isPlain(initial)) throw new Error('camera.initial 必须是对象');
@@ -725,7 +736,7 @@ function alignCamera(spec) {
   // 绝对坐标上的差分步长 1e-5*半径 会被双精度尾数吞掉，位置导数列变成全 0 而误判退化；最后再把质心加回 pos
   const local = points.map((p) => ({ world: sub3(p.world, centroid), screen: p.screen }));
   const origin = [0, 0, 0];
-  const vec3 = (v) => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
+  const vec3 = (v) => isDenseArray(v, Number.isFinite, 3);
 
   let radius = 0;
   for (const p of local) {

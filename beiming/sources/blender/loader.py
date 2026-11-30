@@ -119,18 +119,45 @@ def merge_entities(prefix, entities):
 
 
 def merge_meta(prefix, extra):
-    """Handle.meta(f) 的返回值并进镜头：读数的名字前面加 <as>.。Blender 宿主不交文字框（能力声明 metaNull 列了 texts），也还没接锚点"""
+    """Handle.meta(f) 的返回值并进镜头（CR 契约 5.4）：文字框的 id、读数的名字前面加 <as>.；没写 id 的文字框原样。锚点在 cards-data 固定装载里尚未接入"""
     stray = [k for k in extra if k not in META_KEYS]
     if stray:
         raise ValueError('卡实例 %s 的 meta(f) 交了不许交的键：%s' % (prefix, '、'.join(stray)))
-    if extra.get('texts') or extra.get('anchors'):
-        raise ValueError('卡实例 %s 的 meta(f) 交了文字框或锚点，Blender 宿主还没接' % prefix)
+    if extra.get('anchors'):
+        raise ValueError('卡实例 %s 的 meta(f) 交了锚点，cards-data 固定装载尚未接入' % prefix)
+    raw_texts = extra.get('texts') or []
+    if not isinstance(raw_texts, (list, tuple)):
+        raise ValueError('卡实例 %s 的 texts 必须是数组' % prefix)
+    texts, text_ids = [], []
+    for t in raw_texts:
+        if not isinstance(t, dict) or set(t) - {'id', 'text', 'bbox2d'}:
+            raise ValueError('卡实例 %s 的文字框包含不允许的字段' % prefix)
+        if not isinstance(t.get('text'), str) or not t['text']:
+            raise ValueError('卡实例 %s 的文字框缺少非空 text' % prefix)
+        box = t.get('bbox2d')
+        if (not isinstance(box, (list, tuple)) or len(box) != 4 or
+                any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in box) or
+                box[0] > box[2] or box[1] > box[3]):
+            raise ValueError('卡实例 %s 的文字框 bbox2d 不合法' % prefix)
+        item = {**t, 'bbox2d': [float(v) for v in box]}
+        if 'id' in t:
+            if not isinstance(t['id'], str) or not t['id']:
+                raise ValueError('卡实例 %s 的文字框 id 必须是非空字符串' % prefix)
+            text_ids.append(t['id'])
+            item['id'] = '%s.%s' % (prefix, t['id'])
+        texts.append(item)
     readings = extra.get('readings') or {}
     for k, v in readings.items():
         if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v in (float('inf'), float('-inf')):
             raise ValueError('卡实例 %s 的读数 %s 不是有限的数' % (prefix, k))
-    ids = list(readings)
-    return {'readings': {'%s.%s' % (prefix, k): float(readings[k]) for k in ids}, 'ids': ids, 'merged': ['%s.%s' % (prefix, k) for k in ids]}
+    reading_ids = list(readings)
+    ids = text_ids + reading_ids
+    return {
+        'texts': texts,
+        'readings': {'%s.%s' % (prefix, k): float(readings[k]) for k in reading_ids},
+        'ids': ids,
+        'merged': ['%s.%s' % (prefix, k) for k in ids],
+    }
 
 
 # ---------- 数据轨道 ----------
@@ -351,14 +378,19 @@ class Loaded:
         for i in self.appliers:
             i['handle']['apply'](f, sub)
 
-    def meta(self, f):
-        """第 6 步：宿主量完之后按 create 的次序并进各张卡的 meta(f)。交回 { readings }"""
-        readings = {}
+    def meta(self, f, size=None):
+        """第 6 步：宿主量完之后按 create 的次序并进各张卡的 meta(f)。交回 { texts, readings }"""
+        texts, readings = [], {}
+        base = self.job['size']
+        sx, sy = (size[0] / base[0], size[1] / base[1]) if size else (1.0, 1.0)
         for i in self.reporters:
             m = merge_meta(i['as'], i['handle']['meta'](f) or {})
+            for t in m['texts']:
+                box = t['bbox2d']
+                texts.append({**t, 'bbox2d': [box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy]})
             readings.update(m['readings'])
             i['row'].update(metaIds=m['ids'], mergedMetaIds=m['merged'])
-        return readings
+        return {'texts': texts, 'readings': readings}
 
     def dispose(self):
         for i in self.made:

@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-import { chromeArgs, chromeExecutable } from './gpu.mjs';
+import { chromeArgs, chromeExecutable, resolveAngle } from './gpu.mjs';
 import { hashCardContents, validateCard } from '../../cards/index.mjs';
 import { caps } from '../../sources/three/caps.mjs';
 import { planFrame, planOpen, planQuery, planRender, SourceError } from '../../sources/three/plan.mjs';
@@ -110,11 +110,12 @@ export async function loadCards(dirs) {
  * 浏览器起不来就抛错。open 得到的会话有 manifest、render、query、close；每个会话一个新页面，互不共用任何页面里的状态。
  */
 export async function startSource({ cards = [] } = {}) {
+  const { angle } = resolveAngle();
   const library = await loadCards(cards);
   const CAPS = caps(library);
   const server = await startServer();
   // 浏览器起不来时要把刚起的本地服务关掉，不然进程退不出去
-  const browser = await chromium.launch({ headless: true, executablePath: chromeExecutable(), args: [...chromeArgs(), '--mute-audio'] })
+  const browser = await chromium.launch({ headless: true, executablePath: chromeExecutable(), args: [...chromeArgs(angle), '--mute-audio'] })
     .catch(async (e) => { await server.close(); throw e; });
 
   async function open(liveInput, liveEnv) {
@@ -210,5 +211,23 @@ export async function startSource({ cards = [] } = {}) {
     };
   }
 
-  return { caps: () => withProbeCaps(caps(library)), open, stop: async () => { await browser.close(); await server.close(); } };
+  return {
+    caps: () => withProbeCaps(caps(library)),
+    open,
+    stop: async () => {
+      let firstErr;
+      try {
+        await browser.close();
+      } catch (e) {
+        firstErr = e;
+      } finally {
+        try {
+          await server.close();
+        } catch (e) {
+          firstErr ??= e;
+        }
+      }
+      if (firstErr !== undefined) throw firstErr;
+    },
+  };
 }
