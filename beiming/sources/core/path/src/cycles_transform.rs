@@ -101,6 +101,8 @@ fn transform_decompose(tfm: &Transform) -> Decomposed {
     set_column(&mut m, 1, coly);
     set_column(&mut m, 2, colz);
     // transform_negative_scale（util/transform.h:438）；M * transform_scale(-1, -1, -1) 就是三列都取反
+    // 原文这里只把旋转基与缩放取反、切变不跟着取反，所以行列式为负又带切变的矩阵拆了再合回不到原样（第二列 (1, 1, 0)
+    // 合回来是 (-1, 1, 0)）。照原文不改，调用方先用 `recomposes` 把这类矩阵拦下来报不支持。
     if column(&m, 0).cross(column(&m, 1)).dot(column(&m, 2)) < 0.0 {
         scale *= -1.0;
         for c in 0..3 {
@@ -180,10 +182,22 @@ fn transform_compose(decomp: &Decomposed) -> Transform {
     ]
 }
 
+fn rows(m: Mat4) -> Transform {
+    std::array::from_fn(|r| std::array::from_fn(|c| m.col(c)[r]))
+}
+
+/// `m` 拆了不插值直接合回来，左上 3×3 与原矩阵逐项相差不超过其中最大绝对值的 1e-4（平移原样拷贝，不用比）。
+/// Cycles 自己对行列式为负又带切变的矩阵、某一轴缩放为 0 的矩阵合不回原样，它的运动模糊在这些实例上本来就是错的；
+/// 这里不比 Cycles 修得更对，而是在插值前拦下来报不支持，不悄悄渲错。
+pub fn recomposes(m: Mat4) -> bool {
+    let (a, b) = (rows(m), transform_compose(&transform_decompose(&rows(m))));
+    let big = (0..3).flat_map(|r| (0..3).map(move |c| (r, c))).map(|(r, c)| a[r][c].abs()).fold(0.0f32, f32::max);
+    (0..3).all(|r| (0..3).all(|c| (a[r][c] - b[r][c]).abs() <= 1e-4 * big))
+}
+
 /// 两个关键帧 `a`、`b`（物体或相机到世界的仿射矩阵）之间 `t`（[0, 1]）处的变换：util/transform.h:638
-/// `transform_motion_array_interpolate` 在两个关键帧时的情形（step 恒为 0，t 就是 time）。
+/// `transform_motion_array_interpolate` 在两个关键帧时的情形（step 恒为 0，t 就是 time）。两端先过 `recomposes`。
 pub fn interpolate(a: Mat4, b: Mat4, t: f32) -> Mat4 {
-    let rows = |m: Mat4| -> Transform { std::array::from_fn(|r| std::array::from_fn(|c| m.col(c)[r])) };
     let [a, b] = transform_motion_decompose(&[rows(a), rows(b)]);
     // Interpolate rotation, translation and scale.
     let decomp = Decomposed { x: quat_interpolate(a.x, b.x, t), y: (1.0 - t) * a.y + t * b.y, z: (1.0 - t) * a.z + t * b.z, w: (1.0 - t) * a.w + t * b.w };
@@ -233,5 +247,55 @@ mod tests {
         let deg = |d: f32| Mat4::from_rotation_z(d.to_radians());
         let p = interpolate(deg(350.0), deg(10.0), 0.5).transform_point3(Vec3::X);
         assert!((p - Vec3::X).length() < 1e-5, "{p:?}");
+    }
+
+    /// 第二列是 (1, 1, 0) 的镜像切变矩阵（x 轴取反、y 列带 x 方向的切变）。
+    fn mirror_shear() -> Mat4 {
+        Mat4::from_cols(Vec4::new(-1.0, 0.0, 0.0, 0.0), Vec4::new(1.0, 1.0, 0.0, 0.0), Vec4::new(0.0, 0.0, 1.0, 0.0), Vec4::new(2.0, 3.0, 4.0, 1.0))
+    }
+
+    /// 拆了不插值直接合回来：纯镜像、镜像加不等比缩放、切变、接近 180 度的转动都回到原样；镜像加切变照 Cycles 原文合不回来，
+    /// `recomposes` 把它报出来（第二列合成 (-1, 1, 0)）。
+    #[test]
+    fn decompose_then_compose_returns_the_matrix() {
+        let back = |m: Mat4| {
+            let r = transform_compose(&transform_decompose(&rows(m)));
+            Mat4::from_cols(Vec4::new(r[0][0], r[1][0], r[2][0], 0.0), Vec4::new(r[0][1], r[1][1], r[2][1], 0.0), Vec4::new(r[0][2], r[1][2], r[2][2], 0.0), Vec4::new(r[0][3], r[1][3], r[2][3], 1.0))
+        };
+        let shear = Mat4::from_cols(Vec4::X, Vec4::new(0.5, 1.0, 0.0, 0.0), Vec4::new(0.2, -0.3, 1.0, 0.0), Vec4::new(1.0, 0.0, 0.0, 1.0));
+        let ok = [
+            ("纯镜像", Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0))),
+            ("镜像加不等比缩放", Mat4::from_scale_rotation_translation(Vec3::new(2.0, -0.5, 3.0), Quat::from_rotation_x(0.4), Vec3::new(1.0, 2.0, 3.0))),
+            ("切变", Mat4::from_rotation_y(0.7) * shear),
+            ("接近 180 度的转动", Mat4::from_rotation_translation(Quat::from_axis_angle(Vec3::new(1.0, 2.0, -1.0).normalize(), std::f32::consts::PI - 1e-3), Vec3::Y)),
+            ("正好 180 度", Mat4::from_rotation_z(std::f32::consts::PI)),
+        ];
+        for (name, m) in ok {
+            assert!(close(back(m), m, 1e-5), "{name}: {:?}", back(m));
+            assert!(recomposes(m), "{name}");
+        }
+        let m = mirror_shear();
+        assert!((back(m).y_axis.truncate() - Vec3::new(-1.0, 1.0, 0.0)).length() < 1e-6, "{:?}", back(m));
+        assert!(!recomposes(m));
+        assert!(!recomposes(Mat4::from_rotation_y(0.3) * Mat4::from_scale(Vec3::new(1.0, 1.0, -2.0)) * shear));
+    }
+
+    /// 快门内只平移：合得回来的镜像矩阵在快门两端与中间合出的线性部分都和原矩阵相同。镜像加切变的那个两端合出的线性部分
+    /// 彼此相同、但都不是原矩阵的（Cycles 原文如此），所以由 `recomposes` 拦在前面，渲染时报不支持。
+    #[test]
+    fn translation_only_keeps_the_linear_part() {
+        let l = |x: Mat4| Mat4::from_cols(x.x_axis, x.y_axis, x.z_axis, Vec4::W);
+        let lin = Mat4::from_scale_rotation_translation(Vec3::new(-1.0, 2.0, 0.5), Quat::from_rotation_z(0.9), Vec3::ZERO);
+        let (a, b) = (Mat4::from_translation(Vec3::new(1.0, 0.0, 0.0)) * lin, Mat4::from_translation(Vec3::new(5.0, -2.0, 1.0)) * lin);
+        for t in [0.0f32, 0.5, 1.0] {
+            let m = interpolate(a, b, t);
+            assert!(close(l(m), lin, 1e-5), "t = {t}: {m:?}");
+        }
+        let ms = mirror_shear();
+        let (a, b) = (ms, Mat4::from_translation(Vec3::X) * ms);
+        let (m0, m1) = (interpolate(a, b, 0.0), interpolate(a, b, 1.0));
+        assert!(close(l(m0), l(m1), 1e-6), "{m0:?} {m1:?}");
+        assert!(!close(l(m0), l(ms), 0.5));
+        assert!(!recomposes(a) && !recomposes(b));
     }
 }

@@ -1600,6 +1600,7 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
 /// - 第 k 行或第 k + 1 行被隐藏（左上 3×3 九个数全 0）的实例整个快门窗口取第 k 行的：显隐不插值。
 /// - 相机的 fovY 与景深两列、灯、材质取第 k 行的。
 /// - 最后一帧没有下一行，报 `usage.bad-argument`。
+/// - 要插值的矩阵拆了再合回不到原样（`cycles_transform::recomposes`），报 `contract.unsupported-input`。
 /// 做法是把第 k 帧那一行临时换成插值的结果、走 `build`、再换回来，包别的地方不动。
 pub fn build_at(p: &mut Pack, k: usize, t: f32, size: (u32, u32), preset: Option<&str>, presets: &Path, overrides: Option<&Value>) -> Result<Built> {
     if k + 1 >= p.count {
@@ -1607,15 +1608,27 @@ pub fn build_at(p: &mut Pack, k: usize, t: f32, size: (u32, u32), preset: Option
     }
     let (ri, rc) = (p.frames_instances.frame_range(k), p.frames_camera.frame_range(k));
     let saved = (p.frames_instances.data[ri.clone()].to_vec(), p.frames_camera.data[rc.clone()].to_vec());
-    let between = |a: Mat4, b: Mat4| if a == b { a } else { crate::cycles_transform::interpolate(a, b, t) };
+    let between = |a: Mat4, b: Mat4, at: &str| -> Result<Mat4> {
+        if a == b {
+            return Ok(a);
+        }
+        if let Some(f) = [(a, k), (b, k + 1)].into_iter().find(|(m, _)| !crate::cycles_transform::recomposes(*m)).map(|(_, f)| f) {
+            return Err(fail(UNSUPPORTED, at, format!("第 {f} 帧的矩阵拆成旋转、缩放与切变后合不回原样（行列式为负又带切变，或某一轴缩放为 0），Cycles 的运动模糊在这里本来就渲错，不支持")).into());
+        }
+        Ok(crate::cycles_transform::interpolate(a, b, t))
+    };
     let hidden = |m: Mat4| [m.x_axis, m.y_axis, m.z_axis].iter().all(|c| c.truncate() == Vec3::ZERO);
+    let mut mats = Vec::new();
     for i in 0..p.rows.len() {
         let (a, b) = (p.instance_matrix(k, i), p.instance_matrix(k + 1, i));
         if !hidden(a) && !hidden(b) {
-            p.frames_instances.data[ri.start + i * 16..][..16].copy_from_slice(&between(a, b).to_cols_array());
+            mats.push((i, between(a, b, &format!("frames.instances[{i}]"))?));
         }
     }
-    let cam = between(p.camera_matrix(k), p.camera_matrix(k + 1));
+    let cam = between(p.camera_matrix(k), p.camera_matrix(k + 1), "frames.camera")?;
+    for (i, m) in mats {
+        p.frames_instances.data[ri.start + i * 16..][..16].copy_from_slice(&m.to_cols_array());
+    }
     let at: usize = p.frames_camera.fields.iter().take_while(|f| *f != "mat16").filter_map(|f| field_width(f)).sum();
     p.frames_camera.data[rc.start + at..][..16].copy_from_slice(&cam.to_cols_array());
     let built = build(p, k, size, preset, presets, overrides);
@@ -2106,6 +2119,14 @@ mod tests {
         assert_eq!(world(&build_at(&mut p, 0, 0.9, (64, 32), None, &presets(), None).unwrap(), 1), Mat4::IDENTITY);
         let e = build_at(&mut p, 1, 0.5, (64, 32), None, &presets(), None).map(|_| ()).unwrap_err();
         assert_eq!(e.downcast_ref::<PackError>().map(|e| (e.code, e.at.as_str())), Some((BAD_ARGUMENT, "frame")));
+        // 镜像又带切变的实例在快门内平移：Cycles 的分解合不回原样，报不支持，状态表不动
+        let ms = |x: f32| Mat4::from_cols(glam::Vec4::new(-1.0, 0.0, 0.0, 0.0), glam::Vec4::new(1.0, 1.0, 0.0, 0.0), glam::Vec4::Z, glam::Vec4::new(x, 0.0, 0.0, 1.0));
+        p.frames_instances.data[16..32].copy_from_slice(&ms(0.0).to_cols_array());
+        p.frames_instances.data[48..64].copy_from_slice(&ms(1.0).to_cols_array());
+        let before = p.frames_instances.data.clone();
+        let e = build_at(&mut p, 0, 0.5, (64, 32), None, &presets(), None).map(|_| ()).unwrap_err();
+        assert_eq!(e.downcast_ref::<PackError>().map(|e| (e.code, e.at.as_str())), Some((UNSUPPORTED, "frames.instances[1]")));
+        assert_eq!(p.frames_instances.data, before);
     }
 
     /// 查「只列叶子实体」（SP14）的耗时与名字总长度成正比：二十万个实例的清单也在几秒内校验完。
