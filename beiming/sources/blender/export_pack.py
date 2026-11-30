@@ -488,8 +488,10 @@ def collect(scene, entities, job, pose):
             for i, obj in enumerate(lights):
                 evaluated = obj.evaluated_get(dg)
                 matrix = AXIS @ np.array(evaluated.matrix_world)
-                if not np.allclose(matrix[:3, :3].T @ matrix[:3, :3], np.eye(3), atol=1e-5) or np.linalg.det(matrix[:3, :3]) < 0:
-                    raise ValueError(f'灯 {obj.name} 带缩放或镜像')
+                if not np.allclose(matrix[:3, :3].T @ matrix[:3, :3], np.eye(3), atol=1e-5):
+                    raise ValueError(f'灯 {obj.name} 带缩放')
+                if evaluated.data.type == 'AREA' and np.linalg.det(matrix[:3, :3]) < 0:
+                    raise ValueError(f'面灯 {obj.name} 带镜像')
                 if k and light_entry(obj, evaluated, owners) != {**light_defs[i], 'watts': evaluated.data.energy}:
                     raise ValueError(f'灯 {obj.name} 第 {frame} 帧改变了不可逐帧表示的属性')
                 if not math.isfinite(evaluated.data.energy) or evaluated.data.energy < 0:

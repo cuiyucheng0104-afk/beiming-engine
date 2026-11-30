@@ -1,7 +1,9 @@
 // 场景包导出、场景探针与零件清单审计的回归测试。
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -286,7 +288,25 @@ print('INVALID:' + json.dumps(results, ensure_ascii=False))
   assert.deepEqual(accepted, [], `以下非法参数应当被拒绝，但静默通过了：${accepted.join(', ')}`);
 });
 
-test('场景包导出：合法场景两遍导出逐字节一致并通过读回核对', { skip: SKIP_BLENDER, timeout: 60000 }, async (t) => {
+const VALID_PACK_FILES = ['frames/camera.f32', 'frames/instances.f32', 'frames/lights.f32', 'geometry.glb', 'instances.u32', 'pack.json'];
+// 以下两个摘要均来自旧版导出器对 VALID_SCENE_ENTRY 的基准输出（完整 5.2.3 摘要与归一化 Blender 版本号后的六文件摘要）。
+const BASELINE_DIGEST_523 = 'sha256:b01495eac44ed66d531e54ea6caa956dc6ce524998c3451f70f94c29ce456a88';
+const BASELINE_DIGEST_NORMALIZED = 'sha256:52924b81342a6b4df8fa4eb938b455ad664022f183b2fe4cc95335cc73cc0633';
+
+async function normalizedPackDigest(dir) {
+  const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  const lines = [];
+  for (const name of VALID_PACK_FILES) {
+    let bytes = await readFile(join(dir, name));
+    if (name === 'pack.json') {
+      bytes = Buffer.from(bytes.toString('utf8').replace(/"blender": "[^"]+"/, '"blender": "0.0.0"'), 'utf8');
+    }
+    lines.push(`${sha(bytes)}  ${name}\n`);
+  }
+  return `sha256:${sha(lines.join(''))}`;
+}
+
+test('场景包导出：合法场景两遍导出逐字节一致，且与旧版基线摘要完全相同', { skip: SKIP_BLENDER, timeout: 60000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'beiming-pack-valid-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   await writeFile(join(root, 'valid.py'), VALID_SCENE_ENTRY);
@@ -300,7 +320,51 @@ test('场景包导出：合法场景两遍导出逐字节一致并通过读回�
     assert.equal(a.digest, b.digest);
     const verified = await verifyScenePackDir(a.outDir, { blenderStats: a.stats, secondPassDir: b.outDir });
     assert.equal(verified.digest, a.digest);
+    assert.equal(await normalizedPackDigest(a.outDir), BASELINE_DIGEST_NORMALIZED);
+    if (verified.pack.source.blender === '5.2.3') {
+      assert.equal(a.digest, BASELINE_DIGEST_523);
+    }
     t.diagnostic(`valid scene digest: ${a.digest}`);
+    await session.close();
+  } finally {
+    await src.stop();
+  }
+});
+
+const MIRRORED_POINT_SCENE_ENTRY = `
+import bpy
+
+
+def build(ctx):
+    scene = bpy.context.scene
+    bpy.ops.object.camera_add(location=(0, -6, 2))
+    scene.camera = bpy.context.object
+    bpy.ops.mesh.primitive_cube_add(location=(0, 0, 1))
+    cube = bpy.context.object
+    rig = bpy.data.objects.new('mirrored_rig', None)
+    scene.collection.objects.link(rig)
+    rig.location = (1.0, -2.0, 3.0)
+    rig.scale = (1.0, 1.0, -1.0)
+    bpy.ops.object.light_add(type='POINT', location=(0.5, 0.0, 1.0))
+    point = bpy.context.object
+    point.name = 'point_under_mirror'
+    point.parent = rig
+    point.data.energy = 15.0
+    return {'entities': [{'name': 'cube', 'class': 'part', 'objects': [cube]}]}
+`;
+
+test('场景包导出：点光挂在单轴镜像父对象下应正常导出并通过读回核对', { skip: SKIP_BLENDER, timeout: 60000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'beiming-pack-mirror-point-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, 'mirrored-point.py'), MIRRORED_POINT_SCENE_ENTRY);
+  const src = await startSource({ blenderBin: BLENDER, device: 'cpu', limitMs: 60000 });
+  try {
+    const shot = { id: 'mirrored-point', in: 0, out: 1, source: 'blender', host: 'cycles', mode: 'build-script', entry: 'mirrored-point.py', colorRef: 'scene', seed: 1 };
+    const session = await src.open({ film: 'mirrored-point', output: { size: [160, 90], fps: '24/1' }, shot }, { lock: null, tier: 'final', filmDir: root, workspace: root });
+    const res = await session.exportScenePack({ frames: [0], packId: 'pack:mirrored-point@1', label: 'mirrored-point', outDir: join(root, 'pack') });
+    const verified = await verifyScenePackDir(res.outDir, { blenderStats: res.stats });
+    assert.equal(verified.digest, res.digest);
+    assert.deepEqual(verified.pack.lights.map((l) => [l.name, l.type]), [['point_under_mirror', 'point']]);
     await session.close();
   } finally {
     await src.stop();
