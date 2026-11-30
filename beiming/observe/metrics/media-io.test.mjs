@@ -56,7 +56,9 @@ async function withEnv(overrides, fn) {
 }
 
 function buildBaselineClips(dir) {
-  const baselineFile = join(dir, 'baseline.mp4');
+  // 主片用 Matroska + FFV1（yuv444p，与 lavfi 原生格式一致，避免色度下采样差异）+ 无损 PCM，
+  // 同时保留 deliverSpec 所需的 bt709 / tv 色彩标签与 30/1 帧率，并开启 bitexact。
+  const baselineFile = join(dir, 'baseline.mkv');
   const buildMain = spawnSync(REAL_FFMPEG, [
     '-nostdin', '-hide_banner', '-v', 'error', '-y',
     '-f', 'lavfi', '-i',
@@ -69,18 +71,21 @@ function buildBaselineClips(dir) {
     "drawbox=x=4:y=4:w=20:h=20:color=0xf09800:t=fill:enable='between(n,5,11)'," +
     'setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709',
     '-f', 'lavfi', '-i', 'sine=frequency=1000:sample_rate=48000:duration=1',
-    '-c:v', 'libx264', '-qp', '0', '-threads', '1', '-pix_fmt', 'yuv420p',
+    '-bitexact', '-flags', '+bitexact', '-fflags', '+bitexact', '-sws_flags', '+bitexact',
+    '-c:v', 'ffv1', '-level', '3', '-threads', '1', '-pix_fmt', 'yuv444p',
     '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
-    '-c:a', 'alac', baselineFile,
+    '-c:a', 'pcm_s16le', baselineFile,
   ]);
   assert.equal(buildMain.status, 0, buildMain.stderr?.toString());
 
-  const noiseFile = join(dir, 'noise.mp4');
+  // 噪声片直接生成 8 位灰度 FFV1（Matroska），编解码全程不触发 swscale 像素格式/色域转换。
+  const noiseFile = join(dir, 'noise.mkv');
   const buildNoise = spawnSync(REAL_FFMPEG, [
     '-nostdin', '-hide_banner', '-v', 'error', '-y',
     '-f', 'lavfi', '-i',
-    "nullsrc=s=64x48:r=24:d=0.5,format=yuv444p,geq=lum='128+mod(X*X*7+Y*Y*13+N*N*19+X*Y*3+N*31,15)-7':cb='128':cr='128'",
-    '-c:v', 'libx264', '-qp', '0', '-threads', '1', '-pix_fmt', 'yuv420p', noiseFile,
+    "nullsrc=s=64x48:r=24:d=0.5,format=gray,geq=lum='128+mod(X*X*7+Y*Y*13+N*N*19+X*Y*3+N*31,15)-7'",
+    '-bitexact', '-flags', '+bitexact', '-fflags', '+bitexact', '-sws_flags', '+bitexact',
+    '-c:v', 'ffv1', '-level', '3', '-threads', '1', '-pix_fmt', 'gray', noiseFile,
   ]);
   assert.equal(buildNoise.status, 0, buildNoise.stderr?.toString());
 
@@ -155,7 +160,7 @@ const EXPECTED_BASELINE = {
   videoNoiseResidual: {
     metric: 'metric:noise.residual',
     unit: 'code8',
-    value: 4.769346476893013,
+    value: 4.136712851634893,
     details: {
       status: 'ok',
       staticRatio: 1,
@@ -169,13 +174,13 @@ const EXPECTED_BASELINE = {
       totalFrames: 12,
       width: 64,
       height: 48,
-      segments: [{ start: 0, end: 12, value: 4.769346476893013, status: 'ok', staticRatio: 1 }],
+      segments: [{ start: 0, end: 12, value: 4.136712851634893, status: 'ok', staticRatio: 1 }],
     },
   },
   videoNoiseResidualSegmented: {
     metric: 'metric:noise.residual',
     unit: 'code8',
-    value: 4.664411229492106,
+    value: 4.030734722768244,
     details: {
       status: 'ok',
       staticRatio: 1,
@@ -190,9 +195,9 @@ const EXPECTED_BASELINE = {
       width: 64,
       height: 48,
       segments: [
-        { start: 0, end: 3, value: 4.543283731919426, status: 'ok', staticRatio: 1 },
-        { start: 4, end: 7, value: 4.664411229492106, status: 'ok', staticRatio: 1 },
-        { start: 9, end: 12, value: 4.543283731919426, status: 'ok', staticRatio: 1 },
+        { start: 0, end: 3, value: 3.9962124862955077, status: 'ok', staticRatio: 1 },
+        { start: 4, end: 7, value: 4.030734722768244, status: 'ok', staticRatio: 1 },
+        { start: 9, end: 12, value: 3.9962124862955077, status: 'ok', staticRatio: 1 },
       ],
     },
   },
@@ -218,30 +223,30 @@ const EXPECTED_BASELINE = {
   },
   lumaPercentileSummary: {
     metric: 'metric:luma.percentile',
-    value: 0.9686274509803922,
+    value: 0.9764705882352941,
     unit: 'normalized',
     status: 'ok',
-    summary: { p01: 0, p50: 0.5411764705882353, p99: 0.9686274509803922, code8: { p01: 0, p50: 138, p99: 247 } },
+    summary: { p01: 0, p50: 0.5490196078431373, p99: 0.9764705882352941, code8: { p01: 0, p50: 140, p99: 249 } },
     crossCutExposureDelta: [
-      { cutFrame: 5, beforeP50: 0, afterP50: 0.8313725490196079, deltaP50: 0.8313725490196079, deltaP99: 0.8313725490196079 },
-      { cutFrame: 15, beforeP50: 0.8313725490196079, afterP50: 0.5137254901960784, deltaP50: -0.3176470588235295, deltaP99: -0.3176470588235295 },
+      { cutFrame: 5, beforeP50: 0, afterP50: 0.8392156862745098, deltaP50: 0.8392156862745098, deltaP99: 0.8392156862745098 },
+      { cutFrame: 15, beforeP50: 0.8392156862745098, afterP50: 0.5215686274509804, deltaP50: -0.3176470588235294, deltaP99: -0.3176470588235294 },
     ],
-    maxCrossCutDeltaP50: 0.8313725490196079,
-    maxCrossCutDeltaP99: 0.8313725490196079,
+    maxCrossCutDeltaP50: 0.8392156862745098,
+    maxCrossCutDeltaP99: 0.8392156862745098,
     missingCutFrames: [],
     perFrameLen: 30,
     perFrameSample: [
       { frame: 0, p01: 0, p50: 0, p99: 0, code8: { p01: 0, p50: 0, p99: 0 } },
-      { frame: 5, p01: 0.12156862745098039, p50: 0.8313725490196079, p99: 0.8313725490196079, code8: { p01: 31, p50: 212, p99: 212 } },
-      { frame: 10, p01: 0.12156862745098039, p50: 0.8313725490196079, p99: 0.9686274509803922, code8: { p01: 31, p50: 212, p99: 247 } },
-      { frame: 15, p01: 0.37254901960784315, p50: 0.5137254901960784, p99: 0.5137254901960784, code8: { p01: 95, p50: 131, p99: 131 } },
-      { frame: 29, p01: 0.7137254901960784, p50: 0.7137254901960784, p99: 0.7137254901960784, code8: { p01: 182, p50: 182, p99: 182 } },
+      { frame: 5, p01: 0.12941176470588237, p50: 0.8392156862745098, p99: 0.8392156862745098, code8: { p01: 33, p50: 214, p99: 214 } },
+      { frame: 10, p01: 0.12941176470588237, p50: 0.8392156862745098, p99: 0.9764705882352941, code8: { p01: 33, p50: 214, p99: 249 } },
+      { frame: 15, p01: 0.3803921568627451, p50: 0.5215686274509804, p99: 0.5215686274509804, code8: { p01: 97, p50: 133, p99: 133 } },
+      { frame: 29, p01: 0.7215686274509804, p50: 0.7215686274509804, p99: 0.7215686274509804, code8: { p01: 184, p50: 184, p99: 184 } },
     ],
   },
   cutGhost: {
     metric: 'metric:cut.ghost',
     unit: 'ratio',
-    value: 0.20426490268360073,
+    value: 0.20423159743326175,
     status: 'ok',
     threshold: 0.15,
     minCutDiff: 0.05,
@@ -249,9 +254,9 @@ const EXPECTED_BASELINE = {
       {
         cutFrame: 5,
         status: 'ok',
-        meanAbsDiff: 0.5731375102124183,
-        alpha: 0.00003059877940362979,
-        explained: 0.00001550073588552081,
+        meanAbsDiff: 0.580581724877451,
+        alpha: 0.000030235862490460495,
+        explained: 0.00001543952798643833,
         penetration: 0,
         ghostEnergy: 0,
         hasGhost: false,
@@ -259,11 +264,11 @@ const EXPECTED_BASELINE = {
       {
         cutFrame: 15,
         status: 'ok',
-        meanAbsDiff: 0.35531556372549017,
-        alpha: 0.20433130181719147,
-        explained: 0.9996750417924213,
+        meanAbsDiff: 0.35538832720588237,
+        alpha: 0.20429806147786744,
+        explained: 0.9996746711930358,
         penetration: 1,
-        ghostEnergy: 0.20426490268360073,
+        ghostEnergy: 0.20423159743326175,
         hasGhost: true,
       },
     ],
@@ -300,21 +305,98 @@ const EXPECTED_BASELINE = {
   },
 };
 
+const FLOAT_REL_TOL = 1e-6;
+
+// 以下浮点路径在输入片已无损且逐位确定后，仍经过 FFmpeg 滤镜内部的浮点运算或跨平台 libm / swscale 转换，
+// 因此按相对容差 1e-6 校验；其余所有整数与离散字段（帧号、段起止、计数、像素数、code8、字符串、布尔、配置回显）
+// 以及零 swscale 的灰度噪声残差（videoNoiseResidual / videoNoiseResidualSegmented）、lumaPercentile 均保持逐位严格相等：
+// - audioLoudness: sine 经 libm 浮点三角函数生成，ebur128 滤镜内部采用浮点 K 计权 IIR 与 4 倍真峰值 FIR 滤波；
+// - onTwosCadence: crop + scale + signalstats 滤镜链输出的 YDIF 为浮点均值；
+// - videoAliasEdge: streamY4mGray 解码 bt709/tv 经 swscale 转灰度，锯齿度/闪烁度由 Math.hypot 与浮点均化求得；
+// - cutGhost: 第 15 帧混合经 geq 浮点表达式生成并经 swscale 转灰度，随后做浮点最小二乘投影求比值。
+const BASELINE_FLOAT_PATHS = {
+  audioLoudness: new Set(['value', 'details.truePeakDbtp']),
+  onTwosCadence: new Set([
+    'value[].oddToEven',
+    'value[].evenToOdd',
+    'value[].ratio',
+    'details.phaseMedians[]',
+  ]),
+  videoAliasEdge: new Set([
+    'value',
+    'details.jaggedness',
+    'details.edgeRatio',
+    'details.flicker',
+    'details.segments[].value',
+    'details.segments[].flicker',
+  ]),
+  cutGhost: new Set([
+    'value',
+    'perCut[].meanAbsDiff',
+    'perCut[].alpha',
+    'perCut[].explained',
+    'perCut[].ghostEnergy',
+  ]),
+};
+
+function assertBaselineMetric(metricName, actual, expected) {
+  const floatPaths = BASELINE_FLOAT_PATHS[metricName];
+  if (!floatPaths) {
+    assert.deepStrictEqual(actual, expected, `${metricName} baseline mismatch`);
+    return;
+  }
+  const matchedFloatPaths = new Set();
+  const compare = (act, exp, path, pattern) => {
+    if (exp === null || typeof exp !== 'object') {
+      if (floatPaths.has(pattern)) {
+        matchedFloatPaths.add(pattern);
+        assert.strictEqual(typeof act, 'number', `${path}: expected number, got ${typeof act}`);
+        assert.ok(Number.isFinite(act), `${path}: expected finite number, got ${act}`);
+        if (exp === 0) {
+          assert.strictEqual(act, 0, `${path}: expected exact 0, got ${act}`);
+        } else {
+          const relErr = Math.abs(act - exp) / Math.abs(exp);
+          assert.ok(
+            relErr <= FLOAT_REL_TOL,
+            `${path}: actual=${act}, expected=${exp}, relErr=${relErr} > ${FLOAT_REL_TOL}`,
+          );
+        }
+      } else {
+        assert.strictEqual(act, exp, `${path} baseline mismatch`);
+      }
+      return;
+    }
+    if (Array.isArray(exp)) {
+      assert.ok(Array.isArray(act), `${path}: expected array`);
+      assert.strictEqual(act.length, exp.length, `${path}: array length mismatch`);
+      for (let i = 0; i < exp.length; i++) {
+        compare(act[i], exp[i], `${path}[${i}]`, `${pattern}[]`);
+      }
+      return;
+    }
+    assert.ok(act !== null && typeof act === 'object' && !Array.isArray(act), `${path}: expected object`);
+    assert.deepStrictEqual(Object.keys(act).sort(), Object.keys(exp).sort(), `${path}: object keys mismatch`);
+    for (const key of Object.keys(exp)) {
+      compare(act[key], exp[key], `${path}.${key}`, pattern ? `${pattern}.${key}` : key);
+    }
+  };
+  compare(actual, expected, metricName, '');
+  assert.deepStrictEqual([...matchedFloatPaths].sort(), [...floatPaths].sort(), `${metricName}: unused float paths`);
+}
+
+// 仅在 POSIX 上使用：Node 禁止不经 shell 直接 spawn Windows .cmd/.bat，而真实 ffmpeg/ffprobe 为 .exe。
+const WIN_MOCK_BIN_SKIP = IS_WIN && 'Windows 下 Node 禁止不经 shell 直接 spawn 批处理脚本，真实媒体工具为 .exe，本假工具用例仅在 POSIX 上运行';
+
 function writeMockBin(dir, name, jsSource) {
   const scriptPath = join(dir, `${name}.mock.mjs`);
   writeFileSync(scriptPath, jsSource, 'utf8');
-  if (IS_WIN) {
-    const cmdPath = join(dir, `${name}.cmd`);
-    writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`, 'utf8');
-    return cmdPath;
-  }
   const shPath = join(dir, name);
   writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, 'utf8');
   chmodSync(shPath, 0o755);
   return shPath;
 }
 
-test('lavfi 合成片基线回归：全部音视频观察指标读数逐位一致', { skip: !HAS_MEDIA_TOOLS && '环境缺少音视频工具' }, async () => {
+test('lavfi 无损合成片基线回归：离散与整数读数逐位相等，滤镜浮点读数在 1e-6 相对容差内一致', { skip: !HAS_MEDIA_TOOLS && '环境缺少音视频工具' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'metrics-baseline-'));
   try {
     const { baselineFile, noiseFile } = buildBaselineClips(dir);
@@ -334,7 +416,7 @@ test('lavfi 合成片基线回归：全部音视频观察指标读数逐位一�
       'onTwosCadence',
       'colorCountEvent',
     ]) {
-      assert.deepStrictEqual(actual[key], EXPECTED_BASELINE[key], `${key} baseline mismatch`);
+      assertBaselineMetric(key, actual[key], EXPECTED_BASELINE[key]);
     }
     assert.deepStrictEqual({
       metric: actual.lumaPercentile.metric,
@@ -412,7 +494,7 @@ test('FFMPEG 与 FFPROBE 指向不存在路径时，各指标统一返回 tool-m
   }
 });
 
-test('Y4M 灰度流解析一致：video-energy 与 luma-ghost 均拒绝非 Cmono 头、畸形帧头与截断帧', async () => {
+test('Y4M 灰度流解析一致：video-energy 与 luma-ghost 均拒绝非 Cmono 头、畸形帧头与截断帧', { skip: WIN_MOCK_BIN_SKIP }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'metrics-y4m-strict-'));
   try {
     const ffprobeBin = writeMockBin(dir, 'ffprobe', `
@@ -456,7 +538,7 @@ test('Y4M 灰度流解析一致：video-energy 与 luma-ghost 均拒绝非 Cmono
   }
 });
 
-test('framecrc 显示尺寸解析一致：缺少已解码帧记录时 onTwosCadence 与 colorCountEvent 均拒绝', async () => {
+test('framecrc 显示尺寸解析一致：缺少已解码帧记录时 onTwosCadence 与 colorCountEvent 均拒绝', { skip: WIN_MOCK_BIN_SKIP }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'metrics-framecrc-'));
   try {
     const ffprobeBin = writeMockBin(dir, 'ffprobe', `
