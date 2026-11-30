@@ -74,15 +74,34 @@ function reviewShotForFullSize(shot) {
 
 const execFileAsync = promisify(execFile);
 
-/** 探测成片是否含音轨：确认为合法媒体且无音频流时返回 false，含音频流返回 true，探测失败返回 null。 */
+const isMissingAudioError = (err) => typeof err?.message === 'string'
+  && (/Stream map '[^']*' matches no streams\./i.test(err.message) || /does not contain any stream/i.test(err.message));
+
+/** 探测成片是否含音轨：确认为视频可完整解码且无音频流的合法媒体时返回 false，含音频流返回 true，探测或视频解码失败返回 null。 */
 async function probeHasAudio(filePath) {
   try {
-    const { stdout } = await execFileAsync('ffprobe', [
-      '-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'json', filePath,
+    const { stdout, stderr } = await execFileAsync('ffprobe', [
+      '-v', 'error', '-err_detect', '+explode', '-count_frames',
+      '-show_entries', 'stream=codec_type,nb_frames,nb_read_frames', '-of', 'json', filePath,
     ]);
+    if (stderr.trim()) return null;
     const streams = JSON.parse(stdout)?.streams;
     if (!Array.isArray(streams) || streams.length === 0) return null;
-    return streams.some((s) => s?.codec_type === 'audio');
+    if (streams.some((s) => s?.codec_type === 'audio')) return true;
+    const videos = streams.filter((s) => s?.codec_type === 'video');
+    if (videos.length === 0) return null;
+    for (const v of videos) {
+      const read = Number(v?.nb_read_frames);
+      if (!Number.isInteger(read) || read <= 0) return null;
+      const expected = Number(v?.nb_frames);
+      if (Number.isInteger(expected) && expected > 0 && read < expected) return null;
+    }
+    const { stderr: decodeErr } = await execFileAsync('ffmpeg', [
+      '-nostdin', '-hide_banner', '-v', 'error', '-err_detect', '+explode', '-xerror',
+      '-i', filePath, '-map', '0:v', '-f', 'null', '-',
+    ]);
+    if (decodeErr.trim()) return null;
+    return false;
   } catch {
     return null;
   }
@@ -914,8 +933,8 @@ export function createWork({ store, library, reviewer, scheduler }) {
       let m;
       try {
         m = await METRICS[name](done.master);
-      } catch {
-        if (name === 'audioLoudness' && await probeHasAudio(done.master) === false) {
+      } catch (err) {
+        if (name === 'audioLoudness' && isMissingAudioError(err) && await probeHasAudio(done.master) === false) {
           m = { unit: 'LUFS', value: null, details: { status: 'no-audio', truePeakDbtp: null } };
         } else {
           throw new ApiError('failure.ffmpeg', `成片量测 ${name} 失败`);
