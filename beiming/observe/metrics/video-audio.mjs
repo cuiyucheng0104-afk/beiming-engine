@@ -92,10 +92,28 @@ function reading(tags, key) {
   return value;
 }
 
-// 色差以 8 位 YUV 码值表示（默认 0.15 约合 -64.6 dB，区分 H.264 静止底噪与暗调慢推镜）。连续近似帧组成冻结段，起止均含端点。
+// frame.black-freeze-dup 三种现象的统一默认阈值表（单一来源，8 位 yuv444p 码值）：
+// - black:     单帧亮度 < blackLevel 的像素占比 >= blackPercent% 即记为黑帧（按帧计）
+// - freeze:    相邻帧 max(YDIF, UDIF, VDIF) <= freezeDiff（约 -64.6 dB，区分 H.264 静止底噪与暗调慢推镜）
+//              且连续帧数 >= freezeFrames（起止均含端点）即记为冻结段
+// - duplicate: 相邻帧 max(YDIF, UDIF, VDIF) <= duplicateDiff 即记为重复帧（报后一帧帧号）
+export const BLACK_FREEZE_DUP_DEFAULTS = Object.freeze({
+  blackLevel: 32,
+  blackPercent: 98,
+  freezeDiff: 0.15,
+  freezeFrames: 3,
+  duplicateDiff: 0,
+});
+
 // 指定 cutThreshold 时，复用全幅 yuv444p 的 YDIF，同时收集切点。
-export function blackFreezeDup(filePath, { blackLevel = 32, blackPercent = 98,
-  freezeDiff = 0.15, freezeFrames = 3, duplicateDiff = 0, cutThreshold } = {}) {
+export function blackFreezeDup(filePath, {
+  blackLevel = BLACK_FREEZE_DUP_DEFAULTS.blackLevel,
+  blackPercent = BLACK_FREEZE_DUP_DEFAULTS.blackPercent,
+  freezeDiff = BLACK_FREEZE_DUP_DEFAULTS.freezeDiff,
+  freezeFrames = BLACK_FREEZE_DUP_DEFAULTS.freezeFrames,
+  duplicateDiff = BLACK_FREEZE_DUP_DEFAULTS.duplicateDiff,
+  cutThreshold,
+} = {}) {
   range(blackLevel, 0, 255, 'blackLevel', true);
   range(blackPercent, 0, 100, 'blackPercent', true);
   range(freezeDiff, 0, 255, 'freezeDiff');
@@ -140,13 +158,15 @@ export function cutYdif(filePath, threshold = 24, crop) {
   });
 }
 
-// scdet 以百分数给分，接口阈值与输出的分数均用 0 至 1 的比例。
+// 采用 FFmpeg select 滤镜的 scene 分数口径（lavfi.scene_score，范围 0 至 1），与历史量测 select='gt(scene,0.30)' 一致。
+// select 将 8 位等效平均绝对帧差（MAFD）与相邻 MAFD 变化量取小值后除以 100 并截断至 [0, 1]；
+// 而 scdet 按位深满幅（8 位为 256）归一为百分数，同一硬切在 8 位视频下 select 分数约为 scdet/100 的 2.56 倍。
 export function cutScene(filePath, threshold = 0.3) {
   range(threshold, 0, 1, 'threshold');
   return measure('cutScene', 'frames', async () => {
     const value = [];
-    await frames(filePath, 'scdet', (n, tags) => {
-      if (n > 0 && reading(tags, 'lavfi.scd.score') / 100 > threshold) value.push(n);
+    await frames(filePath, "select='gte(scene,0)'", (n, tags) => {
+      if (n > 0 && reading(tags, 'lavfi.scene_score') > threshold) value.push(n);
     });
     return { value, details: { threshold } };
   });

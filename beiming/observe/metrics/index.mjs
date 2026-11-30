@@ -1,6 +1,6 @@
 export { layoutEdges, pixelBbox, colorPalette, motionZoomPan, loopClosurePsnr } from './image-layout.mjs';
 export { colorCountEvent, detectColorCountEvents } from './color-count-event.mjs';
-export { deliverSpec, audioLoudness, blackFreezeDup, cutYdif, cutScene } from './video-audio.mjs';
+export { deliverSpec, audioLoudness, BLACK_FREEZE_DUP_DEFAULTS, blackFreezeDup, cutYdif, cutScene } from './video-audio.mjs';
 export { clipHighlightRatio, noiseResidual, aliasEdge, colorPaletteDe00, shapeIou, ENERGY_METRICS, runEnergyMetric } from './energy-rulers.mjs';
 export { beatOnsetHit } from './audio-onset.mjs';
 export { pitchF0 } from './audio-pitch.mjs';

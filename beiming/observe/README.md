@@ -21,6 +21,8 @@
 
 字段口径见 [curves.mjs](curves.mjs) 与 [telemetry.mjs](telemetry.mjs) 的文件头。
 
+成片 `cutScene`（`select`）、`blackFreezeDup` 阈值表见 [DETAILS.md](DETAILS.md)。
+
 ## 画面能量尺子与小指标
 
 均从 [index.mjs](index.mjs) 导出，同步纯函数，同一输入重复读数逐位一致；8 位数组按显示码值、浮点数组按场景线性值量；参数不对抛 `code: 'usage.bad-argument'` 的 `RangeError`。按标准名调用用 `runEnergyMetric('metric:<名>', ...)` 或查 `ENERGY_METRICS`。口径与局限见 [DETAILS.md](DETAILS.md)。
