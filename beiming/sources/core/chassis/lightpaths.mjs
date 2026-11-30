@@ -75,6 +75,12 @@ export function lightPathPoints(root) {
   const dedicated = !fs.existsSync(path.join(root, 'coverage.json'));
   const { points, missing: lost } = coveragePoints(root);
   const gone = new Set();
+  const listedOf = (p) => {
+    const manifest = path.join(root, 'refs', p.ref, 'ref.json');
+    return fs.existsSync(manifest) ? lightPathsOf(JSON.parse(fs.readFileSync(manifest, 'utf8')).channels ?? []) : null;
+  };
+  // 覆盖表里一个场景包只要有一帧的参考包带光路通道，这一包的每一帧都是光路取值点：某一帧的参考包退化成只剩 color 也记漏判
+  const lightPacks = new Set(points.filter((p) => listedOf(p)?.length).map((p) => path.basename(p.scenePackDir)));
   for (const p of points) {
     const manifest = path.join(root, 'refs', p.ref, 'ref.json');
     const pack = path.basename(p.scenePackDir), key = `${pack}#${p.frame}`;
@@ -83,8 +89,8 @@ export function lightPathPoints(root) {
       gone.add(`${key}#${p.ref}`);
       continue;
     }
-    const listed = lightPathsOf(JSON.parse(fs.readFileSync(manifest, 'utf8')).channels ?? []);
-    if (!listed.length && !dedicated) continue;
+    const listed = listedOf(p);
+    if (!listed.length && !dedicated && !lightPacks.has(pack)) continue;
     const absent = LIGHT_PATHS.filter((n) => !listed.includes(n));
     if (absent.length) {
       if (!gone.has(`${key}#${p.ref}`)) lost.push({ pack, frame: p.frame, reason: `参考包 refs/${p.ref} 缺光路通道：${absent.join('、')}` });
@@ -183,7 +189,8 @@ export async function runLightPaths({ root, only, negative = true, log = () => {
   if (!root) throw missing('参考包根目录（--root 或 BEIMING_CORE_LADDER_ROOT）');
   const all = lightPathPoints(root);
   const points = all.points.filter((g) => !only || g.pack === only), lost = all.missing.filter((m) => !only || m.pack === only);
-  if (!points.length) throw new Error(only ? `没有带光路通道的场景包 ${only}` : '覆盖表里没有带光路通道的取值点');
+  if (!points.length && !lost.length) lost.push({ pack: only ?? null, frame: null, reason: only ? `没有带光路通道的场景包 ${only}` : '根目录里没有一个带光路通道的取值点' });
+  if (!points.length) return { format: 'beiming.core.lightpaths/1', k: THRESHOLDS.k, alpha: THRESHOLDS.welch.alpha, seeds: SEEDS.length, adapter: null, rows: [], negatives: [], missing: lost, ok: false };
   const { bin } = buildRenderer();
   const rows = [];
   for (const g of points) {

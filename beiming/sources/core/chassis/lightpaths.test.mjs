@@ -19,7 +19,7 @@ import { IDENTITY, translate, writePack } from './scenepack.mjs';
 const E2E = process.env.BEIMING_CHASSIS_E2E === '1';
 const tmp = (t, name) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), name)); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
 
-test('取值点：只收参考包清单带光路通道的，按（场景包, 帧）归组，八层都要验；缺层、参考包清单不在的记漏判；同一组指向不同参考包时拒收', (t) => {
+test('取值点：只收参考包清单带光路通道的，按（场景包, 帧）归组，八层都要验；缺层、参考包清单不在的记漏判；同一组指向不同参考包时拒收', async (t) => {
   const root = tmp(t, 'lightpaths-cov-');
   const ref = (address, channels) => { fs.mkdirSync(path.join(root, 'refs', address), { recursive: true }); fs.writeFileSync(path.join(root, 'refs', address, 'ref.json'), JSON.stringify({ channels })); };
   ref('a', ['color', ...LIGHT_PATHS, 'lightgroup:key']);
@@ -34,8 +34,12 @@ test('取值点：只收参考包清单带光路通道的，按（场景包, 帧
     { pack: 'q', frame: 2, reason: '参考包清单 refs/gone/ref.json 不在' },
     { pack: 'r', frame: 0, reason: '参考包 refs/part 缺光路通道：diffuseIndirect、glossyDirect、glossyIndirect、transmissionDirect、transmissionIndirect、environment' },
   ]);
+  write([pt('lp/1', 'h', 0, 'a'), pt('lp/5', 'h', 1, 'b')]);
+  assert.deepEqual(lightPathPoints(root).missing, [{ pack: 'h', frame: 1, reason: `参考包 refs/b 缺光路通道：${LIGHT_PATHS.join('、')}` }], '同一包另一帧退化成只剩 color 也记漏判');
   write([pt('l4/x', 'p', 0, 'b')]);
   assert.deepEqual(lightPathPoints(root).missing, [{ pack: null, frame: null, reason: '根目录里没有一个带光路通道的取值点' }]);
+  const empty = await runLightPaths({ root, negative: false });
+  assert.deepEqual([empty.ok, empty.rows.length, empty.missing.length], [false, 0, 1], '没有可验点时照样出报告、不算过');
   ref('c', ['color', ...LIGHT_PATHS]);
   write([pt('lp/1', 'h', 0, 'a'), pt('lp/2', 'h', 0, 'c')]);
   assert.throws(() => lightPathPoints(root), /指向不同的参考包/);
