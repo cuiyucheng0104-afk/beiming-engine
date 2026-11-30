@@ -371,7 +371,43 @@ export function normalizeJsonToolBody(path, body) {
 }
 
 /**
- * 执行一次 http_request。只放行本服务 /v1/ 开头的路径；令牌由这里挑：建片交回的工作区令牌记下来（不交给模型），
+ * 规范化并严格校验本服务 /v1/ 请求路径：
+ * 解码 pathname 后重新校验，拒绝含百分号编码、点段（. 或 ..）、重复斜杠、反斜杠或规范化后与原始写法不一致的路径，
+ * 确保范围判断、动词解析、角色校验与令牌选择共用同一规范化路径。
+ */
+export function normalizeApiPath(rawPath, baseUrl) {
+  if (typeof rawPath !== 'string' || !/^\/v1\/[^\s#\\]*$/.test(rawPath)) return null;
+  const qIdx = rawPath.indexOf('?');
+  const rawPathname = qIdx === -1 ? rawPath : rawPath.slice(0, qIdx);
+  if (rawPathname.includes('//')) return null;
+  let target;
+  let baseOrigin;
+  try {
+    target = new URL(rawPath, baseUrl);
+    baseOrigin = new URL(baseUrl).origin;
+  } catch {
+    return null;
+  }
+  if (target.origin !== baseOrigin) return null;
+  if (target.pathname !== rawPathname || !target.pathname.startsWith('/v1/')) return null;
+  // 只读产物的文件名可以带编码（空格、# 这类，联系表和帧文件名里真有）；片号和动词段照旧一个编码都不许有。
+  // 编码的斜杠、反斜杠和控制字符不收：解码后会变成别的路径。
+  const artifact = /^(\/v1\/films\/[^/%]+\/artifacts\/)(.+)$/.exec(rawPathname);
+  const strictPart = artifact ? artifact[1] : rawPathname;
+  if (artifact && /%(?:2f|5c|[01][0-9a-f]|7f)/i.test(artifact[2])) return null;
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawPathname);
+    if (decodeURIComponent(strictPart) !== strictPart) return null;
+  } catch {
+    return null;
+  }
+  if (decoded.includes('//') || decoded.includes('\\') || /(?:^|\/)\.\.?(?:\/|$)/.test(decoded)) return null;
+  return { target, pathname: rawPathname };
+}
+
+/**
+ * 执行一次 http_request。只放行本服务 /v1/ 开头的规范路径；令牌由这里挑：建片交回的工作区令牌记下来（不交给模型），
  * 之后调那部片和它的作业时带工作区令牌，别的动词带账户令牌。交回 { text（给模型的工具结果）, call（留给调用方的记录） }。
  */
 export async function callApi({ baseUrl, account, workspaces, jobs, signal }, args) {
@@ -379,22 +415,25 @@ export async function callApi({ baseUrl, account, workspaces, jobs, signal }, ar
   const method = String(args?.method ?? '').toUpperCase();
   const path = args?.path;
   if (!METHODS.includes(method)) return refuse(`method 只收 ${METHODS.join('、')}`);
-  if (typeof path !== 'string' || !/^\/v1\/[^\s#\\]*$/.test(path)) return refuse('path 只收本服务 /v1/ 开头的路径');
-  const target = new URL(path, baseUrl);
-  if (target.origin !== new URL(baseUrl).origin || !target.pathname.startsWith('/v1/')) return refuse('path 只收本服务 /v1/ 开头的路径');
-  const film = /^\/v1\/films\/([^/]+)\//.exec(target.pathname)?.[1];
-  const job = /^\/v1\/jobs\/([^/]+)$/.exec(target.pathname)?.[1];
-  const token = (film && workspaces[film]) || (job && workspaces[jobs[job]]) || account;
+  const normalized = normalizeApiPath(path, baseUrl);
+  if (!normalized) return refuse('path 只收规范的本服务 /v1/ 路径');
+  const { target, pathname } = normalized;
+  const film = /^\/v1\/films\/([^/]+)\//.exec(pathname)?.[1];
+  const job = /^\/v1\/jobs\/([^/]+)$/.exec(pathname)?.[1];
+  const jobOwner = job && jobs && Object.hasOwn(jobs, job) ? jobs[job] : undefined;
+  const token = (film && workspaces && Object.hasOwn(workspaces, film) && workspaces[film])
+    || (jobOwner && workspaces && Object.hasOwn(workspaces, jobOwner) && workspaces[jobOwner])
+    || account;
   const hasBody = args.body !== undefined && args.body !== null && method !== 'GET';
-  const reqBody = hasBody ? normalizeJsonToolBody(target.pathname, args.body) : args.body;
+  const reqBody = hasBody ? normalizeJsonToolBody(pathname, args.body) : args.body;
   // 非 /files/ 路径上传入显式空串 "" 时按 JSON 字符串 "" 发送，避免 0 字节正文被服务端当成省略请求体 {} 放行；
   // 含孤立代理码元的非 /files/ 字符串保留非法 UTF-8 字节送出，避免 fetch 静默替换为 U+FFFD 绕过服务端 400 校验
-  const emptyJsonStr = hasBody && reqBody === '' && !isFilesPath(target.pathname);
+  const emptyJsonStr = hasBody && reqBody === '' && !isFilesPath(pathname);
   const text = typeof reqBody === 'string' && !emptyJsonStr;
   const wireBody = !hasBody
     ? undefined
     : text
-      ? (!isFilesPath(target.pathname) && !reqBody.isWellFormed() ? encodePreservingMalformedSurrogates(reqBody) : reqBody)
+      ? (!isFilesPath(pathname) && !reqBody.isWellFormed() ? encodePreservingMalformedSurrogates(reqBody) : reqBody)
       : JSON.stringify(reqBody);
   const res = await fetch(target, {
     method, headers: { authorization: `Bearer ${token}`, ...(hasBody ? { 'content-type': text ? 'text/plain; charset=utf-8' : 'application/json' } : {}) },
@@ -427,7 +466,8 @@ export async function callApi({ baseUrl, account, workspaces, jobs, signal }, ar
     workspaces[data.film] = data.token;
     data.token = '（工具已代存，后续调用自动带上）';
   }
-  if (typeof data?.job === 'string' && film) jobs[data.job] = film;
+  const jobFilm = film ?? (envelope?.ok && typeof data?.film === 'string' && data.film ? data.film : null);
+  if (typeof data?.job === 'string' && data.job && jobFilm) jobs[data.job] = jobFilm;
   return { text: JSON.stringify({ status: res.status, body: envelope }), call };
 }
 
@@ -436,16 +476,9 @@ function attachHandsOnBrief(args, brief, baseUrl) {
   if (typeof brief !== 'string' || !brief.trim()) return args;
   if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
   if (String(args.method ?? '').toUpperCase() !== 'POST') return args;
-  const path = args.path;
-  if (typeof path !== 'string' || !/^\/v1\/[^\s#\\]*$/.test(path)) return args;
-  let target;
-  try {
-    target = new URL(path, baseUrl);
-    if (target.origin !== new URL(baseUrl).origin) return args;
-  } catch {
-    return args;
-  }
-  const pathname = target.pathname;
+  const normalized = normalizeApiPath(args.path, baseUrl);
+  if (!normalized) return args;
+  const pathname = normalized.pathname;
   if (pathname !== '/v1/films' && !/^\/v1\/films\/[^/]+\/review$/.test(pathname)) return args;
   const wasString = typeof args.body === 'string';
   const body = normalizeJsonToolBody(pathname, args.body);

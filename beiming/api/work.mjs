@@ -5,9 +5,11 @@
 // 镜头帧缓存在 deliver/.shot-cache（不进修订快照，跨修订、跨作业复用）：没改的镜头再渲、再交付时不调帧源（交付的 L2 纯函数门也照缓存里的记录用）。
 // 帧源池数着每个镜头的 render 被调了几次，记在结论和账本行的 sourceRenders。
 // 计时只用单调时钟量耗时（记成本用），不进任何产物的内容。
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
 import { loadQueue, openShotCache } from '../jobs/index.mjs';
 import { renderingOf } from '../kernel/eval/index.mjs';
 import { NOT_YET, WALL_MAX, admitBudget } from '../sources/core/source.mjs';
@@ -56,17 +58,34 @@ function hasFullSizePng(record, targetSize) {
   }
 }
 
-/** 审片原尺寸关键帧补渲专用镜头拷贝：仅在镜头显式把 tiers.final.scale 缩小时归一为 1，其余镜头保持原样以复用 shotCache 缓存键 */
+/** 审片原尺寸关键帧补渲专用镜头拷贝：仅在镜头显式把 tiers.final.scale（含 renderer.tiers.final.scale）缩小时归一为 1，其余镜头保持原样以复用 shotCache 缓存键 */
 function reviewShotForFullSize(shot) {
-  const finalTier = shot?.tiers?.final;
-  if (!finalTier || finalTier.scale === undefined || finalTier.scale === 1) return shot;
+  const topFinal = shot?.tiers?.final;
+  const rendererFinal = shot?.renderer?.tiers?.final;
+  const fixTop = Boolean(topFinal && topFinal.scale !== undefined && topFinal.scale !== 1);
+  const fixRenderer = Boolean(rendererFinal && rendererFinal.scale !== undefined && rendererFinal.scale !== 1);
+  if (!fixTop && !fixRenderer) return shot;
   return {
     ...shot,
-    tiers: {
-      ...shot.tiers,
-      final: { ...finalTier, scale: 1 },
-    },
+    ...(fixTop ? { tiers: { ...shot.tiers, final: { ...topFinal, scale: 1 } } } : {}),
+    ...(fixRenderer ? { renderer: { ...shot.renderer, tiers: { ...shot.renderer.tiers, final: { ...rendererFinal, scale: 1 } } } } : {}),
   };
+}
+
+const execFileAsync = promisify(execFile);
+
+/** 探测成片是否含音轨：确认为合法媒体且无音频流时返回 false，含音频流返回 true，探测失败返回 null。 */
+async function probeHasAudio(filePath) {
+  try {
+    const { stdout } = await execFileAsync('ffprobe', [
+      '-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'json', filePath,
+    ]);
+    const streams = JSON.parse(stdout)?.streams;
+    if (!Array.isArray(streams) || streams.length === 0) return null;
+    return streams.some((s) => s?.codec_type === 'audio');
+  } catch {
+    return null;
+  }
 }
 
 const bad = (message, extra) => new ApiError('usage.bad-argument', message, extra);
@@ -354,7 +373,7 @@ export function createWork({ store, library, reviewer, scheduler }) {
       const { lutPath, viewChain } = await viewFor(lock, film.shots);
       // Blender 的脚本加载器可能写 __pycache__。让它读取本次作业的副本，保留修订快照的字节清单。
       let inputSnapshot = cx.snapshot;
-      if (film.shots.some(shot => shot.source === 'blender')) {
+      if (film.shots.some((shot) => renderingOf(shot).source === 'blender')) {
         const input = join(cx.intermediateDir, 'input');
         cpSync(inputSnapshot.dir, input, { recursive: true });
         inputSnapshot = { ...inputSnapshot, dir: input };
@@ -496,7 +515,7 @@ export function createWork({ store, library, reviewer, scheduler }) {
 
     deliver: handler('deliver', async (cx) => {
       const { job, step, film, lock, lockFile, snapshot, pool, signal, id, rev, dir, lutPath, viewChain, meta, intermediateDir, acc } = cx;
-      for (const source of new Set((film.shots ?? []).map((s) => (s.renderer ?? s).source))) {
+      for (const source of new Set((film.shots ?? []).map((s) => renderingOf(s).source))) {
         const lockedSource = lock.sources?.[source];
         if (source === 'three') {
           if (lockedSource?.image !== threeImage({ effective: true })) {
@@ -892,7 +911,16 @@ export function createWork({ store, library, reviewer, scheduler }) {
     const names = metrics?.length ? [...new Set(metrics)] : Object.keys(METRICS);
     const items = [];
     for (const name of names) {
-      const m = await METRICS[name](done.master).catch((e) => { throw new ApiError('failure.ffmpeg', `成片量测 ${name} 失败`); });
+      let m;
+      try {
+        m = await METRICS[name](done.master);
+      } catch {
+        if (name === 'audioLoudness' && await probeHasAudio(done.master) === false) {
+          m = { unit: 'LUFS', value: null, details: { status: 'no-audio', truePeakDbtp: null } };
+        } else {
+          throw new ApiError('failure.ffmpeg', `成片量测 ${name} 失败`);
+        }
+      }
       if (m.value === null && m.details?.code === 'tool-missing') throw new ApiError('env.ffmpeg-missing', `找不到 ${m.details.tool ?? 'ffmpeg'}：量测 ${name} 跑不了`, { hint: '在服务器上装 FFmpeg（带 ffprobe）' });
       items.push({ metric: name, unit: m.unit, value: m.value, ...(m.details ? { details: m.details } : {}) });
     }
@@ -971,7 +999,7 @@ export function createWork({ store, library, reviewer, scheduler }) {
           let snapCopyDir = null;
           let pool = null;
           try {
-            if (planShots.some((shot) => shot.source === 'blender')) {
+            if (planShots.some((shot) => renderingOf(shot).source === 'blender')) {
               snapCopyDir = join(kfDir, '.input');
               rmSync(snapCopyDir, { recursive: true, force: true });
               cpSync(snapshot.dir, snapCopyDir, { recursive: true });

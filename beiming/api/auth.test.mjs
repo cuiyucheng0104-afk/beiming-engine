@@ -1,0 +1,169 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { authFile, authorize, identify, issueAccountToken, issueWorkspaceToken } from './auth.mjs';
+
+const authModuleHref = new URL('./auth.mjs', import.meta.url).href;
+const digest = (token) => createHash('sha256').update(token, 'utf8').digest('hex');
+
+const CONCURRENT_WORKER = `
+import { issueAccountToken, issueWorkspaceToken } from ${JSON.stringify(authModuleHref)};
+const [dir, mode, tag, countRaw] = process.argv.slice(1);
+const count = Number(countRaw);
+process.stdout.write('ready\\n');
+await new Promise((resolve) => {
+  process.stdin.resume();
+  process.stdin.on('end', resolve);
+});
+const issued = [];
+for (let i = 0; i < count; i++) {
+  if (mode === 'account') {
+    const name = tag + '-' + i;
+    const token = issueAccountToken(dir, { name });
+    issued.push({ kind: 'account', name, token });
+  } else {
+    const filmId = tag + '-film-' + i;
+    const token = issueWorkspaceToken(dir, filmId, { account: tag });
+    issued.push({ kind: 'workspace', filmId, token });
+  }
+}
+process.stdout.write(JSON.stringify(issued) + '\\n');
+`;
+
+async function runConcurrentWriters(dir, mode, count) {
+  const spawnOne = (tag) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', CONCURRENT_WORKER, dir, mode, tag, String(count)], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let readyResolve;
+    const ready = new Promise((resolve) => { readyResolve = resolve; });
+    const done = new Promise((resolve, reject) => {
+      child.on('error', reject);
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk;
+        if (stdout.includes('ready\n')) readyResolve();
+      });
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', (chunk) => { stderr += chunk; });
+      child.on('close', (code) => {
+        readyResolve();
+        resolve({ tag, code, stdout, stderr: stderr.trim() });
+      });
+    });
+    return { child, ready, done };
+  };
+
+  const w1 = spawnOne('writer-a');
+  const w2 = spawnOne('writer-b');
+  await Promise.all([w1.ready, w2.ready]);
+  w1.child.stdin.end();
+  w2.child.stdin.end();
+  return Promise.all([w1.done, w2.done]);
+}
+
+test('令牌签发、识别与权限判定基础行为完整且不留临时文件', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-auth-basic-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const acct = issueAccountToken(dir, { name: 'admin' });
+  const ws = issueWorkspaceToken(dir, 'f_001', { account: 'admin' });
+
+  assert.deepEqual(identify(dir, `Bearer ${acct}`), { kind: 'account', name: 'admin' });
+  assert.deepEqual(identify(dir, `Bearer ${ws}`), { kind: 'workspace', filmId: 'f_001' });
+  assert.equal(identify(dir, 'Bearer invalid'), null);
+  assert.equal(authorize({ kind: 'account', name: 'admin' }, { auth: 'account' }), null);
+  assert.equal(authorize({ kind: 'workspace', filmId: 'f_001' }, { auth: 'workspace' }, 'f_001'), null);
+  assert.ok(typeof authorize({ kind: 'workspace', filmId: 'f_001' }, { auth: 'workspace' }, 'f_002') === 'string');
+
+  assert.deepEqual(readdirSync(dir), ['auth.json']);
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(authFile(dir)).mode & 0o777, 0o600);
+  }
+});
+
+test('两个并发子进程反复写入同一令牌文件不会撞名报错，最终文件为其中一份完整内容且无残留临时文件', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-auth-race-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  for (const mode of ['account', 'workspace']) {
+    for (let round = 0; round < 3; round++) {
+      const roundDir = join(dir, `${mode}-${round}`);
+      const results = await runConcurrentWriters(roundDir, mode, 40);
+      for (const r of results) {
+        assert.equal(r.code, 0, `${mode} round ${round} ${r.tag} 失败:\n${r.stderr}`);
+        assert.equal(r.stderr, '', `${mode} round ${round} ${r.tag} stderr 非空:\n${r.stderr}`);
+      }
+
+      // 目录下只应有 auth.json，不得残留任何临时文件
+      const files = readdirSync(roundDir);
+      assert.deepEqual(files, ['auth.json'], `${mode} round ${round} 发现残留文件: ${JSON.stringify(files)}`);
+
+      // 解析最终文件内容，确认是完整合法的令牌表且所有条目均来自两个并发写者签发的令牌
+      const raw = readFileSync(authFile(roundDir), 'utf8');
+      const parsed = JSON.parse(raw);
+      assert.equal(parsed.format, 'api-auth/0.1');
+      assert.ok(Array.isArray(parsed.accounts));
+      assert.ok(parsed.workspaces !== null && typeof parsed.workspaces === 'object' && !Array.isArray(parsed.workspaces));
+
+      const issuedByHash = new Map();
+      const writerLastHashes = [];
+      for (const r of results) {
+        const jsonLine = r.stdout.replace(/^ready\n/, '').trim();
+        const items = JSON.parse(jsonLine);
+        assert.equal(items.length, 40);
+        for (const item of items) issuedByHash.set(digest(item.token), item);
+        writerLastHashes.push(digest(items[items.length - 1].token));
+      }
+
+      // 每一枚成功交回的令牌都必须还认得：并发签发不许互相覆盖
+      for (const item of issuedByHash.values()) {
+        assert.ok(identify(roundDir, `Bearer ${item.token}`), `并发签发后丢了一枚已交回的令牌（${item.name ?? item.filmId}）`);
+      }
+
+      if (mode === 'account') {
+        assert.ok(parsed.accounts.length >= 1, '最终账户令牌列表不应为空');
+        for (const entry of parsed.accounts) {
+          const matched = issuedByHash.get(entry.sha256);
+          assert.ok(matched, `auth.json 中出现未知摘要: ${entry.sha256}`);
+          assert.equal(entry.name, matched.name);
+        }
+        // 最后落盘的完整快照必然以某一位写者最后一轮签发的令牌收尾，且可被 identify 识别
+        const finalHash = parsed.accounts[parsed.accounts.length - 1].sha256;
+        assert.ok(writerLastHashes.includes(finalHash), '最终文件的末尾条目应来自某位并发写者的最终提交');
+        const winner = issuedByHash.get(finalHash);
+        assert.deepEqual(identify(roundDir, `Bearer ${winner.token}`), { kind: 'account', name: winner.name });
+      } else {
+        const entries = Object.entries(parsed.workspaces);
+        assert.ok(entries.length >= 1, '最终工作区令牌表不应为空');
+        let matchedFinal = null;
+        for (const [filmId, entry] of entries) {
+          const matched = issuedByHash.get(entry.sha256);
+          assert.ok(matched, `auth.json 中出现未知工作区摘要: ${entry.sha256}`);
+          assert.equal(filmId, matched.filmId);
+          if (writerLastHashes.includes(entry.sha256)) matchedFinal = matched;
+        }
+        assert.ok(matchedFinal, '最终文件应完整保留某位并发写者最后一轮签发的工作区令牌');
+        assert.deepEqual(identify(roundDir, `Bearer ${matchedFinal.token}`), { kind: 'workspace', filmId: matchedFinal.filmId });
+      }
+    }
+  }
+});
+
+test('写入只读目录失败时不残留临时文件', (t) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) return t.skip('仅在非 root POSIX 环境下验证只读目录权限错误');
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-auth-ro-'));
+  t.after(() => {
+    try { chmodSync(dir, 0o700); } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  });
+  chmodSync(dir, 0o500);
+  assert.throws(() => issueAccountToken(dir, { name: 'readonly-test' }));
+  assert.deepEqual(readdirSync(dir), []);
+});

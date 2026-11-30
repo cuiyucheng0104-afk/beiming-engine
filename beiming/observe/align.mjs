@@ -245,7 +245,9 @@ function alignStretch(spec, { music = false } = {}) {
       let sumF2 = 0;
       let sumFT = 0;
       for (let k = kStart; k <= kEnd; k++) {
-        const idx = oi + k * s;
+        const rawIdx = oi + k * s;
+        // 负偏移或右端边界上 -oi/s 与 k*s 的浮点舍入可能让采样索引略低于 0 或略超 n-1，钳制到合法区间避免读到 undefined 产生 NaN
+        const idx = rawIdx <= 0 ? 0 : rawIdx >= n - 1 ? n - 1 : rawIdx;
         const i0 = Math.floor(idx);
         const fv = i0 + 1 < n ? film[i0] + (film[i0 + 1] - film[i0]) * (idx - i0) : film[i0];
         sumF += fv;

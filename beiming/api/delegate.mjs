@@ -1,5 +1,5 @@
 // 委托只通过工作区 HTTP 接口操作片子。每个角色单独维护消息，子作业在工具内等到终态。
-import { buildShotWorkerMessages, buildToolImageMessage, callApi, chat, DELEGATE_ROLES, estimateChatBodyInputTokens, familyOf, HTTP_TOOL, MODEL_TIMEOUT_MS, normalizeJsonToolBody } from './agents.mjs';
+import { buildShotWorkerMessages, buildToolImageMessage, callApi, chat, DELEGATE_ROLES, estimateChatBodyInputTokens, familyOf, HTTP_TOOL, MODEL_TIMEOUT_MS, normalizeApiPath, normalizeJsonToolBody } from './agents.mjs';
 
 export const DELEGATE_HARD_TOKEN_CAP = 1_200_000;
 const SYSTEM = {
@@ -14,14 +14,11 @@ function isPlainObject(v) {
   return proto === Object.prototype || proto === null;
 }
 
-/** 模型的账户级查询只开放素材、卡和契约。片子的写入与作业等待绑定到本次工作区。 */
+/** 模型的账户级查询只开放素材、卡和契约。片子的写入与作业等待绑定到本次工作区。传入的 pathname 已由 normalizeApiPath 规范化。 */
 function inScope(method, pathname, root) {
-  let decoded;
-  try { decoded = decodeURIComponent(pathname); } catch { return false; }
-  if (/(?:^|\/)\.\.(?:\/|$)/.test(decoded)) return false;
-  return decoded.startsWith(`${root}/`) ||
-    (method === 'GET' && (decoded === '/v1/guide' || /^\/v1\/(cards|schema)\/[^/]+$/.test(decoded))) ||
-    (method === 'POST' && ['/v1/cards/search', '/v1/assets/search'].includes(decoded));
+  return pathname.startsWith(`${root}/`) ||
+    (method === 'GET' && (pathname === '/v1/guide' || /^\/v1\/(cards|schema)\/[^/]+$/.test(pathname))) ||
+    (method === 'POST' && ['/v1/cards/search', '/v1/assets/search'].includes(pathname));
 }
 
 /** 镜头工修改片子时只允许 patch/0.1 且全部 ops 落在本镜头路径下。 */
@@ -99,17 +96,19 @@ export async function runDelegateOrchestrator({
     checkBudget();
     const refuse = (why) => ({ text: JSON.stringify({ refused: why }) });
     const method = String(args.method).toUpperCase();
-    if (typeof args.path !== 'string' || !args.path.startsWith('/v1/')) return refuse('需要本服务的 /v1/ 路径');
-    const target = new URL(args.path, baseUrl);
-    if (target.origin !== baseOrigin || !inScope(method, target.pathname, root)) return refuse('该动词不在本片的委托范围内');
-    const verb = target.pathname.slice(root.length + 1);
-    const isJob = method === 'POST' && ['render', 'verify', 'deliver'].includes(verb);
+    const normalized = normalizeApiPath(args.path, baseUrl);
+    if (!normalized || normalized.target.origin !== baseOrigin) return refuse('需要规范的本服务 /v1/ 路径');
+    const { target, pathname } = normalized;
+    if (!inScope(method, pathname, root)) return refuse('该动词不在本片的委托范围内');
+    const inFilm = pathname.startsWith(`${root}/`);
+    const verb = inFilm ? pathname.slice(root.length + 1) : '';
+    const isJob = inFilm && method === 'POST' && ['render', 'verify', 'deliver'].includes(verb);
     let body = args.body;
     if (method !== 'GET' && body !== undefined && body !== null) {
-      body = normalizeJsonToolBody(target.pathname, body);
+      body = normalizeJsonToolBody(pathname, body);
       if (body !== args.body) args = { ...args, body };
     }
-    if (target.pathname.startsWith(`${root}/`) && method !== 'GET') {
+    if (inFilm && method !== 'GET') {
       if (role === 'shot-worker' && method === 'PUT' && verb === 'film') {
         if (!ownShotPatch(body, shot.id)) return refuse(`镜头工只允许用 patch/0.1 修改本镜头 shots/${shot.id}/`);
       } else {
@@ -125,7 +124,7 @@ export async function runDelegateOrchestrator({
       }
       // 先拿到作业号，才能在取消或预算到期时终止自己提交的子作业。
       target.searchParams.delete('wait');
-      args = { ...args, path: target.pathname + target.search, body: { ...(body ?? {}), wait: 0 } };
+      args = { ...args, path: pathname + target.search, body: { ...(body ?? {}), wait: 0 } };
       if (verb === 'deliver') Object.assign(args.body, { tier: 'final' });
       if (shot) Object.assign(args.body, { shots: [shot.id], tier: 'draft' });
     }
@@ -154,11 +153,11 @@ export async function runDelegateOrchestrator({
       liveGpu = 0;
     }
     if (env?.ok && Number.isSafeInteger(env.data?.rev)) bestRev = Math.max(bestRev, env.data.rev);
-    if (env?.ok && target.pathname === '/v1/cards/search' && Array.isArray(env.data?.items)) {
+    if (env?.ok && pathname === '/v1/cards/search' && Array.isArray(env.data?.items)) {
       for (const c of env.data.items) {
         if (c && typeof c === 'object' && !discoveredCards.some(x => x.id === c.id)) discoveredCards.push(c);
       }
-    } else if (env?.ok && target.pathname.startsWith('/v1/cards/') && env.data?.card) {
+    } else if (env?.ok && pathname.startsWith('/v1/cards/') && env.data?.card) {
       const c = env.data.card;
       if (c && typeof c === 'object' && !discoveredCards.some(x => x.id === c.id)) discoveredCards.push(c);
     }

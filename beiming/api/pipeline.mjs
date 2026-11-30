@@ -96,7 +96,7 @@ export function sourcePool({ library, blenderBin, workspace, budget }) {
   };
 }
 
-const filmDirOf = (shot, filmDir) => (shot.source === 'three' ? PAGE_FILM_DIR : filmDir);
+const filmDirOf = (shot, filmDir) => (renderingOf(shot).source === 'three' ? PAGE_FILM_DIR : filmDir);
 
 const srgbToLinear = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
 function parseHexLinear(hex) {
@@ -182,7 +182,8 @@ const hexOf = (digest) => String(digest).replace(/^sha256:/, '');
  */
 function renderSize({ film, lock, shot, tier, want }) {
   try {
-    return SOURCE_PLAN[shot.source](SOURCE_CAPS[shot.source](), shot, film.output.size, tier, {}, [...want, 'meta'], { shutterSamples: lock.shots?.[shot.id]?.shutterSamples }).size;
+    const source = renderingOf(shot).source;
+    return SOURCE_PLAN[source](SOURCE_CAPS[source](), shot, film.output.size, tier, {}, [...want, 'meta'], { shutterSamples: lock.shots?.[shot.id]?.shutterSamples }).size;
   } catch {
     return null;
   }
@@ -236,22 +237,73 @@ function shotCardIds(film, lock, shot) {
   return [...new Set([...used, ...lockedData])];
 }
 
+const byCodePoint = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+function collectDirFiles(absDir, baseDir, skipPrefixes = []) {
+  const out = [];
+  const walk = (dir) => {
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => byCodePoint(a.name, b.name));
+    for (const e of entries) {
+      if (e.name === '__pycache__') continue;
+      const abs = join(dir, e.name);
+      const rel = relative(baseDir, abs).split(sep).join('/');
+      if (e.isDirectory()) {
+        if (skipPrefixes.some((prefix) => `${rel}/` === prefix)) continue;
+        walk(abs);
+      } else if (e.isFile()) {
+        out.push(rel);
+      }
+    }
+  };
+  walk(absDir);
+  return out.sort(byCodePoint);
+}
+
+const isExpectedKeyError = (e) => (
+  e?.code === 'contract.unsupported-mode'
+  || e?.code === 'usage.bad-argument'
+  || e?.code === 'ENOENT'
+  || e instanceof RangeError
+);
+
 export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events = eventsTable(film), device, engineDigest, cardsDigest, engineRoot }) {
-  const caps = SOURCE_CAPS[shot.source]?.();
-  if (!caps) throw coded('contract.unsupported-mode', `帧源 ${shot.source} 这台服务器没接`);
-  const r = renderingOf(shot), base = filmDirOf(shot, filmDir);
+  const r = renderingOf(shot), source = r.source;
+  const caps = SOURCE_CAPS[source]?.();
+  if (!caps) throw coded('contract.unsupported-mode', `帧源 ${source} 这台服务器没接`);
+  const base = filmDirOf(shot, filmDir);
   const overlays = (film.overlays ?? []).filter((o) => o.shot === shot.id);
 
   const loadedFiles = [];
-  if (typeof r.entry === 'string' && existsSync(join(base, r.entry))) {
-    const others = new Set(film.shots.filter((x) => x.id !== shot.id).map((x) => renderingOf(x).entry));
-    const shared = listDir(join(base, 'shots')).length
-      ? readdirSync(join(base, 'shots'), { recursive: true, withFileTypes: true }).filter((e) => e.isFile())
-        .map((e) => relative(base, join(e.parentPath, e.name)).split(sep).join('/')).filter((p) => !others.has(p) && !p.includes('__pycache__'))
-      : [];
-    for (const path of [...new Set([r.entry, ...shared])]) {
-      const bytes = readFileSync(join(base, path));
-      loadedFiles.push({ path, sha256: sha256(bytes) });
+  if (typeof r.entry === 'string' && r.entry) {
+    const entryAbs = join(base, r.entry);
+    const entryStat = statSync(entryAbs, { throwIfNoEntry: false });
+    if (entryStat) {
+      const ownFiles = entryStat.isDirectory()
+        ? collectDirFiles(entryAbs, base)
+        : entryStat.isFile()
+          ? [relative(base, entryAbs).split(sep).join('/')]
+          : [];
+      const otherFiles = new Set();
+      const otherDirPrefixes = [];
+      for (const x of film.shots) {
+        if (x.id === shot.id) continue;
+        const otherEntry = renderingOf(x).entry;
+        if (typeof otherEntry !== 'string' || !otherEntry) continue;
+        const otherAbs = join(base, otherEntry);
+        const otherRel = relative(base, otherAbs).split(sep).join('/');
+        otherFiles.add(otherRel);
+        if (otherRel && !otherRel.startsWith('..') && statSync(otherAbs, { throwIfNoEntry: false })?.isDirectory()) {
+          otherDirPrefixes.push(`${otherRel}/`);
+        }
+      }
+      const shotsDir = join(base, 'shots');
+      const shared = statSync(shotsDir, { throwIfNoEntry: false })?.isDirectory()
+        ? collectDirFiles(shotsDir, base, otherDirPrefixes).filter((p) => !otherFiles.has(p) && !otherDirPrefixes.some((prefix) => p.startsWith(prefix)))
+        : [];
+      for (const path of [...new Set([...ownFiles, ...shared])].sort(byCodePoint)) {
+        const bytes = readFileSync(join(base, path));
+        loadedFiles.push({ path, sha256: sha256(bytes) });
+      }
     }
   }
   for (const ref of new Set([film.assets, shot.assets, r.assets].flatMap((a) => Object.values(a ?? {})))) {
@@ -264,12 +316,12 @@ export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events =
 
   const engineOpts = engineRoot ? { root: engineRoot, effective: true } : { effective: true };
   const cardOpts = engineRoot ? { root: engineRoot } : undefined;
-  const codeDigest = engineDigest ?? engineCodeDigest(shot.source, engineOpts);
+  const codeDigest = engineDigest ?? engineCodeDigest(source, engineOpts);
   const liveCards = cardsDigest ?? liveCardsDigest([...used, ...cards.map((c) => c.id)], cardOpts);
 
-  const locked = lock.sources?.[shot.source] ?? {};
+  const locked = lock.sources?.[source] ?? {};
   const tracks = r.tracks ?? shot.tracks;
-  const samples = (r.tiers ?? shot.tiers)?.[tier]?.samples;
+  const samples = r.tiers?.[tier]?.samples ?? shot.tiers?.[tier]?.samples;
   const shutter = r.shutter ?? shot.shutter ?? {};
   return {
     shot,
@@ -279,10 +331,10 @@ export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events =
     tracksHash: tracks === undefined ? 'none' : `sha256:${sha256(canonicalJson(tracks))}`,
     cards,
     runtimeEnv: {
-      source: `${shot.source}:${locked.host ?? 'none'}`,
+      source: `${source}:${locked.host ?? 'none'}`,
       runtimeVersion: `${locked.version ?? 'none'} ${locked.image ?? 'none'} engine:${codeDigest} cards:${liveCards}`,
-      browserBuild: shot.source === 'three' ? browserBuild() : 'none',
-      gpuBackend: `${shot.source === 'three' ? chromeArgs().join(' ') : 'auto'} ${device?.backend ?? 'unprobed'}`,
+      browserBuild: source === 'three' ? browserBuild() : 'none',
+      gpuBackend: `${source === 'three' ? chromeArgs().join(' ') : 'auto'} ${device?.backend ?? 'unprobed'}`,
       driver: `${process.platform} ${process.arch} ${release()} ${canonicalJson(lock.machine ?? null)} ${device?.gpu ?? 'unprobed'}`,
     },
     determinism: caps.determinism,
@@ -355,40 +407,53 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
   const cardOpts = engineRoot ? { root: engineRoot } : undefined;
   // 按作业计算一次本作业实际执行的帧源有效摘要与卡实时摘要：同一作业所有帧共享同一快照，下一作业立即重算，杜绝混帧与启动期陈旧快照
   const engineDigests = cache
-    ? new Map([...new Set(plan.map(({ shot }) => shot.source))].map((source) => [source, engineCodeDigest(source, engineOpts)]))
+    ? new Map([...new Set(plan.map(({ shot }) => renderingOf(shot).source))].map((source) => [source, engineCodeDigest(source, engineOpts)]))
     : null;
   const cardDigests = cache ? new Map() : null;
   if (cache) {
     for (const { shot } of plan) {
       try {
         cardDigests.set(shot.id, liveCardsDigest(shotCardIds(film, lock, shot), cardOpts));
-      } catch { /* 非法卡引用交由 rekey / 帧源照常报错 */ }
+      } catch (e) {
+        if (e?.code !== 'usage.bad-argument') throw e;
+        /* 非法卡引用交由 rekey / 帧源照常报错 */
+      }
     }
   }
   let gpuMs = 0;
   for (const { shot, frames } of plan) {
     signal?.throwIfAborted();
+    const source = renderingOf(shot).source;
     const dir = join(outDir, shot.id);
     mkdirSync(dir, { recursive: true });
     const live = new Map(); // 这一轮真渲的帧：全片帧号 → 记录
-    const native = shot.source === 'three' && shot.colorRef === 'scene';
+    const native = source === 'three' && shot.colorRef === 'scene';
     const size = cache ? renderSize({ film, lock, shot, tier, want }) : null;
     const seams = new Map(); // 全片帧号 → { runId, colorFloats }，查接缝用
-    let mine, session, keyed = null, device = cache ? readDevices(cache)[shot.source] : undefined, seam;
+    let mine, session, keyed = null, device = cache ? readDevices(cache)[source] : undefined, seam;
 
     const rekey = () => {
-      // 键算不出来（镜头条目里有帧源才判得出的错）就不走缓存，让帧源照常报它自己的错
+      // 键算不出来（镜头条目里有帧源才判得出的错）就不走缓存，让帧源照常报它自己的错；未知异常（如权限错误）照常抛出
+      if (!cache) { keyed = null; return; }
+      let next;
       try {
-        keyed = cache ? buildShotCacheInputs({
+        next = buildShotCacheInputs({
           film, lock, shot, filmDir, tier, events, device,
-          engineDigest: engineDigests.get(shot.source),
+          engineDigest: engineDigests.get(source),
           cardsDigest: cardDigests.get(shot.id),
           engineRoot,
-        }) : null;
-        if (keyed && frames.length) entryOf(frames[0]);
-      } catch {
-        keyed = null;
+        });
+      } catch (e) {
+        if (isExpectedKeyError(e)) { keyed = null; return; }
+        throw e;
       }
+      try {
+        if (frames.length) entryFrom(next, frames[0] - shot.in);
+      } catch (e) {
+        if (e instanceof TypeError) { keyed = null; return; }
+        throw e;
+      }
+      keyed = next;
     };
     const entryOf = (frame) => entryFrom(keyed, frame - shot.in);
     const cacheEntryOf = (entry) => ({ tier: entry.tier, shotId: entry.shotId, shotKey: entry.shotKey });
@@ -403,7 +468,7 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
     };
     const render = async (frame) => {
       signal?.throwIfAborted();
-      session ??= await (await pool.get(shot.source)).open(shotInput(film, shot.id, events), { lock, tier, workspace: join(dir, 'layers'), filmDir: filmDirOf(shot, filmDir) });
+      session ??= await (await pool.get(source)).open(shotInput(film, shot.id, events), { lock, tier, workspace: join(dir, 'layers'), filmDir: filmDirOf(shot, filmDir) });
       const t0 = monotonicMs();
       const r = await session.render(frame - shot.in, {}, [...want, 'meta']);
       const elapsed = monotonicMs() - t0;
@@ -430,7 +495,7 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
       const { cache: made, ...m } = hit.meta;
       if (!size || m.format !== 'meta/0.1' || !isDeepStrictEqual(m.size, size)) return null;
       if (m.shot !== shot.id || m.frame !== frame || m.shotFrame !== frame - shot.in) return null;
-      if (m.source?.id !== shot.source || m.source.tier !== tier || made?.key !== entry.key) return null;
+      if ((m.source?.renderer ?? m.source?.id) !== source || (m.source?.id !== source && m.source?.id !== shot.source) || m.source?.tier !== tier || made?.key !== entry.key) return null;
       const [w, h] = size;
       if (hit.colorBytes.length !== w * h * 16 || m.hash?.color !== `sha256:${hit.colorSha256}`) return null;
       if (aux.some((name) => !AUX[name] || hit.layers?.[auxFile(name)]?.length !== w * h * 4 * AUX[name][1].length)) return null;
@@ -464,7 +529,7 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
           // 真渲的这一帧报的显卡后端与记录不一样：改记录，前面照旧环境查到的命中作废，照新环境从头再查（一个镜头只重查一次）
           const seen = deviceOf(rec.meta.source);
           const changed = !moved && !isDeepStrictEqual(seen, device);
-          if (changed) { device = seen; saveDevice(cache, shot.source, seen); rekey(); moved = true; }
+          if (changed) { device = seen; saveDevice(cache, source, seen); rekey(); moved = true; }
           store(frame, rec);
           if (changed) continue pass;
         }
@@ -487,7 +552,7 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
     } finally {
       await session?.close();
     }
-    const paperLinear = shot.source === 'three' && shot.colorRef === 'display' ? parseHexLinear(film.style?.tokens?.paper) : null;
+    const paperLinear = source === 'three' && shot.colorRef === 'display' ? parseHexLinear(film.style?.tokens?.paper) : null;
     convertShot(mine, shot, { dir, fps: film.output.fps, lutPath, viewChain, paperLinear, embed });
     records.push(...mine);
     if (keyed && frames.length) versions[shot.id] = { entry: entryOf(frames[0]), hit: live.size === 0 };
@@ -589,7 +654,19 @@ export async function layerL2({ film, lock, filmDir, shots, records, pool, scrat
       : null
   );
   const currentEntry = (shot, t) => {
-    try { return entryFrom(buildShotCacheInputs({ film, lock, shot, filmDir, tier: t, events, device: readDevices(cache)[shot.source], engineRoot }), 0); } catch { return undefined; }
+    let next;
+    try {
+      next = buildShotCacheInputs({ film, lock, shot, filmDir, tier: t, events, device: readDevices(cache)[renderingOf(shot).source], engineRoot });
+    } catch (e) {
+      if (isExpectedKeyError(e)) return undefined;
+      throw e;
+    }
+    try {
+      return entryFrom(next, 0);
+    } catch (e) {
+      if (e instanceof TypeError) return undefined;
+      throw e;
+    }
   };
   const fallbackEntries = (shot, version) => (
     version
@@ -661,7 +738,7 @@ export async function layerL2({ film, lock, filmDir, shots, records, pool, scrat
       continue;
     }
     if (version) cache.putShotVerification(version.entry, { l2: { shot: shot.id, ok: false, status: 'running' } });
-    const src = await pool.get(shot.source, 'cpu');
+    const src = await pool.get(renderingOf(shot).source, 'cpu');
     let n = 0;
     const adapter = {
       open: async () => {
