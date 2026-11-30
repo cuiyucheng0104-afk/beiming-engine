@@ -80,6 +80,7 @@ BEIMING_CORE_TEST_PACKS=<包目录>[:<包目录>…] node beiming/sources/core/c
 ```sh
 core-render pack-info <包目录> [--frame k] [--record 核对记录.json]       # 不渲，stdout 一行统计（三角形数是从几何文件实际读到的每个网格的三角形数，乘以这一帧画出来的实例）；--record 写场景包核对记录
 core-render render-pack <包目录> -o out.png [--frame k] [--spp N] [--width W --height H] [--hdr out.raw] [--no-denoise] [--stats s.json] [--passes 目录 [--light-paths]]
+                       [--denoise-device cpu|cuda|metal|default]
                        [--pixel-filter box|gaussian|blackman-harris] [--filter-width 像素] [--clamp-direct 上限] [--clamp-indirect 上限] [--filter-glossy 模糊]
 ```
 
@@ -106,7 +107,9 @@ core-render render-pack <包目录> -o out.png [--frame k] [--spp N] [--width W 
 
 ## 降噪的口径
 
-`render-pack` 与 `render` 的 `--hdr`、PNG 是降噪之后的（`--no-denoise` 或预设里 `native.denoise` 为假时不降噪；`--passes` 的 `color` 永远不降噪）。编进了 OIDN（cargo 特性 `oidn`，构建档见下一节）时先试 `src/denoise.rs` 的 `oidn()`，拿不到设备或出错就在 stderr 记一行 `oidn: …`、退回自带的小波降噪，stats 的 `denoise` 记 `oidn` 或 `atrous`。默认档（`../chassis/build.mjs` 的 `buildRenderer`，第 2 级与回归用的就是它）不编 OIDN，出的帧是小波降噪。
+`render-pack` 与 `render` 的 `--hdr`、PNG 是降噪之后的（`--no-denoise` 或预设里 `native.denoise` 为假时不降噪；`--passes` 的 `color` 永远不降噪）。省略设备参数时，带 OIDN 的构建先用 CPU 降噪，失败就在 stderr 记一行 `oidn: …`，退回自带的小波降噪。默认构建没有编进 OIDN，直接用小波降噪。
+
+`render-pack --denoise-device cpu|cuda|metal|default` 指定 OIDN 设备，`default` 交给 OIDN 选。启用降噪并显式指定设备时，缺 OIDN、设备不可用或降噪失败都会报错退出。stdout 统计的 `denoise` 记降噪方式，用了 OIDN 时另有 `denoise_device`，值为设备选项（省略时为 `cpu`）。
 
 降噪后的颜色不进出层：输出通道契约（`beiming/kernel/contracts/passes/`）第 1 节写明降噪之后的颜色不在那一套通道里，也没给它起名字，所以降噪后的线性颜色只从 `--hdr <文件>` 出（RGB f32 小端、行主序、没有文件头，与出层的层文件同一种写法；编进 OIDN 时就是 OIDN 的结果），`--passes` 里的 `color` 仍是未降噪的样本均值。同一次渲染里，`--hdr` 与把出层的 `color`（取 RGB）、`denoiseAlbedo`、`denoiseNormal` 喂给下面的 `denoise` 子命令（按 Cycles 的行序翻过去再翻回来）得到的结果逐位相同（Mac 上 `part_03B` 第 12 帧实测）。
 
@@ -123,7 +126,7 @@ core-render render-pack <包目录> -o out.png [--frame k] [--spp N] [--width W 
 | 输入乘不乘曝光 | 场景线性的样本均值，曝光在显示变换里 | 颜色不乘，但曝光经 `hdrScale` 进了降噪 | 不乘，也不进降噪 |
 | 预过滤、`cleanAux` | 界面属性 `denoising_prefilter` 默认 `ACCURATE`：先各用一个 `RT` 过滤器原地降噪反照率与法线（同一质量），颜色那一遍开 `cleanAux`；`FAST` 不预过滤、`cleanAux` 关；`NONE` 不预过滤、`cleanAux` 开（对拍：三档在 Blender 与这边各设成同一档，CPU 上最大相对差都不到 7e-6） | 不预过滤，`cleanAux` 取默认（关） | `ACCURATE`（`render-pack`）；`denoise` 子命令三档都能选 |
 | 质量 | 界面属性 `denoising_quality` 默认 `HIGH` | `High` | `HIGH`，预过滤的两个过滤器也是 |
-| 设备 | 界面属性 `denoising_use_gpu` 默认关：最终渲染在 CPU 上降噪 | 库的默认设备（OIDN 挑最快的一个） | `render-pack` 固定 CPU；`denoise` 子命令 `--device cpu|cuda|metal|default` |
+| 设备 | 界面属性 `denoising_use_gpu` 默认关：最终渲染在 CPU 上降噪 | 库的默认设备（OIDN 挑最快的一个） | `render-pack` 用 `--denoise-device` 选，`denoise` 用 `--device` 选，两者都默认 CPU |
 | 行序 | 渲染缓冲第一行是画面最下面一行（对拍：不翻时最大绝对差 2.66） | 画面第一行是最上面一行 | 喂进去之前上下翻成 Cycles 的行序，出来再翻回 |
 
 `oidn` crate 2.5.1（源码在 cargo 缓存里，已读）的 `RayTracing` 不够用：它的 `clean_aux()` 设的参数名是 `clean_aux`，OIDN 2.5 只认 `cleanAux`（Blender 自带库里只有这个字串），设了等于没设；它也没有单独降噪辅助层的接口。所以 `oidn()` 只用 crate 的设备与缓冲（`Device::cpu()` 等、`create_buffer`、`read`），过滤器全走它带的 C 绑定 `oidn::sys`（`oidnNewFilter`、`oidnSetFilterImage`、`oidnSetFilterBool`、`oidnSetFilterInt`、`oidnCommitFilter`、`oidnExecuteFilter`），参数名照 OIDN：`hdr`、`srgb`、`cleanAux`、`quality`。
