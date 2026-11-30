@@ -61,7 +61,11 @@ jobs:
           fi
           footer=()
           if [ -f docs/rights/RELEASE-FOOTER.md ]; then footer=(--footer docs/rights/RELEASE-FOOTER.md); fi
-          node tests/ci/changelog.mjs check
+          frags=$(node tests/ci/changelog.mjs check --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).fragments ?? 0))')
+          if [ "$frags" != "0" ]; then
+            echo "::error title=还有没并入的更新日志片段::changelog.d/ 里还有 $frags 个片段；先跑 node tests/ci/changelog.mjs collect 并进 CHANGELOG.md、移到新版本标题下并提交，再打标签"
+            exit 4
+          fi
           node tests/ci/changelog.mjs notes "$TAG" --package package.json "${footer[@]}" --out out/release/notes.md
           {
             echo "tag=$TAG"

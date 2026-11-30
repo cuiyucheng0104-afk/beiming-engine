@@ -84,6 +84,8 @@ async function frames(file, filters, visit) {
   visit(frame, tags);
 }
 
+export { frames as readSignalFrames };
+
 function reading(tags, key) {
   const value = tags.get(key);
   if (!Number.isFinite(value)) throw new Error(`缺少帧量测 ${key}`);
@@ -91,6 +93,7 @@ function reading(tags, key) {
 }
 
 // 色差以 8 位 YUV 码值表示（默认 0.15 约合 -64.6 dB，区分 H.264 静止底噪与暗调慢推镜）。连续近似帧组成冻结段，起止均含端点。
+// 指定 cutThreshold 时，复用全幅 yuv444p 的 YDIF，同时收集切点。
 export function blackFreezeDup(filePath, { blackLevel = 32, blackPercent = 98,
   freezeDiff = 0.15, freezeFrames = 3, duplicateDiff = 0, cutThreshold } = {}) {
   range(blackLevel, 0, 255, 'blackLevel', true);
@@ -98,10 +101,9 @@ export function blackFreezeDup(filePath, { blackLevel = 32, blackPercent = 98,
   range(freezeDiff, 0, 255, 'freezeDiff');
   range(freezeFrames, 2, Infinity, 'freezeFrames', true);
   range(duplicateDiff, 0, 255, 'duplicateDiff');
-  if (cutThreshold !== undefined) range(cutThreshold, 0, 255, 'cutThreshold');
+  if (cutThreshold !== undefined) range(cutThreshold, 0, 255, 'threshold');
   return measure('blackFreezeDup', 'frames', async () => {
-    const black = [], duplicates = [], freezes = [];
-    const cuts = cutThreshold === undefined ? null : [];
+    const black = [], duplicates = [], freezes = [], cuts = [];
     let start = 0, last = -1;
     function close(end) {
       if (end - start + 1 >= freezeFrames) freezes.push([start, end]);
@@ -109,15 +111,15 @@ export function blackFreezeDup(filePath, { blackLevel = 32, blackPercent = 98,
     await frames(filePath, `format=yuv444p,blackframe=amount=0:threshold=${blackLevel},signalstats`, (n, tags) => {
       if (reading(tags, 'lavfi.blackframe.pblack') >= blackPercent) black.push(n);
       const ydif = reading(tags, 'lavfi.signalstats.YDIF');
-      if (cuts && n > 0 && ydif > cutThreshold) cuts.push(n);
       const diff = Math.max(ydif, reading(tags, 'lavfi.signalstats.UDIF'), reading(tags, 'lavfi.signalstats.VDIF'));
       if (n > 0 && diff <= duplicateDiff) duplicates.push(n);
       if (n > 0 && diff > freezeDiff) { close(n - 1); start = n; }
+      if (cutThreshold !== undefined && n > 0 && ydif > cutThreshold) cuts.push(n);
       last = n;
     });
     close(last);
     return { value: { blackFrames: black.length, freezeSegments: freezes.length, duplicateFrames: duplicates.length },
-      details: { black, freezes, duplicates, ...(cuts && { cuts }) } };
+      details: { black, freezes, duplicates, ...(cutThreshold === undefined ? {} : { cuts }) } };
   });
 }
 

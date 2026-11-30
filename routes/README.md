@@ -66,7 +66,7 @@
 | `audio/`、`assets/`、`fonts/`、`media/` | 《北冥》的声音工程、底板与纸纹、字体子集（OFL）、样片与参考帧 | 只读；新素材放作品目录 |
 | `site/` | 作品站源码 | 由作品站维护者改 |
 
-**命名**（D04、D13）：对外只用「北冥风格路线 · WebGL 三渲二」「北冥原生 · BNE」「北冥代码动画风格 · 86 式」「北冥光追 · 物理路径追踪」，产品名不带 RTX。上游项目名（RAEA、ThreeRT、两套风格库名）在技术说明、署名与许可说明里如实写，例如「基于 RAEA 原生运行时（FSL-1.1-ALv2）」「基于 ThreeRT 路径追踪运行时（MIT）」；不得当我方的产品名、路线名、目录名或文件名。已有内部目录 `examples/raea/`、`docs/raea/`、npm 命令 `raea:*` 与变量 `RAEA_BIN` 沿用上游项目名。来源与许可见 [THIRD-PARTY.md](../THIRD-PARTY.md)。
+**命名**（D04、D13）：对外只用「北冥风格路线 · WebGL 三渲二」「北冥原生 · BNE」「北冥代码动画风格 · 86 式」「北冥光追 · 物理路径追踪」，产品名不带 RTX。上游项目名（RAEA、ThreeRT、两套风格库名）在技术说明、署名与许可说明里如实写，例如「基于 RAEA 原生运行时（FSL-1.1-ALv2）」「基于 ThreeRT 路径追踪运行时（MIT）」；不得当我方的产品名、路线名、目录名或文件名。已有内部目录 `examples/raea/`、`docs/raea/`和环境变量 `RAEA_BIN` 沿用上游项目名。来源与许可见 [THIRD-PARTY.md](../THIRD-PARTY.md)。
 
 ## 常用命令
 
@@ -74,7 +74,7 @@
 npm run new -- <a|b|c|d> <名字> [--title 片名] [--dry-run] [--json] # 新建作品，打印下一步
 npm run check:repo                       # 仓库规范检查（只读）；--only core、--json、--list、--strict
 npm run cases:list && npm run cases:check  # C 的案例目录与快照校验
-npm run build                            # 重建《北冥》样片（A）
+npm run beiming:build                    # 重建《北冥》样片（A）
 ```
 
 每个命令加 `--help` 看用法；已接入命令约定的命令（`new`、`check:repo`、`film`）的 `--help` 不执行任何操作，完整清单见 [docs/CLI.md](../docs/CLI.md) 第 9 节。
@@ -82,7 +82,7 @@ npm run build                            # 重建《北冥》样片（A）
 ## 多代理协作
 
 1. **写入范围不重叠**：开工前给每个代理分唯一的写入范围（某个 `films/<名字>/`、某条路线的 `routes/<路线>/`、`engine/` 下的某个新模块）。两个任务碰同一文件就拆分或串行，不用后写覆盖前写。
-2. **共享入口归集成负责人**：根目录的 `README.md`、`AGENTS.md`、`ROUTES.md`、本指引与 `routes.json` 由集成负责人统一改；代理在汇报里写修改建议。
+2. **共享入口归集成负责人**：根目录的 `README.md`、`AGENTS.md`、本指引与 `routes.json` 由集成负责人统一改；代理在汇报里写修改建议。
 3. **改共享契约先对齐**：`film.json` 字段、页面约定、`engine/` 已有接口要改，先通知集成负责人统一字段与版本，再改消费者。
 4. **证据分路线**：A 的 WebGL / 离屏数据、B 的原生设备与编码器、C 的历史成片、D 的光追硬件与帧哈希互不代替；没在 Windows / 5090 上重跑，就不写成 5090 验证。
 5. **许可不可移除**：`cases/licenses/`、`cases/vendor/` 里的许可证与署名、`THIRD-PARTY.md` 列出的义务都保留；不把第三方代码复制进 `engine/` 或 `routes/`，借鉴方法写明来源路径。

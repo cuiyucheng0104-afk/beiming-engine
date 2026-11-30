@@ -6,8 +6,8 @@
 //! 清单 `pack.json`、几何文件（GLB）、实例表（u32）、每帧状态表（f32），全部校验；选一帧建成内核的 `World`，
 //! 再走现有的 `scene::build`。读入方是信任边界：一切错都报成带错误码的 `PackError`，不 panic、不越界读。
 //!
-//! 只做到「读对、读全、读不对就报清楚」。图案节点与灯光链接照契约逐字段解析、校验，留在 `Pack` 里，**不生效**
-//! （统计里列在 `notApplied`）。没登记参数的三种闭包、正交相机、动态网格、材质逐帧表都报 `contract.unsupported-input`。
+//! 只做到「读对、读全、读不对就报清楚」。图案节点照契约逐字段解析、校验，编成图案节点表（`pattern_table`），内核在材质求值时
+//! 照 Cycles 的 svm_bevel、svm_ao 与两个算式求值（shader.wgsl `shader_eval_pattern`）。灯光链接与分灯组生效：见 `Pack::light_links`、`Pack::lightgroups`。没登记参数的三种闭包、正交相机、动态网格、材质逐帧表都报 `contract.unsupported-input`。
 
 use crate::{desc, scene, world};
 use anyhow::Result;
@@ -220,21 +220,72 @@ fn rel_path(v: &Value, at: &str, ext: &str) -> R<String> {
 
 // ------------------------------------------------------------------------------------------ 读出来的包
 
-/// 材质参数（参数登记表：`baseColor`、`metallic`、`roughness`）；`mix` 的 `set` 只列其中几个。
+/// 材质参数（参数登记表：`baseColor`、`metallic`、`roughness`，可选的 `emissionColor`、`emissionStrength`）；`mix` 的 `set` 只列其中几个。
+/// 自发光两项只读、只校验，这一版不着色。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Params {
     pub base_color: Option<[f64; 3]>,
     pub metallic: Option<f64>,
     pub roughness: Option<f64>,
+    pub emission_color: Option<[f64; 3]>,
+    pub emission_strength: Option<f64>,
 }
 
-/// 一个图案节点（节点登记表的四种）。只读、只校验，这一版不求值。
+/// 一个图案节点（节点登记表的四种）。读入时校验，`pattern_table` 编成内核的图案节点表。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Node {
     Bevel { radius: f64, samples: u64 },
     Ao { distance: f64, samples: u64, only_local: bool, out: String },
     Smoothstep { input: String, edges: [f64; 2], out: String },
     Mix { by: String, set: Params },
+}
+
+/// 图案节点表（内核 pathtrace.wgsl `pattern_node_at`、shader.wgsl `shader_eval_pattern`）：每个节点两个 vec4。
+/// 第一个按 u32 读：x 节点种类，其余见下面各种类；第二个按 f32 读。值名编成材质内的下标（0 到 `PATTERN_VALUES` − 1）。
+///   倒角      [PATTERN_BEVEL, 采样数, 0, 0]          [半径, 0, 0, 0]
+///   遮蔽      [PATTERN_AO, 采样数, 输出, onlyLocal]   [探测距离, 0, 0, 0]
+///   平滑阶梯  [PATTERN_SMOOTHSTEP, 输入, 输出, 0]     [e0, e1, 0, 0]
+///   混合      [PATTERN_MIX, 系数, 设了哪几个, 粗糙度的位]  [底色 r, g, b, 金属度]（「设了哪几个」：第 0 位底色、第 1 位金属度、第 2 位粗糙度）
+pub const PATTERN_NODE_VEC4: u32 = 2;
+pub const PATTERN_BEVEL: u32 = 1;
+pub const PATTERN_AO: u32 = 2;
+pub const PATTERN_SMOOTHSTEP: u32 = 3;
+pub const PATTERN_MIX: u32 = 4;
+/// 一个材质里最多几个值名（内核里存它们的数组长度）。
+pub const PATTERN_VALUES: usize = 8;
+
+/// 一个材质的图案节点编成图案节点表的若干项（每个节点 `PATTERN_NODE_VEC4` 个 vec4）。值名超过 `PATTERN_VALUES` 个时报
+/// `contract.unsupported-input`。`in`、`by` 都已由读入时的 SP13 保证指向前面节点的 `out`。
+pub fn pattern_table(m: &Material, at: &str) -> R<Vec<[u32; 4]>> {
+    let mut names: Vec<&str> = vec![];
+    let slot = |names: &Vec<&str>, n: &str| names.iter().position(|x| *x == n).expect("SP13 已校验") as u32;
+    let mut t = vec![];
+    for node in &m.pattern {
+        let f = |x: f64| (x as f32).to_bits();
+        let (a, b) = match node {
+            Node::Bevel { radius, samples } => ([PATTERN_BEVEL, *samples as u32, 0, 0], [f(*radius), 0, 0, 0]),
+            Node::Ao { distance, samples, only_local, out } => {
+                names.push(out);
+                ([PATTERN_AO, *samples as u32, slot(&names, out), *only_local as u32], [f(*distance), 0, 0, 0])
+            }
+            Node::Smoothstep { input, edges, out } => {
+                let i = slot(&names, input);
+                names.push(out);
+                ([PATTERN_SMOOTHSTEP, i, slot(&names, out), 0], [f(edges[0]), f(edges[1]), 0, 0])
+            }
+            Node::Mix { by, set } => {
+                let c = set.base_color.unwrap_or([0.0; 3]);
+                let mask = set.base_color.is_some() as u32 | (set.metallic.is_some() as u32) << 1 | (set.roughness.is_some() as u32) << 2;
+                ([PATTERN_MIX, slot(&names, by), mask, f(set.roughness.unwrap_or(0.0))], [f(c[0]), f(c[1]), f(c[2]), f(set.metallic.unwrap_or(0.0))])
+            }
+        };
+        if names.len() > PATTERN_VALUES {
+            return Err(fail(UNSUPPORTED, at, format!("材质 {} 的图案节点有 {} 个值名，内核最多 {PATTERN_VALUES} 个", m.name, names.len())));
+        }
+        t.push(a);
+        t.push(b);
+    }
+    Ok(t)
 }
 
 #[derive(Clone, Debug)]
@@ -258,9 +309,9 @@ pub struct Light {
     pub kind: LightKind,
     pub color: [f64; 3],
     pub visible: bool,
-    /// 灯光链接（只读、只校验，不生效）。
+    /// 灯光链接（`Pack::light_links`）。
     pub link: Option<Vec<String>>,
-    /// 分灯组名（不写时就是灯名；只读，不生效）。
+    /// 分灯组名（不写时就是灯名；`Pack::lightgroups`）。
     pub group: String,
 }
 
@@ -632,7 +683,7 @@ fn table(v: &Value, at: &str) -> R<Table> {
 
 fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
     let o = object(v, at)?;
-    only(o, at, &["baseColor", "metallic", "roughness"])?;
+    only(o, at, &["baseColor", "metallic", "roughness", "emissionColor", "emissionStrength"])?;
     if min_one && o.is_empty() {
         return Err(bad(at, "至少要有 1 个参数"));
     }
@@ -640,6 +691,8 @@ fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
         base_color: o.get("baseColor").map(|c| rgb(c, &join(at, "baseColor"), true)).transpose()?,
         metallic: o.get("metallic").map(|x| unit(x, &join(at, "metallic"))).transpose()?,
         roughness: o.get("roughness").map(|x| unit(x, &join(at, "roughness"))).transpose()?,
+        emission_color: o.get("emissionColor").map(|c| rgb(c, &join(at, "emissionColor"), false)).transpose()?,
+        emission_strength: o.get("emissionStrength").map(|x| non_negative(x, &join(at, "emissionStrength"))).transpose()?,
     })
 }
 
@@ -1133,6 +1186,9 @@ pub fn read_glb(bytes: &[u8], meshes: &[Mesh]) -> R<(Vec<world::Geometry>, usize
 /// 上面的式子有前提：Blender 一侧同步给 Cycles 的 strength = 灯色 × energy × 2^exposure（开色温时还乘色温色），所以这里
 /// 假定灯的曝光为 0、不开色温、normalize 开、面光是矩形（不是圆、椭圆）、灯矩阵不带缩放（Cycles 的面积会乘缩放）。
 /// 这些前提由导出器保证，读入器不查。
+/// 平行光的张角（全角，度）：场景包契约没有这个字段，取 Blender 新建灯的默认值（DNA_light_types.h 的 `sun_angle = DEG2RADF(0.526f)`）。
+pub const SUN_ANGLE_DEG: f32 = 0.526;
+
 pub fn kernel_light(l: &Light, watts: f64) -> desc::Light {
     let color = l.color.map(|c| c as f32);
     match l.kind {
@@ -1149,11 +1205,79 @@ pub fn kernel_light(l: &Light, watts: f64) -> desc::Light {
             visible: l.visible,
         },
         LightKind::Point { .. } => desc::Light::Point { color, cast_shadow: true, intensity: (watts / (4.0 * std::f64::consts::PI)) as f32, radius: 0.0, range: 0.0, volumetric_scattering: 1.0, specular_scale: 1.0 },
-        LightKind::Sun { irradiance, .. } => desc::Light::Directional { color, cast_shadow: true, intensity: irradiance as f32, angular_diameter: 0.0, volumetric_scattering: 1.0, specular_scale: 1.0 },
+        LightKind::Sun { irradiance, .. } => desc::Light::Directional { color, cast_shadow: true, intensity: irradiance as f32, angular_diameter: SUN_ANGLE_DEG, volumetric_scattering: 1.0, specular_scale: 1.0 },
     }
 }
 
+/// 灯光链接的接收者集合号只到这个数（灯记录的成员掩码是 32 位；Cycles 到 63）。
+pub const MAX_RECEIVER_SET: u32 = 31;
+/// 物体的阴影终止几何偏移：Blender 新建物体的默认值（scene/object.cpp:91-92；标准答案机没改这项设置）。
+pub const SHADOW_TERMINATOR_GEOMETRY_OFFSET: f32 = 0.1;
+
+/// 灯光链接照 Blender 的建法（source/blender/depsgraph/intern/depsgraph_light_linking.cc 的 `LinkingData::link_object`、
+/// `end_build`、`EmitterSetMembership::get_mask`）落成的两样：每一行实例的接收者集合号，与每盏灯的成员掩码。
+pub struct LightLinks {
+    /// 按实例行：接收者集合号，0 是不在任何灯的链接名单里（Blender 的 `LightSet::DEFAULT_ID`）。
+    pub receiver_set: Vec<u32>,
+    /// 按灯：第 s 位是 1，集合号为 s 的接收者受它照。没写链接的灯全 1（`LIGHT_LINK_MASK_ALL`）。
+    pub membership: Vec<u32>,
+}
+
 impl Pack {
+    /// 分灯组：组名按它在灯清单里第一次出现的次序，下标就是灯组槽位（输出通道 `lightgroup:<名>` 也按这个次序）。
+    pub fn lightgroups(&self) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for l in &self.lights {
+            if !out.contains(&l.group) {
+                out.push(l.group.clone());
+            }
+        }
+        out
+    }
+    /// 第 `j` 盏灯的灯组槽位。
+    pub fn lightgroup_slot(&self, j: usize) -> u32 {
+        self.lightgroups().iter().position(|g| *g == self.lights[j].group).unwrap_or(scene::LIGHTGROUP_SLOT_NONE as usize) as u32
+    }
+    /// 灯光链接。每盏写了链接的灯是一个「链接集合」（它名单里的实体）；一行实例的集合是「把它列进名单的那些灯」（只有包含，
+    /// 没有排除），相同的集合合成一个号，从 1 起按实例行的次序编；灯的成员掩码是名单里有它的那些集合号（一个都没有时视为全部，
+    /// Blender 的 `get_mask`）。集合号超过 `MAX_RECEIVER_SET` 报 `contract.unsupported-input`。
+    pub fn light_links(&self) -> std::result::Result<LightLinks, PackError> {
+        let linked: Vec<usize> = (0..self.lights.len()).filter(|&j| self.lights[j].link.is_some()).collect();
+        let mut sets: Vec<u64> = vec![];
+        let mut receiver_set = vec![0u32; self.rows.len()];
+        for (i, name) in self.names.iter().enumerate().take(self.rows.len()) {
+            let mut include = 0u64;
+            for (k, &j) in linked.iter().enumerate() {
+                if self.lights[j].link.as_ref().is_some_and(|ls| ls.iter().any(|pat| link_matches(pat, name))) {
+                    include |= 1 << k;
+                }
+            }
+            if include == 0 {
+                continue;
+            }
+            let id = match sets.iter().position(|s| *s == include) {
+                Some(at) => at + 1,
+                None => {
+                    sets.push(include);
+                    sets.len()
+                }
+            };
+            if id as u32 > MAX_RECEIVER_SET {
+                return Err(fail(UNSUPPORTED, "lights", format!("灯光链接要 {id} 个接收者集合，内核的成员掩码只有 32 位（集合号到 {MAX_RECEIVER_SET}）")));
+            }
+            receiver_set[i] = id as u32;
+        }
+        let membership = (0..self.lights.len())
+            .map(|j| match linked.iter().position(|&x| x == j) {
+                None => u32::MAX,
+                Some(k) => {
+                    let m = sets.iter().enumerate().filter(|(_, s)| *s >> k & 1 == 1).fold(0u32, |m, (at, _)| m | 1 << (at + 1));
+                    if m == 0 { u32::MAX } else { m }
+                }
+            })
+            .collect();
+        Ok(LightLinks { receiver_set, membership })
+    }
     /// 第 `k` 帧这盏灯的功率：灯表有 watts 列取表里的，没有取清单里的（契约 5.5）。
     pub fn watts(&self, k: usize, j: usize) -> f64 {
         let t = &self.frames_lights;
@@ -1226,10 +1350,64 @@ fn tri_normal(p: [[f64; 3]; 3]) -> [f64; 3] {
 /// 第 `k` 帧建成内核的 `World`。网格、材质、每行实例（一行一个 `Instanced` 物体，矩阵原样进实例表，不经平移-旋转-缩放
 /// 分解）、灯、相机、背景。缩放全为 0 的那一行这一帧不建。灯与相机的物体变换由矩阵分解得来，`build` 之后再按原样的
 /// 矩阵重算一次（矩形纯光、点光、平行光、相机）；只有相机看得见的矩形灯（发光卡片）用分解过的变换。
+/// 法线照 Cycles 的存储精度过一遍（`crate::packed_normal`）。关掉只给负对照用
+pub const CYCLES_NORMAL_PACKING: bool = true;
+
+/// 第 `k` 帧给内核的几何：法线照 Cycles 过一遍存储精度。每个顶点法线编成 `packed_normal` 的码（blender/mesh.cpp:672、:765）；
+/// 只被一行实例用的网格（Cycles 的 `apply_static_transforms`，scene/object.cpp:1172-1238：几何只有一个使用者、没有次表面、
+/// 没有真位移、不细分、不开运动模糊，场景包都满足；变换是恒等时 Object::apply_transform 直接返回）再照 `Mesh::apply_transform`
+/// 把码烘进世界空间（解码、乘逆转置、归一化、再编码）。内核拿到的是 SIMD 版解码出来的法线（Cycles 在处理器上取法线用它）。
+/// 内核仍按实例矩阵在渲染时变换法线，所以烘过的世界空间法线 nw 换回模型空间存：n′ = normalize(Lᵀ·nw)（L 是实例矩阵的线性
+/// 部分），内核的法线矩阵 (L⁻¹)ᵀ 乘回去就是 nw（只差单精度的舍入，远小于编码的步长）。位置不烘（照旧由实例矩阵变换）：
+/// 照 Cycles 把位置也烘进世界空间试过，第 4 级读数只在第四位有效数字上动，没有可见改善
+fn kernel_geometry(p: &Pack, k: usize) -> Vec<world::Geometry> {
+    let mut users = vec![0usize; p.geometry.len()];
+    let mut user = vec![0usize; p.geometry.len()];
+    for (i, r) in p.rows.iter().enumerate() {
+        if let Some(u) = users.get_mut(r[0] as usize) {
+            *u += 1;
+            user[r[0] as usize] = i;
+        }
+    }
+    p.geometry
+        .iter()
+        .enumerate()
+        .map(|(gi, g)| {
+            let mut g = g.clone();
+            if !CYCLES_NORMAL_PACKING {
+                return g;
+            }
+            let m = p.frames_instances.row(k, user[gi]);
+            let l = glam::DMat3::from_cols_array(&[m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]].map(|x| x as f64));
+            let bake = users[gi] == 1 && l.determinant() != 0.0 && m.iter().zip(&[1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]).any(|(a, b)| a != b);
+            // 逆转置的行（transform_direction 按行乘），双精度求再存成单精度
+            let nt = l.inverse().transpose();
+            let ntfm = [0, 1, 2].map(|r| [0, 1, 2].map(|c| nt.col(c)[r] as f32));
+            for n in g.normals.chunks_exact_mut(3) {
+                let mut code = crate::packed_normal::encode([n[0], n[1], n[2]]);
+                if bake {
+                    code = crate::packed_normal::apply_transform(code, ntfm);
+                }
+                let d = crate::packed_normal::decode_simd(code);
+                let out = if bake {
+                    let v = (l.transpose() * glam::DVec3::new(d[0] as f64, d[1] as f64, d[2] as f64)).normalize();
+                    [v.x as f32, v.y as f32, v.z as f32]
+                } else {
+                    d
+                };
+                n.copy_from_slice(&out);
+            }
+            g
+        })
+        .collect()
+}
+
 pub fn world_at(p: &Pack, k: usize, size: (u32, u32)) -> Result<world::World> {
     let mut w = world::World::default();
-    for (i, g) in p.geometry.iter().enumerate() {
-        w.set_geometry(1 + i as u32, g.clone())?;
+    // 镜像件的镜像位由 `build` 写进物体扩展表，镜像件与原件共用网格（STRUCTURES 第 56 条）
+    w.mirror_flag_by_caller = true;
+    for (i, g) in kernel_geometry(p, k).into_iter().enumerate() {
+        w.set_geometry(1 + i as u32, g)?;
     }
     for (i, m) in p.materials.iter().enumerate() {
         let c = m.params.base_color.unwrap_or([0.8; 3]).map(|x| x as f32);
@@ -1312,8 +1490,19 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
         w.settings.preset = name.to_string();
     }
     let mut sc = scene::build(&w, Path::new("."), presets, overrides)?;
+    // 图案节点表：每个带图案节点的材质一段，材质记录的 pattern_first、pattern_count 指过去（以节点计）
+    for (i, m) in p.materials.iter().enumerate().filter(|(_, m)| !m.pattern.is_empty()) {
+        let t = pattern_table(m, &format!("materials[{i}].pattern"))?;
+        if let Some(&slot) = sc.retained.materials.get(&(1 + i as u32)) {
+            let g = &mut sc.materials[slot as usize];
+            g.pattern_first = sc.patterns.len() as u32 / PATTERN_NODE_VEC4;
+            g.pattern_count = m.pattern.len() as u32;
+            sc.patterns.extend(t);
+        }
+    }
     let aspect = size.0 as f64 / size.1.max(1) as f64;
     sc.camera = scene::camera_data(p.camera_matrix(k), &p.camera_desc(k, aspect));
+    let links = p.light_links()?;
     let light0 = row_id(p.rows.len());
     for (slot, id) in sc.retained.light_nodes.clone().iter().enumerate() {
         let Some(j) = id.checked_sub(light0).map(|j| j as usize).filter(|j| *j < p.lights.len()) else { continue };
@@ -1325,6 +1514,8 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
             gl.pos = [0.0, 0.0, 0.0, 0.0];
             gl.dir = [d.x, d.y, d.z, gl.dir[3]];
         }
+        gl.cy[2] = links.membership[j];
+        gl.cy[3] = (gl.cy[3] & !scene::LIGHTGROUP_SLOT_MASK) | p.lightgroup_slot(j);
         sc.lights[slot] = gl;
     }
 
@@ -1334,13 +1525,16 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
         let id = row_id(i);
         let name = format!("{}#{i}", p.names[i]);
         let g = &p.geometry[r[0] as usize];
-        // 内核的三角形 t：共享网格的实例（不镜像的）在模型空间的池里按实例矩阵变；镜像的在建场景时就平铺好了
+        // 内核的三角形 t：共享网格的实例（镜像的也是）在模型空间的池里按实例矩阵变；镜像的实例内核按物体扩展表的镜像位把
+        // 几何法线取反（shader.wgsl `shader_setup_from_hit`），这里照样换成第 2、3 个顶点对调的次序。发光、玻璃这类在建场景时
+        // 平铺（镜像的已换绕序）
+        let flips = r[3] == 1;
         let (object, drawn, kernel_tri): (Option<u32>, bool, Box<dyn Fn(usize) -> [Vec3A; 3]>) = match sc.retained.instanced(id) {
             Some(ip) if ip.mesh.is_some() => {
                 let inst = &sc.instances[ip.first as usize];
                 let first = sc.meshes[ip.mesh.unwrap_or(0) as usize].first as usize;
                 let pool = &sc.pool_tris;
-                (Some(ip.object), !inst.hidden, Box::new(move |t| inst.tri(&pool[first + t])))
+                (Some(ip.object), !inst.hidden, Box::new(move |t| { let [a, b, c] = inst.tri(&pool[first + t]); if flips { [a, c, b] } else { [a, b, c] } }))
             }
             _ => match sc.tri_nodes.iter().find(|n| n.0 == name) {
                 Some(&(_, start, _)) => {
@@ -1370,11 +1564,35 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
         if let Some(o) = object.filter(|o| (*o as usize) < ext.len()) {
             ext[o as usize].entity_id = r[2] as f32;
             ext[o as usize].object_flag = if r[3] == 1 { scene::SD_OBJECT_NEGATIVE_SCALE } else { 0 };
+            ext[o as usize].receiver_light_set = links.receiver_set[i];
+            // 场景包的网格都带逐角法线，照平滑着色算（标准答案机导入时全部 use_smooth）
+            ext[o as usize].shadow_terminator_geometry_offset = SHADOW_TERMINATOR_GEOMETRY_OFFSET;
         }
         placed.push(Placed { row: i, object, drawn, triangles: if drawn { g.indices.len() / 3 } else { 0 }, probe });
     }
     sc.object_ext = ext;
     Ok(Built { scene: sc, placed })
+}
+
+/// 北冥：第 `k` 帧的 motion 要的东西（输出通道契约 5.6）。另一帧取第 k + 1 帧，第 k 帧是最后一帧时取第 k − 1 帧（向后差分），
+/// 只有一帧的包返回 None（motion 全 0）；最后一帧按场景包的帧号（`frames.count`）判，不看镜头的 `out`。每个这一帧画出来的
+/// 实例行：它在内核物体表里的下标 → 两帧实例矩阵给出的刚体变换，另一帧里被隐藏的是 None（motion 写 0，见 `motion::rigid`）；
+/// 两行落到同一个物体上时分不出命中的是哪一行，报错。
+pub fn motion_step(p: &Pack, k: usize, size: (u32, u32), b: &Built) -> Result<Option<crate::motion::Step>> {
+    let Some(g) = (if k + 1 < p.count { Some(k + 1) } else { k.checked_sub(1) }) else { return Ok(None) };
+    let aspect = size.0 as f64 / size.1.max(1) as f64;
+    let cam = |f: usize| {
+        let t = &p.frames_camera;
+        crate::motion::Cam::new(p.camera_matrix(f), t.field(t.row(f, 0), "fovY").map_or(1.0, |x| x[0] as f64), aspect)
+    };
+    let mut objects = HashMap::new();
+    for x in b.placed.iter().filter(|x| x.drawn) {
+        let Some(o) = x.object else { continue };
+        if objects.insert(o, crate::motion::rigid(p.instance_matrix(k, x.row), p.instance_matrix(g, x.row))).is_some() {
+            return Err(anyhow::anyhow!("实例表第 {} 行与另一行落到了内核的同一个物体 {o} 上，motion 分不出命中的是哪一行", x.row));
+        }
+    }
+    Ok(Some(crate::motion::Step { here: cam(k), there: cam(g), forward: g > k, objects }))
 }
 
 // ------------------------------------------------------------------------------------------ 统计与核对记录
@@ -1413,7 +1631,9 @@ pub fn info(p: &Pack, k: usize, b: &Built) -> Value {
         "patternNodes": p.materials.iter().map(|m| m.pattern.len()).sum::<usize>(),
         "lightLinks": linked.len(),
         "zeroCornerNormals": p.zero_normals,
-        "notApplied": { "pattern": patterned, "lightLinks": linked, "lightGroups": p.lights.iter().map(|l| json!({ "light": l.name, "group": l.group })).collect::<Vec<_>>() },
+        "patternMaterials": patterned,
+        "notApplied": { "pattern": [] },
+        "lightGroups": p.lightgroups(),
         "kernel": { "objects": b.scene.objects.len() / b.scene.object_stride(), "flatTriangles": b.scene.tris.len(), "instances": b.scene.instances.len(), "lights": b.scene.lights.len() },
     })
 }
@@ -1465,6 +1685,60 @@ mod tests {
         assert_eq!(p.lights[1].group, "bulb");
     }
 
+    /// 图案节点表：值名编成下标、数照原样（f32 的位）进表，四个种类号与每个节点的 vec4 数两侧相同；值名太多报不支持。
+    #[test]
+    fn pattern_nodes_compile_to_the_kernels_table() {
+        let mut v = manifest();
+        v["materials"][0]["pattern"] = json!([
+            { "node": "bevel", "radius": 0.0035, "samples": 4, "out": "normal" },
+            { "node": "ao", "distance": 0.006, "samples": 8, "onlyLocal": true, "out": "ao" },
+            { "node": "smoothstep", "in": "ao", "edges": [0.52, 0.88], "out": "line" },
+            { "node": "mix", "by": "line", "set": { "baseColor": [0.76, 0.76, 0.74], "roughness": 0.36 } }]);
+        let p = parse_manifest(&v).unwrap();
+        let t = pattern_table(&p.materials[0], "materials[0].pattern").unwrap();
+        let f = |x: f32| x.to_bits();
+        assert_eq!(t, vec![
+            [PATTERN_BEVEL, 4, 0, 0], [f(0.0035), 0, 0, 0],
+            [PATTERN_AO, 8, 0, 1], [f(0.006), 0, 0, 0],
+            [PATTERN_SMOOTHSTEP, 0, 1, 0], [f(0.52), f(0.88), 0, 0],
+            [PATTERN_MIX, 1, 0b101, f(0.36)], [f(0.76), f(0.76), f(0.74), 0],
+        ]);
+        let wgsl = include_str!("../shaders/pathtrace.wgsl");
+        for (name, n) in [("PATTERN_NODE_VEC4", PATTERN_NODE_VEC4), ("PATTERN_BEVEL", PATTERN_BEVEL), ("PATTERN_AO", PATTERN_AO), ("PATTERN_SMOOTHSTEP", PATTERN_SMOOTHSTEP), ("PATTERN_MIX", PATTERN_MIX), ("PATTERN_VALUES", PATTERN_VALUES as u32)] {
+            assert!(wgsl.contains(&format!("const {name}: u32 = {n}u;")), "{name}: pathtrace.wgsl 与 pack.rs 不同");
+        }
+        // 9 个值名：超过内核的数组长度
+        let mut many = vec![json!({ "node": "ao", "distance": 0.1, "samples": 1, "onlyLocal": false, "out": "a0" })];
+        for k in 1..9 {
+            many.push(json!({ "node": "smoothstep", "in": format!("a{}", k - 1), "edges": [0, 1], "out": format!("a{k}") }));
+        }
+        v["materials"][0]["pattern"] = json!(many);
+        let p = parse_manifest(&v).unwrap();
+        assert_eq!(pattern_table(&p.materials[0], "materials[0].pattern").unwrap_err().code, UNSUPPORTED);
+    }
+
+    #[test]
+    fn light_links_and_groups_follow_blender() {
+        let mut v = manifest();
+        v["lights"][1]["link"] = json!(["kit.b"]);
+        v["lights"][2]["group"] = json!("key");
+        let mut p = parse_manifest(&v).unwrap();
+        p.names = vec!["kit.a".into(), "kit.b".into(), "ground".into()];
+        p.rows = vec![[0; 4]; 3];
+        // kit.a 只在 key 的名单里（集合 1），kit.b 在 key 与 bulb 的名单里（集合 2），ground 不在任何名单里（集合 0）
+        let l = p.light_links().unwrap();
+        assert_eq!(l.receiver_set, [1, 2, 0]);
+        assert_eq!(l.membership, [0b110, 0b100, u32::MAX]);
+        // 组名按第一次出现的次序；sun 并进 key 那一组
+        assert_eq!(p.lightgroups(), ["key", "bulb"]);
+        assert_eq!((0..3).map(|j| p.lightgroup_slot(j)).collect::<Vec<_>>(), [0, 1, 0]);
+        // 集合号超过 31 不收
+        p.lights = (0..33).map(|k| Light { link: Some(vec![format!("e{k}")]), ..p.lights[0].clone() }).collect();
+        p.names = (0..33).map(|k| format!("e{k}")).collect();
+        p.rows = vec![[0; 4]; 33];
+        assert_eq!(p.light_links().err().map(|e| e.code), Some(UNSUPPORTED));
+    }
+
     fn err_of(f: impl FnOnce(&mut Value)) -> PackError {
         let mut v = manifest();
         f(&mut v);
@@ -1502,6 +1776,20 @@ mod tests {
         v["instances"]["names"] = json!(["kit.ab", "kit.a"]);
         assert!(parse_manifest(&v).is_ok(), "kit.ab 不以「kit.a.」开头，两个都是叶子");
         assert_eq!(err_of(|v| { v["camera"].as_object_mut().unwrap().remove("sensorHeight"); }).at, "camera.sensorHeight");
+    }
+
+    #[test]
+    fn emission_params_are_read_not_shaded() {
+        let mut v = manifest();
+        v["materials"][0]["params"]["emissionColor"] = json!([2, 1, 0]);
+        v["materials"][0]["params"]["emissionStrength"] = json!(3);
+        v["materials"][0]["pattern"][1]["set"]["emissionStrength"] = json!(0.5);
+        let p = parse_manifest(&v).unwrap();
+        assert_eq!((p.materials[0].params.emission_color, p.materials[0].params.emission_strength), (Some([2.0, 1.0, 0.0]), Some(3.0)));
+        let e = err_of(|v| v["materials"][0]["params"]["emissionStrength"] = json!(-1));
+        assert_eq!((e.code, e.at.as_str()), (BAD_VALUE, "materials[0].params.emissionStrength"));
+        let e = err_of(|v| v["materials"][0]["params"]["emissionColor"] = json!([0.2, -0.1, 0.5]));
+        assert_eq!((e.code, e.at.as_str()), (BAD_VALUE, "materials[0].params.emissionColor[1]"));
     }
 
     /// 一个带一个三角形的 GLB（JSON 块加二进制块），用来测几何的读法与越界检查。
@@ -1620,6 +1908,31 @@ mod tests {
         assert_eq!(b.placed.iter().map(|x| (x.drawn, x.triangles)).collect::<Vec<_>>(), vec![(true, 1), (false, 0)]);
     }
 
+    #[test]
+    fn normals_take_cycles_storage_precision() {
+        use crate::packed_normal::{apply_transform, decode_simd, encode};
+        // 两行共用一个网格：只编码再解码，朝 +z 的法线解码后偏开约 2^-16
+        let p = pack(0, false);
+        let g = kernel_geometry(&p, 0);
+        for (a, b) in p.geometry[0].normals.chunks_exact(3).zip(g[0].normals.chunks_exact(3)) {
+            assert_eq!(b, decode_simd(encode([a[0], a[1], a[2]])));
+            assert_ne!(a, b);
+        }
+        // 只剩一行、绕 x 转 90°：码烘进世界空间，存回模型空间，实例矩阵乘回去等于世界空间的码解出来的法线
+        let mut p = pack(0, false);
+        p.rows.truncate(1);
+        let m = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        p.frames_instances.data[..16].copy_from_slice(&m.to_cols_array());
+        let g = kernel_geometry(&p, 0);
+        let r = glam::Mat3::from_mat4(m);
+        let ntfm = [0, 1, 2].map(|i| [0, 1, 2].map(|j| r.col(j)[i]));
+        for (a, b) in p.geometry[0].normals.chunks_exact(3).zip(g[0].normals.chunks_exact(3)) {
+            let want = decode_simd(apply_transform(encode([a[0], a[1], a[2]]), ntfm));
+            let got = r * Vec3::from_slice(b);
+            assert!((got - Vec3::from(want)).abs().max_element() < 1e-6, "{got:?} ≠ {want:?}");
+        }
+    }
+
     /// 景深：内核算出的孔径直径等于契约 5.11 的 sensorHeight ÷ (2 tan(fovY / 2)) ÷ fstop，画面宽高比变了也一样。
     #[test]
     fn the_aperture_is_the_contracts() {
@@ -1679,6 +1992,17 @@ mod tests {
         assert!((by_type(1.0) / (60.0 / (4.0 * std::f64::consts::PI)) - 1.0).abs() < 1e-6, "点光取第 1 帧的 60 瓦");
         let ip = b.scene.retained.instanced(row_id(1)).unwrap();
         assert_eq!(b.scene.instances[ip.first as usize].world.w_axis, glam::Vec4::new(1.0, 2.0, 0.0, 1.0));
+        // motion：第 1 帧里把第 1 行藏起来（左上 3×3 九个数全 0，平移留着）。第 0 帧对第 1 帧，第 1 行那一项没有定义，第 0 行照常
+        for x in &mut p.frames_instances.data[48..48 + 12] {
+            *x = 0.0;
+        }
+        let b0 = build(&p, 0, (64, 32), None, &presets(), None).unwrap();
+        let s = motion_step(&p, 0, (64, 32), &b0).unwrap().unwrap();
+        let obj = |r: usize| b0.placed[r].object.unwrap();
+        assert!(s.forward && s.objects[&obj(0)].is_some() && s.objects[&obj(1)].is_none(), "{:?}", s.objects);
+        // 第 1 帧是场景包的最后一帧：向后差分
+        let b1 = build(&p, 1, (64, 32), None, &presets(), None).unwrap();
+        assert!(!motion_step(&p, 1, (64, 32), &b1).unwrap().unwrap().forward);
     }
 
     /// 查「只列叶子实体」（SP14）的耗时与名字总长度成正比：二十万个实例的清单也在几秒内校验完。

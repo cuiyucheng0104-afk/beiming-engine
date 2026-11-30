@@ -5,7 +5,7 @@
 //   stable        《北冥》、作品站、lab、路线模版在用的接口：导出名必须与快照逐个相同（删、改名、新增都要先更新快照）
 //   experimental  新沉淀、还在打磨的画法：只要求模块登记在快照里，导出可以变
 // 新模块必须先登记（默认按 experimental 写进快照，稳定后手工改成 stable）。改了 stable 模块的导出：
-// 确认是有意的，再运行 node tests/engine/lib/api-snapshot.mjs --write 更新快照，并在 CHANGELOG 的 [Unreleased] 记一笔。
+// 确认是有意的，再运行 node tests/engine/lib/api-snapshot.mjs --write 更新快照，并在 changelog.d/ 写一个更新日志片段。
 //
 // 库：listModules(root) / collect(root) / compare(snapshot, current) → { errors[], notes[] }
 // 命令：node tests/engine/lib/api-snapshot.mjs [--write] [--json]   不写参数 = 只比对（不一致 exit 4）
@@ -91,7 +91,7 @@ const cmd = defineCommand({
     for (const n of notes) ctx.log.info(`（experimental，不拦）${n}`);
     if (errors.length) {
       return { error: new CliError('contract.api-snapshot', `engine 导出与快照不一致：\n  ${errors.join('\n  ')}`,
-        { hint: '确认是有意的 API 变化后运行 node tests/engine/lib/api-snapshot.mjs --write，并在 CHANGELOG 的 [Unreleased] 记一笔' }), data: { errors, notes } };
+        { hint: '确认是有意的 API 变化后运行 node tests/engine/lib/api-snapshot.mjs --write，并在 changelog.d/ 写一个更新日志片段' }), data: { errors, notes } };
     }
     ctx.out(`engine 导出与快照一致：${Object.keys(current).length} 个模块`);
     return { data: { errors, notes } };

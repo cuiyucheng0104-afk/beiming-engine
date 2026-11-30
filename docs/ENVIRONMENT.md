@@ -29,6 +29,7 @@ npm run env:doctor -- --route a
 | Python | 3.12 | `.python-version`；`requirements.in` → `requirements.lock`（macOS arm64、Windows x64、Linux x64，带哈希，只用二进制轮子） | `python.interpreter`、`python.packages` |
 | 原生运行时（B 路线） | 0.1.4 | `RAEA_BIN` 指向的安装包里的 `share/raea/VERSION`；可执行文件的 sha256 与 `tools/env/spec.json` 的 `raea.knownBinaries` 按平台登记的已验证构建比对（不同则告警） | `raea.runtime`（`--route b`） |
 | 路径追踪运行时（D 路线） | 0.1.1-beiming.1 | `BEIMING_PT_BIN` 或默认缓存 `~/.cache/beiming/pathtrace/<版本>/bin/threert-render`；可执行文件的 sha256 与 `engine/pathtrace/runtime.lock.json` 按平台锁定值核对 | `pathtrace.runtime`（`--route d`） |
+| Blender（帧源 / 标准答案机 / 资产工具） | 5.2.3（LTS 主锁）；历史参考 4.5.11（另 5090 OIDN 2.3.3 档现用 4.5.16，待对齐，见 [D15 草案](decisions/2026-11-30-blender-version-lock.md)） | `BEIMING_BLENDER`、macOS `/Applications/Blender.app` 或 PATH；可执行文件的 sha256 与 `tools/env/spec.json` 的 `blender.knownBinaries` 按平台登记值核对（未采集或不一致则告警） | `blender.runtime` |
 
 锁文件里的 Python 包：numpy 2.5.4、scipy 1.18.1、numba 0.68.1（llvmlite 0.50.0）、soundfile 0.14.0、soxr 1.1.0、pillow 13.0.0、fonttools 4.68.0、brotli 1.2.1（A 路线字体子集化），以及它们的依赖。完整清单与哈希见 [`requirements.lock`](../requirements.lock)。三个目标平台解析出同一组版本，且都有 Python 3.12 的二进制轮子（`node tools/env/lock.mjs --check` 核对）。在锁定环境里重建《北冥》混音，`out/mix.wav` 的 sha256 是 `aebcb955d73e…`，与 numpy 2.5.3 / numba 0.67.0 的旧环境逐字节相同（2026-11-10，macOS arm64）；各平台的混音金标准由声音链路维护。
 
@@ -206,6 +207,7 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `RAEA_EXPORT_CACHE` | B 路线（原生运行时） | 运行时的导出缓存开关；验收时设 0 | 运行时默认 |
 | `RAEA_BAKE_WORKERS` | B 路线（原生运行时） | 运行时的烘焙并发；逐帧比对时设 1 | 运行时默认 |
 | `BEIMING_PT_BIN` | D 路线（北冥光追） | 路径追踪运行时 `threert-render` 可执行文件的完整路径；版本与 sha256 按 `engine/pathtrace/runtime.lock.json` 核对 | `~/.cache/beiming/pathtrace/<版本>/bin/threert-render`（Windows 下 `.exe`） |
+| `BEIMING_BLENDER` | Blender（帧源 / 标准答案机 / 资产工具） | 指定 Blender 5.2.3 可执行文件的完整路径；版本与 sha256 按 `tools/env/spec.json` 的 `blender` 段核对 | macOS 优先 `/Applications/Blender.app/Contents/MacOS/Blender`，再找 PATH 里的 `blender`；Linux / Windows 找 PATH 里的 `blender` |
 | `LEMO_ANGLE` | C 路线历史复刻 | 风格库甲（`cases/vendor/lemo-opuscar`）渲染核心的 ANGLE 后端，作用同 `BEIMING_ANGLE` | 该库默认 |
 | `PLAYWRIGHT_CHROME` | C 路线历史复刻 | 风格库甲渲染核心的浏览器可执行文件，作用同 `BEIMING_CHROME` | 该库默认 |
 | `RENDER_SLOTS` | C 路线历史复刻 | 整机渲染并发名额：`engine/render`（`--slots` 的默认值）与风格库甲的渲染核心都认 | 不设不限（风格库甲按该库默认） |
@@ -304,7 +306,7 @@ npm run setup
 
 | 入口 | 属主 | 谁在调用 | 替代方案 |
 |---|---|---|---|
-| `build.sh` | P06 | `npm run build`；`tests/production/render-pipeline.test.mjs` | `node tools/film/cli.mjs build . --profile beiming-1040p24`；`build.sh` 留一个版本作兼容壳 |
+| `build.sh` | P06 | `sh build.sh`；`tests/production/render-pipeline.test.mjs` | `node tools/film/cli.mjs build . --profile beiming-1040p24`；`build.sh` 留一个版本作兼容壳 |
 | `audio/build.sh` | P11 | `build.sh` | Python 入口 `audio/build.py`，经 `node tools/env/py.mjs audio/build.py` 调用，由 tools/film 的混音步骤接上 |
 | `engine/render/mux.sh` | P04 | `build.sh`、`engine/render/build.mjs`、`engine/render/native.mjs`、`audio/check.py`、`tests/production/render-pipeline.test.mjs` | `engine/render/lib/mux.mjs`：参数与退出码不变；ffmpeg 经 `FFMPEG` / `FFPROBE` 解析；两遍响度用 ebur128 的结果在 Node 里算；`mux.sh` 改成调用它的薄壳 |
 

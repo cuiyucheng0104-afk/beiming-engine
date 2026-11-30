@@ -11,6 +11,8 @@ pub mod gpu;
 pub mod heap;
 pub mod ltree;
 pub mod merged;
+// 北冥：输出通道 motion（输出通道契约 5.6），宿主一侧用双精度求
+pub mod motion;
 pub mod pack;
 pub mod post;
 pub mod procasset;
@@ -20,6 +22,7 @@ pub mod script;
 pub mod skin;
 pub mod cycles_hash;
 // 北冥：照 Cycles 移植的像素滤波建表
+pub mod packed_normal;
 pub mod pixel_filter;
 pub mod sample;
 pub mod sky;
@@ -707,13 +710,18 @@ fn flatten_instances(sc: &mut scene::Scene) {
         }
         let m = sc.meshes[inst.mesh as usize];
         let first = sc.tris.len() as u32;
+        // 北冥：物体扩展表带镜像位的实例（场景包的镜像件），平铺时照 append_arrays 换绕序（第 2、3 个顶点对调），
+        // 与硬件求交时内核按镜像位把几何法线取反是同一个方向
+        let flip = sc.object_ext.get(inst.object as usize).is_some_and(|e| e.object_flag & scene::SD_OBJECT_NEGATIVE_SCALE != 0);
         for k in m.first..m.first + m.count {
             if let Some(&c) = sc.pool_vcolors.get(k as usize) {
-                scene::put_colors(&mut sc.vcolors, sc.tris.len(), Some(vec![c]));
+                scene::put_colors(&mut sc.vcolors, sc.tris.len(), Some(vec![if flip { [c[0], c[2], c[1]] } else { c }]));
             }
-            sc.tris.push(inst.tri(&sc.pool_tris[k as usize]));
+            let [a, b, c] = inst.tri(&sc.pool_tris[k as usize]);
+            sc.tris.push(if flip { [a, c, b] } else { [a, b, c] });
             sc.tri_flags.push(scene::instance_tri_flags(&inst, &sc.pool_attrs[k as usize], &sc.materials));
-            sc.attrs.push(scene::instance_attr(&sc.pool_attrs[k as usize], inst.world, inst.object));
+            let at = scene::instance_attr(&sc.pool_attrs[k as usize], inst.world, inst.object);
+            sc.attrs.push(if flip { scene::swap_corners(at) } else { at });
         }
         // A second range for the node when its glass / function part was flattened at build: node_tris joins them.
         sc.tri_nodes.push((inst.name, first, sc.tris.len() as u32));
@@ -1136,7 +1144,7 @@ mod light_lod_tests {
     use super::*;
 
     fn light(p: [f32; 3], range: f32, shadowed: bool) -> scene::GpuLight {
-        scene::GpuLight { pos: [p[0], p[1], p[2], 1.0], dir: [0.0, 0.0, 0.0, 0.05], color: [1.0, 1.0, 1.0, range], ext: [0.0, 0.0, 0.0, shadowed as u32 as f32], x: [1.0; 4] }
+        scene::GpuLight { pos: [p[0], p[1], p[2], 1.0], dir: [0.0, 0.0, 0.0, 0.05], color: [1.0, 1.0, 1.0, range], ext: [0.0, 0.0, 0.0, shadowed as u32 as f32], x: [1.0; 4], ..Default::default() }
     }
 
     #[test]

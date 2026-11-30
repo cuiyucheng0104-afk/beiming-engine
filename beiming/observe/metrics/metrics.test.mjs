@@ -89,6 +89,8 @@ test('两秒合成 MP4 的规格、响度、冻结和切点', async t => {
     const ydif = await cutYdif(file, 40), scene = await cutScene(file, 0.15);
     assert.deepEqual(stats.details.cuts, ydif.value);
     assert.deepEqual(ydif.value, [5, 15]); assert.deepEqual(scene.value, [5, 15]);
+    const combined = await blackFreezeDup(file, { blackLevel: 32, blackPercent: 98, freezeFrames: 5, duplicateDiff: 0, cutThreshold: 40 });
+    assert.deepEqual(combined, { ...stats, details: { ...stats.details, cuts: ydif.value } });
     assert.deepEqual((await cutYdif(file, 40, { x: 0, y: 0, width: 64, height: 24 })).value, []);
     const slowFile = join(dir, 'slow-push.mp4');
     const w = 160, h = 100, raw = Buffer.alloc(20 * w * h * 3);
