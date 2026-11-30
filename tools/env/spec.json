@@ -168,6 +168,44 @@
     "fallbackVersion": "0.1.1-beiming.1",
     "executable": "threert-render"
   },
+  "blender": {
+    "version": "5.2.3",
+    "roles": [
+      "source",
+      "oracle",
+      "asset"
+    ],
+    "legacyReference": {
+      "version": "4.5.11",
+      "note": "01 重制片第 7 级参考；另 5090 OIDN 2.3.3 构建档现用 4.5.16，待用户拍板是否合并对齐"
+    },
+    "knownBinaries": {
+      "$comment": "各平台 Blender 5.2.3 主可执行文件的 sha256，按「平台-架构」登记（process.platform-os.arch()）。未真机实采前保持 sha256: null 与 status: pending-capture；doctor 版本一致时告警，实采后再回填。",
+      "darwin-arm64": {
+        "version": "5.2.3",
+        "sha256": null,
+        "status": "pending-capture",
+        "recordedAt": null
+      },
+      "linux-x64": {
+        "version": "5.2.3",
+        "sha256": null,
+        "status": "pending-capture",
+        "recordedAt": null
+      },
+      "win32-x64": {
+        "version": "5.2.3",
+        "sha256": null,
+        "status": "pending-capture",
+        "recordedAt": null
+      }
+    },
+    "fix": {
+      "darwin": "安装 Blender 5.2.3（https://download.blender.org/release/Blender5.2/）到 /Applications/Blender.app，或 export BEIMING_BLENDER='<安装目录>/Blender.app/Contents/MacOS/Blender'",
+      "win32": "安装 Blender 5.2.3（https://download.blender.org/release/Blender5.2/），或 $env:BEIMING_BLENDER = '<安装目录>\\blender.exe'",
+      "linux": "安装 Blender 5.2.3（https://download.blender.org/release/Blender5.2/）并把目录加进 PATH，或 export BEIMING_BLENDER='<安装目录>/blender'"
+    }
+  },
   "fonts": {
     "dir": "fonts",
     "files": [
@@ -868,6 +906,16 @@
       "readBy": [
         "engine/pathtrace/runtime.mjs",
         "tools/env/lib/checks.mjs"
+      ]
+    },
+    {
+      "name": "BEIMING_BLENDER",
+      "group": "Blender（帧源 / 标准答案机 / 资产工具）",
+      "purpose": "指定 Blender 5.2.3 可执行文件的完整路径；用于 Blender 帧源、标准答案机与资产工具，版本与 sha256 按 tools/env/spec.json 的 blender 段核对",
+      "default": "macOS 优先 /Applications/Blender.app/Contents/MacOS/Blender，再找 PATH 里的 blender；Linux / Windows 找 PATH 里的 blender",
+      "readBy": [
+        "tools/env/lib/checks.mjs",
+        "beiming/sources/blender/host.mjs"
       ]
     },
     {
