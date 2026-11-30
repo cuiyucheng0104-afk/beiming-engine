@@ -242,6 +242,19 @@ test('INV-02 区分说明文字与模板插值里的随机调用', () => {
   assert.equal(scan('const value = `noise ${Math["random"]()}`;'), false);
 });
 
+test('INV-03 拒绝未约到最简的帧率有理数', () => {
+  for (const fps of ['24/1', '24000/1001', '30/1']) {
+    const fixture = makeValidInvariantFixture('INV-03');
+    fixture.fps = fps;
+    assert.equal(checkInvariant('INV-03', fixture).ok, true, fps);
+  }
+  for (const fps of ['60/2', '48/2', '48000/2002', '100/4']) {
+    const fixture = makeValidInvariantFixture('INV-03');
+    fixture.fps = fps;
+    assert.equal(checkInvariant('INV-03', fixture).ok, false, `未约简帧率应被拒绝：${fps}`);
+  }
+});
+
 test('INV-14 CLI 与 HTTP 逐一核对错误前缀和进程退出码', () => {
   for (const [code, exitCode] of Object.entries({ 'failure.ffmpeg': 1, 'usage.bad-argument': 2, 'env.missing-tool': 3,
     'contract.unknown-key': 4, 'auth.base-readonly': 4, 'busy.rev-conflict': 5, 'timeout.ffmpeg': 124 })) {
@@ -258,6 +271,44 @@ test('INV-14 CLI 与 HTTP 逐一核对错误前缀和进程退出码', () => {
     fixture.cli.exitCode = fixture.http.exitCode = fixture.processExitCode = exitCode;
     fixture.cli.error.code = fixture.http.error.code = `${code}.unregistered`;
     assert.equal(checkInvariant('INV-14', fixture).ok, false, '已知前缀下未登记的码仍无效');
+  }
+});
+
+test('INV-14 对齐信封契约：next.why 可选，核对 verb、wallMs 整数、outputs.kind 与 diagnostics 必填字段', () => {
+  for (const file of ['minimal.json', 'full.json', 'error-unknown-key.json']) {
+    const env = JSON.parse(readFileSync(new URL(`../contracts/envelope/examples/${file}`, import.meta.url), 'utf8'));
+    assert.equal(checkInvariant('INV-14', { cli: env, http: structuredClone(env), processExitCode: env.exitCode }).ok, true, file);
+  }
+  // next[].why 在信封契约中为可选字段，省略时必须通过
+  const noWhy = makeValidInvariantFixture('INV-14');
+  for (const env of [noWhy.cli, noWhy.http]) env.next = [{ verb: 'POST /v1/films/f_8k2/verify' }];
+  assert.equal(checkInvariant('INV-14', noWhy).ok, true, '省略可选的 next.why 应通过');
+
+  // 非法 next[].verb 必须拒绝
+  const badVerb = makeValidInvariantFixture('INV-14');
+  for (const env of [badVerb.cli, badVerb.http]) env.next = [{ verb: 'retry', why: '重试' }];
+  assert.equal(checkInvariant('INV-14', badVerb).ok, false, '非法 next.verb 应被拒绝');
+
+  // cost.wallMs 必须是非负整数
+  const floatWall = makeValidInvariantFixture('INV-14');
+  for (const env of [floatWall.cli, floatWall.http]) env.cost.wallMs = 1.5;
+  assert.equal(checkInvariant('INV-14', floatWall).ok, false, '小数 wallMs 应被拒绝');
+
+  // outputs[].kind 必须符合小写标识规则
+  const badKind = makeValidInvariantFixture('INV-14');
+  for (const env of [badKind.cli, badKind.http]) env.outputs = [{ kind: 'Master!', url: 'files/f_1/out/master.mp4' }];
+  assert.equal(checkInvariant('INV-14', badKind).ok, false, '非法 outputs.kind 应被拒绝');
+
+  // diagnostics[] 缺少或非法 layer / severity、或带 value: null 必须拒绝
+  for (const diag of [
+    { code: 'contract.unknown-key', message: '缺层与级别' },
+    { code: 'contract.unknown-key', layer: 'L9', severity: 'error', message: '非法层' },
+    { code: 'contract.unknown-key', layer: 'L1', severity: 'fatal', message: '非法级别' },
+    { code: 'contract.unknown-key', layer: 'L1', severity: 'error', message: '空值', value: null },
+  ]) {
+    const badDiag = makeValidInvariantFixture('INV-14');
+    for (const env of [badDiag.cli, badDiag.http]) env.diagnostics = [diag];
+    assert.equal(checkInvariant('INV-14', badDiag).ok, false, JSON.stringify(diag));
   }
 });
 
