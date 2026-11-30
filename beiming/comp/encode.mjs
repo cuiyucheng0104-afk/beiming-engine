@@ -81,6 +81,12 @@ export function encodeCommand({ graph, outputs, audioPath, tier = 'final', hwEnc
   return args;
 }
 
+function ffmpegFailure(message, cause, hint = '') {
+  const err = new CompError('failure.ffmpeg', message, hint);
+  if (cause !== undefined) err.cause = cause;
+  return err;
+}
+
 async function encodeToSinks({ graph, outputs, audioPath, tier, hwEncoder, timeoutMs, sinkFactory }) {
   if (typeof sinkFactory !== 'function') throw bad('sinkFactory 必须是函数');
   if (!Array.isArray(outputs) || !outputs.length) throw bad('至少要一个输出');
@@ -119,7 +125,7 @@ async function encodeToSinks({ graph, outputs, audioPath, tier, hwEncoder, timeo
     await Promise.all(sinks.map(async (sink) => sink.finish()));
     return sourceArgs;
   } catch (e) {
-    const error = controller.signal.reason ?? (e instanceof CompError ? e : new CompError('failure.ffmpeg', `流式编码失败：${e.message}`));
+    const error = controller.signal.reason ?? (e instanceof CompError ? e : ffmpegFailure(`流式编码失败：${e.message}`, e));
     controller.abort(error);
     await Promise.allSettled(sinks.map(async (sink) => sink.abort()));
     await source?.closed;
@@ -133,6 +139,7 @@ export function encode(opts) {
   const args = encodeCommand(opts);
   const stageDirs = [];
   const staged = [];
+  let primaryError = null;
   try {
     for (const o of opts.outputs) {
       if (typeof o?.path !== 'string' || !o.path.trim() || o.path.includes('\0')) {
@@ -141,35 +148,72 @@ export function encode(opts) {
       // resolve 会吃掉末尾的分隔符，"master.mp4/" 会变成覆盖 master.mp4，所以先拒
       if (/[\\/]$/.test(o.path)) throw bad(`输出路径不能以目录分隔符结尾：${o.path}`);
       const target = resolve(o.path);
-      const existing = lstatSync(target, { throwIfNoEntry: false });
+      let existing;
+      try {
+        existing = lstatSync(target, { throwIfNoEntry: false });
+      } catch (e) {
+        throw ffmpegFailure(`编码暂存前检查输出路径失败：${o.path}（${e.code ?? e.message}）`, e);
+      }
       if (existing?.isDirectory()) {
         throw bad(`输出路径是目录：${o.path}`);
       }
       // 改名落盘只看目录权限，会越过旧文件自己的只读保护；编码前先按旧文件的写权限拒
       if (existing) {
-        try { accessSync(target, constants.W_OK); } catch {
-          throw new CompError('failure.ffmpeg', `编码输出已存在且不可写：${o.path}`, '要重出就先改掉旧文件的只读属性，或换一个输出路径');
+        try { accessSync(target, constants.W_OK); } catch (e) {
+          throw ffmpegFailure(`编码输出已存在且不可写：${o.path}`, e, '要重出就先改掉旧文件的只读属性，或换一个输出路径');
         }
       }
       const parent = dirname(target);
-      if (!statSync(parent, { throwIfNoEntry: false })?.isDirectory()) {
+      let parentStat;
+      try {
+        parentStat = statSync(parent, { throwIfNoEntry: false });
+      } catch (e) {
+        throw ffmpegFailure(`编码输出目录不可访问：${parent}（${e.code ?? e.message}）`, e);
+      }
+      if (!parentStat?.isDirectory()) {
         throw new CompError('failure.ffmpeg', `编码输出目录不存在：${parent}`);
       }
-      const stageDir = mkdtempSync(join(parent, '.beiming-enc-'));
+      let stageDir;
+      try {
+        stageDir = mkdtempSync(join(parent, '.beiming-enc-'));
+      } catch (e) {
+        throw ffmpegFailure(`创建编码暂存目录失败：${parent}（${e.code ?? e.message}）`, e);
+      }
       stageDirs.push(stageDir);
       staged.push({ ...o, path: join(stageDir, basename(target)), target });
     }
     const stagedArgs = encodeCommand({ ...opts, outputs: staged });
     runTool(tools().ffmpeg, stagedArgs, { timeoutMs: opts.timeoutMs, what: '编码成片' });
     for (const o of staged) {
-      const st = statSync(o.path, { throwIfNoEntry: false });
+      let st;
+      try {
+        st = statSync(o.path, { throwIfNoEntry: false });
+      } catch (e) {
+        throw ffmpegFailure(`检查编码暂存产物失败：${o.path}（${e.code ?? e.message}）`, e);
+      }
       if (!st?.isFile() || st.size === 0) {
         throw new CompError('failure.ffmpeg', `编码输出为空或缺失：${o.target}`);
       }
     }
-    for (const o of staged) renameSync(o.path, o.target);
+    for (const o of staged) {
+      try {
+        renameSync(o.path, o.target);
+      } catch (e) {
+        throw ffmpegFailure(`编码产物落盘失败：${o.target}（${e.code ?? e.message}）`, e);
+      }
+    }
+  } catch (e) {
+    primaryError = e instanceof CompError ? e : ffmpegFailure(`编码暂存或落盘失败：${e?.message ?? e}`, e);
+    throw primaryError;
   } finally {
-    for (const d of stageDirs) rmSync(d, { recursive: true, force: true });
+    let cleanupError = null;
+    for (const d of stageDirs) {
+      try { rmSync(d, { recursive: true, force: true }); }
+      catch (e) { cleanupError ??= e; }
+    }
+    if (!primaryError && cleanupError) {
+      throw ffmpegFailure(`清理编码暂存目录失败：${cleanupError.code ?? cleanupError.message}`, cleanupError);
+    }
   }
   return args;
 }

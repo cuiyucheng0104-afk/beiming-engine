@@ -1,5 +1,6 @@
 // 北冥引擎 · 离屏出片 · 参数解析与路径校验（不依赖 cli.mjs 或 batch.mjs）：
 //   parseFrameList(spec)       静帧列表（支持 0,48,96 与 a:b[:step] 混写，按出现顺序去重）
+//   parseFrameRange(spec)      渲染帧区间 a:b → [from, to]（安全非负整数且止 > 起）
 //   parseSize(size)            画幅 WxH → [w, h]（≥ 16 的安全偶整数，yuv420p 的要求）
 //   resolveWork(work, cwd)     作品模块的真实路径（解析符号链接，限定在仓库内且必须是文件；只读，不执行作品）
 import fs from 'node:fs';
@@ -37,6 +38,20 @@ export function parseFrameList(spec) {
   }
   if (!out.length) throw usageError('bad-value', `--frames 为空：收到「${raw}」`, '例如 --frames 0,48,96');
   return out;
+}
+
+/** 解析渲染帧区间 a:b → [from, to]（安全非负整数且止 > 起） */
+export function parseFrameRange(spec, { label = '--frames', hint = '例如 --frames 0:96' } = {}) {
+  const raw = String(spec ?? '').trim();
+  if (!raw) throw usageError('missing-frames', `${label} 需要 a:b（含起不含止的整数帧号）`, hint);
+  const fm = /^(\d+):(\d+)$/.exec(raw);
+  if (!fm) throw usageError('bad-value', `${label} 要写成 a:b，且止必须大于起，收到「${String(spec)}」`, hint);
+  const from = +fm[1], to = +fm[2];
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to)) {
+    throw usageError('bad-value', `${label} 区间数值超出安全整数范围：收到「${String(spec)}」`, hint);
+  }
+  if (to <= from) throw usageError('bad-value', `${label} 要写成 a:b，且止必须大于起，收到「${String(spec)}」`, hint);
+  return [from, to];
 }
 
 /** 作品模块的真实路径（解析符号链接）；空路径 → usage.missing-work，不存在 → usage.work-not-found，不在仓库里 → usage.work-outside-repo，非文件 → usage.bad-value。只读，不执行作品 */

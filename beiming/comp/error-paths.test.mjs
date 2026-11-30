@@ -363,6 +363,111 @@ describe('4. 写入与交付路径原子性及半截失败零残留', () => {
     assert.deepEqual(readdirSync(dir), ['master.mp4']);
   });
 
+  test('encode() 暂存阶段文件系统错误映射为 failure.ffmpeg 并保留原始 cause', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, (t) => {
+    const dir = makeTempDir(t);
+    const graph = { size: [16, 16], fps: { num: 24, den: 1 }, frames: 1, label: 'v', inputs: [['-f', 'lavfi', '-i', 'color=c=red:s=16x16:d=0.05']], filter: '[0:v]null[v]' };
+
+    // 1) 输出目录只读导致建暂存目录报 EACCES
+    const roDir = join(dir, 'readonly-dir');
+    mkdirSync(roDir);
+    chmodSync(roDir, 0o555);
+    try {
+      assert.throws(
+        () => encode({ graph, outputs: [{ preset: 'web', path: join(roDir, 'out.mp4') }] }),
+        (err) => isCompError('failure.ffmpeg')(err) && err.cause instanceof Error && err.cause.code === 'EACCES',
+      );
+    } finally {
+      chmodSync(roDir, 0o755);
+    }
+
+    // 2) 输出目录无遍历权限导致 lstat 报 EACCES
+    const noExecDir = join(dir, 'no-exec-dir');
+    mkdirSync(noExecDir);
+    chmodSync(noExecDir, 0o000);
+    try {
+      assert.throws(
+        () => encode({ graph, outputs: [{ preset: 'web', path: join(noExecDir, 'out.mp4') }] }),
+        (err) => isCompError('failure.ffmpeg')(err) && err.cause instanceof Error && err.cause.code === 'EACCES',
+      );
+    } finally {
+      chmodSync(noExecDir, 0o755);
+    }
+
+    // 3) 父路径是普通文件导致 lstat 报 ENOTDIR
+    const fileAsParent = join(dir, 'not-a-dir');
+    writeFileSync(fileAsParent, 'x');
+    assert.throws(
+      () => encode({ graph, outputs: [{ preset: 'web', path: join(fileAsParent, 'out.mp4') }] }),
+      (err) => isCompError('failure.ffmpeg')(err) && err.cause instanceof Error && err.cause.code === 'ENOTDIR',
+    );
+  });
+
+  test('encode() 落盘阶段文件系统错误映射为 failure.ffmpeg 并保留原始 cause，同时保持 timeout.ffmpeg 与 usage.bad-argument 不变', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, (t) => {
+    const dir = makeTempDir(t);
+    const graph = { size: [16, 16], fps: { num: 24, den: 1 }, frames: 1, label: 'v', inputs: [['-f', 'lavfi', '-i', 'color=c=red:s=16x16:d=0.05']], filter: '[0:v]null[v]' };
+    const prevFfmpeg = process.env.FFMPEG;
+
+    const makeFakeFfmpeg = (name, jsBody) => {
+      const jsPath = join(dir, `${name}.mjs`);
+      const shPath = join(dir, `${name}.sh`);
+      writeFileSync(jsPath, jsBody);
+      writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${jsPath}" "$@"\n`);
+      chmodSync(shPath, 0o755);
+      return shPath;
+    };
+
+    try {
+      // 1) 落盘改名遇到目标被并发建为目录 → EISDIR 映射为 failure.ffmpeg 并保留 cause，暂存目录无残留
+      const eisdirDir = join(dir, 'eisdir-case');
+      mkdirSync(eisdirDir);
+      const eisdirTarget = join(eisdirDir, 'out.mp4');
+      process.env.FFMPEG = makeFakeFfmpeg(
+        'fake-eisdir',
+        `import { mkdirSync, writeFileSync } from 'node:fs';\nwriteFileSync(process.argv.at(-1), 'stub-mp4');\nmkdirSync(${JSON.stringify(eisdirTarget)});\n`,
+      );
+      assert.throws(
+        () => encode({ graph, outputs: [{ preset: 'web', path: eisdirTarget }] }),
+        (err) => isCompError('failure.ffmpeg')(err) && err.cause instanceof Error && err.cause.code === 'EISDIR',
+      );
+      assert.deepEqual(readdirSync(eisdirDir), ['out.mp4']);
+
+      // 2) 落盘改名遇到输出目录变为只读 → EACCES 映射为 failure.ffmpeg 并保留 cause（清理失败不得掩盖）
+      const eaccesDir = join(dir, 'eacces-case');
+      mkdirSync(eaccesDir);
+      const eaccesTarget = join(eaccesDir, 'out.mp4');
+      process.env.FFMPEG = makeFakeFfmpeg(
+        'fake-eacces',
+        `import { chmodSync, writeFileSync } from 'node:fs';\nwriteFileSync(process.argv.at(-1), 'stub-mp4');\nchmodSync(${JSON.stringify(eaccesDir)}, 0o555);\n`,
+      );
+      try {
+        assert.throws(
+          () => encode({ graph, outputs: [{ preset: 'web', path: eaccesTarget }] }),
+          (err) => isCompError('failure.ffmpeg')(err) && err.cause instanceof Error && err.cause.code === 'EACCES',
+        );
+      } finally {
+        chmodSync(eaccesDir, 0o755);
+      }
+
+      // 3) 超时仍为 timeout.ffmpeg，参数错误仍为 usage.bad-argument
+      process.env.FFMPEG = makeFakeFfmpeg('fake-timeout', 'setTimeout(() => {}, 5000);\n');
+      assert.throws(
+        () => encode({ graph, outputs: [{ preset: 'web', path: join(dir, 'timeout.mp4') }], timeoutMs: 40 }),
+        isCompError('timeout.ffmpeg'),
+      );
+      assert.throws(
+        () => encode({ graph, outputs: [{ preset: 'web', path: '' }] }),
+        isCompError('usage.bad-argument'),
+      );
+      assert.throws(
+        () => encode({ graph, outputs: [{ preset: 'web', path: join(dir, 'bad-timeout.mp4') }], timeoutMs: 0 }),
+        isCompError('usage.bad-argument'),
+      );
+    } finally {
+      if (prevFfmpeg === undefined) delete process.env.FFMPEG;
+      else process.env.FFMPEG = prevFfmpeg;
+    }
+  });
+
   test('deliver()：outDir 是普通文件或 view.lutPath 缺失时均抛 usage.bad-argument 且零残留', NEED_FFMPEG, (t) => {
     const root = makeTempDir(t);
     const base = makeDisplayDelivery(root, 4);
