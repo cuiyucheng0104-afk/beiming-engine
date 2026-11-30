@@ -13,6 +13,7 @@ import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 
 import { runCli, sha256 } from '../../tools/lib/cli.mjs';
+import * as pathtraceRuntime from '../../engine/pathtrace/runtime.mjs';
 import {
   LOCK_PATH,
   command as runtimeCommand,
@@ -845,4 +846,372 @@ test('pathtrace.overlay = "page" 在场景入口与打包探测阶段明确拒�
   const engManual = fs.readFileSync(path.join(repoRoot, 'docs/routes/pathtrace.md'), 'utf8');
   assert.match(routeManual, /`overlay`[^\n]*尚未实现/, 'routes/d-pathtrace/README.md 应如实标明 overlay="page" 尚未实现');
   assert.match(engManual, /`overlay`[^\n]*尚未实现/, 'docs/routes/pathtrace.md 应如实标明 overlay="page" 尚未实现');
+});
+
+function writeHoistingMockEsbuild(sdkDir, markerFile) {
+  fs.writeFileSync(path.join(sdkDir, 'package.json'), JSON.stringify({ name: 'mock-pathtrace-sdk', version: '0.0.1' }));
+  const esbuildDir = path.join(sdkDir, 'node_modules', 'esbuild');
+  fs.mkdirSync(esbuildDir, { recursive: true });
+  fs.writeFileSync(path.join(esbuildDir, 'package.json'), JSON.stringify({ name: 'esbuild', version: '0.0.1-mock', main: 'index.js' }));
+  fs.writeFileSync(
+    path.join(esbuildDir, 'index.js'),
+    `const fs = require('node:fs');
+const path = require('node:path');
+const nodeModule = require('node:module');
+const MARKER = ${JSON.stringify(markerFile)};
+
+function parseBindings(body) {
+  return body.split(',').map(s => s.trim()).filter(Boolean).map(p => {
+    const clean = p.replace(/^type\\s+/, '').trim();
+    const m = /^([A-Za-z_$][\\w$]*)\\s+as\\s+([A-Za-z_$][\\w$]*)$/.exec(clean);
+    return m ? { imported: m[1], local: m[2] } : { imported: clean, local: clean };
+  });
+}
+
+function stripTs(src, file) {
+  if (!file.endsWith('.ts')) return src;
+  return nodeModule.stripTypeScriptTypes(src, { mode: 'strip', sourceUrl: path.basename(file) });
+}
+
+exports.build = async function build(opts) {
+  fs.writeFileSync(MARKER, 'invoked');
+  const resolveHooks = [];
+  for (const plugin of opts.plugins || []) {
+    if (plugin && typeof plugin.setup === 'function') {
+      plugin.setup({
+        onResolve(filterSpec, cb) { resolveHooks.push({ filter: filterSpec.filter, cb }); },
+        onLoad() {},
+      });
+    }
+  }
+
+  function resolveSpec(spec, resolveDir) {
+    for (const h of resolveHooks) {
+      if (h.filter.test(spec)) {
+        const res = h.cb({ path: spec, resolveDir });
+        if (res && res.path) return res.path;
+      }
+    }
+    const abs = path.resolve(resolveDir, spec);
+    for (const c of [abs, abs + '.ts', abs + '.js', abs + '.mjs']) {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    }
+    throw new Error('mock esbuild cannot resolve: ' + spec);
+  }
+
+  const idByPath = new Map();
+  const mods = [];
+
+  function compile(absPath, rawSource, resolveDir) {
+    if (idByPath.has(absPath)) return idByPath.get(absPath);
+    const id = mods.length;
+    idByPath.set(absPath, id);
+    mods.push({ id, code: '' });
+
+    let js = stripTs(rawSource, absPath);
+    const hoistedImports = [];
+
+    // 模拟真实 ESM / esbuild 语义：将所有静态 import 声明提升到模块体顶部语句之前求值
+    js = js.replace(
+      /(^|\\n)[ \\t]*import\\s+(?:type\\s+[^;]*?from\\s+(['"])([^'"]+)\\2|([\\s\\S]*?)\\s+from\\s+(['"])([^'"]+)\\5|(['"])([^'"]+)\\7)[ \\t]*;?/g,
+      (_full, lead, _qType, typeSpec, clause, _qFrom, fromSpec, _qBare, bareSpec) => {
+        if (typeSpec) return lead;
+        const spec = bareSpec || fromSpec;
+        const target = resolveSpec(spec, resolveDir);
+        const depId = compile(target, fs.readFileSync(target, 'utf8'), path.dirname(target));
+        if (bareSpec) {
+          hoistedImports.push('__req(' + depId + ');');
+          return lead;
+        }
+        const trimmed = clause.trim();
+        if (trimmed.startsWith('{')) {
+          const binds = parseBindings(trimmed.slice(1, -1));
+          const d = binds.map(b => (b.imported === b.local ? b.imported : b.imported + ': ' + b.local)).join(', ');
+          hoistedImports.push('const { ' + d + ' } = __req(' + depId + ');');
+        } else {
+          hoistedImports.push('const ' + trimmed + ' = __req(' + depId + ').default;');
+        }
+        return lead;
+      },
+    );
+
+    const localExports = [];
+    js = js.replace(/(^|\\n)[ \\t]*export\\s+\\{([^}]*)\\}\\s+from\\s+(['"])([^'"]+)\\3[ \\t]*;?/g, (_m, lead, body, _q, spec) => {
+      const target = resolveSpec(spec, resolveDir);
+      const depId = compile(target, fs.readFileSync(target, 'utf8'), path.dirname(target));
+      const binds = parseBindings(body);
+      const tmp = '__re_' + depId + '_' + hoistedImports.length;
+      hoistedImports.push('const ' + tmp + ' = __req(' + depId + ');');
+      const props = binds.map(b => 'Object.defineProperty(__exports, ' + JSON.stringify(b.local) + ', { enumerable: true, get: () => ' + tmp + '[' + JSON.stringify(b.imported) + '] });').join(' ');
+      return lead + props;
+    });
+    js = js.replace(/(^|\\n)[ \\t]*export\\s+default\\s+/g, '$1__exports.default = ');
+    js = js.replace(/(^|\\n)[ \\t]*export\\s+(async\\s+function|function|class)\\s+([A-Za-z_$][\\w$]*)/g, (_m, lead, kw, name) => {
+      localExports.push({ imported: name, local: name });
+      return lead + kw + ' ' + name;
+    });
+    js = js.replace(/(^|\\n)[ \\t]*export\\s+(const|let|var)\\s+([A-Za-z_$][\\w$]*)/g, (_m, lead, kw, name) => {
+      localExports.push({ imported: name, local: name });
+      return lead + kw + ' ' + name;
+    });
+
+    const tail = localExports
+      .map(b => 'Object.defineProperty(__exports, ' + JSON.stringify(b.local) + ', { enumerable: true, configurable: true, get: () => ' + b.imported + ' });')
+      .join('\\n');
+    mods[id].code = hoistedImports.join('\\n') + '\\n' + js + '\\n' + tail;
+    return id;
+  }
+
+  const entryId = compile(opts.stdin.sourcefile || 'entry.ts', opts.stdin.contents, opts.stdin.resolveDir);
+  const table = mods.map(m => '  ' + m.id + ': function(__exports, __req) {\\n' + m.code + '\\n  }').join(',\\n');
+  const iife = [
+    '(() => {',
+    '  const __cache = Object.create(null);',
+    '  const __modules = {',
+    table,
+    '  };',
+    '  function __req(id) {',
+    '    if (__cache[id]) return __cache[id].exports;',
+    '    const m = { exports: {} };',
+    '    __cache[id] = m;',
+    '    __modules[id](m.exports, __req);',
+    '    return m.exports;',
+    '  }',
+    '  __req(' + entryId + ');',
+    '})();',
+  ].join('\\n');
+  const banner = opts.banner && opts.banner.js ? opts.banner.js + '\\n' : '';
+  return { outputFiles: [{ text: banner + iife + '\\n' }] };
+};
+`,
+  );
+}
+
+test('esbuild 打包 ESM 场景时启动标记 __BEIMING_FILM_BOOT__ 在导入模块求值前已生效', async () => {
+  await withTempDir('bm-pt-boot-hoist-', async dir => {
+    const esbuildMarker = path.join(dir, 'esbuild.invoked');
+    const sdkWithEsbuild = path.join(dir, 'sdk-esbuild');
+    writeMockSdk(sdkWithEsbuild);
+    writeHoistingMockEsbuild(sdkWithEsbuild, esbuildMarker);
+
+    const sdkBuiltin = path.join(dir, 'sdk-builtin');
+    writeMockSdk(sdkBuiltin);
+
+    const filmDir = path.join(dir, 'film');
+    fs.mkdirSync(filmDir, { recursive: true });
+    const engineIndexRel = path.relative(filmDir, path.resolve(LOCK_PATH, '..', 'index.js')).split(path.sep).join('/');
+
+    fs.writeFileSync(path.join(filmDir, 'film.json'), JSON.stringify({
+      schemaVersion: 2,
+      id: 'boot-order',
+      title: '启动顺序测例',
+      route: 'd',
+      backend: 'pathtrace',
+      entry: 'scene.ts',
+      output: { width: 1280, height: 720, fps: 30, frameCount: 6 },
+      shots: [{ id: 'S01', in: 0, out: 6 }],
+      events: [],
+      pathtrace: { preset: 'preview', spp: 8, animaticSpp: 4, denoise: 'auto', seed: 7777, overlay: 'none' },
+    }, null, 2));
+
+    fs.writeFileSync(path.join(filmDir, 'scene.ts'), [
+      'import { PerspectiveCamera, Scene } from "@threert/scene";',
+      `import { definePathtraceFilm } from ${JSON.stringify(engineIndexRel)};`,
+      '(globalThis as Record<string, unknown>).__BOOT_SEEN_AT_IMPORT__ = (globalThis as Record<string, unknown>).__BEIMING_FILM_BOOT__ ?? null;',
+      'export default definePathtraceFilm(({ width, height }) => ({',
+      '  scene: new Scene(),',
+      '  camera: new PerspectiveCamera(42, width / height, 0.05, 100),',
+      '  renderFrame() {},',
+      '}));',
+    ].join('\n'));
+
+    for (const [label, sdkDir] of [['esbuild', sdkWithEsbuild], ['builtin', sdkBuiltin]]) {
+      const outDir = path.join(dir, `out-${label}`);
+      const res = await bundlePathtraceFilm({ filmDir, sdkDir, probeOut: outDir });
+      if (label === 'esbuild') {
+        assert.equal(fs.existsSync(esbuildMarker), true, 'esbuild 测试用例必须真实走入 esbuild 打包分支');
+      }
+      const code = fs.readFileSync(res.bundlePath, 'utf8');
+      const sandbox = {
+        console, Math, Number, String, Boolean, Array, Object, Map, Set, JSON, Error, TypeError, RangeError,
+      };
+      sandbox.globalThis = sandbox;
+      vm.runInNewContext(code, sandbox, { filename: res.bundlePath, timeout: 60000 });
+
+      assert.ok(sandbox.__BOOT_SEEN_AT_IMPORT__, `${label}: 导入 scene.ts 时 __BEIMING_FILM_BOOT__ 必须已定义`);
+      assert.equal(sandbox.__BOOT_SEEN_AT_IMPORT__.width, 1280, `${label}: 启动标记中的 width 应已就绪`);
+      assert.equal(sandbox.__BOOT_SEEN_AT_IMPORT__.film.pathtrace.seed, 7777, `${label}: 启动标记中的 seed 应已就绪`);
+      assert.equal(sandbox.__BEIMING_PT_MOD__.seed, 7777, `${label}: definePathtraceFilm 顶层求值应读到 film.json 的 seed 而非默认值 2026`);
+    }
+  });
+});
+
+test('runtime.mjs 统一默认缓存路径与运行时/GPU 探测出口（含多行 JSON 与软件渲染识别）', async () => {
+  assert.equal(typeof pathtraceRuntime.defaultPathtraceCacheDir, 'function', '应导出 defaultPathtraceCacheDir');
+  assert.equal(typeof pathtraceRuntime.defaultPathtraceCacheDirs, 'function', '应导出 defaultPathtraceCacheDirs');
+  assert.equal(typeof pathtraceRuntime.parsePathtraceGpuInfo, 'function', '应导出 parsePathtraceGpuInfo');
+  assert.equal(typeof pathtraceRuntime.isSoftwarePathtraceGpu, 'function', '应导出 isSoftwarePathtraceGpu');
+  assert.equal(typeof pathtraceRuntime.probePathtraceRuntime, 'function', '应导出 probePathtraceRuntime');
+
+  await withTempDir('bm-pt-unified-rt-', async dir => {
+    const version = '0.1.1-unified';
+    const binBuf = Buffer.from('unified-pt-bin', 'utf8');
+    const binHash = sha256(binBuf);
+
+    // 1. 空白 XDG_CACHE_HOME 应回退到 ~/.cache，不误解析到 cwd
+    const primary = pathtraceRuntime.defaultPathtraceCacheDir(version, {
+      env: { HOME: dir, USERPROFILE: dir, XDG_CACHE_HOME: '   ' },
+      cwd: path.join(dir, 'other-cwd'),
+    });
+    assert.equal(primary, path.join(dir, '.cache', 'beiming', 'pathtrace', version));
+
+    // 2. macOS 平台在 ~/.cache 缺失时可命中 ~/Library/Caches 回退目录；设 XDG_CACHE_HOME 时严格隔离
+    const macFallbackRoot = path.join(dir, 'Library', 'Caches', 'beiming', 'pathtrace', version);
+    const macExe = path.join(macFallbackRoot, 'bin', 'threert-render');
+    fs.mkdirSync(path.dirname(macExe), { recursive: true });
+    fs.writeFileSync(macExe, binBuf);
+    const macLock = {
+      schemaVersion: 1,
+      upstream: 'ThreeRT (meshy-dev/ThreeRT)',
+      commit: 'c946cc96bdb08979224e851a7fc67a066b1b456b',
+      version,
+      license: 'MIT',
+      platforms: { 'macos-arm64': { binary: 'bin/threert-render', binarySha256: binHash, oidn: false } },
+    };
+    const macResolved = await resolvePathtrace({
+      env: { HOME: dir, USERPROFILE: dir },
+      cwd: dir,
+      lock: macLock,
+      platform: 'macos-arm64',
+    });
+    assert.equal(macResolved.exe, macExe);
+    assert.equal(macResolved.homeDir, macFallbackRoot);
+
+    const xdgDir = path.join(dir, 'strict-xdg');
+    await assert.rejects(
+      () => resolvePathtrace({
+        env: { HOME: dir, USERPROFILE: dir, XDG_CACHE_HOME: xdgDir },
+        cwd: dir,
+        lock: macLock,
+        platform: 'macos-arm64',
+      }),
+      err => err.exitCode === 3 && err.code === 'env.pathtrace-missing',
+    );
+
+    // 3. Windows 平台在 ~/.cache 缺失时可命中 LOCALAPPDATA 回退目录
+    const winLocalApp = path.join(dir, 'win-local-app');
+    const winFallbackRoot = path.join(winLocalApp, 'beiming', 'pathtrace', version);
+    const winExe = path.join(winFallbackRoot, 'bin', 'threert-render.exe');
+    fs.mkdirSync(path.dirname(winExe), { recursive: true });
+    fs.writeFileSync(winExe, binBuf);
+    const winLock = {
+      schemaVersion: 1,
+      upstream: 'ThreeRT (meshy-dev/ThreeRT)',
+      commit: 'c946cc96bdb08979224e851a7fc67a066b1b456b',
+      version,
+      license: 'MIT',
+      platforms: { 'windows-x64': { binary: 'bin/threert-render.exe', binarySha256: binHash, oidn: true } },
+    };
+    const winResolved = await resolvePathtrace({
+      env: { HOME: dir, USERPROFILE: dir, LOCALAPPDATA: winLocalApp },
+      cwd: dir,
+      lock: winLock,
+      platform: 'windows-x64',
+    });
+    assert.equal(winResolved.exe, winExe);
+    assert.equal(winResolved.homeDir, winFallbackRoot);
+
+    // 4. 多行格式化 JSON 与软件渲染识别
+    const multiHook = path.join(dir, 'gpu-multiline-hook.mjs');
+    fs.writeFileSync(
+      multiHook,
+      'import path from "node:path";\n'
+      + 'if (process.argv[1] && path.basename(process.argv[1]) === "info") {\n'
+      + '  process.stdout.write(JSON.stringify({ adapter: "PrettyGPU", backend: "Vulkan", device_type: "DiscreteGpu", hwrt: true }, null, 2) + "\\n");\n'
+      + '  process.exit(0);\n'
+      + '}\n',
+    );
+    const multiOpts = [process.env.NODE_OPTIONS, `--import ${pathToFileURL(multiHook).href}`].filter(Boolean).join(' ');
+    const prettyGpu = probePathtraceGpu(process.execPath, { env: { ...process.env, NODE_OPTIONS: multiOpts } });
+    assert.equal(prettyGpu.ok, true);
+    assert.equal(prettyGpu.adapter, 'PrettyGPU');
+    assert.equal(prettyGpu.hwrt, true);
+    assert.equal(prettyGpu.software, false);
+
+    assert.equal(pathtraceRuntime.isSoftwarePathtraceGpu({ adapter: 'llvmpipe (LLVM 17)', device_type: 'Other' }), true);
+    assert.equal(pathtraceRuntime.isSoftwarePathtraceGpu({ adapter: 'softpipe' }), true);
+    assert.equal(pathtraceRuntime.isSoftwarePathtraceGpu({ adapter: 'Microsoft Basic Render Driver' }), true);
+    assert.equal(pathtraceRuntime.isSoftwarePathtraceGpu({ adapter: 'Unknown', device_type: 'Cpu' }), true);
+    assert.equal(pathtraceRuntime.isSoftwarePathtraceGpu({ adapter: 'Apple M3 Max', device_type: 'IntegratedGpu' }), false);
+
+    // 5. 统一运行时探测出口 probePathtraceRuntime
+    fs.mkdirSync(path.join(macFallbackRoot, 'presets'), { recursive: true });
+    fs.writeFileSync(path.join(macFallbackRoot, 'presets', 'cinematic.json'), '{}');
+    fs.writeFileSync(path.join(macFallbackRoot, 'presets', 'preview.json'), '{}');
+    writeMockSdk(path.join(macFallbackRoot, 'sdk'));
+
+    const unified = await pathtraceRuntime.probePathtraceRuntime({
+      env: { HOME: dir, USERPROFILE: dir },
+      cwd: dir,
+      lock: macLock,
+      platform: 'macos-arm64',
+    });
+    assert.equal(unified.exe, macExe);
+    assert.equal(unified.verified, true);
+    assert.equal(unified.presetsReady, true);
+    assert.equal(unified.sdkReady, true);
+    assert.equal(unified.gpu, null);
+  });
+});
+
+test('bundlePathtraceFilm 对不含 probeFilm 的场景入口同样以退出码 4 拒绝 pathtrace.overlay="page"，不落入默认探测分支', async () => {
+  await withTempDir('bm-pt-overlay-raw-entry-', async dir => {
+    const sdkDir = path.join(dir, 'sdk');
+    writeMockSdk(sdkDir);
+
+    const filmDir = path.join(dir, 'film-raw-overlay');
+    fs.mkdirSync(filmDir, { recursive: true });
+    const rawOverlayFilm = {
+      schemaVersion: 2,
+      id: 'raw-overlay-reject',
+      title: '裸入口叠层拒绝测试',
+      route: 'd',
+      backend: 'pathtrace',
+      entry: 'scene.ts',
+      output: { width: 1920, height: 1080, fps: 24, frameCount: 4 },
+      shots: [{ id: 'S01', in: 0, out: 4 }],
+      events: [],
+      pathtrace: { preset: 'cinematic', spp: 8, animaticSpp: 4, denoise: 'auto', seed: 2026, overlay: 'page' },
+    };
+    fs.writeFileSync(path.join(filmDir, 'film.json'), JSON.stringify(rawOverlayFilm, null, 2));
+    // 导出普通函数（不经 definePathtraceFilm，无 probeFilm），检验打包入口不会落入默认探测分支
+    fs.writeFileSync(
+      path.join(filmDir, 'scene.ts'),
+      [
+        'import { PerspectiveCamera, Scene } from "@threert/scene";',
+        'export default function () {',
+        '  return { scene: new Scene(), camera: new PerspectiveCamera(42, 16 / 9, 0.05, 100) };',
+        '}',
+      ].join('\n'),
+    );
+
+    const outDir = path.join(dir, 'out-page');
+    await assert.rejects(
+      () => bundlePathtraceFilm({ filmDir, sdkDir, probeOut: outDir }),
+      err => err.exitCode === 4
+        && err.code === 'contract.pathtrace-overlay-unsupported'
+        && /overlay/.test(err.message)
+        && /尚未实现/.test(err.message),
+      '裸场景入口配置 pathtrace.overlay="page" 时，打包入口必须直接以退出码 4 拒绝而非落入默认探测分支',
+    );
+    assert.equal(fs.existsSync(path.join(outDir, 'work', 'scene.bundle.js')), false, '拒绝前不应写出 scene.bundle.js');
+
+    // 其他未知 overlay 值也应以同样错误码拒绝
+    const badOverlayFilm = { ...rawOverlayFilm, pathtrace: { ...rawOverlayFilm.pathtrace, overlay: 'dom' } };
+    fs.writeFileSync(path.join(filmDir, 'film.json'), JSON.stringify(badOverlayFilm, null, 2));
+    await assert.rejects(
+      () => bundlePathtraceFilm({ filmDir, sdkDir, probeOut: path.join(dir, 'out-dom') }),
+      err => err.exitCode === 4 && err.code === 'contract.pathtrace-overlay-unsupported',
+    );
+  });
 });
