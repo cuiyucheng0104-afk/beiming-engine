@@ -14,6 +14,7 @@ from engine.audio import editorial as ED
 from engine.audio import foley as F
 from engine.audio import meter as M
 from engine.audio import qa as QA
+from engine.audio import spotting as SP
 
 
 class AudioEditorialTests(unittest.TestCase):
@@ -568,6 +569,105 @@ class AudioEditorialTests(unittest.TestCase):
         )
         qa_rep = QA.build_report(checks, profile_id='web-1080p24', fail_on_warn=True)
         self.assertTrue(qa_rep['ok'], qa_rep['checks'])
+
+    # 启用该放行逻辑会让无生命体世界观下原先静音的拟音真实出声、改变已有作品声音，暂不改动生产实现，保留为预期失败待集成负责人定夺
+    @unittest.expectedFailure
+    def test_hitech_world_explicit_foley_override_renders_nonzero_stem(self):
+        """无生命体世界观显式放行拟音（suppress_foley=False 或 force_enable=True）时，foley 分轨应真实出声且与账本一致（暂标预期失败：放行会改变已有作品声音，待集成负责人定夺）。"""
+        r = D.rng(701)
+        step_clip = 0.65 * np.exp(-D.T(0.10) / 0.020) * D.bp(D.pink(D.N(0.10), r), 260.0, 3600.0, 2)
+        t = D.T(2.0)
+        music_pad = 0.25 * np.sin(2.0 * np.pi * 220.0 * t)
+
+        # 1) 工作台构造显式关闭拟音抑制（suppress_foley=False）
+        ws_open = ED.ThreeStemWorkstation(2.0, fps=24.0, world='hitech', suppress_foley=False)
+        ws_open.set_music(music_pad, key='D', target_lufs=-20.0)
+        entry_open = ws_open.add_foley('mech_step', step_clip, 0.50, anchor=0.0, target_lufs=-20.0)
+        ser_open = ws_open.add_foley_series('mech_walk', [0.95, 1.25], takes=[step_clip], target_lufs=-20.0)
+        self.assertFalse(entry_open['suppressed'])
+        self.assertEqual(len(ser_open), 2)
+        _, stems_open, rep_open = ws_open.mixdown()
+        self.assertEqual(rep_open['suppressedFoleyIds'], [])
+        self.assertGreater(
+            D.rms(stems_open['foley'][D.N(0.48):D.N(0.65)]),
+            1e-3,
+            'suppress_foley=False 时 add_foley 写入 foley 分轨不应静默为 0',
+        )
+        self.assertGreater(
+            D.rms(stems_open['foley'][D.N(0.93):D.N(1.42)]),
+            1e-3,
+            'suppress_foley=False 时 add_foley_series 写入 foley 分轨不应静默为 0',
+        )
+
+        # 2) 默认抑制的工作台下，未放行的继续静默，带 force_enable=True 的单条与序列应真实出声
+        ws_gate = ED.ThreeStemWorkstation(2.0, fps=24.0, world='hitech')
+        ws_gate.set_music(music_pad, key='D', target_lufs=-20.0)
+        blocked = ws_gate.add_foley('blocked_step', step_clip, 0.25, anchor=0.0, target_lufs=-20.0)
+        forced = ws_gate.add_foley('forced_step', step_clip, 0.75, anchor=0.0, force_enable=True, target_lufs=-20.0)
+        forced_ser = ws_gate.add_foley_series(
+            'forced_walk', [1.20, 1.48], takes=[step_clip], force_enable=True, target_lufs=-20.0
+        )
+        self.assertTrue(blocked['suppressed'])
+        self.assertFalse(forced['suppressed'])
+        self.assertEqual(len(forced_ser), 2)
+        _, stems_gate, rep_gate = ws_gate.mixdown()
+        self.assertEqual(rep_gate['suppressedFoleyIds'], ['blocked_step'])
+        self.assertLess(float(np.max(np.abs(stems_gate['foley'][D.N(0.22):D.N(0.40)]))), 1e-6)
+        self.assertGreater(
+            D.rms(stems_gate['foley'][D.N(0.73):D.N(0.92)]),
+            1e-3,
+            'force_enable=True 时 add_foley 写入 foley 分轨不应静默为 0',
+        )
+        self.assertGreater(
+            D.rms(stems_gate['foley'][D.N(1.18):D.N(1.65)]),
+            1e-3,
+            'force_enable=True 时 add_foley_series 写入 foley 分轨不应静默为 0',
+        )
+
+        # 3) 直接调用 HDRMixer 默认仍静默跳过
+        mx_default = DR.HDRMixer(1.5, fps=24.0, world='hitech')
+        mx_default.add_bed('music', D.stereo(music_pad[:D.N(1.5)], 0.0), target_lufs=-20.0, how='win')
+        mx_default.add_cue('default_skip', step_clip, 0.30, anchor=0.0, role='foley', bus='foley')
+        _, stems_def, _ = mx_default.render()
+        self.assertEqual(float(np.max(np.abs(stems_def['foley']))), 0.0)
+
+    @unittest.expectedFailure
+    def test_kinematics_pan_polarity_consistent_across_four_implementations(self):
+        """同一右半屏遥测轨迹 x∈(0,0.5) 在四处声像归一化路径上应保持一致的右声道极性，不出现左右反相。"""
+        fps = 24.0
+        dur = 1.0
+        x_right = [0.25, 0.30, 0.35] * 8  # 24 帧，处于 [-1, +1] 坐标系的右半屏
+        mono = 0.45 * np.sin(2.0 * np.pi * 440.0 * D.T(dur))
+
+        # 路径 1：spotting._normalize_pan_seq → 右声道（> 0）
+        pan_spot = float(np.mean(SP._normalize_pan_seq(x_right)))
+        self.assertGreater(pan_spot, 0.10)
+
+        # 路径 2：ThreeStemWorkstation.bind_actor → 右声道（mean_pan > 0 且右声道能量大于左声道）
+        kin = C.Kinematics({'fps': fps, 'dur': dur, 'tracks': {'actor': {'x': x_right, 'visible': [1] * 24}}})
+        ws = ED.ThreeStemWorkstation(dur, fps=fps, world='realistic', glue_eq=False, master_glue=False)
+        placed = ws.bind_actor(kin, 'actor', mono, shot_scale='full', velocity_mps=0.0)
+        self.assertEqual(len(placed), 1)
+        self.assertGreater(placed[0]['mean_pan'], 0.10)
+        _, stems_bind, _ = ws.mixdown()
+        seg_b = stems_bind['fx'][D.N(0.15):D.N(0.85)]
+        self.assertGreater(D.rms(seg_b[:, 1]), D.rms(seg_b[:, 0]) * 1.10)
+
+        # 路径 3：cues.Track.pan → 应与前两处同向偏右（当前实现误判为 [0,1] 翻转到左声道）
+        tr = C.Track({'x': x_right}, fps=fps, dur=dur)
+        pan_track = float(np.mean(tr.pan('x', spread=1.0)))
+        self.assertGreater(pan_track, 0.10, f'Track.pan 将右半屏 x 翻转至左侧：{pan_track:.4f}')
+
+        # 路径 4：editorial.couple_motion_trajectory(x_curve=...) → 应同向偏右（当前实现误判为 [0,1] 翻转到左声道）
+        coupled = ED.couple_motion_trajectory(
+            mono, x_curve=x_right, shot_scale='full', poa='intimate_dry', max_speed_mps=0.0
+        )
+        seg_c = coupled[D.N(0.15):D.N(0.85)]
+        self.assertGreater(
+            D.rms(seg_c[:, 1]),
+            D.rms(seg_c[:, 0]) * 1.10,
+            f'couple_motion_trajectory(x_curve) 将右半屏 x 翻转至左侧：L={D.rms(seg_c[:, 0]):.4f}, R={D.rms(seg_c[:, 1]):.4f}',
+        )
 
 
 if __name__ == '__main__':

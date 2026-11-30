@@ -15,6 +15,7 @@ import json
 import math
 import os
 import subprocess
+import tempfile
 
 import numpy as np
 
@@ -510,78 +511,82 @@ def spot_from_video(
 
     prev_blur = None
     stderr_bytes = b''
-    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-        try:
-            while True:
-                raw_buf = _read_exact(proc.stdout, frame_pixels)
-                if len(raw_buf) < frame_pixels:
-                    break
-                frame_u8 = np.frombuffer(raw_buf, dtype=np.uint8).reshape((sh, sw))
-                p05, p95 = _percentiles_05_95(frame_u8, frame_pixels)
-                contrast_list.append(round((p95 - p05) / 255.0, 4))
+    # stderr 写入临时文件，避免只读 stdout 帧流时子进程写满 stderr 管道缓冲引发双管道死锁
+    with tempfile.TemporaryFile() as stderr_file:
+        with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr_file) as proc:
+            try:
+                while True:
+                    raw_buf = _read_exact(proc.stdout, frame_pixels)
+                    if len(raw_buf) < frame_pixels:
+                        break
+                    frame_u8 = np.frombuffer(raw_buf, dtype=np.uint8).reshape((sh, sw))
+                    p05, p95 = _percentiles_05_95(frame_u8, frame_pixels)
+                    contrast_list.append(round((p95 - p05) / 255.0, 4))
 
-                f_norm = frame_u8.astype(np.float32) * inv_255
-                luma_list.append(round(float(f_norm.mean()), 4))
-                pad = np.pad(f_norm, 1, mode='edge')
-                cur_blur = (
-                    pad[:-2, :-2] + pad[:-2, 1:-1] + pad[:-2, 2:]
-                    + pad[1:-1, :-2] + pad[1:-1, 1:-1] + pad[1:-1, 2:]
-                    + pad[2:, :-2] + pad[2:, 1:-1] + pad[2:, 2:]
-                ) * inv_nine
+                    f_norm = frame_u8.astype(np.float32) * inv_255
+                    luma_list.append(round(float(f_norm.mean()), 4))
+                    pad = np.pad(f_norm, 1, mode='edge')
+                    cur_blur = (
+                        pad[:-2, :-2] + pad[:-2, 1:-1] + pad[:-2, 2:]
+                        + pad[1:-1, :-2] + pad[1:-1, 1:-1] + pad[1:-1, 2:]
+                        + pad[2:, :-2] + pad[2:, 1:-1] + pad[2:, 2:]
+                    ) * inv_nine
 
-                if prev_blur is not None:
-                    diff = np.abs(cur_blur - prev_blur)
-                    col_diff = diff.sum(axis=0)
-                    raw_diff.append(float(col_diff.sum()) / frame_pixels)
-                    diff_frac.append(float(np.count_nonzero(diff > 0.08)) / frame_pixels)
+                    if prev_blur is not None:
+                        diff = np.abs(cur_blur - prev_blur)
+                        col_diff = diff.sum(axis=0)
+                        raw_diff.append(float(col_diff.sum()) / frame_pixels)
+                        diff_frac.append(float(np.count_nonzero(diff > 0.08)) / frame_pixels)
 
-                    act = diff > 0.018
-                    w_diff = np.where(act, diff, np.float32(0.0))
-                    col_w = w_diff.sum(axis=0)
-                    wl = float(col_w[:c1].sum())
-                    wc = float(col_w[c1:c2].sum())
-                    wr = float(col_w[c2:].sum())
-                    w_tot = wl + wc + wr
-                    w_active_list.append(w_tot)
-                    if w_tot > 0.15:
-                        raw_pan.append(float(np.dot(col_w, x_1d)) / w_tot)
+                        act = diff > 0.018
+                        w_diff = np.where(act, diff, np.float32(0.0))
+                        col_w = w_diff.sum(axis=0)
+                        wl = float(col_w[:c1].sum())
+                        wc = float(col_w[c1:c2].sum())
+                        wr = float(col_w[c2:].sum())
+                        w_tot = wl + wc + wr
+                        w_active_list.append(w_tot)
+                        if w_tot > 0.15:
+                            raw_pan.append(float(np.dot(col_w, x_1d)) / w_tot)
+                        else:
+                            raw_pan.append(0.0)
+
+                        raw_left.append(float(col_diff[:c1].sum()) / (sh * c1))
+                        raw_center.append(float(col_diff[c1:c2].sum()) / (sh * (c2 - c1)))
+                        raw_right.append(float(col_diff[c2:].sum()) / (sh * (sw - c2)))
+
+                        col_act = np.count_nonzero(act, axis=0)
+                        area_left.append(float(col_act[:c1].sum()) / frame_pixels)
+                        area_center.append(float(col_act[c1:c2].sum()) / frame_pixels)
+                        area_right.append(float(col_act[c2:].sum()) / frame_pixels)
+
+                        pan_left.append(float(np.dot(col_w[:c1], x_1d[:c1])) / wl if wl > 0.05 else -0.66667)
+                        pan_center.append(float(np.dot(col_w[c1:c2], x_1d[c1:c2])) / wc if wc > 0.05 else 0.0)
+                        pan_right.append(float(np.dot(col_w[c2:], x_1d[c2:])) / wr if wr > 0.05 else 0.66667)
                     else:
+                        raw_diff.append(0.0)
+                        diff_frac.append(0.0)
+                        w_active_list.append(0.0)
                         raw_pan.append(0.0)
+                        raw_left.append(0.0)
+                        raw_center.append(0.0)
+                        raw_right.append(0.0)
+                        area_left.append(0.0)
+                        area_center.append(0.0)
+                        area_right.append(0.0)
+                        pan_left.append(-0.66667)
+                        pan_center.append(0.0)
+                        pan_right.append(0.66667)
 
-                    raw_left.append(float(col_diff[:c1].sum()) / (sh * c1))
-                    raw_center.append(float(col_diff[c1:c2].sum()) / (sh * (c2 - c1)))
-                    raw_right.append(float(col_diff[c2:].sum()) / (sh * (sw - c2)))
+                    prev_blur = cur_blur
 
-                    col_act = np.count_nonzero(act, axis=0)
-                    area_left.append(float(col_act[:c1].sum()) / frame_pixels)
-                    area_center.append(float(col_act[c1:c2].sum()) / frame_pixels)
-                    area_right.append(float(col_act[c2:].sum()) / frame_pixels)
-
-                    pan_left.append(float(np.dot(col_w[:c1], x_1d[:c1])) / wl if wl > 0.05 else -0.66667)
-                    pan_center.append(float(np.dot(col_w[c1:c2], x_1d[c1:c2])) / wc if wc > 0.05 else 0.0)
-                    pan_right.append(float(np.dot(col_w[c2:], x_1d[c2:])) / wr if wr > 0.05 else 0.66667)
-                else:
-                    raw_diff.append(0.0)
-                    diff_frac.append(0.0)
-                    w_active_list.append(0.0)
-                    raw_pan.append(0.0)
-                    raw_left.append(0.0)
-                    raw_center.append(0.0)
-                    raw_right.append(0.0)
-                    area_left.append(0.0)
-                    area_center.append(0.0)
-                    area_right.append(0.0)
-                    pan_left.append(-0.66667)
-                    pan_center.append(0.0)
-                    pan_right.append(0.66667)
-
-                prev_blur = cur_blur
-
-            stderr_bytes = proc.stderr.read() if proc.stderr else b''
-            proc.wait(timeout=15)
-        except BaseException:
-            _env.kill_tree(proc)
-            raise
+                proc.wait(timeout=15)
+            except BaseException:
+                _env.kill_tree(proc)
+                raise
+        if proc.returncode != 0:
+            stderr_file.seek(0)
+            stderr_bytes = stderr_file.read()
 
     if proc.returncode != 0:
         err_msg = stderr_bytes.decode('utf-8', errors='replace').strip()
