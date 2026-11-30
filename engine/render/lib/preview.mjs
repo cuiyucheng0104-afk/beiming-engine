@@ -243,8 +243,9 @@ export function scanFilmState({ root, repoRoot, filmDir, relDir, allowed = [root
   } else {
     const evFile = [chosen?.runDir && path.join(chosen.runDir, 'events.json'), path.join(filmDir, 'events.json')].filter(Boolean).find(isFile);
     const rawEv = evFile ? readJsonSafe(evFile) : null;
-    if (Array.isArray(rawEv)) {
-      events = rawEv
+    const evList = Array.isArray(rawEv) ? rawEv : (Array.isArray(rawEv?.ev) ? rawEv.ev : []);
+    if (evList.length) {
+      events = evList
         .filter(e => e && typeof e.t === 'number' && Number.isFinite(e.t) && e.t >= 0 && (e.cue || e.id))
         .map(e => ({
           id: String(e.cue || e.id || e.type || ''),
