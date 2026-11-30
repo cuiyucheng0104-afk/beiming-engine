@@ -35,6 +35,16 @@ export async function createFilm({ THREE, TSL, renderer, pipeline, width: W, hei
     if (typeof orig !== 'function') continue;
     ctx[name] = function (...args) { drawCalls++; return orig.apply(this, args); };
   }
+  let saveDepth = 0;
+  if (typeof ctx.save === 'function' && typeof ctx.restore === 'function') {
+    const origSave = ctx.save;
+    const origRestore = ctx.restore;
+    ctx.save = function (...args) { saveDepth++; return origSave.apply(this, args); };
+    ctx.restore = function (...args) {
+      if (saveDepth > 0) saveDepth--;
+      return origRestore.apply(this, args);
+    };
+  }
   // 显示层贴图：上传时才读画布；行序自上而下，按屏幕坐标逐像素取（不翻 y、不插值）；数值就是 sRGB，不做色彩空间换算
   const ovTex = new THREE.DataTexture(null, W, H, THREE.RGBAFormat);
   Object.defineProperty(ovTex.image, 'data', {
@@ -69,10 +79,22 @@ export async function createFilm({ THREE, TSL, renderer, pipeline, width: W, hei
         look.render(S.scene, S.camera, globalThis.__LOOKDEV ? mergeParams(rawLook, globalThis.__LOOKDEV) : rawLook);
         if (draw) {
           markGpu(renderer, 'overlay');   // 显示层在 CPU 上画，这一段是 GPU 等它的时间
-          if (dirty) ctx.clearRect(0, 0, W, H);
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.globalAlpha = 1;
+          ctx.globalCompositeOperation = 'source-over';
+          if (dirty) { ctx.clearRect(0, 0, W, H); dirty = false; }
           drawCalls = 0;
-          const result = globalThis.__BMQA_OFFSCREEN?.hide === 'layer' ? false : draw(ctx, t, S, sctx);
-          dirty = drawCalls > 0;
+          let result = false;
+          if (globalThis.__BMQA_OFFSCREEN?.hide !== 'layer') {
+            const baseDepth = saveDepth;
+            ctx.save();
+            try {
+              result = draw(ctx, t, S, sctx);
+            } finally {
+              while (saveDepth > baseDepth) ctx.restore();
+              dirty = drawCalls > 0;
+            }
+          }
           const on = result !== false && drawCalls > 0;
           if (on) ovTex.needsUpdate = true;
           overlayOn.value = on ? 1 : 0;

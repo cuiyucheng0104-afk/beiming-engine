@@ -17,6 +17,11 @@ import { createFullscreen } from './pass.js';
 import { markGpu, markGpuZero } from '../gputimer.mjs';
 
 const unsupported = (code, msg) => Object.assign(new Error(msg), { code });
+const hasStage = st => !!(st && (
+  (Array.isArray(st.lights) ? st.lights.length > 0 : !!st.lights) ||
+  (Array.isArray(st.haze) ? st.haze.length > 0 : !!st.haze) ||
+  st.dof || st.shaft
+));
 // WP5 安全白名单（fail-closed）：只有 __LOOKDEV 的顶层键全部落在此表内（不影响 scene / depth / ID 通道）时，才允许复用中间层快照
 export const LOOKDEV_CACHE_KEYS = Object.freeze(new Set(['grade', 'fog', 'bloom', 'kuwahara', 'paper', 'vignette', 'grain', 'outline']));
 const lookdevCacheSafe = ld => !ld || (typeof ld === 'object' && !Array.isArray(ld) && Object.keys(ld).every(k => LOOKDEV_CACHE_KEYS.has(k)));
@@ -77,7 +82,11 @@ export function createLook({ THREE, TSL, renderer }, { width: W, height: H, ss =
 
   function render(scene, camera, p = {}) {
     const t = p.t ?? 0, k = H / refHeight, kp = Math.max(1, Math.round(k));   // kp：图片纸纹 / 颗粒的整数像素倍率
-    const { outline: OL, kuwahara: KW, bloom: BL, grade: GR, fog: FG, paper: PA, vignette: VG, grain: GN, grainSize, grainHold } = lookParams(p, D);
+    const { outline: OL, kuwahara: KW, bloom: BL, grade: GR, fog: FG, stage: ST, paper: PA, vignette: VG, grain: GN, grainSize, grainHold } = lookParams(p, D);
+    if (hasStage(ST)) throw unsupported('unsupported.look', '离屏 look 未支持暗场舞台光（stage）');
+    if (KW && KW.strength > 0 && KW.radius > 0 && KW.anisotropy > 0) {
+      throw unsupported('unsupported.look', '离屏 look 未支持各向异性 Kuwahara（kuwahara.anisotropy）');
+    }
     const prev = renderer.getRenderTarget(), prevClear = renderer.getClearColor(new THREE.Color()), prevAlpha = renderer.getClearAlpha();
     try {
       markGpu(renderer, 'paper'); paper.prepare();

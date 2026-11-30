@@ -115,5 +115,6 @@ export function paintBrushGlyph(G, t, { edge = 0.035, rgb = [255, 252, 246] } = 
     const o = G.idx[j] * 4; d[o] = rgb[0]; d[o + 1] = rgb[1]; d[o + 2] = rgb[2]; d[o + 3] = G.a[j] * v * G.dry[j] / 255; any = true;
   }
   if (any) G.octx.putImageData(G.img, 0, 0);
+  else G.octx.clearRect(0, 0, G.size, G.size);
   return any;
 }

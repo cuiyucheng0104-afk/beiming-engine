@@ -6,6 +6,7 @@ import * as M from '../../engine/core/math.js';
 import * as C from '../../engine/core/clock.js';
 import { createNoise2D, createNoise3D } from '../../engine/core/noise.js';
 import { inkStroke, brushOutline } from '../../engine/core/stroke.js';
+import { createTempoFromFrames } from '../../engine/core/tempo.js';
 
 // 确定性的取样：不用 Math.random，失败时可复现
 const R = M.mulberry(20261110);
@@ -189,4 +190,30 @@ test('stroke：brushOutline 确定性、单点画圆、非法参数报错', () =
   assert.throws(() => brushOutline(wave(), { entry: 'zigzag' }), /entry/);
   assert.throws(() => brushOutline(wave(), { exit: 'hook' }), /exit/);
   assert.throws(() => brushOutline(wave(), { size: 0 }), /size/);
+});
+
+test('stroke：brushOutline 极短折线重采样折成单点时按单点画圆，不抛 TypeError', () => {
+  const tiny = brushOutline([[0, 0], [0.2, 0]]);
+  assert.equal(tiny.outline.length, 16);
+  assert.equal(tiny.spine.length, 1);
+  assert.equal(tiny.length, 0);
+  for (const p of tiny.outline) assert.ok(Number.isFinite(p[0]) && Number.isFinite(p[1]));
+  const tinyReturn = brushOutline([[0, 0], [0.2, 0]], { entry: 'exposed', exit: 'return' });
+  assert.equal(tinyReturn.outline.length, 16);
+  assert.equal(tinyReturn.spine.length, 1);
+  assert.equal(tinyReturn.length, 0);
+});
+
+test('stroke：brushOutline 拒绝非正或非有限 spacing', () => {
+  for (const bad of [0, -1, NaN, Infinity, null, '1']) {
+    assert.throws(() => brushOutline([[0, 0]], { spacing: bad }), TypeError, `单点 spacing=${String(bad)}`);
+    assert.throws(() => brushOutline([[0, 0], [10, 0]], { spacing: bad }), TypeError, `折线 spacing=${String(bad)}`);
+  }
+});
+
+// ── tempo ──
+test('tempo：createTempoFromFrames 整数帧起点换算回 frame 不应因秒数舍入早退 1 帧', { todo: '修改节拍表帧号换算可能改变已有作品事件帧，待单独评审画面影响后修复' }, () => {
+  const tempo = createTempoFromFrames([{ id: 'A', start: 8, bpm: 120, meter: 4 }], { fps: 24 });
+  assert.equal(tempo.frame('A', 1, 1), 8);
+  assert.equal(tempo.cueFrames({ start: ['A', 1, 1] }).start, 8);
 });

@@ -12,12 +12,17 @@
 import * as THREE from 'three';
 
 export async function loadPlates(names, { dir = './assets/plates', linear = [] } = {}) {
-  const meta = await (await fetch(`${dir}/plates.json`)).json();
+  const base = dir.replace(/\/+$/, '');
+  const metaUrl = `${base}/plates.json`;
+  const res = await fetch(metaUrl);
+  if (!res.ok) throw new Error(`底板清单加载失败：${metaUrl}（HTTP ${res.status}）`);
+  const meta = await res.json();
   const M = {}; for (const p of meta.plates) M[p.name] = p;
   const loader = new THREE.TextureLoader();
   const tex = {};
   await Promise.all(names.map(async n => {
-    const t = await loader.loadAsync(M[n] ? M[n].url : `${dir}/${n}.png`);
+    const src = M[n]?.file ? `${base}/${M[n].file}` : (M[n]?.url || `${base}/${n}.png`);
+    const t = await loader.loadAsync(src);
     t.colorSpace = linear.includes(n) ? THREE.NoColorSpace : THREE.SRGBColorSpace;
     t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter; t.anisotropy = 8;
     tex[n] = t;
