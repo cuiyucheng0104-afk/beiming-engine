@@ -3,7 +3,7 @@
 //   每个取值点核心照参考包的设置出 16 个种子（带 --passes，读颜色与每个分灯组），两道门照第 3 级（level3.mjs）逐通道判：
 //     floor  核心一个种子对参考包 seed00 的整帧 HDR-FLIP 平均值 ≤ k × 地板。color 的地板读参考包的 floor.seedVsSeedFlipMean；
 //            分灯组的地板参考包里没有，拿参考包 seed00 对 seed01 的同一个通道现算（量法与标准答案机量地板时相同），报告里写明是现算的；
-//            分灯组在参考包各种子都全黑时没有地板可比，核心也全黑记 black、算过，核心有亮度不过；color 主层地板缺项或全黑一律不过
+//            分灯组在参考包各种子都全黑时没有地板可比，核心也全黑记 black、算过，核心有亮度不过；color 主层地板缺项或参考、核心任一边整幅全黑一律不过
 //     welch  核心 16 个种子对参考包 16 个种子
 //   判 l4/a（高光，27 帧）、l4/b（点光、平行光）、l4/d（倒角与遮蔽这两种图案节点）、l4/e（镜面地面）；别的只记不判：l4/c 链接
 //   （Cycles 有反弹光，比照记录见下）、l4/f 真包。
@@ -161,16 +161,19 @@ export function groupSumError(layers) {
   return worst;
 }
 
-/** 一个通道的两道门。color 的地板读参考包清单的 floor.seedVsSeedFlipMean，缺项或不是正数不判（记 unset，不过）；
+/** 一个通道的两道门。color 主层参考或核心整幅全黑判不过（记 fail）；地板读参考包清单的 floor.seedVsSeedFlipMean，缺项或不是正数不判（记 unset，不过）；
  *  分灯组的地板现算（参考包 seed00 对 seed01） */
 export function gates(w, h, cores, seeds, ref, name) {
   const computed = name !== 'color';
   const fl = computed ? hdrFlip(frame(w, h, seeds[0]), frame(w, h, seeds[1])).value : ref.floor?.seedVsSeedFlipMean;
   const value = hdrFlip(frame(w, h, seeds[0]), frame(w, h, cores[0])).value;
   // 分灯组本来就可能整层全黑（这一组的灯照不到画面）：参考包各种子这一层全黑时核心也要全黑（记 black，算过）。
-  // color 主层不走这条：地板缺项或整幅全黑都不判；分灯组不黑而两个种子出了同一张图是坏包，也不判
+  // color 主层不走这条：参考或核心整幅全黑直接判不过（清单里有正的地板也一样，黑屏不能记成通过），地板缺项不判；
+  // 分灯组不黑而两个种子出了同一张图是坏包，也不判
   const allBlack = (xs) => xs.every((x) => x.every((v) => v === 0));
-  const f = fl > 0 ? floorGate({ pack: { ...ref, floor: { ...ref.floor, seedVsSeedFlipMean: Math.min(fl, 1) } }, value })
+  const colorBlack = !computed && (allBlack(seeds) || allBlack(cores));
+  const f = colorBlack ? { status: 'fail', value, reason: allBlack(seeds) ? 'color 主层：参考包整幅全黑' : 'color 主层：核心整幅全黑' }
+    : fl > 0 ? floorGate({ pack: { ...ref, floor: { ...ref.floor, seedVsSeedFlipMean: Math.min(fl, 1) } }, value })
     : !computed ? { status: 'unset', value, reason: typeof fl === 'number' ? '参考包清单的地板是 0' : '参考包清单缺 floor.seedVsSeedFlipMean' }
     : allBlack(seeds) ? { status: allBlack(cores) ? 'black' : 'fail', value, reason: '参考包这一层全黑，核心也要全黑' } : { status: 'unset', value, reason: '地板是 0：参考包两个种子出了同一张图' };
   const wg = welchGate(cores.map((c) => frame(w, h, c)), seeds.map((c) => frame(w, h, c)));

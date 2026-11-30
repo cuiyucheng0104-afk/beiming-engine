@@ -69,13 +69,20 @@ test('两道门：分灯组参考包这一层全黑、核心也全黑算过（�
   assert.equal(same.ok, false);
   // color 主层：整幅全黑不走全黑的例外，地板照参考包清单判
   const colorBlack = gates(w, h, flat(0), flat(0), { floor: { ...ref.floor, seedVsSeedFlipMean: 0 } }, 'color');
-  assert.equal(colorBlack.floor.status, 'unset');
+  assert.equal(colorBlack.floor.status, 'fail');
   assert.equal(colorBlack.ok, false);
+  // color 主层参考与核心都全黑、清单地板是正数：黑屏不能记成通过
+  const colorBlackFloor = gates(w, h, flat(0), flat(0), ref, 'color');
+  assert.equal(colorBlackFloor.ok, false);
+  assert.equal(colorBlackFloor.floor.status, 'fail');
+  // 只有一边全黑也不过
+  assert.equal(gates(w, h, flat(0), flat(0.5), ref, 'color').ok, false);
+  assert.equal(gates(w, h, flat(0.5), flat(0), ref, 'color').ok, false);
   // 参考包清单缺地板（缺项或写成 null）：不判，不过，也不改拿种子现算
   for (const floor of [{ rerunBitExact: true }, { rerunBitExact: true, seedVsSeedFlipMean: null }, undefined]) {
     for (const v of [0, 0.5]) {
       const g = gates(w, h, flat(v), flat(v), { floor }, 'color');
-      assert.equal(g.floor.status, 'unset', JSON.stringify(floor));
+      assert.equal(g.floor.status, v === 0 ? 'fail' : 'unset', JSON.stringify(floor));
       assert.equal(g.ok, false, JSON.stringify(floor));
     }
   }
