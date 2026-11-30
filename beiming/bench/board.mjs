@@ -142,6 +142,28 @@ function unique(items, key, at) {
 }
 
 const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+/** 按等级升序、题号码点升序为隐藏题分配稳定匿名编号（供看板与套卷共用）。 */
+export function buildHiddenIdMap(items) {
+  const seen = new Map();
+  for (const item of items) {
+    const isHidden = item?.hidden === true || item?.visibility === 'hidden' || item?.flags?.hidden === true;
+    const id = item?.questionId ?? item?.id;
+    const level = item?.level;
+    if (isHidden && typeof id === 'string' && Number.isInteger(level) && !seen.has(id)) {
+      seen.set(id, { id, level });
+    }
+  }
+  const sorted = [...seen.values()].sort((a, b) => a.level - b.level || cmp(a.id, b.id));
+  const perLevel = new Map();
+  const map = new Map();
+  for (const { id, level } of sorted) {
+    const seq = (perLevel.get(level) ?? 0) + 1;
+    perLevel.set(level, seq);
+    map.set(id, `hidden-L${level}-${seq}`);
+  }
+  return map;
+}
 const tupleKey = (...parts) => parts.map((p) => `${String(p).length}:${String(p)}`).join('|');
 const div = (a, b) => (b ? a / b : null);
 function mean(values) {
@@ -339,17 +361,15 @@ function buildMatrix({ asOf, questions, results, cards, caps, previous, maskHidd
   const calibrationChanges = [];
 
   const sorted = [...byId.values()].sort((a, b) => a.level - b.level || cmp(a.id, b.id));
+  const hiddenIdMap = maskHiddenIds ? buildHiddenIdMap(sorted) : null;
   const idMap = new Map();
   let hiddenSeq = 0;
-  const hiddenLevelSeq = new Map();
   const rows = sorted.map((row) => {
     let publicId = row.id;
     let publicTitle = row.hidden ? `隐藏题 ${row.id}` : row.title;
     if (row.hidden && maskHiddenIds) {
       hiddenSeq += 1;
-      const lvSeq = (hiddenLevelSeq.get(row.level) ?? 0) + 1;
-      hiddenLevelSeq.set(row.level, lvSeq);
-      publicId = `hidden-L${row.level}-${lvSeq}`;
+      publicId = hiddenIdMap.get(row.id);
       publicTitle = `隐藏题 #${hiddenSeq}`;
     }
     idMap.set(row.id, publicId);

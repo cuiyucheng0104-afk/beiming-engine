@@ -7,11 +7,12 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { EvalError, EXIT, contractError, runCli, usageError } from './session/cli.mjs';
+import { killAll } from './session/exec.mjs';
 import { isInside } from './session/paths.mjs';
 import { assertEvalRoot, resolveEvalRoot } from './session/sandbox.mjs';
 import { isCalendarDate } from '../cards/status.mjs';
 import { isPlainObject, withFileLock } from '../jobs/ledger.mjs';
-import { BOARD_FORMAT, appendBoardHistory, buildBoard, renderBoardHtml } from './board.mjs';
+import { BOARD_FORMAT, appendBoardHistory, buildBoard, buildHiddenIdMap, renderBoardHtml } from './board.mjs';
 import { RESULT_FORMAT, SOURCES, hasBlockedByChanged, runExamQuestion } from './runner.mjs';
 import { scanQuestionLeaks, validateQuestion } from './validate-question.mjs';
 
@@ -815,30 +816,10 @@ function scanSuiteLeaks(value) {
   return leaks;
 }
 
-function buildHiddenIdMap(items) {
-  const seen = new Map();
-  for (const item of items) {
-    const isHidden = item?.visibility === 'hidden' || item?.flags?.hidden === true;
-    const id = item?.questionId ?? item?.id;
-    const level = item?.level;
-    if (isHidden && typeof id === 'string' && Number.isInteger(level) && !seen.has(id)) {
-      seen.set(id, { id, level });
-    }
-  }
-  const sorted = [...seen.values()].sort((a, b) => a.level - b.level || a.id.localeCompare(b.id));
-  const perLevel = new Map();
-  const map = new Map();
-  for (const { id, level } of sorted) {
-    const seq = (perLevel.get(level) ?? 0) + 1;
-    perLevel.set(level, seq);
-    map.set(id, `hidden-L${level}-${seq}`);
-  }
-  return map;
-}
-
 function sanitizePlanForReport(plan, hiddenIdMap = null) {
+  const maskId = (id) => (hiddenIdMap?.has(id) ? hiddenIdMap.get(id) : id);
   const cleanRun = (r) => ({
-    questionId: r.visibility === 'hidden' && hiddenIdMap?.has(r.questionId) ? hiddenIdMap.get(r.questionId) : r.questionId,
+    questionId: r.visibility === 'hidden' ? maskId(r.questionId) : r.questionId,
     level: r.level,
     visibility: r.visibility,
     model: r.model,
@@ -849,6 +830,7 @@ function sanitizePlanForReport(plan, hiddenIdMap = null) {
   });
   return {
     ...plan,
+    ...(Array.isArray(plan.rerunExpectedFailIds) ? { rerunExpectedFailIds: plan.rerunExpectedFailIds.map(maskId) } : {}),
     runs: plan.runs.map(cleanRun),
     ...(Array.isArray(plan.expectedFailRuns) ? { expectedFailRuns: plan.expectedFailRuns.map(cleanRun) } : {}),
   };
@@ -1084,7 +1066,9 @@ export async function runExamSuite({
     actualWithinBudgetCap,
   };
 
-  const hiddenIdMap = maskHiddenIds ? buildHiddenIdMap([...allQuestions, ...evalResults, ...plan.runs, ...results]) : null;
+  const hiddenIdMap = maskHiddenIds
+    ? buildHiddenIdMap([...allQuestions, ...evalResults, ...plan.runs, ...(plan.expectedFailRuns ?? []), ...results])
+    : null;
   const { historyRows } = writeSuiteAtomic(
     resolvedBoardDir,
     ['board.json', 'history.json', 'index.html', 'suite-report.json'],
@@ -1198,7 +1182,8 @@ const MINI = {
     },
     notes: ['参数错误 exit 2；题库校验或 40% 预算超限 exit 4。'],
   },
-  handler: async ({ opts }) => {
+  handler: async ({ opts }, ctx) => {
+    ctx.onCleanup(killAll);
     requireCommonOpts(opts);
     try {
       const res = await runExamSuite({
@@ -1221,9 +1206,12 @@ const MINI = {
         priors: opts.priors,
         maskHiddenIds: Boolean(opts['mask-hidden-ids']),
       });
+      const data = opts['mask-hidden-ids']
+        ? JSON.parse(fs.readFileSync(res.outputs.suiteReport, 'utf8'))
+        : res;
       return {
-        data: res,
-        outputs: Object.values(res.outputs),
+        data,
+        outputs: Object.values(data.outputs),
         text: `小卷（${res.asOf}）完成：${res.summary.passedRuns}/${res.summary.scoredRuns} 通过，历史行数 ${res.summary.historyRows}`,
       };
     } catch (err) {
@@ -1245,7 +1233,7 @@ const FULL1 = {
     },
     notes: ['参数错误 exit 2；题库/隐藏题数量不足或泄露门禁不通过 exit 4。'],
   },
-  handler: (ctx) => runFullCli(ctx, 'full-1'),
+  handler: (parsed, ctx) => runFullCli(parsed, ctx, 'full-1'),
 };
 
 const FULL2 = {
@@ -1264,7 +1252,7 @@ const FULL2 = {
       'level3-unit-tokens': { type: 'number', default: B15_T3_TOKENS, desc: '三级及以上题的预算估算单价' },
     },
   },
-  handler: (ctx) => runFullCli(ctx, 'full-2'),
+  handler: (parsed, ctx) => runFullCli(parsed, ctx, 'full-2'),
 };
 
 const FULL3 = {
@@ -1277,7 +1265,7 @@ const FULL3 = {
       'stepping-stone-source': { type: 'string', choices: SOURCES, default: 'three', desc: '三道四级垫脚题的帧源' },
     },
   },
-  handler: (ctx) => runFullCli(ctx, 'full-3'),
+  handler: (parsed, ctx) => runFullCli(parsed, ctx, 'full-3'),
 };
 
 const FULL4 = {
@@ -1290,10 +1278,11 @@ const FULL4 = {
       'level4-shot-source': { type: 'string', choices: SOURCES, default: 'three', desc: '四级整镜公开题与隐藏变体的帧源' },
     },
   },
-  handler: (ctx) => runFullCli(ctx, 'full-4'),
+  handler: (parsed, ctx) => runFullCli(parsed, ctx, 'full-4'),
 };
 
-async function runFullCli({ opts }, mode) {
+async function runFullCli({ opts }, ctx, mode) {
+  ctx.onCleanup(killAll);
   requireCommonOpts(opts);
   let previousBlockedBy = {};
   if (opts['previous-blocked-by']) {
@@ -1331,13 +1320,9 @@ async function runFullCli({ opts }, mode) {
       maskHiddenIds: Boolean(opts['mask-hidden-ids']),
     });
     const label = mode === 'full-4' ? '全卷四' : mode === 'full-3' ? '全卷三' : mode === 'full-2' ? '全卷二' : '全卷一';
-    const cliHiddenMap = opts['mask-hidden-ids'] ? buildHiddenIdMap([...res.plan.runs, ...res.results]) : null;
-    const data = (mode === 'full-2' || mode === 'full-3' || mode === 'full-4' || cliHiddenMap) ? {
-      ...res,
-      plan: sanitizePlanForReport(res.plan, cliHiddenMap),
-      results: res.results.map((r) => sanitizeResultForReport(r, cliHiddenMap)),
-      outputs: Object.fromEntries(Object.entries(res.outputs).map(([key, file]) => [key, path.basename(file)])),
-    } : res;
+    const data = (mode === 'full-2' || mode === 'full-3' || mode === 'full-4' || opts['mask-hidden-ids'])
+      ? JSON.parse(fs.readFileSync(res.outputs.suiteReport, 'utf8'))
+      : res;
     return {
       data,
       outputs: Object.values(data.outputs),

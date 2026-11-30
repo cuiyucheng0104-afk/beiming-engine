@@ -195,6 +195,7 @@ const RULES = {
         else unfollowedIds.push(id);
       }
       const followedRatio = beatEvents.length ? followed / beatEvents.length : 0;
+      const movableRatio = beatEvents.length ? movableCount / beatEvents.length : 0;
       const bpmMatched = readBaseBpm === baseBpm && readProbeBpm === probeBpm;
       const reqMovableCount = hasReq && missingIds.length === 0
         ? requiredEventIds.filter((id) => movableIds.has(id)).length
@@ -215,6 +216,8 @@ const RULES = {
         events: beatEvents.length,
         followedRatio,
         movableCount,
+        movableRatio,
+        ...(hasReq ? { reqFollowedRatio } : {}),
         unfollowedIds,
         missingIds,
       };

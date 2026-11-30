@@ -7,7 +7,7 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 
-const active = new Set();
+const active = new Map();
 
 function killTree(child, signal = 'SIGTERM') {
   if (!child?.pid) return;
@@ -17,7 +17,11 @@ function killTree(child, signal = 'SIGTERM') {
 
 /** 结束所有仍在运行的子进程树（供 SIGINT / SIGTERM 清理用）。 */
 export function killAll() {
-  for (const child of active) { killTree(child, 'SIGTERM'); killTree(child, 'SIGKILL'); }
+  for (const [child, stopTimers] of active) {
+    stopTimers();
+    killTree(child, 'SIGTERM');
+    killTree(child, 'SIGKILL');
+  }
   active.clear();
 }
 
@@ -34,20 +38,34 @@ export function runTool(cmd, args, { cwd, timeoutMs = 10 * 60 * 1000, env = proc
       resolve({ exitCode: null, stdout, stderr, timedOut, error });
       return;
     }
-    active.add(child);
+    let killTimer = null;
     const kill = () => {
       killTree(child, 'SIGTERM');
-      if (process.platform !== 'win32') setTimeout(() => killTree(child, 'SIGKILL'), 5000).unref();
+      if (process.platform !== 'win32') {
+        killTimer = setTimeout(() => killTree(child, 'SIGKILL'), 5000);
+        killTimer.unref();
+      }
     };
     const timer = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
     timer.unref();
+    const stopTimers = () => {
+      clearTimeout(timer);
+      if (killTimer !== null) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+    };
+    active.set(child, stopTimers);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', d => { if (stdout.length < 64 * 1024 * 1024) stdout += d; });
     child.stderr.on('data', d => { if (stderr.length < 8 * 1024 * 1024) stderr += d; });
-    if (input !== null) { child.stdin.end(input); }
-    child.on('error', error => { if (settled) return; settled = true; active.delete(child); clearTimeout(timer); resolve({ exitCode: null, stdout, stderr, timedOut, error }); });
-    child.on('close', code => { if (settled) return; settled = true; active.delete(child); clearTimeout(timer); resolve({ exitCode: code, stdout, stderr, timedOut, error: null }); });
+    if (input !== null) {
+      child.stdin.on('error', () => { /* 子进程提前退出时忽略 EPIPE/ERR_STREAM_DESTROYED */ });
+      child.stdin.end(input);
+    }
+    child.on('error', error => { if (settled) return; settled = true; active.delete(child); stopTimers(); resolve({ exitCode: null, stdout, stderr, timedOut, error }); });
+    child.on('close', code => { if (settled) return; settled = true; active.delete(child); stopTimers(); resolve({ exitCode: code, stdout, stderr, timedOut, error: null }); });
   });
 }
 

@@ -222,9 +222,9 @@
             "index": 1,
             "metric": "timeline.bpm-follow",
             "pass": false,
-            "movedRatio": null,
-            "movableRatio": null,
-            "requiredMovedRatio": null
+            "movedRatio": 0,
+            "movableRatio": 1,
+            "requiredMovedRatio": 0
           }
         ]
       },
@@ -255,9 +255,9 @@
             "index": 1,
             "metric": "timeline.bpm-follow",
             "pass": true,
-            "movedRatio": null,
-            "movableRatio": null,
-            "requiredMovedRatio": null
+            "movedRatio": 1,
+            "movableRatio": 1,
+            "requiredMovedRatio": 1
           }
         ]
       },
@@ -288,9 +288,9 @@
             "index": 1,
             "metric": "timeline.bpm-follow",
             "pass": true,
-            "movedRatio": null,
-            "movableRatio": null,
-            "requiredMovedRatio": null
+            "movedRatio": 1,
+            "movableRatio": 1,
+            "requiredMovedRatio": 1
           }
         ]
       }
@@ -399,16 +399,16 @@
         "positiveWorst": {
           "sample": "solution:30-1",
           "pass": true,
-          "movedRatio": null,
-          "movableRatio": null,
-          "requiredMovedRatio": null
+          "movedRatio": 1,
+          "movableRatio": 1,
+          "requiredMovedRatio": 1
         },
         "negativeBest": {
           "sample": "30-1-disable-card",
           "pass": false,
-          "movedRatio": null,
-          "movableRatio": null,
-          "requiredMovedRatio": null
+          "movedRatio": 0,
+          "movableRatio": 1,
+          "requiredMovedRatio": 0
         },
         "strictSideOfGap": true,
         "noiseFloorSafe": true,

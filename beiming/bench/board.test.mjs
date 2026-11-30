@@ -1348,3 +1348,29 @@ test('O12 负例与原型污染门禁：非法 filmType / source.renderer / fram
   assert.equal(protoTraps, 0);
 });
 
+test('buildHiddenIdMap 与 buildBoard 共用码点排序编号：同级大写排在小写之前', async () => {
+  const boardMod = await import('./board.mjs');
+  assert.equal(typeof boardMod.buildHiddenIdMap, 'function', 'board.mjs 应导出 buildHiddenIdMap 供套卷复用');
+  const items = [
+    question('h-a', 1, { flags: { hidden: true, expectedFail: false, blockedBy: [] } }),
+    question('h-B', 1, { flags: { hidden: true, expectedFail: false, blockedBy: [] } }),
+  ];
+  const map = boardMod.buildHiddenIdMap(items);
+  assert.equal(map.get('h-B'), 'hidden-L1-1');
+  assert.equal(map.get('h-a'), 'hidden-L1-2');
+
+  const masked = buildBoard({
+    asOf: AS_OF,
+    questions: items,
+    results: [
+      result('h-B', 'three', 'm1', 'pass', 1, { visibility: 'hidden' }),
+      result('h-a', 'three', 'm1', 'fail', 0, { visibility: 'hidden' }),
+    ],
+    maskHiddenIds: true,
+  });
+  const byId = new Map(masked.matrix.rows.map((r) => [r.questionId, r.rowMean]));
+  assert.equal(byId.get('hidden-L1-1'), 1);
+  assert.equal(byId.get('hidden-L1-2'), 0);
+});
+
+

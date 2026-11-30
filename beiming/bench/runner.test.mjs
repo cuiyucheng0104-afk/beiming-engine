@@ -1,6 +1,6 @@
 // B8：跑题器（本组件提供会话隔离与过程观测，一条命令跑完一道题并落盘）+ 默认测试不再跑 eval 域
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -512,3 +512,97 @@ await runCli({ command: 'probe', argv: ['--json'], spec: { summary: '', options:
     }
   }
 });
+
+test('exec.mjs 早退子进程写大输入不触发未捕获 EPIPE，且超时子进程退出后清理 SIGKILL 定时器', async () => {
+  // 1) 早退子进程 + 大块 stdin 输入：不得因未监听 stdin error 导致进程崩溃
+  const epipeProbe = `
+    import { runTool } from './beiming/bench/session/exec.mjs';
+    const big = 'x'.repeat(2 * 1024 * 1024);
+    for (let i = 0; i < 4; i += 1) {
+      const r = await runTool(process.execPath, ['-e', 'process.exit(0)'], { input: big, timeoutMs: 5000 });
+      if (r.exitCode !== 0 || r.error !== null) {
+        console.error('unexpected', r);
+        process.exit(2);
+      }
+    }
+    console.log('OK');
+  `;
+  const epipeRun = spawnSync(process.execPath, ['--input-type=module', '-e', epipeProbe], { cwd: REPO, encoding: 'utf8' });
+  assert.equal(epipeRun.status, 0, `早退子进程写 stdin 不得崩溃：${epipeRun.stderr}`);
+  assert.equal(epipeRun.stdout.trim(), 'OK');
+
+  // 2) 超时触发 SIGTERM 后子进程退出，必须清除 5 秒 SIGKILL 定时器
+  if (POSIX) {
+    const timerProbe = `
+      const origSet = globalThis.setTimeout;
+      const origClear = globalThis.clearTimeout;
+      const pendingKillTimers = new Set();
+      globalThis.setTimeout = (fn, ms, ...rest) => {
+        const h = origSet(fn, ms, ...rest);
+        if (ms === 5000) pendingKillTimers.add(h);
+        return h;
+      };
+      globalThis.clearTimeout = (h) => {
+        pendingKillTimers.delete(h);
+        return origClear(h);
+      };
+      const { runTool } = await import('./beiming/bench/session/exec.mjs');
+      const r = await runTool(process.execPath, ['-e', "process.on('SIGTERM', () => process.exit(0)); setTimeout(() => {}, 30000);"], { timeoutMs: 80 });
+      console.log(JSON.stringify({ timedOut: r.timedOut, pendingKillTimers: pendingKillTimers.size }));
+    `;
+    const timerRun = spawnSync(process.execPath, ['--input-type=module', '-e', timerProbe], { cwd: REPO, encoding: 'utf8' });
+    assert.equal(timerRun.status, 0, timerRun.stderr);
+    const out = JSON.parse(timerRun.stdout.trim());
+    assert.equal(out.timedOut, true);
+    assert.equal(out.pendingKillTimers, 0, '子进程退出后必须清除 5 秒 SIGKILL 定时器');
+  }
+});
+
+test('runner CLI 收到 SIGTERM 时经 killAll 清理 detached 做题子进程，不留孤儿进程', { skip: !POSIX && 'POSIX 进程组中断测试' }, async (t) => {
+  const sample = example('minimal.json');
+  const { dir, qFile, root } = await setup(t, sample);
+  const pidFile = join(dir, 'child.pid');
+  const sleeper = join(dir, 'sleep-solver.mjs');
+  await writeFile(sleeper, `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetTimeout(() => {}, 60_000);\n`);
+
+  const proc = spawn(process.execPath, [
+    RUNNER,
+    'run',
+    '--question', qFile,
+    '--root', root,
+    '--solver-cmd', `"${process.execPath}" "${sleeper}"`,
+  ], { cwd: REPO, stdio: ['ignore', 'pipe', 'pipe'] });
+
+  let childPid = null;
+  t.after(() => {
+    try { proc.kill('SIGKILL'); } catch {}
+    if (childPid) {
+      try { process.kill(-childPid, 'SIGKILL'); } catch {}
+      try { process.kill(childPid, 'SIGKILL'); } catch {}
+    }
+  });
+
+  for (let i = 0; i < 100; i += 1) {
+    if (existsSync(pidFile)) {
+      const parsed = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
+      if (Number.isInteger(parsed) && parsed > 0) { childPid = parsed; break; }
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(childPid, '做题子进程应已启动并写入 PID');
+
+  const exited = new Promise((resolve) => proc.once('close', (code) => resolve(code)));
+  proc.kill('SIGTERM');
+  const exitCode = await exited;
+  assert.equal(exitCode, 143);
+
+  await new Promise((r) => setTimeout(r, 150));
+  let alive = true;
+  try {
+    process.kill(childPid, 0);
+  } catch (err) {
+    if (err?.code === 'ESRCH') alive = false;
+  }
+  assert.equal(alive, false, 'runner CLI 收到 SIGTERM 后 detached 做题子进程必须已终止');
+});
+

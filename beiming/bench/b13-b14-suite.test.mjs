@@ -1,6 +1,6 @@
 // B13 + B14：每日小卷与全卷一组卷调度、40% 预算门控、隔离跑题与看板每日落盘自测
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -537,4 +537,197 @@ test('B16-full-3: 保持 full-2 23 场不变，新增 full-3 精确 26 场计分
   assert.equal(res3.summary.passedRuns, 26);
   assert.equal(res3.summary.expectedFailRuns, 5);
 });
+
+test('隐藏题掩码：预期失败重跑不泄露原题号，且看板、落盘报告与 CLI 匿名编号按码点完全一致', async (t) => {
+  const root = makeTempDir(t, 'beiming-suite-mask-align-');
+  const qDir = path.join(root, 'questions');
+  const hiddenDir = path.join(root, 'hidden');
+  const evalRoot = path.join(root, 'evals');
+  const boardDir = path.join(root, 'board');
+  fs.mkdirSync(qDir);
+  fs.mkdirSync(hiddenDir);
+  fs.mkdirSync(evalRoot);
+
+  const base29 = JSON.parse(fs.readFileSync(path.join(QUESTIONS_DIR, 'level-1/29-1.json'), 'utf8'));
+  const pubQ = { ...structuredClone(base29), id: '29-1', level: 1, flags: { hidden: false, expectedFail: false, blockedBy: [] } };
+  delete pubQ.refs;
+  fs.writeFileSync(path.join(qDir, '29-1.json'), JSON.stringify(pubQ, null, 2));
+
+  for (const spec of [
+    { id: '91-1', expectedFail: false, blockedBy: [] },
+    { id: '91-2', expectedFail: false, blockedBy: [] },
+    { id: '91-9', expectedFail: true, blockedBy: ['dep-v2'] },
+  ]) {
+    const hq = {
+      ...structuredClone(base29),
+      id: spec.id,
+      level: 1,
+      title: `SECRET-${spec.id}`,
+      flags: { hidden: true, expectedFail: spec.expectedFail, blockedBy: spec.blockedBy },
+    };
+    delete hq.refs;
+    fs.writeFileSync(path.join(hiddenDir, `${spec.id}.json`), JSON.stringify(hq, null, 2));
+  }
+
+  // 在 evalRoot 预置历史隐藏题结果（10-1 排在 91-1 之前；h-B 与 h-a 用于验证码点排序）
+  for (const pre of [
+    { id: '10-1', status: 'pass', pass: true, score: 1 },
+    { id: 'h-B', status: 'pass', pass: true, score: 1 },
+    { id: 'h-a', status: 'fail', pass: false, score: 0 },
+  ]) {
+    const preDir = path.join(evalRoot, pre.id, 'pre-1');
+    fs.mkdirSync(preDir, { recursive: true });
+    fs.writeFileSync(path.join(preDir, 'result.json'), JSON.stringify({
+      format: 'bench-result/0.1',
+      questionId: pre.id,
+      level: 1,
+      source: 'three',
+      model: 'family-a',
+      runId: 'pre-1',
+      status: pre.status,
+      pass: pre.pass,
+      score: pre.score,
+      error: null,
+      visibility: 'hidden',
+      blockedBy: [],
+      unmeasured: 0,
+      assertions: [],
+      cost: { tokens: 100, turns: 1, toolCalls: 0, wallMs: 1, gpuSeconds: 0 },
+      overBudget: [],
+      artifacts: [],
+      createdAt: '2026-11-24T00:00:00.000Z',
+    }, null, 2));
+  }
+
+  // 给 91-1 满分、91-2 零分，借分数校验 board.json 与 suite-report.json 对同一编号指代同一道题
+  await runExamSuite({
+    mode: 'full-1',
+    asOf: '2026-11-26',
+    questionsDir: qDir,
+    hiddenDir,
+    evalRoot,
+    boardDir,
+    hiddenCount: 2,
+    models: ['family-a', 'family-b'],
+    previousBlockedBy: { '91-9': ['dep-v1'] },
+    maskHiddenIds: true,
+    solver: async () => ({ tokens: 100, gpuSeconds: 0 }),
+    judge: ({ question }) => {
+      const ok = question.id !== '91-2';
+      return {
+        metrics: Object.fromEntries(question.scoring.map((s) => [s.metric, { pass: ok }])),
+        predicates: Object.fromEntries((question.basePredicates ?? []).map((p) => [p, ok])),
+      };
+    },
+  });
+
+  const board = JSON.parse(fs.readFileSync(path.join(boardDir, 'board.json'), 'utf8'));
+  const report = JSON.parse(fs.readFileSync(path.join(boardDir, 'suite-report.json'), 'utf8'));
+  const reportText = JSON.stringify(report);
+  for (const rawId of ['10-1', '91-1', '91-2', '91-9', 'h-B', 'h-a']) {
+    assert.equal(reportText.includes(rawId), false, `suite-report.json 不得泄露隐藏题号 ${rawId}`);
+  }
+  // 码点序：10-1 -> hidden-L1-1, 91-1 -> hidden-L1-2, 91-2 -> hidden-L1-3, 91-9 -> hidden-L1-4, h-B -> hidden-L1-5, h-a -> hidden-L1-6
+  assert.deepEqual(report.plan.rerunExpectedFailIds, ['hidden-L1-4'], 'rerunExpectedFailIds 必须掩码为匿名编号');
+  assert.deepEqual(board.reverseIndicators.expectedFailQuestions.ids, ['hidden-L1-4']);
+
+  const boardScore = new Map(board.matrix.rows.filter((r) => r.hidden).map((r) => [r.questionId, r.rowMean]));
+  const reportScore = new Map(report.results.filter((r) => r.visibility === 'hidden').map((r) => [r.questionId, r.score]));
+  assert.equal(boardScore.get('hidden-L1-2'), 1, '看板中 91-1 必须编号为 hidden-L1-2');
+  assert.equal(boardScore.get('hidden-L1-3'), 0, '看板中 91-2 必须编号为 hidden-L1-3');
+  assert.equal(boardScore.get('hidden-L1-5'), 1, '看板中 h-B 必须排在 h-a 之前并编号为 hidden-L1-5');
+  assert.equal(boardScore.get('hidden-L1-6'), 0, '看板中 h-a 必须编号为 hidden-L1-6');
+  assert.equal(reportScore.get('hidden-L1-2'), 1, 'suite-report 中 91-1 必须与看板同号 hidden-L1-2');
+  assert.equal(reportScore.get('hidden-L1-3'), 0, 'suite-report 中 91-2 必须与看板同号 hidden-L1-3');
+
+  // CLI --mask-hidden-ids --json 必须复用脱敏报告，与落盘 suite-report.json 逐项一致且不泄露 91-9
+  const prevFile = path.join(root, 'prev-blocked.json');
+  fs.writeFileSync(prevFile, JSON.stringify({ '91-9': ['dep-v1'] }));
+  const noopSolver = path.join(root, 'noop-solver.mjs');
+  fs.writeFileSync(noopSolver, 'process.exit(0);\n');
+  const boardDirCli = path.join(root, 'board-cli');
+  const cliRes = spawnSync(process.execPath, [
+    SUITE_CLI,
+    'full-1',
+    '--as-of', '2026-11-26',
+    '--questions-dir', qDir,
+    '--hidden-dir', hiddenDir,
+    '--eval-root', evalRoot,
+    '--board-dir', boardDirCli,
+    '--hidden-count', '2',
+    '--models', 'family-a,family-b',
+    '--previous-blocked-by', prevFile,
+    '--solver-cmd', `"${process.execPath}" "${noopSolver}"`,
+    '--mask-hidden-ids',
+    '--json',
+  ], { cwd: REPO, encoding: 'utf8' });
+  assert.equal(cliRes.status, 0, cliRes.stderr);
+  const cliEnv = JSON.parse(cliRes.stdout);
+  const cliReportOnDisk = JSON.parse(fs.readFileSync(path.join(boardDirCli, 'suite-report.json'), 'utf8'));
+  const cliText = JSON.stringify(cliEnv.data);
+  for (const rawId of ['10-1', '91-1', '91-2', '91-9', 'h-B', 'h-a']) {
+    assert.equal(cliText.includes(rawId), false, `CLI --json 输出不得泄露隐藏题号 ${rawId}`);
+  }
+  assert.deepEqual(cliEnv.data.plan, cliReportOnDisk.plan, 'CLI 返回的 plan 必须与落盘 suite-report.json 完全一致');
+  assert.deepEqual(cliEnv.data.results, cliReportOnDisk.results, 'CLI 返回的 results 必须与落盘 suite-report.json 完全一致');
+});
+
+test('suite CLI 收到 SIGTERM 时经 killAll 清理 detached 做题子进程，不留孤儿进程', { skip: process.platform === 'win32' && 'POSIX 进程组中断测试' }, async (t) => {
+  const root = makeTempDir(t, 'beiming-suite-sigterm-');
+  const qDir = path.join(root, 'questions');
+  fs.mkdirSync(qDir);
+  const base29 = JSON.parse(fs.readFileSync(path.join(QUESTIONS_DIR, 'level-1/29-1.json'), 'utf8'));
+  const pubQ = { ...structuredClone(base29), id: '29-1', level: 1, flags: { hidden: false, expectedFail: false, blockedBy: [] } };
+  delete pubQ.refs;
+  fs.writeFileSync(path.join(qDir, '29-1.json'), JSON.stringify(pubQ, null, 2));
+
+  const pidFile = path.join(root, 'child.pid');
+  const sleeper = path.join(root, 'sleep-solver.mjs');
+  fs.writeFileSync(sleeper, `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetTimeout(() => {}, 60_000);\n`);
+
+  const proc = spawn(process.execPath, [
+    SUITE_CLI,
+    'mini',
+    '--as-of', '2026-11-26',
+    '--questions-dir', qDir,
+    '--eval-root', path.join(root, 'evals'),
+    '--board-dir', path.join(root, 'board'),
+    '--count', '1',
+    '--models', 'family-a',
+    '--solver-cmd', `"${process.execPath}" "${sleeper}"`,
+  ], { cwd: REPO, stdio: ['ignore', 'pipe', 'pipe'] });
+
+  let childPid = null;
+  t.after(() => {
+    try { proc.kill('SIGKILL'); } catch {}
+    if (childPid) {
+      try { process.kill(-childPid, 'SIGKILL'); } catch {}
+      try { process.kill(childPid, 'SIGKILL'); } catch {}
+    }
+  });
+
+  for (let i = 0; i < 100; i += 1) {
+    if (fs.existsSync(pidFile)) {
+      const parsed = Number.parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+      if (Number.isInteger(parsed) && parsed > 0) { childPid = parsed; break; }
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(childPid, '做题子进程应已启动并写入 PID');
+
+  const exited = new Promise((resolve) => proc.once('close', (code) => resolve(code)));
+  proc.kill('SIGTERM');
+  const exitCode = await exited;
+  assert.equal(exitCode, 143);
+
+  await new Promise((r) => setTimeout(r, 150));
+  let alive = true;
+  try {
+    process.kill(childPid, 0);
+  } catch (err) {
+    if (err?.code === 'ESRCH') alive = false;
+  }
+  assert.equal(alive, false, 'suite CLI 收到 SIGTERM 后 detached 做题子进程必须已终止');
+});
+
 
