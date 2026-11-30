@@ -260,6 +260,21 @@ export function stage(root, inject, lock) {
   return root;
 }
 
+// 另编目录的锁：并行的测试文件各编各的负对照，共用 inject/ 时一个删了另一个要的程序。拿锁要等就每半秒再试；
+// 锁目录 30 分钟没动过当作上一个进程崩了留下的，删掉再拿
+function withInjectLock(fn) {
+  const lock = path.join(OUT, 'inject.lock');
+  fs.mkdirSync(OUT, { recursive: true });
+  for (;;) {
+    try { fs.mkdirSync(lock); break; } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      try { if (Date.now() - fs.statSync(lock).mtimeMs > 30 * 60 * 1000) fs.rmSync(lock, { recursive: true, force: true }); } catch { /* 别人刚放掉 */ }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    }
+  }
+  try { return fn(); } finally { fs.rmSync(lock, { recursive: true, force: true }); }
+}
+
 /**
  * 编出渲染程序，返回 { bin, key, shaders }。inject 是负对照用的故意改错：[{ file: 相对 beiming/sources/core/ 的路径, from, to }]，
  * from 必须恰好出现一次；有 inject 时在 out/ 下的拷贝里改和编，工作树不动。
@@ -271,18 +286,21 @@ export function buildRenderer({ inject = [] } = {}) {
   const key = sourceKey(inject);
   const bin = path.join(OUT, 'bin', `core-render-${key}${EXE}`);
   if (fs.existsSync(bin)) return { bin, key, shaders, built: false };
-
-  // 负对照另用一个构建目录：同一个包从两处源码编，共用一个目录时留下的程序是哪一处的说不清
-  let root = CORE, target = path.join(OUT, 'target');
-  if (inject.length) {
-    root = stage(path.join(OUT, 'inject', 'src'), inject);
-    target = path.join(OUT, 'inject', 'target');
-  }
-  freshTarget(target, key, path.join(root, 'path'));
-  const r = sh(cargoPath(), cargoNet(['build', '--locked', '--release', '--bin', 'core-render']), { cwd: path.join(root, 'path'), stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, CARGO_TARGET_DIR: target } });
-  if (r.status !== 0) throw new Error(`内核编不过：\n${r.stderr.split('\n').slice(-40).join('\n')}`);
-  fs.mkdirSync(path.dirname(bin), { recursive: true });
-  fs.copyFileSync(path.join(target, 'release', `core-render${EXE}`), `${bin}.tmp`);
-  fs.renameSync(`${bin}.tmp`, bin);
-  return { bin, key, shaders, built: true };
+  const compile = () => {
+    if (fs.existsSync(bin)) return { bin, key, shaders, built: false };
+    // 负对照另用一个构建目录：同一个包从两处源码编，共用一个目录时留下的程序是哪一处的说不清
+    let root = CORE, target = path.join(OUT, 'target');
+    if (inject.length) {
+      root = stage(path.join(OUT, 'inject', 'src'), inject);
+      target = path.join(OUT, 'inject', 'target');
+    }
+    freshTarget(target, key, path.join(root, 'path'));
+    const r = sh(cargoPath(), cargoNet(['build', '--locked', '--release', '--bin', 'core-render']), { cwd: path.join(root, 'path'), stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, CARGO_TARGET_DIR: target } });
+    if (r.status !== 0) throw new Error(`内核编不过：\n${r.stderr.split('\n').slice(-40).join('\n')}`);
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.copyFileSync(path.join(target, 'release', `core-render${EXE}`), `${bin}.tmp`);
+    fs.renameSync(`${bin}.tmp`, bin);
+    return { bin, key, shaders, built: true };
+  };
+  return inject.length ? withInjectLock(compile) : compile();
 }
