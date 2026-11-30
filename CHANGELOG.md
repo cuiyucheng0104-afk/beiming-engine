@@ -38,6 +38,7 @@
 - `beiming/sources/core/chassis/rerender.mjs` 做场景包同帧同种子两遍的逐位检查（两种求交各两遍，比每个通道、线性颜色与 PNG 的 sha256，并做 EXR 往返），按机器存进 `chassis/rerender/`；苹果 M5 Pro 与 RTX 5090 两份记录与两份显卡上限都已入库，结论是同机同种子用哈希档、跨机用容差档。
 - `beiming/sources/core/chassis/passes-exr.mjs` 把核心 `render-pack --passes` 的出层目录转成多层 EXR（通道名照输出通道契约，`writeExr` 写、`readExr` 读回逐位比）。
 - 核心渲染程序 `core-render info --limits` 输出适配器与设备的上限、特性全文的 JSON；`beiming/sources/core/chassis/limits.mjs` 把它按机器存进 `chassis/limits/`，苹果 M5 Pro（Metal）一份已入库。
+- C 路线新增长镜头与媒介交接指南、OneTake 固定版本考察及原创《校准环》。可重渲平面转三维的匹配版和错位版，也可用独立夹具复测追踪身份误判、瞬移漏报与快门漏采。
 - 题库新增 M4 B19 第 4 级整镜公开题 `42-1`（峡谷吐息整镜）、离线评分器 `evaluate-b19.mjs`、标准答案工程 `solutions/level-4/42-1/film.json` 与 `run-b19.mjs` 9 项逐卡关闭负对照，接入 `exam.mjs`（19 道公开题核验）与 `suite.mjs full-4`（全卷四精确 28 次计分调度），并完成 FX15 M4 技术卡跨题复用涨分实证。
 - 完成峡谷吐息 `film.lock` 全部 25 张技术卡逐张负对照全红验收（公开脱敏清单 `fire-breath/v15-controls.json`），独立复核将 22 张锁内未晋升卡升级为 `measured`（全库 `measured` 达 39 张）并重签 `film.lock`，同步修复生物材质同渲染器切换 `atmo.height-fog` 时的着色器缓存键串扰，附 `m4-v15-promotion.test.mjs`。
 - 题库新增 M4 B18 三道四级垫脚题（`41-1` 线性 HDR 后期链对拍、`41-2` 多段扫掠脊线运动学、`41-3` 指数阻尼吐息粒子闭式重放）、单一公开锁定阈值源 `gates-m4.json`、离线评分器 `evaluate-b18.mjs` 及真实调用 T17–T20 技术卡的标准答案与逐卡负对照，并接入 `exam.mjs`（18 道公开题核验）与 `suite.mjs full-3`（全卷三 26 次计分调度）。
