@@ -37,18 +37,72 @@ const lockedCardTests = new Map([
 const evalRoot = 'beiming/kernel/eval';
 const evalForbiddenPaths = ['beiming/sources', 'beiming/host', 'engine/render'];
 const evalForbiddenPackages = /^(?:three(?:-stdlib)?|@react-three\/[^/]+|(?:@playwright\/[^/]+|playwright(?:-core)?)|puppeteer(?:-core)?|bpy|@babylonjs\/[^/]+|babylonjs|pixi\.js|@pixi\/[^/]+|@webgpu\/[^/]+|gl|moderngl|opengl)(?:\/|$)/i;
-const evalForbiddenFields = /material|shader|lightintensity|roughness|metalness/i;
+const forbiddenFieldWords = new Set([
+  'material', 'materials',
+  'albedo',
+  'roughness',
+  'metallic', 'metalness',
+  'emission', 'emissive',
+  'intensity', 'lightintensity',
+  'shader', 'shaders',
+  'specular', 'diffuse', 'fresnel',
+  'brdf', 'bsdf',
+  'clearcoat', 'sheen', 'iridescence', 'anisotropy', 'subsurface',
+  'radiance', 'irradiance', 'luminance',
+  'ior',
+  'ambient',
+  'light', 'lights', 'lighting',
+]);
+const forbiddenFieldLightCompound = /^(?:point|spot|area|sun|sky|back|rim|key|fill|env|ambient|head|hemi)light$/;
+const forbiddenFieldSubstring = /(?:material|albedo|roughness|metallic|metalness|emission|emissive|intensity|shader|specular|fresnel|radiance|irradiance|luminance|clearcoat|iridescence|anisotropy|subsurface)/;
+const budgetFile = 'beiming/kernel/size-budget.json';
+const budgetSourceExtensions = new Set([...extensions, '.rs', '.wgsl', '.c', '.cpp', '.h', '.hpp']);
+const ignoredBudgetDirectories = new Set(['node_modules', 'target', '.venv', '.git']);
+const lockedEvalFieldDebt = [];
 // CommonJS 和 Node 对无扩展名路径、目录入口的补全顺序。
 const jsExtensions = ['.js', '.mjs', '.cjs', '.json', '.node'];
 const jsIndexes = jsExtensions.map((extension) => `index${extension}`);
 
+function isForbiddenField(name) {
+  if (typeof name !== 'string' || !name) return false;
+  const normalized = name
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([a-zA-Z])(\d)/g, '$1 $2')
+    .toLowerCase();
+  for (const part of normalized.split(/[^a-z0-9]+/)) {
+    if (!part) continue;
+    if (forbiddenFieldWords.has(part) || part.startsWith('light')) return true;
+    if (forbiddenFieldLightCompound.test(part) || forbiddenFieldSubstring.test(part)) return true;
+  }
+  return false;
+}
+
 // 用 Python 自带的 ast 模块解析 .py 源码，输出导入记录和含禁用词的名字与写入键。
 const pythonScanner = String.raw`
 import ast, json, re, sys
-pattern = re.compile(sys.argv[1], re.I)
+cfg = json.loads(sys.argv[1])
+FORBIDDEN_WORDS = set(cfg['words'])
+LIGHT_COMPOUND = re.compile(cfg['lightCompound'])
+FORBIDDEN_SUBSTR = re.compile(cfg['substr'])
 paths = json.loads(sys.stdin.buffer.read().decode('utf-8'))
 NAMES = ('id', 'attr', 'name', 'arg', 'asname', 'module', 'rest')
 LISTS = ('names', 'kwd_attrs')
+
+def is_forbidden_field(value):
+    if not value:
+        return False
+    s = re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', value)
+    s = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1 \2', s)
+    s = re.sub(r'([a-zA-Z])(\d)', r'\1 \2', s)
+    for part in re.split(r'[^a-z0-9]+', s.lower()):
+        if not part:
+            continue
+        if part in FORBIDDEN_WORDS or part.startswith('light'):
+            return True
+        if LIGHT_COMPOUND.match(part) or FORBIDDEN_SUBSTR.search(part):
+            return True
+    return False
 
 def text(node):
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -82,10 +136,10 @@ def scan(file):
     imports, fields = [], set()
     def name(value):
         for part in value.split('.'):
-            if pattern.search(part):
+            if is_forbidden_field(part):
                 fields.add(part)
     def key(value):
-        if value and pattern.search(value):
+        if value and is_forbidden_field(value):
             fields.add(value)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -143,6 +197,30 @@ function* sourceFiles(repoRoot, directory) {
   }
 }
 
+function isTestFile(relative) {
+  return /(?:^|\/)(?:test|tests|__tests__)(?:\/|$)|(?:^|\/)(?:test[._-]|conftest\.py$)|(?:[._-](?:test|spec))\.[^.]+$/i.test(relative);
+}
+
+function* budgetSourceFiles(repoRoot, directory, rootPrefix = `${newRoot}/`) {
+  for (const entry of directoryEntries(path.join(repoRoot, directory))) {
+    const file = `${directory}/${entry.name}`;
+    if (entry.isDirectory()) {
+      if (!archives.has(file) && !ignoredBudgetDirectories.has(entry.name)) {
+        yield* budgetSourceFiles(repoRoot, file, rootPrefix);
+      }
+      continue;
+    }
+    if (!entry.isFile() || !budgetSourceExtensions.has(path.extname(file))) continue;
+    const relative = file.startsWith(rootPrefix) ? file.slice(rootPrefix.length) : file;
+    if (!isTestFile(relative)) yield file;
+  }
+}
+
+function countSourceLines(content) {
+  if (content.length === 0) return 0;
+  return content.replace(/\r?\n$/, '').split(/\r?\n/).length;
+}
+
 function isWithin(file, directory) {
   return file === directory || file.startsWith(`${directory}/`);
 }
@@ -164,11 +242,11 @@ function checkOwnership(repoRoot, addProblem) {
     table = JSON.parse(readFileSync(path.join(repoRoot, tableFile), 'utf8'));
   } catch (error) {
     addProblem('ownership-dirs', tableFile, `无法读取目录归属表（${error.code ?? error.name}）`);
-    return;
+    return null;
   }
   if (!Array.isArray(table?.entries) || table.entries.some((entry) => typeof entry?.path !== 'string')) {
     addProblem('ownership-dirs', tableFile, '目录归属表缺少有效的 entries 路径列表');
-    return;
+    return null;
   }
   const actual = new Set(directoryNames(root));
   for (const parent of ['kernel', 'sources']) {
@@ -183,6 +261,103 @@ function checkOwnership(repoRoot, addProblem) {
   for (const entry of registered) {
     if (!actual.has(entry)) addProblem('ownership-dirs', `${newRoot}/${entry}`, '已登记的目录不存在');
   }
+  return registered;
+}
+
+function checkSizeBudgetAndDebt(repoRoot, registeredEntries, options, addProblem) {
+  let table;
+  try {
+    table = JSON.parse(readFileSync(path.join(repoRoot, budgetFile), 'utf8'));
+  } catch (error) {
+    addProblem('size-budget', budgetFile, `无法读取组件体量预算表（${error.code ?? error.name}）`);
+    return new Set();
+  }
+  if (!table || typeof table !== 'object' || !table.components || typeof table.components !== 'object' || Array.isArray(table.components)) {
+    addProblem('size-budget', budgetFile, '组件体量预算表缺少有效的 components 对象');
+    return new Set();
+  }
+
+  if (registeredEntries) {
+    const components = [...registeredEntries]
+      .map((entry) => `${newRoot}/${entry}`)
+      .sort((a, b) => b.split('/').length - a.split('/').length || a.localeCompare(b));
+    const lineCounts = new Map(components.map((component) => [component, 0]));
+    const componentOf = (file) => components.find((component) => isWithin(file, component));
+
+    for (const file of budgetSourceFiles(repoRoot, newRoot)) {
+      const component = componentOf(file);
+      if (!component) {
+        addProblem('size-budget', file, `源码文件 ${file} 不属于任何已登记的组件，请移入对应组件目录`);
+        continue;
+      }
+      const lines = countSourceLines(readFileSync(path.join(repoRoot, file), 'utf8'));
+      lineCounts.set(component, lineCounts.get(component) + lines);
+    }
+
+    for (const component of [...components].sort()) {
+      if (!Object.hasOwn(table.components, component)) {
+        addProblem('size-budget', component, `组件 ${component} 未在 ${budgetFile} 中登记行数上限`);
+        continue;
+      }
+      const entry = table.components[component];
+      if (!entry || typeof entry !== 'object' || !Number.isInteger(entry.maxLines) || entry.maxLines < 0) {
+        addProblem('size-budget', component, `组件 ${component} 在 ${budgetFile} 中的 maxLines 必须是非负整数`);
+        continue;
+      }
+      if (Object.hasOwn(entry, 'baselineLines')) {
+        if (!Number.isInteger(entry.baselineLines) || entry.baselineLines < 0) {
+          addProblem('size-budget', component, `组件 ${component} 在 ${budgetFile} 中的 baselineLines 必须是非负整数`);
+          continue;
+        }
+        const formulaLimit = Math.ceil((entry.baselineLines * 1.25) / 100) * 100;
+        if (entry.maxLines > formulaLimit && (typeof entry.reason !== 'string' || entry.reason.trim().length === 0)) {
+          addProblem('size-budget', component, `组件 ${component} 调高了行数上限（${entry.maxLines} > ${formulaLimit}），请在 ${budgetFile} 中写明 reason 理由`);
+        }
+      }
+      const actualLines = lineCounts.get(component) ?? 0;
+      if (actualLines > entry.maxLines) {
+        addProblem(
+          'size-budget',
+          component,
+          `组件 ${component} 现有源码 ${actualLines} 行，超出上限 ${entry.maxLines} 行；请拆分模块，或在 ${budgetFile} 中调高上限并写明理由`,
+        );
+      }
+    }
+
+    const registeredSet = new Set(components);
+    for (const component of Object.keys(table.components)) {
+      if (!registeredSet.has(component)) {
+        addProblem('size-budget', component, `预算表中的组件 ${component} 未在目录归属表中登记`);
+      }
+    }
+  }
+
+  if (!Array.isArray(table.evalFieldDebt)) {
+    addProblem('eval-debt-growth', budgetFile, '组件体量预算表缺少有效的 evalFieldDebt 数组');
+    return new Set();
+  }
+  const baselineEntries = options?.evalFieldDebtBaseline ?? lockedEvalFieldDebt;
+  const baselineDebt = new Set(baselineEntries.map((item) => `${item.file}\0${item.field}`));
+  const activeDebt = new Set();
+  for (const item of table.evalFieldDebt) {
+    if (!item || typeof item !== 'object' || typeof item.file !== 'string' || typeof item.field !== 'string' || !item.file || !item.field) {
+      addProblem('eval-debt-growth', budgetFile, 'evalFieldDebt 条目必须包含非空的 file 与 field 字符串');
+      continue;
+    }
+    const key = `${item.file}\0${item.field}`;
+    if (activeDebt.has(key)) {
+      addProblem('eval-debt-growth', item.file, `求值核欠账清单存在重复项（${item.field}），规则要求欠账清单只许缩短、不得变长或新增`);
+      continue;
+    }
+    activeDebt.add(key);
+    if (!baselineDebt.has(key)) {
+      addProblem('eval-debt-growth', item.file, `求值核欠账清单新增了违规项（${item.field}），规则要求欠账清单只许缩短、不得变长或新增`);
+    }
+  }
+  if (table.evalFieldDebt.length > baselineDebt.size) {
+    addProblem('eval-debt-growth', budgetFile, `求值核欠账清单长度增加（${table.evalFieldDebt.length} > ${baselineDebt.size}），规则要求欠账清单只许缩短`);
+  }
+  return activeDebt;
 }
 
 const escapes = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '0': '\0' };
@@ -503,13 +678,13 @@ function forbiddenFields(tokens) {
   const valueEnd = (token) => token?.kind === 'word' || token?.kind === 'string' || token?.kind === 'template-tail'
     || isToken(token, 'symbol', ')') || isToken(token, 'symbol', ']');
   for (const [index, token] of tokens.entries()) {
-    if (token.kind === 'word' && evalForbiddenFields.test(token.value)) fields.add(token.value);
+    if (token.kind === 'word' && isForbiddenField(token.value)) fields.add(token.value);
     if (token.kind === 'string' && keyStart(tokens[index - 1]) && keyEnd(tokens[index + 1])
-      && evalForbiddenFields.test(token.value)) fields.add(token.value);
+      && isForbiddenField(token.value)) fields.add(token.value);
     if (!isToken(token, 'symbol', '[')) continue;
     // 计算键 { ['键']: 值 } 与下标写入 对象['键'] = 值 都定义了字段。
     const key = constantString(tokens, index + 1);
-    if (!key || !isToken(tokens[key.end], 'symbol', ']') || !evalForbiddenFields.test(key.value)) continue;
+    if (!key || !isToken(tokens[key.end], 'symbol', ']') || !isForbiddenField(key.value)) continue;
     const computedKey = keyStart(tokens[index - 1]) && keyEnd(tokens[key.end + 1]);
     const subscriptWrite = valueEnd(tokens[index - 1]) && isAssignment(tokens, key.end + 1);
     if (computedKey || subscriptWrite) fields.add(key.value);
@@ -660,8 +835,7 @@ function isForbiddenPackage(specifier, python) {
 }
 
 function isEvalSource(file) {
-  const relative = file.slice(evalRoot.length + 1);
-  return isWithin(file, evalRoot) && !/(?:^|\/)(?:test|tests|__tests__)(?:\/|$)|(?:^|\/)(?:test[._-]|conftest\.py$)|(?:[._-](?:test|spec))\.[^.]+$/i.test(relative);
+  return isWithin(file, evalRoot) && !isTestFile(file.slice(evalRoot.length + 1));
 }
 
 function pythonCandidates(options) {
@@ -680,8 +854,13 @@ function scanPython(repoRoot, files, options) {
   const empty = { builtin: new Set(), stdlib: new Set(), files: new Map() };
   if (!files.length || options.python === false) return empty;
   const input = JSON.stringify(files.map((file) => path.join(repoRoot, file)));
+  const fieldConfig = JSON.stringify({
+    words: [...forbiddenFieldWords],
+    lightCompound: forbiddenFieldLightCompound.source,
+    substr: forbiddenFieldSubstring.source,
+  });
   for (const [command, prefix] of pythonCandidates(options)) {
-    const run = spawnSync(command, [...prefix, '-I', '-c', pythonScanner, evalForbiddenFields.source], {
+    const run = spawnSync(command, [...prefix, '-I', '-c', pythonScanner, fieldConfig], {
       input, encoding: 'utf8', timeout: 120_000, maxBuffer: 256 * 1024 * 1024, windowsHide: true,
     });
     if (run.status !== 0) continue;
@@ -705,7 +884,8 @@ export function checkArchitecture(repoRoot, options = {}) {
   const root = path.resolve(repoRoot);
   const problems = [];
   const addProblem = (rule, file, message) => problems.push({ rule, file, message });
-  checkOwnership(root, addProblem);
+  const registeredEntries = checkOwnership(root, addProblem);
+  const activeEvalDebt = checkSizeBudgetAndDebt(root, registeredEntries, options, addProblem);
   const rootNames = new Set([...directoryNames(root), ...legacyRoots, newRoot]);
   const files = [];
   for (const directory of [...legacyRoots, newRoot]) {
@@ -747,7 +927,11 @@ export function checkArchitecture(repoRoot, options = {}) {
       }
     }
     if (evalSource) {
-      for (const field of new Set(parsed.fields)) addProblem('eval-pure', file, `求值核使用了材质或灯光字段（${field}）`);
+      for (const field of new Set(parsed.fields)) {
+        if (!activeEvalDebt.has(`${file}\0${field}`)) {
+          addProblem('eval-pure', file, `求值核使用了材质或灯光字段（${field}）`);
+        }
+      }
     }
   }
   return { ok: problems.length === 0, problems, scannedFiles: files.length };
