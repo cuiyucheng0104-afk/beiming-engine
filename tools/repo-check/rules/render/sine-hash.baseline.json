@@ -1,0 +1,24 @@
+{
+  "about": "render.sine-hash 的存量清单（文件 → 正弦哈希命中数），只减不增：修掉存量后把数字调小或删条目；新增条目要在提交说明里写明原因。改存量会变画面，要走金标准审批。说明见 sine-hash.mjs。",
+  "files": {
+    "beiming/cards/post/grade-cl/comp.mjs": 2,
+    "beiming/cards/post/grade-cl/three.js": 1,
+    "beiming/cards/t20-particle-cards.test.mjs": 1,
+    "beiming/cards/time/fx-post-state/index.mjs": 1,
+    "beiming/jobs/watchdog.test.mjs": 1,
+    "beiming/sources/core/path/src/world.rs": 1,
+    "beiming/sources/three/fire-breath/particle-plume.js": 1,
+    "engine/native/math.ts": 1,
+    "engine/native/post.ts": 1,
+    "engine/overlay/brush.js": 1,
+    "films/beiming-10s/src/ferry.js": 2,
+    "films/beiming-10s/src/kun_qinglv.js": 1,
+    "films/beiming-10s/src/kun_refine.js": 1,
+    "films/funtech-fx-ab/shots/effects.js": 1,
+    "films/funtech-visual-ab/shots/upstream.js": 1,
+    "films/rain-ripple-ab/shots/rain.js": 1,
+    "lab/look.js": 1,
+    "routes/d-pathtrace/template/scene.ts": 1,
+    "tools/rtx/gpucheck.mjs": 1
+  }
+}

@@ -8,12 +8,14 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { after, describe, test } from 'node:test';
 import source from '../../kernel/contracts/source/source.json' with { type: 'json' };
 import { loadContracts } from '../../kernel/contracts/validate.mjs';
 import { caps, DRAFT_MAX_PIXELS, DRAFT_MAX_SIZE } from './caps.mjs';
 import { BUILTIN_ASSETS, findBlender, loadAssets, loadCards, planOpen, planRender, startSource } from './host.mjs';
+import { auditKit, primitivesOf } from './kit.mjs';
 
 const CAPS = caps('5.2.0');
 const { validate } = await loadContracts();
@@ -652,5 +654,122 @@ test('实跑：卡加数据模式载入 .glb、.stl、.blend 资产，零件进�
     assert.equal((await again.render(2, {}, ['meta'])).meta.shotFrame, 2);
     await again.close();
   } finally { await src.stop(); }
+});
+
+// kit-spec/0.2 的四种新形状各一个零件，站在一块底板上：车削的瓶、球、三角棱柱，一根带圆角的管线从瓶口接到棱柱的顶。
+// 相机是宿主备的那台（原点朝 −Z），所以东西摆在 z = −3 附近。
+const SHAPES_KIT = {
+  format: 'kit-spec/0.2',
+  materials: { grey: { base: [0.6, 0.6, 0.62], metallic: 0, roughness: 0.5 }, brass: { base: [0.8, 0.6, 0.25], metallic: 1, roughness: 0.3 } },
+  parts: {
+    base: [{ shape: 'box', at: [0, -0.55, -3], size: [1.6, 0.1, 0.6], material: 'grey' }],
+    vase: [{ shape: 'lathe', at: [-0.5, -0.5, -3], axis: [0, 1, 0], profile: [[0, 0.15], [0.1, 0.2], [0.3, 0.08], [0.4, 0.12]], material: 'brass' }],
+    ball: [{ shape: 'sphere', at: [0, -0.3, -3], radius: 0.2, material: 'grey' }],
+    wedge: [{ shape: 'prism', at: [0.5, -0.4, -3], polygon: [[-0.15, -0.1], [0.15, -0.1], [0, 0.2]], depth: 0.2, material: 'grey' }],
+    pipe: [{ shape: 'tube', points: [[-0.5, -0.1, -3], [-0.5, 0.3, -3], [0.5, 0.3, -3], [0.5, -0.2, -3]], radius: 0.03, bend: 0.1, material: 'brass' }],
+  },
+};
+// 各零件在北冥坐标里的包围盒 [minX, minY, minZ, maxX, maxY, maxZ]：回转和管线的分段数都让顶点正好落在坐标轴方向上，所以是准数
+const SHAPES_BBOX = {
+  base: [-0.8, -0.6, -3.3, 0.8, -0.5, -2.7],
+  vase: [-0.7, -0.5, -3.2, -0.3, -0.1, -2.8],
+  ball: [-0.2, -0.5, -3.2, 0.2, -0.1, -2.8],
+  wedge: [0.35, -0.5, -3.1, 0.65, -0.2, -2.9],
+  pipe: [-0.53, -0.2, -3.03, 0.53, 0.33, -2.97],
+};
+
+test('实跑：kit-spec/0.2 的车削件、球、棱柱、管线搭成零件，包围盒和算出来的一致，渲得出来，各零件都看得见', { skip: !BLENDER && '本机没有 Blender', timeout: 600000 }, async (t) => {
+  assert.deepEqual(auditKit(SHAPES_KIT).problems, []); // 这份清单自己先过渲染前的几何审计
+  const root = await mkdtemp(join(tmpdir(), 'beiming-blender-test-'));
+  after(() => rm(root, { recursive: true, force: true }));
+  const files = { 'asset:shapes@1': join(root, 'shapes.json') };
+  await writeFile(files['asset:shapes@1'], JSON.stringify(SHAPES_KIT));
+  const dirs = ['cards/mechanism/blender-cycles'];
+  const lib = await loadCards(dirs), assets = await loadAssets(files);
+  const src = await startSource({ blenderBin: BLENDER, cards: dirs, assets: files, limitMs: 300000 });
+  try {
+    const lock = { ...cardsLock(lib, assets), sources: { blender: { version: src.caps().version, host: 'cycles' } }, film: 'f_shapes', seeds: { s01: 5 } };
+    const shot = { id: 's01', in: 0, out: 2, source: 'blender', host: 'cycles', mode: 'cards-data', colorRef: 'scene', seed: 5,
+      assets: { kit: 'asset:shapes@1' }, cards: [{ as: 'cycles', use: 'blender.cycles@1', params: {} }], roles: { hero: 'kit' } };
+    const env = { lock, tier: 'draft', workspace: join(root, 'out'), filmDir: root };
+    const session = await src.open({ film: 'f_shapes', output: { size: [320, 180], fps: '24/1' }, shot }, env);
+    try {
+      const names = Object.keys(SHAPES_BBOX).sort(); // 实体清单按名字排
+      assert.deepEqual(session.manifest().entities.map((e) => [e.name, e.class]), [['kit', 'assembly'], ...names.map((n) => [`kit.${n}`, 'part'])]);
+      const queried = await session.query(0, { kind: 'bbox3d', of: names.map((n) => `kit.${n}`) });
+      clean(queried, 'source', 'query-result.schema.json');
+      assert.equal(queried.items.length, names.length);
+      for (const n of names) SHAPES_BBOX[n].forEach((v, k) => near(queried.items.find((x) => x.a === `kit.${n}`).at[k], v, 1e-5, `kit.${n} 的 bbox3d[${k}]`));
+      const { meta } = await session.render(0, {}, ['color', 'meta']);
+      clean(meta);
+      // 可见比例只给带角色的实体量（这里是装配体 kit）；零件看画面占比
+      assert.ok(meta.entities.find((x) => x.name === 'kit').visible > 0.9);
+      for (const n of names) {
+        const e = meta.entities.find((x) => x.name === `kit.${n}`);
+        t.diagnostic(`kit.${n}：画面占比 ${e.pxArea}`);
+        assert.ok(e.pxArea > 0.001, `kit.${n} 不在画面里：${JSON.stringify(e)}`);
+      }
+    } finally { await session.close(); }
+  } finally { await src.stop(); }
+});
+
+// 直接用 assets.py 搭一份八种形状都有的清单，把每个零件网格的顶点（换回北冥坐标）、带符号体积、是不是封闭的交回来
+const DUMP_MESH = `
+import json, sys
+import bmesh, bpy
+here, kit, out = sys.argv[sys.argv.index('--') + 1:]
+sys.path.insert(0, here)
+import assets
+bpy.ops.wm.read_factory_settings(use_empty=True)
+report = {}
+for name, obj in assets.load(kit, 'kit', 'kit', bpy.context.scene).items():
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    report[name] = {'verts': [[v.co.x, v.co.z, -v.co.y] for v in bm.verts], 'volume': bm.calc_volume(signed=True),
+                    'closed': all(len(e.link_faces) == 2 for e in bm.edges), 'smooth': sum(1 for f in bm.faces if f.smooth)}
+    bm.free()
+with open(out, 'w') as f:
+    json.dump(report, f)
+`;
+const EVERY_SHAPE = {
+  format: 'kit-spec/0.2',
+  materials: { m: { base: [0.5, 0.5, 0.5], metallic: 0, roughness: 0.5 } },
+  parts: {
+    box: [{ shape: 'box', at: [0, 0, 0], size: [0.3, 0.2, 0.1], repeat: { count: 2, step: [0.5, 0, 0] }, material: 'm' }],
+    cylinder: [{ shape: 'cylinder', at: [1, 0.2, -0.3], radius: 0.1, depth: 0.25, material: 'm' }],
+    ring: [{ shape: 'ring', at: [-1, 0, 0.2], inner: 0.08, outer: 0.12, depth: 0.03, material: 'm' }],
+    blades: [{ shape: 'blades', at: [0, 1, 0], count: 5, inner: 0.02, outer: 0.1, width: 0.03, thickness: 0.004, pitchDeg: 25, material: 'm' }],
+    lathe: [{ shape: 'lathe', at: [0.2, -1, 0.1], axis: [1, 1, 0], profile: [[0, 0.1], [0.05, 0.14], [0.2, 0.04], [0.26, 0.08]], material: 'm' }],
+    latheTip: [{ shape: 'lathe', at: [0, 0, 1], axis: [0, -1, 0], profile: [[0, 0], [0.1, 0.06], [0.3, 0]], material: 'm' }],
+    tube: [{ shape: 'tube', points: [[0, 0, -1], [0.3, 0, -1], [0.3, 0.2, -1], [0.3, 0.2, -0.75]], radius: 0.02, bend: 0.06, material: 'm' }],
+    miter: [{ shape: 'tube', points: [[1, 1, 1], [1.3, 1, 1], [1.3, 1.2, 1.1]], radius: 0.02, material: 'm' }],
+    prism: [{ shape: 'prism', at: [-1, -1, -1], axis: [0, 1, 0], polygon: [[-0.1, -0.05], [0.1, -0.05], [0.1, 0.02], [0, 0.09], [-0.1, 0.02]], depth: 0.12, material: 'm' }],
+    sphere: [{ shape: 'sphere', at: [1, -1, 1], radius: 0.15, material: 'm' }],
+  },
+};
+
+test('实跑：assets.py 搭出来的每个顶点都落在 kit.mjs 距离场的面上（两边是同一个形状），新形状的网格封闭、面朝外', { skip: !BLENDER && '本机没有 Blender', timeout: 120000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'beiming-blender-test-'));
+  after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, 'dump.py'), DUMP_MESH);
+  await writeFile(join(root, 'kit.json'), JSON.stringify(EVERY_SHAPE));
+  const here = dirname(fileURLToPath(import.meta.url));
+  const made = spawnSync(BLENDER, ['-b', '-noaudio', '--factory-startup', '--python', join(root, 'dump.py'), '--', here, join(root, 'kit.json'), join(root, 'mesh.json')], { encoding: 'utf8', timeout: 100000 });
+  assert.equal(made.status, 0, made.stderr.slice(-2000));
+  const mesh = JSON.parse(await readFile(join(root, 'mesh.json'), 'utf8')), prims = primitivesOf(EVERY_SHAPE);
+  assert.deepEqual(Object.keys(mesh), Object.keys(EVERY_SHAPE.parts));
+  // 顶点是单精度的，留 1e-5 米。管线的距离场按平头圆柱的并集算，拐点外侧的顶点比它靠外，最多 radius × tan(半个转角)：圆角每段转 15 度，折角这里转 90 度
+  const slack = { tube: 0.02 * Math.tan(Math.PI / 24), miter: 0.02 * Math.tan(Math.PI / 4) };
+  for (const [part, m] of Object.entries(mesh)) {
+    const mine = prims.filter((q) => q.part === part), off = m.verts.map((v) => Math.min(...mine.map((q) => q.sdf(v))));
+    const worstOut = Math.max(...off), worstIn = Math.min(...off);
+    t.diagnostic(`${part}：${m.verts.length} 个顶点，离面最远 外 ${worstOut.toExponential(2)} 里 ${worstIn.toExponential(2)} 米；体积 ${m.volume.toExponential(3)}，${m.closed ? '封闭' : '不封闭'}`);
+    assert.ok(m.verts.length >= 8);
+    assert.ok(worstIn >= -1e-5 && worstOut <= (slack[part] ?? 0) + 1e-5, `${part} 的顶点不在距离场的面上：外 ${worstOut} 里 ${worstIn}`);
+    if (['lathe', 'latheTip', 'tube', 'miter', 'prism', 'sphere'].includes(part)) {
+      assert.ok(m.closed && m.volume > 0, `${part} 的网格要封闭、面朝外：封闭 ${m.closed}，带符号体积 ${m.volume}`);
+      assert.equal(m.smooth > 0, part !== 'prism', `${part} 的平滑着色`);
+    } else assert.equal(m.smooth, 0, `${part} 是 0.1 就有的形状，不该变成平滑着色`);
+  }
 });
 });
