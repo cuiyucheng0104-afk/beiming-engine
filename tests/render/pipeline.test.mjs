@@ -17,7 +17,7 @@ import { run, skip, tmp, segs, FIX, posix, probe, frames, framemd5, miniRepo } f
 import { parseImplicitLabel } from '../../tools/compliance/lib/aigc.mjs';
 import { concatChunks } from '../../engine/render/lib/chunks.mjs';
 import { rgbToBt709Yuv420, bt709Yuv420ToRgb } from '../../engine/render/lib/yuv.mjs';
-import { ensureDaemon, requestDaemon, CAPTURE_PROTOCOL } from '../../engine/render/daemon.mjs';
+import { defaultStateFile, ensureDaemon, requestDaemon, CAPTURE_PROTOCOL } from '../../engine/render/daemon.mjs';
 
 const PAGE = `${FIX}/page`;
 const json = r => { try { return JSON.parse(r.stdout); } catch { throw new Error(`stdout 不是一个 JSON 对象：\n${r.stdout}\n${r.log}`); } };
@@ -449,8 +449,10 @@ test('--fps 30 --any-fps（页面固定 24 fps）加时间超采样：切点前�
   } finally { m.cleanup(); }
 });
 
-test('常驻进程的采集协议版本：升级前留下的旧进程（状态里没有版本号）不复用，停掉后换新的；版本相同才复用', { skip, timeout: 120000 }, async () => {
+test('常驻进程的采集协议版本：旧版进程（状态里没有版本号）不复用也不被停掉，新客户端另起自己的；版本相同才复用', { skip, timeout: 120000 }, async () => {
+  assert.ok(defaultStateFile().endsWith(`-p${CAPTURE_PROTOCOL}.json`), '默认状态文件按协议版本分开');
   const dir = tmp('beiming-daemon-proto-');
+  // 新旧共用同一个显式状态文件：最坏情况下也不能去停旧进程
   const stateFile = join(dir, 'state.json'), stopped = join(dir, 'stopped');
   // 旧版常驻进程的替身：/status 不报协议版本，收到 /stop 记一笔后退出
   writeFileSync(join(dir, 'old.cjs'), `const http = require('http'), fs = require('fs');
@@ -462,20 +464,23 @@ s.listen(0, '127.0.0.1', () => fs.writeFileSync(${JSON.stringify(stateFile)}, JS
 setTimeout(() => process.exit(0), 100000);`);
   const old = spawnSync(process.execPath, ['-e', `const c = require('child_process').spawn(process.execPath, [${JSON.stringify(join(dir, 'old.cjs'))}], { detached: true, stdio: 'ignore' }); c.unref();`]);
   assert.equal(old.status, 0);
-  let fresh = null;
+  let fresh = null, oldPid = null;
   try {
     for (let i = 0; i < 100 && !existsSync(stateFile); i++) await new Promise(r => setTimeout(r, 50));
-    const oldPid = JSON.parse(readFileSync(stateFile, 'utf8')).pid;
+    oldPid = JSON.parse(readFileSync(stateFile, 'utf8')).pid;
     fresh = await ensureDaemon({ stateFile, gpu: 'software-ok', idleTimeout: 60 });
     assert.equal(fresh.started, true, '旧进程不复用');
     assert.notEqual(fresh.pid, oldPid);
     assert.equal(fresh.status.protocol, CAPTURE_PROTOCOL);
-    assert.ok(existsSync(stopped), '旧进程收到了 /stop');
+    const st = await requestDaemon(fresh, '/status');
+    assert.deepEqual([st.pid, st.protocol], [fresh.pid, CAPTURE_PROTOCOL], '新客户端拿到的是自己的新进程');
+    assert.ok(!existsSync(stopped), '旧进程没收到 /stop');
+    assert.doesNotThrow(() => process.kill(oldPid, 0), '旧进程仍然活着');
     const again = await ensureDaemon({ stateFile, gpu: 'software-ok', idleTimeout: 60 });
     assert.deepEqual([again.started, again.pid], [false, fresh.pid], '版本相同的常驻进程照常复用');
   } finally {
     if (fresh) await requestDaemon(fresh, '/stop', {}, { timeoutMs: 5000 }).catch(() => {});
-    else { try { process.kill(JSON.parse(readFileSync(stateFile, 'utf8')).pid, 'SIGTERM'); } catch {} }
+    try { process.kill(oldPid ?? JSON.parse(readFileSync(stateFile, 'utf8')).pid, 'SIGTERM'); } catch {}
     rmSync(dir, { recursive: true, force: true });
   }
 });

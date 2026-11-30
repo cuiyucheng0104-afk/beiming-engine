@@ -7,8 +7,8 @@
 //   node engine/render/daemon.mjs stop   [--state-file <文件>] [--json]
 //   node engine/render/daemon.mjs serve  [<影片目录>] [--port 0] [--state-file <文件>] [--idle-timeout 1800]
 //
-//   defaultStateFile()                      当前仓库与用户的默认状态文件路径（系统临时目录下，mode 0600）
-//   ensureDaemon(opts)                      确认守护进程存活（未启动则拉起后台进程并等就绪；采集协议版本不同的旧进程先停掉再拉起新的），返回状态描述
+//   defaultStateFile()                      当前仓库、用户与采集协议版本的默认状态文件路径（系统临时目录下，mode 0600）
+//   ensureDaemon(opts)                      确认守护进程存活（未启动则拉起后台进程并等就绪；只复用采集协议版本相同的进程，别的版本不去动它），返回状态描述
 //   requestDaemon(stateFile, path, body)    向守护进程发带口令的本地 HTTP 请求，还原 RenderError 错误码与退出码
 import fs from 'node:fs';
 import os from 'node:os';
@@ -28,12 +28,13 @@ import { captureGpuFrame } from './lib/yuv.mjs';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-// 采集协议版本：/render 请求体的字段有增减就加一（常驻进程不认识的字段会被悄悄忽略）。客户端只复用版本相同的常驻进程
+// 采集协议版本：/render 请求体的字段有增减就加一（常驻进程不认识的字段会被悄悄忽略）。默认状态文件按版本分开，
+// 旧版进程留着旧文件把手上的活干完、空闲到期自己退出，新版客户端另起自己的
 export const CAPTURE_PROTOCOL = 2;
 const userTag = () => { try { return os.userInfo().username.replace(/[^A-Za-z0-9_-]/g, '_'); } catch { return 'user'; } };
 
 export function defaultStateFile() {
-  return path.join(os.tmpdir(), `beiming-render-daemon-${userTag()}-${sha256(ROOT).slice(0, 12)}.json`);
+  return path.join(os.tmpdir(), `beiming-render-daemon-${userTag()}-${sha256(ROOT).slice(0, 12)}-p${CAPTURE_PROTOCOL}.json`);
 }
 
 function readState(file) {
@@ -119,25 +120,13 @@ async function probeDaemon(stateFile) {
   }
 }
 
-async function stopRunning(st) {
-  try {
-    await requestDaemon(st, '/stop', {}, { timeoutMs: 5000 });
-  } catch {
-    try { process.kill(st.pid, 'SIGTERM'); } catch {}
-  }
-  const end = Date.now() + 5000;
-  while (Date.now() < end && alive(st.pid)) await sleep(50);
-}
-
 export async function ensureDaemon({
   stateFile = defaultStateFile(), idleTimeout = 1800, warmDir = null, gpu, angle, signal,
 } = {}) {
+  // 显式指定的状态文件里若是别的版本的进程：不停它（它可能正替别的命令出片），新进程启动时改写状态文件
+  const ours = d => d?.status.protocol === CAPTURE_PROTOCOL;
   const existing = await probeDaemon(stateFile);
-  if (existing?.status.protocol === CAPTURE_PROTOCOL) return { ...existing, started: false };
-  if (existing) {   // 升级前留下的常驻进程：不认新请求里的字段，停掉换新的
-    await stopRunning(existing);
-    try { fs.rmSync(stateFile, { force: true }); } catch {}
-  }
+  if (ours(existing)) return { ...existing, started: false };
 
   const args = [THIS_FILE, 'serve', ...(warmDir ? [warmDir] : []), '--state-file', stateFile, '--idle-timeout', String(idleTimeout)];
   if (gpu) args.push('--gpu', gpu);
@@ -154,7 +143,7 @@ export async function ensureDaemon({
   while (Date.now() < deadline) {
     if (signal?.aborted) throw signal.reason;
     const ready = await probeDaemon(stateFile);
-    if (ready) return { ...ready, started: true };
+    if (ours(ready)) return { ...ready, started: true };
     if (child.exitCode !== null) break;
     await sleep(80);
   }
@@ -218,7 +207,13 @@ async function main({ opts, args, log, life, signal }) {
       log.info('常驻渲染守护进程本来就没在跑');
       return { data: { stopped: false, wasRunning: false } };
     }
-    await stopRunning(st);
+    try {
+      await requestDaemon(st, '/stop', {}, { timeoutMs: 5000 });
+    } catch {
+      try { process.kill(st.pid, 'SIGTERM'); } catch {}
+    }
+    const end = Date.now() + 5000;
+    while (Date.now() < end && alive(st.pid)) await sleep(50);
     try { fs.rmSync(stateFile, { force: true }); } catch {}
     log.info(`已停止常驻渲染守护进程（PID ${st.pid}）`);
     return { data: { stopped: true, pid: st.pid } };
