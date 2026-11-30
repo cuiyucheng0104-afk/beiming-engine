@@ -14,7 +14,6 @@
 
 import { resolve } from 'node:path';
 import { fail } from './curves.mjs';
-import { wavInputArgs } from './metrics/media-io.mjs';
 import { withinBudget } from './query.mjs';
 import { runFfmpeg } from './sheet.mjs';
 
@@ -140,7 +139,7 @@ function extractEnvelopeFromMedia(filePath, stepSec, sampleRate, music) {
     '-t', String(MUSIC_MAX_DURATION_SEC + stepSec),
   ] : [];
   const pcm = runFfmpeg([
-    '-nostdin', '-v', 'error', ...timelineArgs, ...wavInputArgs(filePath), '-i', resolve(filePath), '-vn', '-ac', '1',
+    '-nostdin', '-v', 'error', ...timelineArgs, '-i', resolve(filePath), '-vn', '-ac', '1',
     '-ar', String(sampleRate), ...musicArgs, '-f', 's16le', '-',
   ], music ? (maxSamples + sampleRate) * 2 : PCM_MAX_BYTES);
   const totalSamples = Math.floor(pcm.length / 2);

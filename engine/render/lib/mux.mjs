@@ -30,7 +30,7 @@ import { isMain, runCli } from '../../../tools/lib/cli.mjs';
 import { ffmpegMetadataArgs, EXPLICIT } from '../../../tools/compliance/lib/aigc.mjs';
 import { RenderError } from './errors.mjs';
 import { renderCommand, positiveNumber } from './command.mjs';
-import { preflight, FFMPEG, run, must, probe, wavInputArgs } from './ffmpeg.mjs';
+import { preflight, FFMPEG, run, must, probe } from './ffmpeg.mjs';
 import { resolveProfile } from './profiles.mjs';
 import { sha256File, repoPath, environment, runId as makeRunId } from './record.mjs';
 
@@ -46,8 +46,9 @@ export function field(text, key) {
   return v;
 }
 const fix2 = x => x.toFixed(2);
-async function measure(file, signal) {
-  const r = await run(FFMPEG(), ['-hide_banner', '-nostats', ...wavInputArgs(file), '-i', file, '-vn', '-af', 'ebur128=peak=true:framelog=quiet', '-f', 'null', '-'], { signal });
+// ownWav：本程序刚写出的中间 WAV 写明 -f wav（内容规律的 WAV 会被 FFmpeg 9 误认成 mpegts）；外部音频与成片交给 FFmpeg 自动识别
+async function measure(file, signal, ownWav = false) {
+  const r = await run(FFMPEG(), ['-hide_banner', '-nostats', ...(ownWav ? ['-f', 'wav'] : []), '-i', file, '-vn', '-af', 'ebur128=peak=true:framelog=quiet', '-f', 'null', '-'], { signal });
   if (r.code !== 0) throw new RenderError('contract.loudness-measure', `测响度失败：${file}`, { hint: '文件读不出声音：检查混音是否完整' });
   return { I: field(r.stderr, 'I:'), LRA: field(r.stderr, 'LRA:'), Peak: field(r.stderr, 'Peak:') };
 }
@@ -88,8 +89,8 @@ export async function mux({ video, audio, out, fps = null, frames = null, grain 
     // 声音：对齐到画面时长（48 kHz，补静音或截断），之后的测量和增益都针对成片里真正出现的那段
     let loud = null, G = null, LIMITED = false, I0 = null, P0 = null;
     if (audio !== null) {
-      await must(FFMPEG(), ['-y', '-loglevel', 'error', ...wavInputArgs(audio), '-i', audio, '-vn', '-af', `aresample=48000,apad=whole_dur=${VD},atrim=end=${VD}`, '-c:a', 'pcm_f32le', path.join(T, 'a0.wav')], '对齐声音', { signal });
-      const m0 = await measure(path.join(T, 'a0.wav'), signal);
+      await must(FFMPEG(), ['-y', '-loglevel', 'error', '-i', audio, '-vn', '-af', `aresample=48000,apad=whole_dur=${VD},atrim=end=${VD}`, '-c:a', 'pcm_f32le', path.join(T, 'a0.wav')], '对齐声音', { signal });
+      const m0 = await measure(path.join(T, 'a0.wav'), signal, true);
       I0 = m0.I; P0 = m0.Peak;
       if (I0 === null || P0 === null) throw new RenderError('contract.loudness-measure', `测不出响度：${audio}`, { hint: '文件读不出声音：检查混音是否完整' });
       if (!(Number(I0) > -69)) throw new RenderError('contract.audio-silent', `音频几乎是静音（${I0} LUFS），测不出可用的响度：${audio}`, { hint: '检查混音是否真的出了声；无声片把音频写成 -' });

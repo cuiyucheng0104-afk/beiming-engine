@@ -22,7 +22,6 @@
 //   colorFilter(sourceColor)       母版已是 BT.709 tv 时不做转换；是全范围 / BT.601 时用 colorspace 滤镜一次转到 BT.709 tv
 //                                   （4:2:0 上比 scale 单步更准，见 routes/directing/craft/video.md §4.5）
 import { EXPLICIT, ffmpegMetadataArgs } from '../../tools/compliance/lib/aigc.mjs';
-import { wavInputArgs } from '../render/lib/ffmpeg.mjs';
 
 export const PROFILES = Object.freeze({
   'web-1080p24': { width: 1920, height: 1080, fps: 24, web: true },
@@ -85,7 +84,7 @@ export function audioTarget(p, specAudio = {}) {
   return a;
 }
 
-export const loudnessArgs = file => ['-hide_banner', '-nostats', '-v', 'verbose', ...wavInputArgs(file), '-i', file, '-map', '0:a:0', '-af', 'ebur128=peak=true:framelog=verbose', '-f', 'null', '-'];
+export const loudnessArgs = file => ['-hide_banner', '-nostats', '-v', 'verbose', '-i', file, '-map', '0:a:0', '-af', 'ebur128=peak=true:framelog=verbose', '-f', 'null', '-'];
 
 export function parseEbur128(text) {
   const tail = text.slice(text.lastIndexOf('Summary:'));
@@ -127,7 +126,7 @@ export function metadataArgs({ title, aigc, producer = '北冥引擎（北冥原
 
 export function masterArgs({ video, pcm, gainDb, out, audio, durSeconds, meta = [] }) {
   const a = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', video];
-  if (pcm) a.push(...wavInputArgs(pcm), '-i', pcm, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-af', `${volume(gainDb)},aresample=${audio.rate}`,
+  if (pcm) a.push('-i', pcm, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-af', `${volume(gainDb)},aresample=${audio.rate}`,
     '-ac', String(audio.channels), '-c:a', 'aac', '-b:a', `${audio.masterKbps}k`, '-t', String(durSeconds));
   else a.push('-map', '0:v:0', '-c:v', 'copy');
   a.push(...meta, '-movflags', '+faststart', '-f', 'mp4', out);
@@ -151,7 +150,7 @@ export function webArgs({ master, pcm, gainDb, out, p, audio, sourceColor, durSe
   const vf = [cf.filter, `format=${v.pixFmt}`].filter(Boolean).join(',');
   const a = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', master];
   // 输入都放在前面（ffmpeg 的输入选项必须紧贴各自的 -i）；无声作品补一条静音立体声，交付件始终有音轨
-  if (pcm) a.push(...wavInputArgs(pcm), '-i', pcm);
+  if (pcm) a.push('-i', pcm);
   else a.push('-f', 'lavfi', '-t', String(durSeconds), '-i', `anullsrc=r=${audio.rate}:cl=stereo`);
   a.push('-map', '0:v:0', '-map', '1:a:0', '-vf', vf, '-c:v', v.codec, '-preset', v.preset, '-crf', String(v.crf), '-profile:v', v.profile, '-level:v', v.level,
     '-maxrate', v.maxrate, '-bufsize', v.bufsize, '-g', String(v.gop), '-keyint_min', String(v.keyintMin), '-pix_fmt', v.pixFmt,

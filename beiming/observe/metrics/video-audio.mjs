@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { measureMedia, probeVideoStream, readSignalFrames, runMediaLines, wavInputArgs } from './media-io.mjs';
+import { measureMedia, probeVideoStream, readSignalFrames, runMediaLines } from './media-io.mjs';
 
 // 视频帧号从 0 起，按解码显示次序编号，保留可变帧率素材的原帧序。
 function measure(name, unit, run) {
@@ -22,7 +22,7 @@ export function deliverSpec(filePath) {
 
 export function audioLoudness(filePath) {
   return measure('audioLoudness', 'LUFS', async () => {
-    const summary = await runMediaLines('ffmpeg', ['-nostdin', '-hide_banner', '-nostats', ...wavInputArgs(filePath), '-i', resolve(filePath),
+    const summary = await runMediaLines('ffmpeg', ['-nostdin', '-hide_banner', '-nostats', '-i', resolve(filePath),
       '-map', '0:a:0', '-af', 'ebur128=peak=true:framelog=verbose', '-f', 'null', '-'], () => {});
     const final = summary.slice(summary.lastIndexOf('Summary:'));
     const integrated = /\bI:\s*(-?[\d.]+|-inf) LUFS/.exec(final);

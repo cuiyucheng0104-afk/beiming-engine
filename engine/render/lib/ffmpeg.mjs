@@ -11,25 +11,11 @@
 //   TAGS                        -colorspace / -color_primaries / -color_trc bt709 与 -color_range tv
 //   x264Args({ crf, preset, web, keyint })   libx264 参数；web 时加码率上限、2 秒关键帧、High@4.1 级的参考帧数
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, openSync, readSync } from 'node:fs';
 import { ffmpegBins } from '../../../tools/env/lib/ffmpeg.mjs';
 import { RenderError } from './errors.mjs';
 
 export const FFMPEG = () => ffmpegBins(process.env).ffmpeg;
 export const FFPROBE = () => ffmpegBins(process.env).ffprobe;
-
-// 文件头是 WAV 时返回 ['-f', 'wav']（放在 -i 前面），其余（含读不到的文件）返回空数组。样本按 192 字节周期重复、周期里恰好有
-// 一个字节是 0x47 的 WAV（例如某些幅度的 1 kHz 正弦）像一串 MPEG-TS 同步字节，FFmpeg 9 会把它自动识别成 mpegts 而读不出来
-export function wavInputArgs(file) {
-  const head = Buffer.alloc(12);
-  try {
-    const fd = openSync(file, 'r');
-    try { readSync(fd, head, 0, 12, 0); } finally { closeSync(fd); }
-  } catch {
-    return [];
-  }
-  return /^(RIFF|RF64|BW64)[^]{4}WAVE$/.test(head.toString('latin1')) ? ['-f', 'wav'] : [];
-}
 
 // 截图 → yuv420p 有限范围 BT.709：PNG 是 RGB（sRGB 原色），直接按 BT.709 矩阵换算；JPEG 截图是全范围 BT.601 的 4:2:0，
 // 先按它自己的矩阵与范围解，再换成有限范围 BT.709。都只换算一次，并用 setparams 写明标记（只加输出参数在 FFmpeg 8 下
