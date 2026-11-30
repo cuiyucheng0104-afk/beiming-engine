@@ -381,3 +381,167 @@ test('parseTap：整个文件加载失败时，从它前面的诊断注释里取
   const { failures } = parseTap(tap);
   assert.deepEqual(failures.map(f => f.message), ["Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'three' imported from /x/b.test.mjs", 'test failed']);
 });
+
+test('Python 分片（I3）：--py-workers 2 真正并发执行多文件并默认限制 BLAS 线程数，非法值 exit 2', { skip: !python() && '没有 Python' }, async t => {
+  const mkBarrier = (mine, peer) => [
+    'import os, time, unittest',
+    'class T(unittest.TestCase):',
+    `    def test_${mine}(self):`,
+    '        d = os.environ["BM_BARRIER_DIR"]',
+    `        open(os.path.join(d, "${mine}.ready"), "w").write(str(os.getpid()))`,
+    '        deadline = time.monotonic() + 8.0',
+    `        while not os.path.exists(os.path.join(d, "${peer}.ready")):`,
+    '            if time.monotonic() > deadline:',
+    `                self.fail("等待并发伙伴 ${peer} 超时（说明未真正并行分片）")`,
+    '            time.sleep(0.02)',
+    '        self.assertEqual(os.environ.get("OMP_NUM_THREADS"), "1")',
+    '        self.assertEqual(os.environ.get("OPENBLAS_NUM_THREADS"), "1")',
+    '        self.assertEqual(os.environ.get("MKL_NUM_THREADS"), "2")',
+  ].join('\n') + '\n';
+
+  const { root, cleanup } = makeRepo({
+    'tests/audio/test_a.py': mkBarrier('a', 'b'),
+    'tests/audio/test_b.py': mkBarrier('b', 'a'),
+  });
+  t.after(cleanup);
+  const barrierDir = path.join(root, 'barrier');
+  fs.mkdirSync(barrierDir, { recursive: true });
+
+  const bad0 = await runNode(RUN_TESTS, ['--root', root, '--py-workers', '0', '--json']);
+  assert.equal(bad0.code, 2);
+  const badStr = await runNode(RUN_TESTS, ['--root', root, '--py-workers', 'abc', '--json']);
+  assert.equal(badStr.code, 2);
+
+  const r = await runNode(RUN_TESTS, ['--root', root, '--py-workers', '2', '--json'], {
+    env: { BM_BARRIER_DIR: barrierDir, OMP_NUM_THREADS: '', OPENBLAS_NUM_THREADS: '', MKL_NUM_THREADS: '2' },
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.json.suites[0].counts.tests, 2);
+  assert.equal(r.json.suites[0].counts.pass, 2);
+  const pidA = fs.readFileSync(path.join(barrierDir, 'a.ready'), 'utf8').trim();
+  const pidB = fs.readFileSync(path.join(barrierDir, 'b.ready'), 'utf8').trim();
+  assert.notEqual(pidA, pidB, '两个分片应在不同的 Python 进程里并行执行');
+});
+
+test('Python 分片（I3）：suite.json 的 concurrency: 1 强制单进程串行，即使传 --parallel --py-workers 4', { skip: !python() && '没有 Python' }, async t => {
+  const mkRec = name => [
+    'import os, unittest',
+    'class T(unittest.TestCase):',
+    `    def test_${name}(self):`,
+    `        open(os.path.join(os.environ["BM_PID_DIR"], "${name}.pid"), "w").write(str(os.getpid()))`,
+  ].join('\n') + '\n';
+  const { root, cleanup } = makeRepo({
+    'tests/serial/suite.json': JSON.stringify({ concurrency: 1 }),
+    'tests/serial/test_1.py': mkRec('one'),
+    'tests/serial/test_2.py': mkRec('two'),
+  });
+  t.after(cleanup);
+  const pidDir = path.join(root, 'pids');
+  fs.mkdirSync(pidDir, { recursive: true });
+  const r = await runNode(RUN_TESTS, ['--root', root, '--parallel', '--py-workers', '4', '--json'], { env: { BM_PID_DIR: pidDir } });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(
+    fs.readFileSync(path.join(pidDir, 'one.pid'), 'utf8'),
+    fs.readFileSync(path.join(pidDir, 'two.pid'), 'utf8'),
+    'concurrency: 1 时全部文件必须仍在同一个 Python 进程里运行',
+  );
+});
+
+test('Python 分片（I3）：与串行结果一致，兼容局部 --grep 命中、全空文件与硬崩溃子进程', { skip: !python() && '没有 Python' }, async t => {
+  const { root, cleanup } = makeRepo({
+    'tests/mix/test_a.py': 'import unittest\nclass A(unittest.TestCase):\n    def test_only_here(self):\n        pass\n    def test_other(self):\n        pass\n',
+    'tests/mix/test_b.py': 'import unittest\nclass B(unittest.TestCase):\n    def test_ok(self):\n        pass\n    def test_fail(self):\n        self.assertEqual(1, 2)\n',
+    'tests/mix/test_c.py': 'import unittest\nclass C(unittest.TestCase):\n    @unittest.skip("跳过例")\n    def test_skip(self):\n        pass\n',
+  });
+  t.after(cleanup);
+
+  const seq = await runNode(RUN_TESTS, ['--root', root, '--json']);
+  const par = await runNode(RUN_TESTS, ['--root', root, '--parallel', '--py-workers', '3', '--json']);
+  assert.equal(par.code, 1);
+  assert.deepEqual(par.json.suites[0].counts, seq.json.suites[0].counts);
+  assert.deepEqual(par.json.suites[0].failures.map(f => f.name), seq.json.suites[0].failures.map(f => f.name));
+
+  // --grep 仅命中 1 个文件，另外 2 个文件返回 0 用例（exit 5）不得误判失败
+  const hit = await runNode(RUN_TESTS, ['--root', root, '--parallel', '--py-workers', '3', '--grep', 'test_only_here', '--json']);
+  assert.equal(hit.code, 0, hit.stderr);
+  assert.equal(hit.json.suites[0].counts.tests, 1);
+  assert.equal(hit.json.suites[0].counts.pass, 1);
+
+  // 全空文件（无 --grep）：仍判失败（一个测试也没加载到）
+  const emptyRepo = makeRepo({ 'tests/empty/test_1.py': 'x = 1\n', 'tests/empty/test_2.py': 'y = 2\n' });
+  t.after(emptyRepo.cleanup);
+  const emp = await runNode(RUN_TESTS, ['--root', emptyRepo.root, '--parallel', '--py-workers', '2', '--json']);
+  assert.equal(emp.code, 1);
+  assert.match(emp.json.suites[0].skipReason, /一个测试也没加载到/);
+
+  // 硬崩溃分片（os._exit(2)，无标记输出）：绝不得静默吞红
+  const crashRepo = makeRepo({
+    'tests/crash/test_ok.py': 'import unittest\nclass O(unittest.TestCase):\n    def test_ok(self):\n        pass\n',
+    'tests/crash/test_boom.py': 'import os\nos._exit(2)\n',
+  });
+  t.after(crashRepo.cleanup);
+  const cr = await runNode(RUN_TESTS, ['--root', crashRepo.root, '--parallel', '--py-workers', '2', '--json']);
+  assert.equal(cr.code, 1);
+  assert.equal(cr.json.suites[0].status, 'fail');
+  assert.ok(cr.json.suites[0].failures.some(f => /test_boom\.py/.test(f.name) && /退出码 2/.test(f.message)));
+
+  // 标记前 os._exit(0)（无标记输出）：绝不得假绿，必须 exit 1
+  const earlyZeroRepo = makeRepo({
+    'tests/zero/test_ok.py': 'import unittest\nclass O(unittest.TestCase):\n    def test_ok(self):\n        pass\n',
+    'tests/zero/test_early.py': 'import os\nos._exit(0)\n',
+  });
+  t.after(earlyZeroRepo.cleanup);
+  const ez = await runNode(RUN_TESTS, ['--root', earlyZeroRepo.root, '--parallel', '--py-workers', '2', '--json']);
+  assert.equal(ez.code, 1);
+  assert.equal(ez.json.suites[0].status, 'fail');
+  assert.ok(ez.json.suites[0].failures.some(f => /test_early\.py/.test(f.name) && /未输出测试结果即退出/.test(f.message)));
+
+  // 标记后 atexit 崩溃与缺声明依赖并存：不得把整组降级为 env（exit 3）吞掉崩溃，必须 exit 1
+  const atexitRepo = makeRepo({
+    'requirements.txt': 'bm_missing_audio_dep==1.0\n',
+    'tests/atexit/test_atexit.py': 'import atexit, os, unittest\natexit.register(lambda: os._exit(2))\nclass A(unittest.TestCase):\n    def test_pass(self):\n        pass\n',
+    'tests/atexit/test_missing.py': 'import unittest\nimport bm_missing_audio_dep\nclass M(unittest.TestCase):\n    def test_m(self):\n        pass\n',
+  });
+  t.after(atexitRepo.cleanup);
+  const ax = await runNode(RUN_TESTS, ['--root', atexitRepo.root, '--parallel', '--py-workers', '2', '--json']);
+  assert.equal(ax.code, 1, '标记后崩溃与缺依赖并存不得降级为 exit 3');
+  assert.equal(ax.json.suites[0].status, 'fail');
+  assert.ok(ax.json.suites[0].failures.some(f => /test_atexit\.py/.test(f.name) && /退出码 2/.test(f.message)));
+});
+
+test('Python 分片（I3）：共享整组 --timeout 截止时间，超时 exit 124、截断后续队列并清理全部并发子进程', { skip: !python() && '没有 Python' }, async t => {
+  const mkHang = (name, pad = '') => [
+    `# ${pad}`,
+    'import os, time, unittest',
+    'class H(unittest.TestCase):',
+    `    def test_${name}(self):`,
+    `        open(os.path.join(os.environ["BM_PID_DIR"], "${name}.pid"), "w").write(str(os.getpid()))`,
+    '        time.sleep(60)',
+  ].join('\n') + '\n';
+  // 3 文件配 2 进程：前两份较大先启动并挂起，第 3 份最小排在队列后段，超时后不得再启动第 3 份
+  const { root, cleanup } = makeRepo({
+    'tests/hang/test_1.py': mkHang('p1', 'x'.repeat(200)),
+    'tests/hang/test_2.py': mkHang('p2', 'y'.repeat(150)),
+    'tests/hang/test_3.py': mkHang('p3', ''),
+  });
+  t.after(cleanup);
+  const pidDir = path.join(root, 'pids');
+  fs.mkdirSync(pidDir, { recursive: true });
+  const r = await runNode(RUN_TESTS, ['--root', root, '--parallel', '--py-workers', '2', '--timeout', '4', '--json'], {
+    env: { BM_PID_DIR: pidDir }, timeoutMs: 60000,
+  });
+  assert.equal(r.code, 124, r.stderr);
+  assert.equal(r.json.error.code, 'TIMEOUT');
+  assert.equal(r.json.suites[0].status, 'timeout');
+  assert.equal(fs.existsSync(path.join(pidDir, 'p3.pid')), false, '超时后队列中未启动的第 3 个分片不得再派生');
+  let checked = 0;
+  for (const name of ['p1.pid', 'p2.pid']) {
+    const f = path.join(pidDir, name);
+    if (fs.existsSync(f)) {
+      checked++;
+      const pid = +fs.readFileSync(f, 'utf8');
+      assert.ok(await waitFor(() => !alive(pid), 10000), `Python 分片进程 ${pid} 超时后仍残留`);
+    }
+  }
+  assert.ok(checked >= 1, '至少应有一个并发 Python 分片实际写出 pid 并被验证清理，避免空转假绿');
+});
