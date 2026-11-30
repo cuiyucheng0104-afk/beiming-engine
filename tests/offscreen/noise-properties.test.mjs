@@ -148,9 +148,10 @@ test('vnoise：在整数格点上与 h21 逐位相等（含负格点）', async 
   for (let i = 0; i < N; i++) assert.equal(v.u32[i], h.u32[i], `格点 (${cellX(i) + ox}, ${cellY(i) + oy})：vnoise ${v.f32[i]}，h21 ${h.f32[i]}`);
 });
 
-test('vnoise：跨格子边界连续（边界两侧 ±1/1024 的两点差 ≤ 0.005，x、y 两个方向）', async t => {
+test('vnoise：跨格子边界连续且光滑（边界两侧 ±1/1024 的两点差 ≤ 1e-6，x、y 两个方向）', async t => {
   if (why) return t.skip(`离屏出片不可用：${why}`);
-  // 五次插值的值噪声梯度 ≤ 1.875，两点相距 2/1024 时差 ≤ 0.0037；把格点内插换成最近格点等跳变实现时差会到 0.1 量级
+  // 五次插值在格子边界上一阶、二阶导数都是零，边界两侧 ±1/1024 的差只剩 1e-8 量级（实测 6e-8，含单精度舍入）；
+  // 换成线性插值差会到 1e-3 量级，取错格点会到 0.1 量级，1e-6 的门限两种都抓得到
   // 格子 (x, y) → 边界坐标 (x-32, y-8)：x 方向取 (边界 ± E, y-8+0.37)，y 方向取 (x-32+0.37, 边界 ± E)，另一个分量避开格点
   const E = 1 / 1024;
   const at = (axis, d) => (TSL, x, y) => axis === 'x' ? TSL.vec2(x.sub(32).add(d), y.sub(8).add(0.37)) : TSL.vec2(x.sub(32).add(0.37), y.sub(8).add(d));
@@ -159,7 +160,7 @@ test('vnoise：跨格子边界连续（边界两侧 ±1/1024 的两点差 ≤ 0.
     const lo = (await vnoiseGpu(at(axis, -E))).f32, hi = (await vnoiseGpu(at(axis, E))).f32;
     for (let i = 0; i < N; i++) worst = Math.max(worst, Math.abs(hi[i] - lo[i]));
   }
-  assert.ok(worst <= 0.005, `边界两侧最大差 ${worst}`);
+  assert.ok(worst <= 1e-6, `边界两侧最大差 ${worst}`);
   t.diagnostic(`边界两侧最大差 ${worst}`);
 });
 
