@@ -62,3 +62,23 @@ export {
   runExamSuite,
   runFullExam2,
 } from './suite.mjs';
+export {
+  BLIND_SUITE_PUBLIC_FORMAT,
+  BLIND_SUITE_KEY_FORMAT,
+  BLIND_DECISION_LINE_FORMAT,
+  BLIND_SUITE_BALLOT_FORMAT,
+  BLIND_SUITE_REPORT_FORMAT,
+  MIN_BLIND_STILL_PAIRS,
+  MIN_BLIND_CLIP_PAIRS,
+  REQUIRED_CLIP_DURATION_SEC,
+  DEFAULT_ALTERNATIVE_RATE,
+  exactBinomialTest,
+  computeBinomialPower,
+  computeRequiredSampleSize,
+  registerDecisionLine,
+  verifyDecisionLineFile,
+  createBlindSuite,
+  renderBlindSuiteHtml,
+  recordBlindSuiteBallot,
+  unblindBlindSuite,
+} from './blind-suite.mjs';
