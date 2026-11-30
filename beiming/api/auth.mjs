@@ -58,13 +58,15 @@ function save(file, data) {
 // 读、改、写要在同一把跨进程锁里：命令行签账户令牌和服务端签工作区令牌可能同时发生，各读各写会互相覆盖掉对方刚签的令牌。
 // 锁文件 auth.json.lock 里写持锁进程号；持锁进程已经不在了就接手。
 // shortcut: 两个进程同时接手一把死锁时有极小概率互删对方的新锁（只在持锁进程崩溃之后才可能），要更严就换成 beiming/jobs/ledger.mjs 那套带凭据的锁。
+const LOCK_BUSY = new Set(['EEXIST', 'EPERM', 'EACCES', 'EBUSY']);
 function withAuthLock(file, fn) {
   mkdirSync(dirname(file), { recursive: true });
   const lock = `${file}.lock`;
   const sleeper = new Int32Array(new SharedArrayBuffer(4));
   for (let tries = 0; ; tries += 1) {
     try { writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 }); break; } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
+      // Windows 上锁文件正被别的进程删除或读取时，创建会报 EPERM / EACCES / EBUSY，不是 EEXIST：都当作「有人占着，稍后再试」
+      if (!LOCK_BUSY.has(err.code)) throw err;
     }
     let alive = true;
     try {
@@ -77,7 +79,15 @@ function withAuthLock(file, fn) {
     if (tries >= 750) throw new Error('令牌表正被另一个进程占用，稍后再试');
     Atomics.wait(sleeper, 0, 0, 20);
   }
-  try { return fn(); } finally { try { unlinkSync(lock); } catch {} }
+  try { return fn(); } finally {
+    // 放锁也要重试：Windows 上别的进程正读着锁文件时删不掉，删不掉别人就会一直等到超时
+    for (let i = 0; i < 100; i += 1) {
+      try { unlinkSync(lock); break; } catch (err) {
+        if (err.code === 'ENOENT') break;
+        Atomics.wait(sleeper, 0, 0, 10);
+      }
+    }
+  }
 }
 
 /** 令牌表文件放在数据目录下的 auth.json */
