@@ -42,7 +42,7 @@
 | `node tools/compliance/aigc.mjs check <成片>` | 核对成片的隐式标识 | 0 通过；4 缺失或不合规 |
 | `node --test "tests/comp/*.test.mjs"` | 合规工具自己的测试（约 5 秒，用系统临时目录，跑完即删） | 0 全过 |
 
-全部命令支持 `--help`（无副作用）与 `--json`（stdout 只有一个 JSON 对象，见 docs/CLI.md 的信封约定）；用法错误退出码 2，环境问题（不是 git 仓库、缺 ffprobe）退出码 3，工具自身出错退出码 1。
+全部命令支持 `--help`（无副作用）与 `--json`（stdout 只有一个 JSON 信封对象 `{ schemaVersion, ok, exitCode, command, error, outputs, runJson, warnings, result }`：与 docs/CLI.md 的信封约定略有差异，命令结果在 `result` 而非 `data`，`warnings` 为字符串数组）；用法错误退出码 2，环境问题（不是 git 仓库、缺 ffprobe）退出码 3，工具自身出错退出码 1。
 
 **区域**：仓库主体按规则阻断；`cases/source/`（历史归档）与 `cases/vendor/`（第三方快照）的发现**只报告不阻塞**，由案例库属主分批清理。
 
