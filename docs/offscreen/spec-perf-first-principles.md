@@ -414,3 +414,23 @@ $$T_{\text{total}} = T_{\text{固定启动}} + \frac{N_{\text{帧}} \times \max\
 #### 4) T0 矩阵（验收 B）
 
 `node --test tests/offscreen/*.test.mjs` 189 项（187 过 / 0 挂 / 2 项既有环境跳过：本机缺 Python 3.12 锁；复核退修后，其中 `farm.test.mjs` 23 项全过）；`tools/offscreen/farm.mjs` 的契约测试（`--help` / 未知参数 / `--json`）由 `tests/cli/contract.test.mjs` 自动识别并通过；`npm run determinism -- films/chendu --renderer offscreen --seams` 通过；`npm run offscreen:compare`（《晨渡》4 帧，PSNR 62.77–66.33 dB、大差像素 ≤ 0.034%）通过；`npm run check` 与 `npm run comp:scan -- --staged` 的结果见 PR 描述；`npm run golden`（本机缺 Python 3.12 锁）按既有环境限制记录，未在本机复跑。
+
+### 5.5 已实测否决：vello 承接显示层与字幕（issue #290，2026-11-30，基线 `09373262`）
+
+> **结论**：**不做**【实测】。现状显示层一步在 4K 有字幕帧上约 17–20 ms，换 vello 后因为两套 GPU 接口（Rust wgpu 与 Node Dawn）拿不到同一张显存贴图，读回再上传省不掉，每帧只能省约 5 ms；而 vello 默认抗锯齿连同一进程连渲两次都不逐字节相同，违反 T0 与 `determinism` 门。
+
+**量了什么**：独立工程 `experiments/vello-overlay/`（不进 workspace，不改现有清单）。依赖对齐：vello 0.11 / 0.12 依赖 `wgpu ^30`，与 `beiming/sources/core/path` 的 `wgpu = "30"` 同一大版本（0.10 及以前是 24–29）；选 vello 0.12.0 + parley 0.13.0（排版），`cargo tree` 里 wgpu 30.0.2、skrifa 0.49 各只有一份。许可：两个上游仓库都是 `LICENSE-APACHE` + `LICENSE-MIT`（双许可，读的上游 LICENSE 原文）。测试帧 3840×2160：一行带 10 px 黑描边的马善政楷体标题（`tools/fonts` 取的 `ma-shan-zheng`，只注册这一个字体、不读系统字体）、6 条贝塞尔描边线、一块半透明底板；预热 5 帧后连渲 30 帧取中位数，每帧重新排版。对照组 `skia-baseline.mjs` 用仓库同版本 `@napi-rs/canvas` 1.1.1 + `webgpu` 0.6.2 画同样内容，走 `film.mjs` 的同一条路（`clearRect` → 画 → `getImageData` 整幅 → `writeTexture` 上传）。
+
+| 机器 | vello 场景编码 | vello GPU（含其 CPU 端整理） | vello 读回 | vello 合计 | 现状 Skia 画 + `getImageData` | 现状上传 | 现状合计 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 苹果 M5 Pro（Metal） | 0.05 ms | 1.2–1.9 ms | 1.0–1.5 ms | 2.2–3.3 ms | 7.2–8.6 ms | 7.5–10.4 ms | 17.2–18.1 ms |
+| RTX 5090（Linux / Vulkan，共用显卡下量的） | 0.05 ms | 0.75–0.89 ms | 2.6–2.8 ms | 3.5–3.8 ms | 7.9–8.1 ms | 10.6–10.8 ms | 19.1–19.9 ms |
+
+（Skia 的画是延迟光栅化，真正的绘制落在 `getImageData` 里，所以两段合起来看。）
+
+- **收益上限**：vello 画在 wgpu 设备上，离屏链路的合成在 Dawn 设备上，两者不能共享贴图，vello 结果仍要读回 CPU 再上传，上传那 10 ms 原样保留；实际可省 ≈ Skia 画+读出（约 8 ms）− vello 合计（约 3.5 ms）≈ **每个有字幕的 4K 帧 4–5 ms**【实测推算】。对照整帧：本文 §5.4《晨渡》4K 端到端 380–545 ms/帧（4070），本机这次 4K 端到端 1.0–2.3 s/帧（48 帧，四轮，开关显示层 A/B 被机器负载波动淹没，分不出差）；即显示层整步约占 4K 整帧的 5% 以内，vello 能拿到的只有约 1%【推断】。空字幕帧 WP0.3 已经跳过整步，那部分本来就是 0。
+- **确定性（否决主因）**：vello 默认的面积抗锯齿（`AaConfig::Area`）在同一进程里连渲 35 帧、同一场景，**没有一帧与第一帧逐字节相同**：M5 Pro 上最多 493 个像素不同、最大差 21 级，5090 上最多 77 像素、最大差 10 级；两个进程各渲一次也不同（M5 Pro 27 像素 / 最大差 10，5090 34 像素 / 最大差 5）。换成 `AaConfig::Msaa16` 后同机进程内 35/35 帧、跨进程都逐字节相同（`AA=msaa16` 开关），但跨机器（M5 Pro 对 5090）有 3.14% 像素不同、最大差 201 级（面积抗锯齿是 3.24%、最大差 77）。现状 Skia 走 CPU，**同一帧两次运行、两台机器之间都逐字节相同**（0 像素差）——换 vello 会把显示层从「跨机器一致」变成「跨机器不一致」，对 WP3 多机切片是退步。
+- **画面**：读回的 PNG 肉眼看过，18 个汉字与 3 个全角标点无缺字、黑描边包住白字、曲线与半透明底板正确。
+- **比 vello 更便宜的方向**【推断，未测】：字幕通常只占一条横带（本测试底板 3360×320，约整幅的 13%），按脏区只读出和上传这一块（`getImageData` 与 `writeTexture` 都支持子矩形），或与上一帧字幕相同就跳过上传（WP0.3 规格里写了但只做了空帧那一半），都能在不引入 Rust 与第二套 GPU 接口的前提下拿到同量级甚至更大的节省。
+- **未验证**：vello 经 Dawn 跑（它的着色器是 WGSL，但引擎只接 wgpu，没有现成路子）；大段多行字幕、表情与混排字体；Windows / DX12；`AaConfig::Msaa8`。
+- **复现**：`cd experiments/vello-overlay && cargo build --release`，`./target/release/vello-overlay-poc <字体> out.png 30 5`（`AA=msaa16` 切抗锯齿，`--cmp a.png b.png` 逐像素对比）；对照 `node skia-baseline.mjs <字体> 30 5 [out.png]`（要用仓库根的 `node_modules`）。字体与生成的图不入库。

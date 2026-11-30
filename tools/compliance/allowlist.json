@@ -239,6 +239,15 @@
       "reason": "核心帧源的路径追踪内核：从 ThreeRT（MIT，版权人 Meshy LLC）的固定提交分叉后自己维护的 Rust 源码与 Cargo 清单，不是上游 RAEA 的源码；来源见该目录的 PROVENANCE.md，依据 docs/decisions/2026-11-23-core-source-boundary.md",
       "owner": "core",
       "added": "2026-11-23"
+    },
+    {
+      "rule": "comp.fsl-boundary",
+      "path": "experiments/vello-overlay/**",
+      "match": "Rust / WESL",
+      "kind": "false-positive",
+      "reason": "issue #290 的评估工程：本仓库自己写的小探针（MIT），只依赖 crates.io 上的 vello / parley（Apache-2.0 OR MIT），不含上游 RAEA 源码；结论见 docs/offscreen/spec-perf-first-principles.md §5.5",
+      "owner": "core",
+      "added": "2026-11-30"
     }
   ]
 }
