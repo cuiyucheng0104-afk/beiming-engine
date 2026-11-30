@@ -43,7 +43,8 @@ export const caps = (version) => ({
     ...Object.fromEntries(LIGHT_PATHS.map((n) => [n, { type: 'f32', note: LIGHT_PATH_NOTE[n] }])),
   },
   sceneQuery: ['bbox3d', 'belowGround'],
-  // 内核没有运动模糊：生效的快门角大于 0 的 render 报 contract.unsupported-option
+  // 内核有运动模糊（render-pack 的 shutterAngle，见 README.md「运动模糊」），帧源这一侧还没把快门交给它：生效的快门角大于 0 的
+  // render 照旧报 contract.unsupported-option。接上之前要契约先定的三件事写在 README.md 里
   motionBlur: { mode: 'native', auxAt: 'sub0' },
   determinism: 'hash-same-machine',
   // 颜色层是不降噪的样本均值，所以两档都不写 denoise

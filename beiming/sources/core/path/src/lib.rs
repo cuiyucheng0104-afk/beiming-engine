@@ -21,6 +21,8 @@ pub mod scene;
 pub mod script;
 pub mod skin;
 pub mod cycles_hash;
+// 北冥：照 Cycles 移植的变换分解后插值（运动模糊里两个关键帧之间的变换）
+pub mod cycles_transform;
 // 北冥：照 Cycles 移植的像素滤波建表
 pub mod packed_normal;
 pub mod pixel_filter;

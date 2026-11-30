@@ -22,12 +22,15 @@ export function renderer(t) {
 }
 
 /**
- * 渲一帧、出层到 out 目录，读回颜色层的 R（glowPack 的发光是白的，三个分量相同）。args 是追加给 render-pack 的参数。
+ * 渲一帧、出层到 out 目录，读回颜色层的 R（glowPack 的发光是白的，三个分量相同）。args 是追加给 render-pack 的参数，sw 为真时用软件求交。
  * 返回 { r, bytes（color.f32 的原字节）, stats }；渲不出来：E2E 时失败，否则跳过并返回 null。
  */
-export function render(t, bin, pack, out, { width, height, spp, seed = 0, frame = 0, args = [] }) {
+export function render(t, bin, pack, out, { width, height, spp, seed = 0, frame = 0, args = [], sw = false }) {
   const env = { ...process.env, THREERT_SEED: String(seed) };
   delete env.THREERT_MERGED;
+  // 软件求交，或默认的求交（显卡开得起来硬件求交时就是硬件）
+  if (sw) env.THREERT_HWRT = '0';
+  else delete env.THREERT_HWRT;
   const r = spawnSync(bin, ['render-pack', pack, '--frame', String(frame), '-o', path.join(out, 'out.png'), '--spp', String(spp), '--width', String(width), '--height', String(height), '--no-denoise', '--passes', out, '--presets', PRESETS, ...args], { encoding: 'utf8', env, maxBuffer: 1 << 26 });
   if (r.status !== 0) {
     if (!E2E) { t.skip(`渲不出来（多半是没有显卡）：${r.stderr.trim().split('\n').at(-1)}`); return null; }
