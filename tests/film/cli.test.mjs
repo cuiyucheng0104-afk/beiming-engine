@@ -8,7 +8,11 @@ import path from 'node:path';
 import { ROOT, runCli, makeWork, snapshotDir, newEntries, gitStatus, cleanupTestRoot } from './helpers.mjs';
 
 const works = [];
-const statusBefore = new Set(gitStatus() || []);
+// 并发跑 tests/film/*.test.mjs 时，兄弟进程会在根 films/ 建 p06t-<路线>-<pid>-<序号> 临时作品并在结束时删除（同 audio-pipeline.test.mjs）；
+// 只排除别的进程的，本文件自己建的照常核查
+const SIBLING = 'films/p06t-';
+const notSibling = name => !(name.startsWith('p06t-') && !name.includes(`-${process.pid}-`));
+const statusBefore = new Set(gitStatus([SIBLING]) || []);
 after(() => { for (const w of works) w.cleanup(); cleanupTestRoot(); });
 
 const SUBS = ['new', 'check', 'plan', 'stills', 'animatic', 'build', 'mix', 'assemble', 'render', 'qa', 'review', 'approve', 'status'];
@@ -31,7 +35,7 @@ test('--help：总帮助与每个子命令都打印用法与退出码到 stdout�
   // --help 优先于一切：带着错参数、不存在的作品也只打印帮助
   const odd = runCli(['build', 'films/does-not-exist', '--final', '--bogus', '--help']);
   assert.equal(odd.code, 0);
-  assert.deepEqual(newEntries(films, path.join(ROOT, 'films')), []);
+  assert.deepEqual(newEntries(films, path.join(ROOT, 'films')).filter(notSibling), []);
   assert.deepEqual(newEntries(out, path.join(ROOT, 'out')), []);
 });
 
@@ -130,7 +134,7 @@ test('film new：参数先按同一套规则检查，再交给 new-film；--dry-
   assert.equal(dry.code, 0, dry.stderr);
   assert.equal(dry.json.command, 'film new');
   assert.equal(dry.json.data.film.dir, 'films/p06-dry');
-  assert.deepEqual(newEntries(films, path.join(ROOT, 'films')), []);
+  assert.deepEqual(newEntries(films, path.join(ROOT, 'films')).filter(notSibling), []);
   const bad = runCli(['new', 'z', 'p06-dry', '--json']);
   assert.equal(bad.code, 2);
 });
@@ -208,7 +212,7 @@ test('D12 backend=webgpu：check 通过；build 默认走 offscreen（无需显�
 });
 
 test('仓库卫生：上面这些命令跑完，除了测试作品自己，工作区没有多出任何改动', () => {
-  const st = gitStatus(works.map(w => w.rel));
+  const st = gitStatus([...works.map(w => w.rel), SIBLING]);
   if (st === null) return;   // 不是 git 检出
   assert.deepEqual(st.filter(l => !statusBefore.has(l)), []);
 });
