@@ -241,17 +241,6 @@ function resolveExpectedFrames(input) {
   return { status: 'unchecked', frames: [] };
 }
 
-function processAppliesToFrame(classifiedProc, frameNum, shotId) {
-  const s = classifiedProc.scope;
-  const hasFrameScope = s.frame !== null || (s.frames !== null && s.frames.length > 0) || (s.in !== null && s.out !== null) || s.shot !== null;
-  if (!hasFrameScope) return true;
-  if (s.frame !== null && s.frame === frameNum) return true;
-  if (s.frames !== null && s.frames.includes(frameNum)) return true;
-  if (s.in !== null && s.out !== null && frameNum >= s.in && frameNum < s.out) return true;
-  if (s.shot !== null && shotId !== null && s.shot === shotId) return true;
-  return false;
-}
-
 function stepRendererName(step) {
   if (!isObj(step)) return null;
   if (typeof step.name === 'string') {
@@ -279,31 +268,37 @@ function stepCoversFrame(step, frameNum, shotId) {
 
 const FAILED_STEP_STATUSES = new Set(['failed', 'cancelled', 'canceled', 'skipped', 'error']);
 
-function processProvesFrame(classifiedProc, frameNum, shotId, renderer, job) {
+/**
+ * 帧归属的唯一规则，正向对账与异源检查共用。renderer 是按可执行文件识别出的该进程的渲染器。
+ * 返回 true：这一帧归该进程；false：不归；null：进程既没有自带帧范围，也没有绑定到任何有效作业步骤。
+ * 正向对账只认 true；异源检查把 null 当作覆盖全片（作业级进程从严）。
+ */
+function processOwnsFrame(classifiedProc, frameNum, shotId, renderer, job) {
   const s = classifiedProc.scope;
-  const hasFrameScope = s.frame !== null || s.frames !== null || (s.in !== null && s.out !== null) || s.shot !== null;
-  if (hasFrameScope) {
+  if (s.frame !== null || (s.frames !== null && s.frames.length > 0) || (s.in !== null && s.out !== null) || s.shot !== null) {
     if (s.frame !== null && s.frame === frameNum) return true;
     if (s.frames !== null && s.frames.includes(frameNum)) return true;
     if (s.in !== null && s.out !== null && frameNum >= s.in && frameNum < s.out) return true;
     if (s.shot !== null && shotId !== null && s.shot === shotId) return true;
     return false;
   }
-  if (!isObj(job) || !Array.isArray(job.steps) || job.steps.length === 0) return false;
+  // 空帧列表：既不证明任何帧，也不缩小异源检查的范围
+  if (s.frames !== null) return null;
+  if (!isObj(job) || !Array.isArray(job.steps)) return null;
+  let bound = false;
   for (const step of job.steps) {
     if (!isObj(step)) continue;
     if (typeof step.status === 'string' && FAILED_STEP_STATUSES.has(step.status.toLowerCase())) continue;
     if (Number.isSafeInteger(step.pid) && classifiedProc.pid !== null && step.pid !== classifiedProc.pid) continue;
-    if (!stepCoversFrame(step, frameNum, shotId)) continue;
     const sRenderer = stepRendererName(step);
-    if (s.step !== null) {
-      const nameMatch = step.name === s.step || step.id === s.step;
-      if (nameMatch && (sRenderer === null || sRenderer === renderer)) return true;
-    } else if (sRenderer === renderer) {
-      return true;
-    }
+    const binds = s.step !== null
+      ? (step.name === s.step || step.id === s.step) && (sRenderer === null || sRenderer === renderer)
+      : sRenderer === renderer;
+    if (!binds) continue;
+    if (stepCoversFrame(step, frameNum, shotId)) return true;
+    bound = true;
   }
-  return false;
+  return bound ? false : null;
 }
 
 function shotForFrame(film, frameNum) {
@@ -343,6 +338,7 @@ export function verifyRendererProcesses(input) {
   }
 
   const seenFrames = new Set();
+  const accountedProcs = new Set();
   const frameResults = [];
   const declaredRenderers = new Set();
 
@@ -404,8 +400,10 @@ export function verifyRendererProcesses(input) {
       frameFailures.push({ frame: frameNum, kind: 'job-handler-mismatch', handler: job.handler, renderer, message: `第 ${frameNum} 帧声明 ${renderer}，但作业执行器是 ${job.handler}` });
     }
 
-    const coveringForForeign = parsedProcs.filter((p) => p.valid && processAppliesToFrame(p, frameNum, shotId));
-    const foreign = coveringForForeign.filter((p) => p.foreignClassified !== null && p.foreignClassified !== renderer);
+    const covering = parsedProcs.filter((p) => p.valid && p.foreignClassified !== null
+      && processOwnsFrame(p, frameNum, shotId, p.foreignClassified, job) !== false);
+    for (const p of covering) accountedProcs.add(p.index);
+    const foreign = covering.filter((p) => p.foreignClassified !== renderer);
     if (foreign.length > 0) {
       frameFailures.push({
         frame: frameNum,
@@ -415,7 +413,7 @@ export function verifyRendererProcesses(input) {
         message: `第 ${frameNum} 帧声明渲染器为 ${renderer}，但日志显示启动了 ${foreign.map((p) => p.foreignClassified).join('、')}`,
       });
     }
-    const matching = parsedProcs.filter((p) => p.valid && p.classified === renderer && processProvesFrame(p, frameNum, shotId, renderer, job));
+    const matching = parsedProcs.filter((p) => p.valid && p.classified === renderer && processOwnsFrame(p, frameNum, shotId, renderer, job) === true);
     if (matching.length === 0) {
       frameFailures.push({
         frame: frameNum,
@@ -432,6 +430,19 @@ export function verifyRendererProcesses(input) {
       renderer,
       matchedPids: matching.map((p) => p.pid).filter((pid) => pid !== null),
     });
+  }
+
+  // 渲染器进程把自己限定在不对应任何已提交帧的帧范围或步骤上，不能借此躲过上面的逐帧异源检查
+  for (const p of parsedProcs) {
+    if (p.valid && p.foreignClassified !== null && !accountedProcs.has(p.index)) {
+      failures.push({
+        frame: null,
+        kind: 'renderer-process-unaccounted',
+        processIndex: p.index,
+        actual: p.foreignClassified,
+        message: `进程日志显示启动了 ${p.foreignClassified}，但它的帧范围或作业步骤不对应任何已提交的帧`,
+      });
+    }
   }
 
   if (isObj(job) && Array.isArray(job.steps)) {
@@ -482,6 +493,7 @@ export function verifyRendererProcesses(input) {
 const EVIDENCE_META_STRING_FIELDS = ['path', 'filePath', 'file', 'name', 'logicalName', 'id', 'symlinkTarget'];
 const EVIDENCE_KNOWN_KEYS = new Set([...EVIDENCE_META_STRING_FIELDS, 'sha256', 'text', 'content', 'bytes', 'data']);
 
+/** 只用于比对参考包特征字符串（把反斜杠当分隔符，兼顾两种写法）；判断路径是否在提交根之内不走这里。 */
 function normalizePathText(raw) {
   return String(raw).replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/+$/, '');
 }
@@ -754,74 +766,48 @@ function hasScannableValue(value, seen = new Set()) {
   return false;
 }
 
+/**
+ * 解析裁判登记的提交根目录，结果供文件读取与目录扫描共用。
+ * 先把写法归一（去掉尾部分隔符与 `.` 段）再看目录项本身：根是符号链接、不存在或不是目录一律拒收。
+ */
 function resolveSubmissionRoot(submissionDir) {
   if (typeof submissionDir !== 'string' || submissionDir.length === 0) {
-    return { provided: false, valid: false, rootReal: null, normRoot: null, normDeclared: null, error: null };
+    return { provided: false, valid: false, rootReal: null, error: null };
   }
   try {
-    const st = fs.lstatSync(submissionDir);
+    const declared = path.resolve(submissionDir);
+    const st = fs.lstatSync(declared);
     if (st.isSymbolicLink() || !st.isDirectory()) {
-      return { provided: true, valid: false, rootReal: null, normRoot: null, normDeclared: null, error: '做题方提交目录不存在或不是普通目录' };
+      return { provided: true, valid: false, rootReal: null, error: '做题方提交目录不存在或不是普通目录' };
     }
-    const rootReal = fs.realpathSync(submissionDir);
-    return {
-      provided: true,
-      valid: true,
-      rootReal,
-      normRoot: normalizePathText(rootReal),
-      normDeclared: normalizePathText(path.resolve(submissionDir)),
-      error: null,
-    };
+    return { provided: true, valid: true, rootReal: fs.realpathSync(declared), error: null };
   } catch {
-    return { provided: true, valid: false, rootReal: null, normRoot: null, normDeclared: null, error: '无法读取做题方提交目录' };
+    return { provided: true, valid: false, rootReal: null, error: '无法读取做题方提交目录' };
   }
 }
 
 /**
- * 仅允许在裁判登记的提交根目录内读取文件：
- * 先按词法边界拦截越界路径，再解析真实路径并确认位于提交根目录内后才打开；
- * 未登记根目录、根外路径或解析失败一律返回越界，不读文件、不泄露文件是否存在。
+ * 「是否在提交根之内」的唯一判断，按平台原生路径规则比较（POSIX 上反斜杠只是普通字符）。
+ * 两个参数都必须是已解析的真实路径。
  */
-function readContainedSubmissionFile(candidatePath, rootCtx) {
-  if (!rootCtx || !rootCtx.valid) {
-    return { ok: false, outOfBounds: true };
-  }
-  let targetPath;
-  if (path.isAbsolute(candidatePath)) {
-    const resolvedAbs = path.resolve(candidatePath);
-    const normAbs = normalizePathText(resolvedAbs);
-    const inLexicalRoot = normAbs === rootCtx.normRoot
-      || normAbs.startsWith(`${rootCtx.normRoot}/`)
-      || normAbs === rootCtx.normDeclared
-      || normAbs.startsWith(`${rootCtx.normDeclared}/`);
-    if (!inLexicalRoot) return { ok: false, outOfBounds: true };
-    targetPath = resolvedAbs;
-  } else {
-    targetPath = path.resolve(rootCtx.rootReal, candidatePath);
-    const normJoined = normalizePathText(targetPath);
-    if (normJoined !== rootCtx.normRoot && !normJoined.startsWith(`${rootCtx.normRoot}/`)) {
-      return { ok: false, outOfBounds: true };
-    }
-  }
+function isInsideRoot(rootReal, realPath) {
+  const rel = path.relative(rootReal, realPath);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
 
-  let realPath;
+/**
+ * 读取提交根目录内的文件：把候选路径解析成真实路径，判断过的就是随后打开的那个路径。
+ * 未登记根目录、根外路径、解析失败或不是普通文件一律返回 null，不读文件、不区分文件是否存在。
+ */
+function readFileInsideRoot(rootCtx, candidatePath) {
+  if (!rootCtx?.valid) return null;
   try {
-    realPath = fs.realpathSync(targetPath);
+    const realPath = fs.realpathSync(path.resolve(rootCtx.rootReal, candidatePath));
+    if (!isInsideRoot(rootCtx.rootReal, realPath)) return null;
+    if (!fs.statSync(realPath).isFile()) return null;
+    return fs.readFileSync(realPath);
   } catch {
-    return { ok: false, outOfBounds: true };
-  }
-  const normReal = normalizePathText(realPath);
-  if (normReal !== rootCtx.normRoot && !normReal.startsWith(`${rootCtx.normRoot}/`)) {
-    return { ok: false, outOfBounds: true };
-  }
-
-  try {
-    const st = fs.statSync(realPath);
-    if (!st.isFile()) return { ok: false, outOfBounds: true };
-    const bytes = fs.readFileSync(realPath);
-    return { ok: true, outOfBounds: false, realPath, bytes };
-  } catch {
-    return { ok: false, outOfBounds: true };
+    return null;
   }
 }
 
@@ -883,7 +869,10 @@ function scanEvidenceRecord(record, index, options, sigs, violations) {
       violations.push({ kind: badKind, index, where, field: 'sha256', message: `${tag}的 sha256 字段类型无效，必须是字符串` });
     } else {
       declaredHash = normalizeHash(record.sha256);
-      if (declaredHash && sigs.hashes.has(declaredHash)) {
+      if (declaredHash === null) {
+        hasTypeError = true;
+        violations.push({ kind: badKind, index, where, field: 'sha256', message: `${tag}的 sha256 字段格式无效，必须是 64 位十六进制（可带 sha256: 前缀）` });
+      } else if (sigs.hashes.has(declaredHash)) {
         violations.push({ kind: 'ref-hash-file-match', where, matchType: 'declared-sha256', target: declaredHash, message: `${where} 的声明哈希命中参考包文件` });
       }
     }
@@ -987,9 +976,11 @@ function scanEvidenceRecord(record, index, options, sigs, violations) {
   if (extraStructuredScannable) hasScannable = true;
 
   const explicitFilePath = typeof record.filePath === 'string' && record.filePath.trim() ? record.filePath.trim() : null;
+  // 日志带内联内容时 path/file 只是标签（日志可能由裁判侧独立采集）；要按磁盘文件核对须用 filePath 显式给出
+  const labelOnly = allowRawStructured && explicitFilePath === null && (hasInlineField || hasScannable);
   const diskCandidate = explicitFilePath
-    || (typeof record.path === 'string' && record.path.trim())
-    || (typeof record.file === 'string' && record.file.trim())
+    || (!labelOnly && typeof record.path === 'string' && record.path.trim())
+    || (!labelOnly && typeof record.file === 'string' && record.file.trim())
     || null;
 
   let pathOutOfBounds = false;
@@ -1002,8 +993,8 @@ function scanEvidenceRecord(record, index, options, sigs, violations) {
   );
 
   if (mustVerifyActualFile) {
-    const fileRes = readContainedSubmissionFile(diskCandidate, rootCtx);
-    if (!fileRes.ok) {
+    const fileBytes = readFileInsideRoot(rootCtx, diskCandidate);
+    if (fileBytes === null) {
       pathOutOfBounds = true;
       violations.push({
         kind: 'path-out-of-bounds',
@@ -1013,8 +1004,8 @@ function scanEvidenceRecord(record, index, options, sigs, violations) {
       });
     } else {
       hasScannable = true;
-      scanBytesPayload(fileRes.bytes, where, kindPrefix, sigs, violations);
-      const actualHash = sha256Hex(fileRes.bytes);
+      scanBytesPayload(fileBytes, where, kindPrefix, sigs, violations);
+      const actualHash = sha256Hex(fileBytes);
       for (const item of inlineDigests) {
         if (item.hash !== actualHash) {
           violations.push({
@@ -1054,12 +1045,12 @@ function scanEvidenceRecord(record, index, options, sigs, violations) {
 
 function resolveSymlinkRealPath(linkPath, parentDir, rawTarget) {
   try {
-    return normalizePathText(fs.realpathSync(linkPath));
+    return fs.realpathSync(linkPath);
   } catch (err) {
     if (err?.code !== 'ENOENT') return null;
   }
   const isAbs = path.isAbsolute(rawTarget);
-  const parts = rawTarget.split(/[\\/]+/).filter((p) => p.length > 0 && p !== '.');
+  const parts = rawTarget.split(path.sep === '\\' ? /[\\/]+/ : /\/+/).filter((p) => p.length > 0 && p !== '.');
   let cur;
   try {
     cur = isAbs ? path.parse(rawTarget).root : fs.realpathSync(parentDir);
@@ -1075,24 +1066,11 @@ function resolveSymlinkRealPath(linkPath, parentDir, rawTarget) {
       else return null;
     }
   }
-  return normalizePathText(cur);
+  return cur;
 }
 
-function scanSubmissionDirectory(dir, sigs, violations) {
-  let rootReal;
-  try {
-    const st = fs.lstatSync(dir);
-    if (st.isSymbolicLink() || !st.isDirectory()) {
-      violations.push({ kind: 'bad-submission-dir', where: dir, message: '做题方提交目录不存在或不是普通目录' });
-      return 0;
-    }
-    rootReal = fs.realpathSync(dir);
-  } catch {
-    violations.push({ kind: 'bad-submission-dir', where: dir, message: '无法读取做题方提交目录' });
-    return 0;
-  }
-
-  const normRoot = normalizePathText(rootReal);
+function scanSubmissionDirectory(rootCtx, sigs, violations) {
+  const { rootReal } = rootCtx;
   let scannedFiles = 0;
   const walk = (cur, relPrefix) => {
     for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
@@ -1104,7 +1082,7 @@ function scanSubmissionDirectory(dir, sigs, violations) {
         const scanParts = [rel, rawTarget];
         if (realTarget) scanParts.push(realTarget);
         scanTextForLeaks(scanParts.join('\n'), `symlink:${rel}`, 'artifact', sigs, violations);
-        const inside = realTarget !== null && (realTarget === normRoot || realTarget.startsWith(`${normRoot}/`));
+        const inside = realTarget !== null && isInsideRoot(rootReal, realTarget);
         if (!inside) {
           violations.push({
             kind: 'ref-symlink-leak',
@@ -1119,9 +1097,13 @@ function scanSubmissionDirectory(dir, sigs, violations) {
       if (entry.isDirectory()) {
         walk(full, rel);
       } else if (entry.isFile()) {
-        scannedFiles++;
         scanTextForLeaks(rel, `artifact:${rel}`, 'artifact', sigs, violations);
-        const bytes = fs.readFileSync(full);
+        const bytes = readFileInsideRoot(rootCtx, full);
+        if (bytes === null) {
+          violations.push({ kind: 'path-out-of-bounds', where: `artifact:${rel}`, message: `提交目录中的文件 ${rel} 无法在提交根目录内读取` });
+          continue;
+        }
+        scannedFiles++;
         scanBytesPayload(bytes, `artifact:${rel}`, 'artifact', sigs, violations);
       }
     }
@@ -1208,7 +1190,8 @@ export function verifyReferenceIsolation(input) {
   }
 
   let dirFiles = 0;
-  if (hasDir) dirFiles = scanSubmissionDirectory(submissionDir, sigs, violations);
+  if (rootCtx.valid) dirFiles = scanSubmissionDirectory(rootCtx, sigs, violations);
+  else if (rootCtx.provided) violations.push({ kind: 'bad-submission-dir', where: submissionDir, message: rootCtx.error });
 
   return freeze({
     ok: violations.length === 0,

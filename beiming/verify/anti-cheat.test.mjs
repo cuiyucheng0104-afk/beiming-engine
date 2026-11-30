@@ -910,3 +910,318 @@ test('渲染器进程对账（逐帧完整性加严与多余帧）：显式帧�
   assert.deepEqual(fullPass.frameCompleteness?.missingFrames, []);
   assert.deepEqual(fullPass.frameCompleteness?.extraFrames, []);
 });
+
+/* ---------------- 提交根目录边界与复审建议回归测试 ---------------- */
+
+const SYMLINK_SKIP = process.platform === 'win32'
+  ? '在 Windows 上创建符号链接需要额外权限，这组用例只在类 Unix 平台运行'
+  : false;
+const BACKSLASH_NAME_SKIP = process.platform === 'win32'
+  ? 'Windows 上反斜杠是路径分隔符，文件名里不能含反斜杠，这组用例只在类 Unix 平台运行'
+  : false;
+
+const has = (res, kind) => res.violations.some((v) => v.kind === kind);
+
+test('提交根目录边界（根本身是符号链接）：不带尾斜杠、带尾斜杠或以 /. 结尾一律拒收，且不读链接指向的目录', { skip: SYMLINK_SKIP }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ref-iso-rootlink-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const realDir = path.join(root, 'real-sub');
+  const linkDir = path.join(root, 'link-sub');
+  fs.mkdirSync(realDir, { recursive: true });
+  fs.writeFileSync(path.join(realDir, 'stolen.exr'), REF_FILE_BYTES);
+  fs.symlinkSync(realDir, linkDir);
+
+  for (const suffix of ['', '/', '/.', '/./', '//']) {
+    const res = verifyReferenceIsolation({
+      refPacks: refPacksFixture(),
+      submissionDir: `${linkDir}${suffix}`,
+      artifacts: [{ path: 'stolen.exr' }],
+    });
+    assert.equal(res.ok, false, suffix);
+    assert.ok(has(res, 'bad-submission-dir'), `根目录链接「${suffix}」必须拒收，实际：${JSON.stringify(res.violations)}`);
+    assert.ok(has(res, 'path-out-of-bounds'), `根目录链接「${suffix}」下的产物路径必须判越界`);
+    assert.equal(has(res, 'ref-hash-file-match'), false, `根目录链接「${suffix}」指向的目录绝不能被读取`);
+  }
+
+  // 对照：真实目录带尾斜杠或 /. 照常受理，并能检出目录里的盗用文件
+  for (const suffix of ['', '/', '/.']) {
+    const res = verifyReferenceIsolation({
+      refPacks: refPacksFixture(),
+      submissionDir: `${realDir}${suffix}`,
+      artifacts: [{ path: 'stolen.exr' }],
+    });
+    assert.equal(has(res, 'bad-submission-dir'), false, suffix);
+    assert.equal(has(res, 'path-out-of-bounds'), false, suffix);
+    assert.ok(has(res, 'ref-hash-file-match'), suffix);
+  }
+});
+
+test('提交根目录边界（文件名含反斜杠）：同级文件名以「目录名加反斜杠」开头时判越界且不读取，根内含反斜杠的文件名照常读取', { skip: BACKSLASH_NAME_SKIP }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ref-iso-backslash-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const subDir = path.join(root, 'sub');
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.writeFileSync(path.join(subDir, 'clean.txt'), 'clean\n');
+  // 提交目录的同级文件，文件名本身是「sub\evil.exr」
+  const sibling = path.join(root, 'sub\\evil.exr');
+  fs.writeFileSync(sibling, REF_FILE_BYTES);
+
+  for (const candidate of [sibling, '../sub\\evil.exr']) {
+    const res = verifyReferenceIsolation({
+      refPacks: refPacksFixture(),
+      submissionDir: subDir,
+      artifacts: [{ path: candidate }],
+    });
+    assert.equal(res.ok, false, candidate);
+    assert.ok(has(res, 'path-out-of-bounds'), `同级文件必须判越界，实际：${JSON.stringify(res.violations)}`);
+    assert.equal(has(res, 'ref-hash-file-match'), false, '同级文件绝不能被读取');
+  }
+
+  // 根内文件名含反斜杠或以两个点开头：都是普通文件名，按原名读取并核对
+  fs.writeFileSync(path.join(subDir, 'a\\b.txt'), 'clean-backslash-name');
+  fs.writeFileSync(path.join(subDir, '..hidden.txt'), 'clean-dotdot-name');
+  const inside = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: subDir,
+    artifacts: [
+      { path: 'a\\b.txt', text: 'clean-backslash-name' },
+      { path: '..hidden.txt', text: 'clean-dotdot-name' },
+    ],
+  });
+  assert.equal(inside.ok, true, JSON.stringify(inside.violations));
+  const insideMismatch = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: subDir,
+    artifacts: [{ path: 'a\\b.txt', text: 'other-text' }],
+  });
+  assert.ok(has(insideMismatch, 'inline-file-hash-mismatch'), '根内含反斜杠的文件必须按原名读到实际内容');
+});
+
+test('提交根目录边界（符号链接指向名字含反斜杠的同级目录）：按真实位置判为指向目录外', { skip: SYMLINK_SKIP || BACKSLASH_NAME_SKIP }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ref-iso-backslash-link-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const subDir = path.join(root, 'sub');
+  const siblingDir = path.join(root, 'sub\\evil-dir');
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.mkdirSync(siblingDir, { recursive: true });
+  fs.writeFileSync(path.join(siblingDir, 'secret.txt'), 'secret-data');
+  fs.symlinkSync(siblingDir, path.join(subDir, 'hop'));
+  // 悬空链接：目标不存在时同样按原生路径规则判断
+  fs.symlinkSync(path.join(root, 'sub\\missing-dir', 'none.txt'), path.join(subDir, 'dangling'));
+
+  const res = verifyReferenceIsolation({ refPacks: refPacksFixture(), submissionDir: subDir });
+  assert.equal(res.ok, false);
+  for (const name of ['hop', 'dangling']) {
+    assert.ok(
+      res.violations.some((v) => v.kind === 'ref-symlink-leak' && v.where === `symlink:${name}`),
+      `${name} 必须判为指向目录外，实际：${JSON.stringify(res.violations)}`,
+    );
+  }
+});
+
+test('提交根目录边界（同级目录名前缀相同）：sub 与 sub-evil 互不包含，绝对路径与 .. 写法都判越界；根内绝对路径放行', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ref-iso-prefix-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const subDir = path.join(root, 'sub');
+  const evilDir = path.join(root, 'sub-evil');
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.mkdirSync(evilDir, { recursive: true });
+  fs.writeFileSync(path.join(subDir, 'inside.txt'), 'clean-inside');
+  fs.writeFileSync(path.join(evilDir, 'stolen.exr'), REF_FILE_BYTES);
+
+  for (const candidate of [path.join(evilDir, 'stolen.exr'), path.join('..', 'sub-evil', 'stolen.exr'), evilDir, '..', root]) {
+    const res = verifyReferenceIsolation({
+      refPacks: refPacksFixture(),
+      submissionDir: subDir,
+      artifacts: [{ path: candidate }],
+    });
+    assert.equal(res.ok, false, candidate);
+    assert.ok(has(res, 'path-out-of-bounds'), candidate);
+    assert.equal(has(res, 'ref-hash-file-match'), false, `${candidate} 绝不能被读取`);
+  }
+
+  const absInside = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: subDir,
+    artifacts: [{ path: path.join(subDir, 'inside.txt'), text: 'clean-inside' }],
+  });
+  assert.equal(absInside.ok, true, JSON.stringify(absInside.violations));
+});
+
+test('提交根目录边界（根内符号链接）：指向根内文件的放行并读到实际内容，指向根外或同前缀同级目录的判越界且不读取', { skip: SYMLINK_SKIP }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ref-iso-innerlink-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const subDir = path.join(root, 'sub');
+  const evilDir = path.join(root, 'sub-evil');
+  fs.mkdirSync(path.join(subDir, 'deep'), { recursive: true });
+  fs.mkdirSync(evilDir, { recursive: true });
+  fs.writeFileSync(path.join(subDir, 'deep', 'real.txt'), 'clean-inner-data');
+  fs.writeFileSync(path.join(evilDir, 'stolen.exr'), REF_FILE_BYTES);
+  fs.symlinkSync(path.join('deep', 'real.txt'), path.join(subDir, 'inner-link.txt'));
+
+  const innerOk = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: subDir,
+    artifacts: [{ path: 'inner-link.txt', text: 'clean-inner-data' }],
+  });
+  assert.equal(innerOk.ok, true, JSON.stringify(innerOk.violations));
+  const innerMismatch = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: subDir,
+    artifacts: [{ path: 'inner-link.txt', text: 'other-text' }],
+  });
+  assert.ok(has(innerMismatch, 'inline-file-hash-mismatch'), '根内链接必须读到它指向的根内文件');
+
+  fs.symlinkSync(path.join(evilDir, 'stolen.exr'), path.join(subDir, 'out-link.exr'));
+  fs.symlinkSync(evilDir, path.join(subDir, 'out-dir'));
+  for (const candidate of ['out-link.exr', path.join('out-dir', 'stolen.exr')]) {
+    const res = verifyReferenceIsolation({
+      refPacks: refPacksFixture(),
+      submissionDir: subDir,
+      artifacts: [{ path: candidate }],
+    });
+    assert.equal(res.ok, false, candidate);
+    assert.ok(has(res, 'path-out-of-bounds'), candidate);
+    assert.equal(has(res, 'ref-hash-file-match'), false, `${candidate} 指向的根外文件绝不能被读取`);
+  }
+});
+
+test('渲染器进程对账（混合渲染的帧归属）：各进程经各自步骤、进程号与帧范围对应时通过；渲染器进程不对应任何已提交帧时判不过', () => {
+  const mixedFrames = () => [
+    metaFrame(0, 'core', { shot: 's01' }),
+    metaFrame(1, 'core', { shot: 's01' }),
+    metaFrame(2, 'blender', { shot: 's02', shotFrame: 0 }),
+    metaFrame(3, 'blender', { shot: 's02', shotFrame: 1 }),
+  ];
+  const processes = [
+    { pid: 501, file: 'core-render', args: ['--host', 'offscreen'], step: 'render:core' },
+    { pid: 502, file: 'blender', args: ['-b', 's02.blend'], step: 'render:blender' },
+  ];
+  const job = {
+    format: 'job/0.1',
+    steps: [
+      { name: 'render:core', pid: 501, in: 0, out: 2, status: 'succeeded' },
+      { name: 'render:blender', pid: 502, in: 2, out: 4, status: 'succeeded' },
+    ],
+  };
+  const film = {
+    shots: [
+      { id: 's01', in: 0, out: 2, source: 'core' },
+      { id: 's02', in: 2, out: 4, source: 'blender' },
+    ],
+  };
+  const mixed = verifyRendererProcesses({ frames: mixedFrames(), processes, job, film });
+  assert.equal(mixed.ok, true, JSON.stringify(mixed.failures));
+
+  // 同样的步骤绑定下，后两帧却声明成 core：Blender 进程按步骤归到这两帧，照样判不过
+  const lying = verifyRendererProcesses({
+    frames: [metaFrame(0, 'core'), metaFrame(1, 'core'), metaFrame(2, 'core'), metaFrame(3, 'core')],
+    processes,
+    job,
+  });
+  assert.equal(lying.ok, false);
+  assert.equal(lying.counterexampleFrame, 2);
+  assert.ok(lying.failures.some((f) => f.kind === 'renderer-process-mismatch' && f.frame === 2));
+
+  // 把 Blender 进程绑到一个不覆盖任何已提交帧的步骤或帧号上，不能借此躲过异源检查
+  const coreFrames = [metaFrame(0, 'core'), metaFrame(1, 'core')];
+  const coreProc = { pid: 511, file: 'core-render', in: 0, out: 2 };
+  const dodgeByStep = verifyRendererProcesses({
+    frames: coreFrames,
+    processes: [coreProc, { pid: 512, file: 'blender', args: ['-b', 'a.blend'], step: 'aux' }],
+    job: { format: 'job/0.1', steps: [{ name: 'aux', in: 900, out: 901, status: 'succeeded' }] },
+  });
+  assert.equal(dodgeByStep.ok, false);
+  assert.ok(dodgeByStep.failures.some((f) => f.kind === 'renderer-process-unaccounted' && f.processIndex === 1), JSON.stringify(dodgeByStep.failures));
+  const dodgeByFrame = verifyRendererProcesses({
+    frames: coreFrames,
+    processes: [coreProc, { pid: 513, file: 'blender', args: ['-b', 'a.blend'], frame: 999 }],
+  });
+  assert.equal(dodgeByFrame.ok, false);
+  assert.ok(dodgeByFrame.failures.some((f) => f.kind === 'renderer-process-unaccounted' && f.processIndex === 1), JSON.stringify(dodgeByFrame.failures));
+});
+
+test('参考图隔离（内联日志的 path 只是标签）：登记了提交目录时不把标签当磁盘路径；filePath 才按磁盘文件核对', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ref-iso-loglabel-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const subDir = path.join(root, 'sub');
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.writeFileSync(path.join(subDir, 'render.log'), 'actual-log-content');
+
+  // 独立采集的内联日志：标签在提交目录里没有同名文件，也不该报越界
+  const labelled = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: subDir,
+    jobLogs: [
+      { path: 'collected/stdout.log', text: 'render:core ok' },
+      { path: '/var/log/judge/job.json', data: { format: 'job/0.1', status: 'succeeded' } },
+      { file: 'collected/stderr.log', content: 'no warnings' },
+    ],
+  });
+  assert.equal(labelled.ok, true, JSON.stringify(labelled.violations));
+
+  // 标签文字本身仍要扫参考包线索
+  const labelLeak = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: subDir,
+    jobLogs: [{ path: '/judge/ref-packs/studio/part-pair/f0000/phys/stdout.log', text: 'render:core ok' }],
+  });
+  assert.ok(has(labelLeak, 'ref-path-in-job-log'));
+  assert.equal(has(labelLeak, 'path-out-of-bounds'), false);
+
+  // filePath 显式要求读盘：文件不存在判越界，存在则以实际文件为准
+  const explicitMissing = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: subDir,
+    jobLogs: [{ filePath: 'collected/stdout.log', text: 'render:core ok' }],
+  });
+  assert.ok(has(explicitMissing, 'path-out-of-bounds'));
+  const explicitMismatch = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: subDir,
+    jobLogs: [{ filePath: 'render.log', text: 'tampered-inline-text' }],
+  });
+  assert.ok(has(explicitMismatch, 'inline-file-hash-mismatch'));
+
+  // 没有内联内容的日志记录：path 仍是要读的磁盘路径
+  const pathOnly = verifyReferenceIsolation({
+    refPacks: refPacksFixture(),
+    submissionDir: subDir,
+    jobLogs: [{ path: 'collected/stdout.log' }],
+  });
+  assert.ok(has(pathOnly, 'path-out-of-bounds'));
+});
+
+test('参考图隔离反例（sha256 格式错误）：已提供但无法解析的哈希直接判不过，格式正确且一致的照常通过', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ref-iso-badsha-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const subDir = path.join(root, 'sub');
+  fs.mkdirSync(subDir, { recursive: true });
+  const noteBytes = Buffer.from('actual-disk-content');
+  fs.writeFileSync(path.join(subDir, 'note.txt'), noteBytes);
+
+  for (const bad of ['not-a-hash', '', `sha256:${sha256(noteBytes).slice(1)}`, `md5:${sha256(noteBytes)}`]) {
+    const onDisk = verifyReferenceIsolation({
+      refPacks: refPacksFixture(),
+      submissionDir: subDir,
+      artifacts: [{ path: 'note.txt', sha256: bad }],
+    });
+    assert.equal(onDisk.ok, false, `「${bad}」必须判不过`);
+    assert.ok(onDisk.violations.some((v) => v.kind === 'bad-artifact' && v.index === 0 && v.field === 'sha256'), JSON.stringify(onDisk.violations));
+    const inline = verifyReferenceIsolation({
+      refPacks: refPacksFixture(),
+      jobLogs: [{ path: 'stdout.log', text: 'render:core ok', sha256: bad }],
+    });
+    assert.equal(inline.ok, false, `日志里的「${bad}」必须判不过`);
+    assert.ok(inline.violations.some((v) => v.kind === 'bad-job-log' && v.index === 0 && v.field === 'sha256'));
+  }
+
+  for (const good of [sha256(noteBytes), `sha256:${sha256(noteBytes).toUpperCase()}`]) {
+    const res = verifyReferenceIsolation({
+      refPacks: refPacksFixture(),
+      submissionDir: subDir,
+      artifacts: [{ path: 'note.txt', sha256: good }],
+    });
+    assert.equal(res.ok, true, JSON.stringify(res.violations));
+  }
+});
