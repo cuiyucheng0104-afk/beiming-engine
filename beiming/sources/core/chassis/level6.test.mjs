@@ -75,11 +75,12 @@ test('特征层的差：平均、99 分位、最大，与任一分量差超过 0
   assert.throws(() => featureDiff(new Float32Array(3), new Float32Array(6)), /大小不同/);
 });
 
-test('帧源出片链的写法：render-pack 带 --no-denoise 与 --passes，层只从出层文件读，预览 PNG 只是 -o 的去处', () => {
+test('帧源出片链的写法：render-pack 请求带 denoise: false 与 passes、不要 hdr，层只从出层文件读，预览 PNG 只是 out 的去处', () => {
   const src = fs.readFileSync(path.join(HERE, '..', 'source.mjs'), 'utf8');
-  const call = src.split('\n').find((l) => l.includes("'render-pack'"));
-  assert.ok(call.includes("'--no-denoise'") && call.includes("'--passes'") && !call.includes("'--hdr'"), call);
-  assert.equal(src.match(/preview\.png/g)?.length, 1, '预览 PNG 只出现在 -o 的参数里');
+  // 帧源发给常驻 core-render serve 的那一个请求
+  const call = /op: 'render-pack'[\s\S]*?\}\)/.exec(src)?.[0] ?? '';
+  assert.ok(call.includes('denoise: false') && call.includes('passes: out') && !call.includes('hdr'), call);
+  assert.equal(src.match(/preview\.png/g)?.length, 1, '预览 PNG 只出现在 out 的参数里');
   const layers = /const LAYERS = \{([\s\S]*?)\n\};/.exec(src)[1];
   const files = [...layers.matchAll(/: \['([^']+)'/g)].map(([, f]) => f);
   assert.equal(files.length, 6, layers);

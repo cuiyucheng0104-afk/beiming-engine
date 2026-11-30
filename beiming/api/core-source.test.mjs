@@ -32,8 +32,8 @@ const LAYERS = ['color.f32', 'objectId.u32'];
 const NO_FAKE = process.platform === 'win32' && '假的 core-render 是 #! 脚本，Windows 上起不了';
 
 /**
- * 假的 core-render，行为照场景包目录里的 fake.json：pack-info 答一行统计（triangles 没写就 4；写了 infoHang 时一直挂着不答）；
- * render-pack 在 --passes 目录写全 0 的颜色层、答一行统计；fake.json 写了 hang（一个目录）时不出帧：把自己和它起的孙进程的
+ * 假的 core-render，准入的 pack-info --frames 每帧答一行统计；serve 握手后按请求读包目录里的 fake.json。
+ * triangles 没写就 4，infoHang 让 pack-info 挂住。render-pack 在 passes 目录写全 0 的颜色层；hang（一个目录）让它不出帧：把自己和它起的孙进程的
  * 进程号写进 hang/pids.json，收到 SIGTERM 只在 hang/ 下记一笔 term、不退出，一直挂着等 SIGKILL。别的子命令退出 9
  */
 function fakeRenderer(t) {
@@ -43,20 +43,35 @@ function fakeRenderer(t) {
   fs.writeFileSync(bin, `#!${process.execPath}
 const fs = require('node:fs'), path = require('node:path');
 const [cmd, dir] = process.argv.slice(2);
-const cfg = fs.existsSync(path.join(dir, 'fake.json')) ? JSON.parse(fs.readFileSync(path.join(dir, 'fake.json'), 'utf8')) : {};
-if (cmd === 'pack-info' && cfg.infoHang) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
-if (cmd === 'pack-info') { console.log(JSON.stringify({ format: 'core-pack-info/0.1', id: 'pack:fake@1', frames: 1, triangles: cfg.triangles ?? 4 })); process.exit(0); }
-if (cmd !== 'render-pack') process.exit(9);
-const flag = (name) => process.argv[process.argv.indexOf(name) + 1];
-if (cfg.hang) {
-  process.on('SIGTERM', () => fs.writeFileSync(path.join(cfg.hang, 'term'), ''));
-  const kid = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
-  fs.writeFileSync(path.join(cfg.hang, 'pids.json'), JSON.stringify([process.pid, kid.pid]));
-  setInterval(() => {}, 1000);
-} else {
-  fs.writeFileSync(path.join(flag('--passes'), 'color.f32'), Buffer.alloc(Number(flag('--width')) * Number(flag('--height')) * 16));
-  console.log(JSON.stringify({ triangles: 4, adapter: 'fake', backend: 'fake', timings_ms: {} }));
+const send = (v) => console.log(JSON.stringify(v));
+function config(pack) {
+  const file = path.join(pack, 'fake.json');
+  return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
 }
+function info(cfg, frames) {
+  if (cfg.infoHang) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+  return frames.map((frame) => ({ format: 'core-pack-info/0.1', id: 'pack:fake@1', frame, frames: 1, triangles: cfg.triangles ?? 4 }));
+}
+if (cmd === 'pack-info') {
+  const i = process.argv.indexOf('--frames');
+  info(config(dir), i < 0 ? [0] : process.argv[i + 1].split(',').map(Number)).forEach(send);
+} else if (cmd === 'serve') {
+  send({ ready: true, adapter: 'fake', init_ms: 0 });
+  require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+    const { id, op, pack, frames, passes, width, height } = JSON.parse(line);
+    const cfg = config(pack);
+    if (op === 'pack-info') return send({ id, ok: true, info: info(cfg, frames) });
+    if (op !== 'render-pack') return send({ id, ok: false, error: '不认识的作业 ' + op });
+    if (cfg.hang) {
+      process.on('SIGTERM', () => fs.writeFileSync(path.join(cfg.hang, 'term'), ''));
+      const kid = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      fs.writeFileSync(path.join(cfg.hang, 'pids.json'), JSON.stringify([process.pid, kid.pid]));
+      return;
+    }
+    fs.writeFileSync(path.join(passes, 'color.f32'), Buffer.alloc(width * height * 16));
+    send({ id, ok: true, stats: { triangles: 4, adapter: 'fake', backend: 'fake', timings_ms: {} } });
+  });
+} else process.exit(9);
 `, { mode: 0o755 });
   return bin;
 }
@@ -501,7 +516,9 @@ test('帧源 stop 收掉还在跑的 core-render 进程树：作业取消、测�
   while (!fs.existsSync(path.join(hang, 'pids.json'))) await new Promise((r) => setTimeout(r, 20));
   const pids = JSON.parse(fs.readFileSync(path.join(hang, 'pids.json'), 'utf8'));
   await src.stop();
-  assert.ok(await rendering, '渲到一半被 stop 的 render 报错，不当成出了帧');
+  const error = await rendering;
+  assert.ok(error instanceof Error, '渲到一半被 stop 的 render 报错');
+  assert.equal(error.code, undefined, '主动停止用普通错误结束在途请求');
   for (let i = 0; i < 50 && pids.some((pid) => processIsAlive(pid)); i++) await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(pids.map((pid) => processIsAlive(pid)), [false, false], '渲染进程与它的孙进程都不在了');
 });

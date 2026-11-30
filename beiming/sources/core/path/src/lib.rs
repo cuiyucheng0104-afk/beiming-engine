@@ -256,8 +256,7 @@ pub fn emitter_lod(c: [f32; 3], lod: [f32; 4], cull: EmitterCull) -> f32 {
 /// deterministic; THREERT_SEED gives the same build another sample sequence, for noise floors (two seeds, same
 /// estimator).
 pub fn rng_seed() -> u32 {
-    static S: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("THREERT_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x5eed))
+    std::env::var("THREERT_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x5eed)
 }
 
 /// Local lights are evaluated in groups of LIGHT_GROUP at camera hits (pathtrace.wgsl `local_lights`): spatially sorted,
@@ -451,6 +450,11 @@ pub fn prepare(g: &gpu::Gpu, sc: &mut scene::Scene, timings: &mut Vec<(String, f
 
 /// `prepare` for a traversal: hardware ray queries, or software traversal.
 pub fn prepare_as(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, f64)>) -> Prepared {
+    prepare_with_seed(hwrt, sc, timings, None)
+}
+
+/// 常驻进程按作业取种子。内核只收 u32，超出时和把同一个数写进 THREERT_SEED 一样取缺省。
+pub fn prepare_with_seed(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, f64)>, seed: Option<u64>) -> Prepared {
     let t = Instant::now();
     // Software traversal: the instances become ordinary world-space triangles.
     if !hwrt && !sc.instances.is_empty() {
@@ -686,7 +690,7 @@ pub fn prepare_as(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, 
         // (`gpu::KernelBufs::place`, with what is traced into.)
         live_first: [[0; 4]; 2],
         live_len: [0; 4],
-        integrator: gpu::KernelIntegrator::new(rng_seed()),
+        integrator: gpu::KernelIntegrator::new(seed.map_or_else(rng_seed, |s| u32::try_from(s).unwrap_or(0x5eed))),
         // （不请求灯组。要灯组的调用方在渲之前换成 `KernelFilm::new(组数)`。）
         film: gpu::KernelFilm::new(0),
         // (`gpu::Uploaded::place`, with the buffers.)
