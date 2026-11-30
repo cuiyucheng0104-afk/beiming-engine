@@ -14,7 +14,7 @@
 | 3 | `03-AgX_Base_sRGB.cube` | Blender 自带的 57³ 表，原样复制 | `lut3d`（四面体） |
 | 4 | `04-ops.json` | `config.ocio`：2.4 次方、sRGB 编码 | `geq` |
 
-第一段的色域矩阵跨通道、又在 log2 之前，逐通道的一维表（`lut1d`）表达不了，所以表与表之间的算子写成参数、用 `geq` 双精度直算。
+第一段的色域矩阵跨通道、又在 log2 之前，逐通道的一维表（`lut1d`）表达不了，所以表与表之间的算子写成参数、用 `geq` 双精度直算。参数每个数取 10 位有效数字写进 JSON：同一份配置，OCIO 合并矩阵在 arm64 与 x86-64 上末一两位二进制不同，取整之后苹果机与 Linux 上的 Blender 派生出的文件逐字节相同。
 
 **算子文件不进仓库，清单进仓库。** `ensureViewChain({ blenderBin, dir })` 把算子文件派生到 `dir`（`out/` 下或服务的数据目录 `view/agx-mhc.chain/`），逐个对 [`view-chain-lock.json`](view-chain-lock.json) 核 sha256：缺文件报 `env.missing-tool`，多出、对不上报 `env.lib-mismatch`；核得过的目录不再要 Blender。许可登记见 `docs/rights/register.md` R19（许可待补，配置与派生物都不分发）。
 

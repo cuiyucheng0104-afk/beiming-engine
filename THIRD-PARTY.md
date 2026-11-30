@@ -162,7 +162,7 @@ Skia Canvas 仅在仓库外做过 C 模版对照实验（MIT），没有加入�
 
 | 依赖 | 锁定版本 | 实际许可 | 用途与义务 |
 |---|---|---|---|
-| Blender 自带的 OpenColorIO 配置（`datafiles/colormanagement/config.ocio`，其中的 AgX 视图与外观） | Blender 5.2.0 LTS 自带的那一份（sha256 见 `view-chain-lock.json` 的 `blender` 一栏；核的是派生出的算子文件） | 待补（文件头写许可见 `ocio-license.txt`，Blender 5.2.0 的安装里没有这个文件；Blender 的第三方许可说明只列 OpenColorIO 库本身） | 派生算子链里三段算子的参数。许可补齐之前只在本机读取，不复制、不分发 |
+| Blender 自带的 OpenColorIO 配置（`datafiles/colormanagement/config.ocio`，其中的 AgX 视图与外观） | Blender 5.2.0 LTS 与 5.2.3 LTS 自带的那一份（两版只差别名，sha256 见 `view-chain-lock.json` 的 `blender` 一栏；核的是派生出的算子文件） | 待补（文件头写许可见 `ocio-license.txt`，Blender 5.2.0 的安装里没有这个文件；Blender 的第三方许可说明只列 OpenColorIO 库本身） | 派生算子链里三段算子的参数。许可补齐之前只在本机读取，不复制、不分发 |
 | `luminance_compensation_bt2020.cube`、`AgX_Base_sRGB.cube`（同一目录的 `luts/`） | 同上（逐文件 sha256 见 `view-chain-lock.json` 的 `chain`） | 待补（文件头只写用途） | 算子链里的两张三维表，ffmpeg `lut3d` 四面体插值执行。义务同上 |
 
 - 许可补齐之前，不对外分发这些文件或从它们派生的算子文件；成片里只有用它们算出的像素。

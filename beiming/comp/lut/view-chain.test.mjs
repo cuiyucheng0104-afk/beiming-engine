@@ -11,7 +11,7 @@ import process from 'node:process';
 import { test } from 'node:test';
 import { tools } from '../stitch.mjs';
 import { agxChain, applyAgxChain, parseCube } from './bake-agx.mjs';
-import { chainFilter, ensureViewChain, ffmpegPixels, opsFilter, readChainLock, verifyViewChain } from './view-chain.mjs';
+import { chainFilter, ensureViewChain, ffmpegPixels, opsFilter, opsJson, readChainLock, verifyViewChain } from './view-chain.mjs';
 
 const hex = (b) => createHash('sha256').update(b).digest('hex');
 const code = (c) => (e) => e.code === c;
@@ -44,6 +44,14 @@ test('目录核对：缺文件报 env.missing-tool，内容不对或多出文件
   assert.deepEqual(verifyViewChain(dir, lock), [{ file: '00-ops.json', sha256: hex('[]\n') }]);
   writeFileSync(join(dir, 'extra.cube'), '');
   assert.throws(() => verifyViewChain(dir, lock), code('env.lib-mismatch'));
+});
+
+test('算子参数取 10 位有效数字：两种架构上 OCIO 合并矩阵末位不同的同一个数写出同样的字节，整数与字符串不动', () => {
+  // 两个数取自苹果机与 x86-64 Linux 上的 Blender 派生出的同一个矩阵元素
+  const op = (x) => [{ op: 'matrix', m: [x, 0, 1], base: 2, style: 'GRADING_LOG' }];
+  assert.equal(opsJson(op(0.5593711333100773)), opsJson(op(0.5593711333100774)));
+  assert.equal(opsJson(op(0.5593711333100773)), '[{"op":"matrix","m":[0.5593711333,0,1],"base":2,"style":"GRADING_LOG"}]');
+  assert.equal(opsJson([Number.MAX_VALUE]), `[${Number.MAX_VALUE}]`, '取整会溢出的原样写');
 });
 
 test('geq 的拼法：零系数不写，不认识的算子和不支持的方向报错；chainFilter 读文件前核 sha256', (t) => {

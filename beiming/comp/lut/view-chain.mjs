@@ -21,6 +21,14 @@ const coded = (code, message) => Object.assign(new Error(message), { code });
 
 export const readChainLock = () => JSON.parse(readFileSync(CHAIN_LOCK, 'utf8'));
 
+/**
+ * 算子参数写成 JSON，每个数取 10 位有效数字。OCIO 合并矩阵时 arm64 与 x86-64 末一两位二进制不同（同一份配置，相对差 1e-15 上下），
+ * 不取整的话同一条链在两种机器上字节不同、钉不住；10 位有效数字的误差 1e-10，比色彩门 1e-4 小六个数量级。
+ * 取整会溢出的（分级的夹值是双精度最大值）原样写。
+ */
+const round10 = (v) => { const r = Number(v.toPrecision(10)); return Number.isFinite(r) ? r : v; };
+export const opsJson = (ops) => JSON.stringify(ops, (_, v) => (typeof v === 'number' && Number.isFinite(v) ? round10(v) : v));
+
 /** 从 Blender 取算子链写进 dir（整目录替换）。返回 { blender, ocio, chain: [{ file, from, sha256 }] }；sha256 是 64 位十六进制 */
 export async function deriveViewChain({ blenderBin, dir, limitMs }) {
   mkdirSync(dirname(dir), { recursive: true });
@@ -37,7 +45,7 @@ export async function deriveViewChain({ blenderBin, dir, limitMs }) {
     mkdirSync(staged);
     const chain = runs.map((r, i) => {
       const file = `${String(i).padStart(2, '0')}-${r.cube ?? 'ops.json'}`;
-      const bytes = r.cube ? readFileSync(join(c.luts, r.cube)) : Buffer.from(`${JSON.stringify(r.ops)}\n`);
+      const bytes = r.cube ? readFileSync(join(c.luts, r.cube)) : Buffer.from(`${opsJson(r.ops)}\n`);
       writeFileSync(join(staged, file), bytes);
       return { file, from: r.cube ? `datafiles/colormanagement/luts/${r.cube}` : 'datafiles/colormanagement/config.ocio', sha256: hex(bytes) };
     });

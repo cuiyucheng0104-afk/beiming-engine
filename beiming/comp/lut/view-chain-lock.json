@@ -1,17 +1,18 @@
 {
  "format": "comp-view-chain-lock/0.1",
- "about": "agx-mhc 的算子链（view-chain.mjs）：显示 sRGB、视图 AgX、外观 AgX - Medium High Contrast，照 Blender 自带色彩配置的 OCIO 处理器（默认优化之后）的算子次序。chain 的次序就是作用次序，from 是算子文件在 Blender 安装里 <版本>/ 下的来源：.cube 原样复制，.json 是从 config.ocio 的处理器取出的那一段算子参数。算子文件和 Blender 的色彩配置都不进仓库、不分发，只按 sha256 钉住：派生出来的目录里多一个、少一个或对不上都拒绝。blender 一栏记核过的 Blender 版本和它的 config.ocio 的 sha256（只作记录，核的是 chain）。",
+ "about": "agx-mhc 的算子链（view-chain.mjs）：显示 sRGB、视图 AgX、外观 AgX - Medium High Contrast，照 Blender 自带色彩配置的 OCIO 处理器（默认优化之后）的算子次序。chain 的次序就是作用次序，from 是算子文件在 Blender 安装里 <版本>/ 下的来源：.cube 原样复制，.json 是从 config.ocio 的处理器取出的那一段算子参数，每个数取 10 位有效数字（不同处理器架构上 OCIO 合并矩阵的末位不同，取整后字节相同）。算子文件和 Blender 的色彩配置都不进仓库、不分发，只按 sha256 钉住：派生出来的目录里多一个、少一个或对不上都拒绝。blender 一栏记核过的 Blender 版本和它的 config.ocio 的 sha256（只作记录，核的是 chain）。",
  "name": "agx-mhc",
  "display": "sRGB",
  "view": "AgX",
  "look": "AgX - Medium High Contrast",
  "blender": {
-  "5.2.0 LTS": { "ocio": "2.5.0", "config.ocio": "47a7d83e79c1d21f49ba6c505efe311da723471688c614b5c366e1da7eb8ea3a" }
+  "5.2.0 LTS": { "ocio": "2.5.0", "config.ocio": "47a7d83e79c1d21f49ba6c505efe311da723471688c614b5c366e1da7eb8ea3a" },
+  "5.2.3 LTS": { "ocio": "2.5.0", "config.ocio": "f10891fc7d34e78e71b535e3f92b3c612177320f990641283247cb84bb8d62ad" }
  },
  "chain": [
-  { "file": "00-ops.json", "from": "datafiles/colormanagement/config.ocio", "sha256": "a4baec71937e6cd9f7a7b6217161094306ebb19434c6e988fd249d1e17c4a92e" },
+  { "file": "00-ops.json", "from": "datafiles/colormanagement/config.ocio", "sha256": "799a1eee77da9a8d8cc1b901c0ae8c7d97f8b310a3eace4b35c2f78c2336e3e1" },
   { "file": "01-luminance_compensation_bt2020.cube", "from": "datafiles/colormanagement/luts/luminance_compensation_bt2020.cube", "sha256": "e3f5adcd8c08f77a96be141e8d504d58125cc80216a7a641abc970c85840cfd2" },
-  { "file": "02-ops.json", "from": "datafiles/colormanagement/config.ocio", "sha256": "460660741cd3da529973747afceafa6fc882ad0acf191ba6d91f6f3363a5ef3f" },
+  { "file": "02-ops.json", "from": "datafiles/colormanagement/config.ocio", "sha256": "8519eeca69b4f35c193602a20f9ffe620beed5efe5d1379b0f6a388b1b6c6446" },
   { "file": "03-AgX_Base_sRGB.cube", "from": "datafiles/colormanagement/luts/AgX_Base_sRGB.cube", "sha256": "e707a36f3e90ee79bc342332febf91334c02ce3974cac700ece00ca9d4507491" },
   { "file": "04-ops.json", "from": "datafiles/colormanagement/config.ocio", "sha256": "c6845d27580ecc47277e615f0b8494c94f529d69bb4605c54d8240c9e44ebe17" }
  ]
