@@ -1,18 +1,5 @@
-import { execFile } from 'node:child_process';
-import { resolve } from 'node:path';
-import { promisify } from 'node:util';
-import { deliverSpec, readSignalFrames } from './video-audio.mjs';
-
-const exec = promisify(execFile);
-
-async function displaySize(filePath) {
-  // framecrc reports the output size after the same automatic orientation used by crop.
-  const { stdout } = await exec('ffmpeg', ['-nostdin', '-v', 'error', '-i', resolve(filePath),
-    '-map', '0:v:0', '-frames:v', '1', '-f', 'framecrc', '-']);
-  const size = /^#dimensions 0:\s*(\d+)x(\d+)\s*$/m.exec(stdout);
-  if (!size) throw new Error('Missing decoded frame dimensions');
-  return { width: Number(size[1]), height: Number(size[2]) };
-}
+import { probeDisplaySize, readSignalFrames, toolMissingDetails } from './media-io.mjs';
+import { deliverSpec } from './video-audio.mjs';
 
 async function signal(file, filter, tag) {
   const values = [];
@@ -44,8 +31,8 @@ export async function regionalFlicker(filePath, { startFrame = 1 } = {}) {
       value[name] = hits;
     }
   } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-    return { metric, unit, value: null, details: { code: 'tool-missing', tool: error.path } };
+    if (error?.code !== 'ENOENT') throw error;
+    return { metric, unit, value: null, details: toolMissingDetails(error, 'ffmpeg') };
   }
   return { metric, unit, value, details: { startFrame } };
 }
@@ -74,7 +61,7 @@ export async function onTwosCadence(filePath, { cuts = [], crop } = {}) {
       if (![x,y,w,h].every(Number.isSafeInteger) || x < 0 || y < 0 || w < 1 || h < 1) {
         throw new RangeError('Invalid crop');
       }
-      const { width, height } = await displaySize(filePath);
+      const { width, height } = await probeDisplaySize(filePath);
       if (x + w > width || y + h > height) throw new RangeError('Invalid crop');
       // Keep conversion to yuv444p after the source-format crop, including on autorotated video.
       filter = 'crop=' + [w,h,x,y].join(':') + ',scale=iw:ih';
@@ -82,8 +69,8 @@ export async function onTwosCadence(filePath, { cuts = [], crop } = {}) {
     diffs = await signal(filePath, filter, 'YDIF');
   }
   catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-    return { metric, unit, value: null, details: { code: 'tool-missing', tool: error.path } };
+    if (error?.code !== 'ENOENT') throw error;
+    return { metric, unit, value: null, details: toolMissingDetails(error, 'ffmpeg') };
   }
   const phases = Array.from({length: 5}, () => []);
   const value = [];

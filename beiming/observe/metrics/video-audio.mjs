@@ -1,43 +1,17 @@
-import { spawn } from 'node:child_process';
-import { createInterface } from 'node:readline';
 import { resolve } from 'node:path';
+import { measureMedia, probeVideoStream, readSignalFrames, runMediaLines } from './media-io.mjs';
 
 // 视频帧号从 0 起，按解码显示次序编号，保留可变帧率素材的原帧序。
-async function command(tool, args, onLine) {
-  const child = spawn(tool, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-  let diagnostic = '';
-  child.stderr.setEncoding('utf8').on('data', text => { diagnostic = (diagnostic + text).slice(-8192); });
-  const closed = new Promise((accept, reject) => {
-    child.once('error', reject);
-    child.once('close', code => code === 0 ? accept() : reject(new Error(`${tool}: ${diagnostic}`)));
-  });
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-  try {
-    await Promise.all([closed, (async () => { for await (const line of lines) onLine(line); })()]);
-  } finally {
-    lines.close();
-    if (child.exitCode === null) child.kill();
-  }
-  return diagnostic;
-}
-
-async function measure(name, unit, run) {
-  const metric = `metric:${name}`;
-  try { return { metric, unit, ...await run() }; }
-  catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-    return { metric, value: null, details: { code: 'tool-missing', tool: error.path }, unit };
-  }
+function measure(name, unit, run) {
+  return measureMedia(`metric:${name}`, unit, run);
 }
 
 export function deliverSpec(filePath) {
   return measure('deliverSpec', 'spec', async () => {
-    let output = '';
-    await command('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-count_frames', '-show_entries',
-      'stream=width,height,avg_frame_rate,nb_read_frames,color_space,color_transfer,color_primaries,color_range',
-      '-of', 'json', resolve(filePath)], line => { output += line; });
-    const [stream] = JSON.parse(output).streams;
-    if (!stream) throw new Error('缺少视频轨');
+    const stream = await probeVideoStream(
+      filePath,
+      'width,height,avg_frame_rate,nb_read_frames,color_space,color_transfer,color_primaries,color_range',
+    );
     const [num, den] = stream.avg_frame_rate.split('/').map(Number);
     const tags = {};
     for (const tag of ['color_space', 'color_transfer', 'color_primaries', 'color_range']) tags[tag] = stream[tag] ?? null;
@@ -48,7 +22,7 @@ export function deliverSpec(filePath) {
 
 export function audioLoudness(filePath) {
   return measure('audioLoudness', 'LUFS', async () => {
-    const summary = await command('ffmpeg', ['-nostdin', '-hide_banner', '-nostats', '-i', resolve(filePath),
+    const summary = await runMediaLines('ffmpeg', ['-nostdin', '-hide_banner', '-nostats', '-i', resolve(filePath),
       '-map', '0:a:0', '-af', 'ebur128=peak=true:framelog=verbose', '-f', 'null', '-'], () => {});
     const final = summary.slice(summary.lastIndexOf('Summary:'));
     const integrated = /\bI:\s*(-?[\d.]+|-inf) LUFS/.exec(final);
@@ -66,25 +40,9 @@ function range(value, low, high, name, integer = false) {
   return value;
 }
 
-async function frames(file, filters, visit) {
-  let frame = -1;
-  let tags = new Map();
-  await command('ffmpeg', ['-nostdin', '-hide_banner', '-v', 'error', '-i', resolve(file), '-map', '0:v:0',
-    '-vf', `${filters},metadata=print:file=-`, '-f', 'null', '-'], line => {
-    if (line.startsWith('frame:')) {
-      if (frame >= 0) visit(frame, tags);
-      frame = Number(/^frame:(\d+)/.exec(line)[1]);
-      tags = new Map();
-    } else {
-      const eq = line.indexOf('=');
-      if (eq >= 0) tags.set(line.slice(0, eq), Number(line.slice(eq + 1)));
-    }
-  });
-  if (frame < 0) throw new Error('缺少视频帧量测');
-  visit(frame, tags);
-}
+export { readSignalFrames };
 
-export { frames as readSignalFrames };
+const frames = readSignalFrames;
 
 function reading(tags, key) {
   const value = tags.get(key);

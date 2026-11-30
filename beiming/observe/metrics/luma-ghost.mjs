@@ -1,6 +1,5 @@
 // O9：显示亮度分位数与跨切点前镜渗透。内存输入同步返回；视频逐帧消费，不留整片像素。
-import { spawn } from 'node:child_process';
-import { resolve } from 'node:path';
+import { streamY4mGray, toolMissingDetails } from './media-io.mjs';
 
 function need(ok, message) {
   if (!ok) throw Object.assign(new RangeError(message), { code: 'usage.bad-argument' });
@@ -39,56 +38,16 @@ function plane(f, i) {
   return { frame, width, height, data: luma, scale: 1 };
 }
 
-// Y4M 头可横跨 pipe 的 chunk；payload 按流头的真实显示尺寸分帧（含自动旋转与 VFR）。
-async function streamGray(file, visit) {
-  const child = spawn('ffmpeg', ['-nostdin', '-hide_banner', '-v', 'error', '-i', resolve(file), '-map', '0:v:0',
-    '-fps_mode', 'passthrough', '-strict', '-1', '-f', 'yuv4mpegpipe', '-pix_fmt', 'gray', '-'], { stdio: ['ignore', 'pipe', 'pipe'] });
-  let stderr = '', spawnError;
-  child.stderr.setEncoding('utf8').on('data', s => { stderr = (stderr + s).slice(-8192); });
-  child.once('error', err => { spawnError = err; });
-  const closed = new Promise(done => child.once('close', done));
-  let line = '', width, height, data, offset = 0, frame = 0;
-  try {
-    for await (const chunk of child.stdout) {
-      let pos = 0;
-      while (pos < chunk.length) {
-        if (!data) {
-          const end = chunk.indexOf(10, pos), stop = end < 0 ? chunk.length : end;
-          if (line.length + stop - pos > 4096) throw new Error('Y4M 头行过长');
-          line += chunk.toString('ascii', pos, stop);
-          if (end < 0) break;
-          pos = end + 1;
-          if (!width) {
-            width = Number(/\bW(\d+)\b/.exec(line)?.[1]); height = Number(/\bH(\d+)\b/.exec(line)?.[1]);
-            if (!line.startsWith('YUV4MPEG2 ') || !/\bCmono\b/.test(line) || !(width > 0 && height > 0 && Number.isSafeInteger(width * height))) throw new Error('无效灰度 Y4M 流头');
-          } else {
-            if (!/^FRAME(?:\s|$)/.test(line)) throw new Error('无效 Y4M 帧头');
-            data = new Uint8Array(width * height); offset = 0;
-          }
-          line = '';
-        } else {
-          const take = Math.min(data.length - offset, chunk.length - pos);
-          data.set(chunk.subarray(pos, pos + take), offset); pos += take; offset += take;
-          if (offset === data.length) { visit({ frame: frame++, width, height, data, scale: 255 }); data = null; }
-        }
-      }
-    }
-    const code = await closed;
-    if (spawnError) throw spawnError;
-    if (code !== 0) throw new Error(`ffmpeg: ${stderr}`);
-    if (data || line || !frame) throw new Error('灰度视频流缺帧或被截断');
-  } finally {
-    if (child.exitCode === null && child.pid) child.kill();
-    await closed;
-  }
-}
-
 function measure(input, metric, unit, visit, finish) {
   if (typeof input === 'string') {
     need(input.trim().length && !input.includes('\0'), '文件路径须为非空字符串');
-    return streamGray(input, visit).then(finish, error => {
-      if (error.code !== 'ENOENT') throw error;
-      return { metric, value: null, unit, status: 'tool-missing', details: { code: 'tool-missing', tool: 'ffmpeg' } };
+    return streamY4mGray(input, {
+      onFrame({ frame, width, height, data }) {
+        visit({ frame, width, height, data, scale: 255 });
+      },
+    }).then(finish, error => {
+      if (error?.code !== 'ENOENT') throw error;
+      return { metric, value: null, unit, status: 'tool-missing', details: toolMissingDetails(error, 'ffmpeg') };
     });
   }
   need(Array.isArray(input) && input.length > 0, '至少需要一帧');

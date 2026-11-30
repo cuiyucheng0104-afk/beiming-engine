@@ -1,15 +1,12 @@
-import { execFile, spawn } from 'node:child_process';
 import { resolve } from 'node:path';
-import { env } from 'node:process';
-import { promisify, types } from 'node:util';
+import { types } from 'node:util';
+import { FFMPEG_DECODE_ARGS, probeDisplaySize, streamMediaStdout, toolMissingDetails } from './media-io.mjs';
 
 const METRIC = 'metric:color.count-event';
 const UNIT = 'frames';
 const EVENT_KEYS = ['lagFrames', 'minCoveragePercent', 'dropRatio'];
 const VIDEO_KEYS = [...EVENT_KEYS, 'color', 'similarity', 'roi', 'exclude'];
 const RECT_KEYS = ['x', 'y', 'width', 'height'];
-const DECODE_ARGS = ['-nostdin', '-hide_banner', '-v', 'error', '-xerror'];
-const exec = promisify(execFile);
 
 function bad(message) {
   throw Object.assign(new RangeError(message), { code: 'usage.bad-argument' });
@@ -77,13 +74,9 @@ function contains(outer, inner) {
     && inner.x + inner.width <= outer.x + outer.width && inner.y + inner.height <= outer.y + outer.height;
 }
 
-async function displayRegion(ffmpeg, path) {
-  // framecrc reports decoded dimensions after FFmpeg applies the display rotation.
-  const { stdout } = await exec(ffmpeg, [...DECODE_ARGS, '-i', path,
-    '-map', '0:v:0', '-frames:v', '1', '-f', 'framecrc', '-'], { windowsHide: true });
-  const size = /^#dimensions 0:\s*(\d+)x(\d+)\s*$/m.exec(stdout);
-  if (!size || !/^0,\s*\S+/m.test(stdout)) throw new Error('ffmpeg: 缺少解码视频帧');
-  return { x: 0, y: 0, width: Number(size[1]), height: Number(size[2]) };
+async function displayRegion(path) {
+  const { width, height } = await probeDisplaySize(path);
+  return { x: 0, y: 0, width, height };
 }
 
 function matchingPixels(bytes, start, end) {
@@ -117,42 +110,29 @@ function matchingInRegion(chunk, start, length, frameOffset, roi, exclude) {
   return count;
 }
 
-async function measureVideo(ffmpeg, path, filter, roi, exclude) {
-  const child = spawn(ffmpeg, [...DECODE_ARGS, '-i', path, '-map', '0:v:0', '-vf', filter,
-    '-fps_mode', 'passthrough', '-pix_fmt', 'gray', '-f', 'rawvideo', '-'],
-  { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-  let stderr = '';
-  let spawnError;
-  child.stderr.setEncoding('utf8').on('data', text => { stderr = (stderr + text).slice(-8192); });
-  child.once('error', error => { spawnError = error; });
-  const closed = new Promise(done => child.once('close', done));
+async function measureVideo(path, filter, roi, exclude) {
   const coveragePercent = [];
   const area = roi.width * roi.height;
   let offset = 0;
   let matched = 0;
-  try {
-    for await (const chunk of child.stdout) {
-      for (let start = 0; start < chunk.length;) {
-        const length = Math.min(chunk.length - start, area - offset);
-        matched += matchingInRegion(chunk, start, length, offset, roi, exclude);
-        offset += length;
-        start += length;
-        if (offset === area) {
-          coveragePercent.push(matched / area * 100);
-          offset = 0;
-          matched = 0;
-        }
+  await streamMediaStdout('ffmpeg', [
+    ...FFMPEG_DECODE_ARGS, '-i', path, '-map', '0:v:0', '-vf', filter,
+    '-fps_mode', 'passthrough', '-pix_fmt', 'gray', '-f', 'rawvideo', '-',
+  ], chunk => {
+    for (let start = 0; start < chunk.length;) {
+      const length = Math.min(chunk.length - start, area - offset);
+      matched += matchingInRegion(chunk, start, length, offset, roi, exclude);
+      offset += length;
+      start += length;
+      if (offset === area) {
+        coveragePercent.push(matched / area * 100);
+        offset = 0;
+        matched = 0;
       }
     }
-    const code = await closed;
-    if (spawnError) throw spawnError;
-    if (code !== 0) throw new Error(`ffmpeg: ${stderr.trim() || `退出码 ${code}`}`);
-    if (offset || !coveragePercent.length) throw new Error('ffmpeg: 颜色掩码缺帧或被截断');
-    return coveragePercent;
-  } finally {
-    if (child.exitCode === null && child.signalCode === null && child.pid) child.kill();
-    await closed;
-  }
+  });
+  if (offset || !coveragePercent.length) throw new Error('ffmpeg: 颜色掩码缺帧或被截断');
+  return coveragePercent;
 }
 
 /** Measure color coverage from the first video stream and detect abrupt drops. */
@@ -166,10 +146,9 @@ export async function colorCountEvent(filePath, options = {}) {
   const requested = options.roi === undefined ? null : rectangle(options.roi, 'roi');
   const exclude = options.exclude === undefined ? null : rectangle(options.exclude, 'exclude');
   if (requested && exclude && !contains(requested, exclude)) bad('exclude 须落在 roi 内');
-  const ffmpeg = (env.FFMPEG ?? '').trim() || 'ffmpeg';
   const path = resolve(filePath);
   try {
-    const display = await displayRegion(ffmpeg, path);
+    const display = await displayRegion(path);
     const roi = requested ?? display;
     if (!contains(display, roi)) bad('roi 超出解码画面');
     if (exclude && !contains(roi, exclude)) bad('exclude 须落在 roi 内');
@@ -177,11 +156,11 @@ export async function colorCountEvent(filePath, options = {}) {
     // colorkey replaces the original alpha with its binary RGB match mask.
     const crop = requested ? `crop=${roi.width}:${roi.height}:${roi.x}:${roi.y}:exact=1,scale=iw:ih,` : '';
     const filter = `${crop}format=rgba,colorkey=0x${color.slice(1)}:${similarity}:0,alphaextract`;
-    const coverage = await measureVideo(ffmpeg, path, filter, roi, exclude);
+    const coverage = await measureVideo(path, filter, roi, exclude);
     const result = countEvents(coverage, settings);
     return { ...result, details: { ...result.details, displaySize: [display.width, display.height], roi, exclude } };
   } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-    return { metric: METRIC, value: null, unit: UNIT, details: { code: 'tool-missing', tool: 'ffmpeg' } };
+    if (error?.code !== 'ENOENT') throw error;
+    return { metric: METRIC, value: null, unit: UNIT, details: toolMissingDetails(error, 'ffmpeg') };
   }
 }

@@ -2,13 +2,11 @@
 // 用 ffprobe 查总帧数，用 ffmpeg 以自定界 Y4M 单通道灰度流（yuv4mpegpipe + gray，-fps_mode passthrough）
 // 读取按显示矩阵自动旋转后的真实解码尺寸与 8 位灰度亮度平面（不落临时图片文件）；
 // 短片全量解码，长片按确定性首/中/尾三段连续窗口分段量测后聚合（取最差值与最大闪烁），避免 4K 长片爆内存。
-import { spawn } from 'node:child_process';
-import { resolve } from 'node:path';
 import { aliasEdge, noiseResidual } from './energy-rulers.mjs';
+import { measureMedia, probeVideoStream, streamY4mGray } from './media-io.mjs';
 
 export const DEFAULT_MAX_FRAMES = 60;
 const MIN_MAX_FRAMES = 9;
-const MAX_Y4M_LINE = 4096;
 const NOISE_OPTS = ['maxFrames', 'roi', 'block', 'motionThreshold', 'maxShift'];
 const ALIAS_OPTS = ['maxFrames', 'roi', 'edgeThreshold'];
 
@@ -74,20 +72,7 @@ function planSegments(totalFrames, maxFrames) {
 }
 
 async function probeVideo(filePath) {
-  const child = spawn('ffprobe', [
-    '-v', 'error', '-select_streams', 'v:0', '-count_frames',
-    '-show_entries', 'stream=width,height,nb_read_frames,nb_frames',
-    '-of', 'json', resolve(filePath),
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
-  let stdout = '', stderr = '';
-  child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
-  child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr = (stderr + chunk).slice(-8192); });
-  await new Promise((accept, reject) => {
-    child.once('error', reject);
-    child.once('close', (code) => (code === 0 ? accept() : reject(new Error(`ffprobe: ${stderr}`))));
-  });
-  const stream = JSON.parse(stdout).streams?.[0];
-  if (!stream) throw new Error('缺少视频轨');
+  const stream = await probeVideoStream(filePath, 'width,height,nb_read_frames,nb_frames');
   const width = Number(stream.width);
   const height = Number(stream.height);
   const totalFrames = Number(stream.nb_read_frames) || Number(stream.nb_frames);
@@ -100,166 +85,43 @@ async function probeVideo(filePath) {
   return { width, height, totalFrames };
 }
 
-function parseY4mStreamHeader(line) {
-  if (!line.startsWith('YUV4MPEG2 ')) throw new Error(`无效 Y4M 流头：${line.slice(0, 64)}`);
-  const wm = /\bW(\d+)\b/.exec(line);
-  const hm = /\bH(\d+)\b/.exec(line);
-  const width = wm ? Number(wm[1]) : 0;
-  const height = hm ? Number(hm[1]) : 0;
-  if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
-    throw new Error(`无效 Y4M 尺寸：${line.slice(0, 64)}`);
-  }
-  return { width, height };
-}
-
 /**
- * 以 Y4M（yuv4mpegpipe + gray）流式解码 8 位灰度帧平面：
- * 直接从 ffmpeg 写出的 YUV4MPEG2 头取真实显示宽高（自动对齐任意旋转矩阵），
- * 仅保留落入目标连续段的帧并在每段满帧时立即回调释放缓冲，控制内存上界。
+ * 以共用 Y4M（yuv4mpegpipe + gray）流式解码器读取目标连续帧段，
+ * 仅保留落入采样窗口的帧并在每段满帧时立即回调释放缓冲，控制内存上界。
  */
 async function streamGraySegments(filePath, segments, { onHeader, onSegment }) {
-  const child = spawn('ffmpeg', [
-    '-nostdin', '-hide_banner', '-v', 'error',
-    '-i', resolve(filePath),
-    '-map', '0:v:0',
-    '-fps_mode', 'passthrough',
-    '-strict', '-1',
-    '-f', 'yuv4mpegpipe', '-pix_fmt', 'gray', '-',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
-  let stderr = '';
-  let stoppedEarly = false;
-  let spawnError = null;
-  child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr = (stderr + chunk).slice(-8192); });
-  const closed = new Promise((accept, reject) => {
-    child.once('error', (err) => {
-      spawnError = err;
-      reject(err);
-    });
-    child.once('close', (code) => {
-      if (stoppedEarly || code === 0) accept();
-      else reject(new Error(`ffmpeg: ${stderr}`));
-    });
-  });
-
-  let state = 'header';
-  let lineChunks = [];
-  let lineLen = 0;
-  let width = 0;
-  let height = 0;
-  let frameBytes = 0;
-  let frameIndex = 0;
   let segIdx = 0;
-  let offset = 0;
-  let currentBuf = null;
   let segFrames = [];
-  let headerParsed = false;
-  let earlyAbort = false;
-
-  const takeLine = (chunk, pos) => {
-    const nl = chunk.indexOf(0x0a, pos);
-    if (nl === -1) {
-      const slice = chunk.subarray(pos);
-      lineLen += slice.length;
-      if (lineLen > MAX_Y4M_LINE) throw new Error('Y4M 头行过长');
-      lineChunks.push(slice);
-      return { line: null, nextPos: chunk.length };
-    }
-    const slice = chunk.subarray(pos, nl);
-    lineLen += slice.length;
-    if (lineLen > MAX_Y4M_LINE) throw new Error('Y4M 头行过长');
-    lineChunks.push(slice);
-    const line = Buffer.concat(lineChunks).toString('ascii').replace(/\r$/, '');
-    lineChunks = [];
-    lineLen = 0;
-    return { line, nextPos: nl + 1 };
-  };
-
-  let readerError = null;
-  try {
-    const reader = (async () => {
-      try {
-        for await (const chunk of child.stdout) {
-          let pos = 0;
-          while (pos < chunk.length) {
-            if (state === 'header') {
-              const { line, nextPos } = takeLine(chunk, pos);
-              pos = nextPos;
-              if (line === null) break;
-              ({ width, height } = parseY4mStreamHeader(line));
-              frameBytes = width * height;
-              headerParsed = true;
-              if (onHeader && onHeader({ width, height }) === false) {
-                earlyAbort = true;
-                stoppedEarly = true;
-                child.stdout.destroy();
-                if (child.exitCode === null) child.kill();
-                return;
-              }
-              state = 'frame-hdr';
-            } else if (state === 'frame-hdr') {
-              const { line, nextPos } = takeLine(chunk, pos);
-              pos = nextPos;
-              if (line === null) break;
-              if (!line.startsWith('FRAME')) throw new Error(`无效 Y4M 帧头：${line.slice(0, 32)}`);
-              offset = 0;
-              state = 'frame-data';
-            } else {
-              const need = frameBytes - offset;
-              const take = Math.min(need, chunk.length - pos);
-              const seg = segIdx < segments.length ? segments[segIdx] : null;
-              const keep = seg !== null && frameIndex >= seg[0] && frameIndex < seg[1];
-              if (keep) {
-                if (offset === 0) currentBuf = new Uint8Array(frameBytes);
-                currentBuf.set(chunk.subarray(pos, pos + take), offset);
-              }
-              offset += take;
-              pos += take;
-              if (offset === frameBytes) {
-                if (keep) {
-                  segFrames.push({ width, height, luma: currentBuf });
-                  currentBuf = null;
-                }
-                frameIndex++;
-                offset = 0;
-                state = 'frame-hdr';
-                if (seg !== null && frameIndex === seg[1]) {
-                  onSegment(seg, segFrames, width, height);
-                  segFrames = [];
-                  segIdx++;
-                }
-              }
-            }
-          }
-        }
-        if (headerParsed && !earlyAbort && segIdx < segments.length && segFrames.length > 0) {
-          onSegment([segments[segIdx][0], frameIndex], segFrames, width, height);
-          segFrames = [];
-        }
-      } catch (err) {
-        readerError = err;
-        stoppedEarly = true;
-        child.stdout.destroy();
-        if (child.exitCode === null) child.kill();
+  let streamWidth = 0;
+  let streamHeight = 0;
+  const result = await streamY4mGray(filePath, {
+    onHeader({ width, height }) {
+      streamWidth = width;
+      streamHeight = height;
+      return onHeader ? onHeader({ width, height }) : true;
+    },
+    shouldReadFrame(frameIndex) {
+      const seg = segIdx < segments.length ? segments[segIdx] : null;
+      return seg !== null && frameIndex >= seg[0] && frameIndex < seg[1];
+    },
+    onFrame({ frame, width, height, data }) {
+      const seg = segments[segIdx];
+      segFrames.push({ width, height, luma: data });
+      if (frame + 1 === seg[1]) {
+        onSegment(seg, segFrames, width, height);
+        segFrames = [];
+        segIdx++;
       }
-    })();
-
-    await Promise.all([closed, reader]);
-    if (readerError) throw readerError;
-    if (!headerParsed && !spawnError) throw new Error('缺少视频帧');
-  } finally {
-    if (child.exitCode === null) child.kill();
+    },
+  });
+  if (!result.aborted && segIdx < segments.length && segFrames.length > 0) {
+    onSegment([segments[segIdx][0], result.decoded], segFrames, streamWidth, streamHeight);
+    segFrames = [];
   }
-  return { width, height, decoded: frameIndex, aborted: earlyAbort };
+  return result;
 }
 
-async function measure(metric, unit, run) {
-  try {
-    return { metric, unit, ...await run() };
-  } catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
-    return { metric, value: null, details: { code: 'tool-missing', tool: error.path ?? 'ffmpeg' }, unit };
-  }
-}
+const measure = measureMedia;
 
 export function videoNoiseResidual(filePath, opts = {}) {
   const { maxFrames, rulerOpts } = validateInputs(filePath, opts, NOISE_OPTS);
