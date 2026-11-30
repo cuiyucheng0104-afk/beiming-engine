@@ -269,3 +269,41 @@ test('H4 独立晋升写入合法 reproduced 卡、移出队列，重试保持�
   assert.deepEqual(stats, { drafted: 1, promoted: 1, archived: 0, reproducedPromotions: 1 });
   assert.deepEqual(buildBoard({ asOf, harvest: stats }).integrationProgress.harvest, stats);
 });
+
+test('H4 复用片省略或空白作者会话时，队列保留缺失占位并阻止独立晋升', async () => {
+  for (const missingAuthor of [undefined, null, '   ']) {
+    const queue = createHarvestQueue();
+    const [a] = (await draft()).candidates;
+    const [b] = (await draft({ filmId: 'film-b', authorSessionId: missingAuthor })).candidates;
+    assert.equal(b.authorSessionId, null);
+    queue.enqueue(a, use('film-a', asOf));
+    const item = queue.enqueue(b, use('film-b', asOf));
+    assert.ok(item.authorSessionIds.includes(null));
+    for (const harvestAgentSessionId of ['author-b', 'reviewer']) {
+      const result = promoteCandidateCard(item.promotionProposal, { ...evidence, harvestAgentSessionId }, { asOf, queue });
+      assert.equal(result.ok, false);
+      assert.equal(result.code, 'harvest.independent-agent-required');
+    }
+    assert.equal(queue.getState().pending.length, 1);
+    assert.equal(queue.getState().promoted.length, 0);
+  }
+
+  const { proposal } = await twoFilms();
+  const paddedAuthor = structuredClone(proposal);
+  paddedAuthor.candidate.authorSessionId = ' author-a ';
+  assert.equal(promoteCandidateCard(paddedAuthor, { ...evidence, authorSessionId: 'author-a' }, { asOf }).ok, true);
+  assert.equal(promoteCandidateCard(proposal, { ...evidence, authorSessionId: ' author-a ' }, { asOf }).ok, true);
+  for (const badAuthor of ['other', '   ', null]) {
+    assert.equal(promoteCandidateCard(proposal, { ...evidence, authorSessionId: badAuthor }, { asOf }).code, 'harvest.independent-agent-required');
+  }
+});
+
+test('H4 队列晋升收到畸形或非法类别提案时返回提案不匹配而不抛异常', async () => {
+  const { queue, proposal } = await twoFilms();
+  const before = queue.getState();
+  for (const candidate of [{ kind: 'bad' }, { kind: 'module' }, 'invalid']) {
+    const result = queue.promote({ ...proposal, candidate }, evidence, { asOf });
+    assert.deepEqual(result, { ok: false, code: 'harvest.proposal-mismatch' });
+  }
+  assert.deepEqual(queue.getState(), before);
+});

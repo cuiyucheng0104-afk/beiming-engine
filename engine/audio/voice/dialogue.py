@@ -30,6 +30,7 @@ build(dialogue, film=None, out=None, cache=None, offline=False, provider=None, l
     voice.json      明细：每句的服务、缓存键、计时方法（tts / proportional）、开口与说完的时刻、警告
   离线（offline=True）：联网的服务（minimax、edge）只读缓存，缓存没有就报 env.voice-offline（退出码 3）；本机的（synthetic、say、
   command）照常合成。provider="synthetic" 把所有说话人换成确定的临时配音（动态预演、测试用，不是真人声）。
+  provider 只收 "synthetic"：真实配音在 dialogue.json 的 speakers 里绑定，写别的报 usage.voice-provider-override（退出码 2）。
 duck_curve(times, spans, depth=0.5, pre=0.12, post=0.35) → 增益曲线（0..1）：配乐、环境声在台词期间让开 depth，给声音脚本用
 spans(voice_json) → [(开口秒, 说完秒), …]
 """
@@ -197,6 +198,10 @@ def PV_call(prov, text, workdir):
 
 
 def build(dialogue, film=None, out=None, cache=None, offline=False, provider=None, log=print):
+    if provider is not None and provider != 'synthetic':     # 空串也算写了（脚本里变量为空）；真实配音只认 dialogue.json 里绑定的：这里不换服务、不拿角色名当音色
+        raise _err('usage.voice-provider-override', f'--provider 只支持 synthetic（动态预演的临时配音），收到 {provider!r}',
+                   '真实配音在 dialogue.json 的 speakers 里绑定：给说话人写 provider、voice（要调的再写 params），然后不带 --provider 构建'
+                   '（写法见 engine/audio/voice/README.md）')
     dpath, film_dir = resolve_dialogue(dialogue)
     d = load(dpath)
     fs = _find_film(dpath, film or film_dir)
@@ -227,9 +232,9 @@ def build(dialogue, film=None, out=None, cache=None, offline=False, provider=Non
                     raise _err('env.voice-audio', f'{ln["id"]} 的录音 {ln["audio"]} 不存在')
                 audio, words, info = PV.read_audio(ap), None, {'cache': 'recorded', 'key': None, 'provider': {'provider': 'recorded', 'file': ln['audio']}}
             else:
-                if provider:                # 统一换成某个服务（例如动态预演用 synthetic）：说话人之间用音高区分
+                if provider:                # 统一换成临时配音 synthetic（动态预演）：说话人之间用音高区分
                     idx = list(d['speakers']).index(ln['speaker'])
-                    prov = PV.get(provider, ln['speaker'], None, {'f0': 130.0 + 45.0 * (idx % 4)} if provider == 'synthetic' else None)
+                    prov = PV.get(provider, ln['speaker'], None, {'f0': 130.0 + 45.0 * (idx % 4)})
                 else:
                     prov = PV.get(spk['provider'], spk.get('voice'), spk.get('model'), spk.get('params'))
                 audio, words, info = _synth(ln, spk, prov, store, offline, wd, log)

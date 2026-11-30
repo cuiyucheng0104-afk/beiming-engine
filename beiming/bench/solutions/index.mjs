@@ -227,11 +227,10 @@ export async function evaluateSolution(id, outDir, opts = {}) {
   };
 }
 
-/** 递归展开读数中的有限数值指标为扁平键值表（跳过 base/spec 静态规格与原始矩阵大数组） */
-function flattenNumericMetrics(value, prefix = '', out = {}) {
+/** 递归展开读数中的数值指标为扁平键值表（跳过 base/spec 静态规格与原始矩阵大数组） */
+export function flattenNumericMetrics(value, prefix = '', out = {}) {
   if (typeof value === 'number') {
-    if (Number.isFinite(value)) out[prefix] = value;
-    else if (value === Infinity) out[prefix] = Infinity;
+    out[prefix] = value;
     return out;
   }
   if (Array.isArray(value)) {
@@ -251,14 +250,18 @@ function flattenNumericMetrics(value, prefix = '', out = {}) {
   return out;
 }
 
-function diffNumericMaps(a, b) {
+export function diffNumericMaps(a, b) {
   const byMetric = {};
   let maxDelta = 0;
-  for (const key of Object.keys(a)) {
-    if (!Object.hasOwn(b, key)) continue;
-    const va = a[key], vb = b[key];
-    const delta = va === vb ? 0 : (Number.isFinite(va) && Number.isFinite(vb) ? Math.abs(va - vb) : NaN);
-    if (!Number.isFinite(delta)) continue;
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const key of keys) {
+    let delta;
+    if (!Object.hasOwn(a, key) || !Object.hasOwn(b, key)) {
+      delta = Infinity;
+    } else {
+      const va = a[key], vb = b[key];
+      delta = va === vb ? 0 : (Number.isFinite(va) && Number.isFinite(vb) ? Math.abs(va - vb) : Infinity);
+    }
     byMetric[key] = delta;
     if (delta > maxDelta) maxDelta = delta;
   }

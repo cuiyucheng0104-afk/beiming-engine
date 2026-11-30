@@ -1,6 +1,6 @@
 // B8：跑题器（本组件提供会话隔离与过程观测，一条命令跑完一道题并落盘）+ 默认测试不再跑 eval 域
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -512,3 +512,215 @@ await runCli({ command: 'probe', argv: ['--json'], spec: { summary: '', options:
     }
   }
 });
+
+test('exec.mjs 早退子进程写大输入不触发未捕获 EPIPE，且超时子进程退出后清理 SIGKILL 定时器', async () => {
+  // 1) 早退子进程 + 大块 stdin 输入：不得因未监听 stdin error 导致进程崩溃
+  const epipeProbe = `
+    import { runTool } from './beiming/bench/session/exec.mjs';
+    const big = 'x'.repeat(2 * 1024 * 1024);
+    for (let i = 0; i < 4; i += 1) {
+      const r = await runTool(process.execPath, ['-e', 'process.exit(0)'], { input: big, timeoutMs: 5000 });
+      if (r.exitCode !== 0 || r.error !== null) {
+        console.error('unexpected', r);
+        process.exit(2);
+      }
+    }
+    console.log('OK');
+  `;
+  const epipeRun = spawnSync(process.execPath, ['--input-type=module', '-e', epipeProbe], { cwd: REPO, encoding: 'utf8' });
+  assert.equal(epipeRun.status, 0, `早退子进程写 stdin 不得崩溃：${epipeRun.stderr}`);
+  assert.equal(epipeRun.stdout.trim(), 'OK');
+
+  // 2) 超时触发 SIGTERM 后子进程退出，必须清除 5 秒 SIGKILL 定时器
+  if (POSIX) {
+    const timerProbe = `
+      const origSet = globalThis.setTimeout;
+      const origClear = globalThis.clearTimeout;
+      const pendingKillTimers = new Set();
+      globalThis.setTimeout = (fn, ms, ...rest) => {
+        const h = origSet(fn, ms, ...rest);
+        if (ms === 5000) pendingKillTimers.add(h);
+        return h;
+      };
+      globalThis.clearTimeout = (h) => {
+        pendingKillTimers.delete(h);
+        return origClear(h);
+      };
+      const { runTool } = await import('./beiming/bench/session/exec.mjs');
+      const r = await runTool(process.execPath, ['-e', "process.on('SIGTERM', () => process.exit(0)); setTimeout(() => {}, 30000);"], { timeoutMs: 80 });
+      console.log(JSON.stringify({ timedOut: r.timedOut, pendingKillTimers: pendingKillTimers.size }));
+    `;
+    const timerRun = spawnSync(process.execPath, ['--input-type=module', '-e', timerProbe], { cwd: REPO, encoding: 'utf8' });
+    assert.equal(timerRun.status, 0, timerRun.stderr);
+    const out = JSON.parse(timerRun.stdout.trim());
+    assert.equal(out.timedOut, true);
+    assert.equal(out.pendingKillTimers, 0, '子进程退出后必须清除 5 秒 SIGKILL 定时器');
+  }
+});
+
+test('runner CLI 收到 SIGTERM 时经 killAll 清理 detached 做题子进程，不留孤儿进程', { skip: !POSIX && 'POSIX 进程组中断测试' }, async (t) => {
+  const sample = example('minimal.json');
+  const { dir, qFile, root } = await setup(t, sample);
+  const pidFile = join(dir, 'child.pid');
+  const sleeper = join(dir, 'sleep-solver.mjs');
+  await writeFile(sleeper, `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetTimeout(() => {}, 60_000);\n`);
+
+  // CLI 走默认判分前置检查会调 ffprobe -version；无 ffprobe 的 POSIX 托管机用可执行桩通过前置检查，使做题子进程正常拉起
+  const stubFfprobe = join(dir, 'stub-ffprobe.sh');
+  writeFileSync(stubFfprobe, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+  const proc = spawn(process.execPath, [
+    RUNNER,
+    'run',
+    '--question', qFile,
+    '--root', root,
+    '--solver-cmd', `"${process.execPath}" "${sleeper}"`,
+  ], { cwd: REPO, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, FFPROBE: stubFfprobe } });
+
+  let procStderr = '';
+  let earlyExit = null;
+  proc.stderr.on('data', (chunk) => { procStderr += String(chunk); });
+  proc.once('exit', (code, signal) => { earlyExit = { code, signal }; });
+
+  let childPid = null;
+  t.after(() => {
+    try { proc.kill('SIGKILL'); } catch {}
+    if (childPid) {
+      try { process.kill(-childPid, 'SIGKILL'); } catch {}
+      try { process.kill(childPid, 'SIGKILL'); } catch {}
+    }
+  });
+
+  for (let i = 0; i < 100; i += 1) {
+    if (existsSync(pidFile)) {
+      const parsed = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
+      if (Number.isInteger(parsed) && parsed > 0) { childPid = parsed; break; }
+    }
+    if (earlyExit !== null) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(childPid, `做题子进程应已启动并写入 PID（earlyExit=${JSON.stringify(earlyExit)}, stderr=${procStderr}）`);
+
+  const exited = new Promise((resolve) => proc.once('close', (code) => resolve(code)));
+  proc.kill('SIGTERM');
+  const exitCode = await exited;
+  assert.equal(exitCode, 143);
+
+  await new Promise((r) => setTimeout(r, 150));
+  let alive = true;
+  try {
+    process.kill(childPid, 0);
+  } catch (err) {
+    if (err?.code === 'ESRCH') alive = false;
+  }
+  assert.equal(alive, false, 'runner CLI 收到 SIGTERM 后 detached 做题子进程必须已终止');
+});
+
+test('exec.mjs 超时后父进程早退关闭管道但进程组仍有忽略 SIGTERM 的子进程时，保留兜底 SIGKILL 将其清理', { skip: !POSIX && 'POSIX 进程组兜底强杀测试' }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'beiming-exec-pgkill-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const childPidFile = join(dir, 'grandchild.pid');
+  const grandchildScript = join(dir, 'grandchild.mjs');
+  const parentScript = join(dir, 'parent.mjs');
+
+  await writeFile(grandchildScript, `
+    import fs from 'node:fs';
+    process.on('SIGTERM', () => {});
+    fs.writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));
+    setTimeout(() => {}, 60_000);
+  `);
+  await writeFile(parentScript, `
+    import { spawn } from 'node:child_process';
+    const gc = spawn(process.execPath, [${JSON.stringify(grandchildScript)}], { stdio: 'ignore' });
+    gc.unref();
+    process.on('SIGTERM', () => process.exit(0));
+    setTimeout(() => {}, 60_000);
+  `);
+
+  const { runTool, killAll } = await import('./session/exec.mjs');
+  let grandchildPid = null;
+  t.after(() => {
+    killAll();
+    if (grandchildPid) {
+      try { process.kill(grandchildPid, 'SIGKILL'); } catch {}
+    }
+  });
+
+  const res = await runTool(process.execPath, [parentScript], { timeoutMs: 250, killGraceMs: 200 });
+  assert.equal(res.timedOut, true);
+
+  assert.ok(existsSync(childPidFile), '孙进程应已启动并写入 PID');
+  grandchildPid = Number.parseInt(readFileSync(childPidFile, 'utf8').trim(), 10);
+  assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
+
+  // 等待超过 killGraceMs 后，兜底 SIGKILL 必须已将忽略 SIGTERM 的孙进程清理
+  let alive = true;
+  for (let i = 0; i < 30; i += 1) {
+    try {
+      process.kill(grandchildPid, 0);
+    } catch (err) {
+      if (err?.code === 'ESRCH') {
+        alive = false;
+        break;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.equal(alive, false, '父进程关闭管道后，忽略 SIGTERM 的同组孙进程仍须被兜底 SIGKILL 清理');
+});
+
+test('exec.mjs 超时后调用进程自然退出前，兜底 SIGKILL 计时器保持事件循环存活并强杀忽略 SIGTERM 的孙进程', { skip: !POSIX && 'POSIX 进程组兜底强杀独立进程测试' }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'beiming-exec-natural-exit-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const childPidFile = join(dir, 'grandchild.pid');
+  const grandchildScript = join(dir, 'grandchild.mjs');
+  const parentScript = join(dir, 'parent.mjs');
+  const callerScript = join(dir, 'caller.mjs');
+  const execUrl = new URL('./session/exec.mjs', import.meta.url).href;
+
+  await writeFile(grandchildScript, `
+    import fs from 'node:fs';
+    process.on('SIGTERM', () => {});
+    fs.writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));
+    setTimeout(() => {}, 60_000);
+  `);
+  await writeFile(parentScript, `
+    import { spawn } from 'node:child_process';
+    const gc = spawn(process.execPath, [${JSON.stringify(grandchildScript)}], { stdio: 'ignore' });
+    gc.unref();
+    process.on('SIGTERM', () => process.exit(0));
+    setTimeout(() => {}, 60_000);
+  `);
+  // 独立调用进程在 runTool 返回后不再主动等待，直接自然退出；若兜底定时器被 unref，调用进程会先退出导致孙进程存活
+  await writeFile(callerScript, `
+    import { runTool } from ${JSON.stringify(execUrl)};
+    const r = await runTool(process.execPath, [${JSON.stringify(parentScript)}], { timeoutMs: 250, killGraceMs: 200 });
+    process.stdout.write(JSON.stringify({ timedOut: r.timedOut }));
+  `);
+
+  let grandchildPid = null;
+  t.after(() => {
+    if (grandchildPid) {
+      try { process.kill(grandchildPid, 'SIGKILL'); } catch {}
+    }
+  });
+
+  const run = spawnSync(process.execPath, [callerScript], { cwd: REPO, encoding: 'utf8', timeout: 10_000 });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(JSON.parse(run.stdout.trim()).timedOut, true);
+  assert.ok(existsSync(childPidFile), '孙进程应已启动并写入 PID');
+  grandchildPid = Number.parseInt(readFileSync(childPidFile, 'utf8').trim(), 10);
+  assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
+
+  // 调用进程自然退出之时，孙进程必须已经被兜底 SIGKILL 终结（不额外等待）
+  let alive = true;
+  try {
+    process.kill(grandchildPid, 0);
+  } catch (err) {
+    if (err?.code === 'ESRCH') alive = false;
+  }
+  assert.equal(alive, false, '独立调用进程自然退出时，忽略 SIGTERM 的孙进程必须已被兜底 SIGKILL 清理');
+});
+
+
+

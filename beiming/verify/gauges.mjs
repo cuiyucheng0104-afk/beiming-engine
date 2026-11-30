@@ -36,8 +36,14 @@ export function entityMask(ids, coverage, entities) {
 
 /** 分位数（q 在 [0, 1]），只取 region 里的像素的亮度；region 里没有像素时返回 0 */
 export function regionQuantile(rgb, region, q) {
+  if (!Number.isFinite(q) || q < 0 || q > 1) throw new RangeError('regionQuantile：分位 q 须在 [0, 1] 内');
   const v = [];
-  for (let i = 0; i < pixels(rgb); i++) if (inRegion(region, i)) v.push(luma(rgb, i));
+  for (let i = 0; i < pixels(rgb); i++) {
+    if (!inRegion(region, i)) continue;
+    const y = luma(rgb, i);
+    if (!Number.isFinite(y)) throw new RangeError(`regionQuantile：像素 ${i} 含非有限数`);
+    v.push(y);
+  }
   if (!v.length) return 0;
   v.sort((a, b) => a - b);
   return v[Math.min(v.length - 1, Math.floor(q * v.length))];
@@ -45,9 +51,15 @@ export function regionQuantile(rgb, region, q) {
 
 /** 高光掩膜：亮度大于 region 里峰值的 fraction 倍 */
 export function highlightMask(rgb, { fraction = 0.5, region = null } = {}) {
+  if (!Number.isFinite(fraction)) throw new RangeError('highlightMask：fraction 须为有限数');
   const n = pixels(rgb);
   let peak = 0;
-  for (let i = 0; i < n; i++) if (inRegion(region, i)) peak = Math.max(peak, luma(rgb, i));
+  for (let i = 0; i < n; i++) {
+    if (!inRegion(region, i)) continue;
+    const y = luma(rgb, i);
+    if (!Number.isFinite(y)) throw new RangeError(`highlightMask：像素 ${i} 含非有限数`);
+    if (y > peak) peak = y;
+  }
   const m = new Uint8Array(n);
   if (peak > 0) for (let i = 0; i < n; i++) m[i] = inRegion(region, i) && luma(rgb, i) > fraction * peak ? 1 : 0;
   return m;
@@ -63,6 +75,7 @@ export function maskIoU(a, b) {
 
 /** 半影宽（像素数）：region 里亮度在受光水平（95 百分位）的 lo 到 hi 倍之间的像素 */
 export function penumbraWidth(rgb, region, { lo = 0.1, hi = 0.9 } = {}) {
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) throw new RangeError('penumbraWidth：lo、hi 须为有限数');
   const lit = regionQuantile(rgb, region, 0.95);
   let n = 0;
   for (let i = 0; i < pixels(rgb); i++) {
@@ -73,7 +86,20 @@ export function penumbraWidth(rgb, region, { lo = 0.1, hi = 0.9 } = {}) {
   return n;
 }
 
-const unit = (v, i) => { const x = v[3 * i], y = v[3 * i + 1], z = v[3 * i + 2], l = Math.hypot(x, y, z); return l > 0 ? [x / l, y / l, z / l] : null; };
+const assertFiniteNormal = (v, i, who) => {
+  const x = v[3 * i], y = v[3 * i + 1], z = v[3 * i + 2];
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) || !Number.isFinite(Math.hypot(x, y, z))) {
+    throw new RangeError(`${who}含非有限数（像素 ${i}）`);
+  }
+};
+const unit = (v, i) => {
+  const x = v[3 * i], y = v[3 * i + 1], z = v[3 * i + 2];
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
+  const l = Math.hypot(x, y, z);
+  if (!(l > 0) || !Number.isFinite(l)) return null;
+  const ux = x / l, uy = y / l, uz = z / l;
+  return Number.isFinite(ux) && Number.isFinite(uy) && Number.isFinite(uz) ? [ux, uy, uz] : null;
+};
 const angleDeg = (a, b) => Math.acos(Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))) * 180 / Math.PI;
 
 /**
@@ -81,6 +107,7 @@ const angleDeg = (a, b) => Math.acos(Math.max(-1, Math.min(1, a[0] * b[0] + a[1]
  * flatDeg 的「平」像素，按夹角 < clusterDeg 贪心聚成的方向（每类取第一个像素的法线）。没有平像素时带状区是空的
  */
 export function bevelBand(normals, w, h, region, { flatDeg = 0.5, clusterDeg = 2, bandDeg = 2 } = {}) {
+  for (let i = 0; i < w * h; i++) if (inRegion(region, i)) assertFiniteNormal(normals, i, 'bevelBand：参考法线');
   const dirs = [];
   for (let y = 1; y < h - 1; y++) {
     for (let x = 1; x < w - 1; x++) {
@@ -109,14 +136,17 @@ export function bevelBand(normals, w, h, region, { flatDeg = 0.5, clusterDeg = 2
   return { band, planes: dirs.length };
 }
 
-/** 法线角度剖面误差：带状区里核心法线与参考法线夹角的均方根（度）；带状区空时返回 null */
+/** 法线角度剖面误差：带状区里核心法线与参考法线夹角的均方根（度）；核心零法线按 180° 计，非有限数抛错，带状区无有效参考法线时返回 null */
 export function normalAngleRms(core, ref, band) {
   let s = 0, n = 0;
   for (let i = 0; i < band.length; i++) {
     if (!band[i]) continue;
-    const a = unit(core, i), b = unit(ref, i);
-    if (!a || !b) continue;
-    const d = angleDeg(a, b);
+    assertFiniteNormal(core, i, 'normalAngleRms：核心法线');
+    assertFiniteNormal(ref, i, 'normalAngleRms：参考法线');
+    const b = unit(ref, i);
+    if (!b) continue;
+    const a = unit(core, i);
+    const d = a ? angleDeg(a, b) : 180;
     s += d * d;
     n++;
   }
@@ -148,6 +178,7 @@ export function highlightBand(highlight, band, w, h) {
 
 /** 勾线掩膜：region 里反照率亮度低于暗端 + fraction ×（亮端 − 暗端）；暗端、亮端是 region 里反照率亮度的 1 与 95 百分位 */
 export function lineMask(albedo, region, { fraction = 0.5 } = {}) {
+  if (!Number.isFinite(fraction)) throw new RangeError('lineMask：fraction 须为有限数');
   const bottom = regionQuantile(albedo, region, 0.01), top = regionQuantile(albedo, region, 0.95);
   const m = new Uint8Array(pixels(albedo));
   const cut = bottom + fraction * (top - bottom);
@@ -155,16 +186,22 @@ export function lineMask(albedo, region, { fraction = 0.5 } = {}) {
   return m;
 }
 
-/** 相对差 |a − b| / b；b 为 0 时：a 也是 0 记 0，否则 null */
-export const relDiff = (a, b) => (b === 0 ? (a === 0 ? 0 : null) : Math.abs(a - b) / b);
+/** 相对差 |a − b| / |b|；b 为 0 时：a 也是 0 记 0，否则 null */
+export function relDiff(a, b) {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) throw new RangeError('relDiff：输入须为有限数');
+  return b === 0 ? (a === 0 ? 0 : null) : Math.abs(a - b) / Math.abs(b);
+}
 
 export { count as maskCount };
 
 /** mask 里两张法线图夹角超过 deg 度的像素数（两边都有法线的才算）与最大夹角（度）：{ count, total, maxDeg } */
 export function normalMismatch(a, b, mask, deg) {
+  if (!Number.isFinite(deg) || deg < 0) throw new RangeError('normalMismatch：deg 须为非负有限数');
   let count = 0, total = 0, maxDeg = 0;
   for (let i = 0; i < mask.length; i++) {
     if (!mask[i]) continue;
+    assertFiniteNormal(a, i, 'normalMismatch：法线 a');
+    assertFiniteNormal(b, i, 'normalMismatch：法线 b');
     const p = unit(a, i), q = unit(b, i);
     if (!p || !q) continue;
     total++;

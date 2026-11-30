@@ -339,3 +339,37 @@ test('C6-R2-Red: outDir 前置校验（非法 outDir 求值 0 次，未 realpath
   assert.equal(budgetErr.ok, false);
   assert.ok(ERRORS.has(budgetErr.error.code), `unregistered code: ${budgetErr.error.code}`);
 });
+
+test('入口为 index.mjs 的合法 data 卡可无第三参直跑，缺 evaluate 导出仍拒绝', async () => {
+  const postStateCard = JSON.parse(fs.readFileSync(path.join(HERE, 'time/fx-post-state/card.json'), 'utf8'));
+  const postRes = await cards.sweepCard(postStateCard, {
+    params: { exposure: [0.8, 1.2] },
+    inputs: { fps: '60/1', shot: { in: 0 } },
+    frames: [0],
+    metrics: ['postState.exposure'],
+  });
+  assert.equal(postRes.ok, true, JSON.stringify(postRes));
+  assert.deepEqual(postRes.columns, ['exposure', 'postState.exposure']);
+  assert.deepEqual(postRes.rows, [[0.8, 0.8], [1.2, 1.2]]);
+
+  const impulseCard = JSON.parse(fs.readFileSync(path.join(HERE, 'motion/impulse/card.json'), 'utf8'));
+  const impulseRes = await cards.sweepCard(impulseCard, {
+    params: { arclength: [0, 12] },
+    inputs: { fps: '24/1' },
+    frames: [12],
+    metrics: ['offsetNormM'],
+  });
+  assert.equal(impulseRes.ok, true, JSON.stringify(impulseRes));
+  assert.equal(impulseRes.rows.length, 2);
+  assert.ok(impulseRes.rows[0][1] > impulseRes.rows[1][1] && impulseRes.rows[1][1] > 0);
+
+  // 指向合法 index.mjs 但未导出 evaluate 函数时必须报 usage.bad-argument
+  const noEvalCard = {
+    ...TITLE_CARD,
+    kind: 'two-d',
+    impl: [{ livesIn: 'data', shape: 'evaluate', entry: 'cards/two-d/overlay-anchored/index.mjs', hosts: [] }],
+  };
+  const noEvalRes = await cards.sweepCard(noEvalCard, { params: { distance: [1] }, metrics: ['value'] });
+  assert.equal(noEvalRes.ok, false);
+  assert.equal(noEvalRes.error.code, 'usage.bad-argument');
+});

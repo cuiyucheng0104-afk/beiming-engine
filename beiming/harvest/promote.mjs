@@ -32,10 +32,14 @@ export function promoteCandidateCard(proposal, evidence = {}, { asOf, queue } = 
   const { candidate } = proposal;
   if (candidate?.kind !== 'module' || candidate.mergeIntoCard || candidate.cardDraft?.ext?.['registry.candidate'] !== true) return refused('not-candidate-card');
   const author = candidate.authorSessionId;
-  const agent = evidence.harvestAgentSessionId;
-  const authors = [author, ...(proposal.authorSessionIds ?? [])];
+  const agent = evidence?.harvestAgentSessionId;
+  const recordedAuthors = proposal.authorSessionIds === undefined
+    ? []
+    : (Array.isArray(proposal.authorSessionIds) ? proposal.authorSessionIds : [null]);
+  const authors = [author, ...recordedAuthors];
   if (!hasText(agent) || authors.some((id) => !hasText(id) || id.trim() === agent.trim())
-      || (evidence.authorSessionId !== undefined && evidence.authorSessionId !== author)) {
+      || (evidence?.authorSessionId !== undefined
+        && (!hasText(evidence.authorSessionId) || evidence.authorSessionId.trim() !== author.trim()))) {
     return refused('independent-agent-required');
   }
   if (!isCalendarDate(proposal.proposedAt) || asOf < proposal.proposedAt) return refused('invalid-promotion-date');

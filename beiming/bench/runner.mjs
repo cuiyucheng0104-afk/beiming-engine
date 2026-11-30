@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
 import { EvalError, contractError, envError, runCli, usageError } from './session/cli.mjs';
 import { claudeCommand } from './session/drive.mjs';
-import { runTool } from './session/exec.mjs';
+import { killAll, runTool } from './session/exec.mjs';
 import { readJsonIfExists, sha256File, sha256Text, walk, writeJson } from './session/files.mjs';
 import { newRunId } from './session/rundir.mjs';
 import { canonical, isInside } from './session/paths.mjs';
@@ -477,7 +477,8 @@ const RUN = {
       '判分只认宿主用 ffprobe 量到的成片（做题目录里的 deliverable.mp4），做题方在 submission.json 里自报的过没过不看。',
     ],
   },
-  handler: async ({ opts }) => {
+  handler: async ({ opts }, ctx) => {
+    ctx.onCleanup(killAll);
     const denyReadDirs = Array.isArray(opts['deny-read-dir']) && opts['deny-read-dir'].length ? opts['deny-read-dir'] : null;
     const r = await runExamQuestion({ questionFile: opts.question, evalRoot: opts.root, solverCmd: opts['solver-cmd'], model: opts.model ?? null, claude: opts.claude, source: opts.source ?? null, forceExpectedFail: opts['force-expected-fail'], denyReadDirs });
     return { data: r, outputs: [r.resultFile], text: `${r.questionId}：${r.status}，得分 ${r.score}\n结果：${r.resultFile}` };

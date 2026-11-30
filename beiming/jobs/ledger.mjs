@@ -190,12 +190,32 @@ export function readJobLedger(ledgerPath, options) {
 
 const lockRaceCodes = new Set(['ENOENT', 'EEXIST', 'EPERM', 'EACCES', 'EBUSY']);
 const lockGraceMs = 15;
+const lockMaxBackoffMs = 16;
+const staleRecheckMs = 250;
+const rapidReacquireWindowMs = 20;
+const rapidReacquireStreakLimit = 1;
+const rapidReacquireYieldMs = 10;
 // 本进程已经退出临界区、却没能删掉的锁的 UUID 凭据。进程还活着，按进程号的陈旧锁清理不会碰它，靠这份登记认出来回收。
 const abandonedLocks = new Set();
+// 记录本进程最近一次释放各把锁的时间与连续获取次数，防止单进程紧循环反复抢锁饿死其他等待进程。
+const recentReleases = new Map();
 
 function isLockRace(error, lock, removingStaging = false) {
   if (!lockRaceCodes.has(error.code) && !(removingStaging && error.code === 'ENOTEMPTY')) return false;
   return fs.statSync(path.dirname(lock), { throwIfNoEntry: false })?.isDirectory();
+}
+
+function lockIdentity(lock) {
+  try {
+    const stat = fs.lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+    if (!stat) return null;
+    return stat.ino > 0n
+      ? `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.size}`
+      : `stat:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+  } catch (error) {
+    if (isLockRace(error, lock)) return null;
+    throw error;
+  }
 }
 
 // Windows 上另一个进程刚读过锁时，删除也可能暂时失败。不要递归删除锁路径。
@@ -227,20 +247,37 @@ function clearStaleLock(lock) {
   try {
     fs.writeFileSync(breaker, '', { flag: 'wx' });
   } catch (error) {
-    if (isLockRace(error, lock)) return;
+    if (isLockRace(error, lock)) return 'contended';
     throw error;
   }
+  let status = 'contended';
+  let bodyError;
   try {
     const [pid, token] = fs.readFileSync(lock, 'utf8').trim().split(/\s+/);
     if (abandonedLocks.has(token) || !processIsAlive(Number(pid))) {
       fs.rmSync(lock);
       abandonedLocks.delete(token);
+      status = 'cleared';
+    } else {
+      status = 'alive';
     }
   } catch (error) {
-    if (!isLockRace(error, lock)) throw error;
+    if (!isLockRace(error, lock)) {
+      bodyError = error;
+      throw error;
+    }
   } finally {
-    removeWithRetry(() => breaker);
+    if (bodyError) {
+      try {
+        removeWithRetry(() => breaker);
+      } catch {
+        // 主错误优先
+      }
+    } else {
+      removeWithRetry(() => breaker);
+    }
   }
+  return status;
 }
 
 // 硬链接一旦成功就已持锁，暂存目录交回给持锁者清理，不能把清理失败当作未取得锁。
@@ -249,12 +286,17 @@ function publishLock(lock, payload) {
   fs.mkdirSync(staging, { mode: 0o700 });
   try {
     const pending = path.join(staging, 'pending');
-    fs.writeFileSync(pending, payload, { flag: 'wx', flush: true });
+    // 锁文件只在存活进程间互斥，内核页缓存对本机全部进程立即可见，不需要每次建锁都刷盘。
+    fs.writeFileSync(pending, payload, { flag: 'wx' });
     const snap = fs.lstatSync(pending, { bigint: true }); // 硬链接出来的锁与它是同一个节点：链接之前就拿到节点号
     fs.linkSync(pending, lock);
     return { staging, snap };
   } catch (error) {
-    removeWithRetry(() => locateOwned(staging), { recursive: true });
+    try {
+      removeWithRetry(() => locateOwned(staging), { recursive: true });
+    } catch (cleanupError) {
+      if (!isLockRace(cleanupError, staging, true)) throw cleanupError;
+    }
     throw error;
   }
 }
@@ -283,7 +325,23 @@ export function withFileLock(file, run, timeoutMs = 10_000, label = '账本') {
       throw error;
     }
   };
-  for (let waitMs = lockGraceMs; ; waitMs = Math.min(waitMs * 2, 50)) {
+
+  let consecutive = 0;
+  const previous = recentReleases.get(lock);
+  const enterNow = performance.now();
+  if (previous && enterNow >= previous.at && enterNow - previous.at < rapidReacquireWindowMs) {
+    consecutive = previous.streak + 1;
+    // 本进程紧循环连抢同一把锁且锁当前空闲时短暂让出一次窗口，避免把其他退避中的进程饿死。
+    if (consecutive >= rapidReacquireStreakLimit && !fs.existsSync(lock) && deadline - enterNow > rapidReacquireYieldMs * 4) {
+      Atomics.wait(sleeper, 0, 0, rapidReacquireYieldMs);
+      consecutive = 0;
+    }
+  }
+
+  let observedKey = null;
+  let nextStaleCheckAt = performance.now() + lockGraceMs;
+  let firstWait = true;
+  for (let waitMs = lockGraceMs; ; ) {
     if (!fs.existsSync(lock)) {
       try {
         held = publishLock(lock, payload);
@@ -304,11 +362,37 @@ export function withFileLock(file, run, timeoutMs = 10_000, label = '账本') {
         held = undefined;
       }
     }
-    const remaining = deadline - performance.now();
+    const now = performance.now();
+    const remaining = deadline - now;
     if (remaining <= 0) throw Object.assign(new Error(`等待${label}锁 ${lock} 超时：另一个进程正持有它，或锁所在目录不可写。`), { code: 'ETIMEDOUT' });
-    Atomics.wait(sleeper, 0, 0, Math.min(waitMs, remaining));
-    // 短临界区先留给持锁者释放，不急着读 PID 或抢 .break。
-    if (remaining >= lockGraceMs && fs.existsSync(lock)) clearStaleLock(lock);
+    const key = lockIdentity(lock);
+    if (key !== observedKey) {
+      observedKey = key;
+      nextStaleCheckAt = now + lockGraceMs;
+      if (!firstWait) waitMs = Math.min(waitMs, lockGraceMs);
+    }
+    const stepMs = firstWait
+      ? Math.min(lockGraceMs, remaining)
+      : Math.min(Math.max(2, Math.round(waitMs * (0.5 + Math.random() * 0.5))), remaining);
+    Atomics.wait(sleeper, 0, 0, stepMs);
+    firstWait = false;
+    waitMs = Math.min(waitMs + 4, lockMaxBackoffMs);
+    const afterWait = performance.now();
+    // 短临界区先留给持锁者释放，不急着读 PID 或抢 .break；同一把已确认存活的锁按 staleRecheckMs 节流复核，减少 Windows 句柄争用。
+    if (afterWait >= nextStaleCheckAt && deadline - afterWait >= 0 && fs.existsSync(lock)) {
+      const afterKey = lockIdentity(lock);
+      if (afterKey && afterKey === observedKey) {
+        const probe = clearStaleLock(lock);
+        if (probe === 'alive') nextStaleCheckAt = performance.now() + staleRecheckMs;
+        else if (probe === 'cleared') {
+          observedKey = null;
+          nextStaleCheckAt = performance.now() + lockGraceMs;
+        }
+      } else {
+        observedKey = afterKey;
+        nextStaleCheckAt = afterWait + lockGraceMs;
+      }
+    }
   }
   // 临界区里目录还可能再被轮换：回调用它取「锁所在那一代」的目标路径，读写才落在自己锁住的目录里。
   const locked = () => {
@@ -329,6 +413,8 @@ export function withFileLock(file, run, timeoutMs = 10_000, label = '账本') {
     throw error;
   }
   release();
+  if (recentReleases.size > 64) recentReleases.clear();
+  recentReleases.set(lock, { at: performance.now(), streak: consecutive });
   return result;
 }
 

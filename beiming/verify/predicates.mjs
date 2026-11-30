@@ -2,6 +2,7 @@
 // 登记表只有 kernel/contracts/predicates/predicates.json 一张；floor 的六条 expr 也从那里读，不在这里另抄一份。
 // 帧号一律是全片帧号（整数帧）；像素原点在左上角；响度单位 LUFS，真峰值单位 dBTP。
 import { readFileSync } from 'node:fs';
+import { isBox, isSize } from './l2.mjs';
 
 const isObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const objectsIn = (v) => (Array.isArray(v) ? v.filter(isObj) : []);
@@ -292,8 +293,6 @@ export function shotConformance(shot, measured = {}) {
 const inRange = (f, r) => f >= r[0] && f < r[1];
 const sampledIn = (measured, r) => objectsIn(measured.frames).filter((x) => Number.isInteger(x.frame) && inRange(x.frame, r)).sort((a, b) => a.frame - b.frame);
 const metaEntity = (meta, name) => objectsIn(meta?.entities).find((e) => e.name === name) ?? null;
-const isBox = (b) => Array.isArray(b) && b.length === 4 && b.every((x) => typeof x === 'number' && Number.isFinite(x));
-const isSize = (s) => Array.isArray(s) && s.length === 2 && s.every((x) => typeof x === 'number' && x > 0);
 
 /** 片子描述里的文案：范围里的叠加层文字，帧号展开成整数 */
 export function copyOf(film, range) {
@@ -333,7 +332,11 @@ function cmpOk(value, cmp) {
   if (cmp.op === '<=') return value <= cmp.value;
   return value >= cmp.lo && value <= cmp.hi;
 }
-const cmpText = (cmp) => (!cmp ? '' : cmp.op === 'in' ? `in [${cmp.lo},${cmp.hi}]` : `${cmp.op} ${cmp.value}`);
+const cmpText = (cmp) => {
+  if (!cmp) return '';
+  if (cmp.op === 'in') return `in ${cmp.loInc === false ? '(' : '['}${cmp.lo},${cmp.hi}${cmp.hiInc === false ? ')' : ']'}`;
+  return `${cmp.op} ${cmp.value}`;
+};
 
 /** 半开区间 [from, to) 减去一批半开区间之后剩下的连续段 */
 function subtract(from, to, cuts) {
@@ -393,13 +396,11 @@ function framing(a, bound, film, measured, range, shots) {
   const rows = [];
   for (const { frame, name, meta, e } of entitySamples(bound.entity, measured, range, shots)) {
     let value;
-    if (isBox(e?.bbox2d) && isSize(meta.size) && meta.size.every(Number.isFinite)) {
+    if (isBox(e?.bbox2d) && isSize(meta.size)) {
       const [x0, y0, x1, y1] = e.bbox2d, [w, h] = meta.size;
-      if (x0 <= x1 && y0 <= y1) {
-        // 保留负边距：裁成 0 会把已经越界的实体判成恰好贴边。
-        value = { bbox_w: (x1 - x0) / w, bbox_h: (y1 - y0) / h,
-          margin_lr: Math.min(x0, w - x1) / w, margin_tb: Math.min(y0, h - y1) / h }[a.name];
-      }
+      // 保留负边距：裁成 0 会把已经越界的实体判成恰好贴边。
+      value = { bbox_w: (x1 - x0) / w, bbox_h: (y1 - y0) / h,
+        margin_lr: Math.min(x0, w - x1) / w, margin_tb: Math.min(y0, h - y1) / h }[a.name];
     }
     rows.push({ frame, entity: name, value });
   }
@@ -595,19 +596,30 @@ function noGhost(a, bound, film, m, range) {
   return missing ? missingReading(a) : pass(a.text, { cuts: want });
 }
 
+const FULL_COLOR_TAG = 'bt709/bt709/bt709/tv';
+const EXPECTED_COLOR_TUPLE = FULL_COLOR_TAG.split('/');
+
+function readColorTags(out) {
+  const parts = [
+    [out.colorSpace, out.color_space],
+    [out.colorPrimaries, out.color_primaries],
+    [out.colorTrc, out.colorTransfer, out.color_transfer],
+    [out.colorRange, out.color_range],
+  ];
+  const tuple = parts.map((aliases) => aliases.find((v) => v !== undefined));
+  const tupleOK = tuple.every((t, i) => t === EXPECTED_COLOR_TUPLE[i]);
+  const conflicting = parts.some((aliases, i) => aliases.some((v) => v !== undefined && v !== EXPECTED_COLOR_TUPLE[i]));
+  return { tuple, tupleOK, conflicting };
+}
+
 function encodedReadback(a, bound, film, m) {
   const out = m.output ?? {}, frames = film.output?.frames, fps = parseFps(film.output?.fps);
   const rate = fps && Number(fps.num) / Number(fps.den), duration = out.durationSec ?? out.duration;
-  const parts = [[out.colorSpace, out.color_space], [out.colorPrimaries, out.color_primaries],
-    [out.colorTrc, out.colorTransfer, out.color_transfer], [out.colorRange, out.color_range]];
-  const tuple = parts.map(aliases => aliases.find(v => v !== undefined));
-  const tag = 'bt709/bt709/bt709/tv', expected = tag.split('/');
+  const { tuple, tupleOK, conflicting } = readColorTags(out);
   const got = { colorTag: out.colorTag, colorTuple: tuple, frames: out.frames, durationSec: duration, truePeakDbtp: m.audio?.truePeakDbtp };
   // 全标签与分字段若同时出现，不允许互相矛盾；单个 bt709 绝非完整读回。
-  const tupleOK = tuple.every((t, i) => t === expected[i]);
-  const conflicting = parts.some((aliases, i) => aliases.some(v => v !== undefined && v !== expected[i]));
-  if (conflicting || !(out.colorTag === tag || tupleOK && (out.colorTag == null || out.colorTag === 'bt709'))) {
-    return repair(a, got, null, `编码后四个色彩标签为 ${tag}`, '编码时设置 BT.709 矩阵、原色、传递函数与 tv 范围，再用 ffprobe 读回。');
+  if (conflicting || !(out.colorTag === FULL_COLOR_TAG || tupleOK && (out.colorTag == null || out.colorTag === DELIVERY_COLOR_TAG))) {
+    return repair(a, got, null, `编码后四个色彩标签为 ${FULL_COLOR_TAG}`, '编码时设置 BT.709 矩阵、原色、传递函数与 tv 范围，再用 ffprobe 读回。');
   }
   if (!Number.isSafeInteger(frames) || frames <= 0 || out.frames !== frames) {
     const frame = Number.isSafeInteger(out.frames) && out.frames >= 0 && out.frames < frames ? out.frames : null;
@@ -645,8 +657,14 @@ const EVALUATORS = {
       if (!matches) bad.push('fps');
     }
     if (want.frames !== undefined && got.frames !== want.frames) bad.push('frames');
-    if (got.colorTag !== DELIVERY_COLOR_TAG) bad.push('colorTag');
-    const expected = `成片 ${want.width}x${want.height} 像素、${typeof want.fps === 'number' ? want.fps : film.output.fps} 帧每秒、${want.frames} 帧、色彩标签 ${DELIVERY_COLOR_TAG}`;
+    const { tupleOK, conflicting } = readColorTags(out);
+    const colorTagOK = !conflicting && (
+      out.colorTag === DELIVERY_COLOR_TAG
+      || out.colorTag === FULL_COLOR_TAG
+      || (tupleOK && out.colorTag == null)
+    );
+    if (!colorTagOK) bad.push('colorTag');
+    const expected = `成片 ${want.width}x${want.height} 像素、${typeof want.fps === 'number' ? want.fps : film.output.fps} 帧每秒、${want.frames} 帧、色彩标签 ${DELIVERY_COLOR_TAG} 或 ${FULL_COLOR_TAG}`;
     // 帧数对不上时的反例帧：成片短了，是缺的第一帧；成片长了，全片帧号里没有对应的帧，不给
     const shortAt = bad.includes('frames') && Number.isInteger(got.frames) && got.frames >= 0 && got.frames < want.frames ? got.frames : null;
     if (bad.length) return fail(a.text, { ...got, mismatched: bad }, shortAt, expected);
@@ -718,6 +736,7 @@ const EVALUATORS = {
         if (!isSize(meta.size) || !isBox(e.bbox2d)) return fail(a.text, { entity: name, shot: shot.id }, frame, '元数据带 size [宽, 高] 和实体的 bbox2d [x0, y0, x1, y1]（像素）');
         const [w, h] = meta.size;
         const m = Math.min(e.bbox2d[0] / w, e.bbox2d[1] / h, (w - e.bbox2d[2]) / w, (h - e.bbox2d[3]) / h);
+        if (!Number.isFinite(m)) return fail(a.text, { entity: name, shot: shot.id }, frame, '元数据带 size [宽, 高] 和实体的 bbox2d [x0, y0, x1, y1]（像素）');
         inShot++;
         if (m < worst) worst = m;
         if (m < margin) return fail(a.text, { entity: name, margin: m }, frame, `${name} 四边留 ${margin}（画幅的比例）`);
@@ -911,20 +930,138 @@ const SPATIAL = ['inside_frame', 'visible'];
 const ENTITY_NAME_RE = /^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*$/;
 const SHOT_ID_RE = /^[a-z][a-z0-9-]*$/;
 
-/** 两条同名断言比松紧：b 比 a 松就返回原因，否则 null。只比阈值（比较）和数值型的命名参数 margin */
-function loosened(a, b) {
-  const target = (x) => JSON.stringify(x.args.filter((g) => g.value.kind !== 'number').map((g) => g.value));
-  if (a.name !== b.name || target(a) !== target(b)) return null;
-  if (a.cmp && !b.cmp) return `去掉了比较 ${cmpText(a.cmp)}`;
-  if (a.cmp && b.cmp) {
-    if (a.cmp.op !== b.cmp.op) return `比较从 ${cmpText(a.cmp)} 改成了 ${cmpText(b.cmp)}`;
-    if (a.cmp.op === '>=' && b.cmp.value < a.cmp.value) return `下限从 ${a.cmp.value} 降到 ${b.cmp.value}`;
-    if (a.cmp.op === '<=' && b.cmp.value > a.cmp.value) return `上限从 ${a.cmp.value} 升到 ${b.cmp.value}`;
-    if (a.cmp.op === 'in' && (b.cmp.lo < a.cmp.lo || b.cmp.hi > a.cmp.hi)) return `区间从 [${a.cmp.lo},${a.cmp.hi}] 放宽到 [${b.cmp.lo},${b.cmp.hi}]`;
+const DEFAULT_CMP = {
+  at_rest: atMost(0.0001),
+  highlight_clip_ratio: atMost(0.02),
+  luma_p99: atMost(0.98),
+  in_focus: atMost(2),
+  no_ghost: atMost(0.15),
+  noise_residual: atMost(DEFAULT_MAX_NOISE_RESIDUAL),
+  alias_edge: atMost(DEFAULT_MAX_ALIAS_EDGE),
+  bbox_w: { op: 'in', lo: 0, hi: 1 },
+  bbox_h: { op: 'in', lo: 0, hi: 1 },
+  margin_lr: { op: 'in', lo: 0, hi: 1 },
+  margin_tb: { op: 'in', lo: 0, hi: 1 },
+};
+const THRESHOLD_PARAM = {
+  inside_frame: { name: 'margin', index: 1, dir: 'min', def: 0 },
+  no_intersect: { name: 'tol', index: 2, dir: 'max', def: 0, distance: true },
+  contact: { name: 'max', index: 2, dir: 'max', distance: true },
+  fx_visible: { name: 'minArea', index: 1, dir: 'min' },
+};
+
+const NON_NEGATIVE = { lo: 0, loInc: true, hi: Infinity, hiInc: false };
+const UNIT_INTERVAL = { lo: 0, loInc: true, hi: 1, hiInc: true };
+// 边距取两侧较小值再归一化：包围盒有序时最大是 0.5，出画时为负
+const AT_MOST_HALF = { lo: -Infinity, loInc: false, hi: 0.5, hiInc: true };
+const UNBOUNDED = { lo: -Infinity, loInc: false, hi: Infinity, hiInc: false };
+const VALUE_DOMAIN = {
+  at_rest: NON_NEGATIVE,
+  luma_p99: NON_NEGATIVE,
+  in_focus: NON_NEGATIVE,
+  noise_residual: NON_NEGATIVE,
+  alias_edge: NON_NEGATIVE,
+  bbox_w: NON_NEGATIVE,
+  bbox_h: NON_NEGATIVE,
+  highlight_clip_ratio: UNIT_INTERVAL,
+  no_ghost: UNIT_INTERVAL,
+  visible: UNIT_INTERVAL,
+  margin_lr: AT_MOST_HALF,
+  margin_tb: AT_MOST_HALF,
+};
+// 这两条量的是整片读数，声明在哪个帧段都是同一个数，比松紧时不看帧段
+const FILM_WIDE = new Set(['true_peak', 'loudness']);
+
+/** 把比较条件换算成带开闭端点的实数区间；结合谓词自然值域补全单侧比较的隐含端点，无法识别或空区间返回 null */
+function cmpInterval(cmp, name) {
+  if (!isObj(cmp)) return null;
+  const dom = Object.hasOwn(VALUE_DOMAIN, name) ? VALUE_DOMAIN[name] : UNBOUNDED;
+  let iv = null;
+  if (cmp.op === '<=' && Number.isFinite(cmp.value)) iv = { lo: dom.lo, loInc: dom.loInc, hi: cmp.value, hiInc: true };
+  else if (cmp.op === '<' && Number.isFinite(cmp.value)) iv = { lo: dom.lo, loInc: dom.loInc, hi: cmp.value, hiInc: false };
+  else if (cmp.op === '>=' && Number.isFinite(cmp.value)) iv = { lo: cmp.value, loInc: true, hi: dom.hi, hiInc: dom.hiInc };
+  else if (cmp.op === '>' && Number.isFinite(cmp.value)) iv = { lo: cmp.value, loInc: false, hi: dom.hi, hiInc: dom.hiInc };
+  else if (cmp.op === '==' && Number.isFinite(cmp.value)) iv = { lo: cmp.value, loInc: true, hi: cmp.value, hiInc: true };
+  else if (cmp.op === 'in' && Number.isFinite(cmp.lo) && Number.isFinite(cmp.hi) && cmp.lo <= cmp.hi) {
+    iv = { lo: cmp.lo, loInc: cmp.loInc !== false, hi: cmp.hi, hiInc: cmp.hiInc !== false };
   }
-  const marginOf = (x) => x.args.find((g) => g.name === 'margin' || (g.name === null && x.name === 'inside_frame' && g.value.kind === 'number'))?.value.value;
-  const ma = marginOf(a), mb = marginOf(b);
-  if (ma !== undefined && (mb === undefined || mb < ma)) return `margin 从 ${ma} 降到 ${mb ?? 0}`;
+  if (!iv) return null;
+  // 与值域取交集：超出值域的那一截取不到，不算放宽
+  if (iv.lo < dom.lo || (iv.lo === dom.lo && !dom.loInc)) { iv.lo = dom.lo; iv.loInc = dom.loInc; }
+  if (iv.hi > dom.hi || (iv.hi === dom.hi && !dom.hiInc)) { iv.hi = dom.hi; iv.hiInc = dom.hiInc; }
+  if (iv.lo > iv.hi || (iv.lo === iv.hi && (!iv.loInc || !iv.hiInc))) return null;
+  return iv;
+}
+
+/** 按允许区间包含关系判断 cb 是否比 ca 更松（含开闭端点语义） */
+function cmpLoosened(ca, cb, name) {
+  const ia = cmpInterval(ca, name), ib = cmpInterval(cb, name);
+  if (!ia || !ib) return `比较从 ${cmpText(ca)} 改成了 ${cmpText(cb)}`;
+  const loLoose = ib.lo < ia.lo || (ib.lo === ia.lo && ib.loInc && !ia.loInc);
+  const hiLoose = ib.hi > ia.hi || (ib.hi === ia.hi && ib.hiInc && !ia.hiInc);
+  if (!loLoose && !hiLoose) return null;
+  if (ca.op === cb.op) {
+    if (ca.op === '>=' || ca.op === '>') return `下限从 ${ca.value} 降到 ${cb.value}`;
+    if (ca.op === '<=' || ca.op === '<') return `上限从 ${ca.value} 升到 ${cb.value}`;
+    if (ca.op === 'in') return `区间从 ${cmpText(ca).slice(3)} 放宽到 ${cmpText(cb).slice(3)}`;
+  }
+  return `允许区间从 ${cmpText(ca)} 放宽到 ${cmpText(cb)}`;
+}
+
+/** 解析防削弱守卫使用的帧段半开区间 [from, to)；全片、未知或无法确定时返回 null */
+function guardScopeRange(scope, film) {
+  if (!isObj(scope) || scope.kind === 'all') return null;
+  if (scope.kind === 'shot' && shotsOf(film).filter((x) => x.id === scope.id).length !== 1) return null;
+  if (scope.kind === 'time' && typeof scope.expr === 'string') {
+    const m = scope.expr.match(/^event\(([a-z][a-z0-9-]*)\)/);
+    if (m && objectsIn(film?.events).filter((e) => e.id === m[1]).length !== 1) return null;
+  }
+  const r = scopeRange(scope, film);
+  if (!Array.isArray(r) || r.length !== 2 || !Number.isInteger(r[0]) || !Number.isInteger(r[1]) || r[0] < 0 || r[0] >= r[1]) return null;
+  return r;
+}
+
+/** 两条断言的适用帧段是否有交集；任一方为全片或无法解析时保守视为重叠 */
+function scopesOverlap(sa, sb, film) {
+  const ra = guardScopeRange(sa, film);
+  const rb = guardScopeRange(sb, film);
+  if (!ra || !rb) return true;
+  return ra[0] < rb[1] && rb[0] < ra[1];
+}
+
+/** 两条同名断言比松紧：b 比 a 松就返回原因，否则 null。只在适用帧段有重叠时比较默认/显式阈值与数值型门限参数 */
+function loosened(a, b, film) {
+  const tp = Object.hasOwn(THRESHOLD_PARAM, a.name) ? THRESHOLD_PARAM[a.name] : null;
+  const isThresholdArg = (arg, i) => Boolean(tp && (arg.name === tp.name || (arg.name === null && i === tp.index && arg.value.kind === 'number')));
+  const target = (x) => {
+    const kept = x.args.filter((g, i) => !isThresholdArg(g, i)).map((g) => g.value);
+    if (x.name === 'no_intersect' || x.name === 'contact') return JSON.stringify(kept.map((v) => JSON.stringify(v)).sort());
+    return JSON.stringify(kept);
+  };
+  if (a.name !== b.name || target(a) !== target(b)) return null;
+  if (!FILM_WIDE.has(a.name) && !scopesOverlap(a.scope, b.scope, film)) return null;
+  const defCmp = Object.hasOwn(DEFAULT_CMP, a.name) ? DEFAULT_CMP[a.name] : null;
+  const ca = a.cmp ?? defCmp, cb = b.cmp ?? defCmp;
+  if (ca && !cb) return `去掉了比较 ${cmpText(ca)}`;
+  if (ca && cb) {
+    const why = cmpLoosened(ca, cb, a.name);
+    if (why) return why;
+  }
+  if (tp) {
+    const paramVal = (x) => {
+      const g = x.args.find((arg, i) => isThresholdArg(arg, i));
+      if (!g) return tp.def;
+      if (tp.distance) return g.value.unit && g.value.unit !== 'mm' ? NaN : g.value.value * (g.value.unit === 'mm' ? 0.001 : 1);
+      return g.value.value;
+    };
+    const va = paramVal(a), vb = paramVal(b);
+    if (va !== undefined) {
+      const unit = tp.distance ? ' m' : '';
+      if (vb === undefined || !Number.isFinite(vb)) return `${tp.name} 从 ${va}${unit} 被改成了无效值`;
+      if (tp.dir === 'min' && vb < va) return `${tp.name} 从 ${va}${unit} 降到 ${vb}${unit}`;
+      if (tp.dir === 'max' && vb > va) return `${tp.name} 从 ${va}${unit} 升到 ${vb}${unit}`;
+    }
+  }
   return null;
 }
 
@@ -977,7 +1114,7 @@ export function enforcePredicateFloor(film, templateOrQuestion = null, options =
           const theirs = typeof m.expr === 'string' ? splitItem(m.expr) : [];
           const why = splitItem(it.expr).map((t, k) => {
             const pa = parseAssertion(t), pb = parseAssertion(theirs[k] ?? '');
-            return pa.ok && pb.ok ? loosened(pa.assertion, pb.assertion) : `${t} 被改写`;
+            return pa.ok && pb.ok ? loosened(pa.assertion, pb.assertion, out) : `${t} 被改写`;
           }).find(Boolean);
           add(why && !why.endsWith('被改写') ? 'threshold-loosened' : 'base-removed', 'predicates/base', `${label} 第 ${i + 1} 条被改成 ${JSON.stringify(m.expr)}${why ? `：${why}` : ''}`, { hint: BASE_HINT });
         }
@@ -1017,7 +1154,7 @@ export function enforcePredicateFloor(film, templateOrQuestion = null, options =
     const p = typeof x === 'string' ? parseAssertion(x) : { ok: false };
     if (!p.ok) continue;
     for (const b of baseAssertions) {
-      const why = loosened(b, p.assertion);
+      const why = loosened(b, p.assertion, out);
       if (why) loose.push({ x, message: `追加的 ${x} 比 base 的 ${b.text} 松：${why}` });
     }
   }
@@ -1032,20 +1169,36 @@ export function enforcePredicateFloor(film, templateOrQuestion = null, options =
   rawShots.forEach((shot, i) => {
     if (!isObj(shot) || typeof shot.id !== 'string' || !SHOT_ID_RE.test(shot.id)) { add('role-missing', 'shots', `shots 第 ${i + 1} 项不是带合法 id 的镜头，角色核不了`); return; }
     const r = isObj(shot.roles) ? shot.roles : {};
+    const limited = shotConformance(shot) === 'limited';
+    const known = Object.hasOwn(entities, shot.id) && Array.isArray(entities[shot.id]) ? entities[shot.id] : null;
     for (const role of roles) {
       const v = r[role];
       if (!Object.hasOwn(r, role)) { add('role-missing', `shots/${shot.id}/roles`, `镜头 ${shot.id} 缺角色 ${role}`); continue; }
       const empty = role === 'hero' ? typeof v !== 'string' || !v.trim() : !Array.isArray(v) || v.length === 0;
-      if (empty && role === 'hero') add('hero-unbound', `shots/${shot.id}/roles/hero`, `镜头 ${shot.id} 的 hero 绑到了空值`);
-      else if (empty) add('role-missing', `shots/${shot.id}/roles/${role}`, `镜头 ${shot.id} 的 ${role} 留空`);
+      if (empty && role === 'hero') { add('hero-unbound', `shots/${shot.id}/roles/hero`, `镜头 ${shot.id} 的 hero 绑到了空值`); continue; }
+      if (empty) { add('role-missing', `shots/${shot.id}/roles/${role}`, `镜头 ${shot.id} 的 ${role} 留空`); continue; }
+      const at = `shots/${shot.id}/roles/${role}`;
+      if (role === 'hero') {
+        if (!ENTITY_NAME_RE.test(v)) { add('hero-unbound', at, `镜头 ${shot.id} 的 hero「${v}」不是合法的实体名`); continue; }
+        if (limited) continue;
+        if (!known) unverified.push({ path: at, message: `镜头 ${shot.id} 没给构建交出的实体表（options.entities），hero「${v}」存不存在核不了` });
+        else if (!known.includes(v)) add('hero-unbound', at, `镜头 ${shot.id} 的 hero「${v}」不在构建交出的实体里`);
+        continue;
+      }
+      const validNames = [];
+      for (let k = 0; k < v.length; k++) {
+        const item = Object.hasOwn(v, k) ? v[k] : undefined;
+        if (typeof item !== 'string' || !item.trim()) add('role-missing', at, `镜头 ${shot.id} 的 ${role} 第 ${k + 1} 项绑到了空值`);
+        else if (!ENTITY_NAME_RE.test(item)) add('role-missing', at, `镜头 ${shot.id} 的 ${role}「${item}」不是合法的实体名`);
+        else validNames.push(item);
+      }
+      if (!limited && validNames.length) {
+        if (!known) unverified.push({ path: at, message: `镜头 ${shot.id} 没给构建交出的实体表（options.entities），${role} 实体存不存在核不了` });
+        else for (const item of validNames) {
+          if (!known.includes(item)) add('role-missing', at, `镜头 ${shot.id} 的 ${role}「${item}」不在构建交出的实体里`);
+        }
+      }
     }
-    if (typeof r.hero !== 'string' || !r.hero.trim()) return;
-    const at = `shots/${shot.id}/roles/hero`;
-    if (!ENTITY_NAME_RE.test(r.hero)) { add('hero-unbound', at, `镜头 ${shot.id} 的 hero「${r.hero}」不是合法的实体名`); return; }
-    if (shotConformance(shot) === 'limited') return;
-    const known = Object.hasOwn(entities, shot.id) && Array.isArray(entities[shot.id]) ? entities[shot.id] : null;
-    if (!known) unverified.push({ path: at, message: `镜头 ${shot.id} 没给构建交出的实体表（options.entities），hero「${r.hero}」存不存在核不了` });
-    else if (!known.includes(r.hero)) add('hero-unbound', at, `镜头 ${shot.id} 的 hero「${r.hero}」不在构建交出的实体里`);
   });
   if (!rawShots.length) add('role-missing', 'shots', '片子没有镜头，角色核不了');
   return { ok: violations.length === 0 && unverified.length === 0, violations, unverified, film: out, items };

@@ -523,5 +523,72 @@ class PrecisionSyncAndKinematics(unittest.TestCase):
         self.assertLessEqual(abs(m_slash['deltaMs']), 3.5)
 
 
+class SilenceAtFilmEnd(unittest.TestCase):
+    """--silence 查片尾：末段没写结束时间（节拍表记成无穷大）时查到片尾、不崩溃；片尾的响声不因为窗口算法被放过。"""
+
+    def setUp(self):
+        self.td = H.tmpdir('cue-sil-end')
+
+    def tearDown(self):
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    def film(self, *args, tail_db=-45.0, notes=(1.0,), b_t0=2.0, b_t1=None, pulse_ms=0, dur=4.0, frames=None, pad_ms=0):
+        import numpy as np
+        n = int(b_t0 * H.SR)
+        mono = np.random.default_rng(11).standard_normal(int(4.0 * H.SR))
+        mono[:n] *= 10.0 ** (-12.0 / 20.0)
+        mono[n:] *= 10.0 ** (tail_db / 20.0)
+        if pulse_ms:
+            mono[-int(pulse_ms * H.SR / 1000):] = 0.9
+        mono = np.concatenate([mono, np.full(int(pad_ms * H.SR / 1000), 0.9)])      # 混音比成片多出来的一截（封装时截掉）
+        if frames:
+            H.film_json(self.td, frames=frames, fps=FPS)
+        H.write_wav(os.path.join(self.td, 'out', 'mix.wav'), np.stack([mono, mono], axis=1))
+        B = {'id': 'B', 't0': b_t0, 'bpm': 120, 'meter': 4}
+        if b_t1 is not None:
+            B['t1'] = b_t1
+        tl = {'fps': FPS, 'secs': [{'id': 'A', 't0': 0.0, 'bpm': 120, 'meter': 4}, B], 't': {'hit1': 1.0}}
+        if dur is not None:
+            tl['dur'] = dur
+        write(os.path.join(self.td, 'timeline.json'), tl)
+        write(os.path.join(self.td, 'events.json'), {'dur': 4.0, 'ev': [{'t': 1.0, 'type': 'hit', 'cue': 'hit1'}]})
+        write(os.path.join(self.td, 'out', 'score_onsets.json'), {'onsets': {'hit1': 1.0}, 'notes': list(notes)})
+        rep = os.path.join(self.td, 'rep.json')
+        r, env = cuecheck(self.td, '--silence', 'B', '--report', rep, *args)
+        self.assertIn(r.returncode, (0, 4), r.stdout + r.stderr[-800:])
+        return r.returncode, H.read_json(rep)['silences'][0]
+
+    def test_open_ended_last_section(self):
+        import math
+        code, sil = self.film()
+        self.assertEqual((code, sil['id'], sil['t0'], sil['t1'], sil['noteOnsets'], sil['status']), (0, 'B', 2.0, 4.0, 0, 'pass'))
+        self.assertTrue(all(math.isfinite(sil[k]) for k in ('t0', 't1', 'rmsDb', 'filmRmsDb', 'afterDb')))
+        self.assertEqual(self.film(dur=None)[0], 0, '时间表没写片长')
+        self.assertEqual(self.film(dur=3.0)[1]['t1'], 4.0, '时间表的片长比混音短（旧的）：仍查到混音末尾')
+        self.assertEqual(self.film(dur=3.0, pulse_ms=19)[0], 4, '时间表片长之后、混音里的响声会进成片')
+
+    def test_open_ended_last_section_stops_at_the_film_end(self):
+        code, sil = self.film(frames=96, pad_ms=40)
+        self.assertEqual((code, sil['t1']), (0, 4.0), '混音多出来的 40 毫秒封装时截掉，不算片尾')
+        self.assertEqual(self.film(frames=96, pad_ms=40, pulse_ms=19)[0], 4, '成片最后 19 毫秒的响声不被多出来的那截冲淡')
+        self.assertEqual(self.film(frames=96, pad_ms=40, notes=(1.0, 4.01))[0], 0, '成片之外的音符起音不算段内')
+        self.assertEqual(self.film(notes=(1.0, 3.0))[0], 4, '段内有音符起音')
+        self.assertEqual(self.film(tail_db=-12.0)[0], 4, '片尾一直很响')
+        self.assertEqual(self.film(pulse_ms=19)[0], 4, '最后 19 毫秒的响声：后面没有下一段，不留收尾 20 毫秒')
+
+    def test_explicit_end_past_the_mix_still_hears_the_tail(self):
+        self.assertEqual(self.film(b_t1=4.25)[0], 0)
+        self.assertEqual(self.film(b_t1=4.25, pulse_ms=19)[0], 4, '段末写在混音之后：取样窗先按原段界算，再由混音长度截')
+
+    def test_section_too_short_to_sample_fails(self):
+        for tail_db in (-12.0, -45.0):
+            code, sil = self.film(tail_db=tail_db, b_t0=3.75)
+            self.assertEqual((code, sil['status']), (4, 'fail'), tail_db)
+            self.assertIn('取不到样本', sil['problems'][0])
+        code, sil = self.film('--breath', b_t0=4.0, b_t1=4.5)
+        self.assertEqual((code, sil['status']), (4, 'fail'), '挂留呼吸口径同样：混音之外的段取不到样本')
+        self.assertIn('取不到样本', '；'.join(sil['problems']))
+
+
 if __name__ == '__main__':
     unittest.main()
