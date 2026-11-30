@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  Scheduler,
   createRemoteJobHandler,
   dispatchRemoteJob,
   loadQueue,
@@ -1036,5 +1037,297 @@ test('dispatchRemoteJob：runner 与 cliPath 在 signal 中止后退出 0 均须
     } finally {
       cleanupCli();
     }
+  }
+});
+
+test('远程执行器取消或抢占时：停止确认窗口内回报的 GPU 秒与 Opus token 必须原样保留到账本', async t => {
+  // 1) 取消场景：执行器收到中止信号后抛出带 cost（12 GPU 秒、345 Opus token）的错误，账本必须保留两项用量
+  const wsCancel = makeWorkspace(t);
+  let cancelStarted;
+  const cancelReady = new Promise(resolve => { cancelStarted = resolve; });
+  const queueCancel = loadQueue(wsCancel.root, {
+    handlers: {
+      remote: createRemoteJobHandler({
+        runner: (_plan, { signal }) => new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            reject(Object.assign(new Error('远端已停止'), {
+              cost: { gpuSeconds: 12, tokensByTier: { opus: 345 } },
+            }));
+          }, { once: true });
+          cancelStarted();
+        }),
+      }),
+    },
+  });
+
+  const jCancel = queueCancel.enqueue({
+    kind: 'draft',
+    handler: 'remote',
+    rev: 0,
+    payload: { machine: 'rtx', commit: SHA_A, command: ['node', 'render.mjs'] },
+  });
+  const runningCancel = queueCancel.runJob(jCancel.id);
+  await cancelReady;
+  const canceled = await queueCancel.cancelJob(jCancel.id);
+  await runningCancel;
+  assert.equal(canceled.status, 'canceled');
+
+  const cancelLedger = queueCancel.readLedger();
+  assert.equal(cancelLedger.length, 1);
+  assert.equal(cancelLedger[0].jobId, jCancel.id);
+  assert.equal(cancelLedger[0].attempt, 1);
+  assert.equal(cancelLedger[0].status, 'canceled');
+  assert.equal(cancelLedger[0].gpuKnown, true);
+  assert.equal(cancelLedger[0].gpuSeconds, 12);
+  assert.equal(cancelLedger[0].tokensByTier.opus, 345);
+  assert.equal(cancelLedger[0].totalTokens, 345);
+
+  // 2) 抢占场景：第 1 轮在收到抢占中止后以 resolve 返回带 cost（12 GPU 秒、345 Opus token），第 2 轮重跑成功；账本两轮用量均须保留
+  const wsPreempt = makeWorkspace(t);
+  const scheduler = new Scheduler({ totalMB: 1000, previewReserveMB: 100 });
+  let preemptStarted;
+  const preemptReady = new Promise(resolve => { preemptStarted = resolve; });
+  let attemptCount = 0;
+  const queuePreempt = loadQueue(wsPreempt.root, {
+    scheduler,
+    handlers: {
+      remote: createRemoteJobHandler({
+        runner: (_plan, { signal }) => {
+          attemptCount += 1;
+          if (attemptCount === 1) {
+            return new Promise(resolve => {
+              signal.addEventListener('abort', () => {
+                resolve({ ok: false, exitCode: 130, cost: { gpuSeconds: 12, tokensByTier: { opus: 345 } } });
+              }, { once: true });
+              preemptStarted();
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            exitCode: 0,
+            cost: { gpuSeconds: 2, tokensByTier: { haiku: 10 }, renderedFrames: 4, deliveredFrames: 4 },
+          });
+        },
+      }),
+      fast: async () => ({ ok: true, cost: { gpuSeconds: 1, renderedFrames: 1, deliveredFrames: 1 } }),
+    },
+  });
+
+  const jDraft = queuePreempt.enqueue({
+    kind: 'draft',
+    vramMB: 900,
+    handler: 'remote',
+    rev: 0,
+    payload: { machine: 'rtx', commit: SHA_A, command: ['node', 'render.mjs'] },
+  });
+  const jFinal = queuePreempt.enqueue({
+    kind: 'final',
+    vramMB: 900,
+    handler: 'fast',
+    rev: 0,
+  });
+  const draftPromise = queuePreempt.runJob(jDraft.id);
+  await preemptReady;
+  const finalDone = await queuePreempt.runJob(jFinal.id);
+  const draftDone = await draftPromise;
+  assert.equal(finalDone.status, 'succeeded');
+  assert.equal(draftDone.status, 'succeeded');
+  assert.equal(draftDone.attempt, 2);
+
+  const preemptLedger = queuePreempt.readLedger();
+  const attempt1Row = preemptLedger.find(r => r.jobId === jDraft.id && r.attempt === 1);
+  const attempt2Row = preemptLedger.find(r => r.jobId === jDraft.id && r.attempt === 2);
+  assert.ok(attempt1Row, '被抢占的第 1 轮必须落账');
+  assert.equal(attempt1Row.status, 'stopped');
+  assert.equal(attempt1Row.gpuKnown, true);
+  assert.equal(attempt1Row.gpuSeconds, 12);
+  assert.equal(attempt1Row.tokensByTier.opus, 345);
+  assert.equal(attempt1Row.totalTokens, 345);
+  assert.ok(attempt2Row, '重跑成功的第 2 轮必须落账');
+  assert.equal(attempt2Row.status, 'succeeded');
+  assert.equal(attempt2Row.gpuSeconds, 2);
+  assert.equal(attempt2Row.tokensByTier.haiku, 10);
+});
+
+test('远程执行器超过停止确认时间仍未回报时标记待补账、不写零用量的行；取消后晚到的回报补进账本且只结算一次', async t => {
+  const workspace = makeWorkspace(t);
+  let started;
+  const ready = new Promise(resolve => { started = resolve; });
+  let releaseLate;
+  const queue = loadQueue(workspace.root, {
+    handlers: {
+      remote: createRemoteJobHandler({
+        runner: () => new Promise((_resolve, reject) => {
+          releaseLate = () => reject(Object.assign(new Error('晚到的停止回报'), {
+            cost: { gpuSeconds: 12, tokensByTier: { opus: 345 } },
+          }));
+          started();
+        }),
+      }),
+    },
+  });
+
+  const job = queue.enqueue({
+    kind: 'draft',
+    handler: 'remote',
+    rev: 0,
+    payload: { machine: 'rtx', commit: SHA_A, command: ['node', 'render.mjs'] },
+  });
+  const running = queue.runJob(job.id);
+  await ready;
+  const canceled = await raceWithHangSentinel(queue.cancelJob(job.id), 2000, '取消无响应执行器');
+  await running;
+
+  assert.equal(canceled.status, 'canceled');
+  const terminalEvent = canceled.events.find(e => e.attempt === 1 && e.type === 'canceled');
+  assert.ok(terminalEvent, '应存在取消终态事件');
+  assert.equal(terminalEvent.settlementPending, true, '超期未回报时终态事件必须标记 settlementPending: true');
+  assert.equal(terminalEvent.settlement, undefined, '待补账期间不得写入零用量结算载荷');
+  assert.deepEqual(queue.readLedger(), [], '待补账期间账本不得写入零用量假账');
+
+  // 作业已经结束、本进程不再持有它：晚到的回报改盘上的终态事件并补进账本
+  releaseLate();
+  assert.equal(await waitForCondition(() => queue.readLedger().length === 1, 2000), true, '晚到回报到达后应补写入账本');
+  queue.reconcileLedger();
+  const rows = queue.readLedger();
+  assert.equal(rows.length, 1, '同一轮绝不能重复结算');
+  assert.equal(rows[0].status, 'canceled');
+  assert.equal(rows[0].attempt, 1);
+  assert.equal(rows[0].gpuKnown, true);
+  assert.equal(rows[0].gpuSeconds, 12);
+  assert.equal(rows[0].tokensByTier.opus, 345);
+  const settledEvent = queue.getJob(job.id).events.find(e => e.attempt === 1 && e.type === 'canceled');
+  assert.equal(settledEvent.settlementPending, undefined, '补账完成后应清除待补账标记');
+  assert.equal(settledEvent.settlement.gpuSeconds, 12);
+  assert.equal(settledEvent.settlement.tokensByTier.opus, 345);
+
+  // 直接调用 dispatchRemoteJob：错误对象标记 settlementPending，晚到的回报由 pendingSettlement 交回
+  const ac = new AbortController();
+  let directStarted;
+  const directReady = new Promise(resolve => { directStarted = resolve; });
+  let finishDirect;
+  const directRun = dispatchRemoteJob(
+    { machine: 'rtx', commit: SHA_A, command: ['node', 'render.mjs'] },
+    {
+      signal: ac.signal,
+      runner: () => new Promise(resolve => {
+        finishDirect = resolve;
+        directStarted();
+      }),
+    },
+  );
+  directRun.catch(() => {});
+  await directReady;
+  ac.abort('canceled');
+  const directError = await raceWithHangSentinel(directRun.then(() => null, err => err), 2000, 'direct dispatchRemoteJob 待补账');
+  assert.equal(directError?.code, 'remote.aborted');
+  assert.equal(directError.settlementPending, true);
+  // 执行器停下后才正常返回，用量只写在运行记录里：照样取得到
+  finishDirect({ ok: true, exitCode: 0, manifest: { timing: { gpuSeconds: 7 } }, cost: { tokensByTier: { opus: 345 } } });
+  const late = await raceWithHangSentinel(directError.pendingSettlement, 2000, 'direct dispatchRemoteJob 晚到回报');
+  assert.equal(late.cost.gpuSeconds, 7);
+  assert.equal(late.cost.tokensByTier.opus, 345);
+});
+
+test('被抢占轮次的回报在下一轮运行期间晚到时：按作业轮次补账，不丢回报、不重复结算，也不被后续落盘冲掉', async t => {
+  const workspace = makeWorkspace(t);
+  const scheduler = new Scheduler({ totalMB: 1000, previewReserveMB: 100 });
+  let attempt1Started;
+  const attempt1Ready = new Promise(resolve => { attempt1Started = resolve; });
+  let attempt2Started;
+  const attempt2Ready = new Promise(resolve => { attempt2Started = resolve; });
+  let releaseLateAttempt1;
+  let releaseAttempt2;
+  let calls = 0;
+
+  const queue = loadQueue(workspace.root, {
+    scheduler,
+    handlers: {
+      remote: createRemoteJobHandler({
+        runner: () => {
+          calls += 1;
+          if (calls === 1) {
+            return new Promise((_resolve, reject) => {
+              releaseLateAttempt1 = () => reject(Object.assign(new Error('晚到的停止回报'), {
+                cost: { gpuSeconds: 12, tokensByTier: { opus: 345 } },
+              }));
+              attempt1Started();
+            });
+          }
+          return new Promise(resolve => {
+            releaseAttempt2 = () => resolve({
+              ok: true,
+              exitCode: 0,
+              cost: { gpuSeconds: 3, tokensByTier: { sonnet: 50 }, renderedFrames: 6, deliveredFrames: 6 },
+            });
+            attempt2Started();
+          });
+        },
+      }),
+      fast: async () => ({ ok: true, cost: { gpuSeconds: 1, renderedFrames: 1, deliveredFrames: 1 } }),
+    },
+  });
+
+  const jDraft = queue.enqueue({
+    kind: 'draft',
+    vramMB: 900,
+    handler: 'remote',
+    rev: 0,
+    payload: { machine: 'rtx', commit: SHA_A, command: ['node', 'render.mjs'] },
+  });
+  const jFinal = queue.enqueue({
+    kind: 'final',
+    vramMB: 900,
+    handler: 'fast',
+    rev: 0,
+  });
+
+  const draftPromise = queue.runJob(jDraft.id);
+  await attempt1Ready;
+  const finalDone = await raceWithHangSentinel(queue.runJob(jFinal.id), 2500, '抢占后高优作业完成');
+  assert.equal(finalDone.status, 'succeeded');
+  await raceWithHangSentinel(attempt2Ready, 2500, '第 2 轮开始');
+
+  // 晚到回报前：第 1 轮待补账，账本里没有第 1 轮的行
+  const beforeAttempt1Event = queue.getJob(jDraft.id).events.find(e => e.attempt === 1 && e.type === 'stopped');
+  assert.equal(beforeAttempt1Event?.settlementPending, true);
+  assert.equal(beforeAttempt1Event?.settlement, undefined);
+  assert.equal(queue.readLedger().filter(r => r.jobId === jDraft.id).length, 0);
+
+  // 第 2 轮还在跑时第 1 轮的回报到了：补齐第 1 轮的真实用量
+  releaseLateAttempt1();
+  const settled = await waitForCondition(
+    () => queue.readLedger().some(r => r.jobId === jDraft.id && r.attempt === 1),
+    2000,
+  );
+  assert.equal(settled, true, '晚到回报到达后应为第 1 轮补写入账本');
+
+  releaseAttempt2();
+  const draftDone = await raceWithHangSentinel(draftPromise, 2500, '重跑第 2 轮完成');
+  assert.equal(draftDone.status, 'succeeded');
+  assert.equal(draftDone.attempt, 2);
+
+  // 反复 reconcileLedger / readLedger 绝不产生重复结算行
+  queue.reconcileLedger();
+  queue.reconcileLedger();
+  const afterLedger = queue.readLedger();
+  const attempt1Rows = afterLedger.filter(r => r.jobId === jDraft.id && r.attempt === 1);
+  const attempt2Rows = afterLedger.filter(r => r.jobId === jDraft.id && r.attempt === 2);
+  assert.equal(attempt1Rows.length, 1, '同一作业第 1 轮绝不能重复结算');
+  assert.equal(attempt1Rows[0].status, 'stopped');
+  assert.equal(attempt1Rows[0].gpuKnown, true);
+  assert.equal(attempt1Rows[0].gpuSeconds, 12);
+  assert.equal(attempt1Rows[0].tokensByTier.opus, 345);
+  assert.equal(attempt1Rows[0].totalTokens, 345);
+  assert.equal(attempt2Rows.length, 1, '第 2 轮结算不受影响且不重复');
+  assert.equal(attempt2Rows[0].gpuSeconds, 3);
+  assert.equal(attempt2Rows[0].tokensByTier.sonnet, 50);
+
+  // 第 2 轮后续的落盘用的是内存里那份作业：补账不能被它冲掉
+  for (const job of [draftDone, queue.getJob(jDraft.id)]) {
+    const event = job.events.find(e => e.attempt === 1 && e.type === 'stopped');
+    assert.equal(event?.settlementPending, undefined, '补账完成后应清除待补账标记');
+    assert.equal(event?.settlement?.gpuSeconds, 12);
+    assert.equal(event?.settlement?.tokensByTier?.opus, 345);
   }
 });

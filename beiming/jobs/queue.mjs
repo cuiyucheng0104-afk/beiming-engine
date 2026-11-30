@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { atomicWrite, checkJobId, checkKeep, locateOwned, openWorkspace, processIsAlive, readText, safePath } from './workspace.mjs';
-import { appendSettlement, isPlainObject, prepareSettlement, quoteFromDraft, readJobLedger, summarizeJobLedger, withFileLock } from './ledger.mjs';
+import { appendSettlement, isPlainObject, measureDiskBytes, prepareSettlement, quoteFromDraft, readJobLedger, summarizeJobLedger, withFileLock } from './ledger.mjs';
 import { defaultScheduler } from './scheduler.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'canceled', 'stopped']);
@@ -285,11 +285,11 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
     return ids.map(id => readJob(id));
   }
 
-  function settlementDetails(job, status, { cost = {}, startedAt, ledgerError } = {}) {
+  function settlementDetails(job, status, { cost = {}, startedAt, ledgerError } = {}, attempt = job.attempt) {
     if (ledgerError !== undefined) return { ledgerError };
     try {
       if (!isPlainObject(cost)) throw new TypeError('执行器回报的 cost 必须是普通对象。');
-      const steps = job.steps.filter(step => step.attempt === job.attempt);
+      const steps = job.steps.filter(step => step.attempt === attempt);
       const settlement = prepareSettlement({
         // 中断恢复时只有已落盘的步骤耗时可用。
         wallMs: startedAt === undefined ? steps.reduce((ms, step) => ms + (step.durationMs ?? 0), 0) : performance.now() - startedAt,
@@ -297,7 +297,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         deliveredFrames: 0,
         workspaceDir: workspace.root,
         ...cost,
-        jobId: job.id, attempt: job.attempt, kind: job.request.kind, handler: job.handler, rev: job.snapshot.rev, status,
+        jobId: job.id, attempt, kind: job.request.kind, handler: job.handler, rev: job.snapshot.rev, status,
       });
       return { settlement };
     } catch (error) {
@@ -305,21 +305,39 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
     }
   }
 
-  function finishLocked(job, status, details, usage, locked) {
-    const ledger = settlementDetails(job, status, usage);
-    workspace.cleanupIntermediate(job.id, { keep: job.keep, status, attempt: job.attempt });
-    transition(job, status, { ...details, ...ledger });
-    // 终态首次可见后仍可能回写追加失败的诊断。重放领取前须等这一轮写完。
-    // 持锁期间作业目录被轮换的话，两次回写都落在锁所在的那一代目录里。
+  // 终态首次可见后仍可能回写追加失败的诊断。重放领取前须等这一轮写完。
+  // 持锁期间作业目录被轮换的话，两次回写都落在锁所在的那一代目录里。
+  function recordSettlement(job, event, ledger, locked) {
+    Object.assign(event, ledger);
     const write = () => saveUnderLock(job, locked);
     write();
     if (!ledger.settlement) return;
     try {
       appendSettlement(ledgerFile(), ledger.settlement);
     } catch (error) {
-      job.events.at(-1).ledgerError = message(error);
+      event.ledgerError = message(error);
       write();
     }
+  }
+
+  function finishLocked(job, status, details, usage, locked) {
+    // 执行器停下时没来得及回报用量：这一轮先不结算，终态事件标记待补账，账本里不写零用量的行。
+    const ledger = usage?.pending ? { settlementPending: true } : settlementDetails(job, status, usage);
+    workspace.cleanupIntermediate(job.id, { keep: job.keep, status, attempt: job.attempt });
+    transition(job, status, details);
+    recordSettlement(job, job.events.at(-1), ledger, locked);
+  }
+
+  // 待补账的轮次等到执行器的回报后结算一次：只认还带着待补账标记的终态事件，账本按作业轮次查重，同一轮不会结算两次。
+  // 本进程还在跑这个作业时，内存里那份才是准的，改它；否则改盘上的。
+  function settleLate(gen, id, attempt, usage) {
+    withGenLock(gen, locked => {
+      const job = findActiveForDir(path.dirname(locked()))?.job ?? readLockedJob(id, locked);
+      const event = job.events.find(item => item.attempt === attempt && terminal.has(item.type) && item.settlementPending === true);
+      if (!event) return;
+      delete event.settlementPending;
+      recordSettlement(job, event, settlementDetails(job, event.type, usage, attempt), locked);
+    });
   }
 
   function finish(job, status, details, usage, gen) {
@@ -348,18 +366,34 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         saveGen(job, currentGen);
         const startedAt = performance.now();
         const outcome = await executeAttempt(job, handler, lease.signal, currentGen);
-        const usage = { cost: outcome.cost, ledgerError: outcome.ledgerError, startedAt };
+        const usage = { cost: outcome.cost, ledgerError: outcome.ledgerError, startedAt, pending: outcome.settlementPending };
+        const finishAttempt = (status, details) => {
+          // 磁盘字节照旧在清理中间产物之前采样，留给补账用。
+          let diskBytes;
+          if (usage.pending) {
+            try {
+              diskBytes = measureDiskBytes(workspace.root);
+            } catch {}
+          }
+          finish(job, status, details, usage, currentGen);
+          if (typeof outcome.lateReport?.then !== 'function') return; // 没有回报通道：待补账标记一直留在终态事件上
+          const [gen, attempt] = [currentGen, job.attempt];
+          outcome.lateReport.then(report => {
+            const cost = report?.cost === undefined ? {} : report.cost;
+            settleLate(gen, job.id, attempt, { cost: isPlainObject(cost) && diskBytes !== undefined ? { diskBytes, ...cost } : cost, startedAt });
+          }).catch(() => {}); // 补账写不进去时标记留着；已写进终态事件的结算由 reconcileLedger 补进账本
+        };
         if (signal.aborted) {
-          finish(job, 'canceled', { reason: 'canceled' }, usage, currentGen);
+          finishAttempt('canceled', { reason: 'canceled' });
           return job;
         }
         if (lease.signal.reason !== 'preempted') {
           if (outcome.error !== undefined) job.error = outcome.error;
           if (outcome.result !== undefined) job.result = outcome.result;
-          finish(job, outcome.status, undefined, usage, currentGen);
+          finishAttempt(outcome.status);
           return job;
         }
-        finish(job, 'stopped', { reason: 'preempted' }, usage, currentGen);
+        finishAttempt('stopped', { reason: 'preempted' });
         const nextGen = withGenLock(currentGen, locked => {
           const claimedNext = claimUnderLock(job, job.attempt + 1, locked);
           try {
@@ -458,7 +492,9 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
       }
       return { status: 'succeeded', ...(result !== undefined && { result: jsonValue(result) }) };
     } catch (error) {
-      return { status: 'failed', error: message(error), cost: error?.cost };
+      // 执行器停下时还没回报用量：错误带 settlementPending，回报到了由 pendingSettlement 交回 { cost }。
+      return { status: 'failed', error: message(error), cost: error?.cost,
+        ...(error?.settlementPending === true && { settlementPending: true, lateReport: error.pendingSettlement }) };
     } finally {
       acceptingSteps = false;
       await Promise.allSettled(pending);
@@ -467,7 +503,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
 
   function launch(job, handler, gen) {
     const controller = new AbortController();
-    const record = { id: job.id, gen, controller, promise: null };
+    const record = { id: job.id, job, gen, controller, promise: null };
     const promise = Promise.resolve().then(() => execute(job, handler, controller.signal, record.gen)).finally(() => active.delete(record.gen.token));
     record.promise = promise;
     active.set(gen.token, record);

@@ -28,6 +28,8 @@ const MAX_STDOUT_CHARS = 8 * 1024 * 1024;
 const MAX_STDERR_CHARS = 2 * 1024 * 1024;
 const KILL_GRACE_MS = 300;
 const SETTLE_AFTER_KILL_MS = 150;
+// 执行器收到中止信号后回报用量的停止确认时间；过了这段时间还没回报，这一轮标记待补账，回报晚到再补
+const STOP_GRACE_MS = 200;
 
 function codedError(code, message, details = {}, ErrorCtor = Error) {
   return Object.assign(new ErrorCtor(message), { code }, details);
@@ -787,7 +789,40 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs } = {}) {
   });
 }
 
-function invokeRemoteRunner(runner, plan, { signal, timeoutMs, startedAt, baseCost }) {
+function readOptionalManifest(rawPath, cwd) {
+  if (typeof rawPath !== 'string' || !rawPath) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.resolve(cwd, rawPath), 'utf8'));
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+// 执行器停下时交回的东西（返回值，或抛出的带 cost 的错误）里的用量，取法与正常完成时一致
+function extractOutcomeCost(outcome, elapsedMs, baseCost, cwd) {
+  if (outcome === null || typeof outcome !== 'object') {
+    return extractRemoteCost(null, null, null, elapsedMs, baseCost);
+  }
+  let envelope = null;
+  if (typeof outcome.stdout === 'string') {
+    envelope = parseJsonEnvelope(outcome.stdout);
+  } else if (isPlainObject(outcome.envelope)) {
+    envelope = outcome.envelope;
+  } else if (isPlainObject(outcome)) {
+    envelope = outcome;
+  }
+  let manifest = null;
+  if (isPlainObject(outcome.manifest)) {
+    manifest = outcome.manifest;
+  } else {
+    const rawManifestPath = outcome.manifestPath ?? outcome.runJson ?? envelope?.runJson ?? null;
+    manifest = readOptionalManifest(rawManifestPath, cwd);
+  }
+  return extractRemoteCost(outcome, manifest, envelope, elapsedMs, baseCost);
+}
+
+function invokeRemoteRunner(runner, plan, { signal, timeoutMs, startedAt, baseCost, cwd }) {
   return new Promise((resolve, reject) => {
     const elapsed = () => Math.max(0, performance.now() - startedAt);
     if (signal?.aborted) {
@@ -797,13 +832,20 @@ function invokeRemoteRunner(runner, plan, { signal, timeoutMs, startedAt, baseCo
 
     const controller = new AbortController();
     let settled = false;
-    let timedOut = false;
+    let runnerFinished = false;
+    let stopReason = null;
     let timer = null;
+    let graceTimer = null;
+    let resolvePending = null;
 
     const cleanup = () => {
       if (timer) {
         clearTimeout(timer);
         timer = null;
+      }
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
       }
       if (signal) signal.removeEventListener('abort', onExternalAbort);
     };
@@ -819,79 +861,86 @@ function invokeRemoteRunner(runner, plan, { signal, timeoutMs, startedAt, baseCo
       cleanup();
       reject(error);
     };
-    const makeTimeoutError = rawValue => codedError('remote.timeout', '远程派发超时。', {
-      exitCode: 124,
-      cost: extractRemoteCost(
-        isPlainObject(rawValue) ? rawValue : null,
-        null,
-        isPlainObject(rawValue) ? rawValue : null,
-        elapsed(),
-        baseCost,
-      ),
-    });
-    const onExternalAbort = () => {
-      const abortErr = createAbortError(signal, { cost: extractRemoteCost(null, null, null, elapsed(), baseCost) });
-      if (!controller.signal.aborted) {
-        controller.abort(signal.reason !== undefined ? signal.reason : abortErr);
+    const makeStopError = (reason, outcome, pending = {}) => {
+      const extra = { cost: extractOutcomeCost(outcome, elapsed(), baseCost, cwd), ...pending };
+      if (reason === 'aborted') {
+        return createAbortError(signal, extra);
       }
-      settleReject(abortErr);
+      return codedError('remote.timeout', '远程派发超时。', {
+        exitCode: 124,
+        ...extra,
+      });
     };
+    const beginStop = reason => {
+      if (settled || runnerFinished) return;
+      if (stopReason === null || (reason === 'aborted' && stopReason !== 'aborted')) {
+        stopReason = reason;
+      }
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (!controller.signal.aborted) {
+        if (reason === 'aborted') {
+          const fallbackErr = createAbortError(signal, { cost: extractRemoteCost(null, null, null, elapsed(), baseCost) });
+          controller.abort(signal.reason !== undefined ? signal.reason : fallbackErr);
+        } else {
+          controller.abort(codedError('remote.timeout', '远程派发超时。', { exitCode: 124 }));
+        }
+      }
+      // 执行器过了停止确认时间还没交回结果：先按待补账返回，它之后交回的用量由 pendingSettlement 送出
+      graceTimer ??= setTimeout(() => {
+        graceTimer = null;
+        const pendingSettlement = new Promise(done => {
+          resolvePending = done;
+        });
+        settleReject(makeStopError(stopReason, null, { settlementPending: true, pendingSettlement }));
+      }, STOP_GRACE_MS);
+    };
+    const onExternalAbort = () => beginStop('aborted');
 
     if (signal) signal.addEventListener('abort', onExternalAbort, { once: true });
     if (timeoutMs !== undefined) {
       timer = setTimeout(() => {
-        timedOut = true;
-        const timeoutErr = makeTimeoutError(null);
-        if (!controller.signal.aborted) controller.abort(timeoutErr);
-        settleReject(timeoutErr);
+        timer = null;
+        beginStop('timeout');
       }, timeoutMs);
     }
+
+    const handleRunnerOutcome = (ok, outcome) => {
+      if (runnerFinished) return;
+      runnerFinished = true;
+      if (settled) {
+        if (resolvePending) {
+          const deliver = resolvePending;
+          resolvePending = null;
+          deliver({ cost: extractOutcomeCost(outcome, elapsed(), baseCost, cwd) });
+        }
+        return;
+      }
+      if (signal?.aborted || stopReason === 'aborted') {
+        settleReject(makeStopError('aborted', outcome));
+        return;
+      }
+      if (stopReason === 'timeout') {
+        settleReject(makeStopError('timeout', outcome));
+        return;
+      }
+      if (ok) settleResolve(outcome);
+      else settleReject(outcome);
+    };
 
     let runnerPromise;
     try {
       runnerPromise = Promise.resolve(runner(plan, { signal: controller.signal }));
     } catch (error) {
-      if (signal?.aborted) {
-        settleReject(createAbortError(signal, { cost: extractRemoteCost(null, null, null, elapsed(), baseCost) }));
-      } else if (timedOut) {
-        settleReject(makeTimeoutError(null));
-      } else {
-        settleReject(error);
-      }
+      handleRunnerOutcome(false, error);
       return;
     }
 
     runnerPromise.then(
-      value => {
-        if (signal?.aborted) {
-          const cost = extractRemoteCost(
-            isPlainObject(value) ? value : null,
-            null,
-            isPlainObject(value) ? value : null,
-            elapsed(),
-            baseCost,
-          );
-          settleReject(createAbortError(signal, { cost }));
-          return;
-        }
-        if (timedOut) {
-          settleReject(makeTimeoutError(value));
-          return;
-        }
-        settleResolve(value);
-      },
-      error => {
-        if (settled) return;
-        if (signal?.aborted) {
-          settleReject(createAbortError(signal, { cost: extractRemoteCost(null, null, null, elapsed(), baseCost) }));
-          return;
-        }
-        if (timedOut) {
-          settleReject(makeTimeoutError(null));
-          return;
-        }
-        settleReject(error);
-      },
+      value => handleRunnerOutcome(true, value),
+      error => handleRunnerOutcome(false, error),
     );
   });
 }
@@ -1021,7 +1070,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
   const startedAt = performance.now();
   let raw;
   if (runner) {
-    raw = await invokeRemoteRunner(runner, plan, { signal, timeoutMs, startedAt, baseCost });
+    raw = await invokeRemoteRunner(runner, plan, { signal, timeoutMs, startedAt, baseCost, cwd });
   } else {
     raw = await spawnRemoteCli(resolvedCliPath, plan.args, { cwd, env, signal, timeoutMs });
   }
