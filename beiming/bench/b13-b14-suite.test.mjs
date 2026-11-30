@@ -538,6 +538,17 @@ test('B16-full-3: 保持 full-2 23 场不变，新增 full-3 精确 26 场计分
   assert.equal(res3.summary.expectedFailRuns, 5);
 });
 
+function resolveTestFfprobe(root) {
+  const bin = process.env.FFPROBE || 'ffprobe';
+  if (spawnSync(bin, ['-version'], { stdio: 'ignore', windowsHide: true }).status === 0) return bin;
+  if (process.platform !== 'win32') {
+    const stub = path.join(root, 'stub-ffprobe.sh');
+    fs.writeFileSync(stub, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    return stub;
+  }
+  return null;
+}
+
 test('隐藏题掩码：预期失败重跑不泄露原题号，且看板、落盘报告与 CLI 匿名编号按码点完全一致', async (t) => {
   const root = makeTempDir(t, 'beiming-suite-mask-align-');
   const qDir = path.join(root, 'questions');
@@ -641,35 +652,42 @@ test('隐藏题掩码：预期失败重跑不泄露原题号，且看板、落�
   assert.equal(reportScore.get('hidden-L1-3'), 0, 'suite-report 中 91-2 必须与看板同号 hidden-L1-3');
 
   // CLI --mask-hidden-ids --json 必须复用脱敏报告，与落盘 suite-report.json 逐项一致且不泄露 91-9
-  const prevFile = path.join(root, 'prev-blocked.json');
-  fs.writeFileSync(prevFile, JSON.stringify({ '91-9': ['dep-v1'] }));
-  const noopSolver = path.join(root, 'noop-solver.mjs');
-  fs.writeFileSync(noopSolver, 'process.exit(0);\n');
-  const boardDirCli = path.join(root, 'board-cli');
-  const cliRes = spawnSync(process.execPath, [
-    SUITE_CLI,
-    'full-1',
-    '--as-of', '2026-11-26',
-    '--questions-dir', qDir,
-    '--hidden-dir', hiddenDir,
-    '--eval-root', evalRoot,
-    '--board-dir', boardDirCli,
-    '--hidden-count', '2',
-    '--models', 'family-a,family-b',
-    '--previous-blocked-by', prevFile,
-    '--solver-cmd', `"${process.execPath}" "${noopSolver}"`,
-    '--mask-hidden-ids',
-    '--json',
-  ], { cwd: REPO, encoding: 'utf8' });
-  assert.equal(cliRes.status, 0, cliRes.stderr);
-  const cliEnv = JSON.parse(cliRes.stdout);
-  const cliReportOnDisk = JSON.parse(fs.readFileSync(path.join(boardDirCli, 'suite-report.json'), 'utf8'));
-  const cliText = JSON.stringify(cliEnv.data);
-  for (const rawId of ['10-1', '91-1', '91-2', '91-9', 'h-B', 'h-a']) {
-    assert.equal(cliText.includes(rawId), false, `CLI --json 输出不得泄露隐藏题号 ${rawId}`);
-  }
-  assert.deepEqual(cliEnv.data.plan, cliReportOnDisk.plan, 'CLI 返回的 plan 必须与落盘 suite-report.json 完全一致');
-  assert.deepEqual(cliEnv.data.results, cliReportOnDisk.results, 'CLI 返回的 results 必须与落盘 suite-report.json 完全一致');
+  await t.test('CLI --mask-hidden-ids --json 复用脱敏报告且零原题号泄露', (st) => {
+    const ffprobeBin = resolveTestFfprobe(root);
+    if (!ffprobeBin) {
+      st.skip('当前 Windows 环境缺少 ffprobe，无法通过默认判分前置校验执行 CLI 子进程');
+      return;
+    }
+    const prevFile = path.join(root, 'prev-blocked.json');
+    fs.writeFileSync(prevFile, JSON.stringify({ '91-9': ['dep-v1'] }));
+    const noopSolver = path.join(root, 'noop-solver.mjs');
+    fs.writeFileSync(noopSolver, 'process.exit(0);\n');
+    const boardDirCli = path.join(root, 'board-cli');
+    const cliRes = spawnSync(process.execPath, [
+      SUITE_CLI,
+      'full-1',
+      '--as-of', '2026-11-26',
+      '--questions-dir', qDir,
+      '--hidden-dir', hiddenDir,
+      '--eval-root', evalRoot,
+      '--board-dir', boardDirCli,
+      '--hidden-count', '2',
+      '--models', 'family-a,family-b',
+      '--previous-blocked-by', prevFile,
+      '--solver-cmd', `"${process.execPath}" "${noopSolver}"`,
+      '--mask-hidden-ids',
+      '--json',
+    ], { cwd: REPO, encoding: 'utf8', env: { ...process.env, FFPROBE: ffprobeBin } });
+    assert.equal(cliRes.status, 0, cliRes.stderr);
+    const cliEnv = JSON.parse(cliRes.stdout);
+    const cliReportOnDisk = JSON.parse(fs.readFileSync(path.join(boardDirCli, 'suite-report.json'), 'utf8'));
+    const cliText = JSON.stringify(cliEnv.data);
+    for (const rawId of ['10-1', '91-1', '91-2', '91-9', 'h-B', 'h-a']) {
+      assert.equal(cliText.includes(rawId), false, `CLI --json 输出不得泄露隐藏题号 ${rawId}`);
+    }
+    assert.deepEqual(cliEnv.data.plan, cliReportOnDisk.plan, 'CLI 返回的 plan 必须与落盘 suite-report.json 完全一致');
+    assert.deepEqual(cliEnv.data.results, cliReportOnDisk.results, 'CLI 返回的 results 必须与落盘 suite-report.json 完全一致');
+  });
 });
 
 test('suite CLI 收到 SIGTERM 时经 killAll 清理 detached 做题子进程，不留孤儿进程', { skip: process.platform === 'win32' && 'POSIX 进程组中断测试' }, async (t) => {
@@ -685,6 +703,8 @@ test('suite CLI 收到 SIGTERM 时经 killAll 清理 detached 做题子进程，
   const sleeper = path.join(root, 'sleep-solver.mjs');
   fs.writeFileSync(sleeper, `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetTimeout(() => {}, 60_000);\n`);
 
+  // CLI 走默认判分前置检查会调 ffprobe -version；无 ffprobe 的 POSIX 托管机用可执行桩通过前置检查，使做题子进程正常拉起
+  const ffprobeBin = resolveTestFfprobe(root);
   const proc = spawn(process.execPath, [
     SUITE_CLI,
     'mini',
@@ -695,7 +715,12 @@ test('suite CLI 收到 SIGTERM 时经 killAll 清理 detached 做题子进程，
     '--count', '1',
     '--models', 'family-a',
     '--solver-cmd', `"${process.execPath}" "${sleeper}"`,
-  ], { cwd: REPO, stdio: ['ignore', 'pipe', 'pipe'] });
+  ], { cwd: REPO, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, FFPROBE: ffprobeBin } });
+
+  let procStderr = '';
+  let earlyExit = null;
+  proc.stderr.on('data', (chunk) => { procStderr += String(chunk); });
+  proc.once('exit', (code, signal) => { earlyExit = { code, signal }; });
 
   let childPid = null;
   t.after(() => {
@@ -711,9 +736,10 @@ test('suite CLI 收到 SIGTERM 时经 killAll 清理 detached 做题子进程，
       const parsed = Number.parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
       if (Number.isInteger(parsed) && parsed > 0) { childPid = parsed; break; }
     }
+    if (earlyExit !== null) break;
     await new Promise((r) => setTimeout(r, 50));
   }
-  assert.ok(childPid, '做题子进程应已启动并写入 PID');
+  assert.ok(childPid, `做题子进程应已启动并写入 PID（earlyExit=${JSON.stringify(earlyExit)}, stderr=${procStderr}）`);
 
   const exited = new Promise((resolve) => proc.once('close', (code) => resolve(code)));
   proc.kill('SIGTERM');
@@ -766,49 +792,41 @@ test('suite 从未掩码输出目录切换到 --mask-hidden-ids 后，新旧历�
   const hiddenIds = ['91-1', '91-2', '91-3'];
   for (const id of hiddenIds) writeHidden(id, 1);
 
-  const noopSolver = path.join(root, 'noop-solver.mjs');
-  fs.writeFileSync(noopSolver, 'process.exit(0);\n');
+  const stubJudge = ({ question }) => ({
+    metrics: Object.fromEntries(question.scoring.map((s) => [s.metric, { pass: true }])),
+    predicates: Object.fromEntries((question.basePredicates ?? []).map((p) => [p, true])),
+  });
 
-  // 第 1 天：未掩码运行，history.json 与 board.json 会记下原始隐藏题号的校准记录
-  const day1 = spawnSync(process.execPath, [
-    SUITE_CLI,
-    'full-1',
-    '--as-of', '2026-11-25',
-    '--questions-dir', qDir,
-    '--hidden-dir', hiddenDir,
-    '--eval-root', evalRoot,
-    '--board-dir', boardDir,
-    '--hidden-count', '3',
-    '--models', 'family-a,family-b',
-    '--solver-cmd', `"${process.execPath}" "${noopSolver}"`,
-    '--json',
-  ], { cwd: REPO, encoding: 'utf8' });
-  assert.equal(day1.status, 0, day1.stderr);
+  // 1) 不依赖 ffprobe 的主路径：第 1 天未掩码，第 2 天更新 91-2 校准版本并切换 maskHiddenIds: true
+  await runExamSuite({
+    mode: 'full-1',
+    asOf: '2026-11-25',
+    questionsDir: qDir,
+    hiddenDir,
+    evalRoot,
+    boardDir,
+    hiddenCount: 3,
+    models: ['family-a', 'family-b'],
+    solver: async () => ({ tokens: 100, gpuSeconds: 0 }),
+    judge: stubJudge,
+  });
   assert.ok(fs.readFileSync(path.join(boardDir, 'history.json'), 'utf8').includes('91-1'));
 
-  // 第 2 天：更新 91-2 校准版本，在同一个 boardDir 加 --mask-hidden-ids 重跑
   writeHidden('91-2', 2);
-  const day2 = spawnSync(process.execPath, [
-    SUITE_CLI,
-    'full-1',
-    '--as-of', '2026-11-26',
-    '--questions-dir', qDir,
-    '--hidden-dir', hiddenDir,
-    '--eval-root', evalRoot,
-    '--board-dir', boardDir,
-    '--hidden-count', '3',
-    '--models', 'family-a,family-b',
-    '--solver-cmd', `"${process.execPath}" "${noopSolver}"`,
-    '--mask-hidden-ids',
-    '--json',
-  ], { cwd: REPO, encoding: 'utf8' });
-  assert.equal(day2.status, 0, day2.stderr);
+  await runExamSuite({
+    mode: 'full-1',
+    asOf: '2026-11-26',
+    questionsDir: qDir,
+    hiddenDir,
+    evalRoot,
+    boardDir,
+    hiddenCount: 3,
+    models: ['family-a', 'family-b'],
+    maskHiddenIds: true,
+    solver: async () => ({ tokens: 100, gpuSeconds: 0 }),
+    judge: stubJudge,
+  });
 
-  // 检查全部输出文件与 CLI stdout 搜不到任何一个隐藏题的原题号
-  const cliOut = day2.stdout;
-  for (const rawId of hiddenIds) {
-    assert.equal(cliOut.includes(rawId), false, `CLI --json 输出不得泄露原隐藏题号 ${rawId}`);
-  }
   for (const fileName of fs.readdirSync(boardDir)) {
     const full = path.join(boardDir, fileName);
     if (!fs.statSync(full).isFile()) continue;
@@ -826,7 +844,249 @@ test('suite 从未掩码输出目录切换到 --mask-hidden-ids 后，新旧历�
     ['29-1', 'hidden-L2-1', 'hidden-L2-2', 'hidden-L2-3'],
   );
   assert.deepEqual(history[1].calibrationChanged, ['hidden-L2-2']);
+
+  // 2) CLI 路径端到端复核（POSIX 无 ffprobe 时用可执行桩；仅 Windows 缺 ffprobe 时跳过本子用例）
+  await t.test('CLI 路径从未掩码切换 --mask-hidden-ids --json 零原隐藏题号泄露', (st) => {
+    const ffprobeBin = resolveTestFfprobe(root);
+    if (!ffprobeBin) {
+      st.skip('当前 Windows 环境缺少 ffprobe，无法通过默认判分前置校验执行 CLI 子进程');
+      return;
+    }
+    for (const id of hiddenIds) writeHidden(id, 1);
+    const evalRootCli = path.join(root, 'evals-cli');
+    const boardDirCli = path.join(root, 'board-cli');
+    fs.mkdirSync(evalRootCli);
+    const noopSolver = path.join(root, 'noop-solver.mjs');
+    fs.writeFileSync(noopSolver, 'process.exit(0);\n');
+
+    const day1 = spawnSync(process.execPath, [
+      SUITE_CLI,
+      'full-1',
+      '--as-of', '2026-11-25',
+      '--questions-dir', qDir,
+      '--hidden-dir', hiddenDir,
+      '--eval-root', evalRootCli,
+      '--board-dir', boardDirCli,
+      '--hidden-count', '3',
+      '--models', 'family-a,family-b',
+      '--solver-cmd', `"${process.execPath}" "${noopSolver}"`,
+      '--json',
+    ], { cwd: REPO, encoding: 'utf8', env: { ...process.env, FFPROBE: ffprobeBin } });
+    assert.equal(day1.status, 0, day1.stderr);
+    assert.ok(fs.readFileSync(path.join(boardDirCli, 'history.json'), 'utf8').includes('91-1'));
+
+    writeHidden('91-2', 2);
+    const day2 = spawnSync(process.execPath, [
+      SUITE_CLI,
+      'full-1',
+      '--as-of', '2026-11-26',
+      '--questions-dir', qDir,
+      '--hidden-dir', hiddenDir,
+      '--eval-root', evalRootCli,
+      '--board-dir', boardDirCli,
+      '--hidden-count', '3',
+      '--models', 'family-a,family-b',
+      '--solver-cmd', `"${process.execPath}" "${noopSolver}"`,
+      '--mask-hidden-ids',
+      '--json',
+    ], { cwd: REPO, encoding: 'utf8', env: { ...process.env, FFPROBE: ffprobeBin } });
+    assert.equal(day2.status, 0, day2.stderr);
+
+    for (const rawId of hiddenIds) {
+      assert.equal(day2.stdout.includes(rawId), false, `CLI --json 输出不得泄露原隐藏题号 ${rawId}`);
+    }
+    for (const fileName of fs.readdirSync(boardDirCli)) {
+      const full = path.join(boardDirCli, fileName);
+      if (!fs.statSync(full).isFile()) continue;
+      const text = fs.readFileSync(full, 'utf8');
+      for (const rawId of hiddenIds) {
+        assert.equal(text.includes(rawId), false, `CLI ${fileName} 切换掩码后不得泄露原隐藏题号 ${rawId}`);
+      }
+    }
+    const cliHistory = JSON.parse(fs.readFileSync(path.join(boardDirCli, 'history.json'), 'utf8'));
+    assert.deepEqual(cliHistory[0].calibration.map((c) => c.questionId), ['29-1', 'hidden-L2-1', 'hidden-L2-2', 'hidden-L2-3']);
+    assert.deepEqual(cliHistory[1].calibrationChanged, ['hidden-L2-2']);
+  });
 });
+
+test('suite 掩码下退役隐藏题可凭旧记录掩码、无法确认身份时拦截发布，且隐藏题库重复/不可读报错在 JSON 信封与 stderr 均零原题号泄露', async (t) => {
+  const root = makeTempDir(t, 'beiming-suite-mask-failclosed-');
+  const qDir = path.join(root, 'questions');
+  const hiddenDir = path.join(root, 'hidden');
+  const evalRoot = path.join(root, 'evals');
+  const boardDir = path.join(root, 'board');
+  fs.mkdirSync(qDir);
+  fs.mkdirSync(hiddenDir);
+  fs.mkdirSync(evalRoot);
+
+  const base29 = JSON.parse(fs.readFileSync(path.join(QUESTIONS_DIR, 'level-1/29-1.json'), 'utf8'));
+  const pubQ = {
+    ...structuredClone(base29),
+    id: '29-1',
+    level: 1,
+    flags: { hidden: false, expectedFail: false, blockedBy: [] },
+    calibration: { status: 'calibrated', source: 'B7 测试', noiseFloor: 0, version: 1 },
+  };
+  delete pubQ.refs;
+  fs.writeFileSync(path.join(qDir, '29-1.json'), JSON.stringify(pubQ, null, 2));
+
+  const makeHiddenQ = (id) => {
+    const hq = {
+      ...structuredClone(base29),
+      id,
+      level: 2,
+      title: `SECRET-${id}`,
+      flags: { hidden: true, expectedFail: false, blockedBy: [] },
+      calibration: { status: 'calibrated', source: 'B7 测试', noiseFloor: 0, version: 1 },
+    };
+    delete hq.refs;
+    return hq;
+  };
+  fs.writeFileSync(path.join(hiddenDir, '91-1.json'), JSON.stringify(makeHiddenQ('91-1'), null, 2));
+  fs.writeFileSync(path.join(hiddenDir, '91-8.json'), JSON.stringify(makeHiddenQ('91-8'), null, 2));
+
+  const stubJudge = ({ question }) => ({
+    metrics: Object.fromEntries(question.scoring.map((s) => [s.metric, { pass: true }])),
+    predicates: Object.fromEntries((question.basePredicates ?? []).map((p) => [p, true])),
+  });
+
+  // 1a) 第 1 天未掩码运行，写出 board.json 与 history.json（含 91-8）
+  await runExamSuite({
+    mode: 'full-1',
+    asOf: '2026-11-25',
+    questionsDir: qDir,
+    hiddenDir,
+    evalRoot,
+    boardDir,
+    hiddenCount: 2,
+    models: ['family-a', 'family-b'],
+    solver: async () => ({ tokens: 100, gpuSeconds: 0 }),
+    judge: stubJudge,
+  });
+  assert.ok(fs.readFileSync(path.join(boardDir, 'history.json'), 'utf8').includes('91-8'));
+
+  // 第 2 天彻底移除 91-8（题库与 evalRoot 均移除），使用新 evalRoot + 同 boardDir（保留旧 board.json）开启 maskHiddenIds
+  fs.rmSync(path.join(hiddenDir, '91-8.json'));
+  const evalRootDay2 = path.join(root, 'evals-day2');
+  fs.mkdirSync(evalRootDay2);
+  await runExamSuite({
+    mode: 'full-1',
+    asOf: '2026-11-26',
+    questionsDir: qDir,
+    hiddenDir,
+    evalRoot: evalRootDay2,
+    boardDir,
+    hiddenCount: 1,
+    models: ['family-a', 'family-b'],
+    maskHiddenIds: true,
+    solver: async () => ({ tokens: 100, gpuSeconds: 0 }),
+    judge: stubJudge,
+  });
+  for (const name of ['board.json', 'history.json', 'index.html', 'suite-report.json']) {
+    const content = fs.readFileSync(path.join(boardDir, name), 'utf8');
+    assert.equal(content.includes('91-8'), false, `${name} 不得泄露已退役隐藏题 91-8`);
+    assert.equal(content.includes('91-1'), false, `${name} 不得泄露隐藏题 91-1`);
+  }
+
+  // 1b) 孤立 history.json 含未知退役题号且无旧 board.json / suite-report.json 可确认身份：必须拦截发布且报错不回显原题号
+  const bareBoardDir = path.join(root, 'board-bare');
+  fs.mkdirSync(bareBoardDir);
+  const orphanHistory = [{
+    asOf: '2026-11-25',
+    scoredCells: 0,
+    unsupportedCells: 0,
+    overallMean: null,
+    passRateByLevel: { 1: null, 2: null, 3: null, 4: null, 5: null },
+    unattendedRate: null,
+    wallSecPerFilmSec: null,
+    cardsReproducedOrAbove: 0,
+    cardsVerifiedOrAbove: 0,
+    readOnlyPlaceholders: 0,
+    priorsVerifiedRatio: 0,
+    verifiedPacks: 0,
+    ablatedSwitches: 0,
+    expectedFailQuestions: 0,
+    staleReproducedCards: 0,
+    calibration: [{ questionId: '91-7', version: 1, status: 'calibrated', updatedAt: '2026-11-25' }],
+    calibrationChanged: ['91-7'],
+  }];
+  fs.writeFileSync(path.join(bareBoardDir, 'history.json'), JSON.stringify(orphanHistory, null, 2));
+  await assert.rejects(
+    runExamSuite({
+      mode: 'full-1',
+      asOf: '2026-11-26',
+      questionsDir: qDir,
+      hiddenDir,
+      evalRoot: evalRootDay2,
+      boardDir: bareBoardDir,
+      hiddenCount: 1,
+      models: ['family-a', 'family-b'],
+      maskHiddenIds: true,
+      solver: async () => ({ tokens: 100, gpuSeconds: 0 }),
+      judge: stubJudge,
+    }),
+    (err) => {
+      assert.equal(err?.code, 'contract.unidentified-history-id');
+      assert.equal(String(err?.message ?? '').includes('91-7'), false, '拦截报错不得回显未知历史题号');
+      return true;
+    },
+  );
+  assert.equal(fs.existsSync(path.join(bareBoardDir, 'board.json')), false, '拦截后不得写出 board.json');
+
+  // 2a) 失败输出脱敏：隐藏题文件存在重复题号，CLI --mask-hidden-ids --json 的 stdout 信封与 stderr 均不得回显原题号
+  const dupHiddenDir = path.join(root, 'hidden-dup');
+  fs.mkdirSync(dupHiddenDir);
+  fs.writeFileSync(path.join(dupHiddenDir, 'a-91-6.json'), JSON.stringify(makeHiddenQ('91-6'), null, 2));
+  fs.writeFileSync(path.join(dupHiddenDir, 'b-91-6.json'), JSON.stringify(makeHiddenQ('91-6'), null, 2));
+  const dupCli = spawnSync(process.execPath, [
+    SUITE_CLI,
+    'full-1',
+    '--as-of', '2026-11-26',
+    '--questions-dir', qDir,
+    '--hidden-dir', dupHiddenDir,
+    '--eval-root', evalRootDay2,
+    '--board-dir', path.join(root, 'board-dup'),
+    '--hidden-count', '1',
+    '--models', 'family-a,family-b',
+    '--mask-hidden-ids',
+    '--json',
+  ], { cwd: REPO, encoding: 'utf8' });
+  assert.equal(dupCli.status, 4, `重复隐藏题号应退出 4，实得 ${dupCli.status}: ${dupCli.stderr}`);
+  const dupEnv = JSON.parse(dupCli.stdout);
+  assert.equal(dupEnv.ok, false);
+  assert.equal(dupEnv.error.code, 'contract.duplicate-question-id');
+  assert.equal(dupCli.stdout.includes('91-6'), false, '重复隐藏题号不得出现在 JSON 信封 stdout');
+  assert.equal(dupCli.stderr.includes('91-6'), false, '重复隐藏题号不得出现在 stderr');
+
+  // 2b) 失败输出脱敏：隐藏题文件不可读（chmod 000），CLI --mask-hidden-ids --json 的 stdout 信封与 stderr 均不得回显含原题号路径
+  if (process.platform !== 'win32' && process.geteuid?.() !== 0) {
+    const unreadableDir = path.join(root, 'hidden-unreadable');
+    fs.mkdirSync(unreadableDir);
+    const secretFile = path.join(unreadableDir, '91-5.json');
+    fs.writeFileSync(secretFile, JSON.stringify(makeHiddenQ('91-5'), null, 2));
+    fs.chmodSync(secretFile, 0o000);
+    t.after(() => { try { fs.chmodSync(secretFile, 0o600); } catch {} });
+    const unreadCli = spawnSync(process.execPath, [
+      SUITE_CLI,
+      'full-1',
+      '--as-of', '2026-11-26',
+      '--questions-dir', qDir,
+      '--hidden-dir', unreadableDir,
+      '--eval-root', evalRootDay2,
+      '--board-dir', path.join(root, 'board-unreadable'),
+      '--hidden-count', '1',
+      '--models', 'family-a,family-b',
+      '--mask-hidden-ids',
+      '--json',
+    ], { cwd: REPO, encoding: 'utf8' });
+    assert.notEqual(unreadCli.status, 0);
+    const unreadEnv = JSON.parse(unreadCli.stdout);
+    assert.equal(unreadEnv.ok, false);
+    assert.equal(unreadCli.stdout.includes('91-5'), false, '不可读隐藏题路径不得出现在 JSON 信封 stdout');
+    assert.equal(unreadCli.stderr.includes('91-5'), false, '不可读隐藏题路径不得出现在 stderr');
+  }
+});
+
 
 
 

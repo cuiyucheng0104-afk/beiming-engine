@@ -143,19 +143,32 @@ function sortQuestionEntries(entries) {
 }
 
 function checkUniqueIds(entries, label) {
-  const seen = new Set();
+  const seen = new Map();
   for (const entry of entries) {
-    if (seen.has(entry.question.id)) {
-      throw withErrorMeta(new RangeError(`${label} 存在重复题号 ${entry.question.id}`), 'contract.duplicate-question-id', EXIT.CONTRACT);
+    const id = entry.question.id;
+    if (seen.has(id)) {
+      const prev = seen.get(id);
+      const involvesHidden = entry.question.flags?.hidden === true || prev.question.flags?.hidden === true;
+      const msg = involvesHidden ? `${label} 存在重复隐藏题号（已隐去）` : `${label} 存在重复题号 ${id}`;
+      throw withErrorMeta(new RangeError(msg), 'contract.duplicate-question-id', EXIT.CONTRACT);
     }
-    seen.add(entry.question.id);
+    seen.set(id, entry);
   }
 }
 
-function listJsonFilesRecursive(rootDir, skipDirs = DEFAULT_SKIP_DIRS) {
+function listJsonFilesRecursive(rootDir, skipDirs = DEFAULT_SKIP_DIRS, { isHiddenBank = false } = {}) {
   const found = [];
   const visit = (cur) => {
-    const entries = fs.readdirSync(cur, { withFileTypes: true });
+    let entries;
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch (e) {
+      const code = typeof e?.code === 'string' ? e.code : '读取失败';
+      if (isHiddenBank) {
+        throw usageError(`无法读取隐藏题目录（${code}）`, '检查 --hidden-dir 目录权限与路径', 'usage.bad-argument');
+      }
+      throw usageError(`无法读取题目目录 ${shownPath(path.relative(rootDir, cur) || '.')}（${code}）`, '检查 --questions-dir 目录权限与路径', 'usage.bad-argument');
+    }
     for (const entry of entries) {
       if (entry.name.startsWith('.')) continue;
       const abs = path.resolve(cur, entry.name);
@@ -175,10 +188,19 @@ function listJsonFilesRecursive(rootDir, skipDirs = DEFAULT_SKIP_DIRS) {
 }
 
 function loadAndValidateQuestions(dir, { isHiddenBank }) {
-  const files = listJsonFilesRecursive(dir);
+  const files = listJsonFilesRecursive(dir, DEFAULT_SKIP_DIRS, { isHiddenBank });
   const loaded = [];
   for (const abs of files) {
-    const raw = fs.readFileSync(abs, 'utf8');
+    let raw;
+    try {
+      raw = fs.readFileSync(abs, 'utf8');
+    } catch (e) {
+      const code = typeof e?.code === 'string' ? e.code : '读取失败';
+      if (isHiddenBank) {
+        throw usageError(`无法读取隐藏题文件（${code}）`, '检查 --hidden-dir 内文件权限', 'usage.bad-argument');
+      }
+      throw usageError(`无法读取题目文件 ${shownPath(path.relative(dir, abs))}（${code}）`, '检查 --questions-dir 内文件权限', 'usage.bad-argument');
+    }
     const checked = validateQuestion(raw);
     if (!checked.ok) {
       const label = isHiddenBank ? '隐藏题文件' : `题目文件 ${shownPath(path.relative(dir, abs))}`;
@@ -292,7 +314,7 @@ export function planMiniExam({
   }
   for (const entry of normalized) {
     if (entry.question.flags?.hidden === true) {
-      throw withErrorMeta(new RangeError(`小卷不能包含隐藏题 ${entry.question.id}`), 'contract.invalid-mini-question', EXIT.CONTRACT);
+      throw withErrorMeta(new RangeError('小卷不能包含隐藏题'), 'contract.invalid-mini-question', EXIT.CONTRACT);
     }
     if (entry.question.flags?.expectedFail === true) {
       throw withErrorMeta(new RangeError(`小卷不能包含预期失败题 ${entry.question.id}`), 'contract.invalid-mini-question', EXIT.CONTRACT);
@@ -512,8 +534,11 @@ function planFullExam(kind, {
 
   const normPublic = publicQuestions.map((item, i) => normalizeQuestionEntry(item, i, 'publicQuestions'));
   for (const entry of normPublic) {
-    if (entry.question.flags?.hidden === true || entry.question.flags?.expectedFail === true) {
-      throw withErrorMeta(new RangeError(`publicQuestions 不能包含隐藏或预期失败题 ${entry.question.id}`), 'contract.invalid-question', EXIT.CONTRACT);
+    if (entry.question.flags?.hidden === true) {
+      throw withErrorMeta(new RangeError('publicQuestions 不能包含隐藏题'), 'contract.invalid-question', EXIT.CONTRACT);
+    }
+    if (entry.question.flags?.expectedFail === true) {
+      throw withErrorMeta(new RangeError(`publicQuestions 不能包含预期失败题 ${entry.question.id}`), 'contract.invalid-question', EXIT.CONTRACT);
     }
   }
   const normHidden = hiddenQuestions.map((item, i) => normalizeQuestionEntry(item, i, 'hiddenQuestions'));
@@ -865,6 +890,50 @@ function sanitizeResultForReport(result, hiddenIdMap = null) {
 }
 
 const SUITE_REPORT = Symbol('suiteReport');
+const MASKED_HIDDEN_ID_RE = /^hidden-L[1-9]\d*-[1-9]\d*$/;
+
+function collectPriorIdentities(dir, existing) {
+  const out = [];
+  const seen = new Set();
+  const push = (id, level, hidden) => {
+    if (typeof id !== 'string' || !id || seen.has(id)) return;
+    if (hidden) {
+      if (MASKED_HIDDEN_ID_RE.test(id)) return;
+      if (!Number.isSafeInteger(level) || level < 1) return;
+      seen.add(id);
+      out.push({ questionId: id, level, hidden: true });
+    } else {
+      seen.add(id);
+      out.push({ questionId: id, hidden: false });
+    }
+  };
+  if (existing.includes('board.json')) {
+    try {
+      const prevBoard = JSON.parse(fs.readFileSync(path.join(dir, 'board.json'), 'utf8'));
+      for (const row of prevBoard?.matrix?.rows ?? []) {
+        if (row && typeof row === 'object' && typeof row.hidden === 'boolean') {
+          push(row.questionId, row.level, row.hidden);
+        }
+      }
+    } catch { /* 旧看板损坏时不采信，由严格身份校验决定是否拦截 */ }
+  }
+  if (existing.includes('suite-report.json')) {
+    try {
+      const prevReport = JSON.parse(fs.readFileSync(path.join(dir, 'suite-report.json'), 'utf8'));
+      const items = [
+        ...(Array.isArray(prevReport?.plan?.runs) ? prevReport.plan.runs : []),
+        ...(Array.isArray(prevReport?.plan?.expectedFailRuns) ? prevReport.plan.expectedFailRuns : []),
+        ...(Array.isArray(prevReport?.results) ? prevReport.results : []),
+      ];
+      for (const item of items) {
+        if (item && typeof item === 'object' && (item.visibility === 'hidden' || item.visibility === 'public')) {
+          push(item.questionId, item.level, item.visibility === 'hidden');
+        }
+      }
+    } catch { /* 旧报告损坏时不采信 */ }
+  }
+  return out;
+}
 
 function writeSuiteAtomic(boardDir, names, buildFn) {
   fs.mkdirSync(boardDir, { recursive: true });
@@ -876,7 +945,9 @@ function writeSuiteAtomic(boardDir, names, buildFn) {
       if (st && !st.isFile()) throw usageError(`输出目标 ${name} 必须是普通文件`, '检查 --board-dir', 'usage.bad-argument');
       return Boolean(st);
     });
-    const rendered = buildFn(existing.includes('history.json') ? JSON.parse(fs.readFileSync(historyFile, 'utf8')) : []);
+    const existingHistory = existing.includes('history.json') ? JSON.parse(fs.readFileSync(historyFile, 'utf8')) : [];
+    const priorIdentities = collectPriorIdentities(dir, existing);
+    const rendered = buildFn(existingHistory, priorIdentities);
     const staging = fs.mkdtempSync(path.join(dir, '.suite-'));
     const replaced = [];
     try {
@@ -1068,13 +1139,15 @@ export async function runExamSuite({
     actualWithinBudgetCap,
   };
 
-  const hiddenIdMap = maskHiddenIds
-    ? buildHiddenIdMap([...allQuestions, ...evalResults, ...plan.runs, ...(plan.expectedFailRuns ?? []), ...results])
-    : null;
   const { historyRows, suiteReport } = writeSuiteAtomic(
     resolvedBoardDir,
     ['board.json', 'history.json', 'index.html', 'suite-report.json'],
-    (existingHistory) => {
+    (existingHistory, priorIdentities) => {
+      const retiredHidden = maskHiddenIds ? priorIdentities.filter((item) => item.hidden === true) : [];
+      const priorPublicIds = priorIdentities.filter((item) => item.hidden === false).map((item) => item.questionId);
+      const hiddenIdMap = maskHiddenIds
+        ? buildHiddenIdMap([...allQuestions, ...evalResults, ...retiredHidden, ...plan.runs, ...(plan.expectedFailRuns ?? []), ...results])
+        : null;
       const board = buildBoard({
         asOf,
         questions: allQuestions,
@@ -1082,9 +1155,14 @@ export async function runExamSuite({
         ...(cards !== undefined ? { cards } : {}),
         ...(priorsData !== undefined ? { priors: priorsData } : {}),
         ...(existingHistory.length ? { history: existingHistory } : {}),
+        ...(maskHiddenIds && priorIdentities.length ? { historyIdentities: priorIdentities } : {}),
         ...(maskHiddenIds ? { maskHiddenIds: true } : {}),
       });
-      const history = appendBoardHistory(existingHistory, board, maskHiddenIds ? { hiddenIdMap } : undefined);
+      const history = appendBoardHistory(
+        existingHistory,
+        board,
+        maskHiddenIds ? { hiddenIdMap, knownPublicIds: priorPublicIds, maskHiddenIds: true } : undefined,
+      );
       const boardWithHistory = { ...board, format: BOARD_FORMAT, history };
       const html = renderBoardHtml(boardWithHistory);
       const summary = { ...baseSummary, historyRows: history.length };
@@ -1141,11 +1219,16 @@ export async function runExamSuite({
 function wrapCliError(err) {
   if (err instanceof EvalError) return err;
   const code = typeof err?.code === 'string' ? err.code : '';
+  const msg = typeof err?.message === 'string' ? err.message : String(err ?? '');
+  const safeMsg = hasLocalPath(msg) || hasPrivateMarker(msg) ? '执行失败（含本机路径或私有标记，已脱敏）' : msg;
   if (code === 'budget.exceeds-daily-cap' || code.startsWith('contract.')) {
-    return contractError(code, err.message, '调整题目数量、预算参数或题库后重试');
+    return contractError(code, safeMsg, '调整题目数量、预算参数或题库后重试');
   }
   if (err instanceof TypeError || err instanceof RangeError || code.startsWith('usage.')) {
-    return usageError(err.message, '加 --help 查看用法', code || 'usage.bad-argument');
+    return usageError(safeMsg, '加 --help 查看用法', code || 'usage.bad-argument');
+  }
+  if (safeMsg !== msg) {
+    return new EvalError(code || 'failure.io', safeMsg, { exitCode: EXIT.RUN, hint: '检查输入目录权限与配置后重试' });
   }
   return err;
 }

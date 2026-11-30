@@ -59,12 +59,12 @@ export function runTool(cmd, args, { cwd, timeoutMs = 10 * 60 * 1000, killGraceM
       killTree(child, 'SIGTERM');
       if (process.platform !== 'win32' && isGroupAlive(child.pid)) {
         clearKillTimer();
+        // 保持事件循环存活，确保父进程先退出关闭管道时仍能等到宽限期满并向存活进程组发出 SIGKILL
         killTimer = setTimeout(() => {
           killTimer = null;
           active.delete(child);
           killTree(child, 'SIGKILL');
         }, killGraceMs);
-        killTimer.unref();
       }
     };
     const timer = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
