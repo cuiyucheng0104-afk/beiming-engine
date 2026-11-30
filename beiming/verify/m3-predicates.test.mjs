@@ -226,3 +226,56 @@ test('O9 → M3：逐帧原始亮度读数和切点读数直接进入断言，�
   reject('luma_p99()', luma, 12);
   pass('luma_p99() @ [13,14)', luma);
 });
+
+test('防削弱守卫：拦截默认阈值、M3 数值参数放宽及非法或不存在的 mustSee', () => {
+  const tpl = registeredTemplate('assembly', 1);
+  const entities = { open: ['shaft', 'pin', 'ring'], hold: ['shaft', 'pin', 'ring'] };
+  const baseFilm = (extra = []) => ({
+    ...cutFilm,
+    predicates: { base: ['floor@1', 'template:assembly@1'], ...(extra.length ? { extra } : {}) },
+  });
+
+  // 1. assembly@1 默认阈值与 tol 放宽必须拦截
+  for (const looseExtra of [
+    'at_rest(hero) <= 999',
+    'no_intersect(hero, mustSee, tol=50mm)',
+    'no_intersect(mustSee, hero, tol=0.05)',
+  ]) {
+    const r = enforcePredicateFloor(baseFilm([looseExtra]), tpl, { entities });
+    assert.equal(r.ok, false, `放宽断言 ${looseExtra} 不应通过守卫`);
+    assert.ok(r.violations.some((v) => v.code === 'threshold-loosened'), JSON.stringify(r.violations));
+  }
+  // 收紧或持平应放行
+  assert.equal(enforcePredicateFloor(baseFilm(['at_rest(hero) <= 0.00005', 'no_intersect(hero, mustSee, tol=0mm)']), tpl, { entities }).ok, true);
+
+  // 2. 其他 M3 默认阈值与 max/minArea 数值参数放宽必须拦截，收紧放行
+  const m3Cases = [
+    ['contact(hero, ring, max=1mm)', 'contact(hero, ring, max=5mm)', 'contact(hero, ring, max=0.5mm)'],
+    ['fx_visible(glow, minArea=0.03)', 'fx_visible(glow, minArea=0.01)', 'fx_visible(glow, minArea=0.05)'],
+    ['in_focus(hero)', 'in_focus(hero) <= 10', 'in_focus(hero) <= 1'],
+    ['highlight_clip_ratio()', 'highlight_clip_ratio() <= 0.5', 'highlight_clip_ratio() <= 0.01'],
+    ['luma_p99()', 'luma_p99() <= 0.99', 'luma_p99() <= 0.95'],
+    ['no_ghost(shots)', 'no_ghost(shots) <= 0.5', 'no_ghost(shots) <= 0.1'],
+  ];
+  for (const [baseExpr, looseExpr, tightExpr] of m3Cases) {
+    const q = { base: [baseExpr] };
+    const fLoose = { ...cutFilm, predicates: { base: ['floor@1'], extra: [looseExpr] } };
+    const rLoose = enforcePredicateFloor(fLoose, q, { entities });
+    assert.equal(rLoose.ok, false, `${looseExpr} 相对 ${baseExpr} 放宽应被拦截`);
+    assert.ok(rLoose.violations.some((v) => v.code === 'threshold-loosened'), JSON.stringify(rLoose.violations));
+    const fTight = { ...cutFilm, predicates: { base: ['floor@1'], extra: [tightExpr] } };
+    assert.equal(enforcePredicateFloor(fTight, q, { entities }).ok, true, `${tightExpr} 相对 ${baseExpr} 收紧应放行`);
+  }
+
+  // 3. mustSee 逐项校验命名与实体存在性
+  for (const badMustSee of [[''], ['bad name!'], ['nonexistent'], ['ring', 'nonexistent']]) {
+    const bad = structuredClone(baseFilm());
+    bad.shots[0].roles.mustSee = badMustSee;
+    const r = enforcePredicateFloor(bad, tpl, { entities });
+    assert.equal(r.ok, false, `非法 mustSee ${JSON.stringify(badMustSee)} 不应通过守卫`);
+    assert.ok(r.violations.some((v) => v.code === 'role-missing' && v.path === 'shots/open/roles/mustSee'), JSON.stringify(r.violations));
+  }
+  const noEnts = enforcePredicateFloor(baseFilm(), tpl);
+  assert.equal(noEnts.ok, false);
+  assert.ok(noEnts.unverified.some((u) => u.path === 'shots/open/roles/mustSee'));
+});
