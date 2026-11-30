@@ -27,7 +27,7 @@ node tools/run-tests.mjs --only engine,lab    # 连同 engine/*/ 里的老测试
 
 `fixtures/paper-missing/` 是渲染器失败夹具（故意缺纸纹图），`lib/` 是浏览器夹具与快照比对，都不是测试文件。
 
-**有意改了 API**（删、改名、新增 stable 模块的导出）：确认后运行 `node tests/engine/lib/api-snapshot.mjs --write` 更新快照，在 CHANGELOG 的 [Unreleased] 记一笔。新模块按 experimental 登记，稳定后在 `api-snapshot.json` 里改成 stable。
+**有意改了 API**（删、改名、新增 stable 模块的导出）：确认后运行 `node tests/engine/lib/api-snapshot.mjs --write` 更新快照，在 changelog.d/ 写一个更新日志片段。新模块按 experimental 登记，稳定后在 `api-snapshot.json` 里改成 stable。
 
 **改着色器补丁或升级 three**：先跑 `shade-anchors.test.mjs`，再跑 `engine/look/gpu.test.mjs`（要 GPU 或 `BEIMING_ANGLE=swiftshader`；R61 / R64 守纸纹锚点的平移与推镜（位置误差 ≤ 1 像素），R62 / R63 守 scaleMode 与「原生 4K 缩回 1080 与 1080 直出高频能量相同」；R63、R64 把实测值打在测试输出的诊断行里）。
 

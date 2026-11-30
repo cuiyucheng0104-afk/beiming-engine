@@ -560,4 +560,215 @@ export async function checkPathtrace(root, spec, { env = process.env, required =
   });
 }
 
+// ── Blender（帧源 / 标准答案机 / 资产工具，U9）──
+const MAC_BLENDER = '/Applications/Blender.app/Contents/MacOS/Blender';
+const UNSAFE_BATCH_NAME = /[&|<>^%!"()\r\n]/;
+
+export function parseBlenderVersion(text) {
+  const m = /(?:^|\r?\n)[ \t]*Blender[ \t]+(\d+\.\d+\.\d+)(?=[ \t\r\n(]|$)(?:[ \t]+([^\r\n]*))?/i.exec(String(text ?? ''));
+  if (!m) return null;
+  const base = m[1];
+  const rest = (m[2] || '').trim();
+  const pre = /^(?:LTS\s+)?(Alpha|Beta|Release\s+Candidate(?:\s+\d+)?|RC\s*\d*)\b/i.exec(rest);
+  return pre ? `${base} ${pre[1].replace(/\s+/g, ' ')}` : base;
+}
+
+function isExecutableFile(p, platform = process.platform) {
+  try {
+    if (!fs.statSync(p).isFile()) return false;
+    if (platform !== 'win32') fs.accessSync(p, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function checkBlender(root, spec, { env = process.env, required = false, platform = process.platform, arch = os.arch(), macApp } = {}) {
+  const bSpec = spec?.blender || { version: '5.2.3', knownBinaries: {}, fix: {} };
+  const expectedVersion = bSpec.version || '5.2.3';
+  const platformKey = `${platform}-${arch}`;
+  const rawKnown = bSpec.knownBinaries?.[platformKey] ?? null;
+  const rawSha = rawKnown && (!rawKnown.version || rawKnown.version === expectedVersion) && typeof rawKnown.sha256 === 'string'
+    ? rawKnown.sha256.trim()
+    : '';
+  const knownSha256 = rawSha ? rawSha.toLowerCase() : null;
+  const fixCmd = pf(bSpec.fix, platform);
+  const joinFix = prefix => (fixCmd ? `${prefix}；${fixCmd}` : prefix);
+  const defaultFix = fixCmd || `安装 Blender ${expectedVersion}，或设 BEIMING_BLENDER 指向可执行文件`;
+  const explicit = String(env.BEIMING_BLENDER ?? '').trim();
+  const explicitSet = Boolean(explicit);
+  const strict = required || explicitSet;
+  const expected = `Blender ${expectedVersion}（见 tools/env/spec.json 的 blender 段）`;
+  const mkData = (over = {}) => ({
+    version: null, expectedVersion, path: null, sha256: null, platformKey, knownSha256, verified: false, ...over,
+  });
+  // platform 仅控制平台键、fix 文案与探测/批处理安全策略（便于单测覆写）；文件系统权限与子进程调用仍按宿主机 process.platform 判定。
+  const result = opts => mk('blender.runtime', 'Blender 运行时', { expected, ...opts });
+
+  let bin;
+  if (explicitSet) {
+    bin = explicit;
+  } else {
+    const macCandidate = macApp !== undefined ? macApp : (platform === 'darwin' ? MAC_BLENDER : null);
+    bin = macCandidate && isExecutableFile(macCandidate, process.platform)
+      ? macCandidate
+      : which('blender', { env, platform });
+  }
+
+  if (!bin) {
+    return result({
+      status: required ? 'fail' : 'info',
+      required,
+      found: '未找到 Blender（未设 BEIMING_BLENDER，默认路径与 PATH 均无 blender）',
+      fix: required ? defaultFix : null,
+      detail: '仅使用 Blender 帧源、标准答案机或资产工具时需要；未安装不影响其他链路与 CI',
+      data: mkData(),
+    });
+  }
+
+  let real;
+  try { real = fs.realpathSync(bin); } catch {
+    return result({
+      status: strict ? 'fail' : 'warn',
+      required: strict,
+      found: explicitSet ? `BEIMING_BLENDER=${explicit} 不存在` : `${bin} 不存在`,
+      fix: explicitSet ? joinFix('改正 BEIMING_BLENDER 的路径，或取消它') : defaultFix,
+      data: mkData(),
+    });
+  }
+
+  let isFile = false;
+  try { isFile = fs.statSync(real).isFile(); } catch { /* 不是文件 */ }
+  if (!isFile) {
+    return result({
+      status: strict ? 'fail' : 'warn',
+      required: strict,
+      found: `${explicitSet ? `BEIMING_BLENDER=${explicit}（` : ''}${real}${explicitSet ? '）' : ''} 不是可执行文件`,
+      fix: explicitSet ? joinFix('把 BEIMING_BLENDER 指向 Blender 主可执行文件') : defaultFix,
+      data: mkData({ path: real }),
+    });
+  }
+
+  if (process.platform !== 'win32') {
+    try { fs.accessSync(real, fs.constants.X_OK); } catch {
+      return result({
+        status: strict ? 'fail' : 'warn',
+        required: strict,
+        found: `${real} 不可执行`,
+        fix: `chmod +x "${real}"`,
+        data: mkData({ path: real }),
+      });
+    }
+  }
+
+  const isBatch = (platform === 'win32' || process.platform === 'win32') && /\.(cmd|bat)$/i.test(real);
+  const base = path.basename(real);
+  if (isBatch && UNSAFE_BATCH_NAME.test(base)) {
+    return result({
+      status: strict ? 'fail' : 'warn',
+      required: strict,
+      found: `${real}（批处理文件名含不安全字符，拒绝经 cmd.exe 执行）`,
+      fix: explicitSet ? joinFix('将 BEIMING_BLENDER 指向官方 blender.exe，或改用不含特殊字符的文件名') : defaultFix,
+      data: mkData({ path: real }),
+    });
+  }
+
+  const comspec = env.COMSPEC || Object.entries(env).find(([k]) => k.toLowerCase() === 'comspec')?.[1] || process.env.COMSPEC || 'cmd.exe';
+  const runVer = process.platform === 'win32' && /\.(cmd|bat)$/i.test(real)
+    ? run(comspec, ['/d', '/c', `.\\${base}`, '--version'], { cwd: path.dirname(real), env, timeout: 15_000 })
+    : run(real, ['--version'], { env, timeout: 15_000 });
+  const hashPromise = fileSha256(real).then(
+    sha256 => ({ sha256, error: null }),
+    error => ({ sha256: null, error }),
+  );
+  const [hashed, r] = await Promise.all([hashPromise, runVer]);
+
+  if (hashed.error) {
+    return result({
+      status: strict ? 'fail' : 'warn',
+      required: strict,
+      found: `${real}（无法读取计算 sha256：${hashed.error.code || hashed.error.message}）`,
+      fix: process.platform !== 'win32' && hashed.error.code === 'EACCES' ? `chmod +r "${real}"` : defaultFix,
+      detail: hashed.error.message || null,
+      data: mkData({ path: real }),
+    });
+  }
+  const digest = hashed.sha256;
+
+  if (r.error || r.timedOut || r.code !== 0) {
+    const reason = r.timedOut
+      ? '执行 --version 超时'
+      : r.error
+        ? `无法执行：${r.error.message}`
+        : r.signal
+          ? `执行 --version 被信号 ${r.signal} 终止`
+          : `执行 --version 退出码 ${r.code}`;
+    return result({
+      status: strict ? 'fail' : 'warn',
+      required: strict,
+      found: `${real}（${reason}）`,
+      fix: defaultFix,
+      detail: (r.stderr || r.stdout || '').trim().split(/\r?\n/)[0]?.slice(0, 200) || null,
+      data: mkData({ path: real, sha256: digest }),
+    });
+  }
+
+  const version = parseBlenderVersion(r.stdout) ?? parseBlenderVersion(r.stderr);
+  if (!version) {
+    return result({
+      status: strict ? 'fail' : 'warn',
+      required: strict,
+      found: `${real}（无法从 --version 输出解析版本号）`,
+      fix: defaultFix,
+      detail: `实际输出：${(r.stdout || r.stderr || '').trim().slice(0, 160) || '（空）'}`,
+      data: mkData({ path: real, sha256: digest }),
+    });
+  }
+
+  if (version !== expectedVersion) {
+    return result({
+      status: required ? 'fail' : 'warn',
+      required,
+      found: `Blender ${version}（期望 ${expectedVersion}；${real}，sha256 ${digest.slice(0, 16)}…）`,
+      fix: defaultFix,
+      detail: `版本不一致：本机为 ${version}，锁定主版本为 ${expectedVersion}；跨机器对拍与资产导出需对齐到 ${expectedVersion}`,
+      data: mkData({ version, path: real, sha256: digest }),
+    });
+  }
+
+  if (!knownSha256) {
+    return result({
+      status: 'warn',
+      required,
+      found: `Blender ${version}（${real}，sha256 ${digest.slice(0, 16)}…，本平台哈希待采集）`,
+      expected: `Blender ${expectedVersion}，且 sha256 与 tools/env/spec.json 的 blender.knownBinaries["${platformKey}"] 一致`,
+      fix: `在已验收的 ${platformKey} 真机核对发行来源后，将 sha256 回填到 tools/env/spec.json 的 blender.knownBinaries["${platformKey}"]`,
+      detail: `版本已对齐 ${expectedVersion}，但本平台（${platformKey}）的锁定哈希尚未实采（status: pending-capture）`,
+      data: mkData({ version, path: real, sha256: digest }),
+    });
+  }
+
+  if (digest !== knownSha256) {
+    return result({
+      status: required ? 'fail' : 'warn',
+      required,
+      found: `Blender ${version}（${real}，sha256 ${digest.slice(0, 16)}… 与锁定值不符）`,
+      expected: `Blender ${expectedVersion}（sha256 ${knownSha256.slice(0, 16)}…）`,
+      fix: `确认 Blender ${expectedVersion} 安装包来源；若为官方重打构建，重跑对拍验收后再更新 tools/env/spec.json 的 blender.knownBinaries["${platformKey}"]`,
+      detail: `版本都是 ${version}，但可执行文件 sha256（${digest.slice(0, 16)}…）与锁定值（${knownSha256.slice(0, 16)}…）不一致`,
+      data: mkData({ version, path: real, sha256: digest }),
+    });
+  }
+
+  return result({
+    status: 'pass',
+    required,
+    found: `Blender ${version}（${real}，sha256 ${digest.slice(0, 16)}… 已校验）`,
+    expected: `Blender ${expectedVersion}（sha256 ${knownSha256.slice(0, 16)}…）`,
+    fix: null,
+    detail: null,
+    data: mkData({ version, path: real, sha256: digest, verified: true }),
+  });
+}
+
 export { venvPython, os };
