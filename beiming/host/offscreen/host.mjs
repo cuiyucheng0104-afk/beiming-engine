@@ -208,55 +208,74 @@ export async function openOffscreenHost(opts = {}) {
 
     let renderer;
     await withInitLock(async () => {
+      const prevSelfDesc = Object.getOwnPropertyDescriptor(globalThis, 'self');
       globalThis.self = clock.self;
-      renderer = new THREE.WebGPURenderer({ canvas, antialias: false, device });
-      await renderer.init();
+      try {
+        renderer = new THREE.WebGPURenderer({ canvas, antialias: false, device });
+        await renderer.init();
+      } catch (e) {
+        try { await renderer?.dispose?.(); } catch {}
+        throw e;
+      } finally {
+        if (prevSelfDesc !== undefined) Object.defineProperty(globalThis, 'self', prevSelfDesc);
+        else delete globalThis.self;
+      }
     });
-    renderer.setSize(baseW, baseH, false);
-
-    const entryUrl = pathToFileURL(resolve(env.filmDir, entry)).href;
-    const mod = await import(entryUrl);
-    if (typeof mod.build !== 'function') {
-      renderer.dispose();
-      throw bad(`镜头入口 ${entry} 没有导出 build(ctx) 函数`);
-    }
 
     const frames = input.shot.out - input.shot.in;
-    const rng = (arg) => stream(streamName(locked.seed, input.shot.id, arg));
-    const events = (input.events?.events ?? []).filter((e) => e.kind === 'named');
-    const ctx = {
-      THREE,
-      renderer,
-      size: [baseW, baseH],
-      fps: input.output.fps,
-      frames,
-      params: input.shot.params ?? {},
-      seed: locked.seed,
-      rng,
-      shot: Object.freeze({ id: input.shot.id, in: input.shot.in, frames }),
-      tokens: structuredClone(input.tokens ?? {}),
-      events: Object.freeze(Object.fromEntries(events.map((e) => [e.id, e.frame - input.shot.in]))),
-      tracks: { apply() {} },
-      cards: { use() { throw new SourceError('contract.unsupported-mode', '离屏实验宿主 native-code 探针不接卡'); } },
-      assets: { load(ref) { throw new Error(`资产 ${ref} 未装载`); } },
-      anchor(entity, name) { throw new Error(`没有锚点 ${entity}#${name}`); },
-    };
+    let loaded;
+    let manifest;
+    let rt;
+    try {
+      renderer.setSize(baseW, baseH, false);
 
-    const loaded = await mod.build(ctx);
-    const names = Object.keys(loaded.entities ?? {}).sort();
-    const manifest = {
-      frames,
-      entities: names.map((name, idx) => ({
-        id: idx + 1,
-        name,
-        class: loaded.entities[name]?.isPoints ? 'particles' : names.some((n) => n.startsWith(`${name}.`)) ? 'assembly' : 'part',
-      })),
-    };
-    const rt = new THREE.RenderTarget(baseW, baseH, {
-      type: THREE.FloatType,
-      minFilter: THREE.NearestFilter,
-      magFilter: THREE.NearestFilter,
-    });
+      const entryUrl = pathToFileURL(resolve(env.filmDir, entry)).href;
+      const mod = await import(entryUrl);
+      if (typeof mod.build !== 'function') {
+        throw bad(`镜头入口 ${entry} 没有导出 build(ctx) 函数`);
+      }
+
+      const rng = (arg) => stream(streamName(locked.seed, input.shot.id, arg));
+      const events = (input.events?.events ?? []).filter((e) => e.kind === 'named');
+      const ctx = {
+        THREE,
+        renderer,
+        size: [baseW, baseH],
+        fps: input.output.fps,
+        frames,
+        params: input.shot.params ?? {},
+        seed: locked.seed,
+        rng,
+        shot: Object.freeze({ id: input.shot.id, in: input.shot.in, frames }),
+        tokens: structuredClone(input.tokens ?? {}),
+        events: Object.freeze(Object.fromEntries(events.map((e) => [e.id, e.frame - input.shot.in]))),
+        tracks: { apply() {} },
+        cards: { use() { throw new SourceError('contract.unsupported-mode', '离屏实验宿主 native-code 探针不接卡'); } },
+        assets: { load(ref) { throw new Error(`资产 ${ref} 未装载`); } },
+        anchor(entity, name) { throw new Error(`没有锚点 ${entity}#${name}`); },
+      };
+
+      loaded = await mod.build(ctx);
+      const names = Object.keys(loaded.entities ?? {}).sort();
+      manifest = {
+        frames,
+        entities: names.map((name, idx) => ({
+          id: idx + 1,
+          name,
+          class: loaded.entities[name]?.isPoints ? 'particles' : names.some((n) => n.startsWith(`${name}.`)) ? 'assembly' : 'part',
+        })),
+      };
+      rt = new THREE.RenderTarget(baseW, baseH, {
+        type: THREE.FloatType,
+        minFilter: THREE.NearestFilter,
+        magFilter: THREE.NearestFilter,
+      });
+    } catch (e) {
+      try { await loaded?.dispose?.(); } catch {}
+      try { rt?.dispose?.(); } catch {}
+      try { await renderer.dispose(); } catch {}
+      throw e;
+    }
 
     let sessionClosed = false;
     const session = {
@@ -323,9 +342,23 @@ export async function openOffscreenHost(opts = {}) {
         if (sessionClosed) return;
         sessionClosed = true;
         sessions.delete(session);
-        loaded.dispose?.();
-        rt.dispose();
-        renderer.dispose();
+        let firstErr;
+        try {
+          await loaded.dispose?.();
+        } catch (e) {
+          firstErr ??= e;
+        }
+        try {
+          rt.dispose();
+        } catch (e) {
+          firstErr ??= e;
+        }
+        try {
+          await renderer.dispose();
+        } catch (e) {
+          firstErr ??= e;
+        }
+        if (firstErr !== undefined) throw firstErr;
       },
     };
 
@@ -336,8 +369,23 @@ export async function openOffscreenHost(opts = {}) {
   async function close() {
     if (hostClosed) return;
     hostClosed = true;
-    for (const s of [...sessions]) await s.close();
-    device.destroy();
+    let firstErr;
+    try {
+      for (const s of [...sessions]) {
+        try {
+          await s.close();
+        } catch (e) {
+          firstErr ??= e;
+        }
+      }
+    } finally {
+      try {
+        device.destroy();
+      } catch (e) {
+        firstErr ??= e;
+      }
+    }
+    if (firstErr !== undefined) throw firstErr;
   }
 
   return {

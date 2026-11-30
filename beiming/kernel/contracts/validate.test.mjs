@@ -51,3 +51,26 @@ test('锁文件的算子链：空数组是结构非法', async () => {
   lock.viewChain[key] = [];
   assert.ok(loaded.validate(lock).schemaErrors.some((e) => e.includes(`/viewChain/${key}`)), key);
 });
+
+test('事件核对 EV4 拒绝指向非切点的 cut 算式', () => {
+  const film = {
+    format: 'film/3.0',
+    id: 'f_cut',
+    output: { size: [640, 360], fps: '24/1', frames: 1000 },
+    shots: [{ id: 's01', in: 0, out: 1000, source: 'blender', host: 'cycles', mode: 'cards-data', colorRef: 'scene' }],
+    events: [{ id: 'bad', frame: 'cut(999)' }],
+    style: { view: { scene: 'agx-mhc', display: 'srgb' } },
+    predicates: { base: ['floor@1'] },
+    delivery: { master: 'h264-crf14-bt709' },
+  };
+  const events = {
+    format: 'events/0.1',
+    film: 'f_cut',
+    fps: '24/1',
+    frames: 1000,
+    events: [{ id: 'bad', frame: 999, sub: 0, kind: 'named', from: 'film' }],
+  };
+  const res = loaded.validate({ format: 'events-check/0.1', events, film });
+  assert.deepEqual(res.schemaErrors, []);
+  assert.deepEqual(Object.keys(res.violations), ['EV4']);
+});

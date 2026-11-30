@@ -59,7 +59,7 @@
 
 错误对象 `{code, message, hint}`：
 
-- `code`：点分的机器码，**前缀决定退出码**：`usage.*` → 2、`env.*` → 3、`contract.*` → 4、`busy.*` → 5、`timeout*` → 124、`signal.sigint` / `signal.sigterm` → 130 / 143，其他（如 `failure.io`、`failure.internal`）→ 1。
+- `code`：点分的机器码，**前缀决定退出码**（以 `beiming/kernel/contracts/errors/errors.json` 为准）：`usage.*` → 2、`env.*` → 3、`contract.*` / `auth.*` → 4、`busy.*` → 5、`timeout.*` → 124、`signal.sigint` / `signal.sigterm` → 130 / 143，其他（含裸的 `timeout`、`failure.io`、`failure.internal`）→ 1；旧的裸码 `timeout` 迁移为带点分后缀的 `timeout.<具体原因>`（如 `timeout.budget`、`timeout.ffmpeg`）。
 - `message`：中文，一句话说清出了什么问题、在哪个文件或参数上。
 - `hint`：下一步怎么做（一条命令、一个文件或一节文档）；确实没有时为 `null`。
 - 未预期的异常记为 `failure.internal`（退出 1），默认不打印堆栈；设 `BEIMING_DEBUG=1` 重跑才打印。

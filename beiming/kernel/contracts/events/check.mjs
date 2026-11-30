@@ -3,6 +3,8 @@
 // （核对记录里判它的 events 段），EV7 的前一半（frame 落在 [0, frames) 内）也是；
 // EV4 到 EV6 和 EV7 里带 shot 的那一半要对着片子描述判，只在核对记录带 film 段时判。
 
+import { expandEventFrames } from '../../eval/events.mjs';
+
 /** 5.2：逐字符按码点比，短的前缀在前 */
 function cmpId(a, b) {
   const x = [...a];
@@ -14,23 +16,41 @@ function cmpId(a, b) {
   return x.length - y.length;
 }
 
-const EXPR = /^(?:cut\((0|[1-9]\d*)\)|event\(([^()\s]+)\))(?: ([+-]) ([1-9]\d*))?$/;
+const EVENT_REF = /^event\(([a-z][a-z0-9-]*)\)(?: [+-] [1-9]\d*)?$/;
 
-/** D 契约 5.3：把整数或时刻算式展开成全片帧号；展开不了返回 undefined */
-function expand(film, v, seen = new Set()) {
-  if (Number.isInteger(v)) return v;
-  const m = typeof v === 'string' ? EXPR.exec(v) : null;
-  if (!m) return undefined;
-  let base;
-  if (m[1] !== undefined) base = Number(m[1]);
-  else {
-    const ev = (film.events ?? []).find((e) => e.id === m[2]);
-    if (!ev || seen.has(m[2])) return undefined;
-    base = expand(film, ev.frame, new Set(seen).add(m[2]));
-    if (base === undefined) return undefined;
+/** D 契约 5.3：复用求值核的时刻算式与切点校验展开事件帧号；展开不了返回 undefined */
+function expandAll(film) {
+  const src = film.events ?? [];
+  if (!src.length) return Object.create(null);
+  const shots = film.shots ?? [];
+  const bare = src.map(({ id, frame }) => ({ id, frame }));
+  try {
+    return expandEventFrames({ output: film.output, shots, events: bare });
+  } catch {
+    const out = Object.create(null);
+    for (const ev of src) {
+      const seen = new Set();
+      const subset = [];
+      const stack = [ev.id];
+      while (stack.length) {
+        const curId = stack.pop();
+        if (seen.has(curId)) continue;
+        seen.add(curId);
+        for (const item of src) {
+          if (item.id !== curId) continue;
+          subset.push({ id: item.id, frame: item.frame });
+          const m = typeof item.frame === 'string' ? EVENT_REF.exec(item.frame) : null;
+          if (m && !seen.has(m[1])) stack.push(m[1]);
+        }
+      }
+      try {
+        out[ev.id] = expandEventFrames({ output: film.output, shots, events: subset })[ev.id];
+      } catch {
+        out[ev.id] = undefined;
+      }
+    }
+    return out;
   }
-  if (m[3] === undefined) return base;
-  return m[3] === '+' ? base + Number(m[4]) : base - Number(m[4]);
 }
 
 const tableOf = (o) => (o?.format === 'events/0.1' ? o : o?.format === 'events-check/0.1' ? o.events : null);
@@ -64,13 +84,14 @@ export const checks = {
   EV4: onFilm((table, film) => {
     const named = table.events.filter((e) => e.kind === 'named');
     const src = film.events ?? [];
+    const frames = expandAll(film);
     const out = [];
     for (const ev of src) if (!named.some((e) => e.id === ev.id)) out.push(`片子描述的事件 ${ev.id} 没有对应的命名条目`);
     for (const e of named) if (!src.some((ev) => ev.id === e.id)) out.push(`命名条目 ${e.id} 在片子描述的 events 里没有`);
     for (const ev of src) {
       const e = named.find((x) => x.id === ev.id);
       if (!e) continue;
-      const f = expand(film, ev.frame);
+      const f = frames[ev.id];
       // 展开不了说明片子描述违反 D2，求值核本该拒收；交了事件表就算对不上
       if (f === undefined) out.push(`事件 ${ev.id} 的 frame ${JSON.stringify(ev.frame)} 展开不了（片子描述违反 D 契约 D2），求值核必须拒收，却交出了事件表`);
       else if (e.frame !== f) out.push(`命名条目 ${e.id} 的 frame 是 ${e.frame}，事件的 frame ${JSON.stringify(ev.frame)} 展开是 ${f}`);

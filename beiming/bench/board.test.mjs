@@ -1348,3 +1348,229 @@ test('O12 负例与原型污染门禁：非法 filmType / source.renderer / fram
   assert.equal(protoTraps, 0);
 });
 
+test('buildHiddenIdMap 与 buildBoard 共用码点排序编号：同级大写排在小写之前', async () => {
+  const boardMod = await import('./board.mjs');
+  assert.equal(typeof boardMod.buildHiddenIdMap, 'function', 'board.mjs 应导出 buildHiddenIdMap 供套卷复用');
+  const items = [
+    question('h-a', 1, { flags: { hidden: true, expectedFail: false, blockedBy: [] } }),
+    question('h-B', 1, { flags: { hidden: true, expectedFail: false, blockedBy: [] } }),
+  ];
+  const map = boardMod.buildHiddenIdMap(items);
+  assert.equal(map.get('h-B'), 'hidden-L1-1');
+  assert.equal(map.get('h-a'), 'hidden-L1-2');
+
+  const masked = buildBoard({
+    asOf: AS_OF,
+    questions: items,
+    results: [
+      result('h-B', 'three', 'm1', 'pass', 1, { visibility: 'hidden' }),
+      result('h-a', 'three', 'm1', 'fail', 0, { visibility: 'hidden' }),
+    ],
+    maskHiddenIds: true,
+  });
+  const byId = new Map(masked.matrix.rows.map((r) => [r.questionId, r.rowMean]));
+  assert.equal(byId.get('hidden-L1-1'), 1);
+  assert.equal(byId.get('hidden-L1-2'), 0);
+});
+
+test('从未掩码历史目录切到 --mask-hidden-ids 时，新旧全部历史的 calibration 与 calibrationChanged 统一掩码且零原题号泄露', (t) => {
+  // 1) 纯函数路径：第 1 天未掩码（带隐藏题校准记录），第 2 天开启 maskHiddenIds
+  const pub = question('1-1', 1, { calibration: { version: 1, status: 'calibrated', updatedAt: '2026-11-25' } });
+  const hidA = question('hid-alpha-91', 2, {
+    flags: { hidden: true, expectedFail: false, blockedBy: [] },
+    calibration: { version: 1, status: 'calibrated', updatedAt: '2026-11-25' },
+  });
+  const hidB = question('hid-beta-92', 2, {
+    flags: { hidden: true, expectedFail: false, blockedBy: [] },
+    calibration: { version: 1, status: 'calibrated', updatedAt: '2026-11-25' },
+  });
+  const day1Unmasked = buildBoard({
+    asOf: '2026-11-25',
+    questions: [pub, hidA, hidB],
+    results: [
+      result('1-1', 'three', 'm1', 'pass', 1, { level: 1 }),
+      result('hid-alpha-91', 'three', 'm1', 'pass', 1, { level: 2, visibility: 'hidden' }),
+      result('hid-beta-92', 'three', 'm1', 'fail', 0, { level: 2, visibility: 'hidden' }),
+    ],
+  });
+  assert.ok(JSON.stringify(day1Unmasked.history).includes('hid-alpha-91'));
+
+  const hidBUpdated = question('hid-beta-92', 2, {
+    flags: { hidden: true, expectedFail: false, blockedBy: [] },
+    calibration: { version: 2, status: 'calibrated', updatedAt: '2026-11-26' },
+  });
+  const day2Masked = buildBoard({
+    asOf: '2026-11-26',
+    questions: [pub, hidA, hidBUpdated],
+    results: [
+      result('1-1', 'three', 'm1', 'pass', 1, { level: 1 }),
+      result('hid-alpha-91', 'three', 'm1', 'pass', 1, { level: 2, visibility: 'hidden' }),
+      result('hid-beta-92', 'three', 'm1', 'pass', 1, { level: 2, visibility: 'hidden' }),
+    ],
+    history: day1Unmasked.history,
+    maskHiddenIds: true,
+  });
+  const day2Text = JSON.stringify(day2Masked) + renderBoardHtml(day2Masked);
+  for (const rawId of ['hid-alpha-91', 'hid-beta-92']) {
+    assert.equal(day2Text.includes(rawId), false, `开启掩码后 board 与 HTML 不得泄露旧历史隐藏题号 ${rawId}`);
+  }
+  assert.deepEqual(
+    day2Masked.history[0].calibration.map((c) => c.questionId),
+    ['1-1', 'hidden-L2-1', 'hidden-L2-2'],
+  );
+  assert.deepEqual(day2Masked.history[0].calibrationChanged, ['1-1', 'hidden-L2-1', 'hidden-L2-2']);
+  assert.deepEqual(day2Masked.history[1].calibrationChanged, ['hidden-L2-2']);
+
+  // appendBoardHistory 传入同一张映射表时同样掩码旧历史
+  const appended = appendBoardHistory(day1Unmasked.history, day2Masked, {
+    hiddenIdMap: new Map([['hid-alpha-91', 'hidden-L2-1'], ['hid-beta-92', 'hidden-L2-2']]),
+  });
+  assert.deepEqual(appended, day2Masked.history);
+  assert.equal(JSON.stringify(appended).includes('hid-alpha-91'), false);
+  assert.equal(JSON.stringify(appended).includes('hid-beta-92'), false);
+
+  // 2) CLI 路径：第 1 天未掩码写盘，第 2 天对同一 --out-dir 加 --mask-hidden-ids 重跑
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-b9-mask-switch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const qDir = join(dir, 'questions');
+  const outDir = join(dir, 'out');
+  mkdirSync(qDir, { recursive: true });
+  const base29 = JSON.parse(readFileSync(join(REPO, 'beiming/bench/questions/level-1/29-1.json'), 'utf8'));
+  const makeFileQ = (id, level, hidden, calVersion) => {
+    const q = {
+      ...structuredClone(base29),
+      id,
+      level,
+      title: hidden ? `SECRET-${id}` : `PUBLIC-${id}`,
+      flags: { hidden, expectedFail: false, blockedBy: [] },
+      calibration: { status: 'calibrated', source: 'B7 测试', noiseFloor: 0, version: calVersion },
+    };
+    delete q.refs;
+    return q;
+  };
+  writeFileSync(join(qDir, '29-1.json'), JSON.stringify(makeFileQ('29-1', 1, false, 1), null, 2));
+  writeFileSync(join(qDir, '91-1.json'), JSON.stringify(makeFileQ('91-1', 2, true, 1), null, 2));
+  writeFileSync(join(qDir, '91-2.json'), JSON.stringify(makeFileQ('91-2', 2, true, 1), null, 2));
+
+  const r1 = run(['build', '--as-of', '2026-11-25', '--out-dir', outDir, '--questions-dir', qDir]);
+  assert.equal(r1.code, 0, r1.stderr);
+  assert.ok(readFileSync(join(outDir, 'history.json'), 'utf8').includes('91-1'));
+
+  // 第 2 天更新 91-2 校准版本并切换 --mask-hidden-ids
+  writeFileSync(join(qDir, '91-2.json'), JSON.stringify(makeFileQ('91-2', 2, true, 2), null, 2));
+  const r2 = run(['build', '--as-of', '2026-11-26', '--out-dir', outDir, '--questions-dir', qDir, '--mask-hidden-ids']);
+  assert.equal(r2.code, 0, r2.stderr);
+
+  for (const name of ['board.json', 'history.json', 'index.html']) {
+    const content = readFileSync(join(outDir, name), 'utf8');
+    for (const rawId of ['91-1', '91-2']) {
+      assert.equal(content.includes(rawId), false, `${name} 切换掩码后不得残留原隐藏题号 ${rawId}`);
+    }
+  }
+  const finalHistory = JSON.parse(readFileSync(join(outDir, 'history.json'), 'utf8'));
+  assert.equal(finalHistory.length, 2);
+  assert.deepEqual(finalHistory[0].calibration.map((c) => c.questionId), ['29-1', 'hidden-L2-1', 'hidden-L2-2']);
+  assert.deepEqual(finalHistory[1].calibrationChanged, ['hidden-L2-2']);
+});
+
+test('开启掩码时，历史里已退役的隐藏题能用旧看板确认身份就掩码，无法确认身份则拦截发布且不回显原题号', (t) => {
+  // 1) 纯函数路径：历史里含无法确认身份的题号（既不在当前题库/结果，也未提供旧记录身份）必须拦截并报错，且报错不回显该题号
+  const pub = question('1-1', 1, { calibration: { version: 1, status: 'calibrated', updatedAt: '2026-11-25' } });
+  const hidActive = question('hid-active-91', 2, {
+    flags: { hidden: true, expectedFail: false, blockedBy: [] },
+    calibration: { version: 1, status: 'calibrated', updatedAt: '2026-11-25' },
+  });
+  const hidRetired = question('hid-retired-99', 2, {
+    flags: { hidden: true, expectedFail: false, blockedBy: [] },
+    calibration: { version: 1, status: 'calibrated', updatedAt: '2026-11-25' },
+  });
+  const day1 = buildBoard({
+    asOf: '2026-11-25',
+    questions: [pub, hidActive, hidRetired],
+    results: [],
+  });
+  assert.ok(JSON.stringify(day1.history).includes('hid-retired-99'));
+
+  // 第 2 天 hid-retired-99 已退役且无任何旧身份记录：buildBoard 必须拦截发布且报错不回显原题号
+  assert.throws(
+    () => buildBoard({
+      asOf: '2026-11-26',
+      questions: [pub, hidActive],
+      results: [],
+      history: day1.history,
+      maskHiddenIds: true,
+    }),
+    (err) => {
+      assert.equal(err?.code, 'contract.unidentified-history-id');
+      assert.equal(String(err?.message ?? '').includes('hid-retired-99'), false, '拦截报错不得回显未知历史题号');
+      return true;
+    },
+  );
+
+  // 提供旧记录身份后可确认 hid-retired-99 是 2 级隐藏题并统一掩码
+  const day2Confirmed = buildBoard({
+    asOf: '2026-11-26',
+    questions: [pub, hidActive],
+    results: [],
+    history: day1.history,
+    historyIdentities: [{ questionId: 'hid-retired-99', level: 2, hidden: true }],
+    maskHiddenIds: true,
+  });
+  const confirmedText = JSON.stringify(day2Confirmed) + renderBoardHtml(day2Confirmed);
+  assert.equal(confirmedText.includes('hid-retired-99'), false, '确认身份后的退役隐藏题不得出现在看板与历史中');
+  assert.equal(confirmedText.includes('hid-active-91'), false);
+  assert.deepEqual(
+    day2Confirmed.history[0].calibration.map((c) => c.questionId),
+    ['1-1', 'hidden-L2-1', 'hidden-L2-2'],
+  );
+
+  // 2) CLI 路径：第 1 天未掩码写盘（有 board.json 与 history.json），第 2 天退役隐藏题后开启 --mask-hidden-ids：
+  //    2a) 同目录保留旧 board.json 时，可用旧看板确认身份并成功掩码发布
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-b9-retired-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const qDir = join(dir, 'questions');
+  const outWithBoard = join(dir, 'out-with-board');
+  mkdirSync(qDir, { recursive: true });
+  const base29 = JSON.parse(readFileSync(join(REPO, 'beiming/bench/questions/level-1/29-1.json'), 'utf8'));
+  const makeFileQ = (id, level, hidden) => {
+    const q = {
+      ...structuredClone(base29),
+      id,
+      level,
+      title: hidden ? `SECRET-${id}` : `PUBLIC-${id}`,
+      flags: { hidden, expectedFail: false, blockedBy: [] },
+      calibration: { status: 'calibrated', source: 'B7 测试', noiseFloor: 0, version: 1 },
+    };
+    delete q.refs;
+    return q;
+  };
+  writeFileSync(join(qDir, '29-1.json'), JSON.stringify(makeFileQ('29-1', 1, false), null, 2));
+  writeFileSync(join(qDir, '91-1.json'), JSON.stringify(makeFileQ('91-1', 2, true), null, 2));
+  writeFileSync(join(qDir, '91-8.json'), JSON.stringify(makeFileQ('91-8', 2, true), null, 2));
+
+  assert.equal(run(['build', '--as-of', '2026-11-25', '--out-dir', outWithBoard, '--questions-dir', qDir]).code, 0);
+  // 退役 91-8
+  rmSync(join(qDir, '91-8.json'));
+  const rConfirmed = run(['build', '--as-of', '2026-11-26', '--out-dir', outWithBoard, '--questions-dir', qDir, '--mask-hidden-ids']);
+  assert.equal(rConfirmed.code, 0, rConfirmed.stderr);
+  for (const name of ['board.json', 'history.json', 'index.html']) {
+    const content = readFileSync(join(outWithBoard, name), 'utf8');
+    assert.equal(content.includes('91-8'), false, `${name} 不得泄露已退役隐藏题 91-8`);
+    assert.equal(content.includes('91-1'), false, `${name} 不得泄露隐藏题 91-1`);
+  }
+
+  //    2b) 只有孤立 history.json（无旧 board.json 可确认 91-retired 身份）时，必须拦截发布（exit 4）且不改盘、不回显原题号
+  const outBare = join(dir, 'out-bare-history');
+  mkdirSync(outBare, { recursive: true });
+  writeFileSync(join(outBare, 'history.json'), JSON.stringify(day1.history, null, 2));
+  const beforeBare = readFileSync(join(outBare, 'history.json'), 'utf8');
+  const rBlocked = run(['build', '--as-of', '2026-11-26', '--out-dir', outBare, '--questions-dir', qDir, '--mask-hidden-ids', '--json']);
+  assert.equal(rBlocked.code, 4, `无法确认身份的历史条目应退出 4，实得 ${rBlocked.code}: ${rBlocked.stderr}`);
+  assert.equal((rBlocked.stdout + rBlocked.stderr).includes('hid-retired-99'), false, '拦截输出不得回显原题号');
+  assert.equal(readFileSync(join(outBare, 'history.json'), 'utf8'), beforeBare, '拦截后不得改写既有 history.json');
+  assert.equal(existsSync(join(outBare, 'board.json')), false, '拦截后不得写出 board.json');
+});
+
+
+
+

@@ -434,9 +434,9 @@ function extractItemObservation(question, itemIndex, readings, verdict, opts = {
     }
     return {
       pass,
-      movedRatio: roundNum(d.movedRatio ?? null, 4),
+      movedRatio: roundNum(d.followedRatio ?? d.movedRatio ?? null, 4),
       movableRatio: roundNum(d.movableRatio ?? null, 4),
-      requiredMovedRatio: roundNum(d.requiredMovedRatio ?? null, 4),
+      requiredMovedRatio: roundNum(d.reqFollowedRatio ?? d.requiredMovedRatio ?? null, 4),
     };
   }
 
@@ -906,7 +906,7 @@ function pickPositiveWorst(question, itemIndex, observations) {
     }
     if (question.id === '29-2' && item.metric === 'beat.onset-hit') return -(obs.lift ?? 1);
     if (question.id === '30-1' && item.metric === 'beat.onset-hit') return -(obs.lift ?? 1);
-    if (question.id === '30-1' && item.metric === 'timeline.bpm-follow') return -(obs.movedRatio ?? 1);
+    if (question.id === '30-1' && item.metric === 'timeline.bpm-follow') return -Math.min(obs.movedRatio ?? 1, obs.requiredMovedRatio ?? 1);
     if (question.id === '15-2' && item.metric === 'motion.zoom-pan') return (obs.maxPanPx ?? 0) + (obs.maxErrorGap ?? 0);
     if (question.id === '18-1' && args.maxSubtitleLagSec !== undefined) return obs.subtitleLagSec ?? -1;
     if (question.id === '18-1' && args.minLeadSec !== undefined) return -Math.min(obs.medianLeadSec ?? 1, obs.medianTailSec ?? 1);
@@ -960,7 +960,7 @@ function pickNegativeBest(question, itemIndex, failingObservations) {
     }
     if (question.id === '29-2' && item.metric === 'beat.onset-hit') return Math.abs(args.minHitRate - (obs.hitRate ?? 0));
     if (question.id === '30-1' && item.metric === 'beat.onset-hit') return Math.abs(args.minHitRate - (obs.hitRate ?? 0));
-    if (question.id === '30-1' && item.metric === 'timeline.bpm-follow') return Math.abs(args.minMovedRatio - (obs.movedRatio ?? 0));
+    if (question.id === '30-1' && item.metric === 'timeline.bpm-follow') return Math.abs(args.minMovedRatio - Math.min(obs.movedRatio ?? 0, obs.requiredMovedRatio ?? 1));
     if (question.id === '15-2' && item.metric === 'motion.zoom-pan') return (obs.maxPanPx ?? 1e6) + (obs.maxErrorGap ?? 0);
     if (question.id === '18-1' && args.maxSubtitleLagSec !== undefined) return Math.abs((obs.subtitleLagSec ?? 1e6) - args.maxSubtitleLagSec);
     if (question.id === '18-2') return obs.maxOffsetFrames ?? 1e6;

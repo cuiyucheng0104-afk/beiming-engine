@@ -1030,3 +1030,35 @@ test('B3-23 十五审甲类回归（27-1 镜头内平滑快摇与孤立弱硬切
     assert.deepEqual([passed(verdict), verdict.score, verdict.basePass, verdict.pass], [[true, true], 1, true, true]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('30-1 判分详情补返 movableRatio 与 reqFollowedRatio 并保持既有字段不变', async () => {
+  const { evaluate } = await evaluator();
+  const q = question('30-1');
+  const ref = reading('30-1.reference');
+  const hard = reading('30-1.hardcoded');
+
+  const refVerdict = evaluate(q, ref);
+  assert.equal(refVerdict.pass, true);
+  assert.equal(refVerdict.items[1].detail.followed, 20);
+  assert.equal(refVerdict.items[1].detail.events, 20);
+  assert.equal(refVerdict.items[1].detail.followedRatio, 1);
+  assert.equal(refVerdict.items[1].detail.movableCount, 20);
+  assert.equal(refVerdict.items[1].detail.movableRatio, 1);
+  assert.equal(refVerdict.items[1].detail.reqFollowedRatio, 1);
+  assert.deepEqual(refVerdict.items[1].detail.unfollowedIds, []);
+  assert.deepEqual(refVerdict.items[1].detail.missingIds, []);
+
+  const hardVerdict = evaluate(q, hard);
+  assert.equal(hardVerdict.pass, false);
+  assert.equal(hardVerdict.items[1].detail.followedRatio, 0);
+  assert.equal(hardVerdict.items[1].detail.movableRatio, 1);
+  assert.equal(hardVerdict.items[1].detail.reqFollowedRatio, 0);
+
+  // 仅 m01 写死不跟拍（其余 19 个正常跟拍）：followedRatio 与 reqFollowedRatio 均为 19/20
+  const partialProbe = ref.probeBeatEvents.map((e) => (e.id === 'm01' ? { ...e, frame: ref.beatEvents[0].frame } : e));
+  const partialVerdict = evaluate(q, { ...ref, probeBeatEvents: partialProbe });
+  assert.equal(partialVerdict.items[1].pass, false);
+  assert.equal(partialVerdict.items[1].detail.followedRatio, 19 / 20);
+  assert.equal(partialVerdict.items[1].detail.movableRatio, 1);
+  assert.equal(partialVerdict.items[1].detail.reqFollowedRatio, 19 / 20);
+});
