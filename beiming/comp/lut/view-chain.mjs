@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CompError, bad, escapeFilterValue, runTool, tools } from '../stitch.mjs';
+import { CompError, bad, escapeFilterValue, runTool, tools } from '../tool.mjs';
 import { agxChain } from './bake-agx.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));

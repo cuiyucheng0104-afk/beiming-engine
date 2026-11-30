@@ -79,6 +79,8 @@ pub struct Gpu {
     /// 北冥：上一次上传的三角形 BLAS，按「分组或网格 + 建法 + 各段的三角形数、是否不透明 + 顶点的字节」的 SHA-256 做键。下一次上传
     /// 遇到同一个键就直接用（建好的 BLAS 不再依赖顶点缓冲，只读），只建新的；每次上传之后只留这一次用到的
     tri_blases: std::sync::Mutex<std::collections::HashMap<[u8; 32], wgpu::Blas>>,
+    /// 北冥：整帧读回缓冲，解除映射后留给下一帧，容量不够时再换。
+    readback: std::sync::Mutex<Option<wgpu::Buffer>>,
 }
 
 /// Where the last upload's procedural blobs are on the GPU: a rebuild with the same geometries (`ProcLayout::key`)
@@ -1693,7 +1695,7 @@ impl Gpu {
         let no_vis_bufs = KernelBufs::new(&device, merged, guard_room(hwrt), 1, 64, 64, 64, 64);
         let no_vis = vis_bind_group(&device, &vis_layout, &no_vis_view, &no_vis_bufs, true);
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout), Some(&vis_layout)], immediate_size: 0 });
-        Ok(Gpu { instance, adapter, timestamps, device, queue, adapter_info, uniform_tables, whole_tables, switches, pipeline_cache, source: src, module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), layout, vis_layout, no_vis, no_vis_bufs, no_vis_view, no_grid_view, hwrt, pages: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(), time_tlas: false, tri_blases: Default::default() })
+        Ok(Gpu { instance, adapter, timestamps, device, queue, adapter_info, uniform_tables, whole_tables, switches, pipeline_cache, source: src, module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), layout, vis_layout, no_vis, no_vis_bufs, no_vis_view, no_grid_view, hwrt, pages: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(), time_tlas: false, tri_blases: Default::default(), readback: Default::default() })
     }
 
     /// 北冥：`core-render info --limits` 打的全文：适配器的信息、上限与特性，加上这台设备实际申请到的上限与特性
@@ -2471,6 +2473,14 @@ impl Gpu {
         if base.integrator.sobol_index_mask == 0 {
             return Err(anyhow!("全局参数的 integrator.sobol_index_mask 是 0：每个样本会取同一个点。用 KernelIntegrator::new 填"));
         }
+        const MAX_BATCH: u32 = 64;
+        let fixed_batch = match std::env::var_os("BEIMING_CORE_BATCH") {
+            None => None,
+            Some(value) => match value.to_str().and_then(|s| s.parse::<u32>().ok()) {
+                Some(n @ 1..=MAX_BATCH) => Some(n),
+                _ => return Err(anyhow!("BEIMING_CORE_BATCH 要填 1 到 {MAX_BATCH} 的整数，收到 {value:?}")),
+            },
+        };
         let up = self.upload(scene, &self.film_buffer(w, h, &base.film)?, tri_verts, groups, nodes, emitters, emitter_tris, light_tree, env, env_cdf, energy, timings)?;
         let film = FilmSwitches::of(&base, aux);
         let pipeline = self.pipeline_of(&up.kernel, film, COLOR_ENTRY);
@@ -2478,47 +2488,66 @@ impl Gpu {
         let (b_film, b_params, bg) = (&up.film, &up.params, &up.bg);
         let film_size = b_film.size();
         let stopped_before = self.guard_trips(&self.no_vis_bufs)?;
-
-
         let t1 = Instant::now();
         let mut enc = d.create_command_encoder(&Default::default());
         enc.clear_buffer(b_film, 0, None);
         self.sync_tables(&up, &mut enc);
         self.queue.submit([enc.finish()]);
-        let dispatch = |p: &mut Params, pipeline: &wgpu::ComputePipeline| {
-            up.place(p);
-            self.no_vis_bufs.place(p);
-            self.queue.write_buffer(b_params, 0, bytemuck::bytes_of(p));
-            let mut enc = d.create_command_encoder(&Default::default());
-            {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, bg, &[]);
-                pass.set_bind_group(1, &self.no_vis, &[]);
-                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
-            }
-            self.queue.submit([enc.finish()]);
+        let (mut submits, mut syncs) = (1u64, 0u64);
+        let dispatch = |enc: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline| {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bg, &[]);
+            pass.set_bind_group(1, &self.no_vis, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         };
+        let mut p = base;
+        up.place(&mut p);
+        self.no_vis_bufs.place(&mut p);
         if let Some(aux_pipeline) = &aux_pipeline {
             let ta = Instant::now();
-            let mut p = base;
             p.integrator.pass_kind = PASS_KIND_AUX;
-            dispatch(&mut p, aux_pipeline);
+            self.queue.write_buffer(b_params, 0, bytemuck::bytes_of(&p));
+            let mut enc = d.create_command_encoder(&Default::default());
+            dispatch(&mut enc, aux_pipeline);
+            self.queue.submit([enc.finish()]);
+            submits += 1;
             self.device.poll(wgpu::PollType::wait_indefinitely())?;
+            syncs += 1;
             timings.push(("aux_ms".into(), ta.elapsed().as_secs_f64() * 1000.0));
         }
-        // One dispatch per sample; params are rewritten between submissions. Batch a few per submit.
-        let batch = 4u32;
+        p.integrator.pass_kind = PASS_KIND_COLOR;
+        let capacity = fixed_batch.unwrap_or(MAX_BATCH).min(spp.max(1));
+        let mut params = vec![p; capacity as usize];
+        let param_size = std::mem::size_of::<Params>() as u64;
+        let staging = d.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sample params"), size: param_size * u64::from(capacity),
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        let mut batch = fixed_batch.unwrap_or(4);
         let mut s = 0u32;
         while s < spp {
-            for k in 0..batch.min(spp - s) {
-                let mut p = base;
-                p.size[2] = s + k;
-                p.integrator.pass_kind = PASS_KIND_COLOR;
-                dispatch(&mut p, &pipeline);
+            let start = Instant::now();
+            let count = batch.min(spp - s);
+            let samples = &mut params[..count as usize];
+            for (k, sample) in samples.iter_mut().enumerate() {
+                sample.size[2] = s + k as u32;
             }
-            s += batch.min(spp - s);
+            self.queue.write_buffer(&staging, 0, bytemuck::cast_slice(samples));
+            let mut enc = d.create_command_encoder(&Default::default());
+            for k in 0..count {
+                enc.copy_buffer_to_buffer(&staging, u64::from(k) * param_size, b_params, 0, param_size);
+                dispatch(&mut enc, &pipeline);
+            }
+            self.queue.submit([enc.finish()]);
+            submits += 1;
             self.device.poll(wgpu::PollType::wait_indefinitely())?;
+            syncs += 1;
+            s += count;
+            if fixed_batch.is_none() {
+                // 按刚完成的批次估算半秒能跑几个样本，避免长命令触发 Windows 驱动超时。
+                batch = ((f64::from(count) * 0.5 / start.elapsed().as_secs_f64()) as u32).clamp(1, MAX_BATCH);
+            }
         }
         timings.push(("trace_ms".into(), t1.elapsed().as_secs_f64() * 1000.0));
         // The loop guard, if the kernel has it: a render in which it stopped a loop has wrong pixels, and is an error.
@@ -2528,13 +2557,21 @@ impl Gpu {
             }
         }
         let t2 = Instant::now();
-        let readback = d.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size: film_size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        // 解除映射后才放回缓存，读回或调试文件写入失败时也不会留下仍在映射的缓冲。
+        let mut cached = self.readback.lock().unwrap();
+        let readback = cached.take().filter(|b| b.size() >= film_size).unwrap_or_else(|| d.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"), size: film_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        }));
         let mut enc = d.create_command_encoder(&Default::default());
         enc.copy_buffer_to_buffer(b_film, 0, &readback, 0, film_size);
         self.queue.submit([enc.finish()]);
-        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        submits += 1;
+        let slice = readback.slice(..film_size);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
         self.device.poll(wgpu::PollType::wait_indefinitely())?;
-        let data = readback.slice(..).get_mapped_range()?;
+        syncs += 1;
+        let data = slice.get_mapped_range()?;
         // 北冥：调试开关。BEIMING_CORE_FILM_DUMP=<文件> 时把读回的输出缓冲原样写进这个文件（小端 f32，每个像素 film_stride 个
         // vec4），全局参数原样写进「文件.params」（开头四个 vec4 是相机的位置、前、右、上），给读回一致性的测试拿着色器写下的原值
         // 去对出层的通道文件
@@ -2592,7 +2629,10 @@ impl Gpu {
         frame.light_paths = light_paths;
         drop(data);
         readback.unmap();
+        *cached = Some(readback);
         timings.push(("readback_ms".into(), t2.elapsed().as_secs_f64() * 1000.0));
+        timings.push(("submits".into(), submits as f64));
+        timings.push(("syncs".into(), syncs as f64));
         Ok(frame)
     }
 }
@@ -2956,9 +2996,7 @@ mod tests {
         assert_eq!(moved.0, shot(&fresh().unwrap()).0, "与新开一个 Gpu 渲的逐位相同");
     }
 
-    #[test]
-    fn requested_lightgroups_leave_the_picture_alone() {
-        const GAME: &str = r#"
+    const LIGHTGROUPS_GAME: &str = r#"
             const tri = (id, p) => __engine.geometry(id, new Float32Array(p), new Float32Array([0,0,1, 0,0,1, 0,0,1]), new Float32Array([0,0, 1,0, 0,1]), new Uint32Array([0,1,2]));
             globalThis.__threert = {
                 describe: () => JSON.stringify({ handlers: [], frame: false, keys: {} }),
@@ -2978,11 +3016,61 @@ mod tests {
                 event: () => "{}", commit: () => {}, setState: () => {}, frame: () => {}, outline: () => "[]", inspect: () => "{}", edit: () => {},
             };
         "#;
+
+    #[test]
+    fn sample_batches_reuse_readback_and_preserve_color() {
         let g = match Gpu::new_with(GpuOptions::default()) {
             Ok(g) => g,
             Err(e) => return eprintln!("skipped: {e}"),
         };
-        let host = crate::script::ScriptHost::new(GAME).unwrap();
+        // 每种批大小单独起一个测试进程，避免改到并行测试或显卡驱动线程的环境变量。
+        let Some(file) = std::env::var_os("BEIMING_TEST_BATCH_COLOR") else {
+            drop(g);
+            let color = |batch: &str| {
+                let file = std::env::temp_dir().join(format!("beiming-batch-{}-{batch}.raw", std::process::id()));
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "gpu::tests::sample_batches_reuse_readback_and_preserve_color"])
+                    .env("BEIMING_CORE_BATCH", batch).env("BEIMING_TEST_BATCH_COLOR", &file)
+                    .output().unwrap();
+                assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                let bytes = std::fs::read(&file).unwrap();
+                std::fs::remove_file(file).unwrap();
+                bytes
+            };
+            assert_eq!(color("1"), color("64"), "颜色随批大小变化");
+            return;
+        };
+        let host = crate::script::ScriptHost::new(LIGHTGROUPS_GAME).unwrap();
+        host.setup("room", None).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut sc = crate::scene::build(&host.world.borrow(), root, &root.join("presets"), None).unwrap();
+        let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+        let batch: u32 = std::env::var("BEIMING_CORE_BATCH").unwrap().parse().unwrap();
+        let render = || {
+            let mut timings = vec![];
+            let frame = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 65, false, &mut timings).unwrap();
+            let batches = f64::from(65u32.div_ceil(batch));
+            assert!(timings.contains(&("submits".into(), 2.0 + batches)));
+            assert!(timings.contains(&("syncs".into(), 1.0 + batches)));
+            frame.color
+        };
+        let first = render();
+        let buffer = g.readback.lock().unwrap().clone().unwrap();
+        let again = render();
+        assert_eq!(g.readback.lock().unwrap().as_ref(), Some(&buffer), "第二帧应复用读回缓冲");
+        assert!(first.iter().flatten().any(|x| *x > 0.0), "场景是黑的，比不出东西");
+        let bytes: &[u8] = bytemuck::cast_slice(&first);
+        assert_eq!(bytes, bytemuck::cast_slice::<_, u8>(&again), "读回复用时颜色变了");
+        std::fs::write(file, bytes).unwrap();
+    }
+
+    #[test]
+    fn requested_lightgroups_leave_the_picture_alone() {
+        let g = match Gpu::new_with(GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let host = crate::script::ScriptHost::new(LIGHTGROUPS_GAME).unwrap();
         host.setup("room", None).unwrap();
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut sc = crate::scene::build(&host.world.borrow(), root, &root.join("presets"), None).unwrap();
