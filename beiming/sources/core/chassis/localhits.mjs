@@ -88,7 +88,7 @@ export const command = defineCommand({
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
     const pct = (x) => (x === null ? '—' : `${(100 * x).toFixed(3)}%`);
-    ctx.out(`${report.pack}（${report.adapter}）：相机射线打中的三角形不同 ${report.camera} 个像素（不算进带状区），倒角带状区 ${report.band.mismatched}/${report.band.pixels}（${pct(report.band.rate)}，最大夹角 ${report.band.maxDeg.toFixed(3)}°），带状区外 ${report.outside.mismatched}/${report.outside.pixels}（${pct(report.outside.rate)}，最大夹角 ${report.outside.maxDeg.toFixed(3)}°）`);
+    ctx.out(`${report.pack}（${report.adapter}）：关掉倒角后法线就已不一致的 ${report.camera} 个像素（相机射线的命中不同，不算进带状区），倒角带状区 ${report.band.mismatched}/${report.band.pixels}（${pct(report.band.rate)}，最大夹角 ${report.band.maxDeg.toFixed(3)}°），带状区外 ${report.outside.mismatched}/${report.outside.pixels}（${pct(report.outside.rate)}，最大夹角 ${report.outside.maxDeg.toFixed(3)}°）`);
     ctx.out(`报告：${file}`);
     return { data: report, outputs: [{ path: file, kind: 'report' }] };
   },
