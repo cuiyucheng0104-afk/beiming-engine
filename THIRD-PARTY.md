@@ -150,5 +150,10 @@ Skia Canvas 仅在仓库外做过 C 模版对照实验（MIT），没有加入�
 
 - 对外分发带 OIDN 的程序时，要附两份 Apache-2.0 许可（OIDN、oneTBB 各一份，各带自己的 NOTICE）和 oidn crate 的 MIT 许可；现在只在本机与 5090 上做对拍，没有分发。
 - 把 OIDN 档接进出片链时，起渲染程序之前要先核库的 sha256（`build.mjs` 的 `verifyOidnLibs`，对 `oidn-lock.json`），见 [beiming/sources/core/path/README.md](beiming/sources/core/path/README.md)「链接 Blender 自带的 OIDN」。
+## 15. 数据集节选（提示词文本）
+
+| 来源 | 固定版本 | 许可 | 在仓库中的位置 | 义务 |
+|---|---|---|---|---|
+| [ccore/ThreeJS-3D-Scenes-v2](https://huggingface.co/datasets/ccore/ThreeJS-3D-Scenes-v2) | Hugging Face 提交 `370b2cf95727666a3ac570f7fdb3f63f4552d382` | MIT，Copyright (c) 2026 CCORE | `beiming/bench/seeds/ccore-concepts/`（400 条提示词，不含图片与助手回复） | 保留 `LICENSE-upstream.txt`；只作出题参考，范围见该目录 README；登记见 `docs/rights/register.json` R18 |
 
 <!-- REUSE-IgnoreEnd -->

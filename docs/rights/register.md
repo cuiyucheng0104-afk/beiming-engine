@@ -32,6 +32,7 @@
 | R15 | 上游路径追踪运行时 ThreeRT（D 路线 · 北冥光追 · 物理路径追踪调用，运行时二进制不入 git 仓库） | Meshy LLC（上游仓库 meshy-dev/ThreeRT 的版权人，2026） | 同权利方（按 MIT 公开开源许可） | MIT 许可：允许商业与非商业使用、复制、修改、合并、发布与分发，须在软件副本或重要部分保留版权与许可声明；若外部运行包启用 --features oidn，动态链接的 Intel Open Image Denoise 按 Apache-2.0 履行许可与 NOTICE 义务 | 公开开源许可，无期限 | 公开许可，以上游固定提交（记录于 engine/pathtrace/runtime.lock.json）的 MIT LICENSE 与仓库 LICENSES/MIT.txt 为准 | 公开许可，按许可义务使用 | — |
 | R16 | 商用音效库（rog-5090 · BOOM Library / SoundMorph / Pro Sound Effects，音频本体不入仓） | BOOM Library GbR；SoundMorph Sound Libraries Inc.；Pro Sound Effects, Inc.（各自 EULA 的版权人） | 同权利方（商用许可，主人 2026-11-24 告知为已购可用） | BOOM 与 SoundMorph 的 MEDIA / MEDIA PRODUCER LICENSE：允许在成片（影视、广播、游戏等多媒体成品）中商用，含同步权与机械权，无署名义务；禁止再分发、并入素材库或采样回放系统转售；派生转换产物（拟合参数文件等）只作内部制作中间体，不入仓、不分发。Pro Sound Effects 两子库库内无 EULA，范围待核 | BOOM：worldwide、无期限；SoundMorph：至按条款终止；Pro Sound Effects：待补 | 库内 EULA 原文（路径见 holderBasis，许可证正文不进仓库）；Pro Sound Effects 的官方 EULA 或购买凭证：待补 | 用户声明已获授权，书面证据待补 | — |
 | R17 | 核心帧源 OIDN 档的运行时库：Intel Open Image Denoise 2.5.0 与 2.3.3、oneTBB 与 oidn crate（库取本机 Blender 自带的那一份，不入仓、不分发） | Intel Corporation（Open Image Denoise 与 oneTBB 的版权人）；Will Usher（oidn crate 的版权人） | 同权利方（OIDN 与 oneTBB 按 Apache-2.0，oidn crate 按 MIT 公开开源许可） | Apache-2.0（OIDN、oneTBB）：允许商业与非商业使用、复制、修改与分发，分发时须随附许可全文与 NOTICE、标明改动；MIT（oidn crate）：允许商业与非商业使用、复制、修改与分发，须保留版权与许可声明 | 公开开源许可，无期限 | 公开许可，以 Blender 安装里的第三方许可说明、oidn crate 包内 LICENSE.md 与仓库 LICENSES/Apache-2.0.txt、LICENSES/MIT.txt 为准 | 公开许可，按许可义务使用 | — |
+| R18 | 概念种子表：ccore/ThreeJS-3D-Scenes-v2 的 400 条提示词节选 | CCORE（数据集发布者） | 同权利方（公开许可） | MIT：可复制、修改、再分发，需保留版权与许可声明；数据集卡写明「在发布者持有权利的范围内」，发布者对提示词内容的权利链未独立核实 | 公开许可，无期限 | beiming/bench/seeds/ccore-concepts/LICENSE-upstream.txt；固定版本 Hugging Face 提交 370b2cf95727666a3ac570f7fdb3f63f4552d382 | 公开许可，按许可义务使用 | — |
 
 ## R01 上海美术电影制片厂（上美影）相关 IP：IP 图、剧照与据此制作的发布会动画
 
@@ -502,6 +503,22 @@
 - **agent 规则**：只链接 oidn-lock.json 钉住的那一份库，sha256 对不上就停，不换库、不改锁；不把库文件拷进仓库，也不把编出的 OIDN 档程序提交进 git；要对外分发先问用户
 - **对外分发点**：不随 git 仓库分发：库取本机 Blender 安装自带的那一份，编出的程序放在被忽略的 out/chassis/ 下
 - **仓库主体里的相关文件**：`beiming/sources/core/chassis/oidn-lock.json`、`beiming/sources/core/chassis/oidn-parity.mjs`、`beiming/sources/core/path/src/denoise.rs`
+
+## R18 概念种子表：ccore/ThreeJS-3D-Scenes-v2 的 400 条提示词节选
+
+- **权利方**：CCORE（数据集发布者）（依据：数据集卡与 LICENSE：MIT，Copyright (c) 2026 CCORE；beiming/bench/seeds/ccore-concepts/LICENSE-upstream.txt）
+- **授权方**：同权利方（公开许可）
+- **授权范围**：MIT：可复制、修改、再分发，需保留版权与许可声明；数据集卡写明「在发布者持有权利的范围内」，发布者对提示词内容的权利链未独立核实
+- **期限**：公开许可，无期限
+- **书面证据存放位置**：beiming/bench/seeds/ccore-concepts/LICENSE-upstream.txt；固定版本 Hugging Face 提交 370b2cf95727666a3ac570f7fdb3f63f4552d382
+- **状态**：公开许可，按许可义务使用
+- **证据位置**：
+  - THIRD-PARTY.md 第 15 节
+  - REUSE.toml
+  - beiming/bench/seeds/ccore-concepts/README.md
+- **义务与做法**：保留 LICENSE-upstream.txt；只放提示词文本，不取该数据集的图片、助手回复代码与系统提示（未审查）
+- **agent 规则**：只当出题的概念参考，不当题目、评分依据或渲染素材；扩大取用范围前先回到本条核对
+- **仓库主体里的相关文件**：`beiming/bench/seeds/ccore-concepts/**`
 
 ## AI 生成内容的标识（D11）
 
