@@ -174,7 +174,7 @@ C 路线的分对象节拍可以借：浪片 12 fps、人偶与镜头 24 fps（`
   - 字幕时长：每条最长约 7 s、最多两行；相邻两条间隔不少于 2 帧（24 fps 下约 0.083 s；`ppt-jianlong/jianlong/tools/subs.py:6` 留的 0.05 s 在 30 fps 下只有 1.5 帧，会读成闪一下）；起止离切点不足约 12 帧时吸附到切点。读速以每秒字数上限复核，取发布平台规范的值。
   - 画在世界里的字（木牌、招牌）要经过 Kuwahara、纸纹和颗粒：字所在区域取近景小笔触半径、字高不小于画高约 4%，并出 4K 与 1080 对照帧确认笔画没被抹掉（同类问题见 [craft/toon.md §5.3](craft/toon.md)）。
 - 分辨率：显示层按 H/1040 缩放；Canvas 2D 的 `blur()` 与 `shadowBlur` 不随变换缩放，要手动乘倍率（`engine/overlay/text.js:11,47-48`；`src/shotB.js:36,40`）。
-- 页面通过 `window.TEXTS(t)` 报告每一时刻画面上的文字与方框（`src/hud.js:362-381`），只覆盖显示层；可读时长检查器 A 路线还没有（占位卡：[核对文字可读时长](../../beiming/cards/delivery/craft-text-duration/card.json)、[检查文字安全区](../../beiming/cards/delivery/craft-text-safe-area/card.json)，均只读过，尚未接入渲染），世界内文字也要自己投影成屏幕框再加入 `TEXTS`（占位卡：[世界内文字屏幕框投影](../../beiming/cards/two-d/craft-world-text-projection/card.json)，只读过，尚未接入渲染）。C 路线有把世界内文字四角投影成屏幕框的写法（`cases/source/style-77-desktop-flythrough/src/main.js:49-60`，代码来自 `$甲` 示例，见 SOURCES §3）。
+- 页面通过 `window.TEXTS(t)` 报告每一时刻画面上的文字与方框（`src/hud.js:362-381`），只覆盖显示层；页面质检按 `TEXTS` 上报的条目检查安全区与停留时长（`tools/qa/checks/texts.mjs`），世界内文字要自己投影成屏幕框再加入 `TEXTS` 才会被检查（占位卡：[世界内文字屏幕框投影](../../beiming/cards/two-d/craft-world-text-projection/card.json)，只读过，尚未接入渲染）。C 路线有把世界内文字四角投影成屏幕框的写法（`cases/source/style-77-desktop-flythrough/src/main.js:49-60`，代码来自 `$甲` 示例，见 SOURCES §3）。
 
 ## 7. IP 与品牌图像规则
 

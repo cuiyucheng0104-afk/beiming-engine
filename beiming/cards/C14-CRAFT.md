@@ -181,8 +181,8 @@
 
 | 工艺 | 卡号 | 手册出处 |
 |---|---|---|
-| 运动基准帧条 | [`motion.craft-motion-baselines`](motion/craft-motion-baselines/card.json) | [STYLE-LOCK.md](../../routes/directing/templates/STYLE-LOCK.md) 第 40 行、[style-lock.json](../../routes/directing/templates/style-lock.json) 第 27 行 |
-| 矢量或 SVG 管线 | [`two-d.craft-vector-svg`](two-d/craft-vector-svg/card.json) | [craft/README.md](../../routes/directing/craft/README.md) 第 158 行 |
-| 精灵表 | [`two-d.craft-sprite-sheet`](two-d/craft-sprite-sheet/card.json) | [craft/README.md](../../routes/directing/craft/README.md) 第 158 行 |
-| 世界内文字屏幕框投影 | [`two-d.craft-world-text-projection`](two-d/craft-world-text-projection/card.json) | [DIRECTING.md](../../routes/directing/DIRECTING.md) 第 305 行、[VISUAL-DESIGN.md](../../routes/directing/VISUAL-DESIGN.md) 第 177 行 |
-| 北冥色彩脚本四段预设与底板 | [`shading.craft-beiming-color-segments`](shading/craft-beiming-color-segments/card.json) | [VISUAL-DESIGN.md](../../routes/directing/VISUAL-DESIGN.md) 第 49 行 |
+| 运动基准帧条 | [`motion.craft-motion-baselines`](motion/craft-motion-baselines/card.json) | [STYLE-LOCK.md 第 40 行](https://github.com/cuiyucheng0104-afk/beiming-engine/blob/490e76dba0e4fb29c39f3c932392a100f9e92e2a/routes/directing/templates/STYLE-LOCK.md#L40)、[style-lock.json 第 27 行](https://github.com/cuiyucheng0104-afk/beiming-engine/blob/490e76dba0e4fb29c39f3c932392a100f9e92e2a/routes/directing/templates/style-lock.json#L27) |
+| 矢量或 SVG 管线 | [`two-d.craft-vector-svg`](two-d/craft-vector-svg/card.json) | [craft/README.md 第 158 行](https://github.com/cuiyucheng0104-afk/beiming-engine/blob/b392e3e6b13f9396c6ed1ef5a1b92dc98a0c6ff6/routes/directing/craft/README.md#L158) |
+| 精灵表 | [`two-d.craft-sprite-sheet`](two-d/craft-sprite-sheet/card.json) | [craft/README.md 第 158 行](https://github.com/cuiyucheng0104-afk/beiming-engine/blob/b392e3e6b13f9396c6ed1ef5a1b92dc98a0c6ff6/routes/directing/craft/README.md#L158) |
+| 世界内文字屏幕框投影 | [`two-d.craft-world-text-projection`](two-d/craft-world-text-projection/card.json) | [DIRECTING.md 第 305 行](https://github.com/cuiyucheng0104-afk/beiming-engine/blob/b392e3e6b13f9396c6ed1ef5a1b92dc98a0c6ff6/routes/directing/DIRECTING.md#L305)、[VISUAL-DESIGN.md 第 177 行](https://github.com/cuiyucheng0104-afk/beiming-engine/blob/b392e3e6b13f9396c6ed1ef5a1b92dc98a0c6ff6/routes/directing/VISUAL-DESIGN.md#L177) |
+| 北冥色彩脚本四段预设与底板 | [`shading.craft-beiming-color-segments`](shading/craft-beiming-color-segments/card.json) | [VISUAL-DESIGN.md 第 49 行](https://github.com/cuiyucheng0104-afk/beiming-engine/blob/490e76dba0e4fb29c39f3c932392a100f9e92e2a/routes/directing/VISUAL-DESIGN.md#L49) |
