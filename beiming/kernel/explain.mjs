@@ -1,34 +1,57 @@
 import { checks } from './contracts/film/check.mjs';
+import { expandEventFrames } from './eval/events.mjs';
 import { getFilmRev } from './patch-apply.mjs';
 
 const get = (o, k) => o != null && Object.hasOwn(o, k) ? o[k] : undefined;
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const layersBySource = [['cardDefault', 'card-default'], ['templateOrToken', 'template'], ['film', 'film'], ['jobOverride', 'job']];
-const EXPR = /^(?:cut\((0|[1-9]\d*)\)|event\(([a-z][a-z0-9-]*)\))(?: ([+-]) ([1-9]\d*))?$/;
+const EVENT_EXPR = /^event\(([a-z][a-z0-9-]*)\)(?: [+-] [1-9]\d*)?$/;
 const list = (o, k) => { const v = get(o, k); return Array.isArray(v) ? v : []; };
 const byId = (items, id) => items.find(item => get(item, 'id') === id);
 const byAs = (items, as) => items.find(item => get(item, 'as') === as);
 
-// 时刻算式照 D 契约 5.3 展开成全片帧号；展开不了的返回 null
-function expand(film, value, seen = new Set()) {
-  if (typeof value === 'number') return value;
-  const m = typeof value === 'string' ? EXPR.exec(value) : null;
-  if (!m) return null;
-  let base = Number(m[1]);
-  if (m[1] === undefined) {
-    const event = byId(list(film, 'events'), m[2]);
-    if (!event || seen.has(m[2])) return null;
-    base = expand(film, get(event, 'frame'), new Set(seen).add(m[2]));
-    if (base === null) return null;
+// 时刻算式复用求值核的算式与切点校验展开成全片帧号；展开不了的返回 null
+function expand(film, value, { allowEnd = false } = {}) {
+  const shots = list(film, 'shots').filter(isObj);
+  const total = get(get(film, 'output'), 'frames');
+  if (!shots.length || !Number.isSafeInteger(total) || total < 1) return null;
+  if (allowEnd && !Number.isSafeInteger(total + 1)) return null;
+  const last = shots.at(-1);
+  const probeShots = allowEnd
+    ? [...shots.slice(0, -1), { ...last, out: get(last, 'out') + 1 }]
+    : shots;
+  const probeFrames = allowEnd ? total + 1 : total;
+  const allEvents = list(film, 'events').filter(isObj);
+  const usedIds = new Set(allEvents.map(e => get(e, 'id')));
+  let probeId = 'z';
+  while (usedIds.has(probeId)) probeId += 'z';
+  const events = [];
+  const added = new Set();
+  const collect = v => {
+    const m = typeof v === 'string' ? EVENT_EXPR.exec(v) : null;
+    if (!m || added.has(m[1])) return;
+    const ev = byId(allEvents, m[1]);
+    if (!ev) return;
+    added.add(m[1]);
+    events.push({ id: m[1], frame: get(ev, 'frame') });
+    collect(get(ev, 'frame'));
+  };
+  collect(value);
+  events.push({ id: probeId, frame: value });
+  try {
+    const resolved = expandEventFrames({ output: { frames: probeFrames }, shots: probeShots, events });
+    if (allowEnd && events.slice(0, -1).some(e => resolved[e.id] >= total)) return null;
+    return resolved[probeId];
+  } catch {
+    return null;
   }
-  return m[3] === undefined ? base : m[3] === '+' ? base + Number(m[4]) : base - Number(m[4]);
 }
 
 // 一个时刻是不是直接或者经别的事件引用了事件 id
 function refers(film, value, id, seen = new Set()) {
-  const m = typeof value === 'string' ? EXPR.exec(value) : null;
-  if (!m || m[2] === undefined || seen.has(m[2])) return false;
-  return m[2] === id || refers(film, get(byId(list(film, 'events'), m[2]), 'frame'), id, new Set(seen).add(m[2]));
+  const m = typeof value === 'string' ? EVENT_EXPR.exec(value) : null;
+  if (!m || seen.has(m[1])) return false;
+  return m[1] === id || refers(film, get(byId(list(film, 'events'), m[1]), 'frame'), id, new Set(seen).add(m[1]));
 }
 
 // D 契约 3.1 到 3.5 各表「单位」一栏不是「无」的字段
@@ -72,8 +95,8 @@ function affectsOf(film, parts, context) {
   }
   if (p0 === 'overlays' && p1 !== undefined) {
     const overlay = byId(list(film, 'overlays'), p1);
-    const range = [expand(film, get(overlay, 'in')), expand(film, get(overlay, 'out'))];
-    return { hit: shots.filter(s => get(s, 'id') === get(overlay, 'shot')), ...(range[0] !== null && range[0] < range[1] ? { range } : {}) };
+    const range = [expand(film, get(overlay, 'in')), expand(film, get(overlay, 'out'), { allowEnd: true })];
+    return { hit: shots.filter(s => get(s, 'id') === get(overlay, 'shot')), ...(range[0] !== null && range[1] !== null && range[0] >= 0 && range[0] < range[1] ? { range } : {}) };
   }
   if (p0 === 'events' && p1 !== undefined) {
     const owner = event => {

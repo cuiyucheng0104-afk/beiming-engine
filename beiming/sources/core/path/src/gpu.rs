@@ -672,6 +672,25 @@ const KERNEL_FILES: [&str; 17] = [
     include_str!("../../shaders/imaging.wgsl"),
 ];
 
+/// 北冥：照 Cycles 移植的材质节点数学。不在 `KERNEL_FILES` 里：只拼进带节点图的内核（`Kernel::graph_functions`）。
+const SVM: &str = include_str!("../../shaders/svm.wgsl");
+
+/// 把 `code` 换进 `src` 里一对 `// @<marker>-begin`、`// @<marker>-end` 标记之间（标记连同中间的原文一起换掉）；`code` 是空的就不动。
+fn splice(src: &str, marker: &str, code: &str) -> String {
+    if code.is_empty() {
+        return src.to_string();
+    }
+    let (head, rest) = src.split_once(&format!("// @{marker}-begin")).unwrap();
+    let (_, tail) = rest.split_once(&format!("// @{marker}-end")).unwrap();
+    format!("{head}{code}{tail}")
+}
+
+/// 内核模板拼进一个场景自己的代码之后的源码：三种函数与材质节点图。
+fn kernel_source(template: &str, k: &Kernel) -> String {
+    let src = splice(&splice(&splice(template, "material-functions", &k.functions), "volume-functions", &k.volume_functions), "geometry-functions", &k.geometry_functions);
+    splice(&splice(&src, "node-graph-functions", &k.graph_functions), "node-graph-dispatch", &k.graph_dispatch)
+}
+
 /// The kernel's source: its files as one WESL module, every device's and scene's variant in it under `@if`.
 pub fn kernel_template() -> String {
     KERNEL_FILES.join("\n")
@@ -1287,6 +1306,10 @@ pub struct Kernel {
     pub volume_functions: String,
     /// The scene's geometry functions and their dispatch (pathtrace.wgsl `geometry_function`), spliced like `functions`.
     pub geometry_functions: String,
+    /// 北冥：材质节点图的两段代码（nodegraph.rs `kernel_code`：函数，分发），拼进 shader.wgsl 的两对 `node-graph-` 标记之间；
+    /// 函数前面带节点的数学（`SVM`）。场景里没有节点图时都是空的。
+    pub graph_functions: String,
+    pub graph_dispatch: String,
     pub hash: u64,
 }
 
@@ -1374,7 +1397,15 @@ impl Kernel {
         functions.hash(&mut h);
         volume_functions.hash(&mut h);
         geometry_functions.hash(&mut h);
-        Kernel { features: features(scene, groups), functions, volume_functions, geometry_functions, hash: h.finish() }
+        let (mut graph_functions, mut graph_dispatch) = (String::new(), String::new());
+        if !scene.graphs.is_empty() {
+            let (functions, dispatch) = crate::nodegraph::kernel_code(&scene.graphs);
+            graph_functions = format!("{SVM}\n{functions}");
+            graph_dispatch = dispatch;
+            graph_functions.hash(&mut h);
+            graph_dispatch.hash(&mut h);
+        }
+        Kernel { features: features(scene, groups), functions, volume_functions, geometry_functions, graph_functions, graph_dispatch, hash: h.finish() }
     }
 }
 
@@ -1773,27 +1804,21 @@ impl Gpu {
     /// The kernel module for a scene: the shared one, or with its material functions spliced in.
     fn kernel_module(&self, k: &Kernel, film: FilmSwitches) -> wgpu::ShaderModule {
         let patches = k.features & F_SOURCE;
-        if film == FilmSwitches::default() && patches == 0 && k.functions.is_empty() && k.volume_functions.is_empty() && k.geometry_functions.is_empty() {
+        if film == FilmSwitches::default() && patches == 0 && k.functions.is_empty() && k.volume_functions.is_empty() && k.geometry_functions.is_empty() && k.graph_functions.is_empty() {
             return self.module.clone();
         }
         let mut mods = self.modules.lock().unwrap();
         mods.entry((k.hash, patches, film))
             .or_insert_with(|| {
-                let splice = |src: &str, marker: &str, code: &str| -> String {
-                    if code.is_empty() {
-                        return src.to_string();
-                    }
-                    let (head, rest) = src.split_once(&format!("// @{marker}-begin")).unwrap();
-                    let (_, tail) = rest.split_once(&format!("// @{marker}-end")).unwrap();
-                    format!("{head}{code}{tail}")
-                };
-                let src = splice(&splice(&splice(&self.source, "material-functions", &k.functions), "volume-functions", &k.volume_functions), "geometry-functions", &k.geometry_functions);
+                let src = kernel_source(&self.source, k);
                 // The variant: this device's traversal, switches, layout and loop guard, this scene's features.
                 let v = KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, light_passes: film.light_passes, ..KernelVariant::new(self.hwrt, self.switches, patches) };
                 // A scene's functions that do not compile (a game's own WGSL) cost the game its functions, not the
                 // app its renderer: the kernel is made without them, and the game's log says why. (A panic here took
                 // the engine down, and ThreeRT for Android then took the device for one without a renderer.)
                 let wgsl = try_kernel_wgsl(&src, &v).unwrap_or_else(|e| {
+                    // 北冥：节点图编出来的代码编不过是编译器的错，不许丢掉节点图接着渲
+                    assert!(k.graph_functions.is_empty(), "材质节点图编出的内核编不过：{e}");
                     let msg = format!("this scene's material, volume or geometry functions do not compile, so it is drawn without them: {e}");
                     #[cfg(not(target_arch = "wasm32"))]
                     crate::script::engine_log("error", &msg);
@@ -2763,6 +2788,44 @@ mod tests {
             let value: u32 = line[line.find('=').unwrap() + 1..line.find("u;").unwrap()].trim().parse().unwrap();
             let rust = all.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name}: not in gpu.rs")).1;
             assert_eq!(value, rust, "{name}: pathtrace.wgsl and gpu.rs differ");
+        }
+    }
+
+    /// 北冥：带材质节点图的内核（实际工程里最常见的一种图，加一张只有数学节点的），拼好之后过校验与两个后端的代码生成；
+    /// 没有节点图时拼接什么也不改。
+    #[test]
+    fn a_kernel_with_node_graphs_is_valid() {
+        use crate::nodegraph::{compile, kernel_code, Graph};
+        let t = serde_json::json!({ "node": "edge", "output": "result" });
+        let inked = serde_json::json!({
+            "nodes": [
+                { "id": "round", "type": "bevel", "samples": 4, "inputs": { "radius": 0.0035 } },
+                { "id": "occ", "type": "ambient_occlusion", "samples": 8, "inside": false, "onlyLocal": true, "inputs": { "distance": 0.03 } },
+                { "id": "edge", "type": "map_range", "dataType": "float", "interpolation": "smoothstep", "clamp": true,
+                  "inputs": { "value": { "node": "occ", "output": "ao" }, "fromMin": 0.52, "fromMax": 0.9, "toMin": 0.0, "toMax": 1.0 } },
+                { "id": "ink", "type": "mix", "blend": "mix", "clamp": true, "inputs": { "fac": t, "color1": [0.004, 0.004, 0.005], "color2": [0.7, 0.1, 0.1] } },
+                { "id": "metal", "type": "map_range", "dataType": "float", "interpolation": "smootherstep", "clamp": false,
+                  "inputs": { "value": { "node": "ink", "output": "color" }, "fromMin": 0.0, "fromMax": 1.0, "toMin": 0.0, "toMax": 1.0 } }
+            ],
+            "outputs": { "normal": { "node": "round", "output": "normal" }, "baseColor": { "node": "ink", "output": "color" }, "metallic": { "node": "metal", "output": "result" } }
+        });
+        let math = serde_json::json!({
+            "nodes": [ { "id": "m", "type": "math", "operation": "power", "clamp": true, "inputs": { "a": 0.5, "b": 1.6, "c": 0.0 } } ],
+            "outputs": { "roughness": { "node": "m", "output": "value" }, "baseColor": { "node": "m", "output": "value" } }
+        });
+        let body = |g: &serde_json::Value| compile(&Graph::parse(g, "g").unwrap(), "m", "g").unwrap();
+        let (functions, dispatch) = kernel_code(&[(0, body(&inked)), (3, body(&math))]);
+        let mut k = Kernel { features: 0, functions: String::new(), volume_functions: String::new(), geometry_functions: String::new(), graph_functions: String::new(), graph_dispatch: String::new(), hash: 0 };
+        let template = kernel_template();
+        assert_eq!(kernel_source(&template, &k), template);
+        k.graph_functions = format!("{SVM}\n{functions}");
+        k.graph_dispatch = dispatch;
+        let src = kernel_source(&template, &k);
+        assert!(src.contains("fn node_graph_1(") && src.contains("case 3u: { return node_graph_1(sd, r.inputs); }"));
+        for hwrt in [false, true] {
+            for features in [0, F_SOURCE | F_INST] {
+                codegen_valid(&kernel_wgsl(&src, &KernelVariant::new(hwrt, KernelSwitches::default(), features)));
+            }
         }
     }
 

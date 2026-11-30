@@ -4,6 +4,7 @@
 //     并挂上零开销的 QA 画字探针钩子；缺依赖抛 CliError('env.offscreen-deps')（退出码 3）。
 //   loadFilmFonts(dir) → Promise<fonts>   读 <dir>/fonts.json（tools/fonts/subset.mjs 生成），把每个子集按字族名注册给 Skia；
 //                                         返回值与浏览器版 engine/style/fonts.js 的 loadFilmFonts 相同（entry / assert / list），缺字同样抛 GlyphError
+//   registerSkiaFont(file, family) → Promise<boolean>   按文件 mtime+size 与字族名去重注册 Skia 字体（避免常驻热重载反复分配原生堆）
 //   recordRegisteredFont(meta) / listRegisteredFonts()   登记与枚举离屏已注册的字体文件（供机器 QA 的 texts.glyphs 核对 cmap）
 // 字形光栅化（Skia 对 Chrome）两边不保证逐像素相同，文字框（measureText）与读字、安全区检查不受影响；实测差距见 docs/offscreen/README.md。
 import { readFileSync, statSync } from 'node:fs';
@@ -14,7 +15,7 @@ import { parseFontsManifest, fontsOf, GlyphError } from '../style/fonts.js';
 let mod = null;
 let ctxHooked = false;
 const registeredFonts = new Map();
-const skiaRegistered = new Map();   // `${abs}|${family}` → mtimeMs：避免常驻进程反复把同一份字体子集重新注册进 Skia 原生堆
+const skiaRegistered = new Map();   // `${abs}|${family}` → `${mtimeMs}:${size}`：避免常驻进程反复把同一份字体重新注册进 Skia 原生堆
 
 function alphaOfStyle(s) {
   if (typeof s !== 'string') return 1;
@@ -121,19 +122,35 @@ export async function loadCanvas() {
   return mod;
 }
 
-export async function loadFilmFonts(dir) {
+export async function registerSkiaFont(file, family) {
   const { GlobalFonts } = await loadCanvas();
+  const abs = resolve(file);
+  let stamp = null;
+  try {
+    const st = statSync(abs);
+    stamp = `${st.mtimeMs}:${st.size}`;
+  } catch { /* 交由 registerFromPath 报缺失 */ }
+  const skey = `${abs}|${family}`;
+  if (stamp !== null && skiaRegistered.get(skey) === stamp) return true;
+  let ok;
+  try { ok = !!GlobalFonts.registerFromPath(abs, family); } catch { ok = false; }
+  if (!ok) {
+    skiaRegistered.delete(skey);
+    return false;
+  }
+  if (stamp !== null) skiaRegistered.set(skey, stamp);
+  return true;
+}
+
+export async function loadFilmFonts(dir) {
+  await loadCanvas();
   let M;
   try { M = parseFontsManifest(JSON.parse(readFileSync(join(dir, 'fonts.json'), 'utf8'))); }
   catch (e) { throw e instanceof GlyphError ? e : new GlyphError(`找不到或读不了字体清单 ${join(dir, 'fonts.json')}（${e.message}）：先跑 node tools/fonts/subset.mjs <作品目录>`); }
   for (const f of M.fonts) {
     const abs = resolve(join(dir, f.file));
-    let mtimeMs = -1;
-    try { mtimeMs = statSync(abs).mtimeMs; } catch { /* 交由 registerFromPath 报缺失 */ }
-    const skey = `${abs}|${f.family}`;
-    if (skiaRegistered.get(skey) !== mtimeMs) {
-      if (!GlobalFonts.registerFromPath(abs, f.family)) throw new GlyphError(`字体子集 ${f.file} 注册失败：文件坏了或被删了，重跑 tools/fonts/subset.mjs`);
-      skiaRegistered.set(skey, mtimeMs);
+    if (!(await registerSkiaFont(abs, f.family))) {
+      throw new GlyphError(`字体子集 ${f.file} 注册失败：文件坏了或被删了，重跑 tools/fonts/subset.mjs`);
     }
     recordRegisteredFont({ file: abs, family: f.family, weight: f.weight ?? '400', style: f.style ?? 'normal', unicodeRange: f.unicodeRange ?? '' });
   }

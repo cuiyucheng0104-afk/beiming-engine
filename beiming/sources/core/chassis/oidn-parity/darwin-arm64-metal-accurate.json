@@ -1,15 +1,16 @@
 {
  "format": "core-oidn-parity/0.1",
  "platform": "darwin-arm64",
- "blender": "5.2.0",
+ "build": "oidn",
+ "blender": "5.2.3",
  "oidn": "2.5.0",
  "oidnLibs": {
-  "libOpenImageDenoise.dylib": "f5b32f2f72bcc9797861845c78a48e1e3db45872c5e00db4c2517f2b67a24e92",
-  "libOpenImageDenoise_core.dylib": "042318cf91982a50a54aa3a94940508b2b83a9ad953782329898d6a9ef6b212b",
-  "libOpenImageDenoise_device_cpu.dylib": "0390327a30062ac90653fa15e9dec931c6d0b83ac3e92eded405fbb70ab936e3",
-  "libOpenImageDenoise_device_metal.dylib": "4e9937ed9c8f9244627a3b014f526d4f707c2be29a2fb2aed4c88a9ed191592a"
+  "libOpenImageDenoise.dylib": "249248a3c40189e792f3b44ceb6c17fad460d972f0484dfa25033a2e4ac05fc3",
+  "libOpenImageDenoise_core.dylib": "53eba20e867136c7b376eee322046d9fa4572cba7c7d220039aa2479c1f117cb",
+  "libOpenImageDenoise_device_cpu.dylib": "cb2879fe1c09769aad9794c25464b89f87983befb93f57f925328540a27eb49c",
+  "libOpenImageDenoise_device_metal.dylib": "63fe28f0259ed3984ce28a129b773232e4b72503cc19220a433f5baeefa2ec56"
  },
- "kernel": "49d9641599b5f0bf",
+ "kernel": "066e32f5b2647955",
  "device": "metal",
  "prefilter": "accurate",
  "quality": "high",
@@ -17,8 +18,8 @@
  "spp": 16,
  "width": 320,
  "height": 240,
- "exrSha256": "924550e43f527c4f382edbe502f31a665e2fee9007932c49a22f2ce3074a5f0e",
- "sceneSha256": "911135423cbcd373a2e69a601e97c6ee0d5c134c7a74f9f718ee5839425fe0da",
+ "exrSha256": "882a47e3385632d5e87e52e099f4a11db91ecdb3a660b71fa7a6615d3b4ced55",
+ "sceneSha256": "376797a30ea985c51d602d933dda2020ad8cbc9de16a75b6d27d39f8a8637be6",
  "tolerance": 0.001,
  "maxAbs": 0,
  "maxRel": 0,
@@ -28,8 +29,8 @@
  "pass": true,
  "bitwiseEqual": true,
  "noisyVsCombined": {
-  "maxAbs": 8.647502899169922,
-  "maxRel": 2.6015375774733753
+  "maxAbs": 8.64753532409668,
+  "maxRel": 2.601538164816987
  },
- "denoiseMs": 2665.9
+ "denoiseMs": 1355.9
 }

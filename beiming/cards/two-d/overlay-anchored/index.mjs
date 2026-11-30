@@ -180,19 +180,30 @@ function rasterizeFallbackGlyphGrid(normalized) {
 
 const TITLE_GLYPH_CACHE = new Map();
 
-function getTitleGlyphGrid(rawText) {
-  let cached = TITLE_GLYPH_CACHE.get(rawText);
-  if (cached) return cached;
-  let normalized = [...String(rawText).toUpperCase()]
+function normalizeFallbackText(rawText) {
+  const normalized = [...String(rawText).toUpperCase()]
     .map((ch) => (/^[A-Z0-9 .:-]$/.test(ch) ? ch : '-'))
     .join('');
-  if (!/[A-Z0-9.:-]/.test(normalized)) normalized = '-';
-  const handle = createOverlayTitle(
-    { THREE: TITLE_CAPTURE_THREE, size: [1, 1] },
-    { text: normalized, enter: 0, settleFrames: 0, ink: '#FFFFFF', heightFrac: 1, distance: 1 },
-  );
+  return /[A-Z0-9.:-]/.test(normalized) ? normalized : '-';
+}
+
+function getTitleGlyphGrid(rawText) {
+  const text = String(rawText);
+  let cached = TITLE_GLYPH_CACHE.get(text);
+  if (cached) return cached;
+  let handle;
+  try {
+    handle = createOverlayTitle(
+      { THREE: TITLE_CAPTURE_THREE, size: [1, 1] },
+      { text, enter: 0, settleFrames: 0, ink: '#FFFFFF', heightFrac: 1, distance: 1 },
+    );
+  } catch {
+    handle = createOverlayTitle(
+      { THREE: TITLE_CAPTURE_THREE, size: [1, 1] },
+      { text: normalizeFallbackText(text), enter: 0, settleFrames: 0, ink: '#FFFFFF', heightFrac: 1, distance: 1 },
+    );
+  }
   const mapImage = handle.object.material?.map?.image;
-  const pos = handle.object.geometry.attributes.position.array;
   if (mapImage && mapImage.data && mapImage.width > 0 && mapImage.height > 0) {
     const totalCols = mapImage.width;
     const totalRows = mapImage.height;
@@ -207,36 +218,11 @@ function getTitleGlyphGrid(rawText) {
     }
     handle.dispose();
     cached = { totalCols, totalRows, grid };
-  } else if (pos.length >= 18) {
-    let minX = Infinity;
-    let maxX = -Infinity;
-    const rects = [];
-    for (let i = 0; i < pos.length; i += 18) {
-      const x0 = pos[i];
-      const y0 = pos[i + 1];
-      const x1 = pos[i + 3];
-      const y1 = pos[i + 7];
-      if (x0 < minX) minX = x0;
-      if (x1 > maxX) maxX = x1;
-      rects.push([x0, y0, x1, y1]);
-    }
-    handle.dispose();
-    const totalCols = Math.max(1, Math.round(maxX - minX));
-    const totalRows = NODE_GLYPH_ROWS;
-    const grid = new Uint8Array(totalCols * totalRows);
-    for (const [x0, , , y1] of rects) {
-      const col = Math.round(x0 - minX);
-      const row = Math.round(3.5 - y1);
-      if (col >= 0 && col < totalCols && row >= 0 && row < totalRows) {
-        grid[row * totalCols + col] = 1;
-      }
-    }
-    cached = { totalCols, totalRows, grid };
   } else {
     handle.dispose();
-    cached = rasterizeFallbackGlyphGrid(normalized);
+    cached = rasterizeFallbackGlyphGrid(normalizeFallbackText(text));
   }
-  TITLE_GLYPH_CACHE.set(rawText, cached);
+  TITLE_GLYPH_CACHE.set(text, cached);
   return cached;
 }
 

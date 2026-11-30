@@ -10,6 +10,7 @@ import { profileBody, axisStations, ringsAt, loftRings, sideAngle } from '../../
 import { spire, mesa } from '../../engine/form/rock.js';
 import { weightedSampler, placeOnSurface, pickFrom } from '../../engine/form/scatter.js';
 import { catmull, spiral } from '../../engine/form/curves.js';
+import { poseEyes } from '../../engine/form/eye.js';
 
 const close = (a, b, eps = 1e-9) => Math.abs(a - b) <= eps;
 const hashArr = a => { let h = 2166136261; for (const v of a) { h = Math.imul(h ^ Math.round(v * 1e6), 16777619); } return h >>> 0; };
@@ -136,4 +137,43 @@ test('平面曲线：Catmull-Rom 加密过每个控制点；圆旋涡半径单�
   const sp = spiral(0, 0, 10, 2, 1, 0);
   let prev = Infinity;
   for (const [x, y] of sp) { const r = Math.hypot(x, y); assert.ok(r <= prev + 1e-9, '半径不增'); prev = r; }
+});
+
+test('poseEyes：多层级骨架中自动更新中间父节点世界矩阵，注视方向确定且不错位', () => {
+  const makeRig = () => {
+    const root = new THREE.Group();
+    const neck = new THREE.Group();
+    const head = new THREE.Group();
+    const socket = new THREE.Group();
+    const ball = new THREE.Object3D();
+    const lidU = new THREE.Object3D();
+    const lidL = new THREE.Object3D();
+    socket.add(ball, lidU, lidL);
+    head.add(socket);
+    neck.add(head);
+    root.add(neck);
+    return { root, neck, head, eye: { side: 1, group: socket, ball, lidU, lidL } };
+  };
+
+  const look = new THREE.Vector3(10, 0, 0);
+  const opts = { lidU: [-0.4, 0.05], lidL: [0.3, -0.05] };
+
+  // 刚改完中间父节点旋转、尚未跑渲染器 updateMatrixWorld 的情况
+  const fresh = makeRig();
+  fresh.root.updateMatrixWorld(true); // 模拟上一帧留下旧世界矩阵（旋转 0）
+  fresh.head.rotation.y = Math.PI / 2; // 本帧转头 90°，使眼窝局部 +Z 正对 +X（即 look）
+  poseEyes([fresh.eye], 0, look, fresh.root, opts);
+
+  // 对照组：提前刷完完整世界矩阵
+  const synced = makeRig();
+  synced.head.rotation.y = Math.PI / 2;
+  synced.root.updateMatrixWorld(true);
+  poseEyes([synced.eye], 0, look, synced.root, opts);
+
+  // 眼窝局部 +Z 已正对目标点，眼珠局部偏航和俯仰应接近 0，且与预先更新矩阵的对照组一致
+  assert.ok(Math.abs(fresh.eye.ball.quaternion.x - synced.eye.ball.quaternion.x) < 1e-12);
+  assert.ok(Math.abs(fresh.eye.ball.quaternion.y - synced.eye.ball.quaternion.y) < 1e-12);
+  assert.ok(Math.abs(fresh.eye.ball.quaternion.z - synced.eye.ball.quaternion.z) < 1e-12);
+  assert.ok(Math.abs(fresh.eye.ball.quaternion.w - synced.eye.ball.quaternion.w) < 1e-12);
+  assert.ok(Math.abs(fresh.eye.ball.quaternion.y) < 1e-12, `正对目标时眼珠不应偏移，实际 q.y=${fresh.eye.ball.quaternion.y}`);
 });

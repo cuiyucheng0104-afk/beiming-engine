@@ -12,6 +12,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { open, HEAD, TAIL, ROOT } from './lib/browser.mjs';
+import { frameOf } from '../../engine/core/clock.js';
+import { mulberry } from '../../engine/core/math.js';
+import { exposureTimes } from '../../engine/render/lib/yuv.mjs';
 
 let B = null;
 test.before(async () => { B = await open(); });
@@ -172,6 +175,130 @@ btest('第一镜加长 12 帧：第二镜同一局部帧的画面（WebGL 与显
     assert.equal(new Set(ra).size, 24, '方块每帧都在动（不是同一张图）');
     assert.deepEqual(rb, ra);
   } finally { await a.close(); await b.close(); }
+});
+
+const singleSamplePage = (mode, times) => HEAD + `
+import * as THREE from 'three';
+import { createFilm } from '/engine/stage/film.js';
+const film = createFilm();
+const REC = [];
+const mk = name => {
+  const scene = new THREE.Scene(), camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  return {
+    scene, camera,
+    update(t, f, ctx) { REC.push({ name, ut: t, uf: f, uctx: { ...ctx } }); },
+    look(t, ctx) { const r = REC.at(-1); r.lt = t; r.lctx = { ...ctx }; return {}; },
+  };
+};
+const post = { ready: Promise.resolve(), render(scene, camera) { film.renderer.render(scene, camera); } };
+const shots = ${mode === 'at'
+  ? `[{ at: 0, id: 'A', shot: mk('A') }, { at: 3.0, id: 'B', shot: mk('B') }, { at: 5.0, id: 'C', shot: mk('C') }]`
+  : `[{ in: 0, out: 72, id: 'A', shot: mk('A') }, { in: 72, out: 120, id: 'B', shot: mk('B') }, { in: 120, out: 240, id: 'C', shot: mk('C') }]`};
+await film.run({
+  dur: 10, fps: 24, shots, post, warm: [],
+  draw(_ctx, t, _S, sctx) { const r = REC.at(-1); r.dt = t; r.dctx = { ...sctx }; },
+});
+REC.length = 0;
+for (const t of ${JSON.stringify(times)}) window.render(t);
+window.RESULT = REC;
+` + TAIL;
+
+btest('默认单样本 window.render(t) 在 9.9 / 2.9999 / 3.0 / 3.0001 / 0.0417 及随机非整数帧时刻传参全与基线一致', async () => {
+  const rng = mulberry(20261202);
+  const fixed = [9.9, 2.9999, 3.0, 3.0001, 0.0417, 3.0 - 1e-6, 3.0 + 1e-6, 5.0 - 1e-6, 5.0, 5.0 + 1e-6];
+  const rand = Array.from({ length: 40 }, () => rng() * (10 - 1e-6));
+  const times = [...fixed, ...rand];
+  const fps = 24, dur = 10;
+  for (const mode of ['at', 'in']) {
+    const pg = await B.page(`single-${mode}`, singleSamplePage(mode, times), { w: 160, h: 90, init: { __RENDER: { fps, width: 160, height: 90 } } });
+    try {
+      const rec = await pg.result();
+      assert.equal(rec.length, times.length);
+      const specs = [
+        { id: 'A', at: 0, inFrame: 0, outFrame: 72, index: 0 },
+        { id: 'B', at: 3.0, inFrame: 72, outFrame: 120, index: 1 },
+        { id: 'C', at: 5.0, inFrame: 120, outFrame: 240, index: 2 },
+      ];
+      times.forEach((rawT, i) => {
+        const t = Math.min(Math.max(rawT, 0), dur - 1e-6);
+        const f = frameOf(t, fps);
+        let e = specs[0];
+        for (const c of specs) if (mode === 'in' ? f >= c.inFrame : t >= c.at) e = c;
+        const expectedCtx = {
+          shotId: e.id,
+          index: e.index,
+          inFrame: e.inFrame,
+          outFrame: e.outFrame,
+          localFrame: Math.max(0, f - e.inFrame),
+          localT: Math.max(0, (f - e.inFrame) / fps + (t - f / fps)),
+          fps,
+        };
+        const got = rec[i];
+        assert.equal(got.uf, f, `${mode} t=${rawT}：帧号应为 frameOf(t, 24)=${f}`);
+        assert.equal(got.ut, t, `${mode} t=${rawT}：update 时刻`);
+        assert.equal(got.lt, t, `${mode} t=${rawT}：look 时刻`);
+        assert.equal(got.dt, t, `${mode} t=${rawT}：draw 时刻`);
+        assert.deepStrictEqual(got.uctx, expectedCtx, `${mode} t=${rawT}：update ctx`);
+        assert.deepStrictEqual(got.lctx, expectedCtx, `${mode} t=${rawT}：look ctx`);
+        assert.deepStrictEqual(got.dctx, expectedCtx, `${mode} t=${rawT}：draw ctx`);
+      });
+    } finally { await pg.close(); }
+  }
+});
+
+const supersamplePage = (fps, total, cut) => {
+  const dur = total / fps;
+  const prevTimes = exposureTimes((cut - 1) / fps, 4, 1, fps, dur);
+  const currTimes = exposureTimes(cut / fps, 4, 1, fps, dur);
+  return HEAD + `
+import * as THREE from 'three';
+import { createFilm } from '/engine/stage/film.js';
+const film = createFilm();
+const REC = [];
+const mk = name => {
+  const scene = new THREE.Scene(), camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  return { scene, camera, update(t, f, ctx) { REC.push({ name, t, f, shotId: ctx.shotId, localFrame: ctx.localFrame, localT: ctx.localT }); }, look: () => ({}) };
+};
+const post = { ready: Promise.resolve(), render(scene, camera) { film.renderer.render(scene, camera); } };
+await film.run({
+  dur: ${dur}, fps: ${fps},
+  shots: [{ in: 0, out: ${cut}, id: 'S1', shot: mk('S1') }, { in: ${cut}, out: ${total}, id: 'S2', shot: mk('S2') }],
+  post, warm: [],
+});
+REC.length = 0;
+const prev = [];
+for (const t of ${JSON.stringify(prevTimes)}) { window.render(t, { frame: ${cut - 1} }); prev.push(REC.at(-1)); }
+const curr = [];
+for (const t of ${JSON.stringify(currTimes)}) { window.render(t, { outputFrame: ${cut} }); curr.push(REC.at(-1)); }
+window.render(${prevTimes[3]}, ${cut - 1});
+const directNum = REC.at(-1);
+window.RESULT = { prev, curr, directNum };
+` + TAIL;
+};
+
+btest('时间超采样（samples=4, shutter=1）：window.render 显式传输出帧时 24/25/30 fps 硬切前不串镜且保留样本时刻', async () => {
+  for (const [fps, total, cut] of [[24, 192, 72], [25, 100, 50], [30, 120, 71]]) {
+    const dur = total / fps;
+    const prevTimes = exposureTimes((cut - 1) / fps, 4, 1, fps, dur);
+    const currTimes = exposureTimes(cut / fps, 4, 1, fps, dur);
+    const pg = await B.page(`ss-${fps}`, supersamplePage(fps, total, cut), { w: 160, h: 90, init: { __RENDER: { fps, width: 160, height: 90 } } });
+    try {
+      const r = await pg.result();
+      assert.deepEqual(r.prev.map(x => x.shotId), ['S1', 'S1', 'S1', 'S1'], `${fps} fps 第 ${cut - 1} 帧 4 个子样本全取 S1`);
+      r.prev.forEach((x, idx) => {
+        assert.equal(x.t, prevTimes[idx], `${fps} fps S1 保留样本时刻`);
+        assert.equal(x.f, frameOf(prevTimes[idx], fps), `${fps} fps S1 保留样本帧号`);
+        assert.ok(Math.abs(x.localT - prevTimes[idx]) < 1e-12, `${fps} fps S1 localT 保持样本时刻`);
+      });
+      assert.deepEqual(r.curr.map(x => x.shotId), ['S2', 'S2', 'S2', 'S2'], `${fps} fps 第 ${cut} 帧 4 个子样本全取 S2`);
+      r.curr.forEach((x, idx) => {
+        assert.equal(x.t, currTimes[idx], `${fps} fps S2 保留样本时刻`);
+        assert.equal(x.f, frameOf(currTimes[idx], fps), `${fps} fps S2 保留样本帧号`);
+        assert.ok(Math.abs(x.localT - (currTimes[idx] - cut / fps)) < 1e-12, `${fps} fps S2 localT 保持样本时刻`);
+      });
+      assert.equal(r.directNum.shotId, 'S1', `${fps} fps 直接传整数输出帧同样不串镜`);
+    } finally { await pg.close(); }
+  }
 });
 
 const paperPage = HEAD + `

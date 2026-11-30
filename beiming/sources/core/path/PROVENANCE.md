@@ -117,7 +117,7 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 | `rust-toolchain.toml` | `rust-toolchain.toml` | Rust 版本不变（1.100.0）；去掉只给浏览器构建用的 wasm32 目标，注释重写 |
 | `LICENSE-upstream.txt` | `LICENSE` | 原样 |
 
-`PROVENANCE.md`、`README.md`、`STRUCTURES.md`、`FREEZE.json`、`.gitignore` 是北冥新写的。`src/pack.rs`（场景包读入器）与 `src/motion.rs`（motion 层在宿主一侧的求法）也是北冥新写的（MIT，文件头写明）：三种灯的换算是辐射度量学的式子，只对过 Cycles 的口径、没有搬代码，出处写在它的注释里。`shaders/hash.wgsl` 与 `src/cycles_hash.rs` 也不是上游的文件：照 Cycles 移植的哈希函数，见下一节「随机维度」。`src/cycles_transform.rs` 同样不是上游的文件：照 Cycles 移植的变换分解后插值，见下一节「运动模糊」。
+`PROVENANCE.md`、`README.md`、`STRUCTURES.md`、`FREEZE.json`、`.gitignore` 是北冥新写的。`src/pack.rs`（场景包读入器）、`src/motion.rs`（motion 层在宿主一侧的求法）与 `src/nodegraph.rs`（材质节点图编译器）也是北冥新写的（MIT，文件头写明）：三种灯的换算是辐射度量学的式子，只对过 Cycles 的口径、没有搬代码，出处写在它的注释里。`shaders/hash.wgsl` 与 `src/cycles_hash.rs` 也不是上游的文件：照 Cycles 移植的哈希函数，见下一节「随机维度」。`src/cycles_transform.rs` 同样不是上游的文件：照 Cycles 移植的变换分解后插值，见下一节「运动模糊」。
 
 ## 北冥加了什么
 
@@ -364,6 +364,15 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 - `src/pack.rs` 的 `build_at`：快门窗口里一个时刻的场景，实例与相机的矩阵取每帧状态表相邻两行的插值。
 - `src/gpu.rs` 的 `Gpu::render_shutter`、`ShutterStep`：输出缓冲跨几份场景接着累加，样本号连着编。`Gpu::render` 是它不带快门的情形，调度的次序与写进缓冲的字节和改之前相同。
 - `src/main.rs`：`render-pack` 的 `--shutter-angle`、`--shutter-samples`（常驻进程的请求里是 `shutterAngle`、`shutterSamples`），`finish` 把一份场景的准备与全局参数收成一个闭包，每个时刻各做一遍。
+
+### 材质节点图
+
+把材质的节点图编成 WGSL 拼进内核。只有带节点图的场景会多出这段代码；别的场景的内核文本不变。
+
+- `src/nodegraph.rs`（北冥新写，MIT）：节点图的表示、校验、编译（`compile`）与拼进内核的两段代码（`kernel_code`）。节点怎么编写在 `../node-caps.json`。
+- `../shaders/svm.wgsl`（Apache-2.0）：节点的数学，照 Cycles 的 `kernel/svm/math_util.h`（`svm_math`）、`map_range.h`、`clamp.h`、`color_util.h`（`svm_mix_blend`）、`convert.h` 与 `util/math_base.h` 移植；Math 与 Map Range 勾了夹取时多过的 Clamp 节点照 `scene/shader_nodes.cpp` 的 `MathNode::expand`、`MapRangeNode::expand`。
+- `shaders/shader.wgsl`：`shader_eval_inputs` 前后各加一对只有注释的拼接标记（`node-graph-functions`、`node-graph-dispatch`）。
+- `src/gpu.rs`：`Kernel` 多两段节点图代码（进内核的哈希），`kernel_source` 把它们与上游的三种函数一起拼进模板；`svm.wgsl` 不在内核的文件列表里，只随节点图拼进去。`src/scene.rs`：`Scene::graphs`。`src/pack.rs`：`Material::graph`，`build` 时编译。
 
 ## 沿用上游名字的地方
 

@@ -226,3 +226,226 @@ test('O9 → M3：逐帧原始亮度读数和切点读数直接进入断言，�
   reject('luma_p99()', luma, 12);
   pass('luma_p99() @ [13,14)', luma);
 });
+
+test('防削弱守卫：拦截默认阈值、M3 数值参数放宽及非法或不存在的 mustSee', () => {
+  const tpl = registeredTemplate('assembly', 1);
+  const entities = { open: ['shaft', 'pin', 'ring'], hold: ['shaft', 'pin', 'ring'] };
+  const baseFilm = (extra = []) => ({
+    ...cutFilm,
+    predicates: { base: ['floor@1', 'template:assembly@1'], ...(extra.length ? { extra } : {}) },
+  });
+
+  // 1. assembly@1 默认阈值与 tol 放宽必须拦截
+  for (const looseExtra of [
+    'at_rest(hero) <= 999',
+    'no_intersect(hero, mustSee, tol=50mm)',
+    'no_intersect(mustSee, hero, tol=0.05)',
+  ]) {
+    const r = enforcePredicateFloor(baseFilm([looseExtra]), tpl, { entities });
+    assert.equal(r.ok, false, `放宽断言 ${looseExtra} 不应通过守卫`);
+    assert.ok(r.violations.some((v) => v.code === 'threshold-loosened'), JSON.stringify(r.violations));
+  }
+  // 收紧或持平应放行
+  assert.equal(enforcePredicateFloor(baseFilm(['at_rest(hero) <= 0.00005', 'no_intersect(hero, mustSee, tol=0mm)']), tpl, { entities }).ok, true);
+
+  // 2. 其他 M3 默认阈值与 max/minArea 数值参数放宽必须拦截，收紧放行
+  const m3Cases = [
+    ['contact(hero, ring, max=1mm)', 'contact(hero, ring, max=5mm)', 'contact(hero, ring, max=0.5mm)'],
+    ['fx_visible(glow, minArea=0.03)', 'fx_visible(glow, minArea=0.01)', 'fx_visible(glow, minArea=0.05)'],
+    ['in_focus(hero)', 'in_focus(hero) <= 10', 'in_focus(hero) <= 1'],
+    ['highlight_clip_ratio()', 'highlight_clip_ratio() <= 0.5', 'highlight_clip_ratio() <= 0.01'],
+    ['luma_p99()', 'luma_p99() <= 0.99', 'luma_p99() <= 0.95'],
+    ['no_ghost(shots)', 'no_ghost(shots) <= 0.5', 'no_ghost(shots) <= 0.1'],
+  ];
+  for (const [baseExpr, looseExpr, tightExpr] of m3Cases) {
+    const q = { base: [baseExpr] };
+    const fLoose = { ...cutFilm, predicates: { base: ['floor@1'], extra: [looseExpr] } };
+    const rLoose = enforcePredicateFloor(fLoose, q, { entities });
+    assert.equal(rLoose.ok, false, `${looseExpr} 相对 ${baseExpr} 放宽应被拦截`);
+    assert.ok(rLoose.violations.some((v) => v.code === 'threshold-loosened'), JSON.stringify(rLoose.violations));
+    const fTight = { ...cutFilm, predicates: { base: ['floor@1'], extra: [tightExpr] } };
+    assert.equal(enforcePredicateFloor(fTight, q, { entities }).ok, true, `${tightExpr} 相对 ${baseExpr} 收紧应放行`);
+  }
+
+  // 3. mustSee 逐项校验命名与实体存在性
+  for (const badMustSee of [[''], ['bad name!'], ['nonexistent'], ['ring', 'nonexistent']]) {
+    const bad = structuredClone(baseFilm());
+    bad.shots[0].roles.mustSee = badMustSee;
+    const r = enforcePredicateFloor(bad, tpl, { entities });
+    assert.equal(r.ok, false, `非法 mustSee ${JSON.stringify(badMustSee)} 不应通过守卫`);
+    assert.ok(r.violations.some((v) => v.code === 'role-missing' && v.path === 'shots/open/roles/mustSee'), JSON.stringify(r.violations));
+  }
+  const noEnts = enforcePredicateFloor(baseFilm(), tpl);
+  assert.equal(noEnts.ok, false);
+  assert.ok(noEnts.unverified.some((u) => u.path === 'shots/open/roles/mustSee'));
+});
+
+test('防削弱守卫：更严格的闭区间落在基础允许区间内时不误判放宽', () => {
+  const tpl = registeredTemplate('assembly', 1);
+  const entities = { open: ['shaft', 'pin', 'ring'], hold: ['shaft', 'pin', 'ring'] };
+  const withAssembly = (extra) => ({
+    ...cutFilm,
+    predicates: { base: ['floor@1', 'template:assembly@1'], extra },
+  });
+  const withQuestion = (base, extra) => ({
+    film: { ...cutFilm, predicates: { base: ['floor@1'], extra } },
+    question: { base },
+  });
+
+  // 默认上限 at_rest(hero)（<= 0.0001）与更严闭区间 in [0, 0.00005] 同时通过求值与守卫
+  const zeroMotion = { frames: [sample(4, { motion: motion(0) }), sample(16, { motion: motion(0) })] };
+  pass('at_rest(hero)', zeroMotion, cutFilm);
+  pass('at_rest(hero) in [0, 0.00005]', zeroMotion, cutFilm);
+  assert.equal(
+    enforcePredicateFloor(withAssembly(['at_rest(hero) in [0, 0.00005]']), tpl, { entities }).ok,
+    true,
+  );
+  assert.equal(
+    enforcePredicateFloor(withAssembly(['at_rest(hero) in [0, 0.0001]']), tpl, { entities }).ok,
+    true,
+  );
+
+  // >=、<=、in 与默认区间收紧为子集（含自然值域非负与单位区间）均应放行
+  const tighterCases = [
+    [['at_rest(hero)'], ['at_rest(hero) in [0, 0.00005]']],
+    [['at_rest(hero) in [0, 0.0001]'], ['at_rest(hero) <= 0.00005']],
+    [[], ['visible(hero) in [0.6, 0.9]']],
+    [['visible(hero) in [0.5, 1]'], ['visible(hero) >= 0.6']],
+    [[], ['true_peak(film) in [-6, -1.5]']],
+    [[], ['loudness(film) in [-14.5, -13.5]']],
+    [['bbox_w(hero)'], ['bbox_w(hero) in [0.2, 0.8]']],
+    [['bbox_w(hero)'], ['bbox_w(hero) <= 0.8']],
+    [['in_focus(hero)'], ['in_focus(hero) in [0, 1.5]']],
+    [['noise_residual(film)'], ['noise_residual(film) in [0, 3]']],
+    [['alias_edge(film)'], ['alias_edge(film) in [0, 0.4]']],
+    // 边距最大只到 0.5：只抬下限是收紧，不因为没写上限被当成放宽
+    [['margin_lr(hero)'], ['margin_lr(hero) >= 0.1']],
+    [['margin_tb(hero)'], ['margin_tb(hero) >= 0.1']],
+    [['margin_lr(hero)'], ['margin_lr(hero) in [0.1, 0.5]']],
+    // 运动量不会是负数：下限写到负数那一截取不到，上限更严就是收紧
+    [['at_rest(hero) in [0, 0.0001]'], ['at_rest(hero) in [-0.0001, 0.00005]']],
+  ];
+  for (const [base, extra] of tighterCases) {
+    const { film: f, question } = withQuestion(base, extra);
+    const r = enforcePredicateFloor(f, base.length ? question : null, { entities });
+    assert.equal(r.ok, true, `收紧区间 ${extra.join(', ')} 不应被判放宽：${JSON.stringify(r.violations)}`);
+  }
+});
+
+test('防削弱守卫：区间超出基础允许范围或换用更宽比较符时仍拦截', () => {
+  const tpl = registeredTemplate('assembly', 1);
+  const entities = { open: ['shaft', 'pin', 'ring'], hold: ['shaft', 'pin', 'ring'] };
+  const withAssembly = (extra) => ({
+    ...cutFilm,
+    predicates: { base: ['floor@1', 'template:assembly@1'], extra },
+  });
+
+  // assembly@1 默认 at_rest(hero) 上限 0.0001：更宽闭区间或去掉上限均必须拦截
+  for (const loose of ['at_rest(hero) in [0, 0.0002]', 'at_rest(hero) >= 0']) {
+    const r = enforcePredicateFloor(withAssembly([loose]), tpl, { entities });
+    assert.equal(r.ok, false, `放宽断言 ${loose} 不应通过守卫`);
+    assert.ok(r.violations.some((v) => v.code === 'threshold-loosened'), JSON.stringify(r.violations));
+  }
+
+  // 各类比较符超出基础区间（上界更松、下界更松、单侧比较缺失另一侧约束）必须拦截
+  const looseCases = [
+    [[], 'visible(hero) in [0.4, 0.9]'],
+    [[], 'visible(hero) <= 0.9'],
+    [['visible(hero) in [0.5, 0.9]'], 'visible(hero) >= 0.6'],
+    [[], 'true_peak(film) in [-6, -0.5]'],
+    [[], 'true_peak(film) >= -2'],
+    [[], 'loudness(film) <= -14'],
+    [[], 'loudness(film) >= -14'],
+    [['at_rest(hero) in [0.00002, 0.0001]'], 'at_rest(hero) <= 0.00005'],
+    [['bbox_w(hero)'], 'bbox_w(hero) >= 0.5'],
+    [['bbox_w(hero)'], 'bbox_w(hero) in [0.2, 1.2]'],
+    [['margin_lr(hero)'], 'margin_lr(hero) <= 0.5'],
+    [['margin_tb(hero) >= 0.1'], 'margin_tb(hero) >= 0.05'],
+  ];
+  for (const [base, looseExpr] of looseCases) {
+    const f = { ...cutFilm, predicates: { base: ['floor@1'], extra: [looseExpr] } };
+    const r = enforcePredicateFloor(f, base.length ? { base } : null, { entities });
+    assert.equal(r.ok, false, `${looseExpr} 相对 ${base.join('; ') || 'floor@1'} 放宽应被拦截`);
+    assert.ok(r.violations.some((v) => v.code === 'threshold-loosened'), JSON.stringify(r.violations));
+  }
+});
+
+test('防削弱守卫：适用帧段互不重叠的追加断言不误判放宽', () => {
+  const twoShotFilm = {
+    output: { frames: 180, fps: '24/1', size: [200, 100] },
+    audio: { mode: 'script' },
+    shots: [shot('front', 0, 120), shot('back', 120, 180)],
+    events: [{ id: 'lock', frame: 120 }],
+    predicates: { base: ['floor@1'] },
+  };
+  const entities = { front: ['shaft', 'pin', 'ring'], back: ['shaft', 'pin', 'ring'] };
+
+  // 前后半开区间互不重叠：前段减速 <= 0.0002、后段默认静止 <= 0.0001，两条求值与守卫均应通过
+  const measured = {
+    frames: [
+      sample(60, { motion: motion(0.00015) }),
+      sample(150, { motion: motion(0) }),
+    ],
+  };
+  pass('at_rest(hero) @ [120,180)', measured, twoShotFilm);
+  pass('at_rest(hero) <= 0.0002 @ [0,120)', measured, twoShotFilm);
+
+  const disjointCases = [
+    ['at_rest(hero) @ [120,180)', 'at_rest(hero) <= 0.0002 @ [0,120)'],
+    ['at_rest(hero) @ shot(back)', 'at_rest(hero) <= 0.0002 @ shot(front)'],
+    ['at_rest(hero) @ event(lock)', 'at_rest(hero) <= 0.0002 @ [0,120)'],
+    ['at_rest(hero) @ cut(120)', 'at_rest(hero) <= 0.0002 @ cut(60)'],
+    ['contact(hero, ring, max=0.2mm) @ [120,180)', 'contact(hero, ring, max=2mm) @ [0,120)'],
+    ['no_intersect(hero, ring, tol=0mm) @ shot(back)', 'no_intersect(hero, ring, tol=5mm) @ shot(front)'],
+  ];
+  // 真峰值和响度量的是整片：声明的帧段不重叠也是同一个读数，更宽的阈值照样拦
+  for (const [baseExpr, extraExpr] of [
+    ['true_peak(film) <= -2 @ shot(front)', 'true_peak(film) <= -1 @ shot(back)'],
+    ['loudness(film) in [-14.5, -13.5] @ [0,120)', 'loudness(film) in [-16, -12] @ [120,180)'],
+  ]) {
+    const f = { ...twoShotFilm, predicates: { base: ['floor@1'], extra: [extraExpr] } };
+    const r = enforcePredicateFloor(f, { base: [baseExpr] }, { entities });
+    assert.equal(r.ok, false, `整片读数 ${extraExpr} 相对 ${baseExpr} 放宽应被拦截`);
+    assert.ok(r.violations.some((v) => v.code === 'threshold-loosened'), JSON.stringify(r.violations));
+  }
+
+  for (const [baseExpr, extraExpr] of disjointCases) {
+    const f = { ...twoShotFilm, predicates: { base: ['floor@1'], extra: [extraExpr] } };
+    const r = enforcePredicateFloor(f, { base: [baseExpr] }, { entities });
+    assert.equal(r.ok, true, `互不重叠帧段 ${extraExpr} 相对 ${baseExpr} 不应判放宽：${JSON.stringify(r.violations)}`);
+  }
+});
+
+test('防削弱守卫：适用帧段有重叠、全片或无法解析时放宽阈值仍拦截', () => {
+  const twoShotFilm = {
+    output: { frames: 180, fps: '24/1', size: [200, 100] },
+    audio: { mode: 'script' },
+    shots: [shot('front', 0, 120), shot('back', 120, 180)],
+    events: [{ id: 'lock', frame: 120 }],
+    predicates: { base: ['floor@1'] },
+  };
+  const entities = { front: ['shaft', 'pin', 'ring'], back: ['shaft', 'pin', 'ring'] };
+
+  const overlappingCases = [
+    ['at_rest(hero) @ [120,180)', 'at_rest(hero) <= 0.0002 @ [0,121)'],
+    ['at_rest(hero) @ [120,180)', 'at_rest(hero) <= 0.0002'],
+    ['at_rest(hero)', 'at_rest(hero) <= 0.0002 @ [0,120)'],
+    ['at_rest(hero) @ shot(back)', 'at_rest(hero) <= 0.0002 @ [100,130)'],
+    ['at_rest(hero) @ event(lock)', 'at_rest(hero) <= 0.0002 @ [0,121)'],
+    ['at_rest(hero) @ event(unknown)', 'at_rest(hero) <= 0.0002 @ [0,120)'],
+    ['at_rest(hero) @ shot(missing)', 'at_rest(hero) <= 0.0002 @ [0,120)'],
+    ['contact(hero, ring, max=0.2mm) @ [120,180)', 'contact(hero, ring, max=2mm) @ [100,150)'],
+  ];
+  for (const [baseExpr, extraExpr] of overlappingCases) {
+    const f = { ...twoShotFilm, predicates: { base: ['floor@1'], extra: [extraExpr] } };
+    const r = enforcePredicateFloor(f, { base: [baseExpr] }, { entities });
+    assert.equal(r.ok, false, `重叠或未知帧段 ${extraExpr} 相对 ${baseExpr} 放宽应被拦截`);
+    assert.ok(r.violations.some((v) => v.code === 'threshold-loosened'), JSON.stringify(r.violations));
+  }
+
+  // 缺 output.frames 时全片基础断言仍须保守拦截局部放宽
+  const noFramesFilm = { ...twoShotFilm, output: { fps: '24/1', size: [200, 100] }, predicates: { base: ['floor@1'], extra: ['at_rest(hero) <= 0.0002 @ [0,120)'] } };
+  const rNoFrames = enforcePredicateFloor(noFramesFilm, { base: ['at_rest(hero)'] }, { entities });
+  assert.equal(rNoFrames.ok, false);
+  assert.ok(rNoFrames.violations.some((v) => v.code === 'threshold-loosened'), JSON.stringify(rNoFrames.violations));
+});

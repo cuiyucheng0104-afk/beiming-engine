@@ -367,3 +367,43 @@ test('B20-5 R1/R2 回归守卫：18-1 全帧像素 OCR 与单帧篡改/截短、
     assert.equal(existsSync(root), false, 'R1 回归临时目录应已彻底清理');
   }
 });
+
+test('B20-6 噪声地板比对守卫：Infinity 退化为有限数、键增删与非有限数均记为 Infinity 而不静默跳过', async () => {
+  const mod = await import('./solutions/index.mjs');
+  assert.equal(typeof mod.diffNumericMaps, 'function', 'solutions/index.mjs 应导出 diffNumericMaps');
+  assert.equal(typeof mod.flattenNumericMetrics, 'function', 'solutions/index.mjs 应导出 flattenNumericMetrics');
+
+  // 同为 Infinity 时无漂移
+  const sameInf = mod.diffNumericMaps({ psnr: Infinity }, { psnr: Infinity });
+  assert.equal(sameInf.maxDelta, 0);
+  assert.equal(sameInf.byMetric.psnr, 0);
+
+  // Infinity 退化为有限数（或反之）不得静默跳过，必须记 delta = Infinity
+  const degraded = mod.diffNumericMaps({ psnr: Infinity }, { psnr: 40 });
+  assert.equal(degraded.maxDelta, Infinity);
+  assert.equal(degraded.byMetric.psnr, Infinity);
+  const reverseDegraded = mod.diffNumericMaps({ psnr: 40 }, { psnr: Infinity });
+  assert.equal(reverseDegraded.maxDelta, Infinity);
+  assert.equal(reverseDegraded.byMetric.psnr, Infinity);
+
+  // 左侧或右侧缺键（指标增删）不得静默跳过，必须记 delta = Infinity
+  const missingRight = mod.diffNumericMaps({ psnr: 40, extra: 1 }, { psnr: 40 });
+  assert.equal(missingRight.maxDelta, Infinity);
+  assert.equal(missingRight.byMetric.extra, Infinity);
+  assert.equal(missingRight.byMetric.psnr, 0);
+
+  const missingLeft = mod.diffNumericMaps({ psnr: 40 }, { psnr: 40, added: 2 });
+  assert.equal(missingLeft.maxDelta, Infinity);
+  assert.equal(missingLeft.byMetric.added, Infinity);
+  assert.equal(missingLeft.byMetric.psnr, 0);
+
+  // flattenNumericMetrics 保留 -Infinity / NaN，使比对能捕获异常退化
+  const flatNegInf = mod.flattenNumericMetrics({ score: -Infinity, bad: Number.NaN });
+  assert.equal(flatNegInf.score, -Infinity);
+  assert.ok(Number.isNaN(flatNegInf.bad));
+  const nanDiff = mod.diffNumericMaps(flatNegInf, { score: 1, bad: 1 });
+  assert.equal(nanDiff.maxDelta, Infinity);
+  assert.equal(nanDiff.byMetric.score, Infinity);
+  assert.equal(nanDiff.byMetric.bad, Infinity);
+});
+

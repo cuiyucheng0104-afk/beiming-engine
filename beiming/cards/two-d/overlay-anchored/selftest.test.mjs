@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { create, resolveAnchorPoint } from './index.mjs';
@@ -218,4 +219,108 @@ test('overlay.anchored 自测：靠近画幅边缘时标签框钳制在 safeMarg
 
   assert.deepEqual(forward, reversed);
   assert.deepEqual(single, forward[2]);
+});
+
+test('overlay.anchored 自测：浏览器路径直传原文绘制中文标注不退化为横杠，且正常 ASCII 输出逐位不变', () => {
+  // 1. Node 兜底路径：正常 ASCII 输入逐位不变基线
+  const size = [320, 200];
+  const meta = makeFrameMeta(0, [
+    { id: 1, name: 'gpu.body', class: 'mesh', visible: 1, pxArea: 0.1, bbox2d: [120, 80, 160, 120] },
+  ], size);
+  const hCore = create({ size }, { callouts: [{ id: 'tag', entity: 'gpu.body', text: 'CORE', dx: 40, dy: -20 }] });
+  const rgbaCore = new Uint8Array(size[0] * size[1] * 4);
+  hCore.object.draw(0, rgbaCore, meta);
+  assert.equal(
+    createHash('sha256').update(rgbaCore).digest('base64'),
+    'HgskSnQ+OJX9RB0K9rx7vHTQZVmtiZkW/P3PJCuObtc=',
+    'Node 兜底路径正常 ASCII 输出必须逐位不变',
+  );
+
+  // 2. 浏览器路径（隔离进程挂载离屏 Canvas2D 宿主以驱动真实 overlay.title 光栅化路径）：
+  //    '主芯片' 必须与 '---' 绘出不同像素，且正常 ASCII 'CORE' 与修复前逐位一致
+  const moduleHref = new URL('./index.mjs', import.meta.url).href;
+  const script = `
+    import { createHash } from 'node:crypto';
+    const chunkBytes = new Uint8Array([1]);
+    const chunkSha = createHash('sha256').update(chunkBytes).digest('hex');
+    const manifest = {
+      cssFamily: 'BM Brush',
+      weight: 400,
+      style: 'normal',
+      chunks: [{
+        file: 'mock.woff2',
+        unicodeRange: 'U+0020-9FFF',
+        size: 1,
+        sha256: chunkSha,
+        codepoints: '0020-007E,4E3B,82AF,7247',
+      }],
+    };
+    globalThis.window = globalThis;
+    globalThis.location = { origin: 'http://127.0.0.1:8080' };
+    globalThis.FontFace = class { constructor() {} async load() { return this; } };
+    globalThis.fetch = async (url) => {
+      if (String(url).endsWith('fonts.json')) return { ok: true, async json() { return manifest; } };
+      return { ok: true, async arrayBuffer() { return chunkBytes.buffer.slice(0); } };
+    };
+    globalThis.document = {
+      fonts: { ready: Promise.resolve(), add() {}, delete() {} },
+      createElement() {
+        let w = 64, h = 64;
+        let buf = new Uint8ClampedArray(w * h * 4);
+        return {
+          get width() { return w; },
+          set width(v) { w = v; buf = new Uint8ClampedArray(w * h * 4); },
+          get height() { return h; },
+          set height(v) { h = v; buf = new Uint8ClampedArray(w * h * 4); },
+          getContext() {
+            return {
+              font: '', textBaseline: '', textAlign: '', fillStyle: '',
+              measureText() { return { width: 40 }; },
+              fillText(ch, x, y) {
+                const cp = ch.codePointAt(0);
+                const row = Math.max(0, Math.min(h - 20, Math.round(y) - 30));
+                const col = Math.max(0, Math.min(w - 20, Math.round(x)));
+                for (let dy = 0; dy < 16; dy++) {
+                  for (let dx = 0; dx < 16; dx++) {
+                    const bit = ((cp * 31 + dy * 17 + dx * 13) & 3) === 0 || dy === (cp % 16);
+                    if (bit) {
+                      const idx = ((row + dy) * w + (col + dx)) * 4;
+                      buf[idx] = 255; buf[idx + 1] = 255; buf[idx + 2] = 255; buf[idx + 3] = 255;
+                    }
+                  }
+                }
+              },
+              getImageData() { return { data: buf }; },
+            };
+          },
+        };
+      },
+    };
+    const { create } = await import(${JSON.stringify(moduleHref)});
+    const meta = {
+      format: 'meta/0.1',
+      frame: 0,
+      shotFrame: 0,
+      size: [320, 200],
+      entities: [{ id: 1, name: 'gpu.body', class: 'mesh', visible: 1, pxArea: 0.1, bbox2d: [120, 80, 160, 120] }],
+    };
+    const drawHash = (text) => {
+      const h = create({ size: [320, 200] }, { callouts: [{ id: 'tag', entity: 'gpu.body', text, dx: 40, dy: -20 }] });
+      const rgba = new Uint8Array(320 * 200 * 4);
+      h.object.draw(0, rgba, meta);
+      return createHash('sha256').update(rgba).digest('base64');
+    };
+    process.stdout.write(JSON.stringify({
+      core: drawHash('CORE'),
+      zh: drawHash('主芯片'),
+      dash: drawHash('---'),
+      fallbackUnsupported: drawHash('★'),
+    }));
+  `;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  const res = JSON.parse(run.stdout);
+  assert.equal(res.core, 'NrykUvEXQljwK2dOu2KA3JV51yNekunjFk/THTOKH/U=', '浏览器路径正常 ASCII 输出必须逐位不变');
+  assert.notEqual(res.zh, res.dash, "'主芯片' 在浏览器路径下不得与 '---' 绘出逐字节一致像素");
+  assert.equal(typeof res.fallbackUnsupported, 'string');
 });

@@ -306,11 +306,11 @@ export async function registerCanvasFontsIso(specs = [], { baseDir, base, glyphs
 
   if (IS_NODE) {
     const { path } = nodeBuiltins();
-    const { loadCanvas, recordRegisteredFont } = await import('./canvas.mjs');
-    const { GlobalFonts } = await loadCanvas();
+    const { loadCanvas, registerSkiaFont, recordRegisteredFont } = await import('./canvas.mjs');
+    await loadCanvas();
     const rootDir = baseDir !== undefined && baseDir !== null
       ? resolveNodePath(baseDir, base)
-      : (base !== undefined && base !== null ? resolveNodePath('.', base) : globalThis.process.cwd());
+      : (base !== undefined && base !== null ? resolveNodePath('.', base) : resolveNodePath(REPO_URL));
 
     for (const s of specs) {
       if (!s?.family) throw new Error('registerCanvasFonts：每项字体必须给 family');
@@ -323,17 +323,17 @@ export async function registerCanvasFontsIso(specs = [], { baseDir, base, glyphs
         for (const c of m.chunks || []) {
           if (!rangeCoversAny(c.unicodeRange, cps)) continue;
           const fPath = path.resolve(mDir, c.file);
-          let ok;
-          try { ok = !!GlobalFonts.registerFromPath(fPath, s.family); } catch { ok = false; }
-          if (!ok) throw new Error(`字体分片注册失败：${fPath}（family=${s.family}）`);
+          if (!(await registerSkiaFont(fPath, s.family))) {
+            throw new Error(`字体分片注册失败：${fPath}（family=${s.family}）`);
+          }
           recordRegisteredFont({ file: fPath, family: s.family, weight: s.weight ?? c.weight ?? '400', style: s.style ?? c.style ?? 'normal', unicodeRange: c.unicodeRange ?? '' });
           chunksLoaded++;
         }
       } else if (s.src) {
         const fPath = resolveNodePath(s.src, rootDir);
-        let ok;
-        try { ok = !!GlobalFonts.registerFromPath(fPath, s.family); } catch { ok = false; }
-        if (!ok) throw new Error(`字体文件注册失败：${fPath}（family=${s.family}）`);
+        if (!(await registerSkiaFont(fPath, s.family))) {
+          throw new Error(`字体文件注册失败：${fPath}（family=${s.family}）`);
+        }
         recordRegisteredFont({ file: fPath, family: s.family, weight: s.weight ?? '400', style: s.style ?? 'normal', unicodeRange: s.unicodeRange ?? '' });
         filesLoaded++;
       } else {

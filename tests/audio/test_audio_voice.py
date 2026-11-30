@@ -13,6 +13,7 @@ import os
 import sys
 import shutil
 import unittest
+from unittest import mock
 
 import numpy as np
 import soundfile as sf
@@ -194,6 +195,32 @@ class Errors(unittest.TestCase):
         r, env = voice('build', self.td, '--provider', 'synthetic')
         self.assertEqual(r.returncode, 0, r.stderr[-800:])
 
+    def test_provider_override_is_synthetic_only(self):
+        """真实配音只认 dialogue.json 里绑定的：--provider 写真实服务（哪怕就是说话人绑定的那个）一句都不合成就停下，并提示怎么绑"""
+        seen = []
+
+        class Spy(PV.Provider):
+            def synth(self, text, workdir):
+                seen.append((self.name, self.voice))
+                return PV.get('synthetic', 'narrator').synth(text, workdir)
+
+        dialogue(self.td, lines=[{'id': 'A', 'speaker': 'girl', 'text': '其名为鲲。', 'at': 12}, {'id': 'B', 'speaker': 'Meijia', 'text': '北冥有鱼。', 'at': 96}],
+                 speakers={'girl': {'provider': 'say', 'voice': 'Meijia'}, 'Meijia': {'provider': 'minimax'}})
+        real = [n for n in PV.PROVIDERS if n != 'synthetic']
+        with mock.patch.dict(PV.PROVIDERS, {n: type(n, (Spy,), {'name': n}) for n in real}):
+            for name in real + ['']:        # 空串：脚本里变量为空，不能当成没写而去走真实服务
+                with self.assertRaises(DL.DialogueError) as cm:
+                    DL.build(self.td, provider=name, log=lambda *_: None)
+                self.assertEqual(cm.exception.code, 'usage.voice-provider-override', name)
+                self.assertIn('speakers', cm.exception.hint)
+        self.assertEqual(seen, [])
+        r, env = voice('build', self.td, '--provider', 'minimax')
+        self.assertEqual((r.returncode, env['error']['code']), (2, 'usage.voice-provider-override'), r.stderr[-800:])
+        self.assertIn('dialogue.json', env['error']['hint'])
+        if shutil.which('node'):
+            r = H.run(['node', 'tools/audio/voice.mjs', 'build', self.td, '--provider', 'minimax', '--json'], PYTHON=sys.executable)
+            self.assertEqual((r.returncode, H.envelope(r)['error']['code']), (2, 'usage.voice-provider-override'), r.stderr[-800:])
+
     def test_recorded_audio_line(self):
         x = PV.get('synthetic', 'female').synth('北冥有鱼，其名为鲲。', None).audio
         os.makedirs(os.path.join(self.td, 'vo'))
@@ -316,6 +343,14 @@ class Units(unittest.TestCase):
         self.assertNotEqual(k, CA.key(PV.get('synthetic', 'narrator', None, {'speed': 1.1}).identity(), '北冥'))
         self.assertNotEqual(k, CA.key(PV.get('synthetic', 'female', None, {'speed': 1.0}).identity(), '北冥'))
         self.assertNotEqual(k, CA.key(p.identity(), '北溟'))
+
+    def test_cache_key_is_the_config_as_written(self):
+        """缓存键按配置原文算，不做「效果等价」的归并：归并规则一旦和实际传参对不上，就会拿旧配音冒充新配音，或者让旧缓存失配重复付费"""
+        self.assertEqual(PV.get('minimax', 'v', None, {'speed': 1.0}).identity(),
+                         {'provider': 'minimax', 'model': 'speech-2.8-hd', 'voice': 'v', 'params': {'speed': 1.0}})
+        for name, a, b in (('minimax', {'speed': 1.0}, {}), ('minimax', {'speed': 1.0}, {'speed': 1.0, 'vol': 1.0}),
+                           ('command', {'argv': ['x', '{rate}']}, {'argv': ['x', '{rate}'], 'rate': None}), ('say', {'rate': 180}, {})):
+            self.assertNotEqual(PV.get(name, 'v', None, a).identity(), PV.get(name, 'v', None, b).identity(), (name, a, b))
 
 
 if __name__ == '__main__':

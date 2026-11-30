@@ -361,21 +361,17 @@ export function create(rawCtx = {}, rawParams = {}) {
   subframeTimes(shotIn, normalizedShot, { shutterAngleDeg, samples, clampToShot, alignment });
 
   /**
-   * 统一将 Handle 边界收到的镜头局部帧号 f ∈ [0, shotFrames) 换算为全片帧号 shotIn + f；
-   * 若调用方直接传入了不与局部区间重叠的全片帧号 f ∈ [shotIn, shotIn + shotFrames)，亦保持兼容。
+   * 统一将 Handle 边界收到的镜头局部帧号 f ∈ [0, shotFrames) 换算为全片帧号 shotIn + f。
    */
   function toGlobalFrame(rawF) {
     const f = snapValue('frame', rawF);
     if (!Number.isSafeInteger(f) || f < 0) {
       fail(`帧号 f 必须是非负整数，给的是 ${f}`);
     }
-    if (f >= 0 && f < shotFrames) {
+    if (f < shotFrames) {
       return shotIn + f;
     }
-    if (f >= shotIn && f < shotIn + shotFrames) {
-      return f;
-    }
-    fail(`帧号 ${f} 超出镜头局部区间 [0, ${shotFrames}) 与全片区间 [${shotIn}, ${shotIn + shotFrames})`);
+    fail(`帧号 ${f} 超出镜头局部区间 [0, ${shotFrames})`);
   }
 
   function scheduleFor(f) {

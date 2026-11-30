@@ -1,18 +1,33 @@
-// 北冥引擎 · 渲染器的错误与退出码：在仓库命令约定库（tools/lib/cli.mjs，docs/CLI.md 第 1、4 节）之上加渲染器自己的错误码表。
-// 错误码是点分的稳定标识，前缀决定退出码（与 CliError 相同）：usage.* → 2、env.* → 3、contract.* → 4、busy.* → 5、
-// timeout.* → 124、signal.sigint / signal.sigterm → 130 / 143，其余（failure.*）→ 1。完整的码表与含义见
-// engine/render/README.md「错误码」（repo-check 规则 render.error-codes 核对两边一致）。
+// 北冥引擎 · 渲染器的错误与退出码：基于 beiming/kernel/cli.mjs（真源为 contracts/errors/errors.json）扩展渲染器错误类。
+// 错误码是点分的稳定标识，前缀决定退出码（与 CliError 相同）：usage.* → 2、env.* → 3、contract.* / auth.* → 4、busy.* → 5、
+// timeout.* → 124、signal.sigint / signal.sigterm → 130 / 143，其余（failure.*）→ 1。
 //
 //   RenderError(code, message, { hint, exitCode, detail, data })   可预期的失败；是 CliError 的子类，命令外壳据此出信封与退出码
 //   renderUsage(code, message, hint)                                 usage.<code> 的简写
 //   describeError(e) → { code, message, hint, exitCode }            任意异常 → 写进 run.json 与信封的形状（未预期的记为 failure.internal）
-//   EXIT / EXIT_MEANING                                              退出码常量（转自 tools/lib/cli.mjs）
+//   EXIT / EXIT_MEANING                                              退出码常量（转自 beiming/kernel/cli.mjs）
 //   RENDER_EXIT_CODES                                                渲染命令 --help 里列出的退出码
-import { CliError, EXIT, EXIT_MEANING, exitCodeFor } from '../../kernel/cli.mjs';
+import { CliError, EXIT, EXIT_MEANING, exitCodeFor, isCliError } from '../../kernel/cli.mjs';
 
 export { CliError, EXIT, EXIT_MEANING, exitCodeFor };
 
+const RENDER_ERROR_MARK = Symbol.for('beiming.host.RenderError');
+
+function hasRenderErrorAncestor(e) {
+  for (let p = Object.getPrototypeOf(e); p && p !== Error.prototype; p = Object.getPrototypeOf(p)) {
+    if (p.constructor?.name === 'RenderError') return true;
+  }
+  return false;
+}
+
 export class RenderError extends CliError {
+  static [Symbol.hasInstance](inst) {
+    if (this === RenderError) {
+      return inst instanceof Error && (inst[RENDER_ERROR_MARK] === true || (isCliError(inst) && hasRenderErrorAncestor(inst)));
+    }
+    return Function.prototype[Symbol.hasInstance].call(this, inst);
+  }
+
   /**
    * @param {string} code 点分标识，例如 failure.render-throw、contract.dur、env.software-gl
    * @param {string} message 中文：出了什么事、在哪
@@ -22,6 +37,7 @@ export class RenderError extends CliError {
     super(code, message, { hint, exitCode, data });
     this.name = 'RenderError';
     if (detail !== undefined) this.detail = detail;
+    Object.defineProperty(this, RENDER_ERROR_MARK, { value: true });
   }
 }
 

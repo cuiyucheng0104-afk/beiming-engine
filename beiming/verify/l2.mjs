@@ -60,19 +60,29 @@ export function shuffledOrder(frames, seed) {
   return out.every((f, i) => f === frames[i]) ? [...frames].reverse() : out;
 }
 
-const isNumberList = (c) => (ArrayBuffer.isView(c) && typeof c[0] === 'number') || (Array.isArray(c) && c.every((x) => typeof x === 'number'));
+function isNumberList(c) {
+  if (ArrayBuffer.isView(c)) return c.length > 0 && typeof c[0] === 'number';
+  if (!Array.isArray(c) || c.length === 0) return false;
+  for (let i = 0; i < c.length; i++) {
+    if (!Object.hasOwn(c, i) || typeof c[i] !== 'number') return false;
+  }
+  return true;
+}
 /** 渲出来的东西里的颜色层；不是数的数组（没交、交了别的）是 null */
 function colorOf(r) {
   const c = r && typeof r === 'object' && !ArrayBuffer.isView(r) && !Array.isArray(r) ? r.color : r;
-  return isNumberList(c) && c.length > 0 ? c : null;
+  return isNumberList(c) ? c : null;
 }
 const asView = (c) => (ArrayBuffer.isView(c) ? c : Float64Array.from(c));
+const colorTypeOf = (c) => (Array.isArray(c) ? 'Array' : Object.prototype.toString.call(c).slice(8, -1));
 
 /** 颜色层的摘要：逐字节的 sha256 */
 export function digestOf(color) {
   const v = asView(color);
   return createHash('sha256').update(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)).digest('hex');
 }
+
+const hashKeyOf = (color) => `${colorTypeOf(color)}:${color.length}:${digestOf(color)}`;
 
 /** 逐分量的最大相对差：|a − b| ÷ max(|a|, |b|)，两边相等（含都是 0、都是 NaN）记 0；长度不同是 Infinity */
 export function maxRelErr(a, b) {
@@ -114,7 +124,7 @@ export async function runPureFunctionGate(sourceAdapter, testFrames, options = {
       for (const f of order) {
         const color = colorOf(await session.render(f));
         // 帧源可以复用渲染缓冲，在下一次 render 之前保存这一帧。
-        out.set(f, color && (compare === 'hash' ? digestOf(color) : Float64Array.from(color)));
+        out.set(f, color && (compare === 'hash' ? hashKeyOf(color) : Float64Array.from(color)));
       }
     } finally {
       await session?.close?.();
@@ -152,8 +162,13 @@ export async function runPureFunctionGate(sourceAdapter, testFrames, options = {
 /* ---------------- 包围盒核对门 ---------------- */
 
 const isObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
-const isBox = (b) => Array.isArray(b) && b.length === 4 && b.every(Number.isFinite) && b[0] <= b[2] && b[1] <= b[3];
-const isSize = (s) => Array.isArray(s) && s.length === 2 && s.every((x) => Number.isInteger(x) && x > 0);
+export const isBox = (b) => Array.isArray(b) && b.length === 4
+  && Object.hasOwn(b, 0) && Object.hasOwn(b, 1) && Object.hasOwn(b, 2) && Object.hasOwn(b, 3)
+  && Number.isFinite(b[0]) && Number.isFinite(b[1]) && Number.isFinite(b[2]) && Number.isFinite(b[3])
+  && b[0] <= b[2] && b[1] <= b[3];
+export const isSize = (s) => Array.isArray(s) && s.length === 2
+  && Object.hasOwn(s, 0) && Object.hasOwn(s, 1)
+  && Number.isSafeInteger(s[0]) && s[0] > 0 && Number.isSafeInteger(s[1]) && s[1] > 0;
 const isLayer = (l) => isObj(l) && Number.isInteger(l.width) && l.width > 0 && Number.isInteger(l.height) && l.height > 0
   && (ArrayBuffer.isView(l.data) || Array.isArray(l.data)) && l.data.length === l.width * l.height;
 

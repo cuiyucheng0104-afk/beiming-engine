@@ -1,0 +1,68 @@
+// 材质节点能力表（node-caps.json）的守卫：实际工程里出现过的每种节点都登记了（支持，或登记为不支持、编译时报错）；
+// 表的结构是编译器（path/src/nodegraph.rs）读得懂的那一种。编译器一侧的核对在它自己的库测试里。
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { test } from 'node:test';
+
+const caps = JSON.parse(fs.readFileSync(new URL('./node-caps.json', import.meta.url), 'utf8'));
+const svm = fs.readFileSync(new URL('./shaders/svm.wgsl', import.meta.url), 'utf8');
+
+// 在实际工程的材质里数到的 Blender 节点类型（输出节点与原理化 BSDF 不算节点图里的节点：前者是图的出口，后者的输入就是图的输出）。
+// 再有工程用到新的节点类型，加进这张表，同时在能力表里登记。
+const SEEN = [
+  'ShaderNodeMapRange', 'ShaderNodeMath', 'ShaderNodeMapping', 'ShaderNodeTexNoise', 'ShaderNodeTexCoord', 'ShaderNodeBevel', 'ShaderNodeMixRGB',
+  'ShaderNodeAmbientOcclusion', 'ShaderNodeBump', 'ShaderNodeCameraData', 'ShaderNodeValToRGB', 'ShaderNodeVectorMath', 'ShaderNodeTexWave',
+  'ShaderNodeAddShader', 'ShaderNodeAttribute', 'ShaderNodeBsdfTransparent', 'ShaderNodeEmission', 'ShaderNodeCombineXYZ', 'ShaderNodeSeparateXYZ',
+  'ShaderNodeLayerWeight', 'ShaderNodeTangent', 'ShaderNodeTexVoronoi',
+];
+// 实际工程里用到的取值：这些必须在能力表里有着落（支持，或列在 unsupported 里）
+const SEEN_OPTIONS = {
+  math: { operation: ['multiply_add', 'multiply', 'compare', 'greater_than', 'power', 'maximum'], clamp: [false] },
+  map_range: { dataType: ['float'], interpolation: ['linear', 'smoothstep'], clamp: [true] },
+  mix: { blend: ['mix'], clamp: [false] },
+  ambient_occlusion: { inside: [false], onlyLocal: [false] },
+};
+
+test('实际工程里出现过的节点类型，能力表里都登记了：支持，或写明原因的不支持', () => {
+  assert.equal(caps.format, 'core-node-caps/0.1');
+  const byBlender = new Map(Object.entries(caps.nodes).map(([name, n]) => [n.blender, [name, n]]));
+  assert.equal(byBlender.size, Object.keys(caps.nodes).length, '一个 Blender 节点类型只登记一次');
+  for (const type of SEEN) {
+    const hit = byBlender.get(type);
+    assert.ok(hit, `${type} 没登记：在 node-caps.json 里加一项（还没做就写 status: unsupported 与 reason）`);
+    const [name, n] = hit;
+    assert.ok(n.status === 'supported' || (n.status === 'unsupported' && n.reason), `${name} 的 status 要是 supported，或 unsupported 加 reason`);
+  }
+});
+
+test('实际工程里用到的选项取值，支持的节点都认：能编，或登记为不支持', () => {
+  for (const [name, options] of Object.entries(SEEN_OPTIONS)) {
+    const n = caps.nodes[name];
+    assert.equal(n.status, 'supported', name);
+    for (const [key, values] of Object.entries(options)) {
+      const spec = n.options[key];
+      assert.ok(spec, `${name}.${key}`);
+      for (const v of values) {
+        const known = spec.enum ? v in spec.enum || (spec.unsupported ?? []).includes(v) : spec.bool.includes(v);
+        assert.ok(known, `${name}.${key} = ${v} 在能力表里没有着落`);
+      }
+    }
+  }
+});
+
+test('支持的节点：每个输出有类型与 emit，emit 里的占位都是它的选项或输入；枚举的数值与着色器里的常数一致', () => {
+  for (const [name, n] of Object.entries(caps.nodes).filter(([, n]) => n.status === 'supported')) {
+    assert.match(n.source, /kernel\/svm\//, `${name} 要写数学定义的出处`);
+    const keys = new Set([...Object.keys(n.options ?? {}), ...Object.keys(n.inputs)]);
+    for (const [out, o] of Object.entries(n.outputs)) {
+      assert.ok(['float', 'vector', 'color'].includes(o.type), `${name}.${out}`);
+      for (const [, key] of o.emit.matchAll(/\{(\w+)\}/g)) assert.ok(keys.has(key), `${name}.${out} 的 emit 里 {${key}} 不是选项也不是输入`);
+    }
+    for (const spec of Object.values(n.options ?? {})) {
+      for (const v of spec.unsupported ?? []) assert.ok(!(v in spec.enum), `${name}: ${v} 不能既支持又不支持`);
+    }
+  }
+  const constant = id => Number(svm.match(new RegExp(`const ${id}: u32 = (\\d+)u;`))?.[1]);
+  for (const [op, code] of Object.entries(caps.nodes.math.options.operation.enum)) assert.equal(constant(`NODE_MATH_${op.toUpperCase()}`), code, op);
+  for (const [kind, code] of Object.entries(caps.nodes.map_range.options.interpolation.enum)) assert.equal(constant(`NODE_MAP_RANGE_${kind.toUpperCase()}`), code, kind);
+});

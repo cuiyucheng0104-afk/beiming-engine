@@ -69,7 +69,7 @@
     },
     {
       "stage": "build",
-      "title": "出片：声音 → 逐帧 → 封装 → 网页版 → 机器 QA（工作版；终渲加 --final，要先过 look 与 animatic 闸）",
+      "title": "出片：声音 → 逐帧 → 封装 → 网页版 → 机器 QA（工作版；终渲加 --final 默认自动交付不拦人工前置闸，需先过 look 与 animatic 闸时另加 --delivery-mode review）",
       "run": ["npm", "run", "film", "--", "build", "{dir}"],
       "requires": ["chrome", "ffmpeg", "python"],
       "output": "{dir}/out/latest"

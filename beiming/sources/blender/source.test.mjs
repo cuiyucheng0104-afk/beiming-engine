@@ -772,4 +772,136 @@ test('实跑：assets.py 搭出来的每个顶点都落在 kit.mjs 距离场的�
     } else assert.equal(m.smooth, 0, `${part} 是 0.1 就有的形状，不该变成平滑着色`);
   }
 });
+
+// 同一份清单在一个进程里反复搭（每遍先恢复出厂设置，和帧源的 open 一样），交回每遍每个零件网格的摘要；
+// 再把最后一遍的顶点和面打乱、重排，交回打乱后和重排后的摘要。摘要只算渲染器读的：顶点坐标、每个面的顶点环（先后和起头都算）、材质下标、平滑标记
+const SETTLE_PROBE = `
+import hashlib, json, random, sys
+sys.dont_write_bytecode = True
+import bmesh, bpy
+here, out, rounds, *kits = sys.argv[sys.argv.index('--') + 1:]
+sys.path.insert(0, here)
+import assets
+
+def digest(mesh):
+    h = hashlib.sha256()
+    for v in mesh.vertices:
+        h.update(repr(tuple(v.co)).encode())
+    for p in mesh.polygons:
+        h.update(repr((tuple(p.vertices), p.material_index, p.use_smooth)).encode())
+    return h.hexdigest()
+
+report = []
+rng = random.Random(7)
+for kit in kits:
+    builds = []
+    for _ in range(int(rounds)):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        parts = assets.load(kit, 'kit', 'kit', bpy.context.scene)
+        builds.append({name: digest(obj.data) for name, obj in parts.items()})
+    scrambled, settled = {}, {}
+    for name, obj in parts.items():
+        bm = bmesh.new()
+        bm.from_mesh(obj.data)
+        for seq in (bm.verts, bm.faces):
+            order = list(range(len(seq)))
+            rng.shuffle(order)
+            for elem, i in zip(seq, order):
+                elem.index = i
+            seq.sort()
+        for which in (scrambled, settled):
+            mesh = bpy.data.meshes.new('probe')
+            bm.to_mesh(mesh)
+            which[name] = digest(mesh)
+            assets._settle_order(bm)
+        bm.free()
+    report.append({'builds': builds, 'scrambled': scrambled, 'settled': settled})
+with open(out, 'w') as f:
+    json.dump(report, f)
+`;
+// 八种形状之外再加两个零件：倒角盒后面跟圆柱和不倒角的盒（圆柱端面是合并出来的多边形面），和几种形状混在一个网格里
+const SETTLE_KIT = {
+  ...EVERY_SHAPE,
+  parts: {
+    ...EVERY_SHAPE.parts,
+    bevels: [
+      { shape: 'box', at: [0, 0, 0], size: [0.3, 0.2, 0.1], bevel: 0.01, repeat: { count: 3, step: [0.5, 0, 0] }, material: 'm' },
+      EVERY_SHAPE.parts.cylinder[0],
+      { shape: 'box', at: [2, 0, 0], size: [0.3, 0.2, 0.1], material: 'm' },
+    ],
+    mixed: [{ shape: 'box', at: [0, 0, 0], size: [0.3, 0.2, 0.1], bevel: 0.01, material: 'm' }, ...['lathe', 'ring', 'tube', 'sphere', 'prism'].map((n) => EVERY_SHAPE.parts[n][0])],
+  },
+};
+
+test('实跑：同一份清单在一个进程里搭 8 遍，每个零件网格的顶点和面的先后、面的起头、材质逐遍相同；顶点和面打乱后重排回原样', { skip: !BLENDER && '本机没有 Blender', timeout: 120000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'beiming-blender-test-'));
+  after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, 'probe.py'), SETTLE_PROBE);
+  await writeFile(join(root, 'kit.json'), JSON.stringify(SETTLE_KIT));
+  const here = dirname(fileURLToPath(import.meta.url));
+  const made = spawnSync(BLENDER, ['-b', '-noaudio', '--factory-startup', '--python', join(root, 'probe.py'), '--', here, join(root, 'report.json'), '8', BUILTIN_ASSETS['asset:rtx-card@1'], join(root, 'kit.json')], { encoding: 'utf8', timeout: 100000 });
+  assert.equal(made.status, 0, made.stderr.slice(-2000));
+  const report = JSON.parse(await readFile(join(root, 'report.json'), 'utf8'));
+  assert.equal(report.length, 2);
+  for (const { builds, scrambled, settled } of report) {
+    const last = builds.at(-1), names = Object.keys(last);
+    t.diagnostic(`${names.length} 个零件各搭 ${builds.length} 遍：${names.join('、')}`);
+    assert.equal(builds.length, 8);
+    builds.forEach((b, i) => assert.deepEqual(b, builds[0], `第 ${i + 1} 遍搭出来的网格和第 1 遍不一样：顶点或面的先后、面起头的顶点变了`));
+    // 打乱确实改了先后（不然下面那条什么都没验）
+    for (const n of names) assert.notEqual(scrambled[n], last[n], `${n} 的顶点和面没被打乱`);
+    assert.deepEqual(settled, last);
+  }
+});
+});
+
+// 不起 Blender：用假的 bmesh 核对排顶点和面这一步。按文件路径载入 assets.py，bpy、bmesh、mathutils 换成空壳。
+test('资产网格的顶点和面排成只由几何决定的次序：打乱先后、换多边形面的起头，排完都一样；三角面和四边面不换起头；_kit 在写进网格之前排', () => {
+  const run = spawnSync(process.execPath, [fileURLToPath(new URL('../../jobs/python/py.mjs', import.meta.url)), '-I', '-B', '-c', `
+import ast, importlib.util, inspect, random, sys
+from types import SimpleNamespace as NS
+sys.modules.update(bpy=NS(), bmesh=NS(), mathutils=NS(Matrix=lambda *a: None, Vector=lambda *a: None))
+spec = importlib.util.spec_from_file_location('assets', sys.argv[1])
+assets = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(assets)
+
+class Face:
+    def __init__(self, verts, material_index=0, smooth=False):
+        self.verts, self.material_index, self.smooth, self.index = list(verts), material_index, smooth, -1
+
+class Seq(list):
+    def new(self, verts):
+        self.append(Face(verts))
+        return self[-1]
+
+    def sort(self):
+        list.sort(self, key=lambda x: x.index)
+
+VERTS = a, b, c, d, e, f, g = [NS(co=co, index=-1) for co in ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0, 0), (2, 1, 0), (1, 2, 0))]
+HEX = [d, c, b, e, f, g]
+QUAD = [d, a, b, c]
+# 一个四边面（起头不是坐标最小的顶点）、一个六边面、两个顶点相同绕向相反的三角面、两个只差材质的三角面
+make = lambda turn: [Face(QUAD), Face(HEX[turn:] + HEX[:turn], 2, True), Face([a, b, c]), Face([a, c, b]), Face([b, e, f], 1), Face([b, e, f], 3)]
+shape = lambda faces: [(tuple(v.co for v in x.verts), x.material_index, x.smooth) for x in faces]
+rng = random.Random(1)
+seen = []
+for trial in range(40):
+    faces, verts = make(trial % 6), list(VERTS)
+    rng.shuffle(faces)
+    rng.shuffle(verts)
+    bm = NS(verts=Seq(verts), faces=Seq(faces))
+    assets._settle_order(bm)
+    assert [x.index for x in bm.faces] == list(range(6)) and [x.index for x in bm.verts] == list(range(7)), '下标没按排好的次序重编'
+    assert [v.co for v in bm.verts] == sorted(v.co for v in VERTS), '顶点没按坐标排'
+    seen.append(shape(bm.faces))
+assert all(s == seen[0] for s in seen), '面的先后或起头跟着进来的次序变了'
+by_verts = {frozenset(ring): (ring, m, sm) for ring, m, sm in seen[0] if len(ring) != 3}
+hexagon = by_verts[frozenset(v.co for v in HEX)]
+assert hexagon == (tuple(v.co for v in HEX), 2, True), '六边面要从坐标最小的顶点起头，绕向、材质、平滑标记不变：%r' % (hexagon,)
+assert by_verts[frozenset(v.co for v in QUAD)][0] == tuple(v.co for v in QUAD), '四边面不换起头'
+calls = sorted((n.lineno, getattr(n.func, 'id', None) or getattr(n.func, 'attr', None)) for n in ast.walk(ast.parse(inspect.getsource(assets._kit))) if isinstance(n, ast.Call))
+names = [name for _, name in calls]
+assert '_settle_order' in names and names.index('_settle_order') < names.index('to_mesh'), '_kit 要在写进网格之前排'
+`, fileURLToPath(new URL('./assets.py', import.meta.url))], { encoding: 'utf8' });
+  assert.equal(run.status, 0, run.error?.message ?? run.stderr);
 });
