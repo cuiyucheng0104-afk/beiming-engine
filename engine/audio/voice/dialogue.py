@@ -30,6 +30,7 @@ build(dialogue, film=None, out=None, cache=None, offline=False, provider=None, l
     voice.json      明细：每句的服务、缓存键、计时方法（tts / proportional）、开口与说完的时刻、警告
   离线（offline=True）：联网的服务（minimax、edge）只读缓存，缓存没有就报 env.voice-offline（退出码 3）；本机的（synthetic、say、
   command）照常合成。provider="synthetic" 把所有说话人换成确定的临时配音（动态预演、测试用，不是真人声）。
+  provider 写别的服务时只确认每个说话人绑定的就是它（没绑定报 usage.voice-provider-unbound），照各自的配置合成，不代选音色。
 duck_curve(times, spans, depth=0.5, pre=0.12, post=0.35) → 增益曲线（0..1）：配乐、环境声在台词期间让开 depth，给声音脚本用
 spans(voice_json) → [(开口秒, 说完秒), …]
 """
@@ -217,6 +218,12 @@ def build(dialogue, film=None, out=None, cache=None, offline=False, provider=Non
     if cfg.maxChars > fit:
         warns.append({'code': 'voice.subtitle-too-wide', 'message': f'subtitles.maxChars = {cfg.maxChars}：{size[0]}×{size[1]} 的画面按 4.5% 字高'
                       f'一行只放得下 {fit} 个字，长句会超出图文安全区', 'hint': f'删掉 maxChars（按画幅取 {fit}），或写不大于 {fit} 的数'})
+    if provider and provider != 'synthetic':     # 声音在 dialogue.json 里绑定，这里不猜：角色名不当音色，也不换成默认音色
+        unbound = sorted({ln['speaker'] for ln in d['lines'] if not ln.get('audio') and d['speakers'][ln['speaker']]['provider'] != provider})
+        if unbound:
+            raise _err('usage.voice-provider-unbound', f'--provider {provider}：说话人 {"、".join(unbound)} 没有绑定这个服务',
+                       f'在 dialogue.json 的 speakers 里给他们写 "provider": "{provider}" 和这个服务的 voice（写法见 engine/audio/voice/README.md）；'
+                       '动态预演用 --provider synthetic')
     wd = PV.workdir()
     try:
         for ln in d['lines']:
@@ -227,10 +234,10 @@ def build(dialogue, film=None, out=None, cache=None, offline=False, provider=Non
                     raise _err('env.voice-audio', f'{ln["id"]} 的录音 {ln["audio"]} 不存在')
                 audio, words, info = PV.read_audio(ap), None, {'cache': 'recorded', 'key': None, 'provider': {'provider': 'recorded', 'file': ln['audio']}}
             else:
-                if provider:                # 统一换成某个服务（例如动态预演用 synthetic）：说话人之间用音高区分
+                if provider == 'synthetic':     # 统一换成临时配音（动态预演）：说话人之间用音高区分
                     idx = list(d['speakers']).index(ln['speaker'])
-                    prov = PV.get(provider, ln['speaker'], None, {'f0': 130.0 + 45.0 * (idx % 4)} if provider == 'synthetic' else None)
-                else:
+                    prov = PV.get(provider, ln['speaker'], None, {'f0': 130.0 + 45.0 * (idx % 4)})
+                else:                           # 其余服务上面已确认就是说话人自己绑定的：照原配置（命令、音色、模型、参数）
                     prov = PV.get(spk['provider'], spk.get('voice'), spk.get('model'), spk.get('params'))
                 audio, words, info = _synth(ln, spk, prov, store, offline, wd, log)
             disp = AL.strip_markers(ln['text'])

@@ -509,12 +509,17 @@ def run_check(film_dir, *, tol_ms=None, grid=None, silences=None, quiet_db=None,
                 raise CliError('usage.silence-unknown', f'节拍表里没有段落 {sid}', hint=f'可用：{"、".join(tempo.by_id)}')
             S = tempo.by_id[sid]
             if not breath:
+                last = not math.isfinite(S['t1'])       # 末段没写结束时间：查到片尾；后面没有下一段，不留收尾 20 毫秒
+                t1 = dur if last else S['t1']
+                a, b = S['t0'] + .3, t1 if last else t1 - .02
                 inside = [n for n in notes if S['t0'] <= n < S['t1'] - 1e-6]
-                sil = rms_db(S['t0'] + .3, S['t1'] - .02)
-                after = rms_db(S['t1'], S['t1'] + .5)
-                ok = not inside and full - sil >= quiet_db
-                sil_rows.append({'id': sid, 't0': S['t0'], 't1': S['t1'], 'noteOnsets': len(inside), 'rmsDb': round(sil, 1), 'filmRmsDb': round(full, 1),
-                                 'afterDb': round(after, 1), 'status': 'pass' if ok else 'fail'})
+                sil = rms_db(a, b)
+                after = rms_db(t1, t1 + .5)
+                empty = int(a * sr) >= min(len(mono), int(b * sr))     # 段太短或在混音之外：没听到不算安静
+                ok = not inside and not empty and full - sil >= quiet_db
+                sil_rows.append({'id': sid, 't0': S['t0'], 't1': t1, 'noteOnsets': len(inside), 'rmsDb': round(sil, 1), 'filmRmsDb': round(full, 1),
+                                 'afterDb': round(after, 1), 'status': 'pass' if ok else 'fail',
+                                 **({'problems': [f'静默段 {S["t0"]:g}–{t1:g} 秒去掉开头 0.3 秒后取不到样本（段太短，或在混音之外）']} if empty else {})})
                 continue
             s_t0 = max(0.0, float(S['t0']))
             s_t1 = min(dur, float(S['t1']))
