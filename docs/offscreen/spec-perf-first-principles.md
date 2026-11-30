@@ -123,6 +123,7 @@ $$T_{\text{total}} = T_{\text{固定启动}} + \frac{N_{\text{帧}} \times \max\
   - 常驻渲染输出与冷启动输出**逐字节相同**；修改作品文件后下一次请求立刻反映新代码。
 
 #### WP1.3 着色器管线持久化缓存（调研项）
+- **复核（2026-11-30）**：npm 上 `webgpu` 最新仍是 0.6.2；其导出只有 `{ create, globals, isMac }`，`create(options: string[])` 只收字符串选项（`backend`、`adapter`、`enable-dawn-features` / `disable-dawn-features` 等）。二进制里编进了 Dawn 的 `BlobCache`（只能用 `disable_blob_cache` 开关关掉），但没有让 JS 传入 `CachingInterface` 的入口，持久化着色器缓存仍只能靠驱动级环境变量（见 §5.2 第 3 项）。
 - 核查当前 `webgpu@0.6.2`（Dawn）及系统 Vulkan 驱动（`__GL_SHADER_DISK_CACHE` / `MESA_SHADER_CACHE_DIR`）的持久化管线缓存生效情况。
 - 若环境变量即可启用驱动级 SPIR-V/ISA 磁盘缓存，在 `host.mjs` / `docs/ENVIRONMENT.md` 中规范化缓存目录（落入 `.cache/`，不入 git）并实测冷启动二次运行 `createRenderPipeline` 降幅。
 
@@ -187,6 +188,11 @@ $$T_{\text{total}} = T_{\text{固定启动}} + \frac{N_{\text{帧}} \times \max\
 ### WP4：VRAM → NVENC 零拷贝原生输出桥接（优先级 P4｜品质线 T0 零差异｜按条件触发）
 
 - **触发门槛（避免过早优化）**：**仅当** WP0–WP2 完成后，在 4K 单卡高吞吐场景下实测「`mapAsync` 读回 + Pipe 写入 + FFmpeg 上传」合计占比 **> 15%** 时，才立项实施 WP4。
+- **触发条件量测（2026-11-30，RTX 5090 / Linux，基线 `09373262`，与其他任务共用显卡下量的，需独占重测）**：作品《晨渡》4K（3840×2160），`node tools/offscreen/bench.mjs films/chendu/offscreen.mjs --films 1 --frames 96 --size 3840x2160 --pix-fmt yuv420p [--encode --encoder nvenc]` 交替 3 轮。
+  - 渲染 + `yuv420p` 读回（不编码）：96 帧 1.29 / 1.62 / 1.38 s，中位 **14.4 ms/帧**；再接 Pipe + FFmpeg + NVENC：2.19 / 2.39 / 2.33 s，中位 **24.3 ms/帧**。接上编码多出的 **9.9 ms/帧（约 41%）** 里含 Pipe、FFmpeg 上传与 NVENC 编码本身。`rgba` 读回单轮：不编码 19.0 ms/帧，接 NVENC 34.0 ms/帧。
+  - 拆分（同机单独跑 FFmpeg，`testsrc2` 4K 96 帧放内存盘，与出片同一组 NVENC 参数，3 轮）：Pipe 写入 + FFmpeg 收帧（不编码）**2.3–3.2 ms/帧**；Pipe + NVENC 编码 16–19 ms/帧，即 NVENC 编码本身约 14–16 ms/帧，这一段 WP4 去不掉。
+  - `mapAsync` 读回现有工具单独量不出（`offscreen profile` 不含读回，且其 `compose` 段 30.31 ms 含 GPU 等 CPU 的空闲，不能当纯渲染时间用）；按 `rgba` 与 `yuv420p` 读回的差（多读 20.7 MB 慢约 5.6 ms）推算，`yuv420p` 的 12.4 MB 约 3 ms/帧（推断）。
+  - **结论（推断）**：门槛所指三项合计约 5–8 ms/帧（FFmpeg 把帧传上显卡的部分混在 NVENC 那一段里，未单列），占 24.3 ms 的约 20–35%，**大概率超过 15%**；但 NVENC 编码本身约 14–16 ms/帧，WP4 做成后 4K 单路下限仍被编码卡在约 16 ms/帧，端到端收益上限约 30%。立项前须在独占显卡上重测，并给读回单独计时（目前只有推算）。
 - **架构约束**：
   - 严守 D12：只替换「像素读回 + Pipe → NVENC」这最后一公里，**不碰** three.js / TSL / 作品代码。
   - 实现形态：独立的宽松许可（MIT / BSD-3-Clause）可选原生 N-API 插件（C++ 或 Rust），封装为可选依赖；缺插件或非 NVIDIA/Linux/Windows 支持环境时自动无缝回退到 `yuv.mjs + FFmpeg Pipe`。
@@ -353,6 +359,7 @@ $$T_{\text{total}} = T_{\text{固定启动}} + \frac{N_{\text{帧}} \times \max\
 - **WP2.2 T0**：单测直接比较 MRT 与双遍的主颜色、ID 附件、边缘、笔画四个缓冲与 `InstancedMesh` 全部逐字节相同；覆盖开启 `shadowMap` + `DirectionalLight.castShadow` 多帧动画（嵌套阴影遍不污染 ID）、`BundleGroup` 连续两帧、先回退 / 先 `lineOn=false` 后切 MRT（帧序列 0→1→0→1）、自定义 `fragmentNode` 不触发 GPU fault、`wireframe=true`、`depthTest=false` 重叠、非默认 `depthFunc` / `clippingPlanes` / `polygonOffset` / 非 `NormalBlending`、`soft`、`own`、自定义 `outlineVertex`、非 toon 材质回退。
 - **WP2.3 实现**：`frames.mjs` 中作品可选 `stateKey(f) → string | null`（并接入 `film.mjs` 的 `film.work({ ..., stateKey })` 透传，完整契约与只读 `pixels` 约束见 `docs/offscreen/README.md` §2.1）；只在 `yuv420p` 下、相邻帧返回相同 `string`（**含空字符串 `""`**）时跳过 `renderFrameYuv`（同时跳过 `work.render(f)` 与 `clock.tick`），复用上一帧已发起的 YUV 读回 Promise（重复帧 GPU 提交为 0）；缺省、`null` / 非 `string` 与 RGBA 路径完全不变。仓库内现有作品都未实现 `stateKey`，因此默认行为零变化。
 - **WP2.3 T0**：一拍二夹具与 `film.work({ stateKey })` 6 帧均只渲 3 次；真实 Dawn + x264 下复用与逐帧重渲的 6 帧 YUV 与 MP4 码流逐字节相同。
+- **WP2.3 接入真实作品（2026-11-30 核对，结论：不适用）**：仓库里走离屏链的作品只有《度》（`films/du/offscreen.mjs`）、《晨渡》（`films/chendu/offscreen.mjs`）与演示作品 `lab/offscreen/ink.mjs`（《北冥》基准只读，不计）。三部按 480×270 逐帧渲 `yuv420p` 并比对每帧字节，相邻完全相同的帧都是 **0**（96 / 96 / 192 帧）。原因：三部都有每帧都在动的成分——《度》镜头全片 smoothstep 缓推（一拍一），《晨渡》水与雾随时间每帧流动，`ink.mjs` 主体每帧旋转；一拍二只作用于其中一部分（舟、桨、墨线沸腾），整帧从不重复，`stateKey` 没有可跳过的帧，故不接入。等出现整帧定格或全片一拍二的作品时再实现。
 
 #### 3) WP5 lookdev 中间层快照 —— 功能与 T0 达标，**性能未达 ≥ 40% 闸门**
 
