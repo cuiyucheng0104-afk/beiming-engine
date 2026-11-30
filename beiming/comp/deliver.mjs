@@ -9,7 +9,7 @@
 // delivery.web、delivery.contact 不出现等于不出（片子描述契约 3.5），这时对应的那一件不出、清单里也不列。
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { types } from 'node:util';
 import { checkContract, masterAudio, measureAac, measureLoudness, mixEvents, readEvents, writeWav } from './audio.mjs';
@@ -50,9 +50,45 @@ function contactSheet(master, out, frames, { timeoutMs } = {}) {
   return { picks, args };
 }
 
-function pngSize(buf) {
-  if (buf.toString('latin1', 1, 4) !== 'PNG') return null;
+export function pngSize(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 24 || buf.toString('latin1', 1, 4) !== 'PNG') return null;
   return [buf.readUInt32BE(16), buf.readUInt32BE(20)];
+}
+
+const DIR_OCCUPIED_CODES = new Set(['ENOTEMPTY', 'EEXIST', 'ENOTDIR', 'EISDIR']);
+
+/** 将暂存目录发布到目标目录；Windows 下目标为已存在空目录时先 rmdirSync 再重试，绝不删非空目录或文件。 */
+export function publishDirectory(src, destination, ops = {}) {
+  const rename = ops.renameSync ?? renameSync;
+  const rmdir = ops.rmdirSync ?? rmdirSync;
+  const lstat = ops.lstatSync ?? lstatSync;
+  try {
+    rename(src, destination);
+    return;
+  } catch (err) {
+    if (err?.code === 'EPERM' || err?.code === 'EACCES' || err?.code === 'EEXIST') {
+      let st;
+      try { st = lstat(destination, { throwIfNoEntry: false }); } catch { st = null; }
+      if (st) {
+        if (!st.isDirectory()) throw bad(`交付输出目录已被占用或不是空目录：${err.code}`);
+        try {
+          rmdir(destination);
+        } catch (rmErr) {
+          if (DIR_OCCUPIED_CODES.has(rmErr?.code)) throw bad(`交付输出目录已被占用或不是空目录：${rmErr.code}`);
+          if (rmErr?.code !== 'ENOENT') throw err;
+        }
+        try {
+          rename(src, destination);
+          return;
+        } catch (retryErr) {
+          if (DIR_OCCUPIED_CODES.has(retryErr?.code)) throw bad(`交付输出目录已被占用或不是空目录：${retryErr.code}`);
+          throw retryErr;
+        }
+      }
+    }
+    if (DIR_OCCUPIED_CODES.has(err?.code)) throw bad(`交付输出目录已被占用或不是空目录：${err.code}`);
+    throw err;
+  }
 }
 
 /** 参数里的绝对路径换成占位符，run.json 不带本机路径、同样的输入逐位相同 */
@@ -208,8 +244,10 @@ function deliverBundle(opts) {
   let lut = null, chain = null;
   const lockedChain = lock.viewChain?.[film.style.view.scene];
   if (hasScene && lockedChain) {
-    if (!view.chainDir) throw bad(`锁里 ${film.style.view.scene} 是算子链（viewChain），要给算子文件所在的目录 view.chainDir`);
-    chain = { dir: view.chainDir, chain: lockedChain };
+    if (typeof view.chainDir !== 'string' || !view.chainDir.trim()) {
+      throw bad(`锁里 ${film.style.view.scene} 是算子链（viewChain），要给算子文件所在的目录 view.chainDir`);
+    }
+    chain = { dir: resolve(view.chainDir), chain: lockedChain };
   } else if (hasScene) {
     if (!view.lutPath) throw bad(`有场景参考镜头，要显式给 style.view.scene（${film.style.view.scene}）对应的 .cube 查找表 view.lutPath`);
     let lutBytes;
@@ -358,8 +396,17 @@ function deliverBundle(opts) {
     function publish(args) {
       const subst = [[dir, '<out>'], [work, '<work>'],
         ...(view.lutPath ? [[escapeFilterValue(view.lutPath), `<lut:${lut?.file}>`], [view.lutPath, `<lut:${lut?.file}>`]] : []),
-        ...(chain ? [[escapeFilterValue(chain.dir), '<view-chain>'], [chain.dir, '<view-chain>']] : []),
-        ...shots.map((s) => [s.pattern, `<frames:${s.id}>`])];
+        ...(chain ? [
+          ...chain.chain.flatMap(({ file }) => {
+            const p = join(chain.dir, file);
+            return [[escapeFilterValue(p), `<view-chain>/${escapeFilterValue(file)}`], [p, `<view-chain>/${file}`]];
+          }),
+          [escapeFilterValue(chain.dir), '<view-chain>'],
+          [chain.dir, '<view-chain>'],
+        ] : []),
+        ...shots.map((s) => [s.pattern, `<frames:${s.id}>`]),
+        ...shots.flatMap((s) => (s.overlay?.pattern ? [[s.overlay.pattern, `<overlay:${s.id}>`]] : []))]
+        .sort((a, b) => b[0].length - a[0].length);
       steps.push({ step: 'encode', outputs: outputs.map((o) => ({ preset: o.preset, file: basename(o.path) })), args: placeholders(args, subst) });
       // 3. 联系表
       if (delivery.contact) {
@@ -426,15 +473,8 @@ function deliverBundle(opts) {
       const reportBytes = jsonBytes(report);
       writeFileSync(join(dir, PIECES.report), reportBytes);
       files[PIECES.report] = { bytes: reportBytes.length, sha256: sha256(reportBytes) };
-      // 同文件系统内一次发布。并发交付已填满目标目录时，rename 会拒绝覆盖。
-      try {
-        renameSync(dir, destination);
-      } catch (err) {
-        if (err?.code === 'ENOTEMPTY' || err?.code === 'EEXIST' || err?.code === 'ENOTDIR' || err?.code === 'EISDIR') {
-          throw bad(`交付输出目录已被占用或不是空目录：${err.code}`);
-        }
-        throw err;
-      }
+      // 同文件系统内一次发布。并发交付已填满目标目录时拒绝覆盖；Windows 遇已存在空目录先 rmdir 再重试。
+      publishDirectory(dir, destination);
       return { dir: destination, files, report };
     }
   } catch (e) {

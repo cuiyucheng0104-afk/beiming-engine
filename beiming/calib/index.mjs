@@ -59,6 +59,7 @@ export async function materializeCalibWorkspace(ref, outDir, { source = 'both', 
   const missing = wanted.find((name) => !existsSync(join(dir, RENDERERS[name].entry)));
   if (missing) throw new RangeError(`校准场景 ${id} 没有 ${missing} 的镜头入口 ${RENDERERS[missing].entry}`);
   if (size !== undefined && !(Array.isArray(size) && size.length === 2 && size.every((n) => Number.isInteger(n) && n >= 1))) throw new RangeError('size 必须是 [宽, 高] 两个正整数');
+  if (!Number.isInteger(scene.frameRateFps) || scene.frameRateFps < 1) throw new RangeError(`校准场景 ${id} 的 frameRateFps 必须是正整数，给的是 ${JSON.stringify(scene.frameRateFps)}`);
   const frames = scene.frameRange.endFrame + 1;
   const filmFor = (name) => ({
     format: 'film/3.0',

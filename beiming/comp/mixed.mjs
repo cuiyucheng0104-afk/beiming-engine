@@ -10,9 +10,10 @@ const PATTERN = 'overlay.%06d.png';
 
 function pageRgba8(bytes, rgba) {
   if (bytes.length !== rgba.length * 4) throw bad('页面颜色层尺寸与 meta 不一致');
-  // 页面 WebGL 在透明底上混合，颜色层是预乘的线性 RGB。先解预乘，再做 sRGB 编码。
+  // 页面 WebGL 在透明底上混合，颜色层是预乘的线性 RGB。先钳制浮点透明度再解预乘并做 sRGB 编码。
   for (let i = 0; i < rgba.length; i += 4) {
-    const alpha = bytes.readFloatLE((i + 3) * 4);
+    const rawAlpha = bytes.readFloatLE((i + 3) * 4);
+    const alpha = Number.isNaN(rawAlpha) ? 0 : Math.min(1, Math.max(0, rawAlpha));
     rgba[i + 3] = Math.round(alpha * 255);
     for (let c = 0; c < 3; c++) rgba[i + c] = rgba[i + 3] ? Math.round(255 * srgbEncode(bytes.readFloatLE((i + c) * 4) / alpha)) : 0;
   }

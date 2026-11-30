@@ -22,9 +22,23 @@ export const calibShot = (spec) => function build(ctx) {
     sphere: (o) => new THREE.SphereGeometry(o.radiusM, 64, 32),
     cylinder: (o) => new THREE.CylinderGeometry(o.radiusM, o.radiusM, o.heightM, 128),
   };
+  const isVec3 = (a) => Array.isArray(a) && a.length === 3 && a.every((x) => typeof x === 'number' && Number.isFinite(x));
+  const unitAxis = (axis, where) => {
+    if (!isVec3(axis)) throw new RangeError(`${where} 必须是 3 个有限数组成的非零向量`);
+    const len = Math.hypot(axis[0], axis[1], axis[2]);
+    if (!(len > 1e-9)) throw new RangeError(`${where} 不能为零向量（长度必须大于 1e-9）`);
+    return new THREE.Vector3(axis[0] / len, axis[1] / len, axis[2] / len);
+  };
+
   const entities = {}, disposable = [];
   for (const o of objects) {
     if (!GEOMETRY[o.shape] || (o.motion && !['linear', 'spin'].includes(o.motion.kind))) throw new Error(`不认识物体 ${o.id} 的形状或运动`);
+    if ('material' in o && o.material !== undefined) {
+      if (!o.material || typeof o.material !== 'object' || Array.isArray(o.material)) throw new Error(`物体 ${o.id} 的材质必须是对象`);
+      if (Object.hasOwn(o.material, 'kind') && o.material.kind !== 'standard') throw new Error(`不认识物体 ${o.id} 的材质种类 ${JSON.stringify(o.material.kind)}`);
+    }
+    if (o.rotation) unitAxis(o.rotation.axisDir, `物体 ${o.id} 的 rotation.axisDir`);
+    if (o.motion?.kind === 'spin') unitAxis(o.motion.axisDir, `物体 ${o.id} 的 motion.axisDir`);
     const geometry = GEOMETRY[o.shape](o);
     const common = { toneMapped: false, side: o.shape === 'plane' ? THREE.DoubleSide : THREE.FrontSide };
     const material = o.material ? new THREE.MeshStandardMaterial({ ...common, roughness: o.material.roughnessRatio, metalness: o.material.metallicRatio }) : new THREE.MeshBasicMaterial(common);
@@ -43,7 +57,7 @@ export const calibShot = (spec) => function build(ctx) {
     scene.add(light);
   }
   const v = (a) => new THREE.Vector3(...a);
-  const quat = (axis, angle) => new THREE.Quaternion().setFromAxisAngle(v(axis).normalize(), angle);
+  const quat = (axis, angle, where) => new THREE.Quaternion().setFromAxisAngle(unitAxis(axis, where), angle);
 
   return {
     scene,
@@ -53,9 +67,9 @@ export const calibShot = (spec) => function build(ctx) {
       const t = f + sub;
       for (const o of objects) {
         const m = o.motion, mesh = entities[o.id];
-        const rs = o.rotation ? quat(o.rotation.axisDir, o.rotation.angleRad) : new THREE.Quaternion();
+        const rs = o.rotation ? quat(o.rotation.axisDir, o.rotation.angleRad, `物体 ${o.id} 的 rotation.axisDir`) : new THREE.Quaternion();
         if (m?.kind === 'spin') {
-          const rm = quat(m.axisDir, m.angularVelocityRadPerFrame * t);
+          const rm = quat(m.axisDir, m.angularVelocityRadPerFrame * t, `物体 ${o.id} 的 motion.axisDir`);
           mesh.quaternion.copy(rm).multiply(rs);
           mesh.position.copy(v(o.positionM).sub(v(m.pivotM)).applyQuaternion(rm).add(v(m.pivotM)));
         } else {

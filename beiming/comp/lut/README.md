@@ -16,11 +16,11 @@
 
 表与表之间的算子写成参数、用 `geq` 双精度直算，不用一维表（`lut1d`）：log2 作用在线性 HDR 上（样本到 2000），`lut1d` 最多 65536 个等距点，定义域要么截掉高光、要么格距大到 0.03，暗部的 log2 插值精度达不到色彩门的 1e-4。跨通道的色域矩阵本身可以用 `colorchannelmixer` 在浮点上做，不是用一维表的障碍。参数每个数取 10 位有效数字写进 JSON：同一份配置，OCIO 合并矩阵在 arm64 与 x86-64 上末一两位二进制不同，取整之后苹果机与 Linux 上的 Blender 派生出的文件逐字节相同。
 
-**算子文件不进仓库，清单进仓库。** `ensureViewChain({ blenderBin, dir })` 把算子文件派生到 `dir`（`out/` 下或服务的数据目录 `view/agx-mhc.chain/`），逐个对 [`view-chain-lock.json`](view-chain-lock.json) 核 sha256：缺文件报 `env.missing-tool`，多出、对不上报 `env.lib-mismatch`；核得过的目录不再要 Blender。许可登记见 `docs/rights/register.md` R19（许可待补，配置与派生物都不分发）。
+**算子文件不进仓库，清单进仓库。** `ensureViewChain({ blenderBin, dir })` 把算子文件先派生到同级暂存目录，逐个对 [`view-chain-lock.json`](view-chain-lock.json) 核 sha256 通过后再替换 `dir`（`out/` 下或服务的数据目录 `view/agx-mhc.chain/`）：缺文件报 `env.missing-tool`，多出、条目类型不对或哈希对不上报 `env.lib-mismatch`；核得过的目录不再要 Blender。许可登记见 `docs/rights/register.md` R19（许可待补，配置与派生物都不分发）。
 
 **锁里怎么记。** 交付用算子链时，锁生成器写 `viewChain["agx-mhc"]`（5 项，每项 `file` 与 `sha256`），`view["agx-mhc"]` 是这条链的汇总哈希（锁文件契约 3.7、5.9、LK15）。`../deliver.mjs` 遇到带 `viewChain` 的锁，从 `view.chainDir` 照链的次序读算子文件、逐个核 sha256，经 `../stitch.mjs` 的 `branchFilter` 拼进滤镜；`run.json` 的 `view.chain` 记这条链。没有 `viewChain` 的旧锁照旧走下面的 65³ 表。
 
-**服务端签锁。** 片子里有场景参考镜头时，服务端（`../../api/server.mjs`）才要算子链，并对照 `view-chain-lock.json` 核对；只用显示参考镜头的片子签不带 `viewChain` 的锁，不碰本机的色彩配置。所以签场景参考片子的服务端，Blender 必须是清单 `blender` 一栏里的版本（现在是 5.2.0 LTS 或 5.2.3 LTS）：色彩配置一变，算子文件对不上，提交片子报 `env.lib-mismatch`，不会退回单张表。升级 Blender 之前，先在新版本上重新派生、核对算子链，更新 `view-chain-lock.json`。执行器（`../../api/work.mjs` 的 `pickView`）同样只在有场景参考镜头时读本机的链。
+**服务端签锁。** 片子里有场景参考镜头时，服务端（`../../api/server.mjs`）才调用 `ensureViewChain` 派生算子链并对照 `view-chain-lock.json` 核对；只用显示参考镜头（纯 `display`）的片子仅跳过 `ensureViewChain`、签不带 `viewChain` 的锁，但提交签锁时仍会无条件调用 `ensureLut`（`../../api/runtime.mjs`）——本机有 Blender 且数据目录尚无 `view/agx-mhc.cube` 缓存时仍会触发 `bakeAgxLut` 读取本机色彩配置烘焙 65³ 表，无 Blender 且无正式表缓存时则生成纯 JS 兜底表 `view/agx-mhc.fallback.cube`。所以签场景参考片子的服务端，Blender 必须是清单 `blender` 一栏里的版本（现在是 5.2.0 LTS 或 5.2.3 LTS）：色彩配置一变，算子文件对不上，提交片子报 `env.lib-mismatch`，不会退回单张表。升级 Blender 之前，先在新版本上重新派生、核对算子链，更新 `view-chain-lock.json`。执行器（`../../api/work.mjs` 的 `pickView`）遇到带 `viewChain` 的锁时只在有场景参考镜头时读本机的链；遇到不带 `viewChain` 的锁时仍会调用 `ensureLut` 取 `lutPath`。
 
 **量到的读数。** 对拍阶梯第 6 级（[`beiming/sources/core/chassis/level6.mjs`](../../sources/core/chassis/level6.mjs) 的 color）拿 ffmpeg 执行交付链的输出对 Blender 直出比，门是浮点最大绝对差 1e-4、8 位最大级差 1（阈值文件 `beiming/verify/floor-gate.json` 的 `math.level6`）。苹果 M5 Pro、Blender 5.2.0 LTS、ffmpeg 8.0.1 上：
 
