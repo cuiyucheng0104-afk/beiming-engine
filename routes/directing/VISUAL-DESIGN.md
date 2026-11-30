@@ -40,7 +40,7 @@
 
 **写进阐述的色值要注明来源**：`style-17-spy-titles` 的四个色值与示例文件逐字相同（`$甲/styles/spy-titles/demo/paper.js:5-6`），"写进了阐述"不等于"是本片的设计"。
 
-**实现状态**：A 路线没有风格版本数据结构（T06 planned）；`docs/routes/templates/project-beiming.json` 只有 `style{id, version, baseline}`，渲染器不读（[占位卡：只读过，尚未接入渲染](../../beiming/cards/shading/craft-color-script/card.json)）。本规范的 `templates/style-lock.json` 是草案；其中 `metrics`（调色后像素到最近色板色的 OKLab 距离分布、每百万像素的墨线长度、Kuwahara 有效半径）是给"同帧对照"配的辅助数字，计算脚本【未实现】。
+**实现状态**：A 路线没有风格版本数据结构（T06 planned）；`docs/routes/templates/project-beiming.json` 只有 `style{id, version, baseline}`，渲染器不读【未实现】。本规范的 `templates/style-lock.json` 是草案；其中 `metrics`（调色后像素到最近色板色的 OKLab 距离分布、每百万像素的墨线长度、Kuwahara 有效半径）是给"同帧对照"配的辅助数字，计算脚本【未实现】。
 
 ## 2. 色彩脚本
 

@@ -304,15 +304,13 @@ function checkSizeBudgetAndDebt(repoRoot, registeredEntries, options, addProblem
         addProblem('size-budget', component, `组件 ${component} 在 ${budgetFile} 中的 maxLines 必须是非负整数`);
         continue;
       }
-      if (Object.hasOwn(entry, 'baselineLines')) {
-        if (!Number.isInteger(entry.baselineLines) || entry.baselineLines < 0) {
-          addProblem('size-budget', component, `组件 ${component} 在 ${budgetFile} 中的 baselineLines 必须是非负整数`);
-          continue;
-        }
-        const formulaLimit = Math.ceil((entry.baselineLines * 1.25) / 100) * 100;
-        if (entry.maxLines > formulaLimit && (typeof entry.reason !== 'string' || entry.reason.trim().length === 0)) {
-          addProblem('size-budget', component, `组件 ${component} 调高了行数上限（${entry.maxLines} > ${formulaLimit}），请在 ${budgetFile} 中写明 reason 理由`);
-        }
+      if (!Number.isInteger(entry.baselineLines) || entry.baselineLines < 0) {
+        addProblem('size-budget', component, `组件 ${component} 在 ${budgetFile} 中的 baselineLines 必须是非负整数（必填，调高上限的理由检查靠它）`);
+        continue;
+      }
+      const formulaLimit = Math.ceil((entry.baselineLines * 1.25) / 100) * 100;
+      if (entry.maxLines > formulaLimit && (typeof entry.reason !== 'string' || entry.reason.trim().length === 0)) {
+        addProblem('size-budget', component, `组件 ${component} 调高了行数上限（${entry.maxLines} > ${formulaLimit}），请在 ${budgetFile} 中写明 reason 理由`);
       }
       const actualLines = lineCounts.get(component) ?? 0;
       if (actualLines > entry.maxLines) {
