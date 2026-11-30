@@ -10,8 +10,9 @@
   band_energy(st, bands, nfft, hop)      各频段能量，相对最强频段的 dB
   band_snr(sig, other, t, lo, hi, d)     t 秒起 d 秒内、lo–hi Hz 带内 sig 对 other 的能量比 dB
   onset(st, t_hint, rel_db, search)      t_hint 前后 search 秒内，第一次超过局部峰值 rel_db 的时刻
-  ebur128(path)                          ffmpeg ebur128 汇总：I / LRA / 真峰值 / LRA 上下沿
-  loudnorm_linear(path, I, TP, LRA)      两遍 loudnorm（第二遍 linear=true）→ (第一遍测量, 第二遍结果)
+  ebur128(path, own_wav)                 ffmpeg ebur128 汇总：I / LRA / 真峰值 / LRA 上下沿
+  loudnorm_linear(path, I, TP, LRA, own_wav)  两遍 loudnorm（第二遍 linear=true）→ (第一遍测量, 第二遍结果)
+  own_wav=True 只给本程序自己写的 WAV：写明 -f wav；其余输入交给 FFmpeg 自动识别格式
   ffmpeg 的输出按 UTF-8 解码（路径里的中文在任何系统区域设置下都不出错）；ffmpeg 失败或输出里找不到要的字段时
   报 RuntimeError，并带上 ffmpeg 输出的最后几行。可执行文件按环境变量 FFMPEG（完整路径）找，没设时用 PATH 里的 ffmpeg；
   找不到时报 OSError（FileNotFoundError），由调用方提示安装。
@@ -132,11 +133,13 @@ def _budget(path):
         return 1800.0
 
 
-def _ffmpeg(path, af):
-    """跑一遍只测量的 ffmpeg，返回 stderr 文本（UTF-8 解码，坏字节替换掉）；超时或被打断时连同 ffmpeg 一起结束"""
+def _ffmpeg(path, af, own_wav=False):
+    """跑一遍只测量的 ffmpeg，返回 stderr 文本（UTF-8 解码，坏字节替换掉）；超时或被打断时连同 ffmpeg 一起结束。
+    own_wav：文件是本程序自己写的 WAV 时传 True，写明 -f wav（内容规律的 WAV 会被 FFmpeg 9 误认成 mpegts）；
+    外部给的音频与成片不写格式，交给 FFmpeg 自动识别（有的别种格式也用 RIFF/WAVE 文件头，强制按 WAV 读会读错）"""
     t = _budget(path)
     try:
-        r = _run([_ffmpeg_bin(), '-hide_banner', '-nostats', '-i', path, '-vn', '-af', af, '-f', 'null', '-'],
+        r = _run([_ffmpeg_bin(), '-hide_banner', '-nostats', *(['-f', 'wav'] if own_wav else []), '-i', path, '-vn', '-af', af, '-f', 'null', '-'],
                  capture_output=True, encoding='utf-8', errors='replace', timeout=t)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f'ffmpeg 测量超过 {t:.0f} 秒没有结束（已结束它）：{path}') from None
@@ -145,8 +148,8 @@ def _ffmpeg(path, af):
     return r.stderr or ''
 
 
-def ebur128(path):
-    full = _ffmpeg(path, 'ebur128=peak=true')
+def ebur128(path, own_wav=False):
+    full = _ffmpeg(path, 'ebur128=peak=true', own_wav)
     i = full.rfind('Summary:')
     if i < 0:
         raise RuntimeError(f'ffmpeg ebur128 的输出里没有 Summary：{path}\n{_tail(full)}')
@@ -172,11 +175,11 @@ def _last_json(s, path):
         raise RuntimeError(f'ffmpeg loudnorm 的 JSON 解析失败（{e}）：{path}\n{_tail(s)}') from None
 
 
-def loudnorm_linear(path, I=-14, TP=-1.2, LRA=11):
+def loudnorm_linear(path, I=-14, TP=-1.2, LRA=11, own_wav=False):
     """第二遍结果里 normalization_type 为 linear 才说明只做了线性增益、没有压动态"""
     tgt = f'loudnorm=I={I}:TP={TP}:LRA={LRA}'
-    j1 = _last_json(_ffmpeg(path, tgt + ':print_format=json'), path)
+    j1 = _last_json(_ffmpeg(path, tgt + ':print_format=json', own_wav), path)
     ln = (tgt + ':measured_I={input_i}:measured_TP={input_tp}:measured_LRA={input_lra}:'
           'measured_thresh={input_thresh}:offset={target_offset}:linear=true:print_format=json').format(**j1)
-    j2 = _last_json(_ffmpeg(path, ln), path)
+    j2 = _last_json(_ffmpeg(path, ln, own_wav), path)
     return j1, j2

@@ -366,7 +366,7 @@ function deliverBundle(opts) {
         }
         const masterPath = join(work, 'master.wav');
         writeFileSync(masterPath, writeWav(mix));
-        const measured = measureLoudness(masterPath, { timeoutMs });
+        const measured = measureLoudness(masterPath, { timeoutMs, ownWav: true });
         if (!Number.isFinite(measured.integrated) || !Number.isFinite(measured.truePeak)
           || Math.abs(measured.integrated - targetLoudness) > 1 || measured.truePeak > targetPeak) {
           throw mismatch(`母带不达标：集成响度 ${measured.integrated} LUFS（目标 ${targetLoudness} ± 1），真峰值 ${measured.truePeak} dBTP（上限 ${targetPeak}）`);

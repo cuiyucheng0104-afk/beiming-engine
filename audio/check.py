@@ -110,7 +110,7 @@ if not REP['format']['ok']:
 
 # ———— 2. ffmpeg ebur128 ————
 try:
-    REP['ebur128'] = ebur128(OUT)
+    REP['ebur128'] = ebur128(OUT, own_wav=True)
 except (OSError, RuntimeError) as _e:      # OSError：PATH 里没有 ffmpeg；RuntimeError：ffmpeg 跑了但测不出
     if not GATE:
         raise
@@ -186,7 +186,7 @@ else:
 REP['deliverable'] = dl
 
 # 旁证：ffmpeg loudnorm 两遍（老版 mux.sh 的做法）。第一遍的测量和 BS.1770 差得多，说明 loudnorm 不能拿来算线性增益
-j1, j2 = loudnorm_linear(OUT, I=-14, TP=-1.2, LRA=11)
+j1, j2 = loudnorm_linear(OUT, I=-14, TP=-1.2, LRA=11, own_wav=True)
 REP['mux_loudnorm'] = {'pass1': {k: j1[k] for k in ['input_i', 'input_tp', 'input_lra', 'input_thresh', 'target_offset']},
                        'normalization_type': j2.get('normalization_type'), 'output_i': j2.get('output_i'),
                        'output_tp': j2.get('output_tp'),

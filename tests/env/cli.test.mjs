@@ -15,7 +15,7 @@ const node = (args, opts = {}) => spawnSync(process.execPath, args, { cwd: ROOT,
 // 只看这些命令可能写到的位置：整个 out/ 是别的测试也会写的共用目录，放进来会让并行跑的测试互相干扰
 const WATCH = ['tools', 'tests/env', 'docs', 'requirements.in', 'requirements.lock', 'requirements.txt', 'LARGE-FILES.allow', '.gitattributes', '.venv', 'out/remote', 'out/doctor'];
 const state = () => {
-  const r = spawnSync('git', ['status', '--porcelain', '--untracked-files=all', '--ignored', '--', ...WATCH], { cwd: ROOT, encoding: 'utf8' });
+  const r = spawnSync('git', ['status', '--porcelain', '--untracked-files=all', '--ignored', '--', ...WATCH], { cwd: ROOT, encoding: 'utf8', maxBuffer: Infinity });
   const venv = path.join(ROOT, '.venv');
   return r.status === 0 ? r.stdout + (fs.existsSync(venv) ? `venv:${fs.statSync(venv).mtimeMs}` : '') : null;
 };

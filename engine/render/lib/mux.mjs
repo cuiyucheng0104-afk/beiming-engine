@@ -46,8 +46,9 @@ export function field(text, key) {
   return v;
 }
 const fix2 = x => x.toFixed(2);
-async function measure(file, signal) {
-  const r = await run(FFMPEG(), ['-hide_banner', '-nostats', '-i', file, '-vn', '-af', 'ebur128=peak=true:framelog=quiet', '-f', 'null', '-'], { signal });
+// ownWav：本程序刚写出的中间 WAV 写明 -f wav（内容规律的 WAV 会被 FFmpeg 9 误认成 mpegts）；外部音频与成片交给 FFmpeg 自动识别
+async function measure(file, signal, ownWav = false) {
+  const r = await run(FFMPEG(), ['-hide_banner', '-nostats', ...(ownWav ? ['-f', 'wav'] : []), '-i', file, '-vn', '-af', 'ebur128=peak=true:framelog=quiet', '-f', 'null', '-'], { signal });
   if (r.code !== 0) throw new RenderError('contract.loudness-measure', `测响度失败：${file}`, { hint: '文件读不出声音：检查混音是否完整' });
   return { I: field(r.stderr, 'I:'), LRA: field(r.stderr, 'LRA:'), Peak: field(r.stderr, 'Peak:') };
 }
@@ -89,11 +90,11 @@ export async function mux({ video, audio, out, fps = null, frames = null, grain 
     let loud = null, G = null, LIMITED = false, I0 = null, P0 = null;
     if (audio !== null) {
       await must(FFMPEG(), ['-y', '-loglevel', 'error', '-i', audio, '-vn', '-af', `aresample=48000,apad=whole_dur=${VD},atrim=end=${VD}`, '-c:a', 'pcm_f32le', path.join(T, 'a0.wav')], '对齐声音', { signal });
-      const m0 = await measure(path.join(T, 'a0.wav'), signal);
+      const m0 = await measure(path.join(T, 'a0.wav'), signal, true);
       I0 = m0.I; P0 = m0.Peak;
       if (I0 === null || P0 === null) throw new RenderError('contract.loudness-measure', `测不出响度：${audio}`, { hint: '文件读不出声音：检查混音是否完整' });
       if (!(Number(I0) > -69)) throw new RenderError('contract.audio-silent', `音频几乎是静音（${I0} LUFS），测不出可用的响度：${audio}`, { hint: '检查混音是否真的出了声；无声片把音频写成 -' });
-      const enc = filter => must(FFMPEG(), ['-y', '-loglevel', 'error', '-i', path.join(T, 'a0.wav'), '-af', filter, '-c:a', 'aac', '-b:a', '256k', path.join(T, 'a.m4a')], '编 AAC', { signal });
+      const enc = filter => must(FFMPEG(), ['-y', '-loglevel', 'error', '-f', 'wav', '-i', path.join(T, 'a0.wav'), '-af', filter, '-c:a', 'aac', '-b:a', '256k', path.join(T, 'a.m4a')], '编 AAC', { signal });
       const lim = (g, l) => `volume=${g}dB,aresample=192000,alimiter=limit=${l}:attack=1:release=60:level=0:latency=1,aresample=48000`;
       G = fix2(target - Number(I0));
       await enc(`volume=${G}dB`);

@@ -131,7 +131,7 @@ export async function encodeRawFramesStream({
   let audioIdx = null;
   let chapterIdx = null;
   if (audioPath) {
-    args.push('-i', resolve(audioPath));
+    args.push('-f', 'wav', '-i', resolve(audioPath)); // audioPath 只接本模块 writeWav48k 写出的 WAV
     audioIdx = nextInput++;
   }
   if (chaptersPath) {
@@ -205,7 +205,7 @@ export function decodeSelectedFramesRgb(filePath, frameIndices, [width, height])
   const raw = runFfmpegSync([
     '-i', resolve(filePath),
     '-vf', `select='${expr}',format=rgba`,
-    '-vsync', '0',
+    '-fps_mode', 'passthrough',
     '-f', 'rawvideo', '-pix_fmt', 'rgba', '-',
   ], { maxBuffer: unique.length * width * height * 4 + 1024 * 1024 });
   const stride = width * height * 4;
@@ -248,7 +248,7 @@ export function decodeSelectedFramesGray(filePath, frameIndices, [width, height]
   const raw = runFfmpegSync([
     '-i', resolve(filePath),
     '-vf', `select='${expr}',format=gray`,
-    '-vsync', '0',
+    '-fps_mode', 'passthrough',
     '-f', 'rawvideo', '-pix_fmt', 'gray', '-',
   ], { maxBuffer: unique.length * width * height + 1024 * 1024 });
   const stride = width * height;
@@ -270,7 +270,7 @@ export async function scanCroppedGrayFramesAsync(filePath, { x, y, width, height
     '-nostdin', '-hide_banner', '-v', 'error',
     '-i', resolve(filePath),
     '-vf', `format=gray,crop=${width}:${height}:${x}:${y}`,
-    '-vsync', '0',
+    '-fps_mode', 'passthrough',
     '-f', 'rawvideo', '-pix_fmt', 'gray', '-',
   ];
   const child = spawn(ffmpegBin(), args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
@@ -313,10 +313,14 @@ export async function scanCroppedGrayFramesAsync(filePath, { x, y, width, height
   });
 }
 
-/** 解码音轨为 48 kHz 单声道 Float32Array（用于包络/低频重击/旁白起收声量测） */
-export function decodeAudioMono48k(filePath) {
+/**
+ * 解码音轨为 48 kHz 单声道 Float32Array（用于包络/低频重击/旁白起收声量测）。
+ * ownWav：文件是本程序自己写的 WAV 时传 true，写明 -f wav（这类内容规律的 WAV 会被 FFmpeg 9 误认成 mpegts）；
+ * 其余输入（成片等）不写格式，交给 FFmpeg 自动识别。
+ */
+export function decodeAudioMono48k(filePath, { ownWav = false } = {}) {
   const raw = runFfmpegSync([
-    '-i', resolve(filePath),
+    ...(ownWav ? ['-f', 'wav'] : []), '-i', resolve(filePath),
     '-map', '0:a:0',
     '-ar', String(SAMPLE_RATE),
     '-ac', '1',

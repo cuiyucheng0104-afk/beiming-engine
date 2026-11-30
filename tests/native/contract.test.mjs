@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -13,7 +13,8 @@ const ENTRIES = [
   'examples/raea/tools/prepare.mjs', 'examples/raea/tools/render.mjs', 'examples/raea/tools/export-kun.mjs', 'examples/raea/tools/export-kun-validate.mjs',
 ];
 const run = (args, env = process.env) => spawnSync(process.execPath, args, { cwd: ROOT, encoding: 'utf8', env, timeout: 60000 });
-const status = () => spawnSync('git', ['status', '--porcelain', '--untracked-files=all', '--ignored'], { cwd: ROOT, encoding: 'utf8', timeout: 30000 }).stdout;
+// 带 --ignored 的清单会把虚拟环境等目录逐个文件列出来，能超过默认的 1 MiB 缓冲；不设上限，超时或失败直接抛错，不拿截断的输出去比
+const status = () => execFileSync('git', ['status', '--porcelain', '--untracked-files=all', '--ignored'], { cwd: ROOT, encoding: 'utf8', timeout: 30000, maxBuffer: Infinity });
 const noRuntime = () => { const env = { ...process.env }; delete env.RAEA_BIN; return env; };
 
 for (const entry of ENTRIES) {

@@ -336,9 +336,13 @@ export function readWav(buf) {
   return out;
 }
 
-/** 用 ffmpeg ebur128 量一个文件（第一条音频流）：{ integrated: LUFS, truePeak: dBTP }；全零的 truePeak 是 −Infinity */
-export function measureLoudness(file, { timeoutMs } = {}) {
-  const { stderr } = runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-nostats', '-i', file, '-map', '0:a:0',
+/**
+ * 用 ffmpeg ebur128 量一个文件（第一条音频流）：{ integrated: LUFS, truePeak: dBTP }；全零的 truePeak 是 −Infinity。
+ * ownWav：文件是本程序自己写的 WAV 时传 true，写明 -f wav（内容规律的 WAV 会被 FFmpeg 9 误认成 mpegts）；
+ * 外部给的音频与成片不写格式，交给 FFmpeg 自动识别（有的别种格式也用 RIFF/WAVE 文件头，强制按 WAV 读会读错）。
+ */
+export function measureLoudness(file, { timeoutMs, ownWav = false } = {}) {
+  const { stderr } = runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-nostats', ...(ownWav ? ['-f', 'wav'] : []), '-i', file, '-map', '0:a:0',
     '-af', 'ebur128=peak=true', '-f', 'null', '-'], { timeoutMs, what: `量响度 ${file}` });
   const summary = stderr.slice(stderr.lastIndexOf('Summary:'));
   const i = /\bI:\s*(-?[\d.]+|-inf|nan)\s*LUFS/.exec(summary);
@@ -379,7 +383,7 @@ export function masterAudio(mix, workDir, { loudness = -14, truePeak = -1, timeo
   if (!Number.isFinite(loudness) || !Number.isFinite(truePeak)) throw bad('audio.loudness、audio.truePeak 必须是有限数');
   const rawPath = join(workDir, 'mix.wav');
   writeFileSync(rawPath, writeWav(mix));
-  const first = measureLoudness(rawPath, { timeoutMs });
+  const first = measureLoudness(rawPath, { timeoutMs, ownWav: true });
   const passes = [{ step: 'measure', gainDb: 0, ...first }];
   const out = join(workDir, 'master.wav');
   let ceilingDb = truePeak - LIMITER_MARGIN_DB;
@@ -395,10 +399,10 @@ export function masterAudio(mix, workDir, { loudness = -14, truePeak = -1, timeo
   function limitOnce(step, prefilter = '', timing = 'attack=5:release=50') {
     const pre = join(workDir, 'gain.wav');
     writeFileSync(pre, writeWav(scaled(mix, db(gainDb))));
-    runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-i', pre,
+    runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-f', 'wav', '-i', pre,
       '-af', `${prefilter}aresample=${SAMPLE_RATE * OVERSAMPLE},alimiter=limit=${limit.toFixed(6)}:${timing}:level=false:latency=true,aresample=${SAMPLE_RATE}`,
       '-c:a', 'pcm_f32le', '-ar', String(SAMPLE_RATE), '-ac', String(CHANNELS), '-bitexact', '-map_metadata', '-1', candidatePath], { timeoutMs, what: '限制器' });
-    last = measureLoudness(candidatePath, { timeoutMs });
+    last = measureLoudness(candidatePath, { timeoutMs, ownWav: true });
     passes.push({ step, gainDb, ...last });
   }
   for (let pass = 1; pass <= 10; pass++) {
@@ -422,7 +426,7 @@ export function masterAudio(mix, workDir, { loudness = -14, truePeak = -1, timeo
   for (let attempt = 0; ; attempt++) {
     const levels = [PRESETS['h264-crf14-bt709'], PRESETS.web].map((preset) => {
       const file = join(workDir, `aac-${preset.audioBitrate}.mp4`);
-      runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-i', candidatePath,
+      runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-f', 'wav', '-i', candidatePath,
         ...audioMuxArgs(preset), file], { timeoutMs, what: 'AAC 预检' });
       return measureAac(file, { timeoutMs });
     });
