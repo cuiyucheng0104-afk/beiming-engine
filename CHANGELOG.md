@@ -2,17 +2,17 @@
 
 本文件记录北冥引擎每个版本的变更。格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。分类标题沿用规范的英文关键字（Added、Changed、Deprecated、Removed、Fixed、Security），方便工具解析；条目用中文。
 
-- 每个合入 main 的改动，在 [Unreleased] 的对应分类下加一条：写清改了什么，以及对作品或 agent 有什么影响。只写已经合入的改动，不写计划。
+- 每个合入 main 的改动写一条：写清改了什么，以及对作品或 agent 有什么影响。只写已经合入的改动，不写计划。**不直接改本文件**，而是在 [changelog.d/](changelog.d/README.md) 新建一个 `<名字>.<分类>.md` 片段，避免并行 PR 都改同一处而冲突；发版时 `node tests/ci/changelog.mjs collect` 把片段并进下面的 [Unreleased]。
 - 会改变《北冥》画面或混音的改动，条目里写明改了哪些镜头、是否只在 4K 生效；接口不兼容的改动在条目开头标「不兼容」。
-- 发布时，把 [Unreleased] 的条目移到新的 `## [X.Y.Z] - YYYY-MM-DD` 下，同步 `package.json` 的 version，提交后打 `vX.Y.Z` 标签。`.github/workflows/release.yml` 会先跑整套 CI，再用本文件的对应段落建一个草稿 Release，人工核对后再发布。步骤见 [tests/ci/README.md](tests/ci/README.md#发布)。
-- 校验：`node tests/ci/changelog.mjs check`，它也是 `node tools/check-all.mjs`（`npm run check`）的一步。
+- 发布时，先跑 `node tests/ci/changelog.mjs collect`，再把 [Unreleased] 的条目移到新的 `## [X.Y.Z] - YYYY-MM-DD` 下，同步 `package.json` 的 version，提交后打 `vX.Y.Z` 标签。`.github/workflows/release.yml` 会先跑整套 CI，再用本文件的对应段落建一个草稿 Release，人工核对后再发布。步骤见 [tests/ci/README.md](tests/ci/README.md#发布)。
+- 校验：`node tests/ci/changelog.mjs check`（一并校验 changelog.d/ 的片段），它也是 `node tools/check-all.mjs`（`npm run check`）的一步。
 
 ## [Unreleased]
 
-这一段汇总从 v1.0 到工业级交付升级完成前的全部变更，按合入顺序归类。升级以 [docs/decisions/2026-11-10-industrial-baseline.md](docs/decisions/2026-11-10-industrial-baseline.md) 的 D01–D13 为准，拆成多个工作包推进，目标是让仓库成为按 A、B、C、D 四条路线组织的技术模版仓库：agent 读完入口文档就能选对路线，按模版建作品，用统一的命令出片；成片先过机器 QA 与人工创作闸门，才标为交付；每个 PR 都有测试、无显卡冒烟出片与 Windows 路径检查把关。各工作包合入时，在下面的分类里追加自己的条目。
+这一段汇总从 v1.0 到工业级交付升级完成前的全部变更，按合入顺序归类。升级以 [docs/decisions/2026-11-10-industrial-baseline.md](docs/decisions/2026-11-10-industrial-baseline.md) 的 D01–D13 为准，拆成多个工作包推进，目标是让仓库成为按 A、B、C、D 四条路线组织的技术模版仓库：agent 读完入口文档就能选对路线，按模版建作品，用统一的命令出片；成片先过机器 QA 与人工创作闸门，才标为交付；每个 PR 都有测试、无显卡冒烟出片与 Windows 路径检查把关。各工作包合入时，在 [changelog.d/](changelog.d/README.md) 写片段，发版前用 `collect` 追加到下面对应分类的末尾（同一批片段在分类内按文件名排序）。
 
 ### Added
-- 作业层新增多机远程派发协议 `beiming/jobs/remote.mjs`（A18，经 `beiming/jobs/index.mjs` 导出 `planRemoteDispatch`、`verifyRemoteArtifacts`、`dispatchRemoteJob`、`createRemoteJobHandler`，不跨出 `beiming/` 导入外部模块，支持 `loadQueue` 队列接入、磁盘 `O_NOFOLLOW` + `realpathSync` 逐文件 SHA-256 复验及远端成本记入 `ledger.jsonl`），同时为 `tools/remote/cli.mjs compare` 与 `tools/remote/lib/compare.mjs` 新增 `--mode tolerance` 跨机容差比较模式（支持 `--min-psnr`、`--max-lufs-diff`、`--max-peak-diff`、`--max-duration-diff`，以 `ffprobe`、`psnr` 与 `ebur128` 实测音视频与图像容差、对非媒体文件默认强制逐字节一致并保持零私有字段泄露）。
+- 新增 Blender 主版本与二进制哈希锁（U9，D15 草案）：`tools/env/spec.json` 登记 `blender` 主锁（5.2.3 LTS，覆盖帧源 / 标准答案机 / 资产工具，各平台可执行文件 SHA-256 标记 `pending-capture` 待真机实采，并保留 4.5.11 / 4.5.16 历史参考待拍板备注）与 `BEIMING_BLENDER` 变量；`tools/env/lib/checks.mjs` 新增 `parseBlenderVersion` 与 `checkBlender`（`blender.runtime`）并接入 `tools/env/doctor.mjs`（默认非阻断，CI 无 Blender 时报 `info` 保持 exit 0，版本漂移或待采哈希报 `warn`，显式损坏 `BEIMING_BLENDER` 或 `blenderRequired: true` 判 `fail`）；同步更新 `docs/ENVIRONMENT.md`、起草 `docs/decisions/2026-11-30-blender-version-lock.md` 并附 `tests/env/blender-lock.test.mjs`。
 - 离屏 TSL 加一组在显卡上跑的属性测试 `tests/offscreen/noise-properties.test.mjs`（输入喂给 GPU、读回 32 位结果查数学性质）：`noise.js` 的整数哈希 `pcgh` 在 5120 个输入（含 0、1、0xFFFFFFFF、2^31 两侧与连续整数）上与 JS 参考逐位相等，这是纸纹、颗粒、墨线抖动跨机器一致的证据；`h21`、`vnoise` 查值域、负坐标、种子、同输入逐字节可复现、格点等于 `h21`、跨格子连续与对 JS 参考的误差；另查 `grade.js` 恒等调色原样通过、`output()` 等于 sRGB 编码，`color.js` 的 sRGB 往返。只加测试，画面不变。
 - 为工艺手册原五章登记 122 张只读数据卡，附跨章出处和逐行覆盖校验，可按主版本读取。
 - 契约三处加项：输出通道契约升 0.3.0-draft，通道登记表加八个可选的光路通道（`diffuseDirect`、`diffuseIndirect`、`glossyDirect`、`glossyIndirect`、`transmissionDirect`、`transmissionIndirect`、`emission`、`environment`，R、G、B，`f32`，场景线性，样本累积），新加 5.11 写 Cycles 的取法，固定通道仍是七个、格式标识不动；场景包契约的材质参数登记表加可选的 `emissionColor`、`emissionStrength`；锁文件契约加可选的 `viewChain`（显示变换的算子链）和不变量 LK15（键必须是 `view` 的键，`view` 里的汇总哈希能由算子链复算）。依赖方只同步到名字与结构定义：参考包结构定义、`beiming/verify/l1.mjs`、`beiming/kernel/patch-apply.mjs`、`beiming/verify/exr` 认新的通道名，核心帧源能力声明不写八个光路通道（帧源接口契约 3.4 的 `outputs` 还不收它们作键，不写就是交不出），场景包读入器 `pack.rs` 放行两个自发光参数（只校验、不着色）；出层、着色、导出器、交付链按算子链出片都还没做；交付链换成算子链之前，锁生成器不得写 `viewChain`（交付链拿单个查找表的哈希比 `view`，会拒收）。
@@ -39,6 +39,7 @@
 - `beiming/sources/core/chassis/rerender.mjs` 做场景包同帧同种子两遍的逐位检查（两种求交各两遍，比每个通道、线性颜色与 PNG 的 sha256，并做 EXR 往返），按机器存进 `chassis/rerender/`；苹果 M5 Pro 与 RTX 5090 两份记录与两份显卡上限都已入库，结论是同机同种子用哈希档、跨机用容差档。
 - `beiming/sources/core/chassis/passes-exr.mjs` 把核心 `render-pack --passes` 的出层目录转成多层 EXR（通道名照输出通道契约，`writeExr` 写、`readExr` 读回逐位比）。
 - 核心渲染程序 `core-render info --limits` 输出适配器与设备的上限、特性全文的 JSON；`beiming/sources/core/chassis/limits.mjs` 把它按机器存进 `chassis/limits/`，苹果 M5 Pro（Metal）一份已入库。
+- C 路线新增长镜头与媒介交接指南、OneTake 固定版本考察及原创《校准环》。可重渲平面转三维的匹配版和错位版，也可用独立夹具复测追踪身份误判、瞬移漏报与快门漏采。
 - 题库新增 M4 B19 第 4 级整镜公开题 `42-1`（峡谷吐息整镜）、离线评分器 `evaluate-b19.mjs`、标准答案工程 `solutions/level-4/42-1/film.json` 与 `run-b19.mjs` 9 项逐卡关闭负对照，接入 `exam.mjs`（19 道公开题核验）与 `suite.mjs full-4`（全卷四精确 28 次计分调度），并完成 FX15 M4 技术卡跨题复用涨分实证。
 - 完成峡谷吐息 `film.lock` 全部 25 张技术卡逐张负对照全红验收（公开脱敏清单 `fire-breath/v15-controls.json`），独立复核将 22 张锁内未晋升卡升级为 `measured`（全库 `measured` 达 39 张）并重签 `film.lock`，同步修复生物材质同渲染器切换 `atmo.height-fog` 时的着色器缓存键串扰，附 `m4-v15-promotion.test.mjs`。
 - 题库新增 M4 B18 三道四级垫脚题（`41-1` 线性 HDR 后期链对拍、`41-2` 多段扫掠脊线运动学、`41-3` 指数阻尼吐息粒子闭式重放）、单一公开锁定阈值源 `gates-m4.json`、离线评分器 `evaluate-b18.mjs` 及真实调用 T17–T20 技术卡的标准答案与逐卡负对照，并接入 `exam.mjs`（18 道公开题核验）与 `suite.mjs full-3`（全卷三 26 次计分调度）。
@@ -281,7 +282,9 @@
 
 ### Fixed
 - 题库成片量测在同一次全幅 `signalstats` 扫描中读取黑帧、冻结、重复与 YDIF 切点。指定裁剪范围时，切点仍在裁剪画面内单独量测。
+- 修复声音命令在外部进程刚启动时收到取消信号可能遗留子进程的问题。封装探针中断时先结束并回收子进程、删除临时目录，再按原退出码退出；清理期间的重复取消合并成一次，不再打断终止与回收。`engine/audio/_env.run` 不再临时替换信号处理器，调用者的处理器对象、显式 `siginterrupt` 重启策略与信号屏蔽字在调用前后不变（第三方处理器的既有语义保留）。
 - 技术卡 C7 的私有覆盖层优先读取 YAML，并兼容旧 JSON。缺少真值时对拍用例明确跳过，暂存区与 CI 拦截公开卡中的私有出处、原包路径、文件摘要和实验室地址。
+- 修复 Metal 离屏分段计时的标记倒退。打点工作组更新计时器自己的缓冲区，渲染资源不参与计时标记。
 - 修复 Metal 离屏分段计时读数全为零的问题。时间戳标记会提交一个不读写资源的计算工作组，从而保留 GPU 计时记录。
 - 片子里有核心镜头（`entry` 是场景包目录）时，核验作业在 L1 读镜头代码时把目录当文件读、报 EISDIR 失败；目录现在不读。
 

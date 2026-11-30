@@ -1,6 +1,6 @@
 // engine 九层的 API 快照（审计 CODE-04 ①）：模块 → 排序后的导出名，与 tests/engine/api-snapshot.json 比对。
 // stable 模块（《北冥》、作品站、lab、路线模版在用）的导出必须逐个相同；experimental 只要求登记。
-// 有意改了 API：node tests/engine/lib/api-snapshot.mjs --write，并在 CHANGELOG 的 [Unreleased] 记一笔。
+// 有意改了 API：node tests/engine/lib/api-snapshot.mjs --write，并在 changelog.d/ 写一个更新日志片段。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { collect, readSnapshot, compare, listModules } from './lib/api-snapshot.mjs';
@@ -8,7 +8,7 @@ import { collect, readSnapshot, compare, listModules } from './lib/api-snapshot.
 test('engine 九层的导出与快照一致（stable 逐个相同；新模块先登记）', async () => {
   const { errors, notes } = compare(readSnapshot(), await collect());
   for (const n of notes) console.log(`（experimental，不拦）${n}`);
-  assert.deepEqual(errors, [], '有意的 API 变化：运行 node tests/engine/lib/api-snapshot.mjs --write 更新快照并记 CHANGELOG');
+  assert.deepEqual(errors, [], '有意的 API 变化：运行 node tests/engine/lib/api-snapshot.mjs --write 更新快照并在 changelog.d/ 写更新日志片段');
 });
 
 test('快照覆盖 P13 的全部模块；《北冥》与作品站用到的模块都是 stable', () => {
