@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -344,6 +344,23 @@ describe('4. 写入与交付路径原子性及半截失败零残留', () => {
       () => encode({ graph: slowGraph, outputs: [{ preset: 'web', path: dirTarget }] }),
       isCompError('usage.bad-argument'),
     );
+  });
+
+  // 这两条在起 FFmpeg 之前就拒收，不需要 FFmpeg
+  test('encode() 不覆盖只读的旧成品，也不把末尾带分隔符的路径当文件覆盖', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, (t) => {
+    const dir = makeTempDir(t);
+    const out = join(dir, 'master.mp4');
+    const graph = { size: [16, 16], fps: { num: 24, den: 1 }, frames: 1, label: 'v', inputs: [['-f', 'lavfi', '-i', 'color=c=red:s=16x16:d=0.05']], filter: '[0:v]null[v]' };
+    writeFileSync(out, 'keep-master');
+    chmodSync(out, 0o444);
+    t.after(() => chmodSync(out, 0o644));
+    assert.throws(() => encode({ graph, outputs: [{ preset: 'web', path: out }] }), isCompError('failure.ffmpeg'));
+    assert.equal(readFileSync(out, 'utf8'), 'keep-master');
+    assert.equal(statSync(out).mode & 0o777, 0o444);
+    chmodSync(out, 0o644);
+    assert.throws(() => encode({ graph, outputs: [{ preset: 'web', path: `${out}/` }] }), isCompError('usage.bad-argument'));
+    assert.equal(readFileSync(out, 'utf8'), 'keep-master');
+    assert.deepEqual(readdirSync(dir), ['master.mp4']);
   });
 
   test('deliver()：outDir 是普通文件或 view.lutPath 缺失时均抛 usage.bad-argument 且零残留', NEED_FFMPEG, (t) => {
