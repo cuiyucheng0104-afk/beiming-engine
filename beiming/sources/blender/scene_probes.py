@@ -1,6 +1,16 @@
 """Capture evaluated probe inputs while the worker owns the scene pose."""
 import numpy as np
 
+CONVERTIBLE = {'MESH', 'CURVE', 'SURFACE', 'FONT', 'META', 'CURVES'}
+_PERSISTENT_ID_SENTINEL = 2147483647
+
+
+def _pid_prefix(instance):
+    if not instance.is_instance:
+        return ()
+    pid = tuple(instance.persistent_id)
+    return pid[:pid.index(_PERSISTENT_ID_SENTINEL)] if _PERSISTENT_ID_SENTINEL in pid else pid
+
 
 def camera_at(scene, depsgraph, axis, rigid, size):
     cam = scene.camera.evaluated_get(depsgraph)
@@ -75,13 +85,13 @@ def snapshot(scene, depsgraph, plan, entities, axis, rigid, size):
 
     meshes, inside = [], 0
     if need_meshes:
-        for instance in depsgraph.object_instances:
-            # Do not retain bpy's instance wrapper across iterator steps.
-            obj = instance.object
-            original = obj.original
-            owner = instance.parent.original if instance.is_instance else original
-            if obj.type != 'MESH':
-                continue
+        direct = set()
+        converted_proxies = set()
+
+        def add(obj, original, owner, matrix, show_self, instance_id, pid=()):
+            nonlocal inside
+            if obj.type not in CONVERTIBLE:
+                return
             # As in the S12 queries, a generated mesh belongs to the instancer
             # and every declared ancestor, even when its source object is unlinked.
             names = set()
@@ -90,18 +100,22 @@ def snapshot(scene, depsgraph, plan, entities, axis, rigid, size):
                 names.update(names_by_mesh.get(ancestor.name, ()))
                 ancestor = ancestor.parent
             if not names and not plan.get('allScene'):
-                continue
-            visible = (instance.show_self and not (owner.hide_render or original.hide_render)
+                return
+            visible = (show_self and not (owner.hide_render or original.hide_render)
                        and owner.visible_camera and original.visible_camera)
             if camera_probe and not visible:
-                continue
+                return
             mesh = obj.to_mesh()
             if mesh is None:
-                continue
+                return
             try:
+                if not len(mesh.vertices):
+                    return
+                if obj.type != 'MESH':
+                    converted_proxies.add((owner.name, original.name, (0, *pid)))
                 local = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
                 mesh.vertices.foreach_get('co', local)
-                m = np.array(instance.matrix_world, dtype=np.float64)
+                m = np.array(matrix, dtype=np.float64)
                 points = (local.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]) @ axis.T
                 triangles = np.empty(0, dtype=np.int32)
                 if kind not in ('probe.ground', 'probe.footslide'):
@@ -112,14 +126,38 @@ def snapshot(scene, depsgraph, plan, entities, axis, rigid, size):
                     count, points, triangles = narrow_budget(points, triangles.reshape(-1, 3), view, camera)
                     inside += count
                     if not len(triangles):
-                        continue
-                instance_id = tuple(instance.persistent_id) if instance.is_instance else ()
+                        return
                 # Keep copies of the same source mesh distinct across deformation samples.
                 identity = repr((owner.name, original.name, instance_id))
                 meshes.append({'id': identity, 'names': sorted(names), 'vertices': points.tolist(),
                                'indices': triangles.tolist(), 'visible': visible})
             finally:
                 obj.to_mesh_clear()
+
+        for instance in depsgraph.object_instances:
+            # Do not retain bpy's instance wrapper across iterator steps.
+            obj = instance.object
+            original = obj.original
+            if instance.is_instance:
+                owner = instance.parent.original
+                instance_id = tuple(instance.persistent_id)
+                pid = _pid_prefix(instance)
+                if obj.type == 'MESH' and (owner.name, original.name, pid) in converted_proxies:
+                    continue
+            else:
+                direct.add(original.name)
+                owner = original
+                instance_id = ()
+                pid = ()
+            add(obj, original, owner, instance.matrix_world, instance.show_self, instance_id, pid)
+
+        # Viewport-disabled objects can be absent from object_instances; fall back to scene.objects.
+        if len(direct) < len(scene.objects):
+            for obj in scene.objects:
+                if obj.name not in direct:
+                    ev = obj.evaluated_get(depsgraph)
+                    show_self = not obj.is_instancer or obj.show_instancer_for_render
+                    add(ev, obj, obj, ev.matrix_world, show_self, ())
 
     result = {'poses': poses, 'meshes': meshes}
     if camera_probe:

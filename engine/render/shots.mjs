@@ -1,7 +1,7 @@
 // 北冥引擎 · 按镜头渲染与镜头缓存（渲染器 v2 · R4，规格见 engine/render/README.md「镜头缓存」）
 //   node engine/render/shots.mjs <影片目录> [--shots S2,S3] [--out out/video.mp4] [--cache <目录>] [--force] [--json] …   完整选项：--help
 // 需要 film.json v2 的镜头表 shots: [{ id, in, out, module }]（帧号含头不含尾）。每个镜头渲成一段无声 H.264（块的切法与
-// video.mjs 渲整片时完全相同），存进缓存 <影片>/out/cache/shots/<镜头>.<键>.mp4 与同名 .json；给了 --out 就按镜头表的顺序
+// video.mjs 渲整片时完全相同），存进缓存 <影片>/out/cache/shots/<镜头>.<键前12位>.mp4 与 <镜头>.json；给了 --out 就按镜头表的顺序
 // 拼成一部（复制，不重编码），核对总帧数。
 // 缓存键 = sha256(渲染器版本、浏览器构建与 GPU 后端、画幅、帧率、档位、截图与编码参数、URL 参数、film.json 里与画面有关的作品级字段、这个镜头在
 //   film.json 里的条目与它的事件、页面实际加载过的本地文件的内容哈希——减去别的镜头独有的模块（lib/deps.mjs）)。

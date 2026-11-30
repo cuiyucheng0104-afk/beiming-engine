@@ -31,5 +31,5 @@ export const caps = (version, library = {}) => ({
   randomAccess: true,
   modes: Object.keys(library).length ? ['cards-data', 'build-script'] : ['build-script'],
   cost: { unit: 'gpu-second' },
-  metaNull: ['stats.noise', 'texts', 'lights'],
+  metaNull: ['stats.noise', 'lights'],
 });

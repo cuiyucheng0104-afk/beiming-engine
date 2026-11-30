@@ -32,6 +32,11 @@ import numpy as np  # noqa: E402
 SCRATCH = sys.argv[sys.argv.index('--') + 1]
 # 宿主起进程时点名只用 CPU（--cpu）：颜色这一遍也在 CPU 上渲。同一台机器上 CPU 渲的颜色层逐位可复现（帧源接口契约 5.4）
 CPU_ONLY = '--cpu' in sys.argv[sys.argv.index('--') + 2:]
+if hasattr(sys.stdin, 'reconfigure'):
+    sys.stdin.reconfigure(encoding='utf-8')
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, 'reconfigure'):
+        _stream.reconfigure(encoding='utf-8', errors='replace')
 IPC = os.fdopen(os.dup(1), 'w', encoding='utf-8')
 os.dup2(2, 1)
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -372,8 +377,12 @@ def render_pass(scene, name, size, passes):
     if not os.path.exists(path):
         raise RuntimeError('渲染没有写出文件')
     channels = {}
-    inp = oiio.ImageInput.open(path)
+    inp = None
     try:
+        inp = oiio.ImageInput.open(path)
+        if inp is None:
+            detail = oiio.geterror() if hasattr(oiio, 'geterror') else ''
+            raise RuntimeError('EXR 无法打开：%s' % (detail or path))
         sub = 0
         while inp.seek_subimage(sub, 0):
             spec = inp.spec()
@@ -385,8 +394,12 @@ def render_pass(scene, name, size, passes):
                 channels[ch if ch.count('.') >= 2 or not part else part + '.' + ch] = pixels[:, :, i]
             sub += 1
     finally:
-        inp.close()
-        os.remove(path)
+        try:
+            if inp is not None:
+                inp.close()
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
     return channels
 
 
@@ -528,7 +541,10 @@ def op_render(job):
               'timing': {'stateMs': (t1 - t0) * 1000.0, 'renderMs': 0.0, 'readbackMs': 0.0}}
     if loaded is not None:
         # 第 6 步：宿主量完以后并进各张卡的 meta(f)；账跟着交回去，读数的来历也在账里
-        result['readings'] = loaded.meta(job['f'])
+        extra = loaded.meta(job['f'], plan['size'])
+        result['readings'] = extra['readings']
+        if extra['texts']:
+            result['texts'] = extra['texts']
         result['load'] = loaded.account
     elif 'meta' in STATE:
         extra = STATE['meta'](job['f'])
@@ -597,7 +613,7 @@ def op_render(job):
 
     roles = [e for e in STATE['entities'] if 'role' in e]
     if roles:
-        quarter = [max(1, round(plan['size'][0] / 4)), max(1, round(plan['size'][1] / 4))]
+        quarter = [max(4, round(plan['size'][0] / 4)), max(4, round(plan['size'][1] / 4))]
         together = np.rint(pick(sub0('vis', quarter, ['objectId']), INDEX))
         hidden = {o.name: o.hide_render for o in scene.objects}
         try:
