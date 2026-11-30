@@ -19,6 +19,7 @@ import { types } from 'node:util';
 import { hashCardContents, validateCard } from '../../cards/index.mjs';
 import { checkInstanceNames, expandOverlays, implFor, orderPairs, parseCardRef, resolveParams, unfitReason } from '../../cards/runtime.mjs';
 import { caps, DRAFT_MAX_SIZE } from './caps.mjs';
+import { validateKit } from './kit.mjs';
 import { planProbe, planProbes, withProbeCaps } from '../scene-probe-plan.mjs';
 import { measureProbe, probeFrames, withProbeMeta } from '../scene-probe-measure.mjs';
 
@@ -30,7 +31,7 @@ const BEIMING = resolve(HERE, '../..');
 const WRITABLE_TRACKS = ['tracks.camera'];
 const CARD_ENTRIES = ['create', 'evaluate'];
 const ASSET_REF = /^asset:[a-z0-9][a-z0-9-]*@[1-9][0-9]*$/;
-// 资产文件的种类看扩展名：.json 是本帧源自己的零件清单（kit-spec/0.1，硬表面几何、材质和灯光），其余三种用 Blender 自带的导入器或追加
+// 资产文件的种类看扩展名：.json 是本帧源自己的零件清单（kit-spec/0.1 或 0.2，硬表面几何、材质和灯光，写法由 kit.mjs 校验），其余三种用 Blender 自带的导入器或追加
 const ASSET_KINDS = { '.json': 'kit', '.glb': 'glb', '.gltf': 'glb', '.stl': 'stl', '.blend': 'blend' };
 /** 帧源自带的资产：资产引用 → 文件。起帧源时 assets 里写了同一个引用的，用写的那份 */
 export const BUILTIN_ASSETS = Object.freeze({ 'asset:rtx-card@1': join(HERE, 'rtx-card.json') });
@@ -101,7 +102,7 @@ export async function loadCards(dirs) {
 
 /**
  * 读进提供给帧源的资产：帧源自带的（BUILTIN_ASSETS）加 given（{ 资产引用: 文件路径 }，同一个引用以 given 为准）。
- * 返回 { 资产引用: { path, kind, sha256 } }：sha256 照锁文件的写法，是 sha256: 加文件内容的 SHA-256。
+ * 返回 { 资产引用: { path, kind, sha256 } }：sha256 照锁文件的写法，是 sha256: 加文件内容的 SHA-256。零件清单（.json）在这里过一遍写法校验，不合的不往下走。
  * shortcut: 帧源接口契约没有把资产的文件交给帧源的通道（第 6 节留空），这里由起帧源的人给；契约定了以后改从那里取
  */
 export async function loadAssets(given = {}) {
@@ -112,8 +113,14 @@ export async function loadAssets(given = {}) {
     if (typeof path !== 'string' || !path) throw bad(`资产 ${ref} 的文件路径必须是字符串`);
     const kind = ASSET_KINDS[extname(path).toLowerCase()];
     if (!kind) throw bad(`资产 ${ref} 的文件 ${show(extname(path))} 不是这个帧源载得了的种类（${Object.keys(ASSET_KINDS).join('、')}）`);
-    const abs = resolve(path);
-    library[ref] = { path: abs, kind, sha256: `sha256:${sha256(await readFile(abs))}` };
+    const abs = resolve(path), bytes = await readFile(abs);
+    if (kind === 'kit') {
+      let spec;
+      try { spec = JSON.parse(bytes.toString('utf8')); } catch (e) { throw bad(`资产 ${ref} 的零件清单不是合法的 JSON（${e.message}）`); }
+      const problems = validateKit(spec);
+      if (problems.length) throw bad(`资产 ${ref} 的零件清单写得不对：${problems.join('；')}`);
+    }
+    library[ref] = { path: abs, kind, sha256: `sha256:${sha256(bytes)}` };
   }
   return library;
 }
