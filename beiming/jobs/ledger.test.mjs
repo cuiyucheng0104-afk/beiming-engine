@@ -873,3 +873,112 @@ test('A15-18 M21 四个子进程同时结算同一轮，只记 10 ms', { timeout
   assert.equal(rows.length, 1);
   assert.equal(jobs.summarizeJobLedger(rows).wallMs, 10);
 });
+
+test('A15-22 陈旧次级锁 .lock.break（已退出进程或超时空文件）与暂存清理冲突不导致死等超时', t => {
+  const file = join(tempDir(t, 'stale-break'), 'ledger.jsonl');
+  const lock = `${file}.lock`;
+  const breaker = `${lock}.break`;
+  const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
+
+  // 1) 已退出进程留下的 .lock 与带 PID 的 .lock.break 都能自动清理
+  writeFileSync(lock, `${deadPid} dead-lock\n`);
+  writeFileSync(breaker, `${deadPid} dead-break\n`);
+  assert.equal(withFileLock(file, () => 'recovered-pid', 500), 'recovered-pid');
+  assert.equal(existsSync(lock), false);
+  assert.equal(existsSync(breaker), false);
+
+  // 2) 崩溃留下的陈旧空 .lock.break（超过陈旧阈值）也能自动清理
+  writeFileSync(lock, `${deadPid} dead-lock-2\n`);
+  writeFileSync(breaker, '');
+  const old = new Date(Date.now() - 5000);
+  fs.utimesSync(breaker, old, old);
+  assert.equal(withFileLock(file, () => 'recovered-empty', 500), 'recovered-empty');
+  assert.equal(existsSync(lock), false);
+  assert.equal(existsSync(breaker), false);
+
+  // 3) 清理 .lock.break 连续遇 EBUSY 不抛出未捕获异常，故障过后按登记凭据回收
+  writeFileSync(lock, `${deadPid} dead-lock-3\n`);
+  let busyLeft = 6;
+  const realRm = fs.rmSync;
+  t.mock.method(fs, 'rmSync', (target, options) => {
+    if (target === breaker && busyLeft > 0) {
+      busyLeft -= 1;
+      throw Object.assign(new Error('av scanning breaker'), { code: 'EBUSY' });
+    }
+    return realRm(target, options);
+  });
+  assert.equal(withFileLock(file, () => 'recovered-busy-break', 1500), 'recovered-busy-break');
+  assert.equal(busyLeft, 0);
+  assert.equal(existsSync(lock), false);
+  // 留下的已登记 .break 在下次遇到陈旧锁时被本进程回收
+  writeFileSync(lock, `${deadPid} dead-lock-4\n`);
+  assert.equal(withFileLock(file, () => 'cleaned-abandoned-break', 500), 'cleaned-abandoned-break');
+  assert.equal(existsSync(breaker), false);
+});
+
+test('A15-23 活锁持有期间不每轮重复抢 .lock.break 读 .lock，避免句柄争用', t => {
+  const file = join(tempDir(t, 'throttle-probe'), 'ledger.jsonl');
+  const lock = `${file}.lock`;
+  const breaker = `${lock}.break`;
+  writeFileSync(lock, `${process.pid} live-holder\n`);
+  let breakWrites = 0;
+  let lockReads = 0;
+  const realWrite = fs.writeFileSync;
+  const realRead = fs.readFileSync;
+  t.mock.method(fs, 'writeFileSync', (...args) => {
+    if (args[0] === breaker) breakWrites += 1;
+    return realWrite(...args);
+  });
+  t.mock.method(fs, 'readFileSync', (...args) => {
+    if (args[0] === lock) lockReads += 1;
+    return realRead(...args);
+  });
+  assert.throws(() => withFileLock(file, assert.fail, 220), { code: 'ETIMEDOUT' });
+  assert.equal(breakWrites, 1, `220 ms 内同一把活锁只应探测一次，实际建 .break ${breakWrites} 次`);
+  assert.equal(lockReads, 1, `220 ms 内同一把活锁只应读一次 PID，实际读 .lock ${lockReads} 次`);
+  rmSync(lock);
+});
+
+test('A15-24 慢刷盘下 4 进程并发追加不因单进程连抢或重复刷锁饿死超时', { timeout: 30000 }, async t => {
+  const file = join(tempDir(t, 'slow-flush'), 'ledger.jsonl');
+  const script = `
+    import fs from 'node:fs';
+    const sab = new Int32Array(new SharedArrayBuffer(4));
+    const origWrite = fs.writeFileSync;
+    const origAppend = fs.appendFileSync;
+    let inAppend = false;
+    fs.writeFileSync = (p, data, opts) => {
+      if (!inAppend && opts && opts.flush) Atomics.wait(sab, 0, 0, 25);
+      return origWrite(p, data, opts);
+    };
+    fs.appendFileSync = (p, data, opts) => {
+      if (opts && opts.flush) Atomics.wait(sab, 0, 0, 25);
+      inAppend = true;
+      try {
+        return origAppend(p, data, opts);
+      } finally {
+        inAppend = false;
+      }
+    };
+    const { appendJobLedger } = await import(${JSON.stringify(api)});
+    const [target, name] = process.argv.slice(1);
+    for (let i = 0; i < 15; i += 1) {
+      appendJobLedger(
+        target,
+        { jobId: name + '-' + i, kind: 'draft', status: 'succeeded', wallMs: 1, renderedFrames: 1, deliveredFrames: 1, diskBytes: 1 },
+        { lockTimeoutMs: 1500 },
+      );
+    }
+  `;
+  const exits = await Promise.all(['a', 'b', 'c', 'd'].map(async name => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, file, name], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const [code] = await once(child, 'exit');
+    return [code, stderr];
+  }));
+  assert.deepEqual(exits, [[0, ''], [0, ''], [0, ''], [0, '']]);
+  const rows = jobs.readJobLedger(file);
+  assert.deepEqual(rows.map(row => row.seq), Array.from({ length: 60 }, (_, index) => index + 1));
+  assert.equal(new Set(rows.map(row => row.jobId)).size, 60);
+});

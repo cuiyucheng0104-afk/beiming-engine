@@ -381,6 +381,8 @@ const reapMaxWaitMs = 800;
 const reapPollMs = 20;
 const psTimeoutMs = 3000;
 const psMaxPasses = 3;
+const winReapTimeoutMs = 15000;
+const winReapMaxPasses = 3;
 
 function waitMs(ms) {
   return new Promise((resolve) => {
@@ -605,58 +607,127 @@ function runWin32Taskkill(pid) {
   return result.status === 0;
 }
 
-// Windows 上主进程已先退出时 taskkill /PID 会因根进程不在而直接报错，按父进程链与创建时间补清残留后代。
+// Windows 上按父进程链与创建时间多轮扫描并强杀残留后代（只在单次 PowerShell 进程里循环，避免重复冷启动；
+// 用 -Property 只取三列减少 WMI 开销，WMI 偶发异常时下一轮重试，并把命中的 PID 回传给 Node 侧做存活复核）。
 function reapWin32Orphans(rootPid, spawnedAtMs) {
-  if (!Number.isInteger(rootPid) || rootPid <= 1) return Promise.resolve();
+  if (!Number.isInteger(rootPid) || rootPid <= 1) return Promise.resolve([]);
   const cutoffMs = Math.max(0, spawnedAtMs - 5000);
   const script = [
     `$root = ${rootPid};`,
     `$self = ${process.pid};`,
     `$cutoff = [DateTimeOffset]::FromUnixTimeMilliseconds(${cutoffMs}).UtcDateTime;`,
-    '$all = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, CreationDate);',
-    '$byPid = @{}; foreach ($p in $all) { $byPid[[int]$p.ProcessId] = $p };',
-    '$protect = [System.Collections.Generic.HashSet[int]]::new();',
-    '[void]$protect.Add($PID);',
-    '$cur = $self;',
-    'for ($i = 0; $i -lt 64 -and $cur -gt 0; $i++) {',
-    '  if (-not $protect.Add($cur)) { break }',
-    '  if ($byPid.ContainsKey($cur)) { $cur = [int]$byPid[$cur].ParentProcessId } else { break }',
-    '}',
-    '$seen = [System.Collections.Generic.HashSet[int]]::new(); [void]$seen.Add($root);',
-    '$targets = [System.Collections.Generic.List[int]]::new();',
-    '$grew = $true;',
-    'while ($grew) {',
-    '  $grew = $false;',
+    '$known = [System.Collections.Generic.HashSet[int]]::new();',
+    '[void]$known.Add($root);',
+    `for ($pass = 0; $pass -lt ${winReapMaxPasses}; $pass++) {`,
+    '  try { $all = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate -ErrorAction Stop) } catch { Start-Sleep -Milliseconds 100; continue };',
+    '  $byPid = @{}; foreach ($p in $all) { $byPid[[int]$p.ProcessId] = $p };',
+    '  $protect = [System.Collections.Generic.HashSet[int]]::new();',
+    '  [void]$protect.Add($PID);',
+    '  $cur = $self;',
+    '  for ($i = 0; $i -lt 64 -and $cur -gt 0; $i++) {',
+    '    if (-not $protect.Add($cur)) { break }',
+    '    if ($byPid.ContainsKey($cur)) { $cur = [int]$byPid[$cur].ParentProcessId } else { break }',
+    '  }',
+    '  $targets = [System.Collections.Generic.HashSet[int]]::new();',
     '  foreach ($p in $all) {',
-    '    $cid = [int]$p.ProcessId; $ppid = [int]$p.ParentProcessId;',
-    '    if ($seen.Contains($ppid) -and -not $seen.Contains($cid) -and -not $protect.Contains($cid)) {',
-    '      if ($null -eq $p.CreationDate -or $p.CreationDate.ToUniversalTime() -ge $cutoff) {',
-    '        [void]$seen.Add($cid); $targets.Add($cid); $grew = $true;',
+    '    $cid = [int]$p.ProcessId;',
+    '    if ($cid -ne $root -and $known.Contains($cid) -and -not $protect.Contains($cid)) {',
+    '      if ($null -eq $p.CreationDate -or $p.CreationDate.ToUniversalTime() -ge $cutoff) { [void]$targets.Add($cid) }',
+    '    }',
+    '  }',
+    '  $grew = $true;',
+    '  while ($grew) {',
+    '    $grew = $false;',
+    '    foreach ($p in $all) {',
+    '      $cid = [int]$p.ProcessId; $ppid = [int]$p.ParentProcessId;',
+    '      if (($known.Contains($ppid) -or $targets.Contains($ppid)) -and -not $targets.Contains($cid) -and $cid -ne $root -and -not $protect.Contains($cid)) {',
+    '        if ($null -eq $p.CreationDate -or $p.CreationDate.ToUniversalTime() -ge $cutoff) {',
+    '          [void]$known.Add($cid); [void]$targets.Add($cid); $grew = $true;',
+    '        }',
     '      }',
     '    }',
     '  }',
+    '  if ($targets.Count -eq 0) { break }',
+    '  foreach ($t in $targets) {',
+    '    Write-Output $t;',
+    '    try { $proc = Get-Process -Id $t -ErrorAction Stop; $proc.Kill(); [void]$proc.WaitForExit(2000) } catch {}',
+    '  }',
+    '  Start-Sleep -Milliseconds 50;',
     '}',
-    'foreach ($t in $targets) { try { $proc = Get-Process -Id $t -ErrorAction Stop; $proc.Kill(); [void]$proc.WaitForExit(1000) } catch {} }',
   ].join(' ');
   return new Promise((resolve) => {
     const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      stdio: 'ignore',
+      stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
     });
+    const reaped = new Set();
+    let carry = '';
     let settled = false;
+    const handleLine = (line) => {
+      const trimmed = line.trim();
+      if (!/^\d+$/.test(trimmed)) return;
+      const pid = Number(trimmed);
+      if (Number.isInteger(pid) && pid > 1) reaped.add(pid);
+    };
     const done = () => {
       if (settled) return;
       settled = true;
       clearTimeout(guard);
-      resolve();
+      if (carry) handleLine(carry);
+      resolve([...reaped]);
     };
     const guard = setTimeout(() => {
       try { ps.kill('SIGKILL'); } catch { /* 已退出 */ }
+      if (ps.stdout && !ps.stdout.destroyed) ps.stdout.destroy();
       done();
-    }, 8000);
+    }, winReapTimeoutMs);
+    ps.stdout.setEncoding('utf8');
+    ps.stdout.on('data', (chunk) => {
+      const text = carry + chunk;
+      const lines = text.split(/\r?\n/);
+      carry = lines.pop() ?? '';
+      for (const line of lines) handleLine(line);
+    });
     ps.once('error', done);
     ps.once('close', done);
   });
+}
+
+export async function reapWin32({
+  childPid,
+  spawnedAtMs,
+  killRoot,
+  waitForExit = null,
+  runTaskkill = runWin32Taskkill,
+  runOrphanReaper = reapWin32Orphans,
+  checkAlive = pidAlive,
+  sendSignal = trySignal,
+  sleep = waitMs,
+}) {
+  const validRoot = Number.isInteger(childPid) && childPid > 1;
+  if (!validRoot) return;
+  let killedTree = false;
+  // 主进程已正常退出后 PID 可能被 Windows 立即复用：此时不再对旧 PID 调 taskkill（避免误杀无关进程，
+  // 也避免 taskkill 返回 0 导致跳过孤儿进程回收），直接按父进程链与创建时间清理残留后代。
+  if (killRoot) {
+    killedTree = runTaskkill(childPid);
+    if (waitForExit) await waitForExit();
+  }
+  const killedPids = new Set();
+  if (!killedTree) {
+    const reaped = await runOrphanReaper(childPid, spawnedAtMs);
+    for (const pid of reaped) {
+      if (Number.isInteger(pid) && pid > 1) killedPids.add(pid);
+    }
+  }
+  const deadline = Date.now() + reapMaxWaitMs;
+  while (Date.now() < deadline) {
+    const stillAlive = [...killedPids].filter((pid) => checkAlive(pid));
+    if (killRoot && checkAlive(childPid)) stillAlive.push(childPid);
+    if (!stillAlive.length) break;
+    for (const pid of stillAlive) sendSignal(pid, 'SIGKILL');
+    await sleep(reapPollMs);
+  }
 }
 
 function collect(plan, timeoutMs, { marker = null, stopContainer = null, onSpawnError = null } = {}) {
@@ -741,9 +812,12 @@ function collect(plan, timeoutMs, { marker = null, stopContainer = null, onSpawn
           waitForExit: killRoot ? waitForExit : null,
         });
       } else {
-        const killedTree = runWin32Taskkill(child.pid);
-        if (killRoot) await waitForExit();
-        if (!killedTree) await reapWin32Orphans(child.pid, spawnedAtMs);
+        await reapWin32({
+          childPid: child.pid,
+          spawnedAtMs,
+          killRoot,
+          waitForExit: killRoot ? waitForExit : null,
+        });
       }
     };
 

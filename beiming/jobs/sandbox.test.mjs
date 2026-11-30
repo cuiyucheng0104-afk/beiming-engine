@@ -14,6 +14,7 @@ import {
   detectSandboxBackend,
   enforceAuthorMode,
   planSandboxExec,
+  reapWin32,
   resolveWorkspace,
   runInWorkspaceSandbox,
   validateContainerSpec,
@@ -1181,14 +1182,21 @@ test('A13-30 退出后清理：正常退出前派生的独立会话后台进程�
     let backgroundPid = null;
     t.after(() => forceKillPid(backgroundPid));
     fs.writeFileSync(path.join(app, 'job.mjs'), [
+      "import fs from 'node:fs';",
       "import path from 'node:path';",
       "import { spawn } from 'node:child_process';",
+      "const ready = path.join(process.env.BEIMING_WORKSPACE, 'ready.signal');",
+      "const trigger = path.join(process.env.BEIMING_WORKSPACE, 'go.signal');",
       "const target = path.join(process.env.BEIMING_WORKSPACE, 'delayed.txt');",
-      'const code = `setTimeout(() => { require("node:fs").writeFileSync(${JSON.stringify(target)}, "delayed"); }, 5000); setTimeout(() => {}, 15000);`;',
+      'const code = `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(ready)}, "ready"); const iv = setInterval(() => { if (fs.existsSync(${JSON.stringify(trigger)})) { fs.writeFileSync(${JSON.stringify(target)}, "delayed"); clearInterval(iv); process.exit(0); } }, 20); setTimeout(() => { clearInterval(iv); }, 30000);`;',
       'try {',
       "  const child = spawn(process.execPath, ['-e', code], { detached: true, stdio: 'ignore' });",
       '  child.unref();',
-      '  console.log(JSON.stringify({ spawned: true, pid: child.pid }));',
+      '  const waitUntil = Date.now() + 5000;',
+      '  while (!fs.existsSync(ready) && Date.now() < waitUntil) {',
+      '    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);',
+      '  }',
+      '  console.log(JSON.stringify({ spawned: true, pid: child.pid, ready: fs.existsSync(ready) }));',
       '} catch (error) {',
       '  console.log(JSON.stringify({ spawned: false, code: error.code }));',
       '}',
@@ -1210,11 +1218,15 @@ test('A13-30 退出后清理：正常退出前派生的独立会话后台进程�
       assert.equal(info.code, 'EPERM');
     } else {
       assert.equal(info.spawned, true, 'portable 夹具应能拉起后台进程以验证回收');
+      assert.equal(info.ready, true, 'portable 夹具后台进程应在主进程退出前已就绪并进入轮询');
       assert.ok(Number.isInteger(backgroundPid) && backgroundPid > 1);
+      assert.equal(isPidAlive(backgroundPid), false, `${cfg.backend}: 返回后后台进程 ${backgroundPid} 应已终止`);
     }
 
-    // 后台进程 5 秒后才写：满载机器与 Windows 上回收进程树要一两秒，1.5 秒的窗口会让清理及时也误报
-    await pause(6000);
+    // 仅在沙箱返回之后再投递触发信号：若后台进程未被收干净，20 ms 轮询会立即落盘 delayed.txt；
+    // 回收慢也不再因为固定墙钟窗口在返回前误写文件。
+    fs.writeFileSync(path.join(own, 'go.signal'), 'go');
+    await pause(300);
     assert.equal(fs.existsSync(path.join(own, 'delayed.txt')), false, `${cfg.backend}: 返回后工作区不应出现延迟写入文件`);
     if (backgroundPid !== null) {
       assert.equal(isPidAlive(backgroundPid), false, `${cfg.backend}: 返回后后台进程 ${backgroundPid} 应已终止`);
@@ -1437,6 +1449,67 @@ test('A13-35 独立 CLI 顶层 await 超时结算：无额外事件循环句柄�
     const leaked = fs.readdirSync(tmpRoot).filter((name) => name.startsWith('bm-sandbox-'));
     assert.deepEqual(leaked, [], `${item.label} 超时收尾后不应在临时目录残留 bm-sandbox-*`);
   }
+});
+
+test('A13-36 Windows 收尾逻辑：正常退出不对旧 PID 调 taskkill、直接走孤儿回收并等待目标退出；超时失败时回退孤儿回收', async () => {
+  // 1) 正常退出（killRoot: false）：不调用 taskkill（防止 PID 复用误杀并跳过孤儿回收），直接调用孤儿回收并确认退净
+  let taskkillCalls = 0;
+  let orphanCalls = 0;
+  const alivePolls = new Map([[9002, 2]]);
+  const signals = [];
+  await reapWin32({
+    childPid: 9001,
+    spawnedAtMs: Date.now(),
+    killRoot: false,
+    runTaskkill: () => {
+      taskkillCalls += 1;
+      return true;
+    },
+    runOrphanReaper: async () => {
+      orphanCalls += 1;
+      return [9002];
+    },
+    checkAlive: (pid) => {
+      const left = alivePolls.get(pid) ?? 0;
+      if (left > 0) {
+        alivePolls.set(pid, left - 1);
+        return true;
+      }
+      return false;
+    },
+    sendSignal: (pid, sig) => {
+      signals.push([pid, sig]);
+      return true;
+    },
+    sleep: async () => {},
+  });
+  assert.equal(taskkillCalls, 0, '主进程已正常退出时不应再按旧 PID 调 taskkill');
+  assert.equal(orphanCalls, 1, '正常退出应走孤儿回收路径');
+  assert.deepEqual(signals, [[9002, 'SIGKILL'], [9002, 'SIGKILL']]);
+  assert.equal(alivePolls.get(9002), 0, '返回前应确认被回收进程已全部退出');
+
+  // 2) 超时强杀（killRoot: true）但 taskkill 失败（根进程刚退出）：回退到孤儿回收并等待退出
+  let timeoutTaskkill = 0;
+  let timeoutWait = 0;
+  let timeoutOrphan = 0;
+  await reapWin32({
+    childPid: 9010,
+    spawnedAtMs: Date.now(),
+    killRoot: true,
+    waitForExit: async () => { timeoutWait += 1; },
+    runTaskkill: () => {
+      timeoutTaskkill += 1;
+      return false;
+    },
+    runOrphanReaper: async () => {
+      timeoutOrphan += 1;
+      return [9011];
+    },
+    checkAlive: () => false,
+    sendSignal: () => true,
+    sleep: async () => {},
+  });
+  assert.deepEqual([timeoutTaskkill, timeoutWait, timeoutOrphan], [1, 1, 1]);
 });
 
 
