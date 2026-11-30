@@ -9,7 +9,7 @@
 //        读 BNE_RT_BIN：运行 <exe> --version 解析版本，与锁比对；算可执行文件 sha256，与锁比对（锁里是 null 记 'unlocked'）
 //   node engine/native/rt.mjs render <场景.json> --out <目录> [--at 秒 | --frames a:b] [--seed N] [--size WxH]
 //        在场景文件所在目录 spawn 外部渲染器（颜色 + 深度 + 物体编号 + 视空间法线，std/final 档），日志原样转出；成功后用 readLayers 核对产物
-//        着色器缓存默认放 ASCII 路径（VORK_CACHE_DIR 的值由本命令设置；路径含非 ASCII 字符时改放文件系统根下的 bne-rt-cache）
+//        着色器缓存默认放 ASCII 路径（VORK_CACHE_DIR 的值由本命令设置；路径含非 ASCII 字符时 Windows 改放文件系统根下、非 Windows 改放系统临时目录下的 bne-rt-cache）
 //
 // 代码里：
 //   resolveRt({ env, cwd, lock }) → { exe, version, platform, binarySha256, lock, entry, verified, versionText }
@@ -21,7 +21,7 @@
 //        校验一帧的四个 PNG 与 meta.json 都在，缺哪个报哪个（exit 4，contract.*）
 // 退出码：0 · 2 用法 · 3 渲染器缺失或不合格 · 4 产物不全 · 1 渲染器非 0 退出 · 124 超时。
 import { access, constants, mkdir, readFile, realpath, stat } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXIT, bind, exitWith, fail, log, runQuick, sha256File, spawnStream, warn } from './cli.mjs';
@@ -114,8 +114,15 @@ function cacheDir(env) {
   const base = process.platform === 'win32' ? env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local') : env.XDG_CACHE_HOME || join(homedir(), '.cache');
   const dir = join(base, 'beiming', 'rt-shader-cache');
   if (!NON_ASCII.test(dir)) return dir;
-  warn(`默认缓存路径含非 ASCII 字符（${dir}），改放 ${parse(process.cwd()).root}bne-rt-cache`);
-  return join(parse(process.cwd()).root, 'bne-rt-cache');
+  let fallback;
+  if (process.platform === 'win32') {
+    fallback = join(parse(process.cwd()).root, 'bne-rt-cache');
+  } else {
+    const t = join(tmpdir(), 'bne-rt-cache');
+    fallback = NON_ASCII.test(t) ? join('/tmp', 'bne-rt-cache') : t;
+  }
+  warn(`默认缓存路径含非 ASCII 字符（${dir}），改放 ${fallback}`);
+  return fallback;
 }
 
 async function cmdStatus() {
@@ -126,7 +133,7 @@ async function cmdStatus() {
 }
 
 async function cmdRender(a, scenePath) {
-  if (a.at !== undefined && a.frames) throw fail(EXIT.USAGE, 'at-frames', '--at 与 --frames 只能给一个');
+  if (a.at != null && a.frames) throw fail(EXIT.USAGE, 'at-frames', '--at 与 --frames 只能给一个');
   const frames = a.frames ? a.frames.split(':').map(Number) : null;
   if (frames && !(frames.length === 2 && frames.every(Number.isInteger) && frames[0] >= 0 && frames[1] >= frames[0])) throw fail(EXIT.USAGE, 'frames', `--frames 要写成 起始:结束（整数，含两端），收到 ${a.frames}`);
   const scene = resolve(scenePath);
@@ -166,7 +173,7 @@ export const command = defineCommand({
     frames: { type: 'string', arg: '<a:b>', describe: 'render：整段渲染，帧号含两端' },
     seed: { type: 'integer', arg: '<N>', describe: 'render：随机种子（默认 42）' },
     size: { type: 'string', arg: '<WxH>', describe: 'render：覆盖场景里的分辨率' },
-    timeout: { type: 'integer', arg: '<秒>', describe: 'render：超时（默认 1800）' },
+    timeout: { type: 'integer', arg: '<秒>', min: 1, describe: 'render：超时（默认 1800）' },
   },
   exitCodes: { 0: '成功', 1: '渲染器非 0 退出', 2: '用法错误', 3: '渲染器缺失、版本或哈希不符', 4: '产物不全', 124: '超时' },
   examples: ['node engine/native/rt.mjs status', 'node engine/native/rt.mjs render scene.json --out out/rt/shot --at 0'],
