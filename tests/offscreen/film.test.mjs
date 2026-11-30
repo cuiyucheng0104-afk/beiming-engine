@@ -74,3 +74,117 @@ test('draw 画了内容又返回 false：本帧不叠图，下一帧先清画布
     assert.deepEqual(f2(5), [0, 255, 0]);
   } finally { host.dispose(); }
 });
+
+test('显示层每帧清屏前重置 2D 状态并隔离 draw 的状态变更：漏 restore、异常与变换/裁剪/透明度修改不污染下一帧', async t => {
+  let createFilm;
+  try {
+    await (await import('../../engine/offscreen/canvas.mjs')).loadCanvas();
+    ({ createFilm } = await import('../../engine/offscreen/film.mjs'));
+  } catch (e) { if (String(e.code).startsWith('env.')) return t.skip(`离屏 Canvas 不可用：${e.message}`); throw e; }
+
+  const makeMockEnv = () => {
+    const THREE = {
+      PCFShadowMap: 1,
+      NoToneMapping: 0,
+      RGBAFormat: 1023,
+      NoColorSpace: '',
+      NearestFilter: 1003,
+      DataTexture: class DataTexture {
+        constructor(_data, width, height) { this.image = { width, height }; }
+        dispose() {}
+      },
+    };
+    const TSL = {
+      texture: () => ({ load: () => ({ rgb: {}, a: { mul: () => ({}) } }) }),
+      ivec2: () => ({}),
+      vec4: () => ({}),
+      mix: () => ({}),
+      screenCoordinate: { xy: {} },
+      sRGBTransferEOTF: () => ({}),
+      uniform: v => ({ value: v }),
+    };
+    const renderer = { toneMapping: 0, shadowMap: { enabled: false, type: 0 } };
+    const pipeline = () => ({ render() {} });
+    const look = { node: { rgb: {} }, output: {}, render() {}, dispose() {} };
+    const shot = { scene: {}, camera: {}, update() {}, look: () => ({}) };
+    return { THREE, TSL, renderer, pipeline, look, shot };
+  };
+
+  const W = 16, H = 8;
+  const pxAt = (ctx, x, y) => Array.from(ctx.getImageData(x, y, 1, 1).data);
+
+  // 1. 第 0 帧留变换/裁剪/透明度/合成模式且漏配对 restore()，第 1 帧必须干净清屏并以默认 2D 状态绘制
+  const env1 = makeMockEnv();
+  const film1 = await createFilm({ THREE: env1.THREE, TSL: env1.TSL, renderer: env1.renderer, pipeline: env1.pipeline, width: W, height: H });
+  const work1 = film1.work({
+    dur: 3 / 24, fps: 24, look: env1.look,
+    shots: [{ id: 'S1', in: 0, out: 3, shot: env1.shot }],
+    draw(ctx, _t, _shot, sctx) {
+      if (sctx.localFrame === 0) {
+        ctx.fillStyle = '#ff0000';
+        ctx.fillRect(0, 0, 1, 1);
+        ctx.translate(8, 0);
+        ctx.globalAlpha = 0.25;
+        ctx.globalCompositeOperation = 'destination-over';
+        ctx.beginPath();
+        ctx.rect(0, 0, 2, 2);
+        ctx.clip();
+        ctx.save();   // 刻意漏掉 restore()
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, 1, 1);
+      } else if (sctx.localFrame === 1) {
+        ctx.fillStyle = '#00ff00';
+        ctx.fillRect(2, 2, 1, 1);
+      }
+    },
+  });
+  work1.render(0);
+  work1.render(1);
+  assert.deepEqual(pxAt(film1.ctx, 0, 0), [0, 0, 0, 0], '上一帧遗留的变换与裁剪不得阻止清屏');
+  assert.deepEqual(pxAt(film1.ctx, 8, 0), [0, 0, 0, 0], '上一帧绘制的内容必须全部清净');
+  assert.deepEqual(pxAt(film1.ctx, 2, 2), [0, 255, 0, 255], '下一帧必须在默认变换、透明度 1、无裁剪下绘制');
+
+  // 与直接随机跳到第 1 帧逐像素一致（随机抽帧确定性）
+  const envRef = makeMockEnv();
+  const filmRef = await createFilm({ THREE: envRef.THREE, TSL: envRef.TSL, renderer: envRef.renderer, pipeline: envRef.pipeline, width: W, height: H });
+  const workRef = filmRef.work({
+    dur: 3 / 24, fps: 24, look: envRef.look,
+    shots: [{ id: 'S1', in: 0, out: 3, shot: envRef.shot }],
+    draw(ctx, _t, _shot, sctx) {
+      if (sctx.localFrame === 1) {
+        ctx.fillStyle = '#00ff00';
+        ctx.fillRect(2, 2, 1, 1);
+      }
+    },
+  });
+  workRef.render(1);
+  assert.deepEqual(
+    Array.from(film1.ctx.getImageData(0, 0, W, H).data),
+    Array.from(filmRef.ctx.getImageData(0, 0, W, H).data),
+    '顺序渲染第 1 帧必须与直接跳帧渲染逐像素一致',
+  );
+
+  // 2. draw 绘制并改状态后抛错，下一帧仍须清屏且恢复默认状态
+  const env2 = makeMockEnv();
+  const film2 = await createFilm({ THREE: env2.THREE, TSL: env2.TSL, renderer: env2.renderer, pipeline: env2.pipeline, width: W, height: H });
+  const work2 = film2.work({
+    dur: 2 / 24, fps: 24, look: env2.look,
+    shots: [{ id: 'S1', in: 0, out: 2, shot: env2.shot }],
+    draw(ctx, _t, _shot, sctx) {
+      if (sctx.localFrame === 0) {
+        ctx.fillStyle = '#ff0000';
+        ctx.fillRect(0, 0, 1, 1);
+        ctx.translate(6, 0);
+        ctx.globalAlpha = 0.2;
+        ctx.save();
+        throw new Error('simulated draw failure');
+      }
+      ctx.fillStyle = '#0000ff';
+      ctx.fillRect(3, 3, 1, 1);
+    },
+  });
+  assert.throws(() => work2.render(0), /simulated draw failure/);
+  work2.render(1);
+  assert.deepEqual(pxAt(film2.ctx, 0, 0), [0, 0, 0, 0], '抛错帧已绘制像素在下一帧仍应被清空');
+  assert.deepEqual(pxAt(film2.ctx, 3, 3), [0, 0, 255, 255], '抛错帧修改的 2D 状态不得泄漏到下一帧');
+});
