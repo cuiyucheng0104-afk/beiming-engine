@@ -301,7 +301,7 @@ pub struct Material {
     pub name: String,
     pub params: Params,
     pub pattern: Vec<Node>,
-    /// 节点图（nodegraph.rs）。场景包契约还没有这一段，清单里读不出来（恒为 None）；现在只由测试直接填。
+    /// 节点图（场景包契约 3.5「节点图」；表示与编译见 nodegraph.rs）。与 `pattern` 不同时出现。
     pub graph: Option<crate::nodegraph::Graph>,
 }
 
@@ -716,7 +716,7 @@ fn value_name(v: &Value, at: &str) -> R<String> {
 
 fn material(v: &Value, at: &str) -> R<Material> {
     let o = object(v, at)?;
-    only(o, at, &["name", "closure", "params", "pattern"])?;
+    only(o, at, &["name", "closure", "params", "pattern", "graph"])?;
     let name = nonempty(need(o, at, "name")?, &join(at, "name"))?.to_string();
     let closure = string(need(o, at, "closure")?, &join(at, "closure"))?;
     if !["surface", "toon", "emission", "transparent"].contains(&closure) {
@@ -769,7 +769,12 @@ fn material(v: &Value, at: &str) -> R<Material> {
     if closure != "surface" {
         return Err(fail(UNSUPPORTED, &join(at, "closure"), format!("材质 {name} 的闭包 {closure}：契约还没登记它的参数，这个读入器不收")));
     }
-    Ok(Material { name, params: p, pattern, graph: None })
+    let graph = match o.get("graph") {
+        Some(_) if !pattern.is_empty() => return Err(fail(UNSUPPORTED, &join(at, "graph"), format!("材质 {name} 同时带图案节点与节点图，内核只求值其中一样"))),
+        Some(g) => Some(crate::nodegraph::Graph::parse(g, &join(at, "graph"))?),
+        None => None,
+    };
+    Ok(Material { name, params: p, pattern, graph })
 }
 
 fn pattern_node(v: &Value, at: &str) -> R<Node> {
@@ -1517,9 +1522,6 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
     for (i, m) in p.materials.iter().enumerate() {
         let Some(g) = &m.graph else { continue };
         let at = format!("materials[{i}].graph");
-        if !m.pattern.is_empty() {
-            return Err(fail(UNSUPPORTED, &at, format!("材质 {} 同时带图案节点与节点图，内核只求值其中一样", m.name)).into());
-        }
         let body = crate::nodegraph::compile(g, &m.name, &at)?;
         if let Some(&slot) = sc.retained.materials.get(&(1 + i as u32)) {
             sc.graphs.push((slot, body));
@@ -1911,7 +1913,7 @@ mod tests {
 
     /// 节点图端到端（要显卡，没有就跳过）：一张算出常数的图渲出来，与把那几个常数直接写进材质参数的包逐字节相同；
     /// 拿掉图、参数不动就不同（图确实改了材质）。图里的数都取二进制下精确的，两边的浮点结果相同。
-    /// 没有节点图的包编出的内核不带节点图的代码；带了图而又带图案节点的材质不收。
+    /// 没有节点图的包编出的内核不带节点图的代码；清单里的 graph 读得出来，带了图而又带图案节点的材质读入时就不收。
     #[test]
     fn a_node_graph_that_computes_constants_renders_like_those_constants() {
         let graph = serde_json::json!({
@@ -1936,10 +1938,14 @@ mod tests {
         assert!(some.graph_functions.contains("fn svm_math(") && some.graph_functions.contains("fn node_graph_0(") && some.graph_dispatch.contains("node_graph_0(sd, r.inputs)"));
         assert_ne!(none.hash, some.hash);
 
-        let mut both = graphed.clone();
-        both.materials[0].pattern = vec![Node::Bevel { radius: 0.01, samples: 4 }];
-        let e = build(&both, 0, (64, 32), None, &presets(), None).err().unwrap();
-        assert_eq!(e.downcast_ref::<PackError>().unwrap().code, UNSUPPORTED);
+        let m = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({ "name": "m", "closure": "surface", "params": { "baseColor": [0.5, 0.5, 0.5], "metallic": 0.0, "roughness": 0.5 }, "graph": graph });
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            material(&v, "materials[0]")
+        };
+        assert_eq!(m(serde_json::json!({})).unwrap().graph, graphed.materials[0].graph, "清单里的 graph 读出来就是这张图");
+        let e = m(serde_json::json!({ "pattern": [{ "node": "bevel", "radius": 0.01, "samples": 4, "out": "normal" }] })).unwrap_err();
+        assert_eq!((e.code, e.at.as_str()), (UNSUPPORTED, "materials[0].graph"));
 
         let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
             Ok(g) => g,

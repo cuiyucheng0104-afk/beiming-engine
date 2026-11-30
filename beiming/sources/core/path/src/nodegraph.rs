@@ -4,7 +4,7 @@
 //! （shader.wgsl 的 `ShaderInputs`）。节点怎么编全在能力表 `../../node-caps.json` 里：每种节点的选项、输入、输出与
 //! 调哪个 WGSL 函数（`../../shaders/svm.wgsl`，照 Cycles 移植）。这里只做读入、校验、定次序、换类型、填模板。
 //!
-//! 节点图的表示（场景包契约还没有这一段，现在只由测试夹具给）：
+//! 节点图的表示（场景包契约 3.5「节点图」，材质上的可选字段 `graph`）：
 //! ```json
 //! { "nodes": [ { "id": "n", "type": "math", "operation": "multiply_add", "clamp": false,
 //!                "inputs": { "a": { "node": "m", "output": "result" }, "b": 0.14, "c": 0.26 } } ],
@@ -94,6 +94,9 @@ impl Graph {
             let nat = format!("{at}.nodes[{i}]");
             let n = object(n, &nat)?;
             let mut node = Node { id: text(n.get("id"), &format!("{nat}.id"))?, kind: text(n.get("type"), &format!("{nat}.type"))?, options: BTreeMap::new(), inputs: BTreeMap::new() };
+            if !n.contains_key("inputs") {
+                return Err(fail(BAD_VALUE, &format!("{nat}.inputs"), "必须有 inputs（没有输入的节点写空对象）"));
+            }
             for (k, v) in n {
                 match k.as_str() {
                     "id" | "type" => {}
