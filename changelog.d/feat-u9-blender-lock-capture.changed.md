@@ -1,0 +1,1 @@
+- Blender 5.2.3 哈希锁（U9）回填 `linux-x64`：`tools/env/spec.json` 登记主可执行文件 sha256 与据以核对的官方发行包摘要（官方包、5090 标准答案机、云端机器三处逐位一致）。在 Linux 上装了官方 5.2.3 的机器，`npm run env:doctor` 的 `blender.runtime` 从告警变为通过；`darwin-arm64`、`win32-x64` 仍待真机采集。对作品画面无影响。

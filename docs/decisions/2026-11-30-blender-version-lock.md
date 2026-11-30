@@ -9,7 +9,7 @@
 ## 当前双机与历史构建档漂移盘点
 
 1. **主力开发机（macOS arm64）**：当前实机安装为 **Blender 5.2.0 LTS**，与目标主锁 **5.2.3 LTS** 存在 3 个修订号漂移；[`beiming/sources/core/chassis/oidn-lock.json`](../../beiming/sources/core/chassis/oidn-lock.json) 中 `darwin-arm64` 段目前亦对应 Blender 5.2.0 自带的 OIDN 2.5.0 动态库。
-2. **Linux RTX 5090 标准答案机（linux-x64）**：已运行 **Blender 5.2.3 LTS**，核心内核移植与第 2 级白炉/成像对拍均以 Cycles（Blender 5.2.3）为参考；`oidn-lock.json` 的 `linux-x64` 段已对应该版本自带的 OIDN 2.5.0 动态库，但 Blender 主可执行文件本身的 SHA-256 尚未实采回填进 `tools/env/spec.json`。
+2. **Linux RTX 5090 标准答案机（linux-x64）**：已运行 **Blender 5.2.3 LTS**，核心内核移植与第 2 级白炉/成像对拍均以 Cycles（Blender 5.2.3）为参考；`oidn-lock.json` 的 `linux-x64` 段已对应该版本自带的 OIDN 2.5.0 动态库，Blender 主可执行文件的 SHA-256 已于 2026-12-01 实采并回填 `tools/env/spec.json`：`b8b07a19…3431`（174,261,472 字节）。核对过程：从官方地址下载 `blender-5.2.3-linux-x64.tar.xz`，压缩包摘要与官方 `blender-5.2.3.sha256` 一致（`78486c01…8eec`）；解压后的可执行文件摘要、以及排除 `__pycache__` 的安装目录摘要（`67dc35f0…b823`，5671 项），与 5090 上在用的那份安装逐位相同。也就是说 5090 上那份来源不明的安装就是官方发行包原样。
 3. **4.5.x 历史参考版本分歧**：原 U9 / L28 规划将 `4.5.11` 记为 01 重制片第 7 级历史参考版本；而 `#270` 合入的 RTX 5090 OIDN 2.3.3 构建档（`oidn-lock.json` 的 `oidn23` 段）实际链接的是 **Blender 4.5.16** 自带的 OIDN 2.3.3（且 macOS 侧未安装 Blender 4.5）。两处口径尚未合并对齐，现保留在 `spec.json` 的 `blender.legacyReference` 中等待用户拍板。
 
 ## 核对规则与非阻断边界
@@ -28,4 +28,8 @@
 
 1. **升级 macOS 开发机**：将本机 macOS arm64 的 Blender 从 `5.2.0 LTS` 升级至 `5.2.3 LTS`，并同步复核 `beiming/sources/core/chassis/oidn-lock.json` 的 `darwin-arm64` 段。
 2. **用户拍板 4.5.x 历史参考口径**：明确 01 重制片第 7 级历史参考继续保留 `4.5.11`、统一对齐到 `#270` 实机已用的 `4.5.16`，还是区分两者用途并行登记。
-3. **真机实采并回填 SHA-256**：在 `darwin-arm64`（升级至 5.2.3 后）、`linux-x64`（RTX 5090 标准答案机）及后续 `win32-x64` 工作站运行 `node tools/env/doctor.mjs --quick --json` 获取实机 `blender.runtime.data.sha256`，核对官方发行包后回填 `tools/env/spec.json` 的 `blender.knownBinaries`（更新 `sha256`、`status: "verified"`、`recordedAt`），待用户确认后将本草案转为生效。
+3. **真机实采并回填 SHA-256**（`linux-x64` 已于 2026-12-01 完成，见上面第 2 条；其余两个平台仍待办）：在 `darwin-arm64`（升级至 5.2.3 后）及后续 `win32-x64` 工作站运行 `node tools/env/doctor.mjs --quick --json` 获取实机 `blender.runtime.data.sha256`，核对官方发行包后回填 `tools/env/spec.json` 的 `blender.knownBinaries`（更新 `sha256`、`status: "verified"`、`recordedAt`），待用户确认后将本草案转为生效。
+   届时实采值应当等于下面两个取自官方发行包的摘要（2026-12-01 下载，压缩包摘要已与官方 `blender-5.2.3.sha256` 核对；因为还没有真机核对，暂不写进 `spec.json`）：
+   - `win32-x64`：`blender-5.2.3-windows-x64.zip` 里的 `blender.exe`，`e546b2a0d81ae19bd5b306b668733102d91d23db2e2be02d68b7ecbe548af0a1`（113,041,880 字节）。
+   - `darwin-arm64`：`blender-5.2.3-macos-arm64.dmg` 里的 `Blender.app/Contents/MacOS/Blender`，`de1e04556f03716d25682dd01cc776d94e512f7ff8673049a486c3e8b7f9b619`（182,930,560 字节）。
+   不相等就说明那台机器装的不是官方发行包原样，先查清再回填。

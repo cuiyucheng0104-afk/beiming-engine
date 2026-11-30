@@ -180,7 +180,7 @@
       "note": "01 重制片第 7 级参考；另 5090 OIDN 2.3.3 构建档现用 4.5.16，待用户拍板是否合并对齐"
     },
     "knownBinaries": {
-      "$comment": "各平台 Blender 5.2.3 主可执行文件的 sha256，按「平台-架构」登记（process.platform-os.arch()）。未真机实采前保持 sha256: null 与 status: pending-capture；doctor 版本一致时告警，实采后再回填。",
+      "$comment": "各平台 Blender 5.2.3 主可执行文件的 sha256，按「平台-架构」登记（process.platform-os.arch()）。未真机实采前保持 sha256: null 与 status: pending-capture；doctor 版本一致时告警，实采后再回填。已回填的条目 status 为 verified，package 记下据以核对的官方发行包文件名与官方 .sha256 里的摘要（https://download.blender.org/release/Blender5.2/blender-5.2.3.sha256）。",
       "darwin-arm64": {
         "version": "5.2.3",
         "sha256": null,
@@ -189,9 +189,13 @@
       },
       "linux-x64": {
         "version": "5.2.3",
-        "sha256": null,
-        "status": "pending-capture",
-        "recordedAt": null
+        "sha256": "b8b07a190fb25db76aae6de08dbc6c2b3d64e22e82bed6ba90de9545859f3431",
+        "status": "verified",
+        "recordedAt": "2026-12-01",
+        "package": {
+          "file": "blender-5.2.3-linux-x64.tar.xz",
+          "sha256": "78486c018b4443efe5e75ab54c290ed8c15abafd249b862c2c9ce2530a918eec"
+        }
       },
       "win32-x64": {
         "version": "5.2.3",

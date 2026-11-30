@@ -46,7 +46,7 @@ function makeStub({ name = IS_WIN ? 'blender.cmd' : 'blender', stdout = 'Blender
   return { dir, bin, real, sha };
 }
 
-test('spec.json：登记 blender 主锁（5.2.3、三角色、pending-capture 不编造哈希）与 BEIMING_BLENDER 变量', () => {
+test('spec.json：登记 blender 主锁（5.2.3、三角色、未实采保持 pending-capture、已回填带官方发行包）与 BEIMING_BLENDER 变量', () => {
   const spec = C.loadSpec(ROOT);
   assert.ok(spec.blender, 'spec.json 缺少 blender 段');
   assert.equal(spec.blender.version, '5.2.3');
@@ -57,10 +57,22 @@ test('spec.json：登记 blender 主锁（5.2.3、三角色、pending-capture �
     const entry = spec.blender.knownBinaries?.[plat];
     assert.ok(entry, `knownBinaries 缺少 ${plat}`);
     assert.equal(entry.version, '5.2.3');
-    assert.equal(entry.sha256, null, `${plat} 未实采前不得编造 sha256`);
-    assert.equal(entry.status, 'pending-capture');
-    assert.equal(entry.recordedAt, null);
+    if (entry.sha256 === null) {
+      // 未实采：三个字段一起保持待采集，不得只填一半
+      assert.equal(entry.status, 'pending-capture', `${plat} 未实采前 status 必须是 pending-capture`);
+      assert.equal(entry.recordedAt, null);
+      assert.equal(entry.package, undefined, `${plat} 未实采前不得登记发行包`);
+    } else {
+      // 已回填：摘要是 64 位小写十六进制，并带上据以核对的官方发行包，不得编造
+      assert.match(entry.sha256, /^[0-9a-f]{64}$/, `${plat} 的 sha256 格式不对`);
+      assert.equal(entry.status, 'verified');
+      assert.match(entry.recordedAt || '', /^\d{4}-\d{2}-\d{2}$/);
+      assert.match(entry.package?.file || '', /^blender-5\.2\.3-/, `${plat} 已回填就要写明核对所用的官方发行包`);
+      assert.match(entry.package?.sha256 || '', /^[0-9a-f]{64}$/);
+    }
   }
+  // linux-x64 已于 2026-12-01 在 5090 与官方发行包上核实，不得退回待采集
+  assert.equal(spec.blender.knownBinaries['linux-x64'].status, 'verified');
   for (const osKey of ['darwin', 'win32', 'linux']) {
     assert.match(spec.blender.fix?.[osKey] || '', /5\.2\.3/);
     assert.match(spec.blender.fix?.[osKey] || '', /BEIMING_BLENDER/);
