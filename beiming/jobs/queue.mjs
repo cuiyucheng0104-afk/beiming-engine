@@ -56,6 +56,8 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
   const workspace = openWorkspace(dir);
   const jobFile = id => workspace.resolve(`jobs/${checkJobId(id)}/job.json`);
   const ledgerFile = () => workspace.resolve('jobs/ledger.jsonl');
+  // 上级锁 jobs/.rotate.lock：它在作业目录外面，不随目录轮换走。轮换作业目录的一方先取这把锁再改名，领取回滚在同一把锁里核验并删除。
+  const rotationLockFile = () => workspace.resolve('jobs/.rotate');
   const ownerFileIn = (jobDir, attempt, generation) => path.join(jobDir, `attempt-${attempt}.owner-${generation}`);
   const parseOwnerPid = text => Number(text.trim().split(/\s+/)[0]);
 
@@ -195,8 +197,11 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         }
       };
       const rollback = () => {
-        const mine = locateOwned(path.join(lastDir, ownerName), isMine);
-        if (mine) fs.rmSync(mine, { force: true, maxRetries: 5, retryDelay: 10 });
+        withFileLock(rotationLockFile(), lockedRotate => {
+          const baseDir = path.join(path.dirname(lockedRotate()), path.basename(lastDir));
+          const mine = locateOwned(path.join(baseDir, ownerName), isMine);
+          if (mine) fs.rmSync(mine, { force: true, maxRetries: 5, retryDelay: 10 });
+        }, 10_000, '作业目录轮换');
       };
       try {
         if (readLockedJob(job.id, locked).events.length !== job.events.length) {

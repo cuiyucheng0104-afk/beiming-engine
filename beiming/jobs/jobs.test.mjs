@@ -8,6 +8,7 @@ import test from 'node:test';
 import { loadQueue, openWorkspace, replayJob, Scheduler } from './index.mjs';
 
 const api = new URL('./index.mjs', import.meta.url).href;
+const ledgerApi = new URL('./ledger.mjs', import.meta.url).href;
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jobs-test-'));
@@ -1006,6 +1007,124 @@ test('取消、重放与抢占落盘前抛错时回滚本进程领取文件，�
     });
     assert.throws(() => queue.cancelJob(job.id), { code: 'ENOSPC' });
     assert.equal(fs.readFileSync(ownerFile, 'utf8'), foreignToken);
+  }
+});
+
+test('领取回滚与目录轮换共用上级锁，核验与删除之间注入轮换时不误删新目录里的他人领取文件', { timeout: 30_000 }, async t => {
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  const waitMs = ms => Atomics.wait(sleeper, 0, 0, ms);
+
+  // 1. 在 UUID 核验与 rmSync 删除之间触发跨进程目录轮换（双方共用 jobs/.rotate.lock）
+  {
+    const { workspace, queue, enqueue } = queueFixture(t);
+    const job = enqueue({ id: 'j-rot' });
+    const jobsDir = workspace.resolve('jobs');
+    const curDir = path.join(jobsDir, job.id);
+    const retiredDir = path.join(jobsDir, `${job.id}-retired`);
+    const incomingDir = path.join(jobsDir, `${job.id}-incoming`);
+    const foreignToken = '999999 foreign-owner-token\n';
+
+    fs.mkdirSync(incomingDir);
+    fs.copyFileSync(path.join(curDir, 'job.json'), path.join(incomingDir, 'job.json'));
+    fs.writeFileSync(path.join(incomingDir, 'attempt-1.owner-1'), foreignToken);
+
+    const link = path.join(workspace.resolve('intermediate'), job.id);
+    fs.symlinkSync(workspace.resolve('assets'), link);
+
+    const coordDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jobs-rot-coord-'));
+    t.after(() => fs.rmSync(coordDir, { recursive: true, force: true }));
+    const triggerFile = path.join(coordDir, 'trigger');
+    const attemptingFile = path.join(coordDir, 'attempting');
+    const doneFile = path.join(coordDir, 'done');
+
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { withFileLock } from ${JSON.stringify(ledgerApi)};
+      const [jobsDir, curDir, retiredDir, incomingDir, triggerFile, attemptingFile, doneFile] = process.argv.slice(1);
+      const sleeper = new Int32Array(new SharedArrayBuffer(4));
+      process.stdout.write('ready');
+      for (let i = 0; i < 2000 && !fs.existsSync(triggerFile); i += 1) {
+        Atomics.wait(sleeper, 0, 0, 5);
+      }
+      if (!fs.existsSync(triggerFile)) process.exit(2);
+      fs.writeFileSync(attemptingFile, '1');
+      withFileLock(path.join(jobsDir, '.rotate'), () => {
+        fs.renameSync(curDir, retiredDir);
+        fs.renameSync(incomingDir, curDir);
+      }, 10_000, '作业目录轮换');
+      fs.writeFileSync(doneFile, '1');
+    `, jobsDir, curDir, retiredDir, incomingDir, triggerFile, attemptingFile, doneFile], { stdio: ['ignore', 'pipe', 'pipe'] });
+    t.after(() => child.kill());
+    const exited = once(child, 'exit');
+    await Promise.race([once(child.stdout, 'data'), exited.then(([code]) => assert.fail(`轮换子进程提前退出 ${code}`))]);
+
+    const realRm = fs.rmSync;
+    let hooked = false;
+    let sawRotatedBeforeRm = false;
+    const rmMock = t.mock.method(fs, 'rmSync', (target, opts) => {
+      if (!hooked && String(target) === path.join(curDir, 'attempt-1.owner-1')) {
+        hooked = true;
+        fs.writeFileSync(triggerFile, 'go');
+        for (let i = 0; i < 400 && !fs.existsSync(attemptingFile); i += 1) waitMs(5);
+        for (let i = 0; i < 15 && !fs.existsSync(doneFile); i += 1) waitMs(10);
+        sawRotatedBeforeRm = fs.existsSync(doneFile);
+      }
+      return realRm(target, opts);
+    });
+
+    try {
+      assert.throws(() => queue.cancelJob(job.id), { code: 'contract.bad-path' });
+    } finally {
+      rmMock.mock.restore();
+    }
+
+    assert.deepEqual(await exited, [0, null]);
+    assert.equal(hooked, true, '应拦截到核验与删除之间的窗口');
+    assert.equal(fs.existsSync(attemptingFile), true, '轮换子进程应已到达上级锁入口');
+    assert.equal(fs.existsSync(doneFile), true, '上级锁释放后目录轮换应顺利完成');
+    assert.equal(fs.existsSync(path.join(curDir, 'attempt-1.owner-1')), true, '新目录里其他进程的领取文件不得被误删');
+    assert.equal(fs.readFileSync(path.join(curDir, 'attempt-1.owner-1'), 'utf8'), foreignToken);
+    assert.equal(fs.existsSync(path.join(retiredDir, 'attempt-1.owner-1')), false, '旧目录里本进程的领取文件应已回滚删除');
+    assert.equal(sawRotatedBeforeRm, false, '持上级锁期间目录轮换必须被阻塞至回滚删除之后');
+    assert.equal(fs.existsSync(path.join(jobsDir, '.rotate.lock')), false, '上级锁应已释放');
+  }
+
+  // 2. 目录在进入回滚前已完成轮换时，回滚仍持上级锁精准删除旧目录里的本进程领取文件并保全原路径新标记
+  {
+    const { workspace, queue, enqueue } = queueFixture(t);
+    const job = enqueue({ id: 'j-prerot' });
+    const jobsDir = workspace.resolve('jobs');
+    const curDir = path.join(jobsDir, job.id);
+    const retiredDir = path.join(jobsDir, `${job.id}-retired`);
+    const incomingDir = path.join(jobsDir, `${job.id}-incoming`);
+    const foreignToken = '888888 incoming-owner-token\n';
+
+    fs.mkdirSync(incomingDir);
+    fs.copyFileSync(path.join(curDir, 'job.json'), path.join(incomingDir, 'job.json'));
+    fs.writeFileSync(path.join(incomingDir, 'attempt-1.owner-1'), foreignToken);
+
+    const jobFilePath = queue.jobFile(job.id);
+    const realRename = fs.renameSync;
+    let rotated = false;
+    const renameMock = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (!rotated && to === jobFilePath) {
+        rotated = true;
+        realRename(curDir, retiredDir);
+        realRename(incomingDir, curDir);
+        throw Object.assign(new Error('模拟轮换后落盘失败'), { code: 'ENOSPC' });
+      }
+      return realRename(from, to);
+    });
+    try {
+      assert.throws(() => queue.cancelJob(job.id), { code: 'ENOSPC' });
+    } finally {
+      renameMock.mock.restore();
+    }
+    assert.equal(rotated, true);
+    assert.equal(fs.readFileSync(path.join(curDir, 'attempt-1.owner-1'), 'utf8'), foreignToken);
+    assert.equal(fs.existsSync(path.join(retiredDir, 'attempt-1.owner-1')), false);
+    assert.equal(fs.existsSync(path.join(jobsDir, '.rotate.lock')), false);
   }
 });
 
