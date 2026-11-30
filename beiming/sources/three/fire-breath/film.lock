@@ -1,0 +1,360 @@
+{
+  "assets": {},
+  "cards": {
+    "atmo.height-fog": {
+      "impl": [
+        "source:three"
+      ],
+      "sha256": "72748f656f90670139db73b954dfbb651576d020534fda9f87bb855aae38b385",
+      "verified": {
+        "gpu": "apple-m5-pro",
+        "host": "page",
+        "level": "measured",
+        "source": "0.187.0"
+      },
+      "version": "1.0.0"
+    },
+    "comp.display": {
+      "from": "style.view",
+      "impl": [
+        "comp"
+      ],
+      "sha256": "b05061bb04c65ddfea6c638140ca78f6938b635dab8fb8f07b03015f1817acb4",
+      "verified": {
+        "gpu": "none",
+        "host": "node",
+        "level": "measured",
+        "source": "24.13.1"
+      },
+      "version": "1.0.0"
+    },
+    "deliver.encode": {
+      "from": "delivery",
+      "impl": [
+        "comp"
+      ],
+      "sha256": "db4a08f70546181a5306f0110930a3021e4141752189cb024018cbb36b0a8f78",
+      "verified": {
+        "gpu": "none",
+        "host": "node",
+        "level": "measured",
+        "source": "24.13.1"
+      },
+      "version": "1.0.0"
+    },
+    "fx.breath": {
+      "impl": [
+        "data",
+        "source:three"
+      ],
+      "sha256": "640b0337efff56e78ca8e378a66732c03c5feafa642acfec5ac54be233d21728",
+      "verified": {
+        "gpu": "apple-m5-pro",
+        "host": "page",
+        "level": "measured",
+        "source": "0.187.0"
+      },
+      "version": "1.0.0"
+    },
+    "fx.post-state": {
+      "impl": [
+        "data"
+      ],
+      "sha256": "28e307f2c8a1f3659e10dfd080626c3ea48dbf306dbb8c4fda9314d2101db840",
+      "verified": {
+        "gpu": "none",
+        "host": "kernel-eval",
+        "level": "measured",
+        "source": "0.1.0"
+      },
+      "version": "1.0.0"
+    },
+    "light.emit-pool": {
+      "impl": [
+        "data",
+        "source:three"
+      ],
+      "sha256": "d2a20c6c07b965822a8237b9bbdfcf8cc85ca30f76864bd6dc595b9262ec27f0",
+      "verified": {
+        "gpu": "apple-m5-pro",
+        "host": "page",
+        "level": "measured",
+        "source": "0.187.0"
+      },
+      "version": "1.0.0"
+    },
+    "motion.impulse": {
+      "impl": [
+        "data"
+      ],
+      "sha256": "fefd3f281a33464fc3dd893fc45fbc2cf5c44545bf8b168bef7b853712ec35b4",
+      "verified": {
+        "gpu": "none",
+        "host": "kernel-eval",
+        "level": "measured",
+        "source": "0.1.0"
+      },
+      "version": "1.0.0"
+    },
+    "motion.roll-bank": {
+      "impl": [
+        "data"
+      ],
+      "sha256": "bb297cb5764f83dd17c2d4bf92f8afa9657dc0be50edfdc5ca1f71aef95ac005",
+      "verified": {
+        "gpu": "none",
+        "host": "kernel-eval",
+        "level": "measured",
+        "source": "0.1.0"
+      },
+      "version": "1.0.0"
+    },
+    "motion.sweep-body": {
+      "impl": [
+        "data"
+      ],
+      "sha256": "0a1854954e443b29a8fb9f303f378229b24eb49c1d089221ea45bb096250742b",
+      "verified": {
+        "gpu": "none",
+        "host": "kernel-eval",
+        "level": "measured",
+        "source": "0.1.0"
+      },
+      "version": "1.0.0"
+    },
+    "motion.swim": {
+      "impl": [
+        "data"
+      ],
+      "sha256": "b32775dbc69503484a306f0a9decdf1a539cd9b7c483333b0e1df3a02c2c956b",
+      "verified": {
+        "gpu": "none",
+        "host": "kernel-eval",
+        "level": "measured",
+        "source": "0.1.0"
+      },
+      "version": "1.0.0"
+    },
+    "particle.minpx": {
+      "impl": [
+        "source:three"
+      ],
+      "sha256": "e9b8933cd6ab9d4345bd16abae37837f68f953bacaea8513e606f12ff0d5c2b7",
+      "verified": {
+        "gpu": "apple-m5-pro",
+        "host": "page",
+        "level": "measured",
+        "source": "0.187.0"
+      },
+      "version": "1.0.0"
+    },
+    "particle.premult": {
+      "impl": [
+        "source:three"
+      ],
+      "sha256": "f7e95a07f66970bcadd145e2eb78d588f6eaf2fee50fbb3d7fcc130629f46b2c",
+      "verified": {
+        "gpu": "apple-m5-pro",
+        "host": "page",
+        "level": "measured",
+        "source": "0.187.0"
+      },
+      "version": "1.0.0"
+    },
+    "particle.soft": {
+      "impl": [
+        "source:three"
+      ],
+      "sha256": "6bf4d9e9bffa11415cda0c389aa14376e6fa4f9873a0a22b6895e1ffa5b3f4af",
+      "verified": {
+        "gpu": "apple-m5-pro",
+        "host": "page",
+        "level": "measured",
+        "source": "0.187.0"
+      },
+      "version": "1.0.0"
+    },
+    "post.ao": {
+      "impl": [
+        "source:three"
+      ],
+      "sha256": "feae06030ec6a50c8f70d1e8b6a20604b6fd743a5038cb42e24bbea170a22227",
+      "verified": {
+        "gpu": "swiftshader",
+        "host": "page",
+        "level": "measured",
+        "source": "0.187.0"
+      },
+      "version": "1.0.0"
+    },
+    "post.bloom": {
+      "impl": [
+        "source:three"
+      ],
+      "sha256": "588e610031b84262022cd1d228d5c84e25c9e82d19e707f5408806b9072e4726",
+      "verified": {
+        "gpu": "apple-m5-pro",
+        "host": "page",
+        "level": "measured",
+        "source": "0.187.0"
+      },
+      "version": "1.0.0"
+    },
+    "post.grade-cl": {
+      "impl": [
+        "source:three",
+        "comp"
+      ],
+      "sha256": "a9e7647da744bf3e927a5e7f063183d0066dec2cf6cfed1f31313f31291052aa",
+      "verified": {
+        "gpu": "apple-m5-pro",
+        "host": "page",
+        "level": "measured",
+        "source": "0.187.0"
+      },
+      "version": "1.0.0"
+    },
+    "post.lens-fx": {
+      "impl": [
+        "source:three"
+      ],
+      "sha256": "373fd16173be8175a5d7434f0f39b5146c928dc03105d28b135b6a9ce4423815",
+      "verified": {
+        "gpu": "apple-m5-pro",
+        "host": "page",
+        "level": "measured",
+        "source": "0.187.0"
+      },
+      "version": "1.0.0"
+    },
+    "post.volumetric": {
+      "impl": [
+        "source:three"
+      ],
+      "sha256": "f23f9cf7a80de12ba86117735ec3505e26d10527c006c9de29b369b46b4ab92b",
+      "verified": {
+        "gpu": "swiftshader",
+        "host": "page",
+        "level": "measured",
+        "source": "0.187.0"
+      },
+      "version": "1.0.0"
+    },
+    "shade.px-lod": {
+      "impl": [
+        "source:three"
+      ],
+      "sha256": "a68bc5228020f0c4e002184959d1edb9986fe605ea94fefb7678fa93d5b3d630",
+      "verified": {
+        "gpu": "apple-m5-pro",
+        "host": "page",
+        "level": "measured",
+        "source": "0.187.0"
+      },
+      "version": "1.0.0"
+    },
+    "shade.thin-line": {
+      "impl": [
+        "source:three"
+      ],
+      "sha256": "b061018ba42a6b12717daeb937ce5853f16b96da98a40faa9150065db1fb3a92",
+      "verified": {
+        "gpu": "apple-m5-pro",
+        "host": "page",
+        "level": "measured",
+        "source": "0.187.0"
+      },
+      "version": "1.0.0"
+    },
+    "three.patch": {
+      "impl": [
+        "source:three"
+      ],
+      "sha256": "4ad30ea16de9a0152bfbb4f6cb9c7a61d6146f093ab78604b5c0d27ef0e1747c",
+      "verified": {
+        "gpu": "none",
+        "host": "page",
+        "level": "measured",
+        "source": "0.187.0"
+      },
+      "version": "1.0.0"
+    },
+    "time.bake": {
+      "impl": [
+        "data"
+      ],
+      "sha256": "0f7f7df0fb03bb654aa97578778084941a967747e5725d4076c5801c612872d8",
+      "verified": {
+        "gpu": "none",
+        "host": "kernel-eval",
+        "level": "measured",
+        "source": "0.1.0"
+      },
+      "version": "1.0.0"
+    },
+    "time.events": {
+      "impl": [
+        "data"
+      ],
+      "sha256": "4005bf1a79b7d4e7931bf4ad2dac5cffaab25236154ea385040fd67e10f180eb",
+      "verified": {
+        "gpu": "none",
+        "host": "kernel-eval",
+        "level": "measured",
+        "source": "0.1.0"
+      },
+      "version": "1.0.0"
+    },
+    "time.seeded": {
+      "impl": [
+        "data"
+      ],
+      "sha256": "557372e55e4bf105640bc6fe4e20bfee74335dcab991a3245728adbe7e14a4e0",
+      "verified": {
+        "gpu": "none",
+        "host": "kernel-eval",
+        "level": "measured",
+        "source": "0.1.0"
+      },
+      "version": "1.0.0"
+    },
+    "time.timeline": {
+      "impl": [
+        "data"
+      ],
+      "sha256": "43b653f3f1a8151ecee93de0217bb9fe6ae537439cfa87ab1f8deef81b802fe6",
+      "verified": {
+        "gpu": "none",
+        "host": "kernel-eval",
+        "level": "measured",
+        "source": "0.1.0"
+      },
+      "version": "1.0.0"
+    }
+  },
+  "contracts": "0.1.0",
+  "film": "serpent-fire-breath",
+  "format": "lock/1.0",
+  "issuer": "local",
+  "seeds": {
+    "film": 0,
+    "fire-breath": 0
+  },
+  "shots": {
+    "fire-breath": {
+      "shutterSamples": 1
+    }
+  },
+  "sources": {
+    "three": {
+      "host": "page",
+      "version": "0.187.0"
+    }
+  },
+  "templates": {
+    "floor": "1.0.0"
+  },
+  "view": {
+    "agx-mhc": "sha256:621448558a9b4fb90903e3949f2bb1fb0511a8edcf4c7af80c1dbe2dabe08ab9"
+  }
+}

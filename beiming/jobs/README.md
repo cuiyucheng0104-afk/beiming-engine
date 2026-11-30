@@ -2,7 +2,7 @@
 
 管理作业调度、缓存、资产库和账本。
 
-通过契约接收协议组件的作业请求、交接作业输入与产物，引用旧目录须命中白名单。
+通过契约接收协议组件的作业请求、交接作业输入与产物。
 
 业务契约：[片子描述](../kernel/contracts/film/CONTRACT.md)（作业输入）、[锁文件](../kernel/contracts/lock/CONTRACT.md)（种子、版本与哈希，缓存与复跑按它对齐）。
 
@@ -17,7 +17,7 @@
 | 模块 | 导出 | 用途 |
 |---|---|---|
 | `workspace.mjs` | `openWorkspace` | 修订提交、内容寻址快照、中间产物回收 |
-| `scheduler.mjs` | `Scheduler` | 显存预算调度与抢占 |
+| `scheduler.mjs` | `Scheduler` | 显存预算调度与抢占（[道](DETAILS.md#调度器的道)） |
 | `queue.mjs` | `loadQueue`、`replayJob` | 持久化作业队列，到终态自动记账 |
 | `ledger.mjs` | `appendJobLedger`、`readJobLedger`、`normalizeLedgerEntry`、`summarizeJobLedger`、`quoteFromDraft`、`measureDiskBytes` | 六维成本账本与草稿报价 |
 | `cache.mjs` | `computeFrameCacheKey`、`canonicalJson`、`openShotCache`、`renderShotsWithCache`、`checkCacheSeams` | 镜头帧缓存（A16） |

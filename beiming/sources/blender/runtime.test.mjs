@@ -32,6 +32,7 @@ def build(ctx):
     camera = scene.camera.data
     camera.sensor_fit, camera.sensor_height, camera.lens = 'VERTICAL', 24, 48
     scene.cycles.max_bounces = 0
+    scene.view_layers[0].cycles.use_denoising = False
 
     mat = bpy.data.materials.new('enamel')
     mat.use_nodes = True
@@ -178,7 +179,7 @@ function iou(a, b) {
 
 async function inspect(session, workspace, f, angleDeg = 0) {
   const samples = 8, want = [...Object.keys(CHANNELS), 'meta'];
-  const { meta, layers } = await session.render(f, { samples, shutter: { angleDeg, samples: 1 } }, want);
+  const { meta, layers } = await session.render(f, { samples, denoise: 'none', shutter: { angleDeg, samples: 1 } }, want);
   clean(meta);
   const [w, h] = SIZE;
   assert.deepEqual([meta.format, meta.frame, meta.shotFrame, meta.fps, meta.size, meta.seed], ['meta/0.1', SHOT.in + f, f, INPUT.output.fps, SIZE, SHOT.seed]);
@@ -267,7 +268,7 @@ test('Cycles CPU 折翼装配：顺序、乱序、独立单帧的各层和 K9 �
 
 // 与 Blender 是否存在无关。按文件路径加载纯 Python 模块，-I -B 隔离路径且不写缓存。
 function python(body) {
-  const run = spawnSync(process.execPath, [join(import.meta.dirname, '../../../tools/env/py.mjs'), '-I', '-B', '-c', `
+  const run = spawnSync(process.execPath, [join(import.meta.dirname, '../../jobs/python/py.mjs'), '-I', '-B', '-c', `
 import importlib.util, json, sys
 from fractions import Fraction
 from types import SimpleNamespace as NS

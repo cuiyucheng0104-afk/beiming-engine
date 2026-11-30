@@ -2,7 +2,7 @@
 
 > 读者：要把原生能力接进北冥风格路线的工程师｜状态：设计稿（接口草案与建议目录都还没实现）｜依据：2026-11-06，RAEA 源码 `fb3f708`
 
-先按 [ROUTES.md](../../ROUTES.md) 选择创作路线。本文重点指导 **北冥风格路线如何吸收 RAEA 的能力**；独立的北冥原生路线作品可以直接从 [TSX 示例](../../examples/raea/README.md) 开始，无需等待下面的统一制作层实现，也无需沿用北冥的固定画风。
+先按 [路线指引](../../routes/README.md) 选择创作路线。本文重点指导 **北冥风格路线如何吸收 RAEA 的能力**；独立的北冥原生路线作品可以直接从 [TSX 示例](../../examples/raea/README.md) 开始，无需等待下面的统一制作层实现，也无需沿用北冥的固定画风。
 
 目标是扩展北冥的表演、资产与运行能力，同时保留现有画风。按 **镜头状态 → 资产桥 → 风格校准 → 原生后端 → 表演与规模验证** 的依赖推进。创作优先级始终是动作是否被拍出来。
 
@@ -69,7 +69,7 @@ examples/raea/        当前已运行的原生实验与资产桥
 | [`engine/form/bend.js`](../../engine/form/bend.js) | GPU/JS 脊柱波形 | 烘焙成骨骼/morph，或在新后端重写形变与阴影路径 | [Model 入口][model] |
 | [`engine/shade/toon.js`](../../engine/shade/toon.js) | 三色、阴影、羽化、rim 与艺术补光 | 按视觉语义重建，逐项校准 | [Toon Rust][toon]、[Toon WESL][toonshader] |
 | [`engine/look/index.js`](../../engine/look/index.js) | 指定后期顺序 | 分离风格意图和后端参数 | [FramePass][framepass]、[Outline][outline] |
-| [`engine/paint`](../../engine/paint) / [`src/girl.js`](../../src/girl.js) | 二维人物路径、笔触与局部动作 | 建立二维关键姿态；三维角色另走骨骼与目标约束 | [Character][character]、[求解器][solve] |
+| [`engine/paint`](../../engine/paint) / [`films/beiming-10s/src/girl.js`](../../films/beiming-10s/src/girl.js) | 二维人物路径、笔触与局部动作 | 建立二维关键姿态；三维角色另走骨骼与目标约束 | [Character][character]、[求解器][solve] |
 | [`engine/render/video.mjs`](../../engine/render/video.mjs) | 分段浏览器截图和 FFmpeg | 增加外部运行时调度与统一 manifest | [原生导出][export]、[编码][encode] |
 
 ## 2. 镜头与动作协议：先解决状态，再追求抽象
@@ -144,7 +144,7 @@ type ActorSample = {
 
 ## 4. 风格迁移：按照可见结果逐层搭建
 
-建议新增 `engine/style/` 存版本化风格规范，初期只描述视觉语义；将 Three 与 RAEA 数值放在各自适配器。先保留原版 `src/toon.js`、`src/look.js` 与样片作为参考。
+建议新增 `engine/style/` 存版本化风格规范，初期只描述视觉语义；将 Three 与 RAEA 数值放在各自适配器。先保留原版 `films/beiming-10s/src/toon.js`、`films/beiming-10s/src/look.js` 与样片作为参考。
 
 | 视觉层 | 北冥当前实现 | RAEA 对应入口 | 需要重新实现或校准 |
 |---|---|---|---|
@@ -201,7 +201,7 @@ Windows 原生路径使用 `WGPU_BACKEND=vulkan`；浏览器路径使用 `BEIMIN
 | 4：人物表演 | 建议 `engine/performance/` + 自有角色资产 | 待实现 | 一个完整因果事件；手脚接触、视线和姿态均通过观看 |
 | 5：规模生产 | 镜头清单、缓存、分段输出与复核工具 | 待实现 | 先 30–60 秒多事件段落，再扩展；技术与创作验收分别通过 |
 
-原版 `npm run build` 持续作为回归基线。实验目录可单独移除，原项目仍可构建。不要在未通过视觉验收前把 RAEA 设为默认后端。
+原版 `npm run beiming:build` 持续作为回归基线。实验目录可单独移除，原项目仍可构建。不要在未通过视觉验收前把 RAEA 设为默认后端。
 
 ## 8. 版本与许可边界
 

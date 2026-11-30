@@ -48,7 +48,7 @@ test('能力声明：结构合法，落在登记表 blender 一项之内', () =>
   for (const [name, type] of Object.entries(reg.outputs)) assert.equal(CAPS.outputs[name] === false ? false : CAPS.outputs[name].type, type, name);
   assert.deepEqual(Object.keys(CAPS.outputs).filter((k) => k !== 'meta').sort(), Object.keys(reg.outputs).sort());
   assert.deepEqual(CAPS.modes, ['build-script']);
-  assert.deepEqual(CAPS.sceneQuery, []);
+  assert.deepEqual(CAPS.sceneQuery, reg.sceneQuery);
   for (const mode of CAPS.modes) assert.ok(reg.modes.includes(mode), mode);
   // 提供了卡，作者模式里才有「卡加数据」
   const withCards = caps('5.2.0', { 'blender.cycles': {} });
@@ -82,7 +82,7 @@ test('出帧计划：值域、快门自相矛盾、档位的默认值和草稿�
   assert.throws(() => plan('final', { scale: 2 }), code('usage.bad-argument'));
   assert.throws(() => plan('final', { samples: 1.5 }), code('usage.bad-argument'));
   assert.throws(() => plan('final', { shutter: { angleDeg: 0, samples: 4 } }), code('contract.shutter-conflict'));
-  assert.deepEqual(plan('final', {}), { angleDeg: 0, shutterSamples: 1, size: [640, 360], samples: 64, denoise: false, layers: ['color'] });
+  assert.deepEqual(plan('final', {}), { angleDeg: 0, shutterSamples: 1, size: [640, 360], samples: 64, denoise: true, layers: ['color'] });
   assert.deepEqual(plan('draft', {}), { angleDeg: 0, shutterSamples: 1, size: [320, 180], samples: 24, denoise: true, layers: ['color'] });
   assert.deepEqual(plan('final', {}, ['meta']).layers, []);
   assert.deepEqual(plan('draft', {}, ['color'], [1920, 1080]).size, [960, 540]);
@@ -371,7 +371,7 @@ test('实跑：常驻 Blender 渲校准镜头，层文件、元数据、交并�
     await assert.rejects(() => src.open(input, { tier: 'final', workspace: env.workspace, filmDir: root }), code('usage.bad-argument'));
     await assert.rejects(() => session.render(25, {}, ['color']), code('usage.bad-argument'));
     await assert.rejects(() => session.render(0, {}, ['color', 'motion']), code('contract.unsupported-output'));
-    await assert.rejects(() => session.query(0, { kind: 'bbox3d', of: ['cube'] }), code('contract.unsupported-query'));
+    await assert.rejects(() => session.query(0, { kind: 'volume', of: ['cube'] }), code('contract.unsupported-query'));
 
     const want = ['color', 'depth', 'objectId', 'normal', 'meta'];
     const frames = {};
@@ -385,7 +385,7 @@ test('实跑：常驻 Blender 渲校准镜头，层文件、元数据、交并�
       assert.deepEqual(layers.color.shape, [360, 640, 4]);
       assert.deepEqual([meta.frame, meta.shotFrame, meta.seed, meta.size, meta.hash.color], [100 + f, f, 7, [640, 360], layers.color.hash]);
       assert.deepEqual([meta.source.id, meta.source.renderer, meta.source.host, meta.source.tier, meta.source.samples], ['blender', 'blender', 'cycles', 'final', 8]);
-      assert.equal(meta.source.denoise, undefined);
+      assert.match(meta.source.denoise, /^oidn-(gpu|cpu)$/);
       // 编号层反算的包围盒对元数据的包围盒；cube 和 blocker 都没被挡
       for (const name of ['cube', 'blocker']) {
         const e = meta.entities.find((x) => x.name === name), box = idBox(ids, e.id), iou = iouOf(box, e.bbox2d);
@@ -410,7 +410,7 @@ test('实跑：常驻 Blender 渲校准镜头，层文件、元数据、交并�
     const mid = frames[12];
     [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 6, 1].forEach((v, i) => near(mid.meta.camera.world[i], v, 1e-6, `camera.world[${i}]`));
     near(mid.meta.camera.fovYDeg, 40, 1e-4, 'fovYDeg');
-    [3.2, 0.8, 0.4, 1].forEach((v, i) => near(mid.color.at(320, 180)[i], v, 1e-4, `正中像素的线性颜色分量 ${i}（HDR 不截）`));
+    [3.2, 0.8, 0.4, 1].forEach((v, i) => near(mid.color.at(320, 180)[i], v, 0.05, `正中像素的线性颜色分量 ${i}（HDR 不截）`));
     assert.deepEqual(mid.ids.at(320, 180), [2]);
     assert.deepEqual(mid.ids.at(10, 10), [0]);
     const depth = await readLayer(env.workspace, mid.layers.depth, 'f32'), normal = await readLayer(env.workspace, mid.layers.normal, 'f32');
@@ -627,10 +627,15 @@ test('实跑：卡加数据模式载入 .glb、.stl、.blend 资产，零件进�
         clean(manifest, 'source', 'manifest.schema.json');
         // 别名是装配体，零件各是一个实体 <别名>.<零件名>；名字里的连字符换成下划线
         assert.deepEqual(manifest.entities.map((e) => [e.name, e.class]), [['box', 'assembly'], ...names.map((n) => [`box.${n}`, 'part'])], ref);
+        const partName = `box.${names.at(-1)}`;
+        const queried = await session.query(2, { kind: 'bbox3d', of: [partName] });
+        clean(queried, 'source', 'query-result.schema.json');
         const { meta, layers } = await session.render(1, {}, ['color', 'objectId', 'meta']);
         clean(meta);
         const ids = await readLayer(env.workspace, layers.objectId, 'u32');
-        const cube = meta.entities.find((e) => e.name === `box.${names.at(-1)}`);
+        const cube = meta.entities.find((e) => e.name === partName);
+        queried.items[0].at.forEach((v, i) => near(v, cube.bbox3d[i], 1e-6, `${ref} 查询和元数据的 bbox3d[${i}]`));
+        assert.deepEqual(await session.query(0, { kind: 'bbox3d', of: [partName] }), queried);
         [-0.5, -0.5, -3.5, 0.5, 0.5, -2.5].forEach((v, i) => near(cube.bbox3d[i], v, 1e-4, `${ref} 方块的 bbox3d[${i}]`));
         const iou = iouOf(idBox(ids, cube.id), cube.bbox2d);
         t.diagnostic(`${ref}：方块编号层包围盒的交并比 ${iou.toFixed(4)}`);

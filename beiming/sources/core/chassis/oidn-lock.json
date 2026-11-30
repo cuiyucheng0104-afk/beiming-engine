@@ -1,0 +1,72 @@
+{
+ "format": "core-oidn-lock/0.1",
+ "about": "带 OIDN 的构建档链接的、运行时装载的 OIDN 与 TBB 动态库：Blender 安装里自带的那一份（lib 目录下全部 libOpenImageDenoise* 与 libtbb*，链接也照它指向的内容算）。build.mjs 构建前、oidn-parity.mjs 运行前逐个核对 sha256，目录里多一个、少一个或对不上都拒绝。库不进仓库。",
+ "crate": "oidn 2.5.1",
+ "platforms": {
+  "darwin-arm64": {
+   "blender": "5.2.0",
+   "oidn": "2.5.0",
+   "files": {
+    "libOpenImageDenoise.dylib": "f5b32f2f72bcc9797861845c78a48e1e3db45872c5e00db4c2517f2b67a24e92",
+    "libOpenImageDenoise_core.dylib": "042318cf91982a50a54aa3a94940508b2b83a9ad953782329898d6a9ef6b212b",
+    "libOpenImageDenoise_device_cpu.dylib": "0390327a30062ac90653fa15e9dec931c6d0b83ac3e92eded405fbb70ab936e3",
+    "libOpenImageDenoise_device_metal.dylib": "4e9937ed9c8f9244627a3b014f526d4f707c2be29a2fb2aed4c88a9ed191592a",
+    "libtbb.dylib": "c777383fc753a2cdcda8c3b4c26b3b91629891502e79db1042bb0d4add902926",
+    "libtbbmalloc.dylib": "9d2f8c513727077eb1b3f14154518be76c7336f8ba6df39a582b39c416c193e2",
+    "libtbbmalloc_proxy.dylib": "444382795bca9e4ca5f0fe5077f94285984371ecfc1a333d936c8599356d302b"
+   }
+  },
+  "linux-x64": {
+   "blender": "5.2.3",
+   "oidn": "2.5.0",
+   "files": {
+    "libOpenImageDenoise.so": "640b85e907e420ca4c4c1a320a0c648dd80d746e38e30cd6915c081eede682a1",
+    "libOpenImageDenoise.so.2": "640b85e907e420ca4c4c1a320a0c648dd80d746e38e30cd6915c081eede682a1",
+    "libOpenImageDenoise.so.2.5.0": "640b85e907e420ca4c4c1a320a0c648dd80d746e38e30cd6915c081eede682a1",
+    "libOpenImageDenoise_core.so.2.5.0": "b25bebf5e9ba5058fdecdcabe5c9e990398c072ce2ef7ee5c217636300cc6ed2",
+    "libOpenImageDenoise_device_cpu.so.2.5.0": "43bac84a37fe6b2083dbf230c10a9166514a5f7432d92c052c97970c51936809",
+    "libOpenImageDenoise_device_cuda.so.2.5.0": "baa354f85b236ba55719f6f2e6f42c3e43e490b40188685a3b6a7388e2368cd7",
+    "libOpenImageDenoise_device_hip.so.2.5.0": "3524049f5761fecaf7cd9e4253221da5b16eda941254a40b8dd4e0fc3b085b99",
+    "libOpenImageDenoise_device_sycl.so.2.5.0": "78ddd99ed0d3721c0537084943ce4dd198cdfab04087b6c374e9fde3c945e8b7",
+    "libtbb.so": "2a3b7bc867f52a0c3c8bf65db01333fd0d7bfab0924b4ecace1e74bc64f0a6a6",
+    "libtbb.so.12": "2a3b7bc867f52a0c3c8bf65db01333fd0d7bfab0924b4ecace1e74bc64f0a6a6",
+    "libtbb.so.12.17": "2a3b7bc867f52a0c3c8bf65db01333fd0d7bfab0924b4ecace1e74bc64f0a6a6",
+    "libtbbmalloc.so": "a4196d95c106d71d3ae39ba79a145e5f2955ae611380ae7c7a8a5fdb7cda6bfe",
+    "libtbbmalloc.so.2": "a4196d95c106d71d3ae39ba79a145e5f2955ae611380ae7c7a8a5fdb7cda6bfe",
+    "libtbbmalloc.so.2.17": "a4196d95c106d71d3ae39ba79a145e5f2955ae611380ae7c7a8a5fdb7cda6bfe",
+    "libtbbmalloc_proxy.so": "162ebd71b3859d52cf22596d05b4c2718e3de936360896e256b11be6f35f3965",
+    "libtbbmalloc_proxy.so.2": "162ebd71b3859d52cf22596d05b4c2718e3de936360896e256b11be6f35f3965",
+    "libtbbmalloc_proxy.so.2.17": "162ebd71b3859d52cf22596d05b4c2718e3de936360896e256b11be6f35f3965"
+   }
+  }
+ },
+ "oidn23": {
+  "about": "OIDN 2.3 那一档（cargo 特性 oidn23，build.mjs 的 buildOidnRenderer(env, 'oidn23')）：Blender 4.5 自带的 OIDN 2.3.3 与 oneTBB，核对办法同上。Mac 上没有 Blender 4.5，只有 linux-x64 一项。",
+  "crate": "oidn 2.3.3",
+  "platforms": {
+   "linux-x64": {
+    "blender": "4.5.16",
+    "oidn": "2.3.3",
+    "files": {
+     "libOpenImageDenoise.so": "9a220453d6a7ea32a036559e6579768a312653c9da12b819282f91bf8b2acc11",
+     "libOpenImageDenoise.so.2": "9a220453d6a7ea32a036559e6579768a312653c9da12b819282f91bf8b2acc11",
+     "libOpenImageDenoise.so.2.3.3": "9a220453d6a7ea32a036559e6579768a312653c9da12b819282f91bf8b2acc11",
+     "libOpenImageDenoise_core.so.2.3.3": "5ee271c174239386fa68fcad392a0f3e054aefeb9bc36741d409553b06fc09a3",
+     "libOpenImageDenoise_device_cpu.so.2.3.3": "5aeb212937a174a5990242556716db737462a15846cf99f4e77c825e7e48d3fb",
+     "libOpenImageDenoise_device_cuda.so.2.3.3": "82521b91a0efb74b5bddbd0976e4cfb42438cb593635120a8727adbfd79edfe8",
+     "libOpenImageDenoise_device_hip.so.2.3.3": "0739c3c606009b47a40bd4c541338ce6d457334153fccc0240911f4891cbb17a",
+     "libOpenImageDenoise_device_sycl.so.2.3.3": "5b9219bb7a5a36774a2174cbfcb4ec52a20f25f856c13b5a624ea7a66838ff0f",
+     "libtbb.so": "961d3a027b7cd4b74aea59380bb83c601f0cda27b525c741ba2f50defd0c9c6f",
+     "libtbb.so.12": "961d3a027b7cd4b74aea59380bb83c601f0cda27b525c741ba2f50defd0c9c6f",
+     "libtbb.so.12.13": "961d3a027b7cd4b74aea59380bb83c601f0cda27b525c741ba2f50defd0c9c6f",
+     "libtbbmalloc.so": "a3c315b0121624af8e5bcb26b361ec794e91e4fff5b1580b1a5e4ad04ab321f6",
+     "libtbbmalloc.so.2": "a3c315b0121624af8e5bcb26b361ec794e91e4fff5b1580b1a5e4ad04ab321f6",
+     "libtbbmalloc.so.2.13": "a3c315b0121624af8e5bcb26b361ec794e91e4fff5b1580b1a5e4ad04ab321f6",
+     "libtbbmalloc_proxy.so": "816c390d88b6b40977fbf069ceed5289faddaf614de41f01d419f9be1613c85c",
+     "libtbbmalloc_proxy.so.2": "816c390d88b6b40977fbf069ceed5289faddaf614de41f01d419f9be1613c85c",
+     "libtbbmalloc_proxy.so.2.13": "816c390d88b6b40977fbf069ceed5289faddaf614de41f01d419f9be1613c85c"
+    }
+   }
+  }
+ }
+}

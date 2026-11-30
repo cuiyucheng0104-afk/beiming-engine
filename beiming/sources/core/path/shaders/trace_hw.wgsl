@@ -6,8 +6,8 @@
 @if(hwrt) @group(0) @binding(19) var acc: acceleration_structure;
 
 @if(hwrt) fn trace(o: vec3<f32>, d: vec3<f32>, tmax_in: f32, mode: u32) -> Hit {
-    // Ray tracing off (pathtrace.wgsl `rays_off`): past the camera ray, every ray misses.
-    if (rays_off) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST); }
+    // Ray tracing off (pathtrace.wgsl `state.legacy.rays_off`): past the camera ray, every ray misses.
+    if (state.legacy.rays_off) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST); }
     let mask = select(0xffu, 1u, mode == TRACE_SHADOW);
     let any = mode != TRACE_CLOSEST;
     // (A scene without cutouts: one query. A feature bit: the kernel has this or what follows, not both.)
@@ -40,8 +40,8 @@
     for (var k = 0u; k < steps + u32(any); k++) {
         let h = trace_opaque(o + d * t0, d, tmax_in - t0, mask, first);
         if (h.tri == 0xffffffffu) {
-            // (A shadow ray comes here in order only past a cutout that let it through: `shadow_hole`.)
-            if (any && !first) { shadow_hole = true; }
+            // (A shadow ray comes here in order only past a cutout that let it through: `state.legacy.shadow_hole`.)
+            if (any && !first) { state.legacy.shadow_hole = true; }
             return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST);
         }
         let t = t0 + h.t;
@@ -52,12 +52,54 @@
     return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST);
 }
 
-// The closest (or with `any`, the first found) hit, every triangle opaque.
+// The closest (or with `any`, the first found) hit, every triangle opaque, skipping the shading point's own triangle
+// (`trace_self`, set by shadow rays: Cycles' intersection_skip_self). The query forces opacity, so the traversal reports
+// no triangle candidates to skip; a committed hit on the own triangle is stepped past instead, in the same query
+// statement (one ray query in the source, see `trace`). Closest: again from just past its distance. Any: the own
+// triangle may be found before a nearer blocker, so the stretch before it, then the one after it. The own triangle meets
+// the ray at one distance only; another surface at exactly that distance is skipped with it (Cycles keeps it). The
+// distances just past and before are the next float32 up and down (bit steps; distances are not negative).
 @if(hwrt) fn trace_opaque(o: vec3<f32>, d: vec3<f32>, tmax_in: f32, mask: u32, any: bool) -> Hit {
+    return trace_opaque_from(o, d, 0.0, tmax_in, mask, any);
+}
+// 北冥：同 trace_opaque，从起始距离 `tmin_in` 查起（`intersect.wgsl` 硬件求交的 `trace_local` 从固定起点按距离步进时传上一个
+// 命中之后的下一个 f32）。查询语句仍只有 trace_query 里那一处。
+@if(hwrt) fn trace_opaque_from(o: vec3<f32>, d: vec3<f32>, tmin_in: f32, tmax_in: f32, mask: u32, any: bool) -> Hit {
+    if (trace_self.x == TRACE_SELF_NONE.x) { return trace_query(o, d, tmin_in, tmax_in, mask, any); }
+    var lo = tmin_in;
+    var hi = tmax_in;
+    var ts = 0.0;
+    var before = false;
+    for (var k = 0u; k < 3u; k++) {
+        let h = trace_query(o, d, lo, hi, mask, any);
+        let own = h.tri != 0xffffffffu && hit_self(h.tri, h.inst);
+        if (h.tri != 0xffffffffu && !own) { return h; }
+        if (k == 0u) {
+            if (!own) { break; }
+            ts = h.t;
+            // any: the stretch before the own triangle
+            if (any && ts > 0.0) {
+                before = true;
+                hi = bitcast<f32>(bitcast<u32>(ts) - 1u);
+                continue;
+            }
+        } else if (!before) {
+            break;
+        }
+        // the stretch after the own triangle
+        before = false;
+        lo = bitcast<f32>(bitcast<u32>(ts) + 1u);
+        hi = tmax_in;
+    }
+    return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST);
+}
+
+// One ray query from `tmin` to `tmax_in` (trace_opaque).
+@if(hwrt) fn trace_query(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax_in: f32, mask: u32, any: bool) -> Hit {
     @if(strict) if (ray_bad(o, d, tmax_in)) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST); }
     var rq: ray_query;
     let flags = select(RAY_FLAG_FORCE_OPAQUE, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, any);
-    rayQueryInitialize(&rq, acc, RayDesc(flags, mask, 0.0, tmax_in, o, d));
+    rayQueryInitialize(&rq, acc, RayDesc(flags, mask, tmin, tmax_in, o, d));
     var pg = GOut(-1.0, vec3<f32>(0.0, 1.0, 0.0), 0u, vec2<f32>(0.0));
     var pprim = 0u;
     if (!has(F_PROC)) {
@@ -94,6 +136,7 @@
 
 // An alpha-cutout triangle: its material has an alpha test (as the build flags TRI_MASKED; model instances' pool
 // triangles carry no flags).
+// 北冥：直接读材质记录（Material）的已知例外，上游留下的；清单在 closure.wgsl「读 legacy 的例外清单」。
 @if(hwrt) fn cutout(ti: u32) -> bool {
     return material_at(bitcast<u32>(attrs[ti].uv.w)).uv2.w > 0.0;
 }
