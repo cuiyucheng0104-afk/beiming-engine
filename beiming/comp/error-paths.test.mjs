@@ -353,7 +353,6 @@ describe('4. 写入与交付路径原子性及半截失败零残留', () => {
     const graph = { size: [16, 16], fps: { num: 24, den: 1 }, frames: 1, label: 'v', inputs: [['-f', 'lavfi', '-i', 'color=c=red:s=16x16:d=0.05']], filter: '[0:v]null[v]' };
     writeFileSync(out, 'keep-master');
     chmodSync(out, 0o444);
-    t.after(() => chmodSync(out, 0o644));
     assert.throws(() => encode({ graph, outputs: [{ preset: 'web', path: out }] }), isCompError('failure.ffmpeg'));
     assert.equal(readFileSync(out, 'utf8'), 'keep-master');
     assert.equal(statSync(out).mode & 0o777, 0o444);
