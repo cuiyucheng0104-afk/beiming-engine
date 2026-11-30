@@ -31,6 +31,31 @@ function renderer(t) {
 }
 const run = (bin, args) => spawnSync(bin, [...args, '--presets', PRESETS], { encoding: 'utf8', maxBuffer: 1 << 28 });
 
+test('render-pack 拒绝未知的降噪设备名', t => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const r = run(bin, ['render-pack', fresh(platesPack()), '--denoise-device', 'gpu']);
+  assert.equal(r.status, 2, r.stderr);
+  const { error } = JSON.parse(r.stderr);
+  assert.equal(error.code, 'usage.bad-argument');
+  assert.equal(error.at, '--denoise-device');
+});
+
+test('未编进 OIDN 时省略设备用小波，显式指定 CPU 则报错', t => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const args = ['render-pack', fresh(platesPack()), '-o', path.join(TMP, 'denoise.png'), '--width', '16', '--height', '16', '--spp', '1'];
+  const implicit = run(bin, args);
+  if (implicit.status !== 0 && !E2E) return t.skip(implicit.stderr.trim());
+  assert.equal(implicit.status, 0, implicit.stderr);
+  const stats = JSON.parse(implicit.stdout);
+  assert.equal(stats.denoise, 'atrous');
+  assert.equal(stats.denoise_device, undefined);
+  const explicit = run(bin, [...args, '--denoise-device', 'cpu']);
+  assert.equal(explicit.status, 1, explicit.stderr);
+  assert.match(explicit.stderr, /OIDN/);
+});
+
 /** 渲一帧；passes 给目录时出层。渲不出来：E2E 时失败，否则返回 null（调用方跳过） */
 function render(t, bin, dir, { w, h, spp, passes, frame = 0 }) {
   const out = path.join(TMP, `r${dirs++}`);
