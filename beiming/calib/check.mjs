@@ -16,6 +16,9 @@ export const PROBE_ROWS = [
 export const UNIT_SUFFIXES = ['MPerFrame', 'RadPerFrame', 'Linear', 'Ratio', 'Frame', 'Index', 'Fps', 'Deg', 'Rad', 'Dir', 'Px', 'M', 'W'];
 const INTEGER_SUFFIXES = new Set(['Frame', 'Index']);
 const INTEGER_PATHS = new Set(['camera.widthPx', 'camera.heightPx']);
+const SCALAR_UNIT_SUFFIXES = new Set(['Frame', 'Index', 'Fps', 'Deg', 'Rad', 'RadPerFrame', 'Ratio', 'W']);
+const SCALAR_UNIT_KEYS = new Set(['widthPx', 'heightPx', 'tolerancePx', 'nearM', 'farM', 'radiusM', 'heightM', 'apertureDiameterM', 'focusDistanceM', 'planeDepthM', 'rayDistanceM']);
+const isScalarUnitKey = (key, u) => SCALAR_UNIT_SUFFIXES.has(u) || SCALAR_UNIT_KEYS.has(key);
 
 // 前面紧跟 Per 的（如 fooPerFrame）是表里没有的复合单位，不猜，返回 null。
 export function unitOf(key) {
@@ -26,18 +29,38 @@ export function unitOf(key) {
 // 容差字段的取值范围：大于 0，不超过上限（README 第 2 节）。
 export const TOLERANCE_MAX = { toleranceRatio: 0.1, tolerancePx: 2, minIouRatio: 1 };
 
-// 走遍所有叶子：数组里的数归它所在的字段名管。带单位后缀的字段只能是有限的数。
+// 走遍所有叶子：数组里的数归它所在的字段名管。带单位后缀的字段只能是有限的数，标量字段不能写成数组。
 export function checkUnits(node, path = '', key = null, out = []) {
-  if (typeof node !== 'number' && !(node && typeof node === 'object') && key && unitOf(key)) {
+  const u = key && unitOf(key);
+  if (typeof node !== 'number' && !(node && typeof node === 'object') && u) {
     out.push(`${path}：${key} 带单位后缀，值必须是数，写的是 ${JSON.stringify(node)}`);
   } else if (typeof node === 'number') {
-    const u = key && unitOf(key);
     if (!u) out.push(`${path}：数值字段「${key}」没带单位后缀`);
     else if ((INTEGER_SUFFIXES.has(u) || INTEGER_PATHS.has(path)) && !Number.isInteger(node)) out.push(`${path}：${key} 必须是整数`);
     if (!Number.isFinite(node)) out.push(`${path}：不是有限数`);
   } else if (Array.isArray(node)) {
+    if (u) {
+      if (isScalarUnitKey(key, u)) {
+        const sample = node.length === 1 && typeof node[0] === 'number' ? node[0] : '单个数字';
+        out.push(`${path}：${key} 是标量字段，类型不符（不能写成数组 ${JSON.stringify(node)}），请改为单个数值（例如 ${sample}）`);
+        return out;
+      }
+      if (node.length < 2) {
+        out.push(`${path}：${key} 类型不符，不能写成空数组或单元素数组 ${JSON.stringify(node)}；标量请改为单个数值，向量请写成对应维度的数值数组`);
+        return out;
+      }
+      node.forEach((v, i) => {
+        if (v && typeof v === 'object') out.push(`${path}[${i}]：${key} 的元素类型不符（不能嵌套数组或对象 ${JSON.stringify(v)}），请改为单个数值`);
+        else checkUnits(v, `${path}[${i}]`, key, out);
+      });
+      return out;
+    }
     node.forEach((v, i) => checkUnits(v, `${path}[${i}]`, key, out));
   } else if (node && typeof node === 'object') {
+    if (u) {
+      out.push(`${path}：${key} 带单位后缀，类型不符（不能写成对象 ${JSON.stringify(node)}），请改为单个数值或数值数组`);
+      return out;
+    }
     for (const [k, v] of Object.entries(node)) if (k !== 'ext') checkUnits(v, path ? `${path}.${k}` : k, k, out);
   }
   return out;
@@ -68,48 +91,128 @@ function fields(obj, req, opt, where, out) {
   for (const [k, v] of Object.entries(obj)) if (v === null) out.push(`${where}.${k}：不得为 null`);
   return true;
 }
-const isVec = (v, n) => Array.isArray(v) && v.length === n && v.every(x => typeof x === 'number');
+const isNum = v => typeof v === 'number' && Number.isFinite(v);
+const isVec = (v, n) => Array.isArray(v) && v.length === n && v.every(isNum);
+
+function checkScalar(v, where, out, { integer = false, min, max, minExclusive = false, maxExclusive = false } = {}) {
+  if (typeof v !== 'number') {
+    const hint = Array.isArray(v)
+      ? `请改为单个数值（例如把 ${JSON.stringify(v)} 改写为 ${v.length === 1 && typeof v[0] === 'number' ? v[0] : '单个数字'}）`
+      : '请改为单个数值';
+    out.push(`${where}：类型不符，必须是单个数值（标量），当前写的是 ${JSON.stringify(v)}；${hint}`);
+    return false;
+  }
+  if (!Number.isFinite(v)) {
+    out.push(`${where}：必须是有限数，当前写的是 ${v}；请改为有限数值`);
+    return false;
+  }
+  if (integer && !Number.isInteger(v)) {
+    out.push(`${where}：必须是整数，当前写的是 ${v}；请改为整数`);
+    return false;
+  }
+  if (min !== undefined && (minExclusive ? !(v > min) : !(v >= min))) {
+    out.push(`${where}：必须${minExclusive ? '大于' : '不小于'} ${min}，当前写的是 ${v}`);
+    return false;
+  }
+  if (max !== undefined && (maxExclusive ? !(v < max) : !(v <= max))) {
+    out.push(`${where}：必须${maxExclusive ? '小于' : '不超过'} ${max}，当前写的是 ${v}`);
+    return false;
+  }
+  return true;
+}
+
+function checkAxis(v, where, out) {
+  if (!isVec(v, 3)) out.push(`${where}：必须是 3 个有限数组成的非零向量，当前写的是 ${JSON.stringify(v)}；请改写为三维方向数组（例如 [0, 1, 0]）`);
+  else if (!(Math.hypot(...v) > 1e-9)) out.push(`${where}：旋转轴不能为零向量（长度必须大于 1e-9），当前写的是 ${JSON.stringify(v)}；请改写为非零三维方向向量（例如 [0, 1, 0]）`);
+}
 
 export function checkFormat(s) {
   const out = [];
   if (!fields(s, TOP.req, TOP.opt, '顶层', out)) return out;
   if (s.format !== FORMAT) out.push(`format 应为 ${FORMAT}`);
-  if (!Array.isArray(s.probeRows) || !s.probeRows.length || s.probeRows.some(r => !PROBE_ROWS.includes(r))) out.push('probeRows：必须是探针表口径名的非空数组');
+  if ('id' in s && (typeof s.id !== 'string' || !s.id)) out.push('id：类型不符，必须是非空字符串，请改为字符串');
+  if ('title' in s && (typeof s.title !== 'string' || !s.title.trim())) out.push('title：类型不符，必须是非空字符串，请改为字符串');
+  if (!Array.isArray(s.probeRows) || !s.probeRows.length || s.probeRows.some(r => typeof r !== 'string' || !PROBE_ROWS.includes(r))) out.push('probeRows：必须是探针表口径名的非空数组');
   if (s.colorSpace !== 'scene-linear-rec709') out.push('colorSpace 应为 scene-linear-rec709');
-  fields(s.frameRange, ['startFrame', 'endFrame'], [], 'frameRange', out);
-  if (s.frameRange && s.frameRange.startFrame !== 0) out.push('frameRange：startFrame 必须是 0（帧号从 0 起）');
-  if (s.frameRange && s.frameRange.endFrame < s.frameRange.startFrame) out.push('frameRange：endFrame 小于 startFrame');
+  if ('frameRateFps' in s) checkScalar(s.frameRateFps, 'frameRateFps', out, { min: 0, minExclusive: true });
+  if (fields(s.frameRange, ['startFrame', 'endFrame'], [], 'frameRange', out)) {
+    const startOk = 'startFrame' in s.frameRange && checkScalar(s.frameRange.startFrame, 'frameRange.startFrame', out, { integer: true });
+    const endOk = 'endFrame' in s.frameRange && checkScalar(s.frameRange.endFrame, 'frameRange.endFrame', out, { integer: true });
+    if (startOk && s.frameRange.startFrame !== 0) out.push('frameRange：startFrame 必须是 0（帧号从 0 起）');
+    if (startOk && endOk && s.frameRange.endFrame < s.frameRange.startFrame) out.push('frameRange：endFrame 小于 startFrame');
+  }
   if (fields(s.camera, CAMERA.req, CAMERA.opt, 'camera', out)) {
     const c = s.camera;
-    for (const k of ['positionM', 'lookAtM', 'upDir']) if (!isVec(c[k], 3)) out.push(`camera.${k}：必须是 3 个数`);
+    let camVecOk = true;
+    for (const k of ['positionM', 'lookAtM', 'upDir']) {
+      if (k in c && !isVec(c[k], 3)) { out.push(`camera.${k}：必须是 3 个数`); camVecOk = false; }
+    }
+    const fovOk = 'yFovDeg' in c && checkScalar(c.yFovDeg, 'camera.yFovDeg', out, { min: 0, max: 180, minExclusive: true, maxExclusive: true });
+    const wOk = 'widthPx' in c && checkScalar(c.widthPx, 'camera.widthPx', out, { integer: true, min: 1 });
+    const hOk = 'heightPx' in c && checkScalar(c.heightPx, 'camera.heightPx', out, { integer: true, min: 1 });
+    const nearOk = 'nearM' in c && checkScalar(c.nearM, 'camera.nearM', out, { min: 0, minExclusive: true });
+    const farOk = 'farM' in c && checkScalar(c.farM, 'camera.farM', out, { min: 0, minExclusive: true });
+    if (nearOk && farOk && !(c.farM > c.nearM)) out.push('camera：必须 0 < nearM < farM');
     if ('shutterOpens' in c && c.shutterOpens !== 'frameStart') out.push('camera.shutterOpens 只能是 frameStart');
+    if ('shutterAngleDeg' in c) checkScalar(c.shutterAngleDeg, 'camera.shutterAngleDeg', out, { min: 0, max: 360 });
     if (('shutterOpens' in c) !== ('shutterAngleDeg' in c)) out.push('camera：shutterAngleDeg 和 shutterOpens 要么都写要么都不写');
-    if (!(c.nearM > 0 && c.farM > c.nearM)) out.push('camera：必须 0 < nearM < farM');
-    try { cameraBasis(c); } catch (err) { out.push(`camera：${err.message}`); }
+    if ('apertureDiameterM' in c) checkScalar(c.apertureDiameterM, 'camera.apertureDiameterM', out, { min: 0 });
+    if ('focusDistanceM' in c) checkScalar(c.focusDistanceM, 'camera.focusDistanceM', out, { min: 0, minExclusive: true });
+    if (camVecOk && 'positionM' in c && 'lookAtM' in c && 'upDir' in c && fovOk && wOk && hOk) {
+      try { cameraBasis(c); } catch (err) { out.push(`camera：${err.message}`); }
+    }
   }
-  if (!isVec(s.backgroundLinear, 3)) out.push('backgroundLinear：必须是 3 个数');
+  if ('backgroundLinear' in s && !isVec(s.backgroundLinear, 3)) out.push('backgroundLinear：必须是 3 个数');
   const ids = new Set(), idx = new Set();
   (Array.isArray(s.objects) ? s.objects : []).forEach((o, i) => {
     const w = `objects[${i}]`;
-    const shapeReq = SHAPES[o?.shape];
-    if (!shapeReq) { out.push(`${w}：shape 只能是 ${Object.keys(SHAPES).join('、')}`); return; }
+    if (!o || typeof o !== 'object' || Array.isArray(o)) { out.push(`${w}：必须是对象`); return; }
+    const shapeReq = typeof o.shape === 'string' && Object.hasOwn(SHAPES, o.shape) ? SHAPES[o.shape] : null;
+    if (!shapeReq) { out.push(`${w}.shape：类型或取值不对，只能是 ${Object.keys(SHAPES).join('、')}，请写成对应字符串`); return; }
     fields(o, [...OBJECT_BASE.req, ...shapeReq], OBJECT_BASE.opt, w, out);
-    if (ids.has(o.id)) out.push(`${w}：id 重复 ${o.id}`);
-    if (!(o.idIndex >= 1) || idx.has(o.idIndex)) out.push(`${w}：idIndex 必须 ≥1 且不重复（0 留给背景）`);
-    ids.add(o.id); idx.add(o.idIndex);
-    if (!isVec(o.positionM, 3) || !isVec(o.emissionLinear, 3)) out.push(`${w}：positionM、emissionLinear 必须是 3 个数`);
-    if ('sizeM' in o && !isVec(o.sizeM, o.shape === 'box' ? 3 : 2)) out.push(`${w}：sizeM 个数不对`);
-    if (o.rotation && fields(o.rotation, ['axisDir', 'angleRad'], [], `${w}.rotation`, out) && !isVec(o.rotation.axisDir, 3)) out.push(`${w}.rotation.axisDir：必须是 3 个数`);
-    if (o.material && fields(o.material, MATERIAL, [], `${w}.material`, out)) {
+    if ('id' in o) {
+      if (typeof o.id !== 'string' || !o.id) out.push(`${w}.id：类型不符，必须是非空字符串，请改为字符串`);
+      else if (ids.has(o.id)) out.push(`${w}：id 重复 ${o.id}`);
+      else ids.add(o.id);
+    }
+    if ('idIndex' in o && checkScalar(o.idIndex, `${w}.idIndex`, out, { integer: true, min: 1 })) {
+      if (idx.has(o.idIndex)) out.push(`${w}：idIndex 必须 ≥1 且不重复（0 留给背景）`);
+      else idx.add(o.idIndex);
+    }
+    if (('positionM' in o && !isVec(o.positionM, 3)) || ('emissionLinear' in o && !isVec(o.emissionLinear, 3))) out.push(`${w}：positionM、emissionLinear 必须是 3 个数`);
+    if ('sizeM' in o) {
+      const dim = o.shape === 'box' ? 3 : 2;
+      if (!isVec(o.sizeM, dim) || o.sizeM.some(x => !(x > 0))) out.push(`${w}：sizeM 必须是 ${dim} 个大于 0 的数`);
+    }
+    if ('radiusM' in o) checkScalar(o.radiusM, `${w}.radiusM`, out, { min: 0, minExclusive: true });
+    if ('heightM' in o) checkScalar(o.heightM, `${w}.heightM`, out, { min: 0, minExclusive: true });
+    if ('rotation' in o && o.rotation !== null && fields(o.rotation, ['axisDir', 'angleRad'], [], `${w}.rotation`, out)) {
+      if ('axisDir' in o.rotation) checkAxis(o.rotation.axisDir, `${w}.rotation.axisDir`, out);
+      if ('angleRad' in o.rotation) checkScalar(o.rotation.angleRad, `${w}.rotation.angleRad`, out);
+    }
+    if ('material' in o && o.material !== null && fields(o.material, MATERIAL, [], `${w}.material`, out)) {
       const m = o.material;
       if (m.kind !== 'standard') out.push(`${w}.material.kind 只能是 standard`);
-      if (!isVec(m.baseColorLinear, 3)) out.push(`${w}.material.baseColorLinear：必须是 3 个数`);
-      for (const k of ['roughnessRatio', 'metallicRatio']) if (!(m[k] >= 0 && m[k] <= 1)) out.push(`${w}.material.${k}：必须在 0 到 1 之间`);
+      if ('baseColorLinear' in m && !isVec(m.baseColorLinear, 3)) out.push(`${w}.material.baseColorLinear：必须是 3 个数`);
+      for (const k of ['roughnessRatio', 'metallicRatio']) if (k in m) checkScalar(m[k], `${w}.material.${k}`, out, { min: 0, max: 1 });
     }
-    if (o.motion) {
-      const mReq = MOTIONS[o.motion.kind];
-      if (!mReq) out.push(`${w}.motion.kind 只能是 ${Object.keys(MOTIONS).join('、')}`);
-      else fields(o.motion, ['kind', ...mReq], [], `${w}.motion`, out);
+    if ('motion' in o && o.motion !== null) {
+      if (typeof o.motion !== 'object' || Array.isArray(o.motion)) {
+        out.push(`${w}.motion：必须是对象`);
+      } else {
+        const mReq = typeof o.motion.kind === 'string' && Object.hasOwn(MOTIONS, o.motion.kind) ? MOTIONS[o.motion.kind] : null;
+        if (!mReq) out.push(`${w}.motion.kind：类型或取值不对，只能是 ${Object.keys(MOTIONS).join('、')}，请写成对应字符串`);
+        else if (fields(o.motion, ['kind', ...mReq], [], `${w}.motion`, out)) {
+          if (o.motion.kind === 'linear' && 'velocityMPerFrame' in o.motion && !isVec(o.motion.velocityMPerFrame, 3)) {
+            out.push(`${w}.motion.velocityMPerFrame：必须是 3 个数`);
+          }
+          if (o.motion.kind === 'spin') {
+            if ('pivotM' in o.motion && !isVec(o.motion.pivotM, 3)) out.push(`${w}.motion.pivotM：必须是 3 个数`);
+            if ('axisDir' in o.motion) checkAxis(o.motion.axisDir, `${w}.motion.axisDir`, out);
+            if ('angularVelocityRadPerFrame' in o.motion) checkScalar(o.motion.angularVelocityRadPerFrame, `${w}.motion.angularVelocityRadPerFrame`, out);
+          }
+        }
+      }
     }
   });
   if (!Array.isArray(s.objects) || !s.objects.length) out.push('objects：必须是非空数组');
@@ -121,23 +224,43 @@ export function checkFormat(s) {
     if (l.kind !== 'point') out.push(`${w}.kind 只能是 point`);
     if (typeof l.id !== 'string' || !l.id || ids.has(l.id) || lightIds.has(l.id)) out.push(`${w}：id 必须是名字，不和物体、别的灯重复`);
     lightIds.add(l.id);
-    if (!isVec(l.positionM, 3) || !isVec(l.colorLinear, 3) || l.colorLinear.some(x => x < 0)) out.push(`${w}：positionM、colorLinear 必须是 3 个数，颜色不为负`);
-    if (!(l.powerW > 0)) out.push(`${w}.powerW：必须大于 0`);
+    if (('positionM' in l && !isVec(l.positionM, 3)) || ('colorLinear' in l && (!isVec(l.colorLinear, 3) || l.colorLinear.some(x => x < 0)))) out.push(`${w}：positionM、colorLinear 必须是 3 个数，颜色不为负`);
+    if ('powerW' in l) checkScalar(l.powerW, `${w}.powerW`, out, { min: 0, minExclusive: true });
   });
   if (!Array.isArray(s.expected) || !s.expected.length) out.push('expected：必须是非空数组');
   (Array.isArray(s.expected) ? s.expected : []).forEach((e, i) => {
     const w = `expected[${i}]`;
-    const spec = EXPECTED[e?.kind];
-    if (!spec) { out.push(`${w}：kind 只能是 ${Object.keys(EXPECTED).join('、')}`); return; }
+    if (!e || typeof e !== 'object' || Array.isArray(e)) { out.push(`${w}：必须是对象`); return; }
+    const spec = typeof e.kind === 'string' && Object.hasOwn(EXPECTED, e.kind) ? EXPECTED[e.kind] : null;
+    if (!spec) { out.push(`${w}.kind：类型或取值不对，只能是 ${Object.keys(EXPECTED).join('、')}，请写成对应字符串`); return; }
     fields(e, ['kind', 'source', ...spec.req], spec.opt ?? [], w, out);
-    if (typeof e.source !== 'string' || !e.source.trim()) out.push(`${w}：source 必须写算式出处`);
-    if ('objectId' in e && !ids.has(e.objectId)) out.push(`${w}：objectId ${e.objectId} 不存在`);
-    if ('atFrame' in e && s.frameRange && (e.atFrame < s.frameRange.startFrame || e.atFrame > s.frameRange.endFrame)) out.push(`${w}：atFrame 不在 frameRange 里`);
-    if ('subFrameRatio' in e && !(e.subFrameRatio >= 0 && e.subFrameRatio < 1)) out.push(`${w}：subFrameRatio 必须在 [0,1)`);
+    if ('source' in e && (typeof e.source !== 'string' || !e.source.trim())) out.push(`${w}：source 必须写算式出处`);
+    if ('objectId' in e && (typeof e.objectId !== 'string' || !ids.has(e.objectId))) out.push(`${w}：objectId ${JSON.stringify(e.objectId)} 不存在`);
+    if ('atFrame' in e && checkScalar(e.atFrame, `${w}.atFrame`, out, { integer: true })) {
+      if (isNum(s.frameRange?.startFrame) && isNum(s.frameRange?.endFrame) && (e.atFrame < s.frameRange.startFrame || e.atFrame > s.frameRange.endFrame)) {
+        out.push(`${w}：atFrame 不在 frameRange 里`);
+      }
+    }
+    if ('subFrameRatio' in e) checkScalar(e.subFrameRatio, `${w}.subFrameRatio`, out, { min: 0, max: 1, maxExclusive: true });
     if ('pixelPx' in e && !isVec(e.pixelPx, 2)) out.push(`${w}：pixelPx 必须恰好是 2 个数`);
+    if ('localPointM' in e && !isVec(e.localPointM, 3)) out.push(`${w}.localPointM：必须是 3 个数`);
+    if ('valueLinear' in e && !isVec(e.valueLinear, 3)) out.push(`${w}.valueLinear：必须是 3 个数`);
+    if ('boxMinPx' in e && !isVec(e.boxMinPx, 2)) out.push(`${w}.boxMinPx：必须是 2 个数`);
+    if ('boxMaxPx' in e && !isVec(e.boxMaxPx, 2)) out.push(`${w}.boxMaxPx：必须是 2 个数`);
+    if ('widthPx' in e) checkScalar(e.widthPx, `${w}.widthPx`, out, { min: 0 });
     if ('sampleAt' in e && e.sampleAt !== 'shutterMid') out.push(`${w}：sampleAt 只能是 shutterMid`);
-    if ('intendedHitIds' in e && (!Array.isArray(e.intendedHitIds) || e.intendedHitIds.some(id => !ids.has(id)))) out.push(`${w}：intendedHitIds 必须是物体名数组`);
-    for (const [k, max] of Object.entries(TOLERANCE_MAX)) if (k in e && !(e[k] > 0 && e[k] <= max)) out.push(`${w}：${k} 必须大于 0 且不超过 ${max}，写的是 ${e[k]}`);
+    if ('intendedHitIds' in e && (!Array.isArray(e.intendedHitIds) || e.intendedHitIds.some(id => typeof id !== 'string' || !ids.has(id)))) out.push(`${w}：intendedHitIds 必须是物体名数组`);
+    if ('hits' in e) {
+      if (!Array.isArray(e.hits)) out.push(`${w}.hits：必须是数组`);
+      else e.hits.forEach((h, j) => {
+        const hw = `${w}.hits[${j}]`;
+        if (!fields(h, ['objectId', 'planeDepthM', 'rayDistanceM'], [], hw, out)) return;
+        if ('objectId' in h && (typeof h.objectId !== 'string' || !ids.has(h.objectId))) out.push(`${hw}.objectId：${JSON.stringify(h.objectId)} 不存在`);
+        if ('planeDepthM' in h) checkScalar(h.planeDepthM, `${hw}.planeDepthM`, out, { min: 0, minExclusive: true });
+        if ('rayDistanceM' in h) checkScalar(h.rayDistanceM, `${hw}.rayDistanceM`, out, { min: 0, minExclusive: true });
+      });
+    }
+    for (const [k, max] of Object.entries(TOLERANCE_MAX)) if (k in e) checkScalar(e[k], `${w}.${k}`, out, { min: 0, max, minExclusive: true });
   });
   return out;
 }
@@ -155,17 +278,22 @@ const matT = m => [0, 1, 2].map(j => m.map(r => r[j]));
 const matMul = (a, b) => a.map(r => [0, 1, 2].map(j => r[0] * b[0][j] + r[1] * b[1][j] + r[2] * b[2][j]));
 const I3 = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
 
-// 罗德里格斯公式；右手定则，正角度绕轴逆时针（从轴尖往回看）。
+// 罗德里格斯公式；右手定则，正角度绕轴逆时针（从轴尖往回看）。零向量轴报参数错误，不算成 NaN。
 export function axisAngle(axis, angle) {
+  if (!isVec(axis, 3)) throw new RangeError(`旋转轴必须是 3 个有限数组成的非零向量，当前为 ${JSON.stringify(axis)}；请改写为三维方向数组（例如 [0, 1, 0]）`);
+  if (!(Math.hypot(...axis) > 1e-9)) throw new RangeError(`旋转轴不能为零向量（长度必须大于 1e-9），当前为 ${JSON.stringify(axis)}；请改写为非零三维方向向量（例如 [0, 1, 0]）`);
+  if (!isNum(angle)) throw new RangeError(`旋转角必须是单个有限数（弧度），当前为 ${JSON.stringify(angle)}；请改为单个数值`);
   const [x, y, z] = norm(axis), c = Math.cos(angle), s = Math.sin(angle), t = 1 - c;
   return [[t * x * x + c, t * x * y - s * z, t * x * z + s * y], [t * x * y + s * z, t * y * y + c, t * y * z - s * x], [t * x * z - s * y, t * y * z + s * x, t * z * z + c]];
 }
 
 // 物体在时刻 t（帧 + 子帧）的世界变换：p_world = R · p_local + T。
 export function objectTransform(o, t) {
+  if (!isNum(t)) throw new RangeError(`时刻 t 必须是单个有限数，当前为 ${JSON.stringify(t)}；请改为单个数值`);
   const rs = o.rotation ? axisAngle(o.rotation.axisDir, o.rotation.angleRad) : I3;
   const m = o.motion;
   if (m?.kind === 'spin') {
+    if (!isNum(m.angularVelocityRadPerFrame)) throw new RangeError(`angularVelocityRadPerFrame 类型不符，必须是单个有限数，当前为 ${JSON.stringify(m.angularVelocityRadPerFrame)}；请改为单个数值`);
     const rm = axisAngle(m.axisDir, m.angularVelocityRadPerFrame * t);
     return { R: matMul(rm, rs), T: add(matVec(rm, sub(o.positionM, m.pivotM)), m.pivotM) };
   }
@@ -181,7 +309,9 @@ export function cameraBasis(c) {
   if (!(Math.hypot(...u) > 1e-9)) throw new Error('upDir 长度为零');
   const fwd = norm(d), side = cross(fwd, norm(u));
   if (!(Math.hypot(...side) > 1e-9)) throw new Error('upDir 与前向平行，建不出基');
+  if (!isNum(c.yFovDeg)) throw new Error(`yFovDeg 类型不符，必须是单个有限数，写的是 ${JSON.stringify(c.yFovDeg)}；请改为单个数值`);
   if (!(c.yFovDeg > 0 && c.yFovDeg < 180)) throw new Error(`yFovDeg 必须在 (0, 180) 开区间，写的是 ${c.yFovDeg}`);
+  if (!isNum(c.heightPx) || !(c.heightPx > 0)) throw new Error(`heightPx 类型不符，必须是大于 0 的单个有限数，写的是 ${JSON.stringify(c.heightPx)}；请改为单个正整数`);
   const right = norm(side), up = cross(right, fwd);
   const f = (c.heightPx / 2) / Math.tan((c.yFovDeg * Math.PI / 180) / 2);
   return { fwd, right, up, f };

@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadScenes, checkScene, checkUnits, checkExpected, unitOf, project, raycast, axisAngle } from './check.mjs';
+import { CALIB_DIR, loadScenes, checkScene, checkFormat, checkUnits, checkExpected, unitOf, cameraBasis, objectTransform, project, raycast, axisAngle } from './check.mjs';
 
 const clone = x => JSON.parse(JSON.stringify(x));
 const scenes = loadScenes();
-const get = name => clone(scenes.find(s => s.name === name).scene);
+const allScenes = loadScenes(CALIB_DIR, { all: true });
+const get = name => clone(allScenes.find(s => s.name === name).scene);
 
 test('七个场景都在，全部通过', () => {
   assert.deepEqual(scenes.map(s => s.name), ['probe-aux-sample', 'probe-axes-turntable', 'probe-gray-chart', 'probe-moving-cube', 'probe-occlusion', 'probe-plane-steps', 'probe-thin-geometry']);
@@ -147,4 +148,139 @@ test('辅助样本场景：点名的像素换一种取法答案就变（挪四�
   // 小片离对焦面远：孔径不是 0 时它的弥散圆直径 = 孔径 × 焦距（像素）× |1/物距 − 1/对焦距离|，远大于一个像素
   const c = s.camera, f = c.heightPx / 2 / Math.tan(c.yFovDeg * Math.PI / 360), chip = s.objects.find(o => o.id === 'chip');
   assert.ok(c.apertureDiameterM * f * Math.abs(1 / -chip.positionM[2] - 1 / c.focusDistanceM) > 10);
+});
+
+test('零向量旋转轴报明确参数错误并说明改法，不算成 NaN', () => {
+  // 直接调 axisAngle / objectTransform 遇到零向量或近零向量必须抛 RangeError 并提示怎么改
+  for (const badAxis of [[0, 0, 0], [1e-12, 0, 0], [-0, 0, 0]]) {
+    assert.throws(
+      () => axisAngle(badAxis, Math.PI / 2),
+      err => err instanceof RangeError && /零向量/.test(err.message) && /请改/.test(err.message),
+      `axisAngle(${JSON.stringify(badAxis)}) 应报零向量参数错误`,
+    );
+  }
+  assert.throws(
+    () => objectTransform({ positionM: [0, 0, 0], rotation: { axisDir: [0, 0, 0], angleRad: 0 } }, 0),
+    err => err instanceof RangeError && /零向量/.test(err.message) && /请改/.test(err.message),
+  );
+  assert.throws(
+    () => objectTransform({ positionM: [0, 0, 0], motion: { kind: 'spin', pivotM: [0, 0, 0], axisDir: [0, 0, 0], angularVelocityRadPerFrame: 0.1 } }, 1),
+    err => err instanceof RangeError && /零向量/.test(err.message) && /请改/.test(err.message),
+  );
+
+  // 场景里的静态 rotation.axisDir 给成零向量（即便角度为 0）也在格式阶段被拒收，且报错说明怎么改
+  const rotProblems = problems('probe-axes-turntable', s => {
+    const arm = s.objects.find(o => o.id === 'turntable-arm');
+    arm.rotation.axisDir = [0, 0, 0];
+    arm.rotation.angleRad = 0;
+  });
+  assert.ok(
+    rotProblems.some(p => p.includes('rotation.axisDir') && /零向量/.test(p) && /请改/.test(p)),
+    `rotation.axisDir 零向量未按预期报错：${rotProblems.join('\n')}`,
+  );
+
+  // 场景里的运动 motion.axisDir 给成零向量也在格式阶段被拒收，且报错说明怎么改
+  const spinProblems = problems('probe-axes-turntable', s => {
+    const tt = s.objects.find(o => o.id === 'turntable');
+    tt.motion.axisDir = [0, 0, 0];
+  });
+  assert.ok(
+    spinProblems.some(p => p.includes('motion.axisDir') && /零向量/.test(p) && /请改/.test(p)),
+    `motion.axisDir 零向量未按预期报错：${spinProblems.join('\n')}`,
+  );
+});
+
+test('标量字段写成单元素数组时按类型不符拒收并说明改法', () => {
+  const scalarCases = [
+    ['probe-plane-steps', 'frameRateFps', s => { s.frameRateFps = [24]; }],
+    ['probe-plane-steps', 'frameRange.startFrame', s => { s.frameRange.startFrame = [0]; }],
+    ['probe-plane-steps', 'frameRange.endFrame', s => { s.frameRange.endFrame = [0]; }],
+    ['probe-plane-steps', 'camera.yFovDeg', s => { s.camera.yFovDeg = [40]; }],
+    ['probe-plane-steps', 'camera.widthPx', s => { s.camera.widthPx = [640]; }],
+    ['probe-plane-steps', 'camera.heightPx', s => { s.camera.heightPx = [360]; }],
+    ['probe-plane-steps', 'camera.nearM', s => { s.camera.nearM = [0.1]; }],
+    ['probe-plane-steps', 'camera.farM', s => { s.camera.farM = [100]; }],
+    ['probe-moving-cube', 'camera.shutterAngleDeg', s => { s.camera.shutterAngleDeg = [180]; }],
+    ['probe-aux-sample', 'camera.apertureDiameterM', s => { s.camera.apertureDiameterM = [0.05]; }],
+    ['probe-aux-sample', 'camera.focusDistanceM', s => { s.camera.focusDistanceM = [5]; }],
+    ['probe-plane-steps', 'idIndex', s => { s.objects[0].idIndex = [1]; }],
+    ['probe-thin-geometry', 'radiusM', s => { s.objects[0].radiusM = [0.002]; }],
+    ['probe-thin-geometry', 'heightM', s => { s.objects[0].heightM = [2]; }],
+    ['probe-axes-turntable', 'angleRad', s => { s.objects.find(o => o.id === 'turntable-arm').rotation.angleRad = [Math.PI / 2]; }],
+    ['probe-axes-turntable', 'angularVelocityRadPerFrame', s => { s.objects.find(o => o.id === 'turntable').motion.angularVelocityRadPerFrame = [0.06545]; }],
+    ['studio-balls@1', 'roughnessRatio', s => { s.objects.find(o => o.id === 'ball.gray').material.roughnessRatio = [0.9]; }],
+    ['studio-balls@1', 'metallicRatio', s => { s.objects.find(o => o.id === 'ball.gray').material.metallicRatio = [0]; }],
+    ['studio-balls@1', 'powerW', s => { s.lights[0].powerW = [500]; }],
+    ['probe-plane-steps', 'atFrame', s => { s.expected[0].atFrame = [0]; }],
+    ['probe-moving-cube', 'subFrameRatio', s => { s.expected[0].subFrameRatio = [0]; }],
+    ['probe-plane-steps', 'toleranceRatio', s => { s.expected[0].toleranceRatio = [0.01]; }],
+    ['probe-moving-cube', 'tolerancePx', s => { s.expected[0].tolerancePx = [0.5]; }],
+    ['probe-occlusion', 'minIouRatio', s => { s.expected.find(e => e.kind === 'projectedBox').minIouRatio = [0.95]; }],
+    ['probe-thin-geometry', 'widthPx', s => { s.expected.find(e => e.kind === 'projectedWidth').widthPx = [0.66]; }],
+    ['probe-plane-steps', 'planeDepthM', s => { s.expected[0].hits[0].planeDepthM = [1]; }],
+    ['probe-plane-steps', 'rayDistanceM', s => { s.expected[0].hits[0].rayDistanceM = [1]; }],
+  ];
+  for (const [sceneName, field, mutate] of scalarCases) {
+    const s = get(sceneName);
+    mutate(s);
+    const fmt = checkFormat(s);
+    assert.ok(
+      fmt.some(p => p.includes(field) && /类型不符/.test(p) && /请改/.test(p)),
+      `${sceneName} 的 ${field} 写成单元素数组未在 checkFormat 按类型不符拒收：${fmt.join('\n')}`,
+    );
+    const units = checkUnits(s);
+    assert.ok(
+      units.some(p => p.includes(field) && /类型不符/.test(p) && /请改/.test(p)),
+      `${sceneName} 的 ${field} 写成单元素数组未在 checkUnits 按类型不符拒收：${units.join('\n')}`,
+    );
+  }
+
+  // 字符串枚举标量字段写成单元素数组也不得靠 JS 隐式转串过关
+  const enumCases = [
+    ['probe-plane-steps', 'shape', s => { s.objects[0].shape = ['plane']; }],
+    ['probe-axes-turntable', 'motion.kind', s => { s.objects.find(o => o.id === 'turntable').motion.kind = ['spin']; }],
+    ['probe-plane-steps', 'kind', s => { s.expected[0].kind = ['pixelHits']; }],
+  ];
+  for (const [sceneName, field, mutate] of enumCases) {
+    const p = problems(sceneName, mutate);
+    assert.ok(p.some(x => x.includes(field) && /类型/.test(x) && /请/.test(x)), `${sceneName} 的 ${field} 写成单元素数组未被拒收：${p.join('\n')}`);
+  }
+
+  // 直接调 cameraBasis / objectTransform 遇到单元素数组标量也必须拒收
+  const cam = get('probe-plane-steps').camera;
+  assert.throws(() => cameraBasis({ ...cam, yFovDeg: [40] }), /类型不符/);
+  assert.throws(() => cameraBasis({ ...cam, heightPx: [360] }), /类型不符/);
+  assert.throws(
+    () => objectTransform({ positionM: [0, 0, 0], motion: { kind: 'spin', pivotM: [0, 0, 0], axisDir: [0, 1, 0], angularVelocityRadPerFrame: [0.1] } }, 1),
+    err => err instanceof RangeError && /类型不符/.test(err.message) && /请改/.test(err.message),
+  );
+
+  // 直接调 checkUnits 检查空数组、单元素数组、对象与嵌套数组也按类型不符拒收
+  for (const sample of [{ nearM: [0.1] }, { camera: { widthPx: [640] } }, { positionM: [1] }, { nearM: {} }, { emissionLinear: [[1], 0, 0] }]) {
+    const u = checkUnits(sample);
+    assert.ok(u.length >= 1 && u.some(p => /类型不符/.test(p) && /请改/.test(p)), `${JSON.stringify(sample)} 未被 checkUnits 拒收：${u.join('\n')}`);
+  }
+});
+
+test('全部 11 个校准场景逐一通过检查器（无误伤）', () => {
+  const expectedNames = [
+    'boxes-explode@1',
+    'hdr-post@1',
+    'mech-head-proxy@1',
+    'probe-aux-sample',
+    'probe-axes-turntable',
+    'probe-gray-chart',
+    'probe-moving-cube',
+    'probe-occlusion',
+    'probe-plane-steps',
+    'probe-thin-geometry',
+    'studio-balls@1',
+  ];
+  assert.deepEqual(allScenes.map(s => s.name), expectedNames);
+  for (const { name, scene } of allScenes) {
+    assert.deepEqual(checkFormat(scene), [], `${name} checkFormat 失败`);
+    assert.deepEqual(checkUnits(scene), [], `${name} checkUnits 失败`);
+    assert.deepEqual(checkScene(scene, name), [], `${name} checkScene 失败`);
+    assert.ok(scene.expected.length > 0, `${name} 至少包含 1 条标准答案`);
+  }
 });
