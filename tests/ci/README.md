@@ -104,7 +104,7 @@ node tests/ci/smoke-render.mjs --out out/ci/smoke
 | b-render | 只在设了 `RAEA_BIN` 时运行：`film build --gpu software-ok`（B 的画幅只来自 film.json，按模版原尺寸出） | 与 a、c 相同的成片核对 |
 | d-render | 只在本机有光追运行时缓存（或设了 `BEIMING_PT_BIN`）且 GPU 探测可用时运行：`new-film d` → `film build --size 384x216` | 与 a、c 相同的成片核对与中段静帧接触印 |
 | beiming | 《北冥》1.5、4.0、7.6 秒与 lab 自测页 look 的静帧 | 不是黑屏或纯色 |
-| golden | 有 `tools/baseline/golden.mjs` 时：清单在就比对，不在就首次采集 | 与金标准一致（退出码 4 表示像素变了） |
+| golden | 有 `tools/baseline/golden.mjs` 时：清单在就比对，缺失时默认跳过采集（首次采集需显式传 `--golden capture`） | 与金标准一致（退出码 4 表示像素变了） |
 
 临时作品建在 `films/ci-smoke-*/`（页面服务只认仓库内的目录），结束、出错或被中断时都会删掉；加 `--keep` 可以保留下来排查。产物、报告和接触印 `contact.jpg` 放在 `--out` 指定的目录。`--plan` 只打印每段要跑的命令，不执行。
 
@@ -160,12 +160,17 @@ node tools/nightly/rebuild.mjs                                                  
 
 ## 金标准首次采集
 
-smoke-render 在 SwiftShader 下的平台键是 `linux-swiftshader`（本机用 SwiftShader 模拟时是 `<系统>-swiftshader`）。比对工具与清单格式归 `tools/baseline/`、`docs/style-baselines/POLICY.md`（基线工作包）。还没有 `tests/golden/linux-swiftshader/manifest.json` 时，CI 会运行采集，把结果上传为工件 `golden-capture-linux-swiftshader`，这一次不做比对，在 summary 里给出提示。提交清单的步骤：
+smoke-render 在 SwiftShader 下的平台键是 `linux-swiftshader`（本机用 SwiftShader 模拟时是 `<系统>-swiftshader`）。比对工具与清单格式归 `tools/baseline/`、`docs/style-baselines/POLICY.md`（基线工作包）。`tests/golden/linux-swiftshader/manifest.json` 已审批入库，CI 默认执行比对；其他尚未建基线的平台在 `--golden auto` 下会直接跳过采集（避免每次空耗 3–4 分钟只采不比）。需要为新平台首次采集候选时，可按环境二选一：
 
-1. 在 Actions 里打开这次运行，确认 smoke-render 的接触印画面正常：采集到的就是以后的基准，画面不对时不要提交。
-2. 在仓库根目录取回工件：`gh run download <运行编号> -n golden-capture-linux-swiftshader -D .`。工件里保留了仓库相对路径，文件会落在 `tests/golden/linux-swiftshader/`。
-3. 只提交清单：`git add tests/golden/linux-swiftshader/manifest.json`。帧图按 POLICY.md 放 Release 或 LFS，不进 git。
-4. 之后的 CI 都会比对。像素有变化时退出码为 4：如果是有意改动，按 POLICY.md 走基线更新，在同一个 PR 里更新清单，并在 CHANGELOG 里写明改了哪些画面。
+- **远程 / CI 采集**：在目标环境显式运行 `node tests/ci/smoke-render.mjs --only golden --golden capture --platform <平台键>`（CI 冒烟若产出 `out/ci/smoke/golden-capture/` 会随 `golden-capture-linux-swiftshader` 上传），再用 `gh run download <运行编号> -n <工件名> -D .` 在仓库根目录解开，文件会落在 `tests/golden/<平台键>/`。
+- **本机直接采集**：在目标平台运行 `node tools/baseline/golden.mjs capture --set <集合> --platform <平台键>`，工具会在 `tests/golden/<平台键>/manifest.json` 写出待审批候选，并在截帧目录生成包含全部帧的审批总览 `contact.png`。
+
+审批与提交步骤：
+
+1. 审批人核对 `contact.png`（全部候选帧总览，及冒烟 `contact.jpg` / 原帧），确认画面正常：采集到的就是以后的基准，画面不对时不要提交。
+2. 审批人运行 `node tools/baseline/golden.mjs approve --platform <平台键> --set <集合> --by <审批人> --reason <理由> [--commit <提交>]`，将候选转正并追加审批记录。
+3. 只提交清单与审批记录：`git add tests/golden/<平台键>/manifest.json tests/golden/approvals.jsonl`。帧图按 POLICY.md 放 Release 或 LFS，不进 git。
+4. 之后的 CI 都会比对。像素有变化时退出码为 4：如果是有意改动，按 POLICY.md 走基线更新，在同一个 PR 里更新清单，并在 `changelog.d/` 写明改了哪些画面。
 
 ## 发布
 

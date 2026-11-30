@@ -34,9 +34,12 @@ test('参数错误 exit 2，信封里写明原因', async () => {
     assert.match(r.json.error.code, /^usage\./);
     assert.match(r.json.error.message, re);
   }
-  const nonSoftware = await runNode(TOOL, ['--golden', 'compare', '--json'], { env: { BEIMING_ANGLE: 'metal' } });
-  assert.equal(nonSoftware.code, 2);
-  assert.match(nonSoftware.json.error.message, /--platform/);
+  for (const mode of ['compare', 'capture']) {
+    const nonSoftware = await runNode(TOOL, ['--golden', mode, '--json'], { env: { BEIMING_ANGLE: 'metal' } });
+    assert.equal(nonSoftware.code, 2, `--golden ${mode} 非软件渲染无 --platform 应 exit 2`);
+    assert.match(nonSoftware.json.error.message, /--platform/);
+    assert.match(nonSoftware.json.error.message, /darwin-metal/);
+  }
 });
 
 test('--plan：列出每段的命令，不建作品、不建输出目录', async () => {
@@ -52,6 +55,163 @@ test('--plan：列出每段的命令，不建作品、不建输出目录', async
   assert.deepEqual(smokeFilms(), before);
   const gpu = await runNode(TOOL, ['--plan', '--only', 'golden', '--json'], { env: { BEIMING_ANGLE: 'metal' } });
   assert.match(gpu.json.phases[0].commands[0], /跳过：不是软件渲染/);
+  const linux = await runNode(TOOL, ['--plan', '--only', 'golden', '--platform', 'linux-swiftshader', '--json'], { env: { BEIMING_ANGLE: 'swiftshader' } });
+  assert.equal(linux.code, 0, linux.stderr);
+  assert.match(linux.json.phases[0].commands[0], /tests\/golden\/linux-swiftshader\/manifest\.json 存在：node tools\/baseline\/golden\.mjs compare --set ci --platform linux-swiftshader/);
+});
+
+test('golden 阶段（I2）：缺失跳过、显式 capture、已有清单走 compare，且破损/候选/悬空链接均 fail-closed', async () => {
+  const sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'bm-smoke-i2-')));
+  try {
+    const toolDir = path.join(sandbox, 'tools/baseline');
+    fs.mkdirSync(toolDir, { recursive: true });
+    const logFile = path.join(sandbox, 'golden-calls.log');
+    // 桩 golden.mjs：按真实 golden.mjs 的协议区分 candidate/approved/破损清单，并记录每次调用
+    fs.writeFileSync(path.join(toolDir, 'golden.mjs'), [
+      "import fs from 'node:fs';",
+      "import path from 'node:path';",
+      'const args = process.argv.slice(2);',
+      "if (args.includes('--help')) { process.stdout.write('--platform --frame-timeout\\n'); process.exit(0); }",
+      `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n');`,
+      "const pi = args.indexOf('--platform');",
+      "const pk = pi >= 0 ? args[pi + 1] : 'linux-swiftshader';",
+      "const mf = path.join(process.cwd(), 'tests/golden', pk, 'manifest.json');",
+      "if (args[0] === 'capture') {",
+      '  let existing = null;',
+      "  try { existing = JSON.parse(fs.readFileSync(mf, 'utf8')); } catch { existing = null; }",
+      "  if (existing?.sets?.ci && existing.sets.ci.status !== 'candidate') {",
+      "    process.stdout.write(JSON.stringify({ ok: true, exitCode: 0, warnings: ['ci：' + pk + ' 已有经审批的基线，capture 不覆盖'], data: [{ set: 'ci', candidate: false }] }) + '\\n');",
+      '    process.exit(0);',
+      '  }',
+      '  fs.mkdirSync(path.dirname(mf), { recursive: true });',
+      "  fs.writeFileSync(mf, JSON.stringify({ platformKey: pk, sets: { ci: { status: 'candidate' } } }) + '\\n');",
+      "  process.stdout.write(JSON.stringify({ ok: true, exitCode: 0, warnings: [], data: [{ set: 'ci', candidate: true }] }) + '\\n');",
+      '  process.exit(0);',
+      '}',
+      "if (args[0] === 'compare') {",
+      '  let doc;',
+      "  try { doc = JSON.parse(fs.readFileSync(mf, 'utf8')); } catch (e) {",
+      "    process.stdout.write(JSON.stringify({ ok: false, exitCode: 4, error: { code: 'contract.bad-manifest', message: '清单读不出来：' + e.message, hint: '用 git checkout 还原' } }) + '\\n');",
+      '    process.exit(4);',
+      '  }',
+      "  if (doc?.sets?.ci?.status === 'candidate') {",
+      "    process.stdout.write(JSON.stringify({ ok: false, exitCode: 3, error: { code: 'env.no-baseline', message: '只有待审批的候选', hint: '先用 golden approve 转正' } }) + '\\n');",
+      '    process.exit(3);',
+      '  }',
+      "  if (doc?.sets?.ci?.mismatch) {",
+      "    process.stdout.write(JSON.stringify({ ok: false, exitCode: 4, error: { code: 'contract.golden-mismatch', message: '与基线不一致', hint: '走基线更新' } }) + '\\n');",
+      '    process.exit(4);',
+      '  }',
+      "  process.stdout.write(JSON.stringify({ ok: true, exitCode: 0, data: [] }) + '\\n');",
+      '  process.exit(0);',
+      '}',
+      'process.exit(99);',
+    ].join('\n') + '\n');
+
+    const env = { BEIMING_ANGLE: 'swiftshader' };
+    const mfPath = path.join(sandbox, 'tests/golden/linux-swiftshader/manifest.json');
+
+    // --golden off：--plan 与实际运行都不包含 golden 阶段
+    const planOff = await runNode(TOOL, ['--plan', '--only', 'golden', '--golden', 'off', '--root', sandbox, '--platform', 'linux-swiftshader', '--json'], { env });
+    assert.equal(planOff.code, 0, planOff.stderr);
+    assert.deepEqual(planOff.json.phases, []);
+    const runOff = await runNode(TOOL, ['--only', 'golden', '--golden', 'off', '--root', sandbox, '--platform', 'linux-swiftshader', '--out', path.join(sandbox, 'out-off'), '--json'], { env });
+    assert.equal(runOff.code, 0, runOff.stderr);
+    assert.deepEqual(runOff.json.phases, []);
+
+    const planMiss = await runNode(TOOL, ['--plan', '--only', 'golden', '--root', sandbox, '--platform', 'linux-swiftshader', '--json'], { env });
+    assert.equal(planMiss.code, 0, planMiss.stderr);
+    assert.match(planMiss.json.phases[0].commands[0], /跳过：缺少 tests\/golden\/linux-swiftshader\/manifest\.json/);
+
+    const planCap = await runNode(TOOL, ['--plan', '--only', 'golden', '--golden', 'capture', '--root', sandbox, '--platform', 'linux-swiftshader', '--json'], { env });
+    assert.equal(planCap.code, 0, planCap.stderr);
+    assert.match(planCap.json.phases[0].commands[0], /node tools\/baseline\/golden\.mjs capture --set ci --platform linux-swiftshader/);
+
+    // 1. 清单缺失 + auto（默认）：直接跳过，不调用 golden.mjs，也不写出 manifest.json
+    const autoMiss = await runNode(TOOL, ['--only', 'golden', '--root', sandbox, '--platform', 'linux-swiftshader', '--out', path.join(sandbox, 'out-auto-missing'), '--json'], { env });
+    assert.equal(autoMiss.code, 0, autoMiss.stderr);
+    assert.equal(autoMiss.json.phases[0].status, 'skip');
+    assert.equal(autoMiss.json.phases[0].details.mode, 'skip');
+    assert.match(autoMiss.json.phases[0].reason, /缺少 tests\/golden\/linux-swiftshader\/manifest\.json/);
+    assert.match(autoMiss.json.phases[0].reason, /--golden capture/);
+    assert.equal(fs.existsSync(logFile), false, 'auto 缺失清单时不得触发 golden.mjs 采集');
+    assert.equal(fs.existsSync(mfPath), false);
+
+    // 2. 清单缺失 + --golden compare：仍然以 exit 4（GOLDEN_MISSING）严格失败
+    const cmpMiss = await runNode(TOOL, ['--only', 'golden', '--golden', 'compare', '--root', sandbox, '--platform', 'linux-swiftshader', '--out', path.join(sandbox, 'out-cmp-miss'), '--json'], { env });
+    assert.equal(cmpMiss.code, 4, cmpMiss.stderr);
+    assert.match(cmpMiss.json.phases[0].reason, /没有 tests\/golden\/linux-swiftshader\/manifest\.json/);
+    assert.equal(fs.existsSync(logFile), false);
+
+    // 3. 清单缺失 + 显式 --golden capture：正常执行采集并复制到 golden-capture
+    const outCap = path.join(sandbox, 'out-cap');
+    const cap = await runNode(TOOL, ['--only', 'golden', '--golden', 'capture', '--root', sandbox, '--platform', 'linux-swiftshader', '--out', outCap, '--json'], { env });
+    assert.equal(cap.code, 0, cap.stderr);
+    assert.equal(cap.json.phases[0].status, 'warn');
+    assert.equal(cap.json.phases[0].details.mode, 'capture');
+    assert.equal(fs.existsSync(path.join(outCap, 'golden-capture/tests/golden/linux-swiftshader/manifest.json')), true);
+
+    // 4. 清单存在但仍为 candidate + auto：必须 fail-closed 返回 exit 3，不跳过、不误报「像素有变化」
+    const autoCand = await runNode(TOOL, ['--only', 'golden', '--root', sandbox, '--platform', 'linux-swiftshader', '--out', path.join(sandbox, 'out-cand'), '--json'], { env });
+    assert.equal(autoCand.code, 3, autoCand.stderr);
+    assert.equal(autoCand.json.phases[0].status, 'fail');
+    assert.match(autoCand.json.phases[0].reason, /只有待审批的候选/);
+    assert.match(autoCand.json.phases[0].reason, /golden approve/);
+    assert.doesNotMatch(autoCand.json.phases[0].reason, /像素有变化/);
+
+    // 5. 清单破损（非 JSON）+ auto：必须 fail-closed 返回 exit 4，不误报「像素有变化」
+    fs.writeFileSync(mfPath, '{broken json');
+    const autoBad = await runNode(TOOL, ['--only', 'golden', '--root', sandbox, '--platform', 'linux-swiftshader', '--out', path.join(sandbox, 'out-bad'), '--json'], { env });
+    assert.equal(autoBad.code, 4, autoBad.stderr);
+    assert.equal(autoBad.json.phases[0].status, 'fail');
+    assert.match(autoBad.json.phases[0].reason, /清单读不出来/);
+    assert.doesNotMatch(autoBad.json.phases[0].reason, /像素有变化/);
+
+    // 6. 像素不一致（contract.golden-mismatch）+ auto：返回 exit 4 并保留「像素有变化」指引
+    fs.writeFileSync(mfPath, JSON.stringify({ platformKey: 'linux-swiftshader', sets: { ci: { mismatch: true } } }) + '\n');
+    const autoDiff = await runNode(TOOL, ['--only', 'golden', '--root', sandbox, '--platform', 'linux-swiftshader', '--out', path.join(sandbox, 'out-diff'), '--json'], { env });
+    assert.equal(autoDiff.code, 4, autoDiff.stderr);
+    assert.match(autoDiff.json.phases[0].reason, /像素有变化/);
+
+    // 7. 清单已转正 + auto（默认）：切到 compare 且通过
+    fs.writeFileSync(mfPath, JSON.stringify({ platformKey: 'linux-swiftshader', sets: { ci: { approval: { by: 'tester' } } } }) + '\n');
+    const autoHit = await runNode(TOOL, ['--only', 'golden', '--root', sandbox, '--platform', 'linux-swiftshader', '--out', path.join(sandbox, 'out-auto-hit'), '--json'], { env });
+    assert.equal(autoHit.code, 0, autoHit.stderr);
+    assert.equal(autoHit.json.phases[0].status, 'pass');
+    assert.equal(autoHit.json.phases[0].details.mode, 'compare');
+
+    // 8. 已有已审批基线再跑 --golden capture：不得把旧清单拷贝成 golden-capture 待审批工件
+    const outCapExisting = path.join(sandbox, 'out-cap-existing');
+    const capExisting = await runNode(TOOL, ['--only', 'golden', '--golden', 'capture', '--root', sandbox, '--platform', 'linux-swiftshader', '--out', outCapExisting, '--json'], { env });
+    assert.equal(capExisting.code, 0, capExisting.stderr);
+    assert.equal(capExisting.json.phases[0].status, 'warn');
+    assert.match(capExisting.json.phases[0].reason, /未写出新的待审批候选/);
+    assert.match(capExisting.json.phases[0].reason, /golden update/);
+    assert.equal(fs.existsSync(path.join(outCapExisting, 'golden-capture')), false);
+
+    // 9. 悬空符号链接 + auto：视为路径存在并交 compare fail-closed，不得静默跳过
+    fs.rmSync(mfPath, { force: true });
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(path.join(sandbox, 'missing-target.json'), mfPath);
+      symlinkCreated = true;
+    } catch (e) {
+      if (process.platform !== 'win32' || e.code !== 'EPERM') throw e;
+    }
+    if (symlinkCreated) {
+      const autoDangling = await runNode(TOOL, ['--only', 'golden', '--root', sandbox, '--platform', 'linux-swiftshader', '--out', path.join(sandbox, 'out-dangling'), '--json'], { env });
+      assert.equal(autoDangling.code, 4, autoDangling.stderr);
+      assert.equal(autoDangling.json.phases[0].status, 'fail');
+      assert.equal(autoDangling.json.phases[0].details.mode, 'compare');
+    }
+
+    const calls = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(calls[0][0], 'capture');
+    assert.equal(calls[1][0], 'compare');
+    assert.equal(calls[calls.length - 1][0], symlinkCreated ? 'compare' : 'capture');
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
 });
 
 test('环境不全：出片前就 exit 3，列出哪一段缺什么，不留临时作品', async () => {

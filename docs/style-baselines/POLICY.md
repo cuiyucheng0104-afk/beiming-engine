@@ -77,7 +77,7 @@
 | 改了 `engine/`、`src/`、`lab/`、`assets/`、`fonts/`、`index.html` 或路线模版，合入前（像素保护） | `node tools/baseline/golden.mjs compare --set beiming-core,lab,templates --strict` | exit 0；不是 0 就看报告里的热图和接触印 |
 | 想知道是哪个提交改了像素 | `… compare --set <集合> --against <提交>` | 只把那个提交的页面（约 60 MB）导出到临时目录现渲，结束即删，不建 worktree |
 | 另一台机器的画面 | 那台机器 `… capture --set <集合> --out <目录>`，拷过来 `… compare --set <集合> --ref-dir <目录>` | 按跨平台容差 |
-| CI 冒烟（`tests/ci/smoke-render.mjs` 的 golden 阶段，`BEIMING_ANGLE=swiftshader`） | 有 `tests/golden/linux-swiftshader/manifest.json`：`… compare --set ci --platform linux-swiftshader --json`（软件渲染下冒烟脚本默认就是 `ci` 集合，见第 8 节）；没有：同样参数的 `capture`，结果作为工件 `golden-capture` 上传 | compare exit 0 通过、4 像素不一致；capture 写出的是待审批候选，按第 6 节转正 |
+| CI 冒烟（`tests/ci/smoke-render.mjs` 的 golden 阶段，`BEIMING_ANGLE=swiftshader`） | 有 `tests/golden/linux-swiftshader/manifest.json`：`… compare --set ci --platform linux-swiftshader --json`（软件渲染下冒烟脚本默认就是 `ci` 集合，见第 8 节）；清单缺失时 `--golden auto` 默认跳过采集（首次采集需显式传 `--golden capture`，结果作为工件 `golden-capture` 上传） | compare exit 0 通过、4 像素不一致；显式 capture 写出的是待审批候选，按第 6 节转正 |
 | 新作品出片前、改了带累计状态的镜头 | `node tools/baseline/determinism.mjs films/<名> --seams --workers 4` | exit 0：新页面、乱序、顺序三种渲法逐像素一致 |
 | 《北冥》样片 | `node tools/baseline/determinism.mjs . --seams --workers 4 --cuts 72,120 --random 5 --frames 0,239` | 2026-11-10 实测 18 帧通过，41.7 秒 |
 
@@ -93,7 +93,7 @@
    - 像素相关路径有未提交改动时拒绝。
    - `--commit` 可以是 HEAD，也可以是与 HEAD 在这些集合用到的像素路径上逐字节相同的稳定提交（例如集成分支的合并基底）；这样工作分支被压扁合并后，清单里的提交仍然找得到。
    - 每次更新在 `tests/golden/approvals.jsonl` 追加一行：谁、为什么、哪个提交、更新前后的摘要、新增 / 删除 / 变化的帧。这个文件只追加。
-3. **另一台机器采集的基线（CI 的 `linux-swiftshader`、没有 GPU 的人拿不到的平台）**：在那台机器上 `capture --set <集合> --platform <平台键>`，工具把截帧写成待审批候选（`tests/golden/<平台键>/manifest.json` 里该集合 `status: "candidate"`、`approval: null`，另记像素相关路径的内容摘要 `source.pixelTree`）。CI 的 smoke-render 首次运行就是这样做的，并把候选作为工件 `golden-capture` 上传。`--platform` 采集同时在截帧目录拼一张总览 `contact.png`（全部帧，4 列），审批要看的就是它和原帧。审批人下载工件、在仓库根目录解开、看过总览与原帧后转正：
+3. **另一台机器采集的基线（CI 的 `linux-swiftshader`、没有 GPU 的人拿不到的平台）**：在那台机器上 `capture --set <集合> --platform <平台键>`，工具把截帧写成待审批候选（`tests/golden/<平台键>/manifest.json` 里该集合 `status: "candidate"`、`approval: null`，另记像素相关路径的内容摘要 `source.pixelTree`）。在 CI 上需要首次采集新平台时，可显式运行 `smoke-render.mjs --golden capture` 并把候选作为工件 `golden-capture` 上传（默认 `--golden auto` 在清单缺失时跳过采集）。`--platform` 采集同时在截帧目录拼一张总览 `contact.png`（全部帧，4 列），审批要看的就是它和原帧。审批人下载工件、在仓库根目录解开、看过总览与原帧后转正：
    `node tools/baseline/golden.mjs approve --platform <平台键> --set <集合> --by <批准人> --reason <理由> [--commit <提交>] [--ref <出处>]`
    - 不重渲（本机渲不出别的平台的像素），只核对：候选按现在的 `sets.json` 截的（集合哈希一致）；登记提交在候选用到的像素相关路径上与采集时逐字节相同（按 `source.pixelTree` 核对，不需要采集时的提交在本地——CI 的合并提交在 PR 合入后就找不到了，这时用 `--commit` 指合入后的提交）。
    - 候选转正前不参与比对（`compare` 视为本平台没有基线，exit 3），也不能入库（规范检查 `baseline.manifests` 报错）。已有经审批基线的集合，`capture --platform` 不覆盖。
@@ -123,7 +123,7 @@
 
 CI 建议只比 `ci` 集合：`compare --set ci --platform linux-swiftshader`。原生 4K、全分辨率与 `lab:kun_peng` 由 GPU 平台的 beiming-core、lab 守。
 
-已有基线：`darwin-metal` 上五套。beiming-core、lab、beiming-detail 登记于 c49da14，11-10 在底座 87fd5bf、11-11 在 9682eee 上复核逐像素一致。templates 在 P15 重写 C 模版后于 9682eee 重新登记。fixtures（含灰阶色卡，守截图链路本身改色）11-11 首次登记。见 [records/2026-11-10-rebase-87fd5bf.md](records/2026-11-10-rebase-87fd5bf.md)、[records/2026-11-11-review-fixes.md](records/2026-11-11-review-fixes.md)。**还没有**：`win-vulkan`（RTX 工作站）、`linux-swiftshader`（CI 首跑采集候选后按第 6 节第 3 条转正）。
+已有基线：`darwin-metal` 上五套（`beiming-core`、`lab`、`beiming-detail` 登记于 `c49da14`，11-10 在底座 `87fd5bf`、11-11 在 `9682eee` 上复核逐像素一致；`templates` 在 P15 重写 C 模版后于 `9682eee` 重新登记；`fixtures` 含灰阶色卡，守截图链路本身改色，11-11 首次登记，见 [records/2026-11-10-rebase-87fd5bf.md](records/2026-11-10-rebase-87fd5bf.md)、[records/2026-11-11-review-fixes.md](records/2026-11-11-review-fixes.md)）；`linux-swiftshader` 上 `ci` 集合一套（38 帧，登记于 `736a455b`，经用户 2026-11-30 审看后通过 `golden approve` 转正入库）。**还没有**：`win-vulkan`（RTX 工作站）。
 
 ## 9. 与色彩链、编码的关系
 
