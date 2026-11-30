@@ -4,7 +4,8 @@
 声音剧本（TREATMENT.md §11）：
   0–24     远处江面的水声 + 雾里的远风，宽而闷
   boat-in  第 24 帧舟入画、第一桨落水：一声闷的入水（低频水团 + 一点气泡音高下滑）；之后每 16 帧一桨（24、40、56），
-           声像跟着舟从左往中间走；桨声底下垫一层近处的船边拍水，舟入画才有
+           声像跟着舟从左往中间走；桨声底下垫一层近处的船边拍水，舟入画才有。
+           film.json 的 audio.erb.enabled = true 时三桨改走 ERB（engine/audio/erb_foley.py）：从同一声桨学出模型，每桨各渲一条新 take
   oar-stop 第 60 帧停桨、桨尖滴水：一声清的水滴（音高上滑的短正弦），前 3 帧把环境压下去一点让它露出来
   settle   第 78 帧舟停稳：水声与风在 78–84 帧收掉，84 帧起真静默到片尾——静止的画面配静止的声音
 对位核对：写完 wav 后在混音上测两个事件的起音（第一桨、滴水），和事件帧差超过 1 帧就失败（craft/animation.md §5.7）；
@@ -60,6 +61,7 @@ def build(film_dir):
         from engine.audio.dsp import SR, N, T, fade, stereo, place, make_ir, reverb, rng, pink, white, bp, lp, hp, svf, smoothstep
         from engine.audio.ambience import wind, water
         from engine.audio.mixing import loudness_to, match_level
+        from engine.audio import erb_foley
     except ImportError as e:
         die(3, f'缺 Python 依赖：{e}', '在仓库根目录运行 npm run setup，再用 node tools/env/py.mjs 启动（或设 BEIMING_PYTHON 指向装好依赖的解释器）')
 
@@ -94,9 +96,18 @@ def build(film_dir):
         f = 700 * np.exp(-tt / 0.05) + 260
         bub = np.sin(2 * np.pi * np.cumsum(f) / SR) * ramp(0, 0.003, tt) * np.exp(-tt / 0.04) * 0.5
         return body / (np.abs(body).max() + 1e-12) + bub
+    oar_frames = list(range(f_in, f_stop, 16))                          # scene.mjs：每 16 帧一桨，桨在 24、40、56 帧落水
+    erb_report = None
+    if erb_foley.enabled(film):
+        # 打开 audio.erb：从同一声桨（plop(31)）学出 ERB 模型，每一桨各渲一条新 take（同一个动作每次不一样，不变调）
+        et = erb_foley.ErbTakes(device='auto', cache_dir=os.path.join(film_dir, 'out', 'erb-cache'))
+        takes = [w for w, _ in et.want('du.oar', plop(31), len(oar_frames)).render()['du.oar']]
+        erb_report = et.report
+    else:
+        takes = [plop(31 + i) for i in range(len(oar_frames))]
     oars = np.zeros((n, 2))
-    for i, f in enumerate(range(f_in, f_stop, 16)):                      # scene.mjs：每 16 帧一桨，桨在 24、40、56 帧落水
-        place(oars, plop(31 + i), f / fps, 1.0, pan_of(f / fps))
+    for f, w in zip(oar_frames, takes):
+        place(oars, w, f / fps, 1.0, pan_of(f / fps))
     oars = reverb(oars, make_ir(rt=0.9, pre=0.01, seed=5, length=1.0), wet=0.25, dry=1.0)
     oars, _, _ = match_level(oars, -18.0, 'mom', t_in, t_in + 0.4)
 
@@ -111,7 +122,7 @@ def build(film_dir):
     stems = {'bed': bed, 'oar': oars, 'drip': drips}
     mix = fade(sum(stems.values()), 0.25, 0.0) * (t < t_quiet)[:, None]  # 混响尾巴也在真静默前截掉
     mix, gain_db, _ = loudness_to(mix, -14.0, -1.5)
-    ctx = {'fps': fps, 'n': n, 'EV': EV, 'gain_db': float(gain_db), 'SR': SR, 't_quiet': t_quiet}
+    ctx = {'fps': fps, 'n': n, 'EV': EV, 'gain_db': float(gain_db), 'SR': SR, 't_quiet': t_quiet, 'erb': erb_report}
     return mix, ctx, stems
 
 
@@ -185,7 +196,7 @@ def main():
         shown = os.path.basename(out)
     print(json.dumps({'path': shown if not shown.startswith('..') else os.path.basename(out), 'seconds': round(len(mix) / SR, 4),
                       'lufs': round(lufs, 2), 'truePeakDbTP': round(float(tp), 2), 'gainDb': round(float(gain_db), 2),
-                      'events': onsets},
+                      'events': onsets, **({'erb': ctx['erb']} if ctx['erb'] else {})},
                      ensure_ascii=False))
 
 
