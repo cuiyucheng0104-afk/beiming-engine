@@ -891,3 +891,197 @@ test('A16 终态回写期间作业目录被轮换：补记诊断的回写落在�
   assert.deepEqual(fs.readdirSync(dir), []);
   assert.equal(fs.existsSync(path.join(retired, 'job.json.lock')), false);
 });
+
+test('取消、重放与抢占落盘前抛错时回滚本进程领取文件，不阻塞后续操作且不误删他人领取文件', { timeout: 30_000 }, async t => {
+  // 1. cancelJob 在 finishLocked 阶段因中间产物符号链接抛错，回滚领取文件后可继续取消或运行
+  {
+    const { workspace, queue, enqueue } = queueFixture(t);
+    const j1 = enqueue({ id: 'j1' });
+    const j2 = enqueue({ id: 'j2' });
+    const link1 = path.join(workspace.resolve('intermediate'), 'j1');
+    const link2 = path.join(workspace.resolve('intermediate'), 'j2');
+    fs.symlinkSync(workspace.resolve('assets'), link1);
+    fs.symlinkSync(workspace.resolve('assets'), link2);
+
+    assert.throws(() => queue.cancelJob(j1.id), { code: 'contract.bad-path' });
+    assert.throws(() => queue.cancelJob(j2.id), { code: 'contract.bad-path' });
+    assert.equal(fs.existsSync(path.join(path.dirname(queue.jobFile(j1.id)), 'attempt-1.owner-1')), false);
+    assert.equal(fs.existsSync(path.join(path.dirname(queue.jobFile(j2.id)), 'attempt-1.owner-1')), false);
+    assert.equal(queue.getJob(j1.id).status, 'queued');
+
+    fs.rmSync(link1);
+    fs.rmSync(link2);
+    assert.equal((await queue.cancelJob(j1.id)).status, 'canceled');
+    assert.equal((await queue.runJob(j2.id)).status, 'succeeded');
+  }
+
+  // 2. replay 在落盘前因中间产物符号链接抛错，只回滚本进程刚写下的新轮领取文件，保留旧轮记录，清障后可重放
+  {
+    const { workspace, queue, enqueue } = queueFixture(t);
+    const job = enqueue({ id: 'j-replay' });
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { loadQueue } from ${JSON.stringify(api)};
+      const [root, id] = process.argv.slice(1);
+      const q = loadQueue(root, { handlers: { draft: ({ step }) => step('render:s01', () => process.exit(0)) } });
+      await q.runJob(id);
+    `, workspace.root, job.id], { encoding: 'utf8', timeout: 25_000 });
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(queue.getJob(job.id).status, 'running');
+
+    const jobDir = path.dirname(queue.jobFile(job.id));
+    const link = path.join(workspace.resolve('intermediate'), job.id);
+    fs.rmSync(link, { recursive: true, force: true });
+    fs.symlinkSync(workspace.resolve('assets'), link);
+
+    assert.throws(() => queue.replay(job.id), { code: 'contract.bad-path' });
+    assert.equal(fs.existsSync(path.join(jobDir, 'attempt-2.owner-1')), false);
+    assert.equal(fs.existsSync(path.join(jobDir, 'attempt-1.owner-1')), true);
+
+    fs.rmSync(link);
+    const replayed = await queue.replay(job.id);
+    assert.equal(replayed.status, 'succeeded');
+    assert.equal(replayed.attempt, 2);
+  }
+
+  // 3. 抢占后切换到下一轮落盘失败时回滚新轮领取文件，不阻塞后续重放
+  {
+    const entered = Promise.withResolvers();
+    const released = Promise.withResolvers();
+    const { queue, enqueue } = queueFixture(t, {
+      scheduler: device(),
+      handlers: {
+        draft: ({ job, signal }) => {
+          if (job.attempt > 1) return 'recovered';
+          entered.resolve();
+          return aborting(signal, released.promise);
+        },
+        final: () => 'done',
+      },
+    });
+    const draftJob = enqueue({ id: 'j-preempt' });
+    const jobFilePath = queue.jobFile(draftJob.id);
+    const jobDir = path.dirname(jobFilePath);
+    const draftRun = queue.runJob(draftJob.id);
+    await entered.promise;
+    const finalRun = queue.runJob(enqueue({ id: 'j-final', kind: 'final' }).id);
+
+    const realRename = fs.renameSync;
+    let injected = false;
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      if (!injected && to === jobFilePath && fs.existsSync(path.join(jobDir, 'attempt-2.owner-1'))) {
+        injected = true;
+        throw Object.assign(new Error('模拟磁盘满'), { code: 'ENOSPC' });
+      }
+      return realRename(from, to);
+    });
+
+    released.resolve();
+    await assert.rejects(draftRun, { code: 'ENOSPC' });
+    assert.equal((await finalRun).status, 'succeeded');
+    assert.equal(injected, true);
+    assert.equal(fs.existsSync(path.join(jobDir, 'attempt-2.owner-1')), false);
+    assert.equal(queue.getJob(draftJob.id).status, 'stopped');
+    assert.equal(queue.getJob(draftJob.id).attempt, 1);
+
+    const recovered = await queue.replay(draftJob.id);
+    assert.equal(recovered.status, 'succeeded');
+    assert.equal(recovered.attempt, 2);
+    assert.equal(recovered.result, 'recovered');
+  }
+
+  // 4. 回滚领取文件按凭据核验，绝不删除其他进程写下的领取文件
+  {
+    const { queue, enqueue } = queueFixture(t);
+    const job = enqueue({ id: 'j-foreign' });
+    const jobFilePath = queue.jobFile(job.id);
+    const ownerFile = path.join(path.dirname(jobFilePath), 'attempt-1.owner-1');
+    const foreignToken = '999999 foreign-owner-token\n';
+    const realRename = fs.renameSync;
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      if (to === jobFilePath) {
+        fs.writeFileSync(ownerFile, foreignToken);
+        throw Object.assign(new Error('模拟落盘失败'), { code: 'ENOSPC' });
+      }
+      return realRename(from, to);
+    });
+    assert.throws(() => queue.cancelJob(job.id), { code: 'ENOSPC' });
+    assert.equal(fs.readFileSync(ownerFile, 'utf8'), foreignToken);
+  }
+});
+
+test('核心作业运行中且超预留额大预览排队时，预留池内的小预览与核验不被饿死', { timeout: 30_000 }, async () => {
+  // 1. core(800) 占满主预算，大预览(300)排队，预留池(200)内的小预览(120)与核验(80)应立即获准
+  {
+    const s = new Scheduler({ totalMB: 1000, previewReserveMB: 200 });
+    const coreLease = await s.acquire({ kind: 'core', vramMB: 800 });
+    const bigPreview = s.acquire({ kind: 'preview', vramMB: 300 });
+    const smallPreview = s.acquire({ kind: 'preview', vramMB: 120 });
+    const verifyReq = s.acquire({ kind: 'verify', vramMB: 80 });
+    let smallGranted = false;
+    let verifyGranted = false;
+    smallPreview.then(() => { smallGranted = true; });
+    verifyReq.then(() => { verifyGranted = true; });
+    try {
+      await stillPending(bigPreview);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(smallGranted, true, '核心作业占满主预算时，预留池内小预览不应被饿死');
+      assert.equal(verifyGranted, true, '核心作业占满主预算时，预留池内核验不应被饿死');
+      const [pLease, vLease] = await Promise.all([smallPreview, verifyReq]);
+      pLease.release();
+      vLease.release();
+      await stillPending(bigPreview);
+    } finally {
+      coreLease.release();
+    }
+    (await bigPreview).release();
+  }
+
+  // 2. final(400) 与 core(400) 并行占满主预算，超预留大预览(300)同样不应饿死预留池内的小预览与核验
+  {
+    const s = new Scheduler({ totalMB: 1000, previewReserveMB: 200 });
+    const finalLease = await s.acquire({ kind: 'final', vramMB: 400 });
+    const coreLease = await s.acquire({ kind: 'core', vramMB: 400 });
+    const bigPreview = s.acquire({ kind: 'preview', vramMB: 300 });
+    const smallPreview = s.acquire({ kind: 'preview', vramMB: 120 });
+    const verifyReq = s.acquire({ kind: 'verify', vramMB: 80 });
+    let smallGranted = false;
+    let verifyGranted = false;
+    smallPreview.then(() => { smallGranted = true; });
+    verifyReq.then(() => { verifyGranted = true; });
+    try {
+      await stillPending(bigPreview);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(smallGranted, true, '终渲与核心共同占满主预算时，预留池内小预览不应被饿死');
+      assert.equal(verifyGranted, true, '终渲与核心共同占满主预算时，预留池内核验不应被饿死');
+      const [pLease, vLease] = await Promise.all([smallPreview, verifyReq]);
+      pLease.release();
+      vLease.release();
+      await stillPending(bigPreview);
+    } finally {
+      finalLease.release();
+      coreLease.release();
+    }
+    (await bigPreview).release();
+  }
+
+  // 3. core(500) + draft(300) 运行时，高优预览(400)可抢占草稿运行，等待期间普通预览(200)仍不得插队
+  {
+    const s = new Scheduler({ totalMB: 1000, previewReserveMB: 200 });
+    const coreLease = await s.acquire({ kind: 'core', vramMB: 500 });
+    const draftLease = await s.acquire({ kind: 'draft', vramMB: 300 });
+    const highPrev = s.acquire({ kind: 'preview', vramMB: 400, priority: 'high' });
+    assert.equal(draftLease.signal.reason, 'preempted');
+    const normPrev = s.acquire({ kind: 'preview', vramMB: 200, priority: 'normal' });
+    try {
+      await stillPending(highPrev);
+      await stillPending(normPrev);
+      draftLease.release();
+      const highLease = await highPrev;
+      await stillPending(normPrev);
+      highLease.release();
+      (await normPrev).release();
+    } finally {
+      coreLease.release();
+    }
+  }
+});

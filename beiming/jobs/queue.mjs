@@ -186,16 +186,29 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         lastDir = path.dirname(found);
         return path.join(lastDir, 'job.json');
       };
+      const isMine = candidate => {
+        try {
+          return readText(candidate) === token;
+        } catch (error) {
+          if (['ENOENT', 'ENOTDIR', 'EISDIR', 'ELOOP', 'contract.bad-path'].includes(error?.code)) return false;
+          throw error;
+        }
+      };
+      const rollback = () => {
+        const mine = locateOwned(path.join(lastDir, ownerName), isMine);
+        if (mine) fs.rmSync(mine, { force: true, maxRetries: 5, retryDelay: 10 });
+      };
       try {
         if (readLockedJob(job.id, locked).events.length !== job.events.length) {
           throw new Error('作业状态已在磁盘上更新。');
         }
       } catch (error) {
-        const mine = locateOwned(path.join(lastDir, ownerName), candidate => readText(candidate) === token);
-        if (mine) fs.rmSync(mine, { force: true });
+        try {
+          rollback();
+        } catch {}
         throw error;
       }
-      return { token, resolveFile, currentDir: () => path.dirname(resolveFile()) };
+      return { token, resolveFile, currentDir: () => path.dirname(resolveFile()), rollback };
     }
   }
 
@@ -344,9 +357,16 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         finish(job, 'stopped', { reason: 'preempted' }, usage, currentGen);
         const nextGen = withGenLock(currentGen, locked => {
           const claimedNext = claimUnderLock(job, job.attempt + 1, locked);
-          nextAttempt(job);
-          saveUnderLock(job, locked);
-          return claimedNext;
+          try {
+            nextAttempt(job);
+            saveUnderLock(job, locked);
+            return claimedNext;
+          } catch (error) {
+            try {
+              claimedNext.rollback();
+            } catch {}
+            throw error;
+          }
         });
         const activeEntry = active.get(currentGen.token);
         if (activeEntry) {
@@ -485,18 +505,25 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
       }
       if (!terminal.has(job.status) && (pid === undefined || processIsAlive(pid))) throw new Error('作业仍由执行进程领取。');
       const gen = claimUnderLock(job, job.attempt + 1, locked);
-      if (job.status === 'running') {
-        for (const step of job.steps.filter(step => step.attempt === job.attempt && !step.endEvent)) {
-          step.status = 'stopped';
-          step.endEvent = addEvent(job, 'step-end', { name: step.name, status: 'stopped' });
+      try {
+        if (job.status === 'running') {
+          for (const step of job.steps.filter(step => step.attempt === job.attempt && !step.endEvent)) {
+            step.status = 'stopped';
+            step.endEvent = addEvent(job, 'step-end', { name: step.name, status: 'stopped' });
+          }
+          finishLocked(job, 'stopped', { reason: 'interrupted' }, undefined, locked);
+        } else if (job.status === 'queued') {
+          finishLocked(job, 'canceled', { reason: 'interrupted' }, undefined, locked);
         }
-        finishLocked(job, 'stopped', { reason: 'interrupted' }, undefined, locked);
-      } else if (job.status === 'queued') {
-        finishLocked(job, 'canceled', { reason: 'interrupted' }, undefined, locked);
+        nextAttempt(job);
+        saveUnderLock(job, locked);
+        return { job, handler, gen };
+      } catch (error) {
+        try {
+          gen.rollback();
+        } catch {}
+        throw error;
       }
-      nextAttempt(job);
-      saveUnderLock(job, locked);
-      return { job, handler, gen };
     });
     return launch(claimed.job, claimed.handler, claimed.gen);
   }
@@ -513,8 +540,15 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
       if (runningEntry) return { runningEntry };
       if (job.status === 'canceled') return { job };
       if (job.status !== 'queued') throw new Error('当前作业状态不能取消。');
-      claimUnderLock(job, job.attempt, locked);
-      finishLocked(job, 'canceled', { reason: 'canceled' }, undefined, locked);
+      const gen = claimUnderLock(job, job.attempt, locked);
+      try {
+        finishLocked(job, 'canceled', { reason: 'canceled' }, undefined, locked);
+      } catch (error) {
+        try {
+          gen.rollback();
+        } catch {}
+        throw error;
+      }
       return { job };
     });
     if (canceled.runningEntry) {

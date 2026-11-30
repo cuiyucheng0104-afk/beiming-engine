@@ -130,9 +130,9 @@ export class Scheduler {
         this.#dirty = false;
         const ordered = [...this.#pending].sort((a, b) => b.rank - a.rank);
         const firstFinal = ordered.find(entry => entry.kind === 'final');
-        let finalRunningMB = 0;
+        let exclusiveRunningMB = 0;
         for (const running of this.#running) {
-          if (running.kind === 'final') finalRunningMB += running.vramMB;
+          if (exclusive.has(running.kind)) exclusiveRunningMB += running.vramMB;
         }
         let blockedRank = -1;
         let reserveBlockedRank = -1;
@@ -162,7 +162,7 @@ export class Scheduler {
           }
           if (!this.#schedule(entry, { reserveOnly: false })) {
             blockedRank = Math.max(blockedRank, entry.rank);
-            if (isLight(entry.kind) && entry.vramMB <= this.#totalMB - finalRunningMB) {
+            if (isLight(entry.kind) && entry.vramMB <= this.#totalMB - exclusiveRunningMB) {
               reserveBlockedRank = Math.max(reserveBlockedRank, entry.rank);
             }
           }
