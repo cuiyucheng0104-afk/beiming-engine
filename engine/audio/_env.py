@@ -11,7 +11,11 @@
   run(cmd, timeout=None, input=None, capture_output=False, **Popen 参数) → CompletedProcess
       subprocess.run 的替身：子进程留在调用方的进程组里（对整组发的 Ctrl+C、SIGHUP、SIGKILL 一起收到，不会被系统收养后
       接着跑），stdin 默认接空设备；超时（抛 subprocess.TimeoutExpired）、Ctrl+C、SIGTERM（由 exit_on_sigterm 或 cli.run
-      转成异常）或任何异常时，连同它起的孙进程（sh → ffmpeg）一起结束再把异常抛上去，不留孤儿进程
+      转成异常）或任何异常时，连同它起的孙进程（sh → ffmpeg）一起结束再把异常抛上去，不留孤儿进程。
+      取消的交接只对仓库管理的协作处理器（exit_on_sigterm、_cli.run 安装的 CancelHandler）成立：子进程构造期间
+      暂存取消、拿到句柄后重放，清理期间的后续取消合并成一次，终止与回收一定完成。默认、忽略与第三方处理器
+      不暂存也不替换：调用者的处理器对象、siginterrupt 重启策略与信号屏蔽字在调用前后都不变；
+      INT 归调用者时，构造交接抛出的异常原样传播，不用暂存的 TERM 替换；未取得句柄不代表未创建或已回收子进程。
   kill_tree(popen, grace=5) → 结束 popen 和它的全部子孙：先按父子关系取下整棵树（Linux 读 /proc，其余用 ps；要在中间一层
       退出、孙进程被系统收养之前取），逐个 SIGTERM，grace 秒后还在的 SIGKILL（同 tools/film/lib/proc.mjs 的 treeOf）；
       Windows：taskkill /T /F
@@ -25,6 +29,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 
 
 def _pick(name, default):
@@ -87,15 +92,37 @@ def utf8_stdio():
 
 
 def run(cmd, timeout=None, input=None, capture_output=False, **kw):
+    from . import _cli
     if capture_output:
         kw['stdout'] = kw['stderr'] = subprocess.PIPE
     kw.setdefault('stdin', subprocess.PIPE if input is not None else subprocess.DEVNULL)
-    with subprocess.Popen(cmd, **kw) as p:
+    handler = _cli._lib.cooperative_cancel(signal.SIGTERM)
+    if handler is None:
+        handler = _cli._lib.cooperative_cancel(signal.SIGINT)
+    if handler is None and hasattr(signal, 'SIGHUP'):
+        handler = _cli._lib.cooperative_cancel(signal.SIGHUP)
+    p = None
+    launching = True
+    with handler.hold() if handler else nullcontext():
         try:
-            out, err = p.communicate(input, timeout=timeout)
+            p = subprocess.Popen(cmd, **kw)
+            with handler.interruptible() if handler else nullcontext():
+                launching = False
+                out, err = p.communicate(input, timeout=timeout)
         except BaseException:
-            kill_tree(p)
+            if launching and handler is not None:
+                handler.preserve_launch_error()
+            if p is not None:
+                try:
+                    kill_tree(p)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise _cli._lib.CleanupError(handler.signum if handler else None, exc) from exc
             raise
+        finally:
+            if p is not None:
+                for stream in (p.stdout, p.stderr, p.stdin):
+                    if stream is not None:
+                        stream.close()
     return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 
 
@@ -149,30 +176,48 @@ def kill_tree(p, grace=5.0):
         try:
             os.kill(pid, 0)
             return True
-        except OSError:                         # 已退出（或 pid 已归别的用户）
+        except ProcessLookupError:              # 进程已经退出
             return False
+    failure = None
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for pid in tree:
             if alive(pid):
                 try:
                     os.kill(pid, sig)
-                except OSError:
+                except ProcessLookupError:
                     pass
+                except OSError as exc:
+                    # 继续处理其余子孙并尝试升级，同时保留首次硬错误。
+                    if failure is None:
+                        failure = exc
         until = time.monotonic() + grace
         while time.monotonic() < until and any(alive(x) for x in tree):
             time.sleep(0.05)
         if not any(alive(x) for x in tree):
             break
-    p.wait()
+    while True:
+        try:
+            p.wait(timeout=grace if failure else None)
+            break
+        except InterruptedError:
+            continue
+        except subprocess.TimeoutExpired:
+            if failure is None:
+                raise
+            break
+    if failure is not None:
+        raise failure
 
 
 def exit_on_sigterm():
-    def _raise(signum, frame):
+    from . import _cli
+
+    def _raise(signum):
         raise SystemExit(130 if signum == signal.SIGINT else 143)
-    # 终端 Ctrl+C、关终端（SIGHUP）现在也直接到子进程：照常清理（临时目录不留下），不打 KeyboardInterrupt 堆栈
-    for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, 'SIGHUP', None)):
-        try:
-            if sig is not None:                     # Windows 没有 SIGHUP
-                signal.signal(sig, _raise)
-        except (ValueError, OSError):               # 非主线程，或平台没有这个信号
-            pass
+
+    signals = [signal.SIGTERM, signal.SIGINT]
+    if hasattr(signal, 'SIGHUP'):
+        signals.append(signal.SIGHUP)
+    handler = _cli._lib.CancelHandler(_raise)
+    with handler.installed(signals, permanent=True):
+        pass
