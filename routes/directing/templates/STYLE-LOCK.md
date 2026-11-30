@@ -37,7 +37,7 @@
 | 字段 | 说明 |
 |---|---|
 | `baselines[]` | 静帧基准：`file`、`sha256`、`shot`、`t`、`frame`（`t×fps` 是整数时填，否则 null 并写 note）、`primary`（与 ProjectSpec 的 baseline 一致的那张） |
-| `motionBaselines[]` | 运动基准：每条一拍 n 轨道一组相邻帧（建议 6 帧）。【未实现】样片没有，新版本应补，因为静帧证明不了节拍 |
+| `motionBaselines[]` | 运动基准：每条一拍 n 轨道一组相邻帧（建议 6 帧）。[占位卡：运动基准帧条（只读过，尚未接入渲染）](../../../beiming/cards/motion/craft-motion-baselines/card.json)；样片没有，新版本应补，因为静帧证明不了节拍 |
 
 逐帧比对时时刻用 `f/24`，不用两位小数的秒（`engine/render/still.mjs:14` 的 `--range` 会格式化成两位小数）；严格比对要无损 PNG，仓库现有静帧工具只出 JPEG（[../craft/video.md §2.7](../craft/video.md)）。
 
@@ -74,7 +74,7 @@
 | `typography.fonts[]` | 每项写家族名、文件、角色、`license`；`typography.licenseFile` 指许可全文；`typography.rules` 写子集覆盖、易混字 |
 | `layout` | 设计高、后期标定高、显示层缩放、像素比、片名位置 |
 | `camera` | 镜头语法规则（默认运镜、禁用运镜、连续性）与每镜视场 |
-| `motion.tracks[]` | 每条轨道：`id`、一拍几 `step`；未实现的写 `implemented: false`（`id` 与作品工程描述的 `tracks[].id` 用同一套名字） |
+| `motion.tracks[]` | 每条轨道：`id`、一拍几 `step`；尚未接入渲染的轨道写 `implemented: false`（见[占位卡：动作节拍轨道与切换锚点（只读过，尚未接入渲染）](../../../beiming/cards/motion/craft-cadence-anchor/card.json)；`id` 与作品工程描述的 `tracks[].id` 用同一套名字） |
 | `overlay` | 显示层规则与主题 |
 
 ### 造型、明度、声音与辅助数字（本规范新增）

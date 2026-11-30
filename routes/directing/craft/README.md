@@ -155,7 +155,7 @@ C 路线的风格（木刻、水彩、像素、皮影……）落到 A 路线执
 | 时间线、事件表、cuecheck | 作品自建 `timeline.js`，格式见 PRODUCTION-SPEC | A 路线没有节拍网格模块（[占位卡：只读过，尚未接入渲染](../../../beiming/cards/time/craft-beat-grid/card.json)） |
 | 读字检查 | 页面已有 `window.TEXTS`（`src/hud.js:362-381`） | 检查器（占位卡：[核对文字可读时长](../../../beiming/cards/delivery/craft-text-duration/card.json)、[检查文字安全区](../../../beiming/cards/delivery/craft-text-safe-area/card.json)，均只读过，尚未接入渲染）；C 快照的检查器直接跑 A 片会 404（video §6） |
 | 运动模糊 | — | A 路线（[占位卡：只读过，尚未接入渲染](../../../beiming/cards/mechanism/craft-motion-blur/card.json)）；做法参照 two-five-d §3.3 |
-| 矢量或 SVG 管线、二维骨架、精灵表 | — | 矢量或 SVG 管线、精灵表【未实现】；二维骨架见[占位卡（只读过，尚未接入渲染）](../../../beiming/cards/two-d/craft-skeleton/card.json) |
+| 矢量或 SVG 管线、二维骨架、精灵表 | — | 占位卡：[矢量或 SVG 管线](../../../beiming/cards/two-d/craft-vector-svg/card.json)、[通用二维骨架](../../../beiming/cards/two-d/craft-skeleton/card.json)、[精灵表](../../../beiming/cards/two-d/craft-sprite-sheet/card.json)（均只读过，尚未接入渲染） |
 
 ## 7. 未实现能力去哪查
 

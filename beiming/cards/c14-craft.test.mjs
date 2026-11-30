@@ -40,3 +40,24 @@ test('每项占位工艺可按主版本读取，只有独立的参考资料输�
     assert.deepEqual(evaluate({}, {}, 137, 0.5), expected);
   }
 });
+
+test('导演手册补充卡与工艺卡同口径：只读、隐藏、出处带基线、读回不受污染', async () => {
+  const { ids, entries } = manifest.directingSupplements;
+  assert.deepEqual(entries.map(({ id }) => id), ids);
+  for (const { id, baseline } of entries) {
+    assert.ok(library[id], id);
+    const { card, files, dir } = library[id];
+    assert.ok(validateCard(card).ok, id);
+    assert.deepEqual(card.status.map(({ level }) => level), ['read']);
+    assert.equal(card.visibleToAgent, false);
+    assert.deepEqual(Object.keys(files).sort(), ['card.json', 'evaluate.mjs']);
+    assert.equal(card.impl[0].entry, dir + '/evaluate.mjs');
+    assert.ok(card.provenance.note.startsWith(baseline + ' '), id);
+    const { evaluate } = await import(new URL('../' + card.impl[0].entry, import.meta.url));
+    const expected = { reference: { title: card.title, source: card.provenance.note } };
+    const first = evaluate({}, {}, 0, 0);
+    assert.deepEqual(first, expected);
+    first.reference.source = '';
+    assert.deepEqual(evaluate({}, {}, 137, 0.5), expected);
+  }
+});

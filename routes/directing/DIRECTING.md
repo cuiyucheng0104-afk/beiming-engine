@@ -302,7 +302,7 @@ node engine/render/video.mjs . --size 960x520 --query previs=1 --out <输出目�
 - 字幕跟着声音起止，不跨切点（[craft/animation.md §5.6](craft/animation.md)）；每行不超过 18 字（`ppt-jianlong/制作规范.md:93-96`）；双语时每种语言一行。
 - 安全区、字号、明度对比、中文断行、字幕最长停留与最小间隔，按 [VISUAL-DESIGN.md §6.3](VISUAL-DESIGN.md) 的建议数字核对，并在目标设备上实看【通用工艺·建议】。
 - 字体子集覆盖全部字形（缺字会静默回退到系统字体，`engine/overlay/text.js:28`）；在成片尺寸下检查易混字（`style-26-rubber-hose/TREATMENT.md:99` 换掉会把"床"认错的字体；`style-32-microgame/TREATMENT.md:153-155` 粗描边把"住"糊成"任"）。
-- 片名属于画面世界：印字砖、屋顶灯箱、按笔顺写出的毛笔字（`style-37`、`style-42:90`、`src/hud.js:282-308`）。画在世界里的字要经过 Kuwahara、纸纹和颗粒；A 路线的读字数据 `window.TEXTS` 只报显示层（`src/hud.js:362-381`），世界内文字要自己投影成屏幕框再交给检查【未实现】。
+- 片名属于画面世界：印字砖、屋顶灯箱、按笔顺写出的毛笔字（`style-37`、`style-42:90`、`src/hud.js:282-308`）。画在世界里的字要经过 Kuwahara、纸纹和颗粒；A 路线的读字数据 `window.TEXTS` 只报显示层（`src/hud.js:362-381`），世界内文字要自己投影成屏幕框再交给检查（占位卡：[世界内文字屏幕框投影](../../beiming/cards/two-d/craft-world-text-projection/card.json)，只读过，尚未接入渲染）。
 - 文字不压主体，有底板（`style-52-hologram-hud/TREATMENT.md:137`）。
 - A 路线显示层：最后叠加、不经后期、同时最多两行字（`src/hud.js:53`）。
 

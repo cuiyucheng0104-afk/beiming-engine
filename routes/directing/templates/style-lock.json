@@ -24,7 +24,7 @@
     { "file": "media/shot_9.9.jpg", "sha256": "3434d0cbdafd5f864ca81fa522680278f19375ea193578fdeae1219370d75c2c", "shot": "C", "t": 9.9, "frame": null, "note": "237.6 帧，只作目视对照" }
   ],
   "motionBaselines": [],
-  "$motionBaselines": "未实现：没有一拍二、一拍三的相邻帧基准；新版本应补每条轨道一组 6 帧的帧条。",
+  "$motionBaselines": "占位卡 motion.craft-motion-baselines@1（beiming/cards/motion/craft-motion-baselines/card.json，只读过，尚未接入渲染）：没有一拍二、一拍三的相邻帧基准；新版本应补每条轨道一组 6 帧的帧条。",
 
   "palette": {
     "space": "sRGB 十六进制；进着色器时用 THREE.Color 转线性一次（films/beiming-10s/src/toon.js:5）",
@@ -117,7 +117,7 @@
     },
     "materialInk": {
       "target": "沸腾节拍等于该物体的绘制节拍：鲲身的线随鲲的一拍三（hold(f, 3)）；环境与底板上的线可以另定",
-      "current": "全场共用一个墨线时钟 hold(f, 2)，与屏幕墨线同拍沸腾（films/beiming-10s/src/shotA.js:142; films/beiming-10s/src/shotC.js:198; films/beiming-10s/src/kun.js:182-183）；分轨【未实现】",
+      "current": "全场共用一个墨线时钟 hold(f, 2)，与屏幕墨线同拍沸腾（films/beiming-10s/src/shotA.js:142; films/beiming-10s/src/shotC.js:198; films/beiming-10s/src/kun.js:182-183）；分轨仅有占位卡 post.craft-ink-cadence@1（beiming/cards/post/craft-ink-cadence/card.json，只读过，尚未接入渲染）",
       "knownIssue": ["鲲姿态一拍三、身上的线一拍二，干涉成 2-1-1-2 的变化节奏，是否保留由看片决定（craft/animation.md §2.8）", "原生 4K 下被 Kuwahara 抹掉（craft/toon.md §5.3、F16）"]
     }
   },
