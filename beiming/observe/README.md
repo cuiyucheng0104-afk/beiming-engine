@@ -8,6 +8,10 @@
 
 通用约定见[契约目录](../kernel/contracts/)、[契约写法约定](../kernel/contracts/CONVENTIONS.md)和[目录归属契约](../kernel/contracts/ownership/CONTRACT.md)。
 
+## 空间与探针查询
+
+`query(metas, request)`（[query.mjs](query.mjs)）只读查询 `meta/0.1`，回答压在 400 token / 1400 字符内，支持 `entities`、`framing`、`texts`、`stats` 与 `probes`（`{ type: 'probes', frame?, kind? }` 读取 `meta.ext["scene.probes"]`，异常项优先并按预算截断）。
+
 ## 曲线与时间遥测
 
 均从 [index.mjs](index.mjs) 导出，同步执行，回答序列化后不超过 600 token，装不下就保留最显著的条目并置 `truncated: true`；参数不对返回 `{ ok: false, error: { code: 'usage.bad-argument', message } }`，不抛异常。

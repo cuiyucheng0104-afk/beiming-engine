@@ -1,9 +1,10 @@
-// 空间真值查询：从每帧元数据（meta/0.1）回答代理检视时问的四类空间问题，回答压在固定的 token 预算里。
-//   query(metas, request)   metas 是 meta/0.1 对象、它们的数组，或「帧号 → 对象」的映射；request.type 是下面四种之一：
+// 空间真值查询：从每帧元数据（meta/0.1）回答代理检视时问的五类空间问题，回答压在固定的 token 预算里。
+//   query(metas, request)   metas 是 meta/0.1 对象、它们的数组，或「帧号 → 对象」的映射；request.type 是下面五种之一：
 //     entities  某一帧各实体的归一化边距、屏幕包围盒、屏占、可见比例、三维包围盒、平面深度范围
 //     framing   按角色（hero、mustSee）或实体名，跨帧统计最小边距、屏占峰谷、出画、遮挡风险
 //     texts     某一帧的文字框：像素与归一化位置、相邻文字框最小间距、越界
 //     stats     画面亮度分位数、溢出与压死比例、明暗对比摘要
+//     probes    只读提取 meta.ext["scene.probes"] 的场景探针读数（可按 frame、kind 过滤，异常项优先）
 //   成功返回 { ok: true, query, ... }；参数不对返回 { ok: false, error: { code, message } }，码取自错误码表，不抛异常。
 // 口径：像素坐标原点在左上；边距 margins 按 [左, 上, 右, 下] 排，是到画边的距离除以画宽或画高，负数表示伸出画面；
 //   屏占、可见比例照抄元数据；bbox3d 和 depth 单位是米；亮度是元数据 stats 里的线性编码值，不另换算。
@@ -14,7 +15,7 @@ import metaSchema from '../kernel/contracts/meta/schema/meta.schema.json' with {
 import { checks } from '../kernel/contracts/meta/check.mjs';
 
 const validateMeta = new Ajv2020({ strict: false, strictNumbers: true, ownProperties: true }).compile(metaSchema);
-export const QUERY_TYPES = Object.freeze(['entities', 'framing', 'texts', 'stats']);
+export const QUERY_TYPES = Object.freeze(['entities', 'framing', 'texts', 'stats', 'probes']);
 export const TOKEN_LIMIT = 400;
 export const CHAR_LIMIT = 1400;
 // 实体数超过这个数时先按异常严重度排序再截断
@@ -312,7 +313,143 @@ function queryStats(metas, req) {
     returnedFrames: frames.length, truncated, summary, frames }), order);
 }
 
-const HANDLERS = { entities: queryEntities, framing: queryFraming, texts: queryTexts, stats: queryStats };
+// meta.schema.json 不校验 ext 内部字段，对 scene.probes 的各项数值与结构做显式类型/有限性守卫。
+const roundFinite = (v, d = 6) => Number(v.toFixed(d));
+const isVec3 = (v) => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
+const isEnds = (v) => Array.isArray(v) && v.length === 2 && isVec3(v[0]) && isVec3(v[1]);
+const VIOLATION_PROBES = new Set(['probe.ground', 'probe.near-clip', 'probe.contact']);
+const KNOWN_PROBES = new Set([
+  'probe.ground', 'probe.near-clip', 'probe.contact',
+  'probe.footslide', 'probe.deform', 'probe.joint-vel', 'probe.section', 'probe.tri-budget',
+]);
+
+function compactProbeItem(item, nameLimit, keepEnds) {
+  let trimmed = false;
+  const out = {};
+  if (typeof item.a === 'string') {
+    out.a = nameLimit < Infinity ? clip(item.a, nameLimit) : item.a;
+    if (out.a !== item.a) trimmed = true;
+  }
+  if (typeof item.b === 'string') {
+    out.b = nameLimit < Infinity ? clip(item.b, nameLimit) : item.b;
+    if (out.b !== item.b) trimmed = true;
+  }
+  if (typeof item.unavailable === 'string' && item.unavailable !== '') {
+    out.unavailable = nameLimit < Infinity ? clip(item.unavailable, nameLimit) : item.unavailable;
+    if (out.unavailable !== item.unavailable) trimmed = true;
+    return { item: out, trimmed };
+  }
+  if (typeof item.grounded === 'boolean') out.grounded = item.grounded;
+  if (item.value === null) out.value = null;
+  else if (typeof item.value === 'number' && Number.isFinite(item.value)) out.value = roundFinite(item.value, 6);
+  if (typeof item.depth === 'number' && Number.isFinite(item.depth)) out.depth = roundFinite(item.depth, 6);
+  if (Number.isInteger(item.plateaus) && item.plateaus >= 0) out.plateaus = item.plateaus;
+  if (item.lagFrames === null || Number.isInteger(item.lagFrames)) out.lagFrames = item.lagFrames;
+  if (isEnds(item.ends)) {
+    if (keepEnds) out.ends = item.ends.map(pt => pt.map(v => roundFinite(v, 6)));
+    else trimmed = true;
+  }
+  return { item: out, trimmed };
+}
+
+function probeSeverity(p, validItems) {
+  if (p.over === true) return 4;
+  if (!validItems || validItems.length === 0) return 0;
+  if (VIOLATION_PROBES.has(p.kind) || validItems.some(it => typeof it.unavailable === 'string' && it.unavailable !== '')) {
+    return 3;
+  }
+  if (p.kind === 'probe.footslide') {
+    return validItems.some(it => it.grounded === true && typeof it.value === 'number' && Number.isFinite(it.value) && it.value > 0) ? 2 : 1;
+  }
+  if (p.kind === 'probe.deform') {
+    return validItems.some(it => typeof it.value === 'number' && Number.isFinite(it.value) && it.value > 0) ? 2 : 1;
+  }
+  if (p.kind === 'probe.joint-vel') {
+    return validItems.some(it => (Number.isInteger(it.plateaus) && it.plateaus > 0) || (Number.isInteger(it.lagFrames) && it.lagFrames !== 0)) ? 2 : 1;
+  }
+  if (!KNOWN_PROBES.has(p.kind)) return 2;
+  return 1;
+}
+
+function summarizeProbe(frame, p, validItems, maxItems, nameLimit, keepEnds) {
+  const kind = nameLimit < Infinity ? clip(p.kind, nameLimit) : p.kind;
+  let trimmed = kind !== p.kind;
+  const out = { frame, kind };
+  if (p.kind === 'probe.section') {
+    if (typeof p.axis === 'string' && ['x', 'y', 'z'].includes(p.axis)) out.axis = p.axis;
+    if (typeof p.offset === 'number' && Number.isFinite(p.offset)) out.offset = roundFinite(p.offset, 6);
+  }
+  if (typeof p.triangles === 'number' && Number.isFinite(p.triangles)) out.triangles = p.triangles;
+  if (typeof p.limit === 'number' && Number.isFinite(p.limit)) out.limit = p.limit;
+  if (typeof p.over === 'boolean') out.over = p.over;
+  if (validItems === null) return { row: out, trimmed };
+  const sourceTruncated = Number.isInteger(p.truncated) && p.truncated > 0 ? p.truncated : 0;
+  const count = validItems.length;
+  const take = Math.min(count, maxItems);
+  if (take < count) trimmed = true;
+  const items = [];
+  for (let i = 0; i < take; i++) {
+    const compact = compactProbeItem(validItems[i], nameLimit, keepEnds);
+    if (compact.trimmed) trimmed = true;
+    items.push(compact.item);
+  }
+  // 叠加源端已截断计数（p.truncated）与本次查询预算裁剪掉的条目数
+  const omitted = sourceTruncated + (count - take);
+  out.count = count;
+  if (omitted > 0) out.truncated = omitted;
+  if (maxItems > 0) out.items = items;
+  return { row: out, trimmed };
+}
+
+function queryProbes(metas, req) {
+  if (req.kind !== undefined && (typeof req.kind !== 'string' || req.kind.trim() === '')) {
+    return fail('kind 必须是非空字符串');
+  }
+  const chosen = req.frame === undefined ? metas : metas.filter(m => m.frame === req.frame);
+  if (!chosen.length) return fail(`没有第 ${req.frame} 帧的元数据`);
+  const entries = [];
+  let framesWithProbes = 0;
+  for (const m of chosen) {
+    const raw = m.ext?.['scene.probes'];
+    if (!Array.isArray(raw)) continue;
+    const valid = raw.filter(p => isPlain(p) && typeof p.kind === 'string' && p.kind.trim() !== '');
+    if (valid.length > 0) framesWithProbes++;
+    for (const [index, p] of valid.entries()) {
+      if (req.kind !== undefined && p.kind !== req.kind) continue;
+      const validItems = Array.isArray(p.items) ? p.items.filter(isPlain) : null;
+      entries.push({ frame: m.frame, index, sev: probeSeverity(p, validItems), p, validItems });
+    }
+  }
+  entries.sort((a, b) => b.sev - a.sev || a.frame - b.frame || a.index - b.index);
+  const kindLabel = req.kind === undefined ? undefined : clip(req.kind, 64);
+  const kindTrimmed = req.kind !== undefined && kindLabel !== req.kind;
+  const anomalies = entries.filter(e => e.sev >= 2).length;
+  const fit = (maxItems, nameLimit, keepEnds) => {
+    const built = entries.map(e => summarizeProbe(e.frame, e.p, e.validItems, maxItems, nameLimit, keepEnds));
+    return fitList((prefix, cut) => ({
+      ok: true,
+      query: 'probes',
+      ...(kindLabel !== undefined && { kind: kindLabel }),
+      totalFrames: chosen.length,
+      framesWithProbes,
+      totalReadings: entries.length,
+      returnedReadings: prefix.length,
+      truncated: cut || kindTrimmed || prefix.some(x => x.trimmed),
+      readings: prefix.map(x => x.row),
+    }), built);
+  };
+  let best = fit(Infinity, Infinity, true);
+  if (best.returnedReadings === entries.length) return best;
+  const target = Math.min(entries.length, Math.max(anomalies, 1));
+  for (const [maxItems, nameLimit, keepEnds] of [[Infinity, Infinity, false], [5, 32, false], [3, 24, false], [1, 20, false], [0, 20, false]]) {
+    if (best.returnedReadings >= target) break;
+    const candidate = fit(maxItems, nameLimit, keepEnds);
+    if (candidate.returnedReadings > best.returnedReadings) best = candidate;
+  }
+  return best;
+}
+
+const HANDLERS = { entities: queryEntities, framing: queryFraming, texts: queryTexts, stats: queryStats, probes: queryProbes };
 
 /** 查询入口；任何非法输入都返回结构化错误，不抛异常 */
 export function query(metas, request) {

@@ -143,3 +143,135 @@ test('O11 section truncates by segment count in deterministic order', () => {
   assert.deepEqual(result.items[0].ends, [[0, 0, 0], [0, 0, 0.5]]);
   assert.deepEqual(result.items[49].ends, [[49, 0, 0], [49, 0, 0.5]]);
 });
+
+function springSamples(omega, zeta, fps, totalFrames, drive) {
+  const dt = 1 / fps;
+  const sub = dt > 0.02 ? Math.ceil(dt / 0.02) : 1;
+  const h = dt / sub;
+  let x = drive(0), v = 0;
+  const quatY = (rad) => [0, Math.sin(rad / 2), 0, Math.cos(rad / 2)];
+  const samples = new Map();
+  for (let f = 0; f <= totalFrames; f++) {
+    const target = drive(f * dt, f);
+    if (f > 0) {
+      for (let i = 0; i < sub; i++) {
+        const a = omega * omega * (target - x) - 2 * zeta * omega * v;
+        v += a * h;
+        x += v * h;
+      }
+    }
+    samples.set(f, { poses: { lead: { rotation: quatY(target) }, follow: { rotation: quatY(x) } }, meshes: [] });
+  }
+  return samples;
+}
+
+function hermiteKeys(keys, t) {
+  const n = keys.length;
+  t = Math.max(0, Math.min(t, keys[n - 1].t));
+  let i = 0;
+  while (i < n - 2 && t > keys[i + 1].t) i++;
+  const i0 = Math.max(0, i - 1), i1 = i, i2 = Math.min(n - 1, i + 1), i3 = Math.min(n - 1, i + 2);
+  const t0 = keys[i0].t, t1 = keys[i1].t, t2 = keys[i2].t, t3 = keys[i3].t;
+  const h = Math.max(1e-5, t2 - t1), u = Math.max(0, Math.min(1, (t - t1) / h));
+  const u2 = u * u, u3 = u2 * u;
+  const z1 = i1 === 0 || keys[i1].hold, z2 = i2 === n - 1 || keys[i2].hold;
+  const s1 = z1 ? 0 : h / Math.max(1e-5, t2 - t0), s2 = z2 ? 0 : h / Math.max(1e-5, t3 - t1);
+  return (2 * u3 - 3 * u2 + 1) * keys[i1].v + (u3 - 2 * u2 + u) * (keys[i2].v - keys[i0].v) * s1
+    + (-2 * u3 + 3 * u2) * keys[i2].v + (u3 - u2) * (keys[i3].v - keys[i1].v) * s2;
+}
+
+test('O11 joint-vel 13-2 damped-spring impulse and heavy-strike hold calibration', () => {
+  const step = (_, f = 0) => (f >= 4 ? 0.5 : 0);
+  const cases = [
+    [60, 13, 0.55, 4, 1],
+    [60, 12, 0.60, 4, 1],
+    [60, 11, 0.50, 5, 1],
+    [24, 13, 0.55, 1, 1],
+    [24, 12, 0.60, 2, 1],
+    [24, 11, 0.50, 2, 1],
+  ];
+  for (const [fps, omega, zeta, expectedLag, expectedPlateaus] of cases) {
+    const samples = springSamples(omega, zeta, fps, 32, step);
+    const r = measureProbe({ kind: 'probe.joint-vel', of: ['follow'], against: ['lead'], window: 32, tol: 1e-6 }, samples, 32);
+    assert.equal(r.items[0].lagFrames, expectedLag, `fps=${fps} w=${omega} z=${zeta}`);
+    assert.equal(r.items[0].plateaus, expectedPlateaus, `fps=${fps} w=${omega} z=${zeta}`);
+  }
+
+  const heavyTwist = [
+    { t: 0.00, v: -0.18 }, { t: 0.22, v: -0.30 }, { t: 0.42, v: -0.30, hold: true },
+    { t: 0.55, v: -0.05 }, { t: 0.62, v: 0.00 }, { t: 0.68, v: 0.00, hold: true },
+    { t: 0.72, v: 0.00, hold: true }, { t: 0.92, v: 0.00 }, { t: 1.06, v: -0.10 }, { t: 1.25, v: -0.18 },
+  ];
+  const heavyLean = [
+    { t: 0.00, v: 0.08 }, { t: 0.22, v: -0.08 }, { t: 0.42, v: -0.15, hold: true },
+    { t: 0.55, v: 0.10 }, { t: 0.62, v: 0.45 }, { t: 0.68, v: 0.55, hold: true },
+    { t: 0.72, v: 0.56, hold: true }, { t: 0.92, v: 0.45 }, { t: 1.06, v: 0.20 }, { t: 1.25, v: 0.08 },
+  ];
+
+  const tw60 = springSamples(13, 0.55, 60, 75, (t) => hermiteKeys(heavyTwist, t));
+  assert.equal(measureProbe({ kind: 'probe.joint-vel', of: ['follow'], against: ['lead'], window: 75, tol: 1e-6 }, tw60, 75).items[0].lagFrames, 5);
+  assert.equal(measureProbe({ kind: 'probe.joint-vel', of: ['lead'], window: 75, tol: 1e-6 }, tw60, 75).items[0].plateaus, 1);
+
+  const ln60 = springSamples(12, 0.60, 60, 75, (t) => hermiteKeys(heavyLean, t));
+  assert.equal(measureProbe({ kind: 'probe.joint-vel', of: ['follow'], against: ['lead'], window: 75, tol: 1e-6 }, ln60, 75).items[0].lagFrames, 4);
+
+  const tw24 = springSamples(13, 0.55, 24, 30, (t) => hermiteKeys(heavyTwist, t));
+  assert.equal(measureProbe({ kind: 'probe.joint-vel', of: ['follow'], against: ['lead'], window: 30, tol: 1e-6 }, tw24, 30).items[0].lagFrames, 2);
+  assert.equal(measureProbe({ kind: 'probe.joint-vel', of: ['lead'], window: 30, tol: 5e-3 }, tw24, 30).items[0].plateaus, 2);
+
+  const ln24 = springSamples(12, 0.60, 24, 30, (t) => hermiteKeys(heavyLean, t));
+  assert.equal(measureProbe({ kind: 'probe.joint-vel', of: ['follow'], against: ['lead'], window: 30, tol: 1e-6 }, ln24, 30).items[0].lagFrames, 1);
+  assert.equal(measureProbe({ kind: 'probe.joint-vel', of: ['lead'], window: 30, tol: 5e-3 }, ln24, 30).items[0].plateaus, 2);
+});
+
+test('O11 joint-vel 024-1 finger-chain lag and multi-plateau hold-and-move profile', () => {
+  const quatX = (rad) => [Math.sin(rad / 2), 0, 0, Math.cos(rad / 2)];
+  const smooth = (u) => {
+    const c = Math.max(0, Math.min(1, u));
+    return 3 * c * c - 2 * c * c * c;
+  };
+  // 模拟 024-1 核对出的三段行为：食指爬行 3 帧滞后、次级跟随 2 帧滞后加双停顿、后段三停顿手势
+  const crawlSamples = new Map();
+  for (let f = 0; f <= 24; f++) {
+    // 奇数步长 9 使中点间隔有唯一速度峰，避免浮点平票
+    const proximal = 0.8 * smooth((f - 4) / 9);
+    const intermediate = 0.58 * smooth((f - 7) / 9);
+    crawlSamples.set(f, {
+      poses: {
+        'rig#proximal': { rotation: quatX(proximal) },
+        'rig#intermediate': { rotation: quatX(intermediate) },
+      },
+      meshes: [],
+    });
+  }
+  const crawl = measureProbe({
+    kind: 'probe.joint-vel', of: ['rig'], bone: 'intermediate', against: ['rig'], againstBone: 'proximal', window: 24, tol: 1e-6,
+  }, crawlSamples, 24);
+  assert.equal(crawl.items[0].lagFrames, 3);
+  assert.equal(crawl.items[0].plateaus, 2);
+
+  // 三段停顿（0..4、13..18、27..36）与两次移动（5..13、19..27），从骨滞后 2 帧
+  const multiHoldAngle = (f) => {
+    if (f <= 4) return 0;
+    if (f <= 13) return 0.7 * smooth((f - 4) / 9);
+    if (f <= 18) return 0.7;
+    if (f <= 27) return 0.7 + 0.5 * smooth((f - 18) / 9);
+    return 1.2;
+  };
+  const holdSamples = new Map();
+  for (let f = 0; f <= 36; f++) {
+    holdSamples.set(f, {
+      poses: {
+        'rig#leadBone': { rotation: quatX(multiHoldAngle(f)) },
+        'rig#followBone': { rotation: quatX(multiHoldAngle(Math.max(0, f - 2))) },
+      },
+      meshes: [],
+    });
+  }
+  const holdResult = measureProbe({
+    kind: 'probe.joint-vel', of: ['rig'], bone: 'followBone', against: ['rig'], againstBone: 'leadBone', window: 36, tol: 1e-6,
+  }, holdSamples, 36);
+  assert.equal(holdResult.items[0].lagFrames, 2);
+  assert.equal(holdResult.items[0].plateaus, 3);
+  approximate(holdResult.items[0].value, 0);
+});
