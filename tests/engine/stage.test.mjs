@@ -7,6 +7,8 @@ import { renderInfo, designFit, shotTable, normalizeTexts } from '../../engine/s
 import { aimCamera, project, screenAnchor } from '../../engine/stage/camera.js';
 import { wireOutlines } from '../../engine/stage/outline.js';
 import { loadPlates } from '../../engine/stage/plates.js';
+import { frameOf } from '../../engine/core/clock.js';
+import { exposureTimes } from '../../engine/render/lib/yuv.mjs';
 
 const shot = (name = 's') => ({ name, scene: {}, camera: {}, update() {}, look: () => ({}) });
 
@@ -240,4 +242,54 @@ test('loadPlates：检查 plates.json 响应状态并按 dir 与 file 拼接贴�
     globalThis.fetch = origFetch;
     THREE.TextureLoader.prototype.loadAsync = origLoadAsync;
   }
+});
+
+test('shotTable：时间超采样曝光子样本按所属输出帧选镜头，24/25/30 fps 切点前不串镜，循环小数切点与显示层同帧切换', () => {
+  const cases = [
+    { fps: 24, total: 192, cut: 72 },
+    { fps: 25, total: 100, cut: 50 },
+    { fps: 30, total: 120, cut: 71 },
+  ];
+  for (const { fps, total, cut } of cases) {
+    const dur = total / fps;
+    const T = shotTable(
+      [{ in: 0, out: cut, id: 'S1', shot: shot('S1') }, { in: cut, out: total, id: 'S2', shot: shot('S2') }],
+      { fps, dur },
+    );
+    const prevTimes = exposureTimes((cut - 1) / fps, 4, 1, fps, dur);
+    assert.equal(prevTimes.length, 4);
+    for (const t of prevTimes) {
+      const { entry, ctx } = T.at(t);
+      assert.equal(entry.id, 'S1', `${fps} fps 切点前第 ${cut - 1} 帧子样本 t=${t} 应全部落在 S1`);
+      assert.equal(ctx.localFrame, cut - 1);
+      assert.ok(Math.abs(ctx.localT - t) < 1e-12, `${fps} fps S1 局部时间连续`);
+    }
+    const cutTimes = exposureTimes(cut / fps, 4, 1, fps, dur);
+    assert.equal(cutTimes.length, 4);
+    for (const t of cutTimes) {
+      const { entry, ctx } = T.at(t);
+      assert.equal(entry.id, 'S2', `${fps} fps 切点第 ${cut} 帧子样本 t=${t} 应全部落在 S2`);
+      assert.equal(ctx.localFrame, 0);
+      assert.ok(Math.abs(ctx.localT - (t - cut / fps)) < 1e-12, `${fps} fps S2 局部时间从 0 连续推进`);
+    }
+  }
+
+  // 循环小数切点传 6 位小数秒（如 71@24fps -> 2.958333、70@30fps -> 2.333333、71@30fps -> 2.366667）仍与显示层 frameOf 同帧切换
+  for (const [fps, cut, t6] of [[24, 71, 2.958333], [30, 70, 2.333333], [30, 71, 2.366667]]) {
+    const T = shotTable(
+      [{ in: 0, out: cut, id: 'S1', shot: shot('S1') }, { in: cut, out: fps * 4, id: 'S2', shot: shot('S2') }],
+      { fps, dur: 4 },
+    );
+    assert.equal(frameOf(t6, fps), cut);
+    const hit = T.at(t6);
+    assert.equal(hit.entry.id, 'S2', `${fps} fps 循环小数切点 ${t6} 应切入 S2`);
+    assert.equal(hit.ctx.inFrame, cut);
+    assert.equal(hit.ctx.localFrame, 0);
+  }
+
+  // 片尾夹紧时刻 dur - 1e-6 留在最后一帧（不越界到 total）
+  const T24 = shotTable([{ in: 0, out: 72, id: 'S1', shot: shot('S1') }, { in: 72, out: 192, id: 'S2', shot: shot('S2') }], { fps: 24, dur: 8 });
+  const endHit = T24.at(8 - 1e-6);
+  assert.equal(endHit.entry.id, 'S2');
+  assert.equal(endHit.ctx.localFrame, 191 - 72);
 });

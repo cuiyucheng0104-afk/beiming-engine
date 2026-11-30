@@ -29,14 +29,17 @@
 //     draw(ctx, t, shot, sctx)   每帧在清空的显示层上画（字幕、界面、调试标记）；sctx 是同一个镜头上下文
 //     texts(t)  该时刻画面上的文字。window.TEXTS 每条都带 { id, text, x0, y0, x1, y1, box: [x, y, w, h], alpha }（见 normalizeTexts）
 //     warm      预热时刻：每个镜头渲一帧，提前编译着色器、上传贴图、生成阴影贴图，最后回到 t = 0
-// render(t) 的帧号 f = frameOf(t, fps)，镜头里的一拍二、一拍三都从它量化（engine/core/clock.js）。
+// render(t) 的帧号 f 按该曝光样本所属的输出帧取整（同一输出帧内的超采样子样本同属该帧，且 6 位小数切点仍落回整帧），
+// 镜头里的一拍二、一拍三都从它量化（engine/core/clock.js）。
 //
 // 下面几个是纯函数（Node 里能直接测）：
 //   renderInfo(win)              读并校验 win.__RENDER → { fps, width, height, profile } 或 null（没注入）；
 //                                字段为 null 或没有时记 null（渲染器没指定）；格式不对（fps 为 0、负数、字符串等）直接抛错。
 //                                frameCount、contract 等其它字段不读：帧数与约定版本由渲染器自己核对
 //   designFit(o)                 { width, height, designWidth, designHeight, fit } → { K, DW, DH, fit, design: { x, y, w, h } }
-//   shotTable(shots, { fps, dur }) → { list, total, at(t, f) }：校验镜头表，at 返回 { entry, ctx }，
+//   shotTable(shots, { fps, dur }) → { list, total, at(t, f?) }：校验镜头表，at 返回 { entry, ctx }，
+//                                f 省略时按曝光样本 t 所属的输出帧号取整（同一输出帧的超采样子样本不跨镜；6 位小数切点落回整帧）；
+//                                显式传入 f 时帧号写法按传入帧号选。
 //                                ctx = { shotId, index, inFrame, outFrame, localFrame, localT, fps }
 //                                inFrame 是镜头的第一帧，outFrame 是下一个镜头的 inFrame（末镜 = 总帧数 round(dur × fps)），
 //                                [inFrame, outFrame) 就是这个镜头占的全部整帧：
@@ -51,11 +54,14 @@
 // 页面约定的出处：window.DUR / render(t) / READY / TEXTS（{ id, text, x0, y0, x1, y1 }）沿用 lemo-opuscar@bebbbe1
 // core/README.md「The page contract」（MIT，LemoLab；见 routes/directing/SOURCES.md）；box、alpha、__RENDER 是本仓库的扩展（页面约定 v1）。
 import * as THREE from 'three';
-import { frameOf, setFilmFps, filmFps, REF_FPS } from '../core/clock.js';
+import { setFilmFps, filmFps, REF_FPS } from '../core/clock.js';
 
 const isPos = v => typeof v === 'number' && Number.isFinite(v) && v > 0;
 const isDim = v => Number.isInteger(v) && v > 0;
 const show = v => (typeof v === 'string' ? JSON.stringify(v) : `${String(v)}（${typeof v}）`);
+// 曝光样本所属的输出帧号：同一输出帧内的任意超采样子样本 t = k/fps + (s/N)*(shutter/fps) 都落回第 k 帧；
+// 6e-7 秒容差小于片尾夹紧量 1e-6、大于 6 位小数最大舍入误差 5e-7 秒，保证循环小数切点（如 71/24 → 2.958333）与整帧同帧切换。
+const sampleFrame = (t, fps) => Math.max(0, Math.floor((t + 6e-7) * fps));
 
 // 渲染器注入的字段为 null（或没有）= 没指定（engine/render/lib/inject.mjs：没给 --fps、--profile、film.json 时 fps 为 null）
 export function renderInfo(win = globalThis) {
@@ -135,8 +141,8 @@ export function shotTable(shots, { fps, dur } = {}) {
   }
   const ids = new Set();
   for (const e of list) { if (ids.has(e.id)) throw new TypeError(`film.run：镜头 id 重复：${e.id}`); ids.add(e.id); }
-  // 选镜头：老写法按 t ≥ at（逐位同改动前），帧号写法按 f ≥ in
-  const at = (t, f) => {
+  // 选镜头：老写法按 t ≥ at（逐位同改动前）；帧号写法按该曝光样本所属的输出帧号 f ≥ in（未显式传 f 时按 sampleFrame 取整）
+  const at = (t, f = sampleFrame(t, fps)) => {
     let e = list[0];
     for (const c of list) if (byFrame ? f >= c.inFrame : t >= c.at) e = c;
     const localFrame = Math.max(0, f - e.inFrame);
@@ -191,7 +197,7 @@ export function createFilm({ width, height, designWidth, designHeight, fit, fps,
     window.FPS = rate;   // 页面约定：渲染器据此核对输出帧率，不一致就报错，免得一拍二、一拍三的节奏抖
     window.render = t => {
       t = Math.min(Math.max(t, 0), dur - 1e-6);
-      const f = frameOf(t, rate);
+      const f = sampleFrame(t, rate);
       const { entry, ctx: sctx } = table.at(t, f);
       const S = entry.shot;
       S.update(t, f, sctx);

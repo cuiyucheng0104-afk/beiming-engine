@@ -13,6 +13,7 @@ import { createContext } from '../../tools/repo-check/core/context.mjs';
 import { loadRules } from '../../tools/repo-check/core/loader.mjs';
 import { shotTable } from '../../engine/stage/film.js';
 import { frameOf } from '../../engine/core/clock.js';
+import { exposureTimes } from '../../engine/render/lib/yuv.mjs';
 import { buildSpec } from '../../tools/film/commands/build.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -270,6 +271,67 @@ test('A 模版页面入口按整数帧切镜头：循环小数切点与显示层
     stubShot,
   );
   assert.throws(() => shotTable(gappedShots, { fps, dur: frameCount / fps }), /不相接/);
+});
+
+test('A 模版页面入口：时间超采样切镜不串镜（24/25/30 fps），默认单样本 192 帧与旧秒切点逐帧一致', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'routes/a-webgl/template/main.js'), 'utf8');
+  const pushMatch = /shots\.push\((\{[^\n]+\})\);/.exec(src);
+  assert.ok(pushMatch, '模版 main.js 应通过 shots.push(...) 组装镜头表');
+  const runMatch = /await\s+film\.run\(\{([\s\S]*?)\}\);/.exec(src);
+  assert.ok(runMatch, '模版 main.js 应调用 film.run(...)');
+  const runBody = runMatch[1];
+  const shotsPropMatch = /(?:^|,|\n)\s*shots\s*(?::\s*([^\n]+?))?\s*,\s*(?:\n|$)/.exec(runBody);
+  assert.ok(shotsPropMatch, 'film.run(...) 参数应包含 shots 字段');
+  const runShotsExpr = shotsPropMatch[1] ? shotsPropMatch[1].trim() : 'shots';
+
+  const buildRunShots = new Function('filmShots', 'FPS', 'animatic', 'draft', 'makeShot', `
+    const shots = [];
+    for (const s of filmShots) {
+      const tuned = makeShot(s.id);
+      shots.push(${pushMatch[1]});
+    }
+    return ${runShotsExpr};
+  `);
+  const stubShot = id => ({ id, scene: {}, camera: {}, update() {}, look() { return {}; } });
+
+  // 1. 模版默认 24 fps / 192 帧（切点 72）、25 fps（切点 50）、30 fps（循环小数切点 71），4 样本快门 1 全无串镜
+  for (const { fps, total, cut, filmShots } of [
+    { fps: TPL.output.fps, total: TPL.output.frameCount, cut: TPL.shots[1].in, filmShots: TPL.shots },
+    { fps: 25, total: 100, cut: 50, filmShots: [{ id: 'S1', in: 0, out: 50 }, { id: 'S2', in: 50, out: 100 }] },
+    { fps: 30, total: 120, cut: 71, filmShots: [{ id: 'S1', in: 0, out: 71 }, { id: 'S2', in: 71, out: 120 }] },
+  ]) {
+    const dur = total / fps;
+    const table = shotTable(buildRunShots(filmShots, fps, false, x => x, stubShot), { fps, dur });
+    const prevIds = exposureTimes((cut - 1) / fps, 4, 1, fps, dur).map(t => table.at(t).ctx.shotId);
+    const cutIds = exposureTimes(cut / fps, 4, 1, fps, dur).map(t => table.at(t).ctx.shotId);
+    assert.deepEqual(prevIds, ['S1', 'S1', 'S1', 'S1'], `${fps} fps 切点前第 ${cut - 1} 帧 4 个曝光样本应全取 S1`);
+    assert.deepEqual(cutIds, ['S2', 'S2', 'S2', 'S2'], `${fps} fps 切点第 ${cut} 帧 4 个曝光样本应全取 S2`);
+  }
+
+  // 2. 循环小数切点 71@24fps 传 6 位小数 2.958333 仍与显示层 frameOf 同帧切换
+  const cut71 = shotTable(
+    buildRunShots([{ id: 'S1', in: 0, out: 71 }, { id: 'S2', in: 71, out: 192 }], 24, false, x => x, stubShot),
+    { fps: 24, dur: 192 / 24 },
+  );
+  assert.equal(frameOf(2.958333, 24), 71);
+  assert.equal(cut71.at(2.958333).ctx.shotId, 'S2');
+
+  // 3. 默认单样本下，模版 192 帧（0..191）逐帧选镜与旧 { at: s.in / FPS } 写法完全一致
+  const tplFps = TPL.output.fps, tplCount = TPL.output.frameCount, tplDur = tplCount / tplFps;
+  const newTable = shotTable(buildRunShots(TPL.shots, tplFps, false, x => x, stubShot), { fps: tplFps, dur: tplDur });
+  const legacyTable = shotTable(
+    TPL.shots.map(s => ({ at: s.in / tplFps, id: s.id, shot: stubShot(s.id) })),
+    { fps: tplFps, dur: tplDur },
+  );
+  for (let k = 0; k < tplCount; k++) {
+    const t = k / tplFps;
+    assert.equal(newTable.at(t).ctx.shotId, legacyTable.at(t, k).ctx.shotId, `单样本第 ${k} 帧应与旧秒切点一致`);
+  }
+
+  // 4. 显示层 draw 回调应沿用 sctx 提供的所属输出帧，避免超采样后半快门跳帧
+  const drawMatch = /draw\s*:\s*([^\n]+)/.exec(runBody);
+  assert.ok(drawMatch, 'film.run 应包含 draw 回调');
+  assert.doesNotMatch(drawMatch[1], /frameOf\s*\(/, 'draw 回调应从 sctx 取输出帧号，而非对子样本时刻做四舍五入');
 });
 
 test('A 路线手册与模版说明对齐 build 的默认自动交付口径：区分 --final 与 --delivery-mode review', () => {
