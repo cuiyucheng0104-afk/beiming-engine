@@ -1524,10 +1524,6 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
         let at = format!("materials[{i}].graph");
         let body = crate::nodegraph::compile(g, &m.name, &at)?;
         if let Some(&slot) = sc.retained.materials.get(&(1 + i as u32)) {
-            // 物体坐标要放置三角形的实例记录；发光的材质建场景时摊平在世界空间里（scene.rs material_class 为 2），没有实例记录
-            if g.nodes.iter().any(|n| n.kind == "texture_coordinate") && scene::material_class(&sc.materials[slot as usize]) == 2 {
-                return Err(fail(UNSUPPORTED, &at, format!("材质 {} 发光，内核把它的三角形摊平在世界空间里，节点图的物体坐标核心还拿不到物体的变换", m.name)).into());
-            }
             sc.graphs.push((slot, body));
         }
     }
@@ -1600,9 +1596,29 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
             ext[o as usize].shadow_terminator_geometry_offset = SHADOW_TERMINATOR_GEOMETRY_OFFSET;
         }
         placed.push(Placed { row: i, object, drawn, triangles: if drawn { g.indices.len() / 3 } else { 0 }, probe });
+        // 物体坐标（节点图的 texture_coordinate）靠放置三角形的实例记录的逆变换。矩阵是单位阵时物体坐标就是世界坐标，怎么画都对；
+        // 不是时：建场景时就摊平在世界空间里的（发光材质、关了实例化）拿不到矩阵，报错；共用网格的，硬件求交对，软件求交时
+        // 实例同样被摊平（lib.rs `prepare`），记下来由 `check_traversal` 在渲染前报
+        let mat = &p.materials[r[1] as usize];
+        if drawn && mat.graph.as_ref().is_some_and(|g| g.nodes.iter().any(|n| n.kind == "texture_coordinate")) && p.frames_instances.row(k, i) != &Mat4::IDENTITY.to_cols_array()[..] {
+            let what = format!("材质 {} 的节点图用了物体坐标，实例 {}（第 {i} 行）的矩阵不是单位阵", mat.name, p.names[i]);
+            if !sc.retained.instanced(id).is_some_and(|ip| ip.mesh.is_some()) {
+                return Err(fail(UNSUPPORTED, &format!("materials[{}].graph", r[1]), format!("{what}，而内核建场景时把它摊平在世界空间里（发光材质，或关了实例化），拿不到实例的矩阵")).into());
+            }
+            sc.object_space.push(what);
+        }
     }
     sc.object_ext = ext;
     Ok(Built { scene: sc, placed })
+}
+
+/// 渲染前查一次：软件求交（`hwrt` 为假）把实例摊平成世界空间的三角形，节点图的物体坐标拿不到实例的矩阵，会悄悄算成世界坐标，
+/// 噪声与凹凸在物体表面上滑动。`build` 记下了这种实例（`Scene::object_space`）时报 `contract.unsupported-input`。
+pub fn check_traversal(sc: &scene::Scene, hwrt: bool) -> std::result::Result<(), PackError> {
+    match sc.object_space.first() {
+        Some(what) if !hwrt => Err(fail(UNSUPPORTED, "materials", format!("{what}；这台机器走软件求交，实例被摊平成世界空间的三角形，物体坐标核心还算不对（共 {} 处）", sc.object_space.len()))),
+        _ => Ok(()),
+    }
 }
 
 /// 北冥：第 `k` 帧的 motion 要的东西（输出通道契约 5.6）。另一帧取第 k + 1 帧，第 k 帧是最后一帧时取第 k − 1 帧（向后差分），
@@ -2026,6 +2042,91 @@ mod tests {
         let b = render(&bumpy);
         assert_eq!(render(&bumpy), b);
         assert_ne!(b, render(&constant), "凹凸应改了画面");
+    }
+
+    /// 物体坐标的图：底色接「物体坐标 → Mapping → 噪声 → 色带」，两个实例各平移了 ±1。
+    fn object_noise(location: [f64; 3]) -> Pack {
+        let graph = serde_json::json!({
+            "nodes": [
+                { "id": "co", "type": "texture_coordinate", "inputs": {} },
+                { "id": "map", "type": "mapping", "vectorType": "point",
+                  "inputs": { "vector": { "node": "co", "output": "object" }, "location": location, "rotation": [0.0, 0.0, 0.0], "scale": [8.0, 8.0, 8.0] } },
+                { "id": "grain", "type": "noise_texture", "dimensions": "3d", "noiseType": "fbm", "normalize": true,
+                  "inputs": { "vector": { "node": "map", "output": "vector" }, "scale": 1.0, "detail": 2.0, "roughness": 0.5, "lacunarity": 2.0, "distortion": 0.0 } },
+                { "id": "ramp", "type": "rgb_ramp", "interpolation": "linear", "colorMode": "rgb",
+                  "elements": [{ "position": 0.3, "color": [0.9, 0.2, 0.1] }, { "position": 0.7, "color": [0.1, 0.3, 0.9] }],
+                  "inputs": { "fac": { "node": "grain", "output": "fac" } } }
+            ],
+            "outputs": { "baseColor": { "node": "ramp", "output": "color" } }
+        });
+        let mut p = pack(0, false);
+        p.materials[0] = material(&serde_json::json!({ "name": "grain", "closure": "surface", "params": { "baseColor": [0.5, 0.5, 0.5], "metallic": 0.0, "roughness": 0.5 }, "graph": graph }), "materials[0]").unwrap();
+        p
+    }
+
+    /// 整个场景（两个实例、相机、灯）一起平移 d：矩阵第 12 到 14 个数是平移
+    fn shifted(mut p: Pack, d: [f32; 3]) -> Pack {
+        for (t, stride) in [(&mut p.frames_instances, 16), (&mut p.frames_camera, 19), (&mut p.frames_lights, 17)] {
+            for row in t.data.chunks_mut(stride) {
+                for c in 0..3 {
+                    row[12 + c] += d[c];
+                }
+            }
+        }
+        p
+    }
+
+    /// 物体坐标跟着物体走：软件求交拿不到实例的矩阵，带非单位变换的实例在渲染前就报错（不悄悄算成世界坐标）；矩阵是单位阵的、
+    /// 发光而被摊平的实例照样能渲。硬件求交下（要显卡，没有就跳过）整个场景平移一段之后，画面与平移前几乎一样
+    /// （平均差远小于「噪声在物体表面上滑了同样一段」的画面与平移前的差）。
+    #[test]
+    fn object_coordinates_follow_the_object() {
+        let scene = |p: &Pack| build(p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        let moved = scene(&object_noise([0.0; 3]));
+        assert_eq!(moved.object_space.len(), 2, "两个实例都平移了");
+        let e = check_traversal(&moved, false).unwrap_err();
+        assert!(e.code == UNSUPPORTED && e.message.contains("材质 grain") && e.message.contains("软件求交"), "{}", e.message);
+        check_traversal(&moved, true).unwrap();
+        // 矩阵是单位阵：软件求交也对；发光的材质建场景时摊平，单位阵时同样能渲，平移了就报错
+        let mut still = object_noise([0.0; 3]);
+        still.rows.truncate(1);
+        still.names.truncate(1);
+        still.frames_instances.data = Mat4::IDENTITY.to_cols_array().to_vec();
+        still.frames_instances.shape = vec![1, 1, 16];
+        let sc = scene(&still);
+        assert!(sc.object_space.is_empty());
+        check_traversal(&sc, false).unwrap();
+        let mut glowing = still.clone();
+        glowing.materials[0].params.emission_strength = Some(1.0);
+        build(&glowing, 0, (64, 32), None, &presets(), None).unwrap();
+        let mut glowing = object_noise([0.0; 3]);
+        glowing.materials[0].params.emission_strength = Some(1.0);
+        let e = build(&glowing, 0, (64, 32), None, &presets(), None).err().unwrap();
+        let e = e.downcast_ref::<PackError>().unwrap();
+        assert!(e.code == UNSUPPORTED && e.message.contains("摊平"), "{}", e.message);
+
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        if !g.hwrt {
+            return eprintln!("skipped: 这块显卡没有硬件求交，上面已核对软件求交报错");
+        }
+        let render = |p: &Pack| {
+            let mut sc = scene(p);
+            check_traversal(&sc, g.hwrt).unwrap();
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, false, &mut vec![]).unwrap();
+            f.color
+        };
+        let d = [0.37f32, 0.21, 0.0];
+        let a = render(&object_noise([0.0; 3]));
+        let b = render(&shifted(object_noise([0.0; 3]), d));
+        // 噪声滑了 d 的画面：物体坐标若错成世界坐标，平移后看到的就是它。Mapping 先乘 scale 再加 location
+        let slid = render(&shifted(object_noise([(d[0] * 8.0) as f64, (d[1] * 8.0) as f64, 0.0]), d));
+        let diff = |x: &[[f32; 3]], y: &[[f32; 3]]| x.iter().zip(y).map(|(p, q)| (0..3).map(|c| (p[c] - q[c]).abs()).sum::<f32>()).sum::<f32>() / x.len() as f32;
+        let (same, wrong) = (diff(&a, &b), diff(&a, &slid));
+        assert!(wrong > 0.0 && same < 0.1 * wrong, "平移后与平移前的平均差 {same}，噪声滑动时 {wrong}");
     }
 
     #[test]

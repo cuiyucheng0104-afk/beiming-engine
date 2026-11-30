@@ -606,6 +606,9 @@ pub struct Scene {
     /// 北冥：材质的节点图（材质记录的下标，`nodegraph::compile` 出的函数体）。内核按它编出自己的一份（gpu.rs `Kernel::new`）；
     /// 空的时候内核与没有节点图这回事时逐字相同。只有场景包读入器（pack.rs `build`）填。
     pub graphs: Vec<(u32, String)>,
+    /// 北冥：用了物体坐标的节点图落在哪些带非单位变换的实例上（说明文字，写材质与实例）。物体坐标靠实例记录的逆变换，
+    /// 软件求交把实例摊平成世界空间的三角形、没有实例记录，这时渲染前就报错（pack.rs `check_traversal`）。只有场景包读入器填。
+    pub object_space: Vec<String>,
     /// Some object has instance colours (`InstanceTable::colors`): the kernel's F_TINT, 4 vec4s an object
     /// (`object_stride`).
     pub tinted: bool,
@@ -1959,6 +1962,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
         object_ext: vec![],
         patterns: vec![],
         graphs: vec![],
+        object_space: vec![],
         tinted,
         retained,
         media,

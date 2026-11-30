@@ -1,6 +1,12 @@
 {
   "format": "core-node-caps/0.1",
   "about": "核心帧源的材质节点能力表。节点图编译器（path/src/nodegraph.rs）只认这张表：supported 的节点照 emit 编成 WGSL；unsupported 的节点、选项里列在 unsupported 的取值，编译时报 contract.unsupported-input，写明材质与节点；表里没有的节点类型报 contract.unknown-node。节点类型名照 Cycles 的节点类名（去掉 Node，小写下划线），blender 是 Blender 里对应的节点类型。emit 里的 {名字} 换成同名的选项或输入；sd 是着色点。source 是数学定义的出处（Blender v5.2.3，路径相对 intern/cycles/）。",
+  "limits": {
+    "about": "一个材质的节点图的上限，超过时编译报 contract.unsupported-input 并写明材质。实际工程里最大的材质约 20 个节点、最长的连线链约 8 个节点、编出的代码约 3 KB（凹凸的高度要求三遍）；上限按这个留出八到二十倍的余量。编译不靠调用栈的深度，上限是为了让常驻的渲染进程在异常的清单上也只花有限的内存与时间。",
+    "nodes": 256,
+    "depth": 64,
+    "wgslBytes": 65536
+  },
   "outputs": {
     "baseColor": { "type": "color", "status": "supported" },
     "metallic": { "type": "float", "status": "supported" },

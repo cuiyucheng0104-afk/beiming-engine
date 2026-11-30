@@ -585,6 +585,7 @@ fn pack_infos(args: &PackOptions, frames: &[u32], presets: &Path, record: Option
                 let b = pack::build(&p, k, size, args.preset.as_deref(), presets, args.overrides.as_ref())?;
                 let mut timings: Vec<(String, f64)> = vec![("build_ms".into(), t.elapsed().as_secs_f64() * 1000.0)];
                 let mut sc = b.scene;
+                pack::check_traversal(&sc, g.hwrt)?;
                 let prep = prepare(&g, &mut sc, &mut timings);
                 let film = g.film_buffer(size.0, size.1, &gpu::KernelFilm::new(0))?;
                 drop(g.upload(&sc, &film, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, beiming_core_path::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, &mut timings)?);
@@ -832,6 +833,8 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
     if denoise && explicit_device && !has_oidn {
         return Err(anyhow!("--denoise-device 需要编进 OIDN（cargo 特性 oidn 或 oidn23）"));
     }
+    // 北冥：软件求交算不对节点图的物体坐标时不渲（场景包的场景才会有这一项）
+    pack::check_traversal(&sc, g.hwrt)?;
     let prep = beiming_core_path::prepare_with_seed(g.hwrt, &mut sc, &mut timings, job.kernel_seed);
     let spp = job.spp.unwrap_or(preset.native.spp);
     let mut params = prep.params;

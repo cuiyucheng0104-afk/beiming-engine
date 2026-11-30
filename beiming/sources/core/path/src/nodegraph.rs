@@ -95,6 +95,7 @@ impl Graph {
         }
         let mut g = Graph::default();
         let nodes = o.get("nodes").and_then(Value::as_array).ok_or_else(|| fail(BAD_VALUE, &format!("{at}.nodes"), "必须是数组"))?;
+        let mut ids = std::collections::BTreeSet::new();
         for (i, n) in nodes.iter().enumerate() {
             let nat = format!("{at}.nodes[{i}]");
             let n = object(n, &nat)?;
@@ -115,7 +116,7 @@ impl Graph {
                     }
                 }
             }
-            if g.nodes.iter().any(|m| m.id == node.id) {
+            if !ids.insert(node.id.clone()) {
                 return Err(fail(BAD_VALUE, &format!("{nat}.id"), format!("节点 id {:?} 重复", node.id)));
             }
             g.nodes.push(node);
@@ -225,9 +226,9 @@ struct Compiler<'a> {
     at: &'a str,
     /// 每个节点校验过的选项，换成了模板里要填的文本。
     options: Vec<BTreeMap<String, String>>,
-    /// （节点下标，输出名，哪一遍）→ 变量名；正在求值的是 None（用来查环）。
-    done: BTreeMap<(usize, String, Pass), Option<String>>,
-    /// 每个节点的值随不随凹凸偏移变（标了 `position` 的节点与连到它上面的节点）；None 是还没算。
+    /// （节点下标，输出名，哪一遍）→ 变量名。
+    done: BTreeMap<(usize, String, Pass), String>,
+    /// 每个节点的值随不随凹凸偏移变（标了 `position` 的节点与连到它上面的节点）；`analyse` 填。
     moves: Vec<Option<bool>>,
     lines: Vec<String>,
 }
@@ -311,89 +312,165 @@ impl<'a> Compiler<'a> {
         Ok((i, ty(&out["type"])))
     }
 
-    /// 第 i 个节点的值随不随凹凸偏移变。正在算的节点先记成不变：环由 `eval` 报。
-    fn moves(&mut self, i: usize) -> bool {
-        if let Some(m) = self.moves[i] {
-            return m;
-        }
-        self.moves[i] = Some(false);
-        let mut m = self.spec(i).get("position").is_some_and(|p| p == true);
-        let links: Vec<(String, String)> = self.graph.nodes[i].inputs.values().filter_map(|v| match v {
-            Input::Link { node, output } => Some((node.clone(), output.clone())),
-            _ => None,
-        }).collect();
-        for (node, output) in links {
-            if let Ok((j, _)) = self.target(&node, &output, "") {
-                m |= self.moves(j);
-            }
-        }
-        self.moves[i] = Some(m);
-        m
-    }
-
-    /// 一个输入在这一遍里的表达式（常数，或连过去的那个输出换成这个输入的类型）。
-    fn input_expr(&mut self, i: usize, name: &str, t: Ty, pass: &Pass) -> R<String> {
-        let iat = format!("{}.nodes[{i}].inputs.{name}", self.at);
-        Ok(match &self.graph.nodes[i].inputs[name] {
-            Input::Float(x) => lit(*x),
-            Input::Vec3(v) => format!("vec3f({}, {}, {})", lit(v[0]), lit(v[1]), lit(v[2])),
+    /// 第 i 个节点的连线：（输入名，连过去的节点下标，输出名，那个输出的类型），按输入名排。
+    fn links(&self, i: usize) -> Vec<(String, usize, String, Ty)> {
+        self.graph.nodes[i].inputs.iter().filter_map(|(name, v)| match v {
             Input::Link { node, output } => {
-                let (node, output) = (node.clone(), output.clone());
-                let (j, from) = self.target(&node, &output, &iat)?;
-                convert(self.eval(j, &output, &iat, pass)?, from, t)
+                let (j, t) = self.target(node, output, "").expect("compile 先查过每条连线");
+                Some((name.clone(), j, output.clone(), t))
             }
-        })
+            _ => None,
+        }).collect()
     }
 
-    /// 求一个输出在这一遍里的值，返回放它的变量名：先求这个节点的各个输入（按名字排），再写自己的一行。
-    /// 值不随凹凸偏移变的节点只在着色点那一遍求。
-    fn eval(&mut self, i: usize, output: &str, at: &str, pass: &Pass) -> R<String> {
-        let pass = if self.moves(i) { pass.clone() } else { Pass::center() };
-        let key = (i, output.to_string(), pass.clone());
-        match self.done.get(&key) {
-            Some(Some(var)) => return Ok(var.clone()),
-            Some(None) => return Err(fail(BAD_VALUE, at, format!("{} 在一个环上", self.who(i)))),
-            None => {}
-        }
-        self.done.insert(key.clone(), None);
-        let spec = self.spec(i);
-        let bump = spec.get("bump");
-        if bump.is_some() && pass.offset != 0 {
-            return Err(fail(UNSUPPORTED, at, format!("{} 接在另一个凹凸节点的高度上，核心还不支持", self.who(i))));
-        }
-        let mut emit = spec["outputs"][output]["emit"].as_str().expect("能力表的输出有 emit").to_string();
-        for (name, text) in &self.options[i] {
-            emit = emit.replace(&format!("{{{name}}}"), text);
-        }
-        emit = emit.replace("{bump_offset}", &pass.offset.to_string()).replace("{bump_filter_width}", &pass.filter_width);
-        for (name, t) in spec["inputs"].as_object().unwrap() {
-            let placeholder = format!("{{{name}}}");
-            if !emit.contains(&placeholder) {
+    /// 不靠调用栈的深度优先：每个节点的值随不随凹凸偏移变（`moves`），与它上游最长的连线链有几个节点（深度）；
+    /// 顺带查环（从任何节点出发都查，没连到输出的环也算）与深度上限。
+    fn analyse(&mut self, max_depth: usize) -> R<()> {
+        let n = self.graph.nodes.len();
+        let mut depth = vec![0usize; n];
+        // 0 没走过，1 正在走（在栈上），2 走完
+        let mut state = vec![0u8; n];
+        for root in 0..n {
+            if state[root] != 0 {
                 continue;
             }
-            let t = ty(t);
-            let expr = self.input_expr(i, name, t, &pass)?;
-            emit = emit.replace(&placeholder, &expr);
-            // 凹凸节点的高度：再求偏 dx、dy 的两遍，偏的量是滤波宽度（能力表保证它是常数）
-            if bump.is_some_and(|b| b["height"] == name.as_str()) {
-                let Input::Float(fw) = self.graph.nodes[i].inputs[bump.unwrap()["filterWidth"].as_str().unwrap()] else { unreachable!("check 只收常数的滤波宽度") };
-                for (offset, suffix) in [(1, "dx"), (2, "dy")] {
-                    let expr = self.input_expr(i, name, t, &Pass { offset, filter_width: lit(fw) })?;
-                    emit = emit.replace(&format!("{{{name}_{suffix}}}"), &expr);
+            let mut stack = vec![(root, 0usize)];
+            state[root] = 1;
+            while let Some(&mut (i, ref mut k)) = stack.last_mut() {
+                let links = self.links(i);
+                if let Some((name, j, _, _)) = links.get(*k) {
+                    *k += 1;
+                    match state[*j] {
+                        0 => {
+                            state[*j] = 1;
+                            stack.push((*j, 0));
+                        }
+                        1 => return Err(fail(BAD_VALUE, &format!("{}.nodes[{i}].inputs.{name}", self.at), format!("{} 在一个环上", self.who(*j)))),
+                        _ => {}
+                    }
+                    continue;
                 }
+                let mut m = self.spec(i).get("position").is_some_and(|p| p == true);
+                let mut d = 0;
+                for (_, j, _, _) in &links {
+                    m |= self.moves[*j] == Some(true);
+                    d = d.max(depth[*j]);
+                }
+                depth[i] = d + 1;
+                if depth[i] > max_depth {
+                    return Err(fail(UNSUPPORTED, &format!("{}.nodes[{i}]", self.at), format!("材质 {} 的节点图里连线链超过 {max_depth} 个节点（到节点 {} 为止），核心不收这么深的图", self.material, self.graph.nodes[i].id)));
+                }
+                self.moves[i] = Some(m);
+                state[i] = 2;
+                stack.pop();
             }
         }
-        let var = format!("v{}", self.lines.len());
-        self.lines.push(format!("let {var} = {emit};"));
-        self.done.insert(key, Some(var.clone()));
-        Ok(var)
+        Ok(())
     }
+
+    /// 求一个输出在这一遍里的值，返回放它的变量名。次序与写法同递归的定义：先求这个节点的各个输入（按名字排；凹凸的高度
+    /// 依次求着色点、偏 dx、偏 dy 三遍），再写自己的一行；值不随凹凸偏移变的节点只在着色点那一遍求，求过的直接取变量。
+    /// 用一个显式的栈代替递归，图多深都不占调用栈。
+    fn eval(&mut self, root: usize, output: &str, at: &str) -> R<String> {
+        /// 一个还没写出的节点：要填的模板，与还没填的输入（占位，输入名，这一遍，输入的类型），从前往后填。
+        struct Frame {
+            key: (usize, String, Pass),
+            emit: String,
+            todo: Vec<(String, String, Pass, Ty)>,
+            k: usize,
+        }
+        let mut stack: Vec<Frame> = vec![];
+        let mut result: Option<(String, Ty)> = None;
+        let mut want = Some((root, output.to_string(), Pass::center(), at.to_string()));
+        loop {
+            // 要一个输出的值：求过就直接给，没求过就开一帧
+            if let Some((i, output, pass, at)) = want.take() {
+                let pass = if self.moves[i] == Some(true) { pass } else { Pass::center() };
+                let t = ty(&self.spec(i)["outputs"][&output]["type"]);
+                let key = (i, output.clone(), pass.clone());
+                if let Some(var) = self.done.get(&key) {
+                    result = Some((var.clone(), t));
+                } else {
+                    let spec = self.spec(i);
+                    let bump = spec.get("bump");
+                    if bump.is_some() && pass.offset != 0 {
+                        return Err(fail(UNSUPPORTED, &at, format!("{} 接在另一个凹凸节点的高度上，核心还不支持", self.who(i))));
+                    }
+                    let mut emit = spec["outputs"][&output]["emit"].as_str().expect("能力表的输出有 emit").to_string();
+                    for (name, text) in &self.options[i] {
+                        emit = emit.replace(&format!("{{{name}}}"), text);
+                    }
+                    emit = emit.replace("{bump_offset}", &pass.offset.to_string()).replace("{bump_filter_width}", &pass.filter_width);
+                    let mut todo = vec![];
+                    for (name, t) in spec["inputs"].as_object().unwrap() {
+                        if !emit.contains(&format!("{{{name}}}")) {
+                            continue;
+                        }
+                        todo.push((format!("{{{name}}}"), name.clone(), pass.clone(), ty(t)));
+                        // 凹凸节点的高度：再求偏 dx、dy 的两遍，偏的量是滤波宽度（check 保证它是常数）
+                        if bump.is_some_and(|b| b["height"] == name.as_str()) {
+                            let Input::Float(fw) = self.graph.nodes[i].inputs[bump.unwrap()["filterWidth"].as_str().unwrap()] else { unreachable!("check 只收常数的滤波宽度") };
+                            for (offset, suffix) in [(1, "dx"), (2, "dy")] {
+                                todo.push((format!("{{{name}_{suffix}}}"), name.clone(), Pass { offset, filter_width: lit(fw) }, ty(t)));
+                            }
+                        }
+                    }
+                    stack.push(Frame { key, emit, todo, k: 0 });
+                }
+            }
+            let Some(f) = stack.last_mut() else { break };
+            // 上一个要的值回来了：填进当前帧等着的那个占位
+            if let Some((var, from)) = result.take() {
+                let (placeholder, _, _, t) = &f.todo[f.k];
+                f.emit = f.emit.replace(placeholder.as_str(), &convert(var, from, *t));
+                f.k += 1;
+            }
+            // 填常数，遇到连线就去要它的值
+            while f.k < f.todo.len() {
+                let (placeholder, name, pass, _) = f.todo[f.k].clone();
+                let i = f.key.0;
+                match &self.graph.nodes[i].inputs[&name] {
+                    Input::Float(x) => f.emit = f.emit.replace(&placeholder, &lit(*x)),
+                    Input::Vec3(v) => f.emit = f.emit.replace(&placeholder, &format!("vec3f({}, {}, {})", lit(v[0]), lit(v[1]), lit(v[2]))),
+                    Input::Link { node, output } => {
+                        let (j, _) = self.target(node, output, "").expect("compile 先查过每条连线");
+                        want = Some((j, output.clone(), pass, format!("{}.nodes[{i}].inputs.{name}", self.at)));
+                        break;
+                    }
+                }
+                f.k += 1;
+            }
+            if want.is_some() {
+                continue;
+            }
+            // 输入都填好了：写这一行
+            let f = stack.pop().unwrap();
+            let var = format!("v{}", self.lines.len());
+            self.lines.push(format!("let {var} = {};", f.emit));
+            let t = ty(&self.spec(f.key.0)["outputs"][&f.key.1]["type"]);
+            self.done.insert(f.key, var.clone());
+            result = Some((var, t));
+            if stack.is_empty() {
+                break;
+            }
+        }
+        Ok(result.expect("根节点写出了一行，或本来就求过").0)
+    }
+}
+
+/// 一张节点图的规模上限（能力表的 `limits`）：节点数、最长连线链的节点数、编出的函数体的字节数。
+fn limit(caps: &Value, name: &str) -> usize {
+    caps["limits"][name].as_u64().expect("能力表的 limits 写全了") as usize
 }
 
 /// 把一张节点图编成函数体（若干行 WGSL，每行以换行结尾）：读 `sd`（着色点的指针），改 `o`（材质输入值）。
 /// `material` 是材质名，只进报错的说明；`at` 是这张图在包里的路径。
 pub fn compile(graph: &Graph, material: &str, at: &str) -> R<String> {
     let caps: Value = serde_json::from_str(CAPS).expect("node-caps.json 是合法的 JSON");
+    let max_nodes = limit(&caps, "nodes");
+    if graph.nodes.len() > max_nodes {
+        return Err(fail(UNSUPPORTED, &format!("{at}.nodes"), format!("材质 {material} 的节点图有 {} 个节点，核心只收不超过 {max_nodes} 个", graph.nodes.len())));
+    }
     let mut c = Compiler { caps: caps["nodes"].as_object().expect("能力表有 nodes"), graph, material, at, options: vec![], done: BTreeMap::new(), moves: vec![None; graph.nodes.len()], lines: vec![] };
     for i in 0..graph.nodes.len() {
         c.check(i)?;
@@ -406,6 +483,7 @@ pub fn compile(graph: &Graph, material: &str, at: &str) -> R<String> {
             }
         }
     }
+    c.analyse(limit(&caps, "depth"))?;
     let mut assigns = vec![];
     for (name, v) in &graph.outputs {
         let oat = format!("{at}.outputs.{name}");
@@ -415,10 +493,15 @@ pub fn compile(graph: &Graph, material: &str, at: &str) -> R<String> {
         }
         let Input::Link { node, output } = v else { unreachable!("parse 只收连线") };
         let (i, from) = c.target(node, output, &oat)?;
-        let var = c.eval(i, output, &oat, &Pass::center())?;
+        let var = c.eval(i, output, &oat)?;
         assigns.push(assign(name, &convert(var, from, ty(&spec["type"]))));
     }
-    Ok(c.lines.iter().chain(&assigns).map(|l| format!("{l}\n")).collect())
+    let body: String = c.lines.iter().chain(&assigns).map(|l| format!("{l}\n")).collect();
+    let max_bytes = limit(&caps, "wgslBytes");
+    if body.len() > max_bytes {
+        return Err(fail(UNSUPPORTED, at, format!("材质 {material} 的节点图编出 {} 字节的着色代码，核心只收不超过 {max_bytes} 字节", body.len())));
+    }
+    Ok(body)
 }
 
 /// 节点图的函数要的内核一侧的小函数：要读着色点、实例记录，不能放进只收标量与向量的 svm.wgsl（那里的函数进函数级比对）。
@@ -428,7 +511,8 @@ pub const KERNEL_HELPERS: &str = "\
 // 着色点的位置与它对屏幕的偏导：偏导由光线锥在命中处的宽度当 Cycles 的紧凑微分 sd->dP、沿几何法线展开（Cycles 的 dPdx 由
 // 同一个紧凑微分经三角形的 dPdu、dPdv 换算回来，落在三角形平面里时是同一个向量）；经放置这个三角形的实例的逆变换到物体
 // 空间（位置当点、偏导当方向，intersect.wgsl 的 proc_point、proc_dir），再按凹凸的这一遍挪。没经实例的三角形（建场景时
-// 摊平在世界空间里的）拿不到物体的矩阵，按世界坐标算：场景包读入器不让带物体坐标的节点图落到这种材质上（pack.rs build）。
+// 或软件求交时摊平在世界空间里的）拿不到物体的矩阵，按世界坐标算，只在矩阵是单位阵时才对：别的情形场景包读入器在建场景时
+// 或渲染前报错（pack.rs build、check_traversal），走不到这里。
 fn node_graph_texco_object(sd: ptr<function, ShadingPoint>, width: f32, bump_offset: u32, bump_filter_width: f32) -> vec3f {
     let d = differential_from_compact((*sd).Ng, width);
     var p = (*sd).P;
@@ -729,6 +813,64 @@ o.roughness = min(max(v12, 0.0), 1.0);
         assert_eq!(ramp(json!([stop(0.2), { "position": 0.5, "color": [1.0, 0.0] }])), BAD_VALUE);
         assert_eq!(ramp(json!([stop(0.2), { "position": 0.5, "color": [1.0, 0.0, 0.0], "alpha": 1.0 }])), UNKNOWN_KEY);
         assert_eq!(ramp(json!({})), BAD_VALUE);
+    }
+
+    /// 一条 n 个加法节点的链，末端接粗糙度。
+    fn chain(n: usize) -> Value {
+        let nodes: Vec<Value> = (0..n).map(|k| {
+            let a = if k == 0 { json!(1.0) } else { json!({ "node": format!("n{}", k - 1), "output": "value" }) };
+            json!({ "id": format!("n{k}"), "type": "math", "operation": "add", "clamp": false, "inputs": { "a": a, "b": 0.5, "c": 0.0 } })
+        }).collect();
+        json!({ "nodes": nodes, "outputs": { "roughness": { "node": format!("n{}", n - 1), "output": "value" } } })
+    }
+
+    /// 编译不靠调用栈：十万个节点的链不会把栈撑爆，报节点数超限；上限内最深的链编得出，文本就是逐层的那一串
+    /// （与改写前递归的定义同一个次序与写法）；深一层报深度超限。三种上限的错都写材质名。
+    #[test]
+    fn deep_and_large_graphs_hit_the_limits_instead_of_the_stack() {
+        let caps: Value = serde_json::from_str(CAPS).unwrap();
+        let (nodes, depth, bytes) = (limit(&caps, "nodes"), limit(&caps, "depth"), limit(&caps, "wgslBytes"));
+        assert!(depth < nodes, "深度上限要在节点数上限之内才测得到");
+        let (code, msg) = code_of(chain(100_000));
+        assert_eq!(code, UNSUPPORTED);
+        assert!(msg.contains("材质 paint") && msg.contains(&format!("不超过 {nodes} 个")), "{msg}");
+
+        let mut want = "let v0 = svm_node_math(0u, false, 1.0, 0.5, 0.0);\n".to_string();
+        for k in 1..depth {
+            want.push_str(&format!("let v{k} = svm_node_math(0u, false, v{}, 0.5, 0.0);\n", k - 1));
+        }
+        want.push_str(&format!("o.roughness = min(max(v{}, 0.0), 1.0);\n", depth - 1));
+        assert_eq!(build(&chain(depth)).unwrap(), want);
+
+        let (code, msg) = code_of(chain(depth + 1));
+        assert_eq!(code, UNSUPPORTED);
+        assert!(msg.contains("材质 paint") && msg.contains(&format!("超过 {depth} 个节点")), "{msg}");
+
+        // 字节数：节点数与深度都在上限内，凹凸的高度是 127 个 Mapping 两两相加成的一棵树（各求三遍），编出来超过字节上限
+        let co = json!({ "node": "co", "output": "object" });
+        let mut g = vec![json!({ "id": "co", "type": "texture_coordinate", "inputs": {} })];
+        let v = |k: usize| json!([0.1234567 + k as f64, 0.7654321, 0.3141593]);
+        let mut level: Vec<String> = (0..127).map(|k| {
+            g.push(json!({ "id": format!("m{k}"), "type": "mapping", "vectorType": "point", "inputs": { "vector": co, "location": v(k), "rotation": v(k), "scale": v(k) } }));
+            format!("m{k}")
+        }).collect();
+        let mut adds = 0;
+        while level.len() > 1 {
+            level = level.chunks(2).map(|p| {
+                let out = |id: &String| json!({ "node": id, "output": if id.starts_with('m') { "vector" } else { "value" } });
+                let b = p.get(1).map_or(json!(0.0), out);
+                g.push(json!({ "id": format!("a{adds}"), "type": "math", "operation": "add", "clamp": false, "inputs": { "a": out(&p[0]), "b": b, "c": 0.0 } }));
+                adds += 1;
+                format!("a{}", adds - 1)
+            }).collect();
+        }
+        g.push(json!({ "id": "b", "type": "bump", "invert": false, "inputs": { "strength": 1.0, "distance": 0.1, "filterWidth": 0.1, "height": { "node": level[0], "output": "value" } } }));
+        assert!(g.len() <= nodes, "{}", g.len());
+        let (code, msg) = code_of(json!({ "nodes": g, "outputs": { "normal": { "node": "b", "output": "normal" } } }));
+        assert_eq!(code, UNSUPPORTED);
+        assert!(msg.contains("材质 paint") && msg.contains(&format!("不超过 {bytes} 字节")), "{msg}");
+        // 实际工程那样的材质（颗粒凹凸）离字节上限有几十倍的余量
+        assert!(build(&grainy()).unwrap().len() * 30 < bytes);
     }
 
     #[test]
