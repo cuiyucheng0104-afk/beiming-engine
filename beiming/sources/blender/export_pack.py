@@ -279,9 +279,16 @@ def world_entry(scene):
         if not source or source[0].type != 'BACKGROUND' or output.inputs['Volume'].is_linked:
             raise ValueError('世界光必须是常数 Background')
         power = constant(source[0].inputs['Strength'])
-        color = [power * c for c in constant(source[0].inputs['Color'])[:3]]
+        if not math.isfinite(power) or power < 0:
+            raise ValueError('世界光强度必须是非负有限数')
+        base = constant(source[0].inputs['Color'])[:3]
+        if any(not math.isfinite(c) or c < 0 for c in base):
+            raise ValueError('世界光颜色必须是非负有限数')
+        color = [power * c for c in base]
     else:
         color = list(world.color)
+    if any(not math.isfinite(c) or c < 0 for c in color):
+        raise ValueError('世界光颜色必须是非负有限数')
     return dict(color=color, visibleToCamera=bool(world.cycles_visibility.camera))
 
 
@@ -290,12 +297,17 @@ def light_entry(obj, evaluated, owners):
     if data.type == 'POINT':
         light = dict(name=obj.name, type='point')
     elif data.type == 'AREA' and data.shape in ('SQUARE', 'RECTANGLE'):
-        light = dict(name=obj.name, type='area-rect', size=[data.size, data.size if data.shape == 'SQUARE' else data.size_y])
+        size = [data.size, data.size if data.shape == 'SQUARE' else data.size_y]
+        if any(not math.isfinite(s) or s <= 0 for s in size):
+            raise ValueError(f'灯 {obj.name} 的尺寸必须大于 0')
+        light = dict(name=obj.name, type='area-rect', size=size)
     else:
         raise ValueError(f'灯 {obj.name} 的类型 {data.type}/{getattr(data, "shape", "")} 不受支持')
     light.update(watts=data.energy, color=list(data.color), visibleToCamera=bool(evaluated.visible_camera))
-    if light['watts'] < 0:
-        raise ValueError(f'灯 {obj.name} 的瓦数小于 0')
+    if not math.isfinite(light['watts']) or light['watts'] < 0:
+        raise ValueError(f'灯 {obj.name} 的瓦数必须是非负有限数')
+    if any(not math.isfinite(c) or c < 0 for c in light['color']):
+        raise ValueError(f'灯 {obj.name} 的颜色必须是非负有限数')
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]*', obj.name):
         light['group'] = re.sub('[^a-z0-9-]+', '-', obj.name.lower()).strip('-') or 'light'
     linking = obj.light_linking
@@ -476,12 +488,12 @@ def collect(scene, entities, job, pose):
             for i, obj in enumerate(lights):
                 evaluated = obj.evaluated_get(dg)
                 matrix = AXIS @ np.array(evaluated.matrix_world)
-                if not np.allclose(matrix[:3, :3].T @ matrix[:3, :3], np.eye(3), atol=1e-5):
-                    raise ValueError(f'灯 {obj.name} 带缩放')
+                if not np.allclose(matrix[:3, :3].T @ matrix[:3, :3], np.eye(3), atol=1e-5) or np.linalg.det(matrix[:3, :3]) < 0:
+                    raise ValueError(f'灯 {obj.name} 带缩放或镜像')
                 if k and light_entry(obj, evaluated, owners) != {**light_defs[i], 'watts': evaluated.data.energy}:
                     raise ValueError(f'灯 {obj.name} 第 {frame} 帧改变了不可逐帧表示的属性')
-                if evaluated.data.energy < 0:
-                    raise ValueError(f'灯 {obj.name} 第 {frame} 帧瓦数为负')
+                if not math.isfinite(evaluated.data.energy) or evaluated.data.energy < 0:
+                    raise ValueError(f'灯 {obj.name} 第 {frame} 帧瓦数为负或非有限')
                 light_table[k, i] = [*matrix.T.ravel(), evaluated.data.energy]
     camera_table = np.asarray(camera_rows, dtype='<f4')
     if not all(np.isfinite(table).all() for table in (instance_table, camera_table, light_table)):
@@ -538,5 +550,27 @@ def export_scene_pack(scene, entities, job, pose):
         for name, table in tables.items():
             table.tofile(staging / pack['frames'][name]['file'])
         digest = pack_digest(staging)
-        os.replace(staging, destination)
+        # Windows 上 os.replace 不能直接覆盖已存在的空目录，先移除空目录并在替换失败时尽量恢复。
+        removed = False
+        if destination.exists():
+            if destination.is_symlink() or not destination.is_dir() or any(destination.iterdir()):
+                raise ValueError('导出目录必须为空，或尚未创建')
+            try:
+                destination.rmdir()
+                removed = True
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                if destination.exists() and (destination.is_symlink() or not destination.is_dir() or any(destination.iterdir())):
+                    raise ValueError('导出目录必须为空，或尚未创建') from error
+                raise
+        try:
+            os.replace(staging, destination)
+        except Exception:
+            if removed and not destination.exists():
+                try:
+                    destination.mkdir()
+                except OSError:
+                    pass
+            raise
     return dict(outDir=str(destination), packPath=str(destination / 'pack.json'), files=FILES, stats=stats, digest=digest)
