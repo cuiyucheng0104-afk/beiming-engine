@@ -382,5 +382,53 @@
         456
       ]
     }
+  },
+  "directingSupplements": {
+    "ids": [
+      "motion.craft-motion-baselines",
+      "shading.craft-beiming-color-segments",
+      "two-d.craft-sprite-sheet",
+      "two-d.craft-vector-svg",
+      "two-d.craft-world-text-projection"
+    ],
+    "entries": [
+      {
+        "id": "motion.craft-motion-baselines",
+        "baseline": "490e76dba0e4fb29c39f3c932392a100f9e92e2a",
+        "sources": [
+          "routes/directing/templates/STYLE-LOCK.md:40",
+          "routes/directing/templates/style-lock.json:27"
+        ]
+      },
+      {
+        "id": "shading.craft-beiming-color-segments",
+        "baseline": "490e76dba0e4fb29c39f3c932392a100f9e92e2a",
+        "sources": [
+          "routes/directing/VISUAL-DESIGN.md:49"
+        ]
+      },
+      {
+        "id": "two-d.craft-sprite-sheet",
+        "baseline": "b392e3e6b13f9396c6ed1ef5a1b92dc98a0c6ff6",
+        "sources": [
+          "routes/directing/craft/README.md:158"
+        ]
+      },
+      {
+        "id": "two-d.craft-vector-svg",
+        "baseline": "b392e3e6b13f9396c6ed1ef5a1b92dc98a0c6ff6",
+        "sources": [
+          "routes/directing/craft/README.md:158"
+        ]
+      },
+      {
+        "id": "two-d.craft-world-text-projection",
+        "baseline": "b392e3e6b13f9396c6ed1ef5a1b92dc98a0c6ff6",
+        "sources": [
+          "routes/directing/DIRECTING.md:305",
+          "routes/directing/VISUAL-DESIGN.md:177"
+        ]
+      }
+    ]
   }
 }

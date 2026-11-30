@@ -174,3 +174,15 @@
 | 着色器异步预热 | [`mechanism.craft-shader-prewarm@1`](mechanism/craft-shader-prewarm/card.json) | [418](https://github.com/cuiyucheng0104-afk/beiming-engine/blob/490e76dba0e4fb29c39f3c932392a100f9e92e2a/routes/directing/craft/threejs.md?plain=1#L418)、[511](https://github.com/cuiyucheng0104-afk/beiming-engine/blob/490e76dba0e4fb29c39f3c932392a100f9e92e2a/routes/directing/craft/threejs.md?plain=1#L511) |
 | 屏幕对齐画布停用 mipmap | [`two-d.craft-canvas-mips@1`](two-d/craft-canvas-mips/card.json) | [373](https://github.com/cuiyucheng0104-afk/beiming-engine/blob/490e76dba0e4fb29c39f3c932392a100f9e92e2a/routes/directing/craft/threejs.md?plain=1#L373)、[513](https://github.com/cuiyucheng0104-afk/beiming-engine/blob/490e76dba0e4fb29c39f3c932392a100f9e92e2a/routes/directing/craft/threejs.md?plain=1#L513) |
 | 穹顶透明材质单次绘制 | [`two-d.craft-dome-pass@1`](two-d/craft-dome-pass/card.json) | [513](https://github.com/cuiyucheng0104-afk/beiming-engine/blob/490e76dba0e4fb29c39f3c932392a100f9e92e2a/routes/directing/craft/threejs.md?plain=1#L513) |
+
+## 导演手册其他章节与模板补充卡
+
+以下 5 张只读占位卡补录导演手册中位于五章正文之外的画面能力缺口（状态均为 `read`，仅返回技术名与手册出处，尚未接入渲染），在同目录清单文件的 `directingSupplements` 中登记：
+
+| 工艺 | 卡号 | 手册出处 |
+|---|---|---|
+| 运动基准帧条 | [`motion.craft-motion-baselines`](motion/craft-motion-baselines/card.json) | [STYLE-LOCK.md](../../routes/directing/templates/STYLE-LOCK.md) 第 40 行、[style-lock.json](../../routes/directing/templates/style-lock.json) 第 27 行 |
+| 矢量或 SVG 管线 | [`two-d.craft-vector-svg`](two-d/craft-vector-svg/card.json) | [craft/README.md](../../routes/directing/craft/README.md) 第 158 行 |
+| 精灵表 | [`two-d.craft-sprite-sheet`](two-d/craft-sprite-sheet/card.json) | [craft/README.md](../../routes/directing/craft/README.md) 第 158 行 |
+| 世界内文字屏幕框投影 | [`two-d.craft-world-text-projection`](two-d/craft-world-text-projection/card.json) | [DIRECTING.md](../../routes/directing/DIRECTING.md) 第 305 行、[VISUAL-DESIGN.md](../../routes/directing/VISUAL-DESIGN.md) 第 177 行 |
+| 北冥色彩脚本四段预设与底板 | [`shading.craft-beiming-color-segments`](shading/craft-beiming-color-segments/card.json) | [VISUAL-DESIGN.md](../../routes/directing/VISUAL-DESIGN.md) 第 49 行 |
