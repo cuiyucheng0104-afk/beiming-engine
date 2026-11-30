@@ -42,11 +42,11 @@
   ],
   "styles": [
     {
-      "id": "bm/colored-pencil",
+      "id": "bm/colored-pencil-cutaway",
       "name": "彩铅科普插画",
       "family": "sketch-and-illustration",
       "doc": "sketch-and-illustration.md",
-      "anchor": "colored-pencil",
+      "anchor": "colored-pencil-cutaway",
       "routes": ["a", "c"],
       "surfaces": ["WebGL2", "Canvas2D"],
       "fps": 24,
@@ -69,11 +69,11 @@
       "keywords": ["自然科普", "剖面", "彩铅", "绘本", "地下构造", "放大镜"]
     },
     {
-      "id": "bm/sketchnote",
+      "id": "bm/dotgrid-sketchnote",
       "name": "视觉笔记",
       "family": "sketch-and-illustration",
       "doc": "sketch-and-illustration.md",
-      "anchor": "sketchnote",
+      "anchor": "dotgrid-sketchnote",
       "routes": ["c"],
       "surfaces": ["Canvas2D", "offscreen-c2d"],
       "fps": 24,
@@ -98,11 +98,11 @@
       "keywords": ["笔记", "板书", "科普", "一页海报", "手写", "点阵纸"]
     },
     {
-      "id": "bm/stick-explainer",
+      "id": "bm/curve-stick-figure",
       "name": "火柴人讲解",
       "family": "sketch-and-illustration",
       "doc": "sketch-and-illustration.md",
-      "anchor": "stick-explainer",
+      "anchor": "curve-stick-figure",
       "routes": ["c"],
       "surfaces": ["Canvas2D", "offscreen-c2d"],
       "fps": 60,
@@ -125,11 +125,11 @@
       "keywords": ["火柴人", "社会网络", "传播", "人数对比", "分形拉镜", "科普"]
     },
     {
-      "id": "bm/tablet-sketch",
+      "id": "bm/stylus-offset-sketch",
       "name": "平板速写讲解",
       "family": "sketch-and-illustration",
       "doc": "sketch-and-illustration.md",
-      "anchor": "tablet-sketch",
+      "anchor": "stylus-offset-sketch",
       "routes": ["c"],
       "surfaces": ["Canvas2D", "WebGL2"],
       "fps": 24,
@@ -152,17 +152,17 @@
       "keywords": ["平板", "速写", "生活科普", "手作", "错位色块", "手写笔"]
     },
     {
-      "id": "bm/marker-paper",
+      "id": "bm/tri-ink-marker",
       "name": "马克笔白纸速写",
       "family": "sketch-and-illustration",
       "doc": "sketch-and-illustration.md",
-      "anchor": "marker-paper",
+      "anchor": "tri-ink-marker",
       "routes": ["c"],
       "surfaces": ["Canvas2D", "offscreen-c2d"],
       "fps": 24,
       "cadence": "图形线一拍二 3 张微沸腾，文字不沸腾，相机一拍一",
       "assetMode": "code-only",
-      "colorRoleSummary": "暖白哑光纸 + 黑建结构(90%) + 蓝标已知(≤10%) + 红标未知与答案(≤10%)",
+      "colorRoleSummary": "暖白哑光纸 + 黑色结构主墨 + 蓝色已知条件 + 红色未知与最终答案",
       "engineModules": [
         "engine/core/clock.js",
         "engine/core/math.js",
@@ -181,11 +181,11 @@
       "keywords": ["马克笔", "白纸", "推导", "数学", "科普", "一页一题"]
     },
     {
-      "id": "bm/gilded-illumination",
+      "id": "bm/goldleaf-miniature",
       "name": "金箔彩绘",
       "family": "print-craft-and-flat",
       "doc": "print-craft-and-flat.md",
-      "anchor": "gilded-illumination",
+      "anchor": "goldleaf-miniature",
       "routes": ["c"],
       "surfaces": ["Canvas2D", "WebGL2"],
       "fps": 30,
@@ -208,11 +208,11 @@
       "keywords": ["金箔", "彩绘", "寓言", "节庆", "细密画", "传统工艺"]
     },
     {
-      "id": "bm/pop-art",
+      "id": "bm/halftone-pop-wall",
       "name": "波普艺术",
       "family": "print-craft-and-flat",
       "doc": "print-craft-and-flat.md",
-      "anchor": "pop-art",
+      "anchor": "halftone-pop-wall",
       "routes": ["c"],
       "surfaces": ["Canvas2D", "WebGL2"],
       "fps": 24,
@@ -233,11 +233,11 @@
       "keywords": ["波普", "丝网印刷", "网点", "海报", "复制墙", "马赛克"]
     },
     {
-      "id": "bm/vintage-collage",
+      "id": "bm/cutout-etching-collage",
       "name": "复古版画拼贴",
       "family": "print-craft-and-flat",
       "doc": "print-craft-and-flat.md",
-      "anchor": "vintage-collage",
+      "anchor": "cutout-etching-collage",
       "routes": ["c"],
       "surfaces": ["Canvas2D"],
       "fps": 24,
@@ -259,17 +259,17 @@
       "keywords": ["拼贴", "复古版画", "定格剪纸", "杂志", "铜版刻线", "历史"]
     },
     {
-      "id": "bm/bauhaus-shapes",
+      "id": "bm/bauhaus-area-grid",
       "name": "包豪斯几何",
       "family": "print-craft-and-flat",
       "doc": "print-craft-and-flat.md",
-      "anchor": "bauhaus-shapes",
+      "anchor": "bauhaus-area-grid",
       "routes": ["c"],
       "surfaces": ["Canvas2D", "offscreen-c2d"],
       "fps": 30,
       "cadence": "一拍一稳健几何缓动，按真实数学面积缩放与纯滚动",
       "assetMode": "code-only",
-      "colorRoleSummary": "浅哑光纸(≥40%) + 主角点 + 单一大色场 + 支点色 + 辅色 + 深蓝黑墨",
+      "colorRoleSummary": "浅哑光纸底 + 主角单元色 + 单一主色场 + 支点基座色 + 辅助轨迹色 + 深蓝黑结构墨",
       "engineModules": [
         "engine/core/math.js",
         "engine/core/tempo.js",
@@ -285,11 +285,11 @@
       "keywords": ["包豪斯", "几何", "面积比例", "构造网格", "金融", "片头"]
     },
     {
-      "id": "bm/flat-space-explainer",
+      "id": "bm/log-scale-voyage",
       "name": "扁平尺度漫游",
       "family": "print-craft-and-flat",
       "doc": "print-craft-and-flat.md",
-      "anchor": "flat-space-explainer",
+      "anchor": "log-scale-voyage",
       "routes": ["c"],
       "surfaces": ["Canvas2D", "SVG"],
       "fps": 24,
@@ -309,15 +309,15 @@
       "keywords": ["尺度", "数量级", "扁平科普", "宇宙", "微观", "漫游"]
     },
     {
-      "id": "bm/text-flash-cuts",
+      "id": "bm/mincho-flash-cut",
       "name": "文字闪切",
       "family": "print-craft-and-flat",
       "doc": "print-craft-and-flat.md",
-      "anchor": "text-flash-cuts",
+      "anchor": "mincho-flash-cut",
       "routes": ["c"],
       "surfaces": ["Canvas2D", "offscreen-c2d"],
       "fps": 30,
-      "cadence": "强节拍网格 2–9 帧快切，逐段缩短镜头时长加速",
+      "cadence": "强节拍网格短帧瞬闪快切，逐段缩短镜头帧数加速",
       "assetMode": "image-gen-aigc",
       "colorRoleSummary": "红/黑/纸白极简三色 + 中性灰外文 + 发言人固定栏色 + 红黑反相重音",
       "engineModules": [
@@ -337,11 +337,11 @@
       "keywords": ["文字闪切", "先锋动画", "字卡", "悬疑预告", "宣言", "红黑白"]
     },
     {
-      "id": "bm/silhouette-rhythm",
+      "id": "bm/sunset-silhouette-beat",
       "name": "剪影律动",
       "family": "print-craft-and-flat",
       "doc": "print-craft-and-flat.md",
-      "anchor": "silhouette-rhythm",
+      "anchor": "sunset-silhouette-beat",
       "routes": ["c", "a"],
       "surfaces": ["Canvas2D", "WebGL2"],
       "fps": 30,
@@ -358,20 +358,20 @@
         "engine/audio/director.py"
       ],
       "unimplemented": [
-        "水面双层波纹倒影与 56 步日轮体积光合成着色器"
+        "水面双层波纹倒影与多步屏幕空间日轮体积光合成着色器"
       ],
       "keywords": ["剪影", "卡点", "日落", "水面倒影", "定格", "音乐短片"]
     },
     {
-      "id": "bm/hardcore-info",
+      "id": "bm/cad-cutaway-lines",
       "name": "线稿剖面图解",
       "family": "technical-diagrams",
       "doc": "technical-diagrams.md",
-      "anchor": "hardcore-info",
+      "anchor": "cad-cutaway-lines",
       "routes": ["a", "c"],
       "surfaces": ["WebGL2", "Canvas2D"],
       "fps": 24,
-      "cadence": "一拍一无沸腾，8× 极短快门亚像素抗闪烁",
+      "cadence": "一拍一无沸腾，极短快门多样本亚像素抗闪烁",
       "assetMode": "code-only",
       "colorRoleSummary": "暖白网格纸 + 五阶浅灰 + 三级像素墨线 + 单一物理通路强调色",
       "engineModules": [
@@ -384,17 +384,17 @@
       ],
       "unimplemented": [
         "三级屏幕线宽深度法线边缘着色器",
-        "8× 旋转网格短快门亚像素累积器",
+        "多样本旋转网格短快门亚像素累积器",
         "3D 剖面 45° 材质区分斜线着色器"
       ],
       "keywords": ["线稿", "剖面", "硬件拆解", "工程制图", "技术科普", "爆炸图"]
     },
     {
-      "id": "bm/precise-mechanism",
+      "id": "bm/system-coded-mech",
       "name": "分色机械图解",
       "family": "technical-diagrams",
       "doc": "technical-diagrams.md",
-      "anchor": "precise-mechanism",
+      "anchor": "system-coded-mech",
       "routes": ["a", "c"],
       "surfaces": ["WebGL2", "Canvas2D"],
       "fps": 24,
@@ -417,11 +417,11 @@
       "keywords": ["机械", "齿轮", "解剖分色", "传动", "工程原理", "剖切"]
     },
     {
-      "id": "bm/instruction-manual",
+      "id": "bm/ortho-assembly-guide",
       "name": "说明书插画",
       "family": "technical-diagrams",
       "doc": "technical-diagrams.md",
-      "anchor": "instruction-manual",
+      "anchor": "ortho-assembly-guide",
       "routes": ["c"],
       "surfaces": ["Canvas2D", "offscreen-c2d"],
       "fps": 30,
@@ -444,11 +444,11 @@
       "keywords": ["说明书", "等距", "装配指南", "安全规范", "步骤", "无字图解"]
     },
     {
-      "id": "bm/pen-plotter",
+      "id": "bm/flatbed-pen-plotter",
       "name": "笔式绘图仪",
       "family": "technical-diagrams",
       "doc": "technical-diagrams.md",
-      "anchor": "pen-plotter",
+      "anchor": "flatbed-pen-plotter",
       "routes": ["a", "c"],
       "surfaces": ["WebGL2", "Canvas2D"],
       "fps": 30,
@@ -469,11 +469,11 @@
       "keywords": ["绘图仪", "单线", "等高线", "地形", "机械画图", "排线"]
     },
     {
-      "id": "bm/assembly-line-diagram",
+      "id": "bm/cutaway-factory-flow",
       "name": "流水线图解",
       "family": "technical-diagrams",
       "doc": "technical-diagrams.md",
-      "anchor": "assembly-line-diagram",
+      "anchor": "cutaway-factory-flow",
       "routes": ["c"],
       "surfaces": ["Canvas2D", "SVG", "offscreen-c2d"],
       "fps": 24,
@@ -498,11 +498,11 @@
       "keywords": ["流水线", "工厂剖面", "流程图解", "生理机制", "供应链", "管道图例"]
     },
     {
-      "id": "bm/comic-history",
+      "id": "bm/paper-puppet-chronicle",
       "name": "搞笑历史卡通",
       "family": "cartoon-and-film",
       "doc": "cartoon-and-film.md",
-      "anchor": "comic-history",
+      "anchor": "paper-puppet-chronicle",
       "routes": ["c"],
       "surfaces": ["Canvas2D"],
       "fps": 24,
@@ -524,11 +524,11 @@
       "keywords": ["历史卡通", "纸偶", "地图", "疆域", "漫画页", "喜剧科普"]
     },
     {
-      "id": "bm/manga-panels",
+      "id": "bm/mono-screentone-manga",
       "name": "黑白漫画分格",
       "family": "cartoon-and-film",
       "doc": "cartoon-and-film.md",
-      "anchor": "manga-panels",
+      "anchor": "mono-screentone-manga",
       "routes": ["c"],
       "surfaces": ["Canvas2D"],
       "fps": 30,
@@ -551,11 +551,11 @@
       "keywords": ["黑白漫画", "分格", "网点纸", "拟声字", "出格", "热血片头"]
     },
     {
-      "id": "bm/scratch-film",
+      "id": "bm/direct-film-etch",
       "name": "胶片直刻",
       "family": "cartoon-and-film",
       "doc": "cartoon-and-film.md",
-      "anchor": "scratch-film",
+      "anchor": "direct-film-etch",
       "routes": ["c"],
       "surfaces": ["Canvas2D", "WebGL2"],
       "fps": 30,
@@ -578,11 +578,11 @@
       "keywords": ["胶片直刻", "直接动画", "针刻", "沸腾", "暗夜微光", "手刻"]
     },
     {
-      "id": "bm/double-exposure",
+      "id": "bm/darkroom-double-exp",
       "name": "双重曝光",
       "family": "cartoon-and-film",
       "doc": "cartoon-and-film.md",
-      "anchor": "double-exposure",
+      "anchor": "darkroom-double-exp",
       "routes": ["a", "c"],
       "surfaces": ["WebGL2"],
       "fps": 24,
@@ -604,11 +604,11 @@
       "keywords": ["双重曝光", "剪影窗口", "黑白摄影", "动物迁徙", "城市片头", "暗房"]
     },
     {
-      "id": "bm/spreadsheet",
+      "id": "bm/formula-grid-sheet",
       "name": "表格动画",
       "family": "screen-and-luminous",
       "doc": "screen-and-luminous.md",
-      "anchor": "spreadsheet",
+      "anchor": "formula-grid-sheet",
       "routes": ["c"],
       "surfaces": ["Canvas2D", "offscreen-c2d"],
       "fps": 24,
@@ -631,17 +631,17 @@
       "keywords": ["表格", "电子表格", "条件格式", "公式栏", "数据分析", "像素表"]
     },
     {
-      "id": "bm/one-bit-dither",
+      "id": "bm/bilevel-dither-3d",
       "name": "1-bit 点阵",
       "family": "screen-and-luminous",
       "doc": "screen-and-luminous.md",
-      "anchor": "one-bit-dither",
+      "anchor": "bilevel-dither-3d",
       "routes": ["a", "c"],
       "surfaces": ["WebGL2"],
       "fps": 30,
-      "cadence": "一拍一连续速度无断崖，960×540 无损直出单次编码",
+      "cadence": "一拍一连续速度无断崖，半分辨率整数倍内分无损直出单次编码",
       "assetMode": "code-only",
-      "colorRoleSummary": "全片严格仅两色（近黑墨 + 微调纸白），1–2 帧反相为唯一重音",
+      "colorRoleSummary": "全片严格仅两色（近黑墨 + 微调纸白），短促反相为唯一重音",
       "engineModules": [
         "engine/core/math.js",
         "engine/render/video.mjs",
@@ -656,17 +656,17 @@
       "keywords": ["1-bit", "点阵", "二值抖动", "Bayer", "传真", "跨媒介"]
     },
     {
-      "id": "bm/firefly-pointillism",
+      "id": "bm/conserved-bokeh-swarm",
       "name": "萤火光点",
       "family": "screen-and-luminous",
       "doc": "screen-and-luminous.md",
-      "anchor": "firefly-pointillism",
+      "anchor": "conserved-bokeh-swarm",
       "routes": ["c", "a"],
       "surfaces": ["WebGL2", "Python"],
       "fps": 60,
       "cadence": "一拍一柔弧流动，180° 快门拉光丝，全片粒子数守恒零硬切",
       "assetMode": "code-only",
-      "colorRoleSummary": "深黑底(≥50%) + 暖黄绿家族 + 角色专属恒定色 + 冷星雨(<5%)",
+      "colorRoleSummary": "深黑底(≥50%) + 暖黄绿家族 + 角色专属恒定色 + 极少冷星雨",
       "engineModules": [
         "engine/core/math.js",
         "engine/core/noise.js",
@@ -681,11 +681,11 @@
       "keywords": ["萤火", "光点", "点彩", "散景", "守恒粒子", "夜色抒情"]
     },
     {
-      "id": "bm/flow-field",
+      "id": "bm/vector-flow-chart",
       "name": "流场风线",
       "family": "screen-and-luminous",
       "doc": "screen-and-luminous.md",
-      "anchor": "flow-field",
+      "anchor": "vector-flow-chart",
       "routes": ["c", "a"],
       "surfaces": ["WebGL2", "Canvas2D"],
       "fps": 30,
@@ -707,11 +707,11 @@
       "keywords": ["流场", "风线", "台风", "洋流", "矢量场", "航海图"]
     },
     {
-      "id": "bm/oscilloscope-math",
+      "id": "bm/phosphor-scope-math",
       "name": "示波器数学",
       "family": "screen-and-luminous",
       "doc": "screen-and-luminous.md",
-      "anchor": "oscilloscope-math",
+      "anchor": "phosphor-scope-math",
       "routes": ["c"],
       "surfaces": ["Canvas2D", "SVG", "WebGL2"],
       "fps": 30,
@@ -732,15 +732,15 @@
       "keywords": ["示波器", "数学", "傅里叶", "电子束", "磷光", "公式"]
     },
     {
-      "id": "bm/neon-tubes",
+      "id": "bm/wet-street-neon",
       "name": "霓虹灯管",
       "family": "screen-and-luminous",
       "doc": "screen-and-luminous.md",
-      "anchor": "neon-tubes",
+      "anchor": "wet-street-neon",
       "routes": ["c", "a"],
       "surfaces": ["Canvas2D", "WebGL2"],
       "fps": 30,
-      "cadence": "踩拍电路硬切单管姿态（绝不补间），起辉双闪配工频微颤",
+      "cadence": "踩拍电路硬切单管姿态（绝不补间），起辉多段快闪配工频微颤",
       "assetMode": "code-only",
       "colorRoleSummary": "暗湿夜街中性底 + 真实气体物理色 + 深底板 + 主角/对手独占高对比色",
       "engineModules": [
@@ -759,11 +759,11 @@
       "keywords": ["霓虹灯管", "雨夜", "水洼倒影", "电路硬切", "城市片头", "灯牌"]
     },
     {
-      "id": "bm/crayon-world",
+      "id": "bm/wax-crayon-diorama",
       "name": "蜡笔立体世界",
       "family": "spatial-and-instruments",
       "doc": "spatial-and-instruments.md",
-      "anchor": "crayon-world",
+      "anchor": "wax-crayon-diorama",
       "routes": ["a", "c"],
       "surfaces": ["WebGL2", "Canvas2D"],
       "fps": 24,
@@ -785,11 +785,11 @@
       "keywords": ["蜡笔", "立体世界", "第一人称", "3D重绘", "童趣", "漫游"]
     },
     {
-      "id": "bm/security-xray",
+      "id": "bm/dual-energy-xray",
       "name": "安检 X 光",
       "family": "spatial-and-instruments",
       "doc": "spatial-and-instruments.md",
-      "anchor": "security-xray",
+      "anchor": "dual-energy-xray",
       "routes": ["a", "c"],
       "surfaces": ["WebGL2", "Canvas2D"],
       "fps": 30,
@@ -810,11 +810,11 @@
       "keywords": ["安检", "X光", "透视", "双能伪彩", "CT", "查验规则"]
     },
     {
-      "id": "bm/dark-documentary",
+      "id": "bm/radar-sweep-doc",
       "name": "雷达扫描纪录片",
       "family": "spatial-and-instruments",
       "doc": "spatial-and-instruments.md",
-      "anchor": "dark-documentary",
+      "anchor": "radar-sweep-doc",
       "routes": ["a", "c"],
       "surfaces": ["WebGL2", "Canvas2D"],
       "fps": 24,
@@ -836,11 +836,11 @@
       "keywords": ["雷达扫描", "纪录片", "回波", "科学史", "考古", "航天"]
     },
     {
-      "id": "bm/thermal-camera",
+      "id": "bm/radiometric-thermal",
       "name": "热成像",
       "family": "spatial-and-instruments",
       "doc": "spatial-and-instruments.md",
-      "anchor": "thermal-camera",
+      "anchor": "radiometric-thermal",
       "routes": ["a", "c"],
       "surfaces": ["WebGL2", "Canvas2D"],
       "fps": 30,
@@ -856,16 +856,16 @@
       ],
       "unimplemented": [
         "可见光/辐射温度双材质切换器",
-        "3× 超采转传感器网格噪声与回读测温 HUD"
+        "超采转传感器网格噪声模拟与回读测温 HUD"
       ],
       "keywords": ["热成像", "红外", "测温", "建筑节能", "发射率", "等温线"]
     },
     {
-      "id": "bm/map-explainer",
+      "id": "bm/relief-data-atlas",
       "name": "立体地图解说",
       "family": "spatial-and-instruments",
       "doc": "spatial-and-instruments.md",
-      "anchor": "map-explainer",
+      "anchor": "relief-data-atlas",
       "routes": ["a", "c"],
       "surfaces": ["WebGL2", "Canvas2D"],
       "fps": 24,
@@ -888,17 +888,17 @@
       "keywords": ["立体地图", "三维地形", "地层剖面", "航运", "新闻地理", "高程"]
     },
     {
-      "id": "bm/pip-simulation",
+      "id": "bm/flocked-agent-board",
       "name": "小人模拟实验",
       "family": "spatial-and-instruments",
       "doc": "spatial-and-instruments.md",
-      "anchor": "pip-simulation",
+      "anchor": "flocked-agent-board",
       "routes": ["a", "c"],
       "surfaces": ["WebGL2", "Canvas2D"],
       "fps": 24,
       "cadence": "确定性仿真记录回放，步距积分跳跃，三遍半径排斥防穿模",
       "assetMode": "code-only",
-      "colorRoleSummary": "暖白厚纸实验板 + 五档 OKLab 性状色阶 + 独立薄荷绿资源色 + 耗尽暖灰",
+      "colorRoleSummary": "暖白厚纸实验板 + 五档 OKLab 性状色阶 + 正交独立资源强调色 + 耗尽暖灰",
       "engineModules": [
         "engine/core/math.js",
         "engine/shade/surface.js",
@@ -909,9 +909,9 @@
       ],
       "unimplemented": [
         "确定性多智能体模拟记录回放框架",
-        "三遍半径防穿模松弛器与实例化植绒圆偶组件"
+        "三遍半径防穿模松弛器与实例化植绒微缩小偶组件"
       ],
-      "keywords": ["模拟实验", "多智能体", "演化", "博弈", "植绒小人", "统计直方图"]
+      "keywords": ["模拟实验", "多智能体", "演化", "博弈", "植绒小偶", "统计直方图"]
     }
   ]
 }

@@ -18,7 +18,21 @@ const EXPECTED_NAMES = [
   '文字闪切', '热成像', '复古版画拼贴',
 ];
 
-const BODY_FORBIDDEN = [
+// 禁止与外部上游 33 式目录名 1:1 撞名，确保标识符层面源码级脱敏
+const FORBIDDEN_UPSTREAM_SLUGS = new Set([
+  'assembly-line-diagram', 'bauhaus-shapes', 'colored-pencil', 'comic-history',
+  'crayon-world', 'dark-documentary', 'double-exposure', 'firefly-pointillism',
+  'flat-space-explainer', 'flow-field', 'gilded-illumination', 'hardcore-info',
+  'instruction-manual', 'ipad-sketch', 'tablet-sketch', 'manga-panels',
+  'map-explainer', 'marker-paper', 'neon-tubes', 'one-bit-dither',
+  'oscilloscope-math', 'pen-plotter', 'pip-simulation', 'pop-art',
+  'precise-mechanism', 'scratch-film', 'security-xray', 'silhouette-rhythm',
+  'sketchnote', 'spreadsheet', 'stick-explainer', 'text-flash-cuts',
+  'thermal-camera', 'vintage-collage',
+]);
+
+// 全目录（含目录 JSON 与全部 7 篇手册全文）严格零泄露禁词表
+const STRICT_FORBIDDEN = [
   /lemo\s?lab/i,
   /\blemo\b/i,
   /lemomo/i,
@@ -32,35 +46,34 @@ const BODY_FORBIDDEN = [
   /shinyobjectz/i,
   /\bipad\b/i,
   /\bexcel\b/i,
+  /\bikea\b/i,
+  /\baxidraw\b/i,
+  /\bflir\b/i,
+  /\brapiscan\b/i,
+  /\bkurzgesagt\b/i,
+  /\bmonogatari\b/i,
   /\bclawd\b/i,
   /\bclaude\b/i,
   /\borbi\b/i,
-  /\bpips\b/i,
+  /\bpips?\b/i,
+  /麻薯/,
+  /顶卷小簇毛/,
+  /储物柜墙/,
+  /\b1975\b/,
+  /flash cards/i,
+  /56\s*步/,
+  /0\.52\s*混入/,
+  /2016\s*版/,
   /make\.js/i,
   /setup\.sh/i,
   /core\/render/i,
   /readcheck\.mjs/i,
+  /#[0-9a-fA-F]{6}\b/,
   /\/(?:Users|home)\//,
   /\/private\/tmp\//,
 ];
 
-function stripProvenanceSections(md) {
-  const lines = md.split('\n');
-  let inCode = false;
-  let inProvenance = false;
-  const kept = [];
-  for (const line of lines) {
-    if (line.trimStart().startsWith('```')) {
-      inCode = !inCode;
-    } else if (!inCode && /^#{1,6}\s+/.test(line)) {
-      inProvenance = /出处|许可|来源/.test(line);
-    }
-    if (!inProvenance) kept.push(line);
-  }
-  return kept.join('\n');
-}
-
-test('33 式同化风格目录完整、锚点有效且引擎路径真实存在', () => {
+test('33 式同化风格目录完整、标识符脱敏、锚点有效且引擎路径真实存在', () => {
   const catalog = JSON.parse(fs.readFileSync(CATALOG_PATH, 'utf8'));
   assert.equal(catalog.schema, 'beiming.assimilated-styles/1');
   assert.equal(catalog.count, 33);
@@ -72,6 +85,9 @@ test('33 式同化风格目录完整、锚点有效且引擎路径真实存在',
 
   for (const s of catalog.styles) {
     assert.match(s.id, /^bm\/[a-z0-9-]+$/);
+    const slug = s.id.slice('bm/'.length);
+    assert.equal(FORBIDDEN_UPSTREAM_SLUGS.has(slug), false, `风格 ID 撞用上游目录名: ${s.id}`);
+    assert.equal(FORBIDDEN_UPSTREAM_SLUGS.has(s.anchor), false, `锚点撞用上游目录名: ${s.anchor}`);
     assert.ok(!ids.has(s.id), `重复风格 ID: ${s.id}`);
     ids.add(s.id);
     names.add(s.name);
@@ -100,9 +116,9 @@ test('33 式同化风格目录完整、锚点有效且引擎路径真实存在',
   }
 });
 
-test('同化风格目录与分册正文完全脱敏且每册均含出处与许可声明', () => {
+test('同化风格目录与全部七册全文零上游标识、零色值常量、零样片残余且出处合规', () => {
   const rawJson = fs.readFileSync(CATALOG_PATH, 'utf8');
-  for (const pat of BODY_FORBIDDEN) {
+  for (const pat of STRICT_FORBIDDEN) {
     assert.equal(pat.test(rawJson), false, `catalog.json 命中脱敏禁词 ${pat}`);
   }
 
@@ -112,9 +128,8 @@ test('同化风格目录与分册正文完全脱敏且每册均含出处与许�
   for (const f of mdFiles) {
     const text = fs.readFileSync(path.join(STYLES_DIR, f), 'utf8');
     assert.ok(/^## 出处与许可$/m.test(text), `${f} 缺少「## 出处与许可」节`);
-    const body = stripProvenanceSections(text);
-    for (const pat of BODY_FORBIDDEN) {
-      assert.equal(pat.test(body), false, `${f} 正文命中脱敏禁词 ${pat}`);
+    for (const pat of STRICT_FORBIDDEN) {
+      assert.equal(pat.test(text), false, `${f} 命中脱敏禁词 ${pat}`);
     }
   }
 });
