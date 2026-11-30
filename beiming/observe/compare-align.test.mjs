@@ -978,3 +978,67 @@ test('O6-19 G_REV-R6 align：matToAxisAngle 与 rodrigues 在 θ=π 与 π-1e-9 
     }
   }
 });
+
+test('align.stretch：负偏移浮点舍入边界不应产生负索引 NaN 或丢弃真实峰', () => {
+  // oi = -63, s = 0.7 时 IEEE-754 中 Math.ceil(63 / 0.7) === 90，
+  // 但 oi + 90 * 0.7 === -7.105427357601002e-15 < 0；未钳制时 Math.floor(idx) === -1 会读到 undefined 并污染整段相关性。
+  const buildPair = (m, pulses) => {
+    const trackEnvelope = new Array(m).fill(0.05);
+    for (const p of pulses) {
+      for (let d = -3; d <= 3; d++) {
+        if (p + d >= 0 && p + d < m) {
+          trackEnvelope[p + d] += Math.exp(-(d * d) / 3) * (1 + (p % 3) * 0.25);
+        }
+      }
+    }
+    const s = 0.7;
+    const oi = -63;
+    const n = Math.ceil(oi + (m - 1) * s) + 2;
+    const filmEnvelope = new Array(n).fill(0.05);
+    for (let j = 0; j < n; j++) {
+      const k = (j - oi) / s;
+      const k0 = Math.floor(k);
+      if (k0 >= 0 && k0 + 1 < m) {
+        filmEnvelope[j] = trackEnvelope[k0] + (trackEnvelope[k0 + 1] - trackEnvelope[k0]) * (k - k0);
+      }
+    }
+    return { filmEnvelope, trackEnvelope };
+  };
+
+  // 一般重叠（len = 910 > minSeg = 900）：应精确命中 offsetSec = -1.26，而不是滑到相邻的 -1.24
+  const wide = buildPair(1000, [120, 210, 330, 470, 610, 760, 890]);
+  const resWide = observe.align({
+    stretch: {
+      ...wide,
+      stepSec: 0.02,
+      fps: 24,
+      stretchRange: [0.7, 0.7],
+      stretchStep: 0.001,
+      maxOffsetSec: 2.0,
+    },
+  });
+  assert.equal(resWide.ok, true, JSON.stringify(resWide));
+  assert.equal(resWide.stretch.reliable, true, JSON.stringify(resWide.stretch));
+  assert.equal(resWide.stretch.stretch, 0.7);
+  assert.equal(resWide.stretch.offsetSec, -1.26, `应精确命中 -1.26s，实得 ${JSON.stringify(resWide.stretch)}`);
+  assert.ok(resWide.stretch.corr > 0.99, `真实峰相关性应 > 0.99，实得 ${JSON.stringify(resWide.stretch)}`);
+  assert.equal(resWide.stretch.overlapRatio, 0.91);
+
+  // 恰好卡在 minSeg 边界（m = 900, minSeg = 810, k = 90..899 共 810 点）：若跳过 kStart 会令有效长度缩至 809 而丢峰
+  const tight = buildPair(900, [95, 185, 310, 455, 605, 750, 860]);
+  const resTight = observe.align({
+    stretch: {
+      ...tight,
+      stepSec: 0.02,
+      fps: 24,
+      stretchRange: [0.7, 0.7],
+      stretchStep: 0.001,
+      maxOffsetSec: 2.0,
+    },
+  });
+  assert.equal(resTight.ok, true, JSON.stringify(resTight));
+  assert.equal(resTight.stretch.reliable, true, JSON.stringify(resTight.stretch));
+  assert.equal(resTight.stretch.offsetSec, -1.26, `边界长度下也应精确命中 -1.26s，实得 ${JSON.stringify(resTight.stretch)}`);
+  assert.ok(resTight.stretch.corr > 0.99, `边界长度下相关性应 > 0.99，实得 ${JSON.stringify(resTight.stretch)}`);
+  assert.equal(resTight.stretch.overlapRatio, 0.9);
+});

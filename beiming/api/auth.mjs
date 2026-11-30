@@ -2,24 +2,57 @@
 // 工作区令牌由 POST /v1/films 签发，只能动那一部片。令牌只存 SHA-256 摘要，明文只在签发时交回一次。
 // 拒绝一律是 auth.base-readonly（errors.json 里唯一的 auth. 码），HTTP 403。
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import process from 'node:process';
 
 const digest = (token) => createHash('sha256').update(token, 'utf8').digest('hex');
 const TOKEN_RE = /^bm(a|w)_[0-9a-f]{48}$/;
 
+function validateAuthData(data) {
+  if (
+    data?.format !== 'api-auth/0.1'
+    || !Array.isArray(data.accounts)
+    || data.workspaces === null
+    || typeof data.workspaces !== 'object'
+    || Array.isArray(data.workspaces)
+  ) {
+    throw new Error('令牌表损坏');
+  }
+  return data;
+}
+
 function load(file) {
   if (!existsSync(file)) return { format: 'api-auth/0.1', accounts: [], workspaces: {} };
-  const data = JSON.parse(readFileSync(file, 'utf8'));
-  if (data?.format !== 'api-auth/0.1' || !Array.isArray(data.accounts) || typeof data.workspaces !== 'object') throw new Error('令牌表损坏');
-  return data;
+  return validateAuthData(JSON.parse(readFileSync(file, 'utf8')));
 }
 
 function save(file, data) {
   mkdirSync(dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-  renameSync(tmp, file);
+  const text = `${JSON.stringify(data, null, 2)}\n`;
+  const tmp = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+  let fd = null;
+  let created = false;
+  try {
+    fd = openSync(tmp, 'wx', 0o600);
+    created = true;
+    writeFileSync(fd, text, 'utf8');
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
+    const written = readFileSync(tmp, 'utf8');
+    if (written !== text) throw new Error('令牌表写入校验失败');
+    validateAuthData(JSON.parse(written));
+    renameSync(tmp, file);
+  } catch (err) {
+    if (fd !== null) {
+      try { closeSync(fd); } catch {}
+    }
+    if (created) {
+      try { unlinkSync(tmp); } catch {}
+    }
+    throw err;
+  }
 }
 
 /** 令牌表文件放在数据目录下的 auth.json */
