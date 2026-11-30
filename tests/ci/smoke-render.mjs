@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 北冥仓库 · 无 GPU 冒烟出片（CI 的 smoke-render job；本机也能跑）：用小尺寸把四条路线的模版与《北冥》真实走一遍出片链路，
-// 检查帧数、尺寸、音轨、画面不是黑屏 / 纯色，拼一张接触印，再交给 P08 的金标准工具比对（还没有清单时首次采集）。
+// 检查帧数、尺寸、音轨、画面不是黑屏 / 纯色，拼一张接触印，再交给 P08 的金标准工具比对（清单缺失时默认跳过采集，显式传 --golden capture 才采集）。
 //   node tests/ci/smoke-render.mjs                          全部阶段（a c b b-render d-render beiming golden）
 //   node tests/ci/smoke-render.mjs --only beiming,golden    只跑其中几段
 //   node tests/ci/smoke-render.mjs --plan                   只打印每段要跑的命令，不执行
@@ -14,18 +14,18 @@
 //   b-render 只在设了 RAEA_BIN（原生运行时，仓库不分发）时运行：film build 按模版原尺寸出片并核对（B 没有小画幅工作版）；没设就跳过
 //   d-render 只在本机安装了 D 路线光追运行时缓存（或设了 BEIMING_PT_BIN）且 GPU 探测可用时运行：new-film d → film build --size 384x216 → 核对成片与中段静帧；无运行时或无 GPU 时跳过
 //   beiming  《北冥》1.5 / 4.0 / 7.6 秒与 lab 自测页 look 的静帧（默认 384x208）→ 不是黑屏、不是纯色
-//   golden   tools/baseline/golden.mjs（P08）：tests/golden/<平台键>/manifest.json 在就 compare，不在就 capture 并把结果放进 --out
+//   golden   tools/baseline/golden.mjs（P08）：tests/golden/<平台键>/manifest.json 在就 compare，缺失时默认跳过（显式传 --golden capture 才采集并把结果放进 --out）
 //   最后总会把本次的静帧拼成 <out>/contact.jpg（只用来看一眼，不参与判定）。
 // 成片核对（a、c、b-render、d-render）：尺寸、帧数 = round(dur × fps)、帧率、H.264 yuv420p、BT.709 有限范围且标注完整、AAC 48 kHz 立体声、
 //   积分响度 −14 ± 1 LUFS、真峰值 ≤ −1.0 dBTP（D07）、中段一帧不是黑屏或纯色。这些是冒烟级的规格核对，完整的机器 QA 门见 tools/qa（P07）。
 // 平台键：默认 <系统>-swiftshader（BEIMING_ANGLE=swiftshader 时；CI 上是 linux-swiftshader）。不是软件渲染时不做金标准比对，
-//   除非用 --golden compare 并用 --platform 指明平台键。
+//   除非用 --golden compare / capture 并用 --platform 指明平台键。
 // 软件渲染放行：设了 BEIMING_ANGLE=swiftshader 时，子进程环境里加 BEIMING_GPU=software-ok（渲染器 v2 要求显式允许软件渲染；
 //   旧渲染器忽略这个变量）。
 // 临时作品建在 films/ci-smoke-<路线>-<随机>/（页面服务只认仓库内的目录），结束、出错或被中断时都会删掉；--keep 保留。
 // 产物都复制到 --out（默认 out/ci/smoke/），report.json 用附录 C2 信封。
 //
-// 退出码：0 全部通过（golden 首次采集也算通过，但写进 warnings）；1 出片或核对失败；2 用法错误；3 缺浏览器、FFmpeg、sh、Python 依赖；
+// 退出码：0 全部通过（golden 清单缺失跳过或显式 --golden capture 采集也算通过，采集结果写进 warnings）；1 出片或核对失败；2 用法错误；3 缺浏览器、FFmpeg、sh、Python 依赖；
 //   4 金标准比对不一致；124 某一步超时；130 / 143 被中断（已清理临时作品与子进程）。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -64,7 +64,7 @@ export const HELP = `北冥仓库 · 无 GPU 冒烟出片（CI smoke-render）
   --size-c <WxH>          C 模版出片尺寸（默认 320x180）
   --size-d <WxH>          D 模版出片尺寸（默认 384x216，16:9）
   --size-beiming <WxH>    《北冥》静帧尺寸（默认 384x208）
-  --golden <模式>         auto（默认：有清单就比对，没有就采集）、compare、capture、off
+  --golden <模式>         auto（默认：有清单就比对，缺失时跳过采集）、compare、capture、off
   --platform <平台键>     金标准平台键（默认 <系统>-swiftshader，CI 上是 linux-swiftshader；不是软件渲染时没有默认值）
   --golden-set <名,…>     金标准集合（默认：软件渲染 ci，见 docs/style-baselines/POLICY.md 第 8 节；用 --platform 指明 GPU 平台时 beiming-core,lab）
   --python <解释器>       Python（默认依次找 BEIMING_PY、PYTHON、tools/env/py.mjs、.venv、python3…）
@@ -79,6 +79,8 @@ export const HELP = `北冥仓库 · 无 GPU 冒烟出片（CI smoke-render）
 退出码：0 通过；1 失败；2 用法错误；3 环境缺失；4 金标准不一致；124 超时；130/143 被中断`;
 
 const sha256 = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+// lstatSync 判定路径条目是否存在：悬空符号链接也视为「存在」（交下游 fail-closed，不静默当成缺失）
+const pathPresent = p => { try { fs.lstatSync(p); return true; } catch (e) { return e.code !== 'ENOENT'; } };
 const sizeOf = (s, name) => {
   const m = /^(\d+)x(\d+)$/.exec(s || '');
   if (!m || +m[1] % 2 || +m[2] % 2 || +m[1] < 16 || +m[2] < 16) throw new CliError(EXIT.USAGE, 'usage.bad-value', `--${name} 要写成 WxH（偶数、≥16），现在是「${s}」`);
@@ -148,7 +150,7 @@ export async function main(argv = process.argv.slice(2)) {
     const root = opts.root ? fs.realpathSync(path.resolve(opts.root)) : ROOT;   // 真实路径：被调用的工具按真实路径判断自己是不是入口
     const software = (process.env.BEIMING_ANGLE || '').toLowerCase() === 'swiftshader';
     const osKey = process.platform === 'win32' ? 'win' : process.platform;
-    if (golden === 'compare' && !opts.platform && !software) throw new CliError(EXIT.USAGE, 'usage.bad-value', '--golden compare 在非软件渲染下要用 --platform 指明平台键（例如 darwin-metal-apple-m5）');
+    if (['compare', 'capture'].includes(golden) && !opts.platform && !software) throw new CliError(EXIT.USAGE, 'usage.bad-value', `--golden ${golden} 在非软件渲染下要用 --platform 指明平台键（例如 darwin-metal）`);
     ctx = {
       root, opts, golden, warnings, created,
       out: path.resolve(opts.out || path.join(root, 'out/ci/smoke')),
@@ -265,10 +267,22 @@ function planOf(id, ctx) {
           `node tools/film/cli.mjs build ${film('d')} --size ${ctx.sizeD.join('x')}；无运行时或无 GPU 时自动跳过`];
     case 'beiming': return [`node engine/render/still.mjs . 1.5 4.0 7.6 --size ${ctx.sizeB.join('x')} --out ${r(path.join(ctx.out, 'beiming'))}`,
       `node engine/render/still.mjs . 1.0 --query test=look --size ${ctx.sizeB.join('x')} --out ${r(path.join(ctx.out, 'lab'))} --prefix look_`];
-    case 'golden': return ctx.platform
-      ? [`tests/golden/${ctx.platform}/manifest.json 在：node tools/baseline/golden.mjs compare ${ctx.sets.map(s => `--set ${s}`).join(' ')} --platform ${ctx.platform}`,
-        `不在：node tools/baseline/golden.mjs capture ${ctx.sets.map(s => `--set ${s}`).join(' ')} --platform ${ctx.platform} → 复制到 ${r(path.join(ctx.out, 'golden-capture'))}`]
-      : ['跳过：不是软件渲染（BEIMING_ANGLE≠swiftshader）且没有 --platform；本机 GPU 的金标准用 node tools/baseline/golden.mjs 自己比对'];
+    case 'golden': {
+      if (!ctx.platform) {
+        return ['跳过：不是软件渲染（BEIMING_ANGLE≠swiftshader）且没有 --platform；本机 GPU 的金标准用 node tools/baseline/golden.mjs 自己比对'];
+      }
+      const manifestRel = `tests/golden/${ctx.platform}/manifest.json`;
+      const setsArg = ctx.sets.map(s => `--set ${s}`).join(' ');
+      if (ctx.golden === 'capture') {
+        return [`node tools/baseline/golden.mjs capture ${setsArg} --platform ${ctx.platform} → 复制到 ${r(path.join(ctx.out, 'golden-capture'))}`];
+      }
+      if (ctx.golden === 'compare') {
+        return [`node tools/baseline/golden.mjs compare ${setsArg} --platform ${ctx.platform}（要求存在 ${manifestRel}）`];
+      }
+      return pathPresent(path.join(ctx.root, manifestRel))
+        ? [`${manifestRel} 存在：node tools/baseline/golden.mjs compare ${setsArg} --platform ${ctx.platform}`]
+        : [`跳过：缺少 ${manifestRel}（不再自动采集；首次采集请显式传 --golden capture）`];
+    }
     default: return [];
   }
 }
@@ -540,23 +554,38 @@ const RUNNERS = {
       return;
     }
     const manifestRel = `tests/golden/${ctx.platform}/manifest.json`, manifest = path.join(ctx.root, manifestRel);
+    const hasManifest = pathPresent(manifest);
+    if (ctx.golden === 'auto' && !hasManifest) {
+      ph.details.mode = 'skip'; ph.details.platform = ctx.platform; ph.details.sets = ctx.sets;
+      ph.status = 'skip';
+      ph.reason = `缺少 ${manifestRel}：跳过金标准采集（首次采集请显式传 --golden capture）`;
+      process.stderr.write(`  · ${ph.reason}\n`);
+      return;
+    }
+    if (ctx.golden === 'compare' && !hasManifest) {
+      ph.details.mode = 'compare'; ph.details.platform = ctx.platform; ph.details.sets = ctx.sets;
+      throw new CliError(EXIT.CONTRACT, 'GOLDEN_MISSING', `没有 ${manifestRel}：先用 --golden capture 采集并按 tests/ci/README.md 审批提交`);
+    }
     const help = spawnSync(process.execPath, [tool, '--help'], { cwd: ctx.root, encoding: 'utf8', timeout: 30000 });
     const platformArgs = /--platform\b/.test(help.stdout || '') ? ['--platform', ctx.platform] : [];
     // 软件渲染的单帧上限放宽：GitHub 的 2 核机器上 lab:kun 一类自测页截一帧要 30 秒以上（金标准工具默认 60 秒）
     if (ctx.platform.endsWith('-swiftshader') && /--frame-timeout\b/.test(help.stdout || '')) platformArgs.push('--frame-timeout', '180');
     const sets = ctx.sets.flatMap(s => ['--set', s]);
-    const mode = ctx.golden === 'auto' ? (fs.existsSync(manifest) ? 'compare' : 'capture') : ctx.golden;
+    const mode = ctx.golden === 'auto' ? 'compare' : ctx.golden;
     ph.details.mode = mode; ph.details.platform = ctx.platform; ph.details.sets = ctx.sets;
     if (mode === 'compare') {
-      if (!fs.existsSync(manifest)) throw new CliError(EXIT.CONTRACT, 'GOLDEN_MISSING', `没有 ${manifestRel}：先用 --golden capture 采集并按 tests/ci/README.md 提交`);
       process.stderr.write(`  $ node tools/baseline/golden.mjs compare ${[...sets, ...platformArgs].join(' ')} --json\n`);
       const r = await run(process.execPath, [tool, 'compare', ...sets, ...platformArgs, '--json'], { cwd: ctx.root, env: { ...process.env, ...ctx.childEnv }, timeoutMs: ctx.timeoutMs, stdout: 'capture', stderr: 'pipe' });
       let j = null; try { j = JSON.parse(r.stdout); } catch { /* 按退出码判 */ }
       ph.details.result = j;
       if (r.timedOut) throw Object.assign(new Error('golden compare 超时'), { timedOut: true, exitCode: EXIT.TIMEOUT });
       if (r.code !== 0) {
-        ph.status = 'fail'; ph.exitCode = r.code === EXIT.CONTRACT ? EXIT.CONTRACT : EXIT.FAIL;
-        ph.reason = `golden compare 退出码 ${r.code}${j?.error?.message ? `：${j.error.message}` : ''}（像素有变化：确认是有意改动后按 docs/style-baselines/POLICY.md 走基线更新）`;
+        ph.status = 'fail'; ph.exitCode = [EXIT.CONTRACT, EXIT.ENV].includes(r.code) ? r.code : EXIT.FAIL;
+        const mismatch = r.code === EXIT.CONTRACT && j?.error?.code === 'contract.golden-mismatch';
+        const suffix = mismatch
+          ? '（像素有变化：确认是有意改动后按 docs/style-baselines/POLICY.md 走基线更新）'
+          : j?.error?.hint ? `（${j.error.hint}）` : '';
+        ph.reason = `golden compare 退出码 ${r.code}${j?.error?.message ? `：${j.error.message}` : ''}${suffix}`;
         return;
       }
       ph.check(`与 ${manifestRel} 一致`, true, '0 差异', '0 差异');
@@ -566,15 +595,23 @@ const RUNNERS = {
     process.stderr.write(`  $ node tools/baseline/golden.mjs capture ${[...sets, ...platformArgs].join(' ')} --json\n`);
     const before = fs.existsSync(path.dirname(manifest));
     const r = await run(process.execPath, [tool, 'capture', ...sets, ...platformArgs, '--json'], { cwd: ctx.root, env: { ...process.env, ...ctx.childEnv }, timeoutMs: ctx.timeoutMs, stdout: 'capture', stderr: 'pipe' });
+    let j = null; try { j = JSON.parse(r.stdout); } catch { /* 兼容旧输出 */ }
+    ph.details.result = j;
     if (r.timedOut) throw Object.assign(new Error('golden capture 超时'), { timedOut: true, exitCode: EXIT.TIMEOUT });
     if (r.code !== 0) throw new Error(`golden capture 退出码 ${r.code}：${(r.stderr || '').trim().split('\n').pop()}`);
+    if (Array.isArray(j?.data) && j.data.length > 0 && j.data.every(x => x.candidate === false)) {
+      const detail = Array.isArray(j.warnings) && j.warnings.length ? `（${j.warnings.join('；')}）` : '';
+      ph.status = 'warn';
+      ph.reason = `golden capture 未写出新的待审批候选${detail}；已有经审批基线的集合不会被覆盖，更新请按 docs/style-baselines/POLICY.md 使用 golden update`;
+      return;
+    }
     if (!ph.check(`采集写出了 ${manifestRel}`, fs.existsSync(manifest), fs.existsSync(manifest) ? '存在' : '不存在', `存在（平台键要等于 ${ctx.platform}）`)) return;
     const dst = path.join(ctx.out, 'golden-capture', 'tests/golden', ctx.platform);
     fs.cpSync(path.dirname(manifest), dst, { recursive: true });
     for (const x of walkFiles(dst)) ph.outputs.push({ path: path.relative(ctx.root, x).split(path.sep).join('/'), sha256: sha256(x), kind: x.endsWith('manifest.json') ? 'golden-manifest' : 'golden-frame' });
     if (!before && process.env.CI !== 'true') ctx.warnings.push(`本机采集写进了 tests/golden/${ctx.platform}/（未跟踪），确认无用后可删除`);
     ph.status = 'warn';
-    ph.reason = `首次运行：还没有 ${manifestRel}，本次只采集未比对。下载工件 golden-capture，在仓库根目录解开，只提交 manifest.json（帧图按 docs/style-baselines/POLICY.md 放 Release 或 LFS）`;
+    ph.reason = `已显式采集 ${manifestRel}（本次只采集未比对）：下载工件 golden-capture，在仓库根目录解开并经 golden approve 转正后只提交 manifest.json（帧图按 docs/style-baselines/POLICY.md 放 Release 或 LFS）`;
   },
 };
 function walkFiles(d, out = []) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walkFiles(p, out); else out.push(p); } return out; }
