@@ -65,11 +65,50 @@ test('同一个 action 在各处用同一个哈希（dependabot 升级时不会�
   assert.ok(seen.size >= 5);
 });
 
-test('ci.yml：六个 job 都在，各有时限；权限只读；windows-paths 用 PowerShell 且去掉 Git Bash；环境自检三平台', () => {
+test('ci.yml：八个 job 都在（含路径过滤 filter 与 env-smoke 非矩阵汇总门），各有时限；权限只读；windows-paths 用 PowerShell 且去掉 Git Bash；环境自检三平台', () => {
   const text = read('.github/workflows/ci.yml'), jobs = jobsOf(text);
-  assert.deepEqual(Object.keys(jobs), ['unit', 'check', 'render', 'smoke-render', 'env-smoke', 'windows-paths']);
-  assert.match(jobs['env-smoke'], /os: \[ubuntu-24\.04, macos-26, windows-2025\]/);
-  assert.match(jobs['env-smoke'], /hashFiles\('tools\/env\/doctor\.mjs'\) != ''/);
+  assert.deepEqual(Object.keys(jobs), ['filter', 'unit', 'check', 'render', 'smoke-render', 'env-smoke-matrix', 'env-smoke', 'windows-paths']);
+  assert.match(jobs.filter, /timeout-minutes: 5\b/);
+  assert.match(jobs.filter, /fetch-depth: 0\b/);
+  assert.match(jobs.filter, /if: github\.event_name == 'pull_request' && !inputs\.from_call\b/);
+  assert.match(jobs.filter, /docs_or_site_only: \$\{\{ steps\.classify\.outputs\.docs_or_site_only \}\}/);
+  assert.match(jobs.filter, /run_render: \$\{\{ steps\.classify\.outputs\.run_render \}\}/);
+  assert.match(jobs.filter, /- id: classify\b|id: classify\b/);
+  assert.match(jobs.filter, /FROM_CALL: \$\{\{ inputs\.from_call \}\}/);
+  assert.match(jobs.filter, /BASE_SHA: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
+  assert.match(jobs.filter, /HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
+  assert.match(jobs.filter, /set -euo pipefail/);
+  assert.match(jobs.filter, /git diff -z --name-only --no-renames "\$BASE_SHA\.\.\.\$HEAD_SHA" \| node tests\/ci\/ci-filter\.mjs --null >> "\$GITHUB_OUTPUT"/);
+  assert.match(text, /\n {6}from_call:\n(?: {8}.*\n)*? {8}type: boolean\n(?: {8}.*\n)*? {8}default: true\n/, 'ci.yml 的 workflow_call 要有布尔哨兵 from_call，默认 true');
+  for (const k of ['render', 'env-smoke-matrix', 'windows-paths']) {
+    assert.match(jobs[k], /needs: filter\b/, `${k} 要依赖 filter`);
+    assert.match(jobs[k], /if: needs\.filter\.outputs\.run_render == 'true'/, `${k} 要按 filter 路径结果门控`);
+  }
+  assert.match(jobs['env-smoke-matrix'], /os: \[ubuntu-24\.04, macos-26, windows-2025\]/);
+  assert.match(jobs['env-smoke-matrix'], /hashFiles\('tools\/env\/doctor\.mjs'\) != ''/);
+  assert.match(jobs['env-smoke'], /needs: \[filter, env-smoke-matrix\]/);
+  assert.match(jobs['env-smoke'], /if: always\(\)/);
+  assert.match(jobs['env-smoke'], /test "\$FILTER_RESULT" = success/);
+  assert.match(jobs['env-smoke'], /test "\$ENV_RESULT" = success/);
+  assert.match(jobs['env-smoke'], /if \[ "\$RUN_RENDER" = false \] && \[ "\$ENV_RESULT" = skipped \]/);
+  // 真实执行 smoke-render 与 env-smoke 汇总门脚本，核验 5 种状态组合
+  for (const [jobName, resultVar] of [['smoke-render', 'RENDER_RESULT'], ['env-smoke', 'ENV_RESULT']]) {
+    const script = runBlocks(jobs[jobName], '.github/workflows/ci.yml')[0]?.text;
+    assert.ok(script, `${jobName} 应有汇总 run 脚本`);
+    const cases = [
+      [{ FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'success' }, 0],
+      [{ FILTER_RESULT: 'success', RUN_RENDER: 'false', [resultVar]: 'skipped' }, 0],
+      [{ FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'skipped' }, 1],
+      [{ FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'failure' }, 1],
+      [{ FILTER_RESULT: 'failure', RUN_RENDER: 'false', [resultVar]: 'skipped' }, 1],
+    ];
+    if (process.platform !== 'win32') {
+      for (const [env, want] of cases) {
+        const r = spawnSync('bash', ['-c', script], { env: { ...process.env, ...env }, encoding: 'utf8' });
+        assert.equal(r.status, want, `${jobName} ${JSON.stringify(env)}：${r.stdout} ${r.stderr}`);
+      }
+    }
+  }
   // 红了就是红：任何 job 都不许 continue-on-error（含 windows-paths、env-smoke，它们转绿后已去掉吞红）
   assert.doesNotMatch(text.replace(/^\s*#.*$/gm, ''), /continue-on-error/, 'ci.yml 里不许有 continue-on-error 吞红');
   for (const [k, v] of Object.entries(jobs)) assert.match(v, /timeout-minutes:\s*\d+/, `${k} 没有 timeout-minutes`);
@@ -106,9 +145,10 @@ test('ci.yml：render 的 tests 四片与 smoke 并行且互不拖累；smoke-re
   // apt 下载缓存：Chromium 的系统依赖不再每次走 Ubuntu 镜像
   assert.match(jobs.render, /Dir::Cache::archives "\/tmp\/beiming-apt"/);
   assert.match(jobs.render, /path: \/tmp\/beiming-apt\/\*\.deb/);
-  // 汇总任务：沿用 smoke-render 这个检查名，上游失败时也要跑（否则会被跳过而不是变红）
-  assert.match(jobs['smoke-render'], /needs: render\b/);
+  // 汇总任务：沿用 smoke-render 这个检查名，上游失败时也要跑（否则会被跳过而不是变红）；纯文档/作品站跳过时需 filter 成功且 run_render=false 才放行
+  assert.match(jobs['smoke-render'], /needs: \[filter, render\]/);
   assert.match(jobs['smoke-render'], /if: always\(\)/);
+  assert.match(jobs['smoke-render'], /test "\$FILTER_RESULT" = success/);
   assert.match(jobs['smoke-render'], /test "\$RENDER_RESULT" = success/);
   assert.match(read('.github/workflows/release.yml'), /name: smoke-render\n\s+path: smoke/);
 });
