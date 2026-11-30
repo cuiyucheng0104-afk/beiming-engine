@@ -4,16 +4,16 @@
  "crate": "oidn 2.5.1",
  "platforms": {
   "darwin-arm64": {
-   "blender": "5.2.0",
+   "blender": "5.2.3",
    "oidn": "2.5.0",
    "files": {
-    "libOpenImageDenoise.dylib": "f5b32f2f72bcc9797861845c78a48e1e3db45872c5e00db4c2517f2b67a24e92",
-    "libOpenImageDenoise_core.dylib": "042318cf91982a50a54aa3a94940508b2b83a9ad953782329898d6a9ef6b212b",
-    "libOpenImageDenoise_device_cpu.dylib": "0390327a30062ac90653fa15e9dec931c6d0b83ac3e92eded405fbb70ab936e3",
-    "libOpenImageDenoise_device_metal.dylib": "4e9937ed9c8f9244627a3b014f526d4f707c2be29a2fb2aed4c88a9ed191592a",
-    "libtbb.dylib": "c777383fc753a2cdcda8c3b4c26b3b91629891502e79db1042bb0d4add902926",
-    "libtbbmalloc.dylib": "9d2f8c513727077eb1b3f14154518be76c7336f8ba6df39a582b39c416c193e2",
-    "libtbbmalloc_proxy.dylib": "444382795bca9e4ca5f0fe5077f94285984371ecfc1a333d936c8599356d302b"
+    "libOpenImageDenoise.dylib": "249248a3c40189e792f3b44ceb6c17fad460d972f0484dfa25033a2e4ac05fc3",
+    "libOpenImageDenoise_core.dylib": "53eba20e867136c7b376eee322046d9fa4572cba7c7d220039aa2479c1f117cb",
+    "libOpenImageDenoise_device_cpu.dylib": "cb2879fe1c09769aad9794c25464b89f87983befb93f57f925328540a27eb49c",
+    "libOpenImageDenoise_device_metal.dylib": "63fe28f0259ed3984ce28a129b773232e4b72503cc19220a433f5baeefa2ec56",
+    "libtbb.dylib": "1d6b08082d36c6e562596c688a2de3af0ae5a108e406c936135a7a63535aec22",
+    "libtbbmalloc.dylib": "79b694fe60892d2d429e4a602bd29eff286bc3bf3fad3ae2317c8f672b496379",
+    "libtbbmalloc_proxy.dylib": "df26ff3244b209ad82cd4df2df32e11bae1f323eac7bba4e4747ebfc36886f13"
    }
   },
   "linux-x64": {

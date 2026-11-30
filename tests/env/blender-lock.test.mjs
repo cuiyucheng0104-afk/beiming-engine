@@ -71,8 +71,8 @@ test('spec.json：登记 blender 主锁（5.2.3、三角色、未实采保持 pe
       assert.match(entry.package?.sha256 || '', /^[0-9a-f]{64}$/);
     }
   }
-  // linux-x64 已于 2026-12-01 在 5090 与官方发行包上核实，不得退回待采集
-  assert.equal(spec.blender.knownBinaries['linux-x64'].status, 'verified');
+  // linux-x64（5090）与 darwin-arm64（主力开发机）已于 2026-12-01 真机实采并与官方发行包核对，不得退回待采集
+  for (const plat of ['linux-x64', 'darwin-arm64']) assert.equal(spec.blender.knownBinaries[plat].status, 'verified');
   for (const osKey of ['darwin', 'win32', 'linux']) {
     assert.match(spec.blender.fix?.[osKey] || '', /5\.2\.3/);
     assert.match(spec.blender.fix?.[osKey] || '', /BEIMING_BLENDER/);
