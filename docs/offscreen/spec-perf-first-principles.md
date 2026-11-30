@@ -123,6 +123,7 @@ $$T_{\text{total}} = T_{\text{固定启动}} + \frac{N_{\text{帧}} \times \max\
   - 常驻渲染输出与冷启动输出**逐字节相同**；修改作品文件后下一次请求立刻反映新代码。
 
 #### WP1.3 着色器管线持久化缓存（调研项）
+- **复核（2026-11-30）**：npm 上 `webgpu` 最新仍是 0.6.2；其导出只有 `{ create, globals, isMac }`，`create(options: string[])` 只收字符串选项（`backend`、`adapter`、`enable-dawn-features` / `disable-dawn-features` 等）。二进制里编进了 Dawn 的 `BlobCache`（只能用 `disable_blob_cache` 开关关掉），但没有让 JS 传入 `CachingInterface` 的入口，持久化着色器缓存仍只能靠驱动级环境变量（见 §5.2 第 3 项）。
 - 核查当前 `webgpu@0.6.2`（Dawn）及系统 Vulkan 驱动（`__GL_SHADER_DISK_CACHE` / `MESA_SHADER_CACHE_DIR`）的持久化管线缓存生效情况。
 - 若环境变量即可启用驱动级 SPIR-V/ISA 磁盘缓存，在 `host.mjs` / `docs/ENVIRONMENT.md` 中规范化缓存目录（落入 `.cache/`，不入 git）并实测冷启动二次运行 `createRenderPipeline` 降幅。
 
@@ -187,6 +188,11 @@ $$T_{\text{total}} = T_{\text{固定启动}} + \frac{N_{\text{帧}} \times \max\
 ### WP4：VRAM → NVENC 零拷贝原生输出桥接（优先级 P4｜品质线 T0 零差异｜按条件触发）
 
 - **触发门槛（避免过早优化）**：**仅当** WP0–WP2 完成后，在 4K 单卡高吞吐场景下实测「`mapAsync` 读回 + Pipe 写入 + FFmpeg 上传」合计占比 **> 15%** 时，才立项实施 WP4。
+- **触发条件量测（2026-11-30，RTX 5090 / Linux，基线 `09373262`，与其他任务共用显卡下量的，需独占重测）**：作品《晨渡》4K（3840×2160），`node tools/offscreen/bench.mjs films/chendu/offscreen.mjs --films 1 --frames 96 --size 3840x2160 --pix-fmt yuv420p [--encode --encoder nvenc]` 交替 3 轮。
+  - 渲染 + `yuv420p` 读回（不编码）：96 帧 1.29 / 1.62 / 1.38 s，中位 **14.4 ms/帧**；再接 Pipe + FFmpeg + NVENC：2.19 / 2.39 / 2.33 s，中位 **24.3 ms/帧**。接上编码多出的 **9.9 ms/帧（约 41%）** 里含 Pipe、FFmpeg 上传与 NVENC 编码本身。`rgba` 读回单轮：不编码 19.0 ms/帧，接 NVENC 34.0 ms/帧。
+  - 拆分（同机单独跑 FFmpeg，`testsrc2` 4K 96 帧放内存盘，与出片同一组 NVENC 参数，3 轮）：Pipe 写入 + FFmpeg 收帧（不编码）**2.3–3.2 ms/帧**；Pipe + NVENC 编码 16–19 ms/帧，即 NVENC 编码本身约 14–16 ms/帧，这一段 WP4 去不掉。
+  - `mapAsync` 读回现有工具单独量不出（`offscreen profile` 不含读回，且其 `compose` 段 30.31 ms 含 GPU 等 CPU 的空闲，不能当纯渲染时间用）；按 `rgba` 与 `yuv420p` 读回的差（多读 20.7 MB 慢约 5.6 ms）推算，`yuv420p` 的 12.4 MB 约 3 ms/帧（推断）。
+  - **结论（推断）**：门槛所指三项合计约 5–8 ms/帧（FFmpeg 把帧传上显卡的部分混在 NVENC 那一段里，未单列），占 24.3 ms 的约 20–35%，**大概率超过 15%**；但 NVENC 编码本身约 14–16 ms/帧，WP4 做成后 4K 单路下限仍被编码卡在约 16 ms/帧，端到端收益上限约 30%。立项前须在独占显卡上重测，并给读回单独计时（目前只有推算）。
 - **架构约束**：
   - 严守 D12：只替换「像素读回 + Pipe → NVENC」这最后一公里，**不碰** three.js / TSL / 作品代码。
   - 实现形态：独立的宽松许可（MIT / BSD-3-Clause）可选原生 N-API 插件（C++ 或 Rust），封装为可选依赖；缺插件或非 NVIDIA/Linux/Windows 支持环境时自动无缝回退到 `yuv.mjs + FFmpeg Pipe`。
@@ -353,6 +359,7 @@ $$T_{\text{total}} = T_{\text{固定启动}} + \frac{N_{\text{帧}} \times \max\
 - **WP2.2 T0**：单测直接比较 MRT 与双遍的主颜色、ID 附件、边缘、笔画四个缓冲与 `InstancedMesh` 全部逐字节相同；覆盖开启 `shadowMap` + `DirectionalLight.castShadow` 多帧动画（嵌套阴影遍不污染 ID）、`BundleGroup` 连续两帧、先回退 / 先 `lineOn=false` 后切 MRT（帧序列 0→1→0→1）、自定义 `fragmentNode` 不触发 GPU fault、`wireframe=true`、`depthTest=false` 重叠、非默认 `depthFunc` / `clippingPlanes` / `polygonOffset` / 非 `NormalBlending`、`soft`、`own`、自定义 `outlineVertex`、非 toon 材质回退。
 - **WP2.3 实现**：`frames.mjs` 中作品可选 `stateKey(f) → string | null`（并接入 `film.mjs` 的 `film.work({ ..., stateKey })` 透传，完整契约与只读 `pixels` 约束见 `docs/offscreen/README.md` §2.1）；只在 `yuv420p` 下、相邻帧返回相同 `string`（**含空字符串 `""`**）时跳过 `renderFrameYuv`（同时跳过 `work.render(f)` 与 `clock.tick`），复用上一帧已发起的 YUV 读回 Promise（重复帧 GPU 提交为 0）；缺省、`null` / 非 `string` 与 RGBA 路径完全不变。仓库内现有作品都未实现 `stateKey`，因此默认行为零变化。
 - **WP2.3 T0**：一拍二夹具与 `film.work({ stateKey })` 6 帧均只渲 3 次；真实 Dawn + x264 下复用与逐帧重渲的 6 帧 YUV 与 MP4 码流逐字节相同。
+- **WP2.3 接入真实作品（2026-11-30 核对，结论：不适用）**：仓库里走离屏链的作品只有《度》（`films/du/offscreen.mjs`）、《晨渡》（`films/chendu/offscreen.mjs`）与演示作品 `lab/offscreen/ink.mjs`（《北冥》基准只读，不计）。三部按 480×270 逐帧渲 `yuv420p` 并比对每帧字节，相邻完全相同的帧都是 **0**（96 / 96 / 192 帧）。原因：三部都有每帧都在动的成分——《度》镜头全片 smoothstep 缓推（一拍一），《晨渡》水与雾随时间每帧流动，`ink.mjs` 主体每帧旋转；一拍二只作用于其中一部分（舟、桨、墨线沸腾），整帧从不重复，`stateKey` 没有可跳过的帧，故不接入。等出现整帧定格或全片一拍二的作品时再实现。
 
 #### 3) WP5 lookdev 中间层快照 —— 功能与 T0 达标，**性能未达 ≥ 40% 闸门**
 
@@ -414,3 +421,23 @@ $$T_{\text{total}} = T_{\text{固定启动}} + \frac{N_{\text{帧}} \times \max\
 #### 4) T0 矩阵（验收 B）
 
 `node --test tests/offscreen/*.test.mjs` 189 项（187 过 / 0 挂 / 2 项既有环境跳过：本机缺 Python 3.12 锁；复核退修后，其中 `farm.test.mjs` 23 项全过）；`tools/offscreen/farm.mjs` 的契约测试（`--help` / 未知参数 / `--json`）由 `tests/cli/contract.test.mjs` 自动识别并通过；`npm run determinism -- films/chendu --renderer offscreen --seams` 通过；`npm run offscreen:compare`（《晨渡》4 帧，PSNR 62.77–66.33 dB、大差像素 ≤ 0.034%）通过；`npm run check` 与 `npm run comp:scan -- --staged` 的结果见 PR 描述；`npm run golden`（本机缺 Python 3.12 锁）按既有环境限制记录，未在本机复跑。
+
+### 5.5 已实测否决：vello 承接显示层与字幕（issue #290，2026-11-30，基线 `09373262`）
+
+> **结论**：**不做**【实测】。现状显示层一步在 4K 有字幕帧上约 17–20 ms，换 vello 后因为两套 GPU 接口（Rust wgpu 与 Node Dawn）拿不到同一张显存贴图，读回再上传省不掉，每帧只能省约 5 ms；而 vello 默认抗锯齿连同一进程连渲两次都不逐字节相同，违反 T0 与 `determinism` 门。
+
+**量了什么**：独立的验证工程，放在没有合入 main 的分支 `exp/vello-overlay-poc` 的 `experiments/vello-overlay/`（否决的方向不把代码留在主线）。依赖对齐：vello 0.11 / 0.12 依赖 `wgpu ^30`，与 `beiming/sources/core/path` 的 `wgpu = "30"` 同一大版本（0.10 及以前是 24–29）；选 vello 0.12.0 + parley 0.13.0（排版），`cargo tree` 里 wgpu 30.0.2、skrifa 0.49 各只有一份。许可：两个上游仓库都是 `LICENSE-APACHE` + `LICENSE-MIT`（双许可，读的上游 LICENSE 原文）。测试帧 3840×2160：一行带 10 px 黑描边的马善政楷体标题（`tools/fonts` 取的 `ma-shan-zheng`，只注册这一个字体、不读系统字体）、6 条贝塞尔描边线、一块半透明底板；预热 5 帧后连渲 30 帧取中位数，每帧重新排版。对照组 `skia-baseline.mjs` 用仓库同版本 `@napi-rs/canvas` 1.1.1 + `webgpu` 0.6.2 画同样内容，走 `film.mjs` 的同一条路（`clearRect` → 画 → `getImageData` 整幅 → `writeTexture` 上传）。
+
+| 机器 | vello 场景编码 | vello GPU（含其 CPU 端整理） | vello 读回 | vello 合计 | 现状 Skia 画 + `getImageData` | 现状上传 | 现状合计 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 苹果 M5 Pro（Metal） | 0.05 ms | 1.2–1.9 ms | 1.0–1.5 ms | 2.2–3.3 ms | 7.2–8.6 ms | 7.5–10.4 ms | 17.2–18.1 ms |
+| RTX 5090（Linux / Vulkan，共用显卡下量的） | 0.05 ms | 0.75–0.89 ms | 2.6–2.8 ms | 3.5–3.8 ms | 7.9–8.1 ms | 10.6–10.8 ms | 19.1–19.9 ms |
+
+（Skia 的画是延迟光栅化，真正的绘制落在 `getImageData` 里，所以两段合起来看。）
+
+- **收益上限**：vello 画在 wgpu 设备上，离屏链路的合成在 Dawn 设备上，两者不能共享贴图，vello 结果仍要读回 CPU 再上传，上传那 10 ms 原样保留；实际可省 ≈ Skia 画+读出（约 8 ms）− vello 合计（约 3.5 ms）≈ **每个有字幕的 4K 帧 4–5 ms**【实测推算】。对照整帧：本文 §5.4《晨渡》4K 端到端 380–545 ms/帧（4070），本机这次 4K 端到端 1.0–2.3 s/帧（48 帧，四轮，开关显示层 A/B 被机器负载波动淹没，分不出差）；即显示层整步约占 4K 整帧的 5% 以内，vello 能拿到的只有约 1%【推断】。空字幕帧 WP0.3 已经跳过整步，那部分本来就是 0。
+- **确定性（否决主因）**：vello 默认的面积抗锯齿（`AaConfig::Area`）在同一进程里连渲 35 帧、同一场景，**没有一帧与第一帧逐字节相同**：M5 Pro 上最多 493 个像素不同、最大差 21 级，5090 上最多 77 像素、最大差 10 级；两个进程各渲一次也不同（M5 Pro 27 像素 / 最大差 10，5090 34 像素 / 最大差 5）。换成 `AaConfig::Msaa16` 后同机进程内 35/35 帧、跨进程都逐字节相同（`AA=msaa16` 开关），但跨机器（M5 Pro 对 5090）有 3.14% 像素不同、最大差 201 级（面积抗锯齿是 3.24%、最大差 77）。现状 Skia 走 CPU，**同一帧两次运行、两台机器之间都逐字节相同**（0 像素差）——换 vello 会把显示层从「跨机器一致」变成「跨机器不一致」，对 WP3 多机切片是退步。
+- **画面**：读回的 PNG 肉眼看过，18 个汉字与 3 个全角标点无缺字、黑描边包住白字、曲线与半透明底板正确。
+- **比 vello 更便宜的方向**【推断，未测】：字幕通常只占一条横带（本测试底板 3360×320，约整幅的 13%），按脏区只读出和上传这一块（`getImageData` 与 `writeTexture` 都支持子矩形），或与上一帧字幕相同就跳过上传（WP0.3 规格里写了但只做了空帧那一半），都能在不引入 Rust 与第二套 GPU 接口的前提下拿到同量级甚至更大的节省。
+- **未验证**：vello 经 Dawn 跑（它的着色器是 WGSL，但引擎只接 wgpu，没有现成路子）；大段多行字幕、表情与混排字体；Windows / DX12；`AaConfig::Msaa8`。
+- **复现**：检出分支 `exp/vello-overlay-poc`，`cd experiments/vello-overlay && cargo build --release`，`./target/release/vello-overlay-poc <字体> out.png 30 5`（`AA=msaa16` 切抗锯齿，`--cmp a.png b.png` 逐像素对比）；对照 `node skia-baseline.mjs <字体> 30 5 [out.png]`（要用仓库根的 `node_modules`）。字体与生成的图不入库。
