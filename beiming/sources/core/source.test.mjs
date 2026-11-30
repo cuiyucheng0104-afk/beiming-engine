@@ -4,18 +4,21 @@
 // 要渲染程序与显卡的几条：BEIMING_CHASSIS_E2E=1 时现编、渲不出来算失败；否则只用编好的那份，没有或渲不出来就跳过。
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
+import { processIsAlive } from '../../jobs/watchdog.mjs';
 import { loadContracts } from '../../kernel/contracts/validate.mjs';
 import { caps } from './caps.mjs';
-import { OUT, buildRenderer, sourceKey } from './chassis/build.mjs';
-import { platesPack, writePack } from './chassis/scenepack.mjs';
+import { OUT, PRESETS, buildRenderer, sourceKey } from './chassis/build.mjs';
+import { movingPack, platesPack, translate, writePack } from './chassis/scenepack.mjs';
 import { runProbe } from './probe.mjs';
-import { planRender, startSource } from './source.mjs';
+import { admitBudget, planRender, startSource } from './source.mjs';
 
 const E2E = process.env.BEIMING_CHASSIS_E2E === '1';
 const EXE = process.platform === 'win32' ? '.exe' : '';
@@ -65,6 +68,7 @@ test('要了光路通道才出那几层：交回的层引用照登记表的分�
   const dir = fresh('plates-lp');
   writePack(dir, platesPack());
   const src = await startSource({ bin });
+  t.after(src.stop);
   const env = envOf(), s = await src.open(inputOf(dir, [64, 36], { tiers: { draft: { samples: 8, scale: 1 } } }), env);
   const plain = await rendered(t, s, 0, {}, ['color']);
   if (!plain) return;
@@ -101,6 +105,7 @@ test('两块错开的板经帧源接口出一帧：元数据过每帧元数据�
   const dir = fresh('plates');
   writePack(dir, platesPack());
   const src = await startSource({ bin });
+  t.after(src.stop);
   const [w, h] = [64, 36], env = envOf(), input = inputOf(dir, [w, h], { tiers: { draft: { samples: 8, scale: 1 } } });
   const s = await src.open(input, env);
   const r = await rendered(t, s, 0, {}, ALL);
@@ -170,6 +175,7 @@ test('镜头种子进内核：同一个种子两遍逐字节相同、外层的 T
   const dir = fresh('seed');
   writePack(dir, platesPack());
   const src = await startSource({ bin });
+  t.after(src.stop);
   const once = async (seed, outer) => {
     const saved = process.env.THREERT_SEED;
     if (outer === undefined) delete process.env.THREERT_SEED; else process.env.THREERT_SEED = outer;
@@ -195,6 +201,7 @@ test('从 Blender 导出的场景包（BEIMING_CORE_TEST_PACKS）经帧源接口
   const bin = renderer(t);
   if (!bin) return;
   const src = await startSource({ bin });
+  t.after(src.stop);
   for (const pack of list) {
     const env = envOf(), s = await src.open(inputOf(pack, [320, 180], { tiers: { draft: { samples: 16, scale: 1 } } }), env);
     const r = await rendered(t, s, 0, {}, ALL);
@@ -230,4 +237,184 @@ test('一致性探针：七项（颜色线性度、深度、编号与元数据�
   t.diagnostic(`确定性：${JSON.stringify(out.determinism)}`);
   assert.equal(out.report.ok, true, JSON.stringify(out.report.rows.filter((r) => r.status !== 'pass')));
   assert.deepEqual(out.report.rows.map((r) => r.status), Array(7).fill('pass'));
+});
+
+function cli(bin, args, { seed, jobs } = {}) {
+  const { THREERT_HWRT: _h, THREERT_SEED: _s, ...env } = process.env;
+  if (seed !== undefined) env.THREERT_SEED = String(seed);
+  const r = spawnSync(bin, [...args, '--presets', PRESETS], {
+    encoding: 'utf8', env, input: jobs?.map((job) => JSON.stringify(job)).join('\n'), timeout: 120_000,
+  });
+  assert.equal(r.status, 0, r.stderr || String(r.error));
+  return r.stdout.trim().split('\n').map((line) => JSON.parse(line));
+}
+
+function coldFrame(bin, pack, frame, seed, out, width = 64, height = 36, spp = 8) {
+  return cli(bin, ['render-pack', pack, '--frame', String(frame), '--width', String(width), '--height', String(height),
+    '--spp', String(spp), '--no-denoise', '--light-paths', '--passes', out, '-o', path.join(out, 'preview.png')], { seed })[0];
+}
+
+test('场景包重新导出、切帧和换种子后，常驻帧源的所有层、通道声明与 PNG 的 sha256 都与冷启相同', async (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const dir = fresh('moving'), count = 3;
+  const exportPack = (x) => writePack(dir, movingPack({ count, board: (k) => translate(x + k / 8, 0, 0), camera: () => translate(0, 0, 3) }));
+  exportPack(0);
+  const src = await startSource({ bin });
+  t.after(src.stop);
+  for (const [seed, frames] of [[7, [0, 1, 2]], [99, [1]], [7, [1]]]) {
+    const env = envOf(), s = await src.open(inputOf(dir, [64, 36], { out: count, seed }), env);
+    for (const frame of frames) {
+      const r = await rendered(t, s, frame, { scale: 1, samples: 8 }, [...ALL, 'diffuseDirect']);
+      if (!r) return;
+      const warm = path.dirname(path.join(env.workspace, r.layers.color.file)), cold = fresh('cold');
+      coldFrame(bin, dir, frame, seed, cold);
+      const hashes = (d) => Object.fromEntries(fs.readdirSync(d).map((name) => [name, sha(path.join(d, name))]));
+      assert.deepEqual(hashes(warm), hashes(cold), `第 ${frame} 帧、种子 ${seed}`);
+      if (frame === 0) {
+        fs.renameSync(dir, dir + '-saved');
+        try { await assert.rejects(s.render(0, {}, ['color']), { code: 'contract.bad-value' }); }
+        finally { fs.renameSync(dir + '-saved', dir); }
+      }
+    }
+    await s.close();
+    if (seed === 99) exportPack(0.5); // 清单字节相同，只改实例表。
+  }
+});
+
+test('一次 serve 接受多帧 pack-info，坏包返回带码的错，后续请求仍由同一进程回答', (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const dir = fresh('batched');
+  writePack(dir, movingPack({ count: 3, board: (k) => translate(k / 8, 0, 0), camera: () => translate(0, 0, 3) }));
+  const frames = [2, 0, 2];
+  const [hello, bad, good] = cli(bin, ['serve'], { jobs: [
+    { id: 'bad', op: 'render-pack', pack: path.join(dir, 'missing') },
+    { id: 'good', op: 'pack-info', pack: dir, frames },
+  ] });
+  assert.equal(hello.ready, true);
+  assert.deepEqual([bad.id, bad.ok, bad.error.code, bad.error.at], ['bad', false, 'contract.bad-value', '']);
+  assert.ok(bad.error.message);
+  assert.deepEqual([good.id, good.ok], ['good', true]);
+  const stats = ({ timings_ms: _t, ...fields }) => fields;
+  const rows = cli(bin, ['pack-info', dir, '--frames', frames.join(',')]);
+  assert.deepEqual(rows.map(stats), frames.map((f) => stats(cli(bin, ['pack-info', dir, '--frame', String(f)])[0])));
+  assert.deepEqual(good.info.map(stats), rows.map(stats));
+});
+
+test('真渲染进程到点退出后，新作业仍能渲出一帧', { timeout: 120_000 }, async (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const dir = fresh('timeout-render');
+  writePack(dir, platesPack());
+  const victim = await startSource({ bin, maxWallMs: 2000 });
+  t.after(victim.stop);
+  const error = await victim.open(inputOf(dir), envOf())
+    .then((s) => s.render(0, { samples: 2 ** 30 }, ['color'])).then(() => null, (e) => e);
+  if (!E2E && error?.message.includes('no GPU adapter')) return t.skip(error.message);
+  assert.equal(error?.code, 'timeout.budget', error?.message);
+  assert.ok(error.killed.length && error.killed.every((pid) => !processIsAlive(pid)));
+  assert.deepEqual(error.survivors, []);
+  const src = await startSource({ bin });
+  t.after(src.stop);
+  const s = await src.open(inputOf(dir), envOf());
+  assert.match((await s.render(0, {}, ['color'])).meta.hash.color, /^sha256:/);
+});
+
+test('外部场景包连续五帧：冷启与常驻的总耗时、各帧 upload_ms', (t) => {
+  const dirs = (process.env.BEIMING_CORE_TEST_PACKS ?? '').split(path.delimiter).filter(Boolean);
+  if (!dirs.length) return t.skip('未测量：没设 BEIMING_CORE_TEST_PACKS');
+  const pack = dirs.find((d) => JSON.parse(fs.readFileSync(path.join(d, 'pack.json'))).frames.count >= 5);
+  if (!pack) return t.skip('未测量：场景包都不足五帧');
+  const bin = renderer(t);
+  if (!bin) return;
+  const gpu = spawnSync(bin, ['info'], { encoding: 'utf8' });
+  if (gpu.status !== 0 && !E2E) return t.skip(gpu.stderr);
+  assert.equal(gpu.status, 0, gpu.stderr);
+  const jobs = Array.from({ length: 5 }, (_, frame) => {
+    const passes = fresh('warm5');
+    return { id: frame, op: 'render-pack', pack, frame, seed: 7, width: 320, height: 180, spp: 8,
+      passes, out: path.join(passes, 'preview.png'), denoise: false, lightPaths: true };
+  });
+  const coldDirs = jobs.map(() => fresh('cold5'));
+  const start = performance.now();
+  const cold = jobs.map((j) => coldFrame(bin, pack, j.frame, j.seed, coldDirs[j.frame], j.width, j.height, j.spp));
+  const mid = performance.now();
+  const [, ...replies] = cli(bin, ['serve'], { jobs });
+  const end = performance.now();
+  assert.deepEqual(replies.map((r) => r.ok), jobs.map(() => true));
+  assert.ok(replies.slice(1).every((r) => r.stats.timings_ms.gpu_init_ms === 0));
+  t.diagnostic(JSON.stringify({ pack: path.basename(pack), width: 320, height: 180, spp: 8,
+    cold: { total_ms: mid - start, upload_ms: cold.map((s) => s.timings_ms.upload_ms) },
+    serve: { total_ms: end - mid, upload_ms: replies.map((r) => r.stats.timings_ms.upload_ms) } }));
+});
+
+/** 可控的常驻进程：用同一个进程号识别复用，把挂住、崩溃与显卡速度解耦。 */
+function fakeServe() {
+  const bin = path.join(fresh('worker'), 'core-render');
+  fs.writeFileSync(bin, `#!${process.execPath}
+const fs = require('node:fs'), path = require('node:path');
+const [cmd, dir] = process.argv.slice(2);
+if (cmd === 'pack-info') {
+  const frames = process.argv[process.argv.indexOf('--frames') + 1];
+  fs.appendFileSync(path.join(dir, 'calls'), frames + '\\n');
+  for (const f of frames.split(',')) console.log(JSON.stringify({ frame: +f, triangles: +f + 1 }));
+  process.exit(0);
+}
+if (cmd !== 'serve' || process.env.THREERT_SEED || process.env.THREERT_HWRT) process.exit(9);
+console.log(JSON.stringify({ ready: true }));
+require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, op, pack, passes, width, height } = JSON.parse(line);
+  const answer = (v) => console.log(JSON.stringify({ id, ok: true, ...v }));
+  if (!fs.existsSync(pack)) return answer({ ok: false, error: { code: 'contract.bad-value', at: '', message: '包目录打不开' } });
+  if (op === 'pack-info') return answer({ info: [{ frames: 1 }] });
+  if (fs.existsSync(path.join(pack, 'crash'))) process.exit(11);
+  if (fs.existsSync(path.join(pack, 'hang'))) {
+    process.on('SIGTERM', () => {});
+    const kid = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    fs.writeFileSync(path.join(pack, 'pids'), JSON.stringify([process.pid, kid.pid]));
+    return;
+  }
+  fs.writeFileSync(path.join(passes, 'color.f32'), Buffer.alloc(width * height * 16));
+  answer({ stats: { adapter: String(process.pid), triangles: 4, timings_ms: {} } });
+});
+`, { mode: 0o755 });
+  return bin;
+}
+
+test('准入按包合并镜头和重复帧，后面的帧超限仍报原镜头与帧号', { skip: process.platform === 'win32' }, () => {
+  const dir = fresh('admit'), bin = fakeServe();
+  const check = (maxTriangles) => admitBudget({ tier: 'draft', filmDir: TMP, bin, budget: { maxTriangles, spp: 24, maxWallMs: 1000 },
+    shots: [{ shot: shotOf(dir), frames: [2, 0] }, { shot: shotOf(path.join(dir, 'pack.json'), { id: 's02' }), frames: [2, 4] }] });
+  assert.deepEqual(check(5), { triangles: 5, samples: 24 });
+  assert.equal(fs.readFileSync(path.join(dir, 'calls'), 'utf8'), '2,0,4\n');
+  assert.throws(() => check(4), (e) => e.code === 'contract.over-budget' && e.message.includes('s02 第 4 帧'));
+});
+
+test('墙钟预算到点杀整棵树，新作业能出帧；坏包保留进程，崩溃后下次渲染重起，stop 收尾', { skip: process.platform === 'win32', timeout: 15_000 }, async (t) => {
+  const bin = fakeServe(), dir = fresh('deadline'), input = inputOf(dir);
+  writePack(dir, platesPack());
+  fs.writeFileSync(path.join(dir, 'hang'), '');
+  const limited = await startSource({ bin, maxWallMs: 1200 });
+  t.after(limited.stop);
+  const old = await limited.open(input, envOf());
+  await assert.rejects(old.render(0, {}, ['color']), { code: 'timeout.budget' });
+  const pids = JSON.parse(fs.readFileSync(path.join(dir, 'pids')));
+  assert.ok(pids.every((pid) => !processIsAlive(pid)), '渲染进程与孙进程都已退出');
+  fs.unlinkSync(path.join(dir, 'hang'));
+
+  const src = await startSource({ bin });
+  t.after(src.stop);
+  const s = await src.open(input, envOf());
+  const pid = async () => Number((await s.render(0, {}, ['color'])).meta.source.gpu);
+  const first = await pid();
+  await assert.rejects(src.open(inputOf(path.join(dir, 'missing')), envOf()), { code: 'contract.bad-value' });
+  assert.equal(await pid(), first);
+  fs.writeFileSync(path.join(dir, 'crash'), '');
+  await assert.rejects(s.render(0, {}, ['color']), /11/);
+  fs.unlinkSync(path.join(dir, 'crash'));
+  const next = await pid();
+  assert.notEqual(next, first);
+  await src.stop();
+  assert.equal(processIsAlive(next), false);
 });

@@ -8,8 +8,8 @@
 //!                         [--runtime threert-runtime.js (the game is then an ES module importing it)]
 //!                         [--hdr out.raw] [--signals PREFIX] (linear RGB f32: the image; its diffuse / specular /
 //!                         emission apart, PREFIX-{diffuse,specular,emission}.raw)
-//!   core-render pack-info <pack dir> [--frame k] [--record check.json] [--width W --height H] [--upload N]
-//!                         (北冥：读场景包、选一帧建成内核的场景，不渲；stdout 一行统计的 JSON，--record 写场景包核对记录；
+//!   core-render pack-info <pack dir> [--frame k | --frames a,b,c] [--record check.json] [--width W --height H] [--upload N]
+//!                         (北冥：读场景包、选一帧建成内核的场景，不渲；stdout 每帧一行统计的 JSON，--record 写场景包核对记录；
 //!                         --upload N：从第 k 帧起 N 帧逐帧建场景并传上显卡，报每帧的分段秒数)
 //!   core-render render-pack <pack dir> -o out.png [--frame k] [--spp N] [--width W --height H] [--hdr out.raw]
 //!                         [--signals PREFIX] [--no-denoise] [--stats out.json] [--preset name] [--override JSON]
@@ -22,7 +22,11 @@
 //!   core-render denoise --width W --height H --color c.f32 --albedo a.f32 --normal n.f32 -o out.f32 [--device cpu|cuda|metal|default]
 //!                         [--prefilter accurate|fast|none]   # 北冥：现成的三张图走同一个 OIDN 降噪（编进了 oidn 或 oidn23 特性时），给对拍用
 //!   core-render fncheck-host <函数标识>   # 北冥：宿主一侧照 Cycles 移植的函数，给函数级比对外壳逐组算（stdin 进 f32，stdout 出 f32）
-//!   core-render serve [--presets DIR]      # JSON-lines jobs on stdin, keeps the GPU device and game runtimes warm
+//!   core-render serve [--presets DIR]      # JSON-lines jobs on stdin, keeps the GPU, its caches and game runtimes warm
+//!                         北冥：无 op 的行是游戏作业；场景包示例（各答一行，id 原样交回）：
+//!                         {"id":1,"op":"pack-info","pack":"dir","frames":[0,1]} → {id,ok,info:[…]}
+//!                         {"id":2,"op":"render-pack","pack":"dir","frame":1,"seed":7,"out":"a.png"} → {id,ok,stats}
+//!                         选项与命令行共用，字段用小驼峰；失败答 {id,ok:false,error} 后继续。
 //!   core-render setup <bundle.js>          # setup cost in the embedded runtime
 //!   core-render info [--limits]            # print adapter info (北冥：--limits 打适配器与设备的上限、特性全文的 JSON)
 //!   core-render as-size --blas N,N,… [--instances K]   # 北冥：问驱动这些三角形数的 BLAS 与 K 个实例的 TLAS 各占多少字节（不建）
@@ -41,6 +45,7 @@ struct Job {
     game: GameJob,
     out: PathBuf,
     spp: Option<u32>,
+    kernel_seed: Option<u64>,
     stats: Option<PathBuf>,
     denoise: Option<bool>,
     overrides: Option<serde_json::Value>,
@@ -215,6 +220,7 @@ fn main() -> Result<()> {
                     seq: 0,
                 },
                 out: PathBuf::from(flag("-o").unwrap_or_else(|| "out.png".into())),
+                kernel_seed: None,
                 spp: flag("--spp").map(|s| s.parse()).transpose()?,
                 stats: flag("--stats").map(PathBuf::from),
                 denoise: if args.iter().any(|a| a == "--no-denoise") { Some(false) } else { None },
@@ -292,53 +298,58 @@ fn main() -> Result<()> {
             // each: {id, ok, stats} or
             // {id, ok: false, error, missing?: [files to put under the asset root before retrying]}.
             let t0 = Instant::now();
-            let g = gpu::Gpu::new()?;
+            // pack-info 和场景包校验只用 CPU；取不到设备的错随渲染请求交回。
+            let g = gpu::Gpu::new();
             let mut init_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut hosts = Hosts::default();
-            eprintln!("core-render serving on stdin ({} / {:?}), init {init_ms:.0} ms", g.adapter_info.name, g.adapter_info.backend);
-            println!("{}", serde_json::json!({ "ready": true, "adapter": g.adapter_info.name, "init_ms": init_ms }));
+            let device = || g.as_ref().map_err(|e| anyhow!("{e:#}"));
+            println!("{}", serde_json::json!({ "ready": true, "adapter": g.as_ref().ok().map(|g| &g.adapter_info.name), "init_ms": init_ms }));
             for line in std::io::stdin().lock().lines() {
                 let line = line?;
                 if line.trim().is_empty() {
                     continue;
                 }
-                let v: serde_json::Value = serde_json::from_str(&line)?;
-                let res = GameJob::from_json(&v).and_then(|game| {
-                    let job = Job {
-                        game,
-                        out: PathBuf::from(v["out"].as_str().unwrap_or("out.png")),
-                        spp: v["spp"].as_u64().map(|x| x as u32),
-                        stats: None,
-                        denoise: v["denoise"].as_bool(),
-                        overrides: v.get("overrides").filter(|o| !o.is_null()).cloned(),
-                        camera: v.get("camera").filter(|c| !c.is_null()).cloned(),
-                        preset: v["preset"].as_str().map(String::from),
-                        time: v["time"].as_f64().map(|t| t as f32),
-                        size: (v["width"].as_u64().map(|x| x as u32), v["height"].as_u64().map(|x| x as u32)),
-                        hdr: v["hdr"].as_str().map(PathBuf::from),
-                        signals: v["signals"].as_str().map(PathBuf::from),
-                        passes: None,
-                        transparent: false,
-                background_light: true,
-                        cycles_film: None,
-                        motion: None,
-                lightgroups: vec![],
-                light_paths: false,
-                    };
-                    // (A `live` job asks for the real-time renderer, which this build does not have.)
-                    match v["live"].as_u64() {
-                        Some(_) => Err(anyhow!("live: not supported (the offline core has no real-time renderer)")),
-                        None => render(&g, &job, &presets, init_ms, &mut hosts),
-                    }
-                });
-                init_ms = 0.0;
-                match res {
-                    Ok(s) => println!("{}", serde_json::json!({ "id": v["id"], "ok": true, "stats": s })),
+                let v: serde_json::Value = match serde_json::from_str(&line) {
+                    Ok(v) => v,
                     Err(e) => {
-                        let missing = e.downcast_ref::<MissingFiles>().map(|m| m.0.clone());
-                        println!("{}", serde_json::json!({ "id": v["id"], "ok": false, "error": format!("{e:#}"), "missing": missing }));
+                        println!("{}", serde_json::json!({ "id": null, "ok": false, "error": e.to_string() }));
+                        continue;
                     }
-                }
+                };
+                let result = match v.get("op") {
+                    None => device().and_then(|gpu| game_request(&v, gpu, &presets, std::mem::take(&mut init_ms), &mut hosts)),
+                    Some(op) => (|| {
+                        let args: PackOptions = serde_json::from_value(v.clone())?;
+                        match op.as_str() {
+                            Some("pack-info") => {
+                                let frames: Vec<u32> = serde_json::from_value(v["frames"].clone())?;
+                                Ok(serde_json::json!({ "info": pack_infos(&args, &frames, &presets, None, None)? }))
+                            }
+                            Some("render-pack") => {
+                                let stats = render_pack(args, &presets, Some((device(), init_ms)))?;
+                                init_ms = 0.0;
+                                Ok(serde_json::json!({ "stats": stats }))
+                            }
+                            _ => Err(anyhow!("不认识的作业 op：{op}")),
+                        }
+                    })(),
+                };
+                let mut reply = match result {
+                    Ok(mut reply) => { reply["ok"] = true.into(); reply }
+                    Err(e) => {
+                        let mut reply = match e.downcast_ref::<pack::PackError>() {
+                            Some(pe) => pe.json(),
+                            None => serde_json::json!({ "error": format!("{e:#}") }),
+                        };
+                        if v.get("op").is_none() {
+                            reply["missing"] = serde_json::json!(e.downcast_ref::<MissingFiles>().map(|m| &m.0));
+                        }
+                        reply["ok"] = false.into();
+                        reply
+                    }
+                };
+                reply["id"] = v["id"].clone();
+                println!("{reply}");
             }
         }
         // 北冥：`as-size --blas N,N,… [--instances K]`：每个数是一个 BLAS 的三角形数，问驱动这些 BLAS 与 K 个实例的 TLAS 占多少
@@ -361,6 +372,37 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn game_request(v: &serde_json::Value, g: &gpu::Gpu, presets: &Path, init_ms: f64, hosts: &mut Hosts) -> Result<serde_json::Value> {
+    let game = GameJob::from_json(v)?;
+    let job = Job {
+        game,
+        out: PathBuf::from(v["out"].as_str().unwrap_or("out.png")),
+        kernel_seed: None,
+        spp: v["spp"].as_u64().map(|x| x as u32),
+        stats: None,
+        denoise: v["denoise"].as_bool(),
+        overrides: v.get("overrides").filter(|o| !o.is_null()).cloned(),
+        camera: v.get("camera").filter(|c| !c.is_null()).cloned(),
+        preset: v["preset"].as_str().map(String::from),
+        time: v["time"].as_f64().map(|t| t as f32),
+        size: (v["width"].as_u64().map(|x| x as u32), v["height"].as_u64().map(|x| x as u32)),
+        hdr: v["hdr"].as_str().map(PathBuf::from),
+        signals: v["signals"].as_str().map(PathBuf::from),
+        passes: None,
+        transparent: false,
+        background_light: true,
+        cycles_film: None,
+        motion: None,
+        lightgroups: vec![],
+        light_paths: false,
+    };
+    // (A `live` job asks for the real-time renderer, which this build does not have.)
+    match v["live"].as_u64() {
+        Some(_) => Err(anyhow!("live: not supported (the offline core has no real-time renderer)")),
+        None => Ok(serde_json::json!({ "stats": render(g, &job, presets, init_ms, hosts)? })),
+    }
 }
 
 /// 北冥：`fncheck-host <函数标识>`：宿主一侧照 Cycles 移植的函数（`pixel_filter`），协议同函数级比对外壳的标准答案程序
@@ -405,60 +447,120 @@ fn fncheck_host(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// 北冥：`pack-info`、`render-pack`。参数出值域报 usage.bad-argument；场景包的毛病由 pack.rs 报带错误码的 `PackError`。
-fn pack_command(cmd: &str, args: &[String], presets: &Path) -> Result<()> {
-    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    let usage = |at: &str, m: String| -> anyhow::Error { pack::PackError { code: pack::BAD_ARGUMENT, at: at.into(), message: m }.into() };
-    let num = |name: &str| -> Result<Option<u32>> { flag(name).map(|s| s.parse::<u32>().map_err(|_| usage(name, format!("{s:?} 不是非负整数")))).transpose() };
-    let dir = PathBuf::from(args.get(2).filter(|a| !a.starts_with('-')).ok_or_else(|| usage("", "要给场景包目录".into()))?);
-    let frame = num("--frame")?.unwrap_or(0) as usize;
-    let size = (num("--width")?.unwrap_or(1280), num("--height")?.unwrap_or(720));
-    if size.0 == 0 || size.1 == 0 {
-        return Err(usage("--width", "画面的宽和高都要大于 0".into()));
-    }
-    let overrides: Option<serde_json::Value> = flag("--override").map(|s| serde_json::from_str(&s)).transpose()?;
-    // 北冥：像素滤波、夹取、滤光泽（CyclesFilm）。不给就是盒式宽 1、不夹、不滤
-    let real = |name: &str, lo: f32, hi: f32, default: f32| -> Result<f32> {
-        let Some(s) = flag(name) else { return Ok(default) };
-        match s.parse::<f32>() {
-            Ok(v) if v >= lo && v <= hi => Ok(v),
-            _ => Err(usage(name, format!("{s:?} 不是 [{lo}, {hi}] 里的数"))),
+/// 两种入口先解成同一份参数；默认值、取值范围与场景构建只在执行处判一次。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PackOptions {
+    pack: PathBuf,
+    frame: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    spp: Option<u32>,
+    seed: Option<u64>,
+    denoise: Option<bool>,
+    out: Option<PathBuf>,
+    passes: Option<PathBuf>,
+    hdr: Option<PathBuf>,
+    signals: Option<PathBuf>,
+    preset: Option<String>,
+    #[serde(rename = "override")]
+    overrides: Option<serde_json::Value>,
+    pixel_filter: Option<String>,
+    filter_width: Option<f32>,
+    clamp_direct: Option<f32>,
+    clamp_indirect: Option<f32>,
+    filter_glossy: Option<f32>,
+    #[serde(default)]
+    light_paths: bool,
+    #[serde(skip)]
+    stats: Option<PathBuf>,
+}
+
+fn usage(at: &str, message: String) -> anyhow::Error {
+    pack::PackError { code: pack::BAD_ARGUMENT, at: at.into(), message }.into()
+}
+
+impl PackOptions {
+    fn size(&self) -> Result<(u32, u32)> {
+        let size = (self.width.unwrap_or(1280), self.height.unwrap_or(720));
+        if size.0 == 0 || size.1 == 0 {
+            return Err(usage("--width", "画面的宽和高都要大于 0".into()));
         }
-    };
-    let kind = match flag("--pixel-filter") {
-        None => beiming_core_path::pixel_filter::FilterType::Box,
-        Some(s) => beiming_core_path::pixel_filter::FilterType::parse(&s).ok_or_else(|| usage("--pixel-filter", format!("{s:?} 不是 box、gaussian、blackman-harris")))?,
-    };
-    let width = real("--filter-width", 0.01, 10.0, 1.0)?;
-    let times3 = |v: f32| if v == 0.0 { 0.0 } else { v * 3.0 };
-    let glossy = real("--filter-glossy", 0.0, 10.0, 0.0)?;
-    let film = CyclesFilm {
-        filter_table: gpu::KernelFilterTable::new(kind, width),
-        sample_clamp_direct: times3(real("--clamp-direct", 0.0, 1e8, 0.0)?),
-        sample_clamp_indirect: times3(real("--clamp-indirect", 0.0, 1e8, 0.0)?),
-        filter_glossy: if glossy == 0.0 { 0.0 } else { 1.0 / glossy },
-    };
-    let light_paths = args.iter().any(|a| a == "--light-paths");
-    if light_paths && flag("--passes").is_none() {
-        return Err(usage("--light-paths", "光路通道随 --passes 出层，要同时给 --passes DIR".into()));
+        Ok(size)
     }
-    let t_total = Instant::now();
-    let p = pack::load(&dir)?;
-    if cmd == "pack-info" {
-        let load_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+
+    fn film(&self) -> Result<CyclesFilm> {
+        let real = |name: &str, value: Option<f32>, lo: f32, hi: f32, default: f32| {
+            let v = value.unwrap_or(default);
+            if (lo..=hi).contains(&v) { Ok(v) } else { Err(usage(name, format!("{v} 不是 [{lo}, {hi}] 里的数"))) }
+        };
+        let name = self.pixel_filter.as_deref().unwrap_or("box");
+        let kind = beiming_core_path::pixel_filter::FilterType::parse(name)
+            .ok_or_else(|| usage("--pixel-filter", format!("{name:?} 不是 box、gaussian、blackman-harris")))?;
+        let width = real("--filter-width", self.filter_width, 0.01, 10.0, 1.0)?;
+        let glossy = real("--filter-glossy", self.filter_glossy, 0.0, 10.0, 0.0)?;
+        if self.light_paths && self.passes.is_none() {
+            return Err(usage("--light-paths", "光路通道随 --passes 出层，要同时给 --passes DIR".into()));
+        }
+        Ok(CyclesFilm {
+            filter_table: gpu::KernelFilterTable::new(kind, width),
+            sample_clamp_direct: real("--clamp-direct", self.clamp_direct, 0.0, 1e8, 0.0)? * 3.0,
+            sample_clamp_indirect: real("--clamp-indirect", self.clamp_indirect, 0.0, 1e8, 0.0)? * 3.0,
+            filter_glossy: if glossy == 0.0 { 0.0 } else { 1.0 / glossy },
+        })
+    }
+}
+
+fn pack_command(cmd: &str, argv: &[String], presets: &Path) -> Result<()> {
+    let flag = |name: &str| argv.iter().position(|a| a == name).and_then(|i| argv.get(i + 1)).cloned();
+    let integer = |name: &str, s: &str| s.parse::<u32>().map_err(|_| usage(name, format!("{s:?} 不是非负整数")));
+    let num = |name: &str| flag(name).map(|s| integer(name, &s)).transpose();
+    let real = |name: &str| flag(name).map(|s| s.parse::<f32>().map_err(|_| usage(name, format!("{s:?} 不是数")))).transpose();
+    let args = PackOptions {
+        pack: PathBuf::from(argv.get(2).filter(|a| !a.starts_with('-')).ok_or_else(|| usage("", "要给场景包目录".into()))?),
+        frame: num("--frame")?, width: num("--width")?, height: num("--height")?, spp: num("--spp")?,
+        seed: None, denoise: argv.iter().any(|a| a == "--no-denoise").then_some(false),
+        out: flag("-o").map(PathBuf::from), passes: flag("--passes").map(PathBuf::from),
+        hdr: flag("--hdr").map(PathBuf::from), signals: flag("--signals").map(PathBuf::from),
+        preset: flag("--preset"), overrides: flag("--override").map(|s| serde_json::from_str(&s)).transpose()?,
+        pixel_filter: flag("--pixel-filter"), filter_width: real("--filter-width")?,
+        clamp_direct: real("--clamp-direct")?, clamp_indirect: real("--clamp-indirect")?, filter_glossy: real("--filter-glossy")?,
+        light_paths: argv.iter().any(|a| a == "--light-paths"), stats: flag("--stats").map(PathBuf::from),
+    };
+    if cmd == "render-pack" {
+        println!("{}", render_pack(args, presets, None)?);
+    } else {
+        let frames = match flag("--frames") {
+            None => vec![args.frame.unwrap_or(0)],
+            Some(list) => list.split(',').map(|s| integer("--frames", s)).collect::<Result<Vec<_>>>()?,
+        };
+        for info in pack_infos(&args, &frames, presets, flag("--record").as_deref(), num("--upload")?)? {
+            println!("{info}");
+        }
+    }
+    Ok(())
+}
+
+fn pack_infos(args: &PackOptions, frames: &[u32], presets: &Path, record: Option<&str>, upload: Option<u32>) -> Result<Vec<serde_json::Value>> {
+    let size = args.size()?;
+    args.film()?; // 单帧 pack-info 也校验命令行给的成像参数。
+    let t = Instant::now();
+    let p = pack::load(&args.pack)?;
+    let mut load_ms = t.elapsed().as_secs_f64() * 1000.0;
+    frames.iter().map(|&k| {
+        let frame = k as usize;
         let t = Instant::now();
-        let b = pack::build(&p, frame, size, flag("--preset").as_deref(), presets, overrides.as_ref())?;
+        let b = pack::build(&p, frame, size, args.preset.as_deref(), presets, args.overrides.as_ref())?;
         let build_ms = t.elapsed().as_secs_f64() * 1000.0;
-        if let Some(out) = flag("--record") {
-            std::fs::write(&out, serde_json::to_vec_pretty(&pack::record(&p, frame, &b))?)?;
+        if let Some(out) = record {
+            std::fs::write(out, serde_json::to_vec_pretty(&pack::record(&p, frame, &b))?)?;
         }
         let mut info = pack::info(&p, frame, &b);
         info["timings_ms"] = serde_json::json!({ "load_ms": load_ms, "build_ms": build_ms });
-        // 北冥：`--upload N`：同一个进程里把第 frame 帧起的 N 帧逐帧建场景、整理三角形、传上显卡（含加速结构），不渲；
-        // 每帧一行分段秒数（打包秒数 = 建场景 + 整理 + 上传），给规模与跨帧复用量时间
-        if let Some(n) = num("--upload")? {
+        load_ms = 0.0;
+        if let Some(n) = upload {
             if n == 0 || frame + n as usize > p.count {
-                return Err(usage("--upload", format!("要 1 到 {} 帧", p.count - frame)).into());
+                return Err(usage("--upload", format!("要 1 到 {} 帧", p.count - frame)));
             }
             let t0 = Instant::now();
             let mut g = gpu::Gpu::new()?;
@@ -467,7 +569,7 @@ fn pack_command(cmd: &str, args: &[String], presets: &Path) -> Result<()> {
             let mut rows = vec![];
             for k in frame..frame + n as usize {
                 let t = Instant::now();
-                let b = pack::build(&p, k, size, flag("--preset").as_deref(), presets, overrides.as_ref())?;
+                let b = pack::build(&p, k, size, args.preset.as_deref(), presets, args.overrides.as_ref())?;
                 let mut timings: Vec<(String, f64)> = vec![("build_ms".into(), t.elapsed().as_secs_f64() * 1000.0)];
                 let mut sc = b.scene;
                 let prep = prepare(&g, &mut sc, &mut timings);
@@ -478,46 +580,60 @@ fn pack_command(cmd: &str, args: &[String], presets: &Path) -> Result<()> {
             }
             info["upload"] = serde_json::json!({ "adapter": g.adapter_info.name, "hwrt": g.hwrt, "gpu_init_ms": init_ms, "frames": rows });
         }
-        println!("{info}");
-        return Ok(());
-    }
-    let t0 = Instant::now();
-    let g = gpu::Gpu::new()?;
-    let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(info)
+    }).collect()
+}
+
+fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu>, f64)>) -> Result<serde_json::Value> {
+    let size = args.size()?;
+    let film = args.film()?;
+    let frame = args.frame.unwrap_or(0) as usize;
+    let t_total = Instant::now();
+    // 清单没有钉住各个数据文件的摘要；每次重读，才能看到原目录里重新导出的包。
+    let p = pack::load(&args.pack)?;
+    let cold;
+    let (g, init_ms) = match warm {
+        Some((gpu, ms)) => (gpu?, ms),
+        None => {
+            let t = Instant::now();
+            cold = gpu::Gpu::new()?;
+            (&cold, t.elapsed().as_secs_f64() * 1000.0)
+        }
+    };
     let t = Instant::now();
-    let b = pack::build(&p, frame, size, flag("--preset").as_deref(), presets, overrides.as_ref())?;
+    let b = pack::build(&p, frame, size, args.preset.as_deref(), presets, args.overrides.as_ref())?;
     let motion = pack::motion_step(&p, frame, size, &b)?;
     let timings = vec![("gpu_init_ms".into(), init_ms), ("pack_ms".into(), t.elapsed().as_secs_f64() * 1000.0)];
     let job = Job {
         // （场景来自场景包，不来自游戏脚本：`finish` 不读 `game`）
-        game: GameJob { bundle: dir.clone(), runtime: None, assets: dir.clone(), room: String::new(), seed: None, state: None, seq: 0 },
-        out: PathBuf::from(flag("-o").unwrap_or_else(|| "out.png".into())),
-        spp: num("--spp")?,
-        stats: flag("--stats").map(PathBuf::from),
-        denoise: if args.iter().any(|a| a == "--no-denoise") { Some(false) } else { None },
-        overrides,
+        game: GameJob { bundle: args.pack.clone(), runtime: None, assets: args.pack.clone(), room: String::new(), seed: None, state: None, seq: 0 },
+        out: args.out.unwrap_or_else(|| "out.png".into()),
+        spp: args.spp,
+        kernel_seed: args.seed,
+        stats: args.stats,
+        denoise: args.denoise,
+        overrides: args.overrides,
         camera: None,
-        preset: flag("--preset"),
+        preset: args.preset,
         time: None,
         size: (Some(size.0), Some(size.1)),
-        hdr: flag("--hdr").map(PathBuf::from),
-        signals: flag("--signals").map(PathBuf::from),
-        passes: flag("--passes").map(PathBuf::from),
+        hdr: args.hdr,
+        signals: args.signals,
         transparent: !p.world_visible,
         // 场景包的世界恒是常量颜色：照 Cycles 关掉背景灯（见 Job::background_light）
         background_light: false,
         cycles_film: Some(film),
         motion,
-        lightgroups: if args.iter().any(|a| a == "--passes") { p.lightgroups() } else { vec![] },
-        light_paths,
+        lightgroups: if args.passes.is_some() { p.lightgroups() } else { vec![] },
+        passes: args.passes,
+        light_paths: args.light_paths,
     };
-    let mut stats = finish(&g, b.scene, &job, init_ms, timings, t_total)?;
+    let mut stats = finish(g, b.scene, &job, init_ms, timings, t_total)?;
     stats["pack"] = serde_json::json!({ "id": p.id, "frame": frame, "frames": p.count });
     if let Some(f) = &job.stats {
         std::fs::write(f, serde_json::to_vec_pretty(&stats)?)?;
     }
-    println!("{}", serde_json::to_string(&stats)?);
-    Ok(())
+    Ok(stats)
 }
 
 /// 北冥：`--passes DIR` 出的层。每个通道一个文件、没有文件头、行主序（行从上到下，像素从左到右，一个像素里各分量挨着）、
@@ -694,7 +810,7 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
         override_camera(&mut sc.camera, c)?;
     }
 
-    let prep = prepare(g, &mut sc, &mut timings);
+    let prep = beiming_core_path::prepare_with_seed(g.hwrt, &mut sc, &mut timings, job.kernel_seed);
     let preset = sc.preset.clone();
     let spp = job.spp.unwrap_or(preset.native.spp);
     let mut params = prep.params;

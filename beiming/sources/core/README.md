@@ -1,6 +1,6 @@
 # sources/core/：核心帧源
 
-照帧源接口契约（`beiming/kernel/contracts/source/`）出帧的路径追踪帧源。渲染器是 [path/](path/README.md) 里的内核 `core-render`；宿主是 node 这一侧的 `source.mjs`：每次 `render` 起一次 `core-render render-pack --passes` 从场景包出层，每帧元数据直接读场景包算。只进看板、不出成片。
+照帧源接口契约（`beiming/kernel/contracts/source/`）出帧的路径追踪帧源。渲染器是 [path/](path/README.md) 里的内核 `core-render`；宿主是 node 这一侧的 `source.mjs`：每个帧源在第一次请求场景包时启动一个 `core-render serve`，后续镜头与帧依次复用它的显卡设备、着色器管线和几何加速结构，每帧元数据直接读场景包算。只进看板、不出成片。
 
 | 文件 | 管什么 |
 |---|---|
@@ -61,12 +61,12 @@ await s.close(); await src.stop();
 | 声明的 `spp` 超过这一档的上限 `SPP_MAX`（草稿档是终稿档的默认采样数 64） | `contract.over-budget` |
 | 声明的 `maxWallMs` 超过这一档的上限 `WALL_MAX`（草稿档 10 分钟：核心作业不被终渲抢占，这个数就是终渲最多被一个核心作业挡住的时间；渲不完的拆成几个作业排队） | `contract.over-budget` |
 | 镜头生效的每像素采样数（取值次序同 `planRender`）超过声明的 `spp` | `contract.over-budget` |
-| 场景包在要渲的某一帧上画出来的三角形数（`core-render pack-info --frame k` 那一行统计的 `triangles`）超过 `maxTriangles` | `contract.over-budget` |
+| 场景包在要渲的某一帧上画出来的三角形数（同一个包一次 `core-render pack-info --frames a,b,c`，取对应帧的 `triangles`）超过 `maxTriangles` | `contract.over-budget` |
 | 一次准入里全部 `pack-info` 加起来超过 `ADMIT_MS`（5 秒：准入在 HTTP 处理里同步跑，这就是一次提交最多挡住服务端多久；`pack-info` 只读清单与网格计数、不碰显卡，小包几毫秒） | `contract.over-budget` |
 
 草稿档的核验作业（`verify`）片子里有核心镜头时也进 `core` 道，但不要求声明预算、不过上表的准入：墙钟取这一档的上限 `WALL_MAX`，由服务端填进作业记录。终渲档的核验作业片子里有核心镜头时，在入队之前就拒（`contract.unsupported-mode`），不进 `core` 道：这一档没有墙钟上限，进了不被抢占的 `core` 道就可能没有时限地挡住同卡的终渲（[调度器的道](../../jobs/DETAILS.md#调度器的道)）。
 
-作业跑起来以后，帧源起的每个 `core-render` 进程（`pack-info`、`render-pack`）都由 `beiming/jobs` 的 `runWithWatchdog` 管：独立进程组、受管进程树。出片链起帧源时带上作业声明的 `maxWallMs`（`startSource({ bin, maxWallMs })`，从起帧源算起），到点先 SIGTERM、过 150 ms 宽限 SIGKILL 整棵进程树，报 `timeout.budget`；只杀这个作业名下的进程，同一块卡上别的作业不受影响。显卡租约由作业拿：走调度器的 `core` 道（[调度器的道](../../jobs/DETAILS.md#调度器的道)），同一块卡上同时只跑一个核心作业，第二个排队，前一个被杀、还了租约才开跑。核对：`beiming/api/core-source.test.mjs` 用一个收到 SIGTERM 不退出、还起了孙进程的假渲染程序，声明 1 秒（把「声明 10 秒、到 10 秒被杀」按 1/10 缩放），到点被杀、两个进程都不在了，排队的核心作业和并发的草稿照常完成。
+作业跑起来以后，帧源把 `pack-info` 与 `render-pack` 请求串行发给同一个 `serve`。进程由 `beiming/jobs` 的看门狗登记为受管进程树。坏包只让本次请求失败；进程意外退出后，下次请求在作业剩余预算内重启。出片链起帧源时带上作业声明的 `maxWallMs`（`startSource({ bin, maxWallMs })`，从起帧源算起），到点先 SIGTERM、过 150 ms 宽限 SIGKILL 整棵进程树，报 `timeout.budget`；只杀这个作业名下的进程，同一块卡上别的作业不受影响。显卡租约由作业拿：走调度器的 `core` 道（[调度器的道](../../jobs/DETAILS.md#调度器的道)），同一块卡上同时只跑一个核心作业，第二个排队，前一个被杀、还了租约才开跑。`source.test.mjs` 用挂起的常驻进程核对超时后根进程与孙进程均退出，再从新作业出帧。
 
 `usage.budget-required`、`contract.over-budget`、`timeout.budget` 已登记进错误码表（`errors.json`），由帧源接口契约 5.15 点名（两份契约因此升到 `0.2.0-draft`）：服务端的失败信封、诊断和作业结论里报的就是码本身。同一节还登记了 `env.lib-mismatch`（本机动态库的 sha256 和钉住的不同）：核心渲染程序链接 OIDN 的构建档在库对不上时报它（`chassis/build.mjs` 的 `verifyOidnLibs`）。
 
@@ -76,7 +76,7 @@ await s.close(); await src.stop();
 - 相机：`world` 是场景包相机表的 `mat16`，`proj` 照每帧元数据契约 5.1 从 `fovY`、清单的 `near`、`far` 和输出尺寸算；相机表带景深两列时带 `focusDist`、`fstop`、`sensorHeightM`。
 - 实体：这一帧画出来的实体（实例矩阵左上 3×3 行列式不为 0）逐顶点投影，算 `bbox2d`、`bbox3d`、`pxArea`、`depth`（算式与页面宿主共用 `../../host/page/measure.js`，同样不做近裁剪面的裁剪：跨到相机后面的实体 `bbox2d` 不对）。`visible` 写 `null`（场景包里没有角色）。
 - `lights`、`stats.noise` 写 `null`，在能力声明的 `metaNull` 里；`texts` 是空数组。
-- 镜头种子照实写进 `seed`，也就是内核采样用的种子（起 core-render 时设 `THREERT_SEED`，外层环境里的 `THREERT_SEED`、`THREERT_HWRT` 不传下去）。
+- 镜头种子照实写进 `seed`，也就是内核采样用的种子（每次随 `render-pack` 请求传 `seed`，外层环境里的 `THREERT_SEED`、`THREERT_HWRT` 不传下去）。
 
 ## 确定性与一致性探针
 

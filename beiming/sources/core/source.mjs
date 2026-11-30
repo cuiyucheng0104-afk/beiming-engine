@@ -1,18 +1,18 @@
 // 核心帧源对上层的接口（帧源接口契约 3.2 的 caps、open 与会话的 manifest、render、query、close）。宿主是 node 这一侧：
-// 每次 render 起一次渲染程序 core-render render-pack，从场景包出层；元数据（相机、实体的包围盒与深度范围、场景查询）在这里
+// 同一个 core-render serve 按请求从场景包出层；元数据（相机、实体的包围盒与深度范围、场景查询）在这里
 // 直接读场景包算，不问渲染器。镜头条目是 build-script 模式，entry 指向场景包（目录或它的 pack.json，相对片子描述所在的目录）。
 // 只进看板、不出成片：env.tier 是 final 时 open 报错。装载之前的判定（宿主、作者模式、锁、卡、资产、叠加层）和场景查询的写法
 // 与 three 帧源共用 ../three/plan.mjs；元数据的算式与页面宿主共用 ../../host/page/measure.js。
 import { spawnSync } from 'node:child_process';
-import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import process from 'node:process';
+import { createInterface } from 'node:readline';
 import { answerQuery, clipStats, lumaStats, measureEntity } from '../../host/page/measure.js';
-import { killProcessTree, runWithWatchdog } from '../../jobs/watchdog.mjs';
+import { createJobWatchdog, killProcessTree, processIsAlive } from '../../jobs/watchdog.mjs';
 import { renderingOf } from '../../kernel/eval/input.mjs';
 import { SourceError, declared, planFrame, planOpen, planQuery } from '../three/plan.mjs';
 import { HOST, LIGHT_PATHS, caps } from './caps.mjs';
@@ -47,41 +47,99 @@ export function findRenderer() {
   throw new SourceError('env.missing-tool', `没有编好的渲染程序 core-render（${basename(bin)}）：先用 chassis/build.mjs 的 buildRenderer 编一份（要 cargo），或设 BEIMING_CORE_RENDER 指向编好的程序`);
 }
 
-const lastJson = (text) => JSON.parse(text.trim().split('\n').at(-1));
+const packError = (e) => new SourceError(e.code, `场景包 ${e.at}：${e.message}`);
+function rendererEnv() {
+  const { THREERT_SEED: _s, THREERT_HWRT: _h, ...env } = process.env;
+  return env;
+}
 /** core-render 退出码不是 0：stderr 最后一行是 {"error":{code,at,message}} 就报那个码，否则原样报错 */
 function failure(stderr, cmd, code) {
   const lines = stderr.trim().split('\n');
   let e;
   try { e = JSON.parse(lines.at(-1)).error; } catch { /* 不是带码的错 */ }
-  return e?.code ? new SourceError(e.code, `场景包 ${e.at}：${e.message}`) : new Error(`core-render ${cmd} 退出码 ${code}：${lines.slice(-5).join('\n')}`);
+  return e?.code ? packError(e) : new Error(`core-render ${cmd} 退出码 ${code}：${lines.slice(-5).join('\n')}`);
 }
 
-/** 起一次 core-render；退出码不是 0 时，stderr 最后一行是 {"error":{code,at,message}} 就报那个码，否则原样报错。
- *  给了 seed 时内核的种子就是它（THREERT_SEED），外层环境里的 THREERT_SEED、THREERT_HWRT 不传下去。
- *  进程由 jobs 的看门狗管（受管进程树）：给了 deadline（performance.now() 的毫秒）时，到点先 SIGTERM、过宽限 SIGKILL 整棵进程树，
- *  报 timeout.budget。显卡租约由作业拿（调度器的 core 道），这里不另要。procs 是帧源的在跑进程集合，stop 时照它收 */
-async function run(bin, args, seed, deadline, procs) {
-  const { THREERT_SEED: _s, THREERT_HWRT: _h, ...env } = process.env;
-  if (seed !== undefined) env.THREERT_SEED = String(seed);
-  const frameTimeoutMs = deadline === undefined ? undefined : Math.min(2 ** 31 - 1, Math.max(1, Math.ceil(deadline - performance.now())));
+const budgetError = (e) => Object.assign(new SourceError('timeout.budget', 'timeout.budget：核心作业用完了声明的墙钟预算 maxWallMs'), { killed: e?.killed ?? [], survivors: e?.survivors ?? [] });
+
+/** 看门狗从进程启动管到退出，握手、两次请求之间的空闲都算进同一个作业的墙钟预算。 */
+function serve(bin, deadline) {
+  const left = deadline === undefined ? undefined : Math.ceil(deadline - performance.now());
+  if (left <= 0) throw budgetError();
+  const watchdog = createJobWatchdog({ quotas: left === undefined ? {} : { frameTimeoutMs: Math.min(2 ** 31 - 1, left) } });
+  let child;
   try {
-    return await runWithWatchdog({ quotas: frameTimeoutMs === undefined ? {} : { frameTimeoutMs } }, ({ watchdog }) => watchdog.runFrame(0, () => new Promise((ok, fail) => {
-      const child = watchdog.spawnManaged(bin, [...args, '--presets', PRESETS], { stdio: ['ignore', 'pipe', 'pipe'], env });
-      procs.add(child);
-      const out = [], err = [];
-      child.stdout.on('data', (b) => out.push(b));
-      child.stderr.on('data', (b) => err.push(b));
-      child.on('error', fail);
-      child.on('close', (code, signal) => {
-        procs.delete(child);
-        if (code === 0) return ok(lastJson(Buffer.concat(out).toString('utf8')));
-        fail(failure(Buffer.concat(err).toString('utf8'), args[0], code ?? signal));
-      });
-    })));
-  } catch (e) {
-    if (e?.code !== 'timeout.frame') throw e;
-    throw Object.assign(new SourceError('timeout.budget', `timeout.budget：核心作业用完了声明的墙钟预算 maxWallMs，core-render ${args[0]} 的进程树已被杀`), { killed: e.killed, survivors: e.survivors });
-  }
+    child = watchdog.spawnManaged(bin, ['serve', '--presets', PRESETS], { stdio: 'pipe', env: rendererEnv() });
+  } catch (e) { watchdog.close(); throw e; }
+
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
+  let stderr = '', closed = false, ready = false, id = 0;
+  child.stderr.setEncoding('utf8').on('data', (s) => { stderr = (stderr + s).slice(-4096); });
+  // 写管道先报 EPIPE 时也等退出诊断；作业错误则由 stdout 的那一行交回。
+  child.stdin.on('error', () => {});
+  const processGroup = process.platform !== 'win32';
+  const killTree = () => killProcessTree(child.pid, { processGroup });
+  const gone = new Promise((resolve, reject) => {
+    child.once('exit', () => {
+      // 组长崩溃时孙进程可能还持有管道，先收掉它才能等到 close。
+      if (!watchdog.violation && processGroup && processIsAlive(child.pid, { processGroup })) {
+        try { killTree(); } catch (e) {
+          reject(e);
+          child.stdout.destroy();
+          child.stderr.destroy();
+        }
+      }
+    });
+    child.once('close', (code, signal) => {
+      closed = true;
+      resolve(failure(stderr, 'serve', code ?? signal));
+    });
+  });
+  // 有些命令行调用方只关会话。空闲的管道允许宿主正常退出，EOF 会结束 serve；在途请求由 guard 保活。
+  child.unref();
+  for (const pipe of child.stdio) pipe.unref();
+  const lifetime = left === undefined ? gone : watchdog.runFrame(0, () => gone);
+  lifetime.catch(() => {}).finally(() => watchdog.close());
+
+  const read = async () => {
+    const line = await lines.next();
+    if (line.done) throw await gone;
+    return JSON.parse(line.value);
+  };
+  const stop = async () => {
+    if (!closed) {
+      if (!watchdog.violation && child.exitCode === null && child.signalCode === null) {
+        killTree();
+        watchdog.close(); // 主动停止已发出，等退出期间不再触发墙钟超时。
+      }
+      child.ref();
+      await gone;
+    }
+  };
+  return {
+    get exited() { return closed || child.exitCode !== null || child.signalCode !== null; },
+    stop,
+    async request(body) {
+      let reply;
+      try {
+        reply = await watchdog.guard(async () => {
+          if (!ready) {
+            if ((await read()).ready !== true) throw new Error('core-render serve 握手失败');
+            ready = true;
+          }
+          child.stdin.write(JSON.stringify({ ...body, id: ++id }) + '\n');
+          const msg = await read();
+          if (msg.id !== id || typeof msg.ok !== 'boolean') throw new Error('core-render serve 的应答序号或格式错了');
+          return msg;
+        });
+      } catch (e) {
+        await stop();
+        throw e.code === 'timeout.frame' ? budgetError(e) : e;
+      }
+      if (!reply.ok) throw reply.error?.code ? packError(reply.error) : new Error(reply.error);
+      return reply;
+    },
+  };
 }
 
 // ------------------------------------------------------------------------------------------------ 读场景包（只读元数据要的几样）
@@ -208,7 +266,7 @@ const BUDGET_KEYS = { maxTriangles: Number.MAX_SAFE_INTEGER, spp: 2 ** 32 - 1, m
  * 核心作业的准入，入队之前判。budget 是作业声明的 { maxTriangles, spp, maxWallMs }，三项都是正整数（maxWallMs 不超过 2³¹−1）：
  * 缺一项、多一项或值不对报 usage.budget-required。之后报 contract.over-budget 的四种：声明的 spp、maxWallMs 超过这一档的上限（SPP_MAX、WALL_MAX）；
  * 镜头生效的采样数（planRender 的取值次序，这次调用不给 opts）超过声明的 spp；场景包在要渲的帧上画出来的三角形数
- * （core-render pack-info 一行统计里的 triangles，每帧一次）超过 maxTriangles；全部 pack-info 加起来超过 ADMIT_MS 也报这个码。
+ * （core-render pack-info 每帧一行统计里的 triangles，每个包起一次进程）超过 maxTriangles；全部 pack-info 加起来超过 ADMIT_MS 也报这个码。
  * shots 是 [{ shot: 镜头条目, frames: [镜头局部帧号] }]，场景包相对 filmDir；bin 不给时用 findRenderer()（没有报 env.missing-tool）。
  * 交回 { triangles: 各帧里最多的那一帧的三角形数, samples: 生效采样数里最大的 }。
  */
@@ -225,22 +283,37 @@ export function admitBudget({ budget, tier, filmDir, shots, bin }) {
   const c = caps('');
   let triangles = 0, samples = 0;
   const until = performance.now() + ADMIT_MS;
+  const packs = new Map();
   for (const { shot, frames } of shots) {
     const { samples: n } = planRender(c, shot, [1, 1], tier, {}, ['color'], {});
     if (n > budget.spp) throw over(`镜头 ${shot.id} 的每像素采样数是 ${n}，超过声明的 ${budget.spp}`);
     samples = Math.max(samples, n);
     const dir = packDir(filmDir, renderingOf(shot).entry);
-    for (const f of new Set(frames)) {
-      bin ??= findRenderer();
-      const left = Math.ceil(until - performance.now());
-      const r = left > 0 ? spawnSync(bin, ['pack-info', dir, '--frame', String(f), '--presets', PRESETS], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: left, killSignal: 'SIGKILL' }) : null;
-      if (!r || r.error?.code === 'ETIMEDOUT') throw over(`准入的 ${ADMIT_MS} ms 里数不完要渲的帧的三角形（停在镜头 ${shot.id} 第 ${f} 帧）：少渲几帧，或把场景包拆小`);
-      if (r.error) throw r.error.code === 'ENOENT' ? new SourceError('env.missing-tool', `起不了渲染程序 ${basename(bin)}`) : r.error;
-      if (r.status !== 0) throw failure(r.stderr, 'pack-info', r.status ?? r.signal);
-      const info = lastJson(r.stdout);
-      if (info.triangles > budget.maxTriangles) throw over(`镜头 ${shot.id} 第 ${f} 帧场景包画出来 ${info.triangles} 个三角形，超过声明的 ${budget.maxTriangles}`);
-      triangles = Math.max(triangles, info.triangles);
+    if (!packs.has(dir)) packs.set(dir, new Map());
+    const byFrame = packs.get(dir);
+    for (const f of frames) if (!byFrame.has(f)) byFrame.set(f, shot.id);
+  }
+  for (const [dir, byFrame] of packs) {
+    const frames = [...byFrame.keys()];
+    if (!frames.length) continue;
+    bin ??= findRenderer();
+    const left = Math.ceil(until - performance.now());
+    const r = left > 0 ? spawnSync(bin, ['pack-info', dir, '--frames', frames.join(','), '--presets', PRESETS], {
+      stdio: ['ignore', 'pipe', 'pipe'], env: rendererEnv(), encoding: 'utf8', timeout: left, killSignal: 'SIGKILL',
+      maxBuffer: Math.min(2 ** 30, frames.length * 2 ** 20),
+    }) : null;
+    if (!r || r.error?.code === 'ETIMEDOUT' || performance.now() >= until) throw over(`准入的 ${ADMIT_MS} ms 里数不完要渲的帧的三角形（镜头 ${byFrame.get(frames[0])}）：少渲几帧，或把场景包拆小`);
+    if (r.error) throw r.error.code === 'ENOENT' ? new SourceError('env.missing-tool', `起不了渲染程序 ${basename(bin)}`) : r.error;
+    if (r.status !== 0) throw failure(r.stderr, 'pack-info', r.status ?? r.signal);
+    const rows = r.stdout.trim().split('\n');
+    if (rows.length !== frames.length) throw new Error('core-render pack-info 交回的帧数与请求不同');
+    for (const [i, line] of rows.entries()) {
+      const { triangles: n } = JSON.parse(line), f = frames[i];
+      if (!Number.isSafeInteger(n) || n < 0) throw new Error('core-render pack-info 交回的三角形数无效');
+      if (n > budget.maxTriangles) throw over(`镜头 ${byFrame.get(f)} 第 ${f} 帧场景包画出来 ${n} 个三角形，超过声明的 ${budget.maxTriangles}`);
+      triangles = Math.max(triangles, n);
     }
+    if (performance.now() >= until) throw over(`准入的 ${ADMIT_MS} ms 里数不完要渲的帧的三角形`);
   }
   return { triangles, samples };
 }
@@ -260,7 +333,16 @@ export async function startSource({ bin = process.env.BEIMING_CORE_RENDER, maxWa
   }
   // shortcut: 版本是工作树里内核源码的摘要；bin 是从别处给的时它不一定就是这份源码编的
   const CAPS = caps(sourceKey());
-  const procs = new Set();
+  let worker, stopped = false, queue = Promise.resolve();
+  function request(body) {
+    const next = queue.then(() => {
+      if (stopped) throw bad('帧源已经停止');
+      if (!worker || worker.exited) worker = serve(bin, deadline);
+      return worker.request(body);
+    });
+    queue = next.catch(() => {});
+    return next;
+  }
 
   async function open(input, env) {
     const missingEnv = ENV_KEYS.filter((k) => !record(env) || env[k] === undefined);
@@ -270,7 +352,7 @@ export async function startSource({ bin = process.env.BEIMING_CORE_RENDER, maxWa
     const { shot, output } = input, { entry } = renderingOf(shot);
     if (typeof entry !== 'string' || !entry) throw bad('build-script 模式的镜头要写 entry：场景包的目录或它的 pack.json');
     const dir = packDir(env.filmDir, entry);
-    const info = await run(bin, ['pack-info', dir], undefined, deadline, procs);
+    const { info: [info] } = await request({ op: 'pack-info', pack: dir, frames: [0] });
     const frames = shot.out - shot.in;
     if (frames > info.frames) throw bad(`场景包 ${info.id} 只有 ${info.frames} 帧，镜头要 ${frames} 帧`);
     const pack = loadPack(dir);
@@ -300,7 +382,10 @@ export async function startSource({ bin = process.env.BEIMING_CORE_RENDER, maxWa
           const sub = `r${pad(renders++, 3)}-f${pad(f, 4)}`, out = join(resolve(env.workspace), sub);
           await mkdir(out, { recursive: true });
           const [w, h] = plan.size;
-          res = await run(bin, ['render-pack', dir, '--frame', String(f), '--spp', String(plan.samples), '--width', String(w), '--height', String(h), '--no-denoise', '-o', join(out, 'preview.png'), '--passes', out, ...(plan.layers.some((n) => LIGHT_PATHS.includes(n)) ? ['--light-paths'] : [])], locked.seed, deadline, procs);
+          ({ stats: res } = await request({
+            op: 'render-pack', pack: dir, frame: f, spp: plan.samples, width: w, height: h, seed: locked.seed,
+            denoise: false, out: join(out, 'preview.png'), passes: out, lightPaths: plan.layers.some((n) => LIGHT_PATHS.includes(n)),
+          }));
           for (const name of plan.layers) {
             const [file, components] = LAYERS[name];
             layers[name] = { file: `${sub}/${file}`, shape: [h, w, components.length], components, hash: sha256(await readFile(join(out, file))) };
@@ -354,8 +439,9 @@ export async function startSource({ bin = process.env.BEIMING_CORE_RENDER, maxWa
   }
 
   const stop = async () => {
-    // spawnManaged 在 POSIX 上起的是进程组长，整组一起杀
-    for (const child of procs) if (child.pid) killProcessTree(child.pid, { processGroup: process.platform !== 'win32' });
+    stopped = true;
+    await worker?.stop();
+    await queue;
   };
   return { caps: () => structuredClone(CAPS), open, stop };
 }

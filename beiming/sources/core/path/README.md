@@ -78,10 +78,21 @@ BEIMING_CORE_TEST_PACKS=<包目录>[:<包目录>…] node beiming/sources/core/c
 内核除了跑场景脚本，还能直接读场景包契约（`beiming/kernel/contracts/scene-pack/`）的包：`src/pack.rs` 读清单、GLB、实例表与每帧状态表，逐字段校验，选一帧建成内核的场景。
 
 ```sh
-core-render pack-info <包目录> [--frame k] [--record 核对记录.json]       # 不渲，stdout 一行统计（三角形数是从几何文件实际读到的每个网格的三角形数，乘以这一帧画出来的实例）；--record 写场景包核对记录
+core-render pack-info <包目录> [--frame k | --frames a,b,c] [--record 核对记录.json]       # 不渲，包只读一次，stdout 按请求顺序每帧一行统计（三角形数是从几何文件实际读到的每个网格的三角形数，乘以这一帧画出来的实例）；--record 写场景包核对记录
 core-render render-pack <包目录> -o out.png [--frame k] [--spp N] [--width W --height H] [--hdr out.raw] [--no-denoise] [--stats s.json] [--passes 目录 [--light-paths]]
                        [--pixel-filter box|gaussian|blackman-harris] [--filter-width 像素] [--clamp-direct 上限] [--clamp-indirect 上限] [--filter-glossy 模糊]
 ```
+
+`core-render serve --presets <预设目录>` 启动后先输出一行 `ready`，之后每读一行 JSON 就按原样的 `id` 回一行。场景包请求示例（帧号从 0 起）：
+
+```jsonl
+{"id":1,"op":"pack-info","pack":"scene","frames":[2,0,1]}
+{"id":2,"op":"render-pack","pack":"scene","frame":0,"width":640,"height":360,"spp":8,"out":"preview.png","passes":"layers","denoise":false,"seed":7}
+```
+
+`pack-info` 可给 `width`、`height`，成功时 `info` 按请求顺序列出每帧的命令行统计。`render-pack` 成功时 `stats` 与命令行的对象相同，可选的 `hdr`、`signals`、`preset`、`override`、`lightPaths`、`pixelFilter`、`filterWidth`、`clampDirect`、`clampIndirect`、`filterGlossy` 与命令行共用默认值和范围。`seed` 只对这次渲染生效，省略时读 `THREERT_SEED`。内核使用 32 位种子，超过 32 位的无符号整数与冷启环境变量给同一个数一样使用默认种子。第一帧计入 `timings_ms.gpu_init_ms`，后续帧这一项为 0。
+
+成功应答带 `ok: true`。失败应答带 `ok: false`，场景包错误的 `error` 包含 `code`、`at`、`message`，其他错误是文本。进程继续读下一行。每个请求都重新读盘校验场景包，能看到在同一目录重新导出的数据。显卡设备与其缓存保留。没有 `op` 的行沿用游戏作业协议。
 
 - 像素滤波、夹取、滤光泽照 Cycles 的口径（`src/main.rs` 的 `CyclesFilm`），取值范围照 Blender 界面的属性：
   - `--pixel-filter`、`--filter-width`（0.01 到 10 像素）：像素滤波，默认盒式宽 1。不是盒式宽 1 时宿主一侧照 Cycles `scene/film.cpp` 建一张重要性采样表（`src/pixel_filter.rs`），相机射线的像素内偏移拿一个随机数查它（编译开关 `pixel_filter`），每个样本的权重是 1。盒式宽 1 不查表，与不加参数逐位相同。Blender 同步到 Cycles 时盒式强制宽 1（界面上的默认宽度 1.5 只对高斯、Blackman-Harris 起作用），所以参考包的 `pixelFilter: "box"` 就是这里的默认。
@@ -320,7 +331,7 @@ BEIMING_BLENDER=<Blender 4.5 的可执行文件> node -e "import('./beiming/sour
 
 - 改动前（主线，`render-pack` 单帧，镜像件平铺）同一个包同一尺寸：苹果 M5 Pro `pack_ms` 61.5–67.2、`bvh_ms` 23.6–27.9、`upload_ms` 143.8–161.4（其中加速结构 77.0–89.1）。对照选底盘时的探针（[PROVENANCE.md](PROVENANCE.md)「选底盘时的探针读数」，RTX 5090、整机一个顶层实例、单一平材质）：打包上传 0.1175 秒、建树 0.0284 秒。都远在每帧打包 5 秒的信号阈值（[../GATES.md](../GATES.md) 第 1 节）以内。
 - 镜像共用网格：镜像件不再平铺，BLAS 与三角形缓冲各小一截（`tri_blas_mb` 181.1 → 142.5，`tri_data_mb` 200.2 → 157.8，苹果 M5 Pro）。与平铺版同帧同采样（第 0、4 帧，1280×720、16 采样）逐像素比：编号层与「打没打中」每个像素都相同；深度不逐位相同的像素第 0 帧 16132 个、第 4 帧 15338 个（全画面 921600 个），全部落在 23 个镜像件上，非镜像件上一个都没有：镜像件改走实例以后交点在模型空间求（与 Cycles 不烘变换的物体一样），t 的舍入与世界坐标里求的不同。相对差的分布（苹果 M5 Pro，第 0 帧 / 第 4 帧）：中位数 9.6e-8 / 1.75e-7，99% 分位 7.2e-7 / 7.4e-7，超过 1e-6 的 72 / 61 个，最大 6.98e-6 / 4.17e-5。同一个包换成不取反的内核，深度与取反的逐位相同（取反不改交点）。颜色平均每通道差 3e-7 到 5e-7。RTX 5090 上同样比：编号层与命中逐像素相同；深度不逐位相同的 14965 / 14275 个，全在镜像件上，相对差中位数 9.4e-8 / 9.4e-8、99% 分位 7.0e-7 / 5.4e-7、最大 6.9e-6 / 2.5e-5。判法：「逐像素命中一致」只看编号层与打没打中，两台都相同；深度是舍入级的差，照实记，不进判断。
-- BLAS 跨帧复用：键是分组号（网格另记一个号）、建法（快建还是快追）、各段三角形数与是否不透明、各段顶点字节的 SHA-256；键相同就用上一次上传建好的，只建新的，每次上传之后只留这一次用到的。场景包的网格都在模型空间，动的只是实例矩阵，所以第 1 帧起 130 个 BLAS 全部复用、一个不建。只在一个进程里连续上传时起作用（`pack-info --upload`、`serve`）：出片链现在每帧起一次 `render-pack`，用不上。库测试 `blases_are_reused_across_uploads`（要显卡）守着：再传一次全部复用、画面逐位相同；挪动一块之后那一组重建，画面与新开一个 `Gpu` 渲的逐位相同。
+- BLAS 跨帧复用：键是分组号（网格另记一个号）、建法（快建还是快追）、各段三角形数与是否不透明、各段顶点字节的 SHA-256；键相同就用上一次上传建好的，只建新的，每次上传之后只留这一次用到的。场景包的网格都在模型空间，动的只是实例矩阵，所以第 1 帧起 130 个 BLAS 全部复用、一个不建。出片链通过常驻的 `core-render serve` 连续渲帧，后续帧的几何键相同时复用 BLAS。`pack-info --upload` 也走同一套跨帧复用。库测试 `blases_are_reused_across_uploads`（要显卡）守着：再传一次全部复用、画面逐位相同；挪动一块之后那一组重建，画面与新开一个 `Gpu` 渲的逐位相同。
 - 拆缓冲：03B 不需要。最大的单个缓冲是软件求交平铺后的三角形属性，按实例计 145.8 万个三角形 × 96 字节约 140 MB；硬件求交时按去重后的 114.9 万个算，属性约 110 MB、加编辑预留约 138 MB，都远在单个存储缓冲绑定上限（RTX 5090 2 GiB）以内。逼近上限的是 03C（上一节），拆缓冲留到那一步。
 
 ## 图案节点的闸：轮次表
