@@ -16,6 +16,7 @@ const pendingCoreImports = new Map([
   ['beiming/sources/core/chassis/level2.mjs', '../../../../tools/lib/cli.mjs'],
   ['beiming/sources/core/chassis/level3.mjs', '../../../../tools/lib/cli.mjs'],
   ['beiming/sources/core/chassis/level4.mjs', '../../../../tools/lib/cli.mjs'],
+  ['beiming/sources/core/chassis/level5.mjs', '../../../../tools/lib/cli.mjs'],
   ['beiming/sources/core/chassis/level6.mjs', '../../../../tools/lib/cli.mjs'],
   ['beiming/sources/core/chassis/lightpaths.mjs', '../../../../tools/lib/cli.mjs'],
   ['beiming/sources/core/chassis/localhits.mjs', '../../../../tools/lib/cli.mjs'],
