@@ -8,6 +8,7 @@
 | `source.mjs` | `startSource({ bin })` → `{ caps, open, stop }`，会话的 `manifest`、`render`、`query`、`close`；`planRender` 是一次 `render` 的计划（纯函数） |
 | `probe.mjs` | 一致性探针：把校准场景写成场景包，经帧源接口出层，七项读数交给 `beiming/kernel/conformance/suite.mjs` 的 `evaluateSourceConformance` 判 |
 | `source.test.mjs` | 能力声明、成片档与快门角被拒、元数据与层引用过契约、从 Blender 导出的场景包、探针七项 |
+| `node-caps.json`、`node-caps.test.mjs` | 材质节点能力表：每种节点支持不支持、选项与输入、编成哪个着色器函数；测试核实际工程里出现过的节点类型都登记了。见下面「材质节点图」 |
 | `path/`、`shaders/`、`chassis/` | 内核源码、照 Cycles 移植的着色器、渲染底盘（构建、第 2 级、回归、冻结、场景包写出器） |
 
 ## 怎么用
@@ -38,6 +39,16 @@ await s.close(); await src.stop();
 | `diffuseDirect`、`diffuseIndirect`、`glossyDirect`、`glossyIndirect`、`transmissionDirect`、`transmissionIndirect`、`emission`、`environment` | 出 | 输出通道契约 3.1 的八个光路通道（R、G、B，f32），口径照 Cycles 同名渲染层；`render` 要了其中任意一个时才传 `lightPaths: true`（对应 `render-pack --light-paths`）让内核写出，细节见 [path/README.md](path/README.md)「读场景包」 |
 | `motion` | 内核出，帧源还不交 | `core-render render-pack --passes` 照输出通道契约 0.2.0-draft 的 5.6（快门角为 0：下一帧的屏幕位置减这一帧的，最后一帧向后差分，只有一帧的包全 0）出 `motion.f32`，通道声明七个固定通道齐了（PS1 满足），解析对拍见 [path/README.md](path/README.md)「读场景包」。帧源这一侧的能力声明（`caps.mjs`）还写 `false`、`render` 要了照旧拒，等能力声明与 `source.mjs` 跟上。现在只有刚体；动态网格端到端没接，除了场景包契约定动态网格的文件写法，内核的辅助样本还要把命中的三角形号与重心坐标写进输出缓冲第 9 格，冻结标记升版本 |
 | `lightgroup:*` | 内核出，帧源还不交 | `core-render render-pack --passes` 按场景包灯清单首次出现次序写出 `lightgroup-<名>.f32`（R、G、B，文件名冒号换连字符）并记入 `passes.json`，见 [path/README.md](path/README.md)「读场景包」。帧源一侧的 `caps.mjs` 仍声明 `'lightgroup:*': false`，`render` 要了照旧报 `contract.unsupported-output` |
+
+## 材质节点图
+
+内核能把一个材质的节点图编成着色代码（`path/src/nodegraph.rs`），按材质号在材质求值时调它，改出底色、金属度、粗糙度与法线。节点的数学照 Cycles 移植在 `shaders/svm.wgsl`，每个函数进函数级比对（`fncheck/`，标准答案是 Cycles 的真函数）。
+
+- **现在接到哪**：场景包契约还没有放节点图的字段，清单里读不出节点图；现在只有内核的测试直接给图（`pack::Material::graph`）。没有节点图的场景包编出的内核里没有这段代码，渲染结果与加这项功能之前逐字节相同。图案节点（契约里已有的四种）照旧走原来的路；一个材质两样都带时报 `contract.unsupported-input`。
+- **能力表** `node-caps.json`：编译器只认这张表。`supported` 的节点照表里的 `emit` 编；`unsupported` 的节点、选项里列为不支持的取值、还不能接节点的输出，编译时报 `contract.unsupported-input`，说明里写材质名与节点的 `id`；表里没有的节点类型报 `contract.unknown-node`。不会退回默认材质接着渲。
+- **已支持**：`math`（17 种运算）、`map_range`（浮点；线性、平滑阶梯、更平滑阶梯）、`mix`（MixRGB 的 MIX）、`ambient_occlusion`、`bevel`。
+- **登记为不支持**（实际工程里出现过、还没做的，与没出现过、场景包也没有对应数据的）：见能力表里各项的 `reason`。
+- **确定性**：同一张图编出的文本逐字节相同，与节点在数组里的次序、`id` 的名字无关；函数体相同的材质共用一个函数。
 
 ## 拒绝的请求
 

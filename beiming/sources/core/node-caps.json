@@ -1,0 +1,95 @@
+{
+  "format": "core-node-caps/0.1",
+  "about": "核心帧源的材质节点能力表。节点图编译器（path/src/nodegraph.rs）只认这张表：supported 的节点照 emit 编成 WGSL；unsupported 的节点、选项里列在 unsupported 的取值，编译时报 contract.unsupported-input，写明材质与节点；表里没有的节点类型报 contract.unknown-node。节点类型名照 Cycles 的节点类名（去掉 Node，小写下划线），blender 是 Blender 里对应的节点类型。emit 里的 {名字} 换成同名的选项或输入；sd 是着色点。source 是数学定义的出处（Blender v5.2.3，路径相对 intern/cycles/）。",
+  "outputs": {
+    "baseColor": { "type": "color", "status": "supported" },
+    "metallic": { "type": "float", "status": "supported" },
+    "roughness": { "type": "float", "status": "supported" },
+    "normal": { "type": "vector", "status": "supported" },
+    "emissionColor": { "type": "color", "status": "unsupported", "reason": "自发光接节点时发光面的采样口径还没定" },
+    "emissionStrength": { "type": "float", "status": "unsupported", "reason": "同 emissionColor" }
+  },
+  "nodes": {
+    "math": {
+      "blender": "ShaderNodeMath",
+      "status": "supported",
+      "source": "kernel/svm/math_util.h svm_math；夹取照 scene/shader_nodes.cpp MathNode::expand 接的 Clamp 节点（kernel/svm/clamp.h svm_node_clamp）",
+      "options": {
+        "operation": {
+          "enum": { "add": 0, "subtract": 1, "multiply": 2, "divide": 3, "power": 10, "minimum": 12, "maximum": 13, "less_than": 15, "greater_than": 16, "absolute": 18, "floor": 20, "ceil": 21, "fraction": 22, "sqrt": 23, "sign": 25, "compare": 35, "multiply_add": 36 },
+          "unsupported": ["sine", "cosine", "tangent", "arcsine", "arccosine", "arctangent", "logarithm", "round", "modulo", "arctan2", "inverse_sqrt", "exponent", "radians", "degrees", "sinh", "cosh", "tanh", "trunc", "snap", "wrap", "pingpong", "smooth_min", "smooth_max", "floored_modulo"]
+        },
+        "clamp": { "bool": [false, true] }
+      },
+      "inputs": { "a": "float", "b": "float", "c": "float" },
+      "outputs": { "value": { "type": "float", "emit": "svm_node_math({operation}u, {clamp}, {a}, {b}, {c})" } }
+    },
+    "map_range": {
+      "blender": "ShaderNodeMapRange",
+      "status": "supported",
+      "source": "kernel/svm/map_range.h svm_node_map_range；夹取照 scene/shader_nodes.cpp MapRangeNode::expand 接的 Clamp 节点",
+      "options": {
+        "dataType": { "enum": { "float": 0 }, "unsupported": ["vector"] },
+        "interpolation": { "enum": { "linear": 0, "smoothstep": 2, "smootherstep": 3 }, "unsupported": ["stepped"] },
+        "clamp": { "bool": [false, true] }
+      },
+      "inputs": { "value": "float", "fromMin": "float", "fromMax": "float", "toMin": "float", "toMax": "float" },
+      "outputs": { "result": { "type": "float", "emit": "svm_node_map_range({interpolation}u, {clamp}, {value}, {fromMin}, {fromMax}, {toMin}, {toMax})" } }
+    },
+    "mix": {
+      "blender": "ShaderNodeMixRGB",
+      "status": "supported",
+      "source": "kernel/svm/color_util.h svm_mix_clamped_factor、svm_mix_blend、svm_mix_clamp（scene/shader_nodes.cpp MixNode::compile）",
+      "options": {
+        "blend": {
+          "enum": { "mix": 0 },
+          "unsupported": ["add", "multiply", "screen", "overlay", "subtract", "divide", "difference", "exclusion", "darken", "lighten", "dodge", "burn", "hue", "saturation", "value", "color", "soft_light", "linear_light"]
+        },
+        "clamp": { "bool": [false, true] }
+      },
+      "inputs": { "fac": "float", "color1": "color", "color2": "color" },
+      "outputs": { "color": { "type": "color", "emit": "svm_node_mix_blend({clamp}, {fac}, {color1}, {color2})" } }
+    },
+    "ambient_occlusion": {
+      "blender": "ShaderNodeAmbientOcclusion",
+      "status": "supported",
+      "source": "kernel/svm/ao.h svm_ao（法线取着色法线，不接 Normal 输入；Color 输出没接）",
+      "options": {
+        "samples": { "int": [1, 128] },
+        "inside": { "bool": [false] },
+        "onlyLocal": { "bool": [false, true] }
+      },
+      "inputs": { "distance": "float" },
+      "outputs": { "ao": { "type": "float", "emit": "svm_ao(sd, (*sd).N, {distance}, {samples}u, {onlyLocal})" } }
+    },
+    "bevel": {
+      "blender": "ShaderNodeBevel",
+      "status": "supported",
+      "source": "kernel/svm/bevel.h svm_bevel（法线取着色法线，不接 Normal 输入）",
+      "options": { "samples": { "int": [1, 128] } },
+      "inputs": { "radius": "float" },
+      "outputs": { "normal": { "type": "vector", "emit": "svm_bevel(sd, {radius}, {samples}u)" } }
+    },
+    "mapping": { "blender": "ShaderNodeMapping", "status": "unsupported", "reason": "还没移植（kernel/svm/mapping.h）" },
+    "noise_texture": { "blender": "ShaderNodeTexNoise", "status": "unsupported", "reason": "还没移植（kernel/svm/noisetex.h、fractal_noise.h、noise.h）" },
+    "texture_coordinate": { "blender": "ShaderNodeTexCoord", "status": "unsupported", "reason": "还没移植（kernel/svm/tex_coord.h）；Object 坐标要物体的逆变换" },
+    "bump": { "blender": "ShaderNodeBump", "status": "unsupported", "reason": "要光线微分，内核现在只有光线锥的宽度" },
+    "camera": { "blender": "ShaderNodeCameraData", "status": "unsupported", "reason": "还没移植（kernel/svm/camera.h）" },
+    "rgb_ramp": { "blender": "ShaderNodeValToRGB", "status": "unsupported", "reason": "还没移植（kernel/svm/ramp.h）；色标表要有地方放" },
+    "vector_math": { "blender": "ShaderNodeVectorMath", "status": "unsupported", "reason": "还没移植（kernel/svm/math_util.h svm_vector_math）" },
+    "wave_texture": { "blender": "ShaderNodeTexWave", "status": "unsupported", "reason": "还没移植（kernel/svm/wave.h）" },
+    "voronoi_texture": { "blender": "ShaderNodeTexVoronoi", "status": "unsupported", "reason": "还没移植（kernel/svm/voronoi.h）" },
+    "combine_xyz": { "blender": "ShaderNodeCombineXYZ", "status": "unsupported", "reason": "还没移植（kernel/svm/sepcomb_vector.h）" },
+    "separate_xyz": { "blender": "ShaderNodeSeparateXYZ", "status": "unsupported", "reason": "还没移植（kernel/svm/sepcomb_vector.h）" },
+    "layer_weight": { "blender": "ShaderNodeLayerWeight", "status": "unsupported", "reason": "还没移植（kernel/svm/fresnel.h svm_node_layer_weight）" },
+    "tangent": { "blender": "ShaderNodeTangent", "status": "unsupported", "reason": "各向异性的闭包还没接切线" },
+    "attribute": { "blender": "ShaderNodeAttribute", "status": "unsupported", "reason": "场景包的几何属性只有位置与角法线，没有自定义属性" },
+    "emission": { "blender": "ShaderNodeEmission", "status": "unsupported", "reason": "闭包节点：节点图现在只接原理化 BSDF 的输入" },
+    "transparent_bsdf": { "blender": "ShaderNodeBsdfTransparent", "status": "unsupported", "reason": "闭包节点：节点图现在只接原理化 BSDF 的输入" },
+    "add_closure": { "blender": "ShaderNodeAddShader", "status": "unsupported", "reason": "闭包节点：节点图现在只接原理化 BSDF 的输入" },
+    "image_texture": { "blender": "ShaderNodeTexImage", "status": "unsupported", "reason": "实际工程里没出现；场景包没有贴图与 UV" },
+    "environment_texture": { "blender": "ShaderNodeTexEnvironment", "status": "unsupported", "reason": "实际工程里没出现；场景包没有贴图" },
+    "uv_map": { "blender": "ShaderNodeUVMap", "status": "unsupported", "reason": "实际工程里没出现；场景包没有 UV" },
+    "normal_map": { "blender": "ShaderNodeNormalMap", "status": "unsupported", "reason": "实际工程里没出现；场景包没有贴图与切线" }
+  }
+}

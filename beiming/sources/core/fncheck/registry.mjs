@@ -15,7 +15,7 @@
 // abs 只给有相减抵消的函数：两个 O(1) 的数相减得到接近 0 的结果时，两边哪怕只差 1 ULP 的舍入（WGSL 的 sqrt、
 // 除法不保证正确舍入，编译器还可能合成 FMA），相对误差也会大到几十个百分点。这类函数的 abs 取「抵消发生处的
 // 量级上 4 个 ULP」，再乘上相减之后的放大系数；实测的最大差值都在它的一半以内。
-export const SHADERS = ['shaders/microfacet.wgsl', 'shaders/util.wgsl', 'shaders/ggx_tables.wgsl', 'shaders/area_light.wgsl', 'shaders/imaging.wgsl'];
+export const SHADERS = ['shaders/microfacet.wgsl', 'shaders/util.wgsl', 'shaders/ggx_tables.wgsl', 'shaders/area_light.wgsl', 'shaders/imaging.wgsl', 'shaders/svm.wgsl'];
 const BSD = SHADERS[0], APACHE = SHADERS[1], LIGHT = SHADERS[3];
 const entry = (name, inputs, out, abs = 0, more = {}) => ({ name, file: BSD, wgsl: name, ref: name, inputs, out, rel: 1e-4, abs, ...more });
 
@@ -893,4 +893,43 @@ FUNCTIONS.push(
     branch: i => { const NL = dot3(at(i, 3), at(i, 9)); return i[12] === 0 ? '不挪（cutoff 0）' : Math.abs(NL) < i[12] ? '贴着明暗交界线' : '离交界线远'; },
     skip: (ref, test, i) => Math.abs(dot3(at(i, 3), at(i, 9))) < 1e-5 || Math.abs(dot3(at(i, 6), at(i, 9))) < 1e-5,
   }),
+);
+
+// ------------------------------------------------------------------------------------------------
+// 材质节点的数学（shaders/svm.wgsl，照 kernel/svm/ 移植）。节点图编译器（path/src/nodegraph.rs）编出来的代码调的就是这些函数。
+// 标准答案在 cycles/ref_svm.h：svm_math、svm_mix_clamped_factor、linear_rgb_to_gray 直接调；Map Range 与 Clamp 是节点函数，
+// 输入编成常数后调真的 svm_node_map_range、svm_node_clamp。
+const SVM = SHADERS[5];
+const svm = (name, inputs, out, abs, more) => entry(name, inputs, out, abs, { file: SVM, ...more });
+const ABC = [['a', 'f32', [-4, 4]], ['b', 'f32', [-4, 4]], ['c', 'f32', [-4, 4]]];
+// NodeMathType 的数值（与 svm.wgsl、node-caps.json 相同）。power：底数为负时指数是整数才有值，随机的浮点数几乎碰不到整数，
+// 所以一半的组把指数取整；compare：b 取在 a 附近、c 是容差，两种结果都出现。multiply_add 的 a·b + c 在显卡上可能合成 FMA，
+// 结果接近 0 时与 CPU 差到 a·b 量级（16）上的末位，给 4 个末位的绝对容差；别的运算是单步的精确运算，或没有相减抵消。
+const MATH = { add: 0, subtract: 1, multiply: 2, divide: 3, power: 10, minimum: 12, maximum: 13, less_than: 15, greater_than: 16, absolute: 18, floor: 20, ceil: 21, fraction: 22, sqrt: 23, sign: 25, compare: 35, multiply_add: 36 };
+const MATH_GEN = {
+  power: next => { const b = linU(next, [-3, 3]); return { a: linU(next, [-4, 4]), b: next() < 0.5 ? Math.round(b) : b, c: 0 }; },
+  compare: next => { const a = linU(next, [-4, 4]); return { a, b: next() < 0.1 ? a : a + linU(next, [-0.5, 0.5]), c: linU(next, [-0.1, 0.5]) }; },
+};
+// Map Range：from_min、from_max 相隔至少 0.25（哪个大都有），另有 1/16 的组两者相等（结果是 0）。|factor| 不超过 10、
+// to 的跨度不超过 4：to_min + factor·(to_max − to_min) 可能合成 FMA，绝对容差取 64 这个量级上的 4 个末位；
+// 两种平滑阶梯的 factor 在 0 到 1，取 4 这个量级上的 4 个末位；更平滑的那个多项式里 x·6 − 15 再加 10 另有两处相减，取 8 这个量级。
+const rangeGen = next => {
+  const lo = linU(next, [-1, 0.75]), hi = lo + linU(next, [0.25, 1 - lo]), eq = next() < 1 / 16, flip = next() < 0.5;
+  return { value: linU(next, [-1.5, 1.5]), from_min: flip ? hi : lo, from_max: eq ? (flip ? hi : lo) : flip ? lo : hi, to_min: linU(next, [-2, 2]), to_max: linU(next, [-2, 2]) };
+};
+const RANGE = [['value', 'f32'], ['from_min', 'f32'], ['from_max', 'f32'], ['to_min', 'f32'], ['to_max', 'f32']];
+const MIX = [['fac', 'f32', [-0.5, 1.5]], ['col1', 'vec3f', [0, 2]], ['col2', 'vec3f', [0, 2]]];
+FUNCTIONS.push(
+  ...Object.entries(MATH).map(([op, code]) => svm(`svm_math_${op}`, ABC, 1, op === 'multiply_add' ? 4 * 16 * ULP1 : 0, { wgsl: 'svm_math', call: a => `svm_math(${code}u, ${a.join(', ')})`, ...(MATH_GEN[op] ? { gen: MATH_GEN[op] } : {}) })),
+  svm('svm_node_math_clamped', ABC, 1, 4 * 16 * ULP1, { wgsl: 'svm_node_math', call: a => `svm_node_math(${MATH.multiply_add}u, true, ${a.join(', ')})` }),
+  svm('svm_clamp_minmax', [['value', 'f32', [-2, 2]], ['mn', 'f32', [-1, 1]], ['mx', 'f32', [-1, 1]]], 1, 0, { wgsl: 'svm_clamp', call: a => `svm_clamp(0u, ${a.join(', ')})` }),
+  svm('svm_clamp_range', [['value', 'f32', [-2, 2]], ['mn', 'f32', [-1, 1]], ['mx', 'f32', [-1, 1]]], 1, 0, { wgsl: 'svm_clamp', call: a => `svm_clamp(1u, ${a.join(', ')})` }),
+  svm('svm_map_range_linear', RANGE, 1, 4 * 64 * ULP1, { wgsl: 'svm_map_range', call: a => `svm_map_range(0u, ${a.join(', ')})`, gen: rangeGen }),
+  svm('svm_map_range_smoothstep', RANGE, 1, 4 * 4 * ULP1, { wgsl: 'svm_map_range', call: a => `svm_map_range(2u, ${a.join(', ')})`, gen: rangeGen }),
+  svm('svm_map_range_smootherstep', RANGE, 1, 4 * 8 * ULP1, { wgsl: 'svm_map_range', call: a => `svm_map_range(3u, ${a.join(', ')})`, gen: rangeGen }),
+  svm('svm_node_map_range_clamped', RANGE, 1, 4 * 64 * ULP1, { wgsl: 'svm_node_map_range', call: a => `svm_node_map_range(0u, true, ${a.join(', ')})`, gen: rangeGen }),
+  // 系数取到 0 到 1 之外：节点先把它夹回去。a + t·(b − a) 同样可能合成 FMA，量级 2
+  svm('svm_node_mix_blend', MIX, 3, 4 * 2 * ULP1, { call: a => `svm_node_mix_blend(false, ${a.join(', ')})` }),
+  svm('svm_node_mix_blend_clamped', MIX, 3, 4 * 2 * ULP1, { wgsl: 'svm_node_mix_blend', call: a => `svm_node_mix_blend(true, ${a.join(', ')})` }),
+  svm('svm_convert_color_to_float', [['c', 'vec3f', [0, 4]]], 1, 0),
 );
