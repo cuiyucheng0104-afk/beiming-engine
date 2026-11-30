@@ -5,6 +5,7 @@
 //   ④ Kuwahara（sRGB 空间，远处换半径）→ 叠墨线 → 纸纹（支持 anchor / refHeight 面积取样）→ 暗角 →（颗粒），或 p.debug 调试视图
 // 参数合并、默认值与种子用 engine/look/index.js 导出的纯函数（lookDefaults / lookParams / grainCellOf / grainSeedOf），语义不另抄一份。
 import { lookDefaults, lookParams, grainCellOf, grainSeedOf } from '../../look/index.js';
+import { filmFps } from '../../core/clock.js';
 import { createInk } from './ink.js';
 import { createFog } from './fog.js';
 import { createGrade } from './grade.js';
@@ -17,11 +18,16 @@ import { createFullscreen } from './pass.js';
 import { markGpu, markGpuZero } from '../gputimer.mjs';
 
 const unsupported = (code, msg) => Object.assign(new Error(msg), { code });
+const hasStage = st => !!(st && (
+  (Array.isArray(st.lights) ? st.lights.length > 0 : !!st.lights) ||
+  (Array.isArray(st.haze) ? st.haze.length > 0 : !!st.haze) ||
+  st.dof || st.shaft
+));
 // WP5 安全白名单（fail-closed）：只有 __LOOKDEV 的顶层键全部落在此表内（不影响 scene / depth / ID 通道）时，才允许复用中间层快照
 export const LOOKDEV_CACHE_KEYS = Object.freeze(new Set(['grade', 'fog', 'bloom', 'kuwahara', 'paper', 'vignette', 'grain', 'outline']));
 const lookdevCacheSafe = ld => !ld || (typeof ld === 'object' && !Array.isArray(ld) && Object.keys(ld).every(k => LOOKDEV_CACHE_KEYS.has(k)));
 
-export function createLook({ THREE, TSL, renderer }, { width: W, height: H, ss = 2, msaa = 0, refHeight = 1080, fps = 24, defaults, paper: image = null, fogColor } = {}) {
+export function createLook({ THREE, TSL, renderer }, { width: W, height: H, ss = 2, msaa = 0, refHeight = 1080, fps = null, defaults, paper: image = null, fogColor } = {}) {
   const { uniform, texture, select, sRGBTransferEOTF, vec4 } = TSL;
   if (renderer.toneMapping !== THREE.NoToneMapping) throw unsupported('unsupported.look', '离屏 look 只支持 NoToneMapping（renderer.toneMapping 不是）');
   const D = lookDefaults(defaults);
@@ -77,7 +83,12 @@ export function createLook({ THREE, TSL, renderer }, { width: W, height: H, ss =
 
   function render(scene, camera, p = {}) {
     const t = p.t ?? 0, k = H / refHeight, kp = Math.max(1, Math.round(k));   // kp：图片纸纹 / 颗粒的整数像素倍率
-    const { outline: OL, kuwahara: KW, bloom: BL, grade: GR, fog: FG, paper: PA, vignette: VG, grain: GN, grainSize, grainHold } = lookParams(p, D);
+    const { outline: OL, kuwahara: KW, bloom: BL, grade: GR, fog: FG, stage: ST, paper: PA, vignette: VG, grain: GN, grainSize, grainHold } = lookParams(p, D);
+    if (hasStage(ST)) throw unsupported('unsupported.look', '离屏 look 未支持暗场舞台光（stage）');
+    if (KW && KW.strength > 0 && KW.radius > 0 && KW.anisotropy > 0) {
+      throw unsupported('unsupported.look', '离屏 look 未支持各向异性 Kuwahara（kuwahara.anisotropy）');
+    }
+    const rate = fps ?? filmFps();
     const prev = renderer.getRenderTarget(), prevClear = renderer.getClearColor(new THREE.Color()), prevAlpha = renderer.getClearAlpha();
     try {
       markGpu(renderer, 'paper'); paper.prepare();
@@ -112,7 +123,7 @@ export function createLook({ THREE, TSL, renderer }, { width: W, height: H, ss =
 
       // ② 墨线：有快照就直接读 sceneMrt 第二附件或保留的 ink.idTarget；首组未开墨线时这里补跑 ID
       if (lineOn) {
-        const maxWidth = ink.render({ scene, camera, p: OL, fog: FG, fogColor, t, k, ss, fps, ids, idPlan });
+        const maxWidth = ink.render({ scene, camera, p: OL, fog: FG, fogColor, t, k, ss, fps: rate, ids, idPlan });
         if (snapshot) snapshot.ids = ids ?? { maxWidth, texture: ink.idTarget.texture, depthTexture: ink.idTarget.depthTexture };
         renderer.setClearColor(prevClear, prevAlpha);
       }
@@ -147,7 +158,7 @@ export function createLook({ THREE, TSL, renderer }, { width: W, height: H, ss =
       } else {
         uDebugOn.value = 0;
         compose.update({ src: col, line: lineOn ? ink.line.texture : null, ink: OL, paper: layer, vignette: VG, grain: GN,
-          grainSeed: grainSeedOf(t, fps, grainHold), grainCell: grainCellOf(grainSize, k, kp) });
+          grainSeed: grainSeedOf(t, rate, grainHold), grainCell: grainCellOf(grainSize, k, kp) });
       }
     } finally { renderer.setClearColor(prevClear, prevAlpha); renderer.setRenderTarget(prev); }
   }

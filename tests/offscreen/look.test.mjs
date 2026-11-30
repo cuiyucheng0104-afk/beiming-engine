@@ -148,3 +148,202 @@ test('MSAA：msaa = 4 能出画面，与 msaa = 0 只在边缘上不同（深度
   assert.ok(d.psnr > 30, `msaa 4 的画面应该与 msaa 0 相近：PSNR ${d.psnr}`);
   assert.ok(d.maxDelta > 0, 'msaa 4 应该真的改变了边缘（否则没生效）');
 });
+
+async function loadTslMock(t) {
+  let THREE, TSL;
+  try {
+    THREE = await import('three-webgpu/webgpu');
+    TSL = await import('three-webgpu/tsl');
+  } catch (e) {
+    t.skip(`缺少 three-webgpu 可选依赖：${e.message}`);
+    return null;
+  }
+  const makeHarness = () => {
+    const uniforms = [];
+    const spyTSL = new Proxy(TSL, {
+      get(target, prop, recv) {
+        if (prop === 'uniform') {
+          return (...args) => {
+            const u = target.uniform(...args);
+            uniforms.push(u);
+            return u;
+          };
+        }
+        return Reflect.get(target, prop, recv);
+      },
+    });
+    let curRT = null, curMrt = null;
+    const clearColor = new THREE.Color();
+    let clearAlpha = 1;
+    const renderer = {
+      toneMapping: THREE.NoToneMapping,
+      shadowMap: { autoUpdate: false },
+      getRenderTarget: () => curRT,
+      setRenderTarget: rt => { curRT = rt; },
+      getClearColor: c => c.copy(clearColor),
+      getClearAlpha: () => clearAlpha,
+      setClearColor: (c, a = 1) => { clearColor.set(c); clearAlpha = a; },
+      getMRT: () => curMrt,
+      setMRT: m => { curMrt = m; },
+      clear() {},
+      render() {},
+    };
+    return { THREE, TSL: spyTSL, renderer, uniforms };
+  };
+  return { THREE, TSL, makeHarness };
+}
+
+function locateSeeds(look, uniforms, scene, camera) {
+  look.render(scene, camera, { t: 0, outline: false, grain: { amount: 0.4, holdFrames: 1 } });
+  const g0 = uniforms.map(u => u.value);
+  look.render(scene, camera, { t: 10, outline: false, grain: { amount: 0.4, holdFrames: 1 } });
+  const grainNodes = uniforms.filter((u, i) => u.value !== g0[i]);
+  assert.equal(grainNodes.length, 1, '应该唯一识别出颗粒种子 uniform');
+
+  look.render(scene, camera, { t: 0, outline: { width: 2, opacity: 1, boilHold: 2 }, grain: { amount: 0.4, holdFrames: 1 } });
+  const b0 = uniforms.map(u => u.value);
+  look.render(scene, camera, { t: 10, outline: { width: 2, opacity: 1, boilHold: 2 }, grain: { amount: 0.4, holdFrames: 1 } });
+  const boilNodes = uniforms.filter((u, i) => u !== grainNodes[0] && u.value !== b0[i]);
+  assert.equal(boilNodes.length, 1, '应该唯一识别出墨线沸腾种子 uniform');
+  return { grainSeed: grainNodes[0], boilSeed: boilNodes[0] };
+}
+
+test('默认帧率跟随 filmFps()：30fps 下颗粒在 t=1/30 按影片帧率算种子，显式 fps 优先', async t => {
+  const env = await loadTslMock(t);
+  if (!env) return;
+  const { createLook } = await import('../../engine/offscreen/tsl/look.js');
+  const { filmFps, setFilmFps } = await import('../../engine/core/clock.js');
+  const prevFps = filmFps();
+  const hAuto = env.makeHarness();
+  const hFixed = env.makeHarness();
+  const lookAuto = createLook(hAuto, { width: 32, height: 18, ss: 1 });
+  const lookFixed = createLook(hFixed, { width: 32, height: 18, ss: 1, fps: 24 });
+  const scene = new env.THREE.Scene();
+  const camera = new env.THREE.PerspectiveCamera(45, 32 / 18, 0.1, 100);
+
+  try {
+    setFilmFps(24);
+    const autoU = locateSeeds(lookAuto, hAuto.uniforms, scene, camera);
+    const fixedU = locateSeeds(lookFixed, hFixed.uniforms, scene, camera);
+
+    lookAuto.render(scene, camera, { t: 1 / 30, outline: false, grain: { amount: 0.4, holdFrames: 1 } });
+    assert.equal(autoU.grainSeed.value, 0, '24fps 下 t=1/30 颗粒种子应为 0');
+
+    setFilmFps(30);
+    lookAuto.render(scene, camera, { t: 1 / 30, outline: false, grain: { amount: 0.4, holdFrames: 1 } });
+    assert.equal(autoU.grainSeed.value, 1, '30fps 下 t=1/30 颗粒种子应为 1');
+
+    lookFixed.render(scene, camera, { t: 1 / 30, outline: false, grain: { amount: 0.4, holdFrames: 1 } });
+    assert.equal(fixedU.grainSeed.value, 0, '显式 fps: 24 下 t=1/30 颗粒种子应保持 0');
+  } finally {
+    setFilmFps(prevFps);
+    lookAuto.dispose();
+    lookFixed.dispose();
+  }
+});
+
+test('默认帧率跟随 filmFps()：30fps 下墨线 boilHold=2 在 t=4/30 与 t=6/30 按影片帧率算种子', async t => {
+  const env = await loadTslMock(t);
+  if (!env) return;
+  const { createLook } = await import('../../engine/offscreen/tsl/look.js');
+  const { filmFps, setFilmFps } = await import('../../engine/core/clock.js');
+  const prevFps = filmFps();
+  const hAuto = env.makeHarness();
+  const hFixed = env.makeHarness();
+  const lookAuto = createLook(hAuto, { width: 32, height: 18, ss: 1 });
+  const lookFixed = createLook(hFixed, { width: 32, height: 18, ss: 1, fps: 24 });
+  const scene = new env.THREE.Scene();
+  const camera = new env.THREE.PerspectiveCamera(45, 32 / 18, 0.1, 100);
+
+  try {
+    setFilmFps(24);
+    const autoU = locateSeeds(lookAuto, hAuto.uniforms, scene, camera);
+    const fixedU = locateSeeds(lookFixed, hFixed.uniforms, scene, camera);
+
+    lookAuto.render(scene, camera, { t: 4 / 30, outline: { width: 2, opacity: 1, boilHold: 2 } });
+    assert.equal(autoU.boilSeed.value, 1, '24fps 下 t=4/30 且 boilHold=2 沸腾种子应为 1');
+
+    setFilmFps(30);
+    lookAuto.render(scene, camera, { t: 4 / 30, outline: { width: 2, opacity: 1, boilHold: 2 } });
+    assert.equal(autoU.boilSeed.value, 2, '30fps 下 t=4/30 且 boilHold=2 沸腾种子应为 2');
+
+    lookAuto.render(scene, camera, { t: 6 / 30, outline: { width: 2, opacity: 1, boilHold: 2 } });
+    assert.equal(autoU.boilSeed.value, 3, '30fps 下 t=6/30 且 boilHold=2 沸腾种子应为 3');
+
+    lookFixed.render(scene, camera, { t: 4 / 30, outline: { width: 2, opacity: 1, boilHold: 2 } });
+    assert.equal(fixedU.boilSeed.value, 1, '显式 fps: 24 下 t=4/30 且 boilHold=2 沸腾种子应保持 1');
+  } finally {
+    setFilmFps(prevFps);
+    lookAuto.dispose();
+    lookFixed.dispose();
+  }
+});
+
+test('未支持的 stage 显式抛 unsupported.look，关闭状态不误报', async t => {
+  const env = await loadTslMock(t);
+  if (!env) return;
+  const { createLook } = await import('../../engine/offscreen/tsl/look.js');
+  const h = env.makeHarness();
+  const look = createLook(h, { width: 32, height: 18, ss: 1 });
+  const lookStageDefault = createLook(h, { width: 32, height: 18, ss: 1, defaults: { stage: { lights: [{ pos: [0, 2, 0] }] } } });
+  const scene = new env.THREE.Scene();
+  const camera = new env.THREE.PerspectiveCamera(45, 32 / 18, 0.1, 100);
+  const isUnsupportedLook = e => e?.code === 'unsupported.look' && /未支持|不支持|没有/.test(e?.message);
+
+  try {
+    const unsupportedCases = {
+      'stage.lights': { stage: { lights: [{ pos: [0, 2, 0] }] } },
+      'stage.haze': { stage: { haze: [{ y: 0 }] } },
+      'stage.dof': { stage: { dof: { focus: 10 } } },
+      'stage.shaft': { stage: { shaft: 1 } },
+    };
+    for (const [name, p] of Object.entries(unsupportedCases)) {
+      const before = h.renderer.getRenderTarget();
+      assert.throws(() => look.render(scene, camera, p), isUnsupportedLook, `${name} 应抛 unsupported.look`);
+      assert.equal(h.renderer.getRenderTarget(), before, `${name} 抛错后渲染目标应保持不变`);
+    }
+
+    assert.throws(() => lookStageDefault.render(scene, camera, {}), isUnsupportedLook, 'defaults.stage 开启时应抛 unsupported.look');
+    assert.doesNotThrow(() => lookStageDefault.render(scene, camera, { stage: false }), 'p.stage=false 显式关闭 defaults.stage 时不应抛错');
+
+    for (const p of [{ stage: null }, { stage: false }, { stage: { lights: [], haze: [] } }]) {
+      assert.doesNotThrow(() => look.render(scene, camera, p), `关闭 stage 时不应抛错：${JSON.stringify(p)}`);
+    }
+  } finally {
+    look.dispose();
+    lookStageDefault.dispose();
+  }
+});
+
+test('未支持的各向异性 Kuwahara（kuwahara.anisotropy）显式抛 unsupported.look，各向同性与关闭态不误报', async t => {
+  const env = await loadTslMock(t);
+  if (!env) return;
+  const { createLook } = await import('../../engine/offscreen/tsl/look.js');
+  const h = env.makeHarness();
+  const look = createLook(h, { width: 32, height: 18, ss: 1 });
+  const scene = new env.THREE.Scene();
+  const camera = new env.THREE.PerspectiveCamera(45, 32 / 18, 0.1, 100);
+  const isUnsupportedLook = e => e?.code === 'unsupported.look' && /未支持|不支持|没有/.test(e?.message);
+
+  try {
+    const unsupportedCases = {
+      'kuwahara.anisotropy 显式参数': { kuwahara: { radius: 4, strength: 1, anisotropy: 0.8 } },
+      'kuwahara.anisotropy 继承默认强度': { kuwahara: { anisotropy: 1 } },
+    };
+    for (const [name, p] of Object.entries(unsupportedCases)) {
+      const before = h.renderer.getRenderTarget();
+      assert.throws(() => look.render(scene, camera, p), isUnsupportedLook, `${name} 应抛 unsupported.look`);
+      assert.equal(h.renderer.getRenderTarget(), before, `${name} 抛错后渲染目标应保持不变`);
+    }
+
+    for (const p of [
+      { kuwahara: { radius: 4, strength: 1, anisotropy: 0 } },
+      { kuwahara: { radius: 4, strength: 0, anisotropy: 1 } },
+      { kuwahara: false },
+    ]) {
+      assert.doesNotThrow(() => look.render(scene, camera, p), `各向同性或关闭 Kuwahara 不应抛错：${JSON.stringify(p)}`);
+    }
+  } finally {
+    look.dispose();
+  }
+});
