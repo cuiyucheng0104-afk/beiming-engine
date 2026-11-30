@@ -13,6 +13,7 @@
 //!                         --upload N：从第 k 帧起 N 帧逐帧建场景并传上显卡，报每帧的分段秒数)
 //!   core-render render-pack <pack dir> -o out.png [--frame k] [--spp N] [--width W --height H] [--hdr out.raw]
 //!                         [--signals PREFIX] [--no-denoise] [--stats out.json] [--preset name] [--override JSON]
+//!                         [--denoise-device cpu|cuda|metal|default]
 //!                         [--passes DIR] [--pixel-filter box|gaussian|blackman-harris] [--filter-width PX]
 //!                         [--clamp-direct X] [--clamp-indirect X] [--filter-glossy X] [--light-paths]
 //!                         (北冥：读场景包、渲一帧。读不对时 stderr 一行 {"error":{code,at,message}}，退出码照错误码的前缀。
@@ -43,6 +44,8 @@ struct Job {
     spp: Option<u32>,
     stats: Option<PathBuf>,
     denoise: Option<bool>,
+    /// 北冥：OIDN 设备，以及是否由调用方指定（指定时降噪失败就报错）。
+    denoise_device: (denoise::OidnDevice, bool),
     overrides: Option<serde_json::Value>,
     /// Viewpoint instead of the game camera's: {position, target, fov?}.
     camera: Option<serde_json::Value>,
@@ -218,6 +221,7 @@ fn main() -> Result<()> {
                 spp: flag("--spp").map(|s| s.parse()).transpose()?,
                 stats: flag("--stats").map(PathBuf::from),
                 denoise: if args.iter().any(|a| a == "--no-denoise") { Some(false) } else { None },
+                denoise_device: (denoise::OidnDevice::Cpu, false),
                 overrides: flag("--override").map(|s| serde_json::from_str(&s)).transpose()?,
                 camera: flag("--camera").map(|s| serde_json::from_str(&s)).transpose()?,
                 preset: flag("--preset"),
@@ -259,7 +263,7 @@ fn main() -> Result<()> {
             pre.post.auto_exposure.histogram_log_min = -10.0;
             pre.post.auto_exposure.histogram_log_max = 20.0;
             let exp = beiming_core_path::desc::Exposure::Auto { compensation: num(6, 0.6), min_ev100: num(7, -1.5), max_ev100: num(8, 3.0) };
-            let (_, ev) = post::exposure_scale(&post::Image { w: img.width() as usize, h: img.height() as usize, px }, &exp, &pre.post);
+            let (_, ev) = post::exposure_scale(&px, &exp, &pre.post);
             println!("{{\"ev100\":{ev}}}");
         }
         "setup" => {
@@ -310,6 +314,7 @@ fn main() -> Result<()> {
                         spp: v["spp"].as_u64().map(|x| x as u32),
                         stats: None,
                         denoise: v["denoise"].as_bool(),
+                        denoise_device: (denoise::OidnDevice::Cpu, false),
                         overrides: v.get("overrides").filter(|o| !o.is_null()).cloned(),
                         camera: v.get("camera").filter(|c| !c.is_null()).cloned(),
                         preset: v["preset"].as_str().map(String::from),
@@ -481,6 +486,12 @@ fn pack_command(cmd: &str, args: &[String], presets: &Path) -> Result<()> {
         println!("{info}");
         return Ok(());
     }
+    let denoise_device = if let Some(i) = args.iter().position(|a| a == "--denoise-device") {
+        let value = args.get(i + 1).ok_or_else(|| usage("--denoise-device", "要给 OIDN 设备名".into()))?;
+        (denoise::OidnDevice::parse(value).ok_or_else(|| usage("--denoise-device", format!("{value:?} 不是 cpu、cuda、metal、default")))?, true)
+    } else {
+        (denoise::OidnDevice::Cpu, false)
+    };
     let t0 = Instant::now();
     let g = gpu::Gpu::new()?;
     let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -495,6 +506,7 @@ fn pack_command(cmd: &str, args: &[String], presets: &Path) -> Result<()> {
         spp: num("--spp")?,
         stats: flag("--stats").map(PathBuf::from),
         denoise: if args.iter().any(|a| a == "--no-denoise") { Some(false) } else { None },
+        denoise_device,
         overrides,
         camera: None,
         preset: flag("--preset"),
@@ -694,8 +706,14 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
         override_camera(&mut sc.camera, c)?;
     }
 
-    let prep = prepare(g, &mut sc, &mut timings);
     let preset = sc.preset.clone();
+    let denoise = job.denoise.unwrap_or(preset.native.denoise);
+    let (device, explicit_device) = job.denoise_device;
+    let has_oidn = cfg!(any(feature = "oidn", feature = "oidn23"));
+    if denoise && explicit_device && !has_oidn {
+        return Err(anyhow!("--denoise-device 需要编进 OIDN（cargo 特性 oidn 或 oidn23）"));
+    }
+    let prep = prepare(g, &mut sc, &mut timings);
     let spp = job.spp.unwrap_or(preset.native.spp);
     let mut params = prep.params;
     if job.signals.is_some() {
@@ -728,22 +746,33 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
 
     let t = Instant::now();
     let (w, h) = (frame.width as usize, frame.height as usize);
-    let color: Vec<Vec3> = frame.color.iter().map(|c| Vec3::from(*c)).collect();
-    let denoise = job.denoise.unwrap_or(preset.native.denoise);
-    let (exposure, ev100) = post::exposure_scale(&post::Image { w, h, px: color.clone() }, &sc.camera.exposure, &preset.post);
+    let mut color: Vec<Vec3> = frame.color.iter().map(|c| Vec3::from(*c)).collect();
+    let (exposure, ev100) = post::exposure_scale(&color, &sc.camera.exposure, &preset.post);
     let mut denoiser = "none";
     let color = if denoise {
-        let albedo: Vec<Vec3> = frame.albedo.iter().map(|c| Vec3::from(*c)).collect();
-        let normal: Vec<Vec3> = frame.normal.iter().map(|c| Vec3::from(*c).normalize_or_zero()).collect();
+        let mut albedo: Vec<Vec3> = frame.albedo.iter().map(|c| Vec3::from(*c)).collect();
         // 北冥：OIDN 的法线是相机空间的均值（照 Cycles），只在编进了 OIDN 时算；小波降噪照旧用世界空间、逐像素归一的。
-        // 设备与预过滤取 Cycles 最终渲染的默认：CPU、ACCURATE（质量 HIGH 在 oidn() 里）。Cycles 的渲染缓冲第一行是画面最下面
-        // 一行，这里的帧第一行是最上面一行；卷积网络对上下翻转不逐位不变，所以照 Cycles 的行序喂进去、出来再翻回
-        let oidn = if cfg!(any(feature = "oidn", feature = "oidn23")) {
-            let flip = |v: &[Vec3]| -> Vec<Vec3> { v.chunks(w).rev().flatten().copied().collect() };
-            denoise::oidn(w, h, &flip(&color), &flip(&albedo), &flip(&camera_normals(&frame, &params)), denoise::OidnDevice::Cpu, denoise::Prefilter::Accurate)
-                .map(|c| flip(&c))
-                .map_err(|e| eprintln!("oidn: {e}"))
-                .ok()
+        // 预过滤取 Cycles 最终渲染的默认 ACCURATE（质量 HIGH 在 oidn() 里），设备缺省 CPU、可用 --denoise-device 换。Cycles 的渲染缓冲
+        // 第一行是画面最下面一行，这里的帧第一行是最上面一行；卷积网络对上下翻转不逐位不变，所以照 Cycles 的行序喂进去、出来再翻回
+        // （原地按行交换，不另拷整帧）
+        let oidn = if has_oidn {
+            let mut normal = camera_normals(&frame, &params);
+            flip_rows(&mut color, w);
+            flip_rows(&mut albedo, w);
+            flip_rows(&mut normal, w);
+            match denoise::oidn(w, h, &color, &albedo, &normal, device, denoise::Prefilter::Accurate) {
+                Ok(mut output) => {
+                    flip_rows(&mut output, w);
+                    Some(output)
+                }
+                Err(e) if explicit_device => return Err(anyhow!("oidn: {e}")),
+                Err(e) => {
+                    eprintln!("oidn: {e}");
+                    flip_rows(&mut color, w);
+                    flip_rows(&mut albedo, w);
+                    None
+                }
+            }
         } else {
             None
         };
@@ -754,6 +783,7 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
             }
             None => {
                 denoiser = "atrous";
+                let normal: Vec<Vec3> = frame.normal.iter().map(|c| Vec3::from(*c).normalize_or_zero()).collect();
                 denoise::denoise(w, h, &color, &albedo, &normal, &frame.variance, 4)
             }
         }
@@ -804,6 +834,9 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
         "timings_ms": timings.iter().map(|(k, v)| (k.clone(), serde_json::json!((v * 10.0).round() / 10.0))).collect::<serde_json::Map<_, _>>(),
     });
     let mut stats = stats;
+    if denoiser == "oidn" {
+        stats["denoise_device"] = format!("{device:?}").to_ascii_lowercase().into();
+    }
     if let Some(p) = passes {
         stats["passes"] = p;
     }
@@ -811,4 +844,23 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
         std::fs::write(p, serde_json::to_vec_pretty(&stats)?)?;
     }
     Ok(stats)
+}
+
+fn flip_rows(pixels: &mut [Vec3], width: usize) {
+    let mut rows = pixels.chunks_exact_mut(width);
+    while let (Some(top), Some(bottom)) = (rows.next(), rows.next_back()) {
+        top.swap_with_slice(bottom);
+    }
+}
+
+#[test]
+fn flip_rows_preserves_pixels() {
+    for height in [1, 2, 3, 4] {
+        let mut pixels: Vec<_> = (0..3 * height).map(|i| Vec3::splat(i as f32)).collect();
+        let original = pixels.clone();
+        flip_rows(&mut pixels, 3);
+        assert!(pixels.chunks_exact(3).eq(original.chunks_exact(3).rev()));
+        flip_rows(&mut pixels, 3);
+        assert_eq!(pixels, original);
+    }
 }

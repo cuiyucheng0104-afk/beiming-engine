@@ -80,6 +80,7 @@ BEIMING_CORE_TEST_PACKS=<包目录>[:<包目录>…] node beiming/sources/core/c
 ```sh
 core-render pack-info <包目录> [--frame k] [--record 核对记录.json]       # 不渲，stdout 一行统计（三角形数是从几何文件实际读到的每个网格的三角形数，乘以这一帧画出来的实例）；--record 写场景包核对记录
 core-render render-pack <包目录> -o out.png [--frame k] [--spp N] [--width W --height H] [--hdr out.raw] [--no-denoise] [--stats s.json] [--passes 目录 [--light-paths]]
+                       [--denoise-device cpu|cuda|metal|default]
                        [--pixel-filter box|gaussian|blackman-harris] [--filter-width 像素] [--clamp-direct 上限] [--clamp-indirect 上限] [--filter-glossy 模糊]
 ```
 
@@ -106,7 +107,9 @@ core-render render-pack <包目录> -o out.png [--frame k] [--spp N] [--width W 
 
 ## 降噪的口径
 
-`render-pack` 与 `render` 的 `--hdr`、PNG 是降噪之后的（`--no-denoise` 或预设里 `native.denoise` 为假时不降噪；`--passes` 的 `color` 永远不降噪）。编进了 OIDN（cargo 特性 `oidn`，构建档见下一节）时先试 `src/denoise.rs` 的 `oidn()`，拿不到设备或出错就在 stderr 记一行 `oidn: …`、退回自带的小波降噪，stats 的 `denoise` 记 `oidn` 或 `atrous`。默认档（`../chassis/build.mjs` 的 `buildRenderer`，第 2 级与回归用的就是它）不编 OIDN，出的帧是小波降噪。
+`render-pack` 与 `render` 的 `--hdr`、PNG 是降噪之后的（`--no-denoise` 或预设里 `native.denoise` 为假时不降噪；`--passes` 的 `color` 永远不降噪）。省略设备参数时，带 OIDN 的构建先用 CPU 降噪，失败就在 stderr 记一行 `oidn: …`，退回自带的小波降噪。默认构建没有编进 OIDN，直接用小波降噪。
+
+`render-pack --denoise-device cpu|cuda|metal|default` 指定 OIDN 设备，`default` 交给 OIDN 选。启用降噪并显式指定设备时，缺 OIDN、设备不可用或降噪失败都会报错退出。stdout 统计的 `denoise` 记降噪方式，用了 OIDN 时另有 `denoise_device`，值为设备选项（省略时为 `cpu`）。
 
 降噪后的颜色不进出层：输出通道契约（`beiming/kernel/contracts/passes/`）第 1 节写明降噪之后的颜色不在那一套通道里，也没给它起名字，所以降噪后的线性颜色只从 `--hdr <文件>` 出（RGB f32 小端、行主序、没有文件头，与出层的层文件同一种写法；编进 OIDN 时就是 OIDN 的结果），`--passes` 里的 `color` 仍是未降噪的样本均值。同一次渲染里，`--hdr` 与把出层的 `color`（取 RGB）、`denoiseAlbedo`、`denoiseNormal` 喂给下面的 `denoise` 子命令（按 Cycles 的行序翻过去再翻回来）得到的结果逐位相同（Mac 上 `part_03B` 第 12 帧实测）。
 
@@ -123,7 +126,7 @@ core-render render-pack <包目录> -o out.png [--frame k] [--spp N] [--width W 
 | 输入乘不乘曝光 | 场景线性的样本均值，曝光在显示变换里 | 颜色不乘，但曝光经 `hdrScale` 进了降噪 | 不乘，也不进降噪 |
 | 预过滤、`cleanAux` | 界面属性 `denoising_prefilter` 默认 `ACCURATE`：先各用一个 `RT` 过滤器原地降噪反照率与法线（同一质量），颜色那一遍开 `cleanAux`；`FAST` 不预过滤、`cleanAux` 关；`NONE` 不预过滤、`cleanAux` 开（对拍：三档在 Blender 与这边各设成同一档，CPU 上最大相对差都不到 7e-6） | 不预过滤，`cleanAux` 取默认（关） | `ACCURATE`（`render-pack`）；`denoise` 子命令三档都能选 |
 | 质量 | 界面属性 `denoising_quality` 默认 `HIGH` | `High` | `HIGH`，预过滤的两个过滤器也是 |
-| 设备 | 界面属性 `denoising_use_gpu` 默认关：最终渲染在 CPU 上降噪 | 库的默认设备（OIDN 挑最快的一个） | `render-pack` 固定 CPU；`denoise` 子命令 `--device cpu|cuda|metal|default` |
+| 设备 | 界面属性 `denoising_use_gpu` 默认关：最终渲染在 CPU 上降噪 | 库的默认设备（OIDN 挑最快的一个） | `render-pack` 用 `--denoise-device` 选，`denoise` 用 `--device` 选，两者都默认 CPU |
 | 行序 | 渲染缓冲第一行是画面最下面一行（对拍：不翻时最大绝对差 2.66） | 画面第一行是最上面一行 | 喂进去之前上下翻成 Cycles 的行序，出来再翻回 |
 
 `oidn` crate 2.5.1（源码在 cargo 缓存里，已读）的 `RayTracing` 不够用：它的 `clean_aux()` 设的参数名是 `clean_aux`，OIDN 2.5 只认 `cleanAux`（Blender 自带库里只有这个字串），设了等于没设；它也没有单独降噪辅助层的接口。所以 `oidn()` 只用 crate 的设备与缓冲（`Device::cpu()` 等、`create_buffer`、`read`），过滤器全走它带的 C 绑定 `oidn::sys`（`oidnNewFilter`、`oidnSetFilterImage`、`oidnSetFilterBool`、`oidnSetFilterInt`、`oidnCommitFilter`、`oidnExecuteFilter`），参数名照 OIDN：`hdr`、`srgb`、`cleanAux`、`quality`。
@@ -333,6 +336,36 @@ BEIMING_BLENDER=<Blender 4.5 的可执行文件> node -e "import('./beiming/sour
 | 1 | RTX 5090，Vulkan 硬件求交 | 25e5d63441f57be7 | 6.556e-3 / 6.835e-3（0.96） | 9.577e-3 / 5.361e-3（1.79） | 过 | 过 | 过 |
 
 这是照这张表的格式记的第一轮；之前改图案节点与继续弹射的各次读数在 [STRUCTURES.md](STRUCTURES.md) 第 57、61 条，没有按轮记。两行都没有出现信号（差距不到地板的 3 倍；三项都过，没有修坏）。三项的取值点自己的读数：`l4-bevel` color 苹果 M5 Pro 5.38e-4、RTX 5090 5.37e-4（门 6.39e-4），高光 IoU 0.9974、圆角剖面 RMS 0.516 度、高光带宽相对差 0.0055；`l4-ao` color 2.31e-3（门 3.02e-3）、勾线 IoU 0.9675；`l4-mirror` color 1.08e-2（门 1.36e-2）、高光 IoU 0.9971，两台相同到列出的位数。
+
+## 评估过、先不做：自适应采样（issue #287）
+
+量了什么：照 Cycles（blender/cycles 的 `kernel/film/adaptive_sampling.h`、`integrator/adaptive_sampling.cpp`、`scene/integrator.cpp`，提交 6ea3d9bc）的判据离线模拟。误差 = 三通道 |全部均值 − 半数均值| 之和 ÷（0.0001 + 归一项），归一项在三通道之和小于 1 时取平方根、否则取它本身；界面阈值内部乘 5；最少样本数自动取 max(4, ⌈16 / 阈值^0.3⌉)（0.01、0.02、0.05 各是 64、52、40）；每 16 个样本查一次；没收敛的像素把上下左右（两遍盒式）的邻居拉回来。半数用「前一半样本」代替 Cycles 的 class-A 样本（内核渲 N 个样本就是前 N 个，两者都是分层较好的一半，不完全等价）。每帧在 8 到 128（步长 8）、144 到 256（步长 16）、512、1024 采样各渲一遍（`render-pack --no-denoise`，`BEIMING_CORE_FILM_DUMP` 取原始累加和），参考是 1024 采样；分析脚本不进仓库。1280×720，苹果 M5 Pro。
+
+| 场景 | 阈值 | 平均采样数 | 样本省 | 按 SIMD 组省 | 首查后仍活跃 | 相对均方误差：自适应 / 同预算均匀 / 均匀 256 | HDR-FLIP：自适应 / 同预算均匀 / 均匀 256 |
+|---|---|---|---|---|---|---|---|
+| 03B 第 12 帧 | 0.01 | 81 | 68% | 67% | 1.8% | 2.0e-5 / 5.6e-5 / 1.2e-5 | 0.0115 / 0.0119（80）/ 0.0067 |
+| 03B 第 12 帧 | 0.05 | 48 | 81% | 81% | 0.11% | 5.6e-5 / 1.1e-4 | 0.0146 / 0.0146（48） |
+| l4-mirror | 0.01 | 92 | 64% | 62% | 8.8% | 2.2e-3 / 8.0e-3 / 2.2e-3 | 0.0146 / 0.0202（88）/ 0.0126 |
+| l4-sun | 0.01 | 81 | 69% | 68% | 0.4% | 1.1e-3 / 4.4e-3 / 1.3e-3 | 0.0030 / 0.0034（80）/ 0.0025 |
+| l4-emission | 0.01 | 187 | 27% | 12% | 67% | 1.5e-3 / 2.5e-3 / 1.4e-3 | 0.0374 / 0.0382（192）/ 0.0316 |
+| l4-emission | 0.05 | 57 | 78% | 74% | 26% | 8.6e-3 / 1.2e-2 | 0.0669 / 0.0710（56） |
+
+- 样本：03B 与 sun 98% 以上的像素、mirror 91% 的像素在第一次检查（最少样本数刚过）就停，emission 只停三分之一到四分之三；省的几乎全是「最少样本数到 256」那一段。阈值 0.02 时 03B 省 75%、mirror 71%、sun 75%、emission 50%。
+- 画质：相对均方误差被少数难像素（镜面、亮点）主导，自适应把预算花在它们身上，同预算下低 1.3 到 8 倍，mirror、sun 与均匀 256 持平；HDR-FLIP 看整幅画面，同预算下只好 0% 到 28%（03B、emission 只差 0% 到 6%，mirror 28%、sun 12%），比均匀 256 差。也就是说，省下的大头相当于把采样数降到最少样本数，今天改 `--spp` 就能得到；自适应自己的贡献是把剩下的样本挪给难像素。
+- 时间：内核一次派发算整幅画面，没有波前调度，收敛像素提前退出空出来的线程帮不了别的像素；一个 SIMD 组（8×4 像素）里只要还有一个活跃像素，整组照样跑完最慢的那条路径。按 SIMD 组算，可省时间是上表「按 SIMD 组省」（简单场景与样本省差 1 到 2 个点，emission 从 27% 降到 12%）。没打中物体的像素在这些帧里只占 1.3% 到 8.8%，占省下样本的 1.3% 到 8.9%，「背景本来就便宜」的折扣在这里很小。单次实测 `trace_ms`：80 采样比 256 采样少 64%（03B）、66%（sun），与样本省同量级。
+- 结论：先不实现。省下的大头靠调低采样数就能拿到，自适应自己多给的只是把样本挪给少数难像素；等出现「难像素很稀、其余早就干净」而整帧又必须打高采样的镜头时再做，照 Cycles 原样做、最少样本数开放成可配置。只做空间复用的 ReSTIR 同理，等多光源室内或强间接光成了瓶颈再评。
+- 没验证的：每个像素的实际代价（同一组里各像素路径长短不同，要改内核计数才量得到）、空线程每次派发的固定开销、class-A 半数与前一半的差别、5090 上的折扣；`trace_ms` 每个采样数只跑一次，512、1024 两档偏高。
+
+## 评估过、没采用：MaterialX + OpenPBR 生成材质（issue #291）
+
+量了什么：用 MaterialX 1.39.5 的 Python 包，把一个最小的 OpenPBR 材质（清漆 `coat_weight` 1 + 粗糙度贴图）交给它自带的 WGSL 生成器与 Slang 生成器出码，再用与本目录同版本的 naga 30.0.1（`naga-cli`）校验。材质与出码脚本在没有合入 main 的分支 `exp/materialx-slang-eval` 的 `experiments/materialx-eval/`，复现命令写在 `gen.py` 开头。
+
+- 【实测】「WGSL 生成器」（`WgslShaderGenerator`）出的不是 WGSL，是带 `#version 450` 与 `#define` 的 Vulkan GLSL，要再经 GLSL 到 WGSL 的转译才能用。naga 的 WGSL 前端在第 1 行报 `expected global item … found "#"`；改走 naga 的 GLSL 前端，顶点阶段通过并能转出 WGSL，片元阶段（2220 行）在第 71 行 `#define geometry_thin_walled bool(geometry_thin_walled)` 解析失败。
+- 【实测】生成的是光栅用的表面着色器：每个闭包函数收一个 `ClosureData`（灯方向 `L`、视线 `V`、模式：反射 / 透射 / 间接 / 发光），写回 `BSDF { response; throughput; }`，即「给定一盏灯的方向算出一份颜色」，间接光读预滤波的环境贴图；分层（`mx_layer_bsdf`）用方向反照率把下层按 `throughput` 压暗。没有「按随机数采一个方向」的函数，也不返回概率密度。Slang 生成器出的形状相同（同一个 `BSDF` 结构、同样读环境贴图）。
+- 【实测】内核要的是另一种形状：`shaders/closure.wgsl` 的 `bsdf_eval`（求值加概率密度）、`bsdf_sample`（采方向），闭包逐个照 Cycles 移植，D9（[../GATES.md](../GATES.md)）按 Cycles 的口径对拍。生成器的输出接不进这里，所以替代不了内核材质。
+- 【实测】A 路线一侧也没有手写的物理材质可替：离屏的 TSL 材质是三档卡通与表面层（`engine/offscreen/tsl/toon.js` 231 行、`surface.js` 96 行，近一个月 3 次提交），OpenPBR 表达不了卡通分档。内核这边的材质（`closure.wgsl` 548 行、`shader.wgsl` 705 行、`../shaders/microfacet.wgsl` 474 行、`ggx_tables.wgsl` 37 行，不计空行与注释行）近一个月 31 次提交，生成方案一行也省不掉。
+- 结论：不做。MaterialX 只可能在将来 A 路线要上写实 PBR 时，当作光栅一侧的材质描述来源；那时再评，且要另配 GLSL 到 WGSL 的转译（naga 的 GLSL 前端在这份生成码上过不去）。
+- 没验证：Slang 经 slangc 转 WGSL 这一条【未测量】：Homebrew 没有 slangc，pip 的 slangpy 0.43.1 只带编译库、不带 slangc 命令；MaterialX 生成码与 three.js 内置物理材质的画面差异【未测量】。
 
 ## 改之前
 

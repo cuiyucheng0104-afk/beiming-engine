@@ -245,7 +245,7 @@ def render(f):
     path = Path(out) / 'frame.png'
     scene.render.filepath = str(path)
     bpy.ops.render.render(write_still=True)
-    # 哈希解码后的像素：PNG 里有 Cycles 写的渲染耗时等文本块，随机器负载变，关掉印记也去不干净
+    # 哈希解码后的像素：PNG 文本块里有出图时刻（到秒）和 Cycles 渲染耗时，关掉印记也去不掉 Cycles 计时块
     image = bpy.data.images.load(str(path), check_existing=False)
     pixels = np.empty(len(image.pixels), np.float32)
     image.pixels.foreach_get(pixels)
