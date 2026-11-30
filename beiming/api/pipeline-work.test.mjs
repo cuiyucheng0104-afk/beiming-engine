@@ -516,3 +516,170 @@ test('无声成片调用 observeMetrics 不报 500；有声成片保持响度读
     '损坏成片仍应报 failure.ffmpeg（500）',
   );
 });
+
+test('同一个核心场景包用目录和 pack.json 两种入口引用时建键口径一致：改网格两镜头均换键，不改时两键稳定', async () => {
+  const dir = join(root, 'pack-entry-parity');
+  const filmDir = join(dir, 'film');
+  mkdirSync(join(filmDir, 'shots'), { recursive: true });
+  const packRoot = join(filmDir, 'shots', 'pack');
+  writePack(packRoot, platesPack());
+  writeFileSync(join(filmDir, 'shots', 's03.py'), 'script = 1\n');
+
+  const lock = baseLock();
+  const film = {
+    format: 'film/3.0',
+    id: 'f_pack_parity',
+    output: { size: SIZE, fps: '24/1', frames: 6 },
+    shots: [
+      { id: 's01', in: 0, out: 2, source: 'core', host: 'offscreen', mode: 'build-script', entry: 'shots/pack', colorRef: 'display' },
+      { id: 's02', in: 2, out: 4, source: 'core', host: 'offscreen', mode: 'build-script', entry: 'shots/pack/pack.json', colorRef: 'display' },
+      { id: 's03', in: 4, out: 6, source: 'blender', host: 'cycles', mode: 'build-script', entry: 'shots/s03.py', colorRef: 'display' },
+    ],
+    style: { view: { scene: 'agx-mhc', display: 'srgb' } },
+  };
+
+  const keyFor = (shot, targetFilm = film) => {
+    const inputs = pipeline.buildShotCacheInputs({ film: targetFilm, lock, shot, filmDir, tier: 'draft' });
+    const { determinism: _d, tier, samples, size, subs, layers, ...five } = inputs;
+    return {
+      inputs,
+      entry: computeFrameCacheKey({ ...five, renderSpec: { tier, samples, size, frame: 0, subs, layers } }),
+    };
+  };
+
+  const a1 = keyFor(film.shots[0]);
+  const b1 = keyFor(film.shots[1]);
+  const c1 = keyFor(film.shots[2]);
+
+  assert.deepEqual(b1.inputs.loadedFiles, a1.inputs.loadedFiles, '目录入口与 pack.json 入口必须对同一个场景包的全部文件建键');
+  assert.ok(b1.inputs.loadedFiles.some((f) => f.path === 'shots/pack/geometry.glb'), 'pack.json 入口必须把网格文件纳入缓存键');
+  assert.deepEqual(c1.inputs.loadedFiles.map((f) => f.path), ['shots/s03.py'], '其他镜头不得被场景包文件污染');
+
+  // 未改动文件时，两个镜头的缓存键保持稳定
+  const a1Again = keyFor(film.shots[0]);
+  const b1Again = keyFor(film.shots[1]);
+  assert.equal(a1Again.entry.shotKey, a1.entry.shotKey, '未改文件时目录入口镜头 shotKey 应稳定');
+  assert.equal(a1Again.entry.key, a1.entry.key, '未改文件时目录入口镜头帧键应稳定');
+  assert.equal(b1Again.entry.shotKey, b1.entry.shotKey, '未改文件时 pack.json 入口镜头 shotKey 应稳定');
+  assert.equal(b1Again.entry.key, b1.entry.key, '未改文件时 pack.json 入口镜头帧键应稳定');
+
+  // 仅存在 pack.json 入口的核心镜头时，其他镜头同样不应被该包文件污染
+  const onlyManifestFilm = {
+    ...film,
+    output: { ...film.output, frames: 4 },
+    shots: [{ ...film.shots[1], in: 0, out: 2 }, { ...film.shots[2], in: 2, out: 4 }],
+  };
+  const cOnly = keyFor(onlyManifestFilm.shots[1], onlyManifestFilm);
+  assert.deepEqual(cOnly.inputs.loadedFiles.map((f) => f.path), ['shots/s03.py'], '仅有 pack.json 入口镜头时也不得污染其他镜头');
+
+  // 修改场景包内的网格文件后，两种入口写法的缓存键必须同时变化，且其他镜头不变
+  const meshPath = join(packRoot, 'geometry.glb');
+  const meshBefore = readFileSync(meshPath);
+  const meshAfter = Buffer.concat([meshBefore, Buffer.from([1, 2, 3, 4])]);
+  writeFileSync(meshPath, meshAfter);
+
+  const a2 = keyFor(film.shots[0]);
+  const b2 = keyFor(film.shots[1]);
+  const c2 = keyFor(film.shots[2]);
+  assert.notEqual(a2.entry.shotKey, a1.entry.shotKey, '改网格后目录入口镜头 shotKey 必须变化');
+  assert.notEqual(a2.entry.key, a1.entry.key, '改网格后目录入口镜头帧键必须变化');
+  assert.notEqual(b2.entry.shotKey, b1.entry.shotKey, '改网格后 pack.json 入口镜头 shotKey 必须变化');
+  assert.notEqual(b2.entry.key, b1.entry.key, '改网格后 pack.json 入口镜头帧键必须变化');
+  assert.deepEqual(b2.inputs.loadedFiles, a2.inputs.loadedFiles, '改网格后两种入口的文件摘要仍应一致');
+  assert.equal(c2.entry.shotKey, c1.entry.shotKey, '改场景包网格不应影响无关镜头');
+
+  // 改动后再重复计算，两个新键继续保持稳定
+  assert.equal(keyFor(film.shots[0]).entry.key, a2.entry.key);
+  assert.equal(keyFor(film.shots[1]).entry.key, b2.entry.key);
+
+  if (hasFfmpeg()) {
+    const cache = openShotCache(join(dir, 'deliver', '.shot-cache'));
+    const corePlan = [
+      { shot: film.shots[0], frames: [0, 1] },
+      { shot: film.shots[1], frames: [2, 3] },
+    ];
+    const r1 = await pipeline.renderPlan({ film, lock, filmDir, tier: 'draft', plan: corePlan, outDir: join(dir, 'j1'), pool: recordingPool(), lutPath, cache });
+    assert.deepEqual([r1.renderedFrames, r1.cachedFrames], [4, 0]);
+    const poolHit = recordingPool();
+    const r2 = await pipeline.renderPlan({ film, lock, filmDir, tier: 'draft', plan: corePlan, outDir: join(dir, 'j2'), pool: poolHit, lutPath, cache });
+    assert.deepEqual([r2.renderedFrames, r2.cachedFrames], [0, 4], '未改网格时两镜头均应命中缓存');
+    assert.deepEqual(poolHit.calls, {});
+
+    writeFileSync(meshPath, Buffer.concat([meshAfter, Buffer.from([5, 6, 7, 8])]));
+    const poolMiss = recordingPool();
+    const r3 = await pipeline.renderPlan({ film, lock, filmDir, tier: 'draft', plan: corePlan, outDir: join(dir, 'j3'), pool: poolMiss, lutPath, cache });
+    assert.deepEqual([r3.renderedFrames, r3.cachedFrames], [4, 0], '改网格后两镜头均应失效重渲');
+    assert.deepEqual(Object.keys(poolMiss.calls).sort(), ['s01', 's02']);
+  }
+});
+
+test('视频数据截断的 MP4 单查响度时照实报解码失败，只有视频流的正常小片回无音轨', { skip: noFfmpeg }, async () => {
+  const dir = join(root, 'observe-metrics-truncated');
+  const store = createStore(join(dir, 'data'));
+  const work = createWork({ store, library: {}, reviewer: null, scheduler: new Scheduler() });
+
+  const setupDelivered = (id, makeMedia) => {
+    const ws = store.workspace(id);
+    const film = {
+      format: 'film/3.0',
+      id,
+      output: { size: [64, 36], fps: '24/1', frames: 24 },
+      shots: [{ id: 's01', in: 0, out: 24, source: 'three', host: 'page', mode: 'cards-data', colorRef: 'display' }],
+      style: { view: { scene: 'agx-mhc', display: 'srgb' } },
+      predicates: { base: ['floor@1'] },
+      delivery: { master: 'h264-crf14-bt709' },
+      audio: { mode: 'none' },
+    };
+    writeFileSync(ws.resolve('film.json'), JSON.stringify(film));
+    ws.commitRevision(0);
+    const bundleDir = join(store.filmDir(id), 'deliver', 'job-1', 'bundle');
+    mkdirSync(bundleDir, { recursive: true });
+    const master = join(bundleDir, 'master.mp4');
+    makeMedia(master);
+    store.writeMeta(id, { id, lastDeliver: { job: 'job-1', rev: 0, dir: 'deliver/job-1/bundle', ok: true } });
+    return master;
+  };
+
+  // 1. 只有视频流的正常小片（带 faststart 容器头在前）：单查响度应回无音轨
+  const validMaster = setupDelivered('f_video_only_ok', (master) => {
+    execFileSync('ffmpeg', [
+      '-nostdin', '-hide_banner', '-v', 'error', '-y',
+      '-f', 'lavfi', '-i', 'testsrc2=s=64x36:r=24:d=1',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', master,
+    ]);
+  });
+  const okRes = await work.observeMetrics('f_video_only_ok', { metrics: ['audioLoudness'] });
+  assert.equal(okRes.data.expectedCount, 1);
+  assert.equal(okRes.data.actualCount, 1);
+  assert.deepEqual(okRes.data.items[0], {
+    metric: 'audioLoudness',
+    unit: 'LUFS',
+    value: null,
+    details: { status: 'no-audio', truePeakDbtp: null },
+  });
+
+  // 2. 把后半截字节截掉的 MP4（容器头仍可读、视频数据已截断）：不得误判为无音轨，应报 failure.ffmpeg
+  const fullBytes = readFileSync(validMaster);
+  setupDelivered('f_video_truncated', (master) => {
+    writeFileSync(master, fullBytes.subarray(0, Math.floor(fullBytes.length / 2)));
+  });
+  await assert.rejects(
+    work.observeMetrics('f_video_truncated', { metrics: ['audioLoudness'] }),
+    (e) => e?.code === 'failure.ffmpeg' && e?.status === 500,
+    '视频数据被截断的 MP4 单查响度不得误报无音轨，应报 failure.ffmpeg（500）',
+  );
+
+  // 3. 恰好在数据包边界截断掉后半段帧的 MP4（前段可解码但总帧数少于容器头声明）：同样应报 failure.ffmpeg
+  const packets = JSON.parse(execFileSync('ffprobe', [
+    '-v', 'error', '-show_packets', '-show_entries', 'packet=pos', '-of', 'json', validMaster,
+  ], { encoding: 'utf8' })).packets;
+  const cutPos = Number(packets[Math.floor(packets.length / 2)].pos);
+  setupDelivered('f_video_pkt_truncated', (master) => {
+    writeFileSync(master, fullBytes.subarray(0, cutPos));
+  });
+  await assert.rejects(
+    work.observeMetrics('f_video_pkt_truncated', { metrics: ['audioLoudness'] }),
+    (e) => e?.code === 'failure.ffmpeg' && e?.status === 500,
+    '在包边界截断缺失后半段帧的 MP4 单查响度应报 failure.ffmpeg（500）',
+  );
+});

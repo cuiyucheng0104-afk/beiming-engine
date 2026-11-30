@@ -27,7 +27,7 @@ import { audioLoudness, blackFreezeDup, buildContactSheet, buildCutStrips, cutYd
 import { caps as blenderCaps } from '../sources/blender/caps.mjs';
 import { caps as coreCaps } from '../sources/core/caps.mjs';
 import { sourceKey as coreKey } from '../sources/core/chassis/build.mjs';
-import { findRenderer, planRender as planCore, startSource as startCore } from '../sources/core/source.mjs';
+import { findRenderer, packDir, planRender as planCore, startSource as startCore } from '../sources/core/source.mjs';
 import { planRender as planBlender, startSource as startBlender } from '../sources/blender/host.mjs';
 import { caps as threeCaps } from '../sources/three/caps.mjs';
 import { planRender as planThree } from '../sources/three/plan.mjs';
@@ -266,6 +266,8 @@ const isExpectedKeyError = (e) => (
   || e instanceof RangeError
 );
 
+const entryAbsOf = (rendering, base) => (rendering.source === 'core' ? packDir(base, rendering.entry) : join(base, rendering.entry));
+
 export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events = eventsTable(film), device, engineDigest, cardsDigest, engineRoot }) {
   const r = renderingOf(shot), source = r.source;
   const caps = SOURCE_CAPS[source]?.();
@@ -275,7 +277,7 @@ export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events =
 
   const loadedFiles = [];
   if (typeof r.entry === 'string' && r.entry) {
-    const entryAbs = join(base, r.entry);
+    const entryAbs = entryAbsOf(r, base);
     const entryStat = statSync(entryAbs, { throwIfNoEntry: false });
     if (entryStat) {
       const ownFiles = entryStat.isDirectory()
@@ -287,9 +289,9 @@ export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events =
       const otherDirPrefixes = [];
       for (const x of film.shots) {
         if (x.id === shot.id) continue;
-        const otherEntry = renderingOf(x).entry;
-        if (typeof otherEntry !== 'string' || !otherEntry) continue;
-        const otherAbs = join(base, otherEntry);
+        const other = renderingOf(x);
+        if (typeof other.entry !== 'string' || !other.entry) continue;
+        const otherAbs = entryAbsOf(other, base);
         const otherRel = relative(base, otherAbs).split(sep).join('/');
         otherFiles.add(otherRel);
         if (otherRel && !otherRel.startsWith('..') && statSync(otherAbs, { throwIfNoEntry: false })?.isDirectory()) {
