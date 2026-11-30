@@ -24,6 +24,29 @@
    - `degenerate` 由两道门给出：一是点集本身，重合、独立世界点不足 4 个（世界坐标相差不超过点集半径的 `1e-9` 视为同一点）、共线或共面且正对相机，在减质心、除以点集半径后的坐标上判定；二是解处的可辨识性，把位置按点集半径、角度与 `fovY` 按弧度归一后求重投影残差雅可比的 `J^T J`（7x7），最小与最大特征值之比低于 `1e-7` 即 7 个自由度局部不可唯一辨识（如正对平面的四角加光轴上一点，或相机距点集约 10 倍半径以上、`fovY` 约 11° 以下透视过弱时）。
    - 求解与两道门都在减去质心后的局部坐标里做，长度量按点集半径归一，结果再加回质心，世界坐标整体大平移不影响判定（回归覆盖半径 `2^-20`、平移 `262144` 及半径 `1e-9` 到 `1e9`）；`near`/`far` 或点坐标极端到 `world`/`proj` 出现非有限数时报 `usage.bad-argument`，不返回矩阵。
 
+## 音视频成片量测（`metrics/video-audio.mjs`）
+
+帧号一律从 0 起按解码显示次序编号，保留可变帧率素材的原帧序；缺少 `ffmpeg` / `ffprobe` 时返回 `{ metric, value: null, details: { code: 'tool-missing', tool }, unit }`。
+
+### `cutScene(filePath, threshold = 0.3)`
+
+- 采用 FFmpeg `select='gte(scene,0)'` 配合 `metadata=print` 逐帧读取 `lavfi.scene_score`，跳过第 0 帧，返回所有 `lavfi.scene_score > threshold` 的帧号列表；`threshold` 范围为 `[0, 1]`。
+- 与 `scdet` 的区别：两者均取相邻帧像素绝对差均值（MAFD）与相邻 MAFD 变化量的较小值，但 `select` 将 8 位等效码差除以 100 并截断至 `[0, 1]`，而 `scdet` 按位深满幅（8 位为 256）归一为 0–100 百分数。因此 8 位视频上同一硬切的 `select` 分数约为 `scdet / 100` 的 2.56 倍；本接口只保留单一默认口径 `select`，与 `select='gt(scene,0.30)'` 保持一致。
+
+### `blackFreezeDup(filePath, options?)` 与 `BLACK_FREEZE_DUP_DEFAULTS`
+
+统一默认阈值收口在冻结常量 `BLACK_FREEZE_DUP_DEFAULTS`（从 `metrics/index.mjs` 与顶层 `observe/index.mjs` 导出），一套实现同时量测三种现象（全片先转 8 位 `yuv444p` 后经 `blackframe` 与 `signalstats` 读取）：
+
+| 现象 | 参数 | 默认值 | 合法范围 | 判定口径 |
+| --- | --- | --- | --- | --- |
+| 黑帧 | `blackLevel` | `32` | `0–255` 整数 | 单帧内亮度 `< blackLevel` 的像素占比 `>= blackPercent%` 记为黑帧，按帧计 |
+| 黑帧 | `blackPercent` | `98` | `0–100` 整数 | 同上 |
+| 冻结段 | `freezeDiff` | `0.15` | `0–255` 有限数 | 相邻帧 `max(YDIF, UDIF, VDIF) <= freezeDiff`（约 −64.6 dB）且连续帧数 `>= freezeFrames`，输出含两端闭区间 `[start, end]` |
+| 冻结段 | `freezeFrames` | `3` | `>= 2` 整数 | 同上；默认 3 帧可将单帧原样重复一次排除在冻结段之外 |
+| 重复帧 | `duplicateDiff` | `0` | `0–255` 有限数 | 相邻帧 `max(YDIF, UDIF, VDIF) <= duplicateDiff`，报重复出现的后一帧帧号 |
+
+可选 `cutThreshold`（`0–255`）复用同一遍 `yuv444p` 的 `YDIF` 顺带收集切点。与 FFmpeg `blackdetect` / `freezedetect` 按秒计最短时长并报半开区间 `[start_s, end_s)` 不同，本接口全程按整数帧计，不因帧率换算把单帧重复混入冻结段；三段合成片与历史滤镜的并排对照基准见 [O1-CASE-RECHECK.md](metrics/O1-CASE-RECHECK.md)。
+
 ## 画面能量尺子与小指标（`metrics/energy-rulers.mjs`）
 
 通用口径：

@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { layoutEdges, pixelBbox, colorPalette, motionZoomPan, loopClosurePsnr,
-  deliverSpec, audioLoudness, blackFreezeDup, cutYdif, cutScene } from './index.mjs';
+  deliverSpec, audioLoudness, BLACK_FREEZE_DUP_DEFAULTS, blackFreezeDup, cutYdif, cutScene } from './index.mjs';
 
 function frame(width, height, pixel) {
   const rgba = new Uint8Array(width * height * 4);
@@ -125,4 +125,111 @@ test('工具缺失返回统一量测结构', async () => {
       assert.equal(result.value, null);
     }
   } finally { process.env.PATH = original; }
+});
+
+function buildLosslessMp4(file, inputs, filterComplex) {
+  const args = ['-nostdin', '-hide_banner', '-v', 'error'];
+  for (const input of inputs) args.push('-f', 'lavfi', '-i', input);
+  args.push('-filter_complex', `${filterComplex},setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709`,
+    '-c:v', 'libx264', '-qp', '0', '-pix_fmt', 'yuv420p',
+    '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv', file);
+  const res = spawnSync('ffmpeg', args);
+  assert.equal(res.status, 0, res.stderr.toString());
+}
+
+function hasFfmpeg() {
+  return !['ffmpeg', 'ffprobe'].some(tool => spawnSync(tool, ['-version']).error?.code === 'ENOENT');
+}
+
+test('cut.scene：lavfi 三处硬切在阈值 0.30 下精确命中且不多报不漏报', async t => {
+  if (!hasFfmpeg()) return t.skip('环境缺少音视频工具');
+  const dir = mkdtempSync(join(tmpdir(), 'observe-scene-'));
+  try {
+    const file = join(dir, 'three-cuts.mp4');
+    // 24 fps 共 48 帧：0..11 灰、12..23 红、24..35 绿、36..47 连续运动 testsrc2，硬切位于第 12、24、36 帧。
+    buildLosslessMp4(file, [
+      'color=c=0x808080:s=128x96:r=24:d=0.5',
+      'color=c=0xFF0000:s=128x96:r=24:d=0.5',
+      'color=c=0x00FF00:s=128x96:r=24:d=0.5',
+      'testsrc2=s=128x96:r=24:d=0.5',
+    ], '[0:v][1:v][2:v][3:v]concat=n=4:v=1:a=0');
+    const byDefault = await cutScene(file);
+    const at030 = await cutScene(file, 0.3);
+    assert.deepEqual(byDefault.value, [12, 24, 36]);
+    assert.deepEqual(at030.value, [12, 24, 36]);
+    assert.deepEqual(at030.details, { threshold: 0.3 });
+    // 第 12 帧 select 约 0.45，第 24、36 帧均高于 0.50，验证 0-1 阈值按 select 口径过滤。
+    assert.deepEqual((await cutScene(file, 0.5)).value, [24, 36]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  assert.equal(existsSync(dir), false);
+});
+
+test('frame.black-freeze-dup：统一默认阈值表与 lavfi 已知黑帧段精确命中', async t => {
+  assert.ok(Object.isFrozen(BLACK_FREEZE_DUP_DEFAULTS));
+  assert.deepEqual(BLACK_FREEZE_DUP_DEFAULTS, {
+    blackLevel: 32,
+    blackPercent: 98,
+    freezeDiff: 0.15,
+    freezeFrames: 3,
+    duplicateDiff: 0,
+  });
+  if (!hasFfmpeg()) return t.skip('环境缺少音视频工具');
+  const dir = mkdtempSync(join(tmpdir(), 'observe-black-'));
+  try {
+    const file = join(dir, 'black-seg.mp4');
+    // 24 fps 共 48 帧：0..11 运动、12..17 纯黑（6 帧）、18..47 运动。
+    buildLosslessMp4(file, [
+      'testsrc2=s=128x96:r=24:d=0.5',
+      'color=black:s=128x96:r=24:d=0.25',
+      'testsrc2=s=128x96:r=24:d=1.25',
+    ], '[0:v][1:v][2:v]concat=n=3:v=1:a=0');
+    const res = await blackFreezeDup(file);
+    assert.deepEqual(res.value, { blackFrames: 6, freezeSegments: 1, duplicateFrames: 5 });
+    assert.deepEqual(res.details.black, [12, 13, 14, 15, 16, 17]);
+    assert.deepEqual(res.details.freezes, [[12, 17]]);
+    assert.deepEqual(res.details.duplicates, [13, 14, 15, 16, 17]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  assert.equal(existsSync(dir), false);
+});
+
+test('frame.black-freeze-dup：lavfi 已知起止冻结段精确命中', async t => {
+  if (!hasFfmpeg()) return t.skip('环境缺少音视频工具');
+  const dir = mkdtempSync(join(tmpdir(), 'observe-freeze-'));
+  try {
+    const file = join(dir, 'freeze-seg.mp4');
+    // 24 fps 共 48 帧：0..11 运动、12..23 静止同一帧（12 帧，含两端）、24..47 继续运动。
+    buildLosslessMp4(file, ['testsrc2=s=128x96:r=24:d=2.0'],
+      '[0:v]split=3[s0][s1][s2];'
+      + '[s0]trim=start_frame=0:end_frame=12,setpts=PTS-STARTPTS[p0];'
+      + '[s1]trim=start_frame=12:end_frame=13,setpts=PTS-STARTPTS,loop=loop=11:size=1:start=0,setpts=N/24/TB[p1];'
+      + '[s2]trim=start_frame=24:end_frame=48,setpts=PTS-STARTPTS[p2];'
+      + '[p0][p1][p2]concat=n=3:v=1:a=0');
+    const res = await blackFreezeDup(file);
+    assert.deepEqual(res.value, { blackFrames: 0, freezeSegments: 1, duplicateFrames: 11 });
+    assert.deepEqual(res.details.black, []);
+    assert.deepEqual(res.details.freezes, [[12, 23]]);
+    assert.deepEqual(res.details.duplicates, [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  assert.equal(existsSync(dir), false);
+});
+
+test('frame.black-freeze-dup：lavfi 单帧原样重复一次仅报重复帧不误报冻结', async t => {
+  if (!hasFfmpeg()) return t.skip('环境缺少音视频工具');
+  const dir = mkdtempSync(join(tmpdir(), 'observe-dup-'));
+  try {
+    const file = join(dir, 'dup-frame.mp4');
+    // 24 fps 共 48 帧：第 15 帧原样重复第 14 帧一次，其余相邻帧持续变化。
+    buildLosslessMp4(file, ['testsrc2=s=128x96:r=24:d=2.0'],
+      '[0:v]split=3[s0][s1][s2];'
+      + '[s0]trim=start_frame=0:end_frame=15,setpts=PTS-STARTPTS[p0];'
+      + '[s1]trim=start_frame=14:end_frame=15,setpts=PTS-STARTPTS[p1];'
+      + '[s2]trim=start_frame=15:end_frame=47,setpts=PTS-STARTPTS[p2];'
+      + '[p0][p1][p2]concat=n=3:v=1:a=0');
+    const res = await blackFreezeDup(file);
+    assert.deepEqual(res.value, { blackFrames: 0, freezeSegments: 0, duplicateFrames: 1 });
+    assert.deepEqual(res.details.black, []);
+    assert.deepEqual(res.details.freezes, []);
+    assert.deepEqual(res.details.duplicates, [15]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  assert.equal(existsSync(dir), false);
 });
