@@ -1040,6 +1040,10 @@ fn check_tables(p: &Pack) -> R<()> {
         if !mat_ok(t.field(c, "mat16").unwrap_or(&[0.0; 16])) {
             return Err(bad("frames.camera.file", format!("第 {k} 帧的 mat16 第 4、8、12 个数必须是 0、第 16 个是 1")));
         }
+        // 相机与灯的矩阵要拆成位置、朝向、缩放交给内核：行列式是 0 拆不出朝向（拆出来是非数值）。契约没禁，这里装不了
+        if det3(t.field(c, "mat16").unwrap_or(&[0.0; 16])) == 0.0 {
+            return Err(fail(UNSUPPORTED, "frames.camera.file", format!("第 {k} 帧的 mat16 左上 3×3 的行列式是 0，定不出相机的朝向，这个读入器不收")));
+        }
         let fov = t.field(c, "fovY").map_or(0.0, |x| x[0]);
         if !(fov > 0.0 && (fov as f64) < std::f64::consts::PI) {
             return Err(bad("frames.camera.file", format!("第 {k} 帧的 fovY 是 {fov}，必须在 (0, π) 里")));
@@ -1059,6 +1063,9 @@ fn check_tables(p: &Pack) -> R<()> {
             let row = t.row(k, j);
             if !mat_ok(t.field(row, "mat16").unwrap_or(&[0.0; 16])) {
                 return Err(bad("frames.lights.file", format!("第 {k} 帧灯 {} 的 mat16 第 4、8、12 个数必须是 0、第 16 个是 1", l.name)));
+            }
+            if det3(t.field(row, "mat16").unwrap_or(&[0.0; 16])) == 0.0 {
+                return Err(fail(UNSUPPORTED, "frames.lights.file", format!("第 {k} 帧灯 {} 的 mat16 左上 3×3 的行列式是 0，定不出灯的朝向，这个读入器不收", l.name)));
             }
             if let Some(w) = t.field(row, "watts") {
                 if w[0] < 0.0 {
@@ -1251,16 +1258,12 @@ impl Pack {
     /// Blender 的 `get_mask`）。集合号超过 `MAX_RECEIVER_SET` 报 `contract.unsupported-input`。
     pub fn light_links(&self) -> std::result::Result<LightLinks, PackError> {
         let linked: Vec<usize> = (0..self.lights.len()).filter(|&j| self.lights[j].link.is_some()).collect();
-        let mut sets: Vec<u64> = vec![];
+        // （一个集合记成把它列进名单的那些灯的序号，不用按位的整数：写了链接的灯可以多于 64 盏）
+        let mut sets: Vec<Vec<usize>> = vec![];
         let mut receiver_set = vec![0u32; self.rows.len()];
         for (i, name) in self.names.iter().enumerate().take(self.rows.len()) {
-            let mut include = 0u64;
-            for (k, &j) in linked.iter().enumerate() {
-                if self.lights[j].link.as_ref().is_some_and(|ls| ls.iter().any(|pat| link_matches(pat, name))) {
-                    include |= 1 << k;
-                }
-            }
-            if include == 0 {
+            let include: Vec<usize> = (0..linked.len()).filter(|&k| self.lights[linked[k]].link.as_ref().is_some_and(|ls| ls.iter().any(|pat| link_matches(pat, name)))).collect();
+            if include.is_empty() {
                 continue;
             }
             let id = match sets.iter().position(|s| *s == include) {
@@ -1279,7 +1282,7 @@ impl Pack {
             .map(|j| match linked.iter().position(|&x| x == j) {
                 None => u32::MAX,
                 Some(k) => {
-                    let m = sets.iter().enumerate().filter(|(_, s)| *s >> k & 1 == 1).fold(0u32, |m, (at, _)| m | 1 << (at + 1));
+                    let m = sets.iter().enumerate().filter(|(_, s)| s.contains(&k)).fold(0u32, |m, (at, _)| m | 1 << (at + 1));
                     if m == 0 { u32::MAX } else { m }
                 }
             })
@@ -1385,9 +1388,11 @@ fn kernel_geometry(p: &Pack, k: usize) -> Vec<world::Geometry> {
             if !CYCLES_NORMAL_PACKING {
                 return g;
             }
-            let m = p.frames_instances.row(k, user[gi]);
+            // 没有哪一行用这个网格（实例表可以是 0 行）：没有矩阵可读，照不烘的那一支走
+            const UNIT: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+            let m = if users[gi] == 0 { &UNIT[..] } else { p.frames_instances.row(k, user[gi]) };
             let l = glam::DMat3::from_cols_array(&[m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]].map(|x| x as f64));
-            let bake = users[gi] == 1 && l.determinant() != 0.0 && m.iter().zip(&[1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]).any(|(a, b)| a != b);
+            let bake = users[gi] == 1 && l.determinant() != 0.0 && m.iter().zip(&UNIT).any(|(a, b)| a != b);
             // 逆转置的行（transform_direction 按行乘），双精度求再存成单精度
             let nt = l.inverse().transpose();
             let ntfm = [0, 1, 2].map(|r| [0, 1, 2].map(|c| nt.col(c)[r] as f32));
@@ -1750,6 +1755,24 @@ mod tests {
         assert_eq!(p.light_links().err().map(|e| e.code), Some(UNSUPPORTED));
     }
 
+    /// 写了链接的灯多于 64 盏也照常算：第 0 盏只照 kit.a，第 64 盏只照 kit.b，中间 63 盏两个都照。两个实体的集合不同，
+    /// 第 0 盏与第 64 盏的掩码各只有自己那一位（不许因为盏数多串到一起）。
+    #[test]
+    fn light_links_take_more_than_64_linked_lights() {
+        let mut p = parse_manifest(&manifest()).unwrap();
+        let link = |k: usize| match k {
+            0 => "kit.a",
+            64 => "kit.b",
+            _ => "kit.*",
+        };
+        p.lights = (0..65).map(|k| Light { link: Some(vec![link(k).to_string()]), ..p.lights[0].clone() }).collect();
+        p.names = vec!["kit.a".into(), "kit.b".into()];
+        p.rows = vec![[0; 4]; 2];
+        let l = p.light_links().unwrap();
+        assert_eq!(l.receiver_set, [1, 2]);
+        assert_eq!((l.membership[0], l.membership[1], l.membership[64]), (0b010, 0b110, 0b100));
+    }
+
     fn err_of(f: impl FnOnce(&mut Value)) -> PackError {
         let mut v = manifest();
         f(&mut v);
@@ -1928,6 +1951,42 @@ mod tests {
         }
         let b = build(&p, 0, (64, 32), None, &presets(), None).unwrap();
         assert_eq!(b.placed.iter().map(|x| (x.drawn, x.triangles)).collect::<Vec<_>>(), vec![(true, 1), (false, 0)]);
+    }
+
+    /// 实例表 0 行的包是合法的（契约的 shape 两个数都只要求不小于 0）：建得出来，什么都不画，不越界。
+    #[test]
+    fn a_pack_without_instances_builds() {
+        let mut v = manifest();
+        v["instances"] = json!({ "file": "i.u32", "shape": [0, 4], "names": [], "class": [] });
+        v["frames"]["instances"]["shape"] = json!([1, 0, 16]);
+        v["lights"][0].as_object_mut().unwrap().remove("link");
+        let mut p = parse_manifest(&v).unwrap();
+        let base = pack(0, false);
+        p.geometry = base.geometry.clone();
+        p.frames_camera.data = base.frames_camera.data.clone();
+        p.frames_lights.data = base.frames_lights.data.clone();
+        check_tables(&p).unwrap();
+        let b = build(&p, 0, (64, 32), None, &presets(), None).unwrap();
+        assert!(b.placed.is_empty() && b.scene.instances.is_empty());
+    }
+
+    /// 相机、灯（平行光那一行读入方不读，除外）的矩阵左上 3×3 行列式是 0：契约没禁，但拆不出朝向，报「这里装不了」，
+    /// 不带着非数值往下渲。
+    #[test]
+    fn singular_camera_and_light_matrices_are_refused() {
+        let mut p = pack(0, false);
+        p.frames_camera.data[..3].fill(0.0);
+        let e = check_tables(&p).unwrap_err();
+        assert_eq!((e.code, e.at.as_str()), (UNSUPPORTED, "frames.camera.file"), "{}", e.message);
+        for j in 0..2 {
+            let mut p = pack(0, false);
+            p.frames_lights.data[j * 17 + 8..j * 17 + 11].fill(0.0);
+            let e = check_tables(&p).unwrap_err();
+            assert_eq!((e.code, e.at.as_str()), (UNSUPPORTED, "frames.lights.file"), "{}", e.message);
+        }
+        let mut p = pack(0, false);
+        p.frames_lights.data[2 * 17..2 * 17 + 12].fill(0.0);
+        check_tables(&p).unwrap();
     }
 
     #[test]
