@@ -14,6 +14,7 @@ const record = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 function blenderCommand(explicit) {
   if (explicit) return explicit;
+  if (process.env.BLENDER_BIN) return findBlender({ ...process.env, BEIMING_BLENDER: process.env.BLENDER_BIN });
   return findBlender();
 }
 

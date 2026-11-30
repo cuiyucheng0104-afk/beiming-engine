@@ -347,3 +347,100 @@ worker.IPC.flush()
   assert.match(out.exc_msg, /corrupt exr stream/);
   assert.equal(existsSync(join(scratch, 'broken.exr')), false, '临时 EXR 应当被清理');
 });
+
+test('bakeAssembly 仅设 BLENDER_BIN 指向非默认安装时走该 Blender，且无效 BLENDER_BIN 在 auto 下回退 Python', { skip: process.platform === 'win32' && 'POSIX shell 启动器' }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'beiming-bake-blender-bin-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pyAbs = spawnSync(PYTHON, ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).stdout.trim();
+  assert.ok(pyAbs && existsSync(pyAbs), '应解析到 Python 绝对路径');
+
+  const marker = join(dir, 'invocations.log');
+  const fakeBlender = join(dir, 'custom-blender');
+  const shimPy = join(dir, 'shim.py');
+  await writeFile(shimPy, `
+import subprocess, sys
+args = sys.argv[1:]
+with open(${JSON.stringify(marker)}, 'a', encoding='utf-8') as f:
+    f.write(' '.join(args) + '\\n')
+p_idx = args.index('-P')
+sep_idx = args.index('--')
+driver = args[p_idx + 1]
+rest = args[sep_idx + 1:]
+sys.exit(subprocess.call([${JSON.stringify(pyAbs)}, '-B', driver, *rest]))
+`, 'utf8');
+  await writeFile(fakeBlender, `#!/bin/sh\nexec ${JSON.stringify(pyAbs)} ${JSON.stringify(shimPy)} "$@"\n`, { mode: 0o700 });
+
+  const meshes = { floor: block(-1, -0.5, -1, 1, 0, 1), pad: block(-0.25, 0.125, -0.25, 0.25, 0.25, 0.25) };
+  const recipe = { root: 'floor', steps: [{ op: 'slide', target: 'pad', onto: 'floor', dir: [0, -1, 0] }] };
+
+  const prevPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const prevPath = process.env.PATH;
+  const prevBeiming = process.env.BEIMING_BLENDER;
+  const prevLegacy = process.env.BLENDER_BIN;
+  if (process.platform === 'darwin') Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+  process.env.PATH = '';
+  delete process.env.BEIMING_BLENDER;
+  process.env.BLENDER_BIN = fakeBlender;
+  try {
+    // 1. 显式选 engine='blender' 应找到并使用 BLENDER_BIN
+    const explicit = await bakeAssembly({ recipe, meshes, engine: 'blender', pythonBin: pyAbs });
+    assert.deepEqual(explicit.parts.pad.matrix4x4.slice(0, 3).map((r) => r[3]), [0, -0.125, 0]);
+    // 2. engine='auto' 应走 BLENDER_BIN，而不是回退 Python
+    const autoRun = await bakeAssembly({ recipe, meshes, engine: 'auto', pythonBin: pyAbs });
+    assert.deepEqual(autoRun.parts.pad.matrix4x4.slice(0, 3).map((r) => r[3]), [0, -0.125, 0]);
+    const lines = (await readFile(marker, 'utf8')).trim().split('\n').filter(Boolean);
+    assert.equal(lines.length, 2, `期望调用 BLENDER_BIN 2 次（blender 与 auto），实际 ${lines.length}`);
+    assert.ok(lines.every((l) => l.includes('--factory-startup') && l.includes('-P')));
+    // 3. BLENDER_BIN 优先级高于 BEIMING_BLENDER（即便 BEIMING_BLENDER 无效仍走 BLENDER_BIN）
+    process.env.BEIMING_BLENDER = join(dir, 'invalid-beiming-blender');
+    const prio = await bakeAssembly({ recipe, meshes, engine: 'blender', pythonBin: pyAbs });
+    assert.deepEqual(prio.parts.pad.matrix4x4.slice(0, 3).map((r) => r[3]), [0, -0.125, 0]);
+    // 4. 无效 BLENDER_BIN 时 engine='auto' 回退 Python，engine='blender' 明确报错
+    delete process.env.BEIMING_BLENDER;
+    process.env.BLENDER_BIN = join(dir, 'missing-custom-blender');
+    const fallback = await bakeAssembly({ recipe, meshes, engine: 'auto', pythonBin: pyAbs });
+    assert.equal(fallback.parts.pad.touched, true);
+    assert.deepEqual(fallback.parts.pad.matrix4x4.slice(0, 3).map((r) => r[3]), [0, -0.125, 0]);
+    await assert.rejects(() => bakeAssembly({ recipe, meshes, engine: 'blender', pythonBin: pyAbs }), /Blender not found/);
+  } finally {
+    Object.defineProperty(process, 'platform', prevPlatform);
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (prevBeiming === undefined) delete process.env.BEIMING_BLENDER;
+    else process.env.BEIMING_BLENDER = prevBeiming;
+    if (prevLegacy === undefined) delete process.env.BLENDER_BIN;
+    else process.env.BLENDER_BIN = prevLegacy;
+  }
+});
+
+test('实跑：bakeAssembly 在屏蔽默认路径后仅通过 BLENDER_BIN 调用真实 Blender', { skip: !BLENDER && '本机没有 Blender', timeout: 60000 }, async () => {
+  const meshes = { floor: block(-1, -0.5, -1, 1, 0, 1), pad: block(-0.25, 0.125, -0.25, 0.25, 0.25, 0.25) };
+  const recipe = { root: 'floor', steps: [{ op: 'slide', target: 'pad', onto: 'floor', dir: [0, -1, 0] }] };
+
+  const prevPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const prevPath = process.env.PATH;
+  const prevPathWin = process.env.Path;
+  const prevBeiming = process.env.BEIMING_BLENDER;
+  const prevLegacy = process.env.BLENDER_BIN;
+  if (process.platform === 'darwin') Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+  process.env.PATH = '';
+  delete process.env.Path;
+  delete process.env.BEIMING_BLENDER;
+  process.env.BLENDER_BIN = BLENDER;
+  try {
+    const baked = await bakeAssembly({ recipe, meshes, engine: 'blender' });
+    assert.equal(baked.parts.pad.touched, true);
+    assert.equal(baked.parts.pad.parent, 'floor');
+    assert.deepEqual(baked.parts.pad.matrix4x4.slice(0, 3).map((r) => r[3]), [0, -0.125, 0]);
+  } finally {
+    Object.defineProperty(process, 'platform', prevPlatform);
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (prevPathWin === undefined) delete process.env.Path;
+    else process.env.Path = prevPathWin;
+    if (prevBeiming === undefined) delete process.env.BEIMING_BLENDER;
+    else process.env.BEIMING_BLENDER = prevBeiming;
+    if (prevLegacy === undefined) delete process.env.BLENDER_BIN;
+    else process.env.BLENDER_BIN = prevLegacy;
+  }
+});
