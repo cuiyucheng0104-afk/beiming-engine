@@ -7,7 +7,7 @@
 //            seed01 的同一个通道现算（第 4 级分灯组的量法），报告里写明是现算的。参考包这一层全黑（地板是 0）时不过门：核心 16 个种子
 //            也必须逐位全 0，否则不过
 //     welch  核心 16 个种子对参考包 16 个种子
-//   只记不判：口径差。照 Cycles 的合成，color ≈ Σ 三类（直接 + 间接）× 表面颜色 + emission + environment，两侧各算一次：核心取第一个
+//   只记不判：每个通道的能量比（核心各种子整帧和的均值对参考包收敛图）；口径差。照 Cycles 的合成，color ≈ Σ 三类（直接 + 间接）× 表面颜色 + emission + environment，两侧各算一次：核心取第一个
 //   种子（表面颜色读出层目录通道声明 ext 的 core.surfaceColors），参考包取收敛图（要有 diffuseColor、glossyColor、transmissionColor
 //   三层，没有就记 null）。记整帧和的相对差与逐像素绝对差的均值对 color 均值之比。
 //   负对照：直接光与间接光对调、光泽并进漫反射（在 out/ 下的源码副本里改、另编），每一条都必须判不过（有一个通道两道门里有一道不过）。
@@ -24,7 +24,7 @@ import { hdrFlip } from '../../../verify/hdrflip.mjs';
 import { LIGHT_PATHS } from '../caps.mjs';
 import { OUT, buildRenderer, missing } from './build.mjs';
 import { MATCH, SEEDS } from './level3.mjs';
-import { renderPasses } from './level4.mjs';
+import { energyRatio, renderPasses } from './level4.mjs';
 
 const WORK = path.join(OUT, 'lightpaths');
 /** 三类闭包：直接光、间接光两个通道与表面颜色那一层的名字 */
@@ -145,7 +145,9 @@ export function judgeLightPaths(root, bin, g, { override } = {}) {
   const runs = SEEDS.map((seed) => renderPasses(bin, packDir, { frame: g.frame, size: g.size, spp: ref.samples, seed, override: override ?? MATCH(ref), args: ['--light-paths'] }));
   const channels = g.channels.map((name) => {
     if (!runs[0].layers[name]) throw new Error(`${g.pack}：核心没有出 ${name} 这一层`);
-    return { name, ...lightPathGates(w, h, runs.map((r) => r.layers[name]), cyc.seeds.map((s) => s.layers[name]), ref) };
+    const cores = runs.map((r) => r.layers[name]);
+    // 能量比只记：核心各种子整帧和的均值对参考包收敛图的整帧和（第 4 级的量法），收敛图这一层为 0 时是 null
+    return { name, ...lightPathGates(w, h, cores, cyc.seeds.map((s) => s.layers[name]), ref), energyRatio: energyRatio(cores, cyc.converged.layers[name]) };
   });
   return {
     ids: g.ids, pack: g.pack, frame: g.frame, ref: g.ref, adapter: runs[0].adapter, spp: ref.samples, size: g.size, channels,
@@ -203,7 +205,7 @@ export const command = defineCommand({
     fs.writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
     const pct = (x) => (x === null || x === undefined ? '—' : `${(x * 100).toFixed(3)}%`);
     for (const r of report.rows) {
-      const ch = r.channels.map((c) => `${c.name} FLIP ${c.floor.value.toExponential(2)}/${c.floor.threshold?.toExponential(2) ?? '—'}${c.floor.status === 'pass' ? '' : `（${c.floor.status}）`}${c.welch ? ` Welch ${c.welch.significantRatio.toExponential(1)}${c.welch.pass ? '' : '✗'}` : ''}`).join('；');
+      const ch = r.channels.map((c) => `${c.name} FLIP ${c.floor.value.toExponential(2)}/${c.floor.threshold?.toExponential(2) ?? '—'}${c.floor.status === 'pass' ? '' : `（${c.floor.status}）`}${c.welch ? ` Welch ${c.welch.significantRatio.toExponential(1)}${c.welch.pass ? '' : '✗'}` : ''} 能量比 ${c.energyRatio?.toFixed(4) ?? '—'}`).join('；');
       ctx.out(`${r.ok ? '✓' : '✗'} ${r.pack}#${r.frame}  ${ch}  口径差（只记）核心 ${pct(r.composition.core?.rel)}，参考包 ${pct(r.composition.oracle?.rel)}`);
     }
     for (const n of report.negatives) ctx.out(`${n.caught ? '✓' : '✗'} 负对照 ${n.name}：${n.caught ? '判得出' : '判不出'}`);
