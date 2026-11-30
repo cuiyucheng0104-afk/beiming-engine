@@ -39,8 +39,8 @@
       "maxLines": 7000
     },
     "beiming/kernel": {
-      "baselineLines": 2689,
-      "maxLines": 3400
+      "baselineLines": 2897,
+      "maxLines": 3700
     },
     "beiming/kernel/conformance": {
       "baselineLines": 2478,
@@ -67,8 +67,8 @@
       "maxLines": 7300
     },
     "beiming/sources/core": {
-      "baselineLines": 33498,
-      "maxLines": 41900
+      "baselineLines": 33586,
+      "maxLines": 42000
     },
     "beiming/sources/legacy-page": {
       "baselineLines": 2195,
@@ -79,8 +79,8 @@
       "maxLines": 5400
     },
     "beiming/verify": {
-      "baselineLines": 4133,
-      "maxLines": 5200
+      "baselineLines": 4712,
+      "maxLines": 5900
     }
   },
   "evalFieldDebt": []

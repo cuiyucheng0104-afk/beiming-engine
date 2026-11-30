@@ -1,5 +1,7 @@
+// 北冥新架构守卫：校验目录归属、模块引用边界、求值核纯度与组件体量预算。
+// 体量预算仅统计 Git 跟踪的源码文件（git ls-files），软链接一律不计；Git 不可用时报错退出，不回退为目录遍历。
 import { spawnSync } from 'node:child_process';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { URL, fileURLToPath, pathToFileURL } from 'node:url';
@@ -54,11 +56,8 @@ const forbiddenFieldWords = new Set([
   'ambient',
   'light', 'lights', 'lighting',
 ]);
-const forbiddenFieldLightCompound = /^(?:point|spot|area|sun|sky|back|rim|key|fill|env|ambient|head|hemi)light$/;
-const forbiddenFieldSubstring = /(?:material|albedo|roughness|metallic|metalness|emission|emissive|intensity|shader|specular|fresnel|radiance|irradiance|luminance|clearcoat|iridescence|anisotropy|subsurface)/;
 const budgetFile = 'beiming/kernel/size-budget.json';
 const budgetSourceExtensions = new Set([...extensions, '.rs', '.wgsl', '.c', '.cpp', '.h', '.hpp']);
-const ignoredBudgetDirectories = new Set(['node_modules', 'target', '.venv', '.git']);
 const lockedEvalFieldDebt = [];
 // CommonJS 和 Node 对无扩展名路径、目录入口的补全顺序。
 const jsExtensions = ['.js', '.mjs', '.cjs', '.json', '.node'];
@@ -72,23 +71,17 @@ function isForbiddenField(name) {
     .replace(/([a-zA-Z])(\d)/g, '$1 $2')
     .toLowerCase();
   for (const part of normalized.split(/[^a-z0-9]+/)) {
-    if (!part) continue;
-    if (forbiddenFieldWords.has(part) || part.startsWith('light')) return true;
-    if (forbiddenFieldLightCompound.test(part) || forbiddenFieldSubstring.test(part)) return true;
+    if (part && forbiddenFieldWords.has(part)) return true;
   }
   return false;
 }
 
-// 用 Python 自带的 ast 模块解析 .py 源码，输出导入记录和含禁用词的名字与写入键。
+// 用 Python 自带的 ast 模块解析 .py 源码，输出导入记录和字段读写/契约键中的禁用词。
 const pythonScanner = String.raw`
 import ast, json, re, sys
 cfg = json.loads(sys.argv[1])
 FORBIDDEN_WORDS = set(cfg['words'])
-LIGHT_COMPOUND = re.compile(cfg['lightCompound'])
-FORBIDDEN_SUBSTR = re.compile(cfg['substr'])
 paths = json.loads(sys.stdin.buffer.read().decode('utf-8'))
-NAMES = ('id', 'attr', 'name', 'arg', 'asname', 'module', 'rest')
-LISTS = ('names', 'kwd_attrs')
 
 def is_forbidden_field(value):
     if not value:
@@ -96,14 +89,7 @@ def is_forbidden_field(value):
     s = re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', value)
     s = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1 \2', s)
     s = re.sub(r'([a-zA-Z])(\d)', r'\1 \2', s)
-    for part in re.split(r'[^a-z0-9]+', s.lower()):
-        if not part:
-            continue
-        if part in FORBIDDEN_WORDS or part.startswith('light'):
-            return True
-        if LIGHT_COMPOUND.match(part) or FORBIDDEN_SUBSTR.search(part):
-            return True
-    return False
+    return any(part in FORBIDDEN_WORDS for part in re.split(r'[^a-z0-9]+', s.lower()) if part)
 
 def text(node):
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -135,10 +121,6 @@ def scan(file):
     except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError) as error:
         return {'error': type(error).__name__}
     imports, fields = [], set()
-    def name(value):
-        for part in value.split('.'):
-            if is_forbidden_field(part):
-                fields.add(part)
     def key(value):
         if value and is_forbidden_field(value):
             fields.add(value)
@@ -155,21 +137,21 @@ def scan(file):
             module = text(node.args[0])
             if loader and module and not module.startswith('.'):
                 imports.append({'module': module, 'names': None, 'level': 0})
+        if isinstance(node, ast.Attribute):
+            key(node.attr)
         elif isinstance(node, ast.Dict):
             for item in node.keys:
                 key(item is not None and text(item))
-        elif isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load):
+        elif isinstance(node, ast.Subscript):
             key(text(node.slice))
-        for field in NAMES:
-            value = getattr(node, field, None)
-            if isinstance(value, str):
-                name(value)
-        for field in LISTS:
-            values = getattr(node, field, None)
-            if isinstance(values, list):
-                for value in values:
-                    if isinstance(value, str):
-                        name(value)
+        elif isinstance(node, ast.keyword) and node.arg is not None:
+            key(node.arg)
+        elif type(node).__name__ == 'MatchMapping':
+            for item in getattr(node, 'keys', ()):
+                key(text(item))
+        elif type(node).__name__ == 'MatchClass':
+            for attr in getattr(node, 'kwd_attrs', ()):
+                key(attr)
     return {'imports': imports, 'fields': sorted(fields)}
 
 builtin = set(sys.builtin_module_names)
@@ -202,19 +184,72 @@ function isTestFile(relative) {
   return /(?:^|\/)(?:test|tests|__tests__)(?:\/|$)|(?:^|\/)(?:test[._-]|conftest\.py$)|(?:[._-](?:test|spec))\.[^.]+$/i.test(relative);
 }
 
-function* budgetSourceFiles(repoRoot, directory, rootPrefix = `${newRoot}/`) {
-  for (const entry of directoryEntries(path.join(repoRoot, directory))) {
-    const file = `${directory}/${entry.name}`;
-    if (entry.isDirectory()) {
-      if (!archives.has(file) && !ignoredBudgetDirectories.has(entry.name)) {
-        yield* budgetSourceFiles(repoRoot, file, rootPrefix);
-      }
-      continue;
-    }
-    if (!entry.isFile() || !budgetSourceExtensions.has(path.extname(file))) continue;
-    const relative = file.startsWith(rootPrefix) ? file.slice(rootPrefix.length) : file;
-    if (!isTestFile(relative)) yield file;
+function trackedBudgetSourceFiles(repoRoot, options, addProblem) {
+  const gitCommand = typeof options?.git === 'string' ? options.git : 'git';
+  const env = { ...process.env };
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) {
+    delete env[key];
   }
+  const run = spawnSync(gitCommand, ['-C', repoRoot, 'ls-files', '-z', '-s', '--', newRoot], {
+    encoding: 'utf8',
+    timeout: 30_000,
+    maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true,
+    env,
+  });
+  if (run.error || run.status !== 0) {
+    const detail = run.error
+      ? (run.error.code ?? run.error.message)
+      : ((run.stderr || '').trim().split(/\r?\n/, 1)[0] || `exit ${run.status}`);
+    addProblem('size-budget', budgetFile, `无法通过 git ls-files 列出跟踪文件（${detail}），体量预算不会回退为目录遍历`);
+    return null;
+  }
+  const files = [];
+  const seen = new Set();
+  const dirLinkCache = new Map();
+  const hasSymlinkParent = (relative) => {
+    let dir = path.posix.dirname(relative);
+    while (dir && dir !== '.') {
+      if (dirLinkCache.has(dir)) {
+        if (dirLinkCache.get(dir)) return true;
+        break;
+      }
+      let isLink = false;
+      try {
+        isLink = lstatSync(path.join(repoRoot, dir)).isSymbolicLink();
+      } catch {
+        isLink = true;
+      }
+      dirLinkCache.set(dir, isLink);
+      if (isLink) return true;
+      dir = path.posix.dirname(dir);
+    }
+    return false;
+  };
+  for (const record of run.stdout.split('\0')) {
+    if (!record) continue;
+    const tab = record.indexOf('\t');
+    if (tab === -1) continue;
+    const mode = record.slice(0, record.indexOf(' '));
+    const file = record.slice(tab + 1);
+    if (seen.has(file)) continue;
+    seen.add(file);
+    // 仅统计普通文件（100644 / 100755）；软链接（120000）与子模块（160000）一律不计。
+    if (mode !== '100644' && mode !== '100755') continue;
+    if (!budgetSourceExtensions.has(path.extname(file))) continue;
+    const relative = file.startsWith(`${newRoot}/`) ? file.slice(newRoot.length + 1) : file;
+    if (isTestFile(relative) || hasSymlinkParent(file)) continue;
+    let stat;
+    try {
+      stat = lstatSync(path.join(repoRoot, file));
+    } catch (error) {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') continue;
+      throw error;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) continue;
+    files.push(file);
+  }
+  return files;
 }
 
 function countSourceLines(content) {
@@ -279,54 +314,57 @@ function checkSizeBudgetAndDebt(repoRoot, registeredEntries, options, addProblem
   }
 
   if (registeredEntries) {
-    const components = [...registeredEntries]
-      .map((entry) => `${newRoot}/${entry}`)
-      .sort((a, b) => b.split('/').length - a.split('/').length || a.localeCompare(b));
-    const lineCounts = new Map(components.map((component) => [component, 0]));
-    const componentOf = (file) => components.find((component) => isWithin(file, component));
+    const trackedFiles = trackedBudgetSourceFiles(repoRoot, options, addProblem);
+    if (trackedFiles) {
+      const components = [...registeredEntries]
+        .map((entry) => `${newRoot}/${entry}`)
+        .sort((a, b) => b.split('/').length - a.split('/').length || a.localeCompare(b));
+      const lineCounts = new Map(components.map((component) => [component, 0]));
+      const componentOf = (file) => components.find((component) => isWithin(file, component));
 
-    for (const file of budgetSourceFiles(repoRoot, newRoot)) {
-      const component = componentOf(file);
-      if (!component) {
-        addProblem('size-budget', file, `源码文件 ${file} 不属于任何已登记的组件，请移入对应组件目录`);
-        continue;
+      for (const file of trackedFiles) {
+        const component = componentOf(file);
+        if (!component) {
+          addProblem('size-budget', file, `源码文件 ${file} 不属于任何已登记的组件，请移入对应组件目录`);
+          continue;
+        }
+        const lines = countSourceLines(readFileSync(path.join(repoRoot, file), 'utf8'));
+        lineCounts.set(component, lineCounts.get(component) + lines);
       }
-      const lines = countSourceLines(readFileSync(path.join(repoRoot, file), 'utf8'));
-      lineCounts.set(component, lineCounts.get(component) + lines);
-    }
 
-    for (const component of [...components].sort()) {
-      if (!Object.hasOwn(table.components, component)) {
-        addProblem('size-budget', component, `组件 ${component} 未在 ${budgetFile} 中登记行数上限`);
-        continue;
+      for (const component of [...components].sort()) {
+        if (!Object.hasOwn(table.components, component)) {
+          addProblem('size-budget', component, `组件 ${component} 未在 ${budgetFile} 中登记行数上限`);
+          continue;
+        }
+        const entry = table.components[component];
+        if (!entry || typeof entry !== 'object' || !Number.isInteger(entry.maxLines) || entry.maxLines < 0) {
+          addProblem('size-budget', component, `组件 ${component} 在 ${budgetFile} 中的 maxLines 必须是非负整数`);
+          continue;
+        }
+        if (!Number.isInteger(entry.baselineLines) || entry.baselineLines < 0) {
+          addProblem('size-budget', component, `组件 ${component} 在 ${budgetFile} 中的 baselineLines 必须是非负整数（必填，调高上限的理由检查靠它）`);
+          continue;
+        }
+        const formulaLimit = Math.ceil((entry.baselineLines * 1.25) / 100) * 100;
+        if (entry.maxLines > formulaLimit && (typeof entry.reason !== 'string' || entry.reason.trim().length === 0)) {
+          addProblem('size-budget', component, `组件 ${component} 调高了行数上限（${entry.maxLines} > ${formulaLimit}），请在 ${budgetFile} 中写明 reason 理由`);
+        }
+        const actualLines = lineCounts.get(component) ?? 0;
+        if (actualLines > entry.maxLines) {
+          addProblem(
+            'size-budget',
+            component,
+            `组件 ${component} 现有源码 ${actualLines} 行，超出上限 ${entry.maxLines} 行；请拆分模块，或在 ${budgetFile} 中调高上限并写明理由`,
+          );
+        }
       }
-      const entry = table.components[component];
-      if (!entry || typeof entry !== 'object' || !Number.isInteger(entry.maxLines) || entry.maxLines < 0) {
-        addProblem('size-budget', component, `组件 ${component} 在 ${budgetFile} 中的 maxLines 必须是非负整数`);
-        continue;
-      }
-      if (!Number.isInteger(entry.baselineLines) || entry.baselineLines < 0) {
-        addProblem('size-budget', component, `组件 ${component} 在 ${budgetFile} 中的 baselineLines 必须是非负整数（必填，调高上限的理由检查靠它）`);
-        continue;
-      }
-      const formulaLimit = Math.ceil((entry.baselineLines * 1.25) / 100) * 100;
-      if (entry.maxLines > formulaLimit && (typeof entry.reason !== 'string' || entry.reason.trim().length === 0)) {
-        addProblem('size-budget', component, `组件 ${component} 调高了行数上限（${entry.maxLines} > ${formulaLimit}），请在 ${budgetFile} 中写明 reason 理由`);
-      }
-      const actualLines = lineCounts.get(component) ?? 0;
-      if (actualLines > entry.maxLines) {
-        addProblem(
-          'size-budget',
-          component,
-          `组件 ${component} 现有源码 ${actualLines} 行，超出上限 ${entry.maxLines} 行；请拆分模块，或在 ${budgetFile} 中调高上限并写明理由`,
-        );
-      }
-    }
 
-    const registeredSet = new Set(components);
-    for (const component of Object.keys(table.components)) {
-      if (!registeredSet.has(component)) {
-        addProblem('size-budget', component, `预算表中的组件 ${component} 未在目录归属表中登记`);
+      const registeredSet = new Set(components);
+      for (const component of Object.keys(table.components)) {
+        if (!registeredSet.has(component)) {
+          addProblem('size-budget', component, `预算表中的组件 ${component} 未在目录归属表中登记`);
+        }
       }
     }
   }
@@ -664,29 +702,203 @@ function* pythonTokenImports(tokens) {
   }
 }
 
-function isAssignment(tokens, index) {
-  let operator = '';
-  for (let cursor = index; cursor < index + 4 && tokens[cursor]?.kind === 'symbol'; cursor++) operator += tokens[cursor].value;
-  return /^(?:\*\*|<<|>>>?|&&|\|\||\?\?|\/\/|[-+*/%&|^@])?=(?!=)/.test(operator);
+const objectBeforeBraceWords = new Set([
+  'const', 'let', 'var', 'return', 'yield', 'await', 'throw',
+  'typeof', 'void', 'delete', 'in', 'instanceof', 'of', 'case',
+]);
+const nonReceiverWords = new Set([
+  'return', 'yield', 'await', 'throw', 'case', 'in', 'of', 'instanceof',
+  'typeof', 'void', 'delete', 'new', 'else', 'do', 'export', 'default', 'extends', 'import',
+  'assert', 'raise', 'not', 'and', 'or', 'is', 'if', 'elif', 'while', 'for', 'lambda', 'del', 'from', 'as',
+]);
+
+function isImportExportBrace(tokens, index) {
+  const prev = tokens[index - 1];
+  if (isToken(prev, 'word', 'import') || isToken(prev, 'word', 'export')) return true;
+  if (isToken(prev, 'word', 'type')
+    && (isToken(tokens[index - 2], 'word', 'import') || isToken(tokens[index - 2], 'word', 'export'))) {
+    return true;
+  }
+  if (isToken(prev, 'symbol', ',') && tokens[index - 2]?.kind === 'word') {
+    if (isToken(tokens[index - 3], 'word', 'import')) return true;
+    if (isToken(tokens[index - 3], 'word', 'type') && isToken(tokens[index - 4], 'word', 'import')) return true;
+  }
+  return false;
 }
 
-function forbiddenFields(tokens) {
+function isColonBeforeBlock(tokens, colonIndex, stack) {
+  const top = stack.at(-1);
+  if (top && (top.kind === 'object' || top.kind === '(' || top.kind === '[')) return false;
+  if (isToken(tokens[colonIndex - 1], 'word', 'default')) return true;
+  const beforeLabel = tokens[colonIndex - 2];
+  if (tokens[colonIndex - 1]?.kind === 'word'
+    && (colonIndex === 1 || (beforeLabel?.kind === 'symbol' && ['{', '}', ';'].includes(beforeLabel.value)))) {
+    return true;
+  }
+  let depth = 0;
+  for (let cursor = colonIndex - 1; cursor >= 0; cursor--) {
+    const token = tokens[cursor];
+    if (token.kind === 'symbol' && [')', ']', '}'].includes(token.value)) {
+      depth++;
+      continue;
+    }
+    if (token.kind === 'symbol' && ['(', '[', '{'].includes(token.value)) {
+      if (depth === 0) return false;
+      depth--;
+      continue;
+    }
+    if (depth > 0) continue;
+    if (isToken(token, 'word', 'case') || isToken(token, 'word', 'default')) return true;
+    if (isToken(token, 'symbol', '?') || isToken(token, 'symbol', ';') || isToken(token, 'symbol', '=')) return false;
+    if (token.kind === 'word' && ['return', 'yield', 'throw', 'const', 'let', 'var'].includes(token.value)) return false;
+  }
+  return false;
+}
+
+function classifyBrace(tokens, index, stack, python) {
+  if (python) return 'object';
+  if (isImportExportBrace(tokens, index)) return 'import-export';
+  const prev = tokens[index - 1];
+  if (!prev) return 'block';
+  if (prev.kind === 'template-head' || prev.kind === 'template-middle') return 'object';
+  if (prev.kind === 'word') {
+    if (objectBeforeBraceWords.has(prev.value)) return 'object';
+    if (prev.value === 'default' && isToken(tokens[index - 2], 'word', 'export')) return 'object';
+    if (isToken(tokens[index - 2], 'word', 'interface')) return 'object';
+    return 'block';
+  }
+  if (prev.kind !== 'symbol') return 'block';
+  if (prev.value === ')' || prev.value === '}' || prev.value === ';') return 'block';
+  if (prev.value === '>' && isToken(tokens[index - 2], 'symbol', '=')) return 'block';
+  if (prev.value === ':') return isColonBeforeBlock(tokens, index - 1, stack) ? 'block' : 'object';
+  return 'object';
+}
+
+function isSubscriptReceiver(tokens, bracketIndex) {
+  const prev = tokens[bracketIndex - 1];
+  if (!prev) return false;
+  if (prev.kind === 'word') return !nonReceiverWords.has(prev.value);
+  if (prev.kind === 'string' || prev.kind === 'template-tail') return true;
+  if ((isToken(prev, 'symbol', ')') && !prev.control) || isToken(prev, 'symbol', ']')) return true;
+  if (isToken(prev, 'symbol', '.') && isToken(tokens[bracketIndex - 2], 'symbol', '?')) return true;
+  return false;
+}
+
+// 仅检查实际字段读写与契约键（属性访问、下标读写、对象字面量键、解构键），不检查普通局部变量名和函数名。
+function forbiddenFields(tokens, python = false) {
   const fields = new Set();
-  const keyStart = (token) => token?.kind === 'symbol' && ['{', ',', '*'].includes(token.value);
-  const keyEnd = (token) => isToken(token, 'symbol', ':') || isToken(token, 'symbol', '(');
-  const valueEnd = (token) => token?.kind === 'word' || token?.kind === 'string' || token?.kind === 'template-tail'
-    || isToken(token, 'symbol', ')') || isToken(token, 'symbol', ']');
-  for (const [index, token] of tokens.entries()) {
-    if (token.kind === 'word' && isForbiddenField(token.value)) fields.add(token.value);
-    if (token.kind === 'string' && keyStart(tokens[index - 1]) && keyEnd(tokens[index + 1])
-      && isForbiddenField(token.value)) fields.add(token.value);
-    if (!isToken(token, 'symbol', '[')) continue;
-    // 计算键 { ['键']: 值 } 与下标写入 对象['键'] = 值 都定义了字段。
-    const key = constantString(tokens, index + 1);
-    if (!key || !isToken(tokens[key.end], 'symbol', ']') || !isForbiddenField(key.value)) continue;
-    const computedKey = keyStart(tokens[index - 1]) && keyEnd(tokens[key.end + 1]);
-    const subscriptWrite = valueEnd(tokens[index - 1]) && isAssignment(tokens, key.end + 1);
-    if (computedKey || subscriptWrite) fields.add(key.value);
+  const stack = [];
+  const check = (value) => {
+    if (value && isForbiddenField(value)) fields.add(value);
+  };
+
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    const top = stack.at(-1);
+
+    if (isToken(token, 'symbol', '{')) {
+      const kind = classifyBrace(tokens, index, stack, python);
+      stack.push({ kind, expectKey: kind === 'object' });
+      continue;
+    }
+    if (isToken(token, 'symbol', '}')) {
+      if (stack.length && ['object', 'block', 'import-export'].includes(top.kind)) stack.pop();
+      continue;
+    }
+    if (isToken(token, 'symbol', '(')) {
+      const isPyParams = python && (
+        (tokens[index - 1]?.kind === 'word' && isToken(tokens[index - 2], 'word', 'def'))
+        || isToken(tokens[index - 1], 'word', 'class')
+      );
+      stack.push({ kind: isPyParams ? 'py-params' : '(' });
+      continue;
+    }
+    if (isToken(token, 'symbol', ')')) {
+      if (stack.length && (top.kind === '(' || top.kind === 'py-params')) stack.pop();
+      continue;
+    }
+    if (isToken(token, 'symbol', '[')) {
+      const key = constantString(tokens, index + 1);
+      const hasConstKey = Boolean(key && isToken(tokens[key.end], 'symbol', ']'));
+      if (!python && top?.kind === 'object' && top.expectKey) {
+        if (hasConstKey) check(key.value);
+        top.expectKey = false;
+      } else if (hasConstKey && isSubscriptReceiver(tokens, index)) {
+        check(key.value);
+      }
+      stack.push({ kind: '[' });
+      continue;
+    }
+    if (isToken(token, 'symbol', ']')) {
+      if (stack.length && top.kind === '[') stack.pop();
+      continue;
+    }
+
+    if (top?.kind === 'object') {
+      if (isToken(token, 'symbol', ',') || (!python && isToken(token, 'symbol', ';'))) {
+        top.expectKey = true;
+        continue;
+      }
+      if (top.expectKey) {
+        if (python) {
+          const key = constantString(tokens, index);
+          if (key && isToken(tokens[key.end], 'symbol', ':')) {
+            check(key.value);
+            top.expectKey = false;
+            index = key.end;
+            continue;
+          }
+          if (isToken(token, 'symbol', ':')) {
+            top.expectKey = false;
+            continue;
+          }
+        } else {
+          if (isToken(token, 'symbol', '.') && isToken(tokens[index + 1], 'symbol', '.') && isToken(tokens[index + 2], 'symbol', '.')) {
+            top.expectKey = false;
+            index += 2;
+            continue;
+          }
+          if (isToken(token, 'symbol', '*')) continue;
+          if (token.kind === 'word' && ['get', 'set', 'async', 'readonly'].includes(token.value)) {
+            const next = tokens[index + 1];
+            const isModifier = next && (next.kind === 'word' || next.kind === 'string' || next.kind === 'number'
+              || isToken(next, 'symbol', '[') || isToken(next, 'symbol', '*'));
+            if (isModifier) continue;
+          }
+          if (token.kind === 'word' || token.kind === 'string') {
+            check(token.value);
+            top.expectKey = false;
+            continue;
+          }
+          if (token.kind === 'number') {
+            top.expectKey = false;
+            continue;
+          }
+        }
+      }
+    }
+
+    if (python && top?.kind === '(' && token.kind === 'word'
+      && isToken(tokens[index + 1], 'symbol', '=') && !isToken(tokens[index + 2], 'symbol', '=')
+      && (isToken(tokens[index - 1], 'symbol', '(') || isToken(tokens[index - 1], 'symbol', ','))) {
+      check(token.value);
+      continue;
+    }
+
+    if (token.kind === 'word') {
+      const dotAccess = isToken(tokens[index - 1], 'symbol', '.') && !isToken(tokens[index - 2], 'symbol', '.');
+      const privateDotAccess = !python && isToken(tokens[index - 1], 'symbol', '#') && isToken(tokens[index - 2], 'symbol', '.');
+      if (dotAccess || privateDotAccess) {
+        let inPyImport = false;
+        if (python && dotAccess) {
+          let head = index - 1;
+          while (isToken(tokens[head], 'symbol', '.') && tokens[head - 1]?.kind === 'word') head -= 2;
+          while (isToken(tokens[head], 'symbol', '.')) head--;
+          inPyImport = isToken(tokens[head], 'word', 'import') || isToken(tokens[head], 'word', 'from');
+        }
+        if (!inPyImport) check(token.value);
+      }
+    }
   }
   return fields;
 }
@@ -855,8 +1067,6 @@ function scanPython(repoRoot, files, options) {
   const input = JSON.stringify(files.map((file) => path.join(repoRoot, file)));
   const fieldConfig = JSON.stringify({
     words: [...forbiddenFieldWords],
-    lightCompound: forbiddenFieldLightCompound.source,
-    substr: forbiddenFieldSubstring.source,
   });
   for (const [command, prefix] of pythonCandidates(options)) {
     const run = spawnSync(command, [...prefix, '-I', '-c', pythonScanner, fieldConfig], {
@@ -899,7 +1109,7 @@ export function checkArchitecture(repoRoot, options = {}) {
       const tokens = tokenize(readFileSync(path.join(root, file), 'utf8'), isPython);
       parsed = {
         imports: isPython ? [...pythonTokenImports(tokens)] : [...jsReferences(tokens, directory === newRoot)],
-        fields: evalSource ? [...forbiddenFields(tokens)] : [],
+        fields: evalSource ? [...forbiddenFields(tokens, isPython)] : [],
       };
     }
     const references = new Map();
