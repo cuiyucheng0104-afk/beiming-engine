@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { atomicWrite, checkJobId, checkKeep, locateOwned, openWorkspace, processIsAlive, readText, safePath } from './workspace.mjs';
-import { appendSettlement, isPlainObject, measureDiskBytes, prepareSettlement, quoteFromDraft, readJobLedger, summarizeJobLedger, withFileLock } from './ledger.mjs';
+import { appendSettlement, isPlainObject, prepareSettlement, quoteFromDraft, readJobLedger, summarizeJobLedger, withFileLock } from './ledger.mjs';
 import { defaultScheduler } from './scheduler.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'canceled', 'stopped']);
@@ -56,8 +56,6 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
   const workspace = openWorkspace(dir);
   const jobFile = id => workspace.resolve(`jobs/${checkJobId(id)}/job.json`);
   const ledgerFile = () => workspace.resolve('jobs/ledger.jsonl');
-  // 上级锁 jobs/.rotate.lock：它在作业目录外面，不随目录轮换走。轮换作业目录的一方先取这把锁再改名，领取回滚在同一把锁里核验并删除。
-  const rotationLockFile = () => workspace.resolve('jobs/.rotate');
   const ownerFileIn = (jobDir, attempt, generation) => path.join(jobDir, `attempt-${attempt}.owner-${generation}`);
   const parseOwnerPid = text => Number(text.trim().split(/\s+/)[0]);
 
@@ -188,32 +186,16 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         lastDir = path.dirname(found);
         return path.join(lastDir, 'job.json');
       };
-      const isMine = candidate => {
-        try {
-          return readText(candidate) === token;
-        } catch (error) {
-          if (['ENOENT', 'ENOTDIR', 'EISDIR', 'ELOOP', 'contract.bad-path'].includes(error?.code)) return false;
-          throw error;
-        }
-      };
-      const rollback = () => {
-        withFileLock(rotationLockFile(), lockedRotate => {
-          const baseDir = path.join(path.dirname(lockedRotate()), path.basename(lastDir));
-          const mine = locateOwned(path.join(baseDir, ownerName), isMine);
-          if (mine) fs.rmSync(mine, { force: true, maxRetries: 5, retryDelay: 10 });
-        }, 10_000, '作业目录轮换');
-      };
       try {
         if (readLockedJob(job.id, locked).events.length !== job.events.length) {
           throw new Error('作业状态已在磁盘上更新。');
         }
       } catch (error) {
-        try {
-          rollback();
-        } catch {}
+        const mine = locateOwned(path.join(lastDir, ownerName), candidate => readText(candidate) === token);
+        if (mine) fs.rmSync(mine, { force: true });
         throw error;
       }
-      return { token, resolveFile, currentDir: () => path.dirname(resolveFile()), rollback };
+      return { token, resolveFile, currentDir: () => path.dirname(resolveFile()) };
     }
   }
 
@@ -285,11 +267,11 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
     return ids.map(id => readJob(id));
   }
 
-  function settlementDetails(job, status, { cost = {}, startedAt, ledgerError } = {}, attempt = job.attempt) {
+  function settlementDetails(job, status, { cost = {}, startedAt, ledgerError } = {}) {
     if (ledgerError !== undefined) return { ledgerError };
     try {
       if (!isPlainObject(cost)) throw new TypeError('执行器回报的 cost 必须是普通对象。');
-      const steps = job.steps.filter(step => step.attempt === attempt);
+      const steps = job.steps.filter(step => step.attempt === job.attempt);
       const settlement = prepareSettlement({
         // 中断恢复时只有已落盘的步骤耗时可用。
         wallMs: startedAt === undefined ? steps.reduce((ms, step) => ms + (step.durationMs ?? 0), 0) : performance.now() - startedAt,
@@ -297,7 +279,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         deliveredFrames: 0,
         workspaceDir: workspace.root,
         ...cost,
-        jobId: job.id, attempt, kind: job.request.kind, handler: job.handler, rev: job.snapshot.rev, status,
+        jobId: job.id, attempt: job.attempt, kind: job.request.kind, handler: job.handler, rev: job.snapshot.rev, status,
       });
       return { settlement };
     } catch (error) {
@@ -305,39 +287,21 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
     }
   }
 
-  // 终态首次可见后仍可能回写追加失败的诊断。重放领取前须等这一轮写完。
-  // 持锁期间作业目录被轮换的话，两次回写都落在锁所在的那一代目录里。
-  function recordSettlement(job, event, ledger, locked) {
-    Object.assign(event, ledger);
+  function finishLocked(job, status, details, usage, locked) {
+    const ledger = settlementDetails(job, status, usage);
+    workspace.cleanupIntermediate(job.id, { keep: job.keep, status, attempt: job.attempt });
+    transition(job, status, { ...details, ...ledger });
+    // 终态首次可见后仍可能回写追加失败的诊断。重放领取前须等这一轮写完。
+    // 持锁期间作业目录被轮换的话，两次回写都落在锁所在的那一代目录里。
     const write = () => saveUnderLock(job, locked);
     write();
     if (!ledger.settlement) return;
     try {
       appendSettlement(ledgerFile(), ledger.settlement);
     } catch (error) {
-      event.ledgerError = message(error);
+      job.events.at(-1).ledgerError = message(error);
       write();
     }
-  }
-
-  function finishLocked(job, status, details, usage, locked) {
-    // 执行器停下时没来得及回报用量：这一轮先不结算，终态事件标记待补账，账本里不写零用量的行。
-    const ledger = usage?.pending ? { settlementPending: true } : settlementDetails(job, status, usage);
-    workspace.cleanupIntermediate(job.id, { keep: job.keep, status, attempt: job.attempt });
-    transition(job, status, details);
-    recordSettlement(job, job.events.at(-1), ledger, locked);
-  }
-
-  // 待补账的轮次等到执行器的回报后结算一次：只认还带着待补账标记的终态事件，账本按作业轮次查重，同一轮不会结算两次。
-  // 本进程还在跑这个作业时，内存里那份才是准的，改它；否则改盘上的。
-  function settleLate(gen, id, attempt, usage) {
-    withGenLock(gen, locked => {
-      const job = findActiveForDir(path.dirname(locked()))?.job ?? readLockedJob(id, locked);
-      const event = job.events.find(item => item.attempt === attempt && terminal.has(item.type) && item.settlementPending === true);
-      if (!event) return;
-      delete event.settlementPending;
-      recordSettlement(job, event, settlementDetails(job, event.type, usage, attempt), locked);
-    });
   }
 
   function finish(job, status, details, usage, gen) {
@@ -366,46 +330,23 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         saveGen(job, currentGen);
         const startedAt = performance.now();
         const outcome = await executeAttempt(job, handler, lease.signal, currentGen);
-        const usage = { cost: outcome.cost, ledgerError: outcome.ledgerError, startedAt, pending: outcome.settlementPending };
-        const finishAttempt = (status, details) => {
-          // 磁盘字节照旧在清理中间产物之前采样，留给补账用。
-          let diskBytes;
-          if (usage.pending) {
-            try {
-              diskBytes = measureDiskBytes(workspace.root);
-            } catch {}
-          }
-          finish(job, status, details, usage, currentGen);
-          if (typeof outcome.lateReport?.then !== 'function') return; // 没有回报通道：待补账标记一直留在终态事件上
-          const [gen, attempt] = [currentGen, job.attempt];
-          outcome.lateReport.then(report => {
-            const cost = report?.cost === undefined ? {} : report.cost;
-            settleLate(gen, job.id, attempt, { cost: isPlainObject(cost) && diskBytes !== undefined ? { diskBytes, ...cost } : cost, startedAt });
-          }).catch(() => {}); // 补账写不进去时标记留着；已写进终态事件的结算由 reconcileLedger 补进账本
-        };
+        const usage = { cost: outcome.cost, ledgerError: outcome.ledgerError, startedAt };
         if (signal.aborted) {
-          finishAttempt('canceled', { reason: 'canceled' });
+          finish(job, 'canceled', { reason: 'canceled' }, usage, currentGen);
           return job;
         }
         if (lease.signal.reason !== 'preempted') {
           if (outcome.error !== undefined) job.error = outcome.error;
           if (outcome.result !== undefined) job.result = outcome.result;
-          finishAttempt(outcome.status);
+          finish(job, outcome.status, undefined, usage, currentGen);
           return job;
         }
-        finishAttempt('stopped', { reason: 'preempted' });
+        finish(job, 'stopped', { reason: 'preempted' }, usage, currentGen);
         const nextGen = withGenLock(currentGen, locked => {
           const claimedNext = claimUnderLock(job, job.attempt + 1, locked);
-          try {
-            nextAttempt(job);
-            saveUnderLock(job, locked);
-            return claimedNext;
-          } catch (error) {
-            try {
-              claimedNext.rollback();
-            } catch {}
-            throw error;
-          }
+          nextAttempt(job);
+          saveUnderLock(job, locked);
+          return claimedNext;
         });
         const activeEntry = active.get(currentGen.token);
         if (activeEntry) {
@@ -492,9 +433,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
       }
       return { status: 'succeeded', ...(result !== undefined && { result: jsonValue(result) }) };
     } catch (error) {
-      // 执行器停下时还没回报用量：错误带 settlementPending，回报到了由 pendingSettlement 交回 { cost }。
-      return { status: 'failed', error: message(error), cost: error?.cost,
-        ...(error?.settlementPending === true && { settlementPending: true, lateReport: error.pendingSettlement }) };
+      return { status: 'failed', error: message(error), cost: error?.cost };
     } finally {
       acceptingSteps = false;
       await Promise.allSettled(pending);
@@ -503,7 +442,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
 
   function launch(job, handler, gen) {
     const controller = new AbortController();
-    const record = { id: job.id, job, gen, controller, promise: null };
+    const record = { id: job.id, gen, controller, promise: null };
     const promise = Promise.resolve().then(() => execute(job, handler, controller.signal, record.gen)).finally(() => active.delete(record.gen.token));
     record.promise = promise;
     active.set(gen.token, record);
@@ -546,25 +485,18 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
       }
       if (!terminal.has(job.status) && (pid === undefined || processIsAlive(pid))) throw new Error('作业仍由执行进程领取。');
       const gen = claimUnderLock(job, job.attempt + 1, locked);
-      try {
-        if (job.status === 'running') {
-          for (const step of job.steps.filter(step => step.attempt === job.attempt && !step.endEvent)) {
-            step.status = 'stopped';
-            step.endEvent = addEvent(job, 'step-end', { name: step.name, status: 'stopped' });
-          }
-          finishLocked(job, 'stopped', { reason: 'interrupted' }, undefined, locked);
-        } else if (job.status === 'queued') {
-          finishLocked(job, 'canceled', { reason: 'interrupted' }, undefined, locked);
+      if (job.status === 'running') {
+        for (const step of job.steps.filter(step => step.attempt === job.attempt && !step.endEvent)) {
+          step.status = 'stopped';
+          step.endEvent = addEvent(job, 'step-end', { name: step.name, status: 'stopped' });
         }
-        nextAttempt(job);
-        saveUnderLock(job, locked);
-        return { job, handler, gen };
-      } catch (error) {
-        try {
-          gen.rollback();
-        } catch {}
-        throw error;
+        finishLocked(job, 'stopped', { reason: 'interrupted' }, undefined, locked);
+      } else if (job.status === 'queued') {
+        finishLocked(job, 'canceled', { reason: 'interrupted' }, undefined, locked);
       }
+      nextAttempt(job);
+      saveUnderLock(job, locked);
+      return { job, handler, gen };
     });
     return launch(claimed.job, claimed.handler, claimed.gen);
   }
@@ -581,15 +513,8 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
       if (runningEntry) return { runningEntry };
       if (job.status === 'canceled') return { job };
       if (job.status !== 'queued') throw new Error('当前作业状态不能取消。');
-      const gen = claimUnderLock(job, job.attempt, locked);
-      try {
-        finishLocked(job, 'canceled', { reason: 'canceled' }, undefined, locked);
-      } catch (error) {
-        try {
-          gen.rollback();
-        } catch {}
-        throw error;
-      }
+      claimUnderLock(job, job.attempt, locked);
+      finishLocked(job, 'canceled', { reason: 'canceled' }, undefined, locked);
       return { job };
     });
     if (canceled.runningEntry) {

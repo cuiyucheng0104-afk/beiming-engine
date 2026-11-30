@@ -4,9 +4,8 @@
 // - dispatchRemoteJob：调用注入的 runner 或显式传入的 cliPath 子进程，解析结果信封与运行记录，验签并返回适配 queue.mjs 结算与 ledger.jsonl 的结构化结果；
 // - createRemoteJobHandler：生成可挂载到 loadQueue(dir, { handlers: { remote } }) 的异步执行器。
 // 架构边界：本模块不导入 beiming/ 目录之外的任何仓库模块，远端 CLI 路径或 runner 由宿主显式注入。
-/* global AbortController */
 import { Buffer } from 'node:buffer';
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -27,9 +26,6 @@ const LEDGER_TIERS = new Set(['fable', 'opus', 'sonnet', 'haiku', 'other']);
 const MAX_STDOUT_CHARS = 8 * 1024 * 1024;
 const MAX_STDERR_CHARS = 2 * 1024 * 1024;
 const KILL_GRACE_MS = 300;
-const SETTLE_AFTER_KILL_MS = 150;
-// 执行器收到中止信号后回报用量的停止确认时间；过了这段时间还没回报，这一轮标记待补账，回报晚到再补
-const STOP_GRACE_MS = 200;
 
 function codedError(code, message, details = {}, ErrorCtor = Error) {
   return Object.assign(new ErrorCtor(message), { code }, details);
@@ -490,272 +486,44 @@ function parseJsonEnvelope(stdout) {
   return null;
 }
 
-function checkTimeoutMs(timeoutMs) {
-  if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647)) {
-    throw badArgument('timeoutMs 必须是正整数毫秒。');
-  }
-}
-
-function createAbortError(signal, details = {}) {
-  const reason = signal?.reason;
-  const baseMessage = reason instanceof Error && reason.message
-    ? `远程派发已取消：${reason.message}`
-    : typeof reason === 'string' && reason
-      ? `远程派发已取消：${reason}`
-      : '远程派发已取消。';
-  const suffix = details.killFailed && details.killReason
-    ? `（未能确认终止进程树：${details.killReason}）`
-    : '';
-  return codedError('remote.aborted', `${baseMessage}${suffix}`, {
-    cause: reason,
-    ...details,
-  });
-}
-
-function resolveWindowsSystemTool(relativeSubpath, fallbackName) {
-  const sysRoot = process.env.SystemRoot || process.env.WINDIR;
-  if (typeof sysRoot === 'string' && sysRoot) {
-    const candidate = path.win32.join(sysRoot, 'System32', relativeSubpath);
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return fallbackName;
-}
-
-function queryWindowsProcessIdentity(pid, callback) {
-  if (!Number.isSafeInteger(pid) || pid <= 1) {
-    callback(null);
-    return null;
-  }
-  const ps = resolveWindowsSystemTool('WindowsPowerShell\\v1.0\\powershell.exe', 'powershell.exe');
-  const script = [
-    `$p = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = ${pid}" -ErrorAction SilentlyContinue`,
-    'if ($null -eq $p) { exit 2 }',
-    '$c = if ($null -ne $p.CreationDate) { $p.CreationDate.ToFileTimeUtc() } else { "" }',
-    'Write-Output "$($p.ParentProcessId)|$c"',
-  ].join('; ');
-  try {
-    const probe = execFile(ps, ['-NoProfile', '-NonInteractive', '-Command', script], {
-      encoding: 'utf8',
-      timeout: 3000,
-      windowsHide: true,
-      maxBuffer: 64 * 1024,
-    }, (error, stdout) => {
-      if (error || typeof stdout !== 'string') {
-        callback(null);
-        return;
-      }
-      const line = stdout.trim().split(/\r?\n/).at(-1)?.trim() ?? '';
-      const parts = line.split('|');
-      if (parts.length !== 2 || !/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1])) {
-        callback(null);
-        return;
-      }
-      const ppid = Number(parts[0]);
-      if (!Number.isSafeInteger(ppid) || ppid <= 0) {
-        callback(null);
-        return;
-      }
-      callback({ pid, ppid, creationTicks: parts[1] });
-    });
-    probe.unref?.();
-    return probe;
-  } catch {
-    callback(null);
-    return null;
-  }
-}
-
-function terminateWindowsChildTree({ child, isExited, expectedIdentity }, done) {
-  const pid = child.pid;
-  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid || pid === process.ppid) {
-    done({ killed: false, reason: '缺少有效的受管子进程号，未执行终止。' });
-    return;
-  }
-  if (isExited()) {
-    done({ killed: false, reason: '受管子进程已退出，为避免进程号复用误杀，未按进程号终止进程树。' });
-    return;
-  }
-  try {
-    process.kill(pid, 0);
-  } catch (error) {
-    if (error?.code === 'ESRCH') {
-      done({ killed: false, reason: '受管子进程已不存在，未按进程号终止进程树。' });
-      return;
-    }
-  }
-  queryWindowsProcessIdentity(pid, current => {
-    if (isExited()) {
-      done({ killed: false, reason: '受管子进程在校验期间已退出，为避免进程号复用误杀，未按进程号终止进程树。' });
-      return;
-    }
-    if (!current || current.ppid !== process.pid) {
-      done({ killed: false, reason: '无法确认目标进程号仍属于本进程派生的原受管子进程，未执行终止。' });
-      return;
-    }
-    if (expectedIdentity && current.creationTicks !== expectedIdentity.creationTicks) {
-      done({ killed: false, reason: '目标进程号的创建时间与原受管子进程不符，未执行终止。' });
-      return;
-    }
-    const taskkill = resolveWindowsSystemTool('taskkill.exe', 'taskkill.exe');
-    try {
-      const killer = execFile(taskkill, ['/PID', String(pid), '/T', '/F'], {
-        encoding: 'utf8',
-        timeout: 5000,
-        windowsHide: true,
-        maxBuffer: 64 * 1024,
-      }, error => {
-        if (error) {
-          done({ killed: false, reason: `按进程号终止 Windows 进程树失败（${error.code || error.message}）。` });
-          return;
-        }
-        done({ killed: true, reason: null });
-      });
-      killer.unref?.();
-    } catch (error) {
-      done({ killed: false, reason: `无法启动 taskkill 按进程号终止进程树（${error.code || error.message}）。` });
-    }
-  });
-}
-
 function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason instanceof Error ? signal.reason : codedError('remote.aborted', '远程派发已取消。'));
       return;
     }
-    const isWin = process.platform === 'win32';
     let stdout = '';
     let stderr = '';
     let settled = false;
-    let stopping = false;
     let timedOut = false;
-    let childExited = false;
-    let exitInfo = null;
-    let killFailed = false;
-    let killReason = null;
-    let winIdentity = null;
-    let winIdentityProbe = null;
     let timer = null;
     let killTimer = null;
-    let settleTimer = null;
     const child = spawn(process.execPath, [cliPath, ...args], {
       cwd,
       env,
-      detached: !isWin,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    const isExited = () => childExited || child.exitCode !== null || child.signalCode !== null;
-    const destroyStreams = () => {
-      try { child.stdout?.destroy(); } catch { /* 管道已关闭 */ }
-      try { child.stderr?.destroy(); } catch { /* 管道已关闭 */ }
-    };
     const cleanup = () => {
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (killTimer) {
-        clearTimeout(killTimer);
-        killTimer = null;
-      }
-      if (settleTimer) {
-        clearTimeout(settleTimer);
-        settleTimer = null;
-      }
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       if (signal) signal.removeEventListener('abort', onAbort);
-      if (winIdentityProbe && winIdentityProbe.exitCode === null) {
-        try { winIdentityProbe.kill(); } catch { /* 已退出 */ }
-      }
-      winIdentityProbe = null;
-    };
-    const finish = result => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(result);
-    };
-    const scheduleSettleFallback = fallbackSignal => {
-      if (settleTimer || settled) return;
-      settleTimer = setTimeout(() => {
-        finish({
-          exitCode: exitInfo?.code ?? child.exitCode ?? null,
-          signal: exitInfo?.signal ?? child.signalCode ?? fallbackSignal,
-          timedOut,
-          stdout,
-          stderr,
-          error: null,
-          ...(killFailed ? { killFailed: true, killReason } : {}),
-        });
-      }, SETTLE_AFTER_KILL_MS);
-      settleTimer.unref?.();
-    };
-    const signalPosixTree = sig => {
-      const pid = child.pid;
-      if (!Number.isSafeInteger(pid) || pid <= 1) return;
-      let groupSent = false;
-      try {
-        process.kill(-pid, sig);
-        groupSent = true;
-      } catch (error) {
-        if (error?.code !== 'ESRCH' && error?.code !== 'EPERM') {
-          killFailed = true;
-          killReason = error?.message || String(error);
-        }
-      }
-      if (!groupSent && !isExited()) {
-        try { child.kill(sig); } catch { /* 已退出 */ }
-      }
     };
     const stopChild = () => {
-      if (stopping || settled) return;
-      stopping = true;
-      if (isWin) {
-        terminateWindowsChildTree({ child, isExited, expectedIdentity: winIdentity }, outcome => {
-          if (settled) return;
-          if (!outcome.killed) {
-            killFailed = true;
-            killReason = outcome.reason;
-          }
-          destroyStreams();
-          scheduleSettleFallback(outcome.killed ? 'SIGKILL' : null);
-        });
-        return;
+      try { child.kill(process.platform === 'win32' ? 'SIGTERM' : 'SIGINT'); } catch { /* 已退出 */ }
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
+        }, KILL_GRACE_MS);
+        killTimer.unref?.();
       }
-      signalPosixTree('SIGINT');
-      killTimer = setTimeout(() => {
-        if (settled) return;
-        signalPosixTree('SIGKILL');
-        destroyStreams();
-        scheduleSettleFallback('SIGKILL');
-      }, KILL_GRACE_MS);
-      killTimer.unref?.();
     };
-    const onAbort = () => {
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      stopChild();
-    };
-
-    if (isWin) {
-      child.on('spawn', () => {
-        if (settled || isExited() || !Number.isSafeInteger(child.pid) || child.pid <= 1) return;
-        winIdentityProbe = queryWindowsProcessIdentity(child.pid, identity => {
-          winIdentityProbe = null;
-          if (!settled && !isExited() && identity && identity.ppid === process.pid) {
-            winIdentity = identity;
-          }
-        });
-      });
-    }
+    const onAbort = () => stopChild();
 
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
     if (timeoutMs !== undefined) {
       timer = setTimeout(() => {
-        timer = null;
         timedOut = true;
         stopChild();
       }, timeoutMs);
@@ -767,181 +535,18 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs } = {}) {
     child.stderr.on('data', chunk => {
       if (stderr.length < MAX_STDERR_CHARS) stderr += chunk.toString('utf8').slice(0, MAX_STDERR_CHARS - stderr.length);
     });
-    child.on('exit', (code, termSignal) => {
-      childExited = true;
-      exitInfo = { code, signal: termSignal };
-    });
     child.on('error', error => {
-      destroyStreams();
-      finish({ exitCode: null, signal: null, timedOut, stdout, stderr, error });
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ exitCode: null, signal: null, timedOut, stdout, stderr, error });
     });
     child.on('close', (code, termSignal) => {
-      finish({
-        exitCode: code,
-        signal: termSignal,
-        timedOut,
-        stdout,
-        stderr,
-        error: null,
-        ...(killFailed ? { killFailed: true, killReason } : {}),
-      });
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ exitCode: code, signal: termSignal, timedOut, stdout, stderr, error: null });
     });
-  });
-}
-
-function readOptionalManifest(rawPath, cwd) {
-  if (typeof rawPath !== 'string' || !rawPath) return null;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(path.resolve(cwd, rawPath), 'utf8'));
-    return isPlainObject(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-// 执行器停下时交回的东西（返回值，或抛出的带 cost 的错误）里的用量，取法与正常完成时一致
-function extractOutcomeCost(outcome, elapsedMs, baseCost, cwd) {
-  if (outcome === null || typeof outcome !== 'object') {
-    return extractRemoteCost(null, null, null, elapsedMs, baseCost);
-  }
-  let envelope = null;
-  if (typeof outcome.stdout === 'string') {
-    envelope = parseJsonEnvelope(outcome.stdout);
-  } else if (isPlainObject(outcome.envelope)) {
-    envelope = outcome.envelope;
-  } else if (isPlainObject(outcome)) {
-    envelope = outcome;
-  }
-  let manifest = null;
-  if (isPlainObject(outcome.manifest)) {
-    manifest = outcome.manifest;
-  } else {
-    const rawManifestPath = outcome.manifestPath ?? outcome.runJson ?? envelope?.runJson ?? null;
-    manifest = readOptionalManifest(rawManifestPath, cwd);
-  }
-  return extractRemoteCost(outcome, manifest, envelope, elapsedMs, baseCost);
-}
-
-function invokeRemoteRunner(runner, plan, { signal, timeoutMs, startedAt, baseCost, cwd }) {
-  return new Promise((resolve, reject) => {
-    const elapsed = () => Math.max(0, performance.now() - startedAt);
-    if (signal?.aborted) {
-      reject(createAbortError(signal, { cost: extractRemoteCost(null, null, null, elapsed(), baseCost) }));
-      return;
-    }
-
-    const controller = new AbortController();
-    let settled = false;
-    let runnerFinished = false;
-    let stopReason = null;
-    let timer = null;
-    let graceTimer = null;
-    let resolvePending = null;
-
-    const cleanup = () => {
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (graceTimer) {
-        clearTimeout(graceTimer);
-        graceTimer = null;
-      }
-      if (signal) signal.removeEventListener('abort', onExternalAbort);
-    };
-    const settleResolve = value => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(value);
-    };
-    const settleReject = error => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(error);
-    };
-    const makeStopError = (reason, outcome, pending = {}) => {
-      const extra = { cost: extractOutcomeCost(outcome, elapsed(), baseCost, cwd), ...pending };
-      if (reason === 'aborted') {
-        return createAbortError(signal, extra);
-      }
-      return codedError('remote.timeout', '远程派发超时。', {
-        exitCode: 124,
-        ...extra,
-      });
-    };
-    const beginStop = reason => {
-      if (settled || runnerFinished) return;
-      if (stopReason === null || (reason === 'aborted' && stopReason !== 'aborted')) {
-        stopReason = reason;
-      }
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (!controller.signal.aborted) {
-        if (reason === 'aborted') {
-          const fallbackErr = createAbortError(signal, { cost: extractRemoteCost(null, null, null, elapsed(), baseCost) });
-          controller.abort(signal.reason !== undefined ? signal.reason : fallbackErr);
-        } else {
-          controller.abort(codedError('remote.timeout', '远程派发超时。', { exitCode: 124 }));
-        }
-      }
-      // 执行器过了停止确认时间还没交回结果：先按待补账返回，它之后交回的用量由 pendingSettlement 送出
-      graceTimer ??= setTimeout(() => {
-        graceTimer = null;
-        const pendingSettlement = new Promise(done => {
-          resolvePending = done;
-        });
-        settleReject(makeStopError(stopReason, null, { settlementPending: true, pendingSettlement }));
-      }, STOP_GRACE_MS);
-    };
-    const onExternalAbort = () => beginStop('aborted');
-
-    if (signal) signal.addEventListener('abort', onExternalAbort, { once: true });
-    if (timeoutMs !== undefined) {
-      timer = setTimeout(() => {
-        timer = null;
-        beginStop('timeout');
-      }, timeoutMs);
-    }
-
-    const handleRunnerOutcome = (ok, outcome) => {
-      if (runnerFinished) return;
-      runnerFinished = true;
-      if (settled) {
-        if (resolvePending) {
-          const deliver = resolvePending;
-          resolvePending = null;
-          deliver({ cost: extractOutcomeCost(outcome, elapsed(), baseCost, cwd) });
-        }
-        return;
-      }
-      if (signal?.aborted || stopReason === 'aborted') {
-        settleReject(makeStopError('aborted', outcome));
-        return;
-      }
-      if (stopReason === 'timeout') {
-        settleReject(makeStopError('timeout', outcome));
-        return;
-      }
-      if (ok) settleResolve(outcome);
-      else settleReject(outcome);
-    };
-
-    let runnerPromise;
-    try {
-      runnerPromise = Promise.resolve(runner(plan, { signal: controller.signal }));
-    } catch (error) {
-      handleRunnerOutcome(false, error);
-      return;
-    }
-
-    runnerPromise.then(
-      value => handleRunnerOutcome(true, value),
-      error => handleRunnerOutcome(false, error),
-    );
   });
 }
 
@@ -1058,7 +663,9 @@ export async function dispatchRemoteJob(spec, options = {}) {
   checkBoolean(verify, 'verify');
   if (runner !== undefined && typeof runner !== 'function') throw badArgument('runner 必须是函数。');
   if (cliOverride !== undefined) checkPlainString(cliOverride, 'cliPath');
-  checkTimeoutMs(timeoutMs);
+  if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647)) {
+    throw badArgument('timeoutMs 必须是正整数毫秒。');
+  }
   if (baseCost !== undefined && !isPlainObject(baseCost)) throw badArgument('cost 必须是普通对象。');
 
   const resolvedCliPath = cliOverride ?? plan.cliPath;
@@ -1070,16 +677,13 @@ export async function dispatchRemoteJob(spec, options = {}) {
   const startedAt = performance.now();
   let raw;
   if (runner) {
-    raw = await invokeRemoteRunner(runner, plan, { signal, timeoutMs, startedAt, baseCost, cwd });
+    raw = await runner(plan, { signal });
   } else {
     raw = await spawnRemoteCli(resolvedCliPath, plan.args, { cwd, env, signal, timeoutMs });
   }
   const elapsedMs = Math.max(0, performance.now() - startedAt);
 
   if (!isPlainObject(raw)) {
-    if (signal?.aborted) {
-      throw createAbortError(signal, { cost: extractRemoteCost(null, null, null, elapsedMs, baseCost) });
-    }
     throw codedError('remote.bad-response', '远程执行器没有返回有效的结果对象。', {
       cost: extractRemoteCost(null, null, null, elapsedMs, baseCost),
     });
@@ -1090,34 +694,24 @@ export async function dispatchRemoteJob(spec, options = {}) {
   if (typeof raw.stdout === 'string') {
     envelope = parseJsonEnvelope(raw.stdout);
     exitCode = raw.exitCode ?? raw.status ?? envelope?.exitCode ?? null;
-    const rawCost = extractRemoteCost(raw, null, envelope, elapsedMs, baseCost);
-    const killDetails = raw.killFailed ? { killFailed: true, killReason: raw.killReason } : {};
     if (raw.error) {
       throw codedError('remote.spawn-failed', `无法启动远程 CLI：${raw.error.message || String(raw.error)}`, {
         exitCode: exitCode ?? 3,
-        cost: rawCost,
+        cost: extractRemoteCost(raw, null, envelope, elapsedMs, baseCost),
       });
     }
     if (raw.timedOut === true) {
-      const timeoutMsg = raw.killFailed
-        ? `远程派发子进程超时，但未能确认终止进程树：${raw.killReason}`
-        : '远程派发子进程超时并已终止。';
-      throw codedError('remote.timeout', timeoutMsg, {
+      throw codedError('remote.timeout', '远程派发子进程超时并已终止。', {
         exitCode: 124,
-        ...killDetails,
-        cost: rawCost,
+        cost: extractRemoteCost(raw, null, envelope, elapsedMs, baseCost),
       });
-    }
-    if (signal?.aborted) {
-      throw createAbortError(signal, { ...killDetails, cost: rawCost });
     }
     if (raw.signal != null) {
       const sigCode = raw.signal === 'SIGINT' ? 130 : raw.signal === 'SIGTERM' ? 143 : 1;
       throw codedError('remote.signaled', `远程派发子进程被信号 ${raw.signal} 终止。`, {
         exitCode: sigCode,
         signal: raw.signal,
-        ...killDetails,
-        cost: rawCost,
+        cost: extractRemoteCost(raw, null, envelope, elapsedMs, baseCost),
       });
     }
     if (!envelope) {
@@ -1129,22 +723,18 @@ export async function dispatchRemoteJob(spec, options = {}) {
   } else {
     envelope = raw;
     exitCode = raw.exitCode ?? (raw.ok === true ? 0 : raw.ok === false ? 1 : null);
-    const rawCost = extractRemoteCost(raw, null, envelope, elapsedMs, baseCost);
     if (raw.timedOut === true) {
       throw codedError('remote.timeout', '远程派发超时。', {
         exitCode: 124,
-        cost: rawCost,
+        cost: extractRemoteCost(raw, null, envelope, elapsedMs, baseCost),
       });
-    }
-    if (signal?.aborted) {
-      throw createAbortError(signal, { cost: rawCost });
     }
     if (raw.signal != null) {
       const sigCode = raw.signal === 'SIGINT' ? 130 : raw.signal === 'SIGTERM' ? 143 : 1;
       throw codedError('remote.signaled', `远程派发被信号 ${raw.signal} 终止。`, {
         exitCode: sigCode,
         signal: raw.signal,
-        cost: rawCost,
+        cost: extractRemoteCost(raw, null, envelope, elapsedMs, baseCost),
       });
     }
   }
@@ -1321,10 +911,6 @@ export async function dispatchRemoteJob(spec, options = {}) {
       .map(f => ({ path: f.path, size: f.size, sha256: f.sha256 }));
   }
 
-  if (signal?.aborted) {
-    throw createAbortError(signal, { cost, remote: remoteMeta });
-  }
-
   return {
     ok: true,
     runId: remoteMeta.runId,
@@ -1368,7 +954,6 @@ export function createRemoteJobHandler(options = {}) {
   checkBoolean(verify, 'verify');
   if (runner !== undefined && typeof runner !== 'function') throw badArgument('runner 必须是函数。');
   if (cliPath !== undefined) checkPlainString(cliPath, 'cliPath');
-  checkTimeoutMs(timeoutMs);
   if (!runner && !cliPath) {
     throw badArgument('createRemoteJobHandler 需要提供 runner 函数或显式的 cliPath。');
   }
