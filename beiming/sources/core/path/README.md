@@ -334,6 +334,17 @@ BEIMING_BLENDER=<Blender 4.5 的可执行文件> node -e "import('./beiming/sour
 
 这是照这张表的格式记的第一轮；之前改图案节点与继续弹射的各次读数在 [STRUCTURES.md](STRUCTURES.md) 第 57、61 条，没有按轮记。两行都没有出现信号（差距不到地板的 3 倍；三项都过，没有修坏）。三项的取值点自己的读数：`l4-bevel` color 苹果 M5 Pro 5.38e-4、RTX 5090 5.37e-4（门 6.39e-4），高光 IoU 0.9974、圆角剖面 RMS 0.516 度、高光带宽相对差 0.0055；`l4-ao` color 2.31e-3（门 3.02e-3）、勾线 IoU 0.9675；`l4-mirror` color 1.08e-2（门 1.36e-2）、高光 IoU 0.9971，两台相同到列出的位数。
 
+## 评估过、没采用：MaterialX + OpenPBR 生成材质（issue #291）
+
+量了什么：用 MaterialX 1.39.5 的 Python 包，把一个最小的 OpenPBR 材质（清漆 `coat_weight` 1 + 粗糙度贴图）交给它自带的 WGSL 生成器与 Slang 生成器出码，再用与本目录同版本的 naga 30.0.1（`naga-cli`）校验。材质与出码脚本在仓库根的 `experiments/materialx-eval/`，复现命令写在 `gen.py` 开头。
+
+- 【实测】「WGSL 生成器」（`WgslShaderGenerator`）出的不是 WGSL，是带 `#version 450` 与 `#define` 的 Vulkan GLSL，要再经 GLSL 到 WGSL 的转译才能用。naga 的 WGSL 前端在第 1 行报 `expected global item … found "#"`；改走 naga 的 GLSL 前端，顶点阶段通过并能转出 WGSL，片元阶段（2220 行）在第 71 行 `#define geometry_thin_walled bool(geometry_thin_walled)` 解析失败。
+- 【实测】生成的是光栅用的表面着色器：每个闭包函数收一个 `ClosureData`（灯方向 `L`、视线 `V`、模式：反射 / 透射 / 间接 / 发光），写回 `BSDF { response; throughput; }`，即「给定一盏灯的方向算出一份颜色」，间接光读预滤波的环境贴图；分层（`mx_layer_bsdf`）用方向反照率把下层按 `throughput` 压暗。没有「按随机数采一个方向」的函数，也不返回概率密度。Slang 生成器出的形状相同（同一个 `BSDF` 结构、同样读环境贴图）。
+- 【实测】内核要的是另一种形状：`shaders/closure.wgsl` 的 `bsdf_eval`（求值加概率密度）、`bsdf_sample`（采方向），闭包逐个照 Cycles 移植，D9（[../GATES.md](../GATES.md)）按 Cycles 的口径对拍。生成器的输出接不进这里，所以替代不了内核材质。
+- 【实测】A 路线一侧也没有手写的物理材质可替：离屏的 TSL 材质是三档卡通与表面层（`engine/offscreen/tsl/toon.js` 231 行、`surface.js` 96 行，近一个月 3 次提交），OpenPBR 表达不了卡通分档。内核这边的材质（`closure.wgsl` 548 行、`shader.wgsl` 705 行、`../shaders/microfacet.wgsl` 474 行、`ggx_tables.wgsl` 37 行，不计空行与注释行）近一个月 31 次提交，生成方案一行也省不掉。
+- 结论：不做。MaterialX 只可能在将来 A 路线要上写实 PBR 时，当作光栅一侧的材质描述来源；那时再评，且要另配 GLSL 到 WGSL 的转译（naga 的 GLSL 前端在这份生成码上过不去）。
+- 没验证：Slang 经 slangc 转 WGSL 这一条【未测量】：Homebrew 没有 slangc，pip 的 slangpy 0.43.1 只带编译库、不带 slangc 命令；MaterialX 生成码与 three.js 内置物理材质的画面差异【未测量】。
+
 ## 改之前
 
 - 每个文件第一行的来源注释保留。

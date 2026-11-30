@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<!-- 最小 OpenPBR 材质：清漆 + 粗糙度贴图，只用于 issue #291 评估 -->
+<materialx version="1.39">
+  <image name="rough_tex" type="float">
+    <input name="file" type="filename" value="roughness.png" />
+  </image>
+  <open_pbr_surface name="SR_coat_rough" type="surfaceshader">
+    <input name="base_color" type="color3" value="0.6, 0.1, 0.08" />
+    <input name="specular_roughness" type="float" nodename="rough_tex" />
+    <input name="coat_weight" type="float" value="1.0" />
+    <input name="coat_roughness" type="float" value="0.05" />
+  </open_pbr_surface>
+  <surfacematerial name="M_coat_rough" type="material">
+    <input name="surfaceshader" type="surfaceshader" nodename="SR_coat_rough" />
+  </surfacematerial>
+</materialx>
