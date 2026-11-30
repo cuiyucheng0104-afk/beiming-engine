@@ -66,11 +66,15 @@ const assetsOf = (input) => [
   ...Object.entries(record(own(input, 'assets')) ? input.assets : {}).map(([alias, ref]) => ({ alias, ref, shot: false })),
 ];
 
-/** 找 Blender：环境变量 BEIMING_BLENDER 写了就只认它；没写就依次看 macOS 的应用目录和 PATH 里的 blender。找不到返回 null。 */
+/** 找 Blender：环境变量 BEIMING_BLENDER 写了就只认它；没写就依次看 macOS 的应用目录和 PATH 里的 blender（Windows 查 blender.exe、blender）。找不到返回 null。 */
 export function findBlender(env = process.env) {
   if (env.BEIMING_BLENDER) return existsSync(env.BEIMING_BLENDER) ? env.BEIMING_BLENDER : null;
-  const onPath = (env.PATH ?? '').split(delimiter).filter(Boolean).map((dir) => join(dir, 'blender'));
-  return [MAC_APP, ...onPath].find((p) => existsSync(p)) ?? null;
+  const isWin = process.platform === 'win32';
+  const names = isWin ? ['blender.exe', 'blender'] : ['blender'];
+  const pathVal = env.PATH ?? (isWin ? env.Path : undefined) ?? '';
+  const onPath = pathVal.split(isWin ? ';' : delimiter).filter(Boolean).flatMap((dir) => names.map((name) => join(dir, name)));
+  const candidates = process.platform === 'darwin' ? [MAC_APP, ...onPath] : onPath;
+  return candidates.find((p) => existsSync(p)) ?? null;
 }
 
 /** 声明过的输出：outputs 里出现并且取值不是 false；lightgroup:<名> 看 lightgroup:* 这个键 */
@@ -340,7 +344,15 @@ export function finishQuery(kind, result) {
 
 /** 起 worker 进程，交回 { call, stop }。call 一次只发一条请求；limitMs 给了的话，一条请求超过这么多毫秒就杀掉进程。 */
 function startWorker(blenderBin, scratch, limitMs, handshakeMs, stopMs, cpuOnly = false) {
-  const child = spawn(blenderBin, ['-b', '-noaudio', '--factory-startup', '--python', WORKER, '--', scratch, ...(cpuOnly ? ['--cpu'] : [])], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(
+    blenderBin,
+    ['-b', '-noaudio', '--factory-startup', '--python', WORKER, '--', scratch, ...(cpuOnly ? ['--cpu'] : [])],
+    {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+      windowsHide: true,
+    },
+  );
   const tail = [];
   let nextId = 1, waiter, terminal, stopping, queue = Promise.resolve();
   const note = (line) => { tail.push(line.slice(-1024)); if (tail.length > 5) tail.shift(); };
@@ -394,7 +406,7 @@ function startWorker(blenderBin, scratch, limitMs, handshakeMs, stopMs, cpuOnly 
     try {
       return await new Promise((ok, fail) => {
         waiter = { id, op, ok, fail };
-        child.stdin.write(`${line}\n`);
+        child.stdin.write(`${line}\n`, 'utf8');
       });
     } finally { clearTimeout(timer); }
   };
@@ -405,7 +417,7 @@ function startWorker(blenderBin, scratch, limitMs, handshakeMs, stopMs, cpuOnly 
   };
   const stop = () => {
     if (!stopping) stopping = (async () => {
-      if (!terminal) child.stdin.end(`${JSON.stringify({ op: 'quit' })}\n`);
+      if (!terminal) child.stdin.end(`${JSON.stringify({ op: 'quit' })}\n`, 'utf8');
       let expired = false;
       const timer = setTimeout(() => { expired = true; abort(`Blender stop 超过 ${stopMs} 毫秒`); }, stopMs);
       try { await gone; } finally { clearTimeout(timer); }
@@ -508,8 +520,6 @@ export async function startSource({ blenderBin = findBlender(), limitMs, handsha
   }
   const { version, ...device } = hello;
   const CAPS = caps(version, library);
-  // build-script 的 meta(f) 可以提供文字框，texts 只在本帧没有文字时为 null。
-  CAPS.metaNull = CAPS.metaNull.filter((field) => field !== 'texts');
   let current = null;
 
   async function open(input, env) {

@@ -1,9 +1,8 @@
 // One-shot assembly job. The render worker never starts a solver.
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, URL } from 'node:url';
 import { promisify } from 'node:util';
@@ -14,10 +13,8 @@ const driver = fileURLToPath(new URL('./bake.py', import.meta.url));
 const record = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 function blenderCommand(explicit) {
-  const configured = explicit ?? process.env.BLENDER_BIN ?? process.env.BEIMING_BLENDER;
-  if (configured) return configured;
-  return findBlender() ?? (process.platform === 'win32' && (process.env.PATH ?? '').split(delimiter)
-    .filter(Boolean).map((dir) => join(dir, 'blender.exe')).find(existsSync));
+  if (explicit) return explicit;
+  return findBlender();
 }
 
 /** Read a serialized asm-baked/0.1 job without invoking either engine. */
