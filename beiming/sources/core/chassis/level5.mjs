@@ -15,7 +15,8 @@
 //   每一套记核心 16 次渲染的墙钟秒数（含起进程、读场景包、建树），给对拍闸的轮次表。
 //   负对照：生产参考那一套改用物理参考的设置（不夹取、不滤光泽）出 4 个种子，能量比或 HDR-FLIP 至少一个通道判不过。
 //   node beiming/sources/core/chassis/level5.mjs --root <参考包根目录> [--only <场景包名>] [--no-negative] [--out 报告.json]
-//   不给 --root 时读 BEIMING_CORE_LADDER_ROOT。核心的出层与参考包抽出的层存在 out/chassis/level5/ 下，读完一套就删核心那一份。
+//   不给 --root 时读 BEIMING_CORE_LADDER_ROOT。结果表里两套都没有的帧这里看不见：帧全不全由出参考包的任务表管；参考包清单缺
+//   color、八个光路通道之一或一个分灯组都没有，记漏判。报告记下 only 与 negative，局部诊断与完整对拍分得开。核心的出层与参考包抽出的层存在 out/chassis/level5/ 下，读完一套就删核心那一份。
 // 退出码：0 全部过；4 有一项不过或有漏判；3 缺工具链或参考包；2 用法错误。
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -38,6 +39,8 @@ export const PROFILES = ['physical', 'production'];
  *  出题脚本里留下的宽 0.01 不起作用。核心照宽 1 给，与不给像素滤波参数逐位相同 */
 export const REF_FILTER = ['--pixel-filter', 'box', '--filter-width', '1'];
 export const NEGATIVE_SEEDS = SEEDS.slice(0, 4);
+/** 每一套参考包都必须有的层：color 与八个光路通道（另要至少一个分灯组）；缺了记漏判，不由参考包自己说判哪几层 */
+export const REQUIRED = ['color', ...LIGHT_PATHS];
 
 const frame = (w, h, data) => ({ width: w, height: h, data, channels: 3 });
 const readF32 = (file) => { const b = fs.readFileSync(file); return new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)); };
@@ -57,8 +60,15 @@ export function level5Points(root) {
   const lost = [];
   for (const g of by.values()) {
     for (const p of PROFILES) {
+      const manifest = g.refs[p] && path.join(root, 'refs', g.refs[p], 'ref.json');
       if (!g.refs[p]) lost.push({ pack: g.pack, frame: g.frame, profile: p, reason: `结果表里没有${p === 'physical' ? '物理' : '生产'}参考` });
-      else if (!fs.existsSync(path.join(root, 'refs', g.refs[p], 'ref.json'))) lost.push({ pack: g.pack, frame: g.frame, profile: p, reason: `参考包清单 refs/${g.refs[p]}/ref.json 不在` });
+      else if (!fs.existsSync(manifest)) lost.push({ pack: g.pack, frame: g.frame, profile: p, reason: `参考包清单 refs/${g.refs[p]}/ref.json 不在` });
+      else {
+        const channels = JSON.parse(fs.readFileSync(manifest, 'utf8')).channels ?? [];
+        const absent = REQUIRED.filter((c) => !channels.includes(c));
+        if (!channels.some((c) => c.startsWith('lightgroup:'))) absent.push('分灯组');
+        if (absent.length) lost.push({ pack: g.pack, frame: g.frame, profile: p, reason: `参考包 refs/${g.refs[p]} 缺层：${absent.join('、')}` });
+      }
     }
   }
   if (!by.size) lost.push({ pack: null, frame: null, profile: null, reason: '结果表里一行都没有' });
@@ -142,20 +152,26 @@ export function lumaPercentiles(core, ref) {
   });
 }
 
-/** 一层的判定：cores 是核心各种子，seeds 是参考包各种子，converged 是收敛图；refFloor 为 null 时现算（参考包 seed00 对 seed01） */
-export function judgeChannel(name, w, h, { cores, seeds, converged, ref, refFloor = null, welch = true }) {
+/** 一层的判定：cores 是核心各种子，seeds 是参考包各种子，converged 是收敛图。packFloor 为真（color）时地板照清单的 floor 原样判，
+ *  清单没填全就是 unset、不过（参考包契约 RP3）；为假时现算（参考包 seed00 对 seed01） */
+export function judgeChannel(name, w, h, { cores, seeds, converged, ref, packFloor = false, welch = true }) {
   const value = hdrFlip(frame(w, h, seeds[0]), frame(w, h, cores[0])).value;
-  const fl = refFloor ?? hdrFlip(frame(w, h, seeds[0]), frame(w, h, seeds[1])).value;
-  const floorSource = refFloor === null ? '现算：参考包 seed00 对 seed01' : '参考包清单 floor.seedVsSeedFlipMean';
-  const refBlack = sum(converged) === 0 && seeds.every(allZero);
+  const refBlack = allZero(converged) && seeds.every(allZero);
   const coreBlack = cores.every(allZero);
   const energy = energyRatio(cores, converged);
   const energyOk = refBlack ? coreBlack : energy !== null && energy >= LIMITS.energy[0] && energy <= LIMITS.energy[1];
-  let floor;
-  if (!(fl > 0)) floor = { status: refBlack && coreBlack ? 'black' : 'fail', value, threshold: 0, floor: fl, floorSource: `${floorSource}；参考包这一层全黑，核心也要全黑` };
-  else {
-    const f = floorGate({ pack: { ...ref, floor: { ...ref.floor, seedVsSeedFlipMean: Math.min(fl, 1) } }, value });
-    floor = { status: f.status, value, threshold: f.threshold ?? null, floor: fl, floorSource };
+  let floor, fl;
+  if (packFloor) {
+    const f = floorGate({ pack: ref, value });
+    fl = f.floor ?? null;
+    floor = { status: f.status, value, threshold: f.threshold ?? null, floor: fl, floorSource: '参考包清单 floor.seedVsSeedFlipMean', ...(f.reason && { reason: f.reason }) };
+  } else {
+    fl = hdrFlip(frame(w, h, seeds[0]), frame(w, h, seeds[1])).value;
+    if (!(fl > 0)) floor = { status: refBlack && coreBlack ? 'black' : 'fail', value, threshold: 0, floor: fl, floorSource: '现算：参考包 seed00 对 seed01；参考包这一层全黑，核心也要全黑' };
+    else {
+      const f = floorGate({ pack: { ...ref, floor: { rerunBitExact: true, seedVsSeedPsnr: 0, seedVsSeedFlipMean: Math.min(fl, 1) } }, value });
+      floor = { status: f.status, value, threshold: f.threshold ?? null, floor: fl, floorSource: '现算：参考包 seed00 对 seed01' };
+    }
   }
   let wg = null;
   if (welch && fl > 0) {
@@ -184,7 +200,7 @@ export function judgeProfile(root, bin, g, profile, { seeds = SEEDS, args, welch
   try {
     const channels = names.map((name) => judgeChannel(name, w, h, {
       cores: runs.map((r) => coreLayer(r.dir, name, n)), seeds: cyc.seeds.map((f) => cyc.load(f, name)), converged: cyc.load('converged.exr', name),
-      ref, refFloor: name === 'color' ? ref.floor.seedVsSeedFlipMean : null, welch,
+      ref, packFloor: name === 'color', welch,
     }));
     const percentiles = lumaPercentiles(meanImage(runs.map((r) => coreLayer(r.dir, 'color', n))), cyc.load('converged.exr', 'color'));
     return {
@@ -212,7 +228,8 @@ export async function runLevel5({ root, only, negative = true, log = () => {} })
   }
   const negatives = [];
   if (negative) {
-    for (const g of points.filter((x) => x.refs.production && x.refs.physical)) {
+    const usable = (g, p) => g.refs[p] && !lost.some((m) => m.pack === g.pack && m.frame === g.frame && m.profile === p);
+    for (const g of points.filter((x) => usable(x, 'production') && usable(x, 'physical'))) {
       const physical = JSON.parse(fs.readFileSync(path.join(root, 'refs', g.refs.physical, 'ref.json'), 'utf8'));
       log(`负对照：${g.pack} 生产参考改用物理参考的设置（不夹取、不滤光泽），${NEGATIVE_SEEDS.length} 个种子`);
       const r = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, args: coreArgs(physical), welch: false, log });
@@ -220,7 +237,7 @@ export async function runLevel5({ root, only, negative = true, log = () => {} })
     }
   }
   return {
-    format: 'beiming.core.level5/1', k: THRESHOLDS.k, limits: LIMITS, seeds: SEEDS.length, filter: REF_FILTER.slice(1).join(' '),
+    format: 'beiming.core.level5/1', k: THRESHOLDS.k, limits: LIMITS, seeds: SEEDS.length, filter: REF_FILTER.slice(1).join(' '), only: only ?? null, negative,
     adapter: rows.map((r) => Object.values(r.profiles)[0]?.adapter).find(Boolean) ?? null,
     rows, negatives, missing: lost,
     ok: rows.length > 0 && rows.every((r) => r.ok) && negatives.every((x) => x.caught) && (!negative || negatives.length > 0) && !lost.length,

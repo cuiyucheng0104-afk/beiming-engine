@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { THRESHOLDS } from '../../../verify/floorgate.mjs';
-import { LIMITS, REF_FILTER, coreArgs, judgeChannel, judgedChannels, level5Points, lumaPercentiles, percentile } from './level5.mjs';
+import { LIMITS, REF_FILTER, REQUIRED, coreArgs, judgeChannel, judgedChannels, level5Points, lumaPercentiles, percentile } from './level5.mjs';
 
 const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'level5-')); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
 
@@ -21,6 +21,7 @@ test('取值点：按（场景包, 帧）把两套归一组，同一套多行取
   const root = tmp(t);
   const ref = (a) => { fs.mkdirSync(path.join(root, 'refs', a), { recursive: true }); fs.writeFileSync(path.join(root, 'refs', a, 'ref.json'), '{}'); };
   ['p0', 'p1', 'q0'].forEach(ref);
+  for (const a of ['p0', 'p1', 'q0']) fs.writeFileSync(path.join(root, 'refs', a, 'ref.json'), JSON.stringify({ channels: [...REQUIRED, 'lightgroup:key'] }));
   const rows = [
     { pack: 'h', frame: 0, profile: 'physical', address: 'old' }, { pack: 'h', frame: 0, profile: 'physical', address: 'p0' },
     { pack: 'h', frame: 0, profile: 'production', address: 'p1' }, { pack: 'b', frame: 3, profile: 'physical', address: 'q0' },
@@ -32,6 +33,9 @@ test('取值点：按（场景包, 帧）把两套归一组，同一套多行取
   assert.deepEqual(got.missing.map((m) => [m.pack, m.profile, m.reason]), [
     ['b', 'production', '结果表里没有生产参考'], ['c', 'physical', '参考包清单 refs/gone/ref.json 不在'], ['c', 'production', '结果表里没有生产参考'],
   ]);
+  fs.writeFileSync(path.join(root, 'refs', 'q0', 'ref.json'), JSON.stringify({ channels: ['color', 'emission'] }));
+  assert.equal(level5Points(root).missing.find((m) => m.pack === 'b' && m.profile === 'physical').reason,
+    `参考包 refs/q0 缺层：${REQUIRED.filter((c) => !['color', 'emission'].includes(c)).join('、')}、分灯组`, '清单缺层记漏判');
   fs.writeFileSync(path.join(root, 'refs-results.jsonl'), '\n');
   assert.equal(level5Points(root).missing[0].reason, '结果表里一行都没有');
 });
@@ -76,4 +80,23 @@ test('逐层判法：能量比出界不过；参考包全黑时核心也要全�
   assert.ok(black.ok && black.floor.status === 'black' && black.energy === null);
   const lit = judgeChannel('transmissionDirect', w, h, { cores: [noise(1), ...zeros.slice(1)], seeds: zeros, converged: zero, ref });
   assert.equal(lit.ok, false);
+});
+
+test('逐层判法：能量对、画面不对时 HDR-FLIP 判不过；color 的地板清单没填全是 unset、不过；收敛图正负相消不算全黑', () => {
+  const w = 32, h = 32, n = 3 * w * h;
+  let x = 7;
+  const rnd = () => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return (x >>> 0) / 4294967296; };
+  // 左暗右亮的渐变加一点噪声；核心左右翻过来，整帧和不变
+  const img = (flip) => Float32Array.from({ length: n }, (_, i) => { const px = Math.floor(i / 3) % w; return 0.05 + 0.9 * ((flip ? w - 1 - px : px) / (w - 1)) + 0.01 * rnd(); });
+  const seeds = Array.from({ length: 16 }, () => img(false)), conv = img(false), cores = Array.from({ length: 16 }, () => img(true));
+  const ref = { floor: { rerunBitExact: true, seedVsSeedPsnr: 40, seedVsSeedFlipMean: 0.01 } };
+  const r = judgeChannel('lightgroup:key', w, h, { cores, seeds, converged: conv, ref, welch: false });
+  assert.ok(r.energyOk && r.floor.status === 'fail' && !r.ok);
+  const unset = judgeChannel('color', w, h, { cores: seeds, seeds, converged: conv, ref: { floor: { rerunBitExact: true, seedVsSeedPsnr: 40, seedVsSeedFlipMean: null } }, packFloor: true, welch: false });
+  assert.equal(unset.floor.status, 'unset');
+  assert.equal(unset.ok, false);
+  const pass = judgeChannel('color', w, h, { cores: seeds, seeds, converged: conv, ref, packFloor: true, welch: false });
+  assert.ok(pass.ok && pass.floor.threshold === 0.0125, '核心与参考逐位相同、清单地板 0.01：门 0.0125，过');
+  const zero = new Float32Array(n), zeros = Array.from({ length: 16 }, () => zero), pm = zero.map((_, i) => (i === 0 ? 1 : i === 1 ? -1 : 0));
+  assert.equal(judgeChannel('transmissionDirect', w, h, { cores: zeros, seeds: zeros, converged: pm, ref }).ok, false);
 });
