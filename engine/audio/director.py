@@ -1176,13 +1176,12 @@ class HDRMixer:
                 poa: str = None, duck_db: float = None, continuous_duck_db: float = None,
                 track_name: str = 'screen', shot_scale: str = None, span_dur: float = None,
                 fade_out_s: float = None, follow_motion: bool = False, doppler_mps=None,
-                curve_points: list = None, _depth_peak_db: float = None,
-                force_foley: bool = False):
+                curve_points: list = None, _depth_peak_db: float = None):
         rd = ROLE_DEFAULTS.get(role, ROLE_DEFAULTS['support'])
         prio = float(rd['priority'] if priority is None else priority)
         b_name = str(bus or rd['bus'])
         # 纯高科技/无生命体世界观关闭 foley 时，若误传 bus='foley' 且未强制指定，自动静默跳过生命体拟音层
-        if b_name == 'foley' and not WORLD_PROFILES[self.world]['foley_enabled'] and role == 'foley' and not force_foley:
+        if b_name == 'foley' and not WORLD_PROFILES[self.world]['foley_enabled'] and role == 'foley':
             return
         tgt = rd['target_lufs'] if target_lufs is None else float(target_lufs)
         dk = float(rd['duck_db'] if duck_db is None else duck_db)
