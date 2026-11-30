@@ -16,7 +16,7 @@
 //   负对照：生产参考那一套改用物理参考的设置（不夹取、不滤光泽）出 4 个种子，能量比或 HDR-FLIP 至少一个通道判不过。
 //   node beiming/sources/core/chassis/level5.mjs --root <参考包根目录> [--only <场景包名>] [--no-negative] [--out 报告.json]
 //   不给 --root 时读 BEIMING_CORE_LADDER_ROOT。结果表里两套都没有的帧这里看不见：帧全不全由出参考包的任务表管；参考包清单缺
-//   color、八个光路通道之一或一个分灯组都没有，记漏判。报告记下 only 与 negative，局部诊断与完整对拍分得开。核心的出层与参考包抽出的层存在 out/chassis/level5/ 下，读完一套就删核心那一份。
+//   color、八个光路通道之一或场景包里某盏灯的分灯组，记漏判。报告记下 only 与 negative，局部诊断与完整对拍分得开。核心的出层与参考包抽出的层存在 out/chassis/level5/ 下，读完一套就删核心那一份。
 // 退出码：0 全部过；4 有一项不过或有漏判；3 缺工具链或参考包；2 用法错误。
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -48,12 +48,13 @@ const allZero = (a) => a.every((x) => x === 0);
 const sum = (a) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; };
 
 /** 参考包根目录里第 5 级的取值点：{ points: [{ pack, frame, refs: { physical, production } }], missing: [{ pack, frame, profile, reason }] } */
-export function level5Points(root) {
+export function level5Points(root, only = null) {
   const file = path.join(root, 'refs-results.jsonl');
   if (!fs.existsSync(file)) throw missing(`参考包根目录 ${root} 里没有 refs-results.jsonl`);
   const by = new Map();
   for (const line of fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.trim())) {
     const r = JSON.parse(line), key = `${r.pack}#${r.frame}`;
+    if (only && r.pack !== only) continue;
     if (!by.has(key)) by.set(key, { pack: r.pack, frame: r.frame, refs: {} });
     by.get(key).refs[r.profile] = r.address;
   }
@@ -65,7 +66,7 @@ export function level5Points(root) {
       else if (!fs.existsSync(manifest)) lost.push({ pack: g.pack, frame: g.frame, profile: p, reason: `参考包清单 refs/${g.refs[p]}/ref.json 不在` });
       else {
         const channels = JSON.parse(fs.readFileSync(manifest, 'utf8')).channels ?? [];
-        const absent = REQUIRED.filter((c) => !channels.includes(c));
+        const absent = [...REQUIRED, ...lightGroups(root, g.pack)].filter((c) => !channels.includes(c));
         if (!channels.some((c) => c.startsWith('lightgroup:'))) absent.push('分灯组');
         if (absent.length) lost.push({ pack: g.pack, frame: g.frame, profile: p, reason: `参考包 refs/${g.refs[p]} 缺层：${absent.join('、')}` });
       }
@@ -73,6 +74,13 @@ export function level5Points(root) {
   }
   if (!by.size) lost.push({ pack: null, frame: null, profile: null, reason: '结果表里一行都没有' });
   return { points: [...by.values()], missing: lost };
+}
+
+/** 场景包里每盏灯的分灯组层名（灯的 group，没有就用灯名）；场景包不在时返回空，由读场景包那一步报错 */
+export function lightGroups(root, pack) {
+  const file = path.join(root, 'scene-packs', pack, 'pack.json');
+  if (!fs.existsSync(file)) return [];
+  return [...new Set((JSON.parse(fs.readFileSync(file, 'utf8')).lights ?? []).map((l) => `lightgroup:${l.group ?? l.name}`))];
 }
 
 /** 参考包清单里要判的层：color、光路通道、分灯组（清单 channels 的次序） */
@@ -162,7 +170,9 @@ export function judgeChannel(name, w, h, { cores, seeds, converged, ref, packFlo
   const energyOk = refBlack ? coreBlack : energy !== null && energy >= LIMITS.energy[0] && energy <= LIMITS.energy[1];
   let floor, fl;
   if (packFloor) {
-    const f = floorGate({ pack: ref, value });
+    // 清单地板是 0 说明两个种子出了同一张图（坏包），floorGate 抛错；这里记成不过，不让整次运行写不出报告
+    let f;
+    try { f = floorGate({ pack: ref, value }); } catch (e) { f = { status: 'fail', reason: e.message, floor: ref.floor?.seedVsSeedFlipMean ?? null }; }
     fl = f.floor ?? null;
     floor = { status: f.status, value, threshold: f.threshold ?? null, floor: fl, floorSource: '参考包清单 floor.seedVsSeedFlipMean', ...(f.reason && { reason: f.reason }) };
   } else {
@@ -213,7 +223,7 @@ export function judgeProfile(root, bin, g, profile, { seeds = SEEDS, args, welch
 
 export async function runLevel5({ root, only, negative = true, log = () => {} }) {
   if (!root) throw missing('参考包根目录（--root 或 BEIMING_CORE_LADDER_ROOT）');
-  const all = level5Points(root);
+  const all = level5Points(root, only);
   const points = all.points.filter((g) => !only || g.pack === only), lost = all.missing.filter((m) => !only || m.pack === only);
   if (!points.length && !lost.length) lost.push({ pack: only ?? null, frame: null, profile: null, reason: `没有场景包 ${only}` });
   const { bin } = points.length ? buildRenderer() : { bin: null };

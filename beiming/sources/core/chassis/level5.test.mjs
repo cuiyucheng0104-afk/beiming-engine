@@ -36,6 +36,10 @@ test('取值点：按（场景包, 帧）把两套归一组，同一套多行取
   fs.writeFileSync(path.join(root, 'refs', 'q0', 'ref.json'), JSON.stringify({ channels: ['color', 'emission'] }));
   assert.equal(level5Points(root).missing.find((m) => m.pack === 'b' && m.profile === 'physical').reason,
     `参考包 refs/q0 缺层：${REQUIRED.filter((c) => !['color', 'emission'].includes(c)).join('、')}、分灯组`, '清单缺层记漏判');
+  fs.mkdirSync(path.join(root, 'scene-packs', 'h'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'scene-packs', 'h', 'pack.json'), JSON.stringify({ lights: [{ name: 'key' }, { name: 'rim_l', group: 'rim-l' }] }));
+  assert.deepEqual(level5Points(root).missing.filter((m) => m.pack === 'h').map((m) => m.reason), ['参考包 refs/p0 缺层：lightgroup:rim-l', '参考包 refs/p1 缺层：lightgroup:rim-l'], '场景包里的灯缺分灯组层记漏判');
+  assert.deepEqual(level5Points(root, 'b').points.map((g) => g.pack), ['b'], '--only 只读这一包');
   fs.writeFileSync(path.join(root, 'refs-results.jsonl'), '\n');
   assert.equal(level5Points(root).missing[0].reason, '结果表里一行都没有');
 });
@@ -97,6 +101,8 @@ test('逐层判法：能量对、画面不对时 HDR-FLIP 判不过；color 的�
   assert.equal(unset.ok, false);
   const pass = judgeChannel('color', w, h, { cores: seeds, seeds, converged: conv, ref, packFloor: true, welch: false });
   assert.ok(pass.ok && pass.floor.threshold === 0.0125, '核心与参考逐位相同、清单地板 0.01：门 0.0125，过');
+  const bad = judgeChannel('color', w, h, { cores: seeds, seeds, converged: conv, ref: { floor: { rerunBitExact: true, seedVsSeedPsnr: 40, seedVsSeedFlipMean: 0 } }, packFloor: true, welch: false });
+  assert.ok(bad.floor.status === 'fail' && !bad.ok, '清单地板是 0（坏包）判不过、不抛错');
   const zero = new Float32Array(n), zeros = Array.from({ length: 16 }, () => zero), pm = zero.map((_, i) => (i === 0 ? 1 : i === 1 ? -1 : 0));
   assert.equal(judgeChannel('transmissionDirect', w, h, { cores: zeros, seeds: zeros, converged: pm, ref }).ok, false);
 });
