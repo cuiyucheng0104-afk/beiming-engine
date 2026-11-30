@@ -1184,7 +1184,7 @@ test('A13-30 退出后清理：正常退出前派生的独立会话后台进程�
       "import path from 'node:path';",
       "import { spawn } from 'node:child_process';",
       "const target = path.join(process.env.BEIMING_WORKSPACE, 'delayed.txt');",
-      'const code = `setTimeout(() => { require("node:fs").writeFileSync(${JSON.stringify(target)}, "delayed"); }, 1500); setTimeout(() => {}, 8000);`;',
+      'const code = `setTimeout(() => { require("node:fs").writeFileSync(${JSON.stringify(target)}, "delayed"); }, 5000); setTimeout(() => {}, 15000);`;',
       'try {',
       "  const child = spawn(process.execPath, ['-e', code], { detached: true, stdio: 'ignore' });",
       '  child.unref();',
@@ -1213,7 +1213,8 @@ test('A13-30 退出后清理：正常退出前派生的独立会话后台进程�
       assert.ok(Number.isInteger(backgroundPid) && backgroundPid > 1);
     }
 
-    await pause(2500);
+    // 后台进程 5 秒后才写：满载机器与 Windows 上回收进程树要一两秒，1.5 秒的窗口会让清理及时也误报
+    await pause(6000);
     assert.equal(fs.existsSync(path.join(own, 'delayed.txt')), false, `${cfg.backend}: 返回后工作区不应出现延迟写入文件`);
     if (backgroundPid !== null) {
       assert.equal(isPidAlive(backgroundPid), false, `${cfg.backend}: 返回后后台进程 ${backgroundPid} 应已终止`);
