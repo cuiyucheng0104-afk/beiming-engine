@@ -36,6 +36,8 @@ test('签锁：只给单张表时没有 viewChain、view 是表的哈希；给�
   assert.deepEqual(neu.view, { 'agx-mhc': `sha256:${sha(JSON.stringify(chain.chain))}` });
   const rest = ({ view, viewChain, ...x }) => x;
   assert.deepEqual(rest(neu), rest(old));
+  fs.writeFileSync(path.join(chainDir, '01-t.cube'), analyticAgxCube(3));
+  assert.throws(() => lockContext({ rev: 1, library, lut, chain, assets: {} }), (e) => e.code === 'env.lib-mismatch' && /01-t\.cube/.test(e.message), '核过之后被换掉的算子文件不签进锁');
 });
 
 test('没有 Blender、也没有派生过的目录：ensureViewChain 交回 null', async (t) => {

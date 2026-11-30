@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { createWriteStream, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, extname, join, resolve } from 'node:path';
 import { clearTimeout, setTimeout } from 'node:timers';
-import { CompError, bad, tools } from './stitch.mjs';
+import { CompError, bad, spillFilter, tools } from './stitch.mjs';
 
 const failure = (message) => new CompError('failure.ffmpeg', message);
 
@@ -12,9 +12,11 @@ const failure = (message) => new CompError('failure.ffmpeg', message);
 export function startPipe(bin, args, direction, controller, timeoutMs = 600000, expectedFrames) {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) throw bad('timeoutMs 超出定时器范围');
   const input = direction === 'write';
-  const child = spawn(bin, input ? [...args, '-progress', 'pipe:1'] : args, {
-    stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true,
-  });
+  const spilled = spillFilter(input ? [...args, '-progress', 'pipe:1'] : args);
+  let child;
+  try {
+    child = spawn(bin, spilled.args, { stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true });
+  } catch (e) { spilled.cleanup(); throw e; }
   let progress = '';
   if (input) child.stdout.setEncoding('utf8').on('data', (s) => { progress = (progress + s).slice(-4096); });
   const stream = input ? child.stdin : child.stdout;
@@ -34,6 +36,7 @@ export function startPipe(bin, args, direction, controller, timeoutMs = 600000, 
     }
   });
   const closed = new Promise((done) => child.once('close', () => {
+    spilled.cleanup();
     clearTimeout(timer);
     controller.signal.removeEventListener('abort', kill);
     // 父端写完只代表管道接收了字节；等进程和 stdout 都关闭，再核对编码器自己的末次回报。

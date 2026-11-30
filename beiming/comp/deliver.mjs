@@ -223,7 +223,7 @@ function deliverBundle(opts) {
     return { ...seq, id: s.id, in: s.in, out: s.out, colorRef: s.colorRef };
   });
   const graph = stitchGraph({
-    shots, size: film.output.size, fps: film.output.fps, view: chain ? { ...view, chain } : view, finish: film.style?.finish, transitions: film.transitions ?? [], shotSeeds: lock.seeds,
+    shots, size: film.output.size, fps: film.output.fps, view: { ...view, chain: chain ?? undefined }, finish: film.style?.finish, transitions: film.transitions ?? [], shotSeeds: lock.seeds,
   });
 
   const audioCfg = film.audio;

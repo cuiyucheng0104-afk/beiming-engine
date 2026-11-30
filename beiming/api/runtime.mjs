@@ -424,8 +424,17 @@ export function lockContext({ rev, library, lut, chain, assets, machine = { clas
     })),
     tools: { data: { host: 'kernel-eval', version: KERNEL_EVAL_VERSION }, comp: { host: 'node', version: compVer } },
     assets, view: lut ? { 'agx-mhc': readFileSync(lut.path) } : {}, templates: { floor: '1.0.0' },
-    ...(chain ? { viewChain: { 'agx-mhc': chain.chain.map(({ file }) => ({ file, bytes: readFileSync(join(chain.dir, file)) })) } } : {}),
+    ...(chain ? { viewChain: { 'agx-mhc': signedChain(chain) } } : {}),
   };
+}
+
+// 签进锁的字节要和清单一致：chain 是进程第一次照 view-chain-lock.json 核过的，目录里的文件之后被换掉时，在签锁这一步就报 env.lib-mismatch，不签出执行器会拒收的锁
+function signedChain({ dir, chain }) {
+  return chain.map(({ file, sha256 }) => {
+    const bytes = readFileSync(join(dir, file));
+    if (createHash('sha256').update(bytes).digest('hex') !== sha256) throw Object.assign(new Error(`算子文件 ${file} 在核对后被改动`), { code: 'env.lib-mismatch' });
+    return { file, bytes };
+  });
 }
 
 /** 交给 three 帧源的卡目录：落点在 three 的卡，加相机样条（数据卡里唯一在 three 有地方写的） */
