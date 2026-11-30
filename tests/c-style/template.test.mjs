@@ -139,20 +139,27 @@ test('片名字体：film.js 的 FONTS 指向 C 路线的分片清单，分片�
 
 // 端到端：真出片 + 机器 QA。QA-T-C-001 的回归——片名「墨线」不在旧子集里（texts.glyphs 不过），竖屏题名越出 9:16 安全区
 const E2E = process.env.C_STYLE_E2E === '1' ? false : '设 C_STYLE_E2E=1 才跑（要浏览器、FFmpeg 与带音频依赖的 BEIMING_PY）';
-test('端到端：new-film c「墨线」→ build.mjs 出片 → QA report 机器检查通过（含缺字、静帧、声画）', { skip: E2E }, () => {
+test('端到端：new-film c「墨线」→ film build 出片 → film qa 机器检查通过（含缺字、静帧、声画）', { skip: E2E }, () => {
   const name = `c-e2e-${process.pid}`, dir = path.join(ROOT, 'films', name);
   try {
     const n = spawnSync(process.execPath, ['tools/new-film.mjs', 'c', name, '--title', '墨线'], { cwd: ROOT, encoding: 'utf8' });
     assert.equal(n.status, 0, n.stderr);
-    const b = spawnSync(process.execPath, ['engine/render/build.mjs', `films/${name}`], { cwd: ROOT, encoding: 'utf8', timeout: 600000 });
+    const b = spawnSync(process.execPath, ['tools/film/cli.mjs', 'build', `films/${name}`, '--json'], { cwd: ROOT, encoding: 'utf8', timeout: 600000 });
     assert.equal(b.status, 0, b.stderr + b.stdout);
-    assert.match(b.stdout, /CUECHECK OK/);
-    assert.match(b.stdout, /画面 1920×1080 {2}192 帧（应为 192） {2}音轨 48000 Hz × 2/);
+    const runId = fs.readFileSync(path.join(dir, 'out', 'latest'), 'utf8').trim();
+    assert.ok(runId, 'out/latest 应记录最近一次 build 的 run-id');
+    const runDir = path.join(dir, 'out', runId);
+    assert.ok(fs.existsSync(path.join(runDir, 'master.mp4')), `缺少成片 ${path.join(runDir, 'master.mp4')}`);
+    const runJson = JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8'));
+    assert.equal(runJson.expected?.width, 1920);
+    assert.equal(runJson.expected?.height, 1080);
+    assert.equal(runJson.expected?.frames, 192);
     assert.doesNotMatch(b.stderr + b.stdout, /字体缺字|页面错误/);
-    const q = spawnSync(process.execPath, ['tools/qa/cli.mjs', 'report', `films/${name}/out/${name}.mp4`, '--film', `films/${name}`, '--json'], { cwd: ROOT, encoding: 'utf8', timeout: 600000 });
-    const env = JSON.parse(q.stdout);
-    const bad = (env.result?.checks || env.data?.checks || []).filter(c => c.status === 'fail').map(c => `${c.id}：${c.value}`);
-    assert.equal(q.status, 0, bad.join('\n') || q.stderr);
+    const q = spawnSync(process.execPath, ['tools/film/cli.mjs', 'qa', `films/${name}`, '--json'], { cwd: ROOT, encoding: 'utf8', timeout: 600000 });
+    assert.equal(q.status, 0, q.stderr + q.stdout);
+    const report = JSON.parse(fs.readFileSync(path.join(runDir, 'qa', 'report.json'), 'utf8'));
+    const bad = (report.checks || []).filter(c => c.status === 'fail').map(c => `${c.id}：${c.value}`);
+    assert.deepEqual(bad, [], bad.join('\n'));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -166,4 +173,19 @@ test('端到端：竖屏（vertical-1080x1920-30）新建后，QA 的文字检�
     const bad = (env.result?.checks || env.data?.checks || []).filter(c => c.status === 'fail').map(c => `${c.id}：${c.value}`);
     assert.equal(q.status, 0, bad.join('\n') || q.stderr);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('C 路线手册与模版说明对齐统一出片与 QA 入口（out/<run-id>/master.mp4 与 out/latest）', () => {
+  const manual = fs.readFileSync(path.join(ROOT, 'routes/c-style/README.md'), 'utf8');
+  const tplManual = fs.readFileSync(path.join(ROOT, 'routes/c-style/template/README.md'), 'utf8');
+
+  for (const [label, md] of [['routes/c-style/README.md', manual], ['routes/c-style/template/README.md', tplManual]]) {
+    assert.match(md, /npm run film -- build/, `${label} 应使用统一出片命令 npm run film -- build`);
+    assert.match(md, /npm run film -- qa/, `${label} 应使用统一补跑 QA 命令 npm run film -- qa`);
+    assert.match(md, /out\/<run-id>\/master\.mp4|master\.mp4/, `${label} 应说明成片位于 out/<run-id>/master.mp4`);
+    assert.match(md, /out\/latest/, `${label} 应说明通过 out/latest 指针定位最近一次运行`);
+    assert.doesNotMatch(md, /out\/(?:my-film|<名字>|\{\{NAME\}\})\.mp4/, `${label} 不应保留已失效的旧产物路径 out/<名>.mp4`);
+    assert.doesNotMatch(md, /tools\/qa\/cli\.mjs report films\/[^\n]*\/out\/(?:my-film|<名字>|\{\{NAME\}\})\.mp4/, `${label} 不应保留针对旧路径的 QA 命令`);
+    assert.doesNotMatch(md, /画面 W×H、N 帧（应为 N）/, `${label} 不应要求核对旧 build.mjs 已移除的 stdout 行`);
+  }
 });

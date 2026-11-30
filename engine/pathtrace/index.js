@@ -33,6 +33,18 @@ export {
   enforceWaferThickness,
 } from './hud.js';
 
+function assertSupportedPathtraceOverlay(film) {
+  const overlay = film?.pathtrace?.overlay;
+  if (overlay === undefined || overlay === null || overlay === '' || overlay === 'none') return;
+  const message = overlay === 'page'
+    ? 'pathtrace.overlay = "page"（封装前叠合透明页面字幕层）尚未实现；当前仅支持 "none"（纯三维直出），请将 film.json 中的 pathtrace.overlay 设为 "none"（改用三维微晶 HUD）或省略该字段。'
+    : `pathtrace.overlay 不支持 ${JSON.stringify(overlay)}；当前仅支持 "none"（透明页面字幕层叠合尚未实现）。`;
+  const err = new RangeError(message);
+  err.code = 'contract.pathtrace-overlay-unsupported';
+  err.exitCode = 4;
+  throw err;
+}
+
 function resolveBootSpec(override) {
   const boot = globalThis.__BEIMING_FILM_BOOT__ ?? {};
 
@@ -139,6 +151,7 @@ export function definePathtraceFilm(factory) {
 
   const createInstance = override => {
     const meta = resolveBootSpec(override);
+    assertSupportedPathtraceOverlay(meta.film);
     const instance = factory({
       width: meta.width,
       height: meta.height,
@@ -179,15 +192,16 @@ export function definePathtraceFilm(factory) {
       activeInstance = built.instance;
       const ctx0 = makeFrameContext(activeMeta, 0, false);
       activeInstance.renderFrame(0, ctx0);
+      const hasFilmPreset = typeof activeMeta.film.pathtrace?.preset === 'string' && activeMeta.film.pathtrace.preset.length > 0;
       return {
         scene: activeInstance.scene,
         camera: activeInstance.camera,
         options: {
           name: String(activeMeta.film.id || setupCtx?.roomId || 'beiming-pathtrace'),
-          preset: activeMeta.preset,
           width: activeMeta.width,
           height: activeMeta.height,
           ...(activeInstance.options ?? {}),
+          preset: hasFilmPreset ? activeMeta.preset : (activeInstance.options?.preset || activeMeta.preset),
         },
       };
     },

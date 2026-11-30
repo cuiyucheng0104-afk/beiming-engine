@@ -47,7 +47,7 @@ flowchart LR
 | `denoise` | `"auto"` \| `"oidn"` \| `"wavelet"` \| `"none"` | `"auto"` 在运行时 `oidn: true` 时启用 OIDN，否则走内置引导降噪 |
 | `seed` | 整数 | 场景确定性随机种子 |
 | `shotSpp` | `Record<ShotId, 正整数>` | 按镜头 ID 覆盖采样数（如 `{ "S02": 48 }`），键必须存在于 `shots[]` |
-| `overlay` | `"none"` \| `"page"` | 是否在封装前叠合透明页面字幕层 |
+| `overlay` | `"none"`（`"page"` 尚未实现） | 默认纯三维直出；封装前叠合透明页面字幕层（`"page"`）尚未实现，配置后会在场景入口与打包探测阶段报错阻断（exit 4） |
 | `note` | 字符串（可选） | 采样预算说明 |
 
 > **为什么 `shotSpp` 只按镜头 ID 索引**：`engine/production/film.js` 的 `isTimeLikeField` 会将白名单之外带 `frame / sec / in / out / dur` 词根的键判为「无消费者的时间字段」（exit 4）。按镜头 ID 映射后，切点只在 `shots[]` 维护一份，`film.js retime` 重排切点时高采样区间自动跟随镜头移动。

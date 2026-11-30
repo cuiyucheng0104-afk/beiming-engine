@@ -63,6 +63,43 @@ test('edgeVisible：画内、画外、穿过画面三种情况', () => {
   assert.equal(V.edgeVisible([{ x: 100, y: 100, depth: -1 }, { x: 200, y: 100, depth: -2 }], SIZE), false);
 });
 
+test('edgeVisible：端点在相机背后时不因反向投影误报进画，跨平面真正穿过画面仍报进画', () => {
+  const cam = { eye: [0, 0, 10], at: [0, 0, 0], fov: 60 };
+  // 一端在画外右侧、另一端在相机正后方（反向投影落在画面中心）
+  const frontRight = V.project([20, 0, 5], cam, SIZE);
+  const directlyBehind = V.project([0, 0, 20], cam, SIZE);
+  assert.ok(directlyBehind.depth < 0 && near(directlyBehind.x, 960) && near(directlyBehind.y, 540));
+  assert.equal(V.edgeVisible([frontRight, directlyBehind], SIZE), false);
+  assert.equal(V.edgeVisible([directlyBehind, frontRight], SIZE), false);
+
+  // 两端都在三维左侧（X = -20），背后端点经负深度反转到右侧，二维直连会横穿画面，但三维从未进入视锥
+  const frontLeft = V.project([-20, 0, 5], cam, SIZE);
+  const behindLeft = V.project([-20, 0, 15], cam, SIZE);
+  assert.ok(frontLeft.x < 0 && behindLeft.x > SIZE[0] && behindLeft.depth < 0);
+  assert.equal(V.edgeVisible([frontLeft, behindLeft], SIZE), false);
+
+  // 穿过相机眼点的退化线段：相机前方整段投影恒在画外右侧，不得在 depth=0 处误判可见
+  const oppositeBehind = V.project([-20, 0, 15], cam, SIZE);
+  assert.equal(V.edgeVisible([frontRight, oppositeBehind], SIZE), false);
+
+  // 跨相机平面但确实在相机前方穿过画面中心的线段应判为可见
+  const enterRight = V.project([10, 0, 5], cam, SIZE);
+  const exitBehindLeft = V.project([-20, 0, 11], cam, SIZE);
+  assert.ok(enterRight.x > SIZE[0] && exitBehindLeft.depth < 0);
+  assert.equal(V.edgeVisible([enterRight, exitBehindLeft], SIZE), true);
+});
+
+test('edgeVisible：斜边掠过画角与超长边跨画时不因固定分段采样漏报', () => {
+  const P = (x, y) => ({ x, y, depth: 1 });
+  // 斜边穿过左上角 (0, 30) 到 (30, 0)，画内参数区间 [0.025, 0.0325] 完全落在 0/24 与 1/24 之间
+  assert.equal(V.edgeVisible([P(-100, 130), P(3900, -3870)], SIZE), true);
+  // 超长水平边横穿画面，画宽占比 1920/60000 = 0.032 < 1/24
+  assert.equal(V.edgeVisible([P(-50000, 540), P(10000, 540)], SIZE), true);
+  // 紧贴左上角画外掠过（x + y = -10）应为 false，外扩 margin=20 后应为 true
+  assert.equal(V.edgeVisible([P(-100, 90), P(3900, -3910)], SIZE), false);
+  assert.equal(V.edgeVisible([P(-100, 90), P(3900, -3910)], SIZE, 20), true);
+});
+
 test('skyShift：只平移不转动时为 0；向右摇镜头，天空向左移（像在无穷远）', () => {
   const pan = [{ until: 2, eye: [[0, 0, 10], [5, 0, 10]], at: [[0, 0, 0], [5, 0, 0]], fov: 40 }];
   for (const t of [0, 1, 1.9]) { const [dx, dy] = V.skyShift(t, pan, SIZE); assert.ok(near(dx, 0, 1e-6) && near(dy, 0, 1e-6)); }

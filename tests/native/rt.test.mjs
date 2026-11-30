@@ -4,7 +4,7 @@
 // 因为 Windows 上 Node 不允许不经 shell 直接启动 .cmd / .bat（spawnSync 报 EINVAL，CI 的 windows-paths 上实测）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -113,4 +113,81 @@ test('readLayers：齐全 → 路径与元数据；缺 depth → 报清缺哪个
     await assert.rejects(readLayers(noDepth, 0), e => e.exitCode === EXIT.CONTRACT && e.code === 'contract.layers-missing' && /000000\.depth\.png/.test(e.message) && !/object_index/.test(e.message));
     await assert.rejects(readLayers(noFrame, 0), e => e.exitCode === EXIT.CONTRACT && e.code === 'contract.meta-frame');
   } finally { [ok, noDepth, noFrame].forEach(cleanup); }
+});
+
+function makeFakeRt(dir) {
+  const exe = join(dir, 'fake-rt.mjs');
+  const script = `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const args = process.argv.slice(2);
+if (args.includes('--version')) { console.log('vork 9.9.9-test'); process.exit(0); }
+const get = k => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : null; };
+const out = get('--out');
+const s = get('--frame-start'), e = get('--frame-end');
+const first = s !== null ? Number(s) : 0, last = e !== null ? Number(e) : 0;
+if (process.env.FAKE_RT_LOG) writeFileSync(process.env.FAKE_RT_LOG, JSON.stringify({ args, cache: process.env.VORK_CACHE_DIR }));
+const frames = [];
+for (let f = first; f <= last; f++) {
+  const stem = String(f).padStart(6, '0');
+  for (const suf of ['.png', '.depth.png', '.object_index.png', '.view_normal.png']) writeFileSync(join(out, stem + suf), 'x');
+  frames.push({ index: f, depth_unit_m: 0.01 });
+}
+writeFileSync(join(out, 'meta.json'), JSON.stringify({ frames, object_ids: [{ pass_index: 1, gltf_node_name: 'body' }] }));
+`;
+  writeFileSync(exe, script);
+  chmodSync(exe, 0o755);
+  const scene = join(dir, 'scene.json');
+  writeFileSync(scene, JSON.stringify(buildScene({ model: 'a.glb' })));
+  return { exe, scene };
+}
+
+test('命令行：render 单独传 --frames 时正常整段渲染，同时传 --at 与 --frames 仍退 2', { skip: process.platform === 'win32' && '假渲染器为可执行脚本' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bne-rt-frames-'));
+  try {
+    const { exe, scene } = makeFakeRt(dir);
+    const out = join(dir, 'out'), rec = join(dir, 'rec.json'), cache = join(dir, 'cache');
+    const env = envWith({ BNE_RT_BIN: exe, BNE_ALLOW_VERSION: '9.9.9-test', VORK_CACHE_DIR: cache, FAKE_RT_LOG: rec });
+    const r = spawnSync(process.execPath, [ENTRY, 'render', scene, '--out', out, '--frames', '0:1', '--json'], { encoding: 'utf8', env, timeout: 30000 });
+    assert.equal(r.status, 0, r.stderr);
+    const payload = JSON.parse(r.stdout);
+    assert.deepEqual(payload.data.frames, [0, 1]);
+    const logged = JSON.parse(readFileSync(rec, 'utf8'));
+    assert.ok(logged.args.includes('--frame-start') && logged.args.includes('--frame-end'));
+
+    const both = spawnSync(process.execPath, [ENTRY, 'render', scene, '--out', out, '--at', '0', '--frames', '0:1', '--json'], { encoding: 'utf8', env, timeout: 30000 });
+    assert.equal(both.status, EXIT.USAGE, both.stderr);
+    assert.equal(JSON.parse(both.stdout).error.code, 'usage.at-frames');
+  } finally { cleanup(dir); }
+});
+
+test('命令行：render --timeout 0 与负数按用法错误退 2，不静默取消超时', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bne-rt-timeout-'));
+  try {
+    const scene = join(dir, 'scene.json');
+    writeFileSync(scene, JSON.stringify(buildScene({ model: 'a.glb' })));
+    const env = { ...process.env };
+    delete env.BNE_RT_BIN;
+    for (const val of ['0', '-5']) {
+      const r = spawnSync(process.execPath, [ENTRY, 'render', scene, '--out', join(dir, 'out'), '--at', '0', '--timeout', val, '--json'], { encoding: 'utf8', env, timeout: 30000 });
+      assert.equal(r.status, EXIT.USAGE, `--timeout ${val} 应退 2，实际 ${r.status}：${r.stderr}`);
+      assert.equal(JSON.parse(r.stdout).error.code, 'usage.bad-value');
+    }
+  } finally { cleanup(dir); }
+});
+
+test('命令行：非 Windows 下默认缓存路径含非 ASCII 字符时回退到系统临时目录', { skip: process.platform === 'win32' && '仅测非 Windows 路径回退' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bne-rt-cache-'));
+  try {
+    const { exe, scene } = makeFakeRt(dir);
+    const out = join(dir, 'out'), rec = join(dir, 'rec.json');
+    const env = envWith({ BNE_RT_BIN: exe, BNE_ALLOW_VERSION: '9.9.9-test', XDG_CACHE_HOME: join(dir, '中文缓存'), FAKE_RT_LOG: rec });
+    delete env.VORK_CACHE_DIR;
+    const r = spawnSync(process.execPath, [ENTRY, 'render', scene, '--out', out, '--at', '0', '--json'], { encoding: 'utf8', env, timeout: 30000 });
+    assert.equal(r.status, 0, r.stderr);
+    const logged = JSON.parse(readFileSync(rec, 'utf8'));
+    assert.notEqual(logged.cache, '/bne-rt-cache');
+    assert.ok(logged.cache.startsWith(tmpdir()), `缓存应回退到系统临时目录，实际 ${logged.cache}`);
+    assert.ok(!/[^ -~]/.test(logged.cache), `回退缓存路径应为 ASCII，实际 ${logged.cache}`);
+  } finally { cleanup(dir); }
 });

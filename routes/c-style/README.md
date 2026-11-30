@@ -26,18 +26,14 @@ C 模版默认 8 秒、24 fps、1920×1080、有声。竖屏新建时加 `--prof
 ```bash
 npm run setup                                          # 首次运行：装 Node 依赖、无头浏览器，并按锁文件建仓库 .venv
 npm run new -- c my-film --title 墨线                   # 复制模版到 films/my-film，生成 film.json v2，并打印下一步
-node engine/render/still.mjs films/my-film 0.5 4 7.5 --size 1920x1080 --out films/my-film/out/stills   # 关键帧，给用户定画风（look 闸）
-node engine/render/build.mjs films/my-film             # 出片：事件表 → 混音 → 拍点核对 → 逐帧 → 封装（−14 LUFS）→ 海报 → 规格核对
-node tools/qa/cli.mjs report films/my-film/out/my-film.mp4 --film films/my-film   # 机器 QA：规格、色彩、响度、静帧、文字、缺字、声画
+npm run film -- stills films/my-film                   # 关键帧 + 联系表，给用户定画风（look 闸）
+npm run film -- build films/my-film                    # 出片：事件表 → 混音 → 拍点核对 → 逐帧 → 封装（−14 LUFS）→ 海报 → 机器 QA，产物在 out/<run-id>/
+npm run film -- qa films/my-film                       # 补跑/重跑机器 QA（默认读取 out/latest 指针指向的 out/<run-id>/master.mp4）
 ```
 
-- **Python**：`build.mjs` 读环境变量 `BEIMING_PY`，没设就用 `python3`，而系统自带的 `python3` 多半没装 numpy。先运行 `node tools/env/py.mjs --which` 查看仓库选中的解释器（`npm run setup` 之后通常是 `.venv` 里那个），再把它设给 `BEIMING_PY`：
-  - bash：`export BEIMING_PY=.venv/bin/python`
-  - PowerShell：`$env:BEIMING_PY = '.venv\Scripts\python.exe'`
-
-  统一出片命令 `npm run film -- build` 建好之后就不用再设。
+- **Python**：统一出片命令 `npm run film -- build` 会经 `node tools/env/py.mjs` 自动选用仓库 `.venv` 里的 Python，无需手动设 `BEIMING_PY`。独立运行 `mix.py` 时执行 `node tools/env/py.mjs films/<名字>/mix.py`；若仍使用兼容旧入口 `engine/render/build.mjs`，可先运行 `node tools/env/py.mjs --which` 查看解释器路径。
 - **片名字体**：模版自带马善政毛笔楷书的全部简体字（GB 2312 的 6763 个汉字，见 [fonts/](fonts/README.md)），页面只下载片名用到的那几片。片名里有繁体字或生僻字时，渲染日志会报 `[字体缺字]`，QA 的 `texts.glyphs` 不会通过。解决办法：把含这些字的 OFL 字体放进作品的 `fonts/` 目录，登记到 `film.js` 的 `FONTS` 最前面；或者改用简体字。
-- **只要声音和拍点核对、不渲画面**：`build.mjs` 加 `--skip-video`。
+- **只要声音和拍点核对、不渲画面**：`npm run film -- build films/my-film --to cuecheck`（兼容旧入口 `engine/render/build.mjs --skip-video` 也等价转调至此）。
 - **三道闸**（D08）：先过 look（关键帧），再过 animatic（完整的低成本片：C 的短片完整出一遍只要十几秒），都拿到用户认可后才终渲。具体做法见 [routes/README.md](../README.md)「一部作品怎么做」第 4 步。
 - **改哪里**：模版每一处示范了哪条工艺，见 [template/README.md](template/README.md)。
 
@@ -90,7 +86,7 @@ films/<名字>/
   mix.py        声音：读 events.json / timeline.json → out/mix.wav、out/stems/、out/score_onsets.json
   README.md     改哪里、怎么出片、工艺对照
   events.json timeline.json   生成物：build 第 1 步由页面导出
-  out/          生成物：video.mp4、mix.wav、stems/、score_onsets.json、<名字>.mp4、poster.jpg、qa/
+  out/          生成物：<run-id>/（master.mp4、web.mp4、poster.jpg、contact.jpg、player.html、run.json、qa/、work/、logs/）与 latest 指针文件（仅存最近一次完整 build 的 run-id）
 ```
 
 模版里引用引擎用 `../../engine/...`，片名字体用 `../../routes/c-style/fonts/...`，所以作品必须放在 `films/<名字>/` 这一层（页面服务器以仓库根为根）。成片和中间文件只放在 `out/`，不提交。
@@ -105,7 +101,7 @@ films/<名字>/
 - `engine/render/events.mjs` → 把 `window.EV` 写成 `events.json`、`window.TIMELINE` 写成 `timeline.json`
 - `engine/audio/cues.py` → 读这两张表；`Tempo`；`Onsets` 登记"哪个音对哪个打点"；`dispatch` 按事件类型分派拟音；`write` 落盘（PCM 24 位） → `template/mix.py`
 - `engine/audio/cuecheck.py` → 算出每个打点离整帧、离 1/grid 拍网格（`cuecheck.grid`：2 是八分，4 是十六分）、离时间线、离登记的音乐起音各差多少毫秒，可以查静默段，超差时退出码非零
-- `engine/render/build.mjs` → 一条命令：事件表 → mix.py → 拍点核对 → 逐帧 → 封装 → 海报 → 规格核对
+- `npm run film -- build`（兼容旧入口 `engine/render/build.mjs` 亦转调至此）→ 一条命令：事件表 → mix.py → 拍点核对 → 逐帧 → 封装 → 海报 → 机器 QA，产物写在 `out/<run-id>/master.mp4`（由 `out/latest` 指针定位）
 - `tools/qa/cli.mjs` → 机器 QA 门：交付规格、BT.709 色彩、响度、黑场与静帧、文字（越界、安全区、停留时长、对比度、缺字）、声画同步；硬门不过时退出码 4
 
 **共享引擎里 C 直接用到的**
@@ -180,12 +176,12 @@ films/<名字>/
 
 ## 验收
 
-1. `node engine/render/build.mjs films/<名字>` 退出码 0，最后一行"画面 W×H、N 帧（应为 N）、音轨 48000 Hz × 2"与 film.json 一致。
-2. 拍点核对打印 `CUECHECK OK`，最大偏差 ≤ 0.5 ms。
-3. 渲染日志里没有 `[字体缺字]`、`[页面错误]`。
-4. `node tools/qa/cli.mjs report films/<名字>/out/<名字>.mp4 --film films/<名字>` 退出码 0（"机器检查通过"），报告在 `out/qa/`。
-5. 看片：用 `still.mjs` 渲 3–5 个打点前后的时刻；完整看一遍带声音的成片。"代理检查通过"不等于用户认可。
-6. 确定性：同一 `--workers` 渲两次，`ffmpeg -i out/video.mp4 -f framemd5 -` 逐帧一致；`still.mjs` 乱序渲同一时刻得到同一张图。
+1. `npm run film -- build films/<名字>` 退出码 0，按 `out/latest` 指针定位本次运行目录 `films/<名字>/out/<run-id>/`，其中的 `master.mp4` 与 `run.json`（画幅、帧数、48 kHz 立体声音轨）与 `film.json` 一致。
+2. 拍点核对步骤通过（日志在 `out/<run-id>/logs/cuecheck.log`，最大偏差 ≤ 0.5 ms）。
+3. 渲染日志（`out/<run-id>/logs/`）里没有 `[字体缺字]`、`[页面错误]`。
+4. 构建末尾自动跑完机器 QA 门；补跑或复核用 `npm run film -- qa films/<名字>` 退出码 0（"机器检查通过"），报告在 `out/<run-id>/qa/`。
+5. 看片：用 `npm run film -- stills films/<名字>`（或 `still.mjs`）渲 3–5 个打点前后的时刻；完整看一遍带声音的成片。"代理检查通过"不等于用户认可。
+6. 确定性：同一 `--workers` 渲两次，`ffmpeg -i films/<名字>/out/<run-id>/master.mp4 -f framemd5 -` 逐帧一致；`still.mjs` 乱序渲同一时刻得到同一张图。
 7. 改了 C 的工具、索引或模版：跑 `node tools/c-styles.mjs --check`、`node tools/run-tests.mjs --only c-style`、`node tools/repo-check.mjs --only route-c`、`node tools/env/py.mjs tools/casebook.py check`。
 8. 状态分开写：已出片、技术检查通过、人工认可是三件事。
 

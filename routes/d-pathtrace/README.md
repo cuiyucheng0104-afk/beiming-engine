@@ -74,7 +74,7 @@ films/<名字>/
 | 体积与粒子奇观 | `FogVolume`、`SparkBurst`、`Fireball`、`WaterBody`、`Debris` | 局部体积雾、锻造飞溅火花束、热核火球、物理折射水面与刚体碎屑（均由帧号确定性驱动） |
 | 声音合成与拍点核对 | `engine/audio/`（`dsp`、`mixing`、`meter`、`foley`、`director`、`cuecheck`） | 48 kHz 程序化金属瞬态、低频腔体共鸣、感知响度归一（−14 LUFS）与事件结果帧起音自检 |
 
-**未实现**（不要报告成已有）：A 路线的屏幕空间 ID 墨线与 Kuwahara 纸纹后期尚未合入 `threert-render` 的 16-bit 分层通道（`--channels` 在规划中，见 [工程规格书](../../docs/routes/pathtrace.md)）；复杂蒙皮角色骨骼 IK 表演请选 B 路线。
+**未实现**（不要报告成已有）：A 路线的屏幕空间 ID 墨线与 Kuwahara 纸纹后期尚未合入 `threert-render` 的 16-bit 分层通道（`--channels` 在规划中，见 [工程规格书](../../docs/routes/pathtrace.md)）；封装前叠合透明页面字幕层（`pathtrace.overlay: "page"`）尚未实现，当前仅支持 `"none"`（文字请走三维微晶 HUD）；复杂蒙皮角色骨骼 IK 表演请选 B 路线。
 
 ## 契约
 
@@ -85,7 +85,7 @@ films/<名字>/
   - `denoise`：`"auto"` | `"oidn"` | `"wavelet"` | `"none"`（`"auto"` 在运行时链接了 OIDN 时自动启用 AI 降噪，否则回退内置引导小波降噪）
   - `seed`：整数随机种子（模版默认 `2026`）
   - `shotSpp`：`{ "<镜头ID>": <正整数> }`，**只按镜头 ID 映射高采样镜头**（如 `{ "S02": 48 }`）；镜头帧区间唯一取自 `shots[]`，执行 `node engine/production/film.js retime` 改切点时高采样区间自动跟随镜头移动
-  - `overlay`：`"none"`（默认纯三维直出）或 `"page"`（封装前叠合透明页面字幕层）
+  - `overlay`：当前仅支持 `"none"`（默认纯三维直出）；`"page"`（封装前叠合透明页面字幕层）尚未实现，配置后会在场景入口与打包探测阶段明确报错退出（exit 4）
 - **纯帧号场景契约（`definePathtraceFilm`）**：`scene.ts` 从 `../../engine/pathtrace/index.js` 导入并默认导出 `definePathtraceFilm(({ width, height, fps, film }) => ({ scene, camera, renderFrame(frame, ctx), textsAt?(frame, ctx) }))`。
   - `renderFrame(frame, ctx)` 接收整数帧 `frame` 与 `{ t, shot, localFrame, localT, hideTexts }`，必须把所有动态节点与光源在当前帧的变换、强度、材质参数完整写出，不依赖上一帧残留状态。
   - 凡是在 `renderFrame` 中修改位置、旋转、缩放或目标点的 `Mesh`、`Group`、`RectAreaLight`、`SpotLight`，必须在初始化时设 `.movable = true`，否则底层静态 BVH 不会逐帧更新。

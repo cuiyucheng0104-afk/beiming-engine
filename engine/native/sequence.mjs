@@ -57,23 +57,30 @@ export function frameIndex(sheet, t, start = 0, fps = sheet.fps, loop = false) {
   return Math.max(0, Math.min(sheet.frames - 1, n));
 }
 
-const withTimeout = (p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(fail(EXIT.TIMEOUT, 'timeout', `${what} 超过 ${ms / 1000} 秒`, '页面 render(t) 卡住了：单独打开页面查控制台；确实慢就加 --frame-timeout <秒>（默认 30）')), ms).unref())]);
-
 async function pageFrames(dir, tmp, { from, until, fps, size, query, alpha, crop, frameTimeoutMs }) {
-  const { openFilm, closeServer } = await import('../render/page.mjs');
+  const { openFilm, closeServer, renderFrame, finalFaultCheck } = await import('../render/page.mjs');
   const [w, h] = size;
-  const { browser, page } = await openFilm(dir, { w, h, query });
-  const close = onCleanup(async () => { await browser.close().catch(() => {}); await closeServer().catch(() => {}); });
+  let film = null;
+  const close = onCleanup(async () => {
+    if (film) await film.close().catch(() => {});
+    await closeServer().catch(() => {});
+  });
   try {
+    film = await openFilm(dir, { w, h, query });
+    const { page } = film;
     const dur = await page.evaluate(() => window.DUR);
     if (!(dur > 0)) throw fail(EXIT.CONTRACT, 'page-contract', `页面 ${dir} 没有给出 window.DUR`);
     const end = Math.min(until ?? dur, dur), n = Math.max(1, Math.round((end - from) * fps));
     if (alpha) await page.evaluate(() => { document.documentElement.style.background = 'transparent'; document.body.style.background = 'transparent'; });
     const clip = crop ? { x: crop[0], y: crop[1], width: crop[2], height: crop[3] } : undefined;
     for (let i = 0; i < n; i++) {
-      await withTimeout(page.evaluate(t => window.render(t), from + i / fps), frameTimeoutMs, `页面第 ${i} 帧 render(t)`);
-      await page.screenshot({ path: join(tmp, `f${String(i).padStart(5, '0')}.png`), type: 'png', omitBackground: Boolean(alpha), clip });
+      await renderFrame(film, from + i / fps, { timeoutMs: frameTimeoutMs, where: `页面第 ${i} 帧` });
+      const shot = page.screenshot({ path: join(tmp, `f${String(i).padStart(5, '0')}.png`), type: 'png', omitBackground: Boolean(alpha), clip });
+      shot.catch(() => {});
+      await Promise.race([shot, film.failed]);
+      film.check();
     }
+    await finalFaultCheck(film);
     return n;
   } finally { offCleanup(close); await close(); }
 }

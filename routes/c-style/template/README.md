@@ -20,12 +20,12 @@
 在仓库根目录：
 
 ```sh
-node engine/render/still.mjs films/{{NAME}} 0.25 1.33 2.67 6 7.5 --size 1920x1080 --out films/{{NAME}}/out/stills   # 关键帧（look 闸）
-node engine/render/build.mjs films/{{NAME}}                                                                        # 出片
-node tools/qa/cli.mjs report films/{{NAME}}/out/{{NAME}}.mp4 --film films/{{NAME}}                                  # 机器 QA
+npm run film -- stills films/{{NAME}}                                                                              # 关键帧 + 联系表（look 闸）
+npm run film -- build films/{{NAME}}                                                                               # 出片（含事件表、混音、拍点核对、逐帧、封装与机器 QA）
+npm run film -- qa films/{{NAME}}                                                                                  # 补跑/重跑机器 QA（默认读取 out/latest 指针指向的运行目录）
 ```
 
-`build.mjs` 依次做：事件表 → `mix.py` → 拍点核对（`CUECHECK OK`）→ 逐帧 → 封装到 −14 LUFS → 海报 → 帧数与尺寸核对，成片在 `films/{{NAME}}/out/{{NAME}}.mp4`。声音脚本的 Python 由环境变量 `BEIMING_PY` 指定，要装有 numpy、scipy、numba、soundfile：`npm run setup` 之后，用 `node tools/env/py.mjs --which` 查看仓库选中的解释器，把它设给 `BEIMING_PY`。竖屏的 `--size` 写 `1080x1920`。QA 报告写在 `out/qa/`，硬门不通过时退出码为 4。
+`npm run film -- build` 依次做：事件表 → `mix.py` → 拍点核对 → 逐帧 → 封装到 −14 LUFS → 海报与播放页 → 机器 QA，成片在 `films/{{NAME}}/out/<run-id>/master.mp4`（`films/{{NAME}}/out/latest` 纯文本文件记录最近一次完整出片的 `<run-id>`）。Python 由 `node tools/env/py.mjs` 自动选用仓库 `.venv`（装有 numpy、scipy、numba、soundfile），无需手动设 `BEIMING_PY`。单独抽帧时也可用 `node engine/render/still.mjs`（竖屏的 `--size` 写 `1080x1920`）。QA 报告写在 `films/{{NAME}}/out/<run-id>/qa/`，硬门不通过时退出码为 4。
 
 ## 字体
 

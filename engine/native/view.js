@@ -79,15 +79,51 @@ export function cardOnScreen(card, cam, size) {
   return { left: [tl, bl], right: [tr, br], top: [tl, tr], bottom: [bl, br] };
 }
 
-// 线段（两端在相机前方时）与外扩后的画面矩形是否相交
+// 线段与外扩后的画面矩形是否相交（精确裁剪，处理端点在相机背后的齐次视锥裁剪与斜边）
 export function edgeVisible([a, b], [W, H], margin = 0) {
   if (a.depth <= 0 && b.depth <= 0) return false;
   const x0 = -margin, y0 = -margin, x1 = W + margin, y1 = H + margin;
-  const inside = p => p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1;
-  if (inside(a) || inside(b)) return true;
-  // 端点都在外：按 24 段采样判断是否穿过画面（对卡片边足够）
-  for (let i = 1; i < 24; i++) { const u = i / 24, p = { x: lerp(a.x, b.x, u), y: lerp(a.y, b.y, u) }; if (inside(p)) return true; }
-  return false;
+  const inside = (x, y) => x >= x0 && x <= x1 && y >= y0 && y <= y1;
+  const clipInterval = (planes, t0, t1) => {
+    for (const [p, q] of planes) {
+      if (!Number.isFinite(p) || !Number.isFinite(q)) return null;
+      if (p === 0) { if (q < 0) return null; }
+      else {
+        const r = q / p;
+        if (p < 0) { if (r > t1) return null; if (r > t0) t0 = r; }
+        else { if (r < t0) return null; if (r < t1) t1 = r; }
+      }
+    }
+    return t0 <= t1 ? [t0, t1] : null;
+  };
+  if (a.depth > 0 && b.depth > 0) {
+    if (!Number.isFinite(a.x) || !Number.isFinite(a.y) || !Number.isFinite(b.x) || !Number.isFinite(b.y)) return false;
+    const dx = b.x - a.x, dy = b.y - a.y;
+    return clipInterval([[-dx, a.x - x0], [dx, x1 - a.x], [-dy, a.y - y0], [dy, y1 - a.y]], 0, 1) !== null;
+  }
+  const [front, back] = a.depth > 0 ? [a, b] : [b, a];
+  if (!Number.isFinite(front.x) || !Number.isFinite(front.y)) return false;
+  if (inside(front.x, front.y)) return true;
+  if (back.depth === 0 || !Number.isFinite(back.x) || !Number.isFinite(back.y)) return false;
+  const hw = W / 2, hh = H / 2;
+  const L = x0 - hw, R = x1 - hw, T = y0 - hh, B = y1 - hh;
+  const za = front.depth, zb = back.depth;
+  const ua = (front.x - hw) * za, va = (front.y - hh) * za;
+  const ub = (back.x - hw) * zb, vb = (back.y - hh) * zb;
+  const du = ub - ua, dv = vb - va, dz = zb - za;
+  const tZero = za / (za - zb);
+  const hit = clipInterval([
+    [L * dz - du, ua - L * za],
+    [du - R * dz, R * za - ua],
+    [T * dz - dv, va - T * za],
+    [dv - B * dz, B * za - va],
+  ], 0, tZero);
+  if (!hit || hit[0] >= tZero) return false;
+  if (hit[1] < tZero) return true;
+  const tm = (hit[0] + tZero) / 2;
+  const zm = za + tm * dz;
+  if (!(zm > 0)) return false;
+  return inside(hw + (ua + tm * du) / zm, hh + (va + tm * dv) / zm);
 }
 
 export const screenBox = pts => [Math.min(...pts.map(p => p.x)), Math.min(...pts.map(p => p.y)), Math.max(...pts.map(p => p.x)), Math.max(...pts.map(p => p.y))];
