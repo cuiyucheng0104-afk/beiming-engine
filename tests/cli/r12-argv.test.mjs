@@ -83,7 +83,10 @@ test('R12：remote 的分隔符保护远端 argv，compare 单独校验位置参
   assert.equal(missing.stdout, '');
   assert.match(missing.stderr, /^remote compare：compare 需要两个运行记录文件\n/);
   const unexpected = jsonResult(remote, ['compare', 'left', 'right', '--json', '--', '-h'], 2);
-  assert.equal(unexpected.error.message, 'compare 只接受 --mode、--left-root、--right-root、--json');
+  assert.equal(
+    unexpected.error.message,
+    'compare 只接受 --mode、--min-psnr、--max-lufs-diff、--max-peak-diff、--max-duration-diff、--left-root、--right-root、--json',
+  );
   const extra = jsonResult(remote, ['compare', 'left', 'right', 'extra', '--json'], 2);
   assert.deepEqual(extra.error, { code: 'usage.extra-argument', message: '多余的参数：extra', hint: '见 --help' });
 });
