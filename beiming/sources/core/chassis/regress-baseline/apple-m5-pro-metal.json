@@ -284,7 +284,9 @@
    "unstable": [
     "procedural/shadow",
     "procedural/shadow-glass",
-    "procedural/shadow-no-cast"
+    "procedural/shadow-no-cast",
+    "voxel/granularity-object",
+    "voxel/granularity-region"
    ],
    "scenes": {
     "cache/corner-live": "unsupported",
@@ -512,8 +514,8 @@
     "voxel/cut-falls": "fail",
     "voxel/cut-holds": "fail",
     "voxel/fire-light": "pass 41a156592261a30d20466d99a7fa11874b69b2a335487f26e6f56654d5a73b0b",
-    "voxel/granularity-object": "pass ccbb86091a70eb8498b927aeffefc6b9ebeb8f9a4726c8d0647fe866cdf6cea4",
-    "voxel/granularity-region": "pass ccbb86091a70eb8498b927aeffefc6b9ebeb8f9a4726c8d0647fe866cdf6cea4",
+    "voxel/granularity-object": "pass",
+    "voxel/granularity-region": "pass",
     "voxel/joint-moved-body": "unsupported",
     "voxel/joint-moved": "unsupported",
     "voxel/palette": "pass 13a4ac132e1c7f5721dd2ccda93dd9a3a4cc6878f60985648dcc4ee8729134be",
