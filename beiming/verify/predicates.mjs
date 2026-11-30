@@ -332,7 +332,11 @@ function cmpOk(value, cmp) {
   if (cmp.op === '<=') return value <= cmp.value;
   return value >= cmp.lo && value <= cmp.hi;
 }
-const cmpText = (cmp) => (!cmp ? '' : cmp.op === 'in' ? `in [${cmp.lo},${cmp.hi}]` : `${cmp.op} ${cmp.value}`);
+const cmpText = (cmp) => {
+  if (!cmp) return '';
+  if (cmp.op === 'in') return `in ${cmp.loInc === false ? '(' : '['}${cmp.lo},${cmp.hi}${cmp.hiInc === false ? ')' : ']'}`;
+  return `${cmp.op} ${cmp.value}`;
+};
 
 /** 半开区间 [from, to) 减去一批半开区间之后剩下的连续段 */
 function subtract(from, to, cuts) {
@@ -946,8 +950,77 @@ const THRESHOLD_PARAM = {
   fx_visible: { name: 'minArea', index: 1, dir: 'min' },
 };
 
-/** 两条同名断言比松紧：b 比 a 松就返回原因，否则 null。比较默认/显式阈值与数值型门限参数 */
-function loosened(a, b) {
+const NON_NEGATIVE = { lo: 0, loInc: true, hi: Infinity, hiInc: false };
+const UNIT_INTERVAL = { lo: 0, loInc: true, hi: 1, hiInc: true };
+const UNBOUNDED = { lo: -Infinity, loInc: false, hi: Infinity, hiInc: false };
+const VALUE_DOMAIN = {
+  at_rest: NON_NEGATIVE,
+  luma_p99: NON_NEGATIVE,
+  in_focus: NON_NEGATIVE,
+  noise_residual: NON_NEGATIVE,
+  alias_edge: NON_NEGATIVE,
+  bbox_w: NON_NEGATIVE,
+  bbox_h: NON_NEGATIVE,
+  highlight_clip_ratio: UNIT_INTERVAL,
+  no_ghost: UNIT_INTERVAL,
+  visible: UNIT_INTERVAL,
+};
+
+/** 把比较条件换算成带开闭端点的实数区间；结合谓词自然值域补全单侧比较的隐含端点，无法识别或空区间返回 null */
+function cmpInterval(cmp, name) {
+  if (!isObj(cmp)) return null;
+  const dom = Object.hasOwn(VALUE_DOMAIN, name) ? VALUE_DOMAIN[name] : UNBOUNDED;
+  let iv = null;
+  if (cmp.op === '<=' && Number.isFinite(cmp.value)) iv = { lo: dom.lo, loInc: dom.loInc, hi: cmp.value, hiInc: true };
+  else if (cmp.op === '<' && Number.isFinite(cmp.value)) iv = { lo: dom.lo, loInc: dom.loInc, hi: cmp.value, hiInc: false };
+  else if (cmp.op === '>=' && Number.isFinite(cmp.value)) iv = { lo: cmp.value, loInc: true, hi: dom.hi, hiInc: dom.hiInc };
+  else if (cmp.op === '>' && Number.isFinite(cmp.value)) iv = { lo: cmp.value, loInc: false, hi: dom.hi, hiInc: dom.hiInc };
+  else if (cmp.op === '==' && Number.isFinite(cmp.value)) iv = { lo: cmp.value, loInc: true, hi: cmp.value, hiInc: true };
+  else if (cmp.op === 'in' && Number.isFinite(cmp.lo) && Number.isFinite(cmp.hi) && cmp.lo <= cmp.hi) {
+    iv = { lo: cmp.lo, loInc: cmp.loInc !== false, hi: cmp.hi, hiInc: cmp.hiInc !== false };
+  }
+  if (!iv || iv.lo > iv.hi || (iv.lo === iv.hi && (!iv.loInc || !iv.hiInc))) return null;
+  return iv;
+}
+
+/** 按允许区间包含关系判断 cb 是否比 ca 更松（含开闭端点语义） */
+function cmpLoosened(ca, cb, name) {
+  const ia = cmpInterval(ca, name), ib = cmpInterval(cb, name);
+  if (!ia || !ib) return `比较从 ${cmpText(ca)} 改成了 ${cmpText(cb)}`;
+  const loLoose = ib.lo < ia.lo || (ib.lo === ia.lo && ib.loInc && !ia.loInc);
+  const hiLoose = ib.hi > ia.hi || (ib.hi === ia.hi && ib.hiInc && !ia.hiInc);
+  if (!loLoose && !hiLoose) return null;
+  if (ca.op === cb.op) {
+    if (ca.op === '>=' || ca.op === '>') return `下限从 ${ca.value} 降到 ${cb.value}`;
+    if (ca.op === '<=' || ca.op === '<') return `上限从 ${ca.value} 升到 ${cb.value}`;
+    if (ca.op === 'in') return `区间从 ${cmpText(ca).slice(3)} 放宽到 ${cmpText(cb).slice(3)}`;
+  }
+  return `允许区间从 ${cmpText(ca)} 放宽到 ${cmpText(cb)}`;
+}
+
+/** 解析防削弱守卫使用的帧段半开区间 [from, to)；全片、未知或无法确定时返回 null */
+function guardScopeRange(scope, film) {
+  if (!isObj(scope) || scope.kind === 'all') return null;
+  if (scope.kind === 'shot' && shotsOf(film).filter((x) => x.id === scope.id).length !== 1) return null;
+  if (scope.kind === 'time' && typeof scope.expr === 'string') {
+    const m = scope.expr.match(/^event\(([a-z][a-z0-9-]*)\)/);
+    if (m && objectsIn(film?.events).filter((e) => e.id === m[1]).length !== 1) return null;
+  }
+  const r = scopeRange(scope, film);
+  if (!Array.isArray(r) || r.length !== 2 || !Number.isInteger(r[0]) || !Number.isInteger(r[1]) || r[0] < 0 || r[0] >= r[1]) return null;
+  return r;
+}
+
+/** 两条断言的适用帧段是否有交集；任一方为全片或无法解析时保守视为重叠 */
+function scopesOverlap(sa, sb, film) {
+  const ra = guardScopeRange(sa, film);
+  const rb = guardScopeRange(sb, film);
+  if (!ra || !rb) return true;
+  return ra[0] < rb[1] && rb[0] < ra[1];
+}
+
+/** 两条同名断言比松紧：b 比 a 松就返回原因，否则 null。只在适用帧段有重叠时比较默认/显式阈值与数值型门限参数 */
+function loosened(a, b, film) {
   const tp = Object.hasOwn(THRESHOLD_PARAM, a.name) ? THRESHOLD_PARAM[a.name] : null;
   const isThresholdArg = (arg, i) => Boolean(tp && (arg.name === tp.name || (arg.name === null && i === tp.index && arg.value.kind === 'number')));
   const target = (x) => {
@@ -956,14 +1029,13 @@ function loosened(a, b) {
     return JSON.stringify(kept);
   };
   if (a.name !== b.name || target(a) !== target(b)) return null;
+  if (!scopesOverlap(a.scope, b.scope, film)) return null;
   const defCmp = Object.hasOwn(DEFAULT_CMP, a.name) ? DEFAULT_CMP[a.name] : null;
   const ca = a.cmp ?? defCmp, cb = b.cmp ?? defCmp;
   if (ca && !cb) return `去掉了比较 ${cmpText(ca)}`;
   if (ca && cb) {
-    if (ca.op !== cb.op) return `比较从 ${cmpText(ca)} 改成了 ${cmpText(cb)}`;
-    if (ca.op === '>=' && cb.value < ca.value) return `下限从 ${ca.value} 降到 ${cb.value}`;
-    if (ca.op === '<=' && cb.value > ca.value) return `上限从 ${ca.value} 升到 ${cb.value}`;
-    if (ca.op === 'in' && (cb.lo < ca.lo || cb.hi > ca.hi)) return `区间从 [${ca.lo},${ca.hi}] 放宽到 [${cb.lo},${cb.hi}]`;
+    const why = cmpLoosened(ca, cb, a.name);
+    if (why) return why;
   }
   if (tp) {
     const paramVal = (x) => {
@@ -1032,7 +1104,7 @@ export function enforcePredicateFloor(film, templateOrQuestion = null, options =
           const theirs = typeof m.expr === 'string' ? splitItem(m.expr) : [];
           const why = splitItem(it.expr).map((t, k) => {
             const pa = parseAssertion(t), pb = parseAssertion(theirs[k] ?? '');
-            return pa.ok && pb.ok ? loosened(pa.assertion, pb.assertion) : `${t} 被改写`;
+            return pa.ok && pb.ok ? loosened(pa.assertion, pb.assertion, out) : `${t} 被改写`;
           }).find(Boolean);
           add(why && !why.endsWith('被改写') ? 'threshold-loosened' : 'base-removed', 'predicates/base', `${label} 第 ${i + 1} 条被改成 ${JSON.stringify(m.expr)}${why ? `：${why}` : ''}`, { hint: BASE_HINT });
         }
@@ -1072,7 +1144,7 @@ export function enforcePredicateFloor(film, templateOrQuestion = null, options =
     const p = typeof x === 'string' ? parseAssertion(x) : { ok: false };
     if (!p.ok) continue;
     for (const b of baseAssertions) {
-      const why = loosened(b, p.assertion);
+      const why = loosened(b, p.assertion, out);
       if (why) loose.push({ x, message: `追加的 ${x} 比 base 的 ${b.text} 松：${why}` });
     }
   }
