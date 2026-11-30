@@ -4,8 +4,9 @@ import { Buffer } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   CompError,
   SHAPER,
@@ -13,6 +14,7 @@ import {
   framePath,
   normalizeShot,
   renderAnchoredOverlayFrames,
+  renderRaw,
   runTool,
   shaperFilter,
   shaperValue,
@@ -136,17 +138,19 @@ test('framePath 仅替换文件名占位符并统一零填充', () => {
   assert.equal(framePath(['C:', 'work', '100%2d', 'f.%4d.png'].join('\\'), 7), ['C:', 'work', '100%2d', 'f.0007.png'].join('\\'));
 });
 
-test('normalizeShot 对齐 overlay 的文件名占位符与帧号上限校验', (t) => {
+test('normalizeShot 校验文件名占位符（接受 %d 与 %0Nd）与帧号上限，overlay 仍仅收 %0Nd', (t) => {
   const dir = makeTempDir(t, 'beiming-shot-validate-');
   for (const badPattern of [
     'f.png',
-    'f.%d.png',
     'f.%4d.png',
+    'f.%0d.png',
     'f.%00d.png',
+    'f.%d.%d.png',
     'f.%04d.%04d.png',
     'f.%0256d.png',
     'f.%04d.png\0',
     join(dir, '100%2d', 'f.%04d.png'),
+    join(dir, '100%2d', 'f.%d.png'),
   ]) {
     assert.throws(
       () => normalizeShot({ id: 's01', in: 0, out: 2, colorRef: 'display', pattern: badPattern }, { checkFiles: false }),
@@ -154,6 +158,14 @@ test('normalizeShot 对齐 overlay 的文件名占位符与帧号上限校验', 
       badPattern,
     );
   }
+  assert.throws(
+    () => normalizeShot({
+      id: 's01', in: 0, out: 2, colorRef: 'display', pattern: join(dir, 'f.%04d.png'),
+      overlay: { pattern: 'f.%d.png' },
+    }, { checkFiles: false }),
+    isBadArg,
+    'overlay 仍应拒绝无补零 %d',
+  );
   assert.throws(
     () => normalizeShot({ id: 's01', in: 0, out: 2, colorRef: 'display', pattern: join(dir, 'f.%04d.png'), start: 2147483647 }, { checkFiles: false }),
     isBadArg,
@@ -174,6 +186,62 @@ test('normalizeShot 拦截同名目录，不把目录误作帧文件放行', (t)
   writeFileSync(framePath(pattern, 0), Buffer.from([0]));
   const ok = normalizeShot({ id: 's01', in: 0, out: 2, colorRef: 'display', pattern }, { checkFiles: true });
   assert.equal(ok.count, 2);
+});
+
+test('normalizeShot 与 stitchGraph 接受合法的 %d 底图序列并能用真实帧文件合成，同时保持 overlay 仅收 %0Nd', (t) => {
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+  const iconPattern = join(repoRoot, 'site', 'assets', 'ui-icon-%d.png');
+
+  const single = normalizeShot(
+    { id: 's01', in: 0, out: 1, colorRef: 'display', pattern: iconPattern, start: 180 },
+    { checkFiles: true },
+  );
+  assert.equal(single.start, 180);
+  assert.equal(single.count, 1);
+
+  const singleGraph = stitchGraph({
+    shots: [{ id: 's01', in: 0, out: 1, colorRef: 'display', pattern: iconPattern, start: 180 }],
+    size: [32, 32],
+    fps: '24/1',
+    checkFiles: true,
+  });
+  if (HAS_FFMPEG) {
+    const raw = renderRaw(singleGraph);
+    assert.equal(raw.length, 32 * 32 * 3 / 2);
+    assert.ok(raw.some((b) => b !== 0), '真实 PNG 底图应产出非全零帧');
+  }
+
+  // 跨位数的 %d 序列（9 -> 10）同样可校验并合成，且 overlay 仍拒绝 %d
+  if (HAS_FFMPEG) {
+    const dir = makeTempDir(t, 'beiming-shot-unpadded-');
+    const seqPattern = join(dir, 'frame-%d.png');
+    runTool(tools().ffmpeg, [
+      '-hide_banner', '-nostdin', '-v', 'error', '-y',
+      '-f', 'lavfi', '-i', 'color=c=gray:s=16x16:r=24',
+      '-frames:v', '2', '-start_number', '9', '-pix_fmt', 'rgb24', seqPattern,
+    ], { what: '生成无补零 %d 测试帧序列' });
+    const multiGraph = stitchGraph({
+      shots: [{ id: 's01', in: 0, out: 2, colorRef: 'display', pattern: seqPattern, start: 9 }],
+      size: [16, 16],
+      fps: '24/1',
+      checkFiles: true,
+    });
+    const rawMulti = renderRaw(multiGraph);
+    assert.equal(rawMulti.length, 2 * (16 * 16 * 3 / 2));
+  }
+
+  assert.throws(
+    () => normalizeShot({
+      id: 's01',
+      in: 0,
+      out: 1,
+      colorRef: 'display',
+      pattern: iconPattern,
+      start: 180,
+      overlay: { pattern: 'overlay-%d.png', start: 0 },
+    }, { checkFiles: false }),
+    isBadArg,
+  );
 });
 
 test('renderAnchoredOverlayFrames 钳制越界浮点 alpha 并归零 NaN，正常范围逐字节不变', { skip: !HAS_FFMPEG && '环境缺少 ffmpeg' }, async (t) => {

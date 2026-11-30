@@ -30,9 +30,11 @@ export const readChainLock = () => JSON.parse(readFileSync(CHAIN_LOCK, 'utf8'));
 const round10 = (v) => { const r = Number(v.toPrecision(10)); return Number.isFinite(r) ? r : v; };
 export const opsJson = (ops) => JSON.stringify(ops, (_, v) => (typeof v === 'number' && Number.isFinite(v) ? round10(v) : v));
 
-/** 用暂存目录替换目标目录：已有目录先挪到同级临时备份，替换失败回滚；并发时若目标已核过则直接保留 */
-function replaceDir(staged, target, tmp, onRaceVerify) {
-  if (onRaceVerify && lstatSync(target, { throwIfNoEntry: false })) {
+/** 用暂存目录替换目标目录：已有目录先挪到同级临时备份，替换失败回滚；回滚失败时保留备份并抛带备份路径的错误 */
+function replaceDir(staged, target, tmp, onRaceVerify, fsOps = {}) {
+  const lstat = fsOps.lstatSync ?? lstatSync;
+  const rename = fsOps.renameSync ?? renameSync;
+  if (onRaceVerify && lstat(target, { throwIfNoEntry: false })) {
     try {
       onRaceVerify();
       return;
@@ -40,19 +42,26 @@ function replaceDir(staged, target, tmp, onRaceVerify) {
   }
   const backup = join(tmp, 'backup');
   let movedOld = false;
-  if (lstatSync(target, { throwIfNoEntry: false })) {
+  if (lstat(target, { throwIfNoEntry: false })) {
     try {
-      renameSync(target, backup);
+      rename(target, backup);
       movedOld = true;
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;
     }
   }
   try {
-    renameSync(staged, target);
+    rename(staged, target);
   } catch (err) {
-    if (movedOld && !lstatSync(target, { throwIfNoEntry: false }) && lstatSync(backup, { throwIfNoEntry: false })) {
-      try { renameSync(backup, target); } catch { /* 保留原错 */ }
+    let rollbackErr = null;
+    let rolledBack = false;
+    if (movedOld && !lstat(target, { throwIfNoEntry: false }) && lstat(backup, { throwIfNoEntry: false })) {
+      try {
+        rename(backup, target);
+        rolledBack = true;
+      } catch (rbErr) {
+        rollbackErr = rbErr;
+      }
     }
     if (onRaceVerify && (err.code === 'EEXIST' || err.code === 'ENOTEMPTY' || err.code === 'EPERM' || err.code === 'EACCES')) {
       try {
@@ -60,7 +69,46 @@ function replaceDir(staged, target, tmp, onRaceVerify) {
         return;
       } catch { /* 保留原错 */ }
     }
+    if (movedOld && !rolledBack) {
+      let hasBackup;
+      try { hasBackup = Boolean(lstat(backup, { throwIfNoEntry: false })); } catch { hasBackup = true; }
+      if (hasBackup) {
+        const detail = rollbackErr
+          ? `替换算子目录失败（${err.message}），且回滚旧目录失败（${rollbackErr.message}）；旧目录备份已保留在 ${backup}`
+          : `替换算子目录失败（${err.message}），旧目录未能自动回滚；旧目录备份已保留在 ${backup}`;
+        throw Object.assign(new Error(detail, { cause: err }), {
+          ...(err.code ? { code: err.code } : {}),
+          backupPath: backup,
+          ...(rollbackErr ? { rollbackError: rollbackErr } : {}),
+        });
+      }
+    }
     throw err;
+  }
+}
+
+/** 用暂存目录替换目标目录并清理暂存工作目录；回滚失败时保留旧目录备份并报告路径 */
+export function publishViewChainDir(staged, target, tmp, { onRaceVerify = null, fsOps = {} } = {}) {
+  const lstat = fsOps.lstatSync ?? lstatSync;
+  const rename = fsOps.renameSync ?? renameSync;
+  const readdir = fsOps.readdirSync ?? readdirSync;
+  const rm = fsOps.rmSync ?? rmSync;
+  let preserveBackup = false;
+  try {
+    replaceDir(staged, target, tmp, onRaceVerify, { lstatSync: lstat, renameSync: rename });
+  } catch (err) {
+    if (err?.backupPath) preserveBackup = true;
+    throw err;
+  } finally {
+    if (preserveBackup) {
+      try {
+        for (const name of readdir(tmp)) {
+          if (name !== 'backup') rm(join(tmp, name), { recursive: true, force: true });
+        }
+      } catch { /* 保留旧目录备份优先 */ }
+    } else {
+      rm(tmp, { recursive: true, force: true });
+    }
   }
 }
 
@@ -68,6 +116,7 @@ async function stageAndPublish({ blenderBin, dir, limitMs, verify = false }) {
   const target = resolve(dir);
   mkdirSync(dirname(target), { recursive: true });
   const tmp = mkdtempSync(join(dirname(target), '.view-chain-'));
+  let handedOff = false;
   try {
     const c = await agxChain({ blenderBin, workDir: tmp, limitMs });
     const runs = [];
@@ -85,9 +134,12 @@ async function stageAndPublish({ blenderBin, dir, limitMs, verify = false }) {
       return { file, from: r.cube ? `datafiles/colormanagement/luts/${r.cube}` : 'datafiles/colormanagement/config.ocio', sha256: hex(bytes) };
     });
     const verified = verify ? verifyViewChain(staged) : null;
-    replaceDir(staged, target, tmp, verify ? () => verifyViewChain(target) : null);
+    handedOff = true;
+    publishViewChainDir(staged, target, tmp, { onRaceVerify: verify ? () => verifyViewChain(target) : null });
     return { blender: c.blender, ocio: c.ocio, chain, verified };
-  } finally { rmSync(tmp, { recursive: true, force: true }); }
+  } finally {
+    if (!handedOff) rmSync(tmp, { recursive: true, force: true });
+  }
 }
 
 /** 从 Blender 取算子链写进 dir（整目录替换）。返回 { blender, ocio, chain: [{ file, from, sha256 }] }；sha256 是 64 位十六进制 */

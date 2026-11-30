@@ -93,10 +93,12 @@ export function framePath(pattern, index) {
   return dir + name.replace(/%0?(\d*)d/, (_, width) => String(index).padStart(width ? Number(width) : 0, '0'));
 }
 
-function hasValidPattern(pattern) {
+function hasValidPattern(pattern, { allowUnpadded = false } = {}) {
   if (typeof pattern !== 'string' || pattern.includes('\0') || dirname(pattern).includes('%')) return false;
-  const width = /^[^%]*%0([1-9]\d*)d[^%]*$/.exec(basename(pattern))?.[1];
-  return Boolean(width) && Number(width) <= 255;
+  const re = allowUnpadded ? /^[^%]*%(?:d|0([1-9]\d*)d)[^%]*$/ : /^[^%]*%0([1-9]\d*)d[^%]*$/;
+  const m = re.exec(basename(pattern));
+  if (!m) return false;
+  return m[1] === undefined || Number(m[1]) <= 255;
 }
 
 function sequenceKind(seq) {
@@ -131,7 +133,7 @@ function normalizeOverlay({ id, in: from }, overlay, count, checkFiles) {
  * 校验并规范化一个镜头的帧序列描述。
  * shot：{ id, in, out, colorRef, pattern, start?, kind?, transfer?, overlay? }
  *   overlay：{ pattern, start?, kind?: 'png', opacity? }，显示编码的直通透明度 PNG。
- *   pattern 带 %0Nd；start 是第一个文件的编号（默认 0，镜头局部帧号）；kind 是 exr 或 png；
+ *   pattern 带 %d 或 %0Nd；start 是第一个文件的编号（默认 0，镜头局部帧号）；kind 是 exr 或 png；
  *   transfer 是 linear 或 srgb（exr 默认 linear，png 默认 srgb）。
  */
 export function normalizeShot(shot, { checkFiles = true } = {}) {
@@ -140,7 +142,7 @@ export function normalizeShot(shot, { checkFiles = true } = {}) {
     throw bad(`镜头 ${shot.id} 的区间 [in, out) 不合法：[${shot.in}, ${shot.out})`);
   }
   if (shot.colorRef !== 'scene' && shot.colorRef !== 'display') throw bad(`镜头 ${shot.id} 的 colorRef 只能是 scene 或 display，给的是 ${shot.colorRef}`);
-  if (!hasValidPattern(shot.pattern)) throw bad(`镜头 ${shot.id} 的帧序列 pattern 文件名需要一个有效的 %0Nd 占位符`);
+  if (!hasValidPattern(shot.pattern, { allowUnpadded: true })) throw bad(`镜头 ${shot.id} 的帧序列 pattern 文件名需要一个有效的 %d 或 %0Nd 占位符`);
   const kind = sequenceKind(shot);
   if (kind !== 'exr' && kind !== 'png') throw bad(`镜头 ${shot.id} 的帧格式只收 exr、png，给的是 ${kind}`);
   const transfer = shot.transfer ?? (kind === 'exr' ? 'linear' : 'srgb');

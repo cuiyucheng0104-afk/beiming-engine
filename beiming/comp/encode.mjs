@@ -227,13 +227,15 @@ export function topLevelBoxes(buf) {
     const type = buf.toString('latin1', at + 4, at + 8);
     if (size === 1) {
       if (at + 16 > buf.length) break;
-      size = Number(buf.readBigUInt64BE(at + 8));
-      if (size < 16) break;
+      const large = buf.readBigUInt64BE(at + 8);
+      if (large < 16n || large > BigInt(buf.length - at)) break;
+      size = Number(large);
     } else if (size === 0) {
       size = buf.length - at;
     } else if (size < 8) {
       break;
     }
+    if (size > buf.length - at) break;
     out.push(type);
     at += size;
   }

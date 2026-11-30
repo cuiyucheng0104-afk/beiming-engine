@@ -4,13 +4,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import process from 'node:process';
 import { test } from 'node:test';
 import { tools } from '../stitch.mjs';
 import { agxChain, applyAgxChain, parseCube } from './bake-agx.mjs';
+import * as viewChainMod from './view-chain.mjs';
 import { chainFilter, deriveViewChain, ensureViewChain, ffmpegPixels, opsFilter, opsJson, readChainLock, verifyViewChain } from './view-chain.mjs';
 
 const hex = (b) => createHash('sha256').update(b).digest('hex');
@@ -169,6 +170,80 @@ test('deriveViewChain 替换已有目录时成功则无残留，派生失败则�
   assert.equal(existsSync(join(dir, 'old.txt')), false);
   assert.deepEqual(readdirSync(dir).sort(), derived.chain.map((x) => x.file).sort());
   assert.deepEqual(readdirSync(parent), ['agx-mhc']);
+});
+
+test('publishViewChainDir 替换与回滚同时失败时保留旧目录备份并报告路径，回滚成功时正常清理暂存目录', (t) => {
+  assert.equal(typeof viewChainMod.publishViewChainDir, 'function', 'view-chain.mjs 应导出 publishViewChainDir');
+  const work = temp(t);
+
+  // 1. 替换失败且回滚也失败：保留 backup 目录，错误消息与属性报告备份路径，不把恢复副本删掉
+  const case1 = join(work, 'rollback-fail');
+  const target1 = join(case1, 'agx-mhc');
+  const tmp1 = join(case1, '.view-chain-tmp1');
+  const staged1 = join(tmp1, 'chain');
+  const backup1 = join(tmp1, 'backup');
+  mkdirSync(target1, { recursive: true });
+  mkdirSync(staged1, { recursive: true });
+  writeFileSync(join(target1, 'old.txt'), 'keep-old-content');
+  writeFileSync(join(staged1, 'new.txt'), 'staged-content');
+  writeFileSync(join(tmp1, 'scratch.json'), '{}');
+
+  const replaceErr = Object.assign(new Error('EACCES: replace failed'), { code: 'EACCES' });
+  const rollbackErr = Object.assign(new Error('EIO: rollback failed'), { code: 'EIO' });
+  let caught = null;
+  try {
+    viewChainMod.publishViewChainDir(staged1, target1, tmp1, {
+      fsOps: {
+        lstatSync,
+        readdirSync,
+        rmSync,
+        renameSync: (src, dst) => {
+          if (src === target1 && dst === backup1) return renameSync(src, dst);
+          if (src === staged1 && dst === target1) throw replaceErr;
+          if (src === backup1 && dst === target1) throw rollbackErr;
+          return renameSync(src, dst);
+        },
+      },
+    });
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, '替换与回滚都失败时应抛错');
+  assert.equal(caught.code, 'EACCES');
+  assert.equal(caught.backupPath, backup1);
+  assert.equal(caught.rollbackError, rollbackErr);
+  assert.ok(caught.message.includes(backup1), `错误消息应报告备份路径：${caught.message}`);
+  assert.equal(existsSync(backup1), true, '回滚失败时必须保留旧目录备份');
+  assert.equal(readFileSync(join(backup1, 'old.txt'), 'utf8'), 'keep-old-content');
+  assert.equal(existsSync(staged1), false, '非备份的暂存内容应正常清理');
+  assert.equal(existsSync(join(tmp1, 'scratch.json')), false, '非备份的临时文件应正常清理');
+
+  // 2. 替换失败但回滚成功：恢复旧目录，并清理整个暂存目录
+  const case2 = join(work, 'rollback-ok');
+  const target2 = join(case2, 'agx-mhc');
+  const tmp2 = join(case2, '.view-chain-tmp2');
+  const staged2 = join(tmp2, 'chain');
+  mkdirSync(target2, { recursive: true });
+  mkdirSync(staged2, { recursive: true });
+  writeFileSync(join(target2, 'old.txt'), 'restored-content');
+  writeFileSync(join(staged2, 'new.txt'), 'staged-content');
+
+  assert.throws(
+    () => viewChainMod.publishViewChainDir(staged2, target2, tmp2, {
+      fsOps: {
+        lstatSync,
+        readdirSync,
+        rmSync,
+        renameSync: (src, dst) => {
+          if (src === staged2 && dst === target2) throw replaceErr;
+          return renameSync(src, dst);
+        },
+      },
+    }),
+    (err) => err === replaceErr,
+  );
+  assert.equal(readFileSync(join(target2, 'old.txt'), 'utf8'), 'restored-content');
+  assert.equal(existsSync(tmp2), false, '回滚成功后应清理整个暂存目录');
 });
 
 test('算子参数取 10 位有效数字：两种架构上 OCIO 合并矩阵末位不同的同一个数写出同样的字节，整数与字符串不动', () => {

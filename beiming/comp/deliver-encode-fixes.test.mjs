@@ -278,6 +278,34 @@ describe('截断媒体输入防越界崩溃', () => {
     assert.equal(isFaststart(validBuf), true);
   });
 
+  test('topLevelBoxes 与 isFaststart 拒绝长度越过缓冲区末尾的截断盒（不把截断 mdat 判为 faststart）', () => {
+    const ftyp = Buffer.from([0, 0, 0, 8, 0x66, 0x74, 0x79, 0x70]);
+    const moov = Buffer.from([0, 0, 0, 8, 0x6d, 0x6f, 0x6f, 0x76]);
+
+    // 32 位盒声明 100 字节，但实际只剩 12 字节
+    const truncMdat32 = Buffer.alloc(12);
+    truncMdat32.writeUInt32BE(100, 0);
+    truncMdat32.write('mdat', 4, 'latin1');
+    const buf32 = Buffer.concat([ftyp, moov, truncMdat32]);
+    assert.deepEqual(topLevelBoxes(buf32), ['ftyp', 'moov']);
+    assert.equal(isFaststart(buf32), false);
+
+    // 64 位扩展盒声明 100 字节，但实际只剩 20 字节
+    const truncMdat64 = Buffer.alloc(20);
+    truncMdat64.writeUInt32BE(1, 0);
+    truncMdat64.write('mdat', 4, 'latin1');
+    truncMdat64.writeBigUInt64BE(100n, 8);
+    const buf64 = Buffer.concat([ftyp, moov, truncMdat64]);
+    assert.deepEqual(topLevelBoxes(buf64), ['ftyp', 'moov']);
+    assert.equal(isFaststart(buf64), false);
+
+    // size = 0 表示延伸到文件末尾的合法末盒，仍应判为完整 faststart
+    const eofMdat = Buffer.from([0, 0, 0, 0, 0x6d, 0x64, 0x61, 0x74, 1, 2, 3, 4]);
+    const bufEof = Buffer.concat([ftyp, moov, eofMdat]);
+    assert.deepEqual(topLevelBoxes(bufEof), ['ftyp', 'moov', 'mdat']);
+    assert.equal(isFaststart(bufEof), true);
+  });
+
   test('pngSize 遇到小于 24 字节的截断 PNG 返回 null 不抛 RangeError，合法 PNG 头正常返回尺寸', () => {
     assert.equal(typeof deliverMod.pngSize, 'function', 'deliver.mjs 应导出 pngSize 供直接单测');
     assert.equal(deliverMod.pngSize(Buffer.alloc(0)), null);
