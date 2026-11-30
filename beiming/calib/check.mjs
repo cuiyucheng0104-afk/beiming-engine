@@ -14,7 +14,7 @@ export const PROBE_ROWS = [
 
 // 数值字段必须以下列后缀之一结尾（最长的先匹配）。整数后缀另查整数。
 export const UNIT_SUFFIXES = ['MPerFrame', 'RadPerFrame', 'Linear', 'Ratio', 'Frame', 'Index', 'Fps', 'Deg', 'Rad', 'Dir', 'Px', 'M', 'W'];
-const INTEGER_SUFFIXES = new Set(['Frame', 'Index']);
+const INTEGER_SUFFIXES = new Set(['Frame', 'Index', 'Fps']);
 const INTEGER_PATHS = new Set(['camera.widthPx', 'camera.heightPx']);
 const SCALAR_UNIT_SUFFIXES = new Set(['Frame', 'Index', 'Fps', 'Deg', 'Rad', 'RadPerFrame', 'Ratio', 'W']);
 const SCALAR_UNIT_KEYS = new Set(['widthPx', 'heightPx', 'tolerancePx', 'nearM', 'farM', 'radiusM', 'heightM', 'apertureDiameterM', 'focusDistanceM', 'planeDepthM', 'rayDistanceM']);
@@ -134,7 +134,7 @@ export function checkFormat(s) {
   if ('title' in s && (typeof s.title !== 'string' || !s.title.trim())) out.push('title：类型不符，必须是非空字符串，请改为字符串');
   if (!Array.isArray(s.probeRows) || !s.probeRows.length || s.probeRows.some(r => typeof r !== 'string' || !PROBE_ROWS.includes(r))) out.push('probeRows：必须是探针表口径名的非空数组');
   if (s.colorSpace !== 'scene-linear-rec709') out.push('colorSpace 应为 scene-linear-rec709');
-  if ('frameRateFps' in s) checkScalar(s.frameRateFps, 'frameRateFps', out, { min: 0, minExclusive: true });
+  if ('frameRateFps' in s) checkScalar(s.frameRateFps, 'frameRateFps', out, { integer: true, min: 1 });
   if (fields(s.frameRange, ['startFrame', 'endFrame'], [], 'frameRange', out)) {
     const startOk = 'startFrame' in s.frameRange && checkScalar(s.frameRange.startFrame, 'frameRange.startFrame', out, { integer: true });
     const endOk = 'endFrame' in s.frameRange && checkScalar(s.frameRange.endFrame, 'frameRange.endFrame', out, { integer: true });
@@ -318,9 +318,11 @@ export function cameraBasis(c) {
 }
 
 // 针孔投影。像素坐标原点在图像左上角，u 向右、v 向下，像素 (i,j) 的中心是 (i+0.5, j+0.5)。
+// 点必须位于相机前方（沿前方向深度 > 0），否则抛 RangeError。
 export function project(c, p) {
   const { fwd, right, up, f } = cameraBasis(c);
   const d = sub(p, c.positionM), depth = dot(d, fwd);
+  if (!(depth > 0)) throw new RangeError(`投影点位于相机平面或相机背后（深度 ${depth} 米，必须大于 0）`);
   return [c.widthPx / 2 + f * dot(d, right) / depth, c.heightPx / 2 - f * dot(d, up) / depth];
 }
 
@@ -414,39 +416,44 @@ const byId = (s, id) => s.objects.find(o => o.id === id);
 // 返回这一条标准答案应有的「答案字段」。输入字段（帧、像素、物体等）原样取自条目。
 export function computeExpected(s, e) {
   const o = e.objectId ? byId(s, e.objectId) : null;
-  switch (e.kind) {
-    case 'pixelHits': {
-      const hits = raycast(s, e.pixelPx, e.atFrame);
-      const got = hits.map(h => h.objectId);
-      if (JSON.stringify(got) !== JSON.stringify(e.intendedHitIds)) return { error: `像素 ${e.pixelPx} 重算打到 [${got.join('、') || '背景'}]，意图是 [${e.intendedHitIds.join('、') || '背景'}]` };
-      return { hits: hits.map(h => ({ objectId: h.objectId, planeDepthM: r6(h.planeDepthM), rayDistanceM: r6(h.rayDistanceM) })) };
+  try {
+    switch (e.kind) {
+      case 'pixelHits': {
+        const hits = raycast(s, e.pixelPx, e.atFrame);
+        const got = hits.map(h => h.objectId);
+        if (JSON.stringify(got) !== JSON.stringify(e.intendedHitIds)) return { error: `像素 ${e.pixelPx} 重算打到 [${got.join('、') || '背景'}]，意图是 [${e.intendedHitIds.join('、') || '背景'}]` };
+        return { hits: hits.map(h => ({ objectId: h.objectId, planeDepthM: r6(h.planeDepthM), rayDistanceM: r6(h.rayDistanceM) })) };
+      }
+      case 'projectPoint': {
+        // sampleAt = shutterMid：子帧由快门算，快门从帧起点打开、开 shutterAngleDeg / 360 帧，中点在一半处。
+        if (e.sampleAt === 'shutterMid' && !('shutterAngleDeg' in s.camera)) return { error: 'sampleAt 是 shutterMid，但相机没写快门' };
+        const subFrame = e.sampleAt === 'shutterMid' ? s.camera.shutterAngleDeg / 360 / 2 : e.subFrameRatio;
+        const px = { pixelPx: project(s.camera, toWorld(o, e.atFrame + subFrame, e.localPointM)).map(r6) };
+        return e.sampleAt === 'shutterMid' ? { subFrameRatio: r6(subFrame), ...px } : px;
+      }
+      case 'patchColor': {
+        // 中心像素由色块位置投影出来（startFrame 时刻），再确认它最先打到这块面片。
+        const pixelPx = project(s.camera, toWorld(o, s.frameRange.startFrame, [0, 0, 0])).map(r6);
+        const first = raycast(s, pixelPx, s.frameRange.startFrame)[0];
+        if (first?.objectId !== e.objectId) return { error: `像素 ${pixelPx} 最先打到的是 ${first?.objectId ?? '背景'}，不是 ${e.objectId}` };
+        if (o.material) return { error: `${e.objectId} 是受光物体，读回多少要看灯和渲染器，规格不给答案；patchColor 只能指自发光物体` };
+        return { pixelPx, valueLinear: o.emissionLinear };
+      }
+      case 'projectedBox': {
+        if (!['box', 'plane'].includes(o.shape)) return { error: 'projectedBox 只支持 box、plane' };
+        const px = corners(o).map(p => project(s.camera, toWorld(o, e.atFrame, p)));
+        return { boxMinPx: [0, 1].map(i => r6(Math.min(...px.map(p => p[i])))), boxMaxPx: [0, 1].map(i => r6(Math.max(...px.map(p => p[i])))) };
+      }
+      case 'projectedWidth': {
+        if (o.shape !== 'cylinder') return { error: 'projectedWidth 只支持 cylinder' };
+        const ctr = toWorld(o, e.atFrame, [0, 0, 0]), { right } = cameraBasis(s.camera);
+        const a = project(s.camera, add(ctr, mul(right, o.radiusM))), b = project(s.camera, sub(ctr, mul(right, o.radiusM)));
+        return { widthPx: r6(Math.abs(a[0] - b[0])) };
+      }
     }
-    case 'projectPoint': {
-      // sampleAt = shutterMid：子帧由快门算，快门从帧起点打开、开 shutterAngleDeg / 360 帧，中点在一半处。
-      if (e.sampleAt === 'shutterMid' && !('shutterAngleDeg' in s.camera)) return { error: 'sampleAt 是 shutterMid，但相机没写快门' };
-      const subFrame = e.sampleAt === 'shutterMid' ? s.camera.shutterAngleDeg / 360 / 2 : e.subFrameRatio;
-      const px = { pixelPx: project(s.camera, toWorld(o, e.atFrame + subFrame, e.localPointM)).map(r6) };
-      return e.sampleAt === 'shutterMid' ? { subFrameRatio: r6(subFrame), ...px } : px;
-    }
-    case 'patchColor': {
-      // 中心像素由色块位置投影出来（startFrame 时刻），再确认它最先打到这块面片。
-      const pixelPx = project(s.camera, toWorld(o, s.frameRange.startFrame, [0, 0, 0])).map(r6);
-      const first = raycast(s, pixelPx, s.frameRange.startFrame)[0];
-      if (first?.objectId !== e.objectId) return { error: `像素 ${pixelPx} 最先打到的是 ${first?.objectId ?? '背景'}，不是 ${e.objectId}` };
-      if (o.material) return { error: `${e.objectId} 是受光物体，读回多少要看灯和渲染器，规格不给答案；patchColor 只能指自发光物体` };
-      return { pixelPx, valueLinear: o.emissionLinear };
-    }
-    case 'projectedBox': {
-      if (!['box', 'plane'].includes(o.shape)) return { error: 'projectedBox 只支持 box、plane' };
-      const px = corners(o).map(p => project(s.camera, toWorld(o, e.atFrame, p)));
-      return { boxMinPx: [0, 1].map(i => r6(Math.min(...px.map(p => p[i])))), boxMaxPx: [0, 1].map(i => r6(Math.max(...px.map(p => p[i])))) };
-    }
-    case 'projectedWidth': {
-      if (o.shape !== 'cylinder') return { error: 'projectedWidth 只支持 cylinder' };
-      const ctr = toWorld(o, e.atFrame, [0, 0, 0]), { right } = cameraBasis(s.camera);
-      const a = project(s.camera, add(ctr, mul(right, o.radiusM))), b = project(s.camera, sub(ctr, mul(right, o.radiusM)));
-      return { widthPx: r6(Math.abs(a[0] - b[0])) };
-    }
+  } catch (err) {
+    if (err instanceof RangeError) return { error: err.message };
+    throw err;
   }
   return { error: `未知 kind ${e.kind}` };
 }
