@@ -4,13 +4,13 @@
 // 因为 Windows 上 Node 不允许不经 shell 直接启动 .cmd / .bat（spawnSync 报 EINVAL，CI 的 windows-paths 上实测）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { buildScene, cacheDir, loadLock, readLayers, renderArgs, resolveRt } from '../../engine/native/rt.mjs';
+import { buildScene, cacheDir, ensurePrivateDir, loadLock, readLayers, renderArgs, resolveRt } from '../../engine/native/rt.mjs';
 import { platformKey } from '../../engine/native/runtime.mjs';
 import { EXIT } from '../../engine/native/cli.mjs';
 
@@ -227,4 +227,19 @@ test('cacheDir：非 ASCII 缓存路径回退目录在 POSIX 与 Windows 上均�
     assert.notEqual(basename(winA), 'bne-rt-cache');
     assert.ok(!/[^ -~]/.test(winA) && !/[^ -~]/.test(winB));
   } finally { cleanup(dir); }
+});
+
+test('默认缓存目录：新建的只有自己能进；别人可写的、符号链接的一律拒用（exit 3）', { skip: process.platform === 'win32' }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-cache-own-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fresh = join(root, 'fresh');
+  assert.equal(await ensurePrivateDir(fresh), fresh);
+  assert.equal(statSync(fresh).mode & 0o777, 0o700);
+  const open = join(root, 'open');
+  mkdirSync(open);
+  chmodSync(open, 0o777);
+  await assert.rejects(ensurePrivateDir(open), (e) => e.exitCode === EXIT.ENV && /别的用户可写/.test(e.message));
+  const link = join(root, 'link');
+  symlinkSync(fresh, link);
+  await assert.rejects(ensurePrivateDir(link), (e) => e.exitCode === EXIT.ENV && /不是目录/.test(e.message));
 });

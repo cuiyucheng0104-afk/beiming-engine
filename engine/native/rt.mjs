@@ -21,7 +21,7 @@
 //        校验一帧的四个 PNG 与 meta.json 都在，缺哪个报哪个（exit 4，contract.*）
 // 退出码：0 · 2 用法 · 3 渲染器缺失或不合格 · 4 产物不全 · 1 渲染器非 0 退出 · 124 超时。
 import { createHash } from 'node:crypto';
-import { access, constants, mkdir, readFile, realpath, stat } from 'node:fs/promises';
+import { access, constants, lstat, mkdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { basename, dirname, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -140,6 +140,22 @@ export function cacheDir(env = process.env, { platform = process.platform, uid, 
   return fallback;
 }
 
+/**
+ * 默认缓存目录用之前先验：必须是真目录（不是符号链接）、属于当前用户、别人不可写。
+ * 回退到共享的临时目录时，别的本机用户可以抢先建好同名目录再往里放缓存条目；mkdir 的权限参数只对新建的目录生效，拦不住。
+ */
+export async function ensurePrivateDir(dir) {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const st = await lstat(dir);
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  const why = !st.isDirectory() ? '不是目录（可能是符号链接）'
+    : uid !== null && st.uid !== uid ? '不属于当前用户'
+      : uid !== null && (st.mode & 0o022) !== 0 ? '别的用户可写'
+        : null;
+  if (why) throw fail(EXIT.ENV, 'cache-dir', `缓存目录 ${dir} ${why}，不能用`, '删掉它重跑，或用 VORK_CACHE_DIR 指到一个只有自己能写的目录');
+  return dir;
+}
+
 async function cmdStatus() {
   const r = await resolveRt();
   log(`rt ${r.version}（${r.platform}）：${r.exe}`);
@@ -159,7 +175,8 @@ async function cmdRender(a, scenePath) {
   await mkdir(out, { recursive: true });
   const useDefaultCache = !process.env.VORK_CACHE_DIR;
   const env = { ...process.env, VORK_CACHE_DIR: process.env.VORK_CACHE_DIR || cacheDir(process.env), VORK_NO_UPDATE_NOTIFIER: '1' };
-  await mkdir(env.VORK_CACHE_DIR, useDefaultCache ? { recursive: true, mode: 0o700 } : { recursive: true });
+  if (useDefaultCache) await ensurePrivateDir(env.VORK_CACHE_DIR);
+  else await mkdir(env.VORK_CACHE_DIR, { recursive: true });
   const args = renderArgs({ scene: basename(scene), out: out + '/', at: a.at, frames, seed: a.seed, resolution: a.size });
   log(`${rt.exe} ${args.join(' ')}`);
   const r = await spawnStream(rt.exe, args, { cwd: dirname(scene), env, timeoutMs: (a.timeout ?? 1800) * 1000, label: '光追渲染' });
