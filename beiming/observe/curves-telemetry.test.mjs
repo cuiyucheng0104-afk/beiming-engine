@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { encodeTracks } from '../kernel/eval/tracks.mjs';
 import * as observe from './index.mjs';
 import { estimateTokens, withinBudget } from './query.mjs';
+import { videoStats } from './telemetry.mjs';
 import full from '../kernel/contracts/meta/examples/full.json' with { type: 'json' };
 
 // 以仓库的 meta/0.1 完整样例为底，只换帧号与实体，保证元数据过契约校验
@@ -351,6 +352,39 @@ test('O5-8 telemetry: 视频传 range 按全片统计不漏边界硬切，与 fr
     assert.deepEqual(videoFull.holdSpans, [[21, 29]]);
     assert.equal(videoFull.holdFrames, 9);
     assert.deepEqual({ ...videoFull, source: 'planes' }, framesFull, '不带 range 时 videoPath 与 frames 路径应完全一致');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('O5-9 telemetry: 全片亮度平面放不进单段上限时分段解码，逐帧统计与一次解完的逐字段一致', (t) => {
+  if (spawnSync('ffmpeg', ['-version']).status !== 0) return t.skip('本机没有 ffmpeg');
+  const w = 64, h = 36, total = 30;
+  const frameBytes = `P5\n${w} ${h}\n255\n`.length + w * h;
+  const dir = mkdtempSync(join(tmpdir(), 'o5-tele-stream-'));
+  try {
+    const file = join(dir, 'moving.mkv');
+    const make = spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `testsrc2=s=${w}x${h}:r=24`, '-frames:v', String(total), '-an', '-c:v', 'ffv1', file]);
+    assert.equal(make.status, 0, String(make.stderr));
+    const input = { videoPath: file, width: w, height: h };
+
+    const whole = videoStats(input);
+    assert.deepEqual(whole.size, [w, h]);
+    assert.equal(whole.s.luma.length, total);
+    assert.ok(whole.s.motion.some((v) => v > 0), '样片要有帧间运动，统计才比得出差别');
+
+    // 29 帧一段：第一帧之后正好一段装满，再解一段是空的；3 帧一段：最后一段不满；1 帧一段：每段只有一帧
+    for (const framesPerRun of [total - 1, 3, 1]) {
+      const cap = framesPerRun * frameBytes;
+      assert.ok(cap < total * frameBytes, '上限要小于全片亮度平面的总字节数');
+      // 这个上限下一次读全片是放不下的
+      const oneShot = spawnSync('ffmpeg', ['-nostdin', '-v', 'error', '-i', file, '-map', '0:v:0', '-c:v', 'pgm', '-f', 'image2pipe', '-'], { maxBuffer: cap });
+      assert.equal(oneShot.error?.code, 'ENOBUFS', `上限 ${cap} 字节时一次读全片应当放不下`);
+      assert.deepEqual(videoStats(input, cap), whole, `每段 ${framesPerRun} 帧时逐帧统计应与一次解完的一致`);
+    }
+
+    // 上限连一帧都放不下：报 ffmpeg 失败，不交回残缺的统计
+    assert.throws(() => videoStats(input, frameBytes - 1), { code: 'failure.ffmpeg' });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
