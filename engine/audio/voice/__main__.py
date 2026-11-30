@@ -22,7 +22,7 @@ def make_parser():
     p.add_argument('--out', help='输出目录（默认 <作品>/out/dialogue）')
     p.add_argument('--cache', help='缓存目录（默认 <作品>/out/cache/voice；付费服务的长片指到仓库外的固定目录）')
     p.add_argument('--offline', action='store_true', help='联网的服务只读缓存（缓存没有就退出 3）；本机的服务照常合成')
-    p.add_argument('--provider', choices=sorted(PV.PROVIDERS), help='synthetic：所有说话人换成确定的临时配音（动态预演用）；写别的服务时只确认每个说话人绑定的就是它，没绑定就停下（声音在 dialogue.json 的 speakers 里绑，这里不代选音色）')
+    p.add_argument('--provider', choices=sorted(PV.PROVIDERS), help='synthetic：所有说话人换成确定的临时配音（动态预演用）；写别的服务时只确认每个要合成的说话人绑定的就是它，没绑定就停下（声音在 dialogue.json 的 speakers 里绑，这里不代选音色）')
     return p
 
 

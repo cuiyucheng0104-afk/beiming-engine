@@ -502,6 +502,9 @@ def run_check(film_dir, *, tol_ms=None, grid=None, silences=None, quiet_db=None,
         def rms_db(a, b):
             y = mono[int(a * sr):int(b * sr)]
             return 20 * np.log10(np.sqrt(np.mean(y ** 2)) + 1e-12) if len(y) else -240.0
+
+        def no_samples(a, b):                   # 段太短或在混音之外：没听到不算安静
+            return int(a * sr) >= min(len(mono), int(b * sr))
         dur = _ci(TL or {}, 'dur') or len(mono) / sr
         full = rms_db(0, dur)
         for sid in silences:
@@ -509,13 +512,13 @@ def run_check(film_dir, *, tol_ms=None, grid=None, silences=None, quiet_db=None,
                 raise CliError('usage.silence-unknown', f'节拍表里没有段落 {sid}', hint=f'可用：{"、".join(tempo.by_id)}')
             S = tempo.by_id[sid]
             if not breath:
-                last = not math.isfinite(S['t1'])       # 末段没写结束时间：查到片尾；后面没有下一段，不留收尾 20 毫秒
-                t1 = dur if last else S['t1']
+                last = not math.isfinite(S['t1'])       # 末段没写结束时间：查到混音末尾（时间表的片长可能是旧的）；后面没有下一段，不留收尾 20 毫秒
+                t1 = len(mono) / sr if last else S['t1']
                 a, b = S['t0'] + .3, t1 if last else t1 - .02
                 inside = [n for n in notes if S['t0'] <= n < S['t1'] - 1e-6]
                 sil = rms_db(a, b)
                 after = rms_db(t1, t1 + .5)
-                empty = int(a * sr) >= min(len(mono), int(b * sr))     # 段太短或在混音之外：没听到不算安静
+                empty = no_samples(a, b)
                 ok = not inside and not empty and full - sil >= quiet_db
                 sil_rows.append({'id': sid, 't0': S['t0'], 't1': t1, 'noteOnsets': len(inside), 'rmsDb': round(sil, 1), 'filmRmsDb': round(full, 1),
                                  'afterDb': round(after, 1), 'status': 'pass' if ok else 'fail',
@@ -539,6 +542,8 @@ def run_check(film_dir, *, tol_ms=None, grid=None, silences=None, quiet_db=None,
             ref_db = max(full, after) if has_after else full
             contrast_db = ref_db - sil
             probs = []
+            if no_samples(core_a, core_b):
+                probs.append(f'静默/呼吸段 {s_t0:g}–{s_t1:g} 秒取不到样本（段太短，或在混音之外）')
             if inside:
                 probs.append(f'静默/呼吸核心窗 [{onset_lo:.2f}, {onset_hi:.2f}) s 内有 {len(inside)} 个音符起音')
             if contrast_db < quiet_db:

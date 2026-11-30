@@ -30,7 +30,7 @@ build(dialogue, film=None, out=None, cache=None, offline=False, provider=None, l
     voice.json      明细：每句的服务、缓存键、计时方法（tts / proportional）、开口与说完的时刻、警告
   离线（offline=True）：联网的服务（minimax、edge）只读缓存，缓存没有就报 env.voice-offline（退出码 3）；本机的（synthetic、say、
   command）照常合成。provider="synthetic" 把所有说话人换成确定的临时配音（动态预演、测试用，不是真人声）。
-  provider 写别的服务时只确认每个说话人绑定的就是它（没绑定报 usage.voice-provider-unbound），照各自的配置合成，不代选音色。
+  provider 写别的服务时只确认每个要合成的说话人绑定的就是它（没绑定报 usage.voice-provider-unbound），照各自的配置合成，不代选音色。
 duck_curve(times, spans, depth=0.5, pre=0.12, post=0.35) → 增益曲线（0..1）：配乐、环境声在台词期间让开 depth，给声音脚本用
 spans(voice_json) → [(开口秒, 说完秒), …]
 """
