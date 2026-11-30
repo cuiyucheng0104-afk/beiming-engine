@@ -8,8 +8,8 @@
 // 缺文件报 env.missing-tool，内容对不上报 env.lib-mismatch。
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CompError, bad, escapeFilterValue, runTool, tools } from '../tool.mjs';
 import { agxChain } from './bake-agx.mjs';
@@ -30,10 +30,44 @@ export const readChainLock = () => JSON.parse(readFileSync(CHAIN_LOCK, 'utf8'));
 const round10 = (v) => { const r = Number(v.toPrecision(10)); return Number.isFinite(r) ? r : v; };
 export const opsJson = (ops) => JSON.stringify(ops, (_, v) => (typeof v === 'number' && Number.isFinite(v) ? round10(v) : v));
 
-/** 从 Blender 取算子链写进 dir（整目录替换）。返回 { blender, ocio, chain: [{ file, from, sha256 }] }；sha256 是 64 位十六进制 */
-export async function deriveViewChain({ blenderBin, dir, limitMs }) {
-  mkdirSync(dirname(dir), { recursive: true });
-  const tmp = mkdtempSync(join(dirname(dir), '.view-chain-'));
+/** 用暂存目录替换目标目录：已有目录先挪到同级临时备份，替换失败回滚；并发时若目标已核过则直接保留 */
+function replaceDir(staged, target, tmp, onRaceVerify) {
+  if (onRaceVerify && lstatSync(target, { throwIfNoEntry: false })) {
+    try {
+      onRaceVerify();
+      return;
+    } catch { /* 目标当前不可用，继续用已校验的暂存目录替换 */ }
+  }
+  const backup = join(tmp, 'backup');
+  let movedOld = false;
+  if (lstatSync(target, { throwIfNoEntry: false })) {
+    try {
+      renameSync(target, backup);
+      movedOld = true;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+  }
+  try {
+    renameSync(staged, target);
+  } catch (err) {
+    if (movedOld && !lstatSync(target, { throwIfNoEntry: false }) && lstatSync(backup, { throwIfNoEntry: false })) {
+      try { renameSync(backup, target); } catch { /* 保留原错 */ }
+    }
+    if (onRaceVerify && (err.code === 'EEXIST' || err.code === 'ENOTEMPTY' || err.code === 'EPERM' || err.code === 'EACCES')) {
+      try {
+        onRaceVerify();
+        return;
+      } catch { /* 保留原错 */ }
+    }
+    throw err;
+  }
+}
+
+async function stageAndPublish({ blenderBin, dir, limitMs, verify = false }) {
+  const target = resolve(dir);
+  mkdirSync(dirname(target), { recursive: true });
+  const tmp = mkdtempSync(join(dirname(target), '.view-chain-'));
   try {
     const c = await agxChain({ blenderBin, workDir: tmp, limitMs });
     const runs = [];
@@ -50,31 +84,71 @@ export async function deriveViewChain({ blenderBin, dir, limitMs }) {
       writeFileSync(join(staged, file), bytes);
       return { file, from: r.cube ? `datafiles/colormanagement/luts/${r.cube}` : 'datafiles/colormanagement/config.ocio', sha256: hex(bytes) };
     });
-    rmSync(dir, { recursive: true, force: true });
-    renameSync(staged, dir);
-    return { blender: c.blender, ocio: c.ocio, chain };
+    const verified = verify ? verifyViewChain(staged) : null;
+    replaceDir(staged, target, tmp, verify ? () => verifyViewChain(target) : null);
+    return { blender: c.blender, ocio: c.ocio, chain, verified };
   } finally { rmSync(tmp, { recursive: true, force: true }); }
 }
 
-/** dir 里的算子文件逐个对清单：多、少、对不上都报错。返回进锁的算子链 [{ file, sha256 }] */
+/** 从 Blender 取算子链写进 dir（整目录替换）。返回 { blender, ocio, chain: [{ file, from, sha256 }] }；sha256 是 64 位十六进制 */
+export async function deriveViewChain({ blenderBin, dir, limitMs }) {
+  const { blender, ocio, chain } = await stageAndPublish({ blenderBin, dir, limitMs, verify: false });
+  return { blender, ocio, chain };
+}
+
+/** dir 里的算子文件逐个对清单：多、少、类型不对、哈希对不上都报错。返回进锁的算子链 [{ file, sha256 }] */
 export function verifyViewChain(dir, lock = readChainLock()) {
-  const have = existsSync(dir) ? readdirSync(dir) : [];
+  const hint = `（要 Blender ${Object.keys(lock.blender).join(' 或 ')} 自带的色彩配置）`;
+  const fail = (code, detail) => coded(code, `${lock.name} 的算子链和 view-chain-lock.json 对不上：${detail}${hint}`);
+  let have = [];
+  let dirStat = null;
+  try {
+    dirStat = statSync(dir);
+  } catch (err) {
+    if (err.code === 'ENOTDIR') throw fail('env.lib-mismatch', '算子目录的上级路径不是目录');
+    if (err.code !== 'ENOENT') throw err;
+    let linkStat = null;
+    try { linkStat = lstatSync(dir, { throwIfNoEntry: false }); } catch (e) { if (e.code !== 'ENOTDIR') throw e; }
+    if (linkStat) throw fail('env.lib-mismatch', '算子目录不是目录');
+  }
+  if (dirStat) {
+    if (!dirStat.isDirectory()) throw fail('env.lib-mismatch', '算子目录不是目录');
+    have = readdirSync(dir);
+  }
   const absent = lock.chain.filter((x) => !have.includes(x.file)).map((x) => `缺 ${x.file}`);
-  const problems = [...absent,
-    ...have.filter((f) => !lock.chain.some((x) => x.file === f)).map((f) => `清单里没有 ${f}`),
-    ...lock.chain.filter((x) => have.includes(x.file) && hex(readFileSync(join(dir, x.file))) !== x.sha256).map((x) => `${x.file} 的 sha256 对不上`)];
+  const extra = have.filter((f) => !lock.chain.some((x) => x.file === f)).map((f) => `清单里没有 ${f}`);
+  const badItems = [];
+  for (const x of lock.chain) {
+    if (!have.includes(x.file)) continue;
+    const p = join(dir, x.file);
+    let st;
+    try {
+      st = statSync(p);
+    } catch (err) {
+      if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
+        badItems.push(`${x.file} 不是普通文件`);
+        continue;
+      }
+      throw err;
+    }
+    if (!st.isFile()) {
+      badItems.push(`${x.file} 不是普通文件`);
+      continue;
+    }
+    if (hex(readFileSync(p)) !== x.sha256) badItems.push(`${x.file} 的 sha256 对不上`);
+  }
+  const problems = [...absent, ...extra, ...badItems];
   if (problems.length) {
-    throw coded(absent.length ? 'env.missing-tool' : 'env.lib-mismatch',
-      `${lock.name} 的算子链和 view-chain-lock.json 对不上：${problems.join('；')}（要 Blender ${Object.keys(lock.blender).join(' 或 ')} 自带的色彩配置）`);
+    throw fail(absent.length ? 'env.missing-tool' : 'env.lib-mismatch', problems.join('；'));
   }
   return lock.chain.map(({ file, sha256 }) => ({ file, sha256 }));
 }
 
-/** 目录核得过就用；核不过、又有 Blender 时现派生再核一遍。返回 [{ file, sha256 }] */
+/** 目录核得过就用；核不过、又有 Blender 时先在暂存目录派生并核过清单再替换。返回 [{ file, sha256 }] */
 export async function ensureViewChain({ blenderBin, dir, limitMs }) {
   try { return verifyViewChain(dir); } catch (e) { if (!blenderBin) throw e; }
-  await deriveViewChain({ blenderBin, dir, limitMs });
-  return verifyViewChain(dir);
+  const { verified } = await stageAndPublish({ blenderBin, dir, limitMs, verify: true });
+  return verified;
 }
 
 const n = (x) => {
