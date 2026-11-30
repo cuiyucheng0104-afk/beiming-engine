@@ -318,6 +318,12 @@ test('防削弱守卫：更严格的闭区间落在基础允许区间内时不�
     [['in_focus(hero)'], ['in_focus(hero) in [0, 1.5]']],
     [['noise_residual(film)'], ['noise_residual(film) in [0, 3]']],
     [['alias_edge(film)'], ['alias_edge(film) in [0, 0.4]']],
+    // 边距最大只到 0.5：只抬下限是收紧，不因为没写上限被当成放宽
+    [['margin_lr(hero)'], ['margin_lr(hero) >= 0.1']],
+    [['margin_tb(hero)'], ['margin_tb(hero) >= 0.1']],
+    [['margin_lr(hero)'], ['margin_lr(hero) in [0.1, 0.5]']],
+    // 运动量不会是负数：下限写到负数那一截取不到，上限更严就是收紧
+    [['at_rest(hero) in [0, 0.0001]'], ['at_rest(hero) in [-0.0001, 0.00005]']],
   ];
   for (const [base, extra] of tighterCases) {
     const { film: f, question } = withQuestion(base, extra);
@@ -350,11 +356,11 @@ test('防削弱守卫：区间超出基础允许范围或换用更宽比较符�
     [[], 'true_peak(film) >= -2'],
     [[], 'loudness(film) <= -14'],
     [[], 'loudness(film) >= -14'],
-    [['at_rest(hero) in [0, 0.0001]'], 'at_rest(hero) in [-0.0001, 0.00005]'],
     [['at_rest(hero) in [0.00002, 0.0001]'], 'at_rest(hero) <= 0.00005'],
     [['bbox_w(hero)'], 'bbox_w(hero) >= 0.5'],
     [['bbox_w(hero)'], 'bbox_w(hero) in [0.2, 1.2]'],
     [['margin_lr(hero)'], 'margin_lr(hero) <= 0.5'],
+    [['margin_tb(hero) >= 0.1'], 'margin_tb(hero) >= 0.05'],
   ];
   for (const [base, looseExpr] of looseCases) {
     const f = { ...cutFilm, predicates: { base: ['floor@1'], extra: [looseExpr] } };
@@ -392,6 +398,17 @@ test('防削弱守卫：适用帧段互不重叠的追加断言不误判放宽',
     ['contact(hero, ring, max=0.2mm) @ [120,180)', 'contact(hero, ring, max=2mm) @ [0,120)'],
     ['no_intersect(hero, ring, tol=0mm) @ shot(back)', 'no_intersect(hero, ring, tol=5mm) @ shot(front)'],
   ];
+  // 真峰值和响度量的是整片：声明的帧段不重叠也是同一个读数，更宽的阈值照样拦
+  for (const [baseExpr, extraExpr] of [
+    ['true_peak(film) <= -2 @ shot(front)', 'true_peak(film) <= -1 @ shot(back)'],
+    ['loudness(film) in [-14.5, -13.5] @ [0,120)', 'loudness(film) in [-16, -12] @ [120,180)'],
+  ]) {
+    const f = { ...twoShotFilm, predicates: { base: ['floor@1'], extra: [extraExpr] } };
+    const r = enforcePredicateFloor(f, { base: [baseExpr] }, { entities });
+    assert.equal(r.ok, false, `整片读数 ${extraExpr} 相对 ${baseExpr} 放宽应被拦截`);
+    assert.ok(r.violations.some((v) => v.code === 'threshold-loosened'), JSON.stringify(r.violations));
+  }
+
   for (const [baseExpr, extraExpr] of disjointCases) {
     const f = { ...twoShotFilm, predicates: { base: ['floor@1'], extra: [extraExpr] } };
     const r = enforcePredicateFloor(f, { base: [baseExpr] }, { entities });

@@ -952,6 +952,8 @@ const THRESHOLD_PARAM = {
 
 const NON_NEGATIVE = { lo: 0, loInc: true, hi: Infinity, hiInc: false };
 const UNIT_INTERVAL = { lo: 0, loInc: true, hi: 1, hiInc: true };
+// 边距取两侧较小值再归一化：包围盒有序时最大是 0.5，出画时为负
+const AT_MOST_HALF = { lo: -Infinity, loInc: false, hi: 0.5, hiInc: true };
 const UNBOUNDED = { lo: -Infinity, loInc: false, hi: Infinity, hiInc: false };
 const VALUE_DOMAIN = {
   at_rest: NON_NEGATIVE,
@@ -964,7 +966,11 @@ const VALUE_DOMAIN = {
   highlight_clip_ratio: UNIT_INTERVAL,
   no_ghost: UNIT_INTERVAL,
   visible: UNIT_INTERVAL,
+  margin_lr: AT_MOST_HALF,
+  margin_tb: AT_MOST_HALF,
 };
+// 这两条量的是整片读数，声明在哪个帧段都是同一个数，比松紧时不看帧段
+const FILM_WIDE = new Set(['true_peak', 'loudness']);
 
 /** 把比较条件换算成带开闭端点的实数区间；结合谓词自然值域补全单侧比较的隐含端点，无法识别或空区间返回 null */
 function cmpInterval(cmp, name) {
@@ -979,7 +985,11 @@ function cmpInterval(cmp, name) {
   else if (cmp.op === 'in' && Number.isFinite(cmp.lo) && Number.isFinite(cmp.hi) && cmp.lo <= cmp.hi) {
     iv = { lo: cmp.lo, loInc: cmp.loInc !== false, hi: cmp.hi, hiInc: cmp.hiInc !== false };
   }
-  if (!iv || iv.lo > iv.hi || (iv.lo === iv.hi && (!iv.loInc || !iv.hiInc))) return null;
+  if (!iv) return null;
+  // 与值域取交集：超出值域的那一截取不到，不算放宽
+  if (iv.lo < dom.lo || (iv.lo === dom.lo && !dom.loInc)) { iv.lo = dom.lo; iv.loInc = dom.loInc; }
+  if (iv.hi > dom.hi || (iv.hi === dom.hi && !dom.hiInc)) { iv.hi = dom.hi; iv.hiInc = dom.hiInc; }
+  if (iv.lo > iv.hi || (iv.lo === iv.hi && (!iv.loInc || !iv.hiInc))) return null;
   return iv;
 }
 
@@ -1029,7 +1039,7 @@ function loosened(a, b, film) {
     return JSON.stringify(kept);
   };
   if (a.name !== b.name || target(a) !== target(b)) return null;
-  if (!scopesOverlap(a.scope, b.scope, film)) return null;
+  if (!FILM_WIDE.has(a.name) && !scopesOverlap(a.scope, b.scope, film)) return null;
   const defCmp = Object.hasOwn(DEFAULT_CMP, a.name) ? DEFAULT_CMP[a.name] : null;
   const ca = a.cmp ?? defCmp, cb = b.cmp ?? defCmp;
   if (ca && !cb) return `去掉了比较 ${cmpText(ca)}`;
