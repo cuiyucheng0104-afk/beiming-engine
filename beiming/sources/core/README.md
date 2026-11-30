@@ -46,7 +46,8 @@ await s.close(); await src.stop();
 
 - **现在接到哪**：场景包材质上的可选字段 `graph`（场景包契约 3.5「节点图」），读入时解析，建场景时编译。没有节点图的场景包编出的内核里没有这段代码，渲染结果与加这项功能之前逐字节相同。图案节点（契约里已有的四种）照旧走原来的路；一个材质两样都带时读入就报 `contract.unsupported-input`。
 - **能力表** `node-caps.json`：编译器只认这张表。`supported` 的节点照表里的 `emit` 编；`unsupported` 的节点、选项里列为不支持的取值、还不能接节点的输出，编译时报 `contract.unsupported-input`，说明里写材质名与节点的 `id`；表里没有的节点类型报 `contract.unknown-node`。不会退回默认材质接着渲。
-- **已支持**：`math`（17 种运算）、`map_range`（浮点；线性、平滑阶梯、更平滑阶梯）、`mix`（MixRGB 的 MIX）、`ambient_occlusion`、`bevel`。
+- **已支持**：`math`（17 种运算）、`map_range`（浮点；线性、平滑阶梯、更平滑阶梯）、`mix`（MixRGB 的 MIX）、`ambient_occlusion`、`bevel`；`texture_coordinate`（只有 Object 输出）、`mapping`（POINT）、`noise_texture`（3D、fBM，Fac 输出）、`rgb_ramp`（线性、RGB、两个色标）、`vector_math`（乘、长度）、`camera`（View Distance）、`bump`（Normal 输入不接，滤波宽度只收常数）。
+- **凹凸与坐标**：凹凸照 Cycles 建图的做法把高度在着色点与偏一点的两处各求一遍，偏多少是坐标对屏幕的偏导乘滤波宽度。偏导用光线锥在命中处的宽度当 Cycles 的紧凑微分，沿几何法线展开；相机光线在画面中心与 Cycles 的相同，离开中心略有差别（Cycles 用的是每个像素实际的方向差）。物体坐标用放置三角形的实例记录的逆变换；内核把发光材质的三角形摊平在世界空间里、没有实例记录，带物体坐标的图落在发光材质上时建场景就报 `contract.unsupported-input`。
 - **登记为不支持**（实际工程里出现过、还没做的，与没出现过、场景包也没有对应数据的）：见能力表里各项的 `reason`。
 - **确定性**：同一张图编出的文本逐字节相同，与节点在数组里的次序、`id` 的名字无关；函数体相同的材质共用一个函数。
 

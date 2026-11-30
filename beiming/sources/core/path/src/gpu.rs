@@ -2769,14 +2769,25 @@ mod tests {
             "outputs": { "roughness": { "node": "m", "output": "value" }, "baseColor": { "node": "m", "output": "value" } }
         });
         let body = |g: &serde_json::Value| compile(&Graph::parse(g, "g").unwrap(), "m", "g").unwrap();
-        let (functions, dispatch) = kernel_code(&[(0, body(&inked)), (3, body(&math))]);
+        // 噪声当凹凸的高度（坐标、Mapping、噪声各三遍）；色带接向量数学的长度
+        let ramp = serde_json::json!({
+            "nodes": [
+                { "id": "co", "type": "texture_coordinate", "inputs": {} },
+                { "id": "len", "type": "vector_math", "operation": "length", "inputs": { "a": { "node": "co", "output": "object" }, "b": [0.0, 0.0, 0.0] } },
+                { "id": "mul", "type": "vector_math", "operation": "multiply", "inputs": { "a": { "node": "co", "output": "object" }, "b": [2.0, 2.0, 2.0] } },
+                { "id": "c", "type": "rgb_ramp", "interpolation": "linear", "colorMode": "rgb",
+                  "elements": [{ "position": 0.0, "color": [0.0, 0.0, 0.0] }, { "position": 1.0, "color": [1.0, 1.0, 1.0] }], "inputs": { "fac": { "node": "len", "output": "value" } } }
+            ],
+            "outputs": { "baseColor": { "node": "c", "output": "color" }, "normal": { "node": "mul", "output": "vector" } }
+        });
+        let (functions, dispatch) = kernel_code(&[(0, body(&inked)), (3, body(&math)), (5, body(&crate::nodegraph::tests::grainy())), (6, body(&ramp))]);
         let mut k = Kernel { features: 0, functions: String::new(), volume_functions: String::new(), geometry_functions: String::new(), graph_functions: String::new(), graph_dispatch: String::new(), hash: 0 };
         let template = kernel_template();
         assert_eq!(kernel_source(&template, &k), template);
         k.graph_functions = format!("{SVM}\n{functions}");
         k.graph_dispatch = dispatch;
         let src = kernel_source(&template, &k);
-        assert!(src.contains("fn node_graph_1(") && src.contains("case 3u: { return node_graph_1(sd, r.inputs); }"));
+        assert!(src.contains("fn node_graph_1(") && src.contains("case 3u: { return node_graph_1(sd, r.inputs, width); }"));
         for hwrt in [false, true] {
             for features in [0, F_SOURCE | F_INST] {
                 codegen_valid(&kernel_wgsl(&src, &KernelVariant::new(hwrt, KernelSwitches::default(), features)));

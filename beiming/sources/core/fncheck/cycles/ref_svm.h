@@ -3,11 +3,18 @@
 // 勾了夹取的 Math 与 Map Range 照 scene/shader_nodes.cpp 的 MathNode::expand、MapRangeNode::expand 接一个 Clamp 节点。
 #pragma once
 
+#include "kernel/svm/camera.h"
 #include "kernel/svm/clamp.h"
 #include "kernel/svm/color_util.h"
+#include "kernel/svm/displace.h"
 #include "kernel/svm/map_range.h"
+#include "kernel/svm/mapping_util.h"
 #include "kernel/svm/math_util.h"
+#include "kernel/svm/noisetex.h"
+#include "kernel/svm/ramp_util.h"
+#include "kernel/svm/tex_coord.h"
 #include "kernel/util/colorspace.h"
+#include "kernel/util/differential.h"
 
 static SVMInputFloat svm_const(const float f) { return SVMInputFloat{__float_as_uint(f)}; }
 
@@ -47,6 +54,158 @@ static void init_svm()
   g->data.film.rgb_to_y = make_float4(0.2126729f, 0.7151522f, 0.0721750f, 0.0f);
 }
 
+/* ---- 第二批：坐标、Mapping、噪声、色带、向量数学、相机数据、凹凸 ----
+ * 坐标节点与凹凸节点读着色点：填一个零初始化的 ShaderData 里它们读的几个成员。 */
+
+/* 紧凑微分展开：kernel/util/differential.h 的真函数 */
+static void ref_differential_from_compact(const float *i, float *o)
+{
+  const differential3 d = differential_from_compact(get3(i), i[3]);
+  put3(o, d.dx);
+  put3(o + 3, d.dy);
+}
+
+/* 坐标节点的凹凸偏移：svm_node_tex_coord_derivative 的 NODE_TEXCO_OBJECT，不经物体变换（OBJECT_NONE）。shading_position 的
+ * dx 是 dPdu·du.dx + dPdv·dv.dx：dPdu、dPdv 取输入的 dx、dy，du、dv 取单位，得到的就是输入的 dx、dy。 */
+static float3 ref_texco_object(const float *i, const NodeBumpOffset bump_offset)
+{
+  ShaderData sd = {};
+  sd.P = get3(i);
+  sd.dPdu = get3(i + 3);
+  sd.dPdv = get3(i + 6);
+  sd.du.dx = 1.0f;
+  sd.dv.dy = 1.0f;
+  sd.object = OBJECT_NONE;
+  float stack[SVM_STACK_SIZE] = {};
+  SVMNodeTexCoord node = {};
+  node.texco_type = NODE_TEXCO_OBJECT;
+  node.bump_offset = bump_offset;
+  node.store_derivatives = 0;
+  node.out_offset = 0;
+  node.bump_filter_width = i[9];
+  svm_node_tex_coord_derivative(kg, &sd, PathRayVisibility(0), stack, node, 0);
+  return stack_load_float3(stack, 0);
+}
+
+/* Noise Texture 节点（3D、fBM），Vector 放在栈的第 0 到 2 格，其余输入编成常数；Fac 写到第 3 格 */
+static float ref_noise_fbm_3d(const float *i, const bool normalize)
+{
+  float stack[SVM_STACK_SIZE] = {};
+  stack_store_float3(stack, 0, get3(i));
+  SVMNodeTexNoise node = {};
+  node.dimensions = 3;
+  node.noise_type = NODE_NOISE_FBM;
+  node.normalize = normalize;
+  node.w = svm_const(0.0f);
+  node.scale = svm_const(i[3]);
+  node.detail = svm_const(i[4]);
+  node.roughness = svm_const(i[5]);
+  node.lacunarity = svm_const(i[6]);
+  node.offset = svm_const(0.0f);
+  node.gain = svm_const(1.0f);
+  node.distortion = svm_const(i[7]);
+  node.vector = 0;
+  node.value_offset = 3;
+  node.color_offset = SVM_STACK_INVALID;
+  svm_node_tex_noise(stack, node);
+  return stack[3];
+}
+
+/* 色带：Cycles 的 rgb_ramp_lookup（插值、不外推）查一张 RAMP_TABLE_SIZE 格的表。表照 Blender 同步色带时的取法建（两个色标、
+ * 线性；Blender 的 BKE_colorband_evaluate 不在 Cycles 源码里，这一段与 svm.wgsl 的 ramp_linear2_at 同一个式子） */
+static float3 ref_ramp(const float *i)
+{
+  const float p0 = i[1], p1 = i[5];
+  const float3 c0 = get3(i + 2), c1 = get3(i + 6);
+  packed_float3 table[RAMP_TABLE_SIZE];
+  for (int k = 0; k < RAMP_TABLE_SIZE; k++) {
+    const float x = float(k) / float(RAMP_TABLE_SIZE - 1);
+    float3 c;
+    if (x <= p0) {
+      c = c0;
+    }
+    else if (x >= p1) {
+      c = c1;
+    }
+    else {
+      const float fac = (x - p1) / (p0 - p1);
+      c = (1.0f - fac) * c1 + fac * c0;
+    }
+    table[k] = c;
+  }
+  return rgb_ramp_lookup(table, i[0], true, false, RAMP_TABLE_SIZE);
+}
+
+/* 相机数据的 View Distance：worldtocamera 取「平移到 t = i[3..5]、照 i[6..8] 的欧拉角转 R」的相机矩阵的逆，即 [Rᵀ | −Rᵀ·t]
+ * （transform_inverse 要宿主一侧的库，刚体变换的逆直接写） */
+static float ref_camera_distance(const float *i)
+{
+  ThreadKernelGlobalsCPU *g = reinterpret_cast<ThreadKernelGlobalsCPU *>(kg_storage);
+  const Transform r = euler_to_transform(get3(i + 6));
+  const float3 t = get3(i + 3);
+  Transform w;
+  w.x = make_float4(r.x.x, r.y.x, r.z.x, 0.0f);
+  w.y = make_float4(r.x.y, r.y.y, r.z.y, 0.0f);
+  w.z = make_float4(r.x.z, r.y.z, r.z.z, 0.0f);
+  w.x.w = -dot(make_float3(w.x), t);
+  w.y.w = -dot(make_float3(w.y), t);
+  w.z.w = -dot(make_float3(w.z), t);
+  g->data.cam.worldtocamera = w;
+  ShaderData sd = {};
+  sd.P = get3(i);
+  float stack[SVM_STACK_SIZE] = {};
+  SVMNodeCamera node = {};
+  node.vector_offset = SVM_STACK_INVALID;
+  node.zdepth_offset = SVM_STACK_INVALID;
+  node.distance_offset = 0;
+  svm_node_camera(kg, &sd, stack, node);
+  return stack[0];
+}
+
+/* 凹凸：svm_node_set_bump 的真函数。Normal 不接（取 sd->N），没有存下的凹凸状态（dP 由 sd->dP 沿 sd->Ng 展开），
+ * 三个高度在栈的第 0、1、2 格，结果写到第 3 到 5 格 */
+static float3 ref_bump(const float *i, const bool invert)
+{
+  ShaderData sd = {};
+  sd.N = get3(i);
+  sd.Ng = get3(i + 3);
+  sd.dP = i[6];
+  float stack[SVM_STACK_SIZE] = {};
+  stack[0] = i[7];
+  stack[1] = i[8];
+  stack[2] = i[9];
+  SVMNodeSetBump node = {};
+  node.strength = svm_const(i[10]);
+  node.scale = svm_const(i[11]);
+  node.bump_filter_width = i[12];
+  node.normal_offset = SVM_STACK_INVALID;
+  node.invert = invert;
+  node.use_object_space = 0;
+  node.center_offset = 0;
+  node.dx_offset = 1;
+  node.dy_offset = 2;
+  node.out_offset = 3;
+  node.bump_state_offset = SVM_STACK_INVALID;
+  svm_node_set_bump<KERNEL_FEATURE_NODE_BUMP>(kg, &sd, stack, node);
+  return stack_load_float3(stack, 3);
+}
+
+static float3 ref_vector_math_vector(const NodeVectorMathType type, const float *i)
+{
+  float value = 0.0f;
+  float3 vector = zero_float3();
+  svm_vector_math(&value, &vector, type, get3(i), get3(i + 3), zero_float3(), 0.0f);
+  return vector;
+}
+
+static float ref_vector_math_value(const NodeVectorMathType type, const float *i)
+{
+  float value = 0.0f;
+  float3 vector = zero_float3();
+  svm_vector_math(&value, &vector, type, get3(i), get3(i + 3), zero_float3(), 0.0f);
+  return value;
+}
+
 static const Entry svm_table[] = {
     {"svm_math_add", 3, 1, [](const float *i, float *o) { o[0] = svm_math(NODE_MATH_ADD, i[0], i[1], i[2]); }},
     {"svm_math_subtract", 3, 1, [](const float *i, float *o) { o[0] = svm_math(NODE_MATH_SUBTRACT, i[0], i[1], i[2]); }},
@@ -77,4 +236,17 @@ static const Entry svm_table[] = {
        put3(o, svm_mix(NODE_MIX_CLAMP, 0.0f, svm_mix_clamped_factor(NODE_MIX_BLEND, i[0], get3(i + 1), get3(i + 4)), zero_float3()));
      }},
     {"svm_convert_color_to_float", 3, 1, [](const float *i, float *o) { o[0] = linear_rgb_to_gray(kg, get3(i)); }},
+    {"differential_from_compact", 4, 6, ref_differential_from_compact},
+    {"svm_texco_bump_offset_dx", 10, 3, [](const float *i, float *o) { put3(o, ref_texco_object(i, NODE_BUMP_OFFSET_DX)); }},
+    {"svm_texco_bump_offset_dy", 10, 3, [](const float *i, float *o) { put3(o, ref_texco_object(i, NODE_BUMP_OFFSET_DY)); }},
+    {"svm_mapping_point", 12, 3, [](const float *i, float *o) { put3(o, svm_mapping(NODE_MAPPING_TYPE_POINT, get3(i), get3(i + 3), get3(i + 6), get3(i + 9))); }},
+    {"svm_node_tex_noise_fbm_3d", 8, 1, [](const float *i, float *o) { o[0] = ref_noise_fbm_3d(i, true); }},
+    {"svm_node_tex_noise_fbm_3d_raw", 8, 1, [](const float *i, float *o) { o[0] = ref_noise_fbm_3d(i, false); }},
+    {"svm_node_tex_noise_fbm_3d_distorted", 8, 1, [](const float *i, float *o) { o[0] = ref_noise_fbm_3d(i, true); }},
+    {"svm_rgb_ramp_linear2", 9, 3, [](const float *i, float *o) { put3(o, ref_ramp(i)); }},
+    {"svm_vector_math_multiply", 6, 3, [](const float *i, float *o) { put3(o, ref_vector_math_vector(NODE_VECTOR_MATH_MULTIPLY, i)); }},
+    {"svm_vector_math_length", 6, 1, [](const float *i, float *o) { o[0] = ref_vector_math_value(NODE_VECTOR_MATH_LENGTH, i); }},
+    {"svm_camera_view_distance", 9, 1, [](const float *i, float *o) { o[0] = ref_camera_distance(i); }},
+    {"svm_node_set_bump", 13, 3, [](const float *i, float *o) { put3(o, ref_bump(i, false)); }},
+    {"svm_node_set_bump_inverted", 13, 3, [](const float *i, float *o) { put3(o, ref_bump(i, true)); }},
 };

@@ -1524,6 +1524,10 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
         let at = format!("materials[{i}].graph");
         let body = crate::nodegraph::compile(g, &m.name, &at)?;
         if let Some(&slot) = sc.retained.materials.get(&(1 + i as u32)) {
+            // 物体坐标要放置三角形的实例记录；发光的材质建场景时摊平在世界空间里（scene.rs material_class 为 2），没有实例记录
+            if g.nodes.iter().any(|n| n.kind == "texture_coordinate") && scene::material_class(&sc.materials[slot as usize]) == 2 {
+                return Err(fail(UNSUPPORTED, &at, format!("材质 {} 发光，内核把它的三角形摊平在世界空间里，节点图的物体坐标核心还拿不到物体的变换", m.name)).into());
+            }
             sc.graphs.push((slot, body));
         }
     }
@@ -1935,7 +1939,7 @@ mod tests {
         let none = crate::gpu::Kernel::new(&scene(&plain), [0; crate::GROUPS]);
         assert!(none.graph_functions.is_empty() && none.graph_dispatch.is_empty());
         let some = crate::gpu::Kernel::new(&scene(&graphed), [0; crate::GROUPS]);
-        assert!(some.graph_functions.contains("fn svm_math(") && some.graph_functions.contains("fn node_graph_0(") && some.graph_dispatch.contains("node_graph_0(sd, r.inputs)"));
+        assert!(some.graph_functions.contains("fn svm_math(") && some.graph_functions.contains("fn node_graph_0(") && some.graph_dispatch.contains("node_graph_0(sd, r.inputs, width)"));
         assert_ne!(none.hash, some.hash);
 
         let m = |extra: serde_json::Value| {
@@ -1961,6 +1965,67 @@ mod tests {
         assert!(want.chunks(4).any(|x| f32::from_le_bytes(x.try_into().unwrap()) > 0.0), "场景是黑的，比不出东西");
         assert_eq!(render(&graphed), want, "节点图算出的常数与写进参数的常数应渲得逐字节相同");
         assert_ne!(render(&bare), want, "拿掉节点图画面应不同");
+    }
+
+    /// 噪声那一条链的端到端（要显卡，没有就跳过）：底色接「物体坐标 → Mapping → 噪声 → 色带」，图从清单的 JSON 读进来。
+    /// 同一个包渲两遍颜色逐字节相同；底色换成等价的常数（色带在噪声取 0.5 时的颜色）画面不同，说明图真的在起作用。
+    /// 颗粒凹凸的图同样渲两遍相同、改了画面。发光的材质带物体坐标的图建场景时就拒（内核把它摊平在世界空间里，拿不到实例的矩阵）。
+    #[test]
+    fn a_noise_graph_on_object_coordinates_renders_the_same_twice() {
+        let graph = serde_json::json!({
+            "nodes": [
+                { "id": "co", "type": "texture_coordinate", "inputs": {} },
+                { "id": "map", "type": "mapping", "vectorType": "point",
+                  "inputs": { "vector": { "node": "co", "output": "object" }, "location": [0.1, 0.2, 0.3], "rotation": [0.0, 0.0, 0.5], "scale": [8.0, 8.0, 8.0] } },
+                { "id": "grain", "type": "noise_texture", "dimensions": "3d", "noiseType": "fbm", "normalize": true,
+                  "inputs": { "vector": { "node": "map", "output": "vector" }, "scale": 2.0, "detail": 3.0, "roughness": 0.5, "lacunarity": 2.0, "distortion": 0.0 } },
+                { "id": "ramp", "type": "rgb_ramp", "interpolation": "linear", "colorMode": "rgb",
+                  "elements": [{ "position": 0.3, "color": [0.9, 0.2, 0.1] }, { "position": 0.7, "color": [0.1, 0.3, 0.9] }],
+                  "inputs": { "fac": { "node": "grain", "output": "fac" } } }
+            ],
+            "outputs": { "baseColor": { "node": "ramp", "output": "color" } }
+        });
+        let read = |params: serde_json::Value, graph: Option<&serde_json::Value>| {
+            let mut v = serde_json::json!({ "name": "grain", "closure": "surface", "params": params });
+            if let Some(g) = graph {
+                v["graph"] = g.clone();
+            }
+            material(&v, "materials[0]").unwrap()
+        };
+        let params = serde_json::json!({ "baseColor": [0.5, 0.25, 0.5], "metallic": 0.0, "roughness": 0.5 });
+        let mut constant = pack(0, false);
+        constant.materials[0] = read(params.clone(), None);
+        let mut graphed = constant.clone();
+        graphed.materials[0] = read(params, Some(&graph));
+        let scene = |p: &Pack| build(p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        let k = crate::gpu::Kernel::new(&scene(&graphed), [0; crate::GROUPS]);
+        assert!(k.graph_functions.contains("fn node_graph_texco_object(") && k.graph_functions.contains("svm_node_tex_noise_fbm_3d("));
+
+        let mut glowing = graphed.clone();
+        glowing.materials[0].params.emission_strength = Some(1.0);
+        let e = build(&glowing, 0, (64, 32), None, &presets(), None).err().unwrap();
+        assert_eq!(e.downcast_ref::<PackError>().unwrap().code, UNSUPPORTED);
+
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let render = |p: &Pack| {
+            let mut sc = scene(p);
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, false, &mut vec![]).unwrap();
+            bytemuck::cast_slice::<[f32; 3], u8>(&f.color).to_vec()
+        };
+        let once = render(&graphed);
+        assert!(once.chunks(4).any(|x| f32::from_le_bytes(x.try_into().unwrap()) > 0.0), "场景是黑的，比不出东西");
+        assert_eq!(render(&graphed), once, "同一个包渲两遍应逐字节相同");
+        assert_ne!(render(&constant), once, "底色换成常数画面应不同");
+        // 颗粒凹凸（噪声当高度，三遍求值）同样渲两遍相同、与不带凹凸的不同
+        let mut bumpy = constant.clone();
+        bumpy.materials[0].graph = Some(crate::nodegraph::Graph::parse(&crate::nodegraph::tests::grainy(), "g").unwrap());
+        let b = render(&bumpy);
+        assert_eq!(render(&bumpy), b);
+        assert_ne!(b, render(&constant), "凹凸应改了画面");
     }
 
     #[test]

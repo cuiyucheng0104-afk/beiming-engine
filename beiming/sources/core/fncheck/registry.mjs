@@ -15,7 +15,8 @@
 // abs 只给有相减抵消的函数：两个 O(1) 的数相减得到接近 0 的结果时，两边哪怕只差 1 ULP 的舍入（WGSL 的 sqrt、
 // 除法不保证正确舍入，编译器还可能合成 FMA），相对误差也会大到几十个百分点。这类函数的 abs 取「抵消发生处的
 // 量级上 4 个 ULP」，再乘上相减之后的放大系数；实测的最大差值都在它的一半以内。
-export const SHADERS = ['shaders/microfacet.wgsl', 'shaders/util.wgsl', 'shaders/ggx_tables.wgsl', 'shaders/area_light.wgsl', 'shaders/imaging.wgsl', 'shaders/svm.wgsl'];
+// 内核的 path/shaders/hash.wgsl 只为 svm.wgsl 的噪声要的 hash_uint3 拼进来，没有登记的函数。
+export const SHADERS = ['shaders/microfacet.wgsl', 'shaders/util.wgsl', 'shaders/ggx_tables.wgsl', 'shaders/area_light.wgsl', 'shaders/imaging.wgsl', 'shaders/svm.wgsl', 'path/shaders/hash.wgsl'];
 const BSD = SHADERS[0], APACHE = SHADERS[1], LIGHT = SHADERS[3];
 const entry = (name, inputs, out, abs = 0, more = {}) => ({ name, file: BSD, wgsl: name, ref: name, inputs, out, rel: 1e-4, abs, ...more });
 
@@ -932,4 +933,60 @@ FUNCTIONS.push(
   svm('svm_node_mix_blend', MIX, 3, 4 * 2 * ULP1, { call: a => `svm_node_mix_blend(false, ${a.join(', ')})` }),
   svm('svm_node_mix_blend_clamped', MIX, 3, 4 * 2 * ULP1, { wgsl: 'svm_node_mix_blend', call: a => `svm_node_mix_blend(true, ${a.join(', ')})` }),
   svm('svm_convert_color_to_float', [['c', 'vec3f', [0, 4]]], 1, 0),
+);
+
+// 第二批（坐标、Mapping、噪声、色带、向量数学、相机数据、凹凸）。标准答案同在 cycles/ref_svm.h：紧凑微分、Mapping、向量数学、
+// 色带的查表直接调；坐标、噪声、相机、凹凸是节点函数，填一个着色点或把输入编成常数后调真的 svm_node_*。
+const V5 = [-5, 5];
+const PI = Math.PI;
+const dirU = (next, range) => { const z = linU(next, range), phi = 2 * Math.PI * next(), r = Math.sqrt(1 - z * z); return [r * Math.cos(phi), r * Math.sin(phi), z]; };
+// 噪声：坐标 |vector·scale| 到 500，最高一个倍频再乘 lacunarity 的 15 次方，到 1e9 上下，走得到 snoise_3d 的 fmod 与
+// 「超过 1e6 加 0.5」两支；detail 取到 0 到 15 之外（节点先夹）。
+// 扭曲（distortion ≠ 0）单独一项，detail 只取到 2：扭曲后的坐标两边会差一个末位（扭曲量本身是一次噪声，显卡上可能合成 FMA），
+// 第 k 个倍频把它放大 lacunarity^k 倍，倍频一高就落到另一组格点上、结果整个不同（Cycles 自己在处理器与显卡之间也是这样），
+// 不是移植的差别。这一项的 abs：坐标量级 512 上的 1 个末位，乘噪声的梯度（单位长度上不超过 2）。
+// 不归一的那一项是各倍频的和，最多 16 项、量级 16，有正负相消，abs 取 16 上的 4 个末位。
+const noiseGen = twist => next => ({
+  vector: [0, 1, 2].map(() => linU(next, [-10, 10])),
+  scale: linU(next, [0.1, 50]),
+  detail: twist ? linU(next, [-1, 2]) : linU(next, [-1, 16]),
+  roughness: linU(next, [-0.2, 1]),
+  lacunarity: linU(next, [1, 3]),
+  distortion: twist ? linU(next, [-1, 1]) : 0,
+});
+const NOISE = [['vector', 'vec3f'], ['scale', 'f32'], ['detail', 'f32'], ['roughness', 'f32'], ['lacunarity', 'f32'], ['distortion', 'f32']];
+// 色带：两个色标从小到大，1/8 的组两个色标重合
+const rampGen = next => {
+  const a = next(), b = next() < 1 / 8 ? a : next();
+  return { fac: linU(next, [-0.25, 1.25]), p0: Math.min(a, b), c0: [next(), next(), next()], p1: Math.max(a, b), c1: [next(), next(), next()] };
+};
+const RAMP = [['fac', 'f32'], ['p0', 'f32'], ['c0', 'vec3f'], ['p1', 'f32'], ['c1', 'vec3f']];
+// 凹凸：高度在 h_c 附近、偏一点。着色法线 N 在几何法线 Ng 附近（Ng 加一个每分量不过 0.5 的扰动再单位化，夹角不到 60°）：
+// N 与 Ng 垂直时 det = dot(N, dx × dy) 趋于 0、符号随舍入翻，结果病态，实际网格上的插值法线不会偏到那里。
+const bumpGen = next => {
+  const h = linU(next, [-1, 1]), Ng = dirU(next, [-1, 1]);
+  const m = Ng.map(c => c + linU(next, [-0.5, 0.5])), l = Math.hypot(...m);
+  return { N: m.map(c => c / l), Ng, dP: logU(next, [1e-4, 1e-1]), h_c: h, h_x: h + linU(next, [-0.05, 0.05]), h_y: h + linU(next, [-0.05, 0.05]), strength: linU(next, [-0.5, 1.5]), scale: linU(next, [0, 0.5]), filter_width: linU(next, [0.05, 1]) };
+};
+const BUMP = [['N', 'dir'], ['Ng', 'dir'], ['dP', 'f32'], ['h_c', 'f32'], ['h_x', 'f32'], ['h_y', 'f32'], ['strength', 'f32'], ['scale', 'f32'], ['filter_width', 'f32']];
+const TEXCO = [['P', 'vec3f', [-10, 10]], ['dx', 'vec3f', [-0.1, 0.1]], ['dy', 'vec3f', [-0.1, 0.1]], ['bump_filter_width', 'f32', [0, 1]]];
+FUNCTIONS.push(
+  // 切向量由法线的两分量相减再单位化得来（make_orthonormals），分量接近 0 时相消，量级 1
+  svm('differential_from_compact', [['D', 'dir', [-1, 1]], ['dD', 'f32', [0, 1]]], { dx: 3, dy: 3 }, 4 * ULP1),
+  // 坐标加偏移，结果接近 0 时相消，量级 16
+  svm('svm_texco_bump_offset_dx', TEXCO, 3, 4 * 16 * ULP1, { wgsl: 'svm_texco_bump_offset', call: ([P, dx, dy, fw]) => `svm_texco_bump_offset(${P}, ${dx}, ${dy}, 1u, ${fw})` }),
+  svm('svm_texco_bump_offset_dy', TEXCO, 3, 4 * 16 * ULP1, { wgsl: 'svm_texco_bump_offset', call: ([P, dx, dy, fw]) => `svm_texco_bump_offset(${P}, ${dx}, ${dy}, 2u, ${fw})` }),
+  // 三项乘积相加再加平移，各项到 10、平移到 5，相消处量级 16
+  svm('svm_mapping_point', [['vector', 'vec3f', V5], ['location', 'vec3f', V5], ['rotation', 'vec3f', [-PI, PI]], ['scale', 'vec3f', [-2, 2]]], 3, 4 * 16 * ULP1),
+  svm('svm_node_tex_noise_fbm_3d', NOISE, 1, 0, { call: a => `svm_node_tex_noise_fbm_3d(${a.join(', ')}, true)`, gen: noiseGen(false) }),
+  svm('svm_node_tex_noise_fbm_3d_raw', NOISE, 1, 4 * 16 * ULP1, { wgsl: 'svm_node_tex_noise_fbm_3d', call: a => `svm_node_tex_noise_fbm_3d(${a.join(', ')}, false)`, gen: noiseGen(false) }),
+  svm('svm_node_tex_noise_fbm_3d_distorted', NOISE, 1, 512 * ULP1 * 2, { wgsl: 'svm_node_tex_noise_fbm_3d', call: a => `svm_node_tex_noise_fbm_3d(${a.join(', ')}, true)`, gen: noiseGen(true) }),
+  svm('svm_rgb_ramp_linear2', RAMP, 3, 0, { gen: rampGen }),
+  svm('svm_vector_math_multiply', [['a', 'vec3f', V5], ['b', 'vec3f', V5]], 3, 0, { wgsl: 'svm_vector_math_vector', call: a => `svm_vector_math_vector(2u, ${a.join(', ')})` }),
+  svm('svm_vector_math_length', [['a', 'vec3f', V5], ['b', 'vec3f', V5]], 1, 0, { wgsl: 'svm_vector_math_value', call: a => `svm_vector_math_value(9u, ${a.join(', ')})` }),
+  // 相机矩阵带转动：Cycles 用 worldtocamera 变到相机空间再取长度，我方取到相机位置的距离；转动不改长度
+  svm('svm_camera_view_distance', [['P', 'vec3f', [-20, 20]], ['camera_position', 'vec3f', [-20, 20]], ['camera_rotation', 'vec3f', [-PI, PI]]], 1, 0, { call: ([P, c]) => `svm_camera_view_distance(${P}, ${c})` }),
+  // 结果是单位向量，分量接近 0 时相消，量级 1
+  svm('svm_node_set_bump', BUMP, 3, 4 * ULP1, { call: ([N, Ng, dP, hc, hx, hy, s, d, fw]) => `svm_node_set_bump(${N}, ${Ng}, ${dP}, ${hc}, ${hx}, ${hy}, ${s}, ${d}, false, ${fw})`, gen: bumpGen }),
+  svm('svm_node_set_bump_inverted', BUMP, 3, 4 * ULP1, { wgsl: 'svm_node_set_bump', call: ([N, Ng, dP, hc, hx, hy, s, d, fw]) => `svm_node_set_bump(${N}, ${Ng}, ${dP}, ${hc}, ${hx}, ${hy}, ${s}, ${d}, true, ${fw})`, gen: bumpGen }),
 );
