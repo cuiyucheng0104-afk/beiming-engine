@@ -637,6 +637,79 @@ test('S15-11d 读取冻结风格参照，金标文件或摘要缺失时对账失
   });
 });
 
+test('golden 与 style 基线核对同样校验出片环境，多集合环境不一致或缺失字段一律拒放', async () => {
+  const goldenManifest = readJson(path.join(REPO, GOLDEN_MANIFEST));
+  const goldenCore = goldenManifest.sets['beiming-core'];
+  const [gPlatform, , gArch] = goldenCore.env.os.trim().split(/\s+/);
+  const goldenEnv = { platform: gPlatform, arch: gArch, three: goldenCore.env.three, renderer: goldenCore.renderer };
+  const goldenHashes = legacyPage.getBaselineHashes('beiming-10s', { baseline: 'golden' });
+
+  // 正确环境下，已登记的 golden 基线照常通过
+  assert.deepEqual(
+    legacyPage.verifyBaselineHashes('beiming-10s', goldenHashes, { baseline: 'golden', env: goldenEnv }),
+    { ok: true, mismatched: [], missing: [] },
+  );
+  // 任一环境字段漂移或缺失都必须返回 env-mismatch
+  for (const patch of [{ platform: 'linux' }, { arch: 'x64' }, { three: '0.171.0' }, { renderer: 'GPU-Y' }]) {
+    const r = legacyPage.verifyBaselineHashes('beiming-10s', goldenHashes, { baseline: 'golden', env: { ...goldenEnv, ...patch } });
+    assert.equal(r.ok, false, `golden 漂移未拦住：${JSON.stringify(patch)}`);
+    assert.match(r.reason, /env-mismatch/);
+  }
+  const goldenEmptyEnv = legacyPage.verifyBaselineHashes('beiming-10s', goldenHashes, { baseline: 'golden', env: {} });
+  assert.equal(goldenEmptyEnv.ok, false);
+  assert.match(goldenEmptyEnv.reason, /env-mismatch/);
+
+  const styleRel = 'docs/style-baselines/beiming-original@v1/darwin-metal.json';
+  const styleManifest = readJson(path.join(REPO, styleRel));
+  const [sPlatform, , sArch] = styleManifest.env.os.trim().split(/\s+/);
+  const styleEnv = { platform: sPlatform, arch: sArch, three: styleManifest.env.three, renderer: styleManifest.renderer };
+  const styleHashes = legacyPage.getBaselineHashes('beiming-10s', { baseline: 'style' });
+
+  // 正确环境下，已登记的 style 基线照常通过
+  assert.deepEqual(
+    legacyPage.verifyBaselineHashes('beiming-10s', styleHashes, { baseline: 'style', env: styleEnv }),
+    { ok: true, mismatched: [], missing: [] },
+  );
+  for (const patch of [{ platform: 'linux' }, { arch: 'x64' }, { three: '0.171.0' }, { renderer: 'GPU-Y' }]) {
+    const r = legacyPage.verifyBaselineHashes('beiming-10s', styleHashes, { baseline: 'style', env: { ...styleEnv, ...patch } });
+    assert.equal(r.ok, false, `style 漂移未拦住：${JSON.stringify(patch)}`);
+    assert.match(r.reason, /env-mismatch/);
+  }
+
+  // golden 多集合环境不一致或缺失字段时，一律报错不放行
+  const multiSetCases = [
+    ['多集合 renderer 不一致', (m) => { m.sets['beiming-detail'].renderer = 'GPU-Other'; }],
+    ['多集合 platform 不一致', (m) => { m.sets['beiming-detail'].env.os = 'linux 25.5.0 arm64'; }],
+    ['多集合 arch 不一致', (m) => { m.sets['beiming-detail'].env.os = 'darwin 25.5.0 x64'; }],
+    ['集合缺 renderer', (m) => { delete m.sets['beiming-core'].renderer; }],
+    ['集合缺 env.os', (m) => { delete m.sets['beiming-core'].env.os; }],
+    ['集合 env.os 缺架构段', (m) => { m.sets['beiming-core'].env.os = 'darwin 25.5.0'; }],
+  ];
+  for (const [label, edit] of multiSetCases) {
+    await withGoldenRoot(edit, (repoRoot) => {
+      const r = legacyPage.verifyBaselineHashes('beiming-10s', goldenHashes, { baseline: 'golden', repoRoot, env: goldenEnv });
+      assert.equal(r.ok, false, label);
+      assert.match(r.reason, /bad-baseline/, label);
+    });
+  }
+
+  // style 清单缺失 renderer 或 env.os 畸形时报错
+  for (const [label, edit] of [
+    ['style 缺 renderer', (m) => { delete m.renderer; }],
+    ['style env.os 缺架构段', (m) => { m.env.os = 'darwin 25.5.0'; }],
+  ]) {
+    await withTmp(async (repoRoot) => {
+      const doc = structuredClone(styleManifest);
+      edit(doc);
+      fs.mkdirSync(path.join(repoRoot, path.dirname(styleRel)), { recursive: true });
+      fs.writeFileSync(path.join(repoRoot, styleRel), JSON.stringify(doc));
+      const r = legacyPage.verifyBaselineHashes('beiming-10s', styleHashes, { baseline: 'style', repoRoot, env: styleEnv });
+      assert.equal(r.ok, false, label);
+      assert.match(r.reason, /bad-baseline/, label);
+    });
+  }
+});
+
 test('S15-11c published-baselines.json：三部作品都有实测基线（env 完整、帧表非空、摘要合格式），按自己的记录核对通过', () => {
   const file = path.join(REPO, 'beiming/sources/legacy-page/baselines/published-baselines.json');
   const doc = readJson(file);
