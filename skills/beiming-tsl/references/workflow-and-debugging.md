@@ -58,6 +58,7 @@
 |---|---|---|
 | tsl 全域 | `npm test -- --only offscreen` | 离屏全部测试（ink / kuwahara / toon / idpass / mrt / paper / fog / plates / layers / look / c2d / determinism…，`node tools/run-tests.mjs --list` 看现数） |
 | 引擎层 | `node --test "tests/engine/**/*.test.mjs"` | 改了 engine/ 的 core、form、shade、stage、look、paint、overlay 时 |
+| 显卡上的属性测试 | `node --test tests/offscreen/noise-properties.test.mjs` | 把一批输入喂给 GPU 上的 TSL 函数、读回 32 位结果查必须成立的性质：`noise.js` 的 `pcgh` 与 JS 参考逐位相等（跨机器一致）、`h21` / `vnoise` 值域、种子、格点与连续性，`grade.js` 恒等调色，`color.js` sRGB 往返；改 `noise.js` 等随机源先跑它 |
 | 预览↔出片对拍 | `npm run offscreen:compare` | 同机同帧 PSNR ≥ 50 dB、差 5 级以上像素 ≤ 0.1% |
 | 确定性 | `npm run determinism -- <作品> --renderer offscreen --seams` | 同帧重渲逐字节相同、切点连续 |
 
@@ -69,4 +70,4 @@
 
 ## 6　许可边界
 
-`engine/offscreen/tsl/` 是纯自写宽松许可代码（MIT，REUSE.toml 兜底）；不 import `engine/native/`，不碰 RAEA。从 `cases/vendor/` / `cases/source/` 借方法要写来源头（[docs/rights/licensing.md](../../../docs/rights/licensing.md)）。**本 skill 不引入任何 Shadertoy / GLSL 片段代码**——上游 `gokayfem/shader-skills` 只借鉴了文档组织范式（subject-routing + 自动生成 library-index + 正负 evals），没有复制其 GLSL 内容。
+`engine/offscreen/tsl/` 是纯自写宽松许可代码（MIT，REUSE.toml 兜底）；不 import `engine/native/`，不碰 RAEA。从 `cases/vendor/` / `cases/source/` 借方法要写来源头（[docs/rights/licensing.md](../../../docs/rights/licensing.md)）。**本 skill 不引入任何 Shadertoy / GLSL 片段代码**——上游 `gokayfem/shader-skills` 只借鉴了文档组织范式（subject-routing + 自动生成 library-index + 正负 evals）和「在显卡上跑属性测试」的思路，没有复制其 GLSL 或测试代码。

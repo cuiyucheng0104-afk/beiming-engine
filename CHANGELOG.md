@@ -2,20 +2,25 @@
 
 本文件记录北冥引擎每个版本的变更。格式遵循 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/)。分类标题沿用规范的英文关键字（Added、Changed、Deprecated、Removed、Fixed、Security），方便工具解析；条目用中文。
 
-- 每个合入 main 的改动，在 [Unreleased] 的对应分类下加一条：写清改了什么，以及对作品或 agent 有什么影响。只写已经合入的改动，不写计划。
+- 每个合入 main 的改动写一条：写清改了什么，以及对作品或 agent 有什么影响。只写已经合入的改动，不写计划。**不直接改本文件**，而是在 [changelog.d/](changelog.d/README.md) 新建一个 `<名字>.<分类>.md` 片段，避免并行 PR 都改同一处而冲突；发版时 `node tests/ci/changelog.mjs collect` 把片段并进下面的 [Unreleased]。
 - 会改变《北冥》画面或混音的改动，条目里写明改了哪些镜头、是否只在 4K 生效；接口不兼容的改动在条目开头标「不兼容」。
-- 发布时，把 [Unreleased] 的条目移到新的 `## [X.Y.Z] - YYYY-MM-DD` 下，同步 `package.json` 的 version，提交后打 `vX.Y.Z` 标签。`.github/workflows/release.yml` 会先跑整套 CI，再用本文件的对应段落建一个草稿 Release，人工核对后再发布。步骤见 [tests/ci/README.md](tests/ci/README.md#发布)。
-- 校验：`node tests/ci/changelog.mjs check`，它也是 `node tools/check-all.mjs`（`npm run check`）的一步。
+- 发布时，先跑 `node tests/ci/changelog.mjs collect`，再把 [Unreleased] 的条目移到新的 `## [X.Y.Z] - YYYY-MM-DD` 下，同步 `package.json` 的 version，提交后打 `vX.Y.Z` 标签。`.github/workflows/release.yml` 会先跑整套 CI，再用本文件的对应段落建一个草稿 Release，人工核对后再发布。步骤见 [tests/ci/README.md](tests/ci/README.md#发布)。
+- 校验：`node tests/ci/changelog.mjs check`（一并校验 changelog.d/ 的片段），它也是 `node tools/check-all.mjs`（`npm run check`）的一步。
 
 ## [Unreleased]
 
-这一段汇总从 v1.0 到工业级交付升级完成前的全部变更，按合入顺序归类。升级以 [docs/decisions/2026-11-10-industrial-baseline.md](docs/decisions/2026-11-10-industrial-baseline.md) 的 D01–D13 为准，拆成多个工作包推进，目标是让仓库成为按 A、B、C、D 四条路线组织的技术模版仓库：agent 读完入口文档就能选对路线，按模版建作品，用统一的命令出片；成片先过机器 QA 与人工创作闸门，才标为交付；每个 PR 都有测试、无显卡冒烟出片与 Windows 路径检查把关。各工作包合入时，在下面的分类里追加自己的条目。
+这一段汇总从 v1.0 到工业级交付升级完成前的全部变更，按合入顺序归类。升级以 [docs/decisions/2026-11-10-industrial-baseline.md](docs/decisions/2026-11-10-industrial-baseline.md) 的 D01–D13 为准，拆成多个工作包推进，目标是让仓库成为按 A、B、C、D 四条路线组织的技术模版仓库：agent 读完入口文档就能选对路线，按模版建作品，用统一的命令出片；成片先过机器 QA 与人工创作闸门，才标为交付；每个 PR 都有测试、无显卡冒烟出片与 Windows 路径检查把关。各工作包合入时，在 [changelog.d/](changelog.d/README.md) 写片段，发版前用 `collect` 追加到下面对应分类的末尾（同一批片段在分类内按文件名排序）。
 
 ### Added
-- `engine/audio/bne/`：.bne 参数拟合音效包的确定性解码回放（item #267）：codec.py 是容器编解码（BNE1 magic + LZMA + 量化差分字段，坏包抛 ValueError），render.py 是回放核（纯 numpy + scipy + 标准库、无 torch；单层模态/噪声/点击/峰整形/am 周期调幅与两层+前景原子层的纹理铺满/事件层/M/S 侧声道/活动门控），与冻结试验脚本逐位等价（B03、A05、C02 r19、C05 final-r9 四包回放输出 SHA-256 全同，am 调幅与冻结实现逐位一致）；Node 入口 `npm run audio:bne -- --in|--tex+--evt --out`（48 kHz 立体声 PCM_24，同包同种子逐样本一致）。
+- 新增 Blender 主版本与二进制哈希锁（U9，D15 草案）：`tools/env/spec.json` 登记 `blender` 主锁（5.2.3 LTS，覆盖帧源 / 标准答案机 / 资产工具，各平台可执行文件 SHA-256 标记 `pending-capture` 待真机实采，并保留 4.5.11 / 4.5.16 历史参考待拍板备注）与 `BEIMING_BLENDER` 变量；`tools/env/lib/checks.mjs` 新增 `parseBlenderVersion` 与 `checkBlender`（`blender.runtime`）并接入 `tools/env/doctor.mjs`（默认非阻断，CI 无 Blender 时报 `info` 保持 exit 0，版本漂移或待采哈希报 `warn`，显式损坏 `BEIMING_BLENDER` 或 `blenderRequired: true` 判 `fail`）；同步更新 `docs/ENVIRONMENT.md`、起草 `docs/decisions/2026-11-30-blender-version-lock.md` 并附 `tests/env/blender-lock.test.mjs`。
+- 离屏 TSL 加一组在显卡上跑的属性测试 `tests/offscreen/noise-properties.test.mjs`（输入喂给 GPU、读回 32 位结果查数学性质）：`noise.js` 的整数哈希 `pcgh` 在 5120 个输入（含 0、1、0xFFFFFFFF、2^31 两侧与连续整数）上与 JS 参考逐位相等，这是纸纹、颗粒、墨线抖动跨机器一致的证据；`h21`、`vnoise` 查值域、负坐标、种子、同输入逐字节可复现、格点等于 `h21`、跨格子连续与对 JS 参考的误差；另查 `grade.js` 恒等调色原样通过、`output()` 等于 sRGB 编码，`color.js` 的 sRGB 往返。只加测试，画面不变。
 - 为工艺手册原五章登记 122 张只读数据卡，附跨章出处和逐行覆盖校验，可按主版本读取。
+- 契约三处加项：输出通道契约升 0.3.0-draft，通道登记表加八个可选的光路通道（`diffuseDirect`、`diffuseIndirect`、`glossyDirect`、`glossyIndirect`、`transmissionDirect`、`transmissionIndirect`、`emission`、`environment`，R、G、B，`f32`，场景线性，样本累积），新加 5.11 写 Cycles 的取法，固定通道仍是七个、格式标识不动；场景包契约的材质参数登记表加可选的 `emissionColor`、`emissionStrength`；锁文件契约加可选的 `viewChain`（显示变换的算子链）和不变量 LK15（键必须是 `view` 的键，`view` 里的汇总哈希能由算子链复算）。依赖方只同步到名字与结构定义：参考包结构定义、`beiming/verify/l1.mjs`、`beiming/kernel/patch-apply.mjs`、`beiming/verify/exr` 认新的通道名，核心帧源能力声明不写八个光路通道（帧源接口契约 3.4 的 `outputs` 还不收它们作键，不写就是交不出），场景包读入器 `pack.rs` 放行两个自发光参数（只校验、不着色）；出层、着色、导出器、交付链按算子链出片都还没做；交付链换成算子链之前，锁生成器不得写 `viewChain`（交付链拿单个查找表的哈希比 `view`，会拒收）。
+- Blender 帧源的零件清单升到 `kit-spec/0.2`，多四种形状：`lathe` 车削件、`tube` 管线（可带圆角）、`prism` 棱柱、`sphere` 球；`0.1` 的清单照旧，搭出来的网格不变。新增 `beiming/sources/blender/kit.mjs`：载入清单时先校验写法，不合报 `usage.bad-argument` 并说出是哪一项；另有渲染之前的几何审计 `node beiming/sources/blender/kit.mjs <清单.json>`，不起 Blender 就能查出零件互相穿模、有东西悬空、管线端头没接上。对 agent 的影响：硬表面资产可以用车削和管线搭，写完先跑审计再出片。审计只是读数，不拦装载。载入变严的地方：`parts` 为空、某个零件没有项、尺寸不是有限的数或是负数、材质没登记的清单，以前要到 Blender 里才出错或搭出空物体，现在载入时就拒收。
 - 核心帧源的规模（03B 全机，按实例计 145.8 万个三角形、23 行镜像）：`core-render pack-info --upload N` 在一个进程里逐帧建场景、整理三角形、传上显卡（含加速结构），逐帧报建场景、整理、展开三角形、键、加速结构减 TLAS（含顶点缓冲、键、BLAS 描述、提交与等待）、建 TLAS、上传与每帧打包的毫秒数。场景包的镜像实例改为与原件共用网格与 BLAS（之前平铺成世界坐标的三角形；场景脚本那一路不写镜像位，镜像的副本照旧平铺），内核命中时按物体扩展表的镜像位把几何法线取反，软件求交平铺时换绕序；与平铺版同帧同采样逐像素比，编号层与命中完全相同；深度不逐位相同的像素全在镜像件上（交点改在模型空间求，相对差中位数约 1e-7、最大 4.2e-5），非镜像件逐位相同；判法只看编号层与命中，深度照实记；RTX 5090 上同样逐像素命中一致（深度最大相对差 2.5e-5）。冻结标记升到 1.2.5，苹果 M5 Pro 与 RTX 5090 上回归基线都不变。RTX 5090 上每帧打包（第 1–4 帧中位数）228.2 → 160.6 毫秒。三角形 BLAS 跨上传复用（几何哈希加分组做键），静止件下一帧不再重建；只在一个进程连续上传时起作用，出片链每帧一个进程时用不上。看板「核心对 Cycles」的场景条目可带按显卡的每帧打包读数（`pack`），静态页多一列。读数与量法见 `beiming/sources/core/path/README.md`「03B 全机：打包秒数」。
 - 核心对拍阶梯第 6 级 `beiming/sources/core/chassis/level6.mjs`，降噪与色彩两半各自判，门在阈值文件 `beiming/verify/floor-gate.json` 新加的 `math.level6`（降噪 1e-3、色彩浮点 1e-4、8 位 1 级；这一格的红队签字待复核）。降噪一半照 `oidn-parity.mjs` 的量法（同一降噪器、同一份输入，CPU 加本机显卡），另把核心自己的 `denoiseAlbedo`、`denoiseNormal` 对参考包里 Cycles 的降噪特征逐包记读数（只记不判）。色彩一半拿两种 AgX Medium High Contrast 的做法对 Blender 直出比：交付链现在用的对数整形加 65³ 表在苹果 M5 Pro 上浮点差 2.9e-2、8 位差 8 级，不过门；照 Blender 自带的两张表与分配变换逐个算子做（`comp/lut/bake-agx.mjs` 新加的 `agxChain`、`applyAgxChain`）浮点差 1.9e-5、8 位 0 级，过门，但只是候选。第 6 级判的是交付链真在用的 65³ 表，所以色彩一半记为不过（结论 `blocked-on-contract`）：交付链要换成算子链，锁契约的 `lock.view` 得能钉三样文件，要先改锁契约。交付链没换，作品画面不变；用场景参考镜头的作品，饱和色对 Blender 直出照旧最多差 8 级。另有负对照：把 `post.rs` 的曝光改坏另编一份，帧源出片链的 color 层必须逐字节不变。`bake_agx.py` 新加 `ocio`（浮点直算）与 `chain` 两种活，`direct` 可存 8 位并关掉抖动。核心能力声明里 `denoiseAlbedo` 的说明改成实际的 Cycles 口径，条文 `path/STRUCTURES.md` 写明降噪特征与 Cycles 的五处差、采样图案为什么不照搬。
+- 核心渲染程序材质采样之后继续弹射的射线照 Cycles 从着色点出发（自交测中不抬、测不中抬 `ray_offset`），求交时跳过出发处自己的图元，不再沿几何法线挪开 1e-4 × max(1, |P|)：贴地物体接触线附近的地面不再偏亮。改动全部场景的渲染结果，两台机器的回归基线要重记；内核结构冻结标记升 1.2.7（`Ray` 加 `self_inst`，`self_object`、`self_prim` 接上）。第 2 级「从挪开的射线起点算」「遮挡距离直接拿 hit.t 比」两项负对照改成先把继续弹射的起点改回沿法线挪开、再注入改错，照旧量得出。
+- 核心渲染程序的图案节点生效：场景包的倒角、环境光遮蔽、平滑阶梯、混合四种节点照 Cycles（`svm_bevel`、`svm_ao`、MapRange、MixRGB）在材质求值里求值，倒角换闭包法线，遮蔽经平滑阶梯与混合换底色、金属度、粗糙度；「只查同一个物体」的求交 `trace_local` 有了实现（软件求交一次遍历按物体号过滤，硬件求交从固定起点按距离步进，每步从上一个命中距离之后的下一个 f32 查起）。只有带图案节点的场景包走这段代码（场景特性位 `F_PATTERN`），别的场景渲染结果不变；内核结构冻结标记升 1.2.6。对拍阶梯第 4 级把倒角、遮蔽（l4/d）与镜面地面（l4/e）由只记改判，加形状量具（`beiming/verify/gauges.mjs`：高光 IoU、圆角法线剖面与高光带宽、勾线 IoU，线在阈值文件 `floor-gate.json` 的 `level4` 一段，已由独立复核签字，带保留条件：英伟达显卡的读数要在变基后的源码上重跑，这一段有一条线判不过或负对照判不出，签字作废（已在变基后的源码上重跑：RTX 5090 各条线都过、读数与签字时相同到列出的位数，负对照都判得出，条件成立）；半影宽只记不判）与两项负对照，倒角、遮蔽、镜面地面与 03B 零件另记降噪前后的差距；`chassis/localhits.mjs` 量硬件求交下局部多命中与软件求交的不一致率。
 - 核心帧源起的 `core-render` 进程改由作业看门狗管：作业的墙钟预算 `maxWallMs` 用完时先 SIGTERM、再 SIGKILL 整棵进程树，作业结论报 `timeout.budget`，提示重新提交、不叫人改片子；同一块卡上排队的核心作业与别的作业照常完成。帧源的 `stop` 强杀还在跑的 `core-render`，作业取消、测试失败时不留孤儿进程。
 - 核心帧源作业的准入：渲染请求要带 `budget`（每帧三角形数、每像素采样数、墙钟毫秒三项上限），没带、采样或墙钟超草稿档上限（`SPP_MAX` 64、`WALL_MAX` 10 分钟）或超声明、场景包某一帧的三角形数（`core-render pack-info`）超声明，都在入队之前拒；准入里的 `pack-info` 一次提交总共限 5 秒（`ADMIT_MS`），挂住的程序挡不住服务端。被拒时信封和诊断报 `usage.budget-required`（预算缺项、多项或值不对）或 `contract.over-budget`（超上限或超声明）。
 - 作业调度器新增 `core` 道：草稿档里有核心帧源镜头的渲染作业、片子里有核心镜头的草稿档核验作业走这一道，同一块卡上同时只跑一个，第二个排队，不被终渲抢占；核验作业不要求声明预算，墙钟取档位上限。片子里有核心镜头（不论排在第几个）的终渲档核验作业在入队之前就以 `contract.unsupported-mode` 拒绝，不进这一道：核心帧源在终渲档不出帧，这一档又没有墙钟上限，进了不被抢占的道会没有时限地挡住同卡的终渲。判是不是核心镜头看真正出帧的那一套：镜头写了 `renderer` 时看它（顶层写 three、`renderer` 写 core 的照核心镜头分道、过准入、在终渲档核验入队前拒，诊断的 `at` 指到 `renderer`），和签锁、出片链同一口径。其他道的并发与抢占不变。
@@ -34,6 +39,7 @@
 - `beiming/sources/core/chassis/rerender.mjs` 做场景包同帧同种子两遍的逐位检查（两种求交各两遍，比每个通道、线性颜色与 PNG 的 sha256，并做 EXR 往返），按机器存进 `chassis/rerender/`；苹果 M5 Pro 与 RTX 5090 两份记录与两份显卡上限都已入库，结论是同机同种子用哈希档、跨机用容差档。
 - `beiming/sources/core/chassis/passes-exr.mjs` 把核心 `render-pack --passes` 的出层目录转成多层 EXR（通道名照输出通道契约，`writeExr` 写、`readExr` 读回逐位比）。
 - 核心渲染程序 `core-render info --limits` 输出适配器与设备的上限、特性全文的 JSON；`beiming/sources/core/chassis/limits.mjs` 把它按机器存进 `chassis/limits/`，苹果 M5 Pro（Metal）一份已入库。
+- C 路线新增长镜头与媒介交接指南、OneTake 固定版本考察及原创《校准环》。可重渲平面转三维的匹配版和错位版，也可用独立夹具复测追踪身份误判、瞬移漏报与快门漏采。
 - 题库新增 M4 B19 第 4 级整镜公开题 `42-1`（峡谷吐息整镜）、离线评分器 `evaluate-b19.mjs`、标准答案工程 `solutions/level-4/42-1/film.json` 与 `run-b19.mjs` 9 项逐卡关闭负对照，接入 `exam.mjs`（19 道公开题核验）与 `suite.mjs full-4`（全卷四精确 28 次计分调度），并完成 FX15 M4 技术卡跨题复用涨分实证。
 - 完成峡谷吐息 `film.lock` 全部 25 张技术卡逐张负对照全红验收（公开脱敏清单 `fire-breath/v15-controls.json`），独立复核将 22 张锁内未晋升卡升级为 `measured`（全库 `measured` 达 39 张）并重签 `film.lock`，同步修复生物材质同渲染器切换 `atmo.height-fog` 时的着色器缓存键串扰，附 `m4-v15-promotion.test.mjs`。
 - 题库新增 M4 B18 三道四级垫脚题（`41-1` 线性 HDR 后期链对拍、`41-2` 多段扫掠脊线运动学、`41-3` 指数阻尼吐息粒子闭式重放）、单一公开锁定阈值源 `gates-m4.json`、离线评分器 `evaluate-b18.mjs` 及真实调用 T17–T20 技术卡的标准答案与逐卡负对照，并接入 `exam.mjs`（18 道公开题核验）与 `suite.mjs full-3`（全卷三 26 次计分调度）。
@@ -214,6 +220,7 @@
 - O3 新增 `still.match`，调用方可按灰度误差定位最佳与分离次优帧，并可核验有充分重叠的整像素平移。 (#259)
 - O2 新增 `beat.onset-hit`、`pitch.f0` 和 `av.same-frame`，调用方可复算起音命中及随机基线、独唱基频和逐帧声画同步。 (#253)
 - T21 登记 25 张 M4 后候选卡的来源和对应考题。O11 为 Three 与 Blender 增加独立场景探针入口，并可按镜头配置写入逐帧元数据。C13 增加角色、生物与植被的 388 条挂卡参考及 126 条汇总索引，供选卡和标定时检索。 (#245)
+- 仓库规范检查新增 `render.sine-hash`：拦住新增的正弦哈希（fract 套 sin 乘 43758.5453 一类的大常数，GLSL、WGSL、JS、TS、Rust 都认），这种写法在不同显卡上结果不同，同一段代码会出不同画面；报错提示改用 `engine/offscreen/tsl/noise.js` 或 `engine/look/glsl.js` 的 `HASH_NOISE` 整数哈希。存量 19 个文件（21 处）登记在 `tools/repo-check/rules/render/sine-hash.baseline.json`，只减不增，不改存量代码、不影响现有画面；`cases/`、注释、文档与数据文件不扫。
 
 ### Changed
 - 合规与环境工具共用 Node 参数错误诊断和原样帮助标志检查，保留各命令的参数口径。
@@ -274,7 +281,10 @@
 - 移除根目录的路线跳转页 `ROUTES.md`，三处路线入口统一指向 `routes/README.md`。
 
 ### Fixed
+- 题库成片量测在同一次全幅 `signalstats` 扫描中读取黑帧、冻结、重复与 YDIF 切点。指定裁剪范围时，切点仍在裁剪画面内单独量测。
+- 修复声音命令在外部进程刚启动时收到取消信号可能遗留子进程的问题。封装探针中断时先结束并回收子进程、删除临时目录，再按原退出码退出；清理期间的重复取消合并成一次，不再打断终止与回收。`engine/audio/_env.run` 不再临时替换信号处理器，调用者的处理器对象、显式 `siginterrupt` 重启策略与信号屏蔽字在调用前后不变（第三方处理器的既有语义保留）。
 - 技术卡 C7 的私有覆盖层优先读取 YAML，并兼容旧 JSON。缺少真值时对拍用例明确跳过，暂存区与 CI 拦截公开卡中的私有出处、原包路径、文件摘要和实验室地址。
+- 修复 Metal 离屏分段计时的标记倒退。打点工作组更新计时器自己的缓冲区，渲染资源不参与计时标记。
 - 修复 Metal 离屏分段计时读数全为零的问题。时间戳标记会提交一个不读写资源的计算工作组，从而保留 GPU 计时记录。
 - 片子里有核心镜头（`entry` 是场景包目录）时，核验作业在 L1 读镜头代码时把目录当文件读、报 EISDIR 失败；目录现在不读。
 

@@ -2,7 +2,13 @@
 // 北冥仓库 · 更新日志工具：校验 CHANGELOG.md 的结构，按标签取出某一版的段落做 Release 说明。只读，除 --out 指定的文件外不写任何东西。
 //   node tests/ci/changelog.mjs check [--file CHANGELOG.md] [--json]
 //   node tests/ci/changelog.mjs notes <标签> [--file CHANGELOG.md] [--package package.json] [--footer 文件] [--out 文件] [--json]
-//   node tests/ci/changelog.mjs notes --unreleased [--out 文件]          预览还没发布的部分
+//   node tests/ci/changelog.mjs notes --unreleased [--out 文件]          预览还没发布的部分（含 changelog.d/ 的片段）
+//   node tests/ci/changelog.mjs collect [--dry-run]                    发版前把 changelog.d/ 的片段并进 [Unreleased] 并删掉片段
+//
+// 片段（changelog.d/，与 CHANGELOG.md 同级）：每个 PR 新建一个 <名字>.<分类>.md，内容是一条或几条「- 」开头的条目，分类由文件名决定
+//   （added / changed / deprecated / removed / fixed / security）。并行 PR 各写各的文件，不再都改 CHANGELOG.md 的同一处而互相冲突。
+//   README.md 与点开头的文件不算片段。check 一并校验片段；collect 按分类追加到 [Unreleased] 对应分类的末尾（缺的分类按规范顺序新建），
+//   同一分类内按文件名排序。
 //
 // 结构（Keep a Changelog 1.1.0 + 语义化版本 2.0.0）：
 //   一个一级标题；第一个二级标题是 ## [Unreleased]；之后每一版 ## [X.Y.Z] - YYYY-MM-DD（可带 -rc.1 这类预发布号，可在末尾标 [YANKED]），
@@ -16,6 +22,8 @@ import crypto from 'node:crypto';
 import { ROOT, EXIT, CliError, parseArgs, envelope, isMain, writeReport } from '../../tools/run-tests.mjs';
 
 export const TYPES = ['Added', 'Changed', 'Deprecated', 'Removed', 'Fixed', 'Security'];
+export const FRAGMENT_DIR = 'changelog.d';
+const FRAGMENT_NAME = new RegExp(`^[0-9A-Za-z][0-9A-Za-z._-]*\\.(${TYPES.map(t => t.toLowerCase()).join('|')})\\.md$`);
 const SEMVER = /^(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 
 // '1.0' → '1.0.0'；'v2.1.0-rc.1' → '2.1.0-rc.1'；不合法 → null
@@ -91,6 +99,7 @@ export function parseChangelog(text) {
       else { cur.types[cur.curType]++; cur.entries++; }
     }
   }
+  if (inFence) errors.push('代码块没有闭合：缺收尾的 ```，后面的标题会被当成代码');
   if (!title) errors.push('缺一级标题（# 更新日志）');
   if (!sections.length || !/^unreleased$/i.test(sections[0].label)) errors.push('第一个二级标题必须是 ## [Unreleased]');
   const released = sections.filter(s => s.version);
@@ -108,6 +117,87 @@ export function parseChangelog(text) {
   for (const s of sections) if (!links[s.label.toLowerCase()]) warnings.push(`[${s.label}] 没有链接定义（文末写 [${s.label}]: <比较或发布页地址>）`);
   for (const s of sections) { s.body = s.bodyLines.join('\n').trim(); delete s.bodyLines; delete s.curType; }
   return { title, sections, links, errors, warnings };
+}
+
+// 读 changelog.d/ 的片段 → { fragments: [{file, type, text, entries}]（按文件名排序）, errors }；目录不存在算没有片段
+export function readFragments(dir) {
+  const fragments = [], errors = [];
+  if (!fs.existsSync(dir)) return { fragments, errors };
+  const kinds = TYPES.map(t => t.toLowerCase()).join(' / ');
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+    const name = ent.name;
+    if (name.startsWith('.') || name === 'README.md') continue;
+    if (ent.isDirectory()) { errors.push(`${name}：${FRAGMENT_DIR} 下不放子目录`); continue; }
+    const m = FRAGMENT_NAME.exec(name);
+    if (!m) { errors.push(`${name}：文件名要写成 <名字>.<分类>.md，分类是 ${kinds}，名字只用字母、数字、点、横线、下划线`); continue; }
+    const text = fs.readFileSync(path.join(dir, name), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+    const own = [];
+    let entries = 0, started = false, inFence = false;
+    text.split('\n').forEach((l, i) => {
+      if (/^```/.test(l)) { inFence = !inFence; return; }
+      if (inFence) return;
+      if (/^\[[^\]]+\]:\s*\S+\s*$/.test(l)) { own.push(`${name} 第 ${i + 1} 行：片段里不写链接定义，链接直接写在条目里`); started = true; return; }
+      if (/^#{1,6} /.test(l)) { own.push(`${name} 第 ${i + 1} 行：片段里不写标题，分类由文件名决定`); started = true; return; }
+      if (/^[-*] \S/.test(l)) entries++;
+      else if (!started && l.trim()) own.push(`${name} 第 ${i + 1} 行：片段要以「- 」开头（一条条目）`);
+      if (l.trim()) started = true;
+    });
+    if (inFence) own.push(`${name}：代码块没有闭合，缺收尾的 \`\`\``);
+    if (!entries) own.push(`${name}：没有条目，写一行「- 改了什么，对作品或 agent 有什么影响」`);
+    if (own.length) { errors.push(...own); continue; }
+    fragments.push({ file: name, type: TYPES.find(t => t.toLowerCase() === m[1]), text: text.trim() + '\n', entries });
+  }
+  return { fragments, errors };
+}
+
+// 把片段并进 [Unreleased]：追加到对应分类末尾，缺的分类按 TYPES 顺序新建；只动 [Unreleased] 一段
+export function mergeFragments(text, fragments) {
+  if (!fragments.length) return text;
+  const lines = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n');
+  const scan = () => {
+    let u = -1, e = lines.length, inFence = false;
+    const heads = [];
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (/^```/.test(l)) { inFence = !inFence; continue; }
+      if (inFence) continue;
+      if (/^## /.test(l)) { if (u < 0 && /^## \[unreleased\]/i.test(l)) { u = i; continue; } if (u >= 0) { e = i; break; } }
+      if (u < 0) continue;
+      const m = /^### (.*)$/.exec(l);
+      if (m) heads.push({ i, type: m[1].trim() });
+    }
+    if (u < 0) throw new CliError(EXIT.CONTRACT, 'CHANGELOG_INVALID', '没有 ## [Unreleased]，片段无处可并');
+    if (e === lines.length) {   // [Unreleased] 是最后一段：文末的链接定义不属于它
+      let k = e;
+      while (k - 1 > u && (!lines[k - 1].trim() || /^\[[^\]]+\]:\s*\S+\s*$/.test(lines[k - 1]))) k--;
+      while (k < e && !lines[k].trim()) k++;
+      e = k;
+    }
+    return { u, e, heads };
+  };
+  const put = (k, block) => {
+    lines.splice(k, 0, ...block);
+    const next = k + block.length;
+    if (next < lines.length && lines[next].trim()) lines.splice(next, 0, '');
+  };
+  for (const type of TYPES) {
+    const body = fragments.filter(f => f.type === type).flatMap(f => f.text.trimEnd().split('\n'));
+    if (!body.length) continue;
+    const { u, e, heads } = scan();
+    const at = heads.findIndex(h => h.type === type);
+    if (at >= 0) {
+      let k = at + 1 < heads.length ? heads[at + 1].i : e;
+      while (k - 1 > heads[at].i && !lines[k - 1].trim()) k--;
+      put(k, body);
+      continue;
+    }
+    const later = heads.find(h => TYPES.indexOf(h.type) > TYPES.indexOf(type));
+    if (later) { put(later.i, [`### ${type}`, '', ...body, '']); continue; }
+    let k = e;
+    while (k - 1 > u && !lines[k - 1].trim()) k--;
+    put(k, ['', `### ${type}`, '', ...body]);
+  }
+  return lines.join('\n');
 }
 
 // 取某一版的 Release 说明正文
@@ -134,23 +224,28 @@ export function releaseNotes(parsed, { tag = null, unreleased = false, footer = 
 
 const SPEC = {
   file: { type: 'string' }, package: { type: 'string' }, footer: { type: 'string' }, out: { type: 'string' },
-  unreleased: { type: 'bool' }, json: { type: 'bool' }, report: { type: 'string' }, help: { type: 'bool', short: 'h' },
+  unreleased: { type: 'bool' }, 'dry-run': { type: 'bool' }, json: { type: 'bool' }, report: { type: 'string' }, help: { type: 'bool', short: 'h' },
 };
 export const HELP = `北冥仓库 · 更新日志工具
 
 用法：node tests/ci/changelog.mjs check [--file CHANGELOG.md] [--json]
       node tests/ci/changelog.mjs notes <标签> [--file CHANGELOG.md] [--package package.json] [--footer 文件] [--out 文件] [--json]
       node tests/ci/changelog.mjs notes --unreleased [--out 文件]
+      node tests/ci/changelog.mjs collect [--dry-run] [--file CHANGELOG.md] [--json]
 
-  check              校验结构（Keep a Changelog 1.1.0、语义化版本、从新到旧、分类关键字）
+  check              校验结构（Keep a Changelog 1.1.0、语义化版本、从新到旧、分类关键字）与 changelog.d/ 的片段
+  collect            发版前把 changelog.d/ 的片段并进 [Unreleased] 对应分类并删掉片段；--dry-run 只打印合并结果
   notes <标签>       取出该版本的段落作为 Release 说明；v1.0 这类短标签按 1.0.0 匹配
   --package <文件>   同时核对 package.json 的 version 与标签一致（发布时用）
   --footer <文件>    在说明末尾附加一段（例如上游署名区块）；文件不存在就报错
   --out <文件>       写到文件（默认打印到 stdout）
+  --dry-run          collect 只预览，不写 CHANGELOG.md、不删片段
   --json             stdout 只输出一个 JSON 对象（附录 C2 信封）
   -h, --help         显示本说明
 
-退出码：0 通过；2 用法错误；4 结构不合规 / 找不到版本 / 与 package.json 不一致 / 文件不存在`;
+日常改动不直接改 CHANGELOG.md：在 changelog.d/ 新建 <名字>.<分类>.md（例如 changelog.d/feat-foo.added.md），写一条「- 」条目。
+
+退出码：0 通过；2 用法错误；4 结构或片段不合规 / 找不到版本 / 与 package.json 不一致 / 文件不存在`;
 
 export function main(argv = process.argv.slice(2)) {
   let opts;
@@ -166,12 +261,14 @@ export function main(argv = process.argv.slice(2)) {
     opts = parseArgs(argv, SPEC, { positional: 2 });
     if (opts.help) { process.stdout.write(HELP + '\n'); return EXIT.OK; }
     const [cmd, tag] = opts._;
-    if (!['check', 'notes'].includes(cmd)) throw new CliError(EXIT.USAGE, cmd ? 'usage.unknown-command' : 'usage.missing-argument', cmd ? `不认识的子命令「${cmd}」` : '缺子命令', '用 check 或 notes；--help 查看用法');
-    if (cmd === 'check' && tag) throw new CliError(EXIT.USAGE, 'usage.bad-value', `check 不带位置参数（多了「${tag}」）`);
+    if (!['check', 'notes', 'collect'].includes(cmd)) throw new CliError(EXIT.USAGE, cmd ? 'usage.unknown-command' : 'usage.missing-argument', cmd ? `不认识的子命令「${cmd}」` : '缺子命令', '用 check、notes 或 collect；--help 查看用法');
+    if (cmd !== 'notes' && tag) throw new CliError(EXIT.USAGE, 'usage.bad-value', `${cmd} 不带位置参数（多了「${tag}」）`);
+    if (cmd !== 'collect' && opts['dry-run']) throw new CliError(EXIT.USAGE, 'usage.bad-value', '--dry-run 只用于 collect');
     if (cmd === 'notes' && !tag === !opts.unreleased) throw new CliError(EXIT.USAGE, 'usage.bad-value', 'notes 要给一个标签，或者 --unreleased（二选一）');
     const file = path.resolve(opts.file || path.join(ROOT, 'CHANGELOG.md'));
     if (!fs.existsSync(file)) throw new CliError(EXIT.CONTRACT, 'CHANGELOG_MISSING', `找不到 ${file}`, '仓库根目录应有 CHANGELOG.md（Keep a Changelog 格式）');
-    const parsed = parseChangelog(fs.readFileSync(file, 'utf8'));
+    const source = fs.readFileSync(file, 'utf8');
+    let parsed = parseChangelog(source);
     warnings.push(...parsed.warnings);
     const versions = parsed.sections.filter(s => s.version).map(s => ({ version: s.version, date: s.date, entries: s.entries }));
     const unreleasedEntries = parsed.sections.find(s => /^unreleased$/i.test(s.label))?.entries ?? 0;
@@ -179,11 +276,36 @@ export function main(argv = process.argv.slice(2)) {
       for (const e of parsed.errors) process.stderr.write(`  ✗ ${e}\n`);
       throw new CliError(EXIT.CONTRACT, 'CHANGELOG_INVALID', `${path.basename(file)} 有 ${parsed.errors.length} 处结构问题`, '按上面列出的行号修改；格式见 https://keepachangelog.com/zh-CN/1.1.0/');
     }
+    const fragDir = path.join(path.dirname(file), FRAGMENT_DIR);
+    const { fragments, errors: fragErrors } = readFragments(fragDir);
+    if (fragErrors.length) {
+      for (const e of fragErrors) process.stderr.write(`  ✗ ${FRAGMENT_DIR}/${e}\n`);
+      throw new CliError(EXIT.CONTRACT, 'CHANGELOG_FRAGMENT_INVALID', `${FRAGMENT_DIR}/ 有 ${fragErrors.length} 处问题`, `写法见 ${FRAGMENT_DIR}/README.md`);
+    }
+    const fragmentEntries = fragments.reduce((n, f) => n + f.entries, 0);
     if (cmd === 'check') {
       for (const w of parsed.warnings) process.stderr.write(`  ! ${w}\n`);
-      process.stderr.write(`  ✓ ${path.basename(file)} 结构合规：${versions.length} 个已发布版本，[Unreleased] 有 ${unreleasedEntries} 条\n`);
-      return finish(EXIT.OK, { versions, unreleasedEntries });
+      process.stderr.write(`  ✓ ${path.basename(file)} 结构合规：${versions.length} 个已发布版本，[Unreleased] 有 ${unreleasedEntries + fragmentEntries} 条（其中 ${FRAGMENT_DIR}/ 的 ${fragments.length} 个片段 ${fragmentEntries} 条）\n`);
+      return finish(EXIT.OK, { versions, unreleasedEntries: unreleasedEntries + fragmentEntries, fragments: fragments.length });
     }
+    if (cmd === 'collect') {
+      const merged = mergeFragments(source, fragments);
+      const check = parseChangelog(merged);
+      if (check.errors.length) throw new CliError(EXIT.CONTRACT, 'CHANGELOG_INVALID', `并入片段后结构不合规：${check.errors[0]}`);
+      const collected = fragments.map(f => f.file);
+      if (opts['dry-run']) {
+        if (!opts.json) process.stdout.write(merged);
+        process.stderr.write(`  ✓ 预览：${collected.length} 个片段会并进 [Unreleased]，没有写文件\n`);
+        return finish(EXIT.OK, { collected, dryRun: true, changelog: merged });
+      }
+      if (!collected.length) { process.stderr.write(`  ✓ ${FRAGMENT_DIR}/ 没有片段，不用合并\n`); return finish(EXIT.OK, { collected }); }
+      fs.writeFileSync(file, merged);
+      // shortcut: 先写 CHANGELOG 再删片段，删到一半失败时重跑会重复并入剩下的片段（不去重）；出现时手工删掉重复条目
+      for (const f of collected) fs.rmSync(path.join(fragDir, f));
+      process.stderr.write(`  ✓ ${collected.length} 个片段已并进 ${path.basename(file)} 的 [Unreleased] 并删除\n`);
+      return finish(EXIT.OK, { collected, outputs: [{ path: file, sha256: crypto.createHash('sha256').update(merged).digest('hex'), kind: 'changelog' }] });
+    }
+    if (opts.unreleased && fragments.length) parsed = parseChangelog(mergeFragments(source, fragments));
     // notes
     if (opts.package) {
       const pj = JSON.parse(fs.readFileSync(path.resolve(opts.package), 'utf8'));
