@@ -73,7 +73,7 @@ const safeInt = (v, at, min = 0) => {
 const calendarDay = (v, at) => (isCalendarDate(v) ? v : bad(`${at} 必须是合法的 YYYY-MM-DD 日期`, RangeError));
 const oneOf = (v, choices, at) => (choices.includes(v) ? v : bad(`${at} 只能是 ${choices.join(' / ')}`, RangeError));
 
-function freezeDeep(value) {
+export function freezeDeep(value) {
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return Object.freeze(value.map(freezeDeep));
   const out = {};
@@ -105,7 +105,7 @@ function dateFromDayNumber(z) {
 }
 
 /** 解析并校验 ISO-8601 时间戳（必须含时区 Z 或 ±HH:MM），返回纳秒级纪元时刻与日期前缀。 */
-function parseIsoTimestamp(value, at) {
+export function parseIsoTimestamp(value, at) {
   if (typeof value !== 'string' || !value.isWellFormed()) bad(`${at} 必须是 ISO-8601 时间戳字符串`);
   const m = ISO_TS_RE.exec(value);
   if (!m) bad(`${at} 必须是带时区的 ISO-8601 时间戳（如 2026-11-23T10:00:00Z）`, RangeError);
@@ -125,11 +125,11 @@ function parseIsoTimestamp(value, at) {
   return { raw: value, datePart, epochNs: totalSec * 1_000_000_000n + nanos };
 }
 
-function sha256Hex(input) {
+export function sha256Hex(input) {
   return createHash('sha256').update(input).digest('hex');
 }
 
-function seededBool(seed, index, salt = 'blind') {
+export function seededBool(seed, index, salt = 'blind') {
   const digest = createHash('sha256').update(`${String(seed)}\0${salt}\0${index}`).digest();
   return (digest.readUInt32BE(0) & 1) === 1;
 }
@@ -146,7 +146,7 @@ function normalizeSeed(seed, fallback) {
 
 const hasPrivateMarker = (s) => scanQuestionLeaks(String(s)).some((l) => l.code !== 'local-path');
 
-function safeDecodePercentOnce(str) {
+export function safeDecodePercentOnce(str) {
   try {
     return decodeURIComponent(str);
   } catch {
@@ -238,14 +238,14 @@ export function checkSafeMediaUrl(url, at = 'mediaUrl') {
   return url;
 }
 
-function ensureRegularTarget(filePath, what) {
+export function ensureRegularTarget(filePath, what) {
   const st = fs.lstatSync(filePath, { throwIfNoEntry: false });
   if (st && (st.isSymbolicLink() || !st.isFile())) {
     bad(`${what}目标文件必须是普通文件（不接受软链接或目录）`);
   }
 }
 
-function hasDuplicateJsonKeys(raw) {
+export function hasDuplicateJsonKeys(raw) {
   const open = [];
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw.charCodeAt(i);
@@ -269,7 +269,7 @@ function hasDuplicateJsonKeys(raw) {
   return false;
 }
 
-function checkControlledDir(dir, what) {
+export function checkControlledDir(dir, what) {
   nonEmptyText(dir, `${what}目录`);
   if (hasPrivateMarker(dir)) bad(`${what}目录路径含有私有标记，拒绝读写`);
   const resolved = path.resolve(dir);
@@ -1351,11 +1351,11 @@ function normalizeReviewerChoice(rawChoice, sourceA, sourceB, at) {
   bad(`${at} 只能是 'A'、'B'、'tie' 或该组候选的 source 名`);
 }
 
-function normalizeLeakText(s) {
+export function normalizeLeakText(s) {
   return String(s).normalize('NFKC').replace(/\p{Cf}/gu, '').toLowerCase();
 }
 
-function expandLeakVariants(value) {
+export function expandLeakVariants(value) {
   const str = String(value);
   const variants = [str];
   let cur = str;
@@ -1372,7 +1372,7 @@ function expandLeakVariants(value) {
   return extra.length ? [...variants, ...extra] : variants;
 }
 
-function checkZeroBlindLeak(value, sensitiveTokens, at) {
+export function checkZeroBlindLeak(value, sensitiveTokens, at) {
   if (value === null || value === undefined) return;
   for (const variant of expandLeakVariants(value)) {
     const lower = normalizeLeakText(variant);
@@ -1758,7 +1758,7 @@ export function renderBlindPageHtml(publicSessionInput) {
 `.html;
 }
 
-function normalizeVotes(votesInput, expectedPairIds) {
+export function normalizeVotes(votesInput, expectedPairIds) {
   const expectedSet = new Set(expectedPairIds);
   const voteMap = new Map();
   if (Array.isArray(votesInput)) {
