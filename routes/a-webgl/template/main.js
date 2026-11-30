@@ -62,7 +62,7 @@ for (const s of FILM.shots) {
   const mod = await import(new URL(s.module, import.meta.url).href);
   const shot = await mod.build({ shot: s, fps: FPS, DW, DH, K, preset, mixLook, sun, eventFrame });
   const tuned = { ...shot, look: t => (window.__LOOKDEV ? mergeParams(shot.look(t), window.__LOOKDEV) : shot.look(t)) };
-  shots.push({ at: s.in / FPS, spec: s, shot: animatic ? draft(tuned) : tuned });
+  shots.push({ in: s.in, out: s.out, id: s.id, shot: animatic ? draft(tuned) : tuned });
 }
 // 动态预演：同一条时间轴、同样的镜头，关掉笔触、纸纹与颗粒（快、也不让人把预演当成终版画面）
 function draft(shot) { return { ...shot, look: t => ({ ...shot.look(t), kuwahara: false, paper: { strength: 0.04 }, grain: 0 }) }; }
@@ -139,7 +139,7 @@ function drawTimebar(ctx, f) {
 window.TIMELINE = { fps: FPS, frameCount: N, shots: FILM.shots.map(({ id, in: a, out: b }) => ({ id, in: a, out: b })), events: [...EV.values()] };
 await film.run({
   dur: N / FPS, fps: FPS, post: sil ? silPost : look, debug: q.get('dbg'),
-  shots: shots.map(({ at, shot }) => ({ at, shot })),
+  shots: shots.map(({ in: inFrame, out, id, shot }) => ({ in: inFrame, out, id, shot })),
   draw: (ctx, t) => { const f = frameOf(t, FPS); if (!sil) drawText(ctx, f); if (animatic) drawTimebar(ctx, f); if (q.has('guides')) drawGuides(ctx, t); },
   texts,
   warm: [0, ...FILM.shots.map(s => (s.in + s.out) / 2 / FPS), eventFrame('sun-break') / FPS, (N - 1) / FPS],

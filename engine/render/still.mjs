@@ -23,7 +23,7 @@ import { environment, baseRecord, writeRecord, sha256, repoPath, selfCheck } fro
 import { readFilm } from './lib/film.mjs';
 import { checkTexts } from './lib/contract.mjs';
 import { resolveOutputSpec, decideFps } from './video.mjs';
-import { captureGpuFrame } from './lib/yuv.mjs';
+import { captureGpuFrame, shotLock } from './lib/yuv.mjs';
 import { defaultStateFile, ensureDaemon, requestDaemon } from './daemon.mjs';
 
 export const command = renderCommand({
@@ -155,7 +155,7 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
       const s0 = Date.now();
       const where = p.frame !== null ? `第 ${p.frame} 帧（t=${t.toFixed(4)}s）` : `t=${p.label}s`;
       const res = await requestDaemon(d, '/render', {
-        ...baseSpec, t, format: p.format, quality: opts.quality, samples, shutter, fps, settle, where, texts: Boolean(texts),
+        ...baseSpec, t, lock: shotLock({ frame: p.frame, start: t, fps, pageFps: probeRes.contract.pageFps }), format: p.format, quality: opts.quality, samples, shutter, fps, settle, where, texts: Boolean(texts),
       }, { signal });
       const img = Buffer.from(res.imgB64, 'base64');
       const file = path.join(outDir, p.name), tmp = `${file}.partial`;
@@ -195,6 +195,7 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
     if (samples > 1) {
       img = await captureGpuFrame(f, t, {
         w, h, format: p.format, quality: opts.quality, samples, shutter, fps: motionFps, dur: f.contract.dur,
+        lock: shotLock({ frame: p.frame, start: t, fps: motionFps, pageFps: f.contract.pageFps }),
         timeoutMs: frameTimeoutMs, settle, where, signal,
       });
     } else {

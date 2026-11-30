@@ -427,7 +427,7 @@ export const NEGATIVE = [
   },
   {
     name: '夹取：宿主没把用户值乘 3（夹到的是三个分量之和）',
-    inject: { file: 'path/src/main.rs', from: 'let times3 = |v: f32| if v == 0.0 { 0.0 } else { v * 3.0 };', to: 'let times3 = |v: f32| if v == 0.0 { 0.0 } else { v };' },
+    inject: { file: 'path/src/main.rs', from: 'sample_clamp_direct: real("--clamp-direct", self.clamp_direct, 0.0, 1e8, 0.0)? * 3.0,', to: 'sample_clamp_direct: real("--clamp-direct", self.clamp_direct, 0.0, 1e8, 0.0)?,' },
     run: bin => clampCases(bin, ['mirrorDirectWhite', 'mirrorDirectColored']).cases,
   },
   {

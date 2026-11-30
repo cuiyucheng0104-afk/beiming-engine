@@ -541,6 +541,137 @@ test('未开守护进程时：--daemon <不存在socket> 报 env.daemon-unavaila
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('device.lost 仅标记不健康，清理与重置计数收敛在 resetDevice：不并发释放正在执行的宿主且单次丢失只计 1 次', { timeout: 30000 }, async () => {
+  const dir = tmp();
+  const sock = ipcPath(dir, 'lost-race');
+  try {
+    let deviceSeq = 0;
+    let triggerLost = null;
+    let disposedHosts = 0;
+    let disposedDuringJob = null;
+    const mockGpu = { THREE: {}, TSL: {} };
+    const makeDevice = () => {
+      const id = ++deviceSeq;
+      let lostResolve;
+      const lost = new Promise(r => { lostResolve = r; });
+      triggerLost = msg => lostResolve({ reason: 'unknown', message: msg });
+      return {
+        id,
+        lost,
+        adapterInfo: { vendor: 'mock', architecture: null, description: `mock-${id}` },
+        addEventListener() {},
+        removeEventListener() {},
+        destroy() {},
+      };
+    };
+    const fakeCreateHost = async ({ device, width, height, fps }) => {
+      const host = {
+        device, width, height, fps,
+        disposed: false,
+        isFaulted: () => false,
+        async load(file) { return { file, render() {}, dispose() {} }; },
+        dispose() {
+          this.disposed = true;
+          disposedHosts++;
+        },
+      };
+      return host;
+    };
+    let callCount = 0;
+    const srv = await createDaemonServer({
+      socketPath: sock,
+      idleTimeoutSec: 0,
+      maxCachedWorks: 2,
+      loadGpuFn: async () => mockGpu,
+      requestDeviceFn: async () => makeDevice(),
+      createHostFn: fakeCreateHost,
+      execJobFn: async ({ method, host }) => {
+        callCount++;
+        if (callCount === 1) {
+          triggerLost('mid-job device lost');
+          await new Promise(r => setImmediate(r));
+          disposedDuringJob = host.disposed;
+          const err = new Error('GPU 设备丢失');
+          err.code = 'failure.gpu';
+          throw err;
+        }
+        return { data: { method, deviceId: host.device.id }, outputs: [], warnings: [], humanLines: [] };
+      },
+    });
+    try {
+      const f = join(ROOT, WORK);
+      // 1. 作业执行期间触发 device.lost：回调不得提前销毁在用宿主，且重置计数只增 1 次
+      const r1 = await sendDaemonRequest(sock, 'probe', { file: f, width: 320, height: 180, fps: 24, query: '' });
+      assert.equal(r1.ok, false);
+      assert.equal(r1.error.code, 'failure.gpu');
+      assert.equal(disposedDuringJob, false, 'device.lost 回调不得在作业执行期间提前释放正在使用的宿主');
+      assert.equal(disposedHosts, 1, '失效宿主应在 resetDevice 时恰好释放 1 次');
+      const st1 = await sendDaemonRequest(sock, 'stats', {});
+      assert.equal(st1.data.deviceResets, 1, '单次设备丢失只应计 1 次 deviceResets');
+
+      // 2. 下次请求自动重建新设备，重置计数保持 1
+      const r2 = await sendDaemonRequest(sock, 'probe', { file: f, width: 320, height: 180, fps: 24, query: '' });
+      assert.equal(r2.ok, true, JSON.stringify(r2.error));
+      assert.equal(r2.data.deviceId, 2);
+      assert.equal((await sendDaemonRequest(sock, 'stats', {})).data.deviceResets, 1);
+
+      // 3. 空闲期间触发 device.lost：下次请求重建新设备后累计计数应恰好为 2（而非 4）
+      triggerLost('idle device lost');
+      await new Promise(r => setImmediate(r));
+      const r3 = await sendDaemonRequest(sock, 'probe', { file: f, width: 320, height: 180, fps: 24, query: '' });
+      assert.equal(r3.ok, true, JSON.stringify(r3.error));
+      assert.equal(r3.data.deviceId, 3);
+      assert.equal(disposedHosts, 2);
+      assert.equal((await sendDaemonRequest(sock, 'stats', {})).data.deviceResets, 2, '空闲期设备丢失也只应计 1 次 deviceResets');
+    } finally {
+      await srv.close();
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('close() 遇到不回 FIN 的挂起客户端：短宽限后强制断开残留连接，正常释放运行时并清理 socket', { timeout: 15000 }, async () => {
+  const dir = tmp();
+  const sock = ipcPath(dir, 'hung-client');
+  let client = null;
+  let srv = null;
+  try {
+    let disposed = 0;
+    const rt = {
+      ...mockRuntime(),
+      dispose() { disposed++; },
+    };
+    srv = await createDaemonServer({ socketPath: sock, idleTimeoutSec: 0, runtime: rt });
+    client = net.createConnection({ path: sock, allowHalfOpen: true });
+    client.setEncoding('utf8');
+    await new Promise((resolve, reject) => {
+      client.once('error', reject);
+      client.once('connect', () => {
+        client.write(JSON.stringify({ id: 1, method: 'stats', params: {} }) + '\n');
+      });
+      let buf = '';
+      client.on('data', chunk => {
+        buf += chunk;
+        if (buf.includes('\n')) resolve();
+      });
+    });
+    client.pause();
+
+    let timedOut = false;
+    const closePromise = srv.close();
+    await Promise.race([
+      closePromise,
+      new Promise(r => setTimeout(() => { timedOut = true; r(); }, 1500)),
+    ]);
+    assert.equal(timedOut, false, '客户端挂起不回 FIN 时 close() 不得永久阻塞');
+    assert.equal(disposed, 1, 'close() 完成后必须调用 runtime.dispose()');
+    if (!IS_WIN) assert.equal(existsSync(sock), false, 'close() 完成后必须清理 socket 文件');
+  } finally {
+    client?.destroy();
+    if (srv) await srv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ───────────────────────── 真实 GPU 端到端回归 ─────────────────────────
 
 const probeGpu = spawnSync(process.execPath, ['--input-type=module', '-e',

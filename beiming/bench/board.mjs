@@ -40,7 +40,8 @@ const SCORED = ['pass', 'fail', 'error', 'timeout', 'failed', 'expected-fail'];
 const CARD_STATUS = { read: 'read-only', 'read-only': 'read-only', candidate: 'candidate', reproduced: 'reproduced', measured: 'verified', verified: 'verified', 'film-verified': 'production-proven', 'production-proven': 'production-proven' };
 const STATUS_ORDER = ['read-only', 'candidate', 'reproduced', 'verified', 'production-proven'];
 const RULERS = ['noise.residual', 'clip.highlight-ratio', 'alias.edge'];
-const INPUT_KEYS = ['asOf', 'questions', 'results', 'cards', 'sourceCapabilities', 'ledger', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'priors', 'packParity', 'harvest', 'history', 'scoreboardMetric', 'frameMeta', 'coreVsCycles', 'maskHiddenIds'];
+const MASKED_HIDDEN_ID_RE = /^hidden-L[1-9]\d*-[1-9]\d*$/;
+const INPUT_KEYS = ['asOf', 'questions', 'results', 'cards', 'sourceCapabilities', 'ledger', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'priors', 'packParity', 'harvest', 'history', 'historyIdentities', 'scoreboardMetric', 'frameMeta', 'coreVsCycles', 'maskHiddenIds'];
 
 /* ---------------- 入参门禁 ---------------- */
 
@@ -142,6 +143,28 @@ function unique(items, key, at) {
 }
 
 const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+/** 按等级升序、题号码点升序为隐藏题分配稳定匿名编号（供看板与套卷共用）。 */
+export function buildHiddenIdMap(items) {
+  const seen = new Map();
+  for (const item of items) {
+    const isHidden = item?.hidden === true || item?.visibility === 'hidden' || item?.flags?.hidden === true;
+    const id = item?.questionId ?? item?.id;
+    const level = item?.level;
+    if (isHidden && typeof id === 'string' && Number.isInteger(level) && !seen.has(id)) {
+      seen.set(id, { id, level });
+    }
+  }
+  const sorted = [...seen.values()].sort((a, b) => a.level - b.level || cmp(a.id, b.id));
+  const perLevel = new Map();
+  const map = new Map();
+  for (const { id, level } of sorted) {
+    const seq = (perLevel.get(level) ?? 0) + 1;
+    perLevel.set(level, seq);
+    map.set(id, `hidden-L${level}-${seq}`);
+  }
+  return map;
+}
 const tupleKey = (...parts) => parts.map((p) => `${String(p).length}:${String(p)}`).join('|');
 const div = (a, b) => (b ? a / b : null);
 function mean(values) {
@@ -301,9 +324,50 @@ function readHistory(input, at) {
   }), 'asOf', at);
 }
 
+function readHistoryIdentities(input) {
+  const retiredHidden = [];
+  const publicIds = new Set();
+  const seenHidden = new Set();
+  for (const [i, raw] of list(input, '/historyIdentities').entries()) {
+    const at = `/historyIdentities/${i}`;
+    const item = obj(raw, at);
+    const id = text(item.questionId ?? item.id, `${at}/questionId`);
+    const hidden = [flag(item.hidden, `${at}/hidden`), item.visibility === 'hidden'].includes(true);
+    if (item.visibility !== undefined) oneOf(item.visibility, ['public', 'hidden'], `${at}/visibility`);
+    if (hidden) {
+      if (MASKED_HIDDEN_ID_RE.test(id)) continue;
+      const lv = level(item.level, `${at}/level`);
+      if (!seenHidden.has(id)) {
+        seenHidden.add(id);
+        retiredHidden.push({ id, level: lv, hidden: true });
+      }
+    } else {
+      publicIds.add(id);
+    }
+  }
+  return { retiredHidden, publicIds };
+}
+
+function extractIdentitiesFromBoardSnapshot(snapshot) {
+  if (!isObj(snapshot) || !isObj(snapshot.matrix) || !Array.isArray(snapshot.matrix.rows)) return [];
+  const out = [];
+  for (const row of snapshot.matrix.rows) {
+    if (!isObj(row) || typeof row.questionId !== 'string' || !row.questionId) continue;
+    if (typeof row.hidden !== 'boolean') continue;
+    if (row.hidden) {
+      if (MASKED_HIDDEN_ID_RE.test(row.questionId)) continue;
+      if (!Number.isSafeInteger(row.level) || row.level < 1) continue;
+      out.push({ questionId: row.questionId, level: row.level, hidden: true });
+    } else {
+      out.push({ questionId: row.questionId, hidden: false });
+    }
+  }
+  return out;
+}
+
 /* ---------------- 矩阵 ---------------- */
 
-function buildMatrix({ asOf, questions, results, cards, caps, previous, maskHiddenIds = false }) {
+function buildMatrix({ asOf, questions, results, cards, caps, previous, maskHiddenIds = false, retiredHidden = [] }) {
   const byId = new Map(questions.map((q) => [q.id, { ...q, hasUnmeasured: false }]));
   for (const r of results) {
     const row = byId.get(r.questionId);
@@ -339,17 +403,15 @@ function buildMatrix({ asOf, questions, results, cards, caps, previous, maskHidd
   const calibrationChanges = [];
 
   const sorted = [...byId.values()].sort((a, b) => a.level - b.level || cmp(a.id, b.id));
+  const hiddenIdMap = maskHiddenIds ? buildHiddenIdMap([...sorted, ...retiredHidden]) : null;
   const idMap = new Map();
   let hiddenSeq = 0;
-  const hiddenLevelSeq = new Map();
   const rows = sorted.map((row) => {
     let publicId = row.id;
     let publicTitle = row.hidden ? `隐藏题 ${row.id}` : row.title;
     if (row.hidden && maskHiddenIds) {
       hiddenSeq += 1;
-      const lvSeq = (hiddenLevelSeq.get(row.level) ?? 0) + 1;
-      hiddenLevelSeq.set(row.level, lvSeq);
-      publicId = `hidden-L${row.level}-${lvSeq}`;
+      publicId = hiddenIdMap.get(row.id);
       publicTitle = `隐藏题 #${hiddenSeq}`;
     }
     idMap.set(row.id, publicId);
@@ -381,7 +443,7 @@ function buildMatrix({ asOf, questions, results, cards, caps, previous, maskHidd
     .map((value) => ({ [name]: value, ...stat(rows.flatMap((row) => row.cells.filter((_, i) => columns[i][name] === value))) }));
   const { mean: overallMean, scoredCells } = stat(all);
   return {
-    sorted, idMap, calibrationChanges,
+    sorted, idMap, hiddenIdMap, calibrationChanges,
     matrix: {
       unsupportedReason: UNSUPPORTED_REASON,
       columns: columns.map((column, i) => ({ ...column, ...stat(rows.map((row) => row.cells[i])) })),
@@ -1018,6 +1080,74 @@ function diffCalibration(prevCal, curCal, curAsOf) {
   }).map((c) => c.questionId);
 }
 
+function normalizeHiddenIdMap(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (raw instanceof Map) {
+    if (types.isProxy(raw)) bad('hiddenIdMap 不能是 Proxy');
+    const out = new Map();
+    for (const [k, v] of Map.prototype.entries.call(raw)) out.set(text(k, 'hiddenIdMap 键'), text(v, 'hiddenIdMap 值'));
+    return out;
+  }
+  const plain = obj(intake(raw, 'hiddenIdMap'), 'hiddenIdMap');
+  const out = new Map();
+  for (const [k, v] of Object.entries(plain)) out.set(text(k, 'hiddenIdMap 键'), text(v, 'hiddenIdMap 值'));
+  return out;
+}
+
+function normalizeKnownPublicIds(raw) {
+  if (raw === undefined || raw === null) return new Set();
+  if (raw instanceof Set) {
+    if (types.isProxy(raw)) bad('knownPublicIds 不能是 Proxy');
+    const out = new Set();
+    for (const item of Set.prototype.values.call(raw)) out.add(text(item, 'knownPublicIds 项'));
+    return out;
+  }
+  return new Set(texts(intake(raw, 'knownPublicIds'), 'knownPublicIds'));
+}
+
+function unidentifiedHistoryError() {
+  return contractError(
+    'contract.unidentified-history-id',
+    '开启隐藏题掩码时，历史记录存在无法确认公开或隐藏身份的题号，已拦截发布以避免泄露原题号',
+    '保留旧看板或运行记录、提供 historyIdentities 身份映射后再发布，或清理无法确认身份的历史条目',
+  );
+}
+
+function maskHistoryRows(rows, hiddenIdMap, { knownPublicIds = null, strict = false } = {}) {
+  if (!strict && (!hiddenIdMap || hiddenIdMap.size === 0)) return rows;
+  const resolveId = (id) => {
+    if (hiddenIdMap?.has(id)) return hiddenIdMap.get(id);
+    if (!strict) return id;
+    if (knownPublicIds?.has(id) || MASKED_HIDDEN_ID_RE.test(id)) return id;
+    throw unidentifiedHistoryError();
+  };
+  return rows.map((row) => {
+    let next = row;
+    if (Array.isArray(row.calibration)) {
+      const byId = new Map();
+      for (const cal of row.calibration) {
+        if (!isObj(cal)) continue;
+        const mappedId = resolveId(cal.questionId);
+        byId.set(mappedId, { ...cal, questionId: mappedId });
+      }
+      next = { ...next, calibration: [...byId.values()] };
+    }
+    if (Array.isArray(row.calibrationChanged)) {
+      const seen = new Set();
+      const maskedChanged = [];
+      for (const id of row.calibrationChanged) {
+        const mappedId = resolveId(id);
+        if (!seen.has(mappedId)) {
+          seen.add(mappedId);
+          maskedChanged.push(mappedId);
+        }
+      }
+      next = { ...next, calibrationChanged: maskedChanged };
+    }
+    return next;
+  });
+}
+
 function upsert(rows, row) {
   const sorted = [...rows.filter((old) => old.asOf !== row.asOf), row].sort((a, b) => cmp(a.asOf, b.asOf));
   return sorted.map((cur, i) => {
@@ -1078,9 +1208,19 @@ export function buildBoard(inputs) {
   const cards = readCards(input.cards);
   const jobs = readJobs(input.jobs);
   const earlier = readHistory(input.history, '/history');
+  const { retiredHidden, publicIds: priorPublicIds } = readHistoryIdentities(input.historyIdentities);
   // 和前一天（不是当天上一次）比校准：同一天重跑结果不变
   const previous = earlier.filter((row) => row.asOf < asOf).sort((a, b) => cmp(a.asOf, b.asOf)).at(-1);
-  const { matrix, sorted, idMap, calibrationChanges } = buildMatrix({ asOf, questions: readQuestions(input.questions), results: readResults(input.results), cards, caps: readCapabilities(input.sourceCapabilities), previous, maskHiddenIds });
+  const { matrix, sorted, idMap, hiddenIdMap, calibrationChanges } = buildMatrix({
+    asOf,
+    questions: readQuestions(input.questions),
+    results: readResults(input.results),
+    cards,
+    caps: readCapabilities(input.sourceCapabilities),
+    previous,
+    maskHiddenIds,
+    retiredHidden,
+  });
   const rebuild = input.rebuild === undefined ? emptyObj() : only(obj(input.rebuild, '/rebuild'), ['exact', 'tolerance', 'nightlyLegacy'], '/rebuild');
   const scoreboardMetric = readScoreboardMetric(input.scoreboardMetric);
   const coreFrameShare = readFrameMeta(input.frameMeta);
@@ -1110,17 +1250,39 @@ export function buildBoard(inputs) {
     ...(coreVsCycles ? { coreVsCycles } : {}),
   };
   const datedIds = new Set(sorted.filter((q) => q.calibration?.updatedAt === asOf).map((q) => idMap.get(q.id) ?? q.id));
-  return freezeOut({ ...board, history: upsert(earlier, historyRow(board, datedIds)) });
+  const knownPublicIds = maskHiddenIds ? new Set([...priorPublicIds, ...sorted.filter((q) => !q.hidden).map((q) => q.id)]) : null;
+  const normalizedEarlier = maskHiddenIds ? maskHistoryRows(earlier, hiddenIdMap, { knownPublicIds, strict: true }) : earlier;
+  return freezeOut({ ...board, history: upsert(normalizedEarlier, historyRow(board, datedIds)) });
 }
 
 /** 把看板当天的摘要行并进历史：同一天覆盖，不同天追加，按日期升序。回新数组（深冻结），不改传入的。 */
-export function appendBoardHistory(history, board) {
+export function appendBoardHistory(history, board, options) {
   const rows = readHistory(intake(history, '历史'), '历史');
   const checked = checkBoard(board);
+  let hiddenIdMap = null;
+  let maskMode = false;
+  let extraPublicIds = new Set();
+  if (options !== undefined) {
+    if (!isObj(options) || types.isProxy(options)) bad('options 必须是对象');
+    only(options, ['hiddenIdMap', 'knownPublicIds', 'maskHiddenIds'], 'options');
+    hiddenIdMap = normalizeHiddenIdMap(options.hiddenIdMap);
+    extraPublicIds = normalizeKnownPublicIds(options.knownPublicIds);
+    if (options.maskHiddenIds !== undefined) {
+      if (typeof options.maskHiddenIds !== 'boolean') bad('maskHiddenIds 必须是布尔值');
+      maskMode = options.maskHiddenIds;
+    } else if (hiddenIdMap !== null) {
+      maskMode = true;
+    }
+  }
   const datedIds = datedCalibrationIds(checked);
   const today = shaped(() => historyRow(checked, datedIds));
   readHistory(toPlain([today]), '当日摘要');
-  return freezeOut(upsert(rows, today));
+  const boardPublicIds = Array.isArray(checked.matrix?.rows)
+    ? checked.matrix.rows.filter((r) => isObj(r) && r.hidden === false && typeof r.questionId === 'string').map((r) => r.questionId)
+    : [];
+  const knownPublicIds = maskMode ? new Set([...extraPublicIds, ...boardPublicIds]) : null;
+  const normalizedRows = maskMode ? maskHistoryRows(rows, hiddenIdMap, { knownPublicIds, strict: true }) : rows;
+  return freezeOut(upsert(normalizedRows, today));
 }
 
 /* ---------------- 静态页 ---------------- */
@@ -1452,7 +1614,20 @@ function publishBoard(outDir, inputs) {
       if (st && !st.isFile()) throw wrong('看板输出目标必须是普通文件');
       return Boolean(st);
     });
-    const board = existing.includes('history.json') ? buildBoard({ ...inputs, history: readJsonFile(history, '已有的历史').data }) : fresh;
+    let priorIdentities = [];
+    if (inputs.maskHiddenIds && existing.includes('board.json')) {
+      try {
+        priorIdentities = extractIdentitiesFromBoardSnapshot(JSON.parse(fs.readFileSync(path.join(dir, 'board.json'), 'utf8')));
+      } catch { /* 旧看板损坏时不采信，由严格身份校验决定是否拦截 */ }
+    }
+    const mergedIdentities = [...(Array.isArray(inputs.historyIdentities) ? inputs.historyIdentities : []), ...priorIdentities];
+    const board = existing.includes('history.json')
+      ? buildBoard({
+          ...inputs,
+          history: readJsonFile(history, '已有的历史').data,
+          ...(mergedIdentities.length ? { historyIdentities: mergedIdentities } : {}),
+        })
+      : fresh;
     const content = [JSON.stringify(board, null, 2) + '\n', renderBoardHtml(board), JSON.stringify(board.history, null, 2) + '\n'];
     const staging = fs.mkdtempSync(path.join(dir, '.board-'));
     const replaced = [];
@@ -1570,6 +1745,9 @@ const BUILD = {
       board = publishBoard(outDir, inputs);
     } catch (e) {
       if (errCode(e) === 'usage.bad-argument') throw wrong(e.message);
+      if (typeof errCode(e) === 'string' && errCode(e).startsWith('contract.')) {
+        throw contractError(errCode(e), e.message, typeof e.hint === 'string' ? e.hint : null);
+      }
       throw wrong(`无法发布看板（${errCode(e, '读写失败')}）`);
     }
     const summary = {

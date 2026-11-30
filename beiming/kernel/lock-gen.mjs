@@ -114,8 +114,13 @@ export function generateLock(film, context) {
     // 生效的子帧采样数（LK 契约 3.2）：写了就照抄；没写时快门角是 0 取 1，不是 0 用出帧者能力声明的值
     const shutter = get(shot, 'shutter');
     const producer = need(contextSources, text(renderer ?? shot, 'source'));
-    const samples = get(shutter, 'samples') ?? ((get(shutter, 'angleDeg') ?? 0) === 0 ? 1 : need(get(producer, 'motionBlur'), 'samples'));
-    lock.shots[id] = { shutterSamples: integer(samples, 1, MAX_INTEGER, `镜头 ${id} 的 shutterSamples`) };
+    const angleDeg = get(shutter, 'angleDeg') ?? 0;
+    const samples = get(shutter, 'samples') ?? (angleDeg === 0 ? 1 : need(get(producer, 'motionBlur'), 'samples'));
+    const shutterSamples = integer(samples, 1, MAX_INTEGER, `镜头 ${id} 的 shutterSamples`);
+    if (angleDeg === 0 && shutterSamples > 1) {
+      throw Object.assign(new RangeError(`镜头 ${id} 的快门角是 0，子帧采样数却是 ${shutterSamples}`), { code: 'contract.shutter-conflict' });
+    }
+    lock.shots[id] = { shutterSamples };
   }
   const contextCards = need(context, 'cards');
   function addCard(ref, from) {

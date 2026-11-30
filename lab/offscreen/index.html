@@ -52,7 +52,7 @@
         <input id="scrub" type="range" min="0" max="191" value="0" step="1">
         <div id="ticks"></div>
       </div>
-      <select id="selDbg" title="切换后期调试视图（驱动 __LOOKDEV.debugView）">
+      <select id="selDbg" title="切换后期调试视图（驱动 __LOOKDEV.debug）">
         <option value="">成片 (final)</option>
         <option value="scene">场景原色 (scene)</option>
         <option value="kuwahara">笔触后 (kuwahara)</option>
@@ -184,7 +184,8 @@ try {
     let playing = !q.has('f');
     let loopShot = false;
     let busy = false;
-    let pendingSeek = null;
+    let dirty = false;
+    let loopPromise = null;
     let lastTs = null;
     let accMs = 0;
 
@@ -194,7 +195,7 @@ try {
     const selDbg = document.getElementById('selDbg');
     if (workQuery.get('dbg')) {
       selDbg.value = workQuery.get('dbg');
-      globalThis.__LOOKDEV = { debugView: selDbg.value };
+      globalThis.__LOOKDEV = { debug: selDbg.value };
     }
 
     const shotAt = f => shots.find(s => f >= s.in && f < s.out) || shots[shots.length - 1];
@@ -209,42 +210,20 @@ try {
       metaEl.textContent = `${titlePrefix}帧 ${String(curFrame).padStart(3, '0')} / ${frames} · ${(curFrame / fps).toFixed(2)}s · ${s.id} · ${width}×${height}@${fps}`;
     }
 
-    async function drawCurrent() {
-      if (busy) { pendingSeek = curFrame; return; }
+    async function runLoop() {
+      let failed = false;
       busy = true;
       try {
-        do {
-          pendingSeek = null;
-          await host.show(work, curFrame, viewCtx);
-          syncUi();
-        } while (pendingSeek !== null && !playing);
-      } finally {
-        busy = false;
-      }
-    }
-
-    function setPlaying(flag) {
-      playing = !!flag;
-      lastTs = null;
-      accMs = 0;
-      syncUi();
-      if (playing) pump();
-    }
-
-    async function seek(f) {
-      curFrame = ((Math.round(f) % frames) + frames) % frames;
-      syncUi();
-      if (!playing) await drawCurrent();
-    }
-
-    async function pump() {
-      if (busy || !playing) return;
-      busy = true;
-      try {
-        while (playing) {
+        while (playing || dirty) {
+          const isPlay = playing;
+          dirty = false;
           const ts = await host.show(work, curFrame, viewCtx);
           syncUi();
-          if (!playing) break;
+          if (!playing) continue;
+          if (!isPlay) {
+            lastTs = ts;
+            continue;
+          }
           if (lastTs !== null) {
             accMs += Math.min(250, Math.max(0, ts - lastTs));
             const stepMs = 1000 / fps;
@@ -262,9 +241,43 @@ try {
           }
           lastTs = ts;
         }
+      } catch (e) {
+        failed = true;
+        throw e;
       } finally {
         busy = false;
+        loopPromise = null;
+        if (!failed && (playing || dirty)) ensureLoop();
       }
+    }
+
+    function ensureLoop() {
+      if (!loopPromise) loopPromise = runLoop();
+      return loopPromise;
+    }
+
+    function drawCurrent() {
+      dirty = true;
+      return ensureLoop();
+    }
+
+    function setPlaying(flag) {
+      playing = !!flag;
+      lastTs = null;
+      accMs = 0;
+      syncUi();
+      if (playing) pump();
+    }
+
+    async function seek(f) {
+      curFrame = ((Math.round(f) % frames) + frames) % frames;
+      syncUi();
+      if (!playing) await drawCurrent();
+    }
+
+    function pump() {
+      if (!playing) return;
+      return ensureLoop();
     }
 
     btnPlay.addEventListener('click', () => setPlaying(!playing));
@@ -283,7 +296,7 @@ try {
     btnLoopShot.addEventListener('click', () => { loopShot = !loopShot; syncUi(); });
     scrub.addEventListener('input', () => { setPlaying(false); seek(Number(scrub.value)); });
     selDbg.addEventListener('change', () => {
-      globalThis.__LOOKDEV = selDbg.value ? { debugView: selDbg.value } : null;
+      globalThis.__LOOKDEV = selDbg.value ? { debug: selDbg.value } : null;
       if (!playing) drawCurrent();
     });
 
@@ -305,7 +318,7 @@ try {
       setPlaying,
       setDebugView: async v => {
         selDbg.value = v || '';
-        globalThis.__LOOKDEV = selDbg.value ? { debugView: selDbg.value } : null;
+        globalThis.__LOOKDEV = selDbg.value ? { debug: selDbg.value } : null;
         if (!playing) await drawCurrent();
       },
     };

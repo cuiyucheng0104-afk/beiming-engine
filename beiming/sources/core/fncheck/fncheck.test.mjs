@@ -182,7 +182,7 @@ test('分段平均偏差：末位按标准处的 float32 间距算；一段里�
 });
 
 test('登记表里每个函数在它的 WGSL 文件和标准答案程序里都有，参数个数对得上', async () => {
-  const cpp = (await readFile(new URL('./cycles/ref.cpp', import.meta.url), 'utf8')) + (await readFile(new URL('./cycles/ref_imaging.h', import.meta.url), 'utf8'));
+  const cpp = (await readFile(new URL('./cycles/ref.cpp', import.meta.url), 'utf8')) + (await readFile(new URL('./cycles/ref_imaging.h', import.meta.url), 'utf8')) + (await readFile(new URL('./cycles/ref_svm.h', import.meta.url), 'utf8'));
   for (const name of [...NEW, ...NEW_IMAGING, ...NEW_NORMAL_PACK]) assert.ok(byName(name), `登记表里没有 ${name}`);
   for (const f of FUNCTIONS) {
     const wgsl = await readFile(`${CORE}/${f.file}`, 'utf8');
@@ -597,6 +597,23 @@ async function breakOne(t, file, src, from, to, expect, nIn, nOut, names) {
     assert.ok(w.relErr > 1e-4);
   }
 }
+
+test('端到端：材质节点的数学故意改错一项，报出是哪个函数', { timeout: 600_000 }, async t => {
+  const file = 'shaders/svm.wgsl';
+  const src = await readFile(`${CORE}/${file}`, 'utf8');
+  const names = FUNCTIONS.filter(f => f.file === file).map(f => f.name);
+  assert.equal(names.length, 27);
+  for (const [from, to, expect, nIn, nOut] of [
+    // 乘加的加号改成减号：这一项与勾了夹取的 Math 节点不合格，别的运算不动
+    ['case NODE_MATH_MULTIPLY_ADD: { return a * b + c; }', 'case NODE_MATH_MULTIPLY_ADD: { return a * b - c; }', ['svm_math_multiply_add', 'svm_node_math_clamped'], 3, 1],
+    // 平滑阶梯少乘一个 t：只有它不合格
+    ['return (3.0 - 2.0 * t) * (t * t);', 'return (3.0 - 2.0 * t) * t;', ['svm_map_range_smoothstep'], 5, 1],
+    // 混合的两个颜色对调
+    ['return col1 + t * (col2 - col1);', 'return col2 + t * (col1 - col2);', ['svm_node_mix_blend', 'svm_node_mix_blend_clamped'], 7, 3],
+  ]) {
+    await breakOne(t, file, src, from, to, expect, nIn, nOut, names);
+  }
+});
 
 /** 显卡上的检验缺工具链时跳过（E2E=1 时抛出） */
 async function gpuOnly(t, fn) {

@@ -50,10 +50,8 @@ export function resolveAngle(value, { platform = process.platform, env = process
   return { angle, source };
 }
 
-/** 兼容旧接口：渲染器实际会用的后端（不合法时也只返回原值，由 resolveAngle 报错） */
-export const defaultAngle = () => {
-  try { return resolveAngle().angle; } catch { return String(process.env.BEIMING_ANGLE).trim().toLowerCase(); }
-};
+/** 兼容旧接口：解析当前环境实际会用的 ANGLE 后端；非法 BEIMING_ANGLE 直接由 resolveAngle 抛 usage.angle，不静默吞掉 */
+export const defaultAngle = (opts) => resolveAngle(undefined, opts).angle;
 export const chromeExecutable = () => process.env.BEIMING_CHROME || undefined;
 export function chromeArgs(angle = defaultAngle()) {
   const inContainer = process.platform === 'linux' && (process.getuid?.() === 0 || fs.existsSync('/.dockerenv') || fs.existsSync('/run/.containerenv'));
@@ -81,11 +79,12 @@ export function resolveGpuPolicy(value, { env = process.env } = {}) {
  * 启动浏览器。Playwright 默认不接管信号（handleSignals=false）：调用方自己清理；库调用方可以传 true。
  * 浏览器启动失败（没装 headless shell、BEIMING_CHROME 指错）→ env.browser-launch（退出码 3）。
  */
-export async function launchBrowser({ angle = defaultAngle(), handleSignals = false, executablePath = chromeExecutable() } = {}) {
+export async function launchBrowser({ angle, handleSignals = false, executablePath = chromeExecutable() } = {}) {
+  const { angle: resolvedAngle } = resolveAngle(angle);
   const chromium = await chromiumLib();
   try {
     return await chromium.launch({
-      executablePath, args: chromeArgs(angle),
+      executablePath, args: chromeArgs(resolvedAngle),
       handleSIGINT: handleSignals, handleSIGTERM: handleSignals, handleSIGHUP: handleSignals,
     });
   } catch (e) {

@@ -32,23 +32,23 @@ node tools/fonts/subset.mjs films/my-film                 # 按 film.json 的 te
 npm run film -- check films/my-film                       # 只读检查：作品描述、页面契约、档位、镜头表、闸门
 npm run film -- stills films/my-film                      # 风格关键帧 + 联系表 → 给用户看（look 闸）
 npm run film -- animatic films/my-film                    # 半分辨率动态预演 → 给用户看（animatic 闸）
-npm run film -- build films/my-film --final               # 终渲：声音 → 逐帧 → 封装 → 网页版 → 机器 QA，产物在 films/my-film/out/<运行号>/
+npm run film -- build films/my-film --final               # 终渲（默认自动交付，机器 QA 必过；启用 look/animatic 人工前置闸加 --delivery-mode review）
 npm run film -- status films/my-film                      # 任何时候：闸门、最近一次运行、下一步
 ```
 
-模版本身就是一部 8 秒、两个镜头、能直接出片的完整作品（见「参考作品」第一行）。**改片之前先跑一遍原样出片**（不加 `--final` 的工作版不查闸门），确认环境是好的。
+模版本身就是一部 8 秒、两个镜头、能直接出片的完整作品（见「参考作品」第一行）。**改片之前先跑一遍原样出片**（工作版与默认自动交付模式的 `--final` 都不查人工前置闸，需要逐步人工审阅时加 `--final --delivery-mode review`），确认环境是好的。
 
-**从定调到交付：三道闸**（决定 D08：look → animatic → final）。每道闸都停下来请用户看；用户的原话用 `npm run film -- review approve <闸> films/<名> --quote "<原话>" --source "<出处>" --reviewer "<审阅人>"` 记下。**agent 不得自己批准、不得替用户写原话**；用户说「不用看了」就按原话记豁免（`review waive`）。「已交付 / 用户已认可」只能由 final 闸认可后的 run.json（accepted）生成。
+**从定调到交付：三道闸**（决定 D08：look → animatic → final）。默认自动交付模式（`--final`）不拦 look / animatic 人工前置闸，机器 QA 照常执行；需要逐步人工审阅时加 `--final --delivery-mode review`，每道闸都停下来请用户看，用户的原话用 `npm run film -- review approve <闸> films/<名> --quote "<原话>" --source "<出处>" --reviewer "<审阅人>"` 记下。**agent 不得自己批准、不得替用户写原话**；用户说「不用看了」就按原话记豁免（`review waive`）。无论哪种模式，「已交付 / 用户已认可」只能由 final 闸认可后的 run.json（accepted）生成。
 
 | # | 做什么 | 产物 | 依据 |
 |---|---|---|---|
 | 1 | 接需求：片长（帧）、画幅、交付档位、路线理由、能力边界核对 | 阐述 §0–§2 | [DIRECTING 步骤 1](../directing/DIRECTING.md)、§2.1 能力边界 |
 | 2 | 写阐述（小样填必填表即可） | `films/<名>/TREATMENT.md` | [templates/TREATMENT.md](../directing/templates/TREATMENT.md) |
 | 3 | **定调**：选已登记的画风，或按定调流程做新画风；出 3–5 张钥匙帧 + 色彩脚本条 + 灰度与剪影检查 | `film stills`、`?sil=1` 剪影帧 | [LOOKDEV.md](LOOKDEV.md)、[VISUAL-DESIGN §1–§3](../directing/VISUAL-DESIGN.md) |
-| ⛔ | **look 闸**：用户认可钥匙帧之前，不许把片子做长 | `films/<名>/review/look-*.json` | D08 |
+| ⛔ | **look 闸**（`--delivery-mode review`）：用户认可钥匙帧之前，不许把片子做长 | `films/<名>/review/look-*.json` | D08 |
 | 4 | 镜头表与事件表写进 `film.json`（整数帧；切点、事件、字幕同源） | `film.json` | [animation §5](../directing/craft/animation.md)、附录 C6 |
 | 5 | 动态预演：同一条时间轴、半分辨率、带声音事件 | `film animatic` | [DIRECTING 步骤 7.5](../directing/DIRECTING.md) |
-| ⛔ | **animatic 闸**：用户确认节奏与镜头 | `review/animatic-*.json` 或豁免 | D08 |
+| ⛔ | **animatic 闸**（`--delivery-mode review`）：用户确认节奏与镜头 | `review/animatic-*.json` 或豁免 | D08 |
 | 6 | 制作：造型、着色、底板、后期、片名、声音（逐层对照「能力清单」） | 镜头模块、`sound.py` | 五章工艺 |
 | 7 | 终渲 + 机器 QA（规格、BT.709 tv、响度、黑场闪帧、切点、读字与缺字、对比度、声画对位、露边） | `out/<运行号>/`、`qa/report.json` | 「验收」 |
 | ⛔ | **final 闸**：用户全速带声看完整片 | `review/final-*.json` | D08 |

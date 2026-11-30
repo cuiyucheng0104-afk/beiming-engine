@@ -15,7 +15,7 @@
 }
 ```
 
-- 一条只放行一项检查（`check`）里的一个对象（`target`：文字 id、事件 id、底板名）；`frames` 可选，半开区间。
+- 一条按检查项（`check`，支持 `<组>.*` 前缀通配）、对象（`target`：文字 id、事件 id、底板名；写 `"*"` 或省略时匹配该项全部发现）与可选帧段（`frames`：整数半开区间 `[起, 止)`，匹配有重叠的帧段）放行对应发现；建议尽量缩到具体对象与帧段。
 - `approvedBy`、`quote`、`source` 必填。**agent 不得自己批准**（D08）：署名是 agent、AI、Claude、助手之类的，QA 直接忽略并报 warning。
 - **agent 起草、用户批准**：agent 可以把建议写成 `"status": "proposed"`（`quote`、`source` 留空或写「待用户批准」），QA 不采用，只在报告里提示「有 N 条待用户批准的豁免」。用户在会话里明确同意后，由人把原话、出处、日期填上并删掉 `status`，豁免才生效；`tools/repo-check/rules/qa` 会检查生效的豁免字段齐全。
 - 刻意的停顿、黑场、闪白不是豁免，写在作品 film.json 的 `qa.intentional`。

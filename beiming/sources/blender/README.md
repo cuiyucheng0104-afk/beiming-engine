@@ -25,7 +25,7 @@ return {'entities': [{'name': 'body', 'class': 'part', 'objects': [body]}],
         'state': state, 'meta': lambda f: {'readings': {'seconds': float(line.frame_to_seconds(f))}}}
 ```
 
-- **时间**：`Timeline` 保留有理帧率；`segment(name,start,duration)` 是左闭右开段，`mark(name,frame)` 是一帧的标记。`span` 取两端，`frame_of` 取起点，`after(name,offset=0)` 从终点偏移。`progress` 首帧 0、末帧 1（单帧取 1），段外夹紧。另有 `smoothstep`、`ease_in_out`。`export_events(film_id)` 将各起点导成排序的 `events/0.1` 表（时间线以全片第 0 帧为原点时直接用）。
+- **时间**：`Timeline` 保留有理帧率；`segment(name,start,duration)` 是左闭右开段，`mark(name,frame)` 是一帧的标记。`span` 取两端，`frame_of` 取起点，`after(ref,duration=0)` 从终点偏移。`progress` 首帧 0、末帧 1（单帧取 1），段外夹紧。另有 `smoothstep`、`ease_in_out`。`export_events(film_id)` 将各起点导成排序的 `events/0.1` 表（时间线以全片第 0 帧为原点时直接用）。
 - **状态**：`state(f)` 不读上一帧、不改场景，每次交齐同一组通道的绝对值，须能算第 −1 帧与镜头末尾的后一帧。每镜头一个 `StateKernel(state)`；`write_state_keys(scene,f,kernel)` 只求 `f−1, f, f+1`，替换受管曲线，停到 `f`。物体用 Blender 局部 `location`、`rotation_euler`／`rotation_quaternion`、`scale` 或行优先 4×4 TRS `matrix`；可见性用 `hide_render`、`hide_viewport`。`to_blender`、`to_beiming` 给位置换轴。
 - **材质**：`principled_indices(node)` 从实际节点的 RNA 标识和类型生成常用插口序号表，不依赖界面语言。`socket_in/out(node,idx,expected_type)`、`set_socket`、`link_sockets(tree,src,i,dst,j)` 遇到越界或错类型报 `ValueError`。
 - **元数据**：`meta(f)` 只交 `texts: [{id?, text, bbox2d}]`（基准画幅像素）、`anchors: {'实体#锚点': [x,y,z]}`（北冥 Y-up 世界坐标）、`readings: {名称: 有限数}`，也可交 `MetaCollector`，用 `add_anchor(key,pos,blender=True)` 自动换轴。worker 按画幅缩放文字框，用实测相机投影锚点。`texts` 空时为 `null`。`origin.shot` 按帧标记 `entities.*.anchors`、`texts`、`readings`。

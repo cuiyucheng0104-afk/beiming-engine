@@ -34,6 +34,12 @@ test('子帧采样落在 [0, 快门角 ÷ 360) 里，中点在窗口中点', () 
   assert.throws(() => shutterSubs(180, 0), RangeError);
 });
 
+test('快门角为 0 且子帧采样数大于 1 时抛 contract.shutter-conflict', () => {
+  for (const samples of [2, 4, 8]) {
+    assert.throws(() => shutterSubs(0, samples), { name: 'RangeError', code: 'contract.shutter-conflict' });
+  }
+});
+
 test('流名是四段，参数必须正好两段', () => {
   assert.equal(streamName(20261118, 's02', 'scatter/rock.03'), '20261118/s02/scatter/rock.03');
   for (const bad of ['scatter', 'a/b/c', 'a /b', '/b', 'a/']) assert.throws(() => streamName(1, 's01', bad), RangeError);

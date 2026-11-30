@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   C11_COLLECTIONS,
   getBatch2CardPriors,
@@ -33,6 +33,21 @@ const D = Object.fromEntries(C11_COLLECTIONS.map((c) => [c, {
 }]));
 const each = (fn) => { for (const c of C11_COLLECTIONS) fn(c, D[c]); };
 const sha16 = (s) => createHash('sha256').update(s).digest('hex').slice(0, 16);
+const scannedCardIds = (() => {
+  const ids = new Set();
+  const walk = (dir) => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      if (ent.name.startsWith('.')) continue;
+      if (ent.isDirectory()) {
+        if (ent.name !== 'priors-data' && ent.name !== 'node_modules') walk(join(dir, ent.name));
+      } else if (ent.isFile() && ent.name === 'card.json') {
+        ids.add(JSON.parse(readFileSync(join(dir, ent.name), 'utf8')).id);
+      }
+    }
+  };
+  walk(fileURLToPath(new URL('./', import.meta.url)));
+  return ids;
+})();
 
 test('C11-Red 三份先验库可加载，接口从 beiming/cards/index.mjs 导出', () => {
   assert.deepEqual([...C11_COLLECTIONS], ['arch-scene', 'motion-rig', 'light-cam']);
@@ -602,7 +617,7 @@ test('挂卡行在总账与挂卡表里都带直读的目标卡 ID，按卡从�
     for (const x of m.cards) {
       assert.equal(getBatch2CardPriors(x.cardId, c).length, x.count, `${c} ${x.cardId}`);
       assert.equal(typeof x.inSpec, 'boolean');
-      assert.equal(x.exists, existsSync(new URL(`./${x.cardId.replace('.', '/')}/card.json`, import.meta.url)), `${c} ${x.cardId} exists`);
+      assert.equal(x.exists, scannedCardIds.has(x.cardId), `${c} ${x.cardId} exists`);
       assert.ok(x.covers.length >= 2, x.cardId);
       inSpec += x.inSpec ? 1 : 0;
     }
@@ -1131,3 +1146,31 @@ test('三审冻结的 184 张独立票按原算法重抽，各份与合并分歧
   assert.ok(differences / total <= 0.1, `合并 ${differences}/${total}`);
   t.diagnostic(`三份合并三审原票分歧 ${differences}/${total}`);
 });
+
+test('M0-B 回归：id 前缀与目录名不一致的 6 张已实现卡 exists 为 true，规划卡仍为 false，挂卡总记录数不变', () => {
+  const expectedTrue = {
+    'arch-scene': ['shade.px-lod'],
+    'motion-rig': ['blender.state-keys'],
+    'light-cam': ['atmo.height-fog', 'blender.cycles', 'light.emit-pool', 'light.studio'],
+  };
+  const expectedFalse = {
+    'arch-scene': 'form.arch-glazing',
+    'motion-rig': 'motion.attack-layer',
+    'light-cam': 'atmo.weather',
+  };
+  const expectedCounts = {
+    'arch-scene': { existsTrue: 4, existsFalse: 17, cardPriors: 336 },
+    'motion-rig': { existsTrue: 6, existsFalse: 18, cardPriors: 455 },
+    'light-cam': { existsTrue: 13, existsFalse: 14, cardPriors: 326 },
+  };
+  each((c, { cardPriors, manifest: m }) => {
+    const byId = new Map(m.cards.map((x) => [x.cardId, x]));
+    for (const id of expectedTrue[c]) assert.equal(byId.get(id)?.exists, true, `${c} ${id}`);
+    assert.equal(byId.get(expectedFalse[c])?.exists, false, `${c} ${expectedFalse[c]}`);
+    assert.equal(m.cards.filter((x) => x.exists).length, expectedCounts[c].existsTrue, `${c} exists:true`);
+    assert.equal(m.cards.filter((x) => !x.exists).length, expectedCounts[c].existsFalse, `${c} exists:false`);
+    assert.equal(cardPriors.length, expectedCounts[c].cardPriors, `${c} cardPriors`);
+    assert.equal(m.cards.reduce((n, x) => n + x.count, 0), expectedCounts[c].cardPriors, `${c} cards.count`);
+  });
+});
+

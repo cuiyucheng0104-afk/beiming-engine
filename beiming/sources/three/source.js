@@ -26,6 +26,24 @@ void main() {
   vNormal = normalMatrix * normal;
   gl_Position = projectionMatrix * mv;
 }`;
+// 实例网格单独用这份顶点着色器，普通网格仍用上面的 AUX_VS，保证普通单材质网格的着色器与像素逐字节不变
+const AUX_INSTANCED_VS = `
+varying vec3 vView;
+varying vec3 vNormal;
+void main() {
+  vec4 local = vec4(position, 1.0);
+  vec3 localNormal = normal;
+#ifdef USE_INSTANCING
+  local = instanceMatrix * local;
+  mat3 im = mat3(instanceMatrix);
+  localNormal /= vec3(dot(im[0], im[0]), dot(im[1], im[1]), dot(im[2], im[2]));
+  localNormal = im * localNormal;
+#endif
+  vec4 mv = modelViewMatrix * local;
+  vView = mv.xyz;
+  vNormal = normalMatrix * localNormal;
+  gl_Position = projectionMatrix * mv;
+}`;
 // uPass 0：平面深度（米）和编号；uPass 1：相机空间的法线。第四个分量写 1：清屏值是 0，读回时靠它分出「什么都没打到」
 const AUX_FS = `
 uniform float uId;
@@ -143,15 +161,27 @@ export function createThreeSource({ THREE, host }) {
     // 最近一遍场景画了多少三角形：后期链的全屏通道不算在里面
     let sceneTris = null;
     const auxMaterials = new Map();
-    const auxFor = (mesh) => {
-      const key = `${idOf.get(mesh) ?? 0}/${mesh.material.side}`;
+    // 单材质沿用原有语义（不透传 material.visible，默认可见），保证单材质网格的辅助深度与读深度后期逐字节不变；
+    // 多材质数组逐槽保留各自的 visible
+    const auxOne = (id, instanced, material, respectVisible) => {
+      const visible = respectVisible ? material.visible !== false : true;
+      const key = `${id}/${instanced ? 1 : 0}/${material.side}/${visible ? 1 : 0}`;
       if (!auxMaterials.has(key)) {
         auxMaterials.set(key, new THREE.ShaderMaterial({
-          uniforms: { uId: { value: idOf.get(mesh) ?? 0 }, uPass: { value: 0 } },
-          vertexShader: AUX_VS, fragmentShader: AUX_FS, side: mesh.material.side,
+          uniforms: { uId: { value: id }, uPass: { value: 0 } },
+          vertexShader: instanced ? AUX_INSTANCED_VS : AUX_VS,
+          fragmentShader: AUX_FS,
+          side: material.side,
+          visible,
         }));
       }
       return auxMaterials.get(key);
+    };
+    const auxFor = (mesh) => {
+      const id = idOf.get(mesh) ?? 0;
+      const instanced = Boolean(mesh.isInstancedMesh);
+      if (Array.isArray(mesh.material)) return mesh.material.map((m) => (m ? auxOne(id, instanced, m, true) : m));
+      return mesh.material ? auxOne(id, instanced, mesh.material, false) : mesh.material;
     };
 
     // 每一遍自己定清屏值 (0, 0, 0, 0)，渲完还原，不把状态留给下一次。镜头设了背景色时渲染库改用背景色、透明度 1 清屏
@@ -267,8 +297,13 @@ export function createThreeSource({ THREE, host }) {
       scene.traverse((o) => {
         if (!o.isMesh) return;
         swapped.push([o, o.material]);
-        o.material = auxFor(o);
-        o.material.uniforms.uPass.value = pass;
+        const aux = auxFor(o);
+        o.material = aux;
+        if (Array.isArray(aux)) {
+          for (const m of aux) if (m) m.uniforms.uPass.value = pass;
+        } else if (aux) {
+          aux.uniforms.uPass.value = pass;
+        }
       });
       const background = scene.background;
       scene.background = null;

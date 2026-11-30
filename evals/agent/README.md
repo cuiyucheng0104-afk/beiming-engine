@@ -174,7 +174,7 @@ node tools/eval/run.mjs reply <运行目录> --text '…' --note '为什么插�
 
 **依赖接口**（各包按附录 C 对接；任一不符时对应硬门记「不可用」，`hint` 指向这里）：
 
-- P07 `tools/qa/cli.mjs`：子命令 `delivery`、`visual`、`texts`（`plates` 预留），参数 `<成片> --film <film.json> --profile <档位> --json`，信封的 `data.checks` 或 `outputs` 里的报告是 `{id, status: pass|fail|warn|waived, value, expected}` 列表（附录 C8）。
+- P07 `tools/qa/cli.mjs`：子命令 `delivery`、`visual`、`texts`（`plates` 已实现），参数 `<成片> --film <film.json> --profile <档位> --json`，信封的 `result.checks` 或 `outputs` 里的报告是 `{id, status: pass|fail|warn|waived, value, expected}` 列表（附录 C8）。
 - P05 `engine/production/film.js`：`check <作品目录> --json`、`validate-result <run.json> --json`，诊断在 `data.diagnostics`。
 - P05 审片记录：`films/<作品>/review/<闸>-<日期>.json` 与 `review/waivers.json`（也接受作品根目录的 `waivers.json`）。字段名在 P05 定稿前集中在 `tools/eval/lib/review.mjs` 维护别名：闸门 `gate | stage`（都没有时取文件名），决定 `decision | status | action | verdict | result`，原话 `quote | userQuote | words | reviewerQuote | 原话`（豁免也接受 `reason`）。
 - C4 运行目录：`films/<作品>/out/<run-id>/`，`out/latest` 是写着运行号的指针文件。

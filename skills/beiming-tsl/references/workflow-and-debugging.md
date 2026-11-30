@@ -59,10 +59,10 @@
 | tsl 全域 | `npm test -- --only offscreen` | 离屏全部测试（ink / kuwahara / toon / idpass / mrt / paper / fog / plates / layers / look / c2d / determinism…，`node tools/run-tests.mjs --list` 看现数） |
 | 引擎层 | `node --test "tests/engine/**/*.test.mjs"` | 改了 engine/ 的 core、form、shade、stage、look、paint、overlay 时 |
 | 显卡上的属性测试 | `node --test tests/offscreen/noise-properties.test.mjs` | 把一批输入喂给 GPU 上的 TSL 函数、读回 32 位结果查必须成立的性质：`noise.js` 的 `pcgh` 与 JS 参考逐位相等（跨机器一致）、`h21` / `vnoise` 值域、种子、格点与连续性，`grade.js` 恒等调色，`color.js` sRGB 往返；改 `noise.js` 等随机源先跑它 |
-| 预览↔出片对拍 | `npm run offscreen:compare` | 同机同帧 PSNR ≥ 50 dB、差 5 级以上像素 ≤ 0.1% |
+| 预览↔出片对拍 | `npm run offscreen:compare -- <作品.mjs>` | 同机同帧 PSNR ≥ 50 dB、差 5 级以上像素 ≤ 0.1% |
 | 确定性 | `npm run determinism -- <作品> --renderer offscreen --seams` | 同帧重渲逐字节相同、切点连续 |
 
-测试要 GPU（Dawn）；没有 GPU 的机器设 `BEIMING_GPU=software-ok` 走软件适配器（慢但能跑）。环境缺依赖 exit 3，先 `npm run env:doctor -- --route a`。
+测试要 GPU（Dawn）；Dawn 离屏管线不读 `BEIMING_GPU`，也不主动切软件适配器——拿不到 WebGPU 适配器时测试跳过，离屏命令报 `env.webgpu-unavailable`（exit 3）。环境缺依赖同样 exit 3，先 `npm run env:doctor -- --route a`。
 
 ## 5　风格基线保护（改画面前必读）
 

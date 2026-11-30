@@ -6,8 +6,8 @@
 //   - -h / --help：帮助打印到 stdout，退出 0，不执行 run（无副作用）；--version 同理。
 //   - --json：stdout 只输出一个 JSON 对象（信封，字段见 envelope()），成功、失败、用法错误都输出；
 //     供人阅读的日志一律走 stderr；--quiet 只关掉进度日志，警告与错误照常打印。
-//   - 退出码（docs/CLI.md 第 1 节，附录 C1）：EXIT 常量；错误类 CliError {code, message, hint}，
-//     code 的前缀决定退出码（usage.* → 2、env.* → 3、contract.* → 4、busy.* → 5、timeout.* → 124）。
+//   - 退出码（contracts/errors/errors.json 与 docs/CLI.md）：EXIT 常量；错误类 CliError {code, message, hint}，
+//     code 的前缀决定退出码（usage.* → 2、env.* → 3、contract.* / auth.* → 4、busy.* → 5、timeout.* → 124）。
 //   - SIGINT / SIGTERM：依次执行 ctx.onCleanup 登记的清理，再以 130 / 143 退出（--json 时照样输出信封）。
 //
 // 用法：
@@ -42,15 +42,36 @@ export const EXIT_MEANING = Object.freeze({
   5: '资源忙', 124: '超时', 130: '收到 SIGINT，已清理', 143: '收到 SIGTERM，已清理',
 });
 
-const CODE_PREFIX_EXIT = [
-  ['usage.', EXIT.USAGE], ['env.', EXIT.ENVIRONMENT], ['contract.', EXIT.CONTRACT],
-  ['busy.', EXIT.BUSY], ['timeout', EXIT.TIMEOUT], ['signal.sigint', EXIT.SIGINT], ['signal.sigterm', EXIT.SIGTERM],
-];
+const ERROR_REGISTRY = JSON.parse(readFileSync(new URL('./contracts/errors/errors.json', import.meta.url), 'utf8'));
+const CODE_PREFIX_EXIT = Object.freeze(ERROR_REGISTRY.prefixes.map(({ prefix, exitCode }) => [prefix, exitCode]));
+const SIGNAL_EXIT = Object.freeze({ 'signal.sigint': EXIT.SIGINT, 'signal.sigterm': EXIT.SIGTERM });
 
-/** 由错误码前缀推出退出码；没有已知前缀时是 1（运行失败）。 */
+/** 由错误码前缀推出退出码（前缀表来自 contracts/errors/errors.json）；没有已知前缀时是 1（运行失败）。 */
 export function exitCodeFor(code) {
-  for (const [prefix, exit] of CODE_PREFIX_EXIT) if (String(code).startsWith(prefix)) return exit;
+  const text = String(code);
+  if (Object.hasOwn(SIGNAL_EXIT, text)) return SIGNAL_EXIT[text];
+  for (const [prefix, exit] of CODE_PREFIX_EXIT) if (text.startsWith(prefix)) return exit;
   return EXIT.FAILURE;
+}
+
+const CLI_ERROR_MARK = Symbol.for('beiming.cli.CliError');
+
+function hasErrorAncestorNamed(e, className) {
+  for (let p = Object.getPrototypeOf(e); p && p !== Error.prototype; p = Object.getPrototypeOf(p)) {
+    if (p.constructor?.name === className) return true;
+  }
+  return false;
+}
+
+/** 判断是不是 CliError（含独立副本或其子类，收敛跨模块 instanceof 分裂）。 */
+export function isCliError(e) {
+  if (!(e instanceof Error)) return false;
+  if (e[CLI_ERROR_MARK] === true) return true;
+  return hasErrorAncestorNamed(e, 'CliError')
+    && typeof e.code === 'string'
+    && Number.isInteger(e.exitCode)
+    && 'hint' in e
+    && typeof e.toJSON === 'function';
 }
 
 /**
@@ -61,6 +82,10 @@ export function exitCodeFor(code) {
  * 第三个参数可以直接写 hint 字符串，也可以写 { hint, exitCode, data, cause }。
  */
 export class CliError extends Error {
+  static [Symbol.hasInstance](inst) {
+    if (this === CliError) return isCliError(inst);
+    return Function.prototype[Symbol.hasInstance].call(this, inst);
+  }
   constructor(code, message, opts = {}) {
     const { hint = null, exitCode, data, cause } = typeof opts === 'string' || opts === null ? { hint: opts } : opts;
     super(message, cause ? { cause } : undefined);
@@ -69,6 +94,7 @@ export class CliError extends Error {
     this.hint = hint;
     this.exitCode = exitCode ?? exitCodeFor(code);
     if (data !== undefined) this.data = data;
+    Object.defineProperty(this, CLI_ERROR_MARK, { value: true });
   }
   toJSON() { return { code: this.code, message: this.message, hint: this.hint }; }
 }

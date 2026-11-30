@@ -49,13 +49,13 @@ export function createHarvestQueue(initialState = {}) {
     const exams = textSet(unlocksExams);
     const key = computeCandidateKey(candidate);
     const existing = pending.find((row) => isSameThing(row.candidate, candidate));
-    const authors = text(candidate.authorSessionId) ? [candidate.authorSessionId.trim()] : [];
+    const authors = [text(candidate.authorSessionId) ? candidate.authorSessionId.trim() : null];
     if (existing) {
       if (asOf < existing.lastUsedAt) throw new RangeError('复用日期早于上次使用');
       existing.usedByFilms = union(existing.usedByFilms, [film]);
       existing.usedCount = existing.usedByFilms.length;
       existing.unlocksExams = union(existing.unlocksExams, exams);
-      existing.authorSessionIds = union(existing.authorSessionIds, authors);
+      existing.authorSessionIds = union(existing.authorSessionIds ?? [], authors);
       existing.lastUsedAt = asOf;
       if (!existing.promotionProposal && existing.usedCount >= PROMOTION_MIN_FILMS) {
         existing.promotionProposal = createPromotionProposal(existing, { asOf });
@@ -88,7 +88,14 @@ export function createHarvestQueue(initialState = {}) {
     if (!row) return { ok: false, code: 'harvest.not-pending' };
     if (!row.promotionProposal) return { ok: false, code: 'harvest.insufficient-reuse' };
     // 不同队列的顺序 id 可能相同，不能拿另一张卡的提案和试跑证据作数。
-    if (!proposal.candidate || computeCandidateKey(proposal.candidate) !== row.key
+    let proposalKey;
+    try {
+      if (!proposal.candidate || typeof proposal.candidate !== 'object') return { ok: false, code: 'harvest.proposal-mismatch' };
+      proposalKey = computeCandidateKey(proposal.candidate);
+    } catch {
+      return { ok: false, code: 'harvest.proposal-mismatch' };
+    }
+    if (proposalKey !== row.key
         || proposal.candidate.cardDraft?.id !== row.candidate.cardDraft?.id
         || proposal.proposedAt !== row.promotionProposal.proposedAt) return { ok: false, code: 'harvest.proposal-mismatch' };
     if (asOf < row.lastUsedAt) return { ok: false, code: 'harvest.invalid-promotion-date' };
