@@ -14,7 +14,7 @@ import path from 'node:path';
 import { open, HEAD, TAIL, ROOT } from './lib/browser.mjs';
 import { frameOf } from '../../engine/core/clock.js';
 import { mulberry } from '../../engine/core/math.js';
-import { exposureTimes, captureGpuFrame } from '../../engine/render/lib/yuv.mjs';
+import { exposureTimes, captureGpuFrame, shotLock } from '../../engine/render/lib/yuv.mjs';
 
 let B = null;
 test.before(async () => { B = await open(); });
@@ -323,27 +323,55 @@ window.take = () => REC.splice(0);
 window.RESULT = true;
 ` + TAIL;
 
-btest('采集入口 captureGpuFrame 时间超采样（samples=4, shutter=1）：硬切前一帧与切点帧的每个样本都只选到所属输出帧的镜头；单样本仍只传时刻', async () => {
+btest('采集入口 captureGpuFrame 时间超采样（samples=4, shutter=1）：硬切前一帧与切点帧的每个样本都只选到所属输出帧的镜头；按秒取同一时刻结果相同；单样本仍只传时刻', async () => {
   for (const [fps, total, cut] of [[24, 192, 72], [30, 120, 71]]) {
     const dur = total / fps, w = 160, h = 90;
     const pg = await B.page(`cap-${fps}`, capturePage(fps, total, cut), { w, h, init: { __RENDER: { fps, width: w, height: h } } });
     try {
       await pg.result();
       const film = { page: pg.page, check() {} };
-      const grab = async (f, samples) => {
-        await captureGpuFrame(film, f / fps, { w, h, format: 'png', samples, shutter: 1, fps, dur, frame: f, timeoutMs: B.soft ? 180000 : 60000 });
+      const grab = async (t, samples, lock) => {
+        await captureGpuFrame(film, t, { w, h, format: 'png', samples, shutter: 1, fps, dur, lock, timeoutMs: B.soft ? 180000 : 60000 });
         return pg.page.evaluate(() => window.take());
       };
-      const prev = await grab(cut - 1, 4);
+      const byFrame = f => shotLock({ frame: f, fps, pageFps: fps });
+      const prev = await grab((cut - 1) / fps, 4, byFrame(cut - 1));
       assert.deepEqual(prev.map(x => x.shotId), ['S1', 'S1', 'S1', 'S1'], `${fps} fps 第 ${cut - 1} 帧（硬切前一帧）4 个样本全取 S1`);
       assert.deepEqual(prev.map(x => x.t), exposureTimes((cut - 1) / fps, 4, 1, fps, dur), `${fps} fps 样本时刻不变`);
-      assert.ok(prev.slice(2).every(x => frameOf(x.t, fps) === cut), `${fps} fps 后两个样本的时刻已四舍五入到下一镜的帧号（不带输出帧号就会串镜）`);
-      const curr = await grab(cut, 4);
+      assert.ok(prev.slice(2).every(x => frameOf(x.t, fps) === cut), `${fps} fps 后两个样本的时刻已四舍五入到下一镜的帧号（不锁镜头就会串镜）`);
+      const curr = await grab(cut / fps, 4, byFrame(cut));
       assert.deepEqual(curr.map(x => x.shotId), ['S2', 'S2', 'S2', 'S2'], `${fps} fps 第 ${cut} 帧 4 个样本全取 S2`);
-      const single = await grab(cut - 1, 1);
+      // 按秒取（静帧命令写时刻）：整次曝光锁在起点所属的镜头，与按帧取同一时刻逐样本相同
+      for (const f of [cut - 1, cut]) {
+        const bySec = await grab(f / fps, 4, shotLock({ start: f / fps, fps, pageFps: fps }));
+        assert.deepEqual(bySec.map(x => [x.shotId, x.t]), (f === cut ? curr : prev).map(x => [x.shotId, x.t]), `${fps} fps 按秒取 ${f}/${fps} 秒与按帧取第 ${f} 帧相同`);
+      }
+      const late = await grab((cut - 0.25) / fps, 4, shotLock({ start: (cut - 0.25) / fps, fps, pageFps: fps }));
+      assert.deepEqual(late.map(x => x.shotId), ['S2', 'S2', 'S2', 'S2'], `${fps} fps 起点不在整帧上：锁在起点按默认规则选中的镜头`);
+      const single = await grab((cut - 1) / fps, 1, byFrame(cut - 1));
       assert.deepEqual(single, [{ argc: 1, shotId: 'S1', t: (cut - 1) / fps }], `${fps} fps 单样本只调 render(t)，与原来的调用相同`);
     } finally { await pg.close(); }
   }
+});
+
+btest('出片帧率与页面帧率不一致（页面 24、出片 30）：超采样不带帧号，第 71–73 输出帧的 4 个样本照旧按各自时刻选镜', async () => {
+  const pageFps = 24, fps = 30, total = 192, cut = 72, dur = total / pageFps, w = 160, h = 90;
+  const pg = await B.page('cap-anyfps', capturePage(pageFps, total, cut), { w, h, init: { __RENDER: { fps: pageFps, width: w, height: h } } });
+  try {
+    await pg.result();
+    const film = { page: pg.page, check() {} };
+    for (const f of [71, 72, 73]) {
+      const lock = shotLock({ frame: f, fps, pageFps });
+      assert.equal(lock, null, '帧率不一致：不给选镜依据');
+      await captureGpuFrame(film, f / fps, { w, h, format: 'png', samples: 4, shutter: 1, fps, dur, lock, timeoutMs: B.soft ? 180000 : 60000 });
+      const rec = await pg.page.evaluate(() => window.take());
+      // 输出第 72 帧在 2.4 秒，离页面第 72 帧（3 秒）的切点还远：四个样本都在前一镜，调用与没有帧号下传时完全相同
+      assert.deepEqual(rec.map(x => [x.argc, x.shotId]), Array(4).fill([1, 'S1']), `输出第 ${f} 帧（${(f / fps).toFixed(4)} 秒）`);
+      assert.deepEqual(rec.map(x => x.t), exposureTimes(f / fps, 4, 1, fps, dur));
+    }
+    assert.deepEqual(shotLock({ frame: 72, fps: 24, pageFps: null }), { frame: 72 }, '页面没声明帧率按 24：一致');
+    assert.equal(shotLock({ start: 2.4, fps: 30, pageFps: 24 }), null, '按秒取也守同一条规则');
+  } finally { await pg.close(); }
 });
 
 const paperPage = HEAD + `

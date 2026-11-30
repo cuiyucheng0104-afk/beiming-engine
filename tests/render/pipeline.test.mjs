@@ -17,6 +17,7 @@ import { run, skip, tmp, segs, FIX, posix, probe, frames, framemd5, miniRepo } f
 import { parseImplicitLabel } from '../../tools/compliance/lib/aigc.mjs';
 import { concatChunks } from '../../engine/render/lib/chunks.mjs';
 import { rgbToBt709Yuv420, bt709Yuv420ToRgb } from '../../engine/render/lib/yuv.mjs';
+import { ensureDaemon, requestDaemon, CAPTURE_PROTOCOL } from '../../engine/render/daemon.mjs';
 
 const PAGE = `${FIX}/page`;
 const json = r => { try { return JSON.parse(r.stdout); } catch { throw new Error(`stdout 不是一个 JSON 对象：\n${r.stdout}\n${r.log}`); } };
@@ -374,25 +375,101 @@ window.READY = true;
   } finally { m.cleanup(); }
 });
 
-test('时间超采样硬切（--samples 4 --shutter 1）：成片的硬切前一帧只有当前镜头，切点帧只有下一镜头（采集入口把输出帧号交给页面）', { skip, timeout: 180000 }, async () => {
-  const m = miniRepo(null, 'cut');
-  try {
-    fs.mkdirSync(m.film, { recursive: true });
-    // 页面按帧号切镜头：第 0–1 帧全黑，第 2 帧起全白。没收到输出帧号就按样本时刻四舍五入（硬切前一帧后半段的样本会落到下一镜）
-    writeFileSync(join(m.film, 'index.html'), `<!doctype html><meta charset="utf-8"><style>html,body{margin:0;background:#000}canvas{display:block}</style>
+// 按帧号切镜头的夹具页：第 cut 帧起全白，之前全黑。渲染器给了 { frame } / { start } 就整次曝光锁在那一镜，
+// 没给就按样本时刻四舍五入到帧（硬切前一帧后半段的样本会落到下一镜）
+const cutPage = ({ cut, frames }) => `<!doctype html><meta charset="utf-8"><style>html,body{margin:0;background:#000}canvas{display:block}</style>
 <canvas id="c"></canvas><script>
 const c = document.getElementById('c'); c.width = 64; c.height = 64; const g = c.getContext('2d');
-window.DUR = 4 / 24; window.FPS = 24;
-window.render = (t, o) => { g.fillStyle = (o?.frame ?? Math.round(t * 24)) >= 2 ? '#fff' : '#000'; g.fillRect(0, 0, 64, 64); };
+window.DUR = ${frames} / 24; window.FPS = 24;
+window.render = (t, o) => { g.fillStyle = (o?.frame ?? Math.round((o?.start ?? t) * 24)) >= ${cut} ? '#fff' : '#000'; g.fillRect(0, 0, 64, 64); };
 window.READY = true;
-</script>`);
-    const out = join(m.base, 'cut.mp4');
-    const r = await run(m.script('video.mjs'), [m.film, '--size', '64x64', '--capture', 'yuv420', '--samples', '4', '--shutter', '1', '--out', out, '--progress', 'none'], { cwd: m.repo });
+</script>`;
+const grayFrames = file => {
+  const buf = execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], { maxBuffer: 1 << 24 });
+  return Array.from({ length: buf.length / (64 * 64) }, (_, f) => { const v = buf[f * 64 * 64 + 32 * 64 + 32]; return v < 40 ? '黑' : v > 215 ? '白' : `灰 ${v}`; });
+};
+
+test('时间超采样硬切（--samples 4 --shutter 1）：成片的硬切前一帧只有当前镜头，切点帧只有下一镜头；静帧按帧取与按秒取同一时刻逐字节相同', { skip, timeout: 180000 }, async () => {
+  const m = miniRepo(null, 'cut');
+  const stateFile = join(m.base, 'daemon-state.json');
+  try {
+    fs.mkdirSync(m.film, { recursive: true });
+    writeFileSync(join(m.film, 'index.html'), cutPage({ cut: 2, frames: 4 }));
+    const out = join(m.base, 'cut.mp4'), blur = ['--samples', '4', '--shutter', '1'];
+    const r = await run(m.script('video.mjs'), [m.film, '--size', '64x64', '--capture', 'yuv420', ...blur, '--out', out, '--progress', 'none'], { cwd: m.repo });
     assert.equal(r.code, 0, r.log);
-    const buf = execFileSync('ffmpeg', ['-v', 'error', '-i', out, '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], { maxBuffer: 1 << 24 });
-    const mid = f => buf[f * 64 * 64 + 32 * 64 + 32];
-    assert.deepEqual([0, 1, 2, 3].map(f => (mid(f) < 40 ? '黑' : mid(f) > 215 ? '白' : `灰 ${mid(f)}`)), ['黑', '黑', '白', '白']);
+    assert.deepEqual(grayFrames(out), ['黑', '黑', '白', '白']);
+
+    const p = await run(m.script('video.mjs'), [m.film, '--size', '64x64', '--capture', 'yuv420', ...blur, '--plan', '--out', join(m.base, 'plan.mp4'), '--progress', 'none'], { cwd: m.repo });
+    assert.equal(p.code, 0, `--plan 的试渲走同一个采集入口：${p.log}`);
+
+    const byFrame = join(m.base, 'by-frame'), bySec = join(m.base, 'by-sec');
+    const s1 = await run(m.script('still.mjs'), [m.film, '--frame', '1', '--size', '64x64', '--format', 'png', ...blur, '--out', byFrame], { cwd: m.repo });
+    const s2 = await run(m.script('still.mjs'), [m.film, String(1 / 24), '--size', '64x64', '--format', 'png', ...blur, '--out', bySec], { cwd: m.repo });
+    assert.equal(s1.code, 0, s1.log);
+    assert.equal(s2.code, 0, s2.log);
+    const png = dir => readFileSync(join(dir, readdirSync(dir).find(n => n.endsWith('.png'))));
+    assert.ok(png(byFrame).equals(png(bySec)), '按秒取 1/24 秒与按帧取第 1 帧是同一张图');
+    const px = execFileSync('ffmpeg', ['-v', 'error', '-i', join(bySec, readdirSync(bySec).find(n => n.endsWith('.png'))), '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], { maxBuffer: 1 << 20 });
+    assert.ok(px[32 * 64 + 32] < 40, `硬切前一帧的静帧只有当前镜头（中心亮度 ${px[32 * 64 + 32]}）`);
+
+    // 经常驻进程取同一帧：选镜依据随请求带过去，图与直接取的相同
+    const hot = join(m.base, 'by-daemon');
+    const s3 = await run(m.script('still.mjs'), [m.film, '--frame', '1', '--size', '64x64', '--format', 'png', ...blur, '--daemon', '--daemon-state', stateFile, '--out', hot], { cwd: m.repo });
+    assert.equal(s3.code, 0, s3.log);
+    assert.ok(png(hot).equals(png(byFrame)), '经常驻进程取的第 1 帧与直接取的是同一张图');
+  } finally {
+    spawnSync(process.execPath, [m.script('daemon.mjs'), 'stop', '--state-file', stateFile], { cwd: m.repo });
+    m.cleanup();
+  }
+});
+
+test('--fps 30 --any-fps（页面固定 24 fps）加时间超采样：输出帧号不当成页面帧号，第 71–73 输出帧仍是前一镜；按帧取的静帧也一样', { skip, timeout: 180000 }, async () => {
+  const m = miniRepo(null, 'anyfps');
+  try {
+    fs.mkdirSync(m.film, { recursive: true });
+    writeFileSync(join(m.film, 'index.html'), cutPage({ cut: 72, frames: 96 }));   // 页面第 72 帧 = 3 秒切镜；输出第 72 帧在 2.4 秒
+    const out = join(m.base, 'any.mp4'), odd = ['--fps', '30', '--any-fps', '--samples', '4', '--shutter', '1'];
+    const r = await run(m.script('video.mjs'), [m.film, '--size', '64x64', '--capture', 'yuv420', '--frames', '71:74', ...odd, '--out', out, '--progress', 'none'], { cwd: m.repo });
+    assert.equal(r.code, 0, r.log);
+    assert.deepEqual(grayFrames(out), ['黑', '黑', '黑']);
+    const dir = join(m.base, 'still');
+    const s = await run(m.script('still.mjs'), [m.film, '--frame', '72', '--size', '64x64', '--format', 'png', ...odd, '--out', dir], { cwd: m.repo });
+    assert.equal(s.code, 0, s.log);
+    const px = execFileSync('ffmpeg', ['-v', 'error', '-i', join(dir, readdirSync(dir).find(n => n.endsWith('.png'))), '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], { maxBuffer: 1 << 20 });
+    assert.ok(px[32 * 64 + 32] < 40, `输出第 72 帧的静帧仍是前一镜（中心亮度 ${px[32 * 64 + 32]}）`);
   } finally { m.cleanup(); }
+});
+
+test('常驻进程的采集协议版本：升级前留下的旧进程（状态里没有版本号）不复用，停掉后换新的；版本相同才复用', { skip, timeout: 120000 }, async () => {
+  const dir = tmp('beiming-daemon-proto-');
+  const stateFile = join(dir, 'state.json'), stopped = join(dir, 'stopped');
+  // 旧版常驻进程的替身：/status 不报协议版本，收到 /stop 记一笔后退出
+  writeFileSync(join(dir, 'old.cjs'), `const http = require('http'), fs = require('fs');
+const s = http.createServer((q, r) => {
+  if (q.url === '/stop') { fs.writeFileSync(${JSON.stringify(stopped)}, '1'); r.end('{"ok":true}'); setTimeout(() => process.exit(0), 10); return; }
+  r.end(JSON.stringify({ ok: true, pid: process.pid, renders: 0 }));
+});
+s.listen(0, '127.0.0.1', () => fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify({ pid: process.pid, port: s.address().port, token: 'old' })));
+setTimeout(() => process.exit(0), 100000);`);
+  const old = spawnSync(process.execPath, ['-e', `const c = require('child_process').spawn(process.execPath, [${JSON.stringify(join(dir, 'old.cjs'))}], { detached: true, stdio: 'ignore' }); c.unref();`]);
+  assert.equal(old.status, 0);
+  let fresh = null;
+  try {
+    for (let i = 0; i < 100 && !existsSync(stateFile); i++) await new Promise(r => setTimeout(r, 50));
+    const oldPid = JSON.parse(readFileSync(stateFile, 'utf8')).pid;
+    fresh = await ensureDaemon({ stateFile, gpu: 'software-ok', idleTimeout: 60 });
+    assert.equal(fresh.started, true, '旧进程不复用');
+    assert.notEqual(fresh.pid, oldPid);
+    assert.equal(fresh.status.protocol, CAPTURE_PROTOCOL);
+    assert.ok(existsSync(stopped), '旧进程收到了 /stop');
+    const again = await ensureDaemon({ stateFile, gpu: 'software-ok', idleTimeout: 60 });
+    assert.deepEqual([again.started, again.pid], [false, fresh.pid], '版本相同的常驻进程照常复用');
+  } finally {
+    if (fresh) await requestDaemon(fresh, '/stop', {}, { timeoutMs: 5000 }).catch(() => {});
+    else { try { process.kill(JSON.parse(readFileSync(stateFile, 'utf8')).pid, 'SIGTERM'); } catch {} }
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('daemon.mjs + still.mjs --daemon：常驻热浏览器复用、源文件改动自动热重载与干净停机', { skip, timeout: 180000 }, async () => {

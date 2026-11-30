@@ -30,6 +30,8 @@
 //     texts(t)  该时刻画面上的文字。window.TEXTS 每条都带 { id, text, x0, y0, x1, y1, box: [x, y, w, h], alpha }（见 normalizeTexts）
 //     warm      预热时刻：每个镜头渲一帧，提前编译着色器、上传贴图、生成阴影贴图，最后回到 t = 0
 // render(t) 的帧号 f = frameOf(t, fps)，镜头里的一拍二、一拍三都从它量化（engine/core/clock.js）。
+// 渲染器做时间超采样时调 render(样本时刻, { frame: 输出帧号 })（按帧取）或 render(样本时刻, { start: 曝光起点秒 })（按秒取）：
+// 整次曝光都用同一个镜头（那一帧 / 起点时刻所属的镜头），样本自己的 t、f 不变。
 //
 // 下面几个是纯函数（Node 里能直接测）：
 //   renderInfo(win)              读并校验 win.__RENDER → { fps, width, height, profile } 或 null（没注入）；
@@ -67,6 +69,13 @@ function parseShotFrame(opts) {
   else throw new TypeError(`render：输出帧选项要是对象 { frame | outputFrame } 或非负整数，收到 ${show(opts)}`);
   if (v === null || v === undefined) return null;
   if (!(Number.isInteger(v) && v >= 0)) throw new TypeError(`render：输出帧号要是非负整数，收到 ${show(v)}`);
+  return v;
+}
+// render(t, { start })：曝光起点（秒）。按秒取的时间超采样用它把整次曝光锁在起点所属的镜头
+function parseShotStart(opts) {
+  const v = opts && typeof opts === 'object' ? opts.start : undefined;
+  if (v === null || v === undefined) return null;
+  if (typeof v !== 'number' || !Number.isFinite(v)) throw new TypeError(`render：曝光起点要是秒数，收到 ${show(v)}`);
   return v;
 }
 
@@ -213,7 +222,13 @@ export function createFilm({ width, height, designWidth, designHeight, fit, fps,
     window.render = (t, opts) => {
       t = Math.min(Math.max(t, 0), dur - 1e-6);
       const f = frameOf(t, rate);
-      const shotFrame = parseShotFrame(opts);
+      let shotFrame = parseShotFrame(opts);
+      const start = shotFrame === null ? parseShotStart(opts) : null;
+      if (start !== null) {
+        // 起点时刻照默认规则选出的镜头，用它的第一帧锁定。shortcut: 老写法里两个切点挤在同一帧内（不足一帧的镜头）时会锁到后一个，要精确就让 table.at 直接收镜头
+        const t0 = Math.min(Math.max(start, 0), dur - 1e-6);
+        shotFrame = table.at(t0, frameOf(t0, rate)).entry.inFrame;
+      }
       const { entry, ctx: sctx } = table.at(t, f, shotFrame);
       const S = entry.shot;
       S.update(t, f, sctx);

@@ -338,9 +338,9 @@ export async function readContract(page, dir = '') {
 /**
  * 渲一帧：window.render(t)（可返回 Promise），settle='raf2' 时再等两次 requestAnimationFrame（Vulkan 下显示层清屏提交），
  * 然后读上下文丢失计数；超时、抛错、上下文丢失都抛 RenderError。where 写进报错（"第 2 段第 37 帧（t=1.5417s）"）。
- * frame：重放时间超采样的样本时给它所属的输出帧号，页面收到 render(t, { frame })；不给就只调 render(t)。
+ * lock：重放时间超采样的样本时给它的选镜依据（lib/yuv.mjs 的 shotLock），页面收到 render(t, lock)；不给就只调 render(t)。
  */
-export async function renderFrame(film, t, { timeoutMs = frameTimeoutMs(), settle = 'none', where = `t=${t}`, signal, frame = null } = {}) {
+export async function renderFrame(film, t, { timeoutMs = frameTimeoutMs(), settle = 'none', where = `t=${t}`, signal, lock = null } = {}) {
   let timer;
   const stuck = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new RenderError('timeout.frame', `${where}：render(t) 超过 ${timeoutMs / 1000} 秒没有返回`, {
@@ -351,12 +351,12 @@ export async function renderFrame(film, t, { timeoutMs = frameTimeoutMs(), settl
   if (signal) waits.push(abortion(signal));
   let faults;
   try {
-    faults = await Promise.race([film.page.evaluate(async ({ t, settle, frame }) => {
-      if (frame != null) await window.render(t, { frame });
+    faults = await Promise.race([film.page.evaluate(async ({ t, settle, lock }) => {
+      if (lock) await window.render(t, lock);
       else await window.render(t);
       if (settle === 'raf2') await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       return window.__BEIMING_FAULTS ? window.__BEIMING_FAULTS.length : 0;
-    }, { t, settle, frame }), ...waits]);
+    }, { t, settle, lock }), ...waits]);
   } catch (e) {
     if (e instanceof RenderError || signal?.aborted) throw signal?.aborted ? signal.reason : e;
     film.check();

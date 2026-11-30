@@ -8,7 +8,7 @@
 //   node engine/render/daemon.mjs serve  [<影片目录>] [--port 0] [--state-file <文件>] [--idle-timeout 1800]
 //
 //   defaultStateFile()                      当前仓库与用户的默认状态文件路径（系统临时目录下，mode 0600）
-//   ensureDaemon(opts)                      确认守护进程存活（未启动则拉起后台进程并等就绪），返回状态描述
+//   ensureDaemon(opts)                      确认守护进程存活（未启动则拉起后台进程并等就绪；采集协议版本不同的旧进程先停掉再拉起新的），返回状态描述
 //   requestDaemon(stateFile, path, body)    向守护进程发带口令的本地 HTTP 请求，还原 RenderError 错误码与退出码
 import fs from 'node:fs';
 import os from 'node:os';
@@ -28,6 +28,8 @@ import { captureGpuFrame } from './lib/yuv.mjs';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// 采集协议版本：/render 请求体的字段有增减就加一（常驻进程不认识的字段会被悄悄忽略）。客户端只复用版本相同的常驻进程
+export const CAPTURE_PROTOCOL = 2;
 const userTag = () => { try { return os.userInfo().username.replace(/[^A-Za-z0-9_-]/g, '_'); } catch { return 'user'; } };
 
 export function defaultStateFile() {
@@ -117,11 +119,25 @@ async function probeDaemon(stateFile) {
   }
 }
 
+async function stopRunning(st) {
+  try {
+    await requestDaemon(st, '/stop', {}, { timeoutMs: 5000 });
+  } catch {
+    try { process.kill(st.pid, 'SIGTERM'); } catch {}
+  }
+  const end = Date.now() + 5000;
+  while (Date.now() < end && alive(st.pid)) await sleep(50);
+}
+
 export async function ensureDaemon({
   stateFile = defaultStateFile(), idleTimeout = 1800, warmDir = null, gpu, angle, signal,
 } = {}) {
   const existing = await probeDaemon(stateFile);
-  if (existing) return { ...existing, started: false };
+  if (existing?.status.protocol === CAPTURE_PROTOCOL) return { ...existing, started: false };
+  if (existing) {   // 升级前留下的常驻进程：不认新请求里的字段，停掉换新的
+    await stopRunning(existing);
+    try { fs.rmSync(stateFile, { force: true }); } catch {}
+  }
 
   const args = [THIS_FILE, 'serve', ...(warmDir ? [warmDir] : []), '--state-file', stateFile, '--idle-timeout', String(idleTimeout)];
   if (gpu) args.push('--gpu', gpu);
@@ -202,13 +218,7 @@ async function main({ opts, args, log, life, signal }) {
       log.info('常驻渲染守护进程本来就没在跑');
       return { data: { stopped: false, wasRunning: false } };
     }
-    try {
-      await requestDaemon(st, '/stop', {}, { timeoutMs: 5000 });
-    } catch {
-      try { process.kill(st.pid, 'SIGTERM'); } catch {}
-    }
-    const end = Date.now() + 5000;
-    while (Date.now() < end && alive(st.pid)) await sleep(50);
+    await stopRunning(st);
     try { fs.rmSync(stateFile, { force: true }); } catch {}
     log.info(`已停止常驻渲染守护进程（PID ${st.pid}）`);
     return { data: { stopped: true, pid: st.pid } };
@@ -328,6 +338,7 @@ async function runServeLoop({ opts, args, stateFile, log, life, signal }) {
       return reply(200, {
         ok: true,
         pid: process.pid,
+        protocol: CAPTURE_PROTOCOL,
         renders,
         loadedFilm: active?.rel ?? null,
         trackedFiles: active ? active.stamps.size : 0,
@@ -362,7 +373,7 @@ async function runServeLoop({ opts, args, stateFile, log, life, signal }) {
             if (samples > 1 || format === 'yuv420') {
               img = await captureGpuFrame(film, body.t, {
                 w: body.w, h: body.h, format, quality: body.quality ?? 92,
-                samples, shutter, fps: body.fps ?? 24, dur: film.contract?.dur ?? Infinity, frame: body.frame ?? null,
+                samples, shutter, fps: body.fps ?? 24, dur: film.contract?.dur ?? Infinity, lock: body.lock ?? null,
                 timeoutMs: body.frameTimeoutMs, settle, where: body.where ?? `t=${body.t}`, signal,
               });
             } else {

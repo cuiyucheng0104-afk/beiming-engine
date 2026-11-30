@@ -6,8 +6,9 @@
 //   rawYuvInputArgs(w, h, fps)           FFmpeg 裸 yuv420p 管道输入参数（带 tv / bt709 四项色彩标记）
 //   captureGpuFrame(film, t, opts)       在页面内跑 render(t)（samples > 1 时在线性光下累积子帧运动模糊），并在 WebGL2 中直接
 //                                        输出 yuv420p 裸流或 png/jpeg Buffer；默认 samples=1 且非 yuv420 时外层仍走原 capture 路径。
-//                                        opts.frame（输出帧号）在 samples > 1 时随每个样本交给页面：render(样本时刻, { frame })，
+//                                        opts.lock（shotLock 的返回值）在 samples > 1 时随每个样本交给页面：render(样本时刻, lock)，
 //                                        页面按它选镜头，硬切前一帧的曝光不混进下一镜；单样本只调 render(t)
+//   shotLock({ frame, start, fps, pageFps })   超采样时交给页面的选镜依据，成片采集、QA 重放、静帧、试渲共用这一条规则
 import { RenderError } from './errors.mjs';
 
 const clampByte = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
@@ -93,9 +94,16 @@ export function exposureTimes(t, samples, shutter, fps, dur) {
   return Array.from({ length: count }, (_, s) => Math.min(maxT, t + (s / count) * (shutter / fps)));
 }
 
+// 超采样时整次曝光该锁在哪个镜头：按帧取给 { frame: 输出帧号 }，按秒取给 { start: 曝光起点秒 }。
+// 只在出片帧率与页面帧率一致时给：不一致（--any-fps）时输出帧号不是页面的帧号，返回 null，页面照旧按每个样本的时刻选镜。
+export function shotLock({ frame = null, start = null, fps, pageFps } = {}) {
+  if (!(Math.abs(fps - (pageFps ?? 24)) <= 1e-9)) return null;
+  return frame != null ? { frame } : start != null ? { start } : null;
+}
+
 // 注入页面的惰性单例渲染合成与色彩转换代码（完全在浏览器沙盒内运行，不触发任何网络请求）
 async function browserCaptureStep(arg) {
-  const { times, format, quality, settle, w, h, frame } = arg;
+  const { times, format, quality, settle, w, h, lock } = arg;
   const state = (window.__BEIMING_GPU_CAPTURE ??= (() => {
     const glCanvas = document.createElement('canvas');
     glCanvas.width = 16;
@@ -415,7 +423,7 @@ async function browserCaptureStep(arg) {
 
   const end = arg.phase === 'first' ? 1 : count;
   for (let s = arg.phase === 'remaining' ? 1 : 0; s < end; s++) {
-    if (count > 1 && frame != null) await window.render(times[s], { frame });   // 样本属于哪个输出帧：页面按它选镜头
+    if (count > 1 && lock) await window.render(times[s], lock);   // 整次曝光锁在同一镜：页面按 lock 选镜头
     else await window.render(times[s]);
     if (settle === 'raf2') await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
     compositeDomCanvases();
@@ -534,7 +542,7 @@ async function browserCaptureStep(arg) {
  */
 export async function captureGpuFrame(film, t, {
   w, h, format = 'yuv420', quality = 95, samples = 1, shutter = 0.5, fps = 24, dur = Infinity,
-  timeoutMs = 60000, settle = 'none', where = `t=${t}`, signal, afterFirstSample, frame = null,
+  timeoutMs = 60000, settle = 'none', where = `t=${t}`, signal, afterFirstSample, lock = null,
 } = {}) {
   film.check();
   if (signal?.aborted) throw signal.reason;
@@ -553,7 +561,7 @@ export async function captureGpuFrame(film, t, {
   try {
     // 注意：绝不把长生命周期永不决议的 film.failed 直接放进每帧 Promise.race，
     // 否则 V8 会在 film.failed 的内部反应链上永久挂载每帧 4.15MB 的 PromiseResult 造成 20GB 内存泄漏。
-    const args = { times: exposureTimes(t, samples, shutter, fps, dur), format, quality, settle, w, h, frame };
+    const args = { times: exposureTimes(t, samples, shutter, fps, dur), format, quality, settle, w, h, lock };
     // 第一子帧对应时间轴的整数帧；在继续曝光前采文字和投影，保留 GPU 已累积的颜色。
     if (samples > 1 && afterFirstSample) {
       await Promise.race([film.page.evaluate(browserCaptureStep, { ...args, phase: 'first' }), guard]);

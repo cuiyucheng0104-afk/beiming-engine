@@ -338,6 +338,43 @@ test('混合帧率同批出片：24 fps 作品同一帧的颗粒种子，单独�
   }
 });
 
+test('混合帧率同批出片：镜头里省略帧率的 heldTime(f, n) 不随同一进程里另一部帧率不同的作品变化', { todo: '省略帧率时读的是进程全局帧率，后建的作品会改掉它；要改时钟模块的取值方式，待单独的修复合入' }, async t => {
+  const env = await loadTslMock(t);
+  if (!env) return;
+  let createFilm;
+  try {
+    await (await import('../../engine/offscreen/canvas.mjs')).loadCanvas();
+    ({ createFilm } = await import('../../engine/offscreen/film.mjs'));
+  } catch (e) { if (String(e.code).startsWith('env.')) return t.skip(`离屏 Canvas 不可用：${e.message}`); throw e; }
+  const { createLook } = await import('../../engine/offscreen/tsl/look.js');
+  const { filmFps, setFilmFps, heldTime } = await import('../../engine/core/clock.js');
+  const prevFps = filmFps();
+  const works = [];
+  const makeWork = async fps => {
+    const h = env.makeHarness(), rec = {};
+    const scene = new env.THREE.Scene(), camera = new env.THREE.PerspectiveCamera(45, 32 / 18, 0.1, 100);
+    const film = await createFilm({ THREE: env.THREE, TSL: h.TSL, renderer: h.renderer, pipeline: () => ({ render() {} }), width: 32, height: 18 });
+    const work = film.work({
+      dur: 2, fps, look: createLook(h, { width: 32, height: 18, ss: 1 }),
+      shots: [{ in: 0, shot: { scene, camera, update(_t, f) { rec.held = heldTime(f, 2); }, look: tt => ({ t: tt, outline: false }) } }],
+    });
+    works.push(work);
+    return { work, rec };
+  };
+  try {
+    const a = await makeWork(24);
+    a.work.render(5);
+    const alone = a.rec.held;
+    assert.equal(alone, 4 / 24, '24 fps 作品第 5 帧一拍二：停在第 4 帧的时刻');
+    await makeWork(30);
+    a.work.render(5);
+    assert.equal(a.rec.held, alone, '同批再建一部 30 fps 作品之后重渲同一帧，量化结果不变');
+  } finally {
+    setFilmFps(prevFps);
+    for (const w of works) w.dispose();
+  }
+});
+
 test('未支持的 stage 显式抛 unsupported.look，关闭状态不误报', async t => {
   const env = await loadTslMock(t);
   if (!env) return;
