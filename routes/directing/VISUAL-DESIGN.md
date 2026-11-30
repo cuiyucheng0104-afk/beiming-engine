@@ -40,7 +40,7 @@
 
 **写进阐述的色值要注明来源**：`style-17-spy-titles` 的四个色值与示例文件逐字相同（`$甲/styles/spy-titles/demo/paper.js:5-6`），"写进了阐述"不等于"是本片的设计"。
 
-**实现状态**：A 路线没有风格版本数据结构（T06 planned）；`docs/routes/templates/project-beiming.json` 只有 `style{id, version, baseline}`，渲染器不读【未实现】。本规范的 `templates/style-lock.json` 是草案；其中 `metrics`（调色后像素到最近色板色的 OKLab 距离分布、每百万像素的墨线长度、Kuwahara 有效半径）是给"同帧对照"配的辅助数字，计算脚本【未实现】。
+**实现状态**：A 路线没有风格版本数据结构（T06 planned）；`docs/routes/templates/project-beiming.json` 只有 `style{id, version, baseline}`，渲染器不读（[占位卡：只读过，尚未接入渲染](../../beiming/cards/shading/craft-color-script/card.json)）。本规范的 `templates/style-lock.json` 是草案；其中 `metrics`（调色后像素到最近色板色的 OKLab 距离分布、每百万像素的墨线长度、Kuwahara 有效半径）是给"同帧对照"配的辅助数字，计算脚本【未实现】。
 
 ## 2. 色彩脚本
 
@@ -76,13 +76,13 @@
 - 先弄清这种画风在现实里对应什么材料和工序，再照那套工序去造：拼贴是桌上有厚度、有撕边纤维、有窗光阴影的纸，黏土是带指纹和微抖的手捏泥（风格库乙把这一条列为质量标准的第一条，`$乙/AGENTS.md:10-14`）；浮雕木刻里墨色是留下来的木面、白是刀刻掉的部分，亮处靠多刻（`$甲/styles/woodcut/STYLE.md:10`）。本仓库 `cases/source/style-15-woodcut/TREATMENT.md:33-38` 把"光是刻出来的"写成了镜头表里的刀法规则。只在屏幕上叠滤镜的画风，一动就露馅【通用工艺】。
 - **灰度缩略图**【通用工艺·建议】：整帧转亮度，缩到 240 px 宽，高斯模糊 σ≈2，看主体是不是第一落点；远层不能比近层更黑（[craft/two-five-d.md §1.4](craft/two-five-d.md)）。主体与紧邻背景的明度差建议不少于约 0.15（OKLab ΔL）；不够时，必须由墨线、边缘光、色相差、彩度差中至少两项承担分离，并写进 style-lock。命令：`ffmpeg -i <帧>.png -vf "format=gray,scale=240:-2,gblur=sigma=2" <缩略图>.png`。验收表也有灰阶项（`docs/routes/validation-and-rtx.md:318`）。
   - 【仓库实证·复算】北冥样片：观众在逆光里看到的鲲主色是一影 `#4E5888`（OKLab L 0.473），天顶 `#4F5BBF` 是 0.515，ΔL 只有约 0.04；灰度里鲲背会和天空并在一起，分离实际由墨线、暖补光和色相差承担（色板见 `src/toon.js:15-17`，换算命令见 [craft/toon.md §5.2](craft/toon.md)）。迁到原生路线（GLB 不带屏幕墨线，`AGENTS.md:39`）或换成不画墨线的风格时，主体会直接化进天空，必须先重定明度。
-- **剪影**【通用工艺·建议】：关掉后期，给主体换纯黑不受光的材质（或用 `scene.overrideMaterial`）渲一帧，缩到 160 px 宽，仍要认得出物种和动作。仓库没有现成的剪影开关，需在作品里自写【未实现】。反例：豹变的评审正是在这里出问题（豹读成灵缇、黄鼠狼、泰迪熊），见 `cases/source/local-baobian-film/tools/w2_review_render.js:25`。
+- **剪影**【通用工艺·建议】：关掉后期，给主体换纯黑不受光的材质（或用 `scene.overrideMaterial`）渲一帧，缩到 160 px 宽，仍要认得出物种和动作。仓库没有现成的剪影开关，需在作品里自写（[占位卡：只读过，尚未接入渲染](../../beiming/cards/shading/craft-silhouette/card.json)）。反例：豹变的评审正是在这里出问题（豹读成灵缇、黄鼠狼、泰迪熊），见 `cases/source/local-baobian-film/tools/w2_review_render.js:25`。
 - 文化符号：远山、建筑、纹样不能读成别的地域符号（豹变 C 版远山读成富士山，同一评审文件）。
 - 不把后期滤镜当成三维建模：给照片加阴影不等于建了三维场景，减弱描边也不会自动变成写实渲染（`AGENTS.md:36`；`docs/routes/beiming-style.md:173`）。三渲二说的是三维物体输出二维视觉语言，并不要求背景、人物、特效都做成三维（用户对 E 组的纠正，记录位置见文末出处段）。
 - 好不好看另有复核办法：眯眼缩略图、水平翻转、5 秒复述、与基准帧并排比数字（§8"审美复核"），技术通过不等于这几项通过。
 - 用户确认有记录（DIRECTING 关口 2）。
 
-**仓库现状**：A 路线的校准场景（T05，`lab/style-calibration/`）不存在【未实现】；`lab/kun.js` 用临时描边、`lab/look.js` 用测试材质，都不能单独证明正片一致（`docs/routes/beiming-style.md:151`）。
+**仓库现状**：A 路线的校准场景（T05，`lab/style-calibration/`）不存在（[占位卡：只读过，尚未接入渲染](../../beiming/cards/shading/craft-style-calibration/card.json)）；`lab/kun.js` 用临时描边、`lab/look.js` 用测试材质，都不能单独证明正片一致（`docs/routes/beiming-style.md:151`）。
 
 ## 4. 构图与镜头语法
 
@@ -137,8 +137,8 @@
 | 镜头、雾、水、颗粒 | 每帧 | 按未量化的时间 | `src/shotA.js:91-98`；`engine/look/index.js:137` |
 | 人物、墨线沸腾、鸽群、倒影 | 一拍二 | `q12`／`boilFps 12`／`hold(f,2)` | `src/girl.js:4,78`；`src/look.js:27`；`src/shotA.js:99-100` |
 | 鲲（被困）、海草、云丝、镜片里的鲲 | 一拍三 | `heldTime(f,3)` | `src/shotA.js:103`；`src/shotC.js:165`；`src/kun.js:353,377-378` |
-| 鲲（苏醒） | 一拍二 | 【未实现】 | — |
-| 鹏（化鹏后） | 一拍一 | 【未实现】现有将化模型是身体一拍三、翅膀一拍二 | `src/kun_peng.js:10-11` |
+| 鲲（苏醒） | 一拍二 | [占位卡（只读过，尚未接入渲染）](../../beiming/cards/motion/craft-cadence-anchor/card.json) | — |
+| 鹏（化鹏后） | 一拍一 | [占位卡（只读过，尚未接入渲染）](../../beiming/cards/motion/craft-cadence-anchor/card.json)；现有将化模型是身体一拍三、翅膀一拍二 | `src/kun_peng.js:10-11` |
 
 **规则**（展开见 [craft/animation.md §0、§2](craft/animation.md)）：时间只从整数帧推导；每条轨道一个 n；被量化对象的所有输入（含条件判断、注视目标、材质里画的线的沸腾）也按它的拍号取——墨线沸腾的节拍等于该物体的绘制节拍，环境与底板上的线可以另定【通用工艺】；样片的已知偏差：鲲身材质线随全局墨线时钟一拍二沸腾，而鲲姿态一拍三，二者干涉成 2-1-1-2 的变化节奏，是否保留由看片决定（`src/shotC.js:165,198`；`src/kun.js:182-183`）；切点与节拍切换放在公倍数帧（一拍二＋一拍三取 6 的倍数）；周期动作的频率不超过 fps/(2n)，否则会混叠（鸽群扑翼 7.9–9.9 Hz 一拍二取样后成了 2–4 Hz 的错序扑翼，【仓库实证·复算】）；着色器里的时间也要按轨道分（鲲的顶点着色器读量化后的 `uKunT`，`src/kun.js:501`）。
 
@@ -174,7 +174,7 @@ C 路线的分对象节拍可以借：浪片 12 fps、人偶与镜头 24 fps（`
   - 字幕时长：每条最长约 7 s、最多两行；相邻两条间隔不少于 2 帧（24 fps 下约 0.083 s；`ppt-jianlong/jianlong/tools/subs.py:6` 留的 0.05 s 在 30 fps 下只有 1.5 帧，会读成闪一下）；起止离切点不足约 12 帧时吸附到切点。读速以每秒字数上限复核，取发布平台规范的值。
   - 画在世界里的字（木牌、招牌）要经过 Kuwahara、纸纹和颗粒：字所在区域取近景小笔触半径、字高不小于画高约 4%，并出 4K 与 1080 对照帧确认笔画没被抹掉（同类问题见 [craft/toon.md §5.3](craft/toon.md)）。
 - 分辨率：显示层按 H/1040 缩放；Canvas 2D 的 `blur()` 与 `shadowBlur` 不随变换缩放，要手动乘倍率（`engine/overlay/text.js:11,47-48`；`src/shotB.js:36,40`）。
-- 页面通过 `window.TEXTS(t)` 报告每一时刻画面上的文字与方框（`src/hud.js:362-381`），只覆盖显示层；可读时长检查器 A 路线还没有，世界内文字也要自己投影成屏幕框再加入 `TEXTS`【未实现】。C 路线有把世界内文字四角投影成屏幕框的写法（`cases/source/style-77-desktop-flythrough/src/main.js:49-60`，代码来自 `$甲` 示例，见 SOURCES §3）。
+- 页面通过 `window.TEXTS(t)` 报告每一时刻画面上的文字与方框（`src/hud.js:362-381`），只覆盖显示层；可读时长检查器 A 路线还没有（占位卡：[核对文字可读时长](../../beiming/cards/delivery/craft-text-duration/card.json)、[检查文字安全区](../../beiming/cards/delivery/craft-text-safe-area/card.json)，均只读过，尚未接入渲染），世界内文字也要自己投影成屏幕框再加入 `TEXTS`【未实现】。C 路线有把世界内文字四角投影成屏幕框的写法（`cases/source/style-77-desktop-flythrough/src/main.js:49-60`，代码来自 `$甲` 示例，见 SOURCES §3）。
 
 ## 7. IP 与品牌图像规则
 
@@ -245,7 +245,7 @@ C 路线的分对象节拍可以借：浪片 12 fps、人偶与镜头 24 fps（`
 | 主体 | 主体与紧邻背景的明度差 | OKLab ΔL ≥ 约 0.15，或写明哪两项承担分离 | 色板级可算（toon §5.2 的命令）；成片取样无 |
 | 主体 | 关键时刻主体占画高 | 量轮廓面积或最短边 | 无 |
 | 主体 | 强调色出现的次数与位置 | 按 style-lock 的 `only` 规则逐镜核对 | 无 |
-| 2.5D | 露边、截断边、接缝 | 在最大相机运动处渲 `dbg=scene`（two-five-d 附录 B） | 无；逐帧投影检查【未实现】 |
+| 2.5D | 露边、截断边、接缝 | 在最大相机运动处渲 `dbg=scene`（two-five-d 附录 B） | 无；逐帧投影检查（[占位卡：只读过，尚未接入渲染](../../beiming/cards/camera/craft-plate-bleed/card.json)） |
 | 2.5D | 纹素密度 ρ | two-five-d §2.2 的公式 | 无 |
 | 线与笔触 | 原生 4K 与 1080 的 1:1 对照：屏幕墨线**和**材质内画线 | toon §5.3 的命令 | 无 |
 | 线与笔触 | 远景线密度、人脸笔触半径 | `dbg=line`、`dbg=kuwahara` | 有 |
