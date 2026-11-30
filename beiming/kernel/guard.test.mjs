@@ -8,8 +8,19 @@ import { fileURLToPath } from 'node:url';
 import { checkArchitecture } from './guard.mjs';
 
 const tableFile = 'beiming/kernel/contracts/ownership/ownership.json';
+const budgetFile = 'beiming/kernel/size-budget.json';
 const guardFile = fileURLToPath(new URL('./guard.mjs', import.meta.url));
 const registered = ['.', 'api', 'kernel', 'kernel/contracts', 'kernel/eval', 'sources', 'sources/core', 'api/nested'];
+
+const componentEntries = (entries) => entries.filter((entry) => (
+  entry !== '.' && (!entry.includes('/') || /^(?:kernel|sources)\/[^/]+$/.test(entry))
+));
+
+const defaultBudgetFor = (entries, evalFieldDebt = []) => ({
+  format: 'beiming-size-budget/0.1',
+  components: Object.fromEntries(componentEntries(entries).map((entry) => [`beiming/${entry}`, { baselineLines: 10, maxLines: 100 }])),
+  evalFieldDebt,
+});
 
 function withFixture(check) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'beiming-guard-'));
@@ -18,7 +29,15 @@ function withFixture(check) {
     mkdirSync(path.dirname(destination), { recursive: true });
     writeFileSync(destination, source);
   };
-  const setOwnership = (entries) => put(tableFile, JSON.stringify({ entries: entries.map((entry) => ({ path: entry })) }));
+  let customBudget = false;
+  const setSizeBudget = (budget) => {
+    customBudget = true;
+    put(budgetFile, JSON.stringify(budget));
+  };
+  const setOwnership = (entries) => {
+    put(tableFile, JSON.stringify({ entries: entries.map((entry) => ({ path: entry })) }));
+    if (!customBudget) put(budgetFile, JSON.stringify(defaultBudgetFor(entries)));
+  };
   try {
     setOwnership(registered);
     mkdirSync(path.join(root, 'beiming/sources/core'), { recursive: true });
@@ -40,7 +59,7 @@ function withFixture(check) {
     ].join('\n'));
     put('beiming/kernel/eval/frame.test.mjs', "import 'three'; const material = 0;\n");
     put('beiming/kernel/eval/tests/test_frame.py', 'import bpy\nroughness = 0\n');
-    check({ root, put, setOwnership });
+    check({ root, put, setOwnership, setSizeBudget });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -241,7 +260,11 @@ function withReviewFixture(files, check) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'beiming-guard-review-'));
   try {
     for (const directory of reviewDirs) mkdirSync(path.join(root, 'beiming', directory), { recursive: true });
-    const all = { [tableFile]: JSON.stringify({ entries: reviewDirs.map((entry) => ({ path: entry })) }), ...files };
+    const all = {
+      [tableFile]: JSON.stringify({ entries: reviewDirs.map((entry) => ({ path: entry })) }),
+      [budgetFile]: JSON.stringify(defaultBudgetFor(reviewDirs)),
+      ...files,
+    };
     for (const [file, source] of Object.entries(all)) {
       mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
       writeFileSync(path.join(root, file), source);
@@ -357,4 +380,124 @@ test('二审八组边界：数字插值、可选链、同名文件与包优先�
       assert.deepEqual(actual, []);
     });
   }
+});
+
+test('反例一：组件源码超出体量预算时报错并给出修复指引，测试和文档不计入行数', () => {
+  withFixture(({ root, put, setSizeBudget }) => {
+    const budget = defaultBudgetFor(registered);
+    budget.components['beiming/kernel/eval'] = { baselineLines: 40, maxLines: 100 };
+    setSizeBudget(budget);
+
+    // 测试文件与 Markdown 文档不计入源码行数。
+    const largeTest = Array.from({ length: 200 }, (_, i) => `const testLine${i} = ${i};`).join('\n');
+    const largeDoc = Array.from({ length: 200 }, (_, i) => `文档第 ${i} 行`).join('\n');
+    put('beiming/kernel/eval/extra.test.mjs', largeTest);
+    put('beiming/kernel/eval/NOTES.md', largeDoc);
+    assert.deepEqual(checkArchitecture(root).problems, []);
+
+    // 源码超出上限即判红，报错含组件名、现有行数、上限与处理建议。
+    const manyLines = Array.from({ length: 120 }, (_, i) => `export const step${i} = ${i};`).join('\n');
+    put('beiming/kernel/eval/extra.mjs', manyLines);
+    const problems = problemsFor(root, 'size-budget');
+    assert.equal(problems.length, 1);
+    assert.equal(problems[0].file, 'beiming/kernel/eval');
+    assert.match(problems[0].message, /beiming\/kernel\/eval/);
+    assert.match(problems[0].message, /125 行/);
+    assert.match(problems[0].message, /100 行/);
+    assert.match(problems[0].message, /拆分模块/);
+    assert.match(problems[0].message, /写明理由/);
+
+    // 调高上限但未写理由仍报错；写明理由后放行。
+    budget.components['beiming/kernel/eval'] = { baselineLines: 40, maxLines: 200 };
+    setSizeBudget(budget);
+    const noReason = problemsFor(root, 'size-budget');
+    assert.match(noReason[0].message, /reason/);
+
+    budget.components['beiming/kernel/eval'] = {
+      baselineLines: 40,
+      maxLines: 200,
+      reason: '新增分段插值实现',
+    };
+    setSizeBudget(budget);
+    assert.deepEqual(checkArchitecture(root).problems, []);
+  });
+});
+
+test('反例二：求值核出现材质或灯光字段判红，注释与非字段字面量不误报', () => {
+  withFixture(({ root, put }) => {
+    put('beiming/kernel/eval/clean.mjs', [
+      '// albedo metallic emission light intensity',
+      '/* pointLight surfaceMaterial roughness */',
+      "const status = 'invalid flight or settling interval';",
+      "const text = 'albedo';",
+      'const re = /light/;',
+      'export function flightPriority(radial) { return radial + 1; }',
+    ].join('\n'));
+    assert.deepEqual(checkArchitecture(root).problems, []);
+
+    put('beiming/kernel/eval/bad.mjs', [
+      'export function shadeInput(albedo, params) {',
+      '  const metallic = params.emission;',
+      '  const pointLight = { intensity: 1.5 };',
+      '  return [albedo, metallic, pointLight];',
+      '}',
+    ].join('\n'));
+    put('beiming/kernel/eval/bad.py', [
+      '# albedo emission light',
+      'def sample(albedo, light_dir):',
+      "    return {'metallic': 0.5, 'intensity': 2.0, 'light': light_dir}",
+    ].join('\n'));
+
+    for (const options of [{}, { python: false }]) {
+      const problems = checkArchitecture(root, options).problems;
+      assert.ok(problems.length > 0);
+      assert.ok(problems.every((p) => p.rule === 'eval-pure'));
+      for (const expected of ['albedo', 'metallic', 'emission', 'pointLight', 'intensity', 'light_dir', 'light']) {
+        assert.ok(problems.some((p) => p.message.endsWith(`（${expected}）`)), `${JSON.stringify(options)} missing ${expected}`);
+      }
+    }
+  });
+});
+
+test('反例三：求值核欠账清单只许缩短，不得变长或新增项', () => {
+  withFixture(({ root, put, setSizeBudget }) => {
+    // 默认空基线下，向欠账清单写入任何项即判红（同时验证 CLI）。
+    const grown = defaultBudgetFor(registered, [
+      { file: 'beiming/kernel/eval/frame.mjs', field: 'albedo' },
+    ]);
+    setSizeBudget(grown);
+    const cliRun = spawnSync(process.execPath, [guardFile, '--root', root, '--json'], { encoding: 'utf8' });
+    assert.equal(cliRun.status, 1);
+    const cliResult = JSON.parse(cliRun.stdout);
+    assert.equal(cliResult.ok, false);
+    assert.ok(cliResult.problems.some((p) => p.rule === 'eval-debt-growth'));
+
+    // 在非空历史基线下：维持或缩短通过，变长或换入新项判红。
+    const legacyFile = 'beiming/kernel/eval/legacy.mjs';
+    const baseline = [{ file: legacyFile, field: 'material' }];
+    put(legacyFile, 'export const material = 1;\n');
+
+    setSizeBudget(defaultBudgetFor(registered, baseline));
+    assert.deepEqual(checkArchitecture(root, { evalFieldDebtBaseline: baseline }).problems, []);
+
+    put(legacyFile, 'export const factor = 1;\n');
+    setSizeBudget(defaultBudgetFor(registered, []));
+    assert.deepEqual(checkArchitecture(root, { evalFieldDebtBaseline: baseline }).problems, []);
+
+    put(legacyFile, 'export const material = 1;\nexport const albedo = 2;\n');
+    setSizeBudget(defaultBudgetFor(registered, [
+      { file: legacyFile, field: 'material' },
+      { file: legacyFile, field: 'albedo' },
+    ]));
+    const expanded = checkArchitecture(root, { evalFieldDebtBaseline: baseline });
+    assert.equal(expanded.ok, false);
+    assert.ok(expanded.problems.some((p) => p.rule === 'eval-debt-growth'));
+
+    setSizeBudget(defaultBudgetFor(registered, [
+      { file: legacyFile, field: 'albedo' },
+    ]));
+    const replaced = checkArchitecture(root, { evalFieldDebtBaseline: baseline });
+    assert.equal(replaced.ok, false);
+    assert.ok(replaced.problems.some((p) => p.rule === 'eval-debt-growth'));
+  });
 });
