@@ -1,8 +1,36 @@
-# Welch 检验细则
+# 验收：细则
 
-[README.md](README.md) 的补充：`welch.mjs` 的数值口径、通道选择、校准实测、已知误报漏报和输入校验边界。接口与输出结构看 README。文末另有 `controllability.mjs` 两项回归作业（局部性、加锁重建）的细则。
+[README.md](README.md) 的补充。下面依次说明 M3 验收谓词与拼装模板、Welch 检验的数值口径，以及局部性、加锁重建两项回归作业。
 
-## 做法与数值口径
+## M3 验收谓词（V12 / V13）
+
+用 `evaluateAssertion(expr, film, measured)` 判一条断言。帧号是全片帧号，`@ [a,b)` 不含 `b`。`pass` 是有证据且达标；`skipped` 带原因，不可当作通过。反例看 `counterexampleFrame`、`measured`、`expected` 与修复建议；全片的编码标签、时长和音频峰值不一定能定位到单帧。
+
+| 判什么 | 断言与实测口径 |
+|---|---|
+| 穿插与接触 | `no_intersect(a, b, tol=0.5mm)` 检查最大穿插深度，默认不容许穿插；`contact(a, b, max=1mm)` 检查间隙上限。取 Blender 的 `measured.queries`，例如 `{frame, result:{kind:'contact', items:[{a,b,value,unit:'m'}]}}`。查询缺失不等于零间隙。 |
+| 到位静止 | `at_rest(hero) @ [24,48)` 看实体运动读数或相邻抽样位置的变化，默认上限 `0.0001`。需要检查到位以后的保持段时，给区间而非只给到位帧。 |
+| 取景 | `bbox_w` / `bbox_h` 是 `bbox2d` 的宽高除以画幅宽高；`margin_lr` / `margin_tb` 分别看相对的两边中较小的边距，不能用平均值掩盖贴边。例如 `margin_lr(hero) >= 0.05`、`bbox_h(hero) in [0.4,0.7]`。 |
+| 反白与曝光 | `highlight_clip_ratio()` 看高光削顶像素占比，默认 `<= 0.02`；`luma_p99()` 看归一化亮度的 99 分位，默认 `<= 0.98`。有实体参数时只认实体统计，不能拿整片平均替代金属端面或地面读数。整片可直接传 O8/O9 读数。 |
+| 焦内 | `in_focus(hero)` 看主体深度范围，薄透镜弥散圆按画幅宽度换成像素；焦距和传感器宽用 mm，对焦距离和主体深度用 m。也可给直接读回的 `cocPx` 或相机景深范围，默认弥散圆上限 2 px。 |
+| 特效可见度 | `fx_visible(glow, minArea=0.03)` 看区间内最大的可见面积占比，不要求特效每帧常亮；证据是实体 `pxArea` 或开关特效差图。 |
+| 切镜重影 | `no_ghost(120)` 取 O9 对切点 120 的 `perCut` 读数；`no_ghost(shots)` 按镜头表核对切点。默认要求能量 `<= 0.15` 且未标出重影；低对比度、缺相邻帧都不能作为干净硬切的证据。 |
+| 编码后读回 | `encoded_readback()` 只认编码后实测：完整 `bt709/bt709/bt709/tv` 标签或等价四元组、严格相等的帧数、与 `frames/fps` 相差不超过半帧的时长。有音轨还须提供编码后 `audio.truePeakDbtp <= -1.0`。缺字段直接 `fail`，不能用编码配置或编码前峰值代替。 |
+
+O9 两种读数可直接传给求值器，不需导入媒体解码器到验收模块：
+
+```js
+const measured = {
+  lumaPercentile: await lumaPercentile(video, { cuts: [120] }),
+  cutGhost: await cutGhost(video, { cuts: [120] }),
+};
+const exposure = evaluateAssertion('luma_p99() <= 0.98', film, measured);
+const transition = evaluateAssertion('no_ghost(120)', film, measured);
+```
+
+`template:assembly@1`（V7）要求每个镜头绑定 `hero` 和非空的 `mustSee` 实体列表。在 `floor@1` 六条之外，模板另有四项：`inside_frame(hero, margin=0.05)`、`at_rest(hero)`、`no_intersect(hero, mustSee)`、`cut_at(shots) ; no_cut`。通过 `registeredTemplate('assembly', 1)` 取得登记原件，用 `enforcePredicateFloor(film, template, { entities })` 核角色与 base，再用 `evaluateItem` 逐项取证；`evaluateFloor` 仍只判冻结的六条。
+
+## Welch 检验：做法与数值口径
 
 - **做法**：三通道先取线性亮度，按 `blockSize × blockSize` 求块均值（尾块按实际像素数平均），每个单元算两边的均值和无偏方差，做 Welch t 检验（Welch–Satterthwaite 自由度，双侧 p 值），再对参检单元做 Benjamini–Hochberg 校正。
 - **数值口径**：块均值与偏差图均对精确商作单次最近偶数舍入：块均值是「块内像素的精确和除以像素数」这个有理数的最近双精度数，每个单元的 `biasMap` 是「两边 2K 个带符号样本的精确和除以 K」的最近双精度数（两边共有的大数先精确相消）。不先把和舍入成 53 位再除，所以 3、5 个像素的尾块、不是 2 的幂的 K、商落进次正规区时都不多舍一次，`[5.25, 6×2^-52, 0]` 对 `[5.25, 9×2^-52, 0]` 这样只差 1 个末位的块均值不会被并成相等。块均值只取决于这批像素的多重集：同一批像素怎么排列都得逐位相同的均值，`[-2^54, 2^54, 100]` 对 `[-2^54, 2^54, 101]` 这种大数相消后才露出来的差也照常检出。判据按实现的顺序：先看 `maxAbs × n < 2^1023`，满足就用 Shewchuk 精确求和（同 Python 的 `math.fsum`）算出 `sum`；`sum === 0` 时对任意除数直接返回 0；和不为 0 时，只有除数是 2 的幂且 `abs(sum) >= divisor × 2^-1021` 才走只移指数的快速路径；其余（含 `maxAbs × n >= 2^1023`）保留整数余数作单次最近偶数舍入（BigInt 整数除法）。两条路算的是同一个精确商，后者慢：640×360、K=16 实测 3×3 块约 1.4 秒（8×8 块约 0.14 秒），K=5 逐像素约 0.87 秒（K=16 约 0.61 秒）。方差不用边读边更新的算法：每组先减去组内最小值，再按离差的量级除掉一个 2 的幂后中心化、平方、精确求和，所以 `1` 与 `1 + 2^-52` 这样只差 1 个末位的样本方差不会被舍成 0，同一组种子换个次序 p 值逐位相同。自由度按两边方差之比算。样本整体乘同一个正数（1e-250 到 1e250 都测过）p 值不变，乘的是 2 的幂时逐位不变。贴近双精度上限、几个数相加就溢出的块和单元也走 BigInt，结果与常规路径是同一个函数；两边符号相反又都贴近 1.8e308、均值差不可表示时 `biasMap` 记 `±Infinity`，检验照常出结果。分辨率的下限是双精度本身：两个精确均值的相对差小于 2^-52（或差值小于最小次正规数）时可能落到同一个双精度数上，这样的单元算相等；t 的绝对值超过约 1e154（平方溢出）时 p 记 0。全高清三通道 K=16 逐像素约 5 秒、8×8 块约 1.5 秒（Darwin arm64、Node 24 实测）。
@@ -11,8 +39,9 @@
 
 - **取哪个通道**：EXR 有 `color.R/G/B` 就取它，没有才取裸 `R/G/B`，再没有就要求只有一个浮点通道；其余情况（比如只有 `normal.X/Y/Z`）不猜，抛错，要检就用 `channel` 给通道名。`channel` 给序号时只检颜色的那一个通道。两边解析出的形态要一致，一边三通道亮度、一边单通道会抛错。
 - **结果**：`biasMap`（A 减 B 的均值差，偏差位置图）、`pMap`、`qMap`、`significantMask`（都是 `gridSize` 宽高的行主序平面）、`significantRatio`（校正后显著的单元比例）、`rawSignificantRatio`（未校正 p ≤ alpha 的比例）、`pHistogram`（`counts` 是 `bins` 个等宽桶的计数，`flat` 是平坦性判定，`lowTailP` 是判定用的 p 值，`effectiveAlpha` 是判定用的名义率）。`pass` 等于 `significantRatio <= alpha && pHistogram.flat`，两个条件缺一不可。
-- **`testedUnits` 与 `totalUnits`**：`totalUnits` 是网格单元总数，`testedUnits` 是参检单元数，差值是 `deterministicUnits`。两个比例、直方图和 BH 校正的分母都是 `testedUnits`。
-- **无噪声单元**：两边方差都是 0 且均值相等的单元（纯黑背景）记入 `deterministicUnits`，不参检，平面里 p 和 q 记 1；方差都是 0 而均值不等的单元 p 记 0，参检并必然显著。全图都不参检时 `pass` 为真，这只说明两组各统计单元样本逐位相等（块模式下指块聚合后的统计单元）。
+- **`testedUnits` 与 `totalUnits`**：`totalUnits` 是网格单元总数，`testedUnits` 是参检单元数，差值是 `deterministicUnits` 加 `equivalentUnits`。两个比例、直方图和 BH 校正的分母都是 `testedUnits`。
+- **无噪声单元**：两边方差都是 0 且均值相等的单元（纯黑背景）记入 `deterministicUnits`，不参检，平面里 p 和 q 记 1；方差都是 0 而均值不等的单元 p 记 0，参检并必然显著。全图都不参检时 `pass` 为真；没给 `equivalence` 时这只说明两组各统计单元样本逐位相等（块模式下指块聚合后的统计单元），给了时还可能是每个单元都落在等价下限以内，所以门的调用方要把 `equivalentUnits` 一并写进报告。
+- **等价单元**：给了 `equivalence`（缺省 0，不给时行为逐位不变）时，均值差不为 0、但绝对值不超过 `equivalence` 乘两边均值绝对值的较大者的单元，记入 `equivalentUnits`，不参检，平面里 p 和 q 记 1，和无噪声的相等单元一样不进校正和直方图。对这些单元门是有意放宽的（它们本来常常判显著）；对其余单元不会更松：去掉的单元让比例与平坦性的分母一起变小，BH 的阈值最多随参检数按比例变化。差恰好为 0 的单元照旧（无噪声的记 `deterministicUnits`，有噪声的照常检验）。`deterministicUnits` 等于 `totalUnits` 减 `testedUnits` 再减 `equivalentUnits`。**盲区**：块均值的尺度取两边均值绝对值的较大者，所以一个 8×8 块里有极亮的像素、其余像素又暗又几乎无噪声时，暗部的偏差可能被亮像素撑大的尺度吞掉；这要求亮暗两部分在同一块里都近乎确定，真实画面的亮暗交界有抗锯齿噪声，按块检验本来也分不出块内结构。另外，近乎无噪声块里不超过下限的均匀偏差会被整片吞掉，这是有意的取舍。
 
 ## 平坦性判定与校准实测
 
@@ -91,3 +120,42 @@
 ### 实渲核验
 
 测试 V14-9 用页面宿主（`beiming/host/page`）把一致性校准片裁成两个镜头实渲：改 s01 的快门角只变 `[0, 3)`，改 s02 的背景只变 `[3, 6)`；加锁重渲每遍新起一个帧源进程（裁出来的锁只钉了帧源，带 `allowPartialLock`），6 帧逐位相同；串扰与第二遍动过参数的负对照都判红。本机没有无头浏览器（二进制不存在）时这一条跳过，别的启动错误照常算失败。
+
+## 噪声地板乘 k：对拍阶梯第 3 级以后的门
+
+`floorgate.mjs` 从 `index.mjs` 导出 `floorGate`、`welchGate`，阈值在 `floor-gate.json`。k、量和 Welch 的参数都只从阈值文件读，调用方传不进来。
+
+```js
+import { floorGate, welchGate } from './index.mjs';
+const r = floorGate({ pack, value: hdrFlip(cyclesSeed, coreSeed).value }); // r.status：pass、fail、unset
+const w = welchGate(coreSeeds, cyclesSeeds);                                // 门看 w.pass
+```
+
+- **判据**：核心对 Cycles 的 HDR-FLIP 平均值 ≤ k × `pack.floor.seedVsSeedFlipMean`，k = 1.25，等于算过。地板是 Cycles 换种子对 Cycles，同采样、同机器，由标准答案机填进参考包清单（[参考包契约](../kernel/contracts/ref-pack/CONTRACT.md) 3.3、5.4）。
+- **`value` 怎么量**：核心的一张种子图对 Cycles 的一张种子图，采样数都是 `pack.samples`，HDR-FLIP 的参数和标准答案机量地板时一样。不能拿收敛图去比：收敛图的噪声小，门会松约 √2 倍。地板的 FLIP 用哪一种、怎么挑种子，参考包契约 5.4 还是待探针，标准答案机定下来以后两边照同一组参数。
+- **未定线**：`floor` 缺段、缺键或有一项是 `null`，返回 `unset`，不判过，也不产出 `judging`（RP3）。判了的返回 `judging: { metric, k, threshold }`，门值就是地板乘 k（RP4），可以直接放进参考包核对记录的 `judgings`。
+- **拒收**：`value` 不在 [0, 1] 内；地板不在 (0, 1] 内，地板是 0 说明两个种子出了同一张图，是坏包。
+- **只收 FLIP**：峰值信噪比越大越好，乘 k 没有意义，也不适合比带噪的图。
+- **Welch 不乘 k**：t 统计量已经除以换种子的标准误，本身就是相对噪声比的。`welchGate` 要每边正好 16 个种子，α = 1%、8×8 块，等价下限 2^-22，都照阈值文件。
+- **等价下限为什么是 2^-22**：被比的两边都是单精度渲染器，运算次序、乘加融合不同，同一个像素会差零点几到几个末位；近乎无噪声的块（白炉里粗糙度 0 的金属镜球、纯光照的平地板）种子间的离差比这还小，t 检验会把这种系统差当成显著。这个数是照实测定的，不是推出来的：白炉金属镜球上见过的这类差是 1.5e-9 到 7.4e-8，2^-22（约 2.4e-7，1 附近 2 个单精度末位）是它的 3.2 倍；对拍里见过的最小真偏差约 1e-6，是它的 4.2 倍。两边逐采样累加的方式不同时舍入差能更大，那只会让门误报不过，不会放过偏差。
+- **第 2 级**的数学门登记在 `floor-gate.json` 的 `math.level2`，合并门逐项核对它和 `chassis/level2.mjs` 里 `export const GATES = { … };` 那一行的字面量相同：改这一行就得同时改阈值文件并签字。只锁这一行，`GATES` 在代码里怎么用（之后再赋值、判据里换成写死的数）这里看不出来，靠评审。**第 1 级**的门写在函数级比对的测试里，本门不锁，是已知缺口。
+
+### 合并门：阈值写死、回归集只许涨
+
+`npm run check` 的「阈值与回归集」一步跑 `beiming/verify/floorguard.mjs`，跑的是 merge-base 上的那一份（基准上还没有时才跑现在这份）：同一个 PR 改合并门自己，或把它连同 `GATES.md` 一起删掉，都放不了自己的行。基准上和现在都没有合并门、也没有 `GATES.md` 时才跳过。合并门只用 Node 内置模块；它的命令行（`--repo`、`--base`）和退出码以后不能改，因为新的 `check-all` 要拿来调基准上旧的那一份。
+
+和 merge-base 比四件事，工作区里没提交的改动也查：
+
+1. **受保护的文件**（`floor-gate.json`、`beiming/sources/core/GATES.md`、`floorgate.mjs`、`floorguard.mjs`）改了或删了，这个 PR 在 `signoffs.json` 末尾**新加**的签字里必须有一条 `path` 是它、`from` 和 `to` 等于改动前后内容的 sha256（删掉记 `deleted`）。条目七项都要写：`path`、`from`、`to`、`change`（改了哪一格、改之前是什么）、`readingsSeen`（改的时候已经看到了哪些读数）、`signer`（红队）、`review`（复核记录在哪）。基准上已有的旧签字不算，不能重放。签完又改一笔，哈希对不上，要重签。第一次加进来的文件不算改动。受保护的路径每一级都必须是普通目录或文件，任何一级换成符号链接都判不过。只换了换行（CRLF）不算改动，哈希也照 LF 算。这就是 `GATES.md` 第 7 节第 5 条的签字形式。
+2. **回归集**（`regress-set.json`）只许加项：merge-base 上的每一项现在必须原样还在，删一项、改一项、id 重复都拦。要换做法就加一项新的。登记了 `count` 的项，测试核对条数不大于代码里现在的条数；没登记 `count` 的项（`analytic`、`mirror`、`edge`），从代码里删案例这里看不出来。
+3. **签字记录**只许在末尾追加，旧条目删了或改了都拦。
+4. **第 2 级的数学门**：见上。
+
+基准：`--base`，否则环境变量 `BEIMING_FLOORGATE_BASE`，否则 `origin/main`。CI 的检查任务在推到 main 时把它设成推之前的提交，PR 上留空。退出码：0 过，4 被拦，3 取不到基准（要完整克隆，CI 是 `fetch-depth: 0`；远程不叫 `origin` 时设环境变量）。
+
+**限制**：
+
+- 签字是写在文件里的声明，防得住顺手改和无意改，防不住有推送权限的人故意伪造；要防伪造，得换成由人持钥的签名提交，或者开分支保护加指定评审。
+- 同一个 PR 改 `tools/check-all.mjs` 或 CI 配置，可以把这一步摘掉或换掉，这里拦不住，靠评审。
+- 强推到 main 之后，推之前的提交可能取不到，这一步判退出码 3。
+- 回归集里的项要显卡，托管 CI 上跑不了：合并门只管「只许涨」，各项本身在两台机器上跑。

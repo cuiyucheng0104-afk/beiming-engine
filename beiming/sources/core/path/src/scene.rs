@@ -361,6 +361,18 @@ pub fn instance_attr(a: &GpuTriAttr, w: Mat4, object: u32) -> GpuTriAttr {
     GpuTriAttr { n0: n(a.n0), n1: n(a.n1), n2: n(a.n2), uv: a.uv, t: [t.x, t.y, t.z, a.t[3]], x: [a.x[0] + lod_offset(w), f32::from_bits(object), a.x[2], a.x[3]] }
 }
 
+/// 北冥：一个三角形的属性换成第 2、3 个角对调之后的样子（绕序翻过来时用）：两角的法线与贴图坐标对调，切线不变
+/// （切线与副切线的符号由几何与贴图坐标定，与角的次序无关）。
+pub fn swap_corners(a: GpuTriAttr) -> GpuTriAttr {
+    let (uv1, uv2) = ([a.n2[3], a.uv[0]], [a.uv[1], a.uv[2]]);
+    GpuTriAttr {
+        n1: [a.n2[0], a.n2[1], a.n2[2], a.n1[3]],
+        n2: [a.n1[0], a.n1[1], a.n1[2], uv2[0]],
+        uv: [uv2[1], uv1[0], uv1[1], a.uv[3]],
+        ..a
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuTriAttr {
@@ -396,7 +408,7 @@ pub struct GpuMaterial {
     pub diffuse_roughness: f32,
     /// `MATERIAL_FLAG_*`。能量补偿那一位不在各构造处填：上传前由 `with_energy_compensation` 统一写。
     pub flags: u32,
-    /// 这个材质的图案节点在节点表里的起点与个数（现在没有节点表：0）。
+    /// 这个材质的图案节点在节点表（`Scene::patterns`）里的起点与个数；没有图案节点的是 0、0。
     pub pattern_first: u32,
     pub pattern_count: u32,
     /// 第 20 到 25 格，预留，全 0。
@@ -456,6 +468,28 @@ pub struct GpuLight {
     pub color: [f32; 4], // directional: lux rgb; point/spot: candela rgb; rect: luminance (nits) rgb; w = range
     pub ext: [f32; 4],   // spot: cos outer, 1/(cos inner - cos outer); rect: width axis x half width; w = cast shadow
     pub x: [f32; 4],     // volumetric scattering scale, specular scale, rect: cos(barn door angle), -
+    /// 北冥：照 Cycles 的 KernelLight 存的几样（light.wgsl 的直接光读）。整数格，内核按 vec4<u32> 读（浮点格里放小整数的位会被
+    /// 驱动当非规格化数冲成 0）：
+    /// x　eval_fac 的位：color 里还没并进去的那部分（平行光 1 / 张角的面积，其余灯 1：点光的 1 / 4π 与面光的 1 / (π·面积) 已经在
+    ///    color 的口径里，面光的由内核现算）；
+    /// y　平行光 one_minus_cosangle 的位（1 − cos 半角；照 Cycles 不存 cos：张角 0.526° 时 f32 的 cos 只剩约 0.5% 的有效位）；
+    /// z　灯光链接的成员掩码：第 s 位是 1，接收者集合号为 s 的物体受这盏灯照（全 1：照所有物体；集合号只到 31）；
+    /// w　灯组槽位（低 16 位，`LIGHTGROUP_SLOT_NONE`：不进任何灯组）与 `SHADER_USE_MIS`。
+    pub cy: [u32; 4],
+}
+
+/// 灯记录 `cy.w` 里的位：这盏灯做多重重要性采样（材质采样打中它时按两侧密度加权，否则材质一侧的密度当 0），位照 Cycles 的
+/// `SHADER_USE_MIS`（kernel/types.h）。
+pub const SHADER_USE_MIS: u32 = 1 << 28;
+/// 灯记录 `cy.w` 的低 16 位是灯组槽位，全 1 表示不进任何灯组。
+pub const LIGHTGROUP_SLOT_MASK: u32 = 0xffff;
+pub const LIGHTGROUP_SLOT_NONE: u32 = LIGHTGROUP_SLOT_MASK;
+
+impl GpuLight {
+    /// `cy` 的默认值：eval_fac 1、不是平行光、照所有物体、不进灯组，做不做多重重要性采样照 `mis`。
+    fn cy_default(mis: bool) -> [u32; 4] {
+        [1f32.to_bits(), 0, u32::MAX, LIGHTGROUP_SLOT_NONE | if mis { SHADER_USE_MIS } else { 0 }]
+    }
 }
 
 pub struct Texture {
@@ -563,6 +597,9 @@ pub struct Scene {
     pub tri_instances: Vec<(u32, u32, u32)>,
     /// 北冥：物体扩展表（`GpuObjectExt`），与 `objects` 同下标。空的时候上传全 0；场景包读入器（pack.rs）填实体编号与镜像位。
     pub object_ext: Vec<GpuObjectExt>,
+    /// 北冥：图案节点表（pathtrace.wgsl `pattern_node_at`），每个节点 `PATTERN_NODE_VEC4` 个 vec4，材质记录的
+    /// `pattern_first`、`pattern_count` 指进来。只有场景包读入器（pack.rs `pattern_table`）填；别的入口是空的。
+    pub patterns: Vec<[u32; 4]>,
     /// Some object has instance colours (`InstanceTable::colors`): the kernel's F_TINT, 4 vec4s an object
     /// (`object_stride`).
     pub tinted: bool,
@@ -935,6 +972,9 @@ pub fn build_material(id: u32, m: &desc::Material, textures: &HashMap<u32, world
         layer: [m.transmission.unwrap_or(0.0).clamp(0.0, 1.0), m.ior.unwrap_or(1.5).max(1.0), m.clearcoat.unwrap_or(0.0).clamp(0.0, 1.0), m.clearcoat_roughness.unwrap_or(0.0).clamp(0.0, 1.0)],
         mp: [[0.0; 4]; 8],
         mt: [-1; 8],
+        // 北冥：高光等级。three.js 的 specularIntensity 乘在 F0 上（默认 1），Blender 原理化 BSDF 的高光等级乘 2 之后乘在 F0 上
+        // （默认 0.5，kernel/svm/closure.h），所以等级取它的一半；与上游的高光强度 params[2] 同值，两者的 F0 只在折射率 1.5 时相等。
+        specular_ior_level: 0.5 * m.specular_intensity.unwrap_or(1.0),
         ..Default::default()
     };
     if let Some(sh) = &m.shader {
@@ -971,6 +1011,30 @@ pub fn gpu_light_shown(l: &Light, m: Mat4, power: f32, shown: bool) -> Option<Gp
     Some(gl)
 }
 
+/// 平行光记录的 `cy`：照 Cycles 的 scene/light.cpp `SunLight::copy_to_kernel`（:296-321，单精度照原式）。`angle` 是张角全角（弧度）：
+/// 半角 > 0 时做多重重要性采样，eval_fac = 1 / (π·sin²(半角))（`SunLight::area`），否则 1。
+fn sun_cy(angle: f32) -> [u32; 4] {
+    let half_angle = angle / 2.0;
+    let one_minus_cosangle = 2.0 * (0.5 * half_angle).sin().powi(2);
+    let eval_fac = if angle > 0.0 { 1.0 / (std::f32::consts::PI * (angle * 0.5).sin().powi(2)) } else { 1.0 };
+    let mut cy = GpuLight::cy_default(half_angle > 0.0);
+    cy[0] = eval_fac.to_bits();
+    cy[1] = one_minus_cosangle.to_bits();
+    cy
+}
+
+/// 点光与聚光记录的 `cy`：照 Cycles 的 scene/light.cpp `PointLight::copy_to_kernel`（:131-157）与 kernel/light/point.h。color 是辐射强度
+/// I = 功率 / 4π；Cycles 的 eval_fac 是 1 / (π·球面积)，乘上强度 4π·I 再除以圆盘采样的密度（面积 π·r² 上均匀、换到立体角），
+/// 半径 r > 0 时这里要存的是 1 / (π·r²)；半径 0 时球面积取 4，正好是 I 本身，存 1。不做多重重要性采样（Cycles 只在 r > 0 时做；
+/// 内核里材质采样打不中点光，见 light.wgsl）。
+fn point_cy(radius: f32) -> [u32; 4] {
+    let mut cy = GpuLight::cy_default(false);
+    if radius > 0.0 {
+        cy[0] = (1.0 / (std::f32::consts::PI * radius * radius)).to_bits();
+    }
+    cy
+}
+
 pub fn gpu_light(l: &Light, m: Mat4, power: f32) -> Option<GpuLight> {
     let pos = m.transform_point3(Vec3::ZERO);
     let dir = m.transform_vector3(Vec3::NEG_Z).normalize();
@@ -986,6 +1050,7 @@ pub fn gpu_light(l: &Light, m: Mat4, power: f32) -> Option<GpuLight> {
                 color: [color[0] * intensity, color[1] * intensity, color[2] * intensity, 0.0],
                 ext: [0.0, 0.0, 0.0, *cast_shadow as u32 as f32],
                 x: [*volumetric_scattering, *specular_scale, 0.0, 0.0],
+                cy: sun_cy(angular_diameter.to_radians()),
             }
         }
         Light::Point { color, intensity, radius, range, cast_shadow, volumetric_scattering, specular_scale } => {
@@ -996,6 +1061,7 @@ pub fn gpu_light(l: &Light, m: Mat4, power: f32) -> Option<GpuLight> {
                 color: [color[0] * intensity, color[1] * intensity, color[2] * intensity, *range],
                 ext: [0.0, 0.0, 0.0, *cast_shadow as u32 as f32],
                 x: [*volumetric_scattering, *specular_scale, 0.0, 0.0],
+                cy: point_cy(*radius),
             }
         }
         Light::Spot { color, intensity, radius, range, angle, penumbra, cast_shadow, volumetric_scattering, specular_scale } => {
@@ -1009,6 +1075,7 @@ pub fn gpu_light(l: &Light, m: Mat4, power: f32) -> Option<GpuLight> {
                 color: [color[0] * intensity, color[1] * intensity, color[2] * intensity, *range],
                 ext: [cos_outer, 1.0 / (cos_inner - cos_outer).max(1e-4), 0.0, *cast_shadow as u32 as f32],
                 x: [*volumetric_scattering, *specular_scale, 0.0, 0.0],
+                cy: point_cy(*radius),
             }
         }
         Light::Rect { visible: true, .. } => return None,
@@ -1023,6 +1090,7 @@ pub fn gpu_light(l: &Light, m: Mat4, power: f32) -> Option<GpuLight> {
                 color: [color[0] * k, color[1] * k, color[2] * k, *range],
                 ext: [ux.x, ux.y, ux.z, *cast_shadow as u32 as f32],
                 x: [*volumetric_scattering, *specular_scale, barn_door_angle.clamp(0.0, 90.0).to_radians().cos(), 0.0],
+                cy: GpuLight::cy_default(true),
             }
         }
     })
@@ -1326,7 +1394,8 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                 // Copies of one geometry: one shared mesh (one BLAS), an instance and an object entry per copy, the
                 // copies' records and entries contiguous (live/edits.rs `update_instanced` rewrites them in place).
                 // Glass, emissive and function materials and mirrored copies are flattened instead, each copy its
-                // own triangles, as `own_blas` meshes are; changing their instances rebuilds.
+                // own triangles, as `own_blas` meshes are; changing their instances rebuilds. 北冥：建场景的人自己写镜像位时
+                // （`World::mirror_flag_by_caller`，场景包读入器），镜像的副本也共用网格，内核按镜像位取反几何法线（STRUCTURES 第 56 条）
                 let empty = world::InstanceTable::default();
                 let t = w.instanced.get(id).unwrap_or(&empty);
                 let placed: Vec<(Mat4, bool)> = (0..*capacity as usize).map(|i| instance_world(m, t, i)).collect();
@@ -1348,7 +1417,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                 let mat = *retained.materials.get(material).ok_or_else(|| anyhow!("object {}: unknown material {material}", n.name))?;
                 let class = material_class(&materials[mat as usize]);
                 let vc = colored(g, &mut std::iter::once(material));
-                let mirrored = placed.iter().any(|(wm, hidden)| !hidden && wm.determinant() < 0.0);
+                let mirrored = !w.mirror_flag_by_caller && placed.iter().any(|(wm, hidden)| !hidden && wm.determinant() < 0.0);
                 if instancing && class < 2 && !mirrored {
                     let mesh = match inst_mesh_of.get(&(*geometry, mat)) {
                         Some(&k) => Some(k),
@@ -1881,6 +1950,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
         tri_nodes,
         tri_instances,
         object_ext: vec![],
+        patterns: vec![],
         tinted,
         retained,
         media,
@@ -2229,6 +2299,33 @@ mod instance_tests {
         assert_eq!(tri_colors(&world::Geometry { colors: vec![], ..g }, false, None), vec![WHITE; 2]);
     }
 
+    /// 北冥：软件求交把带镜像位的实例平铺时（lib.rs `flatten_instances`），模型空间的三角形经实例矩阵与 `swap_corners`
+    /// 得到的，和建场景时直接按这个镜像矩阵平铺（`append_arrays` 换绕序）的一样：顶点、每角的法线与贴图坐标都对得上。
+    #[test]
+    fn swapped_corners_match_a_mirrored_flattening() {
+        let g = world::Geometry {
+            positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            normals: vec![0.0, 0.0, 1.0, 0.6, 0.0, 0.8, 0.0, 0.6, 0.8],
+            uvs: vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+            indices: vec![0, 1, 2],
+            groups: vec![],
+            colors: vec![],
+        };
+        let wm = Mat4::from_scale(Vec3::new(-2.0, 1.0, 1.0)) * Mat4::from_translation(Vec3::Z);
+        let (mut tris, mut flags, mut attrs) = (vec![], vec![], vec![]);
+        append_arrays(&g, wm, 7, 0, None, &mut tris, &mut flags, &mut attrs);
+        let (pool, pool_attrs) = own_mesh_tris(&g, 7);
+        let inst = Instance { mesh: 0, world: wm, object: 0, cast_shadow: true, name: "x".into(), sub: None, hidden: false, first_emitter: 0 };
+        let [a, b, c] = inst.tri(&pool[0]);
+        assert_eq!([a, c, b], tris[0]);
+        let got = swap_corners(instance_attr(&pool_attrs[0], wm, attrs[0].x[1].to_bits()));
+        let near = |x: [f32; 4], y: [f32; 4]| x.iter().zip(&y).all(|(p, q)| (p - q).abs() < 1e-6);
+        for (x, y) in [(got.n0, attrs[0].n0), (got.n1, attrs[0].n1), (got.n2, attrs[0].n2), (got.uv, attrs[0].uv)] {
+            assert!(near(x, y), "{x:?} ≠ {y:?}");
+        }
+        assert_eq!(swap_corners(swap_corners(got)).uv, got.uv);
+    }
+
     #[test]
     fn proc_data_layout() {
         let g = |boxes: Vec<f32>, data: Vec<u32>| Arc::new(crate::procasset::ProcBlob::new(boxes, data).unwrap());
@@ -2350,6 +2447,11 @@ mod instance_tests {
         w.set_instances(2, 3, Some(m), None, None).unwrap();
         let sc = build(&w, Path::new("."), &crate::default_presets_dir(), None).unwrap();
         assert_eq!((sc.instances.len(), sc.tris.len(), sc.tri_instances.iter().map(|r| r.2).collect::<Vec<_>>()), (0, 2, vec![0, 1]), "mirrored: the drawn copies flattened");
+        // 北冥：建场景的人自己写镜像位时（场景包读入器）镜像的副本共用网格
+        w.mirror_flag_by_caller = true;
+        let sc = build(&w, Path::new("."), &crate::default_presets_dir(), None).unwrap();
+        assert_eq!((sc.meshes.len(), sc.instances.len(), sc.tris.len()), (1, 4, 0), "mirror flag by caller: one shared mesh");
+        assert!(sc.instances[0].world.determinant() < 0.0);
     }
 
     /// A cutout on exactly an emitter's vertices leaves the mesh with it (`flatten_coincident`), in a model that stays

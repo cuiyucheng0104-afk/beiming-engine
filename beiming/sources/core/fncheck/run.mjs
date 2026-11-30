@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // 北冥 · 函数级比对外壳：同一批随机输入，一边交给 Cycles 内核函数编成的本机程序（标准答案），一边交给我方 WGSL
 // 函数在真显卡上算（被测），逐个比，报出不合格的函数、输入和差值。报告写到 out/report.json。
+// 登记 host 的几项（宿主一侧照 Cycles 移植的 Rust，像素滤波建表）被测的是 core-render fncheck-host，要 cargo 现编。
 //   node beiming/sources/core/fncheck/run.mjs [函数名…] [--n 1000000] [--seed 1]
 // 退出码：0 全部合格；4 有函数不合格；3 缺工具链（git、C++ 编译器、网络、硬件 WebGPU）。
 import { Buffer } from 'node:buffer';
@@ -10,15 +11,30 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { CliError, defineCommand, isMain, runCli, usageError } from '../../../../tools/lib/cli.mjs';
-import { COMMIT, OUT, TAG, buildRef, runRef } from './cycles/build.mjs';
-import { compare } from './compare.mjs';
+import { buildRenderer } from '../chassis/build.mjs';
+import { COMMIT, OUT, TAG, buildRef, runRef, runStdin } from './cycles/build.mjs';
+import { compare, ulpBias } from './compare.mjs';
 import { kernel, runGpu } from './gpu.mjs';
-import { FUNCTIONS, SHADERS, outWidth, size, width } from './registry.mjs';
+import { FILTER_TABLES, FILTER_TABLE_SIZE, FUNCTIONS, SHADERS, outWidth, size, width } from './registry.mjs';
 
 export const CORE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-/** 把 SHADERS 里的 WGSL 文件拼成一个模块；overrides 按文件名代替原文（测试用来故意改错一项） */
+/** 把 SHADERS 里的 WGSL 文件拼成一个模块；overrides 按文件名代替原文（测试用来故意改错一项）。imaging.wgsl 要读的滤波表
+ *  不在这里：经 runGpu 的 filterTables 放进存储缓冲 */
 export const shaderSource = (overrides = {}) => SHADERS.map(file => overrides[file] ?? fs.readFileSync(path.join(CORE, file), 'utf8')).join('\n');
+
+/** 按 FILTER_TABLES 建出的几张表，接在一起：bin 是标准答案程序（Cycles 建的表）或 core-render（宿主一侧 Rust 建的表） */
+export function filterTables(bin, run = runRef) {
+  return run(bin, 'filter_table', Float32Array.from(FILTER_TABLES.flat()), FILTER_TABLES.length * FILTER_TABLE_SIZE);
+}
+
+/** 宿主一侧的被测程序跑一个函数（core-render fncheck-host，协议同标准答案程序） */
+export function runHost(bin, id, input, count) {
+  const r = runStdin(bin, ['fncheck-host', id], input);
+  if (r.status !== 0) throw new Error(`core-render fncheck-host ${id} 退出码 ${r.status}：${r.stderr}`);
+  if (r.stdout.length !== count * 4) throw new Error(`core-render fncheck-host ${id} 输出 ${r.stdout.length} 字节，应为 ${count * 4}`);
+  return new Float32Array(r.stdout.buffer.slice(r.stdout.byteOffset, r.stdout.byteOffset + r.stdout.length));
+}
 
 /** 32 位 FNV-1a：把函数名混进种子，单跑一个函数和跑全部时它拿到的输入相同 */
 function fnv1a(s) {
@@ -69,22 +85,32 @@ function branchCounts(f, input, n) {
   return counts;
 }
 
-/** 跑一遍比对，返回报告。wgsl 是 { 文件名: 原文 }，代替那几个 WGSL 文件（测试用来故意改错一项） */
-export async function check({ names = FUNCTIONS.map(f => f.name), n = 1_000_000, seed = 1, wgsl, allowFetch = true } = {}) {
+/** 跑一遍比对，返回报告。wgsl 是 { 文件名: 原文 }，代替那几个 WGSL 文件（测试用来故意改错一项）；inject 是宿主一侧的故意改错
+ *  （../chassis/build.mjs 的 buildRenderer 的 inject，在源码的拷贝上改了再编），只影响 host 的几项 */
+export async function check({ names = FUNCTIONS.map(f => f.name), n = 1_000_000, seed = 1, wgsl, inject = [], allowFetch = true } = {}) {
   const fns = names.map(name => FUNCTIONS.find(f => f.name === name) ?? (() => { throw usageError('unknown-function', `登记表里没有函数 ${name}`, `可用：${FUNCTIONS.map(f => f.name).join(' ')}`); })());
   const bin = buildRef({ allowFetch });
   const source = shaderSource(wgsl);
-  const jobs = fns.map(f => ({ f, input: makeInputs(f, n, seed) }));
-  const gpu = await runGpu(jobs.map(j => ({ name: j.f.name, code: kernel(source, j.f), input: j.input, n, nOut: outWidth(j.f) })));
-  const results = jobs.map((j, k) => ({
-    name: j.f.name,
-    rel: j.f.rel,
-    abs: j.f.abs,
-    inputSha256: createHash('sha256').update(j.input).digest('hex'),
-    ...(j.f.branch && { branches: branchCounts(j.f, j.input, n) }),
-    ...compare({ input: j.input, nIn: width(j.f), ref: runRef(bin, j.f.ref, j.input, n * outWidth(j.f)), test: gpu.outputs[k], nOut: outWidth(j.f), rel: j.f.rel, abs: j.f.abs, skip: j.f.skip }),
-  }));
-  return { ok: results.every(r => r.fails === 0), n, seed, cycles: { tag: TAG, commit: COMMIT }, platform: `${process.platform}-${process.arch}`, adapter: gpu.adapter, results };
+  const tables = fns.some(f => f.filterTables) ? filterTables(bin) : undefined;
+  const jobs = fns.map(f => ({ f, n: f.n ?? n, input: makeInputs(f, f.n ?? n, seed) }));
+  const onGpu = jobs.filter(j => !j.f.host), onHost = jobs.filter(j => j.f.host);
+  const gpu = onGpu.length ? await runGpu(onGpu.map(j => ({ name: j.f.name, code: kernel(source, j.f), input: j.input, n: j.n, nOut: outWidth(j.f) })), { filterTables: tables }) : { adapter: null, outputs: [] };
+  const host = onHost.length ? buildRenderer({ inject }).bin : null;
+  const tested = new Map([...onGpu.map((j, k) => [j, gpu.outputs[k]]), ...onHost.map(j => [j, runHost(host, j.f.ref, j.input, j.n * outWidth(j.f))])]);
+  const results = jobs.map(j => {
+    const ref = runRef(bin, j.f.ref, j.input, j.n * outWidth(j.f)), test = tested.get(j);
+    return {
+      name: j.f.name,
+      rel: j.f.rel,
+      abs: j.f.abs,
+      inputSha256: createHash('sha256').update(j.input).digest('hex'),
+      ...(j.f.host && { tested: 'host' }),
+      ...(j.f.branch && { branches: branchCounts(j.f, j.input, j.n) }),
+      ...compare({ input: j.input, nIn: width(j.f), ref, test, nOut: outWidth(j.f), rel: j.f.rel, abs: j.f.abs, skip: j.f.skip }),
+      ...(j.f.ulpBias && { bias: ulpBias({ input: j.input, ref, test, segments: j.f.ulpBias, nIn: width(j.f), nOut: outWidth(j.f), of: j.f.biasOf }) }),
+    };
+  });
+  return { ok: results.every(r => r.fails === 0 && !r.bias?.fails), n, seed, cycles: { tag: TAG, commit: COMMIT }, platform: `${process.platform}-${process.arch}`, adapter: gpu.adapter, results };
 }
 
 export const command = defineCommand({
@@ -108,12 +134,13 @@ export const command = defineCommand({
     const file = path.join(OUT, 'report.json');
     fs.writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
     for (const r of report.results) {
-      ctx.out(`${r.fails ? '✗' : '✓'} ${r.name.padEnd(38)} 组数 ${r.groups}  最大相对误差 ${r.maxRel.toExponential(2)}（abs 不兜底处 ${r.maxRelNonTiny.toExponential(2)}）  不合格 ${r.fails}  非有限 ${r.nonFinite}  标准全零 ${r.zeroRef}  不比 ${r.skipped}  所需 abs ${r.needAbs.toExponential(2)}`);
+      ctx.out(`${r.fails || r.bias?.fails ? '✗' : '✓'} ${r.name.padEnd(38)} 组数 ${r.groups}  最大相对误差 ${r.maxRel.toExponential(2)}（abs 不兜底处 ${r.maxRelNonTiny.toExponential(2)}）  不合格 ${r.fails}  非有限 ${r.nonFinite}  标准全零 ${r.zeroRef}  不比 ${r.skipped}  所需 abs ${r.needAbs.toExponential(2)}`);
       if (r.branches) ctx.out(`    分支：${Object.entries(r.branches).map(([b, c]) => `${b} ${(c / r.groups * 100).toFixed(2)}%`).join('，')}`);
+      if (r.bias) ctx.out(`    分段平均偏差（末位）：${r.bias.segments.map(s => `[${s.lo}, ${s.hi}) 最大 ${s.worst.toFixed(3)}（门槛 ${s.max}，在 [${s.worstBin.map(x => x.toPrecision(3)).join(', ')})）${Math.abs(s.worst) <= s.max ? '' : '✗'}`).join('；')}`);
       if (r.fails) ctx.out(`    最差一组：下标 ${r.worst[0].index}  输入 [${r.worst[0].input}]  标准 [${r.worst[0].ref}]  被测 [${r.worst[0].test}]  相对误差 ${r.worst[0].relErr}`);
     }
     ctx.out(`报告：${file}`);
-    const bad = report.results.filter(r => r.fails).map(r => r.name);
+    const bad = report.results.filter(r => r.fails || r.bias?.fails).map(r => r.name);
     return { data: report, outputs: [{ path: file, kind: 'report' }], ...(bad.length && { error: { code: 'contract.fncheck', message: `不合格：${bad.join('、')}`, hint: `逐组明细见 ${file}` } }) };
   },
 });

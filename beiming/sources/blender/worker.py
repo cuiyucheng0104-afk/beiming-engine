@@ -22,6 +22,7 @@ import math
 import os
 import sys
 import time
+from contextlib import contextmanager
 
 sys.dont_write_bytecode = True
 
@@ -46,6 +47,9 @@ def _sibling(name):
 LOADER = _sibling('loader')
 ASSETS = _sibling('assets')
 RUNTIME = _sibling('runtime')
+QUERY = _sibling('query')
+SCENE_PROBES = _sibling('scene_probes')
+EXPORT_PACK = _sibling('export_pack')
 Fail = LOADER.Fail
 
 # Blender 的 (x, y, z) → 北冥的 (x, z, -y)
@@ -169,7 +173,9 @@ def op_open(job):
     else:
         spec = importlib.util.spec_from_file_location('beiming_shot_entry', job['entry'])
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        source = spec.loader.get_data(job['entry'])
+        STATE['sourceSha256'] = hashlib.sha256(source).hexdigest()
+        exec(spec.loader.source_to_code(source, job['entry']), module.__dict__)
         built = module.build(Ctx(job))
         if 'state' in built:
             STATE['kernel'] = RUNTIME.StateKernel(built['state'])
@@ -209,7 +215,15 @@ def op_open(job):
                 for e in sorted(declared, key=lambda e: ids[e['name']])]
     for e in entities:
         # 一个实体占的物体：自己名下的，加名字以它的名字加 . 开头的实体名下的
+        e['_roots'] = [o for o, n in owner.items() if n == e['name']]
         e['_objects'] = [o for o, n in owner.items() if n == e['name'] or n.startswith(e['name'] + '.')]
+    ignored = set()
+    for pair in built.get('ignore_pairs', ()):
+        if (not isinstance(pair, (list, tuple)) or len(pair) != 2 or
+                not all(isinstance(n, str) and n in ids for n in pair) or pair[0] == pair[1]):
+            raise Fail('contract.bad-value', 'ignore_pairs 每项必须是两个不同的已声明实体名')
+        ignored.add(frozenset(pair))
+    STATE.update(query_entities={e['name']: e for e in entities}, ignore_pairs=ignored)
     aux = scene.copy()
     uncrop(aux.render)
     aux.cycles.device = 'CPU'
@@ -219,7 +233,8 @@ def op_open(job):
     # 盒形滤镜收到 0.01 像素：这 1 个样本落在像素中心，不靠采样序列的第一个点恰好在哪。
     # 本机量到 Cycles 只取 1 个样本时数据层本来就在像素中心，换别的滤镜读数不变；编号层是不是取像素中心由自检逐像素核对
     aux.cycles.pixel_filter_type, aux.cycles.filter_width = 'BOX', 0.01
-    STATE.update(entities=entities, frames=job['frames'], display=job['colorRef'] == 'display', aux=aux)
+    STATE.update(entities=entities, frames=job['frames'], display=job['colorRef'] == 'display', aux=aux,
+                 export_size=(r.resolution_x, r.resolution_y))
     out = {'entities': [{k: e[k] for k in ('id', 'name', 'class')} for e in entities]}
     if job.get('mode') == 'cards-data':
         out['load'] = STATE['loaded'].account
@@ -406,6 +421,91 @@ def owned(ids_image, entity):
     return int(np.isin(ids_image, mine).sum())
 
 
+def apply_cards(scene, loaded, frame, tracks):
+    samples = {(int(s['t']), 0.0): {k: v for k, v in s.items() if k != 't'} for s in tracks}
+    loaded.state(frame, 0.0, samples)
+    if scene.render.engine != 'CYCLES' or scene.render.motion_blur_position != 'START':
+        raise Fail(None, '卡在第 %d 帧把渲染器或快门位置改成了 %s / %s；这个帧源只用 Cycles 且快门从帧起点打开' % (
+            frame, scene.render.engine, scene.render.motion_blur_position))
+    scene.frame_set(frame, subframe=0.0)
+
+
+@contextmanager
+def frame_pose(scene, frame, tracks, initial_tracks):
+    """查询和导出都借用一个整帧姿态，退出时恢复调用前的帧、关键帧和卡状态。"""
+    if 'kernel' in STATE:
+        with STATE['kernel'].query_pose(scene, frame):
+            yield
+        return
+    previous = scene.frame_current, scene.frame_subframe
+    loaded = STATE.get('loaded')
+    try:
+        scene.frame_set(frame, subframe=0.)
+        if loaded is not None:
+            apply_cards(scene, loaded, frame, tracks)
+        yield
+    finally:
+        if loaded is not None:
+            f, saved = STATE.get('render_pose', (0, initial_tracks))
+            apply_cards(scene, loaded, f, saved)
+        scene.frame_set(previous[0], subframe=previous[1])
+
+
+def op_export_pack(job):
+    scene = bpy.context.scene
+    tracks = job.get('tracks', {})
+
+    def pose(f):
+        return frame_pose(scene, f, tracks.get(str(f), []), job.get('initialTracks', []))
+
+    if 'sourceSha256' not in job:
+        job['sourceSha256'] = STATE['sourceSha256']
+    r = scene.render
+    previous_size = r.resolution_x, r.resolution_y
+    try:
+        r.resolution_x, r.resolution_y = STATE['export_size']
+        return EXPORT_PACK.export_scene_pack(scene, STATE['entities'], job, pose)
+    finally:
+        r.resolution_x, r.resolution_y = previous_size
+
+
+def op_query(job):
+    scene = bpy.context.scene
+    frame, plan = job['frame'], job['plan']
+
+    def measure_query():
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        anchors = {}
+        if plan['kind'] == 'anchor' and plan['of'] and 'meta' in STATE:
+            names = set(plan['of'])
+            extra = STATE['meta'](frame)
+            if isinstance(extra, RUNTIME.MetaCollector):
+                anchors = extra.query_anchors(names)
+            elif extra is not None:
+                positions = extra.get('anchors', {})
+                picked = {key: pos for key, pos in positions.items() if isinstance(key, str) and key.split('#', 1)[0] in names}
+                anchors = RUNTIME.MetaCollector({'anchors': picked}).query_anchors(names)
+        return QUERY.run_query(plan, scene, depsgraph, STATE['query_entities'], anchors,
+                               STATE['ignore_pairs'], RUNTIME.to_beiming)
+
+    try:
+        with frame_pose(scene, frame, job.get('tracks', []), job.get('initialTracks', [])):
+            return measure_query()
+    except (ValueError, TypeError, AttributeError, OverflowError) as e:
+        raise Fail('contract.bad-value', str(e)) from e
+
+
+def op_probe(job):
+    scene = bpy.context.scene
+    try:
+        with frame_pose(scene, job['frame'], job.get('tracks', []), job.get('initialTracks', [])):
+            bpy.context.view_layer.update()
+            return SCENE_PROBES.snapshot(scene, bpy.context.evaluated_depsgraph_get(), job['plan'],
+                                         STATE['query_entities'], AXIS, rigid, job['size'])
+    except (ValueError, TypeError, AttributeError, OverflowError) as e:
+        raise Fail('contract.bad-value', str(e)) from e
+
+
 def op_render(job):
     scene = bpy.context.scene
     plan = job['plan']
@@ -419,12 +519,8 @@ def op_render(job):
         scene.frame_set(job['f'], subframe=0.0)
     if loaded is not None:
         # 第 5 步：先 tracks.apply，再按 create 的次序调各张卡的 apply；写完再求一遍值，让写进去的关键帧生效
-        samples = {(int(s['t']), 0.0): {k: v for k, v in s.items() if k != 't'} for s in job['tracks']}
-        loaded.state(job['f'], 0.0, samples)
-        if scene.render.engine != 'CYCLES' or scene.render.motion_blur_position != 'START':
-            raise Fail(None, '卡在第 %d 帧把渲染器或快门位置改成了 %s / %s；这个帧源只用 Cycles 且快门从帧起点打开' % (
-                job['f'], scene.render.engine, scene.render.motion_blur_position))
-        scene.frame_set(job['f'], subframe=0.0)
+        apply_cards(scene, loaded, job['f'], job['tracks'])
+        STATE['render_pose'] = job['f'], job['tracks']
     aux_scene.frame_set(job['f'], subframe=0.0)
     camera, entities, tris, cam_rot = measure(scene, plan['size'])
     t1 = clock()
@@ -530,7 +626,8 @@ def op_close(_job):
     return {}
 
 
-OPS = {'hello': op_hello, 'open': op_open, 'render': op_render, 'close': op_close}
+OPS = {'hello': op_hello, 'open': op_open, 'render': op_render, 'query': op_query, 'probe': op_probe,
+       'export_pack': op_export_pack, 'close': op_close}
 
 
 def reply(message):

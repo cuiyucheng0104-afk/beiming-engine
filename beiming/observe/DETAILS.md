@@ -5,7 +5,7 @@
 ## `compare(a, b, options?)`
 
 - 支持 RGB 图像对象、PNG 路径/缓冲或 `{ video, frame?, fps? }` 视频帧（一个输入对象只能给一种来源，`path`、`video`、`videoPath`、`rgb`、`data` 多给即报错）。
-- 复用白名单 `tools/baseline/lib/metrics.mjs` 与 `tools/eval/lib/metrics.mjs`（PSNR、SSIM、maxDiff、fracAbove1/2、seamDeltaE、paletteDeltaE、lineCoverage、grainEnergy），并补 Rec.709 亮度分位差（`lumaP05`/`lumaP50`/`lumaP95`）与可选的超差像素占比：
+- 用组件内的 `metrics/pixel.mjs` 与 `metrics/perceptual.mjs`（PSNR、SSIM、maxDiff、fracAbove1/2、seamDeltaE、paletteDeltaE、lineCoverage、grainEnergy），并补 Rec.709 亮度分位差（`lumaP05`/`lumaP50`/`lumaP95`）与可选的超差像素占比：
   - 给 `pixelDiffThreshold`（顶层或写在 `tolerance` 里都行，两处校验相同且都给须相等：必须是 0 到 1 的有限数，`null`、布尔、字符串、`NaN` 或越界都报 `usage.bad-argument`）；
   - 一个像素的差取三通道最大的整数级数 `m`，按 `m > pixelDiffThreshold * 255` 判超差，不留浮点松弛，超差像素占比记为 `fracAboveThreshold` 一行，占比超过 `tolerance.pixelDiffMaxRatio`（默认 0）即不通过（阈值写成 `k / 255` 时差 `k` 级通过、差 `k + 1` 级不通过，比 `1/255` 略小的 `0.003921568627` 下差一级不通过）。
 - 输出结构化 `rows` 与容差判定 `pass`（成对指标先用未舍入的差判定再格式化；亮度分位差先在 0 到 255 的整数灰阶上相减再除以 255，相邻一级恒为 `1/255`）。
@@ -81,6 +81,16 @@
 - 先用 `ffprobe -count_frames` 查总帧数，再用 `ffmpeg -nostdin -hide_banner -v error -i <file> -map 0:v:0 -fps_mode passthrough -strict -1 -f yuv4mpegpipe -pix_fmt gray -` 按原帧 1:1（不因 VFR 重复帧）流式读取自定界 Y4M 单通道 8 位灰度亮度平面（不落临时图片文件），直接从 `YUV4MPEG2` 流头取 ffmpeg 按显示矩阵自动旋转后的真实解码宽高（涵盖 ±90°/±89.5° 等任意旋转元数据），委托 `energy-rulers.mjs` 的 `noiseResidual` / `aliasEdge` 计算；`videoNoiseResidual` 未显式传 `block` 且有效量测区（整幅或合法 `roi`）短边在 `4..7` 像素时自动将默认 `block` 收敛至短边（短边 `< 4` 无论省略或显式传合法 `roi` 均一致返回 `status: 'insufficient-resolution'`），`videoAliasEdge` 的 `edgeRatio` 在传入 `roi` 时按 ROI 面积分母计算。
 - 内存上界守卫：`totalFrames <= maxFrames`（默认 60，合法下限 9）时全量解码；超过 `maxFrames` 时取首、中、尾三段互不重叠的确定性等距连续窗口（每段长 `floor(maxFrames / 3) >= 3` 帧，同时支撑 `noiseResidual` 与 `aliasEdge.flicker`），每段解码完立即计算并释放帧缓冲，最终聚合取最差/最大 `value`（`videoAliasEdge` 同时取最大 `flicker`）。
 - 返回标准 `{ metric, unit, value, details }`：`videoNoiseResidual` 为 `metric:noise.residual` / `code8`，`videoAliasEdge` 为 `metric:alias.edge` / `px`，`details` 保留 `status`、`staticRatio`、`flicker`、`flickerUnit`、`edgePixels`、`sampledFrames`、`totalFrames` 与各段读数 `segments`。单帧视频调 `videoNoiseResidual` 返回 `value: null`、`details.status: 'insufficient-frames'` 不抛异常；缺少 `ffprobe` / `ffmpeg`（`ENOENT`）时照 `video-audio.mjs` 同口径返回 `{ metric, value: null, details: { code: 'tool-missing', tool }, unit }`；非法路径、未知选项或非法 `maxFrames` 抛带 `code: 'usage.bad-argument'` 的 `RangeError`。
+
+## 亮度分位与切镜重影（O9，`metrics/luma-ghost.mjs`）
+
+`lumaPercentile(input, opts)` 和 `cutGhost(input, opts)` 共用两种输入：内存帧数组直接返回读数；传视频路径则返回 Promise，经 ffmpeg 以 `-fps_mode passthrough` 流式解出灰度 Y4M，不落盘。缺解码工具返回 `status: 'tool-missing'`，不是零亮度或零重影。可从 `observe/index.mjs` 或 `metrics/index.mjs` 导入；`runLumaGhostMetric` 的名字可带 `metric:` 前缀。
+
+- 内存帧形如 `{width, height, data, channels?, frame?}`。`Uint8Array` 的满幅是 255，`Float32Array` 的满幅是 1（不是可超过 1 的场景 HDR）。RGB/RGBA 按 Rec.709 合成亮度，不把 alpha 加进亮度。切点 `c` 是**后镜首帧**的全片帧号，不是采样数组下标。
+- `lumaPercentile(frames, {cuts: [120]})` 的 `perFrame` 逐帧给 `p01/p50/p99`；`summary` 是所有像素合在一起的 nearest-rank 分位（排序后取第 `ceil(q*N)` 个），不是逐帧分位的平均。`pXX` 用 `[0,1]`，`code8.pXX` 用 `[0,255]`。`crossCutExposureDelta` 的差是 `c` 减 `c-1`，正值表示变亮；`maxCrossCutDeltaP50`、`maxCrossCutDeltaP99` 取变化量的最大绝对值，没有有效切点时是 `null`。不传 `cuts` 时，以相邻帧的平均绝对亮度差 `> cutThreshold`（默认 0.15）作切点；抽帧不连续时不跨过缺帧计算。
+- `cutGhost(frames, {cuts: [120], threshold: 0.15})` 对每个切点取 `c-1,c,c+1`，把后镜首帧沿「后镜稳定帧 → 前镜末帧」方向投影。`ghostEnergy` 是截断到 `[0,1]` 的拟合混合系数，乘上残差解释度与按前后镜亮度差平方加权的像素支持率；若后镜两帧只相差可配准的一像素平移，不算前镜渗透。能量为正且达到 `threshold` 才标记重影。`perCut` 给 `cutFrame`、`status`、`ghostEnergy` 与 `hasGhost`；`ghostFrames` 只列出命中的后镜首帧。`missing-frames`（三帧不齐）或 `low-contrast`（前后镜太像）都没有足够证据，不能当作硬切验过。这个读数针对旧镜头渗入首帧，不是一般的镜内运动模糊检测器。
+
+验收时可将两个完整结果分别放进 `measured.lumaPercentile`、`measured.cutGhost`，让 `luma_p99`、`no_ghost` 直接定位反例；详见 [验收细则](../verify/DETAILS.md)。
 
 ## 亚像素光流与 LDR-FLIP（`metrics/flow-flip.mjs`）
 

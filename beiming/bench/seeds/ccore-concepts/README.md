@@ -9,7 +9,7 @@
 | 数据集 | `ccore/ThreeJS-3D-Scenes-v2`（Hugging Face，ModelScope 同名镜像） |
 | 取用的版本 | Hugging Face 提交 `370b2cf95727666a3ac570f7fdb3f63f4552d382`（2026-11-17 修改），只取文本配置 `default` 的 `train`、`validation` 共 3,445 条，**没有取图片、系统提示和助手回复** |
 | 许可 | MIT，Copyright (c) 2026 CCORE；全文见 [LICENSE-upstream.txt](LICENSE-upstream.txt)。数据集卡写明「在发布者持有权利的范围内」 |
-| 本仓库登记 | [THIRD-PARTY.md](../../../../THIRD-PARTY.md) 第 14 节、[docs/rights/register.json](../../../../docs/rights/register.json) R17、[REUSE.toml](../../../../REUSE.toml) |
+| 本仓库登记 | [THIRD-PARTY.md](../../../../THIRD-PARTY.md) 第 15 节、[docs/rights/register.json](../../../../docs/rights/register.json) R18、[REUSE.toml](../../../../REUSE.toml) |
 
 提示词原文一字不改（只把空白折成单个空格）。`id` 就是数据集里的编号，可回查原条目。
 

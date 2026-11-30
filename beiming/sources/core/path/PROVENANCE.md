@@ -11,28 +11,51 @@
 | 项目 | ThreeRT，<https://github.com/meshy-dev/ThreeRT> |
 | 固定提交 | `c946cc96bdb08979224e851a7fc67a066b1b456b` |
 | 许可 | MIT，版权人 Meshy LLC（2026）。许可全文原样放在 [LICENSE-upstream.txt](LICENSE-upstream.txt) |
-| 本目录的许可 | 默认 MIT：上游的部分版权归 Meshy LLC，北冥改写与新增的部分版权归北冥引擎，逐路径登记在仓库根的 `REUSE.toml`。有十一个文件带着照 Blender Cycles 取的东西，版权与许可写在各自的文件头（文件头优先于 `REUSE.toml`），见下面「照 Cycles 取的部分」 |
+| 本目录的许可 | 默认 MIT：上游的部分版权归 Meshy LLC，北冥改写与新增的部分版权归北冥引擎，逐路径登记在仓库根的 `REUSE.toml`。有十二个文件带着照 Blender Cycles 取的东西，版权与许可写在各自的文件头（文件头优先于 `REUSE.toml`），见下面「照 Cycles 取的部分」 |
 
 每个源自上游的 `.rs` 与 `.wgsl` 文件第一行都写了它对应上游的哪个路径。
 
 ### 照 Cycles 取的部分
 
-Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee`），下面的路径相对 `intern/cycles/`。没有整段搬代码的地方只取了名字、数值或函数的骨架，也照实标出来，和共用目录 `../shaders/` 下四个移植着色器的做法一致。
+Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee`），下面的路径相对 `intern/cycles/`。没有整段搬代码的地方只取了名字、数值或函数的骨架，也照实标出来，和共用目录 `../shaders/` 下几个移植着色器的做法一致。
 
 | 本目录的文件 | 许可 | 照 Cycles 取了什么 | Cycles 的文件（许可） |
 |---|---|---|---|
-| `shaders/hash.wgsl`、`src/cycles_hash.rs` | Apache-2.0 | 像素种子的哈希函数 `hash_iqnt2d`，逐行移植 | `util/hash.h`（Apache-2.0） |
+| `shaders/hash.wgsl`、`src/cycles_hash.rs` | Apache-2.0 | 像素种子的哈希函数 `hash_iqnt2d`，逐行移植；`hash_uint3`（`lookup3` 的收尾混合）与线性同余发生器 `lcg_step_uint`、`lcg_state_init`，逐行移植（只在着色器里） | `util/hash.h`、`kernel/sample/lcg.h`（都是 Apache-2.0） |
 | `shaders/integrator.wgsl` | MIT 与 Apache-2.0 | 路径标志位 `PATH_RAY_*`、可见类 `PATH_RAY_VISIBILITY_*`、`PRNG_BOUNCE_NUM`、`LABEL_VOLUME_SCATTER` 的名字与数值，光线的字段名；路径状态的字段名；`path_state_next` 的骨架 | `kernel/types.h`、`kernel/integrator/state_template.h`、`kernel/integrator/path_state.h`（都是 Apache-2.0） |
-| `shaders/sample.wgsl` | MIT 与 Apache-2.0 | 随机维度的枚举 `PRNG_*` 的名字与数值；取数接口 `path_rng_1D`、`path_rng_2D`、`path_rng_3D`、`path_branched_rng_2D`；像素种子的式子 | `kernel/types.h`、`kernel/integrator/path_state.h`、`kernel/sample/pattern.h`（都是 Apache-2.0） |
-| `shaders/shader.wgsl` | MIT、Apache-2.0 与 BSD-3-Clause | 着色点标志 `SD_BACKFACING` 的名字与数值，着色点与闭包的字段名；闭包种类 `CLOSURE_*` 的名字（数值是这里自己的）；菲涅耳种类 `FRESNEL_*` 的名字与次序 | `kernel/types.h`、`kernel/svm/types.h`（Apache-2.0）；菲涅耳种类来自 `kernel/closure/bsdf_microfacet.h`（BSD-3-Clause，版权人 Sony Pictures Imageworks Inc. 等与 Blender Foundation） |
-| `shaders/closure.wgsl` | MIT 与 Apache-2.0 | 采样标签 `LABEL_TRANSMIT`、`LABEL_DIFFUSE` 的名字与数值；`surface_shader_*` 这一组函数的名字与分工；`bsdf_eval` 按闭包种类分发的骨架 | `kernel/types.h`、`kernel/integrator/surface_shader.h`、`kernel/closure/bsdf.h`（都是 Apache-2.0） |
+| `shaders/sample.wgsl` | MIT 与 Apache-2.0 | 随机维度的枚举 `PRNG_*` 的名字与数值；取数接口 `path_rng_1D`、`path_rng_2D`、`path_rng_3D`、`path_branched_rng_2D`；像素种子的式子；分支版取数里点的打乱只用维度的种子（蓝噪声图案的取法） | `kernel/types.h`、`kernel/integrator/path_state.h`、`kernel/sample/pattern.h`、`kernel/sample/sobol_burley.h`（都是 Apache-2.0） |
+| `shaders/shader.wgsl` | MIT、Apache-2.0 与 BSD-3-Clause | 着色点标志 `SD_BACKFACING` 的名字与数值，着色点与闭包的字段名；闭包种类 `CLOSURE_*` 的名字（数值是这里自己的）；菲涅耳种类 `FRESNEL_*` 的名字与次序；`shader_setup_closures` 里原理化 BSDF 建金属、电介质高光、漫反射三个闭包的次序与权重的算法，金属与电介质高光取 `valid_reflection_N`（`kernel/svm/closure.h` 的 `svm_node_closure_bsdf` 原理化分支，照原式重写）；图案节点的求值：倒角 `svm_bevel` 与它的三次 BSSRDF 采样 `svm_bevel_cubic_*`、环境光遮蔽 `svm_ao`、平滑阶梯与混合的插值，照原式重写 | `kernel/types.h`、`kernel/svm/types.h`、`kernel/svm/bevel.h`、`kernel/svm/ao.h`、`kernel/svm/map_range.h`、`kernel/svm/mix.h`、`util/math_base.h`（Apache-2.0）；菲涅耳种类来自 `kernel/closure/bsdf_microfacet.h`（BSD-3-Clause，版权人 Sony Pictures Imageworks Inc. 等与 Blender Foundation） |
+| `shaders/closure.wgsl` | MIT 与 Apache-2.0 | 采样标签 `LABEL_TRANSMIT` 的名字与数值；`surface_shader_*` 这一组函数的名字与分工，多个闭包之间的选择、求值求和与按 `sample_weight` 加权的概率密度（`surface_shader_bsdf_bssrdf_pick`、`_surface_shader_bsdf_eval_mis`、`surface_shader_bsdf_sample_closure`）、滤光泽与发光，逐函数照原式移植；`bsdf_eval`、`bsdf_sample` 按闭包种类分发、两处调凹凸阴影项的位置、`bsdf_albedo`；求值的漫反射与光泽两份（`bsdf_eval_accum`）；闭包的取样权重（`closure_sample_weight`）；降噪反照率取哪些闭包 | `kernel/types.h`、`kernel/integrator/surface_shader.h`、`kernel/closure/bsdf.h`、`kernel/film/light_passes.h`、`kernel/closure/alloc.h`、`kernel/film/denoising_passes.h`（都是 Apache-2.0） |
 | `shaders/pathtrace.wgsl` | MIT 与 Apache-2.0 | 物体标志 `SD_OBJECT_NEGATIVE_SCALE` 的名字与数值；积分器参数块 `KernelIntegrator` 的字段名；物体扩展表 `ObjectExt` 的四个字段名（`receiver_light_set`、`lightgroup`、两个阴影终止偏移） | `kernel/types.h`、`kernel/data_template.h`（都是 Apache-2.0） |
-| `shaders/intersect.wgsl` | MIT 与 Apache-2.0 | `LOCAL_MAX_HITS` 的名字与数值、`LocalIntersection` 的字段名；`trace_local` 这个问法 | `kernel/types.h`、`kernel/bvh/bvh.h`（都是 Apache-2.0） |
+| `shaders/intersect.wgsl` | MIT 与 Apache-2.0 | `LOCAL_MAX_HITS` 的名字与数值、`LocalIntersection` 的字段名；`trace_local` 这个问法；收局部命中的规则（同距离不重复收、满了按蓄水池抽样替换、`max_hits` 为 0 只问有没有命中），照原式重写 | `kernel/types.h`、`kernel/bvh/bvh.h`、`kernel/device/cpu/bvh.h`（都是 Apache-2.0） |
 | `src/gpu.rs` | MIT 与 Apache-2.0 | 积分器参数块 `KernelIntegrator` 的字段名（着色器里那一份在 CPU 上的镜像） | `kernel/data_template.h`（Apache-2.0） |
 | `src/sample.rs` | MIT 与 Apache-2.0 | `PRNG_BOUNCE_NUM` 的名字与数值；像素种子的式子 `rng_pixel` | `kernel/types.h`、`kernel/sample/pattern.h`（都是 Apache-2.0） |
+| `src/pixel_filter.rs` | Apache-2.0 | 像素滤波的三个滤波函数与建重要性采样表（`filter_func_box`、`filter_func_gaussian`、`filter_func_blackman_harris`、`filter_table`），与它用的累积分布求值、反函数（对称的一支），逐行移植 | `scene/film.cpp`、`util/math_cdf.h`、`util/math_cdf.cpp`（都是 Apache-2.0） |
+| `src/packed_normal.rs` | Apache-2.0 | 法线的存储精度：`packed_normal` 的编码与解码、处理器上的 SIMD 版解码、烘进物体变换时法线码的变化，逐行移植（照搬 Cycles 内部存法线的精度，不是渲染算法） | `util/types_normal.h:26-95`、`scene/mesh.cpp:552-585`（都是 Apache-2.0） |
 | `src/scene.rs` | MIT 与 Apache-2.0 | 物体扩展表 `GpuObjectExt` 的四个字段名与物体标志的位（着色器里那一份在 CPU 上的镜像） | `kernel/types.h`（Apache-2.0） |
 
 许可全文在仓库根的 `LICENSES/`（`MIT.txt`、`Apache-2.0.txt`、`BSD-3-Clause.txt`）。其余文件（`shaders/` 下的 `film`、`light`、`volume`、`records`、`trace_hw` 与 `src/` 下表里没列的那些）没有照 Cycles 定义什么，是 MIT。这张表按「在哪个文件里定义」算：结构的字段、常数、式子写在哪个文件，哪个文件就标；别的文件只是用到这些名字的（比如 `src/merged.rs` 与 `src/gpu.rs` 的库测试里按名字核对两侧的字段表与编号、`src/lib.rs` 填积分器参数），不另标。
+
+### 选底盘时的探针读数
+
+选 ThreeRT 当写实一路的底盘，依据是分叉之前在上游固定提交上量的一次探针，判法是 [GATES.md](../GATES.md) 的三条选底盘规则。读数照实验记录抄在这里（记录本身不在仓库里）。
+
+| 项 | 值 |
+|---|---|
+| 机器 | RTX 5090，Linux，Vulkan |
+| 构建 | 上游 `c946cc96` 的干净源码，Rust 1.100.0，`cargo build --locked --release -j 6`，77 秒编过 |
+| 场景 | 03B 全机第 70 帧：140 个实例、1,458,021 个三角形，单一平材质，1280×720、每像素 256 个采样，场景种子 0、内核种子 0（`THREERT_SEED`） |
+| 硬件光线查询（`hwrt` 为真，整机一个顶层实例） | 打包上传 0.1175 / 0.1182 秒，建树 0.0284 / 0.0277 秒，256 采样稳态 0.0653 / 0.0645 秒 |
+| 软件求交（展开成 1,458,021 个三角形） | 0.1013 / 0.1011 秒，0.5656 / 0.5700 秒，0.7904 / 0.7901 秒 |
+| 同机对照（`pt`，见 GATES.md） | 原样稳态 0.9718 / 0.9710 秒；加 AO（每点 8 条）与 Bevel（每点 4 条）2.1394 / 2.1340 秒 |
+| 两遍逐位 | 硬件、软件各两个独立进程，线性 RGB f32 输出都是 0 位差异（硬件帧 sha256 `9a3807d53482b848b83b7158cb526141a085f101a088a9718fad7dae2dd4b62c`） |
+| 内核种子 | 只把内核种子从 0 改成 1（160×90、1 采样的硬件冒烟帧），两帧相差 85,749 位 |
+
+三条都过：编得过、无窗口出帧、Vulkan 上开得起硬件光线查询；硬件求交两遍里较慢的 0.0653 秒低于对照加 AO 与 Bevel 两遍里较快的 2.1340 秒；两遍 0 位差异。口径的出入照实写：ThreeRT 一侧是单一平材质、一个顶层实例、不带 AO 与 Bevel，`pt` 一侧保留实例结构并带 AO 与 Bevel，所以这个比值只说明三条规则过了，不当速度门的数（速度门的数仍待定，见 GATES.md）。程序：正式计时用上游锁定构建的程序（sha256 `74837b4d48c0b48a171b909a96cec9070c78d8c5883f7d3e1054d3767bc5bfe9`）；按同一提交重编的程序摘要不同（`13d1fe1016a76c37950ac9900f776ec9d2b38e02e94492e91a215463dd50623d`），只在 160×90 的冒烟帧上量过与锁定版线性像素相同（`893c93256df30639ee309ac80ff0a1ab39d4780a5874306b2bbfb538c3d12c71`），1280×720 上没有逐位比过。
+
+### 钉点对账
+
+本目录的来源注释、`../chassis/build.mjs` 的 `COMMIT`、两份回归基线的 `upstreamCommit`、上面探针的构建记录，钉的都是 `c946cc96bdb08979224e851a7fc67a066b1b456b`（上游的提交时间 2026-11-17 23:07 +0800）。更早的一次只读源码评估（2026-11-18，浅克隆后读文档与源码，没编、没跑）记的提交是 `8cfb017`：本仓库的全部历史、本机两份上游检出（都是只含 `c946cc96` 一个提交的浅克隆）与探针的记录里都找不到这个对象，它和 `c946cc96` 谁先谁后、差了什么，查不清；要查得取上游的完整历史，这里没有取。凡是实测、分叉与基线，说的都是 `c946cc96`。
 
 ## 切掉了什么，为什么能切
 
@@ -60,14 +83,14 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 |---|---|---|
 | `src/api.rs` | `renderer/src/api.rs` | 删去切掉的几类 |
 | `src/bvh.rs` | `renderer/src/bvh.rs` | 没改 |
-| `src/denoise.rs` | `renderer/src/denoise.rs` | 没改 |
+| `src/denoise.rs` | `renderer/src/denoise.rs` | 小波降噪没改；`oidn()` 改照 Cycles 的口径（见 [README.md](README.md)「降噪的口径」）：不设 `inputScale`（库自己估），签名去掉曝光、加上设备与预过滤，法线由调用方给降噪特征的相机空间均值；过滤器改走 `oidn::sys` 的 C 接口（`cleanAux` 照 OIDN 的参数名设，`ACCURATE` 先单独降噪反照率与法线），返回带原因的错误 |
 | `src/desc.rs` | `renderer/src/desc.rs` | 删去切掉的几类 |
 | `src/files.rs` | `renderer/src/files.rs` | 删去切掉的几类；预设的内嵌路径改指本目录的 `presets/` |
-| `src/gpu.rs` | `renderer/src/gpu.rs` | 删去切掉的几类；接进北冥的四个着色器（见下一节）；全局参数追加三块、材质表与物体扩展表的上传、输出缓冲的分配与读回（见下一节末）；加了守着内核结构的测试（见下一节「四样内部结构的冻结」） |
+| `src/gpu.rs` | `renderer/src/gpu.rs` | 删去切掉的几类；接进北冥的五个着色器（见下一节）；全局参数追加四块（第四块是像素滤波表，见下一节「像素滤波与夹取」）、成像的两个编译开关、材质表与物体扩展表的上传、输出缓冲的分配与读回（见下一节末）；加了守着内核结构的测试（见下一节「四样内部结构的冻结」）；显卡上限与特性的全文：`limits_json`、`features_json` 与 `Gpu::limits_report`（`info --limits` 打的那一份），加测试 `limits_json_takes_every_limit` |
 | `src/heap.rs` | `renderer/src/heap.rs` | 删去切掉的几类；多一张物体扩展表（见下一节末） |
-| `src/lib.rs` | `renderer/src/lib.rs` | 删去切掉的几类；文档里的程序名；填全局参数追加的三块 |
+| `src/lib.rs` | `renderer/src/lib.rs` | 删去切掉的几类；文档里的程序名；填全局参数追加的四块 |
 | `src/ltree.rs` | `renderer/src/ltree.rs` | 删去切掉的几类 |
-| `src/main.rs` | `renderer/src/main.rs` | 删去切掉的几类；库名与程序名 |
+| `src/main.rs` | `renderer/src/main.rs` | 删去切掉的几类；库名与程序名；`render-pack` 的像素滤波、夹取、滤光泽参数与关掉上游的亮度夹取（见下一节「像素滤波与夹取」）；比对外壳用的 `fncheck-host` 子命令；`info --limits`；`camera_normals`（降噪特征的法线换到 Cycles 降噪特征的相机空间，出层的 `denoiseNormal` 与编进 OIDN 时的引导用同一份）；编进 OIDN 时 `render-pack` 照 Cycles 的行序、CPU 设备、`ACCURATE` 预过滤降噪；`denoise` 子命令（现成的三张图走同一个 `oidn()`） |
 | `src/merged.rs` | `renderer/src/merged.rs` | 删去切掉的几类；加了锁住两侧格式与编号的测试（见下一节末与「四样内部结构的冻结」） |
 | `src/pipeline_cache.rs` | `renderer/src/pipeline_cache.rs` | 没改 |
 | `src/post.rs` | `renderer/src/post.rs` | 没改 |
@@ -81,16 +104,17 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 | `src/world.rs` | `renderer/src/world.rs` | 删去切掉的几类 |
 | `shaders/pathtrace.wgsl`、`intersect.wgsl`、`shader.wgsl`、`closure.wgsl`、`light.wgsl`、`volume.wgsl`、`integrator.wgsl`、`film.wgsl` | `renderer/shaders/pathtrace.wgsl` | 删去只有实时才走的段；加了北冥的接线（见下一节）；按阶段分成八个文件（见下一节末） |
 | `shaders/sample.wgsl` | `renderer/shaders/sample.wgsl` | 少两个只给辐射缓存用的采样维度常量；随机数的状态换成读路径状态；种子的第一次哈希挪到 CPU 上；加了照 Cycles 的取数接口与维度枚举；编号办法、像素种子的算法换成 Cycles 的，上游的 `rng_dim` 换成 `rng_legacy`，索引掩码改读全局参数（见下一节「随机维度」） |
-| `shaders/trace_hw.wgsl` | `renderer/shaders/trace_hw.wgsl` | 没改 |
+| `shaders/trace_hw.wgsl` | `renderer/shaders/trace_hw.wgsl` | `trace_opaque` 的跳过自己（见下文阴影射线一条）；`trace_opaque` 的身体挪进加了起始距离参数的 `trace_opaque_from`（图案节点一节），查询语句仍只有一处 |
 | `shaders/records.wgsl` | `renderer/shaders/records.wgsl` | 去掉每个像素的输出结构 `Pixel`（换成了 `film.wgsl` 的输出缓冲，见下一节末） |
 | `presets/cinematic.json`、`presets/preview.json` | `presets/` 下同名文件 | 没改 |
 | `tests/render/data/panel-decal.glb` | `tests/render/data/panel-decal.glb` | 没改。库测试里一个实例拍平的用例要读它，3232 字节，是上游仓库 `tests/render/data/` 下的测试素材 |
 | `Cargo.toml` | `renderer/Cargo.toml` | 包名、程序名、说明；去掉切掉的几类的依赖与特性 |
 | `Cargo.lock` | `renderer/Cargo.lock` | 本包改名并按字母序挪到该在的位置；去掉不再需要的箱 |
+| `Cargo-oidn23.lock` | `renderer/Cargo.lock` | 同本目录的 `Cargo.lock`，只把 `oidn` 换成 2.3.3（2.3.3 不依赖 `bitflags`）；给链接 OIDN 2.3 的那一档用，见 README「链接 Blender 自带的 OIDN」 |
 | `rust-toolchain.toml` | `rust-toolchain.toml` | Rust 版本不变（1.100.0）；去掉只给浏览器构建用的 wasm32 目标，注释重写 |
 | `LICENSE-upstream.txt` | `LICENSE` | 原样 |
 
-`PROVENANCE.md`、`README.md`、`STRUCTURES.md`、`FREEZE.json`、`.gitignore` 是北冥新写的。`src/pack.rs`（场景包读入器）也是北冥新写的（MIT，文件头写明）：三种灯的换算是辐射度量学的式子，只对过 Cycles 的口径、没有搬代码，出处写在它的注释里。`shaders/hash.wgsl` 与 `src/cycles_hash.rs` 也不是上游的文件：照 Cycles 移植的哈希函数，见下一节「随机维度」。
+`PROVENANCE.md`、`README.md`、`STRUCTURES.md`、`FREEZE.json`、`.gitignore` 是北冥新写的。`src/pack.rs`（场景包读入器）与 `src/motion.rs`（motion 层在宿主一侧的求法）也是北冥新写的（MIT，文件头写明）：三种灯的换算是辐射度量学的式子，只对过 Cycles 的口径、没有搬代码，出处写在它的注释里。`shaders/hash.wgsl` 与 `src/cycles_hash.rs` 也不是上游的文件：照 Cycles 移植的哈希函数，见下一节「随机维度」。
 
 ## 北冥加了什么
 
@@ -130,6 +154,79 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 
 写法上又踩到三处，都写在各自的注释里：`bsdf_eval` 收一个闭包而不收整个着色点（收整个着色点时苹果显卡上过程几何的阴影场景会随机丢样本）；上游的 `Lobes` 对所有闭包都算（只给上游顶替算时苹果显卡上别的材质像素末位会变）；`light_mis` 不按闭包种类分支（试过三种写法，不是苹果显卡就是英伟达显卡上别的材质像素末位会变）。
 
+### 原理化 BSDF 的非金属那一半
+
+在纯金属的闭包之外，把 Cycles 原理化 BSDF（`kernel/svm/closure.h` 的 `svm_node_closure_bsdf`）里「无清漆、无光泽、无次表面、无透射、无薄膜、各向同性、漫反射粗糙度 0」那一条路整条移进来：一个着色点至多三个闭包（金属、电介质高光、漫反射），层与层之间的权重、多个闭包之间的选择与求和、自发光、滤光泽都照 Cycles。冻结标记升到 1.2.0。
+
+- `../shaders/microfacet.wgsl`（BSD-3-Clause）加：电介质的菲涅耳（`fresnel_dielectric_polarized`、`fresnel_dielectric_ccl`，后者对应 Cycles 的 `fresnel_dielectric`，内核里上游另有一个同名函数，所以带后缀）、`fresnel_dielectric_Fss`、`F0_from_ior`、`ior_from_F0`、`closure_layering_weight`（`kernel/closure/bsdf_util.h`）；广义 Schlick 的菲涅耳、反照率估计、建立、求值与采样（`generalized_schlick_fresnel`、`microfacet_fresnel` 的那一支、`bsdf_microfacet_estimate_albedo` 的广义 Schlick 与 F82 两支、`bsdf_microfacet_setup_fresnel_generalized_schlick`、`bsdf_microfacet_eval`、`bsdf_microfacet_sample` 的反射那一条路、`bsdf_microfacet_blur`，`kernel/closure/bsdf_microfacet.h`）；`sample_cos_hemisphere`（`kernel/sample/mapping.h`）；`bsdf_diffuse_eval`、`bsdf_diffuse_sample`（`kernel/closure/bsdf_diffuse.h`）；`emissive_pdf`、`emissive_simple_eval`（`kernel/closure/emissive.h`）。
+- `../shaders/util.wgsl`（Apache-2.0）加：`lookup_table_read_3D`（`kernel/util/lookup_table.h`）、`inverse_lerp`、`reduce_max`、`safe_divide_color`（`util/`），按高光等级调折射率的那一段（`principled_specular_f0_eta`，`kernel/svm/closure.h`）与滤光泽的模糊粗糙度（`filter_glossy_roughness`，`kernel/integrator/surface_shader.h`；全局参数的 `filter_glossy` 照 Cycles 宿主一侧存 1 / blur_glossy，0 关，内核直接把它传进来）；采样标签 `LABEL_DIFFUSE` 从 `shaders/closure.wgsl` 挪到这里。
+- `../shaders/ggx_gen_schlick.tables`（新文件，Apache-2.0，数据）：`scene/shader.tables` 的 `table_ggx_gen_schlick_ior_s`、`table_ggx_gen_schlick_s` 两张表（各 4096 个数，原样照抄，与源文件逐个相同）。内核把它们放进表缓冲（`src/heap.rs` 的 `Table::GgxGenSchlickIorS`、`GgxGenSchlickS`，首地址在 `table_first_ext[0].z`、`[0].w`，`src/lib.rs` 的 `ggx_gen_schlick_tables` 读这份文件），`../shaders/util.wgsl` 的 `lookup_table_read_3D` 经 `lookup_table_read_2D_buf`、`lookup_table_read_buf`（`kernel/util/lookup_table.h` 的 `lookup_table_read_2D`、`lookup_table_read` 读 `lookup_table` 的那一份）按偏移读，取数的 `lookup_table_fetch` 在 `shaders/pathtrace.wgsl`。起先照能量补偿表的做法接在 `ggx_tables.wgsl` 的常数数组后面，英伟达显卡上内核编译不出来（naga 按运行时下标取常数数组会把整个数组拷进临时变量），改成照 Cycles 放进内核数据按偏移读；`ggx_tables.wgsl` 回到原来的 1056 个数，一个字没改。函数级比对外壳把同一份数据绑成第 2 个存储缓冲（`../fncheck/gpu.mjs`）。
+- `shaders/shader.wgsl`：`shader_setup_closures` 按上面那条路建闭包；不在这条路上的材质（带清漆、透射、漫反射粗糙度、不透明度小于 1 的）整个走上游顶替。移植的闭包不再带上游的 0.02 粗糙度下限。`shader_eval_emission` 照 Cycles 的口径取发光值。three.js 的无光照材质高光等级置 0。
+- `shaders/closure.wgsl`：按种类分发的求值与采样（金属、电介质高光、漫反射），多个闭包的选择、求和与合起来的概率密度，采样之后的通量权重改用采样函数自己的求值与密度再并进其余闭包（原来是采到方向后再求值一遍），`bsdf_albedo` 照 Cycles 的口径，滤光泽，发光两面，降噪反照率。上游的灯光函数用的 `surface_shader_bsdf_eval_legacy` 与 `light_mis` 对移植的闭包改调 `surface_shader_bsdf_eval`（条文里点名的例外）。
+- `shaders/light.wgsl`：`sample_emitter`、`sample_emitter_ris` 取发光值改经 `shader_eval_emission`（值不变：两个函数先按上游的规矩丢掉背对的单面卡片）。`sky_mis`、`sun_disks`、`bm_rect_hits` 见到 `PATH_RAY_MIS_SKIP` 时权重取 1（`kernel/light/sample.h` 的 `light_sample_mis_weight_forward_background`、`light_sample_mis_weight_forward_lamp`）。
+- `shaders/integrator.wgsl`：主循环里「穿过光滑玻璃」只认奇异的透射一瓣（`LABEL_TRANSMIT | LABEL_SINGULAR`），移植的闭包的奇异反射走普通的一支，并照 `kernel/integrator/path_state.h` 的 `path_state_next` 置 `PATH_RAY_MIS_SKIP`；相机命中处的降噪反照率读 `surface_shader_denoising_albedo`。相机光线与累加那几段没动。
+- `src/scene.rs`：`build_material` 按场景描述的 `specularIntensity` 填材质记录的高光等级（它的一半）。
+
+这一步有意改变渲染结果：非金属材质从上游顶替换成移植的闭包，读数会变，回归基线要重记。纯金属的第 2 级读数仍在门内（采样的权重改成 Cycles 的做法，末位会变）。
+
+### 金属与电介质高光换法线、凹凸阴影项
+
+Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_reflection_N`（`kernel/svm/closure.h:296` 算，`:333` 金属、`:448` 电介质高光；`:378`、`:397` 的玻璃与 `:155` 的清漆、`:496` 的次表面这里走上游顶替，没有接），漫反射用原来的法线；闭包求值与采样的入口再乘凹凸阴影项。换法线只在材质带凹凸校正标志 `SD_USE_BUMP_MAP_CORRECTION` 时生效，这个标志由材质属性 `use_bump_map_correction` 决定，Blender 里默认开着（宿主一侧 `scene/shader.cpp:52` 的 `SOCKET_BOOLEAN` 默认为真、`:686` 置标志；插件 `properties.py:1184` 的默认值为真）。场景包里没有这个材质参数，所以内核里视为开。光滑的球在轮廓附近着色法线让镜面反射方向落到几何面以下，Cycles 在那里把法线往几何法线拧；不拧时金属球轮廓上的半覆盖像素系统偏暗，越光滑越明显。
+
+- `../shaders/microfacet.wgsl`（BSD-3-Clause）加：`ensure_valid_specular_reflection`（`kernel/closure/bsdf_util.h:319-395`，逐行移植）、`maybe_ensure_valid_specular_reflection`（同文件 `:397-409`；Cycles 读着色点的标志、图元种类、几何法线与来路方向，这里标志视为开、没有曲线，几何法线与来路方向作参数传进来；`isequal(Ng, N)` 时原样返回）。
+- `../shaders/util.wgsl`（Apache-2.0）加：`safe_normalize_fallback`（`util/math_float3.h:542-546`）、`bump_shadowing_term`（`kernel/closure/bsdf.h:89-150`，逐行移植；Cycles 读着色点的平滑法线、图元种类与凹凸校正标志，闭包的法线与种类，这里平滑法线、闭包法线、出射方向、`is_eval`、「是不是漫反射类」作参数传进来，标志视为开、没有曲线）。它用到 `microfacet.wgsl` 的 `bsdf_G_mono_ggx`（`bsdf_G<GGX>(alpha2, cos_N)`）。
+- `shaders/shader.wgsl`：`shader_setup_closures` 照 `svm/closure.h:296` 算 `valid_reflection_N`，金属与电介质高光的闭包法线、建立菲涅耳与估反照率都用它，漫反射照旧用原来的法线。
+- `shaders/closure.wgsl`：Cycles 调凹凸阴影项的只有两处，`closure/bsdf.h:564-567`、`:647`（`bsdf_eval` 的入口：为 0 时求值与密度都是 0，否则乘在求值上）与 `:322`（`bsdf_sample` 的出口：采到了、又不是透射时乘在求值上）。这里的 `bsdf_eval`、`bsdf_sample` 只收一个闭包（条文「三条线之间的分工」），所以两处都做在收着色点的一层：求值一侧是新加的 `bsdf_eval_mis_bump_one`（`_surface_shader_bsdf_eval_mis` 循环里的一个闭包，代替原来的 `bsdf_eval_mis_one`；后者签名在冻结标记里，没有调用者了，留着），采样一侧在 `surface_shader_bsdf_sample_closure` 里。同在这两处的阴影终止偏移（`shift_cos_in`）没有移。
+- 函数级比对加两项：`ensure_valid_specular_reflection`、`bump_shadowing_term`（`../fncheck/registry.mjs`，标准答案程序 `../fncheck/cycles/ref.cpp` 调 Cycles 的同名函数；凹凸阴影项的着色点按三角形、标志开着填）。
+
+着色点的平滑法线 `sd.N` 由此从「已写未读」变成已落地。这一步有意改变渲染结果：光滑金属与电介质高光在轮廓附近变亮，回归基线要重记。冻结标记升到 1.2.1（只加函数，不算破坏）。
+
+### 灯：直接光、前向命中、灯组与灯光链接照 Cycles
+
+场景包里的三种灯（矩形纯光、点光、平行光）的直接光与材质采样打中灯，从上游的灯光函数换成照 Cycles（Blender v5.2.3）的做法；灯组与灯光链接生效；阴影射线的起点照 Cycles 避开明暗交界线。
+
+- `../shaders/area_light.wgsl`（Apache-2.0）加：`point_light_sample`、`point_light_eval_from_intersection`（`kernel/light/point.h:18-80`、`:154-180`，只移不是球形的那一条路：Blender 新建的点光开着 soft falloff，`is_sphere` 为假）、`sun_light_sample`、`sun_light_eval_from_intersection`（`kernel/light/sun.h:34-48`、`:76-89`）、`shadow_ray_smooth_surface_offset`、`shadow_ray_offset`（`kernel/light/sample.h:169-263`；三角形的顶点与顶点法线、物体的几何偏移作参数传进来，顶点在世界空间，相当于 `SD_OBJECT_TRANSFORM_APPLIED`），以及它们用的 `sample_uniform_cone`（`kernel/sample/mapping.h:125-171`）、`ellipse_sample`、`disk_light_sample`、`light_pdf_area_to_solid_angle`（`kernel/light/common.h`），逐行移植。`../shaders/util.wgsl` 加 `fast_atan2f`、`vector_angle`（`util/math_fast.h:309-342`）。函数级比对加六项（`../fncheck/registry.mjs`；标准答案程序 `../fncheck/cycles/ref.cpp` 调 Cycles 的同名函数，起点偏移一项照真的内核数据填一个三角形：顶点、角法线的压缩码、物体）。
+- `shaders/light.wgsl` 的 `direct_light`：移植的闭包上，平行光与本地灯（不超过 `RIS_EXACT` 盏时）照 `kernel/integrator/shade_surface.h:319-487` 的 `integrate_surface_direct_light` 逐盏算。与 Cycles 的一处有意的不同：Cycles 每个着色点按光源树（或灯的分布）抽一盏，这里每盏都采一次、选灯概率按 1，两侧的概率密度都不乘它（期望相同，噪声更小）。求值经 `surface_shader_bsdf_eval`（不再多查几何法线），权重 `power_heuristic`（`light_sample_mis_weight_nee`），不做多重重要性采样的灯材质一侧的密度当 0（`surface_shader_bsdf_eval` 认 `SHADER_USE_MIS`，`integrator/surface_shader.h:405-409`）。每盏单独夹取、单独写进颜色与它的灯组（`film/light_passes.h` 的 `film_write_direct_light` 按每条阴影射线夹）。环境一支对移植的闭包同样换成 `surface_shader_bsdf_eval` 与 `power_heuristic`。上游顶替的闭包、多于 `RIS_EXACT` 盏的本地灯（上游的重采样）、发光三角、体积照旧。
+- 前向：`bm_rect_hits` 照 `kernel/integrator/shade_light.h:19-76` 的 `integrate_light_forward` 逐盏写进灯组，只认做多重重要性采样的灯（`kernel/light/light.h:260`）；`sun_disks` 照 `kernel/integrator/shade_background.h:169-246` 的 `integrate_sun_lights`，求值与密度换成 Cycles 的 `eval_fac` 与 `pdf`，逐盏写进灯组。两侧的起点统一成路径状态的正式字段 `mis_origin_P`（没挪动的着色点；替掉上游的 `legacy.bm_x` 与 `legacy.mis_x`，发光三角一侧选灯与算距离也改从它取）。遮挡距离不再除以 0.999：光源一侧的阴影射线到灯上那一点为止，材质一侧拿「遮挡物离着色点本身的距离」与灯距比。
+- 灯光链接：光源一侧的接收者是着色点的物体（`light_link_receiver_nee`），前向是 `state.mis_ray_object`（`light_link_receiver_forward`），对灯的成员掩码判（`light_link_object_match`，`kernel/light/light.h:34-78`）。集合号与成员掩码由 `src/pack.rs` 照 Blender 的建法（`source/blender/depsgraph/intern/depsgraph_light_linking.cc` 的 `LinkingData::link_object`、`end_build`、`EmitterSetMembership::get_mask`）算，集合号只到 31（成员掩码 32 位；Cycles 到 63）。
+- 阴影射线的起点：先照 `shadow_ray_offset` 把着色点往交界线外挪（只对平滑着色的三角形：物体的几何偏移大于 0；场景包的网格都带逐角法线，照平滑算，几何偏移取 Blender 物体的默认 0.1，`scene/object.cpp:91-92`），再沿几何法线挪开（代替 Cycles 跳过自己的图元；Cycles 说要打中自己这个面时往光的反方向挪；之后改成照 Cycles 跳过自己的图元，见下面「矩形面光的立体角与阴影射线的起点」）。经实例放置的三角形只做线性部分（偏移只用到顶点之差；Cycles 在物体空间算抛物线再把插值的法线变到世界空间，物体不等比缩放时与这里差一点）。着色点为此加了 `inst`（放置三角形的实例记录）。
+- 灯记录（`Light` / `GpuLight`）加第 6 个 vec4 `cy`（整数格）：`eval_fac`、平行光的 `one_minus_cosangle`（照 `scene/light.cpp` 的 `SunLight::copy_to_kernel`，不存 cos：张角 0.526° 时 f32 的 cos 只剩约 0.5% 的有效位）、灯光链接的成员掩码、灯组槽位与 `SHADER_USE_MIS`。强度口径不变（矩形是辐亮度、点光是辐射强度、平行光是辐照度，场景脚本的灯同口径），`eval_fac` 只存 color 里还没并进去的那部分。平行光张角取 Blender 新建灯的默认 0.526°（场景包契约没有这个字段）；点光半径 0，材质一侧的密度当 0（不做多重重要性采样）。矩形纯光去掉上游挡光板的 smoothstep 与衰减范围（Cycles 的矩形灯 spread 180° 时没有这两项）。
+- 环境：场景包的世界只有常量颜色、没有入口光，照 `scene/light.cpp:548` 关掉背景灯（`src/main.rs` 的 `Job::background_light`，宿主把 `counts2[1]` 写 0）：不做环境的光源采样，材质采样逃逸时全权重计入。场景脚本那一路不变。
+- 法线：场景包的顶点法线照搬 Cycles 内部的存储精度（16 位八面体编码，`util/types_normal.h`；同步时编码 `blender/mesh.cpp:672`、`:765`；单使用者的网格照 `scene/object.cpp:1172-1238` 的条件、`scene/mesh.cpp:552-585` 的次序把物体变换烘进法线码；着色时的 SIMD 版解码 `geom/attribute.h`）。宿主一侧在 `src/pack.rs` 的 `kernel_geometry` 里过一遍，见 `STRUCTURES.md` 第 48 条；函数级比对逐组对 Cycles（`../fncheck/registry.mjs` 的 `packed_normal_*` 三项）。
+- `render-pack --passes` 请求场景包里的全部灯组，出 `lightgroup-<名>.f32`，通道声明里是 `lightgroup:<名>`（文件名里冒号换成连字符）。
+
+场景脚本那一路的画面也变了：逐盏夹取（上游的亮度夹取 `misc.x` 现在逐盏用）、矩形灯去掉挡光板、带半径的点光照 Cycles 按圆盘采样、环境一支对移植的闭包不再查几何法线。点光的衰减范围与聚光锥（上游的附加项）照旧乘在强度上。
+### 矩形面光的立体角与阴影射线的起点
+
+两处单精度的做法，第 4 级低粗糙度高光的对拍里查出来的。
+
+- `../shaders/util.wgsl` 的 `safe_asinf`（`util/math_base.h:552-555`）不再调内建 `asin`，换成自己写的级数（|x| ≤ 0.5 用泰勒级数，|x| > 0.5 用半角公式，π/2 拆高低两位）：Cycles 在处理器上用 C 库的 `asinf`，近乎正确舍入；显卡内建 `asin` 的误差随输入位置光滑变化，面光立体角的四个 `asin` 相加抵消时整片同号地偏。这是写法的替换，不是 Cycles 的式子；理由与三种写法的比较见 `STRUCTURES.md` 第 49 条。函数级比对加 `safe_asinf_ulp_bias`（对 C 库 `asinf` 的分段平均偏差，以末位计）守着这个选择，负对照是改回内建 `asin` 必须判不过。
+- `../shaders/area_light.wgsl` 的 `area_light_rect_sample`（`kernel/light/area.h:19-102`）：**对 Cycles 原式的有意偏离**。做概率密度 1/S 的那个 S 在远场换成 Van Oosterom–Strackee 的两个三角形（北冥新加的 `rect_solid_angle_pdf_S`），带分母大于 0 的守卫（前面的点积判断成立时恒真，留着防以后改了点积判断）；采样映射与退到平面近似的判断照旧用原式。理由：原式的 S 在远场是大数相消，Cycles 在处理器上也带着单精度偏差（像素抖动平均之后仍在），显卡上偏差更大、形状不同（随位置光滑变化），见 `STRUCTURES.md` 第 50 条。函数级比对登记表（`../fncheck/registry.mjs` 的 `area_light_rect_sample_far`、`_near`）写着同样的理由；远场一项比的是标准答案程序里照原式在双精度里算的真值（`area_light_rect_solid_angle_f64`）。
+- `../shaders/util.wgsl` 加 `sincosf`，`area_light_rect_sample` 的采样映射（`kernel/light/area.h:67`）里的 `cosf(au)`、`sinf(au)` 改调它，不调内建 `sin`、`cos`：Cycles 在处理器上用 C 库的 `sinf`、`cosf`，近乎正确舍入；显卡内建的误差随输入位置光滑变化，采样点整片同号地挪。这是写法的替换（Cody–Waite 两段约简加泰勒级数），不是 Cycles 的式子；理由与写法的比较见 `STRUCTURES.md` 第 53 条。函数级比对加 `sincosf`（逐组对 C 库）与 `sinf_ulp_bias`、`cosf_ulp_bias`（分段平均偏差，以末位计），负对照是改回内建必须判不过。
+- `../shaders/util.wgsl`（Apache-2.0）加 `ray_triangle_intersect_self`（`util/math_intersect.h:252-276`）与 `ray_offset`（`kernel/bvh/util.h:64-88`），`../shaders/area_light.wgsl` 加 `integrate_surface_ray_offset`（`kernel/integrator/shade_surface.h:42-93`，只移三角形那一支；Cycles 从着色点取顶点、按物体的逆变换把射线变过去，这里顶点与变过去的射线作参数传进来），逐行移植。函数级比对加三项，逐位对 Cycles（标准答案程序调 Cycles 的同名函数，最后一项照真的内核数据填一个三角形）。
+- `shaders/light.wgsl` 的 `shadow_ray`（替掉 `shadow_origin`）：阴影射线照 `kernel/light/sample.h:225-311` 的 `light_sample_to_surface_shadow_ray` 与 `shade_surface.h:439-441`（直接光）接着调的 `integrate_surface_ray_offset` 建，不再沿几何法线挪开（上游的 `offset_origin`）；`shaders/intersect.wgsl` 加 `trace_self`，软件求交跳过自己的图元，`shaders/trace_hw.wgsl` 的 `trace_opaque` 在同一个查询语句里步过自己（`kernel/bvh/util.h` 的 `intersection_skip_self` 的效果；做法见 `STRUCTURES.md` 第 51 条）。
+- `shaders/shader.wgsl` 的 `shader_setup_from_hit`：三角形上的着色点照 `kernel/geom/triangle_intersect.h:123-143` 的 `triangle_point_from_uv`（`triangle_shader_setup` 在 172 行调它）用命中的重心坐标重建，`tri_a + u·(tri_b − tri_a) + v·(tri_c − tri_a)`，不再取上游的 `o + d·t`。`shade_surface.h:42-93` 的 `integrate_surface_ray_offset`「自交测中就不抬」以这个点落在自己的三角形上为前提。有意偏离与前提：Cycles 把只被一个物体用的静态网格的变换烘进顶点（`SD_OBJECT_TRANSFORM_APPLIED`），在世界空间里插值；北冥的软件求交同样在铺进世界空间的三角形上插值，硬件求交的模型实例在模型空间插值再乘实例矩阵（重心坐标是硬件在模型空间里给的，与它配套），舍入次序与 Cycles 不逐位相同。硬件求交那条路自交测试用宿主一侧算的逆矩阵行（`proc_point`、`proc_dir`）把射线变进模型空间，驱动求交用它自己从实例矩阵求的逆，两者不保证逐位相同（Cycles 的注释要求逐位相同）；驱动的逆在命中时可以从已确定的命中取到（`world_to_object`），没有带进着色点；实测影响见 `STRUCTURES.md` 第 52 条。过程几何照旧取 `o + d·t`。继续弹射的射线（1.2.7 起从这个点出发，见下一条）与上游顶替那一路的起点（从这个点挪开，挪法不变）跟着变。
+- `shaders/integrator.wgsl` 的继续弹射（1.2.7）：材质采样之后的下一段射线照 `kernel/integrator/shade_surface.h:577-582`（`integrate_surface_bsdf_bssrdf_bounce` 不带穿透标签的那一支）建，起点是着色点本身经 `integrate_surface_ray_offset`（`shade_surface.h:42-93`，自交测中不抬、测不中抬 `ray_offset`），`tmin` 为 0，不再沿几何法线挪开（上游的 `offset_origin`）；反射与透射同一个式子。求交跳过出发处的图元照 `kernel/integrator/intersect_closest.h:382-385`（`ray.self` 取上一次命中，`light_object`、`light_prim` 为空）：`Ray` 的 `self_object`、`self_prim` 接上、加 `self_inst`，主循环的 `trace` 前记进 `trace_self`、测完清（新函数 `surface_ray_P`）。软件求交在叶子里跳过，硬件求交经已有的 `trace_opaque_from` 步过（不新增光线查询的源码位置）。介质散射点不跳过（Cycles 的散射点 `sd->prim` 是 `PRIM_NONE`，`shade_volume.h:2628-2644`）。不照搬的：Cycles 的穿透一瓣（`LABEL_TRANSPARENT` 只挪 `tmin` 到 `intersection_t_offset(sd->ray_length)`）这里没有对应的闭包，镂空在 `trace` 里步过，不动；过程几何照旧沿几何法线挪开、不跳过自己（同阴影射线）；从面上出发时恰好 `t = 0` 的相邻三角形 Cycles 收，软件求交照旧只收 `t > 0`（第 46 条）、不收，硬件求交的查询从 `tmin = 0` 起、收。上游的 `offset_origin` 别处照旧：`light.wgsl` 的 `light_origin`（玻璃背面）、`sun_light`、`direct_light`（上游顶替的闭包、多于 `RIS_EXACT` 盏的本地灯与发光三角的阴影射线起点）、`shadow_ray` 里过程几何一支，`intersect.wgsl` 的 `glass_tr`（阴影射线穿玻璃逐层步进）。读数见 `STRUCTURES.md` 第 61 条。
+
+### GGX 求值的半向量、着色法线与圆盘映射
+
+三处单精度的写法，第 4 级平行光照抛光金属的对拍里查出来的；都是写法的替换，不是 Cycles 的式子。
+
+- `../shaders/microfacet.wgsl` 的 `bsdf_microfacet_eval_ggx` 与 `bsdf_microfacet_eval_ggx_generalized_schlick`（`kernel/closure/bsdf_microfacet.h:726`）：半向量的 1/|H| 不照原式写成 `safe_divide(1.0, len_ccl(H))`，改调 `../shaders/util.wgsl` 新加的 `inverse_len`（内建 `inverseSqrt` 再做一次牛顿迭代，|H| 为零时给 0，与原式相同）。Cycles 在处理器上 `sqrtf` 与除法都正确舍入；显卡上照原式写，1/sqrt 被编成近似指令，结果偏向一边，`bsdf_D_ggx` 的 1 − cos_NH² 在半向量贴近法线时相消，把 cos_NH 的偏差放大约 4/alpha² 倍，抛光金属上整片高光同号地偏。理由与读数见 `STRUCTURES.md` 第 54 条。函数级比对加 `bsdf_microfacet_eval_ggx_peak_bias`、`bsdf_microfacet_eval_ggx_generalized_schlick_peak_bias`（镜面峰上 cos_NH 的平均偏差，以末位计）守着这个选择，负对照是改回原式必须判不过。
+- `../shaders/util.wgsl` 的 `polar_to_cartesian`（`util/projection.h:30-33`）不调内建 `cos`、`sin`，改调已有的 `sincosf`：Cycles 在处理器上用 C 库的 `cosf`、`sinf`；显卡内建的误差随输入位置光滑变化，同心圆映射（平行光的锥、点光与面光的圆盘、GGX 可见法线采样）取的点整片同向地挪。调用方只有 `sample_uniform_disk`，phi 在 [−π/4, 3π/4]，在 `sincosf` 的有效范围里。理由同 `STRUCTURES.md` 第 53 条。
+- `shaders/shader.wgsl` 的着色法线（插值法线与法线贴图，`triangle_smooth_normal` 一类，`kernel/geom/triangle.h:162`）不用内建 `normalize`，改调 `../shaders/util.wgsl` 新加的 `normalize_unbiased`（乘 `inverse_len`）：Cycles 在处理器上用正确舍入的 `safe_normalize`；显卡内建的 `normalize` 同样偏向一边，|N| 的偏差原样进 cos_NH，经同一处相消放大。理由与读数见 `STRUCTURES.md` 第 55 条；函数级比对加 `normalize_unbiased_len_bias`（|N| − 1 的平均偏差，以末位计）守着，负对照是改回内建必须判不过。
+
+### 像素滤波与夹取
+
+照 Cycles（同一提交）把像素滤波与贡献的夹取接进内核，只在 `render-pack` 一路由命令行打开（参数见 [README.md](README.md)「读场景包」）。不加这些参数时内核与加它们之前逐字相同，渲染结果逐位不变。
+
+- `src/pixel_filter.rs`（新文件，Apache-2.0）：宿主一侧建像素滤波的重要性采样表，照 `scene/film.cpp` 的 `filter_func_box`、`filter_func_gaussian`、`filter_func_blackman_harris`、`filter_table`（建表前高斯的宽度乘 3、Blackman-Harris 乘 2）与 `util/math_cdf.h`、`math_cdf.cpp` 的累积分布求值与反函数（对称的一支）逐行移植，全用 f32、次序照原式。`fncheck-host` 子命令把这几个函数交给函数级比对外壳逐项比 Cycles 自己建的表。
+- `../shaders/imaging.wgsl`（新文件，Apache-2.0）：查表 `filter_table_read`（`kernel/util/lookup_table.h` 的 `lookup_table_read`，用法照 `kernel/camera/camera.h:460-465`）；夹取 `film_clamp_light`（`kernel/film/light_passes.h:126-148`，开了 `__CLAMP_SAMPLE__` 的那一支）与它用的 `isfinite_safe`、`ensure_finite3`（`util/math_base.h`、`util/math_float3.h`）。表放在哪里归调用方：本文件只调 `filter_table_value(i)`。
+- `shaders/pathtrace.wgsl`、`src/gpu.rs`：全局参数末尾追加第四块 `filter_table`（`KernelFilterTable`，257 个 vec4：一个「查不查表」的标志、三格预留、1024 个数）；两个编译开关 `pixel_filter`、`sample_clamp`（`KernelVariant` 的两个字段，`FilmSwitches::of` 按全局参数决定，管线与着色器按它分开缓存）。起先写成运行时分支，不开的场景回归有 174 处不同（白炉读数差 1e-11 量级），所以放到编译开关后面。
+- `shaders/film.wgsl`：`filter_table_value` 读全局参数的表；`film_clamp_contribution` 把两个上限里是 0 的换成浮点最大值再调 `film_clamp_light`。`shaders/integrator.wgsl` 的主循环在 `sample_clamp` 的变体里，十一处 `film_add_light` 之前各夹一次，弹射数照 Cycles 各调用处的口径（直接光用顶点号；发光、背景、雾、介质发光用顶点号减 1）。相机光线在 `pixel_filter` 的变体里拿像素滤波的两个随机数查表得到像素内的偏移，每个样本的权重是 1。
+- `src/main.rs`：`render-pack` 的 `--pixel-filter`、`--filter-width`、`--clamp-direct`、`--clamp-indirect`、`--filter-glossy`（`CyclesFilm`）。两个夹取上限写进全局参数时乘 3、滤光泽写 1 / 用户值，照 `scene/integrator.cpp:269`、`:311-315`；用户给 0 时写 0（关），Cycles 在那里写浮点最大值。`render-pack` 一路把上游的亮度夹取 `misc.x`（原来是 `NativePreset::firefly_clamp` 算的 2^EV × 预设的 `clampIndirect`，场景包的曝光恒为 EV 0，所以电影预设是 64、预览 16）写成浮点最大值：物理参考是不夹的。
+- 函数级比对外壳（`../fncheck/`）加成像一组：三个滤波函数、三种建表、三种查表与夹取，标准答案程序直接调 Cycles 的真函数（`scene/film.cpp` 里的 static 函数由 `cycles/build.mjs` 从源码缓存原样截出，不进仓库）。第 2 级在 `../chassis/imaging.mjs`：刀口剖面对 Cycles 表给出的分布，夹取经粗糙度 0 的金属（奇异闭包）看天空。
+
 ### 路径状态与光线
 
 上游的路径状态散在各处：十几个模块级的私有量（当前顶点号、镜面路径标志、几样直接光的中间量、随机数的种子与样本号等），加主循环里的一组局部量（通量、上一次采样的概率密度、几个玻璃标志、射线锥）。这一步把它们收成两个结构，渲染结果不变（逐位）。
@@ -138,10 +235,19 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 - 并进去的上游私有量：`cur_depth`（成了 `state.bounce`）、`RNG_INDEX`、`RNG_SEED`（成了 `state.sample`、`state.rng_pixel`），以及进 `state.legacy` 的 `mirror_path`、`rays_off`、`split_frac`、`dl_spec`、`dl_det`、`dl_det_spec`、`sampled_spec`、`sampled_trans`、`mis_x`、`mis_n`、`shadow_hole`、`nee_alone`、`lights_only`、`RNG_PATH`。各文件里读写它们的地方只换了名字。没有并的：求交里过程几何的调用上下文（`gdata_first`、`gdata_count`、`media_voxels`）、灯光瓦片的每像素状态（`lt_list`、`lt_list_n`、`lt_fb`）、循环守卫的计数，它们不是路径状态。
 - 主循环里的 `thr`、`last_pdf`、`specular_bounce`、`behind_glass`、`bent`、`straight` 与金属接线加的 `bm_surf` 换成 `state` 的字段。
 - 新写入、暂时没人读的四项：`min_ray_pdf`、`mis_ray_object`（每次弹射处写）、`visibility`（初值与每次弹射后的更新，在新加的 `path_state_next` 里，只有骨架）、`rng_offset`。分类计数只定义。`src/gpu.rs` 的测试 `path_state_is_written` 锁住两个结构的字段名单，并查这四项的写入语句都在。
-- 光线 `Ray`（起点、方向、`tmin`、`tmax`、`time`、`self_object`、`self_prim`、射线锥的两个量），主循环的 `o`、`d`、`cone_w`、`cone_a` 换成它的字段。相机光线的算式原样留在 `main` 里，算完填进 `Ray`。上游 `trace` 的签名没动。
+- 光线 `Ray`（起点、方向、`tmin`、`tmax`、`time`、`self_object`、`self_prim`（1.2.7 加 `self_inst`）、射线锥的两个量），主循环的 `o`、`d`、`cone_w`、`cone_a` 换成它的字段。相机光线的算式原样留在 `main` 里，算完填进 `Ray`。上游 `trace` 的签名没动。
 - `shaders/intersect.wgsl`：「只查同一个物体、返回至多 4 个命中」的问法 `trace_local` 定了签名与返回的结构，函数体是空壳。
 
 这一步踩到一处：`Ray` 里两个三维向量必须排在最后。两个向量排在前面、后面紧跟标量时，苹果显卡上两个带水的场景像素会变（相对差到 3e-4）；排到最后就逐位不变了。推测是后端把后面紧跟标量的三维向量按紧凑格式存，运算次序跟着变。
+
+### 漫反射、光泽、透射各自的弹射上限
+
+上游只有一个总弹射上限（主循环的 `depth == P.counts.z`），`KernelIntegrator` 里照 Cycles 的三个分类上限定义了没人读，四个分类计数没人写。照 Cycles（Blender v5.2.3）补上前三类：
+
+- `shaders/integrator.wgsl` 的 `path_state_next` 照 `kernel/integrator/path_state.h:176-209` 按采样标签数 `diffuse_bounce`、`glossy_bounce`、`transmission_bounce`，数到上限置 `PATH_RAY_TERMINATE_AFTER_TRANSPARENT`；主循环在带这一位的表面顶点上加完路上打到的灯就停（`surface_shader.h:1262-1266`：不求闭包、不做直接光），介质里撞上就停（`shade_volume.h:1738-1742` 只衰减）。
+- `src/desc.rs` 的预设加 `maxDiffuseBounces`、`maxGlossyBounces`、`maxTransmissionBounces`，不写就是 `u32::MAX`；`src/gpu.rs` 的 `Params::set_preset` 原样写进 `KernelIntegrator`。口径与 `maxBounces` 相同，都是 Cycles 内核一侧的值，界面值换过来加一（`STRUCTURES.md`「integrator」一节）。
+- 预设不写这三项的场景，内核参数只多三格最大值，计数永远到不了，渲染结果逐位不变。第 3、4 级把参考包清单的总上限与三类上限都加一传进来（总上限原来直接传界面值，少了一个顶点）。
+- 测试：`src/gpu.rs` 的 `bounce_limits_by_class_come_from_the_preset`（预设到内核参数），`path_state_is_written` 加查计数、置位与两处停的语句。
 
 ### 材质记录、全局参数、物体扩展表、输出缓冲
 
@@ -176,6 +282,7 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 - `film_write_sample` 里四格先都读出来再写回去（读一格写一格地交替，苹果显卡上稳态慢约 1%）。
 - 降噪、`--hdr`、图像输出、`--signals` 读的还是颜色、反照率、法线、两个方差量与那两组，结果不变（三个场景开、关降噪各渲一遍，图像、`--hdr` 与三份 `--signals` 输出逐字节相同）。
 - 辅助样本与覆盖率（冻结标记 1.1.0）：内核的第二个入口 `aux_sample`（编译开关 `aux` 的变体里才有），过像素中心打一条针孔射线，只求交与取几何量，写深度、实体编号（读物体扩展表）、相机空间的着色法线，经 `film_write_aux` 覆盖写辅助两格。`Gpu::render` 要辅助层时用 `aux` 的变体，在清零之后、第一个颜色样本之前从这个入口调度一次（起先是 `main` 开头按 `P.integrator.pass_kind` 分支、覆盖率每次都数，英伟达显卡上不要辅助层时稳态慢 4% 到 5%，所以拆开）。路径状态加了 `first_hit_object`（相机射线首次命中的物体），`aux` 的变体里 `film_write_sample` 拿它的实体编号与辅助那一格比，相等就给 `FILM_DENOISE_NORMAL.w` 加 1；不透明度（`SampleResult.alpha`，背景对相机不可见而相机射线没打到时 0）累加在 `FILM_DENOISE_ALBEDO.w`。这三处都只写各通道的 w 与新的两格，颜色、反照率、法线、方差的写法没动：两台机器上回归基线逐位相同，库测试 `requested_lightgroups_leave_the_picture_alone` 另查要辅助层时颜色、反照率、法线逐位相同。
+- motion 层（冻结标记 1.2.1，输出通道契约 0.2.0-draft 的 5.6）：`aux_sample` 另把命中点（世界坐标）与物体表下标加 1 写进预留的第 8 格 `FILM_AUX_HIT`（`AuxSample` 加 `hit`），读回进 `AuxLayers::hit`。另一帧的位置与投影不在内核里算：新文件 `src/motion.rs`（北冥新写，MIT）在宿主一侧用双精度求刚体的 M_G × M_F⁻¹ × X 与两次投影（相机的基照 `scene::camera_data` 的取法），`pack::motion_step` 把场景包的实例行对到内核的物体表下标，`main.rs` 的 `write_passes` 写 `motion.f32` 并在通道声明里列出 `motion`。只多写一格，颜色、反照率、法线、深度、编号、覆盖率的写法没动。
 - 库测试 `the_film_layout_is_the_kernels`（`src/merged.rs`）逐个比两侧的位置常数，查 film 只在 `film.wgsl` 里下标、步长只在一处乘，并锁住缓冲大小的算法与报错。
 
 ### 随机维度
@@ -196,6 +303,28 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 
 **这条测试管不到的一块**：介质跟踪每一步的白噪声编号（`media_tr` 与 `media_track` 里按步数 `rng_sub` 出来的）。它们挂在每一条阴影射线的编号之下，照上面的区段枚举约有八十万个（6,240 条阴影射线，每条 4 个介质各 32 步），而 `rng_sub` 的编号只有 30 位，「全部互不相同」按生日界做不到。实际试过把区段缩到方向光 4 盏、本地灯 16 盏、介质 2 个、每条射线 4 步，连跟踪步一共 23,098 个编号，就已经有一处：第 3 次与第 55 次弹射的两条阴影射线各有两步互相撞号。所以测试对它们只查「同一条射线之内互不相同」（介质 4 个、每个 32 步），不同射线的跟踪步之间每一对相撞的概率是 2^-30，没有保证。这不是换编号带来的：上游的子流编号原来是 31 位，同样没有这个保证。
 
+### 三角形求交与三角形缓冲
+
+网格两个三角形的公共边上，相机射线会从缝里穿过去（两个三角形都判不中）。软件求交（Compute BVH 回退）的原因是上游的 Möller–Trumbore：闭区间、无容差，一个三角形算出 u + v 略大于 1、另一个算出 v 略小于 0 时两个都不中。换成照 Cycles 移植的那一个，并改三角形缓冲的存法：
+
+- `../shaders/util.wgsl`（Apache-2.0）加 `ray_triangle_intersect` 与它用的 `ray_triangle_dot`、`ray_triangle_cross`、`ray_triangle_reciprocal`（`util/math_intersect.h:116-222`，不带 SIMD 的那一支），返回 `TriangleHit { hit, u, v, t }`。函数级比对外壳加两项：逐组对 Cycles 比（输入专门生成贴边、贴顶点、被 tmax 截掉的射线，只在单精度条件良好的区域里逐组比），与防水（共用一条边的两个三角形，射线打在公共边上、穿过曲面，必须有一个打中；上游的 Möller–Trumbore 在这一项里漏 13%）。
+- `shaders/intersect.wgsl`：`intersect_tri` 调 `ray_triangle_intersect`，签名与接受的范围（`0 < t < tmax`）不变；`glass_at` 的边向量现算。
+- `src/lib.rs`：三角形缓冲（`tri_verts`）每个三角形存三个原顶点（第一行的 w 照旧是标志位），不再存 v0、e1、e2；发光三角形（`GpuEmitterTri`，它自己仍存 v0、e1、e2）从顶点算边，与原来是同一次单精度减法。`src/ltree.rs` 的 `tri_vertices` 直接取三行；`src/gpu.rs` 的硬件 BLAS 直接用原顶点建，不再由 v0 + e1 还原。
+- `shaders/shader.wgsl`：读边向量的三处（`shader_setup_from_hit`、`mat_in_at`、`surface`）现算 v1 − v0、v2 − v0（实例的三角形先在模型空间里减，再变换，与原来的次序相同）。
+
+苹果显卡的硬件求交器本身在公共边上也漏，改不了，记在 [STRUCTURES.md](STRUCTURES.md)「与 Cycles、与上游不一样的地方」第 47 条。
+
+### 图案节点：倒角、环境光遮蔽、平滑阶梯、混合
+
+场景包的四种图案节点原来只读只校验、不生效，现在照 Cycles（Blender v5.2.3）求值。只有带图案节点的场景包会走到这段代码（场景特性位 `F_PATTERN`，别的场景编译期去掉），其余场景渲染结果不变。
+
+- `src/pack.rs`：`pattern_table` 把每个材质的节点编成图案节点表（每个节点 2 个 vec4，格式见 `STRUCTURES.md`「材质记录」），`build` 填材质记录的 `pattern_first`、`pattern_count`；`pack-info` 的 `notApplied.pattern` 变成空表、另列 `patternMaterials`。`src/heap.rs` 加第 16 张表 `Patterns`，首地址在 `table_first_ext[0].y`；`src/gpu.rs` 加场景特性位 `F_PATTERN`（第 29 位）。
+- `shaders/shader.wgsl`：`shader_eval_inputs` 在贴图与材质函数之后、闭包之前调 `shader_eval_pattern` 依次求值。倒角照 `kernel/svm/bevel.h` 的 `svm_bevel`（三轴取盘、三次 BSSRDF 采样、只查同一个物体、按三轴幂启发式与距离的概率密度比加权、模糊的间接光线上早退），输出换闭包用的法线；遮蔽照 `kernel/svm/ao.h` 的 `svm_ao`（余弦半球、`onlyLocal` 为真只查同一个物体、为假打阴影的问法），法线输入是着色法线；平滑阶梯照 `smoothstep`（经 `map_range.h` 的 SMOOTHSTEP 一支），混合的底色照 MixRGB 的 MIX、金属度与粗糙度照 MapRange 的 LINEAR（标准答案机把场景包接成的 Blender 节点图）。
+- `shaders/intersect.wgsl`：`trace_local` 从空壳变成实现（软件求交一次遍历按物体号过滤；硬件求交从固定起点按距离步进，每步从上一个命中距离之后的下一个 f32 查起，`shaders/trace_hw.wgsl` 为此加了带起始距离的 `trace_opaque_from`，`trace_opaque` 改成调它、行为不变），收命中照 Cycles 处理器一侧的规则；`LocalHit` 加 `inst`，`num_hits` 改成照 Cycles 的命中总数。
+- `shaders/hash.wgsl`：加 `hash_uint3` 与线性同余发生器，倒角的 `lcg_state_init` 用。
+- `shaders/sample.wgsl`：`path_branched_rng_2D` 的点的打乱只用维度的种子（蓝噪声图案的取法，理由与读数见 `STRUCTURES.md`「与 Cycles、与上游不一样的地方」第 57 条）。这个函数之前没有调用者，改它不动别的场景。
+- 第 4 级（`../chassis/level4.mjs`）把 l4/d（倒角、遮蔽）、l4/e（镜面地面）改成判，加形状量具（`../../../verify/gauges.mjs`，线在阈值文件 `floor-gate.json` 的 `level4` 一段）与两项负对照（倒角不起作用、遮蔽恒为 1）；倒角、遮蔽、镜面地面与 03B 零件另记降噪前后的差距与地板。硬件求交下局部多命中的不一致率用 `../chassis/localhits.mjs` 量。
+
 ### 四样内部结构的冻结
 
 上面几节定下来的四样东西（材质记录、光线负载、随机维度、输出通道）合成了一份条文 [STRUCTURES.md](STRUCTURES.md)：每个字段的名字、类型、含义、谁写谁读与状态，两类结构各自的规矩，编号登记表，与 Cycles、与上游不一样的地方，判据，还没接的东西各等谁来接，以及改动的规矩。上面几节讲的是「相对上游改了什么、为什么这样写」，条文讲的是「现在是什么样、以后怎么改」；两处对不上时以代码为准。
@@ -203,10 +332,17 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 这一步不改内核的行为（两台机器上回归基线逐位相同），加的是标记与检查：
 
 - 冻结标记 [FREEZE.json](FREEZE.json)：四样结构、版本、冻结日期、条文与登记表的位置、改动的规矩，并按文件钉住着色器里的结构定义（去掉注释与空白之后的摘要）、常数（类型与数值的原文）与函数签名。[../chassis/freeze.mjs](../chassis/freeze.mjs) 从源码重算了比：标记在且一致退出 0，否则 4；名字属于登记类的常数（闭包种类号、材质标志位、路径标志位、随机维度、输出缓冲的位置等）声明了而没进标记也算不一致：这一条扫的是内核 `shaders/` 下的全部着色器加共用目录里编进内核的四个着色器（其中 `../shaders/util.wgsl` 放着四个采样标签，也钉进了标记），不只是标记已经钉住的文件；声明不写类型、前面带属性、写在一行里的第二个，都认。有意改了结构之后用 `--update` 重写钉住的值，标记的差异随改动一起提交。
-- `src/merged.rs` 的三条测试：`the_closure_kinds_keep_their_numbers`（闭包种类号的快照：已有的数值不许变，新种类要先登记）、`the_bounce_stride_is_the_kernels`（每次弹射占的随机维度个数两侧同值）、`call_structs_are_not_built_by_position`（只活在一次调用里的结构没有位置式构造，按内核源码全文查；名字与括号之间有空白也认）。
+- `src/merged.rs` 的四条测试：`the_closure_kinds_keep_their_numbers`（闭包种类号的快照：已有的数值不许变，新种类要先登记）、`the_bounce_stride_is_the_kernels`（每次弹射占的随机维度个数两侧同值）、`call_structs_are_not_built_by_position`（只活在一次调用里的结构没有位置式构造，按内核源码全文查；名字与括号之间有空白也认）、`closures_are_indexed_by_constants`（着色点的闭包数组只按常数下标读写，按内核源码全文查）。
 - `src/gpu.rs` 的 `shading_point_is_written`：着色点、闭包、材质输入值的字段名单，与它们和光线里「现在只写不读」各项的写入语句，做法同 `path_state_is_written`；两条都按出现次数查写入语句（同一句有两处的，少一处也红）。
 - [../chassis/freeze.test.mjs](../chassis/freeze.test.mjs)：仓库里的标记与代码一致；检查认得出该认的改动；条文提到了标记钉住的每个名字；照 Cycles 取值的常数（路径标志位与可见类、随机维度的枚举与每次弹射的个数、菲涅耳种类、着色点与物体的标志、采样标签）与 Cycles 头文件里的同名枚举逐个相等。最后一项要本机有函数级比对用的 Cycles 源码缓存，没有就跳过。
 - 两处着色器只改了注释：`shaders/shader.wgsl` 开头指向条文；`shaders/closure.wgsl` 的例外清单补上灯光一侧直接读材质记录的几个上游函数。
+
+### 规模：分段计时、镜像共用网格、BLAS 跨帧复用
+
+- `src/main.rs`：`pack-info` 加 `--upload N`：同一个进程里从第 k 帧起逐帧建场景、整理三角形、传上显卡（含加速结构），不渲，stdout 多一段 `upload`，每帧一行分段秒数。
+- `src/gpu.rs`：`upload` 多报展开三角形（`blas_verts_ms`）；`Gpu::time_tlas` 开着时（只有 `pack-info --upload` 开）建完加速结构之后单独把 TLAS 再建一遍、量它，报 `tlas_build_ms` 与 `accel_minus_tlas_ms`（从展开之后到建完减去这一遍，含顶点缓冲、键、BLAS 描述、提交与等待，不只是建 BLAS）。不拆成两次提交来量：拆开之后苹果显卡上 BLAS 那一次慢了约 60 毫秒。
+- `src/gpu.rs`：三角形 BLAS 跨上传复用（`Gpu::tri_blases`）：键是分组号（网格另记一个号）、建法、各段三角形数与是否不透明、各段顶点字节的 SHA-256，键相同就用上一次建好的，只建新的；每次上传之后只留这一次用到的。`upload` 多报 `blas_key_ms`、`blas_built`、`blas_reused`。库测试 `blases_are_reused_across_uploads`：再传一次全部复用、画面逐位相同；挪动一块之后那一组重建，画面与新开一个 `Gpu` 渲的逐位相同。
+- `src/scene.rs`：`Kind::Instanced` 的镜像副本不再平铺，与原件共用网格；加 `swap_corners`。`src/lib.rs` 的 `flatten_instances`（软件求交）对带镜像位的实例换绕序。`shaders/shader.wgsl` 的 `shader_setup_from_hit` 与 `surface`：命中实例、物体扩展表带镜像位时几何法线取反。`src/pack.rs` 的核对记录照内核的做法对调镜像实例的顶点次序。条文见 [STRUCTURES.md](STRUCTURES.md)「与 Cycles、与上游不一样的地方」第 56 条。
 
 ## 沿用上游名字的地方
 

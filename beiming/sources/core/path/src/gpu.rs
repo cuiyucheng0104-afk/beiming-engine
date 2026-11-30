@@ -49,11 +49,11 @@ pub struct Gpu {
     pub merged: bool,
     /// By (material-function code hash, the features that change the source: `KernelVariant::flags`, 北冥：要不要辅助层
     /// `KernelVariant::aux`).
-    modules: std::sync::Mutex<std::collections::HashMap<(u64, u32, bool), wgpu::ShaderModule>>,
+    modules: std::sync::Mutex<std::collections::HashMap<(u64, u32, FilmSwitches), wgpu::ShaderModule>>,
     pipeline_layout: wgpu::PipelineLayout,
     /// Kernel variants by (feature mask, material-function code hash, 北冥：要不要辅助层, 入口): `FEAT` compiles out the
     /// features a scene does not use (they cost registers even when idle).
-    pipelines: std::sync::Mutex<std::collections::HashMap<(u32, u64, bool, &'static str), wgpu::ComputePipeline>>,
+    pipelines: std::sync::Mutex<std::collections::HashMap<(u32, u64, FilmSwitches, &'static str), wgpu::ComputePipeline>>,
     layout: wgpu::BindGroupLayout,
     /// Group 1, the live viewport's: primary visibility (texture_2d<u32>), the radiance cache (`CacheBuffers`) and
     /// what the live passes read of a trace (`KernelBufs`). Offline renders bind `no_vis` (1x1 texture `no_vis_view`,
@@ -74,6 +74,11 @@ pub struct Gpu {
     /// The last upload's procedural BLASes by geometry hash (read-only once built; another upload may share them), with
     /// the bytes Metal allocated for each (0 where unknown).
     proc_blases: std::sync::Mutex<std::collections::HashMap<[u8; 32], (wgpu::Blas, u64)>>,
+    /// 北冥：上传时另量一遍 TLAS 的秒数（`pack-info --upload` 开；平时关，不多建）
+    pub time_tlas: bool,
+    /// 北冥：上一次上传的三角形 BLAS，按「分组或网格 + 建法 + 各段的三角形数、是否不透明 + 顶点的字节」的 SHA-256 做键。下一次上传
+    /// 遇到同一个键就直接用（建好的 BLAS 不再依赖顶点缓冲，只读），只建新的；每次上传之后只留这一次用到的
+    tri_blases: std::sync::Mutex<std::collections::HashMap<[u8; 32], wgpu::Blas>>,
 }
 
 /// Where the last upload's procedural blobs are on the GPU: a rebuild with the same geometries (`ProcLayout::key`)
@@ -142,7 +147,7 @@ pub struct KernelFilm {
 }
 
 /// 北冥：输出缓冲 film 固定部分各通道的位置（film.wgsl 里同名，库测试逐个比数值）：颜色与样本数、降噪用的反照率
-/// 与法线、上游降噪用的两个方差量、上游 `--signals` 的两组、辅助样本的两格。第 8、9 格预留。
+/// 与法线、上游降噪用的两个方差量、上游 `--signals` 的两组、辅助样本的三格。第 9 格预留。
 pub const FILM_COMBINED: u32 = 0;
 pub const FILM_DENOISE_ALBEDO: u32 = 1;
 pub const FILM_DENOISE_NORMAL: u32 = 2;
@@ -151,11 +156,29 @@ pub const FILM_LEGACY_EMIT: u32 = 4;
 pub const FILM_LEGACY_SPEC: u32 = 5;
 pub const FILM_AUX_DATA: u32 = 6;
 pub const FILM_AUX_NORMAL: u32 = 7;
+/// 辅助样本的命中点（世界坐标）与物体表下标加 1（没打到：0），宿主拿它求 motion（输出通道契约 5.6）。
+pub const FILM_AUX_HIT: u32 = 8;
 /// 输出缓冲里每个像素固定部分的长度（vec4 个数）：灯组排在它后面。内核不写死这个数，从 `KernelFilm` 读。
 pub const FILM_FIXED: u32 = 10;
 /// 每个像素的步长向上取到这个数的倍数（4 个 vec4 是 64 字节）。量出来的：苹果显卡上步长 10、11 比步长 12、16 的
 /// 稳态慢 5%（同样只写前四格），每个像素的记录对不齐 64 字节时写起来就慢。多出来的格子没人读写。
 pub const FILM_STRIDE_ALIGN: u32 = 4;
+
+/// 北冥：`wgpu::Limits` 的每一项，键是 wgpu 的字段名。这里没开 wgpu 的 serde，从 Debug 的文本 `Limits { 名: 数, … }` 里取：
+/// 这一版的每一项都是整数（`limits_json_takes_every_limit` 守着）；哪天出了不是整数的项，原样记成字符串。
+pub fn limits_json(l: &wgpu::Limits) -> serde_json::Map<String, serde_json::Value> {
+    let s = format!("{l:?}");
+    let body = s.find('{').zip(s.rfind('}')).map_or("", |(a, b)| &s[a + 1..b]);
+    body.split(',')
+        .filter_map(|kv| kv.split_once(':'))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().parse::<u64>().map_or_else(|_| v.trim().into(), Into::into)))
+        .collect()
+}
+
+/// 北冥：一组特性的名字（wgpu 的常量名）。
+pub fn features_json(f: wgpu::Features) -> Vec<&'static str> {
+    f.iter_names().map(|(n, _)| n).collect()
+}
 
 /// 输出缓冲的字节数：每个像素 `film_stride` 个 vec4。`limit` 是显卡单个缓冲绑定的上限（也不许超过单个缓冲的上限）：
 /// 超过就报错，并写明这个分辨率下这次最多能要几个灯组。形状对不上（不是 `KernelFilm::new` 填的）也报错。
@@ -181,6 +204,38 @@ impl KernelFilm {
     /// 请求 `num_lightgroups` 个灯组的一次渲染的输出缓冲形状。
     pub fn new(num_lightgroups: u32) -> KernelFilm {
         KernelFilm { film_stride: (FILM_FIXED + num_lightgroups).next_multiple_of(FILM_STRIDE_ALIGN), film_lightgroup_first: FILM_FIXED, num_lightgroups, reserved: 0 }
+    }
+}
+
+/// 北冥：像素滤波的重要性采样表（pathtrace.wgsl `KernelFilterTable`，全局参数末尾追加的一块）。表照 Cycles 的
+/// scene/film.cpp 建（`pixel_filter::filter_table`），内核拿像素滤波的随机数查它（../../shaders/imaging.wgsl
+/// `filter_table_read`）。`use_filter_table` 为 0 时不查表、像素内均匀抖动：这是盒式宽 1 与默认的样子（与 Cycles
+/// 盒式宽 1 的表同分布：表在节点 j 上是 j/1022、最后一格是 0，最后一段把余下 1/1023 的随机数反着铺满 [0, 1]）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct KernelFilterTable {
+    pub use_filter_table: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+    pub reserved2: u32,
+    /// `FILTER_TABLE_SIZE` 个数，每个 vec4 装四个
+    pub table: [[f32; 4]; crate::pixel_filter::FILTER_TABLE_SIZE / 4],
+}
+
+impl Default for KernelFilterTable {
+    fn default() -> KernelFilterTable {
+        bytemuck::Zeroable::zeroed()
+    }
+}
+
+impl KernelFilterTable {
+    /// 一次渲染的像素滤波：盒式宽 1 不查表（见上），其余照 Cycles 建表。`width` 是 Cycles 的滤波宽度（像素）
+    pub fn new(kind: crate::pixel_filter::FilterType, width: f32) -> KernelFilterTable {
+        if kind == crate::pixel_filter::FilterType::Box && width == 1.0 {
+            return KernelFilterTable::default();
+        }
+        let t = crate::pixel_filter::filter_table(kind, width);
+        KernelFilterTable { use_filter_table: 1, reserved0: 0, reserved1: 0, reserved2: 0, table: std::array::from_fn(|k| std::array::from_fn(|j| t[4 * k + j])) }
     }
 }
 
@@ -244,12 +299,14 @@ pub struct Params {
     /// the last four's lengths. As written: zeros (the kernel asks the buffers).
     pub live_first: [[u32; 4]; 2],
     pub live_len: [u32; 4],
-    /// 北冥：末尾追加的三块（pathtrace.wgsl 同名）。已有的块长度冻结，要加东西就在末尾再追加自己的一整块。
+    /// 北冥：末尾追加的四块（pathtrace.wgsl 同名）。已有的块长度冻结，要加东西就在末尾再追加自己的一整块。
     pub integrator: KernelIntegrator,
     pub film: KernelFilm,
     /// 北冥加的表的首地址（`heap::Table` 里排在上游 12 张之后的，`Uploaded::place`）：物体扩展表、图案节点表、
     /// 广义 Schlick 的两张能量表；后四格空闲。还没有的表是 0。
     pub table_first_ext: [[u32; 4]; 2],
+    /// 北冥：像素滤波的表（`KernelFilterTable`），归成像一路。
+    pub filter_table: KernelFilterTable,
 }
 
 /// Room the live view's in-place geometry edits grow into (live/edits.rs `edit_geometry`), past the scene's own data:
@@ -467,7 +524,10 @@ impl Uploaded {
     pub fn place(&self, p: &mut Params) {
         let first = self.heap.firsts();
         p.table_first = std::array::from_fn(|k| std::array::from_fn(|j| first.get(k * 4 + j).copied().unwrap_or(0)));
-        p.table_first_ext = std::array::from_fn(|k| std::array::from_fn(|j| first.get(12 + k * 4 + j).copied().unwrap_or(0)));
+        p.table_first_ext = [[0; 4]; 2];
+        for (k, &slot) in crate::heap::EXT_SLOTS.iter().enumerate() {
+            p.table_first_ext[slot / 4][slot % 4] = first[12 + k];
+        }
         let first = self.words.firsts();
         p.word_first = std::array::from_fn(|k| first.get(k).copied().unwrap_or(0));
     }
@@ -534,7 +594,7 @@ const RECORDS: &str = include_str!("../shaders/records.wgsl");
 
 /// (pathtrace.wgsl first: a module's imports and directives come before its declarations.)
 /// 北冥：内核主体按阶段分成了几个文件（pathtrace.wgsl 的开头列着哪个阶段在哪个文件）。
-const KERNEL_FILES: [&str; 16] = [
+const KERNEL_FILES: [&str; 17] = [
     include_str!("../shaders/pathtrace.wgsl"),
     RECORDS,
     include_str!("../shaders/sample.wgsl"),
@@ -553,6 +613,8 @@ const KERNEL_FILES: [&str; 16] = [
     include_str!("../../shaders/util.wgsl"),
     include_str!("../../shaders/area_light.wgsl"),
     include_str!("../../shaders/ggx_tables.wgsl"),
+    // 北冥：照 Cycles 移植的像素滤波查表与贡献的夹取
+    include_str!("../../shaders/imaging.wgsl"),
 ];
 
 /// The kernel's source: its files as one WESL module, every device's and scene's variant in it under `@if`.
@@ -613,6 +675,28 @@ pub struct KernelVariant {
     /// 北冥：这次渲染要辅助层（编译开关 `aux`）：多一个入口 `AUX_ENTRY`（辅助样本），颜色样本数覆盖率。没有它时颜色内核里
     /// 没有这两样（每个颜色样本读辅助那一格、入口里按 `pass_kind` 分支，英伟达显卡上稳态慢 4% 到 5%）。
     pub aux: bool,
+    /// 北冥：这次渲染查像素滤波表（编译开关 `pixel_filter`，`KernelFilterTable::use_filter_table`）。没有它时相机射线的像素内
+    /// 偏移就是像素滤波的两个随机数本身（盒式宽 1），内核与没有这一项时逐字相同。
+    pub pixel_filter: bool,
+    /// 北冥：这次渲染照 Cycles 的口径夹取（编译开关 `sample_clamp`，`KernelIntegrator` 的两个夹取上限有一个不是 0）。没有它时
+    /// 内核里没有 Cycles 的夹取，与没有这一项时逐字相同。
+    pub sample_clamp: bool,
+}
+
+/// 北冥：一次渲染按全局参数决定的三个编译开关（`KernelVariant` 的 `aux`、`pixel_filter`、`sample_clamp`）。不是显卡的开关：
+/// 管线与着色器按它分开缓存。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FilmSwitches {
+    pub aux: bool,
+    pub pixel_filter: bool,
+    pub sample_clamp: bool,
+}
+
+impl FilmSwitches {
+    /// 这次渲染的参数要哪几个开关；`aux`：要不要辅助层
+    pub fn of(p: &Params, aux: bool) -> FilmSwitches {
+        FilmSwitches { aux, pixel_filter: p.filter_table.use_filter_table != 0, sample_clamp: p.integrator.sample_clamp_direct != 0.0 || p.integrator.sample_clamp_indirect != 0.0 }
+    }
 }
 
 /// 北冥：内核的两个入口：颜色样本（每个变体都有）；辅助样本（只在 `KernelVariant::aux` 的变体里）。
@@ -626,7 +710,7 @@ impl KernelVariant {
     }
 
     /// The flags of the kernel's conditional translation (pathtrace.wgsl's head).
-    pub fn flags(&self) -> [(&'static str, bool); 12] {
+    pub fn flags(&self) -> [(&'static str, bool); 14] {
         let k = &self.switches;
         [
             ("hwrt", self.hwrt),
@@ -641,6 +725,8 @@ impl KernelVariant {
             ("whole_tables", self.whole_tables),
             ("guard", self.guard.is_some()),
             ("aux", self.aux),
+            ("pixel_filter", self.pixel_filter),
+            ("sample_clamp", self.sample_clamp),
         ]
     }
 
@@ -1280,6 +1366,9 @@ pub const F_LISTS: u32 = 1 << 27;
 /// 北冥：有材质的边缘色（`GpuMaterial::specular_tint`）不是白：材质求值从材质记录读它。别的场景里内核编译期取白，
 /// F82 的 B 项跟着是编译期的 0（一律从记录读时，没有金属的场景稳态也慢 4%）。
 pub const F_SPECULAR_TINT: u32 = 1 << 28;
+/// 北冥：有材质带图案节点（`GpuMaterial::pattern_count` 不为 0）：材质求值走图案节点的解释器（shader.wgsl
+/// `shader_eval_pattern`）。别的场景里那一段编译期去掉，内核与加这一位之前逐字相同。
+pub const F_PATTERN: u32 = 1 << 29;
 /// Whether a scene with more such lights has the light tiles (`F_LISTS`): `THREERT_LIGHT_TILES=1|0`, else everywhere
 /// but Android. On Adreno 740 they took OpenStrikeRT's Foundry from 31 to 48 ms a frame (249 x 140, one bounce):
 /// there the lights are resampled as in a scene of fewer, unguided (docs/RUNTIME.md "Android").
@@ -1320,8 +1409,12 @@ pub fn features(scene: &Scene, groups: [usize; GROUPS]) -> u32 {
 impl Params {
     /// What the kernel takes from the render preset and the camera's exposure: the bounce limit, the depth Russian
     /// roulette starts at, the firefly clamp on indirect paths (relative to the exposure), energy compensation.
+    /// 北冥：外加漫反射、光泽、透射各自的上限，原样写（与 `counts[2]` 同一种口径，见 `NativePreset::max_bounces`）。
     pub fn set_preset(&mut self, native: &crate::desc::NativePreset, exposure: &crate::desc::Exposure) {
         self.counts[2] = native.max_bounces;
+        self.integrator.max_diffuse_bounce = native.max_diffuse_bounces;
+        self.integrator.max_glossy_bounce = native.max_glossy_bounces;
+        self.integrator.max_transmission_bounce = native.max_transmission_bounces;
         self.counts[3] = native.russian_roulette_depth;
         self.misc[0] = native.firefly_clamp(exposure);
         self.misc[2] = native.energy_compensation;
@@ -1379,6 +1472,9 @@ pub fn features_of(ms: &[crate::scene::GpuMaterial], environment: u32, textures:
     if ms.iter().any(|m| m.specular_tint != [1.0; 3]) {
         f |= F_SPECULAR_TINT;
     }
+    if ms.iter().any(|m| m.pattern_count > 0) {
+        f |= F_PATTERN;
+    }
     if huge(groups, instanced) {
         f |= F_HUGE;
     }
@@ -1430,6 +1526,8 @@ pub struct AuxLayers {
     pub normal: Vec<[f32; 3]>,
     /// 首次命中的实体编号等于 `id` 的颜色样本数除以样本数。
     pub coverage: Vec<f32>,
+    /// 辅助样本的命中点（世界坐标）与物体表下标加 1；没打到：全 0（`FILM_AUX_HIT` 的原值）。motion 由它在宿主一侧求。
+    pub hit: Vec<[f32; 4]>,
 }
 
 impl Gpu {
@@ -1526,7 +1624,23 @@ impl Gpu {
         let no_vis_bufs = KernelBufs::new(&device, merged, guard_room(hwrt), 1, 64, 64, 64, 64);
         let no_vis = vis_bind_group(&device, &vis_layout, &no_vis_view, &no_vis_bufs, true);
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout), Some(&vis_layout)], immediate_size: 0 });
-        Ok(Gpu { instance, adapter, timestamps, device, queue, adapter_info, uniform_tables, whole_tables, switches, pipeline_cache, source: src, module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), layout, vis_layout, no_vis, no_vis_bufs, no_vis_view, no_grid_view, hwrt, pages: Default::default(), proc_cache: Default::default(), proc_blases: Default::default() })
+        Ok(Gpu { instance, adapter, timestamps, device, queue, adapter_info, uniform_tables, whole_tables, switches, pipeline_cache, source: src, module, merged, modules: Default::default(), pipeline_layout: pl, pipelines: Default::default(), layout, vis_layout, no_vis, no_vis_bufs, no_vis_view, no_grid_view, hwrt, pages: Default::default(), proc_cache: Default::default(), proc_blases: Default::default(), time_tlas: false, tri_blases: Default::default() })
+    }
+
+    /// 北冥：`core-render info --limits` 打的全文：适配器的信息、上限与特性，加上这台设备实际申请到的上限与特性
+    /// （`new_async_with` 照适配器抬高的几项、只请求的三样特性，都在 `device*` 两项里看得到）。
+    pub fn limits_report(&self) -> serde_json::Value {
+        let i = &self.adapter_info;
+        serde_json::json!({
+            "format": "core-limits/0.1",
+            "adapter": { "name": i.name, "vendor": i.vendor, "device": i.device, "deviceType": format!("{:?}", i.device_type), "driver": i.driver, "driverInfo": i.driver_info, "backend": format!("{:?}", i.backend), "subgroupMinSize": i.subgroup_min_size, "subgroupMaxSize": i.subgroup_max_size },
+            "hwrt": self.hwrt,
+            "merged": self.merged,
+            "adapterLimits": limits_json(&self.adapter.limits()),
+            "adapterFeatures": features_json(self.adapter.features()),
+            "deviceLimits": limits_json(&self.device.limits()),
+            "deviceFeatures": features_json(self.device.features()),
+        })
     }
 
     /// Whether this device's kernel buffers have the loop guard's count (`guard_room`; always in the merged layout).
@@ -1550,16 +1664,17 @@ impl Gpu {
 
     /// The path-tracing kernel specialised for a scene (feature mask + material functions), compiled on first use.
     pub fn pipeline(&self, k: &Kernel) -> wgpu::ComputePipeline {
-        self.pipeline_of(k, false, COLOR_ENTRY)
+        self.pipeline_of(k, FilmSwitches::default(), COLOR_ENTRY)
     }
 
-    /// 北冥：`pipeline`，指定要不要辅助层（`KernelVariant::aux`）与入口（`COLOR_ENTRY`、`AUX_ENTRY`）。
-    pub fn pipeline_of(&self, k: &Kernel, aux: bool, entry: &'static str) -> wgpu::ComputePipeline {
+    /// 北冥：`pipeline`，指定这次渲染的编译开关（`FilmSwitches`：辅助层、像素滤波表、Cycles 的夹取）与入口（`COLOR_ENTRY`、
+    /// `AUX_ENTRY`）。
+    pub fn pipeline_of(&self, k: &Kernel, film: FilmSwitches, entry: &'static str) -> wgpu::ComputePipeline {
         let mut cache = self.pipelines.lock().unwrap();
         cache
-            .entry((k.features, k.hash, aux, entry))
+            .entry((k.features, k.hash, film, entry))
             .or_insert_with(|| {
-                let module = self.kernel_module(k, aux);
+                let module = self.kernel_module(k, film);
                 let constants = k.constants();
                 let p = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("pathtrace"),
@@ -1576,13 +1691,13 @@ impl Gpu {
     }
 
     /// The kernel module for a scene: the shared one, or with its material functions spliced in.
-    fn kernel_module(&self, k: &Kernel, aux: bool) -> wgpu::ShaderModule {
+    fn kernel_module(&self, k: &Kernel, film: FilmSwitches) -> wgpu::ShaderModule {
         let patches = k.features & F_SOURCE;
-        if !aux && patches == 0 && k.functions.is_empty() && k.volume_functions.is_empty() && k.geometry_functions.is_empty() {
+        if film == FilmSwitches::default() && patches == 0 && k.functions.is_empty() && k.volume_functions.is_empty() && k.geometry_functions.is_empty() {
             return self.module.clone();
         }
         let mut mods = self.modules.lock().unwrap();
-        mods.entry((k.hash, patches, aux))
+        mods.entry((k.hash, patches, film))
             .or_insert_with(|| {
                 let splice = |src: &str, marker: &str, code: &str| -> String {
                     if code.is_empty() {
@@ -1594,7 +1709,7 @@ impl Gpu {
                 };
                 let src = splice(&splice(&splice(&self.source, "material-functions", &k.functions), "volume-functions", &k.volume_functions), "geometry-functions", &k.geometry_functions);
                 // The variant: this device's traversal, switches, layout and loop guard, this scene's features.
-                let v = KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux, ..KernelVariant::new(self.hwrt, self.switches, patches) };
+                let v = KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, ..KernelVariant::new(self.hwrt, self.switches, patches) };
                 // A scene's functions that do not compile (a game's own WGSL) cost the game its functions, not the
                 // app its renderer: the kernel is made without them, and the game's log says why. (A panic here took
                 // the engine down, and ThreeRT for Android then took the device for one without a renderer.)
@@ -1699,7 +1814,7 @@ impl Gpu {
         timings.push(("vcolor_mb".into(), if scene.gpu_vcolors.is_empty() { 0.0 } else { (scene.gpu_vcolors.len() * 4 + room.tris * 12) as f64 / (1 << 20) as f64 }));
         let b_attrs = buf_room("attrs", bytemuck::cast_slice(&scene.attrs), room.tris * std::mem::size_of::<crate::scene::GpuTriAttr>(), edit);
         let b_nodes = buf("nodes", nodes, st);
-        // What the triangles hold on the GPU besides their BLASes: vertices (a, e1, e2), attributes, the software BVH's nodes
+        // What the triangles hold on the GPU besides their BLASes: vertices (a, b, c), attributes, the software BVH's nodes
         // (ROADMAP § 6 step 2's table: a meshed representation against voxel data).
         timings.push(("tri_data_mb".into(), (std::mem::size_of_val(tri_verts) + std::mem::size_of_val(&scene.attrs[..]) + nodes.len()) as f64 / (1 << 20) as f64));
         let (words, region_words, proc_room) = self.upload_words(scene, env_cdf, room.proc_words, room.tris, timings)?;
@@ -1744,6 +1859,9 @@ impl Gpu {
             (Table::GlassEnergy, bytemuck::cast_slice(crate::glass_energy_lut()), 0),
             (Table::EmitterTris, bytemuck::cast_slice(emitter_tris), 0),
             (Table::ObjectExt, bytemuck::cast_slice(&object_ext), room.objects * std::mem::size_of::<crate::scene::GpuObjectExt>()),
+            (Table::GgxGenSchlickIorS, bytemuck::cast_slice(&crate::ggx_gen_schlick_tables()[..crate::GGX_GEN_SCHLICK_LEN]), 0),
+            (Table::GgxGenSchlickS, bytemuck::cast_slice(&crate::ggx_gen_schlick_tables()[crate::GGX_GEN_SCHLICK_LEN..]), 0),
+            (Table::Patterns, bytemuck::cast_slice(&scene.patterns), 0),
         ];
         assert!(parts.iter().enumerate().all(|(k, p)| p.0.index() == k), "the tables in `Table`'s order");
         let heap = Heap::filled(d, &parts.map(|p| (p.1.len() + p.2) as u64), |put| parts.iter().for_each(|p| put(p.0, 0, p.1)));
@@ -1765,11 +1883,11 @@ impl Gpu {
             let tb = Instant::now();
             let verts: Vec<[f32; 3]> = tri_verts
                 .chunks(3)
-                .flat_map(|t| {
-                    let v0 = [t[0][0], t[0][1], t[0][2]];
-                    crate::scene::blas_tri([v0, [v0[0] + t[1][0], v0[1] + t[1][1], v0[2] + t[1][2]], [v0[0] + t[2][0], v0[1] + t[2][1], v0[2] + t[2][2]]])
-                })
+                .flat_map(|t| crate::scene::blas_tri(crate::ltree::tri_vertices(t)))
                 .collect();
+            // 北冥：分段计时：展开三角形（之后是建 BLAS、建 TLAS）
+            timings.push(("blas_verts_ms".into(), tb.elapsed().as_secs_f64() * 1000.0));
+            let tblas = Instant::now();
             let vbuf = buf_room("blas_verts", bytemuck::cast_slice(&verts), room.tris * 36, wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::STORAGE);
             let huge_scene = huge(groups, !scene.gpu_instances.is_empty());
             let mut first = 0usize;
@@ -1794,6 +1912,47 @@ impl Gpu {
                     flags: if opaque { wgpu::AccelerationStructureGeometryFlags::OPAQUE } else { wgpu::AccelerationStructureGeometryFlags::empty() },
                 })
                 .collect();
+            // Instanced meshes: one opaque model-space BLAS each, a TLAS instance per placement (custom data
+            // INSTANCE_BIT | record; shadow casters mask 1).
+            // Per mesh: (first triangle, count, opaque) geometries: the opaque part, then the cutout part (any-hit).
+            let mesh_parts: Vec<Vec<(u32, u32, bool)>> = scene.meshes.iter().map(|m| [(m.first, m.opaque, true), (m.first + m.opaque, m.count - m.opaque, false)].into_iter().filter(|p| p.1 > 0).collect()).collect();
+            // 北冥：BLAS 跨帧复用。每个 BLAS 的键：分组号（网格记 GROUPS）、建法（快建还是快追）、各段的三角形数与是否不透明、
+            // 各段顶点的字节。静止的件（场景包里每个网格都在模型空间，动的只是实例矩阵）下一帧键不变，直接用上一次建好的；
+            // 动了的分组、换了姿态的网格键变了，照常新建
+            let tk = Instant::now();
+            let key_of = |tag: usize, fast_build: bool, ps: &[(u32, u32, bool)]| -> [u8; 32] {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update((tag as u32).to_le_bytes());
+                h.update([fast_build as u8]);
+                for &(first, count, opaque) in ps {
+                    h.update(count.to_le_bytes());
+                    h.update([opaque as u8]);
+                    h.update(bytemuck::cast_slice(&verts[first as usize..(first + count) as usize]));
+                }
+                h.finalize().into()
+            };
+            let group_keys: Vec<Option<[u8; 32]>> = {
+                use rayon::prelude::*;
+                groups.par_iter().enumerate().map(|(i, &(first, count, _, opaque))| (count > 0).then(|| key_of(i, i >= 4, &[((first * 3) as u32, (count * 3) as u32, opaque)]))).collect()
+            };
+            let mesh_keys: Vec<[u8; 32]> = {
+                use rayon::prelude::*;
+                mesh_parts.par_iter().zip(scene.meshes.par_iter()).map(|(ps, m)| key_of(GROUPS, m.deforms, &ps.iter().map(|&(first, count, opaque)| ((pool_first as u32 + first) * 3, count * 3, opaque)).collect::<Vec<_>>())).collect()
+            };
+            timings.push(("blas_key_ms".into(), tk.elapsed().as_secs_f64() * 1000.0));
+            let mut cache = self.tri_blases.lock().unwrap();
+            let mut kept: std::collections::HashMap<[u8; 32], wgpu::Blas> = Default::default();
+            // (BLAS, 这一次要不要建)
+            let mut blas_for = |key: [u8; 32], make: &dyn Fn() -> wgpu::Blas| -> (wgpu::Blas, bool) {
+                if let Some(b) = kept.get(&key).or_else(|| cache.get(&key)).cloned() {
+                    kept.insert(key, b.clone());
+                    return (b, false);
+                }
+                let b = make();
+                kept.insert(key, b.clone());
+                (b, true)
+            };
             let mut blases = vec![];
             for (i, (first, count, mask, _)) in groups.iter().enumerate() {
                 if *count == 0 {
@@ -1802,19 +1961,17 @@ impl Gpu {
                 // Dynamic groups (4..8) are rebuilt whenever something in them moves: built fast rather than traced fast
                 // (the C slice's ~100 k moving triangles: rebuild 4.14 -> 3.1 ms a frame, trace unchanged).
                 let flags = if i >= 4 { wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD } else { wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE };
-                let blas = d.create_blas(
-                    &wgpu::CreateBlasDescriptor { label: None, flags, update_mode: wgpu::AccelerationStructureUpdateMode::Build },
-                    wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![sizes[i].clone()] },
-                );
+                let (blas, fresh) = blas_for(group_keys[i].expect("a group with triangles has a key"), &|| {
+                    d.create_blas(
+                        &wgpu::CreateBlasDescriptor { label: None, flags, update_mode: wgpu::AccelerationStructureUpdateMode::Build },
+                        wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![sizes[i].clone()] },
+                    )
+                });
                 // Custom data = the first triangle, or past 2^24 (F_HUGE) the group: `Params::group_first` has its first.
                 let custom = if huge_scene { i as u32 } else { *first as u32 };
                 t[blases.len()] = Some(wgpu::TlasInstance::new(&blas, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], custom, *mask));
-                blases.push((blas, i, *first, sizes[i].clone()));
+                blases.push((blas, i, *first, sizes[i].clone(), fresh));
             }
-            // Instanced meshes: one opaque model-space BLAS each, a TLAS instance per placement (custom data
-            // INSTANCE_BIT | record; shadow casters mask 1).
-            // Per mesh: (first triangle, count, opaque) geometries: the opaque part, then the cutout part (any-hit).
-            let mesh_parts: Vec<Vec<(u32, u32, bool)>> = scene.meshes.iter().map(|m| [(m.first, m.opaque, true), (m.first + m.opaque, m.count - m.opaque, false)].into_iter().filter(|p| p.1 > 0).collect()).collect();
             let mesh_sizes: Vec<Vec<wgpu::BlasTriangleGeometrySizeDescriptor>> = mesh_parts
                 .iter()
                 .map(|parts| {
@@ -1832,14 +1989,20 @@ impl Gpu {
                 .collect();
             // Deforming meshes (shared poses) are rebuilt every new pose: built fast rather than traced fast, as the dynamic
             // groups are.
-            let meshes: Vec<wgpu::Blas> = mesh_sizes
+            let meshes: Vec<(wgpu::Blas, bool)> = mesh_sizes
                 .iter()
                 .zip(&scene.meshes)
-                .map(|(s, m)| {
+                .zip(&mesh_keys)
+                .map(|((s, m), key)| {
                     let flags = if m.deforms { wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD } else { wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE };
-                    d.create_blas(&wgpu::CreateBlasDescriptor { label: None, flags, update_mode: wgpu::AccelerationStructureUpdateMode::Build }, wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: s.clone() })
+                    blas_for(*key, &|| d.create_blas(&wgpu::CreateBlasDescriptor { label: None, flags, update_mode: wgpu::AccelerationStructureUpdateMode::Build }, wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: s.clone() }))
                 })
                 .collect();
+            let fresh = blases.iter().filter(|b| b.4).count() + meshes.iter().filter(|m| m.1).count();
+            timings.push(("blas_built".into(), fresh as f64));
+            timings.push(("blas_reused".into(), (blases.len() + meshes.len() - fresh) as f64));
+            *cache = kept;
+            drop(cache);
             // What the triangle BLASes hold (Metal's own sizes; each instanced mesh once) and their vertex buffer.
             let group_parts = groups.iter().filter(|g| g.1 > 0).map(|&(first, count, _, opaque)| vec![((first * 3) as u32, (count * 3) as u32, opaque)]);
             let mesh_vertex_parts = mesh_parts.iter().map(|ps| ps.iter().map(|&(first, count, opaque)| ((pool_first as u32 + first) * 3, count * 3, opaque)).collect::<Vec<_>>());
@@ -1856,7 +2019,7 @@ impl Gpu {
                 let row = |r: usize| [w.x_axis[r], w.y_axis[r], w.z_axis[r], w.w_axis[r]];
                 let [r0, r1, r2] = [row(0), row(1), row(2)];
                 let xf = [r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2], r2[3]];
-                t[base + k] = Some(wgpu::TlasInstance::new(&meshes[inst.mesh as usize], xf, INSTANCE_BIT | k as u32, instance_mask(inst.cast_shadow, inst.hidden)));
+                t[base + k] = Some(wgpu::TlasInstance::new(&meshes[inst.mesh as usize].0, xf, INSTANCE_BIT | k as u32, instance_mask(inst.cast_shadow, inst.hidden)));
             }
             // Procedural geometry: one AABB BLAS per distinct geometry (object space; kept across uploads by the
             // geometry's hash, so a rebuild builds only new ones), and per mesh a TLAS instance of it after the model
@@ -1895,7 +2058,8 @@ impl Gpu {
             }
             let entries: Vec<wgpu::BlasBuildEntry> = blases
                 .iter()
-                .map(|(blas, _, first, size)| wgpu::BlasBuildEntry {
+                .filter(|b| b.4)
+                .map(|(blas, _, first, size, _)| wgpu::BlasBuildEntry {
                     blas,
                     geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
                         size,
@@ -1908,7 +2072,7 @@ impl Gpu {
                         transform_buffer_offset: None,
                     }]),
                 })
-                .chain(meshes.iter().zip(&mesh_sizes).zip(&mesh_parts).map(|((blas, sizes), parts)| wgpu::BlasBuildEntry {
+                .chain(meshes.iter().zip(&mesh_sizes).zip(&mesh_parts).filter(|((m, _), _)| m.1).map(|(((blas, _), sizes), parts)| wgpu::BlasBuildEntry {
                     blas,
                     geometry: wgpu::BlasGeometries::TriangleGeometries(
                         sizes
@@ -1937,6 +2101,20 @@ impl Gpu {
             self.queue.submit([enc.finish()]);
             self.device.poll(wgpu::PollType::wait_indefinitely())?;
             drop(entries);
+            // 北冥：分段计时要分开 TLAS 时（`time_tlas`），建完之后单独把 TLAS 再建一遍、量它；另一段取「从展开之后到建完」减去这一遍
+            // TLAS，里面有顶点缓冲、键、BLAS 描述、提交与等待，不只是建 BLAS（一个也不建时也有十几毫秒），所以叫 accel_minus_tlas_ms。
+            // 不在建的时候拆成两次提交：拆开之后苹果显卡上 BLAS 那一次就慢了约 60 毫秒，量的就不是平时的数了
+            if self.time_tlas {
+                let all = tblas.elapsed().as_secs_f64() * 1000.0;
+                let ttlas = Instant::now();
+                let mut enc = d.create_command_encoder(&Default::default());
+                enc.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry>(), [&t]);
+                self.queue.submit([enc.finish()]);
+                self.device.poll(wgpu::PollType::wait_indefinitely())?;
+                let tlas = ttlas.elapsed().as_secs_f64() * 1000.0;
+                timings.push(("accel_minus_tlas_ms".into(), all - tlas));
+                timings.push(("tlas_build_ms".into(), tlas));
+            }
             accel = Some(Accel { tlas: t, verts: vbuf, inst_base: base, proc_base, blas_per_tri });
             timings.push(("accel_build_ms".into(), tb.elapsed().as_secs_f64() * 1000.0));
         }
@@ -1979,6 +2157,27 @@ impl Gpu {
 
     /// Bytes Metal allocates for a triangle BLAS over the (first vertex, vertex count, opaque) geometries of `verts`
     /// (non-indexed Float32x3, as every triangle BLAS here; None on other backends).
+    /// 北冥：加速结构占的字节数，取驱动给的预建尺寸（`get_acceleration_structure_build_sizes`，只问尺寸、不建）：`blases` 每项是
+    /// 一个 BLAS，列它各段（不透明、不带下标、32 位浮点三分量顶点）的三角形数；`instances` 是 TLAS 的实例数。返回
+    /// (每个 BLAS 的字节数, TLAS 的字节数, 建这些要的最大临时缓冲)。苹果显卡（Metal）与 Vulkan 有，别的后端 None。
+    /// 驱动的尺寸只看个数与标志，不看顶点，所以拿一块小缓冲顶着就行（Vulkan 根本不读它）。
+    pub fn as_sizes(&self, blases: &[Vec<u32>], instances: u32) -> Option<(Vec<u64>, u64, u64)> {
+        let dummy = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("as-size"), size: 256, usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::TLAS_INPUT, mapped_at_creation: false });
+        #[cfg(target_vendor = "apple")]
+        {
+            return as_sizes_on::<wgpu::hal::api::Metal>(&self.device, &dummy, blases, instances);
+        }
+        #[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32")))]
+        {
+            return as_sizes_on::<wgpu::hal::api::Vulkan>(&self.device, &dummy, blases, instances);
+        }
+        #[allow(unreachable_code)]
+        {
+            let _ = (dummy, blases, instances);
+            None
+        }
+    }
+
     fn tri_blas_bytes(&self, verts: &wgpu::Buffer, parts: &[(u32, u32, bool)]) -> Option<u64> {
         #[cfg(target_vendor = "apple")]
         {
@@ -2204,8 +2403,9 @@ impl Gpu {
             return Err(anyhow!("全局参数的 integrator.sobol_index_mask 是 0：每个样本会取同一个点。用 KernelIntegrator::new 填"));
         }
         let up = self.upload(scene, &self.film_buffer(w, h, &base.film)?, tri_verts, groups, nodes, emitters, emitter_tris, light_tree, env, env_cdf, energy, timings)?;
-        let pipeline = self.pipeline_of(&up.kernel, aux, COLOR_ENTRY);
-        let aux_pipeline = aux.then(|| self.pipeline_of(&up.kernel, true, AUX_ENTRY));
+        let film = FilmSwitches::of(&base, aux);
+        let pipeline = self.pipeline_of(&up.kernel, film, COLOR_ENTRY);
+        let aux_pipeline = aux.then(|| self.pipeline_of(&up.kernel, film, AUX_ENTRY));
         let (b_film, b_params, bg) = (&up.film, &up.params, &up.bg);
         let film_size = b_film.size();
         let stopped_before = self.guard_trips(&self.no_vis_bufs)?;
@@ -2266,13 +2466,22 @@ impl Gpu {
         readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         self.device.poll(wgpu::PollType::wait_indefinitely())?;
         let data = readback.slice(..).get_mapped_range()?;
+        // 北冥：调试开关。BEIMING_CORE_FILM_DUMP=<文件> 时把读回的输出缓冲原样写进这个文件（小端 f32，每个像素 film_stride 个
+        // vec4），全局参数原样写进「文件.params」（开头四个 vec4 是相机的位置、前、右、上），给读回一致性的测试拿着色器写下的原值
+        // 去对出层的通道文件
+        if let Some(dump) = std::env::var_os("BEIMING_CORE_FILM_DUMP") {
+            std::fs::write(&dump, &data[..])?;
+            let mut params = dump.clone();
+            params.push(".params");
+            std::fs::write(params, bytemuck::bytes_of(&base))?;
+        }
         // 北冥：每个像素 film_stride 个 vec4，各通道按 FILM_* 的位置取，灯组从 film_lightgroup_first 起。步长与起点
         // 是这次渲染写进全局参数的那两个数，不写死。
         let floats: &[f32] = bytemuck::cast_slice(&data);
         let n = (w * h) as usize;
         let (stride, groups) = (base.film.film_stride as usize * 4, base.film.num_lightgroups as usize);
         let mut frame = Frame { width: w, height: h, color: Vec::with_capacity(n), albedo: Vec::with_capacity(n), normal: Vec::with_capacity(n), emission: Vec::with_capacity(n), specular: Vec::with_capacity(n), variance: Vec::with_capacity(n), lightgroups: vec![Vec::with_capacity(n); groups], alpha: Vec::with_capacity(n), aux: None, samples: spp };
-        let mut layers = aux.then(|| AuxLayers { depth: Vec::with_capacity(n), id: Vec::with_capacity(n), normal: Vec::with_capacity(n), coverage: Vec::with_capacity(n) });
+        let mut layers = aux.then(|| AuxLayers { depth: Vec::with_capacity(n), id: Vec::with_capacity(n), normal: Vec::with_capacity(n), coverage: Vec::with_capacity(n), hit: Vec::with_capacity(n) });
         for p in floats.chunks_exact(stride) {
             let c = p[FILM_COMBINED as usize * 4 + 3].max(1.0);
             let at = |slot: u32, k: usize| Some(p[slot as usize * 4 + k]).filter(|v| v.is_finite()).unwrap_or(0.0);
@@ -2289,11 +2498,12 @@ impl Gpu {
             }
             frame.alpha.push(at(FILM_DENOISE_ALBEDO, 3) / c);
             if let Some(l) = &mut layers {
-                // （辅助两格是覆盖写的原值，不除以样本数；编号存的是浮点数值）
+                // （辅助三格是覆盖写的原值，不除以样本数；编号存的是浮点数值）
                 l.depth.push(at(FILM_AUX_DATA, 0));
                 l.id.push(at(FILM_AUX_DATA, 1) as u32);
                 l.normal.push([at(FILM_AUX_NORMAL, 0), at(FILM_AUX_NORMAL, 1), at(FILM_AUX_NORMAL, 2)]);
                 l.coverage.push(at(FILM_DENOISE_NORMAL, 3) / c);
+                l.hit.push([at(FILM_AUX_HIT, 0), at(FILM_AUX_HIT, 1), at(FILM_AUX_HIT, 2), at(FILM_AUX_HIT, 3)]);
             }
         }
         frame.aux = layers;
@@ -2302,6 +2512,25 @@ impl Gpu {
         timings.push(("readback_ms".into(), t2.elapsed().as_secs_f64() * 1000.0));
         Ok(frame)
     }
+}
+
+/// `Gpu::as_sizes` 在一种后端上：设备与缓冲不是这种后端的（`as_hal` 拿不到）时 None。
+#[cfg(not(target_arch = "wasm32"))]
+fn as_sizes_on<A: wgpu::hal::Api>(device: &wgpu::Device, buf: &wgpu::Buffer, blases: &[Vec<u32>], instances: u32) -> Option<(Vec<u64>, u64, u64)> {
+    use wgpu::hal::{self, Device as _};
+    let d = unsafe { device.as_hal::<A>() }?;
+    let b = unsafe { buf.as_hal::<A>() }?;
+    let size = |entries: &hal::AccelerationStructureEntries<A::Buffer>| unsafe { d.get_acceleration_structure_build_sizes(&hal::GetAccelerationStructureBuildSizesDescriptor { entries, flags: hal::AccelerationStructureBuildFlags::PREFER_FAST_TRACE }) };
+    let mut scratch = 0;
+    let mut blas = vec![];
+    for parts in blases {
+        let tris = parts.iter().map(|&n| hal::AccelerationStructureTriangles { vertex_buffer: Some(&*b), vertex_format: wgpu::VertexFormat::Float32x3, first_vertex: 0, vertex_count: n * 3, vertex_stride: 12, indices: None, transform: None, flags: hal::AccelerationStructureGeometryFlags::OPAQUE }).collect();
+        let s = size(&hal::AccelerationStructureEntries::Triangles(tris));
+        scratch = scratch.max(s.build_scratch_size);
+        blas.push(s.acceleration_structure_size);
+    }
+    let t = size(&hal::AccelerationStructureEntries::Instances(hal::AccelerationStructureInstances { buffer: Some(&*b), offset: 0, count: instances }));
+    Some((blas, t.acceleration_structure_size, scratch.max(t.build_scratch_size)))
 }
 
 #[cfg(test)]
@@ -2352,7 +2581,7 @@ mod tests {
             ("F_GLASS", F_GLASS), ("F_COAT", F_COAT), ("F_HUGE", F_HUGE), ("F_INST", F_INST), ("F_MEDIA", F_MEDIA), ("F_PEMIT", F_PEMIT),
             ("F_HMEDIA", F_HMEDIA), ("F_PROC", F_PROC), ("F_TINT", F_TINT), ("F_UNLIT", F_UNLIT), ("F_BACKGROUND", F_BACKGROUND),
             ("F_VCOLOR", F_VCOLOR), ("F_AERIAL", F_AERIAL), ("F_GRID", F_GRID), ("F_LISTS", F_LISTS),
-            ("F_SPECULAR_TINT", F_SPECULAR_TINT),
+            ("F_SPECULAR_TINT", F_SPECULAR_TINT), ("F_PATTERN", F_PATTERN),
         ];
         let mut seen = 0u32;
         for (name, bit) in all {
@@ -2538,7 +2767,7 @@ mod tests {
                 let plain = KernelVariant::new(hwrt, k, 0);
                 let all_features = KernelVariant::new(hwrt, k, F_SOURCE);
                 // （北冥：要辅助层的变体多一个入口 AUX_ENTRY，两个后端把每个入口都生成一遍。）
-                for v in [plain, KernelVariant { uniform_tables: true, ..all_features }, KernelVariant { whole_tables: true, ..all_features }, KernelVariant { guard: Some(1 << 16), ..all_features }, KernelVariant { merged: true, ..plain }, KernelVariant { merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, ..plain }, KernelVariant { aux: true, merged: true, guard: Some(1 << 16), ..all_features }] {
+                for v in [plain, KernelVariant { uniform_tables: true, ..all_features }, KernelVariant { whole_tables: true, ..all_features }, KernelVariant { guard: Some(1 << 16), ..all_features }, KernelVariant { merged: true, ..plain }, KernelVariant { merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, ..plain }, KernelVariant { aux: true, merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, pixel_filter: true, sample_clamp: true, ..all_features }] {
                     // （合并布局是浏览器的，那里没有硬件求交。）
                     if v.merged && v.hwrt {
                         continue;
@@ -2548,7 +2777,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 8 * 8 + 8 * 5);
+        // （北冥：成像一路的两个开关 pixel_filter、sample_clamp 与 aux 一起开的一种，软件、硬件求交各一。）
+        assert_eq!(n, 8 * 9 + 8 * 6);
         let bad = "struct S { a: vec3<f32>, b: f32 };\nfn half(p: ptr<function, vec3<f32>>) { *p = *p * 0.5; }\n@group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;\n@compute @workgroup_size(1) fn main() {\n    var s = S();\n    s.a = vec3<f32>(1.0);\n    half(&s.a);\n    out[0] = vec4<f32>(s.a, s.b);\n}\n";
         naga_valid(bad);
         let crash = std::panic::catch_unwind(|| codegen_valid(bad)).expect_err("成员指针当实参：SPIR-V 后端现在生成得出来了");
@@ -2560,6 +2790,59 @@ mod tests {
     /// 灯组）：颜色、反照率、法线、方差逐位相同；读回的灯组是 2 层、每层一个像素一项、全是 0；不请求时没有灯组层。
     /// 请求得太多（缓冲超过这块显卡的上限）在开渲前报错。要辅助层（`aux`）的一遍同样逐位相同，辅助层每个像素一项，
     /// 不透明度全是 1（背景对相机可见）。（没有显卡时跳过。）
+    /// 北冥：BLAS 跨帧复用。同一个 `Gpu` 上同一个场景再传一次：BLAS 全部复用、一个不建，画面逐位相同；挪动一块之后
+    /// 它所在的分组换了键、重建，画面与新开一个 `Gpu`（什么都没缓存）渲的逐位相同。（没有显卡或没有硬件求交时跳过。）
+    #[test]
+    fn blases_are_reused_across_uploads() {
+        const GAME: &str = r#"
+            const tri = (id, p) => __engine.geometry(id, new Float32Array(p), new Float32Array([0,0,1, 0,0,1, 0,0,1]), new Float32Array([0,0, 1,0, 0,1]), new Uint32Array([0,1,2]));
+            globalThis.__threert = {
+                describe: () => JSON.stringify({ handlers: [], frame: false, keys: {} }),
+                setup: (room, seed) => {
+                    tri(1, [-1,0,0, 0,0,0, -1,1,0]);
+                    tri(2, [0,-1,0, 2,-1,0, 0,1,0]);
+                    __engine.material(3, { name: "wall", color: [0.8, 0.8, 0.8], opacity: 1, metalness: 0, roughness: 0.5, emissive: [0, 0, 0], emissiveIntensity: 0, doubleSided: true });
+                    __engine.object(5, { name: "a", parent: null, castShadow: true, kind: "mesh", geometry: 1, material: 3 });
+                    __engine.object(6, { name: "b", parent: null, castShadow: true, kind: "mesh", geometry: 2, material: 3 });
+                    __engine.object(7, { name: "cam", parent: null, castShadow: false, kind: "camera", camera: { fov: 50, near: 0.1, far: 100, exposure: { mode: "manual", ev100: 0 } } });
+                    __engine.transform(7, new Float32Array([0, 0, 5, 0, 0, 0, 1, 1, 1, 1]));
+                    __engine.environment({ sky: { type: "color", color: [0.2, 0.3, 0.4], intensity: 1, skyLightIntensity: 1 } });
+                    __engine.settings({ name: "reuse", preset: "preview", width: 32, height: 18, time: 0, camera: 7 });
+                    return "{}";
+                },
+                event: () => "{}", commit: () => {}, setState: () => {}, frame: () => {}, outline: () => "[]", inspect: () => "{}", edit: () => {},
+            };
+        "#;
+        let fresh = || Gpu::new_with(GpuOptions::default());
+        let g = match fresh() {
+            Ok(g) if g.hwrt => g,
+            Ok(_) => return eprintln!("skipped: 没有硬件求交"),
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let host = crate::script::ScriptHost::new(GAME).unwrap();
+        host.setup("room", None).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let scene = || crate::scene::build(&host.world.borrow(), root, &root.join("presets"), None).unwrap();
+        let shot = |g: &Gpu| {
+            let mut sc = scene();
+            let mut timings = vec![];
+            let prep = crate::prepare(g, &mut sc, &mut timings);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 4, false, &mut timings).unwrap();
+            let n = |k: &str| timings.iter().find(|t| t.0 == k).map(|t| t.1 as u32).unwrap();
+            (f.color.iter().flatten().map(|x| x.to_bits()).collect::<Vec<u32>>(), n("blas_built"), n("blas_reused"))
+        };
+        let first = shot(&g);
+        assert!((first.1, first.2) == (1, 0) && first.0.iter().any(|b| f32::from_bits(*b) > 0.0), "第一次：建一个分组 BLAS（{}, {}）", first.1, first.2);
+        let again = shot(&g);
+        assert_eq!((again.1, again.2), (0, 1), "再传一次：全部复用");
+        assert_eq!(again.0, first.0, "复用的 BLAS 渲出来与新建的逐位相同");
+        host.world.borrow_mut().set_transform(6, glam::Vec3::new(0.3, 0.0, 0.0), glam::Quat::IDENTITY, glam::Vec3::ONE).unwrap();
+        let moved = shot(&g);
+        assert_eq!((moved.1, moved.2), (1, 0), "挪了一块：那一组重建");
+        assert_ne!(moved.0, first.0, "挪了之后画面应当变");
+        assert_eq!(moved.0, shot(&fresh().unwrap()).0, "与新开一个 Gpu 渲的逐位相同");
+    }
+
     #[test]
     fn requested_lightgroups_leave_the_picture_alone() {
         const GAME: &str = r#"
@@ -2647,11 +2930,11 @@ mod tests {
         };
         assert_eq!(
             members("PathState"),
-            ["render_pixel_index", "sample", "bounce", "diffuse_bounce", "glossy_bounce", "transmission_bounce", "transparent_bounce", "rng_pixel", "rng_offset", "flag", "mis_ray_pdf", "min_ray_pdf", "continuation_probability", "throughput", "visibility", "mis_ray_object", "first_hit_object", "legacy"]
+            ["render_pixel_index", "sample", "bounce", "diffuse_bounce", "glossy_bounce", "transmission_bounce", "transparent_bounce", "rng_pixel", "rng_offset", "flag", "mis_ray_pdf", "min_ray_pdf", "continuation_probability", "throughput", "visibility", "mis_ray_object", "first_hit_object", "mis_origin_P", "legacy"]
         );
         let mut ray = members("Ray");
         ray.sort();
-        assert_eq!(ray, ["D", "P", "cone_a", "cone_w", "self_object", "self_prim", "time", "tmax", "tmin"]);
+        assert_eq!(ray, ["D", "P", "cone_a", "cone_w", "self_inst", "self_object", "self_prim", "time", "tmax", "tmin"]);
         for (write, count) in [
             ("state.rng_offset = PRNG_BOUNCE_NUM;", 1),
             ("state.min_ray_pdf = 3.4028235e38;", 1),
@@ -2660,13 +2943,38 @@ mod tests {
             ("state.min_ray_pdf = min(pdf, state.min_ray_pdf);", 1),
             ("state.min_ray_pdf = min(state.mis_ray_pdf, state.min_ray_pdf);", 1),
             ("state.mis_ray_object = sd.object;", 1),
+            ("state.mis_origin_P = sd.P;", 1),
+            ("state.mis_origin_P = x;", 3),
             ("path_state_next(bs.label);", 1),
             ("path_state_next(LABEL_VOLUME_SCATTER);", 1),
             ("state.visibility = visibility;", 1),
             ("state.rng_offset += PRNG_BOUNCE_NUM;", 1),
+            ("state.diffuse_bounce += 1u;", 1),
+            ("state.glossy_bounce += 1u;", 1),
+            ("state.transmission_bounce += 1u;", 1),
+            ("state.flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;", 3),
+            // 到了上限的顶点：表面一处、介质一处
+            ("(state.flag & PATH_RAY_TERMINATE_AFTER_TRANSPARENT) != 0u", 2),
         ] {
             assert_eq!(src.matches(write).count(), count, "路径状态的这处写入该有 {count} 处：{write}");
         }
+    }
+
+    /// 北冥：预设里的分类弹射上限原样进 `KernelIntegrator`；不写就不限，旧预设的内核参数只多了这三格的最大值。
+    #[test]
+    fn bounce_limits_by_class_come_from_the_preset() {
+        let ev = crate::desc::Exposure::Manual { ev100: 0.0 };
+        let read = |extra: &str| -> KernelIntegrator {
+            let native: crate::desc::NativePreset = serde_json::from_str(&format!(r#"{{"spp":1,"maxBounces":9,"denoise":false,"clampIndirect":1,"russianRouletteDepth":3{extra}}}"#)).unwrap();
+            let mut p = Params::default();
+            p.set_preset(&native, &ev);
+            assert_eq!(p.counts[2], 9);
+            p.integrator
+        };
+        let none = read("");
+        assert_eq!((none.max_diffuse_bounce, none.max_glossy_bounce, none.max_transmission_bounce), (u32::MAX, u32::MAX, u32::MAX));
+        let set = read(r#","maxDiffuseBounces":5,"maxGlossyBounces":5,"maxTransmissionBounces":9"#);
+        assert_eq!((set.max_diffuse_bounce, set.max_glossy_bounce, set.max_transmission_bounce), (5, 5, 9));
     }
 
     /// 北冥：着色点、闭包、材质输入值（shaders/shader.wgsl）的字段名单，与「已写未读」的几项写入，做法同上一条。
@@ -2690,7 +2998,7 @@ mod tests {
                 _ => panic!("{name} 不是结构"),
             }
         };
-        assert_eq!(members("ShadingPoint"), ["P", "N", "Ng", "wi", "object", "prim", "u", "v", "ray_length", "flag", "object_flag", "time", "lcg_state", "emission", "num_closure", "closure", "legacy"]);
+        assert_eq!(members("ShadingPoint"), ["P", "N", "Ng", "wi", "object", "prim", "u", "v", "ray_length", "flag", "object_flag", "time", "lcg_state", "inst", "emission", "num_closure", "closure", "legacy"]);
         assert_eq!(members("Closure"), ["kind", "weight", "sample_weight", "N", "alpha_x", "alpha_y", "ior", "energy_scale", "fresnel_type", "f0", "f90_or_b", "exponent", "reflection_tint", "transmission_tint"]);
         assert_eq!(members("ShaderInputs"), ["base_color", "metallic", "roughness", "ior", "specular_ior_level", "specular_tint", "emission", "alpha", "diffuse_roughness", "flags", "coat_weight", "transmission_weight", "N"]);
         for (write, count) in [
@@ -2711,8 +3019,13 @@ mod tests {
             ("c.sample_weight = 1.0;", 1),
             ("c.fresnel_type = FRESNEL_F82_TINT;", 1),
             // 光线（main）
-            ("ray.self_object = OBJECT_NONE;", 1),
-            ("ray.self_prim = OBJECT_NONE;", 1),
+            ("ray.self_object = OBJECT_NONE;", 2),
+            ("ray.self_prim = OBJECT_NONE;", 2),
+            ("ray.self_inst = NO_INST;", 2),
+            ("ray.self_object = select(OBJECT_NONE, sd.object, on_tri);", 1),
+            ("ray.self_prim = select(OBJECT_NONE, sd.prim, on_tri);", 1),
+            ("ray.self_inst = select(NO_INST, sd.inst, on_tri);", 1),
+            ("trace_self = vec2<u32>(ray.self_prim, ray.self_inst);", 1),
         ] {
             assert_eq!(template.matches(write).count(), count, "这处写入该有 {count} 处：{write}");
         }
@@ -2800,7 +3113,7 @@ mod tests {
             assert!(!lit.contains("fn sun_light("), "last_direct takes the directional lights already");
             let sun = v(hwrt, KernelSwitches { last_sun: true, ..Default::default() });
             assert_eq!((sun.matches("film_add_light(dz, depth, LIGHTGROUP_NONE);").count(), sun.matches("fn sun_light(").count(), sun.matches("state.throughput * sun_light(sd)").count()), (1, 1, 1));
-            assert!(!plain.contains("sun_light"));
+            assert!(!plain.contains("fn sun_light(") && !plain.contains("sun_light(sd)"));
             assert_eq!(lit.matches("env_on = take_env && has_env && !state.legacy.lights_only;").count(), 1);
             assert_eq!(lit.contains("let steps = 4u;"), hwrt);
             assert_eq!(v(hwrt, KernelSwitches { cutout_lite: 2, ..Default::default() }) == plain, !hwrt);
@@ -2927,5 +3240,31 @@ mod tests {
         assert!(!huge([M - 1, 5, 0, 0, 0, 0, 0, 0], false));
         assert!(huge([M / 2, 5, 0, 0, 0, 0, 0, 0], true));
         assert!(!huge([M / 2 - 1, 5, 0, 0, 0, 0, 0, 0], true));
+    }
+
+    /// 北冥：`info --limits` 的上限全文。Debug 文本里的每一项都取到、都是整数，键数等于逗号分开的项数；
+    /// 有显卡时：设备的上限不比适配器的好，抬到适配器上限的那几项相等，请求的特性都在适配器的特性里。没有显卡就跳过后一半。
+    #[test]
+    fn limits_json_takes_every_limit() {
+        let d = wgpu::Limits::default();
+        let m = super::limits_json(&d);
+        assert_eq!(m.len(), format!("{d:?}").matches(':').count());
+        assert!(m.values().all(|v| v.is_u64()), "{m:?}");
+        assert_eq!(m["max_texture_dimension_2d"], d.max_texture_dimension_2d as u64);
+        assert_eq!(m["max_buffer_size"], d.max_buffer_size);
+        let g = match super::Gpu::new_with(super::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let r = g.limits_report();
+        let (al, dl) = (&r["adapterLimits"], &r["deviceLimits"]);
+        assert_eq!(dl.as_object().unwrap().len(), m.len());
+        assert!(g.device.limits().check_limits(&g.adapter.limits()));
+        for k in ["max_storage_buffer_binding_size", "max_buffer_size", "max_texture_dimension_2d", "max_tlas_instance_count"] {
+            assert_eq!(dl[k], al[k], "{k}");
+        }
+        let have: Vec<&str> = r["adapterFeatures"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert!(r["deviceFeatures"].as_array().unwrap().iter().all(|f| have.contains(&f.as_str().unwrap())));
+        assert_eq!(r["hwrt"], g.hwrt);
     }
 }

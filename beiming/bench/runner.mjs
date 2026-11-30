@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 考题跑题器（B8）：一条命令跑完一道题（准备 → 做题 → 判分 → 落盘）。
-// 会话隔离与过程观测复用 tools/eval/lib（旧目录白名单）；旧目录不反向引用本目录。
+// 会话隔离与过程观测由本组件的 session/ 提供。
 //   node beiming/bench/runner.mjs run --question <题目文件> --root <仓库外目录> (--solver-cmd <命令> | --model <模型>)
 // 信任边界：做题进程和宿主是同一个系统用户。macOS 上 sandbox-exec 能用时，用它挡住原题、隐藏题所在目录、meta.json 和别的运行（seatbelt）；
 // 别的平台只换了工作目录和环境变量（process-cwd），这个用户读得到的文件做题进程照样读得到。实际级别记在 observation.json 的 isolation。
@@ -10,13 +10,15 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { EvalError, contractError, envError, runCli, usageError } from '../../tools/eval/lib/cli.mjs';
-import { claudeCommand } from '../../tools/eval/lib/drive.mjs';
-import { runTool } from '../../tools/eval/lib/exec.mjs';
-import { readJsonIfExists, sha256File, sha256Text, walk, writeJson } from '../../tools/eval/lib/files.mjs';
-import { newRunId } from '../../tools/eval/lib/rundir.mjs';
-import { assertEvalRoot, platformInfo, resolveEvalRoot, sessionEnv, writeSessionConfig } from '../../tools/eval/lib/sandbox.mjs';
-import { loadTranscript } from '../../tools/eval/lib/transcript.mjs';
+import { types } from 'node:util';
+import { EvalError, contractError, envError, runCli, usageError } from './session/cli.mjs';
+import { claudeCommand } from './session/drive.mjs';
+import { runTool } from './session/exec.mjs';
+import { readJsonIfExists, sha256File, sha256Text, walk, writeJson } from './session/files.mjs';
+import { newRunId } from './session/rundir.mjs';
+import { canonical, isInside } from './session/paths.mjs';
+import { assertEvalRoot, platformInfo, resolveEvalRoot, sessionEnv, writeSessionConfig } from './session/sandbox.mjs';
+import { loadTranscript } from './session/transcript.mjs';
 import { cutScene } from '../observe/index.mjs';
 import { checkAssertion, evaluateAssertion } from '../verify/predicates.mjs';
 import { projectPublicQuestion, validateQuestion } from './validate-question.mjs';
@@ -24,9 +26,22 @@ import { projectPublicQuestion, validateQuestion } from './validate-question.mjs
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const RESULT_FORMAT = 'bench-result/0.1';
 export const SOURCES = ['three', 'blender', 'core'];
-const PROMPT = '读当前目录的 question.json，按题面做题。成片存成当前目录的 deliverable.mp4；用了显卡就把秒数写进 submission.json 的 cost.gpuSeconds。';
+export const CACHE_READ_TOKEN_WEIGHT = 0.1;
+const PROMPT = '读当前目录的 question.json，按题面做题。成片存成当前目录的 deliverable.mp4；用了显卡就把秒数写进 submission.json 的 cost.gpuSeconds；题目若在题面中要求保留宿主核验附带产物（如场景文件、采样表或独立复算脚本），须保留在当前工作目录内，不要删除。';
 const num = (v) => (Number.isFinite(v) ? v : null);
-const inside = (p, dir) => p === dir || p.startsWith(dir + path.sep);
+const inside = (p, dir) => (dir === '/' ? p.startsWith('/') : p === dir || p.startsWith(dir + path.sep));
+const rawInside = (root, target) => {
+  const norm = (s) => (process.platform === 'darwin' || process.platform === 'win32' ? path.resolve(s).toLowerCase() : path.resolve(s));
+  const r = norm(root), t = norm(target);
+  return r === '/' ? t.startsWith('/') : t === r || t.startsWith(r + path.sep);
+};
+const hasUnsafeSbplChar = (s) => {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f || code === 0x22) return true;
+  }
+  return false;
+};
 const ffprobe = () => process.env.FFPROBE || 'ffprobe';
 // 异常的原因，保证不是空的：new Error() 的 message 是 ''，throw '' 连名字都没有
 const why = (e) => String(e?.message || e || '') || '原因不明';
@@ -61,15 +76,91 @@ const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 let seatbelt;   // 实际试一次：有这个文件不等于能用（已经在别的沙箱里时可能套不上）
 const hasSeatbelt = () => (seatbelt ??= process.platform === 'darwin' && spawnSync(SANDBOX_EXEC, ['-p', '(version 1)(allow default)', '/usr/bin/true']).status === 0);
 
-// seatbelt 规则：别的照常放行，只挡下面三样。读（file-read-data）要点名写才盖得住通配的放行
-function seatbeltProfile(run, questionFile, hidden) {
+// seatbelt 规则：别的照常放行，只挡下面几样。读（file-read-data）要点名写才盖得住通配的放行
+function seatbeltProfile(run, questionFile, hidden, denyReadDirs = []) {
   // shortcut: 路径里有双引号或控制字符时拼不成规则（sandbox-exec 起不来，这道题落 error），真遇到再换转义
   const q = JSON.stringify, rx = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const real = fs.realpathSync(questionFile), qDir = path.dirname(real), dir = fs.realpathSync(run.dir);
+  const home = os.homedir();
   // 隐藏题常和别的隐藏题、答案放在一个目录：原题在仓库外就整个目录都挡；目录里装着运行目录、家目录或 node 的不挡（挡了做题进程起不来）
-  const wholeDir = hidden && !inside(real, REPO) && [dir, fs.realpathSync(os.homedir()), fs.realpathSync(process.execPath)].every((p) => !inside(p, qDir));
+  const wholeDir = hidden && !inside(real, REPO) && [dir, canonical(home), canonical(process.execPath)].every((p) => !inside(p, qDir));
+
+  // 收集仓外用户个人目录与显式拒绝目录（含原路径与 realpath 解析路径，防止软链绕过）；
+  // 若受保护运行路径（run.dir / REPO / process.execPath）落在该目录下且目录本身不是家目录或其祖先，
+  // 则使用 (require-all (subpath <dir>) (require-not (subpath <keep>)) ...) 精准挖空运行路径，继续拒读所有同级兄弟目录
+  const denySubpaths = new Set();
+  const denyCarved = [];
+  const addDenyDir = (rawDir, protectedPaths, { carve = false } = {}) => {
+    if (typeof rawDir !== 'string') return;
+    // 保留目录名首尾空格（POSIX 合法路径），仅过滤空白串与不安全控制字符/双引号
+    if (!rawDir.trim() || hasUnsafeSbplChar(rawDir)) return;
+    const resolved = path.resolve(rawDir);
+    const canon = canonical(resolved);
+    const hitProtected = protectedPaths.filter((p) => rawInside(resolved, p) || isInside(resolved, p));
+    if (hitProtected.length > 0) {
+      if (!carve) return;
+      if (rawInside(resolved, home) || isInside(resolved, home)) return;
+      const keepSet = new Set();
+      for (const p of hitProtected) {
+        const rp = path.resolve(p), cp = canonical(rp);
+        for (const k of [rp, cp]) if (!hasUnsafeSbplChar(k)) keepSet.add(k);
+      }
+      if (!keepSet.size) return;
+      for (const candidate of new Set([resolved, canon])) {
+        if (!hasUnsafeSbplChar(candidate)) denyCarved.push({ dir: candidate, keep: [...keepSet] });
+      }
+      return;
+    }
+    for (const candidate of [resolved, canon]) {
+      if (!hasUnsafeSbplChar(candidate)) denySubpaths.add(candidate);
+    }
+  };
+
+  // 始终拒读仓库内的标准答案目录（beiming/bench/solutions），但保留公开 refs、cards 与 node_modules 可读
+  const solutionsDir = path.join(REPO, 'beiming', 'bench', 'solutions');
+  if (fs.existsSync(solutionsDir)) addDenyDir(solutionsDir, [dir, process.execPath]);
+
+  const personalProtected = [dir, REPO, process.execPath];
+  for (const name of ['Desktop', 'Documents', 'Downloads']) {
+    const sub = path.join(home, name);
+    if (fs.existsSync(sub)) addDenyDir(sub, personalProtected, { carve: true });
+  }
+  // 拒读家目录下常见的私有案例审计快照目录（如 ~/beiming-case-audit-*）
+  try {
+    for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
+      if (/^beiming-case-audit/i.test(entry.name)) {
+        addDenyDir(path.join(home, entry.name), personalProtected, { carve: true });
+      }
+    }
+  } catch { /* 无法列举家目录时安全忽略 */ }
+
+  const explicitProtected = [dir, home, REPO, process.execPath];
+  for (const rawDir of denyReadDirs) addDenyDir(rawDir, explicitProtected, { carve: true });
+
+  const extraSubpaths = [...denySubpaths].map((p) => ` (subpath ${q(p)})`).join('');
+  const ancestorLiterals = (parentDir, keepPaths) => {
+    const out = new Set();
+    for (const kp of keepPaths) {
+      let cur = path.dirname(kp);
+      while (cur && cur !== path.dirname(cur) && rawInside(parentDir, cur)) {
+        if (!hasUnsafeSbplChar(cur)) out.add(cur);
+        if (cur === parentDir) break;
+        cur = path.dirname(cur);
+      }
+    }
+    return [...out];
+  };
+  const carvedRules = denyCarved
+    .map(({ dir: d, keep }) => {
+      const keepNot = keep.map((k) => `(require-not (subpath ${q(k)}))`).join(' ');
+      const anc = ancestorLiterals(d, keep);
+      const ancAllow = anc.length ? `(allow file-read-metadata ${anc.map((a) => `(literal ${q(a)})`).join(' ')})` : '';
+      return `(deny file-read* file-read-data (require-all (subpath ${q(d)}) ${keepNot}))${ancAllow}`;
+    })
+    .join('');
   return '(version 1)(allow default)'
-    + `(deny file-read* file-read-data (literal ${q(real)})${wholeDir ? ` (subpath ${q(qDir)})` : ''})`
+    + `(deny file-read* file-read-data (literal ${q(real)})${wholeDir ? ` (subpath ${q(qDir)})` : ''}${extraSubpaths})`
+    + carvedRules
     // 宿主写的三个文件：meta.json 不给读，结果和观测不给改（做题进程留下的后台进程也改不了）
     + `(deny file-read* file-read-data file-write* ${['meta.json', 'result.json', 'observation.json'].map((f) => `(literal ${q(path.join(dir, f))})`).join(' ')})`
     // 别的运行（<运行根>/<题号>/<runId>/ 这一层往下，里面有别人交的成片）；运行根里别的文件照常读得到
@@ -80,6 +171,31 @@ function seatbeltProfile(run, questionFile, hidden) {
 function whyInvalid(r) {
   if (r.parseError) return r.parseError;
   return [r.leaks?.length && `泄露 ${r.leaks.length} 处`, r.schemaErrors?.length && `结构 ${r.schemaErrors.length} 处`, ...Object.keys(r.violations ?? {})].filter(Boolean).join('、');
+}
+
+const isTokenUsage = (usage) => usage !== null && typeof usage === 'object' && !Array.isArray(usage);
+
+function readTokenCounts(usage) {
+  const fields = isTokenUsage(usage) ? usage : {};
+  return {
+    inputTokens: num(fields.input_tokens) ?? 0,
+    outputTokens: num(fields.output_tokens) ?? 0,
+    cacheCreationTokens: num(fields.cache_creation_input_tokens) ?? 0,
+    cacheReadTokens: num(fields.cache_read_input_tokens) ?? 0,
+  };
+}
+
+export function computeRawTokens(usage) {
+  const { inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens } = readTokenCounts(usage);
+  return inputTokens + outputTokens + cacheCreationTokens + cacheReadTokens;
+}
+
+export function computeBilledTokens(usage, cacheReadWeight = CACHE_READ_TOKEN_WEIGHT) {
+  if (!Number.isFinite(cacheReadWeight) || cacheReadWeight < 0 || cacheReadWeight > 1) {
+    throw new RangeError('缓存读取 token 权重必须是 [0, 1] 内的有限数');
+  }
+  const { inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens } = readTokenCounts(usage);
+  return inputTokens + outputTokens + cacheCreationTokens + Math.round(cacheReadTokens * cacheReadWeight);
 }
 
 // 用命令做题：标准输出存成 transcript/turn-01.jsonl，是 Claude Code 的 stream-json 时从里面数轮次、工具调用和 token
@@ -98,11 +214,22 @@ async function solveByCommand(run, { argv, model, claude, timeoutMs, profile }) 
   // 套了 sandbox-exec 时命令起不来不报 error：它自己 exit 71，stderr 以 sandbox-exec: execvp() 开头
   if (r.error || (profile && r.exitCode === 71 && r.stderr.startsWith('sandbox-exec: execvp()'))) throw envError('env.solver-missing', `做题命令启动不了（${r.error?.code ?? r.error?.message ?? r.stderr.trim()}）`, '检查 --solver-cmd；用 --model 时确认 claude 在 PATH 里，或用 --claude 指定可执行文件');
   const t = loadTranscript(run.dir);
-  const used = t.results.filter((x) => x.usage);
+  let tokenBreakdown = null;
+  for (const { usage } of t.results) {
+    if (!isTokenUsage(usage)) continue;
+    tokenBreakdown ??= {
+      billedTokens: 0, rawTokens: 0, inputTokens: 0, outputTokens: 0,
+      cacheCreationTokens: 0, cacheReadTokens: 0, cacheReadWeight: CACHE_READ_TOKEN_WEIGHT,
+    };
+    const counts = readTokenCounts(usage);
+    for (const [key, value] of Object.entries(counts)) tokenBreakdown[key] += value;
+    tokenBreakdown.billedTokens += computeBilledTokens(usage);
+    tokenBreakdown.rawTokens += computeRawTokens(usage);
+  }
   return {
     exitCode: r.exitCode, timedOut: r.timedOut, model: t.inits[0]?.model ?? null, toolCalls: t.toolUses.length,
     turns: t.results.reduce((n, x) => n + (x.numTurns ?? 0), 0) || null,
-    tokens: used.length ? used.reduce((n, { usage: u }) => n + (u.input_tokens ?? 0) + (u.output_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0), 0) : null,
+    tokens: tokenBreakdown?.billedTokens ?? null, tokenBreakdown,
   };
 }
 
@@ -165,22 +292,75 @@ export async function defaultJudge({ question, worktreeDir }) {
   return { predicates, metrics, cost: { gpuSeconds: submission?.cost?.gpuSeconds } };
 }
 
+function normalizeStringArray(value, name, itemHint, { trim = true } = {}) {
+  if (value == null) return null;
+  if (types.isProxy(value) || !Array.isArray(value)) {
+    throw usageError(`${name} 必须是字符串数组或 null`, `传入字符串数组（${name}）`);
+  }
+  const items = new Set();
+  for (let i = 0; i < value.length; i += 1) {
+    const desc = Object.getOwnPropertyDescriptor(value, i);
+    if (!desc || !('value' in desc) || typeof desc.value !== 'string') {
+      throw usageError(`${name} 第 ${i + 1} 项必须是字符串`, itemHint);
+    }
+    const normalized = trim ? desc.value.trim() : desc.value;
+    if (normalized.trim()) items.add(normalized);
+  }
+  return [...items];
+}
+
+function normalizeBlockedBy(value, name) {
+  const items = normalizeStringArray(value, name, 'blockedBy 只能包含字符串元素');
+  return items ? items.sort() : null;
+}
+
+/**
+ * 比较当前与上次记录的 blockedBy 集合是否发生变化（纯函数）。
+ * previousBlockedBy 为 null/undefined 或隐藏题脱敏占位 ["[hidden]"] 时返回 false；
+ * 双方为字符串数组时，对各自元素做 trim() 并过滤空串后按去重排序集合比较，内容相同返回 false，有任何增删改返回 true；
+ * 非法类型抛出 usageError。
+ */
+export function hasBlockedByChanged(currentBlockedBy, previousBlockedBy) {
+  const current = normalizeBlockedBy(currentBlockedBy, 'currentBlockedBy') ?? [];
+  const previous = normalizeBlockedBy(previousBlockedBy, 'previousBlockedBy');
+  if (previous === null || (previous.length === 1 && previous[0] === '[hidden]')) return false;
+  return current.length !== previous.length || current.some((item, i) => item !== previous[i]);
+}
+
 /**
  * 跑一道题。solver（函数，测试和内嵌用，和宿主同进程）、solverCmd（命令）、model（无头 claude）三选一；后两种在做题目录里起子进程。
  * 做题目录里只放 question.json（公开投影），完整题目只在本进程里，判分也在本进程做；子进程还读得到什么，看文件头的信任边界。
  * judge({ question, worktreeDir, runDir }) → { metrics: { 指标名: true | { pass } }, predicates: { 断言原文: true | { pass } } }；不传用 defaultJudge
  * @returns 结果文件的内容，外加 runDir、resultFile
  */
-export async function runExamQuestion({ questionFile, evalRoot, solver, solverCmd, model = null, claude = 'claude', source = null, judge, forceExpectedFail = false } = {}) {
+export async function runExamQuestion({
+  questionFile,
+  evalRoot,
+  solver,
+  solverCmd,
+  model = null,
+  claude = 'claude',
+  source = null,
+  judge,
+  forceExpectedFail = false,
+  previousBlockedBy = null,
+  rerunOnBlockedByChange = false,
+  denyReadDirs = null,
+} = {}) {
   if (!questionFile) throw usageError('缺少题目文件', '写 --question <题目文件>', 'usage.missing-argument');
   if (source !== null && !SOURCES.includes(source)) throw usageError(`source 只能是 ${SOURCES.join(' / ')}`);
+  if (typeof rerunOnBlockedByChange !== 'boolean') throw usageError('rerunOnBlockedByChange 必须是布尔值');
+  const prevBlockedBy = previousBlockedBy != null ? normalizeBlockedBy(previousBlockedBy, 'previousBlockedBy') : null;
+  const extraDenyReadDirs = normalizeStringArray(denyReadDirs, 'denyReadDirs', 'denyReadDirs 只能包含字符串目录路径', { trim: false }) ?? [];
+  const envDenyReadDirs = (process.env.BEIMING_DENY_READ_DIRS ?? '').split(path.delimiter).filter((s) => s.trim().length > 0);
   let raw;
   try { raw = fs.readFileSync(questionFile, 'utf8'); } catch (e) { throw usageError(`读不到题目文件（${e.code ?? e.message}）`, '检查 --question 的路径'); }
   const checked = validateQuestion(raw);
   if (!checked.ok) throw contractError('contract.question-invalid', `题目没过 question/0.1 校验：${whyInvalid(checked)}`, '用 beiming/bench 的 validateQuestion 看逐条问题，改完重跑');
   const question = JSON.parse(raw);
   const { hidden, expectedFail, blockedBy } = question.flags;
-  const skip = expectedFail && !forceExpectedFail;
+  const blockedByChanged = rerunOnBlockedByChange ? hasBlockedByChanged(blockedBy, prevBlockedBy) : false;
+  const skip = expectedFail && !forceExpectedFail && !blockedByChanged;
   // shortcut: 不经 shell（各平台引号规则不一样），按空白拆词，整个词可以用引号包起来；要管道、重定向时自己写 sh -c "…"
   const argv = solverCmd ? [...solverCmd.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]) : null;
   const how = skip ? 'none' : typeof solver === 'function' ? 'function' : argv ? 'command' : model ? 'claude' : null;
@@ -210,7 +390,7 @@ export async function runExamQuestion({ questionFile, evalRoot, solver, solverCm
   writeJson(path.join(dir, 'meta.json'), { kind: 'beiming-bench-run', runId, questionId: question.id, questionSha256: `sha256:${sha256Text(raw)}`, hidden, source, model, platform: platformInfo(), startedAt: startedAt.toISOString() });
 
   const sandboxed = how === 'command' || how === 'claude';
-  const profile = sandboxed && hasSeatbelt() ? seatbeltProfile(run, questionFile, hidden) : null;
+  const profile = sandboxed && hasSeatbelt() ? seatbeltProfile(run, questionFile, hidden, [...extraDenyReadDirs, ...envDenyReadDirs]) : null;
   let solved = {}, error = null, measured = {}, wallMs = 0;
   if (!skip) {
     writeJson(path.join(run.worktree, 'question.json'), projectPublicQuestion(question));
@@ -260,6 +440,7 @@ export async function runExamQuestion({ questionFile, evalRoot, solver, solverCm
   writeJson(path.join(dir, 'observation.json'), {
     runId, questionId: question.id, solver: how, isolation: !sandboxed ? (skip ? 'none' : 'in-process') : profile ? 'seatbelt' : 'process-cwd',
     exitCode: solved.exitCode ?? null, timedOut: Boolean(solved.timedOut), error, cost, overBudget,
+    tokenBreakdown: sandboxed ? (solved.tokenBreakdown ?? null) : null,
     transcript: fs.readdirSync(path.join(dir, 'transcript')).sort(), startedAt: startedAt.toISOString(), endedAt,
   });
   const result = {
@@ -289,6 +470,7 @@ const RUN = {
       claude: { type: 'string', placeholder: '可执行文件', default: 'claude', desc: 'claude 可执行文件（或 .mjs 测试桩）' },
       source: { type: 'string', choices: SOURCES, desc: '这次用的出片来源，原样记进结果' },
       'force-expected-fail': { type: 'boolean', desc: '题目标了 expectedFail 也照样实跑（默认直接落 expected-fail）' },
+      'deny-read-dir': { type: 'list', placeholder: '目录,…', desc: '额外拒读目录列表（逗号分隔，macOS seatbelt 生效）' },
     },
     notes: [
       '退出码 0 表示跑完并落盘，及格与否看 result.json 的 pass（布尔），细分看 status（pass / fail / error / expected-fail）；题目没过校验 exit 4，宿主缺 ffprobe exit 3。',
@@ -296,7 +478,8 @@ const RUN = {
     ],
   },
   handler: async ({ opts }) => {
-    const r = await runExamQuestion({ questionFile: opts.question, evalRoot: opts.root, solverCmd: opts['solver-cmd'], model: opts.model ?? null, claude: opts.claude, source: opts.source ?? null, forceExpectedFail: opts['force-expected-fail'] });
+    const denyReadDirs = Array.isArray(opts['deny-read-dir']) && opts['deny-read-dir'].length ? opts['deny-read-dir'] : null;
+    const r = await runExamQuestion({ questionFile: opts.question, evalRoot: opts.root, solverCmd: opts['solver-cmd'], model: opts.model ?? null, claude: opts.claude, source: opts.source ?? null, forceExpectedFail: opts['force-expected-fail'], denyReadDirs });
     return { data: r, outputs: [r.resultFile], text: `${r.questionId}：${r.status}，得分 ${r.score}\n结果：${r.resultFile}` };
   },
 };

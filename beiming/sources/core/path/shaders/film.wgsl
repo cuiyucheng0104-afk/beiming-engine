@@ -96,16 +96,18 @@ const CACHE_SIZE: u32 = 262144u;     // entries, a power of two (gpu.rs CACHE_SI
 
 // 固定部分各通道的位置（Rust 一侧同名：gpu.rs 的 FILM_*，库测试逐个比数值）。
 const FILM_COMBINED: u32 = 0u;        // 颜色 rgb 的累加和，w：样本数。已落地
-const FILM_DENOISE_ALBEDO: u32 = 1u;  // 降噪用的反照率 rgb 的累加和（上游的口径：相机首次命中的底色）。已落地。
+const FILM_DENOISE_ALBEDO: u32 = 1u;  // 降噪用的反照率 rgb 的累加和（相机首次命中处漫反射类闭包的反照率之和，照 Cycles；上游顶替取底色）。已落地。
                                       // w：不透明度的累加和。已落地
-const FILM_DENOISE_NORMAL: u32 = 2u;  // 降噪用的法线 xyz 的累加和（上游的口径：世界空间）。已落地。
+const FILM_DENOISE_NORMAL: u32 = 2u;  // 降噪用的法线 xyz 的累加和（世界空间；出层时换到 Cycles 降噪特征的相机空间）。已落地。
                                       // w：覆盖率计数（首次命中的实体编号等于辅助样本编号的样本数）。已落地
 const FILM_LEGACY_VARIANCE: u32 = 3u; // 上游降噪用的两个量：x 亮度的和，y 亮度平方的和。已落地，换降噪器时腾出来
 const FILM_LEGACY_EMIT: u32 = 4u;     // 上游 `render --signals` 的两组：相机直接看到的光；
 const FILM_LEGACY_SPEC: u32 = 5u;     // 首次命中处的高光部分。已落地（只在开了 --signals 时写），以后腾出来
 const FILM_AUX_DATA: u32 = 6u;        // 辅助样本覆盖写一次：x 深度，y 实体编号（存成浮点数值，小于 2^24），zw 运动矢量。已定义
 const FILM_AUX_NORMAL: u32 = 7u;      // 辅助样本覆盖写一次：xyz 法线（相机空间，长度 1）。已定义
-                                      // 第 8、9 格预留
+const FILM_AUX_HIT: u32 = 8u;         // 辅助样本覆盖写一次：xyz 命中点（世界坐标），w 物体表下标加 1（存成浮点数值；没打到：0）。
+                                      // 宿主拿它求 motion（main.rs `write_passes`）。已落地
+                                      // 第 9 格预留
 const FILM_FIXED: u32 = 10u;          // 固定部分的长度。只用来与 Rust 一侧对数；内核读的是 P.film.film_lightgroup_first
 
 // 「不属于任何灯组」的槽位
@@ -124,7 +126,7 @@ struct SampleLegacy {
 struct SampleResult {
     alpha: f32,                     // 这个样本的不透明度：背景对相机不可见、相机射线又没打到表面时 0，否则 1。已落地
     L: vec3<f32>,                   // 颜色：这条路径上各次贡献之和。只由 film_add_light 加。已落地
-    albedo: vec3<f32>,              // 降噪用的反照率与法线（上游的口径）。已落地
+    albedo: vec3<f32>,              // 降噪用的反照率与法线（反照率照 Cycles，法线世界空间，见 FILM_DENOISE_*）。已落地
     normal: vec3<f32>,
     legacy: SampleLegacy,
 };
@@ -138,7 +140,7 @@ fn film_pixel_first() -> u32 { return state.render_pixel_index * P.film.film_str
 // 路径上的一次贡献（已乘通量、已夹取）：加进这个样本的颜色；`lightgroup` 不是 LIGHTGROUP_NONE 时，同一个值直接加进
 // film 里的那个灯组。每一次贡献调一次。`bounce`：这次贡献出在路径的第几个顶点（以后按它分直接光与间接光的夹取上限）。
 // 现在各处传的都是 LIGHTGROUP_NONE，而且一次调用里还是几盏灯的和：把算灯的函数改成逐盏调用、带上灯组槽位，
-// 是做灯的人的活；夹取现在还留在调用处（上游的亮度夹取）。
+// 是做灯的人的活。夹取在调用处：上游的亮度夹取，编译开关 sample_clamp 的变体里再经 film_clamp_contribution（Cycles 的口径）。
 // 一个像素一条线程，直接加没有竞争。非有限的值不进灯组（颜色那边在样本结束时整个样本一起查）。
 fn film_add_light(L: vec3<f32>, bounce: u32, lightgroup: u32) {
     film_sample.L += L;
@@ -148,12 +150,27 @@ fn film_add_light(L: vec3<f32>, bounce: u32, lightgroup: u32) {
     }
 }
 
+// 北冥：照 Cycles 的口径夹取路径上的一次贡献（../../shaders/imaging.wgsl 的 film_clamp_light），每次 film_add_light 之前调。
+// bounce 照 Cycles 各调用处的口径：直接光（阴影射线）是着色点所在的顶点号，路上找到的发光、背景、雾是那一段射线的顶点号
+// 减 1（相机射线是 -1）；所以相机看到的、第一次弹射之后打到的发光都算直接光。两个上限是 Cycles 内核的口径（用户值乘 3，
+// render-pack 照命令行写），是 0 的那一个不夹（Cycles 在那里写 FLT_MAX）。只在编译开关 sample_clamp 的变体里调（两个上限
+// 有一个不是 0 时 src/gpu.rs 打开它）；没有它时只有调用处上游的亮度夹取 P.misc.x。
+fn film_clamp_contribution(L: vec3<f32>, bounce: i32) -> vec3<f32> {
+    let direct = P.integrator.sample_clamp_direct;
+    let indirect = P.integrator.sample_clamp_indirect;
+    return film_clamp_light(L, bounce, select(direct, 3.4028235e38, direct == 0.0), select(indirect, 3.4028235e38, indirect == 0.0));
+}
+
+// 北冥：像素滤波表的第 i 个数（../../shaders/imaging.wgsl 的 filter_table_read 调它）：表在全局参数的 filter_table 一块
+fn filter_table_value(i: i32) -> f32 { return P.filter_table.table[u32(i) >> 2u][u32(i) & 3u]; }
+
 // 辅助样本：过像素中心的单独一条射线看到的深度、实体编号、运动矢量与法线，每个像素覆盖写一次，不做平均。
 struct AuxSample {
     depth: f32,                     // 相机 Z 方向的平面深度；什么都没打到：1e10
     object_id: u32,                 // 实体编号（小于 2^24），没打到或打到的不属于任何实体：0
     motion: vec2<f32>,              // 运动矢量
     normal: vec3<f32>,              // 法线（相机空间，长度 1）；没打到：0
+    hit: vec4<f32>,                 // 北冥：xyz 命中点（世界坐标），w 物体表下标加 1；没打到：全 0
 };
 
 // 写辅助样本。辅助那一趟调度（入口 aux_sample，integrator.wgsl）调它。
@@ -162,6 +179,7 @@ fn film_write_aux(aux: AuxSample) {
     let b = film_pixel_first();
     film[b + FILM_AUX_DATA] = vec4<f32>(aux.depth, f32(aux.object_id), aux.motion);
     film[b + FILM_AUX_NORMAL] = vec4<f32>(aux.normal, 0.0);
+    film[b + FILM_AUX_HIT] = aux.hit;
 }
 
 // 样本结束时写其余通道（颜色、样本数、降噪用的反照率与法线、上游的几格）。每个样本调一次。

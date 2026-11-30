@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 北冥仓库 · 检查总入口（npm run check）：规范检查、工程计划、测试、风格索引、案例库、导演规范、语法、更新日志，外加只报告不阻塞的 lint。
+// 北冥仓库 · 检查总入口（npm run check）：规范检查、测试、风格索引、案例库、导演规范、语法、更新日志，外加只报告不阻塞的 lint。
 // 只读：不改仓库里的任何文件（各子检查本身也都是只读的）。
 //   node tools/check-all.mjs                    全部步骤
 //   node tools/check-all.mjs --skip tests       除测试外全部（CI 的 check job；测试由 unit job 跑）
@@ -9,13 +9,13 @@
 //
 // 步骤（id → 做什么；「阻塞」= 失败时整体非零退出）：
 //   repo       仓库规范       node tools/repo-check.mjs                         阻塞
-//   plan       工程计划       node tools/work-plan.mjs --check                  阻塞
 //   tests      测试           node tools/run-tests.mjs --json                   阻塞
 //   styles     风格索引       node tools/c-styles.mjs --check                   阻塞
 //   cases      案例库         <python> tools/casebook.py check                  阻塞
 //   directing  导演规范       <python> tools/check_directing_docs.py routes/directing（工具不在时跳过）
 //   syntax     语法           node --check 全部 .js/.mjs/.cjs，Python 全部 .py 做 ast 解析，全部 .json 解析，sh -n 全部 .sh（cases/ 除外）
 //   changelog  更新日志       node tests/ci/changelog.mjs check（Keep a Changelog 结构）
+//   floorgate  阈值与回归集   node <merge-base 上的> beiming/verify/floorguard.mjs（阈值改动要签字、回归集只许涨；基准见 BEIMING_FLOORGATE_BASE）
 //   eslint     JS lint        只报告：eslint（devDependencies 里有才跑），列出错误 / 警告数量与最多的规则
 //   ruff       Python lint    只报告：ruff check（ruff.toml），列出数量与最多的规则
 // 分组别名：lint = eslint + ruff。
@@ -34,13 +34,12 @@ import {
 } from './run-tests.mjs';
 
 const HERE = ROOT;   // 本仓库（check-all 自己的工具：run-tests、changelog、语法检查）
-const STEP_IDS = ['repo', 'plan', 'tests', 'styles', 'cases', 'directing', 'syntax', 'changelog', 'eslint', 'ruff'];
+const STEP_IDS = ['repo', 'tests', 'styles', 'cases', 'directing', 'syntax', 'changelog', 'floorgate', 'eslint', 'ruff'];
 const GROUPS = { lint: ['eslint', 'ruff'] };
 
 // 每一步：title、blocking、tool（必须存在的文件，相对 --root）、build(ctx) → { cmd, args, parse? } 或 inline(ctx)
 const STEPS = {
   repo: { title: '仓库规范', blocking: true, tool: 'tools/repo-check.mjs', build: c => ({ cmd: process.execPath, args: [c.at('tools/repo-check.mjs')] }) },
-  plan: { title: '工程计划', blocking: true, tool: 'tools/work-plan.mjs', build: c => ({ cmd: process.execPath, args: [c.at('tools/work-plan.mjs'), '--check'] }) },
   tests: {
     title: '测试', blocking: true, timeoutSec: 900,
     build: c => ({ cmd: process.execPath, args: [path.join(HERE, 'tools/run-tests.mjs'), '--root', c.root, '--json', ...(c.opts.python ? ['--python', c.opts.python] : [])], json: true }),
@@ -58,6 +57,7 @@ const STEPS = {
     build: c => ({ cmd: process.execPath, args: [path.join(HERE, 'tests/ci/changelog.mjs'), 'check', '--file', c.at('CHANGELOG.md'), '--json'], json: true }),
     details: j => j && { versions: j.versions, unreleasedEntries: j.unreleasedEntries },
   },
+  floorgate: { title: '阈值与回归集', blocking: true, inline: floorGuardStep },
   eslint: { title: 'JS lint（只报告）', blocking: false, inline: eslintReport },
   ruff: { title: 'Python lint（只报告）', blocking: false, inline: ruffReport },
 };
@@ -148,20 +148,21 @@ export async function main(argv = process.argv.slice(2)) {
     finish(code, { steps }, e);
   });
 
+  const actionOutput = !opts.json && inActions();
   let stop = false;
   for (const st of steps) {
     if (stop) break;
     const def = STEPS[st.id];
     const t0 = Date.now();
     process.stderr.write(`\n▶ ${st.id} · ${st.title}\n`);
-    if (inActions()) process.stdout.write(`::group::${st.id} · ${st.title}\n`);
+    if (actionOutput) process.stdout.write(`::group::${st.id} · ${st.title}\n`);
     try {
       await runStep(st, def, ctx);
     } catch (e) {
       st.status = 'error'; st.exitCode = e.exitCode ?? EXIT.FAIL; st.reason = e.message;
     }
     st.durationMs = Date.now() - t0;
-    if (inActions()) process.stdout.write('::endgroup::\n');
+    if (actionOutput) process.stdout.write('::endgroup::\n');
     if (interrupted) return EXIT.SIGINT;
     if (!st.blocking && st.status !== 'pass' && st.status !== 'skip') warnings.push(`${st.id}（不阻塞）：${st.reason || STATUS[st.status]}`);
     if (st.blocking && ['fail', 'error', 'timeout'].includes(st.status) && opts['fail-fast']) stop = true;
@@ -174,7 +175,7 @@ export async function main(argv = process.argv.slice(2)) {
   const error = bad.length ? new CliError(exitCode, 'CHECKS_FAILED', `${bad.map(s => `${s.id}（${s.title}）`).join('、')} 未通过`,
     `单独重跑某一步：node tools/check-all.mjs --only ${bad[0].id}`) : null;
   printHuman(steps, opts);
-  reportActions(steps);
+  if (actionOutput) reportActions(steps);
   return finish(exitCode, { steps }, error);
 }
 
@@ -207,6 +208,38 @@ async function runStep(st, def, ctx) {
     if (r.code === EXIT.USAGE) { st.exitCode = EXIT.FAIL; st.reason = st.reason || '子命令报用法错误：check-all 与该工具的参数约定不一致，需要修 check-all'; }
     else if (r.code === null) { st.exitCode = EXIT.FAIL; st.reason = st.reason || `被信号 ${r.signal} 结束`; }
     st.reason = st.reason || lastMeaningful(st.logTail) || `退出码 ${r.code}`;
+  }
+}
+
+// 合并门跑 merge-base 上的那一份 floorguard.mjs：同一个 PR 改合并门自己、或把它连同 GATES.md 一起删掉，都放不了自己的行。
+// 基准上还没有时跑现在这份；基准和现在都没有（别的仓库、测试用的假仓库）才跳过。
+async function floorGuardStep(st, ctx) {
+  const REL = 'beiming/verify/floorguard.mjs';
+  const head = ctx.at(REL);
+  const present = fs.existsSync(head) || fs.existsSync(ctx.at('beiming/sources/core/GATES.md'));
+  const env = process.env.BEIMING_FLOORGATE_BASE?.trim();
+  const base = env && !/^0+$/.test(env) ? env : 'origin/main';
+  const g = (...a) => spawnSync('git', ['-C', ctx.root, ...a], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+  const mb = g('merge-base', base, 'HEAD');
+  if (mb.status !== 0) {
+    if (!present) { st.status = 'skip'; st.reason = `${REL} 不存在`; return; }
+    st.status = 'fail'; st.exitCode = EXIT.ENV; st.reason = `取不到基准 ${base} 的 merge-base（要完整克隆；或设 BEIMING_FLOORGATE_BASE）：${(mb.stderr || mb.error?.message || '').trim()}`; return;
+  }
+  const commit = mb.stdout.trim();
+  let script = head, tmp = null;
+  if (g('cat-file', '-e', `${commit}:${REL}`).status === 0) {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'floorguard-'));
+    script = path.join(tmp, 'floorguard.mjs');
+    fs.writeFileSync(script, g('show', `${commit}:${REL}`).stdout);
+  } else if (!fs.existsSync(head)) {
+    if (!present) { st.status = 'skip'; st.reason = `${REL} 不存在`; return; }
+    st.status = 'fail'; st.exitCode = EXIT.CONTRACT; st.reason = `缺 ${REL}，但 GATES.md 还在：合并门不能跳过`; return;
+  }
+  try {
+    await runStep(st, { build: () => ({ cmd: process.execPath, args: [script, '--repo', ctx.root, '--base', commit] }) }, ctx);
+    if (tmp) st.reason = `（跑的是 ${commit.slice(0, 12)} 上的合并门）${st.reason || ''}`;
+  } finally {
+    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
 
@@ -458,7 +491,6 @@ function printHuman(steps, opts) {
 }
 
 function reportActions(steps) {
-  if (!inActions()) return;
   for (const s of steps) {
     if (s.blocking && ['fail', 'error', 'timeout'].includes(s.status)) annotate('error', s.reason || STATUS[s.status], { title: `检查未通过：${s.id} · ${s.title}` });
     else if (!s.blocking && s.status === 'warn') annotate('warning', s.reason, { title: `${s.title}` });

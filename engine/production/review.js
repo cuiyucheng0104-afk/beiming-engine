@@ -1,7 +1,7 @@
 // 北冥引擎 · 创作闸门的审片记录（决策 D08）：films/<名>/review/<闸>-<日期>[-n].json，一条记录一个文件，只增不改；
 // 另认 films/<名>/review/waivers.json（{ "waivers": [ 豁免记录… ] }，给命令行之外录入的豁免用，每条按 decision = waive 校验）。
 // 字段与验收题库 H6 对齐（tools/eval/lib/review.mjs）：gate、decision、quote（用户原话，逐字）、source（出处）、at（写记录的时间）。
-// 三道阻断闸 look（风格关键帧）→ animatic（动态预演）→ final（终渲成片），另有只记录、不阻断的 structure（导演方法 ⛔1 结构确认）。
+// 可选 deliveryMode=review 的三道人工闸 look（风格关键帧）→ animatic（动态预演）→ final（终渲成片），另有只记录、不阻断的 structure（导演方法 ⛔1 结构确认）。
 // 对应 routes/directing/DIRECTING.md 的关口：⛔1 = structure、⛔2 = look、⛔3 = animatic、⛔4 = final。
 //
 // 规则（validateReview 逐条检查，不合格的记录在状态计算里当作不存在）：
@@ -21,7 +21,7 @@
 //   gateVerdict(records, gate, film)   某道闸的当前结论：approved / waived / rejected / stale / missing，附依据记录
 //   validateCreativeAcceptance(c)      RenderResult.creativeAcceptance 的 v2 规则：accepted 至少要一条人工认可（带原话与出处）
 //   常量：GATES、RECORD_GATES、DECISIONS、REVIEWER_KINDS、SOURCE_KINDS、RUBRIC_DIMENSIONS、VETOES、ISSUE_LAYERS、ISSUE_PRIORITIES
-// 评分维度与一票否决项的含义见 docs/creative-review/RUBRIC.md（两边的 id 由测试保持一致）。
+// 评分维度与一票否决项的含义见 docs/creative-review/SCORING-GUIDE.md（两边的 id 由测试保持一致）。
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { normalizeRelativePath, validateCreativeAcceptance as validateCreativeContract } from './project.js';
@@ -147,7 +147,7 @@ export function validateReview(record, { film = null } = {}) {
     if (!isObj(record.scores)) err('review-scores', 'scores', 'scores 是 { 维度 id: 1–10 }');
     else for (const [k, v] of Object.entries(record.scores)) {
       if (!Object.hasOwn(RUBRIC_DIMENSIONS, k)) err('review-scores', `scores.${k}`, `没有评分维度 ${k}；可用：${Object.keys(RUBRIC_DIMENSIONS).join(' / ')}`);
-      else if (!(Number.isInteger(v) && v >= 1 && v <= 10)) err('review-scores', `scores.${k}`, '分数是 1–10 的整数（锚点见 docs/creative-review/RUBRIC.md）');
+      else if (!(Number.isInteger(v) && v >= 1 && v <= 10)) err('review-scores', `scores.${k}`, '分数是 1–10 的整数（锚点见 docs/creative-review/SCORING-GUIDE.md）');
     }
   }
   if (record.vetoes !== undefined) {
