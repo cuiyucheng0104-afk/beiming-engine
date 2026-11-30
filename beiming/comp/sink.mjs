@@ -11,12 +11,13 @@ const failure = (message) => new CompError('failure.ffmpeg', message);
 // 拼接进程读 stdout，编码进程写 stdin。close 意味着进程和管道均已回收。
 export function startPipe(bin, args, direction, controller, timeoutMs = 600000, expectedFrames) {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) throw bad('timeoutMs 超出定时器范围');
+  if (controller.signal.aborted) throw controller.signal.reason;
   const input = direction === 'write';
   const spilled = spillFilter(input ? [...args, '-progress', 'pipe:1'] : args);
   let child;
   try {
     child = spawn(bin, spilled.args, { stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true });
-  } catch (e) { spilled.cleanup(); throw e; }
+  } catch (e) { spilled.cleanup(); throw CompError.toolUnavailable(String(bin), e); }
   let progress = '';
   if (input) child.stdout.setEncoding('utf8').on('data', (s) => { progress = (progress + s).slice(-4096); });
   const stream = input ? child.stdin : child.stdout;

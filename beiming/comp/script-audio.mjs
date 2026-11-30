@@ -2,7 +2,7 @@
 // 自包含解析 Python 解释器，不经 shell 启动未修改的 .py 声音脚本（传 --events / --out 与 BEIMING_* 环境变量），
 // 校验产出的 48 kHz WAV（声道、有限样本、与片长帧数一致）及可选伴随产物（report.json、stems/*.wav）。
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
@@ -270,10 +270,7 @@ function parseWavHeader(buf) {
 }
 
 function makeTempFilePath(dir) {
-  return join(
-    dir,
-    `.beiming-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-  );
+  return join(dir, `.beiming-tmp-${randomUUID()}`);
 }
 
 /**
@@ -614,24 +611,24 @@ export function runAudioScript(opts) {
         for (const { name, bytes } of stagedStemEntries) {
           const destStem = join(targetStemsDir, name);
           const tmpStem = makeTempFilePath(targetStemsDir);
-          writeFileSync(tmpStem, bytes);
           pendingRenames.push([tmpStem, destStem]);
+          writeFileSync(tmpStem, bytes);
           stems.push(destStem);
         }
       }
       if (reportBytesToPublish !== null) {
         const tmpReport = makeTempFilePath(outDir);
-        writeFileSync(tmpReport, reportBytesToPublish);
         pendingRenames.push([tmpReport, targetReportPath]);
+        writeFileSync(tmpReport, reportBytesToPublish);
       }
       if (!externalEventsPath) {
         const tmpEvents = makeTempFilePath(workDir);
-        writeFileSync(tmpEvents, eventsBytes);
         pendingRenames.push([tmpEvents, publishedEventsPath]);
+        writeFileSync(tmpEvents, eventsBytes);
       }
       const tmpWav = makeTempFilePath(outDir);
-      writeFileSync(tmpWav, wavBytes.subarray(0, fmt.riffEnd));
       pendingRenames.push([tmpWav, outWavPath]);
+      writeFileSync(tmpWav, wavBytes.subarray(0, fmt.riffEnd));
 
       for (const [tmpPath, destPath] of pendingRenames) {
         renameSync(tmpPath, destPath);

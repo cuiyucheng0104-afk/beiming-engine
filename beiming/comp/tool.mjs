@@ -35,10 +35,18 @@ const FILTER_INLINE_MAX = 8192;
 /** 参数里过长的 -filter_complex 换成文件。返回 { args, cleanup }；没换时 cleanup 什么都不做 */
 export function spillFilter(args) {
   const i = args.indexOf('-filter_complex');
-  if (i < 0 || String(args[i + 1]).length <= FILTER_INLINE_MAX) return { args, cleanup() {} };
+  if (i < 0 || i + 1 >= args.length) return { args, cleanup() {} };
+  const text = String(args[i + 1]);
+  if (text.length <= FILTER_INLINE_MAX) return { args, cleanup() {} };
   const dir = mkdtempSync(join(tmpdir(), 'beiming-filter-'));
-  writeFileSync(join(dir, 'graph.txt'), args[i + 1]);
-  return { args: [...args.slice(0, i), '-/filter_complex', join(dir, 'graph.txt'), ...args.slice(i + 2)], cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  const file = join(dir, 'graph.txt');
+  try {
+    writeFileSync(file, text);
+  } catch (e) {
+    rmSync(dir, { recursive: true, force: true });
+    throw e;
+  }
+  return { args: [...args.slice(0, i), '-/filter_complex', file, ...args.slice(i + 2)], cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 /**
@@ -54,16 +62,19 @@ export function runTool(bin, args, { cwd, input, timeoutMs = DEFAULT_TIMEOUT_MS,
       cwd, input, shell: false, windowsHide: true, timeout: timeoutMs, killSignal: 'SIGKILL',
       maxBuffer: 1 << 30, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
+  } catch (e) {
+    throw CompError.toolUnavailable(String(bin), e, what);
   } finally { spilled.cleanup(); }
   const stderr = r.stderr ? r.stderr.toString('utf8') : '';
   if (r.error?.code === 'ETIMEDOUT') throw CompError.toolTimeout(what, timeoutMs);
+  if (r.error?.code === 'ENOBUFS') throw new CompError('failure.ffmpeg', `${what}：${bin} 输出超过缓冲区上限`);
   if (r.error) throw CompError.toolUnavailable(bin, r.error, what);
   if (r.status !== 0) throw new CompError('failure.ffmpeg', `${what}：${bin} 退出码 ${r.status ?? r.signal}：${stderr.trim().split('\n').slice(-3).join(' | ')}`);
   return { stdout: r.stdout ?? Buffer.alloc(0), stderr };
 }
 
-/** 滤镜选项值的两级转义（先选项级 \ ' :，再滤镜图级 \ ' [ ] , ;），路径里有空格、冒号、逗号、引号都能原样传给 ffmpeg */
+/** 滤镜选项值的两级转义（先选项级 \ ' : = 与空白，再滤镜图级 \ ' [ ] , ; 与空白），路径里有空格、冒号、逗号、引号都能原样传给 ffmpeg */
 export function escapeFilterValue(value) {
-  const level1 = String(value).replace(/[\\':]/g, (c) => `\\${c}`);
-  return level1.replace(/[\\'[\],;]/g, (c) => `\\${c}`);
+  const level1 = String(value).replace(/[\\':= \t\r\n]/g, (c) => `\\${c}`);
+  return level1.replace(/[\\'[\],; \t\r\n]/g, (c) => `\\${c}`);
 }
