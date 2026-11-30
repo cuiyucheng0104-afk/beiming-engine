@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { renderInfo, designFit, shotTable, normalizeTexts } from '../../engine/stage/film.js';
 import { aimCamera, project, screenAnchor } from '../../engine/stage/camera.js';
+import { wireOutlines } from '../../engine/stage/outline.js';
+import { loadPlates } from '../../engine/stage/plates.js';
 
 const shot = (name = 's') => ({ name, scene: {}, camera: {}, update() {}, look: () => ({}) });
 
@@ -156,4 +158,86 @@ test('camera.screenAnchor：屏幕位置与 project 一致，尺度按距离反�
   assert.ok(Math.abs(screenAnchor(cam, 1920, 1080, p, 2).s / a.s - 2) < 1e-6, 'span 线性');
   assert.throws(() => screenAnchor(cam, 1920, 1080, new THREE.Vector3(0, 2, 40)), RangeError);
   assert.throws(() => screenAnchor(cam, 1920, 1080, p, 0), TypeError);
+});
+
+test('wireOutlines：保留网格已有的 outlineVertex，不覆写自定义描边顶点或离屏节点', () => {
+  const root = new THREE.Group();
+  const makeToonMat = () => {
+    const mat = new THREE.MeshBasicMaterial();
+    mat.userData.toonOpts = { vertexPars: 'uniform float uT;\n', vertexMainStart: '/* start */', vertexBegin: 'transformed.y += uT;' };
+    mat.userData.toon = { uT: { value: 1 } };
+    return mat;
+  };
+  // 已有自定义 outlineVertex（如 modeHooks 产物）
+  const customOv = { head: 'uniform float uCustom;\n', body: 'transformed.x += uCustom;', uniforms: { uCustom: { value: 2 } } };
+  const mCustom = new THREE.Mesh(new THREE.BoxGeometry(), makeToonMat());
+  mCustom.userData = { outline: true, outlineId: 1, outlineWeight: 1.5, outlineVertex: customOv };
+  // 已有离屏 TSL outlineVertex
+  const tslOv = { tsl: () => null };
+  const mTsl = new THREE.Mesh(new THREE.BoxGeometry(), makeToonMat());
+  mTsl.userData = { outline: true, outlineId: 2, outlineVertex: tslOv };
+  // 尚未设置 outlineVertex：应按材质 toonOpts 补齐
+  const mPlain = new THREE.Mesh(new THREE.BoxGeometry(), makeToonMat());
+  mPlain.userData = { outline: true, outlineId: 3 };
+  root.add(mCustom, mTsl, mPlain);
+
+  wireOutlines(root, { alpha: 0.6, group: { 1: 'hero' } });
+
+  assert.equal(mCustom.userData.outlineVertex, customOv, '保留已有的自定义 outlineVertex');
+  assert.equal(mTsl.userData.outlineVertex, tslOv, '保留已有的离屏 tsl outlineVertex');
+  assert.equal(mCustom.userData.outlineAlpha, 0.6);
+  assert.equal(mCustom.userData.outlineWidth, 1.5);
+  assert.equal(mCustom.userData.outlineGroup, 'hero');
+  assert.equal(mPlain.userData.outlineVertex.head, 'uniform float uT;\n', '未预设时从 toonOpts 生成');
+  assert.equal(mPlain.userData.outlineVertex.body, '/* start */\ntransformed.y += uT;');
+  assert.equal(mPlain.userData.outlineVertex.uniforms, mPlain.material.userData.toon);
+});
+
+test('loadPlates：检查 plates.json 响应状态并按 dir 与 file 拼接贴图路径', async () => {
+  const origFetch = globalThis.fetch;
+  const origLoadAsync = THREE.TextureLoader.prototype.loadAsync;
+  try {
+    // 1) HTTP 失败响应不能静默吞掉
+    globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({ plates: [] }) });
+    await assert.rejects(
+      () => loadPlates([], { dir: '../../assets/plates' }),
+      /404|plates\.json/,
+      'plates.json 响应非 ok 时报错',
+    );
+
+    // 2) 按 dir + file 加载：不忽略 dir，且省略可选 url 时正常拼接
+    const fetched = [];
+    const loaded = [];
+    globalThis.fetch = async url => {
+      fetched.push(url);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          plates: [
+            { name: 'sky', file: 'sky.png', url: './assets/plates/sky.png' },
+            { name: 'cloud', file: 'cloud.png' },
+          ],
+        }),
+      };
+    };
+    THREE.TextureLoader.prototype.loadAsync = async function (url) {
+      loaded.push(url);
+      return new THREE.Texture();
+    };
+
+    const res = await loadPlates(['sky', 'cloud', 'extra'], { dir: '../../assets/plates/', linear: ['cloud'] });
+    assert.deepEqual(fetched, ['../../assets/plates/plates.json']);
+    assert.deepEqual(loaded, [
+      '../../assets/plates/sky.png',
+      '../../assets/plates/cloud.png',
+      '../../assets/plates/extra.png',
+    ]);
+    assert.equal(res.tex.sky.colorSpace, THREE.SRGBColorSpace);
+    assert.equal(res.tex.cloud.colorSpace, THREE.NoColorSpace);
+    assert.equal(res.meta.sky.file, 'sky.png');
+  } finally {
+    globalThis.fetch = origFetch;
+    THREE.TextureLoader.prototype.loadAsync = origLoadAsync;
+  }
 });

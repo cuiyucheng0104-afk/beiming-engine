@@ -126,7 +126,14 @@ export function brushOutline(points, {
   if (!ENTRIES.includes(entry)) throw new TypeError(`brushOutline：entry 只能是 ${ENTRIES.join(' / ')}，收到 ${JSON.stringify(entry)}`);
   if (!EXITS.includes(exit)) throw new TypeError(`brushOutline：exit 只能是 ${EXITS.join(' / ')}，收到 ${JSON.stringify(exit)}`);
   if (!(size > 0)) throw new TypeError(`brushOutline：size 要是正数，收到 ${size}`);
+  if (spacing !== undefined && !(typeof spacing === 'number' && Number.isFinite(spacing) && spacing > 0)) {
+    throw new TypeError(`brushOutline：spacing 要是有限正数，收到 ${JSON.stringify(spacing)}`);
+  }
   if (!points.length) return { outline: [], spine: [], length: 0 };
+  const singlePoint = p => {
+    const r = radius(size, thinning, p[2]);
+    return { outline: circle(p[0], p[1], r), spine: [{ x: p[0], y: p[1], r, rl: r, rr: r, s: 0, nx: 0, ny: -1 }], length: 0 };
+  };
   // 1) 迟滞平滑（与 inkStroke 同一套系数），末点落在最后一个输入点上
   const k = 0.15 + 0.85 * (1 - streamline);
   const P = [];
@@ -140,10 +147,7 @@ export function brushOutline(points, {
   const lastIn = points[points.length - 1], tail = P[P.length - 1];
   if (Math.hypot(lastIn[0] - tail[0], lastIn[1] - tail[1]) < 1e-3) { tail[0] = lastIn[0]; tail[1] = lastIn[1]; }
   else P.push([lastIn[0], lastIn[1], lastIn[2] ?? 0.5]);
-  if (P.length === 1) {
-    const r = radius(size, thinning, P[0][2]);
-    return { outline: circle(P[0][0], P[0][1], r), spine: [{ x: P[0][0], y: P[0][1], r, rl: r, rr: r, s: 0, nx: 0, ny: -1 }], length: 0 };
-  }
+  if (P.length === 1) return singlePoint(P[0]);
   // 2) 按弧长等距重采样（笔压线性插值）
   const step = spacing ?? Math.max(0.75, size / 6);
   const Q = [P[0].slice()];
@@ -156,6 +160,7 @@ export function brushOutline(points, {
   }
   const end = P[P.length - 1], qEnd = Q[Q.length - 1];
   if (Math.hypot(end[0] - qEnd[0], end[1] - qEnd[1]) > step * 0.25) Q.push(end.slice()); else { qEnd[0] = end[0]; qEnd[1] = end[1]; }
+  if (Q.length === 1) return singlePoint(Q[0]);
   const n = Q.length;
   const S = [0];
   for (let i = 1; i < n; i++) S.push(S[i - 1] + Math.hypot(Q[i][0] - Q[i - 1][0], Q[i][1] - Q[i - 1][1]));
