@@ -512,8 +512,8 @@ def run_check(film_dir, *, tol_ms=None, grid=None, silences=None, quiet_db=None,
                 raise CliError('usage.silence-unknown', f'节拍表里没有段落 {sid}', hint=f'可用：{"、".join(tempo.by_id)}')
             S = tempo.by_id[sid]
             if not breath:
-                last = not math.isfinite(S['t1'])       # 末段没写结束时间：查到混音末尾（时间表的片长可能是旧的）；后面没有下一段，不留收尾 20 毫秒
-                t1 = len(mono) / sr if last else S['t1']
+                last = not math.isfinite(S['t1'])       # 末段没写结束时间：查到成片末尾（封装按画面长度截混音）；后面没有下一段，不留收尾 20 毫秒
+                t1 = min([len(mono) / sr] + ([film['frameCount'] / film['fps']] if film else [])) if last else S['t1']
                 a, b = S['t0'] + .3, t1 if last else t1 - .02
                 inside = [n for n in notes if S['t0'] <= n < S['t1'] - 1e-6]
                 sil = rms_db(a, b)

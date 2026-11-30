@@ -195,45 +195,31 @@ class Errors(unittest.TestCase):
         r, env = voice('build', self.td, '--provider', 'synthetic')
         self.assertEqual(r.returncode, 0, r.stderr[-800:])
 
-    def test_provider_override_same_provider_keeps_config(self):
-        """--provider 写的就是说话人自己绑定的服务：照原配置合成（命令、音色、模型、参数都在），和不写 --provider 用同一份缓存"""
-        meta_path = os.path.join(self.td, 'cmd_meta.json')
-        stub = ('import json, sys, numpy as np, soundfile as sf; out, meta, voice_id, rate = sys.argv[1:5]; '
-                'sf.write(out, 0.25 * np.sin(2 * np.pi * 220.0 * np.arange(24000) / 48000.0), 48000, subtype="PCM_16"); '
-                'open(meta, "w", encoding="utf-8").write(json.dumps(dict(voice=voice_id, rate=rate)))')
-        dialogue(self.td, lines=[{'id': 'A', 'speaker': 'narrator', 'text': '北冥有鱼。', 'at': 12}],
-                 speakers={'narrator': {'provider': 'command', 'voice': 'local_zh', 'model': 'stub-v1',
-                                        'params': {'argv': [sys.executable, '-c', stub, '{out}', meta_path, '{voice}', '{rate}'], 'rate': 185}}})
-        row = DL.build(self.td, provider='command', log=lambda *_: None)['lines'][0]
-        self.assertEqual((row['provider']['voice'], row['provider']['model'], row['provider']['params']['rate']), ('local_zh', 'stub-v1', 185))
-        self.assertEqual(H.read_json(meta_path), {'voice': 'local_zh', 'rate': '185'})
-        again = DL.build(self.td, log=lambda *_: None)
-        self.assertEqual((again['cache'], again['lines'][0]['key']), ({'hit': 1, 'miss': 0}, row['key']))
-
-    def test_provider_override_never_guesses_a_voice(self):
-        """说话人没绑定 --provider 写的服务：一句都不合成就停下并提示怎么绑；角色名不当音色，也不换成默认音色"""
+    def test_provider_override_is_synthetic_only(self):
+        """真实配音只认 dialogue.json 里绑定的：--provider 写真实服务（哪怕就是说话人绑定的那个）一句都不合成就停下，并提示怎么绑"""
         seen = []
 
-        class FakeSay(PV.Provider):
-            name = 'say'
-            defaults = {'voice': 'Tingting', 'model': 'stub-say'}
-
+        class Spy(PV.Provider):
             def synth(self, text, workdir):
-                seen.append(self.voice)
+                seen.append((self.name, self.voice))
                 return PV.get('synthetic', 'narrator').synth(text, workdir)
 
         dialogue(self.td, lines=[{'id': 'A', 'speaker': 'girl', 'text': '其名为鲲。', 'at': 12}, {'id': 'B', 'speaker': 'Meijia', 'text': '北冥有鱼。', 'at': 96}],
-                 speakers={'girl': {'provider': 'say', 'voice': 'Meijia'}, 'Meijia': {'provider': 'minimax', 'voice': 'Robot_Armor'}})
-        with mock.patch.dict(PV.PROVIDERS, {'say': FakeSay}):
-            with self.assertRaises(DL.DialogueError) as cm:
-                DL.build(self.td, provider='say', log=lambda *_: None)
-        self.assertEqual(cm.exception.code, 'usage.voice-provider-unbound')
-        self.assertIn('Meijia', cm.exception.message)
-        self.assertNotIn('girl', cm.exception.message)
-        self.assertIn('speakers', cm.exception.hint)
-        self.assertEqual(seen, [], '绑定了 say 的那句也不该先合成')
-        r, env = voice('build', self.td, '--provider', 'edge')
-        self.assertEqual((r.returncode, env['error']['code']), (2, 'usage.voice-provider-unbound'), r.stderr[-800:])
+                 speakers={'girl': {'provider': 'say', 'voice': 'Meijia'}, 'Meijia': {'provider': 'minimax'}})
+        real = [n for n in PV.PROVIDERS if n != 'synthetic']
+        with mock.patch.dict(PV.PROVIDERS, {n: type(n, (Spy,), {'name': n}) for n in real}):
+            for name in real:
+                with self.assertRaises(DL.DialogueError) as cm:
+                    DL.build(self.td, provider=name, log=lambda *_: None)
+                self.assertEqual(cm.exception.code, 'usage.voice-provider-override', name)
+                self.assertIn('speakers', cm.exception.hint)
+        self.assertEqual(seen, [])
+        r, env = voice('build', self.td, '--provider', 'minimax')
+        self.assertEqual((r.returncode, env['error']['code']), (2, 'usage.voice-provider-override'), r.stderr[-800:])
+        self.assertIn('dialogue.json', env['error']['hint'])
+        if shutil.which('node'):
+            r = H.run(['node', 'tools/audio/voice.mjs', 'build', self.td, '--provider', 'minimax', '--json'], PYTHON=sys.executable)
+            self.assertEqual((r.returncode, H.envelope(r)['error']['code']), (2, 'usage.voice-provider-override'), r.stderr[-800:])
 
     def test_recorded_audio_line(self):
         x = PV.get('synthetic', 'female').synth('北冥有鱼，其名为鲲。', None).audio

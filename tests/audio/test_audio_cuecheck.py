@@ -532,7 +532,7 @@ class SilenceAtFilmEnd(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.td, ignore_errors=True)
 
-    def film(self, *args, tail_db=-45.0, notes=(1.0,), b_t0=2.0, b_t1=None, pulse_ms=0, dur=4.0):
+    def film(self, *args, tail_db=-45.0, notes=(1.0,), b_t0=2.0, b_t1=None, pulse_ms=0, dur=4.0, frames=None, pad_ms=0):
         import numpy as np
         n = int(b_t0 * H.SR)
         mono = np.random.default_rng(11).standard_normal(int(4.0 * H.SR))
@@ -540,6 +540,9 @@ class SilenceAtFilmEnd(unittest.TestCase):
         mono[n:] *= 10.0 ** (tail_db / 20.0)
         if pulse_ms:
             mono[-int(pulse_ms * H.SR / 1000):] = 0.9
+        mono = np.concatenate([mono, np.full(int(pad_ms * H.SR / 1000), 0.9)])      # 混音比成片多出来的一截（封装时截掉）
+        if frames:
+            H.film_json(self.td, frames=frames, fps=FPS)
         H.write_wav(os.path.join(self.td, 'out', 'mix.wav'), np.stack([mono, mono], axis=1))
         B = {'id': 'B', 't0': b_t0, 'bpm': 120, 'meter': 4}
         if b_t1 is not None:
@@ -563,6 +566,11 @@ class SilenceAtFilmEnd(unittest.TestCase):
         self.assertEqual(self.film(dur=None)[0], 0, '时间表没写片长')
         self.assertEqual(self.film(dur=3.0)[1]['t1'], 4.0, '时间表的片长比混音短（旧的）：仍查到混音末尾')
         self.assertEqual(self.film(dur=3.0, pulse_ms=19)[0], 4, '时间表片长之后、混音里的响声会进成片')
+
+    def test_open_ended_last_section_stops_at_the_film_end(self):
+        code, sil = self.film(frames=96, pad_ms=40)
+        self.assertEqual((code, sil['t1']), (0, 4.0), '混音多出来的 40 毫秒封装时截掉，不算片尾')
+        self.assertEqual(self.film(frames=96, pad_ms=40, pulse_ms=19)[0], 4, '成片最后 19 毫秒的响声不被多出来的那截冲淡')
         self.assertEqual(self.film(notes=(1.0, 3.0))[0], 4, '段内有音符起音')
         self.assertEqual(self.film(tail_db=-12.0)[0], 4, '片尾一直很响')
         self.assertEqual(self.film(pulse_ms=19)[0], 4, '最后 19 毫秒的响声：后面没有下一段，不留收尾 20 毫秒')
