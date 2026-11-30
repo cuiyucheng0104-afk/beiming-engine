@@ -1,6 +1,6 @@
 // tools/work-plan.mjs（引擎工程待办，D06）的测试：结构与依赖、路线 id 与旧名、认领与过期、写入范围冲突的等级与 --strict、
 // 取代关系、证据与指引路径的存在性、输入里的路径（R87）、verify-diff、按 JSON 生成的任务卡与 work-breakdown.md 逐字一致（R82），
-// 以及命令行约定（--help、未知参数、--json 信封、旧名迁移提示）。
+// 以及命令行约定（--help、未知参数、--json 信封、npm 入口）。
 //   node --test tools/work-plan.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -24,7 +24,7 @@ const plan2 = tasks => ({ schemaVersion: 2, claimTtlDays: 14, tasks: tasks.map(t
 // Git for Windows 默认按 CRLF 检出：发布的文档按同一方式解析
 const readDoc = rel => readFileSync(join(ROOT, rel), 'utf8').replace(/\r\n?/g, '\n');
 const canonicalPlan = () => JSON.parse(readFileSync(join(ROOT, 'docs/routes/work-plan.json'), 'utf8'));
-const run = (args, env = {}) => spawnSync(process.execPath, [CLI, ...args], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, npm_lifecycle_event: '', ...env } });
+const run = args => spawnSync(process.execPath, [CLI, ...args], { cwd: ROOT, encoding: 'utf8' });
 const tmp = prefix => mkdtempSync(join(tmpdir(), prefix));
 
 // ───── 结构与依赖（v1 计划照样能读） ─────
@@ -212,6 +212,23 @@ test('verify-diff：基线以来的提交、未提交与未跟踪改动都算，
 
 // ───── 本仓库的计划与任务卡（R82） ─────
 
+test('归档路线入口只兼容 T20、H18 的原路径，并要求新入口文件存在', t => {
+  const root = tmp('work-plan-route-entry-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'routes'));
+  writeFileSync(join(root, 'routes', 'README.md'), '# 路线入口\n');
+  const scopeErrors = (id, scope) => {
+    const p = plan2([task(id, { writeScope: [scope], playbook: 'routes/README.md' })]);
+    return auditPlan(p, { root, strict: true }).errors.map(e => e.code);
+  };
+  for (const id of ['T20', 'H18']) assert.deepEqual(scopeErrors(id, 'ROUTES.md'), []);
+  assert.deepEqual(scopeErrors('A01', 'ROUTES.md'), ['task.scope-root']);
+  assert.deepEqual(scopeErrors('T20', 'ROUTES.md/nested'), ['task.scope-root']);
+  assert.deepEqual(scopeErrors('H18', 'OTHER.md'), ['task.scope-root']);
+  rmSync(join(root, 'routes', 'README.md'));
+  assert.ok(scopeErrors('T20', 'ROUTES.md').includes('task.scope-root'));
+});
+
 test('本仓库计划：v2、--strict 合格；登记 19 个加固工作包；T09 / T13 被 engine/native 取代；去掉 T18→T04、T20→T17', () => {
   const p = canonicalPlan();
   assert.equal(p.schemaVersion, 2);
@@ -249,6 +266,33 @@ test('任务卡生成能抓住漂移：范围、状态、证据、指引任一�
   for (const v of variants) assert.notEqual(formatCards(plan2([{ ...t, ...v }])), base, JSON.stringify(v));
 });
 
+test('2027 年查询归档仍按冻结日审计；自定义计划采用当前时间，--now 可覆盖冻结日', t => {
+  const dir = tmp('work-plan-clock-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const clock = join(dir, 'clock.cjs');
+  const future = '2027-01-01T00:00:00.000Z';
+  writeFileSync(clock, `Date.now = () => Date.parse('${future}');\n`);
+  const custom = join(dir, 'custom.json');
+  writeFileSync(custom, JSON.stringify(canonicalPlan()));
+  const query = (...args) => {
+    const r = spawnSync(process.execPath, ['--require', clock, CLI, '--json', ...args], { cwd: ROOT, encoding: 'utf8' });
+    const result = JSON.parse(r.stdout);
+    assert.equal(result.exitCode, r.status);
+    return result;
+  };
+  for (const action of ['--check', '--ready']) {
+    const result = query(action);
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.data.now, '2026-11-27T00:00:00.000Z');
+  }
+  for (const args of [['--check', '--now', future], ['--check', '--file', custom]]) {
+    const result = query(...args);
+    assert.equal(result.exitCode, 4);
+    assert.equal(result.data.now, future);
+    assert.ok(result.data.claims.some(c => c.stale));
+  }
+});
+
 // ───── 命令行 ─────
 
 test('命令行：--help 退出 0 不读计划；未知参数退出 2；--json 只输出一个对象；动作互斥', () => {
@@ -272,12 +316,19 @@ test('命令行：--help 退出 0 不读计划；未知参数退出 2；--json �
   assert.equal(run(['--verify-diff', 'Z99']).status, 2, '未知任务');
   assert.equal(run(['--base', 'HEAD']).status, 2, '--base 只和 --verify-diff 一起用');
 });
-test('旧名 npm run routes:check / routes:next 照样能用，但提示改名为 plan:*', () => {
-  const r = run(['--ready', '--json'], { npm_lifecycle_event: 'routes:next' });
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stderr, /routes:next 已改名为 npm run plan:next/);
-  assert.ok(JSON.parse(r.stdout).warnings.some(w => w.code === 'plan.renamed'));
-  assert.doesNotMatch(run(['--check'], { npm_lifecycle_event: 'plan:check' }).stderr, /已改名/);
+test('npm 入口 plan:check 和 plan:next 可检查并筛选计划', t => {
+  const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const options = { cwd: ROOT, encoding: 'utf8', shell: process.platform === 'win32' };
+  if (spawnSync(npm, ['--version'], options).status !== 0) return t.skip('没有 npm');
+  const runPlan = (script, args = []) => spawnSync(npm, [
+    'run', '--silent', script, '--', '--now', '2026-11-10', '--json', ...args,
+  ], options);
+  const check = runPlan('plan:check');
+  assert.equal(check.status, 0, check.stderr);
+  assert.equal(JSON.parse(check.stdout).data.total, canonicalPlan().tasks.length);
+  const ready = runPlan('plan:next', ['--route', 'c']);
+  assert.equal(ready.status, 0, ready.stderr);
+  assert.equal(JSON.parse(ready.stdout).data.route, 'c');
 });
 test('经符号链接、目录联接或 /tmp 别名启动照样校验：坏计划退出 4', t => {
   const dir = tmp('work-plan-');

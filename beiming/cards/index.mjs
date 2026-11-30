@@ -1,4 +1,4 @@
-export { mergeOverlay, scanCardLeaks, validateCard } from './validate-card.mjs';
+export { mergeOverlay, runCardParity, scanCardLeaks, validateCard } from './validate-card.mjs';
 export { createCardRegistry, estimateTokens } from './registry.mjs';
 export {
   checkVersionBump,
@@ -38,3 +38,4 @@ export {
   loadMatHardsurfPriorsStore,
   loadRenderPipePriorsStore,
 } from './priors-batch3.mjs';
+export { getRoleVegCardPriors, getRoleVegMigrationManifest } from './priors-role-veg.mjs';
