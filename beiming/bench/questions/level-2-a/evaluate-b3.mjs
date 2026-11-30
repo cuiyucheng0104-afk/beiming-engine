@@ -286,12 +286,13 @@ function run(tool, args) {
 async function filmed(file, crop, cutThreshold = 24) {
   const [spec, still, croppedCuts] = await Promise.all([
     metric(deliverSpec(file)),
-    metric(blackFreezeDup(file, crop ? {} : { cutThreshold })),
+    metric(blackFreezeDup(file, crop ? undefined : { cutThreshold })),
     crop ? metric(cutYdif(file, cutThreshold, crop)) : null,
   ]);
   const { width, height, fps, frames, color_space: colorTag } = spec.value;
   return { width, height, fps, frames, colorTag, blackFrames: still.details.black,
-    freezes: still.details.freezes.map(([from, to]) => ({ in: from, out: to + 1 })), cuts: croppedCuts?.value ?? still.details.cuts };
+    freezes: still.details.freezes.map(([from, to]) => ({ in: from, out: to + 1 })),
+    cuts: croppedCuts?.value ?? still.details.cuts };
 }
 export const readFilm = orMissing((file, { crop, cutThreshold = 24 } = {}) => filmed(file, crop, cutThreshold));
 
