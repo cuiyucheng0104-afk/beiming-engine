@@ -1,4 +1,4 @@
-// 对拍阶梯第 5 级（level5.mjs）的测试。纯逻辑部分任何机器都跑：门读阈值文件、取值点与漏判、核心的出图参数、分位数、逐层判法。
+// 对拍阶梯第 5 级（level5.mjs）的测试。纯逻辑部分任何机器都跑：门读阈值文件、取值点与漏判、核心的出图参数、分位数、逐层判法、子层的曝光区间、分灯组负对照的场景包。
 // 实跑要标准答案机的参考包（1920 × 1080、16 个种子），由命令行跑，不进测试。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { THRESHOLDS } from '../../../verify/floorgate.mjs';
-import { LIMITS, REF_FILTER, REQUIRED, coreArgs, judgeChannel, judgedChannels, level5Points, lumaPercentiles, percentile } from './level5.mjs';
+import { hdrFlipExposure } from '../../../verify/hdrflip.mjs';
+import { LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, coreArgs, judgeChannel, judgedChannels, level5Points, lumaPercentiles, percentile, scaledLightsPack } from './level5.mjs';
 
 const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'level5-')); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
 
@@ -105,4 +106,39 @@ test('逐层判法：能量对、画面不对时 HDR-FLIP 判不过；color 的�
   assert.ok(bad.floor.status === 'fail' && !bad.ok, '清单地板是 0（坏包）判不过、不抛错');
   const zero = new Float32Array(n), zeros = Array.from({ length: 16 }, () => zero), pm = zero.map((_, i) => (i === 0 ? 1 : i === 1 ? -1 : 0));
   assert.equal(judgeChannel('transmissionDirect', w, h, { cores: zeros, seeds: zeros, converged: pm, ref }).ok, false);
+});
+
+test('子层用 color 层的曝光区间：暗部一密一疏不算差，亮处真有差照样判不过；这一层自己的曝光下的读数照记', () => {
+  const w = 48, h = 48, n = w * h;
+  let x = 11;
+  const rnd = () => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return (x >>> 0) / 4294967296; };
+  // 分灯组层：左边 6 列被这盏灯照亮，其余是暗部。参考的暗部是稀疏的亮点（5% 的像素 2e-5），核心是密集的微小值（每个像素 1e-6），期望相同
+  const layer = (dense, gain = 1) => { const a = new Float32Array(3 * n); for (let i = 0; i < n; i++) { const v = i % w < 6 ? gain * (0.5 + 0.02 * rnd()) : dense ? 1e-6 : rnd() < 0.05 ? 2e-5 : 0; a[3 * i] = a[3 * i + 1] = a[3 * i + 2] = v; } return a; };
+  const color = Float32Array.from({ length: 3 * n }, () => 0.3 + 0.02 * rnd());
+  const exposure = hdrFlipExposure({ width: w, height: h, data: color });
+  const seeds = Array.from({ length: 16 }, () => layer(false)), conv = layer(false), ref = {};
+  const dense = Array.from({ length: 16 }, () => layer(true));
+  const own = judgeChannel('lightgroup:rim', w, h, { cores: dense, seeds, converged: conv, ref, welch: false });
+  assert.equal(own.floor.status, 'fail', '这一层自己的曝光区间（终点 +24 档）：密对疏判不过');
+  assert.equal(own.floor.ownExposure, undefined);
+  const now = judgeChannel('lightgroup:rim', w, h, { cores: dense, seeds, converged: conv, ref, welch: false, exposure });
+  assert.ok(now.ok && now.floor.status === 'pass', `color 层的曝光区间：过（${now.floor.value} / ${now.floor.threshold}）`);
+  assert.deepEqual(now.floor.exposure, { from: 'color', start: exposure.startExposure, stop: exposure.stopExposure });
+  assert.ok(now.floor.ownExposure.recordOnly && Math.abs(now.floor.ownExposure.value - own.floor.value) < 1e-12 && now.floor.ownExposure.ratio > THRESHOLDS.k, '旧判法的读数照记');
+  const bright = judgeChannel('lightgroup:rim', w, h, { cores: Array.from({ length: 16 }, () => layer(true, 1.04)), seeds, converged: conv, ref, welch: false, exposure });
+  assert.ok(bright.energyOk && bright.floor.status === 'fail' && !bright.ok, '亮处亮 4%（能量比在门内）：HDR-FLIP 判不过');
+});
+
+test('分灯组的负对照：场景包抄一份，每盏灯的功率乘 1.05；灯的功率不在清单里就报错', (t) => {
+  const root = tmp(t), src = path.join(root, 'p'), out = path.join(root, 'work', 'p');
+  fs.mkdirSync(path.join(src, 'frames'), { recursive: true });
+  fs.writeFileSync(path.join(src, 'frames', 'lights.f32'), 'x');
+  fs.writeFileSync(path.join(src, 'pack.json'), JSON.stringify({ id: 'pack:p@1', lights: [{ name: 'key', watts: 20 }, { name: 'rim', watts: 30 }] }));
+  assert.equal(LIGHT_NEGATIVE, 1.05);
+  assert.equal(scaledLightsPack(src, LIGHT_NEGATIVE, out), out);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(out, 'pack.json'), 'utf8')).lights, [{ name: 'key', watts: 21 }, { name: 'rim', watts: 31.5 }]);
+  assert.equal(fs.readFileSync(path.join(out, 'frames', 'lights.f32'), 'utf8'), 'x');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(src, 'pack.json'), 'utf8')).lights[0], { name: 'key', watts: 20 }, '原来的场景包不动');
+  fs.writeFileSync(path.join(src, 'pack.json'), JSON.stringify({ lights: [{ name: 'sun' }] }));
+  assert.throws(() => scaledLightsPack(src, LIGHT_NEGATIVE, out), /负对照改不了它的功率/);
 });

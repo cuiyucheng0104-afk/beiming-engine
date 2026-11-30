@@ -2,6 +2,8 @@
 // 每档做曝光缩放、ACES 色调映射、钳到 [0,1] 后跑 LDR-FLIP（视觉对比敏感度滤波后的 Hunt 修正 HyAB 色差，
 // 再用边缘与点特征差放大），逐像素取各档最大值。0 是没有可见差异，1 是最大差异。
 // 数值口径对齐 NVIDIA flip-evaluator 1.7（含参考图中位亮度为 0 时把中位数抬到单精度机器精度的分支）。
+// 曝光区间默认由参考图自己定；options.exposure 给了就用给的（hdrFlipExposure 从另一张图取）：比一张图的子层（分灯组、光路
+// 通道）时，子层大半是黑的、中位亮度是 0，自己定出的区间终点会到 +24 档，比的是暗部像素是不是恰好为 0，所以拿整幅图的区间去比。
 //
 // 来源：算法出自 Andersson 等「FLIP: A Difference Evaluator for Alternating Images」（HPG 2020）与
 // 「Visualizing Errors in Rendered High Dynamic Range Images」（Eurographics 2021 短文）。常数、滤波核与
@@ -209,20 +211,32 @@ function perceive(rgb, w, h, gain, K) {
   return { L, A, B, edge, point };
 }
 
+/** 一张图自己定出的曝光区间 { startExposure, stopExposure, numExposures }，给 hdrFlip 的 options.exposure 用。输入的写法同 hdrFlip */
+export function hdrFlipExposure(image) {
+  const { width, height, rgb } = load(image, 'image');
+  return exposureRange(rgb, width * height);
+}
+
 /**
  * HDR-FLIP。reference 与 test 是 { width, height, data: Float32Array, channels?: 3 | 4 }（交错的线性 sRGB 原色，
- * 第四通道忽略），或 EXR 的字节（Uint8Array / Buffer）、文件路径。曝光区间只由 reference 决定，所以两个参数不可互换。
+ * 第四通道忽略），或 EXR 的字节（Uint8Array / Buffer）、文件路径。曝光区间只由 reference 决定，所以两个参数不可互换；
+ * options.exposure（hdrFlipExposure 的返回值）给了就用它，不看 reference 的亮度。
  * 返回平均值 value、逐像素误差图 errorMap（从上到下、从左到右）与 details 里的曝光区间和分位数。
  */
 export function hdrFlip(reference, test, options = {}) {
   check(options !== null && typeof options === 'object' && !Array.isArray(options), 'options 必须是对象');
-  const { ppd = DEFAULT_PPD, tonemapper = 'aces' } = options;
+  const { ppd = DEFAULT_PPD, tonemapper = 'aces', exposure } = options;
   check(Number.isFinite(ppd) && ppd > 0, 'ppd 必须是正数');
   check(tonemapper === 'aces', `只支持 tonemapper 'aces'，收到 ${JSON.stringify(tonemapper)}`);
   const ref = load(reference, 'reference'), tst = load(test, 'test');
   const { width: w, height: h } = ref, n = w * h;
   check(tst.width === w && tst.height === h, `两张图尺寸不同：${w}×${h} 对 ${tst.width}×${tst.height}`);
-  const { startExposure, stopExposure, numExposures } = exposureRange(ref.rgb, n);
+  if (exposure !== undefined) {
+    check(exposure !== null && typeof exposure === 'object' && Number.isFinite(exposure.startExposure) && Number.isFinite(exposure.stopExposure)
+      && exposure.stopExposure >= exposure.startExposure && Number.isInteger(exposure.numExposures) && exposure.numExposures >= 2,
+    'exposure 必须是 hdrFlipExposure 的返回值：{ startExposure, stopExposure, numExposures }');
+  }
+  const { startExposure, stopExposure, numExposures } = exposure ?? exposureRange(ref.rgb, n);
   const K = kernels(ppd);
   const knee = GPC * CMAX;
   const step = (stopExposure - startExposure) / (numExposures - 1);

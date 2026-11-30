@@ -422,3 +422,53 @@ for (const spec of ownScenes) {
     }
   });
 }
+
+test('S19 自相交的面：三角化后有成块的重合反向三角形就拒绝导出，报出物体、面数与修法；凹面与角上的碎片不算', { skip: SKIP }, () => {
+  const code = `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(fileURLToPath(new URL('.', import.meta.url)))})
+import bpy, export_pack
+for o in list(bpy.data.objects):
+    bpy.data.objects.remove(o)
+def plate(name, outline, scale=0.001):
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([(x * scale, y * scale, 0) for x, y in outline], [], [list(range(len(outline)))])
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
+def measure(ob):
+    ob.data.calc_loop_triangles()
+    faces, area = export_pack.folded_faces(ob.data, 1.0)
+    return [faces, area]
+def export(ob):
+    dg = bpy.context.evaluated_depsgraph_get(); dg.update()
+    try:
+        export_pack.static_geometry(bpy.context.scene, dg, [{'name': ob.name, '_roots': [ob.name]}], {'face': 0, 'fallbackZ': 0})
+    except ValueError as err:
+        return str(err)
+    return 'ok'
+# 毫米。窄颈处两条边交叉的八边形（倒角把窄处的边挤过头就是这个样子）、同一个轮廓不交叉的凹八边形、缩到 1/20 的交叉八边形（翻面的不到 1 mm²）
+crossed = [(1.84, 104.36), (1.12, 92.65), (20.43, 84.49), (49.78, 80.53), (44.39, 90.23), (22.96, 92.75), (20.49, 84.2), (16.49, 93.78)]
+concave = [(1.4, 105.3), (0.6, 92.32), (20.3, 84.0), (50.7, 79.9), (44.7, 90.7), (22.6, 93.3), (20.4, 85.7), (16.9, 94.1)]
+out = {}
+bad = plate('eyeline', crossed); out['crossed'] = measure(bad); out['crossedExport'] = export(bad)
+bpy.data.objects.remove(bad)
+good = plate('concave', concave); out['concave'] = measure(good); out['concaveExport'] = export(good)
+bpy.data.objects.remove(good)
+tiny = plate('tiny', crossed, 0.00005); out['tiny'] = measure(tiny); out['tinyExport'] = export(tiny)
+out['max'] = export_pack.FOLDED_MAX_AREA
+print('S19JSON' + json.dumps(out))
+`;
+  const out = execFileSync(BLENDER, ['-b', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
+  const r = JSON.parse(out.split('\n').find((l) => l.startsWith('S19JSON')).slice(7));
+  assert.equal(r.max, 1e-6);
+  assert.equal(r.crossed[0], 1);
+  assert.ok(r.crossed[1] > 50e-6 && r.crossed[1] < 1000e-6, `交叉八边形翻面的三角形 ${r.crossed[1]} m²`);
+  assert.match(r.crossedExport, /eyeline 有 1 张面自相交/);
+  assert.match(r.crossedExport, /mm²/);
+  assert.match(r.crossedExport, /收小倒角/);
+  assert.deepEqual(r.concave, [0, 0]);
+  assert.equal(r.concaveExport, 'ok');
+  assert.ok(r.tiny[0] === 1 && r.tiny[1] > 0 && r.tiny[1] < r.max, `缩小后的翻面面积 ${r.tiny[1]} m²`);
+  assert.equal(r.tinyExport, 'ok');
+});

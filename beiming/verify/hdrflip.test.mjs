@@ -179,3 +179,24 @@ test('V17-7 对齐官方 flip-evaluator v1.7 单精度均值累加与自定义 p
   assert.equal(lowPpd.details.numExposures, 3);
   assert.ok(Math.abs(lowPpd.value - 0.43776294589042664) <= 1e-4, `256x192 ppd=12 mean=${lowPpd.value}, expected=0.43776294589042664`);
 });
+
+test('V17-8 曝光区间可以由另一张图给：给参考图自己的区间结果不变；黑底上的暗点自己定的区间到 +20 档以上，拿整幅图的区间去比就看不见', () => {
+  const w = 64, h = 64, n = w * h;
+  const whole = new Float32Array(n * 3).fill(0.5), layer = new Float32Array(n * 3), dim = new Float32Array(n * 3);
+  // 子层：大半是 0，一块亮区；test 在亮区之外多了 1e-6 的暗点
+  for (let i = 0; i < n; i++) if (i % w < 8) for (let c = 0; c < 3; c++) { layer[i * 3 + c] = 0.4; dim[i * 3 + c] = 0.4; }
+  for (let i = 0; i < n; i += 7) if (i % w >= 8) for (let c = 0; c < 3; c++) dim[i * 3 + c] = 1e-6;
+  const f = (data) => ({ width: w, height: h, data });
+  const own = verify.hdrFlipExposure(f(layer)), wide = verify.hdrFlipExposure(f(whole));
+  assert.ok(own.stopExposure > 20 && wide.stopExposure < 5, `子层自己的终点 ${own.stopExposure}，整幅图的 ${wide.stopExposure}`);
+  const a = verify.hdrFlip(f(layer), f(dim)), same = verify.hdrFlip(f(layer), f(dim), { exposure: own }), b = verify.hdrFlip(f(layer), f(dim), { exposure: wide });
+  assert.equal(same.value, a.value);
+  assert.ok(a.value > 0.05 && b.value < 1e-4, `自己的区间 ${a.value}，整幅图的区间 ${b.value}`);
+  assert.equal(b.details.stopExposure, wide.stopExposure);
+  // 亮区里真有差时，整幅图的区间照样看得见
+  const bright = layer.map((v) => v * 1.5);
+  assert.ok(verify.hdrFlip(f(layer), f(bright), { exposure: wide }).value > 0.01);
+  for (const bad of [null, {}, { startExposure: 0, stopExposure: -1, numExposures: 2 }, { startExposure: 0, stopExposure: 1, numExposures: 1 }]) {
+    assert.throws(() => verify.hdrFlip(f(layer), f(dim), { exposure: bad }), /exposure 必须是 hdrFlipExposure 的返回值/);
+  }
+});

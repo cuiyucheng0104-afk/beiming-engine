@@ -38,7 +38,7 @@ const result = welchTest(seedsA, seedsB, { blockSize: 8 }); // 门只看 result.
 
 ## 多档曝光感知误差：HDR-FLIP
 
-`hdrflip.mjs` 从 `index.mjs` 导出 `hdrFlip(reference, test, options)`，收线性 sRGB 浮点帧 `{ width, height, data, channels }` 或 EXR 字节/路径，对齐 NVIDIA flip-evaluator 1.7（ACES 色调映射）返回均值 `value`、逐像素 `errorMap` 及曝光区间与分位数。
+`hdrflip.mjs` 从 `index.mjs` 导出 `hdrFlip(reference, test, options)`，收线性 sRGB 浮点帧 `{ width, height, data, channels }` 或 EXR 字节/路径，对齐 NVIDIA flip-evaluator 1.7（ACES 色调映射）返回均值 `value`、逐像素 `errorMap` 及曝光区间与分位数。 `options.exposure` 可以给曝光区间（`hdrFlipExposure(另一张图)` 的返回值），不给就由参考图自己定：比一张图的子层（分灯组、光路通道）时，子层中位亮度是 0，自己定出的终点会到 +24 档，比的是暗部像素是否恰好为 0，这时拿整幅图的区间去比。
 
 ```sh
 node --test "beiming/verify/**/*.test.mjs"

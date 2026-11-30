@@ -9,11 +9,20 @@
 //     energy   核心 16 个种子整帧和的均值对参考包收敛图的整帧和，要在 level5.energy 以内。收敛图这一层整帧和为 0 时，核心 16 个种子
 //              也要逐位全 0
 //     floor    核心种子 0 对参考包 seed00 的整帧 HDR-FLIP 平均值 ≤ k × 地板。color 的地板读清单的 floor.seedVsSeedFlipMean，别的层
-//              拿参考包 seed00 对 seed01 现算；参考包这一层全黑时核心也要全黑
+//              拿参考包 seed00 对 seed01 现算；参考包这一层全黑时核心也要全黑。
+//              子层（光路通道、分灯组）的 HDR-FLIP 用 color 层（参考包 seed00）的曝光区间，核心对参考、参考对参考两边都是；
+//              color 层照旧用它自己的。这一层自己的曝光区间下的两个读数照算，记在报告的 floor.ownExposure 里，只记不判。
+//              这一条是看到读数之后改的（原先每一层各用自己的曝光区间）。改的原因与依据：HDR-FLIP 的曝光终点是「参考图的中位
+//              亮度映射到 0.85」那一档；子层大半像素是 0（背景、照不到的面），中位亮度是 0，被抬到单精度机器精度，终点退化到
+//              +24 档（color 层是 +5 档上下）。增益 2^24 之下 1e-7 的值就饱和，比的是暗部像素是不是恰好为 0。核心每个着色点每盏
+//              灯各采一次，Cycles 按灯光树挑一盏：两边期望相同，暗部一个是密集的微小值、一个是稀疏的亮点，这个差在画面看得见的
+//              任何曝光下都看不出来。门限（k、能量比、分位）一个都没有动
 //     welch    只记不判（level5.recordOnly）：核心 16 个种子对参考包 16 个种子
 //   另判 color 的亮度（Rec.709）第 level5.percentiles 分位：核心 16 个种子的均值图对参考包收敛图，相对差 ≤ level5.percentileRel。
 //   每一套记核心 16 次渲染的墙钟秒数（含起进程、读场景包、建树），给对拍闸的轮次表。
-//   负对照：生产参考那一套改用物理参考的设置（不夹取、不滤光泽）出 4 个种子，能量比或 HDR-FLIP 至少一个通道判不过。
+//   负对照两条，各出 4 个种子：
+//     生产参考那一套改用物理参考的设置（不夹取、不滤光泽），能量比或 HDR-FLIP 至少一个通道判不过；
+//     场景包抄一份、每盏灯的功率乘 LIGHT_NEGATIVE（分灯组层随之整层乘这个数），每一个分灯组层都必须判不过。
 //   node beiming/sources/core/chassis/level5.mjs --root <参考包根目录> [--only <场景包名>] [--no-negative] [--out 报告.json]
 //   不给 --root 时读 BEIMING_CORE_LADDER_ROOT。结果表里两套都没有的帧这里看不见：帧全不全由出参考包的任务表管；参考包清单缺
 //   color、八个光路通道之一或场景包里某盏灯的分灯组，记漏判。报告记下 only 与 negative，局部诊断与完整对拍分得开。核心的出层与参考包抽出的层存在 out/chassis/level5/ 下，读完一套就删核心那一份。
@@ -26,7 +35,7 @@ import { CliError, defineCommand, isMain, runCli } from '../../../../tools/lib/c
 import { readExr } from '../../../verify/exr/exr.mjs';
 import { floorGate, welchGate, THRESHOLDS } from '../../../verify/floorgate.mjs';
 import { luma, meanImage } from '../../../verify/gauges.mjs';
-import { hdrFlip } from '../../../verify/hdrflip.mjs';
+import { hdrFlip, hdrFlipExposure } from '../../../verify/hdrflip.mjs';
 import { LIGHT_PATHS } from '../caps.mjs';
 import { OUT, PRESETS, buildRenderer, missing } from './build.mjs';
 import { MATCH, SEEDS } from './level3.mjs';
@@ -39,6 +48,8 @@ export const PROFILES = ['physical', 'production'];
  *  出题脚本里留下的宽 0.01 不起作用。核心照宽 1 给，与不给像素滤波参数逐位相同 */
 export const REF_FILTER = ['--pixel-filter', 'box', '--filter-width', '1'];
 export const NEGATIVE_SEEDS = SEEDS.slice(0, 4);
+/** 分灯组的负对照：每盏灯的功率乘这个数 */
+export const LIGHT_NEGATIVE = 1.05;
 /** 每一套参考包都必须有的层：color 与八个光路通道（另要至少一个分灯组）；缺了记漏判，不由参考包自己说判哪几层 */
 export const REQUIRED = ['color', ...LIGHT_PATHS];
 
@@ -144,6 +155,18 @@ export function coreLayer(dir, name, n) {
   return readF32(file);
 }
 
+/** 分灯组的负对照用：场景包抄一份到 out，每盏灯的功率乘 factor */
+export function scaledLightsPack(packDir, factor, out) {
+  fs.rmSync(out, { recursive: true, force: true });
+  fs.cpSync(packDir, out, { recursive: true });
+  const file = path.join(out, 'pack.json'), pack = JSON.parse(fs.readFileSync(file, 'utf8'));
+  // shortcut: 只认功率写在清单 lights[].watts 里的灯；功率逐帧给（frames.lights 带 watts 列）或平行光的场景包进第 5 级时再补
+  if (!pack.lights?.length || pack.lights.some((l) => typeof l.watts !== 'number')) throw new Error(`${path.basename(packDir)} 的灯不全是清单里写 watts 的：分灯组的负对照改不了它的功率`);
+  for (const l of pack.lights) l.watts *= factor;
+  fs.writeFileSync(file, `${JSON.stringify(pack, null, 1)}\n`);
+  return out;
+}
+
 /** numpy 默认（线性插值）的分位数，p 是 0 到 100 */
 export function percentile(sorted, p) {
   const x = (p / 100) * (sorted.length - 1), i = Math.floor(x), f = x - i;
@@ -161,9 +184,11 @@ export function lumaPercentiles(core, ref) {
 }
 
 /** 一层的判定：cores 是核心各种子，seeds 是参考包各种子，converged 是收敛图。packFloor 为真（color）时地板照清单的 floor 原样判，
- *  清单没填全就是 unset、不过（参考包契约 RP3）；为假时现算（参考包 seed00 对 seed01） */
-export function judgeChannel(name, w, h, { cores, seeds, converged, ref, packFloor = false, welch = true }) {
-  const value = hdrFlip(frame(w, h, seeds[0]), frame(w, h, cores[0])).value;
+ *  清单没填全就是 unset、不过（参考包契约 RP3）；为假时现算（参考包 seed00 对 seed01）。exposure 是子层用的曝光区间（color 层的，
+ *  见文件头），给了就拿它判，这一层自己的曝光区间下的读数记进 floor.ownExposure、不判；不给就用这一层自己的 */
+export function judgeChannel(name, w, h, { cores, seeds, converged, ref, packFloor = false, welch = true, exposure = null }) {
+  const flip = (a, b, e) => hdrFlip(frame(w, h, a), frame(w, h, b), e ? { exposure: e } : {}).value;
+  const value = flip(seeds[0], cores[0], exposure);
   const refBlack = allZero(converged) && seeds.every(allZero);
   const coreBlack = cores.every(allZero);
   const energy = energyRatio(cores, converged);
@@ -176,7 +201,7 @@ export function judgeChannel(name, w, h, { cores, seeds, converged, ref, packFlo
     fl = f.floor ?? null;
     floor = { status: f.status, value, threshold: f.threshold ?? null, floor: fl, floorSource: '参考包清单 floor.seedVsSeedFlipMean', ...(f.reason && { reason: f.reason }) };
   } else {
-    fl = hdrFlip(frame(w, h, seeds[0]), frame(w, h, seeds[1])).value;
+    fl = flip(seeds[0], seeds[1], exposure);
     if (!(fl > 0)) floor = { status: refBlack && coreBlack ? 'black' : 'fail', value, threshold: 0, floor: fl, floorSource: '现算：参考包 seed00 对 seed01；参考包这一层全黑，核心也要全黑' };
     else {
       const f = floorGate({ pack: { ...ref, floor: { rerunBitExact: true, seedVsSeedPsnr: 0, seedVsSeedFlipMean: Math.min(fl, 1) } }, value });
@@ -188,13 +213,18 @@ export function judgeChannel(name, w, h, { cores, seeds, converged, ref, packFlo
     const r = welchGate(cores.map((c) => frame(w, h, c)), seeds.map((c) => frame(w, h, c)));
     wg = { pass: r.pass, significantRatio: r.significantRatio, alpha: r.alpha, flat: r.pHistogram.flat, testedUnits: r.testedUnits, equivalentUnits: r.equivalentUnits, recordOnly: LIMITS.recordOnly.includes('welch') };
   }
+  if (exposure) {
+    floor.exposure = { from: 'color', start: exposure.startExposure, stop: exposure.stopExposure };
+    const own = { value: flip(seeds[0], cores[0]), floor: flip(seeds[0], seeds[1]) };
+    floor.ownExposure = { ...own, ratio: own.floor > 0 ? own.value / own.floor : null, recordOnly: true };
+  }
   const floorOk = floor.status === 'pass' || floor.status === 'black';
   const welchOk = !wg || wg.recordOnly || wg.pass;
   return { name, energy, energyOk, floor, welch: wg, ok: energyOk && floorOk && welchOk };
 }
 
 /** 判一套参考：核心出 seeds 个种子，逐层判，color 另判亮度分位 */
-export function judgeProfile(root, bin, g, profile, { seeds = SEEDS, args, welch = true, log = () => {} } = {}) {
+export function judgeProfile(root, bin, g, profile, { seeds = SEEDS, args, welch = true, packDir = null, log = () => {} } = {}) {
   const address = g.refs[profile];
   const probe = JSON.parse(fs.readFileSync(path.join(root, 'refs', address, 'ref.json'), 'utf8'));
   const names = judgedChannels(probe);
@@ -202,7 +232,9 @@ export function judgeProfile(root, bin, g, profile, { seeds = SEEDS, args, welch
   const { ref } = cyc;
   if (cyc.seeds.length !== SEEDS.length) throw new Error(`${g.pack} ${profile} 的参考包有 ${cyc.seeds.length} 个种子，要 ${SEEDS.length} 个`);
   const [w, h] = cyc.size, n = w * h;
-  const packDir = path.join(root, 'scene-packs', g.pack);
+  packDir ??= path.join(root, 'scene-packs', g.pack);
+  // 子层的曝光区间：参考包 seed00 的 color 层的（见文件头）
+  const exposure = hdrFlipExposure(frame(w, h, cyc.load(cyc.seeds[0], 'color')));
   const runs = seeds.map((seed) => {
     log(`  ${profile} 种子 ${seed}`);
     return renderSeed(bin, packDir, { frame: g.frame, size: [w, h], spp: ref.samples, seed, override: MATCH(ref), args: args ?? coreArgs(ref), dir: path.join(WORK, 'runs', `${g.pack}-${g.frame}-${profile}`, `seed${String(seed).padStart(2, '0')}`) });
@@ -210,11 +242,12 @@ export function judgeProfile(root, bin, g, profile, { seeds = SEEDS, args, welch
   try {
     const channels = names.map((name) => judgeChannel(name, w, h, {
       cores: runs.map((r) => coreLayer(r.dir, name, n)), seeds: cyc.seeds.map((f) => cyc.load(f, name)), converged: cyc.load('converged.exr', name),
-      ref, packFloor: name === 'color', welch,
+      ref, packFloor: name === 'color', welch, exposure: name === 'color' ? null : exposure,
     }));
     const percentiles = lumaPercentiles(meanImage(runs.map((r) => coreLayer(r.dir, 'color', n))), cyc.load('converged.exr', 'color'));
     return {
       profile, ref: address, adapter: runs[0].adapter, spp: ref.samples, size: [w, h], seeds: seeds.length, args: args ?? coreArgs(ref),
+      subLayerExposure: { from: 'color', start: exposure.startExposure, stop: exposure.stopExposure },
       seconds: runs.reduce((a, r) => a + r.seconds, 0), channels, percentiles,
       ok: channels.every((c) => c.ok) && percentiles.every((p) => p.pass),
     };
@@ -243,11 +276,16 @@ export async function runLevel5({ root, only, negative = true, log = () => {} })
       const physical = JSON.parse(fs.readFileSync(path.join(root, 'refs', g.refs.physical, 'ref.json'), 'utf8'));
       log(`负对照：${g.pack} 生产参考改用物理参考的设置（不夹取、不滤光泽），${NEGATIVE_SEEDS.length} 个种子`);
       const r = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, args: coreArgs(physical), welch: false, log });
-      negatives.push({ name: '生产参考不夹取、不滤光泽', pack: g.pack, frame: g.frame, caught: r.channels.some((c) => !c.ok), channels: r.channels.map((c) => ({ name: c.name, energy: c.energy, energyOk: c.energyOk, floor: c.floor.status })) });
+      const brief = (c) => ({ name: c.name, energy: c.energy, energyOk: c.energyOk, floor: c.floor.status, flip: c.floor.value, threshold: c.floor.threshold, ownExposureRatio: c.floor.ownExposure?.ratio ?? null });
+      negatives.push({ name: '生产参考不夹取、不滤光泽', pack: g.pack, frame: g.frame, caught: r.channels.some((c) => !c.ok), channels: r.channels.map(brief) });
+      log(`负对照：${g.pack} 每盏灯的功率乘 ${LIGHT_NEGATIVE}，${NEGATIVE_SEEDS.length} 个种子`);
+      const scaled = scaledLightsPack(path.join(root, 'scene-packs', g.pack), LIGHT_NEGATIVE, path.join(WORK, 'negative-lights', g.pack));
+      const lit = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, welch: false, packDir: scaled, log }).channels.filter((c) => c.name.startsWith('lightgroup:'));
+      negatives.push({ name: `每盏灯的功率乘 ${LIGHT_NEGATIVE}`, pack: g.pack, frame: g.frame, caught: lit.length > 0 && lit.every((c) => !c.ok), channels: lit.map(brief) });
     }
   }
   return {
-    format: 'beiming.core.level5/1', k: THRESHOLDS.k, limits: LIMITS, seeds: SEEDS.length, filter: REF_FILTER.slice(1).join(' '), only: only ?? null, negative,
+    format: 'beiming.core.level5/2', k: THRESHOLDS.k, limits: LIMITS, subLayerExposure: 'color', seeds: SEEDS.length, filter: REF_FILTER.slice(1).join(' '), only: only ?? null, negative,
     adapter: rows.map((r) => Object.values(r.profiles)[0]?.adapter).find(Boolean) ?? null,
     rows, negatives, missing: lost,
     ok: rows.length > 0 && rows.every((r) => r.ok) && negatives.every((x) => x.caught) && (!negative || negatives.length > 0) && !lost.length,
@@ -280,11 +318,11 @@ export const command = defineCommand({
     for (const r of report.rows) {
       for (const p of Object.values(r.profiles)) {
         ctx.out(`${p.ok ? '✓' : '✗'} ${r.pack}#${r.frame} ${p.profile}（${p.adapter ?? '?'}，16 次渲染墙钟 ${p.seconds.toFixed(1)} 秒）`);
-        for (const c of p.channels) ctx.out(`    ${c.ok ? '✓' : '✗'} ${c.name} 能量比 ${c.energy?.toFixed(4) ?? '—'}${c.energyOk ? '' : '✗'}  FLIP ${e(c.floor.value)}/${e(c.floor.threshold)}${c.floor.status === 'pass' ? '' : `（${c.floor.status}）`}${c.welch ? `  Welch ${c.welch.significantRatio.toExponential(1)}${c.welch.pass ? '' : '（不过，只记）'}` : ''}`);
+        for (const c of p.channels) ctx.out(`    ${c.ok ? '✓' : '✗'} ${c.name} 能量比 ${c.energy?.toFixed(4) ?? '—'}${c.energyOk ? '' : '✗'}  FLIP ${e(c.floor.value)}/${e(c.floor.threshold)}${c.floor.status === 'pass' ? '' : `（${c.floor.status}）`}${c.floor.ownExposure?.ratio ? `  自己的曝光 ${c.floor.ownExposure.ratio.toFixed(2)} 倍地板（只记）` : ''}${c.welch ? `  Welch ${c.welch.significantRatio.toExponential(1)}${c.welch.pass ? '' : '（不过，只记）'}` : ''}`);
         ctx.out(`    亮度分位 ${p.percentiles.map((q) => `${q.pass ? '' : '✗'}P${q.p} ${q.core.toPrecision(5)}/${q.ref.toPrecision(5)}（${q.rel === null ? '—' : `${(q.rel * 100).toFixed(2)}%`}）`).join('  ')}`);
       }
     }
-    for (const x of report.negatives) ctx.out(`${x.caught ? '✓' : '✗'} 负对照 ${x.pack} ${x.name}：${x.caught ? '判得出' : '判不出'}`);
+    for (const x of report.negatives) ctx.out(`${x.caught ? '✓' : '✗'} 负对照 ${x.pack} ${x.name}：${x.caught ? '判得出' : '判不出'}（不过的层：${x.channels.filter((c) => !c.energyOk || !['pass', 'black'].includes(c.floor)).map((c) => c.name).join('、') || '无'}）`);
     for (const m of report.missing) ctx.out(`✗ 漏判 ${m.pack}#${m.frame} ${m.profile ?? ''}：${m.reason}`);
     ctx.out(`报告：${file}`);
     return { data: report, outputs: [{ path: file, kind: 'report' }], ...(!report.ok && { error: { code: 'contract.chassis-level5', message: report.missing.length ? `第 5 级有不过的项或漏判（漏 ${report.missing.length} 个）` : '第 5 级有不过的项', hint: `明细见 ${file}` } }) };
