@@ -886,3 +886,84 @@ test('V18-25 等价下限尺度使用精确求和：种子置换后 equivalentUn
   assert.deepEqual([gRot.equivalentUnits, gRot.testedUnits, gRot.pass], [1, 0, true]);
   assert.equal(gRot.biasMap[0], gOrig.biasMap[0]);
 });
+
+test('等价下限边界正例：16 种子双精度样本恰好落在下限时精确求和判等价且置换逐位一致', () => {
+  const eq = 2 ** -22;
+  const px64 = v => ({ width: 1, height: 1, channels: 1, data: new Float64Array([v]) });
+
+  // 16 个双精度样本的精确和为 16（精确均值 1），而前 8 项累加到 8 - 2^-49 后，
+  // 后 8 个 1 + 2^-52 在 [8, 16) 的末位间距 2^-49 下逐项舍掉尾数，顺序累加得到 16 - 2^-49 < 16。
+  const aVals = [
+    1 - 2 ** -49,
+    1, 1, 1, 1, 1, 1, 1,
+    ...Array(8).fill(1 + 2 ** -52),
+  ];
+  const bVals = aVals.map(v => v - eq);
+  assert.equal(aVals.length, 16);
+  assert.ok(aVals.every((a, i) => a - bVals[i] === eq));
+
+  // 确认旧式顺序累加会低估尺度，使 eq 严格大于顺序累加的等价门槛
+  let saSeq = 0;
+  let sbSeq = 0;
+  for (let i = 0; i < 16; i++) {
+    saSeq += aVals[i];
+    sbSeq += bVals[i];
+  }
+  const seqScale = Math.max(Math.abs(saSeq), Math.abs(sbSeq)) / 16;
+  assert.ok(seqScale < 1, `顺序累加应低估尺度，实得 ${seqScale}`);
+  assert.ok(eq > eq * seqScale, '顺序累加下真实偏差应严格超过低估后的等价门槛');
+
+  // 精确求和得 scale === 1，|biasMap[0]| === eq === equivalence * scale，按 <= 判为等价
+  const orig = verify.welchTest(aVals.map(px64), bVals.map(px64), { equivalence: eq });
+  assert.equal(orig.kA, 16);
+  assert.equal(orig.kB, 16);
+  assert.equal(orig.biasMap[0], eq);
+  assert.deepEqual([orig.equivalentUnits, orig.testedUnits, orig.deterministicUnits, orig.pass], [1, 0, 0, true]);
+  assert.equal(orig.pMap[0], 1);
+  assert.equal(orig.qMap[0], 1);
+
+  // 种子置换（逆序、轮换与固定种子洗牌）结果逐位一致
+  const seededShuffle = (arr, seed) => {
+    let s = seed >>> 0;
+    const nextU = () => {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const out = [...arr];
+    for (let i = out.length - 1; i > 0; i--) {
+      const j = Math.floor(nextU() * (i + 1));
+      [out[i], out[j]] = [out[j], out[i]];
+    }
+    return out;
+  };
+  const permutations = [
+    [[...aVals].reverse(), [...bVals].reverse()],
+    [[...aVals.slice(5), ...aVals.slice(0, 5)], [...bVals.slice(5), ...bVals.slice(0, 5)]],
+    [seededShuffle(aVals, 2026), seededShuffle(bVals, 2027)],
+  ];
+  for (const [pa, pb] of permutations) {
+    const res = verify.welchTest(pa.map(px64), pb.map(px64), { equivalence: eq });
+    assert.deepEqual([res.equivalentUnits, res.testedUnits, res.deterministicUnits, res.pass], [1, 0, 0, true]);
+    assert.equal(res.biasMap[0], orig.biasMap[0]);
+    assert.equal(res.pMap[0], orig.pMap[0]);
+    assert.equal(res.qMap[0], orig.qMap[0]);
+  }
+
+  // 对调两组方向同样精确命中等价下限
+  const swapped = verify.welchTest(bVals.map(px64), aVals.map(px64), { equivalence: eq });
+  assert.equal(swapped.biasMap[0], -eq);
+  assert.deepEqual([swapped.equivalentUnits, swapped.testedUnits, swapped.pass], [1, 0, true]);
+
+  // 偏差超出等价下限极小增量时，仍照常参检并判不过，且置换逐位一致
+  const bBeyond = [...bVals];
+  bBeyond[0] -= 2 ** -53;
+  const beyond = verify.welchTest(aVals.map(px64), bBeyond.map(px64), { equivalence: eq });
+  const beyondRev = verify.welchTest([...aVals].reverse().map(px64), [...bBeyond].reverse().map(px64), { equivalence: eq });
+  assert.ok(beyond.biasMap[0] > eq);
+  assert.deepEqual([beyond.equivalentUnits, beyond.testedUnits, beyond.pass], [0, 1, false]);
+  assert.equal(beyondRev.biasMap[0], beyond.biasMap[0]);
+  assert.equal(beyondRev.pMap[0], beyond.pMap[0]);
+  assert.equal(beyondRev.qMap[0], beyond.qMap[0]);
+});
