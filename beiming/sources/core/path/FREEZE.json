@@ -1,8 +1,8 @@
 {
   "schema": "beiming.core.freeze/1",
   "name": "核心帧源路径追踪内核的四样内部结构",
-  "version": "1.2.7",
-  "frozen": "2026-11-27",
+  "version": "1.2.8",
+  "frozen": "2026-11-30",
   "structures": [
     "材质记录",
     "光线负载",
@@ -41,7 +41,7 @@
       "structs": {
         "Material": "149896d4e8ceaf915761db165bc70e77a881d10bc5d91e3affd9b9dba42d65e8",
         "KernelIntegrator": "2367e5f3cf51884191a931ed744238213fffc32e88235836bbb0c08fb95165fd",
-        "KernelFilm": "3341edfec35bbd8fc9f88b147081746256ff6d92881b060d50b1af4b16d645e8",
+        "KernelFilm": "809a1aac9bc0884be662ee7f1e7a61b423f4ffdb4f73b0b1d9d683d13d88f721",
         "KernelFilterTable": "42be0a2c684596eafd6ff4ef733c94b59d184d95276d670b54b003cb4b2b1487",
         "Params": "b07d43ae873039cd127746445d6746c813b509adee95e79b7baab616358cf72e",
         "ObjectExt": "2ed64bfa6c339ec884681b9b659b81845449e45512e4cfc0c4be4a56714ce026"
@@ -233,7 +233,19 @@
         "FILM_AUX_DATA": "u32 = 6u",
         "FILM_AUX_NORMAL": "u32 = 7u",
         "FILM_FIXED": "u32 = 10u",
-        "FILM_AUX_HIT": "u32 = 8u"
+        "FILM_AUX_HIT": "u32 = 8u",
+        "FILM_LP_DIFFUSE_DIRECT": "u32 = 0u",
+        "FILM_LP_DIFFUSE_INDIRECT": "u32 = 1u",
+        "FILM_LP_GLOSSY_DIRECT": "u32 = 2u",
+        "FILM_LP_GLOSSY_INDIRECT": "u32 = 3u",
+        "FILM_LP_TRANSMISSION_DIRECT": "u32 = 4u",
+        "FILM_LP_TRANSMISSION_INDIRECT": "u32 = 5u",
+        "FILM_LP_EMISSION": "u32 = 6u",
+        "FILM_LP_ENVIRONMENT": "u32 = 7u",
+        "FILM_LP_DIFFUSE_COLOR": "u32 = 8u",
+        "FILM_LP_GLOSSY_COLOR": "u32 = 9u",
+        "FILM_LP_TRANSMISSION_COLOR": "u32 = 10u",
+        "FILM_LIGHT_PATHS": "u32 = 11u"
       },
       "functions": {
         "film_pixel_first": "() -> u32",

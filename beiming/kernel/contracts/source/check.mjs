@@ -8,12 +8,14 @@ const FULL_IDS = ['blender', 'three', 'core'];
 const ALL_QUERIES = ['bbox3d', 'anchor', 'intersect', 'contact', 'belowGround'];
 const ALL_MODES = ['cards-data', 'build-script', 'native-code'];
 const BASE_OUTPUTS = { color: 'f32', depth: 'f32', objectId: 'u32', normal: 'f32' };
+/** 输出通道契约 3.1 的八个光路通道 */
+const LIGHT_PATHS = Object.fromEntries(['diffuseDirect', 'diffuseIndirect', 'glossyDirect', 'glossyIndirect', 'transmissionDirect', 'transmissionIndirect', 'emission', 'environment'].map((n) => [n, 'f32']));
 const REGISTERED = {
   blender: { hosts: ['cycles'], modes: ALL_MODES, sceneQuery: ALL_QUERIES, outputs: BASE_OUTPUTS, blur: 'native', determinism: 'tolerance' },
   three: { hosts: ['page'], modes: ALL_MODES, sceneQuery: ['bbox3d', 'anchor', 'belowGround'], outputs: BASE_OUTPUTS, blur: 'accumulate', determinism: 'hash-same-machine' },
   core: {
     hosts: ['offscreen', 'headless-page'], modes: ['cards-data', 'build-script'], sceneQuery: ALL_QUERIES,
-    outputs: { ...BASE_OUTPUTS, motion: 'f32', denoiseAlbedo: 'f32', denoiseNormal: 'f32', 'lightgroup:*': 'f32' }, blur: 'native',
+    outputs: { ...BASE_OUTPUTS, motion: 'f32', denoiseAlbedo: 'f32', denoiseNormal: 'f32', 'lightgroup:*': 'f32', ...LIGHT_PATHS }, blur: 'native',
   },
 };
 const QUERY_LIMIT = 50;

@@ -175,7 +175,7 @@
 | `language` | 字符串 | 无 | 是 | `python`、`js`、`wgsl` | 这个帧源里的代码用的语言；`python`、`js` 和镜头契约（S）的语言是同一组词 |
 | `hosts` | 数组 | 无 | 是 | 至少 1 项，字符串 | 这个帧源可以配哪几种宿主；一个镜头配哪个，由这个镜头出帧用的 `host` 定，见 3.2 |
 | `conformance` | 字符串 | 无 | 是 | `full`、`limited` | 合规档，见 3.5 |
-| `outputs` | 对象 | 无 | 是 | `color`、`meta`、`depth`、`objectId`、`normal`、`motion` 六个键必须出现；别的键只能是 PS 3.1 的固定通道名或 `lightgroup:*` | 每个输出能不能交，见下表 |
+| `outputs` | 对象 | 无 | 是 | `color`、`meta`、`depth`、`objectId`、`normal`、`motion` 六个键必须出现；别的键只能是 PS 3.1 登记表里的通道名（具体的 `lightgroup:<名>` 不得作键，用 `lightgroup:*`） | 每个输出能不能交，见下表 |
 | `sceneQuery` | 数组 | 无 | 是 | `bbox3d`、`anchor`、`intersect`、`contact`、`belowGround`，不重复 | 能答哪几种场景查询；一种都不能答写空数组 |
 | `motionBlur` | 对象 | 无 | 是 | | 运动模糊怎么做，见下表 |
 | `determinism` | 字符串 | 无 | 是 | `hash-same-machine`、`tolerance` | 哈希档还是容差档 |
@@ -208,7 +208,7 @@
 | `color` | 对象 | `{ type, transfer, primaries, note? }` | 颜色层。`transfer` 必须是 `linear`，`primaries` 必须是 `rec709`：数值是线性编码，原色是 Rec.709 |
 | `meta` | 布尔 | 帧源名不是 `ext.<名字>` 时必须是 `true`（F29）；是 `ext.<名字>` 时必须是 `false`（F28） | 交不交每帧元数据 |
 | `depth`、`objectId`、`normal`、`motion` | `false` 或对象 | `false`，或 `{ type, note? }` | `false` 表示交不出 |
-| PS 3.1 里别的固定通道名 | `false` 或对象 | `false`，或 `{ type, note? }` | 可以不出现；不出现和 `false` 一样，表示交不出 |
+| PS 3.1 登记表里别的通道名（固定通道与光路通道） | `false` 或对象 | `false`，或 `{ type, note? }` | 可以不出现；不出现和 `false` 一样，表示交不出 |
 | `lightgroup:*` | `false` 或对象 | `false`，或 `{ type, note? }` | 可以不出现；不出现和 `false` 一样。取值不是 `false` 表示任何一个 `lightgroup:<名>` 都交得出。具体的 `lightgroup:<名>` 不得作键 |
 
 `type` 是这个输出的层文件里的数值类型，值域 `f32`、`u32`；它不说渲染时用的精度。`note` 是给人看的补充说明，不空的字符串，机器不读。
@@ -262,7 +262,7 @@
 | `outputs.objectId` | `u32` | `u32` | `u32`，另带覆盖率 |
 | `outputs.normal` | `f32` | `f32`（已定：依据同 `outputs.color.type` 那一格） | `f32` |
 | `outputs.motion` | `false` | `false` | `f32` |
-| `outputs` 里别的键 | 不出现 | 不出现 | `denoiseAlbedo`、`denoiseNormal`、`lightgroup:*`，都是 `f32` |
+| `outputs` 里别的键 | 不出现 | 不出现 | `denoiseAlbedo`、`denoiseNormal`、`lightgroup:*`，PS 3.1 的八个光路通道，都是 `f32` |
 | `sceneQuery` | 五种全有 | `bbox3d`、`anchor`、`belowGround` | 五种全有 |
 | `motionBlur.mode` | `native` | `accumulate` | `native` |
 | `motionBlur.auxAt` | `sub0` | `sub0` | `sub0` |
@@ -770,6 +770,7 @@ T2、T11 的静态扫描只扫本仓库里的文件；`limited` 帧源里第三�
 | 2026-11-20 | 第 6 节「1e-5」一行的出处 | 显卡相对差重量了一遍（1.52e-6），读数记进探针数据表 |
 | 2026-11-27 | 第 1 节加一条，新加 5.15，第 6 节加一行 | 核心帧源的预算准入、墙钟预算和原生库校验要报的四个码登记进错误码表（ER 5.3），要有条文点名它们。只加了一节口径和对要求预算的帧源的要求，没加字段，已有的条文、结构定义和判定函数都没动；版本见下一行 |
 | 2026-11-27 | 版本行 0.1.0-draft 改成 0.2.0-draft；第 6 节加「打了标签的契约版本行还带 `-draft`」一行 | 上一行新立的 5.15 是冻结以后的修改，又不是加可选字段：照写法约定第 6 节的字面，算破坏性修改，要升次版本。上一行原来写的「不升次版本」引错了第 6 节，改掉。变更说明见下 |
+| 2026-11-28 | 3.4 `outputs` 一行的值域、`outputs` 子表「别的通道名」一行、帧源登记表 `core` 的「`outputs` 里别的键」一格；结构定义 `caps.schema.json` 的 `description`；`source.json` 与判定函数里的登记表跟着加八个光路通道 | 输出通道契约 0.3.0-draft 登记了八个可选的光路通道，`outputs` 原来只收固定通道名和 `lightgroup:*` 作键，交得出光路通道的帧源写不进能力声明：放宽成收 PS 3.1 登记表里的通道名。只是给 `outputs` 的键加可选值，已有的能力声明照旧合规，不升版 |
 
 ### 0.2.0-draft 的变更说明
 

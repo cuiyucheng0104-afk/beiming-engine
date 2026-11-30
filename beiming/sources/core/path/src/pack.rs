@@ -221,7 +221,7 @@ fn rel_path(v: &Value, at: &str, ext: &str) -> R<String> {
 // ------------------------------------------------------------------------------------------ 读出来的包
 
 /// 材质参数（参数登记表：`baseColor`、`metallic`、`roughness`，可选的 `emissionColor`、`emissionStrength`）；`mix` 的 `set` 只列其中几个。
-/// 自发光两项只读、只校验，这一版不着色。
+/// 自发光两项在 `world_at` 里进内核材质的发光量（发光面不做直接光采样）；`mix` 节点改这两项的那一支不求值（`pattern_table` 只编底色、金属度、粗糙度）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Params {
     pub base_color: Option<[f64; 3]>,
@@ -229,6 +229,14 @@ pub struct Params {
     pub roughness: Option<f64>,
     pub emission_color: Option<[f64; 3]>,
     pub emission_strength: Option<f64>,
+}
+
+/// 发光面要不要做直接光采样。场景包材质有自发光时不做：照 Cycles 材质的 emission_sampling = NONE，不进灯的列表，只在相机射线或
+/// 材质采样的射线打中时计入（STRUCTURES.md 第 62 条）。没有时照旧采样：对相机可见的矩形灯是发光面片（scene.rs 的 `card_material`），
+/// 靠它在灯的列表里照亮，这样的包和加自发光之前逐位相同。
+// shortcut: 材质自发光与对相机可见的矩形灯同在一个包里时，灯面片也不采样（无偏，只是噪声大），要两样都对时把灯的列表按材质拆开
+pub fn samples_emission(p: &Pack) -> bool {
+    !p.materials.iter().any(|m| m.params.emission_strength.is_some_and(|s| s > 0.0))
 }
 
 /// 一个图案节点（节点登记表的四种）。读入时校验，`pattern_table` 编成内核的图案节点表。
@@ -1417,8 +1425,10 @@ pub fn world_at(p: &Pack, k: usize, size: (u32, u32)) -> Result<world::World> {
             opacity: 1.0,
             metalness: m.params.metallic.unwrap_or(0.0) as f32,
             roughness: m.params.roughness.unwrap_or(0.5) as f32,
-            emissive: [0.0; 3],
-            emissive_intensity: 0.0,
+            // 场景包材质的自发光（场景包契约 3.5）：辐亮度 = emissionColor × emissionStrength，不写时颜色是 [1, 1, 1]、强度是 0。
+            // 强度是 0 时这两格乘出来是 0，与没有这两个参数时逐位相同
+            emissive: m.params.emission_color.unwrap_or([1.0; 3]).map(|x| x as f32),
+            emissive_intensity: m.params.emission_strength.unwrap_or(0.0) as f32,
             map: None,
             normal_map: None,
             normal_scale: None,
@@ -1490,6 +1500,7 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
         w.settings.preset = name.to_string();
     }
     let mut sc = scene::build(&w, Path::new("."), presets, overrides)?;
+    sc.sample_emission = samples_emission(p);
     // 图案节点表：每个带图案节点的材质一段，材质记录的 pattern_first、pattern_count 指过去（以节点计）
     for (i, m) in p.materials.iter().enumerate().filter(|(_, m)| !m.pattern.is_empty()) {
         let t = pattern_table(m, &format!("materials[{i}].pattern"))?;
@@ -1779,7 +1790,7 @@ mod tests {
     }
 
     #[test]
-    fn emission_params_are_read_not_shaded() {
+    fn emission_params_are_read() {
         let mut v = manifest();
         v["materials"][0]["params"]["emissionColor"] = json!([2, 1, 0]);
         v["materials"][0]["params"]["emissionStrength"] = json!(3);
@@ -1790,6 +1801,17 @@ mod tests {
         assert_eq!((e.code, e.at.as_str()), (BAD_VALUE, "materials[0].params.emissionStrength"));
         let e = err_of(|v| v["materials"][0]["params"]["emissionColor"] = json!([0.2, -0.1, 0.5]));
         assert_eq!((e.code, e.at.as_str()), (BAD_VALUE, "materials[0].params.emissionColor[1]"));
+    }
+
+    #[test]
+    fn emission_sampling_off_only_with_material_emission() {
+        // 没有材质自发光的包照旧采样发光面（对相机可见的矩形灯靠它照亮）；强度 0 也算没有
+        assert!(samples_emission(&parse_manifest(&manifest()).unwrap()));
+        let mut v = manifest();
+        v["materials"][0]["params"]["emissionStrength"] = json!(0);
+        assert!(samples_emission(&parse_manifest(&v).unwrap()));
+        v["materials"][0]["params"]["emissionStrength"] = json!(2);
+        assert!(!samples_emission(&parse_manifest(&v).unwrap()));
     }
 
     /// 一个带一个三角形的 GLB（JSON 块加二进制块），用来测几何的读法与越界检查。

@@ -38,6 +38,7 @@ import { readExr } from '../../../verify/exr/exr.mjs';
 import { floorGate, welchGate, THRESHOLDS } from '../../../verify/floorgate.mjs';
 import { bevelBand, entityMask, highlightBand, highlightMask, lineMask, maskIoU, meanImage, normalAngleRms, penumbraWidth, relDiff } from '../../../verify/gauges.mjs';
 import { hdrFlip } from '../../../verify/hdrflip.mjs';
+import { LIGHT_PATHS } from '../caps.mjs';
 import { OUT, PRESETS, buildOidnRenderer, buildRenderer, missing } from './build.mjs';
 import { MATCH, SEEDS } from './level3.mjs';
 import { IDENTITY, translate, writePack } from './scenepack.mjs';
@@ -114,13 +115,14 @@ export function readRefLayers(root, address) {
 
 const readF32 = (file) => { const b = fs.readFileSync(file); return new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)); };
 
-/** 核心按参考包的设置渲一个种子、出层，返回 { layers: { color, 'lightgroup:<名>': RGB 浮点 }, id, coverage, adapter } */
-export function renderPasses(bin, packDir, { frame: k, size: [w, h], spp, seed, override }) {
+/** 核心按参考包的设置渲一个种子、出层，返回 { layers: { color, 'lightgroup:<名>', 光路通道与表面颜色（要了 --light-paths 时）: RGB 浮点 }, id, coverage, adapter }。
+ *  args 接在 render-pack 的参数后面 */
+export function renderPasses(bin, packDir, { frame: k, size: [w, h], spp, seed, override, args = [] }) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-level4-'));
   try {
     const dir = path.join(tmp, 'passes'), stats = path.join(tmp, 's.json');
     const r = spawnSync(bin, ['render-pack', packDir, '-o', path.join(tmp, 'o.png'), '--passes', dir, '--stats', stats, '--frame', String(k), '--spp', String(spp),
-      '--width', String(w), '--height', String(h), '--no-denoise', '--presets', PRESETS, '--override', JSON.stringify({ native: override })],
+      '--width', String(w), '--height', String(h), '--no-denoise', '--presets', PRESETS, '--override', JSON.stringify({ native: override }), ...args],
     { encoding: 'utf8', maxBuffer: 1 << 28, env: { ...process.env, THREERT_SEED: String(seed) } });
     if (r.status !== 0) throw Object.assign(new Error(`render-pack ${path.basename(packDir)} 种子 ${seed} 失败：${r.stderr.trim().split('\n').at(-1)}`), /adapter|GPU|显卡/i.test(r.stderr) ? { missing: 'GPU' } : {});
     const table = JSON.parse(fs.readFileSync(path.join(dir, 'passes.json'), 'utf8'));
@@ -128,7 +130,9 @@ export function renderPasses(bin, packDir, { frame: k, size: [w, h], spp, seed, 
     if (rgba.length !== 4 * n) throw new Error(`color 层的大小不对：${rgba.length} 个数，要 ${4 * n}`);
     for (let i = 0; i < n; i++) { color[3 * i] = rgba[4 * i]; color[3 * i + 1] = rgba[4 * i + 1]; color[3 * i + 2] = rgba[4 * i + 2]; }
     const layers = { color };
-    for (const c of table.channels.filter((x) => x.name.startsWith('lightgroup:'))) layers[c.name] = readF32(path.join(dir, `lightgroup-${c.name.slice('lightgroup:'.length)}.f32`));
+    for (const c of table.channels.filter((x) => x.name.startsWith('lightgroup:') || LIGHT_PATHS.includes(x.name))) layers[c.name] = readF32(path.join(dir, `${c.name.replace(':', '-')}.f32`));
+    // 光路通道的三层表面颜色不是登记的通道，在通道声明的私有数据里
+    for (const [name, file] of Object.entries(table.ext?.['core.surfaceColors'] ?? {})) layers[name] = readF32(path.join(dir, file));
     const s = JSON.parse(fs.readFileSync(stats, 'utf8'));
     return { layers, albedo: readF32(path.join(dir, 'denoiseAlbedo.f32')), normal: readF32(path.join(dir, 'denoiseNormal.f32')), id: new Uint32Array(readF32(path.join(dir, 'objectId.u32')).buffer), adapter: s.adapter ?? s.gpu ?? null };
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }

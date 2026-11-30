@@ -1,6 +1,6 @@
 # 核心帧源 · 内核的四样内部结构
 
-读者｜要改内核、或要在内核里移植闭包、灯、图案节点、降噪、输出通道的人与 agent　冻结标记｜[FREEZE.json](FREEZE.json)（版本 1.2.7，2026-11-27）　来源与历史｜[PROVENANCE.md](PROVENANCE.md)
+读者｜要改内核、或要在内核里移植闭包、灯、图案节点、降噪、输出通道的人与 agent　冻结标记｜[FREEZE.json](FREEZE.json)（版本 1.2.8，2026-11-30）　来源与历史｜[PROVENANCE.md](PROVENANCE.md)
 
 这份条文定死路径追踪内核内部四样东西的形状：**材质记录、光线负载、随机维度、输出通道**。定下来是为了让后面几类移植能分给不同的人同时做：各改各的函数，不改这四样的形状。
 
@@ -229,12 +229,13 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | `closure_albedo(c, wi) → vec3` | 一个移植的闭包的反照率（`bsdf_albedo` 与层间权重都用它） | 已落地（1.2.0 加） |
 | `closure_sample_weight(weight) → f32` | 分配闭包时的取样权重，照 Cycles 的 `closure/alloc.h`；小于 1e-5 时为 0，不建这个闭包 | 已落地（1.2.0 加） |
 | `surface_shader_denoising_albedo(sd) → vec3` | 降噪用的反照率：照 Cycles 的 `film/denoising_passes.h` 在「首次命中、不跟反射、不按粗糙度加权」时的值，漫反射类闭包的 `bsdf_albedo` 之和。上游顶替取上游的底色 | 已落地（1.2.0 加；主循环在相机命中处读它） |
+| `surface_shader_diffuse(sd)`、`surface_shader_glossy(sd)`、`surface_shader_transmission(sd)` → vec3 | 光路通道的三类表面颜色：漫反射、光泽、透射类闭包各自的 `bsdf_albedo` 之和，照 Cycles 的同名函数（光泽只算反射，透射只算透射）。漫反射就是 `surface_shader_denoising_albedo`；移植的闭包里微表面只有反射，透射是 0；上游顶替的闭包光泽、透射都取 1（第 63 条） | 已落地（1.2.8 加），只在编译开关 `light_passes` 的变体里 |
 
 返回的结构：
 
 | 结构 | 字段 | 状态 |
 |---|---|---|
-| `BsdfEval` | `diffuse`、`glossy`（vec3）：漫反射与光泽闭包各自的部分；`sum`（vec3）：全部闭包之和，已含余弦；`pdf`（f32）：各闭包的密度按 `sample_weight` 的加权平均 | `sum`、`pdf` 已落地（直接光读 `sum`，`light_mis` 读 `pdf`，采样在 `surface_shader_bsdf_sample_closure` 里读它算权重）；`diffuse`、`glossy` 已写未读（`glossy` 只拿来算上游的高光份额）。积分器不读这个结构（权重已经在采样函数里算好） |
+| `BsdfEval` | `diffuse`、`glossy`（vec3）：漫反射与光泽闭包各自的部分；`sum`（vec3）：全部闭包之和，已含余弦；`pdf`（f32）：各闭包的密度按 `sample_weight` 的加权平均 | `sum`、`pdf` 已落地（直接光读 `sum`，`light_mis` 读 `pdf`，采样在 `surface_shader_bsdf_sample_closure` 里读它算权重）；`diffuse`、`glossy` 1.2.8 起有读者：光路通道按它们分漫反射与光泽（逐盏的灯在 `direct_light` 里读，第一次散射在积分主循环里读采样结果的 `eval`），`glossy` 另拿来算上游的高光份额。除此之外积分器不读这个结构（权重已经在采样函数里算好） |
 | `BsdfSample` | `wo`（vec3）采到的方向，全 0 表示没采到；`eval`（`BsdfEval`）；`pdf`（f32），奇异的一瓣为 0；`label`（i32）采样标签 `LABEL_*`，位照 Cycles；`sampled_roughness`（vec2）；`eta`（f32）折射率比；`weight`（vec3）通量的权重 | `wo`、`pdf`、`label`、`sampled_roughness`、`weight` 已落地；`eval` 已写未读（上游顶替不填）；`eta` 已写未读（移植的闭包只有反射，恒 1） |
 | `BsdfPick` | `closure`（u32）选中的下标；`rand`（vec3）重新拉伸后的随机数 | 已落地 |
 | `ClosureEval` | `eval`（vec3）、`pdf`（f32） | 已落地 |
@@ -508,12 +509,13 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | 7 | `FILM_AUX_NORMAL` | xyz 法线（相机空间，长度 1） | 同上 | 已落地 |
 | 8 | `FILM_AUX_HIT` | xyz 命中点（世界坐标），w 物体表下标加 1（存成浮点数值；没打到：全 0） | 同上 | 已落地（1.2.1）：宿主拿它求 motion 层 |
 | 9 | | 预留 | | 预留 |
-| `film_lightgroup_first` 起 | | 第 k 个灯组的 rgb 累加和 | 累加 | 已定义，没有场景走到过 |
+| `film_lightpath_first` 起（请求了光路通道时，11 格） | `FILM_LP_*` | 光路通道那一块，见下「光路通道」 | 累加 | 已落地（1.2.8） |
+| `film_lightgroup_first` 起 | | 第 k 个灯组的 rgb 累加和 | 累加 | 已落地（1.2.2） |
 
 **步长的规矩**：
 
 - **步长只许读全局参数**（`P.film.film_stride`；灯组的起点读 `P.film.film_lightgroup_first`）。**任何一侧都不许自己算**，也不许写死数字：内核里步长只在 `film_pixel_first` 一处乘；Rust 一侧读回时按参数里的步长分块。
-- **步长不小于 10 加灯组数。** 实际由 `KernelFilm::new` 向上取到 4 的倍数（每个像素的记录对齐到 64 字节）：不请求灯组时是 12，不是 10。这是量出来的：苹果显卡上步长 10、11 的稳态比步长 12、16 慢 5%。末尾多出来的格子没人读写；代价是缓冲大两成，个别分辨率下能请求的灯组数少至多 3 个。
+- **步长不小于 10 加灯组数**（请求了光路通道时再加 11）。 实际由 `KernelFilm::new` 向上取到 4 的倍数（每个像素的记录对齐到 64 字节）：不请求灯组时是 12，不是 10。这是量出来的：苹果显卡上步长 10、11 的稳态比步长 12、16 慢 5%。末尾多出来的格子没人读写；代价是缓冲大两成，个别分辨率下能请求的灯组数少至多 3 个。
 - `FILM_FIXED` 只用来让两侧对数；内核读的是全局参数。
 
 **灯组**：
@@ -521,6 +523,15 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 - 灯组数是这次渲染请求的灯组数，不是场景里的。开渲之前按 `步长 × 16 × 宽 × 高` 算缓冲大小（`film_bytes`），超过显卡单个缓冲绑定的上限就报错，并写明这个分辨率下这次最多能要几组。参考数：英伟达那块显卡上单个缓冲最大 2 GiB，4K 时每像素最多 16 个 vec4，也就是 6 个灯组。
 - 输出通道的灯组在代码里统一叫 `lightgroup`。它与上游那个「每 16 盏灯一组的包围球表」（`LIGHT_GROUP`、`light_group_at`）不是一回事。
 - 请求灯组：`core-render render-pack --passes` 请求场景包里的全部灯组（组名按在灯清单里第一次出现的次序，下标就是灯记录里的槽位），层文件 `lightgroup-<名>.f32`，通道声明里是 `lightgroup:<名>`；Rust 的入口是 `Params.film = KernelFilm::new(n)`。任务描述里还没有请求灯组的字段。读回在 `Frame.lightgroups`（每组一层，每个像素的均值）。
+
+**光路通道**（输出通道契约 3.1、5.11；1.2.8 加）：
+
+- 只在请求了光路通道时有：`Params.film = KernelFilm::with_light_paths(n)`，`film_lightpath_first` 是固定部分的长度 10，灯组从 21 起；不请求时 `film_lightpath_first` 是 0（`KernelFilm::new`），缓冲的形状、内核的源码（编译开关 `light_passes` 关着）与加光路通道之前逐字相同。`core-render render-pack --passes DIR --light-paths` 请求它。
+- 那一块 11 格，位置两侧同名（`FILM_LP_*`，`FILM_LIGHT_PATHS` 是 11）：0 到 5 是漫反射、光泽、透射各自的直接光与间接光（间接光那一格是直接光的加 1），6 自发光，7 背景，8 到 10 是漫反射、光泽、透射三类表面颜色。各格的 rgb 是累加和，w 空着。
+- 每次贡献（已乘通量、已夹取，与加进颜色、灯组的是同一个值）照 Cycles 的 `kernel/film/light_passes.h` 分：阴影射线的贡献（`film_write_direct_light`）在路径还没散射时（相机射线第一次命中的那个点上）是直接光，按这一次求值里漫反射、光泽各占的份额分三类；射线路上打到的发光与背景（`film_write_emission_or_background_pass`）在路径还没散射时进自发光或背景，第一次散射之后第 1 次弹射打中的是直接光；别的都是间接光，按第一次散射那次采样的份额（Cycles 的 `pass_diffuse_weight`、`pass_glossy_weight`）分。透射的份额是 1 减漫反射减光泽，不另存。第一次散射在介质里的路径之后的贡献不进任何一层（Cycles 的体积通道这里没有登记）。
+- 一个样本的光路状态是模块级的私有变量 `film_lp`（`LightPathState`：分类 `kind`，第一次散射的份额，逐盏的灯这一次求值的份额，`direct_light` 返回值里光泽那一份）。分类三种：`LIGHT_PATH_CAMERA`（还没散射）、`LIGHT_PATH_SURFACE`、`LIGHT_PATH_VOLUME`。
+- `direct_light` 的返回值（逐盏的灯之外的那些：上游顶替的闭包、多于 `RIS_EXACT` 盏的本地灯、发光三角、环境）不分漫反射与光泽：光泽那一份取上游 `--signals` 一路记的 `state.legacy.dl_spec` 减去逐盏的灯加进去的那些，其余算漫反射（第 63 条）。
+- 表面颜色在相机射线第一次命中表面时写一次（已乘通量），照 Cycles 的 `kernel/film/data_passes.h`。读回（`Gpu::render`）：直接光、间接光是光的累加和除以同类表面颜色的累加和，样本数约掉，除法照 `kernel/film/read.h` 的读法与 `util/color.h` 的 `safe_divide_even_color`（`gpu::light_path_divide`：颜色是 0 的分量取 0，再用别的分量补成灰）；自发光、背景与三类表面颜色除以样本数。读回在 `Frame.light_paths`。
 
 几条写死的语义（通道的名字、单位、取法照仓库里已经冻结的通道契约，这里只定它们在缓冲里的位置）：
 
@@ -554,6 +565,9 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | `film_add_light(L, bounce, lightgroup)` | 路径上的一次贡献（已乘通量、已夹取）：加进这个样本的颜色；`lightgroup` 不是 `LIGHTGROUP_NONE` 时，同一个值直接加进那个灯组（还要求槽位小于请求的灯组数、值是有限的）。`bounce`：这次贡献出在路径的第几个顶点，现在没人用（留给按直接光、间接光分夹取上限） | 加进颜色的一支已落地。往灯组里写的那一支 1.2.2 起落地：`light.wgsl` 的 `film_add_direct`（逐盏的直接光）、`film_add_forward`（材质采样打中矩形纯光、落进平行光的盘）带灯的槽位；主循环里别的调用（雾、介质、天空、发光三角）照旧传 `LIGHTGROUP_NONE` |
 | `film_write_aux(AuxSample)` | 写辅助样本的两格，覆盖写 | 已落地（入口 `aux_sample` 调它） |
 | `film_write_sample(SampleResult)` | 样本结束时写其余通道。每个样本调一次。四格先都读出来再写回去（读一格写一格地交替，苹果显卡上稳态慢约 1%） | 已落地 |
+| `film_lp_shadow(L, dw, gw)`、`film_lp_forward(L, background)` | 光路通道：阴影射线的一次贡献（`dw`、`gw` 是这一次求值的漫反射、光泽份额，只在路径还没散射时用）；射线路上打到的发光与背景。都在 `film_add_light` 的同一处调，收同一个值 | 已落地（1.2.8），只在编译开关 `light_passes` 的变体里 |
+| `film_lp_scatter(kind, dw, gw)`、`film_lp_colors(diffuse, glossy, transmission)` | 光路通道：第一次散射定分类与份额（已经散射过就不改）；相机射线第一次命中处的三类表面颜色 | 同上 |
+| `film_lp_split(L, direct, dw, gw)`、`film_lp_add(slot, L)`、`film_lp_share(part, sum)` | 上面四个用的：按份额分进三类、加进那一块的一格（非有限的值不加）、逐分量的 part ÷ sum（sum 是 0 取 0） | 同上 |
 
 `SampleResult`（一个样本的结果）是模块级的私有变量 `film_sample`，随路径推进累加：
 
@@ -673,6 +687,14 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 61. 材质采样继续弹射的射线（1.2.7 起）照 Cycles 的 `integrate_surface_bsdf_bssrdf_bounce`（`kernel/integrator/shade_surface.h:577-582`）从着色点出发：起点经 `integrate_surface_ray_offset` 对自己的三角形沿新方向做自交测试，测中不抬、测不中抬 `ray_offset`（与第 51 条阴影射线同一个函数），`tmin` 为 0；反射与透射同一个式子，`ray_offset` 都朝翻向来路的几何法线。求交跳过出发处的图元照 `kernel/integrator/intersect_closest.h:382-385`（`ray.self` 取上一次命中）：`Ray` 的 `self_object`、`self_prim`、`self_inst` 由继续弹射写，主循环的 `trace` 前记进 `trace_self`、测完清；软件求交在叶子里跳过，硬件求交经 `trace_opaque_from` 在同一个查询语句里步过（第 51 条的做法与它的差异照旧：与自己同一距离上的别的面跟着被跳过）。相机射线与介质散射点不跳过（Cycles 的散射点 `sd->prim` 是 `PRIM_NONE`）。不照搬的：Cycles 穿透的一瓣（`LABEL_TRANSPARENT`）只把 `tmin` 挪到 `intersection_t_offset(sd->ray_length)`，这里没有那一瓣的闭包，镂空照旧在 `trace` 里步过；过程几何照旧沿几何法线挪开、不跳过自己（理由同第 51 条）；从面上出发时恰好 `t = 0` 的相邻三角形（出发点落在公共边上）：Cycles 收；软件求交的三角形求交照旧只收 `t > 0`（第 46 条），不收；硬件求交的查询从 `tmin = 0` 起，收，与 Cycles 相同（自己的三角形按图元号跳过，与它同一距离上的别的面跟着被跳过，见上）。上游的 `offset_origin` 别处照旧（玻璃背面的 `light_origin`、`sun_light`、`direct_light` 里上游顶替的闭包、多于 `RIS_EXACT` 盏的本地灯与发光三角的阴影射线起点、阴影射线穿玻璃的 `glass_tr`）。这一改动改全部场景的渲染结果，两台机器的回归基线要重记。【实测，改之后】苹果显卡（M5 Pro），对照是在源码副本里只把这一处改回沿法线挪开、不跳过自己：`l4-ao` 方块底边往下第 1 到 8 行的地面亮度比（量法同下）0.9999、1.0000、1.0001、1.0000、1.0001、1.0000、0.9999、1.0000，对照 1.0056、1.0044、1.0030、1.0020、1.0015、1.0010、1.0007、1.0006（与下面改之前的记录逐个相同）；`l4-ao` 两道门过：color 的 HDR-FLIP 2.31e-3（门 3.02e-3）、Welch 显著比例 0，`lightgroup:key` 2.49e-3（门 3.23e-3）、0，勾线 IoU 0.9675，软件求交同样过。第 4 级其余判的取值点都过，只有 `l4-highlight-r006-k10` 三帧的 Welch 不过（2.3e-2、3.7e-3、1.4e-2），对照读数相同，改之前就不过（第 50 条）。第 2 级：「从挪开的射线起点算」「遮挡距离直接拿 hit.t 比」两项负对照只注入改错时判不出（读数 −5.71e-6、−9.86e-8，登记 2.00e-4、−1.48e-3），它们改错的那两处只在起点挪开时起作用（第 24 条）；改成先把起点改回挪开、再注入改错之后读数 2.03e-4、−1.59e-3，都在登记值的 ±30% 之内、解析场景判它们不过，第 2 级全过，端到端 20 项全过。回归核对：有原始输出的上游场景软件求交 42 个、硬件求交 43 个变了，状态都照旧是 pass；整帧均值的相对变化最大的是 `surface/windows-mirror`（硬件求交 +2.4e-3、软件求交 −5.5e-5）、`cache/slit`（+5.4e-4）、`water/scatter`（+1.3e-4）、`cache/two-bounce`（+1.0e-4），其余不到 6e-5；对照与原基线逐位相同。`surface/windows-mirror` 软硬件变化差得多的原因（硬件求交，8 个种子，各种子成对比，±是标准误）：直视的墙两种做法逐位相同，变化全在镜里的地面（画面第 60 到 89 行）：硬件求交地面 +7.7e-3 ± 1.8e-3，软件求交 +2.7e-4 ± 2.0e-4。软件求交对硬件求交本来就有固定的差，与这次改动无关：墙 +2.06e-2 ± 1.9e-3（改前改后相同），地面改前 −2.87e-2 ± 2.8e-3、改后 −2.16e-2 ± 1.8e-3。所以硬件求交的地面是往软件求交那边挪了 0.7%，整帧均值的软硬件差变大，只是因为墙与地面的差本来一正一负、互相抵掉一部分。只把起点改回挪开、照旧跳过自己的变体与改之前逐位相同，说明这一份变化来自起点不再挪开，不来自跳过自己的图元；跳过同一距离上的别的面只发生在出发点落在公共边上的时候，补不出整片地面 0.7% 的亮度；收下 `t = 0` 的相邻三角形会让画面变暗，方向也不对。软硬件那份固定的差另有原因，这里没有查。只在硬件求交下变了的 `sky/uniform-irradiance`（+1.85e-5）与 `texture-srgb-decode`（+1.83e-5）：变的是同样位置的 48 个像素，都由偏暗变亮；只加跳过自己、起点照旧挪开的变体已经变了 47 个；软件求交对硬件求交的像素差之和由 −0.285 缩到 −0.019。说明改之前硬件求交从挪开的起点出发仍有零星打中自己（两千米宽的平面，三角形很大），跳过自己的图元以后没有了。计时场景（`light/many-shadowed`，硬件求交）稳态 2.34 s，对照 2.17 s（慢约 8%：射线从面上出发，硬件求交的第一次查询常先打中自己、再从它之后查一次）。【实测，改之后】英伟达显卡（RTX 5090，Vulkan，内核源码摘要 72b9ca3a7047ac4a，镜像件共用网格合入之前的源码）：`l4-ao` 两道门过：color 的 HDR-FLIP 2.31e-3（门 3.02e-3）、Welch 显著比例 0，`lightgroup:key` 2.49e-3（门 3.23e-3）、0，勾线 IoU 0.9675，软件求交同样过（读数相同）；第 4 级判的取值点里 `l4-highlight-r006` 有六帧的 Welch 不过：k1 第 0、1 帧，k4 第 1 帧，k10 第 0、1、2 帧（显著比例 0、4.9e-3、4.3e-3、2.0e-2、6.9e-3、1.4e-2，显著比例不到 α 的四帧是 p 值直方图不平），HDR-FLIP 都过，没有在英伟达显卡上量对照，原因没有查；其余判的取值点都过，五项负对照都判得出。第 2 级全过，两项接线负对照读数 2.03e-4、−1.59e-3，与苹果显卡相同。回归核对与基线有 86 处不同（这一改动改全部场景的结果，基线要重记）。下面是改之前的记录。
 改之前：继续弹射的射线沿几何法线挪开 `1e-4 × max(1, |P| 的最大分量)`（上游的 `offset_origin`，第 51 条），Cycles 不挪、从着色点出发跳过自己的图元。离贴地物体很近的地面点往物体上弹的射线因此打得高一点：`l4-ao` 方块底边那条暗线（遮蔽勾线）被少打到，方块正前方贴着接触线的地面偏亮。【实测】苹果显卡（M5 Pro），核心 16 个种子均值对参考收敛图，方块底边往下第 1 到 8 行的地面亮度比：挪 1e-4（现状）1.0056、1.0044、1.0030、1.0020、1.0015、1.0010、1.0007、1.0006；只把这一处改成挪 1e-5：1.0005、1.0005、1.0004、1.0002、1.0003、1.0001、1.0000、1.0000；改成挪 1e-3：1.062、1.040、1.024、1.016、1.011、1.008、1.006、1.005。`l4-ao` 的 Welch 判不过（color 与 `lightgroup:key` 显著比例 1.5e-2，α 0.01）来自这里，不来自图案节点；改之前 `l4-ao` 的两道门照实判不过。
 
+**光路通道与自发光**（1.2.8 加）
+
+62. 场景包材质的自发光（`emissionColor` × `emissionStrength`，场景包契约 3.5）只在相机射线或材质采样的射线打中时计入，发光网格不做直接光采样：相当于 Cycles 材质的 `emission_sampling` 取 `NONE`（Blender 的缺省是 `AUTO`，要对拍的参考包得照这个设）。做法是场景包里有材质的 `emissionStrength` 大于 0 时，`Scene::sample_emission` 为假（`pack::samples_emission`）：`prepare` 把灯的列表清空（`P.counts.y` 是 0），直接光不采发光面，材质采样打中发光面时 `emit_mis` 取 1。没有材质自发光的包照旧采样发光面：对相机可见的矩形灯是发光面片，靠灯的列表照亮，这样的包与加光路通道之前逐位相同。两样同在一个包里时，灯面片也不采样，结果无偏、噪声变大，要两样都对得把灯的列表按材质拆开，还没做。图案节点 `mix` 改发光参数的一支还不求值（图案节点表只编底色、金属度、粗糙度三样）。上游的场景脚本照旧把发光三角放进灯的列表。
+63. 光路通道里上游顶替的闭包（带清漆、透射、漫反射粗糙度或不透明度小于 1 的材质）分不准：它的求值不分漫反射与光泽，直接光的光泽份额借上游 `--signals` 的高光份额（`state.legacy.split_frac`、`dl_spec`），其余算漫反射；第一次散射采到透射的一瓣全算透射，别的照高光份额分；光泽、透射两类的表面颜色取 1，漫反射取上游的底色。所以这类材质的光泽、透射两层是乘了反照率的光，和 Cycles 的不是一个口径，颜色照 Cycles 合成回去仍相等（相除再相乘约掉）。移植的闭包照 Cycles 的 `bsdf_eval_accum` 只有漫反射与光泽两类，透射两层恒 0。
+64. 雾、大气、介质（体积一类）的贡献不进任何一个光路通道，第一次散射在介质里的路径之后的贡献也不进（Cycles 记进体积的两层，输出通道契约没有登记）。所以开着这几样时 Σ 三类 ×表面颜色 + 自发光 + 背景小于颜色。背景对相机不可见（`world.visibleToCamera` 是 `false`）时背景层是 0，照输出通道契约 5.11。
+
+第 62 到 64 条对 Cycles 的读数【实测】（`../chassis/lightpaths.mjs`，标准答案机的光路小套五个场景包，变基到 main 之后的内核（1.2.8，源码摘要 `66f43b7aec8d1467`），苹果 M5 Pro 与 RTX 5090 两台的 HDR-FLIP 与能量比相同到三位有效数字，只有 `l4-bevel` 的两层间接光与两个场景的 Welch 显著比例有差，全表与原因见 [README.md](README.md)「光路通道对拍」）：第 62 条的自发光，`l4-emission` 里相机直接看到的发光面 `emission` 能量比 1.0000，两道门都不过，偏差在面片轮廓的部分覆盖像素上，且与参考包自己 16 个种子均值对其收敛图的偏差几乎正好相反（变基前按 8 × 8 块相关 0.92，变基后这一层读数到列出的位数没变），推断是参考包一侧（没用别的采样图案重出参考包坐实）；被它照亮的地面与球，四层漫反射、光泽两道门都过、能量比 1.0000，材质采样打中发光面算直接光这一口径与 Cycles 对得上。第 63 条这一套没有上游顶替的闭包，没量。第 64 条只量到背景对相机可见的一半：`environment` 在 `l4-bevel`、`l4-mirror`、`l4-emission` 上两道门都过、能量比 1.0000；背景不可见、雾与介质这一套都没有。没有透射材质，透射两层五包两边都是 0。没覆盖到的：`l4-bevel` 的 `diffuseIndirect`（能量比 0.0476 / 0.0297）、`glossyIndirect`（0.0198 / 0.0205）门过但不作数：核心丢了 95% 以上的能量，两道门却都过（HDR-FLIP 1.63e-3 / 1.42e-3 对阈值 4.34e-3、2.74e-3 / 2.52e-3 对 5.80e-3，Welch 显著比例 0、测到 104 到 107 个单元、p 值直方图平）；低能量、高方差的层参考包种子对种子的地板本来就大，两道门对这类层判不出缺失，判法与阈值没动，要不要把能量比升格为门交给阈值文件的签字流程。
+
 ## 编号登记表
 
 **要新号向核心帧源的负责人要；改登记表不算变更。** 拿到号之后：在这里登记，在着色器（与 Rust 一侧）加常数，运行 `freeze.mjs --update` 把新常数补进冻结标记。
@@ -748,7 +770,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | 块 | 长度 | 主人 | 块里空着的 |
 |---|---|---|---|
 | `integrator` | 4 个 vec4 | 核心帧源 | 没有空位（16 个字段都起了名） |
-| `film` | 1 个 vec4 | 核心帧源 | `reserved` 一格 |
+| `film` | 1 个 vec4 | 核心帧源 | 没有空位（1.2.8 起 `reserved` 一格起名 `film_lightpath_first`） |
 | `table_first_ext` | 2 个 vec4 | 核心帧源 | 见下一张表 |
 | `filter_table` | 257 个 vec4（1.2.0 加） | 核心帧源（成像） | `reserved0`、`reserved1`、`reserved2` 三格 |
 
@@ -777,7 +799,8 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | 7 | `FILM_AUX_NORMAL` | xyz 已落地；w 空着 |
 | 8 | `FILM_AUX_HIT` | 已落地（1.2.1） |
 | 9 | | 预留 |
-| 10 起 | 灯组，每组一格 | 已定义 |
+| 10 起（请求了光路通道时） | 光路通道那一块 11 格：`FILM_LP_DIFFUSE_DIRECT`（0）、`FILM_LP_DIFFUSE_INDIRECT`（1）、`FILM_LP_GLOSSY_DIRECT`（2）、`FILM_LP_GLOSSY_INDIRECT`（3）、`FILM_LP_TRANSMISSION_DIRECT`（4）、`FILM_LP_TRANSMISSION_INDIRECT`（5）、`FILM_LP_EMISSION`（6）、`FILM_LP_ENVIRONMENT`（7）、`FILM_LP_DIFFUSE_COLOR`（8）、`FILM_LP_GLOSSY_COLOR`（9）、`FILM_LP_TRANSMISSION_COLOR`（10）；长度 `FILM_LIGHT_PATHS`（11）。数是从那一块的起点 `film_lightpath_first` 数的 | 已落地（1.2.8） |
+| 10 起（没请求光路通道时；请求了是 21 起） | 灯组，每组一格 | 已落地 |
 
 ### 编译开关与入口
 
@@ -788,6 +811,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `hwrt`、`strict`、`cutout_lite`、`cutout_lite2`、`last_direct`、`last_sun`、`light_pick`、`merged`、`uniform_tables`、`whole_tables`、`guard` | 开关 | 已落地（上游） | 显卡与布局 |
 | `aux` | 开关 | 已落地（1.1.0 加） | 输出通道：这次渲染要辅助层。开了多一个入口 `aux_sample`，颜色样本写首次命中的物体、数覆盖率；关着时颜色内核里没有这几样。由 `Gpu::render` 的 `aux` 决定，不是显卡的开关 |
 | `pixel_filter` | 开关 | 已落地（1.2.0 加） | 成像：这次渲染查像素滤波表。开了相机射线的像素内偏移经 `filter_table_read` 查全局参数的 `filter_table`；关着时偏移就是像素滤波的两个随机数本身（盒式宽 1），内核与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `filter_table.use_filter_table` 决定 |
+| `light_passes` | 开关 | 已落地（1.2.8 加） | 输出通道：这次渲染请求了光路通道。开了每次贡献另按光路分进光路通道那一块，相机首次命中处写三类表面颜色；关着时内核里没有这几样，与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `film.film_lightpath_first` 不是 0 决定 |
 | `sample_clamp` | 开关 | 已落地（1.2.0 加） | 成像：这次渲染照 Cycles 的口径夹取。开了每次贡献经 `film_clamp_contribution`；关着时只有上游的亮度夹取，内核与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `integrator` 的两个夹取上限有没有一个不是 0 决定 |
 | `main` | 入口 | 已落地（上游） | 颜色样本，每个变体都有 |
 | `aux_sample` | 入口 | 已落地（1.1.0 加），只在 `aux` 的变体里 | 输出通道：辅助样本 |

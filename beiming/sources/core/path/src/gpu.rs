@@ -143,7 +143,8 @@ pub struct KernelFilm {
     pub film_lightgroup_first: u32,
     /// 这次渲染请求的灯组数。
     pub num_lightgroups: u32,
-    pub reserved: u32,
+    /// 北冥：光路通道那一块在像素里的位置（`FILM_LP_*`，共 `FILM_LIGHT_PATHS` 格）；0：没请求光路通道。
+    pub film_lightpath_first: u32,
 }
 
 /// 北冥：输出缓冲 film 固定部分各通道的位置（film.wgsl 里同名，库测试逐个比数值）：颜色与样本数、降噪用的反照率
@@ -163,6 +164,51 @@ pub const FILM_FIXED: u32 = 10;
 /// 每个像素的步长向上取到这个数的倍数（4 个 vec4 是 64 字节）。量出来的：苹果显卡上步长 10、11 比步长 12、16 的
 /// 稳态慢 5%（同样只写前四格），每个像素的记录对不齐 64 字节时写起来就慢。多出来的格子没人读写。
 pub const FILM_STRIDE_ALIGN: u32 = 4;
+/// 北冥：光路通道那一块（film.wgsl 里同名）：八个光路通道（输出通道契约 3.1 的次序）与三类表面颜色各一格，排在固定部分后面、
+/// 灯组前面，只在请求了光路通道时有（`KernelFilm::with_light_paths`）。各格存累加和：读回时直接光、间接光除以同类表面颜色的累加和
+/// （`light_path_divide`），自发光、背景除以样本数。
+pub const FILM_LP_DIFFUSE_DIRECT: u32 = 0;
+pub const FILM_LP_DIFFUSE_INDIRECT: u32 = 1;
+pub const FILM_LP_GLOSSY_DIRECT: u32 = 2;
+pub const FILM_LP_GLOSSY_INDIRECT: u32 = 3;
+pub const FILM_LP_TRANSMISSION_DIRECT: u32 = 4;
+pub const FILM_LP_TRANSMISSION_INDIRECT: u32 = 5;
+pub const FILM_LP_EMISSION: u32 = 6;
+pub const FILM_LP_ENVIRONMENT: u32 = 7;
+pub const FILM_LP_DIFFUSE_COLOR: u32 = 8;
+pub const FILM_LP_GLOSSY_COLOR: u32 = 9;
+pub const FILM_LP_TRANSMISSION_COLOR: u32 = 10;
+pub const FILM_LIGHT_PATHS: u32 = 11;
+/// 北冥：八个光路通道的名字（输出通道契约 3.1 的次序，也是 `FILM_LP_*` 前八格的次序）。
+pub const LIGHT_PATH_NAMES: [&str; 8] = ["diffuseDirect", "diffuseIndirect", "glossyDirect", "glossyIndirect", "transmissionDirect", "transmissionIndirect", "emission", "environment"];
+
+/// 北冥：光路通道的读出照 Cycles（kernel/film/read.h 的 film_get_pass_pixel_light_path）：光的累加和除以表面颜色的累加和，样本数约掉；
+/// 除法是 util/color.h 的 safe_divide_even_color：颜色是 0 的分量取 0，再按「尽量出灰」用别的分量补。
+pub fn light_path_divide(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    let d = |k: usize| if b[k] != 0.0 { a[k] / b[k] } else { 0.0 };
+    let (mut x, mut y, mut z) = (d(0), d(1), d(2));
+    if b[0] == 0.0 {
+        if b[1] == 0.0 {
+            x = z;
+            y = z;
+        } else if b[2] == 0.0 {
+            x = y;
+            z = y;
+        } else {
+            x = 0.5 * (y + z);
+        }
+    } else if b[1] == 0.0 {
+        if b[2] == 0.0 {
+            y = x;
+            z = x;
+        } else {
+            y = 0.5 * (x + z);
+        }
+    } else if b[2] == 0.0 {
+        z = 0.5 * (x + y);
+    }
+    [x, y, z]
+}
 
 /// 北冥：`wgpu::Limits` 的每一项，键是 wgpu 的字段名。这里没开 wgpu 的 serde，从 Debug 的文本 `Limits { 名: 数, … }` 里取：
 /// 这一版的每一项都是整数（`limits_json_takes_every_limit` 守着）；哪天出了不是整数的项，原样记成字符串。
@@ -183,7 +229,8 @@ pub fn features_json(f: wgpu::Features) -> Vec<&'static str> {
 /// 输出缓冲的字节数：每个像素 `film_stride` 个 vec4。`limit` 是显卡单个缓冲绑定的上限（也不许超过单个缓冲的上限）：
 /// 超过就报错，并写明这个分辨率下这次最多能要几个灯组。形状对不上（不是 `KernelFilm::new` 填的）也报错。
 pub fn film_bytes(w: u32, h: u32, film: &KernelFilm, limit: u64) -> Result<u64> {
-    if film.film_lightgroup_first < FILM_FIXED || film.film_stride < film.film_lightgroup_first + film.num_lightgroups {
+    let lightpaths_misplaced = film.film_lightpath_first != 0 && (film.film_lightpath_first < FILM_FIXED || film.film_lightpath_first + FILM_LIGHT_PATHS > film.film_lightgroup_first);
+    if film.film_lightgroup_first < FILM_FIXED || film.film_stride < film.film_lightgroup_first + film.num_lightgroups || lightpaths_misplaced {
         return Err(anyhow!("全局参数的 film 一块形状不对（{film:?}）：用 KernelFilm::new 填"));
     }
     let per_vec4 = w as u64 * h as u64 * 16;
@@ -203,7 +250,13 @@ pub fn film_bytes(w: u32, h: u32, film: &KernelFilm, limit: u64) -> Result<u64> 
 impl KernelFilm {
     /// 请求 `num_lightgroups` 个灯组的一次渲染的输出缓冲形状。
     pub fn new(num_lightgroups: u32) -> KernelFilm {
-        KernelFilm { film_stride: (FILM_FIXED + num_lightgroups).next_multiple_of(FILM_STRIDE_ALIGN), film_lightgroup_first: FILM_FIXED, num_lightgroups, reserved: 0 }
+        KernelFilm { film_stride: (FILM_FIXED + num_lightgroups).next_multiple_of(FILM_STRIDE_ALIGN), film_lightgroup_first: FILM_FIXED, num_lightgroups, film_lightpath_first: 0 }
+    }
+
+    /// 北冥：同 `new`，另请求光路通道：那一块排在固定部分后面，灯组跟在它后面。
+    pub fn with_light_paths(num_lightgroups: u32) -> KernelFilm {
+        let first = FILM_FIXED + FILM_LIGHT_PATHS;
+        KernelFilm { film_stride: (first + num_lightgroups).next_multiple_of(FILM_STRIDE_ALIGN), film_lightgroup_first: first, num_lightgroups, film_lightpath_first: FILM_FIXED }
     }
 }
 
@@ -681,21 +734,25 @@ pub struct KernelVariant {
     /// 北冥：这次渲染照 Cycles 的口径夹取（编译开关 `sample_clamp`，`KernelIntegrator` 的两个夹取上限有一个不是 0）。没有它时
     /// 内核里没有 Cycles 的夹取，与没有这一项时逐字相同。
     pub sample_clamp: bool,
+    /// 北冥：这次渲染请求了光路通道（编译开关 `light_passes`，`KernelFilm::film_lightpath_first` 不是 0）。没有它时内核里没有
+    /// 光路通道的几样，与没有这一项时逐字相同。
+    pub light_passes: bool,
 }
 
-/// 北冥：一次渲染按全局参数决定的三个编译开关（`KernelVariant` 的 `aux`、`pixel_filter`、`sample_clamp`）。不是显卡的开关：
+/// 北冥：一次渲染按全局参数决定的四个编译开关（`KernelVariant` 的 `aux`、`pixel_filter`、`sample_clamp`、`light_passes`）。不是显卡的开关：
 /// 管线与着色器按它分开缓存。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FilmSwitches {
     pub aux: bool,
     pub pixel_filter: bool,
     pub sample_clamp: bool,
+    pub light_passes: bool,
 }
 
 impl FilmSwitches {
     /// 这次渲染的参数要哪几个开关；`aux`：要不要辅助层
     pub fn of(p: &Params, aux: bool) -> FilmSwitches {
-        FilmSwitches { aux, pixel_filter: p.filter_table.use_filter_table != 0, sample_clamp: p.integrator.sample_clamp_direct != 0.0 || p.integrator.sample_clamp_indirect != 0.0 }
+        FilmSwitches { aux, pixel_filter: p.filter_table.use_filter_table != 0, sample_clamp: p.integrator.sample_clamp_direct != 0.0 || p.integrator.sample_clamp_indirect != 0.0, light_passes: p.film.film_lightpath_first != 0 }
     }
 }
 
@@ -710,7 +767,7 @@ impl KernelVariant {
     }
 
     /// The flags of the kernel's conditional translation (pathtrace.wgsl's head).
-    pub fn flags(&self) -> [(&'static str, bool); 14] {
+    pub fn flags(&self) -> [(&'static str, bool); 15] {
         let k = &self.switches;
         [
             ("hwrt", self.hwrt),
@@ -727,6 +784,7 @@ impl KernelVariant {
             ("aux", self.aux),
             ("pixel_filter", self.pixel_filter),
             ("sample_clamp", self.sample_clamp),
+            ("light_passes", self.light_passes),
         ]
     }
 
@@ -1513,7 +1571,18 @@ pub struct Frame {
     pub alpha: Vec<f32>,
     /// 北冥：辅助层，`render` 的 `aux` 为真时才有。
     pub aux: Option<AuxLayers>,
+    /// 北冥：光路通道，请求了才有（`KernelFilm::film_lightpath_first` 不是 0）。
+    pub light_paths: Option<LightPathLayers>,
     pub samples: u32,
+}
+
+/// 北冥：光路通道读回的几层（输出通道契约 3.1、5.11），每个像素一个值。
+pub struct LightPathLayers {
+    /// 八个光路通道，次序照 `LIGHT_PATH_NAMES`：直接光、间接光是光的累加和除以同类表面颜色的累加和（`light_path_divide`），
+    /// 自发光、背景是样本均值。
+    pub layers: [Vec<[f32; 3]>; 8],
+    /// 三类表面颜色（漫反射、光泽、透射）的样本均值。不是登记的通道：照 Cycles 合成颜色时用。
+    pub colors: [Vec<[f32; 3]>; 3],
 }
 
 /// 北冥：辅助样本那一趟写下的几层（每个像素一个，不做平均），加上从颜色样本数出来的覆盖率。
@@ -1709,7 +1778,7 @@ impl Gpu {
                 };
                 let src = splice(&splice(&splice(&self.source, "material-functions", &k.functions), "volume-functions", &k.volume_functions), "geometry-functions", &k.geometry_functions);
                 // The variant: this device's traversal, switches, layout and loop guard, this scene's features.
-                let v = KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, ..KernelVariant::new(self.hwrt, self.switches, patches) };
+                let v = KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, light_passes: film.light_passes, ..KernelVariant::new(self.hwrt, self.switches, patches) };
                 // A scene's functions that do not compile (a game's own WGSL) cost the game its functions, not the
                 // app its renderer: the kernel is made without them, and the game's log says why. (A panic here took
                 // the engine down, and ThreeRT for Android then took the device for one without a renderer.)
@@ -2480,7 +2549,9 @@ impl Gpu {
         let floats: &[f32] = bytemuck::cast_slice(&data);
         let n = (w * h) as usize;
         let (stride, groups) = (base.film.film_stride as usize * 4, base.film.num_lightgroups as usize);
-        let mut frame = Frame { width: w, height: h, color: Vec::with_capacity(n), albedo: Vec::with_capacity(n), normal: Vec::with_capacity(n), emission: Vec::with_capacity(n), specular: Vec::with_capacity(n), variance: Vec::with_capacity(n), lightgroups: vec![Vec::with_capacity(n); groups], alpha: Vec::with_capacity(n), aux: None, samples: spp };
+        let mut frame = Frame { width: w, height: h, color: Vec::with_capacity(n), albedo: Vec::with_capacity(n), normal: Vec::with_capacity(n), emission: Vec::with_capacity(n), specular: Vec::with_capacity(n), variance: Vec::with_capacity(n), lightgroups: vec![Vec::with_capacity(n); groups], alpha: Vec::with_capacity(n), aux: None, light_paths: None, samples: spp };
+        let lp_first = base.film.film_lightpath_first;
+        let mut light_paths = (lp_first != 0).then(|| LightPathLayers { layers: std::array::from_fn(|_| Vec::with_capacity(n)), colors: std::array::from_fn(|_| Vec::with_capacity(n)) });
         let mut layers = aux.then(|| AuxLayers { depth: Vec::with_capacity(n), id: Vec::with_capacity(n), normal: Vec::with_capacity(n), coverage: Vec::with_capacity(n), hit: Vec::with_capacity(n) });
         for p in floats.chunks_exact(stride) {
             let c = p[FILM_COMBINED as usize * 4 + 3].max(1.0);
@@ -2497,6 +2568,17 @@ impl Gpu {
                 group.push(rgb(base.film.film_lightgroup_first + g as u32));
             }
             frame.alpha.push(at(FILM_DENOISE_ALBEDO, 3) / c);
+            if let Some(lp) = &mut light_paths {
+                let sum = |slot: u32| [at(lp_first + slot, 0), at(lp_first + slot, 1), at(lp_first + slot, 2)];
+                let colors = [FILM_LP_DIFFUSE_COLOR, FILM_LP_GLOSSY_COLOR, FILM_LP_TRANSMISSION_COLOR].map(sum);
+                for (k, layer) in lp.layers.iter_mut().enumerate() {
+                    let slot = k as u32;
+                    layer.push(if slot < FILM_LP_EMISSION { light_path_divide(sum(slot), colors[k / 2]) } else { rgb(lp_first + slot) });
+                }
+                for (k, layer) in lp.colors.iter_mut().enumerate() {
+                    layer.push(colors[k].map(|x| x / c));
+                }
+            }
             if let Some(l) = &mut layers {
                 // （辅助三格是覆盖写的原值，不除以样本数；编号存的是浮点数值）
                 l.depth.push(at(FILM_AUX_DATA, 0));
@@ -2507,6 +2589,7 @@ impl Gpu {
             }
         }
         frame.aux = layers;
+        frame.light_paths = light_paths;
         drop(data);
         readback.unmap();
         timings.push(("readback_ms".into(), t2.elapsed().as_secs_f64() * 1000.0));
@@ -2639,6 +2722,34 @@ mod tests {
         }
     }
 
+    /// 北冥：编译开关 `light_passes` 管的是什么：开了每次贡献另按光路写进光路通道那一块（film.wgsl 的 film_lp_*），关着时内核里
+    /// 一样都没有（没请求光路通道的渲染与加这个开关之前逐字相同）。
+    #[test]
+    fn the_light_passes_switch_is_only_the_light_paths() {
+        let template = kernel_template();
+        for hwrt in [false, true] {
+            let plain = KernelVariant::new(hwrt, KernelSwitches::default(), 0);
+            let (off, on) = (kernel_wgsl(&template, &plain), kernel_wgsl(&template, &KernelVariant { light_passes: true, ..plain }));
+            for gone in ["film_lp", "FILM_LP_", "LIGHT_PATH_", "P.film.film_lightpath_first", "surface_shader_glossy", "lamp_spec"] {
+                assert!(!off.contains(gone), "没请求光路通道的内核里有 {gone}");
+                assert!(on.contains(gone), "请求了光路通道的内核里没有 {gone}");
+            }
+        }
+    }
+
+    /// 北冥：光路通道的读出照 Cycles 的 safe_divide_even_color：颜色是 0 的分量用别的分量补成灰，三个都是 0 时是 0。
+    #[test]
+    fn light_paths_divide_as_cycles_reads_them() {
+        assert_eq!(light_path_divide([1.0, 2.0, 3.0], [2.0, 4.0, 6.0]), [0.5, 0.5, 0.5]);
+        assert_eq!(light_path_divide([1.0, 2.0, 3.0], [0.0, 0.0, 0.0]), [0.0, 0.0, 0.0]);
+        assert_eq!(light_path_divide([1.0, 2.0, 3.0], [0.0, 0.0, 3.0]), [1.0, 1.0, 1.0]);
+        assert_eq!(light_path_divide([1.0, 2.0, 3.0], [0.0, 4.0, 0.0]), [0.5, 0.5, 0.5]);
+        assert_eq!(light_path_divide([1.0, 2.0, 3.0], [0.0, 4.0, 3.0]), [0.75, 0.5, 1.0]);
+        assert_eq!(light_path_divide([1.0, 2.0, 3.0], [1.0, 0.0, 0.0]), [1.0, 1.0, 1.0]);
+        assert_eq!(light_path_divide([1.0, 2.0, 3.0], [1.0, 0.0, 3.0]), [1.0, 1.0, 1.0]);
+        assert_eq!(light_path_divide([1.0, 2.0, 3.0], [1.0, 4.0, 0.0]), [1.0, 0.5, 0.75]);
+    }
+
     /// The kernel's bind group layouts are what its source declares, in every layout and traversal: a variant's
     /// bindings are the layout's, each of its kind (a storage buffer's access too), but for the loop guard's count,
     /// which a layout as written has room for and a kernel without the guard does not name.
@@ -2737,6 +2848,7 @@ mod tests {
                 naga_valid(&kernel_wgsl(&template, &KernelVariant { whole_tables: true, ..all_features }));
                 naga_valid(&kernel_wgsl(&template, &KernelVariant { guard: Some(1 << 16), ..all_features }));
                 naga_valid(&kernel_wgsl(&template, &KernelVariant { aux: true, ..all_features }));
+                naga_valid(&kernel_wgsl(&template, &KernelVariant { aux: true, light_passes: true, ..all_features }));
             }
         }
     }
@@ -2767,7 +2879,7 @@ mod tests {
                 let plain = KernelVariant::new(hwrt, k, 0);
                 let all_features = KernelVariant::new(hwrt, k, F_SOURCE);
                 // （北冥：要辅助层的变体多一个入口 AUX_ENTRY，两个后端把每个入口都生成一遍。）
-                for v in [plain, KernelVariant { uniform_tables: true, ..all_features }, KernelVariant { whole_tables: true, ..all_features }, KernelVariant { guard: Some(1 << 16), ..all_features }, KernelVariant { merged: true, ..plain }, KernelVariant { merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, ..plain }, KernelVariant { aux: true, merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, pixel_filter: true, sample_clamp: true, ..all_features }] {
+                for v in [plain, KernelVariant { uniform_tables: true, ..all_features }, KernelVariant { whole_tables: true, ..all_features }, KernelVariant { guard: Some(1 << 16), ..all_features }, KernelVariant { merged: true, ..plain }, KernelVariant { merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, ..plain }, KernelVariant { aux: true, merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, pixel_filter: true, sample_clamp: true, ..all_features }, KernelVariant { aux: true, light_passes: true, ..plain }, KernelVariant { aux: true, light_passes: true, pixel_filter: true, sample_clamp: true, ..all_features }] {
                     // （合并布局是浏览器的，那里没有硬件求交。）
                     if v.merged && v.hwrt {
                         continue;
@@ -2777,8 +2889,9 @@ mod tests {
                 }
             }
         }
-        // （北冥：成像一路的两个开关 pixel_filter、sample_clamp 与 aux 一起开的一种，软件、硬件求交各一。）
-        assert_eq!(n, 8 * 9 + 8 * 6);
+        // （北冥：成像一路的两个开关 pixel_filter、sample_clamp 与 aux 一起开的一种，软件、硬件求交各一；光路通道 light_passes 与 aux
+        // 一起开的两种，软件、硬件求交各一。）
+        assert_eq!(n, 8 * 11 + 8 * 8);
         let bad = "struct S { a: vec3<f32>, b: f32 };\nfn half(p: ptr<function, vec3<f32>>) { *p = *p * 0.5; }\n@group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;\n@compute @workgroup_size(1) fn main() {\n    var s = S();\n    s.a = vec3<f32>(1.0);\n    half(&s.a);\n    out[0] = vec4<f32>(s.a, s.b);\n}\n";
         naga_valid(bad);
         let crash = std::panic::catch_unwind(|| codegen_valid(bad)).expect_err("成员指针当实参：SPIR-V 后端现在生成得出来了");

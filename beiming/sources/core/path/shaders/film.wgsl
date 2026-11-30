@@ -182,6 +182,101 @@ fn film_write_aux(aux: AuxSample) {
     film[b + FILM_AUX_HIT] = aux.hit;
 }
 
+// ------------------------------------------------------------------------------------------------
+// 北冥：光路通道（输出通道契约 3.1、5.11），只在编译开关 light_passes 的变体里（这次渲染请求了光路通道：P.film.film_lightpath_first
+// 不是 0）。照 Cycles 的 kernel/film/light_passes.h：每次贡献（已乘通量、已夹取，与加进颜色的是同一个值）按路径第一次散射时定下的
+// 分类写进 film 里光路通道那一块的一格；相机射线第一次命中处的三类表面颜色（kernel/film/data_passes.h 的 DIFFUSE_COLOR 一类）
+// 另写三格，读出时直接光、间接光除以同类表面颜色的累加和（gpu.rs 照 kernel/film/read.h 的 safe_divide_even_color）。
+// 一个像素一条线程，直接加没有竞争。非有限的值不进这一块（同灯组）。雾、大气、介质（体积一类）的贡献不进任何一层。
+@if(light_passes) {
+    // 光路通道那一块（从 P.film.film_lightpath_first 起 FILM_LIGHT_PATHS 格）里各格的位置。Rust 一侧同名（gpu.rs 的 FILM_LP_*）。
+    // 直接光与间接光挨着：间接光那一格是直接光的加 1
+    const FILM_LP_DIFFUSE_DIRECT: u32 = 0u;
+    const FILM_LP_DIFFUSE_INDIRECT: u32 = 1u;
+    const FILM_LP_GLOSSY_DIRECT: u32 = 2u;
+    const FILM_LP_GLOSSY_INDIRECT: u32 = 3u;
+    const FILM_LP_TRANSMISSION_DIRECT: u32 = 4u;
+    const FILM_LP_TRANSMISSION_INDIRECT: u32 = 5u;
+    const FILM_LP_EMISSION: u32 = 6u;
+    const FILM_LP_ENVIRONMENT: u32 = 7u;
+    const FILM_LP_DIFFUSE_COLOR: u32 = 8u;
+    const FILM_LP_GLOSSY_COLOR: u32 = 9u;
+    const FILM_LP_TRANSMISSION_COLOR: u32 = 10u;
+    const FILM_LIGHT_PATHS: u32 = 11u;
+
+    // 路径在第一次散射时定下的分类（Cycles 的路径标志位 PATH_RAY_SURFACE_PASS、PATH_RAY_VOLUME_PASS）
+    const LIGHT_PATH_CAMERA: u32 = 0u;   // 还没散射：相机射线这一段与它第一次命中的那个点
+    const LIGHT_PATH_SURFACE: u32 = 1u;  // 第一次散射在表面
+    const LIGHT_PATH_VOLUME: u32 = 2u;   // 第一次散射在介质里：之后的贡献不进任何一层
+
+    // 一个样本的光路状态。规矩同 SampleResult：不许位置式构造；三维向量后面别紧跟标量
+    struct LightPathState {
+        kind: u32,                      // 上面三种之一
+        diffuse_weight: vec3<f32>,      // 第一次散射的漫反射、光泽份额（Cycles 的 pass_diffuse_weight、pass_glossy_weight）：之后的贡献按它分
+        glossy_weight: vec3<f32>,
+        lamp_diffuse_weight: vec3<f32>, // 直接光逐盏的灯：这一盏这一次求值的份额（film_add_direct 读）
+        lamp_glossy_weight: vec3<f32>,
+        nee_glossy: vec3<f32>,          // direct_light 的返回值（逐盏的灯之外的那些）里光泽那一份，没乘通量
+    };
+    var<private> film_lp: LightPathState;
+
+    // part ÷ sum，逐分量，sum 是 0 的分量取 0（Cycles 的 safe_divide）
+    fn film_lp_share(part: vec3<f32>, sum: vec3<f32>) -> vec3<f32> {
+        return select(vec3<f32>(0.0), part / sum, sum != vec3<f32>(0.0));
+    }
+
+    // 加进光路通道那一块的第 slot 格
+    fn film_lp_add(slot: u32, L: vec3<f32>) {
+        if (non_finite(L)) { return; }
+        let i = film_pixel_first() + P.film.film_lightpath_first + slot;
+        film[i] += vec4<f32>(L, 0.0);
+    }
+
+    // 按闭包份额分进漫反射、光泽、透射三类（透射是 1 − 漫反射 − 光泽，照 Cycles 不另存）。direct：直接光还是间接光
+    fn film_lp_split(L: vec3<f32>, direct: bool, dw: vec3<f32>, gw: vec3<f32>) {
+        let o = select(1u, 0u, direct);
+        film_lp_add(FILM_LP_GLOSSY_DIRECT + o, gw * L);
+        film_lp_add(FILM_LP_TRANSMISSION_DIRECT + o, (vec3<f32>(1.0) - dw - gw) * L);
+        film_lp_add(FILM_LP_DIFFUSE_DIRECT + o, dw * L);
+    }
+
+    // 阴影射线的一次贡献（Cycles 的 film_write_direct_light）：还没散射（相机射线第一次命中的那个点上）是直接光，按这一次求值的
+    // 份额 dw、gw 分；第一次散射在表面之后是间接光，按第一次散射的份额分
+    fn film_lp_shadow(L: vec3<f32>, dw: vec3<f32>, gw: vec3<f32>) {
+        if (film_lp.kind == LIGHT_PATH_CAMERA) {
+            film_lp_split(L, true, dw, gw);
+        } else if (film_lp.kind == LIGHT_PATH_SURFACE) {
+            film_lp_split(L, false, film_lp.diffuse_weight, film_lp.glossy_weight);
+        }
+    }
+
+    // 射线路上打到的发光与背景（Cycles 的 film_write_emission_or_background_pass）：相机射线直接看到的进 emission 或
+    // environment；第一次散射在表面之后，第 1 次弹射打中的是直接光，更深的是间接光，都按第一次散射的份额分
+    fn film_lp_forward(L: vec3<f32>, background: bool) {
+        if (film_lp.kind == LIGHT_PATH_CAMERA) {
+            film_lp_add(select(FILM_LP_EMISSION, FILM_LP_ENVIRONMENT, background), L);
+        } else if (film_lp.kind == LIGHT_PATH_SURFACE) {
+            film_lp_split(L, state.bounce == 1u, film_lp.diffuse_weight, film_lp.glossy_weight);
+        }
+    }
+
+    // 第一次散射：定分类与份额（Cycles 在 shade_surface.h 第 0 次弹射写 pass_diffuse_weight、pass_glossy_weight，path_state.h
+    // 置 PATH_RAY_SURFACE_PASS；介质里散射置 PATH_RAY_VOLUME_PASS）。已经散射过的路径不再改
+    fn film_lp_scatter(kind: u32, dw: vec3<f32>, gw: vec3<f32>) {
+        if (film_lp.kind != LIGHT_PATH_CAMERA) { return; }
+        film_lp.kind = kind;
+        film_lp.diffuse_weight = dw;
+        film_lp.glossy_weight = gw;
+    }
+
+    // 相机射线第一次命中处的三类表面颜色（已乘通量），读出时直接光、间接光除以它
+    fn film_lp_colors(diffuse: vec3<f32>, glossy: vec3<f32>, transmission: vec3<f32>) {
+        film_lp_add(FILM_LP_DIFFUSE_COLOR, diffuse);
+        film_lp_add(FILM_LP_GLOSSY_COLOR, glossy);
+        film_lp_add(FILM_LP_TRANSMISSION_COLOR, transmission);
+    }
+}
+
 // 样本结束时写其余通道（颜色、样本数、降噪用的反照率与法线、上游的几格）。每个样本调一次。
 // 这一段是上游 main 末尾写累加缓冲的语句，次序没动；只是每个通道各自成了 film 里的一格。
 fn film_write_sample(r: SampleResult) {

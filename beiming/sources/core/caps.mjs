@@ -2,6 +2,20 @@
 // 落在帧源登记表 core 一项之内：输出类型、运动模糊的做法和登记表相同；宿主、作者模式、场景查询、输出只列这个实现真的接上了的
 // （声明了就必须装得起来、答得出来）。登记表里还是「待探针」的 determinism 照本机实测填，见 README.md「确定性」。
 
+/** 输出通道契约 3.1 的八个光路通道，次序照登记表 */
+export const LIGHT_PATHS = ['diffuseDirect', 'diffuseIndirect', 'glossyDirect', 'glossyIndirect', 'transmissionDirect', 'transmissionIndirect', 'emission', 'environment'];
+const SPLIT = '按相机射线第一次命中处的闭包权重分类，不乘表面颜色：逐像素的累加和除以同类表面颜色的累加和（Cycles 读出时的除法）';
+const LIGHT_PATH_NOTE = {
+  diffuseDirect: `第一次命中处阴影射线照到的灯，加材质采样第 1 次弹射打中的自发光与背景；${SPLIT}`,
+  diffuseIndirect: `更深的弹射；${SPLIT}`,
+  glossyDirect: `同 diffuseDirect，光泽一类；${SPLIT}`,
+  glossyIndirect: `同 diffuseIndirect，光泽一类；${SPLIT}`,
+  transmissionDirect: `透射一类，份额是 1 减漫反射减光泽；移植的闭包都不透射，只有上游顶替的闭包会有；${SPLIT}`,
+  transmissionIndirect: `同 transmissionDirect，更深的弹射；${SPLIT}`,
+  emission: '相机射线直接看到的自发光（材质 emissionColor × emissionStrength），样本均值；发光面只在射线打中时计入，不做发光网格的直接光采样',
+  environment: '相机射线直接看到的背景，样本均值；背景对相机不可见时是 0',
+};
+
 /** 宿主只有一种：node 里起渲染程序 core-render 离屏出帧（登记表里的 headless-page 没接） */
 export const HOST = 'offscreen';
 
@@ -25,7 +39,8 @@ export const caps = (version) => ({
     denoiseAlbedo: { type: 'f32', note: 'Cycles 降噪特征的反照率：相机首次命中处漫反射类闭包的反照率之和，样本均值；不跟反射、不按粗糙度加权（Cycles 默认两样都开），上游顶替的闭包取底色' },
     denoiseNormal: { type: 'f32', note: 'Cycles 降噪特征的相机空间（看 +Z、Y 向上），世界法线样本均值换过去，不归一' },
     'lightgroup:*': false,
-    // 输出通道契约 3.1 的八个光路通道内核还没出；帧源接口契约 3.4 的 outputs 现在不收它们作键，不写就是交不出
+    // 输出通道契约 3.1 的八个光路通道（5.11），照 Cycles 的同名渲染层；只在要了其中一个时内核才多写这几格（render-pack --light-paths）
+    ...Object.fromEntries(LIGHT_PATHS.map((n) => [n, { type: 'f32', note: LIGHT_PATH_NOTE[n] }])),
   },
   sceneQuery: ['bbox3d', 'belowGround'],
   // 内核没有运动模糊：生效的快门角大于 0 的 render 报 contract.unsupported-option

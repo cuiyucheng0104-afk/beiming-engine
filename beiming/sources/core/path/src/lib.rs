@@ -564,6 +564,12 @@ pub fn prepare_as(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, 
             emitter_tris.push(e);
         }
     }
+    // 北冥：发光面不做直接光采样的场景（Scene::sample_emission 为假，场景包那一路）：灯的列表清空。之后的灯光树、三角形属性里的
+    // 列表号、发光的 CDF 都按空列表建，内核里 P.counts.y 是 0：直接光不采发光面，材质采样打中发光面时 emit_mis 取 1
+    if !sc.sample_emission {
+        emitter_tris.clear();
+        gpu_emitter_tris.clear();
+    }
     // Where each material's flattened static triangles are (runs of the traversal order, with their object), for a
     // material that starts emitting in the live view (tables.rs `apply`): its emitter entries are made from them in
     // place. Materials that also cover pool or dynamic triangles cannot (`fixed_mats`).

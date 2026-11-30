@@ -54,9 +54,26 @@ test('能力声明：过帧源接口契约的结构定义与判定函数（含 F
   ok(validate(c));
   assert.equal(c.outputs.motion, false, 'motion 照实写交不出');
   for (const n of ['diffuseDirect', 'diffuseIndirect', 'glossyDirect', 'glossyIndirect', 'transmissionDirect', 'transmissionIndirect', 'emission', 'environment']) {
-    assert.equal(Object.hasOwn(c.outputs, n), false, `${n} 是可选的光路通道，内核还没出；帧源接口契约 3.4 不收它作键，不写`);
+    assert.equal(c.outputs[n]?.type, 'f32', `${n} 是可选的光路通道，内核交得出，照登记表写 f32`);
   }
   assert.equal(c.motionBlur.mode, 'native');
+});
+
+test('要了光路通道才出那几层：交回的层引用照登记表的分量，颜色与不要光路通道时逐位相同', async (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const dir = fresh('plates-lp');
+  writePack(dir, platesPack());
+  const src = await startSource({ bin });
+  const env = envOf(), s = await src.open(inputOf(dir, [64, 36], { tiers: { draft: { samples: 8, scale: 1 } } }), env);
+  const plain = await rendered(t, s, 0, {}, ['color']);
+  if (!plain) return;
+  const lp = await s.render(0, {}, ['color', 'diffuseDirect', 'environment']);
+  assert.deepEqual(Object.keys(plain.layers), ['color']);
+  assert.deepEqual(Object.keys(lp.layers), ['color', 'diffuseDirect', 'environment']);
+  assert.deepEqual(lp.layers.diffuseDirect.components, ['R', 'G', 'B']);
+  assert.equal(lp.layers.color.hash, plain.layers.color.hash, '要了光路通道，颜色层变了');
+  assert.equal(fs.existsSync(path.join(env.workspace, path.dirname(plain.layers.color.file), 'diffuseDirect.f32')), false, '没要光路通道却出了它的文件');
 });
 
 test('成片档被拒：env.tier 是 final 时 open 报带码的错，信息里有「还没过门」；没要渲染程序就拒', async () => {

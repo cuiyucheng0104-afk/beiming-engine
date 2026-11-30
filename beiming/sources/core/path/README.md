@@ -79,7 +79,7 @@ BEIMING_CORE_TEST_PACKS=<包目录>[:<包目录>…] node beiming/sources/core/c
 
 ```sh
 core-render pack-info <包目录> [--frame k] [--record 核对记录.json]       # 不渲，stdout 一行统计（三角形数是从几何文件实际读到的每个网格的三角形数，乘以这一帧画出来的实例）；--record 写场景包核对记录
-core-render render-pack <包目录> -o out.png [--frame k] [--spp N] [--width W --height H] [--hdr out.raw] [--no-denoise] [--stats s.json] [--passes 目录]
+core-render render-pack <包目录> -o out.png [--frame k] [--spp N] [--width W --height H] [--hdr out.raw] [--no-denoise] [--stats s.json] [--passes 目录 [--light-paths]]
                        [--pixel-filter box|gaussian|blackman-harris] [--filter-width 像素] [--clamp-direct 上限] [--clamp-indirect 上限] [--filter-glossy 模糊]
 ```
 
@@ -97,6 +97,7 @@ core-render render-pack <包目录> -o out.png [--frame k] [--spp N] [--width W 
 - 一行实例这一帧画不画：左上 3×3 的九个数全为 0 的不建（契约 5.4）；九个数不全为 0 但行列式为 0 的（压扁成一个面、一条线），内核建场景时也不画（按 32 位浮点算，行列式的绝对值不超过 1e-30 就算 0），即行列式为 0 的那一帧这个实例不画。`pack-info` 的 `drawn` 与 `triangles` 都不算它。
 - 镜像要取反，画面上量得出来：镜像件共用没换绕序的网格，变换后叉乘出的几何法线朝里，不取反就被当成背面（03B 全机第 0 帧平均亮度低约 8%）。守它的有两道：左右对称的小包在显卡上左右两半对得上、去掉内核的取反后分得开；核对记录的 SP7 与它的负对照（读入器不照内核对调顶点时 SP7 必须不过）。做法与 Cycles 的对应见 [STRUCTURES.md](STRUCTURES.md)「与 Cycles、与上游不一样的地方」第 56 条。
 - `--passes 目录`：照输出通道契约（`beiming/kernel/contracts/passes/`）出层，每个通道一个文件，没有文件头、行主序（行从上到下，像素从左到右，一个像素里各分量挨着）、每个数 4 字节小端，文件名「通道名.类型」：`color.f32`（R、G、B、A；RGB 是样本均值、已经预乘 A）、`depth.f32`（Z，平面深度，米；什么都没打到 1e10）、`objectId.u32`（id，实体编号；0 是没打到任何实体）、`objectId.coverage.f32`（coverage：objectId 的两个分量类型不同，另放一个形状相同的文件）、`normal.f32`（X、Y、Z，相机空间：看 -Z、Y 向上）、`motion.f32`（X、Y，像素每帧，见下）、`denoiseAlbedo.f32`（R、G、B）、`denoiseNormal.f32`（X、Y、Z，Cycles 降噪特征的相机空间：看 +Z、Y 向上）；分灯组每组一个 `lightgroup-<名>.f32`（R、G、B；组名按场景包灯清单里第一次出现的次序，没写 `group` 的灯组名就是灯名；文件名里的冒号换成连字符）；外加通道声明 `passes.json`（`passes/0.1`，列这七个固定通道与 `lightgroup:<名>`）。stdout 统计多一段 `passes`：每个通道的文件、形状 `[高, 宽, 分量数]`、分量名与类型。depth、objectId、normal 取辅助样本（每个像素一条，过像素中心、针孔，不取随机数），不做平均；coverage 是首次命中的实体编号等于它的颜色样本所占的比例。背景对相机不可见（`world.visibleToCamera` 是 false）时，相机射线什么都没打到的样本 A 与 RGB 记 0。motion 照输出通道契约 5.6（0.2.0-draft，快门角为 0）：辅助样本的命中点在第 F + 1 帧的屏幕位置减它在第 F 帧的（原点左上、y 向下），最后一帧向后差分（第 F 帧减第 F − 1 帧；有没有第 F + 1 帧按场景包的帧数判，不看镜头的 out），只有一帧的包全 0，没打到、某一帧落到相机平面上或背后、命中的实例在另一帧里被隐藏（左上 3×3 九个数全 0）的像素 0；另一帧的位置按两帧的实例矩阵求（M_G × M_F⁻¹ × X），两帧各用自己那一行相机投影。内核只写命中点与物体号（输出缓冲第 8 格），另一帧的位置与投影在宿主一侧用双精度算（`src/motion.rs`），见 [STRUCTURES.md](STRUCTURES.md)「输出通道」。动态网格按命中三角形的重心坐标取点的那一支（`motion::dynamic_point`）只有库测试，端到端没接，差两样：场景包契约的动态网格文件写法还没定（读入器不收带 `dynamic` 的包）；内核的辅助样本现在只写命中点与物体号，还要把命中的三角形号和重心坐标写进输出缓冲第 9 格（现在预留），这是改内核的输出缓冲，冻结标记要升版本。要辅助层不改颜色：同一个包加不加 `--passes`，颜色逐位相同。要辅助层时用内核的另一个变体（编译开关 `aux`：多一个入口 `aux_sample` 跑辅助样本，颜色样本数覆盖率）；不加 `--passes` 时编出来的颜色内核里没有这两样，不为辅助层多花时间。计时在 stdout 统计的 `timings_ms.aux_ms`。
+- `--light-paths`（要同时给 `--passes`）：另出输出通道契约 3.1 的八个光路通道（5.11），每个一个 `<通道名>.f32`（R、G、B）：`diffuseDirect`、`diffuseIndirect`、`glossyDirect`、`glossyIndirect`、`transmissionDirect`、`transmissionIndirect`、`emission`、`environment`，通道声明里跟着列出。口径照 Cycles 的同名渲染层：直接光是相机第一次命中处阴影射线照到的灯加材质采样第 1 次弹射打中的发光与背景，间接光是更深的，按第一次命中处的闭包份额分三类，导出值是光的累加和除以同类表面颜色的累加和（Cycles 读出时的除法，不乘表面颜色）；相机直接看到的发光、背景各进 `emission`、`environment`。三类表面颜色（样本均值）另写 `diffuseColor.f32`、`glossyColor.f32`、`transmissionColor.f32`，不是登记的通道，文件名记在 `passes.json` 的 `ext."core.surfaceColors"` 里，照 Cycles 合成颜色时用：color ≈ Σ 三类（直接 + 间接）× 表面颜色 + emission + environment。只在给了这个参数时内核才多写缓冲（编译开关 `light_passes`），颜色与不给时逐位相同。场景包材质的自发光（`emissionColor` × `emissionStrength`）只在射线打中时计入、不做直接光采样（Cycles 材质的 `emission_sampling = NONE`）。做法与和 Cycles 不一样的地方见 [STRUCTURES.md](STRUCTURES.md)「输出通道」的「光路通道」与第 62 到 64 条。和标准答案机对拍用 `node beiming/sources/core/chassis/lightpaths.mjs --root <参考包根目录>`（测试 `../chassis/lightpaths.test.mjs`）。
 - 测试在 `../chassis/scenepack.test.mjs`（写出器是同目录的 `scenepack.mjs`，自己拼 GLB）：`BEIMING_CHASSIS_E2E=1` 时现编渲染程序。从 Blender 导出的场景包不进仓库，用环境变量 `BEIMING_CORE_TEST_PACKS` 列出它们的目录（按系统的路径分隔符隔开，每个目录旁边放「目录名.blender-stats.json」），不设就跳过。出层的测试在 `../chassis/passes.test.mjs`：两块前后错开的板（`scenepack.mjs` 的 `platesPack`），测试照内核的取数在 JS 里重算每个颜色样本落在像素里的哪一点、照场景规格自己求交，逐像素对编号、深度、法线与覆盖率，写通道核对记录交给 `passes/check.mjs` 判，并以「辅助层换成颜色样本的平均」做负对照；同一个文件还查透明度、加辅助层不改颜色、只有一帧的包 motion 全 0、两份从 Blender 导出的包每个通道的文件。motion 的解析对拍在 `../chassis/motion.test.mjs`：`scenepack.mjs` 的 `movingPack` 写三帧的包（板平移、板旋转、相机移动并转动），测试照场景规格自己求交、照两帧的矩阵在双精度里投影，第 0、1 帧往后差分、最后一帧往前差分，物体内部（离板边 2 厘米以上）的像素每个分量差不超过 1e-4 像素，软件求交与默认求交各一遍，方向取反的负对照必须对不上。
 - 和 Cycles 的 Vector 通道交叉核对（一次，不当门）：Cycles 的 `primitive_motion_vector`（`kernel/geom/primitive.h`，读的是 Blender v5.2.3 的源码）返回 `(上一帧 − 本帧, 本帧 − 下一帧)` 的光栅位置差；光栅坐标 y 向上、关掉运动模糊时上一帧与下一帧取整帧的 F − 1 与 F + 1，这两样是从下面的读数推出来的（宿主一侧同步相机与物体运动的源码本机没有，没核）。所以换成输出通道契约 5.6 的口径是 `(−Z, +W)`：后两个分量取负得到「下一帧减本帧」，再把 y 翻成向下（−W 取负）。核法：苹果 M5 Pro 上的 Blender 5.2.0（Cycles，CPU），把 03B 零件 L-1 的场景包第 11、12、13 帧的实例矩阵与相机打成关键帧、关运动模糊、开 Vector 与物体编号，渲第 12 帧 320×180、每像素 1 个样本、高斯像素滤波宽 0.01（样本贴着像素中心）；核心同一帧同尺寸出 motion。比编号层 3×3 邻域都是同一个实体、两边编号也相同的 51281 个像素（核心 motion 的长度中位 0.571、最大 1.410 像素）：`(−Z, +W)` 和核心的差，中位 1.59e-4、99% 分位 2.08e-4、最大 2.51e-4 像素；`(−Z, −W)`（不翻 y）最大差 2.08 像素；`(−X, +Y)`（向后差分）中位 0.0116、最大 0.507 像素；`(Z, W)` 中位 1.0。差的那 1e-4 像素多半来自关键帧按位置、旋转、缩放拆回矩阵的舍入与像素滤波的抖动，没有往下查。核对用的 Blender 脚本与比对脚本没进仓库（读的场景包不在仓库里）。
 - 读回一致性：调试开关 `BEIMING_CORE_FILM_DUMP=<文件>` 让 `core-render` 把读回的输出缓冲原样写进这个文件（小端 f32，每个像素 `film_stride` 个 vec4），全局参数原样写进「文件.params」。`../chassis/readback.test.mjs` 照读回的写法（`src/gpu.rs` 的 `Gpu::render`、`src/main.rs` 的 `write_passes`）在 JS 里从原值重算每个通道，和落盘的通道文件逐位比（七个文件全部逐位相同）；motion 不是着色器写的，拿缓冲第 8 格的命中点在双精度里重算，差不超过 1e-6 像素。负对照：每个文件改一位都被查出，换另一帧的缓冲去对，颜色、深度、覆盖率都对不上。
@@ -178,6 +179,53 @@ node beiming/sources/core/chassis/level6.mjs [--only denoise,features,color,isol
 - 负对照（`isolation`，判，色彩一半）：帧源出片链（`../source.mjs`）调 `render-pack --passes --no-denoise`，层直接从内核读回的输出缓冲写，不经降噪、不经 `src/post.rs` 的调色（曝光、泛光、局部曝光、色调映射、sRGB 编码只给 `-o` 的 PNG）。负对照在 `out/` 下的源码副本里把 `post::finish` 的曝光乘 0.25 另编，同一个场景包经帧源出一帧：color 层必须逐字节不变，预览 PNG 必须变。`level6.test.mjs` 另有一条不要显卡的检查：帧源的调用带 `--no-denoise` 与 `--passes`、不带 `--hdr`，层文件都是 `.f32`、`.u32`。
 - 帧源出片链里降噪后的颜色不进出层（输出通道契约第 1 节），要降噪后的线性颜色从 `--hdr` 出，见上面「降噪的口径」。
 - 采样图案不照搬 Cycles 的表式 Sobol 与蓝噪声，理由见 [STRUCTURES.md](STRUCTURES.md)「随机维度」。
+
+### 光路通道对拍
+
+```sh
+node beiming/sources/core/chassis/lightpaths.mjs --root <参考包根目录> [--only <场景包名>] [--no-negative] [--out 报告.json]
+```
+
+参考包根目录有 `coverage.json` 就照它取值点；没有时（标准答案机只出了参考包、没写覆盖表）从出参考包的任务表 `jobs.json` 与结果表 `refs-results.jsonl` 拼出同样的字段。任务表里有、结果表里没有结果的（场景包, 帧），以及参考包清单不在的取值点，记进报告的 `missing`、逐条打印，有漏的不算全部过（退出 4）。每个光路通道过两道门（阈值照旧从阈值文件读，地板拿参考包 seed00 对 seed01 现算；参考包这一层全黑时核心 16 个种子也要逐位全黑），能量比（核心 16 个种子整帧和的均值对参考包收敛图）只记。
+
+**读数**【实测】：标准答案机（Blender 5.2.3 Cycles，CPU 渲）出的光路小套五个场景包，480 × 270、每种子 1024 采样、16 个种子，收敛图 16384 采样。内核是变基到 main 之后的（冻结标记 1.2.8，含图案节点 1.2.6 与继续弹射 1.2.7；源码摘要 `66f43b7aec8d1467`），两台都按同一个提交带负对照跑，苹果 M5 Pro（Metal）与 RTX 5090（Linux，Vulkan）。表里斜线前是苹果、后是 5090；没列的层两台、两边都逐位全黑，判过（`l4-point`、`l4-sun` 除两层光泽外六层，`l4-bevel`、`l4-mirror` 的透射两层与 `emission`，`l4-emission` 的透射两层）。HDR-FLIP 的阈值是 1.25 × 现算地板，两台相同。两台的报告 `missing` 都是空的，五包都判到了。
+
+| 场景包 | 通道 | HDR-FLIP | 阈值 | Welch 显著比例 | 能量比 | 判 |
+|---|---|---|---|---|---|---|
+| l4-point | `glossyDirect` | 2.08e-4 / 2.08e-4 | 3.21e-4 | 0，小 p 堆高 ✗ / 8.1e-3，小 p 堆高 ✗ | 1.0000 / 1.0000 | 不过 |
+| l4-point | `glossyIndirect` | 1.54e-1 / 1.54e-1 | 1.91e-1 | 0 / 0 | 0.9960 / 0.9959 | 过 |
+| l4-sun | `glossyDirect` | 3.17e-4 / 3.17e-4 | 4.41e-4 | 2.6e-3，小 p 堆高 ✗ / 4.1e-3，小 p 堆高 ✗ | 1.0000 / 1.0000 | 不过 |
+| l4-sun | `glossyIndirect` | 1.65e-1 / 1.65e-1 | 2.01e-1 | 0 / 0 | 0.9967 / 0.9967 | 过 |
+| l4-bevel | `diffuseDirect` | 1.18e-3 / 1.18e-3 | 1.49e-3 | 0 / 0 | 0.9999 / 0.9999 | 过 |
+| l4-bevel | `diffuseIndirect` | 1.63e-3 / 1.42e-3 | 4.34e-3 | 0 / 0 | 0.0476 / 0.0297 | 门过但不作数：能量比不到 5%，两道门对低能量层判不出缺失 |
+| l4-bevel | `glossyDirect` | 2.67e-3 / 2.67e-3 | 3.07e-3 | 0 / 0 | 1.0000 / 1.0000 | 过 |
+| l4-bevel | `glossyIndirect` | 2.74e-3 / 2.52e-3 | 5.80e-3 | 0 / 0 | 0.0198 / 0.0205 | 门过但不作数：能量比约 2%，两道门对低能量层判不出缺失 |
+| l4-bevel | `environment` | 8.56e-5 / 8.57e-5 | 1.02e-4 | 0 / 0 | 1.0000 / 1.0000 | 过 |
+| l4-mirror | `diffuseDirect` | 8.44e-4 / 8.44e-4 | 1.03e-3 | 0 / 0 | 1.0003 / 1.0003 | 过 |
+| l4-mirror | `diffuseIndirect` | 1.17e-2 / 1.17e-2 | 1.43e-2 | 0 / 0 | 0.9928 / 0.9928 | 过 |
+| l4-mirror | `glossyDirect` | 2.88e-3 / 2.88e-3 | 3.48e-3 | 0 / 0 | 1.0000 / 1.0000 | 过 |
+| l4-mirror | `glossyIndirect` | 2.96e-1 / 2.96e-1 | 3.60e-1 | 0 / 0 | 1.0020 / 1.0020 | 过 |
+| l4-mirror | `environment` | 5.56e-5 / 5.56e-5 | 7.13e-5 | 0 / 0 | 1.0000 / 1.0000 | 过 |
+| l4-emission | `diffuseDirect` | 1.77e-2 / 1.77e-2 | 1.99e-2 | 0 / 0 | 1.0000 / 1.0000 | 过 |
+| l4-emission | `diffuseIndirect` | 2.46e-1 / 2.46e-1 | 3.04e-1 | 0 / 0 | 1.0000 / 1.0000 | 过 |
+| l4-emission | `glossyDirect` | 1.75e-2 / 1.75e-2 | 1.94e-2 | 0 / 0 | 1.0000 / 1.0000 | 过 |
+| l4-emission | `glossyIndirect` | 2.51e-1 / 2.51e-1 | 3.12e-1 | 0 / 0 | 1.0000 / 1.0000 | 过 |
+| l4-emission | `emission` | 1.23e-4 ✗ / 1.23e-4 ✗ | 1.05e-4 | 3.0e-1，小 p 堆高 ✗ / 3.0e-1，小 p 堆高 ✗ | 1.0000 / 1.0000 | 不过 |
+| l4-emission | `environment` | 5.56e-5 / 5.56e-5 | 7.13e-5 | 0 / 0 | 1.0000 / 1.0000 | 过 |
+
+结论：两台都退出 4。按两道门，`l4-bevel`、`l4-mirror` 两包全过，判不过的是 `l4-point`、`l4-sun` 的 `glossyDirect` 与 `l4-emission` 的 `emission` 三处；但 `l4-bevel` 的两层间接光门过不作数（见下面「没覆盖到的」），真正对上 Cycles 的只有 `l4-mirror` 一包。和变基前比：`l4-bevel` 的两层直接光从不过变成过（main 起倒角图案节点求值，HDR-FLIP 1.06e-2、1.10e-2 降到 1.18e-3、2.67e-3，能量比 1.0068、0.9868 变成 0.9999、1.0000），两层间接光的能量比从 0.0076 / 0.0063、0.0002 / 0.0001 升到上表的数；其余各层的读数只在末位上动（变得最多的是 `l4-point` 的 `glossyIndirect` 能量比，0.9968 → 0.9960）。
+
+- 负对照两条两台都判得出：「直接光与间接光对调」「光泽并进漫反射」在五包上都判不过；在两道门全过的 `l4-mirror` 上，两条都让漫反射、光泽的直接与间接四层不过，`l4-bevel` 上前一条四层都不过、后一条两层直接光不过，所以判得出不靠原本就不过的那几层。
+- 口径差（只记）：核心一侧 Σ 三类（直接 + 间接）× 表面颜色 + `emission` + `environment` 对 color 的整帧相对差在 2.5e-10 到 7.4e-6 之间（`l4-mirror` 最大）；参考包的收敛图没有 `diffuseColor`、`glossyColor`、`transmissionColor` 三层，记 null。
+
+**没覆盖到的**：
+
+- `l4-bevel` 的 `diffuseIndirect`、`glossyIndirect` 门过但不作数。核心只有参考包能量的 3% 到 5%、约 2%，两道门却都过（HDR-FLIP 远低于阈值，Welch 显著比例 0、只测到 104 到 107 个单元、p 值直方图平）。这两层能量低、方差高，参考包种子对种子的地板本来就大，核心接近 0 反而离 seed00 更近；这是从第 3、4 级借来的两道门在这类层上的盲区，判法与阈值都没动。缺的这部分能量为什么在，这次没再查（变基前的推断是「倒角把着色法线拧圆，Cycles 的反射射线有一部分打回方块自己」，现在核心也求倒角了，能量比只从约 0.6% 升到 3% 到 5%，这条推断不够解释）。要不要把能量比升格为门，交给阈值文件的签字流程定。
+- 透射两层五包两边都是 0，这一类还没被参考包验证；上游顶替的闭包（第 63 条）这一套里没有。
+
+**判不过的两处与原因**（下面的量都是变基前苹果上另跑的诊断，读同一套参考包，核心另出 16 个种子；不改内核。变基后这两处的 HDR-FLIP、Welch 显著比例与能量比到列出的位数都没变，诊断没重跑）：
+
+1. `l4-point`、`l4-sun` 的 `glossyDirect`（Welch 不过，HDR-FLIP 过门、能量比 0.99998 到 0.99999）与 2. `l4-emission` 的 `emission`（两道门都不过，能量比 1.0000）：判出来的偏差主要是参考包自己的 16 个种子均值离它的收敛图远，不是核心离 Cycles 远。证据：按 8 × 8 块，核心均值减参考包种子均值，与参考包收敛图减参考包种子均值，二者的相关系数 `emission` 0.92、`l4-point` 0.83、`l4-sun` 0.67；同一个量在两边都只是独立噪声时应在 0.5 左右，对照包 `l4-mirror` 的 `glossyDirect` 是 0.45。块的平方和：`emission` 核心对收敛图 2.0e-3、参考包种子均值对收敛图 1.1e-2，`l4-point` 分别是 0.075、0.21，核心离收敛图更近；`l4-sun` 两者相当（53、55）。面片四条边上的有号差：核心对参考包种子均值上边 −8.6e-4、下边 +3.8e-4、左右 −1.8e-4，参考包种子均值对它的收敛图上边 +7.9e-4、下边 −4.5e-4、右边 +1.8e-4，几乎正好相反。推断：参考包出题用蓝噪声图案（清单 `pattern: blue-noise`），16 个种子在像素内抖动这几维上不完全独立，种子之间的离差小于它们共同偏离收敛值的量；这几层（金属地面上点光、平行光的高光，相机直接看到的发光面）几乎没有别的噪声，第 3、4 级的 color 里这份共同偏差被间接光的噪声盖住。没坐实的：参考包的 `glossyColor`（由 color ÷（直接 + 间接）反推）与核心的 `glossyColor` 逐块比也不过（`l4-point` 显著比例 0.76，均值 0.905471 对 0.905481），是同一个原因还是两边的金属反照率真有 1e-5 量级的差，没分开。
 
 ### 链接 Blender 自带的 OIDN：带 OIDN 的构建档
 

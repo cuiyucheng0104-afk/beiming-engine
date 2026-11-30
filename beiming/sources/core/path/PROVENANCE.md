@@ -28,13 +28,15 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 | `shaders/closure.wgsl` | MIT 与 Apache-2.0 | 采样标签 `LABEL_TRANSMIT` 的名字与数值；`surface_shader_*` 这一组函数的名字与分工，多个闭包之间的选择、求值求和与按 `sample_weight` 加权的概率密度（`surface_shader_bsdf_bssrdf_pick`、`_surface_shader_bsdf_eval_mis`、`surface_shader_bsdf_sample_closure`）、滤光泽与发光，逐函数照原式移植；`bsdf_eval`、`bsdf_sample` 按闭包种类分发、两处调凹凸阴影项的位置、`bsdf_albedo`；求值的漫反射与光泽两份（`bsdf_eval_accum`）；闭包的取样权重（`closure_sample_weight`）；降噪反照率取哪些闭包 | `kernel/types.h`、`kernel/integrator/surface_shader.h`、`kernel/closure/bsdf.h`、`kernel/film/light_passes.h`、`kernel/closure/alloc.h`、`kernel/film/denoising_passes.h`（都是 Apache-2.0） |
 | `shaders/pathtrace.wgsl` | MIT 与 Apache-2.0 | 物体标志 `SD_OBJECT_NEGATIVE_SCALE` 的名字与数值；积分器参数块 `KernelIntegrator` 的字段名；物体扩展表 `ObjectExt` 的四个字段名（`receiver_light_set`、`lightgroup`、两个阴影终止偏移） | `kernel/types.h`、`kernel/data_template.h`（都是 Apache-2.0） |
 | `shaders/intersect.wgsl` | MIT 与 Apache-2.0 | `LOCAL_MAX_HITS` 的名字与数值、`LocalIntersection` 的字段名；`trace_local` 这个问法；收局部命中的规则（同距离不重复收、满了按蓄水池抽样替换、`max_hits` 为 0 只问有没有命中），照原式重写 | `kernel/types.h`、`kernel/bvh/bvh.h`、`kernel/device/cpu/bvh.h`（都是 Apache-2.0） |
-| `src/gpu.rs` | MIT 与 Apache-2.0 | 积分器参数块 `KernelIntegrator` 的字段名（着色器里那一份在 CPU 上的镜像） | `kernel/data_template.h`（Apache-2.0） |
+| `shaders/film.wgsl` | MIT 与 Apache-2.0 | 光路通道那一块（编译开关 `light_passes`）：贡献按路径第一次散射时定下的分类写进直接光、间接光、发光、背景各格的分类骨架（`film_write_direct_light`、`film_write_emission_or_background_pass` 的分支结构：还没散射的进发光或背景，第一次散射在表面之后第 1 次弹射打中的是直接光、更深的是间接光，第一次散射在介质里的不进），第一次散射的漫反射、光泽份额 `pass_diffuse_weight`、`pass_glossy_weight` 的取法（透射是 1 减另两份），相机第一次命中处的三类表面颜色；分类的两个标志对应 `PATH_RAY_SURFACE_PASS`、`PATH_RAY_VOLUME_PASS`，照原式重写 | `kernel/film/light_passes.h`、`kernel/integrator/shade_surface.h`、`kernel/film/data_passes.h`、`kernel/integrator/path_state.h`（都是 Apache-2.0） |
+| `shaders/light.wgsl` | MIT 与 Apache-2.0 | 直接光逐盏的灯这一次求值的漫反射、光泽份额（阴影射线的贡献在第一次命中处按它分），对应 `film_write_direct_light` 在第 0 次弹射取这一次 `bsdf_eval` 的份额；只加写入光路通道的几句，原有语句是上游的 | `kernel/film/light_passes.h`（Apache-2.0） |
+| `src/gpu.rs` | MIT 与 Apache-2.0 | 积分器参数块 `KernelIntegrator` 的字段名（着色器里那一份在 CPU 上的镜像）；光路通道读出时的除法 `light_path_divide`，是 `safe_divide_even_color` 的逐行移植（分支结构与取值相同），读出取「光的累加和除以表面颜色的累加和」的口径 | `kernel/data_template.h`、`util/color.h`、`kernel/film/read.h`（都是 Apache-2.0） |
 | `src/sample.rs` | MIT 与 Apache-2.0 | `PRNG_BOUNCE_NUM` 的名字与数值；像素种子的式子 `rng_pixel` | `kernel/types.h`、`kernel/sample/pattern.h`（都是 Apache-2.0） |
 | `src/pixel_filter.rs` | Apache-2.0 | 像素滤波的三个滤波函数与建重要性采样表（`filter_func_box`、`filter_func_gaussian`、`filter_func_blackman_harris`、`filter_table`），与它用的累积分布求值、反函数（对称的一支），逐行移植 | `scene/film.cpp`、`util/math_cdf.h`、`util/math_cdf.cpp`（都是 Apache-2.0） |
 | `src/packed_normal.rs` | Apache-2.0 | 法线的存储精度：`packed_normal` 的编码与解码、处理器上的 SIMD 版解码、烘进物体变换时法线码的变化，逐行移植（照搬 Cycles 内部存法线的精度，不是渲染算法） | `util/types_normal.h:26-95`、`scene/mesh.cpp:552-585`（都是 Apache-2.0） |
 | `src/scene.rs` | MIT 与 Apache-2.0 | 物体扩展表 `GpuObjectExt` 的四个字段名与物体标志的位（着色器里那一份在 CPU 上的镜像） | `kernel/types.h`（Apache-2.0） |
 
-许可全文在仓库根的 `LICENSES/`（`MIT.txt`、`Apache-2.0.txt`、`BSD-3-Clause.txt`）。其余文件（`shaders/` 下的 `film`、`light`、`volume`、`records`、`trace_hw` 与 `src/` 下表里没列的那些）没有照 Cycles 定义什么，是 MIT。这张表按「在哪个文件里定义」算：结构的字段、常数、式子写在哪个文件，哪个文件就标；别的文件只是用到这些名字的（比如 `src/merged.rs` 与 `src/gpu.rs` 的库测试里按名字核对两侧的字段表与编号、`src/lib.rs` 填积分器参数），不另标。
+许可全文在仓库根的 `LICENSES/`（`MIT.txt`、`Apache-2.0.txt`、`BSD-3-Clause.txt`）。其余文件（`shaders/` 下的 `volume`、`records`、`trace_hw` 与 `src/` 下表里没列的那些）没有照 Cycles 定义什么，是 MIT。这张表按「在哪个文件里定义」算：结构的字段、常数、式子写在哪个文件，哪个文件就标；别的文件只是用到这些名字的（比如 `src/merged.rs` 与 `src/gpu.rs` 的库测试里按名字核对两侧的字段表与编号、`src/lib.rs` 填积分器参数），不另标。
 
 ### 选底盘时的探针读数
 
@@ -343,6 +345,15 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 - `src/gpu.rs`：`upload` 多报展开三角形（`blas_verts_ms`）；`Gpu::time_tlas` 开着时（只有 `pack-info --upload` 开）建完加速结构之后单独把 TLAS 再建一遍、量它，报 `tlas_build_ms` 与 `accel_minus_tlas_ms`（从展开之后到建完减去这一遍，含顶点缓冲、键、BLAS 描述、提交与等待，不只是建 BLAS）。不拆成两次提交来量：拆开之后苹果显卡上 BLAS 那一次慢了约 60 毫秒。
 - `src/gpu.rs`：三角形 BLAS 跨上传复用（`Gpu::tri_blases`）：键是分组号（网格另记一个号）、建法、各段三角形数与是否不透明、各段顶点字节的 SHA-256，键相同就用上一次建好的，只建新的；每次上传之后只留这一次用到的。`upload` 多报 `blas_key_ms`、`blas_built`、`blas_reused`。库测试 `blases_are_reused_across_uploads`：再传一次全部复用、画面逐位相同；挪动一块之后那一组重建，画面与新开一个 `Gpu` 渲的逐位相同。
 - `src/scene.rs`：`Kind::Instanced` 的镜像副本不再平铺，与原件共用网格；加 `swap_corners`。`src/lib.rs` 的 `flatten_instances`（软件求交）对带镜像位的实例换绕序。`shaders/shader.wgsl` 的 `shader_setup_from_hit` 与 `surface`：命中实例、物体扩展表带镜像位时几何法线取反。`src/pack.rs` 的核对记录照内核的做法对调镜像实例的顶点次序。条文见 [STRUCTURES.md](STRUCTURES.md)「与 Cycles、与上游不一样的地方」第 56 条。
+
+### 光路通道与场景包的自发光
+
+照 Cycles 的 `kernel/film/light_passes.h`（`film_write_direct_light`、`film_write_emission_or_background_pass`）、`kernel/integrator/shade_surface.h`（第 0 次弹射写 `pass_diffuse_weight`、`pass_glossy_weight`）、`kernel/film/data_passes.h`（三类表面颜色）、`kernel/film/read.h` 与 `util/color.h`（读出时除以表面颜色的 `safe_divide_even_color`），读的是 Blender v5.2.3 的源码。条文见 [STRUCTURES.md](STRUCTURES.md)「输出通道」的「光路通道」与第 62 到 64 条。
+
+- `shaders/film.wgsl`：编译开关 `light_passes` 下加光路通道那一块的位置常数 `FILM_LP_*`、一个样本的光路状态 `film_lp` 与 `film_lp_*` 一组函数。`shaders/pathtrace.wgsl`：`KernelFilm` 的预留格起名 `film_lightpath_first`，开头的开关表加一行。
+- `shaders/integrator.wgsl` 的主循环、`shaders/light.wgsl` 的 `film_add_direct`、`film_add_forward`、`direct_light`：在加进颜色的那几处（相机命中处的表面颜色、介质里的第一次散射、背景、发光、直接光、第一次散射的份额）各加一句 `@if(light_passes)`，原有语句没动；关着这个开关时内核的源码逐字不变（库测试 `the_light_passes_switch_is_only_the_light_paths`）。`shaders/closure.wgsl` 在同一个开关下加 `surface_shader_diffuse`、`_glossy`、`_transmission`。
+- `src/gpu.rs`：`KernelFilm::with_light_paths`、`FILM_LP_*`、`light_path_divide`、`Frame::light_paths` 与读回；`KernelVariant`、`FilmSwitches` 加 `light_passes`。`src/main.rs`：`render-pack --light-paths`，`write_passes` 出八个光路通道与三类表面颜色。
+- `src/pack.rs`：场景包材质的 `emissionColor`、`emissionStrength` 进内核材质的发光量；`src/scene.rs` 加 `Scene::sample_emission`，`src/lib.rs` 的 `prepare` 在它为假时清空灯的列表（发光面不做直接光采样，Cycles 材质的 `emission_sampling = NONE`）。
 
 ## 沿用上游名字的地方
 

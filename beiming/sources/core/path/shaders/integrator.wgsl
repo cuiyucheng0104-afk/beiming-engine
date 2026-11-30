@@ -238,6 +238,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     state.visibility = PATH_RAY_VISIBILITY_CAMERA;
     state.mis_ray_object = OBJECT_NONE;
     @if(aux) state.first_hit_object = OBJECT_NONE;
+    // 北冥：光路通道（film.wgsl）：还没散射
+    @if(light_passes) film_lp.kind = LIGHT_PATH_CAMERA;
     // 这个样本的不透明度：背景对相机可见时恒为 1；不可见时相机射线什么都没打到记 0（见下面没打到的那一支）
     film_sample.alpha = 1.0;
     // 北冥：相机光线。这一段留在 main 里：试过抽成单独的函数，Metal 上相机三个轴都不贴坐标轴的场景末位会变（运算次序），
@@ -365,6 +367,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     albedo = tk.albedo;
                     normal = -ray.D;
                 }
+                // 北冥：光路通道：第一次散射在介质里，之后的贡献不进任何一层
+                @if(light_passes) film_lp_scatter(LIGHT_PATH_VOLUME, vec3<f32>(0.0), vec3<f32>(0.0));
                 var c = state.throughput * phase_direct(x, ray.D, tk.g, rng_legacy(D_VOL_LIGHT));
                 if (depth > 0u && !state.legacy.straight) {
                     let lum = luminance(c);
@@ -427,6 +431,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             @if(sample_clamp) c = film_clamp_contribution(c, i32(depth) - 1);
             if (depth == 0u) { e0 += c; }
             film_add_light(c, depth, LIGHTGROUP_NONE);
+            @if(light_passes) film_lp_forward(c, true);
             break;
         }
         let width = ray.cone_w + ray.cone_a * hit.t;
@@ -444,6 +449,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // surface_shader_denoising_albedo）；法线取闭包用的法线，还是上游的口径。）
             albedo = select(surface_shader_denoising_albedo(sd), sd.emission / max(max(sd.emission.r, max(sd.emission.g, sd.emission.b)), 1e-6), sd.num_closure == 0u);
             normal = inputs.N;
+            // 北冥：光路通道的三类表面颜色（Cycles 的 surface_shader_diffuse、_glossy、_transmission 乘通量）
+            @if(light_passes) film_lp_colors(state.throughput * surface_shader_diffuse(sd), state.throughput * surface_shader_glossy(sd), state.throughput * surface_shader_transmission(sd));
         }
         // Emission (one-sided for rect light cards)
         let le = surface_shader_emission(sd);
@@ -461,6 +468,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             @if(sample_clamp) c = film_clamp_contribution(c, i32(depth) - 1);
             if (depth == 0u) { e0 += c; }
             film_add_light(c, depth, LIGHTGROUP_NONE);
+            @if(light_passes) film_lp_forward(c, false);
         }
         // （没有闭包的面只发光、不散射：上游的发光卡片。）
         if (sd.num_closure == 0u) { break; }
@@ -477,6 +485,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (lum > clamp_v && !state.legacy.straight) { dz *= clamp_v / lum; }
                 @if(sample_clamp) dz = film_clamp_contribution(dz, i32(depth));
                 film_add_light(dz, depth, LIGHTGROUP_NONE);
+                @if(light_passes) film_lp_shadow(dz, vec3<f32>(0.0), vec3<f32>(0.0));
             }
             break;
         }
@@ -489,17 +498,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (lum > clamp_v && !state.legacy.straight) { dz *= clamp_v / lum; }
                 @if(sample_clamp) dz = film_clamp_contribution(dz, i32(depth));
                 film_add_light(dz, depth, LIGHTGROUP_NONE);
+                @if(light_passes) film_lp_shadow(dz, vec3<f32>(0.0), vec3<f32>(0.0));
             }
             break;
         }
         surface_shader_prepare_closures(&sd);
         var dl = state.throughput * direct_light(sd);
+        // 北冥：光路通道：夹取之前的值，按它求光泽的份额（夹取是整个值乘一个数，份额不变）
+        @if(light_passes) let dl_raw = dl;
         if (depth > 0u && !state.legacy.straight) {
             let lum = luminance(dl);
             if (lum > clamp_v) { dl *= clamp_v / lum; }
         }
         @if(sample_clamp) dl = film_clamp_contribution(dl, i32(depth));
         film_add_light(dl, depth, LIGHTGROUP_NONE);
+        // （direct_light 的返回值不分漫反射、光泽：光泽那一份另记在 film_lp.nee_glossy，其余算漫反射）
+        @if(light_passes) {
+            let gw = film_lp_share(state.throughput * film_lp.nee_glossy, dl_raw);
+            film_lp_shadow(dl, vec3<f32>(1.0) - gw, gw);
+        }
         // 北冥：选一个闭包，在它上面采样方向。三个随机数照 Cycles 编号（PRNG_SURFACE_BSDF）：前两个定方向，第三个选闭包
         // 并复用。上游顶替自己从上游的随机数里取（rng_legacy(D_BSDF)），不用这三个。
         let rand_bsdf = path_rng_3D(PRNG_SURFACE_BSDF);
@@ -520,6 +537,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             split = true;
         }
         if ((!through && pdf <= 0.0) || all(wgt <= vec3<f32>(0.0))) { break; }
+        // 北冥：光路通道：第一次散射在表面，份额照 Cycles 取这次采样的求值（漫反射、光泽各占和的多少）。上游顶替的闭包没有
+        // 分开的求值：透射的一瓣（标签带 LABEL_TRANSMIT）全算透射，别的照上游的高光份额 split_frac 分光泽，其余算漫反射
+        @if(light_passes) if (depth == 0u) {
+            if (sd.closure[0].kind != CLOSURE_LEGACY) {
+                film_lp_scatter(LIGHT_PATH_SURFACE, film_lp_share(bs.eval.diffuse, bs.eval.sum), film_lp_share(bs.eval.glossy, bs.eval.sum));
+            } else if ((bs.label & LABEL_TRANSMIT) != 0) {
+                film_lp_scatter(LIGHT_PATH_SURFACE, vec3<f32>(0.0), vec3<f32>(0.0));
+            } else {
+                film_lp_scatter(LIGHT_PATH_SURFACE, vec3<f32>(1.0) - state.legacy.split_frac, state.legacy.split_frac);
+            }
+        }
         state.throughput *= wgt;
         if (through && dot(l, sd.Ng) < 0.0) {
             state.legacy.behind_glass = true;

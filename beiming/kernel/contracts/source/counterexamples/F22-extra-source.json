@@ -79,7 +79,15 @@
         "motion": "f32",
         "denoiseAlbedo": "f32",
         "denoiseNormal": "f32",
-        "lightgroup:*": "f32"
+        "lightgroup:*": "f32",
+        "diffuseDirect": "f32",
+        "diffuseIndirect": "f32",
+        "glossyDirect": "f32",
+        "glossyIndirect": "f32",
+        "transmissionDirect": "f32",
+        "transmissionIndirect": "f32",
+        "emission": "f32",
+        "environment": "f32"
       },
       "motionBlur": {
         "mode": "native"

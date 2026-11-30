@@ -22,8 +22,8 @@
 
 // 求值的结果。Cycles 把漫反射与光泽分开累加；上游顶替不分，只填 sum（它的高光占比另走上游的私有量 state.legacy.split_frac）。
 struct BsdfEval {
-    diffuse: vec3<f32>,             // 漫反射闭包的部分（已含余弦）。已写未读
-    glossy: vec3<f32>,              // 光泽闭包的部分。已写未读
+    diffuse: vec3<f32>,             // 漫反射闭包的部分（已含余弦）。光路通道读（分漫反射与光泽，film.wgsl）
+    glossy: vec3<f32>,              // 光泽闭包的部分。光路通道读，另拿来算上游的高光份额
     sum: vec3<f32>,                 // 全部闭包之和（已含余弦）。已落地（直接光读它，采样读它算权重）
     pdf: f32,                       // 立体角概率密度：各闭包的密度按 sample_weight 加权平均。已落地（灯一侧的多重重要性采样读它）
 };
@@ -324,6 +324,29 @@ fn surface_shader_denoising_albedo(sd: ShadingPoint) -> vec3<f32> {
     if (sd.num_closure > 2u && sd.closure[2].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo(sd.closure[2], sd.wi); }
     if (sd.num_closure > 3u && sd.closure[3].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo(sd.closure[3], sd.wi); }
     return albedo;
+}
+
+// 北冥：光路通道的三类表面颜色（film.wgsl 的 film_lp_colors），照 Cycles 的 integrator/surface_shader.h：漫反射类闭包、光泽类闭包、
+// 透射类闭包各自的 bsdf_albedo 之和（光泽只算反射，透射只算透射）。只在编译开关 light_passes 的变体里。
+// 漫反射与降噪用的反照率是同一个和（surface_shader_denoising_albedo，上游顶替取上游的底色）；移植的闭包里微表面只有反射，
+// 透射是 0。上游顶替的闭包分不出光泽、透射的反照率，两样都取 1：光路通道里这两类就是乘了反照率的光（见 STRUCTURES.md 第 63 条）
+@if(light_passes) {
+    fn surface_shader_diffuse(sd: ShadingPoint) -> vec3<f32> { return surface_shader_denoising_albedo(sd); }
+
+    fn surface_shader_glossy(sd: ShadingPoint) -> vec3<f32> {
+        if (sd.closure[0].kind == CLOSURE_LEGACY) { return vec3<f32>(1.0); }
+        // （下标写成常数，理由同 surface_shader_bsdf_eval_mis）
+        var albedo = vec3<f32>(0.0);
+        if (sd.num_closure > 0u && sd.closure[0].kind == CLOSURE_BSDF_MICROFACET_GGX) { albedo += closure_albedo(sd.closure[0], sd.wi); }
+        if (sd.num_closure > 1u && sd.closure[1].kind == CLOSURE_BSDF_MICROFACET_GGX) { albedo += closure_albedo(sd.closure[1], sd.wi); }
+        if (sd.num_closure > 2u && sd.closure[2].kind == CLOSURE_BSDF_MICROFACET_GGX) { albedo += closure_albedo(sd.closure[2], sd.wi); }
+        if (sd.num_closure > 3u && sd.closure[3].kind == CLOSURE_BSDF_MICROFACET_GGX) { albedo += closure_albedo(sd.closure[3], sd.wi); }
+        return albedo;
+    }
+
+    fn surface_shader_transmission(sd: ShadingPoint) -> vec3<f32> {
+        return select(vec3<f32>(0.0), vec3<f32>(1.0), sd.closure[0].kind == CLOSURE_LEGACY);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
