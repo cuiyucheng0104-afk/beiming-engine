@@ -893,3 +893,14 @@ test('十审：终审独立抽检判过的 11 条以终审判定为独立去向�
   // 与盲判仍不一致的 12 条照实列着（五审点名的 e359、e215、e331 等），不因终审改判而抹掉。
   assert.deepEqual(audit.disagreements, ['e359', 'e362', 'e314', 'e424', 'e432', 'e215', 'e375', 'e404', 'e330', 'e331', 'e374', 'e449']);
 });
+
+test('M0-B 回归：id 前缀与目录名不一致的已实现卡（overlay.subs）exists 为 true，规划卡仍为 false，挂卡总数不变', () => {
+  const byId = new Map(manifest.cards.map((c) => [c.cardId, c]));
+  assert.equal(byId.get('overlay.subs')?.exists, true);
+  assert.equal(byId.get('audio.dsp')?.exists, false);
+  assert.equal(manifest.cards.filter((c) => c.exists).length, 6);
+  assert.equal(manifest.cards.filter((c) => !c.exists).length, 6);
+  assert.equal(cardPriors.length, 309);
+  assert.equal(manifest.cards.reduce((n, c) => n + c.count, 0), 309);
+});
+
