@@ -43,12 +43,28 @@ export const NEGATIVES = [
 const frame = (w, h, data) => ({ width: w, height: h, data, channels: 3 });
 const lightPathsOf = (channels) => LIGHT_PATHS.filter((n) => channels.includes(n));
 
+/** 覆盖表的 points；根目录没有 coverage.json 时，从出参考包的任务表 jobs.json（pack、frame、size、points[].id）与结果表
+ *  refs-results.jsonl（每行 pack、frame、address；同一包同一帧有多行时取最后一行）拼出同样的字段 */
+function coveragePoints(root) {
+  const file = path.join(root, 'coverage.json');
+  if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8')).points;
+  const jobs = path.join(root, 'jobs.json'), results = path.join(root, 'refs-results.jsonl');
+  if (!fs.existsSync(jobs) || !fs.existsSync(results)) throw missing(`参考包根目录 ${root} 里没有 coverage.json，也没有 jobs.json 与 refs-results.jsonl`);
+  const address = new Map();
+  for (const line of fs.readFileSync(results, 'utf8').split('\n').filter((l) => l.trim())) {
+    const r = JSON.parse(line);
+    address.set(`${r.pack}#${r.frame}`, r.address);
+  }
+  return JSON.parse(fs.readFileSync(jobs, 'utf8')).flatMap((j) => {
+    const ref = address.get(`${j.pack}#${j.frame}`);
+    return ref ? j.points.map((p) => ({ id: p.id, scenePackDir: `scene-packs/${j.pack}`, frame: j.frame, size: j.size, ref })) : [];
+  });
+}
+
 /** 参考包根目录里带光路通道的取值点：按（场景包, 帧）一个。[{ ids, pack, frame, size, ref, channels }] */
 export function lightPathPoints(root) {
-  const file = path.join(root, 'coverage.json');
-  if (!fs.existsSync(file)) throw missing(`参考包根目录 ${root} 里没有 coverage.json`);
   const by = new Map();
-  for (const p of JSON.parse(fs.readFileSync(file, 'utf8')).points) {
+  for (const p of coveragePoints(root)) {
     const manifest = path.join(root, 'refs', p.ref, 'ref.json');
     if (!fs.existsSync(manifest)) continue;
     const channels = lightPathsOf(JSON.parse(fs.readFileSync(manifest, 'utf8')).channels ?? []);

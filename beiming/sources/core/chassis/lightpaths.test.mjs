@@ -33,6 +33,20 @@ test('取值点：只收参考包清单带光路通道的，按（场景包, 帧
   assert.throws(() => lightPathPoints(root), /指向不同的参考包/);
 });
 
+test('取值点：没有 coverage.json 时从 jobs.json 与 refs-results.jsonl 读，结果表同一包同一帧取最后一行', (t) => {
+  const root = tmp(t, 'lightpaths-jobs-');
+  const ref = (address, channels) => { fs.mkdirSync(path.join(root, 'refs', address), { recursive: true }); fs.writeFileSync(path.join(root, 'refs', address, 'ref.json'), JSON.stringify({ channels })); };
+  ref('a', ['color', 'diffuseDirect']);
+  ref('b', ['color', 'emission']);
+  assert.throws(() => lightPathPoints(root), /没有 coverage.json/);
+  fs.writeFileSync(path.join(root, 'jobs.json'), JSON.stringify([
+    { pack: 'h', frame: 0, size: [8, 4], points: [{ id: 'lp/1', params: {} }] },
+    { pack: 'q', frame: 0, size: [8, 4], points: [{ id: 'lp/2', params: {} }] },
+  ]));
+  fs.writeFileSync(path.join(root, 'refs-results.jsonl'), ['{"pack":"h","frame":0,"address":"a"}', '{"pack":"h","frame":0,"address":"b"}', ''].join('\n'));
+  assert.deepEqual(lightPathPoints(root).map((g) => [g.pack, g.frame, g.size, g.ref, g.ids, g.channels]), [['h', 0, [8, 4], 'b', ['lp/1'], ['emission']]]);
+});
+
 test('口径差：三类（直接 + 间接）× 表面颜色 + 自发光 + 背景对 color；缺一层是 null', () => {
   const v = (...x) => Float32Array.from(x);
   const layers = {
