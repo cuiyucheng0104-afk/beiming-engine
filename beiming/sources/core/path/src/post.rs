@@ -122,7 +122,7 @@ pub fn bloom(scene: &Image, p: &PostPreset) -> Option<Image> {
 
 /// Exposure scale applied to scene radiance (nits). Manual: 2^-EV100 (UE: LuminanceMax = 1 with
 /// r.EyeAdaptation.LensAttenuation 0.78 and extended luminance range). Auto: UE histogram method.
-pub fn exposure_scale(img: &Image, exp: &Exposure, p: &PostPreset) -> (f32, f32) {
+pub fn exposure_scale(pixels: &[Vec3], exp: &Exposure, p: &PostPreset) -> (f32, f32) {
     match exp {
         Exposure::Manual { ev100 } => (2f32.powf(-ev100), *ev100),
         Exposure::Auto { compensation, min_ev100, max_ev100 } => {
@@ -133,7 +133,7 @@ pub fn exposure_scale(img: &Image, exp: &Exposure, p: &PostPreset) -> (f32, f32)
             let (lo, hi) = (p.auto_exposure.histogram_log_min, p.auto_exposure.histogram_log_max.max(p.auto_exposure.histogram_log_min + 1.0));
             let bins = 64usize;
             let mut hist = vec![0f64; bins];
-            for c in &img.px {
+            for c in pixels {
                 let l = ((c.x + c.y + c.z) / 3.0).max(1e-10);
                 let fb = ((l.log2() - lo) / (hi - lo)).clamp(0.0, 1.0) * (bins - 1) as f32;
                 let b0 = (fb.floor() as usize).min(bins - 1);
