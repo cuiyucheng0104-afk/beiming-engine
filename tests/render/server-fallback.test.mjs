@@ -1,7 +1,8 @@
 // 本地静态服务器目录回退（index.html）真实路径与允许范围校验测试：
 //   1. 目录内 index.html 为指向允许根之外的符号链接时，GET/HEAD 目录回退一律返回 403 且不泄露外部文件内容；
 //   2. 正常目录回退保持原有行为逐字节不变；指向允许根或 allowRoot 内的符号链接正常返回 200；
-//   3. 缺少 index.html 或悬空符号链接返回 404。
+//   3. 缺少 index.html 或悬空符号链接返回 404；
+//   4. index.html 符号链接指向允许范围内无后缀 HTML 文件时，仍按 index.html 返回 text/html。
 //   node --test tests/render/server-fallback.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -117,6 +118,51 @@ test('目录回退：正常目录与允许范围内的符号链接逐字节返�
 
       const brokenRes = await request(port, '/broken/');
       assert.equal(brokenRes.status, 404);
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('目录回退：index.html 符号链接指向允许范围内无后缀 HTML 文件时仍返回 text/html', async () => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-srv-fb-mime-')));
+  const root = path.join(base, 'root');
+  const allowedExtra = path.join(base, 'extra');
+  const pageHtml = '<!doctype html>\n<html><body><script>window.__READY = true;</script></body></html>\n';
+  const extraHtml = '<!doctype html>\n<html><body><p>ExtraNoExt</p></body></html>\n';
+  try {
+    fs.mkdirSync(path.join(root, 'sub'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'extsub'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'targets'), { recursive: true });
+    fs.mkdirSync(allowedExtra, { recursive: true });
+
+    const noExtInRoot = path.join(root, 'targets', 'page_no_ext');
+    fs.writeFileSync(noExtInRoot, pageHtml, 'utf8');
+    fs.symlinkSync(noExtInRoot, path.join(root, 'sub', 'index.html'));
+
+    const noExtInExtra = path.join(allowedExtra, 'entry_no_ext');
+    fs.writeFileSync(noExtInExtra, extraHtml, 'utf8');
+    fs.symlinkSync(noExtInExtra, path.join(root, 'extsub', 'index.html'));
+
+    const srv = createServer({ root });
+    srv.allowRoot(allowedExtra);
+    const { port } = await srv.listen(0);
+    try {
+      const getSub = await request(port, '/sub/');
+      assert.equal(getSub.status, 200);
+      assert.equal(getSub.headers['content-type'], 'text/html; charset=utf-8');
+      assert.deepEqual(getSub.raw, Buffer.from(pageHtml, 'utf8'));
+
+      const headSub = await request(port, '/sub/', { method: 'HEAD' });
+      assert.equal(headSub.status, 200);
+      assert.equal(headSub.headers['content-type'], 'text/html; charset=utf-8');
+
+      const getExtSub = await request(port, '/extsub/');
+      assert.equal(getExtSub.status, 200);
+      assert.equal(getExtSub.headers['content-type'], 'text/html; charset=utf-8');
+      assert.deepEqual(getExtSub.raw, Buffer.from(extraHtml, 'utf8'));
     } finally {
       await srv.close();
     }

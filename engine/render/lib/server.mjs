@@ -70,15 +70,16 @@ export function createServer({ root, allow = [], middleware = null } = {}) {
       if (x.status) return done(x.status);
       let st;
       try { st = fs.statSync(x.file); } catch { return done(404); }
+      let mimePath = x.file;
       if (st.isDirectory()) {
         const idx = path.join(x.file, 'index.html');
         const realIdx = real(idx);
         if (realIdx === null) return done(404);
         if (![...allowed].some(a => within(realIdx, a))) return done(403);
-        try { st = fs.statSync(realIdx); x = { file: realIdx, rel: x.rel + '/index.html' }; } catch { return done(404); }
+        try { st = fs.statSync(realIdx); x = { file: realIdx, rel: x.rel + '/index.html' }; mimePath = idx; } catch { return done(404); }
       }
       if (!st.isFile()) return done(404);
-      const type = MIME[path.extname(x.file).toLowerCase()] || 'application/octet-stream';
+      const type = MIME[path.extname(mimePath).toLowerCase()] || 'application/octet-stream';
       const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
       let start = 0, end = st.size - 1, status = 200;
       if (range && (range[1] !== '' || range[2] !== '')) {
