@@ -4,22 +4,23 @@
 // 清单内文件的命中数变多、清单外的文件出现命中，都报错；存量修掉后清单条目多余，报提示，请删条目或调小数字。
 //
 // 识别（逐行，不跨行）：① fract( sin( / fract( Math.sin( ；② sin(…) 之后紧跟「× 整数部分 5 位以上且带小数的常数」（43758.5453 一类）；③ 常数写在前面的 43758.5453*sin(…)。
-// 已知漏判：把 sin 与常数拆成多行、常数是 5 位以上纯整数（和音频的 ×32767 难分）、用变量当常数的非 fract 写法。
-// 范围：工作树里的 .js .mjs .cjs .ts .glsl .frag .vert .wgsl .rs .py；.md .json 里只是“提到”，不算在用，不扫。
-// 跳过：cases/（历史归档）、node_modules 等（ctx.walk 已跳）、vendor / third_party / *.min.*。注释行与行内注释不算。
-const EXT = /\.(?:js|mjs|cjs|ts|glsl|frag|vert|wgsl|rs|py)$/;
+// 已知漏判：把 sin 与常数拆成多行或先存进变量、常数是 5 位以上纯整数（和音频的 ×32767 难分）、用变量当常数的非 fract 写法。
+// 已知误报：跨多行的块注释中间那几行按代码算。清单按数量记，同一个文件里删一处再加一处不会报。
+// 范围：工作树里的 .js .mjs .cjs .jsx .ts .mts .cts .tsx .html .glsl .frag .vert .wgsl .hlsl .metal .rs .py；.md .json 里只是“提到”，不算在用，不扫。
+// 跳过：cases/（历史归档）、node_modules 等（ctx.walk 已跳）、vendor / third_party / *.min.*。注释行与行内注释不算；井号开头的行只在 Python 里是注释，着色器里是 #define 这类预处理指令，照样查。
+const EXT = /\.(?:js|mjs|cjs|jsx|ts|mts|cts|tsx|html|glsl|frag|vert|wgsl|hlsl|metal|rs|py)$/;
 const SKIP = /^cases\/|(?:^|\/)(?:vendor|third_party)\/|\.min\./;
 export const BASELINE = 'tools/repo-check/rules/render/sine-hash.baseline.json';
 
 /** 去掉注释：整行注释返回空串；单行 /* … *​/ 与行尾 // 去掉 */
-function code(l) {
-  if (/^\s*(\/\/|\/\*|\*|#)/.test(l)) return '';
+function code(l, py) {
+  if ((py ? /^\s*#/ : /^\s*(\/\/|\/\*|\*)/).test(l)) return '';
   return l.replace(/\/\*.*?\*\//g, '').replace(/\s\/\/.*$/, '');
 }
 
 /** 一行里的命中数 */
-export function countHits(line) {
-  const l = code(line);
+export function countHits(line, py = false) {
+  const l = code(line, py);
   let n = 0;
   const seen = new Set();
   for (const m of l.matchAll(/\bfract\s*\(\s*(?:Math\.)?sin\s*\(/g)) { n++; seen.add(m.index + m[0].length - 1); }
@@ -47,7 +48,7 @@ export default {
     for (const f of ctx.walk('.')) {
       if (!EXT.test(f) || SKIP.test(f)) continue;
       const lines = ctx.read(f).split('\n');
-      const hits = lines.map(countHits);
+      const py = f.endsWith('.py'), hits = lines.map(l => countHits(l, py));
       const total = hits.reduce((a, b) => a + b, 0);
       if (!total) continue;
       counts[f] = total;
@@ -56,7 +57,7 @@ export default {
       out.push({
         level: 'error', file: f, line: at + 1,
         message: base[f] ? `正弦哈希的命中数 ${total} 超过清单登记的 ${base[f]}（不同显卡上结果不同）` : `新出现正弦哈希（${total} 处；不同显卡上结果不同，同一段代码会出不同画面）`,
-        hint: 'TSL 用 engine/offscreen/tsl/noise.js 的整数哈希，GLSL 用 engine/look/glsl.js 的 HASH_NOISE，在 CPU 上跑的 JS 用带种子的随机流（beiming/kernel/eval/rng.mjs 的 stream）；存量不要为过检查而改，改动存量会变画面，要走金标准审批',
+        hint: 'TSL 用 engine/offscreen/tsl/noise.js 的整数哈希，GLSL 用 engine/look/glsl.js 的 HASH_NOISE，在 CPU 上跑的 JS 用带种子的随机流（beiming/kernel/eval/rng.mjs 的 stream）；存量不要为过检查而改，改动存量会变画面，要走金标准审批；如果只是把清单里已有的文件挪了位置或改了名，把清单里的文件名改成新路径',
         excerpt: lines[at].trim().slice(0, 120),
       });
     }

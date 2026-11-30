@@ -81,3 +81,16 @@ test('同类写法也拦：JS 的 Math.sin、Rust 的方法写法、常数在前
   assert.equal(code, 4);
   assert.deepEqual(level(all, 'error').map(f => f.file).sort(), ['engine/c.js', 'engine/js.mjs', 'engine/r.rs', 'engine/v.glsl']);
 });
+
+test('宏写法也拦：GLSL 的 #define（单独的着色器文件和 JS 模板字符串里）；井号只在 Python 里当注释', () => {
+  const macro = `#define HASH(p) fract(${S}(dot(p, vec2(12.9898, 78.233))) * 43758.5453)\n`;
+  const { code, all } = run({ 'engine/m.frag': macro, 'engine/t.js': `const src = \`\n${macro}\`;\n`, 'tools/note.py': `# ${BAD}` });
+  assert.equal(code, 4);
+  assert.deepEqual(level(all, 'error').map(f => f.file).sort(), ['engine/m.frag', 'engine/t.js']);
+});
+
+test('存量文件改了名：新路径报错，提示里说清把清单里的文件名改成新路径', () => {
+  const { code, all } = run({ 'films/b.js': `const s = \`${BAD}\`;\n` }, { files: { 'films/a.js': 1 } });
+  assert.equal(code, 4);
+  assert.match(level(all, 'error')[0].hint, /挪了位置或改了名/);
+});
