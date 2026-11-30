@@ -1,6 +1,6 @@
 # 第三方来源、固定版本与许可义务
 
-本仓库整合了三类上游材料。**许可证与署名文件是仓库的一部分，不可删除、不可改写、不可在改写后冒充原创。** 本页列出固定版本、用途与义务；逐文件清单见 `cases/catalog.json` 与 `cases/vendor/lock.json`，逐路径的机器可读许可对照见 [REUSE.toml](REUSE.toml)，许可全文在 [LICENSES/](LICENSES/)，授权登记见 [docs/rights/register.md](docs/rights/register.md)。作品站构建时另外用到的依赖与字体见第 6 节；FSL 使用边界、派生代码、署名区块、CC BY 署名与路线模版、声音的第三方材料见第 7–11 节。核心帧源 OIDN 档在运行时动态链接的库见第 14 节。
+本仓库整合了三类上游材料。**许可证与署名文件是仓库的一部分，不可删除、不可改写、不可在改写后冒充原创。** 本页列出固定版本、用途与义务；逐文件清单见 `cases/catalog.json` 与 `cases/vendor/lock.json`，逐路径的机器可读许可对照见 [REUSE.toml](REUSE.toml)，许可全文在 [LICENSES/](LICENSES/)，授权登记见 [docs/rights/register.md](docs/rights/register.md)。作品站构建时另外用到的依赖与字体见第 6 节；FSL 使用边界、派生代码、署名区块、CC BY 署名与路线模版、声音的第三方材料见第 7–11 节。核心帧源 OIDN 档在运行时动态链接的库见第 14 节。交付链显示变换取用的 Blender 色彩配置见第 16 节。
 
 ## 1. 上游仓库
 
@@ -155,5 +155,16 @@ Skia Canvas 仅在仓库外做过 C 模版对照实验（MIT），没有加入�
 | 来源 | 固定版本 | 许可 | 在仓库中的位置 | 义务 |
 |---|---|---|---|---|
 | [ccore/ThreeJS-3D-Scenes-v2](https://huggingface.co/datasets/ccore/ThreeJS-3D-Scenes-v2) | Hugging Face 提交 `370b2cf95727666a3ac570f7fdb3f63f4552d382` | MIT，Copyright (c) 2026 CCORE | `beiming/bench/seeds/ccore-concepts/`（400 条提示词，不含图片与助手回复） | 保留 `LICENSE-upstream.txt`；只作出题参考，范围见该目录 README；登记见 `docs/rights/register.json` R18 |
+
+## 16. 交付链显示变换的 Blender 色彩配置（不入仓、不分发）
+
+交付链场景参考分支的显示变换 `agx-mhc`（显示 sRGB、视图 AgX、外观 AgX - Medium High Contrast）照本机 Blender 自带色彩配置的 OCIO 处理器出片：`beiming/comp/lut/view-chain.mjs` 从它派生算子链（两张 `.cube` 原样复制，表前、两表之间、表后三段算子参数从处理器取出写成 JSON），派生物放在被忽略的 `out/` 或服务的数据目录里，逐个按 sha256 钉在 `beiming/comp/lut/view-chain-lock.json`，派生后与出片前核对。配置、表与派生物都不进仓库、不随仓库分发。登记见 [docs/rights/register.md](docs/rights/register.md) R19。
+
+| 依赖 | 锁定版本 | 实际许可 | 用途与义务 |
+|---|---|---|---|
+| Blender 自带的 OpenColorIO 配置（`datafiles/colormanagement/config.ocio`，其中的 AgX 视图与外观） | Blender 5.2.0 LTS 与 5.2.3 LTS 自带的那一份（两版只差别名，sha256 见 `view-chain-lock.json` 的 `blender` 一栏；核的是派生出的算子文件） | 待补（文件头写许可见 `ocio-license.txt`，Blender 5.2.0 的安装里没有这个文件；Blender 的第三方许可说明只列 OpenColorIO 库本身） | 派生算子链里三段算子的参数。许可补齐之前只在本机读取，不复制、不分发 |
+| `luminance_compensation_bt2020.cube`、`AgX_Base_sRGB.cube`（同一目录的 `luts/`） | 同上（逐文件 sha256 见 `view-chain-lock.json` 的 `chain`） | 待补（文件头只写用途） | 算子链里的两张三维表，ffmpeg `lut3d` 四面体插值执行。义务同上 |
+
+- 许可补齐之前，不对外分发这些文件或从它们派生的算子文件；成片里只有用它们算出的像素。
 
 <!-- REUSE-IgnoreEnd -->

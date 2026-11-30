@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { tools as compTools, bakeAgxLut, SHAPER } from '../comp/index.mjs';
+import { tools as compTools, bakeAgxLut, ensureViewChain as ensureChainDir, SHAPER } from '../comp/index.mjs';
 import { findBlender } from '../sources/blender/host.mjs';
 import { sourceKey as coreKey } from '../sources/core/chassis/build.mjs';
 import { packDir } from '../sources/core/source.mjs';
@@ -372,12 +372,28 @@ export function ensureLut(dataDir) {
 }
 
 /**
+ * agx-mhc 的算子链（comp/lut/view-chain.mjs）：有 Blender（或已有派生好的目录）时派生到 dataDir/view/agx-mhc.chain 并逐个对清单核，
+ * 返回 { dir, chain }；没有 Blender、也没有派生过的目录时返回 null，签锁与出片照旧用 ensureLut 那一张表。
+ * 清单对不上报 env.lib-mismatch，不退回单张表。
+ */
+const chainPromises = new Map();
+export function ensureViewChain(dataDir) {
+  const b = blenderInfo(), dir = join(dataDir, 'view', 'agx-mhc.chain');
+  if (!b && !existsSync(dir)) return Promise.resolve(null);
+  if (!chainPromises.has(dir)) {
+    chainPromises.set(dir, ensureChainDir({ blenderBin: b?.bin, dir }).then((chain) => ({ dir, chain }))
+      .catch((e) => { chainPromises.delete(dir); throw e; }));
+  }
+  return chainPromises.get(dir);
+}
+
+/**
  * 签锁要的资源目录（kernel/lock-gen.mjs 的 context）。缺 Blender 时 blender 帧源不进目录，片子用到它签锁会失败。
- * lut 是 ensureLut 的结果（可以是 null：没有查找表签不了锁）。
+ * lut 是 ensureLut 的结果，chain 是 ensureViewChain 的结果；给了 chain 就签带 viewChain 的锁（两样都没有签不了锁）。
  * film、filmDir 给了、片子里又有核心镜头时，core 帧源进目录：版本是内核源码摘要（和核心帧源能力声明的 version 同一个），
  * scenePacks 是每个核心镜头的场景包（相对 filmDir）照场景包契约 5.7 拼的那段文本，锁生成器对它算 sha256 就是包哈希。
  */
-export function lockContext({ rev, library, lut, assets, machine = { class: 'local', driver: process.platform }, root, film, filmDir }) {
+export function lockContext({ rev, library, lut, chain, assets, machine = { class: 'local', driver: process.platform }, root, film, filmDir }) {
   // 现网进程签锁与 deliver 核锁同口径（effective: true），确保锁精确锚定本进程实际执行的代码/字体组合；传入外部 root 时仍全盘实时读盘
   const opts = root ? { root } : { effective: true };
   const sources = { three: { version: THREE_VERSION, host: 'page', image: threeImage(opts) } };
@@ -408,7 +424,17 @@ export function lockContext({ rev, library, lut, assets, machine = { class: 'loc
     })),
     tools: { data: { host: 'kernel-eval', version: KERNEL_EVAL_VERSION }, comp: { host: 'node', version: compVer } },
     assets, view: lut ? { 'agx-mhc': readFileSync(lut.path) } : {}, templates: { floor: '1.0.0' },
+    ...(chain ? { viewChain: { 'agx-mhc': signedChain(chain) } } : {}),
   };
+}
+
+// 签进锁的字节要和清单一致：chain 是进程第一次照 view-chain-lock.json 核过的，目录里的文件之后被换掉时，在签锁这一步就报 env.lib-mismatch，不签出执行器会拒收的锁
+function signedChain({ dir, chain }) {
+  return chain.map(({ file, sha256 }) => {
+    const bytes = readFileSync(join(dir, file));
+    if (createHash('sha256').update(bytes).digest('hex') !== sha256) throw Object.assign(new Error(`算子文件 ${file} 在核对后被改动`), { code: 'env.lib-mismatch' });
+    return { file, bytes };
+  });
 }
 
 /** 交给 three 帧源的卡目录：落点在 three 的卡，加相机样条（数据卡里唯一在 three 有地方写的） */

@@ -9,9 +9,11 @@
 //   幅度 = round(grain × 100)，单位是 8 位码值的噪声强度；只加在亮度上，色度不动；种子用 all_seed，本机 FFmpeg 8 的 c0_seed 不生效）。grain、vignette 都是 0 时一个收尾滤镜都不挂，滤镜图等于分流加格式换算。
 import { Buffer } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
-import { existsSync, statSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { FFMPEG, FFPROBE } from './ffmpeg-bins.mjs';
+import { chainFilter } from './lut/view-chain.mjs';
 
 export class CompError extends Error {
   constructor(code, message, hint = '') {
@@ -36,16 +38,32 @@ export const tools = () => ({ ffmpeg: FFMPEG(), ffprobe: FFPROBE() });
 
 const DEFAULT_TIMEOUT_MS = 600000;
 
+// 滤镜图长过这个数就写进文件、用 -/filter_complex 交给 ffmpeg（FFmpeg ≥ 7）：多镜头的算子链会超过 Windows 整条命令行 32767 字符、Linux 单个参数 128 KiB 的上限
+const FILTER_INLINE_MAX = 8192;
+
+/** 参数里过长的 -filter_complex 换成文件。返回 { args, cleanup }；没换时 cleanup 什么都不做 */
+export function spillFilter(args) {
+  const i = args.indexOf('-filter_complex');
+  if (i < 0 || String(args[i + 1]).length <= FILTER_INLINE_MAX) return { args, cleanup() {} };
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-filter-'));
+  writeFileSync(join(dir, 'graph.txt'), args[i + 1]);
+  return { args: [...args.slice(0, i), '-/filter_complex', join(dir, 'graph.txt'), ...args.slice(i + 2)], cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
 /**
  * 起一个外部程序：参数数组直传，不经 shell，带超时，Windows 上不弹窗。
  * 返回 { stdout, stderr }（stdout 是 Buffer）；起不来、超时、非零退出都抛 CompError。
  */
 export function runTool(bin, args, { cwd, input, timeoutMs = DEFAULT_TIMEOUT_MS, what = bin } = {}) {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw bad('timeoutMs 必须是有限正整数');
-  const r = spawnSync(bin, args, {
-    cwd, input, shell: false, windowsHide: true, timeout: timeoutMs, killSignal: 'SIGKILL',
-    maxBuffer: 1 << 30, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-  });
+  const spilled = spillFilter(args);
+  let r;
+  try {
+    r = spawnSync(bin, spilled.args, {
+      cwd, input, shell: false, windowsHide: true, timeout: timeoutMs, killSignal: 'SIGKILL',
+      maxBuffer: 1 << 30, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
+  } finally { spilled.cleanup(); }
   const stderr = r.stderr ? r.stderr.toString('utf8') : '';
   if (r.error?.code === 'ETIMEDOUT') throw CompError.toolTimeout(what, timeoutMs);
   if (r.error) throw CompError.toolUnavailable(bin, r.error, what);
@@ -198,10 +216,10 @@ export function branchFilter(shot, { size, fps, view, index = 0 }) {
   ];
   const resize = `scale=${w}:${h}:flags=bicubic`;
   if (shot.colorRef === 'scene') {
-    if (!view?.lutPath) {
+    if (!view?.chain && !view?.lutPath) {
       throw bad(`场景参考镜头 ${shot.id} 要显式给 .cube 查找表 view.lutPath`, '查找表由显示变换的查找表目录提供，本模块不内置；把文件路径传进来');
     }
-    if (!existsSync(view.lutPath)) throw bad(`查找表不存在：${view.lutPath}`);
+    if (!view.chain && !existsSync(view.lutPath)) throw bad(`查找表不存在：${view.lutPath}`);
     // xstack 在浮点平面右下方接上目标大小的空帧，因此 W-w、H-h 是原尺寸。
     // geq 在原图上按像素中心双线性采样，保留负值与超白。裁出目标区域后再整形。
     const x = `clip((X+0.5)*(W-${w})/${w}-0.5,0,W-${w}-1)`;
@@ -210,6 +228,8 @@ export function branchFilter(shot, { size, fps, view, index = 0 }) {
     const floatResize = `${head.join(',')}[src${index}];nullsrc=s=${w}x${h}:r=${fps.num}/${fps.den},format=gbrpf32le[canvas${index}];`
       + `[src${index}][canvas${index}]xstack=layout=0_0|w0_h0:shortest=1,format=gbrpf32le,`
       + `geq=r='${sample('r')}':g='${sample('g')}':b='${sample('b')}',crop=${w}:${h}:0:0`;
+    // view.chain（{ dir, chain }，锁里带 viewChain 时）：照算子链出片，不过对数整形和单张表
+    if (view.chain) return [floatResize, chainFilter(view.chain)].join(',');
     return [floatResize, shaperFilter(view.shaper), `lut3d=file=${escapeFilterValue(view.lutPath)}:interp=tetrahedral`].join(',');
   }
   return shot.transfer === 'linear' ? [...head, resize, displayEncodeFilter()].join(',') : [...head, resize].join(',');
@@ -219,7 +239,7 @@ export function branchFilter(shot, { size, fps, view, index = 0 }) {
  * 拼接图：返回 { inputs, filter, label }。
  *   inputs  每个底图镜头一组参数（输入编号 = 镜头下标），可选的 PNG 叠加序列随后按镜头顺序追加
  *   filter  -filter_complex 的串；末尾输出 [label]，像素格式 yuv420p、有限范围 BT.709 矩阵（色彩标注由编码那步挂 setparams）
- * spec：{ shots, size: [宽, 高]（像素）, fps: "num/den", view: { lutPath, shaper }, finish: { grain, vignette }, transitions, seed, checkFiles }
+ * spec：{ shots, size: [宽, 高]（像素）, fps: "num/den", view: { lutPath, shaper } 或 { chain: { dir, chain } }, finish: { grain, vignette }, transitions, seed, checkFiles }
  * 硬切之外的转场报错；镜头必须首尾相接、从 0 帧起。
  */
 export function stitchGraph(spec) {

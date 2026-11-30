@@ -10,20 +10,19 @@
 //               参考包的设置是 Blender 默认的「跟反射」与「按粗糙度加权」都开，核心两样都没有（条文 STRUCTURES.md「输出通道」），差就在这里。
 //               要参考包根目录（--root 或 BEIMING_CORE_LADDER_ROOT），没有就不跑这一项。
 //   色彩一半
-//     color     判。AgX、外观 Medium High Contrast、显示 sRGB，两种做法各对 Blender 直出比：
-//                 lut65  本机 Blender 现烘 65³ 表（comp/lut/bake-agx.mjs：对数整形加四面体插值，交付链现在用的就是它）
-//                 chain  Blender 自带的 AgX 表加它的分配变换：OCIO 处理器（默认优化之后）的算子逐个照做，三维表读 Blender 自带的 .cube
-//               浮点对 OCIO 处理器直算（另记它对 Blender 存的 16 位 PNG 差多少，说明直算就是 Blender 存图的那一条），8 位对 Blender 存的
-//               8 位 PNG（关抖动）。样本：灰阶 0 到 16 每 1/8 档；三原色与三种二次色跨八档亮度，加三个混色；黄色折点一带每 1/4 档。
-//               门：浮点最大绝对差 ≤ colorFloat，8 位最大级差 ≤ color8bit。判的是交付链真在用的那一种（DELIVERED，现在是 65³ 表）；
-//               算子链只是候选，两种都记。交付链换不了算子链：锁契约的 lock.view 一个视图只钉一个哈希，算子链要钉三样文件，
-//               要先改锁契约。所以 65³ 表不过、算子链过时报 blocked-on-contract，不算过。
+//     color     判。AgX、外观 Medium High Contrast、显示 sRGB，在真实交付链的输出上对 Blender 直出比：本机 Blender 现派生算子链
+//               （comp/lut/view-chain.mjs，核 view-chain-lock.json），样本排成一行线性光，经 comp/stitch.mjs 的 branchFilter（场景参考分支，
+//               交付链和预览 PNG 用的同一段）由 ffmpeg 执行。浮点对 OCIO 处理器直算（另记它对 Blender 存的 16 位 PNG 差多少，说明直算就是
+//               Blender 存图的那一条），8 位对 Blender 存的 8 位 PNG（关抖动）。样本：灰阶 0 到 16 每 1/8 档（逐级记读数）；三原色与三种
+//               二次色跨八档亮度，加三个混色；黄色折点一带每 1/4 档。门：浮点最大绝对差 ≤ colorFloat，8 位最大级差 ≤ color8bit。
+//               另判高光：线性 1.0 以上、Blender 直出还没到顶的各级，交付链的输出必须逐级上升（没被切平）。
+//               负对照：同一条链把两张三维表的次序调换，必须判不过。
 //     isolation 判（负对照）。帧源出片链永不经 post.rs 的调色：在 out/ 下的源码副本里把 post::finish 的曝光乘 0.25 另编，
 //               同一个场景包经 source.mjs 出一帧：color 层必须逐字节不变，预览 PNG 必须变（变了才说明改动生效）。
 //   node beiming/sources/core/chassis/level6.mjs [--only denoise,features,color,isolation（几项用逗号连）] [--devices cpu,metal] [--root <参考包根目录>]
 //       [--feature-spp 64] [--out 报告.json]
 //   Blender 照 build.mjs 的 findBlender 找（BEIMING_BLENDER、macOS 的应用目录、PATH），一律后台（-b）、不出声（-noaudio）。
-// 退出码：0 判的几项全过；4 有一项不过；3 缺 Blender、OIDN 库、工具链或参考包；2 用法错误。
+// 退出码：0 判的几项全过；4 有一项不过；3 缺 Blender、OIDN 库、ffmpeg、工具链或参考包（或它们和钉住的 sha256 对不上）；2 用法错误。
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -31,7 +30,9 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { CliError, defineCommand, isMain, runCli } from '../../../../tools/lib/cli.mjs';
-import { agxChain, applyAgxChain, applyShaperAndLut, bakeAgxLut, parseCube, runBlenderJob } from '../../../comp/lut/bake-agx.mjs';
+import { runBlenderJob } from '../../../comp/lut/bake-agx.mjs';
+import { deriveViewChain, ffmpegPixels, readChainLock, verifyViewChain } from '../../../comp/lut/view-chain.mjs';
+import { branchFilter } from '../../../comp/stitch.mjs';
 import { readExr } from '../../../verify/exr/exr.mjs';
 import { THRESHOLDS } from '../../../verify/floorgate.mjs';
 import { startSource } from '../source.mjs';
@@ -43,10 +44,6 @@ import { platesPack, writePack } from './scenepack.mjs';
 const WORK = path.join(OUT, 'level6');
 export const LIMITS = THRESHOLDS.math.level6;
 export const PARTS = ['denoise', 'features', 'color', 'isolation'];
-/** 交付链（comp/deliver.mjs 读 lock.view 的一张 .cube）现在用的色彩做法；换了交付链才改这里 */
-export const DELIVERED = 'lut65';
-/** 交付链的做法不过、候选过：卡在锁契约，不算过 */
-export const colorStatus = (methods) => (methods[DELIVERED].pass ? 'pass' : Object.values(methods).some((m) => m.pass) ? 'blocked-on-contract' : 'fail');
 /** 本机显卡对应的 OIDN 设备 */
 export const GPU_DEVICE = { darwin: 'metal', linux: 'cuda' };
 /** 特征层差的「明显」线：反照率与法线分量都在 0 到 1 上下，0.01 是 8 位里两三级 */
@@ -86,8 +83,30 @@ export function compareColor(values, ours, refFloat, ref8) {
   return { n: values.length, floatMaxAbs, worst, levels8 };
 }
 
-/** 一种做法过不过：每组的浮点与 8 位都在门内 */
+/** 每组的浮点与 8 位都在门内 */
 export const colorPass = (sets) => Object.values(sets).every((r) => r.floatMaxAbs <= LIMITS.colorFloat && r.levels8 <= LIMITS.color8bit);
+
+/** 负对照用的链：前两张三维表（.cube）对调次序 */
+export function swapTables(chain) {
+  const [a, b] = chain.flatMap((x, i) => (x.file.endsWith('.cube') ? [i] : []));
+  if (b === undefined) throw new Error('算子链里不到两张三维表，调换不了次序');
+  const out = [...chain];
+  [out[a], out[b]] = [out[b], out[a]];
+  return out;
+}
+
+/**
+ * 高光没被切平：灰阶里线性大于 1、Blender 直出（浮点）还低于 1 − 1e-4 的各级，连同 1.0 那一级，ours 的绿分量必须逐级上升。
+ * gray 是灰阶的线性值，ours、ref 是同样长的 [r, g, b]。返回 { levels, minStep, pass }。
+ */
+export function highlightCheck(gray, ours, ref) {
+  const idx = gray.flatMap((v, i) => ((v === 1 || (v > 1 && ref[i][1] < 1 - 1e-4)) ? [i] : []));
+  const steps = idx.slice(1).map((i, k) => ours[i][1] - ours[idx[k]][1]);
+  const minStep = steps.length ? Math.min(...steps) : null;
+  return { levels: idx.map((i) => gray[i]), minStep, pass: steps.length >= 8 && minStep > 0 };
+}
+
+const LEVEL6_SHOT = { id: 'level6-color', colorRef: 'scene', count: 1, transfer: 'linear' };
 
 export async function runColor({ blenderBin, log = () => {} }) {
   if (!blenderBin) throw missing('Blender（色彩一半要本机 Blender 的色彩配置与存图）');
@@ -103,24 +122,37 @@ export async function runColor({ blenderBin, log = () => {} }) {
     const ref = await job('ocio'), d16 = await job('direct', { depth: 16 }), d8 = await job('direct', { depth: 8 });
     let ocioVs16 = 0;
     ref.forEach((p, i) => p.forEach((v, c) => { ocioVs16 = Math.max(ocioVs16, Math.abs(v - d16[i][c])); }));
-    log('色彩：烘 65³ 表，取 Blender 自带的算子链');
-    const cube = path.join(work, 'agx-mhc.cube');
-    const lutSha256 = await bakeAgxLut({ blenderBin, gridSize: 65, outPath: cube });
-    const lut = parseCube(fs.readFileSync(cube, 'utf8'));
-    const chain = await agxChain({ blenderBin, workDir: work });
-    const judge = (fn) => {
+    log('色彩：从本机 Blender 派生算子链，核 view-chain-lock.json');
+    const dir = path.join(WORK, 'view-chain', 'agx-mhc');
+    const derived = await deriveViewChain({ blenderBin, dir });
+    const chain = verifyViewChain(dir);
+    const run = (order) => {
+      const graph = branchFilter(LEVEL6_SHOT, { size: [all.length, 1], fps: { num: 24, den: 1 }, view: { chain: { dir, chain: order } } });
+      const ours = ffmpegPixels(all, graph, work);
       let at = 0;
       const out = {};
       for (const [name, values] of Object.entries(sets)) {
         const idx = values.map((_, k) => at + k);
         at += values.length;
-        out[name] = compareColor(values, values.map(fn), idx.map((k) => ref[k]), idx.map((k) => d8[k]));
+        out[name] = compareColor(values, idx.map((k) => ours[k]), idx.map((k) => ref[k]), idx.map((k) => d8[k]));
       }
-      return { sets: out, pass: colorPass(out) };
+      return { ours, sets: out, pass: colorPass(out) };
     };
-    const methods = { lut65: { ...judge((v) => applyShaperAndLut(v, lut)), lock: lutSha256 }, chain: { ...judge((v) => applyAgxChain(v, chain)), lock: chain.files } };
-    const status = colorStatus(methods);
-    return { blender: chain.blender, ocio: chain.ocio, view: { display: chain.display, view: chain.view, look: chain.look }, limits: { float: LIMITS.colorFloat, levels8: LIMITS.color8bit }, ocioVs16, methods, delivered: DELIVERED, candidate: 'chain', status, pass: status === 'pass' };
+    log('色彩：ffmpeg 执行交付链的场景参考分支');
+    const delivered = run(chain);
+    const gray = sets.gray.map((v) => v[0]);
+    const grayLevels = gray.map((v, i) => {
+      const r = compareColor([sets.gray[i]], [delivered.ours[i]], [ref[i]], [d8[i]]);
+      return { linear: v, ours: delivered.ours[i][1], ref: ref[i][1], float: r.floatMaxAbs, levels8: r.levels8 };
+    });
+    const highlights = highlightCheck(gray, delivered.ours.slice(0, gray.length), ref.slice(0, gray.length));
+    log('色彩：负对照，两张三维表对调次序');
+    const swappedOrder = swapTables(chain), swapped = run(swappedOrder);
+    const lock = readChainLock();
+    const pass = delivered.pass && highlights.pass && !swapped.pass;
+    return { blender: derived.blender, ocio: derived.ocio, view: { display: lock.display, view: lock.view, look: lock.look }, limits: { float: LIMITS.colorFloat, levels8: LIMITS.color8bit },
+      ocioVs16, chain, delivered: { sets: delivered.sets, pass: delivered.pass }, grayLevels, highlights,
+      swapped: { order: swappedOrder.map((x) => x.file), sets: swapped.sets, pass: swapped.pass }, pass };
   } finally { fs.rmSync(work, { recursive: true, force: true }); }
 }
 
@@ -225,7 +257,7 @@ export async function runLevel6({ only, devices, root, featureSpp = 64, log = ()
   if (want('color')) report.color = await runColor({ blenderBin: findBlender(), log });
   if (want('isolation')) report.isolation = await runIsolation({ log });
   report.denoiseHalf = report.denoise ? { pass: report.denoise.every((r) => r.pass) } : null;
-  report.colorHalf = report.color || report.isolation ? { status: report.color?.status ?? null, pass: (report.color?.pass ?? true) && (report.isolation?.pass ?? true) } : null;
+  report.colorHalf = report.color || report.isolation ? { pass: (report.color?.pass ?? true) && (report.isolation?.pass ?? true) } : null;
   report.ok = [report.denoiseHalf, report.colorHalf].every((h) => h === null || h.pass);
   return report;
 }
@@ -234,7 +266,7 @@ const e3 = (x) => (x === null || x === undefined ? '—' : x.toExponential(3));
 
 export const command = defineCommand({
   name: 'chassis-level6',
-  summary: '对拍阶梯第 6 级：降噪接法（同一降噪器同一输入）与色彩链（AgX 对 Blender 直出），两半各自判',
+  summary: '对拍阶梯第 6 级：降噪接法（同一降噪器同一输入）与色彩链（交付链执行的 AgX 算子链对 Blender 直出），两半各自判',
   usage: ['node beiming/sources/core/chassis/level6.mjs [--only denoise,features,color,isolation] [--devices cpu,metal] [--root <参考包根目录>] [--feature-spp 64] [--out 报告.json]'],
   options: {
     only: { type: 'string', arg: '<项,…>', describe: '只跑这几项（逗号连）：denoise、features、color、isolation' },
@@ -255,7 +287,7 @@ export const command = defineCommand({
     try {
       report = await runLevel6({ only, devices, root: ctx.opts.root ?? process.env.BEIMING_CORE_LADDER_ROOT, featureSpp, log: (s) => ctx.log.info(s) });
     } catch (e) {
-      if (e.missing || e.exit === 3 || e.code === 'env.missing-tool') throw new CliError('env.chassis-toolchain', `缺：${e.missing ?? e.message}`, '要本机 Blender（与 oidn-lock.json 对得上的 OIDN 库）、cargo 与能跑 wgpu 的显卡；参考包由标准答案机出，不在仓库里');
+      if (e.missing || e.exit === 3 || ['env.missing-tool', 'env.lib-mismatch', 'env.ffmpeg-missing'].includes(e.code)) throw new CliError('env.chassis-toolchain', `缺：${e.missing ?? e.message}`, '要本机 Blender（与 oidn-lock.json 对得上的 OIDN 库，色彩配置与 comp/lut/view-chain-lock.json 对得上）、ffmpeg、cargo 与能跑 wgpu 的显卡；参考包由标准答案机出，不在仓库里');
       throw e;
     }
     const file = path.resolve(ctx.opts.out ?? path.join(WORK, 'report.json'));
@@ -264,14 +296,14 @@ export const command = defineCommand({
     for (const r of report.denoise ?? []) ctx.out(`${r.pass ? '✓' : '✗'} 降噪 ${r.platform} ${r.device}：最大绝对差 ${e3(r.maxAbs)}，最大相对差 ${e3(r.maxRel)}，判据比值 ${r.worst.ratio?.toFixed(4)}（门 ${r.limit}）${r.bitwiseEqual ? '，逐位相同' : ''}`);
     for (const r of Array.isArray(report.features) ? report.features : []) ctx.out(`· 特征层 ${r.pack}#${r.frame}：反照率平均 ${e3(r.albedo.meanAbs)}、最大 ${e3(r.albedo.maxAbs)}、超 ${FEATURE_OVER} 的像素 ${(100 * r.albedo.over).toFixed(2)}%；法线平均 ${e3(r.normal.meanAbs)}、最大 ${e3(r.normal.maxAbs)}、超 ${FEATURE_OVER} 的像素 ${(100 * r.normal.over).toFixed(2)}%（只记）`);
     if (report.color) {
-      for (const [name, m] of Object.entries(report.color.methods)) {
-        const sets = Object.entries(m.sets).map(([k, r]) => `${k} 浮点 ${e3(r.floatMaxAbs)}、8 位 ${r.levels8} 级`).join('；');
-        ctx.out(`${m.pass ? '✓' : '✗'} 色彩 ${name}${report.color.delivered === name ? '（交付链）' : '（候选，交付链没接）'}：${sets}（门 浮点 ${LIMITS.colorFloat}、8 位 ${LIMITS.color8bit} 级）`);
-      }
-      ctx.out(`· OCIO 直算对 Blender 存的 16 位 PNG：最大差 ${e3(report.color.ocioVs16)}（Blender ${report.color.blender}，OCIO ${report.color.ocio}）`);
+      const c = report.color, sets = (m) => Object.entries(m).map(([k, r]) => `${k} 浮点 ${e3(r.floatMaxAbs)}、8 位 ${r.levels8} 级`).join('；');
+      ctx.out(`${c.delivered.pass ? '✓' : '✗'} 色彩 交付链（ffmpeg 执行算子链）：${sets(c.delivered.sets)}（门 浮点 ${LIMITS.colorFloat}、8 位 ${LIMITS.color8bit} 级）`);
+      ctx.out(`${c.highlights.pass ? '✓' : '✗'} 高光 线性 1.0 以上 ${c.highlights.levels.length} 级逐级上升：最小一步 ${e3(c.highlights.minStep)}`);
+      ctx.out(`${c.swapped.pass ? '✗' : '✓'} 负对照 三维表对调次序（${c.swapped.order.join(' → ')}）：${sets(c.swapped.sets)}，${c.swapped.pass ? '竟然过了门' : '判不过'}`);
+      ctx.out(`· OCIO 直算对 Blender 存的 16 位 PNG：最大差 ${e3(c.ocioVs16)}（Blender ${c.blender}，OCIO ${c.ocio}）`);
     }
     if (report.isolation) ctx.out(`${report.isolation.pass ? '✓' : '✗'} 负对照 帧源出片链不经 post.rs：color 层${report.isolation.colorSame ? '逐字节不变' : '变了'}，预览 PNG ${report.isolation.previewChanged ? '变了' : '没变（改动没生效）'}`);
-    ctx.out(`降噪一半：${report.denoiseHalf ? (report.denoiseHalf.pass ? '过' : '不过') : '没跑'}；色彩一半：${report.colorHalf ? (report.colorHalf.pass ? '过' : report.colorHalf.status === 'blocked-on-contract' ? '不过（交付链的 65³ 表不过门，候选的算子链过，换链要先改锁契约）' : '不过') : '没跑'}`);
+    ctx.out(`降噪一半：${report.denoiseHalf ? (report.denoiseHalf.pass ? '过' : '不过') : '没跑'}；色彩一半：${report.colorHalf ? (report.colorHalf.pass ? '过' : '不过') : '没跑'}`);
     ctx.out(`报告：${file}`);
     return { data: report, outputs: [{ path: file, kind: 'report' }], ...(!report.ok && { error: { code: 'contract.chassis-level6', message: '第 6 级有不过的项', hint: `明细见 ${file}` } }) };
   },

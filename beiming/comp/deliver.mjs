@@ -128,7 +128,8 @@ function videoChecks(list, tag, p, film) {
  *   events    展开后的事件表（events/0.1）或其 JSON 路径
  *   lock      锁文件对象，或锁文件路径（原样复制字节）
  *   frames    { 镜头 id: { pattern, start?, kind?, transfer? } }：每个镜头的帧序列
- *   view      { lutPath, shaper: { minEv, maxEv, mid } }：场景参考镜头的显示变换
+ *   view      { lutPath, shaper: { minEv, maxEv, mid }, chainDir? }：场景参考镜头的显示变换。锁里 style.view.scene 带 viewChain 时
+ *             照算子链出片：算子文件从 chainDir 读，次序和 sha256 取锁里的；不带时照旧用 lutPath 那一张表
  *   outDir    输出目录
  *   tier      'final'（默认）| 'draft' | 'preview'
  *   颗粒使用已校验锁内的逐镜头种子。
@@ -204,8 +205,12 @@ function deliverBundle(opts) {
   const seed = lock.seeds.film;
 
   const hasScene = film.shots.some((s) => s.colorRef === 'scene');
-  let lut = null;
-  if (hasScene) {
+  let lut = null, chain = null;
+  const lockedChain = lock.viewChain?.[film.style.view.scene];
+  if (hasScene && lockedChain) {
+    if (!view.chainDir) throw bad(`锁里 ${film.style.view.scene} 是算子链（viewChain），要给算子文件所在的目录 view.chainDir`);
+    chain = { dir: view.chainDir, chain: lockedChain };
+  } else if (hasScene) {
     if (!view.lutPath) throw bad(`有场景参考镜头，要显式给 style.view.scene（${film.style.view.scene}）对应的 .cube 查找表 view.lutPath`);
     lut = { name: film.style.view.scene, file: basename(view.lutPath), sha256: `sha256:${sha256(readFileSync(view.lutPath))}` };
     const locked = lock.view?.[film.style.view.scene];
@@ -218,7 +223,7 @@ function deliverBundle(opts) {
     return { ...seq, id: s.id, in: s.in, out: s.out, colorRef: s.colorRef };
   });
   const graph = stitchGraph({
-    shots, size: film.output.size, fps: film.output.fps, view, finish: film.style?.finish, transitions: film.transitions ?? [], shotSeeds: lock.seeds,
+    shots, size: film.output.size, fps: film.output.fps, view: { ...view, chain: chain ?? undefined }, finish: film.style?.finish, transitions: film.transitions ?? [], shotSeeds: lock.seeds,
   });
 
   const audioCfg = film.audio;
@@ -346,6 +351,7 @@ function deliverBundle(opts) {
     function publish(args) {
       const subst = [[dir, '<out>'], [work, '<work>'],
         ...(view.lutPath ? [[escapeFilterValue(view.lutPath), `<lut:${lut?.file}>`], [view.lutPath, `<lut:${lut?.file}>`]] : []),
+        ...(chain ? [[escapeFilterValue(chain.dir), '<view-chain>'], [chain.dir, '<view-chain>']] : []),
         ...shots.map((s) => [s.pattern, `<frames:${s.id}>`])];
       steps.push({ step: 'encode', outputs: outputs.map((o) => ({ preset: o.preset, file: basename(o.path) })), args: placeholders(args, subst) });
       // 3. 联系表
@@ -391,7 +397,7 @@ function deliverBundle(opts) {
 
       const run = {
         format: 'comp-run/0.1', film: film.id, rev: lock.rev ?? null, tier, seed,
-        output: film.output, view: { scene: film.style?.view?.scene ?? null, display: film.style?.view?.display ?? null, lut, shaper: view.shaper ?? null },
+        output: film.output, view: { scene: film.style?.view?.scene ?? null, display: film.style?.view?.display ?? null, lut, shaper: view.shaper ?? null, ...(chain ? { chain: chain.chain } : {}) },
         finish: { grain: film.style?.finish?.grain ?? 0, vignette: film.style?.finish?.vignette ?? 0, filters: graph.shotFilters },
         transitions: film.transitions ?? [], shots: graph.shots.map((s) => ({ id: s.id, in: s.in, out: s.out, colorRef: s.colorRef, kind: s.kind, transfer: s.transfer, start: s.start })),
         ffmpeg: ffmpegVersion(timeoutMs), steps,

@@ -68,7 +68,7 @@ export function createStore(dataDir) {
   };
 
   /** 所有输入与正式锁一起提交；签锁或快照失败就恢复先前字节。 */
-  store.commit = function commit(id, film, rev, { files = {}, library, lut }) {
+  store.commit = function commit(id, film, rev, { files = {}, library, lut, chain }) {
     const root = filmDir(id);
     const touched = ['film.json', 'film.lock', ...Object.keys(files)];
     const backup = Object.fromEntries(touched.map((p) => [p, existsSync(join(root, p)) ? readFileSync(join(root, p)) : null]));
@@ -80,9 +80,9 @@ export function createStore(dataDir) {
       for (const owner of [film, ...film.shots]) for (const ref of Object.values(owner.assets ?? {})) {
         if (!Object.hasOwn(assets, ref)) throw new ApiError('contract.bad-value', `资产 ${ref} 未登记，请使用资产库或上传返回的引用`);
       }
-      if (!lut) throw new ApiError('env.lock-required', '签锁缺少 agx-mhc 查找表，请安装 Blender 后重试');
+      if (!lut && !chain) throw new ApiError('env.lock-required', '签锁缺少 agx-mhc 查找表，请安装 Blender 后重试');
       let lock;
-      try { lock = generateLock(film, lockContext({ rev, library, lut, assets, film, filmDir: root })); }
+      try { lock = generateLock(film, lockContext({ rev, library, lut, chain, assets, film, filmDir: root })); }
       catch (e) { throw new ApiError('env.lock-required', `正式锁生成失败：${e.message.split('\n')[0]}`); }
       // 冻结锁以资产摘要锚定题目原文（包含全部必验断言），同修订快照保存对应字节。
       if (film.exam && existsSync(join(root, 'exam.json'))) {

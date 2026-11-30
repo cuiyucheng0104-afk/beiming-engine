@@ -20,7 +20,7 @@ import {
   deliverBundle, entitiesOf, frameSummary, layerL1, layerL2, layerL3, layerL5, measureMaster, readIndex, renderPlan, reviewKeyframeNumbers, reviewMaterials,
   sourcePool, writeIndex, writeVerification,
 } from './pipeline.mjs';
-import { blenderImage, blenderInfo, ensureLut, monotonicMs, threeImage } from './runtime.mjs';
+import { blenderImage, blenderInfo, ensureLut, ensureViewChain, monotonicMs, threeImage } from './runtime.mjs';
 
 const TERMINAL = new Set(['succeeded', 'failed', 'canceled', 'stopped']);
 const METRICS = {
@@ -117,6 +117,33 @@ export function planOf(film, { shots, frames, tier }) {
     return plan;
   }
   return tier === 'final' ? wanted.map((shot) => ({ shot: shot.id, frames: span(shot.in, shot.out) })) : samplePlan(film, wanted);
+}
+
+/** 片子里有没有场景参考镜头（没写 colorRef 的按场景参考算）：只有它们要显示变换 */
+export const hasSceneShots = (shots) => shots.some((shot) => (shot.colorRef ?? 'scene') === 'scene');
+
+/**
+ * 这份锁的场景参考镜头用哪种显示变换：锁里 agx-mhc 带 viewChain 的照算子链（本机派生的链必须和锁里的逐项相同），
+ * 不带的照旧用 lut() 那一张表、拿它的哈希和 lock.view 比。chain、lut 是 ensureViewChain、ensureLut 绑好数据目录的函数。
+ * 返回 { lutPath, viewChain }，viewChain 是 { dir, chain } 或 undefined。
+ */
+export async function pickView(lock, shots, { chain, lut: lutOf }) {
+  const scene = hasSceneShots(shots);
+  const locked = lock.viewChain?.['agx-mhc'];
+  if (locked) {
+    // 没有场景参考镜头就用不到显示变换，不碰本机的算子链：本机 Blender 的色彩配置对不上清单也照常出片
+    if (!scene) return {};
+    const have = await chain();
+    if (!have) throw new ApiError('env.lock-required', '修订锁要 Blender 自带的 agx-mhc 算子链，这台机器没有 Blender，也没有派生好的算子文件');
+    if (JSON.stringify(have.chain) !== JSON.stringify(locked)) throw new ApiError('env.lock-required', '当前算子链与修订锁不一致，请重新提交片子签发正式锁');
+    return { viewChain: { dir: have.dir, chain: locked } };
+  }
+  const lut = await lutOf();
+  if (lut?.fallback && scene) throw new ApiError('env.lock-required', '场景参考镜头需要 Blender 烘焙的正式 agx-mhc 查找表');
+  if (lut && lock.view?.['agx-mhc'] && lock.view['agx-mhc'] !== lut.sha256 && scene) {
+    throw new ApiError('env.lock-required', '当前查找表与修订锁不一致，请重新提交片子签发正式锁');
+  }
+  return { lutPath: lut?.path };
 }
 
 /**
@@ -306,6 +333,8 @@ export function createWork({ store, library, reviewer, scheduler }) {
    * run 交回结论 { ok, data, outputs, diagnostics, next, code?, message?, hint? }；ok 是 false 表示作业跑完了但闸门没过。
    * run 抛异常是作业失败：只记公开错误码和阶段。取消也保存累计成本和账本。
    */
+  const viewFor = (lock, shots) => pickView(lock, shots, { chain: () => ensureViewChain(store.dataDir), lut: () => ensureLut(store.dataDir) });
+
   const handler = (name, run) => async (cx) => {
     const { job, signal, snapshot } = cx;
     const { film: id, rev } = job.payload;
@@ -322,13 +351,7 @@ export function createWork({ store, library, reviewer, scheduler }) {
       const lockFile = join(snapshot.dir, 'film.lock');
       if (!existsSync(lockFile)) throw new ApiError('env.lock-required', `修订 ${rev} 没有 film.lock`);
       const lock = JSON.parse(readFileSync(lockFile, 'utf8'));
-      const lut = await ensureLut(store.dataDir);
-      if (lut?.fallback && film.shots.some(shot => (shot.colorRef ?? 'scene') === 'scene')) {
-        throw new ApiError('env.lock-required', '场景参考镜头需要 Blender 烘焙的正式 agx-mhc 查找表');
-      }
-      if (lut && lock.view?.['agx-mhc'] && lock.view['agx-mhc'] !== lut.sha256 && film.shots.some(shot => (shot.colorRef ?? 'scene') === 'scene')) {
-        throw new ApiError('env.lock-required', '当前查找表与修订锁不一致，请重新提交片子签发正式锁');
-      }
+      const { lutPath, viewChain } = await viewFor(lock, film.shots);
       // Blender 的脚本加载器可能写 __pycache__。让它读取本次作业的副本，保留修订快照的字节清单。
       let inputSnapshot = cx.snapshot;
       if (film.shots.some(shot => shot.source === 'blender')) {
@@ -342,7 +365,7 @@ export function createWork({ store, library, reviewer, scheduler }) {
         if (lock.assets[`asset:exam-${film.exam}@1`] !== `sha256:${sha256File(examFile)}`) throw new ApiError('env.lock-required', '考题材料与修订锁不一致');
         meta.question = JSON.parse(readFileSync(examFile, 'utf8'));
       }
-      outcome = await run({ ...cx, snapshot: inputSnapshot, id, rev, dir, pool, acc, film, lock, lockFile, lutPath: lut?.path, meta });
+      outcome = await run({ ...cx, snapshot: inputSnapshot, id, rev, dir, pool, acc, film, lock, lockFile, lutPath, viewChain, meta });
     } catch (e) {
       crash = true;
       const known = isRegistered(e?.code);
@@ -395,8 +418,8 @@ export function createWork({ store, library, reviewer, scheduler }) {
 
   /** 渲一批帧并进索引，记显卡秒和帧数。交回 { records, cache, versions }：cache 是这一批的缓存账 { renderedFrames, cachedFrames, shots }，versions 给 layerL2 */
   async function renderInto(cx, tier, plan, sub) {
-    const { film, lock, snapshot, dir, pool, signal, lutPath, acc, id, rev } = cx;
-    const { records, gpuSeconds, versions, ...cache } = await renderPlan({ film, lock, filmDir: snapshot.dir, tier, plan: shotsOf(film, plan), outDir: join(dir, sub), pool, signal, lutPath,
+    const { film, lock, snapshot, dir, pool, signal, lutPath, viewChain, acc, id, rev } = cx;
+    const { records, gpuSeconds, versions, ...cache } = await renderPlan({ film, lock, filmDir: snapshot.dir, tier, plan: shotsOf(film, plan), outDir: join(dir, sub), pool, signal, lutPath, viewChain,
       cache: shotCache(id),
       onFrame(seconds) { acc.gpuSeconds += seconds; acc.frames++; },
     });
@@ -472,7 +495,7 @@ export function createWork({ store, library, reviewer, scheduler }) {
     }),
 
     deliver: handler('deliver', async (cx) => {
-      const { job, step, film, lock, lockFile, snapshot, pool, signal, id, rev, dir, lutPath, meta, intermediateDir, acc } = cx;
+      const { job, step, film, lock, lockFile, snapshot, pool, signal, id, rev, dir, lutPath, viewChain, meta, intermediateDir, acc } = cx;
       for (const source of new Set((film.shots ?? []).map((s) => (s.renderer ?? s).source))) {
         const lockedSource = lock.sources?.[source];
         if (source === 'three') {
@@ -488,7 +511,7 @@ export function createWork({ store, library, reviewer, scheduler }) {
       }
       const plan = film.shots.map((s) => ({ shot: s.id, frames: span(s.in, s.out) }));
       const { records, cache, versions } = await step('render', () => renderInto(cx, 'final', plan, 'frames'));
-      const bundle = await step('comp', () => deliverBundle({ film, lock: lockFile, records, lutPath, outDir: join(dir, 'bundle') }));
+      const bundle = await step('comp', () => deliverBundle({ film, lock: lockFile, records, lutPath, viewChain, outDir: join(dir, 'bundle') }));
       const master = join(bundle.dir, 'master.mp4');
       const l1 = layerL1(film, snapshot.dir, rev, meta.question);
       // 这一轮全部命中、这一版又过过门的镜头照缓存里的记录用，不起帧源；单独的核验作业（上面的 verify）每次真跑
@@ -940,14 +963,8 @@ export function createWork({ store, library, reviewer, scheduler }) {
           plan.push({ shot, frames });
         }
         if (plan.length) {
-          const lut = await ensureLut(store.dataDir);
           const planShots = plan.map((p) => p.shot);
-          if (lut?.fallback && planShots.some((shot) => (shot.colorRef ?? 'scene') === 'scene')) {
-            throw new ApiError('env.lock-required', '场景参考镜头需要 Blender 烘焙的正式 agx-mhc 查找表');
-          }
-          if (lut && lock.view?.['agx-mhc'] && lock.view['agx-mhc'] !== lut.sha256 && planShots.some((shot) => (shot.colorRef ?? 'scene') === 'scene')) {
-            throw new ApiError('env.lock-required', '当前查找表与修订锁不一致，请重新提交片子签发正式锁');
-          }
+          const { lutPath, viewChain } = await viewFor(lock, planShots);
           const kfDir = join(outDir, 'keyframes');
           mkdirSync(kfDir, { recursive: true });
           let inputDir = snapshot.dir;
@@ -969,7 +986,8 @@ export function createWork({ store, library, reviewer, scheduler }) {
               plan,
               outDir: kfDir,
               pool,
-              lutPath: lut?.path,
+              lutPath,
+              viewChain,
               cache: shotCache(id),
               onFrame(seconds) {
                 renderedFrames++;

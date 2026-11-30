@@ -33,6 +33,7 @@
 | R16 | 商用音效库（rog-5090 · BOOM Library / SoundMorph / Pro Sound Effects，音频本体不入仓） | BOOM Library GbR；SoundMorph Sound Libraries Inc.；Pro Sound Effects, Inc.（各自 EULA 的版权人） | 同权利方（商用许可，主人 2026-11-24 告知为已购可用） | BOOM 与 SoundMorph 的 MEDIA / MEDIA PRODUCER LICENSE：允许在成片（影视、广播、游戏等多媒体成品）中商用，含同步权与机械权，无署名义务；禁止再分发、并入素材库或采样回放系统转售；派生转换产物（拟合参数文件等）只作内部制作中间体，不入仓、不分发。Pro Sound Effects 两子库库内无 EULA，范围待核 | BOOM：worldwide、无期限；SoundMorph：至按条款终止；Pro Sound Effects：待补 | 库内 EULA 原文（路径见 holderBasis，许可证正文不进仓库）；Pro Sound Effects 的官方 EULA 或购买凭证：待补 | 用户声明已获授权，书面证据待补 | — |
 | R17 | 核心帧源 OIDN 档的运行时库：Intel Open Image Denoise 2.5.0 与 2.3.3、oneTBB 与 oidn crate（库取本机 Blender 自带的那一份，不入仓、不分发） | Intel Corporation（Open Image Denoise 与 oneTBB 的版权人）；Will Usher（oidn crate 的版权人） | 同权利方（OIDN 与 oneTBB 按 Apache-2.0，oidn crate 按 MIT 公开开源许可） | Apache-2.0（OIDN、oneTBB）：允许商业与非商业使用、复制、修改与分发，分发时须随附许可全文与 NOTICE、标明改动；MIT（oidn crate）：允许商业与非商业使用、复制、修改与分发，须保留版权与许可声明 | 公开开源许可，无期限 | 公开许可，以 Blender 安装里的第三方许可说明、oidn crate 包内 LICENSE.md 与仓库 LICENSES/Apache-2.0.txt、LICENSES/MIT.txt 为准 | 公开许可，按许可义务使用 | — |
 | R18 | 概念种子表：ccore/ThreeJS-3D-Scenes-v2 的 400 条提示词节选 | CCORE（数据集发布者） | 同权利方（公开许可） | MIT：可复制、修改、再分发，需保留版权与许可声明；数据集卡写明「在发布者持有权利的范围内」，发布者对提示词内容的权利链未独立核实 | 公开许可，无期限 | beiming/bench/seeds/ccore-concepts/LICENSE-upstream.txt；固定版本 Hugging Face 提交 370b2cf95727666a3ac570f7fdb3f63f4552d382 | 公开许可，按许可义务使用 | — |
+| R19 | Blender 自带的 AgX 色彩配置：config.ocio 与 AgX 的两张三维表（交付链的 agx-mhc 算子链取本机 Blender 安装里的那一份，不入仓、不分发） | 待补 | 待补 | 待补 | 待补 | 待补（要找到 config.ocio 文件头所指的 ocio-license.txt 或配置的上游许可原文） | 授权状态待用户确认 | — |
 
 ## R01 上海美术电影制片厂（上美影）相关 IP：IP 图、剧照与据此制作的发布会动画
 
@@ -519,6 +520,23 @@
 - **义务与做法**：保留 LICENSE-upstream.txt；只放提示词文本，不取该数据集的图片、助手回复代码与系统提示（未审查）
 - **agent 规则**：只当出题的概念参考，不当题目、评分依据或渲染素材；扩大取用范围前先回到本条核对
 - **仓库主体里的相关文件**：`beiming/bench/seeds/ccore-concepts/**`
+
+## R19 Blender 自带的 AgX 色彩配置：config.ocio 与 AgX 的两张三维表（交付链的 agx-mhc 算子链取本机 Blender 安装里的那一份，不入仓、不分发）
+
+- **权利方**：待补（依据：Blender 5.2.0 安装里 datafiles/colormanagement/config.ocio 的文件头：注明 AgX 的原作与后续开发者和版本出处，许可写「See ocio-license.txt for details」，但 Blender 5.2.0 的安装里没有 ocio-license.txt；两张 .cube 的文件头只写用途，不写许可；Blender 的第三方许可说明 text/license/license.md 只列 OpenColorIO 库本身，没有这份配置）
+- **授权方**：待补
+- **授权范围**：待补
+- **期限**：待补
+- **书面证据存放位置**：待补（要找到 config.ocio 文件头所指的 ocio-license.txt 或配置的上游许可原文）
+- **状态**：授权状态待用户确认；交付链场景参考分支的显示变换（显示 sRGB、视图 AgX、外观 AgX - Medium High Contrast）：beiming/comp/lut/view-chain.mjs 从本机 Blender 的这份配置派生算子链（luminance_compensation_bt2020.cube、AgX_Base_sRGB.cube 原样复制，三段算子参数从 OCIO 处理器取出写成 JSON），逐个按 sha256 钉在 beiming/comp/lut/view-chain-lock.json；旧的 65³ 表（bake-agx.mjs）也由同一份配置烘出。配置、表与派生物都不入 git、不随仓库分发，只放在被忽略的 out/ 或服务的数据目录里；成片里只有用它算出的像素
+- **证据位置**：
+  - THIRD-PARTY.md 第 16 节
+  - beiming/comp/lut/view-chain-lock.json（算子文件的次序、来源与 sha256，核过的 Blender 版本与 config.ocio 的 sha256）
+  - beiming/comp/lut/README.md
+- **义务与做法**：许可补齐之前：不把 config.ocio、两张 .cube 或派生的算子文件复制进仓库、随仓库分发或对外提供下载；许可补齐后照它的条款补署名与随附文件
+- **agent 规则**：只用 view-chain-lock.json 钉住的那一份，sha256 对不上就停，不换配置、不改清单；不把算子文件拷进仓库；要对外分发算子文件或配置先问用户
+- **对外分发点**：不随 git 仓库分发：取本机 Blender 安装自带的那一份，派生物放在被忽略的 out/ 或服务的数据目录下
+- **仓库主体里的相关文件**：`beiming/comp/lut/view-chain-lock.json`、`beiming/comp/lut/view-chain.mjs`、`beiming/comp/lut/bake_agx.py`、`beiming/comp/lut/bake-agx.mjs`
 
 ## AI 生成内容的标识（D11）
 

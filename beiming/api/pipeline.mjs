@@ -143,7 +143,7 @@ function auxChannels(rec, names, n) {
  * EXR 由 verify/exr 的写入器写（ZIPS，32 位），verify/exr 的读取器读得回来（FFmpeg 的 EXR 编码器不写 pixelAspectRatio，那边读不了）；
  * 通道是 R、G、B、A，加上 embed（delivery.layers 点名的辅助层）的 <层>.<分量>，comp 和预览只读颜色。
  */
-function convertShot(records, shot, { dir, fps, lutPath, paperLinear, embed = [] }) {
+function convertShot(records, shot, { dir, fps, lutPath, viewChain, paperLinear, embed = [] }) {
   if (!records.length) return;
   const { ffmpeg } = compTools();
   const [h, w] = records[0].shape;
@@ -157,9 +157,9 @@ function convertShot(records, shot, { dir, fps, lutPath, paperLinear, embed = []
     const [G, B, R, A] = [0, 1, 2, 3].map((at) => new Float32Array(p.buffer, p.byteOffset + at * n * 4, n));
     writeFileSync(join(seq, `${pad(i)}.exr`), writeExr({ width: w, height: h, compression: 2, channels: { R, G, B, A, ...auxChannels(r, embed, n) } }));
   }
-  const filter = branchFilter({ id: shot.id, colorRef: shot.colorRef, count: records.length, transfer: 'linear' }, { size: [w, h], fps: parseFps(fps), view: { lutPath, shaper: VIEW_SHAPER } });
+  const filter = branchFilter({ id: shot.id, colorRef: shot.colorRef, count: records.length, transfer: 'linear' }, { size: [w, h], fps: parseFps(fps), view: { lutPath, shaper: VIEW_SHAPER, ...(viewChain ? { chain: viewChain } : {}) } });
   runTool(ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-f', 'image2', '-framerate', fps, '-start_number', '0', '-i', join(seq, '%04d.exr'),
-    '-filter_complex', `[0:v]${filter},format=rgb24[o]`, '-map', '[o]', '-start_number', '0', join(seq, '%04d.png')], { what: '预览 PNG' });
+    '-filter_complex', `[0:v]${filter},format=rgb24[o]`, '-map', '[o]', '-start_number', '0', join(seq, '%04d.png')], { what: '预览 PNG', timeoutMs: ffmpegTimeoutMs(records.length, [w, h]) });
   records.forEach((r, i) => {
     r.exr = join(dir, 'exr', `l${pad(r.frame - shot.in)}.exr`);
     r.png = join(dir, 'png', `f${pad(r.frame)}.png`);
@@ -345,7 +345,7 @@ const floatsOf = (buf) => new Float32Array(buf.buffer.slice(buf.byteOffset, buf.
  *   容差档帧源（determinism 是 tolerance）出的一段连续帧里混了几轮的帧时查接缝尖峰，有尖峰就让这个镜头这一版的缓存失效、把旧帧在这一轮重渲。
  * shortcut: 抽样帧（不连续）不查接缝，相邻帧差在抽样间隔上没有可比性；要查时改渲连续区间。
  */
-export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool, signal, lutPath, onFrame, cache, engineRoot }) {
+export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool, signal, lutPath, viewChain, onFrame, cache, engineRoot }) {
   const events = eventsTable(film);
   const records = [], shots = [], versions = {};
   const want = layersOf(film, tier), aux = want.filter((name) => name !== 'color');
@@ -488,7 +488,7 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
       await session?.close();
     }
     const paperLinear = shot.source === 'three' && shot.colorRef === 'display' ? parseHexLinear(film.style?.tokens?.paper) : null;
-    convertShot(mine, shot, { dir, fps: film.output.fps, lutPath, paperLinear, embed });
+    convertShot(mine, shot, { dir, fps: film.output.fps, lutPath, viewChain, paperLinear, embed });
     records.push(...mine);
     if (keyed && frames.length) versions[shot.id] = { entry: entryOf(frames[0]), hit: live.size === 0 };
     shots.push({ shot: shot.id, renderedFrames: live.size, cachedFrames: mine.length - live.size, ...(seam ? { seam } : {}) });
@@ -1027,15 +1027,19 @@ export function reviewMaterials({ master, fps, film, outDir }) {
 
 /* ---------------- 交付 ---------------- */
 
+// ffmpeg 的时限跟着帧数和画幅放宽：每个 1080p 当量帧给 2 秒（算子链在 5090 上 1080p 约 0.14 秒一帧，满载的苹果机上到 1 秒），最少 10 分钟
+export const ffmpegTimeoutMs = (frames, [w, h]) => Math.max(600000, Math.ceil(frames * Math.ceil((w * h) / (1920 * 1080)) * 2000));
+
 /** 六件套：final 档全部帧的 EXR 序列 → comp.deliver */
-export function deliverBundle({ film, lock, records, lutPath, outDir }) {
+export function deliverBundle({ film, lock, records, lutPath, viewChain, outDir }) {
   const frames = {};
   for (const shot of film.shots) {
     const mine = records.filter((r) => r.shot === shot.id);
     if (mine.length !== shot.out - shot.in) throw coded('contract.delivery-mismatch', `镜头 ${shot.id} 终渲帧数 ${mine.length}，应为 ${shot.out - shot.in}`);
     frames[shot.id] = { pattern: join(mine[0].exr, '..', 'l%04d.exr'), start: 0, kind: 'exr', transfer: 'linear' };
   }
-  return compDeliver({ film, events: eventsTable(film), lock, frames, view: { lutPath, shaper: VIEW_SHAPER }, outDir, tier: 'final' });
+  return compDeliver({ film, events: eventsTable(film), lock, frames, view: { lutPath, shaper: VIEW_SHAPER, ...(viewChain ? { chainDir: viewChain.dir } : {}) }, outDir, tier: 'final',
+    timeoutMs: ffmpegTimeoutMs(film.output.frames, film.output.size) });
 }
 
 /**

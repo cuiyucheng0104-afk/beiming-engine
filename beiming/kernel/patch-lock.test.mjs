@@ -174,6 +174,20 @@ for (const name of films) for (const issuer of ['local', 'server']) test(`${name
   assert.equal(lock.view[f.style.view.scene], 'sha256:' + sha('查找表字节'));
   for (const [k, v] of Object.entries(lock.assets)) assert.equal(v, 'sha256:' + sha(ctx.assets[k]));
 });
+test('给了算子链才写 viewChain：view 是 5.9 的汇总哈希，LK15 过；没给照旧只写单个哈希', () => {
+  const f = fixture('lab'), name = f.style.view.scene, ctx = catalog(f, 'server');
+  assert.equal(Object.hasOwn(generateLock(f, ctx), 'viewChain'), false);
+  ctx.viewChain = { [name]: [{ file: 'agx-mhc/00-ops.json', bytes: Buffer.from('甲') }, { file: 'agx-mhc/01-a.cube', bytes: Buffer.from('乙') }] };
+  const lock = generateLock(f, ctx);
+  assert.deepEqual(lock.viewChain[name], [{ file: 'agx-mhc/00-ops.json', sha256: sha('甲') }, { file: 'agx-mhc/01-a.cube', sha256: sha('乙') }]);
+  assert.equal(lock.view[name], 'sha256:' + sha(`[{"file":"agx-mhc/00-ops.json","sha256":"${sha('甲')}"},{"file":"agx-mhc/01-a.cube","sha256":"${sha('乙')}"}]`));
+  const r = validate({ format: 'lock-check/0.1', lock, film: f });
+  assert.deepEqual(r.schemaErrors, []); assert.deepEqual(r.violations, {});
+  ctx.viewChain[name].reverse();
+  assert.notEqual(generateLock(f, ctx).view[name], lock.view[name], '调了次序，汇总哈希跟着变');
+  ctx.viewChain[name] = [];
+  assert.throws(() => generateLock(f, ctx), /不空的数组/);
+});
 test('种子按大端字节序派生', () => {
   const f = fixture('lab'); f.seed = 7800; delete f.shots[0].seed;
   const c = catalog(f, 'local'); assert.equal(generateLock(f, c).seeds.s01, 2013376959);

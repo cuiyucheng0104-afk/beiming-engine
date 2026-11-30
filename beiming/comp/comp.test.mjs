@@ -13,7 +13,7 @@ import { eventsTable } from '../kernel/eval/index.mjs';
 import {
   CompError, PIECES, SETPARAMS, VOICES, contactFrames, deliver, encode, encodeCommand, escapeFilterValue, eventSample,
   filmSamples, finishFilters, framePath, isFaststart, masterAudio, measureLoudness, mixEvents, normalizeShot, outputArgs,
-  openEncoderSink, openFileSink, parseFps, probeMedia, readWav, renderRaw, runTool, shaperValue, srgbEncode, stitchGraph, tools, topLevelBoxes,
+  openEncoderSink, openFileSink, parseFps, probeMedia, readWav, renderRaw, runTool, shaperValue, spillFilter, srgbEncode, stitchGraph, tools, topLevelBoxes,
   verifyDeliveryBundle, writeWav,
 } from './index.mjs';
 
@@ -539,6 +539,31 @@ describe('真实 ffmpeg：母带与交付六件套', NEED_FFMPEG, () => {
     assert.throws(() => deliver({ ...base, film: f2, events: eventsTable(f2), lock: lockFor(fx.warm) }), /不认识/);
     assert.throws(() => deliver({ ...base, lock: lockFor(fx.warm), view: {} }), /view\.lutPath/);
   });
+
+  test('锁带 viewChain：照算子链的次序出片、逐个核 sha256，run.json 记链不记目录；没有 viewChain 的锁照旧', () => {
+    const film = smallFilm();
+    const dir = join(root, "view chain, it's [c]");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, '00-ops.json'), `${JSON.stringify([{ op: 'matrix', m: [0.25, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 1], offset: [0, 0, 0, 0], forward: true }])}\n`);
+    writeFileSync(join(dir, '01-warm.cube'), readFileSync(fx.warm));
+    const chain = ['00-ops.json', '01-warm.cube'].map((file) => ({ file, sha256: sha(readFileSync(join(dir, file))) }));
+    const lock = lockFor(fx.warm);
+    lock.viewChain = { 'agx-mhc': chain };
+    lock.view['agx-mhc'] = `sha256:${sha(JSON.stringify(chain))}`;
+    const base = { film, events: eventsTable(film), lock, frames: framesFor(), view: { shaper: SHAPER, chainDir: dir } };
+    const r = deliver({ ...base, outDir: join(root, 'deliver-chain') });
+    const run = JSON.parse(readFileSync(join(r.dir, 'run.json'), 'utf8'));
+    assert.deepEqual(run.view.chain, chain);
+    assert.equal(run.view.lut, null);
+    const text = JSON.stringify(run);
+    assert.ok(text.includes('<view-chain>') && !text.includes(dir) && !text.includes(escapeFilterValue(dir)), '算子目录换成占位符');
+    assert.throws(() => deliver({ ...base, view: { shaper: SHAPER }, outDir: join(root, 'deliver-chain-x') }), /view\.chainDir/);
+    const stray = deliver({ film, events: eventsTable(film), lock: lockFor(fx.warm), frames: framesFor(), view: { lutPath: fx.warm, shaper: SHAPER, chain: { dir, chain } }, outDir: join(root, 'deliver-stray-chain') });
+    assert.equal(stray.files[PIECES.master].sha256, first.files[PIECES.master].sha256, '旧锁不照调用方带来的算子链出片');
+    writeFileSync(join(dir, '00-ops.json'), '[]\n');
+    assert.throws(() => deliver({ ...base, outDir: join(root, 'deliver-chain-x') }), code('contract.delivery-mismatch'));
+    assert.equal(Object.hasOwn(JSON.parse(readFileSync(join(first.dir, 'run.json'), 'utf8')).view, 'chain'), false, '旧锁的 run.json 不多出 chain');
+  });
 });
 
 function audioDelivery(fps, frames, event, mode = 'script') {
@@ -552,6 +577,19 @@ function audioDelivery(fps, frames, event, mode = 'script') {
   lock.view['agx-mhc'] = `sha256:${sha(readFileSync(fx.warm))}`;
   return { film, events: eventsTable(film), lock, frames: framesFor(), view: { lutPath: fx.warm, shaper: SHAPER } };
 }
+
+test('过长的滤镜图写进文件交给 ffmpeg：文件内容就是原串，出的帧和短滤镜图相同，跑完删掉', NEED_FFMPEG, () => {
+  const run = (graph) => ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=8x8:d=0.04', '-filter_complex', graph, '-map', '[o]', '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'];
+  // 滤镜之间的空白 ffmpeg 会跳过：用它撑长度，不串几千个滤镜（太深的链 ffmpeg 自己会崩）
+  const long = `[0:v]${' '.repeat(200000)}null[o]`;  // 超过 Linux 单个参数 128 KiB 的上限
+  assert.equal(spillFilter(run('[0:v]null[o]')).args.includes('-filter_complex'), true);
+  const s = spillFilter(run(long)), at = s.args.indexOf('-/filter_complex');
+  assert.ok(at > 0 && !s.args.includes('-filter_complex'));
+  assert.equal(readFileSync(s.args[at + 1], 'utf8'), long);
+  s.cleanup();
+  assert.equal(existsSync(s.args[at + 1]), false);
+  assert.equal(runTool(tools().ffmpeg, run(long)).stdout.toString('hex'), runTool(tools().ffmpeg, run('[0:v]null[o]')).stdout.toString('hex'));
+});
 
 describe('独立复核回归', () => {
   test('M01 32×16 的 EXR 超白在原尺寸、放大和缩小后仍为 2，整形后 Y≈181', NEED_FFMPEG, () => {
