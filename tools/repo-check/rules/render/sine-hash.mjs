@@ -56,7 +56,7 @@ export default {
       out.push({
         level: 'error', file: f, line: at + 1,
         message: base[f] ? `正弦哈希的命中数 ${total} 超过清单登记的 ${base[f]}（不同显卡上结果不同）` : `新出现正弦哈希（${total} 处；不同显卡上结果不同，同一段代码会出不同画面）`,
-        hint: 'TSL 用 engine/offscreen/tsl/noise.js 的整数哈希，GLSL 用 engine/look/glsl.js 的 HASH_NOISE；存量不要为过检查而改，改动存量会变画面，要走金标准审批',
+        hint: 'TSL 用 engine/offscreen/tsl/noise.js 的整数哈希，GLSL 用 engine/look/glsl.js 的 HASH_NOISE，在 CPU 上跑的 JS 用带种子的随机流（beiming/kernel/eval/rng.mjs 的 stream）；存量不要为过检查而改，改动存量会变画面，要走金标准审批',
         excerpt: lines[at].trim().slice(0, 120),
       });
     }
