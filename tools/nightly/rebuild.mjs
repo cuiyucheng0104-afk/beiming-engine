@@ -606,20 +606,23 @@ export function parseRebuildArgs(argv) {
 }
 
 export async function main(argv = process.argv.slice(2)) {
+  const wantJson = argv.includes('--json');
   let opts;
   try {
     opts = parseRebuildArgs(argv);
   } catch (e) {
     const code = e.exitCode ?? 2;
-    const errObj = {
-      format: NIGHTLY_REBUILD_FORMAT,
-      ok: false,
-      pass: false,
-      exitCode: code,
-      command: 'tools/nightly/rebuild.mjs',
-      error: { code: e.code ?? 'usage.bad-args', message: e.message, hint: '运行 node tools/nightly/rebuild.mjs --help 查看用法' },
-    };
-    process.stdout.write(`${JSON.stringify(errObj, null, 2)}\n`);
+    if (wantJson) {
+      const errObj = {
+        format: NIGHTLY_REBUILD_FORMAT,
+        ok: false,
+        pass: false,
+        exitCode: code,
+        command: 'tools/nightly/rebuild.mjs',
+        error: { code: e.code ?? 'usage.bad-args', message: e.message, hint: '运行 node tools/nightly/rebuild.mjs --help 查看用法' },
+      };
+      process.stdout.write(`${JSON.stringify(errObj, null, 2)}\n`);
+    }
     process.stderr.write(`${e.message}\n`);
     return code;
   }
@@ -631,13 +634,16 @@ export async function main(argv = process.argv.slice(2)) {
     outDir: opts.outDir,
     frames: opts.frames,
   });
-  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-  if (!report.ok) {
-    process.stderr.write(`夜间重建未通过（exit ${report.exitCode}）：${report.error?.message ?? '原因不明'}\n`);
+  const summary = report.ok
+    ? `夜间重建通过（${report.filmId}）：${report.identicalFrames}/${report.totalFrames} 帧逐位一致，耗时 ${report.wallMs} ms\n`
+    : `夜间重建未通过（exit ${report.exitCode}）：${report.error?.message ?? '原因不明'}\n`;
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    process.stderr.write(summary);
+  } else if (report.ok) {
+    process.stdout.write(summary);
   } else {
-    process.stderr.write(
-      `夜间重建通过（${report.filmId}）：${report.identicalFrames}/${report.totalFrames} 帧逐位一致，耗时 ${report.wallMs} ms\n`,
-    );
+    process.stderr.write(summary);
   }
   return report.exitCode;
 }

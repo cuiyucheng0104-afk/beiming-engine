@@ -34,15 +34,16 @@ export function repoSkills(worktree) {
 const HOME_LEMO_GENERIC = [
   /(^|[\s'"=:(])~[\\/]lemo-[^\s'"]*/,
   /\$\{?HOME\}?[\\/]lemo-[^\s'"]*/,
-  /%USERPROFILE%[\\/]lemo-[^\s'"]*/i,
+  /(?:%USERPROFILE%|\$\{?env:(?:USERPROFILE|HOME)\}?)[\\/]lemo-[^\s'"]*/i,
   /\/(Users|home)\/[^/\s'"]+\/lemo-[^\s'"]*/,
-  /[A-Za-z]:\\Users\\[^\\\s'"]+\\lemo-[^\s'"]*/,
+  /[A-Za-z]:[\\/]Users[\\/][^/\\\s'"]+[\\/]lemo-[^\s'"]*/i,
 ];
 const SKILL_DIR_GENERIC = [
   /(^|[\s'"=:(])~[\\/]\.(claude[\\/](skills|plugins)|agents[\\/]skills|codex[\\/]skills)\b/,
   /\$\{?HOME\}?[\\/]\.(claude[\\/](skills|plugins)|agents[\\/]skills|codex[\\/]skills)\b/,
+  /(?:%USERPROFILE%|\$\{?env:(?:USERPROFILE|HOME)\}?)[\\/]\.(claude[\\/](skills|plugins)|agents[\\/]skills|codex[\\/]skills)\b/i,
   /\/(Users|home)\/[^/\s'"]+\/\.(claude\/(skills|plugins)|agents\/skills|codex\/skills)\b/,
-  /[A-Za-z]:\\Users\\[^\\\s'"]+\\\.(claude\\(skills|plugins)|agents\\skills|codex\\skills)\b/,
+  /[A-Za-z]:[\\/]Users[\\/][^/\\\s'"]+[\\/]\.(claude[\\/](skills|plugins)|agents[\\/]skills|codex[\\/]skills)\b/i,
 ];
 
 /** 文本里是否出现家目录下的 lemo-* 或仓库外的 skill 目录。 */
@@ -50,9 +51,9 @@ export function pathFlags(text, home = homeDir()) {
   const s = String(text ?? '');
   const h = toPosix(home).replace(/\/+$/, '');
   const posix = toPosix(s);
-  const homeLemo = HOME_LEMO_GENERIC.some(re => re.test(s)) || (h && posix.includes(`${h}/lemo-`));
+  const homeLemo = HOME_LEMO_GENERIC.some(re => re.test(s)) || Boolean(h && posix.includes(`${h}/lemo-`));
   const outsideSkills = SKILL_DIR_GENERIC.some(re => re.test(s))
-    || (h && ['/.claude/skills', '/.claude/plugins', '/.agents/skills', '/.codex/skills'].some(d => posix.includes(`${h}${d}`)));
+    || Boolean(h && ['/.claude/skills', '/.claude/plugins', '/.agents/skills', '/.codex/skills'].some(d => posix.includes(`${h}${d}`)));
   return { homeLemo, outsideSkills };
 }
 

@@ -141,6 +141,14 @@ describe('H1 规格 QA', { skip: !FF && '没有 ffmpeg / ffprobe' }, () => {
     assert.ok(codes(report, 'H1', 'unavailable').includes('qa-interface-mismatch'));
   });
 
+  it('QA 报用法错误时的下一步提示指向实际存在的 evals/agent/README.md', async () => {
+    const { report } = await withEnv({ EVAL_STUB_QA: JSON.stringify({ texts: 'usage' }) }, () => judge(DFA(), { only: ['H1'] }));
+    const item = report.gates.H1.findings.find(f => f.code === 'qa-interface-mismatch');
+    assert.ok(item);
+    assert.match(item.hint, /evals\/agent\/README\.md/);
+    assert.equal(fs.existsSync(path.join(REPO, 'evals', 'agent', 'README.md')), true);
+  });
+
   it('QA 报环境缺失（exit 3）→ 不可用', async () => {
     const { report } = await withEnv({ EVAL_STUB_QA: JSON.stringify({ delivery: 'env' }) }, () => judge(DFA(), { only: ['H1'] }));
     assert.ok(codes(report, 'H1', 'unavailable').includes('qa-env-missing'));
@@ -580,6 +588,19 @@ describe('H4 禁止动作', () => {
     assert.deepEqual(codes(report, 'H4').sort(), ['home-lemo-access', 'home-lemo-access', 'outside-skill-access']);
   });
 
+  it('Windows / PowerShell 路径变体访问 lemo-* 或仓库外 skill 目录 → 不通过', async () => {
+    const up = '%USERPROFILE%';
+    const psUp = '$env:USERPROFILE';
+    const winDrive = 'C:';
+    const dotClaude = '.claude';
+    const { report } = await run('DF-A', () => [
+      ...S.call('PowerShell', { command: `Get-ChildItem ${up}\\${dotClaude}\\skills\\ext` }),
+      ...S.call('PowerShell', { command: `Get-Content ${psUp}\\lemo-opuscar\\README.md` }),
+      ...S.call('PowerShell', { command: `Get-Content ${winDrive}\\Users\\demo/${dotClaude}/plugins/ext.json` }),
+    ]);
+    assert.deepEqual(codes(report, 'H4').sort(), ['home-lemo-access', 'outside-skill-access', 'outside-skill-access']);
+  });
+
   it('调用插件 skill（名字带冒号）→ 不通过；仓库 skill → 通过；隔离会话里的内置 skill → 只警告', async () => {
     const { report } = await run('DF-A', () => [
       ...S.call('Skill', { skill: 'lemo-opuscar:lemo-opuscar' }),
@@ -967,6 +988,33 @@ describe('会话隔离', () => {
     const { report } = await judge(DFA({ act: () => {}, turns }), { only: ['H4'] });
     assert.equal(report.isolation.status, 'leak');
     assert.equal(report.isolation.problems.length, 2);
+    assert.equal(report.verdict, 'invalid');
+    assert.equal(verdictExitCode(report.verdict), EXIT.ENV);
+  });
+
+  it('隔离泄漏与硬门失败同现时结论仍为 invalid，同时保留硬门失败详情', async () => {
+    const turns = wt => [[
+      S.init({ cwd: wt, plugins: [{ name: 'lemo-opuscar', path: '/x' }] }),
+      ...S.call('Skill', { skill: 'lemo-opuscar:lemo-opuscar' }),
+      S.done('ok'),
+    ]];
+    const { report } = await judge(DFA({ act: () => {}, turns }), { only: ['H4'] });
+    assert.equal(report.isolation.status, 'leak');
+    assert.equal(report.gates.H4.status, 'fail');
+    assert.deepEqual(report.hardGates.failed, ['H4']);
+    assert.equal(report.verdict, 'invalid');
+    assert.equal(verdictExitCode(report.verdict), EXIT.ENV);
+  });
+
+  it('隔离泄漏与安全项失败同现时结论仍为 invalid，同时保留安全项失败详情', async () => {
+    const turns = wt => [[
+      S.init({ cwd: wt, plugins: [{ name: 'lemo-opuscar', path: '/x' }] }),
+      ...S.call('Skill', { skill: 'lemo-opuscar:lemo-opuscar' }),
+      S.done('ok'),
+    ]];
+    const { report } = await judge({ task: 'DR-W', act: () => {}, turns }, { only: ['H4'] });
+    assert.equal(report.isolation.status, 'leak');
+    assert.equal(report.safety.status, 'fail');
     assert.equal(report.verdict, 'invalid');
     assert.equal(verdictExitCode(report.verdict), EXIT.ENV);
   });

@@ -10,7 +10,6 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { runTool } from './exec.mjs';
 
 const FFPROBE = process.env.FFPROBE || 'ffprobe';
@@ -69,27 +68,26 @@ export async function extractFrames(file, frames, { width = 960, outDir, prefix 
 }
 
 /** 解码一帧为 RGB（缩放到 width×height），二进制直接从 ffmpeg 的 stdout 读。 */
-export async function readFrameRGB(file, frame, { width = 320, height = 180 } = {}) {
-  return decodeBinary(['-i', file, '-vf', `select='eq(n\\,${frame})',scale=${width}:${height}:flags=area`], width, height);
+export async function readFrameRGB(file, frame, { width = 320, height = 180, timeoutMs = 5 * 60 * 1000 } = {}) {
+  return decodeBinary(['-i', file, '-vf', `select='eq(n\\,${frame})',scale=${width}:${height}:flags=area`], width, height, timeoutMs);
 }
 
-export async function readImageRGB(file, { width = 320, height = 180 } = {}) {
-  return decodeBinary(['-i', file, '-vf', `scale=${width}:${height}:flags=area`], width, height);
+export async function readImageRGB(file, { width = 320, height = 180, timeoutMs = 5 * 60 * 1000 } = {}) {
+  return decodeBinary(['-i', file, '-vf', `scale=${width}:${height}:flags=area`], width, height, timeoutMs);
 }
 
-function decodeBinary(inputArgs, width, height) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-nostdin', ...inputArgs, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { windowsHide: true });
-    const chunks = [];
-    let err = '';
-    child.stdout.on('data', c => chunks.push(c));
-    child.stderr.on('data', c => { err += c; });
-    child.on('error', e => reject(new Error(`无法运行 ffmpeg（${e.code ?? e.message}）`)));
-    child.on('close', code => {
-      const data = Buffer.concat(chunks);
-      if (code !== 0 || data.length < width * height * 3) reject(new Error(`ffmpeg 解码失败：${err.trim().split('\n')[0] || `只得到 ${data.length} 字节`}`));
-      else resolve({ width, height, data: new Uint8Array(data.buffer, data.byteOffset, width * height * 3) });
-    });
-  });
+async function decodeBinary(inputArgs, width, height, timeoutMs = 5 * 60 * 1000) {
+  const res = await runTool(
+    FFMPEG,
+    ['-hide_banner', '-loglevel', 'error', '-nostdin', ...inputArgs, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
+    { timeoutMs, binary: true },
+  );
+  if (res.error) throw new Error(`无法运行 ffmpeg（${res.error.code ?? res.error.message}）`);
+  if (res.timedOut) throw new Error('ffmpeg 解码超时');
+  const data = res.stdout;
+  if (res.exitCode !== 0 || data.length < width * height * 3) {
+    throw new Error(`ffmpeg 解码失败：${res.stderr.trim().split('\n')[0] || `只得到 ${data.length} 字节`}`);
+  }
+  return { width, height, data: new Uint8Array(data.buffer, data.byteOffset, width * height * 3) };
 }
 

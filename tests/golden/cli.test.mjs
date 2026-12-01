@@ -8,14 +8,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { browserOk } from '../ci/browser.mjs';
+import { setHash } from '../../tools/baseline/lib/sets.mjs';
+import { toBaseline, emptyPlatform, writePlatform } from '../../tools/baseline/lib/manifest.mjs';
+import { pixelTreeDigest } from '../../tools/baseline/lib/git.mjs';
+import { createContext } from '../../tools/repo-check/core/context.mjs';
+import approvalsRule from '../../tools/repo-check/rules/baseline/approvals.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const GOLDEN = path.join(ROOT, 'tools/baseline/golden.mjs');
 const DET = path.join(ROOT, 'tools/baseline/determinism.mjs');
-const run = (script, args, { env = {}, cwd = ROOT } = {}) => {
-  const r = spawnSync(process.execPath, [script, ...args], { cwd, encoding: 'utf8', env: { ...process.env, ...env }, timeout: 300000 });
+const run = (script, args, { env = {}, cwd = ROOT, nodeArgs = [] } = {}) => {
+  const r = spawnSync(process.execPath, [...nodeArgs, script, ...args], { cwd, encoding: 'utf8', env: { ...process.env, ...env }, timeout: 300000 });
   return { code: r.status, out: r.stdout, err: r.stderr };
 };
 // --json：stdout 只有一个 JSON 对象（docs/CLI.md 的信封，schemaVersion 1）
@@ -113,6 +118,204 @@ test('静态扫描：仓库默认范围没有未登记的不确定 API', () => {
   const r = run(DET, ['--scan-only', '--json']);
   assert.equal(r.code, 0, r.err);
   assert.equal(envelope(r.out).data.scan.errors.length, 0);
+});
+
+test('golden --help 的 linux-swiftshader 冒烟示例引用该平台已登记的集合 ci', () => {
+  const r = run(GOLDEN, ['--help']);
+  assert.equal(r.code, 0, r.err);
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'tests/golden/linux-swiftshader/manifest.json'), 'utf8'));
+  assert.ok('ci' in manifest.sets);
+  const line = r.out.split('\n').find(l => l.includes('--platform linux-swiftshader'));
+  assert.ok(line, '帮助示例应包含 --platform linux-swiftshader');
+  assert.match(line, /--set ci\b/);
+  assert.doesNotMatch(line, /--set beiming-core\b/);
+});
+
+test('approve：审批日志 added/removed/changed 写帧编号数组，多集合部分失败时不留孤立审批行', async t => {
+  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-approve-atomic-')));
+  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+
+  for (const p of ['tools/baseline', 'tools/lib', 'tests/golden/fixtures']) {
+    fs.cpSync(path.join(ROOT, p), path.join(d, p), { recursive: true });
+  }
+  fs.writeFileSync(path.join(d, 'package.json'), JSON.stringify({ name: 'approve-sandbox', private: true, type: 'module', version: '0.0.0' }));
+  fs.writeFileSync(path.join(d, '.gitignore'), 'out/\n');
+  const base = JSON.parse(fs.readFileSync(path.join(ROOT, 'tools/baseline/sets.json'), 'utf8'));
+  const setsDoc = {
+    schema: base.schema,
+    pages: { 'fixture:pure': { dir: 'tests/golden/fixtures/pure', fps: 24 } },
+    sets: {
+      'set-a': { tolerance: base.sets.fixtures.tolerance, shots: [{ page: 'fixture:pure', size: [320, 180], times: { frames: [0, 12] } }] },
+      'set-b': { tolerance: base.sets.fixtures.tolerance, shots: [{ page: 'fixture:pure', size: [320, 180], times: { frames: [24] } }] },
+    },
+  };
+  fs.writeFileSync(path.join(d, 'tools/baseline/sets.json'), JSON.stringify(setsDoc, null, 1));
+  const git = (...a) => {
+    const r = spawnSync('git', ['-c', 'user.name=sandbox', '-c', 'user.email=sandbox', '-c', 'commit.gpgsign=false', ...a], { cwd: d, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  git('init', '-q'); git('add', '-A'); git('commit', '-q', '-m', 'init');
+  const head = git('rev-parse', 'HEAD');
+
+  const pk = 'linux-swiftshader';
+  const pixelPaths = ['tests/golden/fixtures/pure'];
+  const pixelTree = pixelTreeDigest(d, head, pixelPaths);
+  const frameIds = ['fixture:pure@320x180#f=0', 'fixture:pure@320x180#f=12'];
+  const candA = toBaseline({
+    set: 'set-a',
+    setHash: setHash(setsDoc, 'set-a'),
+    platformKey: pk,
+    device: 'swiftshader-device-subzero',
+    renderer: 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)',
+    browser: '153.0.8010.12',
+    env: { os: 'linux' },
+    source: { commit: head, dirty: false, pixelTree, pixelPaths },
+    capturedAt: '2026-11-30T00:00:00Z',
+    frames: [
+      { id: frameIds[0], page: 'fixture:pure', t: 0, f: 0, w: 320, h: 180, width: 320, height: 180, pixelSha256: 'a'.repeat(64), pngSha256: 'b'.repeat(64), bytes: 10 },
+      { id: frameIds[1], page: 'fixture:pure', t: 0.5, f: 12, w: 320, h: 180, width: 320, height: 180, pixelSha256: 'c'.repeat(64), pngSha256: 'd'.repeat(64), bytes: 10 },
+    ],
+  }, null);
+  const doc = emptyPlatform(pk);
+  doc.sets['set-a'] = candA;
+  writePlatform(d, pk, doc);
+
+  const golden = path.join(d, 'tools/baseline/golden.mjs');
+  const approvalsFile = path.join(d, 'tests/golden/approvals.jsonl');
+  const manifestFile = path.join(d, 'tests/golden', pk, 'manifest.json');
+
+  await t.test('多集合中第 2 个集合缺失候选时整体失败，不得留下第 1 个集合的孤立审批行', () => {
+    const partial = run(golden, ['approve', '--platform', pk, '--set', 'set-a,set-b', '--by', '测试审批人', '--reason', '多集合测试', '--commit', 'HEAD', '--json'], { cwd: d });
+    assert.equal(partial.code, 4, partial.err);
+    assert.equal(envelope(partial.out).error.code, 'contract.no-candidate');
+    assert.equal(fs.existsSync(approvalsFile), false, '部分失败时不得写入孤立审批行');
+    assert.equal(JSON.parse(fs.readFileSync(manifestFile, 'utf8')).sets['set-a'].status, 'candidate');
+  });
+
+  await t.test('合法转正后，approvals.jsonl 与 update 保持同构（added/removed/changed 为帧编号数组）', () => {
+    fs.rmSync(approvalsFile, { force: true });
+    const ok = run(golden, ['approve', '--platform', pk, '--set', 'set-a', '--by', '测试审批人', '--reason', '单集合转正', '--commit', 'HEAD', '--json'], { cwd: d });
+    assert.equal(ok.code, 0, ok.err);
+    const recs = fs.readFileSync(approvalsFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(recs.length, 1);
+    assert.deepEqual(recs[0].added, frameIds);
+    assert.deepEqual(recs[0].removed, []);
+    assert.deepEqual(recs[0].changed, []);
+    const afterDoc = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+    assert.equal(afterDoc.sets['set-a'].status, undefined);
+    assert.equal(afterDoc.sets['set-a'].approval.by, '测试审批人');
+  });
+
+  await t.test('审批日志写失败时候选不得转正，恢复后重试成功且仓库规则通过；清单替换失败后重试不重复追加审批行', () => {
+    const preload = path.join(d, 'fault-hook.mjs');
+    fs.writeFileSync(preload, [
+      "import fs from 'node:fs';",
+      "import path from 'node:path';",
+      'const failAppend = process.env.BM_TEST_FAIL_APPEND;',
+      'const failRename = process.env.BM_TEST_FAIL_RENAME;',
+      'const partialEnospc = process.env.BM_TEST_PARTIAL_ENOSPC;',
+      'const origAppend = fs.appendFileSync;',
+      'fs.appendFileSync = function appendPatched(target, data, ...rest) {',
+      "  if (partialEnospc && typeof target === 'string' && path.resolve(target) === path.resolve(partialEnospc)) {",
+      '    const half = String(data).slice(0, Math.min(24, Math.max(1, String(data).length - 1)));',
+      '    origAppend.call(this, target, half, ...rest);',
+      "    const e = new Error('ENOSPC: no space left on device (partial append)'); e.code = 'ENOSPC'; throw e;",
+      '  }',
+      "  if (failAppend && typeof target === 'string' && path.resolve(target) === path.resolve(failAppend)) {",
+      "    const e = new Error('EACCES: injected approval log failure'); e.code = 'EACCES'; throw e;",
+      '  }',
+      '  return origAppend.call(this, target, data, ...rest);',
+      '};',
+      'const origWrite = fs.writeFileSync;',
+      'fs.writeFileSync = function writePatched(target, data, ...rest) {',
+      "  if (partialEnospc && typeof target === 'string') {",
+      '    const tAbs = path.resolve(target), pAbs = path.resolve(partialEnospc);',
+      '    if (tAbs === pAbs || (path.dirname(tAbs) === path.dirname(pAbs) && path.basename(tAbs).includes(path.basename(pAbs)))) {',
+      '      const str = typeof data === "string" ? data : Buffer.from(data).toString("utf8");',
+      '      const half = str.slice(0, Math.max(1, Math.floor(str.length / 2)));',
+      '      origWrite.call(this, target, half, ...rest);',
+      "      const e = new Error('ENOSPC: no space left on device (partial write)'); e.code = 'ENOSPC'; throw e;",
+      '    }',
+      '  }',
+      '  return origWrite.call(this, target, data, ...rest);',
+      '};',
+      'const origRename = fs.renameSync;',
+      'fs.renameSync = function renamePatched(src, dst) {',
+      "  if (failRename && typeof dst === 'string' && path.resolve(dst) === path.resolve(failRename)) {",
+      "    const e = new Error('EPERM: injected manifest rename failure'); e.code = 'EPERM'; throw e;",
+      '  }',
+      '  return origRename.call(this, src, dst);',
+      '};',
+    ].join('\n'));
+    const preloadArgs = ['--import', pathToFileURL(preload).href];
+
+    // 重置为待审批候选（set-a 与 set-b）
+    const candB = toBaseline({
+      set: 'set-b',
+      setHash: setHash(setsDoc, 'set-b'),
+      platformKey: pk,
+      device: 'swiftshader-device-subzero',
+      renderer: 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)',
+      browser: '153.0.8010.12',
+      env: { os: 'linux' },
+      source: { commit: head, dirty: false, pixelTree, pixelPaths },
+      capturedAt: '2026-11-30T00:00:00Z',
+      frames: [
+        { id: 'fixture:pure@320x180#f=24', page: 'fixture:pure', t: 1, f: 24, w: 320, h: 180, width: 320, height: 180, pixelSha256: 'e'.repeat(64), pngSha256: 'f'.repeat(64), bytes: 10 },
+      ],
+    }, null);
+    const freshDoc = emptyPlatform(pk);
+    freshDoc.sets['set-a'] = candA;
+    freshDoc.sets['set-b'] = candB;
+    writePlatform(d, pk, freshDoc);
+    fs.rmSync(approvalsFile, { force: true });
+
+    // 1. 审批日志不可写（写前失败）：退出 1，清单保持 candidate，恢复后重试可转正并通过 baseline.approvals
+    const failLog = run(golden, ['approve', '--platform', pk, '--set', 'set-a', '--by', '测试审批人', '--reason', '日志失败恢复', '--commit', 'HEAD', '--json'], {
+      cwd: d, nodeArgs: preloadArgs, env: { BM_TEST_FAIL_APPEND: approvalsFile, BM_TEST_FAIL_RENAME: approvalsFile },
+    });
+    assert.equal(failLog.code, 1, failLog.out || failLog.err);
+    assert.equal(JSON.parse(fs.readFileSync(manifestFile, 'utf8')).sets['set-a'].status, 'candidate', '日志写失败时候选不得已转正');
+    assert.equal(fs.existsSync(approvalsFile), false, '日志写失败时不应落盘审批日志');
+
+    const retryA = run(golden, ['approve', '--platform', pk, '--set', 'set-a', '--by', '测试审批人', '--reason', '日志失败恢复', '--commit', 'HEAD', '--json'], { cwd: d });
+    assert.equal(retryA.code, 0, retryA.out || retryA.err);
+    assert.equal(JSON.parse(fs.readFileSync(manifestFile, 'utf8')).sets['set-a'].status, undefined);
+    const recsAfterA = fs.readFileSync(approvalsFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(recsAfterA.length, 1);
+    assert.deepEqual(approvalsRule.run(createContext({ root: d })), []);
+
+    // 1b. 审批日志写入部分字节后抛 ENOSPC：原 approvals.jsonl 绝不留半行损坏，空间恢复重试后退出 0 且 baseline.approvals 0 错误
+    const approvalsBeforeEnospc = fs.readFileSync(approvalsFile, 'utf8');
+    const failEnospc = run(golden, ['approve', '--platform', pk, '--set', 'set-b', '--by', '测试审批人', '--reason', '半行ENOSPC恢复', '--commit', 'HEAD', '--json'], {
+      cwd: d, nodeArgs: preloadArgs, env: { BM_TEST_PARTIAL_ENOSPC: approvalsFile },
+    });
+    assert.equal(failEnospc.code, 1, failEnospc.out || failEnospc.err);
+    assert.equal(fs.readFileSync(approvalsFile, 'utf8'), approvalsBeforeEnospc, '写入部分字节遇 ENOSPC 时原 approvals.jsonl 不得残留半行');
+    assert.equal(JSON.parse(fs.readFileSync(manifestFile, 'utf8')).sets['set-b'].status, 'candidate', 'ENOSPC 失败时候选应保持 candidate');
+    assert.equal(fs.readdirSync(path.dirname(approvalsFile)).some(n => n.includes('.tmp-')), false, 'ENOSPC 失败后不得残留临时文件');
+    assert.deepEqual(approvalsRule.run(createContext({ root: d })), []);
+
+    // 2. 审批日志已持久化但替换 manifest.json 失败：候选仍为 candidate，重试后幂等不写重复行
+    const failMan = run(golden, ['approve', '--platform', pk, '--set', 'set-b', '--by', '测试审批人', '--reason', '清单失败幂等重试', '--commit', 'HEAD', '--json'], {
+      cwd: d, nodeArgs: preloadArgs, env: { BM_TEST_FAIL_RENAME: manifestFile },
+    });
+    assert.equal(failMan.code, 1, failMan.out || failMan.err);
+    assert.equal(JSON.parse(fs.readFileSync(manifestFile, 'utf8')).sets['set-b'].status, 'candidate', '清单替换失败时候选应保持 candidate');
+    const recsMid = fs.readFileSync(approvalsFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(recsMid.filter(r => r.set === 'set-b').length, 1);
+
+    const retryB = run(golden, ['approve', '--platform', pk, '--set', 'set-b', '--by', '测试审批人', '--reason', '清单失败幂等重试', '--commit', 'HEAD', '--json'], { cwd: d });
+    assert.equal(retryB.code, 0, retryB.out || retryB.err);
+    const finalDoc = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+    assert.equal(finalDoc.sets['set-b'].status, undefined);
+    const recsFinal = fs.readFileSync(approvalsFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(recsFinal.length, 2, '恢复重试后 approvals.jsonl 应仅含 2 条合法记录且无损坏行');
+    assert.equal(recsFinal.filter(r => r.set === 'set-b').length, 1, '重试后不得重复追加相同审批行');
+    assert.equal(finalDoc.sets['set-b'].approval.at, recsMid.find(r => r.set === 'set-b').at, '重试应复用已持久化的审批时间戳');
+    assert.deepEqual(approvalsRule.run(createContext({ root: d })), []);
+  });
 });
 
 // ── 集成（要无头浏览器）──

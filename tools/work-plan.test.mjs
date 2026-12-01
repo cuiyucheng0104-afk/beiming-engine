@@ -299,6 +299,10 @@ test('命令行：--help 退出 0 不读计划；未知参数退出 2；--json �
   const help = run(['--help']);
   assert.equal(help.status, 0);
   assert.match(help.stdout, /plan:check/);
+  const nowHelp = help.stdout.split('\n').find(l => l.includes('--now')) ?? '';
+  assert.match(nowHelp, /2026-11-27/);
+  assert.match(nowHelp, /--file/);
+  assert.doesNotMatch(nowHelp, /默认现在/);
   const bogus = run(['--bogus', '--json']);
   assert.equal(bogus.status, 2);
   assert.equal(JSON.parse(bogus.stdout).error.code, 'usage.unknown-option');

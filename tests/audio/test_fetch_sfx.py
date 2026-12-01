@@ -1,11 +1,15 @@
 # -*- coding: utf-8 -*-
 """Freesound 真实音效检索 tools/fetch_sfx.py 的人类投票重排与嘴模/合成器/内置麦描述过滤测试。"""
 import os
+from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
-from tools.fetch_sfx import human_score, desc_signal  # noqa: E402
+from tools import fetch_sfx  # noqa: E402
+from tools.fetch_sfx import CC0, desc_signal, download_many, human_score  # noqa: E402
 
 
 class FetchSfxRankTests(unittest.TestCase):
@@ -51,6 +55,65 @@ class FetchSfxRankTests(unittest.TestCase):
             'description': 'Small electric motor and servo whir', 'tags': ['mechanical', 'servo'],
         }
         self.assertLess(human_score(motor_polluted, query='ballpoint pen click'), 0)
+
+
+class FetchSfxDownloadTests(unittest.TestCase):
+    def test_download_many_rejects_missing_or_empty_preview_url(self):
+        cases = [
+            ('no-previews', {'id': 10001, 'license': CC0, 'previews': {}}),
+            ('none-previews', {'id': 10002, 'license': CC0, 'previews': {'preview-hq-ogg': None, 'preview-hq-mp3': None}}),
+            ('blank-previews', {'id': 10003, 'license': CC0, 'previews': {'preview-hq-ogg': '   ', 'preview-hq-mp3': ''}}),
+        ]
+        for name, meta in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp)
+                with mock.patch.object(fetch_sfx, 'curl') as m_curl:
+                    with self.assertRaises(RuntimeError):
+                        download_many([(name, meta)], out_dir, token=None, workers=1, verify=False)
+                    m_curl.assert_not_called()
+                self.assertEqual(list(out_dir.iterdir()), [])
+
+    def test_download_many_cleans_up_part_file_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+
+            def failing_curl(url, token=None, out=None):
+                Path(out).write_bytes(b'partial-download-bytes')
+                raise RuntimeError('curl 失败（28）')
+
+            meta = {
+                'id': 20001,
+                'license': CC0,
+                'previews': {'preview-hq-ogg': 'https://example.invalid/20001-hq.ogg'},
+            }
+            with mock.patch.object(fetch_sfx, 'curl', side_effect=failing_curl):
+                with self.assertRaises(RuntimeError):
+                    download_many([('wood_hit', meta)], out_dir, token=None, workers=1, verify=False)
+            self.assertEqual(list(out_dir.glob('*.part')), [], '下载失败不应残留 .part 临时文件')
+            self.assertFalse((out_dir / '20001.ogg').exists())
+
+    def test_download_many_success_moves_part_atomically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            payload = b'OggS' + b'\x00' * 2500
+
+            def ok_curl(url, token=None, out=None):
+                Path(out).write_bytes(payload)
+                return ''
+
+            meta = {
+                'id': 20002,
+                'license': CC0,
+                'name': 'bamboo_hit.wav',
+                'username': 'recorder',
+                'previews': {'preview-hq-ogg': 'https://example.invalid/20002-hq.ogg'},
+            }
+            with mock.patch.object(fetch_sfx, 'curl', side_effect=ok_curl):
+                download_many([('wood_hit', meta)], out_dir, token=None, workers=1, verify=False)
+            dest = out_dir / '20002.ogg'
+            self.assertTrue(dest.exists())
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertEqual(list(out_dir.glob('*.part')), [])
 
 
 if __name__ == '__main__':
