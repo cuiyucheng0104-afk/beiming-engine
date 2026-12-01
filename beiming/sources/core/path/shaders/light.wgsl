@@ -949,9 +949,11 @@ fn local_atten(li: Light, x: vec3<f32>) -> f32 {
 
 // 直接光里一盏灯的贡献（已乘 BSDF、MIS 权重与可见性，没乘通量）写进颜色与它的灯组：乘通量，照积分器直接光一处的规矩
 // 夹取（上游的亮度夹取；编译开关 sample_clamp 的变体里再照 Cycles 的口径夹），再 film_add_light。照 Cycles 每盏灯单独夹
-// （film/light_passes.h film_write_direct_light 按每条阴影射线夹），灯组与颜色加的是同一个值
-fn film_add_direct(c: vec3<f32>, lightgroup: u32, scale: f32) {
-    var dl = state.throughput * c;
+// （film/light_passes.h film_write_direct_light 按每条阴影射线夹），灯组与颜色加的是同一个值。返回 c 实际进颜色时乘的倍数
+// （夹取都是整体乘一个数，再乘 scale）：--signals 的高光份额与光路通道照它算，与进颜色的是同一份
+fn film_add_direct(c: vec3<f32>, lightgroup: u32, scale: f32) -> f32 {
+    let raw = state.throughput * c;
+    var dl = raw;
     if (state.bounce > 0u && !state.legacy.straight) {
         let lum = luminance(dl);
         if (lum > P.misc.x) { dl *= P.misc.x / lum; }
@@ -962,6 +964,8 @@ fn film_add_direct(c: vec3<f32>, lightgroup: u32, scale: f32) {
     dl *= scale;
     film_add_light(dl, state.bounce, lightgroup);
     @if(light_passes) film_lp_shadow(dl, film_lp.lamp_diffuse_weight, film_lp.lamp_glossy_weight);
+    let before = abs(raw.x) + abs(raw.y) + abs(raw.z);
+    return select(0.0, (abs(dl.x) + abs(dl.y) + abs(dl.z)) / before, before > 0.0);
 }
 
 // 材质采样的射线在路上打到的一盏灯（已乘 MIS 权重，没乘通量）写进颜色与它的灯组：乘通量，照积分器路上找到的发光一处的规矩
@@ -1099,15 +1103,16 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
         let vis = shadow_ray_vis(tri, shadow_ray(tri, sd.P, sd.N, sd.Ng, ls.D, ls.P, sun), li.ext.w >= 0.5, rd_vis);
         if (!any(vis > vec3<f32>(0.0))) { continue; }
         c *= tr3(vis);
-        // （上游 --signals 的高光份额，照 surface_shader_bsdf_eval_legacy 的写法）
+        // （上游 --signals 的高光份额，照 surface_shader_bsdf_eval_legacy 的写法。用进颜色的那一份算：c 乘 film_add_direct 交回的
+        // 夹取与补偿的倍数。拿夹取之前的 c 算，被夹的样本高光份额会大过进颜色的直接光，把漫反射信号吃成 0）
         state.legacy.split_frac = e.glossy / max(e.sum, vec3<f32>(1e-12));
-        state.legacy.dl_spec += c * scale * state.legacy.split_frac;
         @if(light_passes) {
-            lamp_spec += c * scale * state.legacy.split_frac;
             film_lp.lamp_diffuse_weight = film_lp_share(e.diffuse, e.sum);
             film_lp.lamp_glossy_weight = film_lp_share(e.glossy, e.sum);
         }
-        film_add_direct(c, light_lightgroup(li), scale);
+        let kept = film_add_direct(c, light_lightgroup(li), scale);
+        state.legacy.dl_spec += c * kept * state.legacy.split_frac;
+        @if(light_passes) { lamp_spec += c * kept * state.legacy.split_frac; }
     }
     // （上游顶替的闭包照旧走上游的本地灯）
     @if(!light_pick) if (!ported) { sum += local_lights(sd, o, sd.P, false, vec3<f32>(0.0), rng_legacy(D_LOCAL)); }
