@@ -1,4 +1,4 @@
-// 核心物理对 Cycles 的实渲对照（cycles_parity.py 的小场景）：Cycles 处理器渲一张、核心渲同一个导出的场景包，
+// 核心物理对 Cycles 的实渲对照（core_parity.py、cycles_parity.py 的小场景）：Cycles 处理器渲一张、核心渲同一个导出的场景包，
 // 比固定区域（物体编号）的平均值。找不到 Blender 或没有编好的核心渲染程序就跳过。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -15,6 +15,8 @@ import { findBlender } from './host.mjs';
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const BLENDER = process.env.BLENDER_BIN || findBlender();
 const SKIP = !BLENDER && '本机没有 Blender';
+// 对拍都带 Cycles 原理化 BSDF 的默认（多重散射 GGX）：核心的预设默认是单次散射，不是这几项要量的
+const EC1 = { native: { energyCompensation: 1 } };
 
 function coreRenderer() {
   try {
@@ -46,3 +48,26 @@ test('实渲对照：接了法线、法线背离视线时，降噪法线层与 C
   // 修之前 0.039（核心直接取着色法线），之后 0.006
   assert.ok(g.normal.meanAbs < 0.015, `法线差 ${g.normal.meanAbs}`);
 });
+
+// 每一层每个区域：|核心 − Cycles| ≤ 3% × Cycles + 0.002（两个核心种子之差在 1e-3 以内）
+const close = (cy, core) => Math.abs(core - cy) <= 0.03 * Math.abs(cy) + 2e-3;
+
+for (const [cases, why] of [
+  [['flipped_back', 'flipped_front'], '角法线与绕序定的正面相反的单面板子，与 Cycles 一样暗（修之前亮 40 倍）'],
+]) {
+  test(`实渲对照：${why}`, { skip: SKIP, timeout: 900000 }, async (t) => {
+    const config = await setup(t);
+    if (!config) return;
+    for (const c of blender(t, 'core_parity.py', { ...config, cases, variants: { ec1: EC1 } }, 'CORE_PARITY')) {
+      for (const [region, row] of Object.entries(c.regions)) {
+        assert.ok(row.pixels > 100, `${c.case}/${region} 取样像素太少：${row.pixels}`);
+        for (const [layer, v] of Object.entries(row)) {
+          if (layer === 'pixels') continue;
+          const [cy, k] = [v.cycles[0], v.ec1.core[0]];
+          t.diagnostic(`${c.case}/${region}/${layer}：Cycles ${cy}，核心 ${k}（两个种子差 ${v.ec1.seedDiff[0]}）`);
+          assert.ok(close(cy, k), `${c.case}/${region}/${layer}：Cycles ${cy}，核心 ${k}`);
+        }
+      }
+    }
+  });
+}

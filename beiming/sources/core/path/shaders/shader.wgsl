@@ -808,8 +808,10 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> SurfaceEval {
     let mi = bitcast<u32>(a.uv.w);
     let m = material_at(mi);
     let front = dot(ng, d) < 0.0;
-    if (!front) { ng = -ng; }
-    if (dot(n, ng) < 0.0) { n = -n; }
+    // 北冥：翻面的判据同 shader_setup_from_hit，照 Cycles（kernel/geom/shader_data.h 的 shader_setup_from_ray：背面命中时
+    // Ng、N 一起取反，不另把 N 拧到与 Ng 同侧）。原来上游再按 dot(n, ng) 把着色法线翻到几何法线一侧，角法线与绕序定的正面
+    // 相反的单面板子（自定义法线）就被照亮了，Cycles 那里是暗的
+    if (!front) { ng = -ng; n = -n; }
     let p = o + d * h.t;
 
     let uv = mesh_uv(a, m, h.u, h.v);
