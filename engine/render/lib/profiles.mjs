@@ -1,7 +1,7 @@
 // 北冥引擎 · 交付档位（决定 D07、加固计划附录 C7）：渲染器只读档位里的画幅、帧率、响度目标与编码提示。
 // 档位表的唯一来源是 engine/production/profiles.json（作品描述包维护）；读取与兜底统一走仓库的 tools/lib/profiles.mjs
 // （它在 profiles.json 缺席时用 D07 的兜底表），这里不再另抄一份表，只补渲染器要用、而那边不读的三项：
-//   响度容差 toleranceLU（audio.loudness.toleranceLU / lufsTolerance，缺省 1，D07）、真峰值缺省 −1.0 dBTP，
+//   响度容差 toleranceLU（按 qa-profiles.mjs 口径优先读 audio.loudness.tolerance / a.lufsTolerance / a.tolerance，兼容 toleranceLU，缺省 1，D07）、真峰值缺省 −1.0 dBTP，
 //   编码提示 video.crf / video.preset（profiles.json 写了就用；没写时 master-* 档位用 crf 10 / slow 的高码率母版，其余 crf 14 / medium）。
 //   loadProfiles(root)       → { source, profiles: Map<id, Profile>, warnings[] }
 //   resolveProfile(id, root) → Profile：{ id, label, width, height, fps, audio: { targetLUFS, toleranceLU, truePeakDbTP, sampleRate, channels },
@@ -26,7 +26,7 @@ function rawEntries(root) {
 
 export function loadProfiles(root) {
   const { source, profiles, warnings } = loadRepoProfiles(root);
-  const raw = rawEntries(root);
+  const raw = source === 'fallback' ? new Map() : rawEntries(root);
   const out = new Map();
   for (const [id, p] of profiles) {
     const r = obj(raw.get(id)), a = obj(r.audio), loud = obj(a.loudness), v = obj(r.video), x264 = obj(v.x264);
@@ -35,7 +35,7 @@ export function loadProfiles(root) {
       id, label: p.label ?? id, width: p.width, height: p.height, fps: p.fps,
       audio: {
         targetLUFS: p.targetLUFS ?? -14,
-        toleranceLU: num(loud.toleranceLU, loud.toleranceLu, a.lufsTolerance, a.toleranceLU) ?? 1,
+        toleranceLU: num(loud.tolerance, a.lufsTolerance, a.tolerance, loud.toleranceLU, loud.toleranceLu, a.toleranceLU) ?? 1,
         truePeakDbTP: p.truePeakDbTP ?? -1.0,
         sampleRate: num(a.sampleRate) ?? 48000, channels: num(a.channels) ?? 2,
       },
