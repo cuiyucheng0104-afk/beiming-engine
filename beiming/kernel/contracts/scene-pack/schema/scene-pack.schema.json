@@ -186,7 +186,10 @@
         "metallic": { "type": "number", "minimum": 0, "maximum": 1 },
         "roughness": { "type": "number", "minimum": 0, "maximum": 1 },
         "emissionColor": { "$ref": "#/$defs/rgb" },
-        "emissionStrength": { "type": "number", "minimum": 0 }
+        "emissionStrength": { "type": "number", "minimum": 0 },
+        "specularIorLevel": { "type": "number", "minimum": 0 },
+        "anisotropic": { "type": "number", "minimum": 0, "maximum": 1 },
+        "anisotropicRotation": { "type": "number", "minimum": 0, "maximum": 1 }
       }
     },
     "table": {
@@ -209,7 +212,7 @@
         "outputs": {
           "type": "object",
           "minProperties": 1,
-          "propertyNames": { "enum": ["baseColor", "metallic", "roughness", "emissionColor", "emissionStrength", "normal"] },
+          "propertyNames": { "enum": ["baseColor", "metallic", "roughness", "emissionColor", "emissionStrength", "specularIorLevel", "anisotropic", "anisotropicRotation", "normal", "tangent"] },
           "additionalProperties": { "$ref": "#/$defs/graphLink" }
         }
       }
