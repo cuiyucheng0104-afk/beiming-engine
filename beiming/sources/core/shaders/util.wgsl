@@ -552,3 +552,58 @@ fn fast_atan2f(y: f32, x: f32) -> f32 {
 fn vector_angle(a: vec3f, b: vec3f) -> f32 {
   return 2.0 * fast_atan2f(len_ccl(a - b), len_ccl(a + b));
 }
+
+// util/math_base.h:63: M_2PI_F
+const M_2PI_F: f32 = 6.2831853071795864;
+
+// kernel/sample/mapping.h:46-53: make_orthonormals_tangent(N, T, &a, &b)
+fn make_orthonormals_tangent(N: vec3f, T: vec3f) -> Orthonormals {
+  let b = normalize_ccl(cross(N, T));
+  return Orthonormals(cross(b, N), b);
+}
+
+// util/math_float3.h:763-781: rotate_around_axis
+fn rotate_around_axis(p: vec3f, axis: vec3f, angle: f32) -> vec3f {
+  let costheta = cos(angle);
+  let sintheta = sin(angle);
+
+  let rx = ((costheta + (1.0 - costheta) * axis.x * axis.x) * p.x) +
+           (((1.0 - costheta) * axis.x * axis.y - axis.z * sintheta) * p.y) +
+           (((1.0 - costheta) * axis.x * axis.z + axis.y * sintheta) * p.z);
+
+  let ry = (((1.0 - costheta) * axis.x * axis.y + axis.z * sintheta) * p.x) +
+           ((costheta + (1.0 - costheta) * axis.y * axis.y) * p.y) +
+           (((1.0 - costheta) * axis.y * axis.z - axis.x * sintheta) * p.z);
+
+  let rz = (((1.0 - costheta) * axis.x * axis.z - axis.y * sintheta) * p.x) +
+           (((1.0 - costheta) * axis.y * axis.z + axis.x * sintheta) * p.y) +
+           ((costheta + (1.0 - costheta) * axis.z * axis.z) * p.z);
+
+  return vec3f(rx, ry, rz);
+}
+
+// kernel/svm/closure.h:306-319 原理化 BSDF 按各向异性与旋转算出的 (alpha_x, alpha_y, T)
+struct PrincipledAniso {
+  alpha_x: f32,
+  alpha_y: f32,
+  T: vec3f,
+}
+
+// kernel/svm/closure.h:306-319 与 kernel/closure/bsdf_microfacet.h:1064-1065（bsdf_microfacet_ggx_setup）：
+// roughness、anisotropic 由调用方先 saturate；anisotropic > 0 时才拉伸并旋转切线，否则 T 给零向量、alpha_x == alpha_y。
+// 末尾照 bsdf_microfacet_ggx_setup 把 alpha_x、alpha_y saturate
+fn principled_anisotropy(roughness: f32, anisotropic: f32, anisotropic_rotation: f32, T: vec3f, N: vec3f) -> PrincipledAniso {
+  var alpha_x = sqr(roughness);
+  var alpha_y = sqr(roughness);
+  var tangent = vec3f(0.0);
+  if (anisotropic > 0.0) {
+    tangent = T;
+    let aspect = sqrt(1.0 - anisotropic * 0.9);
+    alpha_x /= aspect;
+    alpha_y *= aspect;
+    if (anisotropic_rotation != 0.0) {
+      tangent = rotate_around_axis(tangent, N, anisotropic_rotation * M_2PI_F);
+    }
+  }
+  return PrincipledAniso(saturate(alpha_x), saturate(alpha_y), tangent);
+}

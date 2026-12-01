@@ -92,7 +92,8 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | 19 | `diffuse_roughness` | f32 | 漫反射粗糙度，0 是朗伯 | 已落地（只用来判「漫反射粗糙度 0」；不为 0 的材质走上游顶替） |
 | 19 | `flags` | u32 | 按位的标志，见登记表 | 第 0 位已落地，其余已定义 |
 | 19 | `pattern_first`、`pattern_count` | u32 | 这个材质的图案节点在节点表里的起点与个数（以节点计） | 已落地（1.2.6：场景包读入器填，`F_PATTERN` 的内核读） |
-| 20 到 25 | `reserved` | 6 个 vec4 f32 | 预留，全 0。给各向异性、清漆、绒面、透射、薄膜、次表面的参数；用到的人在这里起名 | 预留 |
+| 20 | `anisotropic`、`anisotropic_rotation`、`reserved20` | f32、f32、vec2 f32 | 各向异性（0 到 1，默认 0）、各向异性的旋转（圈数，默认 0）；z、w 预留，全 0 | 已落地（1.2.11：场景包读入器填，`F_ANISOTROPIC` 的内核读） |
+| 21 到 25 | `reserved` | 5 个 vec4 f32 | 预留，全 0。给清漆、绒面、透射、薄膜、次表面的参数；用到的人在这里起名 | 预留 |
 
 几条说明：
 
@@ -129,6 +130,9 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | `coat_weight` | f32 | 清漆的份额，0 到 1 | 已落地（只用来判「无清漆」） |
 | `transmission_weight` | f32 | 透射的份额，0 到 1 | 已落地（只用来判「无透射」） |
 | `N` | vec3 | 闭包用的法线：含法线贴图、材质函数、倒角节点 | 已落地 |
+| `anisotropic` | f32 | 各向异性，0 到 1；特性位 `F_ANISOTROPIC` 关着时恒 0 | 已落地（1.2.11） |
+| `anisotropic_rotation` | f32 | 各向异性的旋转（圈数）；特性位 `F_ANISOTROPIC` 关着时恒 0 | 已落地（1.2.11） |
+| `T` | vec3 | 各向异性的切线（世界空间，由节点图写）；特性位 `F_ANISOTROPIC` 关着时恒 0 | 已落地（1.2.11） |
 
 ### 着色点 `ShadingPoint`
 
@@ -168,7 +172,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | `weight` | vec3 | 彩色权重 | 已落地 |
 | `sample_weight` | f32 | 在多个闭包之间选哪个去采样的权重：分配时取权重的平均，微表面的再乘估出来的反照率的平均与能量补偿的 darkening 的平均（次序照 Cycles） | 已落地（选闭包、合起来的概率密度读它） |
 | `N` | vec3 | 这个闭包用的法线 | 已落地 |
-| `alpha_x`、`alpha_y` | f32 | 微表面两个方向的粗糙度（各向同性时相等） | 已落地（求值与采样只读 `alpha_x`；滤光泽两个都读写） |
+| `alpha_x`、`alpha_y` | f32 | 微表面两个方向的粗糙度（各向同性时相等） | 已落地（`F_ANISOTROPIC` 关着时求值与采样只读 `alpha_x`，开着时两个都读；滤光泽两个都读写） |
 | `ior` | f32 | 折射率。电介质高光：按高光等级调过的 eta；金属：1 | 已落地（电介质高光读） |
 | `energy_scale` | f32 | 能量补偿的标量倍率。必须与 `weight` 分开存，合进去会把颜色通道弄乱 | 已落地 |
 | `fresnel_type` | u32 | 菲涅耳种类 `FRESNEL_*`，数值照 Cycles 的 `MicrofacetFresnel` | 已落地（`bsdf_eval`、`bsdf_sample`、`closure_albedo` 按它分 F82 与广义 Schlick） |
@@ -176,6 +180,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | `f90_or_b` | vec3 | F82 型：预先算好的 b；广义 Schlick 型：F90 | 已落地 |
 | `exponent` | f32 | 广义 Schlick 的指数；负数表示「按折射率算真菲涅耳再重映射」（原理化 BSDF 取 −eta） | 已落地 |
 | `reflection_tint`、`transmission_tint` | vec3 | 反射与透射的染色。广义 Schlick 里 Cycles 把真正的染色乘进了 F0，`reflection_tint` 只取 1 或 0，实际是「要不要反射焦散」的开关：照搬它的用法，别当颜色用 | 已落地（电介质高光取 1 与 0） |
+| `T` | vec3 | 各向异性微表面闭包的切线（世界空间）；只在 `F_ANISOTROPIC` 的内核里读写 | 已落地（1.2.11） |
 
 `kind`、`weight`、`sample_weight`、`N` 所有闭包都填；`alpha_x`、`alpha_y`、`energy_scale`、`fresnel_type`、`f0`、`f90_or_b` 只有微表面闭包填；`ior`、`exponent`、`reflection_tint`、`transmission_tint` 只有电介质高光填（金属的 `ior` 填 1）。
 
@@ -192,7 +197,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 - 发光卡片（上游的 `card`：只发光、不散射）：没有闭包。所有闭包的权重都太小（比如无光照材质：底色、高光都是 0）时也没有闭包，路径到这里结束。
 - `CLOSURE_BSDF_TRANSPARENT` 只占了种类号。
 - 金属与电介质高光的闭包法线照 Cycles 取 `valid_reflection_N`（`maybe_ensure_valid_specular_reflection`：着色法线让镜面反射方向落到几何面以下时往几何法线拧），漫反射用原来的法线（1.2.1 起）。Cycles 只在材质带凹凸校正标志 `SD_USE_BUMP_MAP_CORRECTION` 时这样做，但这个标志由材质属性 `use_bump_map_correction` 决定、Blender 里默认开着，场景包里又没有这个参数，所以这里视为开：没有法线贴图的光滑球在轮廓附近也会拧。求值与采样的入口照 Cycles 乘凹凸阴影项（见「积分器碰材质只经这一组函数」）。
-- 这条路上没有移的几步：发光被光泽与清漆衰减（这条路上衰减是 1）、各向异性的切线、阴影终止偏移（`shift_cos_in`）。材质函数改了上游的高光强度时，移植的闭包不认（读的是材质记录的高光等级）。
+- 这条路上没有移的几步：发光被光泽与清漆衰减（这条路上衰减是 1）、阴影终止偏移（`shift_cos_in`）。各向异性与切线在 `F_ANISOTROPIC` 打开的内核里走各向异性的 GGX（1.2.11 起）。材质函数改了上游的高光强度时，移植的闭包不认（读的是材质记录的高光等级）。
 
 ### 材质求值的三步，与只算透明度的一档
 
@@ -731,11 +736,12 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 |---|---|---|---|
 | 0 | `MATERIAL_FLAG_MULTISCATTER` | 已落地 | 微表面做多重散射的能量补偿 |
 | 1 | `MATERIAL_FLAG_NO_LEGACY_FUNCTION` | 已定义 | 不走上游的材质函数（图案节点、节点图编译器） |
-| 2 到 7 | | 空闲 | |
+| 2 | `MATERIAL_FLAG_ANISOTROPIC` | 已落地（1.2.11） | 可能各向异性（`anisotropic` 大于 0 或节点图接了它），节点图带切线；宿主按它定 `F_ANISOTROPIC`，着色器不读 |
+| 3 到 7 | | 空闲 | |
 | 8 到 11 | `MATERIAL_FLAG_CLASS_SHIFT`、`MATERIAL_FLAG_CLASS_MASK` | 已定义，恒 0 | 闭包大类：`MATERIAL_CLASS_SURFACE`（0）、`MATERIAL_CLASS_EMISSION`（1）、`MATERIAL_CLASS_TRANSPARENT`（2）、`MATERIAL_CLASS_TOON`（3）；4 到 15 空闲 |
 | 12 到 31 | | 空闲 | |
 
-材质记录的预留格：第 20 到 25 格，共 6 个 vec4，都空着。
+材质记录的预留格：第 20 格的 z、w（`reserved20`）与第 21 到 25 格（`reserved`，共 5 个 vec4）空着。
 
 ### 每次弹射的随机维度（`state.rng_offset` 加这个数）
 
@@ -831,7 +837,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 
 ### 场景特性位
 
-内核按场景用到的功能编出不同的变体（上游的办法，`FEAT` 的各位）。北冥加的四位：`F_SPECULAR_TINT`（第 28 位），见「材质记录」；`F_MANY_LOCAL`（第 26 位，1.2.10）：本地灯（非平行光）多于 `RIS_EXACT` 盏时打开，`direct_light` 在移植的闭包上均匀抽一盏本地灯，别的场景里抽灯那一段编译期去掉；`F_RECT_CAMERA`（第 30 位，1.2.9）：有对相机可见的矩形纯光（灯记录 `cy.w` 不带 `SHADER_EXCLUDE_CAMERA`，只有场景包里 `visibleToCamera` 的矩形灯）时打开，相机射线逐盏看本地灯（`bm_rect_camera`），别的场景里那一段编译期去掉；`F_PATTERN`（第 29 位，1.2.6）：有材质带图案节点（`pattern_count` 不为 0）时打开，材质求值走图案节点的解释器，别的场景里那一段编译期去掉。两侧同名，库测试 `feature_bits_are_distinct` 查各位互不相同、两侧同值。
+内核按场景用到的功能编出不同的变体（上游的办法，`FEAT` 的各位）。北冥加的五位：`F_SPECULAR_TINT`（第 28 位），见「材质记录」；`F_MANY_LOCAL`（第 26 位，1.2.10）：本地灯（非平行光）多于 `RIS_EXACT` 盏时打开，`direct_light` 在移植的闭包上均匀抽一盏本地灯，别的场景里抽灯那一段编译期去掉；`F_RECT_CAMERA`（第 30 位，1.2.9）：有对相机可见的矩形纯光（灯记录 `cy.w` 不带 `SHADER_EXCLUDE_CAMERA`，只有场景包里 `visibleToCamera` 的矩形灯）时打开，相机射线逐盏看本地灯（`bm_rect_camera`），别的场景里那一段编译期去掉；`F_PATTERN`（第 29 位，1.2.6）：有材质带图案节点（`pattern_count` 不为 0）时打开，材质求值走图案节点的解释器，别的场景里那一段编译期去掉；`F_ANISOTROPIC`（第 31 位，1.2.11）：有材质带 `MATERIAL_FLAG_ANISOTROPIC` 时打开，材质求值读各向异性与切线、金属与电介质高光走各向异性的 GGX，别的场景里那几段编译期去掉。两侧同名，库测试 `feature_bits_are_distinct` 查各位互不相同、两侧同值。
 
 ### 不靠机器、靠人复核的
 

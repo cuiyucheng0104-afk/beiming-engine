@@ -96,4 +96,5 @@ test('支持的节点：每个输出有类型与 emit，emit 里的占位都是�
   for (const [op, code] of Object.entries(caps.nodes.math.options.operation.enum)) assert.equal(constant(`NODE_MATH_${op.toUpperCase()}`), code, op);
   for (const [kind, code] of Object.entries(caps.nodes.map_range.options.interpolation.enum)) assert.equal(constant(`NODE_MAP_RANGE_${kind.toUpperCase()}`), code, kind);
   for (const [op, code] of Object.entries(caps.nodes.vector_math.options.operation.enum)) assert.equal(constant(`NODE_VECTOR_MATH_${op.toUpperCase()}`), code, op);
+  for (const [axis, code] of Object.entries(caps.nodes.tangent.options.axis.enum)) assert.equal(constant(`NODE_TANGENT_AXIS_${axis.toUpperCase()}`), code, axis);
 });

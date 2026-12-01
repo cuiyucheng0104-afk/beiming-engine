@@ -704,3 +704,369 @@ fn emissive_pdf(Ng: vec3f, wi: vec3f) -> f32 {
 fn emissive_simple_eval(Ng: vec3f, wi: vec3f) -> vec3f {
   return vec3f(emissive_pdf(Ng, wi));
 }
+
+// ------------------------------------------------------------------------------------------------
+// 下面是各向异性 GGX 反射闭包（无薄膜、含 alpha_x == alpha_y 的各向同性分支与 make_orthonormals_tangent(N, T)
+// 的各向异性分支），照 Cycles（Blender v5.2.3）kernel/closure/bsdf_microfacet.h 逐行移植。
+// F82-tint（金属）与广义 Schlick（电介质高光）各一套：能量补偿、建立、反照率估计、求值与采样。
+
+// kernel/closure/bsdf_microfacet.h:432-485: microfacet_ggx_preserve_energy，GGX 反射各向异性版（rough = sqrt(sqrt(alpha_x * alpha_y))）
+fn microfacet_ggx_preserve_energy_aniso(N: vec3f, wi: vec3f, alpha_x: f32, alpha_y: f32, Fss: vec3f) -> EnergyPreservation {
+  let mu = dot(wi, N);
+  let rough = sqrt(sqrt(alpha_x * alpha_y));
+
+  let E = lookup_table_read_2D(rough, mu, TABLE_GGX_E, 32, 32);
+  let E_avg = lookup_table_read(rough, TABLE_GGX_EAVG, 32);
+
+  let missing_factor = ((1.0 - E) / E);
+  let energy_scale = 1.0 + missing_factor;
+
+  var darkening = vec3f(1.0);
+  if (!all(Fss == vec3f(1.0))) {
+    let Fms = Fss * E_avg / (vec3f(1.0) - Fss * (1.0 - E_avg));
+    darkening = (vec3f(1.0) + Fms * missing_factor) / energy_scale;
+  }
+  return EnergyPreservation(energy_scale, darkening);
+}
+
+// kernel/closure/bsdf_microfacet.h:1002-1023: bsdf_microfacet_setup_fresnel_f82_tint，各向异性版
+fn bsdf_microfacet_setup_fresnel_f82_tint_aniso(N: vec3f, wi: vec3f, alpha_x: f32, alpha_y: f32, f0: vec3f, f82_tint: vec3f, preserve_energy: bool) -> F82TintSetup {
+  var b = vec3f(0.0);
+  if (!all(f82_tint == vec3f(1.0))) {
+    b = fresnel_f82tint_B(f0, f82_tint);
+  }
+
+  var r = F82TintSetup(b, 1.0, vec3f(1.0));
+  if (preserve_energy) {
+    let e = microfacet_ggx_preserve_energy_aniso(N, wi, alpha_x, alpha_y, fresnel_f82_Fss(f0, b));
+    r.energy_scale = e.energy_scale;
+    r.weight = e.darkening;
+  }
+  return r;
+}
+
+// kernel/closure/bsdf_microfacet.h:498-552: bsdf_microfacet_estimate_albedo 的 F82_TINT 分支（无薄膜），各向异性版
+fn bsdf_microfacet_estimate_albedo_f82_tint_aniso(N: vec3f, wi: vec3f, alpha_x: f32, alpha_y: f32, f0: vec3f, eval_reflection: bool) -> vec3f {
+  let cos_NI = dot(wi, N);
+  let rough = sqrt(sqrt(alpha_x * alpha_y));
+  let s = lookup_table_read_3D(rough, cos_NI, 0.5, table_ggx_gen_schlick_s(), 16, 16, 16);
+  return (f0 + s * (vec3f(1.0) - f0)) * f32(eval_reflection);
+}
+
+// kernel/closure/bsdf_microfacet.h:687-776: bsdf_microfacet_eval<GGX>，反射、F82、含各向异性分支
+fn bsdf_microfacet_eval_ggx_aniso(N: vec3f, T: vec3f, wi: vec3f, wo: vec3f, alpha_x: f32, alpha_y: f32, f0: vec3f, b: vec3f) -> MicrofacetEval {
+  let zero = MicrofacetEval(vec3f(0.0), 0.0);
+  let cos_NI = dot(N, wi);
+  let cos_NO = dot(N, wo);
+
+  let is_transmission = (cos_NO < 0.0);
+
+  if ((cos_NI <= 0.0) || roughness_is_almost_specular(alpha_x, alpha_y) || is_transmission) {
+    return zero;
+  }
+
+  var H = wi + wo;
+  // 1/|H| 用 inverse_len，理由见 util.wgsl 与各向同性版
+  let inv_len_H = inverse_len(H);
+  H *= inv_len_H;
+
+  let cos_HI = dot(H, wi);
+  let reflectance = microfacet_fresnel_f82(cos_HI, f0, b);
+
+  if (all(reflectance == vec3f(0.0))) {
+    return zero;
+  }
+
+  let cos_NH = dot(N, H);
+  var D: f32;
+  var lambdaI: f32;
+  var lambdaO: f32;
+
+  if (alpha_x == alpha_y) {
+    let alpha2 = alpha_x * alpha_y;
+    D = bsdf_D_ggx(alpha2, cos_NH);
+    lambdaI = bsdf_lambda_ggx(alpha2, cos_NI);
+    lambdaO = bsdf_lambda_ggx(alpha2, cos_NO);
+  } else {
+    let XY = make_orthonormals_tangent(N, T);
+    let local_H = vec3f(dot(XY.a, H), dot(XY.b, H), cos_NH);
+    let local_I = vec3f(dot(XY.a, wi), dot(XY.b, wi), cos_NI);
+    let local_O = vec3f(dot(XY.a, wo), dot(XY.b, wo), cos_NO);
+
+    D = bsdf_aniso_D_ggx(alpha_x, alpha_y, local_H);
+    lambdaI = bsdf_aniso_lambda_ggx(alpha_x, alpha_y, local_I);
+    lambdaO = bsdf_aniso_lambda_ggx(alpha_x, alpha_y, local_O);
+  }
+
+  let common_ = D / cos_NI * 0.25;
+
+  return MicrofacetEval(reflectance * common_ / (1.0 + lambdaO + lambdaI), common_ / (1.0 + lambdaI));
+}
+
+// kernel/closure/bsdf_microfacet.h:1106-1114: bsdf_microfacet_ggx_eval，各向异性版（F82），求值乘 energy_scale，概率密度不乘
+fn bsdf_microfacet_ggx_eval_aniso(N: vec3f, T: vec3f, wi: vec3f, wo: vec3f, alpha_x: f32, alpha_y: f32, f0: vec3f, b: vec3f, energy_scale: f32) -> MicrofacetEval {
+  let r = bsdf_microfacet_eval_ggx_aniso(N, T, wi, wo, alpha_x, alpha_y, f0, b);
+  return MicrofacetEval(energy_scale * r.eval, r.pdf);
+}
+
+// kernel/closure/bsdf_microfacet.h:778-921: bsdf_microfacet_sample<GGX>，反射、F82、含各向异性分支
+fn bsdf_microfacet_sample_ggx_aniso(N: vec3f, T: vec3f, Ng: vec3f, wi: vec3f, alpha_x: f32, alpha_y: f32, f0: vec3f, b: vec3f, rand: vec2f) -> MicrofacetSample {
+  let none = MicrofacetSample(LABEL_NONE, vec3f(0.0), vec3f(0.0), 0.0);
+  let cos_NI = dot(N, wi);
+  if (cos_NI <= 0.0) {
+    return none;
+  }
+
+  let m_singular = roughness_is_almost_specular(alpha_x, alpha_y);
+
+  var H: vec3f;
+  var local_H: vec3f;
+  var local_I: vec3f;
+  if (m_singular) {
+    H = N;
+  } else {
+    var XY: Orthonormals;
+    if (alpha_x == alpha_y) {
+      XY = make_orthonormals(N);
+    } else {
+      XY = make_orthonormals_tangent(N, T);
+    }
+    local_I = vec3f(dot(XY.a, wi), dot(XY.b, wi), cos_NI);
+    local_H = microfacet_ggx_sample_vndf(local_I, alpha_x, alpha_y, rand);
+    H = to_global(local_H, XY.a, XY.b, N);
+  }
+  let cos_HI = dot(H, wi);
+
+  let reflectance = microfacet_fresnel_f82(cos_HI, f0, b);
+  if (all(reflectance == vec3f(0.0))) {
+    return none;
+  }
+
+  let wo = 2.0 * cos_HI * H - wi;
+
+  let cos_NO = dot(N, wo);
+  let cos_NgO = dot(Ng, wo);
+  if (cos_NgO < 0.0 || cos_NO < 0.0) {
+    return none;
+  }
+
+  var eval = reflectance;
+  var pdf = 1.0;
+
+  if (m_singular) {
+    pdf *= 1e6;
+    eval *= 1e6;
+  } else {
+    var D: f32;
+    var lambdaI: f32;
+    var lambdaO: f32;
+
+    if (alpha_x == alpha_y) {
+      let alpha2 = alpha_x * alpha_y;
+      let cos_NH = local_H.z;
+      D = bsdf_D_ggx(alpha2, cos_NH);
+      lambdaO = bsdf_lambda_ggx(alpha2, cos_NO);
+      lambdaI = bsdf_lambda_ggx(alpha2, cos_NI);
+    } else {
+      let local_O = 2.0 * cos_HI * local_H - local_I;
+      D = bsdf_aniso_D_ggx(alpha_x, alpha_y, local_H);
+      lambdaO = bsdf_aniso_lambda_ggx(alpha_x, alpha_y, local_O);
+      lambdaI = bsdf_aniso_lambda_ggx(alpha_x, alpha_y, local_I);
+    }
+
+    let common_ = D / cos_NI * 0.25;
+
+    pdf *= common_ / (1.0 + lambdaI);
+    eval *= common_ / (1.0 + lambdaI + lambdaO);
+  }
+
+  return MicrofacetSample(LABEL_REFLECT | select(LABEL_GLOSSY, LABEL_SINGULAR, m_singular), eval, wo, pdf);
+}
+
+// kernel/closure/bsdf_microfacet.h:1116-1131: bsdf_microfacet_ggx_sample，各向异性版（F82），求值乘 energy_scale，概率密度不乘
+fn bsdf_microfacet_ggx_sample_aniso(N: vec3f, T: vec3f, Ng: vec3f, wi: vec3f, alpha_x: f32, alpha_y: f32, f0: vec3f, b: vec3f, energy_scale: f32, rand: vec2f) -> MicrofacetSample {
+  var r = bsdf_microfacet_sample_ggx_aniso(N, T, Ng, wi, alpha_x, alpha_y, f0, b, rand);
+  r.eval *= energy_scale;
+  return r;
+}
+
+// kernel/closure/bsdf_microfacet.h:498-536: bsdf_microfacet_estimate_albedo 的 GENERALIZED_SCHLICK 分支（无薄膜），各向异性版
+fn bsdf_microfacet_estimate_albedo_generalized_schlick_aniso(N: vec3f, wi: vec3f, alpha_x: f32, alpha_y: f32, ior: f32, f0: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f, eval_reflection: bool, eval_transmission: bool) -> vec3f {
+  let cos_NI = dot(wi, N);
+  let rough = sqrt(sqrt(alpha_x * alpha_y));
+  var s: f32;
+  if (exponent < 0.0) {
+    let z = sqrt(abs((ior - 1.0) / (ior + 1.0)));
+    s = lookup_table_read_3D(rough, cos_NI, z, table_ggx_gen_schlick_ior_s(), 16, 16, 16);
+  } else {
+    let z = 1.0 / (0.2 * exponent + 1.0);
+    s = lookup_table_read_3D(rough, cos_NI, z, table_ggx_gen_schlick_s(), 16, 16, 16);
+  }
+  let F = f0 + s * (f90 - f0);
+  let reflectance = F * reflection_tint * f32(eval_reflection);
+  let transmittance = (vec3f(1.0) - F) * transmission_tint * f32(eval_transmission);
+  return reflectance + transmittance;
+}
+
+// kernel/closure/bsdf_microfacet.h:963-1000: bsdf_microfacet_setup_fresnel_generalized_schlick，各向异性版
+fn bsdf_microfacet_setup_fresnel_generalized_schlick_aniso(N: vec3f, wi: vec3f, alpha_x: f32, alpha_y: f32, ior: f32, f0_in: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f, preserve_energy: bool) -> GeneralizedSchlickSetup {
+  let f0 = saturate(f0_in);
+  var r = GeneralizedSchlickSetup(f0, 1.0, vec3f(1.0));
+  if (preserve_energy) {
+    var Fss = vec3f(1.0);
+    if (all(transmission_tint == vec3f(0.0))) {
+      var s: f32;
+      if (exponent < 0.0) {
+        let F0 = F0_from_ior(ior);
+        let Fss_real = fresnel_dielectric_Fss(ior);
+        s = saturate(inverse_lerp(F0, 1.0, Fss_real));
+      } else {
+        s = 2.0 / ((exponent + 3.0) * exponent + 2.0);
+      }
+      Fss = reflection_tint * (f0 + s * (f90 - f0));
+    } else {
+      Fss = transmission_tint;
+    }
+    let e = microfacet_ggx_preserve_energy_aniso(N, wi, alpha_x, alpha_y, Fss);
+    r.energy_scale = e.energy_scale;
+    r.weight = e.darkening;
+  }
+  return r;
+}
+
+// kernel/closure/bsdf_microfacet.h:687-776: bsdf_microfacet_eval<GGX>，反射、广义 Schlick、含各向异性分支
+fn bsdf_microfacet_eval_ggx_generalized_schlick_aniso(N: vec3f, T: vec3f, wi: vec3f, wo: vec3f, alpha_x: f32, alpha_y: f32, ior: f32, f0: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f) -> MicrofacetEval {
+  let zero = MicrofacetEval(vec3f(0.0), 0.0);
+  let cos_NI = dot(N, wi);
+  let cos_NO = dot(N, wo);
+
+  let is_transmission = (cos_NO < 0.0);
+
+  if ((cos_NI <= 0.0) || roughness_is_almost_specular(alpha_x, alpha_y) || is_transmission) {
+    return zero;
+  }
+
+  var H = wi + wo;
+  // 1/|H| 用 inverse_len，理由见 util.wgsl 与各向同性版
+  let inv_len_H = inverse_len(H);
+  H *= inv_len_H;
+
+  let cos_HI = dot(H, wi);
+  let reflectance = microfacet_fresnel_generalized_schlick(cos_HI, ior, f0, f90, exponent, reflection_tint, transmission_tint);
+
+  if (all(reflectance == vec3f(0.0))) {
+    return zero;
+  }
+
+  let cos_NH = dot(N, H);
+  var D: f32;
+  var lambdaI: f32;
+  var lambdaO: f32;
+
+  if (alpha_x == alpha_y) {
+    let alpha2 = alpha_x * alpha_y;
+    D = bsdf_D_ggx(alpha2, cos_NH);
+    lambdaI = bsdf_lambda_ggx(alpha2, cos_NI);
+    lambdaO = bsdf_lambda_ggx(alpha2, cos_NO);
+  } else {
+    let XY = make_orthonormals_tangent(N, T);
+    let local_H = vec3f(dot(XY.a, H), dot(XY.b, H), cos_NH);
+    let local_I = vec3f(dot(XY.a, wi), dot(XY.b, wi), cos_NI);
+    let local_O = vec3f(dot(XY.a, wo), dot(XY.b, wo), cos_NO);
+
+    D = bsdf_aniso_D_ggx(alpha_x, alpha_y, local_H);
+    lambdaI = bsdf_aniso_lambda_ggx(alpha_x, alpha_y, local_I);
+    lambdaO = bsdf_aniso_lambda_ggx(alpha_x, alpha_y, local_O);
+  }
+
+  let common_ = D / cos_NI * 0.25;
+
+  return MicrofacetEval(reflectance * common_ / (1.0 + lambdaO + lambdaI), common_ / (1.0 + lambdaI));
+}
+
+// kernel/closure/bsdf_microfacet.h:1106-1114: bsdf_microfacet_ggx_eval，各向异性版（广义 Schlick），求值乘 energy_scale，概率密度不乘
+fn bsdf_microfacet_ggx_eval_generalized_schlick_aniso(N: vec3f, T: vec3f, wi: vec3f, wo: vec3f, alpha_x: f32, alpha_y: f32, ior: f32, f0: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f, energy_scale: f32) -> MicrofacetEval {
+  let r = bsdf_microfacet_eval_ggx_generalized_schlick_aniso(N, T, wi, wo, alpha_x, alpha_y, ior, f0, f90, exponent, reflection_tint, transmission_tint);
+  return MicrofacetEval(energy_scale * r.eval, r.pdf);
+}
+
+// kernel/closure/bsdf_microfacet.h:778-921: bsdf_microfacet_sample<GGX>，反射、广义 Schlick、含各向异性分支
+fn bsdf_microfacet_sample_ggx_generalized_schlick_aniso(N: vec3f, T: vec3f, Ng: vec3f, wi: vec3f, alpha_x: f32, alpha_y: f32, ior: f32, f0: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f, rand: vec2f) -> MicrofacetSample {
+  let none = MicrofacetSample(LABEL_NONE, vec3f(0.0), vec3f(0.0), 0.0);
+  let cos_NI = dot(N, wi);
+  if (cos_NI <= 0.0) {
+    return none;
+  }
+
+  let m_singular = roughness_is_almost_specular(alpha_x, alpha_y);
+
+  var H: vec3f;
+  var local_H: vec3f;
+  var local_I: vec3f;
+  if (m_singular) {
+    H = N;
+  } else {
+    var XY: Orthonormals;
+    if (alpha_x == alpha_y) {
+      XY = make_orthonormals(N);
+    } else {
+      XY = make_orthonormals_tangent(N, T);
+    }
+    local_I = vec3f(dot(XY.a, wi), dot(XY.b, wi), cos_NI);
+    local_H = microfacet_ggx_sample_vndf(local_I, alpha_x, alpha_y, rand);
+    H = to_global(local_H, XY.a, XY.b, N);
+  }
+  let cos_HI = dot(H, wi);
+
+  let reflectance = microfacet_fresnel_generalized_schlick(cos_HI, ior, f0, f90, exponent, reflection_tint, transmission_tint);
+  if (all(reflectance == vec3f(0.0))) {
+    return none;
+  }
+
+  let wo = 2.0 * cos_HI * H - wi;
+
+  let cos_NO = dot(N, wo);
+  let cos_NgO = dot(Ng, wo);
+  if (cos_NgO < 0.0 || cos_NO < 0.0) {
+    return none;
+  }
+
+  var eval = reflectance;
+  var pdf = 1.0;
+
+  if (m_singular) {
+    pdf *= 1e6;
+    eval *= 1e6;
+  } else {
+    var D: f32;
+    var lambdaI: f32;
+    var lambdaO: f32;
+
+    if (alpha_x == alpha_y) {
+      let alpha2 = alpha_x * alpha_y;
+      let cos_NH = local_H.z;
+      D = bsdf_D_ggx(alpha2, cos_NH);
+      lambdaO = bsdf_lambda_ggx(alpha2, cos_NO);
+      lambdaI = bsdf_lambda_ggx(alpha2, cos_NI);
+    } else {
+      let local_O = 2.0 * cos_HI * local_H - local_I;
+      D = bsdf_aniso_D_ggx(alpha_x, alpha_y, local_H);
+      lambdaO = bsdf_aniso_lambda_ggx(alpha_x, alpha_y, local_O);
+      lambdaI = bsdf_aniso_lambda_ggx(alpha_x, alpha_y, local_I);
+    }
+
+    let common_ = D / cos_NI * 0.25;
+
+    pdf *= common_ / (1.0 + lambdaI);
+    eval *= common_ / (1.0 + lambdaI + lambdaO);
+  }
+
+  return MicrofacetSample(LABEL_REFLECT | select(LABEL_GLOSSY, LABEL_SINGULAR, m_singular), eval, wo, pdf);
+}
+
+// kernel/closure/bsdf_microfacet.h:1116-1131: bsdf_microfacet_ggx_sample，各向异性版（广义 Schlick），求值乘 energy_scale，概率密度不乘
+fn bsdf_microfacet_ggx_sample_generalized_schlick_aniso(N: vec3f, T: vec3f, Ng: vec3f, wi: vec3f, alpha_x: f32, alpha_y: f32, ior: f32, f0: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f, energy_scale: f32, rand: vec2f) -> MicrofacetSample {
+  var r = bsdf_microfacet_sample_ggx_generalized_schlick_aniso(N, T, Ng, wi, alpha_x, alpha_y, ior, f0, f90, exponent, reflection_tint, transmission_tint, rand);
+  r.eval *= energy_scale;
+  return r;
+}

@@ -411,8 +411,13 @@ pub struct GpuMaterial {
     /// 这个材质的图案节点在节点表（`Scene::patterns`）里的起点与个数；没有图案节点的是 0、0。
     pub pattern_first: u32,
     pub pattern_count: u32,
-    /// 第 20 到 25 格，预留，全 0。
-    pub reserved: [[f32; 4]; 6],
+    /// 第 20 格。各向异性（0 到 1，Cycles 原理化 BSDF 的 Anisotropic）与它的旋转（圈数，Anisotropic Rotation）；
+    /// 默认 0、0。z、w 预留，全 0。
+    pub anisotropic: f32,
+    pub anisotropic_rotation: f32,
+    pub reserved20: [f32; 2],
+    /// 第 21 到 25 格，预留，全 0。
+    pub reserved: [[f32; 4]; 5],
 }
 
 impl Default for GpuMaterial {
@@ -447,6 +452,9 @@ pub const SD_OBJECT_NEGATIVE_SCALE: u32 = 1 << 3;
 /// 材质记录 `flags` 的位（pathtrace.wgsl 里同名，库测试逐个比数值）。
 pub const MATERIAL_FLAG_MULTISCATTER: u32 = 1 << 0;
 pub const MATERIAL_FLAG_NO_LEGACY_FUNCTION: u32 = 1 << 1;
+/// 北冥：这个材质可能各向异性（参数 `anisotropic` 大于 0，或节点图接了 `anisotropic`）：节点图带切线。场景里有这样的材质时
+/// 内核编进各向异性的闭包（`gpu::F_ANISOTROPIC`）；着色器不读这一位。
+pub const MATERIAL_FLAG_ANISOTROPIC: u32 = 1 << 2;
 pub const MATERIAL_FLAG_CLASS_SHIFT: u32 = 8;
 pub const MATERIAL_FLAG_CLASS_MASK: u32 = 0xf << 8;
 pub const MATERIAL_CLASS_SURFACE: u32 = 0;

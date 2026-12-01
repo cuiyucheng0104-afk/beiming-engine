@@ -1,8 +1,8 @@
 {
   "schema": "beiming.core.freeze/1",
   "name": "核心帧源路径追踪内核的四样内部结构",
-  "version": "1.2.10",
-  "frozen": "2026-12-01",
+  "version": "1.2.11",
+  "frozen": "2026-12-02",
   "structures": [
     "材质记录",
     "光线负载",
@@ -36,12 +36,13 @@
     "F_PATTERN",
     "F_RECT_CAMERA",
     "F_MANY_LOCAL",
+    "F_ANISOTROPIC",
     "PATTERN_"
   ],
   "pinned": {
     "shaders/pathtrace.wgsl": {
       "structs": {
-        "Material": "149896d4e8ceaf915761db165bc70e77a881d10bc5d91e3affd9b9dba42d65e8",
+        "Material": "91d8fcd4626e146e2079d0365031c0c60e22355be2e7840d0a6fdab5e562a52c",
         "KernelIntegrator": "2367e5f3cf51884191a931ed744238213fffc32e88235836bbb0c08fb95165fd",
         "KernelFilm": "809a1aac9bc0884be662ee7f1e7a61b423f4ffdb4f73b0b1d9d683d13d88f721",
         "KernelFilterTable": "42be0a2c684596eafd6ff4ef733c94b59d184d95276d670b54b003cb4b2b1487",
@@ -71,7 +72,9 @@
         "PATTERN_MIX": "u32 = 4u",
         "PATTERN_VALUES": "u32 = 8u",
         "F_RECT_CAMERA": "u32 = 1073741824u",
-        "F_MANY_LOCAL": "u32 = 67108864u"
+        "F_MANY_LOCAL": "u32 = 67108864u",
+        "F_ANISOTROPIC": "u32 = 2147483648u",
+        "MATERIAL_FLAG_ANISOTROPIC": "u32 = 1u << 2u"
       },
       "functions": {
         "object_ext_at": "(object: u32) -> ObjectExt"
@@ -79,9 +82,9 @@
     },
     "shaders/shader.wgsl": {
       "structs": {
-        "Closure": "bb4ade1495043f3c6a026caa1ff2d71f1f8940fff19d840bee2eb16544dbf9d8",
+        "Closure": "3dc086b2310c003ccc131f3685b8c5827851ca4b2890d7a97e562f0a5087f082",
         "ShadingPoint": "39c54b44697574647dfd7e908efdf020cf593bf6b4a30b9e29189dffae9b6089",
-        "ShaderInputs": "7b291d44572267c392da59949e57ae3a614e0d3cbea7a0af4aecbe93794c251c"
+        "ShaderInputs": "553d35d123e523cdcf028fe7f387fdf47acaf96d368c5995b8ba191d80d2860b"
       },
       "constants": {
         "CLOSURE_NONE": "u32 = 0u",

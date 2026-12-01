@@ -1251,3 +1251,183 @@ FUNCTIONS.push(
     negatives: [{ from: 'blend = min(max(blend, 0.0), 1.0 - 1e-5);', to: 'blend = min(max(blend, 0.0), 1.0 - 1e-4);', why: 'blend 的上限夹错' }] }),
   svm('svm_geometry_normal', [['N', 'dir', [-1, 1]]], 3, 0),
 );
+
+// ------------------------------------------------------------------------------------------------
+// 各向异性 GGX 闭包（F82 与广义 Schlick，无薄膜、纯反射）、切线正交基/旋转/原理化各向异性参数、切线节点（径向三轴）。
+// N 在整个球面上任意取，T 非零、非单位、与 N 夹角至少 0.2 弧度（远离平行奇点）；alpha_x、alpha_y 85% 独立对数均匀取、
+// 15% 相等以覆盖各向同性分支；求值里 wi 余弦 ≥ 0.05、wo 85% 在上半球（余弦 ≥ 0.02）、15% 在下半球（≤ −0.02，反射闭包拒掉）。
+// 采样的贴地排除规则只看标准答案与输入法线 N（不碰被测输出），带 skipMax 与把有效样本 wo 置零的负对照。
+function nonParallelTangent(next, N, X, Y) {
+  return mul(tilted(N, X, Y, linU(next, [0.2, Math.PI - 0.2]), 2 * Math.PI * next()), logU(next, [0.3, 3]));
+}
+function anisoAlphas(next, range) {
+  const ax = logU(next, range);
+  return next() < 0.15 ? [ax, ax] : [ax, logU(next, range)];
+}
+function anisoFrame(next, range) {
+  const [X, Y] = rotation(next), N = crs(X, Y);
+  const T = nonParallelTangent(next, N, X, Y);
+  const wi = tilted(N, X, Y, Math.acos(linU(next, [0.05, 1])), 2 * Math.PI * next());
+  const [alpha_x, alpha_y] = anisoAlphas(next, range);
+  return { N, T, wi, alpha_x, alpha_y, X, Y };
+}
+function anisoEvalBase(next, range) {
+  const f = anisoFrame(next, range);
+  const cosO = next() < 0.15 ? linU(next, [-0.2, -0.02]) : linU(next, [0.02, 1]);
+  const wo = tilted(f.N, f.X, f.Y, Math.acos(cosO), 2 * Math.PI * next());
+  return { N: f.N, T: f.T, wi: f.wi, wo, alpha_x: f.alpha_x, alpha_y: f.alpha_y };
+}
+function anisoSampleBase(next, range, randRange) {
+  const f = anisoFrame(next, range);
+  const Ng = tilted(f.N, f.X, f.Y, Math.acos(linU(next, NDIR)), 2 * Math.PI * next());
+  return { N: f.N, T: f.T, Ng, wi: f.wi, alpha_x: f.alpha_x, alpha_y: f.alpha_y, rand: [linU(next, randRange), linU(next, randRange)] };
+}
+const gsParams = (next, fMin = 0) => ({
+  ior: logU(next, IOR), f0: v3(next, fMin, 1), f90: v3(next, fMin, 1),
+  exponent: linU(next, NEG_EXP), reflection_tint: v3(next, fMin, 1), transmission_tint: v3(next, 0, 1),
+});
+const f82Params = next => ({ f0: v3(next, 0, 1), b: v3(next, 0, 4) });
+const ANISO_EVAL_F82_IN = [['N', 'dir'], ['T', 'vec3f'], ['wi', 'dir'], ['wo', 'dir'], ['alpha_x', 'f32'], ['alpha_y', 'f32'], ['f0', 'vec3f'], ['b', 'vec3f']];
+const ANISO_SAMPLE_F82_IN = [['N', 'dir'], ['T', 'vec3f'], ['Ng', 'dir'], ['wi', 'dir'], ['alpha_x', 'f32'], ['alpha_y', 'f32'], ['f0', 'vec3f'], ['b', 'vec3f']];
+const ANISO_GS_FIELDS = [['ior', 'f32'], ['f0', 'vec3f'], ['f90', 'vec3f'], ['exponent', 'f32'], ['reflection_tint', 'vec3f'], ['transmission_tint', 'vec3f']];
+const ANISO_EVAL_GS_IN = [['N', 'dir'], ['T', 'vec3f'], ['wi', 'dir'], ['wo', 'dir'], ['alpha_x', 'f32'], ['alpha_y', 'f32'], ...ANISO_GS_FIELDS];
+const ANISO_SAMPLE_GS_IN = [['N', 'dir'], ['T', 'vec3f'], ['Ng', 'dir'], ['wi', 'dir'], ['alpha_x', 'f32'], ['alpha_y', 'f32'], ...ANISO_GS_FIELDS];
+const ANISO_BRANCH = i => (i[12] === i[13] ? '各向同性' : '各向异性');
+// 贴地出射排除：只看标准答案与输入法线 N（i[0..2]），不看被测输出
+const GRAZING_ANISO = (ref, test, i) => ref[0] !== 0 && (i[0] * ref[4] + i[1] * ref[5] + i[2] * ref[6]) < 1e-2;
+// 任意 N 与 T 下采样方向经过正交基构造、to_global 与反射减法，【实测】2026-12-02 苹果 M5 Pro 100 万组所需 abs 最大 7.58e-6，取 4e-5（留逾 2.5 倍余量）
+const SAMPLE_ANISO_ABS = 4e-5;
+const sampleAnisoAbs = (evalAbs = 0) => absFor(SAMPLE_OUT, { eval: evalAbs, wo: SAMPLE_ANISO_ABS });
+const woZeroedVec = (fn, params, args) => ({
+  from: `fn ${fn}(${params}) -> MicrofacetSample {`,
+  to: `fn ${fn}(${params}) -> MicrofacetSample {\n  var r = ${fn}_raw(${args});\n  r.wo = select(r.wo, vec3f(0.0), r.label != LABEL_NONE);\n  return r;\n}\nfn ${fn}_raw(${params}) -> MicrofacetSample {`,
+  why: '有效样本的出射方向 wo 置零',
+});
+const F82_ANISO_SAMPLE_ZERO = woZeroedVec('bsdf_microfacet_sample_ggx_aniso', 'N: vec3f, T: vec3f, Ng: vec3f, wi: vec3f, alpha_x: f32, alpha_y: f32, f0: vec3f, b: vec3f, rand: vec2f', 'N, T, Ng, wi, alpha_x, alpha_y, f0, b, rand');
+const GS_ANISO_SAMPLE_ZERO = woZeroedVec('bsdf_microfacet_sample_ggx_generalized_schlick_aniso', 'N: vec3f, T: vec3f, Ng: vec3f, wi: vec3f, alpha_x: f32, alpha_y: f32, ior: f32, f0: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f, rand: vec2f', 'N, T, Ng, wi, alpha_x, alpha_y, ior, f0, f90, exponent, reflection_tint, transmission_tint, rand');
+const reflectionOnlyAniso = (name, exponent) => entry(name, [['N', 'dir'], ['wi', 'dir'], ['alpha_x', 'f32'], ['alpha_y', 'f32'], ...ANISO_GS_FIELDS], { f0: 3, energy_scale: 1, weight: 3 }, 4 * ULP1, {
+  wgsl: 'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso', ref: 'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso',
+  call: a => `bsdf_microfacet_setup_fresnel_generalized_schlick_aniso(${a.join(', ')}, true)`,
+  gen: next => ({ N: dirIn(next, NDIR), wi: dirIn(next, HEMI), alpha_x: logU(next, ALPHA), alpha_y: logU(next, ALPHA), ior: logU(next, IOR), f0: v3(next, 0, 1), f90: v3(next, 0, 1), exponent: linU(next, exponent), reflection_tint: v3(next, 0, 1), transmission_tint: [0, 0, 0] }),
+});
+
+/** 切线节点（径向）：生成良态可逆 3×3 逆转置矩阵（旋转 + 非均匀缩放 + 剪切 + 负缩放）、离开径向轴 ≥ 0.05 的 generated，以及与变换后切线夹角不小于 0.15 弧度的法线 N */
+function tangentRadialGen(axis) {
+  return next => {
+    const [u1, v1] = rotation(next), R1 = [u1, v1, crs(u1, v1)];
+    const [u2, v2] = rotation(next), R2 = [u2, v2, crs(u2, v2)];
+    const s = [0, 1, 2].map(() => (next() < 0.25 ? -1 : 1) * logU(next, [0.25, 4]));
+    const rows = [0, 1, 2].map(r => [0, 1, 2].map(c => R1[0][r] * s[0] * R2[0][c] + R1[1][r] * s[1] * R2[1][c] + R1[2][r] * s[2] * R2[2][c]));
+    let generated, radial;
+    for (;;) {
+      generated = v3(next, -0.5, 1.5);
+      radial = axis === 0 ? [0, -(generated[2] - 0.5), generated[1] - 0.5]
+        : axis === 1 ? [-(generated[2] - 0.5), 0, generated[0] - 0.5]
+          : [-(generated[1] - 0.5), generated[0] - 0.5, 0];
+      if (Math.hypot(...radial) >= 0.05) break;
+    }
+    const tr = rows.map(row => dot3(row, radial)), tl = Math.hypot(...tr), tw = mul(tr, 1 / tl);
+    let N;
+    for (;;) {
+      N = dirIn(next, [-1, 1]);
+      if (Math.hypot(...crs(tw, N)) >= 0.15) break;
+    }
+    return { generated, n0: rows[0], n1: rows[1], n2: rows[2], N };
+  };
+}
+const TANGENT_IN = [['generated', 'vec3f'], ['n0', 'vec3f'], ['n1', 'vec3f'], ['n2', 'vec3f'], ['N', 'dir']];
+
+FUNCTIONS.push(
+  // util.wgsl：正交切线基、绕轴旋转、原理化各向异性参数
+  entry('make_orthonormals_tangent', [['N', 'dir'], ['T', 'vec3f']], { a: 3, b: 3 }, 16 * ULP1, {
+    file: APACHE,
+    gen: next => { const [X, Y] = rotation(next), N = crs(X, Y); return { N, T: nonParallelTangent(next, N, X, Y) }; },
+  }),
+  entry('rotate_around_axis', [['p', 'vec3f', [-2, 2]], ['axis', 'dir', [-1, 1]], ['angle', 'f32', [-2 * Math.PI, 2 * Math.PI]]], 3, 32 * ULP1, { file: APACHE }),
+  entry('principled_anisotropy', [['roughness', 'f32'], ['anisotropic', 'f32'], ['anisotropic_rotation', 'f32'], ['T', 'vec3f'], ['N', 'dir']], { alpha_x: 1, alpha_y: 1, T: 3 }, absFor({ alpha_x: 1, alpha_y: 1, T: 3 }, { T: 32 * ULP1 }), {
+    file: APACHE,
+    gen: next => {
+      const [X, Y] = rotation(next), N = crs(X, Y);
+      const T = nonParallelTangent(next, N, X, Y);
+      const roughness = linU(next, [0, 1]);
+      const anisotropic = next() < 0.15 ? 0 : linU(next, [1e-4, 1]);
+      const anisotropic_rotation = next() < 0.2 ? 0 : linU(next, [-1, 1]);
+      return { roughness, anisotropic, anisotropic_rotation, T, N };
+    },
+    branch: i => (i[1] === 0 ? '各向同性' : i[2] === 0 ? '各向异性·无旋转' : '各向异性·旋转'),
+  }),
+  // microfacet.wgsl：各向异性 GGX 能量补偿、建立、反照率估计、求值与采样（F82 与广义 Schlick）
+  entry('microfacet_ggx_preserve_energy_aniso', [['N', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha_x', 'f32', ALPHA], ['alpha_y', 'f32', ALPHA], ['Fss', 'vec3f', UNIT]], { energy_scale: 1, darkening: 3 }),
+  entry('bsdf_microfacet_setup_fresnel_f82_tint_aniso', [['N', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha_x', 'f32', ALPHA], ['alpha_y', 'f32', ALPHA], ['f0', 'vec3f', F0], ['f82_tint', 'vec3f', UNIT]], { b: 3, energy_scale: 1, weight: 3 }, 0, {
+    call: a => `bsdf_microfacet_setup_fresnel_f82_tint_aniso(${a.join(', ')}, true)`,
+  }),
+  entry('bsdf_microfacet_setup_fresnel_f82_tint_aniso_plain', [['N', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha_x', 'f32', ALPHA], ['alpha_y', 'f32', ALPHA], ['f0', 'vec3f', F0], ['f82_tint', 'vec3f', UNIT]], { b: 3, energy_scale: 1, weight: 3 }, 0, {
+    wgsl: 'bsdf_microfacet_setup_fresnel_f82_tint_aniso', call: a => `bsdf_microfacet_setup_fresnel_f82_tint_aniso(${a.join(', ')}, false)`,
+  }),
+  entry('bsdf_microfacet_estimate_albedo_f82_tint_aniso', [['N', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha_x', 'f32', ALPHA], ['alpha_y', 'f32', ALPHA], ['f0', 'vec3f', UNIT]], 3, 0, {
+    call: a => `bsdf_microfacet_estimate_albedo_f82_tint_aniso(${a.join(', ')}, true)`,
+  }),
+  entry('bsdf_microfacet_eval_ggx_aniso', ANISO_EVAL_F82_IN, EVAL_OUT, 0, {
+    gen: next => ({ ...anisoEvalBase(next, ALPHA_CLOSURE), ...f82Params(next) }),
+    branch: ANISO_BRANCH,
+  }),
+  entry('bsdf_microfacet_eval_ggx_aniso_singular', ANISO_EVAL_F82_IN, EVAL_OUT, 0, {
+    wgsl: 'bsdf_microfacet_eval_ggx_aniso', ref: 'bsdf_microfacet_eval_ggx_aniso',
+    gen: next => ({ ...anisoEvalBase(next, ALPHA_SINGULAR), ...f82Params(next) }),
+  }),
+  entry('bsdf_microfacet_ggx_eval_aniso', [...ANISO_EVAL_F82_IN, ['energy_scale', 'f32']], EVAL_OUT, 0, {
+    gen: next => ({ ...anisoEvalBase(next, ALPHA_CLOSURE), ...f82Params(next), energy_scale: linU(next, [1, 2]) }),
+    branch: ANISO_BRANCH,
+  }),
+  entry('bsdf_microfacet_sample_ggx_aniso', [...ANISO_SAMPLE_F82_IN, ['rand', 'vec2f']], SAMPLE_OUT, SAMPLE_ANISO_ABS, {
+    gen: next => ({ ...anisoSampleBase(next, ALPHA_CLOSURE, RAND), ...f82Params(next) }),
+    branch: ANISO_BRANCH, skip: GRAZING_ANISO, skipMax: GRAZING_MAX, negatives: [F82_ANISO_SAMPLE_ZERO], diagAbs: sampleAnisoAbs(),
+  }),
+  entry('bsdf_microfacet_sample_ggx_aniso_singular', [...ANISO_SAMPLE_F82_IN, ['rand', 'vec2f']], SAMPLE_OUT, 8 * ULP1, {
+    wgsl: 'bsdf_microfacet_sample_ggx_aniso', ref: 'bsdf_microfacet_sample_ggx_aniso',
+    gen: next => ({ ...anisoSampleBase(next, ALPHA_SINGULAR, UNIT), ...f82Params(next) }),
+  }),
+  entry('bsdf_microfacet_ggx_sample_aniso', [...ANISO_SAMPLE_F82_IN, ['energy_scale', 'f32'], ['rand', 'vec2f']], SAMPLE_OUT, SAMPLE_ANISO_ABS, {
+    gen: next => ({ ...anisoSampleBase(next, ALPHA_CLOSURE, RAND), ...f82Params(next), energy_scale: linU(next, [1, 2]) }),
+    branch: ANISO_BRANCH, skip: GRAZING_ANISO, skipMax: GRAZING_MAX, negatives: [F82_ANISO_SAMPLE_ZERO], diagAbs: sampleAnisoAbs(),
+  }),
+  entry('bsdf_microfacet_estimate_albedo_generalized_schlick_aniso', [['N', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha_x', 'f32', ALPHA], ['alpha_y', 'f32', ALPHA], ...GS_IN], 3, 4 * ULP1, {
+    call: a => `bsdf_microfacet_estimate_albedo_generalized_schlick_aniso(${a.join(', ')}, true, true)`,
+  }),
+  entry('bsdf_microfacet_setup_fresnel_generalized_schlick_aniso', [['N', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha_x', 'f32', ALPHA], ['alpha_y', 'f32', ALPHA], ...GS_IN], { f0: 3, energy_scale: 1, weight: 3 }, 4 * ULP1, {
+    call: a => `bsdf_microfacet_setup_fresnel_generalized_schlick_aniso(${a.join(', ')}, true)`,
+  }),
+  reflectionOnlyAniso('bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_reflection', NEG_EXP),
+  reflectionOnlyAniso('bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_reflection_regular', [0.5, 8]),
+  entry('bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_plain', [['N', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha_x', 'f32', ALPHA], ['alpha_y', 'f32', ALPHA], ['ior', 'f32', IOR], ['f0', 'vec3f', [-0.1, 1.1]], ['f90', 'vec3f', UNIT], ['exponent', 'f32', NEG_EXP], ['reflection_tint', 'vec3f', UNIT], ['transmission_tint', 'vec3f', UNIT]], { f0: 3, energy_scale: 1, weight: 3 }, 0, {
+    wgsl: 'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso', call: a => `bsdf_microfacet_setup_fresnel_generalized_schlick_aniso(${a.join(', ')}, false)`,
+  }),
+  entry('bsdf_microfacet_eval_ggx_generalized_schlick_aniso', ANISO_EVAL_GS_IN, EVAL_OUT, 4 * ULP1, {
+    gen: next => ({ ...anisoEvalBase(next, ALPHA_CLOSURE), ...gsParams(next) }),
+    branch: ANISO_BRANCH,
+  }),
+  entry('bsdf_microfacet_eval_ggx_generalized_schlick_aniso_singular', ANISO_EVAL_GS_IN, EVAL_OUT, 0, {
+    wgsl: 'bsdf_microfacet_eval_ggx_generalized_schlick_aniso', ref: 'bsdf_microfacet_eval_ggx_generalized_schlick_aniso',
+    gen: next => ({ ...anisoEvalBase(next, ALPHA_SINGULAR), ...gsParams(next) }),
+  }),
+  entry('bsdf_microfacet_ggx_eval_generalized_schlick_aniso', [...ANISO_EVAL_GS_IN, ['energy_scale', 'f32']], EVAL_OUT, 4 * ULP1, {
+    gen: next => ({ ...anisoEvalBase(next, ALPHA_CLOSURE), ...gsParams(next), energy_scale: linU(next, [1, 2]) }),
+    branch: ANISO_BRANCH,
+  }),
+  entry('bsdf_microfacet_sample_ggx_generalized_schlick_aniso', [...ANISO_SAMPLE_GS_IN, ['rand', 'vec2f']], SAMPLE_OUT, SAMPLE_ANISO_ABS, {
+    gen: next => ({ ...anisoSampleBase(next, ALPHA_CLOSURE, RAND), ...gsParams(next) }),
+    branch: ANISO_BRANCH, skip: GRAZING_ANISO, skipMax: GRAZING_MAX, negatives: [GS_ANISO_SAMPLE_ZERO], diagAbs: sampleAnisoAbs(4 * ULP1),
+  }),
+  entry('bsdf_microfacet_sample_ggx_generalized_schlick_aniso_singular', [...ANISO_SAMPLE_GS_IN, ['rand', 'vec2f']], SAMPLE_OUT, 8 * ULP1, {
+    wgsl: 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso', ref: 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso',
+    gen: next => ({ ...anisoSampleBase(next, ALPHA_SINGULAR, UNIT), ...gsParams(next, 0.01) }),
+  }),
+  entry('bsdf_microfacet_ggx_sample_generalized_schlick_aniso', [...ANISO_SAMPLE_GS_IN, ['energy_scale', 'f32'], ['rand', 'vec2f']], SAMPLE_OUT, SAMPLE_ANISO_ABS, {
+    gen: next => ({ ...anisoSampleBase(next, ALPHA_CLOSURE, RAND), ...gsParams(next), energy_scale: linU(next, [1, 2]) }),
+    branch: ANISO_BRANCH, skip: GRAZING_ANISO, skipMax: GRAZING_MAX, negatives: [GS_ANISO_SAMPLE_ZERO], diagAbs: sampleAnisoAbs(4 * ULP1),
+  }),
+  // svm.wgsl：切线节点（径向 X / Y / Z 三轴）
+  ...[['x', 0], ['y', 1], ['z', 2]].map(([axisName, axisCode]) => svm(`svm_node_tangent_radial_${axisName}`, TANGENT_IN, 3, 16 * ULP1, {
+    wgsl: 'svm_node_tangent_radial', call: a => `svm_node_tangent_radial(${axisCode}u, ${a.join(', ')})`, gen: tangentRadialGen(axisCode),
+  })),
+);

@@ -711,3 +711,27 @@ fn svm_node_set_bump(normal_in: vec3f, Ng: vec3f, dP_compact: f32, h_c: f32, h_x
   }
   return normalize_ccl(strength * normal_out + (1.0 - strength) * normal_in);
 }
+
+// ------------------------------------------------------------------------------------------------
+// 切线节点（径向）
+
+// kernel/svm/types.h:380: NodeTangentAxis
+const NODE_TANGENT_AXIS_X: u32 = 0u;
+const NODE_TANGENT_AXIS_Y: u32 = 1u;
+const NODE_TANGENT_AXIS_Z: u32 = 2u;
+
+// kernel/svm/tex_coord.h:345-417: svm_node_tangent 的 RADIAL 一支（kernel/geom/object.h:201-216 object_normal_transform）。
+// n0、n1、n2 是逆转置矩阵的三行，第 i 分量 dot(n_i, t) 对应 Cycles 的 transform_direction_transposed(&itfm, t)；
+// N 是着色法线（sd->N）。
+fn svm_node_tangent_radial(axis: u32, generated: vec3f, n0: vec3f, n1: vec3f, n2: vec3f, N: vec3f) -> vec3f {
+  var tangent: vec3f;
+  if (axis == NODE_TANGENT_AXIS_X) {
+    tangent = vec3f(0.0, -(generated.z - 0.5), generated.y - 0.5);
+  } else if (axis == NODE_TANGENT_AXIS_Y) {
+    tangent = vec3f(-(generated.z - 0.5), 0.0, generated.x - 0.5);
+  } else {
+    tangent = vec3f(-(generated.y - 0.5), generated.x - 0.5, 0.0);
+  }
+  tangent = normalize_ccl(vec3f(dot(n0, tangent), dot(n1, tangent), dot(n2, tangent)));
+  return cross(N, normalize_ccl(cross(tangent, N)));
+}

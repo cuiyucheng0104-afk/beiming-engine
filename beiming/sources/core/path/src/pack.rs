@@ -220,8 +220,10 @@ fn rel_path(v: &Value, at: &str, ext: &str) -> R<String> {
 
 // ------------------------------------------------------------------------------------------ 读出来的包
 
-/// 材质参数（参数登记表：`baseColor`、`metallic`、`roughness`，可选的 `emissionColor`、`emissionStrength`）；`mix` 的 `set` 只列其中几个。
+/// 材质参数（参数登记表：`baseColor`、`metallic`、`roughness`，可选的 `emissionColor`、`emissionStrength`、`specularIorLevel`、
+/// `anisotropic`、`anisotropicRotation`）；`mix` 的 `set` 只列其中几个。
 /// 自发光两项在 `world_at` 里进内核材质的发光量（发光面不做直接光采样）；`mix` 节点改这两项的那一支不求值（`pattern_table` 只编底色、金属度、粗糙度）。
+/// 高光等级与各向异性的三项由 `build` 写进材质记录（`material_record`）；`mix` 的 `set` 不收这三项（读入时报不支持）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Params {
     pub base_color: Option<[f64; 3]>,
@@ -229,6 +231,31 @@ pub struct Params {
     pub roughness: Option<f64>,
     pub emission_color: Option<[f64; 3]>,
     pub emission_strength: Option<f64>,
+    pub specular_ior_level: Option<f64>,
+    pub anisotropic: Option<f64>,
+    pub anisotropic_rotation: Option<f64>,
+}
+
+/// 这个材质会不会各向异性：参数 `anisotropic` 大于 0，或节点图接了 `anisotropic`（场景包契约 3.5：这时节点图必须接 `tangent`）。
+pub fn anisotropic(m: &Material) -> bool {
+    m.params.anisotropic.is_some_and(|a| a > 0.0) || m.graph.as_ref().is_some_and(|g| g.outputs.contains_key("anisotropic"))
+}
+
+/// 场景包材质的参数里材质记录另写的几格（`world_at` 经场景描述建出的记录上再写）：高光等级、各向异性、旋转与
+/// `MATERIAL_FLAG_ANISOTROPIC`。三项都不写时记录不动，与加这三项之前逐位相同。
+pub fn material_record(g: &mut scene::GpuMaterial, m: &Material) {
+    if let Some(level) = m.params.specular_ior_level {
+        g.specular_ior_level = level as f32;
+    }
+    if let Some(a) = m.params.anisotropic {
+        g.anisotropic = a as f32;
+    }
+    if let Some(r) = m.params.anisotropic_rotation {
+        g.anisotropic_rotation = r as f32;
+    }
+    if anisotropic(m) {
+        g.flags |= scene::MATERIAL_FLAG_ANISOTROPIC;
+    }
 }
 
 /// 发光面要不要做直接光采样。场景包材质有自发光时不做：照 Cycles 材质的 emission_sampling = NONE，不进灯的列表，只在相机射线或
@@ -698,9 +725,15 @@ fn table(v: &Value, at: &str) -> R<Table> {
 
 fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
     let o = object(v, at)?;
-    only(o, at, &["baseColor", "metallic", "roughness", "emissionColor", "emissionStrength"])?;
+    only(o, at, &["baseColor", "metallic", "roughness", "emissionColor", "emissionStrength", "specularIorLevel", "anisotropic", "anisotropicRotation"])?;
     if min_one && o.is_empty() {
         return Err(bad(at, "至少要有 1 个参数"));
+    }
+    // `mix` 的 set（min_one）：图案节点只混底色、金属度、粗糙度（与两项自发光，见 Params），高光等级与各向异性混不了，不丢、报不支持
+    if min_one {
+        if let Some(k) = ["specularIorLevel", "anisotropic", "anisotropicRotation"].into_iter().find(|k| o.contains_key(*k)) {
+            return Err(fail(UNSUPPORTED, &join(at, k), format!("图案节点 mix 混不了 {k}，内核不求值这一项")));
+        }
     }
     Ok(Params {
         base_color: o.get("baseColor").map(|c| rgb(c, &join(at, "baseColor"), true)).transpose()?,
@@ -708,6 +741,9 @@ fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
         roughness: o.get("roughness").map(|x| unit(x, &join(at, "roughness"))).transpose()?,
         emission_color: o.get("emissionColor").map(|c| rgb(c, &join(at, "emissionColor"), false)).transpose()?,
         emission_strength: o.get("emissionStrength").map(|x| non_negative(x, &join(at, "emissionStrength"))).transpose()?,
+        specular_ior_level: o.get("specularIorLevel").map(|x| non_negative(x, &join(at, "specularIorLevel"))).transpose()?,
+        anisotropic: o.get("anisotropic").map(|x| unit(x, &join(at, "anisotropic"))).transpose()?,
+        anisotropic_rotation: o.get("anisotropicRotation").map(|x| unit(x, &join(at, "anisotropicRotation"))).transpose()?,
     })
 }
 
@@ -779,7 +815,14 @@ fn material(v: &Value, at: &str) -> R<Material> {
         Some(g) => Some(crate::nodegraph::Graph::parse(g, &join(at, "graph"))?),
         None => None,
     };
-    Ok(Material { name, params: p, pattern, graph })
+    let m = Material { name, params: p, pattern, graph };
+    // 各向异性要切线（契约 3.5）：Cycles 的原理化 BSDF 在各向异性不为 0 时总有切线（没接线时自动接几何节点的切线），
+    // 场景包写不出那个缺省的切线，由导出器补成节点图；没接 tangent 就读不出 Cycles 的样子，报不支持，不退回各向同性
+    if anisotropic(&m) && !m.graph.as_ref().is_some_and(|g| g.outputs.contains_key("tangent")) {
+        let where_ = if m.graph.as_ref().is_some_and(|g| g.outputs.contains_key("anisotropic")) { join(&join(at, "graph"), "outputs") } else { join(&join(at, "params"), "anisotropic") };
+        return Err(fail(UNSUPPORTED, &where_, format!("材质 {} 各向异性，节点图却没接 tangent：内核不猜切线", m.name)));
+    }
+    Ok(m)
 }
 
 fn pattern_node(v: &Value, at: &str) -> R<Node> {
@@ -1558,6 +1601,12 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
             sc.patterns.extend(t);
         }
     }
+    // 高光等级、各向异性、旋转（场景描述里没有这几项，建好记录之后另写）
+    for (i, m) in p.materials.iter().enumerate() {
+        if let Some(&slot) = sc.retained.materials.get(&(1 + i as u32)) {
+            material_record(&mut sc.materials[slot as usize], m);
+        }
+    }
     // 节点图：每个带节点图的材质编成一段函数体，连同材质记录的下标交给内核（gpu.rs `Kernel::new`）
     for (i, m) in p.materials.iter().enumerate() {
         let Some(g) = &m.graph else { continue };
@@ -1643,8 +1692,9 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
         // 不是时：建场景时就摊平在世界空间里的（发光材质、关了实例化）拿不到矩阵，报错；共用网格的，硬件求交对，软件求交时
         // 实例同样被摊平（lib.rs `prepare`），记下来由 `check_traversal` 在渲染前报
         let mat = &p.materials[r[1] as usize];
-        if drawn && mat.graph.as_ref().is_some_and(|g| g.nodes.iter().any(|n| n.kind == "texture_coordinate")) && p.frames_instances.row(k, i) != &Mat4::IDENTITY.to_cols_array()[..] {
-            let what = format!("材质 {} 的节点图用了物体坐标，实例 {}（第 {i} 行）的矩阵不是单位阵", mat.name, p.names[i]);
+        // 切线节点（tangent）同样：切线从物体空间经实例的逆转置换到世界空间
+        if drawn && mat.graph.as_ref().is_some_and(|g| g.nodes.iter().any(|n| n.kind == "texture_coordinate" || n.kind == "tangent")) && p.frames_instances.row(k, i) != &Mat4::IDENTITY.to_cols_array()[..] {
+            let what = format!("材质 {} 的节点图用了物体坐标或切线，实例 {}（第 {i} 行）的矩阵不是单位阵", mat.name, p.names[i]);
             if !sc.retained.instanced(id).is_some_and(|ip| ip.mesh.is_some()) {
                 return Err(fail(UNSUPPORTED, &format!("materials[{}].graph", r[1]), format!("{what}，而内核建场景时把它摊平在世界空间里（发光材质，或关了实例化），拿不到实例的矩阵")).into());
             }
@@ -1962,6 +2012,59 @@ mod tests {
         assert!(!samples_emission(&parse_manifest(&v).unwrap()));
     }
 
+    #[test]
+    fn specular_anisotropic_and_tangent_params_are_read_and_checked() {
+        // 1. 高光等级：非负即收，缺省是 0.5；负值报 BAD_VALUE；mix.set 不支持
+        let mut v = manifest();
+        v["materials"][0]["params"]["specularIorLevel"] = json!(2.5);
+        let p = parse_manifest(&v).unwrap();
+        assert_eq!(p.materials[0].params.specular_ior_level, Some(2.5));
+        assert_eq!(err_of(|v| v["materials"][0]["params"]["specularIorLevel"] = json!(-0.1)).code, BAD_VALUE);
+        assert_eq!(err_of(|v| v["materials"][0]["pattern"][1]["set"]["specularIorLevel"] = json!(0.2)).code, UNSUPPORTED);
+        assert_eq!(err_of(|v| v["materials"][0]["pattern"][1]["set"]["anisotropic"] = json!(0.5)).code, UNSUPPORTED);
+        assert_eq!(err_of(|v| v["materials"][0]["pattern"][1]["set"]["anisotropicRotation"] = json!(0.25)).code, UNSUPPORTED);
+
+        // 2. 各向异性必须带 graph.outputs.tangent：没图或图里没接 tangent 都报 UNSUPPORTED；anisotropic == 0 允许不带
+        let mut v0 = manifest();
+        v0["materials"][0]["params"]["anisotropic"] = json!(0.0);
+        assert!(parse_manifest(&v0).is_ok());
+        assert_eq!(err_of(|v| v["materials"][0]["params"]["anisotropic"] = json!(0.5)).code, UNSUPPORTED);
+        assert_eq!(err_of(|v| v["materials"][0]["params"]["anisotropic"] = json!(1.2)).code, BAD_VALUE);
+        assert_eq!(err_of(|v| v["materials"][0]["params"]["anisotropicRotation"] = json!(-0.1)).code, BAD_VALUE);
+
+        let no_tan_graph = json!({
+            "nodes": [{ "id": "a", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 0.4, "b": 0.2, "c": 0.0 } }],
+            "outputs": { "anisotropic": { "node": "a", "output": "value" } }
+        });
+        let e = err_of(|v| {
+            v["materials"][0].as_object_mut().unwrap().remove("pattern");
+            v["materials"][0]["graph"] = no_tan_graph;
+        });
+        assert_eq!((e.code, e.at.as_str()), (UNSUPPORTED, "materials[0].graph.outputs"));
+
+        // 3. 带 tangent 输出的材质读入成功；material_record 写进对应格子与 MATERIAL_FLAG_ANISOTROPIC，建场景开 F_ANISOTROPIC
+        let tan_graph = crate::nodegraph::tests::anisotropic();
+        let mut va = manifest();
+        va["materials"][0].as_object_mut().unwrap().remove("pattern");
+        va["materials"][0]["params"]["specularIorLevel"] = json!(0.8);
+        va["materials"][0]["params"]["anisotropic"] = json!(0.75);
+        va["materials"][0]["params"]["anisotropicRotation"] = json!(0.25);
+        va["materials"][0]["graph"] = tan_graph;
+        let pa = parse_manifest(&va).unwrap();
+        assert_eq!(pa.materials[0].params.anisotropic, Some(0.75));
+        assert_eq!(pa.materials[0].params.anisotropic_rotation, Some(0.25));
+        let mut gm = scene::GpuMaterial::default();
+        material_record(&mut gm, &pa.materials[0]);
+        assert_eq!((gm.specular_ior_level, gm.anisotropic, gm.anisotropic_rotation), (0.8, 0.75, 0.25));
+        assert_ne!(gm.flags & scene::MATERIAL_FLAG_ANISOTROPIC, 0);
+        assert_ne!(crate::gpu::features_of(&[gm], 0, false, false, [0; crate::GROUPS], 0) & crate::gpu::F_ANISOTROPIC, 0);
+        // 没写这三项时材质记录不变，F_ANISOTROPIC 不开
+        let mut plain_gm = scene::GpuMaterial::default();
+        material_record(&mut plain_gm, &parse_manifest(&manifest()).unwrap().materials[0]);
+        assert_eq!(bytemuck::bytes_of(&plain_gm), bytemuck::bytes_of(&scene::GpuMaterial::default()));
+        assert_eq!(crate::gpu::features_of(&[plain_gm], 0, false, false, [0; crate::GROUPS], 0) & crate::gpu::F_ANISOTROPIC, 0);
+    }
+
     /// 一个带一个三角形的 GLB（JSON 块加二进制块），用来测几何的读法与越界检查。
     fn glb(index: u32) -> Vec<u8> {
         glb_with(index, |_| {})
@@ -2099,6 +2202,63 @@ mod tests {
         assert!(want.chunks(4).any(|x| f32::from_le_bytes(x.try_into().unwrap()) > 0.0), "场景是黑的，比不出东西");
         assert_eq!(render(&graphed), want, "节点图算出的常数与写进参数的常数应渲得逐字节相同");
         assert_ne!(render(&bare), want, "拿掉节点图画面应不同");
+    }
+
+    /// 高光等级与各向异性/切线端到端（要显卡，没有就跳过）：
+    /// 1. 节点图算出的常数高光等级与写进 params.specularIorLevel 的包逐字节相同，改回 0 时画面变暗（电介质高光关闭）；
+    /// 2. 金属面开各向异性 + 径向切线：同一包渲两遍逐字节相同，切线轴从 x 换到 z 画面不同，且各向异性金属与各向同性不同。
+    #[test]
+    fn specular_ior_level_and_anisotropic_tangent_render_end_to_end() {
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let scene = |p: &Pack| build(p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        let render = |p: &Pack| {
+            let mut sc = scene(p);
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, false, &mut vec![]).unwrap();
+            bytemuck::cast_slice::<[f32; 3], u8>(&f.color).to_vec()
+        };
+
+        // 1. 高光等级（非金属、底色 0，只剩电介质高光）
+        let mut s_hi = pack(0, false);
+        s_hi.materials[0].pattern.clear();
+        s_hi.materials[0].params = Params { base_color: Some([0.0, 0.0, 0.0]), metallic: Some(0.0), roughness: Some(0.3), specular_ior_level: Some(1.0), ..Default::default() };
+        let mut s_zero = s_hi.clone();
+        s_zero.materials[0].params.specular_ior_level = Some(0.0);
+        let mut s_graph = s_zero.clone();
+        s_graph.materials[0].graph = Some(crate::nodegraph::Graph::parse(&json!({
+            "nodes": [{ "id": "s", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 0.5, "b": 0.5, "c": 0.0 } }],
+            "outputs": { "specularIorLevel": { "node": "s", "output": "value" } }
+        }), "g").unwrap());
+        let img_hi = render(&s_hi);
+        let img_zero = render(&s_zero);
+        assert_eq!(render(&s_graph), img_hi, "节点图算出的高光等级应与常数 params 逐字节相同");
+        assert_ne!(img_hi, img_zero, "高光等级 1.0 与 0.0 的电介质高光画面应不同");
+
+        // 2. 各向异性 + 切线（纯金属、粗糙度 0.35，点光偏斜照亮）
+        let aniso_pack = |axis: &str, aniso: f64| {
+            let mut p = pack(0, false);
+            p.materials[0].pattern.clear();
+            p.materials[0].params = Params { base_color: Some([0.9, 0.9, 0.9]), metallic: Some(1.0), roughness: Some(0.35), anisotropic: Some(aniso), ..Default::default() };
+            let tan = json!({
+                "nodes": [
+                    { "id": "co", "type": "texture_coordinate", "inputs": {} },
+                    { "id": "tan", "type": "tangent", "directionType": "radial", "axis": axis, "inputs": { "generated": { "node": "co", "output": "object" } } }
+                ],
+                "outputs": { "tangent": { "node": "tan", "output": "tangent" } }
+            });
+            p.materials[0].graph = Some(crate::nodegraph::Graph::parse(&tan, "g").unwrap());
+            p
+        };
+        let ax = aniso_pack("x", 0.85);
+        let az = aniso_pack("z", 0.85);
+        let iso = aniso_pack("x", 0.0);
+        let img_ax = render(&ax);
+        assert_eq!(render(&ax), img_ax, "各向异性场景渲两遍应逐字节相同");
+        assert_ne!(img_ax, render(&az), "切线轴 x 与 z 应渲出不同高光");
+        assert_ne!(img_ax, render(&iso), "各向异性 0.85 与 0.0 应渲出不同高光");
     }
 
     /// 噪声那一条链的端到端（要显卡，没有就跳过）：底色接「物体坐标 → Mapping → 噪声 → 色带」，图从清单的 JSON 读进来。
