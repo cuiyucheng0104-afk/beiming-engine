@@ -716,6 +716,15 @@ test('首领先退出、留下另开进程组和另开会话的后代：槽位�
     assert.equal(busy.status, 5, '后代还在跑时槽位不该放');
     fs.writeFileSync(release, '');
     await waitFor(() => !alivePid(lock.pid), 20_000);
+    // 补账：按运行编号重取，工作站上的记录按看守留下的「已清空」重算成完整
+    const runId = JSON.parse(r.stdout).remote.runId;
+    const fetched = cli(m, ['fetch', ...local(m), '--run', runId, '--json']);
+    assert.equal(fetched.status, 0, fetched.stderr);
+    const refreshed = JSON.parse(fs.readFileSync(path.join(m.repo, JSON.parse(fetched.stdout).runJson), 'utf8'));
+    assert.equal(refreshed.cleanup, 'complete');
+    assert.equal(refreshed.treeEmptied, true);
+    assert.equal(refreshed.usage, 'complete');
+    assert.deepEqual(refreshed.usageGaps, []);
     const after = cli(m, ['run', ...local(m), '--no-setup', '--json', '--', 'node', '-e', '0']);
     assert.equal(after.status, 0, '后代都退出后槽位应放');
   } finally {
@@ -736,7 +745,8 @@ test('写出「完整」的地方只有三处：代理的 usageVerdict（正常�
     const start = source.search(startRe);
     assert.ok(start >= 0, `${file} 里找不到唯一写出「完整」的函数`);
     const end = start + 1 + source.slice(start + 1).search(endRe);
-    const hits = [...source.matchAll(/'complete'/g)].map(x => x.index).filter(i => /usage|verdict|receipt/i.test(source.slice(Math.max(0, i - 120), i)));
+    const hits = [...source.matchAll(/'complete'/g)].map(x => x.index).filter(i => /usage|verdict|receipt/i.test(source.slice(Math.max(0, i - 120), i)))
+      .filter(i => !/[!=]==?\s*$/.test(source.slice(Math.max(0, i - 8), i)));   // 比较（=== / !==）是读，不是写
     for (const i of hits) assert.ok(i > start && i < end, `${file} 第 ${source.slice(0, i).split('\n').length} 行在判定函数之外写出了「完整」：完整只能由 usageVerdict 或 notStartedReceipt 写出`);
   }
 });

@@ -699,6 +699,7 @@ async function runInjected(runner, plan, { signal, timeoutMs, reportGraceMs, onR
 }
 
 const REFETCH_MS = 20_000;   // 补账时向工作站重取运行记录的上限
+const REFETCH_RETRY_MS = 60_000;   // 同一轮两次重取之间至少隔这么久
 const RECOVER_KIND = 'remote-run-record';
 
 // 读运行记录：读不到（还没取回、正写一半）交回 undefined，之后可能读得到；提交号或运行编号对不上交回 null，那不是这一轮的记录。
@@ -1370,7 +1371,7 @@ export function createRemoteJobHandler(options = {}) {
 
     return typeof step === 'function' ? step('remote-dispatch', run) : run();
   }
-  const refetched = new Set();
+  const refetched = new Map();
   const machineArgs = [];
   for (const [flag, value] of [['--machines', machinesFile], ['--transport', transport], ['--ssh', ssh], ['--shell', shell], ['--root', root]]) {
     if (value !== undefined) pushOption(machineArgs, flag, value);
@@ -1384,9 +1385,12 @@ export function createRemoteJobHandler(options = {}) {
       return undefined; // 不知道运行记录在哪、或不知道该是哪一次运行：找不回，保持待补账
     }
     let read = readRunRecord(recover.manifestPath, recover.commit, recover.runId);
-    // 本机没有这份记录（断连、控制机被强杀）：按运行编号向工作站取一次持久化的那份，取不到就保持待补账
-    if (read === undefined && cliPath && typeof recover.machine === 'string' && !refetched.has(recover.runId)) {
-      refetched.add(recover.runId);
+    // 本机没有这份记录（断连、控制机被强杀），或那份还标着不完整（收尾时还有后代在跑）：按运行编号向工作站重取，
+    // 同一轮最多每 REFETCH_RETRY_MS 取一次，取不到就保持待补账
+    const last = refetched.get(recover.runId);
+    if ((read === undefined || (read && read.record.usage === 'incomplete')) && cliPath && typeof recover.machine === 'string' &&
+        (last === undefined || performance.now() - last >= REFETCH_RETRY_MS)) {
+      refetched.set(recover.runId, performance.now());
       spawnSync(process.execPath, [cliPath, 'fetch', recover.machine, '--run', recover.runId, '--json', ...machineArgs], { cwd, env, stdio: 'ignore', timeout: REFETCH_MS, windowsHide: true });
       read = readRunRecord(recover.manifestPath, recover.commit, recover.runId);
     }

@@ -143,7 +143,7 @@ signal.signal(signal.SIGINT, lambda s, f: None)
 signal.signal(signal.SIGHUP, lambda s, f: None)
 me = os.getpid()
 try:
-    leader = os.posix_spawnp(sys.argv[1], sys.argv[1:], dict(os.environ), setsigdef=(signal.SIGPIPE, signal.SIGINT, signal.SIGTERM, signal.SIGHUP), file_actions=[(os.POSIX_SPAWN_CLOSE, 3)])
+    leader = os.posix_spawnp(sys.argv[2], sys.argv[2:], dict(os.environ), setsigdef=(signal.SIGPIPE, signal.SIGINT, signal.SIGTERM, signal.SIGHUP), file_actions=[(os.POSIX_SPAWN_CLOSE, 3)])
 except OSError as e:
     say({'spawnError': str(e)})
     sys.exit(96)
@@ -176,6 +176,9 @@ while True:
     left = tree()
     if done and not left:
         say({'empty': True})
+        if sys.argv[1]:
+            try: open(sys.argv[1], 'w').close()
+            except OSError: pass
         break
     if kill:
         for p in left:
@@ -205,11 +208,12 @@ async function clearGroup(pgid, untilMs) {
   }
 }
 const signalNumber = sig => ({ SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 }[sig] || os.constants.signals[sig] || 1);
+// 树空了之后小壳在 treeMark 留一个标记文件：代理已经退出时，记录靠它补成「已清空」（见 record 操作）
 // 起子进程，交回 { code, signal, exitKnown, tail, cleanup, tree, holderPid }。
 // 停止由 abort 设 c.stopDeadline：先对进程组发 SIGINT，到点还没清空就强杀整棵树（Linux）或整组（其他平台）。
-function runChild(cmd, args, { cwd, env }) {
+function runChild(cmd, args, { cwd, env, treeMark = '' }) {
   const bin = cmd === 'node' ? process.execPath : cmd;
-  return process.platform === 'linux' ? runTracked(bin, args, { cwd, env }) : runGrouped(bin, args, { cwd, env });
+  return process.platform === 'linux' ? runTracked(bin, args, { cwd, env, treeMark }) : runGrouped(bin, args, { cwd, env });
 }
 function collectOutput(c, state) {
   c.stdout.on('data', d => { toStderr(d); state.tail = (state.tail + d.toString('utf8')).slice(-(1 << 20)); });
@@ -236,11 +240,11 @@ function runGrouped(bin, args, { cwd, env }) {
     });
   });
 }
-function runTracked(bin, args, { cwd, env }) {
+function runTracked(bin, args, { cwd, env, treeMark }) {
   return new Promise(resolve => {
     const state = { tail: '', closed: false };
     let c, settled = false, ctl = '', leader = null, exitValue = null, empty = false, reaperGone = false;
-    try { c = child = spawn('python3', ['-c', REAPER, bin, ...args], { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] }); } catch { return resolve(runGrouped(bin, args, { cwd, env })); }
+    try { c = child = spawn('python3', ['-c', REAPER, treeMark, bin, ...args], { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] }); } catch { return resolve(runGrouped(bin, args, { cwd, env })); }
     c.stopDeadline = null;
     const finish = r => { if (settled) return; settled = true; child = null; resolve({ tail: state.tail, tree: 'tracked', ...r }); };
     collectOutput(c, state);
@@ -444,7 +448,7 @@ async function opRun() {
   log(`运行：${req.cmd.join(' ')}`);
   const t2 = Date.now();
   commandStarted = true;
-  const r = await runChild(req.cmd[0], req.cmd.slice(1), { cwd: runDir, env });
+  const r = await runChild(req.cmd[0], req.cmd.slice(1), { cwd: runDir, env, treeMark: path.join(D.runs, `${runId}.tree-empty`) });
   timing.command = (Date.now() - t2) / 1000;
   const envelope = finalEnvelope(r.tail, r);
   // 中断后不收产物（工作树马上删掉），运行记录只为带回已用的耗时与用量
@@ -452,7 +456,7 @@ async function opRun() {
   const files = collect(runDir, patterns);
   timing.total = (Date.now() - t0) / 1000;
   const manifest = {
-    schemaVersion: 1, runId, sha, command: req.cmd, exitCode: aborted ? 130 : r.code, exitSignal: r.signal ?? null,
+    schemaVersion: 1, runId, sha, command: req.cmd, exitCode: aborted ? 130 : r.code, exitSignal: r.signal ?? null, exitKnown: r.exitKnown,
     error: aborted ? 'interrupted' : r.error ? String(r.error.message || r.error) : null,
     machine: machine(), env: Object.keys(req.env || {}), venv: venv ? path.basename(venv) : null, setup: setupResult ? { ok: setupResult.ok, steps: setupResult.steps } : null,
     envelope: envelope ? {
@@ -511,6 +515,7 @@ function opCleanup() {
     if (!RUN.test(id) || busyRuns.has(id)) continue;
     removeWorktree(path.join(D.runs, id));
     fs.rmSync(path.join(D.runs, `${id}.bundle`), { force: true });
+    fs.rmSync(path.join(D.runs, `${id}.tree-empty`), { force: true });
     removed.push(id);
   }
   if (fs.existsSync(path.join(D.repo, 'HEAD'))) git(['-C', D.repo, 'worktree', 'prune']);
@@ -532,6 +537,14 @@ else if (op === 'record') {
   let record = null;
   try { record = JSON.parse(fs.readFileSync(path.join(D.runs, `${req.runId}.json`), 'utf8')); } catch { die(1, 'record-missing', `工作站上没有运行记录 ${req.runId}`); }
   if (record?.runId !== req.runId) die(1, 'record-missing', `工作站上的运行记录编号不符：${req.runId}`);
+  // 收尾时还有后代在跑（tree-alive），之后看守的小壳确认树已清空：按同一个判定重算用量完整与否，写回持久化的记录
+  if (record.cleanup === 'tree-alive' && fs.existsSync(path.join(D.runs, `${req.runId}.tree-empty`))) {
+    const run = { exitKnown: record.exitKnown !== false, code: record.exitCode, signal: record.exitSignal ?? null, tree: record.tree, cleanup: 'complete' };
+    record = { ...record, cleanup: 'complete', treeEmptied: true, ...usageVerdict({ aborted: record.error === 'interrupted', run, cost: record.envelope?.cost }) };
+    const file = path.join(D.runs, `${req.runId}.json`);
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(record, null, 2) + '\n');
+    fs.renameSync(`${file}.tmp`, file);
+  }
   done(0, { record });
 }
 else die(2, 'usage', `不认识的操作：${op}`, '可选：hello、prepare、run、cleanup、record');

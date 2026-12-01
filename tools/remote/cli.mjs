@@ -8,7 +8,7 @@
 //   node tools/remote/cli.mjs run    <机器> [--commit <rev>] [--fetch <路径或模式>]… -- <命令…>
 //   node tools/remote/cli.mjs compare <左运行记录.json> <右运行记录.json>
 //   node tools/remote/cli.mjs cleanup <机器> [--run <run-id>] [--all]
-//   node tools/remote/cli.mjs fetch   <机器> --run <run-id>                本机缺运行记录时，从工作站取回持久化的那一份（补账用）
+//   node tools/remote/cli.mjs fetch   <机器> --run <run-id>                本机缺运行记录或那份还标着不完整时，从工作站取回持久化的那一份（补账用）
 // 机器档案在仓库外（BEIMING_MACHINES 或 ~/.config/beiming/machines.json），也可以用 --ssh / --shell / --root 临时给出；格式见 tools/remote/README.md。
 // 做法：git bundle 只发远端缺的提交 → 远端缓存仓库里按 sha 建独立工作树 → 整机槽位锁 → （setup）→ 运行命令 → 产物与运行记录回传 → 本地核对 sha256 → 删除远端工作树。
 // 退出码：远端命令的退出码原样返回；0 成功；2 用法错误；3 连不上或远端缺工具；5 远端槽位被占；1 传输或核对失败；130/143 中断（远端随即停止并清理）。
@@ -39,7 +39,7 @@ const HELP = `北冥仓库 · 控制机 ↔ 工作站
   node tools/remote/cli.mjs run     <机器> [--commit <rev>] [--fetch <路径或模式>]… [--dest <本地目录>] -- <命令…>
   node tools/remote/cli.mjs compare <左运行记录.json> <右运行记录.json> [--mode strict|inventory|tolerance] [--min-psnr <dB>] [--max-lufs-diff <LUFS>] [--max-peak-diff <dB>] [--max-duration-diff <sec>] [--left-root <目录>] [--right-root <目录>] [--json]
   node tools/remote/cli.mjs cleanup <机器> [--run <run-id>] [--all] [--json]
-  node tools/remote/cli.mjs fetch   <机器> --run <run-id> [--json]      本机缺运行记录时从工作站取回（已有就不动）
+  node tools/remote/cli.mjs fetch   <机器> --run <run-id> [--json]      本机缺运行记录或标着不完整时从工作站取回
 
 通用选项：
   --commit <rev>      在远端运行的提交（默认 HEAD）；工作区有未提交改动时拒绝，除非加 --allow-dirty（远端仍只拿到已提交的内容）
@@ -325,13 +325,18 @@ if (isMain(import.meta.url)) {
       if (sub === 'fetch') {
         if (!o.run || !/^[0-9A-Za-z][0-9A-Za-z._-]{5,80}$/.test(o.run)) throw usageError('fetch 要用 --run 写运行编号');
         const file = recordFile(m, o.run);
-        if (!fs.existsSync(file)) {
+        let local = null;
+        try { local = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* 本机没有 */ }
+        // 本机没有，或本机那份还标着用量不完整（例如收尾时还有后代在跑）：向工作站取它持久化的那份
+        if (!local || local.usage !== 'complete') {
           const t = makeTransport(m);
           await upload(t, m);
           const r = await agent(t, m, 'record', { runId: o.run });
           if (!r.ok || r.record?.runId !== o.run) throw new CliError(EXIT.FAIL, r.error?.code || 'record-missing', r.error?.message || `工作站上没有运行记录 ${o.run}`, '确认运行编号；工作站上的记录被清掉就只能保持待补账');
+          // 本机才有的字段（已核验的交付清单等）保留
+          const kept = local ? Object.fromEntries(['fetched', 'fetchProblems', 'machineProfile', 'transport', 'controller', 'wallSeconds', 'controllerInterrupted'].filter(k => k in local).map(k => [k, local[k]])) : {};
           fs.mkdirSync(path.dirname(file), { recursive: true });
-          writeJsonAtomic(file, { ...r.record, machineProfile: m.name, transport: t.kind, fetched: [], fetchProblems: [], refetched: true });
+          writeJsonAtomic(file, { machineProfile: m.name, transport: t.kind, fetched: [], fetchProblems: [], ...r.record, ...kept, refetched: true });
         }
         return { runJson: shown(file), outputs: [{ path: shown(file), sha256: sha256File(file), kind: 'remote-run' }], human: `运行记录 ${shown(file)}` };
       }
