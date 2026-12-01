@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { layoutEdges, pixelBbox, colorPalette, motionZoomPan, loopClosurePsnr,
   deliverSpec, audioLoudness, BLACK_FREEZE_DUP_DEFAULTS, blackFreezeDup, cutYdif, cutScene } from './index.mjs';
+import { createPlaneWorkspace, createStreamingPlaneProcessor } from './plane-ops.mjs';
+import { readSignalFrames } from './video-audio.mjs';
 
 function frame(width, height, pixel) {
   const rgba = new Uint8Array(width * height * 4);
@@ -230,6 +232,91 @@ test('frame.black-freeze-dup：lavfi 单帧原样重复一次仅报重复帧不�
     assert.deepEqual(res.details.black, []);
     assert.deepEqual(res.details.freezes, []);
     assert.deepEqual(res.details.duplicates, [15]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  assert.equal(existsSync(dir), false);
+});
+
+test('plane-ops SIMD128 算子：任意长度/非对齐偏移/极端阈值与超 32 位累加结果与标量逐位一致', () => {
+  const ws = createPlaneWorkspace(70_000);
+  const [a, b] = ws.slots;
+  for (let i = 0; i < 70_000; i++) {
+    a[i] = (i * 131 + 17) & 255;
+    b[i] = (i * 73 + 211) & 255;
+  }
+  for (const len of [0, 1, 7, 15, 16, 17, 31, 65535, 65536, 65537]) {
+    for (const offset of [0, 3]) {
+      let refSad = 0;
+      for (let i = 0; i < len; i++) refSad += Math.abs(a[offset + i] - b[offset + i]);
+      assert.equal(ws.sad(0, 1, offset, len), refSad, `sad len=${len} offset=${offset}`);
+      for (const thresh of [0, 1, 32, 254, 255]) {
+        let refCnt = 0;
+        for (let i = 0; i < len; i++) if (a[offset + i] < thresh) refCnt++;
+        assert.equal(ws.countLt(0, offset, len, thresh), refCnt, `countLt len=${len} offset=${offset} thresh=${thresh}`);
+      }
+    }
+  }
+  // 验证单遍流式融合算子在任意分片大小跨 16 字节与 4 KiB/64 KiB 边界时与整帧算子逐位一致
+  const proc = createStreamingPlaneProcessor(70_000, 4096);
+  const splits = [1, 3, 7, 15, 16, 17, 31, 63, 4095, 4096, 4097, 9973];
+  let off = 0, si = 0, cntA = 0;
+  while (off < 70_000) {
+    const n = Math.min(70_000 - off, splits[si++ % splits.length]);
+    cntA += proc.countLtAndCopy(a, off, off, n, 32);
+    off += n;
+  }
+  assert.equal(cntA, ws.countLt(0, 0, 70_000, 32));
+  off = 0;
+  let cntB = 0, sadAB = 0;
+  while (off < 70_000) {
+    const n = Math.min(70_000 - off, splits[si++ % splits.length]);
+    const pair = proc.countLtSadAndCopy(b, off, off, n, 32);
+    cntB += pair.count;
+    sadAB += pair.sad;
+    off += n;
+  }
+  assert.equal(cntB, ws.countLt(1, 0, 70_000, 32));
+  assert.equal(sadAB, ws.sad(1, 0, 0, 70_000));
+  off = 0;
+  let sadBA = 0;
+  while (off < 70_000) {
+    const n = Math.min(70_000 - off, splits[si++ % splits.length]);
+    sadBA += proc.sadAndCopy(a, off, off, n);
+    off += n;
+  }
+  assert.equal(sadBA, ws.sad(0, 1, 0, 70_000));
+});
+
+test('blackFreezeDup 与 cutYdif 的流式 Y4M/SIMD 实现与 FFmpeg signalstats 逐项一致', async t => {
+  if (!hasFfmpeg()) return t.skip('环境缺少音视频工具');
+  const dir = mkdtempSync(join(tmpdir(), 'observe-parity-'));
+  try {
+    const file = join(dir, 'parity.mp4');
+    buildLosslessMp4(file, [
+      'color=black:s=96x64:r=24:d=0.25',
+      'testsrc2=s=96x64:r=24:d=0.5',
+      'color=c=0x208040:s=96x64:r=24:d=0.25',
+    ], '[0:v][1:v][2:v]concat=n=3:v=1:a=0');
+    const fast = await blackFreezeDup(file, { cutThreshold: 20 });
+    const fastCuts = await cutYdif(file, 20, { x: 8, y: 8, width: 48, height: 32 });
+    const refBlack = [], refDup = [], refFreezes = [], refCuts = [];
+    let start = 0, last = -1;
+    const close = (end) => { if (end - start + 1 >= BLACK_FREEZE_DUP_DEFAULTS.freezeFrames) refFreezes.push([start, end]); };
+    await readSignalFrames(file, `format=yuv444p,blackframe=amount=0:threshold=${BLACK_FREEZE_DUP_DEFAULTS.blackLevel},signalstats`, (n, tags) => {
+      if (tags.get('lavfi.blackframe.pblack') >= BLACK_FREEZE_DUP_DEFAULTS.blackPercent) refBlack.push(n);
+      const ydif = tags.get('lavfi.signalstats.YDIF');
+      const diff = Math.max(ydif, tags.get('lavfi.signalstats.UDIF'), tags.get('lavfi.signalstats.VDIF'));
+      if (n > 0 && diff <= BLACK_FREEZE_DUP_DEFAULTS.duplicateDiff) refDup.push(n);
+      if (n > 0 && diff > BLACK_FREEZE_DUP_DEFAULTS.freezeDiff) { close(n - 1); start = n; }
+      if (n > 0 && ydif > 20) refCuts.push(n);
+      last = n;
+    });
+    close(last);
+    const refCropCuts = [];
+    await readSignalFrames(file, 'format=yuv444p,crop=48:32:8:8,signalstats', (n, tags) => {
+      if (n > 0 && tags.get('lavfi.signalstats.YDIF') > 20) refCropCuts.push(n);
+    });
+    assert.deepEqual(fast.details, { black: refBlack, freezes: refFreezes, duplicates: refDup, cuts: refCuts });
+    assert.deepEqual(fastCuts.value, refCropCuts);
   } finally { rmSync(dir, { recursive: true, force: true }); }
   assert.equal(existsSync(dir), false);
 });

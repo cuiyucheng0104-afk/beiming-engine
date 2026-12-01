@@ -167,7 +167,10 @@ const live = new Set();
 export function killTree(child, signal = 'SIGTERM') {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
   if (process.platform === 'win32') {
-    spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    const res = spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 15000 });
+    if (res.error || (res.status !== 0 && child.exitCode === null && child.signalCode === null)) {
+      try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
+    }
     return;
   }
   try { process.kill(-child.pid, signal); } catch { try { child.kill(signal); } catch { /* 已退出 */ } }

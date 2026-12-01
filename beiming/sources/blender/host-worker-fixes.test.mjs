@@ -271,6 +271,38 @@ test('离线 caps().metaNull 不含 texts，与运行期声明一致', () => {
   assert.deepEqual(offline.metaNull, ['stats.noise', 'lights']);
 });
 
+test('worker.pick_device 在非 macOS 平台依次探测 OPTIX、CUDA、HIP、ONEAPI，有 AMD/Intel 显卡时不回退 CPU', async (t) => {
+  const scratch = await mkdtemp(join(tmpdir(), 'beiming-worker-dev-'));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const pyScript = `${WORKER_STUB_SETUP}
+import importlib.util, json, sys
+sys.argv = ['blender', '--', ${JSON.stringify(scratch)}]
+class _Dev:
+    def __init__(self, t, name):
+        self.type = t
+        self.name = name
+        self.use = False
+prefs = bpy.context.preferences.addons['cycles'].preferences
+spec = importlib.util.spec_from_file_location('test_worker_hip', ${JSON.stringify(join(HERE, 'worker.py'))})
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+sys.platform = 'win32'
+prefs.devices = [_Dev('CPU', 'Stub CPU'), _Dev('HIP', 'Stub Radeon RX')]
+hip_res = worker.pick_device()
+hip_used = [(d.type, d.use) for d in prefs.devices]
+prefs.devices = [_Dev('CPU', 'Stub CPU'), _Dev('ONEAPI', 'Stub Arc')]
+oneapi_res = worker.pick_device()
+worker.IPC.write(json.dumps({'hip': hip_res, 'hipUsed': hip_used, 'oneapi': oneapi_res}) + '\\n')
+worker.IPC.flush()
+`;
+  const res = spawnSync(PYTHON, ['-c', pyScript], { input: '', encoding: 'utf8', timeout: 30000 });
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+  const out = JSON.parse(res.stdout.trim());
+  assert.deepEqual(out.hip, { backend: 'HIP', gpu: 'Stub Radeon RX' });
+  assert.deepEqual(out.hipUsed, [['CPU', false], ['HIP', true]]);
+  assert.deepEqual(out.oneapi, { backend: 'ONEAPI', gpu: 'Stub Arc' });
+});
+
 test('loader.merge_meta 支持文字框透传与前缀合并', () => {
   const pyScript = `${WORKER_STUB_SETUP}
 import importlib.util, json

@@ -496,7 +496,7 @@ async function prepareCards(input, locked, library, assetLib) {
  * device 是 'auto'（有显卡用显卡）或 'cpu'（只用 CPU：同一台机器上颜色层逐位可复现，纯函数门按哈希比时用）。
  * open 得到的会话有 manifest、render、query、close；同一时刻只能有一个没关的会话。
  */
-export async function startSource({ blenderBin = findBlender(), limitMs, handshakeMs = limitMs ?? 60000, stopMs = 5000, cards = [], assets = {}, device: use = 'auto' } = {}) {
+export async function startSource({ blenderBin = findBlender(), limitMs, handshakeMs = limitMs ?? 60000, stopMs = 15000, cards = [], assets = {}, device: use = 'auto' } = {}) {
   if (!blenderBin) throw new SourceError('env.missing-tool', '找不到 Blender：设环境变量 BEIMING_BLENDER 指向它的可执行文件，或者把 blender 放进 PATH');
   for (const ms of [handshakeMs, stopMs, ...(limitMs === undefined ? [] : [limitMs])]) {
     if (!finite(ms) || ms <= 0 || ms > 2147483647) throw bad('超时毫秒数必须在 (0, 2147483647]');

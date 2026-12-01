@@ -54,15 +54,15 @@ import {
 import {
   SAMPLE_RATE,
   bt709Args,
-  decodeAllFramesGray,
-  decodeAudioMono48k,
-  decodeSelectedFramesGray,
-  decodeSelectedFramesRgb,
+  decodeAllFramesGrayAsync,
+  decodeAudioMono48kAsync,
+  decodeSelectedFramesGrayAsync,
+  decodeSelectedFramesRgbAsync,
   encodeRawFramesStream,
   encodeSpecFor,
   formatFpsFraction,
   probeDeliverableSpecAsync,
-  runFfmpegSync,
+  runFfmpegAsync,
   scanCroppedGrayFramesAsync,
   writeFfmetadataChapters,
   writeWav48k,
@@ -617,16 +617,20 @@ async function measure23_1(question, film, rendered) {
   const { deliverablePath, artifacts } = rendered;
   const metaDoc = JSON.parse(readFileSync(artifacts.frameMetaPath, 'utf8'));
 
-  const [probe, specRes, bfdRes] = await Promise.all([
-    probeDeliverableSpecAsync(deliverablePath),
+  const probePromise = probeDeliverableSpecAsync(deliverablePath);
+  const [probe, specRes, bfdRes, decoded] = await Promise.all([
+    probePromise,
     deliverSpec(deliverablePath),
     blackFreezeDup(deliverablePath, { cutThreshold: 24 }),
+    probePromise.then((p) => {
+      const actualSize = [p?.width ?? 0, p?.height ?? 0];
+      const actualFrames = Number.isInteger(p?.frames) && p.frames > 0 ? p.frames : 0;
+      const indices = [0, 1].filter((k) => k < actualFrames);
+      for (let k = 36; k < actualFrames; k++) indices.push(k);
+      return decodeSelectedFramesRgbAsync(deliverablePath, indices, actualSize);
+    }),
   ]);
-  const actualSize = [probe?.width ?? 0, probe?.height ?? 0];
   const actualFrames = Number.isInteger(probe?.frames) && probe.frames > 0 ? probe.frames : 0;
-  const indices = [0, 1].filter((k) => k < actualFrames);
-  for (let k = 36; k < actualFrames; k++) indices.push(k);
-  const decoded = decodeSelectedFramesRgb(deliverablePath, indices, actualSize);
   let availEnd = 36;
   while (availEnd < actualFrames && decoded.has(availEnd)) availEnd++;
   const nearest = decoded.has(0) && availEnd > 36
@@ -716,15 +720,20 @@ async function measure28_1(question, film, rendered) {
   const { deliverablePath, artifacts } = rendered;
   const metaDoc = JSON.parse(readFileSync(artifacts.frameMetaPath, 'utf8'));
 
-  const [probe, specRes, bfdRes] = await Promise.all([
-    probeDeliverableSpecAsync(deliverablePath),
+  const probePromise = probeDeliverableSpecAsync(deliverablePath);
+  const [probe, specRes, bfdRes, decoded] = await Promise.all([
+    probePromise,
     deliverSpec(deliverablePath),
     blackFreezeDup(deliverablePath, { cutThreshold: 24 }),
+    probePromise.then((p) => {
+      const actualSize = [p?.width ?? 0, p?.height ?? 0];
+      const actualFrames = Number.isInteger(p?.frames) && p.frames > 0 ? p.frames : 0;
+      const sampleIds = [0, 1, 72, 144, 216, actualFrames - 1].filter((k) => k >= 0 && k < actualFrames);
+      return decodeSelectedFramesRgbAsync(deliverablePath, sampleIds, actualSize);
+    }),
   ]);
   const actualSize = [probe?.width ?? 0, probe?.height ?? 0];
   const actualFrames = Number.isInteger(probe?.frames) && probe.frames > 0 ? probe.frames : 0;
-  const sampleIds = [0, 1, 72, 144, 216, actualFrames - 1].filter((k) => k >= 0 && k < actualFrames);
-  const decoded = decodeSelectedFramesRgb(deliverablePath, sampleIds, actualSize);
 
   const boxes = metaDoc.frames.map((entry) => entry.meta.entities[0].bbox2d);
   const framing = actualSize[0] > 0 && actualSize[1] > 0
@@ -788,7 +797,7 @@ async function render29_1(question, film, outDir) {
   writeFileSync(pairPath, Buffer.concat([Buffer.from(frameA.buffer), Buffer.from(frameB.buffer)]));
   const deliverablePath = join(outDir, 'deliverable.mp4');
   // 用 -stream_loop 复用 2 帧缓冲生成 600 帧，flags=neighbor 避免 4:2:0 色度垂直滤波把外侧底色串进 coreRows，-qp 0 无损保真使 #CBFB03 误差 <= 2 级
-  runFfmpegSync([
+  await runFfmpegAsync([
     '-stream_loop', String(Math.ceil(frames / 2) - 1),
     '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${size[0]}x${size[1]}`, '-r', String(fps), '-i', pairPath,
     '-frames:v', String(frames),
@@ -813,17 +822,20 @@ async function render29_1(question, film, outDir) {
 async function measure29_1(question, film, rendered) {
   const { deliverablePath, artifacts } = rendered;
   const metaDoc = JSON.parse(readFileSync(artifacts.frameMetaPath, 'utf8'));
+  const layoutArgs = argsOfL1(question, 'layout.edges');
 
-  const [probe, specRes, bfdRes] = await Promise.all([
-    probeDeliverableSpecAsync(deliverablePath),
+  const probePromise = probeDeliverableSpecAsync(deliverablePath);
+  const [probe, specRes, bfdRes, decoded] = await Promise.all([
+    probePromise,
     deliverSpec(deliverablePath),
     blackFreezeDup(deliverablePath),
+    probePromise.then((p) => {
+      const actualSize = [p?.width ?? 0, p?.height ?? 0];
+      const actualFrames = Number.isInteger(p?.frames) && p.frames > 0 ? p.frames : 0;
+      const sampleIds = layoutArgs.frame >= 0 && layoutArgs.frame < actualFrames ? [layoutArgs.frame] : [];
+      return decodeSelectedFramesRgbAsync(deliverablePath, sampleIds, actualSize);
+    }),
   ]);
-  const actualSize = [probe?.width ?? 0, probe?.height ?? 0];
-  const actualFrames = Number.isInteger(probe?.frames) && probe.frames > 0 ? probe.frames : 0;
-  const layoutArgs = argsOfL1(question, 'layout.edges');
-  const sampleIds = layoutArgs.frame >= 0 && layoutArgs.frame < actualFrames ? [layoutArgs.frame] : [];
-  const decoded = decodeSelectedFramesRgb(deliverablePath, sampleIds, actualSize);
   const layoutReading = decoded.has(layoutArgs.frame)
     ? readLayout(decoded.get(layoutArgs.frame), layoutArgs, question.deliverable.size)
     : { bands: null, edgeErrorsPx: null, sideErrorsPx: null, lineColorError: null };
@@ -1249,9 +1261,9 @@ async function render30_1(question, film, outDir) {
 }
 
 /** 从 30-1 真实解码 MP4 底部脉动条相对上方基准亮度的跳变提取节拍脉动上升沿帧号（安全钳制到实际解码帧数） */
-function detect30_1PulseRisingFrames(deliverablePath, actualFrames, attackFrames = DEFAULT_30_1_ENVELOPE.attackFrames) {
+async function detect30_1PulseRisingFramesAsync(deliverablePath, attackFrames = DEFAULT_30_1_ENVELOPE.attackFrames) {
   const w = 64, h = 36;
-  const grayFrames = decodeAllFramesGray(deliverablePath, [w, h], actualFrames);
+  const grayFrames = await decodeAllFramesGrayAsync(deliverablePath, [w, h]);
   const n = grayFrames.length;
   if (n === 0) return { frames: [], decodedFrames: 0 };
   const deltas = new Float64Array(n);
@@ -1312,15 +1324,18 @@ async function measure30_1(question, film, rendered) {
     releaseFrames: envCard?.releaseFrames ?? DEFAULT_30_1_ENVELOPE.releaseFrames,
   };
 
-  const [probe, filmMeta, loud] = await Promise.all([
-    probeDeliverableSpecAsync(deliverablePath),
+  const probePromise = probeDeliverableSpecAsync(deliverablePath);
+  const [probe, filmMeta, loud, pulseScan] = await Promise.all([
+    probePromise,
     readFilm(deliverablePath).catch((err) => ({ unreadable: String(err?.message ?? err) })),
     audioLoudness(deliverablePath).catch(() => ({ value: null, details: { truePeakDbtp: null } })),
+    probePromise.then((p) => (
+      Number.isInteger(p?.frames) && p.frames > 0
+        ? detect30_1PulseRisingFramesAsync(deliverablePath, envelopeParams.attackFrames)
+        : { frames: [], decodedFrames: 0 }
+    )),
   ]);
   const actualFrames = Number.isInteger(probe?.frames) && probe.frames > 0 ? probe.frames : 0;
-  const pulseScan = actualFrames > 0
-    ? detect30_1PulseRisingFrames(deliverablePath, actualFrames, envelopeParams.attackFrames)
-    : { frames: [], decodedFrames: 0 };
 
   // 核对落盘基线事件与成片底部节拍脉动条上升沿一致（绝不擅自按题面 baseBpm 覆盖重算）
   const renderedBeats = Array.isArray(renderedDoc?.beatEvents) ? renderedDoc.beatEvents : [];
@@ -1430,17 +1445,21 @@ async function render15_2(question, film, outDir) {
 async function measure15_2(question, film, rendered) {
   const { deliverablePath, artifacts } = rendered;
   const metaDoc = JSON.parse(readFileSync(artifacts.frameMetaPath, 'utf8'));
-  const [probe, specRes, bfdRes] = await Promise.all([
-    probeDeliverableSpecAsync(deliverablePath),
+  const zoomArgs = question.scoring.find((s) => s.metric === 'motion.zoom-pan').args;
+  const probePromise = probeDeliverableSpecAsync(deliverablePath);
+  const [probe, specRes, bfdRes, grayMap] = await Promise.all([
+    probePromise,
     deliverSpec(deliverablePath),
     blackFreezeDup(deliverablePath, { cutThreshold: 24 }),
+    probePromise.then((p) => {
+      const actualSize = [p?.width ?? 0, p?.height ?? 0];
+      const actualFrames = Number.isInteger(p?.frames) && p.frames > 0 ? p.frames : 0;
+      const indices = [...new Set(zoomArgs.pairs.flat())].filter((idx) => idx >= 0 && idx < actualFrames);
+      return decodeSelectedFramesGrayAsync(deliverablePath, indices, actualSize);
+    }),
   ]);
 
   const actualSize = [probe?.width ?? 0, probe?.height ?? 0];
-  const actualFrames = Number.isInteger(probe?.frames) && probe.frames > 0 ? probe.frames : 0;
-  const zoomArgs = question.scoring.find((s) => s.metric === 'motion.zoom-pan').args;
-  const indices = [...new Set(zoomArgs.pairs.flat())].filter((idx) => idx >= 0 && idx < actualFrames);
-  const grayMap = decodeSelectedFramesGray(deliverablePath, indices, actualSize);
   const hasAllPairs = actualSize[0] > 0 && actualSize[1] > 0
     && zoomArgs.pairs.every(([a, b]) => grayMap.has(a) && grayMap.has(b));
   const pairs = hasAllPairs ? zoomArgs.pairs.map(([a, b]) => [grayMap.get(a), grayMap.get(b)]) : [];
@@ -1890,180 +1909,194 @@ async function render18_1(question, film, outDir) {
 
 async function measure18_1(question, film, rendered) {
   const { deliverablePath } = rendered;
+  const lagArgs = question.scoring.find((s) => s.args.maxSubtitleLagSec !== undefined).args;
+  const paletteArgs = question.scoring.find((s) => s.metric === 'color.palette').args;
 
-  const [probe, specRes, bfdRes] = await Promise.all([
-    probeDeliverableSpecAsync(deliverablePath),
-    deliverSpec(deliverablePath),
+  const probePromise = probeDeliverableSpecAsync(deliverablePath);
+  const specPromise = deliverSpec(deliverablePath);
+  const decodePromise = probePromise.then(async (probe) => {
+    const actualSize = [probe?.width ?? 0, probe?.height ?? 0];
+    const actualFps = Number.isFinite(probe?.fps) && probe.fps > 0 ? probe.fps : 0;
+    const actualFrames = Number.isInteger(probe?.frames) && probe.frames > 0 ? probe.frames : 0;
+    const actualFpsFrac = probe?.fpsFraction
+      ?? normalizeFpsFraction((await specPromise)?.details?.frameRate)
+      ?? question.deliverable.fps;
+    const spanSec = actualFps > 0 ? actualFrames / actualFps : 0;
+    const subsHandle = actualSize[0] > 0 && actualSize[1] > 0 && typeof actualFpsFrac === 'string'
+      ? build18_1Subs(actualSize, actualFpsFrac).subsHandle
+      : null;
+
+    try {
+      const inW = 160, inH = 90;
+      const bandY0 = Math.floor(actualSize[1] * 0.88);
+      const bandY1 = Math.min(actualSize[1], Math.ceil(actualSize[1] * 0.96));
+      const bandH = bandY1 - bandY0;
+      const sampledTextFrames = [];
+
+      // 音频、160x90 全片灰度与字幕带全帧 OCR 与 blackFreezeDup 并发执行
+      const scanPromise = (subsHandle && actualSize[0] > 0 && bandH > 0 && actualFrames > 0)
+        ? (async () => {
+          const subBlocks = [...subsHandle.object.table].sort((a, b) => a.startFrame - b.startFrame);
+          const bandBytes = actualSize[0] * bandH;
+          const prevBand = Buffer.allocUnsafe(bandBytes);
+          const fullGray = new Uint8Array(actualSize[0] * actualSize[1]);
+          let blockCursor = 0;
+          let activeRow = null;
+          let hasPrev = false;
+          let lastOcr = [];
+          await scanCroppedGrayFramesAsync(
+            deliverablePath,
+            { x: 0, y: bandY0, width: actualSize[0], height: bandH },
+            (f, bandBuf) => {
+              while (blockCursor < subBlocks.length && f >= subBlocks[blockCursor].endFrame) {
+                blockCursor++;
+              }
+              const row = blockCursor < subBlocks.length && f >= subBlocks[blockCursor].startFrame
+                ? subBlocks[blockCursor]
+                : null;
+              if (!row) {
+                activeRow = null;
+                hasPrev = false;
+                return;
+              }
+              if (row !== activeRow) {
+                activeRow = row;
+                hasPrev = false;
+              }
+              if (!hasPrev || Buffer.compare(bandBuf, prevBand) !== 0) {
+                fullGray.set(bandBuf, bandY0 * actualSize[0]);
+                lastOcr = ocrSubtitleLineFromGray(fullGray, actualSize[0], actualSize[1]);
+                bandBuf.copy(prevBand);
+                hasPrev = true;
+              }
+              sampledTextFrames.push({ frame: f, meta: subsHandle.meta(f), ocr: lastOcr });
+            },
+          );
+        })()
+        : Promise.resolve();
+
+      const [pcm, grayFrames] = await Promise.all([
+        probe?.audio ? decodeAudioMono48kAsync(deliverablePath) : Promise.resolve(new Float32Array(0)),
+        actualFrames > 0 ? decodeAllFramesGrayAsync(deliverablePath, [inW, inH]) : Promise.resolve([]),
+      ]);
+
+      const speech = detectSpeechSpansFromPcm(pcm, { pauseDb: lagArgs.pauseDb, minPauseSec: lagArgs.minPauseSec });
+      const onsetsSec = speech.map(([from]) => from);
+      const scanCount = grayFrames.length;
+      const contentMean = new Array(scanCount);
+      const bandDarkEnergy = new Array(scanCount);
+      const bandDiffEnergy = new Array(scanCount);
+      for (let f = 0; f < scanCount; f++) {
+        const g = grayFrames[f];
+        const prevG = f > 0 ? grayFrames[f - 1] : null;
+        let sum = 0, cnt = 0, darkEnergy = 0, diffEnergy = 0;
+        for (let y = 18; y < 54; y++) {
+          for (let x = 44; x < 116; x++) {
+            sum += g[y * inW + x];
+            cnt++;
+          }
+        }
+        for (let y = 78; y < 86; y++) {
+          const off = y * inW;
+          for (let x = 0; x < inW; x++) {
+            const cur = g[off + x];
+            if (cur < 232) darkEnergy += 232 - cur;
+            if (prevG) diffEnergy += Math.abs(cur - prevG[off + x]);
+          }
+        }
+        contentMean[f] = sum / cnt;
+        bandDarkEnergy[f] = darkEnergy;
+        bandDiffEnergy[f] = prevG ? diffEnergy : darkEnergy;
+      }
+
+      // 内容区均值连变段 → 场景淡出帧数与场景边界
+      const fadeRuns = [];
+      for (let f = 1; f < scanCount; f++) {
+        if (Math.abs(contentMean[f] - contentMean[f - 1]) > 2.0) {
+          if (fadeRuns.length && fadeRuns.at(-1)[1] === f - 1) fadeRuns.at(-1)[1] = f;
+          else fadeRuns.push([f, f]);
+        }
+      }
+      const fadeFrames = fadeRuns.map(([first, last]) => last - first);
+      const sceneEdgesSec = actualFps > 0 ? [0, ...fadeRuns.map(([, last]) => last / actualFps), spanSec] : [0, 0];
+
+      // 字幕带墨迹存在且帧间像素显著变化 → 每块字幕真实出现/更替时刻
+      const appearSec = [];
+      if (actualFps > 0) {
+        for (let f = 0; f < scanCount; f++) {
+          if (bandDarkEnergy[f] > 800 && bandDiffEnergy[f] > 800) {
+            appearSec.push(Math.round((f / actualFps) * 1000) / 1000);
+          }
+        }
+      }
+
+      const perScene = sceneEdgesSec.slice(1).map((end, idx) => ({
+        start: sceneEdgesSec[idx],
+        end,
+        said: speech.filter(([from]) => from >= sceneEdgesSec[idx] && from < end),
+      }));
+      const roundMs = (v) => Math.round(v * 1000) / 1000;
+      const leadSec = perScene.map(({ start, said }) => (said.length ? roundMs(said[0][0] - start) : 0));
+      const tailSec = perScene.map(({ end, said }) => (said.length ? roundMs(end - said.at(-1)[1]) : 0));
+
+      // 三个场景各抽中间一帧全尺寸 RGBA，真实调 readBaseShare（observe colorPalette）量底色占比
+      const validMidFrames = actualFrames > 0
+        ? perScene
+          .map(({ start, end }) => Math.min(actualFrames - 1, Math.max(0, Math.round(((start + end) / 2) * actualFps))))
+          .filter((f) => f >= 0 && f < actualFrames)
+        : [];
+      const [rgbMap] = await Promise.all([
+        decodeSelectedFramesRgbAsync(deliverablePath, validMidFrames, actualSize),
+        scanPromise,
+      ]);
+      const paletteFrames = validMidFrames.map((f) => rgbMap.get(f)).filter(Boolean);
+      const paletteReading = paletteFrames.length ? readBaseShare(paletteFrames, paletteArgs) : { shares: [] };
+      const subtitleLag = readSubtitleLag(appearSec, onsetsSec, spanSec, lagArgs.maxSubtitleLagSec);
+
+      return {
+        readings: {
+          'narration.timing': {
+            appearSec,
+            onsetsSec,
+            spanSec,
+            ...subtitleLag,
+            fadeFrames,
+            leadSec,
+            tailSec,
+          },
+          'color.palette': paletteReading,
+        },
+        sampledTextFrames,
+      };
+    } finally {
+      subsHandle?.dispose();
+    }
+  });
+
+  const [probe, specRes, bfdRes, { readings, sampledTextFrames }] = await Promise.all([
+    probePromise,
+    specPromise,
     blackFreezeDup(deliverablePath),
+    decodePromise,
   ]);
 
-  const actualSize = [probe?.width ?? 0, probe?.height ?? 0];
-  const actualFps = Number.isFinite(probe?.fps) && probe.fps > 0 ? probe.fps : 0;
-  const actualFrames = Number.isInteger(probe?.frames) && probe.frames > 0 ? probe.frames : 0;
-  const actualFpsFrac = probe?.fpsFraction ?? normalizeFpsFraction(specRes?.details?.frameRate) ?? question.deliverable.fps;
-  const spanSec = actualFps > 0 ? actualFrames / actualFps : 0;
-  const subsHandle = actualSize[0] > 0 && actualSize[1] > 0 && typeof actualFpsFrac === 'string'
-    ? build18_1Subs(actualSize, actualFpsFrac).subsHandle
-    : null;
-
-  try {
-    // 1) 从真实 MP4 音频解出旁白说话段（起声与收声）
-    const pcm = probe?.audio ? decodeAudioMono48k(deliverablePath) : new Float32Array(0);
-    const lagArgs = question.scoring.find((s) => s.args.maxSubtitleLagSec !== undefined).args;
-    const speech = detectSpeechSpansFromPcm(pcm, { pauseDb: lagArgs.pauseDb, minPauseSec: lagArgs.minPauseSec });
-    const onsetsSec = speech.map(([from]) => from);
-
-    // 2) 从真实 MP4 解码全片 160x90 灰度序列，量测内容区淡出帧数与字幕区像素更替时刻
-    const inW = 160, inH = 90;
-    const grayFrames = actualFrames > 0 ? decodeAllFramesGray(deliverablePath, [inW, inH], actualFrames) : [];
-    const scanCount = grayFrames.length;
-    const contentMean = new Array(scanCount);
-    const bandDarkEnergy = new Array(scanCount);
-    const bandDiffEnergy = new Array(scanCount);
-    for (let f = 0; f < scanCount; f++) {
-      const g = grayFrames[f];
-      const prevG = f > 0 ? grayFrames[f - 1] : null;
-      let sum = 0, cnt = 0, darkEnergy = 0, diffEnergy = 0;
-      for (let y = 18; y < 54; y++) {
-        for (let x = 44; x < 116; x++) {
-          sum += g[y * inW + x];
-          cnt++;
-        }
-      }
-      for (let y = 78; y < 86; y++) {
-        const off = y * inW;
-        for (let x = 0; x < inW; x++) {
-          const cur = g[off + x];
-          if (cur < 232) darkEnergy += 232 - cur;
-          if (prevG) diffEnergy += Math.abs(cur - prevG[off + x]);
-        }
-      }
-      contentMean[f] = sum / cnt;
-      bandDarkEnergy[f] = darkEnergy;
-      bandDiffEnergy[f] = prevG ? diffEnergy : darkEnergy;
-    }
-
-    // 内容区均值连变段 → 场景淡出帧数与场景边界
-    const fadeRuns = [];
-    for (let f = 1; f < scanCount; f++) {
-      if (Math.abs(contentMean[f] - contentMean[f - 1]) > 2.0) {
-        if (fadeRuns.length && fadeRuns.at(-1)[1] === f - 1) fadeRuns.at(-1)[1] = f;
-        else fadeRuns.push([f, f]);
-      }
-    }
-    const fadeFrames = fadeRuns.map(([first, last]) => last - first);
-    const sceneEdgesSec = actualFps > 0 ? [0, ...fadeRuns.map(([, last]) => last / actualFps), spanSec] : [0, 0];
-
-    // 字幕带墨迹存在且帧间像素显著变化 → 每块字幕真实出现/更替时刻
-    const appearSec = [];
-    if (actualFps > 0) {
-      for (let f = 0; f < scanCount; f++) {
-        if (bandDarkEnergy[f] > 800 && bandDiffEnergy[f] > 800) {
-          appearSec.push(Math.round((f / actualFps) * 1000) / 1000);
-        }
-      }
-    }
-
-    const perScene = sceneEdgesSec.slice(1).map((end, idx) => ({
-      start: sceneEdgesSec[idx],
-      end,
-      said: speech.filter(([from]) => from >= sceneEdgesSec[idx] && from < end),
-    }));
-    const roundMs = (v) => Math.round(v * 1000) / 1000;
-    const leadSec = perScene.map(({ start, said }) => (said.length ? roundMs(said[0][0] - start) : 0));
-    const tailSec = perScene.map(({ end, said }) => (said.length ? roundMs(end - said.at(-1)[1]) : 0));
-
-    // 3) 三个场景各抽中间一帧全尺寸 RGBA，真实调 readBaseShare（observe colorPalette）量底色占比
-    const validMidFrames = actualFrames > 0
-      ? perScene
-        .map(({ start, end }) => Math.min(actualFrames - 1, Math.max(0, Math.round(((start + end) / 2) * actualFps))))
-        .filter((f) => f >= 0 && f < actualFrames)
-      : [];
-    const rgbMap = decodeSelectedFramesRgb(deliverablePath, validMidFrames, actualSize);
-    const paletteArgs = question.scoring.find((s) => s.metric === 'color.palette').args;
-    const paletteFrames = validMidFrames.map((f) => rgbMap.get(f)).filter(Boolean);
-    const paletteReading = paletteFrames.length ? readBaseShare(paletteFrames, paletteArgs) : { shares: [] };
-
-    // 4) 全帧覆查 text_matches(copy) @ all：
-    //    对每个字幕块覆盖的全部解码帧 [startFrame, Math.min(endFrame, decodedFrames)) 逐帧扫描全尺寸字幕带灰度像素；
-    //    块首帧必调 ocrSubtitleLineFromGray，其余帧与上一已识别帧逐字节 Buffer.compare，只要有任意像素差异立即重跑 OCR。
-    const sampledTextFrames = [];
-    const bandY0 = Math.floor(actualSize[1] * 0.88);
-    const bandY1 = Math.min(actualSize[1], Math.ceil(actualSize[1] * 0.96));
-    const bandH = bandY1 - bandY0;
-    if (subsHandle && actualSize[0] > 0 && bandH > 0 && actualFrames > 0) {
-      const subBlocks = [...subsHandle.object.table].sort((a, b) => a.startFrame - b.startFrame);
-      const bandBytes = actualSize[0] * bandH;
-      const prevBand = Buffer.allocUnsafe(bandBytes);
-      const fullGray = new Uint8Array(actualSize[0] * actualSize[1]);
-      let blockCursor = 0;
-      let activeRow = null;
-      let hasPrev = false;
-      let lastOcr = [];
-      await scanCroppedGrayFramesAsync(
-        deliverablePath,
-        { x: 0, y: bandY0, width: actualSize[0], height: bandH },
-        (f, bandBuf) => {
-          while (blockCursor < subBlocks.length && f >= subBlocks[blockCursor].endFrame) {
-            blockCursor++;
-          }
-          const row = blockCursor < subBlocks.length && f >= subBlocks[blockCursor].startFrame
-            ? subBlocks[blockCursor]
-            : null;
-          if (!row) {
-            activeRow = null;
-            hasPrev = false;
-            return;
-          }
-          if (row !== activeRow) {
-            activeRow = row;
-            hasPrev = false;
-          }
-          if (!hasPrev || Buffer.compare(bandBuf, prevBand) !== 0) {
-            fullGray.set(bandBuf, bandY0 * actualSize[0]);
-            lastOcr = ocrSubtitleLineFromGray(fullGray, actualSize[0], actualSize[1]);
-            bandBuf.copy(prevBand);
-            hasPrev = true;
-          }
-          sampledTextFrames.push({ frame: f, meta: subsHandle.meta(f), ocr: lastOcr });
-        },
-      );
-    }
-
-    const subtitleLag = readSubtitleLag(appearSec, onsetsSec, spanSec, lagArgs.maxSubtitleLagSec);
-    const readings = {
-      'narration.timing': {
-        appearSec,
-        onsetsSec,
-        spanSec,
-        ...subtitleLag,
-        fadeFrames,
-        leadSec,
-        tailSec,
-      },
-      'color.palette': paletteReading,
-    };
-
-    const measuredForPred = {
-      output: buildMeasuredOutput(probe, specRes),
-      blackFrames: bfdRes?.details?.black ?? [],
-      freezes: (bfdRes?.details?.freezes ?? []).map(([a, b]) => ({ in: a, out: b + 1 })),
-      frames: sampledTextFrames,
-    };
-    const baseResults = question.basePredicates.map((text) => evaluateBasePredicate(text, film, measuredForPred, question.deliverable));
-    const scoringVerdict = scoreL2b(question, readings);
-    const basePass = baseResults.every((r) => r.pass);
-    const verdict = {
-      ...scoringVerdict,
-      basePass,
-      scoringPass: scoringVerdict.pass,
-      pass: basePass && scoringVerdict.pass,
-      base: baseResults,
-    };
-    return { readings, basePredicates: baseResults, verdict, probe };
-  } finally {
-    subsHandle?.dispose();
-  }
+  const measuredForPred = {
+    output: buildMeasuredOutput(probe, specRes),
+    blackFrames: bfdRes?.details?.black ?? [],
+    freezes: (bfdRes?.details?.freezes ?? []).map(([a, b]) => ({ in: a, out: b + 1 })),
+    frames: sampledTextFrames,
+  };
+  const baseResults = question.basePredicates.map((text) => evaluateBasePredicate(text, film, measuredForPred, question.deliverable));
+  const scoringVerdict = scoreL2b(question, readings);
+  const basePass = baseResults.every((r) => r.pass);
+  const verdict = {
+    ...scoringVerdict,
+    basePass,
+    scoringPass: scoringVerdict.pass,
+    pass: basePass && scoringVerdict.pass,
+    base: baseResults,
+  };
+  return { readings, basePredicates: baseResults, verdict, probe };
 }
 
 async function render18_2(question, film, outDir) {
@@ -2136,23 +2169,29 @@ async function render18_2(question, film, outDir) {
 
 async function measure18_2(question, film, rendered) {
   const { deliverablePath } = rendered;
-  const [probe, specRes, bfdRes] = await Promise.all([
-    probeDeliverableSpecAsync(deliverablePath),
+  const scanSize = [192, 108];
+  const probePromise = probeDeliverableSpecAsync(deliverablePath);
+  const [probe, specRes, bfdRes, [pcm, grayFrames]] = await Promise.all([
+    probePromise,
     deliverSpec(deliverablePath),
     blackFreezeDup(deliverablePath),
+    probePromise.then((p) => {
+      const actualFrames = Number.isInteger(p?.frames) && p.frames > 0 ? p.frames : 0;
+      return Promise.all([
+        p?.audio ? decodeAudioMono48kAsync(deliverablePath) : Promise.resolve(new Float32Array(0)),
+        actualFrames > 0 ? decodeAllFramesGrayAsync(deliverablePath, scanSize) : Promise.resolve([]),
+      ]);
+    }),
   ]);
   const actualFps = Number.isFinite(probe?.fps) && probe.fps > 0 ? probe.fps : 0;
   const actualFrames = Number.isInteger(probe?.frames) && probe.frames > 0 ? probe.frames : 0;
 
   // 从真实 MP4 音频解出 3 句旁白起声，第 2、3 句对应 cue_a、cue_b
-  const pcm = probe?.audio ? decodeAudioMono48k(deliverablePath) : new Float32Array(0);
   const speech = detectSpeechSpansFromPcm(pcm, { pauseDb: -45, minPauseSec: 0.25 });
   const audioOnsetFrames = speech.map(([from]) => Math.round(from * actualFps));
   const eventFrames = [audioOnsetFrames[1], audioOnsetFrames[2]];
 
   // 从真实 MP4 解码 192x108 灰度序列，用 evaluate-b4 readMoveStarts 实测两次快速运镜起帧
-  const scanSize = [192, 108];
-  const grayFrames = actualFrames > 0 ? decodeAllFramesGray(deliverablePath, scanSize, actualFrames) : [];
   const scanCount = grayFrames.length;
   const args = question.scoring[0].args;
   const markFrames = scanCount >= 2 ? readMoveStarts((k) => grayFrames[k], [0, scanCount], scanSize, args) : [];
@@ -2250,17 +2289,18 @@ async function render5_1(question, film, outDir) {
 async function measure5_1(question, film, rendered) {
   const { deliverablePath, artifacts } = rendered;
 
-  const [probe, specRes, bfdRes] = await Promise.all([
-    probeDeliverableSpecAsync(deliverablePath),
+  const probePromise = probeDeliverableSpecAsync(deliverablePath);
+  const [probe, specRes, bfdRes, filmPcm, trackPcm] = await Promise.all([
+    probePromise,
     deliverSpec(deliverablePath),
     blackFreezeDup(deliverablePath, { cutThreshold: 24 }),
+    probePromise.then((p) => (p?.audio ? decodeAudioMono48kAsync(deliverablePath) : new Float32Array(0))),
+    decodeAudioMono48kAsync(artifacts.trackWav, { ownWav: true }),
   ]);
   const actualFps = Number.isFinite(probe?.fps) && probe.fps > 0 ? probe.fps : 0;
   const actualFrames = Number.isInteger(probe?.frames) && probe.frames > 0 ? probe.frames : 0;
 
   // 从真实 MP4 音轨与源配乐 track.wav 分别解码 PCM，计算 20 ms 能量包络并交 readMusicAlign
-  const filmPcm = probe?.audio ? decodeAudioMono48k(deliverablePath) : new Float32Array(0);
-  const trackPcm = decodeAudioMono48k(artifacts.trackWav, { ownWav: true });
   const alignArgs = question.scoring.find((s) => s.metric === 'music.align').args;
   const hitArgs = question.scoring.find((s) => s.metric === 'beat.onset-hit').args;
 

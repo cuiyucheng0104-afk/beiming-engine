@@ -9,11 +9,11 @@
 //   read27_1、read29_2、read23_2 从成片量读数，镜头表取工程的片子描述或事件表；readFilm 只量成片这一头；
 //   read30_1 对时间线求值回调在 baseBpm 与 probeBpm 下做纯行为重求值观测（零源码分析）。机器上没有 ffmpeg/ffprobe 时真片读数回 { toolMissing }。
 // shortcut: 命中率和随机基线（05 第 7.1 节的 metric:beat.onset-hit）观测层还没有，先在这里算；它进了 observe/metrics 就换成调它。
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
-import { createInterface } from 'node:readline';
 import { evaluate as evaluateTimeline } from '../../../cards/time/timeline/evaluate.mjs';
 import { audioLoudness, blackFreezeDup, cutScene, cutYdif, deliverSpec } from '../../../observe/metrics/index.mjs';
+import { readYdifSeries } from '../../../observe/metrics/video-audio.mjs';
 import { evaluateAssertion } from '../../../verify/predicates.mjs';
 
 // 离周期网格最近一格有多远；网格向两头无限延伸，周期、相位、时刻同一个单位
@@ -279,11 +279,22 @@ async function metric(pending) {
   if (got.value === null) throw absent(got.details.tool);
   return got;
 }
-function run(tool, args) {
-  const child = spawnSync(tool, args, { maxBuffer: Infinity });
-  if (child.error?.code === 'ENOENT') throw absent(tool);
-  if (child.status !== 0) throw new Error(`${tool}: ${child.error?.message ?? child.stderr}`);
-  return child.stdout;
+function runAsync(tool, args) {
+  return new Promise((accept, reject) => {
+    const child = spawn(tool, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const chunks = [];
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { chunks.push(chunk); });
+    child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr = (stderr + chunk).slice(-4096); });
+    child.once('error', (err) => {
+      if (err?.code === 'ENOENT') reject(absent(tool));
+      else reject(err);
+    });
+    child.once('close', (code) => {
+      if (code === 0) accept(Buffer.concat(chunks));
+      else reject(new Error(`${tool}: ${stderr}`));
+    });
+  });
 }
 // 成片这一头正式谓词核要的量测：画幅、帧率、帧数、色彩标签、黑帧、冻结段（半开区间）、换镜头帧；crop 只看画面的一块认切点
 async function filmed(file, crop, cutThreshold = 24) {
@@ -302,15 +313,18 @@ export const readFilm = orMissing((file, { crop, cutThreshold = 24 } = {}) => fi
 // 起音：声轨解成 16 千赫单声道，每 10 毫秒一格算均方根音量的常用对数（满幅是 0，静音压到 -4），
 // 连续越过 jump 的 10 毫秒窗归成同一次起音、取跳变最大的那一窗，避免同一个渐起音头被重复计数；
 // 同时用 ffprobe 读音视频流 start_time 换算到与视频第 0 帧同一播放时间轴，并裁掉片外越界项。
-function onsets(file, jump, { minGapMs = 0, durationMs } = {}) {
+async function onsets(file, jump, { minGapMs = 0, durationMs } = {}) {
   const resolved = resolve(file);
-  const { streams = [] } = JSON.parse(run('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,start_time', '-of', 'json', resolved]));
+  const [probeOut, bytes] = await Promise.all([
+    runAsync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,start_time', '-of', 'json', resolved]),
+    runAsync('ffmpeg', ['-nostdin', '-hide_banner', '-v', 'error', '-i', resolved, '-map', '0:a:0', '-ac', '1', '-ar', '16000', '-f', 's16le', '-']),
+  ]);
+  const { streams = [] } = JSON.parse(probeOut.toString('utf8'));
   const startOf = (type) => {
     const sec = Number(streams.find((stream) => stream.codec_type === type)?.start_time);
     return Number.isFinite(sec) ? sec : undefined;
   };
   const offsetMs = Math.round(((startOf('audio') ?? 0) - (startOf('video') ?? 0)) * 1000);
-  const bytes = run('ffmpeg', ['-nostdin', '-hide_banner', '-v', 'error', '-i', resolved, '-map', '0:a:0', '-ac', '1', '-ar', '16000', '-f', 's16le', '-']);
   // 拷一份对齐到 2 字节的再按 16 位读
   const pcm = new Int16Array(new Uint8Array(bytes.subarray(0, bytes.length & ~1)).buffer);
   const levels = [];
@@ -379,29 +393,12 @@ function beatOf(onsetsMs) {
 
 // 逐帧亮度差（异步流式读取）：用于同时提取候选切点与判别是否为局部孤立尖峰（硬切在切点帧孤立跳变，连续快摇在相邻多帧维持高帧差平台）
 async function ydifs(file) {
-  const child = spawn('ffmpeg', ['-nostdin', '-hide_banner', '-v', 'error', '-i', resolve(file),
-    '-map', '0:v:0', '-vf', 'signalstats,metadata=print:file=-', '-f', 'null', '-'], { stdio: ['ignore', 'pipe', 'pipe'] });
-  let stderr = '';
-  child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr = (stderr + chunk).slice(-8192); });
-  const closed = new Promise((accept, reject) => {
-    child.once('error', (err) => reject(err?.code === 'ENOENT' ? absent('ffmpeg') : err));
-    child.once('close', (code) => (code === 0 ? accept() : reject(new Error(`ffmpeg: ${stderr}`))));
-  });
-  const values = [];
-  let frame = -1;
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   try {
-    await Promise.all([closed, (async () => {
-      for await (const line of lines) {
-        if (line.startsWith('frame:')) frame = Number(/^frame:(\d+)/.exec(line)?.[1] ?? -1);
-        else if (frame >= 0 && line.startsWith('lavfi.signalstats.YDIF=')) values[frame] = Number(line.slice(23));
-      }
-    })()]);
-  } finally {
-    lines.close();
-    if (child.exitCode === null) child.kill();
+    return await readYdifSeries(file);
+  } catch (err) {
+    if (err?.code === 'ENOENT') throw absent('ffmpeg');
+    throw err;
   }
-  return values;
 }
 
 // 27-1：交付量测、换镜头帧、响度和真峰值从成片量；双栏或低反差硬切用 YDIF 孤立峰突出度 + scdet 联合判别，避免平滑快摇误检或弱硬切漏检
@@ -451,14 +448,17 @@ export const read29_2 = orMissing(async (file, events, { crop, jump = 0.25, cutT
     && (entry.audio === 'click' || entry.sync === 'onset' || (typeof entry.id === 'string' && /^click/i.test(entry.id)));
   return { ...seen, eventsFps: events?.fps, eventsFrames: events?.frames,
     shots: givenShots !== undefined ? givenShots : edges.slice(1).map((out, i) => ({ in: edges[i], out })),
-    clicks: at(isClick), onsetsMs: onsets(musicFile ?? file, jump, { minGapMs, durationMs }) };
+    clicks: at(isClick), onsetsMs: await onsets(musicFile ?? file, jump, { minGapMs, durationMs }) };
 });
 
 // 23-2：章节起点按章节元数据的精确时间基换算毫秒（不四舍五入成整毫秒），强起音和拍子从声轨量；镜头表取工程的片子描述
 export const read23_2 = orMissing(async (file, film, { crop, cutThreshold = 24, jump = 0.35, minGapMs = 0 } = {}) => {
-  const seen = await filmed(file, crop, cutThreshold);
+  const [seen, chaptersOut] = await Promise.all([
+    filmed(file, crop, cutThreshold),
+    runAsync('ffprobe', ['-v', 'error', '-show_chapters', '-of', 'json', resolve(file)]),
+  ]);
   const durationMs = seen.fps > 0 && seen.frames > 0 ? (seen.frames * 1000) / seen.fps : undefined;
-  const { chapters } = JSON.parse(run('ffprobe', ['-v', 'error', '-show_chapters', '-of', 'json', resolve(file)]));
+  const { chapters } = JSON.parse(chaptersOut.toString('utf8'));
   const chapterMs = (chapter) => {
     const [num, den] = typeof chapter.time_base === 'string' ? chapter.time_base.split('/').map(Number) : [];
     const raw = Number.isFinite(chapter.start) && num > 0 && den > 0
@@ -466,7 +466,7 @@ export const read23_2 = orMissing(async (file, film, { crop, cutThreshold = 24, 
       : Number(chapter.start_time) * 1000;
     return Math.round(raw * 1e5) / 1e5;
   };
-  const strongOnsetsMs = onsets(file, jump, { minGapMs, durationMs });
+  const strongOnsetsMs = await onsets(file, jump, { minGapMs, durationMs });
   return { ...seen, shots: film?.shots, chaptersMs: chapters.map(chapterMs), beat: beatOf(strongOnsetsMs), strongOnsetsMs };
 });
 

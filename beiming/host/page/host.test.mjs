@@ -49,6 +49,34 @@ test('画面统计：Rec.709 亮度的百分位；溢出和压死按通道判', 
   assert.deepEqual(clipStats(px), { clipHigh: 0.01, clipLow: 0.9 });
   // 只有一个通道到 1 也算溢出；有一个通道大于 0 就不算压死
   assert.deepEqual(clipStats(new Float32Array([1, 0, 0, 1, 0, 0.001, 0, 1])), { clipHigh: 0.5, clipLow: 0 });
+
+  // 大画幅（超过 1024 像素，走保序基数选择路径）：含负值、-0、极小值、大 HDR 值、平坦分布与 NaN 回退，与 Float32Array.sort 逐位一致
+  const refLuma = (rgba) => {
+    const n = rgba.length / 4, luma = new Float32Array(n);
+    for (let i = 0; i < n; i++) luma[i] = 0.2126 * rgba[i * 4] + 0.7152 * rgba[i * 4 + 1] + 0.0722 * rgba[i * 4 + 2];
+    luma.sort();
+    const at = (q) => luma[Math.max(0, Math.ceil(q * n) - 1)];
+    return { p1: at(0.01), p50: at(0.5), p99: at(0.99) };
+  };
+  const bigN = 4096;
+  const rand = new Float32Array(bigN * 4);
+  for (let i = 0; i < bigN; i++) {
+    const v = (((i * 2654435761) >>> 0) / 4294967296 - 0.15) * 10;
+    rand[i * 4] = v; rand[i * 4 + 1] = v * 0.8; rand[i * 4 + 2] = v * 1.2; rand[i * 4 + 3] = 1;
+  }
+  rand[0] = -0; rand[1] = -0; rand[2] = -0;
+  rand[4] = -Infinity; rand[5] = 0; rand[6] = 0;
+  rand[8] = Infinity; rand[9] = 0; rand[10] = 0;
+  const flat = new Float32Array(bigN * 4);
+  for (let i = 0; i < bigN; i++) flat.set(i < 4000 ? [0.05, 0.05, 0.05, 1] : [0.9, 0.9, 0.9, 1], i * 4);
+  const withNan = new Float32Array(flat);
+  withNan[12] = Number.NaN;
+  for (const sample of [rand, flat, withNan]) {
+    const expected = refLuma(sample);
+    const actual = lumaStats(sample);
+    assert.ok(Object.is(actual.p1, expected.p1) && Object.is(actual.p50, expected.p50) && Object.is(actual.p99, expected.p99),
+      `大画幅 lumaStats 与 sort 不一致：actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)}`);
+  }
 });
 
 test('静态服务只放行本系统的代码、three 和锁定的字体（含 routes/c-style/fonts 的分片与清单），跳不出去', () => {

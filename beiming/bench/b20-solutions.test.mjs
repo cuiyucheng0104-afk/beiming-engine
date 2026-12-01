@@ -20,7 +20,7 @@ import {
   renderSolution,
   validateSolutionFilm,
 } from './solutions/index.mjs';
-import { runFfmpegSync } from './solutions/media.mjs';
+import { runFfmpegAsync } from './solutions/media.mjs';
 import { ocrSubtitleLineFromGray, resolve30_1Events } from './solutions/renderers.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -233,33 +233,35 @@ test('B20-5 R1/R2 回归守卫：18-1 全帧像素 OCR 与单帧篡改/截短、
         "drawbox=x=744:y=996:w=20:h=4:color=0x1A1714@1:t=fill:enable='eq(n,26)'",
       ].join(',');
 
-      runFfmpegSync([
-        '-i', r18.deliverablePath,
-        '-vf', 'drawbox=x=0:y=950:w=1920:h=86:color=0xF5F2E9@1:t=fill,drawbox=x=792:y=960:w=336:h=48:color=0x1A1714@1:t=fill',
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv420p',
-        '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
-        '-c:a', 'copy', solidBarMp4,
-      ]);
-      runFfmpegSync([
-        '-i', r18.deliverablePath,
-        '-vf', 'drawbox=x=950:y=970:w=24:h=32:color=0xF5F2E9@1:t=fill',
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv420p',
-        '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
-        '-c:a', 'copy', corruptMp4,
-      ]);
-      runFfmpegSync([
-        '-i', r18.deliverablePath,
-        '-vf', zceneFilter,
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv420p',
-        '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
-        '-c:a', 'copy', frame26ZceneMp4,
-      ]);
-      runFfmpegSync([
-        '-i', r18.deliverablePath,
-        '-frames:v', '899',
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv420p',
-        '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
-        '-c:a', 'alac', '-shortest', short899Mp4,
+      await Promise.all([
+        runFfmpegAsync([
+          '-i', r18.deliverablePath,
+          '-vf', 'drawbox=x=0:y=950:w=1920:h=86:color=0xF5F2E9@1:t=fill,drawbox=x=792:y=960:w=336:h=48:color=0x1A1714@1:t=fill',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv420p',
+          '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
+          '-c:a', 'copy', solidBarMp4,
+        ]),
+        runFfmpegAsync([
+          '-i', r18.deliverablePath,
+          '-vf', 'drawbox=x=950:y=970:w=24:h=32:color=0xF5F2E9@1:t=fill',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv420p',
+          '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
+          '-c:a', 'copy', corruptMp4,
+        ]),
+        runFfmpegAsync([
+          '-i', r18.deliverablePath,
+          '-vf', zceneFilter,
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv420p',
+          '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
+          '-c:a', 'copy', frame26ZceneMp4,
+        ]),
+        runFfmpegAsync([
+          '-i', r18.deliverablePath,
+          '-frames:v', '899',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv420p',
+          '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
+          '-c:a', 'alac', '-shortest', short899Mp4,
+        ]),
       ]);
 
       const [m18Bar, m18Corrupt, m18Frame26, m18Short] = await Promise.all([
@@ -310,19 +312,21 @@ test('B20-5 R1/R2 回归守卫：18-1 全帧像素 OCR 与单帧篡改/截短、
       // 3) 15-2：错帧率 24/1 必须由 ffprobe 实测出 fps=24 并判 pass === false；多出音轨亦被拦下
       const r15 = await renderSolution('15-2', join(root, '15-2-orig'));
       const fps24Mp4 = join(root, '15-2-24fps.mp4');
-      runFfmpegSync([
-        '-i', r15.deliverablePath,
-        '-vf', 'setpts=N/(24*TB)',
-        '-r', '24/1',
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '12', '-g', '1', '-pix_fmt', 'yuv420p',
-        '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
-        fps24Mp4,
-      ]);
       const audioMp4 = join(root, '15-2-with-audio.mp4');
-      runFfmpegSync([
-        '-i', r15.deliverablePath,
-        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=10',
-        '-c:v', 'copy', '-c:a', 'alac', '-shortest', audioMp4,
+      await Promise.all([
+        runFfmpegAsync([
+          '-i', r15.deliverablePath,
+          '-vf', 'setpts=N/(24*TB)',
+          '-r', '24/1',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '12', '-g', '1', '-pix_fmt', 'yuv420p',
+          '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
+          fps24Mp4,
+        ]),
+        runFfmpegAsync([
+          '-i', r15.deliverablePath,
+          '-f', 'lavfi', '-i', 'sine=frequency=440:duration=10',
+          '-c:v', 'copy', '-c:a', 'alac', '-shortest', audioMp4,
+        ]),
       ]);
       const [m15BadFps, m15Audio] = await Promise.all([
         measureSolution('15-2', { ...r15, deliverablePath: fps24Mp4 }),

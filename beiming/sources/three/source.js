@@ -224,9 +224,15 @@ export function createThreeSource({ THREE, host }) {
     }
 
     const flipRows = (raw, [w, h]) => {
-      const out = new raw.constructor(raw.length);
-      for (let y = 0; y < h; y++) out.set(raw.subarray((h - 1 - y) * w * 4, (h - y) * w * 4), y * w * 4);
-      return out;
+      const stride = w * 4;
+      const tmp = new raw.constructor(stride);
+      for (let top = 0, bot = h - 1; top < bot; top++, bot--) {
+        const tOff = top * stride, bOff = bot * stride;
+        tmp.set(raw.subarray(tOff, tOff + stride));
+        raw.copyWithin(tOff, bOff, bOff + stride);
+        raw.set(tmp, bOff);
+      }
+      return raw;
     };
 
     /** RGBA 浮点数组（GL 的行序）传成纹理，用完由调用方 dispose */
@@ -318,8 +324,25 @@ export function createThreeSource({ THREE, host }) {
     const drawAux = (size, pass, timed) => withAux(pass, () => draw(size, timed));
 
     const pick = (rgba, channels) => {
-      const n = rgba.length / 4, out = new Float32Array(n * channels.length);
-      for (let i = 0; i < n; i++) channels.forEach((c, k) => { out[i * channels.length + k] = rgba[i * 4 + c]; });
+      const n = rgba.length / 4, kLen = channels.length, out = new Float32Array(n * kLen);
+      if (kLen === 1) {
+        const c0 = channels[0];
+        for (let i = 0; i < n; i++) out[i] = rgba[i * 4 + c0];
+      } else if (kLen === 3) {
+        const [c0, c1, c2] = channels;
+        for (let i = 0; i < n; i++) {
+          const s = i * 4, d = i * 3;
+          out[d] = rgba[s + c0]; out[d + 1] = rgba[s + c1]; out[d + 2] = rgba[s + c2];
+        }
+      } else {
+        for (let i = 0; i < n; i++) for (let k = 0; k < kLen; k++) out[i * kLen + k] = rgba[i * 4 + channels[k]];
+      }
+      return out;
+    };
+
+    const pickU32 = (rgba, channel) => {
+      const n = rgba.length / 4, out = new Uint32Array(n);
+      for (let i = 0; i < n; i++) out[i] = rgba[i * 4 + channel];
       return out;
     };
 
@@ -351,15 +374,37 @@ export function createThreeSource({ THREE, host }) {
         if (plan.layers.length) {
           // 逐子帧累积（04 §3.1）：每个子帧只渲后期链之前的场景，读回后在线性光里逐像素取算术平均。
           // 场景参考镜头读回的是 RGBA16F 目标里的半浮点位型，解成数再加
-          const sum = new Float64Array(plan.size[0] * plan.size[1] * 4);
-          for (const sub of plan.subs) {
-            applyAt(sub);
+          const len = plan.size[0] * plan.size[1] * 4;
+          const nSubs = plan.subs.length;
+          let raw;
+          if (nSubs === 1) {
+            applyAt(plan.subs[0]);
             drawScene(plan.size, timed, rtScene);
             tris = sceneTris;
-            const px = sceneRef ? readHalf(plan.size, timed) : readRaw(rt, plan.size, timed);
-            for (let i = 0; i < sum.length; i++) sum[i] += sceneRef ? HALF_FLOATS[px[i]] : px[i];
+            if (sceneRef) {
+              const px = readHalf(plan.size, timed);
+              raw = new Float32Array(len);
+              for (let i = 0; i < len; i++) raw[i] = HALF_FLOATS[px[i]];
+            } else {
+              raw = readRaw(rt, plan.size, timed);
+            }
+          } else {
+            const sum = new Float64Array(len);
+            for (const sub of plan.subs) {
+              applyAt(sub);
+              drawScene(plan.size, timed, rtScene);
+              tris = sceneTris;
+              if (sceneRef) {
+                const px = readHalf(plan.size, timed);
+                for (let i = 0; i < len; i++) sum[i] += HALF_FLOATS[px[i]];
+              } else {
+                const px = readRaw(rt, plan.size, timed);
+                for (let i = 0; i < len; i++) sum[i] += px[i];
+              }
+            }
+            raw = new Float32Array(len);
+            for (let i = 0; i < len; i++) raw[i] = sum[i] / nSubs;
           }
-          let raw = Float32Array.from(sum, (v) => v / plan.subs.length);
           // 后期链对平均后的结果只跑一次；它要的深度取 sub = 0（R 是平面深度，米；A 是 0 表示没打到）
           if (post.length) {
             // 后期通道自己的参数也取 (f, sub = 0)，不管要不要深度：不然加一个读深度的通道会改掉别的通道取值的时刻
@@ -379,9 +424,9 @@ export function createThreeSource({ THREE, host }) {
               mean.dispose();
             }
           }
+          if (sceneRef) extra = { rgba16f: flipRows(landHalf(raw, plan.size, timed), plan.size) };
           color = flipRows(raw, plan.size);
           layers.color = { type: 'f32', components: ['R', 'G', 'B', 'A'], size: plan.size, data: color };
-          if (sceneRef) extra = { rgba16f: flipRows(landHalf(raw, plan.size, timed), plan.size) };
         }
 
         // 辅助层和元数据取同一个样本：sub = 0，针孔，不累积，像素中心
@@ -398,13 +443,13 @@ export function createThreeSource({ THREE, host }) {
           }
           // shortcut: 编号经 32 位浮点目标读回，超过 16777216 会丢精度；实体多到那个量级时换整数目标
           if (plan.layers.includes('objectId')) {
-            layers.objectId = { type: 'u32', components: ['id'], size: plan.size, data: Uint32Array.from(pick(px, [1])) };
+            layers.objectId = { type: 'u32', components: ['id'], size: plan.size, data: pickU32(px, 1) };
             // 场景参考通路的编号层另渲一张宽高各两倍的：照样点采样、不抗锯齿，子样本落在各自的中心上，编号还是整数。
             // 层文件 objectId 不从它来：像素中心不是它的任何一个子样本（输出通道契约 PS4 要的是像素中心）
             if (extra) {
               const twice = plan.size.map((n) => n * 2);
               fits(twice, '场景参考镜头的 2 倍编号目标');
-              extra.objectId2x = Uint32Array.from(pick(drawAux(twice, 0, timed), [1]));
+              extra.objectId2x = pickU32(drawAux(twice, 0, timed), 1);
             }
           }
         }

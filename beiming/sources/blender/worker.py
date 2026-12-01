@@ -81,9 +81,9 @@ class Ctx:
 
 
 def pick_device():
-    """按平台找显卡后端：Linux 试 OPTIX、CUDA，macOS 试 METAL；都没有就用 CPU。返回实际用的后端和显卡名。"""
+    """按平台找显卡后端：macOS 试 METAL，其余平台依次试 OPTIX、CUDA、HIP、ONEAPI；都没有就用 CPU。返回实际用的后端和显卡名。"""
     prefs = bpy.context.preferences.addons['cycles'].preferences
-    for backend in () if CPU_ONLY else (('METAL',) if sys.platform == 'darwin' else ('OPTIX', 'CUDA')):
+    for backend in () if CPU_ONLY else (('METAL',) if sys.platform == 'darwin' else ('OPTIX', 'CUDA', 'HIP', 'ONEAPI')):
         try:
             prefs.compute_device_type = backend
         except TypeError:
