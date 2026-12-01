@@ -5,7 +5,7 @@
 // - createRemoteJobHandler：生成可挂载到 loadQueue(dir, { handlers: { remote } }) 的异步执行器。
 // 架构边界：本模块不导入 beiming/ 目录之外的任何仓库模块，远端 CLI 路径或 runner 由宿主显式注入。
 import { Buffer } from 'node:buffer';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -698,6 +698,7 @@ async function runInjected(runner, plan, { signal, timeoutMs, reportGraceMs, onR
   }
 }
 
+const REFETCH_MS = 20_000;   // 补账时向工作站重取运行记录的上限
 const RECOVER_KIND = 'remote-run-record';
 
 // 读运行记录：读不到（还没取回、正写一半）交回 undefined，之后可能读得到；提交号或运行编号对不上交回 null，那不是这一轮的记录。
@@ -801,7 +802,8 @@ function usageOf(run) {
   }
   const obj = isPlainObject(run.raw) ? run.raw : null;
   const envelope = typeof obj?.stdout === 'string' ? parseJsonEnvelope(obj.stdout) : obj;
-  const { conflict, expected } = expectedRunId(run.recovery.current().runId ?? undefined, reportedRunId(obj, envelope));
+  const registered = run.recovery.current().runId;
+  const { conflict, expected } = expectedRunId(registered ?? undefined, reportedRunId(obj, envelope));
   const rawPath = obj?.manifestPath ?? obj?.runJson ?? envelope?.runJson ?? null;
   const manifestPath = typeof rawPath === 'string' && rawPath ? path.resolve(run.cwd, rawPath) : undefined;
   run.recovery.update({ runId: expected, manifestPath });
@@ -814,15 +816,21 @@ function usageOf(run) {
     if (checkRunRecord(obj.manifest, run.commit, expected ?? obj.manifest.runId)) {
       return settled(extractRemoteCost(obj, obj.manifest, envelope, elapsedMs, run.baseCost), obj.manifest, envelope);
     }
+    return pending(received ? { received } : {});   // 记录不是本轮的：不采信，也不退回别的结算路
   } else if (manifestPath) {
     const read = readRunRecord(manifestPath, run.commit, expected);
     if (read) return settled(extractRemoteCost(obj, read.record, envelope, elapsedMs, run.baseCost), read.record, envelope, read.digest);
     return pending(received ? { received } : {});
   }
-  if (received) return settled(received, undefined, envelope);
-  // 命令行标明用量完整、却既没有运行记录也没有成本字段（远端命令没开跑就结束）：按实测耗时结算
-  if (envelope?.remote?.usage === 'complete') return settled(extractRemoteCost(obj, null, envelope, elapsedMs, run.baseCost), undefined, envelope);
-  return pending({});
+  // 没有运行记录：派发已整体核验通过的成功（注入的执行函数直接交回用量）照旧按交回的结算；
+  // 其余只有本轮登记过的运行编号与作业实例都对上的「未启动」回执，才按实测耗时结算；别的一律待补账
+  if (received && run.succeeded) return settled(received, undefined, envelope);
+  const receipt = envelope?.remote?.receipt;
+  if (isPlainObject(receipt) && receipt.status === 'not-started' && typeof registered === 'string' && receipt.runId === registered &&
+      typeof run.instance === 'string' && receipt.instance === run.instance) {
+    return { cost: extractRemoteCost(obj, null, envelope, elapsedMs, run.baseCost) };
+  }
+  return pending(received ? { received } : {});
 }
 
 // 「这一轮用量完整吗」的唯一判断。远程命令行一侧在运行记录顶层写 usage / usageGaps，在信封的 remote 上写同样两项
@@ -974,6 +982,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
     reportGraceMs = REPORT_GRACE_MS,
     onRecover,
     onProcess,
+    instance,
   } = options;
 
   checkBoolean(verify, 'verify');
@@ -997,7 +1006,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
 
   const recovery = createRecovery(plan, onRecover);
   recovery.start(); // 写盘失败直接抛出：没登记的远程轮次不派发
-  const run = { startedAt: performance.now(), recovery, commit: plan.commit, cwd, baseCost, launched: false };
+  const run = { startedAt: performance.now(), recovery, commit: plan.commit, cwd, baseCost, launched: false, instance };
   try {
     const result = await dispatchOnce();
     run.succeeded = true;
@@ -1028,7 +1037,8 @@ export async function dispatchRemoteJob(spec, options = {}) {
       raw = ran.raw;
     } else {
       raw = await spawnRemoteCli(resolvedCliPath, plan.args, {
-        cwd, env, signal, timeoutMs, reportGraceMs, onRunRecord,
+        // 作业实例交给命令行，「未启动」回执里带回来核对
+        cwd, env: typeof instance === 'string' ? { ...(env ?? process.env), BEIMING_JOB_INSTANCE: instance } : env, signal, timeoutMs, reportGraceMs, onRunRecord,
         onSpawn: pid => {
           run.launched = true;
           onProcess?.({ pid, group: process.platform !== 'win32' });
@@ -1355,9 +1365,15 @@ export function createRemoteJobHandler(options = {}) {
       ...(reportGraceMs !== undefined && { reportGraceMs }),
       ...(typeof registerRecovery === 'function' && { onRecover: registerRecovery }),
       ...(typeof registerProcess === 'function' && { onProcess: registerProcess }),
+      ...(typeof job.instance === 'string' && { instance: job.instance }),
     });
 
     return typeof step === 'function' ? step('remote-dispatch', run) : run();
+  }
+  const refetched = new Set();
+  const machineArgs = [];
+  for (const [flag, value] of [['--machines', machinesFile], ['--transport', transport], ['--ssh', ssh], ['--shell', shell], ['--root', root]]) {
+    if (value !== undefined) pushOption(machineArgs, flag, value);
   }
   // 重启后补账：队列把待补账事件里落盘的找回标识与已收到的用量交回来；运行记录读得到、与已收到的按字段合并后用量完整才交回，
   // 否则交回 undefined，继续待补账。
@@ -1367,7 +1383,13 @@ export function createRemoteJobHandler(options = {}) {
         typeof recover.runId !== 'string') {
       return undefined; // 不知道运行记录在哪、或不知道该是哪一次运行：找不回，保持待补账
     }
-    const read = readRunRecord(recover.manifestPath, recover.commit, recover.runId);
+    let read = readRunRecord(recover.manifestPath, recover.commit, recover.runId);
+    // 本机没有这份记录（断连、控制机被强杀）：按运行编号向工作站取一次持久化的那份，取不到就保持待补账
+    if (read === undefined && cliPath && typeof recover.machine === 'string' && !refetched.has(recover.runId)) {
+      refetched.add(recover.runId);
+      spawnSync(process.execPath, [cliPath, 'fetch', recover.machine, '--run', recover.runId, '--json', ...machineArgs], { cwd, env, stdio: 'ignore', timeout: REFETCH_MS, windowsHide: true });
+      read = readRunRecord(recover.manifestPath, recover.commit, recover.runId);
+    }
     if (!read) return undefined;
     // 落盘过缺项的：只有新的（内容变了）、标明完整的运行记录才证明补齐了
     if (Array.isArray(recover.usageGaps) && recover.usageGaps.length > 0 &&
