@@ -295,7 +295,9 @@ fn noise_fbm_3d(p: vec3f, detail: f32, roughness: f32, lacunarity: f32, use_norm
   var amp = 1.0;
   var maxamp = 0.0;
   var sum = 0.0;
-  let n = i32(detail);
+  // float_to_int(detail)。detail 在节点里已夹到 0 到 15；非数值经 min、max 之后各家显卡给的不一样，转整数可能是任意数，
+  // 循环次数再两头夹一次（与查表下标同一种守卫），有效的输入结果不变
+  let n = clamp(i32(detail), 0, 15);
   for (var i = 0; i <= n; i++) {
     let t = snoise_3d(fscale * p);
     sum += t * amp;

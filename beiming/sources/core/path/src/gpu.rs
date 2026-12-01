@@ -3501,8 +3501,27 @@ mod tests {
         // 查表的下标两头都夹（非数值转成整数是多少各家显卡不一样，可以是负的）：五个查表函数加像素滤波表
         assert!(!t.contains("min(i32("), "查表的下标只夹了上头");
         assert_eq!(t.matches("= clamp(i32(").count(), 6);
-        for hwrt in [false, true] {
-            let k = kernel_wgsl(&t, &KernelVariant::new(hwrt, KernelSwitches::default(), 0));
+        // 带材质节点图的内核（拼进节点的数学与每张图的函数）：同样的守卫一条不少；节点代码里浮点转整数的两处（色带的格、
+        // 噪声的倍频数）同样两头夹，节点代码里没有别的按下标读的表
+        use crate::nodegraph::{compile, kernel_code, Graph};
+        let ramp = serde_json::json!({
+            "nodes": [
+                { "id": "co", "type": "texture_coordinate", "inputs": {} },
+                { "id": "len", "type": "vector_math", "operation": "length", "inputs": { "a": { "node": "co", "output": "object" }, "b": [0.0, 0.0, 0.0] } },
+                { "id": "c", "type": "rgb_ramp", "interpolation": "linear", "colorMode": "rgb",
+                  "elements": [{ "position": 0.0, "color": [0.0, 0.0, 0.0] }, { "position": 1.0, "color": [1.0, 1.0, 1.0] }], "inputs": { "fac": { "node": "len", "output": "value" } } }
+            ],
+            "outputs": { "baseColor": { "node": "c", "output": "color" } }
+        });
+        let body = |g: &serde_json::Value| compile(&Graph::parse(g, "g").unwrap(), "m", "g").unwrap();
+        let (functions, dispatch) = kernel_code(&[(0, body(&crate::nodegraph::tests::grainy())), (1, body(&ramp))]);
+        let k = Kernel { features: 0, functions: String::new(), volume_functions: String::new(), geometry_functions: String::new(), graph_functions: format!("{SVM}\n{functions}"), graph_dispatch: dispatch, hash: 0 };
+        let graphed = kernel_source(&t, &k);
+        assert!(!graphed.contains("min(i32("));
+        assert_eq!(graphed.matches("= clamp(i32(").count(), 6 + 2);
+        assert!(graphed.contains("let n = clamp(i32(detail), 0, 15);") && graphed.contains("let i = clamp(i32(f), 0, RAMP_TABLE_SIZE - 1);"));
+        for (t, hwrt) in [(&t, false), (&t, true), (&graphed, false), (&graphed, true)] {
+            let k = kernel_wgsl(t, &KernelVariant::new(hwrt, KernelSwitches::default(), 0));
             // 环境贴图的行、列累积表：第 0 行、第 0 列不往前读一格（无符号下标减 1 会绕成 0xffffffff）
             assert!(!k.contains("env_cdf_at(y - 1u)") && !k.contains("env_cdf_at(base + x - 1u)"));
             assert!(k.contains("env_cdf_at(max(y, 1u) - 1u)") && k.contains("env_cdf_at(base + max(x, 1u) - 1u)"));

@@ -2054,6 +2054,12 @@ mod tests {
         let some = crate::gpu::Kernel::new(&scene(&graphed), [0; crate::GROUPS]);
         assert!(some.graph_functions.contains("fn svm_math(") && some.graph_functions.contains("fn node_graph_0(") && some.graph_dispatch.contains("node_graph_0(sd, r.inputs, width)"));
         assert_ne!(none.hash, some.hash);
+        // 编译缓存按内核的哈希取（gpu.rs `cached`，封顶后整个清掉）：同一张图哈希相同，图里只差一个常数哈希就不同
+        assert_eq!(crate::gpu::Kernel::new(&scene(&graphed), [0; crate::GROUPS]).hash, some.hash);
+        let mut other = bare.clone();
+        let g2 = serde_json::to_string(&graph).unwrap().replace("0.25", "0.375");
+        other.materials[0].graph = Some(crate::nodegraph::Graph::parse(&serde_json::from_str(&g2).unwrap(), "g").unwrap());
+        assert_ne!(crate::gpu::Kernel::new(&scene(&other), [0; crate::GROUPS]).hash, some.hash);
 
         let m = |extra: serde_json::Value| {
             let mut v = serde_json::json!({ "name": "m", "closure": "surface", "params": { "baseColor": [0.5, 0.5, 0.5], "metallic": 0.0, "roughness": 0.5 }, "graph": graph });
