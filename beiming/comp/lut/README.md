@@ -9,12 +9,12 @@
 | 次序 | 文件 | 来源 | ffmpeg 里 |
 |---|---|---|---|
 | 0 | `00-ops.json` | `config.ocio`：色域矩阵、log2、分配到 0 到 1（−12.47393 到 12.5260688 档） | `geq` |
-| 1 | `01-luminance_compensation_bt2020.cube` | Blender 自带的 37³ 表，原样复制 | `lut3d`（四面体） |
+| 1 | `01-luminance_compensation_bt2020.cube` | Blender 自带的 37³ 表，复制时换行规整成 LF | `lut3d`（四面体） |
 | 2 | `02-ops.json` | `config.ocio`：解回线性、色域矩阵、外观的 log 式对比度（1.2，枢轴 0.4）、再分配 | `geq` |
-| 3 | `03-AgX_Base_sRGB.cube` | Blender 自带的 57³ 表，原样复制 | `lut3d`（四面体） |
+| 3 | `03-AgX_Base_sRGB.cube` | Blender 自带的 57³ 表，复制时换行规整成 LF | `lut3d`（四面体） |
 | 4 | `04-ops.json` | `config.ocio`：2.4 次方、sRGB 编码 | `geq` |
 
-表与表之间的算子写成参数、用 `geq` 双精度直算，不用一维表（`lut1d`）：log2 作用在线性 HDR 上（样本到 2000），`lut1d` 最多 65536 个等距点，定义域要么截掉高光、要么格距大到 0.03，暗部的 log2 插值精度达不到色彩门的 1e-4。跨通道的色域矩阵本身可以用 `colorchannelmixer` 在浮点上做，不是用一维表的障碍。参数每个数取 10 位有效数字写进 JSON：同一份配置，OCIO 合并矩阵在 arm64 与 x86-64 上末一两位二进制不同，取整之后苹果机与 Linux 上的 Blender 派生出的文件逐字节相同。
+表与表之间的算子写成参数、用 `geq` 双精度直算，不用一维表（`lut1d`）：log2 作用在线性 HDR 上（样本到 2000），`lut1d` 最多 65536 个等距点，定义域要么截掉高光、要么格距大到 0.03，暗部的 log2 插值精度达不到色彩门的 1e-4。跨通道的色域矩阵本身可以用 `colorchannelmixer` 在浮点上做，不是用一维表的障碍。参数每个数取 10 位有效数字写进 JSON：同一份配置，OCIO 合并矩阵在 arm64 与 x86-64 上末一两位二进制不同，取整之后苹果机与 Linux 上的 Blender 派生出的文件逐字节相同。Windows 官方 Blender 安装包自带的 `config.ocio` 与 `.cube` 是 CRLF 换行（发行 zip 里就是这样，与仓库检出无关），其他平台是 LF；复制 `.cube` 和算配置哈希时都先把 CR LF 规整成 LF（`bake-agx.mjs` 的 `lfBytes`），规整后三个平台逐字节相同，清单只登记一份。
 
 **算子文件不进仓库，清单进仓库。** `ensureViewChain({ blenderBin, dir })` 把算子文件先派生到同级暂存目录，逐个对 [`view-chain-lock.json`](view-chain-lock.json) 核 sha256 通过后再替换 `dir`（`out/` 下或服务的数据目录 `view/agx-mhc.chain/`）：缺文件报 `env.missing-tool`，多出、条目类型不对或哈希对不上报 `env.lib-mismatch`；核得过的目录不再要 Blender。许可登记见 `docs/rights/register.md` R19（许可待补，配置与派生物都不分发）。
 
