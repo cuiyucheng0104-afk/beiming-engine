@@ -6,6 +6,7 @@
 |---|---|
 | 本文件 | 总则（对所有角色都成立的 16 条）、派工流程 |
 | [config.json](config.json) | 子代理配置表：每个角色用什么模型、推理档、起始上下文上限、并发、token 上限 |
+| [dispatch-check.mjs](dispatch-check.mjs) | 派工前的拒发检查（`checkDispatch` 与 CLI `node beiming/crew/dispatch-check.mjs <派工单.json>`）：核对角色名、正数配额与各线并发上限 |
 | [roles/](roles/) | 每个角色一份提示词 |
 | [templates/](templates/) | 实现、复核、移植三份任务书模板，各九节 |
 | [formats/](formats/) | 进度单和每日交接单的格式 |
@@ -57,6 +58,6 @@
 | 6 | 集成负责人 | 不过就修一轮、再复核一次；还不过，自己裁决并记进台账。不在子代理之间来回磨 |
 | 7 | 集成负责人 | 过了就按文件名暂存、提交，在台账里记条目编号、提交号、日期 |
 
-配置表里的上限是硬的：起始上下文超上限的任务书不发；引擎仓库里同时写代码的工作包不超过 `limits.engineWriters` 个。
+配置表里的上限是硬的：起始上下文超上限的任务书不发；引擎仓库里同时写代码的工作包不超过 `limits.engineWriters` 个。派工前可运行 `node beiming/crew/dispatch-check.mjs <派工单.json>` 自动核验，自测：`node --test beiming/crew/dispatch-check.test.mjs`。
 
 同一个工作包不派两个代理各写一版再挑。

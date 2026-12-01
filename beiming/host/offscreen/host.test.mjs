@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { loadContracts } from '../../kernel/contracts/validate.mjs';
+import { SourceError } from '../../sources/three/plan.mjs';
 import { openOffscreenHost, probeOffscreenGpu } from './host.mjs';
 
 function makeInput(entry) {
@@ -30,12 +33,16 @@ async function setupOffscreenSpies(t) {
   const origRendererDispose = RendererProto.dispose;
   const origRendererInit = RendererProto.init;
   const origRendererSetSize = RendererProto.setSize;
+  const origRendererSetRenderTarget = RendererProto.setRenderTarget;
+  const origRendererRender = RendererProto.render;
+  const origRendererReadback = RendererProto.readRenderTargetPixelsAsync;
   const origRtDispose = THREE.RenderTarget.prototype.dispose;
   const origGpuDesc = globalThis.navigator ? Object.getOwnPropertyDescriptor(globalThis.navigator, 'gpu') : undefined;
 
   let rendererDisposeCalls = 0;
   let rtDisposeCalls = 0;
   let deviceDestroyCalls = 0;
+  let renderCalls = 0;
   let gpuDeviceProto = null;
   let origDeviceDestroy = null;
 
@@ -54,6 +61,10 @@ async function setupOffscreenSpies(t) {
     RendererProto.dispose = async function spiedDispose(...args) {
       rendererDisposeCalls++;
       return origRendererDispose.apply(this, args);
+    };
+    RendererProto.render = function spiedRender(...args) {
+      renderCalls++;
+      return origRendererRender.apply(this, args);
     };
     THREE.RenderTarget.prototype.dispose = function spiedRtDispose(...args) {
       rtDisposeCalls++;
@@ -76,6 +87,18 @@ async function setupOffscreenSpies(t) {
     });
     RendererProto.init = async function stubInit() { return this; };
     RendererProto.setSize = function stubSetSize() {};
+    RendererProto.setRenderTarget = function stubSetRenderTarget() {};
+    RendererProto.render = function stubRender() { renderCalls++; };
+    RendererProto.readRenderTargetPixelsAsync = async function stubReadback(_rt, _x, _y, w, h) {
+      const px = new Float32Array(w * h * 4);
+      for (let i = 0; i < w * h; i++) {
+        px[i * 4] = 0.25;
+        px[i * 4 + 1] = 0.5;
+        px[i * 4 + 2] = 0.75;
+        px[i * 4 + 3] = 1;
+      }
+      return px;
+    };
     RendererProto.dispose = async function stubDispose() { rendererDisposeCalls++; };
     THREE.RenderTarget.prototype.dispose = function stubRtDispose() { rtDisposeCalls++; };
   }
@@ -85,13 +108,16 @@ async function setupOffscreenSpies(t) {
     RendererProto.dispose = origRendererDispose;
     RendererProto.init = origRendererInit;
     RendererProto.setSize = origRendererSetSize;
+    RendererProto.setRenderTarget = origRendererSetRenderTarget;
+    RendererProto.render = origRendererRender;
+    RendererProto.readRenderTargetPixelsAsync = origRendererReadback;
     THREE.RenderTarget.prototype.dispose = origRtDispose;
     if (!probed.available && origGpuDesc && globalThis.navigator) Object.defineProperty(globalThis.navigator, 'gpu', origGpuDesc);
   });
 
   return {
     usedRealGpu: probed.available,
-    counts: () => ({ rendererDisposeCalls, rtDisposeCalls, deviceDestroyCalls }),
+    counts: () => ({ rendererDisposeCalls, rtDisposeCalls, deviceDestroyCalls, renderCalls }),
   };
 }
 
@@ -182,3 +208,188 @@ test('session.close 与 host.close 在 loaded.dispose 抛错时仍释放 rt、re
   assert.equal(c.rendererDisposeCalls, 2, 'dispose 抛错后仍应释放两个会话的 renderer');
   assert.equal(c.deviceDestroyCalls, 1, 'session.close 抛错后仍应调用 device.destroy');
 });
+
+test('caps 只声明离屏宿主实际支持的输出、查询、模式与 metaNull，并拒绝未实现的辅助层输出', async (t) => {
+  await setupOffscreenSpies(t);
+  const dir = await mkdtemp(join(tmpdir(), 'beiming-offscreen-caps-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await writeFile(join(dir, 'box.shot.mjs'), `
+    export function build({ THREE }) {
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
+      camera.position.set(0, 0, 4);
+      const box = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: 0x808080 }));
+      scene.add(box);
+      return { scene, camera, entities: { box }, state() {}, meta() { return {}; }, dispose() { box.geometry.dispose(); box.material.dispose(); } };
+    }
+  `);
+
+  const host = await openOffscreenHost({ cards: { 'fake.card': {} } });
+  t.after(() => host.close().catch(() => {}));
+
+  const c = host.caps();
+  assert.equal(c.outputs.depth, false);
+  assert.equal(c.outputs.objectId, false);
+  assert.equal(c.outputs.normal, false);
+  assert.equal(c.outputs.motion, false);
+  assert.equal(c.outputs.meta, true);
+  assert.deepEqual(c.sceneQuery, []);
+  assert.deepEqual(c.modes, ['native-code']);
+  assert.deepEqual([...c.metaNull].sort(), ['lights', 'stats.noise', 'stats.tris']);
+
+  const { validate } = await loadContracts();
+  assert.deepEqual(validate(c, 'source', 'caps.schema.json').schemaErrors, []);
+
+  const session = await host.open(makeInput('box.shot.mjs'), { filmDir: dir });
+  t.after(() => session.close().catch(() => {}));
+  for (const aux of ['depth', 'objectId', 'normal']) {
+    await assert.rejects(
+      () => session.render(0, {}, ['color', aux]),
+      (e) => e instanceof SourceError && e.code === 'contract.unsupported-output',
+      `未实现的辅助层 ${aux} 必须报 contract.unsupported-output`,
+    );
+  }
+});
+
+test('render 补齐 meta/0.1 全部必填字段与契约口径，涵盖颜色帧、仅元数据帧与场景参考镜头', async (t) => {
+  const spies = await setupOffscreenSpies(t);
+  const dir = await mkdtemp(join(tmpdir(), 'beiming-offscreen-meta-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await writeFile(join(dir, 'meta.shot.mjs'), `
+    export function build({ THREE }) {
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera(40, 2, 0.1, 100);
+      camera.position.set(0, 0, 5);
+      const box = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: 0x6080a0 }));
+      scene.add(box);
+      return {
+        scene,
+        camera,
+        entities: { box },
+        state(f, sub) { box.position.x = (f + sub) * 0.1; },
+        meta() {
+          return {
+            anchors: { 'box#center': [box.position.x, 0, 0] },
+            texts: [{ id: 'caption', text: '测试字幕', bbox2d: [0, 0, 32, 16] }],
+            readings: { shiftX: box.position.x },
+          };
+        },
+        dispose() { box.geometry.dispose(); box.material.dispose(); },
+      };
+    }
+  `);
+
+  const { validate } = await loadContracts();
+  const host = await openOffscreenHost();
+  t.after(() => host.close().catch(() => {}));
+
+  const displayInput = {
+    film: 'offscreen-meta-film',
+    output: { size: [64, 32], fps: '24/1' },
+    events: { events: [{ id: 'beat', kind: 'named', frame: 11 }] },
+    shot: {
+      id: 's01',
+      in: 10,
+      out: 14,
+      source: 'three',
+      host: 'offscreen',
+      mode: 'native-code',
+      entry: 'meta.shot.mjs',
+      colorRef: 'display',
+      seed: 19,
+      roles: { hero: 'box' },
+      shutter: { angleDeg: 180, samples: 2 },
+    },
+  };
+
+  const session = await host.open(displayInput, { filmDir: dir, tier: 'draft' });
+  t.after(() => session.close().catch(() => {}));
+
+  // 1. 颜色帧（含草稿缩放、快门子帧、事件、锚点、文字框缩放与读数）
+  const colorRes = await session.render(1, {}, ['color', 'meta']);
+  assert.equal(colorRes.meta.format, 'meta/0.1');
+  assert.equal(colorRes.meta.frame, 11);
+  assert.equal(colorRes.meta.shotFrame, 1);
+  assert.equal(colorRes.meta.seed, 19);
+  assert.equal(colorRes.meta.fps, '24/1');
+  assert.deepEqual(colorRes.meta.size, [32, 16]);
+  assert.equal(colorRes.meta.colorRef, 'display');
+  assert.deepEqual(colorRes.meta.units, { meter: 1, up: 'Y', hand: 'right' });
+  assert.equal(colorRes.meta.camera.shutterAngleDeg, 180);
+  assert.equal(colorRes.meta.lights, null);
+  assert.deepEqual(colorRes.meta.events, [{ id: 'beat', frame: 11 }]);
+  assert.deepEqual(colorRes.meta.texts, [{ id: 'caption', text: '测试字幕', bbox2d: [0, 0, 16, 8] }]);
+  assert.equal(colorRes.meta.stats.noise, null);
+  assert.equal(colorRes.meta.stats.tris, null);
+  assert.equal(typeof colorRes.meta.stats.clipHigh, 'number');
+  assert.equal(typeof colorRes.meta.stats.clipLow, 'number');
+  assert.equal(colorRes.meta.entities.length, 1);
+  assert.equal(colorRes.meta.entities[0].role, 'hero');
+  assert.equal(colorRes.meta.entities[0].visible, null);
+  assert.ok(colorRes.meta.entities[0].anchors?.center);
+  const expectedHash = `sha256:${createHash('sha256').update(Buffer.from(colorRes.colorF32.buffer, colorRes.colorF32.byteOffset, colorRes.colorF32.byteLength)).digest('hex')}`;
+  assert.equal(colorRes.meta.hash.color, expectedHash);
+  assert.equal(colorRes.meta.ext?.['three.experimental'], true);
+  assert.equal(colorRes.meta.source.experimental, true);
+
+  // 去掉暂留兼容字段 source.experimental 后，整份元数据必须 100% 通过 meta/0.1 schema 与全部不变量（M2..M16）
+  const strictColorMeta = structuredClone(colorRes.meta);
+  delete strictColorMeta.source.experimental;
+  const vColor = validate(strictColorMeta);
+  assert.deepEqual([vColor.schemaErrors, vColor.violations], [[], {}]);
+
+  // 2. 仅元数据调用（want=['meta']）：不得渲染像素，stats 与 hash.color 必须为 null（M6）
+  const beforeRenderCalls = spies.counts().renderCalls;
+  const metaOnlyRes = await session.render(1, {}, ['meta']);
+  assert.equal(spies.counts().renderCalls, beforeRenderCalls, '仅请求 meta 时不得调用渲染');
+  assert.equal(metaOnlyRes.rgba, null);
+  assert.equal(metaOnlyRes.colorF32, null);
+  assert.equal(metaOnlyRes.meta.stats, null);
+  assert.equal(metaOnlyRes.meta.hash.color, null);
+  assert.equal(metaOnlyRes.meta.timing.renderMs, 0);
+  assert.equal(metaOnlyRes.meta.timing.readbackMs, 0);
+  const strictMetaOnly = structuredClone(metaOnlyRes.meta);
+  delete strictMetaOnly.source.experimental;
+  const vOnly = validate(strictMetaOnly);
+  assert.deepEqual([vOnly.schemaErrors, vOnly.violations], [[], {}]);
+
+  // 3. 场景参考镜头（colorRef='scene'）：stats 不得含 clipHigh/clipLow（M10）
+  const sceneSession = await host.open(
+    { ...displayInput, shot: { ...displayInput.shot, id: 's02', colorRef: 'scene' } },
+    { filmDir: dir, tier: 'final' },
+  );
+  t.after(() => sceneSession.close().catch(() => {}));
+  const sceneRes = await sceneSession.render(0, {}, ['color', 'meta']);
+  assert.equal(Object.hasOwn(sceneRes.meta.stats, 'clipHigh'), false);
+  assert.equal(Object.hasOwn(sceneRes.meta.stats, 'clipLow'), false);
+  const strictSceneMeta = structuredClone(sceneRes.meta);
+  delete strictSceneMeta.source.experimental;
+  const vScene = validate(strictSceneMeta);
+  assert.deepEqual([vScene.schemaErrors, vScene.violations], [[], {}]);
+});
+
+test(
+  '原始 meta（含兼容字段 source.experimental）直接通过 meta/0.1 严格校验（待同步更新双宿主对拍测试后移除 source.experimental）',
+  { todo: '受现有双宿主对拍测试对 meta.source.experimental 的断言约束，待同步调整后再移除该非契约属性' },
+  async (t) => {
+    await setupOffscreenSpies(t);
+    const dir = await mkdtemp(join(tmpdir(), 'beiming-offscreen-strict-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await writeFile(join(dir, 'empty.shot.mjs'), `
+      export function build({ THREE }) {
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
+        return { scene, camera, entities: {}, state() {}, meta() { return {}; }, dispose() {} };
+      }
+    `);
+    const { validate } = await loadContracts();
+    const host = await openOffscreenHost();
+    t.after(() => host.close().catch(() => {}));
+    const session = await host.open(makeInput('empty.shot.mjs'), { filmDir: dir });
+    t.after(() => session.close().catch(() => {}));
+    const res = await session.render(0, {}, ['color', 'meta']);
+    assert.deepEqual(validate(res.meta).schemaErrors, []);
+  },
+);
