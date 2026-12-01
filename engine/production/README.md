@@ -11,7 +11,7 @@
 | `review.js` | 审片记录 `films/<名>/review/<闸>-<日期>.json` 的生成、校验、读取与每道闸的结论 |
 | `state.js` | 状态机 draft → look-approved → animatic-approved → rendered → qa-passed → accepted；闸门判定；运行记录与 QA 报告校验 |
 | `project.js` | ProjectSpec 与 RenderResult 的契约校验（T01）；路线取自注册表；RenderResult 的人工评审与 QA 证据规则 |
-| `routes.js` | 路线注册表（`routes/routes.json`，缺省内置 a / b / c） |
+| `routes.js` | 路线注册表（`routes/routes.json`，缺省内置 a / b / c / d） |
 | `vocab.js` | 审片、评分与问题条目的取值表（叶子模块） |
 | `io.js` | 原子写、独占新建、sha256、JSON 读取与稳定排版 |
 | `cli.js` | `film.js` 的命令行实现（命令约定用 `tools/lib/cli.mjs`，见 `docs/CLI.md`） |
@@ -42,20 +42,20 @@
 
 | 字段 | 规则 |
 |---|---|
-| `route` / `backend` | 注册表 id：`a`（`three`）、`b`（`native`）、`c`（`canvas` / `svg` / `dom` / `three` / `webgl`）。别名 beiming、raea、a-webgl… 能读，但提示改成规范值 |
+| `route` / `backend` | 注册表 id：`a`（`three` / `webgpu`）、`b`（`native`）、`c`（`canvas` / `svg` / `dom` / `three` / `webgl` / `webgpu`）、`d`（`pathtrace`）。别名 beiming、raea、a-webgl、d-pathtrace、pathtrace… 能读，但提示改成规范值 |
 | `output` | `profile` 必填，宽、高、帧率必须等于档位；`frameCount` 是时长的唯一来源。新作品默认 `web-1080p24`；`beiming-1040p24` 只给《北冥》样片 |
 | `shots` | 半开区间 `[in, out)`，首尾相接，正好覆盖 `[0, frameCount)`；切点要落在本镜各轨道一拍 n 的公倍数帧（`tracks[].step`、`actorClockOrigin`），否则提示 `cut-off-step`。作品必填；模版可以不写（`new-film` 生成作品时补整片一个镜头 `S1`，`check --template` 按同一口径读） |
 | `events` | `frame` 是结果帧（看见或听见的那一帧），必须落在 `shot` 里；`end` 不含；写了 `beat` 就必须与 `frame` 同源（第 b 拍所在帧取 floor）；声音写 `audio`（声音表的 cue id：英文字母、数字和 `. _ : -`，如 `bell.glass`；中文说明写进 `visual` / `desc`）。`sync` 与机器 QA 同口径：不写 = 起音对结果帧的硬门，`lip` 口型类可晚 2 帧，`soft` 缓起类超出只记注意，`none` 不查（铺底、渐入） |
 | `qa` | 机器 QA 段（`tools/qa` 读它，[QA-GATE.md](../../docs/quality/QA-GATE.md)）：`intentional` 是刻意的静帧、黑场、闪白（`{ kind, from, to, reason }`，半开区间、写理由；是设计声明，不是豁免）；`safeArea` / `texts` / `visual` / `sync` / `plates` 按键覆盖档位阈值（键名必须是档位里有的）；`clearColor`；`waivers` 是用户批准的 QA 豁免（`approvedBy`、`quote`、`source` 必填，不能是 agent）。改切点时 `intentional` 与豁免帧段跟着镜头走；`intentional[].shot` 写了就必须落在那一镜里（`qa-intentional-outside-shot`），跨切点的不写 `shot` |
 | `timeline` | 节拍三种写法只能用一种：`sections`（按 BPM 分段，`start` 为整数帧）、`beats`（逐拍帧表）、`bars`（小节数组，每小节逐拍帧数）。`drive: "beat"` 时必填（C 路线写 `tempo`） |
 | `tempo` / `cues` | C 路线页面的节拍写法（`routes/c-style/template`）：`tempo` 是 `engine/core/tempo.js` 的段落表 `[{ id, t0, bpm, meter }]`（`t0` 秒，必须落在整帧），`cues` 是画面打点 `{ 名字: [段落, 小节, 拍, 拍内分数] }`。与 `timeline` 只能写一种。校验用页面的同一公式（`createTempo().at`）：每个打点要落在整帧（容差 1e-4 帧，与页面自检相同）、在片长之内，段落存在、拍号不超出小节 |
-| `audio` | `mode`：`script`（声音脚本）、`wav`（现成混音）、`none`、`native`（B 路线）。`targetLUFS` 省略时取档位值。`erb: { "enabled": true }` 打开拟音的 ERB 来源（`engine/audio/erb_foley.py`，缺省关闭） |
+| `audio` | `mode`：`script`（声音脚本）、`wav`（现成混音）、`none`、`native`（B 路线）。`targetLUFS` 省略时取档位值。`erb: { "enabled": true }` 打开拟音的 ERB 来源（`engine/audio/erb_foley.py`，缺省关闭）。`telemetry`（布尔，缺省 false）与 `telemetryScale`（1–32，缺省 8）按需开启画面遥测；`dialogue`（布尔，缺省 true）控制 `dialogue.json` 自动构建；`qa`（布尔，缺省 true；或 `{ strictMasking?, preciseWindow? }`）控制前置声音 QA 门禁与细项 |
 | `deliveries` | 档位 id；帧率与画幅比必须与渲染档相同（换帧率、换画幅要另一份描述） |
 | `style` | A 路线必填（含视觉基准）；look 认可冻结 id 与 version |
 | `assets` | 资产 id，按 `engine/assets/manifest.js` 的注册表核对存在与哈希；作品自带的文件写 `local:<相对路径>` |
-| `credits` / `aigc` | 必填：署名与许可（没有写 `[]`）；`aigc.contains` 必填布尔，为 true 时 `note` 必填，`kinds` 写含哪类（`visual` 含 AI 生成画面、`voice` 配音为 AI 合成、`music` 配乐含 AI 生成，缺省 `visual`），出片编排据此写片尾显式标识与 mp4 comment 隐式标识（决策 D11，`tools/compliance/lib/aigc.mjs`） |
+| `credits` / `aigc` | 必填：署名与许可（没有写 `[]`）；`aigc.contains` 必填布尔，为 true 时 `note` 必填，`kinds` 写含哪类（`visual` 含 AI 生成画面、`voice` 配音为 AI 合成、`music` 配乐含 AI 生成，缺省 `visual`），`tools` 可选写生成工具名数组（写进隐式标识的人读说明），出片编排据此写片尾显式标识与 mp4 comment 隐式标识（决策 D11，`tools/compliance/lib/aigc.mjs`） |
 | `gates` | 只能全开；跳过某一关要在 `review/` 记录用户原话的豁免 |
-| `native` / `cuecheck` | B 路线的原生段；页面型路线（A / C）的拍点核对段 |
+| `native` / `pathtrace` / `cuecheck` | B 路线的原生段；D 路线的物理路径追踪段（`preset`、`spp`、`animaticSpp`、`denoise`、`seed`、`shotSpp`、`overlay`）；A / C / D 路线的拍点核对段 |
 | `mirror` | 只给描述冻结样片的镜像作品（`films/beiming-10s`）：路径相对仓库根，`frozen: true` 时不许写回切点 |
 | `next` | 模版专用：新建后的下一步命令（格式同 `routes/routes.json` 的 `next`），`new-film` 生成作品时去掉；作品里写了只提示 |
 
@@ -111,7 +111,7 @@
 
 ## 5. 与 ProjectSpec 的关系
 
-ProjectSpec（`project.js`，契约见 `docs/routes/contracts.md`）是执行侧的投影：`toProjectSpec(film, { runtime, execution, filmDir })` 把作品描述换成 ProjectSpec（路线写注册表 id，路径换成仓库相对），`fromProjectSpec(spec)` 反过来生成 film.json 骨架。ProjectSpec 的 `route` 接受 a / b / c 与旧值 beiming / raea；a 的风格搬到原生执行（a + native）要声明风格迁移状态。
+ProjectSpec（`project.js`，契约见 `docs/routes/contracts.md`）是执行侧的投影：`toProjectSpec(film, { runtime, execution, filmDir })` 把作品描述换成 ProjectSpec（路线写注册表 id，路径换成仓库相对），`fromProjectSpec(spec)` 反过来生成 film.json 骨架。ProjectSpec 的 `route` 接受 a / b / c / d 与旧值 beiming / raea；a 的风格搬到原生执行（a + native）要声明风格迁移状态。
 
 ## 6. 命令行
 
