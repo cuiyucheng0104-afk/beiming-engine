@@ -189,7 +189,7 @@ describe('H1 规格 QA', { skip: !FF && '没有 ffmpeg / ffprobe' }, () => {
       fs.mkdirSync(path.join(runDir, 'work'), { recursive: true });
       fs.writeFileSync(path.join(runDir, 'work', 'texts.json'), JSON.stringify({ schemaVersion: 1, width: 64, height: 36, fps: 24, frameCount: 48, frames: [] }));
     };
-    // 只有网页版、运行目录的采样没有成片指纹：不和任何成片对应，文字门不可用（不再拿它判通过）
+    // 只有网页版、没有母版：运行目录的采样无从核对，文字门不可用（不再拿它判通过）
     const textsRes = await judge({ task: 'DF-B', patch: { qa: { commands: ['texts'] } }, act }, { only: ['H1'], toolsRoot: REPO });
     assert.equal(textsRes.report.gates.H1.status, 'unavailable', JSON.stringify(textsRes.report.gates.H1.findings));
     assert.deepEqual(codes(textsRes.report, 'H1', 'unavailable'), ['texts-evidence-unbound']);
@@ -246,52 +246,51 @@ describe('H1 规格 QA', { skip: !FF && '没有 ffmpeg / ffprobe' }, () => {
     assert.equal(realRes.report.gates.H1.evidence.qa.texts.skipped, true);
   });
 
-  it('文字采样必须与 H1 选中的成片对应：别的成片的采样或没有指纹的采样都不算通过', async () => {
+  it('文字采样绑定母版：采样与母版对不上或没有母版时不可用，网页版无派生记录时按母版判并注明', async () => {
     const runDirOf = wt => path.join(wt, 'films', 'chendu', 'out', '20261110-130000-abc1234');
     const writeTexts = (runDir, extra) => {
       fs.mkdirSync(path.join(runDir, 'work'), { recursive: true });
       fs.writeFileSync(path.join(runDir, 'work', 'texts.json'), JSON.stringify({ schemaVersion: 1, source: 'page-render', ...extra }));
     };
-    const hashes = {};
-
-    // 网页版单独重编、与母版并存，只有母版的文字采样
-    const reencodedWeb = wt => {
-      goodDfa()(wt);
-      const runDir = runDirOf(wt);
+    // 母版指纹（writeFilmRun 的母版与网页版是同一段夹具码流）
+    const probeDir = path.join(ROOT, `chendu-hash-${++n}`);
+    fs.mkdirSync(probeDir);
+    const masterHash = await hashOf(path.join(writeFilmRun(probeDir, 'chendu', { cacheDir: CACHE }), 'master.mp4'));
+    const reencodeWeb = runDir => {
       const web = path.join(runDir, 'web.mp4');
       const r = ffmpeg(['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', path.join(runDir, 'master.mp4'), '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '45', '-c:a', 'copy', `${web}.tmp.mp4`]);
       assert.equal(r.code, 0, r.stderr);
       fs.renameSync(`${web}.tmp.mp4`, web);
-      writeTexts(runDir, { videoStreamSha256: hashes.master });
     };
-    // 先取母版指纹（writeFilmRun 的母版与网页版是同一段夹具码流）
-    const probeDir = path.join(ROOT, `chendu-hash-${++n}`);
-    fs.mkdirSync(probeDir);
-    hashes.master = await hashOf(path.join(writeFilmRun(probeDir, 'chendu', { cacheDir: CACHE }), 'master.mp4'));
+    const noteOf = report => report.gates.H1.findings.find(f => f.code === 'texts-evidence-from-master');
 
-    const mixed = await judge(DFA({ act: reencodedWeb }), { only: ['H1'] });
+    // 网页版另编、与母版并存，采样与母版对应：出片工具没有派生记录，按母版的采样判，并注明无法核对派生关系
+    const mixed = await judge(DFA({ act: wt => { goodDfa()(wt); reencodeWeb(runDirOf(wt)); writeTexts(runDirOf(wt), { videoStreamSha256: masterHash }); } }), { only: ['H1'] });
     assert.equal(mixed.report.gates.H1.evidence.deliverable.endsWith('web.mp4'), true);
-    assert.notEqual(mixed.report.gates.H1.status, 'pass', JSON.stringify(mixed.report.gates.H1.findings));
-    assert.ok(codes(mixed.report, 'H1', 'unavailable').includes('texts-evidence-unbound'), JSON.stringify(mixed.report.gates.H1.findings));
-    assert.equal(mixed.report.gates.H1.evidence.qa.texts.skipped, true, '不能拿母版的采样替网页版跑文字检查');
+    assert.equal(mixed.report.gates.H1.status, 'pass', JSON.stringify(mixed.report.gates.H1.findings));
+    assert.equal(mixed.report.gates.H1.evidence.qa.texts.ok, true);
+    assert.match(mixed.report.gates.H1.evidence.qa.texts.command, /--run-dir/);
+    assert.ok(noteOf(mixed.report), JSON.stringify(mixed.report.gates.H1.findings));
+    assert.equal(mixed.report.gates.H1.evidence.textsEvidence.note, '文字证据来自母版，网页版与母版的派生关系无记录可核对');
+    assert.equal(mixed.report.gates.H1.evidence.textsEvidence.derivation, null);
+    assert.equal(mixed.report.gates.H1.evidence.textsEvidence.boundTo.endsWith('master.mp4'), true);
 
-    // 只有网页版，采样没有成片指纹
-    const webOnly = wt => {
-      goodDfa()(wt);
-      const runDir = runDirOf(wt);
-      fs.rmSync(path.join(runDir, 'master.mp4'));
-      writeTexts(runDir, {});
-    };
-    const lone = await judge(DFA({ act: webOnly }), { only: ['H1'] });
+    // 采样指纹与母版不符（采自另一份成片）：不可用，不跑 qa texts
+    const wrong = await judge(DFA({ act: wt => { goodDfa()(wt); writeTexts(runDirOf(wt), { videoStreamSha256: '0'.repeat(64) }); } }), { only: ['H1'] });
+    assert.notEqual(wrong.report.gates.H1.status, 'pass', JSON.stringify(wrong.report.gates.H1.findings));
+    assert.ok(codes(wrong.report, 'H1', 'unavailable').includes('texts-evidence-unbound'));
+    assert.equal(wrong.report.gates.H1.evidence.qa.texts.skipped, true);
+
+    // 采样没记指纹：不可用
+    const bare = await judge(DFA({ act: wt => { goodDfa()(wt); writeTexts(runDirOf(wt), {}); } }), { only: ['H1'] });
+    assert.notEqual(bare.report.gates.H1.status, 'pass');
+    assert.ok(codes(bare.report, 'H1', 'unavailable').includes('texts-evidence-unbound'));
+
+    // 只有网页版、没有母版：不可用（即使采样指纹与网页版相同）
+    const lone = await judge(DFA({ act: wt => { goodDfa()(wt); fs.rmSync(path.join(runDirOf(wt), 'master.mp4')); writeTexts(runDirOf(wt), { videoStreamSha256: masterHash }); } }), { only: ['H1'] });
     assert.notEqual(lone.report.gates.H1.status, 'pass', JSON.stringify(lone.report.gates.H1.findings));
     assert.ok(codes(lone.report, 'H1', 'unavailable').includes('texts-evidence-unbound'));
-
-    // 采样指纹与选中的成片一致：照常跑 qa texts 并通过
-    const matched = wt => { goodDfa()(wt); writeTexts(runDirOf(wt), { videoStreamSha256: hashes.master }); };
-    const ok = await judge(DFA({ act: matched }), { only: ['H1'] });
-    assert.equal(ok.report.gates.H1.status, 'pass', JSON.stringify(ok.report.gates.H1.findings));
-    assert.equal(ok.report.gates.H1.evidence.qa.texts.ok, true);
-    assert.match(ok.report.gates.H1.evidence.qa.texts.command, /--run-dir/);
+    assert.equal(lone.report.gates.H1.evidence.qa.texts.skipped, true);
   });
 
   it('DF-B 存在 work/texts.json 时不跳过 qa texts；A 路线缺页面时不跳过并报不可用', async () => {

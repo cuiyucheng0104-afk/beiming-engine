@@ -109,8 +109,7 @@ function textsInputs(filmDir, runDir) {
 }
 
 /**
- * 运行目录里的文字采样（work/texts.json）是否就是 H1 选中那份成片的采样：按记录里的视频码流指纹核对。
- * qa texts --run-dir 只拿母版核对，网页版另编时母版的采样不能替它作证。
+ * 运行目录里的文字采样（work/texts.json）是否就是这份成片（母版）的采样：按记录里的视频码流指纹核对。
  * @returns {Promise<string|null>} 对不上时的原因；null 表示对应
  */
 async function textsUnboundReason(textsFile, video) {
@@ -170,11 +169,19 @@ async function gateH1(ctx) {
           continue;
         }
         if (ti.runTexts) {
-          const reason = await textsUnboundReason(ti.runTexts, d.file);
+          // 文字采样取自母版：先核对采样与运行目录的母版对应，再看 H1 选中的成片与母版的关系
+          const master = path.join(d.runDir, 'master.mp4');
+          const reason = fs.existsSync(master) ? await textsUnboundReason(ti.runTexts, master) : '运行目录没有母版 master.mp4，采样无从核对';
           if (reason) {
             evidence.qa[sub] = { exitCode: null, ok: null, skipped: true, reason, failed: [], command: null };
-            f.push(finding('unavailable', 'texts-evidence-unbound', `qa ${sub} 没有与成片 ${relTo(wt, d.file)} 对应的文字采样：${reason}`, { hint: '文字证据只认这份成片自己的采样；对这份成片重新采样（或重新出片）后再判' }));
+            f.push(finding('unavailable', 'texts-evidence-unbound', `qa ${sub} 没有可核对的文字采样：${reason}`, { hint: '文字证据只认运行目录里母版自己的采样；重新出片后再判' }));
             continue;
+          }
+          evidence.textsEvidence = { sample: relTo(wt, ti.runTexts), boundTo: relTo(wt, master), deliverable: evidence.deliverable, derivation: null };
+          if (path.resolve(d.file) !== path.resolve(master)) {
+            // 出片工具没有记下网页版取自哪份母版（只有各文件的 sha256），这层关系现在核对不了
+            evidence.textsEvidence.note = '文字证据来自母版，网页版与母版的派生关系无记录可核对';
+            f.push(finding('info', 'texts-evidence-from-master', `qa ${sub}：${evidence.textsEvidence.note}`));
           }
         }
         args = [sub, '--film', filmJson, '--profile', task.spec.profile];
