@@ -5,13 +5,19 @@
 """
 import json
 import math
+import struct
 from pathlib import Path
 
 CAPS_PATH = Path(__file__).resolve().parent.parent / 'core' / 'node-caps.json'
 
 # Principled 的输入 → 契约里节点图能接的参数
 PRINCIPLED = {'Base Color': 'baseColor', 'Metallic': 'metallic', 'Roughness': 'roughness', 'Normal': 'normal',
+              'Specular IOR Level': 'specularIorLevel', 'Anisotropic': 'anisotropic',
+              'Anisotropic Rotation': 'anisotropicRotation', 'Tangent': 'tangent',
               'Emission Color': 'emissionColor', 'Emission Strength': 'emissionStrength'}
+# Cycles PrincipledBsdfNode::has_nonzero_weight（scene/shader_nodes.cpp:2798、kernel/svm/types.h:576 CLOSURE_WEIGHT_CUTOFF）：
+# 各向异性常数 >= float32(1e-5) 或接了线才起作用；严格小于它时 Cycles 断开 Anisotropic、Anisotropic Rotation、Tangent
+ANISOTROPIC_CUTOFF = struct.unpack('<f', struct.pack('<f', 1e-5))[0]
 
 # 每种节点：Blender 的插口标识 → 契约里的输入名、输出名；选项：契约名 → 读法。名字的集合由测试对着能力表核
 INPUTS = {
@@ -38,6 +44,7 @@ INPUTS = {
     'layer_weight': {'Blend': 'blend', 'Normal': 'normal'},
     'wave_texture': {'Vector': 'vector', 'Scale': 'scale', 'Distortion': 'distortion', 'Detail': 'detail', 'Detail Scale': 'detailScale', 'Detail Roughness': 'detailRoughness', 'Phase Offset': 'phaseOffset'},
     'voronoi_texture': {'Vector': 'vector', 'Scale': 'scale', 'Detail': 'detail', 'Roughness': 'roughness', 'Lacunarity': 'lacunarity', 'Randomness': 'randomness'},
+    'tangent': {},
 }
 OUTPUTS = {
     'math': {'Value': 'value'}, 'map_range': {'Result': 'result'}, 'mix': {'Color': 'color'},
@@ -49,6 +56,7 @@ OUTPUTS = {
     'vector_math': {'Vector': 'vector', 'Value': 'value'},
     'geometry': {'Normal': 'normal'}, 'layer_weight': {'Fresnel': 'fresnel', 'Facing': 'facing'},
     'wave_texture': {'Fac': 'fac', 'Color': 'color'}, 'voronoi_texture': {'Distance': 'distance', 'Color': 'color', 'Position': 'position'},
+    'tangent': {'Tangent': 'tangent'},
 }
 OPTIONS = {
     'math': {'operation': lambda n: n.operation, 'clamp': lambda n: n.use_clamp},
@@ -70,9 +78,10 @@ OPTIONS = {
                      'ringsDirection': lambda n: n.rings_direction, 'waveProfile': lambda n: n.wave_profile},
     'voronoi_texture': {'dimensions': lambda n: n.voronoi_dimensions, 'feature': lambda n: n.feature, 'distance': lambda n: n.distance,
                         'normalize': lambda n: n.normalize},
+    'tangent': {'directionType': lambda n: n.direction_type, 'axis': lambda n: n.axis},
 }
-# 算出的向量已在北冥的世界坐标里的节点（法线）：只能接原理化 BSDF 的 Normal 或标了 worldNormal 的输入
-CORE_FRAME = ('bump', 'bevel', 'geometry')
+# 算出的向量已在北冥的世界坐标里的节点（法线、切线）：法线只能接原理化 BSDF 的 Normal 或标了 worldNormal 的输入；切线只能接原理化 BSDF 的 Tangent
+CORE_FRAME = ('bump', 'bevel', 'geometry', 'tangent')
 # 向量输入没接线时 Blender 取生成坐标的纹理节点：契约写不出生成坐标，没接线就报不支持
 GENERATED = ('noise_texture', 'wave_texture', 'voronoi_texture')
 
@@ -121,14 +130,33 @@ def convert(value, frm, to):
     return (value[0] + value[1] + value[2]) / 3
 
 
-def build_graph(material, shader, caps, scales=(1.0,)):
+def _f32(x):
+    return struct.unpack('<f', struct.pack('<f', float(x)))[0]
+
+
+def mesh_texture_space(location, size):
+    """照 Cycles blender/util.h mesh_texture_space 在单精度里算生成坐标的线性变换（blender/mesh.cpp:682-709）：
+    generated = p * scale - loc。返回 (scale, neg_loc)，作 POINT Mapping 的 scale 与 location（rotation = 0）"""
+    out_scale, out_neg_loc = [], []
+    for l, s in zip(location, size):
+        s32 = _f32(s)
+        sc = _f32(0.5 / s32) if s32 != 0.0 else 0.0
+        l32 = _f32(_f32(_f32(l) * sc) - 0.5)
+        out_scale.append(sc)
+        out_neg_loc.append(0.0 if l32 == 0.0 else -l32)
+    return out_scale, out_neg_loc
+
+
+def build_graph(material, shader, caps, scales=(1.0,), texspaces=(((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),)):
     """返回 (graph, params, uses_object)：graph 是 {nodes, outputs}，Principled 上没有接到节点的输入时是 None；
-    params 是接了线、却经转接点、静音节点或节点组直通到常数的那几项参数；uses_object 表示图里用了物体坐标。
-    scales 是用这个材质的网格预乘进顶点的缩放（导出器把实例矩阵缩放的立方根乘进顶点），物体坐标要把它除回去。
+    params 是接了线却折叠成常数的参数，以及非默认的高光等级、起作用的各向异性与非零旋转；uses_object 表示图里用了物体坐标。
+    scales 是用这个材质的网格预乘进顶点的缩放（导出器把实例矩阵缩放的立方根乘进顶点），物体坐标要把它除回去；
+    texspaces 是用这个材质的网格的纹理空间 ((location, size), ...) 或不支持原因字符串，切线节点算生成坐标要用。
     超出能力表或规模上限、或写出的图会和 Cycles 渲得不一样时抛 GraphError。
 
-    向量的坐标系：Blender 里算出的向量（物体坐标、常数）在 Blender 的轴上；核心的倒角、凹凸算出的法线在北冥的世界坐标
-    （Y 朝上）里，连线上记 frame='core'，只许接原理化 BSDF 的 Normal；Blender 轴上的向量接 Normal 时补一次换轴。
+    向量的坐标系：Blender 里算出的向量（物体坐标、常数）在 Blender 的轴上；核心的倒角、凹凸、几何法线在北冥的世界坐标
+    （Y 朝上）里，连线上记 frame='core'，只许接原理化 BSDF 的 Normal 或标了 worldNormal 的输入；切线节点算出的切线也在
+    北冥世界坐标里，只许接原理化 BSDF 的 Tangent；Blender 轴上的向量接 Normal/Tangent 时补一次换轴。
 
     来源记成 ('const', 值, 类型) 或 ('link', 连线, 坐标系)。"""
     # 按数据类型同步成几种 Cycles 节点的（新版 Mix）照 blenderDataType 分开登记
@@ -158,7 +186,7 @@ def build_graph(material, shader, caps, scales=(1.0,)):
         nodes.append(record)
 
     def synth(key, make):
-        """导出器补的节点（坐标轴、类型转换、常数法线），同一个来源只补一次"""
+        """导出器补的节点（坐标轴、类型转换、常数法线、默认切线），同一个来源只补一次"""
         if key not in synthetic:
             record, output = make()
             add(record)
@@ -173,23 +201,60 @@ def build_graph(material, shader, caps, scales=(1.0,)):
 
     def refuse_core(r, where=None):
         if r[0] == 'link' and r[2] == 'core':
+            if r[1]['output'] == 'tangent':
+                fail('unsupported', f'{r[1]["node"]} 算出的切线在核心的世界坐标里，只能接原理化 BSDF 的 Tangent', where)
             fail('unsupported', f'{r[1]["node"]} 算出的法线在核心的世界坐标里，只能接原理化 BSDF 的 Normal 或层权重的 Normal 一类要世界坐标法线的输入', where)
 
-    def to_core(got, tag, label):
-        """接到要世界坐标法线的输入上（原理化 BSDF 的 Normal、能力表里标了 worldNormal 的输入）的来源，换成北冥的世界坐标。
-        核心算出的法线（frame='core'）直接接；tag、label 定补的节点的去重键与 id"""
+    def to_core(got, tag, label, allow_tangent=False, where=None):
+        """接到要世界坐标方向的输入上（原理化 BSDF 的 Normal/Tangent、能力表里标了 worldNormal 的输入）的来源，换成北冥的世界坐标。
+        核心算出的法线（frame='core'）直接接；切线节点算出的切线只许接 allow_tangent=True 的 Principled Tangent；
+        tag、label 定补的节点的去重键与 id"""
         if got[0] == 'const':
-            # 经节点组等直通到常数的法线：Cycles 当成 Blender 世界坐标里的方向；换到 Y 朝上，用一个恒等节点写出来
+            # 经节点组等直通到常数的方向：Cycles 当成 Blender 世界坐标里的方向；换到 Y 朝上，用一个恒等节点写出来
             x, y, z = got[1]
             return synth(tag, lambda: ({'id': f'{label}#constant', 'type': 'vector_math',
                                         'operation': 'multiply', 'inputs': {'a': [x, z, 0.0 - y], 'b': [1.0, 1.0, 1.0]}}, 'vector'))
         if got[2] == 'blender':
-            # Blender 轴上算出的向量当法线：绕 X 转 -90 度换到 Y 朝上
+            # Blender 轴上算出的向量：绕 X 转 -90 度换到 Y 朝上
             link = got[1]
             return synth((*tag, 'axes'), lambda: ({'id': f'{label}#core-axes', 'type': 'mapping', 'vectorType': 'point',
                                                    'inputs': {'vector': link, 'location': [0.0, 0.0, 0.0],
                                                               'rotation': [-math.pi / 2, 0.0, 0.0], 'scale': [1.0, 1.0, 1.0]}}, 'vector'))
+        if got[1]['output'] == 'tangent' and not allow_tangent:
+            fail('unsupported', f'{got[1]["node"]} 算出的切线在核心的世界坐标里，只能接原理化 BSDF 的 Tangent', where)
         return got[1]
+
+    def generated_coord(where):
+        """生成坐标（Blender 物体的轴上）：照 Cycles blender/mesh.cpp:682-709 从物体坐标补纹理空间 Mapping。
+        用到切线即视为用了物体坐标（state['object'] = True）"""
+        state['object'] = True
+        if len(set(scales)) != 1:
+            fail('unsupported', f'材质用在预乘缩放不同的网格上（{sorted(set(scales))}），一个 Mapping 补不回物体坐标', where)
+        bad = [t for t in texspaces if isinstance(t, str)]
+        if bad:
+            fail('unsupported', bad[0], where)
+        norm = {(tuple(_f32(x) for x in loc), tuple(_f32(x) for x in sz)) for loc, sz in texspaces}
+        if len(norm) != 1:
+            fail('unsupported', '材质用在纹理空间不同的网格上，一个 Mapping 补不回生成坐标', where)
+        tloc, tsize = next(iter(norm))
+        if not all(math.isfinite(x) for x in (*tloc, *tsize)):
+            fail('unsupported', '网格纹理空间含非有限数', where)
+        try:
+            sc, neg_loc = mesh_texture_space(tloc, tsize)
+        except OverflowError:
+            fail('unsupported', '网格纹理空间超出单精度范围', where)
+        if not all(math.isfinite(x) for x in (*sc, *neg_loc)):
+            fail('unsupported', '网格纹理空间超出单精度范围', where)
+        inv = 1.0 / scales[0]
+
+        def make_gen():
+            co = synth(('generated', 'texco'), lambda: ({'id': 'Generated#texco', 'type': 'texture_coordinate', 'inputs': {}}, 'object'))
+            axes = synth(('generated', 'axes'), lambda: ({'id': 'Generated#blender-axes', 'type': 'mapping', 'vectorType': 'point',
+                                                          'inputs': {'vector': co, 'location': [0.0, 0.0, 0.0],
+                                                                     'rotation': [math.pi / 2, 0.0, 0.0], 'scale': [inv, inv, inv]}}, 'vector'))
+            return ({'id': 'Generated#texspace', 'type': 'mapping', 'vectorType': 'point',
+                     'inputs': {'vector': axes, 'location': neg_loc, 'rotation': [0.0, 0.0, 0.0], 'scale': sc}}, 'vector')
+        return synth(('generated', 'texspace'), make_gen)
 
     def texture_mapping(node, got, path, where):
         """纹理节点自带的映射（Blender 的 texture_mapping，Cycles 同步成 TextureMapping，blender/shader.cpp get_tex_mapping）：
@@ -335,7 +400,7 @@ def build_graph(material, shader, caps, scales=(1.0,)):
                 got = source(socket, path, keep=True)
                 if got is DANGLING:
                     got = ('link', synth(('shading-normal',), lambda: ({'id': 'Shading Normal#geometry', 'type': 'geometry', 'inputs': {}}, 'normal')), 'core')
-                inputs[name] = to_core(at(got, spec['type']), (path, node.name, name), f'{where} {socket.name}')
+                inputs[name] = to_core(at(got, spec['type']), (path, node.name, name), f'{where} {socket.name}', where=where)
                 continue
             generated = ntype in GENERATED and name == 'vector'
             got = source(socket, path, keep=generated)
@@ -352,6 +417,10 @@ def build_graph(material, shader, caps, scales=(1.0,)):
                     if bad:
                         fail('unsupported', f'{socket.name} = {got[1]} {verb} {spec[k]}', where)
             inputs[name] = got[1]
+        for name, spec in entry['inputs'].items():
+            # 能力表带 generated 标记的输入在 Blender 节点上没有对应插口（ShaderNodeTangent），由导出器按网格纹理空间补接
+            if name not in inputs and isinstance(spec, dict) and spec.get('generated'):
+                inputs[name] = generated_coord(where)
         missing = set(entry['inputs']) - set(inputs)
         if missing:
             fail('unsupported', f'缺少输入 {sorted(missing)}', where)
@@ -360,12 +429,82 @@ def build_graph(material, shader, caps, scales=(1.0,)):
         ids[(path, node.name)] = where
 
     graph_outputs, params = {}, {}
+    enabled_sockets = {s.identifier: s for s in shader.inputs if getattr(s, 'enabled', True)}
+    # 各向异性是否起作用：Cycles PrincipledBsdfNode::has_nonzero_weight（scene/shader_nodes.cpp:2798）
+    aniso_sock = enabled_sockets.get('Anisotropic')
+    aniso_active, aniso_source = False, None
+    if aniso_sock is not None:
+        if aniso_sock.is_linked:
+            got = source(aniso_sock, (), keep=True)
+            if got is DANGLING:
+                val = float(_constant(aniso_sock))
+                if val >= ANISOTROPIC_CUTOFF:
+                    aniso_active, aniso_source = True, ('const', val, 'float')
+            else:
+                got = at(got, caps['outputs']['anisotropic']['type'])
+                refuse_core(got)
+                if got[0] == 'link' or got[1] >= ANISOTROPIC_CUTOFF:
+                    aniso_active, aniso_source = True, got
+        else:
+            val = float(_constant(aniso_sock))
+            if val >= ANISOTROPIC_CUTOFF:
+                aniso_active, aniso_source = True, ('const', val, 'float')
+
+    def resolve_optional_float(socket, key, default):
+        if socket.is_linked:
+            got = source(socket, (), keep=True)
+            if got is DANGLING:
+                val = float(_constant(socket))
+                if val != default:
+                    params[key] = val
+                return
+            got = at(got, caps['outputs'][key]['type'])
+            refuse_core(got)
+            if got[0] == 'link':
+                graph_outputs[key] = got[1]
+            elif got[1] != default:
+                params[key] = got[1]
+        else:
+            val = float(_constant(socket))
+            if val != default:
+                params[key] = val
+
+    def default_tangent():
+        # Cycles 5.2.3 scene/shader_graph.cpp:934 + kernel/geom/primitive.h:150：未接线时接生成坐标绕 Z 的径向切线
+        return synth(('default-tangent',),
+                     lambda: ({'id': 'Default Tangent#tangent', 'type': 'tangent', 'directionType': 'radial', 'axis': 'z',
+                               'inputs': {'generated': generated_coord('Default Tangent#tangent')}}, 'tangent'))
+
     for socket in shader.inputs:
-        if not socket.is_linked or not getattr(socket, 'enabled', True):
+        if not getattr(socket, 'enabled', True):
             continue
-        key = PRINCIPLED.get(socket.identifier)
+        ident = socket.identifier
+        if ident in ('Anisotropic', 'Anisotropic Rotation', 'Tangent'):
+            if not aniso_active:
+                continue  # Cycles scene/shader_nodes.cpp:2735：各向异性不起作用时断开这三个输入，不导出、不报错
+            if ident == 'Anisotropic':
+                if aniso_source[0] == 'link':
+                    graph_outputs['anisotropic'] = aniso_source[1]
+                else:
+                    params['anisotropic'] = aniso_source[1]
+            elif ident == 'Anisotropic Rotation':
+                resolve_optional_float(socket, 'anisotropicRotation', 0.0)
+            else:
+                got = source(socket, (), keep=True) if socket.is_linked else DANGLING
+                if got is DANGLING:
+                    graph_outputs['tangent'] = default_tangent()
+                else:
+                    got = at(got, caps['outputs']['tangent']['type'])
+                    graph_outputs['tangent'] = to_core(got, ('tangent',), 'Principled Tangent', allow_tangent=True)
+            continue
+        if ident == 'Specular IOR Level':
+            resolve_optional_float(socket, 'specularIorLevel', 0.5)
+            continue
+        if not socket.is_linked:
+            continue
+        key = PRINCIPLED.get(ident)
         if key is None:
-            fail('unsupported', f'Principled 的 {socket.identifier} 接了线，契约没有这个参数')
+            fail('unsupported', f'Principled 的 {ident} 接了线，契约没有这个参数')
         if caps['outputs'][key]['status'] != 'supported':
             fail('unsupported', f'{key} 不能接节点：{caps["outputs"][key].get("reason", "")}')
         got = source(socket, (), keep=True)
@@ -380,6 +519,8 @@ def build_graph(material, shader, caps, scales=(1.0,)):
                 params[key] = got[1]
         else:
             graph_outputs[key] = to_core(got, ('normal',), 'Principled Normal')
+    if aniso_active and 'tangent' not in graph_outputs:
+        graph_outputs['tangent'] = default_tangent()
     if not graph_outputs:
         return None, params, False
     depth = longest_chain(nodes)
