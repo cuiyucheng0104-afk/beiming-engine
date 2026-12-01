@@ -207,7 +207,7 @@
  "format": "core-limits/0.1",
  "hwrt": true,
  "merged": false,
- "kernel": "cb56f058b71a593d",
- "binSha256": "cae4ad47d2d89cce234dce4e88ccfeb044ae9b278afb1e4570fd82af85c7c1f8",
+ "kernel": "ded34ae0f744a392",
+ "binSha256": "b4df34544f5d98a175533071ce65b6587a46d50ba3d4505414a0b74544e6dd24",
  "upstreamCommit": "c946cc96bdb08979224e851a7fc67a066b1b456b"
 }

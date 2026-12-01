@@ -10,7 +10,7 @@
   "libOpenImageDenoise_device_cpu.dylib": "cb2879fe1c09769aad9794c25464b89f87983befb93f57f925328540a27eb49c",
   "libOpenImageDenoise_device_metal.dylib": "63fe28f0259ed3984ce28a129b773232e4b72503cc19220a433f5baeefa2ec56"
  },
- "kernel": "066e32f5b2647955",
+ "kernel": "381e5eb46fe5f3d8",
  "device": "cpu",
  "prefilter": "none",
  "quality": "high",
@@ -18,7 +18,7 @@
  "spp": 16,
  "width": 320,
  "height": 240,
- "exrSha256": "2d616e8df5b34687a2521f65e50cb047be325467a5185b1a0fd21c41c263a2f0",
+ "exrSha256": "1f96b355e27f016c2f25b0f9123bafea59d48e067c8afebb266e154015cc06d7",
  "sceneSha256": "376797a30ea985c51d602d933dda2020ad8cbc9de16a75b6d27d39f8a8637be6",
  "tolerance": 0.001,
  "maxAbs": 0.000247955322265625,
@@ -37,5 +37,5 @@
   "maxAbs": 2.9455184936523438,
   "maxRel": 2.613167633094264
  },
- "denoiseMs": 68.9
+ "denoiseMs": 55.7
 }

@@ -5,7 +5,7 @@
   "backend": "Vulkan",
   "driver": "NVIDIA"
  },
- "kernel": "25e5d63441f57be7",
+ "kernel": "ded34ae0f744a392",
  "upstreamCommit": "c946cc96bdb08979224e851a7fc67a066b1b456b",
  "level2": {
   "白炉 GGX 0.05": 0.9999891725921789,
@@ -106,7 +106,7 @@
     "light/hidden-in-place-live": "unsupported",
     "light/hidden": "pass 14bf83910f121f37a4bbd7e7898e1d92cfac5f4947637b908072178058050be0",
     "light/many-shadowed-live": "unsupported",
-    "light/many-shadowed": "pass c602ab18e3952459090e13bfa28ef0537cd721f6f7c019d0e48577821890724f",
+    "light/many-shadowed": "pass 8c734952cb4129e341c65a10ac19c4f41f3e7a538d95df1c36cfc7991f3d6507",
     "light/point-inverse-square": "pass 14bf83910f121f37a4bbd7e7898e1d92cfac5f4947637b908072178058050be0",
     "light/rect-card-luminance": "pass 194df8b5ba067b3a615cdea5f22fdfde00cdfcdfa795cfe1be48c469dbe81c5c",
     "light/rect-irradiance": "pass e2f9b6d4ce4d0848d3e8a38329b1ecdcd666f2782ef8b1db9a976604bd6195bb",
@@ -352,7 +352,7 @@
     "light/hidden-in-place-live": "unsupported",
     "light/hidden": "pass 6ed82d8e21187d0e575cbfbcc6f1f9397ee5b2946b2b199cc3e6d51f421115c5",
     "light/many-shadowed-live": "unsupported",
-    "light/many-shadowed": "pass 0ccf015f4ac2cc43370dc1a0bbd229a5b18dc14e9712f680797ca35c3e1a811f",
+    "light/many-shadowed": "pass 2c0545fbc1545b5bb35ad57aa5ee5d5b7f335e4db6ad9612aa9c0b5775e5fb78",
     "light/point-inverse-square": "pass 6ed82d8e21187d0e575cbfbcc6f1f9397ee5b2946b2b199cc3e6d51f421115c5",
     "light/rect-card-luminance": "pass 194df8b5ba067b3a615cdea5f22fdfde00cdfcdfa795cfe1be48c469dbe81c5c",
     "light/rect-irradiance": "pass 5f40ddeaa8547ce2d3a5d4925cc2a80fa2b489da7236b6e40e81098c5fbc8613",
@@ -528,7 +528,7 @@
   }
  },
  "cargo": {
-  "passed": 127,
+  "passed": 169,
   "failed": 0,
   "ignored": 1,
   "failures": []
@@ -538,18 +538,18 @@
   "width": 1920,
   "height": 1080,
   "spp": 256,
-  "firstFrameMs": 5866.1,
-  "steadyS": 0.31889999999999996,
+  "firstFrameMs": 7278.3,
+  "steadyS": 0.3525,
   "samples": {
    "firstFrameMs": [
-    5987.7,
-    5866.1,
-    5791.5
+    7504.6,
+    7065.4,
+    7278.3
    ],
    "steadyS": [
-    0.3975,
-    0.31889999999999996,
-    0.1591
+    0.2846,
+    0.3554,
+    0.3525
    ]
   }
  }
