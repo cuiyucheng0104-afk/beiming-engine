@@ -97,6 +97,47 @@ test('loadLayers：从本地目录解码 8 位颜色/法线与 16 位深度/编�
   await assert.rejects(() => loadLayers(dir, 2), /depth_unit_m/);
 });
 
+test('createLayerLook：outline:false 不污染 renderer 清屏色，render 抛错时仍恢复 renderTarget 与清屏色', async t => {
+  let gpu, createHost;
+  try {
+    ({ loadGpu: gpu } = await import('../../engine/offscreen/load.mjs'));
+    ({ createHost } = await import('../../engine/offscreen/host.mjs'));
+    gpu = await gpu();
+    const probe = await createHost({ gpu, width: 32, height: 32 });
+    const { THREE, TSL } = gpu;
+    const { renderer } = probe;
+    const sentinelRt = new THREE.RenderTarget(8, 8);
+    const lk = createLayerLook({ THREE, TSL, renderer }, 16, 16);
+    const layers = makeSyntheticLayers(16, 16);
+    try {
+      renderer.setRenderTarget(sentinelRt);
+      renderer.setClearColor(0x123456, 0.25);
+
+      // 1. outline: false 清 T.line 后必须恢复调用方清屏色与 alpha
+      lk.render(layers, { outline: false, skipOutputDraw: true });
+      const gotColor = renderer.getClearColor(new THREE.Color()).getHex();
+      assert.equal(gotColor, 0x123456, 'outline:false 不得污染 renderer 清屏色');
+      assert.equal(renderer.getClearAlpha(), 0.25, 'outline:false 不得污染 renderer 清屏 alpha');
+      assert.equal(renderer.getRenderTarget(), sentinelRt, '正常渲染后应恢复原 RenderTarget');
+
+      // 2. render 途中抛错（如非法 paper.scaleMode）时仍须恢复 RenderTarget 与清屏色
+      renderer.setRenderTarget(sentinelRt);
+      renderer.setClearColor(0x654321, 0.5);
+      assert.throws(() => lk.render(layers, { outline: false, paper: { scaleMode: 'bad-mode' }, skipOutputDraw: true }), TypeError);
+      assert.equal(renderer.getRenderTarget(), sentinelRt, 'render 抛错时必须恢复原 RenderTarget');
+      assert.equal(renderer.getClearColor(new THREE.Color()).getHex(), 0x654321, 'render 抛错时必须恢复原清屏色');
+      assert.equal(renderer.getClearAlpha(), 0.5, 'render 抛错时必须恢复原清屏 alpha');
+    } finally {
+      lk.dispose();
+      sentinelRt.dispose();
+      probe.dispose();
+    }
+  } catch (e) {
+    if (String(e?.code || '').startsWith('env.')) return t.skip(`离屏 GPU 不可用：${e.message}`);
+    throw e;
+  }
+});
+
 test('分层风格化 TSL 版对 GLSL 版：final / color / ids / edge / toon 五视图与 split 对拍全部过门，变异全拦下', { timeout: 180000 }, async t => {
   let ref, gpu, createHost;
   try {

@@ -29,6 +29,16 @@ export async function createCanvasFilm({
   const F = designFit({ width: W, height: H, designWidth, designHeight, fit });
   const canvas = createCanvas(W, H), ctx = canvas.getContext('2d');
   canvas.__bmOverlay = true;
+  let saveDepth = 0;
+  if (typeof ctx.save === 'function' && typeof ctx.restore === 'function') {
+    const origSave = ctx.save;
+    const origRestore = ctx.restore;
+    ctx.save = function (...args) { saveDepth++; return origSave.apply(this, args); };
+    ctx.restore = function (...args) {
+      if (saveDepth > 0) saveDepth--;
+      return origRestore.apply(this, args);
+    };
+  }
 
   const canvasTex = new THREE.DataTexture(null, W, H, THREE.RGBAFormat);
   Object.defineProperty(canvasTex.image, 'data', {
@@ -72,7 +82,13 @@ export async function createCanvasFilm({
         ctx.globalCompositeOperation = 'source-over';
         ctx.globalAlpha = 1;
         ctx.clearRect(0, 0, W, H);
-        draw(ctx, t, fn);
+        const baseDepth = saveDepth;
+        ctx.save();
+        try {
+          draw(ctx, t, fn);
+        } finally {
+          while (saveDepth > baseDepth) ctx.restore();
+        }
         canvasTex.needsUpdate = true;
         if (postFn) {
           paper.prepare();

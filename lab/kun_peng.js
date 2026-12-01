@@ -36,13 +36,13 @@ const EXTRA = {
   tail: { fov: 30, sky: [1.4, 0.6, 0.6], cam: k => [-260, -40, -420], look: k => [-300, 10, 0] },
 };
 // &cam=x,y,z&at=x,y,z&fov=f&sky=zoom,ox,oy：自由机位（找海报角度用）
-if (q.has('cam')) {
+if (q.get('cam')) {
   const c = q.get('cam').split(',').map(Number), a = (q.get('at') || '0,0,0').split(',').map(Number);
   EXTRA.custom = { fov: +(q.get('fov') || 32), sky: (q.get('sky') || '1.2,0.5,0.5').split(',').map(Number), cam: () => c, look: () => a };
 }
 kun.group.rotation.x = ROLL;
 kun.fitShadow(key, { size: 4096 });
-const forced = EXTRA[q.get('view')];
+const forced = EXTRA[q.get('cam') ? 'custom' : q.get('view')];
 const WT = q.has('wt') ? +q.get('wt') : null, BT = q.has('bt') ? +q.get('bt') : null;
 
 window.DUR = 4;

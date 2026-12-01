@@ -2,7 +2,7 @@
 
 终渲默认自动交付模式：`npm run film -- build films/<名字> --final` 无需 look / animatic 用户原话，机器 QA 照常执行。需要逐步人工审阅时加 `--delivery-mode review`，沿用 look → animatic → final 记录；只有真实成片认可才可写 accepted。
 
-> 路线手册。第一次进仓库、要用这条路线做片，读完这一份就能开工；三条路线怎么选见 [routes/README.md](../README.md)。
+> 路线手册。第一次进仓库、要用这条路线做片，读完这一份就能开工；四条路线怎么选见 [routes/README.md](../README.md)。
 > 导演方法、画面规范与五章工艺在 [routes/directing/](../directing/README.md)，这里只写 A 路线怎么落地，不重复它们。
 
 ## 这条路线是什么
@@ -80,13 +80,13 @@ films/<名字>/
 
 | 要解决的问题 | 读哪一章 | 用哪些模块 | 例子 |
 |---|---|---|---|
-| 三档分档、阴影换色相、边缘光、墨线、笔触、色板锁定 | [toon.md](../directing/craft/toon.md) | `engine/shade/toon.js`、`engine/look/`（`createLook` 串起全部后期） | 模版 `world.js` 的 `MAT`；`src/toon.js`、`src/look.js` |
-| 底板摆位、视差、出血、纹素密度、防纸板感 | [two-five-d.md](../directing/craft/two-five-d.md) | `engine/stage/camera.js`（`placeOnScreen`）、`engine/stage/plates.js`、`engine/stage/dome.js` | 模版 `shots/s1.js`；`src/shotA.js`、`src/shotC.js` |
-| 一拍 n、分层时钟、事件对拍、表演 | [animation.md](../directing/craft/animation.md) | `engine/core/clock.js`（`hold / heldTime / frameOf`）、`engine/paint/`（Canvas 人物） | 模版的渡船、墨线与片名一拍二；`src/girl.js` |
+| 三档分档、阴影换色相、边缘光、墨线、笔触、色板锁定 | [toon.md](../directing/craft/toon.md) | `engine/shade/toon.js`、`engine/look/`（`createLook` 串起全部后期） | 模版 `world.js` 的 `MAT`；`films/beiming-10s/src/toon.js`、`films/beiming-10s/src/look.js` |
+| 底板摆位、视差、出血、纹素密度、防纸板感 | [two-five-d.md](../directing/craft/two-five-d.md) | `engine/stage/camera.js`（`placeOnScreen`）、`engine/stage/plates.js`、`engine/stage/dome.js` | 模版 `shots/s1.js`；`films/beiming-10s/src/shotA.js`、`films/beiming-10s/src/shotC.js` |
+| 一拍 n、分层时钟、事件对拍、表演 | [animation.md](../directing/craft/animation.md) | `engine/core/clock.js`（`hold / heldTime / frameOf`）、`engine/paint/`（Canvas 人物） | 模版的渡船、墨线与片名一拍二；`films/beiming-10s/src/girl.js` |
 | 确定性、分辨率、色彩标签、编码、响度、质量门 | [video.md](../directing/craft/video.md) | `npm run film`（`tools/film`）、`npm run qa`（`tools/qa`）、`engine/render/` | 模版的统一出片 |
-| 材质补丁、形变一致、阴影、后期渲染目标、显存 | [threejs.md](../directing/craft/threejs.md) | `engine/shade/patch.js`、`engine/stage/outline.js` | `src/kun.js` |
+| 材质补丁、形变一致、阴影、后期渲染目标、显存 | [threejs.md](../directing/craft/threejs.md) | `engine/shade/patch.js`、`engine/stage/outline.js` | `films/beiming-10s/src/kun.js` |
 | 程序化造型：放样、山石、植物、器物、散布 | 各模块头注释 | `engine/form/`（`loft`、`rock`、`plants`、`props`、`scatter`） | 模版的峰、松、渡船 |
-| 显示层文字与片名 | [VISUAL-DESIGN §6](../directing/VISUAL-DESIGN.md) | `engine/overlay/text.js`、`engine/overlay/brush.js`（逐笔书写，需笔画骨架）、模版 `title.js`（洇墨题写，任何字）、`engine/overlay/cjk.js`（中文断行、禁则、标点挤压，实验）、`engine/overlay/kinetic.js`（12 个逐字 / 逐碎片动效，实验） | 《北冥》片名 `src/hud.js`；模版片名 |
+| 显示层文字与片名 | [VISUAL-DESIGN §6](../directing/VISUAL-DESIGN.md) | `engine/overlay/text.js`、`engine/overlay/brush.js`（逐笔书写，需笔画骨架）、模版 `title.js`（洇墨题写，任何字）、`engine/overlay/cjk.js`（中文断行、禁则、标点挤压，实验）、`engine/overlay/kinetic.js`（12 个逐字 / 逐碎片动效，实验） | 《北冥》片名 `films/beiming-10s/src/hud.js`；模版片名 |
 | 画风登记、预设、镜头级允许调整 | [STYLE-LOCK.md](../directing/templates/STYLE-LOCK.md)、[LOOKDEV.md](LOOKDEV.md) | `engine/style/`（`loadStyle`、`resolveLook`、`mixLook`、`checkOverrides`） | 模版 `main.js` |
 | 字体：锁定原始字体、按作品子集化、缺字门禁 | 本手册「契约」 | `tools/fonts/`（fetch、subset）、`engine/style/fonts.js` | 模版 `fonts/` |
 | 底板登记与准入（边策略、来源链、原图尺寸、色彩空间、直线淡出、出血） | [two-five-d §2](../directing/craft/two-five-d.md)、[RECIPE.md](../../assets/plates/RECIPE.md) | `tools/plates/check.mjs`、`tools/plates/bleed.mjs`、`assets/plates/plates.json` | 13 张《北冥》底板 |
@@ -151,7 +151,7 @@ films/<名字>/
 - **显示层不过后期**：片名、字幕画在最上层画布，不被笔触、泛光、纸纹处理；要被风格化的字得做成场景里的面片，并自己投影成屏幕框写进 `TEXTS`。
 - **颗粒只加一次**：页面内 `grain` 与封装阶段的颗粒二选一。
 - **GPU 后端**：macOS 默认 Metal；Windows / Linux 的 RTX 机器设 `BEIMING_ANGLE=vulkan`，否则可能落到核显或软件渲染（统一出片默认拒绝软件渲染，退出码 3）。
-- **新作品不改 `src/`、`engine/` 已有模块**：《北冥》原片与参考帧是基准；共享能力缺了，在 `engine/` 对应层加新模块并写中文头注释，改已有模块要先出基线再逐像素比对。
+- **新作品不改 `films/beiming-10s/src/`、`engine/` 已有模块**：《北冥》原片与参考帧是基准；共享能力缺了，在 `engine/` 对应层加新模块并写中文头注释，改已有模块要先出基线再逐像素比对。
 - **画风认可靠钥匙帧签认，不靠风格锁**：九分钟版锁了画风、沿用了原版文件，做完 540 秒仍被否（`cases/entries/local-beiming-film-9min.md`）。look 闸之前不许把片子做长。
 
 ## 参考作品
@@ -174,7 +174,7 @@ films/<名字>/
 | 事件驱动：太阳在事件帧刚好露出一线——远山山脊按事件帧的太阳高度反算摆位 | `shots/s2.js` 的 `crestY` | animation §5.4 |
 | 画风注册：后期数值全部来自 `beiming-original@v1` 的预设，镜头不另写一份 | `main.js` 的 `preset()`；`engine/style/` | STYLE-LOCK.md |
 
-- **《北冥》10 秒样片** `src/`：镜头 A（黄浦江大远景，十几层底板的透视视差、一拍三的鲲、一拍二的鸽群）/ B（人物逆光近景，Canvas 2D 人物 + 抠像面片）/ C（第一视角仰望，穹顶面片、近景鲲、眼镜显示层）；后期配方 `src/look.js`，色板与材质预设 `src/toon.js`，声音 `audio/`。参考帧 `media/shot_*.jpg`，画风登记为 `beiming-original@v1`。
+- **《北冥》10 秒样片** `films/beiming-10s/src/`（根 `src/` 仅保留兼容转发）：镜头 A（黄浦江大远景，十几层底板的透视视差、一拍三的鲲、一拍二的鸽群）/ B（人物逆光近景，Canvas 2D 人物 + 抠像面片）/ C（第一视角仰望，穹顶面片、近景鲲、眼镜显示层）；后期配方 `films/beiming-10s/src/look.js`，色板与材质预设 `films/beiming-10s/src/toon.js`，声音 `audio/`。参考帧 `media/shot_*.jpg`，画风登记为 `beiming-original@v1`。
 - **造型与材质变体**：六种鲲（`media/styles.jpg`），模块与自测页的对照、认可状态见 `engine/style/registry.json` 的 `variants.kun`。
 - **模块自测页** `lab/`：经根目录 `index.html?test=<名字>` 打开，例如 `node engine/render/still.mjs . 1.0 --query test=look --out out/lab`；每页验证什么、是否走正片后期见 [lab/README.md](../../lab/README.md)。
 - **深入阅读**：[北冥风格手册](../../docs/routes/beiming-style.md)（真实参数、变量实验）、[渲染与 4K](../../docs/渲染与4K.md)、[导演方法](../directing/README.md)。

@@ -145,3 +145,46 @@ test('encode.mjs pixFmt=yuv420p：参数免除 swscale 缩放、写出完整 BT.
   assert.equal(p.video.pixFmt, 'yuv420p');
   assert.deepEqual(p.video.color, { range: 'tv', space: 'bt709', primaries: 'bt709', transfer: 'bt709' });
 });
+
+test('yuv.mjs 边界输入与提交异常：拒绝 NaN/Infinity/非整数画幅，提交阶段抛错释放 staging 缓冲', async () => {
+  const { createYuvPacker } = await import('../../engine/offscreen/yuv.mjs');
+  for (const [w, h] of [[NaN, 2], [2, NaN], [Infinity, 2], [2.5, 4], [2, 3]]) {
+    assert.throws(() => rgbaToYuv420pCpu(new Uint8Array(0), w, h), RangeError, `CPU 应拒绝 ${w}x${h}`);
+    assert.throws(() => createYuvPacker({ device: {}, width: w, height: h }), RangeError, `GPU 应拒绝 ${w}x${h}`);
+  }
+
+  const hadUsage = Object.prototype.hasOwnProperty.call(globalThis, 'GPUBufferUsage');
+  const hadMap = Object.prototype.hasOwnProperty.call(globalThis, 'GPUMapMode');
+  const prevUsage = globalThis.GPUBufferUsage;
+  const prevMap = globalThis.GPUMapMode;
+  globalThis.GPUBufferUsage ??= { UNIFORM: 1, COPY_DST: 2, STORAGE: 4, COPY_SRC: 8, MAP_READ: 16 };
+  globalThis.GPUMapMode ??= { READ: 1 };
+  try {
+    const destroyed = [];
+    let bufId = 0;
+    const mockDevice = {
+      createShaderModule: () => ({}),
+      createComputePipeline: () => ({ getBindGroupLayout: () => ({}) }),
+      createBuffer: ({ usage }) => {
+        const id = ++bufId;
+        const isStaging = Boolean(usage & globalThis.GPUBufferUsage.MAP_READ);
+        return { id, isStaging, destroy() { destroyed.push({ id, isStaging }); } };
+      },
+      createBindGroup: () => ({}),
+      queue: { writeBuffer() {}, submit() { throw new Error('submit boom'); } },
+      createCommandEncoder: () => ({
+        copyTextureToBuffer() {},
+        beginComputePass: () => ({ setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} }),
+        copyBufferToBuffer() {},
+        finish: () => ({}),
+      }),
+    };
+    const packer = createYuvPacker({ device: mockDevice, width: 4, height: 4 });
+    assert.throws(() => packer.packTexture({}), /submit boom/);
+    assert.ok(destroyed.some(d => d.isStaging), '提交阶段抛错后必须销毁已分配的 staging 缓冲，避免显存泄漏');
+    packer.dispose();
+  } finally {
+    if (!hadUsage) delete globalThis.GPUBufferUsage; else globalThis.GPUBufferUsage = prevUsage;
+    if (!hadMap) delete globalThis.GPUMapMode; else globalThis.GPUMapMode = prevMap;
+  }
+});

@@ -44,15 +44,21 @@ export async function createHost({ gpu, width, height, fps = 24, device, query =
     getContext() { throw new Error('离屏宿主没有画布上下文：作品只能画进宿主给的渲染目标'); },
   };
   let renderer, fault = null;
-  const recordFault = info => { fault ??= new CliError('failure.gpu', `GPU 错误：${info.message || '设备不可用'}`, { hint: '检查显存与驱动，减少并发或画幅后重试' }); };
-  const onGpuError = event => recordFault(event.error ?? event);
+  const recordFault = info => { fault ??= new CliError('failure.gpu', `GPU 错误：${info?.message || '设备不可用'}`, { hint: '检查显存与驱动，减少并发或画幅后重试' }); };
+  const onGpuError = event => recordFault(event?.error ?? event);
   try {
     await withInitLock(async () => {
+      const prevSelfDesc = Object.getOwnPropertyDescriptor(globalThis, 'self');
       globalThis.self = clock.self;
-      renderer = new THREE.WebGPURenderer({ canvas, antialias: false, device });
-      renderer.onError = renderer.onDeviceLost = recordFault;
-      await renderer.init();
-      if (!renderer.backend.isWebGPUBackend) throw new CliError('env.webgpu-unavailable', 'Dawn 未建立 WebGPU 后端', { hint: '检查显卡驱动，离屏出片不支持 WebGL 回退' });
+      try {
+        renderer = new THREE.WebGPURenderer({ canvas, antialias: false, device });
+        renderer.onError = renderer.onDeviceLost = recordFault;
+        await renderer.init();
+        if (!renderer.backend.isWebGPUBackend) throw new CliError('env.webgpu-unavailable', 'Dawn 未建立 WebGPU 后端', { hint: '检查显卡驱动，离屏出片不支持 WebGL 回退' });
+      } finally {
+        if (prevSelfDesc !== undefined) Object.defineProperty(globalThis, 'self', prevSelfDesc);
+        else delete globalThis.self;
+      }
     });
   } catch (e) {
     renderer?.dispose();
@@ -110,13 +116,16 @@ export async function createHost({ gpu, width, height, fps = 24, device, query =
       return yuvPacker.packTexture(gpuTex).then(px => { check(); return px; });
     },
     dispose() {
-      for (const w of works) w.dispose?.();
-      for (const p of pipelines) p.dispose?.();
-      yuvPacker?.dispose();
-      device.removeEventListener('uncapturederror', onGpuError);
-      target.dispose();
-      renderer.dispose();
-      if (ownsDevice) device.destroy();
+      let firstErr;
+      const run = fn => { try { fn(); } catch (e) { firstErr ??= e; } };
+      for (const w of works) run(() => w.dispose?.());
+      for (const p of pipelines) run(() => p.dispose?.());
+      run(() => yuvPacker?.dispose());
+      run(() => device.removeEventListener('uncapturederror', onGpuError));
+      run(() => target.dispose());
+      run(() => renderer.dispose());
+      if (ownsDevice) run(() => device.destroy());
+      if (firstErr !== undefined) throw firstErr;
     },
   };
 }

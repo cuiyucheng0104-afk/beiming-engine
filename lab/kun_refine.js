@@ -45,7 +45,7 @@ kun.fitShadow(key, { size: 4096 });
 // 自由机位（找海报帧用）：&cam=x,y,z&at=x,y,z&fov=36&sky=zoom,ox,oy
 if (q.get('cam')) {
   const nums = k => q.get(k).split(',').map(Number);
-  EXTRA.free = { fov: +(q.get('fov') || 36), sky: q.get('sky') ? nums('sky') : [1.3, 0.5, 0.6], cam: () => nums('cam'), look: () => nums('at') };
+  EXTRA.free = { fov: +(q.get('fov') || 36), sky: q.get('sky') ? nums('sky') : [1.3, 0.5, 0.6], cam: () => nums('cam'), look: () => (q.get('at') ? nums('at') : [0, 0, 0]) };
 }
 const forced = EXTRA[q.get('cam') ? 'free' : q.get('view')];
 

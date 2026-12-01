@@ -1,17 +1,17 @@
 # A 路线模块自测页（lab/）
 
-经仓库根的 `index.html?test=<名字>` 打开（`src/boot.js` 分发到 `lab/<名字>.js`），每页兑现页面约定（`window.DUR / render(t) / READY`），所以能用渲染器出静帧：
+经仓库根的 `index.html?test=<名字>` 打开（`films/beiming-10s/src/boot.js` 分发到 `lab/<名字>.js`），每页兑现页面约定（`window.DUR / render(t) / READY`），所以能用渲染器出静帧：
 
 ```sh
 node engine/render/still.mjs . 0.5 2.0 3.5 --size 1280x720 --query test=kun_qinglv --out out/lab
 node tools/lookdev/sweep.mjs . --t 1.0 --q test=look --q kr=3,5,7      # 扫一个查询参数，出对照网格
 ```
 
-**风格认可只接受正片管线渲出的帧。** 下表「正片后期」一列为「是」的页，墨线、笔触、纸纹、调色与正片同一条管线（`src/look.js` → `engine/look`）；为「否」的页是单项检查，画面不能拿去当画风依据。
+**风格认可只接受正片管线渲出的帧。** 下表「正片后期」一列为「是」的页，墨线、笔触、纸纹、调色与正片同一条管线（`films/beiming-10s/src/look.js` → `engine/look`）；为「否」的页是单项检查，画面不能拿去当画风依据。
 
 | 页 | 验证什么 | 正片后期 | 常用参数 |
 |---|---|---|---|
-| `look` | 后期各道（墨线、雾、bloom、调色、Kuwahara、纸纹、暗角、颗粒）的开关与调试视图；测试材质 | 是（测试场景） | `lw wob kr kf ks pk bs`（见页头注释）、`dbg=id\|edge\|line\|kuwahara\|paper` |
+| `look` | 后期各道（墨线、雾、bloom、调色、Kuwahara、纸纹、暗角、颗粒）的开关与调试视图；测试材质 | 是（测试场景） | `lw wob kr kf ks pk bs`（见页头注释）、`dbg=id\|depth\|edge\|line\|bloom\|paper\|kuwahara\|scene` |
 | `kun` | 原版鲲：造型、卡通材质、一拍三姿态、眼睛 | 是（默认） | `view=side\|top\|far\|eye\|under\|reveal`、`lod`、`roll`、`look=1`、`noink=1`、`pass=1`、`dbg=` |
 | `kun_refine` | 原版精修（图上标「东方化」） | 是（默认） | 同上，另有 `nopine nowhisk noclouds nowisps`、`cam= at= fov= sky=` 自由机位 |
 | `kun_qinglv` | 青绿仙山：瀑布、仙岛、扇形胸鳍 | 是（默认） | 同 `kun`，另有 `view=hero\|isle\|front\|tail` |
@@ -25,7 +25,7 @@ node tools/lookdev/sweep.mjs . --t 1.0 --q test=look --q kr=3,5,7      # 扫一�
 | `kinetic` | 文字动效 `engine/overlay/kinetic.js`：12 格循环播放入场、停留、出场 | 否（只画 Canvas 文字） | `fx=<名字>` 只看一个、`text=<字>`、`hold=2` 一拍二、`noblur=1` |
 | `rt_look` | 光追分层风格化 `engine/look/layers.js`：读一帧外部光追渲染器出的分层图，做描边、色阶、笔触、纸纹 | 否（用 layers.js 自己的全屏管线，不是正片后期） | `dir=out/rt/<名>`、`frame=`、`view=color\|ids\|edge\|toon\|final`、`split=1` 左原图右风格化 |
 
-`kun_bench.js` 是各鲲页共用的渲染器、机位表与后期选择，不是自测页（直接打开会报错提示）。`regress.test.mjs` 是正片源码的回归测试：`node --test lab/regress.test.mjs`。
+`kun_bench.js` 是各鲲页共用的渲染器、机位表与后期选择，不是自测页（直接打开会报错提示）。`regress.test.mjs` 是正片源码的回归测试：`node --test lab/regress.test.mjs`。`lab/offscreen/` 目录包含 WebGPU 离屏预览工作台（`lab/offscreen/index.html`）与最小离屏演示作品（`lab/offscreen/ink.mjs`）。
 
 ## 2026-11 起变体页默认走正片后期
 
