@@ -750,3 +750,14 @@ test('写出「完整」的地方只有三处：代理的 usageVerdict（正常�
     for (const i of hits) assert.ok(i > start && i < end, `${file} 第 ${source.slice(0, i).split('\n').length} 行在判定函数之外写出了「完整」：完整只能由 usageVerdict 或 notStartedReceipt 写出`);
   }
 });
+
+test('端到端：远端命令没有任何产物也照常成功（本机的取回目录照样建好，核验不因目录不存在而失败）', async () => {
+  const m = miniRepo();
+  try {
+    const queue = remoteQueue(m, makeJobWorkspace(m.base));
+    const job = enqueueRemote(queue, m, ['node', '-e', `console.log(JSON.stringify({ok:true,exitCode:0,command:'t',error:null,outputs:[],runJson:null,warnings:[],cost:${JSON.stringify(SPENT)}}))`]);
+    const done = await queue.runJob(job.id);
+    assert.equal(done.status, 'succeeded', String(done.error));
+    assert.deepEqual(done.result.outputs, []);
+  } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
+});

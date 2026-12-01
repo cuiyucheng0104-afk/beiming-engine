@@ -224,6 +224,8 @@ async function remoteRun(m, { sha, cmd, fetch = [], setup = true, wait = 0, keep
     }
   }
   if (stopping) return new Promise(() => {});
+  // 取回目录照样建好：没有产物的运行，调用方按这个目录核验时不会因为目录不存在判失败
+  if (manifest) fs.mkdirSync(destRoot, { recursive: true });
   const manifestLocal = manifest ? writeRecord(m, t, manifest, { fetched, bad, t0 }) : null;
   active.recordFile = manifestLocal;
   if (!keep && res.runId) await agent(t, m, 'cleanup', { runId }).catch(e => log(`清理远端工作树失败（${e.message}），之后运行 remote cleanup ${m.name}`));
