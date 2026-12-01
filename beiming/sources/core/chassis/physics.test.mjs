@@ -1,12 +1,13 @@
 // 北冥 · physics.mjs 的几项读数（法线贴图、实例镜像），外加场景包里的零法线。要编好的渲染程序与显卡，
 // physics.mjs 那几项另要上游的缓存（out/chassis/upstream-*）；缺了跳过并写明原因。BEIMING_CHASSIS_E2E=1 时现编、渲不出来算失败。
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { test } from 'node:test';
-import { ensureUpstream } from './build.mjs';
+import { PRESETS, ensureUpstream } from './build.mjs';
 import { render, renderer } from './glow.mjs';
 import { measure } from './physics.mjs';
 import { symmetricPack, writePack } from './scenepack.mjs';
@@ -62,4 +63,79 @@ test('场景包的零角法线退成面法线：与照写面法线的包画面�
   t.diagnostic(`整幅均值：照写 ${ma.toFixed(6)}，零法线 ${mb.toFixed(6)}`);
   assert.ok(ma > 0, '画面全黑，判不了');
   assert.ok(Math.abs(mb / ma - 1) <= 2e-4, `零法线没有退成面法线：整幅均值 ${mb} 对 ${ma}`);
+});
+
+// ------------------------------------------------------------------------------------------------ 矩形灯与夹取（场景包，不靠参考渲染器）
+
+const HIDDEN = [...Array(15).fill(0), 1];
+/** 相机在原点朝 −Z、fovY 0.6；一块 z = −3 的 8 m 见方灰墙（wall 为假时这一行矩阵是 0，不画）；lights 照写 */
+function lampPack({ wall = true, worldVisible = true, lights }) {
+  const plate = { name: 'wall', positions: [-4, -4, 0, 4, -4, 0, 4, 4, 0, -4, 4, 0], normals: Array(4).fill([0, 0, 1]).flat(), indices: [0, 1, 2, 0, 2, 3] };
+  return {
+    manifest: {
+      format: 'scene-pack/0.1', id: 'pack:chassis-lamps@1', units: { meter: 1, up: 'Y', hand: 'right' },
+      geometry: { file: 'geometry.glb', meshes: [{ name: 'wall', tris: 2, attrs: ['position', 'cornerNormal'] }] },
+      instances: { file: 'instances.u32', shape: [1, 4], names: ['wall'], class: ['part'] },
+      materials: [{ name: 'gray', closure: 'surface', params: { baseColor: [0.5, 0.5, 0.5], metallic: 0, roughness: 1 } }],
+      lights: lights.map(l => l.light),
+      world: { color: [0, 0, 0], visibleToCamera: worldVisible },
+      camera: { type: 'persp', near: 0.05, far: 50 },
+      frames: {
+        count: 1,
+        instances: { file: 'frames/instances.f32', shape: [1, 1, 16], fields: ['mat16'] },
+        camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+        lights: { file: 'frames/lights.f32', shape: [1, lights.length, 16], fields: ['mat16'] },
+      },
+      source: { exporter: 'chassis/physics@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+    },
+    meshes: [plate], rows: [[0, 0, 1, 0]],
+    tables: { instances: wall ? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -3, 1] : HIDDEN, camera: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.6], lights: lights.flatMap(l => l.mat) },
+  };
+}
+
+const [LW, LH] = [64, 48];
+/** render-pack 出层，读回画面中心 6×6 像素的平均：color（RGBA）、各灯组（RGB），signals 给了时另读 --signals 的三层 */
+function renderCenter(t, bin, spec, name, { spp = 256, seed = 1, args = [], groups = [], signals = false } = {}) {
+  const dir = path.join(TMP, name);
+  writePack(path.join(dir, 'pack'), spec);
+  const env = { ...process.env, THREERT_SEED: String(seed) };
+  delete env.THREERT_HWRT;
+  const r = spawnSync(bin, ['render-pack', path.join(dir, 'pack'), '--frame', '0', '-o', path.join(dir, 'o.png'), '--spp', String(spp), '--width', String(LW), '--height', String(LH), '--no-denoise', '--passes', dir, '--presets', PRESETS, ...(signals ? ['--signals', path.join(dir, 'sig')] : []), ...args], { encoding: 'utf8', env });
+  if (r.status !== 0) {
+    if (process.env.BEIMING_CHASSIS_E2E !== '1') { t.skip(`渲不出来（多半是没有显卡）：${r.stderr.trim().split('\n').at(-1)}`); return null; }
+    assert.fail(r.stderr);
+  }
+  const mean = (file, k) => {
+    const b = fs.readFileSync(file), v = new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4), s = Array(k).fill(0);
+    for (let y = LH / 2 - 3; y < LH / 2 + 3; y++) for (let x = LW / 2 - 3; x < LW / 2 + 3; x++) for (let c = 0; c < k; c++) s[c] += v[(y * LW + x) * k + c] / 36;
+    return s;
+  };
+  const out = { color: mean(path.join(dir, 'color.f32'), 4), groups: Object.fromEntries(groups.map(g => [g, mean(path.join(dir, `lightgroup-${g}.f32`), 3)])) };
+  if (signals) for (const s of ['diffuse', 'specular', 'emission']) out[s] = mean(path.join(dir, `sig-${s}.raw`), 3);
+  return out;
+}
+const near = (a, b, tol) => Math.abs(a - b) <= tol;
+
+// 9 盏点光（多于 8 盏：每个着色点均匀抽一盏、乘 9）照灰墙，各自一个灯组。直接光的夹取上限取一盏灯贡献的 2 倍：每盏灯自己都在上限以内，
+// 夹了与不夹的期望相同；先乘 9 再夹，每次都被夹到上限，只剩不夹时的约 2/9
+test('多于 8 盏本地灯时，直接光夹取按一盏灯的贡献夹、再乘抽灯的补偿', { timeout: 300_000 }, (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const names = Array.from({ length: 9 }, (_, k) => `l${k}`);
+  const lights = names.map((name, k) => {
+    const a = (2 * Math.PI * k) / 9;
+    return { light: { name, type: 'point', watts: 20, color: [1, 1, 1], visibleToCamera: false }, mat: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.5 * Math.cos(a), 0.5 * Math.sin(a), -1.5, 1] };
+  });
+  const spec = lampPack({ lights });
+  const free = renderCenter(t, bin, spec, 'clamp-free', { groups: names });
+  if (!free) return;
+  const one = Math.max(...names.map(n => free.groups[n][0]));
+  const limit = 2 * one;
+  const clamped = renderCenter(t, bin, spec, 'clamp-on', { groups: names, args: ['--clamp-direct', String(limit)] });
+  const sum = names.reduce((s, n) => s + clamped.groups[n][0], 0);
+  t.diagnostic(`不夹 ${free.color[0].toFixed(5)}，一盏灯最多 ${one.toFixed(5)}，上限 ${limit.toFixed(5)}，夹了 ${clamped.color[0].toFixed(5)}，灯组之和 ${sum.toFixed(5)}`);
+  assert.ok(free.color[0] > 0, '画面全黑，判不了');
+  // 抽灯的噪声：256 个样本、9 盏里抽一盏，6×6 像素的均值标准误约 1%
+  assert.ok(near(clamped.color[0], free.color[0], 0.03 * free.color[0]), `夹了 ${clamped.color[0]}，不夹 ${free.color[0]}`);
+  assert.ok(near(sum, clamped.color[0], 1e-4 * clamped.color[0]), `灯组之和 ${sum} 与颜色 ${clamped.color[0]} 不同`);
 });

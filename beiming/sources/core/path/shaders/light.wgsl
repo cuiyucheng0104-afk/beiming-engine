@@ -947,13 +947,16 @@ fn local_atten(li: Light, x: vec3<f32>) -> f32 {
 // 直接光里一盏灯的贡献（已乘 BSDF、MIS 权重与可见性，没乘通量）写进颜色与它的灯组：乘通量，照积分器直接光一处的规矩
 // 夹取（上游的亮度夹取；编译开关 sample_clamp 的变体里再照 Cycles 的口径夹），再 film_add_light。照 Cycles 每盏灯单独夹
 // （film/light_passes.h film_write_direct_light 按每条阴影射线夹），灯组与颜色加的是同一个值
-fn film_add_direct(c: vec3<f32>, lightgroup: u32) {
+fn film_add_direct(c: vec3<f32>, lightgroup: u32, scale: f32) {
     var dl = state.throughput * c;
     if (state.bounce > 0u && !state.legacy.straight) {
         let lum = luminance(dl);
         if (lum > P.misc.x) { dl *= P.misc.x / lum; }
     }
     @if(sample_clamp) dl = film_clamp_contribution(dl, i32(state.bounce));
+    // 北冥：抽样的补偿（scale：抽一盏本地灯时乘的盏数、light_pick 的份额）在夹取之后乘：夹的是这一盏灯自己的贡献，与逐盏算时
+    // 同一个上限。先乘补偿再夹会把一盏只有上限一半的灯夹到上限、期望只剩上限的 1/盏数
+    dl *= scale;
     film_add_light(dl, state.bounce, lightgroup);
     @if(light_passes) film_lp_shadow(dl, film_lp.lamp_diffuse_weight, film_lp.lamp_glossy_weight);
 }
@@ -1085,21 +1088,23 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
         if (!(ls.pdf > 0.0)) { continue; }
         let e = surface_shader_bsdf_eval(sd, ls.D, li.cy.w & SHADER_USE_MIS);
         var c = e.sum * (le * (ls.eval_fac / ls.pdf * power_heuristic(ls.pdf, e.pdf)));
-        if (!sun) { c *= local_w; }
+        // 抽样的补偿在夹取之后乘（film_add_direct）；--signals 与光路通道记的份额照样带上它
+        let scale = select(local_w, 1.0, sun);
         if (all(c == vec3<f32>(0.0))) { continue; }
+
         // 阴影射线：见 shadow_ray，到灯上那一点为止（平行光不设上限）
         let vis = shadow_ray_vis(tri, shadow_ray(tri, sd.P, sd.N, sd.Ng, ls.D, ls.P, sun), li.ext.w >= 0.5, rd_vis);
         if (!any(vis > vec3<f32>(0.0))) { continue; }
         c *= tr3(vis);
         // （上游 --signals 的高光份额，照 surface_shader_bsdf_eval_legacy 的写法）
         state.legacy.split_frac = e.glossy / max(e.sum, vec3<f32>(1e-12));
-        state.legacy.dl_spec += c * state.legacy.split_frac;
+        state.legacy.dl_spec += c * scale * state.legacy.split_frac;
         @if(light_passes) {
-            lamp_spec += c * state.legacy.split_frac;
+            lamp_spec += c * scale * state.legacy.split_frac;
             film_lp.lamp_diffuse_weight = film_lp_share(e.diffuse, e.sum);
             film_lp.lamp_glossy_weight = film_lp_share(e.glossy, e.sum);
         }
-        film_add_direct(c, light_lightgroup(li));
+        film_add_direct(c, light_lightgroup(li), scale);
     }
     // （上游顶替的闭包照旧走上游的本地灯）
     @if(!light_pick) if (!ported) { sum += local_lights(sd, o, sd.P, false, vec3<f32>(0.0), rng_legacy(D_LOCAL)); }
