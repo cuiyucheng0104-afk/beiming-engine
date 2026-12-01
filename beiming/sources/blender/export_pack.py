@@ -99,6 +99,42 @@ def active_output(tree, kind):
     return outputs[0]
 
 
+# Cycles（intern/cycles/kernel/svm/closure.h）在这些权重为零时整层跳过，名下的输入取什么值都不影响画面。
+# 键是从属输入，值是控制它的权重；列了几个权重的，要全为零才算不起作用。表的出处见 DETAILS.md
+PRINCIPLED_GATES = {
+    'Subsurface Radius': ('Subsurface Weight',), 'Subsurface Scale': ('Subsurface Weight',),
+    'Subsurface IOR': ('Subsurface Weight',), 'Subsurface Anisotropy': ('Subsurface Weight',),
+    'Thin Wall': ('Transmission Weight', 'Subsurface Weight'),
+    'Anisotropic Rotation': ('Anisotropic',), 'Tangent': ('Anisotropic',),
+    'Coat Roughness': ('Coat Weight',), 'Coat IOR': ('Coat Weight',), 'Coat Tint': ('Coat Weight',),
+    'Coat Normal': ('Coat Weight',),
+    'Sheen Roughness': ('Sheen Weight',), 'Sheen Tint': ('Sheen Weight',),
+    'Emission Color': ('Emission Strength',),
+    'Thin Film IOR': ('Thin Film Thickness',),
+}
+# 插口值以单精度存储，机器精度 2^-23；脚本里几步单精度运算的舍入累积在 4 个步长以内。
+# 量级按 max(|a|, |b|, 1) 取，接近 0 的值（相消得到的残差）按绝对误差 4 × 2^-23 ≈ 4.8e-7 算
+F32_TOLERANCE = 4 * 2.0 ** -23
+
+
+def same_value(a, b):
+    """浮点逐分量带容差比较；布尔、整数、枚举精确比较"""
+    if isinstance(a, list) or isinstance(b, list):
+        return isinstance(a, list) and isinstance(b, list) and len(a) == len(b) and all(map(same_value, a, b))
+    if isinstance(a, float) or isinstance(b, float):
+        return abs(a - b) <= F32_TOLERANCE * max(abs(a), abs(b), 1.0)
+    return a == b
+
+
+def gated_off(shader, identifier):
+    """控制这个输入的权重全部没连线且不大于 0：Cycles 跳过这一层，这个输入不影响画面"""
+    gates = PRINCIPLED_GATES.get(identifier)
+    if not gates:
+        return False
+    sockets = {s.identifier: s for s in shader.inputs}
+    return all(not sockets[g].is_linked and sockets[g].default_value <= 0 for g in gates)
+
+
 def principled_defaults():
     material = bpy.data.materials.new('scene-pack-defaults')
     try:
@@ -136,17 +172,26 @@ def material_entry(material, defaults, scales=(1.0,)):
         for name, key in [('Base Color', 'baseColor'), ('Metallic', 'metallic'), ('Roughness', 'roughness')]:
             value = folded.get(key, constant_value(shader.inputs[name]))
             params[key] = value[:3] if key == 'baseColor' else value
+    linked_bad, changed_bad = [], []
     for socket in shader.inputs:
         if socket.identifier in ('Base Color', 'Metallic', 'Roughness', 'Normal') or not socket.enabled:
             continue
+        off = gated_off(shader, socket.identifier)
         if socket.is_linked:
-            raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 {socket.identifier} 不支持连线')
+            if not off:
+                linked_bad.append(socket.identifier)
+            continue
         if hasattr(socket, 'default_value'):
             value = constant(socket)
-            if socket.identifier not in defaults or defaults[socket.identifier] != value:
-                if socket.identifier not in NODE_GRAPH.PRINCIPLED:
-                    raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 {socket.identifier} 核心不支持，不能改离默认值')
-                unexported[socket.identifier] = value
+            if socket.identifier not in defaults or not same_value(defaults[socket.identifier], value):
+                if socket.identifier in NODE_GRAPH.PRINCIPLED:
+                    unexported[socket.identifier] = value
+                elif not off:
+                    changed_bad.append(socket.identifier)
+    if linked_bad or changed_bad:
+        parts = [f'{"、".join(names)} {why}' for names, why in
+                 [(linked_bad, '不支持连线'), (changed_bad, '核心不支持，不能改离默认值')] if names]
+        raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 ' + '；'.join(parts))
     for values in (params, mix):
         for value in values.values():
             if any(not 0 <= x <= 1 for x in (value if isinstance(value, list) else [value])):

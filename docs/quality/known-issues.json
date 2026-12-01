@@ -138,7 +138,7 @@
       "layer": "封装",
       "symptom": "out/beiming.mp4 没有 comment 元数据；底板含 AI 生成画面（plates.json），D11 要求 mp4 的 comment 写 AIGC 标识、片尾或说明写「含 AI 生成画面」",
       "rootCause": "旧封装步骤未按作品描述的 aigc 字段写容器元数据（已由 tools/film/lib/deliver.mjs 的 label 步骤与 engine/render/lib/mux.mjs 的 aigcMetadata 补齐）",
-      "evidence": "原实测（2026-11-10）：delivery.aigc-label 不通过；复验（2026-12-01，macOS arm64）：重建 films/beiming-10s 成片后运行 node tools/qa/cli.mjs delivery out/beiming.mp4 --film films/beiming-10s --profile beiming-1040p24 退出 0，delivery.aigc-label 通过（mp4 comment 已写入 D11 隐式 AIGC 标识与「含 AI 生成画面」说明），sh engine/render/mux.sh --film films/beiming-10s 直接封装同样通过",
+      "evidence": "原实测（2026-11-10）：delivery.aigc-label 不通过；复验（2026-12-01，macOS arm64）：重建 films/beiming-10s 成片后运行 node tools/qa/cli.mjs delivery out/beiming.mp4 --film films/beiming-10s --profile beiming-1040p24 退出 0，delivery.aigc-label 通过（mp4 comment 已写入 D11 隐式 AIGC 标识与「含 AI 生成画面」说明），用 sh build.sh 留下的 out/video.mp4 与 out/mix.wav 直接封装（sh engine/render/mux.sh out/video.mp4 out/mix.wav out/beiming_mux.mp4 --film films/beiming-10s --profile beiming-1040p24，再运行 node tools/qa/cli.mjs delivery out/beiming_mux.mp4 --film films/beiming-10s --profile beiming-1040p24）同样通过",
       "fix": "封装按 film.json 的 aigc 写 -metadata comment=\"含 AI 生成画面（AIGC）\"",
       "regression": { "command": "node tools/qa/cli.mjs delivery out/beiming.mp4 --film films/beiming-10s --profile beiming-1040p24", "expect": "delivery.aigc-label 通过" },
       "owner": "P04 / P06",

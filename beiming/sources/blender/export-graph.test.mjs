@@ -378,22 +378,34 @@ def build(ctx):
     bsdf = next(n for n in t.nodes if n.type == 'BSDF_PRINCIPLED')
     cam = t.nodes.new('ShaderNodeCameraData')
     t.links.new(cam.outputs['View Distance'], bsdf.inputs['Emission Color'])
+    # 强度为 0 时 Cycles 不发光，颜色连什么都不影响画面；开着自发光时连线才算不支持
+    bsdf.inputs['Emission Strength'].default_value = 2.0
     cube.data.materials.append(m)
     return {'entities': [{'name': 'cube', 'class': 'part', 'objects': [cube]}]}
 `;
+
+// 4.5 存的全默认材质追加进 5.2.3 后，旧节点保留 Subsurface Scale = 0.05（新节点默认 0.005）。
+// 本机没有 4.5，用脚本把这个输入设成旧默认值来模拟；次表面权重是 0，导出结果必须和全默认材质逐字节相同（只有记脚本哈希的 source.sha256 不同）
+const LEGACY_SUBSURFACE_ENTRY = DEFAULT_PRINCIPLED_ENTRY.replace(
+  "    m.use_nodes = True\n",
+  "    m.use_nodes = True\n    next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED').inputs['Subsurface Scale'].default_value = 0.05\n",
+);
 
 const DEFAULT_PRINCIPLED_FILES = ['frames/camera.f32', 'frames/instances.f32', 'frames/lights.f32', 'geometry.glb', 'instances.u32', 'pack.json'];
 // 改动前对 DEFAULT_PRINCIPLED_ENTRY（全默认未连线 Principled BSDF）的六文件基线摘要（Blender 5.2.3 精确摘要与版本号归一化摘要）。
 const DEFAULT_PRINCIPLED_DIGEST_523 = 'sha256:0554ac8432cf8a3c85ec5096073f2a6f9264f506ae10596d7e34698da383af66';
 const DEFAULT_PRINCIPLED_DIGEST_NORMALIZED = 'sha256:2b9e6182d702ec4c9cda8a4fdb361d304ab49b69d8177857dbf71cd1957c4285';
 
-async function normalizedPackDigest(dir) {
+// sourceSha：source.sha256 记的是建场景脚本本身的哈希，脚本不同它必然不同，比较材质效果时把它也归一
+async function normalizedPackDigest(dir, { sourceSha = false } = {}) {
   const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
   const lines = [];
   for (const name of DEFAULT_PRINCIPLED_FILES) {
     let bytes = await readFile(join(dir, name));
     if (name === 'pack.json') {
-      bytes = Buffer.from(bytes.toString('utf8').replace(/"blender": "[^"]+"/, '"blender": "0.0.0"'), 'utf8');
+      let text = bytes.toString('utf8').replace(/"blender": "[^"]+"/, '"blender": "0.0.0"');
+      if (sourceSha) text = text.replace(/("source": \{[^}]*"sha256": ")[0-9a-f]{64}"/, (_, head) => `${head}${'0'.repeat(64)}"`);
+      bytes = Buffer.from(text, 'utf8');
     }
     lines.push(`${sha(bytes)}  ${name}\n`);
   }
@@ -408,6 +420,7 @@ test('Principled BSDF 材质输入：全默认导出与改前逐字节相同，�
   await writeFile(join(root, 'ignored-value.py'), IGNORED_VALUE_ENTRY);
   await writeFile(join(root, 'ignored-link.py'), IGNORED_LINK_ENTRY);
   await writeFile(join(root, 'emission-link.py'), EMISSION_LINK_ENTRY);
+  await writeFile(join(root, 'legacy.py'), LEGACY_SUBSURFACE_ENTRY);
   const src = await startSource({ blenderBin: BLENDER, device: 'cpu', limitMs: 60000 });
   try {
     const open = (id, entry) => src.open(
@@ -426,6 +439,12 @@ test('Principled BSDF 材质输入：全默认导出与改前逐字节相同，�
       assert.equal(pass1.digest, DEFAULT_PRINCIPLED_DIGEST_523);
     }
     await defSession.close();
+
+    assert.notEqual(LEGACY_SUBSURFACE_ENTRY, DEFAULT_PRINCIPLED_ENTRY);
+    const legacySession = await open('defmat', 'legacy.py');
+    const legacy = await legacySession.exportScenePack({ ...opts, outDir: join(root, 'legacy') });
+    assert.equal(await normalizedPackDigest(legacy.outDir, { sourceSha: true }), await normalizedPackDigest(pass1.outDir, { sourceSha: true }));
+    await legacySession.close();
 
     const supSession = await open('supmat', 'supported.py');
     const sup = await supSession.exportScenePack({ frames: [0], packId: 'pack:supmat@1', label: 'supmat', outDir: join(root, 'sup') });
@@ -509,6 +528,9 @@ for s in probe_bsdf.inputs:
     m.use_nodes = True
     b = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
     assert try_entry(m) is None, f'{s.identifier} 默认值不应报错'
+    # 从属输入只在控制它的权重不为零时才影响画面，先把权重打开
+    for g in export_pack.PRINCIPLED_GATES.get(s.identifier, ()):
+        b.inputs[g].default_value = 500.0 if g == 'Thin Film Thickness' else 0.5
     mutate(b.inputs[s.identifier])
     checked_values[s.identifier] = [m.name, try_entry(m)]
 
@@ -519,6 +541,7 @@ skin_bsdf = next(n for n in skin.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
 skin_bsdf.subsurface_method = 'RANDOM_WALK_SKIN'
 assert skin_bsdf.inputs['Subsurface IOR'].enabled
 assert try_entry(skin) is None
+skin_bsdf.inputs['Subsurface Weight'].default_value = 0.5
 mutate(skin_bsdf.inputs['Subsurface IOR'])
 checked_values['Subsurface IOR'] = [skin.name, try_entry(skin)]
 
@@ -586,4 +609,109 @@ print('PRINCIPLEDJSON' + json.dumps({
   assert.ok(data.graphIgnoredLink?.[1].includes('grain_alpha') && data.graphIgnoredLink?.[1].includes('Alpha'));
   assert.equal(data.emissionStrengthLink?.[0], 'contract.unsupported-input');
   assert.ok(data.emissionStrengthLink?.[1].includes('link_em_strength') && data.emissionStrengthLink?.[1].includes('Emission Strength'));
+});
+
+test('Principled BSDF 材质输入：单精度误差与权重为零的从属输入不报，权重非零或连了线时照报', { skip: SKIP, timeout: 60000 }, () => {
+  const code = `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(HERE)})
+import bpy, numpy as np, export_pack
+
+defaults = export_pack.principled_defaults()
+
+def fresh(name):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    return m, next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+
+def try_entry(m):
+    try:
+        export_pack.material_entry(m, defaults)
+        return None
+    except export_pack.GraphError as e:
+        return [e.code, str(e)]
+
+def ulp_up(x):
+    return float(np.nextafter(np.float32(x), np.float32(np.inf)))
+
+out = {}
+
+# 差一个单精度步长：不受权重控制的输入（标量与颜色分量）
+m, b = fresh('ulp')
+b.inputs['IOR'].default_value = ulp_up(b.inputs['IOR'].default_value)
+b.inputs['Specular IOR Level'].default_value = ulp_up(b.inputs['Specular IOR Level'].default_value)
+tint = list(b.inputs['Specular Tint'].default_value)
+tint[1] = float(np.nextafter(np.float32(tint[1]), np.float32(0)))
+b.inputs['Specular Tint'].default_value = tint
+assert export_pack.constant(b.inputs['IOR']) != defaults['IOR']
+out['ulp'] = try_entry(m)
+# 审查给的例子：单精度算 0.1 × 0.3 当清漆粗糙度，和默认 0.03 只差一个步长；打开清漆后也不该报
+m, b = fresh('ulp_coat')
+b.inputs['Coat Weight'].default_value = 0.0
+b.inputs['Coat Roughness'].default_value = float(np.float32(0.1) * np.float32(0.3))
+out['ulpCoatRoughness'] = [export_pack.constant(b.inputs['Coat Roughness']) != defaults['Coat Roughness'],
+                           export_pack.same_value(defaults['Coat Roughness'], export_pack.constant(b.inputs['Coat Roughness']))]
+out['ulpCoatZero'] = try_entry(m)
+
+# 权重为零：从属输入取任意值都不报
+m, b = fresh('gated_any')
+b.subsurface_method = 'RANDOM_WALK_SKIN'
+for s in b.inputs:
+    if s.identifier not in export_pack.PRINCIPLED_GATES or not s.enabled:
+        continue
+    if s.type == 'BOOLEAN':
+        s.default_value = True
+    elif s.type in ('RGBA', 'VECTOR'):
+        s.default_value = [0.37] * len(s.default_value)
+    else:
+        s.default_value = 7.25
+out['gatedZero'] = try_entry(m)
+out['gatedZeroUnexported'] = export_pack.material_entry(m, defaults)[1]
+
+# 4.5 的旧默认值（模拟）：Subsurface Scale = 0.05，次表面权重 0
+m, b = fresh('legacy_45')
+b.inputs['Subsurface Scale'].default_value = 0.05
+out['legacy'] = try_entry(m)
+
+# 同一个从属输入，权重非零时改值会报（错误里写出从属输入名）
+m, b = fresh('coat_on')
+b.inputs['Coat Weight'].default_value = 0.5
+b.inputs['Coat Roughness'].default_value = 0.2
+out['weightOn'] = try_entry(m)
+m, b = fresh('sss_on')
+b.inputs['Subsurface Weight'].default_value = 0.5
+b.inputs['Subsurface Scale'].default_value = 0.05
+out['legacyWeightOn'] = try_entry(m)
+
+# 权重连了线：按可能不为零处理，从属输入改值照报
+m, b = fresh('coat_linked')
+cam = m.node_tree.nodes.new('ShaderNodeCameraData')
+m.node_tree.links.new(cam.outputs['View Distance'], b.inputs['Coat Weight'])
+b.inputs['Coat Roughness'].default_value = 0.2
+out['weightLinked'] = try_entry(m)
+
+# 自发光强度为 0 时颜色连线不影响画面，不报
+m, b = fresh('em_off_link')
+cam = m.node_tree.nodes.new('ShaderNodeCameraData')
+m.node_tree.links.new(cam.outputs['View Distance'], b.inputs['Emission Color'])
+out['emissionOffLink'] = try_entry(m)
+
+print('GATEJSON' + json.dumps(out, ensure_ascii=False))
+`;
+  const r = spawnSync(BLENDER, ['-b', '-noaudio', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const data = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('GATEJSON')).slice(8));
+  assert.equal(data.ulp, null);
+  assert.deepEqual(data.ulpCoatRoughness, [true, true]);
+  assert.equal(data.ulpCoatZero, null);
+  assert.equal(data.gatedZero, null);
+  // 自发光颜色是核心认的输入，强度为 0 时照旧只记进 unexported（与改前一致），不报错
+  assert.deepEqual(Object.keys(data.gatedZeroUnexported), ['Emission Color']);
+  assert.equal(data.legacy, null);
+  for (const [key, mat, input] of [['weightOn', 'coat_on', 'Coat Roughness'], ['legacyWeightOn', 'sss_on', 'Subsurface Scale'], ['weightLinked', 'coat_linked', 'Coat Roughness']]) {
+    assert.equal(data[key]?.[0], 'contract.unsupported-input', key);
+    assert.ok(data[key][1].includes(mat) && data[key][1].includes(input), `${key}: ${data[key][1]}`);
+  }
+  assert.ok(data.weightLinked[1].includes('Coat Weight'));
+  assert.equal(data.emissionOffLink, null);
 });
