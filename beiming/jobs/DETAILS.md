@@ -26,6 +26,59 @@
 - **坏数据**：写入与读回过同一套校验。坏入参不落盘；读到坏行（不是合法 JSON、缺字段、字符串型数字、未知档位）报「第 N 行损坏」，N 是文件里的物理行号。
 - **旧 API 账本**：`beiming/api/` 写的 `<数据目录>/meta/<片子>.ledger.jsonl` 是另一种行。默认严格模式不认它；用 `readJobLedger(file, { allowLegacyApiRows: true })`（`summarizeJobLedger` 同样接这个选项）读时，作业终态行映射成同样的六维并标 `legacyApiRow: true`，请求流水行与钩子行跳过。旧行的 token 不分档，`tokens` 与 `modelTokens` 都归进 `other`；没有的维度（交付帧数、磁盘字节）是 0。
 
+### 停止路径上的结算与待补账
+
+原则：已经发生的用量宁可晚记，不可少记或多记。拿不准的时候不写零用量的行，而是把这一轮标成「待补账」并在 `job.json` 里留下可查的记录。
+
+**终态与用量来源**
+
+| 终态 | 怎么到的 | 用量从哪里来 |
+|---|---|---|
+| `succeeded` | 执行器正常返回，且期间没有收到停止信号 | 返回值上的 `cost` |
+| `failed` | 执行器抛错（含远程派发自己的超时 `remote.timeout`） | 错误上的 `cost` |
+| `canceled` | 运行中被取消 | 执行器收到中止信号之后的回报：正常返回就取返回值的 `cost`，抛错就取错误的 `cost`；`step()` 在中止后拿到的带 `cost` 的结果不丢，改成抛出带同一份 `cost` 的错误 |
+| `stopped` | 被调度器抢占（`reason: 'preempted'`） | 同 `canceled` |
+| `canceled`、`stopped` | 排队中取消、重放时补记的中断（`interrupted`） | 没有执行，按零用量记一行（原有口径） |
+
+上面任何一种「运行过」的终态都可能是待补账：执行器在宽限期内没有回报，或者回报说「用量还在路上」（`costPending`）。
+
+**执行器怎么回报晚到的用量**：返回值或错误上除了 `cost`，还可以带 `costPending: { recover }` 与 `lateCost`。`recover` 是能写成 JSON 的「去哪里找回这次回报」，会落盘；`lateCost` 是只在本进程有效的承诺，兑现为 `{ cost }`（找到了）或 `{ recover }`（还没找到，但知道去哪里找）。执行器函数上可以挂一个同步的 `recoverCost(recover)`，交回 `cost`，还拿不到就交回 `undefined`。远程派发的执行器（`createRemoteJobHandler`）三样都接好了，`recover` 是 `{ kind: 'remote-run-record', manifestPath, commit, elapsedMs }`。
+
+**取消、抢占、超时的先后次序**
+
+1. **停下执行器**：取消与抢占由队列中止租约的信号；远程派发自己的 `timeoutMs` 到点由派发中止。命令行执行器先对它的进程组发 `SIGINT`，给它 `REPORT_GRACE_MS`（30 秒）把运行记录写完、取回来，到点还没退出再对整组发 `SIGKILL`；注入的执行函数收到中止信号，同样有 `REPORT_GRACE_MS` 回报。
+2. **拿到回报**：命令行执行器退出之后，不论是不是被中止，先解析标准输出里的信封、读信封指向的运行记录，从运行记录里取显卡秒与 token，然后才判失败抛错。中止之后退出码为 0、执行函数正常返回，也一律判「已取消」或「已超时」，不当成功。
+3. **结算**：错误或结果带着第 2 步的用量交回队列，队列按原有的 `prepareSettlement` 与 `appendSettlement` 记一行。
+4. **宽限期**：派发这一层等 `REPORT_GRACE_MS`；队列这一层在发出停止信号之后最多等执行器 `SETTLE_GRACE_MS`（45 秒）。队列的宽限期比派发的长（多出来的是 `SIGKILL` 与排空管道的余量），所以正常情况下由执行器自己的回报定案。队列等满了执行器还没返回，就按待补账收尾（下一条）。宽限期都是有名字的常量；测试通过 `loadQueue(dir, { settleGraceMs })`、`createRemoteJobHandler({ reportGraceMs })` 缩短，生产调用方不用传。
+
+30 秒的取值：远程命令行收到中断之后要经 SSH 通知工作站上的代理、代理写运行记录、命令行再把运行记录和已出的产物取回本机，SSH 握手与取回各要几秒到十几秒。
+
+**待补账的状态机**
+
+```text
+运行中 --停止信号--> 等回报（≤ 宽限期）--回报到了--> 已结算（终态事件带 settlement，账本一行）
+                                     \--没回报或 costPending--> 待补账（终态事件带 pendingSettlement，账本无行）
+待补账 --本进程的 lateCost 兑现，或任一进程的 recoverCost 读到运行记录--> 已结算
+```
+
+- **何时进入**：宽限期内执行器没有返回；或执行器交回 `costPending`（远程派发停下之后，信封给了运行记录的路径、文件却还读不到）。
+- **落盘什么**：终态事件上写 `pendingSettlement: { wallMs, diskBytes, recover? }`。`wallMs`、`diskBytes` 是收尾那一刻队列自己的实测（与正常结算同一口径，清理中间产物之前采样）；`recover` 是执行器给的找回标识，没有就不写。账本里这一轮不写任何行，零用量的行也不写。
+- **谁来补**：本进程里，`lateCost` 兑现或挂起的执行器终于返回时立即补；任何进程里，`reconcileLedger()`（`readLedger`、`summarizeLedger`、`replay`、`quoteJobFromDraft` 都会先调它）对每个待补账的事件调该执行器的 `recoverCost(recover)`。
+- **只补一次**：补账在作业锁里重读 `job.json`，事件还是待补账才写 `settlement`、删掉 `pendingSettlement`、标 `lateSettled: true`，然后照常 `appendSettlement`。账本按 `(jobId, attempt)` 去重，两个进程同时补也只有一行。每次写 `job.json` 之前先把磁盘上已经补上的结算并进手里的副本，拿着旧副本的进程（正在跑下一轮、刚重放）写盘时不会把补上的账改回待补账。
+- **重启后怎么接上**：待补账的状态和 `recover` 都在 `job.json` 里；新进程用同一个执行器（带 `recoverCost`）打开队列，读账时就会补上。没有 `recover` 的待补账（执行函数挂死、也没说去哪里找）只有原进程能补，原进程退出后它一直留在 `job.json` 里，作为「这一轮用量未知」的记录，不会被当成零。
+- 晚到的 `cost` 不合法时，事件上记 `ledgerError`，`pendingSettlement` 保留，不写账。
+
+**远程命令行的进程树清理**
+
+- **POSIX**：子进程以独立进程组启动（进程组号就是它的进程号），停止时对整组发信号，孙进程一起收到。首领进程还没被回收时，它的进程号被占着，组号一定是本次起的那一组。首领退出后，组里剩下的都是这次的后代，对整组补发一次 `SIGKILL`，这样孙进程不会拿着输出管道让 `close` 永远等不到；补发之前先确认「与组号同号的进程已经不在」：组里还有成员时系统不会把这个号再分给新进程，同号进程还在就说明组号已被复用，这时不发信号并回报 `cleanup: 'unconfirmed'`。
+- **Windows**：没有进程组。首领还没退出时（本进程还握着它的句柄，进程号不会被复用），用 `taskkill /PID <进程号> /T /F` 按父子关系杀整棵树；首领已经退出就确认不了，不杀，回报 `cleanup: 'unconfirmed'`。任何平台都不按进程名杀。
+- **排空**：首领退出后最多再等 `KILL_GRACE_MS`（300 毫秒）让管道关闭，还没关就主动销毁管道返回，不让调度租约被锁死；这时回报 `cleanup: 'incomplete'`（有后代脱离了进程组还拿着管道）。`cleanup` 不是 `'complete'` 时写在派发的错误或结果的 `remote.cleanup` 上。
+- **已知限制**：①「确认同号进程不在」与「对组发信号」之间的几微秒里，组恰好变空、号又被一个新进程拿去当组长，信号会落到它的组上；②自己另开会话或进程组的后代（`setsid`）不在组里，杀不到，只能销毁管道不等它；③ Windows 上 `taskkill /T` 按父进程号找后代，父进程先退出的孙进程找不到；④ Windows 上没有优雅的中断信号，命令行来不及写运行记录，这一轮按信封里已有的用量结算或进待补账。Windows 这一路没有在真机上验证。
+
+**领取标记的回滚**
+
+取消排队作业、重放、抢占后开下一轮，都要先在作业目录里写领取标记 `attempt-<轮次>.owner-<代>`（内容是 `<进程号> <UUID>`），再改作业状态。领取之后任何一步抛错，都在同一把作业锁里撤掉自己的领取标记再把错误抛出去，作业在本进程里照样能再运行、取消或重放。撤的时候不先「核对内容再按路径删」（核对与删除之间作业目录可能被轮换，原路径上可能已经是别人的同名标记），而是先把标记改名成同目录下的 `.claim-tomb-<UUID>`，再读这个改过名的文件：是自己的凭据就删；不是就用硬链接放回原名、删掉临时名，再到轮换后的兄弟目录里找自己的那个。放回时原名上又出现了第三个人的标记（极窄的窗口），就不删任何东西、把临时名留在目录里并报错。
+
 下面的示例假定 `workspaceDir` 已包含有效的 `film.json` 和镜头输入。
 
 ```js
@@ -331,5 +384,5 @@ await runWithWatchdog({
 
 - **`planRemoteDispatch({ machine, commit, command, fetch, dest, setup, wait, keep, allowDirty, machinesFile, transport, ssh, shell, root, cliPath })`**：校验 1–64 字符 ASCII 机器标识（不得以 `-` 开头、不得以 `.` 结尾且不得为 Windows 保留设备名）、40 位小写十六进制 `commit`、非空纯字符串数组 `command`（禁止空洞与 NUL 字节）、安全的 `ssh` 目标（禁止以 `-` 开头或含空白）以及安全相对路径 `fetch`（拒绝绝对路径、`..`、`.`、反斜杠、控制字符、Windows 保留设备名及大小写冲突重复路径），生成不经 shell 拼接的 `args` 数组。
 - **`verifyRemoteArtifacts(manifest, artifactRoot, { throwOnError, requireFiles })`**：拒绝非普通对象选项与符号链接根目录；对 `manifest.files` 每条记录逐段 `lstat`、核对 `realpathSync` 落在 `artifactRoot` 内，再以 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` 打开常规文件流式重算字节数与 SHA-256（读完再核 `dev`/`ino` 防替换），并按大小写折叠键交叉核对 `manifest.fetchProblems`、`manifest.fetched` 与 `manifest.envelope.outputs`。返回 `{ ok, root, verified, problems }`；`throwOnError: true` 时抛 `remote.artifact-integrity`。
-- **`dispatchRemoteJob(spec, { runner, cliPath, cwd, env, signal, timeoutMs, verify = true, artifactRoot, cost })`**：调用注入的 `runner(plan, { signal })` 或以 `process.execPath` 启动 `[cliPath, ...plan.args]`（不使用 shell；超时与取消先发 `SIGINT` 再升级 `SIGKILL`），解析 JSON 信封与运行记录，强制校验 `manifest.sha`、`runId` 格式、内层失败状态、声明 `fetch` 完整落盘及 `verifyRemoteArtifacts`，对远端回报的 `tokensByTier` 与 `frameMetas` 按账本白名单清洗，返回纯 JSON 对象 `{ ok, runId, sha, machine, manifestPath, outputs, cost, remote }`（不透出私有 `hostname` 或 `machineProfile`）。远端非 0 退出、被信号终止、超时、提交不符、缺取回项或验签失败时抛出带 `cost` 的结构化错误，确保队列在失败终态仍能记账。
+- **`dispatchRemoteJob(spec, { runner, cliPath, cwd, env, signal, timeoutMs, verify = true, artifactRoot, cost })`**：调用注入的 `runner(plan, { signal })` 或以 `process.execPath` 启动 `[cliPath, ...plan.args]`（不使用 shell；`timeoutMs` 对两种方式都生效；超时与取消先对进程组发 `SIGINT`、等 `reportGraceMs`（默认 `REPORT_GRACE_MS`）再整组 `SIGKILL`，执行函数同样只等 `reportGraceMs`；中止之后的成功一律判 `remote.aborted` 或 `remote.timeout`，用量照常带上，次序与进程树清理见[停止路径上的结算与待补账](#停止路径上的结算与待补账)），解析 JSON 信封与运行记录，强制校验 `manifest.sha`、`runId` 格式、内层失败状态、声明 `fetch` 完整落盘及 `verifyRemoteArtifacts`，对远端回报的 `tokensByTier` 与 `frameMetas` 按账本白名单清洗，返回纯 JSON 对象 `{ ok, runId, sha, machine, manifestPath, outputs, cost, remote }`（不透出私有 `hostname` 或 `machineProfile`）。远端非 0 退出、被信号终止、超时、提交不符、缺取回项或验签失败时抛出带 `cost` 的结构化错误，确保队列在失败终态仍能记账。
 - **`createRemoteJobHandler(options)`**：返回可直接挂入 `loadQueue(dir, { handlers: { remote } })` 的异步执行器，在 `step('remote-dispatch', ...)` 中运行并把远端回报的 `wallMs`、`gpuSeconds`（仅在实测回报时写入，未回报时保持 `gpuKnown: false`）、`tokensByTier`、`renderedFrames`、`deliveredFrames` 结算进 `jobs/ledger.jsonl`。宿主侧的 `runner`、`cliPath`、`cwd`、`env`、`verify`、`timeoutMs`、`machinesFile`、`transport`、`ssh`、`shell`、`root`、`dest` 均严格由工厂选项钉死，作业 `payload` 不得覆盖传输、目标目录、校验开关或注入成本。
