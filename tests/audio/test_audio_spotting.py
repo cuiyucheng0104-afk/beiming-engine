@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import unittest
 
@@ -17,6 +18,7 @@ from engine.audio import dsp as D
 from engine.audio import editorial as ED
 from engine.audio import spotting as SP
 
+IMPORT_GUARD_S = 300  # 外层进程冷导入的防卡死上限，不是被测性质
 BEIMING_TEST_SERIAL = 'spot_from_video 的耗时断言（< 1.5 秒）要独占处理器：分片并发时不进并发分片，最后单独跑'
 
 
@@ -335,6 +337,8 @@ class AudioSpottingTests(unittest.TestCase):
             'import json, subprocess, sys\n'
             'from unittest.mock import patch\n'
             'from engine.audio import spotting as SP\n'
+            'sys.stdout.write("READY\\n")\n'
+            'sys.stdout.flush()\n'
             'mode, vpath, fake_script = sys.argv[1], sys.argv[2], sys.argv[3]\n'
             'probe_stdout = json.dumps({"streams": [{"width": 320, "height": 180, "avg_frame_rate": "24/1", "duration": "0.166667"}]}).encode("utf-8")\n'
             'real_popen = subprocess.Popen\n'
@@ -355,32 +359,39 @@ class AudioSpottingTests(unittest.TestCase):
             '            sys.exit(2)\n'
         )
 
+        def run_after_ready(mode, deadlock_msg):
+            # 5 秒只卡被测的那一步：外层进程冷导入 numpy、scipy 等依赖的时间不算，它导入完写出 READY 才开始计时；
+            # 超时照样判死锁并清掉整棵进程树。导入本身只有一个防卡死的大上限。
+            p = subprocess.Popen([sys.executable, '-c', runner, mode, dummy_mp4, fake_ffmpeg],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=H.env(),
+                                 bufsize=0)   # 不带缓冲：读首行时不会把后面的输出吞进缓冲区，communicate 照样拿得全
+            try:
+                first = []
+                reader = threading.Thread(target=lambda: first.append(p.stdout.readline()), daemon=True)
+                reader.start()
+                reader.join(IMPORT_GUARD_S)
+                if not first or first[0].strip() != b'READY':
+                    self.fail(f'外层进程 {IMPORT_GUARD_S} 秒内没有导入完成（首行：{first!r}）')
+                try:
+                    out, err = p.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.fail(deadlock_msg)
+            finally:
+                if p.poll() is None:
+                    _env.kill_tree(p)
+                    p.communicate()
+            return p.returncode, out, err
+
         # 1) 正常输出帧同时向 stderr 写出 >256 KiB 日志：应在时限内顺利返回 4 帧，不死锁
-        try:
-            res_ok = _env.run(
-                [sys.executable, '-c', runner, 'ok', dummy_mp4, fake_ffmpeg],
-                timeout=5,
-                capture_output=True,
-                env=H.env(),
-            )
-        except subprocess.TimeoutExpired:
-            self.fail('spot_from_video 在 stderr 写出超过管道缓冲（>256 KiB）时发生双管道死锁超时')
-        self.assertEqual(res_ok.returncode, 0, (res_ok.stderr or b'').decode('utf-8', errors='replace'))
-        payload_ok = json.loads((res_ok.stdout or b'').decode('utf-8', errors='replace'))
+        code, out, err = run_after_ready('ok', 'spot_from_video 在 stderr 写出超过管道缓冲（>256 KiB）时发生双管道死锁超时')
+        self.assertEqual(code, 0, err.decode('utf-8', errors='replace'))
+        payload_ok = json.loads(out.decode('utf-8', errors='replace'))
         self.assertEqual(payload_ok['frames'], 4)
 
         # 2) 写出 >256 KiB 日志后非零退出：同样不死锁，且抛出的 RuntimeError 包含 stderr 末尾错误标记
-        try:
-            res_fail = _env.run(
-                [sys.executable, '-c', runner, 'fail', dummy_mp4, fake_ffmpeg],
-                timeout=5,
-                capture_output=True,
-                env=H.env(),
-            )
-        except subprocess.TimeoutExpired:
-            self.fail('spot_from_video 在 stderr 写出大量日志后失败退出时发生双管道死锁超时')
-        self.assertEqual(res_fail.returncode, 0, (res_fail.stderr or b'').decode('utf-8', errors='replace'))
-        payload_fail = json.loads((res_fail.stdout or b'').decode('utf-8', errors='replace'))
+        code, out, err = run_after_ready('fail', 'spot_from_video 在 stderr 写出大量日志后失败退出时发生双管道死锁超时')
+        self.assertEqual(code, 0, err.decode('utf-8', errors='replace'))
+        payload_fail = json.loads(out.decode('utf-8', errors='replace'))
         self.assertIn('FATAL_DECODE_MARKER', payload_fail['error'])
 
 

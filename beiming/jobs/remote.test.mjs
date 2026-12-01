@@ -15,6 +15,8 @@ import {
   verifyRemoteArtifacts,
 } from './index.mjs';
 import { processRecordAlive } from './workspace.mjs';
+// 有派发中断后收尾的墙钟上界（< 8 秒、< 5 秒）：不和别的测试同时跑，在所有并发测试之后单独跑（tools/run-tests.mjs 的串行阶段）
+export const BEIMING_TEST_SERIAL = '派发中断后收尾的墙钟上界（< 8 秒、< 5 秒）';
 
 const SHA_A = 'a'.repeat(40);
 const SHA_B = 'b'.repeat(40);

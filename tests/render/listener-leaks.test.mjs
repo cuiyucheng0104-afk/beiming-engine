@@ -12,6 +12,8 @@ import { openFilm, renderFrame, closeServer } from '../../engine/render/page.mjs
 import { renderRange } from '../../engine/render/lib/chunks.mjs';
 import { RenderError } from '../../engine/render/lib/errors.mjs';
 import { browserOk } from '../ci/browser.mjs';
+// 有致命错误立刻中断的墙钟上界（< 2 秒）：不和别的测试同时跑，在所有并发测试之后单独跑（tools/run-tests.mjs 的串行阶段）
+export const BEIMING_TEST_SERIAL = '致命错误立刻中断的墙钟上界（< 2 秒）';
 
 const hasBin = cmd => spawnSync(cmd, ['-version'], { stdio: 'ignore' }).status === 0;
 const ffmpegSkip = !hasBin('ffmpeg') || !hasBin('ffprobe') ? '缺少 FFmpeg / ffprobe' : false;

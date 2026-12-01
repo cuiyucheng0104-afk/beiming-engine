@@ -7,6 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+// 有两次预检的墙钟上界（< 4 秒）：不和别的测试同时跑，在所有并发测试之后单独跑（tools/run-tests.mjs 的串行阶段）
+export const BEIMING_TEST_SERIAL = '两次预检的墙钟上界（< 4 秒）';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const CLIS = ['tools/env/doctor.mjs', 'tools/env/setup.mjs', 'tools/env/preflight.mjs', 'tools/env/lock.mjs', 'tools/env/large-files.mjs', 'tools/remote/cli.mjs', 'tools/repo-check/rules/env/index.mjs'];
