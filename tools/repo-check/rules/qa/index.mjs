@@ -21,7 +21,7 @@ const rel = (root, f) => path.relative(root, f).split(path.sep).join('/');
 const E = (message, extra = {}) => ({ level: 'error', message, ...extra });
 const W = (message, extra = {}) => ({ level: 'warn', message, ...extra });
 const OK = message => ({ level: 'ok', message });
-const AGENT = /^(agent|ai|claude|assistant|bot|gpt|codex|代理|助手|智能体|机器人)\b/i;
+const AGENT = /^(?:(?:agent|ai|claude|assistant|bot|gpt|codex)(?![a-z])|代理|助手|智能体|机器人)/i;
 
 async function qaModule(root, p) { return import(pathToFileURL(path.join(root, 'tools/qa', p)).href); }
 
