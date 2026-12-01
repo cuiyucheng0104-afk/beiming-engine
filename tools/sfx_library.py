@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -33,18 +34,26 @@ def _parser():
     p = ArgumentParser(prog='sfx_library', description='商用音效库索引、总地图、FTS5 检索与按需拉取')
     sub = p.add_subparsers(dest='command', required=True)
 
-    pi = sub.add_parser('index', help='从库根总目录 CSV 生成 JSONL 索引与总地图')
+    def add_sub(name, **kwargs):
+        sp = sub.add_parser(name, add_globals=False, **kwargs)
+        sp.add_argument('--json', action='store_true', default=argparse.SUPPRESS,
+                        help='stdout 只输出一个 JSON 对象（字段见 docs/CLI.md），日志走 stderr')
+        sp.add_argument('--quiet', action='store_true', default=argparse.SUPPRESS,
+                        help='不打印进度日志（警告和错误照常打印到 stderr）')
+        return sp
+
+    pi = add_sub('index', help='从库根总目录 CSV 生成 JSONL 索引与总地图')
     pi.add_argument('--csv', required=True, help='音效库总目录.csv（UTF-8 BOM）')
     pi.add_argument('--defects', help='音效库瑕疵清单.txt（坏文件打标记）')
     pi.add_argument('--out', default=str(sfx_library.INDEX_PATH), help='索引输出路径（默认仓库内置索引）')
     pi.add_argument('--manifest', default=str(sfx_library.MANIFEST_PATH), help='总地图输出路径（传 "" 跳过）')
 
-    pm = sub.add_parser('manifest', help='查看或重建 Agent 总地图（manifest.json）')
+    pm = add_sub('manifest', help='查看或重建 Agent 总地图（manifest.json）')
     pm.add_argument('--build', action='store_true', help='从索引重新生成总地图并落盘')
     pm.add_argument('--index', help='指定索引文件（默认仓库内置索引）')
     pm.add_argument('--manifest', default=str(sfx_library.MANIFEST_PATH), help='总地图路径')
 
-    ps = sub.add_parser('search', help='检索索引（中英关键词 + 归一化大类/用途/时长过滤）')
+    ps = add_sub('search', help='检索索引（中英关键词 + 归一化大类/用途/时长过滤）')
     ps.add_argument('query', nargs='*', help='中英关键词；不给时纯过滤')
     ps.add_argument('--brand', help='品牌精确匹配（如 "BOOM Library"）')
     ps.add_argument('--sub', help='子库前缀匹配（如 SoundMorph.Mechanism）')
@@ -60,18 +69,18 @@ def _parser():
     ps.add_argument('--no-fts', action='store_true', help='禁用本地 SQLite FTS5 缓存，强制内存扫描')
     ps.add_argument('--index', help='用别的索引文件（默认仓库内置索引）')
 
-    pn = sub.add_parser('info', help='查单条音效详情与同组变体')
+    pn = add_sub('info', help='查单条音效详情与同组变体')
     pn.add_argument('target', help='短 ID（如 sfx_...）或库内相对路径')
     pn.add_argument('--index', help='用别的索引文件（默认仓库内置索引）')
 
-    pf = sub.add_parser('fetch', help='按需从 Google Drive 拉取单条或整片依赖到本机缓存')
+    pf = add_sub('fetch', help='按需从 Google Drive 拉取单条或整片依赖到本机缓存')
     pf.add_argument('targets', nargs='*', help='一个或多个短 ID / 相对路径')
     pf.add_argument('--from-film', help='作品 sfx.json（批量拉取其中引用的全部音效）')
     pf.add_argument('--remote', help='rclone remote（默认读 BEIMING_SFX_REMOTE 或 manifest）')
     pf.add_argument('--cache-dir', help='本地缓存目录（默认 BEIMING_SFX_CACHE 或 ~/.cache/beiming/sfx）')
     pf.add_argument('--index', help='用别的索引文件（默认仓库内置索引）')
 
-    pb = sub.add_parser('backfill-gids', help='从 rclone lsjson -R --files-only 回填 Google Drive File ID')
+    pb = add_sub('backfill-gids', help='从 rclone lsjson -R --files-only 回填 Google Drive File ID')
     pb.add_argument('--lsjson', required=True, help='rclone lsjson -R --files-only 导出的 JSON 文件')
     pb.add_argument('--index', default=str(sfx_library.INDEX_PATH), help='输入索引路径')
     pb.add_argument('--out', help='若显式指定则将 gid 写回该 JSONL 索引；默认写入独立的 sfx_library_gids.json 以保持主索引 < 5 MiB')
