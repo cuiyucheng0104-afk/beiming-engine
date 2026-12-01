@@ -90,6 +90,21 @@ def no_point(scene):
 
 # ------------------------------------------------------------------------------------------------ 情形
 
+def case_metal(scene, roughness):
+    """粗糙金属方块：默认能量补偿（单次散射）比 Cycles 的多重散射暗多少"""
+    BASE.cube(scene, principled(f'metal{roughness}', (0.9, 0.9, 0.9), 1.0, roughness), rotation=(0.4, 0.3, 0.9))
+    scene.world.node_tree.nodes['Background'].inputs['Color'].default_value = (0.3, 0.3, 0.3, 1)
+    return {'regions': {'cube': 1}, 'layers': ['color']}
+
+
+def case_metal10(scene):
+    return case_metal(scene, 1.0)
+
+
+def case_metal05(scene):
+    return case_metal(scene, 0.5)
+
+
 def case_links9(scene):
     """超过 8 盏的本地灯（9 盏小矩形灯，各自一个分灯组）：第 0 盏只链接到方块，地面上它的分灯组要是 0、地面也不能更亮"""
     no_point(scene)

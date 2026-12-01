@@ -1528,7 +1528,11 @@ pub fn world_at(p: &Pack, k: usize, size: (u32, u32)) -> Result<world::World> {
         rain: 0.0,
         cloud_cover: 0.0,
     });
-    w.set_settings(world::Settings { name: p.id.clone(), preset: "cinematic".into(), overrides: None, width: size.0, height: size.1, time: 0.0, camera: Some(cam) });
+    // 场景包照 Cycles 原理化 BSDF 的默认分布（多重散射 GGX，intern/cycles/scene/shader_nodes.cpp 的 PrincipledBsdfNode 默认
+    // distribution = MULTI_GGX）开能量补偿：预设 cinematic 自己是 0（单次散射），粗糙金属比 Cycles 暗得多（粗糙度 1.0 约暗 54%）。
+    // 写在场景的设置里，命令行与请求的 --override 在它之后合并，照旧能改回 0
+    let overrides = Some(serde_json::json!({ "native": { "energyCompensation": 1 } }));
+    w.set_settings(world::Settings { name: p.id.clone(), preset: "cinematic".into(), overrides, width: size.0, height: size.1, time: 0.0, camera: Some(cam) });
     Ok(w)
 }
 

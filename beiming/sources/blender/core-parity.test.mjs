@@ -74,3 +74,20 @@ for (const [cases, why] of [
     }
   });
 }
+
+test('实渲对照：场景包默认照 Cycles 开能量补偿，粗糙金属与平涂漫反射颜色对得上（不带 --override）', { skip: SKIP, timeout: 900000 }, async (t) => {
+  const config = await setup(t);
+  if (!config) return;
+  for (const c of blender(t, 'core_parity.py', { ...config, cases: ['metal10', 'metal05'], variants: { default: null } }, 'CORE_PARITY')) {
+    const v = c.regions.cube.color;
+    t.diagnostic(`${c.case}：Cycles ${v.cycles[0]}，核心 ${v.default.core[0]}`);
+    // 关能量补偿时粗糙度 1.0 暗 54%、0.5 暗 11%
+    assert.ok(Math.abs(v.default.core[0] / v.cycles[0] - 1) < 0.01, `${c.case}：Cycles ${v.cycles[0]}，核心 ${v.default.core[0]}`);
+  }
+  const rows = blender(t, 'cycles_parity.py', { ...config, cases: ['cal', 'b0'] }, 'PARITY');
+  for (const r of rows) {
+    t.diagnostic(`${r.case}：漫反射颜色逐像素平均差 ${r.color.meanAbs}（Cycles ${r.color.cycles}，核心 ${r.color.core}）`);
+    // 关能量补偿时暗 0.74%（电介质高光那一层的反照率跟着分布变），逐像素平均差约 0.003 到 0.006
+    assert.ok(r.color.meanAbs < 0.001, `${r.case}：漫反射颜色差 ${r.color.meanAbs}`);
+  }
+});
