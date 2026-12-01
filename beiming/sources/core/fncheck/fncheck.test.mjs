@@ -628,14 +628,22 @@ test('端到端：材质节点的数学故意改错一项，报出是哪个函�
   const file = 'shaders/svm.wgsl';
   const src = await readFile(`${CORE}/${file}`, 'utf8');
   const names = FUNCTIONS.filter(f => f.file === file).map(f => f.name);
-  assert.equal(names.length, 40);
+  assert.equal(names.length, 50);
   for (const [from, to, expect, nIn, nOut] of [
     // 乘加的加号改成减号：这一项与勾了夹取的 Math 节点不合格，别的运算不动
     ['case NODE_MATH_MULTIPLY_ADD: { return a * b + c; }', 'case NODE_MATH_MULTIPLY_ADD: { return a * b - c; }', ['svm_math_multiply_add', 'svm_node_math_clamped'], 3, 1],
     // 平滑阶梯少乘一个 t：只有它不合格
     ['return (3.0 - 2.0 * t) * (t * t);', 'return (3.0 - 2.0 * t) * t;', ['svm_map_range_smoothstep'], 5, 1],
     // 混合的两个颜色对调
-    ['return col1 + t * (col2 - col1);', 'return col2 + t * (col1 - col2);', ['svm_node_mix_blend', 'svm_node_mix_blend_clamped'], 7, 3],
+    ['return col1 + t * (col2 - col1);', 'return col2 + t * (col1 - col2);', ['svm_node_mix_blend', 'svm_node_mix_blend_clamped', 'svm_node_mix_color', 'svm_node_mix_color_clamped'], 7, 3],
+    // 颜色混合的系数不夹：MixRGB（总夹系数）与勾了夹系数的新版颜色混合不合格，不夹的那一项不动
+    ['let t = select(fac, min(max(fac, 0.0), 1.0), use_clamp);\n  let r = svm_mix_blend(t, a, b);', 'let t = fac;\n  let r = svm_mix_blend(t, a, b);', ['svm_node_mix_blend', 'svm_node_mix_blend_clamped', 'svm_node_mix_color_clamped'], 7, 3],
+    // 浮点混合的两个系数对调；向量混合的系数不夹
+    ['return a * (1.0 - t) + b * t;', 'return a * t + b * (1.0 - t);', ['svm_node_mix_float', 'svm_node_mix_float_clamped'], 3, 1],
+    ['let t = select(fac, min(max(fac, 0.0), 1.0), use_clamp);\n  return a * (vec3f(1.0) - t) + b * t;', 'let t = fac;\n  return a * (vec3f(1.0) - t) + b * t;', ['svm_node_mix_vector_clamped'], 7, 3],
+    // 拆向量取反了分量的次序：x、z 不合格，y 不动；合向量把 y、z 对调
+    ['return v[index];', 'return v[2u - index];', ['svm_node_separate_vector_x', 'svm_node_separate_vector_z'], 3, 1],
+    ['return vec3f(x, y, z);', 'return vec3f(x, z, y);', ['svm_node_combine_vector'], 3, 3],
     // 凹凸偏移 dy 那一遍偏成了 dx：只有 dy 那一项不合格
     ['if (bump_offset == NODE_BUMP_OFFSET_DY) { return val + dy * bump_filter_width; }', 'if (bump_offset == NODE_BUMP_OFFSET_DY) { return val + dx * bump_filter_width; }', ['svm_texco_bump_offset_dy'], 10, 3],
     // 欧拉角旋转矩阵第一行的一个符号
