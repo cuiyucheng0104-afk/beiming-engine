@@ -1057,7 +1057,8 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
     @if(light_pick) { local_w = pick_w; }
     var lamp_count = lamp_end;
     var picked = 0u;
-    if (ported && want_local && !lamp_local && n_local > 0u) {
+    // （抽灯这一段只在本地灯多于 RIS_EXACT 盏的场景里（场景特性位 F_MANY_LOCAL）：别的场景编译期去掉）
+    if (has(F_MANY_LOCAL) && ported && want_local && !lamp_local && n_local > 0u) {
         picked = P.counts2.x + min(u32(rng1(rng_sub(rng_legacy(D_LOCAL), 0xfffffffeu)) * f32(n_local)), n_local - 1u);
         lamp_count = lamp_end + 1u;
         local_w *= f32(n_local);

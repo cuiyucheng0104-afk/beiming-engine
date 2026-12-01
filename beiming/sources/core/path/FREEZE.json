@@ -1,7 +1,7 @@
 {
   "schema": "beiming.core.freeze/1",
   "name": "核心帧源路径追踪内核的四样内部结构",
-  "version": "1.2.9",
+  "version": "1.2.10",
   "frozen": "2026-12-01",
   "structures": [
     "材质记录",
@@ -35,6 +35,7 @@
     "F_SPECULAR_TINT",
     "F_PATTERN",
     "F_RECT_CAMERA",
+    "F_MANY_LOCAL",
     "PATTERN_"
   ],
   "pinned": {
@@ -69,7 +70,8 @@
         "PATTERN_SMOOTHSTEP": "u32 = 3u",
         "PATTERN_MIX": "u32 = 4u",
         "PATTERN_VALUES": "u32 = 8u",
-        "F_RECT_CAMERA": "u32 = 1073741824u"
+        "F_RECT_CAMERA": "u32 = 1073741824u",
+        "F_MANY_LOCAL": "u32 = 67108864u"
       },
       "functions": {
         "object_ext_at": "(object: u32) -> ObjectExt"
