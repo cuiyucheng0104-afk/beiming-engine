@@ -328,12 +328,27 @@ function printHuman(report) {
   process.stdout.write(lines.join('\n') + '\n');
 }
 
+function hasFlagBeforeDelimiter(args, flags) {
+  for (const a of args) {
+    if (a === '--') break;
+    if (flags.includes(a)) return true;
+  }
+  return false;
+}
+
 async function main(argv) {
   const sub = argv[0];
   if (sub === undefined) { process.stderr.write(usage() + '\n'); return { code: EXIT.USAGE, command: 'qa', error: usageError('缺少子命令', '用 --help 查看用法', 'usage.missing-argument') }; }
-  if (sub === '--help' || sub === '-h' || sub === 'help') { process.stdout.write(usage() + '\n'); return { code: EXIT.OK, command: 'qa', silent: true }; }
+  if (SUBS[sub] && hasFlagBeforeDelimiter(argv.slice(1), ['--help', '-h'])) {
+    process.stdout.write(usage(sub) + '\n');
+    return { code: EXIT.OK, command: `qa ${sub}`, silent: true };
+  }
+  if (sub === 'help' || hasFlagBeforeDelimiter(argv, ['--help', '-h'])) {
+    process.stdout.write(usage() + '\n');
+    return { code: EXIT.OK, command: 'qa', silent: true };
+  }
   if (sub.startsWith('-')) {
-    // 子命令写在最前面：开头就是选项时，除 --json 外的选项都不认识（--help 已在上面处理）
+    // 子命令写在最前面：开头就是选项时，除 --json 外的选项都不认识（--help / -h 已在上面处理）
     const bad = argv.find(a => a.startsWith('-') && a !== '--json');
     if (bad) throw usageError(`不认识的选项 ${bad.split('=')[0]}`, `子命令写在最前面：node tools/qa/cli.mjs <${Object.keys(SUBS).join('|')}> [参数]`, 'usage.unknown-option');
     throw usageError('缺少子命令', `可用：${Object.keys(SUBS).join('、')}`, 'usage.missing-argument');
@@ -404,22 +419,37 @@ async function main(argv) {
   return { code, command, ok: code === EXIT.OK, result: report, outputs, runJson, warnings: report.warnings, error: firstErr ? Object.assign(firstErr.error, { message: `${firstErr.group}：${firstErr.error.message}` }) : gateErr, json: opts.json };
 }
 
-installSignalHandlers();
 const argv = process.argv.slice(2);
-const wantJson = argv.includes('--json');
+const wantJson = hasFlagBeforeDelimiter(argv, ['--json']);
+const commandName = SUBS[argv[0]] ? `qa ${argv[0]}` : 'qa';
+let signalled = false;
+const uninstallSignals = installSignalHandlers({
+  json: () => wantJson,
+  command: () => commandName,
+  onSignal: () => { signalled = true; },
+});
 let res;
 try {
   res = await main(argv);
 } catch (e) {
-  const qe = e instanceof QaError ? e : new QaError('internal', `内部错误：${e.message}`, { hint: '这是 QA 工具本身的问题，请带上下面的堆栈报告给维护者', exitCode: EXIT.RUNTIME });
-  if (!(e instanceof QaError)) process.stderr.write(`${e.stack}\n`);
-  if (!wantJson) process.stderr.write(`错误：${qe.message}${qe.hint ? `\n下一步：${qe.hint}` : ''}\n`);
-  res = { code: qe.exitCode, command: SUBS[argv[0]] ? `qa ${argv[0]}` : 'qa', ok: false, error: qe, json: wantJson };
+  if (signalled) {
+    res = null;
+  } else {
+    const qe = e instanceof QaError ? e : new QaError('internal', `内部错误：${e.message}`, { hint: '这是 QA 工具本身的问题，请带上下面的堆栈报告给维护者', exitCode: EXIT.RUNTIME });
+    if (!(e instanceof QaError)) process.stderr.write(`${e.stack}\n`);
+    if (!wantJson) process.stderr.write(`错误：${qe.message}${qe.hint ? `\n下一步：${qe.hint}` : ''}\n`);
+    res = { code: qe.exitCode, command: commandName, ok: false, error: qe, json: wantJson };
+  }
 }
-await runCleanups();
-if (res.json || (wantJson && !res.silent)) {
-  process.stdout.write(JSON.stringify(envelope({ ok: res.ok, exitCode: res.code, command: res.command, error: res.error, outputs: res.outputs, runJson: res.runJson, warnings: res.warnings, result: res.result })) + '\n');
-} else if (res.error && res.code === EXIT.GATE && !res.silent) {
-  process.stderr.write(`${res.error.message}${res.error.hint ? `\n下一步：${res.error.hint}` : ''}\n`);
+if (!signalled && res) {
+  await runCleanups();
+  if (!signalled) {
+    uninstallSignals();
+    if (res.json || (wantJson && !res.silent)) {
+      process.stdout.write(JSON.stringify(envelope({ ok: res.ok, exitCode: res.code, command: res.command, error: res.error, outputs: res.outputs, runJson: res.runJson, warnings: res.warnings, result: res.result })) + '\n');
+    } else if (res.error && res.code === EXIT.GATE && !res.silent) {
+      process.stderr.write(`${res.error.message}${res.error.hint ? `\n下一步：${res.error.hint}` : ''}\n`);
+    }
+    process.exitCode = res.code;
+  }
 }
-process.exitCode = res.code;

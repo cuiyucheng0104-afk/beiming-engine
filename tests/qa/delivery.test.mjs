@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { ROOT, haveFfmpeg, tmp, cleanup, clip, ffmpeg, qa, check, writeJson, TEST_PROFILES } from './helpers.mjs';
 import { ffmpegMetadataArgs } from '../../tools/compliance/lib/aigc.mjs';
 
@@ -201,4 +202,52 @@ test('原本判不过的无效/空白 comment 仍被拦截，合法多类别隐�
   const rWarn = qa(['delivery', good, '--film', fmUndeclared]);
   assert.equal(rWarn.code, 0, fails(rWarn.env).join());
   assert.equal(check(rWarn.env, 'delivery.aigc-label').status, 'warn');
+});
+
+test('delivery.cfr：0 个有效 PTS 视频包（裸 H.264 码流）判不通过，不静默放行', { skip }, () => {
+  const rawH264 = path.join(dir, 'no-pts.h264');
+  ffmpeg(['-f', 'lavfi', '-i', 'color=c=black:s=64x64:r=24:d=0.25', '-c:v', 'libx264', '-f', 'h264', rawH264]);
+  const r = qa(['delivery', rawH264, '--film', film]);
+  assert.equal(r.code, 4, r.stderr);
+  const cfr = check(r.env, 'delivery.cfr');
+  assert.ok(cfr, '应包含 delivery.cfr 检查结果');
+  assert.equal(cfr.status, 'fail', `无有效 PTS 时 delivery.cfr 应判 fail，实际：${cfr.status}（${cfr.value}）`);
+  assert.ok((cfr.findings || []).some(f => f.status === 'fail'), '应记录 fail 级 finding');
+});
+
+test('delivery.cfr：多帧视频仅有 1 个有效 PTS 时判不通过；单帧正常视频仍判通过', { skip }, () => {
+  const hookFile = path.join(dir, 'one-pts-hook.mjs');
+  fs.writeFileSync(hookFile, `
+export async function resolve(specifier, context, next) {
+  const resolved = await next(specifier, context);
+  if (/\\/tools\\/qa\\/lib\\/probe\\.mjs$/.test(resolved.url)) {
+    const orig = JSON.stringify(resolved.url + '?orig');
+    const src = \`
+      export * from \${orig};
+      import { videoPackets as origVideoPackets } from \${orig};
+      export async function videoPackets(file, opts) {
+        const list = await origVideoPackets(file, opts);
+        return list.map((p, i) => (i === 0 ? p : { ...p, pts: null }));
+      }
+    \`;
+    return { url: 'data:text/javascript,' + encodeURIComponent(src), shortCircuit: true };
+  }
+  return resolved;
+}
+`);
+  const register = `import { register } from 'node:module'; register(${JSON.stringify(pathToFileURL(hookFile).href)});`;
+  const preload = '--import=data:text/javascript;base64,' + Buffer.from(register).toString('base64');
+  const r = qa(['delivery', good, '--film', film], {
+    env: { NODE_OPTIONS: [process.env.NODE_OPTIONS, preload].filter(Boolean).join(' ') },
+  });
+  assert.equal(r.code, 4, r.stderr);
+  const cfr = check(r.env, 'delivery.cfr');
+  assert.ok(cfr, '应包含 delivery.cfr 检查结果');
+  assert.equal(cfr.status, 'fail', `96 帧仅 1 个有效 PTS 时 delivery.cfr 应判 fail，实际：${cfr.status}（${cfr.value}）`);
+  assert.ok((cfr.findings || []).some(f => f.status === 'fail'), '应记录 fail 级 finding');
+
+  // 单帧正常视频（总帧 = 1，有效 PTS = 1）仍应通过 delivery.cfr
+  const oneFrame = clip(path.join(dir, 'one-frame.mp4'), { dur: 1 / 24, audio: 'none' });
+  const r1 = qa(['delivery', oneFrame]);
+  assert.equal(check(r1.env, 'delivery.cfr')?.status, 'pass', `单帧视频应通过 delivery.cfr，实际：${JSON.stringify(check(r1.env, 'delivery.cfr'))}`);
 });
