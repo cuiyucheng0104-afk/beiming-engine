@@ -448,7 +448,10 @@ async function opRun() {
   log(`运行：${req.cmd.join(' ')}`);
   const t2 = Date.now();
   commandStarted = true;
-  const r = await runChild(req.cmd[0], req.cmd.slice(1), { cwd: runDir, env, treeMark: path.join(D.runs, `${runId}.tree-empty`) });
+  const treeMark = path.join(D.runs, `${runId}.tree-empty`);
+  const r = await runChild(req.cmd[0], req.cmd.slice(1), { cwd: runDir, env, treeMark });
+  // 标记只给「代理走了之后树才空」的情形用；树在代理眼前清空（或确认不了）的，标记当场删掉，不留在运行目录里
+  if (r.cleanup !== 'tree-alive') fs.rmSync(treeMark, { force: true });
   timing.command = (Date.now() - t2) / 1000;
   const envelope = finalEnvelope(r.tail, r);
   // 中断后不收产物（工作树马上删掉），运行记录只为带回已用的耗时与用量
@@ -544,6 +547,7 @@ else if (op === 'record') {
     const file = path.join(D.runs, `${req.runId}.json`);
     fs.writeFileSync(`${file}.tmp`, JSON.stringify(record, null, 2) + '\n');
     fs.renameSync(`${file}.tmp`, file);
+    fs.rmSync(path.join(D.runs, `${req.runId}.tree-empty`), { force: true });
   }
   done(0, { record });
 }
