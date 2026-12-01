@@ -98,8 +98,7 @@ export function buildRef(opts) {
     '-std=c++20', '-O2',
     // 禁止把 a*b+c 合成 FMA：不禁的话 arm64 与 x86-64 的结果差几个 ULP，GCC 的 GNU 方言默认还会合成
     '-ffp-contract=off',
-    // x86-64 上 Cycles 的 util/optimization.h 无条件打开 SSE4.2 路径，Blender 自己也这样编；SSE4.2 不含 FMA
-    ...(process.arch === 'x64' ? ['-msse4.2'] : []),
+    // 不开 SSE：shim/util/optimization.h 代替 Cycles 的那份，x86-64 与 arm64 都走显卡内核的那一支（原文件在 x86-64 上无条件开 SSE4.2）
     // 这两个宏原本由 Cycles 的 CMake 注入
     '-DCCL_NAMESPACE_BEGIN=namespace ccl {', '-DCCL_NAMESPACE_END=}',
     `-I${path.join(HERE, 'shim')}`, `-I${path.join(src, 'intern', 'cycles')}`,
@@ -112,7 +111,7 @@ export function buildRef(opts) {
   if (!fs.existsSync(path.join(gen, 'cycles_film_filter.h')) || fs.readFileSync(path.join(gen, 'cycles_film_filter.h'), 'utf8') !== filter) fs.writeFileSync(path.join(gen, 'cycles_film_filter.h'), filter);
   flags.push(`-I${gen}`);
   const sources = [cpp, ...['math_cdf.cpp', 'guarded_allocator.cpp'].map(f => path.join(src, 'intern', 'cycles', 'util', f))];
-  const key = createHash('sha256').update([cxx, COMMIT, ...flags, fs.readFileSync(cpp, 'utf8'), fs.readFileSync(path.join(HERE, 'ref_imaging.h'), 'utf8'), fs.readFileSync(path.join(HERE, 'ref_svm.h'), 'utf8'), filter, fs.readFileSync(path.join(HERE, 'shim/tbb/spin_mutex.h'), 'utf8'), fs.readFileSync(path.join(HERE, 'shim/atomic_ops.h'), 'utf8')].join('\0')).digest('hex').slice(0, 16);
+  const key = createHash('sha256').update([cxx, COMMIT, ...flags, fs.readFileSync(cpp, 'utf8'), fs.readFileSync(path.join(HERE, 'ref_imaging.h'), 'utf8'), fs.readFileSync(path.join(HERE, 'ref_svm.h'), 'utf8'), filter, fs.readFileSync(path.join(HERE, 'shim/tbb/spin_mutex.h'), 'utf8'), fs.readFileSync(path.join(HERE, 'shim/atomic_ops.h'), 'utf8'), fs.readFileSync(path.join(HERE, 'shim/util/optimization.h'), 'utf8')].join('\0')).digest('hex').slice(0, 16);
   const bin = path.join(OUT, `cycles-ref-${key}`);
   if (!fs.existsSync(bin)) {
     // 临时文件带本进程号：几个进程同时冷编（并行的测试文件）时各写各的，不会一个写到一半被另一个改名拿走

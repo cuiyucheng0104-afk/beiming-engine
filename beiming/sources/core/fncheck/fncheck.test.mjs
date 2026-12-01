@@ -135,8 +135,8 @@ test('金属的两项采样：判定用登记的共用 abs，按分量的 abs �
 });
 
 test('登记为在某家显卡上预期不过：只在那家显卡上免；免的只是不合格，非有限值照样不算数，合格了也报出来', () => {
-  const f = byName('svm_node_tex_noise_fbm_3d');
-  assert.equal(f.knownFail.vendor, 'nvidia');
+  // 现在没有登记的项，拿一项加上登记来测
+  const f = { ...byName('svm_node_tex_noise_fbm_3d'), knownFail: { vendor: 'nvidia', reason: '测试' } };
   assert.equal(expectedFail(f, { vendor: 'nvidia' }), true);
   assert.equal(expectedFail(f, { vendor: 'apple' }), false);
   assert.equal(expectedFail(f, null), false);
