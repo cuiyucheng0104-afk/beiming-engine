@@ -177,22 +177,22 @@ node tools/nightly/rebuild.mjs                                                  
 
 ### 自有执行机（仓库变量 `BEIMING_OWN_RUNNERS`）
 
-GitHub 的 4 核托管机器上，一个 PR 的检查要十三四分钟，慢在运行本身（排队只有几秒）。重活挪到维护者自己的机器上：
+GitHub 的 4 核托管机器上，一个 PR 的检查要十三四分钟，慢在运行本身（排队只有几秒）。Linux 上的重活可以挪到维护者自己的机器上：
 
-| 检查 | 变量为 `true` 时去哪 | 标签 |
-|---|---|---|
-| `unit (Node 22)`、`render (tests-beiming)`、`render (tests-beiming-api)`、`render (tests-beiming-bench)`、`render (tests-rest)`、`render (smoke)` | Linux 执行机（`rog-5090-linux-1`、`rog-5090-linux-2`，以及两台 Windows 机器 WSL 里的 `window-A1-linux`、`window-B1-linux`） | `[self-hosted, linux, x64, beiming-linux]` |
-| `windows-paths` | Windows 原生执行机 `window-A1`、`window-B1` | `[self-hosted, windows, x64, beiming-win]` |
-| `filter`、`check`、`smoke-render`、`env-smoke` 三平台与汇总门 | 始终在托管机器（都在 100 秒以内；env-smoke 要的就是一台干净机器） | 不变 |
+| 检查 | 变量为 `true` 时去哪 |
+|---|---|
+| `unit (Node 22)`、`render (tests-beiming)`、`render (tests-beiming-api)`、`render (tests-beiming-bench)`、`render (tests-rest)`、`render (smoke)` | Linux 执行机，标签 `[self-hosted, linux, x64, beiming-linux]`（`rog-5090` 上的两个容器 `rog-5090-linux-1`、`rog-5090-linux-2`；两台 Windows 机器的 WSL 里各一个 `window-A1-linux`、`window-B1-linux`） |
+| `windows-paths`、`filter`、`check`、`smoke-render`、`env-smoke` 三平台与汇总门 | 始终在托管机器 |
 
-- **开关**：`runs-on` 写成 `vars.BEIMING_OWN_RUNNERS == 'true' && (非 PR，或本仓库分支且不是 dependabot 的 PR) && 自有标签 || 原来的托管机器名`。变量没设或不是 `true` 时，取值就是原来的 `ubuntu-24.04` / `windows-2025`，行为一个字不变；检查名不变，`smoke-render` 照旧汇总。
-- **信任边界**：只有推送、手动、`release.yml` 复用和本仓库分支的 PR 会上自有机器；外部仓库的 PR 与 dependabot 的依赖升级 PR 一律留在托管机器（不受信的代码和新依赖的安装脚本不碰自有机器）。`tests/ci/workflows.test.mjs` 核对这三个 job 的写法，其他 job 不许指向自有机器。
-- **每个执行机一次只接一个任务**，并行靠多台：Linux 执行机各是一个独立容器（自己的 `/tmp`、家目录缓存、网络和端口，`apt` 锁互不相干），所以两个任务同时跑不会互相踩临时目录、端口或输出目录；Windows 每台只有一个执行机。
-- **工作区**：执行机复用工作目录，`actions/checkout` 默认先 `git clean -ffdx` 再检出，上一次的 `out/`、`node_modules/`、字体子集都会清掉；`npm ci` 本来就重装 `node_modules`。家目录里的缓存（npm、FFmpeg、Playwright 浏览器、工具缓存里的 Node 与 Python）留着复用，内容都按版本或哈希定位。Python 依赖装进工具缓存里的那份 Python，会在两次任务之间留下；锁文件按哈希重装，不会装错版本，但别的分支装过、本分支没声明的包可能还在。
-- **与托管机器对齐的环境**：Linux 容器基于 Ubuntu 24.04，预装锁定版本 headless shell 的系统库与字体、Rust（托管镜像也有）；Node、Python、FFmpeg、浏览器本体仍由流程自己装。Windows 执行机的 `PATH` 里没有 FFmpeg、Blender 和系统 Python（由 `setup-python` / `setup-node` 加），也没有预装浏览器，与 `windows-2025` 镜像一致；`windows-paths` 用的 PowerShell 7 是免安装版。Windows 服务账号是内置的 `NETWORK SERVICE`，它装不了 Python，所以工具缓存里预置了一份 3.12，`setup-python` 直接命中。
-- **资源**：`rog-5090` 上的两个容器各钉 6 个能效核、CPU 权重调低、内存封顶 14 GiB，不给显卡、不挂宿主目录，显卡任务照常；Windows 机器的 WSL 虚拟机封顶 8 个逻辑核、9 GiB（渲染测试一路实测峰值约 6.6 GiB）。
+- **开关**：`runs-on` 写成 `vars.BEIMING_OWN_RUNNERS == 'true' && (非 PR，或本仓库分支且不是 dependabot 的 PR) && 自有标签 || 'ubuntu-24.04'`。变量没设或不是 `true` 时取值就是原来的 `ubuntu-24.04`，行为一个字不变；检查名不变，`smoke-render` 照旧汇总。
+- **信任边界**：只有推送、手动、`release.yml` 复用和本仓库分支的 PR 会上自有机器；外部仓库的 PR 与 dependabot 的依赖升级 PR 一律留在托管机器（不受信的代码和新依赖的安装脚本不碰自有机器）。`tests/ci/workflows.test.mjs` 核对 `unit`、`render` 的写法，其他 job 不许指向自有机器。
+- **windows-paths 为什么不挪**：在两台 Windows 机器上照这个 job 的步骤实测，单跑一遍 928 秒，比托管机器（约 800 秒）还慢；同一台同时跑两遍各 1231 秒，空闲内存只剩 319 MB。这一项主要耗在单线程的 Python 测试和进程开销上，多核帮不上；另外这两台有真显卡，托管机器上因为没显卡而跳过的离屏出片测试会真跑，在这两台上不过。Windows 原生执行机 `window-A1`、`window-B1`（标签 `beiming-win`）已登记，暂不接活。
+- **每个执行机一次只接一个任务**，并行靠多台：Linux 执行机各是一个独立容器（自己的 `/tmp`、家目录缓存、网络和端口，`apt` 锁互不相干），两个任务同时跑不会互相踩临时目录、端口或输出目录。
+- **工作区**：执行机复用工作目录，`actions/checkout` 默认先 `git clean -ffdx` 再检出，上一次的 `out/`、`node_modules/`、字体子集都会清掉；`npm ci` 本来就重装 `node_modules`。家目录里的缓存（npm、FFmpeg、Playwright 浏览器、工具缓存里的 Node 与 Python）留着复用，内容都按版本或哈希定位。Python 依赖装进工具缓存里的那份 Python，会在两次任务之间留下：锁文件按哈希重装，不会装错版本，但别的分支装过、本分支没声明的包可能还在。
+- **与托管机器对齐**：容器基于 Ubuntu 24.04，预装锁定版本 headless shell 的系统库与字体、Rust（托管镜像也有）；Node、Python、FFmpeg、浏览器本体仍由流程自己装。实测同一提交在容器里跑，各路的通过数与跳过数和托管机器一致，`smoke` 的金标准比对通过。
+- **资源**：`rog-5090` 上的两个容器各钉 6 个能效核、CPU 权重调低、内存封顶 14 GiB，不给显卡、不挂宿主其他目录，显卡任务照常；Windows 机器的 WSL 虚拟机封顶 8 个逻辑核、9 GiB（渲染测试一路实测峰值约 6.6 GiB）。
 
-关掉：把仓库变量删掉或改成别的值，下一次运行就回到托管机器。执行机离线时任务会一直排队（不会自动退回托管机器），这时也应先关掉变量。
+关掉：把仓库变量删掉或改成别的值，下一次运行就回到托管机器。执行机都离线时任务会一直排队（不会自动退回托管机器），这时也应先关掉变量。
 
 ## 金标准首次采集
 
