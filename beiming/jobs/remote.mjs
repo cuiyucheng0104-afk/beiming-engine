@@ -5,7 +5,7 @@
 // - createRemoteJobHandler：生成可挂载到 loadQueue(dir, { handlers: { remote } }) 的异步执行器。
 // 架构边界：本模块不导入 beiming/ 目录之外的任何仓库模块，远端 CLI 路径或 runner 由宿主显式注入。
 import { Buffer } from 'node:buffer';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -26,6 +26,8 @@ const LEDGER_TIERS = new Set(['fable', 'opus', 'sonnet', 'haiku', 'other']);
 const MAX_STDOUT_CHARS = 8 * 1024 * 1024;
 const MAX_STDERR_CHARS = 2 * 1024 * 1024;
 const KILL_GRACE_MS = 300;
+// 停下之后给执行器回报用量的时间：命令行收到中断要经 SSH 通知工作站、等运行记录写完再取回本机，要几秒到十几秒。
+export const REPORT_GRACE_MS = 30_000;
 
 function codedError(code, message, details = {}, ErrorCtor = Error) {
   return Object.assign(new ErrorCtor(message), { code }, details);
@@ -486,48 +488,119 @@ function parseJsonEnvelope(stdout) {
   return null;
 }
 
-function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs } = {}) {
+// 命令行执行器的进程树：POSIX 上以独立进程组起（组号即首领进程号），按组发信号；Windows 上只在首领未退出时按进程号 taskkill /T。
+// 只清理本函数亲手起的那一棵，次序与已知限制见 DETAILS.md「停止路径上的结算与待补账」。
+function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGraceMs } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason instanceof Error ? signal.reason : codedError('remote.aborted', '远程派发已取消。'));
       return;
     }
+    const posix = process.platform !== 'win32';
     let stdout = '';
     let stderr = '';
     let settled = false;
-    let timedOut = false;
-    let timer = null;
-    let killTimer = null;
+    let stopped = null;
+    let exited = false;
+    let groupGone = false;
+    let cleanup = 'complete';
+    const timers = new Set();
+    const later = (ms, run) => {
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        run();
+      }, ms);
+      timers.add(timer);
+    };
     const child = spawn(process.execPath, [cliPath, ...args], {
       cwd,
       env,
       windowsHide: true,
+      detached: posix,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    // 首领还没被回收（exitCode 与 signalCode 都是 null）时，它的进程号被占着，组号或进程号一定是本次起的那个。
+    const leaderUnreaped = () => child.exitCode === null && child.signalCode === null;
 
-    const cleanup = () => {
-      if (timer) clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
-      if (signal) signal.removeEventListener('abort', onAbort);
-    };
-    const stopChild = () => {
-      try { child.kill(process.platform === 'win32' ? 'SIGTERM' : 'SIGINT'); } catch { /* 已退出 */ }
-      if (!killTimer) {
-        killTimer = setTimeout(() => {
-          try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
-        }, KILL_GRACE_MS);
-        killTimer.unref?.();
+    const signalTree = sig => {
+      if (child.pid === undefined) return;
+      if (posix) {
+        if (groupGone) return;
+        if (!leaderUnreaped()) {
+          // 首领已回收：组里还有成员时系统不会把这个号分给新进程；同号进程还在说明组号已被复用，不能发。
+          try {
+            process.kill(child.pid, 0);
+            cleanup = 'unconfirmed';
+            groupGone = true;
+            return;
+          } catch (error) {
+            if (error.code !== 'ESRCH') {
+              cleanup = 'unconfirmed';
+              groupGone = true;
+              return;
+            }
+          }
+        }
+        try {
+          process.kill(-child.pid, sig);
+        } catch (error) {
+          if (error.code === 'ESRCH') groupGone = true;
+          else cleanup = 'unconfirmed';
+        }
+        return;
+      }
+      if (!leaderUnreaped()) {
+        cleanup = 'unconfirmed';
+        return;
+      }
+      const killed = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      if (killed.error || killed.status !== 0) {
+        cleanup = 'unconfirmed';
+        try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
       }
     };
-    const onAbort = () => stopChild();
+    const finish = error => {
+      if (settled) return;
+      settled = true;
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve({
+        exitCode: error ? null : child.exitCode,
+        signal: error ? null : child.signalCode,
+        timedOut: stopped === 'timeout',
+        aborted: stopped === 'aborted',
+        stdout,
+        stderr,
+        error: error ?? null,
+        cleanup,
+      });
+    };
+    // 首领退出后等管道排空；还有人拿着管道（脱离进程组的后代）就主动销毁，不让调用方一直等 close。
+    const drain = () => later(KILL_GRACE_MS, () => {
+      if (settled) return;
+      cleanup = cleanup === 'complete' ? 'incomplete' : cleanup;
+      child.stdout.destroy();
+      child.stderr.destroy();
+      finish();
+    });
+    const stop = reason => {
+      if (stopped || settled) return;
+      stopped = reason;
+      if (exited) return;
+      if (!posix) {
+        signalTree();
+        return;
+      }
+      signalTree('SIGINT');
+      later(reportGraceMs, () => {
+        if (!exited) signalTree('SIGKILL');
+      });
+    };
+    const onAbort = () => stop('aborted');
 
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
-    if (timeoutMs !== undefined) {
-      timer = setTimeout(() => {
-        timedOut = true;
-        stopChild();
-      }, timeoutMs);
-    }
+    if (timeoutMs !== undefined) later(timeoutMs, () => stop('timeout'));
 
     child.stdout.on('data', chunk => {
       if (stdout.length < MAX_STDOUT_CHARS) stdout += chunk.toString('utf8').slice(0, MAX_STDOUT_CHARS - stdout.length);
@@ -536,18 +609,93 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs } = {}) {
       if (stderr.length < MAX_STDERR_CHARS) stderr += chunk.toString('utf8').slice(0, MAX_STDERR_CHARS - stderr.length);
     });
     child.on('error', error => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({ exitCode: null, signal: null, timedOut, stdout, stderr, error });
+      if (child.pid === undefined) finish(error);
     });
-    child.on('close', (code, termSignal) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({ exitCode: code, signal: termSignal, timedOut, stdout, stderr, error: null });
+    child.on('exit', () => {
+      exited = true;
+      // 首领退出后组里剩下的都是这次起的后代，补一次 SIGKILL，免得它们拿着管道。
+      if (posix) signalTree('SIGKILL');
+      drain();
     });
+    child.on('close', () => finish());
   });
+}
+
+// 注入的执行函数：timeoutMs 与外部中止都转成它收到的中止信号，之后最多再等 reportGraceMs。
+// 交回 { stopped, raw } / { stopped, error }；宽限期内没返回交回 { stopped, pending }（pending 是它最终的结局）。
+async function runInjected(runner, plan, { signal, timeoutMs, reportGraceMs }) {
+  const inner = new AbortController();
+  let stopped = null;
+  let onStop;
+  const stopEvent = new Promise(resolve => { onStop = resolve; });
+  const stop = kind => {
+    if (stopped) return;
+    stopped = kind;
+    inner.abort(kind === 'timeout' ? codedError('remote.timeout', '远程派发超时。') : signal.reason);
+    onStop();
+  };
+  const onAbort = () => stop('aborted');
+  const timers = [];
+  const wait = ms => new Promise(resolve => timers.push(setTimeout(resolve, ms)));
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) stop('aborted');
+  if (timeoutMs !== undefined) timers.push(setTimeout(() => stop('timeout'), timeoutMs));
+  const settledOutcome = Promise.resolve()
+    .then(() => runner(plan, { signal: inner.signal }))
+    .then(raw => ({ raw }), error => ({ error }));
+  try {
+    let outcome = await Promise.race([settledOutcome, stopEvent.then(() => null)]);
+    if (outcome === null) {
+      outcome = await Promise.race([settledOutcome, wait(reportGraceMs).then(() => null)]);
+      if (outcome === null) return { stopped, pending: settledOutcome };
+    }
+    return { stopped, ...outcome };
+  } finally {
+    for (const timer of timers) clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+const RECOVER_KIND = 'remote-run-record';
+
+// 读运行记录：读不到（还没取回、正写一半）交回 undefined，之后可能读得到；提交号或 runId 对不上交回 null，那不是这一轮的记录。
+function readRunRecord(file, commit) {
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return undefined;
+  }
+  return checkRunRecord(parsed, commit) ? parsed : null;
+}
+
+function checkRunRecord(record, commit) {
+  return isPlainObject(record) && record.sha === commit &&
+    (record.runId === undefined || isValidRunIdForCommit(record.runId, commit));
+}
+
+// 停下之后的回报：信封指向的运行记录读得到就从它取用量；路径知道、文件还读不到就交回找回标识，由队列标成待补账。
+function stoppedReport(raw, { commit, cwd, elapsedMs, baseCost }) {
+  const obj = isPlainObject(raw) ? raw : null;
+  const envelope = typeof obj?.stdout === 'string' ? parseJsonEnvelope(obj.stdout) : obj;
+  let manifest = checkRunRecord(obj?.manifest, commit) ? obj.manifest : null;
+  const rawPath = obj?.manifestPath ?? obj?.runJson ?? envelope?.runJson ?? null;
+  if (!manifest && obj?.manifest === undefined && typeof rawPath === 'string' && rawPath) {
+    const manifestPath = path.resolve(cwd, rawPath);
+    manifest = readRunRecord(manifestPath, commit);
+    if (manifest === undefined) return { recover: { kind: RECOVER_KIND, manifestPath, commit, elapsedMs } };
+  }
+  return { cost: extractRemoteCost(obj, manifest, envelope, elapsedMs, baseCost) };
+}
+
+function pendingOrCost(report) {
+  return report.recover ? { costPending: { recover: report.recover } } : { cost: report.cost };
+}
+
+function stopError(stopped, details) {
+  return stopped === 'timeout'
+    ? codedError('remote.timeout', '远程派发超时并已终止。', { exitCode: 124, ...details })
+    : codedError('remote.aborted', '远程派发已取消。', { exitCode: 130, ...details });
 }
 
 function firstFiniteNonNeg(...values) {
@@ -658,6 +806,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
     verify = true,
     artifactRoot: artifactRootOverride,
     cost: baseCost,
+    reportGraceMs = REPORT_GRACE_MS,
   } = options;
 
   checkBoolean(verify, 'verify');
@@ -667,6 +816,9 @@ export async function dispatchRemoteJob(spec, options = {}) {
     throw badArgument('timeoutMs 必须是正整数毫秒。');
   }
   if (baseCost !== undefined && !isPlainObject(baseCost)) throw badArgument('cost 必须是普通对象。');
+  if (!Number.isSafeInteger(reportGraceMs) || reportGraceMs < 1 || reportGraceMs > 2147483647) {
+    throw badArgument('reportGraceMs 必须是正整数毫秒。');
+  }
 
   const resolvedCliPath = cliOverride ?? plan.cliPath;
   if (!runner && !resolvedCliPath) {
@@ -676,12 +828,32 @@ export async function dispatchRemoteJob(spec, options = {}) {
 
   const startedAt = performance.now();
   let raw;
+  let stopped = null;
   if (runner) {
-    raw = await runner(plan, { signal });
+    const ran = await runInjected(runner, plan, { signal, timeoutMs, reportGraceMs });
+    stopped = ran.stopped;
+    if (ran.pending) {
+      // 宽限期内没回报：交给队列标成待补账；执行函数最终的结局到了再由 lateCost 补上（只在本进程有效）。
+      const lateCost = ran.pending.then(outcome => {
+        const ctx = { commit: plan.commit, cwd, elapsedMs: Math.max(0, performance.now() - startedAt), baseCost };
+        if (outcome.error === undefined) return stoppedReport(outcome.raw, ctx);
+        const { error } = outcome;
+        if (isPlainObject(error?.costPending)) return error.costPending.recover ? { recover: error.costPending.recover } : undefined;
+        return { cost: isPlainObject(error?.cost) ? error.cost : extractRemoteCost(null, null, null, ctx.elapsedMs, baseCost) };
+      }).catch(() => undefined);
+      throw stopError(stopped, { costPending: {}, lateCost });
+    }
+    if (ran.error !== undefined) throw ran.error;
+    raw = ran.raw;
   } else {
-    raw = await spawnRemoteCli(resolvedCliPath, plan.args, { cwd, env, signal, timeoutMs });
+    raw = await spawnRemoteCli(resolvedCliPath, plan.args, { cwd, env, signal, timeoutMs, reportGraceMs });
+    stopped = raw.timedOut ? 'timeout' : raw.aborted ? 'aborted' : null;
   }
   const elapsedMs = Math.max(0, performance.now() - startedAt);
+  const cleanup = typeof raw?.cleanup === 'string' && raw.cleanup !== 'complete' ? { cleanup: raw.cleanup } : {};
+  // 中止或超时之后的「成功」不算数：退出码 0、执行函数正常返回也判已取消或已超时，用量照带。
+  const reportContext = { commit: plan.commit, cwd, elapsedMs, baseCost };
+  if (stopped) throw stopError(stopped, { ...pendingOrCost(stoppedReport(raw, reportContext)), ...cleanup });
 
   if (!isPlainObject(raw)) {
     throw codedError('remote.bad-response', '远程执行器没有返回有效的结果对象。', {
@@ -711,7 +883,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
       throw codedError('remote.signaled', `远程派发子进程被信号 ${raw.signal} 终止。`, {
         exitCode: sigCode,
         signal: raw.signal,
-        cost: extractRemoteCost(raw, null, envelope, elapsedMs, baseCost),
+        ...pendingOrCost(stoppedReport(raw, reportContext)),
       });
     }
     if (!envelope) {
@@ -734,7 +906,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
       throw codedError('remote.signaled', `远程派发被信号 ${raw.signal} 终止。`, {
         exitCode: sigCode,
         signal: raw.signal,
-        cost: extractRemoteCost(raw, null, envelope, elapsedMs, baseCost),
+        ...pendingOrCost(stoppedReport(raw, reportContext)),
       });
     }
   }
@@ -790,6 +962,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
     transport: typeof manifest?.transport === 'string' ? manifest.transport : null,
     timing: sanitizeTiming(manifest?.timing ?? envelope?.remote?.timing),
     verified: verify,
+    ...cleanup,
   };
 
   // 提交号校验：有 manifest 时必须显式存在且严格匹配；无 manifest 但带 raw.sha 时同样校验
@@ -949,6 +1122,7 @@ export function createRemoteJobHandler(options = {}) {
     shell,
     root,
     dest,
+    reportGraceMs,
   } = options;
 
   checkBoolean(verify, 'verify');
@@ -958,7 +1132,7 @@ export function createRemoteJobHandler(options = {}) {
     throw badArgument('createRemoteJobHandler 需要提供 runner 函数或显式的 cliPath。');
   }
 
-  return async function remoteJobHandler({ job, signal, step } = {}) {
+  async function remoteJobHandler({ job, signal, step } = {}) {
     signal?.throwIfAborted();
     if (!isPlainObject(job?.payload)) {
       throw badArgument('远程作业的 payload 必须是普通对象。');
@@ -991,8 +1165,19 @@ export function createRemoteJobHandler(options = {}) {
       timeoutMs,
       verify,
       artifactRoot,
+      ...(reportGraceMs !== undefined && { reportGraceMs }),
     });
 
     return typeof step === 'function' ? step('remote-dispatch', run) : run();
+  }
+  // 重启后补账：队列把待补账事件里落盘的找回标识交回来，运行记录读得到就交回用量，还读不到交回 undefined。
+  remoteJobHandler.recoverCost = recover => {
+    if (!isPlainObject(recover) || recover.kind !== RECOVER_KIND || typeof recover.manifestPath !== 'string' ||
+        !path.isAbsolute(recover.manifestPath) || typeof recover.commit !== 'string' || !COMMIT_SHA.test(recover.commit)) {
+      return undefined;
+    }
+    const manifest = readRunRecord(recover.manifestPath, recover.commit);
+    return manifest ? extractRemoteCost(null, manifest, null, recover.elapsedMs, undefined) : undefined;
   };
+  return remoteJobHandler;
 }
