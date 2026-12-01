@@ -261,7 +261,8 @@ test('L2 进程组判已停要间隔一段时间连续两次都没有活成员�
   const alive = processRecordAlive({ pid: family.leader, group: true }, { wait: ms => {
     waits.push(ms);
     // 两次确认之间，有后继进程加入了这个组
-    const out = spawnSync('perl', ['-e', `my $p = fork(); if (!$p) { open STDOUT, '>', '/dev/null'; setpgrp(0, ${family.leader}); exec 'sleep', '600'; } print "$p\\n"; select(undef, undef, undef, 0.3);`], { encoding: 'utf8' });
+    // 后继进程不能留着测试的输出管道：标准错误不接，标准输出在子进程里改到 /dev/null，否则这次同步调用要等它退出
+    const out = spawnSync('perl', ['-e', `my $p = fork(); if (!$p) { open STDOUT, '>', '/dev/null'; setpgrp(0, ${family.leader}); exec 'sleep', '600'; } print "$p\\n"; select(undef, undef, undef, 0.3);`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
     joined = Number(out.stdout.trim());
   } });
   t.after(() => { try { process.kill(joined, 'SIGKILL'); } catch {} });
