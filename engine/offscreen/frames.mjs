@@ -29,8 +29,9 @@ export async function renderFrameList({ host, work, frames, inflight = 3, format
     signal.addEventListener('abort', onAbort, { once: true });
   }
 
-  // 有界等待单帧读回：每帧只挂临时唤醒器，结束后清零，不随长任务帧数线性累积闭包
-  const awaitFrame = p => new Promise((resolve, reject) => {
+  // 有界等待单步（读回或 onFrame 编码写入）：每步只挂临时唤醒器，结束后清零，
+  // 不随长任务帧数线性累积闭包，且后帧读回失败或中止时能立即打断挂起的编码回压退出
+  const awaitStep = p => new Promise((resolve, reject) => {
     if (failed) { reject(firstErr); return; }
     let settled = false;
     const done = (fn, v) => {
@@ -41,8 +42,8 @@ export async function renderFrameList({ host, work, frames, inflight = 3, format
     };
     const onFail = err => done(reject, err);
     wakeWaiter = onFail;
-    p.then(
-      px => { if (failed) done(reject, firstErr); else done(resolve, px); },
+    Promise.resolve(p).then(
+      val => { if (failed) done(reject, firstErr); else done(resolve, val); },
       err => { failNow(err); done(reject, firstErr); },
     );
   });
@@ -50,9 +51,9 @@ export async function renderFrameList({ host, work, frames, inflight = 3, format
   const drain = async () => {
     if (failed) throw firstErr;
     const { f, p } = queue.shift();
-    const px = await awaitFrame(p);
+    const px = await awaitStep(p);
     if (failed) throw firstErr;
-    await onFrame(f, px);
+    await awaitStep(onFrame(f, px));
   };
   try {
     for (const f of frames) {

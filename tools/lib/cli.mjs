@@ -19,10 +19,12 @@
 //   if (isMain(import.meta.url)) runCli(cmd);
 // run(ctx) 返回 { exitCode?, error?, data?, outputs?, warnings?, runJson? }，或抛 CliError；exitCode 缺省为 0。
 // 选项类型：boolean、string、integer、number、list（可重复，也可用 split 指定分隔符一次给多个）；string 可带 choices。
-import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+export const OUTPUTS_MANIFEST_ENV = 'BEIMING_OUTPUTS_MANIFEST';
 
 /** 退出码（附录 C1）。改动前先改 docs/CLI.md 并通知所有命令的属主。 */
 export const EXIT = Object.freeze({
@@ -370,6 +372,28 @@ function writeSafe(stream, text) {
   try { stream.write(text); } catch (e) { if (e?.code !== 'EPIPE') throw e; }
 }
 
+function writeOutputsManifestFile(file, body) {
+  if (typeof file !== 'string' || !file.trim()) return;
+  const target = file.trim();
+  const dir = dirname(target);
+  let tmp = null, fd = null;
+  try {
+    mkdirSync(dir, { recursive: true });
+    for (let i = 0; i < 16; i++) {
+      const cand = `${target}.${process.pid}-${randomBytes(6).toString('hex')}.tmp`;
+      try { fd = openSync(cand, 'wx'); tmp = cand; break; } catch (e) { if (e?.code !== 'EEXIST') throw e; }
+    }
+    if (!tmp) return;
+    writeFileSync(fd, JSON.stringify(body) + '\n');
+    closeSync(fd);
+    fd = null;
+    renameSync(tmp, target);
+  } catch {
+    if (fd !== null) { try { closeSync(fd); } catch { /* 已关 */ } }
+    if (tmp) { try { rmSync(tmp, { force: true }); } catch { /* 尽力 */ } }
+  }
+}
+
 /**
  * 运行一个命令：解析 → run(ctx) → 输出 → 返回退出码（并设 process.exitCode）。
  * io 可注入 { stdout, stderr, env, exit, signals } 以便测试；默认用 process 的。
@@ -396,7 +420,18 @@ export async function runCli(cmd, argv = process.argv.slice(2), io = {}) {
       writeSafe(stderr, `错误[${error.code}]：${error.message}\n`);
       if (error.hint) writeSafe(stderr, `提示：${error.hint}\n`);
     }
-    if (jsonMode) writeSafe(stdout, JSON.stringify(envelope({ command: cmd.name, exitCode: code, error, outputs, runJson, warnings, data }), null, 2) + '\n');
+    const envObj = envelope({ command: cmd.name, exitCode: code, error, outputs, runJson, warnings, data });
+    if (typeof env[OUTPUTS_MANIFEST_ENV] === 'string' && env[OUTPUTS_MANIFEST_ENV].trim()) {
+      writeOutputsManifestFile(env[OUTPUTS_MANIFEST_ENV], {
+        schemaVersion: 1,
+        command: envObj.command,
+        exitCode: envObj.exitCode,
+        ok: envObj.ok,
+        outputs: envObj.outputs,
+        runJson: envObj.runJson,
+      });
+    }
+    if (jsonMode) writeSafe(stdout, JSON.stringify(envObj, null, 2) + '\n');
     if (io.setExitCode !== false) process.exitCode = code;
     return code;
   };

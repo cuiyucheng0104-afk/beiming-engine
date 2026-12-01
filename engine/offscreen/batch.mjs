@@ -99,7 +99,7 @@ export function parseBatchJobs(input, { cwd = process.cwd(), manifestDir = null,
 }
 
 export async function runBatch(jobs, {
-  gpu = null, device = null, concurrency = 4, maxEncoders = 4, failFast = false, frameHashes: hashFrames = true, onJobDone = null, onCleanup = null, signal = null, meterController = null,
+  gpu = null, device = null, concurrency = 4, maxEncoders = 4, failFast = false, frameHashes: hashFrames = true, onJobDone = null, onCleanup = null, signal = null, meterController = null, createHostFn = createHost,
 } = {}) {
   if (!(concurrency >= 1)) throw usageError('bad-value', `--concurrency 要 ≥ 1，收到 ${concurrency}`, null);
   if (!(maxEncoders >= 1)) throw usageError('bad-value', `--max-encoders 要 ≥ 1，收到 ${maxEncoders}`, null);
@@ -107,7 +107,7 @@ export async function runBatch(jobs, {
   const loadedGpu = gpu || await loadGpu();
   let ownerHost = null;
   if (!device) {
-    ownerHost = await createHost({ gpu: loadedGpu, width: 16, height: 16, fps: 24 });
+    ownerHost = await createHostFn({ gpu: loadedGpu, width: 16, height: 16, fps: 24 });
     device = ownerHost.device;
   }
   const info = device.adapterInfo ?? {};
@@ -147,6 +147,17 @@ export async function runBatch(jobs, {
     else signal.addEventListener('abort', onAbort, { once: true });
   }
 
+  const disposedHosts = new WeakMap();
+  const disposeHostSafe = h => {
+    if (!h) return Promise.resolve(true);
+    let pending = disposedHosts.get(h);
+    if (!pending) {
+      pending = Promise.resolve().then(() => h.dispose()).then(() => true, () => { cleanupOk = false; return false; });
+      disposedHosts.set(h, pending);
+    }
+    return pending;
+  };
+
   const abortAll = async () => {
     aborted = true;
     freezeAll();
@@ -155,9 +166,10 @@ export async function runBatch(jobs, {
     activeEncoders.clear();
     for (const p of activePartials) { try { fs.rmSync(p, { force: true }); } catch { /* 尽力 */ } }
     activePartials.clear();
-    for (const h of activeHosts) { try { h.dispose(); } catch { cleanupOk = false; } }
+    const hosts = [...activeHosts];
     activeHosts.clear();
-    if (ownerHost) { try { ownerHost.dispose(); } catch { cleanupOk = false; } ownerHost = null; }
+    await Promise.all(hosts.map(disposeHostSafe));
+    if (ownerHost) { const oh = ownerHost; ownerHost = null; await disposeHostSafe(oh); }
   };
   const undo = onCleanup ? onCleanup(abortAll) : null;
 
@@ -179,7 +191,7 @@ export async function runBatch(jobs, {
     }) : null;
     try {
       if (aborted || signal?.aborted) throw signal?.reason || new CliError('signal.sigterm', '收到停止信号，已中止批量作业', { hint: null });
-      host = await createHost({ gpu: loadedGpu, width: j.width, height: j.height, fps: j.fps, device, query: j.query });
+      host = await createHostFn({ gpu: loadedGpu, width: j.width, height: j.height, fps: j.fps, device, query: j.query });
       activeHosts.add(host);
       const work = await host.load(j.file);
       if (encodePending) {
@@ -284,7 +296,7 @@ export async function runBatch(jobs, {
       if (encHeld) encSem.release();
       if (host) {
         activeHosts.delete(host);
-        try { host.dispose(); } catch { cleanupOk = false; }
+        await disposeHostSafe(host);
       }
     }
   }
@@ -305,9 +317,10 @@ export async function runBatch(jobs, {
     if (signal) signal.removeEventListener('abort', onAbort);
     undo?.();
     freezeAll();
-    for (const h of activeHosts) { try { h.dispose(); } catch { cleanupOk = false; } }
+    const remainingHosts = [...activeHosts];
     activeHosts.clear();
-    if (ownerHost) { try { ownerHost.dispose(); } catch { cleanupOk = false; } ownerHost = null; }
+    await Promise.all(remainingHosts.map(disposeHostSafe));
+    if (ownerHost) { const oh = ownerHost; ownerHost = null; await disposeHostSafe(oh); }
   }
 
   const validResults = results.filter(Boolean);
@@ -315,10 +328,14 @@ export async function runBatch(jobs, {
   const failed = validResults.length - succeeded;
   const totalFrames = validResults.filter(r => r.ok).reduce((s, r) => s + (r.frames || 0), 0);
   const secs = +elapsed(tBatch).toFixed(2);
-  const totalUsage = summarizeUsage({ final: true });
-  const costField = cleanupOk && !totalUsage.unmetered
-    ? { cost: { gpuSeconds: totalUsage.gpuSeconds, renderedFrames: totalUsage.renderedFrames } }
-    : { costGap: cleanupOk ? totalUsage.unmetered : 'cleanup-failed' };
+  const rawUsage = summarizeUsage({ final: true });
+  const verified = !rawUsage.unmetered ? { gpuSeconds: rawUsage.gpuSeconds, renderedFrames: rawUsage.renderedFrames } : null;
+  const totalUsage = cleanupOk
+    ? rawUsage
+    : { gpuSeconds: null, renderedFrames: null, final: true, unmetered: 'cleanup-failed', ...(verified && { verified }) };
+  const costField = cleanupOk && !rawUsage.unmetered
+    ? { cost: verified }
+    : { costGap: cleanupOk ? rawUsage.unmetered : 'cleanup-failed', ...(verified && { partialCost: verified }) };
   return {
     ok: failed === 0 && validResults.length === jobs.length,
     total: jobs.length,

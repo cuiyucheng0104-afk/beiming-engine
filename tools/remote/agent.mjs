@@ -14,15 +14,14 @@ import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const AGENT_VERSION = 1;
 // 中断后等远端命令自己收尾（打印带用量的信封）的上限；控制机等代理回报的上限 STOP_REPORT_MS 比它长，派发一侧的宽限期又比后者长
 const INNER_GRACE_MS = 5000;
-const [op, token] = process.argv.slice(2);
+let op = '', token = '';
 // 控制机被强杀时 stdin、stderr、stdout 的管道一起断开：之后只停止转发与输出，不因写管道出错退出，照常收集用量、写运行记录、清理
 let stderrOpen = true;
-process.stderr.on('error', () => { stderrOpen = false; });
-process.stdout.on('error', () => {});
 const toStderr = d => { if (!stderrOpen) return; try { process.stderr.write(d); } catch { stderrOpen = false; } };
 const log = s => toStderr(`[工作站] ${s}\n`);
 // 写完再退出（管道上 stdout 可能是异步的；run 时 stdin 的监听也会让进程不退出）
@@ -38,12 +37,10 @@ const die = (exitCode, code, message, hint = null, data = {}) => {
   process.exit(exitCode);
 };
 
-let req;
-try { req = JSON.parse(Buffer.from(token || '', 'base64url').toString('utf8')); } catch { die(2, 'usage', '参数令牌无法解析', '由 tools/remote/cli.mjs 调用，不要手动运行'); }
-if (!req.root) die(2, 'usage', '缺 root');
-const ROOT = path.resolve(req.root);
-const D = { repo: path.join(ROOT, 'repo.git'), runs: path.join(ROOT, 'runs'), locks: path.join(ROOT, 'locks'), deps: path.join(ROOT, 'deps'), bin: path.join(ROOT, 'bin') };
-const GIT = req.git || 'git';
+let req = null;
+let ROOT = '';
+let D = null;
+let GIT = 'git';
 
 function sh(cmd, args, opts = {}) {
   const r = spawnSync(cmd, args, { encoding: 'utf8', windowsHide: true, maxBuffer: 64 << 20, ...opts });
@@ -187,10 +184,39 @@ while True:
     time.sleep(0.05)
 `;
 let child = null;
-// 只按本进程亲手起的子进程（及它的进程组）发信号；Windows 没有优雅的中断，直接结束整棵树
+const isNodeBin = bin => bin === process.execPath || /(?:^|[\\/])node(?:\.exe)?$/i.test(String(bin || ''));
+// 只按本进程亲手起的子进程（及它的进程组）发信号；Windows 强杀整棵进程树（优雅停止先走 IPC，见 stopChildGracefully）
 function killTree(c, sig = 'SIGKILL') {
   if (!c || c.exitCode !== null || c.signalCode !== null) return;
   try { if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(c.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); else process.kill(-c.pid, sig); } catch { try { c.kill(sig); } catch { /* 已退出 */ } }
+}
+// 优雅停止远端命令：Windows 上先通过 IPC 发 { type: 'stop' } 让直连渲染器落盘独立计量回执并清理子进程，
+// 超过 graceMs 仍未退出再 taskkill /T /F；POSIX 上先对进程组发 SIGINT，非受控树到点强杀
+export function stopChildGracefully(c, { platform = process.platform, graceMs = INNER_GRACE_MS, kill = killTree } = {}) {
+  if (!c || c.exitCode !== null || c.signalCode !== null) return { method: 'already-exited' };
+  c.stopDeadline = Date.now() + graceMs;
+  if (platform === 'win32') {
+    let sent = false;
+    if (typeof c.send === 'function' && c.connected !== false) {
+      try { c.send({ type: 'stop' }); sent = true; } catch { sent = false; }
+    }
+    if (sent) {
+      const timer = setTimeout(() => kill(c, 'SIGKILL'), graceMs);
+      timer.unref?.();
+      c.once?.('exit', () => clearTimeout(timer));
+      return { method: 'ipc', timer };
+    }
+    kill(c, 'SIGKILL');
+    return { method: 'kill' };
+  }
+  kill(c, 'SIGINT');
+  if (!c.tracked) {
+    const timer = setTimeout(() => kill(c, 'SIGKILL'), graceMs);
+    timer.unref?.();
+    c.once?.('exit', () => clearTimeout(timer));
+    return { method: 'sigint', timer };
+  }
+  return { method: 'sigint' };
 }
 async function clearGroup(pgid, untilMs) {
   let killed = false;
@@ -217,7 +243,9 @@ function runChild(cmd, args, { cwd, env, treeMark = '' }) {
 }
 const TAIL_LIMIT = 1 << 20;
 const RECEIPT_MAX_BYTES = 256 << 10;
+const OUTPUTS_MANIFEST_MAX_BYTES = 32 << 20;
 const USAGE_RECEIPT_ENV = 'BEIMING_USAGE_RECEIPT';
+const OUTPUTS_MANIFEST_ENV = 'BEIMING_OUTPUTS_MANIFEST';
 function writeJsonAtomicExclusive(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   let tmp = null, fd = null;
@@ -237,14 +265,16 @@ function writeJsonAtomicExclusive(file, value) {
     throw e;
   }
 }
-async function withRecordLock(runId, fn) {
+async function withRecordLock(runId, fn, waitMs = 5000) {
   ensureDirs();
   const lockPath = path.join(D.locks, `record-${runId}.json`);
   const info = { pid: process.pid, host: os.hostname(), runId, startedAt: new Date().toISOString() };
-  const deadline = Date.now() + 5000;
+  const boundedWait = Number.isFinite(waitMs) && waitMs >= 0 ? Math.min(waitMs, 5000) : 5000;
+  const deadline = Date.now() + boundedWait;
   let locked = false;
-  while (Date.now() < deadline) {
+  for (;;) {
     if (tryLock(lockPath, info)) { locked = true; break; }
+    if (Date.now() >= deadline) break;
     await sleep(20);
   }
   try {
@@ -271,16 +301,21 @@ async function drain(c, state) {
   for (const end = Date.now() + PIPE_DRAIN_MS; !state.closed && Date.now() < end;) await sleep(20);
   if (!state.closed) { c.stdout.destroy(); c.stderr.destroy(); }
 }
-function runGrouped(bin, args, { cwd, env }) {
+export function runGrouped(bin, args, { cwd, env, forceIpc = false, onSpawn = null } = {}) {
   return new Promise(resolve => {
     const state = { tail: '', closed: false, truncated: false };
     let c, settled = false;
-    try { c = child = spawn(bin, args, { cwd, env, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { return resolve({ code: null, signal: null, exitKnown: false, error: e, tail: '', stdoutTruncated: false, cleanup: 'complete', tree: 'untracked' }); }
+    const useIpc = (process.platform === 'win32' || forceIpc) && isNodeBin(bin);
+    const stdio = useIpc ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'];
+    try { c = child = spawn(bin, args, { cwd, env, windowsHide: true, detached: process.platform !== 'win32', stdio }); } catch (e) { return resolve({ code: null, signal: null, exitKnown: false, error: e, tail: '', stdoutTruncated: false, cleanup: 'complete', tree: 'untracked' }); }
     c.stopDeadline = null;
+    c.useIpcStop = useIpc;
+    onSpawn?.(c);
     const finish = r => { if (settled) return; settled = true; child = null; resolve({ tail: state.tail, stdoutTruncated: state.truncated, tree: 'untracked', ...r }); };
     collectOutput(c, state);
     c.on('error', e => { if (c.pid === undefined) finish({ code: null, signal: null, exitKnown: false, error: e, cleanup: 'complete' }); });
     c.on('exit', async (code, signal) => {
+      try { if (c.connected) c.disconnect(); } catch { /* 已断开 */ }
       const cleanup = process.platform === 'win32' ? 'complete' : await clearGroup(c.pid, c.stopDeadline ?? Date.now());
       await drain(c, state);
       finish({ code: code ?? 128 + signalNumber(signal), signal: signal ? signalNumber(signal) : null, exitKnown: true, cleanup, pgid: c.pid });
@@ -384,9 +419,16 @@ function cleanUsageRecords(raw) {
 const envelopePartialCost = envelope => cleanPartialCost(envelope?.partialCost ?? envelope?.data?.partialCost);
 const envelopeUsageRecords = envelope => cleanUsageRecords(envelope?.usageRecords ?? envelope?.data?.usageRecords);
 
-// 识别会消耗 GPU 帧渲染的仓库命令（排除 --help / -h / --version / --plan / --check-only）：
-// 这些命令即使退出码 0，若既没有有效独立回执也没有可用 cost，一律不得按「非渲染无用量」放行为 complete
-function isRenderCommand(cmd) {
+const DIRECT_RENDER_NPM_SCRIPTS = new Set([
+  'stills', 'video', 'video:4k', 'b:render', 'c:build', 'beiming:build',
+  'offscreen:compare', 'offscreen:bench', 'offscreen:farm',
+  'lookdev:sweep', 'golden', 'determinism', 'native:bridge', 'native:sequence', 'ci:smoke',
+]);
+const DIRECT_RENDER_ENTRY_RE = /(?:^|\/)(?:engine\/render\/(?:video|still|native|build)\.mjs|tools\/film\/beiming\.mjs|tools\/offscreen\/(?:compare|bench|farm)\.mjs|tools\/lookdev\/sweep\.mjs|tools\/baseline\/(?:golden|determinism)\.mjs|engine\/native\/(?:bridge\/export|sequence)\.mjs|tests\/ci\/smoke-render\.mjs)$/i;
+
+// 识别会消耗 GPU 帧渲染的全部仓库入口（覆盖直接 node 入口与 package.json 全部渲染 npm 脚本，排除 --help / -h / --version / --plan / --check-only）：
+// 这些入口即使退出码 0，若没有有效定稿独立回执（BEIMING_USAGE_RECEIPT），一律不得判 complete，必须进待补账
+export function isRenderCommand(cmd) {
   if (!Array.isArray(cmd) || !cmd.length) return false;
   const norm = cmd.map(a => String(a || '').replace(/\\/g, '/'));
   if (norm.some(a => a === '--help' || a === '-h' || a === '--version' || a === '--plan' || a === '--check-only')) return false;
@@ -399,21 +441,42 @@ function isRenderCommand(cmd) {
   };
   for (let i = 0; i < norm.length; i++) {
     const tok = norm[i];
-    if (/(?:^|\/)engine\/render\/(?:video|still|native)\.mjs$/i.test(tok)) return true;
+    if (DIRECT_RENDER_ENTRY_RE.test(tok)) return true;
     if (/(?:^|\/)engine\/offscreen\/cli\.mjs$/i.test(tok)) {
       return ['render', 'stills', 'batch'].includes(firstPosAfter(i));
     }
     if (/(?:^|\/)tools\/film\/cli\.mjs$/i.test(tok)) {
       return ['build', 'animatic', 'stills', 'render'].includes(firstPosAfter(i));
     }
-    if ((tok === 'npm' || /(?:^|\/)npm(?:\.cmd)?$/i.test(tok)) && norm[i + 1] === 'run') {
-      const script = norm[i + 2];
-      if (script === 'beiming:build') return true;
-      if (script === 'film') return ['build', 'animatic', 'stills', 'render'].includes(firstPosAfter(i + 2));
-      if (script === 'offscreen') return ['render', 'stills', 'batch'].includes(firstPosAfter(i + 2));
+    if ((tok === 'npm' || /(?:^|\/)npm(?:\.cmd)?$/i.test(tok)) && (norm[i + 1] === 'run' || norm[i + 1] === 'run-script')) {
+      let j = i + 2;
+      while (j < norm.length && norm[j].startsWith('-') && norm[j] !== '--') {
+        if (norm[j] === '--prefix' || norm[j] === '-C') j += 2;
+        else j += 1;
+      }
+      const script = norm[j];
+      if (!script) continue;
+      if (DIRECT_RENDER_NPM_SCRIPTS.has(script)) return true;
+      if (script === 'film') return ['build', 'animatic', 'stills', 'render'].includes(firstPosAfter(j));
+      if (script === 'offscreen') return ['render', 'stills', 'batch'].includes(firstPosAfter(j));
     }
   }
   return false;
+}
+
+// 独立完整产物清单（BEIMING_OUTPUTS_MANIFEST，位于工作树之外）：防止海量静帧撑爆 stdout 尾部 1 MiB 导致产物无法核验
+export function readOutputsManifestFile(file, { code, exitKnown } = {}) {
+  if (!file || !fs.existsSync(file)) return null;
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size > OUTPUTS_MANIFEST_MAX_BYTES) return { corrupt: true };
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!j || typeof j !== 'object' || Array.isArray(j) || j.schemaVersion !== 1 || !Array.isArray(j.outputs)) return { corrupt: true };
+    if (exitKnown && typeof j.exitCode === 'number' && j.exitCode !== code) return { corrupt: true };
+    return { corrupt: false, outputs: j.outputs, runJson: typeof j.runJson === 'string' ? j.runJson : null };
+  } catch {
+    return { corrupt: true };
+  }
 }
 
 // 独立定长计量回执（BEIMING_USAGE_RECEIPT，位于工作树之外）：不受 stdout 尾部 1 MiB 截断影响，且在取消清树后依然保留
@@ -440,30 +503,36 @@ function readUsageReceiptFile(file) {
   }
 }
 
-// 合并独立回执与信封证据：优先认独立定长回执；无回执时认信封；
-// stdout 被截断导致信封丢失、或渲染命令缺有效定稿回执时，即使退出码 0 也产出明确 costGap 送进待补账
-function resolveUsageEvidence({ envelope, receipt, stdoutTruncated = false, requireReceipt = false }) {
+// 合并独立回执与信封证据：
+//   · 已知渲染入口（requireReceipt=true）强制要求有效定稿独立回执；缺回执或未定稿时绝不采信 stdout 信封为完整 cost，
+//     只将 stdout 证据保留进 partialCost / envelope 供待补账复核；
+//   · 非渲染命令优先认有效回执，其次认信封，stdout 被截断导致信封丢失时标 envelope-truncated 进待补账
+export function resolveUsageEvidence({ envelope, receipt, stdoutTruncated = false, requireReceipt = false }) {
   const envCost = envelopeCost(envelope);
   const envGap = envelopeCostGap(envelope);
   const envPartial = envelopePartialCost(envelope);
   const envRecords = envelopeUsageRecords(envelope);
   let cost = null, costGap = null;
-  const partialCost = receipt ? (receipt.partialCost ?? envPartial) : envPartial;
+  let partialCost = receipt ? (receipt.partialCost ?? envPartial) : envPartial;
   const usageRecords = receipt ? (receipt.usageRecords ?? envRecords) : envRecords;
   if (receipt) {
     if (receipt.corrupt || !receipt.final) {
       costGap = 'receipt-not-final';
+      if (!partialCost) partialCost = cleanPartialCost(envCost);
     } else if (usableCost(receipt.cost) && !receipt.costGap) {
       cost = receipt.cost;
     } else {
       costGap = receipt.costGap || envGap || 'receipt-no-cost';
+      if (!partialCost) partialCost = cleanPartialCost(envCost);
     }
+  } else if (requireReceipt) {
+    costGap = envGap || 'receipt-missing';
+    if (!partialCost) partialCost = cleanPartialCost(envCost);
   } else {
     cost = envCost;
     costGap = envGap;
-    if (!usableCost(cost) && !costGap) {
-      if (stdoutTruncated && !envelope) costGap = 'envelope-truncated';
-      else if (requireReceipt) costGap = 'receipt-missing';
+    if (!usableCost(cost) && !costGap && stdoutTruncated && !envelope) {
+      costGap = 'envelope-truncated';
     }
   }
   const usageReceipt = (receipt || cost || costGap || partialCost || usageRecords) ? {
@@ -554,13 +623,9 @@ async function opRun() {
     if (aborted) return;
     aborted = true;
     if (commandStarted && child) {
-      // 命令在跑：让它自己收尾，下面的主流程等本次的进程组清空后照常写运行记录
+      // 命令在跑：让它自己收尾，下面的主流程等本次的进程组清空后照常写运行记录（Windows 先走 IPC 通知收尾落盘回执，超时再强杀）
       log('控制机已断开：中断远端命令，写运行记录后清理');
-      const c = child;
-      c.stopDeadline = Date.now() + INNER_GRACE_MS;
-      killTree(c, 'SIGINT');
-      // 只盯进程组时首领不理中断就到点整组强杀；Linux 上由小壳到点强杀整棵树（见 runTracked）
-      if (!c.tracked) setTimeout(() => killTree(c, 'SIGKILL'), INNER_GRACE_MS).unref();
+      stopChildGracefully(child);
       return;
     }
     log('控制机已断开：结束子进程、删除本次工作树、释放锁');
@@ -619,22 +684,39 @@ async function opRun() {
   commandStarted = true;
   const treeMark = path.join(D.runs, `${runId}.tree-empty`);
   const receiptPath = path.join(D.runs, `${runId}.usage.json`);
+  const outputsManifestPath = path.join(D.runs, `${runId}.outputs.json`);
   fs.rmSync(receiptPath, { force: true });
+  fs.rmSync(outputsManifestPath, { force: true });
   env[USAGE_RECEIPT_ENV] = receiptPath;
+  env[OUTPUTS_MANIFEST_ENV] = outputsManifestPath;
   const r = await runChild(req.cmd[0], req.cmd.slice(1), { cwd: runDir, env, treeMark });
   // 标记只给「代理走了之后树才空」的情形用；树在代理眼前清空（或确认不了）的，标记当场删掉，不留在运行目录里
   if (r.cleanup !== 'tree-alive') fs.rmSync(treeMark, { force: true });
   timing.command = (Date.now() - t2) / 1000;
   const envelope = finalEnvelope(r.tail, r);
   const receipt = readUsageReceiptFile(receiptPath);
+  const outputsManifest = readOutputsManifestFile(outputsManifestPath, r);
   const evidence = resolveUsageEvidence({
     envelope,
     receipt,
     stdoutTruncated: Boolean(r.stdoutTruncated),
     requireReceipt: isRenderCommand(req.cmd),
   });
+  // 产物清单优先认完整信封，信封因 stdout 超限被截断时回退独立产物清单（BEIMING_OUTPUTS_MANIFEST）；
+  // 若非中断且截断/清单损坏导致产物不可核验，必须标 outputsUnverifiable=true，控制机据此禁止删除远端工作树并返回取回失败
+  let declaredOutputs = [];
+  let outputsUnverifiable = false;
+  if (!aborted) {
+    if (envelope && Array.isArray(envelope.outputs)) {
+      declaredOutputs = envelope.outputs;
+    } else if (outputsManifest && !outputsManifest.corrupt) {
+      declaredOutputs = outputsManifest.outputs;
+    } else if ((r.stdoutTruncated && !envelope) || outputsManifest?.corrupt) {
+      outputsUnverifiable = true;
+    }
+  }
   // 中断后不收产物（工作树马上删掉），运行记录只为带回已用的耗时、已确认用量与分批核实证据
-  const patterns = aborted ? [] : [...(req.fetch || []), ...((envelope?.outputs || []).map(o => o.path).filter(Boolean))];
+  const patterns = aborted ? [] : [...(req.fetch || []), ...declaredOutputs.map(o => o?.path).filter(Boolean)];
   const files = collect(runDir, patterns);
   timing.total = (Date.now() - t0) / 1000;
   const manifest = {
@@ -642,6 +724,7 @@ async function opRun() {
     error: aborted ? 'interrupted' : r.error ? String(r.error.message || r.error) : null,
     machine: machine(), env: Object.keys(req.env || {}), venv: venv ? path.basename(venv) : null, setup: setupResult ? { ok: setupResult.ok, steps: setupResult.steps } : null,
     stdoutTruncated: Boolean(r.stdoutTruncated),
+    ...(outputsUnverifiable && { outputsUnverifiable: true }),
     ...(evidence.usageReceipt && { usageReceipt: evidence.usageReceipt }),
     envelope: envelope ? {
       ok: envelope.ok, exitCode: envelope.exitCode, command: envelope.command, error: envelope.error, outputs: envelope.outputs, runJson: envelope.runJson,
@@ -704,53 +787,92 @@ function opCleanup() {
     fs.rmSync(path.join(D.runs, `${id}.bundle`), { force: true });
     fs.rmSync(path.join(D.runs, `${id}.tree-empty`), { force: true });
     fs.rmSync(path.join(D.runs, `${id}.usage.json`), { force: true });
+    fs.rmSync(path.join(D.runs, `${id}.outputs.json`), { force: true });
     removed.push(id);
   }
   if (fs.existsSync(path.join(D.repo, 'HEAD'))) git(['-C', D.repo, 'worktree', 'prune']);
   done(0, { removed });
 }
 
-if (op === 'hello') { ensureDirs(); done(0, { machine: machine(), root: ROOT }); }
-else if (op === 'prepare') {
-  ensureDirs(); ensureRepo();
-  const have = SHA.test(req.sha || '') && git(['-C', D.repo, 'cat-file', '-e', `${req.sha}^{commit}`]).code === 0;
-  const tips = git(['-C', D.repo, 'for-each-ref', '--sort=-committerdate', '--count=50', '--format=%(objectname)', 'refs/beiming/']).stdout.split('\n').filter(s => SHA.test(s));
-  done(0, { have, tips, machine: machine(), runId: `${new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)}-${(req.sha || '').slice(0, 7)}-${randomBytes(2).toString('hex')}` });
-}
-else if (op === 'run') await opRun();
-else if (op === 'cleanup') opCleanup();
-else if (op === 'record') {
-  // 取回工作站上持久化的运行记录（控制机断连或被强杀后补账用）
-  if (!RUN.test(req.runId || '')) die(2, 'usage', 'runId 不合法');
-  const file = path.join(D.runs, `${req.runId}.json`);
-  const treeEmptyPath = path.join(D.runs, `${req.runId}.tree-empty`);
-  const readRecord = () => {
-    let rec = null;
-    try { rec = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { die(1, 'record-missing', `工作站上没有运行记录 ${req.runId}`); }
-    if (rec?.runId !== req.runId) die(1, 'record-missing', `工作站上的运行记录编号不符：${req.runId}`);
-    return rec;
-  };
-  let record = readRecord();
-  // 收尾时还有后代在跑（tree-alive），之后看守的小壳确认树已清空：在每轮独占锁内重新读盘并独占写盘，防止并发取回争用固定 .tmp 或用旧快照覆盖更新的完整记录
-  if (record.cleanup === 'tree-alive' && fs.existsSync(treeEmptyPath)) {
-    record = await withRecordLock(req.runId, () => {
-      const latest = readRecord();
-      if (latest.cleanup !== 'tree-alive' || latest.usage === 'complete') {
-        if (latest.cleanup === 'complete') fs.rmSync(treeEmptyPath, { force: true });
-        return latest;
-      }
-      if (!fs.existsSync(treeEmptyPath)) return latest;
-      const run = { exitKnown: latest.exitKnown !== false, code: latest.exitCode, signal: latest.exitSignal ?? null, tree: latest.tree, cleanup: 'complete' };
-      const cost = latest.usageReceipt?.cost ?? latest.envelope?.cost ?? null;
-      const costGap = latest.usageReceipt?.costGap ?? latest.envelope?.costGap ?? null;
-      const upgraded = { ...latest, cleanup: run.cleanup, treeEmptied: true, ...usageVerdict({ aborted: latest.error === 'interrupted', run, cost, costGap }) };
-      writeJsonAtomicExclusive(file, upgraded);
-      fs.rmSync(treeEmptyPath, { force: true });
-      return upgraded;
-    });
+function recordUsageForUpgrade(latest) {
+  const requireReceipt = isRenderCommand(latest.command);
+  const rcpt = latest.usageReceipt;
+  const fromValidFile = rcpt?.fromFile === true && rcpt?.final === true;
+  if (requireReceipt) {
+    if (fromValidFile && usableCost(rcpt.cost) && !rcpt.costGap) return { cost: rcpt.cost, costGap: null };
+    return { cost: null, costGap: rcpt?.costGap || latest.envelope?.costGap || (rcpt?.fromFile ? 'receipt-not-final' : 'receipt-missing') };
   }
-  // 运行目录还在（产物没取回就被中断时保留着）：交回它的位置，控制机据此补取产物
-  const runDir = path.join(D.runs, req.runId);
-  done(0, { record, runDir: fs.existsSync(runDir) ? runDir : null });
+  if (rcpt?.fromFile) {
+    if (fromValidFile && usableCost(rcpt.cost) && !rcpt.costGap) return { cost: rcpt.cost, costGap: null };
+    return { cost: null, costGap: rcpt?.costGap || latest.envelope?.costGap || 'receipt-not-final' };
+  }
+  const cost = rcpt?.cost ?? latest.envelope?.cost ?? null;
+  const costGap = rcpt?.costGap ?? latest.envelope?.costGap ?? (latest.stdoutTruncated && !latest.envelope ? 'envelope-truncated' : null);
+  return { cost, costGap };
 }
-else die(2, 'usage', `不认识的操作：${op}`, '可选：hello、prepare、run、cleanup、record');
+
+async function main() {
+  [op, token] = process.argv.slice(2);
+  process.stderr.on('error', () => { stderrOpen = false; });
+  process.stdout.on('error', () => {});
+  try { req = JSON.parse(Buffer.from(token || '', 'base64url').toString('utf8')); } catch { die(2, 'usage', '参数令牌无法解析', '由 tools/remote/cli.mjs 调用，不要手动运行'); }
+  if (!req.root) die(2, 'usage', '缺 root');
+  ROOT = path.resolve(req.root);
+  D = { repo: path.join(ROOT, 'repo.git'), runs: path.join(ROOT, 'runs'), locks: path.join(ROOT, 'locks'), deps: path.join(ROOT, 'deps'), bin: path.join(ROOT, 'bin') };
+  GIT = req.git || 'git';
+
+  if (op === 'hello') { ensureDirs(); done(0, { machine: machine(), root: ROOT }); }
+  else if (op === 'prepare') {
+    ensureDirs(); ensureRepo();
+    const have = SHA.test(req.sha || '') && git(['-C', D.repo, 'cat-file', '-e', `${req.sha}^{commit}`]).code === 0;
+    const tips = git(['-C', D.repo, 'for-each-ref', '--sort=-committerdate', '--count=50', '--format=%(objectname)', 'refs/beiming/']).stdout.split('\n').filter(s => SHA.test(s));
+    done(0, { have, tips, machine: machine(), runId: `${new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)}-${(req.sha || '').slice(0, 7)}-${randomBytes(2).toString('hex')}` });
+  }
+  else if (op === 'run') await opRun();
+  else if (op === 'cleanup') opCleanup();
+  else if (op === 'record') {
+    // 取回工作站上持久化的运行记录（控制机断连或被强杀后补账用）
+    if (!RUN.test(req.runId || '')) die(2, 'usage', 'runId 不合法');
+    const file = path.join(D.runs, `${req.runId}.json`);
+    const treeEmptyPath = path.join(D.runs, `${req.runId}.tree-empty`);
+    const readRecord = () => {
+      let rec = null;
+      try { rec = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { die(1, 'record-missing', `工作站上没有运行记录 ${req.runId}`); }
+      if (rec?.runId !== req.runId) die(1, 'record-missing', `工作站上的运行记录编号不符：${req.runId}`);
+      return rec;
+    };
+    let record = readRecord();
+    // 收尾时还有后代在跑（tree-alive），之后看守的小壳确认树已清空：在每轮独占锁内重新读盘并独占写盘；
+    // 锁超时未取得锁（!locked）时严禁无锁写回或删标记，只读最新记录返回
+    if (record.cleanup === 'tree-alive' && fs.existsSync(treeEmptyPath)) {
+      record = await withRecordLock(req.runId, locked => {
+        const latest = readRecord();
+        if (!locked) return latest;
+        if (latest.cleanup !== 'tree-alive' || latest.usage === 'complete') {
+          if (latest.cleanup === 'complete') fs.rmSync(treeEmptyPath, { force: true });
+          return latest;
+        }
+        if (!fs.existsSync(treeEmptyPath)) return latest;
+        const run = { exitKnown: latest.exitKnown !== false, code: latest.exitCode, signal: latest.exitSignal ?? null, tree: latest.tree, cleanup: 'complete' };
+        const { cost, costGap } = recordUsageForUpgrade(latest);
+        const upgraded = { ...latest, cleanup: run.cleanup, treeEmptied: true, ...usageVerdict({ aborted: latest.error === 'interrupted', run, cost, costGap }) };
+        writeJsonAtomicExclusive(file, upgraded);
+        fs.rmSync(treeEmptyPath, { force: true });
+        return upgraded;
+      }, req.lockWaitMs);
+    }
+    // 运行目录还在（产物没取回就被中断时保留着）：交回它的位置，控制机据此补取产物
+    const runDir = path.join(D.runs, req.runId);
+    done(0, { record, runDir: fs.existsSync(runDir) ? runDir : null });
+  }
+  else die(2, 'usage', `不认识的操作：${op}`, '可选：hello、prepare、run、cleanup、record');
+}
+
+const isSelfMain = () => {
+  if (!process.argv[1]) return false;
+  try {
+    const real = p => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+    return real(path.resolve(process.argv[1])) === real(fileURLToPath(import.meta.url));
+  } catch { return false; }
+};
+if (isSelfMain()) await main();

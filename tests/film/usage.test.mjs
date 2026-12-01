@@ -342,6 +342,16 @@ if (sub === 'serve' && process.argv[2] === '--presets') {
     }
     process.exit(0);
   }
+  if (mode === 'partial-missing-timings') {
+    for (let idx = 0; idx < jobs.length; idx++) {
+      const j = jobs[idx];
+      fs.mkdirSync(path.dirname(j.out), { recursive: true });
+      fs.writeFileSync(j.out, PNG);
+      const stats = idx === 0 ? { timings_ms: { trace_ms: 90, readback_ms: 20, denoise_ms: 300 } } : {};
+      process.stdout.write(JSON.stringify({ id: j.id, ok: true, stats }) + '\\n');
+    }
+    process.exit(0);
+  }
   if (mode === 'slow-hang') {
     const j0 = jobs[0];
     fs.mkdirSync(path.dirname(j0.out), { recursive: true });
@@ -423,6 +433,19 @@ test('光追 D 路线：正常完成精确计 trace_ms+readback_ms、缓存复�
     await closeSession(ctx3, { complete: true });
     assert.equal(ctx3.usage, null, '缺 timings_ms 不得报 cost');
     assert.equal(ctx3.costGap, 'pathtrace-timings-missing');
+
+    // 3b) 同批部分缺 timings_ms：第 0 帧已核验 0.110s、第 1 帧缺 timings_ms → 仍标 pathtrace-timings-missing 待补账，
+    //     且必须保全第 0 帧已核验小计 { gpuSeconds: 0.11, renderedFrames: 1 } 并透传到 run.json 与信封 partialCost
+    const mockPartialMissing = makeMockPathtrace(dir, { mode: 'partial-missing-timings' });
+    const ctx3b = makePtCtx('run3b', mockPartialMissing.envPatch);
+    ctx3b.opts.noCache = true;
+    await renderPathtraceFrames(ctx3b, [0, 1], path.join(ctx3b.run.dir, 'stills'), { runtime: mockPartialMissing.runtime, bundler: mockPartialMissing.bundler });
+    const body3b = await closeSession(ctx3b, { complete: true });
+    assert.equal(ctx3b.usage, null, '同批缺一帧计时时不得报完整 cost');
+    assert.equal(ctx3b.costGap, 'pathtrace-timings-missing');
+    assert.deepEqual(ctx3b.usageEvidence?.verified, { gpuSeconds: 0.11, renderedFrames: 1 }, '单批缺一帧计时必须保全其余已核验帧小计');
+    assert.deepEqual(usageData(ctx3b)?.partialCost, { gpuSeconds: 0.11, renderedFrames: 1 });
+    assert.deepEqual(body3b.usage?.verified, { gpuSeconds: 0.11, renderedFrames: 1 });
 
     // 4) 中断负对照（严禁把在途帧墙钟虚计为显卡秒）：第 1 帧实测 0.11s，第 2 帧阻塞 300ms+ 未返回 timings 期间触发 closeSession →
     //    绝不报 0.41s 完整 cost，必须标 costGap='pathtrace-inflight-unmetered' 进待补账，并只保全第 1 帧已核实小计 { gpuSeconds: 0.11, renderedFrames: 1 }

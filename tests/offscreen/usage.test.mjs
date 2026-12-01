@@ -12,8 +12,9 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createGpuMeter } from '../../engine/render/lib/usage.mjs';
+import { createGpuMeter, writeUsageFile } from '../../engine/render/lib/usage.mjs';
 import { renderFrameList, renderFrames } from '../../engine/offscreen/frames.mjs';
+import { runBatch } from '../../engine/offscreen/batch.mjs';
 import { createDaemonServer } from '../../engine/offscreen/daemon.mjs';
 import { FFMPEG } from '../../engine/render/lib/ffmpeg.mjs';
 
@@ -322,10 +323,134 @@ test('offscreen cli：--usage 路径冲突（源码、成片、静帧、events-o
     const rStFile = spawnSync(process.execPath, [CLI, 'stills', workCopy, '--out', stDir, '--frames', '0,2', '--size', '64x64', '--usage', join(stDir, 'f000002.png'), '--json'], { cwd: ROOT, encoding: 'utf8', timeout: 30000 });
     assert.equal(rStFile.status, 2, rStFile.stderr);
     assert.equal(JSON.parse(rStFile.stdout).error?.code, 'usage.usage-path-conflict');
+
+    // 5) 作品间接依赖源码（如 films/chendu/story.js）与任意已有非计量 JSON 文件（如 film.json）绝不得被覆盖；仅新建或已核验计量 JSON 允许写入
+    const depSrcPath = join(repoTmp, 'story.js');
+    const depSrcContent = 'export const STORY = "do-not-overwrite";\n';
+    writeFileSync(depSrcPath, depSrcContent);
+    const rDepSrc = spawnSync(process.execPath, [CLI, 'render', workCopy, '--out', outMp4, '--frames', '0:2', '--size', '64x64', '--usage', depSrcPath, '--json'], { cwd: ROOT, encoding: 'utf8', timeout: 30000 });
+    assert.equal(rDepSrc.status, 2, `指向间接依赖源码 story.js 必须退出 2，实际 ${rDepSrc.status}：${rDepSrc.stderr}`);
+    assert.equal(JSON.parse(rDepSrc.stdout).error?.code, 'usage.usage-path-conflict');
+    assert.equal(readFileSync(depSrcPath, 'utf8'), depSrcContent, 'story.js 必须一字未改');
+
+    // 真实作品 films/chendu/offscreen.mjs + --usage films/chendu/story.js（若存在）同样绝不得覆盖
+    const chenduWork = join(ROOT, 'films/chendu/offscreen.mjs');
+    const chenduStory = join(ROOT, 'films/chendu/story.js');
+    if (existsSync(chenduWork) && existsSync(chenduStory)) {
+      const origStory = readFileSync(chenduStory, 'utf8');
+      const rChendu = spawnSync(process.execPath, [CLI, 'render', chenduWork, '--out', outMp4, '--frames', '0:1', '--size', '64x64', '--usage', chenduStory, '--json'], { cwd: ROOT, encoding: 'utf8', timeout: 30000 });
+      assert.equal(rChendu.status, 2, rChendu.stderr);
+      assert.equal(JSON.parse(rChendu.stdout).error?.code, 'usage.usage-path-conflict');
+      assert.equal(readFileSync(chenduStory, 'utf8'), origStory, 'films/chendu/story.js 必须一字未改');
+    }
+
+    // 已有非计量 JSON（例如 film.json）也必须被拒绝且不被覆盖
+    const nonUsageJson = join(dir, 'film.json');
+    const nonUsageContent = JSON.stringify({ id: 'demo', title: 'keep-me' }, null, 2) + '\n';
+    writeFileSync(nonUsageJson, nonUsageContent);
+    const rNonUsage = spawnSync(process.execPath, [CLI, 'render', workCopy, '--out', outMp4, '--frames', '0:2', '--size', '64x64', '--usage', nonUsageJson, '--json'], { cwd: ROOT, encoding: 'utf8', timeout: 30000 });
+    assert.equal(rNonUsage.status, 2, `指向非计量 JSON 必须退出 2，实际 ${rNonUsage.status}：${rNonUsage.stderr}`);
+    assert.equal(JSON.parse(rNonUsage.stdout).error?.code, 'usage.usage-path-conflict');
+    assert.equal(readFileSync(nonUsageJson, 'utf8'), nonUsageContent, '非计量 JSON 必须一字未改');
+
+    // writeUsageFile 自身也不得覆盖非计量已有文件，但允许覆盖已核验计量记录
+    assert.throws(() => writeUsageFile(nonUsageJson, { schemaVersion: 1, command: 'offscreen render', usage: { gpuSeconds: 0, renderedFrames: 0, final: false } }), /usage|计量|覆盖/);
+    assert.equal(readFileSync(nonUsageJson, 'utf8'), nonUsageContent);
+    const validUsageJson = join(dir, 'existing.usage.json');
+    writeUsageFile(validUsageJson, { schemaVersion: 1, command: 'offscreen render', usage: { gpuSeconds: 0.1, renderedFrames: 1, final: true } });
+    writeUsageFile(validUsageJson, { schemaVersion: 1, command: 'offscreen render', usage: { gpuSeconds: 0.2, renderedFrames: 2, final: true } });
+    assert.equal(JSON.parse(readFileSync(validUsageJson, 'utf8')).usage.renderedFrames, 2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(repoTmp, { recursive: true, force: true });
   }
+});
+
+test('renderFrameList：编码回压（onFrame 挂起）期间后帧读回失败须立即唤醒退出并冻结计量', { timeout: 5000 }, async () => {
+  const submitted = [];
+  let rejectFrame1 = null;
+  const host = {
+    renderFrame(_w, f) {
+      submitted.push(f);
+      if (f === 0) return Promise.resolve(new Uint8Array(16));
+      if (f === 1) return new Promise((_res, rej) => { rejectFrame1 = rej; });
+      return Promise.resolve(new Uint8Array(16));
+    },
+  };
+  const meter = createGpuMeter();
+  let enteredOnFrame = false;
+  const run = renderFrameList({
+    host, work: {}, frames: [0, 1, 2], inflight: 2, gpuMeter: meter,
+    onFrame: async () => {
+      enteredOnFrame = true;
+      // 模拟 FFmpeg 编码管道回压导致 onFrame 长时间挂起
+      await new Promise(() => {});
+    },
+  });
+  const expectErr = assert.rejects(() => run, /readback-under-backpressure/);
+  for (let i = 0; i < 40 && !enteredOnFrame; i++) await sleep(5);
+  assert.equal(enteredOnFrame, true, '第 0 帧应已进入挂起的 onFrame');
+  const tFail = performance.now();
+  rejectFrame1(new Error('readback-under-backpressure'));
+  await Promise.race([
+    expectErr,
+    sleep(1000).then(() => { throw new Error('编码回压挂住 onFrame 拖死退出'); }),
+  ]);
+  const elapsedMs = performance.now() - tFail;
+  assert.ok(elapsedMs < 500, `后帧读回失败后应立即退出，实际耗时 ${elapsedMs.toFixed(1)}ms`);
+  assert.deepEqual(submitted, [0, 1], '失败后不得继续提交第 2 帧');
+  const frozen = meter.usage({ final: true });
+  await sleep(80);
+  assert.deepEqual(meter.usage({ final: true }), frozen, '计量器在失败瞬间已冻结');
+});
+
+test('runBatch：必须 await 全部异步 dispose() 完成并核验清理结果（慢清理与清理拒绝）', { timeout: 15000 }, async () => {
+  const dir = tmp();
+  try {
+    const fakeDevice = { adapterInfo: { vendor: 'mock', architecture: 'mock', description: 'mock' } };
+    const workFile = join(ROOT, SLOW_WORK);
+    // 1) 异步慢清理（120ms）：runBatch 返回前必须等全部 work/host 的 dispose() 完成
+    let disposeDone = 0;
+    const slowHostFn = async () => ({
+      device: fakeDevice,
+      async load() { return {}; },
+      renderFrame() { return sleep(15).then(() => new Uint8Array(4 * 4 * 4)); },
+      async dispose() {
+        await sleep(120);
+        disposeDone += 1;
+      },
+    });
+    const rSlow = await runBatch(
+      [{ id: 'slow-dispose', mode: 'stills', file: workFile, out: join(dir, 'st-slow'), frameList: [0, 1], width: 4, height: 4, fps: 24, inflight: 1, query: '' }],
+      { gpu: {}, device: fakeDevice, createHostFn: slowHostFn, concurrency: 1 },
+    );
+    assert.equal(disposeDone, 1, 'runBatch 返回前必须 await 异步 dispose() 完成');
+    assert.equal(rSlow.cleanupOk, true);
+    assert.ok(rSlow.cost && rSlow.cost.renderedFrames === 2, JSON.stringify(rSlow));
+    assert.equal(rSlow.usage?.final, true);
+
+    // 2) 异步 dispose() 拒绝：不得报 cleanupOk:true 或完整 cost，必须报 cleanup-failed 且保留已核验小计
+    const failHostFn = async () => ({
+      device: fakeDevice,
+      async load() { return {}; },
+      renderFrame() { return sleep(20).then(() => new Uint8Array(4 * 4 * 4)); },
+      async dispose() {
+        await sleep(40);
+        throw new Error('async-dispose-boom');
+      },
+    });
+    const rFail = await runBatch(
+      [{ id: 'bad-dispose', mode: 'stills', file: workFile, out: join(dir, 'st-bad'), frameList: [0, 1], width: 4, height: 4, fps: 24, inflight: 1, query: '' }],
+      { gpu: {}, device: fakeDevice, createHostFn: failHostFn, concurrency: 1 },
+    );
+    assert.equal(rFail.cleanupOk, false, '异步 dispose() 拒绝时 cleanupOk 必须为 false');
+    assert.equal(rFail.cost, undefined, '清理失败时不得返回完整 cost');
+    assert.equal(rFail.costGap, 'cleanup-failed');
+    assert.equal(rFail.partialCost?.renderedFrames, 2, `清理失败时必须保留已核验小计：${JSON.stringify(rFail)}`);
+    assert.ok(rFail.partialCost?.gpuSeconds > 0);
+    assert.equal(rFail.usage?.unmetered, 'cleanup-failed');
+    assert.deepEqual(rFail.usage?.verified, rFail.partialCost);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('offscreen batch（真 Dawn）：回报汇总 data.cost、写独立定长回执，部分作业失败仍如实计量其余作业', { skip: noEncode, timeout: 120000 }, () => {

@@ -30,6 +30,7 @@ import { EXIT, FilmError, asFilmError } from './exit.mjs';
 import { ROOT, rel, gitInfo, toolVersions, findPython, hashTree, hashJson, fileHash, sha256File } from './repo.mjs';
 import { preflight as envPreflight } from '../../env/preflight.mjs';
 import { USAGE_RECEIPT_ENV, writeUsageReceipt } from '../../../engine/render/lib/usage.mjs';
+import { OUTPUTS_MANIFEST_ENV } from '../../lib/cli.mjs';
 import { fontsCheck } from './fonts.mjs';
 import { pythonEnv } from '../../env/lib/python.mjs';
 import { findSh, shFix } from '../../env/lib/sh.mjs';
@@ -215,10 +216,11 @@ export async function openSession({ command, kind, filmArg, opts, plan = null })
   const git = gitInfo();
   // 子进程环境：TMPDIR 指到运行目录（结束整体删掉）；Python 子进程统一 UTF-8 输出、PYTHONPATH 前置仓库根（tools/env/py.mjs 同口径）；
   // PYTHON 指向选中的解释器，给 .sh 声音脚本与 engine/native/prepare.mjs 这类按旧约定读 PYTHON 的入口；
-  // 独立计量回执环境变量由本编排进程独享并统一汇总写盘，不透传给子渲染器（防止多路静帧互相覆盖）
+  // 独立计量回执与产物清单环境变量由本编排进程独享并统一写出，不透传给子渲染器（防止多路静帧互相覆盖）
   const usageReceiptFile = process.env[USAGE_RECEIPT_ENV] || null;
   const env = pythonEnv(isolatedEnv(process.env, run.tmp), { root: ROOT });
   delete env[USAGE_RECEIPT_ENV];
+  delete env[OUTPUTS_MANIFEST_ENV];
   if (py.ok) env.PYTHON = py.executable;
   const sh = findSh({ env: process.env });
 

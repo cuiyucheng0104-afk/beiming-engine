@@ -208,17 +208,19 @@ async function runServeJobs(ctx, rt, presetsDir, jobs, label, { usageFile = null
     try { writeUsageFile(usageFile, { schemaVersion: 1, command: 'pathtrace serve', usage }); } catch { /* 写不了按不完整处理 */ }
   };
   const verifiedSubtotal = () => {
-    if (timingInvalid || overflowed) return null;
+    if (overflowed) return null;
     const sec = +(completedGpuMs / 1000).toFixed(3);
     if (!Number.isFinite(sec) || sec < 0 || !Number.isSafeInteger(completedFrames) || completedFrames < 0) return null;
     return { gpuSeconds: sec, renderedFrames: completedFrames };
   };
-  // 绝不把无分段计时的墙钟直接入账：在途帧若没有运行时逐帧 timings_ms，只保全已完成帧小计并将本轮标 pathtrace-inflight-unmetered 进待补账
+  // 绝不把无分段计时的墙钟直接入账：在途帧或某帧缺 timings_ms 时只保全其余已核验帧小计并将本轮标缺口进待补账
   const buildUsage = final => {
     if (overflowed) return { gpuSeconds: null, renderedFrames: null, final, unmetered: 'usage-overflow' };
-    if (timingInvalid) return { gpuSeconds: null, renderedFrames: null, final, unmetered: 'pathtrace-timings-missing' };
     const sub = verifiedSubtotal();
     if (!sub) return { gpuSeconds: null, renderedFrames: null, final, unmetered: 'usage-overflow' };
+    if (timingInvalid) {
+      return { gpuSeconds: null, renderedFrames: null, final, unmetered: 'pathtrace-timings-missing', ...(sub.renderedFrames > 0 && { verified: sub }) };
+    }
     if (completedFrames === meterIds.size) return { gpuSeconds: sub.gpuSeconds, renderedFrames: sub.renderedFrames, final };
     if (!readySeen && completedFrames === 0) return { gpuSeconds: 0, renderedFrames: 0, final };
     return { gpuSeconds: null, renderedFrames: null, final, unmetered: 'pathtrace-inflight-unmetered', verified: sub };

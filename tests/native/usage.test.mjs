@@ -238,23 +238,29 @@ test('native.mjs：raea 渲染中途与渲染完成后收到取消信号，均�
     assert.equal(rcMid.final, true);
     assert.equal(rcMid.costGap, 'native-interrupted-mid-render');
 
-    // 2) raea 已返回详细统计，在后续步骤（raea check 阻塞中）收到 SIGTERM：信号信封与独立回执必须带出已确认的 data.cost
+    // 2) raea 已返回详细统计，在后续步骤（raea check 阻塞中）收到 IPC stop（跨平台 Windows/POSIX 统一优雅收尾）：
+    //    raea 完成后先落盘 final:false 快照 partialCost，收到 stop 后信号信封与独立回执带出已确认的 final:true data.cost
     const statsJson = JSON.stringify({
       frames: 24, setup_s: 1.0, finish_s: 0.2,
       times: { frames: 24, ms_per_frame: { wall: 50, sink: 5 } },
     });
+    let snapshotBeforeStop = null;
     const rAfter = await runEntry([s.film, '--skip-qa', '--no-web', '--run-dir', runDirAfter, '--json'], {
       ...s.env, BNE_TEST_STATS_JSON: statsJson, BNE_TEST_CHECK_HANG_FILE: checkHangFile, BEIMING_USAGE_RECEIPT: receiptAfter,
     }, {
+      ipc: true,
       onStart: child => {
         const poll = setInterval(() => {
           if (!existsSync(checkHangFile)) return;
           clearInterval(poll);
-          process.kill(child.pid, 'SIGTERM');
+          try { snapshotBeforeStop = JSON.parse(readFileSync(receiptAfter, 'utf8')); } catch {}
+          child.send({ type: 'stop' });
         }, 50);
       },
     });
     assert.equal(rAfter.code, 143, rAfter.err);
+    assert.equal(snapshotBeforeStop?.final, false, 'raea 完成后进入后续步骤前应先落盘 final:false 快照');
+    assert.deepEqual(snapshotBeforeStop?.partialCost, { gpuSeconds: 1.08, renderedFrames: 24 }, '快照必须先保全已核验 partialCost 防强杀丢账');
     const recAfter = JSON.parse(readFileSync(join(runDirAfter, 'run.json'), 'utf8'));
     assert.deepEqual(recAfter.usage, { gpuSeconds: 1.08, renderedFrames: 24, final: true });
     const envAfter = JSON.parse(rAfter.out);

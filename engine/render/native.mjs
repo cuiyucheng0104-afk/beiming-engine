@@ -32,7 +32,7 @@ import { cpus, release, totalmem } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CliError, EXIT, bind, cleanupAll, exitWith, fail, getWarnings, log, onCleanup, offCleanup, runQuick, sha256File, spawnStream, warn } from '../native/cli.mjs';
-import { defineCommand, isMain, runCli } from '../../tools/lib/cli.mjs';
+import { defineCommand, isMain, OUTPUTS_MANIFEST_ENV, runCli } from '../../tools/lib/cli.mjs';
 import { ffmpegBins } from '../../tools/env/lib/ffmpeg.mjs';
 import { preflight } from '../../tools/env/preflight.mjs';
 import { declaredAssets, hashAsset, readFilmSpec, referencedAssets, sourceFiles } from '../native/film.mjs';
@@ -438,12 +438,13 @@ async function run(ctx) {
   for (const f of await sourceFiles(spec.dir)) record.inputs.sources[f] = await sha256File(join(spec.dir, f));
   const runJsonPath = join(runDir, 'run.json');
   ctx.setRunJson?.(repoRel(runJsonPath));
-  // 不向子进程（raea / qa / ffmpeg）透传独立计量回执环境变量：由本入口统一写定稿回执
+  // 不向子进程（raea / qa / ffmpeg）透传独立计量回执与产物清单环境变量：由本入口统一写定稿
   delete env[USAGE_RECEIPT_ENV];
+  delete env[OUTPUTS_MANIFEST_ENV];
   const emitReceipt = u => writeUsageReceipt({
     command: 'engine/render/native.mjs',
     final: Boolean(u?.final),
-    ...(u?.final ? usageEnvelopeFields(u) : {}),
+    ...(u?.final ? usageEnvelopeFields(u) : (u?.partialCost ? { partialCost: u.partialCost } : {})),
   });
   emitReceipt({ final: false });
   // 父进程经 IPC 发 { type: 'stop' }（Windows 上不能靠信号让对方收尾）：按 SIGTERM 触发同一套清理与定稿
@@ -539,6 +540,10 @@ async function run(ctx) {
       { label: '原生渲染', logFile: join(runDir, 'render.log'), timeoutMs, env, onStats });
     measuredUsage = nativeUsageFromStats(r.stats) ?? { gpuSeconds: null, renderedFrames: null, unmetered: 'native-no-frame-timings' };
     renderState = 'done';
+    // raea 已返回有效统计、即将进入母版封装：先落盘一份 final:false 的已核验快照，防止后续阶段被强制强杀丢失显卡秒
+    if (!measuredUsage.unmetered && Number.isFinite(measuredUsage.gpuSeconds)) {
+      emitReceipt({ final: false, partialCost: { gpuSeconds: measuredUsage.gpuSeconds, renderedFrames: measuredUsage.renderedFrames } });
+    }
     timing.render = now() - t;
     noteDevice(r);
     record.encoders.master = r.encoder ?? (r.applied && process.platform === 'darwin' ? 'VideoToolbox' : null);

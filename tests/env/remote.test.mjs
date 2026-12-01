@@ -11,6 +11,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { shQuote, psQuote, encodePowerShell, remoteCommand, encodeToken, decodeToken } from '../../tools/remote/lib/shell.mjs';
 import { validateMachine, resolveMachine, machinesFile } from '../../tools/remote/lib/profiles.mjs';
+import { isRenderCommand, resolveUsageEvidence, runGrouped, stopChildGracefully } from '../../tools/remote/agent.mjs';
 import { createRemoteJobHandler, loadQueue, openWorkspace } from '../../beiming/jobs/index.mjs';
 
 export const BEIMING_TEST_SERIAL = '取消后取回的墙钟上界（< 25 秒）';
@@ -1132,27 +1133,61 @@ test('端到端（stdout 超 1 MiB 截断与独立定长回执）：截断且无
     const bigNoReceipt = `const outs = Array.from({length: 8000}, (_, i) => ({path: 'films/demo/out/stills/f' + String(i).padStart(6, '0') + '.png', sha256: 'a'.repeat(64), kind: 'still'}));
       process.stdout.write(JSON.stringify({schemaVersion:1,ok:true,exitCode:0,command:'offscreen stills',error:null,outputs:outs,runJson:null,warnings:[],data:{cost:{gpuSeconds:4.5,renderedFrames:8000}}}, null, 2) + '\\n');`;
     const rTrunc = cli(m, ['run', ...local(m), '--no-setup', '--json', '--', 'node', '-e', bigNoReceipt]);
-    assert.equal(rTrunc.status, 0, rTrunc.stderr);
+    assert.equal(rTrunc.status, 1, `stdout 截断且无独立产物清单必须返回取回失败：${rTrunc.stdout}`);
     const jTrunc = JSON.parse(rTrunc.stdout);
+    assert.equal(jTrunc.error?.code, 'fetch-mismatch');
     const recTrunc = JSON.parse(fs.readFileSync(path.join(m.repo, jTrunc.runJson), 'utf8'));
     assert.equal(recTrunc.stdoutTruncated, true);
+    assert.equal(recTrunc.outputsUnverifiable, true, '截断且无清单必须标 outputsUnverifiable');
+    assert.equal(fs.existsSync(path.join(m.remote, 'runs', jTrunc.remote.runId)), true, '截断且无清单不得删除远端工作树');
     assert.equal(recTrunc.usage, 'incomplete', 'stdout 尾部截断导致信封丢失时不得标 complete');
     assert.deepEqual(recTrunc.usageGaps, gapsHere(['no-cost', 'cost-gap:envelope-truncated']));
 
-    // 2) 同样的 8,000 张静帧撑爆 stdout 截断信封，但命令写出了独立定长计量回执（BEIMING_USAGE_RECEIPT）→ 精确提取 cost 且不丢用量
-    const bigWithReceipt = `const fs = require('fs');
+    // 2) 同样的 8,000 张静帧撑爆 stdout 截断信封，写了独立定长计量回执（BEIMING_USAGE_RECEIPT）但缺少独立产物清单（BEIMING_OUTPUTS_MANIFEST）：
+    //    绝不能把截断后的空清单当成 allFetched=true 删掉工作树！必须返回取回失败（exit 1）并保留远端工作树，同时保全已核验的 usageReceipt.cost
+    const bigWithReceiptNoManifest = `const fs = require('fs');
       const rPath = process.env.BEIMING_USAGE_RECEIPT;
       if (!rPath) throw new Error('missing BEIMING_USAGE_RECEIPT');
+      fs.mkdirSync('out/stills', { recursive: true });
+      fs.writeFileSync('out/stills/f000000.png', 'png-data-0');
       fs.writeFileSync(rPath, JSON.stringify({schemaVersion:1,command:'offscreen stills',metered:true,final:true,cost:{gpuSeconds:4.5,renderedFrames:8000}}) + '\\n');
-      const outs = Array.from({length: 8000}, (_, i) => ({path: 'films/demo/out/stills/f' + String(i).padStart(6, '0') + '.png', sha256: 'a'.repeat(64), kind: 'still'}));
+      const outs = Array.from({length: 8000}, (_, i) => ({path: 'out/stills/f' + String(i).padStart(6, '0') + '.png', sha256: 'a'.repeat(64), kind: 'still'}));
       process.stdout.write(JSON.stringify({schemaVersion:1,ok:true,exitCode:0,command:'offscreen stills',error:null,outputs:outs,runJson:null,warnings:[],data:{cost:{gpuSeconds:4.5,renderedFrames:8000}}}, null, 2) + '\\n');`;
-    const rWith = cli(m, ['run', ...local(m), '--no-setup', '--json', '--', 'node', '-e', bigWithReceipt]);
+    const rUnverif = cli(m, ['run', ...local(m), '--no-setup', '--json', '--', 'node', '-e', bigWithReceiptNoManifest]);
+    assert.equal(rUnverif.status, 1, `信封截断且无独立产物清单必须返回取回失败而非 0：${rUnverif.stdout}`);
+    const jUnverif = JSON.parse(rUnverif.stdout);
+    assert.equal(jUnverif.error?.code, 'fetch-mismatch');
+    const recUnverif = JSON.parse(fs.readFileSync(path.join(m.repo, jUnverif.runJson), 'utf8'));
+    assert.equal(recUnverif.stdoutTruncated, true);
+    assert.equal(recUnverif.outputsUnverifiable, true, '必须标记 outputsUnverifiable');
+    assert.equal(fs.existsSync(path.join(m.remote, 'runs', jUnverif.remote.runId)), true, '产物清单不可核验时绝不得删除远端工作树！');
+    assert.equal(fs.existsSync(path.join(m.remote, 'runs', jUnverif.remote.runId, 'out/stills/f000000.png')), true, '远端工作树中的静帧必须保留');
+    assert.deepEqual(recUnverif.usageReceipt?.cost, { gpuSeconds: 4.5, renderedFrames: 8000 });
+    assert.deepEqual(recUnverif.usageGaps, gapsHere([]), `带有效定长回执不应再因信封截断报 no-cost：${JSON.stringify(recUnverif.usageGaps)}`);
+
+    // 2b) 同样 8,000 项撑爆 stdout 截断信封，同时持久化独立完整产物清单（BEIMING_OUTPUTS_MANIFEST）→ 完整取回并校验产物，精确结算并清理工作树
+    const bigWithReceiptAndManifest = `const fs = require('fs');
+      const rPath = process.env.BEIMING_USAGE_RECEIPT;
+      const oPath = process.env.BEIMING_OUTPUTS_MANIFEST;
+      if (!rPath) throw new Error('missing BEIMING_USAGE_RECEIPT');
+      if (!oPath) throw new Error('missing BEIMING_OUTPUTS_MANIFEST');
+      fs.mkdirSync('out/stills', { recursive: true });
+      fs.writeFileSync('out/stills/f000000.png', 'verified-still-0');
+      fs.writeFileSync('out/stills/f000001.png', 'verified-still-1');
+      fs.writeFileSync(rPath, JSON.stringify({schemaVersion:1,command:'offscreen stills',metered:true,final:true,cost:{gpuSeconds:4.5,renderedFrames:8000}}) + '\\n');
+      fs.writeFileSync(oPath, JSON.stringify({schemaVersion:1,command:'offscreen stills',exitCode:0,ok:true,outputs:[{path:'out/stills/f000000.png',kind:'still'},{path:'out/stills/f000001.png',kind:'still'}]}) + '\\n');
+      const outs = Array.from({length: 8000}, (_, i) => ({path: 'out/stills/f' + String(i).padStart(6, '0') + '.png', sha256: 'a'.repeat(64), kind: 'still'}));
+      process.stdout.write(JSON.stringify({schemaVersion:1,ok:true,exitCode:0,command:'offscreen stills',error:null,outputs:outs,runJson:null,warnings:[],data:{cost:{gpuSeconds:4.5,renderedFrames:8000}}}, null, 2) + '\\n');`;
+    const rWith = cli(m, ['run', ...local(m), '--no-setup', '--json', '--', 'node', '-e', bigWithReceiptAndManifest]);
     assert.equal(rWith.status, 0, rWith.stderr);
     const jWith = JSON.parse(rWith.stdout);
     const recWith = JSON.parse(fs.readFileSync(path.join(m.repo, jWith.runJson), 'utf8'));
     assert.equal(recWith.stdoutTruncated, true);
+    assert.equal(recWith.outputsUnverifiable, undefined);
+    assert.equal(recWith.files.length, 2, '应从独立产物清单完整收集并核验 2 个文件');
+    assert.equal(fs.existsSync(path.join(m.remote, 'runs', jWith.remote.runId)), false, '产物全部核验取回后才删除远端工作树');
     assert.deepEqual(recWith.usageReceipt?.cost, { gpuSeconds: 4.5, renderedFrames: 8000 });
-    assert.deepEqual(recWith.usageGaps, gapsHere([]), `带有效定长回执不应再因信封截断报 no-cost：${JSON.stringify(recWith.usageGaps)}`);
+    assert.deepEqual(recWith.usageGaps, gapsHere([]), `带有效定长回执不应报 no-cost：${JSON.stringify(recWith.usageGaps)}`);
     // 跨平台直验作业账本能从 usageReceipt.cost 提取真实显卡秒并完成结算（即使 manifest.envelope 为 null）
     const rq = runnerQueue(fs.mkdtempSync(path.join(m.base, 'rq-rcpt-')), async (_args, o) => {
       o.onRunRecord?.({ runId: CUR });
@@ -1173,17 +1208,35 @@ test('端到端（stdout 超 1 MiB 截断与独立定长回执）：截断且无
     assert.equal(rRows[0].gpuSeconds, 4.5);
     assert.equal(rRows[0].renderedFrames, 8000);
 
-    // 3) 渲染入口（engine/offscreen/cli.mjs render）退出 0 但既没写回执也没带 cost → 必须标 receipt-missing 进待补账
+    // 3) 已知渲染入口退出 0 但没有写独立回执（即使 stdout 带 data.cost！）→ 绝不得判 complete，必须标 receipt-missing 进待补账且在 partialCost 保留 stdout 证据
     const stubDir = path.join(m.repo, 'engine', 'offscreen');
     fs.mkdirSync(stubDir, { recursive: true });
-    fs.writeFileSync(path.join(stubDir, 'cli.mjs'), "console.log(JSON.stringify({schemaVersion:1,ok:true,exitCode:0,command:'offscreen',error:null,outputs:[],runJson:null,warnings:[],data:{}}));\n");
+    fs.writeFileSync(path.join(stubDir, 'cli.mjs'), "console.log(JSON.stringify({schemaVersion:1,ok:true,exitCode:0,command:'offscreen',error:null,outputs:[],runJson:null,warnings:[],data:{cost:{gpuSeconds:2.5,renderedFrames:12}}}));\n");
     spawnSync('git', ['add', 'engine/offscreen/cli.mjs'], { cwd: m.repo });
     spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'stub offscreen'], { cwd: m.repo });
-    const rMissing = cli(m, ['run', ...local(m), '--no-setup', '--json', '--', 'node', 'engine/offscreen/cli.mjs', 'render', 'work.mjs', '--json']);
-    assert.equal(rMissing.status, 0, rMissing.stderr);
-    const recMissing = JSON.parse(fs.readFileSync(path.join(m.repo, JSON.parse(rMissing.stdout).runJson), 'utf8'));
-    assert.equal(recMissing.usage, 'incomplete');
+    const rMissingWithStdoutCost = cli(m, ['run', ...local(m), '--no-setup', '--json', '--', 'node', 'engine/offscreen/cli.mjs', 'render', 'work.mjs', '--json']);
+    assert.equal(rMissingWithStdoutCost.status, 0, rMissingWithStdoutCost.stderr);
+    const recMissing = JSON.parse(fs.readFileSync(path.join(m.repo, JSON.parse(rMissingWithStdoutCost.stdout).runJson), 'utf8'));
+    assert.equal(recMissing.usage, 'incomplete', '已知渲染入口缺独立回执时即使 stdout 带 data.cost 也绝不得判 complete');
     assert.deepEqual(recMissing.usageGaps, gapsHere(['no-cost', 'cost-gap:receipt-missing']));
+    assert.deepEqual(recMissing.usageReceipt?.partialCost, { gpuSeconds: 2.5, renderedFrames: 12 }, 'stdout 里的 cost 应作为待补账证据保留在 partialCost');
+
+    // 3b) op=record 升级 tree-alive 旧记录时，同样强制校验渲染入口必须有有效定稿回执，不得用 stdout envelope.cost 绕过直接升级为 complete
+    const oldId = JSON.parse(rMissingWithStdoutCost.stdout).remote.runId;
+    const oldRemotePath = path.join(m.remote, 'runs', `${oldId}.json`);
+    const oldLocalPath = path.join(m.repo, JSON.parse(rMissingWithStdoutCost.stdout).runJson);
+    const oldTreeEmpty = path.join(m.remote, 'runs', `${oldId}.tree-empty`);
+    const oldRec = JSON.parse(fs.readFileSync(oldRemotePath, 'utf8'));
+    const fakeTreeAlive = { ...oldRec, cleanup: 'tree-alive', tree: 'tracked', usage: 'incomplete', usageGaps: ['cleanup-tree-alive'] };
+    fs.writeFileSync(oldRemotePath, JSON.stringify(fakeTreeAlive, null, 2) + '\n');
+    fs.writeFileSync(oldLocalPath, JSON.stringify(fakeTreeAlive, null, 2) + '\n');
+    fs.writeFileSync(oldTreeEmpty, '1');
+    const rReplay = cli(m, ['fetch', ...local(m), '--run', oldId, '--json']);
+    assert.equal(rReplay.status, 0, rReplay.stderr);
+    const replayed = JSON.parse(fs.readFileSync(oldRemotePath, 'utf8'));
+    assert.equal(replayed.cleanup, 'complete');
+    assert.equal(replayed.usage, 'incomplete', 'op=record 升级渲染入口缺回执记录时仍不得判 complete');
+    assert.ok(replayed.usageGaps.includes('cost-gap:receipt-missing'), JSON.stringify(replayed.usageGaps));
 
     // 4) 渲染命令写了 final:false 未定稿回执就退出 0 → 必须标 receipt-not-final 进待补账
     const unfinalCmd = `require('fs').writeFileSync(process.env.BEIMING_USAGE_RECEIPT, JSON.stringify({schemaVersion:1,command:'offscreen render',metered:true,final:false}) + '\\n');`;
@@ -1195,24 +1248,32 @@ test('端到端（stdout 超 1 MiB 截断与独立定长回执）：截断且无
   } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
 });
 
-test('端到端（分批部分失测保全 + 远端清树 + 补账只结算一次）与（直接渲染器取消保留定稿用量）与（并发 record 刷新防覆盖）', async () => {
+test('端到端（真实渲染入口失测保全 + 远端清树 + 仅补远端记录由队列主动重取只结算一次）与（直接渲染器取消）与（并发 record 锁安全）', async () => {
   const m = miniRepo();
   try {
-    // 1) 一批已定稿（1.5s, 3 帧）+ 一批失测（usage-not-final）→ 经远程派发后工作树被清理，
-    //    远端运行记录与作业队列 pendingSettlement 均保全 partialCost 与 usageRecords；补齐后同一轮只结算一次
+    // 1) 真实渲染入口（engine/offscreen/cli.mjs render）产出部分批次定稿 + 另一批次失测（usage-not-final）→
+    //    工作树被清理，待补账保全 partialCost 与 usageRecords；之后「只补齐远端记录、不动本机记录」，
+    //    重载队列主动调 remote fetch 取回补齐的记录，且同一轮严格只结算一次
     const partialRecords = [
       { source: 'work/stills-0.run.json', status: 'final', gpuSeconds: 1.5, renderedFrames: 3 },
       { source: 'work/stills-1.run.json', status: 'gap', gap: 'usage-not-final' },
     ];
-    const partialScript = `const fs = require('fs');
-      const rPath = process.env.BEIMING_USAGE_RECEIPT;
-      const recs = ${JSON.stringify(partialRecords)};
-      fs.writeFileSync(rPath, JSON.stringify({schemaVersion:1,command:'film stills',metered:true,final:true,costGap:'usage-not-final',partialCost:{gpuSeconds:1.5,renderedFrames:3},usageRecords:recs}) + '\\n');
-      process.stdout.write(JSON.stringify({schemaVersion:1,ok:false,exitCode:1,command:'film stills',error:{code:'step-failed',message:'batch 1 killed',hint:null},outputs:[],runJson:null,warnings:[],data:{costGap:'usage-not-final',partialCost:{gpuSeconds:1.5,renderedFrames:3},usageRecords:recs}}) + '\\n');
-      process.exit(1);`;
+    const stubDir = path.join(m.repo, 'engine', 'offscreen');
+    fs.mkdirSync(stubDir, { recursive: true });
+    fs.writeFileSync(path.join(stubDir, 'cli.mjs'), `import fs from 'node:fs';
+const rPath = process.env.BEIMING_USAGE_RECEIPT;
+const recs = ${JSON.stringify(partialRecords)};
+if (rPath) fs.writeFileSync(rPath, JSON.stringify({schemaVersion:1,command:'offscreen render',metered:true,final:true,costGap:'usage-not-final',partialCost:{gpuSeconds:1.5,renderedFrames:3},usageRecords:recs}) + '\\n');
+process.stdout.write(JSON.stringify({schemaVersion:1,ok:false,exitCode:1,command:'offscreen render',error:{code:'step-failed',message:'batch 1 killed',hint:null},outputs:[],runJson:null,warnings:[],data:{costGap:'usage-not-final',partialCost:{gpuSeconds:1.5,renderedFrames:3},usageRecords:recs}}) + '\\n');
+process.exit(1);
+`);
+    spawnSync('git', ['add', 'engine/offscreen/cli.mjs'], { cwd: m.repo });
+    spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'stub offscreen partial'], { cwd: m.repo });
+    m.head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: m.repo, encoding: 'utf8' }).stdout.trim();
+
     const ws = makeJobWorkspace(m.base);
     const q1 = remoteQueue(m, ws);
-    const job1 = enqueueRemote(q1, m, ['node', '-e', partialScript]);
+    const job1 = enqueueRemote(q1, m, ['node', 'engine/offscreen/cli.mjs', 'render', 'work.mjs', '--json']);
     const done1 = await q1.runJob(job1.id);
     assert.equal(done1.status, 'failed');
     assert.equal(q1.readLedger().filter(r => r.jobId === job1.id).length, 0, '有失测批次时整轮不得直接结算');
@@ -1220,25 +1281,27 @@ test('端到端（分批部分失测保全 + 远端清树 + 补账只结算一�
     assert.ok(pending, '必须进待补账');
     assert.deepEqual(pending.recover.partialCost, { gpuSeconds: 1.5, renderedFrames: 3 }, `待补账必须保全已核实批次小计：${JSON.stringify(pending.recover)}`);
     assert.deepEqual(pending.recover.usageRecords, partialRecords, '待补账必须保全逐批证据');
-    // 远端工作树已被清理，但远端与本机运行记录仍完整保存分批证据
     const runId = pending.recover.runId;
     assert.equal(fs.existsSync(path.join(m.remote, 'runs', runId)), false, '远端工作树应已清理');
     const savedRec = JSON.parse(fs.readFileSync(pending.recover.manifestPath, 'utf8'));
     assert.deepEqual(savedRec.usageReceipt?.partialCost, { gpuSeconds: 1.5, renderedFrames: 3 });
     assert.deepEqual(savedRec.usageReceipt?.usageRecords, partialRecords);
-    // 事后补齐完整用量记录（两批合计 3.5s, 6 帧）并经作业系统重放补账：同一轮只结算一次
-    const reconciled = {
+    // 只补齐工作站上的远端记录（绝不手改本机 manifestPath！），验证队列能主动触发 remote fetch 重取并结算一次
+    const reconciledRemote = {
       ...savedRec,
+      cleanup: 'complete',
+      tree: 'tracked',
       usage: 'complete',
       usageGaps: [],
       envelope: { ...savedRec.envelope, cost: { gpuSeconds: 3.5, renderedFrames: 6 }, costGap: undefined },
-      usageReceipt: { ...savedRec.usageReceipt, cost: { gpuSeconds: 3.5, renderedFrames: 6 }, costGap: undefined },
+      usageReceipt: { ...savedRec.usageReceipt, fromFile: true, final: true, cost: { gpuSeconds: 3.5, renderedFrames: 6 }, costGap: undefined },
     };
-    fs.writeFileSync(path.join(m.remote, 'runs', `${runId}.json`), JSON.stringify(reconciled, null, 2) + '\n');
-    fs.writeFileSync(pending.recover.manifestPath, JSON.stringify(reconciled, null, 2) + '\n');
+    fs.writeFileSync(path.join(m.remote, 'runs', `${runId}.json`), JSON.stringify(reconciledRemote, null, 2) + '\n');
     const q2 = remoteQueue(m, ws);
+    // 队列启动时后台触发异步补账（remote fetch），等待补账落盘
+    await waitFor(() => q2.readLedger().filter(r => r.jobId === job1.id).length === 1, 15000);
     const rowsAfter1 = q2.readLedger().filter(r => r.jobId === job1.id);
-    assert.equal(rowsAfter1.length, 1, '补齐后应为该轮写入唯一一条账本结算');
+    assert.equal(rowsAfter1.length, 1, '队列主动重取后应为该轮写入唯一一条账本结算');
     assert.equal(rowsAfter1[0].gpuSeconds, 3.5);
     assert.equal(rowsAfter1[0].renderedFrames, 6);
     assert.equal(terminalOf(q2, job1.id).pendingSettlement, undefined, '补齐结算后应清掉 pendingSettlement');
@@ -1273,14 +1336,18 @@ test('端到端（分批部分失测保全 + 远端清树 + 补账只结算一�
       }
     }
 
-    // 3) 并发 op=record 刷新：独占临时文件不冲突，且旧快照绝不得覆盖更新的 complete 记录
+    // 3) 并发 op=record 刷新（Linux / macOS 均打到工作站代理）：同步置本机记录为待取回状态，独占临时文件不冲突，且旧快照绝不得覆盖更新的 complete 记录
     const baseRun = cli(m, ['run', ...local(m), '--no-setup', '--json', '--', 'node', '-e', 'process.exit(0)']);
     assert.equal(baseRun.status, 0, baseRun.stderr);
-    const baseId = JSON.parse(baseRun.stdout).remote.runId;
+    const baseJson = JSON.parse(baseRun.stdout);
+    const baseId = baseJson.remote.runId;
     const remoteRecPath = path.join(m.remote, 'runs', `${baseId}.json`);
+    const localRecPath = path.join(m.repo, baseJson.runJson);
     const treeEmptyPath = path.join(m.remote, 'runs', `${baseId}.tree-empty`);
     const baseRec = JSON.parse(fs.readFileSync(remoteRecPath, 'utf8'));
-    fs.writeFileSync(remoteRecPath, JSON.stringify({ ...baseRec, cleanup: 'tree-alive', tree: 'tracked', usage: 'incomplete', usageGaps: ['cleanup-tree-alive'] }, null, 2) + '\n');
+    const pendingState = { ...baseRec, cleanup: 'tree-alive', tree: 'tracked', usage: 'incomplete', usageGaps: ['cleanup-tree-alive'] };
+    fs.writeFileSync(remoteRecPath, JSON.stringify(pendingState, null, 2) + '\n');
+    fs.writeFileSync(localRecPath, JSON.stringify(pendingState, null, 2) + '\n');
     fs.writeFileSync(treeEmptyPath, '1');
     const conc = await Promise.all(Array.from({ length: 4 }, () => new Promise(resolve => {
       const c = spawn(process.execPath, [path.join(m.repo, 'tools/remote/cli.mjs'), 'fetch', ...local(m), '--run', baseId, '--json'], { cwd: m.repo, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -1294,14 +1361,144 @@ test('端到端（分批部分失测保全 + 远端清树 + 补账只结算一�
     assert.equal(afterConc.cleanup, 'complete');
     assert.equal(afterConc.usage, 'complete');
     assert.deepEqual(fs.readdirSync(path.join(m.remote, 'runs')).filter(f => f.includes('.tmp')), [], '不应残留临时文件');
-    // 已有更新的完整记录 + 残留 .tree-empty 标记：再次 fetch 不得用旧字段覆盖完整记录的 cost
+    // 已有更新的完整记录 + 残留 .tree-empty 标记：把本机记录标成 incomplete 强制穿透到工作站，验证代理绝不覆盖更新的 complete 记录
     const newerComplete = { ...afterConc, usage: 'complete', usageGaps: [], usageReceipt: { fromFile: true, final: true, cost: { gpuSeconds: 9.9, renderedFrames: 20 } } };
     fs.writeFileSync(remoteRecPath, JSON.stringify(newerComplete, null, 2) + '\n');
+    fs.writeFileSync(localRecPath, JSON.stringify(pendingState, null, 2) + '\n');
     fs.writeFileSync(treeEmptyPath, '1');
     const rKeep = cli(m, ['fetch', ...local(m), '--run', baseId, '--json']);
     assert.equal(rKeep.status, 0, rKeep.stderr);
     const kept = JSON.parse(fs.readFileSync(remoteRecPath, 'utf8'));
     assert.deepEqual(kept.usageReceipt?.cost, { gpuSeconds: 9.9, renderedFrames: 20 });
+
+    // 4) 锁超时安全（!locked 严禁无锁写回）：预置存活的 record 锁文件，调用 agent op=record 超时未持锁时不得写回远端记录、不得删 .tree-empty
+    const lockPath = path.join(m.remote, 'locks', `record-${baseId}.json`);
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    fs.writeFileSync(remoteRecPath, JSON.stringify(pendingState, null, 2) + '\n');
+    fs.writeFileSync(treeEmptyPath, '1');
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, host: os.hostname(), runId: baseId, startedAt: new Date().toISOString() }));
+    try {
+      const tok = encodeToken({ root: m.remote, runId: baseId, lockWaitMs: 80 });
+      const agentRun = spawnSync(process.execPath, [path.join(ROOT, 'tools/remote/agent.mjs'), 'record', tok], { encoding: 'utf8', timeout: 10000 });
+      assert.equal(agentRun.status, 0, agentRun.stderr);
+      const onDisk = JSON.parse(fs.readFileSync(remoteRecPath, 'utf8'));
+      assert.equal(onDisk.cleanup, 'tree-alive', '锁超时未持锁时严禁无锁覆盖写回远端记录');
+      assert.equal(fs.existsSync(treeEmptyPath), true, '锁超时未持锁时严禁删掉 .tree-empty 标记');
+    } finally {
+      fs.rmSync(lockPath, { force: true });
+    }
   } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
+});
+
+test('远端代理：已知渲染入口识别（含 package.json 全量渲染脚本）与强制独立回执判定，以及 Windows 取消先 IPC 优雅收尾超时再强杀', async () => {
+  // 1) package.json 全部实际出帧/出片入口必须被识别，帮助/预检与非渲染命令不被误判
+  for (const cmd of [
+    ['npm', 'run', 'stills'],
+    ['npm', 'run', 'b:render', '--', 'films/demo'],
+    ['npm.cmd', 'run', '--silent', 'b:render', '--', 'films/demo'],
+    ['npm', 'run', 'video'],
+    ['npm', 'run', 'video:4k'],
+    ['npm', 'run', 'c:build'],
+    ['npm', 'run', 'beiming:build'],
+    ['npm', 'run', 'film', '--', 'build', 'films/demo'],
+    ['npm', 'run', 'film', '--', 'stills', 'films/demo'],
+    ['npm', 'run', 'offscreen', '--', 'batch', 'jobs.json'],
+    ['node', 'engine/render/still.mjs', 'films/demo'],
+    ['node', 'engine/render/native.mjs', 'films/demo'],
+    ['node', 'engine/offscreen/cli.mjs', 'render', 'work.mjs'],
+    ['node', 'tools/film/cli.mjs', 'render', 'films/demo'],
+  ]) {
+    assert.equal(isRenderCommand(cmd), true, `应识别为渲染入口：${JSON.stringify(cmd)}`);
+  }
+  for (const cmd of [
+    ['npm', 'run', 'stills', '--', '--help'],
+    ['npm', 'run', 'b:preflight'],
+    ['node', 'engine/render/native.mjs', '--check-only'],
+    ['npm', 'run', 'film', '--', 'mix', 'films/demo'],
+    ['npm', 'run', 'film', '--', 'qa', 'films/demo'],
+    ['npm', 'run', 'offscreen', '--', 'probe', 'work.mjs'],
+    ['node', '-e', 'console.log(1)'],
+  ]) {
+    assert.equal(isRenderCommand(cmd), false, `不应误判为渲染入口：${JSON.stringify(cmd)}`);
+  }
+
+  // 2) requireReceipt=true 时即使 stdout 信封带 data.cost，缺独立回执也绝不返回完整 cost，只把 stdout 证据留进 partialCost 进待补账
+  const evNoRcpt = resolveUsageEvidence({
+    envelope: { ok: true, exitCode: 0, data: { cost: { gpuSeconds: 3.2, renderedFrames: 48 } } },
+    receipt: null,
+    stdoutTruncated: false,
+    requireReceipt: true,
+  });
+  assert.equal(evNoRcpt.cost, null, '缺独立回执时绝不得将 stdout data.cost 当成完整 cost');
+  assert.equal(evNoRcpt.costGap, 'receipt-missing');
+  assert.deepEqual(evNoRcpt.partialCost, { gpuSeconds: 3.2, renderedFrames: 48 });
+
+  // 3) Windows 远端取消直连渲染器：先发 IPC { type: 'stop' } 让进程落盘 BEIMING_USAGE_RECEIPT 并以 143 退出，不触发 taskkill /T /F；
+  //    负对照：无视 IPC 挂住的进程在宽限到期后触发强制结束回调
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-win-ipc-cancel-'));
+  try {
+    const receiptFile = path.join(tmpDir, 'win-cancel.usage.json');
+    const readyFile = path.join(tmpDir, 'ready');
+    const mockNative = `
+      const fs = require('fs');
+      const confirmed = { gpuSeconds: 2.34, renderedFrames: 48 };
+      process.on('message', m => {
+        if (m && m.type === 'stop') {
+          fs.writeFileSync(process.env.BEIMING_USAGE_RECEIPT, JSON.stringify({ schemaVersion: 1, command: 'engine/render/native.mjs', metered: true, final: true, cost: confirmed }) + '\\n');
+          process.stdout.write(JSON.stringify({ schemaVersion: 1, ok: false, exitCode: 143, command: 'native', error: { code: 'signal.sigterm', message: 'stopped', hint: null }, outputs: [], runJson: null, warnings: [], data: { cost: confirmed } }) + '\\n');
+          process.exit(143);
+        }
+      });
+      fs.writeFileSync(${JSON.stringify(readyFile)}, '1');
+      setInterval(() => {}, 1000);
+    `;
+    let spawned = null;
+    const killCalls = [];
+    const runPromise = runGrouped(process.execPath, ['-e', mockNative], {
+      cwd: tmpDir,
+      env: { ...process.env, BEIMING_USAGE_RECEIPT: receiptFile },
+      forceIpc: true,
+      onSpawn: c => { spawned = c; },
+    });
+    await waitFor(() => fs.existsSync(readyFile) && spawned !== null);
+    const stopRes = stopChildGracefully(spawned, {
+      platform: 'win32',
+      graceMs: 2500,
+      kill: (c, sig) => { killCalls.push(sig); try { c.kill('SIGKILL'); } catch {} },
+    });
+    assert.equal(stopRes.method, 'ipc', 'Windows 节点子进程应先走 IPC 优雅通知');
+    const res = await runPromise;
+    assert.equal(res.code, 143);
+    assert.deepEqual(killCalls, [], '优雅收尾在宽限内退出时不应触发强制强杀');
+    const rcpt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+    assert.equal(rcpt.final, true);
+    assert.deepEqual(rcpt.cost, { gpuSeconds: 2.34, renderedFrames: 48 });
+
+    // 负对照：忽略 IPC { type: 'stop' } 挂住的进程，宽限到期后必须触发强杀回调
+    const readyHang = path.join(tmpDir, 'ready-hang');
+    const hangScript = `
+      const fs = require('fs');
+      process.on('message', () => {});
+      fs.writeFileSync(${JSON.stringify(readyHang)}, '1');
+      setInterval(() => {}, 1000);
+    `;
+    let hangChild = null;
+    const hangKills = [];
+    const hangPromise = runGrouped(process.execPath, ['-e', hangScript], {
+      cwd: tmpDir,
+      env: process.env,
+      forceIpc: true,
+      onSpawn: c => { hangChild = c; },
+    });
+    await waitFor(() => fs.existsSync(readyHang) && hangChild !== null);
+    const hangStop = stopChildGracefully(hangChild, {
+      platform: 'win32',
+      graceMs: 180,
+      kill: (c, sig) => { hangKills.push(sig); try { c.kill('SIGKILL'); } catch {} },
+    });
+    assert.equal(hangStop.method, 'ipc');
+    await hangPromise;
+    assert.deepEqual(hangKills, ['SIGKILL'], '宽限超时未退出必须回退强杀');
+  } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
 });
 

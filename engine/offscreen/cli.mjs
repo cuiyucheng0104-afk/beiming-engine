@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import process from 'node:process';
 import path from 'node:path';
 import { CliError, defineCommand, isMain, runCli, usageError } from '../../tools/lib/cli.mjs';
-import { createGpuMeter, writeUsageFile, writeUsageReceipt } from '../render/lib/usage.mjs';
+import { checkUsageTargetSafety, createGpuMeter, resolveCanonicalPath, writeUsageFile, writeUsageReceipt } from '../render/lib/usage.mjs';
 import { loadGpu } from './load.mjs';
 import { createHost } from './host.mjs';
 import { ENCODER_CHOICES, MASTER_CQ, MODES, resolveEncodeAsync } from './encode.mjs';
@@ -27,40 +27,17 @@ export { parseFrameList, parseSize, resolveWork };
 // --socket：命名管道原样用，文件路径按当前目录解析
 const socketArg = (s, cwd = process.cwd()) => (s.startsWith('\\\\.\\pipe\\') ? s : path.resolve(cwd, s));
 
-// 逐级溯源规范化路径（兼容尚未创建的叶文件及悬空符号链接别名），用于首次写入前拦截 --usage 路径冲突
-function resolveCanonicalPath(p, depth = 0) {
-  const abs = path.resolve(p);
-  if (depth > 32) return abs;
-  const parts = [];
-  let cur = abs;
-  for (;;) {
-    try {
-      const real = fs.realpathSync(cur);
-      return parts.length ? path.join(real, ...parts.reverse()) : real;
-    } catch (e) {
-      if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') return abs;
-      const lst = fs.lstatSync(cur, { throwIfNoEntry: false });
-      if (lst?.isSymbolicLink()) {
-        const target = path.resolve(path.dirname(cur), fs.readlinkSync(cur));
-        return resolveCanonicalPath(parts.length ? path.join(target, ...parts.reverse()) : target, depth + 1);
-      }
-      const parent = path.dirname(cur);
-      if (parent === cur) return abs;
-      parts.push(path.basename(cur));
-      cur = parent;
-    }
-  }
-}
 const pathKey = p => (process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p);
 const isAncestorOrSame = (a, b) => a === b || b.startsWith(a.endsWith(path.sep) ? a : `${a}${path.sep}`);
 
 function assertUsagePathSafe(usageFile, a, opts, cwd) {
   if (!usageFile) return;
-  const usageCanon = resolveCanonicalPath(usageFile);
-  const usageKey = pathKey(usageCanon);
-  if (fs.statSync(usageCanon, { throwIfNoEntry: false })?.isDirectory()) {
-    throw usageError('usage-path-conflict', `--usage 不能指向已存在的目录：${opts.usage}`, '改用一个独立的 JSON 文件路径，例如 out/video.usage.json');
+  const safety = checkUsageTargetSafety(usageFile);
+  if (!safety.ok) {
+    throw usageError('usage-path-conflict', `--usage 路径不安全（${safety.reason}）：${opts.usage}`, '计量文件只能新建独立 JSON 路径，或覆盖已核验的引擎计量 JSON 记录');
   }
+  const usageCanon = safety.canon;
+  const usageKey = pathKey(usageCanon);
   const conflicts = [];
   const add = (label, target, { rejectIfAncestor = false } = {}) => {
     if (!target) return;
@@ -324,6 +301,8 @@ export const command = defineCommand({
         emitReceipt({ final: true, costGap: 'offscreen-daemon' });
       };
       const withGap = d => (isRender ? { ...(d && typeof d === 'object' ? d : {}), costGap: 'offscreen-daemon' } : d ?? null);
+      const onDaemonIpc = m => { if (m?.type === 'stop') process.emit('SIGTERM', 'SIGTERM'); };
+      if (process.send) { process.on('message', onDaemonIpc); process.channel?.unref(); }
       const undoDaemonSig = ctx.onCleanup(() => {
         if (!isRender) return;
         ctx.setSignalData({ costGap: 'offscreen-daemon' });
@@ -332,6 +311,7 @@ export const command = defineCommand({
       try {
         const res = await sendDaemonRequest(daemonTarget.socket, a.sub, jobParams);
         undoDaemonSig();
+        if (process.send) process.removeListener('message', onDaemonIpc);
         unmetered();
         for (const w of res.warnings || []) ctx.warn(w.code, w.message, w.hint ?? null);
         if (!res.ok) {
@@ -341,6 +321,7 @@ export const command = defineCommand({
         return { data: withGap(res.data), outputs: res.outputs ?? [] };
       } catch (e) {
         undoDaemonSig();
+        if (process.send) process.removeListener('message', onDaemonIpc);
         if (daemonTarget.mode === 'auto' && e?.daemonConnectError) {
           ctx.log.info(`未连上常驻守护进程（${daemonTarget.socket}），自动回退冷启动`);
         } else {
@@ -393,12 +374,17 @@ async function runBatchCli({ ctx, a, hashFrames, usageFile }) {
         return;
       }
       writeUsage(u);
-      ctx.setSignalData({ costGap: u.unmetered });
-      emitReceipt({ final: true, costGap: u.unmetered });
+      ctx.setSignalData({ costGap: u.unmetered, ...(u.verified && { partialCost: u.verified }) });
+      emitReceipt({ final: true, costGap: u.unmetered, ...(u.verified && { partialCost: u.verified }) });
       return;
     }
-    ctx.setSignalData({ costGap: 'cleanup-failed' });
-    emitReceipt({ final: true, costGap: 'cleanup-failed' });
+    const partial = (() => {
+      const u = meterController.usage({ final: true });
+      return !u.unmetered ? { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames } : (u.verified ?? null);
+    })();
+    writeUsage({ gpuSeconds: null, renderedFrames: null, final: true, unmetered: 'cleanup-failed', ...(partial && { verified: partial }) });
+    ctx.setSignalData({ costGap: 'cleanup-failed', ...(partial && { partialCost: partial }) });
+    emitReceipt({ final: true, costGap: 'cleanup-failed', ...(partial && { partialCost: partial }) });
   });
   try {
     const gpu = await loadGpu();
@@ -421,8 +407,9 @@ async function runBatchCli({ ctx, a, hashFrames, usageFile }) {
         emitReceipt({ final: true, cost: res.cost });
       } else {
         const gap = res.costGap || 'cleanup-failed';
-        writeUsage({ gpuSeconds: null, renderedFrames: null, final: true, unmetered: gap });
-        emitReceipt({ final: true, costGap: gap });
+        const partial = res.partialCost ?? res.usage?.verified ?? null;
+        writeUsage({ gpuSeconds: null, renderedFrames: null, final: true, unmetered: gap, ...(partial && { verified: partial }) });
+        emitReceipt({ final: true, costGap: gap, ...(partial && { partialCost: partial }) });
       }
     }
     const software = /swiftshader|llvmpipe|lavapipe|microsoft basic render|\bwarp\b/i.test(`${res.adapter.vendor} ${res.adapter.description}`);
@@ -499,8 +486,11 @@ async function coldRun({ ctx, a, jobParams, t0, gpuMeter, writeUsage, emitReceip
       ctx.setSignalData({ cost });
       emitReceipt({ final: true, cost });
     } else {
-      ctx.setSignalData({ costGap: 'cleanup-failed' });
-      emitReceipt({ final: true, costGap: 'cleanup-failed' });
+      const u = gpuMeter.usage({ final: true });
+      const partial = { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames };
+      writeUsage({ gpuSeconds: null, renderedFrames: null, final: true, unmetered: 'cleanup-failed', verified: partial });
+      ctx.setSignalData({ costGap: 'cleanup-failed', partialCost: partial });
+      emitReceipt({ final: true, costGap: 'cleanup-failed', partialCost: partial });
     }
   });
   try {
@@ -554,8 +544,11 @@ async function coldRun({ ctx, a, jobParams, t0, gpuMeter, writeUsage, emitReceip
         data = { ...data, cost };
         emitReceipt({ final: true, cost });
       } else {
-        data = { ...data, costGap: 'cleanup-failed' };
-        emitReceipt({ final: true, costGap: 'cleanup-failed' });
+        const u = gpuMeter.usage({ final: true });
+        const partial = { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames };
+        writeUsage({ gpuSeconds: null, renderedFrames: null, final: true, unmetered: 'cleanup-failed', verified: partial });
+        data = { ...data, costGap: 'cleanup-failed', partialCost: partial };
+        emitReceipt({ final: true, costGap: 'cleanup-failed', partialCost: partial });
       }
     }
     return { data, outputs: res.outputs };
@@ -571,7 +564,10 @@ async function coldRun({ ctx, a, jobParams, t0, gpuMeter, writeUsage, emitReceip
       writeUsage(u);
       costData = { cost: { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames } };
     } else {
-      costData = { costGap: 'cleanup-failed' };
+      const u = gpuMeter.usage({ final: true });
+      const partial = { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames };
+      writeUsage({ gpuSeconds: null, renderedFrames: null, final: true, unmetered: 'cleanup-failed', verified: partial });
+      costData = { costGap: 'cleanup-failed', partialCost: partial };
     }
     emitReceipt({ final: true, ...costData });
     if (e instanceof CliError) {

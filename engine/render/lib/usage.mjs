@@ -29,7 +29,72 @@ import path from 'node:path';
 export const frameClock = () => performance.now();
 export const USAGE_RECEIPT_ENV = 'BEIMING_USAGE_RECEIPT';
 
+const DISALLOWED_USAGE_EXTS = new Set([
+  '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.rs', '.wgsl', '.wesl', '.glsl',
+  '.sh', '.bash', '.zsh', '.ps1', '.bat', '.cmd', '.html', '.htm', '.css', '.md', '.txt',
+  '.mp4', '.mov', '.mkv', '.webm', '.avi', '.wav', '.flac', '.mp3', '.aac', '.ogg',
+  '.png', '.jpg', '.jpeg', '.webp', '.exr', '.gif', '.svg',
+  '.ttf', '.otf', '.woff', '.woff2', '.stl', '.glb', '.gltf', '.blend',
+  '.zip', '.tar', '.gz', '.7z', '.lock', '.toml', '.yaml', '.yml',
+]);
+const EXISTING_USAGE_MAX_BYTES = 2 << 20;
+
+export function resolveCanonicalPath(p, depth = 0) {
+  const abs = path.resolve(p);
+  if (depth > 32) return abs;
+  const parts = [];
+  let cur = abs;
+  for (;;) {
+    try {
+      const real = fs.realpathSync(cur);
+      return parts.length ? path.join(real, ...parts.reverse()) : real;
+    } catch (e) {
+      if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') return abs;
+      const lst = fs.lstatSync(cur, { throwIfNoEntry: false });
+      if (lst?.isSymbolicLink()) {
+        const target = path.resolve(path.dirname(cur), fs.readlinkSync(cur));
+        return resolveCanonicalPath(parts.length ? path.join(target, ...parts.reverse()) : target, depth + 1);
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      parts.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+export function isVerifiedUsageRecord(j) {
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return false;
+  if (j.schemaVersion !== 1 || typeof j.command !== 'string' || !j.command.trim()) return false;
+  if (j.usage && typeof j.usage === 'object' && !Array.isArray(j.usage) && typeof j.usage.final === 'boolean') return true;
+  if (j.metered === true && typeof j.final === 'boolean') return true;
+  return false;
+}
+
+// 守卫计量文件目标路径：只允许新建非源码/非媒体路径，或覆盖经校验确认为本引擎计量 JSON 记录的现有常规文件
+export function checkUsageTargetSafety(file) {
+  const canon = resolveCanonicalPath(file);
+  const rawExt = path.extname(file).toLowerCase();
+  const canonExt = path.extname(canon).toLowerCase();
+  if (DISALLOWED_USAGE_EXTS.has(rawExt) || DISALLOWED_USAGE_EXTS.has(canonExt)) {
+    return { ok: false, canon, reason: `禁止向源码或媒体文件扩展名写入计量记录（${canonExt || rawExt}）` };
+  }
+  const st = fs.statSync(canon, { throwIfNoEntry: false });
+  if (st) {
+    if (!st.isFile()) return { ok: false, canon, reason: '目标路径已存在且不是常规文件' };
+    if (st.size > EXISTING_USAGE_MAX_BYTES) return { ok: false, canon, reason: '目标文件过大，不是已核验的计量记录，拒绝覆盖' };
+    let parsed = null;
+    try { parsed = JSON.parse(fs.readFileSync(canon, 'utf8')); } catch { /* 下面拒绝 */ }
+    if (!isVerifiedUsageRecord(parsed)) {
+      return { ok: false, canon, reason: '目标路径已存在且不是已核验的引擎计量 JSON 记录，拒绝覆盖' };
+    }
+  }
+  return { ok: true, canon, reason: null };
+}
+
 export function writeUsageFile(file, body) {
+  const safety = checkUsageTargetSafety(file);
+  if (!safety.ok) throw new Error(`拒绝写入计量文件 ${file}：${safety.reason}`);
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true });
   let tmp = null, fd = null;
