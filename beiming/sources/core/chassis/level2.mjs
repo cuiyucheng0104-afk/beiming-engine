@@ -199,7 +199,7 @@ export function fresnelDielectric(cosi, eta) {
 }
 
 /** 把场景源码打成 ThreeRT 的场景包（按内容命名，同一份只打一次） */
-function bundle(name, source) {
+export function bundle(name, source) {
   const dir = path.join(WORK, 'scenes');
   fs.mkdirSync(dir, { recursive: true });
   const src = path.join(dir, `${name}.scene.js`), out = path.join(dir, `${name}.js`);
@@ -254,7 +254,7 @@ async function serve(bin, seed, env = {}) {
 }
 
 /** 每个种子开一个渲染进程，把 jobs（{ game, spp, tag, read(image) → 数 }）各渲一遍，返回 [作业][种子] 的读数 */
-async function renderSeeds(bin, seeds, jobs, env = {}) {
+export async function renderSeeds(bin, seeds, jobs, env = {}) {
   const out = jobs.map(() => []);
   let adapter;
   for (const seed of seeds) {

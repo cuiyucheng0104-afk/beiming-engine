@@ -357,8 +357,8 @@ pub fn instance_attr(a: &GpuTriAttr, w: Mat4, object: u32) -> GpuTriAttr {
         let r = (nm * Vec3::new(v[0], v[1], v[2])).normalize_or_zero();
         [r.x, r.y, r.z, v[3]]
     };
-    let t = (m3 * Vec3::new(a.t[0], a.t[1], a.t[2])).normalize_or_zero();
-    GpuTriAttr { n0: n(a.n0), n1: n(a.n1), n2: n(a.n2), uv: a.uv, t: [t.x, t.y, t.z, a.t[3]], x: [a.x[0] + lod_offset(w), f32::from_bits(object), a.x[2], a.x[3]] }
+    let (t, sign) = crate::skin::world_tangent(w, a.t);
+    GpuTriAttr { n0: n(a.n0), n1: n(a.n1), n2: n(a.n2), uv: a.uv, t: [t.x, t.y, t.z, sign], x: [a.x[0] + lod_offset(w), f32::from_bits(object), a.x[2], a.x[3]] }
 }
 
 /// 北冥：一个三角形的属性换成第 2、3 个角对调之后的样子（绕序翻过来时用）：两角的法线与贴图坐标对调，切线不变
@@ -1613,7 +1613,7 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
                             let t = &local[k].1;
                             let p = t.p.map(|v| w_n.transform_point3(v));
                             let nn = t.n.map(|v| (nm * v).normalize_or_zero());
-                            let tg = t.tangent.map(|(v, s)| (w_n.transform_vector3(v).normalize_or_zero(), s));
+                            let tg = t.tangent.map(|(v, s)| crate::skin::world_tangent(w_n, [v.x, v.y, v.z, s]));
                             push_tri(&mut tris, &mut tri_flags, &mut attrs, p, nn, t.uv, tg, mat, base_flags | TRI_DYNAMIC);
                             rigid.rest.mats.push(mat);
                             rigid.rest_local.push((*ni, t.p, t.n, t.uv, t.tangent));
@@ -2415,6 +2415,24 @@ mod instance_tests {
         assert!((lod_offset(w) + 1.0).abs() < 1e-5);
         assert_eq!(got.x[1].to_bits(), 3);
         assert_eq!(got.uv, flat.uv);
+    }
+
+    /// 北冥：放进世界空间之后，着色器算的副切线 cross(N, T)·w 要等于实例矩阵乘模型空间的副切线：不镜像的、镜像的（含带旋转与
+    /// 平移的）都对。镜像时不翻符号，副切线反过来，法线贴图沿 V 的凹凸就反相
+    #[test]
+    fn mirrored_instance_keeps_bitangent_handedness() {
+        let p = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
+        let n = [Vec3::Z; 3];
+        let uv = [Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)];
+        let local = tri_attr(p, n, uv, None, 0);
+        let b_model = Vec3::Z.cross(Vec3::new(local.t[0], local.t[1], local.t[2])) * local.t[3];
+        let q = glam::Quat::from_rotation_y(0.7) * glam::Quat::from_rotation_x(-0.3);
+        for w in [Mat4::IDENTITY, Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)), Mat4::from_scale_rotation_translation(Vec3::new(2.0, -2.0, 2.0), q, Vec3::new(5.0, 1.0, -3.0))] {
+            let got = instance_attr(&local, w, 0);
+            let b = Vec3::new(got.n0[0], got.n0[1], got.n0[2]).cross(Vec3::new(got.t[0], got.t[1], got.t[2])) * got.t[3];
+            let want = w.transform_vector3(b_model).normalize();
+            assert!((b.normalize() - want).length() < 1e-5, "{w:?}: {b:?} vs {want:?}");
+        }
     }
 
     /// Software traversal flattens instances: a cutout material's triangles keep TRI_MASKED (any-hit alpha test),

@@ -458,7 +458,10 @@ fn inst_attr(r: Instance, a: TriAttr) -> TriAttr {
     b.n0 = inst_normal(r, a.n0);
     b.n1 = inst_normal(r, a.n1);
     b.n2 = inst_normal(r, a.n2);
-    b.t = vec4<f32>(normalize(inst_vec(r, a.t.xyz)), a.t.w);
+    // 北冥：镜像的实例（线性部分行列式为负）副切线的符号跟着翻，同宿主一侧的 skin::world_tangent：副切线在世界空间叉乘
+    // （cross(N, T) · w），镜像下比实例矩阵乘模型空间的副切线多一个负号；Cycles 在物体空间算再乘法线矩阵（svm_node_normal_map）
+    let mirrored = dot(r.m0.xyz, cross(r.m1.xyz, r.m2.xyz)) < 0.0;
+    b.t = vec4<f32>(normalize(inst_vec(r, a.t.xyz)), select(a.t.w, -a.t.w, mirrored));
     b.x = inst_x(r.info, a.x);
     return b;
 }
