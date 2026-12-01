@@ -51,10 +51,14 @@ function runBuild(filmDir) {
   return spawnSync(process.execPath, [BUILD, filmDir, '--json'], { cwd: ROOT, encoding: 'utf8', timeout: 60_000 });
 }
 
-test('Vite 的 POSIX 模块 ID 匹配 Windows 入口，不匹配同名的别处入口', () => {
+test('Vite 的 POSIX 模块 ID 匹配 Windows 入口（含盘符/目录大小写差异），不匹配同名的别处入口或虚拟模块', () => {
   const entry = String.raw`示例工作区\演示\film\main.js`;
   assert.ok(isFilmEntry('示例工作区/演示/film/main.js', entry));
   assert.ok(!isFilmEntry('示例工作区/演示/other/main.js', entry));
+  const winUpper = 'D:', winLower = 'd:';
+  assert.ok(isFilmEntry(`${winUpper}/Work/Demo/film/main.js`, `${winLower}\\work\\demo\\film\\main.js`));
+  assert.ok(!isFilmEntry(`${winUpper}/Work/Demo/other/main.js`, `${winLower}\\work\\demo\\film\\main.js`));
+  assert.ok(!isFilmEntry('\0rolldown/runtime.js', entry));
 });
 
 test('没有注入资源、缺少任一字体或缺底板，都不能交付离线包', () => {
@@ -109,4 +113,24 @@ test('打包成功时 --json 信封的 outputs 列出单文件 HTML 与体积报
   const actualSizeSha = createHash('sha256').update(fs.readFileSync(path.join(dir, 'out/standalone-size.json'))).digest('hex');
   assert.equal(sizeOut.sha256, actualSizeSha);
   assert.equal(fs.existsSync(path.join(dir, 'out/standalone.tmp')), false);
+});
+
+test('入口目录经符号链接/目录联接或大小写不同的路径别名传入时，仍能命中 main.js 并完成内联打包', t => {
+  const dir = makeFixture(t);
+  const aliasParent = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-standalone-alias-'));
+  t.after(() => fs.rmSync(aliasParent, { recursive: true, force: true }));
+  const aliasDir = path.join(aliasParent, 'film-link');
+  fs.symlinkSync(dir, aliasDir, process.platform === 'win32' ? 'junction' : 'dir');
+
+  const rLink = runBuild(aliasDir);
+  assert.equal(rLink.status, 0, `符号链接/目录联接路径打包失败：\n${rLink.stderr}\n${rLink.stdout}`);
+  assert.equal(JSON.parse(rLink.stdout).ok, true);
+
+  if (process.platform === 'win32') {
+    const toggled = dir.replace(/[A-Za-z]+/g, m => (m === m.toUpperCase() ? m.toLowerCase() : m.toUpperCase()));
+    const altCase = toggled !== dir ? toggled : dir.toUpperCase();
+    const rCase = runBuild(altCase);
+    assert.equal(rCase.status, 0, `大小写不同路径打包失败（${altCase}）：\n${rCase.stderr}\n${rCase.stdout}`);
+    assert.equal(JSON.parse(rCase.stdout).ok, true);
+  }
 });

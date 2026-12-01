@@ -1,5 +1,6 @@
 // 把 WonderX 的网页入口及运行资源打进同一个 HTML。预算按磁盘字节（十进制 MB）核算。
 import { createHash } from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +20,22 @@ function repoRel(p) {
   return r.split(path.sep).join('/');
 }
 
-export const isFilmEntry = (id, entry) => id.replaceAll('\\', '/') === entry.replaceAll('\\', '/');
+// 用操作系统原生 realpath 规整入口路径，避免 Windows 8.3 短路径、目录大小写或符号链接/目录联接导致 Vite 模块 ID 失配
+function canonicalEntryPath(p) {
+  if (typeof p !== 'string' || !p || p.includes('\0')) return '';
+  let resolved = p;
+  if (!/[?#]/.test(p)) {
+    try { resolved = fsSync.realpathSync.native(p); } catch { /* 合成测试路径或不存在文件保留原串 */ }
+  }
+  const posix = resolved.replaceAll('\\', '/');
+  return (process.platform === 'win32' || /^[A-Za-z]:\//.test(posix)) ? posix.toLowerCase() : posix;
+}
+
+export const isFilmEntry = (id, entry) => {
+  const a = canonicalEntryPath(id);
+  const b = canonicalEntryPath(entry);
+  return Boolean(a) && a === b;
+};
 
 export function checkEmbedded(html, embedded) {
   if (!html.includes('window.__WX_ASSETS=') || !embedded.manifest.fonts.length ||
