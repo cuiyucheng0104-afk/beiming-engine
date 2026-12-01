@@ -40,7 +40,7 @@
 
 同名的 `tests/<域>/` 与源码目录里的测试合成一个域，例如 `tests/engine/` 与 `engine/form/form.test.mjs` 都属于 `engine`。旧的 npm 脚本与域的对应：test:routes → `--only ci,production,tools`，test:engine → `--only engine,lab`，test:audio → `--only audio`，test:cases → `--only tools`。旧 `npm test` 里的 routes:check、cases:check 是检查不是测试，现在在 `tools/check-all.mjs` 里。
 
-每个域的 Node 测试由一个 `node --test` 进程运行，Python 测试由一个解释器进程运行，域与域之间按顺序跑。
+每个域的 Node 测试由一个 `node --test` 进程运行，Python 测试默认由一个解释器进程运行；加上 `--parallel` 时，Python 组与 Node 组分成两条流水线同时跑，且多文件 Python 组（如 `audio:python`）会自动按文件分片并发执行（默认上限 4 进程，受 `tests/<域>/suite.json` 的 `concurrency` 约束，默认限制子进程 BLAS 单线程，也可通过 `--py-workers <n>` 显式指定或传 `1` 关闭分片）。域与域之间按顺序跑。
 
 - **Python 模块名**：所在目录有 `__init__.py` 时，按相对仓库根的点分名导入，例如 `engine/audio/test_audio.py` 导入为 `engine.audio.test_audio`，包内的绝对导入照常可用。不是包时，把文件所在目录加进 `sys.path`，用文件名导入。
 - **Python 解释器**：依次用 `--python`、`BEIMING_PY`、`BEIMING_PYTHON`、`PYTHON`、`tools/env/py.mjs`（环境包的统一入口）、仓库 `.venv`、`python3`、`python`、`py -3` 中第一个能跑的。明确指定的优先，`--python` 指向的解释器跑不起来时直接报错，不往下猜。

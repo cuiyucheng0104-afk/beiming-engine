@@ -14,7 +14,8 @@
 //   不发现：cases/、films/ 整个目录；任何一级名为 fixtures、__fixtures__、node_modules、out、__pycache__ 或以点开头的目录。
 //   域：tests/<域>/… → <域>；engine/audio/… → audio（与 audio/、tests/audio/ 同属声音链路）；beiming/api/… → beiming-api；beiming/bench/… → beiming-bench；其余按第一级目录
 //       （engine、lab、audio、tools…），根目录下的文件 → root。同名的 tests/<域>/ 与同名目录里的测试合成一个域。
-// 每个域的 Node 测试由一个 `node --test` 进程运行，Python 测试由一个解释器进程运行；域之间顺序执行。
+// 每个域的 Node 测试由一个 `node --test` 进程运行，Python 测试默认由一个解释器进程运行（加 `--parallel` 或 `--py-workers <n>` 时，
+// 多文件 Python 域按文件分片并发执行，受 `suite.json` 的 `concurrency` 约束）；域之间顺序执行。
 // 与旧的 npm 脚本对应：test:routes → --only ci,production,tools；test:engine → --only engine,lab；test:audio → --only audio；
 //   test:cases → --only tools。旧 `npm test` 里的 routes:check、cases:check 是检查不是测试，在 tools/check-all.mjs 里。
 //
@@ -544,22 +545,122 @@ async function runNodeSuite(s, ctx) {
   };
 }
 
-async function runPythonSuite(s, ctx) {
+const DEFAULT_MAX_PY_WORKERS = 4;
+const BLAS_ENV_KEYS = ['OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS'];
+
+export function pyWorkersFor(s, { parallel = false, pyWorkers = null } = {}) {
+  if (!s?.files || s.files.length <= 1) return 1;
+  const cpus = (typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length) || 2;
+  const explicit = Number.isInteger(pyWorkers) && pyWorkers > 0 ? pyWorkers : null;
+  let want = explicit != null ? explicit : parallel ? Math.max(1, Math.min(DEFAULT_MAX_PY_WORKERS, cpus)) : 1;
+  if (Number.isInteger(s.config?.concurrency) && s.config.concurrency > 0) want = Math.min(want, s.config.concurrency);
+  return Math.max(1, Math.min(s.files.length, want));
+}
+
+function shardedPyEnv(extra) {
+  const base = {};
+  for (const k of BLAS_ENV_KEYS) {
+    if (!process.env[k]) base[k] = '1';
+  }
+  return pythonEnv({ ...base, ...extra });
+}
+
+async function runPythonBatch(files, ctx, { timeoutMs, stderrMode, sharded, label }) {
   const py = ctx.python();
-  const env = pythonEnv({ BEIMING_TEST_FILES: JSON.stringify(s.files.map(f => path.join(ctx.root, f))), BEIMING_TEST_ROOT: ctx.root, BEIMING_TEST_GREP: ctx.grep || '', BEIMING_TEST_SKIP: JSON.stringify(ctx.skipGrep) });
-  const r = await run(py.cmd, [...py.pre, '-c', PY_DRIVER], { cwd: ctx.root, env, timeoutMs: ctx.timeoutMs(s), stdout: 'capture', stderr: ctx.stderrMode });
-  flushBuffered(s, r, ctx);
+  const payload = {
+    BEIMING_TEST_FILES: JSON.stringify(files.map(f => path.join(ctx.root, f))),
+    BEIMING_TEST_ROOT: ctx.root,
+    BEIMING_TEST_GREP: ctx.grep || '',
+    BEIMING_TEST_SKIP: JSON.stringify(ctx.skipGrep),
+  };
+  const env = sharded ? shardedPyEnv(payload) : pythonEnv(payload);
+  const r = await run(py.cmd, [...py.pre, '-c', PY_DRIVER], { cwd: ctx.root, env, timeoutMs, stdout: 'capture', stderr: stderrMode });
   const MARK = '@@BEIMING-UNITTEST@@';
   const mark = r.stdout.lastIndexOf(MARK);
   let res = null;
   if (mark >= 0) { try { res = JSON.parse(r.stdout.slice(mark + MARK.length).split('\n')[0]); } catch { /* 输出被截断 */ } }
   const pre = mark >= 0 ? r.stdout.slice(0, mark) : r.stdout;
-  if (pre.trim()) process.stderr.write(pre);   // 测试自己打到 stdout 的内容，转给人看
   const tests = res?.tests ?? 0, failed = res?.failed ?? 0, skipped = res?.skipped ?? 0, broken = res?.broken ?? 0;
+  const failures = [...(res?.failures || [])];
+  let failCount = failed + broken;
+  const noTests = r.code === 5 && res !== null && tests === 0 && failCount === 0;
+  let code = r.code;
+  if (!r.timedOut && !r.error && !noTests && (res === null || (code !== 0 && failCount === 0))) {
+    const target = files.length === 1 ? files[0] : label;
+    const msg = r.signal
+      ? `Python 测试进程被信号 ${r.signal} 终止`
+      : res === null && code === 0
+        ? 'Python 测试进程未输出测试结果即退出（退出码 0）'
+        : `Python 测试进程异常退出（退出码 ${code}）`;
+    failures.push({ name: target, location: files.length === 1 ? files[0] : null, message: msg, missingModule: null });
+    failCount = Math.max(1, failCount);
+    if (code === 0 || code === null) code = 1;
+  }
   return {
-    code: r.code, timedOut: r.timedOut, leaked: r.leaked, durationMs: r.durationMs, failures: res?.failures || [], spawnError: r.error,
-    noTests: r.code === 5,
-    counts: { tests, pass: Math.max(0, tests - failed - skipped), fail: failed + broken, skipped, todo: 0 },
+    code, signal: r.signal, timedOut: r.timedOut, leaked: r.leaked, durationMs: r.durationMs,
+    failures, spawnError: r.error, noTests, stderr: r.stderr, pre,
+    counts: { tests, pass: Math.max(0, tests - failed - skipped), fail: failCount, skipped, todo: 0 },
+  };
+}
+
+async function runPythonSuite(s, ctx) {
+  const workers = pyWorkersFor(s, { parallel: ctx.parallel, pyWorkers: ctx.pyWorkers });
+  if (workers <= 1) {
+    const r = await runPythonBatch(s.files, ctx, { timeoutMs: ctx.timeoutMs(s), stderrMode: ctx.stderrMode, sharded: false, label: s.id });
+    flushBuffered(s, r, ctx);
+    if (r.pre.trim()) process.stderr.write(r.pre);   // 测试自己打到 stdout 的内容，转给人看
+    return r;
+  }
+  const t0 = Date.now();
+  const deadline = t0 + ctx.timeoutMs(s);
+  // 按文件字节数降序调度，重文件先启动、小文件填尾；结果仍按 s.files 原始索引有序归并
+  const queue = s.files.map((f, idx) => {
+    let size = 0;
+    try { size = fs.statSync(path.join(ctx.root, f)).size; } catch { /* 忽略 */ }
+    return { f, idx, size };
+  }).sort((a, b) => (b.size - a.size) || (a.idx - b.idx));
+  const results = new Array(s.files.length);
+  let cursor = 0;
+  let timedOut = false;
+
+  const worker = async () => {
+    while (cursor < queue.length) {
+      if (ctx.isInterrupted?.() || timedOut) return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) { timedOut = true; return; }
+      const item = queue[cursor++];
+      const res = await runPythonBatch([item.f], ctx, { timeoutMs: remaining, stderrMode: 'capture', sharded: true, label: item.f });
+      results[item.idx] = res;
+      if (res.timedOut) { timedOut = true; return; }
+    }
+  };
+  await Promise.all(Array.from({ length: workers }, () => worker()));
+  if (ctx.isInterrupted?.()) {
+    return { code: null, timedOut: false, leaked: false, durationMs: Date.now() - t0, failures: [], spawnError: null, noTests: false, counts: { tests: 0, pass: 0, fail: 0, skipped: 0, todo: 0 } };
+  }
+
+  const completed = results.filter(Boolean);
+  const allTimedOut = timedOut || completed.some(r => r.timedOut);
+  const stderrAll = completed.map(r => r.stderr).filter(Boolean).join('');
+  if (stderrAll) {
+    if (ctx.stderrMode === 'capture') flushBuffered(s, { stderr: stderrAll }, ctx);
+    else process.stderr.write(stderrAll);
+  }
+  for (const r of completed) if (r.pre && r.pre.trim()) process.stderr.write(r.pre);
+
+  const counts = { tests: 0, pass: 0, fail: 0, skipped: 0, todo: 0 };
+  const failures = [];
+  for (const r of completed) {
+    for (const k of ['tests', 'pass', 'fail', 'skipped', 'todo']) counts[k] += r.counts[k] || 0;
+    failures.push(...r.failures);
+  }
+  const leaked = completed.some(r => r.leaked);
+  const spawnError = completed.find(r => r.spawnError)?.spawnError || null;
+  const noTests = !allTimedOut && !spawnError && completed.length === s.files.length && counts.tests === 0 && completed.every(r => r.noTests);
+  const badShard = completed.find(r => r.code !== 0 && !r.noTests);
+  const code = allTimedOut || spawnError ? null : badShard ? (badShard.code ?? 1) : noTests ? 5 : 0;
+  return {
+    code, timedOut: allTimedOut, leaked, durationMs: Date.now() - t0, failures, spawnError, noTests, counts,
   };
 }
 
@@ -602,7 +703,7 @@ export function missingDependency(failure, kind, deps) {
 
 const SPEC = {
   only: { type: 'list' }, skip: { type: 'list' }, require: { type: 'list' }, 'if-present': { type: 'bool' },
-  list: { type: 'bool' }, parallel: { type: 'bool' }, json: { type: 'bool' }, report: { type: 'string' }, timeout: { type: 'int' }, bail: { type: 'bool' },
+  list: { type: 'bool' }, parallel: { type: 'bool' }, 'py-workers': { type: 'int' }, json: { type: 'bool' }, report: { type: 'string' }, timeout: { type: 'int' }, bail: { type: 'bool' },
   grep: { type: 'string' }, 'skip-grep': { type: 'multi' }, python: { type: 'string' }, root: { type: 'string' }, help: { type: 'bool', short: 'h' },
 };
 
@@ -621,8 +722,9 @@ export const HELP = `北冥仓库 · 测试总入口（npm test）
   --skip-grep <文字>   不跑名字含这段文字的测试（可重复；CI 用它隔离已登记的已知问题，见 tests/ci/README.md）
   --timeout <秒>       每一组的总时限（默认 600；tests/<域>/suite.json 的 timeoutSec 优先于默认值，本参数优先于两者）
   --bail               有一组失败就停，剩下的标为未运行
-  --parallel           Python 组与 Node 组分成两条流水线同时跑（各条里仍按域顺序）：Python 组多是单线程的数值计算，Node 组占满其余核；
-                       每组的输出等它跑完一次性打印，不交错。CI 用它压低墙钟时间，本机默认不开
+  --parallel           Python 组与 Node 组分成两条流水线同时跑，且多文件 Python 组自动按文件分片并发执行（上限 4 进程，
+                       受 suite.json 的 concurrency 约束，默认限制子进程 BLAS 线程为 1）；每组输出等跑完一次性打印，不交错
+  --py-workers <n>     显式指定多文件 Python 组的并发进程数（正整数；受 suite.json 的 concurrency 上限约束；传 1 可关闭分片）
   --python <解释器>    指定 Python（默认依次找 BEIMING_PY、PYTHON、tools/env/py.mjs、.venv、python3、python、py -3）
   --root <目录>        在另一个检出里发现并运行（给 tests/ci 的夹具用）
   --json               stdout 只输出一个 JSON 对象（附录 C2 信封 + summary、suites）；进度在 stderr
@@ -671,12 +773,16 @@ export async function main(argv = process.argv.slice(2)) {
   if (opts.root && !fs.existsSync(path.resolve(opts.root))) { const e = usageError(`--root 指向的目录不存在：${opts.root}`); process.stderr.write(e.message + '\n'); return finish(e.exitCode, {}, e); }
   const root = opts.root ? fs.realpathSync(path.resolve(opts.root)) : ROOT;
   let pyMemo;
+  let interrupted = false;
   const ctx = {
     root, grep: opts.grep, skipGrep: opts['skip-grep'],
     python: () => (pyMemo === undefined ? (pyMemo = resolvePython(root, opts.python)) : pyMemo),
     timeoutMs: s => 1000 * (opts.timeout || s.config.timeoutSec || 600),
     deps: declaredDeps(root),
     stderrMode: opts.parallel ? 'capture' : 'inherit',
+    parallel: opts.parallel,
+    pyWorkers: opts['py-workers'],
+    isInterrupted: () => interrupted,
   };
 
   // 发现与筛选
@@ -757,7 +863,6 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   // 运行
-  let interrupted = false;
   onSignals(code => {
     interrupted = true;
     for (const s of suites) if (s.status === 'pending' || s.status === 'running') s.status = 'not-run';
@@ -770,7 +875,8 @@ export async function main(argv = process.argv.slice(2)) {
     if (s.status !== 'pending') return;
     if (stop) { s.status = 'not-run'; return; }
     s.status = 'running';
-    process.stderr.write(`\n▶ ${s.domain}（${s.kind === 'node' ? 'Node' : 'Python'}，${s.files.length} 个文件）\n`);
+    const pyWorkers = s.kind === 'python' ? pyWorkersFor(s, { parallel: ctx.parallel, pyWorkers: ctx.pyWorkers }) : 1;
+    process.stderr.write(`\n▶ ${s.domain}（${s.kind === 'node' ? 'Node' : 'Python'}，${s.files.length} 个文件${pyWorkers > 1 ? `，${pyWorkers} 进程并发` : ''}）\n`);
     const r = s.kind === 'node' ? await runNodeSuite(s, ctx) : await runPythonSuite(s, ctx);
     if (interrupted) return;
     Object.assign(s, { exitCode: r.code, durationMs: r.durationMs, counts: r.counts, failures: r.failures });
