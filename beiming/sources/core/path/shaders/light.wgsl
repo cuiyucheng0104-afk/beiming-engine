@@ -360,6 +360,25 @@ fn bm_rect_hits(o: vec3<f32>, d: vec3<f32>, t_hit: f32, pdf_b: f32) {
     }
 }
 
+// 北冥：相机射线在 t_hit 之前直接看到的矩形纯光（场景包里 visibleToCamera 的矩形灯：灯记录不带 SHADER_EXCLUDE_CAMERA）。照 Cycles
+// 的 lights_intersect（kernel/light/light.h：相机射线只看 SHADER_EXCLUDE_CAMERA，不查灯光链接与 SHADER_USE_MIS）与
+// integrate_light_forward（kernel/integrator/shade_light.h：相机射线不做多重重要性采样，权重 1，写进颜色与灯所在物体的灯组），
+// 亮度与材质采样打中它时同一个式子（bm_rect_hits）。灯挡不住别的东西，射线照常往前走。返回加进颜色的总和（已夹取）：
+// 积分器把它记进相机直接看到的发光（--signals 的发光信号）。背景对相机不可见时积分器不调它（输出通道契约 5.2）。
+fn bm_rect_camera(o: vec3<f32>, d: vec3<f32>, t_hit: f32) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    for (var i = P.counts2.x; i < P.counts.x; i++) {
+        let li = light_at(i);
+        if (u32(li.pos.w) != 3u || (li.cy.w & SHADER_EXCLUDE_CAMERA) != 0u || all(li.color.rgb <= vec3<f32>(0.0))) { continue; }
+        let r = bm_rect(li);
+        let h = area_light_intersect(o, d, 0.0, t_hit, li.pos.xyz, r.u, r.len_u, r.v, r.len_v, li.dir.xyz, r.invarea);
+        if (!h.hit) { continue; }
+        let e = area_light_eval_from_intersection(o, d, h.t, li.pos.xyz, r.u, r.len_u, r.v, r.len_v, li.dir.xyz, r.invarea);
+        sum += film_add_forward(bm_rect_le(li, r) * e.eval_fac, light_lightgroup(li));
+    }
+    return sum;
+}
+
 // Point / spot light seen from x: punctual intensity x attenuation (unshadowed), direction to the light centre `l`,
 // and a shadow ray toward a point sampled on the light's sphere (soft shadows).
 fn local_light(li: Light, x: vec3<f32>, u: vec2<f32>) -> LS {
@@ -793,6 +812,7 @@ fn env_light(sd: ShadingPoint, o: vec3<f32>) -> vec3<f32> {
 
 // 北冥：灯记录 cy.w（src/scene.rs GpuLight 的 cy）：SHADER_USE_MIS 那一位（位照 Cycles 的 kernel/types.h），低 16 位是灯组槽位
 const SHADER_USE_MIS: u32 = 1u << 28u;
+const SHADER_EXCLUDE_CAMERA: u32 = 1u << 24u;
 const LIGHTGROUP_SLOT_MASK: u32 = 0xffffu;
 
 // 灯光链接：照 Cycles 的 light_link_object_match（kernel/light/light.h:62-78），接收者的集合号那一位在灯的成员掩码（记录的 cy.z）里。
@@ -929,21 +949,28 @@ fn local_atten(li: Light, x: vec3<f32>) -> f32 {
 
 // 直接光里一盏灯的贡献（已乘 BSDF、MIS 权重与可见性，没乘通量）写进颜色与它的灯组：乘通量，照积分器直接光一处的规矩
 // 夹取（上游的亮度夹取；编译开关 sample_clamp 的变体里再照 Cycles 的口径夹），再 film_add_light。照 Cycles 每盏灯单独夹
-// （film/light_passes.h film_write_direct_light 按每条阴影射线夹），灯组与颜色加的是同一个值
-fn film_add_direct(c: vec3<f32>, lightgroup: u32) {
-    var dl = state.throughput * c;
+// （film/light_passes.h film_write_direct_light 按每条阴影射线夹），灯组与颜色加的是同一个值。返回 c 实际进颜色时乘的倍数
+// （夹取都是整体乘一个数，再乘 scale）：--signals 的高光份额与光路通道照它算，与进颜色的是同一份
+fn film_add_direct(c: vec3<f32>, lightgroup: u32, scale: f32) -> f32 {
+    let raw = state.throughput * c;
+    var dl = raw;
     if (state.bounce > 0u && !state.legacy.straight) {
         let lum = luminance(dl);
         if (lum > P.misc.x) { dl *= P.misc.x / lum; }
     }
     @if(sample_clamp) dl = film_clamp_contribution(dl, i32(state.bounce));
+    // 北冥：抽样的补偿（scale：抽一盏本地灯时乘的盏数、light_pick 的份额）在夹取之后乘：夹的是这一盏灯自己的贡献，与逐盏算时
+    // 同一个上限。先乘补偿再夹会把一盏只有上限一半的灯夹到上限、期望只剩上限的 1/盏数
+    dl *= scale;
     film_add_light(dl, state.bounce, lightgroup);
     @if(light_passes) film_lp_shadow(dl, film_lp.lamp_diffuse_weight, film_lp.lamp_glossy_weight);
+    let before = abs(raw.x) + abs(raw.y) + abs(raw.z);
+    return select(0.0, (abs(dl.x) + abs(dl.y) + abs(dl.z)) / before, before > 0.0);
 }
 
 // 材质采样的射线在路上打到的一盏灯（已乘 MIS 权重，没乘通量）写进颜色与它的灯组：乘通量，照积分器路上找到的发光一处的规矩
-// 夹取（弹射数用这一段射线的顶点号减 1，照 Cycles 的 film_write_surface_emission），再 film_add_light。
-fn film_add_forward(c: vec3<f32>, lightgroup: u32) {
+// 夹取（弹射数用这一段射线的顶点号减 1，照 Cycles 的 film_write_surface_emission），再 film_add_light。返回加进颜色的那个值。
+fn film_add_forward(c: vec3<f32>, lightgroup: u32) -> vec3<f32> {
     var e = state.throughput * c;
     if (state.bounce > 1u && !state.legacy.straight) {
         let lum = luminance(e);
@@ -952,6 +979,7 @@ fn film_add_forward(c: vec3<f32>, lightgroup: u32) {
     @if(sample_clamp) e = film_clamp_contribution(e, i32(state.bounce) - 1);
     film_add_light(e, state.bounce, lightgroup);
     @if(light_passes) film_lp_forward(e, false);
+    return e;
 }
 
 // 北冥：参数从 (Surface, Lobes, 视线) 换成着色点。
@@ -1015,16 +1043,30 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
     }
     @if(light_pick) let sum_sun = sum;
     @if(light_pick) let spec_sun = state.legacy.dl_spec;
-    // 照 Cycles 逐盏的灯：先平行光（下标在 P.counts2.x 之前），本地灯不超过 RIS_EXACT 盏时接着算本地灯
+    // 照 Cycles 逐盏的灯：先平行光（下标在 P.counts2.x 之前），本地灯不超过 RIS_EXACT 盏时接着逐盏算本地灯；本地灯更多时
+    // 均匀抽一盏、权重乘本地灯的盏数，同样走下面逐盏的那一路（灯光链接、灯组、
+    // 灯自己的 SHADER_USE_MIS 位都照逐盏的规矩）。原来这时退回上游的 local_lights，三样都丢了。
+    // 抽一盏是期望不变的估计，与 Cycles 的灯光树（kernel/light/tree.h）期望相同、噪声分布不同
+    var want_local = true;
+    @if(light_pick) { want_local = take_local; }
+    let n_local = P.counts.x - P.counts2.x;
     var lamp_end = select(0u, P.counts2.x, ported);
-    var lamp_local = ported && P.counts.x - P.counts2.x <= RIS_EXACT;
-    @if(light_pick) if (!take_local) { lamp_local = false; }
+    let lamp_local = ported && want_local && n_local <= RIS_EXACT;
     if (lamp_local) { lamp_end = P.counts.x; }
     var local_w = 1.0;
     @if(light_pick) { local_w = pick_w; }
+    var lamp_count = lamp_end;
+    var picked = 0u;
+    // （抽灯这一段只在本地灯多于 RIS_EXACT 盏的场景里（场景特性位 F_MANY_LOCAL）：别的场景编译期去掉）
+    if (has(F_MANY_LOCAL) && ported && want_local && !lamp_local && n_local > 0u) {
+        picked = P.counts2.x + min(u32(rng1(rng_sub(rng_legacy(D_LOCAL), 0xfffffffeu)) * f32(n_local)), n_local - 1u);
+        lamp_count = lamp_end + 1u;
+        local_w *= f32(n_local);
+    }
     let receiver = light_receiver_set(sd.object);
     let tri = shadow_tri(sd.object, sd.prim, sd.inst, sd.u, sd.v);
-    for (var i = 0u; i < lamp_end; i++) {
+    for (var k = 0u; k < lamp_count; k++) {
+        let i = select(k, picked, k == lamp_end);
         let li = light_at(i);
         // A light gone black (a moon that has set, the sun at night) costs neither its BSDF nor its shadow ray.
         if (all(li.color.rgb <= vec3<f32>(0.0)) || !light_linked(li, receiver)) { continue; }
@@ -1055,24 +1097,27 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
         if (!(ls.pdf > 0.0)) { continue; }
         let e = surface_shader_bsdf_eval(sd, ls.D, li.cy.w & SHADER_USE_MIS);
         var c = e.sum * (le * (ls.eval_fac / ls.pdf * power_heuristic(ls.pdf, e.pdf)));
-        if (!sun) { c *= local_w; }
+        // 抽样的补偿在夹取之后乘（film_add_direct）；--signals 与光路通道记的份额照样带上它
+        let scale = select(local_w, 1.0, sun);
         if (all(c == vec3<f32>(0.0))) { continue; }
         // 阴影射线：见 shadow_ray，到灯上那一点为止（平行光不设上限）
         let vis = shadow_ray_vis(tri, shadow_ray(tri, sd.P, sd.N, sd.Ng, ls.D, ls.P, sun), li.ext.w >= 0.5, rd_vis);
         if (!any(vis > vec3<f32>(0.0))) { continue; }
         c *= tr3(vis);
-        // （上游 --signals 的高光份额，照 surface_shader_bsdf_eval_legacy 的写法）
+        // （上游 --signals 的高光份额，照 surface_shader_bsdf_eval_legacy 的写法。用进颜色的那一份算：c 乘 film_add_direct 交回的
+        // 夹取与补偿的倍数。拿夹取之前的 c 算，被夹的样本高光份额会大过进颜色的直接光，把漫反射信号吃成 0）
         state.legacy.split_frac = e.glossy / max(e.sum, vec3<f32>(1e-12));
-        state.legacy.dl_spec += c * state.legacy.split_frac;
         @if(light_passes) {
-            lamp_spec += c * state.legacy.split_frac;
             film_lp.lamp_diffuse_weight = film_lp_share(e.diffuse, e.sum);
             film_lp.lamp_glossy_weight = film_lp_share(e.glossy, e.sum);
         }
-        film_add_direct(c, light_lightgroup(li));
+        let kept = film_add_direct(c, light_lightgroup(li), scale);
+        state.legacy.dl_spec += c * kept * state.legacy.split_frac;
+        @if(light_passes) { lamp_spec += c * kept * state.legacy.split_frac; }
     }
-    @if(!light_pick) if (!lamp_local) { sum += local_lights(sd, o, sd.P, false, vec3<f32>(0.0), rng_legacy(D_LOCAL)); }
-    @if(light_pick) if (take_local && !lamp_local) { sum += local_lights(sd, o, sd.P, false, vec3<f32>(0.0), rng_legacy(D_LOCAL)); }
+    // （上游顶替的闭包照旧走上游的本地灯）
+    @if(!light_pick) if (!ported) { sum += local_lights(sd, o, sd.P, false, vec3<f32>(0.0), rng_legacy(D_LOCAL)); }
+    @if(light_pick) if (take_local && !ported) { sum += local_lights(sd, o, sd.P, false, vec3<f32>(0.0), rng_legacy(D_LOCAL)); }
     // Emissive triangles (incl. rect lights)
     // (Rough glass takes emitters from both sides: as a point without a hemisphere does, the samples and `emit_mis`
     // alike. The tree's bound has no two-sided cosine; without one the estimate is the same, its noise a little more.)

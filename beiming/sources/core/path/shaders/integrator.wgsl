@@ -260,7 +260,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         jy = filter_table_read(rand_filter.y, 0);
     }
     let ndc = vec2<f32>((f32(gid.x) + jx) / f32(w) * 2.0 - 1.0, 1.0 - (f32(gid.y) + jy) / f32(h) * 2.0);
-    var d = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (ndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (ndc.y * P.cam_pos.w));
+    let dc = P.cam_fwd.xyz + P.cam_right.xyz * (ndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (ndc.y * P.cam_pos.w);
+    var d = normalize(dc);
+    // 北冥：光线锥的张角取 Cycles 相机光线在这个方向上的紧凑微分（kernel/camera/camera.h 的 camera_sample_perspective：方向往
+    // 右、往上各挪一个像素格，归一化之后与原方向的差，differential_make_compact 取两个长度的平均）。画面中心就是
+    // 2·tan(fovY/2)/高，离开中心变小（约 cos θ 到 cos² θ 之间）；原来一律取中心的值，凹凸的偏移在画面边上大出约一成
+    let px = 2.0 * P.cam_pos.w / lod_height();
+    let cone_a = 0.5 * (length(normalize(dc + P.cam_right.xyz * px) - d) + length(normalize(dc + P.cam_up.xyz * px) - d));
     var o = P.cam_pos.xyz;
     // 北冥：薄透镜（景深），P.cam_right.w 是镜头半径（0 就是针孔，这一段不进）、P.cam_up.w 是对焦距离，怎么从 f 值与传感器
     // 尺寸换来见 src/lib.rs 的 prepare_with_seed。式子照 Cycles 的 camera_sample_perspective（kernel/camera/camera.h 第 75 到
@@ -302,7 +308,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     ray.self_prim = OBJECT_NONE;
     ray.self_inst = NO_INST;
     ray.cone_w = 0.0;
-    ray.cone_a = 2.0 * P.cam_pos.w / lod_height();
+    ray.cone_a = cone_a;
 
     state.legacy.mirror_path = false;
     state.legacy.bm_surf = false;
@@ -410,6 +416,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;
             }
         }
+        // 北冥：相机射线直接看到的矩形纯光（bm_rect_camera，已夹取），同一份进颜色、灯组、光路通道与发光信号 e0。
+        // 背景对相机不可见时一路都不进：输出通道契约 5.2 透明底「只算几何」，只打到灯的样本颜色与不透明度都是 0（交付的预乘
+        // 图可以安全地转直通透明度）。这一处与 Cycles 不同（Cycles 记不透明度 0、颜色是灯面的辐亮度），见 ../STRUCTURES.md
+        // 「与 Cycles、与上游不一样的地方」第 67 条。灯对相机射线照旧透明，灯后面的几何照常算；灯的照明、反射里看到的灯不受影响
+        // 只在有这种灯的场景里（场景特性位 F_RECT_CAMERA）：别的场景编译期去掉，相机射线不逐盏读本地灯
+        if (has(F_RECT_CAMERA) && !LIVE && depth == 0u && P.integrator.background_transparent == 0u) {
+            e0 += bm_rect_camera(ray.P, ray.D, select(hit.t, INF, hit.tri == 0xffffffffu));
+        }
         if (!LIVE && state.legacy.bm_surf) {
             // （遮挡距离 hit.t 是从挪开的起点 ray.P 量的，灯距从着色点本身 mis_origin_P 量。光源采样一侧的阴影射线从挪开的
             // 起点打到灯上那一点为止；这里换成同一条判法：遮挡物离着色点本身的距离是 hit.t 加上两个起点之差在方向上的分量。
@@ -418,7 +432,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if (hit.tri == 0xffffffffu) {
             // 北冥：背景对相机不可见（P.integrator.background_transparent）时，相机射线什么都没打到的样本不透明度与颜色都记 0
-            // （输出通道契约 5.2）：路上已经加进来的雾也不算
+            // （输出通道契约 5.2）：路上已经加进来的雾也不算（相机直视的矩形灯这时本来就没加进来，见上）
             if (depth == 0u && P.integrator.background_transparent != 0u) {
                 film_sample.alpha = 0.0;
                 film_sample.L = vec3<f32>(0.0);
@@ -450,9 +464,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             first_t = hit.t;
             if (has(F_LISTS)) { lt_list_start(sd.P + mv.xyz); }
             // （降噪用的反照率：只发光的面取归一化的发光色，别的照 Cycles 取漫反射类闭包的反照率之和（closure.wgsl 的
-            // surface_shader_denoising_albedo）；法线取闭包用的法线，还是上游的口径。）
+            // surface_shader_denoising_albedo）；法线照 Cycles 取各闭包法线按反照率的加权平均（surface_shader_denoising_normal）。）
             albedo = select(surface_shader_denoising_albedo(sd), sd.emission / max(max(sd.emission.r, max(sd.emission.g, sd.emission.b)), 1e-6), sd.num_closure == 0u);
-            normal = inputs.N;
+            normal = surface_shader_denoising_normal(sd, inputs.N);
             // 北冥：光路通道的三类表面颜色（Cycles 的 surface_shader_diffuse、_glossy、_transmission 乘通量）
             @if(light_passes) film_lp_colors(state.throughput * surface_shader_diffuse(sd), state.throughput * surface_shader_glossy(sd), state.throughput * surface_shader_transmission(sd));
         }

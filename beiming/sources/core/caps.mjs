@@ -30,7 +30,7 @@ export const caps = (version) => ({
   solvers: ['path'],
   channels: 'passes/0.1',
   outputs: {
-    color: { type: 'f32', transfer: 'linear', primaries: 'rec709', note: '场景线性，不降噪的样本均值；分量 R、G、B、A，RGB 已预乘 A；背景对相机不可见时什么都没打到的样本 A 与 RGB 记 0；相机表带 focusDist、fstop 两列时带薄透镜景深（圆形光圈，口径照 Cycles）' },
+    color: { type: 'f32', transfer: 'linear', primaries: 'rec709', note: '场景线性，不降噪的样本均值；分量 R、G、B、A，RGB 已预乘 A；背景对相机不可见时什么都没打到的样本 A 与 RGB 记 0（相机直接看到的可见矩形灯这时也不算，只算几何）；相机表带 focusDist、fstop 两列时带薄透镜景深（圆形光圈，口径照 Cycles）' },
     meta: true,
     depth: { type: 'f32', note: '平面深度，米；辅助样本（sub = 0、针孔、像素中心，一个）；什么都没打到写 1e10' },
     objectId: { type: 'u32', note: '辅助样本打到的实体编号，0 表示没打到；覆盖率另放在同目录的 objectId.coverage.f32（形状相同，f32），层引用只带 id 一个分量' },

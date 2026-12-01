@@ -808,8 +808,10 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> SurfaceEval {
     let mi = bitcast<u32>(a.uv.w);
     let m = material_at(mi);
     let front = dot(ng, d) < 0.0;
-    if (!front) { ng = -ng; }
-    if (dot(n, ng) < 0.0) { n = -n; }
+    // 北冥：翻面的判据同 shader_setup_from_hit，照 Cycles（kernel/geom/shader_data.h 的 shader_setup_from_ray：背面命中时
+    // Ng、N 一起取反，不另把 N 拧到与 Ng 同侧）。原来上游再按 dot(n, ng) 把着色法线翻到几何法线一侧，角法线与绕序定的正面
+    // 相反的单面板子（自定义法线）就被照亮了，Cycles 那里是暗的
+    if (!front) { ng = -ng; n = -n; }
     let p = o + d * h.t;
 
     let uv = mesh_uv(a, m, h.u, h.v);
@@ -842,14 +844,21 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> SurfaceEval {
     s.anim = P.time.x - object_at(object_of(a) * OBJECT_STRIDE + 1u).w < 0.5;
     // Detail that only matters where it is seen directly or in mirror-like reflections (puddles, glass, chrome).
     let near = state.bounce == 0u || state.legacy.mirror_path;
-    if (has(F_TEX) && m.tex0.y >= 0 && near) {
+    // 北冥：法线贴图不看 near，每次弹射都算：Cycles 每次求材质都过法线贴图节点（kernel/svm/tex_coord.h 的 svm_node_normal_map，
+    // 不读弹射次数）。上游只在相机与镜面路径上算，粗糙度 0.3 以上的反射与漫反射弹射看到的是平的面
+    // 切线框用没翻面的法线建、求完再整体翻面：照 Cycles 的 svm_node_normal_map（「the normal is already inverted, which is too soon
+    // for the math here」：背面命中先把法线翻回来，拼出法线之后 is_backfacing 时整个取反）。拿翻过面的法线建框，副切线跟着反了、
+    // 切线没反，背面上沿切线（红通道）的凹凸就反了
+    if (has(F_TEX) && m.tex0.y >= 0) {
         let tn = tex(m.tex0.y, uv, lod).xyz * 2.0 - 1.0;
-        let tp = a.t.xyz - n * dot(n, a.t.xyz);
+        let side = select(-1.0, 1.0, front);
+        let n0 = n * side;
+        let tp = a.t.xyz - n0 * dot(n0, a.t.xyz);
         if (dot(tp, tp) > 1e-12) {
             let t = normalize(tp);
-            let b = cross(n, t) * a.t.w;
-            let pn = t * (tn.x * m.params.w) + b * (tn.y * m.params.w) + n * tn.z;
-            if (dot(pn, pn) > 1e-12 && dot(pn, ng) > 0.0) { n = normalize_unbiased(pn); }
+            let b = cross(n0, t) * a.t.w;
+            let pn = t * (tn.x * m.params.w) + b * (tn.y * m.params.w) + n0 * tn.z;
+            if (dot(pn, pn) > 1e-12 && dot(pn, ng * side) > 0.0) { n = normalize_unbiased(pn) * side; }
         }
     }
     if (has(F_FUNC) && m.tex1.w > 0) {

@@ -28,7 +28,7 @@ await s.close(); await src.stop();
 - 装载之前的判定（宿主、作者模式、锁、卡、资产、叠加层）与 three 帧源共用 `../three/plan.mjs` 的 `planOpen`；卡、资产、叠加层这个帧源都没接，带着来报 `contract.unsupported-input`。
 - 层写在 `env.workspace/r<会话内序号>-f<帧号>/` 下，文件名与格式见 [path/README.md](path/README.md)「读场景包」；同目录另有一张 `preview.png`。
 - 尺寸是镜头输入的 `output.size` 乘生效的缩放再四舍五入；采样数、缩放的取值次序：这次调用 → 镜头条目的 `tiers` → 能力声明。
-- 高光的能量补偿：帧源发给内核的请求不带预设覆盖，用的是内核默认预设（`path/presets/cinematic.json`）的 `energyCompensation: 0`，也就是单次散射的 GGX。Blender 的原理化 BSDF 默认是多重散射 GGX，所以同一个场景包经帧源出的粗糙高光比 Cycles 暗：Cycles 自己的金属白炉读数里，单次散射在粗糙度 0.5 时是多重散射的 0.89 倍，粗糙度 1.0 时是 0.37 倍（`chassis/cycles-furnace-metal.json`）。对拍脚本各自带 `energyCompensation: 1` 的覆盖（[path/README.md](path/README.md)「读场景包」）；帧源还没有接这个开关。
+- 高光的能量补偿：场景包一律开（多重散射 GGX，Blender 原理化 BSDF 的默认分布），内核读场景包时写进场景设置（`path/src/pack.rs` 的 `world_at`），帧源与命令行都一样；预设 `path/presets/cinematic.json` 自己的 `energyCompensation: 0` 只对场景脚本那一路。请求或命令行的 `--override` 在它之后合并，要单次散射时照旧能改回 0。开之前粗糙高光比 Cycles 暗：方块实渲对照粗糙度 1.0 的金属暗 54%、0.5 的暗 11%，平涂漫反射的颜色暗 0.7%（电介质高光那一层的反照率跟着分布变），开了之后都在万分之几以内（`../blender/core-parity.test.mjs`）。
 
 ## 出了哪些通道，没出哪些
 
@@ -49,7 +49,7 @@ await s.close(); await src.stop();
 - **能力表** `node-caps.json`：编译器只认这张表。`supported` 的节点照表里的 `emit` 编；`unsupported` 的节点、选项里列为不支持的取值、还不能接节点的输出，编译时报 `contract.unsupported-input`，说明里写材质名与节点的 `id`；表里没有的节点类型报 `contract.unknown-node`。不会退回默认材质接着渲。
 - **已支持**：`math`（17 种运算）、`map_range`（浮点；线性、平滑阶梯、更平滑阶梯）、`mix`（MixRGB 的 MIX）、`mix_float`、`mix_vector`、`mix_color`（新版 Mix 的浮点、向量（系数一个数）、颜色（MIX），能力表按 `blenderDataType` 分三项登记；颜色那种与 MixRGB 调同一个函数，MixRGB 总夹系数）、`separate_xyz`、`combine_xyz`、`ambient_occlusion`、`bevel`；`texture_coordinate`（只有 Object 输出）、`mapping`（POINT）、`noise_texture`（3D、fBM，Fac 输出）、`rgb_ramp`（线性、RGB、两个色标）、`vector_math`（乘、长度）、`camera`（View Distance）、`bump`（Normal 输入不接，滤波宽度只收常数）。
 - **只收常数的输入**：能力表里输入的定义写成 `{ "type": …, "constantOnly": 原因 }` 时，这个输入接线就报 `contract.unsupported-input`（凹凸的滤波宽度）。编译器与 Blender 导出器都只从这里读这条规则。
-- **凹凸与坐标**：凹凸照 Cycles 建图的做法把高度在着色点与偏一点的两处各求一遍，偏多少是坐标对屏幕的偏导乘滤波宽度。偏导用光线锥在命中处的宽度当 Cycles 的紧凑微分，沿几何法线展开；相机光线在画面中心与 Cycles 的相同，离开中心略有差别（Cycles 用的是每个像素实际的方向差）。物体坐标用放置三角形的实例记录的逆变换。摊平成世界空间三角形的实例没有实例记录：发光材质在建场景时摊平，软件求交在渲染前把全部实例摊平。这两种情形下，用了物体坐标的图落在矩阵不是单位阵的实例上时报 `contract.unsupported-input`（前一种建场景时报，后一种渲染前报），不悄悄算成世界坐标。开快门时每个时刻的场景照那一刻插值后的实例矩阵建，这两条检查对每个时刻各做一遍；硬件求交下每个时刻用那一刻的实例记录，物体坐标跟着快门里移动的实例走。
+- **凹凸与坐标**：凹凸照 Cycles 建图的做法把高度在着色点与偏一点的两处各求一遍，偏多少是坐标对屏幕的偏导乘滤波宽度。偏导用光线锥在命中处的宽度当 Cycles 的紧凑微分，沿几何法线展开；相机光线的张角照 Cycles 逐像素取（这个方向往右、往上各挪一个像素格的方向差，`integrator.wgsl` 的 `main`）。凹凸让法线偏转的幅度实测仍比 Cycles 大约 8%（画面中心也是，不来自张角），原因还没查到。物体坐标用放置三角形的实例记录的逆变换。摊平成世界空间三角形的实例没有实例记录：发光材质在建场景时摊平，软件求交在渲染前把全部实例摊平。这两种情形下，用了物体坐标的图落在矩阵不是单位阵的实例上时报 `contract.unsupported-input`（前一种建场景时报，后一种渲染前报），不悄悄算成世界坐标。开快门时每个时刻的场景照那一刻插值后的实例矩阵建，这两条检查对每个时刻各做一遍；硬件求交下每个时刻用那一刻的实例记录，物体坐标跟着快门里移动的实例走。
 - **登记为不支持**（实际工程里出现过、还没做的，与没出现过、场景包也没有对应数据的）：见能力表里各项的 `reason`。
 - **确定性**：同一张图编出的文本逐字节相同，与节点在数组里的次序、`id` 的名字无关；函数体相同的材质共用一个函数。
 - **上限**：编译不靠调用栈的深度（显式的栈），一个材质的节点图最多 256 个节点、最长连线链 64 个节点、编出的代码 64 KiB（能力表的 `limits`），超过报 `contract.unsupported-input` 并写明材质。
@@ -117,7 +117,7 @@ await s.close(); await src.stop();
 node beiming/sources/core/probe.mjs [--out 报告.json] [--machine 名字]   # 退出码 0 七项都过，4 有一项不过
 ```
 
-- 七项用的场景、读数名与门限和 three、blender 两个帧源的探针相同，量法写在 `probe.mjs` 文件头。差别：相机约定少了转台摆臂的变换先后（只比 8 个锚点）；转台快门角是 0；用 draft 档；场景包的材质还没有发光闭包，灰阶的色块写成对相机可见的矩形面光。
+- 七项用的场景、读数名与门限和 three、blender 两个帧源的探针相同，量法写在 `probe.mjs` 文件头。差别：相机约定少了转台摆臂的变换先后（只比 8 个锚点）；转台快门角是 0；用 draft 档；灰阶的色块写成自发光的平板（底色黑、金属度 1）。
 - 确定性：能力声明写 `hash-same-machine`。依据：苹果 M5 Pro（Metal）与 RTX 5090（Vulkan）两台机器上，转台第 0、12、24、36、48 帧顺序渲、同一会话再渲一遍、另起帧源乱序渲，颜色层与法线层逐字节相同；两份从 Blender 导出的场景包同一帧渲两遍，颜色、深度、编号、覆盖率、法线层逐字节相同（苹果显卡上量的）。跨机器不比。
 - 场景包同帧两遍（`chassis/rerender.mjs`，记录在 `chassis/rerender/`，用法见 path/README.md「场景包同帧两遍」）：两份从 Blender 导出的包（03B 零件 L-1 第 12 帧、03 头部第 0 帧，两台机器上包的内容摘要相同），1280×720、每像素 256 个采样、内核种子 0，软件与硬件求交各两个独立进程，苹果 M5 Pro（Metal）与 RTX 5090（Linux，Vulkan）上八组都逐位相同（每个通道文件、降噪之后的线性颜色、PNG），出层转 EXR 的往返也逐位相同。跨机器颜色与深度不同（物体编号在零件包上相同、在头部包上也不同）。回归基线里苹果显卡的硬件求交有 3 个上游的程序化阴影场景两遍不同，这两份场景包上没有出现。
 - 与 Cycles 逐样本对不上的一处已知偏离：直接光每盏灯各采一次，Cycles 按灯光树每个着色点挑一盏。期望相同、噪声更小，但分灯组层的暗部噪声形态不同（这里是密集的微小值，Cycles 是稀疏的亮点），条文见 `path/STRUCTURES.md`「与 Cycles、与上游不一样的地方」第 11 条。

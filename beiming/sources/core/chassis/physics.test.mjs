@@ -1,0 +1,272 @@
+// 北冥 · physics.mjs 的几项读数（法线贴图、实例镜像），外加场景包里的零法线。要编好的渲染程序与显卡，
+// physics.mjs 那几项另要上游的缓存（out/chassis/upstream-*）；缺了跳过并写明原因。BEIMING_CHASSIS_E2E=1 时现编、渲不出来算失败。
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import process from 'node:process';
+import { test } from 'node:test';
+import { PRESETS, ensureUpstream } from './build.mjs';
+import { render, renderer } from './glow.mjs';
+import { measure } from './physics.mjs';
+import { symmetricPack, writePack } from './scenepack.mjs';
+
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-physics-'));
+process.on('exit', () => fs.rmSync(TMP, { recursive: true, force: true }));
+
+function upstream(t) {
+  try {
+    ensureUpstream({ allowFetch: false });
+    return true;
+  } catch (e) {
+    if (process.env.BEIMING_CHASSIS_E2E === '1') throw e;
+    t.skip(`没有上游的缓存：${e.message}`);
+    return false;
+  }
+}
+
+for (const [name, tol, why] of [
+  ['tangentMirror', 1e-3, '带切线的模型镜像之后法线贴图沿 V 的凹凸反相（修之前 2.14）'],
+  ['mirror', 1e-3, '同一网格的镜像实例'],
+  ['backface', 2e-3, '双面板子的背面，法线贴图沿切线的凹凸反了（修之前 0.468）'],
+  ['reflection', 0.01, '粗糙反射里看不到法线贴图（修之前 0.999 对 0.941）'],
+]) {
+  test(`物理读数 ${name}：${why}`, { timeout: 900_000 }, async (t) => {
+    const bin = renderer(t);
+    if (!bin || !upstream(t)) return;
+    for (const sw of [false, true]) {
+      const r = (await measure(bin, [name], { env: sw ? { THREERT_HWRT: '0' } : {} }))[name];
+      t.diagnostic(`${sw ? '软件' : '默认'}求交，${r.note}：${r.got.mean.toFixed(5)} ± ${r.got.se.toExponential(2)}，标准答案 ${r.want.mean.toFixed(5)}（${r.adapter}）`);
+      assert.ok(Math.abs(r.got.mean - r.want.mean) <= tol, `${name}：${r.got.mean} 对 ${r.want.mean}，差超过 ${tol}`);
+    }
+  });
+}
+
+// 场景包里的零法线：同一块斜板，一份角法线照写（面法线），一份把前三个顶点的法线写成 0。读入时零法线退成面法线
+// （scene.rs 的 append_arrays），两份画面要相同；零向量先过了 Cycles 的法线编码就成了约 +Z，那个三角形的明暗就变了。
+// 斜板原件与镜像件都在画面里（symmetricPack），镜像件走共用网格那一路。
+test('场景包的零角法线退成面法线：与照写面法线的包画面相同', { timeout: 300_000 }, (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const spec = symmetricPack();
+  const zeroed = { ...spec, meshes: spec.meshes.map(m => ({ ...m, normals: m.normals.map((v, i) => (i < 9 ? 0 : v)) })) };
+  const [a, b] = [spec, zeroed].map((s, k) => {
+    const dir = path.join(TMP, `zero${k}`);
+    writePack(path.join(dir, 'pack'), s);
+    return render(t, bin, path.join(dir, 'pack'), dir, { width: 96, height: 64, spp: 64, seed: 3 });
+  });
+  if (!a || !b) return;
+  // 同一个种子：法线只差编码的舍入，个别像素的随机分支会走得不一样，所以比整幅的均值（修之前差 2.3%，修之后 7e-6）
+  const mean = r => r.reduce((s, v) => s + v, 0) / r.length;
+  const [ma, mb] = [mean(a.r), mean(b.r)];
+  t.diagnostic(`整幅均值：照写 ${ma.toFixed(6)}，零法线 ${mb.toFixed(6)}`);
+  assert.ok(ma > 0, '画面全黑，判不了');
+  assert.ok(Math.abs(mb / ma - 1) <= 2e-4, `零法线没有退成面法线：整幅均值 ${mb} 对 ${ma}`);
+});
+
+// ------------------------------------------------------------------------------------------------ 矩形灯与夹取（场景包，不靠参考渲染器）
+
+const FLIP = (x, y, z) => [1, 0, 0, 0, 0, -1, 0, 0, 0, 0, -1, 0, x, y, z, 1]; // 绕 x 转半圈：面光朝 +Z（朝相机）
+const HIDDEN = [...Array(15).fill(0), 1];
+/** 相机在原点朝 −Z、fovY 0.6；一块 z = −3 的 8 m 见方墙（wall 为假时这一行矩阵是 0，不画；材质默认灰色漫反射）；floor 为真时
+ *  同一块板另放一行当地面（y = −0.8、朝上，画面下半），墙上就有经地面来的间接光；lights 照写 */
+function lampPack({ wall = true, floor = false, worldVisible = true, material = { baseColor: [0.5, 0.5, 0.5], metallic: 0, roughness: 1 }, lights }) {
+  const rows = floor ? [[0, 0, 1, 0], [0, 0, 2, 0]] : [[0, 0, 1, 0]];
+  const plate = { name: 'wall', positions: [-4, -4, 0, 4, -4, 0, 4, 4, 0, -4, 4, 0], normals: Array(4).fill([0, 0, 1]).flat(), indices: [0, 1, 2, 0, 2, 3] };
+  return {
+    manifest: {
+      format: 'scene-pack/0.1', id: 'pack:chassis-lamps@1', units: { meter: 1, up: 'Y', hand: 'right' },
+      geometry: { file: 'geometry.glb', meshes: [{ name: 'wall', tris: 2, attrs: ['position', 'cornerNormal'] }] },
+      instances: { file: 'instances.u32', shape: [rows.length, 4], names: ['wall', 'floor'].slice(0, rows.length), class: rows.map(() => 'part') },
+      materials: [{ name: 'wall', closure: 'surface', params: material }],
+      lights: lights.map(l => l.light),
+      world: { color: [0, 0, 0], visibleToCamera: worldVisible },
+      camera: { type: 'persp', near: 0.05, far: 50 },
+      frames: {
+        count: 1,
+        instances: { file: 'frames/instances.f32', shape: [1, rows.length, 16], fields: ['mat16'] },
+        camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+        lights: { file: 'frames/lights.f32', shape: [1, lights.length, 16], fields: ['mat16'] },
+      },
+      source: { exporter: 'chassis/physics@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+    },
+    meshes: [plate], rows,
+    tables: { instances: [...(wall ? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -3, 1] : HIDDEN), ...(floor ? [1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0, -0.8, -2.5, 1] : [])], camera: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.6], lights: lights.flatMap(l => l.mat) },
+  };
+}
+
+const [LW, LH] = [64, 48];
+const LIGHT_PATHS = ['diffuse', 'glossy', 'transmission'];
+/** render-pack 出层，读回画面中心 6×6 像素的平均：color（RGBA）、各灯组（RGB），signals 给了时另读 --signals 的三层；
+ *  lightPaths 给了时另读光路通道，并按 Cycles 的合成式（Σ 三类（直接 + 间接）× 表面颜色 + 自发光 + 背景）逐像素重组，记 rebuilt。
+ *  sw 为真时强制软件求交，否则用默认的（显卡开得起来就是硬件求交） */
+function renderCenter(t, bin, spec, name, { spp = 256, seed = 1, args = [], groups = [], signals = false, lightPaths = false, sw = false } = {}) {
+  const dir = path.join(TMP, name);
+  writePack(path.join(dir, 'pack'), spec);
+  const env = { ...process.env, THREERT_SEED: String(seed) };
+  delete env.THREERT_HWRT;
+  if (sw) env.THREERT_HWRT = '0';
+  const r = spawnSync(bin, ['render-pack', path.join(dir, 'pack'), '--frame', '0', '-o', path.join(dir, 'o.png'), '--spp', String(spp), '--width', String(LW), '--height', String(LH), '--no-denoise', '--passes', dir, '--presets', PRESETS, ...(signals ? ['--signals', path.join(dir, 'sig')] : []), ...(lightPaths ? ['--light-paths'] : []), ...args], { encoding: 'utf8', env });
+  if (r.status !== 0) {
+    if (process.env.BEIMING_CHASSIS_E2E !== '1') { t.skip(`渲不出来（多半是没有显卡）：${r.stderr.trim().split('\n').at(-1)}`); return null; }
+    assert.fail(r.stderr);
+  }
+  const mean = (file, k) => {
+    const b = fs.readFileSync(file), v = new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4), s = Array(k).fill(0);
+    for (let y = LH / 2 - 3; y < LH / 2 + 3; y++) for (let x = LW / 2 - 3; x < LW / 2 + 3; x++) for (let c = 0; c < k; c++) s[c] += v[(y * LW + x) * k + c] / 36;
+    return s;
+  };
+  const full = (() => { const b = fs.readFileSync(path.join(dir, 'color.f32')); return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4); })();
+  // 全幅：不透明度 0 而颜色不是 0 的像素数（透明底的输出里不许有）
+  let alphaZeroLit = 0;
+  for (let i = 0; i < full.length; i += 4) if (full[i + 3] === 0 && (full[i] !== 0 || full[i + 1] !== 0 || full[i + 2] !== 0)) alphaZeroLit++;
+  const out = { alphaZeroLit, color: mean(path.join(dir, 'color.f32'), 4), groups: Object.fromEntries(groups.map(g => [g, mean(path.join(dir, `lightgroup-${g}.f32`), 3)])) };
+  if (signals) for (const s of ['diffuse', 'specular', 'emission']) out[s] = mean(path.join(dir, `sig-${s}.raw`), 3);
+  if (lightPaths) {
+    const read = f => { const b = fs.readFileSync(path.join(dir, f)); return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4); };
+    const layers = Object.fromEntries([...LIGHT_PATHS.flatMap(k => [`${k}Direct`, `${k}Indirect`, `${k}Color`]), 'emission', 'environment'].map(n => [n, read(`${n}.f32`)]));
+    const rebuilt = Array(3).fill(0);
+    for (let y = LH / 2 - 3; y < LH / 2 + 3; y++) {
+      for (let x = LW / 2 - 3; x < LW / 2 + 3; x++) {
+        const i = (y * LW + x) * 3;
+        for (let c = 0; c < 3; c++) rebuilt[c] += (LIGHT_PATHS.reduce((s, k) => s + (layers[`${k}Direct`][i + c] + layers[`${k}Indirect`][i + c]) * layers[`${k}Color`][i + c], 0) + layers.emission[i + c] + layers.environment[i + c]) / 36;
+      }
+    }
+    out.rebuilt = rebuilt;
+    out.diffuseIndirect = mean(path.join(dir, 'diffuseIndirect.f32'), 3);
+  }
+  return out;
+}
+const near = (a, b, tol) => Math.abs(a - b) <= tol;
+// 正对相机的可见矩形灯：0.6 × 0.4 m、在 z = −2，辐亮度 L（功率 π·宽·高·L），组名 panel
+const L = 2;
+const PANEL = { light: { name: 'panel', type: 'area-rect', size: [0.6, 0.4], watts: Math.PI * 0.24 * L, color: [1, 1, 1], visibleToCamera: true }, mat: FLIP(0, 0, -2) };
+
+// 透明底上相机直接看到的可见矩形灯：照输出通道契约 5.2「只算几何」，不进任何一路（与 Cycles 不同，Cycles 记不透明度 0、颜色 2，
+// 见 path/STRUCTURES.md「与 Cycles、与上游不一样的地方」第 67 条）
+test('透明底上相机直视可见矩形灯：颜色、不透明度、灯组、发光信号都是 0，全幅没有不透明度 0 而颜色非 0 的像素', { timeout: 300_000 }, (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const got = renderCenter(t, bin, lampPack({ wall: false, worldVisible: false, lights: [PANEL] }), 'transparent', { spp: 16, groups: ['panel'], signals: true });
+  if (!got) return;
+  t.diagnostic(`颜色 ${got.color.map(v => v.toFixed(4))}，灯组 ${got.groups.panel.map(v => v.toFixed(4))}，发光信号 ${got.emission[0].toFixed(4)}，全幅不透明度 0 而有颜色的像素 ${got.alphaZeroLit}`);
+  for (let c = 0; c < 4; c++) assert.equal(got.color[c], 0, `颜色第 ${c} 分量 ${got.color[c]}`);
+  for (let c = 0; c < 3; c++) assert.equal(got.groups.panel[c], 0, `灯组 ${got.groups.panel[c]}`);
+  assert.equal(got.emission[0], 0, `发光信号 ${got.emission[0]}`);
+  assert.equal(got.alphaZeroLit, 0);
+});
+
+// 灯后面有几何：灯朝相机发光、照不到它后面的墙（墙由一盏相机看不见的点光照着）。透明底下墙的颜色与不透明度和没有这盏可见灯时一样
+test('透明底上可见矩形灯后面的几何：颜色与不透明度和没有这盏灯时相同', { timeout: 300_000 }, (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const fill = { light: { name: 'fill', type: 'point', watts: 40, color: [1, 1, 1], visibleToCamera: false }, mat: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, -1, 1] };
+  const a = renderCenter(t, bin, lampPack({ worldVisible: false, lights: [fill] }), 'behind-without', { spp: 64 });
+  if (!a) return;
+  const b = renderCenter(t, bin, lampPack({ worldVisible: false, lights: [fill, PANEL] }), 'behind-with', { spp: 64 });
+  t.diagnostic(`没有灯 ${a.color.map(v => v.toFixed(5))}，有灯 ${b.color.map(v => v.toFixed(5))}；全幅不透明度 0 而有颜色的像素 ${b.alphaZeroLit}`);
+  assert.ok(a.color[0] > 0 && near(a.color[3], 1, 1e-5), '墙没照亮或没挡住画面中心，判不了');
+  for (let c = 0; c < 4; c++) assert.ok(near(b.color[c], a.color[c], 1e-5 * Math.max(a.color[c], 1)), `第 ${c} 分量：有灯 ${b.color[c]}，没有灯 ${a.color[c]}`);
+  assert.equal(b.alphaZeroLit, 0);
+});
+
+// 有不透明背景时照 Cycles：直视的灯进颜色、灯组、发光信号与光路通道（emission），各路之和等于颜色
+test('不透明背景上相机直视可见矩形灯：进颜色与各路，各路之和等于颜色', { timeout: 300_000 }, (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const got = renderCenter(t, bin, lampPack({ wall: false, lights: [PANEL] }), 'opaque', { spp: 16, groups: ['panel'], signals: true, lightPaths: true });
+  if (!got) return;
+  const sig = got.diffuse[0] + got.specular[0] + got.emission[0];
+  t.diagnostic(`颜色 ${got.color.map(v => v.toFixed(4))}，灯组 ${got.groups.panel[0].toFixed(4)}，信号之和 ${sig.toFixed(4)}（发光 ${got.emission[0].toFixed(4)}），光路重组 ${got.rebuilt[0].toFixed(4)}`);
+  for (let c = 0; c < 3; c++) {
+    assert.ok(near(got.color[c], L, 1e-3 * L), `颜色 ${got.color[c]} 不是灯面的 ${L}`);
+    assert.ok(near(got.groups.panel[c], got.color[c], 1e-5), `灯组 ${got.groups.panel[c]}`);
+    assert.ok(near(got.rebuilt[c], got.color[c], 1e-4 * L), `光路重组 ${got.rebuilt[c]}`);
+  }
+  assert.ok(near(got.color[3], 1, 1e-5), `不透明度 ${got.color[3]}`);
+  assert.ok(near(got.emission[0], got.color[0], 1e-4 * L) && near(sig, got.color[0], 1e-4 * L), `发光信号 ${got.emission[0]}，信号之和 ${sig}`);
+});
+
+test('--signals：相机直接看到的可见矩形灯进发光信号，不混进漫反射信号', { timeout: 300_000 }, (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const got = renderCenter(t, bin, lampPack({ lights: [PANEL] }), 'signals', { spp: 64, groups: ['panel'], signals: true });
+  if (!got) return;
+  t.diagnostic(`颜色 ${got.color[0].toFixed(4)}，发光信号 ${got.emission[0].toFixed(4)}，漫反射信号 ${got.diffuse[0].toFixed(4)}`);
+  // 灯面后面的墙也被这盏灯照（灯朝相机、背后不发光，墙只有它的间接光，很小）；修之前发光信号 0、漫反射信号约 2
+  assert.ok(near(got.emission[0], L, 2e-3 * L), `发光信号 ${got.emission[0]}`);
+  assert.ok(got.diffuse[0] < 0.01 * L, `漫反射信号 ${got.diffuse[0]}`);
+});
+
+// 9 盏点光（多于 8 盏：每个着色点均匀抽一盏、乘 9）照灰墙，各自一个灯组。直接光的夹取上限取一盏灯贡献的 2 倍：每盏灯自己都在上限以内，
+// 夹了与不夹的期望相同；先乘 9 再夹，每次都被夹到上限，只剩不夹时的约 2/9
+test('多于 8 盏本地灯时，直接光夹取按一盏灯的贡献夹、再乘抽灯的补偿', { timeout: 300_000 }, (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const names = Array.from({ length: 9 }, (_, k) => `l${k}`);
+  const lights = names.map((name, k) => {
+    const a = (2 * Math.PI * k) / 9;
+    return { light: { name, type: 'point', watts: 20, color: [1, 1, 1], visibleToCamera: false }, mat: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.5 * Math.cos(a), 0.5 * Math.sin(a), -1.5, 1] };
+  });
+  const spec = lampPack({ lights });
+  const free = renderCenter(t, bin, spec, 'clamp-free', { groups: names });
+  if (!free) return;
+  const one = Math.max(...names.map(n => free.groups[n][0]));
+  const limit = 2 * one;
+  const clamped = renderCenter(t, bin, spec, 'clamp-on', { groups: names, args: ['--clamp-direct', String(limit)] });
+  const sum = names.reduce((s, n) => s + clamped.groups[n][0], 0);
+  t.diagnostic(`不夹 ${free.color[0].toFixed(5)}，一盏灯最多 ${one.toFixed(5)}，上限 ${limit.toFixed(5)}，夹了 ${clamped.color[0].toFixed(5)}，灯组之和 ${sum.toFixed(5)}`);
+  assert.ok(free.color[0] > 0, '画面全黑，判不了');
+  // 抽灯的噪声：256 个样本、9 盏里抽一盏，6×6 像素的均值标准误约 1%
+  assert.ok(near(clamped.color[0], free.color[0], 0.03 * free.color[0]), `夹了 ${clamped.color[0]}，不夹 ${free.color[0]}`);
+  assert.ok(near(sum, clamped.color[0], 1e-4 * clamped.color[0]), `灯组之和 ${sum} 与颜色 ${clamped.color[0]} 不同`);
+});
+
+// 间接光的上限：比墙上一盏灯经地面来的间接贡献小（量过：8 盏不夹时墙上间接漫反射 0.344，这个上限下 0.132），夹得到大部分样本
+const INDIRECT_LIMIT = 0.02;
+const NINE = Array.from({ length: 9 }, (_, k) => `l${k}`);
+/** 9 盏点光（多于 8 盏：均匀抽一盏、乘 9）围成一圈在墙前；off 里列的那几盏功率 0（照样算在盏数里） */
+const nineLights = (off = []) => NINE.map((name, k) => {
+  const a = (2 * Math.PI * k) / 9;
+  return { light: { name, type: 'point', watts: off.includes(k) ? 0 : 20, color: [1, 1, 1], visibleToCamera: false }, mat: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.5 * Math.cos(a), 0.5 * Math.sin(a), -1.5, 1] };
+});
+
+// 漫反射加高光的墙（粗糙度 0.15）、9 盏灯、直接光的上限压得很低（每个样本都被夹）、开 --signals：夹取是整体乘一个数，高光信号占颜色的
+// 份额要与不夹时一样，三路加起来是颜色。修之前高光信号拿夹取之前的值算：份额 2.2% 变成 20.6%，高光再强一些漫反射信号就被吃成 0
+for (const sw of [false, true]) {
+  test(`多于 8 盏本地灯、开直接光夹取时，--signals 的高光份额用夹过的那一份（${sw ? '软件' : '默认'}求交）`, { timeout: 300_000 }, (t) => {
+    const bin = renderer(t);
+    if (!bin) return;
+    const spec = lampPack({ material: { baseColor: [0.5, 0.5, 0.5], metallic: 0, roughness: 0.15 }, lights: nineLights() });
+    const free = renderCenter(t, bin, spec, `signals-free-${sw}`, { spp: 64, signals: true, sw });
+    if (!free) return;
+    const got = renderCenter(t, bin, spec, `signals-clamp-${sw}`, { spp: 64, signals: true, sw, args: ['--clamp-direct', '0.01'] });
+    const sum = got.diffuse[0] + got.specular[0] + got.emission[0];
+    const [share, shareFree] = [got.specular[0] / got.color[0], free.specular[0] / free.color[0]];
+    t.diagnostic(`夹了：颜色 ${got.color[0].toFixed(5)} = 漫反射 ${got.diffuse[0].toFixed(5)} + 高光 ${got.specular[0].toFixed(5)} + 发光 ${got.emission[0].toFixed(5)}；高光份额 ${share.toFixed(4)}，不夹时 ${shareFree.toFixed(4)}`);
+    assert.ok(got.color[0] < 0.5 * free.color[0], '上限没起作用，判不了');
+    assert.ok(got.diffuse[0] > 0, `漫反射信号 ${got.diffuse[0]}`);
+    assert.ok(near(share, shareFree, 0.25 * shareFree + 0.002), `高光份额 ${share}，不夹时 ${shareFree}`);
+    assert.ok(near(sum, got.color[0], 1e-4 * got.color[0]), `三路之和 ${sum}，颜色 ${got.color[0]}`);
+  });
+}
+
+// 间接光的夹取同样按一盏灯夹：8 盏灯逐盏算，与同样 8 盏再加 1 盏功率 0 的灯（9 盏，均匀抽一盏乘 9）在同一个上限下期望相同。
+// 墙上的间接光来自被灯照亮的地面。光路通道照 Cycles 的式子重组要等于颜色。软件、默认求交各跑一遍
+for (const sw of [false, true]) {
+  test(`多于 8 盏本地灯时，间接光夹取也按一盏灯夹，光路通道重组等于颜色（${sw ? '软件' : '默认'}求交）`, { timeout: 600_000 }, (t) => {
+    const bin = renderer(t);
+    if (!bin) return;
+    const eight = nineLights().slice(0, 8);
+    const opts = { spp: 1024, lightPaths: true, sw, args: ['--clamp-indirect', String(INDIRECT_LIMIT)] };
+    const a = renderCenter(t, bin, lampPack({ floor: true, lights: eight }), `ind8-${sw}`, opts);
+    if (!a) return;
+    const free = renderCenter(t, bin, lampPack({ floor: true, lights: eight }), `ind8free-${sw}`, { ...opts, args: [] });
+    const b = renderCenter(t, bin, lampPack({ floor: true, lights: [...eight, { ...nineLights([8])[8] }] }), `ind9-${sw}`, opts);
+    t.diagnostic(`墙上间接漫反射：8 盏不夹 ${free.diffuseIndirect[0].toFixed(5)}，8 盏夹 ${a.diffuseIndirect[0].toFixed(5)}，9 盏（一盏 0 瓦）夹 ${b.diffuseIndirect[0].toFixed(5)}；颜色 ${b.color[0].toFixed(5)}，重组 ${b.rebuilt[0].toFixed(5)}`);
+    assert.ok(a.diffuseIndirect[0] < 0.95 * free.diffuseIndirect[0], '上限没起作用，判不了');
+    assert.ok(near(b.diffuseIndirect[0], a.diffuseIndirect[0], 0.03 * a.diffuseIndirect[0]), `9 盏 ${b.diffuseIndirect[0]}，8 盏 ${a.diffuseIndirect[0]}`);
+    for (const g of [a, b]) for (let c = 0; c < 3; c++) assert.ok(near(g.rebuilt[c], g.color[c], 1e-4 * g.color[c]), `重组 ${g.rebuilt[c]}，颜色 ${g.color[c]}`);
+  });
+}

@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
 import { captureGpuFrame, exposureTimes, shotLock } from '../../engine/render/lib/yuv.mjs';
 import { RenderError } from '../../engine/render/lib/errors.mjs';
+// 有致命错误后立刻返回的墙钟上界：不和别的测试同时跑，在所有并发测试之后单独跑（tools/run-tests.mjs 的串行阶段）
+export const BEIMING_TEST_SERIAL = '致命错误后立刻返回的墙钟上界';
 
 /** 构造与 openFilm 同口径的模拟 film：包含 fatal / failed / check 与可定制的 page.evaluate */
 function makeMockFilm(evaluateImpl, { trackThen = false, omitFailed = false } = {}) {

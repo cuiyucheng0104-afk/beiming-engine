@@ -244,10 +244,7 @@ impl Model {
                 let tp = [pos[a], pos[b], pos[c]];
                 let gn = (tp[1] - tp[0]).cross(tp[2] - tp[0]).normalize_or_zero();
                 let n = nrm.as_ref().map(|n| [n[a], n[b], n[c]]).unwrap_or([gn; 3]);
-                let tangent = p.tangents.as_ref().map(|tv| {
-                    let tt = tv[a];
-                    (m.transform_vector3(Vec3::new(tt[0], tt[1], tt[2])).normalize_or_zero(), tt[3])
-                });
+                let tangent = p.tangents.as_ref().map(|tv| world_tangent(m, tv[a]));
                 out.push((p.node, ModelTri { p: tp, n, uv: [p.uvs[a], p.uvs[b], p.uvs[c]], tangent, material: p.material }));
             }
         }
@@ -267,6 +264,8 @@ impl Model {
             if only.is_some_and(|names| !node.name().is_some_and(|nm| names.iter().any(|x| x == nm))) {
                 continue;
             }
+            // 蒙皮网格的切线逐顶点跟着它自己的骨骼矩阵走（与位置、法线同一个矩阵），别的照物体矩阵
+            let mut skinned_tangents: Option<Vec<(Vec3, f32)>> = None;
             let (pos, nrm): (Vec<Vec3>, Option<Vec<Vec3>>) = match (&p.skin, node.skin()) {
                 (Some((joints, weights)), Some(skin)) => {
                     // glTF: a skinned mesh ignores its node's transform; joints place it (relative to the scene root).
@@ -292,6 +291,9 @@ impl Model {
                         if let (Some(out), Some(src)) = (nrm.as_mut(), &p.normals) {
                             out.push((Mat3::from_mat4(m).inverse().transpose() * src[v]).normalize_or_zero());
                         }
+                        if let Some(tv) = &p.tangents {
+                            skinned_tangents.get_or_insert_with(|| Vec::with_capacity(tv.len())).push(world_tangent(m, tv[v]));
+                        }
                     }
                     (pos, nrm)
                 }
@@ -309,15 +311,23 @@ impl Model {
                 let tp = [pos[a], pos[b], pos[c]];
                 let gn = (tp[1] - tp[0]).cross(tp[2] - tp[0]).normalize_or_zero();
                 let n = nrm.as_ref().map(|n| [n[a], n[b], n[c]]).unwrap_or([gn; 3]);
-                let tangent = p.tangents.as_ref().map(|tv| {
-                    let tt = tv[a];
-                    (m.transform_vector3(Vec3::new(tt[0], tt[1], tt[2])).normalize_or_zero(), tt[3])
-                });
+                let tangent = match &skinned_tangents {
+                    Some(st) => Some(st[a]),
+                    None => p.tangents.as_ref().map(|tv| world_tangent(m, tv[a])),
+                };
                 out.push(ModelTri { p: tp, n, uv: [p.uvs[a], p.uvs[b], p.uvs[c]], tangent, material: p.material });
             }
         }
         Ok(out)
     }
+}
+
+/// 北冥：一个模型空间的切线（glTF TANGENT：xyz 与副切线的符号 w）经矩阵 `m` 放进世界空间。方向乘 `m`；`m` 的行列式为负（镜像）时
+/// 符号跟着翻：着色器在世界空间算副切线 cross(N, T) · w，而 cross(M⁻ᵀn, Mt) 在镜像下比 M·cross(n, t) 多一个负号。Cycles 在物体
+/// 空间算 B = sign · cross(normal, tangent)、整个结果再乘法线矩阵（kernel/svm/tex_coord.h 的 svm_node_normal_map），镜像时自然是对的
+pub fn world_tangent(m: Mat4, t: [f32; 4]) -> (Vec3, f32) {
+    let s = if Mat3::from_mat4(m).determinant() < 0.0 { -t[3] } else { t[3] };
+    (m.transform_vector3(Vec3::new(t[0], t[1], t[2])).normalize_or_zero(), s)
 }
 
 /// A channel's value at time `t` (clamped to its keys).

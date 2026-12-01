@@ -565,6 +565,12 @@ pub fn finish(img: &Image, exposure: f32, compensation: f32, p: &PostPreset) -> 
     let exposed = Image { w: img.w, h: img.h, px: img.px.iter().map(|c| *c * exposure).collect() };
     let bloom = bloom(&exposed, p);
     let local = local_exposure(&exposed, p, compensation);
+    // 北冥：色差从乘过局部曝光的图里取 R、B：从没乘的 exposed 取，G 乘了增益、R 与 B 没乘，中性灰也偏绿或偏品红
+    let lit = match (&local, p.chromatic_aberration > 0.0) {
+        (Some(le), true) => Some(Image { w: img.w, h: img.h, px: exposed.px.iter().zip(le).map(|(c, g)| *c * *g).collect() }),
+        _ => None,
+    };
+    let fringe = lit.as_ref().unwrap_or(&exposed);
     let tm = Tonemapper::new(p);
     let (w, h) = (img.w, img.h);
     let aspect = h as f32 / w as f32;
@@ -582,8 +588,8 @@ pub fn finish(img: &Image, exposure: f32, compensation: f32, p: &PostPreset) -> 
                 // UE scene fringe: red / blue sampled radially out / in.
                 let k = p.chromatic_aberration * 0.0025;
                 let (du, dv) = (u - 0.5, v - 0.5);
-                c.x = exposed.sample(0.5 + du * (1.0 + k), 0.5 + dv * (1.0 + k)).x;
-                c.z = exposed.sample(0.5 + du * (1.0 - k), 0.5 + dv * (1.0 - k)).z;
+                c.x = fringe.sample(0.5 + du * (1.0 + k), 0.5 + dv * (1.0 + k)).x;
+                c.z = fringe.sample(0.5 + du * (1.0 - k), 0.5 + dv * (1.0 - k)).z;
             }
             if let Some(b) = &bloom {
                 c += b.sample(u, v);
@@ -600,4 +606,32 @@ pub fn finish(img: &Image, exposure: f32, compensation: f32, p: &PostPreset) -> 
         })
         .collect();
     out.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 北冥：局部曝光与色差同开，中性灰的画面出来还是中性灰（色差从乘过局部曝光的图里取 R、B）。左右两半亮度不同，局部曝光的
+    /// 增益不是常数；关掉泛光、暗角与颗粒，只看这两步
+    #[test]
+    fn chromatic_aberration_keeps_local_exposure() {
+        let mut v: serde_json::Value = serde_json::from_slice(include_bytes!("../presets/cinematic.json")).unwrap();
+        v["post"]["bloom"]["intensity"] = 0.0.into();
+        v["post"]["vignette"] = 0.0.into();
+        v["post"]["chromaticAberration"] = 0.5.into();
+        v["post"]["localExposure"] = serde_json::json!({ "highlightContrast": 0.6, "shadowContrast": 0.6, "detailStrength": 1.0 });
+        let p: crate::desc::PostPreset = serde_json::from_value(v["post"].clone()).unwrap();
+        let (w, h) = (64usize, 32usize);
+        let img = Image { w, h, px: (0..w * h).map(|i| Vec3::splat(if i % w < w / 2 { 0.05 } else { 0.8 })).collect() };
+        assert!(local_exposure(&img, &p, 1.0).is_some_and(|g| g.iter().any(|x| (x - 1.0).abs() > 0.05)), "局部曝光要真起作用");
+        let out = finish(&img, 1.0, 1.0, &p);
+        for y in [h / 2] {
+            for x in [w / 4, 3 * w / 4] {
+                let i = (y * w + x) * 4;
+                let (r, g, b) = (out[i] as i32, out[i + 1] as i32, out[i + 2] as i32);
+                assert!((r - g).abs() <= 1 && (b - g).abs() <= 1, "({x}, {y}) 偏色：{r} {g} {b}");
+            }
+        }
+    }
 }

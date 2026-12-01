@@ -35,8 +35,8 @@
 //                         P.filter_table。没有它时偏移就是像素滤波的两个随机数本身（盒式宽 1）
 //   sample_clamp          北冥：这次渲染照 Cycles 的口径夹取（gpu.rs `KernelVariant::sample_clamp`，成像一路）：每次贡献经
 //                         film_clamp_contribution。没有它时只有上游的亮度夹取
-//   light_passes          北冥：这次渲染请求了光路通道（gpu.rs `KernelVariant::light_passes`，P.film.film_lightpath_first 不是 0）：
-//                         每次贡献另按光路分进 film 里光路通道那一块（film.wgsl）。没有它时内核里没有这几样
+//   light_passes          北冥：光路通道那一趟（gpu.rs `KernelVariant::light_passes`；请求了光路通道时颜色那一趟之后再跑）：
+//                         每次贡献另按光路分进 film 里光路通道那一块（film.wgsl），颜色、灯组等其余各格不写。没有它时内核里没有这几样
 // The numbers a variant is compiled for are WESL constants (`import constants::`, gpu.rs `KernelVariant::constants`): the
 // uniform tables' lengths, the loop guard's limit.
 //
@@ -126,6 +126,8 @@ const F_VCOLOR: u32 = 4194304u; // vertex colours (`vcolor`)
 const F_GRID: u32 = 33554432u; // density grids (`vgrid`)
 const F_LISTS: u32 = 134217728u; // light tiles (`lt_list_start`): a scene whose shadow-casting local lights are resampled
 const F_PATTERN: u32 = 536870912u; // 北冥：有材质带图案节点（Material.pattern_count 不为 0）：材质求值走图案节点的解释器（shader_eval_pattern）
+const F_MANY_LOCAL: u32 = 67108864u; // 北冥：本地灯多于 RIS_EXACT 盏：direct_light 均匀抽一盏本地灯
+const F_RECT_CAMERA: u32 = 1073741824u; // 北冥：有对相机可见的矩形纯光（灯记录不带 SHADER_EXCLUDE_CAMERA）：相机射线逐盏看本地灯（bm_rect_camera）
 const F_SPECULAR_TINT: u32 = 268435456u; // 北冥：有材质的边缘色（Material.specular_tint）不是白：材质求值从材质记录读它
 fn has(f: u32) -> bool { return (FEAT & f) != 0u; }
 
@@ -458,7 +460,10 @@ fn inst_attr(r: Instance, a: TriAttr) -> TriAttr {
     b.n0 = inst_normal(r, a.n0);
     b.n1 = inst_normal(r, a.n1);
     b.n2 = inst_normal(r, a.n2);
-    b.t = vec4<f32>(normalize(inst_vec(r, a.t.xyz)), a.t.w);
+    // 北冥：镜像的实例（线性部分行列式为负）副切线的符号跟着翻，同宿主一侧的 skin::world_tangent：副切线在世界空间叉乘
+    // （cross(N, T) · w），镜像下比实例矩阵乘模型空间的副切线多一个负号；Cycles 在物体空间算再乘法线矩阵（svm_node_normal_map）
+    let mirrored = dot(r.m0.xyz, cross(r.m1.xyz, r.m2.xyz)) < 0.0;
+    b.t = vec4<f32>(normalize(inst_vec(r, a.t.xyz)), select(a.t.w, -a.t.w, mirrored));
     b.x = inst_x(r.info, a.x);
     return b;
 }
