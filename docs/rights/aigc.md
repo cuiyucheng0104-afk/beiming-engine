@@ -57,7 +57,7 @@ node tools/compliance/aigc.mjs label --id beiming-10s --run 20261110-160000-abc1
 node tools/compliance/aigc.mjs check films/<名>/out/<run-id>/web.mp4     # 用 ffprobe 读回核对；缺失或不合规退出码 4
 ```
 
-编码器（`engine/render/`、`tools/film/`）直接调用 `tools/compliance/lib/aigc.mjs` 的 `ffmpegMetadataArgs()`，把返回的参数数组拼进 ffmpeg 命令（按数组传参，不经过 shell，Windows 与 macOS 一样）。机器 QA 门用 `parseImplicitLabel()` 判定：film.json 里 `aigc.contains` 为 true 的作品，成片没有合规的隐式标识就不通过。
+编码器（`engine/render/`、`engine/native/`、`tools/film/`）直接调用 `tools/compliance/lib/aigc.mjs` 的 `ffmpegMetadataArgs()`，把返回的参数数组拼进 ffmpeg 命令（按数组传参，不经过 shell，Windows 与 macOS 一样）。机器 QA 门（`tools/qa/checks/delivery.mjs` 的 `delivery.aigc-label`，见 [QA-GATE.md](../quality/QA-GATE.md)）复用同一个 `parseImplicitLabel()` 判定：film.json 里 `aigc.contains` 为 true 的作品，成片没有合规的隐式标识就不通过（退出码 4）。
 
 ## 来源链与 C2PA
 
@@ -107,4 +107,4 @@ node tools/compliance/aigc.mjs check films/<名>/out/<run-id>/web.mp4     # 用 
 | 入口文档措辞 | `node tools/compliance/scan.mjs --only aigc` | 入口文档（README、AGENTS、ROUTES、docs/TRACKS、路线手册、作品站首页）里出现「手绘底板」或「底板…代码逐帧绘制」且同一行没有「AI」「生成」之类的限定 → 阻断 |
 | 底板来源链 | 同上 | 底板清单没有清单级生成记录 → 阻断；有底板既无 C2PA 也无逐张「来源」→ 提示 |
 | film.json 声明 | 同上 | 作品或模版的 film.json 没有 `aigc.contains` → 提示 |
-| 成片隐式标识 | `node tools/compliance/aigc.mjs check <成片>` | 缺 `AIGC{…}`、Label 不是 1/2/3、缺制作方或作品编号、缺人读说明 → 退出码 4 |
+| 成片隐式标识 | `node tools/compliance/aigc.mjs check <成片>`；`node tools/qa/cli.mjs delivery <成片> --film <作品>` | 缺 `AIGC{…}`、Label 不是 1/2/3、缺制作方或作品编号、缺人读说明 → 退出码 4（QA 的 `delivery.aigc-label` 仅在 `aigc.contains: true` 时强制，未写 `aigc` 字段记注意） |

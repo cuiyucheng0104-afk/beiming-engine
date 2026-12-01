@@ -10,9 +10,9 @@ import { run, tool, tail } from '../lib/proc.mjs';
 import { measureLoudness } from '../lib/audio.mjs';
 import { grabRawY } from '../lib/frames.mjs';
 import { fpsOf } from '../lib/profiles.mjs';
+import { parseImplicitLabel } from '../../compliance/lib/aigc.mjs';
 
 const fmtRate = r => (r ? (r.den === 1 ? `${r.num}` : `${r.num}/${r.den}`) : '未知');
-const AIGC_MARK = /AIGC|AI[\s-]?generated|AI\s*生成|人工智能生成/i;
 
 export async function runDelivery({ input, profile, film = null, timeoutMs }) {
   const checks = [];
@@ -239,12 +239,23 @@ export async function runDelivery({ input, profile, film = null, timeoutMs }) {
   add(fs0);
 
   // ── AIGC 标识（D11）──
-  const ai = makeCheck('delivery.aigc-label', { expected: film?.aigc?.contains ? 'comment 含 AIGC 标识' : '作品未声明含 AI 生成画面时不要求' });
-  const comment = pr.format.tags?.comment ?? pr.format.tags?.COMMENT ?? null;
+  const ai = makeCheck('delivery.aigc-label', { expected: film?.aigc?.contains ? 'comment 含合规的 AIGC{…} 隐式标识与人读说明' : '作品未声明含 AI 生成画面时不要求' });
+  const tags = pr.format.tags || {};
+  const commentKey = Object.keys(tags).find(k => k.toLowerCase() === 'comment');
+  const rawComment = commentKey ? tags[commentKey] : null;
+  const comment = rawComment == null ? null : String(rawComment);
   ai.value = comment ? `comment=${JSON.stringify(comment).slice(0, 80)}` : '没有 comment 元数据';
   if (!film) finding(ai, { key: 'no-film', status: 'warn', message: '没有作品描述，无法判断是否需要 AIGC 标识（D11）' });
-  else if (film.aigc?.contains === true && !(comment && AIGC_MARK.test(comment))) {
-    finding(ai, { key: 'missing', message: '作品声明含 AI 生成画面，但 mp4 的 comment 元数据里没有 AIGC 标识', hint: '封装时加 -metadata comment="含 AI 生成画面（AIGC）"，片尾或说明里也要写明（D11）' });
+  else if (film.aigc?.contains === true) {
+    const parsed = parseImplicitLabel(comment);
+    ai.evidence = { ok: parsed.ok, label: parsed.label, statement: parsed.statement, problems: parsed.problems };
+    if (!parsed.ok) {
+      finding(ai, {
+        key: comment ? 'invalid' : 'missing',
+        message: `作品声明含 AI 生成内容，但 mp4 的 comment 隐式标识不合规：${parsed.problems.join('；')}`,
+        hint: '用 node tools/compliance/aigc.mjs label 生成（或调用 tools/compliance/lib/aigc.mjs 的 ffmpegMetadataArgs()）写入隐式标识，片尾或说明里也要写明（D11，docs/rights/aigc.md）',
+      });
+    }
   } else if (film.aigc == null) finding(ai, { key: 'undeclared', status: 'warn', message: '作品描述没有 aigc 字段，无法核对 D11 标识' });
   add(ai);
 
