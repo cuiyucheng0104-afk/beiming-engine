@@ -216,7 +216,9 @@ test('上游的漫反射白炉：上一遍留下的结果不算进这一遍；�
   // 场景判不过时上游的脚本退出 1，结果照样写了：照实交回去
   assert.equal(String((await upstreamTest('none', fakeUpstream(t, `${WRITE}\nprocess.exit(1);`))).raw), 'new');
   await assert.rejects(upstreamTest('none', fakeUpstream(t, `${WRITE}\nprocess.exit(7);`)), /退出码 7/);
-  await assert.rejects(upstreamTest('none', fakeUpstream(t, `${WRITE}\nprocess.kill(process.pid, 'SIGKILL');`)), /SIGKILL/);
+  // 被信号杀掉只在有信号的系统上验：Windows 没有信号，强杀（TerminateProcess）的进程报普通退出码 1、signal 为空，
+  // 与「判不过、结果照样写了」分不开（那时这一遍的结果目录已先清空，读到的只会是这一遍写出的）
+  if (process.platform !== 'win32') await assert.rejects(upstreamTest('none', fakeUpstream(t, `${WRITE}\nprocess.kill(process.pid, 'SIGKILL');`)), /SIGKILL/);
 });
 
 test('端到端：第 2 级（构建、白炉对 Cycles、解析场景、负对照、确定性）', { timeout: 7_200_000 }, async t => {
