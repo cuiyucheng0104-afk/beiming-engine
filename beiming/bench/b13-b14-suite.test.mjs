@@ -1239,6 +1239,126 @@ test('suite 与 board 共享原始 JSON 重复键/泄露门禁与原子发布（
   assert.deepEqual(fs.readdirSync(boardBadTarget).filter((name) => name.startsWith('.suite-')), []);
 });
 
+test('公开题本地 result.json 的 error 含路径原文时仍脱敏发布看板，复用旧评测目录不阻断且公开字段泄露照常拒收', async (t) => {
+  const root = makeTempDir(t, 'beiming-suite-enoent-');
+  const qDir = path.join(root, 'questions');
+  const evalRoot = path.join(root, 'evals');
+  const boardDir = path.join(root, 'board');
+  fs.mkdirSync(qDir, { recursive: true });
+  fs.copyFileSync(path.join(QUESTIONS_DIR, 'level-1', '01-1.json'), path.join(qDir, '01-1.json'));
+
+  const userErrPath = ['', 'Users', 'example-user', 'work', 'missing.mp4'].join('/');
+  const homeErrPath = ['', 'home', 'example-user', 'work', 'old-missing.mp4'].join('/');
+
+  // 1) 当天公开题判分器抛含 /Users/... 的 ENOENT：本地 result.json 合法落盘，看板与报告仍可发布且对外脱敏
+  const day1 = await runExamSuite({
+    mode: 'mini',
+    asOf: '2026-11-24',
+    questionsDir: qDir,
+    evalRoot,
+    boardDir,
+    models: ['family-a'],
+    count: 1,
+    solver: () => ({ tokens: 80, turns: 1, toolCalls: 0, gpuSeconds: 0 }),
+    judge: () => {
+      throw new Error(`ENOENT: no such file or directory, open '${userErrPath}'`);
+    },
+  });
+  assert.equal(day1.summary.errorRuns, 1);
+  assert.equal(day1.summary.historyRows, 1);
+  const report1 = JSON.parse(fs.readFileSync(day1.outputs.suiteReport, 'utf8'));
+  assert.equal(report1.results[0].status, 'error');
+  assert.equal(report1.results[0].error, '运行出错（细节已脱敏）');
+  for (const file of Object.values(day1.outputs)) {
+    const text = fs.readFileSync(file, 'utf8');
+    assert.equal(text.includes(userErrPath), false, `${path.basename(file)} 不得泄露错误中的路径`);
+  }
+
+  // 2) 复用同一 evalRoot（另含旧 /home/... 错误结果），次日全部通过时不得被旧记录阻断发布
+  fs.mkdirSync(path.join(evalRoot, '1-1', 'legacy-err-run'), { recursive: true });
+  fs.writeFileSync(
+    path.join(evalRoot, '1-1', 'legacy-err-run', 'result.json'),
+    JSON.stringify({
+      format: 'bench-result/0.1',
+      questionId: '1-1',
+      level: 1,
+      source: 'three',
+      model: 'family-a',
+      runId: '20261123-080000-0000000-01',
+      status: 'error',
+      pass: false,
+      score: 0,
+      error: `ENOENT: no such file or directory, open '${homeErrPath}'`,
+      visibility: 'public',
+      blockedBy: [],
+      unmeasured: 0,
+      assertions: [],
+      cost: { tokens: 10, turns: 1, toolCalls: 0, wallMs: 5, gpuSeconds: 0 },
+      overBudget: [],
+      artifacts: [],
+      createdAt: '2026-11-23T08:00:00.000Z',
+    }, null, 2),
+  );
+  const day2 = await runExamSuite({
+    mode: 'mini',
+    asOf: '2026-11-25',
+    questionsDir: qDir,
+    evalRoot,
+    boardDir,
+    models: ['family-a'],
+    count: 1,
+    solver: () => ({ tokens: 80, turns: 1, toolCalls: 0, gpuSeconds: 0 }),
+    judge: ({ question }) => ({
+      metrics: Object.fromEntries(question.scoring.map((s) => [s.metric, { pass: true }])),
+      predicates: Object.fromEntries(question.basePredicates.map((p) => [p, true])),
+    }),
+  });
+  assert.equal(day2.summary.passedRuns, 1);
+  assert.equal(day2.summary.historyRows, 2);
+  for (const file of Object.values(day2.outputs)) {
+    const text = fs.readFileSync(file, 'utf8');
+    assert.equal(text.includes(userErrPath), false, `${path.basename(file)} 不得泄露旧 /Users 路径`);
+    assert.equal(text.includes(homeErrPath), false, `${path.basename(file)} 不得泄露旧 /home 路径`);
+  }
+
+  // 3) 实际会发布到看板的字段（如 source）含私有标记时，即使无重复键仍须触发 contract.leak-detected 拦截
+  const evalPubLeak = path.join(root, 'eval-pub-leak');
+  const boardPubLeak = path.join(root, 'board-pub-leak');
+  fs.mkdirSync(path.join(evalPubLeak, '1-1', 'bad-source-run'), { recursive: true });
+  fs.writeFileSync(
+    path.join(evalPubLeak, '1-1', 'bad-source-run', 'result.json'),
+    JSON.stringify({
+      format: 'bench-result/0.1',
+      questionId: '1-1',
+      level: 1,
+      source: 'lab://published-source-leak',
+      model: 'family-a',
+      status: 'pass',
+      score: 1,
+    }),
+  );
+  await assert.rejects(
+    () => runExamSuite({
+      mode: 'mini',
+      asOf: '2026-11-25',
+      questionsDir: qDir,
+      evalRoot: evalPubLeak,
+      boardDir: boardPubLeak,
+      models: ['family-a'],
+      count: 1,
+      solver: () => ({ tokens: 80, turns: 1, toolCalls: 0, gpuSeconds: 0 }),
+      judge: ({ question }) => ({
+        metrics: Object.fromEntries(question.scoring.map((s) => [s.metric, { pass: true }])),
+        predicates: Object.fromEntries(question.basePredicates.map((p) => [p, true])),
+      }),
+    }),
+    (err) => err?.code === 'contract.leak-detected',
+    '公开投影字段含私有标记时必须拦截发布',
+  );
+  assert.equal(fs.existsSync(path.join(boardPubLeak, 'board.json')), false);
+});
+
+
 
 
 

@@ -795,8 +795,14 @@ function collectEvalResults(evalRoot) {
       continue;
     }
     if (data?.format === RESULT_FORMAT) {
-      gateRawJson(raw, '结果文件');
-      results.push(projectResultForBoard(data));
+      if (hasDuplicateJsonKeys(raw)) {
+        throw usageError('结果文件含有重复的 JSON 键', '去重 JSON 键后重试', 'usage.bad-argument');
+      }
+      const projected = projectResultForBoard(data);
+      if (scanSuiteLeaks(projected).length > 0) {
+        throw contractError('contract.leak-detected', '结果文件含有私有内容', '移除泄露内容后重试');
+      }
+      results.push(projected);
     }
   }
   return results;
