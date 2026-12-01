@@ -2,7 +2,7 @@
 // 兼容 v1（{ route, title, dur, fps, size }，frameCount = round(dur × fps)）与 v2（附录 C6：output{ profile, width, height,
 // fps, frameCount }、shots[{ id, in, out, module }]，帧号含头不含尾）。不存在 film.json 时返回 null（例如《北冥》样片在仓库根）。
 //   readFilm(dir)  → null | { file, version, id, title, route, backend, output, shots, aigc }
-//   pickShot(film, id) / shotsByIds(film, ids)：按 id 取镜头；不认识的 id → usage.shot-unknown（列出可用 id）
+//   pickShot(film, id) / shotsByIds(film, ids)：按 id 取镜头；不认识的 id → usage.shot-unknown（列出可用 id）；重复的 id → usage.duplicate
 import { readFilmDocument } from '../../../tools/lib/film-json.mjs';
 import path from 'node:path';
 import { RenderError } from './errors.mjs';
@@ -48,6 +48,16 @@ export function shotsByIds(film, ids) {
   const known = new Map(film.shots.map(s => [s.id, s]));
   const bad = ids.filter(id => !known.has(id));
   if (bad.length) throw new RenderError('usage.shot-unknown', `film.json 里没有镜头 ${bad.join('、')}`, { hint: `可用：${film.shots.map(s => s.id).join(' / ')}` });
+  const seen = new Set();
+  const dup = [];
+  for (const id of ids) {
+    if (seen.has(id)) {
+      if (!dup.includes(id)) dup.push(id);
+    } else {
+      seen.add(id);
+    }
+  }
+  if (dup.length) throw new RenderError('usage.duplicate', `重复指定了镜头 ${dup.join('、')}`, { hint: '每个镜头在 --shots 里只写一次' });
   return ids.map(id => known.get(id));
 }
 export const pickShot = (film, id) => shotsByIds(film, [id])[0];

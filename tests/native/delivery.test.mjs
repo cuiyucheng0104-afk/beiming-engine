@@ -2,7 +2,7 @@
 // 纯函数部分不需要 FFmpeg；最后一个用例在本机有 FFmpeg 时实际编一段 1 秒的片子，核对 BT.709 tv 标注、yuv420p、AAC 48k 与响度。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -140,5 +140,31 @@ test('实编一秒：网页版参数出来的文件是 yuv420p / BT.709 tv / AAC
     assert.deepEqual(D.judgeVideo(d, { width: 320, height: 180, fps: 24, frames: 24, dur: 1 }, { web: true, audio: true, p }), []);
     const m = D.parseEbur128(spawnSync(ff, D.loudnessArgs(web), { encoding: 'utf8', timeout: 60000 }).stderr);
     assert.ok(Math.abs(m.I - p.audio.lufs) <= 1.5, `响度 ${m.I}`);   // 1 秒的短样本门限更宽一点
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// 混音输入是外部给的音频：不预读文件头，也不强制 -f wav（有的别种格式也用 RIFF/WAVE 文件头，例如 G.729 录音）。
+// 在子进程里拼参数：若预读了没有写的一方的命名管道会一直卡住，超时即失败
+test('外部混音带 RIFF/WAVE 头或是命名管道：拼出的参数不含 -f wav、不预读输入', { skip: process.platform === 'win32' && 'mkfifo 只在类 Unix 系统上有' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bne-pcm-'));
+  try {
+    const act = join(dir, 'voice.act'), fifo = join(dir, 'mix.wav');
+    const head = Buffer.alloc(44); head.write('RIFFxxxxWAVEfmt ', 0, 'latin1'); head.writeUInt16LE(0x0133, 20);
+    writeFileSync(act, head);
+    assert.equal(spawnSync('mkfifo', [fifo]).status, 0, 'mkfifo 失败');
+    const mod = new URL('../../engine/native/delivery.mjs', import.meta.url).href;
+    for (const pcm of [act, fifo]) {
+      const r = spawnSync(process.execPath, ['--input-type=module', '-e', `const D = await import(${JSON.stringify(mod)}); const pcm = ${JSON.stringify(pcm)};
+        const p = { ...D.profileByName('web-1080p24') };
+        console.log(JSON.stringify([D.loudnessArgs(pcm), D.masterArgs({ video: 'n.mp4', pcm, gainDb: 0, out: 'm.mp4', audio: p.audio, durSeconds: 3 }),
+          D.webArgs({ master: 'm.mp4', pcm, gainDb: 0, out: 'w.mp4', p, audio: p.audio, sourceColor: { color_space: 'bt709', color_range: 'tv', color_primaries: 'bt709' }, durSeconds: 3 }).args]));`],
+      { encoding: 'utf8', timeout: 20000 });
+      assert.equal(r.error?.code, undefined, `子进程超时（输入被预读了？）：${r.error?.message}`);
+      assert.equal(r.status, 0, r.stderr);
+      for (const args of JSON.parse(r.stdout)) {
+        const i = args.indexOf(pcm);
+        assert.ok(i > 0 && args[i - 1] === '-i' && args[i - 2] !== 'wav', JSON.stringify(args));
+      }
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

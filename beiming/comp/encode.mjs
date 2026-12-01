@@ -2,9 +2,9 @@
 // 三档都在滤镜链末尾挂 setparams，并在输出参数里写齐 BT.709 有限范围四项标注。
 // 可复现：libx264 固定线程数、关闭非确定性、固定 GOP（2 秒一个关键帧、不按场景插关键帧），封装去掉版本串与时间戳。
 // 显卡编码器只给预览档，并且只在 tier 是 preview 或 draft 时收；终渲（final）传了就报错。
-import { accessSync, constants, lstatSync, mkdtempSync, renameSync, rmSync, statSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
-import { startPipe } from './sink.mjs';
+import { mkdtempSync, renameSync, rmSync, statSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { startPipe, validateOutputPath } from './sink.mjs';
 import { CompError, bad, parseFps, rawCommand, runTool, tools } from './stitch.mjs';
 
 export const SETPARAMS = 'setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709';
@@ -71,7 +71,7 @@ export function encodeCommand({ graph, outputs, audioPath, tier = 'final', hwEnc
     : `[${graph.label}]${SETPARAMS}[${labels[0]}]`;
   const args = ['-hide_banner', '-nostdin', '-v', 'error', '-y', ...graph.inputs.flat()];
   const audioIndex = graph.inputs.length;
-  if (audioPath) args.push('-i', audioPath);
+  if (audioPath) args.push('-f', 'wav', '-i', audioPath);
   args.push('-filter_complex', `${graph.filter};${split}`);
   outputs.forEach((o, i) => {
     args.push('-map', `[${labels[i]}]`);
@@ -105,7 +105,7 @@ async function encodeToSinks({ graph, outputs, audioPath, tier, hwEncoder, timeo
     for (const output of outputs) {
       const args = ['-hide_banner', '-nostdin', '-v', 'error', '-f', 'rawvideo', '-pixel_format', 'yuv420p',
         '-video_size', graph.size.join('x'), '-framerate', fps, '-i', 'pipe:0'];
-      if (audioPath) args.push('-i', audioPath);
+      if (audioPath) args.push('-f', 'wav', '-i', audioPath);
       args.push('-map', '0:v:0');
       if (audioPath) args.push('-map', '1:a:0');
       args.push('-vf', `setsar=1,${SETPARAMS}`, ...outputArgs({ preset: output.preset, fps, tier, hwEncoder, audio: Boolean(audioPath) }));
@@ -142,27 +142,7 @@ export function encode(opts) {
   let primaryError = null;
   try {
     for (const o of opts.outputs) {
-      if (typeof o?.path !== 'string' || !o.path.trim() || o.path.includes('\0')) {
-        throw bad('输出路径必须是不含空字节的非空字符串');
-      }
-      // resolve 会吃掉末尾的分隔符，"master.mp4/" 会变成覆盖 master.mp4，所以先拒
-      if (/[\\/]$/.test(o.path)) throw bad(`输出路径不能以目录分隔符结尾：${o.path}`);
-      const target = resolve(o.path);
-      let existing;
-      try {
-        existing = lstatSync(target, { throwIfNoEntry: false });
-      } catch (e) {
-        throw ffmpegFailure(`编码暂存前检查输出路径失败：${o.path}（${e.code ?? e.message}）`, e);
-      }
-      if (existing?.isDirectory()) {
-        throw bad(`输出路径是目录：${o.path}`);
-      }
-      // 改名落盘只看目录权限，会越过旧文件自己的只读保护；编码前先按旧文件的写权限拒
-      if (existing) {
-        try { accessSync(target, constants.W_OK); } catch (e) {
-          throw ffmpegFailure(`编码输出已存在且不可写：${o.path}`, e, '要重出就先改掉旧文件的只读属性，或换一个输出路径');
-        }
-      }
+      const target = validateOutputPath(o?.path);
       const parent = dirname(target);
       let parentStat;
       try {
@@ -245,9 +225,17 @@ export function topLevelBoxes(buf) {
   while (at + 8 <= buf.length) {
     let size = buf.readUInt32BE(at);
     const type = buf.toString('latin1', at + 4, at + 8);
-    if (size === 1) size = Number(buf.readBigUInt64BE(at + 8));
-    else if (size === 0) size = buf.length - at;
-    if (size < 8) break;
+    if (size === 1) {
+      if (at + 16 > buf.length) break;
+      const large = buf.readBigUInt64BE(at + 8);
+      if (large < 16n || large > BigInt(buf.length - at)) break;
+      size = Number(large);
+    } else if (size === 0) {
+      size = buf.length - at;
+    } else if (size < 8) {
+      break;
+    }
+    if (size > buf.length - at) break;
     out.push(type);
     at += size;
   }

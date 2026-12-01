@@ -30,7 +30,7 @@ export const caps = (version) => ({
   solvers: ['path'],
   channels: 'passes/0.1',
   outputs: {
-    color: { type: 'f32', transfer: 'linear', primaries: 'rec709', note: '场景线性，不降噪的样本均值；分量 R、G、B、A，RGB 已预乘 A；背景对相机不可见时什么都没打到的样本 A 与 RGB 记 0' },
+    color: { type: 'f32', transfer: 'linear', primaries: 'rec709', note: '场景线性，不降噪的样本均值；分量 R、G、B、A，RGB 已预乘 A；背景对相机不可见时什么都没打到的样本 A 与 RGB 记 0；相机表带 focusDist、fstop 两列时带薄透镜景深（圆形光圈，口径照 Cycles）' },
     meta: true,
     depth: { type: 'f32', note: '平面深度，米；辅助样本（sub = 0、针孔、像素中心，一个）；什么都没打到写 1e10' },
     objectId: { type: 'u32', note: '辅助样本打到的实体编号，0 表示没打到；覆盖率另放在同目录的 objectId.coverage.f32（形状相同，f32），层引用只带 id 一个分量' },
@@ -43,7 +43,8 @@ export const caps = (version) => ({
     ...Object.fromEntries(LIGHT_PATHS.map((n) => [n, { type: 'f32', note: LIGHT_PATH_NOTE[n] }])),
   },
   sceneQuery: ['bbox3d', 'belowGround'],
-  // 内核没有运动模糊：生效的快门角大于 0 的 render 报 contract.unsupported-option
+  // 内核有运动模糊（render-pack 的 shutterAngle，见 README.md「运动模糊」），帧源这一侧还没把快门交给它：生效的快门角大于 0 的
+  // render 照旧报 contract.unsupported-option。接上之前要契约先定的三件事写在 README.md 里
   motionBlur: { mode: 'native', auxAt: 'sub0' },
   determinism: 'hash-same-machine',
   // 颜色层是不降噪的样本均值，所以两档都不写 denoise

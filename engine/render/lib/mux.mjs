@@ -46,8 +46,9 @@ export function field(text, key) {
   return v;
 }
 const fix2 = x => x.toFixed(2);
-async function measure(file, signal) {
-  const r = await run(FFMPEG(), ['-hide_banner', '-nostats', '-i', file, '-vn', '-af', 'ebur128=peak=true:framelog=quiet', '-f', 'null', '-'], { signal });
+// ownWav：本程序刚写出的中间 WAV 写明 -f wav（内容规律的 WAV 会被 FFmpeg 9 误认成 mpegts）；外部音频与成片交给 FFmpeg 自动识别
+async function measure(file, signal, ownWav = false) {
+  const r = await run(FFMPEG(), ['-hide_banner', '-nostats', ...(ownWav ? ['-f', 'wav'] : []), '-i', file, '-vn', '-af', 'ebur128=peak=true:framelog=quiet', '-f', 'null', '-'], { signal });
   if (r.code !== 0) throw new RenderError('contract.loudness-measure', `测响度失败：${file}`, { hint: '文件读不出声音：检查混音是否完整' });
   return { I: field(r.stderr, 'I:'), LRA: field(r.stderr, 'LRA:'), Peak: field(r.stderr, 'Peak:') };
 }
@@ -57,7 +58,10 @@ async function measure(file, signal) {
  * life（可选，lib/command.mjs 的 Lifecycle）：临时目录与半成品登记进它的收尾——收到信号时外壳不等这里的 finally 就退出。
  */
 export async function mux({ video, audio, out, fps = null, frames = null, grain = 0, target = -14, tolerance = 0.5, truePeak = -1.0, metadata = [], signal, log, life }) {
-  const LIM = 0.81, AIM = truePeak - 0.2;   // 限幅线 0.81 ≈ −1.8 dBFS，给 AAC 编码留余量；触发限幅的线比上限再低 0.2 dB
+  const DEFAULT_LIM = 0.81, MIN_LIM = 0.0625, AIM = truePeak - 0.2;   // 默认限幅线 0.81 ≈ −1.8 dBFS（给 AAC 编码留余量）；更低上限按差值等比下调；触发限幅的线比上限再低 0.2 dB
+  const clampLim = v => Number(Math.max(MIN_LIM, Math.min(DEFAULT_LIM, v)).toFixed(4));
+  const strictCeiling = truePeak < -1.0;
+  let limit = strictCeiling ? clampLim(DEFAULT_LIM * 10 ** ((truePeak + 1.0) / 20)) : DEFAULT_LIM;
   if (!fs.existsSync(video)) throw new RenderError('usage.input-missing', `找不到画面文件：${video}`, { hint: '先用 node engine/render/video.mjs 出无声视频' });
   if (audio !== null && !fs.existsSync(audio)) throw new RenderError('usage.input-missing', `找不到声音文件：${audio}`, { hint: '无声片把音频写成 -' });
   const v = (await probe(video, { signal })).video;
@@ -86,23 +90,34 @@ export async function mux({ video, audio, out, fps = null, frames = null, grain 
     let loud = null, G = null, LIMITED = false, I0 = null, P0 = null;
     if (audio !== null) {
       await must(FFMPEG(), ['-y', '-loglevel', 'error', '-i', audio, '-vn', '-af', `aresample=48000,apad=whole_dur=${VD},atrim=end=${VD}`, '-c:a', 'pcm_f32le', path.join(T, 'a0.wav')], '对齐声音', { signal });
-      const m0 = await measure(path.join(T, 'a0.wav'), signal);
+      const m0 = await measure(path.join(T, 'a0.wav'), signal, true);
       I0 = m0.I; P0 = m0.Peak;
       if (I0 === null || P0 === null) throw new RenderError('contract.loudness-measure', `测不出响度：${audio}`, { hint: '文件读不出声音：检查混音是否完整' });
       if (!(Number(I0) > -69)) throw new RenderError('contract.audio-silent', `音频几乎是静音（${I0} LUFS），测不出可用的响度：${audio}`, { hint: '检查混音是否真的出了声；无声片把音频写成 -' });
-      const enc = filter => must(FFMPEG(), ['-y', '-loglevel', 'error', '-i', path.join(T, 'a0.wav'), '-af', filter, '-c:a', 'aac', '-b:a', '256k', path.join(T, 'a.m4a')], '编 AAC', { signal });
-      const lim = g => `volume=${g}dB,aresample=192000,alimiter=limit=${LIM}:attack=1:release=60:level=0:latency=1,aresample=48000`;
+      const enc = filter => must(FFMPEG(), ['-y', '-loglevel', 'error', '-f', 'wav', '-i', path.join(T, 'a0.wav'), '-af', filter, '-c:a', 'aac', '-b:a', '256k', path.join(T, 'a.m4a')], '编 AAC', { signal });
+      const lim = (g, l) => `volume=${g}dB,aresample=192000,alimiter=limit=${l}:attack=1:release=60:level=0:latency=1,aresample=48000`;
       G = fix2(target - Number(I0));
       await enc(`volume=${G}dB`);
-      const P1 = (await measure(path.join(T, 'a.m4a'), signal)).Peak;
-      if (Number(P1) > AIM) {
-        // 线性增益后 AAC 的真峰值放不下：过采样限幅。限幅会带走响度，按测得的差值补增益重做，直到落在 ±0.1 LU 内，最多 5 次
+      const m1 = await measure(path.join(T, 'a.m4a'), signal);
+      const I1 = Number(m1.I), P1 = Number(m1.Peak);
+      const firstPassOk = strictCeiling && Math.abs(I1 - target) <= tolerance && P1 <= truePeak;
+      if (!firstPassOk && P1 > AIM) {
+        // 线性增益后 AAC 的真峰值放不下：过采样限幅。限幅会带走响度，按测得的差值补增益重做，直到落在 ±0.1 LU 内（低上限档位同时不超真峰值上限），最多 5 次（低上限含阈值微调最多 8 次）
         LIMITED = true;
+        const maxIter = strictCeiling ? 8 : 5;
         for (let n = 1; ; n++) {
-          await enc(lim(G));
-          const I2 = Number((await measure(path.join(T, 'a.m4a'), signal)).I);
-          if (Math.abs(I2 - target) <= 0.1 || n >= 5) break;
-          G = fix2(Number(G) + target - I2);
+          await enc(lim(G, limit));
+          const m2 = await measure(path.join(T, 'a.m4a'), signal);
+          const I2 = Number(m2.I), P2 = Number(m2.Peak);
+          const peakOver = strictCeiling && Number.isFinite(P2) && P2 > truePeak;
+          const loudOk = Math.abs(I2 - target) <= 0.1;
+          if ((!peakOver && loudOk) || n >= maxIter) break;
+          if (peakOver) {
+            const nextLimit = clampLim(limit * 10 ** (-(P2 - AIM) / 20));
+            if (nextLimit < limit) limit = nextLimit;
+            else if (loudOk) break;
+          }
+          if (!loudOk) G = fix2(Number(G) + target - I2);
         }
       }
       loud = { I0, P0, gain: G, limited: LIMITED };

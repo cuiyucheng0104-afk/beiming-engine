@@ -805,3 +805,77 @@ describe('独立复核回归', () => {
     }
   });
 });
+
+// ———— 读 WAV 的格式写法：本程序自己写的 WAV 写明 -f wav，外部给的音频交给 FFmpeg 自动识别，且不预读输入 ————
+
+/** 带 RIFF/WAVE 头的 WAV。formatCode 3 是浮点；其余格式码用来冒充「同样文件头、别种编码」的外部音频（例如 G.729 录音） */
+function riffWave(data, formatCode = 3) {
+  const head = Buffer.alloc(44);
+  head.write('RIFF', 0, 'latin1'); head.writeUInt32LE(36 + data.length, 4); head.write('WAVEfmt ', 8, 'latin1');
+  head.writeUInt32LE(16, 16); head.writeUInt16LE(formatCode, 20); head.writeUInt16LE(2, 22); head.writeUInt32LE(48000, 24);
+  head.writeUInt32LE(48000 * 8, 28); head.writeUInt16LE(8, 32); head.writeUInt16LE(32, 34);
+  head.write('data', 36, 'latin1'); head.writeUInt32LE(data.length, 40);
+  return Buffer.concat([head, data]);
+}
+
+test('样本像 MPEG-TS 同步字节、由本程序写出的 WAV：标明 ownWav 后仍按 WAV 量出响度', NEED_FFMPEG, () => {
+  // 1 kHz 正弦（48 帧一个周期），每 24 帧把一个样本的最低字节改成 0x47：0x47 每 192 字节出现一次，正是 M2TS 的包长；
+  // 不写明输入格式时 FFmpeg 9 把这个文件识别成 mpegts
+  const frames = 48000, data = Buffer.alloc(frames * 8);
+  for (let i = 0; i < frames; i++) {
+    data.writeFloatLE(0.25 * Math.sin(2 * Math.PI * i / 48), i * 8);
+    if (i % 24 === 5) data[i * 8] = 0x47;
+    data.copy(data, i * 8 + 4, i * 8, i * 8 + 4);
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'bm-wav-sync-'));
+  try {
+    const file = join(dir, 'tone.wav');
+    writeFileSync(file, riffWave(data));
+    const loud = measureLoudness(file, { ownWav: true });
+    assert.ok(Math.abs(loud.integrated - -12) < 0.5, JSON.stringify(loud));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// 假 ffmpeg 只把收到的参数写进文件、交一份 ebur128 汇总，不打开输入：这样断言的是程序交给 FFmpeg 的命令行本身。
+// 在子进程里调，输入若被预读（命名管道没有写的一方时会一直卡住），超时就判失败而不是把整个测试挂住。
+const POSIX_ONLY = { skip: process.platform === 'win32' && '用可执行脚本冒充 ffmpeg、用 mkfifo 建命名管道，只在类 Unix 系统上测' };
+function measureArgsInChild(dir, file, opts) {
+  const fake = join(dir, 'fake-ffmpeg.mjs'), argsOut = join(dir, 'args.json');
+  writeFileSync(fake, `#!${process.execPath}\nimport { writeFileSync } from 'node:fs';\n`
+    + `writeFileSync(${JSON.stringify(argsOut)}, JSON.stringify(process.argv.slice(2)));\n`
+    + `process.stderr.write('Summary:\\n  Integrated loudness:\\n    I:         -20.0 LUFS\\n  True peak:\\n    Peak:        -3.0 dBFS\\n');\n`, { mode: 0o755 });
+  const index = new URL('./index.mjs', import.meta.url).href;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e',
+    `const { measureLoudness } = await import(${JSON.stringify(index)}); measureLoudness(${JSON.stringify(file)}, ${JSON.stringify(opts)});`],
+  { env: { ...process.env, FFMPEG: fake }, encoding: 'utf8', timeout: 20000, windowsHide: true });
+  assert.equal(r.error?.code, undefined, `子进程超时或起不来（输入被预读了？）：${r.error?.message}`);
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(readFileSync(argsOut, 'utf8'));
+}
+
+test('外部给的音频带 RIFF/WAVE 头但不是 PCM 或浮点：命令行里没有 -f wav，与改动前逐字相同', POSIX_ONLY, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bm-wav-ext-'));
+  try {
+    const file = join(dir, 'voice.act');
+    writeFileSync(file, riffWave(Buffer.alloc(4096, 0x5a), 0x0133));
+    assert.deepEqual(measureArgsInChild(dir, file, {}),
+      ['-hide_banner', '-nostdin', '-nostats', '-i', file, '-map', '0:a:0', '-af', 'ebur128=peak=true', '-f', 'null', '-']);
+    assert.deepEqual(measureArgsInChild(dir, file, { ownWav: true }).slice(3, 6), ['-f', 'wav', '-i']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('输入是命名管道：量响度前不预读它', POSIX_ONLY, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bm-wav-fifo-'));
+  try {
+    const fifo = join(dir, 'in.wav');
+    assert.equal(spawnSync('mkfifo', [fifo]).status, 0, 'mkfifo 失败');
+    assert.equal(measureArgsInChild(dir, fifo, {}).includes('wav'), false);
+    assert.deepEqual(measureArgsInChild(dir, fifo, { ownWav: true }).slice(3, 6), ['-f', 'wav', '-i']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

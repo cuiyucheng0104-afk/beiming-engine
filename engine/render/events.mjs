@@ -164,7 +164,7 @@ export const command = defineCommand({
                 const dst = (dynTracks[tk] ??= {});
                 for (const [ck, cv] of Object.entries(chs)) {
                   if (typeof cv === 'number' && Number.isFinite(cv)) {
-                    (dst[ck] ??= new Array(f).fill(0)).push(+cv.toFixed(5));
+                    (dst[ck] ??= new Array(nFrames).fill(0))[f] = +cv.toFixed(5);
                   }
                 }
               }

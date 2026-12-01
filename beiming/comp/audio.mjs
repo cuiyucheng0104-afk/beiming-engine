@@ -207,9 +207,14 @@ export function mixEvents(input, { bed: bedKind = 'silence', tracks = [], mode =
   }
   for (const t of tracks) {
     if (!Number.isInteger(t.at) || t.at < 0) throw bad(`外部音轨的 at 必须是非负整数帧号，给的是 ${t.at}`);
+    if (t.gainDb !== undefined && (typeof t.gainDb !== 'number' || !Number.isFinite(t.gainDb))) {
+      throw bad(`外部音轨的 gainDb 必须是有限数，给的是 ${t.gainDb}`);
+    }
+    const gain = db(t.gainDb ?? 0);
+    if (!Number.isFinite(gain)) throw bad(`外部音轨的 gainDb 换算增益溢出，给的是 ${t.gainDb}`);
     const wav = readWav(readFileSync(t.path));
     const start = eventSample(t.at, 0, events.fps);
-    const r = addInto(mix, wav, start, db(t.gainDb ?? 0));
+    const r = addInto(mix, wav, start, gain);
     placements.push({ id: `track.${placements.length}`, audio: 'track', sync: 'onset', frame: t.at, sample: start, start, clippedHead: r.clippedHead, clippedTail: r.clippedTail });
   }
   return { left: mix.left, right: mix.right, length, placements };
@@ -240,50 +245,104 @@ export function writeWav({ left, right }) {
   return Buffer.concat([head, data]);
 }
 
-/** WAV 字节 → 两声道浮点样本。收 PCM 16、24、32 位整数和 32 位浮点，单声道复制成两声道；采样率必须是 48000 Hz */
-export function readWav(buf) {
-  if (buf.toString('latin1', 0, 4) !== 'RIFF' || buf.toString('latin1', 8, 12) !== 'WAVE') throw bad('不是 WAV 文件');
+/**
+ * 严格解析 WAV RIFF 头部与子块结构，返回格式信息、RIFF 边界与 data 切片。
+ * 仅在 RIFF 声明边界内扫描子块；拦截截断、重复 fmt/data、乱序 data、不完整采样帧与不支持的样本格式。
+ */
+export function parseWavHeader(buf, { errorCode = 'usage.bad-argument', checkBlockAlign = false, allowEmpty = true } = {}) {
+  const fail = (msg) => new CompError(errorCode, msg);
+  if (!Buffer.isBuffer(buf) || buf.length < 44 || buf.toString('latin1', 0, 4) !== 'RIFF' || buf.toString('latin1', 8, 12) !== 'WAVE') {
+    throw fail('不是有效的 RIFF WAVE 文件');
+  }
+  const riffSize = buf.readUInt32LE(4);
+  if (riffSize < 36 || 8 + riffSize > buf.length) {
+    throw fail(`WAV RIFF 声明长度（${8 + riffSize}）超出文件实际字节数（${buf.length}），文件已截断`);
+  }
+  const riffEnd = 8 + riffSize;
   let at = 12, fmt = null, data = null;
-  while (at + 8 <= buf.length) {
+  while (at < riffEnd) {
+    if (at + 8 > riffEnd || at + 8 > buf.length) {
+      throw fail('WAV 子块头部不完整，文件已截断');
+    }
     const id = buf.toString('latin1', at, at + 4);
     const size = buf.readUInt32LE(at + 4);
     const body = at + 8;
+    if (body + size > riffEnd || body + size > buf.length) {
+      throw fail(`WAV ${id.trim()} 数据块截断：声明 ${size} 字节，实际仅余 ${Math.min(riffEnd, buf.length) - body} 字节`);
+    }
     if (id === 'fmt ') {
-      if (size < 16 || body + 16 > buf.length) throw bad('WAV fmt 段截断或损坏');
+      if (fmt) throw fail('WAV 含重复 fmt 段');
+      if (size < 16) throw fail('WAV fmt 段截断或损坏');
       let format = buf.readUInt16LE(body);
+      const channels = buf.readUInt16LE(body + 2);
+      const sampleRate = buf.readUInt32LE(body + 4);
+      const blockAlign = buf.readUInt16LE(body + 12);
+      const bits = buf.readUInt16LE(body + 14);
       if (format === 0xfffe) {
-        if (size < 40 || body + 26 > buf.length) throw bad('WAV extensible fmt 段截断或损坏');
+        if (size < 40) throw fail('WAV extensible fmt 段截断或损坏');
         format = buf.readUInt16LE(body + 24);
       }
-      fmt = { format, channels: buf.readUInt16LE(body + 2), rate: buf.readUInt32LE(body + 4), bits: buf.readUInt16LE(body + 14) };
+      fmt = { format, channels, sampleRate, blockAlign, bits };
     } else if (id === 'data') {
-      data = buf.subarray(body, Math.min(buf.length, body + size));
+      if (!fmt) throw fail('WAV data 段不能出现在 fmt 段之前');
+      if (data) throw fail('WAV 含重复 data 段');
+      data = buf.subarray(body, body + size);
     }
     at = body + size + (size & 1);
   }
-  if (!fmt || !data) throw bad('WAV 缺 fmt 或 data 段');
-  if (fmt.rate !== SAMPLE_RATE) throw bad(`WAV 的采样率是 ${fmt.rate} Hz，只收 ${SAMPLE_RATE} Hz`);
-  if (fmt.channels !== 1 && fmt.channels !== 2) throw bad(`WAV 只收单声道或两声道，给的是 ${fmt.channels} 声道`);
+  if (!fmt || !data) throw fail('WAV 缺 fmt 或 data 段');
+  if (fmt.sampleRate !== SAMPLE_RATE) {
+    throw fail(`WAV 的采样率是 ${fmt.sampleRate} Hz，只收 ${SAMPLE_RATE} Hz`);
+  }
+  if (fmt.channels !== 1 && fmt.channels !== 2) {
+    throw fail(`WAV 只收单声道或两声道，给的是 ${fmt.channels} 声道`);
+  }
+  const supported = (fmt.format === 1 && (fmt.bits === 16 || fmt.bits === 24 || fmt.bits === 32))
+    || (fmt.format === 3 && fmt.bits === 32);
+  if (!supported) {
+    throw fail(`WAV 的样本格式不支持（格式码 ${fmt.format}，${fmt.bits} 位）`);
+  }
+  const frameBytes = fmt.channels * (fmt.bits / 8);
+  if (checkBlockAlign && fmt.blockAlign !== frameBytes) {
+    throw fail(`WAV blockAlign (${fmt.blockAlign}) 与声道×位深 (${frameBytes}) 不符`);
+  }
+  if ((!allowEmpty && data.length <= 0) || data.length % frameBytes !== 0) {
+    throw fail(`WAV data 段字节数（${data.length}）不是完整采样帧（${frameBytes} 字节）的整数倍或为空`);
+  }
+  return { ...fmt, riffEnd, frameBytes, data };
+}
+
+/** WAV 字节 → 两声道浮点样本。收 PCM 16、24、32 位整数和 32 位浮点，单声道复制成两声道；采样率必须是 48000 Hz */
+export function readWav(buf) {
+  const fmt = parseWavHeader(buf);
+  const { data, frameBytes } = fmt;
   const bytes = fmt.bits / 8;
   const read = fmt.format === 3 && fmt.bits === 32 ? (o) => data.readFloatLE(o)
     : fmt.format === 1 && fmt.bits === 16 ? (o) => data.readInt16LE(o) / 32768
       : fmt.format === 1 && fmt.bits === 24 ? (o) => data.readIntLE(o, 3) / 8388608
-        : fmt.format === 1 && fmt.bits === 32 ? (o) => data.readInt32LE(o) / 2147483648
-          : null;
-  if (!read) throw bad(`WAV 的样本格式不支持（格式码 ${fmt.format}，${fmt.bits} 位）`);
-  const frames = Math.floor(data.length / (bytes * fmt.channels));
+        : (o) => data.readInt32LE(o) / 2147483648;
+  const frames = data.length / frameBytes;
   const out = stereo(frames);
   for (let i = 0; i < frames; i++) {
-    const o = i * bytes * fmt.channels;
-    out.left[i] = read(o);
-    out.right[i] = fmt.channels === 2 ? read(o + bytes) : out.left[i];
+    const o = i * frameBytes;
+    const l = read(o);
+    const r = fmt.channels === 2 ? read(o + bytes) : l;
+    if (!Number.isFinite(l) || !Number.isFinite(r)) {
+      throw bad(`WAV 在样本 ${i} 处含非有限值（NaN / Infinity）`);
+    }
+    out.left[i] = l;
+    out.right[i] = r;
   }
   return out;
 }
 
-/** 用 ffmpeg ebur128 量一个文件（第一条音频流）：{ integrated: LUFS, truePeak: dBTP }；全零的 truePeak 是 −Infinity */
-export function measureLoudness(file, { timeoutMs } = {}) {
-  const { stderr } = runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-nostats', '-i', file, '-map', '0:a:0',
+/**
+ * 用 ffmpeg ebur128 量一个文件（第一条音频流）：{ integrated: LUFS, truePeak: dBTP }；全零的 truePeak 是 −Infinity。
+ * ownWav：文件是本程序自己写的 WAV 时传 true，写明 -f wav（内容规律的 WAV 会被 FFmpeg 9 误认成 mpegts）；
+ * 外部给的音频与成片不写格式，交给 FFmpeg 自动识别（有的别种格式也用 RIFF/WAVE 文件头，强制按 WAV 读会读错）。
+ */
+export function measureLoudness(file, { timeoutMs, ownWav = false } = {}) {
+  const { stderr } = runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-nostats', ...(ownWav ? ['-f', 'wav'] : []), '-i', file, '-map', '0:a:0',
     '-af', 'ebur128=peak=true', '-f', 'null', '-'], { timeoutMs, what: `量响度 ${file}` });
   const summary = stderr.slice(stderr.lastIndexOf('Summary:'));
   const i = /\bI:\s*(-?[\d.]+|-inf|nan)\s*LUFS/.exec(summary);
@@ -324,7 +383,7 @@ export function masterAudio(mix, workDir, { loudness = -14, truePeak = -1, timeo
   if (!Number.isFinite(loudness) || !Number.isFinite(truePeak)) throw bad('audio.loudness、audio.truePeak 必须是有限数');
   const rawPath = join(workDir, 'mix.wav');
   writeFileSync(rawPath, writeWav(mix));
-  const first = measureLoudness(rawPath, { timeoutMs });
+  const first = measureLoudness(rawPath, { timeoutMs, ownWav: true });
   const passes = [{ step: 'measure', gainDb: 0, ...first }];
   const out = join(workDir, 'master.wav');
   let ceilingDb = truePeak - LIMITER_MARGIN_DB;
@@ -340,10 +399,10 @@ export function masterAudio(mix, workDir, { loudness = -14, truePeak = -1, timeo
   function limitOnce(step, prefilter = '', timing = 'attack=5:release=50') {
     const pre = join(workDir, 'gain.wav');
     writeFileSync(pre, writeWav(scaled(mix, db(gainDb))));
-    runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-i', pre,
+    runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-f', 'wav', '-i', pre,
       '-af', `${prefilter}aresample=${SAMPLE_RATE * OVERSAMPLE},alimiter=limit=${limit.toFixed(6)}:${timing}:level=false:latency=true,aresample=${SAMPLE_RATE}`,
       '-c:a', 'pcm_f32le', '-ar', String(SAMPLE_RATE), '-ac', String(CHANNELS), '-bitexact', '-map_metadata', '-1', candidatePath], { timeoutMs, what: '限制器' });
-    last = measureLoudness(candidatePath, { timeoutMs });
+    last = measureLoudness(candidatePath, { timeoutMs, ownWav: true });
     passes.push({ step, gainDb, ...last });
   }
   for (let pass = 1; pass <= 10; pass++) {
@@ -367,7 +426,7 @@ export function masterAudio(mix, workDir, { loudness = -14, truePeak = -1, timeo
   for (let attempt = 0; ; attempt++) {
     const levels = [PRESETS['h264-crf14-bt709'], PRESETS.web].map((preset) => {
       const file = join(workDir, `aac-${preset.audioBitrate}.mp4`);
-      runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-i', candidatePath,
+      runTool(tools().ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-f', 'wav', '-i', candidatePath,
         ...audioMuxArgs(preset), file], { timeoutMs, what: 'AAC 预检' });
       return measureAac(file, { timeoutMs });
     });

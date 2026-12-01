@@ -9,7 +9,7 @@
 //              FFmpeg / ffprobe（要 libx264、aac、ebur128、colorspace）；film.json 声明的素材与源码里 staticFile / 'media/x' 字面量
 //              引用的素材都在 media/，且 sha256 与 prepare 写的 media/prepared.json 一致（素材在 prepare 之后被改过 → exit 4）。
 //              --check-only 到此为止，不启动 GPU（只跑一次运行时的 --help，确认它能启动）。
-//   2 GPU 守卫 ComfyUI 队列（COMFY_URL）有任务、nvidia-smi 利用率 > 10% → exit 5；查不到队列只记录（--require-idle-check 时也 exit 5）。
+//   2 GPU 守卫 复用 lib/slots.mjs：ComfyUI 队列（COMFY_URL）有任务、nvidia-smi 利用率超限或空闲显存不足 → exit 5；查不到队列只记录（--require-idle-check 时也 exit 5）。
 //              草图帧（--at / --frame）同样要过这一关；从不终止别人的进程。
 //   3 原生渲染 raea render（流式转发日志、超时 exit 124）；日志里出现 ERROR（例如着色器编译失败——运行时此时仍会 exit 0）一律判失败。
 //   4 母版     原生视频轨逐位复制 + 混音 PCM 按 BS.1770 实测线性增益编 AAC 48 kHz → master.mp4（母版不二次有损）；
@@ -39,6 +39,7 @@ import { declaredAssets, hashAsset, readFilmSpec, referencedAssets, sourceFiles 
 import { resolveRuntime } from '../native/runtime.mjs';
 import { SPEC_KINDS, specHash } from '../native/prepare.mjs';
 import * as D from '../native/delivery.mjs';
+import { probeSharedGpu } from './lib/slots.mjs';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 // 已验证的原生运行时版本：与 engine/native/runtime.lock.json 的 version 相同（tests/native 核对两处一致）；
@@ -115,38 +116,28 @@ async function checkAssets(spec) {
 
 // ───────── GPU 守卫 ─────────
 async function gpuGuard(a) {
-  const base = process.env.COMFY_URL || 'http://127.0.0.1:8188';
-  const comfy = { url: base, checked: false };
-  try {
-    const url = new URL('queue', base.endsWith('/') ? base : `${base}/`);
-    const r = await fetch(url, { signal: AbortSignal.timeout(2500) });
-    comfy.status = r.status;
-    if (!r.ok) comfy.reason = `HTTP ${r.status}`;
-    else {
-      const q = await r.json();
-      comfy.checked = true;
-      comfy.running = q.queue_running?.length ?? 0;
-      comfy.pending = q.queue_pending?.length ?? 0;
-    }
-  } catch (e) { comfy.reason = e.name === 'TimeoutError' ? '超时' : e.cause?.code || e.message; }
-  if (comfy.checked && (comfy.running || comfy.pending)) throw fail(EXIT.BUSY, 'comfy', `ComfyUI 队列有任务（运行 ${comfy.running}、排队 ${comfy.pending}）`, '等它跑完再渲；从不终止别人的任务');
+  const p = await probeSharedGpu({ env: process.env, maxUtil: a['max-gpu-util'] });
+  const { comfy } = p;
+  if (comfy.checked && (comfy.running || comfy.pending)) {
+    throw fail(EXIT.BUSY, 'comfy', `ComfyUI 队列有任务（运行 ${comfy.running}、排队 ${comfy.pending}）`, '等它跑完再渲；从不终止别人的任务');
+  }
   if (!comfy.checked) {
     if (a['require-idle-check']) throw fail(EXIT.BUSY, 'idle-unknown', `查不到 ComfyUI 队列（${comfy.reason}），无法确认共享 GPU 空闲`, '确认工作站空闲后去掉 --require-idle-check，或修好 COMFY_URL');
-    if (process.env.COMFY_URL) warn(`COMFY_URL 查询失败（${comfy.reason}），按「未检查」记录`);
+    if (process.env.COMFY_URL?.trim()) warn(`COMFY_URL 查询失败（${comfy.reason}），按「未检查」记录`);
   }
-  const rawMax = a['max-gpu-util'] ?? (process.env.BEIMING_GPU_BUSY_UTIL !== undefined && process.env.BEIMING_GPU_BUSY_UTIL !== '' ? Number(process.env.BEIMING_GPU_BUSY_UTIL) : 10);
-  if (!Number.isFinite(rawMax) || rawMax < 0 || rawMax > 100) throw fail(EXIT.USAGE, 'bad-value', `GPU 占用上限要在 0–100 之间：${rawMax}`);
-  const maxGpuUtil = rawMax;
-  const nvidia = { available: false, busy: false, maxUtil: maxGpuUtil };
-  try {
-    const p = runQuick('nvidia-smi', ['--query-gpu=name,utilization.gpu', '--format=csv,noheader,nounits'], { timeoutMs: 5000, label: 'nvidia-smi' });
-    if (p.status === 0) {
-      nvidia.available = true;
-      nvidia.samples = p.stdout.trim().split(/\r?\n/).filter(Boolean);
-      nvidia.busy = nvidia.samples.some(l => Number(l.split(',').at(-1).trim()) > maxGpuUtil);
-    }
-  } catch (e) { if (e.exitCode !== EXIT.ENV) throw e; }
-  if (nvidia.busy) throw fail(EXIT.BUSY, 'gpu', `GPU 利用率超过 ${maxGpuUtil}%：${nvidia.samples.join('；')}`, '共享工作站空闲后再渲（桌面自用可设 BEIMING_GPU_BUSY_UTIL 或 --max-gpu-util）');
+  const nvidia = {
+    available: p.nvidia.available,
+    busy: p.nvidia.busy,
+    maxUtil: p.thresholds.maxUtil,
+    minFreeMB: p.thresholds.minFreeMB,
+    ...(p.nvidia.available ? {
+      samples: p.nvidia.gpus.map(g => `${g.name}, ${g.util}, ${g.memUsedMB}, ${g.memTotalMB}`),
+      gpus: p.nvidia.gpus,
+    } : {}),
+  };
+  if (nvidia.busy) {
+    throw fail(EXIT.BUSY, 'gpu', `共享 GPU 正忙：${p.nvidia.reasons.join('；')}`, '共享工作站空闲后再渲（桌面自用可设 BEIMING_GPU_BUSY_UTIL / BEIMING_GPU_MIN_FREE_MB 或 --max-gpu-util）');
+  }
   return { comfy, nvidia };
 }
 

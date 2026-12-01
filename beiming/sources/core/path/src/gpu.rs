@@ -1611,6 +1611,15 @@ pub struct EnvMap {
     pub texels: Vec<[f32; 4]>,
 }
 
+/// 北冥：运动模糊的一步（`Gpu::render_shutter`）：快门窗口里一个时刻的场景、它的准备结果与全局参数（`Gpu::render` 的那一串
+/// 实参），和在它上面渲几个颜色样本。
+pub struct ShutterStep {
+    pub scene: Scene,
+    pub prep: crate::Prepared,
+    pub params: Params,
+    pub samples: u32,
+}
+
 pub struct Frame {
     pub width: u32,
     pub height: u32,
@@ -2518,6 +2527,18 @@ impl Gpu {
     /// 不改颜色样本：要不要辅助层，颜色逐位相同。
     #[allow(clippy::too_many_arguments)]
     pub fn render(&self, scene: &Scene, tri_verts: &[[f32; 4]], groups: [usize; GROUPS], nodes: &[u8], emitters: &[[f32; 4]], emitter_tris: &[crate::GpuEmitterTri], light_tree: &[[f32; 4]], env: &EnvMap, env_cdf: &[f32], energy: &[[f32; 4]], base: Params, spp: u32, aux: bool, timings: &mut Vec<(String, f64)>) -> Result<Frame> {
+        self.render_shutter(scene, tri_verts, groups, nodes, emitters, emitter_tris, light_tree, env, env_cdf, energy, base, spp, aux, timings, None)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// 北冥：`render`，可带运动模糊。`shutter` 是 None 时就是 `render`。给了的话，传进来的这份场景（第 F 帧起点那一刻）只用来
+    /// 清零与出辅助样本（辅助层照时间键契约取 sub = 0、快门按 0），颜色样本一个也不在它上面渲；之后反复调 `shutter` 取下一步
+    /// （`ShutterStep`：快门窗口里一个时刻的场景，和在它上面渲几个颜色样本），直到它返回 None。输出缓冲跨各步不清零、接着
+    /// 累加，样本号跨各步连着编（`spp` 是各步样本数之和），所以各步的场景相同时与不带快门逐位相同。
+    /// 这是把「每条相机射线各取一个时刻」（Cycles 的做法）换成「每一步整幅画面同一个时刻」：不用动内核的求交与两种加速结构，
+    /// 步数等于样本数时每个样本一个时刻，期望相同。代价是每一步要重建并重传一次场景。
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_shutter(&self, scene: &Scene, tri_verts: &[[f32; 4]], groups: [usize; GROUPS], nodes: &[u8], emitters: &[[f32; 4]], emitter_tris: &[crate::GpuEmitterTri], light_tree: &[[f32; 4]], env: &EnvMap, env_cdf: &[f32], energy: &[[f32; 4]], base: Params, spp: u32, aux: bool, timings: &mut Vec<(String, f64)>, shutter: Option<&mut dyn FnMut() -> Result<Option<ShutterStep>>>) -> Result<Frame> {
         let d = &self.device;
         let (w, h) = (scene.width, scene.height);
         // 北冥：掩码为 0 时每个样本取的是同一个点，画面不收敛而不报错，所以开渲前拦住。
@@ -2545,7 +2566,7 @@ impl Gpu {
         self.sync_tables(&up, &mut enc);
         self.queue.submit([enc.finish()]);
         let (mut submits, mut syncs) = (1u64, 0u64);
-        let dispatch = |enc: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline| {
+        let dispatch = |enc: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, bg: &wgpu::BindGroup| {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bg, &[]);
@@ -2560,7 +2581,7 @@ impl Gpu {
             p.integrator.pass_kind = PASS_KIND_AUX;
             self.queue.write_buffer(b_params, 0, bytemuck::bytes_of(&p));
             let mut enc = d.create_command_encoder(&Default::default());
-            dispatch(&mut enc, aux_pipeline);
+            dispatch(&mut enc, aux_pipeline, bg);
             self.queue.submit([enc.finish()]);
             submits += 1;
             self.device.poll(wgpu::PollType::wait_indefinitely())?;
@@ -2577,27 +2598,51 @@ impl Gpu {
         });
         let mut batch = fixed_batch.unwrap_or(4);
         let mut s = 0u32;
-        while s < spp {
-            let start = Instant::now();
-            let count = batch.min(spp - s);
-            let samples = &mut params[..count as usize];
-            for (k, sample) in samples.iter_mut().enumerate() {
-                sample.size[2] = s + k as u32;
+        // 北冥：一段颜色样本，样本号从 `s` 到 `end`，在 `up` 这份场景上、用全局参数 `p` 渲。
+        let mut run = |up: &Uploaded, pipeline: &wgpu::ComputePipeline, p: Params, end: u32, submits: &mut u64, syncs: &mut u64| -> Result<()> {
+            while s < end {
+                let start = Instant::now();
+                let count = batch.min(end - s);
+                let samples = &mut params[..count as usize];
+                for (k, sample) in samples.iter_mut().enumerate() {
+                    *sample = p;
+                    sample.size[2] = s + k as u32;
+                }
+                self.queue.write_buffer(&staging, 0, bytemuck::cast_slice(samples));
+                let mut enc = d.create_command_encoder(&Default::default());
+                for k in 0..count {
+                    enc.copy_buffer_to_buffer(&staging, u64::from(k) * param_size, &up.params, 0, param_size);
+                    dispatch(&mut enc, pipeline, &up.bg);
+                }
+                self.queue.submit([enc.finish()]);
+                *submits += 1;
+                self.device.poll(wgpu::PollType::wait_indefinitely())?;
+                *syncs += 1;
+                s += count;
+                if fixed_batch.is_none() {
+                    // 按刚完成的批次估算半秒能跑几个样本，避免长命令触发 Windows 驱动超时。
+                    batch = ((f64::from(count) * 0.5 / start.elapsed().as_secs_f64()) as u32).clamp(1, MAX_BATCH);
+                }
             }
-            self.queue.write_buffer(&staging, 0, bytemuck::cast_slice(samples));
-            let mut enc = d.create_command_encoder(&Default::default());
-            for k in 0..count {
-                enc.copy_buffer_to_buffer(&staging, u64::from(k) * param_size, b_params, 0, param_size);
-                dispatch(&mut enc, &pipeline);
-            }
-            self.queue.submit([enc.finish()]);
-            submits += 1;
-            self.device.poll(wgpu::PollType::wait_indefinitely())?;
-            syncs += 1;
-            s += count;
-            if fixed_batch.is_none() {
-                // 按刚完成的批次估算半秒能跑几个样本，避免长命令触发 Windows 驱动超时。
-                batch = ((f64::from(count) * 0.5 / start.elapsed().as_secs_f64()) as u32).clamp(1, MAX_BATCH);
+            Ok(())
+        };
+        match shutter {
+            None => run(&up, &pipeline, p, spp, &mut submits, &mut syncs)?,
+            Some(next) => {
+                let mut end = 0u32;
+                while let Some(step) = next()? {
+                    let moment = self.upload(&step.scene, b_film, &step.prep.tri_verts, step.prep.groups, bytemuck::cast_slice(&step.prep.nodes), &step.prep.emitters, &step.prep.gpu_emitter_tris, crate::ltree::nodes_of(step.prep.light_tree.as_ref()), &step.prep.env, &step.prep.env_cdf, &step.prep.energy, &mut vec![])?;
+                    let mut enc = d.create_command_encoder(&Default::default());
+                    self.sync_tables(&moment, &mut enc);
+                    self.queue.submit([enc.finish()]);
+                    submits += 1;
+                    let mut p = step.params;
+                    moment.place(&mut p);
+                    self.no_vis_bufs.place(&mut p);
+                    p.integrator.pass_kind = PASS_KIND_COLOR;
+                    end = end.saturating_add(step.samples).min(spp);
+                    run(&moment, &self.pipeline_of(&moment.kernel, film, COLOR_ENTRY), p, end, &mut submits, &mut syncs)?;
+                }
             }
         }
         timings.push(("trace_ms".into(), t1.elapsed().as_secs_f64() * 1000.0));

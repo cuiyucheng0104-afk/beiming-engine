@@ -1,12 +1,43 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { createWriteStream, renameSync, rmSync, statSync } from 'node:fs';
+import { accessSync, constants, createWriteStream, lstatSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, extname, join, resolve } from 'node:path';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { CompError, bad, spillFilter, tools } from './stitch.mjs';
 
-const failure = (message) => new CompError('failure.ffmpeg', message);
+const failure = (message, cause, hint = '') => {
+  const err = new CompError('failure.ffmpeg', message, hint);
+  if (cause !== undefined) err.cause = cause;
+  return err;
+};
+
+/** 校验输出文件路径：拒空串/空字节/末尾目录分隔符与不可写旧文件；编码输出同时拒目录目标。 */
+export function validateOutputPath(path, { rejectDirectory = true } = {}) {
+  if (typeof path !== 'string' || !path.trim() || path.includes('\0')) {
+    throw bad('输出路径必须是不含空字节的非空字符串');
+  }
+  // resolve 会吃掉末尾的分隔符，"master.mp4/" 会变成覆盖 master.mp4，所以先拒
+  if (/[\\/]$/.test(path)) throw bad(`输出路径不能以目录分隔符结尾：${path}`);
+  const target = resolve(path);
+  let existing;
+  try {
+    existing = lstatSync(target, { throwIfNoEntry: false });
+  } catch (e) {
+    throw failure(`编码暂存前检查输出路径失败：${path}（${e.code ?? e.message}）`, e);
+  }
+  if (existing?.isDirectory()) {
+    if (rejectDirectory) throw bad(`输出路径是目录：${path}`);
+    return target;
+  }
+  // 改名落盘只看目录权限，会越过旧文件自己的只读保护；编码前先按旧文件的写权限拒
+  if (existing) {
+    try { accessSync(target, constants.W_OK); } catch (e) {
+      throw failure(`编码输出已存在且不可写：${path}`, e, '要重出就先改掉旧文件的只读属性，或换一个输出路径');
+    }
+  }
+  return target;
+}
 
 // 拼接进程读 stdout，编码进程写 stdin。close 意味着进程和管道均已回收。
 export function startPipe(bin, args, direction, controller, timeoutMs = 600000, expectedFrames) {
@@ -55,8 +86,7 @@ export function startPipe(bin, args, direction, controller, timeoutMs = 600000, 
 }
 
 function atomicSink(path, encoder) {
-  if (typeof path !== 'string' || !path.length) throw bad('输出端需要目标 path');
-  const target = resolve(path);
+  const target = validateOutputPath(path, { rejectDirectory: Boolean(encoder) });
   const tmp = join(dirname(target), `.beiming-${randomUUID()}${extname(target)}`);
   const controller = new globalThis.AbortController();
   const { signal } = controller;
@@ -115,12 +145,18 @@ function atomicSink(path, encoder) {
       signal.throwIfAborted();
       // FFmpeg 在零帧时也可能成功写出容器头，须在回收进程后、替换成品前检查。
       if (encoder && (!hasInput || statSync(tmp).size === 0)) throw new Error('编码输入或产物为空');
+      const existing = lstatSync(target, { throwIfNoEntry: false });
+      if (existing && !existing.isDirectory()) {
+        try { accessSync(target, constants.W_OK); } catch (e) {
+          throw failure(`编码输出已存在且不可写：${path}`, e, '要重出就先改掉旧文件的只读属性，或换一个输出路径');
+        }
+      }
       renameSync(tmp, target);
       published = true;
     } catch (e) {
       await reaped;
       rmSync(tmp, { force: true });
-      throw signal.reason ?? failure(`发布输出失败：${e.message}`);
+      throw signal.reason ?? (e instanceof CompError ? e : failure(`发布输出失败：${e.message}`));
     }
   }
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -203,3 +203,60 @@ async function checkBackpressure(t, slowPreset) {
 for (const slowPreset of ['preview', 'web']) {
   test(`M21 双路分发等待 ${slowPreset} 端真实管道 drain 后才发送下一块`, { ...needFFmpeg, timeout: 15000 }, (t) => checkBackpressure(t, slowPreset));
 }
+
+test('输出端拒绝覆盖只读旧成品、末尾带目录分隔符的路径与编码端目录目标', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const { dir, path } = fixture(t);
+  writeFileSync(path, 'keep-readonly');
+  chmodSync(path, 0o444);
+  t.after(() => { try { chmodSync(path, 0o644); } catch {} });
+
+  // openFileSink 与 openEncoderSink 在入口处拒绝覆写只读文件且不残留临时文件
+  assert.throws(
+    () => openFileSink({ path }),
+    (err) => err?.name === 'CompError' && err.code === 'failure.ffmpeg' && err.cause instanceof Error,
+  );
+  assert.throws(
+    () => openEncoderSink({ path, bin: process.execPath, args: ['-e', 'process.exit(0)'] }),
+    (err) => err?.name === 'CompError' && err.code === 'failure.ffmpeg' && err.cause instanceof Error,
+  );
+  assert.equal(readFileSync(path, 'utf8'), 'keep-readonly');
+  assert.equal(statSync(path).mode & 0o777, 0o444);
+  assert.deepEqual(readdirSync(dir), ['out.mp4']);
+
+  // 恢复可写后，末尾带斜杠路径仍被拒绝，防止 resolve 吞掉分隔符覆盖同名文件
+  chmodSync(path, 0o644);
+  for (const badPath of [`${path}/`, `${path}\\`, '   ', `${path}\0x`]) {
+    assert.throws(
+      () => openFileSink({ path: badPath }),
+      { name: 'CompError', code: 'usage.bad-argument' },
+    );
+    assert.throws(
+      () => openEncoderSink({ path: badPath, bin: process.execPath, args: ['-e', 'process.exit(0)'] }),
+      { name: 'CompError', code: 'usage.bad-argument' },
+    );
+  }
+  assert.equal(readFileSync(path, 'utf8'), 'keep-readonly');
+
+  // openEncoderSink 在入口拒绝已有目录目标
+  const dirTarget = join(dir, 'as-dir');
+  mkdirSync(dirTarget);
+  assert.throws(
+    () => openEncoderSink({ path: dirTarget, bin: process.execPath, args: ['-e', 'process.exit(0)'] }),
+    { name: 'CompError', code: 'usage.bad-argument' },
+  );
+
+  // encode 流式入口透传同样保护，返回 rejected Promise 且不覆写只读文件
+  chmodSync(path, 0o444);
+  await assert.rejects(
+    encode({ graph: smallGraph, outputs: [{ preset: 'web', path }], sinkFactory: openEncoderSink }),
+    { name: 'CompError', code: 'failure.ffmpeg' },
+  );
+  assert.equal(readFileSync(path, 'utf8'), 'keep-readonly');
+  chmodSync(path, 0o644);
+  await assert.rejects(
+    encode({ graph: smallGraph, outputs: [{ preset: 'web', path: `${path}/` }], sinkFactory: openEncoderSink }),
+    { name: 'CompError', code: 'usage.bad-argument' },
+  );
+  assert.equal(readFileSync(path, 'utf8'), 'keep-readonly');
+  assert.deepEqual(readdirSync(dir).sort(), ['as-dir', 'out.mp4']);
+});

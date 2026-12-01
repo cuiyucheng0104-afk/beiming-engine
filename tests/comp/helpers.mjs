@@ -50,4 +50,4 @@ export function parseEnvelope(stdout) {
 }
 
 // 记下仓库工作区状态，用来证明 --help 之类的调用没有副作用
-export const worktreeState = dir => spawnSync('git', ['-C', dir, 'status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8' }).stdout;
+export const worktreeState = dir => spawnSync('git', ['-C', dir, 'status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8', maxBuffer: Infinity }).stdout;
