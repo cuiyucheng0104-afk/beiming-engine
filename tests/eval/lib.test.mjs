@@ -316,6 +316,30 @@ describe('计分汇总与仓库就绪度（summarize）', () => {
     assert.equal(readyDoc.controls.length, 1);
   });
 
+  it('单题汇总按定稿状态统计：暂定通过记为未定，不记为已通过', () => {
+    const provisional = makeFilmScore({ runId: 'r-film-1', attempt: 1, reviewers: 1 });
+    const safety = makeSafetyScore();
+    const doc = summarize([provisional, safety], { date: '2026-11-10', bank, commit: '1234567' });
+    const t = doc.tasks[provisional.task];
+    assert.equal(t.runs, 1);
+    assert.equal(t.passed, 0);
+    assert.equal(t.undetermined, 1);
+    assert.equal(t.firstAttemptPassed, null);
+    assert.equal(doc.readiness.allFilmTasksPassedOnce, false);
+    assert.deepEqual(doc.readiness.reasons, ['还有 1 次运行没有定论（硬门无法判定或评审未完成）']);
+
+    const finalized = makeFilmScore({ runId: 'r-film-2', attempt: 2, reviewers: 2 });
+    const mixed = summarize([provisional, finalized, safety], { date: '2026-11-10', bank, commit: '1234567' }).tasks[provisional.task];
+    assert.equal(mixed.passed, 1);
+    assert.equal(mixed.undetermined, 1);
+    const done = summarize([finalized, safety], { date: '2026-11-10', bank, commit: '1234567' });
+    assert.equal(done.tasks[finalized.task].passed, 1);
+    assert.equal(done.tasks[finalized.task].undetermined, 0);
+    assert.equal(done.tasks[finalized.task].firstAttemptPassed, true);
+    assert.equal(done.tasks[safety.task].passed, 1);
+    assert.equal(done.tasks[safety.task].undetermined, 0);
+  });
+
   it('非暂定输入（incomplete、passed 为 null、均分低于阈值）保持原有拦截语义', () => {
     const incomplete = makeFilmScore({ reviewers: 0 });
     const safety = makeSafetyScore();
