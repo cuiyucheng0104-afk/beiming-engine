@@ -29,15 +29,23 @@ export function parseFilms(s) {
 
 /** 一个进程里同时出 n 部片；返回 { seconds, hashes: string[][]（每部片的逐帧哈希） } */
 export async function runFilms({ gpu, n, file, width, height, fps, frames, inflight, encode, tmp, verify = false, encoder = 'x264', pixFmt = 'rgba' }) {
-  const first = await createHost({ gpu, width, height, fps });
-  const hosts = [first];
-  for (let i = 1; i < n; i++) hosts.push(await createHost({ gpu, width, height, fps, device: first.device }));
-  const works = [];
-  for (const h of hosts) works.push(await h.load(file));
-  const encoders = encode ? hosts.map((_, i) => startEncoder({ width, height, fps, out: path.join(tmp, `film-${n}-${i}.mp4`), encoder, pixFmt })) : [];
-  const hashes = hosts.map(() => []);
-  const t0 = process.hrtime.bigint();
+  const hosts = [];
+  const encoders = [];
+  let t0, hashes, adapter;
   try {
+    const first = await createHost({ gpu, width, height, fps });
+    hosts.push(first);
+    adapter = first.device.adapterInfo;
+    for (let i = 1; i < n; i++) hosts.push(await createHost({ gpu, width, height, fps, device: first.device }));
+    const works = [];
+    for (const h of hosts) works.push(await h.load(file));
+    if (encode) {
+      for (let i = 0; i < hosts.length; i++) {
+        encoders.push(startEncoder({ width, height, fps, out: path.join(tmp, `film-${n}-${i}.mp4`), encoder, pixFmt }));
+      }
+    }
+    hashes = hosts.map(() => []);
+    t0 = process.hrtime.bigint();
     await Promise.all(hosts.map((host, i) => renderFrames({
       host, work: works[i], from: 0, to: frames, inflight, format: pixFmt,
       onFrame: async (f, px) => { if (verify) hashes[i][f] = sha16(px); if (encode) await encoders[i].write(px); },
@@ -47,11 +55,12 @@ export async function runFilms({ gpu, n, file, width, height, fps, frames, infli
     await Promise.all(encoders.map(x => x.abort().catch(() => {})));
     throw e;
   } finally {
-    // 先放掉后建的、共用 first 的设备的宿主，最后放 first（它的 dispose 会销毁自己建的设备）
-    for (const h of hosts.slice(1)) h.dispose();
-    first.dispose();
+    // 先放掉后建的、共用首个宿主设备的宿主，最后放首个宿主（它的 dispose 会销毁自己建的设备）
+    for (let i = hosts.length - 1; i >= 0; i--) {
+      try { await hosts[i].dispose(); } catch { /* 忽略清理异常 */ }
+    }
   }
-  return { seconds: elapsed(t0), hashes, adapter: first.device.adapterInfo };
+  return { seconds: elapsed(t0), hashes, adapter };
 }
 
 export const command = defineCommand({
@@ -63,7 +72,7 @@ export const command = defineCommand({
     films: { type: 'string', default: '1,2,4,8', arg: '<n,n,…>', describe: '要测的并发部数（默认 1,2,4,8）' },
     frames: { type: 'integer', default: 96, arg: '<n>', describe: '每部片的帧数（默认 96）' },
     size: { type: 'string', default: '1920x1080', arg: '<WxH>', describe: '画幅（默认 1920x1080）' },
-    fps: { type: 'integer', default: 24, arg: '<n>', describe: '帧率（默认 24）' },
+    fps: { type: 'integer', default: 24, min: 1, arg: '<n>', describe: '帧率（默认 24）' },
     inflight: { type: 'integer', default: 3, arg: '<n>', describe: '每部片同时在途的读回帧数（默认 3）' },
     'pix-fmt': { type: 'string', default: 'rgba', choices: ['rgba', 'yuv420p'], arg: '<格式>', describe: '读回与编码输入像素格式（默认 rgba；yuv420p 在 GPU 侧转 BT.709 限范围）' },
     encode: { type: 'boolean', describe: '每部片各接一个 FFmpeg 编码器（输出到临时目录，测完删掉）' },
@@ -81,7 +90,7 @@ export const command = defineCommand({
     if (!(inflight >= 1)) throw usageError('bad-value', `--inflight 要 ≥ 1，收到 ${inflight}`, null);
     const gpu = await loadGpu();
     const tmp = encode ? fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-offscreen-bench-')) : null;
-    ctx.onCleanup(() => { if (tmp) fs.rmSync(tmp, { recursive: true, force: true }); });
+    const undo = ctx.onCleanup(() => { if (tmp) fs.rmSync(tmp, { recursive: true, force: true }); });
     const common = { gpu, file, width, height, fps, frames, inflight, encode, tmp, encoder, pixFmt };
     let baseline, adapter;
     const runs = [];
@@ -103,6 +112,7 @@ export const command = defineCommand({
       }
     } finally {
       if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+      undo();
     }
     return { data: { work: path.relative(process.cwd(), file), size: `${width}x${height}`, fps, frames, pixFmt, encode, encoder: encode ? encoder : null, adapter, runs } };
   },

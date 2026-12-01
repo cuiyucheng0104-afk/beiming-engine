@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 北冥仓库 · 新建作品：把路线模版复制成 films/<名字>/，替换 {{NAME}} / {{TITLE}}，生成 film.json v2，校验通过后才落盘，打印下一步命令。
-//   node tools/new-film.mjs <路线> <名字> [--title 片名] [--profile 档位] [--dry-run] [--check-timeout 秒] [--json]
+//   node tools/new-film.mjs <路线> <名字> [--title 片名] [--profile 档位] [--backend 后端] [--dry-run] [--check-timeout 秒] [--json]
 //   npm run new -- <路线> <名字> [选项]
 // 路线、模版位置、下一步命令都从路线注册表 routes/routes.json 读（tools/lib/routes.mjs）；命令约定见 docs/CLI.md。
 //
@@ -97,8 +97,38 @@ function pickProfile({ opt, declared, registry, profiles }) {
   throw new CliError('contract.template', `模版声明的${msg}`, '改模版 film.json 的 output.profile，或用 --profile 指定');
 }
 
+const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+const QA_RANGE_PAIRS = [['from', 'to'], ['in', 'out'], ['start', 'end'], ['inFrame', 'outFrame']];
+
+function rescaleQaRange(r, f, shots, frameCount) {
+  if (!isObj(r)) return r;
+  const shot = typeof r.shot === 'string' && Array.isArray(shots)
+    ? shots.find(s => isObj(s) && s.id === r.shot && Number.isInteger(s.in) && Number.isInteger(s.out))
+    : null;
+  const lo = shot ? shot.in : 0;
+  const hi = shot ? shot.out : frameCount;
+  const o = { ...r };
+  let paired = false;
+  for (const [k1, k2] of QA_RANGE_PAIRS) {
+    if (Number.isInteger(o[k1]) && Number.isInteger(o[k2])) {
+      const a = clamp(f(o[k1]), lo, hi - 1);
+      const b = clamp(Math.max(f(o[k2]), a + 1), a + 1, hi);
+      o[k1] = a;
+      o[k2] = b;
+      paired = true;
+    }
+  }
+  if (!paired) {
+    for (const [k1, k2] of QA_RANGE_PAIRS) {
+      if (Number.isInteger(o[k1])) o[k1] = clamp(f(o[k1]), lo, hi);
+      if (Number.isInteger(o[k2])) o[k2] = clamp(f(o[k2]), lo, hi);
+    }
+  }
+  return o;
+}
+
 /**
- * 帧率变了：镜头、事件、停顿、海报帧按比例换算到新帧率（四舍五入后首尾相接，最后一镜止于 frameCount）。
+ * 帧率变了：镜头、事件、停顿、qa 帧段与海报帧按比例换算到新帧率（四舍五入后首尾相接，最后一镜止于 frameCount）。
  * 按节拍（beat）写的事件要靠节拍表重算，这里不猜，直接拒绝。返回换算说明（给警告用）。
  */
 function rescaleFrames(film, ratio, frameCount, where) {
@@ -131,6 +161,25 @@ function rescaleFrames(film, ratio, frameCount, where) {
     if (film.events.length) notes.push(`${film.events.length} 个事件的帧号按比例换算（落在所属镜头内）`);
   }
   if (Array.isArray(film.holds)) film.holds = film.holds.map(h => (isObj(h) ? { ...h, in: Math.min(f(h.in), frameCount - 1), out: Math.min(Math.max(f(h.out), f(h.in) + 1), frameCount) } : h));
+  if (isObj(film.qa)) {
+    let qaScaled = false;
+    for (const key of ['intentional', 'holds', 'blackouts', 'flashes']) {
+      if (Array.isArray(film.qa[key])) {
+        film.qa[key] = film.qa[key].map(r => rescaleQaRange(r, f, film.shots, frameCount));
+        if (film.qa[key].length) qaScaled = true;
+      }
+    }
+    if (Array.isArray(film.qa.waivers)) {
+      film.qa.waivers = film.qa.waivers.map(w => {
+        if (!isObj(w) || !Array.isArray(w.frames) || w.frames.length !== 2 || !w.frames.every(Number.isInteger)) return w;
+        const a = clamp(f(w.frames[0]), 0, frameCount - 1);
+        const b = clamp(Math.max(f(w.frames[1]), a + 1), a + 1, frameCount);
+        qaScaled = true;
+        return { ...w, frames: [a, b] };
+      });
+    }
+    if (qaScaled) notes.push('qa 里按帧号写的区间与豁免帧段按比例换算');
+  }
   if (Number.isInteger(film.posterFrame)) film.posterFrame = Math.min(f(film.posterFrame), frameCount - 1);
   if (film.shots?.some(s => Array.isArray(s?.tracks) && s.tracks.some(t => Number.isInteger(t?.step) && t.step > 1))) notes.push('镜头里有一拍 n 的轨道：新帧率下画格节奏会变，切点要重新落在画格上');
   return notes;
@@ -445,7 +494,7 @@ async function run(ctx) {
 export const command = defineCommand({
   name: 'new-film',
   summary: '从路线模版新建一部作品：复制 routes/<路线>/template 到 films/<名字>/，生成并校验 film.json v2，打印下一步命令',
-  usage: ['node tools/new-film.mjs <路线> <名字> [--title 片名] [--profile 档位] [--dry-run] [--json]', 'npm run new -- <路线> <名字> [选项]'],
+  usage: ['node tools/new-film.mjs <路线> <名字> [--title 片名] [--profile 档位] [--backend 后端] [--dry-run] [--json]', 'npm run new -- <路线> <名字> [选项]'],
   description: () => {
     const { raw } = readRegistry(ROOT);
     const ok = raw && !validateRegistry(raw).length;
@@ -455,7 +504,7 @@ export const command = defineCommand({
       '不改模版、不渲染、不覆盖已有目录；--dry-run 不写仓库里的任何文件。产物只写到 films/<名字>/out/（不提交）。'];
   },
   positionals: [
-    { name: 'route', label: '<路线>', describe: 'a / b / c（也接受旧名与目录名，会提示改写）' },
+    { name: 'route', label: '<路线>', describe: 'a / b / c / d（也接受旧名与目录名，会提示改写）' },
     { name: 'name', label: '<名字>', describe: '作品名：小写字母、数字、连字符；同时是目录名与 film.json 的 id' },
   ],
   options: {
