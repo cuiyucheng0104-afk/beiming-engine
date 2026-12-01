@@ -7,7 +7,7 @@
   color     Cycles 的 Combined 对核心的 color.f32（RGB）
   group:<名> Cycles 的分灯组（Combined_<名>）对核心的 lightgroup-<名>.f32
   diffuseColor、denoiseNormal 同 cycles_parity.py
-区域：物体编号等于某个数、上下左右一圈也是它的像素。结果一行 JSON 打在 stdout，前缀 CORE_PARITY。
+区域：物体编号等于某个数、上下左右一圈也是它的像素；或者一个像素框（灯面没有物体编号，按投影取）。结果一行 JSON 打在 stdout，前缀 CORE_PARITY。
 """
 import importlib.util
 import json
@@ -84,6 +84,17 @@ def link(scene, lamp, receivers):
     lamp.light_linking.receiver_collection = coll
 
 
+def light_box(scene, lamp, margin=2):
+    """矩形灯发光面在画面上的投影里面（往里缩 margin 像素）的像素框 [x0, y0, x1, y1)，行从上往下数：灯面没有物体编号，按几何取"""
+    from bpy_extras.object_utils import world_to_camera_view
+    from mathutils import Vector
+    bpy.context.view_layer.update()
+    hx, hy = lamp.data.size / 2, lamp.data.size_y / 2
+    pts = [world_to_camera_view(scene, scene.camera, lamp.matrix_world @ Vector((x, y, 0))) for x in (-hx, hx) for y in (-hy, hy)]
+    xs, ys = [p.x * SIZE for p in pts], [(1 - p.y) * SIZE for p in pts]
+    return [math.ceil(min(xs)) + margin, math.ceil(min(ys)) + margin, math.floor(max(xs)) - margin, math.floor(max(ys)) - margin]
+
+
 def no_point(scene):
     bpy.data.objects.remove(scene.objects['lamp'], do_unlink=True)
 
@@ -147,10 +158,10 @@ def case_panel_seen(scene):
     """正对相机的可见矩形灯（相机直接看到它的发光面）：灯面上的亮度与它的分灯组"""
     no_point(scene)
     floor(scene, principled('ground'), index=2)
-    lamp = rect_light(scene, 'Panel', (0, 1, 0), (1.0, 0.6), 50.0, visible=True)
+    lamp = rect_light(scene, 'Panel', (0, 1, 0), (1.6, 1.0), 50.0, visible=True)
     lamp.rotation_euler = (-math.pi / 2, 0, 0)
     group(scene, lamp, 'panel')
-    return {'regions': {'floor': 2, 'panel': 0}, 'layers': ['color', 'group:panel']}
+    return {'regions': {'floor': 2, 'panel': light_box(scene, lamp)}, 'layers': ['color', 'group:panel']}
 
 
 def case_hidden_rect(scene):
@@ -243,9 +254,15 @@ def run_case(name, config):
     for variant, override in config['variants'].items():
         runs = [core(config, out / 'pack', out, s, override, groups) for s in config['seeds']]
         for region, index in spec['regions'].items():
-            mask = BASE.inner(c_id == index)
-            for _, k_id in runs:
-                mask &= BASE.inner(k_id == index)
+            if isinstance(index, list):
+                # 像素框（灯面）：两边同一块像素，颜色与灯组都在这里比
+                x0, y0, x1, y1 = index
+                mask = np.zeros((SIZE, SIZE), dtype=bool)
+                mask[y0:y1, x0:x1] = True
+            else:
+                mask = BASE.inner(c_id == index)
+                for _, k_id in runs:
+                    mask &= BASE.inner(k_id == index)
             row = result['regions'].setdefault(region, {'pixels': int(mask.sum())})
             for layer in spec['layers']:
                 cy = c_layers[layer][mask].mean(axis=0)
