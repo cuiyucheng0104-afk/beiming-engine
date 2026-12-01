@@ -1,6 +1,6 @@
 // tests/render 共用的工具：跑渲染脚本并等它退出（超时就杀整组判失败）、记下它的所有子孙进程以便事后确认没有残留、
 // 跳过条件（没有 FFmpeg / 浏览器）、临时目录、迷你仓库（把 engine/render 复制到临时目录，影片放进去，不碰本仓库）。
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,16 +17,25 @@ export const skip = !has('ffmpeg') || !has('ffprobe') ? '没有 FFmpeg / ffprobe
 export const tmp = (prefix = 'beiming-render-') => mkdtempSync(join(tmpdir(), prefix));
 export const segs = dir => (existsSync(dir) ? readdirSync(dir).filter(n => n.startsWith('.segs-') || n.endsWith('.lock') || n.includes('.partial')) : []);
 
-function descendants(pid) {
-  const out = [];
-  const stack = [pid];
+function parseDescendants(pid, table) {
+  const kids = new Map();
+  for (const line of table.split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+    if (!m) continue;
+    const c = Number(m[1]), pp = Number(m[2]);
+    if (!kids.has(pp)) kids.set(pp, []);
+    kids.get(pp).push(c);
+  }
+  const out = [], visited = new Set([pid]), stack = [pid];
   while (stack.length) {
-    const p = stack.pop();
-    let kids = [];
-    try { kids = execFileSync('pgrep', ['-P', String(p)], { encoding: 'utf8' }).trim().split('\n').filter(Boolean).map(Number); } catch {}
-    for (const k of kids) { out.push(k); stack.push(k); }
+    for (const k of kids.get(stack.pop()) || []) {
+      if (!visited.has(k)) { visited.add(k); out.push(k); stack.push(k); }
+    }
   }
   return out;
+}
+function descendants(pid) {
+  try { return parseDescendants(pid, execFileSync('ps', ['-Ao', 'pid=,ppid='], { encoding: 'utf8' })); } catch { return []; }
 }
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 
@@ -42,10 +51,20 @@ export function run(script, args, { env = {}, timeout = 30000, onStart, cwd = RO
     p.stdout.on('data', d => { stdout += d; });
     p.stderr.on('data', d => { stderr += d; });
     const seen = new Set();
-    const poll = posix ? setInterval(() => { for (const k of descendants(p.pid)) seen.add(k); }, 100) : null;
+    // 异步单次 ps 采样，避免同步递归 pgrep 阻塞测试进程的事件循环（并发跑全套测试时会拖慢 SIGTERM 定时与 stderr 回调）
+    let polling = false, exited = false;
+    const poll = posix ? setInterval(() => {
+      if (polling || exited) return;
+      polling = true;
+      execFile('ps', ['-Ao', 'pid=,ppid='], { encoding: 'utf8' }, (err, out) => {
+        polling = false;
+        if (!err && out) for (const k of parseDescendants(p.pid, out)) seen.add(k);
+      });
+    }, 100) : null;
     const timer = setTimeout(() => { try { process.kill(posix ? -p.pid : p.pid, 'SIGKILL'); } catch {} }, timeout);
     onStart?.(p, () => descendants(p.pid));
     p.on('exit', async (code, signal) => {
+      exited = true;
       clearTimeout(timer);
       if (poll) clearInterval(poll);
       const ms = Date.now() - t0;

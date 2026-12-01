@@ -148,18 +148,17 @@ test('YUV 路径像素读回后、补丁检查进行中取消：不漏记已读�
 test('单帧超时同步冻结计量：首次超时瞬间即停表，清理期间其他路再读回也不增加 gpuSeconds 与 renderedFrames', { skip, timeout: 120000 }, async () => {
   const dir = tmp();
   try {
-    // 1) 确定性 renderRange 验证：第 0 路 150ms 超时、关页需 250ms；第 1 路在超时后 40ms 才读回，不得增加完成帧或继续计费
+    // 1) 确定性 renderRange 验证：第 0 路 150ms 超时、关页需 300ms；第 1 路在清理期间才读回，不得增加完成帧或继续计费
     const workDir = path.join(dir, 'work');
     fs.mkdirSync(workDir, { recursive: true });
     const gpuMeter = createGpuMeter();
     const ac = new AbortController();
-    let lateEndDone = null;
+    let lateEndCalled = false;
     const film = {
       page: {
         evaluate: () => new Promise(() => {
-          // 模拟第 1 路同时在渲，但在第 0 路超时（150ms）之后 40ms 才完成读回
+          // 模拟第 1 路同时在渲，但在第 0 路超时后的清理阶段才完成读回
           gpuMeter.begin(1);
-          lateEndDone = new Promise(resolve => setTimeout(() => { gpuMeter.end(1); resolve(); }, 200));
         }),
       },
       failed: new Promise(() => {}),
@@ -170,7 +169,12 @@ test('单帧超时同步冻结计量：首次超时瞬间即停表，清理期�
       external: [],
       warnings: [],
       capture: async () => Buffer.alloc(0),
-      close: async () => { await new Promise(r => setTimeout(r, 300)); },
+      close: async () => {
+        await new Promise(r => setTimeout(r, 80));
+        gpuMeter.end(1);
+        lateEndCalled = true;
+        await new Promise(r => setTimeout(r, 220));
+      },
     };
     await assert.rejects(
       () => renderRange({
@@ -180,7 +184,7 @@ test('单帧超时同步冻结计量：首次超时瞬间即停表，清理期�
       }),
       e => e?.code === 'timeout.frame',
     );
-    await lateEndDone;
+    assert.equal(lateEndCalled, true);
     const uMock = gpuMeter.usage({ final: true });
     assert.equal(uMock.renderedFrames, 0, `超时后另一路读回不得多记完成帧：${JSON.stringify(uMock)}`);
     assert.ok(uMock.gpuSeconds >= 0.25 && uMock.gpuSeconds < 0.55, `超时瞬间须冻结全部两路计量（2×0.15s≈0.30s），不得计入 300ms 清理：${JSON.stringify(uMock)}`);
