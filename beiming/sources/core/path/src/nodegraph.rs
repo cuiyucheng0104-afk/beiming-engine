@@ -24,6 +24,8 @@
 //! 凹凸节点的滤波宽度；连到这种节点上的节点跟着各算一遍，别的节点三遍共用一个变量。凹凸节点的 `bump` 写着哪个输入是高度
 //! （emit 里 `{高度}`、`{高度_dx}`、`{高度_dy}` 是三遍的值）、哪个输入是滤波宽度。高度里又接凹凸的不支持。
 //! 输入的定义写成带 `type` 与 `constantOnly`（原因）的对象时，这个输入只收常数，接线报 `contract.unsupported-input`；凹凸的滤波宽度就是这样。
+//! 再带 `max` 时常数不得大于它，大了同样报 `contract.unsupported-input`（波纹扭曲的细节：倍频数在编译时定上限）；
+//! 带 `min` 时常数不得小于它，小了报 `contract.bad-value`（标了 `legacyBelowMin` 的输入为旧场景包留兼容，导出器照下限拒，核心读旧包不拒、着色器照旧版算）。
 
 use crate::pack::{PackError, BAD_VALUE, UNKNOWN_KEY, UNKNOWN_NODE, UNSUPPORTED};
 use serde_json::{Map, Value};
@@ -297,6 +299,9 @@ impl<'a> Compiler<'a> {
             match (n.inputs.get(name), ty(t)) {
                 (None, _) => return Err(fail(BAD_VALUE, &iat, format!("{} 少了输入 {name}", self.who(i)))),
                 (Some(Input::Link { .. }), _) if t.get("constantOnly").is_some() => return Err(fail(UNSUPPORTED, &iat, format!("{}的 {name} 接线核心还不支持：{}", self.who(i), t["constantOnly"].as_str().unwrap_or("只收常数")))),
+                (Some(Input::Float(x)), _) if t.get("max").and_then(Value::as_f64).is_some_and(|m| *x > m) => return Err(fail(UNSUPPORTED, &iat, format!("{}的 {name} = {x} 超过核心的上限 {}", self.who(i), t["max"]))),
+                // 下限：低于它的常数拒；登记了 legacyBelowMin 的输入（波纹的细节）旧场景包里写过低于下限的值，不拒，着色器照旧版算
+                (Some(Input::Float(x)), _) if t.get("min").and_then(Value::as_f64).is_some_and(|m| *x < m) && t.get("legacyBelowMin").is_none() => return Err(fail(BAD_VALUE, &iat, format!("{}的 {name} = {x} 低于下限 {}", self.who(i), t["min"]))),
                 (Some(Input::Float(_)), Ty::Vector | Ty::Color) => return Err(fail(BAD_VALUE, &iat, "这个输入的常数要写三个数")),
                 (Some(Input::Vec3(_)), Ty::Float) => return Err(fail(BAD_VALUE, &iat, "这个输入的常数要写一个数")),
                 _ => {}
@@ -468,6 +473,11 @@ fn limit(caps: &Value, name: &str) -> usize {
 /// `material` 是材质名，只进报错的说明；`at` 是这张图在包里的路径。
 pub fn compile(graph: &Graph, material: &str, at: &str) -> R<String> {
     let caps: Value = serde_json::from_str(CAPS).expect("node-caps.json 是合法的 JSON");
+    compile_with(&caps, graph, material, at)
+}
+
+/// 同 `compile`，能力表由调用方给（测试用来改能力表里的一项）。
+fn compile_with(caps: &Value, graph: &Graph, material: &str, at: &str) -> R<String> {
     let max_nodes = limit(&caps, "nodes");
     if graph.nodes.len() > max_nodes {
         return Err(fail(UNSUPPORTED, &format!("{at}.nodes"), format!("材质 {material} 的节点图有 {} 个节点，核心只收不超过 {max_nodes} 个", graph.nodes.len())));
@@ -680,6 +690,82 @@ o.roughness = min(max(v3, 0.0), 1.0);
         assert_eq!(edit(&|g| g["nodes"][3]["inputs"]["vector"] = json!(0.5)).0, BAD_VALUE);
     }
 
+    /// 层权重（法线来自几何法线节点）、波纹、Voronoi 各一个，接到底色、金属度、粗糙度上。
+    pub(crate) fn layered() -> Value {
+        let co = json!({ "node": "co", "output": "object" });
+        json!({
+            "nodes": [
+                { "id": "co", "type": "texture_coordinate", "inputs": {} },
+                { "id": "n", "type": "geometry", "inputs": {} },
+                { "id": "lw", "type": "layer_weight", "inputs": { "blend": 0.45, "normal": { "node": "n", "output": "normal" } } },
+                { "id": "w", "type": "wave_texture", "waveType": "bands", "bandsDirection": "z", "ringsDirection": "x", "waveProfile": "sin",
+                  "inputs": { "vector": co, "scale": 3.0, "distortion": 0.0, "detail": 2.0, "detailScale": 1.0, "detailRoughness": 0.5, "phaseOffset": 0.0 } },
+                { "id": "v", "type": "voronoi_texture", "dimensions": "3d", "feature": "f1", "distance": "chebychev", "normalize": false,
+                  "inputs": { "vector": co, "scale": 5.0, "detail": 0.0, "roughness": 0.5, "lacunarity": 2.0, "randomness": 1.0 } },
+                { "id": "m", "type": "math", "operation": "multiply_add", "clamp": false,
+                  "inputs": { "a": { "node": "lw", "output": "facing" }, "b": { "node": "w", "output": "fac" }, "c": { "node": "v", "output": "distance" } } }
+            ],
+            "outputs": { "baseColor": { "node": "v", "output": "color" }, "roughness": { "node": "m", "output": "value" }, "metallic": { "node": "lw", "output": "fresnel" } }
+        })
+    }
+
+    /// 层权重（法线来自几何法线节点）、波纹、Voronoi 编成这些调用；Voronoi 的度量与特征、层权重读着色点的来路与背面标志。
+    #[test]
+    fn layer_weight_wave_and_voronoi_compile_to_these_calls() {
+        let g = layered();
+        let want = "\
+let v0 = node_graph_texco_object(sd, width, 0u, 0.0);
+let v1 = svm_node_tex_voronoi_f1_3d_color(2u, false, v0, 5.0, 0.0, 0.5, 2.0, 1.0);
+let v2 = svm_geometry_normal((*sd).N);
+let v3 = svm_layer_weight_fresnel(0.45, v2, (*sd).wi, ((*sd).flag & SD_BACKFACING) != 0u);
+let v4 = svm_layer_weight_facing(0.45, v2, (*sd).wi);
+let v5 = svm_node_tex_wave(0u, 2u, 0u, 0u, v0, 3.0, 0.0, 2.0, 1.0, 0.5, 0.0);
+let v6 = svm_node_tex_voronoi_f1_3d_distance(2u, false, v0, 5.0, 0.0, 0.5, 2.0, 1.0);
+let v7 = svm_node_math(36u, false, v4, v5, v6);
+o.base_color = max(v1, vec3f(0.0));
+o.metallic = min(max(v3, 0.0), 1.0);
+o.roughness = min(max(v7, 0.0), 1.0);
+";
+        assert_eq!(build(&g).unwrap(), want);
+        let edit = |f: &dyn Fn(&mut Value)| {
+            let mut g = g.clone();
+            f(&mut g);
+            code_of(g)
+        };
+        for (i, key, value) in [(4, "distance", "minkowski"), (4, "feature", "f2"), (4, "dimensions", "2d")] {
+            let (code, msg) = edit(&|g| g["nodes"][i][key] = json!(value));
+            assert_eq!(code, UNSUPPORTED, "{key}");
+            assert!(msg.contains(&format!("{key} = {value}")), "{msg}");
+        }
+        assert_eq!(edit(&|g| g["nodes"][3]["waveProfile"] = json!("square")).0, BAD_VALUE);
+        // 波纹的细节只收常数、不超过 31（扭曲的倍频数照 Cycles 不封顶，核心编译时要知道上限）
+        assert_eq!(build(&{ let mut g = g.clone(); g["nodes"][3]["inputs"]["detail"] = json!(31.0); g }).map(|_| ()), Ok(()));
+        let (code, msg) = edit(&|g| g["nodes"][3]["inputs"]["detail"] = json!(31.5));
+        assert_eq!(code, UNSUPPORTED);
+        assert!(msg.contains("detail = 31.5 超过核心的上限 31"), "{msg}");
+        let (code, msg) = edit(&|g| g["nodes"][3]["inputs"]["detail"] = json!({ "node": "lw", "output": "facing" }));
+        assert_eq!(code, UNSUPPORTED);
+        assert!(msg.contains("detail 接线核心还不支持"), "{msg}");
+        // 下限 0：旧场景包里扭曲开着、细节写 −1（还有更小的、带小数的）照收，编出的调用原样带着这个数，着色器的 noise_fbm_3d
+        // 把倍频数夹到至少一层（旧版的单层行为，不出 0/0；fncheck 的 noise_fbm_3d_wave_legacy 在显卡上核对）
+        for d in [-1.0, -1.5, -7.0] {
+            let mut legacy = g.clone();
+            legacy["nodes"][3]["inputs"]["distortion"] = json!(2.0);
+            legacy["nodes"][3]["inputs"]["detail"] = json!(d);
+            let code = build(&legacy).unwrap_or_else(|e| panic!("旧包的细节 {d}：{}", e.message));
+            assert!(code.contains(&format!("svm_node_tex_wave(0u, 2u, 0u, 0u, v0, 3.0, 2.0, {}, 1.0, 0.5, 0.0)", lit(d))), "{code}");
+        }
+        // 能力表的下限本身照拒：拿掉为旧包留的 legacyBelowMin，同样的 −1 报 BAD_VALUE
+        let mut caps: Value = serde_json::from_str(CAPS).unwrap();
+        caps["nodes"]["wave_texture"]["inputs"]["detail"].as_object_mut().unwrap().remove("legacyBelowMin");
+        let mut low = g.clone();
+        low["nodes"][3]["inputs"]["detail"] = json!(-1.0);
+        let e = compile_with(&caps, &Graph::parse(&low, "g").unwrap(), "paint", "g").unwrap_err();
+        assert_eq!(e.code, BAD_VALUE);
+        assert!(e.message.contains("detail = -1 低于下限 0"), "{}", e.message);
+        assert_eq!(edit(&|g| g["nodes"][2]["inputs"]["normal"] = json!(0.5)).0, BAD_VALUE);
+    }
+
     fn code_of(v: Value) -> (&'static str, String) {
         let e = build(&v).unwrap_err();
         (e.code, format!("{} | {}", e.at, e.message))
@@ -693,9 +779,9 @@ o.roughness = min(max(v3, 0.0), 1.0);
             g["nodes"].as_array_mut().unwrap().push(node);
             g
         };
-        let (code, msg) = code_of(with(json!({ "id": "grain", "type": "wave_texture", "inputs": {} })));
+        let (code, msg) = code_of(with(json!({ "id": "grain", "type": "attribute", "inputs": {} })));
         assert_eq!(code, UNSUPPORTED);
-        assert!(msg.contains("g.nodes[6].type") && msg.contains("材质 paint 的节点 grain（wave_texture）"), "{msg}");
+        assert!(msg.contains("g.nodes[6].type") && msg.contains("材质 paint 的节点 grain（attribute）"), "{msg}");
         let (code, msg) = code_of(with(json!({ "id": "x", "type": "hologram", "inputs": {} })));
         assert_eq!(code, UNKNOWN_NODE);
         assert!(msg.contains("材质 paint 的节点 x（hologram）"), "{msg}");

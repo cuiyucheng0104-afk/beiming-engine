@@ -7,6 +7,8 @@
 #include "kernel/svm/clamp.h"
 #include "kernel/svm/color_util.h"
 #include "kernel/svm/displace.h"
+#include "kernel/svm/fresnel.h"
+#include "kernel/svm/geometry.h"
 #include "kernel/svm/map_range.h"
 #include "kernel/svm/mapping_util.h"
 #include "kernel/svm/math_util.h"
@@ -15,6 +17,8 @@
 #include "kernel/svm/ramp_util.h"
 #include "kernel/svm/sepcomb_vector.h"
 #include "kernel/svm/tex_coord.h"
+#include "kernel/svm/voronoi.h"
+#include "kernel/svm/wave.h"
 #include "kernel/util/colorspace.h"
 #include "kernel/util/differential.h"
 
@@ -280,6 +284,82 @@ static float3 ref_combine(const float *i)
   return stack_load_float3(stack, 0);
 }
 
+/* ---- 第四批：波纹、Voronoi（三维、F1）、层权重：wave.h、voronoi.h、fresnel.h 的真节点函数 ---- */
+
+/* Wave Texture：坐标在栈的第 0 到 2 格，其余输入编成常数（i[3..8]：scale、distortion、detail、dscale、droughness、phase）；Fac 写第 3 格 */
+static float ref_wave(const float *i, const NodeWaveType type, const NodeWaveBandsDirection bands, const NodeWaveRingsDirection rings,
+                      const NodeWaveProfile profile)
+{
+  float stack[SVM_STACK_SIZE] = {};
+  stack_store_float3(stack, 0, get3(i));
+  SVMNodeTexWave node = {};
+  node.wave_type = type;
+  node.bands_direction = bands;
+  node.rings_direction = rings;
+  node.profile = profile;
+  node.scale = svm_const(i[3]);
+  node.distortion = svm_const(i[4]);
+  node.detail = svm_const(i[5]);
+  node.dscale = svm_const(i[6]);
+  node.droughness = svm_const(i[7]);
+  node.phase = svm_const(i[8]);
+  node.co = 0;
+  node.fac_offset = 3;
+  node.color_offset = SVM_STACK_INVALID;
+  svm_node_tex_wave(stack, node);
+  return stack[3];
+}
+
+/* Voronoi Texture（三维、F1）：坐标在栈的第 0 到 2 格，i[3..7] 是 scale、detail、roughness、lacunarity、randomness；
+ * 输出距离（第 3 格）、颜色（4 到 6）、位置（7 到 9）。VORONOI_EXTRA 那一位打开（三维要它） */
+static void ref_voronoi(const float *i, float *o, const NodeVoronoiDistanceMetric metric, const bool normalize)
+{
+  float stack[SVM_STACK_SIZE] = {};
+  stack_store_float3(stack, 0, get3(i));
+  SVMNodeTexVoronoi node = {};
+  node.dimensions = 3;
+  node.feature = NODE_VORONOI_F1;
+  node.metric = metric;
+  node.w = svm_const(0.0f);
+  node.scale = svm_const(i[3]);
+  node.detail = svm_const(i[4]);
+  node.roughness = svm_const(i[5]);
+  node.lacunarity = svm_const(i[6]);
+  node.smoothness = svm_const(1.0f);
+  node.exponent = svm_const(0.5f);
+  node.randomness = svm_const(i[7]);
+  node.normalize = normalize;
+  node.coord = 0;
+  node.distance_offset = 3;
+  node.color_offset = 4;
+  node.position_offset = 7;
+  node.w_out_offset = SVM_STACK_INVALID;
+  node.radius_offset = SVM_STACK_INVALID;
+  svm_node_tex_voronoi<KERNEL_FEATURE_NODE_VORONOI_EXTRA>(stack, node);
+  o[0] = stack[3];
+  put3(o + 1, stack_load_float3(stack, 4));
+  put3(o + 4, stack_load_float3(stack, 7));
+}
+
+/* Layer Weight：着色点的 wi（i[3..5]）与 N（不接 Normal 时取它；这里接上 i[0..2] 的法线，放在栈的第 0 到 2 格），
+ * blend 是 i[6]，i[7] 不为 0 时着色点打在背面 */
+static float ref_layer_weight(const float *i, const NodeBlendWeightType type)
+{
+  ShaderData sd = {};
+  sd.wi = get3(i + 3);
+  sd.N = make_float3(0.0f, 0.0f, 1.0f);
+  sd.flag = (i[7] != 0.0f) ? SD_BACKFACING : 0;
+  float stack[SVM_STACK_SIZE] = {};
+  stack_store_float3(stack, 0, get3(i));
+  SVMNodeLayerWeight node = {};
+  node.weight_type = type;
+  node.blend = svm_const(i[6]);
+  node.normal_offset = 0;
+  node.out_offset = 3;
+  svm_node_layer_weight(&sd, stack, node);
+  return stack[3];
+}
+
 static const Entry svm_table[] = {
     {"svm_math_add", 3, 1, [](const float *i, float *o) { o[0] = svm_math(NODE_MATH_ADD, i[0], i[1], i[2]); }},
     {"svm_math_subtract", 3, 1, [](const float *i, float *o) { o[0] = svm_math(NODE_MATH_SUBTRACT, i[0], i[1], i[2]); }},
@@ -319,6 +399,32 @@ static const Entry svm_table[] = {
     {"svm_node_separate_vector_y", 3, 1, [](const float *i, float *o) { o[0] = ref_separate(i, 1); }},
     {"svm_node_separate_vector_z", 3, 1, [](const float *i, float *o) { o[0] = ref_separate(i, 2); }},
     {"svm_node_combine_vector", 3, 3, [](const float *i, float *o) { put3(o, ref_combine(i)); }},
+    {"svm_node_tex_wave_bands_x", 9, 1, [](const float *i, float *o) { o[0] = ref_wave(i, NODE_WAVE_BANDS, NODE_WAVE_BANDS_DIRECTION_X, NODE_WAVE_RINGS_DIRECTION_X, NODE_WAVE_PROFILE_SIN); }},
+    {"svm_node_tex_wave_bands_y", 9, 1, [](const float *i, float *o) { o[0] = ref_wave(i, NODE_WAVE_BANDS, NODE_WAVE_BANDS_DIRECTION_Y, NODE_WAVE_RINGS_DIRECTION_X, NODE_WAVE_PROFILE_SIN); }},
+    {"svm_node_tex_wave_bands_z", 9, 1, [](const float *i, float *o) { o[0] = ref_wave(i, NODE_WAVE_BANDS, NODE_WAVE_BANDS_DIRECTION_Z, NODE_WAVE_RINGS_DIRECTION_X, NODE_WAVE_PROFILE_SIN); }},
+    {"svm_node_tex_wave_bands_diagonal", 9, 1, [](const float *i, float *o) { o[0] = ref_wave(i, NODE_WAVE_BANDS, NODE_WAVE_BANDS_DIRECTION_DIAGONAL, NODE_WAVE_RINGS_DIRECTION_X, NODE_WAVE_PROFILE_SIN); }},
+    {"svm_node_tex_wave_rings_x", 9, 1, [](const float *i, float *o) { o[0] = ref_wave(i, NODE_WAVE_RINGS, NODE_WAVE_BANDS_DIRECTION_X, NODE_WAVE_RINGS_DIRECTION_X, NODE_WAVE_PROFILE_SIN); }},
+    {"svm_node_tex_wave_rings_y", 9, 1, [](const float *i, float *o) { o[0] = ref_wave(i, NODE_WAVE_RINGS, NODE_WAVE_BANDS_DIRECTION_X, NODE_WAVE_RINGS_DIRECTION_Y, NODE_WAVE_PROFILE_SIN); }},
+    {"svm_node_tex_wave_rings_z", 9, 1, [](const float *i, float *o) { o[0] = ref_wave(i, NODE_WAVE_RINGS, NODE_WAVE_BANDS_DIRECTION_X, NODE_WAVE_RINGS_DIRECTION_Z, NODE_WAVE_PROFILE_SIN); }},
+    {"svm_node_tex_wave_rings_spherical", 9, 1, [](const float *i, float *o) { o[0] = ref_wave(i, NODE_WAVE_RINGS, NODE_WAVE_BANDS_DIRECTION_X, NODE_WAVE_RINGS_DIRECTION_SPHERICAL, NODE_WAVE_PROFILE_SIN); }},
+    {"svm_node_tex_wave_saw", 9, 1, [](const float *i, float *o) { o[0] = ref_wave(i, NODE_WAVE_BANDS, NODE_WAVE_BANDS_DIRECTION_X, NODE_WAVE_RINGS_DIRECTION_X, NODE_WAVE_PROFILE_SAW); }},
+    {"svm_node_tex_wave_tri", 9, 1, [](const float *i, float *o) { o[0] = ref_wave(i, NODE_WAVE_BANDS, NODE_WAVE_BANDS_DIRECTION_X, NODE_WAVE_RINGS_DIRECTION_X, NODE_WAVE_PROFILE_TRI); }},
+    {"svm_node_tex_wave_distorted", 9, 1, [](const float *i, float *o) { o[0] = ref_wave(i, NODE_WAVE_BANDS, NODE_WAVE_BANDS_DIRECTION_Z, NODE_WAVE_RINGS_DIRECTION_X, NODE_WAVE_PROFILE_SIN); }},
+    {"svm_voronoi_f1_3d_euclidean", 8, 7, [](const float *i, float *o) { ref_voronoi(i, o, NODE_VORONOI_EUCLIDEAN, false); }},
+    {"svm_voronoi_f1_3d_euclidean_normalized", 8, 7, [](const float *i, float *o) { ref_voronoi(i, o, NODE_VORONOI_EUCLIDEAN, true); }},
+    {"svm_voronoi_f1_3d_manhattan", 8, 7, [](const float *i, float *o) { ref_voronoi(i, o, NODE_VORONOI_MANHATTAN, false); }},
+    {"svm_voronoi_f1_3d_manhattan_normalized", 8, 7, [](const float *i, float *o) { ref_voronoi(i, o, NODE_VORONOI_MANHATTAN, true); }},
+    {"svm_voronoi_f1_3d_chebychev", 8, 7, [](const float *i, float *o) { ref_voronoi(i, o, NODE_VORONOI_CHEBYCHEV, false); }},
+    {"svm_voronoi_f1_3d_chebychev_normalized", 8, 7, [](const float *i, float *o) { ref_voronoi(i, o, NODE_VORONOI_CHEBYCHEV, true); }},
+    {"noise_fbm_3d_wave", 5, 1, [](const float *i, float *o) { o[0] = noise_fbm(get3(i), i[3], i[4], 2.0f, true); }},
+    /* 旧场景包的负细节（核心照旧版算一层，Cycles 在 detail ≤ −1 时一层也不算、归一成 0/0）：旧版的结果等于细节取小数部分
+     * detail − floorf(detail) 时 Cycles 的结果（倍频数 0、余数相同），标准答案照这个换算再调真的 noise_fbm */
+    {"noise_fbm_3d_wave_legacy", 5, 1, [](const float *i, float *o) { o[0] = noise_fbm(get3(i), i[3] - floorf(i[3]), i[4], 2.0f, true); }},
+    /* snoise_3d 的取余：标准答案程序的 fmodf 是精确的（shim/util/optimization.h 那一支，同 Cycles 显卡内核） */
+    {"fmodf_ccl", 3, 3, [](const float *i, float *o) { put3(o, make_float3(fmodf(i[0], 100000.0f), fmodf(i[1], 100000.0f), fmodf(i[2], 100000.0f))); }},
+    {"svm_layer_weight_fresnel", 8, 1, [](const float *i, float *o) { o[0] = ref_layer_weight(i, NODE_LAYER_WEIGHT_FRESNEL); }},
+    {"svm_layer_weight_facing", 8, 1, [](const float *i, float *o) { o[0] = ref_layer_weight(i, NODE_LAYER_WEIGHT_FACING); }},
+    {"svm_geometry_normal", 3, 3, [](const float *i, float *o) { ShaderData sd = {}; sd.N = get3(i); float stack[SVM_STACK_SIZE] = {}; SVMNodeGeometry node = {}; node.geom_type = NODE_GEOM_N; node.out_offset = 0; svm_node_geometry<float3>(kg, &sd, stack, node); put3(o, stack_load_float3(stack, 0)); }},
     {"svm_convert_color_to_float", 3, 1, [](const float *i, float *o) { o[0] = linear_rgb_to_gray(kg, get3(i)); }},
     {"differential_from_compact", 4, 6, ref_differential_from_compact},
     {"svm_texco_bump_offset_dx", 10, 3, [](const float *i, float *o) { put3(o, ref_texco_object(i, NODE_BUMP_OFFSET_DX)); }},

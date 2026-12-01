@@ -8,15 +8,17 @@
 // 不比是因为那里条件数大、两边的值对不齐，不是因为可以出坏值：任一边有非有限数的组不问 skip，照样判不合格。
 // needAbs 是让全部有限分量都合格所需的最小 abs（只靠 rel 时为 0），needAbsBy 按输出分量各记一个，用来定 abs；
 // absOk 是「每个分量的实测差值都在它的 abs 的一半以内」。
+// exempt(标准答案这一组, 被测这一组, 这一组的输入) 返回这一组里不比的输出分量下标（空数组或假值：全比），只计数到 exempted：
+// 一组里只有部分输出病态时用（Voronoi 两点近等距时的颜色与位置），别的分量照比。任一分量非有限照样判不合格。
 // 两边不一样长、不是整组、输入的组数对不上（读回被截断、接错了输出）直接抛错，不拿短的那一边的长度比。
 
-/** @returns {{ groups, fails, nonFinite, zeroRef, skipped, needAbs, needAbsBy: number[], absOk, maxRel, maxRelNonTiny, worst: { index, input, ref, test, relErr, ratio }[] }} */
-export function compare({ input, nIn, ref, test, nOut, rel, abs, skip, worst: keep = 5 }) {
+/** @returns {{ groups, fails, nonFinite, zeroRef, skipped, exempted, needAbs, needAbsBy: number[], absOk, maxRel, maxRelNonTiny, worst: { index, input, ref, test, relErr, ratio }[] }} */
+export function compare({ input, nIn, ref, test, nOut, rel, abs, skip, exempt, worst: keep = 5 }) {
   const groups = ref.length / nOut;
   if (test.length !== ref.length || !Number.isInteger(groups) || input.length !== groups * nIn) throw new Error(`比不了：标准 ${ref.length} 个数、被测 ${test.length} 个、输入 ${input.length} 个，每组输出 ${nOut} 个、输入 ${nIn} 个`);
   const absOf = Array.isArray(abs) ? c => abs[c] : () => abs;
   if (Array.isArray(abs) && abs.length !== nOut) throw new Error(`abs 有 ${abs.length} 个，每组输出 ${nOut} 个`);
-  let fails = 0, nonFinite = 0, zeroRef = 0, skipped = 0, maxRel = 0, maxRelNonTiny = 0;
+  let fails = 0, nonFinite = 0, zeroRef = 0, skipped = 0, exempted = 0, maxRel = 0, maxRelNonTiny = 0;
   const worst = [], needAbsBy = new Float64Array(nOut);
   for (let g = 0; g < groups; g++) {
     const o = g * nOut;
@@ -26,10 +28,13 @@ export function compare({ input, nIn, ref, test, nOut, rel, abs, skip, worst: ke
       if (finite && skip(ref.subarray(o, o + nOut), test.subarray(o, o + nOut), input.subarray(g * nIn, (g + 1) * nIn))) { skipped++; continue; }
     }
     let ratio = 0, relErr = 0, bad = false, zero = true;
+    const off = exempt ? exempt(ref.subarray(o, o + nOut), test.subarray(o, o + nOut), input.subarray(g * nIn, (g + 1) * nIn)) || [] : [];
+    if (off.length) exempted++;
     for (let c = 0; c < nOut; c++) {
       const r = ref[o + c], t = test[o + c], a = absOf(c);
       if (r !== 0) zero = false;
       if (!Number.isFinite(r) || !Number.isFinite(t)) { bad = true; ratio = Infinity; relErr = Infinity; continue; }
+      if (off.includes(c)) continue;
       const d = Math.abs(t - r), tol = rel * Math.abs(r) + a;
       needAbsBy[c] = Math.max(needAbsBy[c], d - rel * Math.abs(r));
       if (d > tol) bad = true;
@@ -46,7 +51,7 @@ export function compare({ input, nIn, ref, test, nOut, rel, abs, skip, worst: ke
       if (worst.length > keep) worst.pop();
     }
   }
-  return { groups, fails, nonFinite, zeroRef, skipped, needAbs: Math.max(...needAbsBy), needAbsBy: [...needAbsBy], absOk: needAbsBy.every((v, c) => v <= absOf(c) / 2), maxRel, maxRelNonTiny, worst };
+  return { groups, fails, nonFinite, zeroRef, skipped, exempted, needAbs: Math.max(...needAbsBy), needAbsBy: [...needAbsBy], absOk: needAbsBy.every((v, c) => v <= absOf(c) / 2), maxRel, maxRelNonTiny, worst };
 }
 
 /** float32 数 x 处的一个末位（相邻 float32 的间距）；0 与非规格数取最小规格数的末位 2^-149 */

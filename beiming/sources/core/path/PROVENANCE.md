@@ -383,7 +383,7 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 把材质的节点图编成 WGSL 拼进内核。只有带节点图的场景会多出这段代码；别的场景的内核文本不变。
 
 - `src/nodegraph.rs`（北冥新写，MIT）：节点图的表示、校验、编译（`compile`）与拼进内核的两段代码（`kernel_code`）。节点怎么编写在 `../node-caps.json`。
-- `../shaders/svm.wgsl`（Apache-2.0）：节点的数学，照 Cycles 的 `kernel/svm/math_util.h`（`svm_math`）、`map_range.h`、`clamp.h`、`color_util.h`（`svm_mix_blend`）、`mix.h`（`svm_node_mix_color`、`svm_node_mix_float`、`svm_node_mix_vector`）、`sepcomb_vector.h`、`convert.h` 与 `util/math_base.h` 移植；Math 与 Map Range 勾了夹取时多过的 Clamp 节点照 `scene/shader_nodes.cpp` 的 `MathNode::expand`、`MapRangeNode::expand`。
+- `../shaders/svm.wgsl`（Apache-2.0）：节点的数学，照 Cycles 的 `kernel/svm/math_util.h`（`svm_math`）、`map_range.h`、`clamp.h`、`color_util.h`（`svm_mix_blend`）、`mix.h`（`svm_node_mix_color`、`svm_node_mix_float`、`svm_node_mix_vector`）、`sepcomb_vector.h`、`wave.h`、`voronoi.h`（三维 F1 与分形那一段）、`fresnel.h`（`svm_node_layer_weight`）、`geometry.h`、`closure/bsdf_util.h`（`fresnel_dielectric_cos`）、`util/hash.h`（`hash_pcg3d_i`）、`convert.h` 与 `util/math_base.h` 移植；Math 与 Map Range 勾了夹取时多过的 Clamp 节点照 `scene/shader_nodes.cpp` 的 `MathNode::expand`、`MapRangeNode::expand`。
 - `shaders/shader.wgsl`：`shader_eval_inputs` 前后各加一对只有注释的拼接标记（`node-graph-functions`、`node-graph-dispatch`）。
 - `src/gpu.rs`：`Kernel` 多两段节点图代码（进内核的哈希），`kernel_source` 把它们与上游的三种函数一起拼进模板；`svm.wgsl` 不在内核的文件列表里，只随节点图拼进去。`src/scene.rs`：`Scene::graphs`。`src/pack.rs`：`Material::graph`，`build` 时编译。
 

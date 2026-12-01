@@ -134,6 +134,62 @@ test('金属的两项采样：判定用登记的共用 abs，按分量的 abs �
   }
 });
 
+test('排除规则（GGX 采样、矩形面光采样、漫反射采样）：按输入或标准答案判排除，注入错误不会被整组跳过而判合格', () => {
+  // 1) GGX 四项采样：有效样本的 wo.z 置零，旧规则看 test 会把整组有效样本跳过；现在只看标准答案
+  for (const name of ['bsdf_microfacet_sample_ggx', 'bsdf_microfacet_ggx_sample', 'bsdf_microfacet_sample_ggx_generalized_schlick', 'bsdf_microfacet_ggx_sample_generalized_schlick']) {
+    const f = byName(name), n = 64, w = outWidth(f), input = makeInputs(f, n, 5);
+    const ref = new Float32Array(n * w);
+    for (let g = 0; g < n; g++) ref.set([1, 0.2, 0.2, 0.2, 0.6, 0, 0.8, 1.5], g * w);
+    const bad = Float32Array.from(ref);
+    for (let g = 0; g < n; g++) bad[g * w + 6] = 0;
+    const r = judge(f, input, ref, bad, n);
+    assert.equal(functionOk(r), false, `${name}：有效样本 wo.z 置零必须判不合格`);
+    assert.equal(r.fails, n, `${name}：不能靠跳过放过 wo.z 置零`);
+    assert.equal(r.skipped, 0);
+  }
+  // 2) 矩形面光采样两项：采样点全投到垂足线上，旧规则看 test 会整组跳过；现在只看输入
+  for (const [name, pOff, uOff, luOff, okOff] of [['area_light_rect_sample', 0, 6, 9, null], ['area_light_sample', 2, 8, 11, 0]]) {
+    const f = byName(name), n = 128, w = outWidth(f), iw = width(f), input = makeInputs(f, n, 5);
+    const ref = new Float32Array(n * w), bad = new Float32Array(n * w);
+    let front = 0;
+    for (let g = 0; g < n; g++) {
+      const i = input.subarray(g * iw, (g + 1) * iw);
+      const isBack = okOff !== null && dot3([i[5] - i[2], i[6] - i[3], i[7] - i[4]], [i[16], i[17], i[18]]) > 0;
+      if (isBack) continue;
+      front++;
+      const P = [i[pOff], i[pOff + 1], i[pOff + 2]], u = [i[uOff], i[uOff + 1], i[uOff + 2]], lu = i[luOff];
+      // 标准答案离垂足有 0.25·len_u；被测点投到垂足线上（就在 P，dot(out − P, u) = 0）
+      const q = P.map((x, k) => x + 0.25 * lu * u[k]);
+      if (okOff !== null) {
+        ref.set([1, ...q, 0, 0, 1, 1, 1, 1], g * w);
+        bad.set([1, ...P, 0, 0, 1, 1, 1, 1], g * w);
+      } else {
+        ref.set([1, ...q], g * w);
+        bad.set([1, ...P], g * w);
+      }
+    }
+    const r = judge(f, input, ref, bad, n);
+    assert.equal(functionOk(r), false, `${name}：采样点全投垂足线必须判不合格`);
+    assert.ok(r.fails >= front - 2, `${name}：应几乎全部正面样本判不合格，实得 fails=${r.fails}/${front} skipped=${r.skipped}`);
+  }
+  // 3) 漫反射采样：出射方向全置零，旧规则看 test 会 100% 跳过；现在只看标准答案
+  {
+    const f = byName('bsdf_diffuse_sample'), n = 64, w = outWidth(f), iw = width(f), input = makeInputs(f, n, 5);
+    const ref = new Float32Array(n * w);
+    for (let g = 0; g < n; g++) {
+      const i = input.subarray(g * iw, (g + 1) * iw);
+      // 标准答案取 Ng 方向，|Ng·wo| = 1，绝不贴地
+      ref.set([1, 0.3, 0.3, 0.3, i[3], i[4], i[5], 0.3], g * w);
+    }
+    const bad = Float32Array.from(ref);
+    for (let g = 0; g < n; g++) { bad[g * w + 4] = 0; bad[g * w + 5] = 0; bad[g * w + 6] = 0; }
+    const r = judge(f, input, ref, bad, n);
+    assert.equal(functionOk(r), false, 'bsdf_diffuse_sample：出射方向全置零必须判不合格');
+    assert.equal(r.fails, n, 'bsdf_diffuse_sample：不能靠跳过放过零向量');
+    assert.equal(r.skipped, 0);
+  }
+});
+
 test('登记为在某家显卡上预期不过：只在那家显卡上免；免的只是不合格，非有限值照样不算数，合格了也报出来', () => {
   // 现在没有登记的项，拿一项加上登记来测
   const f = { ...byName('svm_node_tex_noise_fbm_3d'), knownFail: { vendor: 'nvidia', reason: '测试' } };
@@ -624,11 +680,60 @@ async function breakOne(t, file, src, from, to, expect, nIn, nOut, names) {
   }
 }
 
+// 排除规则（skip、exempt）登记时必须带排除比例的上限（skipMax）与负对照（negatives）。下面这些是这条检查之前就有的，记成欠账：
+// 只许减少——补齐了就从这里删掉，新登记的一项也不许进来
+const SKIP_RULE_DEBT = [
+  'bsdf_microfacet_eval_ggx_peak_bias', 'bsdf_microfacet_eval_ggx_generalized_schlick_peak_bias',
+  'fresnel_dielectric_polarized_inside', 'fresnel_dielectric_ccl_inside', 'filter_glossy_roughness', 'generalized_schlick_fresnel_regular',
+  'ensure_valid_specular_reflection', 'maybe_ensure_valid_specular_reflection', 'bump_shadowing_term', 'ray_triangle_intersect', 'ray_triangle_intersect_self',
+  'integrate_surface_ray_offset', 'sun_light_eval_from_intersection', 'shadow_ray_offset',
+];
+
+test('登记表：排除规则都带排除比例上限与负对照，存量欠账只许减少', async () => {
+  const sources = Object.fromEntries(await Promise.all([...new Set(FUNCTIONS.map(f => f.file))].map(async file => [file, await readFile(`${CORE}/${file}`, 'utf8')])));
+  const lacking = [];
+  for (const f of FUNCTIONS.filter(f => f.skip || f.exempt)) {
+    const ok = typeof f.skipMax === 'number' && f.skipMax > 0 && f.skipMax <= 0.01 && Array.isArray(f.negatives) && f.negatives.length > 0;
+    if (!ok) { lacking.push(f.name); continue; }
+    for (const n of f.negatives) {
+      // 负对照的改法要能在源码里找到恰好一处，否则它什么也没改
+      assert.equal(sources[f.file].split(n.from).length, 2, `${f.name} 的负对照「${n.why}」：${f.file} 里要恰好有一处 ${JSON.stringify(n.from)}`);
+      assert.ok(n.why, `${f.name} 的负对照要写 why`);
+    }
+  }
+  for (const f of FUNCTIONS.filter(f => f.skipMax !== undefined || f.negatives)) assert.ok(f.skip || f.exempt, `${f.name} 没有排除规则，不用写 skipMax、negatives`);
+  const fresh = lacking.filter(n => !SKIP_RULE_DEBT.includes(n));
+  assert.deepEqual(fresh, [], `新登记的排除规则缺上限或负对照：在登记处写 skipMax（不比的组占比上限，≤ 1%）与 negatives（[{ from, to, why }]：把 WGSL 里的 from 换成 to 后这一项必须判不合格）`);
+  const paid = SKIP_RULE_DEBT.filter(n => !lacking.includes(n));
+  assert.deepEqual(paid, [], '这些已补齐上限与负对照（或不再有排除规则）：从 SKIP_RULE_DEBT 里删掉');
+});
+
+test('端到端：排除规则的负对照逐条判不合格（排除规则没把真错误一起排掉）', { timeout: 1_800_000 }, async t => {
+  const groups = new Map();
+  for (const f of FUNCTIONS.filter(f => f.negatives)) {
+    for (const n of f.negatives) {
+      const key = JSON.stringify([f.file, n.from, n.to]);
+      if (!groups.has(key)) groups.set(key, { file: f.file, ...n, names: [] });
+      groups.get(key).names.push(f.name);
+    }
+  }
+  for (const g of groups.values()) {
+    const src = await readFile(`${CORE}/${g.file}`, 'utf8');
+    const r = await e2e(t, { n: 200_000, seed: 5, wgsl: { [g.file]: src.replace(g.from, g.to) }, names: g.names });
+    if (!r) return;
+    for (const x of r.results) {
+      t.diagnostic(`负对照「${g.why}」 ${x.name}：不合格 ${x.fails} 组，排除 ${(((x.skipped ?? 0) + (x.exempted ?? 0)) / x.groups * 100).toFixed(4)}%`);
+      assert.equal(passes(x), false, `负对照「${g.why}」：${x.name} 判成了合格，排除规则把这种改错排掉了`);
+      assert.ok(x.fails > 0, `负对照「${g.why}」：${x.name} 不合格 0 组（不能只靠排除比例超上限，改错本身要被逐组比抓住）`);
+    }
+  }
+});
+
 test('端到端：材质节点的数学故意改错一项，报出是哪个函数', { timeout: 600_000 }, async t => {
   const file = 'shaders/svm.wgsl';
   const src = await readFile(`${CORE}/${file}`, 'utf8');
   const names = FUNCTIONS.filter(f => f.file === file).map(f => f.name);
-  assert.equal(names.length, 50);
+  assert.equal(names.length, 75);
   for (const [from, to, expect, nIn, nOut] of [
     // 乘加的加号改成减号：这一项与勾了夹取的 Math 节点不合格，别的运算不动
     ['case NODE_MATH_MULTIPLY_ADD: { return a * b + c; }', 'case NODE_MATH_MULTIPLY_ADD: { return a * b - c; }', ['svm_math_multiply_add', 'svm_node_math_clamped'], 3, 1],
@@ -644,12 +749,29 @@ test('端到端：材质节点的数学故意改错一项，报出是哪个函�
     // 拆向量取反了分量的次序：x、z 不合格，y 不动；合向量把 y、z 对调
     ['return v[index];', 'return v[2u - index];', ['svm_node_separate_vector_x', 'svm_node_separate_vector_z'], 3, 1],
     ['return vec3f(x, y, z);', 'return vec3f(x, z, y);', ['svm_node_combine_vector'], 3, 3],
+    // 波纹：Z 向的条纹读成了 Y 分量（Z 向那一项与带扭曲的那一项不合格）；正弦波形整体放大 1%（正弦的九项全不合格；
+    // 放大而不是挪相位：标准答案是 0 的组差也是 0，最差的一组落在有值的地方，相对误差才量得出）
+    ['n = p.z * 20.0;', 'n = p.y * 20.0;', ['svm_node_tex_wave_bands_z', 'svm_node_tex_wave_distorted', 'svm_node_tex_wave_detail31'], 9, 1],
+    ['return 0.5 + 0.5 * sin(n - 1.5707963267948966);', 'return (0.5 + 0.5 * sin(n - 1.5707963267948966)) * 1.01;', ['svm_node_tex_wave_bands_x', 'svm_node_tex_wave_bands_y', 'svm_node_tex_wave_bands_z', 'svm_node_tex_wave_bands_diagonal', 'svm_node_tex_wave_rings_x', 'svm_node_tex_wave_rings_y', 'svm_node_tex_wave_rings_z', 'svm_node_tex_wave_rings_spherical', 'svm_node_tex_wave_distorted', 'svm_node_tex_wave_detail31'], 9, 1],
+    // Voronoi：格点哈希的移位差一位（六项全不合格）；切比雪夫距离少了绝对值（切比雪夫的两项不合格）
+    ['v = v ^ (v >> vec3u(16u));', 'v = v ^ (v >> vec3u(15u));', ['svm_voronoi_f1_3d_euclidean', 'svm_voronoi_f1_3d_euclidean_normalized', 'svm_voronoi_f1_3d_manhattan', 'svm_voronoi_f1_3d_manhattan_normalized', 'svm_voronoi_f1_3d_chebychev', 'svm_voronoi_f1_3d_chebychev_normalized'], 8, 7],
+    ['return reduce_max(abs(a - b));', 'return reduce_max(a - b);', ['svm_voronoi_f1_3d_chebychev', 'svm_voronoi_f1_3d_chebychev_normalized'], 8, 7],
+    // 层权重：正反面的折射率对调；朝向那一项整体放大 1%（同上，标准答案是 0 的组差也是 0）；几何法线取反
+    ['eta = select(recip_rn(eta), eta, backfacing);', 'eta = select(eta, recip_rn(eta), backfacing);', ['svm_layer_weight_fresnel'], 8, 1],
+    ['return 1.0 - f;', 'return (1.0 - f) * 1.01;', ['svm_layer_weight_facing'], 8, 1],
+    ['return N;', 'return -N;', ['svm_geometry_normal'], 3, 3],
+    // 波纹扭曲的倍频数照噪声节点的 15 层封顶：细节超过 15 的组少算层
+    ['const WAVE_MAX_OCTAVES: i32 = 31;', 'const WAVE_MAX_OCTAVES: i32 = 15;', ['svm_node_tex_wave_distorted', 'noise_fbm_3d_wave', 'noise_fbm_3d_wave_far', 'svm_node_tex_wave_detail31'], 9, 1],
+    // fmodf_ccl 退回单步约简：大坐标取余与细节 31 波纹不合格
+    ['for (var k = 0; k < 8; k++) {', 'for (var k = 0; k < 1; k++) {', ['noise_fbm_3d_wave_far', 'fmodf_ccl', 'svm_node_tex_wave_detail31'], 5, 1],
+    // 旧包负细节的下限退回 −1：算零层出 0/0（非有限），只有旧包兼容一项不合格
+    ['let n = clamp(i32(min(max(detail, 0.0), f32(max_octaves))), 0, max_octaves);', 'let n = clamp(i32(detail), -1, max_octaves);', ['noise_fbm_3d_wave_legacy'], 5, 1],
     // 凹凸偏移 dy 那一遍偏成了 dx：只有 dy 那一项不合格
     ['if (bump_offset == NODE_BUMP_OFFSET_DY) { return val + dy * bump_filter_width; }', 'if (bump_offset == NODE_BUMP_OFFSET_DY) { return val + dx * bump_filter_width; }', ['svm_texco_bump_offset_dy'], 10, 3],
     // 欧拉角旋转矩阵第一行的一个符号
     ['let tx = vec3f(c.y * c.z, s.y * s.x * c.z - c.x * s.z,', 'let tx = vec3f(c.y * c.z, s.y * s.x * c.z + c.x * s.z,', ['svm_mapping_point'], 12, 3],
-    // 噪声的缓和曲线改了一个系数：三项噪声都不合格
-    ['return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);', 'return t * t * t * (t * (t * 6.0 - 14.0) + 10.0);', ['svm_node_tex_noise_fbm_3d', 'svm_node_tex_noise_fbm_3d_raw', 'svm_node_tex_noise_fbm_3d_distorted'], 8, 1],
+    // 噪声的缓和曲线改了一个系数：三项噪声、带扭曲的波纹、波纹扭曲分形噪声与细节 31 波纹全不合格
+    ['return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);', 'return t * t * t * (t * (t * 6.0 - 14.0) + 10.0);', ['svm_node_tex_noise_fbm_3d', 'svm_node_tex_noise_fbm_3d_raw', 'svm_node_tex_noise_fbm_3d_distorted', 'svm_node_tex_wave_distorted', 'noise_fbm_3d_wave', 'noise_fbm_3d_wave_far', 'noise_fbm_3d_wave_legacy', 'svm_node_tex_wave_detail31'], 8, 1],
     // hash_uint2 的初值写成了 hash_uint3 的：只有扭曲用到它
     ['var a = 0xdeadbeefu + (2u << 2u) + 13u;', 'var a = 0xdeadbeefu + (3u << 2u) + 13u;', ['svm_node_tex_noise_fbm_3d_distorted'], 8, 1],
     // 色带格的插值把两个色标对调

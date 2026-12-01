@@ -26,6 +26,8 @@ const SEEN_OPTIONS = {
   bump: { invert: [false] },
   rgb_ramp: { interpolation: ['linear'], colorMode: ['rgb'] },
   vector_math: { operation: ['multiply', 'length'] },
+  voronoi_texture: { dimensions: ['3d'], feature: ['f1'], distance: ['chebychev'], normalize: [false] },
+  wave_texture: { waveType: ['bands'], bandsDirection: ['x', 'z'], waveProfile: ['sin'] },
 };
 
 test('实际工程里出现过的节点类型，能力表里都登记了：支持，或写明原因的不支持', () => {
@@ -70,7 +72,13 @@ test('支持的节点：每个输出有类型与 emit，emit 里的占位都是�
     const typeOf = v => (typeof v === 'string' ? v : v.type);
     for (const [k, v] of Object.entries(n.inputs)) {
       assert.ok(['float', 'vector', 'color'].includes(typeOf(v)), `${name}.inputs.${k}`);
-      if (typeof v !== 'string') assert.deepEqual(Object.keys(v).sort(), ['constantOnly', 'type'], `${name}.inputs.${k}`);
+      // 其余的键是说明：constantOnly（只收常数的原因，可再带 max：常数的上限；min：常数的下限，导出器照它拒，
+      // legacyBelowMin：核心读旧场景包时不拒低于下限的值、照旧版算的理由）或 worldNormal（世界坐标里的法线：没接线时取着色法线）
+      const shapes = [['constantOnly', 'type'], ['constantOnly', 'max', 'type'], ['constantOnly', 'legacyBelowMin', 'max', 'min', 'type'], ['type', 'worldNormal']];
+      if (typeof v !== 'string') assert.ok(shapes.some(keys => JSON.stringify(Object.keys(v).sort()) === JSON.stringify(keys)) && (v.constantOnly || v.worldNormal), `${name}.inputs.${k}`);
+      if (typeof v !== 'string' && 'max' in v) assert.ok(Number.isFinite(v.max) && v.type === 'float', `${name}.inputs.${k}.max`);
+      if (typeof v !== 'string' && 'min' in v) assert.ok(Number.isFinite(v.min) && v.min <= v.max && typeof v.legacyBelowMin === 'string' && v.legacyBelowMin, `${name}.inputs.${k}.min`);
+      if (typeof v !== 'string' && v.worldNormal) assert.equal(v.type, 'vector', `${name}.inputs.${k}`);
     }
     if (n.bump) for (const k of [n.bump.height, n.bump.filterWidth]) assert.equal(typeOf(n.inputs[k]), 'float', `${name}.bump 指的 ${k} 要是浮点输入`);
     if (n.bump) assert.ok(n.inputs[n.bump.filterWidth].constantOnly, `${name}：滤波宽度只收常数，要在输入的定义里写 constantOnly`);
