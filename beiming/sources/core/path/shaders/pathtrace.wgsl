@@ -35,8 +35,8 @@
 //                         P.filter_table。没有它时偏移就是像素滤波的两个随机数本身（盒式宽 1）
 //   sample_clamp          北冥：这次渲染照 Cycles 的口径夹取（gpu.rs `KernelVariant::sample_clamp`，成像一路）：每次贡献经
 //                         film_clamp_contribution。没有它时只有上游的亮度夹取
-//   light_passes          北冥：这次渲染请求了光路通道（gpu.rs `KernelVariant::light_passes`，P.film.film_lightpath_first 不是 0）：
-//                         每次贡献另按光路分进 film 里光路通道那一块（film.wgsl）。没有它时内核里没有这几样
+//   light_passes          北冥：光路通道那一趟（gpu.rs `KernelVariant::light_passes`；请求了光路通道时颜色那一趟之后再跑）：
+//                         每次贡献另按光路分进 film 里光路通道那一块（film.wgsl），颜色、灯组等其余各格不写。没有它时内核里没有这几样
 // The numbers a variant is compiled for are WESL constants (`import constants::`, gpu.rs `KernelVariant::constants`): the
 // uniform tables' lengths, the loop guard's limit.
 //

@@ -780,13 +780,16 @@ pub struct KernelVariant {
     /// 北冥：这次渲染照 Cycles 的口径夹取（编译开关 `sample_clamp`，`KernelIntegrator` 的两个夹取上限有一个不是 0）。没有它时
     /// 内核里没有 Cycles 的夹取，与没有这一项时逐字相同。
     pub sample_clamp: bool,
-    /// 北冥：这次渲染请求了光路通道（编译开关 `light_passes`，`KernelFilm::film_lightpath_first` 不是 0）。没有它时内核里没有
-    /// 光路通道的几样，与没有这一项时逐字相同。
+    /// 北冥：光路通道那一趟（编译开关 `light_passes`）：每次贡献另按光路分进光路通道那一块，颜色、灯组等其余各格一格都不写。
+    /// 请求了光路通道（`KernelFilm::film_lightpath_first` 不是 0）的渲染，颜色由不带这个开关的内核出（与不要光路通道时同一个
+    /// 管线，颜色层逐位相同），同样的样本再用带它的内核跑一趟出光路通道。没有它时内核里没有光路通道的几样，与没有这一项时逐字相同。
     pub light_passes: bool,
 }
 
 /// 北冥：一次渲染按全局参数决定的四个编译开关（`KernelVariant` 的 `aux`、`pixel_filter`、`sample_clamp`、`light_passes`）。不是显卡的开关：
-/// 管线与着色器按它分开缓存。
+/// 管线与着色器按它分开缓存。`light_passes` 只给光路通道那一趟（`light_pass`）：颜色那一趟一律不带它（`color_pass`）。光路通道的
+/// 几样编进颜色内核时，两份着色代码在不同显卡的编译器下被合并、重排得不一样，颜色末位跟着变（英伟达、AMD 上实测）；在颜色内核里
+/// 留着、按全局参数分支跳过时，不要光路通道的渲染在英伟达上稳态慢 5% 到 17%（实测）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FilmSwitches {
     pub aux: bool,
@@ -796,6 +799,16 @@ pub struct FilmSwitches {
 }
 
 impl FilmSwitches {
+    /// 颜色那一趟的开关：不带 `light_passes`
+    pub fn color_pass(self) -> FilmSwitches {
+        FilmSwitches { light_passes: false, ..self }
+    }
+
+    /// 光路通道那一趟的开关：这次渲染请求了光路通道时有（不带辅助层：辅助样本只在颜色那一趟之前跑一次）
+    pub fn light_pass(self) -> Option<FilmSwitches> {
+        self.light_passes.then_some(FilmSwitches { aux: false, ..self })
+    }
+
     /// 这次渲染的参数要哪几个开关；`aux`：要不要辅助层
     pub fn of(p: &Params, aux: bool) -> FilmSwitches {
         FilmSwitches { aux, pixel_filter: p.filter_table.use_filter_table != 0, sample_clamp: p.integrator.sample_clamp_direct != 0.0 || p.integrator.sample_clamp_indirect != 0.0, light_passes: p.film.film_lightpath_first != 0 }
@@ -2559,9 +2572,11 @@ impl Gpu {
             },
         };
         let up = self.upload(scene, &self.film_buffer(w, h, &base.film)?, tri_verts, groups, nodes, emitters, emitter_tris, light_tree, env, env_cdf, energy, timings)?;
+        // 北冥：颜色那一趟与光路通道那一趟（请求了光路通道时）分两个管线，见 `FilmSwitches`
         let film = FilmSwitches::of(&base, aux);
-        let pipeline = self.pipeline_of(&up.kernel, film, COLOR_ENTRY);
-        let aux_pipeline = aux.then(|| self.pipeline_of(&up.kernel, film, AUX_ENTRY));
+        let pipeline = self.pipeline_of(&up.kernel, film.color_pass(), COLOR_ENTRY);
+        let light_pipeline = film.light_pass().map(|f| self.pipeline_of(&up.kernel, f, COLOR_ENTRY));
+        let aux_pipeline = aux.then(|| self.pipeline_of(&up.kernel, film.color_pass(), AUX_ENTRY));
         let (b_film, b_params, bg) = (&up.film, &up.params, &up.bg);
         let film_size = b_film.size();
         let stopped_before = self.guard_trips(&self.no_vis_bufs)?;
@@ -2602,9 +2617,9 @@ impl Gpu {
             usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
         let mut batch = fixed_batch.unwrap_or(4);
-        let mut s = 0u32;
-        // 北冥：一段颜色样本，样本号从 `s` 到 `end`，在 `up` 这份场景上、用全局参数 `p` 渲。
-        let mut run = |up: &Uploaded, pipeline: &wgpu::ComputePipeline, p: Params, end: u32, submits: &mut u64, syncs: &mut u64| -> Result<()> {
+        // 北冥：一段颜色样本，样本号从 `start` 到 `end`，在 `up` 这份场景上、用全局参数 `p` 渲。光路通道那一趟用同一段样本号再跑一遍
+        let mut run = |up: &Uploaded, pipeline: &wgpu::ComputePipeline, p: Params, start: u32, end: u32, submits: &mut u64, syncs: &mut u64| -> Result<()> {
+            let mut s = start;
             while s < end {
                 let start = Instant::now();
                 let count = batch.min(end - s);
@@ -2632,7 +2647,12 @@ impl Gpu {
             Ok(())
         };
         match shutter {
-            None => run(&up, &pipeline, p, spp, &mut submits, &mut syncs)?,
+            None => {
+                run(&up, &pipeline, p, 0, spp, &mut submits, &mut syncs)?;
+                if let Some(light_pipeline) = &light_pipeline {
+                    run(&up, light_pipeline, p, 0, spp, &mut submits, &mut syncs)?;
+                }
+            }
             Some(next) => {
                 let mut end = 0u32;
                 while let Some(step) = next()? {
@@ -2645,8 +2665,12 @@ impl Gpu {
                     moment.place(&mut p);
                     self.no_vis_bufs.place(&mut p);
                     p.integrator.pass_kind = PASS_KIND_COLOR;
+                    let start = end;
                     end = end.saturating_add(step.samples).min(spp);
-                    run(&moment, &self.pipeline_of(&moment.kernel, film, COLOR_ENTRY), p, end, &mut submits, &mut syncs)?;
+                    run(&moment, &self.pipeline_of(&moment.kernel, film.color_pass(), COLOR_ENTRY), p, start, end, &mut submits, &mut syncs)?;
+                    if let Some(f) = film.light_pass() {
+                        run(&moment, &self.pipeline_of(&moment.kernel, f, COLOR_ENTRY), p, start, end, &mut submits, &mut syncs)?;
+                    }
                 }
             }
         }
@@ -2938,9 +2962,19 @@ mod tests {
     }
 
     /// 北冥：编译开关 `light_passes` 管的是什么：开了每次贡献另按光路写进光路通道那一块（film.wgsl 的 film_lp_*），关着时内核里
-    /// 一样都没有（没请求光路通道的渲染与加这个开关之前逐字相同）。
+    /// 一样都没有（没请求光路通道的渲染与加这个开关之前逐字相同）。它只给光路通道那一趟：请求了光路通道的渲染，颜色那一趟的开关与
+    /// 不要光路通道时相同（同一个管线，颜色层在任何显卡上逐位相同）。颜色那一趟带上它，英伟达上颜色末位就变（实测 2 个最小单位）。
     #[test]
     fn the_light_passes_switch_is_only_the_light_paths() {
+        let mut with = Params::default();
+        with.film = KernelFilm::with_light_paths(2);
+        let without = Params { film: KernelFilm::new(2), ..with };
+        for aux in [false, true] {
+            let (w, wo) = (FilmSwitches::of(&with, aux), FilmSwitches::of(&without, aux));
+            assert_eq!(w.color_pass(), wo, "请求了光路通道，颜色那一趟的编译开关却变了：颜色末位会因显卡而变");
+            assert_eq!(w.light_pass(), Some(FilmSwitches { light_passes: true, aux: false, ..wo }));
+            assert_eq!(wo.light_pass(), None);
+        }
         let template = kernel_template();
         for hwrt in [false, true] {
             let plain = KernelVariant::new(hwrt, KernelSwitches::default(), 0);
@@ -3257,6 +3291,7 @@ mod tests {
         };
         let plain = render_with(prep.params.film, false).unwrap();
         let with = render_with(KernelFilm::new(2), false).unwrap();
+        let light_paths = render_with(KernelFilm::with_light_paths(2), false).unwrap();
         let aux = render_with(prep.params.film, true).unwrap();
         let mut render = |film: KernelFilm| render_with(film, false);
         let n = (sc.width * sc.height) as usize;
@@ -3268,6 +3303,10 @@ mod tests {
         assert_eq!(bits(&plain.normal), bits(&with.normal), "法线");
         assert_eq!(plain.variance.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), with.variance.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "方差");
         assert_eq!(bits(&plain.color), bits(&aux.color), "要辅助层时的颜色");
+        assert_eq!(bits(&plain.color), bits(&light_paths.color), "要光路通道时的颜色");
+        assert_eq!(bits(&plain.albedo), bits(&light_paths.albedo), "要光路通道时的反照率");
+        assert_eq!(bits(&plain.normal), bits(&light_paths.normal), "要光路通道时的法线");
+        assert_eq!(bits(&with.lightgroups[0]), bits(&light_paths.lightgroups[0]), "要光路通道时的灯组");
         assert_eq!(bits(&plain.albedo), bits(&aux.albedo), "要辅助层时的反照率");
         assert_eq!(bits(&plain.normal), bits(&aux.normal), "要辅助层时的法线");
         assert!(plain.aux.is_none() && plain.alpha.iter().all(|a| *a == 1.0));
