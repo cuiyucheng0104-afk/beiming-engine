@@ -1,6 +1,12 @@
 {
   "format": "core-node-caps/0.1",
   "about": "核心帧源的材质节点能力表。节点图编译器（path/src/nodegraph.rs）只认这张表：supported 的节点照 emit 编成 WGSL；unsupported 的节点、选项里列在 unsupported 的取值，编译时报 contract.unsupported-input，写明材质与节点；表里没有的节点类型报 contract.unknown-node。节点类型名照 Cycles 的节点类名（去掉 Node，小写下划线），blender 是 Blender 里对应的节点类型。emit 里的 {名字} 换成同名的选项或输入；sd 是着色点。source 是数学定义的出处（Blender v5.2.3，路径相对 intern/cycles/）。",
+  "limits": {
+    "about": "一个材质的节点图的上限，超过时编译报 contract.unsupported-input 并写明材质。实际工程里最大的材质约 20 个节点、最长的连线链约 8 个节点、编出的代码约 3 KB（凹凸的高度要求三遍）；上限按这个留出八到二十倍的余量。编译不靠调用栈的深度，上限是为了让常驻的渲染进程在异常的清单上也只花有限的内存与时间。",
+    "nodes": 256,
+    "depth": 64,
+    "wgslBytes": 65536
+  },
   "outputs": {
     "baseColor": { "type": "color", "status": "supported" },
     "metallic": { "type": "float", "status": "supported" },
@@ -70,13 +76,78 @@
       "inputs": { "radius": "float" },
       "outputs": { "normal": { "type": "vector", "emit": "svm_bevel(sd, {radius}, {samples}u)" } }
     },
-    "mapping": { "blender": "ShaderNodeMapping", "status": "unsupported", "reason": "还没移植（kernel/svm/mapping.h）" },
-    "noise_texture": { "blender": "ShaderNodeTexNoise", "status": "unsupported", "reason": "还没移植（kernel/svm/noisetex.h、fractal_noise.h、noise.h）" },
-    "texture_coordinate": { "blender": "ShaderNodeTexCoord", "status": "unsupported", "reason": "还没移植（kernel/svm/tex_coord.h）；Object 坐标要物体的逆变换" },
-    "bump": { "blender": "ShaderNodeBump", "status": "unsupported", "reason": "要光线微分，内核现在只有光线锥的宽度" },
-    "camera": { "blender": "ShaderNodeCameraData", "status": "unsupported", "reason": "还没移植（kernel/svm/camera.h）" },
-    "rgb_ramp": { "blender": "ShaderNodeValToRGB", "status": "unsupported", "reason": "还没移植（kernel/svm/ramp.h）；色标表要有地方放" },
-    "vector_math": { "blender": "ShaderNodeVectorMath", "status": "unsupported", "reason": "还没移植（kernel/svm/math_util.h svm_vector_math）" },
+    "mapping": {
+      "blender": "ShaderNodeMapping",
+      "status": "supported",
+      "source": "kernel/svm/mapping.h svm_node_mapping、kernel/svm/mapping_util.h svm_mapping（POINT）；旋转照 util/transform.h euler_to_transform",
+      "options": { "vectorType": { "enum": { "point": 0 }, "unsupported": ["texture", "vector", "normal"] } },
+      "inputs": { "vector": "vector", "location": "vector", "rotation": "vector", "scale": "vector" },
+      "outputs": { "vector": { "type": "vector", "emit": "svm_mapping_point({vector}, {location}, {rotation}, {scale})" } }
+    },
+    "noise_texture": {
+      "blender": "ShaderNodeTexNoise",
+      "status": "supported",
+      "source": "kernel/svm/noisetex.h svm_node_tex_noise、noise_texture_3d，kernel/svm/fractal_noise.h noise_fbm，kernel/svm/noise.h snoise_3d、perlin_3d（Color 输出没移植）",
+      "options": {
+        "dimensions": { "enum": { "3d": 3 }, "unsupported": ["1d", "2d", "4d"] },
+        "noiseType": { "enum": { "fbm": 1 }, "unsupported": ["multifractal", "hybrid_multifractal", "ridged_multifractal", "hetero_terrain"] },
+        "normalize": { "bool": [false, true] }
+      },
+      "inputs": { "vector": "vector", "scale": "float", "detail": "float", "roughness": "float", "lacunarity": "float", "distortion": "float" },
+      "outputs": { "fac": { "type": "float", "emit": "svm_node_tex_noise_fbm_3d({vector}, {scale}, {detail}, {roughness}, {lacunarity}, {distortion}, {normalize})" } }
+    },
+    "texture_coordinate": {
+      "blender": "ShaderNodeTexCoord",
+      "status": "supported",
+      "source": "kernel/svm/tex_coord.h svm_node_tex_coord_derivative（NODE_TEXCO_OBJECT 与凹凸偏移）；只有 Object 输出，物体空间取放置三角形的实例的逆变换",
+      "position": true,
+      "inputs": {},
+      "outputs": { "object": { "type": "vector", "emit": "node_graph_texco_object(sd, width, {bump_offset}u, {bump_filter_width})" } }
+    },
+    "bump": {
+      "blender": "ShaderNodeBump",
+      "status": "supported",
+      "source": "kernel/svm/displace.h svm_node_set_bump（不在物体空间；Normal 输入不接，取着色法线；偏导由光线锥宽度当紧凑微分展开，见 kernel/util/differential.h）",
+      "options": { "invert": { "bool": [false, true] } },
+      "bump": { "height": "height", "filterWidth": "filterWidth" },
+      "inputs": { "strength": "float", "distance": "float", "filterWidth": "float", "height": "float" },
+      "outputs": { "normal": { "type": "vector", "emit": "svm_node_set_bump((*sd).N, (*sd).Ng, width, {height}, {height_dx}, {height_dy}, {strength}, {distance}, {invert}, {filterWidth})" } }
+    },
+    "camera": {
+      "blender": "ShaderNodeCameraData",
+      "status": "supported",
+      "source": "kernel/svm/camera.h svm_node_camera（只有 View Distance 输出）",
+      "inputs": {},
+      "outputs": { "viewDistance": { "type": "float", "emit": "svm_camera_view_distance((*sd).P, P.cam_pos.xyz)" } }
+    },
+    "rgb_ramp": {
+      "blender": "ShaderNodeValToRGB",
+      "status": "supported",
+      "source": "kernel/svm/ramp.h svm_node_rgb_ramp、rgb_ramp_lookup（插值、不外推）；表的格照 Blender 同步色带时的取法现算（Color 输出；Alpha 没移植）",
+      "options": {
+        "interpolation": { "enum": { "linear": 1 }, "unsupported": ["constant", "ease", "b_spline", "cardinal"] },
+        "colorMode": { "enum": { "rgb": 0 }, "unsupported": ["hsv", "hsl"] },
+        "elements": { "elements": 2 }
+      },
+      "inputs": { "fac": "float" },
+      "outputs": { "color": { "type": "color", "emit": "svm_rgb_ramp_linear2({fac}, {elements})" } }
+    },
+    "vector_math": {
+      "blender": "ShaderNodeVectorMath",
+      "status": "supported",
+      "source": "kernel/svm/math_util.h svm_vector_math（kernel/svm/math.h svm_node_vector_math 先把两个输出置零）",
+      "options": {
+        "operation": {
+          "enum": { "multiply": 2, "length": 9 },
+          "unsupported": ["add", "subtract", "divide", "cross_product", "project", "reflect", "dot_product", "distance", "scale", "normalize", "snap", "floor", "ceil", "modulo", "fraction", "absolute", "minimum", "maximum", "wrap", "sine", "cosine", "tangent", "refract", "faceforward", "multiply_add"]
+        }
+      },
+      "inputs": { "a": "vector", "b": "vector" },
+      "outputs": {
+        "vector": { "type": "vector", "emit": "svm_vector_math_vector({operation}u, {a}, {b})" },
+        "value": { "type": "float", "emit": "svm_vector_math_value({operation}u, {a}, {b})" }
+      }
+    },
     "wave_texture": { "blender": "ShaderNodeTexWave", "status": "unsupported", "reason": "还没移植（kernel/svm/wave.h）" },
     "voronoi_texture": { "blender": "ShaderNodeTexVoronoi", "status": "unsupported", "reason": "还没移植（kernel/svm/voronoi.h）" },
     "combine_xyz": { "blender": "ShaderNodeCombineXYZ", "status": "unsupported", "reason": "还没移植（kernel/svm/sepcomb_vector.h）" },

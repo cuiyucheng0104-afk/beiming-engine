@@ -604,6 +604,7 @@ fn pack_infos(args: &PackOptions, frames: &[u32], presets: &Path, record: Option
                 let b = pack::build(&p, k, size, args.preset.as_deref(), presets, args.overrides.as_ref())?;
                 let mut timings: Vec<(String, f64)> = vec![("build_ms".into(), t.elapsed().as_secs_f64() * 1000.0)];
                 let mut sc = b.scene;
+                pack::check_traversal(&sc, g.hwrt)?;
                 let prep = prepare(&g, &mut sc, &mut timings);
                 let film = g.film_buffer(size.0, size.1, &gpu::KernelFilm::new(0))?;
                 drop(g.upload(&sc, &film, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, beiming_core_path::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, &mut timings)?);
@@ -856,8 +857,10 @@ struct Shutter<'a> {
     scene_at: &'a mut dyn FnMut(f64) -> Result<scene::Scene>,
 }
 
-/// 北冥：一份场景的准备与这次渲染的全局参数（`finish` 用；运动模糊的每个时刻各做一遍）。
-fn ready(g: &gpu::Gpu, sc: &mut scene::Scene, job: &Job, timings: &mut Vec<(String, f64)>) -> (beiming_core_path::Prepared, gpu::Params) {
+/// 北冥：一份场景的准备与这次渲染的全局参数（`finish` 用；运动模糊的每个时刻各做一遍）。软件求交算不对节点图的物体坐标时
+/// 不渲（`pack::check_traversal`；场景包的场景才会有这一项）：每个时刻的场景各查一遍，快门里才被移开的实例也拦得住。
+fn ready(g: &gpu::Gpu, sc: &mut scene::Scene, job: &Job, timings: &mut Vec<(String, f64)>) -> Result<(beiming_core_path::Prepared, gpu::Params)> {
+    pack::check_traversal(sc, g.hwrt)?;
     let prep = beiming_core_path::prepare_with_seed(g.hwrt, sc, timings, job.kernel_seed);
     let mut params = prep.params;
     if job.signals.is_some() {
@@ -876,7 +879,7 @@ fn ready(g: &gpu::Gpu, sc: &mut scene::Scene, job: &Job, timings: &mut Vec<(Stri
     } else if !job.lightgroups.is_empty() {
         params.film = gpu::KernelFilm::new(job.lightgroups.len() as u32);
     }
-    (prep, params)
+    Ok((prep, params))
 }
 
 /// The rest of a render once its scene is built: the GPU trace, denoise, post, the files, the stats.
@@ -897,7 +900,7 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
     if denoise && explicit_device && !has_oidn {
         return Err(anyhow!("--denoise-device 需要编进 OIDN（cargo 特性 oidn 或 oidn23）"));
     }
-    let (prep, params) = ready(g, &mut sc, job, &mut timings);
+    let (prep, params) = ready(g, &mut sc, job, &mut timings)?;
     let spp = job.spp.unwrap_or(preset.native.spp);
     // 运动模糊：第 i 段（共 steps 段）的时刻在窗口里的位置是 (i + 相位) ÷ steps，渲第 ⌊i·spp ÷ steps⌋ 到 ⌊(i + 1)·spp ÷ steps⌋ 个样本
     let steps = shutter.as_ref().map(|sh| sh.steps.unwrap_or(spp).clamp(1, spp.max(1)));
@@ -909,7 +912,7 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
                 return Ok(None);
             }
             let mut sc = (sh.scene_at)((f64::from(i) + phase) / f64::from(n))?;
-            let (prep, params) = ready(g, &mut sc, job, &mut vec![]);
+            let (prep, params) = ready(g, &mut sc, job, &mut vec![])?;
             let samples = (u64::from(i + 1) * u64::from(spp) / u64::from(n) - u64::from(i) * u64::from(spp) / u64::from(n)) as u32;
             i += 1;
             Ok(Some(gpu::ShutterStep { scene: sc, prep, params, samples }))
