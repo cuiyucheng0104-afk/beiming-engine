@@ -576,9 +576,9 @@ test('端到端：故意把灯、三角形求交或阴影射线起点的 WGSL �
   const RECT_S = ['area_light_rect_sample_solid_angle', 'area_light_rect_sample_far', 'area_light_rect_sample_near'];
   // 去掉远场的判断与分母的守卫，照没加守卫时的写法 atan(n/m)：近场（三角形大于 π，分母为负）与 MAIN 里的近处不合格，远场照旧
   {
-    const vos = lsrc.slice(lsrc.indexOf('  if (!(min(min(ab, ac), min(min(bc, ad), cd)) > 0.0)) { return S; }'), lsrc.indexOf('  return 2.0 * (atan2(n, m1) + atan2(n, m2));'));
+    const vos = lsrc.slice(lsrc.indexOf('  if (!(min(min(ab, ac), min(min(bc, ad), cd)) > 0.0)) { return S; }'), lsrc.indexOf('  return 2.0 * (atan2_pos(n, m1) + atan2_pos(n, m2));'));
     const unguarded = vos.replace('  if (!(min(min(ab, ac), min(min(bc, ad), cd)) > 0.0)) { return S; }\n', '').replace('  if (!(m1 > 0.0 && m2 > 0.0)) { return S; }\n', '');
-    await breakOne(t, light, lsrc.replace(vos, unguarded), '  return 2.0 * (atan2(n, m1) + atan2(n, m2));', '  return 2.0 * (atan(n / m1) + atan(n / m2));', ['area_light_rect_sample_solid_angle', 'area_light_rect_sample_near'], 16, 1, RECT_S);
+    await breakOne(t, light, lsrc.replace(vos, unguarded), '  return 2.0 * (atan2_pos(n, m1) + atan2_pos(n, m2));', '  return 2.0 * (atan(n / m1) + atan(n / m2));', ['area_light_rect_sample_solid_angle', 'area_light_rect_sample_near'], 16, 1, RECT_S);
   }
   // 第一个三角形的分母 (a·c)|b| 写成 (a·c)|a|：远场一项（对双精度真值）不合格；近场退回原式，照旧合格
   await breakOne(t, light, lsrc, 'let m1 = ra * rb * rc + ab * rc + ac * rb + bc * ra;', 'let m1 = ra * rb * rc + ab * rc + ac * ra + bc * ra;', ['area_light_rect_sample_solid_angle', 'area_light_rect_sample_far'], 16, 1, RECT_S);

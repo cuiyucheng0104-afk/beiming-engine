@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { PRESETS, ensureUpstream } from './build.mjs';
 import { render, renderer } from './glow.mjs';
 import { measure } from './physics.mjs';
-import { symmetricPack, writePack } from './scenepack.mjs';
+import { IDENTITY, symmetricPack, translate, writePack } from './scenepack.mjs';
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-physics-'));
 process.on('exit', () => fs.rmSync(TMP, { recursive: true, force: true }));
@@ -270,3 +270,120 @@ for (const sw of [false, true]) {
     for (const g of [a, b]) for (let c = 0; c < 3; c++) assert.ok(near(g.rebuilt[c], g.color[c], 1e-4 * g.color[c]), `重组 ${g.rebuilt[c]}，颜色 ${g.color[c]}`);
   });
 }
+
+// 硬件求交跳过自身图元（trace_opaque_from 的任意命中一支）：漫反射接收板前放一块不透明挡板全挡住面光，
+// 阴影射线跳过自己后不能因再次打到自己而提前退回未命中导致漏光；软件、默认求交下画面必须全黑
+for (const sw of [false, true]) {
+  test(`不透明挡板完全遮挡面光时，阴影射线跳过自身图元后不漏光（${sw ? '软件' : '默认'}求交）`, { timeout: 300_000 }, (t) => {
+    const bin = renderer(t);
+    if (!bin) return;
+    const quad = (name, z, half) => ({
+      name,
+      positions: [-half, -half, z, half, -half, z, half, half, z, -half, half, z],
+      normals: Array(4).fill([0, 0, 1]).flat(),
+      indices: [0, 1, 2, 0, 2, 3],
+    });
+    const spec = {
+      manifest: {
+        format: 'scene-pack/0.1', id: 'pack:chassis-shadow-block@1', units: { meter: 1, up: 'Y', hand: 'right' },
+        geometry: { file: 'geometry.glb', meshes: [{ name: 'recv', tris: 2, attrs: ['position', 'cornerNormal'] }, { name: 'blocker', tris: 2, attrs: ['position', 'cornerNormal'] }] },
+        instances: { file: 'instances.u32', shape: [2, 4], names: ['recv', 'blocker'], class: ['part', 'part'] },
+        materials: [
+          { name: 'recv', closure: 'surface', params: { baseColor: [0.8, 0.8, 0.8], metallic: 0, roughness: 1 } },
+          { name: 'blocker', closure: 'surface', params: { baseColor: [0, 0, 0], metallic: 0, roughness: 1 } },
+        ],
+        lights: [{ name: 'key', type: 'area-rect', size: [1, 1], watts: 200, color: [1, 1, 1], visibleToCamera: false }],
+        world: { color: [0, 0, 0], visibleToCamera: true },
+        camera: { type: 'persp', near: 0.05, far: 50 },
+        frames: {
+          count: 1,
+          instances: { file: 'frames/instances.f32', shape: [1, 2, 16], fields: ['mat16'] },
+          camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+          lights: { file: 'frames/lights.f32', shape: [1, 1, 16], fields: ['mat16'] },
+        },
+        source: { exporter: 'chassis/physics@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+      },
+      meshes: [quad('recv', 0, 4), quad('blocker', 1, 5)],
+      rows: [[0, 0, 1, 0], [1, 1, 2, 0]],
+      tables: { instances: [...IDENTITY, ...IDENTITY], camera: [...translate(0, 0, 0.5), 0.6], lights: translate(0, 0, 2) },
+    };
+    const got = renderCenter(t, bin, spec, `shadow-block-${sw}`, { spp: 64, sw });
+    if (!got) return;
+    t.diagnostic(`遮挡后颜色：${got.color.slice(0, 3).map(v => v.toExponential(3)).join(', ')}`);
+    for (let c = 0; c < 3; c++) assert.equal(got.color[c], 0, `遮挡后第 ${c} 分量漏光：${got.color[c]}`);
+  });
+}
+
+// 硬件求交的局部多命中（intersect.wgsl 的 trace_local）：把带倒角的折角物体放到离原点较远处（x = 10），
+// 命中距离的下一个 f32 小于坐标舍入步长时不能在同一个三角形上原地重复命中，硬件与软件求交的降噪法线须一致
+test('硬件求交的局部多命中（倒角）在离原点较远处与软件求交法线一致', { timeout: 300_000 }, (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const h = 0.5;
+  const bent = {
+    name: 'bent',
+    positions: [0, -h, 0, h, -h, 0, h, h, 0, 0, h, 0, 0, -h, h, 0, -h, 0, 0, h, 0, 0, h, h],
+    normals: [...Array(4).fill([0, 0, 1]).flat(), ...Array(4).fill([1, 0, 0]).flat()],
+    indices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+  };
+  const s = Math.SQRT1_2;
+  const spec = {
+    manifest: {
+      format: 'scene-pack/0.1', id: 'pack:chassis-bevel-far@1', units: { meter: 1, up: 'Y', hand: 'right' },
+      geometry: { file: 'geometry.glb', meshes: [{ name: 'bent', tris: 4, attrs: ['position', 'cornerNormal'] }] },
+      instances: { file: 'instances.u32', shape: [1, 4], names: ['bent'], class: ['part'] },
+      materials: [{
+        name: 'mat', closure: 'surface', params: { baseColor: [0.5, 0.5, 0.5], metallic: 0, roughness: 0.5 },
+        pattern: [{ node: 'bevel', radius: 0.08, samples: 4, out: 'normal' }],
+      }],
+      lights: [{ name: 'key', type: 'point', watts: 100, color: [1, 1, 1], visibleToCamera: false }],
+      world: { color: [0.2, 0.2, 0.2], visibleToCamera: true },
+      camera: { type: 'persp', near: 0.05, far: 50 },
+      frames: {
+        count: 1,
+        instances: { file: 'frames/instances.f32', shape: [1, 1, 16], fields: ['mat16'] },
+        camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+        lights: { file: 'frames/lights.f32', shape: [1, 1, 16], fields: ['mat16'] },
+      },
+      source: { exporter: 'chassis/physics@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+    },
+    meshes: [bent],
+    rows: [[0, 0, 1, 0]],
+    tables: {
+      instances: translate(10, 0, 0),
+      camera: [s, 0, -s, 0, 0, 1, 0, 0, s, 0, s, 0, 10.8, 0, 0.8, 1, 0.6],
+      lights: translate(11, 1, 1),
+    },
+  };
+  const packDir = path.join(TMP, 'bevel-far-pack');
+  writePack(packDir, spec);
+  const readNormal = (sw) => {
+    const dir = path.join(TMP, `bevel-far-${sw ? 'sw' : 'hw'}`);
+    fs.mkdirSync(dir, { recursive: true });
+    const env = { ...process.env, THREERT_SEED: '1' };
+    delete env.THREERT_HWRT;
+    if (sw) env.THREERT_HWRT = '0';
+    const r = spawnSync(bin, ['render-pack', packDir, '--frame', '0', '-o', path.join(dir, 'o.png'), '--spp', '4', '--width', '64', '--height', '64', '--no-denoise', '--passes', dir, '--presets', PRESETS], { encoding: 'utf8', env });
+    if (r.status !== 0) {
+      if (process.env.BEIMING_CHASSIS_E2E !== '1') { t.skip(`渲不出来（多半是没有显卡）：${r.stderr.trim().split('\n').at(-1)}`); return null; }
+      assert.fail(r.stderr);
+    }
+    const b = fs.readFileSync(path.join(dir, 'denoiseNormal.f32'));
+    return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4);
+  };
+  const hw = readNormal(false);
+  if (!hw) return;
+  const sw = readNormal(true);
+  let over = 0, maxDeg = 0;
+  for (let i = 0; i < 64 * 64; i++) {
+    const [ax, ay, az] = [hw[3 * i], hw[3 * i + 1], hw[3 * i + 2]];
+    const [bx, by, bz] = [sw[3 * i], sw[3 * i + 1], sw[3 * i + 2]];
+    const la = Math.hypot(ax, ay, az), lb = Math.hypot(bx, by, bz);
+    if (la < 0.1 || lb < 0.1) continue;
+    const deg = Math.acos(Math.min(1, Math.max(-1, (ax * bx + ay * by + az * bz) / (la * lb)))) * 180 / Math.PI;
+    if (deg > 0.5) over++;
+    if (deg > maxDeg) maxDeg = deg;
+  }
+  t.diagnostic(`硬件对软件降噪法线：超过 0.5° 的像素 ${over}，最大夹角 ${maxDeg.toFixed(4)}°`);
+  assert.equal(over, 0, `硬件与软件求交倒角法线不一致：${over} 个像素超过 0.5°（最大 ${maxDeg.toFixed(3)}°）`);
+});

@@ -11,7 +11,7 @@
 // Cycles 里灯的参数放在 KernelLight（kernel/types.h:1492-1527）里，这里一律改成显式参数：co（灯心）、axis_u、len_u、
 // axis_v、len_v、dir（灯面法向，灯朝这一侧发光）、invarea（面积的倒数，大于 0 表示矩形）。不定义灯的内存布局。
 // Cycles 的 LightSample（kernel/light/common.h:17-31）只取这条路会写的字段作返回值。
-// 用到 util.wgsl 的 safe_asinf、copysignf、safe_divide、len_ccl、normalize_ccl、safe_sqrtf、make_orthonormals、vector_angle、
+// 用到 util.wgsl 的 safe_asinf、atan2_pos、copysignf、safe_divide、len_ccl、normalize_ccl、safe_sqrtf、make_orthonormals、vector_angle、
 // ray_quad_intersect、ray_triangle_intersect_self、ray_offset 与 microfacet.wgsl 的 sqr、M_1_PI_F、sample_uniform_disk。
 
 // area.h:19-102 的两个输出：立体角测度的概率密度；sample_coord 为真时是灯上的采样点，否则原样是传入的 light_p
@@ -124,7 +124,8 @@ fn rect_solid_angle_pdf_S(S: f32, x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, l
   // 上面的点积判断成立时这一句恒真（m1、m2 是正数之和：长度为正，点积都大于 0），现在不会走到；留着防以后改了点积判断
   // （放宽到允许钝角时，近场大立体角的分母就是几项相消出来的，会出 0 或负数）
   if (!(m1 > 0.0 && m2 > 0.0)) { return S; }
-  return 2.0 * (atan2(n, m1) + atan2(n, m2));
+  // 用 util.wgsl 的 atan2_pos，不用内建 atan2：内建在部分驱动上有约 −2e-5 的同号偏差（见 util.wgsl）
+  return 2.0 * (atan2_pos(n, m1) + atan2_pos(n, m2));
 }
 
 // area.h:249-326 与 328-372 的输出，即 LightSample 里这条路会写的字段。ok 为假时其余字段为 0

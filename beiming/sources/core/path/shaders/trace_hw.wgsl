@@ -69,13 +69,16 @@
 }
 // 北冥：同 trace_opaque，从起始距离 `tmin_in` 查起（`intersect.wgsl` 硬件求交的 `trace_local` 从固定起点按距离步进时传上一个
 // 命中之后的下一个 f32）。查询语句仍只有 trace_query 里那一处。
+// 命中自己的图元之后先照常规从下一个 f32 查起；若某些硬件光线查询把起点沿方向平移 `o + d * lo` 实现 `tmin`，在 `lo` 小于起点
+// 的单精度舍入步长时会落回原地再次打到自己，此时按命中点坐标量级的几何步长推过舍入下限，避免假未命中或阴影漏光。
 @if(hwrt) fn trace_opaque_from(o: vec3<f32>, d: vec3<f32>, tmin_in: f32, tmax_in: f32, mask: u32, any: bool) -> Hit {
     if (trace_self.x == TRACE_SELF_NONE.x) { return trace_query(o, d, tmin_in, tmax_in, mask, any); }
     var lo = tmin_in;
     var hi = tmax_in;
     var ts = 0.0;
     var before = false;
-    for (var k = 0u; k < 3u; k++) {
+    var step = 0.0;
+    for (var k = 0u; k < 16u; k++) {
         let h = trace_query(o, d, lo, hi, mask, any);
         let own = h.tri != 0xffffffffu && hit_self(h.tri, h.inst);
         if (h.tri != 0xffffffffu && !own) { return h; }
@@ -83,20 +86,35 @@
             if (!own) { break; }
             ts = h.t;
             // any: the stretch before the own triangle
-            if (any && ts > 0.0) {
+            if (any && ts > tmin_in) {
                 before = true;
                 hi = bitcast<f32>(bitcast<u32>(ts) - 1u);
                 continue;
             }
-        } else if (!before) {
+            // 北冥：起点至少是最小的规格化数（位 0x00800000）：自己的图元在距离 0 上时，往上一位是非规格化数，硬件会把它冲回 0，
+            // 又打到自己。自己的图元正好在终点上时起点越过了终点，没有后一段（区间反着交给查询是未定义的）
+            lo = bitcast<f32>(max(bitcast<u32>(ts) + 1u, 0x00800000u));
+            hi = tmax_in;
+        } else if (before) {
+            // the stretch after the own triangle
+            before = false;
+            lo = bitcast<f32>(max(bitcast<u32>(ts) + 1u, 0x00800000u));
+            hi = tmax_in;
+        } else if (!own) {
             break;
+        } else {
+            let cur = max(lo, h.t);
+            if (step == 0.0) {
+                let p = o + d * cur;
+                let m = max(max(abs(p.x), max(abs(p.y), abs(p.z))), 1.0 / 32.0);
+                step = m * 2.3841858e-7;
+            } else {
+                step *= 4.0;
+            }
+            let nxt = bitcast<f32>(max(bitcast<u32>(cur) + 1u, 0x00800000u));
+            lo = max(nxt, cur + step);
+            hi = tmax_in;
         }
-        // the stretch after the own triangle
-        before = false;
-        // 北冥：起点至少是最小的规格化数（位 0x00800000）：自己的图元在距离 0 上时，往上一位是非规格化数，硬件会把它冲回 0，
-        // 又打到自己。自己的图元正好在终点上时起点越过了终点，没有后一段（区间反着交给查询是未定义的）
-        lo = bitcast<f32>(max(bitcast<u32>(ts) + 1u, 0x00800000u));
-        hi = tmax_in;
         if (lo > hi) { break; }
     }
     return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST);

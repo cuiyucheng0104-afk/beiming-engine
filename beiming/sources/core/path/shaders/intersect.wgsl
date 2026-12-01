@@ -122,11 +122,35 @@ fn hit_object(h: Hit) -> u32 {
     r.lcg_state = lcg_state;
     if (state.legacy.rays_off) { return r; }
     // 起点固定在 ray.P，每步从上一个命中的距离之后的下一个 f32 再查：距离只增不减，同一距离上的第二个三角形（公共边）
-    // 不再收，与 local_record 的「距离相同不算」一致；不会在公共边两侧的两个三角形之间来回打
+    // 不再收，与 local_record 的「距离相同不算」一致；不会在公共边两侧的两个三角形之间来回打。
+    // 若硬件光线查询以平移起点实现 tmin，当下一个 f32 落在起点坐标的舍入步长以内时会重复打中同一个三角形，此时不重复记录，
+    // 按几何步长推过舍入下限（同 trace_hw.wgsl 的 trace_opaque_from）
     var lo = ray.tmin;
-    for (var k = 0u; k < LOCAL_STEPS; k++) {
+    var prev_tri = 0xffffffffu;
+    var prev_inst = NO_INST;
+    var step = 0.0;
+    var steps = 0u;
+    for (var k = 0u; k < LOCAL_STEPS * 4u && steps < LOCAL_STEPS; k++) {
         let h = trace_opaque_from(ray.P, ray.D, lo, ray.tmax, 0xffu, false);
         if (h.tri == 0xffffffffu || h.t >= ray.tmax) { break; }
+        if (!is_proc(h) && h.tri == prev_tri && h.inst == prev_inst) {
+            let cur = max(lo, h.t);
+            if (step == 0.0) {
+                let p = ray.P + ray.D * cur;
+                let m = max(max(abs(p.x), max(abs(p.y), abs(p.z))), 1.0 / 32.0);
+                step = m * 2.3841858e-7;
+            } else {
+                step *= 4.0;
+            }
+            let nxt = bitcast<f32>(max(bitcast<u32>(cur) + 1u, 0x00800000u));
+            lo = max(nxt, cur + step);
+            if (lo >= ray.tmax) { break; }
+            continue;
+        }
+        prev_tri = h.tri;
+        prev_inst = h.inst;
+        step = 0.0;
+        steps += 1u;
         if (!is_proc(h) && h.t > ray.tmin && hit_object(h) == object) {
             if (max_hits == 0u) {
                 r.num_hits = 1u;
