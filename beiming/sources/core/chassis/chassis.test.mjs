@@ -1,14 +1,16 @@
 // 渲染底盘（对拍阶梯第 2 级）的测试。纯逻辑部分任何机器都跑；端到端部分要编得出 ../path/ 的渲染程序、取得到上游的
 // 场景打包工具（git、cargo、npm、显卡），缺了就跳过并写明缺什么；BEIMING_CHASSIS_E2E=1 时缺工具链算失败。
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import process from 'node:process';
 import path from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { polygonIrradiance } from '../fncheck/checks.mjs';
-import { COMMIT, KERNEL, OUT, SHADERS, installBin, oidnKey, singleCopyProblems, sourceKey } from './build.mjs';
+import { COMMIT, KERNEL, OUT, SHADERS, WIN_ESM_HOOK, ensureNodeModules, installBin, npmInvocation, oidnKey, singleCopyProblems, sourceKey, upstreamNodeArgs, winDriveSpecifierToUrl } from './build.mjs';
 import { CYCLES, DIFFUSE, EDGE, GATES, PRINCIPLED, PRINCIPLED_F0, analyticOk, discPixels, edgeOk, fresnelDielectric, mirrorOk, lineServer, negativeOk, negativeTolerance, passedByFloor, rectMean, runLevel2, upstreamTest } from './level2.mjs';
 
 const E2E = process.env.BEIMING_CHASSIS_E2E === '1';
@@ -219,6 +221,115 @@ test('上游的漫反射白炉：上一遍留下的结果不算进这一遍；�
   // 被信号杀掉只在有信号的系统上验：Windows 没有信号，强杀（TerminateProcess）的进程报普通退出码 1、signal 为空，
   // 与「判不过、结果照样写了」分不开（那时这一遍的结果目录已先清空，读到的只会是这一遍写出的）
   if (process.platform !== 'win32') await assert.rejects(upstreamTest('none', fakeUpstream(t, `${WRITE}\nprocess.kill(process.pid, 'SIGKILL');`)), /SIGKILL/);
+});
+
+test('上游 npm 依赖安装：优先 node 直跑 npm-cli.js（避免 Windows 上 npm.cmd 无 shell 报 EINVAL），回退时 Windows 带 shell', t => {
+  const winDrive = ['D', ':'].join('');
+  const winNode = path.win32.join(winDrive, 'tools', 'node', 'node.exe');
+  const winNpmCli = path.win32.join(winDrive, 'tools', 'node', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+  const customCli = path.win32.join(winDrive, 'custom', 'npm-cli.js');
+  const posixNode = '/opt/node/bin/node';
+  const posixNpmCli = '/opt/node/lib/node_modules/npm/bin/npm-cli.js';
+
+  assert.deepEqual(
+    npmInvocation({ platform: 'win32', execPath: winNode, env: {}, exists: p => p === winNpmCli }),
+    { cmd: winNode, args: [winNpmCli], shell: false },
+  );
+  assert.deepEqual(
+    npmInvocation({ platform: 'win32', execPath: winNode, env: { npm_execpath: customCli }, exists: p => p === customCli }),
+    { cmd: winNode, args: [customCli], shell: false },
+  );
+  assert.deepEqual(
+    npmInvocation({ platform: 'win32', execPath: winNode, env: { npm_execpath: path.win32.join(winDrive, 'tools', 'pnpm.cjs') }, exists: () => false }),
+    { cmd: 'npm.cmd', args: [], shell: true },
+  );
+  assert.deepEqual(
+    npmInvocation({ platform: 'linux', execPath: posixNode, env: {}, exists: p => p === posixNpmCli }),
+    { cmd: posixNode, args: [posixNpmCli], shell: false },
+  );
+  assert.deepEqual(
+    npmInvocation({ platform: 'darwin', execPath: posixNode, env: {}, exists: () => false }),
+    { cmd: 'npm', args: [], shell: false },
+  );
+
+  // 用假 npm-cli.js 实跑 ensureNodeModules：校验参数、写锁标记、重复调用跳过、锁变动重跑、非零退出报 missing
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-npm-ci-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const lockFile = path.join(dir, 'package-lock.json');
+  const logFile = path.join(dir, 'calls.log');
+  const fakeCli = path.join(dir, 'npm-cli.js');
+  fs.writeFileSync(lockFile, '{"lockfileVersion":3,"v":1}\n');
+  fs.writeFileSync(fakeCli, `import fs from 'node:fs';
+if (process.env.FAIL_NPM === '1') { console.error('simulated failure'); process.exit(1); }
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+`);
+  const invoke = { cmd: process.execPath, args: [fakeCli], shell: false };
+  ensureNodeModules({ root: dir, invoke });
+  ensureNodeModules({ root: dir, invoke });
+  assert.deepEqual(
+    fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l)),
+    [['ci', '--ignore-scripts', '--no-audit', '--no-fund']],
+  );
+  fs.writeFileSync(lockFile, '{"lockfileVersion":3,"v":2}\n');
+  ensureNodeModules({ root: dir, invoke });
+  assert.equal(fs.readFileSync(logFile, 'utf8').trim().split('\n').length, 2);
+  fs.writeFileSync(lockFile, '{"lockfileVersion":3,"v":3}\n');
+  assert.throws(
+    () => ensureNodeModules({ root: dir, env: { ...process.env, FAIL_NPM: '1' }, invoke }),
+    e => Boolean(e.missing) && /npm ci 失败/.test(e.message),
+  );
+
+  if (process.platform === 'win32') {
+    const cur = npmInvocation();
+    const r1 = spawnSync(cur.cmd, [...cur.args, '--version'], { encoding: 'utf8', shell: cur.shell, windowsHide: true });
+    assert.equal(r1.error, undefined);
+    assert.equal(r1.status, 0, r1.stderr);
+    const fb = npmInvocation({ exists: () => false });
+    assert.deepEqual(fb, { cmd: 'npm.cmd', args: [], shell: true });
+    const r2 = spawnSync(fb.cmd, [...fb.args, '--version'], { encoding: 'utf8', shell: fb.shell, windowsHide: true });
+    assert.equal(r2.error, undefined);
+    assert.equal(r2.status, 0, r2.stderr);
+  }
+});
+
+test('Windows 上游脚本 ESM 路径兼容：带盘符路径自动转 file:// URL，其余说明符原样放行', async t => {
+  const winDrive = ['D', ':'].join('');
+  const winPath = path.win32.join(winDrive, 'work dir', 'a#1', '..', 'tests', 'render', 'scene 100%.ts');
+  assert.equal(
+    winDriveSpecifierToUrl(winPath, { platform: 'linux' }),
+    `file:///${winDrive}/work%20dir/tests/render/scene%20100%25.ts`,
+  );
+  assert.equal(
+    winDriveSpecifierToUrl(`${winDrive}/tests/render/a.ts`, { platform: 'linux' }),
+    `file:///${winDrive}/tests/render/a.ts`,
+  );
+  for (const keep of ['./lib.ts', '../a.mjs', '@threert/scene', 'node:fs', `file:///${winDrive}/a.ts`, 'data:text/javascript,', '/abs/posix/a.ts']) {
+    assert.equal(winDriveSpecifierToUrl(keep, { platform: 'linux' }), keep);
+  }
+  const hookHref = pathToFileURL(WIN_ESM_HOOK).href;
+  assert.deepEqual(upstreamNodeArgs('script.ts', ['--out', 'o'], { platform: 'win32' }), ['--import', hookHref, 'script.ts', '--out', 'o']);
+  assert.deepEqual(upstreamNodeArgs('script.ts', ['--out', 'o'], { platform: 'darwin' }), ['script.ts', '--out', 'o']);
+
+  // 真实 Node 子进程对照：不带钩子时盘符绝对路径触发 ERR_UNSUPPORTED_ESM_URL_SCHEME，带上钩子后不再触发该错误
+  const fakeDriveSpec = path.win32.join(winDrive, 'beiming-no-such-dir', 'mod.mjs');
+  const raw = spawnSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(fakeDriveSpec)});`], { encoding: 'utf8' });
+  assert.notEqual(raw.status, 0);
+  assert.match(raw.stderr, /ERR_UNSUPPORTED_ESM_URL_SCHEME/);
+
+  const hooked = spawnSync(process.execPath, ['--import', hookHref, '--input-type=module', '-e', `await import(${JSON.stringify(fakeDriveSpec)});`], { encoding: 'utf8' });
+  assert.notEqual(hooked.status, 0);
+  assert.doesNotMatch(hooked.stderr, /ERR_UNSUPPORTED_ESM_URL_SCHEME/);
+  assert.match(hooked.stderr, /ERR_MODULE_NOT_FOUND/);
+
+  // 通过 upstreamTest 端到端验证：假上游脚本用 path.join 拼绝对路径动态 import（Windows 上即带盘符路径）
+  const fake = fakeUpstream(t, `const mod = await import(path.join(path.dirname(out), 'dyn-scene.mjs'));
+fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify({ results: [{ id: 'furnace/diffuse', status: mod.status, measured: mod.value }] }));
+fs.writeFileSync(path.join(out, 'furnace-diffuse.raw'), 'from-dyn');`);
+  fs.writeFileSync(path.join(fake.root, 'dyn-scene.mjs'), "export const status = 'pass'; export const value = 1;\n");
+  const r = await upstreamTest('none', fake);
+  assert.equal(r.status, 'pass');
+  assert.equal(r.measured, 1);
+  assert.equal(String(r.raw), 'from-dyn');
 });
 
 test('端到端：第 2 级（构建、白炉对 Cycles、解析场景、负对照、确定性）', { timeout: 7_200_000 }, async t => {

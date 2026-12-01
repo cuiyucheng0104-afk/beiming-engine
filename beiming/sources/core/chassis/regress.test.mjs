@@ -2,10 +2,11 @@
 // 真去渲一遍（--record、--check）要显卡和几分钟，不放在这里。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { COMMIT } from './build.mjs';
-import { BASELINES, OUTPUT_ONLY, baselineName, cargoSummary, compare, tally } from './regress.mjs';
+import { BASELINES, OUTPUT_ONLY, baselineName, cargoSummary, compare, tally, upstreamPass } from './regress.mjs';
 
 const A = 'a'.repeat(64), B = 'b'.repeat(64);
 const sample = () => ({
@@ -113,4 +114,22 @@ test('仓库里的基线：文件名对得上显卡，24 个读数，两种求�
     assert.ok(text.length < 64 * 1024, `${f} 有 ${text.length} 字节`);
     assert.doesNotMatch(text, /\/Users\/|\/home\/|[A-Z]:\\|192\.168\./);
   }
+});
+
+test('upstreamPass：上游脚本按 path.join 动态 import 场景文件（含 Windows 盘符路径）时正常产出结果', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-regress-upstream-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'tools'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'tests', 'render'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'tests', 'render', 'alpha.ts'), "export const test = { id: 'furnace/alpha' };\n");
+  fs.writeFileSync(path.join(root, 'tools', 'test-render.ts'), `import fs from 'node:fs';
+import path from 'node:path';
+const out = process.argv[process.argv.indexOf('--out') + 1];
+const dir = path.join(process.cwd(), 'tests', 'render');
+const mod = await import(path.join(dir, 'alpha.ts'));
+fs.writeFileSync(path.join(out, 'alpha.raw'), 'raw-bytes');
+fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify({ results: [{ id: mod.test.id, status: 'pass' }] }));
+`);
+  const scenes = upstreamPass('none', 'sw', { root, out: path.join(root, 'out') });
+  assert.match(scenes['furnace/alpha'], /^pass [0-9a-f]{64}$/);
 });
