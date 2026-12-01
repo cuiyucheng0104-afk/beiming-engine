@@ -36,10 +36,8 @@ INPUTS = {
     'vector_math': {'Vector': 'a', 'Vector_001': 'b'},
     'geometry': {},
     'layer_weight': {'Blend': 'blend', 'Normal': 'normal'},
-    'wave_texture': {'Vector': 'vector', 'Scale': 'scale', 'Distortion': 'distortion', 'Detail': 'detail', 'Detail Scale': 'detailScale',
-                     'Detail Roughness': 'detailRoughness', 'Phase Offset': 'phaseOffset'},
-    'voronoi_texture': {'Vector': 'vector', 'Scale': 'scale', 'Detail': 'detail', 'Roughness': 'roughness', 'Lacunarity': 'lacunarity',
-                        'Randomness': 'randomness'},
+    'wave_texture': {'Vector': 'vector', 'Scale': 'scale', 'Distortion': 'distortion', 'Detail': 'detail', 'Detail Scale': 'detailScale', 'Detail Roughness': 'detailRoughness', 'Phase Offset': 'phaseOffset'},
+    'voronoi_texture': {'Vector': 'vector', 'Scale': 'scale', 'Detail': 'detail', 'Roughness': 'roughness', 'Lacunarity': 'lacunarity', 'Randomness': 'randomness'},
 }
 OUTPUTS = {
     'math': {'Value': 'value'}, 'map_range': {'Result': 'result'}, 'mix': {'Color': 'color'},
@@ -348,9 +346,11 @@ def build_graph(material, shader, caps, scales=(1.0,)):
                 got = texture_mapping(node, got, path, where)
             got = at(got, input_type(entry['inputs'][name]))
             refuse_core(got, where)
-            limit = None if isinstance(spec, str) else spec.get('max')
-            if limit is not None and got[0] == 'const' and got[1] > limit:
-                fail('unsupported', f'{socket.name} = {got[1]} 超过核心的上限 {limit}', where)
+            if isinstance(spec, dict) and got[0] == 'const':
+                for k, bad, verb in (('max', 'max' in spec and got[1] > spec['max'], '超过核心的上限'),
+                                     ('min', 'min' in spec and got[1] < spec['min'], '低于核心的下限')):
+                    if bad:
+                        fail('unsupported', f'{socket.name} = {got[1]} {verb} {spec[k]}', where)
             inputs[name] = got[1]
         missing = set(entry['inputs']) - set(inputs)
         if missing:

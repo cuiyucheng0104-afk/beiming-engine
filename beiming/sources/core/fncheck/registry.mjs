@@ -111,9 +111,21 @@ const sampleAbs = (evalAbs = 0) => absFor(SAMPLE_OUT, { eval: evalAbs, wo: SAMPL
 const SAMPLE_ABS = SAMPLE_WO_ABS;
 // 出射方向贴着地平线（cos_NO < 1e-2，N 固定为 z 轴所以就是 wo.z）的组不逐组比：求值里 λO ∝ 1/cos_NO，
 // cos_NO 的绝对误差（约 4e-7，来自上一条）变成求值结果 δcos/cos 的相对误差，用 abs 兜不住；cos_NO 贴着 0 时
-// 两边还可能一边判在上半球、一边判在下半球。所以任一边给出贴地出射就不比。比例见测试输出，由 χ² 检验覆盖
+// 两边还可能一边判在上半球、一边判在下半球。由 χ² 检验覆盖。
+// 只看标准答案一侧：被测一侧的输出不参与判排除，否则被测把方向算错成贴地（比如 wo.z 置零）整组都会被排掉还算合格。
+// 标准答案不贴地（cos_NO ≥ 1e-2）时被测离它不过几个 1e-7，不会跨过地平线；标准答案判在下半球（标签为 0）而被测采到了方向的，照比、判不合格
 const grazing = o => o[0] !== 0 && o[6] < 1e-2;
-const GRAZING = (ref, test) => grazing(ref) || grazing(test);
+const GRAZING = ref => grazing(ref);
+/** 负对照：把采样函数 fn 包一层，有效样本（标签不是 LABEL_NONE）的出射方向 wo.z 置零。params 是参数表原文，args 是转调的实参 */
+const woZeroed = (fn, params, args) => ({
+  from: `fn ${fn}(${params}) -> MicrofacetSample {`,
+  to: `fn ${fn}(${params}) -> MicrofacetSample {\n  var r = ${fn}_raw(${args});\n  r.wo.z = select(r.wo.z, 0.0, r.label != LABEL_NONE);\n  return r;\n}\nfn ${fn}_raw(${params}) -> MicrofacetSample {`,
+  why: '有效样本的出射方向 wo.z 置零',
+});
+const F82_SAMPLE_ZERO = woZeroed('bsdf_microfacet_sample_ggx', 'N: vec3f, Ng: vec3f, wi: vec3f, alpha: f32, f0: vec3f, b: vec3f, rand: vec2f', 'N, Ng, wi, alpha, f0, b, rand');
+const GS_SAMPLE_ZERO = woZeroed('bsdf_microfacet_sample_ggx_generalized_schlick', 'N: vec3f, Ng: vec3f, wi: vec3f, alpha: f32, ior: f32, f0: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f, rand: vec2f', 'N, Ng, wi, alpha, ior, f0, f90, exponent, reflection_tint, transmission_tint, rand');
+// 贴地出射不比的组的比例上限。【实测】2026-12-02 苹果 M5 Pro、100 万组：四项都在 0.172% 以内
+const GRAZING_MAX = 5e-3;
 
 FUNCTIONS.push(
   // 结果分量是 O(1) 的数相减（N.z−N.y 这类差，cross 的两项乘积之差），接近 0 时只能靠 abs
@@ -146,10 +158,10 @@ FUNCTIONS.push(
   // 金属的两项采样（这一项与下面的 bsdf_microfacet_ggx_sample）：判定用各分量共用的 abs（2e-5，求值也跟着方向共用）。
   // 按分量给的更严的 abs（diagAbs：求值的 abs 是 0，同金属求值那两项）只算读数、写进报告，不参与过与不过：求值是在采出来的方向上
   // 算的，方向在 abs 以内的差被低粗糙度的高光瓣放大，100 万组里各有十来组求值的相对差超过 1e-4。要不要把它升成判据另定
-  entry('bsdf_microfacet_sample_ggx', [...SAMPLE_IN(ALPHA_CLOSURE), ['rand', 'vec2f', RAND]], SAMPLE_OUT, SAMPLE_ABS, { skip: GRAZING, diagAbs: sampleAbs() }),
+  entry('bsdf_microfacet_sample_ggx', [...SAMPLE_IN(ALPHA_CLOSURE), ['rand', 'vec2f', RAND]], SAMPLE_OUT, SAMPLE_ABS, { skip: GRAZING, skipMax: GRAZING_MAX, negatives: [F82_SAMPLE_ZERO], diagAbs: sampleAbs() }),
   // 纯镜面：半向量就是法线，概率密度与求值乘 1e6
   entry('bsdf_microfacet_sample_ggx_singular', [...SAMPLE_IN(ALPHA_SINGULAR), ['rand', 'vec2f', UNIT]], SAMPLE_OUT, 4 * ULP1, { wgsl: 'bsdf_microfacet_sample_ggx', ref: 'bsdf_microfacet_sample_ggx' }),
-  entry('bsdf_microfacet_ggx_sample', [...SAMPLE_IN(ALPHA_CLOSURE), ['energy_scale', 'f32', [1, 2]], ['rand', 'vec2f', RAND]], SAMPLE_OUT, SAMPLE_ABS, { skip: GRAZING, diagAbs: sampleAbs() }),
+  entry('bsdf_microfacet_ggx_sample', [...SAMPLE_IN(ALPHA_CLOSURE), ['energy_scale', 'f32', [1, 2]], ['rand', 'vec2f', RAND]], SAMPLE_OUT, SAMPLE_ABS, { skip: GRAZING, skipMax: GRAZING_MAX, negatives: [F82_SAMPLE_ZERO], diagAbs: sampleAbs() }),
 );
 
 // 下面是矩形面光（只移矩形、无聚拢那一条路）与它用到的工具函数，来源都是 Apache-2.0 的文件。
@@ -247,9 +259,26 @@ const ABS_SAMPLE = 2.4e-5;
 // 球面矩形采样在 au = rand.x·S + g2 + g3 恰为 0 时有一个间断：真值是 xu = 0（着色点在灯面上的垂足），但 Cycles 的
 // safe_divide 在除数为 0 时给 0，于是 fu = 0、cu 被夹到 1、采样点被甩到灯的边上（area.h:67-73）。au 在 float32 里的
 // 分辨率约 1e-7，两边只要差一个最小浮点间隔（比如一边把乘加合成了一条指令），就会一边踩中一边没踩中。【实测】NVIDIA 上
-// 100 万组里踩中 1 组（au 的双精度真值 1.5e-7），Cycles 本机一侧对输入做微扰则不踩。这是公式自己的间断，照原式移植、不逐组比：
-// 任一边的采样点离垂足不到 1e-5 个边长就跳过。p 是采样点，P 是着色点，axis_u 是单位向量
-const atPole = (p, P, axis_u, len_u) => Math.abs(dot3(add(p, P, -1), axis_u)) < 1e-5 * len_u;
+// 100 万组里踩中 1 组（au 的双精度真值 1.5e-7），Cycles 本机一侧对输入做微扰则不踩。这是公式自己的间断，照原式移植、不逐组比。
+/** 在双精度里照 Cycles 的式子（area.h:39-86）算采样点在灯面坐标里的 xu（相对着色点的垂足），只用输入。au = rand.x·S + g2 + g3
+ *  贴近 0 时真值连续地趋于 0（没有 safe_divide 的间断），直接按夹到 [x0, x1] 后的 0 返回 */
+function rectSampleXu(P, co, u, lu, v, lv, rx) {
+  const d = add(co, P, -1), z0 = -Math.abs(dot3(d, crs(u, v))), xc = dot3(d, u), yc = dot3(d, v);
+  const [x0, x1, y0, y1] = [xc - lu / 2, xc + lu / 2, yc - lv / 2, yc + lv / 2];
+  const nz = [-y0, x1, y1, -x0].map(c => c / Math.hypot(c, z0));
+  const g = [0, 1, 2, 3].map(k => Math.asin(Math.min(Math.max(-nz[k] * nz[(k + 1) % 4], -1), 1)));
+  const au = -rx * (g[0] + g[1] + g[2] + g[3]) + g[2] + g[3];
+  if (Math.abs(au) < 1e-6) return Math.min(Math.max(0, x0), x1);
+  const fu = (Math.cos(au) * nz[0] + nz[2]) / Math.sin(au), cu = Math.min(Math.max((fu < 0 ? -1 : 1) / Math.hypot(fu, nz[0]), -1), 1);
+  return Math.min(Math.max(-(cu * z0) / Math.max(Math.sqrt(1 - cu * cu), 1e-7), x0), x1);
+}
+// 按输入判「采样点贴着垂足」：双精度里的 xu 离垂足不到 1e-5 个边长。单精度里踩中间断要 au 在一两个最小浮点间隔以内，对应的 xu 在
+// 1e-6 个边长以下，留 10 倍余量。只看输入，被测与标准答案的输出都不参与（被测算错成贴着垂足也照比）
+const nearPole = (P, co, u, lu, v, lv, rx) => Math.abs(rectSampleXu(P, co, u, lu, v, lv, rx)) < 1e-5 * lu;
+// 负对照：采样点全投到垂足线上（去掉 xu·x 一项，dot(out_p − P, axis_u) 恒为 0）
+const RECT_AT_FOOT = { from: 'out_p = P + xu * x + yv * y + z0 * z;', to: 'out_p = P + yv * y + z0 * z;', why: '采样点全投到垂足线上' };
+// 垂足附近不比的组的比例上限。【实测】2026-12-02 苹果 M5 Pro、100 万组：两项在 0.0040% 以内
+const POLE_MAX = 2e-4;
 // 立体角 S = −(g0 + g1 + g2 + g3) 是四个量级到 π/2 的 asin 相加抵消（area.h:53-57）。概率密度 1/S 的比对改在 S 上做，
 // abs 给在 S 上：【实测】MAIN 里超出 1e-4·S 的差最大 2.1e-6，取 48 个 π/2 处的 ULP（约 5.7e-6）
 const ABS_S = 48 * 2 ** -23;
@@ -290,7 +319,8 @@ FUNCTIONS.push(
     diagAbs: absFor({ pdf: 1, P: 3 }, { P: ABS_SAMPLE }),
     gen: next => ({ ...lightGeom(next, WELL), rand: [linU(next, RAND_WELL), linU(next, RAND_WELL)] }), branch: rectBranchOf,
     call: a => `area_light_rect_sample(${a.join(', ')}, true)`,
-    skip: (ref, test, i) => atPole(at(ref, 1), at(i, 0), at(i, 6), i[9]) || atPole(at(test, 1), at(i, 0), at(i, 6), i[9]),
+    skip: (ref, test, i) => nearPole(at(i, 0), at(i, 3), at(i, 6), i[9], at(i, 10), i[13], i[14]),
+    skipMax: POLE_MAX, negatives: [RECT_AT_FOOT],
   }),
   // 立体角：MAIN 的全部几何（近、远、大、小，含两边在 1e-5 阈值两侧各走一支的组），比 1/pdf
   light('area_light_rect_sample_solid_angle', RECT_IN, 1, ABS_S, {
@@ -330,8 +360,9 @@ FUNCTIONS.push(
     diagAbs: absFor({ ok: 1, P: 3, D: 3, t: 1, pdf: 1, eval_fac: 1 }, { P: ABS_SAMPLE, D: ABS_SAMPLE }),
     gen: next => ({ ...lightGeom(next, WELL), rand: [linU(next, RAND_WELL), linU(next, RAND_WELL)] }),
     branch: i => (dot3(add(at(i, 5), at(i, 2), -1), at(i, 16)) > 0 ? '灯背面' : rectBranch(at(i, 2), at(i, 5), at(i, 8), i[11], at(i, 12), i[15])),
-    // ok 为假（灯背面）的组输出全零，照常比；只有两边都采到了点才看是不是在间断上
-    skip: (ref, test, i) => ref[0] !== 0 && test[0] !== 0 && (atPole(at(ref, 1), at(i, 2), at(i, 8), i[11]) || atPole(at(test, 1), at(i, 2), at(i, 8), i[11])),
+    // 灯背面（ok 为假）的组输出全零，照常比；正面的组按输入看是不是在间断上（同上一项）
+    skip: (ref, test, i) => dot3(add(at(i, 5), at(i, 2), -1), at(i, 16)) <= 0 && nearPole(at(i, 2), at(i, 5), at(i, 8), i[11], at(i, 12), i[15], i[0]),
+    skipMax: POLE_MAX, negatives: [RECT_AT_FOOT],
   }),
   // 射线打中灯面的那一侧：方向指向灯面上的一点，t 是到那一点的距离
   light('area_light_eval_from_intersection', [['ray_P', 'vec3f'], ['ray_D', 'vec3f'], ['t', 'f32'], ...LIGHT_IN], { eval_fac: 1, pdf: 1 }, 0, {
@@ -571,19 +602,26 @@ FUNCTIONS.push(
   entry('bsdf_microfacet_ggx_eval_generalized_schlick', [...GS_EVAL_IN, ['energy_scale', 'f32', [1, 2]]], EVAL_OUT, 4 * ULP1),
   // 判定同金属的采样，用各分量共用的 abs。按分量的那一份（diagAbs）只作读数：求值的 abs 同上面求值那两项（反射率里
   // F = f0 + s·(f90 − f0) 的相减），方向的 abs 同金属的采样
-  entry('bsdf_microfacet_sample_ggx_generalized_schlick', [...GS_SAMPLE_IN(ALPHA_CLOSURE), ['rand', 'vec2f', RAND]], SAMPLE_OUT, SAMPLE_ABS, { skip: GRAZING, diagAbs: sampleAbs(4 * ULP1) }),
+  entry('bsdf_microfacet_sample_ggx_generalized_schlick', [...GS_SAMPLE_IN(ALPHA_CLOSURE), ['rand', 'vec2f', RAND]], SAMPLE_OUT, SAMPLE_ABS, { skip: GRAZING, skipMax: GRAZING_MAX, negatives: [GS_SAMPLE_ZERO], diagAbs: sampleAbs(4 * ULP1) }),
   // 纯镜面：求值乘了 1e6，反射率里 s = (F_real − F0)/(1 − F0) 在正入射附近的相消（量级 1 上的几个 ULP）跟着放大 1e6 倍；
   // abs 兜不住求值又不能放宽到方向上，所以 f0、f90 取 [0.01, 1]（反射率不低于 0.01 的量级），不取 0 附近
   entry('bsdf_microfacet_sample_ggx_generalized_schlick_singular', [['N', 'dir', NZ], ['Ng', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha', 'f32', ALPHA_SINGULAR], ['ior', 'f32', IOR], ['f0', 'vec3f', [0.01, 1]], ['f90', 'vec3f', [0.01, 1]], ['exponent', 'f32', NEG_EXP], ['reflection_tint', 'vec3f', [0.01, 1]], ['transmission_tint', 'vec3f', UNIT], ['rand', 'vec2f', UNIT]], SAMPLE_OUT, 4 * ULP1, { wgsl: 'bsdf_microfacet_sample_ggx_generalized_schlick', ref: 'bsdf_microfacet_sample_ggx_generalized_schlick' }),
-  entry('bsdf_microfacet_ggx_sample_generalized_schlick', [...GS_SAMPLE_IN(ALPHA_CLOSURE), ['energy_scale', 'f32', [1, 2]], ['rand', 'vec2f', RAND]], SAMPLE_OUT, SAMPLE_ABS, { skip: GRAZING, diagAbs: sampleAbs(4 * ULP1) }),
+  entry('bsdf_microfacet_ggx_sample_generalized_schlick', [...GS_SAMPLE_IN(ALPHA_CLOSURE), ['energy_scale', 'f32', [1, 2]], ['rand', 'vec2f', RAND]], SAMPLE_OUT, SAMPLE_ABS, { skip: GRAZING, skipMax: GRAZING_MAX, negatives: [GS_SAMPLE_ZERO], diagAbs: sampleAbs(4 * ULP1) }),
   // 滤光泽：Cycles 的 bsdf_blur 分发到 bsdf_microfacet_blur（kernel/closure/bsdf.h），alpha 与模糊粗糙度取大
   entry('bsdf_blur', [['alpha_x', 'f32', UNIT], ['alpha_y', 'f32', UNIT], ['roughness', 'f32', [0, 0.5]]], 2, 0, { wgsl: 'bsdf_microfacet_blur' }),
   // 余弦半球采样：随机数离开圆盘边缘（理由同 microfacet_ggx_sample_vndf），方向分量经 make_orthonormals 与 to_global 相加抵消
   entry('sample_cos_hemisphere', [['N', 'dir', [-1, 1]], ['rand', 'vec2f', RAND]], { wo: 3, pdf: 1 }, 32 * ULP1),
   entry('bsdf_diffuse_eval', [['N', 'dir', [-1, 1]], ['wo', 'dir', [-1, 1]]], EVAL_OUT, 4 * ULP1),
   entry('bsdf_diffuse_sample', [['N', 'dir', [-1, 1]], ['Ng', 'dir', [-1, 1]], ['rand', 'vec2f', RAND]], SAMPLE_OUT, 32 * ULP1, {
-    // 方向贴着几何法线的地平线（|Ng·wo| < 1e-5）时两边可能一边判在上面、一边判在下面
-    skip: (ref, test, i) => [ref, test].some(o => Math.abs(o[4] * i[3] + o[5] * i[4] + o[6] * i[5]) < 1e-5),
+    // 方向贴着几何法线的地平线（|Ng·wo| < 1e-5）时两边可能一边判在上面、一边判在下面。只看标准答案的方向：被测的方向不参与
+    // （被测把方向算成零向量时 Ng·wo = 0，原先整组都被排掉还算合格）；标准答案离地平线 1e-5 以上时被测差不过几个 1e-7，判不到另一边
+    skip: (ref, test, i) => Math.abs(ref[4] * i[3] + ref[5] * i[4] + ref[6] * i[5]) < 1e-5,
+    skipMax: 1e-4,
+    negatives: [{
+      from: 'return MicrofacetSample(LABEL_REFLECT | LABEL_DIFFUSE, vec3f(s.pdf), s.wo, s.pdf);\n  }\n  return MicrofacetSample(LABEL_REFLECT | LABEL_DIFFUSE, vec3f(0.0), s.wo, 0.0);',
+      to: 'return MicrofacetSample(LABEL_REFLECT | LABEL_DIFFUSE, vec3f(s.pdf), vec3f(0.0), s.pdf);\n  }\n  return MicrofacetSample(LABEL_REFLECT | LABEL_DIFFUSE, vec3f(0.0), vec3f(0.0), 0.0);',
+      why: '出射方向全置零',
+    }],
   }),
   entry('emissive_pdf', [['Ng', 'dir', [-1, 1]], ['wi', 'dir', [-1, 1]]], 1),
   entry('emissive_simple_eval', [['Ng', 'dir', [-1, 1]], ['wi', 'dir', [-1, 1]]], 3),
@@ -1076,10 +1114,11 @@ FUNCTIONS.push(
 // 波纹：坐标乘缩放到 6 以内，n 到 20·6·√3 上下；sin 的实参在 200 以内，n 的末位（约 1.5e-5）乘导数 0.5 是结果的误差量级。
 // 锯齿在 n / 2π 落在整数上时跳一整格，两边舍入不同就差 1：那一小段不比（skip，按输入在双精度下离整数多近判；上限 0.03%）
 const WAVE = [['co', 'vec3f', [-2, 2]], ['scale', 'f32', [0.1, 3]], ['distortion', 'f32'], ['detail', 'f32', [0, 4]], ['dscale', 'f32', [0.5, 3]], ['droughness', 'f32', [0, 1]], ['phase', 'f32', [-3, 3]]];
-// 扭曲那一项的细节只取到 4：扭曲量是一次分形噪声，坐标 (co·scale + 1e-6)·0.999999 显卡上可能换个次序算、差一个末位，第 k 层把它放大 2^k 倍，
-// 层数一高就落到别的格点上，两边整个不同（同 svm_node_tex_noise_fbm_3d_distorted 的说明，Cycles 自己在处理器与显卡之间也是这样）。
-// 倍频数一直数到能力表的上限 31 由 noise_fbm_3d_wave 一项单独比（坐标直接给，层层乘 2 是精确的）
-const waveGen = twist => next => ({ co: [0, 1, 2].map(() => linU(next, [-2, 2])), scale: linU(next, [0.1, 3]), distortion: twist ? linU(next, [-2, 2]) : 0, detail: linU(next, [0, 4]), dscale: linU(next, [0.5, 3]), droughness: linU(next, [0, 1]), phase: linU(next, [-3, 3]) });
+// 扭曲那一项的细节取到能力表的上限 31：扭曲量是一次分形噪声，第 k 层把坐标的末位放大 2^k 倍，坐标 (co·scale + 1e-6)·0.999999·dscale
+// 差一个末位就落到别的格点上、两边整个不同。显卡编译器原本会把这几步合成 FMA 或重排结合次序（svm.wgsl 的 pin_rounding），挡住之后
+// 照 Cycles 一步一舍入，细节到 31 也逐组对得上（【实测】2026-12-02 苹果 M5 Pro：挡住之前细节放到 31 时 20 万组里 5 万组不合格，
+// 之后 0 组；之前只取到 4）。倍频数数到 31 的那一层另由 noise_fbm_3d_wave 两项单独比（坐标直接给，层层乘 2 是精确的）
+const waveGen = twist => next => ({ co: [0, 1, 2].map(() => linU(next, [-2, 2])), scale: linU(next, [0.1, 3]), distortion: twist ? linU(next, [-2, 2]) : 0, detail: linU(next, twist ? [0, 31] : [0, 4]), dscale: linU(next, [0.5, 3]), droughness: linU(next, [0, 1]), phase: linU(next, [-3, 3]) });
 const WAVE_CODES = { bands_x: [0, 0, 0, 0], bands_y: [0, 1, 0, 0], bands_z: [0, 2, 0, 0], bands_diagonal: [0, 3, 0, 0], rings_x: [1, 0, 0, 0], rings_y: [1, 0, 1, 0], rings_z: [1, 0, 2, 0], rings_spherical: [1, 0, 3, 0], saw: [0, 0, 0, 1], tri: [0, 0, 0, 2], distorted: [0, 2, 0, 0] };
 const sawEdge = i => { const p = (i[0] * i[3] + 0.000001) * 0.999999, m = (p * 20 + i[8]) / (2 * Math.PI); return Math.abs(m - Math.round(m)) < 1e-4; };
 // Voronoi：坐标乘缩放到 24 以内，最高倍频再乘 lacunarity 的 3 次方；距离、颜色、位置三个输出（颜色是格点的哈希，整组要么对、要么差到别的格）
@@ -1133,17 +1172,18 @@ const VORONOI_NO_NORMALIZE = { from: 'if (use_normalize) {\n    out.distance /= 
 // 层权重：法线、来路是任意单位向量；blend 取到 0 到 1 之外（节点先夹）；背面的组占一半
 const LAYER = [['normal', 'dir'], ['wi', 'dir'], ['blend', 'f32'], ['backfacing', 'f32']];
 // 菲涅耳一项在两处病态：来路贴着表面时 c = |wi·N| 是相消出来的小数，eta 很大时结果随 c 剧烈变；blend 贴近 0 时 eta 贴近 1，
-// eta² − 1 相消。那些组输入里一个末位的差就让结果差过容差，不是移植的差别：在双精度下把 c 挪 2⁻²³（点积三项各一次舍入）、eta 挪它自己舍入量的两倍（1 − blend 与取倒数各一次，显卡的除法不保证正确舍入），
-// 结果变化超过这一组判合格用的容差（1e-4·|结果| + abs）的组不比（skip）。eta 夹到 1e-5 时那是精确的常数，只有正面取倒数的那一次舍入。
-// 上限 0.1%（skipMax）；把夹的下限改成 1e-4 的版本过不了（negatives）
-// 结果在 0 到 1；eta 贴近 1 时 eta² − 1 相消，量级 1 上取 16 个末位。
-// 【实测】2026-12-01 苹果 M5 Pro 上不比的规则收窄到病态处之后，所需 abs 一度到 4.9e-7，超过 8 个末位的一半（4.8e-7）
-const FRESNEL_ABS = 16 * ULP1;
+// Cycles 原式的 eta² − 1 相消（最多差半个 [1, 2) 末位 2⁻²⁴，折成 η 是 2⁻²⁴ / (2η)；我方改用 (η − 1)(η + 1) 与 g − c = h/(g + c)
+// 及 recip_rn 之后，1/η 与处理器逐位相同、不再丢末位）。在双精度下把 c 挪 2⁻²³（点积三项各一次舍入）、eta 挪 2⁻²⁴ / (2η)
+// （标准答案一侧 η² − 1 自己的舍入），结果变化超过这一组判合格用的容差（1e-4·|结果| + abs）的组不比（skip）。
+// 上限 0.1%（skipMax）；折射率下限夹错、η² − 1 多加 2⁻²³ 都过不了（negatives）。
+// 结果在 0 到 1，量级 1 上保留 8 个末位（【实测】2026-12-02 苹果 M5 Pro、100 万组：所需 abs 7.63e-8，排除 0.0064%，
+// 远低于 8 个末位的一半 4.77e-7；改算法之前曾到 4.9e-7）
+const FRESNEL_ABS = 8 * ULP1;
+const FRESNEL_H_OFF = { from: 'let h = (eta - 1.0) * (eta + 1.0);', to: 'let h = (eta - 1.0) * (eta + 1.0) + 1.1920929e-7;', why: 'η² − 1 多加 2⁻²³' };
 const fresnelF = (cosi, eta) => { const c = Math.abs(cosi); let g = eta * eta - 1 + c * c; if (g <= 0) return 1; g = Math.sqrt(g); const A = (g - c) / (g + c), B = (c * (g + c) - 1) / (c * (g - c) + 1); return 0.5 * A * A * (1 + B * B); };
 const fresnelIll = i => {
-  const back = i[7] !== 0, c = i[0] * i[3] + i[1] * i[4] + i[2] * i[5], clamped = 1 - i[6] <= 1e-5, e = Math.max(1 - i[6], 1e-5), eta = back ? e : 1 / e;
-  const de = clamped ? (back ? 0 : eta * 2 ** -23) : eta * (2 ** -23 / e + (back ? 0 : 2 ** -23));
-  const dc = 2 ** -23, f = fresnelF(c, eta), tol = 1e-4 * Math.abs(f) + FRESNEL_ABS;
+  const back = i[7] !== 0, c = i[0] * i[3] + i[1] * i[4] + i[2] * i[5], e = Math.max(1 - i[6], 1e-5), eta = back ? e : 1 / e;
+  const de = 0.25 * ULP1 / eta, dc = ULP1, f = fresnelF(c, eta), tol = 1e-4 * Math.abs(f) + FRESNEL_ABS;
   return [[c + dc, eta], [c - dc, eta], [c, eta + de], [c, eta - de]].some(([a, b]) => Math.abs(fresnelF(a, b) - f) > tol);
 };
 const FACING_ABS = 64 * ULP1;
@@ -1167,14 +1207,43 @@ FUNCTIONS.push(
     negatives: [...VORONOI_NEGATIVES, ...(norm ? [VORONOI_NO_NORMALIZE] : [])],
   }))),
   // 波纹扭曲用的分形噪声：倍频数照 Cycles 的 float_to_int(detail) + 1 一直到能力表的上限 31（整数细节占 1/8，最后一层整层）；
-  // 坐标到 5，第 31 层到 1e10，fmodf_ccl 在 1.6e12 以内精确。各层振幅相加，量级 1 上取 4 个末位
+  // 坐标到 5，第 31 层到 1e10（更大的坐标见下一项）。各层振幅相加，量级 1 上取 4 个末位
   svm('noise_fbm_3d_wave', [['p', 'vec3f'], ['detail', 'f32'], ['roughness', 'f32']], 1, 4 * ULP1, {
     wgsl: 'noise_fbm_3d',
     call: ([p, d, r]) => `noise_fbm_3d(${p}, ${d}, ${r}, 2.0, true, WAVE_MAX_OCTAVES)`,
     gen: next => ({ p: [0, 1, 2].map(() => linU(next, [-5, 5])), detail: next() < 1 / 8 ? Math.floor(linU(next, [0, 32])) : linU(next, [0, 31]), roughness: linU(next, [0, 1]) }),
   }),
+  // 同一个分形噪声，坐标放大到 ±1 到 ±1e5（对数均匀）：第 31 层的坐标到 2e14，snoise_3d 取余时商远超 2^24（单步的 trunc(x / y)
+  // 差出好几个 1，旧写法只补一次就错一整个 1e5，见 svm.wgsl 的 fmodf_ccl）。标准答案同上一项
+  svm('noise_fbm_3d_wave_far', [['p', 'vec3f'], ['detail', 'f32'], ['roughness', 'f32']], 1, 4 * ULP1, {
+    wgsl: 'noise_fbm_3d', ref: 'noise_fbm_3d_wave',
+    call: ([p, d, r]) => `noise_fbm_3d(${p}, ${d}, ${r}, 2.0, true, WAVE_MAX_OCTAVES)`,
+    gen: next => ({ p: [0, 1, 2].map(() => (next() < 0.5 ? -1 : 1) * logU(next, [1, 1e5])), detail: next() < 1 / 8 ? Math.floor(linU(next, [0, 32])) : linU(next, [0, 31]), roughness: linU(next, [0, 1]) }),
+  }),
+  // 旧场景包的负细节（扭曲开着、detail 不大于 −1）：Cycles 一层也不算、归一成 0/0；核心照旧版至少算一层（svm.wgsl 的 noise_fbm_3d），
+  // 结果等于细节取小数部分时 Cycles 的结果，标准答案照这个换算（cycles/ref_svm.h 的 noise_fbm_3d_wave_legacy）。四分之一的组取 −1、−2、−3 整数
+  svm('noise_fbm_3d_wave_legacy', [['p', 'vec3f'], ['detail', 'f32'], ['roughness', 'f32']], 1, 4 * ULP1, {
+    wgsl: 'noise_fbm_3d',
+    call: ([p, d, r]) => `noise_fbm_3d(${p}, ${d}, ${r}, 2.0, true, WAVE_MAX_OCTAVES)`,
+    gen: next => ({ p: [0, 1, 2].map(() => linU(next, [-5, 5])), detail: next() < 1 / 4 ? -1 - Math.floor(next() * 3) : linU(next, [-3, 0]), roughness: linU(next, [0, 1]) }),
+  }),
+  // snoise_3d 的取余（C 的 fmodf 对 1e5，结果精确）：分量正负各半、绝对值在 1e-3 到 1e30 对数均匀，十六分之一取 1e5 的整数倍（余数为 0）。
+  // 逐位相同
+  svm('fmodf_ccl', [['x', 'vec3f']], 3, 0, {
+    call: ([x]) => `fmodf_ccl(${x}, 100000.0)`, rel: 0,
+    gen: next => ({ x: [0, 1, 2].map(() => (next() < 0.5 ? -1 : 1) * (next() < 1 / 16 ? Math.floor(logU(next, [1, 1e20])) * 1e5 : logU(next, [1e-3, 1e30]))) }),
+  }),
+  // 完整的波纹节点，细节到能力表的上限 31：Z 向条纹、坐标 (0.642, 0.213, 0.101)、缩放与细节缩放 50、扭曲 20、细节粗糙度 1（各层等重）。
+  // 最后一层的 X 坐标约 3.4e12，取余应得 47168；单步约简的旧 fmodf_ccl 差一整个 1e5（单精度照式复算得 −52832）。坐标 p 不逐次落成
+  // 单精度时，苹果显卡把 (y·0.999999)·dscale 重排、英伟达把 (x + 1e-6)·0.999999 拆成 FMA，X 差一个末位、第 31 层落到别的格点
+  // （svm.wgsl 的 pin_rounding）。这两处有一处没修，Fac 就不是 Cycles 的 0.4781（【实测】两台显卡上修之前都是 0.1076）。
+  // 专盯这组大缩放参数（svm_node_tex_wave_distorted 坐标范围较小，另由 noise_fbm_3d_wave_far 覆到大坐标）
+  svm('svm_node_tex_wave_detail31', WAVE.map(([k, t]) => [k, t]), 1, 4 * 128 * ULP1, {
+    wgsl: 'svm_node_tex_wave', ref: 'svm_node_tex_wave_distorted', n: 1, call: a => `svm_node_tex_wave(0u, 2u, 0u, 0u, ${a.join(', ')})`,
+    gen: () => ({ co: [0.642, 0.213, 0.101], scale: 50, distortion: 20, detail: 31, dscale: 50, droughness: 1, phase: 0 }),
+  }),
   svm('svm_layer_weight_fresnel', LAYER, 1, FRESNEL_ABS, { call: ([n, wi, blend, back]) => `svm_layer_weight_fresnel(${blend}, ${n}, ${wi}, ${back} != 0.0)`, gen: layerGen, skip: (ref, test, i) => fresnelIll(i), skipMax: 1e-3,
-    negatives: [{ from: 'var eta = max(1.0 - blend, 1e-5);', to: 'var eta = max(1.0 - blend, 1e-4);', why: '折射率的下限夹错' }] }),
+    negatives: [{ from: 'var eta = max(1.0 - blend, 1e-5);', to: 'var eta = max(1.0 - blend, 1e-4);', why: '折射率的下限夹错' }, FRESNEL_H_OFF] }),
   // 1 − f^k：blend 贴近 1 时指数 k = 0.5 / (1 − blend) 到几十，显卡的 pow（exp2·log2）的误差放大 k 倍，结果又在 1 附近相消，量级 1 上取 64 个末位。
   // blend 夹到 1 − 1e-5 时 k 到 5 万：f = |wi·N| 一个末位的差就让结果差到千分之几（f 是点积，显卡上可能合成 FMA），那些组不比（facingIll）。
   // 【实测】2026-12-01 RTX 5090 上不加这条有 11 组不合格，全在 blend 大于 1 处；苹果显卡上 0 组

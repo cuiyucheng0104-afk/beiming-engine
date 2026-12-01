@@ -417,6 +417,11 @@ static const Entry svm_table[] = {
     {"svm_voronoi_f1_3d_chebychev", 8, 7, [](const float *i, float *o) { ref_voronoi(i, o, NODE_VORONOI_CHEBYCHEV, false); }},
     {"svm_voronoi_f1_3d_chebychev_normalized", 8, 7, [](const float *i, float *o) { ref_voronoi(i, o, NODE_VORONOI_CHEBYCHEV, true); }},
     {"noise_fbm_3d_wave", 5, 1, [](const float *i, float *o) { o[0] = noise_fbm(get3(i), i[3], i[4], 2.0f, true); }},
+    /* 旧场景包的负细节（核心照旧版算一层，Cycles 在 detail ≤ −1 时一层也不算、归一成 0/0）：旧版的结果等于细节取小数部分
+     * detail − floorf(detail) 时 Cycles 的结果（倍频数 0、余数相同），标准答案照这个换算再调真的 noise_fbm */
+    {"noise_fbm_3d_wave_legacy", 5, 1, [](const float *i, float *o) { o[0] = noise_fbm(get3(i), i[3] - floorf(i[3]), i[4], 2.0f, true); }},
+    /* snoise_3d 的取余：标准答案程序的 fmodf 是精确的（shim/util/optimization.h 那一支，同 Cycles 显卡内核） */
+    {"fmodf_ccl", 3, 3, [](const float *i, float *o) { put3(o, make_float3(fmodf(i[0], 100000.0f), fmodf(i[1], 100000.0f), fmodf(i[2], 100000.0f))); }},
     {"svm_layer_weight_fresnel", 8, 1, [](const float *i, float *o) { o[0] = ref_layer_weight(i, NODE_LAYER_WEIGHT_FRESNEL); }},
     {"svm_layer_weight_facing", 8, 1, [](const float *i, float *o) { o[0] = ref_layer_weight(i, NODE_LAYER_WEIGHT_FACING); }},
     {"svm_geometry_normal", 3, 3, [](const float *i, float *o) { ShaderData sd = {}; sd.N = get3(i); float stack[SVM_STACK_SIZE] = {}; SVMNodeGeometry node = {}; node.geom_type = NODE_GEOM_N; node.out_offset = 0; svm_node_geometry<float3>(kg, &sd, stack, node); put3(o, stack_load_float3(stack, 0)); }},

@@ -242,7 +242,7 @@
         "vector": "vector",
         "scale": "float",
         "distortion": "float",
-        "detail": { "type": "float", "constantOnly": "扭曲的倍频数照 Cycles 不封顶，编译时要知道它不超过核心的上限", "max": 31 },
+        "detail": { "type": "float", "constantOnly": "扭曲的倍频数照 Cycles 不封顶，编译时要知道它不超过核心的上限", "max": 31, "min": 0, "legacyBelowMin": "Blender 的细节不小于 0，导出器照下限拒；核心不拒旧场景包里的负细节，照旧版至少算一层（Cycles 在不大于 −1 时一层也不算、归一成 0/0）" },
         "detailScale": "float",
         "detailRoughness": "float",
         "phaseOffset": "float"
