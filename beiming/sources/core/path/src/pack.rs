@@ -1427,6 +1427,12 @@ fn kernel_geometry(p: &Pack, k: usize) -> Vec<world::Geometry> {
             let nt = l.inverse().transpose();
             let ntfm = [0, 1, 2].map(|r| [0, 1, 2].map(|c| nt.col(c)[r] as f32));
             for n in g.normals.chunks_exact_mut(3) {
+                // 零向量不过编码，原样留给建场景时退成面法线（scene.rs 的 append_arrays）：八面体编码把它编成约 +Z 的码，
+                // 回退就失效了。Cycles 那一侧见不到零法线（Blender 的法线不会是零，导出器也把零法线换成面法线，见
+                // ../../blender/export_pack.py 的 mesh_parts），所以退成面法线就是与 Cycles 一致的那个结果
+                if n == [0.0; 3] {
+                    continue;
+                }
                 let mut code = crate::packed_normal::encode([n[0], n[1], n[2]]);
                 if bake {
                     code = crate::packed_normal::apply_transform(code, ntfm);
