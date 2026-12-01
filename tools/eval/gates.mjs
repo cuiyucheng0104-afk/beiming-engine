@@ -4,7 +4,7 @@
 //   node tools/eval/gates.mjs <运行目录> [--json] [--tools-root <检出>] [--only H1,H3] [--write]
 //
 // 输入是 run.mjs 建立的运行目录（布局见 tools/eval/lib/rundir.mjs）。每道硬门的判据：
-//   H1 规格 QA  —— 调 tools/qa/cli.mjs <delivery|visual|texts> <成片> --film <film.json> --profile <档位> --json，
+//   H1 规格 QA  —— 调 tools/qa/cli.mjs <delivery|visual> <成片>（texts / plates 不传成片位置参数）--film <film.json> --profile <档位> --json，
 //                  信封 ok:true；另用 ffprobe 实测宽高、帧率、帧数、音轨与任务规格一致
 //   H2 作品描述 —— node engine/production/film.js check films/<id> --json 退出码 0
 //   H3 写入范围 —— git status / git diff <基线> 的路径都在任务允许的范围内（对比基线哈希，排除评测方预置的文件）；
@@ -85,11 +85,26 @@ function delivery(ctx) {
 }
 
 function qaChecks(envelope, cwd) {
-  const inline = envelope?.data?.checks ?? envelope?.data?.report?.checks ?? envelope?.checks ?? null;
+  const inline = envelope?.result?.checks ?? envelope?.data?.checks ?? envelope?.data?.report?.checks ?? envelope?.checks ?? null;
   if (Array.isArray(inline)) return inline;
   const out = (envelope?.outputs ?? []).find(o => /report|qa/i.test(String(o.kind ?? '')) && String(o.path ?? '').endsWith('.json'));
   if (out) return readJsonIfExists(path.resolve(cwd, out.path))?.checks ?? null;
   return null;
+}
+
+const QA_NO_VIDEO_SUBS = new Set(['texts', 'plates']);
+
+function textsInputs(filmDir, runDir) {
+  const hasPage = Boolean(filmDir && fs.existsSync(path.join(filmDir, 'index.html')));
+  const hasOffscreen = Boolean(filmDir && fs.existsSync(path.join(filmDir, 'offscreen.mjs')));
+  const runTexts = runDir ? path.join(runDir, 'work', 'texts.json') : null;
+  const filmTexts = filmDir ? path.join(filmDir, 'work', 'texts.json') : null;
+  return {
+    hasPage,
+    hasOffscreen,
+    runTexts: runTexts && fs.existsSync(runTexts) ? runTexts : null,
+    filmTexts: filmTexts && fs.existsSync(filmTexts) ? filmTexts : null,
+  };
 }
 
 // ── H1 ──
@@ -125,7 +140,25 @@ async function gateH1(ctx) {
     f.push(finding('unavailable', 'qa-missing', `判定工具不在：${relTo(ctx.toolsRoot, qaCli)}（P07 机器 QA 门尚未合入）`, { hint: '在含 P07 的提交上评测，或用 --tools-root 指向带 tools/qa 的检出' }));
   } else {
     for (const sub of task.qa?.commands ?? ['delivery']) {
-      const args = [sub, d.file, '--film', filmJson, '--profile', task.spec.profile, '--json'];
+      let args;
+      if (sub === 'texts') {
+        const ti = textsInputs(ctx.film.dir, d.runDir);
+        const hasSource = ti.hasPage || ti.hasOffscreen || Boolean(ti.runTexts || ti.filmTexts);
+        if (task.route === 'b' && !hasSource) {
+          const reason = 'B 路线原生片没有作品页面（index.html）、offscreen.mjs 或 work/texts.json';
+          evidence.qa[sub] = { exitCode: null, ok: null, skipped: true, reason, failed: [], command: null };
+          f.push(finding('info', 'qa-skipped', `qa ${sub} 跳过：${reason}`));
+          continue;
+        }
+        args = [sub, '--film', filmJson, '--profile', task.spec.profile];
+        if (ti.runTexts) args.push('--run-dir', d.runDir);
+        else if (!ti.hasPage && !ti.hasOffscreen && ti.filmTexts) args.push('--texts', ti.filmTexts);
+        args.push('--json');
+      } else if (QA_NO_VIDEO_SUBS.has(sub)) {
+        args = [sub, '--film', filmJson, '--profile', task.spec.profile, '--json'];
+      } else {
+        args = [sub, d.file, '--film', filmJson, '--profile', task.spec.profile, '--json'];
+      }
       const res = await runNode(qaCli, args, { cwd: wt, timeoutMs: ctx.opts.qaTimeoutMs ?? 30 * 60 * 1000 });
       const { envelope, problems } = parseEnvelope(res.stdout);
       const checks = qaChecks(envelope, wt);
