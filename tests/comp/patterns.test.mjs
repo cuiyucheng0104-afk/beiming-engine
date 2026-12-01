@@ -58,6 +58,34 @@ test('本机路径：占位符、系统目录、正则与时间写法不报', ()
   for (const s of samples) assert.equal(hits('comp.local-paths', `x = "${s}"`).length, 0, `误报：${s}`);
 });
 
+test('本机路径：系统目录后换行出现真实盘符路径时不跨行吞噬，单行系统目录仍放行', () => {
+  const lf = j('C', ':\\', 'Program Files') + '\n' + j('C', ':\\', 'Users\\acct\\secret');
+  const hLf = hits('comp.local-paths', lf);
+  assert.equal(hLf.length, 1);
+  assert.ok(hLf[0].message.includes(j('C', ':\\', 'Users')));
+
+  const crlf = j('C', ':\\', 'Program Files') + '\r\n' + j('C', ':\\', 'Users\\acct\\secret');
+  const hCrlf = hits('comp.local-paths', crlf);
+  assert.equal(hCrlf.length, 1);
+  assert.ok(hCrlf[0].message.includes(j('C', ':\\', 'Users')));
+
+  const nextProj = j('C', ':\\', 'Program Files') + '\n' + j('D', ':\\', 'work\\proj');
+  const hProj = hits('comp.local-paths', nextProj);
+  assert.equal(hProj.length, 1);
+  assert.ok(hProj[0].message.includes(j('D', ':\\', 'work')));
+
+  for (const ok of [
+    j('C', ':\\', 'Program Files\\Foo'),
+    j('C', ':\\', 'Program Files (x86)\\Foo'),
+    j('C', ':\\', 'ProgramData\\Foo'),
+    j('C', ':\\', 'Windows\\System32'),
+  ]) {
+    assert.equal(hits('comp.local-paths', ok).length, 0, `单行系统目录不应误报：${ok}`);
+  }
+
+  assert.equal(hits('comp.local-paths', j('D', ':\\', 'proj dir\\sub')).length, 1);
+});
+
 test('内网地址：私网主机地址报，标准网段名与公网地址不报', () => {
   const host = ['192', '168', '7', '42'].join('.');
   const cgnat = ['100', '68', '1', '9'].join('.');
@@ -91,6 +119,54 @@ test('签名链接：认出查询串里的签名参数与有效期，不输出�
   assert.match(h[0].message, /已于 2025-11-0\d 过期/);
   assert.ok(!h[0].message.includes('abc%2Bdef'));
   assert.equal(signedUrlInfo('https://example.com/a.mp3?v=2&size=10'), null);
+});
+
+test('签名链接：畸形百分号编码的过期参数不抛错，仍识别签名链接', () => {
+  const badSe = j('https://b.example.com/a?', 'sig=abc', '&se=%ZZ');
+  const info = signedUrlInfo(badSe);
+  assert.ok(info);
+  assert.equal(info.host, 'b.example.com');
+  assert.deepEqual(info.params, ['sig']);
+  assert.equal(info.expires, null);
+
+  const h = hits('comp.signed-urls', `"url": "${badSe}"`);
+  assert.equal(h.length, 1);
+  assert.match(h[0].message, /看不出有效期/);
+
+  const okSe = j('https://b.example.com/a?', 'sig=abc', '&se=2025-11-01T00%3A00%3A00Z');
+  const okInfo = signedUrlInfo(okSe);
+  assert.ok(okInfo && okInfo.expires);
+  assert.equal(okInfo.expires.toISOString(), '2025-11-01T00:00:00.000Z');
+});
+
+test('签名链接：签名参数名与过期参数名大小写变体均可识别并解析有效期', () => {
+  const lowerAmz = j('https://b.example.com/a.mp4?', 'x-amz-signature=abc', '&x-amz-date=20251101T000000Z&x-amz-expires=3600');
+  const amzInfo = signedUrlInfo(lowerAmz);
+  assert.ok(amzInfo);
+  assert.deepEqual(amzInfo.params, ['x-amz-signature']);
+  assert.equal(amzInfo.expires?.toISOString(), '2025-11-01T01:00:00.000Z');
+
+  const upperOss = j('https://b.example.com/a.mp4?', 'X-OSS-Signature=abc', '&X-OSS-Expires=1762300000');
+  const ossInfo = signedUrlInfo(upperOss);
+  assert.ok(ossInfo);
+  assert.deepEqual(ossInfo.params, ['X-OSS-Signature']);
+  assert.equal(ossInfo.expires?.toISOString(), new Date(1762300000 * 1000).toISOString());
+
+  const lowerSig = j('https://b.example.com/a.mp4?', 'signature=abc', '&expires=1762300000');
+  const sigInfo = signedUrlInfo(lowerSig);
+  assert.ok(sigInfo);
+  assert.deepEqual(sigInfo.params, ['signature']);
+  assert.equal(sigInfo.expires?.toISOString(), new Date(1762300000 * 1000).toISOString());
+
+  const upperAzure = j('https://b.example.com/a.mp4?', 'SIG=abc', '&SE=2025-11-01T00%3A00%3A00Z');
+  const azInfo = signedUrlInfo(upperAzure);
+  assert.ok(azInfo);
+  assert.deepEqual(azInfo.params, ['sig']);
+  assert.equal(azInfo.expires?.toISOString(), '2025-11-01T00:00:00.000Z');
+
+  const hAmz = hits('comp.signed-urls', `"u": "${lowerAmz}"`);
+  assert.equal(hAmz.length, 1);
+  assert.ok(!hAmz[0].message.includes('=abc'));
 });
 
 test('个人邮箱：公共邮箱报，noreply 与署名文件不报', () => {
@@ -127,4 +203,21 @@ test('FSL 边界：代码里出现上游许可或版权行阻断，文档只对�
 test('遮蔽：只留前 4 个字符', () => {
   assert.equal(redact('abcdefghij'), 'abcd…(10 字符，已遮蔽)');
   assert.equal(redact('abc'), '***');
+});
+
+test('签名链接：有效期数值超大、为负或不是数字时当作有效期未知，照常报告', () => {
+  const base = j('https://b.example.com/a.mp4?', 'X-Amz-Signature=abc', '&X-Amz-Date=20251101T000000Z&X-Amz-Expires=');
+  for (const exp of ['9'.repeat(400), '99999999999999999', '-3600', 'abc']) {
+    const url = base + exp;
+    const info = signedUrlInfo(url);
+    assert.ok(info, `有效期 ${exp.slice(0, 12)} 时仍应认出签名链接`);
+    assert.equal(info.expires, null, `有效期 ${exp.slice(0, 12)} 应当作未知`);
+    let h;
+    assert.doesNotThrow(() => { h = hits('comp.signed-urls', `"u": "${url}"`); }, `有效期 ${exp.slice(0, 12)} 时扫描不应抛错`);
+    assert.equal(h.length, 1);
+    assert.equal(h[0].level, 'error');
+    assert.match(h[0].message, /看不出有效期/);
+    assert.equal(h[0].meta.expires, null);
+    assert.equal(h[0].meta.expired, null);
+  }
 });

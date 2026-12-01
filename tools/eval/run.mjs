@@ -174,20 +174,6 @@ function driveOptions(opts) {
   };
 }
 
-/** SIGINT / SIGTERM：结束会话进程树，把 drive.json 标成 interrupted、去掉锁，之后可以用 drive 接着跑。 */
-function interruptHandler(run, holder) {
-  return () => {
-    if (holder.child?.pid) {
-      try { process.platform === 'win32' ? process.kill(holder.child.pid) : process.kill(-holder.child.pid, 'SIGTERM'); } catch { /* 已退出 */ }
-    }
-    killAll();
-    const file = path.join(run.dir, 'drive.json');
-    const state = readJsonIfExists(file);
-    if (state) { try { writeJson(file, { ...state, stopReason: 'interrupted', interruptedAt: new Date().toISOString() }); } catch { /* 尽力 */ } }
-    fs.rmSync(path.join(run.dir, 'drive.lock'), { force: true });
-  };
-}
-
 function driveText(run, state) {
   const reasons = {
     finished: '代理不再请求审阅，视为完成', stalled: '代理还在提问，但兜底回复次数已用完', timeout: '时间盒到点，已终止会话',
@@ -205,10 +191,9 @@ const FAILED_STOPS = new Set(['agent-error', 'agent-crashed', 'spawn-error']);
 async function cmdDrive({ opts, positionals }, ctx) {
   const run = loadRun(positionals[0]);
   if (!run.baseline) throw new EvalError('run-not-prepared', '运行目录没有 baseline.json，prepare 没有完成', { exitCode: EXIT.USAGE, hint: '删掉这个目录，重新 prepare' });
-  const holder = { child: null };
-  ctx.onCleanup(interruptHandler(run, holder));
-  const o = driveOptions(opts);
-  const { state, alreadyFinished } = await driveRun(run, { ...o, log: ctx.log, onChild: c => { holder.child = c; } });
+  ctx.onCleanup(killAll);
+  // 会话进程、drive.json 的中断标记与锁都由 driveRun 在拿到锁之后自己登记收尾
+  const { state, alreadyFinished } = await driveRun(run, { ...driveOptions(opts), log: ctx.log, onCleanup: ctx.onCleanup });
   if (alreadyFinished) {
     return { data: { state }, text: `这个运行已经驱动完（${state.stopReason}）；要人工再续一轮用 run.mjs reply --send，要重来就重新 prepare\n下一步：node tools/eval/run.mjs finish ${toPosix(run.dir)}` };
   }
@@ -243,9 +228,8 @@ async function cmdReply({ opts, positionals }, ctx) {
   }
   if (opts.send) {
     if (msg.kind === 'prompt') throw usageError('任务书用 drive 发出，不用 reply --send');
-    const holder = { child: null };
-    ctx.onCleanup(interruptHandler(run, holder));
-    const { state } = await driveRun(run, { ...driveOptions(opts), maxNewTurns: 1, next: msg, log: ctx.log, onChild: c => { holder.child = c; } });
+    ctx.onCleanup(killAll);
+    const { state } = await driveRun(run, { ...driveOptions(opts), maxNewTurns: 1, next: msg, log: ctx.log, onCleanup: ctx.onCleanup });
     return { data: { sent: msg, state }, text: `已发出并跑完一轮（${state.stopReason}）。接着自动驱动：node tools/eval/run.mjs drive ${toPosix(run.dir)}` };
   }
   const file = path.join(run.dir, 'injections.jsonl');

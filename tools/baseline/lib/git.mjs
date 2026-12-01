@@ -12,7 +12,7 @@
 //   exportPaths(root, sha, paths, dest)   把提交 sha 里这些路径的文件原样写到 dest（git ls-tree + cat-file，只读仓库）；
 //                                 返回写了几个文件、多少字节。按 blob 原字节写，不做换行转换，三平台得到同样的页面
 //   withSnapshot(root, sha, { workDir, log, paths }, fn)   在临时目录导出 sha 的像素相关路径（再加 paths），
-//                                 把 node_modules 链接到主工作树，跑 fn(dir)，结束（含出错、收到信号）一定删除。
+//                                 把 node_modules（及存在时的 .cache/fonts、.venv）链接到主工作树，跑 fn(dir)，结束（含出错、收到信号）一定删除。
 //                                 不建 git worktree、不改仓库的任何状态：只导出渲染要用的约 60 MB，而不是整个检出
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -80,6 +80,15 @@ function linkNodeModules(root, dir) {
   fs.symlinkSync(fs.realpathSync(src), path.join(dir, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
 }
 
+function linkOptionalDir(root, dir, rel) {
+  const src = path.join(root, rel);
+  const dst = path.join(dir, rel);
+  if (!fs.statSync(src, { throwIfNoEntry: false })?.isDirectory()) return;
+  if (fs.lstatSync(dst, { throwIfNoEntry: false })) return;
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  fs.symlinkSync(fs.realpathSync(src), dst, process.platform === 'win32' ? 'junction' : 'dir');
+}
+
 // git ls-tree -r -z -l：<mode> <type> <object> <size>\t<path>
 function listBlobs(root, sha, paths) {
   const out = execFileSync('git', ['ls-tree', '-r', '-z', '-l', sha, '--', ...paths], { cwd: root, maxBuffer: 64 << 20, windowsHide: true });
@@ -143,6 +152,8 @@ export async function withSnapshot(root, sha, { workDir, log = () => {}, paths =
     if (!files) throw new CliError('contract.empty-snapshot', `提交 ${sha.slice(0, 12)} 里没有任何像素相关文件`, { hint: '换一个包含 engine/、src/ 的提交', exitCode: EXIT.CONTRACT });
     log(`导出 ${sha.slice(0, 12)} 的页面快照：${files} 个文件，${(bytes / 1048576).toFixed(1)} MiB，${((Date.now() - t0) / 1000).toFixed(1)} 秒 → ${dir}`);
     linkNodeModules(root, dir);
+    linkOptionalDir(root, dir, path.join('.cache', 'fonts'));
+    linkOptionalDir(root, dir, '.venv');
     return await fn(dir);
   } finally {
     offCleanup(remove);

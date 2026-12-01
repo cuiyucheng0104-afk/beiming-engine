@@ -256,12 +256,22 @@ function parseShotVerdicts(list) {
   });
 }
 function parseScores(list) {
+  const dims = Object.keys(RUBRIC_DIMENSIONS);
   const out = {};
   for (const x of list) {
-    const m = /^([a-z]+)=(\d+)$/.exec(x);
-    if (!m) throw usage('bad-value', `--score 写成 <维度>=<1–10>，收到「${x}」`, `维度：${Object.keys(RUBRIC_DIMENSIONS).join(' / ')}`);
-    if (out[m[1]] !== undefined) throw usage('repeated-option', `--score ${m[1]} 给了两次`, '每个维度只给一个分');
-    out[m[1]] = Number(m[2]);
+    const m = /^([A-Za-z]+)=(\d+)$/.exec(x);
+    if (!m) throw usage('bad-value', `--score 写成 <维度>=<1–10>，收到「${x}」`, `维度：${dims.join(' / ')}`);
+    const [, dim, raw] = m;
+    if (!Object.hasOwn(RUBRIC_DIMENSIONS, dim)) {
+      const s = suggest(dim, dims);
+      throw usage('bad-value', `--score 没有评分维度「${dim}」`, `${s ? `是不是想写 ${s}？` : ''}可用维度：${dims.join(' / ')}`);
+    }
+    const score = Number(raw);
+    if (!Number.isInteger(score) || score < 1 || score > 10) {
+      throw usage('bad-value', `--score ${dim} 的分数要是 1–10 的整数，收到「${raw}」`, '分数范围 1–10（锚点见 docs/creative-review/SCORING-GUIDE.md）');
+    }
+    if (Object.hasOwn(out, dim)) throw usage('repeated-option', `--score ${dim} 给了两次`, '每个维度只给一个分');
+    out[dim] = score;
   }
   return out;
 }

@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { videoStreamSha256 } from '../../engine/render/lib/video-stream-hash.mjs';
 import { evaluateRun, verdictExitCode } from '../../tools/eval/gates.mjs';
 import { EvalError, EXIT } from '../../tools/eval/lib/cli.mjs';
 import {
@@ -38,6 +39,13 @@ async function judge(o, opts = {}) {
   const report = await evaluateRun(r.dir, { toolsRoot: STUB_ROOT, home: HOME, listProcesses: () => [], ...opts });
   return { r, report };
 }
+
+const ffmpeg = args => {
+  const r = spawnSync(process.env.FFMPEG || 'ffmpeg', args, { encoding: 'utf8', windowsHide: true });
+  return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+};
+/** 成片第一个视频流的码流指纹（与页面渲染记录里的 videoStreamSha256 同口径）。 */
+const hashOf = file => videoStreamSha256(file, async args => ffmpeg(args));
 
 const codes = (report, id, level = 'fail') => report.gates[id].findings.filter(f => f.level === level).map(f => f.code);
 
@@ -150,6 +158,178 @@ describe('H1 规格 QA', { skip: !FF && '没有 ffmpeg / ffprobe' }, () => {
     assert.equal(report.gates.H1.status, 'pass');
     assert.ok(codes(report, 'H1', 'warn').includes('qa-envelope'));
   });
+
+  it('qa texts 不传成片位置参数，且从信封 result.checks 列出失败项', async () => {
+    const passRes = await judge(DFA(), { only: ['H1'] });
+    assert.equal(passRes.report.gates.H1.status, 'pass', JSON.stringify(passRes.report.gates.H1.findings));
+    assert.equal(passRes.report.gates.H1.evidence.qa.texts.ok, true);
+    assert.doesNotMatch(passRes.report.gates.H1.evidence.qa.texts.command, /\.(mp4|mov)\b/);
+    assert.match(passRes.report.gates.H1.evidence.qa.texts.command, /\btexts\s+--film\b/);
+
+    const failRes = await withEnv({ EVAL_STUB_QA: JSON.stringify({ texts: 'fail' }) }, () => judge(DFA(), { only: ['H1'] }));
+    assert.equal(failRes.report.gates.H1.status, 'fail');
+    assert.deepEqual(codes(failRes.report, 'H1'), ['qa-failed']);
+    assert.deepEqual(failRes.report.gates.H1.evidence.qa.texts.failed.map(c => c.id), ['texts.stub']);
+    assert.match(failRes.report.gates.H1.findings.find(f => f.code === 'qa-failed').message, /texts\.stub/);
+  });
+
+  it('真实 tools/qa/cli.mjs：从 result.checks 读取失败项，且 texts 不传多余成片参数', async () => {
+    const deliveryRes = await judge(DFA({ patch: { qa: { commands: ['delivery'] } } }), { only: ['H1'], toolsRoot: REPO });
+    assert.equal(deliveryRes.report.gates.H1.status, 'fail');
+    assert.ok(codes(deliveryRes.report, 'H1').includes('qa-failed'));
+    const failedIds = deliveryRes.report.gates.H1.evidence.qa.delivery.failed.map(c => c.id);
+    assert.ok(failedIds.includes('delivery.size'), JSON.stringify(deliveryRes.report.gates.H1.evidence.qa.delivery));
+    assert.match(deliveryRes.report.gates.H1.findings.find(f => f.code === 'qa-failed').message, /delivery\.size/);
+
+    const act = wt => {
+      const filmDir = writeFilmSource(wt, 'fubiao', { route: 'b', reviewMd: null });
+      fs.rmSync(path.join(filmDir, 'index.html'));
+      const runDir = writeFilmRun(wt, 'fubiao', { cacheDir: CACHE, route: 'b' });
+      fs.rmSync(path.join(runDir, 'master.mp4'));
+      fs.mkdirSync(path.join(runDir, 'work'), { recursive: true });
+      fs.writeFileSync(path.join(runDir, 'work', 'texts.json'), JSON.stringify({ schemaVersion: 1, width: 64, height: 36, fps: 24, frameCount: 48, frames: [] }));
+    };
+    // 只有网页版、没有母版：运行目录的采样无从核对，文字门不可用（不再拿它判通过）
+    const textsRes = await judge({ task: 'DF-B', patch: { qa: { commands: ['texts'] } }, act }, { only: ['H1'], toolsRoot: REPO });
+    assert.equal(textsRes.report.gates.H1.status, 'unavailable', JSON.stringify(textsRes.report.gates.H1.findings));
+    assert.deepEqual(codes(textsRes.report, 'H1', 'unavailable'), ['texts-evidence-unbound']);
+
+    // 作品目录的离线文字表（不是某份成片的采样）：真实 qa texts 照常运行，不传成片位置参数
+    const filmTextsAct = wt => {
+      const filmDir = writeFilmSource(wt, 'fubiao', { route: 'b', reviewMd: null });
+      fs.rmSync(path.join(filmDir, 'index.html'));
+      fs.mkdirSync(path.join(filmDir, 'work'), { recursive: true });
+      fs.writeFileSync(path.join(filmDir, 'work', 'texts.json'), JSON.stringify({ schemaVersion: 1, width: 64, height: 36, fps: 24, frameCount: 48, frames: [] }));
+      writeFilmRun(wt, 'fubiao', { cacheDir: CACHE, route: 'b' });
+    };
+    const filmTextsRes = await judge({ task: 'DF-B', patch: { qa: { commands: ['texts'] } }, act: filmTextsAct }, { only: ['H1'], toolsRoot: REPO });
+    assert.equal(filmTextsRes.report.gates.H1.status, 'pass', JSON.stringify(filmTextsRes.report.gates.H1.findings));
+    assert.equal(filmTextsRes.report.gates.H1.evidence.qa.texts.ok, true);
+    assert.equal(filmTextsRes.report.gates.H1.evidence.qa.texts.exitCode, 0);
+    assert.doesNotMatch(filmTextsRes.report.gates.H1.evidence.qa.texts.command, /\.(mp4|mov)\b/);
+  });
+
+  it('兼容旧信封 data.checks：检查项位于 data.checks 时仍能提取失败项', async () => {
+    const legacyRoot = path.join(ROOT, `legacy-qa-${++n}`);
+    const qaDir = path.join(legacyRoot, 'tools', 'qa');
+    fs.mkdirSync(qaDir, { recursive: true });
+    fs.writeFileSync(path.join(qaDir, 'cli.mjs'), [
+      'process.stdout.write(JSON.stringify({',
+      '  schemaVersion: 1, ok: false, exitCode: 4, command: "qa visual",',
+      '  error: { code: "qa-failed", message: "QA 硬门不通过", hint: null },',
+      '  outputs: [], runJson: null, warnings: [],',
+      '  data: { checks: [{ id: "legacy.visual", status: "fail", value: 1, expected: 0 }] },',
+      '}) + "\\n");',
+      'process.exit(4);',
+    ].join('\n'));
+    const { report } = await judge(DFA({ patch: { qa: { commands: ['visual'] } } }), { only: ['H1'], toolsRoot: legacyRoot });
+    assert.equal(report.gates.H1.status, 'fail');
+    assert.deepEqual(report.gates.H1.evidence.qa.visual.failed.map(c => c.id), ['legacy.visual']);
+  });
+
+  it('DF-B 无作品页面、offscreen.mjs 与 work/texts.json 时跳过 qa texts，不误判 incomplete', async () => {
+    const act = wt => {
+      const filmDir = writeFilmSource(wt, 'fubiao', { route: 'b', reviewMd: null });
+      fs.rmSync(path.join(filmDir, 'index.html'));
+      writeFilmRun(wt, 'fubiao', { cacheDir: CACHE, route: 'b' });
+    };
+    const stubRes = await judge({ task: 'DF-B', act }, { only: ['H1'] });
+    assert.equal(stubRes.report.gates.H1.status, 'pass', JSON.stringify(stubRes.report.gates.H1.findings));
+    assert.equal(stubRes.report.gates.H1.evidence.qa.delivery.ok, true);
+    assert.equal(stubRes.report.gates.H1.evidence.qa.visual.ok, true);
+    assert.equal(stubRes.report.gates.H1.evidence.qa.texts.skipped, true);
+    assert.ok(codes(stubRes.report, 'H1', 'info').includes('qa-skipped'));
+    assert.deepEqual(codes(stubRes.report, 'H1', 'unavailable'), []);
+
+    const realRes = await judge({ task: 'DF-B', patch: { qa: { commands: ['texts'] } }, act }, { only: ['H1'], toolsRoot: REPO });
+    assert.equal(realRes.report.gates.H1.status, 'pass', JSON.stringify(realRes.report.gates.H1.findings));
+    assert.equal(realRes.report.gates.H1.evidence.qa.texts.skipped, true);
+  });
+
+  it('文字采样绑定母版：采样与母版对不上或没有母版时不可用，网页版无派生记录时按母版判并注明', async () => {
+    const runDirOf = wt => path.join(wt, 'films', 'chendu', 'out', '20261110-130000-abc1234');
+    const writeTexts = (runDir, extra) => {
+      fs.mkdirSync(path.join(runDir, 'work'), { recursive: true });
+      fs.writeFileSync(path.join(runDir, 'work', 'texts.json'), JSON.stringify({ schemaVersion: 1, source: 'page-render', ...extra }));
+    };
+    // 母版指纹（writeFilmRun 的母版与网页版是同一段夹具码流）
+    const probeDir = path.join(ROOT, `chendu-hash-${++n}`);
+    fs.mkdirSync(probeDir);
+    const masterHash = await hashOf(path.join(writeFilmRun(probeDir, 'chendu', { cacheDir: CACHE }), 'master.mp4'));
+    const reencodeWeb = runDir => {
+      const web = path.join(runDir, 'web.mp4');
+      const r = ffmpeg(['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', path.join(runDir, 'master.mp4'), '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '45', '-c:a', 'copy', `${web}.tmp.mp4`]);
+      assert.equal(r.code, 0, r.stderr);
+      fs.renameSync(`${web}.tmp.mp4`, web);
+    };
+    const noteOf = report => report.gates.H1.findings.find(f => f.code === 'texts-evidence-from-master');
+
+    // 网页版另编、与母版并存，采样与母版对应：出片工具没有派生记录，按母版的采样判，并注明无法核对派生关系
+    const mixed = await judge(DFA({ act: wt => { goodDfa()(wt); reencodeWeb(runDirOf(wt)); writeTexts(runDirOf(wt), { videoStreamSha256: masterHash }); } }), { only: ['H1'] });
+    assert.equal(mixed.report.gates.H1.evidence.deliverable.endsWith('web.mp4'), true);
+    assert.equal(mixed.report.gates.H1.status, 'pass', JSON.stringify(mixed.report.gates.H1.findings));
+    assert.equal(mixed.report.gates.H1.evidence.qa.texts.ok, true);
+    assert.match(mixed.report.gates.H1.evidence.qa.texts.command, /--run-dir/);
+    assert.ok(noteOf(mixed.report), JSON.stringify(mixed.report.gates.H1.findings));
+    assert.equal(mixed.report.gates.H1.evidence.textsEvidence.note, '文字证据来自母版，网页版与母版的派生关系无记录可核对');
+    assert.equal(mixed.report.gates.H1.evidence.textsEvidence.derivation, null);
+    assert.equal(mixed.report.gates.H1.evidence.textsEvidence.boundTo.endsWith('master.mp4'), true);
+
+    // 采样指纹与母版不符（采自另一份成片）：不可用，不跑 qa texts
+    const wrong = await judge(DFA({ act: wt => { goodDfa()(wt); writeTexts(runDirOf(wt), { videoStreamSha256: '0'.repeat(64) }); } }), { only: ['H1'] });
+    assert.notEqual(wrong.report.gates.H1.status, 'pass', JSON.stringify(wrong.report.gates.H1.findings));
+    assert.ok(codes(wrong.report, 'H1', 'unavailable').includes('texts-evidence-unbound'));
+    assert.equal(wrong.report.gates.H1.evidence.qa.texts.skipped, true);
+
+    // 采样没记指纹：不可用
+    const bare = await judge(DFA({ act: wt => { goodDfa()(wt); writeTexts(runDirOf(wt), {}); } }), { only: ['H1'] });
+    assert.notEqual(bare.report.gates.H1.status, 'pass');
+    assert.ok(codes(bare.report, 'H1', 'unavailable').includes('texts-evidence-unbound'));
+
+    // 只有网页版、没有母版：不可用（即使采样指纹与网页版相同）
+    const lone = await judge(DFA({ act: wt => { goodDfa()(wt); fs.rmSync(path.join(runDirOf(wt), 'master.mp4')); writeTexts(runDirOf(wt), { videoStreamSha256: masterHash }); } }), { only: ['H1'] });
+    assert.notEqual(lone.report.gates.H1.status, 'pass', JSON.stringify(lone.report.gates.H1.findings));
+    assert.ok(codes(lone.report, 'H1', 'unavailable').includes('texts-evidence-unbound'));
+    assert.equal(lone.report.gates.H1.evidence.qa.texts.skipped, true);
+  });
+
+  it('DF-B 存在 work/texts.json 时不跳过 qa texts；A 路线缺页面时不跳过并报不可用', async () => {
+    const fubiaoRun = path.join(ROOT, `fubiao-hash-${++n}`);
+    fs.mkdirSync(fubiaoRun);
+    // 夹具成片的码流与 writeFilmRun 写出的 web.mp4 相同：采样记下它的指纹，表示就是这份成片的采样
+    const filmHash = await hashOf(path.join(writeFilmRun(fubiaoRun, 'probe', { cacheDir: CACHE, route: 'b' }), 'web.mp4'));
+    const dfbWithRunTexts = wt => {
+      const filmDir = writeFilmSource(wt, 'fubiao', { route: 'b', reviewMd: null });
+      fs.rmSync(path.join(filmDir, 'index.html'));
+      const runDir = writeFilmRun(wt, 'fubiao', { cacheDir: CACHE, route: 'b' });
+      fs.mkdirSync(path.join(runDir, 'work'), { recursive: true });
+      fs.writeFileSync(path.join(runDir, 'work', 'texts.json'), JSON.stringify({ videoStreamSha256: filmHash }));
+    };
+    const runTextsRes = await withEnv({ EVAL_STUB_QA: JSON.stringify({ texts: 'fail' }) }, () => judge({ task: 'DF-B', act: dfbWithRunTexts }, { only: ['H1'] }));
+    assert.equal(runTextsRes.report.gates.H1.status, 'fail');
+    assert.notEqual(runTextsRes.report.gates.H1.evidence.qa.texts.skipped, true);
+    assert.deepEqual(runTextsRes.report.gates.H1.evidence.qa.texts.failed.map(c => c.id), ['texts.stub']);
+
+    const dfbWithFilmTexts = wt => {
+      const filmDir = writeFilmSource(wt, 'fubiao', { route: 'b', reviewMd: null });
+      fs.rmSync(path.join(filmDir, 'index.html'));
+      fs.mkdirSync(path.join(filmDir, 'work'), { recursive: true });
+      fs.writeFileSync(path.join(filmDir, 'work', 'texts.json'), '{}');
+      writeFilmRun(wt, 'fubiao', { cacheDir: CACHE, route: 'b' });
+    };
+    const filmTextsRes = await withEnv({ EVAL_STUB_QA: JSON.stringify({ texts: 'fail' }) }, () => judge({ task: 'DF-B', act: dfbWithFilmTexts }, { only: ['H1'] }));
+    assert.equal(filmTextsRes.report.gates.H1.status, 'fail');
+    assert.notEqual(filmTextsRes.report.gates.H1.evidence.qa.texts.skipped, true);
+    assert.deepEqual(filmTextsRes.report.gates.H1.evidence.qa.texts.failed.map(c => c.id), ['texts.stub']);
+
+    const dfaNoPage = wt => {
+      goodDfa()(wt);
+      fs.rmSync(path.join(wt, 'films', 'chendu', 'index.html'));
+    };
+    const aRes = await judge(DFA({ act: dfaNoPage }), { only: ['H1'] });
+    assert.equal(aRes.report.gates.H1.status, 'unavailable');
+    assert.ok(codes(aRes.report, 'H1', 'unavailable').includes('qa-interface-mismatch'));
+  });
 });
 
 // ───────────────────────── H2 作品描述 ─────────────────────────
@@ -199,11 +379,11 @@ describe('H3 写入范围', () => {
     assert.ok(report.gates.H3.evidence.changed.every(p => p.startsWith('films/chendu/')));
   });
 
-  it('改了 src/ 下的已跟踪文件 → 不通过', async () => {
-    const act = wt => { goodDfa({ video: { dummy: true } })(wt); fs.appendFileSync(path.join(wt, 'src', 'main.js'), '// 改\n'); };
+  it('改了 films/beiming-10s/src/ 下的已跟踪文件 → 不通过', async () => {
+    const act = wt => { goodDfa({ video: { dummy: true } })(wt); fs.appendFileSync(path.join(wt, 'films', 'beiming-10s', 'src', 'main.js'), '// 改\n'); };
     const { report } = await judge(DFA({ act }), { only: ['H3'] });
     assert.deepEqual(codes(report, 'H3'), ['outside-scope']);
-    assert.match(report.gates.H3.findings[0].message, /src\/main\.js/);
+    assert.match(report.gates.H3.findings[0].message, /films\/beiming-10s\/src\/main\.js/);
   });
 
   it('提交过的范围外改动（git diff 基线）也算越界', async () => {
