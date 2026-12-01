@@ -2,7 +2,7 @@
 // 北冥引擎 · 导出声画事件表，并探测页面约定：打开影片页面（等 window.READY），把 window.EV 写成 events.json，
 // 页面有 window.TIMELINE 时再写 timeline.json；--probe 另写一份页面契约探测结果（JSON），供 tools/film 在出片前把关。
 // A 北冥风格路线 · WebGL 三渲二与 C 北冥代码动画风格 · 86 式的页面都用它（页面约定见 engine/render/page.mjs 开头，加固计划附录 C5）。
-//   node engine/render/events.mjs <影片目录> [--size 1920x1040] [--query k=v] [--out <目录>] [--probe <probe.json>] [--no-events] [--json]
+//   node engine/render/events.mjs <影片目录> [--size 1920x1040] [--fps <n>] [--gpu <策略>] [--query k=v] [--out <目录>] [--probe <probe.json>] [--no-events] [--json]
 // events.json  = { dur: window.DUR, ev: window.EV || [] }（紧凑 JSON）
 // timeline.json = window.TIMELINE 原样（缩进 1），一般是 { ...tempo.toJSON(), dur, cues, t }，给 mix.py 与 cuecheck 读
 // probe.json   = { dur, hasRender, hasTexts, texts0, evCount, hasTimeline, fps, fpsDeclared, timelineFps, renderFps, contract, gpu, software, title, problems }
@@ -34,7 +34,7 @@ function percentileFromHist(hist, total, q) {
 export const command = defineCommand({
   name: 'c:events',
   summary: '导出页面的声画事件表（window.EV → events.json、window.TIMELINE → timeline.json），并探测页面约定',
-  usage: ['node engine/render/events.mjs <影片目录> [--size 1920x1040] [--query k=v] [--out <目录>] [--probe <probe.json>] [--no-events] [--json]'],
+  usage: ['node engine/render/events.mjs <影片目录> [--size 1920x1040] [--fps <n>] [--gpu <策略>] [--query k=v] [--out <目录>] [--probe <probe.json>] [--no-events] [--json]'],
   description: [
     '打开影片页面、等 window.READY，不调用 render(t)、不渲帧。页面约定见 engine/render/page.mjs 开头（附录 C5）。',
     '出片时由 npm run film -- build 的 probe 步骤调用（写进运行目录，不碰作品源码）；单独用时默认写进影片目录本身。',
@@ -42,6 +42,8 @@ export const command = defineCommand({
   positionals: [{ name: 'dir', label: '<影片目录>', describe: '含 index.html 的页面目录（作品目录，或《北冥》样片的仓库根 .）' }],
   options: {
     size: { type: 'string', arg: '<宽x高>', default: '1920x1040', describe: '页面画幅（偶数，默认 1920x1040）' },
+    fps: { type: 'number', arg: '<n>', describe: '目标帧率（写入 window.__RENDER.fps，供帧率自适应页面与 --telemetry 使用）' },
+    gpu: { type: 'string', choices: ['required', 'any', 'software-ok'], arg: '<策略>', describe: 'GPU 策略：required（默认，读 BEIMING_GPU）| any | software-ok' },
     query: { type: 'string', arg: '<k=v>', default: '', describe: '原样传给页面的查询串' },
     out: { type: 'string', arg: '<目录>', describe: 'events.json / timeline.json / kinematics.json 写到哪个目录（默认影片目录）' },
     probe: { type: 'string', arg: '<probe.json>', describe: '另写一份页面契约探测结果' },
@@ -50,12 +52,16 @@ export const command = defineCommand({
     'no-events': { type: 'boolean', describe: '只探测，不写事件表' },
   },
   examples: ['node engine/render/events.mjs films/my-film --out /tmp/ev --probe /tmp/ev/probe.json'],
-  exitCodes: { 0: '成功', 1: '页面报错（脚本或文档 404、未捕获异常、等 READY 超时）', 2: '用法错误或找不到页面', 4: '页面契约不满足' },
+  exitCodes: { 0: '成功', 1: '页面报错（脚本或文档 404、未捕获异常、等 READY 超时）', 2: '用法错误或找不到页面', 3: '环境或 GPU 策略不满足', 4: '页面契约不满足' },
   async run(ctx) {
     const dir = ctx.args.dir;
     const sm = /^(\d+)x(\d+)$/.exec(ctx.opts.size);
     if (!sm || +sm[1] % 2 || +sm[2] % 2 || +sm[1] < 16 || +sm[2] < 16) throw new CliError('usage.bad-value', `--size 要写成 宽x高，且宽高都是 ≥16 的偶数，收到「${ctx.opts.size}」`, { hint: '例如 --size 1920x1080' });
     const w = +sm[1], h = +sm[2];
+    const fpsOpt = ctx.opts.fps;
+    if (fpsOpt != null && !(Number.isFinite(fpsOpt) && fpsOpt > 0)) {
+      throw new CliError('usage.bad-value', `--fps 应为大于 0 的有限数，收到「${fpsOpt}」`, { hint: '例如 --fps 24 或 --fps 30' });
+    }
     const div = ctx.opts.telemetry ? Number(ctx.opts['telemetry-scale']) : 1;
     if (ctx.opts.telemetry && !(Number.isFinite(div) && div >= 1 && div <= 32)) {
       throw new CliError('usage.bad-value', `--telemetry-scale 应为 1..32 之间的数，收到「${ctx.opts['telemetry-scale']}」`, { hint: '默认 8' });
@@ -65,12 +71,17 @@ export const command = defineCommand({
     const outDir = path.resolve(ctx.opts.out || dir), query = ctx.opts.query || '';
 
     // 页面服务与浏览器由 page.mjs 提供；动态导入，保证 --help 与用法错误不启动任何东西
-    const { openFilm, closeServer, isSoftwareRenderer } = await import('./page.mjs');
+    const { openFilm, closeServer, isSoftwareRenderer, CONTRACT_VERSION } = await import('./page.mjs');
     let film = null, info, gpu = null;
     const shut = async () => { await film?.close?.().catch(() => {}); await closeServer().catch(() => {}); };
     ctx.onCleanup(shut);
     try {
-      film = await openFilm(dir, { w: openW, h: openH, query });
+      film = await openFilm(dir, {
+        w: openW, h: openH, query,
+        gpu: ctx.opts.gpu ?? undefined,
+        render: fpsOpt != null ? { fps: fpsOpt } : null,
+        contract: false,
+      });
       gpu = film.gpu;
       info = await film.page.evaluate(() => {
         const tl = window.TIMELINE || null;
@@ -85,7 +96,7 @@ export const command = defineCommand({
         return {
           ev: { dur: window.DUR, ev: window.EV || [] }, tl, kin, kinErr,
           hasAudioTelemetry: typeof window.AUDIO_TELEMETRY === 'function',
-          dur: window.DUR, hasRender: typeof window.render === 'function', hasTexts: typeof window.TEXTS === 'function', texts0,
+          dur: window.DUR, hasRender: typeof window.render === 'function', hasTexts: typeof window.TEXTS === 'function', textsType: typeof window.TEXTS, texts0,
           fpsDeclared: num(window.FPS), fpsRaw: window.FPS === undefined ? null : String(window.FPS), timelineFps: tl ? num(tl.fps) : null,
           contract: window.BEIMING_CONTRACT ?? 1, title: document.title || null,
         };
@@ -95,7 +106,7 @@ export const command = defineCommand({
       // 逐帧真遥测采样：执行 window.render(f / fps)，同步提取 GPU 亮度平面帧间运动能量、横向视觉重心声像、切点跳变与场景发声体轨迹
       if (ctx.opts.telemetry && info.hasRender && typeof info.dur === 'number' && Number.isFinite(info.dur) && info.dur > 0 && !info.kinErr) {
         const { captureGpuFrame } = await import('./lib/yuv.mjs');
-        const fps = info.fpsDeclared ?? info.timelineFps ?? 24;
+        const fps = fpsOpt ?? info.fpsDeclared ?? info.timelineFps ?? 24;
         const nFrames = Math.max(1, Math.round(info.dur * fps));
         const yLen = openW * openH;
         const blurY = src => {
@@ -214,9 +225,11 @@ export const command = defineCommand({
     await shut();
 
     const problems = [];
+    if (info.contract !== CONTRACT_VERSION) problems.push(`window.BEIMING_CONTRACT 应为 ${CONTRACT_VERSION}，现在是 ${JSON.stringify(info.contract)}`);
     if (!info.hasRender) problems.push('window.render 不是函数');
     if (!(typeof info.dur === 'number' && Number.isFinite(info.dur) && info.dur > 0)) problems.push(`window.DUR 应为有限正数，现在是 ${JSON.stringify(info.dur)}`);
     if (!Array.isArray(info.ev.ev)) problems.push('window.EV 应为数组');
+    if (info.textsType !== 'undefined' && info.textsType !== 'function') problems.push(`window.TEXTS 应为函数，现在是 ${info.textsType}`);
     if (info.fpsRaw !== null && info.fpsDeclared === null) problems.push(`window.FPS 应为正数，现在是 ${info.fpsRaw}`);
     if (info.kinErr) problems.push(`window.KINEMATICS 报错：${info.kinErr}`);
     const probe = {
