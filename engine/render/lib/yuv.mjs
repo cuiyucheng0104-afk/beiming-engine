@@ -537,6 +537,35 @@ async function browserCaptureStep(arg) {
   return { faults, b64: dataUrl.slice(dataUrl.indexOf(',') + 1) };
 }
 
+const fatalSubs = new WeakMap();
+
+/**
+ * 对同一个 film.failed 仅挂接一次 .then，把致命错误分发给当前活跃帧，每帧在 finally 中退订。
+ * 既能让 render(t) 异步抛错且不 resolve 时立刻以致命错误退出，又不在长生命周期的 film.failed 上
+ * 每帧追加 Promise 反应链（避免大帧缓存对象被反应链持久引用导致内存泄漏）。
+ */
+function subscribeFatal(failed, onFatal) {
+  if (!failed || typeof failed.then !== 'function') return () => {};
+  let entry = fatalSubs.get(failed);
+  if (!entry) {
+    entry = { settled: false, error: null, listeners: new Set() };
+    fatalSubs.set(failed, entry);
+    failed.then(null, err => {
+      entry.settled = true;
+      entry.error = err;
+      const listeners = [...entry.listeners];
+      entry.listeners.clear();
+      for (const fn of listeners) fn(err);
+    });
+  }
+  if (entry.settled) {
+    onFatal(entry.error);
+    return () => {};
+  }
+  entry.listeners.add(onFatal);
+  return () => { entry.listeners.delete(onFatal); };
+}
+
 /**
  * 在页面内执行 render(t)（含可选时间超采样 samples > 1）并直接在 GPU 侧转换/截出字节流。
  * 超时、render 抛错、上下文丢失与 page.mjs 的 renderFrame 保持完全相同的错误码与退出码。
@@ -548,20 +577,31 @@ export async function captureGpuFrame(film, t, {
   film.check();
   if (signal?.aborted) throw signal.reason;
   const limit = timeoutMs * Math.max(1, samples);
-  let timer, onAbort;
+  let timer, onAbort, unsubFatal, fatalErr;
+  let hasFatal = false;
   const guard = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new RenderError('timeout.frame', `${where}：render(t) 超过 ${limit / 1000} 秒没有返回`, {
-      hint: '页面卡死（死循环、等永远不来的 Promise）：单独渲这一帧排查；重帧确实慢就调大 --frame-timeout（或 BEIMING_FRAME_TIMEOUT）',
-    })), limit);
+    timer = setTimeout(() => {
+      try { film.check(); } catch (fatal) { reject(fatal); return; }
+      reject(new RenderError('timeout.frame', `${where}：render(t) 超过 ${limit / 1000} 秒没有返回`, {
+        hint: '页面卡死（死循环、等永远不来的 Promise）：单独渲这一帧排查；重帧确实慢就调大 --frame-timeout（或 BEIMING_FRAME_TIMEOUT）',
+      }));
+    }, limit);
     if (signal) {
       onAbort = () => reject(signal.reason);
       signal.addEventListener('abort', onAbort, { once: true });
     }
+    unsubFatal = subscribeFatal(film.failed, err => {
+      hasFatal = true;
+      fatalErr = err;
+      reject(err);
+    });
   });
+  guard.catch(() => {});
   let res;
   try {
     // 注意：绝不把长生命周期永不决议的 film.failed 直接放进每帧 Promise.race，
-    // 否则 V8 会在 film.failed 的内部反应链上永久挂载每帧 4.15MB 的 PromiseResult 造成 20GB 内存泄漏。
+    // 否则 V8 会在 film.failed 的内部反应链上永久挂载每帧 4.15MB 的 PromiseResult 造成 20GB 内存泄漏；
+    // 改由 subscribeFatal 仅对同一个 film.failed 挂接一次分发器，并在每帧 finally 立即退订。
     const args = { times: exposureTimes(t, samples, shutter, fps, dur), format, quality, settle, w, h, lock };
     // 第一子帧对应时间轴的整数帧；在继续曝光前采文字和投影，保留 GPU 已累积的颜色。
     if (samples > 1 && afterFirstSample) {
@@ -571,8 +611,9 @@ export async function captureGpuFrame(film, t, {
     }
     res = await Promise.race([film.page.evaluate(browserCaptureStep, args), guard]);
   } catch (e) {
-    if (e instanceof RenderError || signal?.aborted) throw signal?.aborted ? signal.reason : e;
+    if (signal?.aborted) throw signal.reason;
     film.check();
+    if (e instanceof RenderError || (hasFatal && e === fatalErr)) throw e;
     const msg = String(e?.message ?? e).replace(/^page\.evaluate:\s*/, '').split('\n')[0];
     throw new RenderError('failure.render-throw', `${where}render 出错：${msg}`, {
       hint: '页面的 render(t) 抛了异常：用 node engine/render/still.mjs <目录> --frame <帧号> 单独复现',
@@ -580,6 +621,7 @@ export async function captureGpuFrame(film, t, {
   } finally {
     clearTimeout(timer);
     if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    unsubFatal?.();
   }
   const b64 = res.b64;
   res.b64 = null;

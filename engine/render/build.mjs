@@ -79,9 +79,18 @@ export const probe = {
     const telemetryArgs = wantTelemetry
       ? ['--telemetry', ...(Number.isFinite(ctx.film.raw?.audio?.telemetryScale) ? ['--telemetry-scale', String(ctx.film.raw.audio.telemetryScale)] : [])]
       : [];
+    const gpuArgs = ctx.opts?.gpu ? ['--gpu', ctx.opts.gpu] : [];
+    const fpsArgs = Number.isFinite(ctx.fps) && ctx.fps > 0 ? ['--fps', String(ctx.fps)] : [];
     const probeTimeout = wantTelemetry ? Math.max(300, ctx.opts.timeout || Math.round(180 + ctx.frames * 2)) : 300;
-    await ctx.exec(process.execPath, [R('events.mjs'), ctx.film.pageDir, '--size', sizeArg(ctx), ...queryArgs(ctx), ...telemetryArgs, '--out', ctx.run.dir, '--probe', pf],
-      { label: wantTelemetry ? '页面探测与画面遥测（events.mjs --telemetry）' : '页面探测（events.mjs）', timeoutSec: probeTimeout, stallSec: 240, okCodes: [0, 4] });
+    const r = await ctx.exec(process.execPath, [R('events.mjs'), ctx.film.pageDir, '--size', sizeArg(ctx), ...fpsArgs, ...gpuArgs, ...queryArgs(ctx), ...telemetryArgs, '--out', ctx.run.dir, '--probe', pf],
+      { label: wantTelemetry ? '页面探测与画面遥测（events.mjs --telemetry）' : '页面探测（events.mjs）', timeoutSec: probeTimeout, stallSec: 240, okCodes: [0, 3, 4] });
+    if (r?.code === 3) {
+      const text = `${r.stderr || ''}\n${r.stdout || ''}`;
+      const lines = text.trim().split('\n').map(s => s.trim()).filter(Boolean);
+      const detail = lines.find(l => l.startsWith('错误')) || lines[0] || '页面探测环境不满足';
+      ctx.fail(3, /software|软件/i.test(text) ? 'software-render' : 'probe-env', detail,
+        'macOS 设 BEIMING_ANGLE=metal、Windows / Linux RTX 设 BEIMING_ANGLE=vulkan；只在 CI 冒烟时加 --gpu software-ok');
+    }
     let p;
     try { p = JSON.parse(fs.readFileSync(pf, 'utf8')); } catch { ctx.fail(1, 'probe-missing', '页面探测没有写出结果（events.mjs 中途退出）', `看 ${ctx.relLog('probe')}`); }
     if (p.problems?.length) ctx.fail(4, 'page-contract', `页面约定不满足：${p.problems.join('；')}`, '页面要设 window.DUR（有限正数）、window.render(t)（函数）并在资源就绪后置 window.READY = true（附录 C5）');
@@ -369,7 +378,7 @@ async function offscreenVideo(ctx) {
 // 页面视频和三份 QA 记录的代码输入。离线判定、报告与预览服务各自独立更新。
 const PAGE_VIDEO_FILES = [
   'page.mjs', 'video.mjs',
-  ...['chunks', 'command', 'errors', 'ffmpeg', 'film', 'gpu', 'inject', 'lock', 'mux', 'profiles',
+  ...['chunks', 'command', 'errors', 'ffmpeg', 'film', 'gpu', 'inject', 'lock', 'mux', 'patch-check', 'profiles',
     'record', 'server', 'slots', 'yuv', 'analysis-size', 'page-probe', 'page-qa', 'plate-edges', 'png',
     'qa-error', 'qa-process', 'qa-profiles', 'text-samples', 'video-stream-hash', 'visual-telemetry'].map(name => `lib/${name}.mjs`),
   'lib/qa-profiles.builtin.json', '../production/profiles.json', '../production/timeline.js',

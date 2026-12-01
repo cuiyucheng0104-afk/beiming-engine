@@ -14,6 +14,7 @@ from engine.audio import _env
 
 PROBE = r'''
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -25,6 +26,32 @@ child_code = 'print("child-ready", flush=True); print(input())'
 command = [sys.executable, '-c', child_code]
 child = None
 round_no = 0
+wake_r, wake_w = os.pipe()
+os.set_blocking(wake_r, False)
+os.set_blocking(wake_w, False)
+prev_wakeup_fd = signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+stdin_fd = sys.stdin.fileno()
+stdin_buf = bytearray()
+
+
+def read_control_line():
+    while b'\n' not in stdin_buf:
+        ready, _, _ = select.select((stdin_fd, wake_r), (), ())
+        if wake_r in ready:
+            try:
+                while os.read(wake_r, 64):
+                    pass
+            except BlockingIOError:
+                pass
+        if stdin_fd in ready:
+            chunk = os.read(stdin_fd, 64)
+            if not chunk:
+                return ''
+            stdin_buf.extend(chunk)
+    nl = stdin_buf.index(b'\n') + 1
+    line = bytes(stdin_buf[:nl])
+    del stdin_buf[:nl]
+    return line.decode()
 
 
 def checkpoint():
@@ -33,7 +60,7 @@ def checkpoint():
     want = f'go-{round_no}\n'      # 取消可能打断上一次握手：跳过它留下的旧行，恢复逐轮同步
     round_no += 1
     while True:
-        line = sys.stdin.readline()
+        line = read_control_line()
         assert line, '父进程提前退出'
         if line == want:
             return
@@ -102,6 +129,9 @@ try:
         raise
     seal()
 finally:
+    signal.set_wakeup_fd(prev_wakeup_fd)
+    os.close(wake_r)
+    os.close(wake_w)
     if child is not None and child.returncode is None:
         with child:
             child.kill()

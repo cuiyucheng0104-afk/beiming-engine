@@ -8,6 +8,8 @@
 import { spawn, spawnSync } from 'node:child_process';
 
 const active = new Map();
+const KILL_CONFIRM_INTERVAL_MS = 10;
+const KILL_CONFIRM_MAX_CHECKS = 200;
 
 function isGroupAlive(pid) {
   if (!pid || process.platform === 'win32') return false;
@@ -59,11 +61,23 @@ export function runTool(cmd, args, { cwd, timeoutMs = 10 * 60 * 1000, killGraceM
       killTree(child, 'SIGTERM');
       if (process.platform !== 'win32' && isGroupAlive(child.pid)) {
         clearKillTimer();
-        // 保持事件循环存活，确保父进程先退出关闭管道时仍能等到宽限期满并向存活进程组发出 SIGKILL
+        const confirmGroupExit = (remainingChecks) => {
+          if (!isGroupAlive(child.pid) || remainingChecks <= 0) {
+            killTimer = null;
+            active.delete(child);
+            return;
+          }
+          killTimer = setTimeout(() => confirmGroupExit(remainingChecks - 1), KILL_CONFIRM_INTERVAL_MS);
+        };
+        // 保持事件循环存活：宽限期满发出 SIGKILL 后，继续等到内核完成进程组回收再释放事件循环
         killTimer = setTimeout(() => {
           killTimer = null;
-          active.delete(child);
           killTree(child, 'SIGKILL');
+          if (isGroupAlive(child.pid)) {
+            killTimer = setTimeout(() => confirmGroupExit(KILL_CONFIRM_MAX_CHECKS), KILL_CONFIRM_INTERVAL_MS);
+          } else {
+            active.delete(child);
+          }
         }, killGraceMs);
       }
     };

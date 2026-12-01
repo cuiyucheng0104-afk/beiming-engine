@@ -1,6 +1,7 @@
 """由 test_audio_env 在自有子进程运行。控制行与回执走专用管道，和 CLI 输出分开。"""
 import errno
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -21,6 +22,12 @@ child = None
 sent = []
 callbacks = []
 life_r, life_w = os.pipe()
+wake_r, wake_w = os.pipe()
+os.set_blocking(wake_r, False)
+os.set_blocking(wake_w, False)
+prev_wakeup_fd = signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+stdin_fd = sys.stdin.fileno()
+stdin_buf = bytearray()
 log = []       # (毫秒, 内容)：检查点、控制令牌与处理器收件，按发生顺序
 managed = {}   # 受管调用（main）的进入与返回
 
@@ -53,13 +60,29 @@ def checkpoint(name):
         return
     sequence += 1
     phase = f'{sequence} {name}'
-    event('ready ' + phase)
     log.append((elapsed(), f'ready {phase}'))
+    # 用 set_wakeup_fd 自管道 + C 级 select 等控制行，且发完 ready 后循环内不再调 Python 函数：
+    # 1) 信号在 write(ready) 后、进入阻塞读之前到达时，自管道立即就绪唤醒 select，消除读阻塞死锁；
+    # 2) 不在等信号窗口触发 sys.settrace 的 Python 调用事件，避免信号在追踪函数内抛 SystemExit 被自动卸载。
+    os.write(channel, ('ready ' + phase + '\n').encode())
     while True:
-        line = sys.stdin.readline()
-        if not line:
-            diagnose('控制管道提前关闭')
-            raise AssertionError('控制管道提前关闭')
+        while b'\n' not in stdin_buf:
+            ready, _, _ = select.select((stdin_fd, wake_r), (), ())
+            if wake_r in ready:
+                try:
+                    while os.read(wake_r, 64):
+                        pass
+                except BlockingIOError:
+                    pass
+            if stdin_fd in ready:
+                chunk = os.read(stdin_fd, 64)
+                if not chunk:
+                    diagnose('控制管道提前关闭')
+                    raise AssertionError('控制管道提前关闭')
+                stdin_buf.extend(chunk)
+        nl = stdin_buf.index(b'\n') + 1
+        line = bytes(stdin_buf[:nl]).decode()
+        del stdin_buf[:nl]
         token = int(line)
         log.append((elapsed(), f'token {token}'))
         if token == sequence:
@@ -186,7 +209,9 @@ os.kill = observed_kill
 _env.kill_tree = observed_tree
 _cli._lib._Context.run_cleanups = observed_callbacks
 def unwind(frame, event_name, arg):
-    if event_name == 'exception' and frame.f_code is _env.run.__code__ and isinstance(arg[1], (SystemExit, _cli._lib._Terminated)):
+    if frame.f_code is not _env.run.__code__:
+        return None
+    if event_name == 'exception' and isinstance(arg[1], (SystemExit, _cli._lib._Terminated)):
         checkpoint('unwind')
     return unwind
 
@@ -232,4 +257,7 @@ try:
     event(f'result {code} {child.returncode if child else None} {sent} {callbacks}')
     sys.exit(code)
 finally:
+    signal.set_wakeup_fd(prev_wakeup_fd)
+    os.close(wake_r)
+    os.close(wake_w)
     os.close(life_r)
