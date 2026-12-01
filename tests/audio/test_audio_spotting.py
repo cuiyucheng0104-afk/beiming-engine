@@ -17,6 +17,8 @@ from engine.audio import dsp as D
 from engine.audio import editorial as ED
 from engine.audio import spotting as SP
 
+BEIMING_TEST_SERIAL = 'spot_from_video 的耗时断言（< 1.5 秒）要独占处理器：分片并发时不进并发分片，最后单独跑'
+
 
 class AudioSpottingTests(unittest.TestCase):
     @classmethod
