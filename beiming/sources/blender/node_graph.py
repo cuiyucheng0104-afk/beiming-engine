@@ -93,14 +93,16 @@ def convert(value, frm, to):
     return (value[0] + value[1] + value[2]) / 3
 
 
-def build_graph(material, shader, caps):
+def build_graph(material, shader, caps, scales=(1.0,)):
     """返回 (graph, params, uses_object)：graph 是 {nodes, outputs}，Principled 上没有接到节点的输入时是 None；
     params 是接了线、却经转接点、静音节点或节点组直通到常数的那几项参数；uses_object 表示图里用了物体坐标。
+    scales 是用这个材质的网格预乘进顶点的缩放（导出器把实例矩阵缩放的立方根乘进顶点），物体坐标要把它除回去。
     超出能力表或规模上限、或写出的图会和 Cycles 渲得不一样时抛 GraphError。
 
-    连线的来源记成 ('link', 连线, 核心看到的类型 tl, Blender 在这一处的类型 tc)。每经过一处插口（转接点、组接口、
-    静音直通）都照 Cycles 做一次类型转换；核心只在最后的下游输入上从 tl 直接转一次，两者不等时插一个恒等的节点
-    把中间的类型落实下来（见 hop）。"""
+    向量的坐标系：Blender 里算出的向量（物体坐标、常数）在 Blender 的轴上；核心的倒角、凹凸算出的法线在北冥的世界坐标
+    （Y 朝上）里，连线上记 frame='core'，只许接原理化 BSDF 的 Normal；Blender 轴上的向量接 Normal 时补一次换轴。
+
+    来源记成 ('const', 值, 类型) 或 ('link', 连线, 坐标系)。"""
     by_blender = {e.get('blender'): (t, e) for t, e in caps['nodes'].items()}
     limits = caps['limits']
     nodes, ids, active, walking, synthetic = [], {}, set(), set(), {}
@@ -134,48 +136,25 @@ def build_graph(material, shader, caps):
             synthetic[key] = {'node': record['id'], 'output': output}
         return synthetic[key]
 
-    def materialize(r, to):
-        """把连线落实成 to 类型的一个恒等节点的输出，核心之后的转换就从 to 起算"""
-        link = r[1]
-        base = f'{link["node"]}.{link["output"]}'
-        if to == 'float':
-            make = lambda: ({'id': f'{base}#float', 'type': 'math', 'operation': 'add', 'clamp': False,
-                             'inputs': {'a': link, 'b': 0.0, 'c': 0.0}}, 'value')
-        elif to == 'vector':
-            make = lambda: ({'id': f'{base}#vector', 'type': 'vector_math', 'operation': 'multiply',
-                             'inputs': {'a': link, 'b': [1.0, 1.0, 1.0]}}, 'vector')
-        else:
-            make = lambda: ({'id': f'{base}#color', 'type': 'mix', 'blend': 'mix', 'clamp': False,
-                             'inputs': {'fac': 0.0, 'color1': link, 'color2': [0.0, 0.0, 0.0]}}, 'color')
-        return ('link', synth((base, to), make), to, to)
+    def at(r, to):
+        """来源 r 接到 to 类型的输入上。常数在这里照 Cycles 的规则换好；连线由核心在下游输入上从源头的类型换，
+        与 Cycles 一致：Blender 展开节点组、删掉转接点和静音节点时把下游直接接到源头的输出上，中间插口的类型不参与转换
+        （实渲对照 d1、d2、d3）"""
+        return ('const', convert(r[1], r[2], to), to) if r[0] == 'const' else r
 
-    def hop(r, to):
-        """来源 r 经过一处 to 类型的插口"""
-        if r is DANGLING:
-            return r
-        if r[0] == 'const':
-            return ('const', convert(r[1], r[2], to), to)
-        _, link, tl, tc = r
-        if to == tc:
-            return r
-        if to == 'float':
-            # 颜色与向量换成浮点的规则不同：Blender 在这里从 tc 换，核心在下游从 tl 换
-            if tl not in ('float', tc):
-                r = materialize(r, tc)
-        elif tc == 'float' and tl != 'float':
-            # 先换成浮点再换回来，值已经不是原来的颜色或向量：把那个浮点落实下来
-            r = materialize(r, 'float')
-        return ('link', r[1], r[2], to)
+    def refuse_core(r, where=None):
+        if r[0] == 'link' and r[2] == 'core':
+            fail('unsupported', f'{r[1]["node"]} 算出的法线在核心的世界坐标里，只能接原理化 BSDF 的 Normal', where)
 
     def source(socket, path, keep=False):
-        """输入插口的来源，已换成这个插口的类型。没接线时取这个插口的常数；keep 时（转接点、静音直通的那个输入）
+        """输入插口的来源。没接线时取这个插口的常数（类型是这个插口的）；keep 时（转接点、静音直通的那个输入）
         交回 DANGLING，由下游第一个真正的输入当作自己没接线（Blender 展开节点树时删掉这条悬空的连线）"""
         if not socket.is_linked:
             return DANGLING if keep else ('const', _constant(socket), socket_type(socket, path))
         links = list(socket.links)
         if len(links) != 1 or not links[0].is_valid or links[0].is_muted:
             fail('unsupported', f'{socket.name} 的连线无效或被静音', node_id(path, socket.node))
-        r = hop(output(links[0].from_node, links[0].from_socket, path), socket_type(socket, path))
+        r = output(links[0].from_node, links[0].from_socket, path)
         if r is DANGLING and not keep:
             return ('const', _constant(socket), socket_type(socket, path))
         return r
@@ -187,7 +166,7 @@ def build_graph(material, shader, caps):
             if key in walking:
                 fail('unsupported', '连线成环', node_id(path, node))
             walking.add(key)
-            r = hop(structural(node, socket, path), socket_type(socket, path))
+            r = structural(node, socket, path)
             walking.discard(key)
             return r
         return real(node, socket, path)
@@ -231,16 +210,18 @@ def build_graph(material, shader, caps):
             active.add(key)
             emit(node, ntype, entry, path, where)
             active.discard(key)
-        t = entry['outputs'][name]['type']
         link = {'node': ids[key], 'output': name}
         if ntype == 'texture_coordinate':
-            # 场景包的网格是换成 Y 朝上之后的坐标（北冥 (x, y, z) = Blender (x, z, -y)），核心的物体坐标跟着它；
-            # 绕 X 转 90 度把轴换回 Blender 的物体空间。网格不带缩放（导出器给用物体坐标的网格不预乘缩放）
+            # 场景包的网格顶点是 s·A·p：p 是 Blender 物体空间的点，A 把轴换成 Y 朝上（(x, y, z) → (x, z, -y)），s 是导出器
+            # 预乘进顶点的缩放。核心的物体坐标取的就是它；补一个 Mapping：先乘 1/s，再绕 X 转 90 度（A 的逆）换回 p
+            if len(set(scales)) != 1:
+                fail('unsupported', f'材质用在预乘缩放不同的网格上（{sorted(set(scales))}），一个 Mapping 补不回物体坐标', where)
+            inv = 1.0 / scales[0]
             link = synth((key, 'axes'), lambda: ({'id': f'{where}#blender-axes', 'type': 'mapping', 'vectorType': 'point',
                                                   'inputs': {'vector': link, 'location': [0.0, 0.0, 0.0],
-                                                             'rotation': [math.pi / 2, 0.0, 0.0], 'scale': [1.0, 1.0, 1.0]}},
+                                                             'rotation': [math.pi / 2, 0.0, 0.0], 'scale': [inv, inv, inv]}},
                                                  'vector'))
-        return ('link', link, t, t)
+        return ('link', link, 'core' if ntype in ('bump', 'bevel') else 'blender')
 
     def kind_of(node, where):
         hit = by_blender.get(node.bl_idname)
@@ -268,9 +249,12 @@ def build_graph(material, shader, caps):
                 fail('unsupported', f'{socket.name} 接了线，{only or "能力表里没有这个输入"}', where)
             if name is None:
                 continue
-            if ntype == 'noise_texture' and name == 'vector' and not socket.is_linked:
+            got = source(socket, path, keep=ntype == 'noise_texture' and name == 'vector')
+            if got is DANGLING or (ntype == 'noise_texture' and name == 'vector' and not socket.is_linked):
+                # 没接线或接到悬空的转接点、静音直通：Blender 取生成坐标，契约写不出
                 fail('unsupported', '向量输入没接线时 Blender 取生成坐标，契约写不出', where)
-            got = hop(source(socket, path), entry['inputs'][name])
+            got = at(got, entry['inputs'][name])
+            refuse_core(got, where)
             inputs[name] = got[1]
         missing = set(entry['inputs']) - set(inputs)
         if missing:
@@ -291,17 +275,28 @@ def build_graph(material, shader, caps):
         got = source(socket, (), keep=True)
         if got is DANGLING:
             continue  # 悬空的直通：等于没接线，取 params 里插口自己的值，法线取着色法线
-        got = hop(got, caps['outputs'][key]['type'])
-        if got[0] == 'link':
-            graph_outputs[key] = got[1]
-        elif key == 'normal':
-            # 经节点组等直通到常数的法线：Cycles 照这个常数算，用一个恒等节点写出来
-            value = got[1]
+        got = at(got, caps['outputs'][key]['type'])
+        if key != 'normal':
+            refuse_core(got)
+            if got[0] == 'link':
+                graph_outputs[key] = got[1]
+            else:
+                params[key] = got[1]
+        elif got[0] == 'const':
+            # 经节点组等直通到常数的法线：Cycles 当成 Blender 世界坐标里的方向；换到 Y 朝上，用一个恒等节点写出来
+            x, y, z = got[1]
             graph_outputs[key] = synth(('normal',), lambda: ({'id': 'Principled Normal#constant', 'type': 'vector_math',
-                                                              'operation': 'multiply', 'inputs': {'a': value, 'b': [1.0, 1.0, 1.0]}},
+                                                              'operation': 'multiply', 'inputs': {'a': [x, z, 0.0 - y], 'b': [1.0, 1.0, 1.0]}},
                                                              'vector'))
+        elif got[2] == 'blender':
+            # Blender 轴上算出的向量当法线：绕 X 转 -90 度换到 Y 朝上
+            link = got[1]
+            graph_outputs[key] = synth(('normal', 'axes'), lambda: ({'id': 'Principled Normal#core-axes', 'type': 'mapping', 'vectorType': 'point',
+                                                                    'inputs': {'vector': link, 'location': [0.0, 0.0, 0.0],
+                                                                               'rotation': [-math.pi / 2, 0.0, 0.0], 'scale': [1.0, 1.0, 1.0]}},
+                                                                   'vector'))
         else:
-            params[key] = got[1]
+            graph_outputs[key] = got[1]
     if not graph_outputs:
         return None, params, False
     depth = longest_chain(nodes)

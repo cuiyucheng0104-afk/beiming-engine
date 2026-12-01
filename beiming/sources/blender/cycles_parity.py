@@ -1,0 +1,326 @@
+"""节点图导出的实渲对照：同一个场景用 Cycles 渲一张，导出场景包再用核心渲一张，比物体表面的漫反射颜色与法线。
+
+在 Blender 里跑：blender -b --factory-startup --python cycles_parity.py -- <配置 JSON>
+配置：{"core": 核心渲染程序, "presets": 预设目录, "out": 工作目录, "cases": [要跑的情形名，省略时全跑]}
+每个情形一个场景：Cycles 出漫反射颜色、降噪法线、物体编号三个通道；核心出 diffuseColor、denoiseNormal、objectId。
+两边都取「编号是 1、上下左右一圈也都是 1」的像素，比均值与逐像素的差。导出报错时记下错误码与信息，不渲核心。
+结果一行 JSON 打在 stdout，前缀 PARITY。
+"""
+import contextlib
+import importlib.util
+import json
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import bpy
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+_spec = importlib.util.spec_from_file_location('beiming_parity_export_pack', HERE / 'export_pack.py')
+EXPORT = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(EXPORT)
+SIZE = 96
+SPP = 64
+
+
+def fresh():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.engine = 'CYCLES'
+    scene.cycles.device = 'CPU'
+    scene.cycles.samples = SPP
+    scene.cycles.use_denoising = False
+    scene.render.resolution_x = scene.render.resolution_y = SIZE
+    scene.render.resolution_percentage = 100
+    world = bpy.data.worlds.new('world')
+    world.use_nodes = True
+    scene.world = world
+    cam = bpy.data.objects.new('cam', bpy.data.cameras.new('cam'))
+    scene.collection.objects.link(cam)
+    cam.location = (0, -6, 0)
+    cam.rotation_euler = (math.pi / 2, 0, 0)
+    scene.camera = cam
+    lamp = bpy.data.objects.new('lamp', bpy.data.lights.new('lamp', 'POINT'))
+    scene.collection.objects.link(lamp)
+    lamp.location = (2, -4, 3)
+    return scene
+
+
+def material(name):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    t = m.node_tree
+    return m, t, next(n for n in t.nodes if n.type == 'BSDF_PRINCIPLED')
+
+
+def cube(scene, m, location=(0, 0, 0), rotation=(0, 0, 0), scale=(1, 1, 1), unit=False, name='body'):
+    """unit：网格挪到 [0, 1]³，物体坐标直接当颜色看"""
+    mesh = bpy.data.meshes.new(name)
+    v = [(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+    if unit:
+        v = [((x + 1) / 2, (y + 1) / 2, (z + 1) / 2) for x, y, z in v]
+    faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    mesh.from_pydata(v, [], faces)
+    mesh.materials.append(m)
+    obj = bpy.data.objects.new(name, mesh)
+    scene.collection.objects.link(obj)
+    obj.location, obj.rotation_euler, obj.scale = location, rotation, scale
+    obj.pass_index = 1
+    return obj
+
+
+def ramp(t, a=(1, 0, 0, 1), b=(0, 0, 1, 1)):
+    r = t.nodes.new('ShaderNodeValToRGB')
+    r.color_ramp.elements[0].color, r.color_ramp.elements[1].color = a, b
+    return r
+
+
+def object_coords(t):
+    return t.nodes.new('ShaderNodeTexCoord').outputs['Object']
+
+
+def float_group(name):
+    """一个浮点接口的节点组：输入直通到输出"""
+    g = bpy.data.node_groups.new(name, 'ShaderNodeTree')
+    g.interface.new_socket('In', in_out='INPUT', socket_type='NodeSocketFloat')
+    g.interface.new_socket('Out', in_out='OUTPUT', socket_type='NodeSocketFloat')
+    gi, go = g.nodes.new('NodeGroupInput'), g.nodes.new('NodeGroupOutput')
+    g.links.new(gi.outputs[0], go.inputs[0])
+    return g
+
+
+def red_blue(t):
+    """沿物体坐标变化的红到蓝：浮点接口两头的颜色差得很远"""
+    r = ramp(t)
+    sep = t.nodes.new('ShaderNodeVectorMath')
+    sep.operation = 'LENGTH'
+    t.links.new(object_coords(t), sep.inputs[0])
+    t.links.new(sep.outputs['Value'], r.inputs['Fac'])
+    return r
+
+
+def case_cal(scene):
+    m, t, b = material('cal')
+    b.inputs['Base Color'].default_value = (0.6, 0.3, 0.15, 1)
+    cube(scene, m, rotation=(0.4, 0.3, 0.9))
+
+
+def case_a1(scene):
+    m, t, b = material('a1')
+    t.links.new(object_coords(t), b.inputs['Base Color'])
+    cube(scene, m, location=(0.3, 0.2, -0.1), rotation=(0.4, 0.3, 0.9), scale=(1.6, 0.8, 1.2), unit=True)
+
+
+def case_a2(scene):
+    m, t, b = material('a2')
+    t.links.new(object_coords(t), b.inputs['Base Color'])
+    parent = bpy.data.objects.new('rig', None)
+    scene.collection.objects.link(parent)
+    parent.scale, parent.rotation_euler, parent.location = (1.5, 0.7, 1.0), (0.2, 0.5, 0.1), (-0.4, 0, -0.5)
+    child = cube(scene, m, rotation=(0.1, 0.6, 0.3), scale=(1, 1.3, 1), unit=True)
+    child.parent = parent
+
+
+def case_b(scene):
+    m, t, b = material('b')
+    mp = t.nodes.new('ShaderNodeMapping')
+    mp.inputs['Scale'].default_value = (3, 3, 3)
+    mp.inputs['Rotation'].default_value = (0, 0, 0.5)
+    nz = t.nodes.new('ShaderNodeTexNoise')
+    nz.inputs['Scale'].default_value = 2
+    r = ramp(t)
+    t.links.new(object_coords(t), mp.inputs['Vector'])
+    t.links.new(mp.outputs['Vector'], nz.inputs['Vector'])
+    t.links.new(nz.outputs['Fac'], r.inputs['Fac'])
+    t.links.new(r.outputs['Color'], b.inputs['Base Color'])
+    cube(scene, m, rotation=(0.4, 0.3, 0.9), scale=(1.6, 0.8, 1.2))
+
+
+def case_c(scene, scale=(1.6, 0.8, 1.2), name='c'):
+    m, t, b = material(name)
+    nz = t.nodes.new('ShaderNodeTexNoise')
+    nz.inputs['Scale'].default_value = 3
+    bump = t.nodes.new('ShaderNodeBump')
+    bump.inputs['Strength'].default_value = 1
+    bump.inputs['Distance'].default_value = 0.3
+    t.links.new(object_coords(t), nz.inputs['Vector'])
+    t.links.new(nz.outputs['Fac'], bump.inputs['Height'])
+    t.links.new(bump.outputs['Normal'], b.inputs['Normal'])
+    cube(scene, m, rotation=(0.4, 0.3, 0.9), scale=scale)
+
+
+def case_c0(scene):
+    """c 的对照：同样的凹凸、不缩放，量核心自己的凹凸偏导与 Cycles 差多少"""
+    case_c(scene, (1, 1, 1), 'c0')
+
+
+def case_b0(scene):
+    """c0 的不凹凸底子"""
+    m, t, b = material('b0')
+    cube(scene, m, rotation=(0.4, 0.3, 0.9))
+
+
+def case_d1(scene):
+    m, t, b = material('d1')
+    g = t.nodes.new('ShaderNodeGroup')
+    g.node_tree = float_group('gray')
+    t.links.new(red_blue(t).outputs['Color'], g.inputs[0])
+    t.links.new(g.outputs[0], b.inputs['Base Color'])
+    cube(scene, m, rotation=(0.4, 0.3, 0.9), unit=True)
+
+
+def case_d2(scene):
+    m, t, b = material('d2')
+    rr = t.nodes.new('NodeReroute')
+    rr.socket_idname = 'NodeSocketFloat'
+    t.links.new(red_blue(t).outputs['Color'], rr.inputs[0])
+    t.links.new(rr.outputs[0], b.inputs['Base Color'])
+    cube(scene, m, rotation=(0.4, 0.3, 0.9), unit=True)
+
+
+def case_d3(scene):
+    m, t, b = material('d3')
+    q = t.nodes.new('ShaderNodeMath')
+    q.mute = True
+    t.links.new(red_blue(t).outputs['Color'], q.inputs[0])
+    t.links.new(q.outputs[0], b.inputs['Base Color'])
+    cube(scene, m, rotation=(0.4, 0.3, 0.9), unit=True)
+
+
+def case_e(scene):
+    m, t, b = material('e')
+    b.inputs['Base Color'].default_value = (0.2, 0.7, 0.3, 1)
+    q = t.nodes.new('ShaderNodeMath')
+    q.mute = True
+    q.inputs[0].default_value = 0.9
+    t.links.new(q.outputs[0], b.inputs['Base Color'])
+    cube(scene, m, rotation=(0.4, 0.3, 0.9))
+
+
+def case_f(scene):
+    m, t, b = material('f')
+    rr = t.nodes.new('NodeReroute')
+    rr.socket_idname = 'NodeSocketVector'
+    nz = t.nodes.new('ShaderNodeTexNoise')
+    nz.inputs['Scale'].default_value = 3
+    r = ramp(t)
+    t.links.new(rr.outputs[0], nz.inputs['Vector'])
+    t.links.new(nz.outputs['Fac'], r.inputs['Fac'])
+    t.links.new(r.outputs['Color'], b.inputs['Base Color'])
+    cube(scene, m, rotation=(0.4, 0.3, 0.9))
+
+
+def case_g(scene):
+    m, t, b = material('g')
+    g = bpy.data.node_groups.new('flat', 'ShaderNodeTree')
+    out = g.interface.new_socket('N', in_out='OUTPUT', socket_type='NodeSocketVector')
+    out.default_value = (0, 0, 1)
+    g.nodes.new('NodeGroupOutput')
+    node = t.nodes.new('ShaderNodeGroup')
+    node.node_tree = g
+    node.outputs[0].default_value = (0, 0, 1)
+    g.nodes[0].inputs[0].default_value = (0, 0, 1)
+    t.links.new(node.outputs[0], b.inputs['Normal'])
+    cube(scene, m, rotation=(0.4, 0.3, 0.9))
+
+
+CASES = {k[5:]: v for k, v in globals().items() if k.startswith('case_')}
+
+
+def cycles(scene, path):
+    import OpenImageIO as oiio
+    layer = scene.view_layers[0]
+    layer.use_pass_diffuse_color = layer.use_pass_object_index = True
+    layer.cycles.denoising_store_passes = True
+    settings = scene.render.image_settings
+    if hasattr(settings, 'media_type'):
+        settings.media_type = 'MULTI_LAYER_IMAGE'
+    scene.render.use_compositing = False
+    scene.cycles.use_adaptive_sampling = False
+    settings.file_format = 'OPEN_EXR_MULTILAYER'
+    scene.render.image_settings.color_depth = '32'
+    scene.render.filepath = str(path)
+    bpy.ops.render.render(write_still=True)
+    inp = oiio.ImageInput.open(str(path) + '.exr')
+    channels, sub = {}, 0
+    while inp.seek_subimage(sub, 0):
+        spec = inp.spec()
+        pixels = inp.read_image(sub, 0, 0, spec.nchannels, oiio.FLOAT)
+        for i, ch in enumerate(spec.channelnames):
+            channels[ch] = pixels[:, :, i]
+        sub += 1
+    inp.close()
+
+    def pick(*names):
+        return np.stack([next(v for k, v in channels.items() if k.endswith(n)) for n in names], axis=-1)
+    index = next(v for k, v in channels.items() if k.endswith(('IndexOB.X', 'Object Index.X')))
+    return pick(('DiffCol.R', 'Diffuse Color.R'), ('DiffCol.G', 'Diffuse Color.G'), ('DiffCol.B', 'Diffuse Color.B')), pick('Denoising Normal.X', 'Denoising Normal.Y', 'Denoising Normal.Z'), np.rint(index).astype(np.int64)
+
+
+def core(config, pack, out):
+    passes = out / 'passes'
+    cmd = [config['core'], 'render-pack', str(pack), '-o', str(out / 'core.png'), '--frame', '0', '--spp', str(SPP),
+           '--width', str(SIZE), '--height', str(SIZE), '--no-denoise', '--passes', str(passes), '--light-paths',
+           '--presets', config['presets']]
+    run = subprocess.run(cmd, capture_output=True, text=True)
+    if run.returncode:
+        raise RuntimeError(f'core-render 退出 {run.returncode}：{run.stderr[-2000:]}')
+    read = lambda name, k, dtype='<f4': np.fromfile(passes / name, dtype=dtype).reshape(SIZE, SIZE, k)
+    # 法线比降噪用的那一份：两边都是着色法线（含凹凸与节点图接的法线）换到相机空间，照 Cycles 的降噪特征
+    return read('diffuseColor.f32', 3), read('denoiseNormal.f32', 3), read('objectId.u32', 1, '<u4')[..., 0].astype(np.int64)
+
+
+def inner(mask):
+    m = mask.copy()
+    for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        m &= np.roll(mask, (dy, dx), axis=(0, 1))
+    m[0, :] = m[-1, :] = m[:, 0] = m[:, -1] = False
+    return m
+
+
+def compare(a, b, mask):
+    d = np.abs(a[mask] - b[mask])
+    return {'cycles': a[mask].mean(axis=0).round(4).tolist(), 'core': b[mask].mean(axis=0).round(4).tolist(),
+            'cyclesStd': a[mask].std(axis=0).round(4).tolist(), 'meanAbs': round(float(d.mean()), 5), 'p95Abs': round(float(np.percentile(d, 95)), 5)}
+
+
+@contextlib.contextmanager
+def pose(_frame):
+    yield
+
+
+def run_case(name, config):
+    out = Path(config['out']) / name
+    out.mkdir(parents=True, exist_ok=True)
+    scene = fresh()
+    CASES[name](scene)
+    c_color, c_normal, c_id = cycles(scene, out / 'cycles')
+    meshes = [o for o in scene.objects if o.type == 'MESH']
+    entities = [{'name': o.name, 'id': 1, 'class': 'part', '_roots': [o.name]} for o in meshes[:1]]
+    job = {'outDir': str(out / 'pack'), 'frames': [0], 'packId': 'pack:parity@1', 'label': name, 'sourceSha256': '0' * 64}
+    result = {'case': name, 'pixels': int(inner(c_id == 1).sum()), 'cyclesStd': None}
+    mask = inner(c_id == 1)
+    result['cyclesColorStd'] = c_color[mask].std(axis=0).round(4).tolist()
+    try:
+        EXPORT.export_scene_pack(scene, entities, job, pose)
+    except EXPORT.GraphError as e:
+        result['export'] = {'code': e.code, 'message': str(e)}
+        return result
+    k_color, k_normal, k_id = core(config, out / 'pack', out)
+    mask = inner(c_id == 1) & inner(k_id == 1)
+    np.savez(out / 'layers.npz', cycles_color=c_color, cycles_normal=c_normal, core_color=k_color, core_normal=k_normal, mask=mask)
+    result.update(pixels=int(mask.sum()), color=compare(c_color, k_color, mask), normal=compare(c_normal, k_normal, mask))
+    return result
+
+
+def main():
+    config = json.loads(sys.argv[sys.argv.index('--') + 1])
+    names = config.get('cases') or list(CASES)
+    print('PARITY' + json.dumps([run_case(n, config) for n in names], ensure_ascii=False), flush=True)
+
+
+if __name__ == '__main__':
+    main()

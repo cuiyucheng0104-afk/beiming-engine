@@ -109,7 +109,8 @@ def principled_defaults():
         bpy.data.materials.remove(material)
 
 
-def material_entry(material, defaults):
+def material_entry(material, defaults, scales=(1.0,)):
+    """scales：用这个材质的网格预乘进顶点的缩放（static_geometry），物体坐标的补偿要用"""
     tree = material.node_tree
     if not tree or not material.use_nodes:
         raise ValueError(f'{material.name} 没有 Principled BSDF 节点树')
@@ -129,7 +130,7 @@ def material_entry(material, defaults):
         if not linked:
             raise
         # 不是「倒角加勾线」那条固定链：整棵树改写成节点图（graph 与 pattern 不同时出现）
-        graph, folded, uses_object = NODE_GRAPH.build_graph(material.name, shader, CAPS)
+        graph, folded, uses_object = NODE_GRAPH.build_graph(material.name, shader, CAPS, scales)
         pattern, mix, params = [], {}, {}
         # 节点图接走的参数照样在 params 里写一个值（契约 3.5 的必填项），取插口上留着的常数
         for name, key in [('Base Color', 'baseColor'), ('Metallic', 'metallic'), ('Roughness', 'roughness')]:
@@ -404,7 +405,7 @@ def geometry_signature(mesh):
     return digest.digest()
 
 
-def static_geometry(scene, dg, entities, repaired, object_space=lambda material: False):
+def static_geometry(scene, dg, entities, repaired):
     owners = {obj: entity for entity in entities for obj in entity['_roots']}
     for obj in scene.objects:
         if not obj.hide_render and (obj.is_instancer or obj.type in ('CURVE', 'SURFACE', 'META', 'FONT', 'CURVES', 'POINTCLOUD', 'VOLUME')):
@@ -428,20 +429,16 @@ def static_geometry(scene, dg, entities, repaired, object_space=lambda material:
     for obj in objects:
         entity = owners[obj.name]
         evaluated = obj.evaluated_get(dg)
+        key = ('object', obj) if obj.modifiers or obj.data.shape_keys else ('data', obj.data)
         # 独立用 Blender 自己的三角形材质槽计数，不从 GLB、实例行或索引数组倒算。
         measured = evaluated.data
         measured.calc_loop_triangles()
         slots = mesh_field(measured.loop_triangles, 'material_index', 1, np.int32)
         used, counts = np.unique(slots, return_counts=True)
-        # 用到物体坐标的网格不预乘缩放：核心按实例矩阵的逆变换取物体坐标，网格要留在 Blender 的物体空间里（只差换轴）
-        unit = any(object_space(evaluated.material_slots[i].material.original) for i in used.tolist()
-                   if i < len(evaluated.material_slots) and evaluated.material_slots[i].material)
-        key = ('object', obj) if obj.modifiers or obj.data.shape_keys else ('data', obj.data)
-        key = (*key, 'unit') if unit else key
         stats['instances'] += len(used)
         stats['instanceTris'] += len(slots)
         if key not in cache:
-            scale = 1.0 if unit else abs(np.linalg.det(np.array(evaluated.matrix_world)[:3, :3])) ** (1 / 3)
+            scale = abs(np.linalg.det(np.array(evaluated.matrix_world)[:3, :3])) ** (1 / 3)
             if not (scale > 0 and math.isfinite(scale)):
                 raise ValueError(f'{entity["name"]} 的实例矩阵行列式为零或非有限')
             part_indices = {}
@@ -473,25 +470,18 @@ def collect(scene, entities, job, pose):
     repaired = dict(face=0, fallbackZ=0)
     with pose(frames[0]):
         dg = bpy.context.evaluated_depsgraph_get()
+        meshes, rows, owners, materials, stats = static_geometry(scene, dg, entities, repaired)
         defaults = principled_defaults()
-        entries_of = {}
-
-        def entry_of(material):
-            if material not in entries_of:
-                entries_of[material] = material_entry(material.evaluated_get(dg), defaults)
-            return entries_of[material]
-
-        def object_space(material):
-            graph = entry_of(material)[0].get('graph')
-            return bool(graph) and any(n['type'] == 'texture_coordinate' for n in graph['nodes'])
-
-        meshes, rows, owners, materials, stats = static_geometry(scene, dg, entities, repaired, object_space)
+        # 每个材质落在哪些预乘进顶点的缩放上：物体坐标的补偿要把它除回去（node_graph 的 build_graph）
+        scales = {}
+        for _obj, scale, _mesh, name, _entity in rows:
+            scales.setdefault(name, set()).add(scale)
         entries, unexported = [], {}
         for name, material in sorted(materials.items()):
             if material is None:
                 entries.append(dict(name=name, closure='surface', params=dict(baseColor=[0.8]*3, metallic=0, roughness=0.5)))
                 continue
-            entry, extra = entry_of(material)
+            entry, extra = material_entry(material.evaluated_get(dg), defaults, sorted(scales[name]))
             entries.append(entry)
             if extra:
                 unexported[name] = extra
@@ -501,7 +491,8 @@ def collect(scene, entities, job, pose):
         world = world_entry(scene)
         guarded = {obj: geometry_signature(obj.evaluated_get(dg).data) for obj in (scene.objects[n] for n in owners)
                    if len(frames) > 1 and (obj.modifiers or obj.data.shape_keys or obj.data.animation_data)}
-        material_state = {m: (e, unexported.get(e['name'], {})) for e in entries if (m := materials[e['name']]) is not None}
+        material_state = {(m, tuple(sorted(scales[e['name']]))): (e, unexported.get(e['name'], {}))
+                          for e in entries if (m := materials[e['name']]) is not None}
 
     signs = {}
     instance_table = np.empty((len(frames), len(rows), 16), dtype='<f4')
@@ -515,7 +506,7 @@ def collect(scene, entities, job, pose):
                     raise ValueError(f'第 {frame} 帧可见网格集合变化，静态实例表无法表示')
                 if any(geometry_signature(o.evaluated_get(dg).data) != signature for o, signature in guarded.items()):
                     raise ValueError(f'第 {frame} 帧出现动态网格，静态 GLB 无法表示')
-                if any(material_entry(m.evaluated_get(dg), defaults) != value for m, value in material_state.items()):
+                if any(material_entry(m.evaluated_get(dg), defaults, s) != value for (m, s), value in material_state.items()):
                     raise ValueError(f'第 {frame} 帧材质变化，静态材质表无法表示')
                 if world_entry(scene) != world or {o for o in scene.objects if o.type == 'LIGHT' and not o.hide_render} != set(lights):
                     raise ValueError(f'第 {frame} 帧世界或可见灯集合变化')

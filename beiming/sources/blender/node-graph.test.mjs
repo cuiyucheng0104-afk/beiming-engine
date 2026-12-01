@@ -151,15 +151,19 @@ test('一棵用到全部已支持节点的树：映射、常数输入、只写 R
     link(ao, 'AO', mr, 'Value'), link(mr, 'Result', mx, 'Fac'), link(rp, 'Color', mx, 'Color1'),
     link(mx, 'Color', b, 'Base Color'),
     link(co, 'Object', vm, 'Vector'), link(vm, 'Value', m, 'Value'), link(cam, 'View Distance', m, 'Value_001'),
-    link(m, 'Value', b, 'Roughness'), link(bv, 'Normal', b, 'Metallic'),
+    link(m, 'Value', b, 'Roughness'),
     link(nz, 'Fac', bp, 'Height'), link(bp, 'Normal', b, 'Normal'), link(co, 'Object', stray, 'Vector'),
-    run('wood', b))[-1])()`);
+    r := run('wood', b),
+    b2 := bsdf(), link(bv, 'Normal', b2, 'Normal'), r2 := run('beveled', b2),
+    {**r, 'bevel': r2})[-1])()`);
   const { graph } = r;
+  assert.deepEqual(r.bevel.graph, { nodes: [{ id: 'bevel', type: 'bevel', samples: 4, inputs: { radius: 0.5 } }],
+    outputs: { normal: { node: 'bevel', output: 'normal' } } });
   assert.ok(graph, JSON.stringify(r));
   const byId = Object.fromEntries(graph.nodes.map((n) => [n.id, n]));
-  assert.deepEqual(Object.keys(byId).sort(), ['ao', 'bevel', 'bump', 'cam', 'co', 'co#blender-axes', 'len', 'map', 'mix', 'noise', 'r', 'ramp', 'step']);
-  assert.deepEqual(new Set(graph.nodes.map((n) => n.type)), new Set(Object.entries(CAPS.nodes).filter(([, e]) => e.status === 'supported').map(([t]) => t)));
-  assert.deepEqual(graph.outputs, { baseColor: { node: 'mix', output: 'color' }, metallic: { node: 'bevel', output: 'normal' },
+  assert.deepEqual(Object.keys(byId).sort(), ['ao', 'bump', 'cam', 'co', 'co#blender-axes', 'len', 'map', 'mix', 'noise', 'r', 'ramp', 'step']);
+  assert.deepEqual(new Set([...graph.nodes.map((n) => n.type), 'bevel']), new Set(Object.entries(CAPS.nodes).filter(([, e]) => e.status === 'supported').map(([t]) => t)));
+  assert.deepEqual(graph.outputs, { baseColor: { node: 'mix', output: 'color' },
     roughness: { node: 'r', output: 'value' }, normal: { node: 'bump', output: 'normal' } });
   assert.equal(r.object, true);
   assert.deepEqual(byId.noise, { id: 'noise', type: 'noise_texture', dimensions: '3d', noiseType: 'fbm', normalize: true,
@@ -178,7 +182,6 @@ test('一棵用到全部已支持节点的树：映射、常数输入、只写 R
   assert.deepEqual(byId.len, { id: 'len', type: 'vector_math', operation: 'length', inputs: { a: { node: 'co#blender-axes', output: 'vector' }, b: [0, 0, 0] } });
   assert.deepEqual(byId.bump, { id: 'bump', type: 'bump', invert: true,
     inputs: { strength: 0.5, distance: 0.5, filterWidth: 0.5, height: { node: 'noise', output: 'fac' } } });
-  assert.deepEqual(byId.bevel, { id: 'bevel', type: 'bevel', samples: 4, inputs: { radius: 0.5 } });
   assert.deepEqual(byId.co, { id: 'co', type: 'texture_coordinate', inputs: {} });
   assert.deepEqual(byId.cam, { id: 'cam', type: 'camera', inputs: {} });
 });
@@ -236,30 +239,56 @@ test('物体坐标先换回 Blender 的轴：Object 直连底色时经过绕 X �
   assert.equal(r.object, true);
 });
 
-test('组接口、转接点、静音直通上的类型转换照 Cycles 落实', { skip: NO_PY }, () => {
+test('组接口、转接点、静音直通不做类型转换：下游直接接源头（Cycles 展开节点树的做法，实渲对照 d1–d3）', { skip: NO_PY }, () => {
   const r = python(`(lambda: (
-    b := bsdf(), ramp := Node('ShaderNodeValToRGB', 'ramp'), nz := Node('ShaderNodeTexNoise', 'noise'), co := Node('ShaderNodeTexCoord', 'co'),
-    link(co, 'Object', nz, 'Vector'),
-    # 色带的颜色经浮点接口的组再接底色：Cycles 先取亮度，再三个分量都取它
+    b := bsdf(), ramp := Node('ShaderNodeValToRGB', 'ramp'), q := Node('ShaderNodeMath', 'q'),
     gin := Node('NodeGroupInput', 'in', outs=[('Socket_0', 'VALUE')]), gout := Node('NodeGroupOutput', 'out', ins=[('Socket_1', 'VALUE')]),
     link(gin, 'Socket_0', gout, 'Socket_1'),
     g := Node('ShaderNodeGroup', 'Gray', ins=[('Socket_0', 'VALUE')], outs=[('Socket_1', 'VALUE')], node_tree=Tree([gin, gout])),
     link(ramp, 'Color', g, 'Socket_0'), link(g, 'Socket_1', b, 'Base Color'),
-    # 色带的颜色经向量类型的转接点再接浮点输入：Cycles 取三个分量的平均，核心直接从颜色换会取亮度
-    rv := Node('NodeReroute', 'rv', rtype='VECTOR'), m := Node('ShaderNodeMath', 'm'),
-    link(ramp, 'Color', rv, 'Input'), link(rv, 'Output', m, 'Value'), link(m, 'Value', b, 'Roughness'),
-    # 噪声的浮点经颜色类型的转接点再接浮点：亮度系数加起来是 1，值不变，不用补节点
-    rc := Node('NodeReroute', 'rc', rtype='RGBA'), m2 := Node('ShaderNodeMath', 'm2'),
-    link(nz, 'Fac', rc, 'Input'), link(rc, 'Output', m2, 'Value'), link(m2, 'Value', b, 'Metallic'),
+    rv := Node('NodeReroute', 'rv', rtype='VALUE'), link(ramp, 'Color', rv, 'Input'), link(rv, 'Output', q, 'Value'),
+    m := Node('ShaderNodeMath', 'muted'), setattr(m, 'mute', True), m.internal_links.append(Link(m.inputs['Value'], m.outputs['Value'])),
+    link(ramp, 'Color', m, 'Value'), link(m, 'Value', b, 'Metallic'), link(q, 'Value', b, 'Roughness'),
+    # 常数照源头插口的类型换：组输出的浮点 0.25 接到底色上是三个 0.25
+    gout2 := Node('NodeGroupOutput', 'out', ins=[('Socket_0', 'VALUE')]), setattr(gout2.inputs['Socket_0'], 'default_value', 0.25),
     run('convert', b))[-1])()`);
-  const byId = Object.fromEntries(r.graph.nodes.map((n) => [n.id, n]));
-  assert.deepEqual(r.graph.outputs.baseColor, { node: 'ramp.color#float', output: 'value' });
-  assert.deepEqual(byId['ramp.color#float'], { id: 'ramp.color#float', type: 'math', operation: 'add', clamp: false,
-    inputs: { a: { node: 'ramp', output: 'color' }, b: 0, c: 0 } });
-  assert.deepEqual(byId.m.inputs.a, { node: 'ramp.color#vector', output: 'vector' });
-  assert.deepEqual(byId['ramp.color#vector'], { id: 'ramp.color#vector', type: 'vector_math', operation: 'multiply',
-    inputs: { a: { node: 'ramp', output: 'color' }, b: [1, 1, 1] } });
-  assert.deepEqual(byId.m2.inputs.a, { node: 'noise', output: 'fac' });
+  assert.deepEqual(r.graph.outputs, { baseColor: { node: 'ramp', output: 'color' }, metallic: { node: 'ramp', output: 'color' },
+    roughness: { node: 'q', output: 'value' } });
+  assert.deepEqual(r.graph.nodes.find((n) => n.id === 'q').inputs.a, { node: 'ramp', output: 'color' });
+  assert.deepEqual(r.graph.nodes.map((n) => n.id).sort(), ['q', 'ramp']);
+});
+
+test('物体坐标的补偿：Mapping 同时换轴并除掉预乘进顶点的缩放；缩放不同的网格共用材质时报不支持', { skip: NO_PY }, () => {
+  const r = python(`(lambda: (b := bsdf(), co := Node('ShaderNodeTexCoord', 'co'), link(co, 'Object', b, 'Base Color'),
+    {'one': run_scaled('s', b, (2.0,)), 'two': run_scaled('s', b, (1.0, 2.0))})[-1])()`,
+  `def run_scaled(material, shader, scales):
+    try:
+        return ng.build_graph(material, shader, CAPS, scales)[0]
+    except ng.GraphError as e:
+        return {'code': e.code, 'message': str(e)}`);
+  assert.deepEqual(r.one.nodes.find((n) => n.id === 'co#blender-axes').inputs.scale, [0.5, 0.5, 0.5]);
+  assert.equal(r.two.code, 'contract.unsupported-input');
+  assert.match(r.two.message, /材质 s 的节点 co：材质用在预乘缩放不同的网格上（\[1\.0, 2\.0\]），一个 Mapping 补不回物体坐标/);
+});
+
+test('法线的坐标系：倒角、凹凸的法线直接接 Normal；Blender 轴上的向量接 Normal 时补换轴；倒角、凹凸的法线接别处报不支持', { skip: NO_PY }, () => {
+  const r = python(`(lambda: (
+    b := bsdf(), co := Node('ShaderNodeTexCoord', 'co'), link(co, 'Object', b, 'Normal'), linked := run('n', b),
+    b2 := bsdf(), bp := Node('ShaderNodeBump', 'bump'), m := Node('ShaderNodeMath', 'm'),
+    link(bp, 'Normal', m, 'Value'), link(m, 'Value', b2, 'Roughness'), misused := run('n', b2),
+    {'linked': linked, 'misused': misused})[-1])()`);
+  assert.deepEqual(r.linked.graph.outputs.normal, { node: 'Principled Normal#core-axes', output: 'vector' });
+  assert.deepEqual(r.linked.graph.nodes.find((n) => n.id === 'Principled Normal#core-axes').inputs,
+    { vector: { node: 'co#blender-axes', output: 'vector' }, location: [0, 0, 0], rotation: [-Math.PI / 2, 0, 0], scale: [1, 1, 1] });
+  assert.equal(r.misused.code, 'contract.unsupported-input');
+  assert.match(r.misused.message, /节点 m：bump 算出的法线在核心的世界坐标里，只能接原理化 BSDF 的 Normal/);
+});
+
+test('悬空的转接点接到噪声的向量：Blender 取生成坐标，报不支持', { skip: NO_PY }, () => {
+  const r = python(`(lambda: (b := bsdf(), rr := Node('NodeReroute', 'rr', rtype='VECTOR'), nz := Node('ShaderNodeTexNoise', 'noise'),
+    link(rr, 'Output', nz, 'Vector'), link(nz, 'Fac', b, 'Roughness'), run('f', b))[-1])()`);
+  assert.equal(r.code, 'contract.unsupported-input');
+  assert.match(r.message, /节点 noise：向量输入没接线时 Blender 取生成坐标/);
 });
 
 test('静音节点直通的输入悬空：下游当没接线，取下游输入自己的值', { skip: NO_PY }, () => {
@@ -276,10 +305,11 @@ test('静音节点直通的输入悬空：下游当没接线，取下游输入�
 
 test('经节点组直通到常数的法线照实写出，不悄悄换成着色法线', { skip: NO_PY }, () => {
   const r = python(`(lambda: (
-    b := bsdf(), gout := Node('NodeGroupOutput', 'out', ins=[('Socket_0', 'VECTOR')]), setattr(gout.inputs['Socket_0'], 'default_value', [1.0, 0.0, 0.0]),
+    b := bsdf(), gout := Node('NodeGroupOutput', 'out', ins=[('Socket_0', 'VECTOR')]), setattr(gout.inputs['Socket_0'], 'default_value', [0.0, 0.0, 1.0]),
     g := Node('ShaderNodeGroup', 'N', outs=[('Socket_0', 'VECTOR')], node_tree=Tree([gout])), link(g, 'Socket_0', b, 'Normal'),
     run('flatnormal', b))[-1])()`);
-  assert.deepEqual(r.graph, { nodes: [{ id: 'Principled Normal#constant', type: 'vector_math', operation: 'multiply', inputs: { a: [1, 0, 0], b: [1, 1, 1] } }],
+  // Blender 世界的 +Z 是北冥的 +Y
+  assert.deepEqual(r.graph, { nodes: [{ id: 'Principled Normal#constant', type: 'vector_math', operation: 'multiply', inputs: { a: [0, 1, 0], b: [1, 1, 1] } }],
     outputs: { normal: { node: 'Principled Normal#constant', output: 'vector' } } });
 });
 

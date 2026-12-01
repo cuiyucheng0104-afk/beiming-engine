@@ -142,22 +142,22 @@ test('节点图导出：噪声、色带、凹凸写成 graph，旧链照旧写 p
   assert.equal(grain.pattern, undefined);
   assert.deepEqual(grain.graph.nodes.map((n) => n.type).sort(), ['bump', 'mapping', 'mapping', 'noise_texture', 'rgb_ramp', 'texture_coordinate']);
   assert.deepEqual(Object.keys(grain.graph.outputs).sort(), ['baseColor', 'normal']);
-  // 用物体坐标的网格不预乘缩放：顶点是 Blender 物体空间换成 Y 朝上（(x, y, z) → (x, z, -y)），缩放留在实例矩阵里
+  // 网格照旧预乘缩放的立方根 s，顶点是 s·(Blender 物体空间换成 Y 朝上)；物体坐标的补偿 Mapping 乘 1/s 再换轴
+  const s3 = Math.cbrt(2 * 1.5 * 0.5);
   const glb = await readFile(join(outDir, 'geometry.glb'));
   const doc = JSON.parse(glb.subarray(20, 20 + glb.readUInt32LE(12)).toString('utf8'));
   const body = 20 + glb.readUInt32LE(12) + 8;
   const mesh = pack.geometry.meshes.findIndex((m) => m.name.includes('-wood_mesh-'));
   const view = doc.bufferViews[doc.accessors[doc.meshes[mesh].primitives[0].attributes.POSITION].bufferView];
+  const round = (v) => Math.round(v * 1e3) / 1e3 + 0;
   const got = new Set();
-  for (let i = 0; i < view.byteLength; i += 12) got.add([0, 4, 8].map((o) => Math.round(glb.readFloatLE(body + view.byteOffset + i + o) * 1e4) / 1e4).join(','));
+  for (let i = 0; i < view.byteLength; i += 12) got.add([0, 4, 8].map((o) => round(glb.readFloatLE(body + view.byteOffset + i + o))).join(','));
   const want = new Set();
-  for (const x of [-1, 1]) for (const y of [-1, 1]) for (const z of [-1, 1]) want.add([x + 0.25, z + 0.75, -(y + 0.5)].map((v) => Math.round(v * 1e4) / 1e4 + 0).join(','));
+  for (const x of [-1, 1]) for (const y of [-1, 1]) for (const z of [-1, 1]) want.add([x + 0.25, z + 0.75, -(y + 0.5)].map((v) => round(v * s3)).join(','));
   assert.deepEqual([...got].sort(), [...want].sort());
-  const row = pack.instances.names.indexOf('wood');
-  const mats = await readFile(join(outDir, pack.frames.instances.file));
-  const norms = [0, 1, 2].map((c) => Math.hypot(...[0, 1, 2].map((r) => mats.readFloatLE(4 * (16 * row + 4 * c + r)))));
-  assert.deepEqual(norms.map((n) => Math.round(n * 1e5) / 1e5), [2, 0.5, 1.5]);
-  assert.ok(grain.graph.nodes.some((n) => n.type === 'mapping' && n.inputs.rotation[0] === Math.PI / 2));
+  const axes = grain.graph.nodes.find((n) => n.id.endsWith('#blender-axes'));
+  assert.equal(axes.inputs.rotation[0], Math.PI / 2);
+  assert.ok(Math.abs(axes.inputs.scale[0] - 1 / s3) < 1e-6);
   const ramp = grain.graph.nodes.find((n) => n.type === 'rgb_ramp');
   assert.deepEqual(ramp.elements.map((e) => e.color.length), [3, 3]);
   assert.equal(grain.graph.nodes.find((n) => n.type === 'noise_texture').inputs.scale, 12);
@@ -201,4 +201,83 @@ print('GRAPHJSON' + json.dumps(out, ensure_ascii=False))
   const [errCode, message] = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('GRAPHJSON')).slice(9));
   assert.equal(errCode, 'contract.unsupported-input');
   assert.match(message, /grain 是自发光材质，节点图又用了物体坐标/);
+});
+
+test('节点图导出：两个物体共用一个网格、其中一个用物体坐标材质时，几何与实例矩阵和都用普通材质时逐字节相同', { skip: SKIP, timeout: 60000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'beiming-pack-shared-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const code = `
+import contextlib, json, sys
+sys.path.insert(0, ${JSON.stringify(HERE)})
+import bpy, export_pack
+${MATERIALS}
+scene = bpy.context.scene
+for o in list(scene.objects):
+    bpy.data.objects.remove(o, do_unlink=True)
+bpy.ops.object.camera_add(location=(0, -8, 2))
+scene.camera = bpy.context.object
+bpy.ops.mesh.primitive_cube_add(location=(-2, 0, 1), rotation=(0.2, 0, 0.4))
+a = bpy.context.object
+a.scale = (1.5, 0.8, 1.2)
+b = bpy.data.objects.new('b', a.data)
+scene.collection.objects.link(b)
+b.location, b.scale = (2, 0, 1), (0.5, 2.0, 1.0)
+plain = bpy.data.materials.new('shiny')
+a.data.materials.append(None)
+for obj in (a, b):
+    obj.material_slots[0].link = 'OBJECT'
+b.material_slots[0].material = plain
+@contextlib.contextmanager
+def pose(_f):
+    yield
+entities = [{'name': 'a', 'id': 1, 'class': 'part', '_roots': [a.name]}, {'name': 'b', 'id': 2, 'class': 'part', '_roots': [b.name]}]
+job = lambda d: {'outDir': ${JSON.stringify(root)} + '/' + d, 'frames': [0], 'packId': 'pack:shared@1', 'label': 'shared', 'sourceSha256': '0' * 64}
+other = bpy.data.materials.new('grain')
+a.material_slots[0].material = other
+export_pack.export_scene_pack(scene, entities, job('plain'), pose)
+grain, _ = grain_material(bpy)
+other.name = 'unused'
+grain.name = 'grain'
+a.material_slots[0].material = grain
+export_pack.export_scene_pack(scene, entities, job('graph'), pose)
+print('SHAREDOK')
+`;
+  const r = spawnSync(BLENDER, ['-b', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const [plain, graph] = await Promise.all(['plain', 'graph'].map(async (d) => JSON.parse(await readFile(join(root, d, 'pack.json'), 'utf8'))));
+  assert.ok(graph.materials.find((m) => m.name === 'grain').graph);
+  assert.equal(plain.geometry.meshes.length, 1, '两个物体共用一个网格');
+  for (const file of ['geometry.glb', 'instances.u32', 'frames/instances.f32']) {
+    assert.ok((await readFile(join(root, 'plain', file))).equals(await readFile(join(root, 'graph', file))), `${file} 应逐字节相同`);
+  }
+});
+
+test('实渲对照：Cycles 与核心对同一棵节点树渲出的漫反射颜色和法线一致', { skip: SKIP, timeout: 600000 }, async (t) => {
+  const bin = coreRenderer();
+  if (bin.skip) return t.skip(`没有编好的核心渲染程序：${bin.skip}`);
+  const root = await mkdtemp(join(tmpdir(), 'beiming-parity-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = JSON.stringify({ core: bin, presets: PRESETS, out: root });
+  const r = spawnSync(BLENDER, ['-b', '--factory-startup', '--python-exit-code', '1', '--python', join(HERE, 'cycles_parity.py'), '--', config],
+    { encoding: 'utf8', maxBuffer: 1 << 26 });
+  assert.equal(r.status, 0, r.stderr.slice(-4000));
+  const results = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('PARITY')).slice(6));
+  // 门：漫反射颜色逐像素平均差。核心与 Cycles 在平涂材质上就差约 0.003（cal），错一处（例如组接口取了亮度）差 0.3 以上
+  const COLOR = 0.015;
+  // 法线：平面上两边几乎相同（约 0.001）；凹凸与常数法线上 Cycles 会把背离视线的法线拉回来、核心的凹凸偏导用光线锥估，
+  // 两样都在核心一侧，量得 0.02 到 0.04；轴换错或凹凸方向反了差 0.5 以上
+  const NORMAL = { c: 0.04, c0: 0.04, g: 0.05 };
+  for (const row of results) {
+    t.diagnostic(`${row.case}：${JSON.stringify(row.export ?? { color: row.color, normal: row.normal })}`);
+    if (row.case === 'f') {
+      assert.equal(row.export?.code, 'contract.unsupported-input', 'f：悬空的转接点接噪声的向量必须报不支持');
+      assert.ok(Math.max(...row.cyclesColorStd) > 0.01, 'f：Cycles 用生成坐标，表面上的颜色有变化');
+      continue;
+    }
+    assert.equal(row.export, undefined, `${row.case} 应能导出：${row.export?.message}`);
+    assert.ok(row.pixels > 300, `${row.case} 的取样像素太少`);
+    assert.ok(row.color.meanAbs < COLOR, `${row.case} 的颜色差 ${row.color.meanAbs}`);
+    assert.ok(row.normal.meanAbs < (NORMAL[row.case] ?? 0.01), `${row.case} 的法线差 ${row.normal.meanAbs}`);
+  }
+  assert.deepEqual(results.map((x) => x.case).sort(), ['a1', 'a2', 'b', 'b0', 'c', 'c0', 'cal', 'd1', 'd2', 'd3', 'e', 'f', 'g']);
 });
