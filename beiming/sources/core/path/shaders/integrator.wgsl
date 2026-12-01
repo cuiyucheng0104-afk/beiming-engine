@@ -262,6 +262,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndc = vec2<f32>((f32(gid.x) + jx) / f32(w) * 2.0 - 1.0, 1.0 - (f32(gid.y) + jy) / f32(h) * 2.0);
     var d = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (ndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (ndc.y * P.cam_pos.w));
     var o = P.cam_pos.xyz;
+    // 北冥：薄透镜（景深），P.cam_right.w 是镜头半径（0 就是针孔，这一段不进）、P.cam_up.w 是对焦距离，怎么从 f 值与传感器
+    // 尺寸换来见 src/lib.rs 的 prepare_with_seed。式子照 Cycles 的 camera_sample_perspective（kernel/camera/camera.h 第 75 到
+    // 88 行）：对焦面垂直于视线，镜头上的点均匀取在圆盘上（圆形光圈），射线从那一点指向针孔射线与对焦面的交点。圆盘上的映射
+    // 是上游的极坐标式，Cycles 用同心圆映射（kernel/sample/mapping.h 的 sample_uniform_disk）：分布相同，逐个样本的落点不同。
     if (P.cam_right.w > 0.0) {
         let focus = o + d * (P.cam_up.w / dot(d, P.cam_fwd.xyz));
         let rand_time_lens = rng3(PRNG_LENS_TIME);

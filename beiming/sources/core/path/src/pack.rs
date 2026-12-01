@@ -360,6 +360,11 @@ impl Table {
         let at = (frame * rows + row) * w;
         &self.data[at..at + w]
     }
+    /// 第 `frame` 帧的全部行在 `data` 里的范围。
+    fn frame_range(&self, frame: usize) -> std::ops::Range<usize> {
+        let n = self.width() * if self.shape.len() == 3 { self.shape[1] } else { 1 };
+        frame * n..(frame + 1) * n
+    }
     /// 这一行里某一列的数。
     pub fn field<'a>(&self, row: &'a [f32], name: &str) -> Option<&'a [f32]> {
         let mut at = 0;
@@ -1599,6 +1604,53 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
     Ok(Built { scene: sc, placed })
 }
 
+/// 北冥：运动模糊的一个时刻（快门开着时颜色样本用的场景）：第 `k` 帧起点之后 `t` 帧（[0, 1)）的状态建成内核的场景。
+/// 每帧状态表的第 k 行是第 k 帧起点的状态（场景包契约第 6 节），帧与帧之间的时刻取相邻两行插值：实例与相机的矩阵照 Cycles
+/// 变换分解后插值（`cycles_transform::interpolate`：旋转走球面插值、平移与缩放线性，不是矩阵逐项线性插值）。Cycles 自己的
+/// 关键帧是快门打开、正中、关闭三个时刻各求一次场景（blender/object.cpp 第 601 到 688 行，物体的运动步数默认 1），在它们之间
+/// 用同一个插值；场景包里只有整帧的状态，所以这里的两个关键帧是第 k、k + 1 帧。匀速的平移与绕定轴的转动两边相同，一帧之内
+/// 有加速度的运动两边不同。
+/// - 两行逐位相同的不插值、原样用第 k 行的：不动的东西和不开快门时逐位相同。
+/// - 第 k 行或第 k + 1 行被隐藏（左上 3×3 九个数全 0）的实例整个快门窗口取第 k 行的：显隐不插值。
+/// - 相机的 fovY 与景深两列、灯、材质取第 k 行的。
+/// - 最后一帧没有下一行，报 `usage.bad-argument`。
+/// - 要插值的矩阵拆了再合回不到原样（`cycles_transform::recomposes`），报 `contract.unsupported-input`。
+/// 做法是把第 k 帧那一行临时换成插值的结果、走 `build`、再换回来，包别的地方不动。
+pub fn build_at(p: &mut Pack, k: usize, t: f32, size: (u32, u32), preset: Option<&str>, presets: &Path, overrides: Option<&Value>) -> Result<Built> {
+    if k + 1 >= p.count {
+        return Err(fail(BAD_ARGUMENT, "frame", format!("开着快门渲第 {k} 帧要读第 {} 帧的状态，包只有 {} 帧", k + 1, p.count)).into());
+    }
+    let (ri, rc) = (p.frames_instances.frame_range(k), p.frames_camera.frame_range(k));
+    let saved = (p.frames_instances.data[ri.clone()].to_vec(), p.frames_camera.data[rc.clone()].to_vec());
+    let between = |a: Mat4, b: Mat4, at: &str| -> Result<Mat4> {
+        if a == b {
+            return Ok(a);
+        }
+        if let Some(f) = [(a, k), (b, k + 1)].into_iter().find(|(m, _)| !crate::cycles_transform::recomposes(*m)).map(|(_, f)| f) {
+            return Err(fail(UNSUPPORTED, at, format!("第 {f} 帧的矩阵拆成旋转、缩放与切变后合不回原样（行列式为负又带切变，或某一轴缩放为 0），Cycles 的运动模糊在这里本来就渲错，不支持")).into());
+        }
+        Ok(crate::cycles_transform::interpolate(a, b, t))
+    };
+    let hidden = |m: Mat4| [m.x_axis, m.y_axis, m.z_axis].iter().all(|c| c.truncate() == Vec3::ZERO);
+    let mut mats = Vec::new();
+    for i in 0..p.rows.len() {
+        let (a, b) = (p.instance_matrix(k, i), p.instance_matrix(k + 1, i));
+        if !hidden(a) && !hidden(b) {
+            mats.push((i, between(a, b, &format!("frames.instances[{i}]"))?));
+        }
+    }
+    let cam = between(p.camera_matrix(k), p.camera_matrix(k + 1), "frames.camera")?;
+    for (i, m) in mats {
+        p.frames_instances.data[ri.start + i * 16..][..16].copy_from_slice(&m.to_cols_array());
+    }
+    let at: usize = p.frames_camera.fields.iter().take_while(|f| *f != "mat16").filter_map(|f| field_width(f)).sum();
+    p.frames_camera.data[rc.start + at..][..16].copy_from_slice(&cam.to_cols_array());
+    let built = build(p, k, size, preset, presets, overrides);
+    p.frames_instances.data[ri].copy_from_slice(&saved.0);
+    p.frames_camera.data[rc].copy_from_slice(&saved.1);
+    built
+}
+
 /// 北冥：第 `k` 帧的 motion 要的东西（输出通道契约 5.6）。另一帧取第 k + 1 帧，第 k 帧是最后一帧时取第 k − 1 帧（向后差分），
 /// 只有一帧的包返回 None（motion 全 0）；最后一帧按场景包的帧号（`frames.count`）判，不看镜头的 `out`。每个这一帧画出来的
 /// 实例行：它在内核物体表里的下标 → 两帧实例矩阵给出的刚体变换，另一帧里被隐藏的是 None（motion 写 0，见 `motion::rigid`）；
@@ -2087,6 +2139,56 @@ mod tests {
         // 第 1 帧是场景包的最后一帧：向后差分
         let b1 = build(&p, 1, (64, 32), None, &presets(), None).unwrap();
         assert!(!motion_step(&p, 1, (64, 32), &b1).unwrap().unwrap().forward);
+    }
+
+    /// 运动模糊的一个时刻（`build_at`）：实例与相机取第 k、k + 1 两行的插值，旋转沿圆弧；不动的、被隐藏的实例原样用第 k 行的；
+    /// 建完之后包的状态表逐位复原；最后一帧没有下一行，报帧号出界。
+    #[test]
+    fn a_moment_in_the_shutter_is_between_two_rows() {
+        let mut v = manifest();
+        v["frames"]["count"] = json!(2);
+        v["frames"]["instances"]["shape"] = json!([2, 2, 16]);
+        v["frames"]["camera"] = json!({ "file": "f/c.f32", "shape": [2, 19], "fields": ["fstop", "fovY", "mat16", "focusDist"] });
+        v["frames"]["lights"] = json!({ "file": "f/l.f32", "shape": [2, 3, 17], "fields": ["watts", "mat16"] });
+        let mut p = parse_manifest(&v).unwrap();
+        let base = pack(0, false);
+        p.geometry = base.geometry.clone();
+        p.rows = base.rows.clone();
+        // 第 0 行不动；第 1 行绕 z 轴从 0 转到 2 弧度，同时从原点挪到 (4, 0, 0)
+        let turned = Mat4::from_translation(Vec3::new(4.0, 0.0, 0.0)) * Mat4::from_rotation_z(2.0);
+        p.frames_instances.data = [&base.frames_instances.data[..16], &Mat4::IDENTITY.to_cols_array(), &base.frames_instances.data[..16], &turned.to_cols_array()].concat();
+        let cam = |z: f32| [&[2.8, 0.8][..], &Mat4::from_translation(Vec3::new(0.0, 0.0, z)).to_cols_array(), &[5.0]].concat();
+        p.frames_camera.data = [cam(5.0), cam(7.0)].concat();
+        let light = |w: f32| [&[w][..], &Mat4::from_translation(Vec3::new(0.0, 0.0, 3.0)).to_cols_array()].concat();
+        p.frames_lights.data = [light(10.0), light(20.0), light(0.0), light(30.0), light(60.0), light(0.0)].concat();
+        check_tables(&p).unwrap();
+        let before = (p.frames_instances.data.clone(), p.frames_camera.data.clone());
+        let world = |b: &Built, row: usize| b.scene.instances[b.scene.retained.instanced(row_id(row)).unwrap().first as usize].world;
+        let b = build_at(&mut p, 0, 0.25, (64, 32), None, &presets(), None).unwrap();
+        assert_eq!((&p.frames_instances.data, &p.frames_camera.data), (&before.0, &before.1), "建完要把状态表复原");
+        assert_eq!(b.scene.camera.position, Vec3::new(0.0, 0.0, 5.5));
+        assert_eq!(world(&b, 0), build(&p, 0, (64, 32), None, &presets(), None).map(|s| world(&s, 0)).unwrap(), "不动的实例逐位相同");
+        let x = world(&b, 1).transform_point3(Vec3::X);
+        let want = Vec3::new(1.0 + 0.5f32.cos(), 0.5f32.sin(), 0.0);
+        assert!((x - want).length() < 1e-5, "转了四分之一：{x:?} vs {want:?}");
+        // 灯取第 0 帧的 10 瓦，不插值
+        let rect = b.scene.lights.iter().find(|l| l.pos[3] == 3.0).unwrap().color[0] as f64;
+        assert!((rect / (10.0 / (std::f64::consts::PI * 2.0)) - 1.0).abs() < 1e-6);
+        // 第 1 帧里把第 1 行藏起来：整个快门窗口取第 0 帧的
+        for x in &mut p.frames_instances.data[48..48 + 12] {
+            *x = 0.0;
+        }
+        assert_eq!(world(&build_at(&mut p, 0, 0.9, (64, 32), None, &presets(), None).unwrap(), 1), Mat4::IDENTITY);
+        let e = build_at(&mut p, 1, 0.5, (64, 32), None, &presets(), None).map(|_| ()).unwrap_err();
+        assert_eq!(e.downcast_ref::<PackError>().map(|e| (e.code, e.at.as_str())), Some((BAD_ARGUMENT, "frame")));
+        // 镜像又带切变的实例在快门内平移：Cycles 的分解合不回原样，报不支持，状态表不动
+        let ms = |x: f32| Mat4::from_cols(glam::Vec4::new(-1.0, 0.0, 0.0, 0.0), glam::Vec4::new(1.0, 1.0, 0.0, 0.0), glam::Vec4::Z, glam::Vec4::new(x, 0.0, 0.0, 1.0));
+        p.frames_instances.data[16..32].copy_from_slice(&ms(0.0).to_cols_array());
+        p.frames_instances.data[48..64].copy_from_slice(&ms(1.0).to_cols_array());
+        let before = p.frames_instances.data.clone();
+        let e = build_at(&mut p, 0, 0.5, (64, 32), None, &presets(), None).map(|_| ()).unwrap_err();
+        assert_eq!(e.downcast_ref::<PackError>().map(|e| (e.code, e.at.as_str())), Some((UNSUPPORTED, "frames.instances[1]")));
+        assert_eq!(p.frames_instances.data, before);
     }
 
     /// 查「只列叶子实体」（SP14）的耗时与名字总长度成正比：二十万个实例的清单也在几秒内校验完。
