@@ -58,11 +58,11 @@
 
 ## CI 的 job，以及在本机怎么复现
 
-工作流在 `.github/workflows/ci.yml`：filter、unit、check、render（tests-beiming、tests-beiming-api、tests-beiming-bench、tests-rest、smoke 五路并行）、smoke-render（汇总 render 各路）、env-smoke-matrix（三平台自检）、env-smoke（汇总 env-smoke-matrix）、windows-paths。直接由 `pull_request` 触发时，`filter` 用 `git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null` 判定变更是否仅限纯文档（根部 `README.md`/`CHANGELOG.md`/`CONTRIBUTING.md`/`CODE_OF_CONDUCT.md`/`SECURITY.md`、`changelog.d/*.md`、`.github/pull_request_template.md`、`.github/ISSUE_TEMPLATE/*.{md,yml,yaml}`、`docs/**/*.md` 大小写不敏感排除 `docs/style-baselines/` 与 `docs/rights/`）或作品站（`site/` 排除被 `run-tests.mjs` 发现的测试文件）；命中时保留 `check` 与 `unit (Node 22)`，跳过重型 `render`、`env-smoke-matrix` 与 `windows-paths`（非矩阵汇总门 `smoke-render` 与 `env-smoke` 在 `filter` 成功且对应上游跳过时绿灯放行，不卡分支保护）。推送 `main`、手动 `workflow_dispatch` 与 `release.yml` 复用（`workflow_call`）一律跑全套。下面每条命令都与 job 里的一致，在仓库根目录运行。每个 job 都检出完整历史（`fetch-depth: 0`）：金标准清单的源提交以及 `check-all` 的 `floorgate` 步骤计算 `merge-base` 都要在本仓库里找得到，浅克隆会报「找不到」或取不到基准。
+工作流在 `.github/workflows/ci.yml`：filter、unit、check、render（tests-beiming、tests-beiming-api、tests-beiming-bench、tests-engine、tests-rest、smoke 六路并行）、smoke-render（汇总 render 各路）、env-smoke-matrix（三平台自检）、env-smoke（汇总 env-smoke-matrix）、windows-paths-matrix（Windows 四路并行）、windows-paths（汇总 windows-paths-matrix）。直接由 `pull_request` 触发时，`filter` 用 `git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null` 判定变更是否仅限纯文档（根部 `README.md`/`CHANGELOG.md`/`CONTRIBUTING.md`/`CODE_OF_CONDUCT.md`/`SECURITY.md`、`changelog.d/*.md`、`.github/pull_request_template.md`、`.github/ISSUE_TEMPLATE/*.{md,yml,yaml}`、`docs/**/*.md` 大小写不敏感排除 `docs/style-baselines/` 与 `docs/rights/`）或作品站（`site/` 排除被 `run-tests.mjs` 发现的测试文件）；命中时保留 `check` 与 `unit (Node 22)`，跳过重型 `render`、`env-smoke-matrix` 与 `windows-paths-matrix`（非矩阵汇总门 `smoke-render`、`env-smoke` 与 `windows-paths` 在 `filter` 成功且对应上游跳过时绿灯放行，不卡分支保护）。推送 `main`、手动 `workflow_dispatch` 与 `release.yml` 复用（`workflow_call`）一律跑全套。下面每条命令都与 job 里的一致，在仓库根目录运行。每个 job 都检出完整历史（`fetch-depth: 0`）：金标准清单的源提交以及 `check-all` 的 `floorgate` 步骤计算 `merge-base` 都要在本仓库里找得到，浅克隆会报「找不到」或取不到基准。
 
 ### unit（Node 22、Python 3.12）
 
-不装浏览器和 FFmpeg，需要它们的测试会自己跳过，留到 render (tests-*) 里跑。Node 24 的 Linux 全量测试由 render (tests-*) 四片合起来覆盖（同一台 Ubuntu、同一个 Node 24，只是多了浏览器与 FFmpeg），所以不再另跑 unit (Node 24)。
+不装浏览器和 FFmpeg，需要它们的测试会自己跳过，留到 render (tests-*) 里跑。Node 24 的 Linux 全量测试由 render (tests-*) 五片合起来覆盖（同一台 Ubuntu、同一个 Node 24，只是多了浏览器与 FFmpeg），所以不再另跑 unit (Node 24)。
 
 ```sh
 npm ci
@@ -92,7 +92,7 @@ PATH="/tmp/bm-lint/bin:$PATH" node tools/check-all.mjs --skip tests
 
 ### render 与 smoke-render（无显卡、软件渲染）
 
-CI 里这一块是 matrix 五路并行，各自做一遍环境准备（装依赖、FFmpeg、字体、headless shell；Chromium 的 apt 依赖按 runner 镜像版本缓存下载包，不再每次走 Ubuntu 镜像）：`render (tests-beiming)` 跑 `--only beiming,audio`，`render (tests-beiming-api)` 跑 `--only beiming-api`，`render (tests-beiming-bench)` 跑 `--only beiming-bench`，`render (tests-rest)` 跑 `--skip beiming,beiming-api,beiming-bench,audio`（同一组域的补集，新增的域自动落进这一片，不会漏），`render (smoke)` 跑 `smoke-render.mjs`（含金标准）。`smoke-render` 是汇总任务，各路都通过才绿；检查名沿用拆分前，分支保护选它就不会漏掉任何一路。产物：`smoke` 一路上传 `smoke-render`（接触印、静帧、报告，`release.yml` 取它）与 `golden-capture-linux-swiftshader`，四片 tests 各上传 `render-tests-beiming`、`render-tests-beiming-api`、`render-tests-beiming-bench`、`render-tests-rest`。各路互不依赖，本机想只验证其中一块就只跑对应那条命令。
+CI 里这一块是 matrix 六路并行，各自做一遍环境准备（装依赖、FFmpeg、字体、headless shell；Chromium 的 apt 依赖按 runner 镜像版本缓存下载包，不再每次走 Ubuntu 镜像）：`render (tests-beiming)` 跑 `--only beiming,audio`，`render (tests-beiming-api)` 跑 `--only beiming-api`，`render (tests-beiming-bench)` 跑 `--only beiming-bench`，`render (tests-engine)` 跑 `--only engine,qa`，`render (tests-rest)` 跑 `--skip beiming,beiming-api,beiming-bench,audio,engine,qa`（同一组域的补集，新增的域自动落进这一片，不会漏；拆分前这一片在 GitHub 上约 760 秒，engine 一域约 274 秒、qa 约 55 秒），`render (smoke)` 跑 `smoke-render.mjs`（含金标准）。`smoke-render` 是汇总任务，各路都通过才绿；检查名沿用拆分前，分支保护选它就不会漏掉任何一路。产物：`smoke` 一路上传 `smoke-render`（接触印、静帧、报告，`release.yml` 取它）与 `golden-capture-linux-swiftshader`，五片 tests 各上传 `render-tests-beiming`、`render-tests-beiming-api`、`render-tests-beiming-bench`、`render-tests-engine`、`render-tests-rest`。`tests/ci/workflows.test.mjs` 的「分片不重不漏」用 `run-tests.mjs --list --json` 核对：各片实际会跑的测试文件两两不相交，并起来恰好等于不分片时的全集。各路互不依赖，本机想只验证其中一块就只跑对应那条命令。
 
 需要 playwright-core 锁定版本自带的 headless shell，以及 FFmpeg ≥ 7（带 libx264、aac、ebur128）。
 
@@ -133,9 +133,20 @@ node tools/env/doctor.mjs --route a --json
 node tools/env/doctor.mjs --route c --json
 ```
 
-env-smoke-matrix（三平台自检，由非矩阵汇总门 `env-smoke` 收口）与 windows-paths 都没有 `continue-on-error`：红了就是红，偶发红灯找根因修、不加重试。建议在分支保护里把 `env-smoke`（非矩阵汇总门）与 `windows-paths` 加为必需检查。
+env-smoke-matrix（三平台自检，由非矩阵汇总门 `env-smoke` 收口）与 windows-paths-matrix 都没有 `continue-on-error`：红了就是红，偶发红灯找根因修、不加重试。建议在分支保护里把 `env-smoke`（非矩阵汇总门）与 `windows-paths` 加为必需检查。
 
 ### windows-paths（Windows Server 2025、PowerShell、无 Git Bash）
+
+CI 里拆成四路并行（`windows-paths-matrix`），按 GitHub Windows 机器上的实测耗时配平：Node 组各域顺序跑、Python 组与之并行，拆分前一个 job 的测试一步约 960 秒。
+
+| 一路 | 测试域 | 拆分前的耗时 |
+|---|---|---|
+| `windows-paths (tests-audio)` | `--only audio` | Python 组约 414 秒 |
+| `windows-paths (tests-beiming)` | `--only beiming,offscreen` | 约 253 + 136 秒 |
+| `windows-paths (tests-bench)` | `--only beiming-bench,agent-layer` | 约 183 + 145 秒 |
+| `windows-paths (tests-rest)` | `--skip` 上面六个域（新增的域自动落进这一路），另跑检查与路径编码 | 约 230 秒，检查约 72 秒、路径编码约 42 秒 |
+
+非矩阵的 `windows-paths` 汇总各路：都通过才绿，纯文档或作品站 PR 按路径过滤跳过时放行，必需检查名不变。每一路各上传 `windows-paths-<一路>` 报告。分片同样由「分片不重不漏」守着。本机复现不必分片：
 
 ```powershell
 npm ci

@@ -99,6 +99,56 @@ def active_output(tree, kind):
     return outputs[0]
 
 
+# Cycles（intern/cycles/kernel/svm/closure.h）在这些权重不大于关闭阈值时整层跳过，名下的输入取什么值都不影响画面。
+# 键是从属输入，值是控制它的权重；列了几个权重的，要全部关闭才算不起作用。表的出处见 DETAILS.md
+PRINCIPLED_GATES = {
+    'Subsurface Radius': ('Subsurface Weight',), 'Subsurface Scale': ('Subsurface Weight',),
+    'Subsurface IOR': ('Subsurface Weight',), 'Subsurface Anisotropy': ('Subsurface Weight',),
+    'Thin Wall': ('Transmission Weight', 'Subsurface Weight'),
+    'Anisotropic Rotation': ('Anisotropic',), 'Tangent': ('Anisotropic',),
+    'Coat Roughness': ('Coat Weight',), 'Coat IOR': ('Coat Weight',), 'Coat Tint': ('Coat Weight',),
+    'Coat Normal': ('Coat Weight',),
+    'Sheen Roughness': ('Sheen Weight',), 'Sheen Tint': ('Sheen Weight',),
+    'Emission Color': ('Emission Strength',),
+    'Thin Film IOR': ('Thin Film Thickness',),
+}
+# 关闭阈值，精确比较：权重不大于它就不起作用，其余权重是 0。薄膜厚度不大于 THINFILM_THICKNESS_CUTOFF
+# （单精度 0.1 纳米）时 Cycles 不启用薄膜（kernel/svm/closure.h、kernel/closure/bsdf_microfacet.h），厚度本身在这个范围内也不影响画面
+OFF_AT_OR_BELOW = {'Thin Film Thickness': float(np.float32(0.1))}
+# Cycles 只读 RGB 的颜色输入（kernel/svm/node_types.h 的 SVMNodePrincipledBsdfData 里是 SVMInputFloat3），比默认值时不看第 4 个分量
+RGB_ONLY = {'Specular Tint', 'Coat Tint', 'Sheen Tint'}
+# 只用于判断核心不支持的输入是否等于默认值。插口值以单精度存储，机器精度 2^-23；脚本里几步单精度运算的舍入
+# 累积在 4 个步长以内。量级按 max(|a|, |b|, 1) 取，接近 0 的值（相消得到的残差）按绝对误差 4 × 2^-23 ≈ 4.8e-7 算
+F32_TOLERANCE = 4 * 2.0 ** -23
+
+
+def same_value(a, b):
+    """浮点逐分量带容差比较；布尔、整数、枚举精确比较"""
+    if isinstance(a, list) or isinstance(b, list):
+        return isinstance(a, list) and isinstance(b, list) and len(a) == len(b) and all(map(same_value, a, b))
+    if isinstance(a, float) or isinstance(b, float):
+        return abs(a - b) <= F32_TOLERANCE * max(abs(a), abs(b), 1.0)
+    return a == b
+
+
+def ignored_unchanged(identifier, default, value):
+    """核心不支持的输入是否等于节点默认值（带容差；只读 RGB 的颜色只比前三个分量）"""
+    if identifier in OFF_AT_OR_BELOW and value <= OFF_AT_OR_BELOW[identifier]:
+        return True
+    if identifier in RGB_ONLY:
+        return same_value(default[:3], value[:3])
+    return same_value(default, value)
+
+
+def gated_off(shader, identifier):
+    """控制这个输入的权重全部没连线且不大于关闭阈值：Cycles 跳过这一层，这个输入不影响画面"""
+    gates = PRINCIPLED_GATES.get(identifier)
+    if not gates:
+        return False
+    sockets = {s.identifier: s for s in shader.inputs}
+    return all(not sockets[g].is_linked and sockets[g].default_value <= OFF_AT_OR_BELOW.get(g, 0) for g in gates)
+
+
 def principled_defaults():
     material = bpy.data.materials.new('scene-pack-defaults')
     try:
@@ -136,15 +186,28 @@ def material_entry(material, defaults, scales=(1.0,)):
         for name, key in [('Base Color', 'baseColor'), ('Metallic', 'metallic'), ('Roughness', 'roughness')]:
             value = folded.get(key, constant_value(shader.inputs[name]))
             params[key] = value[:3] if key == 'baseColor' else value
+    linked_bad, changed_bad = [], []
     for socket in shader.inputs:
         if socket.identifier in ('Base Color', 'Metallic', 'Roughness', 'Normal') or not socket.enabled:
             continue
+        off = gated_off(shader, socket.identifier)
         if socket.is_linked:
-            raise GraphError('contract.unsupported-input', f'{material.name} 的 Principled {socket.identifier} 不支持连线')
+            if not off:
+                linked_bad.append(socket.identifier)
+            continue
         if hasattr(socket, 'default_value'):
             value = constant(socket)
-            if defaults.get(socket.identifier) != value:
-                unexported[socket.identifier] = value
+            if socket.identifier in NODE_GRAPH.PRINCIPLED:
+                # 核心认的输入原值写进场景包，精确比较，不用容差
+                if socket.identifier not in defaults or defaults[socket.identifier] != value:
+                    unexported[socket.identifier] = value
+            elif not off and (socket.identifier not in defaults
+                              or not ignored_unchanged(socket.identifier, defaults[socket.identifier], value)):
+                changed_bad.append(socket.identifier)
+    if linked_bad or changed_bad:
+        parts = [f'{"、".join(names)} {why}' for names, why in
+                 [(linked_bad, '不支持连线'), (changed_bad, '核心不支持，不能改离默认值')] if names]
+        raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 ' + '；'.join(parts))
     for values in (params, mix):
         for value in values.values():
             if any(not 0 <= x <= 1 for x in (value if isinstance(value, list) else [value])):

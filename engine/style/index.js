@@ -110,12 +110,12 @@ function checkLoaded(doc, r, file) {
 }
 export async function loadStyle(ref) {
   const r = parseStyleRef(ref), k = styleKey(r);
-  if (!STYLES.has(k)) { const e = entryOf(await loadRegistry(), r); STYLES.set(k, deepFreeze(clone(checkLoaded(await readJson(e.file), r, e.file)))); }
+  if (!STYLES.has(k)) { const e = entryOf(await loadRegistry(), r); STYLES.set(k, deepFreeze(checkLoaded(stripMeta(await readJson(e.file)), r, e.file))); }
   return STYLES.get(k);
 }
 export function loadStyleSync(ref) {
   const r = parseStyleRef(ref), k = styleKey(r);
-  if (!STYLES.has(k)) { const e = entryOf(loadRegistrySync(), r); STYLES.set(k, deepFreeze(clone(checkLoaded(readJsonSync(e.file), r, e.file)))); }
+  if (!STYLES.has(k)) { const e = entryOf(loadRegistrySync(), r); STYLES.set(k, deepFreeze(checkLoaded(stripMeta(readJsonSync(e.file)), r, e.file))); }
   return STYLES.get(k);
 }
 export function listLookPresets(reg) {
@@ -138,6 +138,15 @@ function clone(v) {
   if (isObj(v)) {
     const out = {};
     for (const [k, val] of Object.entries(v)) out[k] = clone(val);
+    return out;
+  }
+  return v;
+}
+function stripMeta(v) {
+  if (Array.isArray(v)) return v.map(stripMeta);
+  if (isObj(v)) {
+    const out = {};
+    for (const [k, val] of Object.entries(v)) if (!k.startsWith('$')) out[k] = stripMeta(val);
     return out;
   }
   return v;

@@ -7,14 +7,15 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { decodePNG, encodePNG, pixelSha256 } from '../../tools/baseline/lib/png.mjs';
 import { compareImages, judge, diffHeatmap, downscale, contactSheet } from '../../tools/baseline/lib/metrics.mjs';
 import { validateSets, loadSets, setHash, expandSet, resolveTimes, frameId, frameFile } from '../../tools/baseline/lib/sets.mjs';
 import { backendOf, isSoftware, deviceSlug } from '../../tools/baseline/lib/platform.mjs';
 import { framesDigest, toBaseline, validateManifest, validatePlatform, diffFrames, listReferences, readManifest } from '../../tools/baseline/lib/manifest.mjs';
-import { stripCode, scanFiles } from '../../tools/baseline/lib/scan.mjs';
-import { parseSize, codeFor, EXIT } from '../../tools/baseline/lib/cli.mjs';
+import { stripCode, scanFiles, listFiles, defaultTargets } from '../../tools/baseline/lib/scan.mjs';
+import { CliError, parseSize, codeFor, EXIT } from '../../tools/baseline/lib/cli.mjs';
+import { materializeTemplate } from '../../tools/baseline/lib/capture.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const img = (w, h, f) => { const rgb = Buffer.alloc(w * h * 3); for (let i = 0; i < w * h; i++) { const [r, g, b] = f(i % w, Math.floor(i / w)); rgb[i * 3] = r; rgb[i * 3 + 1] = g; rgb[i * 3 + 2] = b; } return { width: w, height: h, rgb }; };
@@ -254,4 +255,238 @@ test('模版在运行时按 ../../ 读到的仓库文件都在像素相关路径
     assert.ok(refs > 0, `${tpl} 里一处 ../../ 引用都没扫到，扫描写法可能失效了`);
   }
   assert.deepEqual(outside, [], '这些文件不在 tools/baseline/lib/git.mjs 的 PIXEL_PATHS 里：把所在目录加进去');
+});
+
+test('模版字体子集生成失败时按子进程退出码返回 CliError：缺环境退出 3、运行失败退出 1，且保留原因与提示', () => {
+  const tree = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-tpl-err-'));
+  try {
+    fs.mkdirSync(path.join(tree, 'routes/a-webgl/template'), { recursive: true });
+    fs.mkdirSync(path.join(tree, 'tools/fonts'), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, 'routes/a-webgl/template/film.json'), path.join(tree, 'routes/a-webgl/template/film.json'));
+
+    fs.writeFileSync(path.join(tree, 'tools/fonts/subset.mjs'),
+      "console.error('错误[env.font-source-missing]：缺少原始字体缓存');\nprocess.exit(3);\n");
+    assert.throws(
+      () => materializeTemplate(tree, 'routes/a-webgl/template', { NAME: 'demo', TITLE: '测试' }, 'env-fail'),
+      err => {
+        assert.ok(err instanceof CliError);
+        assert.equal(err.exitCode, EXIT.ENV);
+        assert.equal(err.code, 'env.template-fonts');
+        assert.match(err.message, /字体子集没生成/);
+        assert.match(err.message, /缺少原始字体缓存/);
+        assert.match(err.hint || '', /tools\/fonts\/fetch\.mjs/);
+        return true;
+      },
+    );
+    assert.deepEqual(fs.readdirSync(path.join(tree, 'out')), [], '失败时应清理临时模版目录');
+
+    fs.writeFileSync(path.join(tree, 'tools/fonts/subset.mjs'),
+      "console.error('错误[failure.fonttools]：子集化失败');\nprocess.exit(1);\n");
+    assert.throws(
+      () => materializeTemplate(tree, 'routes/a-webgl/template', { NAME: 'demo', TITLE: '测试' }, 'run-fail'),
+      err => {
+        assert.ok(err instanceof CliError);
+        assert.equal(err.exitCode, EXIT.FAIL);
+        assert.equal(err.code, 'failure.template-fonts');
+        assert.match(err.message, /字体子集没生成/);
+        assert.match(err.message, /子集化失败/);
+        assert.match(err.hint || '', /tools\/fonts\/fetch\.mjs/);
+        return true;
+      },
+    );
+  } finally { fs.rmSync(tree, { recursive: true, force: true }); }
+});
+
+test('页面快照：存在时链接主工作树的字体缓存与虚拟环境，不破坏显式环境变量，缺失时不报错', async t => {
+  const { isGitRepo, withSnapshot } = await import('../../tools/baseline/lib/git.mjs');
+  if (!isGitRepo(ROOT)) return t.skip('不在 git 工作树里');
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-snap-env-')));
+  const customCache = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-custom-font-')));
+  const envKeys = ['BEIMING_FONT_CACHE', 'BEIMING_PYTHON', 'BEIMING_PY', 'PYTHON'];
+  const savedEnv = Object.fromEntries(envKeys.map(k => [k, process.env[k]]));
+  try {
+    for (const p of ['tools/lib', 'tools/env/lib', 'fonts/licenses']) {
+      fs.cpSync(path.join(ROOT, p), path.join(repo, p), { recursive: true });
+    }
+    fs.mkdirSync(path.join(repo, 'tools/fonts'), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, 'tools/fonts/lock.mjs'), path.join(repo, 'tools/fonts/lock.mjs'));
+    fs.copyFileSync(path.join(ROOT, 'fonts/fonts.lock.json'), path.join(repo, 'fonts/fonts.lock.json'));
+    fs.mkdirSync(path.join(repo, 'routes/a-webgl/template'), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, 'routes/a-webgl/template/film.json'), path.join(repo, 'routes/a-webgl/template/film.json'));
+    fs.copyFileSync(path.join(ROOT, 'routes/a-webgl/template/index.html'), path.join(repo, 'routes/a-webgl/template/index.html'));
+    fs.mkdirSync(path.join(repo, 'engine/style'), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, 'engine/style/fonts.js'), path.join(repo, 'engine/style/fonts.js'));
+    fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ name: 'snap-sandbox', private: true, type: 'module', version: '0.0.0' }));
+    fs.writeFileSync(path.join(repo, '.gitignore'), 'node_modules\n.cache/\n.venv/\nout/\n');
+    // 在快照里用真实的 lock.mjs 与 python.mjs 解析默认缓存和虚拟环境，检查两者是否都可见
+    fs.writeFileSync(path.join(repo, 'tools/fonts/subset.mjs'), [
+      "import fs from 'node:fs';",
+      "import path from 'node:path';",
+      "import { loadLock, cacheDir } from './lock.mjs';",
+      "import { candidates } from '../env/lib/python.mjs';",
+      'const dst = process.argv[2];',
+      'const cdir = cacheDir(loadLock(), null, process.env);',
+      'const cands = candidates({ env: process.env });',
+      "const hasFont = fs.existsSync(path.join(cdir, 'sentinel.ttf'));",
+      "const first = cands[0] || null;",
+      "const pyOk = !!first && (first.source === '.venv' ? fs.existsSync(first.cmd) : first.explicit === true);",
+      "fs.mkdirSync(path.join(dst, 'fonts'), { recursive: true });",
+      "fs.writeFileSync(path.join(dst, 'probe.json'), JSON.stringify({ cacheDir: cdir, hasFont, first }));",
+      'if (!hasFont) { console.error(`missing font cache: ${cdir}`); process.exit(3); }',
+      'if (!pyOk) { console.error(`missing venv python: ${JSON.stringify(first)}`); process.exit(3); }',
+      "fs.writeFileSync(path.join(dst, 'fonts', 'fonts.json'), '{}');",
+    ].join('\n') + '\n');
+
+    const runGit = (...a) => {
+      const r = spawnSync('git', ['-c', 'user.name=sandbox', '-c', 'user.email=sandbox', '-c', 'commit.gpgsign=false', ...a], { cwd: repo, encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    runGit('init', '-q');
+    runGit('add', '-A');
+    runGit('commit', '-q', '-m', 'sandbox');
+
+    fs.symlinkSync(path.join(ROOT, 'node_modules'), path.join(repo, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+    fs.mkdirSync(path.join(repo, '.cache', 'fonts'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.cache', 'fonts', 'sentinel.ttf'), 'font-bytes');
+    fs.mkdirSync(path.join(repo, '.venv', 'bin'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.venv', 'Scripts'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.venv', 'bin', 'python'), '');
+    fs.writeFileSync(path.join(repo, '.venv', 'Scripts', 'python.exe'), '');
+
+    // 1. 未显式设环境变量时，快照自动透传主工作树的 .cache/fonts 与 .venv
+    for (const k of envKeys) delete process.env[k];
+    let seenSnap = '';
+    await withSnapshot(repo, 'HEAD', {}, async snapDir => {
+      seenSnap = snapDir;
+      const tpl = materializeTemplate(snapDir, 'routes/a-webgl/template', { NAME: 'snap-default', TITLE: '测试' }, 'snap-default');
+      try {
+        const probe = JSON.parse(fs.readFileSync(path.join(tpl.dir, 'probe.json'), 'utf8'));
+        assert.equal(probe.hasFont, true);
+        assert.equal(fs.realpathSync(probe.cacheDir), fs.realpathSync(path.join(repo, '.cache', 'fonts')));
+        assert.equal(probe.first.source, '.venv');
+        assert.equal(fs.realpathSync(path.join(snapDir, '.venv')), fs.realpathSync(path.join(repo, '.venv')));
+      } finally { tpl.remove(); }
+    });
+    assert.equal(fs.existsSync(seenSnap), false, '快照结束后应删除临时目录');
+    assert.equal(fs.existsSync(path.join(repo, '.cache', 'fonts', 'sentinel.ttf')), true, '删除快照不能伤及主工作树字体缓存');
+    assert.equal(fs.existsSync(path.join(repo, '.venv', 'bin', 'python')), true, '删除快照不能伤及主工作树虚拟环境');
+
+    // 2. 用户显式设了环境变量时，快照内优先使用用户指定路径
+    fs.writeFileSync(path.join(customCache, 'sentinel.ttf'), 'custom-font');
+    const customPy = path.join(customCache, 'custom-python');
+    fs.writeFileSync(customPy, '');
+    process.env.BEIMING_FONT_CACHE = customCache;
+    process.env.BEIMING_PYTHON = customPy;
+    await withSnapshot(repo, 'HEAD', {}, async snapDir => {
+      const tpl = materializeTemplate(snapDir, 'routes/a-webgl/template', { NAME: 'snap-explicit', TITLE: '测试' }, 'snap-explicit');
+      try {
+        const probe = JSON.parse(fs.readFileSync(path.join(tpl.dir, 'probe.json'), 'utf8'));
+        assert.equal(probe.hasFont, true);
+        assert.equal(fs.realpathSync(probe.cacheDir), fs.realpathSync(customCache));
+        assert.equal(probe.first.source, 'BEIMING_PYTHON');
+        assert.equal(probe.first.cmd, customPy);
+      } finally { tpl.remove(); }
+    });
+
+    // 3. 主工作树不存在 .cache/fonts 与 .venv 时，建快照不得报错
+    for (const k of envKeys) delete process.env[k];
+    fs.rmSync(path.join(repo, '.cache'), { recursive: true, force: true });
+    fs.rmSync(path.join(repo, '.venv'), { recursive: true, force: true });
+    await withSnapshot(repo, 'HEAD', {}, async snapDir => {
+      assert.equal(fs.existsSync(path.join(snapDir, '.cache', 'fonts')), false);
+      assert.equal(fs.existsSync(path.join(snapDir, '.venv')), false);
+    });
+  } finally {
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(customCache, { recursive: true, force: true });
+  }
+});
+
+test('静态扫描默认范围包含路径追踪路线模版并能拦截其中的不确定 API', () => {
+  assert.ok(defaultTargets(ROOT).includes('routes/d-pathtrace/template'), '仓库默认扫描范围应含路径追踪模版');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-scan-d-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'engine'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'engine/ok.js'), 'export const f = t => t;\n');
+    fs.mkdirSync(path.join(tmp, 'routes/d-pathtrace/template'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'routes/d-pathtrace/template/scene.ts'), 'export const jitter = () => Math.random();\n');
+    const targets = defaultTargets(tmp);
+    assert.ok(targets.includes('routes/d-pathtrace/template'));
+    const r = scanFiles(tmp, listFiles(tmp, targets));
+    assert.equal(r.errors.length, 1);
+    assert.equal(r.errors[0].file, 'routes/d-pathtrace/template/scene.ts');
+    assert.equal(r.errors[0].api, 'Math.random');
+    assert.equal(r.errors[0].line, 1);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('确定性检查针对仓库根入口时静态扫描覆盖基准样片真实源码（页面与离屏两种路径）', () => {
+  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-det-root-scan-')));
+  try {
+    for (const p of ['tools/baseline', 'tools/lib']) {
+      fs.cpSync(path.join(ROOT, p), path.join(d, p), { recursive: true });
+    }
+    fs.writeFileSync(path.join(d, 'package.json'), JSON.stringify({ name: 'det-root-scan', private: true, type: 'module', version: '0.0.0' }));
+    fs.writeFileSync(path.join(d, 'tools/baseline/determinism-allow.json'), JSON.stringify({ allow: [] }));
+    fs.writeFileSync(path.join(d, 'index.html'), '<!doctype html><script type="module" src="./films/beiming-10s/src/boot.js"></script>\n');
+    fs.writeFileSync(path.join(d, 'offscreen.mjs'), 'export const dur = 1;\n');
+    fs.mkdirSync(path.join(d, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'src/boot.js'), "export * from '../films/beiming-10s/src/boot.js';\n");
+    fs.mkdirSync(path.join(d, 'films/beiming-10s/src'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'films/beiming-10s/src/boot.js'), 'export const seed = Math.random();\n');
+
+    // 页面渲染器桩（在 NODE_SIDE 内，不引入额外扫描命中，也不启真实浏览器）
+    fs.mkdirSync(path.join(d, 'engine/render'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'engine/render/page.mjs'), [
+      "import { encodePNG } from '../../tools/baseline/lib/png.mjs';",
+      'const png = encodePNG({ width: 16, height: 16, rgb: Buffer.alloc(16 * 16 * 3) });',
+      'export async function openFilm() {',
+      '  return {',
+      "    gpu: 'ANGLE (Apple, ANGLE Metal Renderer: Stub)',",
+      "    browser: { version: () => '1.0.0-stub', close: async () => {} },",
+      '    page: {',
+      "      evaluate: async (_fn, arg) => (arg === undefined ? { DUR: 1, render: 'function', FPS: 24 } : undefined),",
+      '      screenshot: async () => png,',
+      '    },',
+      '    close: async () => {},',
+      '  };',
+      '}',
+      'export async function closeServer() {}',
+    ].join('\n') + '\n');
+
+    // 离屏渲染器桩（返回全零确定性帧，不依赖硬件 GPU）
+    fs.mkdirSync(path.join(d, 'engine/offscreen'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'engine/offscreen/load.mjs'), 'export async function loadGpu() { return {}; }\n');
+    fs.writeFileSync(path.join(d, 'engine/offscreen/host.mjs'), [
+      'export async function createHost({ width, height }) {',
+      '  const px = new Uint8Array(width * height * 4);',
+      '  return {',
+      "    device: { adapterInfo: { vendor: 'stub', architecture: 'stub', description: 'stub' } },",
+      '    load: async () => ({ dur: 1 }),',
+      '    renderFrame: async () => px,',
+      '    dispose() {},',
+      '  };',
+      '}',
+    ].join('\n') + '\n');
+    fs.writeFileSync(path.join(d, 'engine/offscreen/frames.mjs'), [
+      'export async function renderFrames({ host, work, from, to, onFrame }) {',
+      '  for (let f = from; f < to; f++) onFrame(f, await host.renderFrame(work, f));',
+      '}',
+    ].join('\n') + '\n');
+
+    const det = path.join(d, 'tools/baseline/determinism.mjs');
+    for (const mode of ['page', 'offscreen']) {
+      const r = spawnSync(process.execPath, [det, '.', '--frames', '0,1', '--size', '16x16', '--renderer', mode, '--gpu', 'any', '--out', path.join(d, 'out', mode), '--json'], { cwd: d, encoding: 'utf8', timeout: 60000 });
+      assert.equal(r.status, 4, `${mode} 路径应拦截 films/beiming-10s/src 中的非确定性 API，实际退出 ${r.status}：${r.stderr}`);
+      const j = JSON.parse(r.stdout);
+      assert.equal(j.ok, false);
+      assert.equal(j.error.code, 'contract.nondeterministic-api');
+      const rep = JSON.parse(fs.readFileSync(path.join(d, j.runJson), 'utf8'));
+      assert.ok(rep.scan.errors.some(e => e.file === 'films/beiming-10s/src/boot.js' && e.api === 'Math.random'), `${mode} 报告应列出 films/beiming-10s/src/boot.js`);
+    }
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
 });

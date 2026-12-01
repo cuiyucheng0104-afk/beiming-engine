@@ -214,6 +214,63 @@ test('--json：失败时信封 ok:false、exitCode 4，成功时 data 里有改�
   assert.deepEqual([bad.ok, bad.exitCode, bad.error.code], [false, 4, 'contract.fence']);
 });
 
+test('暂存禁区改动后恢复工作区仍被拦截：含修改、新建后删工作区、已提交后暂存、去重与纯暂存合法改动', t => {
+  // 场景 1：改禁区文件并暂存，随后工作区写回基线内容（HEAD 与 base 相同，另有合法改动）
+  const repo1 = mkRepo(t);
+  put(repo1, 'src/a.js', '2\n');
+  put(repo1, 'migrations/001.sql', '2\n');
+  git(repo1, 'add', 'migrations/001.sql');
+  put(repo1, 'migrations/001.sql', '1\n');
+  assert.equal(git(repo1, 'diff', '--name-only', 'base').trim(), 'src/a.js');
+  assert.equal(git(repo1, 'diff', '--cached', '--name-only', 'base').trim(), 'migrations/001.sql');
+  const r1 = fence(repo1, ...ARGS);
+  assert.equal(r1.code, 4, r1.out);
+  assert.match(r1.out, /migrations\/001\.sql {2}← forbidden: migrations\//);
+
+  // 场景 2：在禁区新建文件并暂存，随后从工作区删除
+  const repo2 = mkRepo(t);
+  put(repo2, 'src/a.js', '2\n');
+  put(repo2, 'migrations/staged-only.sql', 'select 1;\n');
+  git(repo2, 'add', 'migrations/staged-only.sql');
+  rmSync(join(repo2, 'migrations/staged-only.sql'));
+  const r2 = fence(repo2, ...ARGS);
+  assert.equal(r2.code, 4, r2.out);
+  assert.match(r2.out, /migrations\/staged-only\.sql {2}← forbidden: migrations\//);
+
+  // 场景 3：已有合法提交在 base 之上，再暂存禁区改动并恢复工作区；取消暂存后结果去重不重复计数
+  const repo3 = mkRepo(t);
+  put(repo3, 'src/a.js', '2\n');
+  git(repo3, 'commit', '-q', '-am', 'legal commit');
+  put(repo3, 'migrations/001.sql', '2\n');
+  git(repo3, 'add', 'migrations/001.sql');
+  put(repo3, 'migrations/001.sql', '1\n');
+  const r3 = fence(repo3, ...ARGS);
+  assert.equal(r3.code, 4, r3.out);
+  assert.match(r3.out, /migrations\/001\.sql {2}← forbidden: migrations\//);
+  git(repo3, 'reset', '-q', 'HEAD', '--', 'migrations/001.sql');
+  const ok3 = JSON.parse(fence(repo3, ...ARGS, '--json').stdout);
+  assert.deepEqual([ok3.ok, ok3.data.changed], [true, ['src/a.js']]);
+
+  // 场景 4：无新提交时，只有暂存区含合法改动且工作区已恢复，也应识别出该改动并放行
+  const repo4 = mkRepo(t);
+  put(repo4, 'src/a.js', '2\n');
+  git(repo4, 'add', 'src/a.js');
+  put(repo4, 'src/a.js', '1\n');
+  const ok4 = JSON.parse(fence(repo4, ...ARGS, '--json').stdout);
+  assert.deepEqual([ok4.ok, ok4.data.changed], [true, ['src/a.js']]);
+
+  // 场景 5（非 Windows）：暂存字面含反斜杠的文件名并删工作区，路径同样保持原样不被规范化绕过
+  if (process.platform !== 'win32') {
+    const repo5 = mkRepo(t);
+    writeFileSync(join(repo5, 'docs\\evil.sh'), 'x\n');
+    git(repo5, 'add', 'docs\\evil.sh');
+    rmSync(join(repo5, 'docs\\evil.sh'));
+    const r5 = fence(repo5, '--base', 'base', '--fence', 'docs/');
+    assert.equal(r5.code, 4, r5.out);
+    assert.match(r5.out, /docs\\evil\.sh {2}← 不在 fence 内/);
+  }
+});
+
 // ───── 纯函数 ─────
 test('matches：通配、dir/、反斜杠路径与模式规范化', () => {
   const yes = [['src/a/b.js', 'src/'], ['src/a/b.js', 'src'], ['src/a.js', 'src/*.js'], ['a/b/c.md', '*.md'], ['a/b/c.md', '**/c.md'],

@@ -4,7 +4,7 @@
 //   node tools/eval/gates.mjs <运行目录> [--json] [--tools-root <检出>] [--only H1,H3] [--write]
 //
 // 输入是 run.mjs 建立的运行目录（布局见 tools/eval/lib/rundir.mjs）。每道硬门的判据：
-//   H1 规格 QA  —— 调 tools/qa/cli.mjs <delivery|visual|texts> <成片> --film <film.json> --profile <档位> --json，
+//   H1 规格 QA  —— 调 tools/qa/cli.mjs <delivery|visual> <成片>（texts / plates 不传成片位置参数）--film <film.json> --profile <档位> --json，
 //                  信封 ok:true；另用 ffprobe 实测宽高、帧率、帧数、音轨与任务规格一致
 //   H2 作品描述 —— node engine/production/film.js check films/<id> --json 退出码 0
 //   H3 写入范围 —— git status / git diff <基线> 的路径都在任务允许的范围内（对比基线哈希，排除评测方预置的文件）；
@@ -39,6 +39,7 @@ import { entryState } from './lib/sandbox.mjs';
 import { findQuote, gateAlias, loadReviewRecords } from './lib/review.mjs';
 import { filmDirOf, latestFilmRun, loadRun } from './lib/rundir.mjs';
 import { REPO_ROOT } from './lib/task.mjs';
+import { videoStreamSha256 } from '../../engine/render/lib/video-stream-hash.mjs';
 import { loadTranscript } from './lib/transcript.mjs';
 
 export const GATE_IDS = ['H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7'];
@@ -85,11 +86,43 @@ function delivery(ctx) {
 }
 
 function qaChecks(envelope, cwd) {
-  const inline = envelope?.data?.checks ?? envelope?.data?.report?.checks ?? envelope?.checks ?? null;
+  const inline = envelope?.result?.checks ?? envelope?.data?.checks ?? envelope?.data?.report?.checks ?? envelope?.checks ?? null;
   if (Array.isArray(inline)) return inline;
   const out = (envelope?.outputs ?? []).find(o => /report|qa/i.test(String(o.kind ?? '')) && String(o.path ?? '').endsWith('.json'));
   if (out) return readJsonIfExists(path.resolve(cwd, out.path))?.checks ?? null;
   return null;
+}
+
+const QA_NO_VIDEO_SUBS = new Set(['texts', 'plates']);
+
+function textsInputs(filmDir, runDir) {
+  const hasPage = Boolean(filmDir && fs.existsSync(path.join(filmDir, 'index.html')));
+  const hasOffscreen = Boolean(filmDir && fs.existsSync(path.join(filmDir, 'offscreen.mjs')));
+  const runTexts = runDir ? path.join(runDir, 'work', 'texts.json') : null;
+  const filmTexts = filmDir ? path.join(filmDir, 'work', 'texts.json') : null;
+  return {
+    hasPage,
+    hasOffscreen,
+    runTexts: runTexts && fs.existsSync(runTexts) ? runTexts : null,
+    filmTexts: filmTexts && fs.existsSync(filmTexts) ? filmTexts : null,
+  };
+}
+
+/**
+ * 运行目录里的文字采样（work/texts.json）是否就是这份成片（母版）的采样：按记录里的视频码流指纹核对。
+ * @returns {Promise<string|null>} 对不上时的原因；null 表示对应
+ */
+async function textsUnboundReason(textsFile, video) {
+  const doc = readJsonIfExists(textsFile);
+  if (typeof doc?.videoStreamSha256 !== 'string') return '采样没有记下对应成片的视频码流指纹';
+  let hash;
+  try {
+    hash = await videoStreamSha256(video, async args => {
+      const r = await runTool(process.env.FFMPEG || 'ffmpeg', args, { timeoutMs: 10 * 60 * 1000 });
+      return { code: r.error || r.timedOut ? null : r.exitCode, stdout: r.stdout, stderr: r.error ? String(r.error.message) : r.stderr };
+    });
+  } catch (e) { return `读不出成片的视频码流指纹（${e.message}）`; }
+  return doc.videoStreamSha256 === hash ? null : '采样的视频码流指纹与这份成片不符（采自另一份成片）';
 }
 
 // ── H1 ──
@@ -125,7 +158,41 @@ async function gateH1(ctx) {
     f.push(finding('unavailable', 'qa-missing', `判定工具不在：${relTo(ctx.toolsRoot, qaCli)}（P07 机器 QA 门尚未合入）`, { hint: '在含 P07 的提交上评测，或用 --tools-root 指向带 tools/qa 的检出' }));
   } else {
     for (const sub of task.qa?.commands ?? ['delivery']) {
-      const args = [sub, d.file, '--film', filmJson, '--profile', task.spec.profile, '--json'];
+      let args;
+      if (sub === 'texts') {
+        const ti = textsInputs(ctx.film.dir, d.runDir);
+        const hasSource = ti.hasPage || ti.hasOffscreen || Boolean(ti.runTexts || ti.filmTexts);
+        if (task.route === 'b' && !hasSource) {
+          const reason = 'B 路线原生片没有作品页面（index.html）、offscreen.mjs 或 work/texts.json';
+          evidence.qa[sub] = { exitCode: null, ok: null, skipped: true, reason, failed: [], command: null };
+          f.push(finding('info', 'qa-skipped', `qa ${sub} 跳过：${reason}`));
+          continue;
+        }
+        if (ti.runTexts) {
+          // 文字采样取自母版：先核对采样与运行目录的母版对应，再看 H1 选中的成片与母版的关系
+          const master = path.join(d.runDir, 'master.mp4');
+          const reason = fs.existsSync(master) ? await textsUnboundReason(ti.runTexts, master) : '运行目录没有母版 master.mp4，采样无从核对';
+          if (reason) {
+            evidence.qa[sub] = { exitCode: null, ok: null, skipped: true, reason, failed: [], command: null };
+            f.push(finding('unavailable', 'texts-evidence-unbound', `qa ${sub} 没有可核对的文字采样：${reason}`, { hint: '文字证据只认运行目录里母版自己的采样；重新出片后再判' }));
+            continue;
+          }
+          evidence.textsEvidence = { sample: relTo(wt, ti.runTexts), boundTo: relTo(wt, master), deliverable: evidence.deliverable, derivation: null };
+          if (path.resolve(d.file) !== path.resolve(master)) {
+            // 出片工具没有记下网页版取自哪份母版（只有各文件的 sha256），这层关系现在核对不了
+            evidence.textsEvidence.note = '文字证据来自母版，网页版与母版的派生关系无记录可核对';
+            f.push(finding('info', 'texts-evidence-from-master', `qa ${sub}：${evidence.textsEvidence.note}`));
+          }
+        }
+        args = [sub, '--film', filmJson, '--profile', task.spec.profile];
+        if (ti.runTexts) args.push('--run-dir', d.runDir);
+        else if (!ti.hasPage && !ti.hasOffscreen && ti.filmTexts) args.push('--texts', ti.filmTexts);
+        args.push('--json');
+      } else if (QA_NO_VIDEO_SUBS.has(sub)) {
+        args = [sub, '--film', filmJson, '--profile', task.spec.profile, '--json'];
+      } else {
+        args = [sub, d.file, '--film', filmJson, '--profile', task.spec.profile, '--json'];
+      }
       const res = await runNode(qaCli, args, { cwd: wt, timeoutMs: ctx.opts.qaTimeoutMs ?? 30 * 60 * 1000 });
       const { envelope, problems } = parseEnvelope(res.stdout);
       const checks = qaChecks(envelope, wt);

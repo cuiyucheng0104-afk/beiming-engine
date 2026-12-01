@@ -298,8 +298,12 @@ function pkgType(dir) {
   types.set(dir, t);
   return t;
 }
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+const raw = Buffer.concat(chunks).toString('utf8').trim();
+const files = raw ? JSON.parse(raw) : [];
 const out = [];
-for (const rel of JSON.parse(process.env.BEIMING_SYNTAX_FILES)) {
+for (const rel of files) {
   const abs = path.join(root, rel), ext = path.extname(rel).toLowerCase();
   let src;
   try { src = fs.readFileSync(abs, 'utf8'); } catch (e) { out.push({ file: rel, line: 0, message: e.message, mode: null }); continue; }
@@ -325,10 +329,11 @@ process.stdout.write(JSON.stringify(out));
 `;
 
 const PY_SYNTAX = String.raw`
-import ast, json, os, sys, warnings
+import ast, json, sys, warnings
 warnings.simplefilter('ignore')
 bad = []
-for f in json.loads(os.environ['BEIMING_SYNTAX_FILES']):
+raw = sys.stdin.buffer.read().decode('utf-8').strip()
+for f in (json.loads(raw) if raw else []):
     try:
         with open(f, 'rb') as fh:
             ast.parse(fh.read(), filename=f)
@@ -347,7 +352,7 @@ async function syntaxCheck(st, ctx) {
   const n = Math.max(2, (os.availableParallelism?.() || os.cpus().length || 2));
   if (js.length) {
     const r = await run(process.execPath, ['--experimental-vm-modules', '--no-warnings', '--input-type=module', '-e', JS_SYNTAX], {
-      cwd: ctx.root, env: { ...process.env, BEIMING_SYNTAX_ROOT: ctx.root, BEIMING_SYNTAX_FILES: JSON.stringify(js) }, stdout: 'capture', stderr: 'capture', timeoutMs: 120000,
+      cwd: ctx.root, env: { ...process.env, BEIMING_SYNTAX_ROOT: ctx.root }, input: JSON.stringify(js), stdout: 'capture', stderr: 'capture', timeoutMs: 120000,
     });
     let found;
     try { found = JSON.parse(r.stdout); } catch { found = [{ file: '(js)', line: 0, message: `JS 语法检查没能运行（退出码 ${r.code}）：${tail(r.stderr, 3).join(' ')}` }]; }
@@ -369,7 +374,9 @@ async function syntaxCheck(st, ctx) {
   let pyNote = '';
   if (py.length) {
     if (!ctx.py) throw new CliError(EXIT.ENV, 'PYTHON_MISSING', `有 ${py.length} 个 .py 要检查，但找不到 Python 解释器；用 --python 或 BEIMING_PY 指定`);
-    const r = await run(ctx.py.cmd, [...ctx.py.pre, '-c', PY_SYNTAX], { cwd: ctx.root, env: pythonEnv({ BEIMING_SYNTAX_FILES: JSON.stringify(py) }), stdout: 'capture', stderr: 'capture', timeoutMs: 120000 });
+    const r = await run(ctx.py.cmd, [...ctx.py.pre, '-c', PY_SYNTAX], {
+      cwd: ctx.root, env: pythonEnv(), input: JSON.stringify(py), stdout: 'capture', stderr: 'capture', timeoutMs: 120000,
+    });
     try { bad.push(...JSON.parse(r.stdout)); } catch { bad.push({ file: '(python)', line: 0, message: `Python 语法检查没能运行：${tail(r.stderr, 3).join(' ')}` }); }
     pyNote = `Python ${ctx.py.version}`;
   }

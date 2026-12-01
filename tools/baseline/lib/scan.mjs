@@ -81,7 +81,9 @@ export function listFiles(root, rels) {
 export function defaultTargets(root) {
   const t = ['engine'];
   if (fs.existsSync(path.join(root, 'films'))) t.push('films');
-  for (const r of ['routes/a-webgl/template', 'routes/b-native/template', 'routes/c-style/template']) if (fs.existsSync(path.join(root, r))) t.push(r);
+  for (const r of ['routes/a-webgl/template', 'routes/b-native/template', 'routes/c-style/template', 'routes/d-pathtrace/template']) {
+    if (fs.existsSync(path.join(root, r))) t.push(r);
+  }
   return t;
 }
 

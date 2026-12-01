@@ -1290,7 +1290,7 @@ async function worksDesktop(page) {
 }
 
 // 文案（S8）：可见文字、隐藏文字、alt/title/aria-label、meta 都查
-async function copyChecks(page, label) {
+export async function copyChecks(page, label, record = check) {
   const c = await P(page, 'copy');
   // 每项是 [查破折号用的全文, 查代号用的文字（去掉了署名区块）]
   const corpora = { 可见文字: [c.visible, c.visibleT], 全部文字节点: [c.all, c.allT], '替代文字（alt / title / aria-label）': [c.attrs.join('\n'), c.attrsT.join('\n')], 'meta 与标题': [c.meta.join('\n'), c.meta.join('\n')] };
@@ -1300,30 +1300,30 @@ async function copyChecks(page, label) {
     for (const t of FORBIDDEN_DASHES) if (text.includes(t)) hits.push(`${name}有破折号「${t}」：${text.slice(Math.max(0, text.indexOf(t) - 12), text.indexOf(t) + 12).replace(/\s+/g, ' ')}`);
   }
   const strayAttrib = c.attribBlocks.filter(b => !b.inFooter);
-  check('S8', `${label}：署名区块 [data-attribution] 只在页脚（共 ${c.attribBlocks.length} 处）`, strayAttrib.length === 0, strayAttrib.map(b => b.text.slice(0, 30)).join('；'));
-  check('S8', `${label}：可见文字、替代文字与 meta 里没有破折号与内部代号、TREATMENT 等残留`, hits.length === 0, hits.slice(0, 6).join('；'));
+  record('S8', `${label}：署名区块 [data-attribution] 只在页脚（共 ${c.attribBlocks.length} 处）`, strayAttrib.length === 0, strayAttrib.map(b => b.text.slice(0, 30)).join('；'));
+  record('S8', `${label}：可见文字、替代文字与 meta 里没有破折号与内部代号、TREATMENT 等残留`, hits.length === 0, hits.slice(0, 6).join('；'));
   // 作品口径：引言以“N 部成片，每一部都由代码合成出片”开头，注里写明素材来源见案例卡；旧说法哪里都不能有
   const lede = CLAIM.lede.exec(c.lede);
   const ledeN = lede ? Number(lede[1]) : null;
   const stale = [];
-  for (const [name, text] of Object.entries(corpora)) for (const t of CLAIM.old) if (text.includes(t)) stale.push(`${name}有旧说法「${t}」`);
-  check('S8', `${label}：作品口径：引言写“97 部成片，每一部都由代码合成出片”，注写明素材来源在案例卡里，旧说法（每一帧都由代码渲染、不是素材剪辑）不再出现`,
+  for (const [name, [text]] of Object.entries(corpora)) for (const t of CLAIM.old) if (text.includes(t)) stale.push(`${name}有旧说法「${t}」`);
+  record('S8', `${label}：作品口径：引言写“97 部成片，每一部都由代码合成出片”，注写明素材来源在案例卡里，旧说法（每一帧都由代码渲染、不是素材剪辑）不再出现`,
     ledeN === DATA_COUNTS.all && CLAIM.source.test(c.note) && stale.length === 0,
     `引言「${c.lede.slice(0, 40) || '没找到 #works .wk-lede'}」；注${CLAIM.source.test(c.note) ? '写了素材来源' : `没写素材来源：「${c.note.slice(0, 40)}」`}${stale.length ? `；${stale.slice(0, 4).join('；')}` : ''}`);
   const flat = c.visible.replace(/\s+/g, ' ');
   const lost = FACTS.filter(f => !flat.includes(f));
-  check('S8', `${label}：DESIGN 第 7 节的数字都在页面上（${FACTS.length} 条）`, lost.length === 0, lost.length ? `缺：${lost.join('，')}` : '');
+  record('S8', `${label}：DESIGN 第 7 节的数字都在页面上（${FACTS.length} 条）`, lost.length === 0, lost.length ? `缺：${lost.join('，')}` : '');
   const w = await P(page, 'works');
   const groupsOk = w.groups.length === 3 && w.groups.every(g => GROUP_COUNTS[g.key] === g.n && g.label === `${g.n} 部` && (g.toc === '' || g.toc === String(g.n)));
   const ledeCount = /(\d+) 部成片/.exec(c.lede);                 // 只核数字；措辞归上面的口径检查
-  check('S8', `${label}：各组实际格数 = 组标题数字 = 目录数字（66 / 7 / 24），合计 97 与引言一致`, groupsOk && w.all === 97 && !!ledeCount && Number(ledeCount[1]) === w.all,
+  record('S8', `${label}：各组实际格数 = 组标题数字 = 目录数字（66 / 7 / 24），合计 97 与引言一致`, groupsOk && w.all === 97 && !!ledeCount && Number(ledeCount[1]) === w.all,
     `${w.groups.map(g => `${g.key} ${g.n}（标题 ${g.label}，目录 ${g.toc}）`).join('，')}；引言 ${ledeCount ? ledeCount[1] : '读不出'} 部，实际 ${w.all} 部`);
   const badName = w.names.filter(n => !n || /TREATMENT|Treatment|导演阐述|处理方案|风格样片|\d+\s*秒|^\d+[\s._-]|[A-Za-z]{2,}-\d|_/.test(n));
   const badDur = w.durs.filter(d => !DURATION.test(d) || /\b0\d/.test(d));
-  check('S8', `${label}：作品标题只写片名，时长标签格式正确（20 秒、2 分 51 秒、整分钟写 3 分钟）`, badName.length === 0 && badDur.length === 0,
+  record('S8', `${label}：作品标题只写片名，时长标签格式正确（20 秒、2 分 51 秒、整分钟写 3 分钟）`, badName.length === 0 && badDur.length === 0,
     `${badName.length ? `可疑标题：${badName.slice(0, 5).join('，')}；` : ''}${badDur.length ? `可疑时长：${badDur.slice(0, 5).join('，')}` : `时长 ${new Set(w.durs).size} 种：${[...new Set(w.durs)].sort((a, b) => a.length - b.length || a.localeCompare(b)).join('，')}`}`);
   const longAlt = w.alts.filter(a => a.length > 40 || !a);
-  check('S8', `${label}：作品简介（海报 alt）每条 1 到 40 字`, longAlt.length === 0, longAlt.slice(0, 3).join('；'));
+  record('S8', `${label}：作品简介（海报 alt）每条 1 到 40 字`, longAlt.length === 0, longAlt.slice(0, 3).join('；'));
 }
 
 // ───────────────────────── 场景：mobile（S6） ─────────────────────────
@@ -1620,7 +1620,16 @@ async function main() {
   return gates.every(g => g.status === 'PASS') ? 0 : 1;
 }
 
-main().then(code => process.exit(code)).catch(e => {
-  console.error(e instanceof QAError ? `出错：${e.message}` : e);
-  process.exit(2);
-});
+function isEntry() {
+  if (!process.argv[1]) return false;
+  const real = p => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+  const a = real(process.argv[1]), b = real(fileURLToPath(import.meta.url));
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+if (isEntry()) {
+  main().then(code => process.exit(code)).catch(e => {
+    console.error(e instanceof QAError ? `出错：${e.message}` : e);
+    process.exit(2);
+  });
+}

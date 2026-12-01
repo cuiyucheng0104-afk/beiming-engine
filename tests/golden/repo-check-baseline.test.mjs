@@ -144,12 +144,16 @@ test('最小仓库是干净的；逐条造错，各规则都抓得到', () => {
     assert.ok(draft.findings.some(f => f.rule === 'baseline.references' && f.level === 'warn' && /草稿/.test(f.message)));
     fs.writeFileSync(kfFile, kfOrig);
 
-    // 9 新作品的渲染代码用了 Math.random
+    // 9 新作品与路径追踪模版的渲染代码用了 Math.random
     fs.mkdirSync(path.join(d, 'films/x'), { recursive: true });
     fs.writeFileSync(path.join(d, 'films/x/main.js'), 'window.render = t => { const a = Math.random(); };\n');
+    fs.mkdirSync(path.join(d, 'routes/d-pathtrace/template'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'routes/d-pathtrace/template/scene.ts'), 'export const jitter = () => Math.random();\n');
     const de = check(d).errors('baseline.determinism-scan');
     assert.ok(de.some(e => /Math\.random/.test(e.message) && e.file === 'films/x/main.js' && e.line === 1));
+    assert.ok(de.some(e => /Math\.random/.test(e.message) && e.file === 'routes/d-pathtrace/template/scene.ts' && e.line === 1));
     fs.rmSync(path.join(d, 'films'), { recursive: true });
+    fs.rmSync(path.join(d, 'routes'), { recursive: true });
 
     // 10 集合定义坏了
     fs.writeFileSync(path.join(d, 'tools/baseline/sets.json'), '{"schema": "nope"}');

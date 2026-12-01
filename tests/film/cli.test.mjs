@@ -211,6 +211,86 @@ test('D12 backend=webgpu：check 通过；build 默认走 offscreen（无需显�
   assert.ok(chkMissing.json?.data?.checks?.some(c => c.id === 'offscreen' && c.status === 'fail'));
 });
 
+test('闸门配置：film.json 写 skip / optional 不能绕过 build --final --delivery-mode review，退出码 4 且不建运行目录', () => {
+  const w = makeWork('c');
+  works.push(w);
+  const fj = path.join(w.dir, 'film.json');
+  const raw = JSON.parse(fs.readFileSync(fj, 'utf8'));
+  raw.gates = { look: 'skip', animatic: 'optional', final: 'required' };
+  fs.writeFileSync(fj, `${JSON.stringify(raw, null, 2)}\n`);
+  for (const args of [
+    ['build', w.rel, '--final', '--delivery-mode', 'review'],
+    ['render', w.rel, '--final', '--delivery-mode', 'review', '--frames', '0:2'],
+  ]) {
+    const r = runCli([...args, '--json']);
+    assert.equal(r.code, 4, `${args.join(' ')} → ${r.code}：${r.stderr}`);
+    assert.equal(r.json?.error?.code, 'contract.film-json-invalid');
+  }
+  assert.ok(!fs.existsSync(path.join(w.dir, 'out')), '配置违规拦截时不该建运行目录');
+});
+
+test('审阅命令时间字段：review status 显示记录时间；review reject 阻断终渲提示含时间不含 null；review approve final 写入 run.json 保留 recordedAt', () => {
+  const w = makeWork('c');
+  works.push(w);
+  // 1) review waive 后 review status（JSON 与文本）都带上真实时间
+  const uw = runCli(['review', 'waive', 'animatic', w.rel, '--reason', '用户跳过预演', '--quote', '预演不用给我看了', '--source', '测试会话第 1 条', '--json']);
+  assert.equal(uw.code, 0, uw.stderr);
+  const stJson = runCli(['review', 'status', w.rel, '--json']);
+  assert.equal(stJson.code, 0, stJson.stderr);
+  assert.match(stJson.json.data.gates.animatic.at || '', /^\d{4}-\d{2}-\d{2}T/, 'review status 的 at 不应为 null');
+  const stHuman = runCli(['review', 'status', w.rel]);
+  assert.equal(stHuman.code, 0, stHuman.stderr);
+  assert.ok(stHuman.stdout.includes(stJson.json.data.gates.animatic.at), 'review status 文本输出应包含审片时间');
+
+  // 2) 伪造一次已完成的 stills 运行，review reject look 后 build --final --delivery-mode review 报错带时间而非（null）
+  const outRoot = path.join(w.dir, 'out');
+  const stillsId = '20261110-100000-abcdef1';
+  const stillsDir = path.join(outRoot, stillsId);
+  fs.mkdirSync(path.join(stillsDir, 'stills'), { recursive: true });
+  fs.writeFileSync(path.join(stillsDir, 'contact.jpg'), 'jpg');
+  fs.writeFileSync(path.join(stillsDir, 'stills', 'f000000.jpg'), 'jpg');
+  fs.writeFileSync(path.join(stillsDir, 'run.json'), `${JSON.stringify({ schemaVersion: 1, job: 'stills', kind: 'still', outcome: 'complete', status: 'passed' }, null, 2)}\n`);
+  fs.writeFileSync(path.join(outRoot, 'latest-stills'), `${stillsId}\n`);
+
+  const rej = runCli(['review', 'reject', 'look', w.rel, '--quote', '色调偏冷，调整一下', '--source', '测试会话第 2 条', '--reviewer', '测试用户', '--json']);
+  assert.equal(rej.code, 0, rej.stderr);
+  const rejRec = JSON.parse(fs.readFileSync(path.join(ROOT, rej.json.data.record), 'utf8'));
+  assert.match(rejRec.at || '', /^\d{4}-\d{2}-\d{2}T/);
+  const blocked = runCli(['build', w.rel, '--final', '--delivery-mode', 'review', '--json']);
+  assert.equal(blocked.code, 4, blocked.stderr);
+  assert.equal(blocked.json.error.code, 'contract.gate-blocked');
+  assert.ok(blocked.json.error.message.includes(`用户要求修改（${rejRec.at}）`), `拒绝提示应带真实时间：${blocked.json.error.message}`);
+  assert.ok(!blocked.json.error.message.includes('（null）'), `拒绝提示不应出现（null）：${blocked.json.error.message}`);
+
+  // 3) 伪造一次通过 QA 的 final build 运行，review approve final 写回 run.json 时保留 recordedAt
+  const finalId = '20261110-101000-abcdef1';
+  const finalDir = path.join(outRoot, finalId);
+  fs.mkdirSync(path.join(finalDir, 'qa'), { recursive: true });
+  fs.writeFileSync(path.join(finalDir, 'master.mp4'), 'mp4');
+  fs.writeFileSync(path.join(finalDir, 'web.mp4'), 'mp4');
+  fs.writeFileSync(path.join(finalDir, 'contact.jpg'), 'jpg');
+  const qaSha = 'a'.repeat(64);
+  fs.writeFileSync(path.join(finalDir, 'qa', 'report.json'), `${JSON.stringify({ schemaVersion: 1, ok: true, input: { path: 'master.mp4', sha256: qaSha }, checks: [] }, null, 2)}\n`);
+  const spec = JSON.parse(fs.readFileSync(path.join(w.dir, 'film.json'), 'utf8'));
+  fs.writeFileSync(path.join(finalDir, 'run.json'), `${JSON.stringify({
+    schemaVersion: 1, projectId: w.name, shotId: 'ALL', route: 'c', backend: 'canvas',
+    job: 'build', kind: 'final', final: true, outcome: 'complete', status: 'passed',
+    actualDevice: 'TestGPU', actualGraphicsBackend: 'metal', actualEncoder: 'libx264',
+    expected: { frames: spec.output.frameCount },
+    output: { path: 'master.mp4', sha256: qaSha, width: spec.output.width, height: spec.output.height, fps: spec.output.fps, frames: spec.output.frameCount },
+    technicalAcceptance: { status: 'passed', evidence: ['qa/report.json'] },
+    creativeAcceptance: { status: 'not-reviewed', reviews: [] },
+  }, null, 2)}\n`);
+
+  const app = runCli(['review', 'approve', 'final', w.rel, '--run', finalId, '--quote', '成片可以交付', '--source', '测试会话第 3 条', '--reviewer', '测试用户', '--json']);
+  assert.equal(app.code, 0, app.stderr);
+  assert.equal(app.json.data.accepted, true, JSON.stringify(app.json.warnings));
+  const finRec = JSON.parse(fs.readFileSync(path.join(ROOT, app.json.data.record), 'utf8'));
+  const runBody = JSON.parse(fs.readFileSync(path.join(finalDir, 'run.json'), 'utf8'));
+  const entry = runBody.creativeAcceptance.reviews.at(-1);
+  assert.equal(entry.recordedAt, finRec.at, 'run.json 的审片条目应保留时间字段');
+});
+
 test('仓库卫生：上面这些命令跑完，除了测试作品自己，工作区没有多出任何改动', () => {
   const st = gitStatus([...works.map(w => w.rel), SIBLING]);
   if (st === null) return;   // 不是 git 检出
