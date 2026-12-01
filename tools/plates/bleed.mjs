@@ -6,6 +6,13 @@
 import { CliError, defineCommand, isMain, runCli } from '../lib/cli.mjs';
 
 export function bleed({ D, fov, tx = 0, ty = 0, tz = 0, pan = 0, tilt = 0, feather = 0, W = 1920, H = 1080 }) {
+  if (!(D > 0)) throw new RangeError(`D 须为正数，收到 ${D}`);
+  if (!(fov > 0 && fov < 180)) throw new RangeError(`fov 须在 0–180 度之间，收到 ${fov}`);
+  if (!(tz < D)) throw new RangeError(`tz（${tz}）须小于 D（${D}）`);
+  if (!(Math.abs(pan) < 90)) throw new RangeError(`pan 须满足 |pan| < 90 度，收到 ${pan}`);
+  if (!(Math.abs(tilt) < 90)) throw new RangeError(`tilt 须满足 |tilt| < 90 度，收到 ${tilt}`);
+  if (!(W > 0 && H > 0)) throw new RangeError(`W、H 须为正数，收到 ${W}x${H}`);
+  if (!(feather >= 0)) throw new RangeError(`feather 不能为负，收到 ${feather}`);
   const f = (H / 2) / Math.tan(fov * Math.PI / 360), m = D / (D - tz);
   const side = (T, a, rot) => {
     const shift = f * Math.abs(T) / D, turn = f * Math.tan(Math.abs(rot) * Math.PI / 180);
@@ -31,10 +38,10 @@ export const command = defineCommand({
     tx: { type: 'number', arg: '<米>', describe: '横移' },
     ty: { type: 'number', arg: '<米>', describe: '升降' },
     tz: { type: 'number', arg: '<米>', describe: '前推（拉镜写负数）' },
-    pan: { type: 'number', arg: '<度>', describe: '最大水平转角' },
-    tilt: { type: 'number', arg: '<度>', describe: '最大俯仰转角' },
+    pan: { type: 'number', arg: '<度>', describe: '最大水平转角（|pan| < 90）' },
+    tilt: { type: 'number', arg: '<度>', describe: '最大俯仰转角（|tilt| < 90）' },
     feather: { type: 'number', arg: '<像素>', min: 0, describe: '羽化宽度，默认 0' },
-    size: { type: 'string', arg: '<宽x高>', describe: '设计稿尺寸，默认 1920x1080' },
+    size: { type: 'string', arg: '<宽x高>', describe: '画幅尺寸（正整数），默认 1920x1080' },
   },
   examples: ['node tools/plates/bleed.mjs --depth 1800 --fov 16 --tx 2.5 --ty 0.5 --tz 14 --feather 40'],
   exitCodes: { 0: '成功', 2: '用法错误' },
@@ -43,9 +50,13 @@ export const command = defineCommand({
     if (!(o.depth > 0)) throw new CliError('usage.bad-depth', '--depth 必填，正数（米）', '例：--depth 1800');
     if (!(o.fov > 0 && o.fov < 180)) throw new CliError('usage.bad-fov', '--fov 必填，0–180 之间的竖直视场（度）', '例：--fov 16');
     if ((o.tz ?? 0) >= o.depth) throw new CliError('usage.bad-tz', `--tz ${o.tz} 不小于层深 ${o.depth}：相机会推过这一层`, '把 --tz 改小，或这一层改成三维物体');
-    const m = /^(\d+)x(\d+)$/.exec(o.size || '1920x1080');
-    if (!m) throw new CliError('usage.bad-size', `--size ${o.size} 写成 1920x1080`, null);
-    const r = bleed({ D: o.depth, fov: o.fov, tx: o.tx ?? 0, ty: o.ty ?? 0, tz: o.tz ?? 0, pan: o.pan ?? 0, tilt: o.tilt ?? 0, feather: o.feather ?? 0, W: +m[1], H: +m[2] });
+    if (!(Math.abs(o.pan ?? 0) < 90)) throw new CliError('usage.bad-pan', `--pan ${o.pan} 超出平面底板范围（需满足 |pan| < 90 度）`, '大角度摇镜改用穹顶（engine/stage/dome.js）或逐帧投影');
+    if (!(Math.abs(o.tilt ?? 0) < 90)) throw new CliError('usage.bad-tilt', `--tilt ${o.tilt} 超出平面底板范围（需满足 |tilt| < 90 度）`, '大角度俯仰改用穹顶（engine/stage/dome.js）或逐帧投影');
+    const sizeArg = o.size ?? '1920x1080';
+    const m = /^(\d+)x(\d+)$/.exec(sizeArg);
+    const W = m ? +m[1] : 0, H = m ? +m[2] : 0;
+    if (!m || !(W > 0 && H > 0)) throw new CliError('usage.bad-size', `--size ${o.size} 须为正整数 <宽>x<高>，例如 1920x1080`, null);
+    const r = bleed({ D: o.depth, fov: o.fov, tx: o.tx ?? 0, ty: o.ty ?? 0, tz: o.tz ?? 0, pan: o.pan ?? 0, tilt: o.tilt ?? 0, feather: o.feather ?? 0, W, H });
     for (const [k, v] of [['左右边', r.leftRight], ['上下边', r.topBottom]])
       ctx.out(`${k}：平移 ${v.shift} + 转角 ${v.turn} ${v.expand >= 0 ? '+' : '−'} 扩张 ${Math.abs(v.expand)} = ${v.o} px；加羽化 ${v.feather}、余量 ${v.safety} → 每侧至少画出画框 ${v.total} px`);
     return { data: r };

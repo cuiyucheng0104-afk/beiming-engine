@@ -9,9 +9,10 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { codepointsOf, missingChars, unicodeRange, parseFontsManifest, GlyphError } from '../../engine/style/fonts.js';
 import { validateLock, loadLock, cacheStatus, cacheDir, findFontPython } from '../../tools/fonts/lock.mjs';
+import { plan, readFilm } from '../../tools/fonts/subset.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const SUBSET = path.join(ROOT, 'tools/fonts/subset.mjs');
@@ -156,4 +157,201 @@ test('真正子集化：缺字立即失败；成功时子集覆盖全部文字�
     assert.match(JSON.parse(r2.stdout).error.message, /缺字.*𠀀/);
     assert.equal(JSON.parse(r2.stdout).error.code, 'contract.missing-glyphs');
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test('plan：字族 slug 撞名时加短哈希避免覆写，现有 ASCII 字族文件名不变', () => {
+  const lock = loadLock();
+  // 正常不撞名的 ASCII 字族文件名保持原样
+  const dAscii = tmpFilm(FILM);
+  try {
+    const items = plan(lock, readFilm(dAscii).fam);
+    assert.deepEqual(items.map(it => it.file), ['bm-title-400.woff2', 'bm-text-400.woff2']);
+  } finally { fs.rmSync(dAscii, { recursive: true, force: true }); }
+
+  // 两个全中文字族同字重：不能都退化成 font-400.woff2
+  const zhFilm = {
+    schemaVersion: 2, id: 'zh-collide', title: '测试', route: 'a',
+    fonts: [
+      { family: '标题', source: 'ma-shan-zheng' },
+      { family: '正文', source: 'noto-sans-sc', weight: 400 },
+    ],
+    texts: [
+      { id: 't1', text: '晨', font: '标题' },
+      { id: 't2', text: '北', font: '正文' },
+    ],
+  };
+  const dZh = tmpFilm(zhFilm);
+  const dZhRev = tmpFilm({ ...zhFilm, fonts: [...zhFilm.fonts].reverse() });
+  try {
+    const items = plan(lock, readFilm(dZh).fam);
+    assert.notEqual(items[0].file, items[1].file, '撞名字族必须分配不同文件名');
+    for (const it of items) assert.match(it.file, /^font-[0-9a-f]{8}-400\.woff2$/);
+    // 顺序无关：调换声明顺序后各自文件名不变
+    const rev = plan(lock, readFilm(dZhRev).fam);
+    const byFamily = list => Object.fromEntries(list.map(it => [it.family, it.file]));
+    assert.deepEqual(byFamily(rev), byFamily(items));
+  } finally {
+    fs.rmSync(dZh, { recursive: true, force: true });
+    fs.rmSync(dZhRev, { recursive: true, force: true });
+  }
+
+  // ASCII 符号不同但 slug 相同的字族同样区分文件名
+  const dSameSlug = tmpFilm({
+    schemaVersion: 2, id: 'slug-collide', title: '测试', route: 'a',
+    fonts: [
+      { family: 'BM Title', source: 'ma-shan-zheng' },
+      { family: 'BM-Title', source: 'noto-sans-sc', weight: 400 },
+    ],
+    texts: [
+      { id: 't1', text: '晨', font: 'BM Title' },
+      { id: 't2', text: '北', font: 'BM-Title' },
+    ],
+  });
+  try {
+    const items = plan(lock, readFilm(dSameSlug).fam);
+    assert.notEqual(items[0].file, items[1].file);
+    for (const it of items) assert.match(it.file, /^bm-title-[0-9a-f]{8}-400\.woff2$/);
+  } finally { fs.rmSync(dSameSlug, { recursive: true, force: true }); }
+});
+
+function withMockSubsetEnv(fn) {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-subset-mock-'));
+  try {
+    const woffA = fs.readFileSync(path.join(ROOT, 'films/chendu/fonts/bm-title-400.woff2'));
+    const woffB = fs.readFileSync(path.join(ROOT, 'films/chendu/fonts/bm-text-500.woff2'));
+    const shaOf = b => crypto.createHash('sha256').update(b).digest('hex');
+    const cache = path.join(work, 'cache');
+    fs.mkdirSync(cache, { recursive: true });
+    fs.writeFileSync(path.join(cache, 'MockA.woff2'), woffA);
+    fs.writeFileSync(path.join(cache, 'MockB.woff2'), woffB);
+
+    const mockLock = {
+      schema: 'beiming.fonts-lock/1',
+      cacheDir: '.cache/fonts',
+      fonts: [
+        {
+          id: 'mock-a', family: 'Mock A', style: 'Regular', weight: 400, variable: false, version: '1.0',
+          license: 'OFL-1.1', licenseFile: 'fonts/licenses/OFL-mashanzheng.txt',
+          copyright: 'Copyright Test', reservedFontNames: [],
+          file: 'MockA.woff2', bytes: woffA.length, sha256: shaOf(woffA),
+          urls: ['https://example.invalid/MockA.woff2'],
+        },
+        {
+          id: 'mock-b', family: 'Mock B', style: 'Regular', weight: 400, variable: false, version: '1.0',
+          license: 'OFL-1.1', licenseFile: 'fonts/licenses/OFL-notosanssc.txt',
+          copyright: 'Copyright Test', reservedFontNames: [],
+          file: 'MockB.woff2', bytes: woffB.length, sha256: shaOf(woffB),
+          urls: ['https://example.invalid/MockB.woff2'],
+        },
+      ],
+    };
+
+    // 临时测试桩：仅在子进程内替换 fonts.lock.json 读取，并提供离线 fontTools 桩包
+    const preload = path.join(work, 'preload.mjs');
+    fs.writeFileSync(preload, [
+      "import fs from 'node:fs';",
+      "import path from 'node:path';",
+      'const target = path.resolve(process.env.BM_TEST_LOCK_TARGET);',
+      'const payload = process.env.BM_TEST_LOCK_JSON;',
+      'const orig = fs.readFileSync;',
+      'fs.readFileSync = function readFileSyncPatched(p, ...rest) {',
+      "  if (typeof p === 'string' && path.resolve(p) === target) {",
+      '    return rest[0] ? payload : Buffer.from(payload, "utf8");',
+      '  }',
+      '  return orig.call(this, p, ...rest);',
+      '};',
+    ].join('\n'));
+
+    const pyPkg = path.join(work, 'pypkg');
+    fs.mkdirSync(path.join(pyPkg, 'fontTools/subset'), { recursive: true });
+    fs.mkdirSync(path.join(pyPkg, 'fontTools/varLib/instancer'), { recursive: true });
+    fs.writeFileSync(path.join(pyPkg, 'brotli.py'), '# test stub\n');
+    fs.writeFileSync(path.join(pyPkg, 'fontTools/__init__.py'), 'version = "0.0-test"\n');
+    fs.writeFileSync(path.join(pyPkg, 'fontTools/varLib/__init__.py'), '');
+    fs.writeFileSync(path.join(pyPkg, 'fontTools/varLib/instancer/__init__.py'), '');
+    fs.writeFileSync(path.join(pyPkg, 'fontTools/subset/__init__.py'), '');
+    fs.writeFileSync(path.join(pyPkg, 'fontTools/subset/__main__.py'), [
+      'import os, shutil, sys',
+      'src = sys.argv[1]',
+      'txt = out = None',
+      'for a in sys.argv[2:]:',
+      '    if a.startswith("--text-file="): txt = a.split("=", 1)[1]',
+      '    elif a.startswith("--output-file="): out = a.split("=", 1)[1]',
+      'fail_char = os.environ.get("BM_TEST_FAIL_CHAR", "")',
+      'if fail_char and txt and fail_char in open(txt, encoding="utf-8").read():',
+      '    sys.stderr.write("mock subset failure\\n")',
+      '    sys.exit(1)',
+      'shutil.copyfile(src, out)',
+    ].join('\n'));
+
+    const runMock = (args, extraEnv = {}) => spawnSync(
+      process.execPath,
+      ['--import', pathToFileURL(preload).href, SUBSET, ...args],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PYTHONPATH: process.env.PYTHONPATH ? `${pyPkg}${path.delimiter}${process.env.PYTHONPATH}` : pyPkg,
+          BM_TEST_LOCK_TARGET: path.join(ROOT, 'fonts/fonts.lock.json'),
+          BM_TEST_LOCK_JSON: JSON.stringify(mockLock),
+          ...extraEnv,
+        },
+      },
+    );
+    return fn({ cache, runMock });
+  } finally { fs.rmSync(work, { recursive: true, force: true }); }
+}
+
+test('subset.mjs：字族 slug 撞名端到端不互相覆写且 --check 通过', () => {
+  withMockSubsetEnv(({ cache, runMock }) => {
+    const dZh = tmpFilm({
+      schemaVersion: 2, id: 'zh-e2e', title: '测试', route: 'a',
+      fonts: [{ family: '标题', source: 'mock-a' }, { family: '正文', source: 'mock-b' }],
+      texts: [{ id: 't1', text: '晨', font: '标题' }, { id: 't2', text: '北', font: '正文' }],
+    });
+    try {
+      const r = runMock([dZh, '--cache', cache, '--json']);
+      assert.equal(r.status, 0, r.stderr || r.stdout);
+      const M = JSON.parse(fs.readFileSync(path.join(dZh, 'fonts/fonts.json'), 'utf8'));
+      assert.equal(M.fonts.length, 2);
+      assert.notEqual(M.fonts[0].file, M.fonts[1].file);
+      const chk = runMock([dZh, '--check', '--json']);
+      assert.equal(chk.status, 0, chk.stderr || chk.stdout);
+    } finally { fs.rmSync(dZh, { recursive: true, force: true }); }
+  });
+});
+
+test('subset.mjs：循环中途失败原子回滚，不覆写已有目标文件也不留半成品', () => {
+  withMockSubsetEnv(({ cache, runMock }) => {
+    // 1. 已有目标目录：第 2 个字族失败时，第 1 个目标文件与旧清单均不得被改写
+    const dAtom = tmpFilm({
+      schemaVersion: 2, id: 'atom-e2e', title: '测试', route: 'a',
+      fonts: [{ family: 'BM Title', source: 'mock-a' }, { family: 'BM Text', source: 'mock-b' }],
+      texts: [{ id: 't1', text: '晨', font: 'BM Title' }, { id: 't2', text: '北', font: 'BM Text' }],
+    });
+    try {
+      const outDir = path.join(dAtom, 'fonts');
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, 'bm-title-400.woff2'), 'OLD-TITLE-SENTINEL');
+      fs.writeFileSync(path.join(outDir, 'fonts.json'), '{"sentinel":true}\n');
+      const r = runMock([dAtom, '--cache', cache, '--json'], { BM_TEST_FAIL_CHAR: '北' });
+      assert.equal(r.status, 1, r.stdout);
+      assert.equal(fs.readFileSync(path.join(outDir, 'bm-title-400.woff2'), 'utf8'), 'OLD-TITLE-SENTINEL', '第 2 个字族失败时不得覆写第 1 个目标文件');
+      assert.equal(fs.readFileSync(path.join(outDir, 'fonts.json'), 'utf8'), '{"sentinel":true}\n', '失败时旧清单保持完整');
+      assert.equal(fs.readdirSync(outDir).some(n => n.startsWith('.subset-')), false, '失败时清理临时目录');
+    } finally { fs.rmSync(dAtom, { recursive: true, force: true }); }
+
+    // 2. 首次生成中途失败：不留半成品 .woff2 也不留空 fonts/ 目录
+    const dFresh = tmpFilm({
+      schemaVersion: 2, id: 'fresh-fail', title: '测试', route: 'a',
+      fonts: [{ family: 'BM Title', source: 'mock-a' }, { family: 'BM Text', source: 'mock-b' }],
+      texts: [{ id: 't1', text: '晨', font: 'BM Title' }, { id: 't2', text: '北', font: 'BM Text' }],
+    });
+    try {
+      const r = runMock([dFresh, '--cache', cache, '--json'], { BM_TEST_FAIL_CHAR: '北' });
+      assert.equal(r.status, 1, r.stdout);
+      assert.equal(fs.existsSync(path.join(dFresh, 'fonts/bm-title-400.woff2')), false, '中途失败不得留下半成品子集文件');
+      assert.equal(fs.existsSync(path.join(dFresh, 'fonts')), false, '首次生成失败不得留下空 fonts 目录');
+    } finally { fs.rmSync(dFresh, { recursive: true, force: true }); }
+  });
 });
