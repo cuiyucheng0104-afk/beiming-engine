@@ -764,3 +764,129 @@ setInterval(() => {}, 1000);`;
   assert.equal(r.leaked, true, '组外还握着管道的进程要记为残留');
   assert.ok(alive(+fs.readFileSync(pidFile, 'utf8')), '组外的孙进程不该被总控按名字或进程号以外的方式清掉');
 });
+
+test('Python 探测：BEIMING_PYTHON 优先于 BEIMING_PY，显式变量或损坏 .venv 不静默回退', { skip: !python() && '没有 Python' }, async t => {
+  const pyInfo = python();
+  const realPy = spawnSync(pyInfo.cmd, [...pyInfo.pre, '-c', 'import sys; print(sys.executable)'], { encoding: 'utf8', windowsHide: true }).stdout.trim();
+  const { root, cleanup } = makeRepo({ 'tests/py/test_ok.py': PASS_PY, 'tests/py/helper_b.py': 'def double(x):\n    return 2 * x\n' });
+  t.after(cleanup);
+  const missingPy = path.join(root, 'no-such-python');
+  const probeUrl = pathToFileURL(RUN_TESTS).href;
+
+  await t.test('同时设置 BEIMING_PYTHON 与 BEIMING_PY 时 BEIMING_PYTHON 优先', () => {
+    const bothOk = spawnSync(process.execPath, [
+      '--input-type=module', '-e',
+      `import { resolvePython } from ${JSON.stringify(probeUrl)}; console.log(JSON.stringify(resolvePython(${JSON.stringify(root)})));`,
+    ], { encoding: 'utf8', env: { ...process.env, BEIMING_PYTHON: realPy, BEIMING_PY: realPy, PYTHON: realPy } });
+    assert.equal(bothOk.status, 0, bothOk.stderr);
+    assert.equal(JSON.parse(bothOk.stdout).label, 'BEIMING_PYTHON', 'BEIMING_PYTHON 应优先于 BEIMING_PY');
+  });
+
+  await t.test('BEIMING_PYTHON 指向不存在路径时不得静默回退到 BEIMING_PY 或系统 Python', async () => {
+    const badMain = await runNode(RUN_TESTS, ['--root', root, '--json'], {
+      env: { BEIMING_PYTHON: missingPy, BEIMING_PY: realPy, PYTHON: realPy },
+    });
+    assert.equal(badMain.code, 3, `坏 BEIMING_PYTHON 不应静默回退：${badMain.stderr}`);
+    assert.equal(badMain.json.error.code, 'PYTHON_MISSING');
+  });
+
+  await t.test('坏 BEIMING_PY、坏 PYTHON 或损坏 .venv 均不得静默回退到系统 Python', async () => {
+    for (const key of ['BEIMING_PY', 'PYTHON']) {
+      const r = await runNode(RUN_TESTS, ['--root', root, '--json'], {
+        env: { BEIMING_PYTHON: '', BEIMING_PY: '', PYTHON: '', [key]: missingPy },
+      });
+      assert.equal(r.code, 3, `坏 ${key} 不应静默回退到系统 Python：${r.stderr}`);
+      assert.equal(r.json.error.code, 'PYTHON_MISSING');
+    }
+    fs.mkdirSync(path.join(root, '.venv'));
+    const badVenv = await runNode(RUN_TESTS, ['--root', root, '--json'], {
+      env: { BEIMING_PYTHON: '', BEIMING_PY: '', PYTHON: '' },
+    });
+    assert.equal(badVenv.code, 3, `损坏的 .venv 不应静默回退到系统 Python：${badVenv.stderr}`);
+    assert.equal(badVenv.json.error.code, 'PYTHON_MISSING');
+  });
+});
+
+test('run-tests --help 列出 BEIMING_PYTHON 并与环境探测顺序一致', async () => {
+  const help = await runNode(RUN_TESTS, ['--help']);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /BEIMING_PYTHON.*BEIMING_PY.*PYTHON/, '--help 应按 BEIMING_PYTHON → BEIMING_PY → PYTHON 顺序列出');
+});
+
+test('浏览器探测：空目录、缺 INSTALLATION_COMPLETE、缺可执行文件与目录型 BEIMING_CHROME 均判不可用', async t => {
+  const { root, cleanup } = makeRepo({
+    'node_modules/playwright-core/browsers.json': JSON.stringify({
+      browsers: [{ name: 'chromium-headless-shell', revision: '9999', browserVersion: '1.0.0' }],
+    }),
+    'tests/b/a.test.mjs': PASS_NODE,
+  });
+  t.after(cleanup);
+  const pwDir = path.join(root, 'pw-browsers');
+  const shellDir = path.join(pwDir, 'chromium_headless_shell-9999');
+  const binDir = path.join(shellDir, 'chrome-headless-shell-test');
+  const env = { BEIMING_CHROME: '', PLAYWRIGHT_BROWSERS_PATH: pwDir };
+
+  // 1. 目录不存在 → exit 3
+  const absent = await runNode(RUN_TESTS, ['--root', root, '--require', 'browser', '--json'], { env });
+  assert.equal(absent.code, 3);
+  assert.equal(absent.json.error.code, 'ENV_MISSING');
+
+  // 2. 只有空目录（缺 INSTALLATION_COMPLETE 与可执行文件）→ 仍须 exit 3
+  fs.mkdirSync(binDir, { recursive: true });
+  const emptyDir = await runNode(RUN_TESTS, ['--root', root, '--require', 'browser', '--json'], { env });
+  assert.equal(emptyDir.code, 3, `空目录不应判为已安装浏览器：${emptyDir.stdout}`);
+  assert.equal(emptyDir.json.error.code, 'ENV_MISSING');
+
+  // 3. 有 INSTALLATION_COMPLETE 但缺可执行文件 → 仍须 exit 3
+  fs.writeFileSync(path.join(shellDir, 'INSTALLATION_COMPLETE'), '');
+  const noExe = await runNode(RUN_TESTS, ['--root', root, '--require', 'browser', '--json'], { env });
+  assert.equal(noExe.code, 3, `缺可执行文件不应判为已安装浏览器：${noExe.stdout}`);
+  assert.equal(noExe.json.error.code, 'ENV_MISSING');
+
+  // 4. 补齐可执行文件后 → 通过（exit 0）
+  fs.writeFileSync(path.join(binDir, WIN ? 'chrome-headless-shell.exe' : 'chrome-headless-shell'), '');
+  const ok = await runNode(RUN_TESTS, ['--root', root, '--require', 'browser', '--json'], { env });
+  assert.equal(ok.code, 0, ok.stderr);
+
+  // 5. BEIMING_CHROME 指向目录而非文件 → exit 3
+  const dirChrome = await runNode(RUN_TESTS, ['--root', root, '--require', 'browser', '--json'], {
+    env: { BEIMING_CHROME: binDir, PLAYWRIGHT_BROWSERS_PATH: pwDir },
+  });
+  assert.equal(dirChrome.code, 3, `目录型 BEIMING_CHROME 不应判为可用：${dirChrome.stdout}`);
+  assert.equal(dirChrome.json.error.code, 'ENV_MISSING');
+});
+
+test('FFmpeg 探测：尊重 FFPROBE 与 FFMPEG 环境变量，坏 FFPROBE 不得放行', async t => {
+  const { root, cleanup } = makeRepo({ 'tests/f/a.test.mjs': PASS_NODE });
+  t.after(cleanup);
+  const missingProbe = path.join(root, 'no-such-ffprobe');
+
+  // 1. 显式设置不存在的 FFPROBE：即使 PATH 里有 ffmpeg / ffprobe 也必须 exit 3
+  const badProbe = await runNode(RUN_TESTS, ['--root', root, '--require', 'ffmpeg', '--json'], {
+    env: { FFPROBE: missingProbe },
+  });
+  assert.equal(badProbe.code, 3, `坏 FFPROBE 不应被忽略：${badProbe.stdout}`);
+  assert.equal(badProbe.json.error.code, 'ENV_MISSING');
+  assert.match(badProbe.json.error.message, /FFPROBE/);
+
+  // 2. POSIX 下用自定义路径的 FFMPEG / FFPROBE 替身，清空 PATH 仍可通过，且任一指向坏路径时失败
+  if (!WIN) {
+    const binDir = path.join(root, 'custom-bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const fakeFf = path.join(binDir, 'my-ffmpeg');
+    const fakeFp = path.join(binDir, 'my-ffprobe');
+    fs.writeFileSync(fakeFf, '#!/bin/sh\necho "ffmpeg version 8.0.1 Copyright"\n');
+    fs.writeFileSync(fakeFp, '#!/bin/sh\necho "ffprobe version 8.0.1 Copyright"\n');
+    fs.chmodSync(fakeFf, 0o755);
+    fs.chmodSync(fakeFp, 0o755);
+    const customOk = await runNode(RUN_TESTS, ['--root', root, '--require', 'ffmpeg', '--json'], {
+      env: { PATH: '', FFMPEG: fakeFf, FFPROBE: fakeFp },
+    });
+    assert.equal(customOk.code, 0, `双变量自定义 FFMPEG / FFPROBE 应不依赖 PATH 通过：${customOk.stderr}`);
+    const customBadFp = await runNode(RUN_TESTS, ['--root', root, '--require', 'ffmpeg', '--json'], {
+      env: { PATH: '', FFMPEG: fakeFf, FFPROBE: missingProbe },
+    });
+    assert.equal(customBadFp.code, 3);
+    assert.equal(customBadFp.json.error.code, 'ENV_MISSING');
+  }
+});

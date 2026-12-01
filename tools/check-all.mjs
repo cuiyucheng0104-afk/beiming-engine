@@ -46,10 +46,10 @@ const STEPS = {
     details: j => j && { summary: j.summary, suites: (j.suites || []).map(s => ({ id: s.id, status: s.status, counts: s.counts, skipReason: s.skipReason })) },
   },
   styles: { title: '风格索引', blocking: true, tool: 'tools/c-styles.mjs', build: c => ({ cmd: process.execPath, args: [c.at('tools/c-styles.mjs'), '--check'] }) },
-  cases: { title: '案例库', blocking: true, tool: 'tools/casebook.py', python: true, build: c => ({ cmd: c.py.cmd, args: [...c.py.pre, c.at('tools/casebook.py'), 'check'], env: pythonEnv() }) },
+  cases: { title: '案例库', blocking: true, tool: 'tools/casebook.py', python: true, build: c => ({ cmd: c.py.cmd, args: [...c.py.pre, c.at('tools/casebook.py'), 'check'], env: pythonEnv({}, { root: c.root }) }) },
   directing: {
     title: '导演规范', blocking: true, tool: 'tools/check_directing_docs.py', optional: true, python: true,
-    build: c => ({ cmd: c.py.cmd, args: [...c.py.pre, c.at('tools/check_directing_docs.py'), c.at('routes/directing')], env: pythonEnv() }),
+    build: c => ({ cmd: c.py.cmd, args: [...c.py.pre, c.at('tools/check_directing_docs.py'), c.at('routes/directing')], env: pythonEnv({}, { root: c.root }) }),
   },
   syntax: { title: '语法', blocking: true, inline: syntaxCheck },
   changelog: {
@@ -77,7 +77,7 @@ export const HELP = `北冥仓库 · 检查总入口（npm run check）
   --list            列出步骤、命令与是否阻塞，不执行
   --fail-fast       第一个阻塞步骤失败就停，剩下的标为未运行
   --timeout <秒>    每一步的时限（默认 300；tests 默认 900）
-  --python <解释器> 案例库、导演规范与测试里的 Python（默认依次找 BEIMING_PY、PYTHON、tools/env/py.mjs、.venv、python3…）
+  --python <解释器> 案例库、导演规范与测试里的 Python（默认依次找 BEIMING_PYTHON、BEIMING_PY、PYTHON、.venv、python3、python、py -3.12、py -3）
   --root <目录>     检查另一个检出（给 tests/ci 的夹具用）
   --json            stdout 只输出一个 JSON 对象（附录 C2 信封 + steps）；各步输出在 stderr
   --report <文件>   另把同一个 JSON 写进文件
@@ -186,7 +186,13 @@ async function runStep(st, def, ctx) {
     if (def.optional) { st.status = 'skip'; st.reason = `${def.tool} 不存在`; return; }
     throw new CliError(EXIT.ENV, 'TOOL_MISSING', `缺少 ${def.tool}（这一步是必需的）`);
   }
-  if (def.python && !ctx.py) throw new CliError(EXIT.ENV, 'PYTHON_MISSING', `找不到 Python 解释器（试过：${(resolvePython.tried || []).join('、')}）；用 --python 或 BEIMING_PY 指定`);
+  if (def.python && !ctx.py) {
+    throw new CliError(EXIT.ENV, 'PYTHON_MISSING',
+      resolvePython.lastError
+        ? `找不到可用的 Python 解释器：${resolvePython.lastError}`
+        : `找不到 Python 解释器（试过：${(resolvePython.tried || []).join('、')}）；用 --python、BEIMING_PYTHON 或 BEIMING_PY 指定`,
+      resolvePython.lastHint || '');
+  }
   if (def.inline) { await def.inline(st, ctx); return; }
   const b = def.build(ctx);
   st.command = [b.cmd === process.execPath ? 'node' : b.cmd, ...b.args].join(' ');
@@ -373,9 +379,15 @@ async function syntaxCheck(st, ctx) {
   }
   let pyNote = '';
   if (py.length) {
-    if (!ctx.py) throw new CliError(EXIT.ENV, 'PYTHON_MISSING', `有 ${py.length} 个 .py 要检查，但找不到 Python 解释器；用 --python 或 BEIMING_PY 指定`);
+    if (!ctx.py) {
+      throw new CliError(EXIT.ENV, 'PYTHON_MISSING',
+        resolvePython.lastError
+          ? `有 ${py.length} 个 .py 要检查，但 Python 解释器不可用：${resolvePython.lastError}`
+          : `有 ${py.length} 个 .py 要检查，但找不到 Python 解释器；用 --python、BEIMING_PYTHON 或 BEIMING_PY 指定`,
+        resolvePython.lastHint || '');
+    }
     const r = await run(ctx.py.cmd, [...ctx.py.pre, '-c', PY_SYNTAX], {
-      cwd: ctx.root, env: pythonEnv(), input: JSON.stringify(py), stdout: 'capture', stderr: 'capture', timeoutMs: 120000,
+      cwd: ctx.root, env: pythonEnv({}, { root: ctx.root }), input: JSON.stringify(py), stdout: 'capture', stderr: 'capture', timeoutMs: 120000,
     });
     try { bad.push(...JSON.parse(r.stdout)); } catch { bad.push({ file: '(python)', line: 0, message: `Python 语法检查没能运行：${tail(r.stderr, 3).join(' ')}` }); }
     pyNote = `Python ${ctx.py.version}`;
@@ -460,7 +472,7 @@ async function ruffReport(st, ctx) {
   const [cmd, pre] = found;
   const ver = spawnSync(cmd, [...pre, '--version'], { encoding: 'utf8', timeout: 20000, windowsHide: true }).stdout.trim();
   st.command = [cmd, ...pre, 'check', '--output-format', 'json', '--exit-zero', '.'].join(' ');
-  const r = await run(cmd, [...pre, 'check', '--output-format', 'json', '--exit-zero', '.'], { cwd: ctx.root, env: pythonEnv(), stdout: 'capture', stderr: 'pipe', timeoutMs: 1000 * (ctx.opts.timeout || 300) });
+  const r = await run(cmd, [...pre, 'check', '--output-format', 'json', '--exit-zero', '.'], { cwd: ctx.root, env: pythonEnv({}, { root: ctx.root }), stdout: 'capture', stderr: 'pipe', timeoutMs: 1000 * (ctx.opts.timeout || 300) });
   let res;
   try { res = JSON.parse(r.stdout); } catch {
     st.status = 'error'; st.exitCode = r.code; st.reason = `ruff 没有给出结果（退出码 ${r.code}）：${tail(r.stderr, 3).join(' ')}`;
