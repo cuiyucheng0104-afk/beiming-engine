@@ -117,7 +117,9 @@ export function readBlenderExr(bytes) {
   for (;;) {
     const attrs = new Map();
     for (let name; (name = str());) {
-      const type = str(), size = d.readInt32LE(pos);
+      const type = str(), size = pos + 4 <= d.length ? d.readInt32LE(pos) : -1;
+      // 大小是负数时读的位置往回走，能绕回同一个属性上转不出来
+      if (size < 0 || pos + 4 + size > d.length) fail(`属性 ${name} 的大小 ${size} 不对`);
       attrs.set(name, { type, value: d.subarray(pos + 4, pos + 4 + size) });
       pos += 4 + size;
     }
@@ -128,7 +130,9 @@ export function readBlenderExr(bytes) {
     if (attrs.get('type') && !/scanlineimage/.test(attrs.get('type').value.toString('latin1'))) fail('部件不是扫描线');
     const chans = [];
     for (let p = 0; p < list.length - 1;) {
-      const end = list.indexOf(0, p), name = list.toString('latin1', p, end), type = list.readInt32LE(end + 1);
+      const end = list.indexOf(0, p);
+      if (end < p || end + 17 > list.length) fail('通道表不完整');
+      const name = list.toString('latin1', p, end), type = list.readInt32LE(end + 1);
       if (type !== 2) fail(`${name} 不是 32 位浮点`);
       chans.push(name);
       p = end + 17;
@@ -137,16 +141,21 @@ export function readBlenderExr(bytes) {
     if (!multi) break;
   }
   const { width, height } = parts[0];
+  if (!(width > 0 && height > 0)) fail(`画面尺寸 ${width}×${height} 不对`);
   if (parts.some(p => p.width !== width || p.height !== height)) fail('各部件的画面尺寸不同');
   pos += parts.length * height * 8; // 偏移表：不压缩时一行一块，下面按块头里的部件号与行号放
   const channels = Object.create(null);
   for (const p of parts) for (const c of p.chans) channels[c] = new Float32Array(width * height);
   for (let k = 0; k < parts.length * height; k++) {
+    if (pos + (multi ? 12 : 8) > d.length) fail('文件被截断');
     const part = multi ? d.readInt32LE(pos) : 0;
     if (multi) pos += 4;
-    const p = parts[part], y = d.readInt32LE(pos) - p.minY, size = d.readInt32LE(pos + 4);
-    if (!p || y < 0 || y >= height || size !== width * 4 * p.chans.length) fail('扫描线块头不对');
+    const p = parts[part];
+    if (!p) fail('扫描线块头不对');
+    const y = d.readInt32LE(pos) - p.minY, size = d.readInt32LE(pos + 4);
+    if (y < 0 || y >= height || size !== width * 4 * p.chans.length) fail('扫描线块头不对');
     pos += 8;
+    if (pos + size > d.length) fail('文件被截断');
     p.chans.forEach((c, j) => { for (let x = 0; x < width; x++) channels[c][y * width + x] = d.readFloatLE(pos + (j * width + x) * 4); });
     pos += size;
   }
@@ -175,6 +184,7 @@ export function flipRows(px, width, height) {
 
 /** 逐分量比：{ maxAbs, maxRel, worst（判据比值最大的一个：比值、像素、分量、两边的值）, pass } */
 export function compare(ours, ref, width) {
+  if (ours.length !== ref.length) throw new Error(`两张图大小不同：${ours.length} 个数对 ${ref.length} 个`);
   let maxAbs = 0, maxRel = 0, worst = { ratio: 0 };
   for (let i = 0; i < ref.length; i++) {
     const d = Math.abs(ours[i] - ref[i]);
@@ -252,7 +262,8 @@ export function runParity(o = {}) {
     // 不降噪的差：同一个判据下带噪颜色离 Combined 多远，说明这一帧的降噪确实动了画面
     const noisy = compare(inputs.color, ref, w);
     const record = {
-      format: 'core-oidn-parity/0.1', platform: lib.platform, build, blender: blender ?? lib.entry.blender, oidn: lib.entry.oidn,
+      // 给了现成的 EXR 时 blender 记 null：它是哪个 Blender 渲的这里没有核对过，不拿锁文件的版本顶上
+      format: 'core-oidn-parity/0.1', platform: lib.platform, build, blender, oidn: lib.entry.oidn,
       oidnLibs: Object.fromEntries(Object.entries(lib.entry.files).filter(([f]) => f.startsWith('libOpenImageDenoise'))),
       kernel: built.key, device, prefilter, quality: 'high', rows, spp, width: w, height: h, exrSha256: sha256(bytes), sceneSha256: o.exr ? null : sha256(SCENE),
       tolerance: TOLERANCE, maxAbs: cmp.maxAbs, maxRel: cmp.maxRel, worst: cmp.worst, pass: cmp.pass, bitwiseEqual: cmp.maxAbs === 0,

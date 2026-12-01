@@ -161,6 +161,7 @@ export async function runProbe({ machine = null, bin } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-core-probe-'));
   const env = { lock: null, tier: 'draft', workspace: path.join(tmp, 'ws'), filmDir: tmp };
   const src = await startSource({ bin });
+  let other = null;
   const opened = async (s, frames, opts) => {
     const dir = path.join(tmp, `${s.id}-${fs.readdirSync(tmp).length}`);
     writePack(dir, packOf(s, frames, opts));
@@ -222,7 +223,7 @@ export async function runProbe({ machine = null, bin } = {}) {
     const seqSession = await opened(turn, frames);
     const sequential = await pass(seqSession, FRAMES);
     const repeat = await pass(seqSession, FRAMES);
-    const other = await startSource({ bin });
+    other = await startSource({ bin });
     const dir = path.join(tmp, `${turn.id}-shuffled`);
     writePack(dir, packOf(turn, frames));
     const shuffled = await pass(await other.open(shotInput(turn, dir, frames.length), env), shuffledFrames());
@@ -245,6 +246,9 @@ export async function runProbe({ machine = null, bin } = {}) {
     const determinism = { frames: FRAMES.length, repeatSame: same(repeat), shuffledSame: same(shuffled), distinctAcrossFrames: new Set(sequential.map((x) => x.digest)).size };
     return { report, readings, observations: { objectIdMetaIous, normalSamples: normals.length, normalMedianDeg: report.rows.find((r) => r.id === 'normal-space').measured.normalMedianDeg }, determinism, runs: { patches, planes, anchors }, caps };
   } finally {
+    // 两个帧源起的常驻渲染进程都停掉：留着就一直占着显卡的上下文与显存
+    await src.stop();
+    await other?.stop();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }

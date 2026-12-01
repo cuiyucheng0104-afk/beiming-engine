@@ -227,12 +227,16 @@ test('从 Blender 导出的场景包（BEIMING_CORE_TEST_PACKS）经帧源接口
 test('一致性探针：七项（颜色线性度、深度、编号与元数据、法线、相机约定、乱序、重复两遍）都过 evaluateSourceConformance', async (t) => {
   const bin = renderer(t);
   if (!bin) return;
+  // 本进程名下还活着的常驻渲染进程（core-render serve）：探针起的两个帧源跑完都要停掉，不留着占显卡的上下文与显存
+  const serving = () => (process.platform === 'win32' ? [] : spawnSync('pgrep', ['-P', String(process.pid), '-f', ' serve --presets '], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean));
+  const before = serving();
   let out;
   try { out = await runProbe({ bin, machine: process.platform }); } catch (e) {
     if (E2E || e.code) throw e;
     t.skip(`渲不出来（多半是没有显卡）：${e.message.split('\n').at(-1)}`);
     return;
   }
+  assert.deepEqual(serving().filter((pid) => !before.includes(pid)), [], '探针跑完还留着常驻渲染进程');
   for (const row of out.report.rows) t.diagnostic(`${row.id} ${row.status} ${JSON.stringify(row.measured)}`);
   t.diagnostic(`确定性：${JSON.stringify(out.determinism)}`);
   assert.equal(out.report.ok, true, JSON.stringify(out.report.rows.filter((r) => r.status !== 'pass')));

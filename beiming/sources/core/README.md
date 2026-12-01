@@ -28,6 +28,7 @@ await s.close(); await src.stop();
 - 装载之前的判定（宿主、作者模式、锁、卡、资产、叠加层）与 three 帧源共用 `../three/plan.mjs` 的 `planOpen`；卡、资产、叠加层这个帧源都没接，带着来报 `contract.unsupported-input`。
 - 层写在 `env.workspace/r<会话内序号>-f<帧号>/` 下，文件名与格式见 [path/README.md](path/README.md)「读场景包」；同目录另有一张 `preview.png`。
 - 尺寸是镜头输入的 `output.size` 乘生效的缩放再四舍五入；采样数、缩放的取值次序：这次调用 → 镜头条目的 `tiers` → 能力声明。
+- 高光的能量补偿：帧源发给内核的请求不带预设覆盖，用的是内核默认预设（`path/presets/cinematic.json`）的 `energyCompensation: 0`，也就是单次散射的 GGX。Blender 的原理化 BSDF 默认是多重散射 GGX，所以同一个场景包经帧源出的粗糙高光比 Cycles 暗：Cycles 自己的金属白炉读数里，单次散射在粗糙度 0.5 时是多重散射的 0.89 倍，粗糙度 1.0 时是 0.37 倍（`chassis/cycles-furnace-metal.json`）。对拍脚本各自带 `energyCompensation: 1` 的覆盖（[path/README.md](path/README.md)「读场景包」）；帧源还没有接这个开关。
 
 ## 出了哪些通道，没出哪些
 

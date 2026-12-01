@@ -59,10 +59,12 @@ export function gammaQ(a, x) {
 
 /**
  * Pearson χ² 拟合优度检验。期望频数小于 minExpected 的箱合成一箱；合起来仍不够时并进期望最小的那一箱。
- * 有箱期望为 0 却落了样本，说明采样到了概率密度为零的地方，直接判 p = 0。自由度 = 合并后的箱数 − 1。
+ * 有箱期望为 0 却落了样本，说明采样到了概率密度为零的地方，直接判 p = 0；有箱的期望是负数或不是有限数也直接判 p = 0。
+ * 自由度 = 合并后的箱数 − 1。
  */
 export function chi2Test(observed, expected, { minExpected = 5 } = {}) {
-  for (let i = 0; i < expected.length; i++) if (expected[i] <= 0 && observed[i] > 0) return { chi2: Infinity, dof: 0, p: 0, bins: 0, zeroBin: i };
+  // 期望是负数或不是有限数（概率密度出了负值、NaN）同样直接判：留着它，合箱时会和别的箱的期望抵消，连带丢掉真落了样本的箱
+  for (let i = 0; i < expected.length; i++) if (!(expected[i] >= 0) || expected[i] === Infinity || (expected[i] === 0 && observed[i] > 0)) return { chi2: Infinity, dof: 0, p: 0, bins: 0, zeroBin: i };
   const kept = [];
   const pool = { o: 0, e: 0 };
   for (let i = 0; i < expected.length; i++) {
@@ -83,7 +85,8 @@ export function chi2Test(observed, expected, { minExpected = 5 } = {}) {
  *   pdf 是 WGSL 表达式，用变量 wo（单位向量）给出立体角测度的概率密度。
  * 分箱：θ ∈ [0, π] 等分 nTheta 份、φ ∈ [0, 2π) 等分 nPhi 份，覆盖整个球面；另加一箱「被拒」，
  * 它的期望是 n·(1 − 全部箱的积分)。各箱期望 = n·∫箱 pdf dω，每箱内 sub×sub 个点的中点法，被积函数 pdf·sinθ。
- * 所有 case 共用同一串均匀数 u（mulberry32，种子 seed）。返回每个 case 的 { chi2, dof, p, bins, lost: { observed, expected } }。
+ * 所有 case 共用同一串均匀数 u（mulberry32，种子 seed）。返回每个 case 的 { chi2, dof, p, bins, invalid, lost: { observed, expected } }；
+ * invalid 是分不进箱的有效样本数（方向不是有限数或是零向量），不为 0 时 p 记 0。
  */
 export async function directionChi2({ source, cases, n = 1_000_000, seed = 1, nTheta = 64, nPhi = 64, sub = 32 }) {
   const u = makeInputs({ name: 'directionChi2', inputs: [['u', 'vec3f', [0, 1]]] }, n, seed);
@@ -109,21 +112,32 @@ export async function directionChi2({ source, cases, n = 1_000_000, seed = 1, nT
   ]);
   const { outputs } = await runGpu(jobs);
   return cases.map((c, k) => {
-    const s = outputs[2 * k], integral = outputs[2 * k + 1];
-    const observed = new Float64Array(nb + 1), expected = new Float64Array(nb + 1);
-    for (let i = 0; i < n; i++) {
-      if (s[4 * i + 3] === 0) { observed[nb]++; continue; }
-      const x = s[4 * i], y = s[4 * i + 1], z = s[4 * i + 2];
-      const t = Math.min(nTheta - 1, Math.floor((Math.acos(Math.max(-1, Math.min(1, z / Math.hypot(x, y, z)))) / Math.PI) * nTheta));
-      const p = Math.min(nPhi - 1, Math.floor((((Math.atan2(y, x) + 2 * Math.PI) % (2 * Math.PI)) / (2 * Math.PI)) * nPhi));
-      observed[t * nPhi + p]++;
-    }
+    const integral = outputs[2 * k + 1], { observed, invalid } = binDirections(outputs[2 * k], n, nTheta, nPhi), expected = new Float64Array(nb + 1);
     let total = 0;
     for (let b = 0; b < nb; b++) total += (expected[b] = n * integral[b]);
     // 被拒那一箱的期望是两个大数之差，数值积分的误差全落在它上面；算出来略小于 0 时按 0
     expected[nb] = Math.max(0, n - total);
-    return { ...c, ...chi2Test(observed, expected), lost: { observed: observed[nb], expected: expected[nb] } };
+    return { ...c, ...withInvalid(chi2Test(observed, expected), invalid), lost: { observed: observed[nb], expected: expected[nb] } };
   });
+}
+
+/** 有坏样本（分箱时认不出落在哪的有效样本）的检验直接判 p = 0，个数带在 invalid 里 */
+const withInvalid = (r, invalid) => (invalid ? { ...r, p: 0, invalid } : { ...r, invalid });
+
+/** 方向样本分箱：s 是每个样本 (x, y, z, 1 有效 | 0 被拒)，θ、φ 各等分，最后一箱是被拒的。有效样本的方向不是有限数或是零向量
+ *  时落不进任何一箱：记进 invalid，不悄悄丢掉 */
+export function binDirections(s, n, nTheta, nPhi) {
+  const nb = nTheta * nPhi, observed = new Float64Array(nb + 1);
+  let invalid = 0;
+  for (let i = 0; i < n; i++) {
+    if (s[4 * i + 3] === 0) { observed[nb]++; continue; }
+    const x = s[4 * i], y = s[4 * i + 1], z = s[4 * i + 2], len = Math.hypot(x, y, z);
+    if (!(len > 0 && len < Infinity)) { invalid++; continue; }
+    const t = Math.min(nTheta - 1, Math.floor((Math.acos(Math.max(-1, Math.min(1, z / len))) / Math.PI) * nTheta));
+    const p = Math.min(nPhi - 1, Math.floor((((Math.atan2(y, x) + 2 * Math.PI) % (2 * Math.PI)) / (2 * Math.PI)) * nPhi));
+    observed[t * nPhi + p]++;
+  }
+  return { observed, invalid };
 }
 
 /**
@@ -131,7 +145,8 @@ export async function directionChi2({ source, cases, n = 1_000_000, seed = 1, nT
  * 被中点法积成 0 的细条里仍会落样本，误判为采样到了概率密度为零的地方；映射到区域自己的坐标上，箱的边界与支撑集的边界重合。
  * cases: [{ name, sample, density, ...其余原样带回 }]：sample 是用变量 u（vec3f，[0,1) 均匀数）写的 WGSL 表达式，给出
  * vec3f(x, y, 1 有效 | 0 被拒)，x、y ∈ [0, 1]；density 是用变量 p（vec2f）写的 WGSL 表达式，给出对 dx·dy 的概率密度。
- * nx×ny 个箱，每箱 sub×sub 个点的中点法，另加一箱「被拒」，期望 n·(1 − 全部箱的积分)。返回同 directionChi2。
+ * nx×ny 个箱，每箱 sub×sub 个点的中点法，另加一箱「被拒」，期望 n·(1 − 全部箱的积分)。返回同 directionChi2
+ * （invalid 是落在单位正方形外面或不是有限数的有效样本数）。
  */
 export async function gridChi2({ source, cases, n = 1_000_000, seed = 1, nx = 64, ny = 64, sub = 8, filterTables }) {
   const u = makeInputs({ name: 'gridChi2', inputs: [['u', 'vec3f', [0, 1]]] }, n, seed);
@@ -153,18 +168,26 @@ export async function gridChi2({ source, cases, n = 1_000_000, seed = 1, nx = 64
   ]);
   const { outputs } = await runGpu(jobs, { filterTables });
   return cases.map((c, k) => {
-    const s = outputs[2 * k], integral = outputs[2 * k + 1];
-    const observed = new Float64Array(nb + 1), expected = new Float64Array(nb + 1);
-    for (let i = 0; i < n; i++) {
-      if (s[3 * i + 2] === 0) { observed[nb]++; continue; }
-      const x = Math.min(nx - 1, Math.max(0, Math.floor(s[3 * i] * nx))), y = Math.min(ny - 1, Math.max(0, Math.floor(s[3 * i + 1] * ny)));
-      observed[y * nx + x]++;
-    }
+    const integral = outputs[2 * k + 1], { observed, invalid } = binGrid(outputs[2 * k], n, nx, ny), expected = new Float64Array(nb + 1);
     let total = 0;
     for (let b = 0; b < nb; b++) total += (expected[b] = n * integral[b]);
     expected[nb] = Math.max(0, n - total);
-    return { ...c, ...chi2Test(observed, expected), lost: { observed: observed[nb], expected: expected[nb] } };
+    return { ...c, ...withInvalid(chi2Test(observed, expected), invalid), lost: { observed: observed[nb], expected: expected[nb] } };
   });
+}
+
+/** 单位正方形上的样本分箱：s 是每个样本 (x, y, 1 有效 | 0 被拒)，最后一箱是被拒的。有效样本落在 [0, 1] 外面或不是有限数
+ *  记进 invalid：夹进边上的箱就把「采样点出了支撑集」盖住了（恰好等于 1 算在最后一箱里） */
+export function binGrid(s, n, nx, ny) {
+  const nb = nx * ny, observed = new Float64Array(nb + 1);
+  let invalid = 0;
+  for (let i = 0; i < n; i++) {
+    if (s[3 * i + 2] === 0) { observed[nb]++; continue; }
+    const u = s[3 * i], v = s[3 * i + 1];
+    if (!(u >= 0 && u <= 1 && v >= 0 && v <= 1)) { invalid++; continue; }
+    observed[Math.min(ny - 1, Math.floor(v * ny)) * nx + Math.min(nx - 1, Math.floor(u * nx))]++;
+  }
+  return { observed, invalid };
 }
 
 /**
@@ -232,7 +255,8 @@ export function polygonIrradiance(P, N, corners) {
  * 反射叶的互易：f(wi, wo) = f(wo, wi)，f 是不含出射余弦的 BSDF，也就是 eval(wi, wo)/cos(N, wo)（eval 是 Cycles 约定的求值，
  * 已含出射方向的余弦）。cases: [{ name, eval }]，eval 是 WGSL 表达式，可用 N = (0, 0, 1)、wi、wo，给出求值的一个通道。
  * 两个方向在上半球里按面积均匀取（u 的四个分量），余弦都不小于 cosMin（贴地时 λ ∝ 1/cos 把一个 ULP 放大，同闭包一层的收窄）；
- * 两边都是 0 的组不算，一边是 0 另一边不是记作相对误差 1。返回每个 case 的 { maxRel, worst: [wi.z, wo.z, 两边的值], counted }
+ * 两边都是 0 的组不算，一边是 0 另一边不是记作相对误差 1。返回每个 case 的 { maxRel, worst: [wi.z, wo.z, 两边的值], counted, nonFinite }；
+ * nonFinite 是任一边出了非有限数的组数，调用方要它是 0
  */
 export async function reciprocity({ source, cases, n = 1_000_000, seed = 1, cosMin = 0.05 }) {
   const u = makeInputs({ name: 'reciprocity', inputs: [['u', 'vec3f', [0, 1]], ['v', 'f32', [0, 1]]] }, n, seed);
@@ -247,16 +271,20 @@ fn recip_dir(z: f32, phi: f32) -> vec3f { let r = sqrt(max(1.0 - z * z, 0.0)); r
   outp[i * 4u + 2u] = wi.z;
   outp[i * 4u + 3u] = wo.z;`) }));
   const { outputs } = await runGpu(jobs);
-  return cases.map((c, k) => {
-    const o = outputs[k];
-    let maxRel = 0, worst = null, counted = 0;
-    for (let i = 0; i < n; i++) {
-      const a = o[4 * i], b = o[4 * i + 1];
-      if (a === 0 && b === 0) continue;
-      counted++;
-      const rel = Math.abs(a - b) / Math.max(Math.abs(a), Math.abs(b));
-      if (!(rel <= maxRel)) { maxRel = rel; worst = [o[4 * i + 2], o[4 * i + 3], a, b]; }
-    }
-    return { ...c, maxRel, worst, counted };
-  });
+  return cases.map((c, k) => ({ ...c, ...reciprocityOf(outputs[k], n) }));
+}
+
+/** 互易的读数：o 是每个样本 (f(wi, wo), f(wo, wi), wi.z, wo.z)。相对差不是有限数的组（任一边是 NaN、无穷）单独数进 nonFinite，
+ *  不进 maxRel：拿「不小于等于」更新最大值的写法会让一个 NaN 把前面量到的差洗掉，下一组有限的又把 NaN 盖掉 */
+export function reciprocityOf(o, n) {
+  let maxRel = 0, worst = null, counted = 0, nonFinite = 0;
+  for (let i = 0; i < n; i++) {
+    const a = o[4 * i], b = o[4 * i + 1];
+    if (a === 0 && b === 0) continue;
+    counted++;
+    const rel = Math.abs(a - b) / Math.max(Math.abs(a), Math.abs(b));
+    if (!Number.isFinite(rel)) nonFinite++;
+    else if (rel > maxRel) { maxRel = rel; worst = [o[4 * i + 2], o[4 * i + 3], a, b]; }
+  }
+  return { maxRel, worst, counted, nonFinite };
 }

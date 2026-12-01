@@ -234,19 +234,26 @@ export function columns(hdr, w, h) {
  *  判定对 Cycles 表给出的期望（盒式宽 1 不查表，对连续盒式）；对连续滤波函数的那一列（continuousWorst）只记录 */
 export function knifeCase(bin, kind, width, { ref = bin, args = ['--pixel-filter', kind, '--filter-width', String(width)] } = {}) {
   const { hdr } = render(bin, knifePack(), KNIFE, args);
+  const continuous = plateau => knifeExpected(kind, width, plateau);
+  return { name: `${kind} ${width}`, kind, width, ...knifeJudge(hdr, kind === 'box' && width === 1 ? continuous : plateau => tableExpected(ref, kind, width, plateau), continuous) };
+}
+
+/** 一张刀口图的判定（不渲）：expected(平台)、continuous(平台) 各给出每一列的期望 */
+export function knifeJudge(hdr, expected, continuous) {
   const cols = columns(hdr, KNIFE.w, KNIFE.h);
   const plat = meanSe(cols.slice(...KNIFE.plateau).map(c => c.mean)), plateau = plat.mean;
-  const continuous = knifeExpected(kind, width, plateau);
-  const exp = kind === 'box' && width === 1 ? continuous : tableExpected(ref, kind, width, plateau);
-  // 标准误把平台的标准误按这一列的覆盖比例算进去（期望是平台乘一个确定的数）
+  const exp = expected(plateau), cont = continuous(plateau);
+  // 标准误把平台的标准误按这一列的覆盖比例算进去（期望是平台乘一个确定的数）。标准误不是有限数（平台是 0 时是 0/0，图里有
+  // 非有限数时也是）说明这一列没有可比的东西，记成无穷多个标准误：全黑的图期望也全是 0，不这样就每一列都「恰好相等」
   const zOf = (c, e) => {
     const se = Math.hypot(c.se, (e / plateau) * plat.se);
+    if (!Number.isFinite(se)) return { se, z: Infinity };
     return { se, z: se > 0 ? (c.mean - e) / se : (c.mean === e ? 0 : Infinity) };
   };
-  const rows = cols.map((c, i) => ({ column: i, mean: c.mean, expected: exp[i], ...zOf(c, exp[i]), continuous: continuous[i], zContinuous: zOf(c, continuous[i]).z }));
+  const rows = cols.map((c, i) => ({ column: i, mean: c.mean, expected: exp[i], ...zOf(c, exp[i]), continuous: cont[i], zContinuous: zOf(c, cont[i]).z }));
   const worst = rows.reduce((a, b) => (Math.abs(b.z) > Math.abs(a.z) ? b : a));
   const cw = rows.reduce((a, b) => (Math.abs(b.zContinuous) > Math.abs(a.zContinuous) ? b : a));
-  return { name: `${kind} ${width}`, kind, width, plateau, rows, worst, continuousWorst: { column: cw.column, expected: cw.continuous, z: cw.zContinuous }, ok: rows.every(r => Math.abs(r.z) <= GATES.knifeSE) };
+  return { plateau, rows, worst, continuousWorst: { column: cw.column, expected: cw.continuous, z: cw.zContinuous }, ok: plateau > 0 && rows.every(r => Math.abs(r.z) <= GATES.knifeSE) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------

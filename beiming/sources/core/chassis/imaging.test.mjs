@@ -6,7 +6,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { test } from 'node:test';
 import { OUT, sourceKey } from './build.mjs';
-import { CORNER, GATES, GLOSSY, GLOSSY_REF, KNIFE_CASES, NEGATIVE, clampedSky, cornerBounces, cornerQuads, filterCdf, geometryOk, glossyPack, mirrorBounces, mirrorQuads, regionReading, runImaging, viewBounces } from './imaging.mjs';
+import { CORNER, GATES, GLOSSY, GLOSSY_REF, KNIFE, KNIFE_CASES, NEGATIVE, clampedSky, cornerBounces, cornerQuads, filterCdf, geometryOk, glossyPack, knifeExpected, knifeJudge, mirrorBounces, mirrorQuads, regionReading, runImaging, viewBounces } from './imaging.mjs';
 
 const E2E = process.env.BEIMING_CHASSIS_E2E === '1';
 
@@ -60,6 +60,21 @@ test('连续滤波函数的累积分布：两端是 0 与 1，对称，盒式是
     assert.ok(Math.abs(F(0.3) + F(-0.3) - 1) < 1e-9, `${kind} ${w}`);
   }
   assert.ok(Math.abs(filterCdf('box', 3)(0.75) - 0.75) < 1e-9);
+});
+
+test('刀口的判定：照期望出的图过；全黑的图、带非有限数的图没有可比的东西，不过', () => {
+  const expected = plateau => knifeExpected('gaussian', 1.5, plateau);
+  const image = column => { const hdr = new Float32Array(3 * KNIFE.w * KNIFE.h); for (let i = 0; i < KNIFE.w * KNIFE.h; i++) hdr.fill(column(i % KNIFE.w), 3 * i, 3 * i + 3); return hdr; };
+  // 期望是双精度、图是单精度：每列差在单精度的舍入以内，标准误为 0 时要逐位相等，所以期望也先舍到单精度
+  const exact = knifeExpected('gaussian', 1.5, 0.75).map(Math.fround);
+  const good = knifeJudge(image(x => exact[x]), () => exact, () => exact);
+  assert.equal(good.plateau, 0.75);
+  assert.equal(good.ok, true);
+  const black = knifeJudge(image(() => 0), expected, expected);
+  assert.equal(black.ok, false, '全黑的图每一列都「恰好等于」期望 0');
+  assert.equal(black.worst.z, Infinity);
+  assert.equal(knifeJudge(image(x => (x === 20 ? NaN : exact[x])), () => exact, () => exact).ok, false);
+  assert.equal(knifeJudge(image(() => NaN), expected, expected).ok, false);
 });
 
 test('端到端：成像一路的第 2 级（刀口剖面、几何、夹取、滤光泽、逐位相同、负对照）', { timeout: 7_200_000 }, async t => {

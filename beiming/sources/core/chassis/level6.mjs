@@ -169,12 +169,15 @@ export async function runIsolation({ log = () => {} } = {}) {
       const workspace = path.join(tmp, name);
       fs.mkdirSync(workspace);
       const src = await startSource({ bin });
-      const input = { film: 'level6-isolation', output: { size: [64, 36], fps: '24/1' }, shot: { id: 's01', in: 0, out: 1, source: 'core', host: 'offscreen', mode: 'build-script', entry: dir, colorRef: 'scene', seed: 7, tiers: { draft: { samples: 8, scale: 1 } } } };
-      const s = await src.open(input, { lock: null, tier: 'draft', workspace, filmDir: tmp });
-      const r = await s.render(0, {}, ['color']);
-      await s.close();
-      const file = path.join(workspace, r.layers.color.file);
-      return { color: sha256(fs.readFileSync(file)), preview: sha256(fs.readFileSync(path.join(path.dirname(file), 'preview.png'))) };
+      // 帧源起的常驻渲染进程要停掉（会话的 close 不停它）：留着就一直占着显卡的上下文与显存
+      try {
+        const input = { film: 'level6-isolation', output: { size: [64, 36], fps: '24/1' }, shot: { id: 's01', in: 0, out: 1, source: 'core', host: 'offscreen', mode: 'build-script', entry: dir, colorRef: 'scene', seed: 7, tiers: { draft: { samples: 8, scale: 1 } } } };
+        const s = await src.open(input, { lock: null, tier: 'draft', workspace, filmDir: tmp });
+        const r = await s.render(0, {}, ['color']);
+        await s.close();
+        const file = path.join(workspace, r.layers.color.file);
+        return { color: sha256(fs.readFileSync(file)), preview: sha256(fs.readFileSync(path.join(path.dirname(file), 'preview.png'))) };
+      } finally { await src.stop(); }
     };
     const a = await once(plain, 'plain'), b = await once(broken, 'broken');
     return { inject: POST_INJECT.map((x) => `${x.file}：${x.to.trim()}`), plain: a, broken: b, colorSame: a.color === b.color, previewChanged: a.preview !== b.preview, pass: a.color === b.color && a.preview !== b.preview };
@@ -253,6 +256,8 @@ export async function runLevel6({ only, devices, root, featureSpp = 64, log = ()
   const want = (p) => !only || only.includes(p);
   const report = { format: 'beiming.core.level6/1', limits: { ...LIMITS }, platform: `${process.platform}-${process.arch}` };
   if (want('denoise')) report.denoise = runDenoise({ devices, log });
+  // 只要了特征层对比又没有参考包：什么都没跑，不交一份「判的几项全过」的报告
+  if (!root && only?.length && only.every((p) => p === 'features')) throw missing('参考包根目录（--root 或 BEIMING_CORE_LADDER_ROOT）：只要了特征层对比，没有它什么都跑不了');
   if (want('features')) report.features = root ? runFeatures({ root, spp: featureSpp, log }) : { skipped: '没给参考包根目录' };
   if (want('color')) report.color = await runColor({ blenderBin: findBlender(), log });
   if (want('isolation')) report.isolation = await runIsolation({ log });

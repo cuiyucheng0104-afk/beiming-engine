@@ -316,6 +316,15 @@ static const Entry table[] = {
        o[3] = m.bsdf->energy_scale;
        put3(o + 4, m.bsdf->weight);
      }},
+    /* 同上一项，不做能量补偿（preserve_energy 为假） */
+    {"bsdf_microfacet_setup_fresnel_f82_tint_plain", 13, 7, [](const float *i, float *o) {
+       Metal m(get3(i), i[6]);
+       m.fresnel.f0 = get3(i + 7);
+       bsdf_microfacet_setup_fresnel_f82_tint(kg, m.bsdf, get3(i + 3), &m.fresnel, get3(i + 10), false);
+       put3(o, m.fresnel.b);
+       o[3] = m.bsdf->energy_scale;
+       put3(o + 4, m.bsdf->weight);
+     }},
     {"bsdf_microfacet_eval_ggx", 16, 4, [](const float *i, float *o) {
        Metal m(get3(i), i[9], get3(i + 10), get3(i + 13), 1.0f);
        float pdf = 0.0f;
@@ -369,6 +378,15 @@ static const Entry table[] = {
        o[1] = eta;
      }},
     {"inverse_lerp", 3, 1, [](const float *i, float *o) { o[0] = inverse_lerp(i[0], i[1], i[2]); }},
+    {"average", 3, 1, [](const float *i, float *o) { o[0] = average(get3(i)); }},
+    /* kernel/svm/closure.h:307-308、582-583 内联的 alpha = sqr(roughness)，不是函数：用 Cycles 的 sqr */
+    {"roughness_to_alpha", 1, 1, [](const float *i, float *o) { o[0] = sqr(i[0]); }},
+    {"filter_glossy_roughness", 2, 1, [](const float *i, float *o) {
+       /* kernel/integrator/surface_shader.h:189-202 surface_shader_prepare_closures 里滤光泽那一段（内联，不是函数），照式子组装；
+        * 输入依次是 kernel_data.integrator.filter_glossy、路径状态的 min_ray_pdf。blur_pdf 不小于 1 时 Cycles 不模糊，记 0 */
+       const float blur_pdf = i[0] * i[1];
+       o[0] = blur_pdf < 1.0f ? sqrtf(1.0f - blur_pdf) * 0.5f : 0.0f;
+     }},
     {"safe_divide_color", 6, 3, [](const float *i, float *o) { put3(o, safe_divide_color(get3(i), get3(i + 3))); }},
     {"closure_layering_weight", 6, 3, [](const float *i, float *o) { put3(o, closure_layering_weight(get3(i), get3(i + 3))); }},
     {"lookup_table_read_3D_ggx_gen_schlick_ior_s", 3, 1, [](const float *i, float *o) { o[0] = lookup_table_read_3D(kg, i[0], i[1], i[2], kernel_data.tables.ggx_gen_schlick_ior_s, 16, 16, 16); }},
@@ -405,6 +423,14 @@ static const Entry table[] = {
     {"bsdf_microfacet_setup_fresnel_generalized_schlick", 21, 7, [](const float *i, float *o) {
        Dielectric d(get3(i), i[6], i + 7);
        bsdf_microfacet_setup_fresnel_generalized_schlick(kg, d.bsdf, get3(i + 3), &d.fresnel, true);
+       put3(o, d.fresnel.f0);
+       o[3] = d.bsdf->energy_scale;
+       put3(o + 4, d.bsdf->weight);
+     }},
+    /* 同上一项，不做能量补偿（preserve_energy 为假） */
+    {"bsdf_microfacet_setup_fresnel_generalized_schlick_plain", 21, 7, [](const float *i, float *o) {
+       Dielectric d(get3(i), i[6], i + 7);
+       bsdf_microfacet_setup_fresnel_generalized_schlick(kg, d.bsdf, get3(i + 3), &d.fresnel, false);
        put3(o, d.fresnel.f0);
        o[3] = d.bsdf->energy_scale;
        put3(o + 4, d.bsdf->weight);
@@ -476,6 +502,14 @@ static const Entry table[] = {
     {"emissive_pdf", 6, 1, [](const float *i, float *o) { o[0] = emissive_pdf(get3(i), get3(i + 3)); }},
     {"emissive_simple_eval", 6, 3, [](const float *i, float *o) { put3(o, emissive_simple_eval(get3(i), get3(i + 3))); }},
     {"ensure_valid_specular_reflection", 9, 3, [](const float *i, float *o) { put3(o, ensure_valid_specular_reflection(get3(i), get3(i + 3), get3(i + 6))); }},
+    {"maybe_ensure_valid_specular_reflection", 9, 3, [](const float *i, float *o) {
+       /* 输入依次是 Ng（sd->Ng）、I（sd->wi）、N；着色点同凹凸阴影项：三角形（不是曲线），凹凸校正标志开着 */
+       bump_sd.type = PRIMITIVE_TRIANGLE;
+       bump_sd.flag = SD_USE_BUMP_MAP_CORRECTION;
+       bump_sd.Ng = get3(i);
+       bump_sd.wi = get3(i + 3);
+       put3(o, maybe_ensure_valid_specular_reflection(&bump_sd, get3(i + 6)));
+     }},
     {"bump_shadowing_term", 11, 1, [](const float *i, float *o) {
        /* 输入依次是 Ns（sd->N）、N（sc->N）、I、is_eval、is_diffuse；漫反射类取 CLOSURE_BSDF_DIFFUSE_ID，别的取 GGX 反射 */
        const ShaderData *sd = bump_shader_data(get3(i));

@@ -2,7 +2,8 @@
 // 北冥 · 对拍阶梯第 4 级：灯光。核心对标准答案机（Blender 5.2.3 Cycles，处理器，不降噪）出的参考包，按（场景包, 帧）一个取值点。
 //   每个取值点核心照参考包的设置出 16 个种子（带 --passes，读颜色与每个分灯组），两道门照第 3 级（level3.mjs）逐通道判：
 //     floor  核心一个种子对参考包 seed00 的整帧 HDR-FLIP 平均值 ≤ k × 地板。color 的地板读参考包的 floor.seedVsSeedFlipMean；
-//            分灯组的地板参考包里没有，拿参考包 seed00 对 seed01 的同一个通道现算（量法与标准答案机量地板时相同），报告里写明是现算的
+//            分灯组的地板参考包里没有，拿参考包 seed00 对 seed01 的同一个通道现算（量法与标准答案机量地板时相同），报告里写明是现算的；
+//            分灯组在参考包各种子都全黑时没有地板可比，核心也全黑记 black、算过，核心有亮度不过；color 主层地板缺项或参考、核心任一边整幅全黑一律不过
 //     welch  核心 16 个种子对参考包 16 个种子
 //   判 l4/a（高光，27 帧）、l4/b（点光、平行光）、l4/d（倒角与遮蔽这两种图案节点）、l4/e（镜面地面）；别的只记不判：l4/c 链接
 //   （Cycles 有反弹光，比照记录见下）、l4/f 真包。
@@ -15,7 +16,7 @@
 //                  没有成形的影子边，数到的几乎是整块地面
 //   降噪前后各比一次（只记，给对拍闸的轮次表）：SHAPES 里的包与 03B 零件（part_03B），核心种子 0 对参考包 seed00 的 color 的
 //   HDR-FLIP（差距）与参考包 seed00 对 seed01（地板），先不降噪，再各自拿自己的降噪特征（denoiseAlbedo、denoiseNormal）经同一个
-//   降噪器（core-render denoise：render-pack 用的 OIDN，处理器）降噪之后再比一次。
+//   降噪器（core-render denoise：render-pack 用的 OIDN，处理器）降噪之后再比一次；图照 Cycles 渲染缓冲的行序喂进去（同 render-pack）。
 //   另有四项：
 //     能量比  每个取值点每个分灯组：核心 16 个种子均值对收敛图的整帧 RGB 之和，要在 [0.97, 1.03]（判，含只记两道门的取值点）
 //     自检    黑世界、只有一盏灯的取值点：每像素 1 个样本时灯组之和逐像素等于 color（相对 1e-6）
@@ -41,6 +42,7 @@ import { hdrFlip } from '../../../verify/hdrflip.mjs';
 import { LIGHT_PATHS } from '../caps.mjs';
 import { OUT, PRESETS, buildOidnRenderer, buildRenderer, missing } from './build.mjs';
 import { MATCH, SEEDS } from './level3.mjs';
+import { flipRows } from './oidn-parity.mjs';
 import { IDENTITY, translate, writePack } from './scenepack.mjs';
 
 const WORK = path.join(OUT, 'level4');
@@ -159,17 +161,26 @@ export function groupSumError(layers) {
   return worst;
 }
 
-/** 一个通道的两道门。refFloor 为 null 时现算（参考包 seed00 对 seed01） */
-function gates(w, h, cores, seeds, ref, refFloor) {
-  const computed = refFloor === null;
-  const fl = computed ? hdrFlip(frame(w, h, seeds[0]), frame(w, h, seeds[1])).value : refFloor;
+/** 一个通道的两道门。color 主层参考或核心整幅全黑判不过（记 fail）；地板读参考包清单的 floor.seedVsSeedFlipMean，缺项或不是正数不判（记 unset，不过）；
+ *  分灯组的地板现算（参考包 seed00 对 seed01） */
+export function gates(w, h, cores, seeds, ref, name) {
+  const computed = name !== 'color';
+  const fl = computed ? hdrFlip(frame(w, h, seeds[0]), frame(w, h, seeds[1])).value : ref.floor?.seedVsSeedFlipMean;
   const value = hdrFlip(frame(w, h, seeds[0]), frame(w, h, cores[0])).value;
-  const f = fl > 0 ? floorGate({ pack: { ...ref, floor: { ...ref.floor, seedVsSeedFlipMean: Math.min(fl, 1) } }, value }) : { status: 'unset', value, reason: '地板是 0（这一层全黑）' };
+  // 分灯组本来就可能整层全黑（这一组的灯照不到画面）：参考包各种子这一层全黑时核心也要全黑（记 black，算过）。
+  // color 主层不走这条：参考或核心整幅全黑直接判不过（清单里有正的地板也一样，黑屏不能记成通过），地板缺项不判；
+  // 分灯组不黑而两个种子出了同一张图是坏包，也不判
+  const allBlack = (xs) => xs.every((x) => x.every((v) => v === 0));
+  const colorBlack = !computed && (allBlack(seeds) || allBlack(cores));
+  const f = colorBlack ? { status: 'fail', value, reason: allBlack(seeds) ? 'color 主层：参考包整幅全黑' : 'color 主层：核心整幅全黑' }
+    : fl > 0 ? floorGate({ pack: { ...ref, floor: { ...ref.floor, seedVsSeedFlipMean: Math.min(fl, 1) } }, value })
+    : !computed ? { status: 'unset', value, reason: typeof fl === 'number' ? '参考包清单的地板是 0' : '参考包清单缺 floor.seedVsSeedFlipMean' }
+    : allBlack(seeds) ? { status: allBlack(cores) ? 'black' : 'fail', value, reason: '参考包这一层全黑，核心也要全黑' } : { status: 'unset', value, reason: '地板是 0：参考包两个种子出了同一张图' };
   const wg = welchGate(cores.map((c) => frame(w, h, c)), seeds.map((c) => frame(w, h, c)));
   return {
-    floor: { status: f.status, value, threshold: f.threshold ?? null, floor: fl, floorSource: computed ? '现算：参考包 seed00 对 seed01' : '参考包清单 floor.seedVsSeedFlipMean' },
+    floor: { status: f.status, value, threshold: f.threshold ?? null, floor: fl ?? null, floorSource: computed ? '现算：参考包 seed00 对 seed01' : '参考包清单 floor.seedVsSeedFlipMean' },
     welch: { pass: wg.pass, significantRatio: wg.significantRatio, alpha: wg.alpha, flat: wg.pHistogram.flat, testedUnits: wg.testedUnits, equivalentUnits: wg.equivalentUnits },
-    ok: f.status === 'pass' && wg.pass,
+    ok: (f.status === 'pass' || f.status === 'black') && wg.pass,
   };
 }
 
@@ -206,28 +217,34 @@ export function shapeReadings(spec, core, ref, w, h) {
   return out;
 }
 
-/** 拿 core-render denoise 降噪一张图：颜色、反照率、法线各 RGB 浮点（行主序），返回降噪后的 RGB */
+/** 拿 core-render denoise 降噪一张图：颜色、反照率、法线各 RGB 浮点（行主序，第一行是画面最上面一行），返回降噪后的 RGB。
+ *  Cycles 的渲染缓冲第一行是画面最下面一行，卷积网络对上下翻转不逐位不变：照 render-pack 与 oidn-parity.mjs 的做法，喂进去之前
+ *  上下翻成 Cycles 的行序，出来再翻回 */
 export function denoiseImage(bin, w, h, color, albedo, normal) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-level4-dn-'));
   try {
-    const put = (name, a) => { const f = path.join(tmp, `${name}.f32`); fs.writeFileSync(f, new Uint8Array(Float32Array.from(a).buffer)); return f; };
+    const put = (name, a) => { const f = path.join(tmp, `${name}.f32`); fs.writeFileSync(f, new Uint8Array(flipRows(Float32Array.from(a), w, h).buffer)); return f; };
     const out = path.join(tmp, 'out.f32');
     const r = spawnSync(bin, ['denoise', '--width', String(w), '--height', String(h), '--color', put('color', color), '--albedo', put('albedo', albedo), '--normal', put('normal', normal), '-o', out, '--device', 'cpu'], { encoding: 'utf8' });
-    if (r.status !== 0) throw new Error(`core-render denoise 失败：${r.stderr.trim().split('\n').at(-1)}`);
-    return readF32(out);
+    if (r.status !== 0) throw new Error(`core-render denoise 失败：${(r.stderr || String(r.error)).trim().split('\n').at(-1)}`);
+    const px = readF32(out);
+    if (px.length !== 3 * w * h) throw new Error(`降噪出来的图大小不对：${px.length} 个数，要 ${3 * w * h}`);
+    return flipRows(px, w, h);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 
 /**
  * 降噪前后各比一次：{ noisy: { gap, floor }, denoised: { gap, floor } | { skipped } }（HDR-FLIP 平均值）。降噪用带 OIDN 的构建档
- * （build.mjs 的 buildOidnRenderer，库要与 oidn-lock.json 对上）；这台机器没有那份库时降噪后一半记 skipped 与原因，不算错
+ * （build.mjs 的 buildOidnRenderer，库要与 oidn-lock.json 对上）；这台机器没有那份库时降噪后一半记 skipped 与原因，不算错；
+ * 库在而对不上锁文件时抛 env.lib-mismatch
  */
 export function denoiseComparison(w, h, core, seeds) {
   const flip = (a, b) => hdrFlip(frame(w, h, a), frame(w, h, b)).value;
   const [c, r0, r1] = [core, seeds[0], seeds[1]];
   const noisy = { gap: flip(r0.color, c.color), floor: flip(r0.color, r1.color) };
   let bin;
-  try { bin = buildOidnRenderer().bin; } catch (e) { if (e.missing) return { noisy, denoised: { skipped: e.message } }; throw e; }
+  // 库在、内容却与锁文件对不上（env.lib-mismatch）不是「这台机器没有库」：照样报出去，不记成没比
+  try { bin = buildOidnRenderer().bin; } catch (e) { if (e.missing && e.code !== 'env.lib-mismatch') return { noisy, denoised: { skipped: e.message } }; throw e; }
   const dn = (x) => denoiseImage(bin, w, h, x.color, x.albedo, x.normal);
   const [dc, d0, d1] = [dn(c), dn(r0), dn(r1)];
   return { noisy, denoised: { gap: flip(d0, dc), floor: flip(d0, d1) } };
@@ -252,7 +269,7 @@ export function judgePoint(root, bin, g, { override } = {}) {
   const channels = cyc.names.map((name) => {
     if (!runs[0].layers[name]) throw new Error(`${g.pack}：核心没有出 ${name} 这一层`);
     const cores = runs.map((r) => r.layers[name]), seeds = cyc.seeds.map((s) => s.layers[name]);
-    return { name, ...gates(w, h, cores, seeds, ref, name === 'color' ? ref.floor.seedVsSeedFlipMean : null), energy: name === 'color' ? null : energyRatio(cores, cyc.converged.layers[name]) };
+    return { name, ...gates(w, h, cores, seeds, ref, name), energy: name === 'color' ? null : energyRatio(cores, cyc.converged.layers[name]) };
   });
   // 自检逐样本做：每像素 1 个样本时一个样本里各次贡献加进颜色与灯组的次序相同；1024 个样本的均值里两边累加的结合次序不同，
   // 单精度的舍入就有 1e-5 量级的相对差

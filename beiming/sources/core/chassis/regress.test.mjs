@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { COMMIT } from './build.mjs';
-import { BASELINES, OUTPUT_ONLY, baselineName, compare, tally } from './regress.mjs';
+import { BASELINES, OUTPUT_ONLY, baselineName, cargoSummary, compare, tally } from './regress.mjs';
 
 const A = 'a'.repeat(64), B = 'b'.repeat(64);
 const sample = () => ({
@@ -73,6 +73,17 @@ test('比较：cargo test 有失败或通过数变少算不同，变多只提示
   assert.deepEqual(slow.diffs, []);
   assert.equal(slow.warnings.length, 3);
   assert.match(slow.warnings[0], /稳态变慢.*\+15\.0%/);
+});
+
+test('cargo test 的汇总：有测试失败照实数；非零退出或被信号杀掉而一个失败都没数到（后面的目标没编过、跑到一半崩了）算没跑完', () => {
+  const ok = 'test a::x ... ok\n\ntest result: ok. 86 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.00s\n';
+  const bad = 'test b::y ... FAILED\n\ntest result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n';
+  assert.deepEqual(cargoSummary({ status: 0, signal: null, stdout: ok, stderr: '' }), { passed: 86, failed: 0, ignored: 1, failures: [] });
+  assert.deepEqual(cargoSummary({ status: 101, signal: null, stdout: ok + bad, stderr: '' }), { passed: 89, failed: 1, ignored: 1, failures: ['b::y'] });
+  // 第一个目标全过，文档测试没编过：汇总行只有前一个目标的
+  assert.throws(() => cargoSummary({ status: 101, signal: null, stdout: ok, stderr: 'error: doctest failed, to rerun pass `--doc`' }), /没跑完[\s\S]*doctest failed/);
+  assert.throws(() => cargoSummary({ status: null, signal: 'SIGABRT', stdout: ok, stderr: '' }), /没跑完.*SIGABRT/);
+  assert.throws(() => cargoSummary({ status: 101, signal: null, stdout: '', stderr: 'error[E0308]: mismatched types' }), /没跑起来[\s\S]*E0308/);
 });
 
 test('各类场景的个数', () => {

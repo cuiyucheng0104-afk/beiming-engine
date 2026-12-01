@@ -73,7 +73,7 @@ node beiming/sources/core/chassis/limits.mjs [--bin core-render]   # 写 chassis
 BEIMING_CORE_TEST_PACKS=<包目录>[:<包目录>…] node beiming/sources/core/chassis/rerender.mjs [--bin core-render] [--frame k] [--spp 256] [--width 1280 --height 720] [--seed 0]
 ```
 
-同一个场景包、同一帧、同一个内核种子（`THREERT_SEED`），两个独立的 `render-pack` 进程各渲一遍，比每个产物的 sha256：`--passes` 的每个通道文件（`color.f32` 是未降噪的颜色）、`--hdr` 的线性颜色（降噪之后）、PNG。软件求交（`THREERT_HWRT=0`）与硬件求交（开得起来时）各两遍；第一遍的出层再转一次多层 EXR（`passes-exr.mjs`）读回逐位比。结果写 `chassis/rerender/<显卡加后端>.json`，随提交入库。场景包不进仓库，记录里只有包的 id 与内容摘要（包里全部文件按相对路径排序，路径加内容一起算 sha256），不写目录；`--frame` 不给时取包帧数的一半向下取整。两遍有不同或 EXR 往返不同退出 4（记录照写），没给场景包或拿不到显卡退出 3。
+同一个场景包、同一帧、同一个内核种子（`THREERT_SEED`），两个独立的 `render-pack` 进程各渲一遍，比每个产物的 sha256：`--passes` 的每个通道文件（`color.f32` 是未降噪的颜色；带 `--light-paths`，八个光路通道与三层表面颜色一起出）、`--hdr` 的线性颜色（降噪之后）、PNG；两遍的文件名取并集，只有一遍写了的文件也算不同。软件求交（`THREERT_HWRT=0`）与硬件求交（开得起来时）各两遍；每种求交第一遍的出层各转一次多层 EXR（`passes-exr.mjs`）读回逐位比。结果写 `chassis/rerender/<显卡加后端>.json`，随提交入库（记录格式 `core-rerender/0.2`：EXR 往返记在每种求交名下；RTX 5090 那份已在 2026-12-01 按 `0.2` 重量：两个包、两种求交各两遍逐位相同，EXR 往返逐位相同；苹果 M5 Pro 那份还是 `0.1` 时量的，没有光路通道、EXR 往返只做了软件求交那一遍，没重量）。`--hdr` 的降噪器跟着程序走，默认的构建档是小波；要量带 OIDN 的那一档，用 `--bin` 指向带 OIDN 的程序。场景包不进仓库，记录里只有包的 id 与内容摘要（包里全部文件按相对路径排序，路径加内容一起算 sha256），不写目录；`--frame` 不给时取包帧数的一半向下取整。两遍有不同或 EXR 往返不同退出 4（记录照写），没给场景包或拿不到显卡退出 3。
 
 ## 采样批次与读回
 
@@ -177,7 +177,7 @@ core-render denoise --width W --height H --color c.f32 --albedo a.f32 --normal n
 node beiming/sources/core/chassis/oidn-parity.mjs [--device cpu|cuda|metal] [--prefilter accurate|fast|none] [--spp 16] [--width 320 --height 240] [--build oidn|oidn23]
 ```
 
-本机的 Blender 现搭一个小场景（脚本在 `../chassis/oidn-parity.mjs` 的 `SCENE`：地面、漫反射方块、金属球、面光、弱环境光，16 采样、不自适应、种子 0），Cycles 用 OIDN、质量 `HIGH`、给定的预过滤与设备（`cpu` 关「在 GPU 上降噪」；`cuda`、`metal` 用那块显卡渲并在上面降噪），存多层 EXR（32 位、不压缩；Blender 5 是多部件，4.5 是单部件），取 `Noisy Image`、`Denoising Albedo`、`Denoising Normal` 与降噪后的 `Combined`。前三层按 Cycles 的行序翻过来喂给带 OIDN 的 `core-render denoise`（同设备、同预过滤、`HIGH`），结果翻回来和 `Combined` 逐分量比。判据：每个分量 |差| ≤ 1e-3 × max(1, |Combined|)。EXR 与场景都在临时目录里，不进仓库；记录写 `../chassis/oidn-parity/<平台>-<设备>-<预过滤>.json`（`--build oidn23` 写 `<平台>-oidn23-<设备>-<预过滤>.json`；Blender 与 OIDN 的版本、库的 sha256、程序摘要、EXR 的 sha256、读数）。脚本先过 `verifyOidnLibs`：Blender 降噪用的库就是这边链接的那一份。`--build oidn23` 对 Blender 4.5 与 OIDN 2.3：`BEIMING_BLENDER` 指向 Blender 4.5 的可执行文件（参考由它渲、库从它的 `lib/` 找），渲参考的 Blender 报的版本与锁文件这一项不同就不比，退出码 3。
+本机的 Blender 现搭一个小场景（脚本在 `../chassis/oidn-parity.mjs` 的 `SCENE`：地面、漫反射方块、金属球、面光、弱环境光，16 采样、不自适应、种子 0），Cycles 用 OIDN、质量 `HIGH`、给定的预过滤与设备（`cpu` 关「在 GPU 上降噪」；`cuda`、`metal` 用那块显卡渲并在上面降噪），存多层 EXR（32 位、不压缩；Blender 5 是多部件，4.5 是单部件），取 `Noisy Image`、`Denoising Albedo`、`Denoising Normal` 与降噪后的 `Combined`。前三层按 Cycles 的行序翻过来喂给带 OIDN 的 `core-render denoise`（同设备、同预过滤、`HIGH`），结果翻回来和 `Combined` 逐分量比。判据：每个分量 |差| ≤ 1e-3 × max(1, |Combined|)。EXR 与场景都在临时目录里，不进仓库；记录写 `../chassis/oidn-parity/<平台>-<设备>-<预过滤>.json`（`--build oidn23` 写 `<平台>-oidn23-<设备>-<预过滤>.json`；Blender 与 OIDN 的版本、库的 sha256、程序摘要、EXR 的 sha256、读数）。脚本先过 `verifyOidnLibs`：Blender 降噪用的库就是这边链接的那一份。`--build oidn23` 对 Blender 4.5 与 OIDN 2.3：`BEIMING_BLENDER` 指向 Blender 4.5 的可执行文件（参考由它渲、库从它的 `lib/` 找），渲参考的 Blender 报的版本与锁文件这一项不同就不比，退出码 3。用 `--exr` 给现成的 EXR 时不渲参考，记录里的 Blender 版本记 `null`：这份 EXR 是哪个 Blender 渲的没有核对过。
 
 | 机器 | Blender | 设备 | 预过滤 | 最大绝对差 | 最大相对差 | 判据 |
 |---|---|---|---|---|---|---|
@@ -308,9 +308,9 @@ BEIMING_BLENDER=<Blender 4.5 的可执行文件> node -e "import('./beiming/sour
 
 - 找库：环境变量 `BEIMING_OIDN_LIB`（Blender 的 lib 目录）；没设时找 Blender（`BEIMING_BLENDER`、macOS 的 `/Applications/Blender.app`、PATH 里的 `blender`），取它真实路径旁的库目录：macOS 是 `Contents/Resources/lib/`，Linux 官方包是可执行文件同级的 `lib/`（PATH 里的 `blender` 是链接时先解开）。
 - 核对：[../chassis/oidn-lock.json](../chassis/oidn-lock.json) 按平台（`darwin-arm64`、`linux-x64`；OIDN 2.3 档在它的 `oidn23` 一项里，只有 `linux-x64`）列出库目录里全部 `libOpenImageDenoise*` 与 `libtbb*`（链接照它指向的内容）的 sha256，`build.mjs` 的 `verifyOidnLibs` 逐个比：多一个、少一个、对不上都拒绝，抛 env 类的错（退出码 3）：sha256 对不上或多出锁文件里没有的库报 `env.lib-mismatch`（帧源接口契约 5.15），缺库、缺平台报 `env.missing-tool`。构建前核一次；跑带 OIDN 的程序之前（对拍脚本）再核一次。
-- 链接：`oidn` crate 2.5.1 的构建脚本（`build.rs`，已读）没开 `bundled` 时，设了 `OIDN_DIR` 就把 `$OIDN_DIR/lib` 加进链接路径、链接 `OpenImageDenoise`，不走 pkg-config；C 接口的绑定是 crate 里写好的，不要头文件。所以 `OIDN_DIR` 设成库目录的上一级（库目录必须叫 `lib`），`cargo rustc --locked --release --features oidn --bin core-render -- -C link-arg=-Wl,-rpath,<库目录>`；不开 `bundled`（它会在构建时下载）。构建目录另用 `out/chassis/target-oidn`；程序名的摘要把构建档与锁文件这个平台的一项算进去，与默认档分开存。
+- 链接：`oidn` crate 2.5.1 的构建脚本（`build.rs`，已读）没开 `bundled` 时，设了 `OIDN_DIR` 就把 `$OIDN_DIR/lib` 加进链接路径、链接 `OpenImageDenoise`，不走 pkg-config；C 接口的绑定是 crate 里写好的，不要头文件。所以 `OIDN_DIR` 设成库目录的上一级（库目录必须叫 `lib`），`cargo rustc --locked --release --features oidn --bin core-render -- -C link-arg=-Wl,-rpath,<库目录>`；不开 `bundled`（它会在构建时下载）。构建目录另用 `out/chassis/target-oidn`；程序名的摘要把构建档、锁文件这个平台的一项与库目录算进去，与默认档分开存。
 - OIDN 2.3 那一档（`buildOidnRenderer(env, 'oidn23')`）：`oidn` crate 2.3.3 与 2.5.1 在 Cargo 看来是兼容的两个版本（同一个大版本 2），又都声明 `links = "OpenImageDenoise"`，所以不能在本目录的 `Cargo.toml` 里写成两个可选依赖（试过：解析报 `failed to select a version for oidn`）。`build.mjs` 把进构建的文件拷到 `out/chassis/oidn23/`，在拷过去的清单里把 `oidn` 依赖改成 `=2.3.3`、特性 `oidn` 改名 `oidn23`，用本目录的 `Cargo-oidn23.lock` 换掉 `Cargo.lock`，`cargo rustc --locked --release --features oidn23`，构建目录 `out/chassis/target-oidn23`；工作树不动。crate 2.3.3 的构建脚本（已读）同样认 `OIDN_DIR`（有它就不走 pkg-config），链接与 rpath 同上。`Cargo-oidn23.lock` 与 `Cargo.lock` 只差 `oidn` 这一个包（2.3.3 不依赖 `bitflags`），`oidn-parity.test.mjs` 核这一点：改了 `Cargo.lock` 之后照它重新生成（拷到 `out/` 下改清单、`cargo update -p oidn --precise 2.3.3 --offline`）。
-- 运行时找库：只靠编进程序的 rpath（`LC_RPATH` / `RUNPATH`，指向上面的库目录），不用 `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH`。OIDN 的主库再按它自己的 rpath（macOS `@loader_path`、Linux `$ORIGIN`）从同一目录装核心库与设备库（macOS 有 CPU 与 Metal，Linux 有 CPU、CUDA、HIP、SYCL）。所以 Blender 升级或挪走之后这个程序就装不上库了，要重编；锁文件对不上时先改锁文件（换了 Blender 就是换了库，要重新对拍）。
+- 运行时找库：只靠编进程序的 rpath（`LC_RPATH` / `RUNPATH`，指向上面的库目录），不用 `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH`。OIDN 的主库再按它自己的 rpath（macOS `@loader_path`、Linux `$ORIGIN`）从同一目录装核心库与设备库（macOS 有 CPU 与 Metal，Linux 有 CPU、CUDA、HIP、SYCL）。所以 Blender 升级或挪走之后原来那份程序就装不上库了：库目录算在程序名的摘要里，挪了地方（内容不变）下次构建会照新目录另编一份；锁文件对不上时先改锁文件（换了 Blender 就是换了库，要重新对拍）。
 
 | 平台 | 库目录 | Blender | OIDN |
 |---|---|---|---|
@@ -398,8 +398,10 @@ BEIMING_BLENDER=<Blender 4.5 的可执行文件> node -e "import('./beiming/sour
 
 | 轮次 | 机器 | 内核源码摘要 | 降噪前 差距 / 地板（倍数） | 降噪后 差距 / 地板（倍数） | `l4-bevel` | `l4-ao` | `l4-mirror` |
 |---|---|---|---|---|---|---|---|
-| 1 | 苹果 M5 Pro，Metal 硬件求交 | 25e5d63441f57be7 | 6.555e-3 / 6.835e-3（0.96） | 9.580e-3 / 5.361e-3（1.79） | 过 | 过 | 过 |
-| 1 | RTX 5090，Vulkan 硬件求交 | 25e5d63441f57be7 | 6.556e-3 / 6.835e-3（0.96） | 9.577e-3 / 5.361e-3（1.79） | 过 | 过 | 过 |
+| 1 | 苹果 M5 Pro，Metal 硬件求交 | 25e5d63441f57be7 | 6.555e-3 / 6.835e-3（0.96） | 9.580e-3 / 5.361e-3（1.79）；改行序后没重量 | 过 | 过 | 过 |
+| 1 | RTX 5090，Vulkan 硬件求交 | 25e5d63441f57be7 | 6.556e-3 / 6.835e-3（0.96） | 1.075e-2 / 5.429e-3（1.98）（2026-12-01 重量；原记 9.577e-3 / 5.361e-3（1.79）） | 过 | 过 | 过 |
+
+降噪后一列在 2026-12-01 改过口径：交给降噪器的图原来上下颠倒，现在照 Cycles 渲染缓冲的行序（第一行是画面最下面一行）交进去、出来再翻回，与出片时一致。RTX 5090 那一行照新口径重量（降噪前的读数新旧相同）；三项取值点降噪后的差距 / 地板同时重量：`l4-bevel` 5.842e-3 / 8.267e-4（7.07）→ 6.154e-3 / 9.058e-4（6.79），`l4-ao` 4.016e-3 / 2.260e-3（1.78）→ 4.030e-3 / 2.071e-3（1.95），`l4-mirror` 1.331e-2 / 9.632e-3（1.38）→ 1.336e-2 / 9.641e-3（1.39）。苹果 M5 Pro 那一行还是旧口径的读数，这台机器上没有参考包，没重量。
 
 这是照这张表的格式记的第一轮；之前改图案节点与继续弹射的各次读数在 [STRUCTURES.md](STRUCTURES.md) 第 57、61 条，没有按轮记。两行都没有出现信号（差距不到地板的 3 倍；三项都过，没有修坏）。三项的取值点自己的读数：`l4-bevel` color 苹果 M5 Pro 5.38e-4、RTX 5090 5.37e-4（门 6.39e-4），高光 IoU 0.9974、圆角剖面 RMS 0.516 度、高光带宽相对差 0.0055；`l4-ao` color 2.31e-3（门 3.02e-3）、勾线 IoU 0.9675；`l4-mirror` color 1.08e-2（门 1.36e-2）、高光 IoU 0.9971，两台相同到列出的位数。
 

@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { THRESHOLDS } from '../../../verify/floorgate.mjs';
 import { findBlender } from './build.mjs';
-import { LIMITS, POST_INJECT, colorPass, colorSamples, compareColor, featureDiff, highlightCheck, runColor, runIsolation, swapTables } from './level6.mjs';
+import { LIMITS, POST_INJECT, colorPass, colorSamples, compareColor, featureDiff, highlightCheck, runColor, runIsolation, runLevel6, swapTables } from './level6.mjs';
 import { TOLERANCE } from './oidn-parity.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -73,6 +73,10 @@ test('特征层的差：平均、99 分位、最大，与任一分量差超过 0
   assert.equal(d.over, 1 / 100);
   assert.ok(Math.abs(d.meanAbs - 0.505 / 300) < 1e-7);
   assert.throws(() => featureDiff(new Float32Array(3), new Float32Array(6)), /大小不同/);
+});
+
+test('只要了特征层对比又没给参考包根目录：什么都没跑，报缺参考包，不交一份「全过」的报告', async () => {
+  await assert.rejects(runLevel6({ only: ['features'] }), (e) => /参考包根目录/.test(e.missing));
 });
 
 test('帧源出片链的写法：render-pack 请求带 denoise: false 与 passes、不要 hdr，层只从出层文件读，预览 PNG 只是 out 的去处', () => {

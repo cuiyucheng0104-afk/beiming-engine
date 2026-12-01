@@ -1,13 +1,15 @@
 // 渲染底盘（对拍阶梯第 2 级）的测试。纯逻辑部分任何机器都跑；端到端部分要编得出 ../path/ 的渲染程序、取得到上游的
 // 场景打包工具（git、cargo、npm、显卡），缺了就跳过并写明缺什么；BEIMING_CHASSIS_E2E=1 时缺工具链算失败。
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 import process from 'node:process';
 import path from 'node:path';
 import { test } from 'node:test';
 import { polygonIrradiance } from '../fncheck/checks.mjs';
-import { COMMIT, KERNEL, OUT, SHADERS, singleCopyProblems, sourceKey } from './build.mjs';
-import { CYCLES, DIFFUSE, EDGE, GATES, PRINCIPLED, PRINCIPLED_F0, analyticOk, discPixels, edgeOk, fresnelDielectric, mirrorOk, negativeOk, negativeTolerance, passedByFloor, rectMean, runLevel2 } from './level2.mjs';
+import { COMMIT, KERNEL, OUT, SHADERS, installBin, oidnKey, singleCopyProblems, sourceKey } from './build.mjs';
+import { CYCLES, DIFFUSE, EDGE, GATES, PRINCIPLED, PRINCIPLED_F0, analyticOk, discPixels, edgeOk, fresnelDielectric, mirrorOk, lineServer, negativeOk, negativeTolerance, passedByFloor, rectMean, runLevel2, upstreamTest } from './level2.mjs';
 
 const E2E = process.env.BEIMING_CHASSIS_E2E === '1';
 const ROUGHNESS = ['0.05', '0.10', '0.20', '0.30', '0.40', '0.50', '0.60', '0.70', '0.80', '0.90', '1.00'];
@@ -149,9 +151,74 @@ test('内核的包名与程序名不用上游项目名；六个移植的着色�
   assert.notEqual(sourceKey([{ file: 'path/src/lib.rs', from: 'a', to: 'b' }]), sourceKey());
 });
 
+test('编好的程序怎么放进缓存：临时文件各进程用各的名字，别的进程正在写的不动；带 OIDN 的程序的摘要把库目录算进去', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-install-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const from = path.join(dir, 'built'), bin = path.join(dir, 'bin', 'core-render-0123');
+  fs.writeFileSync(from, 'mine');
+  fs.mkdirSync(path.dirname(bin));
+  fs.writeFileSync(`${bin}.tmp`, 'other');
+  installBin(from, bin);
+  assert.equal(fs.readFileSync(bin, 'utf8'), 'mine');
+  assert.deepEqual(fs.readdirSync(path.dirname(bin)).sort(), ['core-render-0123', 'core-render-0123.tmp']);
+  assert.equal(fs.readFileSync(`${bin}.tmp`, 'utf8'), 'other');
+  // 程序里写死了指向库目录的 rpath：库目录换了地方，缓存里的那份就加载不了库，得另编一份
+  const lib = d => ({ dir: d, platform: 'x-y', entry: { files: { 'libOpenImageDenoise.so': 'a'.repeat(64) } } });
+  assert.match(oidnKey(lib('/opt/a/lib'), 'oidn'), /^[0-9a-f]{16}$/);
+  assert.notEqual(oidnKey(lib('/opt/a/lib'), 'oidn'), oidnKey(lib('/opt/b/lib'), 'oidn'));
+  assert.equal(oidnKey(lib('/opt/a/lib'), 'oidn'), oidnKey(lib('/opt/a/bin/../lib'), 'oidn'));
+  assert.notEqual(oidnKey(lib('/opt/a/lib'), 'oidn'), oidnKey(lib('/opt/a/lib'), 'oidn23'));
+  assert.notEqual(oidnKey(lib('/opt/a/lib'), 'oidn'), sourceKey());
+});
+
 test('漫反射白炉的记录：按显卡各记一个，没记过的显卡按相对 1e-6 比', () => {
   assert.equal(DIFFUSE.tolerance, 1e-6);
   for (const v of Object.values(DIFFUSE.recorded)) assert.ok(Math.abs(v - 1) < 0.02);
+});
+
+test('常驻子进程：一启动就退出的，往它的管道写不成未捕获的异常，关的时候照样等得到它的退出码', { timeout: 10_000 }, async () => {
+  const s = lineServer(process.execPath, ['-e', 'process.exit(3)'], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const closed = once(s.p, 'close');
+  assert.equal((await s.lines.next()).done, true);
+  await closed;
+  s.p.stdin.write('{}\n');
+  assert.deepEqual(await s.close(), { code: 3, signal: null });
+  // 起不来的程序同样等得到，不成未捕获的 error 事件
+  const none = lineServer(path.join(os.tmpdir(), 'beiming-no-such-renderer'), [], { stdio: ['pipe', 'pipe', 'ignore'] });
+  assert.equal((await none.lines.next()).done, true);
+  assert.equal((await none.close()).error?.code, 'ENOENT');
+});
+
+/** 假的上游检出：tools/test-render.ts 照 body 办（argv 与真的一样：场景名、--out 目录、--json 结果文件） */
+function fakeUpstream(t, body) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-fake-upstream-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'tools'));
+  fs.writeFileSync(path.join(root, 'tools', 'test-render.ts'), `import fs from 'node:fs';\nimport path from 'node:path';\nconst out = process.argv[process.argv.indexOf('--out') + 1];\n${body}\n`);
+  return { root, out: path.join(root, 'out') };
+}
+const WRITE = "fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify({ results: [{ id: 'furnace/diffuse', status: 'pass', measured: 1 }] }));\nfs.writeFileSync(path.join(out, 'furnace-diffuse.raw'), 'new');";
+
+test('上游的漫反射白炉：上一遍留下的结果不算进这一遍；没写出结果、被信号杀掉、退出码不是 0 或 1 都算没跑出来', async t => {
+  const stale = ({ out }) => {
+    fs.mkdirSync(out, { recursive: true });
+    fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify({ results: [{ id: 'furnace/diffuse', status: 'pass', measured: 1 }] }));
+    fs.writeFileSync(path.join(out, 'furnace-diffuse.raw'), 'old');
+  };
+  const crashed = fakeUpstream(t, 'process.exit(1);');
+  stale(crashed);
+  await assert.rejects(upstreamTest('none', crashed), /没跑出结果/);
+  const fresh = fakeUpstream(t, WRITE);
+  stale(fresh);
+  const r = await upstreamTest('none', fresh);
+  assert.equal(r.status, 'pass');
+  assert.equal(String(r.raw), 'new');
+  // 场景判不过时上游的脚本退出 1，结果照样写了：照实交回去
+  assert.equal(String((await upstreamTest('none', fakeUpstream(t, `${WRITE}\nprocess.exit(1);`))).raw), 'new');
+  await assert.rejects(upstreamTest('none', fakeUpstream(t, `${WRITE}\nprocess.exit(7);`)), /退出码 7/);
+  // 被信号杀掉只在有信号的系统上验：Windows 没有信号，强杀（TerminateProcess）的进程报普通退出码 1、signal 为空，
+  // 与「判不过、结果照样写了」分不开（那时这一遍的结果目录已先清空，读到的只会是这一遍写出的）
+  if (process.platform !== 'win32') await assert.rejects(upstreamTest('none', fakeUpstream(t, `${WRITE}\nprocess.kill(process.pid, 'SIGKILL');`)), /SIGKILL/);
 });
 
 test('端到端：第 2 级（构建、白炉对 Cycles、解析场景、负对照、确定性）', { timeout: 7_200_000 }, async t => {
