@@ -119,6 +119,7 @@ function makeBundle(sha, remoteTips, dir) {
 // 正在进行的远程运行：中断时据此等代理回报、写本机运行记录
 let active = null;
 const PIPE_GIVEUP_MS = 1000;
+const CLEANUP_ON_STOP_MS = 8000;   // 中断时补做远端清理的上限（调用方的宽限期比它长）
 let stopping = false;
 
 // 先写同目录的临时文件再改名：被强杀或写到一半出错时，原来那份（含已核验的交付清单）不会被截断
@@ -171,6 +172,11 @@ async function onInterrupt() {
     }
   } catch (e) { file = null; record = null; log(`写本机运行记录失败：${e.message}`); }
   const runJson = file ? shown(file) : null;
+  // 远端命令已经跑完（代理交回了它的工作树）、还没轮到清理就被中断：限时把远端这次的工作树清掉，不留在工作站上
+  if (res?.runDir && res.runId === runId && !active.keep) {
+    await Promise.race([agent(t, m, 'cleanup', { runId }).catch(() => {}), new Promise(r => setTimeout(r, CLEANUP_ON_STOP_MS).unref())]);
+    await killTransports(1000);
+  }
   return {
     message: runJson ? '收到中断，远端命令已停止，运行记录已取回' : '收到中断，远端命令已停止，但没取回运行记录（这一轮用量未知）',
     runJson,
@@ -188,7 +194,7 @@ async function remoteRun(m, { sha, cmd, fetch = [], setup = true, wait = 0, keep
   const runId = prep.runId;
   // 一拿到运行编号就告知调用方：单独一行 JSON 写到 stderr（--json 时 stdout 只有信封）
   process.stderr.write(JSON.stringify({ event: 'remote.run-started', runJson: shown(recordFile(m, runId)), remote: { runId, machine: m.name } }) + '\n');
-  active = { m, t, runId, t0, run: null, fetched: [], bad: [], recordFile: null };
+  active = { m, t, runId, t0, run: null, fetched: [], bad: [], recordFile: null, keep };
   let bundle = false;
   if (!prep.have) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-remote-'));

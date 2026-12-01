@@ -783,3 +783,25 @@ test('仓库命令行把用量放在信封 data.cost 里：运行记录照样带
     assert.deepEqual(record.usageGaps, gapsHere([]), '非零退出但交回了能用的用量：完整');
   } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
 });
+
+test('远端命令已经跑完、还没轮到清理时被中断：照样清掉远端这次的工作树，用量照常带回', { skip: process.platform === 'win32' && 'Windows 上无法用信号模拟 Ctrl+C' }, async () => {
+  const m = miniRepo();
+  const doneFile = path.join(m.base, 'command-done');
+  // 机器档案里的 node 换成一个包装：run 这一步代理跑完之后再拖 5 秒才断开，中断落在「跑完、还没清理」之间
+  const wrapper = path.join(m.base, 'late-node.sh');
+  fs.writeFileSync(wrapper, `#!/bin/sh\nif [ "$2" = run ]; then ${JSON.stringify(process.execPath)} "$@"; c=$?; sleep 5; exit $c; fi\nexec ${JSON.stringify(process.execPath)} "$@"\n`, { mode: 0o755 });
+  const machines = path.join(m.base, 'machines.json');
+  fs.writeFileSync(machines, JSON.stringify({ machines: { late: { transport: 'local', root: m.remote, node: wrapper } } }));
+  try {
+    const cmd = `require('fs').writeFileSync(${JSON.stringify(doneFile)}, '1');console.log(JSON.stringify({ok:true,exitCode:0,command:'t',error:null,outputs:[],runJson:null,warnings:[],cost:${JSON.stringify(SPENT)}}))`;
+    const run = await startRun(m, cmd, { args: ['late', '--machines', machines] });
+    await waitFor(() => fs.existsSync(doneFile) && run.started());
+    await new Promise(r => setTimeout(r, 1000));
+    run.child.kill('SIGINT');
+    assert.equal(await run.closed, 130);
+    const env = JSON.parse(run.io.out);
+    const record = JSON.parse(fs.readFileSync(path.join(m.repo, env.runJson), 'utf8'));
+    assert.deepEqual(record.envelope.cost, SPENT);
+    assert.equal(fs.existsSync(path.join(m.remote, 'runs', run.started().remote.runId)), false, '远端工作树留在了工作站上');
+  } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
+});
