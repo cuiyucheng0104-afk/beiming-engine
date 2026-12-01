@@ -2,9 +2,10 @@
 // 北冥仓库 · 远程 agent：由控制机（tools/remote/cli.mjs）每次上传到工作站的 <root>/bin/ 后执行，只用 Node 内置模块与 git，
 // 不依赖工作站上的 shell 语法、也不依赖被渲染的那个提交里有没有本文件。
 //   node agent.mjs <操作> <base64url JSON 令牌>
-//   操作：hello（机器信息）、prepare（缓存仓库里有没有这个提交）、run（检出 → 整机锁 → setup → 命令 → 收集产物与哈希）、cleanup、gc
+//   操作：hello（机器信息）、prepare（缓存仓库里有没有这个提交）、run（检出 → 整机锁 → setup → 命令 → 收集产物与哈希）、cleanup、record（读回持久化的运行记录）
 // 输出：stdout 最后一行是一个 JSON 对象（C2 信封的字段 + 各操作的数据）；过程日志与被运行命令的全部输出都走 stderr（控制机实时转发）。
-// 中断：run 时 stdin 被关闭（控制机退出或 ssh 断开）就结束子进程树、删除本次工作树、释放锁，退出 130。
+// 中断：run 时 stdin 被关闭（控制机退出或 ssh 断开）就先对远端命令的进程组发 SIGINT，等它最多 INNER_GRACE_MS 交回带用量的信封，
+// 再整组 SIGKILL；照常写运行记录（已用耗时、命令信封里的用量），删除本次工作树、释放锁，退出 130，stdout 带运行记录。
 //
 // <root> 下的布局：repo.git（缓存的裸仓库，按提交保存 refs/beiming/<sha>）、runs/<run-id>/（每次一个独立工作树）、runs/<run-id>.json（运行记录）、
 //                 locks/slot-<n>.json（整机槽位锁）、locks/deps.json（建共享依赖时的锁）、deps/venv-<锁文件哈希>/（按锁文件共享的 Python 环境）
@@ -15,14 +16,25 @@ import os from 'node:os';
 import path from 'node:path';
 
 const AGENT_VERSION = 1;
+// 中断后等远端命令自己收尾（打印带用量的信封）的上限；控制机等代理回报的上限 STOP_REPORT_MS 比它长，派发一侧的宽限期又比后者长
+const INNER_GRACE_MS = 5000;
 const [op, token] = process.argv.slice(2);
-const log = s => process.stderr.write(`[工作站] ${s}\n`);
+// 控制机被强杀时 stdin、stderr、stdout 的管道一起断开：之后只停止转发与输出，不因写管道出错退出，照常收集用量、写运行记录、清理
+let stderrOpen = true;
+process.stderr.on('error', () => { stderrOpen = false; });
+process.stdout.on('error', () => {});
+const toStderr = d => { if (!stderrOpen) return; try { process.stderr.write(d); } catch { stderrOpen = false; } };
+const log = s => toStderr(`[工作站] ${s}\n`);
 // 写完再退出（管道上 stdout 可能是异步的；run 时 stdin 的监听也会让进程不退出）
+// run 时远端命令还没开跑就结束（槽位被占、setup 失败、开跑前被中断……）：回报 notStarted，控制机据此出「未启动」回执
+let commandStarted = false;
+const preRunUsage = () => (op === 'run' && !commandStarted ? { notStarted: true } : {});
 const done = (exitCode, data = {}, error = null) => {
-  process.stdout.write(JSON.stringify({ ok: exitCode === 0, exitCode, command: `remote-agent ${op}`, error, outputs: [], runJson: null, warnings: [], agentVersion: AGENT_VERSION, ...data }) + '\n', () => process.exit(exitCode));
+  const text = JSON.stringify({ ok: exitCode === 0, exitCode, command: `remote-agent ${op}`, error, outputs: [], runJson: null, warnings: [], agentVersion: AGENT_VERSION, ...preRunUsage(), ...data }) + '\n';
+  try { process.stdout.write(text, () => process.exit(exitCode)); } catch { process.exit(exitCode); }
 };
 const die = (exitCode, code, message, hint = null, data = {}) => {
-  try { fs.writeSync(1, JSON.stringify({ ok: false, exitCode, command: `remote-agent ${op}`, error: { code, message, hint }, outputs: [], runJson: null, warnings: [], agentVersion: AGENT_VERSION, ...data }) + '\n'); } catch { /* stdout 已关闭 */ }
+  try { fs.writeSync(1, JSON.stringify({ ok: false, exitCode, command: `remote-agent ${op}`, error: { code, message, hint }, outputs: [], runJson: null, warnings: [], agentVersion: AGENT_VERSION, ...preRunUsage(), ...data }) + '\n'); } catch { /* stdout 已关闭 */ }
   process.exit(exitCode);
 };
 
@@ -70,14 +82,25 @@ function ensureRepo() {
 }
 
 // ── 整机锁：文件独占创建；持有者进程已不在时接管 ──
-const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+// 僵尸不算活着：没有回收进程的环境（例如不带 init 的容器）里，退出的看守进程会一直留着僵尸，不能因此占住槽位
+const zombie = pid => { if (process.platform !== 'linux') return false; try { const st = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); return st[st.lastIndexOf(')') + 2] === 'Z'; } catch { return false; } };
+const alive = pid => { try { process.kill(pid, 0); } catch (e) { return e.code === 'EPERM'; } return !zombie(pid); };
+// 本次作业的进程组（组号是远端命令首领的进程号）还有没有成员：true 有；false 已清空；null 确认不了。
+// 首领已回收时，组里还有成员系统就不会把这个号再分给新进程；与组号同号的进程又出现了，说明号已被复用，不能再认这个组。
+function groupAlive(pgid) {
+  if (process.platform === 'win32' || !pgid) return null;
+  try { process.kill(pgid, 0); return null; } catch (e) { if (e.code !== 'ESRCH') return null; }
+  try { process.kill(-pgid, 0); return true; } catch (e) { return e.code === 'ESRCH' ? false : null; }
+}
+// 槽位持有者还在：代理进程活着，或它留下的、确认归属的进程组还有成员
+const holderAlive = h => alive(h.pid) || (h.pgid ? groupAlive(h.pgid) === true : false);
 const held = new Set();
 function tryLock(p, info) {
   try { fs.writeFileSync(p, JSON.stringify(info), { flag: 'wx' }); held.add(p); return true; } catch (e) {
     if (e.code !== 'EEXIST') throw e;
     let cur = null;
     try { cur = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { /* 写到一半 */ }
-    if (cur && cur.host === os.hostname() && !alive(cur.pid)) { fs.rmSync(p, { force: true }); return tryLock(p, info); }
+    if (cur && cur.host === os.hostname() && !holderAlive(cur)) { fs.rmSync(p, { force: true }); return tryLock(p, info); }
     return false;
   }
 }
@@ -97,26 +120,213 @@ async function acquire(names, waitSec, info) {
 }
 
 // ── 子进程：输出转到 stderr；记住 stdout 尾部以便读取 C2 信封 ──
+// 信号只发给本次亲手起的进程、进程组或经确认归属的后代，从不按名字找进程。
+// Linux 上远端命令跑在一个「子进程回收者」小壳里（python3 标准库，prctl PR_SET_CHILD_SUBREAPER）：命令的后代不论另开进程组还是另开会话，
+// 首领退出后都会挂到小壳下面，小壳按 /proc 里的父子关系从自己往下数整棵树，树空了才报 empty 并退出，所以小壳活着就等于这棵树还没清空。
+// 其他平台（或 Linux 上没有 python3、prctl 不可用）只能盯首领的进程组，另开组或会话的后代管不到，用量一律标不完整（cleanup-untracked）。
+// cleanup：complete 已清空；tree-alive 正常结束后还有后代在跑（不强杀，槽位留给它们）；incomplete 强杀后仍没清空；unconfirmed 确认不了。
+const KILL_CONFIRM_MS = 3000;
+const PIPE_DRAIN_MS = 1000;
+const LEFTOVER_WAIT_MS = 1000;
+const REAPER = String.raw`
+import ctypes, json, os, signal, sys, time
+def say(o):
+    try: os.write(3, (json.dumps(o) + '\n').encode())
+    except OSError: pass
+if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0: sys.exit(97)
+kill = False
+def term(s, f):
+    global kill
+    kill = True
+signal.signal(signal.SIGTERM, term)
+signal.signal(signal.SIGINT, lambda s, f: None)
+signal.signal(signal.SIGHUP, lambda s, f: None)
+me = os.getpid()
+try:
+    leader = os.posix_spawnp(sys.argv[2], sys.argv[2:], dict(os.environ), setsigdef=(signal.SIGPIPE, signal.SIGINT, signal.SIGTERM, signal.SIGHUP), file_actions=[(os.POSIX_SPAWN_CLOSE, 3)])
+except OSError as e:
+    say({'spawnError': str(e)})
+    sys.exit(96)
+say({'leader': leader})
+def tree():
+    kids = {}
+    for d in os.listdir('/proc'):
+        if not d.isdigit(): continue
+        try:
+            with open('/proc/' + d + '/stat', 'rb') as f: st = f.read()
+        except OSError: continue
+        rest = st[st.rindex(b')') + 2:].split()
+        if rest[0] == b'Z': continue
+        kids.setdefault(int(rest[1]), []).append(int(d))
+    out, todo = [], [me]
+    while todo:
+        for k in kids.get(todo.pop(), []):
+            out.append(k)
+            todo.append(k)
+    return out
+done = False
+while True:
+    while True:
+        try: pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError: break
+        if pid == 0: break
+        if pid == leader and not done:
+            done = True
+            say({'exit': os.waitstatus_to_exitcode(status)})
+    left = tree()
+    if done and not left:
+        say({'empty': True})
+        if sys.argv[1]:
+            try: open(sys.argv[1], 'w').close()
+            except OSError: pass
+        break
+    if kill:
+        for p in left:
+            try: os.kill(p, signal.SIGKILL)
+            except OSError: pass
+    time.sleep(0.05)
+`;
 let child = null;
-function killTree(c) {
-  if (!c || c.exitCode !== null) return;
-  try { if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(c.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); else process.kill(-c.pid, 'SIGKILL'); } catch { try { c.kill('SIGKILL'); } catch { /* 已退出 */ } }
+// 只按本进程亲手起的子进程（及它的进程组）发信号；Windows 没有优雅的中断，直接结束整棵树
+function killTree(c, sig = 'SIGKILL') {
+  if (!c || c.exitCode !== null || c.signalCode !== null) return;
+  try { if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(c.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); else process.kill(-c.pid, sig); } catch { try { c.kill(sig); } catch { /* 已退出 */ } }
 }
-function runChild(cmd, args, { cwd, env }) {
+async function clearGroup(pgid, untilMs) {
+  let killed = false;
+  for (;;) {
+    const state = groupAlive(pgid);
+    if (state === false) return 'complete';
+    if (state === null) return 'unconfirmed';
+    if (Date.now() >= untilMs) {
+      if (killed) return 'incomplete';
+      try { process.kill(-pgid, 'SIGKILL'); } catch { /* 下一轮再看 */ }
+      killed = true;
+      untilMs = Date.now() + KILL_CONFIRM_MS;
+    }
+    await sleep(50);
+  }
+}
+const signalNumber = sig => ({ SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 }[sig] || os.constants.signals[sig] || 1);
+// 树空了之后小壳在 treeMark 留一个标记文件：代理已经退出时，记录靠它补成「已清空」（见 record 操作）
+// 起子进程，交回 { code, signal, exitKnown, tail, cleanup, tree, holderPid }。
+// 停止由 abort 设 c.stopDeadline：先对进程组发 SIGINT，到点还没清空就强杀整棵树（Linux）或整组（其他平台）。
+function runChild(cmd, args, { cwd, env, treeMark = '' }) {
+  const bin = cmd === 'node' ? process.execPath : cmd;
+  return process.platform === 'linux' ? runTracked(bin, args, { cwd, env, treeMark }) : runGrouped(bin, args, { cwd, env });
+}
+function collectOutput(c, state) {
+  c.stdout.on('data', d => { toStderr(d); state.tail = (state.tail + d.toString('utf8')).slice(-(1 << 20)); });
+  c.stderr.on('data', d => toStderr(d));
+  c.stdout.on('close', () => { state.closed = true; });
+}
+async function drain(c, state) {
+  for (const end = Date.now() + PIPE_DRAIN_MS; !state.closed && Date.now() < end;) await sleep(20);
+  if (!state.closed) { c.stdout.destroy(); c.stderr.destroy(); }
+}
+function runGrouped(bin, args, { cwd, env }) {
   return new Promise(resolve => {
-    let tail = '';
-    const bin = cmd === 'node' ? process.execPath : cmd;
-    try { child = spawn(bin, args, { cwd, env, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { return resolve({ code: null, error: e, tail }); }
-    child.stdout.on('data', d => { process.stderr.write(d); tail = (tail + d.toString('utf8')).slice(-(1 << 20)); });
-    child.stderr.on('data', d => process.stderr.write(d));
-    child.on('error', e => resolve({ code: null, error: e, tail }));
-    child.on('close', (code, signal) => { child = null; resolve({ code: code ?? (signal ? 128 + ({ SIGKILL: 9, SIGTERM: 15, SIGINT: 2 }[signal] || 1) : 1), tail }); });
+    const state = { tail: '', closed: false };
+    let c, settled = false;
+    try { c = child = spawn(bin, args, { cwd, env, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { return resolve({ code: null, signal: null, exitKnown: false, error: e, tail: '', cleanup: 'complete', tree: 'untracked' }); }
+    c.stopDeadline = null;
+    const finish = r => { if (settled) return; settled = true; child = null; resolve({ tail: state.tail, tree: 'untracked', ...r }); };
+    collectOutput(c, state);
+    c.on('error', e => { if (c.pid === undefined) finish({ code: null, signal: null, exitKnown: false, error: e, cleanup: 'complete' }); });
+    c.on('exit', async (code, signal) => {
+      const cleanup = process.platform === 'win32' ? 'complete' : await clearGroup(c.pid, c.stopDeadline ?? Date.now());
+      await drain(c, state);
+      finish({ code: code ?? 128 + signalNumber(signal), signal: signal ? signalNumber(signal) : null, exitKnown: true, cleanup, pgid: c.pid });
+    });
   });
 }
-function lastEnvelope(text) {
-  const lines = text.trim().split('\n').reverse();
-  for (const l of lines) { const s = l.trim(); if (!s.startsWith('{')) continue; try { const j = JSON.parse(s); if ('exitCode' in j && 'ok' in j) return j; } catch { /* 不是 JSON */ } }
+function runTracked(bin, args, { cwd, env, treeMark }) {
+  return new Promise(resolve => {
+    const state = { tail: '', closed: false };
+    let c, settled = false, ctl = '', leader = null, exitValue = null, empty = false, reaperGone = false;
+    try { c = child = spawn('python3', ['-c', REAPER, treeMark, bin, ...args], { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] }); } catch { return resolve(runGrouped(bin, args, { cwd, env })); }
+    c.stopDeadline = null;
+    const finish = r => { if (settled) return; settled = true; child = null; resolve({ tail: state.tail, tree: 'tracked', ...r }); };
+    collectOutput(c, state);
+    c.stdio[3].on('data', d => {
+      ctl += d.toString('utf8');
+      for (let i; (i = ctl.indexOf('\n')) >= 0;) {
+        let m = null;
+        try { m = JSON.parse(ctl.slice(0, i)); } catch { /* 坏行 */ }
+        ctl = ctl.slice(i + 1);
+        if (m?.leader) leader = m.leader;
+        if (m && 'exit' in m) exitValue = m.exit;
+        if (m?.empty) empty = true;
+      }
+    });
+    c.stdio[3].on('error', () => {});
+    // 没有 python3 或回收者设不上：退回只盯进程组
+    c.on('error', () => { if (c.pid === undefined && !settled) { settled = true; child = null; resolve(runGrouped(bin, args, { cwd, env })); } });
+    c.on('exit', code => {
+      reaperGone = true;
+      if (leader === null && (code === 97 || code === 96) && !settled) {
+        settled = true; child = null;
+        resolve(code === 97 ? runGrouped(bin, args, { cwd, env }) : { code: null, signal: null, exitKnown: false, error: new Error('无法启动远端命令'), tail: state.tail, cleanup: 'complete', tree: 'tracked' });
+      }
+    });
+    c.tracked = true;
+    (async () => {
+      // 首领退出后最多再等 LEFTOVER_WAIT_MS 看树空没空；被中断时到 stopDeadline 请小壳强杀整棵树，再等 KILL_CONFIRM_MS
+      let killed = false, waitUntil = null;
+      for (;;) {
+        if (empty || reaperGone || settled) break;
+        const deadline = c.stopDeadline;
+        if (deadline !== null && !killed && Date.now() >= deadline) {
+          try { process.kill(c.pid, 'SIGTERM'); } catch { /* 已退出 */ }
+          killed = true;
+          waitUntil = Date.now() + KILL_CONFIRM_MS;
+        }
+        if (exitValue !== null && deadline === null && waitUntil === null) waitUntil = Date.now() + LEFTOVER_WAIT_MS;
+        if (waitUntil !== null && Date.now() >= waitUntil && (killed || deadline === null)) break;
+        await sleep(20);
+      }
+      if (settled) return;
+      const cleanup = empty ? 'complete' : reaperGone ? 'unconfirmed' : killed ? 'incomplete' : 'tree-alive';
+      await drain(c, state);
+      const exitKnown = exitValue !== null;
+      finish({
+        code: !exitKnown ? null : exitValue >= 0 ? exitValue : 128 - exitValue, signal: exitKnown && exitValue < 0 ? -exitValue : null, exitKnown,
+        cleanup, ...(cleanup === 'tree-alive' || cleanup === 'incomplete' ? { holderPid: c.pid } : {}),
+      });
+      if (!empty) c.unref();   // 小壳留着看守剩下的后代，树空了自己退出
+    })();
+  });
+}
+// 命令的最终 C2 信封：仓库命令行 --json 时标准输出只有一个信封、写在最后（可能是多行缩进格式）。
+// 只认标准输出末尾那一个完整的信封：从末尾往前找顶格的「{」，那里到末尾整段要能解析成一个对象；前面的阶段输出一概不认。
+// 信封里的退出码还要与命令实际的退出码一致，否则不认（被截断、被杀时留下的旧信封不算最终）。
+function finalEnvelope(text, { code, exitKnown } = {}) {
+  const tail = text.replace(/\s+$/, '');
+  for (let i = tail.length - 1; i >= 0; i--) {
+    if (tail[i] !== '{' || (i > 0 && tail[i - 1] !== '\n')) continue;
+    let j;
+    try { j = JSON.parse(tail.slice(i)); } catch { continue; }
+    if (!j || typeof j !== 'object' || Array.isArray(j) || !('exitCode' in j) || !('ok' in j)) return null;
+    if (exitKnown && j.exitCode !== code) return null;
+    return j;
+  }
   return null;
+}
+// 能证明「用量完整」的 cost：普通对象，且显卡秒已知（gpuSeconds 是不小于 0 的有限数，或有逐帧耗时）。空对象不算。
+const usableCost = cost => cost !== null && typeof cost === 'object' && !Array.isArray(cost) &&
+  ((typeof cost.gpuSeconds === 'number' && Number.isFinite(cost.gpuSeconds) && cost.gpuSeconds >= 0) || (Array.isArray(cost.frameMetas) && cost.frameMetas.length > 0));
+// 运行记录里「用量是否完整」的唯一判断（「未启动」回执由控制机另出）。能判完整的只有两种：
+//   命令以退出码 0 正常结束、没被中断（报没报 cost 都算），或者交回了能用的 cost；同时整棵进程树已确认清空。
+// 缺什么写进 usageGaps：no-cost 加上退出的情形（interrupted / exit-nonzero / exit-signal / exit-unknown），cleanup-* 是清理的情形。
+function usageVerdict({ aborted, run, cost }) {
+  const gaps = [];
+  const cleanExit = !aborted && run.exitKnown && run.signal === null && run.code === 0;
+  if (!cleanExit && !usableCost(cost)) {
+    gaps.push('no-cost', aborted ? 'interrupted' : !run.exitKnown ? 'exit-unknown' : run.signal !== null ? 'exit-signal' : 'exit-nonzero');
+  }
+  if (run.tree !== 'tracked') gaps.push('cleanup-untracked');
+  if (run.cleanup !== 'complete') gaps.push(`cleanup-${run.cleanup}`);
+  return { usage: gaps.length ? 'incomplete' : 'complete', usageGaps: gaps };
 }
 
 // ── 产物收集：精确路径、目录（递归）、含 * 或 ** 的模式；只收工作树内的文件 ──
@@ -174,11 +384,21 @@ async function opRun() {
   const abort = () => {
     if (aborted) return;
     aborted = true;
+    if (commandStarted && child) {
+      // 命令在跑：让它自己收尾，下面的主流程等本次的进程组清空后照常写运行记录
+      log('控制机已断开：中断远端命令，写运行记录后清理');
+      const c = child;
+      c.stopDeadline = Date.now() + INNER_GRACE_MS;
+      killTree(c, 'SIGINT');
+      // 只盯进程组时首领不理中断就到点整组强杀；Linux 上由小壳到点强杀整棵树（见 runTracked）
+      if (!c.tracked) setTimeout(() => killTree(c, 'SIGKILL'), INNER_GRACE_MS).unref();
+      return;
+    }
     log('控制机已断开：结束子进程、删除本次工作树、释放锁');
     killTree(child);
     try { removeWorktree(runDir); } catch { /* 尽力 */ }
     releaseAll();
-    process.exit(130);
+    die(130, 'interrupted', '远端命令开跑之前被中断，没有运行记录', null, { runId, sha, manifestPath: null, manifest: null });
   };
   if (req.watchStdin) { process.stdin.on('end', abort); process.stdin.on('close', abort); process.stdin.resume(); }
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, abort);   // 本机传输时 Ctrl+C 也会直接送到 agent
@@ -209,7 +429,7 @@ async function opRun() {
     const t1 = Date.now();
     const s = await runChild('node', [setupJs, '--json', '--venv', venv, '--no-hooks'], { cwd: runDir, env });
     fs.rmSync(depsLock, { force: true }); held.delete(depsLock);
-    setupResult = lastEnvelope(s.tail);
+    setupResult = finalEnvelope(s.tail, s);
     timing.setup = (Date.now() - t1) / 1000;
     if (s.code !== 0) {
       removeWorktree(runDir);
@@ -217,22 +437,54 @@ async function opRun() {
     }
     env.BEIMING_PYTHON = venvPython(venv);
   }
+  // 本次的进程没确认清空时不交还槽位：Linux 上锁的持有者换成看守整棵树的小壳（树空了它才退出），
+  // 其他平台强杀后进程组仍有成员时记下组号（见 holderAlive）。都清空了、或连归属都确认不了时照常释放，记在运行记录的 cleanup 里。
+  const keepSlotIfLeft = res => {
+    if (typeof slot !== 'string') return;
+    const holder = res.holderPid ? { pid: res.holderPid } : res.cleanup === 'incomplete' && res.pgid ? { pgid: res.pgid } : null;
+    if (!holder) return;
+    try { fs.writeFileSync(slot, JSON.stringify({ ...info, ...holder, leftover: true })); held.delete(slot); } catch { /* 写不了就照常释放 */ }
+  };
   log(`运行：${req.cmd.join(' ')}`);
   const t2 = Date.now();
-  const r = await runChild(req.cmd[0], req.cmd.slice(1), { cwd: runDir, env });
+  commandStarted = true;
+  const treeMark = path.join(D.runs, `${runId}.tree-empty`);
+  const r = await runChild(req.cmd[0], req.cmd.slice(1), { cwd: runDir, env, treeMark });
+  // 标记只给「代理走了之后树才空」的情形用；树在代理眼前清空（或确认不了）的，标记当场删掉，不留在运行目录里
+  if (r.cleanup !== 'tree-alive') fs.rmSync(treeMark, { force: true });
   timing.command = (Date.now() - t2) / 1000;
-  const envelope = lastEnvelope(r.tail);
-  const patterns = [...(req.fetch || []), ...((envelope?.outputs || []).map(o => o.path).filter(Boolean))];
+  const envelope = finalEnvelope(r.tail, r);
+  // 中断后不收产物（工作树马上删掉），运行记录只为带回已用的耗时与用量
+  const patterns = aborted ? [] : [...(req.fetch || []), ...((envelope?.outputs || []).map(o => o.path).filter(Boolean))];
   const files = collect(runDir, patterns);
   timing.total = (Date.now() - t0) / 1000;
   const manifest = {
-    schemaVersion: 1, runId, sha, command: req.cmd, exitCode: r.code, error: r.error ? String(r.error.message || r.error) : null,
+    schemaVersion: 1, runId, sha, command: req.cmd, exitCode: aborted ? 130 : r.code, exitSignal: r.signal ?? null, exitKnown: r.exitKnown,
+    error: aborted ? 'interrupted' : r.error ? String(r.error.message || r.error) : null,
     machine: machine(), env: Object.keys(req.env || {}), venv: venv ? path.basename(venv) : null, setup: setupResult ? { ok: setupResult.ok, steps: setupResult.steps } : null,
-    envelope: envelope ? { ok: envelope.ok, exitCode: envelope.exitCode, command: envelope.command, error: envelope.error, outputs: envelope.outputs, runJson: envelope.runJson } : null,
+    envelope: envelope ? {
+      ok: envelope.ok, exitCode: envelope.exitCode, command: envelope.command, error: envelope.error, outputs: envelope.outputs, runJson: envelope.runJson,
+      // 作业自己回报的用量（显卡秒、分档 token 等）原样带回，由控制机一侧按账本口径清洗
+      ...(envelope.cost && typeof envelope.cost === 'object' && !Array.isArray(envelope.cost) && { cost: envelope.cost }),
+    } : null,
     files, timing, finishedAt: new Date().toISOString(),
+    // 本次作业起的进程清没清空（tree：整棵树能不能确认）；没清空时可能还在消耗没记进来的显卡时间
+    cleanup: r.cleanup, tree: r.tree,
+    ...usageVerdict({ aborted, run: r, cost: envelope?.cost }),
   };
   const manifestPath = path.join(D.runs, `${runId}.json`);
+  if (aborted) {
+    let written = true;
+    try { fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n'); } catch (e) { written = false; log(`写运行记录失败：${e.message}`); }
+    try { removeWorktree(runDir); } catch { /* 尽力 */ }
+    keepSlotIfLeft(r);
+    releaseAll();
+    // 运行记录没写成就不交回：控制机据此告知「没拿到用量」，不当成零
+    return done(130, { runId, sha, manifestPath: written ? manifestPath : null, manifest: written ? manifest : null },
+      { code: 'interrupted', message: written ? '控制机已断开，远端命令已中断，运行记录已写' : '控制机已断开，远端命令已中断，但运行记录没写成', hint: '重新运行同一条命令' });
+  }
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  keepSlotIfLeft(r);
   releaseAll();
   if (req.watchStdin) { process.stdin.off('end', abort); process.stdin.off('close', abort); process.stdin.pause(); }
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.off(sig, abort);
@@ -248,7 +500,7 @@ function opCleanup() {
     const maxAge = (req.days ?? 7) * 86400_000;
     for (const e of fs.readdirSync(D.runs, { withFileTypes: true })) {
       if (!e.isDirectory()) continue;
-      const lockedBy = fs.readdirSync(D.locks).map(n => { try { return JSON.parse(fs.readFileSync(path.join(D.locks, n), 'utf8')); } catch { return null; } }).filter(h => h && alive(h.pid)).map(h => h.runId);
+      const lockedBy = fs.readdirSync(D.locks).map(n => { try { return JSON.parse(fs.readFileSync(path.join(D.locks, n), 'utf8')); } catch { return null; } }).filter(h => h && holderAlive(h)).map(h => h.runId);
       if (lockedBy.includes(e.name)) continue;
       if (Date.now() - fs.statSync(path.join(D.runs, e.name)).mtimeMs > maxAge || req.all) ids.push(e.name);
     }
@@ -256,14 +508,17 @@ function opCleanup() {
       const p = path.join(D.locks, n);
       let h = null;
       try { h = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { /* 坏锁 */ }
-      if (!h || (h.host === os.hostname() && !alive(h.pid))) fs.rmSync(p, { force: true });
+      if (!h || (h.host === os.hostname() && !holderAlive(h))) fs.rmSync(p, { force: true });
     }
   }
   const removed = [];
+  // 还有本次作业的进程在跑（槽位被它的看守占着）的运行目录不删
+  const busyRuns = new Set(fs.readdirSync(D.locks).map(n => { try { return JSON.parse(fs.readFileSync(path.join(D.locks, n), 'utf8')); } catch { return null; } }).filter(h => h && h.leftover && holderAlive(h)).map(h => h.runId));
   for (const id of ids) {
-    if (!RUN.test(id)) continue;
+    if (!RUN.test(id) || busyRuns.has(id)) continue;
     removeWorktree(path.join(D.runs, id));
     fs.rmSync(path.join(D.runs, `${id}.bundle`), { force: true });
+    fs.rmSync(path.join(D.runs, `${id}.tree-empty`), { force: true });
     removed.push(id);
   }
   if (fs.existsSync(path.join(D.repo, 'HEAD'))) git(['-C', D.repo, 'worktree', 'prune']);
@@ -279,4 +534,21 @@ else if (op === 'prepare') {
 }
 else if (op === 'run') await opRun();
 else if (op === 'cleanup') opCleanup();
-else die(2, 'usage', `不认识的操作：${op}`, '可选：hello、prepare、run、cleanup');
+else if (op === 'record') {
+  // 取回工作站上持久化的运行记录（控制机断连或被强杀后补账用）
+  if (!RUN.test(req.runId || '')) die(2, 'usage', 'runId 不合法');
+  let record = null;
+  try { record = JSON.parse(fs.readFileSync(path.join(D.runs, `${req.runId}.json`), 'utf8')); } catch { die(1, 'record-missing', `工作站上没有运行记录 ${req.runId}`); }
+  if (record?.runId !== req.runId) die(1, 'record-missing', `工作站上的运行记录编号不符：${req.runId}`);
+  // 收尾时还有后代在跑（tree-alive），之后看守的小壳确认树已清空：按同一个判定重算用量完整与否，写回持久化的记录
+  if (record.cleanup === 'tree-alive' && fs.existsSync(path.join(D.runs, `${req.runId}.tree-empty`))) {
+    const run = { exitKnown: record.exitKnown !== false, code: record.exitCode, signal: record.exitSignal ?? null, tree: record.tree, cleanup: 'complete' };
+    record = { ...record, cleanup: 'complete', treeEmptied: true, ...usageVerdict({ aborted: record.error === 'interrupted', run, cost: record.envelope?.cost }) };
+    const file = path.join(D.runs, `${req.runId}.json`);
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(record, null, 2) + '\n');
+    fs.renameSync(`${file}.tmp`, file);
+    fs.rmSync(path.join(D.runs, `${req.runId}.tree-empty`), { force: true });
+  }
+  done(0, { record });
+}
+else die(2, 'usage', `不认识的操作：${op}`, '可选：hello、prepare、run、cleanup、record');

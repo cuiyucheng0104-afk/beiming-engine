@@ -14,7 +14,7 @@
   "libOpenImageDenoise_device_hip.so.2.3.3": "0739c3c606009b47a40bd4c541338ce6d457334153fccc0240911f4891cbb17a",
   "libOpenImageDenoise_device_sycl.so.2.3.3": "5b9219bb7a5a36774a2174cbfcb4ec52a20f25f856c13b5a624ea7a66838ff0f"
  },
- "kernel": "a450ac0f8f410835",
+ "kernel": "2e1a39c242d7810a",
  "device": "cpu",
  "prefilter": "accurate",
  "quality": "high",
@@ -22,7 +22,7 @@
  "spp": 16,
  "width": 320,
  "height": 240,
- "exrSha256": "805035e15f54c3a6d6c3a2c4ecd3f146ee9786da7b95517351365dab3dc3c0aa",
+ "exrSha256": "a00f6a20995afe3b9562fc39fd8878ee86d37927401a0d63e2785512a963d54f",
  "sceneSha256": "376797a30ea985c51d602d933dda2020ad8cbc9de16a75b6d27d39f8a8637be6",
  "tolerance": 0.001,
  "maxAbs": 0.0001678466796875,
@@ -41,5 +41,5 @@
   "maxAbs": 8.562614440917969,
   "maxRel": 2.600892897777739
  },
- "denoiseMs": 137.8
+ "denoiseMs": 196
 }

@@ -5,7 +5,7 @@
 // - createRemoteJobHandler：生成可挂载到 loadQueue(dir, { handlers: { remote } }) 的异步执行器。
 // 架构边界：本模块不导入 beiming/ 目录之外的任何仓库模块，远端 CLI 路径或 runner 由宿主显式注入。
 import { Buffer } from 'node:buffer';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -495,7 +495,7 @@ function parseJsonEnvelope(stdout) {
 
 // 命令行执行器的进程树：POSIX 上以独立进程组起（组号即首领进程号），按组发信号；Windows 上只在首领未退出时按进程号 taskkill /T。
 // 只清理本函数亲手起的那一棵，次序与已知限制见 DETAILS.md「停止路径上的结算与待补账」。
-function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGraceMs, onSpawn } = {}) {
+function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGraceMs, onSpawn, onRunRecord } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason instanceof Error ? signal.reason : codedError('remote.aborted', '远程派发已取消。'));
@@ -621,8 +621,23 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGrac
     child.stdout.on('data', chunk => {
       if (stdout.length < MAX_STDOUT_CHARS) stdout += chunk.toString('utf8').slice(0, MAX_STDOUT_CHARS - stdout.length);
     });
+    // 命令行开跑时在 stderr 单独一行告知运行编号与运行记录路径（event: remote.run-started），收到就更新找回标识
+    let pendingLine = '';
     child.stderr.on('data', chunk => {
-      if (stderr.length < MAX_STDERR_CHARS) stderr += chunk.toString('utf8').slice(0, MAX_STDERR_CHARS - stderr.length);
+      const text = chunk.toString('utf8');
+      if (stderr.length < MAX_STDERR_CHARS) stderr += text.slice(0, MAX_STDERR_CHARS - stderr.length);
+      if (!onRunRecord) return;
+      const lines = (pendingLine + text).split('\n');
+      pendingLine = lines.pop().slice(-MAX_STDERR_CHARS);
+      for (const line of lines) {
+        if (!line.startsWith('{"event":"remote.run-started"')) continue;
+        try {
+          const told = JSON.parse(line);
+          onRunRecord({ runId: told.remote?.runId, manifestPath: told.runJson });
+          onRunRecord = null;
+          return;
+        } catch { /* 不是完整的告知行 */ }
+      }
     });
     child.on('error', error => {
       if (child.pid === undefined) finish(error);
@@ -683,6 +698,8 @@ async function runInjected(runner, plan, { signal, timeoutMs, reportGraceMs, onR
   }
 }
 
+const REFETCH_MS = 20_000;   // 补账时向工作站重取运行记录的上限
+const REFETCH_RETRY_MS = 60_000;   // 同一轮两次重取之间至少隔这么久
 const RECOVER_KIND = 'remote-run-record';
 
 // 读运行记录：读不到（还没取回、正写一半）交回 undefined，之后可能读得到；提交号或运行编号对不上交回 null，那不是这一轮的记录。
@@ -786,7 +803,8 @@ function usageOf(run) {
   }
   const obj = isPlainObject(run.raw) ? run.raw : null;
   const envelope = typeof obj?.stdout === 'string' ? parseJsonEnvelope(obj.stdout) : obj;
-  const { conflict, expected } = expectedRunId(run.recovery.current().runId ?? undefined, reportedRunId(obj, envelope));
+  const registered = run.recovery.current().runId;
+  const { conflict, expected } = expectedRunId(registered ?? undefined, reportedRunId(obj, envelope));
   const rawPath = obj?.manifestPath ?? obj?.runJson ?? envelope?.runJson ?? null;
   const manifestPath = typeof rawPath === 'string' && rawPath ? path.resolve(run.cwd, rawPath) : undefined;
   run.recovery.update({ runId: expected, manifestPath });
@@ -799,17 +817,25 @@ function usageOf(run) {
     if (checkRunRecord(obj.manifest, run.commit, expected ?? obj.manifest.runId)) {
       return settled(extractRemoteCost(obj, obj.manifest, envelope, elapsedMs, run.baseCost), obj.manifest, envelope);
     }
+    return pending(received ? { received } : {});   // 记录不是本轮的：不采信，也不退回别的结算路
   } else if (manifestPath) {
     const read = readRunRecord(manifestPath, run.commit, expected);
     if (read) return settled(extractRemoteCost(obj, read.record, envelope, elapsedMs, run.baseCost), read.record, envelope, read.digest);
     return pending(received ? { received } : {});
   }
-  if (received) return settled(received, undefined, envelope);
-  return pending({});
+  // 没有运行记录：派发已整体核验通过的成功（注入的执行函数直接交回用量）照旧按交回的结算；
+  // 其余只有本轮登记过的运行编号与作业实例都对上的「未启动」回执，才按实测耗时结算；别的一律待补账
+  if (received && run.succeeded) return settled(received, undefined, envelope);
+  const receipt = envelope?.remote?.receipt;
+  if (isPlainObject(receipt) && receipt.status === 'not-started' && typeof registered === 'string' && receipt.runId === registered &&
+      typeof run.instance === 'string' && receipt.instance === run.instance) {
+    return { cost: extractRemoteCost(obj, null, envelope, elapsedMs, run.baseCost) };
+  }
+  return pending(received ? { received } : {});
 }
 
 // 「这一轮用量完整吗」的唯一判断。远程命令行一侧在运行记录顶层写 usage / usageGaps，在信封的 remote 上写同样两项
-// （缺项：no-cost 远端命令没交回用量、cleanup-incomplete 强杀后进程组仍有成员、cleanup-unconfirmed 组号可能被复用、no-run-record 没拿到运行记录）。
+// （缺项：no-cost 被中断后远端命令没交回用量、cleanup-incomplete 强杀后进程组仍有成员、cleanup-unconfirmed 组号可能被复用、no-run-record 没拿到运行记录）。
 // 有标记就按标记：任何一处标明不是 complete 都算不完整，不论成功与否。没有标记的旧记录兜底：正常成功收尾的按记录结算；
 // 其余要有 cost 且显卡秒已知（gpuSeconds 或逐帧耗时）才算完整，只有耗时的不算。
 // 运行记录与信封标明的缺项（标了不完整却没写缺项的记作 incomplete）。
@@ -957,6 +983,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
     reportGraceMs = REPORT_GRACE_MS,
     onRecover,
     onProcess,
+    instance,
   } = options;
 
   checkBoolean(verify, 'verify');
@@ -980,7 +1007,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
 
   const recovery = createRecovery(plan, onRecover);
   recovery.start(); // 写盘失败直接抛出：没登记的远程轮次不派发
-  const run = { startedAt: performance.now(), recovery, commit: plan.commit, cwd, baseCost, launched: false };
+  const run = { startedAt: performance.now(), recovery, commit: plan.commit, cwd, baseCost, launched: false, instance };
   try {
     const result = await dispatchOnce();
     run.succeeded = true;
@@ -992,11 +1019,11 @@ export async function dispatchRemoteJob(spec, options = {}) {
   async function dispatchOnce() {
     let raw;
     let stopped = null;
+    const onRunRecord = record => recovery.update({
+      runId: record?.runId,
+      manifestPath: typeof record?.manifestPath === 'string' ? path.resolve(cwd, record.manifestPath) : undefined,
+    });
     if (runner) {
-      const onRunRecord = record => recovery.update({
-        runId: record?.runId,
-        manifestPath: typeof record?.manifestPath === 'string' ? path.resolve(cwd, record.manifestPath) : undefined,
-      });
       run.launched = true;
       const ran = await runInjected(runner, plan, { signal, timeoutMs, reportGraceMs, onRunRecord });
       stopped = ran.stopped;
@@ -1011,7 +1038,8 @@ export async function dispatchRemoteJob(spec, options = {}) {
       raw = ran.raw;
     } else {
       raw = await spawnRemoteCli(resolvedCliPath, plan.args, {
-        cwd, env, signal, timeoutMs, reportGraceMs,
+        // 作业实例交给命令行，「未启动」回执里带回来核对
+        cwd, env: typeof instance === 'string' ? { ...(env ?? process.env), BEIMING_JOB_INSTANCE: instance } : env, signal, timeoutMs, reportGraceMs, onRunRecord,
         onSpawn: pid => {
           run.launched = true;
           onProcess?.({ pid, group: process.platform !== 'win32' });
@@ -1338,9 +1366,15 @@ export function createRemoteJobHandler(options = {}) {
       ...(reportGraceMs !== undefined && { reportGraceMs }),
       ...(typeof registerRecovery === 'function' && { onRecover: registerRecovery }),
       ...(typeof registerProcess === 'function' && { onProcess: registerProcess }),
+      ...(typeof job.instance === 'string' && { instance: job.instance }),
     });
 
     return typeof step === 'function' ? step('remote-dispatch', run) : run();
+  }
+  const refetched = new Map();
+  const machineArgs = [];
+  for (const [flag, value] of [['--machines', machinesFile], ['--transport', transport], ['--ssh', ssh], ['--shell', shell], ['--root', root]]) {
+    if (value !== undefined) pushOption(machineArgs, flag, value);
   }
   // 重启后补账：队列把待补账事件里落盘的找回标识与已收到的用量交回来；运行记录读得到、与已收到的按字段合并后用量完整才交回，
   // 否则交回 undefined，继续待补账。
@@ -1350,7 +1384,16 @@ export function createRemoteJobHandler(options = {}) {
         typeof recover.runId !== 'string') {
       return undefined; // 不知道运行记录在哪、或不知道该是哪一次运行：找不回，保持待补账
     }
-    const read = readRunRecord(recover.manifestPath, recover.commit, recover.runId);
+    let read = readRunRecord(recover.manifestPath, recover.commit, recover.runId);
+    // 本机没有这份记录（断连、控制机被强杀），或那份还标着不完整（收尾时还有后代在跑）：按运行编号向工作站重取，
+    // 同一轮最多每 REFETCH_RETRY_MS 取一次，取不到就保持待补账
+    const last = refetched.get(recover.runId);
+    if ((read === undefined || (read && read.record.usage === 'incomplete')) && cliPath && typeof recover.machine === 'string' &&
+        (last === undefined || performance.now() - last >= REFETCH_RETRY_MS)) {
+      refetched.set(recover.runId, performance.now());
+      spawnSync(process.execPath, [cliPath, 'fetch', recover.machine, '--run', recover.runId, '--json', ...machineArgs], { cwd, env, stdio: 'ignore', timeout: REFETCH_MS, windowsHide: true });
+      read = readRunRecord(recover.manifestPath, recover.commit, recover.runId);
+    }
     if (!read) return undefined;
     // 落盘过缺项的：只有新的（内容变了）、标明完整的运行记录才证明补齐了
     if (Array.isArray(recover.usageGaps) && recover.usageGaps.length > 0 &&
