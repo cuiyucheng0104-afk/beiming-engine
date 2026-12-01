@@ -22,7 +22,8 @@ const SUBS = ['new', 'check', 'plan', 'stills', 'animatic', 'build', 'mix', 'ass
 const ENVELOPE_KEYS = ['schemaVersion', 'ok', 'exitCode', 'command', 'error', 'outputs', 'runJson', 'warnings', 'data'];
 
 test('--help：总帮助与每个子命令都打印用法与退出码到 stdout、退出码 0、不建任何目录', t => {
-  // 只核对这几次调用自己写了什么：预加载钩子记下出片命令（含它起的 Node 子进程）的每一次文件系统写操作。
+  // 只核对这几次调用自己做了什么：预加载钩子记下出片命令的每一次文件系统写操作与每一次起子进程。
+  // 帮助路径上一个子进程都不该起：别的程序（例如 Python）建的目录 fs 钩子看不到，所以起子进程本身就判失败。
   // 不看仓库 out/ 的前后差：别的测试同时往 out/ 建临时目录会被误算成这里建的。
   const spyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-film-help-spy-'));
   t.after(() => fs.rmSync(spyDir, { recursive: true, force: true }));
@@ -33,6 +34,14 @@ test('--help：总帮助与每个子命令都打印用法与退出码到 stdout�
   const probe = spawnSync(process.execPath, ['--input-type=module', '-e', `import { mkdirSync } from 'node:fs'; mkdirSync(${JSON.stringify(path.join(spyDir, 'probe'))});`], { env: { ...process.env, ...spyEnv }, encoding: 'utf8' });
   assert.equal(probe.status, 0, probe.stderr);
   assert.deepEqual(writes(), [`mkdirSync\t${path.join(spyDir, 'probe')}`], '写操作记录钩子没有接上');
+  fs.rmSync(spyLog);
+  // 负对照：真起一个非 Node 的程序去建目录（fs 钩子看不到它的写），钩子要报出这次起子进程
+  const made = path.join(spyDir, 'by-child');
+  const [prog, ...progArgs] = process.platform === 'win32' ? ['cmd', '/d', '/c', 'mkdir', made] : ['mkdir', made];
+  const viaChild = spawnSync(process.execPath, ['--input-type=module', '-e', `import { spawnSync } from 'node:child_process'; process.exit(spawnSync(${JSON.stringify(prog)}, ${JSON.stringify(progArgs)}).status);`], { env: { ...process.env, ...spyEnv }, encoding: 'utf8' });
+  assert.equal(viaChild.status, 0, viaChild.stderr);
+  assert.ok(fs.existsSync(made), '负对照的子进程没有建出目录');
+  assert.deepEqual(writes(), [`spawnSync\t${prog}`], '起子进程的记录钩子没有接上');
   fs.rmSync(spyLog);
 
   const films = snapshotDir(path.join(ROOT, 'films'));
@@ -52,7 +61,7 @@ test('--help：总帮助与每个子命令都打印用法与退出码到 stdout�
   const odd = runCli(['build', 'films/does-not-exist', '--final', '--bogus', '--help'], { env: spyEnv });
   assert.equal(odd.code, 0);
   assert.deepEqual(newEntries(films, path.join(ROOT, 'films')).filter(notSibling), []);
-  assert.deepEqual(writes(), [], '--help 不该有任何文件系统写操作');
+  assert.deepEqual(writes(), [], '--help 不该有任何文件系统写操作，也不该起子进程');
 });
 
 test('用法错误：没有子命令、不认识的子命令、未知选项、缺作品目录、互斥选项都是退出码 2；--json 时 stdout 只有一个信封对象', () => {
