@@ -679,7 +679,7 @@ function upperBound(expr, refs, kind) {
     const parts = splitTop(clause, /^(?:<=|>=|<(?![<-])|>(?![>=]))/);
     for (let i = 1; i + 1 < parts.length; i += 2) {
       const [left, op, right] = [parts[i - 1], parts[i], parts[i + 1]];
-      if (/[=-]$/.test(left) && op.startsWith('>')) continue;   // => 与 -> 不是比较
+      if (/[=\-<>]$/.test(left)) continue;   // =>、->、<<、>> 不是比较
       const [small, big] = op.startsWith('<') ? [left, right] : [right, left];
       if (refs(small) && !refs(big)) return true;
     }
