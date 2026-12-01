@@ -261,6 +261,26 @@ test('conformance-5090.yml：PR 先过轻量 filter，改到帧源且开了 5090
   assert.equal((text.match(/group: gpu-5090/g) || []).length, 1);
 });
 
+test('ci.yml：自有执行机只由仓库变量开启，只接推送与本仓库分支的 PR；变量没开时与托管机器完全一样', () => {
+  const jobs = jobsOf(read('.github/workflows/ci.yml'));
+  const gate = "vars.BEIMING_OWN_RUNNERS == 'true' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'))";
+  const own = {
+    unit: ['["self-hosted","linux","x64","beiming-linux"]', 'ubuntu-24.04'],
+    render: ['["self-hosted","linux","x64","beiming-linux"]', 'ubuntu-24.04'],
+    'windows-paths': ['["self-hosted","windows","x64","beiming-win"]', 'windows-2025'],
+  };
+  for (const [k, v] of Object.entries(jobs)) {
+    const runsOn = /^ {4}runs-on: (.+)$/m.exec(v)?.[1];
+    if (own[k]) {
+      const [labels, hosted] = own[k];
+      // 外部仓库与 dependabot 的 PR 不上自有机器；条件不成立时回落到原来的托管机器名
+      assert.equal(runsOn, `\${{ ${gate} && fromJSON('${labels}') || '${hosted}' }}`, `${k} 的 runs-on 要用统一的自有执行机开关`);
+    } else {
+      assert.doesNotMatch(runsOn, /self-hosted|beiming-(linux|win)|vars\./, `${k} 不在自有执行机名单里，不许改去自有机器`);
+    }
+  }
+});
+
 test('run 脚本里不直接展开外部输入（标签名、PR 标题、inputs 都先进 env 再用）', () => {
   for (const f of WORKFLOWS) {
     for (const b of runBlocks(read(f), f)) {
