@@ -139,7 +139,7 @@ npm run env:doctor -- --route a
 
 ## 环境变量
 
-doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_`、`BNE_`、`RAEA_` 开头却不在下表里的变量（多半是拼错）。下表与 [`tools/env/spec.json`](../tools/env/spec.json) 一一对应；生产代码（含 `beiming/`、`engine/`、`tools/`、`routes/`、`.githooks/` 等目录以及 Rust `.rs` 源码）新读一个变量而没有登记，`repo-check` 会报错。
+doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_`、`BNE_`、`RAEA_`、`THREERT_` 开头却不在下表里的变量（多半是拼错）。下表与 [`tools/env/spec.json`](../tools/env/spec.json) 一一对应；生产代码（含 `beiming/`、`engine/`、`tools/`、`routes/`、`.githooks/` 等目录以及 Rust `.rs` 源码）新读一个变量而没有登记，`repo-check` 会报错。
 
 | 变量 | 归属 | 作用 | 默认 |
 |---|---|---|---|

@@ -234,3 +234,16 @@ test('Windows sh 依赖与文档一致性：Node 封装与 audio/build.py 已默
   assert.equal(noSh.required, true);
   assert.ok(noSh.fix && noSh.fix.length > 0);
 });
+
+test('checkEnvVars：THREERT_ 开头的拼错会被报出，已登记的 THREERT_* 不报', () => {
+  const spec = loadSpec();
+  const registered = spec.envVars.map(v => v.name).filter(n => n.startsWith('THREERT_'));
+  assert.ok(registered.includes('THREERT_HWRT'), 'spec.json 应登记 THREERT_HWRT');
+  const ok = checkEnvVars(spec, Object.fromEntries(registered.map(k => [k, '1'])));
+  assert.deepEqual(ok.data.unknown, []);
+  const bad = checkEnvVars(spec, { THREERT_HWTR: '1' });
+  assert.deepEqual(bad.data.unknown, ['THREERT_HWTR']);
+  assert.equal(bad.status, 'warn');
+  assert.match(bad.fix, /THREERT_HWTR（是不是 THREERT_HWRT/);
+  assert.match(loadDoc(), /`THREERT_` 开头/, 'docs/ENVIRONMENT.md 要写明 THREERT_ 前缀也会提示');
+});
