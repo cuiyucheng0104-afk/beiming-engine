@@ -26,12 +26,15 @@ process.stdout.on('error', () => {});
 const toStderr = d => { if (!stderrOpen) return; try { process.stderr.write(d); } catch { stderrOpen = false; } };
 const log = s => toStderr(`[工作站] ${s}\n`);
 // 写完再退出（管道上 stdout 可能是异步的；run 时 stdin 的监听也会让进程不退出）
+// run 时远端命令还没开跑就结束（槽位被占、setup 失败、开跑前被中断……）：没有运行记录，但用量是确定的，标成完整
+let commandStarted = false;
+const preRunUsage = () => (op === 'run' && !commandStarted ? { usage: 'complete', usageGaps: [] } : {});
 const done = (exitCode, data = {}, error = null) => {
-  const text = JSON.stringify({ ok: exitCode === 0, exitCode, command: `remote-agent ${op}`, error, outputs: [], runJson: null, warnings: [], agentVersion: AGENT_VERSION, ...data }) + '\n';
+  const text = JSON.stringify({ ok: exitCode === 0, exitCode, command: `remote-agent ${op}`, error, outputs: [], runJson: null, warnings: [], agentVersion: AGENT_VERSION, ...preRunUsage(), ...data }) + '\n';
   try { process.stdout.write(text, () => process.exit(exitCode)); } catch { process.exit(exitCode); }
 };
 const die = (exitCode, code, message, hint = null, data = {}) => {
-  try { fs.writeSync(1, JSON.stringify({ ok: false, exitCode, command: `remote-agent ${op}`, error: { code, message, hint }, outputs: [], runJson: null, warnings: [], agentVersion: AGENT_VERSION, ...data }) + '\n'); } catch { /* stdout 已关闭 */ }
+  try { fs.writeSync(1, JSON.stringify({ ok: false, exitCode, command: `remote-agent ${op}`, error: { code, message, hint }, outputs: [], runJson: null, warnings: [], agentVersion: AGENT_VERSION, ...preRunUsage(), ...data }) + '\n'); } catch { /* stdout 已关闭 */ }
   process.exit(exitCode);
 };
 
@@ -220,7 +223,7 @@ async function opRun() {
   ensureDirs(); ensureRepo();
   const runDir = path.join(D.runs, runId);
   const t0 = Date.now(), timing = {};
-  let aborted = false, commandStarted = false;
+  let aborted = false;
   const abort = () => {
     if (aborted) return;
     aborted = true;
@@ -305,8 +308,9 @@ async function opRun() {
     // 本次作业起的进程清没清空；没清空时可能还在消耗没记进来的显卡时间
     cleanup: r.cleanup,
   };
-  // 用量是否完整：远端命令交回了 cost，且本次的进程都已清空，才算完整；缺哪样就写进 usageGaps，不让读的人去猜
-  manifest.usageGaps = [...(manifest.envelope?.cost ? [] : ['no-cost']), ...(r.cleanup === 'complete' ? [] : [`cleanup-${r.cleanup}`])];
+  // 用量是否完整：本次的进程都已清空，且被中断时远端命令交回了 cost，才算完整；缺哪样就写进 usageGaps，不让读的人去猜。
+  // 命令自己跑完的不算缺：它不报 cost 就是没有可报的，后面不会再有用量（按耗时结算，显卡秒记未知）
+  manifest.usageGaps = [...(aborted && !manifest.envelope?.cost ? ['no-cost'] : []), ...(r.cleanup === 'complete' ? [] : [`cleanup-${r.cleanup}`])];
   manifest.usage = manifest.usageGaps.length ? 'incomplete' : 'complete';
   const manifestPath = path.join(D.runs, `${runId}.json`);
   if (aborted) {

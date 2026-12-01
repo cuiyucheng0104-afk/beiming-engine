@@ -820,11 +820,13 @@ function usageOf(run) {
     return pending(received ? { received } : {});
   }
   if (received) return settled(received, undefined, envelope);
+  // 命令行标明用量完整、却既没有运行记录也没有成本字段（远端命令没开跑就结束）：按实测耗时结算
+  if (envelope?.remote?.usage === 'complete') return settled(extractRemoteCost(obj, null, envelope, elapsedMs, run.baseCost), undefined, envelope);
   return pending({});
 }
 
 // 「这一轮用量完整吗」的唯一判断。远程命令行一侧在运行记录顶层写 usage / usageGaps，在信封的 remote 上写同样两项
-// （缺项：no-cost 远端命令没交回用量、cleanup-incomplete 强杀后进程组仍有成员、cleanup-unconfirmed 组号可能被复用、no-run-record 没拿到运行记录）。
+// （缺项：no-cost 被中断后远端命令没交回用量、cleanup-incomplete 强杀后进程组仍有成员、cleanup-unconfirmed 组号可能被复用、no-run-record 没拿到运行记录）。
 // 有标记就按标记：任何一处标明不是 complete 都算不完整，不论成功与否。没有标记的旧记录兜底：正常成功收尾的按记录结算；
 // 其余要有 cost 且显卡秒已知（gpuSeconds 或逐帧耗时）才算完整，只有耗时的不算。
 // 运行记录与信封标明的缺项（标了不完整却没写缺项的记作 incomplete）。

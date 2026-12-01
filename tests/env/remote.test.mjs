@@ -239,6 +239,16 @@ function assertSpentRow(queue, jobId, status) {
   assert.equal(terminalOf(queue, jobId).pendingSettlement, undefined, '拿到了真实用量，不该停在待补账');
 }
 
+// 补齐：把这一轮完整的运行记录放到找回标识指向的本机路径，读账时作业系统应按它结算
+function backfillRecord(pending, m) {
+  fs.mkdirSync(path.dirname(pending.recover.manifestPath), { recursive: true });
+  fs.writeFileSync(pending.recover.manifestPath, JSON.stringify({
+    schemaVersion: 1, runId: pending.recover.runId, sha: m.head, exitCode: 130, error: 'interrupted', files: [], fetched: [], fetchProblems: [],
+    wallSeconds: 7, usage: 'complete', usageGaps: [], cleanup: 'complete',
+    envelope: { ok: false, exitCode: 130, error: { code: 'interrupted', message: '中断' }, cost: SPENT },
+  }));
+}
+
 test('remote run（local）：开跑即在标准错误告知运行编号与运行记录路径；中断后信封带 runJson 与 remote.runId，运行记录带作业回报的用量', { skip: process.platform === 'win32' && 'Windows 上无法用信号模拟 Ctrl+C' }, async () => {
   const m = miniRepo();
   const pidFile = path.join(m.base, 'child.pid');
@@ -332,6 +342,8 @@ test('端到端取消：代理写运行记录失败时，作业系统标待补�
     assert.ok(pending, '应标记待补账');
     assert.equal(pending.recover.runId, runId);
     assert.equal(pending.recover.manifestPath, path.join(m.repo, 'out', 'remote', 'adhoc', `${runId}.json`));
+    backfillRecord(pending, m);
+    assertSpentRow(queue, job.id, 'canceled');
   } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
 });
 
@@ -358,6 +370,9 @@ test('端到端取消：工作站代理的回报传不回来、取回超时时�
     const pending = terminalOf(queue, job.id).pendingSettlement;
     assert.ok(pending, '应标记待补账');
     assert.match(pending.recover.runId, new RegExp(`-${m.head.slice(0, 7)}-`));
+    assert.equal(pending.recover.manifestPath, path.join(m.repo, 'out', 'remote', 'lossy', `${pending.recover.runId}.json`));
+    backfillRecord(pending, m);
+    assertSpentRow(queue, job.id, 'canceled');
   } finally {
     // 只清理本测试的包装脚本亲手起的那个进程
     try { process.kill(+fs.readFileSync(sleeperFile, 'utf8'), 'SIGKILL'); } catch { /* 已不在 */ }
@@ -491,5 +506,21 @@ test('取回产物、写好本机运行记录之后、等远端清理时被中�
     assert.deepEqual(after.fetchProblems, []);
     assert.equal(after.exitCode, 0);
     assert.ok(env.outputs.some(o => o.kind === 'remote-output'), '中断信封应带上已取回的产物');
+  } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
+});
+
+test('端到端：远端槽位被占、命令没开跑就失败时，作业系统按失败结算一行（命令没跑，用量完整），不挂成待补账', async () => {
+  const m = miniRepo();
+  try {
+    fs.mkdirSync(path.join(m.remote, 'locks'), { recursive: true });
+    fs.writeFileSync(path.join(m.remote, 'locks', 'slot-0.json'), JSON.stringify({ pid: process.pid, host: os.hostname(), runId: 'other-run-0001', startedAt: 'x' }));
+    const queue = remoteQueue(m, makeJobWorkspace(m.base));
+    const job = enqueueRemote(queue, m, ['node', '-e', '0']);
+    const done = await queue.runJob(job.id);
+    assert.equal(done.status, 'failed');
+    const rows = queue.readLedger().filter(r => r.jobId === job.id);
+    assert.equal(rows.length, 1, '命令没开跑，用量是确定的，不该挂待补账');
+    assert.equal(rows[0].status, 'failed');
+    assert.equal(terminalOf(queue, job.id).pendingSettlement, undefined);
   } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
 });

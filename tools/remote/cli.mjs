@@ -127,7 +127,8 @@ function writeRecord(m, t, manifest, { fetched = [], bad = [], t0 }) {
   return file;
 }
 
-// 信封里的用量标记取运行记录上的：usage 'complete' | 'incomplete'，usageGaps 写缺了什么；没有运行记录就是 incomplete / no-run-record
+// 信封里的用量标记取运行记录上的：usage 'complete' | 'incomplete'，usageGaps 写缺了什么；
+// 没有运行记录时取代理的说法（命令没开跑时它标完整），连代理的回报都没有就是 incomplete / no-run-record
 const usageOf = record => (record?.usage ? { usage: record.usage, usageGaps: record.usageGaps || [] } : { usage: 'incomplete', usageGaps: ['no-run-record'] });
 
 // 中断：关掉到代理的连接（代理中断远端命令、写运行记录后退出），最多等 STOP_REPORT_MS，把代理交回的运行记录写到本机。
@@ -156,7 +157,7 @@ async function onInterrupt() {
     message: runJson ? '收到中断，远端命令已停止，运行记录已取回' : '收到中断，远端命令已停止，但没取回运行记录（这一轮用量未知）',
     runJson,
     outputs: runJson ? [...(record.fetched || fetched), { path: runJson, sha256: sha256File(file), kind: 'remote-run' }] : [],
-    remote: { runId, machine: record?.machine || null, timing: record?.timing || null, envelope: record?.envelope || null, ...usageOf(record) },
+    remote: { runId, machine: record?.machine || null, timing: record?.timing || null, envelope: record?.envelope || null, ...usageOf(record ?? (res?.usage ? res : null)) },
   };
 }
 
@@ -215,7 +216,7 @@ function finish(r, label) {
     exitCode, outputs, runJson: r.manifestLocal ? shown(r.manifestLocal) : null,
     error: remoteCode !== 0 ? (r.res.error || { code: 'remote-failed', message: `远端退出码 ${remoteCode}`, hint: '看上面转发的日志' })
       : r.bad.length ? { code: 'fetch-mismatch', message: `取回校验失败：${r.bad.join('；')}`, hint: '重跑；已核对通过的文件保留在本地' } : null,
-    remote: { runId: r.runId, machine: r.res.manifest?.machine || null, timing: r.res.manifest?.timing || null, envelope: r.res.manifest?.envelope || null, ...usageOf(r.manifestLocal && r.res.manifest) },
+    remote: { runId: r.runId, machine: r.res.manifest?.machine || null, timing: r.res.manifest?.timing || null, envelope: r.res.manifest?.envelope || null, ...usageOf(r.manifestLocal ? r.res.manifest : r.res.usage ? r.res : null) },
     human: `${label}：远端退出码 ${remoteCode}；取回 ${r.fetched.length} 个文件（sha256 全部核对${r.bad.length ? `，${r.bad.length} 个失败` : '通过'}）；运行记录 ${r.manifestLocal ? shown(r.manifestLocal) : '无'}；用时 ${r.seconds} 秒${r.fetched.length ? `\n${r.fetched.map(f => `  ${f.path}  ${f.sha256.slice(0, 16)}…`).join('\n')}` : ''}`,
   };
 }
