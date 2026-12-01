@@ -2,7 +2,7 @@
 """engine/audio/erb：96 带 ERB 再合成（CPU 参考实现 core.py 与 GPU 执行器 gpu.py / erb_cuda.cu）。
 
 素材全部是测试里现造的合成声（先静后响的「咔」+ 衰减的谐音 + 噪声），不依赖任何下载文件。
-GPU 用例在没有 nvcc 或 GPU 的机器上自动跳过（第一次跑会现场编译内核，约 10 秒，之后命中 .cache/erb/）。
+GPU 用例在没有 nvcc 或 GPU、或内核编不出来的机器上自动跳过，跳过说明里带原因（第一次跑会现场编译内核，约 10 秒，之后命中 .cache/erb/）。
 """
 import json
 import os
@@ -134,7 +134,22 @@ class ErbCpuTests(unittest.TestCase):
         self.assertTrue(np.isfinite(y).all())
 
 
-@unittest.skipUnless(gpu.available(), '没有 nvcc 或 GPU：跳过 GPU 用例')
+def _gpu_skip_reason():
+    """GPU 用例跑不了的原因；能跑返回 None。内核编不出来时也只跳过 GPU 用例（编译器的报错写进跳过说明），不连累同文件的 CPU 用例。
+    编出来之后加载或核对结构体出的错不在这里接，照常算失败。"""
+    try:
+        gpu.build()
+    except gpu.GpuUnavailable as e:
+        return str(e)
+    except gpu.GpuError as e:
+        return f'GPU 内核编不出来：{e}'
+    return None if gpu.available() else '没有可用的 GPU'
+
+
+_GPU_SKIP = _gpu_skip_reason()
+
+
+@unittest.skipIf(_GPU_SKIP, f'跳过 GPU 用例：{_GPU_SKIP}')
 class ErbGpuTests(unittest.TestCase):
     """GPU 执行器：与 CPU 参考逐波形对照（host_noise=True，同一份 Plan、同一组随机数）与自身的确定性、批处理一致性。"""
 

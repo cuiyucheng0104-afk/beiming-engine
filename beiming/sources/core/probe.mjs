@@ -11,7 +11,7 @@
 //   相机约定    probe-axes-turntable：端头球与转台标记块单独渲，编号层覆盖质心对规格投影（calib/check.mjs 的 project）的距离，取最大
 //   乱序、重复  probe-axes-turntable 第 0、12、24、36、48 帧：一个会话顺序渲、再原样渲一遍，另起一个帧源按命名随机流打乱的次序渲，
 //              按帧号比颜色层与法线层文件的 SHA-256
-// 内核没有运动模糊，转台镜头的快门角写 0；几何体切成三角形（球 96 × 48 段、圆柱 96 段），形体的法线是解析的。
+// 帧源还没把快门交给内核（生效的快门角大于 0 照旧被拒），转台镜头的快门角写 0；几何体切成三角形（球 96 × 48 段、圆柱 96 段），形体的法线是解析的。
 //   node beiming/sources/core/probe.mjs [--out 报告.json] [--machine 名字]
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';

@@ -234,6 +234,42 @@ class TestFfmpegMeasurement(unittest.TestCase):
             meter.loudnorm_linear(os.path.join(self.dir, 'nope.wav'))
 
 
+class TestFfmpegInputFormat(unittest.TestCase):
+    """只有本程序自己写的 WAV 才写明 -f wav；外部给的音频（有的别种格式也用 RIFF/WAVE 文件头，例如 G.729 录音）交给 FFmpeg 自动识别"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='beiming-ff-fmt-')
+        self.act = os.path.join(self.tmp, 'voice.act')
+        head = bytearray(44)
+        head[0:16] = b'RIFFxxxxWAVEfmt '
+        head[20:22] = (0x0133).to_bytes(2, 'little')
+        with open(self.act, 'wb') as f:
+            f.write(bytes(head))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def _args(self, **kw):
+        seen = []
+
+        def fake_run(args, **_):
+            seen.append(list(args))
+            return subprocess.CompletedProcess(args, 0, '', 'Summary:\n I: -20.0 LUFS\n LRA: 1.0 LU\n LRA low: -21.0 LUFS\n'
+                                                            ' LRA high: -19.0 LUFS\n Peak: -3.0 dBFS\n')
+        with mock.patch.object(meter, '_run', fake_run):
+            meter.ebur128(self.act, **kw)
+        return seen[0]
+
+    def test_external_input_is_probed_by_ffmpeg(self):
+        args = self._args()
+        self.assertNotIn('-f', args[:args.index('-i')])
+
+    def test_own_wav_names_the_format(self):
+        args = self._args(own_wav=True)
+        i = args.index('-i')
+        self.assertEqual(args[i - 2:i + 2], ['-f', 'wav', '-i', self.act])
+
+
 class TestScopeFont(unittest.TestCase):
     """R58：没有中文字体、Pillow 又早于 10.1（load_default 不收字号）时不崩；BEIMING_CJK_FONT 能指定字体"""
 

@@ -20,8 +20,27 @@ def mat4(rot, pos):
     return Matrix(m.tolist())
 
 
+def unit_axis(axis, where='axisDir'):
+    if not isinstance(axis, (list, tuple)) or len(axis) != 3:
+        raise ValueError(f'{where} 必须是 3 个有限数组成的非零向量')
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in axis):
+        raise ValueError(f'{where} 必须是 3 个有限数组成的非零向量')
+    a = np.array(axis, float)
+    n = float(np.linalg.norm(a))
+    if not (n > 1e-9):
+        raise ValueError(f'{where} 不能为零向量（长度必须大于 1e-9）')
+    return a / n
+
+
+def check_material(mat, where='material'):
+    if not isinstance(mat, dict):
+        raise ValueError(f'{where} 必须是对象')
+    if 'kind' in mat and mat['kind'] != 'standard':
+        raise ValueError(f"{where}.kind 只能是 standard，给的是 {mat['kind']!r}")
+
+
 def axis_angle(axis, angle):
-    a = np.array(axis, float) / np.linalg.norm(axis)
+    a = unit_axis(axis, 'rotation.axisDir')
     k = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
     return np.eye(3) + math.sin(angle) * k + (1 - math.cos(angle)) * k @ k
 
@@ -51,9 +70,14 @@ def mesh(o):
         bmesh.ops.create_uvsphere(bm, u_segments=128, v_segments=64, radius=o['radiusM'])
         for face in bm.faces:
             face.smooth = True
-    elif shape == 'cylinder':  # 轴沿局部 Y：bmesh 的圆锥轴沿 Z，绕 X 转 -90 度
+    elif shape == 'cylinder':  # 轴沿局部 Y：bmesh 的圆锥轴沿 Z，绕 X 转 -90 度；侧面平滑、端面保持平面并锐边分界，与 three 一致
         bmesh.ops.create_cone(bm, cap_ends=True, segments=128, radius1=o['radiusM'], radius2=o['radiusM'], depth=o['heightM'])
         bmesh.ops.rotate(bm, verts=bm.verts, matrix=Matrix.Rotation(-math.pi / 2, 3, 'X'))
+        for face in bm.faces:
+            face.smooth = len(face.verts) == 4
+        for edge in bm.edges:
+            if any(not f.smooth for f in edge.link_faces):
+                edge.smooth = False
     else:
         raise ValueError(f'不认识形体 {shape}')
     data = bpy.data.meshes.new(o['id'])
@@ -106,6 +130,7 @@ def build_scene(ctx, scene_path):
         tree.nodes.clear()
         output = tree.nodes.new('ShaderNodeOutputMaterial')
         if 'material' in o:
+            check_material(o['material'], f"物体 {o['id']} 的 material")
             shader = tree.nodes.new('ShaderNodeBsdfPrincipled')
             shader.inputs['Base Color'].default_value = (*o['material']['baseColorLinear'], 1)
             shader.inputs['Roughness'].default_value = o['material']['roughnessRatio']
@@ -126,11 +151,11 @@ def build_scene(ctx, scene_path):
         p, motion = np.array(o['positionM'], float), o.get('motion')
         if motion and motion['kind'] == 'spin':  # 父空物体在枢轴上绕轴转，子物体带静态旋转
             pivot = np.array(motion['pivotM'], float)
-            axis = np.array(motion['axisDir'], float)
+            axis_u = unit_axis(motion['axisDir'], f"物体 {o['id']} 的 motion.axisDir")
             parent = bpy.data.objects.new(o['id'] + '-pivot', None)
             scene.collection.objects.link(parent)
             parent.location, parent.rotation_mode = Vector(C3 @ pivot), 'AXIS_ANGLE'
-            parent.rotation_axis_angle = (0, *(C3 @ (axis / np.linalg.norm(axis))))
+            parent.rotation_axis_angle = (0, *(C3 @ axis_u))
             keyframes(parent, 'rotation_axis_angle', {0: (0, motion['angularVelocityRadPerFrame'])})
             ob.parent = parent
             ob.matrix_parent_inverse = Matrix.Identity(4)

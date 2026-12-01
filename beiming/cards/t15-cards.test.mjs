@@ -149,7 +149,7 @@ test('Cycles 5.2 cards-data：逐卡隔离出图，反向重开镜头逐帧比�
       const cameraKey = { f: 0, pos: rig ? [0, 0.24, 0.7] : [0, 0.5, 0.5], look: rig ? [0, 0, 0] : [0, 0, -1] };
       input.shot = { ...input.shot, out: 25, assets: rig ? input.shot.assets : {}, roles: rig ? input.shot.roles : {},
         shutter: { angleDeg: 0 }, cards: [{ as: 'cam', use: 'camera.spline@1', params: { keys: [cameraKey] } }, { as: 'probe', use: `${id}@1`, params }] };
-      const lock = { film: film.id, seeds: { s01: input.shot.seed }, shots: { s01: { shutterSamples: 1 } }, sources: { blender: { version: '5.2.0' } },
+      const lock = { film: film.id, seeds: { s01: input.shot.seed }, shots: { s01: { shutterSamples: 1 } }, sources: { blender: { version: source.caps().version } },
         cards: Object.fromEntries(Object.entries(library).map(([key, { card, sha256 }]) => [key, { version: card.version, impl: card.livesIn, sha256 }])),
         assets: Object.fromEntries(Object.entries(assets).map(([key, asset]) => [key, asset.sha256])) };
       const seq = rig ? [0, 12] : [2, 7];
@@ -160,7 +160,7 @@ test('Cycles 5.2 cards-data：逐卡隔离出图，反向重开镜头逐帧比�
           for (const f of reverse ? seq.toReversed() : seq) {
             const { meta, layers } = await session.render(f, { scale: 1, samples: 8 }, ['color', 'meta']);
             assert.deepEqual(contracts.validate(meta), { contract: 'meta', schemaErrors: [], violations: {} });
-            assert.deepEqual([meta.format, meta.frame, meta.source.host, meta.source.version], ['meta/0.1', f, 'cycles', '5.2.0']);
+            assert.deepEqual([meta.format, meta.frame, meta.source.host, meta.source.version], ['meta/0.1', f, 'cycles', source.caps().version]);
             assert.deepEqual(meta.ext['blender.load'].applyOrder, ['tracks', 'probe']);
             const r = meta.readings;
             if (rig) {

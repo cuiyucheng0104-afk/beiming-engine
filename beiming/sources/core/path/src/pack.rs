@@ -360,6 +360,11 @@ impl Table {
         let at = (frame * rows + row) * w;
         &self.data[at..at + w]
     }
+    /// 第 `frame` 帧的全部行在 `data` 里的范围。
+    fn frame_range(&self, frame: usize) -> std::ops::Range<usize> {
+        let n = self.width() * if self.shape.len() == 3 { self.shape[1] } else { 1 };
+        frame * n..(frame + 1) * n
+    }
     /// 这一行里某一列的数。
     pub fn field<'a>(&self, row: &'a [f32], name: &str) -> Option<&'a [f32]> {
         let mut at = 0;
@@ -1024,6 +1029,7 @@ pub fn load(dir: &Path) -> R<Pack> {
 
 /// 每帧状态表的值域：矩阵的第 4、8、12 个数是 0、第 16 个是 1，fovY 在 (0, π)，focusDist、fstop 大于 0，watts 不小于 0；
 /// 镜像标记与行列式的符号一致（SP3，行列式为 0 的不判）。sun 在灯表里那一行读入方不读，也不判。
+/// 相机与灯的矩阵只查实际要用的那几列（`used_axes_ok`）：用到的方向压扁成 0 或共线、单位化不出有限值的，契约没禁但这里装不了。
 fn check_tables(p: &Pack) -> R<()> {
     let mat_ok = |m: &[f32]| m[3] == 0.0 && m[7] == 0.0 && m[11] == 0.0 && m[15] == 1.0;
     for k in 0..p.count {
@@ -1041,6 +1047,9 @@ fn check_tables(p: &Pack) -> R<()> {
         let t = &p.frames_camera;
         if !mat_ok(t.field(c, "mat16").unwrap_or(&[0.0; 16])) {
             return Err(bad("frames.camera.file", format!("第 {k} 帧的 mat16 第 4、8、12 个数必须是 0、第 16 个是 1")));
+        }
+        if !used_axes_ok(t.field(c, "mat16").unwrap_or(&[0.0; 16]), None) {
+            return Err(fail(UNSUPPORTED, "frames.camera.file", format!("第 {k} 帧的 mat16 的 -Z 列、Y 列有压扁成 0 的或两列共线，定不出相机的朝向，这个读入器不收")));
         }
         let fov = t.field(c, "fovY").map_or(0.0, |x| x[0]);
         if !(fov > 0.0 && (fov as f64) < std::f64::consts::PI) {
@@ -1062,6 +1071,10 @@ fn check_tables(p: &Pack) -> R<()> {
             if !mat_ok(t.field(row, "mat16").unwrap_or(&[0.0; 16])) {
                 return Err(bad("frames.lights.file", format!("第 {k} 帧灯 {} 的 mat16 第 4、8、12 个数必须是 0、第 16 个是 1", l.name)));
             }
+            if !used_axes_ok(t.field(row, "mat16").unwrap_or(&[0.0; 16]), Some(l)) {
+                let cols = if l.visible { "X、Y、Z 列有压扁成 0 的" } else { "-Z 列、X 列有压扁成 0 的或两列共线" };
+                return Err(fail(UNSUPPORTED, "frames.lights.file", format!("第 {k} 帧灯 {} 的 mat16 的 {cols}，定不出面光的朝向，这个读入器不收", l.name)));
+            }
             if let Some(w) = t.field(row, "watts") {
                 if w[0] < 0.0 {
                     return Err(bad("frames.lights.file", format!("第 {k} 帧灯 {} 的 watts 是 {}，不能小于 0", l.name, w[0])));
@@ -1070,6 +1083,23 @@ fn check_tables(p: &Pack) -> R<()> {
         }
     }
     Ok(())
+}
+
+/// 相机（`light` 为 None）或一盏非平行光的灯，内核从矩阵里实际要用的那几列单位化得出有限值（与内核一样按单精度算）：
+/// - 相机：-Z 列（前方）、Y 列（上方）与两者的叉积（右方；scene.rs `camera_data`、motion.rs `Cam::new`）；X 列不用。
+/// - 点光：只用平移列（表里的数都已查过是有限的），不查。
+/// - 不对相机可见的面光：-Z 列（法线）、X 列（一条边）与两者的叉积（另一条边；scene.rs `gpu_light`、light.wgsl）；Y 列不用。
+/// - 对相机可见的面光：建成发光的卡片，矩阵先拆成缩放、旋转、平移（`world_at`），X、Y、Z 三列都要单位化得出（scene.rs `card_tris`）。
+fn used_axes_ok(m: &[f32], light: Option<&Light>) -> bool {
+    let m = Mat4::from_cols_slice(m);
+    let axis = |v: Vec3| m.transform_vector3(v).try_normalize();
+    let pair = |a: Vec3, b: Vec3| matches!((axis(a), axis(b)), (Some(a), Some(b)) if a.cross(b).try_normalize().is_some());
+    match light.map(|l| (&l.kind, l.visible)) {
+        None => pair(Vec3::NEG_Z, Vec3::Y),
+        Some((LightKind::Point { .. } | LightKind::Sun { .. }, _)) => true,
+        Some((LightKind::Rect { .. }, false)) => pair(Vec3::NEG_Z, Vec3::X),
+        Some((LightKind::Rect { .. }, true)) => [Vec3::X, Vec3::Y, Vec3::Z].into_iter().all(|v| axis(v).is_some()),
+    }
 }
 
 /// 契约 5.4 的左上 3×3 行列式：表里的 32 位浮点原样拿来按双精度算。
@@ -1253,16 +1283,12 @@ impl Pack {
     /// Blender 的 `get_mask`）。集合号超过 `MAX_RECEIVER_SET` 报 `contract.unsupported-input`。
     pub fn light_links(&self) -> std::result::Result<LightLinks, PackError> {
         let linked: Vec<usize> = (0..self.lights.len()).filter(|&j| self.lights[j].link.is_some()).collect();
-        let mut sets: Vec<u64> = vec![];
+        // （一个集合记成把它列进名单的那些灯的序号，不用按位的整数：写了链接的灯可以多于 64 盏）
+        let mut sets: Vec<Vec<usize>> = vec![];
         let mut receiver_set = vec![0u32; self.rows.len()];
         for (i, name) in self.names.iter().enumerate().take(self.rows.len()) {
-            let mut include = 0u64;
-            for (k, &j) in linked.iter().enumerate() {
-                if self.lights[j].link.as_ref().is_some_and(|ls| ls.iter().any(|pat| link_matches(pat, name))) {
-                    include |= 1 << k;
-                }
-            }
-            if include == 0 {
+            let include: Vec<usize> = (0..linked.len()).filter(|&k| self.lights[linked[k]].link.as_ref().is_some_and(|ls| ls.iter().any(|pat| link_matches(pat, name)))).collect();
+            if include.is_empty() {
                 continue;
             }
             let id = match sets.iter().position(|s| *s == include) {
@@ -1281,7 +1307,7 @@ impl Pack {
             .map(|j| match linked.iter().position(|&x| x == j) {
                 None => u32::MAX,
                 Some(k) => {
-                    let m = sets.iter().enumerate().filter(|(_, s)| *s >> k & 1 == 1).fold(0u32, |m, (at, _)| m | 1 << (at + 1));
+                    let m = sets.iter().enumerate().filter(|(_, s)| s.contains(&k)).fold(0u32, |m, (at, _)| m | 1 << (at + 1));
                     if m == 0 { u32::MAX } else { m }
                 }
             })
@@ -1387,9 +1413,11 @@ fn kernel_geometry(p: &Pack, k: usize) -> Vec<world::Geometry> {
             if !CYCLES_NORMAL_PACKING {
                 return g;
             }
-            let m = p.frames_instances.row(k, user[gi]);
+            // 没有哪一行用这个网格（实例表可以是 0 行）：没有矩阵可读，照不烘的那一支走
+            const UNIT: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+            let m = if users[gi] == 0 { &UNIT[..] } else { p.frames_instances.row(k, user[gi]) };
             let l = glam::DMat3::from_cols_array(&[m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]].map(|x| x as f64));
-            let bake = users[gi] == 1 && l.determinant() != 0.0 && m.iter().zip(&[1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]).any(|(a, b)| a != b);
+            let bake = users[gi] == 1 && l.determinant() != 0.0 && m.iter().zip(&UNIT).any(|(a, b)| a != b);
             // 逆转置的行（transform_direction 按行乘），双精度求再存成单精度
             let nt = l.inverse().transpose();
             let ntfm = [0, 1, 2].map(|r| [0, 1, 2].map(|c| nt.col(c)[r] as f32));
@@ -1599,6 +1627,57 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
     Ok(Built { scene: sc, placed })
 }
 
+/// 北冥：运动模糊的一个时刻（快门开着时颜色样本用的场景）：第 `k` 帧起点之后 `t` 帧（[0, 1)）的状态建成内核的场景。
+/// 每帧状态表的第 k 行是第 k 帧起点的状态（场景包契约第 6 节），帧与帧之间的时刻取相邻两行插值：实例与相机的矩阵照 Cycles
+/// 变换分解后插值（`cycles_transform::interpolate`：旋转走球面插值、平移与缩放线性，不是矩阵逐项线性插值）。Cycles 自己的
+/// 关键帧是快门打开、正中、关闭三个时刻各求一次场景（blender/object.cpp 第 601 到 688 行，物体的运动步数默认 1），在它们之间
+/// 用同一个插值；场景包里只有整帧的状态，所以这里的两个关键帧是第 k、k + 1 帧。匀速的平移与绕定轴的转动两边相同，一帧之内
+/// 有加速度的运动两边不同。
+/// - 两行逐位相同的不插值、原样用第 k 行的：不动的东西和不开快门时逐位相同。
+/// - 第 k 行或第 k + 1 行被隐藏（左上 3×3 九个数全 0）的实例整个快门窗口取第 k 行的：显隐不插值。
+/// - 相机的 fovY 与景深两列、灯、材质取第 k 行的。
+/// - 最后一帧没有下一行，报 `usage.bad-argument`。
+/// - 要插值的矩阵拆了再合回不到原样（`cycles_transform::recomposes`），报 `contract.unsupported-input`。
+/// 做法是把第 k 帧那一行临时换成插值的结果、走 `build`、再换回来，包别的地方不动。
+pub fn build_at(p: &mut Pack, k: usize, t: f32, size: (u32, u32), preset: Option<&str>, presets: &Path, overrides: Option<&Value>) -> Result<Built> {
+    if k + 1 >= p.count {
+        return Err(fail(BAD_ARGUMENT, "frame", format!("开着快门渲第 {k} 帧要读第 {} 帧的状态，包只有 {} 帧", k + 1, p.count)).into());
+    }
+    let (ri, rc) = (p.frames_instances.frame_range(k), p.frames_camera.frame_range(k));
+    let saved = (p.frames_instances.data[ri.clone()].to_vec(), p.frames_camera.data[rc.clone()].to_vec());
+    let between = |a: Mat4, b: Mat4, at: &str| -> Result<Mat4> {
+        if a == b {
+            return Ok(a);
+        }
+        if let Some(f) = [(a, k), (b, k + 1)].into_iter().find(|(m, _)| !crate::cycles_transform::recomposes(*m)).map(|(_, f)| f) {
+            return Err(fail(UNSUPPORTED, at, format!("第 {f} 帧的矩阵拆成旋转、缩放与切变后合不回原样（行列式为负又带切变，或某一轴缩放为 0），Cycles 的运动模糊在这里本来就渲错，不支持")).into());
+        }
+        Ok(crate::cycles_transform::interpolate(a, b, t))
+    };
+    let hidden = |m: Mat4| [m.x_axis, m.y_axis, m.z_axis].iter().all(|c| c.truncate() == Vec3::ZERO);
+    let mut mats = Vec::new();
+    for i in 0..p.rows.len() {
+        let (a, b) = (p.instance_matrix(k, i), p.instance_matrix(k + 1, i));
+        if !hidden(a) && !hidden(b) {
+            mats.push((i, between(a, b, &format!("frames.instances[{i}]"))?));
+        }
+    }
+    let cam = between(p.camera_matrix(k), p.camera_matrix(k + 1), "frames.camera")?;
+    // 两行各自过了 `check_tables`，插值出来的却可能压扁（前后两帧镜像相反时窗口正中左上 3×3 全 0），相机的朝向会算出非数值
+    if !used_axes_ok(&cam.to_cols_array(), None) {
+        return Err(fail(UNSUPPORTED, "frames.camera", format!("第 {k}、{} 帧之间快门里位置 {t} 处插值出的相机矩阵 -Z 列、Y 列有压扁成 0 的或两列共线，定不出相机的朝向，这个读入器不收", k + 1)).into());
+    }
+    for (i, m) in mats {
+        p.frames_instances.data[ri.start + i * 16..][..16].copy_from_slice(&m.to_cols_array());
+    }
+    let at: usize = p.frames_camera.fields.iter().take_while(|f| *f != "mat16").filter_map(|f| field_width(f)).sum();
+    p.frames_camera.data[rc.start + at..][..16].copy_from_slice(&cam.to_cols_array());
+    let built = build(p, k, size, preset, presets, overrides);
+    p.frames_instances.data[ri].copy_from_slice(&saved.0);
+    p.frames_camera.data[rc].copy_from_slice(&saved.1);
+    built
+}
+
 /// 北冥：第 `k` 帧的 motion 要的东西（输出通道契约 5.6）。另一帧取第 k + 1 帧，第 k 帧是最后一帧时取第 k − 1 帧（向后差分），
 /// 只有一帧的包返回 None（motion 全 0）；最后一帧按场景包的帧号（`frames.count`）判，不看镜头的 `out`。每个这一帧画出来的
 /// 实例行：它在内核物体表里的下标 → 两帧实例矩阵给出的刚体变换，另一帧里被隐藏的是 None（motion 写 0，见 `motion::rigid`）；
@@ -1762,6 +1841,24 @@ mod tests {
         p.names = (0..33).map(|k| format!("e{k}")).collect();
         p.rows = vec![[0; 4]; 33];
         assert_eq!(p.light_links().err().map(|e| e.code), Some(UNSUPPORTED));
+    }
+
+    /// 写了链接的灯多于 64 盏也照常算：第 0 盏只照 kit.a，第 64 盏只照 kit.b，中间 63 盏两个都照。两个实体的集合不同，
+    /// 第 0 盏与第 64 盏的掩码各只有自己那一位（不许因为盏数多串到一起）。
+    #[test]
+    fn light_links_take_more_than_64_linked_lights() {
+        let mut p = parse_manifest(&manifest()).unwrap();
+        let link = |k: usize| match k {
+            0 => "kit.a",
+            64 => "kit.b",
+            _ => "kit.*",
+        };
+        p.lights = (0..65).map(|k| Light { link: Some(vec![link(k).to_string()]), ..p.lights[0].clone() }).collect();
+        p.names = vec!["kit.a".into(), "kit.b".into()];
+        p.rows = vec![[0; 4]; 2];
+        let l = p.light_links().unwrap();
+        assert_eq!(l.receiver_set, [1, 2]);
+        assert_eq!((l.membership[0], l.membership[1], l.membership[64]), (0b010, 0b110, 0b100));
     }
 
     fn err_of(f: impl FnOnce(&mut Value)) -> PackError {
@@ -1992,6 +2089,89 @@ mod tests {
         assert_eq!(b.placed.iter().map(|x| (x.drawn, x.triangles)).collect::<Vec<_>>(), vec![(true, 1), (false, 0)]);
     }
 
+    /// 实例表 0 行的包是合法的（契约的 shape 两个数都只要求不小于 0）：建得出来，什么都不画，不越界。
+    #[test]
+    fn a_pack_without_instances_builds() {
+        let mut v = manifest();
+        v["instances"] = json!({ "file": "i.u32", "shape": [0, 4], "names": [], "class": [] });
+        v["frames"]["instances"]["shape"] = json!([1, 0, 16]);
+        v["lights"][0].as_object_mut().unwrap().remove("link");
+        let mut p = parse_manifest(&v).unwrap();
+        let base = pack(0, false);
+        p.geometry = base.geometry.clone();
+        p.frames_camera.data = base.frames_camera.data.clone();
+        p.frames_lights.data = base.frames_lights.data.clone();
+        check_tables(&p).unwrap();
+        let b = build(&p, 0, (64, 32), None, &presets(), None).unwrap();
+        assert!(b.placed.is_empty() && b.scene.instances.is_empty());
+    }
+
+    /// 相机与灯的矩阵只查实际要用的列：用到的列压扁成 0、共线，或小到单精度单位化不出（行列式按双精度算并不是 0）的，
+    /// 报「这里装不了」并指出是哪张表；用不到的列压扁成 0 的照收。相机用 -Z、Y；不可见的面光用 -Z、X；可见的面光（发光卡片）
+    /// X、Y、Z 都用；点光一列都不用；平行光那一行不读。
+    #[test]
+    fn camera_and_lights_refuse_only_the_axes_they_use() {
+        // 第 c 列（0 是 X、1 是 Y、2 是 Z）的三个数
+        fn col(m: &mut [f32], c: usize) -> &mut [f32] {
+            &mut m[c * 4..c * 4 + 3]
+        }
+        let refused = |p: &Pack, at: &str| {
+            let e = check_tables(p).unwrap_err();
+            assert_eq!((e.code, e.at.as_str()), (UNSUPPORTED, at), "{}", e.message);
+        };
+        let camera = |f: &dyn Fn(&mut [f32])| {
+            let mut p = pack(0, false);
+            f(&mut p.frames_camera.data[..16]);
+            p
+        };
+        let light = |j: usize, visible: bool, f: &dyn Fn(&mut [f32])| {
+            let mut p = pack(0, false);
+            p.lights[j].visible = visible;
+            f(&mut p.frames_lights.data[j * 17..j * 17 + 16]);
+            p
+        };
+        let zero = |c: usize| move |m: &mut [f32]| col(m, c).fill(0.0);
+        let tiny = |c: usize| move |m: &mut [f32]| col(m, c).iter_mut().for_each(|x| *x *= 1e-30);
+        let same = |a: usize, b: usize| move |m: &mut [f32]| {
+            let v = col(m, b).to_vec();
+            col(m, a).copy_from_slice(&v);
+        };
+        assert_ne!(det3(&camera(&tiny(2)).frames_camera.data), 0.0);
+        for f in [&zero(2) as &dyn Fn(&mut [f32]), &zero(1), &same(1, 2), &tiny(2)] {
+            refused(&camera(f), "frames.camera.file");
+        }
+        check_tables(&camera(&zero(0))).unwrap();
+        // 第 0 盏是面光
+        for f in [&zero(2) as &dyn Fn(&mut [f32]), &zero(0), &same(0, 2), &tiny(0)] {
+            refused(&light(0, false, f), "frames.lights.file");
+        }
+        check_tables(&light(0, false, &zero(1))).unwrap();
+        for c in 0..3 {
+            refused(&light(0, true, &zero(c)), "frames.lights.file");
+        }
+        // 第 1 盏是点光，第 2 盏是平行光
+        check_tables(&light(1, false, &|m: &mut [f32]| m[..12].fill(0.0))).unwrap();
+        check_tables(&light(2, false, &|m: &mut [f32]| m.fill(0.0))).unwrap();
+    }
+
+    /// 点光跟着父物体沿一个轴压成 0（行列式是 0）：照收，建出来的灯在原来的位置、功率不变，与没压扁的一样。
+    #[test]
+    fn a_point_light_squashed_flat_still_lights() {
+        let point = |p: &Pack| {
+            let b = build(p, 0, (64, 32), None, &presets(), None).unwrap();
+            let l: Vec<_> = b.scene.lights.iter().filter(|l| l.pos[3] == 1.0).map(|l| (l.pos, l.color)).collect();
+            assert_eq!(l.len(), 1);
+            l[0]
+        };
+        let mut p = pack(0, false);
+        p.frames_lights.data[17 + 4..17 + 7].fill(0.0);
+        assert_eq!(det3(&p.frames_lights.data[17..17 + 16]), 0.0);
+        check_tables(&p).unwrap();
+        let (pos, color) = point(&p);
+        assert_eq!(pos, [0.0, 0.0, 3.0, 1.0]);
+        assert_eq!((pos, color), point(&pack(0, false)));
+    }
+
     #[test]
     fn normals_take_cycles_storage_precision() {
         use crate::packed_normal::{apply_transform, decode_simd, encode};
@@ -2087,6 +2267,62 @@ mod tests {
         // 第 1 帧是场景包的最后一帧：向后差分
         let b1 = build(&p, 1, (64, 32), None, &presets(), None).unwrap();
         assert!(!motion_step(&p, 1, (64, 32), &b1).unwrap().unwrap().forward);
+    }
+
+    /// 运动模糊的一个时刻（`build_at`）：实例与相机取第 k、k + 1 两行的插值，旋转沿圆弧；不动的、被隐藏的实例原样用第 k 行的；
+    /// 建完之后包的状态表逐位复原；最后一帧没有下一行，报帧号出界。
+    #[test]
+    fn a_moment_in_the_shutter_is_between_two_rows() {
+        let mut v = manifest();
+        v["frames"]["count"] = json!(2);
+        v["frames"]["instances"]["shape"] = json!([2, 2, 16]);
+        v["frames"]["camera"] = json!({ "file": "f/c.f32", "shape": [2, 19], "fields": ["fstop", "fovY", "mat16", "focusDist"] });
+        v["frames"]["lights"] = json!({ "file": "f/l.f32", "shape": [2, 3, 17], "fields": ["watts", "mat16"] });
+        let mut p = parse_manifest(&v).unwrap();
+        let base = pack(0, false);
+        p.geometry = base.geometry.clone();
+        p.rows = base.rows.clone();
+        // 第 0 行不动；第 1 行绕 z 轴从 0 转到 2 弧度，同时从原点挪到 (4, 0, 0)
+        let turned = Mat4::from_translation(Vec3::new(4.0, 0.0, 0.0)) * Mat4::from_rotation_z(2.0);
+        p.frames_instances.data = [&base.frames_instances.data[..16], &Mat4::IDENTITY.to_cols_array(), &base.frames_instances.data[..16], &turned.to_cols_array()].concat();
+        let cam = |z: f32| [&[2.8, 0.8][..], &Mat4::from_translation(Vec3::new(0.0, 0.0, z)).to_cols_array(), &[5.0]].concat();
+        p.frames_camera.data = [cam(5.0), cam(7.0)].concat();
+        let light = |w: f32| [&[w][..], &Mat4::from_translation(Vec3::new(0.0, 0.0, 3.0)).to_cols_array()].concat();
+        p.frames_lights.data = [light(10.0), light(20.0), light(0.0), light(30.0), light(60.0), light(0.0)].concat();
+        check_tables(&p).unwrap();
+        let before = (p.frames_instances.data.clone(), p.frames_camera.data.clone());
+        let world = |b: &Built, row: usize| b.scene.instances[b.scene.retained.instanced(row_id(row)).unwrap().first as usize].world;
+        let b = build_at(&mut p, 0, 0.25, (64, 32), None, &presets(), None).unwrap();
+        assert_eq!((&p.frames_instances.data, &p.frames_camera.data), (&before.0, &before.1), "建完要把状态表复原");
+        assert_eq!(b.scene.camera.position, Vec3::new(0.0, 0.0, 5.5));
+        assert_eq!(world(&b, 0), build(&p, 0, (64, 32), None, &presets(), None).map(|s| world(&s, 0)).unwrap(), "不动的实例逐位相同");
+        let x = world(&b, 1).transform_point3(Vec3::X);
+        let want = Vec3::new(1.0 + 0.5f32.cos(), 0.5f32.sin(), 0.0);
+        assert!((x - want).length() < 1e-5, "转了四分之一：{x:?} vs {want:?}");
+        // 灯取第 0 帧的 10 瓦，不插值
+        let rect = b.scene.lights.iter().find(|l| l.pos[3] == 3.0).unwrap().color[0] as f64;
+        assert!((rect / (10.0 / (std::f64::consts::PI * 2.0)) - 1.0).abs() < 1e-6);
+        // 第 1 帧里把第 1 行藏起来：整个快门窗口取第 0 帧的
+        for x in &mut p.frames_instances.data[48..48 + 12] {
+            *x = 0.0;
+        }
+        assert_eq!(world(&build_at(&mut p, 0, 0.9, (64, 32), None, &presets(), None).unwrap(), 1), Mat4::IDENTITY);
+        let e = build_at(&mut p, 1, 0.5, (64, 32), None, &presets(), None).map(|_| ()).unwrap_err();
+        assert_eq!(e.downcast_ref::<PackError>().map(|e| (e.code, e.at.as_str())), Some((BAD_ARGUMENT, "frame")));
+        // 相机前后两帧镜像相反：两行各自合法，窗口正中插值出的左上 3×3 全 0，报不支持，不让非数值进相机
+        p.frames_camera.data[2..18].copy_from_slice(&Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0)).to_cols_array());
+        check_tables(&p).unwrap();
+        let e = build_at(&mut p, 0, 0.5, (64, 32), None, &presets(), None).map(|_| ()).unwrap_err();
+        assert_eq!(e.downcast_ref::<PackError>().map(|e| (e.code, e.at.as_str())), Some((UNSUPPORTED, "frames.camera")));
+        p.frames_camera.data.copy_from_slice(&before.1);
+        // 镜像又带切变的实例在快门内平移：Cycles 的分解合不回原样，报不支持，状态表不动
+        let ms = |x: f32| Mat4::from_cols(glam::Vec4::new(-1.0, 0.0, 0.0, 0.0), glam::Vec4::new(1.0, 1.0, 0.0, 0.0), glam::Vec4::Z, glam::Vec4::new(x, 0.0, 0.0, 1.0));
+        p.frames_instances.data[16..32].copy_from_slice(&ms(0.0).to_cols_array());
+        p.frames_instances.data[48..64].copy_from_slice(&ms(1.0).to_cols_array());
+        let before = p.frames_instances.data.clone();
+        let e = build_at(&mut p, 0, 0.5, (64, 32), None, &presets(), None).map(|_| ()).unwrap_err();
+        assert_eq!(e.downcast_ref::<PackError>().map(|e| (e.code, e.at.as_str())), Some((UNSUPPORTED, "frames.instances[1]")));
+        assert_eq!(p.frames_instances.data, before);
     }
 
     /// 查「只列叶子实体」（SP14）的耗时与名字总长度成正比：二十万个实例的清单也在几秒内校验完。

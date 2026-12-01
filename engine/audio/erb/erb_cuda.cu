@@ -486,7 +486,9 @@ __global__ void k_x(Dev d, const float* A, const double* G2, double* X) {
   X[idx] = (p / (g + 1e-30)) * g;
 }
 
-__global__ void k_scan(const double* x, double* S, int n) {  // 每行一个块：S[0]=0，S[i+1]=Σ x[0..i]
+// 每块 SBT 个线程：__launch_bounds__ 让编译器把每线程的寄存器数压到「整块不超过设备上限」之内，
+// 否则新版编译器给这个核分的寄存器一多（实测 88 个 × 1024 线程），启动时报 too many resources requested for launch
+__global__ void __launch_bounds__(SBT) k_scan(const double* x, double* S, int n) {  // 每行一个块：S[0]=0，S[i+1]=Σ x[0..i]
   int row = blockIdx.x;
   const double* xr = x + (size_t)row * n;
   double* Sr = S + (size_t)row * (n + 1);
