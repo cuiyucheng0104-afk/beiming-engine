@@ -28,6 +28,7 @@ function upstream(t) {
 for (const [name, tol, why] of [
   ['tangentMirror', 1e-3, '带切线的模型镜像之后法线贴图沿 V 的凹凸反相（修之前 2.14）'],
   ['mirror', 1e-3, '同一网格的镜像实例'],
+  ['backface', 2e-3, '双面板子的背面，法线贴图沿切线的凹凸反了（修之前 0.468）'],
   ['reflection', 0.01, '粗糙反射里看不到法线贴图（修之前 0.999 对 0.941）'],
 ]) {
   test(`物理读数 ${name}：${why}`, { timeout: 900_000 }, async (t) => {

@@ -846,14 +846,19 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> SurfaceEval {
     let near = state.bounce == 0u || state.legacy.mirror_path;
     // 北冥：法线贴图不看 near，每次弹射都算：Cycles 每次求材质都过法线贴图节点（kernel/svm/tex_coord.h 的 svm_node_normal_map，
     // 不读弹射次数）。上游只在相机与镜面路径上算，粗糙度 0.3 以上的反射与漫反射弹射看到的是平的面
+    // 切线框用没翻面的法线建、求完再整体翻面：照 Cycles 的 svm_node_normal_map（「the normal is already inverted, which is too soon
+    // for the math here」：背面命中先把法线翻回来，拼出法线之后 is_backfacing 时整个取反）。拿翻过面的法线建框，副切线跟着反了、
+    // 切线没反，背面上沿切线（红通道）的凹凸就反了
     if (has(F_TEX) && m.tex0.y >= 0) {
         let tn = tex(m.tex0.y, uv, lod).xyz * 2.0 - 1.0;
-        let tp = a.t.xyz - n * dot(n, a.t.xyz);
+        let side = select(-1.0, 1.0, front);
+        let n0 = n * side;
+        let tp = a.t.xyz - n0 * dot(n0, a.t.xyz);
         if (dot(tp, tp) > 1e-12) {
             let t = normalize(tp);
-            let b = cross(n, t) * a.t.w;
-            let pn = t * (tn.x * m.params.w) + b * (tn.y * m.params.w) + n * tn.z;
-            if (dot(pn, pn) > 1e-12 && dot(pn, ng) > 0.0) { n = normalize_unbiased(pn); }
+            let b = cross(n0, t) * a.t.w;
+            let pn = t * (tn.x * m.params.w) + b * (tn.y * m.params.w) + n0 * tn.z;
+            if (dot(pn, pn) > 1e-12 && dot(pn, ng * side) > 0.0) { n = normalize_unbiased(pn) * side; }
         }
     }
     if (has(F_FUNC) && m.tex1.w > 0) {

@@ -4,6 +4,8 @@
 //   tangentMirror 带切线（glTF TANGENT）与法线贴图的方板和它镜像（缩放 −1）的那一块，正上方看，灯在镜像不动的那个方向：两块
 //                亮度之比是 1。Cycles 在物体空间算法线贴图、整个结果再乘法线矩阵（kernel/svm/tex_coord.h 的 svm_node_normal_map），
 //                镜像时自然对称
+//   backface     双面的带切线方板，法线贴图沿 U（红通道）偏，一块正面朝相机、一块转半圈让相机看背面：两块一样亮。Cycles 用没翻面的
+//                切线框求法线贴图，背面命中时整个取反（svm_node_normal_map 的 is_backfacing）
 //   mirror       同样的摆法换成同一网格的两个实例（切线由几何与贴图坐标现算）
 //   reflection   法线贴图墙与平墙并排，粗糙度 0.35 的金属地面映着它们：漫反射墙的亮度与看的方向无关，地面倒影里两面墙之比
 //                等于直接看的那个比。Cycles 每次求材质都算法线贴图，不分弹射次数（kernel/svm/tex_coord.h，shade_surface.h）
@@ -48,13 +50,13 @@ function png(rgba) {
   return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(rows)), chunk('IEND', Buffer.alloc(0))]);
 }
 
-/** 一块带切线（TANGENT，w = 1）与法线贴图的 1.8 m 方板（glTF，物体空间 XY 平面、法线 +Z），法线贴图同 normalMap。场景里的模型路径
+/** 一块带切线（TANGENT，w = 1）与法线贴图的 1.8 m 方板（glTF，物体空间 XY 平面、法线 +Z），法线贴图同 normalMap（along 是 u 时改沿 U 偏），doubleSided 写进材质。场景里的模型路径
  *  要相对素材根目录（渲染时是上游的缓存），所以写进缓存里被忽略的 out/ 下；返回那个相对路径 */
-export function tangentPanel() {
+export function tangentPanel({ along = 'v', doubleSided = false } = {}) {
   const s = Math.sin(TILT * Math.PI / 180), k = Math.cos(TILT * Math.PI / 180);
   const h = 0.9;
   const f32 = a => Buffer.from(new Float32Array(a).buffer);
-  const parts = [f32([-h, -h, 0, h, -h, 0, h, h, 0, -h, h, 0]), f32(Array(4).fill([0, 0, 1]).flat()), f32([0, 1, 1, 1, 1, 0, 0, 0]), f32(Array(4).fill([1, 0, 0, 1]).flat()), Buffer.from(new Uint16Array([0, 1, 2, 0, 2, 3]).buffer), png([128, Math.round((s * 0.5 + 0.5) * 255), Math.round((k * 0.5 + 0.5) * 255), 255])];
+  const parts = [f32([-h, -h, 0, h, -h, 0, h, h, 0, -h, h, 0]), f32(Array(4).fill([0, 0, 1]).flat()), f32([0, 1, 1, 1, 1, 0, 0, 0]), f32(Array(4).fill([1, 0, 0, 1]).flat()), Buffer.from(new Uint16Array([0, 1, 2, 0, 2, 3]).buffer), png(along === 'u' ? [Math.round((s * 0.5 + 0.5) * 255), 128, Math.round((k * 0.5 + 0.5) * 255), 255] : [128, Math.round((s * 0.5 + 0.5) * 255), Math.round((k * 0.5 + 0.5) * 255), 255])];
   const views = [], bin = [];
   let off = 0;
   for (const b of parts) {
@@ -66,7 +68,7 @@ export function tangentPanel() {
   const doc = {
     asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: [0] }], nodes: [{ name: 'panel', mesh: 0 }],
     meshes: [{ primitives: [{ attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2, TANGENT: 3 }, indices: 4, material: 0 }] }],
-    materials: [{ pbrMetallicRoughness: { baseColorFactor: [1, 1, 1, 1], metallicFactor: 0, roughnessFactor: 1 }, normalTexture: { index: 0 } }],
+    materials: [{ pbrMetallicRoughness: { baseColorFactor: [1, 1, 1, 1], metallicFactor: 0, roughnessFactor: 1 }, normalTexture: { index: 0 }, ...(doubleSided && { doubleSided: true }) }],
     textures: [{ source: 0 }], images: [{ bufferView: 5, mimeType: 'image/png' }],
     accessors: [
       { bufferView: 0, componentType: 5126, count: 4, type: 'VEC3', min: [-h, -h, 0], max: [h, h, 0] },
@@ -84,7 +86,7 @@ export function tangentPanel() {
   head.write('glTF', 0, 'latin1'); head.writeUInt32LE(2, 4); head.writeUInt32LE(28 + json.length + body.length, 8); head.writeUInt32LE(json.length, 12); head.write('JSON', 16, 'latin1');
   const tail = Buffer.alloc(8);
   tail.writeUInt32LE(body.length, 0); tail.write('BIN\0', 4, 'latin1');
-  const rel = 'out/beiming-physics/tangent-panel.glb', file = path.join(UPSTREAM, rel);
+  const rel = `out/beiming-physics/tangent-panel-${along}${doubleSided ? '-double' : ''}.glb`, file = path.join(UPSTREAM, rel);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, Buffer.concat([head, json, tail, body]));
   return rel;
@@ -109,6 +111,29 @@ export default function () {
   sun.position.set(0, 1, 1);
   scene.add(sun);
   ${cam('0, 4.5, 0.001', '0, 0, 0')}
+  return { scene, camera: c, options: ${options()} };
+}`;
+}
+
+/** 两块双面的带切线方板，法线贴图沿 U（红通道）偏：左边正面朝相机，右边绕竖轴转半圈、相机看到它的背面。平行光从右前方照。
+ *  Cycles 对背面整个取反（svm_node_normal_map 的 is_backfacing）：转半圈的那块背面的法线与左边正面的完全相同，两块一样亮 */
+function backfaceScene() {
+  const file = tangentPanel({ along: 'u', doubleSided: true });
+  return `${head.replace('import {', 'import { GLTFModel,')}
+export default function () {
+  const scene = new Scene();
+  scene.environment = new SkyColor(0xffffff, 0);
+  for (const [x, turn] of [[-1, 0], [1, Math.PI]]) {
+    const m = new GLTFModel(${JSON.stringify(file)});
+    m.position.set(x, 0, 0);
+    m.rotation.y = turn;
+    scene.add(m);
+  }
+  const sun = new DirectionalLight(0xffffff, Math.PI);
+  sun.angularDiameter = 0;
+  sun.position.set(1, 0, 1);
+  scene.add(sun);
+  ${cam('0, 0, 4.5', '0, 0, 0')}
   return { scene, camera: c, options: ${options()} };
 }`;
 }
@@ -169,6 +194,7 @@ const region = ([u0, v0, u1, v1]) => ({ px, w, h }) => {
 
 export const CHECKS = {
   tangentMirror: { scene: tangentMirrorScene, spp: 64, read: { a: region([0.25, 0.4, 0.4, 0.6]), b: region([0.6, 0.4, 0.75, 0.6]) }, ratio: ({ a, b }) => b / a, want: () => 1, note: '带切线的模型：镜像那块 ÷ 原件' },
+  backface: { scene: backfaceScene, spp: 64, read: { a: region([0.25, 0.4, 0.4, 0.6]), b: region([0.6, 0.4, 0.75, 0.6]) }, ratio: ({ a, b }) => b / a, want: () => 1, note: '双面板子背面 ÷ 正面（法线贴图沿切线偏）' },
   mirror: { scene: mirrorScene, spp: 64, read: { a: region([0.25, 0.4, 0.4, 0.6]), b: region([0.6, 0.4, 0.75, 0.6]) }, ratio: ({ a, b }) => b / a, want: () => 1, note: '镜像那份 ÷ 原件' },
   reflection: { scene: reflectionScene, spp: 1024, read: { da: region([0.3, 0.12, 0.42, 0.3]), db: region([0.58, 0.12, 0.7, 0.3]), ra: region([0.3, 0.75, 0.42, 0.88]), rb: region([0.58, 0.75, 0.7, 0.88]) }, ratio: ({ ra, rb }) => ra / rb, want: ({ da, db }) => da / db, note: '倒影里贴图墙 ÷ 平墙（标准答案：直接看的那个比）' },
 };
