@@ -494,7 +494,7 @@ function parseJsonEnvelope(stdout) {
 
 // 命令行执行器的进程树：POSIX 上以独立进程组起（组号即首领进程号），按组发信号；Windows 上只在首领未退出时按进程号 taskkill /T。
 // 只清理本函数亲手起的那一棵，次序与已知限制见 DETAILS.md「停止路径上的结算与待补账」。
-function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGraceMs } = {}) {
+function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGraceMs, onSpawn } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason instanceof Error ? signal.reason : codedError('remote.aborted', '远程派发已取消。'));
@@ -508,6 +508,7 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGrac
     let exited = false;
     let groupGone = false;
     let cleanup = 'complete';
+    let registerError = null;
     const timers = new Set();
     const later = (ms, run) => {
       const timer = setTimeout(() => {
@@ -578,6 +579,7 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGrac
         stderr,
         error: error ?? null,
         cleanup,
+        registerError,
       });
     };
     // 首领退出后等管道排空；还有人拿着管道（脱离进程组的后代）就主动销毁，不让调用方一直等 close。
@@ -627,6 +629,15 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGrac
       drain(stopped ? KILL_GRACE_MS : PIPE_DRAIN_MS);
     });
     child.on('close', () => finish());
+    if (child.pid !== undefined) {
+      try {
+        onSpawn?.(child.pid);
+      } catch (error) {
+        // 进程登记写不进盘：不让一个没登记的进程继续跑，按取消收尾
+        registerError = error;
+        stop('aborted');
+      }
+    }
   });
 }
 
@@ -668,7 +679,7 @@ async function runInjected(runner, plan, { signal, timeoutMs, reportGraceMs, onR
 const RECOVER_KIND = 'remote-run-record';
 
 // 读运行记录：读不到（还没取回、正写一半）交回 undefined，之后可能读得到；提交号或运行编号对不上交回 null，那不是这一轮的记录。
-// 停止路径与事后找回都要求知道预期的运行编号：同一提交重跑、复用了同一个记录路径时，文件可能还是上一轮的。
+// 不论成功、失败还是停下，都要知道本轮登记或回报的运行编号：同一提交重跑、复用了同一个记录路径时，文件可能还是上一轮的。
 function readRunRecord(file, commit, runId) {
   let parsed;
   try {
@@ -689,87 +700,112 @@ function hasWallSource(manifest) {
     .some(value => typeof value === 'number' && Number.isFinite(value) && value >= 0);
 }
 
-// 从运行记录取用量；记录里没有墙钟就不写 wallMs，由队列收尾时的实测补上。
-function costFromRecord(manifest, elapsedMs) {
-  const cost = extractRemoteCost(null, manifest, null, elapsedMs, undefined);
-  if (elapsedMs === undefined && !hasWallSource(manifest)) delete cost.wallMs;
+// 事后找回时从运行记录取用量：只交回记录里真有的字段，缺的由队列保留已收到的值（按字段合并）。
+function costFromRecord(manifest) {
+  const cost = extractRemoteCost(null, manifest, null, undefined, undefined);
+  const source = isPlainObject(manifest?.envelope?.cost) ? manifest.envelope.cost : {};
+  if (!hasWallSource(manifest)) delete cost.wallMs;
+  if (source.renderedFrames === undefined) delete cost.renderedFrames;
+  if (source.deliveredFrames === undefined) delete cost.deliveredFrames;
   return cost;
 }
 
 const reportedRunId = (raw, envelope) =>
   [raw?.runId, raw?.remote?.runId, envelope?.runId, envelope?.remote?.runId].find(value => typeof value === 'string');
 
-// 停下之后的回报（交给队列的形状）：{ cost } 是最终数；{ recover, received? } 是待补账，received 是已收到的部分用量。
-// 运行记录读得到且运行编号对得上才算最终数；信封或返回值里有成本、又没有运行记录可等时，成本就是最终数；什么都没有时待补账，绝不记零。
-function stoppedReport(raw, { commit, cwd, elapsedMs, baseCost, recovery }) {
-  const obj = isPlainObject(raw) ? raw : null;
-  const envelope = typeof obj?.stdout === 'string' ? parseJsonEnvelope(obj.stdout) : obj;
-  const runId = reportedRunId(obj, envelope) ?? recovery.current().runId ?? undefined;
-  const rawPath = obj?.manifestPath ?? obj?.runJson ?? envelope?.runJson ?? null;
-  const manifestPath = typeof rawPath === 'string' && rawPath ? path.resolve(cwd, rawPath) : undefined;
-  recovery.update({ runId, manifestPath });
-  const sources = [obj?.cost, envelope?.cost, baseCost].filter(isPlainObject);
-  const received = sources.length > 0 ? extractRemoteCost(obj, null, envelope, elapsedMs, baseCost) : undefined;
-  // 随回报一起交回的运行记录对象就是这一次的，按它自己的运行编号核对提交号前缀
-  if (isPlainObject(obj?.manifest) && checkRunRecord(obj.manifest, commit, runId ?? obj.manifest.runId)) {
-    return { cost: extractRemoteCost(obj, obj.manifest, envelope, elapsedMs, baseCost) };
-  }
-  if (manifestPath) {
-    const manifest = readRunRecord(manifestPath, commit, runId);
-    if (manifest) return { cost: extractRemoteCost(obj, manifest, envelope, elapsedMs, baseCost) };
-    return { recover: recovery.current(), ...(received && { received }) };
-  }
-  if (received) return { cost: received };
-  return { recover: recovery.current() };
-}
-
-function pendingOrCost(report) {
-  if (report.cost) return { cost: report.cost };
-  return { costPending: { recover: report.recover, ...(report.received && { received: report.received }) }, ...(report.late && { lateCost: report.late }) };
-}
-
-// 本轮的找回标识：派发开始时就交给队列落盘，知道了运行编号、运行记录路径再更新。
+// 本轮的找回标识：开跑前交给队列落盘，落盘失败就不派发；知道了运行编号、运行记录路径再更新（更新失败留在进程内，随回报交回）。
 function createRecovery(plan, onRecover) {
   let current = { kind: RECOVER_KIND, machine: plan.machine, commit: plan.commit, runId: null, manifestPath: null };
-  const publish = () => {
-    try {
-      onRecover?.({ ...current });
-    } catch {} // 落盘失败不挡派发：停下时同一份标识还会随待补账交回
-  };
   return {
     current: () => ({ ...current }),
-    start: publish,
+    start: () => onRecover?.({ ...current }),
     update({ runId, manifestPath } = {}) {
       const next = { ...current };
       if (typeof runId === 'string' && isValidRunIdForCommit(runId, plan.commit)) next.runId = runId;
       if (typeof manifestPath === 'string' && path.isAbsolute(manifestPath)) next.manifestPath = manifestPath;
       if (next.runId === current.runId && next.manifestPath === current.manifestPath) return;
       current = next;
-      publish();
+      try {
+        onRecover?.({ ...current });
+      } catch {}
     },
   };
 }
 
-// 执行函数抛出的错误换成队列的回报形状：带 cost 就是最终数；带 costPending 连同 lateCost 一起接着等；都没有就待补账。
-function errorReport(error, recovery) {
-  if (isPlainObject(error?.cost)) return { cost: error.cost };
-  if (isPlainObject(error?.costPending)) {
-    return {
-      recover: error.costPending.recover ?? recovery.current(),
-      ...(isPlainObject(error.costPending.received) && { received: error.costPending.received }),
-      ...(error.lateCost !== undefined && { late: error.lateCost }),
-    };
+// 远程派发唯一的用量出口：派发的每个分支结束时都由它把「这一轮用量知道多少」归成 cost（最终数）或 costPending（不完整）。
+// 规则：命令行没起来、或还没开跑就失败，算最终的零；运行记录的实例与运行编号对得上就用它；记录路径知道但读不到或对不上，
+// 进待补账并带上已收到的成本；没有记录可等、但执行器显式报了成本，用它；其余（包括命令行自己打印的中断信封）一律待补账。
+function usageOf(run) {
+  const elapsedMs = Math.max(0, performance.now() - run.startedAt);
+  const pending = extra => ({ costPending: { recover: run.recovery.current(), ...extra } });
+  // 远端开跑后没有正常收尾（失败、停下、中断）时，用量不完整就进待补账，把已有的部分作为已收到的值带上
+  const settled = (cost, record, envelope) => (usageComplete(cost, { record, envelope, succeeded: run.succeeded }) ? { cost } : pending({ received: cost }));
+  if (run.pending) {
+    const lateCost = run.pending.then(outcome => asReport(usageOf({
+      ...run, pending: undefined, launched: true,
+      ...(outcome.error === undefined ? { raw: outcome.raw } : { runnerError: outcome.error }),
+    }))).catch(() => ({ costPending: { recover: run.recovery.current() } }));
+    return { ...pending({}), lateCost };
   }
-  return { recover: recovery.current() };
+  if (!run.launched || run.spawnFailed) return { cost: extractRemoteCost(null, null, null, elapsedMs, run.baseCost) };
+  if (run.runnerError !== undefined) {
+    const error = run.runnerError;
+    if (isPlainObject(error?.cost)) return settled(error.cost);
+    if (isPlainObject(error?.costPending)) {
+      return {
+        costPending: {
+          recover: error.costPending.recover ?? run.recovery.current(),
+          ...(isPlainObject(error.costPending.received) && { received: error.costPending.received }),
+        },
+        ...(error.lateCost !== undefined && { lateCost: error.lateCost }),
+      };
+    }
+    return pending({});
+  }
+  const obj = isPlainObject(run.raw) ? run.raw : null;
+  const envelope = typeof obj?.stdout === 'string' ? parseJsonEnvelope(obj.stdout) : obj;
+  const expected = reportedRunId(obj, envelope) ?? run.recovery.current().runId ?? undefined;
+  const rawPath = obj?.manifestPath ?? obj?.runJson ?? envelope?.runJson ?? null;
+  const manifestPath = typeof rawPath === 'string' && rawPath ? path.resolve(run.cwd, rawPath) : undefined;
+  run.recovery.update({ runId: expected, manifestPath });
+  const explicit = [obj?.cost, envelope?.cost, run.baseCost].some(isPlainObject);
+  const received = explicit ? extractRemoteCost(obj, null, envelope, elapsedMs, run.baseCost) : undefined;
+  if (isPlainObject(obj?.manifest)) {
+    // 随回报一起交回的运行记录对象就是这一次的，按它自己的运行编号核对提交号前缀
+    if (checkRunRecord(obj.manifest, run.commit, expected ?? obj.manifest.runId)) {
+      return settled(extractRemoteCost(obj, obj.manifest, envelope, elapsedMs, run.baseCost), obj.manifest, envelope);
+    }
+  } else if (manifestPath) {
+    const manifest = readRunRecord(manifestPath, run.commit, expected);
+    if (manifest) return settled(extractRemoteCost(obj, manifest, envelope, elapsedMs, run.baseCost), manifest, envelope);
+    return pending(received ? { received } : {});
+  }
+  if (received) return settled(received, undefined, envelope);
+  return pending({});
 }
 
-function attachPending(error, report) {
-  const details = pendingOrCost(report);
-  if (error !== null && typeof error === 'object') {
-    delete error.cost;
-    return Object.assign(error, details);
-  }
-  return Object.assign(new Error(String(error)), details);
+// 「这一轮用量完整吗」的唯一判断。远程命令行一侧在运行记录顶层写 usage / usageGaps，在信封的 remote 上写同样两项
+// （缺项：no-cost 远端命令没交回用量、cleanup-incomplete 强杀后进程组仍有成员、cleanup-unconfirmed 组号可能被复用、no-run-record 没拿到运行记录）。
+// 有标记就按标记：任何一处标明不是 complete 都算不完整，不论成功与否。没有标记的旧记录兜底：正常成功收尾的按记录结算；
+// 其余要有 cost 且显卡秒已知（gpuSeconds 或逐帧耗时）才算完整，只有耗时的不算。
+function usageComplete(cost, { record, envelope, succeeded = false } = {}) {
+  const flags = [record?.usage, envelope?.remote?.usage].filter(flag => flag !== undefined);
+  if (flags.length > 0) return flags.every(flag => flag === 'complete');
+  if (succeeded) return true;
+  return isPlainObject(cost) && (cost.gpuSeconds !== undefined || cost.frameMetas !== undefined);
+}
+
+// usageOf 的结果换成交给队列的晚到回报
+function asReport(usage) {
+  return usage.cost !== undefined ? { cost: usage.cost } : { costPending: usage.costPending, ...(usage.lateCost !== undefined && { lateCost: usage.lateCost }) };
+}
+
+function withUsage(target, usage) {
+  const carrier = target !== null && typeof target === 'object' ? target : new Error(String(target));
+  delete carrier.cost;
+  delete carrier.costPending;
+  delete carrier.lateCost;
+  return Object.assign(carrier, usage);
 }
 
 function stopError(stopped, details) {
@@ -888,6 +924,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
     cost: baseCost,
     reportGraceMs = REPORT_GRACE_MS,
     onRecover,
+    onProcess,
   } = options;
 
   checkBoolean(verify, 'verify');
@@ -901,6 +938,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
     throw badArgument('reportGraceMs 必须是正整数毫秒。');
   }
   if (onRecover !== undefined && typeof onRecover !== 'function') throw badArgument('onRecover 必须是函数。');
+  if (onProcess !== undefined && typeof onProcess !== 'function') throw badArgument('onProcess 必须是函数。');
 
   const resolvedCliPath = cliOverride ?? plan.cliPath;
   if (!runner && !resolvedCliPath) {
@@ -908,282 +946,290 @@ export async function dispatchRemoteJob(spec, options = {}) {
   }
   signal?.throwIfAborted();
 
-  const startedAt = performance.now();
   const recovery = createRecovery(plan, onRecover);
-  recovery.start();
-  const contextAt = () => ({ commit: plan.commit, cwd, elapsedMs: Math.max(0, performance.now() - startedAt), baseCost, recovery });
-  let raw;
-  let stopped = null;
-  if (runner) {
-    const onRunRecord = record => recovery.update({
-      runId: record?.runId,
-      manifestPath: typeof record?.manifestPath === 'string' ? path.resolve(cwd, record.manifestPath) : undefined,
-    });
-    const ran = await runInjected(runner, plan, { signal, timeoutMs, reportGraceMs, onRunRecord });
-    stopped = ran.stopped;
-    if (ran.pending) {
-      // 宽限期内没回报：交给队列标成待补账；执行函数最终的结局到了再由 lateCost 补上（只在本进程有效）。
-      // lateCost 兑现也表示执行函数已经结束，队列据此交还执行权。
-      const lateCost = ran.pending.then(outcome => (outcome.error === undefined
-        ? stoppedReport(outcome.raw, contextAt())
-        : errorReport(outcome.error, recovery))).catch(() => ({ recover: recovery.current() }));
-      throw stopError(stopped, { costPending: { recover: recovery.current() }, lateCost });
-    }
-    if (ran.error !== undefined) {
-      if (!stopped) throw ran.error;
-      // 停下之后抛的错：带着用量就照用；什么都没带也不记零，按待补账交回
-      throw attachPending(ran.error, errorReport(ran.error, recovery));
-    }
-    raw = ran.raw;
-  } else {
-    raw = await spawnRemoteCli(resolvedCliPath, plan.args, { cwd, env, signal, timeoutMs, reportGraceMs });
-    stopped = raw.timedOut ? 'timeout' : raw.aborted ? 'aborted' : null;
-  }
-  const elapsedMs = Math.max(0, performance.now() - startedAt);
-  const cleanup = typeof raw?.cleanup === 'string' && raw.cleanup !== 'complete' ? { cleanup: raw.cleanup } : {};
-  // 中止或超时之后的「成功」不算数：退出码 0、执行函数正常返回也判已取消或已超时，用量照带。
-  const reportContext = { commit: plan.commit, cwd, elapsedMs, baseCost, recovery };
-  if (stopped) throw stopError(stopped, { ...pendingOrCost(stoppedReport(raw, reportContext)), ...cleanup });
-
-  if (!isPlainObject(raw)) {
-    throw codedError('remote.bad-response', '远程执行器没有返回有效的结果对象。', {
-      cost: extractRemoteCost(null, null, null, elapsedMs, baseCost),
-    });
+  recovery.start(); // 写盘失败直接抛出：没登记的远程轮次不派发
+  const run = { startedAt: performance.now(), recovery, commit: plan.commit, cwd, baseCost, launched: false };
+  try {
+    const result = await dispatchOnce();
+    run.succeeded = true;
+    return withUsage(result, usageOf(run));
+  } catch (error) {
+    throw withUsage(error, usageOf(run));
   }
 
-  let envelope;
-  let exitCode;
-  if (typeof raw.stdout === 'string') {
-    envelope = parseJsonEnvelope(raw.stdout);
-    exitCode = raw.exitCode ?? raw.status ?? envelope?.exitCode ?? null;
-    if (raw.error) {
-      throw codedError('remote.spawn-failed', `无法启动远程 CLI：${raw.error.message || String(raw.error)}`, {
-        exitCode: exitCode ?? 3,
-        cost: extractRemoteCost(raw, null, envelope, elapsedMs, baseCost),
+  async function dispatchOnce() {
+    let raw;
+    let stopped = null;
+    if (runner) {
+      const onRunRecord = record => recovery.update({
+        runId: record?.runId,
+        manifestPath: typeof record?.manifestPath === 'string' ? path.resolve(cwd, record.manifestPath) : undefined,
       });
-    }
-    if (raw.timedOut === true) {
-      throw codedError('remote.timeout', '远程派发子进程超时并已终止。', {
-        exitCode: 124,
-        cost: extractRemoteCost(raw, null, envelope, elapsedMs, baseCost),
+      run.launched = true;
+      const ran = await runInjected(runner, plan, { signal, timeoutMs, reportGraceMs, onRunRecord });
+      stopped = ran.stopped;
+      if (ran.pending) {
+        run.pending = ran.pending; // 宽限期内没回报：晚到的结局由 usageOf 的 lateCost 补上，兑现也表示执行函数已经结束
+        throw stopError(stopped, {});
+      }
+      if (ran.error !== undefined) {
+        run.runnerError = ran.error;
+        throw ran.error;
+      }
+      raw = ran.raw;
+    } else {
+      raw = await spawnRemoteCli(resolvedCliPath, plan.args, {
+        cwd, env, signal, timeoutMs, reportGraceMs,
+        onSpawn: pid => {
+          run.launched = true;
+          onProcess?.({ pid, group: process.platform !== 'win32' });
+        },
       });
+      if (raw.error) run.spawnFailed = true;
+      if (raw.registerError) throw raw.registerError;
+      stopped = raw.timedOut ? 'timeout' : raw.aborted ? 'aborted' : null;
     }
-    if (raw.signal != null) {
-      const sigCode = raw.signal === 'SIGINT' ? 130 : raw.signal === 'SIGTERM' ? 143 : 1;
-      throw codedError('remote.signaled', `远程派发子进程被信号 ${raw.signal} 终止。`, {
-        exitCode: sigCode,
-        signal: raw.signal,
-        ...pendingOrCost(stoppedReport(raw, reportContext)),
-      });
-    }
-    if (!envelope) {
-      throw codedError('remote.bad-envelope', `远程 CLI 未输出有效的 JSON 信封（退出码 ${exitCode ?? '未知'}）。`, {
-        exitCode: exitCode ?? 1,
-        cost: extractRemoteCost(raw, null, null, elapsedMs, baseCost),
-      });
-    }
-  } else {
-    envelope = raw;
-    exitCode = raw.exitCode ?? (raw.ok === true ? 0 : raw.ok === false ? 1 : null);
-    if (raw.timedOut === true) {
-      throw codedError('remote.timeout', '远程派发超时。', {
-        exitCode: 124,
-        cost: extractRemoteCost(raw, null, envelope, elapsedMs, baseCost),
-      });
-    }
-    if (raw.signal != null) {
-      const sigCode = raw.signal === 'SIGINT' ? 130 : raw.signal === 'SIGTERM' ? 143 : 1;
-      throw codedError('remote.signaled', `远程派发被信号 ${raw.signal} 终止。`, {
-        exitCode: sigCode,
-        signal: raw.signal,
-        ...pendingOrCost(stoppedReport(raw, reportContext)),
-      });
-    }
-  }
+    run.raw = raw;
+    const cleanup = typeof raw?.cleanup === 'string' && raw.cleanup !== 'complete' ? { cleanup: raw.cleanup } : {};
+    // 中止或超时之后的「成功」不算数：退出码 0、执行函数正常返回也判已取消或已超时，用量由 usageOf 归类。
+    if (stopped) throw stopError(stopped, cleanup);
 
-  const rawManifestPath = raw.manifestPath ?? raw.runJson ?? envelope?.runJson ?? null;
-  const resolvedManifestPath = typeof rawManifestPath === 'string' && rawManifestPath
-    ? path.resolve(cwd, rawManifestPath)
-    : null;
-
-  let manifest = null;
-  if (raw.manifest !== undefined) {
-    if (!isPlainObject(raw.manifest)) {
-      throw codedError('remote.bad-manifest', '远程运行记录必须是普通对象。', {
-        exitCode: exitCode ?? 1,
-        cost: extractRemoteCost(raw, null, envelope, elapsedMs, baseCost),
-      });
+    if (!isPlainObject(raw)) {
+      throw codedError('remote.bad-response', '远程执行器没有返回有效的结果对象。');
     }
-    manifest = raw.manifest;
-  } else if (resolvedManifestPath) {
-    let parsed;
-    try {
-      parsed = JSON.parse(fs.readFileSync(resolvedManifestPath, 'utf8'));
-    } catch (error) {
-      throw codedError('remote.bad-manifest', `无法读取远程运行记录：${error.message}`, {
-        exitCode: exitCode ?? 1,
-        cost: extractRemoteCost(raw, null, envelope, elapsedMs, baseCost),
-      });
-    }
-    if (!isPlainObject(parsed)) {
-      throw codedError('remote.bad-manifest', '远程运行记录 JSON 不是对象。', {
-        exitCode: exitCode ?? 1,
-        cost: extractRemoteCost(raw, null, envelope, elapsedMs, baseCost),
-      });
-    }
-    manifest = parsed;
-  }
 
-  const runId = manifest?.runId ?? envelope?.remote?.runId ?? raw.runId ?? null;
-  const cost = extractRemoteCost(raw, manifest, envelope, elapsedMs, baseCost);
-  const effectiveSha = manifest ? manifest.sha : (raw.sha ?? plan.commit);
-  const remoteMeta = {
-    protocol: plan.protocol,
-    machine: plan.machine,
-    runId: typeof runId === 'string' ? runId : null,
-    sha: typeof effectiveSha === 'string' ? effectiveSha : plan.commit,
-    exitCode: Number.isInteger(exitCode) ? exitCode : (manifest?.exitCode ?? 0),
-    platform: typeof (manifest?.machine?.platform ?? envelope?.remote?.machine?.platform) === 'string'
-      ? (manifest?.machine?.platform ?? envelope?.remote?.machine?.platform)
-      : null,
-    arch: typeof (manifest?.machine?.arch ?? envelope?.remote?.machine?.arch) === 'string'
-      ? (manifest?.machine?.arch ?? envelope?.remote?.machine?.arch)
-      : null,
-    transport: typeof manifest?.transport === 'string' ? manifest.transport : null,
-    timing: sanitizeTiming(manifest?.timing ?? envelope?.remote?.timing),
-    verified: verify,
-    ...cleanup,
-  };
-
-  // 提交号校验：有 manifest 时必须显式存在且严格匹配；无 manifest 但带 raw.sha 时同样校验
-  if (manifest) {
-    if (typeof manifest.sha !== 'string' || !COMMIT_SHA.test(manifest.sha) || manifest.sha !== plan.commit) {
-      throw codedError(
-        'remote.commit-mismatch',
-        `远端运行记录缺少提交号或与请求的提交（${plan.commit.slice(0, 12)}）不一致。`,
-        { exitCode: 4, cost, remote: remoteMeta },
-      );
-    }
-    if (manifest.runId !== undefined && !isValidRunIdForCommit(manifest.runId, plan.commit)) {
-      throw codedError(
-        'remote.bad-manifest',
-        '远端运行记录的 runId 格式无效或与提交号前缀不符。',
-        { exitCode: 4, cost, remote: remoteMeta },
-      );
-    }
-  } else if (raw.sha !== undefined && raw.sha !== plan.commit) {
-    throw codedError(
-      'remote.commit-mismatch',
-      `远端实际运行的提交（${String(raw.sha).slice(0, 12)}）与请求的提交（${plan.commit.slice(0, 12)}）不一致。`,
-      { exitCode: 4, cost, remote: remoteMeta },
-    );
-  }
-
-  // 远端失败判定（含内层 manifest.error 与 manifest.envelope 失败状态）
-  const innerEnvelope = manifest?.envelope;
-  const innerEnvelopeFailed = innerEnvelope !== undefined && innerEnvelope !== null && (
-    !isPlainObject(innerEnvelope) ||
-    innerEnvelope.ok !== true ||
-    innerEnvelope.exitCode !== 0 ||
-    innerEnvelope.error != null
-  );
-  const effectiveCode = Number.isInteger(exitCode) ? exitCode : (manifest?.exitCode ?? (envelope?.ok === false ? 1 : 0));
-  if (effectiveCode !== 0 ||
-      envelope?.ok === false ||
-      envelope?.error != null ||
-      (manifest?.exitCode !== undefined && manifest.exitCode !== 0) ||
-      manifest?.error != null ||
-      innerEnvelopeFailed) {
-    const errObj = envelope?.error ?? (isPlainObject(innerEnvelope) ? innerEnvelope.error : null) ?? null;
-    const errCode = typeof errObj?.code === 'string' && errObj.code ? errObj.code : 'remote.dispatch-failed';
-    const errMsg = typeof errObj?.message === 'string' && errObj.message
-      ? errObj.message
-      : typeof manifest?.error === 'string' && manifest.error
-        ? manifest.error
-        : `远端作业失败（退出码 ${effectiveCode || (isPlainObject(innerEnvelope) && Number.isInteger(innerEnvelope.exitCode) ? innerEnvelope.exitCode : 1)}）。`;
-    const failExitCode = effectiveCode !== 0 ? effectiveCode : (isPlainObject(innerEnvelope) && Number.isInteger(innerEnvelope.exitCode) && innerEnvelope.exitCode !== 0 ? innerEnvelope.exitCode : 1);
-    throw codedError(errCode, errMsg, { exitCode: failExitCode, cost, remote: { ...remoteMeta, exitCode: failExitCode } });
-  }
-
-  let outputs = [];
-  if (verify) {
-    const declaredEnvelopeOutputs = Array.isArray(manifest?.envelope?.outputs)
-      ? manifest.envelope.outputs
-      : Array.isArray(envelope?.outputs)
-        ? envelope.outputs
-        : [];
-    if (!manifest) {
-      if (plan.fetch.length > 0 || declaredEnvelopeOutputs.length > 0) {
-        throw codedError('remote.missing-manifest', '缺少远端运行记录，无法独立核验产物完整性。', { cost, remote: remoteMeta });
+    let envelope;
+    let exitCode;
+    if (typeof raw.stdout === 'string') {
+      envelope = parseJsonEnvelope(raw.stdout);
+      exitCode = raw.exitCode ?? raw.status ?? envelope?.exitCode ?? null;
+      if (raw.error) {
+        throw codedError('remote.spawn-failed', `无法启动远程 CLI：${raw.error.message || String(raw.error)}`, {
+          exitCode: exitCode ?? 3,
+        });
+      }
+      if (raw.timedOut === true) {
+        throw codedError('remote.timeout', '远程派发子进程超时并已终止。', {
+          exitCode: 124,
+        });
+      }
+      if (raw.signal != null) {
+        const sigCode = raw.signal === 'SIGINT' ? 130 : raw.signal === 'SIGTERM' ? 143 : 1;
+        throw codedError('remote.signaled', `远程派发子进程被信号 ${raw.signal} 终止。`, {
+          exitCode: sigCode,
+          signal: raw.signal,
+        });
+      }
+      if (!envelope) {
+        throw codedError('remote.bad-envelope', `远程 CLI 未输出有效的 JSON 信封（退出码 ${exitCode ?? '未知'}）。`, {
+          exitCode: exitCode ?? 1,
+        });
       }
     } else {
-      const candidateRoot = artifactRootOverride ?? raw.artifactRoot ?? plan.dest ??
-        (resolvedManifestPath && isValidRunIdForCommit(runId, plan.commit)
-          ? path.join(path.dirname(resolvedManifestPath), runId)
-          : null);
-      if (candidateRoot) {
-        const resolvedRoot = path.resolve(cwd, candidateRoot);
-        const verification = verifyRemoteArtifacts(manifest, resolvedRoot);
-        if (!verification.ok) {
-          throw codedError(
-            'remote.artifact-integrity',
-            `远端产物完整性校验失败：${verification.problems.map(p => p.message).join('；')}`,
-            { problems: verification.problems, cost, remote: { ...remoteMeta, verified: false } },
-          );
-        }
-        const missingFetch = plan.fetch.filter(req =>
-          !verification.verified.some(v => v.path === req || v.path.startsWith(`${req}/`)));
-        if (missingFetch.length > 0) {
-          throw codedError(
-            'remote.missing-fetch',
-            `远端未返回声明取回的产物：${missingFetch.join('、')}`,
-            { missingFetch, cost, remote: { ...remoteMeta, verified: false } },
-          );
-        }
-        outputs = verification.verified;
-      } else {
-        // 即使没有显式取回根目录，也绝不跳过 fetchProblems / manifest.files / missingFetch 校验
-        if (manifest.fetchProblems !== undefined && manifest.fetchProblems !== null &&
-            (!Array.isArray(manifest.fetchProblems) || manifest.fetchProblems.length > 0)) {
-          throw codedError('remote.artifact-integrity', '远端运行记录包含取回错误。', { cost, remote: { ...remoteMeta, verified: false } });
-        }
-        if (!Array.isArray(manifest.files)) {
-          throw codedError('remote.artifact-integrity', '远端运行记录缺少有效的 files 数组。', { cost, remote: { ...remoteMeta, verified: false } });
-        }
-        if (manifest.fetched !== undefined && (!Array.isArray(manifest.fetched) || manifest.fetched.length !== manifest.files.length)) {
-          throw codedError('remote.artifact-integrity', '远端运行记录的 fetched 与 files 不一致。', { cost, remote: { ...remoteMeta, verified: false } });
-        }
-        if (manifest.envelope?.outputs !== undefined && !Array.isArray(manifest.envelope.outputs)) {
-          throw codedError('remote.artifact-integrity', '远端运行信封缺少有效的 outputs 数组。', { cost, remote: { ...remoteMeta, verified: false } });
-        }
-        if (plan.fetch.length > 0 && manifest.files.length === 0) {
-          throw codedError(
-            'remote.missing-fetch',
-            `远端未返回声明取回的产物：${plan.fetch.join('、')}`,
-            { missingFetch: [...plan.fetch], cost, remote: { ...remoteMeta, verified: false } },
-          );
-        }
-        if (manifest.files.length > 0 || plan.fetch.length > 0 || declaredEnvelopeOutputs.length > 0) {
-          throw codedError('remote.missing-artifact-root', '无法确定本地取回目录以核验产物。', { cost, remote: { ...remoteMeta, verified: false } });
-        }
+      envelope = raw;
+      exitCode = raw.exitCode ?? (raw.ok === true ? 0 : raw.ok === false ? 1 : null);
+      if (raw.timedOut === true) {
+        throw codedError('remote.timeout', '远程派发超时。', {
+          exitCode: 124,
+        });
+      }
+      if (raw.signal != null) {
+        const sigCode = raw.signal === 'SIGINT' ? 130 : raw.signal === 'SIGTERM' ? 143 : 1;
+        throw codedError('remote.signaled', `远程派发被信号 ${raw.signal} 终止。`, {
+          exitCode: sigCode,
+          signal: raw.signal,
+        });
       }
     }
-  } else if (Array.isArray(manifest?.files)) {
-    outputs = manifest.files
-      .filter(f => isPlainObject(f) && typeof f.path === 'string' && typeof f.sha256 === 'string' && Number.isSafeInteger(f.size))
-      .map(f => ({ path: f.path, size: f.size, sha256: f.sha256 }));
-  }
 
-  return {
-    ok: true,
-    runId: remoteMeta.runId,
-    sha: remoteMeta.sha,
-    machine: plan.machine,
-    manifestPath: typeof rawManifestPath === 'string' && rawManifestPath ? rawManifestPath : null,
-    outputs,
-    cost,
-    remote: { ...remoteMeta, exitCode: 0 },
-  };
+    const rawManifestPath = raw.manifestPath ?? raw.runJson ?? envelope?.runJson ?? null;
+    const resolvedManifestPath = typeof rawManifestPath === 'string' && rawManifestPath
+      ? path.resolve(cwd, rawManifestPath)
+      : null;
+
+    let manifest = null;
+    if (raw.manifest !== undefined) {
+      if (!isPlainObject(raw.manifest)) {
+        throw codedError('remote.bad-manifest', '远程运行记录必须是普通对象。', {
+          exitCode: exitCode ?? 1,
+        });
+      }
+      manifest = raw.manifest;
+    } else if (resolvedManifestPath) {
+      let parsed;
+      try {
+        parsed = JSON.parse(fs.readFileSync(resolvedManifestPath, 'utf8'));
+      } catch (error) {
+        throw codedError('remote.bad-manifest', `无法读取远程运行记录：${error.message}`, {
+          exitCode: exitCode ?? 1,
+        });
+      }
+      if (!isPlainObject(parsed)) {
+        throw codedError('remote.bad-manifest', '远程运行记录 JSON 不是对象。', {
+          exitCode: exitCode ?? 1,
+        });
+      }
+      manifest = parsed;
+    }
+
+    const runId = manifest?.runId ?? envelope?.remote?.runId ?? raw.runId ?? null;
+    const effectiveSha = manifest ? manifest.sha : (raw.sha ?? plan.commit);
+    const remoteMeta = {
+      protocol: plan.protocol,
+      machine: plan.machine,
+      runId: typeof runId === 'string' ? runId : null,
+      sha: typeof effectiveSha === 'string' ? effectiveSha : plan.commit,
+      exitCode: Number.isInteger(exitCode) ? exitCode : (manifest?.exitCode ?? 0),
+      platform: typeof (manifest?.machine?.platform ?? envelope?.remote?.machine?.platform) === 'string'
+        ? (manifest?.machine?.platform ?? envelope?.remote?.machine?.platform)
+        : null,
+      arch: typeof (manifest?.machine?.arch ?? envelope?.remote?.machine?.arch) === 'string'
+        ? (manifest?.machine?.arch ?? envelope?.remote?.machine?.arch)
+        : null,
+      transport: typeof manifest?.transport === 'string' ? manifest.transport : null,
+      timing: sanitizeTiming(manifest?.timing ?? envelope?.remote?.timing),
+      verified: verify,
+      ...cleanup,
+    };
+
+    // 提交号校验：有 manifest 时必须显式存在且严格匹配；无 manifest 但带 raw.sha 时同样校验
+    if (manifest) {
+      if (typeof manifest.sha !== 'string' || !COMMIT_SHA.test(manifest.sha) || manifest.sha !== plan.commit) {
+        throw codedError(
+          'remote.commit-mismatch',
+          `远端运行记录缺少提交号或与请求的提交（${plan.commit.slice(0, 12)}）不一致。`,
+          { exitCode: 4, remote: remoteMeta },
+        );
+      }
+      if (manifest.runId !== undefined && !isValidRunIdForCommit(manifest.runId, plan.commit)) {
+        throw codedError(
+          'remote.bad-manifest',
+          '远端运行记录的 runId 格式无效或与提交号前缀不符。',
+          { exitCode: 4, remote: remoteMeta },
+        );
+      }
+      // 从路径读到的运行记录要与本轮登记或回报的运行编号一致，否则可能是同一提交上一轮留下的文件
+      const expected = reportedRunId(raw, envelope) ?? recovery.current().runId ?? undefined;
+      if (raw.manifest === undefined && (typeof expected !== 'string' || manifest.runId !== expected)) {
+        throw codedError(
+          'remote.run-mismatch',
+          '远端运行记录的运行编号与本轮不符，产物与用量都无法核验。',
+          { exitCode: 4, remote: remoteMeta },
+        );
+      }
+    } else if (raw.sha !== undefined && raw.sha !== plan.commit) {
+      throw codedError(
+        'remote.commit-mismatch',
+        `远端实际运行的提交（${String(raw.sha).slice(0, 12)}）与请求的提交（${plan.commit.slice(0, 12)}）不一致。`,
+        { exitCode: 4, remote: remoteMeta },
+      );
+    }
+
+    // 远端失败判定（含内层 manifest.error 与 manifest.envelope 失败状态）
+    const innerEnvelope = manifest?.envelope;
+    const innerEnvelopeFailed = innerEnvelope !== undefined && innerEnvelope !== null && (
+      !isPlainObject(innerEnvelope) ||
+      innerEnvelope.ok !== true ||
+      innerEnvelope.exitCode !== 0 ||
+      innerEnvelope.error != null
+    );
+    const effectiveCode = Number.isInteger(exitCode) ? exitCode : (manifest?.exitCode ?? (envelope?.ok === false ? 1 : 0));
+    if (effectiveCode !== 0 ||
+        envelope?.ok === false ||
+        envelope?.error != null ||
+        (manifest?.exitCode !== undefined && manifest.exitCode !== 0) ||
+        manifest?.error != null ||
+        innerEnvelopeFailed) {
+      const errObj = envelope?.error ?? (isPlainObject(innerEnvelope) ? innerEnvelope.error : null) ?? null;
+      const errCode = typeof errObj?.code === 'string' && errObj.code ? errObj.code : 'remote.dispatch-failed';
+      const errMsg = typeof errObj?.message === 'string' && errObj.message
+        ? errObj.message
+        : typeof manifest?.error === 'string' && manifest.error
+          ? manifest.error
+          : `远端作业失败（退出码 ${effectiveCode || (isPlainObject(innerEnvelope) && Number.isInteger(innerEnvelope.exitCode) ? innerEnvelope.exitCode : 1)}）。`;
+      const failExitCode = effectiveCode !== 0 ? effectiveCode : (isPlainObject(innerEnvelope) && Number.isInteger(innerEnvelope.exitCode) && innerEnvelope.exitCode !== 0 ? innerEnvelope.exitCode : 1);
+      throw codedError(errCode, errMsg, { exitCode: failExitCode, remote: { ...remoteMeta, exitCode: failExitCode } });
+    }
+
+    let outputs = [];
+    if (verify) {
+      const declaredEnvelopeOutputs = Array.isArray(manifest?.envelope?.outputs)
+        ? manifest.envelope.outputs
+        : Array.isArray(envelope?.outputs)
+          ? envelope.outputs
+          : [];
+      if (!manifest) {
+        if (plan.fetch.length > 0 || declaredEnvelopeOutputs.length > 0) {
+          throw codedError('remote.missing-manifest', '缺少远端运行记录，无法独立核验产物完整性。', { remote: remoteMeta });
+        }
+      } else {
+        const candidateRoot = artifactRootOverride ?? raw.artifactRoot ?? plan.dest ??
+          (resolvedManifestPath && isValidRunIdForCommit(runId, plan.commit)
+            ? path.join(path.dirname(resolvedManifestPath), runId)
+            : null);
+        if (candidateRoot) {
+          const resolvedRoot = path.resolve(cwd, candidateRoot);
+          const verification = verifyRemoteArtifacts(manifest, resolvedRoot);
+          if (!verification.ok) {
+            throw codedError(
+              'remote.artifact-integrity',
+              `远端产物完整性校验失败：${verification.problems.map(p => p.message).join('；')}`,
+              { problems: verification.problems, remote: { ...remoteMeta, verified: false } },
+            );
+          }
+          const missingFetch = plan.fetch.filter(req =>
+            !verification.verified.some(v => v.path === req || v.path.startsWith(`${req}/`)));
+          if (missingFetch.length > 0) {
+            throw codedError(
+              'remote.missing-fetch',
+              `远端未返回声明取回的产物：${missingFetch.join('、')}`,
+              { missingFetch, remote: { ...remoteMeta, verified: false } },
+            );
+          }
+          outputs = verification.verified;
+        } else {
+          // 即使没有显式取回根目录，也绝不跳过 fetchProblems / manifest.files / missingFetch 校验
+          if (manifest.fetchProblems !== undefined && manifest.fetchProblems !== null &&
+              (!Array.isArray(manifest.fetchProblems) || manifest.fetchProblems.length > 0)) {
+            throw codedError('remote.artifact-integrity', '远端运行记录包含取回错误。', { remote: { ...remoteMeta, verified: false } });
+          }
+          if (!Array.isArray(manifest.files)) {
+            throw codedError('remote.artifact-integrity', '远端运行记录缺少有效的 files 数组。', { remote: { ...remoteMeta, verified: false } });
+          }
+          if (manifest.fetched !== undefined && (!Array.isArray(manifest.fetched) || manifest.fetched.length !== manifest.files.length)) {
+            throw codedError('remote.artifact-integrity', '远端运行记录的 fetched 与 files 不一致。', { remote: { ...remoteMeta, verified: false } });
+          }
+          if (manifest.envelope?.outputs !== undefined && !Array.isArray(manifest.envelope.outputs)) {
+            throw codedError('remote.artifact-integrity', '远端运行信封缺少有效的 outputs 数组。', { remote: { ...remoteMeta, verified: false } });
+          }
+          if (plan.fetch.length > 0 && manifest.files.length === 0) {
+            throw codedError(
+              'remote.missing-fetch',
+              `远端未返回声明取回的产物：${plan.fetch.join('、')}`,
+              { missingFetch: [...plan.fetch], remote: { ...remoteMeta, verified: false } },
+            );
+          }
+          if (manifest.files.length > 0 || plan.fetch.length > 0 || declaredEnvelopeOutputs.length > 0) {
+            throw codedError('remote.missing-artifact-root', '无法确定本地取回目录以核验产物。', { remote: { ...remoteMeta, verified: false } });
+          }
+        }
+      }
+    } else if (Array.isArray(manifest?.files)) {
+      outputs = manifest.files
+        .filter(f => isPlainObject(f) && typeof f.path === 'string' && typeof f.sha256 === 'string' && Number.isSafeInteger(f.size))
+        .map(f => ({ path: f.path, size: f.size, sha256: f.sha256 }));
+    }
+
+    return {
+      ok: true,
+      runId: remoteMeta.runId,
+      sha: remoteMeta.sha,
+      machine: plan.machine,
+      manifestPath: typeof rawManifestPath === 'string' && rawManifestPath ? rawManifestPath : null,
+      outputs,
+      remote: { ...remoteMeta, exitCode: 0 },
+    };
+  }
 }
 
 /**
@@ -1222,7 +1268,7 @@ export function createRemoteJobHandler(options = {}) {
     throw badArgument('createRemoteJobHandler 需要提供 runner 函数或显式的 cliPath。');
   }
 
-  async function remoteJobHandler({ job, signal, step, registerRecovery } = {}) {
+  async function remoteJobHandler({ job, signal, step, registerRecovery, registerProcess } = {}) {
     signal?.throwIfAborted();
     if (!isPlainObject(job?.payload)) {
       throw badArgument('远程作业的 payload 必须是普通对象。');
@@ -1257,19 +1303,23 @@ export function createRemoteJobHandler(options = {}) {
       artifactRoot,
       ...(reportGraceMs !== undefined && { reportGraceMs }),
       ...(typeof registerRecovery === 'function' && { onRecover: registerRecovery }),
+      ...(typeof registerProcess === 'function' && { onProcess: registerProcess }),
     });
 
     return typeof step === 'function' ? step('remote-dispatch', run) : run();
   }
-  // 重启后补账：队列把待补账事件里落盘的找回标识交回来，运行记录读得到就交回用量，还读不到交回 undefined。
-  remoteJobHandler.recoverCost = recover => {
+  // 重启后补账：队列把待补账事件里落盘的找回标识与已收到的用量交回来；运行记录读得到、与已收到的按字段合并后用量完整才交回，
+  // 否则交回 undefined，继续待补账。
+  remoteJobHandler.recoverCost = (recover, received) => {
     if (!isPlainObject(recover) || recover.kind !== RECOVER_KIND || typeof recover.manifestPath !== 'string' ||
         !path.isAbsolute(recover.manifestPath) || typeof recover.commit !== 'string' || !COMMIT_SHA.test(recover.commit) ||
         typeof recover.runId !== 'string') {
       return undefined; // 不知道运行记录在哪、或不知道该是哪一次运行：找不回，保持待补账
     }
     const manifest = readRunRecord(recover.manifestPath, recover.commit, recover.runId);
-    return manifest ? costFromRecord(manifest) : undefined;
+    if (!manifest) return undefined;
+    const merged = { ...(isPlainObject(received) ? received : {}), ...costFromRecord(manifest) };
+    return usageComplete(merged, { record: manifest }) ? merged : undefined;
   };
   return remoteJobHandler;
 }

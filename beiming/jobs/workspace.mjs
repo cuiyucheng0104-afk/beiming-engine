@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -6,6 +7,8 @@ const inputExcluded = new Set(['rev', 'snapshots', 'intermediate', 'deliver', 'j
 const keepPolicies = new Set(['none', 'failed-only', 'all']);
 const filmIdPattern = /^[a-z][a-z0-9_-]*$/;
 const sha256Pattern = /^[a-f0-9]{64}$/;
+// 作业实例：<序号>-<8 位十六进制>，由 queue.mjs 在建作业时生成。
+export const instancePattern = /^(\d+)-[0-9a-f]{8}$/;
 const regularRead = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
 
 function codedError(code, message, details) {
@@ -32,6 +35,49 @@ function hasControlChar(text) {
     if (text.charCodeAt(index) <= 0x1f) return true;
   }
   return false;
+}
+
+// 进程的起始标记：进程号被复用时它会变，用来认出「同号的已经不是原来那个进程」。拿不到交回 null。
+// Linux 读 /proc/<pid>/stat 的启动时刻字段，macOS 等用 ps -o lstart=，Windows 用进程创建时刻。只做比较，不和当前时刻比。
+export function processStartMark(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 1) return null;
+  try {
+    if (process.platform === 'linux') {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      return fields[19] ? `linux:${fields[19]}` : null;
+    }
+    const probe = process.platform === 'win32'
+      ? spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).StartTime.ToFileTimeUtc()`], { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
+      : spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 10_000 });
+    const mark = probe.status === 0 ? probe.stdout.trim() : '';
+    return mark ? `${process.platform}:${mark}` : null;
+  } catch {
+    return null;
+  }
+}
+
+// 登记过的执行进程（或进程组）还在不在：不在、或同号的进程起始标记对不上（号已被复用），才算「已停」。
+// 进程组：组里还有成员时系统不会把这个号分给新进程，所以组还在、首领已经不在也算还在。拿不到起始标记按「还在」处理。
+export function processRecordAlive({ pid, group = false, startMark = null } = {}) {
+  if (!Number.isSafeInteger(pid) || pid < 1) return false;
+  const exists = target => {
+    try {
+      process.kill(target, 0);
+      return true;
+    } catch (error) {
+      if (error.code === 'ESRCH') return false;
+      return true; // EPERM 等：在，只是不归我们管
+    }
+  };
+  if (group && process.platform !== 'win32') {
+    if (!exists(-pid)) return false;
+    const mark = processStartMark(pid);
+    return !(mark !== null && startMark && mark !== startMark);
+  }
+  if (!exists(pid)) return false;
+  const mark = processStartMark(pid);
+  return !(mark !== null && startMark && mark !== startMark);
 }
 
 // 领取文件与账本锁都靠它判断留下记录的进程还在不在。
@@ -316,21 +362,29 @@ export function openWorkspace(dir) {
     return snapshotRef(readSnapshot(`rev-${rev}`).manifest);
   }
 
-  function intermediateDir(id, attempt) {
-    const relative = `intermediate/${checkJobId(id)}`;
+  // 带实例的作业按 intermediate/<作业号>/<实例>/attempt-<轮次> 隔离：同名作业的两代各用各的目录、各清各的。
+  // 没有实例的旧作业沿用 intermediate/<作业号>/attempt-<轮次>。
+  function intermediateDir(id, attempt, instance) {
+    let relative = `intermediate/${checkJobId(id)}`;
+    if (instance !== undefined) {
+      if (typeof instance !== 'string' || !instancePattern.test(instance)) throw new TypeError('作业实例标识无效。');
+      relative += `/${instance}`;
+    }
     if (attempt === undefined) return resolve(relative);
     if (!Number.isSafeInteger(attempt) || attempt < 1) throw new RangeError('运行轮次无效。');
     return resolve(`${relative}/attempt-${attempt}`);
   }
 
-  function cleanupIntermediate(id, { keep, status, attempt }) {
+  function cleanupIntermediate(id, { keep, status, attempt, instance }) {
     checkKeep(keep);
-    const dir = intermediateDir(id, attempt);
+    const dir = intermediateDir(id, attempt, instance);
     if (keep === 'all' || (keep === 'failed-only' && status === 'failed')) return;
     fs.rmSync(dir, { recursive: true, force: true });
-    if (attempt !== undefined) {
+    if (attempt === undefined) return;
+    // 只收掉已经空了的上级目录，别的实例或轮次还在用的不碰
+    for (const parent of instance === undefined ? [intermediateDir(id)] : [intermediateDir(id, undefined, instance), intermediateDir(id)]) {
       try {
-        fs.rmdirSync(intermediateDir(id));
+        fs.rmdirSync(parent);
       } catch (error) {
         if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
       }

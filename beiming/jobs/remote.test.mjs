@@ -314,7 +314,7 @@ test('dispatchRemoteJob：注入 runner 正常完成、验证磁盘哈希并汇�
   await assert.rejects(
     () => dispatchRemoteJob(
       { machine: 'rtx', commit: SHA_A, command: ['node', 'render.mjs'], fetch: ['out/missing.mp4'], dest: artifactRoot },
-      { runner: async () => ({ ok: true, exitCode: 0, runJson: manifestPath }) },
+      { runner: async () => ({ ok: true, exitCode: 0, runJson: manifestPath, runId }) },
     ),
     { code: 'remote.missing-fetch' },
   );
@@ -355,7 +355,7 @@ test('createRemoteJobHandler 接入 A7 queue.mjs：成功写账本、失败透�
         dest: artifactRoot,
         runner: async () => {
           if (mode === 'ok') {
-            return { ok: true, exitCode: 0, runJson: manifestPath };
+            return { ok: true, exitCode: 0, runJson: manifestPath, runId };
           }
           if (mode === 'no-gpu') {
             const noGpuPath = path.join(dir, 'no-gpu.json');
@@ -363,7 +363,7 @@ test('createRemoteJobHandler 接入 A7 queue.mjs：成功写账本、失败透�
               ...baseManifest,
               envelope: { ok: true, exitCode: 0, outputs: baseManifest.envelope.outputs },
             }));
-            return { ok: true, exitCode: 0, runJson: noGpuPath };
+            return { ok: true, exitCode: 0, runJson: noGpuPath, runId };
           }
           if (mode === 'remote-fail') {
             const failPath = path.join(dir, 'fail.json');
@@ -373,11 +373,11 @@ test('createRemoteJobHandler 接入 A7 queue.mjs：成功写账本、失败透�
               wallSeconds: 3.5,
               envelope: { ok: false, exitCode: 6, error: { code: 'render.oom', message: '显存不足' }, cost: { gpuSeconds: 2.0, renderedFrames: 10, deliveredFrames: 0 } },
             }));
-            return { ok: false, exitCode: 6, runJson: failPath, error: { code: 'render.oom', message: '显存不足' } };
+            return { ok: false, exitCode: 6, runJson: failPath, runId, error: { code: 'render.oom', message: '显存不足' } };
           }
           // tamper：写坏磁盘产物，且故意测试 payload 传 verify: false 也关不掉校验
           fs.writeFileSync(path.join(artifactRoot, 'deliver', 'clip.mp4'), 'corrupted-video-bytes-xxx');
-          return { ok: true, exitCode: 0, runJson: manifestPath };
+          return { ok: true, exitCode: 0, runJson: manifestPath, runId };
         },
       }),
     },
@@ -657,7 +657,7 @@ test('Phase 4 安全回归：createRemoteJobHandler 宿主钉死传输与目录�
         verify: true,
         runner: async plan => {
           seenPlan = plan;
-          return { ok: true, exitCode: 0, runJson: manifestPath };
+          return { ok: true, exitCode: 0, runJson: manifestPath, runId };
         },
       }),
     },
