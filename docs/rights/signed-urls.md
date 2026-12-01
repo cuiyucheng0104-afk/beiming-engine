@@ -1,6 +1,6 @@
 # 带签名查询串的链接清单
 
-> 本页由 `node tools/compliance/signed-urls.mjs list --md --out docs/rights/signed-urls.md` 生成，不要手改；`--check` 核对是否最新。清单不含签名、密钥与过期时间戳的原值。
+> 本页由 `node tools/compliance/signed-urls.mjs list --md --out docs/rights/signed-urls.md` 生成，不要手改；`node tools/compliance/signed-urls.mjs list --md --check docs/rights/signed-urls.md` 核对是否最新。清单不含签名、密钥与过期时间戳的原值。
 
 这些链接来自历史配音的 TTS 原始响应（第三方 MiniMax 的 OSS 下载地址）。按 D02 的补充约定：签名已经过期，用户无法也无需轮换密钥，在新提交里去掉查询串即可，不改写历史。清理由案例库属主（P16）在第二波用 `node tools/compliance/signed-urls.mjs strip` 执行，步骤见 [README.md](README.md)「签名链接的清理」。
 

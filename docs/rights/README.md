@@ -58,7 +58,7 @@
 
 ## 签名链接的清理
 
-历史配音的 TTS 原始响应（`cases/source/ppt-*/配音/wav/*.json`）里留有第三方 MiniMax 的 OSS 下载链接，查询串带 `OSSAccessKeyId`、`Signature` 与过期时间。签名已于 2026-11-03 至 11-04 过期，用户无法也无需轮换这把密钥（决定文档「补充约定」）；处理办法是**在新提交里去掉查询串**，不改写历史。清单见 [signed-urls.md](signed-urls.md)（281 处、281 个文件、7 个案例）。
+历史配音的 TTS 原始响应（`cases/source/ppt-*/**/*.json`，分布在 `配音/wav/`、`旁白/wav/`、`旁白/wav11/`、`旁白v2/wav/`、`旁白v2/试听/v*/` 与 `film/vo/`）里留有第三方 MiniMax 的 OSS 下载链接，查询串带 `OSSAccessKeyId`、`Signature` 与过期时间。签名已于 2026-11-03 至 11-04 过期，用户无法也无需轮换这把密钥（决定文档「补充约定」）；处理办法是**在新提交里去掉查询串**，不改写历史。清单见 [signed-urls.md](signed-urls.md)（281 处、281 个文件、7 个案例）。
 
 由案例库属主执行，步骤：
 
@@ -67,7 +67,7 @@ node tools/compliance/signed-urls.mjs strip                       # 演练：列
 node tools/compliance/signed-urls.mjs strip --write --patch-out <补丁.json>
 #   只删 URL 里从 ? 开始的查询串；JSON 仍合法、换行不变；重复执行无副作用；目标文件有未提交改动时拒绝执行
 # 用补丁里每个文件的新 sha256 与大小更新 cases/catalog.json（按 source 找全部引用），然后：
-python tools/casebook.py check
+node tools/env/py.mjs tools/casebook.py check
 node tools/compliance/scan.mjs --only signed-urls --scope archive  # 应为 0 处
 node tools/compliance/signed-urls.mjs list --md --out docs/rights/signed-urls.md
 ```
