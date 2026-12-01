@@ -1582,15 +1582,6 @@
       ]
     },
     {
-      "name": "BEIMING_SYNTAX_FILES",
-      "group": "测试与 CI（tools/run-tests、tools/check-all）",
-      "purpose": "npm run check 传给语法检查子进程的待查文件清单（JSON 数组；工具设置，不要手动设）",
-      "default": "由 check-all 设置",
-      "readBy": [
-        "tools/check-all.mjs"
-      ]
-    },
-    {
       "name": "BEIMING_FLOORGATE_BASE",
       "group": "测试与 CI（tools/run-tests、tools/check-all）",
       "purpose": "npm run check 的「阈值与回归集」一步拿来取 merge-base 的基准；CI 推到 main 时设成推之前的提交，全零的提交号当没设",

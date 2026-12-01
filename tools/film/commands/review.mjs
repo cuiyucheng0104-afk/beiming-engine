@@ -173,7 +173,7 @@ export async function reviewCommand(opts, positionals) {
     // 把那次终渲的 run.json 写成用户认可；status = accepted 还要求技术验收已通过、校验器认可
     const f = path.join(r.dir, 'run.json');
     const body = JSON.parse(fs.readFileSync(f, 'utf8'));
-    const review = { reviewerKind: 'human', reviewer: opts.reviewer, decision, quote: opts.quote, source, record: `review/${path.basename(file)}`, recordedAt: rec.recordedAt, ...(issues.frames ? { evidenceFrames: issues.frames } : {}) };
+    const review = { reviewerKind: 'human', reviewer: opts.reviewer, decision, quote: opts.quote, source, record: `review/${path.basename(file)}`, recordedAt: rec.at ?? rec.recordedAt, ...(issues.frames ? { evidenceFrames: issues.frames } : {}) };
     const ca = body.creativeAcceptance || {};
     ca.reviews = [...(ca.reviews || []), review];
     if (decision === 'approve') {
