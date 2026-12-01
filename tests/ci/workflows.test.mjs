@@ -110,6 +110,8 @@ test('ci.yml：九个 job 都在（含路径过滤 filter 与 env-smoke、window
     assert.match(jobs[jobName], /WORKFLOW_CANCELLED: \$\{\{ cancelled\(\) \}\}/, `${jobName} 必须透传 cancelled() 哨兵`);
     assert.match(jobs[jobName], /NEEDS_RESULTS: \$\{\{ toJson\(needs\.\*\.result\) \}\}/, `${jobName} 必须透传 needs.*.result`);
     assert.match(jobs[jobName], /GH_TOKEN: \$\{\{ github\.token \}\}/, `${jobName} 必须透传 github.token 给 gh api`);
+    assert.match(jobs[jobName], /\/actions\/runs\/\$\{GITHUB_RUN_ID\}\/jobs\?filter=all&per_page=100/, `${jobName} 必须跨 attempt 查询完整运行的全部 job，避免局部重跑误判先前成功腿缺失`);
+    assert.doesNotMatch(jobs[jobName], /\/attempts\/\$\{GITHUB_RUN_ATTEMPT\}\/jobs/, `${jobName} 不得只查单次 attempt 的 jobs（会拒绝成功的 Re-run failed jobs）`);
     for (const leg of expectedLegs) {
       assert.ok(jobs[jobName].includes(leg), `${jobName} 的 EXPECTED_LEGS 缺少矩阵一路：${leg}`);
     }
@@ -152,24 +154,61 @@ test('ci.yml：九个 job 都在（含路径过滤 filter 与 env-smoke、window
           fs.writeFileSync(p, typeof payload === 'string' ? payload : JSON.stringify(payload));
           return p;
         };
-        const allOk = expectedLegs.map(name => ({ name, status: 'completed', conclusion: 'success' }));
-        const selfRunning = { name: jobName, status: 'in_progress', conclusion: null };
+        const allOk = expectedLegs.map((name, idx) => ({ id: idx + 1, run_attempt: 1, name, status: 'completed', conclusion: 'success' }));
+        const selfRunning = { id: 999, run_attempt: 1, name: jobName, status: 'in_progress', conclusion: null };
         const legCases = [
-          ['全部通过（含汇总门自身运行中）', [{ jobs: [...allOk, selfRunning] }], 0],
-          ['workflow_call 命名空间前缀全部通过', [{ jobs: [...expectedLegs.map(name => ({ name: `ci / ${name}`, status: 'completed', conclusion: 'success' })), { name: `ci / ${jobName}`, status: 'in_progress', conclusion: null }] }], 0],
-          ['矩阵任意一路 cancelled（即使上游汇总报 success）', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'cancelled' } : j)) }], 1],
-          ['workflow_call 矩阵一路 cancelled', [{ jobs: expectedLegs.map((name, idx) => ({ name: `ci / ${name}`, status: 'completed', conclusion: idx === expectedLegs.length - 1 ? 'cancelled' : 'success' })) }], 1],
-          ['矩阵一路 failure', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'failure' } : j)) }], 1],
-          ['矩阵一路 skipped', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'skipped' } : j)) }], 1],
-          ['矩阵一路仍在执行', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, status: 'in_progress', conclusion: null } : j)) }], 1],
-          ['缺少一路矩阵任务（未调度）', [{ jobs: allOk.slice(1) }], 1],
-          ['同前缀新增一路被取消', [{ jobs: [...allOk, { name: `${prefix} (extra-shard)`, status: 'completed', conclusion: 'cancelled' }] }], 1],
-          ['损坏 JSON（fail-closed）', '{bad-json', 1],
+          ['全部通过（含汇总门自身运行中）', [{ jobs: [...allOk, selfRunning] }], 0, {}],
+          ['workflow_call 命名空间前缀全部通过', [{ jobs: [...expectedLegs.map((name, idx) => ({ id: idx + 1, run_attempt: 1, name: `ci / ${name}`, status: 'completed', conclusion: 'success' })), { id: 999, run_attempt: 1, name: `ci / ${jobName}`, status: 'in_progress', conclusion: null }] }], 0, {}],
+          ['局部重跑（Re-run failed jobs）：attempt 1 首腿 cancelled、其余 success，attempt 2 仅重跑首腿 success → 通过', [{
+            jobs: [
+              ...allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'cancelled' } : j)),
+              { id: 100, run_attempt: 2, name: expectedLegs[0], status: 'completed', conclusion: 'success' },
+              { id: 101, run_attempt: 2, name: jobName, status: 'in_progress', conclusion: null },
+            ],
+          }], 0, { GITHUB_RUN_ATTEMPT: '2' }],
+          ['workflow_call 局部重跑：attempt 1 末腿 failure，attempt 2 仅重跑末腿 success → 通过', [{
+            jobs: [
+              ...expectedLegs.map((name, idx) => ({ id: idx + 1, run_attempt: 1, name: `ci / ${name}`, status: 'completed', conclusion: idx === expectedLegs.length - 1 ? 'failure' : 'success' })),
+              { id: 200, run_attempt: 2, name: `ci / ${expectedLegs[expectedLegs.length - 1]}`, status: 'completed', conclusion: 'success' },
+            ],
+          }], 0, { GITHUB_RUN_ATTEMPT: '2' }],
+          ['局部重跑仍取消：attempt 1 首腿 failure，attempt 2 首腿 cancelled → 拒绝', [{
+            jobs: [
+              ...allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'failure' } : j)),
+              { id: 100, run_attempt: 2, name: expectedLegs[0], status: 'completed', conclusion: 'cancelled' },
+            ],
+          }], 1, { GITHUB_RUN_ATTEMPT: '2' }],
+          ['局部重跑仍失败：attempt 1 首腿 cancelled，attempt 2 首腿 failure → 拒绝', [{
+            jobs: [
+              ...allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'cancelled' } : j)),
+              { id: 100, run_attempt: 2, name: expectedLegs[0], status: 'completed', conclusion: 'failure' },
+            ],
+          }], 1, { GITHUB_RUN_ATTEMPT: '2' }],
+          ['最新 attempt 回退：attempt 1 全过，attempt 2 首腿 cancelled → 拒绝', [{
+            jobs: [
+              ...allOk,
+              { id: 100, run_attempt: 2, name: expectedLegs[0], status: 'completed', conclusion: 'cancelled' },
+            ],
+          }], 1, { GITHUB_RUN_ATTEMPT: '2' }],
+          ['attempt 1 门禁不采信未来 attempt 2 的结果 → 拒绝', [{
+            jobs: [
+              ...allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'cancelled' } : j)),
+              { id: 100, run_attempt: 2, name: expectedLegs[0], status: 'completed', conclusion: 'success' },
+            ],
+          }], 1, { GITHUB_RUN_ATTEMPT: '1' }],
+          ['矩阵任意一路 cancelled（即使上游汇总报 success）', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'cancelled' } : j)) }], 1, {}],
+          ['workflow_call 矩阵一路 cancelled', [{ jobs: expectedLegs.map((name, idx) => ({ id: idx + 1, run_attempt: 1, name: `ci / ${name}`, status: 'completed', conclusion: idx === expectedLegs.length - 1 ? 'cancelled' : 'success' })) }], 1, {}],
+          ['矩阵一路 failure', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'failure' } : j)) }], 1, {}],
+          ['矩阵一路 skipped', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'skipped' } : j)) }], 1, {}],
+          ['矩阵一路仍在执行', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, status: 'in_progress', conclusion: null } : j)) }], 1, {}],
+          ['缺少一路矩阵任务（未调度）', [{ jobs: allOk.slice(1) }], 1, {}],
+          ['同前缀新增一路被取消', [{ jobs: [...allOk, { id: 500, run_attempt: 1, name: `${prefix} (extra-shard)`, status: 'completed', conclusion: 'cancelled' }] }], 1, {}],
+          ['损坏 JSON（fail-closed）', '{bad-json', 1, {}],
         ];
-        for (const [label, payload, want] of legCases) {
+        for (const [label, payload, want, extraEnv] of legCases) {
           const f = writeJobs(label.replace(/[^a-z0-9]/gi, '_'), payload);
           const r = spawnSync('bash', ['-c', script], {
-            env: { ...baseEnv, FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'success', JOBS_JSON_FILE: f },
+            env: { ...baseEnv, FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'success', JOBS_JSON_FILE: f, ...extraEnv },
             encoding: 'utf8',
           });
           assert.equal(r.status, want, `${jobName} [${label}]：${r.stdout} ${r.stderr}`);

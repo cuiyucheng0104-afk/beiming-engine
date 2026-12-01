@@ -55,7 +55,8 @@ export function mainWorktreeRoot(root = ROOT) {
 
 export function repoVenvDir(root = ROOT) {
   const direct = path.join(root, '.venv');
-  if (fs.existsSync(direct)) return { dir: direct, inherited: false };
+  // 用 lstatSync 区分「本地 .venv 缺失」与「断开的符号链接」：断开软链按本地坏环境 fail-closed，不静默回退主工作树
+  if (fs.lstatSync(direct, { throwIfNoEntry: false })) return { dir: direct, inherited: false };
   const mainRoot = mainWorktreeRoot(root);
   if (mainRoot) {
     const shared = path.join(mainRoot, '.venv');

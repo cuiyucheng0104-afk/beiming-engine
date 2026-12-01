@@ -60,6 +60,16 @@ import score  # noqa: E402  只取配乐的时间表（CUE_TIMES / LEVEL_WIN）�
 if ARGS.real_sfx:
     L.use(os.path.join(HERE, 'sfx_manifest.json'), os.path.join(HERE, 'samples', 'sfx'))
 
+# 编排模式（设置 BEIMING_AUDIO_OUT / BEIMING_AUDIO_STEMS）时全部产物写进本次运行目录，不覆盖仓库既有 audio/stems、audio/CREDITS、audio/check 与 out/mix.wav
+_ENV_OUT = os.environ.get('BEIMING_AUDIO_OUT', '').strip()
+_ENV_STEMS = os.environ.get('BEIMING_AUDIO_STEMS', '').strip()
+_OUT_DIR = os.path.dirname(os.path.abspath(_ENV_OUT)) if _ENV_OUT else None
+MIX_OUT = os.path.abspath(_ENV_OUT) if _ENV_OUT else os.path.join(ROOT, 'out', 'mix.wav')
+STEMS_DIR = os.path.abspath(_ENV_STEMS) if _ENV_STEMS else (os.path.join(_OUT_DIR, 'stems') if _OUT_DIR else os.path.join(HERE, 'stems'))
+CREDITS_OUT = (os.path.join(_OUT_DIR, 'CREDITS.real-sfx' if L.active() else 'CREDITS') if _OUT_DIR
+               else (os.path.join(ROOT, 'out', 'CREDITS.real-sfx') if L.active() else os.path.join(HERE, 'CREDITS')))
+CHECK_DIR = os.path.join(_OUT_DIR, 'check') if _OUT_DIR else os.path.join(HERE, 'check')
+
 
 def sfx(name, synth, dur=None, mono=False):
     """真实录音（开了 --real-sfx 且清单里有）或程序化合成；dur 给秒数是铺底噪，不给是一次性音效"""
@@ -390,12 +400,12 @@ mix = mix[:NT].astype(np.float32)
 if mix.shape != (NT, 2) or not np.isfinite(mix).all():
     bad = [k for k, v in BUS.items() if not np.isfinite(v).all()] + [k for k, v in ELEM.items() if not np.isfinite(v).all()]
     raise RuntimeError(f'母带结果异常：形状 {mix.shape}（应为 {(NT, 2)}），含 NaN/inf 的总线或元素：{bad or "无（问题出在母带处理）"}')
-os.makedirs(os.path.join(ROOT, 'out'), exist_ok=True)
-sf.write(os.path.join(ROOT, 'out', 'mix.wav'), mix, SR, subtype='PCM_24')
+os.makedirs(os.path.dirname(MIX_OUT), exist_ok=True)
+sf.write(MIX_OUT, mix, SR, subtype='PCM_24')
 
 # 分轨：乘上母带的电平（低频搁架 + 总增益），不过限制器；五轨相加 ≈ 成品（限制前）。
 # 32 位浮点写盘：顶点处配乐乘上母带增益后会超过满幅，整数 PCM 会把它削掉，浮点原样保留，重配比时不带进削波
-os.makedirs(os.path.join(HERE, 'stems'), exist_ok=True)
+os.makedirs(STEMS_DIR, exist_ok=True)
 STEM_PEAK = {}
 for k, v in BUS.items():
     s = hp(v, 28, 2)
@@ -403,13 +413,13 @@ for k, v in BUS.items():
         s = shelf(s, 115, LOW_SHELF, 'low', 0.7)
     s = s * undb(g_total) * (np.cos(np.pi / 2 * smoothstep(T0('end_fade'), DUR, tt)) ** 2)[:, None]
     STEM_PEAK[k] = round(float(db(np.abs(s).max())), 2)
-    sf.write(os.path.join(HERE, 'stems', f'{k}.wav'), s.astype(np.float32), SR, subtype='FLOAT')
+    sf.write(os.path.join(STEMS_DIR, f'{k}.wav'), s.astype(np.float32), SR, subtype='FLOAT')
 
-# 署名（真实录音版写到 out/CREDITS.real-sfx，不改被 git 跟踪的 audio/CREDITS）
+# 署名（真实录音版写到 out/CREDITS.real-sfx，不改被 git 跟踪的 audio/CREDITS；编排模式下统一写到本次运行目录）
 used = USED
 lines = sampler.credits(used)
-credits_path = os.path.join(ROOT, 'out', 'CREDITS.real-sfx') if L.active() else os.path.join(HERE, 'CREDITS')
-with open(credits_path, 'w', encoding='utf-8') as f:
+os.makedirs(os.path.dirname(CREDITS_OUT), exist_ok=True)
+with open(CREDITS_OUT, 'w', encoding='utf-8') as f:
     f.write('《北冥》10 秒概念样片 · 声音署名\n\n')
     f.write('Music samples / 配乐采样:\n')
     for ln in lines:
@@ -437,7 +447,7 @@ for k, v in sections.items():
         sec_lufs[k] = round(momentary_max(v * undb(LEVELS['music']['gain_db'] + g_total), 8.9, 9.6), 1)
 
 rep = {
-    'out': os.path.join(ROOT, 'out', 'mix.wav'),
+    'out': MIX_OUT,
     'samples': int(len(mix)), 'seconds': len(mix) / SR,
     'integrated_lufs_internal': round(integrated(mix.astype(float)), 2),
     'true_peak_dbtp_internal': round(float(db(true_peak(mix.astype(float)))), 2),
@@ -456,9 +466,10 @@ rep = {
     'score_cache': SCORE_CACHE,
     'render_seconds': round(time.time() - T_START, 1),
 }
-os.makedirs(os.path.join(HERE, 'check'), exist_ok=True)
-json.dump(rep, open(os.path.join(HERE, 'check', 'render.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
-np.savez_compressed(os.path.join(HERE, 'check', 'elements.npz'),
+os.makedirs(CHECK_DIR, exist_ok=True)
+with open(os.path.join(CHECK_DIR, 'render.json'), 'w', encoding='utf-8') as f:
+    json.dump(rep, f, ensure_ascii=False, indent=1)
+np.savez_compressed(os.path.join(CHECK_DIR, 'elements.npz'),
                     **{k: v.astype(np.float32) for k, v in ELEM.items() if k in ('horn_dry', 'kun_dry')})
 print(json.dumps({k: rep[k] for k in ['samples', 'integrated_lufs_internal', 'true_peak_dbtp_internal', 'master_gain_db',
                                       'low_shelf_db', 'limiter_max_gr_db', 'limiter_gr_over_1db_s', 'band_rel_db',

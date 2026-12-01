@@ -1,6 +1,7 @@
 // 北冥仓库 · 出片编排 · 三条路线共用的交付步骤：网页版、海报、联系表、播放页、机器 QA。
 //   web      master 之外另编一份网页版（从最高质量的画面源编一次，色彩一次性转 BT.709 tv；声音复制母版 AAC）→ web.mp4
-//            步骤 meta（同步写入 run.json 的 steps[].meta）记下来源画面源与母版指纹（from、fromSha256、master、masterSha256、masterVideoStreamSha256）
+//            步骤 meta（同步写入 run.json 的 steps[].meta）记下来源画面源与母版指纹：from、fromSha256、master、
+//            masterSha256（label 写隐式 AIGC 标识前的母版容器哈希）、masterVideoStreamSha256（母版视频码流哈希，跨无损写标识不变）
 //   label    film.json 的 aigc.contains = true 时，给 master.mp4 与 web.mp4 写隐式 AIGC 标识（mp4 comment，决定 D11）：
 //            字符串由 tools/compliance/lib/aigc.mjs 的 ffmpegMetadataArgs 生成（ProduceID = <作品 id>@<run-id>），只改容器元数据，
 //            码流逐位不变；写完读回核对，run.json 的 aigc 记下写入的 comment
@@ -44,6 +45,8 @@ export const web = {
       from: ctx.rel(src),
       fromSha256: ctx.fileHash(src),
       master: master ? ctx.rel(master) : null,
+      // 写入隐式 AIGC 标识（后续 label 步骤）前的母版容器文件 sha256；含 AIGC 标识的成片会重写容器元数据，
+      // 跨无损写标识的母版血缘校验以 masterVideoStreamSha256 为准，终态母版文件哈希见 run.json 的 outputs。
       masterSha256: master ? ctx.fileHash(master) : null,
       masterVideoStreamSha256,
       colorIn: info.color,
@@ -69,6 +72,7 @@ export const label = {
     const L = aigcLabel(ctx);
     const files = [ctx.art.master, ctx.art.web, ctx.art.animatic].filter(f => f && fs.existsSync(f));
     for (const f of files) {
+      // 重写容器元数据会改变文件 sha256（早于本步的 web.meta.masterSha256 为写标识前容器哈希），视频码流与 masterVideoStreamSha256 不变
       await ctx.media.setMetadata(ctx.exec, f, L.args, { logFile: ctx.logFile('label') });
       const got = await ctx.media.readComment(ctx.exec, f);
       const parsed = parseImplicitLabel(got);

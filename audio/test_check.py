@@ -208,5 +208,75 @@ class TestCheckStrictJsonErrors(unittest.TestCase):
         self.assertEqual(_cli.rel(os.path.join(ROOT, '..foo', 'qa.json')), '..foo/qa.json')
 
 
+class TestOrchestratedAudioIsolation(unittest.TestCase):
+    """编排模式下（设置 BEIMING_AUDIO_OUT / BEIMING_AUDIO_STEMS），audio/mix.py 与 audio/build.py 全部写进运行目录，不覆盖本地 audio/stems、audio/CREDITS、audio/check 与 out/mix.wav。"""
+
+    def test_orchestrated_mix_and_build_preserve_repo_audio_files(self):
+        with tempfile.TemporaryDirectory(prefix='beiming-orch-iso-') as td:
+            shutil.copytree(HERE, os.path.join(td, 'audio'), ignore=SKIP)
+            shutil.copytree(os.path.join(ROOT, 'engine', 'audio'), os.path.join(td, 'engine', 'audio'), ignore=SKIP)
+            os.makedirs(os.path.join(td, 'engine', 'render'), exist_ok=True)
+            shutil.copy(os.path.join(ROOT, 'engine', 'render', 'mux.sh'), os.path.join(td, 'engine', 'render'))
+            for d in (('engine', 'render', 'lib'), ('tools', 'compliance', 'lib'), ('tools', 'lib'), ('tools', 'env')):
+                shutil.copytree(os.path.join(ROOT, *d), os.path.join(td, *d), ignore=SKIP)
+            with open(os.path.join(td, 'package.json'), 'w', encoding='utf-8') as f:
+                f.write('{"name": "beiming-orch-iso", "private": true, "type": "module"}\n')
+
+            # 预置本地既有文件哨兵（模拟未提交改动或先前的本地产物）
+            sentinels = {
+                os.path.join(td, 'out', 'mix.wav'): b'SENTINEL-ROOT-MIX',
+                os.path.join(td, 'audio', 'stems', 'amb.wav'): b'SENTINEL-STEM-AMB',
+                os.path.join(td, 'audio', 'CREDITS'): b'SENTINEL-LOCAL-CREDITS\n',
+                os.path.join(td, 'audio', 'check', 'render.json'): b'{"sentinel":"render"}\n',
+                os.path.join(td, 'audio', 'check', 'report.json'): b'{"sentinel":"report"}\n',
+                os.path.join(td, 'audio', 'check', 'qa.json'): b'{"sentinel":"qa"}\n',
+            }
+            for p, data in sentinels.items():
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, 'wb') as f:
+                    f.write(data)
+
+            # 1) 编排模式直接跑 audio/mix.py（对应 npm run film -- build films/beiming-10s 默认脚本）
+            run1_audio = os.path.join(td, 'out', 'beiming', 'run1', 'audio')
+            env1 = dict(
+                os.environ,
+                PYTHONDONTWRITEBYTECODE='1',
+                PYTHONIOENCODING='utf-8',
+                BEIMING_AUDIO_OUT=os.path.join(run1_audio, 'mix.wav'),
+                BEIMING_AUDIO_STEMS=os.path.join(run1_audio, 'stems'),
+            )
+            r1 = subprocess.run([sys.executable, os.path.join(td, 'audio', 'mix.py')], cwd=td, env=env1,
+                                capture_output=True, encoding='utf-8', errors='replace')
+            self.assertEqual(r1.returncode, 0, r1.stderr[-1500:])
+            self.assertTrue(os.path.exists(os.path.join(run1_audio, 'mix.wav')))
+            for k in ('amb', 'fx', 'kun', 'ui', 'music'):
+                self.assertTrue(os.path.exists(os.path.join(run1_audio, 'stems', f'{k}.wav')), f'缺少运行目录分轨 {k}.wav')
+            self.assertTrue(os.path.exists(os.path.join(run1_audio, 'CREDITS')))
+            self.assertTrue(os.path.exists(os.path.join(run1_audio, 'check', 'render.json')))
+            self.assertTrue(os.path.exists(os.path.join(run1_audio, 'check', 'elements.npz')))
+            for p, data in sentinels.items():
+                with open(p, 'rb') as f:
+                    self.assertEqual(f.read(), data, f'编排模式 mix.py 覆写了本地文件：{os.path.relpath(p, td)}')
+
+            # 2) 编排模式跑 audio/build.py（对应 npm run beiming:build → audio/build.sh）：混音与自检全部隔离到 run2/audio/
+            run2_audio = os.path.join(td, 'out', 'beiming', 'run2', 'audio')
+            env2 = dict(
+                os.environ,
+                PYTHONDONTWRITEBYTECODE='1',
+                PYTHONIOENCODING='utf-8',
+                BEIMING_AUDIO_OUT=os.path.join(run2_audio, 'mix.wav'),
+                BEIMING_AUDIO_STEMS=os.path.join(run2_audio, 'stems'),
+            )
+            r2 = subprocess.run([sys.executable, os.path.join(td, 'audio', 'build.py')], cwd=td, env=env2,
+                                capture_output=True, encoding='utf-8', errors='replace')
+            self.assertEqual(r2.returncode, 0, r2.stderr[-1500:])
+            self.assertTrue(os.path.exists(os.path.join(run2_audio, 'mix.wav')))
+            self.assertTrue(os.path.exists(os.path.join(run2_audio, 'check', 'report.json')))
+            self.assertTrue(os.path.exists(os.path.join(run2_audio, 'check', 'qa.json')))
+            for p, data in sentinels.items():
+                with open(p, 'rb') as f:
+                    self.assertEqual(f.read(), data, f'编排模式 build.py 覆写了本地文件：{os.path.relpath(p, td)}')
+
+
 if __name__ == '__main__':
     unittest.main()

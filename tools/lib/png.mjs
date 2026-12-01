@@ -4,7 +4,7 @@
 //   decodePng(buf)   → { width, height, channels: 4, data: Uint8Array(RGBA, 8 位) }
 //                      支持色彩类型 0/2/3/4/6、位深 8/16（16 位取高字节）、tRNS 透明块、chunk CRC32 与 IEND 截断校验；
 //                      不支持隔行扫描（Adam7）与 1/2/4 位深
-//   encodePng({ width, height, data, channels = 4 }) → Buffer   8 位灰度 / RGB / RGBA，滤波 0，原生 zlib.crc32
+//   encodePng({ width, height, data, channels = 4 }) → Buffer   8 位灰度 / RGB / RGBA，滤波 0（优先原生 zlib.crc32，缺时回退纯 JS CRC32）
 // 纯函数，不碰文件系统；由 tools/plates/png.mjs 与 tools/baseline/lib/png.mjs 统一复用。
 import zlib from 'node:zlib';
 
@@ -24,8 +24,23 @@ function asBuffer(buf) {
   throw new PngError('不是 PNG 文件（文件头不对）');
 }
 
+let crcTable = null;
+function jsCrc32(buf) {
+  if (!crcTable) {
+    crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      crcTable[n] = c >>> 0;
+    }
+  }
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
 function crc32(buf) {
-  return zlib.crc32(buf) >>> 0;
+  return typeof zlib.crc32 === 'function' ? (zlib.crc32(buf) >>> 0) : jsCrc32(buf);
 }
 
 function* chunks(rawBuf) {

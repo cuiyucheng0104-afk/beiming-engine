@@ -398,7 +398,21 @@ jobs:
               node --input-type=module -e '
                 import fs from "node:fs";
                 const raw = JSON.parse(fs.readFileSync(0, "utf8"));
-                const jobs = Array.isArray(raw) ? raw.flatMap(p => p.jobs || []) : (raw.jobs || []);
+                const allJobs = Array.isArray(raw) ? raw.flatMap(p => p.jobs || []) : (raw.jobs || []);
+                const maxAttempt = Number(process.env.GITHUB_RUN_ATTEMPT) || Infinity;
+                const latestByName = new Map();
+                allJobs.forEach((j, idx) => {
+                  const name = j?.name || "";
+                  if (!name) return;
+                  const attempt = Number(j.run_attempt) || 1;
+                  if (attempt > maxAttempt) return;
+                  const id = Number.isFinite(Number(j.id)) ? Number(j.id) : idx;
+                  const prev = latestByName.get(name);
+                  if (!prev || attempt > prev.attempt || (attempt === prev.attempt && id >= prev.id)) {
+                    latestByName.set(name, { attempt, id, job: j });
+                  }
+                });
+                const jobs = [...latestByName.values()].map(x => x.job);
                 const expected = (process.env.EXPECTED_LEGS || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
                 if (!expected.length) { console.error("::error::EXPECTED_LEGS 不能为空"); process.exit(1); }
                 const prefix = process.env.GATE_PREFIX;
@@ -430,7 +444,7 @@ jobs:
             if [ -n "${JOBS_JSON_FILE:-}" ]; then
               check_legs < "$JOBS_JSON_FILE"
             else
-              gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" | check_legs
+              gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=100" | check_legs
             fi
           fi
 
@@ -554,7 +568,21 @@ jobs:
               node --input-type=module -e '
                 import fs from "node:fs";
                 const raw = JSON.parse(fs.readFileSync(0, "utf8"));
-                const jobs = Array.isArray(raw) ? raw.flatMap(p => p.jobs || []) : (raw.jobs || []);
+                const allJobs = Array.isArray(raw) ? raw.flatMap(p => p.jobs || []) : (raw.jobs || []);
+                const maxAttempt = Number(process.env.GITHUB_RUN_ATTEMPT) || Infinity;
+                const latestByName = new Map();
+                allJobs.forEach((j, idx) => {
+                  const name = j?.name || "";
+                  if (!name) return;
+                  const attempt = Number(j.run_attempt) || 1;
+                  if (attempt > maxAttempt) return;
+                  const id = Number.isFinite(Number(j.id)) ? Number(j.id) : idx;
+                  const prev = latestByName.get(name);
+                  if (!prev || attempt > prev.attempt || (attempt === prev.attempt && id >= prev.id)) {
+                    latestByName.set(name, { attempt, id, job: j });
+                  }
+                });
+                const jobs = [...latestByName.values()].map(x => x.job);
                 const expected = (process.env.EXPECTED_LEGS || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
                 if (!expected.length) { console.error("::error::EXPECTED_LEGS 不能为空"); process.exit(1); }
                 const prefix = process.env.GATE_PREFIX;
@@ -586,7 +614,7 @@ jobs:
             if [ -n "${JOBS_JSON_FILE:-}" ]; then
               check_legs < "$JOBS_JSON_FILE"
             else
-              gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" | check_legs
+              gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=100" | check_legs
             fi
           fi
 
@@ -724,7 +752,21 @@ jobs:
               node --input-type=module -e '
                 import fs from "node:fs";
                 const raw = JSON.parse(fs.readFileSync(0, "utf8"));
-                const jobs = Array.isArray(raw) ? raw.flatMap(p => p.jobs || []) : (raw.jobs || []);
+                const allJobs = Array.isArray(raw) ? raw.flatMap(p => p.jobs || []) : (raw.jobs || []);
+                const maxAttempt = Number(process.env.GITHUB_RUN_ATTEMPT) || Infinity;
+                const latestByName = new Map();
+                allJobs.forEach((j, idx) => {
+                  const name = j?.name || "";
+                  if (!name) return;
+                  const attempt = Number(j.run_attempt) || 1;
+                  if (attempt > maxAttempt) return;
+                  const id = Number.isFinite(Number(j.id)) ? Number(j.id) : idx;
+                  const prev = latestByName.get(name);
+                  if (!prev || attempt > prev.attempt || (attempt === prev.attempt && id >= prev.id)) {
+                    latestByName.set(name, { attempt, id, job: j });
+                  }
+                });
+                const jobs = [...latestByName.values()].map(x => x.job);
                 const expected = (process.env.EXPECTED_LEGS || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
                 if (!expected.length) { console.error("::error::EXPECTED_LEGS 不能为空"); process.exit(1); }
                 const prefix = process.env.GATE_PREFIX;
@@ -756,6 +798,6 @@ jobs:
             if [ -n "${JOBS_JSON_FILE:-}" ]; then
               check_legs < "$JOBS_JSON_FILE"
             else
-              gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" | check_legs
+              gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=100" | check_legs
             fi
           fi

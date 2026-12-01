@@ -267,6 +267,30 @@ test('公共 PNG 内核（tools/lib/png.mjs）：复用同一实现，校验 CRC
   // 确认 tools/plates/png.mjs 不再保留手写 CRC 表
   const platesPngSrc = fs.readFileSync(path.join(ROOT, 'tools/plates/png.mjs'), 'utf8');
   assert.doesNotMatch(platesPngSrc, /0xedb88320/);
+
+  // 兼容 Node 22.0 / 22.1（缺少 zlib.crc32）：无原生 zlib.crc32 时纯 JS CRC32 回退编解码结果与原生逐字节一致，且坏 CRC 仍拒
+  const fallbackScript = [
+    'import assert from "node:assert/strict";',
+    'import zlib from "node:zlib";',
+    `const png = await import(${JSON.stringify(new URL('../../tools/lib/png.mjs', import.meta.url).href)});`,
+    'const sample = { width: 3, height: 2, channels: 4, data: Uint8Array.from([1,2,3,255, 10,20,30,128, 40,50,60,0, 70,80,90,255, 100,110,120,64, 200,210,220,255]) };',
+    'const nativeBuf = png.encodePng(sample);',
+    'const orig = zlib.crc32;',
+    'Object.defineProperty(zlib, "crc32", { value: undefined, configurable: true, writable: true });',
+    'try {',
+    '  const jsBuf = png.encodePng(sample);',
+    '  assert.deepEqual(jsBuf, nativeBuf, "纯 JS CRC32 回退编码的 PNG 必须与原生 zlib.crc32 逐字节一致");',
+    '  const dec = png.decodePng(jsBuf);',
+    '  assert.deepEqual(dec.data, sample.data);',
+    '  assert.equal(png.readPngInfo(jsBuf).width, 3);',
+    '  const bad = Buffer.from(jsBuf); bad[8 + 4 + 4 + 13] ^= 0xff;',
+    '  assert.throws(() => png.decodePng(bad), png.PngError);',
+    '} finally {',
+    '  Object.defineProperty(zlib, "crc32", { value: orig, configurable: true, writable: true });',
+    '}',
+  ].join('\n');
+  const fb = spawnSync(process.execPath, ['--input-type=module', '-e', fallbackScript], { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(fb.status, 0, `无 zlib.crc32 回退失败：${fb.stderr || fb.stdout}`);
 });
 
 test('tRNS 与 checkPlates 联动：ct=2 + tRNS 四周透明有机外形不再被误判为四边硬截断', () => {

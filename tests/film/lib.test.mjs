@@ -844,6 +844,90 @@ test('迁目录后的镜像样片混音路径：legacyOut 包含 pathBase/out �
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('默认构建样片（mix.run + 真实 audio/mix.py）不覆盖本地 audio/stems、audio/CREDITS、audio/check 与 out/mix.wav（后续步骤失败亦然）', async () => {
+  const { mix } = await import('../../engine/render/build.mjs');
+  const { exec } = await import('../../tools/film/lib/proc.mjs');
+  const { findPython } = await import('../../tools/film/lib/repo.mjs');
+  const py = await findPython();
+  assert.equal(py.ok, true, py.error);
+
+  const dir = tmp();
+  try {
+    const skipAudio = new Set(['stems', 'check', 'samples', '__pycache__', 'test_check.py', 'test_timeline.py']);
+    fs.cpSync(path.join(ROOT, 'audio'), path.join(dir, 'audio'), {
+      recursive: true,
+      filter: src => !skipAudio.has(path.basename(src)),
+    });
+    fs.cpSync(path.join(ROOT, 'engine/audio'), path.join(dir, 'engine/audio'), {
+      recursive: true,
+      filter: src => path.basename(src) !== '__pycache__',
+    });
+    fs.cpSync(path.join(ROOT, 'tools/lib'), path.join(dir, 'tools/lib'), {
+      recursive: true,
+      filter: src => path.basename(src) !== '__pycache__',
+    });
+    const filmDir = path.join(dir, 'films/beiming-10s');
+    const runDir = path.join(dir, 'out/beiming/run-iso');
+    fs.mkdirSync(filmDir, { recursive: true });
+    fs.mkdirSync(path.join(runDir, 'work'), { recursive: true });
+
+    // 预置仓库本地已有文件哨兵（验证运行期间及后续失败不调用 restore 时均原封不动）
+    const sentinels = new Map([
+      [path.join(dir, 'out/mix.wav'), Buffer.from('SENTINEL-OUT-MIX')],
+      [path.join(dir, 'audio/stems/amb.wav'), Buffer.from('SENTINEL-STEM-AMB')],
+      [path.join(dir, 'audio/CREDITS'), Buffer.from('SENTINEL-CREDITS\n')],
+      [path.join(dir, 'audio/check/render.json'), Buffer.from('{"sentinel":true}\n')],
+    ]);
+    for (const [p, buf] of sentinels) {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, buf);
+    }
+
+    const legacy = new Legacy(path.join(runDir, 'work/legacy-backup'));
+    const ctx = {
+      kind: 'build',
+      opts: { noQa: true },
+      sizeWork: false,
+      film: { dir: filmDir, pageDir: filmDir, pathBase: dir, mirror: { paths: 'repo', outDir: 'out/beiming' }, raw: { audio: { qa: false } } },
+      audio: { mode: 'script', path: path.join(dir, 'audio/mix.py') },
+      run: { dir: runDir, work: path.join(runDir, 'work') },
+      frames: 240, fps: 24, width: 1920, height: 1040,
+      profile: { id: 'beiming-1040p24', custom: false },
+      art: {}, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }, sh: 'sh', legacy,
+      py: a => [py.cmd, [...py.args, ...a]],
+      rel: p => path.relative(dir, p).split(path.sep).join('/'),
+      note: () => {},
+      warn: () => {},
+      fail: (exitCode, code, message, hint) => { throw new FilmError(exitCode, code, message, hint); },
+      media: { FFPROBE: () => 'ffprobe' },
+      exec: async (cmd, args, opts) => {
+        if (cmd === 'ffprobe') {
+          return { code: 0, stdout: JSON.stringify({ streams: [{ codec_type: 'audio', sample_rate: '48000', channels: 2 }], format: { duration: '10.0' } }) };
+        }
+        return exec(cmd, args, { ...opts, cwd: dir });
+      },
+    };
+
+    const meta = await mix.run(ctx);
+    assert.equal(meta.script, 'audio/mix.py');
+    assert.ok(fs.existsSync(path.join(runDir, 'audio/mix.wav')), '混音应写入运行目录 audio/mix.wav');
+    for (const k of ['amb', 'fx', 'kun', 'ui', 'music']) {
+      assert.ok(fs.existsSync(path.join(runDir, 'audio/stems', `${k}.wav`)), `分轨 ${k}.wav 应写入运行目录`);
+    }
+    assert.ok(fs.existsSync(path.join(runDir, 'audio/CREDITS')), '署名应写入运行目录 audio/CREDITS');
+    assert.ok(fs.existsSync(path.join(runDir, 'audio/check/render.json')), 'render.json 应写入运行目录 audio/check/');
+
+    // 模拟后续步骤失败（甚至未执行 legacy.restore）：仓库内既有文件自始至终未被覆写
+    for (const [p, want] of sentinels) {
+      assert.deepEqual(fs.readFileSync(p), want, `未还原状态下本地文件也不应被改动：${path.relative(dir, p)}`);
+    }
+    legacy.restore();
+    for (const [p, want] of sentinels) {
+      assert.deepEqual(fs.readFileSync(p), want, `restore 后本地文件保持逐字节一致：${path.relative(dir, p)}`);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('网页版步骤（web）记录来源母版指纹并写入 step meta 与 run.json（含缓存复用与码流指纹）', async () => {
   const { web } = await import('../../tools/film/lib/deliver.mjs');
   const { runSteps } = await import('../../tools/film/lib/pipeline.mjs');

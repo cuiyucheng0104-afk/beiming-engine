@@ -65,11 +65,14 @@ if ARGS.json and not GATE:
     _json_exit(_cli.CliError('usage.json-needs-strict', '--json 只在门禁模式下可用：旧口径会把整份报告打到 stdout，不是附录 C2 的信封',
                              hint='加 --strict（或 --report <文件>）'), want_json=True)
 
-OUT = os.path.join(ROOT, 'out', 'mix.wav')
+_ENV_OUT = os.environ.get('BEIMING_AUDIO_OUT', '').strip()
+_ENV_STEMS = os.environ.get('BEIMING_AUDIO_STEMS', '').strip()
+OUT = os.path.abspath(_ENV_OUT) if _ENV_OUT else os.path.join(ROOT, 'out', 'mix.wav')
+STEMS_DIR = os.path.abspath(_ENV_STEMS) if _ENV_STEMS else (os.path.join(os.path.dirname(OUT), 'stems') if _ENV_OUT else os.path.join(HERE, 'stems'))
 MUX = os.path.join(ROOT, 'engine', 'render', 'mux.sh')
 MUX_MJS = next((p for p in (os.path.join(ROOT, 'engine', 'render', 'lib', 'mux.mjs'), os.path.join(ROOT, 'engine', 'render', 'mux.mjs'))
                 if os.path.exists(p)), None)        # P04 的 Node 版封装（同样的位置参数与退出码）；有它就优先用，不需要 sh
-CK = os.path.join(HERE, 'check')
+CK = os.path.join(os.path.dirname(OUT), 'check') if _ENV_OUT else os.path.join(HERE, 'check')
 QA_REPORT = os.path.abspath(ARGS.report) if ARGS.report else os.path.join(CK, 'qa.json')
 os.makedirs(CK, exist_ok=True)
 for _old in (os.path.join(CK, 'report.json'), QA_REPORT if GATE else None):
@@ -226,11 +229,11 @@ REP['stereo'] = {'lr_correlation': round(corr, 3),
 # ———— 5b. 分轨：峰值与环境声空洞 ————
 STEM = {}
 for k in ['amb', 'fx', 'kun', 'ui', 'music']:
-    pth = os.path.join(HERE, 'stems', f'{k}.wav')
+    pth = os.path.join(STEMS_DIR, f'{k}.wav')
     if os.path.exists(pth):
         STEM[k] = sf.read(pth, dtype='float64', always_2d=True)[0]
 if STEM:
-    sub = {k: sf.info(os.path.join(HERE, 'stems', f'{k}.wav')).subtype for k in STEM}
+    sub = {k: sf.info(os.path.join(STEMS_DIR, f'{k}.wav')).subtype for k in STEM}
     pk = {k: round(float(db(np.abs(v).max())), 2) for k, v in STEM.items()}
     REP['stems'] = {'subtype': sub, 'peak_dbfs': pk}
     for k, v in pk.items():
@@ -302,7 +305,7 @@ try:
     }
     refs = {'horn_tone1_A3': 220.0, 'horn_tone2_D3': 146.83, 'kun_hold_A2': 110.0, 'kun_end_D2': 73.42}
     REP['pitch'] = {kk: {'hz': None if v is None else round(v, 2), 'cents_off': cents(v, refs[kk])} for kk, v in pit.items()}
-    mus, _ = sf.read(os.path.join(HERE, 'stems', 'music.wav'), dtype='float64', always_2d=True)
+    mus, _ = sf.read(os.path.join(STEMS_DIR, 'music.wav'), dtype='float64', always_2d=True)
     mm = mus.mean(1)
     names = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
     ch = librosa.feature.chroma_cqt(y=mm, sr=SR, hop_length=512)
