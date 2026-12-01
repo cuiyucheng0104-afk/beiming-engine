@@ -20,16 +20,26 @@ export function layoutEdges(frame, { regions = [], lines = [], tol = 0 } = {}) {
   tolerance(tol);
   const { width, height, rgba } = frame;
   const failed = new Uint8Array(width * height);
+  let failedCount = 0;
   function rectangle({ x, y, width: w, height: h, color }) {
     rgb(color);
     check([x, y, w, h].every(Number.isInteger) && x >= 0 && y >= 0 && w > 0 && h > 0 &&
       x + w <= width && y + h <= height, '矩形超出画面');
+    const cr = color[0], cg = color[1], cb = color[2];
     let mismatch = 0, maxError = 0;
-    for (let row = y; row < y + h; row++) for (let col = x; col < x + w; col++) {
-      const pixel = row * width + col;
-      const diff = difference(rgba, pixel * 4, color);
-      maxError = Math.max(maxError, diff);
-      if (diff > tol) { failed[pixel] = 1; mismatch++; }
+    for (let row = y, endRow = y + h; row < endRow; row++) {
+      let pixel = row * width + x, idx = pixel * 4;
+      for (let col = x, endCol = x + w; col < endCol; col++, pixel++, idx += 4) {
+        let dr = rgba[idx] - cr; if (dr < 0) dr = -dr;
+        let dg = rgba[idx + 1] - cg; if (dg < 0) dg = -dg;
+        let db = rgba[idx + 2] - cb; if (db < 0) db = -db;
+        const diff = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+        if (diff > maxError) maxError = diff;
+        if (diff > tol) {
+          if (!failed[pixel]) { failed[pixel] = 1; failedCount++; }
+          mismatch++;
+        }
+      }
     }
     return { mismatch, maxError };
   }
@@ -49,19 +59,26 @@ export function layoutEdges(frame, { regions = [], lines = [], tol = 0 } = {}) {
     }
     return { ...expected, position, observed, offset: observed - position };
   });
-  return { metric: 'metric:layoutEdges', value: failed.reduce((sum, n) => sum + n, 0),
+  return { metric: 'metric:layoutEdges', value: failedCount,
     details: { regions: rectangles, lines: separators }, unit: 'px' };
 }
 
 export function pixelBbox(frame, bgColor, tol = 0) {
   image(frame); rgb(bgColor); tolerance(tol);
   const { width, height, rgba } = frame;
+  const br = bgColor[0], bg = bgColor[1], bb = bgColor[2];
   let left = width, top = height, right = -1, bottom = -1, pixels = 0;
-  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
-    if (difference(rgba, (y * width + x) * 4, bgColor) <= tol) continue;
-    left = Math.min(left, x); right = Math.max(right, x);
-    top = Math.min(top, y); bottom = Math.max(bottom, y);
-    pixels++;
+  for (let y = 0; y < height; y++) {
+    let idx = y * width * 4;
+    for (let x = 0; x < width; x++, idx += 4) {
+      const dr = rgba[idx] - br, dg = rgba[idx + 1] - bg, db = rgba[idx + 2] - bb;
+      if (dr <= tol && dr >= -tol && dg <= tol && dg >= -tol && db <= tol && db >= -tol) continue;
+      if (x < left) left = x;
+      if (x > right) right = x;
+      if (y < top) top = y;
+      if (y > bottom) bottom = y;
+      pixels++;
+    }
   }
   const box = pixels ? [left, top, right - left + 1, bottom - top + 1] : [0, 0, 0, 0];
   return { metric: 'metric:pixelBbox', value: box, unit: 'px', details: {
@@ -74,9 +91,17 @@ export function pixelBbox(frame, bgColor, tol = 0) {
 export function colorPalette(frame, k = 6) {
   image(frame); check(Number.isInteger(k) && k >= 1, '主色数须为正整数');
   const counts = new Map(), data = frame.rgba;
-  for (let i = 0; i < data.length; i += 4) {
-    const key = data[i] * 65536 + data[i + 1] * 256 + data[i + 2];
-    counts.set(key, (counts.get(key) ?? 0) + 1);
+  if (data.length > 0) {
+    let lastKey = (data[0] << 16) | (data[1] << 8) | data[2];
+    let run = 1;
+    for (let i = 4; i < data.length; i += 4) {
+      const key = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+      if (key === lastKey) { run++; continue; }
+      counts.set(lastKey, (counts.get(lastKey) ?? 0) + run);
+      lastKey = key;
+      run = 1;
+    }
+    counts.set(lastKey, (counts.get(lastKey) ?? 0) + run);
   }
   const colors = [...counts].sort(([a, na], [b, nb]) => nb - na || a - b);
   const unpack = n => [n >> 16, (n >> 8) & 255, n & 255];
@@ -100,25 +125,73 @@ export function motionZoomPan(grayA, grayB, width, height, { maxPan = 8,
   check(Number.isInteger(maxPan) && maxPan >= 0 && scales.length && scales.every(v => Number.isFinite(v) && v > 0), '无效搜索范围');
   const cx = (width - 1) / 2, cy = (height - 1) / 2;
   const step = Math.max(1, Math.ceil(Math.max(width, height) / 48));
-  const samples = Math.ceil(width / step) * Math.ceil(height / step);
+  const nx = Math.ceil(width / step), ny = Math.ceil(height / step);
+  const samples = nx * ny, minSamples = samples / 2;
+  const mx = Math.min(maxPan, width - 1), my = Math.min(maxPan, height - 1);
+  const scaleFactor = Math.max(1, cx, cy);
+  const subB = new Uint8Array(samples);
+  for (let iy = 0, y = 0; iy < ny; iy++, y += step) {
+    const rowB = y * width, dst = iy * nx;
+    for (let ix = 0, x = 0; ix < nx; ix++, x += step) subB[dst + ix] = grayB[rowB + x];
+  }
+  const ayBuf = new Int32Array(ny);
+  const byBuf = new Int32Array(ny);
   let best = Infinity, magnitude = Infinity, value;
-  for (const scale of scales) {
-    const mx = Math.min(maxPan, width - 1), my = Math.min(maxPan, height - 1);
-    for (let dy = -my; dy <= my; dy++) for (let dx = -mx; dx <= mx; dx++) {
-      let sum = 0, n = 0;
-      for (let y = 0; y < height; y += step) {
-        const ay = Math.round((y - cy - dy) / scale + cy);
-        if (ay < 0 || ay >= height) continue;
-        for (let x = 0; x < width; x += step) {
-          const ax = Math.round((x - cx - dx) / scale + cx);
-          if (ax < 0 || ax >= width) continue;
-          sum += Math.abs(grayA[ay * width + ax] - grayB[y * width + x]); n++;
-        }
+
+  // 若恒等变换在候选中则优先求值，静止帧可直接将剪枝上界压至 0
+  if (scales.includes(1)) {
+    let sum = 0;
+    for (let iy = 0, y = 0; iy < ny; iy++, y += step) {
+      const rowA = y * width, rowB = iy * nx;
+      for (let ix = 0, x = 0; ix < nx; ix++, x += step) {
+        const d = grayA[rowA + x] - subB[rowB + ix];
+        sum += d < 0 ? -d : d;
       }
-      if (n < samples / 2) continue;
-      const error = sum / n, displacement = Math.hypot(dx, dy, (scale - 1) * Math.max(1, cx, cy));
-      if (error < best || (error === best && displacement < magnitude)) {
-        value = { scale, dx: dx || 0, dy: dy || 0 }; best = error; magnitude = displacement;
+    }
+    best = sum / samples;
+    magnitude = 0;
+    value = { scale: 1, dx: 0, dy: 0 };
+  }
+
+  for (const scale of scales) {
+    const xMaps = [];
+    for (let dx = -mx; dx <= mx; dx++) {
+      const aCols = [], bCols = [];
+      for (let ix = 0, x = 0; ix < nx; ix++, x += step) {
+        const ax = Math.round((x - cx - dx) / scale + cx);
+        if (ax >= 0 && ax < width) { aCols.push(ax); bCols.push(ix); }
+      }
+      if (aCols.length * ny >= minSamples) {
+        xMaps.push({ dx, len: aCols.length, aCols: Int32Array.from(aCols), bCols: Int32Array.from(bCols) });
+      }
+    }
+    if (!xMaps.length) continue;
+    for (let dy = -my; dy <= my; dy++) {
+      let validY = 0;
+      for (let iy = 0, y = 0; iy < ny; iy++, y += step) {
+        const ay = Math.round((y - cy - dy) / scale + cy);
+        if (ay >= 0 && ay < height) { ayBuf[validY] = ay * width; byBuf[validY] = iy * nx; validY++; }
+      }
+      if (validY * nx < minSamples) continue;
+      for (let m = 0; m < xMaps.length; m++) {
+        const xm = xMaps[m], validX = xm.len, n = validX * validY;
+        if (n < minSamples) continue;
+        const aCols = xm.aCols, bCols = xm.bCols;
+        const limit = best * n + 1e-9;
+        let sum = 0, pruned = false;
+        for (let j = 0; j < validY; j++) {
+          const rowA = ayBuf[j], rowB = byBuf[j];
+          for (let i = 0; i < validX; i++) {
+            const d = grayA[rowA + aCols[i]] - subB[rowB + bCols[i]];
+            sum += d < 0 ? -d : d;
+          }
+          if (sum > limit) { pruned = true; break; }
+        }
+        if (pruned) continue;
+        const error = sum / n, displacement = Math.hypot(xm.dx, dy, (scale - 1) * scaleFactor);
+        if (error < best || (error === best && displacement < magnitude)) {
+          value = { scale, dx: xm.dx || 0, dy: dy || 0 }; best = error; magnitude = displacement;
+        }
       }
     }
   }
@@ -128,12 +201,15 @@ export function motionZoomPan(grayA, grayB, width, height, { maxPan = 8,
 
 export function loopClosurePsnr(firstFrame, lastFrame, secondFrame) {
   image(firstFrame);
+  const a = firstFrame.rgba;
   function psnr(other) {
     image(other);
     check(other.width === firstFrame.width && other.height === firstFrame.height, '帧尺寸不一致');
+    const b = other.rgba;
     let sum = 0;
-    for (let i = 0; i < other.rgba.length; i += 4) {
-      for (let c = 0; c < 3; c++) sum += (firstFrame.rgba[i + c] - other.rgba[i + c]) ** 2;
+    for (let i = 0; i < b.length; i += 4) {
+      const d0 = a[i] - b[i], d1 = a[i + 1] - b[i + 1], d2 = a[i + 2] - b[i + 2];
+      sum += d0 * d0 + d1 * d1 + d2 * d2;
     }
     return 10 * Math.log10(255 ** 2 * other.width * other.height * 3 / sum);
   }

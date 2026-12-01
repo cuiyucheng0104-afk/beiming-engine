@@ -20,8 +20,8 @@ import {
   renderSolution,
   validateSolutionFilm,
 } from './solutions/index.mjs';
-import { runFfmpegSync } from './solutions/media.mjs';
-import { ocrSubtitleLineFromGray, resolve30_1Events } from './solutions/renderers.mjs';
+import { runFfmpegAsync } from './solutions/media.mjs';
+import { decode18_1Media, ocrSubtitleLineFromGray, resolve30_1Events } from './solutions/renderers.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SOLUTIONS_DIR = join(HERE, 'solutions');
@@ -233,33 +233,35 @@ test('B20-5 R1/R2 回归守卫：18-1 全帧像素 OCR 与单帧篡改/截短、
         "drawbox=x=744:y=996:w=20:h=4:color=0x1A1714@1:t=fill:enable='eq(n,26)'",
       ].join(',');
 
-      runFfmpegSync([
-        '-i', r18.deliverablePath,
-        '-vf', 'drawbox=x=0:y=950:w=1920:h=86:color=0xF5F2E9@1:t=fill,drawbox=x=792:y=960:w=336:h=48:color=0x1A1714@1:t=fill',
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv420p',
-        '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
-        '-c:a', 'copy', solidBarMp4,
-      ]);
-      runFfmpegSync([
-        '-i', r18.deliverablePath,
-        '-vf', 'drawbox=x=950:y=970:w=24:h=32:color=0xF5F2E9@1:t=fill',
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv420p',
-        '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
-        '-c:a', 'copy', corruptMp4,
-      ]);
-      runFfmpegSync([
-        '-i', r18.deliverablePath,
-        '-vf', zceneFilter,
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv420p',
-        '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
-        '-c:a', 'copy', frame26ZceneMp4,
-      ]);
-      runFfmpegSync([
-        '-i', r18.deliverablePath,
-        '-frames:v', '899',
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv420p',
-        '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
-        '-c:a', 'alac', '-shortest', short899Mp4,
+      await Promise.all([
+        runFfmpegAsync([
+          '-i', r18.deliverablePath,
+          '-vf', 'drawbox=x=0:y=950:w=1920:h=86:color=0xF5F2E9@1:t=fill,drawbox=x=792:y=960:w=336:h=48:color=0x1A1714@1:t=fill',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv420p',
+          '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
+          '-c:a', 'copy', solidBarMp4,
+        ]),
+        runFfmpegAsync([
+          '-i', r18.deliverablePath,
+          '-vf', 'drawbox=x=950:y=970:w=24:h=32:color=0xF5F2E9@1:t=fill',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv420p',
+          '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
+          '-c:a', 'copy', corruptMp4,
+        ]),
+        runFfmpegAsync([
+          '-i', r18.deliverablePath,
+          '-vf', zceneFilter,
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv420p',
+          '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
+          '-c:a', 'copy', frame26ZceneMp4,
+        ]),
+        runFfmpegAsync([
+          '-i', r18.deliverablePath,
+          '-frames:v', '899',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '10', '-pix_fmt', 'yuv420p',
+          '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
+          '-c:a', 'alac', '-shortest', short899Mp4,
+        ]),
       ]);
 
       const [m18Bar, m18Corrupt, m18Frame26, m18Short] = await Promise.all([
@@ -310,19 +312,21 @@ test('B20-5 R1/R2 回归守卫：18-1 全帧像素 OCR 与单帧篡改/截短、
       // 3) 15-2：错帧率 24/1 必须由 ffprobe 实测出 fps=24 并判 pass === false；多出音轨亦被拦下
       const r15 = await renderSolution('15-2', join(root, '15-2-orig'));
       const fps24Mp4 = join(root, '15-2-24fps.mp4');
-      runFfmpegSync([
-        '-i', r15.deliverablePath,
-        '-vf', 'setpts=N/(24*TB)',
-        '-r', '24/1',
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '12', '-g', '1', '-pix_fmt', 'yuv420p',
-        '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
-        fps24Mp4,
-      ]);
       const audioMp4 = join(root, '15-2-with-audio.mp4');
-      runFfmpegSync([
-        '-i', r15.deliverablePath,
-        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=10',
-        '-c:v', 'copy', '-c:a', 'alac', '-shortest', audioMp4,
+      await Promise.all([
+        runFfmpegAsync([
+          '-i', r15.deliverablePath,
+          '-vf', 'setpts=N/(24*TB)',
+          '-r', '24/1',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '12', '-g', '1', '-pix_fmt', 'yuv420p',
+          '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
+          fps24Mp4,
+        ]),
+        runFfmpegAsync([
+          '-i', r15.deliverablePath,
+          '-f', 'lavfi', '-i', 'sine=frequency=440:duration=10',
+          '-c:v', 'copy', '-c:a', 'alac', '-shortest', audioMp4,
+        ]),
       ]);
       const [m15BadFps, m15Audio] = await Promise.all([
         measureSolution('15-2', { ...r15, deliverablePath: fps24Mp4 }),
@@ -452,6 +456,101 @@ test('B20-7 基础谓词统一口径：renderers.mjs 正确剥离比较单位、
     { eventFrames: { cue_a: 200 }, audioOnsetFrames: [200] },
   );
   assert.equal(outScopeOnset.pass, false, 'onset 落在作用域外必须判失败');
+});
+
+test('B20-8 18-1 并发解码生命周期：字幕扫描先失败无未处理拒绝，音频/灰度先失败等扫描结束后再释放字幕句柄', async () => {
+  const question = loadSolutionSpec('18-1').question;
+  const lagArgs = question.scoring.find((s) => s.args.maxSubtitleLagSec !== undefined).args;
+  const paletteArgs = question.scoring.find((s) => s.metric === 'color.palette').args;
+  const probe = { width: 160, height: 100, fps: 24, fpsFraction: '24/1', frames: 24, audio: true };
+  const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const unhandled = [];
+  const onUnhandled = (reason) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    // 1) 字幕扫描先失败，音频与灰度解码后结束：不得触发 unhandledRejection，最终抛出扫描错并释放字幕句柄
+    let disposedA = false;
+    await assert.rejects(() => decode18_1Media({
+      deliverablePath: 'fake-a.mp4',
+      probe,
+      specPromise: Promise.resolve({ details: { frameRate: '24/1' } }),
+      question,
+      lagArgs,
+      paletteArgs,
+      deps: {
+        buildSubs: () => ({
+          subsHandle: {
+            object: { table: [{ startFrame: 0, endFrame: 24, text: 'hello' }] },
+            meta: () => ({ texts: [] }),
+            dispose: () => { disposedA = true; },
+          },
+        }),
+        scanCroppedGrayFrames: async () => {
+          await delay(5);
+          throw new Error('scan failed early');
+        },
+        decodeAudioMono48k: async () => {
+          await delay(60);
+          return new Float32Array(0);
+        },
+        decodeAllFramesGray: async () => {
+          await delay(60);
+          return [];
+        },
+        decodeSelectedFramesRgb: async () => new Map(),
+      },
+    }), /scan failed early/);
+    await delay(20);
+    assert.equal(disposedA, true, '字幕句柄应在扫描失败后释放');
+    assert.deepEqual(unhandled, [], '扫描先失败时不得触发 unhandledRejection');
+
+    // 2) 音频/灰度解码先失败而字幕扫描仍在回调中：必须等扫描彻底结束后再调用 subsHandle.dispose()
+    const events = [];
+    let disposedB = false;
+    let metaAfterDispose = false;
+    await assert.rejects(() => decode18_1Media({
+      deliverablePath: 'fake-b.mp4',
+      probe,
+      specPromise: Promise.resolve({ details: { frameRate: '24/1' } }),
+      question,
+      lagArgs,
+      paletteArgs,
+      deps: {
+        buildSubs: () => ({
+          subsHandle: {
+            object: { table: [{ startFrame: 0, endFrame: 24, text: 'hello' }] },
+            meta: (f) => {
+              if (disposedB) metaAfterDispose = true;
+              events.push(`meta:${f}`);
+              return { texts: [] };
+            },
+            dispose: () => {
+              disposedB = true;
+              events.push('dispose');
+            },
+          },
+        }),
+        scanCroppedGrayFrames: async (_p, crop, onFrame) => {
+          await delay(50);
+          onFrame(0, Buffer.alloc(crop.width * crop.height, 245));
+          events.push('scan-done');
+        },
+        decodeAudioMono48k: async () => new Float32Array(0),
+        decodeAllFramesGray: async () => {
+          await delay(5);
+          throw new Error('gray decode failed early');
+        },
+        decodeSelectedFramesRgb: async () => new Map(),
+      },
+    }), /gray decode failed early/);
+    assert.equal(disposedB, true, '字幕句柄最终应被释放');
+    assert.equal(metaAfterDispose, false, '不得在 subsHandle.dispose() 之后仍回调 subsHandle.meta()');
+    assert.deepEqual(events, ['meta:0', 'scan-done', 'dispose']);
+    assert.deepEqual(unhandled, [], '音频/灰度先失败时同样不得触发 unhandledRejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
 });
 
 

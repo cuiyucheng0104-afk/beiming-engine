@@ -199,16 +199,25 @@ function measure181(q, p) {
   // 画面：页面铺底色时底色占满，没铺时只剩字幕条是底色；每场一块内容色块，场景末尾若干帧淡出；字幕条里是当前这块字幕的深色字
   const [width, height] = PAGE.size, bandTop = height - PAGE.bandRows, [boxW, boxH] = PAGE.contentBox;
   const base = rgbOf(PAGE.base), text = rgbOf(PAGE.text), plain = rgbOf(PAGE.plain);
+  const littleEndian = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  const pack = ([r, g, b]) => (littleEndian ? ((255 << 24) | (b << 16) | (g << 8) | r) : ((r << 24) | (g << 16) | (b << 8) | 255)) >>> 0;
+  const baseWord = pack(base), plainWord = pack(plain), textWord = pack(text);
   const frameAt = (k) => {
-    const rgba = new Uint8Array(width * height * 4).fill(255), s = sceneOf(k), ground = p.pageCanvas ? base : plain;
-    const put = (x, y, rgb) => rgba.set(rgb, (y * width + x) * 4);
-    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) put(x, y, y >= bandTop ? base : ground);
+    const rgba = new Uint8Array(width * height * 4);
+    const u32 = new Uint32Array(rgba.buffer);
+    const s = sceneOf(k), ground = p.pageCanvas ? base : plain;
+    u32.fill(p.pageCanvas ? baseWord : plainWord, 0, bandTop * width);
+    u32.fill(baseWord, bandTop * width, height * width);
     const left = (s + 1) * NARRATION.sceneFrames - k, fade = p.sceneFadeFrames[s] ?? 0;
     const alpha = s < scenes - 1 && left <= fade ? left / (fade + 1) : 1;
-    const color = rgbOf(PAGE.content[s]).map((channel, c) => Math.round(ground[c] + (channel - ground[c]) * alpha));
-    for (let y = 6; y < 6 + boxH; y++) for (let x = 8; x < 8 + boxW; x++) put(x, y, color);
+    const colorWord = pack(rgbOf(PAGE.content[s]).map((channel, c) => Math.round(ground[c] + (channel - ground[c]) * alpha)));
+    for (let y = 6; y < 6 + boxH; y++) u32.fill(colorWord, y * width + 8, y * width + 8 + boxW);
     const block = trigger.findLastIndex((frame) => frame <= k);
-    if (block >= 0 && sceneOf(trigger[block]) === s) for (let i = 0; i < 60 + 6 * block; i++) put(4 + (i % 72), bandTop + 2 + Math.floor(i / 72) * 2, text);
+    if (block >= 0 && sceneOf(trigger[block]) === s) {
+      for (let i = 0; i < 60 + 6 * block; i++) {
+        u32[(bandTop + 2 + Math.floor(i / 72) * 2) * width + 4 + (i % 72)] = textWord;
+      }
+    }
     return { width, height, rgba };
   };
   // 逐帧两个量：内容区的亮度和（场景边界和淡出看它），字幕条里深色像素的个数（字幕更替看它）

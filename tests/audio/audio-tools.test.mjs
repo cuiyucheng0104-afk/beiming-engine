@@ -217,3 +217,18 @@ test('audio:samples 重新下载内容依然不符时仍退出 4 且不留 .part
   assert.equal(fs.existsSync(`${targetFile}.part`), false);
   assert.deepEqual(fs.readFileSync(targetFile), initialCorrupt);
 });
+
+test('audio:samples --dry-run 路径归一化复用 repoRel：仓库根返回 "."，仓库外清单路径不带 ".." 相对串', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-samples-rel-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const { manifestPath } = makeSampleFixture(tmp);
+
+  const res = await runFetchWithMock(
+    ['--manifest', manifestPath, '--dest', ROOT, '--dry-run', '--json'],
+    async () => { throw new Error('dry-run 不应联网'); },
+  );
+  assert.equal(res.code, 0, res.stderr || res.stdout);
+  assert.equal(res.env.data.dest, '.');
+  assert.equal(res.env.data.manifest, path.resolve(manifestPath).split(path.sep).join('/'));
+  assert.ok(!res.env.data.manifest.startsWith('..'));
+});

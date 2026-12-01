@@ -21,7 +21,7 @@
 // 选项类型：boolean、string、integer、number、list（可重复，也可用 split 指定分隔符一次给多个）；string 可带 choices。
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const OUTPUTS_MANIFEST_ENV = 'BEIMING_OUTPUTS_MANIFEST';
@@ -347,6 +347,16 @@ export function envelope({ command, exitCode = 0, error = null, outputs = [], ru
 }
 
 export const sha256 = buf => createHash('sha256').update(buf).digest('hex');
+
+/** 仓库相对路径归一化：仓库根返回 "."，仓库内返回正斜杠相对路径（不把 "..foo" 误判越界），仓库外返回正斜杠绝对路径。 */
+export function repoRel(root, p) {
+  const absRoot = resolve(root);
+  const absPath = resolve(p);
+  const r = relative(absRoot, absPath);
+  if (!r) return '.';
+  const outside = r === '..' || r.startsWith(`..${sep}`) || r.startsWith('../') || isAbsolute(r);
+  return (outside ? absPath : r).split(sep).join('/');
+}
 
 /** 本文件是不是被 node 直接执行（而不是被 import）。按真实路径比较：经符号链接或 /tmp 这类别名路径调用也认得出。 */
 export function isMain(metaUrl) {

@@ -70,9 +70,35 @@ test('解释器：--python 当作 BEIMING_PYTHON；指向坏解释器时退出�
       const env = JSON.parse(r.stdout);
       assert.equal(env.error.code, 'env.font-source-missing');
       assert.match(env.error.hint, /tools\/fonts\/fetch\.mjs/);
+      assert.ok(!r.stdout.includes(cache), 'subset 缺缓存字体报错不得泄露本机绝对路径');
+      assert.ok(!r.stderr.includes(cache), 'subset stderr 缺缓存字体报错不得泄露本机绝对路径');
+      assert.match(env.error.message, /<--cache>/);
       assert.equal(cacheStatus(lock, cache).every(s => s.state === 'missing'), true);
+
+      // 缓存里的字体哈希不符：同样通过 cacheLabel 隐藏仓库外绝对路径（--cache 与 BEIMING_FONT_CACHE 两种写法）
+      const srcFont = lock.fonts.find(f => f.id === 'ma-shan-zheng');
+      fs.writeFileSync(path.join(cache, srcFont.file), 'corrupt-font-bytes');
+      const rBad = run([d, '--cache', cache, '--json']);
+      assert.equal(rBad.status, 4);
+      const envBad = JSON.parse(rBad.stdout);
+      assert.equal(envBad.error.code, 'contract.font-source-sha256');
+      assert.ok(!rBad.stdout.includes(cache), 'subset 哈希不符信封不得泄露本机绝对路径');
+      assert.ok(!rBad.stderr.includes(cache), 'subset 哈希不符 stderr 不得泄露本机绝对路径');
+      assert.match(envBad.error.message, /<--cache>/);
+
+      const rEnv = run([d, '--json'], { BEIMING_FONT_CACHE: cache });
+      assert.equal(rEnv.status, 4);
+      assert.ok(!rEnv.stdout.includes(cache));
+      assert.match(JSON.parse(rEnv.stdout).error.message, /\$BEIMING_FONT_CACHE/);
     } finally { fs.rmSync(cache, { recursive: true, force: true }); }
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test('lock.mjs rel() 复用 repoRel：仓库根返回 "."、"..foo" 不误判越界', async () => {
+  const { rel } = await import('../../tools/fonts/lock.mjs');
+  assert.equal(rel(ROOT), '.');
+  assert.equal(rel(path.join(ROOT, '..foo')), '..foo');
+  assert.equal(rel(path.join(ROOT, '..foo', 'a.ttf')), '..foo/a.ttf');
 });
 
 test('fetch.mjs --check：缓存缺文件退出 3、哈希不对退出 4；信封里不写本机绝对路径', () => {

@@ -5,11 +5,11 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { CliError, defineCommand, isMain, runCli } from '../lib/cli.mjs';
+import { CliError, defineCommand, isMain, repoRel, runCli } from '../lib/cli.mjs';
 import { checkPlates, loadProfiles } from './lib.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const rel = p => { const r = path.relative(ROOT, path.resolve(p)); return r && !r.startsWith('..') && !path.isAbsolute(r) ? r.split(path.sep).join('/') : path.resolve(p); };
+const rel = p => repoRel(ROOT, p);
 
 export const command = defineCommand({
   name: 'plates:check',

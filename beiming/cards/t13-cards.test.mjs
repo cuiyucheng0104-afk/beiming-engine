@@ -124,6 +124,7 @@ for backend in ('METAL', 'OPTIX', 'CUDA', 'HIP', 'ONEAPI'):
         for d in prefs.devices:
             d.use = d == gpu
         device, c.device = backend + ' / ' + gpu.name, 'GPU'
+        c.denoising_use_gpu = bool(prefs.has_oidn_gpu_devices())
         break
 print('T13 device:', bpy.app.version_string, device, flush=True)
 

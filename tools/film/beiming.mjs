@@ -2,7 +2,7 @@
 // 北冥仓库 · 《北冥》10 秒样片的一键重建（npm run beiming:build；sh build.sh 是它的兼容壳）：转调统一出片命令，再按旧文件名放进 out/。
 //   node tools/film/beiming.mjs [--4k|--uhd] [--no-audio] [--workers N] [--json]
 // 等价于：node tools/film/cli.mjs build films/beiming-10s --page films/beiming-10s --out-root out/beiming --profile beiming-1040p24 --audio audio/build.sh
-//   作品描述 films/beiming-10s/film.json（作品描述包维护的镜像：路径相对仓库根，页面是仓库根的 index.html + src/）；
+//   作品描述 films/beiming-10s/film.json（作品描述包维护的镜像：路径相对仓库根，页面在 films/beiming-10s/index.html + src/）；
 //   声音是《北冥》自己的 audio/build.sh（混音 + 自检）；产物在 out/beiming/<run-id>/（run.json、QA 报告、联系表、播放页），
 //   最近一次在 out/beiming/latest。
 // 旧文件名（老文档、脚本引用的位置）从本次运行目录放过去（独立的一份；支持写时复制的文件系统上是克隆，不占双份空间）：
