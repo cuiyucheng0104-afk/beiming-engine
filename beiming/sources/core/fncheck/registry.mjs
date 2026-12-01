@@ -395,9 +395,9 @@ function clampIn(next) {
 }
 FUNCTIONS.push(
   hostFn('packed_normal_encode', [['n', 'vec3f']], 2, 0, { file: NORMAL_PACK, wgsl: 'encode', gen: packDir, rel: 0 }),
-  // 标量版最后一步是 normalize：Cycles 开 SSE 的构建（标准答案机是 x86-64，SSE4.2 是它的最低要求，util/optimization.h）里是
-  // _mm_div_ps(a, sqrt(dot))，真除；标准答案程序在本机 arm64 上编、没开 SSE2NEON，走标量的 a / len(a)，而 float3 除以标量
-  // 在那一支是乘倒数（util/math_float3.h:93-101）。宿主一侧照标准答案机的真除写，两边差一个末位：abs 给 2 个 [1, 2) 的 ULP。
+  // 标量版最后一步是 normalize：Cycles 开 SSE 的构建（x86-64 上 SSE4.2 是它的最低要求，util/optimization.h）里是
+  // _mm_div_ps(a, sqrt(dot))，真除；标准答案程序不开 SSE（cycles/shim/util/optimization.h），走标量的 a / len(a)，而 float3 除以标量
+  // 在那一支是乘倒数（util/math_float3.h:93-101）。宿主一侧照开 SSE 的构建写真除，两边差一个末位：abs 给 2 个 [1, 2) 的 ULP。
   // 【实测】100 万组里 55% 的组差一个末位，最大 6e-8
   hostFn('packed_normal_decode', [['dx', 'f32'], ['dy', 'f32']], 3, 2 * ULP1, { file: NORMAL_PACK, wgsl: 'decode', gen: codeIn, rel: 0, call: ([dx, dy]) => `decode(${dx} | ${dy} << 16)` }),
   hostFn('packed_normal_decode_simd', [['dx', 'f32'], ['dy', 'f32']], 3, 0, { file: NORMAL_PACK, wgsl: 'decode_simd', gen: codeIn, rel: 0, call: ([dx, dy]) => `decode_simd(${dx} | ${dy} << 16)` }),
@@ -1000,7 +1000,8 @@ const dirU = (next, range) => { const z = linU(next, range), phi = 2 * Math.PI *
 // 「超过 1e6 加 0.5」两支；detail 取到 0 到 15 之外（节点先夹）。
 // 扭曲（distortion ≠ 0）单独一项，detail 只取到 2：扭曲后的坐标两边会差一个末位（扭曲量本身是一次噪声，显卡上可能合成 FMA），
 // 第 k 个倍频把它放大 lacunarity^k 倍，倍频一高就落到另一组格点上、结果整个不同（Cycles 自己在处理器与显卡之间也是这样），
-// 不是移植的差别。这一项的 abs：坐标量级 512 上的 1 个末位，乘噪声的梯度（单位长度上不超过 2）。
+// 不是移植的差别。【实测】2026-12-01 detail 放开到 16：苹果显卡不合格 1738 组、RTX 5090 1703 组，最大相对差都是 9.48e-2，全在 detail 大于 2 处。
+// 这一项的 abs：坐标量级 512 上的 1 个末位，乘噪声的梯度（单位长度上不超过 2）。
 // 不归一的那一项是各倍频的和，最多 16 项、量级 16，有正负相消，abs 取 16 上的 4 个末位。
 const noiseGen = twist => next => ({
   vector: [0, 1, 2].map(() => linU(next, [-10, 10])),
@@ -1010,10 +1011,8 @@ const noiseGen = twist => next => ({
   lacunarity: linU(next, [1, 3]),
   distortion: twist ? linU(next, [-1, 1]) : 0,
 });
-// 噪声的分形求和在 RTX 5090（Vulkan）上与 Cycles 对不上（苹果 M5 Pro 上逐组全合格），登记为在英伟达显卡上预期不过，等修节点。
-// 【实测】2026-12-01，100 万组、种子 1：带归一化那一项不合格 3891 组，最大相对差 6.14e-2，非有限 0；不归一化那一项不合格 4966 组，
-// 最大相对差 5.59（abs 不兜底处），非有限 0。最差的组 scale 37 到 46、detail 约 15：坐标乘到 1e7 量级，单精度下取整与小数部分的舍入两边不同
-const NOISE_NVIDIA = { vendor: 'nvidia', reason: '噪声分形求和在英伟达显卡上与 Cycles 对不上：带归一化 3891 组不合格、最大相对差 6.14e-2；不归一化 4966 组、5.59（RTX 5090，2026-12-01）' };
+// 高倍频坐标到 1e9，Cycles 的 snoise_3d 先 fmod 到 1e5 以内：标准答案程序走显卡内核那一支的精确 fmodf（cycles/shim/util/optimization.h）。
+// Cycles 开 SSE 的处理器构建是 a − trunc(a / b)·b、乘积先舍入，坐标上亿时差出几十、落到别的格点上，与任何显卡都对不上。
 const NOISE = [['vector', 'vec3f'], ['scale', 'f32'], ['detail', 'f32'], ['roughness', 'f32'], ['lacunarity', 'f32'], ['distortion', 'f32']];
 // 色带：两个色标从小到大，1/8 的组两个色标重合
 const rampGen = next => {
@@ -1040,8 +1039,8 @@ FUNCTIONS.push(
   // 【实测】2026-12-01 所需 abs：苹果 M5 Pro 1.55e-6，RTX 5090 3.98e-6（原登记 4·16 个 ULP 即 7.63e-6，5090 超过它的一半）；
   // 补做校准取 128 个 ULP（1.53e-5），是两台实测最大值的 3.8 倍
   svm('svm_mapping_point', [['vector', 'vec3f', V5], ['location', 'vec3f', V5], ['rotation', 'vec3f', [-PI, PI]], ['scale', 'vec3f', [-2, 2]]], 3, 128 * ULP1),
-  svm('svm_node_tex_noise_fbm_3d', NOISE, 1, 0, { call: a => `svm_node_tex_noise_fbm_3d(${a.join(', ')}, true)`, gen: noiseGen(false), knownFail: NOISE_NVIDIA }),
-  svm('svm_node_tex_noise_fbm_3d_raw', NOISE, 1, 4 * 16 * ULP1, { wgsl: 'svm_node_tex_noise_fbm_3d', call: a => `svm_node_tex_noise_fbm_3d(${a.join(', ')}, false)`, gen: noiseGen(false), knownFail: NOISE_NVIDIA }),
+  svm('svm_node_tex_noise_fbm_3d', NOISE, 1, 0, { call: a => `svm_node_tex_noise_fbm_3d(${a.join(', ')}, true)`, gen: noiseGen(false) }),
+  svm('svm_node_tex_noise_fbm_3d_raw', NOISE, 1, 4 * 16 * ULP1, { wgsl: 'svm_node_tex_noise_fbm_3d', call: a => `svm_node_tex_noise_fbm_3d(${a.join(', ')}, false)`, gen: noiseGen(false) }),
   svm('svm_node_tex_noise_fbm_3d_distorted', NOISE, 1, 512 * ULP1 * 2, { wgsl: 'svm_node_tex_noise_fbm_3d', call: a => `svm_node_tex_noise_fbm_3d(${a.join(', ')}, true)`, gen: noiseGen(true) }),
   svm('svm_rgb_ramp_linear2', RAMP, 3, 0, { gen: rampGen }),
   svm('svm_vector_math_multiply', [['a', 'vec3f', V5], ['b', 'vec3f', V5]], 3, 0, { wgsl: 'svm_vector_math_vector', call: a => `svm_vector_math_vector(2u, ${a.join(', ')})` }),
