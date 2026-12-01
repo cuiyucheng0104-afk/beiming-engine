@@ -62,7 +62,7 @@
 ```
 
 - **何时进入**：宽限期内执行器没有返回；或执行器交回 `costPending`（远程派发停下之后，信封给了运行记录的路径、文件却还读不到）。
-- **落盘什么**：终态事件上写 `pendingSettlement: { wallMs, diskBytes, recover? }`。`wallMs`、`diskBytes` 是收尾那一刻队列自己的实测（与正常结算同一口径，清理中间产物之前采样）；`recover` 是执行器给的找回标识，没有就不写。账本里这一轮不写任何行，零用量的行也不写。
+- **落盘什么**：终态事件上写 `pendingSettlement: { wallMs, diskBytes, recover? }`。`wallMs`、`diskBytes` 是收尾那一刻队列自己的实测（与正常结算同一口径，清理中间产物之前采样；磁盘量不出来就不写，补账时再量）；`recover` 是执行器给的找回标识，没有就不写。账本里这一轮不写任何行，零用量的行也不写。
 - **谁来补**：本进程里，`lateCost` 兑现或挂起的执行器终于返回时立即补；任何进程里，`reconcileLedger()`（`readLedger`、`summarizeLedger`、`replay`、`quoteJobFromDraft` 都会先调它）对每个待补账的事件调该执行器的 `recoverCost(recover)`。
 - **只补一次**：补账在作业锁里重读 `job.json`，事件还是待补账才写 `settlement`、删掉 `pendingSettlement`、标 `lateSettled: true`，然后照常 `appendSettlement`。账本按 `(jobId, attempt)` 去重，两个进程同时补也只有一行。每次写 `job.json` 之前先把磁盘上已经补上的结算并进手里的副本，拿着旧副本的进程（正在跑下一轮、刚重放）写盘时不会把补上的账改回待补账。
 - **重启后怎么接上**：待补账的状态和 `recover` 都在 `job.json` 里；新进程用同一个执行器（带 `recoverCost`）打开队列，读账时就会补上。没有 `recover` 的待补账（执行函数挂死、也没说去哪里找）只有原进程能补，原进程退出后它一直留在 `job.json` 里，作为「这一轮用量未知」的记录，不会被当成零。

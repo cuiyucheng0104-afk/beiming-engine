@@ -10,6 +10,7 @@ import {
   loadQueue,
   openWorkspace,
   planRemoteDispatch,
+  Scheduler,
   verifyRemoteArtifacts,
 } from './index.mjs';
 
@@ -794,4 +795,289 @@ test('R2 注入的执行函数：挂起时 timeoutMs 生效；中止之后正常
   const viaCli = dispatchRemoteJob({ ...spec, cliPath: cli }, { signal: cliController.signal, reportGraceMs: 2000 });
   setTimeout(() => cliController.abort('canceled'), 300);
   await assert.rejects(viaCli, { code: 'remote.aborted' });
+});
+
+// ---- 停止路径上的结算：执行器回报 12 显卡秒、345 个 token，各种停止之后账本里这一轮恰好一行、恰好这两个数 ----
+const SPENT = { gpuSeconds: 12, renderedFrames: 3, deliveredFrames: 0, tokensByTier: { sonnet: 345 } };
+const SPENT_RUN_ID = '20261201-090000-aaaaaaa-0c0c';
+
+function spentManifest() {
+  return {
+    schemaVersion: 1, runId: SPENT_RUN_ID, sha: SHA_A, command: ['node', 'render.mjs'], exitCode: 130,
+    error: 'interrupted', files: [], fetchProblems: [], wallSeconds: 7,
+    envelope: { ok: false, exitCode: 130, error: { code: 'interrupted', message: '中断' }, cost: SPENT },
+  };
+}
+
+function writeSpentManifest(dir, name = `${SPENT_RUN_ID}.json`) {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, JSON.stringify(spentManifest()));
+  return file;
+}
+
+function rowsOf(queue, jobId) {
+  return queue.readLedger().filter(row => row.jobId === jobId);
+}
+
+function assertSpentOnce(queue, jobId, attempt, status) {
+  const rows = rowsOf(queue, jobId).filter(row => row.attempt === attempt);
+  assert.equal(rows.length, 1, `${jobId} 第 ${attempt} 轮应恰好一行`);
+  assert.equal(rows[0].status, status);
+  assert.equal(rows[0].gpuSeconds, 12);
+  assert.equal(rows[0].gpuKnown, true);
+  assert.equal(rows[0].totalTokens, 345);
+  assert.equal(rows[0].tokensByTier.sonnet, 345);
+}
+
+function remoteJob(queue, extra = {}) {
+  return queue.enqueue({ kind: 'draft', handler: 'remote', rev: 0, payload: { machine: 'rtx', commit: SHA_A, command: ['node', 'render.mjs'], ...extra } });
+}
+
+function started() {
+  let mark;
+  const promise = new Promise(resolve => { mark = resolve; });
+  return { promise, mark };
+}
+
+async function until(check, ms = 5000) {
+  for (const end = performance.now() + ms; performance.now() < end;) {
+    if (check()) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.ok(check(), '等待超时');
+}
+
+function terminalEvent(queue, jobId, attempt) {
+  return queue.getJob(jobId).events.find(event => event.attempt === attempt && ['succeeded', 'failed', 'canceled', 'stopped'].includes(event.type));
+}
+
+test('S1 取消：执行器收到中止信号后抛出带 cost 的错误，按它回报的用量结算', async t => {
+  const workspace = makeWorkspace(t);
+  const begun = started();
+  const queue = loadQueue(workspace.root, { handlers: { remote: createRemoteJobHandler({
+    runner: (plan, { signal }) => new Promise((resolve, reject) => {
+      begun.mark();
+      signal.addEventListener('abort', () => reject(Object.assign(new Error('收到中止'), { cost: SPENT })), { once: true });
+    }),
+  }) } });
+  const job = remoteJob(queue);
+  const running = queue.runJob(job.id);
+  await begun.promise;
+  const done = await queue.cancelJob(job.id);
+  assert.equal(done.status, 'canceled');
+  await running;
+  assertSpentOnce(queue, job.id, 1, 'canceled');
+});
+
+test('S1b 抢占：执行器收到中止信号后正常返回带用量的运行记录，按它回报的用量结算', async t => {
+  const workspace = makeWorkspace(t);
+  const dir = makeTempDir(t, 'beiming-preempt-');
+  const manifestPath = writeSpentManifest(dir);
+  const begun = started();
+  let calls = 0;
+  const scheduler = new Scheduler({ totalMB: 1000, previewReserveMB: 200, budgetsMB: { final: 800, draft: 600, preview: 200, verify: 100 } });
+  const queue = loadQueue(workspace.root, { scheduler, handlers: {
+    remote: createRemoteJobHandler({
+      runner: (plan, { signal }) => {
+        calls += 1;
+        if (calls > 1) return { ok: true, exitCode: 0, sha: SHA_A, cost: { gpuSeconds: 1 } };
+        return new Promise(resolve => {
+          begun.mark();
+          signal.addEventListener('abort', () => resolve({ ok: false, exitCode: 130, runJson: manifestPath }), { once: true });
+        });
+      },
+    }),
+    final: () => ({ cost: { gpuSeconds: 2 } }),
+  } });
+  const job = remoteJob(queue);
+  const running = queue.runJob(job.id);
+  await begun.promise;
+  const final = queue.enqueue({ kind: 'final', handler: 'final', rev: 0 });
+  await queue.runJob(final.id);
+  const done = await running;
+  assert.equal(done.status, 'succeeded');
+  assert.equal(terminalEvent(queue, job.id, 1).type, 'stopped');
+  assertSpentOnce(queue, job.id, 1, 'stopped');
+});
+
+function writeRecordCli(dir, { manifestPath, onInt }) {
+  const cli = path.join(dir, `record-cli-${onInt}.mjs`);
+  fs.writeFileSync(cli, `
+    import fs from 'node:fs';
+    const record = ${JSON.stringify(manifestPath)};
+    const envelope = JSON.stringify({ ok: false, exitCode: 130, outputs: [], runJson: record, remote: { runId: ${JSON.stringify(SPENT_RUN_ID)} } });
+    process.on('SIGINT', () => {
+      ${onInt === 'exit' ? "process.stdout.write(envelope + '\\n', () => process.exit(130));" : ''}
+    });
+    ${onInt === 'exit' ? '' : "process.stdout.write(envelope + '\\n');"}
+    setInterval(() => {}, 10000);
+  `);
+  return cli;
+}
+
+test('S2 命令行取消或超时：已经输出的运行记录里有显卡秒与 token，从运行记录里取用量', { skip: posixOnly, timeout: 20_000 }, async t => {
+  const workspace = makeWorkspace(t);
+  const dir = makeTempDir(t, 'beiming-record-cli-');
+  const manifestPath = writeSpentManifest(dir);
+
+  // 超时：运行记录先写好、信封先打印，命令行不理中断，最后被整组强杀
+  const timeoutQueue = loadQueue(workspace.root, { handlers: { remote: createRemoteJobHandler({
+    cliPath: writeRecordCli(dir, { manifestPath, onInt: 'ignore' }), timeoutMs: 300, reportGraceMs: 200,
+  }) } });
+  const timedOut = remoteJob(timeoutQueue);
+  const failed = await timeoutQueue.runJob(timedOut.id);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.error, /超时/);
+  assertSpentOnce(timeoutQueue, timedOut.id, 1, 'failed');
+
+  // 取消：命令行收到中断才打印信封并以 130 退出
+  const cancelQueue = loadQueue(workspace.root, { handlers: { remote: createRemoteJobHandler({
+    cliPath: writeRecordCli(dir, { manifestPath, onInt: 'exit' }), reportGraceMs: 2000,
+  }) } });
+  const canceled = remoteJob(cancelQueue);
+  const running = cancelQueue.runJob(canceled.id);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const done = await cancelQueue.cancelJob(canceled.id);
+  assert.equal(done.status, 'canceled');
+  await running;
+  assertSpentOnce(cancelQueue, canceled.id, 1, 'canceled');
+});
+
+test('S3 派发已经带着用量返回、取消恰好发生在交给下一步的那一刻：用量不丢', async t => {
+  const workspace = makeWorkspace(t);
+  let queue;
+  queue = loadQueue(workspace.root, { handlers: {
+    remote: async ({ job, signal, step }) => step('remote-dispatch', async () => {
+      const result = await dispatchRemoteJob({ machine: 'rtx', commit: SHA_A, command: ['node', 'render.mjs'] }, {
+        signal, runner: async () => ({ ok: true, exitCode: 0, sha: SHA_A, cost: SPENT }),
+      });
+      queue.cancelJob(job.id); // 取消落在派发返回之后、step 交回之前（不等它：它要等本轮收尾）
+      return result;
+    }),
+  } });
+  const job = remoteJob(queue);
+  const done = await queue.runJob(job.id);
+  assert.equal(done.status, 'canceled');
+  assertSpentOnce(queue, job.id, 1, 'canceled');
+});
+
+function gatedRunner(manifestPath, begun) {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  // 不理中止信号：等测试放行才交回带用量的运行记录
+  const runner = async () => {
+    begun?.mark();
+    await gate;
+    return { ok: false, exitCode: 130, runJson: manifestPath };
+  };
+  return { runner, release: () => release() };
+}
+
+test('S4 等回报超过宽限期：这一轮待补账、账本不写零用量的行；回报晚到时补记一次且只一次', async t => {
+  const workspace = makeWorkspace(t);
+  const dir = makeTempDir(t, 'beiming-late-');
+  const manifestPath = writeSpentManifest(dir);
+
+  // 远程派发自己的宽限期先到：派发交回 costPending，晚到的回报由同一进程补记
+  const begun = started();
+  const gated = gatedRunner(manifestPath, begun);
+  const queue = loadQueue(workspace.root, { settleGraceMs: 2000, handlers: {
+    remote: createRemoteJobHandler({ runner: gated.runner, reportGraceMs: 50 }),
+    plain: async ({ signal }) => {
+      await new Promise(resolve => setTimeout(resolve, 400)); // 不理中止信号，宽限期之后才回报
+      return { cost: SPENT };
+    },
+  } });
+  const job = remoteJob(queue);
+  const running = queue.runJob(job.id);
+  await begun.promise;
+  const done = await queue.cancelJob(job.id);
+  await running;
+  assert.equal(done.status, 'canceled');
+  assert.ok(terminalEvent(queue, job.id, 1).pendingSettlement, '应标记待补账');
+  assert.equal(rowsOf(queue, job.id).length, 0, '待补账时账本里不写零用量的行');
+  gated.release();
+  await until(() => rowsOf(queue, job.id).length === 1);
+  assertSpentOnce(queue, job.id, 1, 'canceled');
+  assert.equal(terminalEvent(queue, job.id, 1).pendingSettlement, undefined);
+  assert.equal(terminalEvent(queue, job.id, 1).lateSettled, true);
+  assertSpentOnce(queue, job.id, 1, 'canceled');
+
+  // 队列自己的宽限期先到：执行器根本不理中止信号
+  const slowQueue = loadQueue(workspace.root, { settleGraceMs: 50, handlers: { plain: async () => {
+    await new Promise(resolve => setTimeout(resolve, 400));
+    return { cost: SPENT };
+  } } });
+  const plain = slowQueue.enqueue({ kind: 'draft', handler: 'plain', rev: 0 });
+  const plainRun = slowQueue.runJob(plain.id);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const plainDone = await slowQueue.cancelJob(plain.id);
+  await plainRun;
+  assert.equal(plainDone.status, 'canceled');
+  assert.ok(terminalEvent(slowQueue, plain.id, 1).pendingSettlement);
+  assert.equal(rowsOf(slowQueue, plain.id).length, 0);
+  await until(() => rowsOf(slowQueue, plain.id).length === 1);
+  assertSpentOnce(slowQueue, plain.id, 1, 'canceled');
+});
+
+test('S5 进程重启后补账：待补账与找回标识落盘，新实例读到晚到的运行记录补记一次', { skip: posixOnly, timeout: 20_000 }, async t => {
+  const workspace = makeWorkspace(t);
+  const dir = makeTempDir(t, 'beiming-restart-');
+  const manifestPath = path.join(dir, `${SPENT_RUN_ID}.json`); // 命令行退出时运行记录还没取回本机
+  const cliPath = writeRecordCli(dir, { manifestPath, onInt: 'exit' });
+  const handlers = () => ({ remote: createRemoteJobHandler({ cliPath, reportGraceMs: 2000 }) });
+  const before = loadQueue(workspace.root, { handlers: handlers() });
+  const job = remoteJob(before);
+  const running = before.runJob(job.id);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  await before.cancelJob(job.id);
+  await running;
+  const pending = terminalEvent(before, job.id, 1).pendingSettlement;
+  assert.equal(pending.recover.manifestPath, manifestPath);
+  assert.equal(rowsOf(before, job.id).length, 0);
+
+  writeSpentManifest(dir); // 运行记录晚到
+  const after = loadQueue(workspace.root, { handlers: handlers() }); // 模拟重启：新实例只读盘
+  assertSpentOnce(after, job.id, 1, 'canceled');
+  assertSpentOnce(after, job.id, 1, 'canceled');
+  assertSpentOnce(before, job.id, 1, 'canceled');
+  assert.equal(terminalEvent(after, job.id, 1).lateSettled, true);
+});
+
+test('S6 一个实例补账、另一个实例拿着旧副本重放并写盘：补上的账不被覆盖，账本不多不少', async t => {
+  const workspace = makeWorkspace(t);
+  const dir = makeTempDir(t, 'beiming-race-');
+  const manifestPath = writeSpentManifest(dir);
+  const begun = started();
+  const gated = gatedRunner(manifestPath, begun);
+  const a = loadQueue(workspace.root, { handlers: { remote: createRemoteJobHandler({ runner: gated.runner, reportGraceMs: 50 }) } });
+  const job = remoteJob(a);
+  const running = a.runJob(job.id);
+  await begun.promise;
+  await a.cancelJob(job.id);
+  await running;
+  assert.ok(terminalEvent(a, job.id, 1).pendingSettlement);
+
+  const secondBegun = started();
+  let releaseSecond;
+  const secondGate = new Promise(resolve => { releaseSecond = resolve; });
+  const b = loadQueue(workspace.root, { handlers: { remote: async ({ step }) => {
+    await step('one', async () => { secondBegun.mark(); await secondGate; });
+    return { cost: { gpuSeconds: 1 } };
+  } } });
+  const replayed = b.replay(job.id); // b 手里的副本：第 1 轮还是待补账
+  await secondBegun.promise;
+  gated.release(); // a 补上第 1 轮
+  await until(() => rowsOf(a, job.id).some(row => row.attempt === 1));
+  releaseSecond(); // b 写第 2 轮的终态
+  const done = await replayed;
+  assert.equal(done.status, 'succeeded');
+  const first = terminalEvent(b, job.id, 1);
+  assert.equal(first.pendingSettlement, undefined, '旧副本写盘不得把补上的账改回待补账');
+  assert.equal(first.settlement.gpuSeconds, 12);
+  for (const queue of [a, b]) {
+    assertSpentOnce(queue, job.id, 1, 'canceled');
+    assert.equal(rowsOf(queue, job.id).filter(row => row.attempt === 2).length, 1);
+    assert.equal(rowsOf(queue, job.id).length, 2);
+  }
 });

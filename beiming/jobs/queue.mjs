@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { atomicWrite, checkJobId, checkKeep, locateOwned, openWorkspace, processIsAlive, readText, safePath } from './workspace.mjs';
-import { appendSettlement, isPlainObject, prepareSettlement, quoteFromDraft, readJobLedger, summarizeJobLedger, withFileLock } from './ledger.mjs';
+import { appendSettlement, isPlainObject, measureDiskBytes, prepareSettlement, quoteFromDraft, readJobLedger, summarizeJobLedger, withFileLock } from './ledger.mjs';
 import { defaultScheduler } from './scheduler.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'canceled', 'stopped']);
@@ -12,6 +12,9 @@ const transitions = {
   running: terminal,
 };
 const active = new Map();
+// 发出停止信号（取消、抢占）之后等执行器回报用量的上限。比远程派发的 REPORT_GRACE_MS（30 秒）长，
+// 多出来的是强杀进程组与排空管道的余量，正常情况下由执行器自己的回报定案；等满了这一轮按待补账收尾。
+export const SETTLE_GRACE_MS = 45_000;
 
 function jsonValue(value, ancestors = new Set()) {
   if (value === null || typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value)) return value;
@@ -52,7 +55,10 @@ function message(error) {
 
 // dir 是工作区根目录，队列描述存放在 jobs/<id>/job.json。
 // 一个执行进程管理设备租约，交接时由新进程读盘或显式重放。
-export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, clock = () => performance.now() } = {}) {
+export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, clock = () => performance.now(), settleGraceMs = SETTLE_GRACE_MS } = {}) {
+  if (!Number.isSafeInteger(settleGraceMs) || settleGraceMs < 1 || settleGraceMs > 2147483647) {
+    throw new RangeError('settleGraceMs 必须是正整数毫秒。');
+  }
   const workspace = openWorkspace(dir);
   const jobFile = id => workspace.resolve(`jobs/${checkJobId(id)}/job.json`);
   const ledgerFile = () => workspace.resolve('jobs/ledger.jsonl');
@@ -87,10 +93,28 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
     atomicWrite(file, `${JSON.stringify(job, null, 2)}\n`, { create });
   }
 
+  // 手里的副本可能是旧的（正在跑下一轮、刚重放）：磁盘上已经补上的账先并进来，写盘不会把它改回待补账。
+  function mergeSettled(job, file) {
+    if (!job.events.some(event => event.pendingSettlement)) return;
+    let disk;
+    try {
+      disk = readJob(job.id, file);
+    } catch {
+      return;
+    }
+    job.events.forEach((event, index) => {
+      const saved = disk.events[index];
+      if (event.pendingSettlement && saved && saved.seq === event.seq && saved.attempt === event.attempt && saved.type === event.type) {
+        job.events[index] = saved;
+      }
+    });
+  }
+
   function saveUnderLock(job, locked) {
-    const text = `${JSON.stringify(job, null, 2)}\n`;
     for (;;) {
       const baseFile = locked();
+      mergeSettled(job, baseFile);
+      const text = `${JSON.stringify(job, null, 2)}\n`;
       let published = false;
       try {
         atomicWrite(baseFile, text, {
@@ -267,7 +291,19 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
     return ids.map(id => readJob(id));
   }
 
-  function settlementDetails(job, status, { cost = {}, startedAt, ledgerError } = {}) {
+  function settlementDetails(job, status, { cost = {}, startedAt, ledgerError, costPending } = {}) {
+    if (costPending !== undefined) {
+      // 待补账：先按正常结算的口径记下队列自己的实测，账本不写行，等回报到了再补。
+      let recover;
+      try {
+        if (costPending.recover !== undefined) recover = jsonValue(costPending.recover);
+      } catch {}
+      let diskBytes;
+      try {
+        diskBytes = measureDiskBytes(workspace.root);
+      } catch {} // 量不出来就留到补账时再量
+      return { pendingSettlement: { wallMs: performance.now() - startedAt, ...(diskBytes !== undefined && { diskBytes }), ...(recover !== undefined && { recover }) } };
+    }
     if (ledgerError !== undefined) return { ledgerError };
     try {
       if (!isPlainObject(cost)) throw new TypeError('执行器回报的 cost 必须是普通对象。');
@@ -304,6 +340,76 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
     }
   }
 
+  // 补记待补账的那一轮：在作业锁里重读 job.json，事件还是待补账才写结算，账本按 (jobId, attempt) 去重，所以只记一次。
+  // report 是 { cost }（回报到了）、{ recover }（还没到，但知道去哪里找）或 { ledgerError }。
+  function settleLate(id, attempt, report) {
+    withFileLock(jobFile(id), locked => {
+      const job = readLockedJob(id, locked);
+      const event = job.events.find(item => item.attempt === attempt && terminal.has(item.type) && item.pendingSettlement);
+      if (!event || event.settlement) return;
+      if (report.cost === undefined) {
+        if (report.ledgerError !== undefined) event.ledgerError = report.ledgerError;
+        else if (report.recover !== undefined) event.pendingSettlement.recover = jsonValue(report.recover);
+        else return;
+        saveUnderLock(job, locked);
+        return;
+      }
+      const { recover, ...base } = event.pendingSettlement;
+      let settlement;
+      try {
+        const cost = jsonValue(report.cost);
+        if (!isPlainObject(cost)) throw new TypeError('执行器回报的 cost 必须是普通对象。');
+        settlement = prepareSettlement({ renderedFrames: 0, deliveredFrames: 0, workspaceDir: workspace.root, ...base, ...cost,
+          jobId: job.id, attempt, kind: job.request.kind, handler: job.handler, rev: job.snapshot.rev, status: event.type });
+      } catch (error) {
+        event.ledgerError = message(error); // 晚到的回报不合法：保留待补账，留下原因
+        saveUnderLock(job, locked);
+        return;
+      }
+      delete event.pendingSettlement;
+      delete event.ledgerError;
+      event.settlement = settlement;
+      event.lateSettled = true;
+      saveUnderLock(job, locked);
+      try {
+        appendSettlement(ledgerFile(), settlement);
+      } catch (error) {
+        event.ledgerError = message(error);
+        saveUnderLock(job, locked);
+      }
+    });
+  }
+
+  // 本进程里晚到的回报：兑现就补记；补记失败（等锁超时等）留着待补账，有找回标识的读账时还会再补。
+  function watchLate(id, attempt, late) {
+    Promise.resolve(late).then(report => {
+      if (report) settleLate(id, attempt, report);
+    }).catch(() => {});
+  }
+
+  function lateReport(outcome) {
+    if (outcome.costPending) return outcome.lateCost ?? (outcome.costPending.recover !== undefined ? { recover: outcome.costPending.recover } : undefined);
+    if (outcome.ledgerError !== undefined) return { ledgerError: outcome.ledgerError };
+    return { cost: outcome.cost ?? {} };
+  }
+
+  function recoverPending() {
+    for (const job of listJobs()) {
+      const handler = Object.hasOwn(handlers, job.handler) ? handlers[job.handler] : undefined;
+      if (typeof handler?.recoverCost !== 'function') continue;
+      for (const event of job.events) {
+        if (!terminal.has(event.type) || !event.pendingSettlement || event.pendingSettlement.recover === undefined) continue;
+        let cost;
+        try {
+          cost = handler.recoverCost(event.pendingSettlement.recover);
+        } catch {
+          continue; // 找回失败：保留待补账，下次读账再试
+        }
+        if (cost !== undefined) settleLate(job.id, event.attempt, { cost });
+      }
+    }
+  }
+
   function finish(job, status, details, usage, gen) {
     if (gen) {
       withGenLock(gen, locked => finishLocked(job, status, details, usage, locked));
@@ -329,19 +435,26 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         transition(job, 'running');
         saveGen(job, currentGen);
         const startedAt = performance.now();
-        const outcome = await executeAttempt(job, handler, lease.signal, currentGen);
-        const usage = { cost: outcome.cost, ledgerError: outcome.ledgerError, startedAt };
+        const outcome = await settleWithin(executeAttempt(job, handler, lease.signal, currentGen), lease.signal);
+        const usage = { cost: outcome.cost, ledgerError: outcome.ledgerError, startedAt, costPending: outcome.costPending };
+        const attempt = job.attempt;
+        const late = () => {
+          if (outcome.costPending) watchLate(job.id, attempt, outcome.late ? outcome.late.then(lateReport) : outcome.lateCost);
+        };
         if (signal.aborted) {
           finish(job, 'canceled', { reason: 'canceled' }, usage, currentGen);
+          late();
           return job;
         }
         if (lease.signal.reason !== 'preempted') {
           if (outcome.error !== undefined) job.error = outcome.error;
           if (outcome.result !== undefined) job.result = outcome.result;
           finish(job, outcome.status, undefined, usage, currentGen);
+          late();
           return job;
         }
         finish(job, 'stopped', { reason: 'preempted' }, usage, currentGen);
+        late();
         const nextGen = withGenLock(currentGen, locked => {
           const claimedNext = claimUnderLock(job, job.attempt + 1, locked);
           nextAttempt(job);
@@ -361,11 +474,37 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
     }
   }
 
-  async function executeAttempt(job, handler, signal, gen) {
+  // 停止信号之后最多等 settleGraceMs；等满了交回待补账，执行器最终的结局留在 late 里，之后的步骤不再改作业记录。
+  function settleWithin(attemptPromise, signal) {
+    const { promise, detach } = attemptPromise;
+    return new Promise(resolve => {
+      let timer;
+      const onAbort = () => {
+        timer = setTimeout(() => {
+          detach();
+          resolve({ status: 'failed', costPending: {}, late: promise });
+        }, settleGraceMs);
+      };
+      promise.then(outcome => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        resolve(outcome);
+      });
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  function executeAttempt(job, handler, signal, gen) {
+    const state = { detached: false };
+    return { promise: runAttempt(job, handler, signal, gen, state), detach: () => { state.detached = true; } };
+  }
+
+  async function runAttempt(job, handler, signal, gen, state) {
     const pending = new Set();
     let acceptingSteps = true;
     async function measure(name, run) {
-      if (!acceptingSteps) throw new Error('作业执行器已经返回。');
+      if (!acceptingSteps || state.detached) throw new Error('作业执行器已经返回。');
       signal.throwIfAborted();
       if (typeof name !== 'string' || !name || typeof run !== 'function') throw new TypeError('步骤需要名称和执行函数。');
       const entry = { name, attempt: job.attempt, startEvent: addEvent(job, 'step-start', { name }) };
@@ -379,7 +518,12 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         let result;
         try {
           result = await run();
-          signal.throwIfAborted();
+          if (signal.aborted) {
+            // 中止之后才拿到的结果不往下交，但它带的用量要跟着错误交回去结算。
+            if (!isPlainObject(result) || !['cost', 'costPending', 'lateCost'].some(key => Object.hasOwn(result, key))) signal.throwIfAborted();
+            const { cost, costPending, lateCost } = result;
+            throw Object.assign(new Error('作业已中止。', { cause: signal.reason }), { cost, costPending, lateCost });
+          }
         } catch (error) {
           try {
             const ended = clock();
@@ -397,10 +541,12 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         status = 'succeeded';
         return result;
       } finally {
-        entry.status = signal.aborted ? 'stopped' : status;
-        if (durationMs !== undefined) entry.durationMs = durationMs;
-        entry.endEvent = addEvent(job, 'step-end', { name, status: entry.status });
-        saveGen(job, gen);
+        if (!state.detached) {
+          entry.status = signal.aborted ? 'stopped' : status;
+          if (durationMs !== undefined) entry.durationMs = durationMs;
+          entry.endEvent = addEvent(job, 'step-end', { name, status: entry.status });
+          saveGen(job, gen);
+        }
       }
     }
     function step(name, run) {
@@ -421,6 +567,10 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
           return workspace.resolve(`${path.relative(workspace.root, snapshot.dir).split(path.sep).join('/')}/${relative}`);
         },
         intermediateDir });
+      if (isPlainObject(result) && Object.hasOwn(result, 'costPending')) {
+        const { cost, costPending, lateCost, ...rest } = result;
+        return { status: 'succeeded', result: jsonValue(rest), costPending: isPlainObject(costPending) ? costPending : {}, lateCost };
+      }
       if (isPlainObject(result) && Object.hasOwn(result, 'cost')) {
         const { cost, ...rest } = result;
         const saved = jsonValue(rest);
@@ -433,6 +583,9 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
       }
       return { status: 'succeeded', ...(result !== undefined && { result: jsonValue(result) }) };
     } catch (error) {
+      if (isPlainObject(error?.costPending)) {
+        return { status: 'failed', error: message(error), costPending: error.costPending, lateCost: error.lateCost };
+      }
       return { status: 'failed', error: message(error), cost: error?.cost };
     } finally {
       acceptingSteps = false;
@@ -550,6 +703,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
 
   function reconcileLedger(options) {
     const file = ledgerFile();
+    recoverPending();
     const jobs = listJobs();
     const rows = readJobLedger(file, options);
     const keys = new Set(rows.filter(row => !row.legacyApiRow).map(row => `${row.jobId}/${row.attempt}`));

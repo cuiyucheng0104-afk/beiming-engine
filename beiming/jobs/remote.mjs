@@ -656,6 +656,42 @@ async function runInjected(runner, plan, { signal, timeoutMs, reportGraceMs }) {
   }
 }
 
+const RECOVER_KIND = 'remote-run-record';
+
+// 读运行记录：读不到（还没取回、正写一半）交回 undefined，之后可能读得到；提交号或 runId 对不上交回 null，那不是这一轮的记录。
+function readRunRecord(file, commit) {
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return undefined;
+  }
+  return checkRunRecord(parsed, commit) ? parsed : null;
+}
+
+function checkRunRecord(record, commit) {
+  return isPlainObject(record) && record.sha === commit &&
+    (record.runId === undefined || isValidRunIdForCommit(record.runId, commit));
+}
+
+// 停下之后的回报：信封指向的运行记录读得到就从它取用量；路径知道、文件还读不到就交回找回标识，由队列标成待补账。
+function stoppedReport(raw, { commit, cwd, elapsedMs, baseCost }) {
+  const obj = isPlainObject(raw) ? raw : null;
+  const envelope = typeof obj?.stdout === 'string' ? parseJsonEnvelope(obj.stdout) : obj;
+  let manifest = checkRunRecord(obj?.manifest, commit) ? obj.manifest : null;
+  const rawPath = obj?.manifestPath ?? obj?.runJson ?? envelope?.runJson ?? null;
+  if (!manifest && obj?.manifest === undefined && typeof rawPath === 'string' && rawPath) {
+    const manifestPath = path.resolve(cwd, rawPath);
+    manifest = readRunRecord(manifestPath, commit);
+    if (manifest === undefined) return { recover: { kind: RECOVER_KIND, manifestPath, commit, elapsedMs } };
+  }
+  return { cost: extractRemoteCost(obj, manifest, envelope, elapsedMs, baseCost) };
+}
+
+function pendingOrCost(report) {
+  return report.recover ? { costPending: { recover: report.recover } } : { cost: report.cost };
+}
+
 function stopError(stopped, details) {
   return stopped === 'timeout'
     ? codedError('remote.timeout', '远程派发超时并已终止。', { exitCode: 124, ...details })
@@ -796,7 +832,17 @@ export async function dispatchRemoteJob(spec, options = {}) {
   if (runner) {
     const ran = await runInjected(runner, plan, { signal, timeoutMs, reportGraceMs });
     stopped = ran.stopped;
-    if (ran.pending) throw stopError(stopped, { cost: extractRemoteCost(null, null, null, Math.max(0, performance.now() - startedAt), baseCost) });
+    if (ran.pending) {
+      // 宽限期内没回报：交给队列标成待补账；执行函数最终的结局到了再由 lateCost 补上（只在本进程有效）。
+      const lateCost = ran.pending.then(outcome => {
+        const ctx = { commit: plan.commit, cwd, elapsedMs: Math.max(0, performance.now() - startedAt), baseCost };
+        if (outcome.error === undefined) return stoppedReport(outcome.raw, ctx);
+        const { error } = outcome;
+        if (isPlainObject(error?.costPending)) return error.costPending.recover ? { recover: error.costPending.recover } : undefined;
+        return { cost: isPlainObject(error?.cost) ? error.cost : extractRemoteCost(null, null, null, ctx.elapsedMs, baseCost) };
+      }).catch(() => undefined);
+      throw stopError(stopped, { costPending: {}, lateCost });
+    }
     if (ran.error !== undefined) throw ran.error;
     raw = ran.raw;
   } else {
@@ -806,10 +852,8 @@ export async function dispatchRemoteJob(spec, options = {}) {
   const elapsedMs = Math.max(0, performance.now() - startedAt);
   const cleanup = typeof raw?.cleanup === 'string' && raw.cleanup !== 'complete' ? { cleanup: raw.cleanup } : {};
   // 中止或超时之后的「成功」不算数：退出码 0、执行函数正常返回也判已取消或已超时，用量照带。
-  if (stopped) {
-    const envelope = typeof raw?.stdout === 'string' ? parseJsonEnvelope(raw.stdout) : (isPlainObject(raw) ? raw : null);
-    throw stopError(stopped, { cost: extractRemoteCost(isPlainObject(raw) ? raw : null, null, envelope, elapsedMs, baseCost), ...cleanup });
-  }
+  const reportContext = { commit: plan.commit, cwd, elapsedMs, baseCost };
+  if (stopped) throw stopError(stopped, { ...pendingOrCost(stoppedReport(raw, reportContext)), ...cleanup });
 
   if (!isPlainObject(raw)) {
     throw codedError('remote.bad-response', '远程执行器没有返回有效的结果对象。', {
@@ -839,7 +883,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
       throw codedError('remote.signaled', `远程派发子进程被信号 ${raw.signal} 终止。`, {
         exitCode: sigCode,
         signal: raw.signal,
-        cost: extractRemoteCost(raw, null, envelope, elapsedMs, baseCost),
+        ...pendingOrCost(stoppedReport(raw, reportContext)),
       });
     }
     if (!envelope) {
@@ -862,7 +906,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
       throw codedError('remote.signaled', `远程派发被信号 ${raw.signal} 终止。`, {
         exitCode: sigCode,
         signal: raw.signal,
-        cost: extractRemoteCost(raw, null, envelope, elapsedMs, baseCost),
+        ...pendingOrCost(stoppedReport(raw, reportContext)),
       });
     }
   }
@@ -1078,6 +1122,7 @@ export function createRemoteJobHandler(options = {}) {
     shell,
     root,
     dest,
+    reportGraceMs,
   } = options;
 
   checkBoolean(verify, 'verify');
@@ -1087,7 +1132,7 @@ export function createRemoteJobHandler(options = {}) {
     throw badArgument('createRemoteJobHandler 需要提供 runner 函数或显式的 cliPath。');
   }
 
-  return async function remoteJobHandler({ job, signal, step } = {}) {
+  async function remoteJobHandler({ job, signal, step } = {}) {
     signal?.throwIfAborted();
     if (!isPlainObject(job?.payload)) {
       throw badArgument('远程作业的 payload 必须是普通对象。');
@@ -1120,8 +1165,19 @@ export function createRemoteJobHandler(options = {}) {
       timeoutMs,
       verify,
       artifactRoot,
+      ...(reportGraceMs !== undefined && { reportGraceMs }),
     });
 
     return typeof step === 'function' ? step('remote-dispatch', run) : run();
+  }
+  // 重启后补账：队列把待补账事件里落盘的找回标识交回来，运行记录读得到就交回用量，还读不到交回 undefined。
+  remoteJobHandler.recoverCost = recover => {
+    if (!isPlainObject(recover) || recover.kind !== RECOVER_KIND || typeof recover.manifestPath !== 'string' ||
+        !path.isAbsolute(recover.manifestPath) || typeof recover.commit !== 'string' || !COMMIT_SHA.test(recover.commit)) {
+      return undefined;
+    }
+    const manifest = readRunRecord(recover.manifestPath, recover.commit);
+    return manifest ? extractRemoteCost(null, manifest, null, recover.elapsedMs, undefined) : undefined;
   };
+  return remoteJobHandler;
 }
