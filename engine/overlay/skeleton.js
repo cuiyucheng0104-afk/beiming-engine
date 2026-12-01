@@ -514,15 +514,17 @@ export function alignMediansToMask(medians, inside, W, H, {
       let px = tx0 + u * tw;
       let py = ty0 + v * th;
       // 沿距离变换梯度把中线轻推向当前字体的真实笔画脊线中心
-      for (let step = 0; step < snapSteps; step++) {
-        const ix = clamp(Math.round(px), 1, W - 2);
-        const iy = clamp(Math.round(py), 1, H - 2);
-        const gx = (dt[iy * W + (ix + 1)] - dt[iy * W + (ix - 1)]) * 0.5;
-        const gy = (dt[(iy + 1) * W + ix] - dt[(iy - 1) * W + ix]) * 0.5;
-        const gm = Math.hypot(gx, gy);
-        if (gm < 1e-3) break;
-        px = clamp(px + (gx / gm) * 0.85, 0, W - 1);
-        py = clamp(py + (gy / gm) * 0.85, 0, H - 1);
+      if (W >= 3 && H >= 3) {
+        for (let step = 0; step < snapSteps; step++) {
+          const ix = clamp(Math.round(px), 1, W - 2);
+          const iy = clamp(Math.round(py), 1, H - 2);
+          const gx = (dt[iy * W + (ix + 1)] - dt[iy * W + (ix - 1)]) * 0.5;
+          const gy = (dt[(iy + 1) * W + ix] - dt[(iy - 1) * W + ix]) * 0.5;
+          const gm = Math.hypot(gx, gy);
+          if (gm < 1e-3) break;
+          px = clamp(px + (gx / gm) * 0.85, 0, W - 1);
+          py = clamp(py + (gy / gm) * 0.85, 0, H - 1);
+        }
       }
       return [
         +((px + 0.5 - halfW) / emSize).toFixed(4),

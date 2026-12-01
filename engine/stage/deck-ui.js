@@ -108,7 +108,7 @@ export function createDeckUI(deck, audio, theme = {}) {
     const list = audio?.getStemsState?.() ?? [];
     if (list.length === stemCount) return;
     stemCount = list.length;
-    if (!list.length) { el.stems.replaceChildren(); return; }
+    if (!list.length) { stemDom = []; el.stems.replaceChildren(); return; }
     stemDom = list.map(s => {
       const row = document.createElement('div'); row.className = 'stem';
       row.innerHTML = `<div class="nm"></div>`;
@@ -191,6 +191,6 @@ export function createDeckUI(deck, audio, theme = {}) {
 
   return {
     el: host, theme: T, notesFont: SANS, update, toggleOverview, toggleHelp, toggleMixer, showNotes, closePanels, toast,
-    dispose() { host.remove(); },
+    dispose() { clearTimeout(toastTimer); toastTimer = 0; host.remove(); },
   };
 }

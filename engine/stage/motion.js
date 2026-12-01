@@ -8,13 +8,19 @@ import * as THREE from 'three';
 import { clamp } from '../core/math.js';
 
 export function headingQuat(h, roll, out = new THREE.Quaternion()) {
-  const x = h.clone(), y = new THREE.Vector3(0, 1, 0).addScaledVector(x, -x.y).normalize(), z = new THREE.Vector3().crossVectors(x, y);
+  const x = h.clone();
+  const y = new THREE.Vector3(0, 1, 0).addScaledVector(x, -x.y);
+  if (y.lengthSq() < 1e-12) y.set(0, 0, 1).addScaledVector(x, -x.z);
+  y.normalize();
+  const z = new THREE.Vector3().crossVectors(x, y);
   out.setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z));
   return out.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), roll));
 }
 
 export function integratePath(p0, dirAt, speedAt, { t0 = 0, steps, fps = 24 }) {
-  const path = [p0];
+  if (!(Number.isInteger(steps) && steps >= 0)) throw new TypeError(`integratePath：steps 必须是非负整数，收到 ${JSON.stringify(steps)}`);
+  if (!(typeof fps === 'number' && Number.isFinite(fps) && fps > 0)) throw new TypeError(`integratePath：fps 必须是有限正数，收到 ${JSON.stringify(fps)}`);
+  const path = [p0.clone()];
   for (let k = 1; k <= steps; k++) { const ts = t0 + (k - 0.5) / fps; path.push(path[k - 1].clone().addScaledVector(dirAt(ts), speedAt(ts) / fps)); }
   return (t, out = new THREE.Vector3()) => {
     const k = clamp((t - t0) * fps, 0, steps), k0 = Math.floor(k), k1 = Math.min(steps, k0 + 1);
@@ -23,6 +29,7 @@ export function integratePath(p0, dirAt, speedAt, { t0 = 0, steps, fps = 24 }) {
 }
 
 export function bezierPoints(a, b, c, d, n) {
+  if (!(Number.isInteger(n) && n >= 1)) throw new TypeError(`bezierPoints：n 必须是正整数，收到 ${JSON.stringify(n)}`);
   const pts = [];
   for (let i = 0; i <= n; i++) {
     const u = i / n, wa = (1 - u) ** 3, wb = 3 * (1 - u) ** 2 * u, wc = 3 * (1 - u) * u * u, wd = u ** 3;

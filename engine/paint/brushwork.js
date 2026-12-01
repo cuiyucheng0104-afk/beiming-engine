@@ -43,6 +43,12 @@ function unitTangent(P, i, at = p => p) {
 export function dryRuns(spine, { size = 8, dry = 0, dryFrom = 0.35, bristles = 24, seed = 0, noise }) {
   const N = Math.max(4, Math.round(bristles)), out = [];
   if (!(dry > 0) || spine.length < 2) return out;
+  if (!(typeof size === 'number' && Number.isFinite(size) && size > 0)) {
+    throw new TypeError(`dryRuns：size 必须是有限正数，收到 ${JSON.stringify(size)}`);
+  }
+  if (typeof noise !== 'function') {
+    throw new TypeError('dryRuns：dry > 0 时需要噪声函数 noise');
+  }
   const total = spine[spine.length - 1].s || 1, from = clamp(dryFrom);
   for (let k = 0; k < N; k++) {
     const h1 = hashi(k * 131 + seed * 977), h2 = hashi(k * 71 + 13 + seed * 31), h3 = hashi(k * 29 + 7 + seed * 53);

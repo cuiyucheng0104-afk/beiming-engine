@@ -80,8 +80,9 @@ export function createOverlay(theme) {
     O.out.push(r);
   };
   O.collect = fn => {
-    const out = []; O.draw = false; O.out = out;
-    try { fn(); } finally { O.draw = true; O.out = null; }
+    const out = [], prevDraw = O.draw, prevOut = O.out;
+    O.draw = false; O.out = out;
+    try { fn(); } finally { O.draw = prevDraw; O.out = prevOut; }
     return out;
   };
   return O;

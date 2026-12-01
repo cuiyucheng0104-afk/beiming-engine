@@ -62,6 +62,9 @@ export function chamfer(inside, W, H) {
 }
 
 export function buildBrushGlyph(ch, { font, size: F, strokes, span, dry = [], dryScale = 1, gap = 0.012, hold = 0.14 }) {
+  if (!Array.isArray(strokes) || !strokes.length) {
+    throw new TypeError('buildBrushGlyph：strokes 必须是非空笔画数组');
+  }
   if (typeof document !== 'undefined' && document.fonts && !document.fonts.check(font, ch))
     throw new Error(`buildBrushGlyph：字体还没加载好（${font}，“${ch}”）；先等 loadFonts / document.fonts.load 完成再预计算字形`);
   const sks = strokes.map(P => catmullRom(P, 8));
@@ -90,22 +93,27 @@ export function buildBrushGlyph(ch, { font, size: F, strokes, span, dry = [], dr
     // 飞白：笔画收尾处，沿笔势方向出现几道断续的露白。垂直偏移归一到笔宽 [-1, 1]，按"笔毛"分道取值噪声
     const amt = (dry[k] || 0) * dryScale;
     if (amt > 0) {
-      const sk = sks[k], u = res[k][1] / sk.total, pv = res[k][2] * res[k][0] / Math.max(hw[k], 1e-3);
+      const sk = sks[k], u = sk.total > 0 ? res[k][1] / sk.total : 0, pv = res[k][2] * res[k][0] / Math.max(hw[k], 1e-3);
       const dr0 = amt * ss(seg(u, 0.5, 0.97)) * (0.65 + 0.35 * vnoise(res[k][1] * F / 26 + k * 3.1));
       const n = vnoise(pv * 4.6 + k * 7.3 + 11), thr = dr0 * 0.62;
       dr.push(Math.round(255 * ss(seg(n, thr - 0.07, thr + 0.07))));
     } else dr.push(255);
   }
   const n = sks.length, wts = sks.map(sk => sk.total + hold), sw = wts.reduce((a, b) => a + b, 0);
-  const avail = (span[1] - span[0]) - gap * (n - 1);
+  const totalSpan = Math.max(0, span[1] - span[0]);
+  const effGap = n > 1 && gap * (n - 1) >= totalSpan ? (totalSpan > 0 ? totalSpan * 0.25 / (n - 1) : 0) : gap;
+  const avail = Math.max(0, totalSpan - effGap * (n - 1));
   let tt = span[0];
-  const timing = sks.map((sk, i) => { const d = avail * wts[i] / sw, r = { L: sk.total, t0: tt, t1: tt + d }; tt += d + gap; return r; });
+  const timing = sks.map((sk, i) => { const d = sw > 0 ? avail * wts[i] / sw : avail / n, r = { L: sk.total, t0: tt, t1: tt + d }; tt += d + effGap; return r; });
   const out = document.createElement('canvas'); out.width = out.height = size;
   const octx = out.getContext('2d');
   return { size, idx: Int32Array.from(idx), k: Uint8Array.from(ks), s: Float32Array.from(sv), a: Uint8Array.from(al), dry: Uint8Array.from(dr), strokes: timing, out, octx, img: octx.createImageData(size, size) };
 }
 
 export function paintBrushGlyph(G, t, { edge = 0.035, rgb = [255, 252, 246] } = {}) {
+  if (!(typeof edge === 'number' && Number.isFinite(edge) && edge > 0)) {
+    throw new TypeError(`paintBrushGlyph：edge 必须是有限正数，收到 ${JSON.stringify(edge)}`);
+  }
   const d = G.img.data; d.fill(0);
   const front = G.strokes.map(st => t <= st.t0 ? -1 : t >= st.t1 ? st.L + 1 : st.L * ss((t - st.t0) / (st.t1 - st.t0)));
   let any = false;

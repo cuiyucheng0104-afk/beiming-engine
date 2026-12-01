@@ -77,6 +77,7 @@ export function deformPolygon(poly, { depth = 4, bleed = 12, weights = null, see
  * 生成多层湿叠水彩轮廓：内层紧实、外层洇散，供多层极低不透明度叠涂出自然水彩浓淡过渡。
  */
 export function wetPolygonLayers(poly, { layers = 14, bleed = 14, depth = 4, weights = null, seed = 1 } = {}) {
+  if (!Array.isArray(poly) || poly.length < 3) return [];
   const count = Math.max(1, layers | 0);
   const out = [];
   const baseRnd = mulberry(seed);
@@ -189,6 +190,12 @@ export function flowHatch(poly, field, {
   pressureTaper = true,
   seed = 1,
 } = {}) {
+  if (!(typeof spacing === 'number' && Number.isFinite(spacing) && spacing > 0)) {
+    throw new TypeError(`flowHatch：spacing 必须是有限正数，收到 ${JSON.stringify(spacing)}`);
+  }
+  if (!(typeof stepLen === 'number' && Number.isFinite(stepLen) && stepLen > 0)) {
+    throw new TypeError(`flowHatch：stepLen 必须是有限正数，收到 ${JSON.stringify(stepLen)}`);
+  }
   if (!Array.isArray(poly) || poly.length < 3) return [];
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const [x, y] of poly) {

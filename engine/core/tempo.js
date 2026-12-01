@@ -38,10 +38,22 @@ const fix = (x, digits) => (digits == null ? x : +x.toFixed(digits));
 const FRAME_EPS = 1e-6;
 
 export function createTempo(secs, { fps = 24, digits = 6 } = {}) {
-  if (!secs.length) throw new Error('createTempo：至少要一个段落');
-  const list = secs.map((s, i) => ({ ...s, t1: s.t1 ?? (i + 1 < secs.length ? secs[i + 1].t0 : Infinity) }));
-  const byId = Object.fromEntries(list.map(s => [s.id, s]));
-  const get = id => { const s = byId[id]; if (!s) throw new Error(`节拍表里没有段落 ${id}`); return s; };
+  if (!Array.isArray(secs) || !secs.length) throw new Error('createTempo：至少要一个段落');
+  if (!(typeof fps === 'number' && Number.isFinite(fps) && fps > 0)) {
+    throw new TypeError(`createTempo：fps 必须是有限正数，收到 ${JSON.stringify(fps)}`);
+  }
+  const list = secs.map((s, i) => {
+    if (!(typeof s?.bpm === 'number' && Number.isFinite(s.bpm) && s.bpm > 0)) {
+      throw new TypeError(`createTempo：第 ${i + 1} 段的 bpm 必须是有限正数，收到 ${JSON.stringify(s?.bpm)}`);
+    }
+    if (!(typeof s?.meter === 'number' && Number.isFinite(s.meter) && s.meter > 0)) {
+      throw new TypeError(`createTempo：第 ${i + 1} 段的 meter 必须是有限正数，收到 ${JSON.stringify(s?.meter)}`);
+    }
+    return { ...s, t1: s.t1 ?? (i + 1 < secs.length ? secs[i + 1].t0 : Infinity) };
+  });
+  const byId = Object.create(null);
+  for (const s of list) byId[s.id] = s;
+  const get = id => { const s = Object.hasOwn(byId, id) ? byId[id] : undefined; if (!s) throw new Error(`节拍表里没有段落 ${id}`); return s; };
 
   const beat = id => 60 / get(id).bpm;
   const bar = id => get(id).meter * 60 / get(id).bpm;
