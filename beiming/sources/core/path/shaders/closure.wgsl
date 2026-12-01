@@ -326,6 +326,22 @@ fn surface_shader_denoising_albedo(sd: ShadingPoint) -> vec3<f32> {
     return albedo;
 }
 
+// 降噪用的法线，照 Cycles 的 film/denoising_passes.h film_write_denoising_features_surface（不跟反射）：每个闭包的法线按它的
+// bsdf_albedo 的平均加权求和、除以权重之和，不再归一化。金属与电介质高光的闭包法线是拧过的 valid_reflection_N（着色法线让镜面
+// 反射落到几何面以下时往几何法线拉回来），漫反射是原来的 N，所以接了法线输入、法线背离视线时这里与着色法线不同。
+// 权重和是 0（没有闭包、反照率全 0）时取着色法线 n；上游顶替照旧取 n。
+fn surface_shader_denoising_normal(sd: ShadingPoint, n: vec3<f32>) -> vec3<f32> {
+    if (sd.closure[0].kind == CLOSURE_LEGACY) { return n; }
+    // （下标写成常数，理由同 surface_shader_bsdf_eval_mis）
+    var acc = vec3<f32>(0.0);
+    var sum = 0.0;
+    if (sd.num_closure > 0u) { let w = average(closure_albedo(sd.closure[0], sd.wi)); acc += sd.closure[0].N * w; sum += w; }
+    if (sd.num_closure > 1u) { let w = average(closure_albedo(sd.closure[1], sd.wi)); acc += sd.closure[1].N * w; sum += w; }
+    if (sd.num_closure > 2u) { let w = average(closure_albedo(sd.closure[2], sd.wi)); acc += sd.closure[2].N * w; sum += w; }
+    if (sd.num_closure > 3u) { let w = average(closure_albedo(sd.closure[3], sd.wi)); acc += sd.closure[3].N * w; sum += w; }
+    return select(n, acc / sum, sum > 0.0);
+}
+
 // 北冥：光路通道的三类表面颜色（film.wgsl 的 film_lp_colors），照 Cycles 的 integrator/surface_shader.h：漫反射类闭包、光泽类闭包、
 // 透射类闭包各自的 bsdf_albedo 之和（光泽只算反射，透射只算透射）。只在编译开关 light_passes 的变体里。
 // 漫反射与降噪用的反照率是同一个和（surface_shader_denoising_albedo，上游顶替取上游的底色）；移植的闭包里微表面只有反射，

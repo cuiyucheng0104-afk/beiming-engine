@@ -450,9 +450,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             first_t = hit.t;
             if (has(F_LISTS)) { lt_list_start(sd.P + mv.xyz); }
             // （降噪用的反照率：只发光的面取归一化的发光色，别的照 Cycles 取漫反射类闭包的反照率之和（closure.wgsl 的
-            // surface_shader_denoising_albedo）；法线取闭包用的法线，还是上游的口径。）
+            // surface_shader_denoising_albedo）；法线照 Cycles 取各闭包法线按反照率的加权平均（surface_shader_denoising_normal）。）
             albedo = select(surface_shader_denoising_albedo(sd), sd.emission / max(max(sd.emission.r, max(sd.emission.g, sd.emission.b)), 1e-6), sd.num_closure == 0u);
-            normal = inputs.N;
+            normal = surface_shader_denoising_normal(sd, inputs.N);
             // 北冥：光路通道的三类表面颜色（Cycles 的 surface_shader_diffuse、_glossy、_transmission 乘通量）
             @if(light_passes) film_lp_colors(state.throughput * surface_shader_diffuse(sd), state.throughput * surface_shader_glossy(sd), state.throughput * surface_shader_transmission(sd));
         }
