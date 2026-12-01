@@ -103,3 +103,17 @@ test('《北冥》底板清单：有清单级生成记录，列出的底板文�
   assert.ok(pv.record, '清单顶层要有生成来源记录');
   assert.ok(pv.plates.length > 0 && pv.plates.every(p => p.exists));
 });
+
+test('隐式标识：Label 只认 "1"、"2"、"3"，对象原型上的属性名不算合法取值', () => {
+  const tail = ',"ContentProducer":"a","ProduceID":"b"} 含 AI 生成画面';
+  for (const bad of ['"constructor"', '"toString"', '"__proto__"', '"hasOwnProperty"', '""', '1']) {
+    const p = parseImplicitLabel(`AIGC{"Label":${bad}${tail}`);
+    assert.equal(p.ok, false, `Label=${bad} 不该通过`);
+    assert.match(p.problems.join(), /Label/);
+  }
+  for (const good of ['1', '2', '3']) assert.equal(parseImplicitLabel(`AIGC{"Label":"${good}"${tail}`).ok, true);
+  for (const bad of ['constructor', 'toString', '__proto__', '']) {
+    assert.throws(() => implicitLabel({ producer: 'a', produceId: 'b', label: bad }), /Label/);
+    assert.throws(() => implicitLabel({ producer: 'a', produceId: 'b', kinds: [bad] }), /kinds/);
+  }
+});

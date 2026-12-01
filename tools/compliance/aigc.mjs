@@ -52,7 +52,7 @@ await runMain('compliance.aigc', async () => {
     if (rest.length) throw new UsageError(`label 不收位置参数：${rest.join(' ')}`);
     if (!values.id) throw new UsageError('label 要写 --id <作品>');
     const kinds = (values.kinds || 'visual').split(',').map(s => s.trim()).filter(Boolean);
-    const bad = kinds.filter(k => !EXPLICIT[k]);
+    const bad = kinds.filter(k => !Object.hasOwn(EXPLICIT, k));
     if (bad.length) throw new UsageError(`--kinds 不认识：${bad.join(',')}`, `可选：${Object.keys(EXPLICIT).join('、')}`);
     const opts = { producer: values.producer || '北冥引擎 Beiming Engine', produceId: values.run ? `${values.id}@${values.run}` : values.id, kinds, tools: values.tool || [] };
     const comment = implicitLabel(opts);

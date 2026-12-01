@@ -160,6 +160,7 @@ test('作品含 AI 生成内容时，残缺或不合规的 AIGC{…} 隐式标�
   const cases = [
     ['aigc-unclosed.mp4', 'AIGC{"Label":"1"'],
     ['aigc-bad-label.mp4', 'AIGC{"Label":"9","ContentProducer":"北冥引擎 Beiming Engine","ProduceID":"qa-delivery@r1"} 含 AI 生成画面'],
+    ['aigc-proto-label.mp4', 'AIGC{"Label":"constructor","ContentProducer":"北冥引擎 Beiming Engine","ProduceID":"qa-delivery@r1"} 含 AI 生成画面'],
     ['aigc-no-producer.mp4', 'AIGC{"Label":"1","ContentProducer":"","ProduceID":"qa-delivery@r1"} 含 AI 生成画面'],
     ['aigc-no-produce-id.mp4', 'AIGC{"Label":"1","ContentProducer":"北冥引擎 Beiming Engine","ProduceID":""} 含 AI 生成画面'],
     ['aigc-no-statement.mp4', 'AIGC{"Label":"1","ContentProducer":"北冥引擎 Beiming Engine","ProduceID":"qa-delivery@r1"}'],
