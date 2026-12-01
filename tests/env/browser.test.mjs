@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromeArgs, rendererArgs, classifyRenderer, resolveAngle, headlessShell, browsersDir } from '../../tools/env/lib/browser.mjs';
+import { chromeArgs as gpuChromeArgs, platformDefaultAngle, resolveAngle as gpuResolveAngle, validAngles } from '../../engine/render/lib/gpu.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const SPEC = JSON.parse(fs.readFileSync(path.join(ROOT, 'tools/env/spec.json'), 'utf8'));
@@ -35,11 +36,57 @@ test('classifyRenderer：软件渲染、核显、独显', () => {
   assert.equal(k(null), 'unknown');
 });
 
-test('resolveAngle：平台默认与渲染器一致；大小写或拼写不对判为不合法（渲染器会悄悄落到默认后端）', () => {
-  assert.deepEqual([resolveAngle(SPEC, {}, 'darwin').angle, resolveAngle(SPEC, {}, 'win32').angle, resolveAngle(SPEC, {}, 'linux').angle], ['metal', 'default', 'default']);
+test('resolveAngle：直接复用渲染器解析逻辑（去空白转小写、平台默认与合法清单一致、拼错判不合法）', () => {
+  assert.deepEqual([resolveAngle(SPEC, {}, 'darwin').angle, resolveAngle(SPEC, {}, 'win32').angle, resolveAngle(SPEC, {}, 'linux').angle], ['metal', 'vulkan', 'default']);
   assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: 'vulkan' }, 'win32').valid, true);
-  assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: 'Vulkan' }, 'win32').valid, false);
+  for (const raw of ['Vulkan', ' Vulkan ', '\tD3D11\n']) {
+    const env = { BEIMING_ANGLE: raw };
+    const got = resolveAngle(SPEC, env, 'win32');
+    const want = gpuResolveAngle(undefined, { platform: 'win32', env });
+    assert.equal(got.valid, true, `win32 上 BEIMING_ANGLE=${JSON.stringify(raw)} 应与渲染器一致判有效`);
+    assert.equal(got.angle, want.angle);
+    assert.equal(got.source, 'BEIMING_ANGLE');
+  }
+  assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: ' Vulkan ' }, 'darwin').valid, false);
   assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: 'vulcan' }, 'linux').valid, false);
+});
+
+test('resolveAngle：默认后端与合法清单按平台与 engine/render/lib/gpu.mjs 一致，跨平台后端判不合法', () => {
+  for (const platform of ['darwin', 'win32', 'linux']) {
+    const def = resolveAngle(SPEC, {}, platform);
+    assert.equal(def.angle, platformDefaultAngle(platform), `${platform} 默认后端应与 gpu.mjs 一致`);
+    assert.equal(def.source, '平台默认');
+    assert.equal(def.valid, true);
+    assert.deepEqual(def.allowed, validAngles(platform), `${platform} 合法后端清单应与 gpu.mjs 一致`);
+    def.allowed.push('mutated');
+    assert.ok(!validAngles(platform).includes('mutated'), 'allowed 返回副本，不应污染 gpu.mjs 内部表');
+  }
+  // 空白环境变量回退平台默认
+  assert.deepEqual(
+    { angle: resolveAngle(SPEC, { BEIMING_ANGLE: '   ' }, 'win32').angle, source: resolveAngle(SPEC, { BEIMING_ANGLE: '   ' }, 'win32').source },
+    { angle: 'vulkan', source: '平台默认' },
+  );
+  // 按平台拒绝不可用的 ANGLE 后端
+  assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: 'vulkan' }, 'darwin').valid, false);
+  assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: 'd3d11' }, 'darwin').valid, false);
+  assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: 'metal' }, 'darwin').valid, true);
+  assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: 'metal' }, 'win32').valid, false);
+  assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: 'gles' }, 'win32').valid, false);
+  assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: 'd3d11' }, 'win32').valid, true);
+  assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: 'metal' }, 'linux').valid, false);
+  assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: 'd3d11' }, 'linux').valid, false);
+  assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: 'gles' }, 'linux').valid, true);
+});
+
+test('chromeArgs 与 rendererArgs：直接复用 engine/render/lib/gpu.mjs，回退路径也不维护独立副本', async () => {
+  assert.equal(chromeArgs, gpuChromeArgs, 'browser.mjs 应直接复用 gpu.mjs 的 chromeArgs');
+  assert.deepEqual(chromeArgs(), gpuChromeArgs());
+  const emptyRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-browser-fallback-'));
+  try {
+    const fallback = await rendererArgs(emptyRoot, 'vulkan');
+    assert.equal(fallback.source, 'engine/render/lib/gpu.mjs');
+    assert.deepEqual(fallback.args, gpuChromeArgs('vulkan'));
+  } finally { fs.rmSync(emptyRoot, { recursive: true, force: true }); }
 });
 
 test('headlessShell：按 Playwright 的目录约定判断装没装全（目录、INSTALLATION_COMPLETE、可执行文件）', () => {

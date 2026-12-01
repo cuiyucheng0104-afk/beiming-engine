@@ -190,3 +190,13 @@ export function shotsAt(film, fps) {
   return film.shots.map(s => ({ id: s.id, in: Math.round(s.in * k), out: Math.round(s.out * k), implicit: !!s.implicit }));
 }
 export const cutsOf = shots => shots.slice(1).map(s => s.in);
+
+// 渲染后端选择（build / plan / session / deliver 共用，让耗时、磁盘、GPU 检查与实际出片路径一致）：
+//   b → 'native'；d → 'pathtrace'；
+//   a / c → 显式 --renderer（'page' | 'offscreen'）优先；未指定时 backend === 'webgpu' 默认 'offscreen'，其余 'page'。
+export function resolveRenderer(film, explicit = undefined) {
+  if (film.route === 'b') return 'native';
+  if (film.route === 'd') return 'pathtrace';
+  if (explicit === 'page' || explicit === 'offscreen') return explicit;
+  return film.backend === 'webgpu' ? 'offscreen' : 'page';
+}

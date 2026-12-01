@@ -56,7 +56,7 @@ const PREFIX = { 1: 'failure', 2: 'usage', 3: 'env', 4: 'contract', 5: 'busy', 1
 export class Fail extends CliError {
   constructor(exitCode, message, hint = null, name = 'c-runtime') {
     const p = PREFIX[exitCode] ?? 'failure';
-    super(/\.|^timeout$/.test(p) ? p : `${p}.${name}`, message, { hint: hint || null, exitCode });
+    super(p.includes('.') ? p : `${p}.${name}`, message, { hint: hint || null, exitCode });
   }
 }
 

@@ -1,6 +1,6 @@
 {
  "format": "comp-view-chain-lock/0.1",
- "about": "agx-mhc 的算子链（view-chain.mjs）：显示 sRGB、视图 AgX、外观 AgX - Medium High Contrast，照 Blender 自带色彩配置的 OCIO 处理器（默认优化之后）的算子次序。chain 的次序就是作用次序，from 是算子文件在 Blender 安装里 <版本>/ 下的来源：.cube 原样复制，.json 是从 config.ocio 的处理器取出的那一段算子参数，每个数取 10 位有效数字（不同处理器架构上 OCIO 合并矩阵的末位不同，取整后字节相同）。算子文件和 Blender 的色彩配置都不进仓库、不分发，只按 sha256 钉住：派生出来的目录里多一个、少一个或对不上都拒绝。blender 一栏记核过的 Blender 版本和它的 config.ocio 的 sha256（只作记录，核的是 chain）。",
+ "about": "agx-mhc 的算子链（view-chain.mjs）：显示 sRGB、视图 AgX、外观 AgX - Medium High Contrast，照 Blender 自带色彩配置的 OCIO 处理器（默认优化之后）的算子次序。chain 的次序就是作用次序，from 是算子文件在 Blender 安装里 <版本>/ 下的来源：.cube 复制时把 CR LF 规整成 LF（Windows 官方安装包自带的是 CRLF，规整后与其他平台逐字节相同），.json 是从 config.ocio 的处理器取出的那一段算子参数，每个数取 10 位有效数字（不同处理器架构上 OCIO 合并矩阵的末位不同，取整后字节相同）。算子文件和 Blender 的色彩配置都不进仓库、不分发，只按 sha256 钉住：派生出来的目录里多一个、少一个或对不上都拒绝。blender 一栏记核过的 Blender 版本和它的 config.ocio 的 sha256（同样按规整成 LF 后的字节算；只作记录，核的是 chain）。",
  "name": "agx-mhc",
  "display": "sRGB",
  "view": "AgX",

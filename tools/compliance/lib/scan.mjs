@@ -6,14 +6,16 @@
 //   RULES：全部规则 { id, title, hint, kind }
 //   scanRepository({ root, staged, only, now, allowlistPath, strict }) → { findings, suppressed, stats, waivers }
 //     strict：pending 类豁免（等别的包修的真问题）一律不生效，用来看真实欠账。
-//     同一进程里同样的参数只扫一次（规范检查的各条 comp 规则共用一次扫描结果）。
+//     同一进程里参数、允许清单与仓库/暂存区状态未变化时复用扫描结果（规范检查的各条 comp 规则共用一次扫描），
+//     允许清单或暂存区/工作区内容变化时缓存自动失效。
 //   resolveRuleIds(list) → 规范化的规则 id（允许省略 comp. 前缀），未知 id 抛错。
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { listFiles, readEntry, zoneOf, lineIndex, gitLines } from './repo.mjs';
+import { listFiles, readEntry, repoStamp, zoneOf, lineIndex, gitLines } from './repo.mjs';
 import { CONTENT_RULES, NAME_RULE, checkFileName, isPersonalEmail, isUnlinkedNoreply, maskEmail } from './patterns.mjs';
 import { findDerived, isCode, provenanceHeaderProblems, PROVENANCE_TAG } from './provenance.mjs';
 import { reuseReport } from './reuse.mjs';
@@ -21,7 +23,7 @@ import { loadAllowlist, applyAllowlist } from './allowlist.mjs';
 import { rightsReport } from './rights.mjs';
 import { docClaims, platesProvenance } from './aigc.mjs';
 import { publicCardLeakCodes } from './card-private.mjs';
-import { UsageError } from './cli.mjs';
+import { UsageError, EnvError } from './cli.mjs';
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 export const DEFAULT_ALLOWLIST = 'tools/compliance/allowlist.json';
@@ -60,16 +62,40 @@ export function resolveRuleIds(list) {
 
 const cache = new Map();
 
-export function scanRepository({ root = REPO_ROOT, staged = false, only = null, now = Date.now(), allowlistPath = DEFAULT_ALLOWLIST, strict = false } = {}) {
+function allowlistStamp(file) {
+  if (!file) return 'none';
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile()) return `not-file:${st.mode}`;
+    const buf = fs.readFileSync(file);
+    return `file:${buf.length}:${createHash('sha256').update(buf).digest('hex')}`;
+  } catch (e) {
+    return `missing:${e?.code || 'err'}`;
+  }
+}
+
+export function scanRepository({ root = REPO_ROOT, staged = false, only = null, now, allowlistPath = DEFAULT_ALLOWLIST, strict = false } = {}) {
   root = path.resolve(root);
-  const key = JSON.stringify({ root, staged, only, allowlistPath, strict });
-  if (cache.has(key)) return cache.get(key);
+  staged = Boolean(staged);
+  strict = Boolean(strict);
+  const hasNow = now !== undefined;
+  const nowValue = hasNow ? now : Date.now();
+  const nowKey = hasNow
+    ? (nowValue instanceof Date ? nowValue.getTime() : nowValue)
+    : `default:${new Date(nowValue).toISOString().slice(0, 10)}`;
+  const resolvedAllowlist = allowlistPath ? path.resolve(root, allowlistPath) : null;
+  const repoState = repoStamp(root, { staged });
+  const stamp = repoState === null ? null : `${repoState}|${allowlistStamp(resolvedAllowlist)}`;
+  const key = JSON.stringify({ root, staged, only, now: nowKey, allowlistPath, strict });
+  const cached = cache.get(key);
+  if (cached && stamp !== null && cached.stamp === stamp) return cached.result;
+  if (cached) cache.delete(key);
   const want = id => !only || only.includes(id);
   const { files, source } = listFiles(root, { staged });
   const texts = new Map();
   const read = rel => {
     if (texts.has(rel)) return texts.get(rel);
-    const e = readEntry(root, rel, { staged, stagedList: staged ? files : null });
+    const e = readEntry(root, rel, { staged, stagedList: staged ? files : null, stagedStamp: staged ? repoState : null });
     texts.set(rel, e);
     return e;
   };
@@ -99,7 +125,7 @@ export function scanRepository({ root = REPO_ROOT, staged = false, only = null, 
     if (e.text == null) { if (e.binary) stats.binaryFiles++; else stats.skipped++; continue; }
     stats.textFiles++;
     const lineOf = lineIndex(e.text);
-    const hits = contentRules.map(r => ({ r, hs: r.scan(e.text, rel, { now }) }));
+    const hits = contentRules.map(r => ({ r, hs: r.scan(e.text, rel, { now: nowValue }) }));
     // 签名链接里的 AccessKeyId 只按「签名链接」报一次，不再按「密钥」重复报。
     const urlSpans = (hits.find(x => x.r.id === 'comp.signed-urls') || { hs: [] }).hs.map(h => [h.index, h.index + h.length]);
     for (const { r, hs } of hits) {
@@ -225,9 +251,12 @@ export function scanRepository({ root = REPO_ROOT, staged = false, only = null, 
   }
 
   // 8) 允许清单
-  const list = loadAllowlist(allowlistPath && path.resolve(root, allowlistPath));
+  const list = loadAllowlist(resolvedAllowlist);
+  if (list.missing && allowlistPath && allowlistPath !== DEFAULT_ALLOWLIST) {
+    throw new EnvError(`找不到允许清单：${allowlistPath}`, '检查允许清单路径，或传入 allowlistPath: null 不用允许清单');
+  }
   const problems = list.problems.map(p => ({ rule: ALLOWLIST.id, level: p.level, zone: 'tree', blocking: p.level === 'error', file: allowlistPath, line: null, message: p.message, hint: p.hint }));
-  const { kept, suppressed, unused, expired } = applyAllowlist(findings, list, now, { strict });
+  const { kept, suppressed, unused, expired } = applyAllowlist(findings, list, nowValue, { strict });
   for (const e of expired) problems.push({ rule: ALLOWLIST.id, level: 'error', zone: 'tree', blocking: true, file: allowlistPath, line: null,
     message: `允许清单第 ${e.index + 1} 条（${e.rule} ${e.path}）已于 ${e.expires} 过期，豁免失效`, hint: '问题修好了就删掉这条；还需要豁免就重新判定并改 expires' });
   // 「没有匹配的发现」只在全量扫描时有意义：只跑部分规则或只扫暂存区时，条目没匹配上是正常的
@@ -239,7 +268,7 @@ export function scanRepository({ root = REPO_ROOT, staged = false, only = null, 
   const pending = list.entries.filter(e => e.kind === 'pending').map(e => ({ entry: e.index + 1, rule: e.rule, path: e.path, owner: e.owner, expires: e.expires, ref: e.ref, hits: e.hits }));
   const waivers = { falsePositive: suppressed.filter(f => f.waiver !== 'pending').length, pending: suppressed.filter(f => f.waiver === 'pending').length, strict, pendingEntries: pending };
   const result = { root, findings: all, suppressed: suppressed.map(strip), stats, waivers };
-  cache.set(key, result);
+  if (stamp !== null) cache.set(key, { stamp, result });
   return result;
 }
 

@@ -100,6 +100,23 @@
         "targetLUFS": { "type": "number", "description": "混音目标；省略时取档位值，写了必须落在档位窗口内" },
         "truePeakDbTP": { "type": "number", "maximum": 0 },
         "erb": { "type": "object", "description": "拟音的 ERB 来源（engine/audio/erb_foley.py）；enabled 缺省 false", "properties": { "enabled": { "type": "boolean" }, "note": { "type": "string" } }, "additionalProperties": false },
+        "telemetry": { "type": "boolean", "description": "是否按需逐帧采集画面运动能量与角色遥测（events.mjs --telemetry → kinematics.json）；缺省 false" },
+        "telemetryScale": { "type": "number", "minimum": 1, "maximum": 32, "description": "画面遥测采样缩略除数（1–32，缺省 8）" },
+        "dialogue": { "type": "boolean", "description": "存在 dialogue.json 时是否自动构建对白产物（缺省 true，写 false 关闭）" },
+        "qa": {
+          "description": "前置声音 QA 门禁开关（缺省 true，写 false 跳过）或细项配置",
+          "oneOf": [
+            { "type": "boolean" },
+            {
+              "type": "object",
+              "properties": {
+                "strictMasking": { "type": "boolean", "description": "启用收紧掩蔽门限" },
+                "preciseWindow": { "type": "boolean", "description": "按事件时长与锚点取掩蔽测量窗" }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
         "note": { "type": "string" }
       },
       "additionalProperties": false
@@ -118,7 +135,7 @@
     },
     "aigc": {
       "type": "object", "required": ["contains"],
-      "properties": { "contains": { "type": "boolean" }, "kinds": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["visual", "voice", "music"] }, "description": "含哪类 AI 生成内容（visual 含 AI 生成画面、voice 配音为 AI 合成、music 配乐含 AI 生成），出片编排按它写片尾显式标识与 mp4 comment 隐式标识；contains 为 true 时缺省 [\"visual\"]" }, "note": { "type": "string", "description": "含 AI 生成内容时写明哪些部分、怎么生成、怎么整理（决策 D11）" }, "marking": {}, "sources": {} },
+      "properties": { "contains": { "type": "boolean" }, "kinds": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["visual", "voice", "music"] }, "description": "含哪类 AI 生成内容（visual 含 AI 生成画面、voice 配音为 AI 合成、music 配乐含 AI 生成），出片编排按它写片尾显式标识与 mp4 comment 隐式标识；contains 为 true 时缺省 [\"visual\"]" }, "tools": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 }, "description": "AI 生成工具名清单（如 [\"Midjourney V8\"]），出片编排写进 mp4 comment 隐式标识的人读说明" }, "note": { "type": "string", "description": "含 AI 生成内容时写明哪些部分、怎么生成、怎么整理（决策 D11）" }, "marking": {}, "sources": {} },
       "additionalProperties": false
     },
     "gates": {

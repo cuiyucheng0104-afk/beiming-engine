@@ -6,27 +6,35 @@
 //        onStdout(chunk) 给了就流式交出 stdout、不在内存里攒；超时抛 QaError('timeout', exit 124)
 //   requireFfmpeg(filters)                 版本与滤镜不满足时抛 QaError（exit 3），说明缺什么、怎么装
 import { QaError, EXIT } from './cli-kit.mjs';
-import { run, tool, tail, INSTALL_HINT } from '../../../engine/render/lib/qa-process.mjs';
-export { run, tool, tail };
+import { run, tail, INSTALL_HINT } from '../../../engine/render/lib/qa-process.mjs';
+import { ffmpegBins, parseVersion, parseList } from '../../env/lib/ffmpeg.mjs';
+export { run, tail };
+
+export const tool = name => {
+  const bins = ffmpegBins();
+  return Object.hasOwn(bins, name) ? bins[name] : name;
+};
 
 let info = null;
+let infoKey = null;
 export async function ffmpegInfo() {
-  if (info) return info;
-  const v = await run(tool('ffmpeg'), ['-hide_banner', '-version'], { timeoutMs: 30000 });
+  const ffmpegBin = tool('ffmpeg');
+  const ffprobeBin = tool('ffprobe');
+  const key = `${ffmpegBin}\0${ffprobeBin}`;
+  if (info && infoKey === key) return info;
+  const v = await run(ffmpegBin, ['-hide_banner', '-version'], { timeoutMs: 30000 });
   if (v.code !== 0) throw new QaError('env.ffmpeg-broken', `ffmpeg -version 失败：${tail(v.stderr)}`, { hint: INSTALL_HINT, exitCode: EXIT.ENV });
-  const first = v.stdout.toString('utf8').split(/\r?\n/)[0] || '';
-  const m = /version\s+n?(\d+)\.(\d+)(?:\.(\d+))?/i.exec(first);
-  const version = m ? `${m[1]}.${m[2]}${m[3] ? '.' + m[3] : ''}` : (first.split(/\s+/)[2] || 'unknown');
-  const major = m ? +m[1] : null;
-  const f = await run(tool('ffmpeg'), ['-hide_banner', '-filters'], { timeoutMs: 30000 });
-  const filters = new Set();
-  for (const line of f.stdout.toString('utf8').split(/\r?\n/)) {
-    const mm = /^\s*[A-Z.|]{2,3}\s+(\w+)\s/.exec(line);
-    if (mm) filters.add(mm[1]);
-  }
-  const p = await run(tool('ffprobe'), ['-hide_banner', '-version'], { timeoutMs: 30000 });
+  const versionOut = v.stdout.toString('utf8');
+  const first = versionOut.split(/\r?\n/)[0] || '';
+  const parsed = parseVersion(versionOut);
+  const version = parsed.version || (first.split(/\s+/)[2] || 'unknown');
+  const major = parsed.major;
+  const f = await run(ffmpegBin, ['-hide_banner', '-filters'], { timeoutMs: 30000 });
+  const filters = f.code === 0 ? parseList(f.stdout.toString('utf8')) : new Set();
+  const p = await run(ffprobeBin, ['-hide_banner', '-version'], { timeoutMs: 30000 });
   if (p.code !== 0) throw new QaError('env.ffprobe-broken', `ffprobe -version 失败：${tail(p.stderr)}`, { hint: INSTALL_HINT, exitCode: EXIT.ENV });
   info = { version, major, filters, banner: first };
+  infoKey = key;
   return info;
 }
 

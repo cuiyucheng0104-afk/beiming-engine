@@ -6,6 +6,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { scanRepository } from '../../tools/compliance/lib/scan.mjs';
+import { readEntry } from '../../tools/compliance/lib/repo.mjs';
 import { REPO, j, hasGit, mkRepo, git, rm, runCli, parseEnvelope, worktreeState } from './helpers.mjs';
 
 const CLIS = ['tools/compliance/scan.mjs', 'tools/compliance/rights-inventory.mjs', 'tools/compliance/signed-urls.mjs', 'tools/compliance/aigc.mjs'];
@@ -183,4 +185,220 @@ test('scan personal-email：D02 之后用个人邮箱的提交，没推送时阻
     assert.equal(after.code, 0, `推到远端之后只报告：${after.stdout}`);
     assert.ok(parseEnvelope(after.stdout).result.findings.some(f => f.rule === 'comp.personal-email' && f.blocking === false), '仍然报告（不阻断）');
   } finally { rm(repo); rm(bare); }
+});
+
+test('scanRepository：缓存键包含 now，同进程不同时间点不复用过期豁免与签名链接判定', { skip: !hasGit }, () => {
+  const token = j('gh', 'p_', 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5');
+  // 2026-11-15T12:00:00Z = 1794744000
+  const url = j('https://b.oss.aliyuncs.com/a.mp3?Expires=1794744000&OSS', 'AccessKeyId=', 'abc', '&Signature=xyz');
+  const allow = JSON.stringify({
+    schemaVersion: 1,
+    entries: [{
+      rule: 'comp.secrets',
+      path: 'src/a.js',
+      kind: 'pending',
+      reason: '测试定时豁免在过期前后重新计算',
+      owner: 'test',
+      added: '2026-11-01',
+      expires: '2026-12-31',
+      ref: 'test-ref',
+    }],
+  }, null, 2);
+  const dir = mkRepo({
+    'src/a.js': `const t = "${token}";\n`,
+    'docs/link.txt': `${url}\n`,
+    'allow.json': allow,
+  });
+  try {
+    const beforeExp = scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: 'allow.json', now: Date.parse('2026-12-01T00:00:00Z') });
+    assert.equal(beforeExp.findings.filter(f => f.blocking).length, 0, '过期前应豁免');
+    assert.equal(beforeExp.suppressed.length, 1);
+
+    const afterExp = scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: 'allow.json', now: Date.parse('2027-01-15T00:00:00Z') });
+    assert.ok(afterExp.findings.some(f => f.rule === 'comp.secrets' && f.blocking), '过期后同进程重扫不能复用旧豁免结果');
+    assert.ok(afterExp.findings.some(f => f.rule === 'comp.allowlist' && f.blocking), '过期后应报告允许清单条目过期');
+    assert.equal(afterExp.suppressed.length, 0);
+
+    const urlBefore = scanRepository({ root: dir, only: ['comp.signed-urls'], allowlistPath: null, now: Date.parse('2026-11-15T11:00:00Z') });
+    const urlAfter = scanRepository({ root: dir, only: ['comp.signed-urls'], allowlistPath: null, now: Date.parse('2026-11-15T13:00:00Z') });
+    assert.equal(urlBefore.findings[0].meta.expired, false, '签名链接过期前 expired 应为 false');
+    assert.equal(urlAfter.findings[0].meta.expired, true, '同一天内签名链接过期后 expired 应为 true');
+
+    // 不显式传 now 时仍共用同一天缓存，保证规范检查多规则复用一次扫描
+    const def1 = scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: null });
+    const def2 = scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: null });
+    assert.strictEqual(def1, def2, '默认调用应复用同进程缓存');
+  } finally { rm(dir); }
+});
+
+test('readEntry(staged)：分批读取多个暂存文件时按需补载，不误报 missing', { skip: !hasGit }, () => {
+  const dir = mkRepo({ 'a.txt': 'init\n' });
+  try {
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'alpha\n');
+    fs.writeFileSync(path.join(dir, 'b.txt'), 'beta\n');
+    fs.writeFileSync(path.join(dir, 'c.txt'), 'gamma\n');
+    git(dir, ['add', '--', 'a.txt', 'b.txt', 'c.txt']);
+
+    const first = readEntry(dir, 'a.txt', { staged: true });
+    assert.equal(first.text, 'alpha\n');
+    assert.equal(first.skipped, undefined);
+
+    const second = readEntry(dir, 'b.txt', { staged: true });
+    assert.equal(second.text, 'beta\n', '第二次按需读另一暂存文件不应误报 missing');
+    assert.equal(second.skipped, undefined);
+
+    const third = readEntry(dir, 'c.txt', { staged: true, stagedList: ['a.txt', 'c.txt'] });
+    assert.equal(third.text, 'gamma\n', '带不同 stagedList 分批读取不应误报 missing');
+
+    const outsideList = readEntry(dir, 'b.txt', { staged: true, stagedList: ['a.txt'] });
+    assert.equal(outsideList.text, 'beta\n');
+
+    const absent = readEntry(dir, 'nope.txt', { staged: true });
+    assert.equal(absent.text, null);
+    assert.equal(absent.skipped, 'missing');
+
+    // 同一进程内更新暂存区内容后应读到新版本
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'alpha-v2\n');
+    git(dir, ['add', '--', 'a.txt']);
+    const updated = readEntry(dir, 'a.txt', { staged: true });
+    assert.equal(updated.text, 'alpha-v2\n');
+  } finally { rm(dir); }
+});
+
+test('scan：显式传入不存在或非法的 --allowlist 时报错，默认无参和 none 不受影响', { skip: !hasGit }, () => {
+  const dir = mkRepo({ 'src/a.js': 'export const ok = 1;\n' });
+  try {
+    // 默认无参调用在缺少默认允许清单文件的临时仓库里仍照常通过
+    const def = runCli('tools/compliance/scan.mjs', ['--root', dir, '--only', 'secrets', '--json']);
+    assert.equal(def.code, 0, def.stdout + def.stderr);
+
+    // 显式 none 仍照常通过
+    const none = runCli('tools/compliance/scan.mjs', ['--root', dir, '--only', 'secrets', '--allowlist', 'none', '--json']);
+    assert.equal(none.code, 0, none.stdout + none.stderr);
+
+    // 显式传不存在的 --allowlist：报错退出 3，不能静默当空清单
+    const missing = runCli('tools/compliance/scan.mjs', ['--root', dir, '--only', 'secrets', '--allowlist', 'no-such-allowlist.json']);
+    assert.equal(missing.code, 3, `stdout=${missing.stdout} stderr=${missing.stderr}`);
+    assert.match(missing.stderr, /允许清单/);
+    assert.match(missing.stderr, /下一步/);
+
+    const missingJson = runCli('tools/compliance/scan.mjs', ['--root', dir, '--only', 'secrets', '--allowlist', 'no-such-allowlist.json', '--json']);
+    assert.equal(missingJson.code, 3, missingJson.stdout);
+    const env = parseEnvelope(missingJson.stdout);
+    assert.equal(env.ok, false);
+    assert.equal(env.exitCode, 3);
+    assert.equal(env.error.code, 'env');
+    assert.match(env.error.message, /no-such-allowlist\.json/);
+
+    // 显式传默认路径但目标仓库没有该文件：同样报错退出 3
+    const missingDefault = runCli('tools/compliance/scan.mjs', ['--root', dir, '--only', 'secrets', '--allowlist', 'tools/compliance/allowlist.json']);
+    assert.equal(missingDefault.code, 3);
+
+    // 显式传目录而非文件：报错退出 3
+    const isDir = runCli('tools/compliance/scan.mjs', ['--root', dir, '--only', 'secrets', '--allowlist', 'src']);
+    assert.equal(isDir.code, 3);
+
+    // 显式传空字符串：用法错误退出 2
+    const empty = runCli('tools/compliance/scan.mjs', ['--root', dir, '--only', 'secrets', '--allowlist', '']);
+    assert.equal(empty.code, 2);
+
+    // 直接调用 scanRepository 传不存在的自定义 allowlistPath 也报错
+    assert.throws(() => scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: 'no-such-allowlist.json' }), err => err.exitCode === 3);
+  } finally { rm(dir); }
+});
+
+test('scanRepository：同进程当天重新暂存、提交或修改允许清单后缓存失效，未变化时仍复用缓存', { skip: !hasGit }, () => {
+  const token = j('gh', 'p_', 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5');
+  const cleanSameLen = 'x'.repeat(token.length);
+  const dir = mkRepo({ 'src/a.js': 'export const ok = 1;\n' });
+  try {
+    // 1) staged 模式：重新暂存同长度修复、新增暂存文件、提交清空暂存区都会让缓存失效
+    fs.writeFileSync(path.join(dir, 'src/a.js'), `const t = "${token}";\n`);
+    git(dir, ['add', '--', 'src/a.js']);
+
+    const s1 = scanRepository({ root: dir, staged: true, only: ['comp.secrets'], allowlistPath: null });
+    assert.deepEqual(s1.findings.map(f => f.file), ['src/a.js'], '首次暂存违规文件应命中');
+    const s1Again = scanRepository({ root: dir, staged: true, only: ['comp.secrets'], allowlistPath: null });
+    assert.strictEqual(s1, s1Again, '暂存区与允许清单未变化时应继续复用缓存');
+
+    fs.writeFileSync(path.join(dir, 'src/a.js'), `const t = "${cleanSameLen}";\n`);
+    git(dir, ['add', '--', 'src/a.js']);
+    const s2 = scanRepository({ root: dir, staged: true, only: ['comp.secrets'], allowlistPath: null });
+    assert.equal(s2.findings.length, 0, '重新暂存修复后的同长度内容后不能返回旧报告');
+
+    fs.writeFileSync(path.join(dir, 'src/b.js'), `const k = "${token}";\n`);
+    git(dir, ['add', '--', 'src/b.js']);
+    const s3 = scanRepository({ root: dir, staged: true, only: ['comp.secrets'], allowlistPath: null });
+    assert.deepEqual(s3.findings.map(f => f.file), ['src/b.js'], '新增暂存违规文件后应重新扫描');
+
+    git(dir, ['commit', '-q', '-m', 'commit staged files']);
+    const s4 = scanRepository({ root: dir, staged: true, only: ['comp.secrets'], allowlistPath: null });
+    assert.equal(s4.findings.length, 0, '提交后暂存区为空，不能继续返回旧暂存报告');
+
+    // 2) 允许清单修改（含同长度原地改写）、删除与默认清单新建都会让缓存失效
+    const allowFile = path.join(dir, 'allow.json');
+    const makeAllow = targetPath => JSON.stringify({
+      schemaVersion: 1,
+      entries: targetPath ? [{
+        rule: 'comp.secrets',
+        path: targetPath,
+        kind: 'false-positive',
+        reason: '测试同进程修改允许清单后刷新扫描结果',
+        owner: 'test',
+        added: '2026-11-01',
+      }] : [],
+    }, null, 2);
+
+    fs.writeFileSync(allowFile, makeAllow(null));
+    const a1 = scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: 'allow.json' });
+    assert.deepEqual(a1.findings.filter(f => f.blocking).map(f => f.file), ['src/b.js']);
+    assert.equal(a1.suppressed.length, 0);
+
+    fs.writeFileSync(allowFile, makeAllow('src/b.js'));
+    const a2 = scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: 'allow.json' });
+    assert.equal(a2.findings.filter(f => f.blocking).length, 0, '修改允许清单新增豁免后不能返回旧报告');
+    assert.equal(a2.suppressed.length, 1);
+
+    // 同长度原地改写（src/b.js -> src/c.js），不依赖 mtime 精度也能失效
+    fs.writeFileSync(allowFile, makeAllow('src/c.js'));
+    const a3 = scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: 'allow.json' });
+    assert.deepEqual(a3.findings.filter(f => f.blocking).map(f => f.file), ['src/b.js'], '同长度改写允许清单后缓存必须失效');
+    assert.equal(a3.suppressed.length, 0);
+
+    // 删除自定义允许清单后不能返回旧报告，应按不存在报错
+    fs.unlinkSync(allowFile);
+    assert.throws(
+      () => scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: 'allow.json' }),
+      err => err.exitCode === 3,
+      '删除自定义允许清单后不能继续返回旧缓存',
+    );
+
+    // staged 模式下仅改允许清单（暂存区不动）也必须失效
+    fs.writeFileSync(path.join(dir, 'src/a.js'), `const t = "${token}";\n`);
+    git(dir, ['add', '--', 'src/a.js']);
+    fs.writeFileSync(allowFile, makeAllow(null));
+    const sa1 = scanRepository({ root: dir, staged: true, only: ['comp.secrets'], allowlistPath: 'allow.json' });
+    assert.deepEqual(sa1.findings.filter(f => f.blocking).map(f => f.file), ['src/a.js']);
+    fs.writeFileSync(allowFile, makeAllow('src/a.js'));
+    const sa2 = scanRepository({ root: dir, staged: true, only: ['comp.secrets'], allowlistPath: 'allow.json' });
+    assert.equal(sa2.findings.filter(f => f.blocking).length, 0, '暂存区不变但允许清单变化时不能返回旧报告');
+    assert.equal(sa2.suppressed.length, 1);
+
+    // 默认允许清单从无到有创建后也必须失效
+    const d1 = scanRepository({ root: dir, only: ['comp.secrets'] });
+    assert.equal(d1.findings.filter(f => f.blocking).length, 2);
+    const defaultAllow = path.join(dir, 'tools/compliance/allowlist.json');
+    fs.mkdirSync(path.dirname(defaultAllow), { recursive: true });
+    fs.writeFileSync(defaultAllow, makeAllow('src/*.js'));
+    const d2 = scanRepository({ root: dir, only: ['comp.secrets'] });
+    assert.equal(d2.findings.filter(f => f.blocking).length, 0, '新建默认允许清单后不能返回旧报告');
+    assert.equal(d2.suppressed.length, 2);
+
+    // 3) 非 staged 模式：工作区原地同长度修改已跟踪文件后缓存也应失效
+    const w1 = scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: null });
+    assert.deepEqual(w1.findings.map(f => f.file).sort(), ['src/a.js', 'src/b.js']);
+    fs.writeFileSync(path.join(dir, 'src/b.js'), `const k = "${cleanSameLen}";\n`);
+    const w2 = scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: null });
+    assert.deepEqual(w2.findings.map(f => f.file), ['src/a.js'], '修改工作区已跟踪文件后不能返回旧报告');
+  } finally { rm(dir); }
 });

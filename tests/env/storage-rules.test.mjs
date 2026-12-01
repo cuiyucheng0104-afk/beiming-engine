@@ -81,6 +81,73 @@ test('large-files.mjs 命令：违规时 exit 4，信封带违规清单', () => 
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('large-files.mjs --update：缺少白名单时 exit 2 且不创建空白名单', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-large-update-missing-'));
+  try {
+    git(dir, 'init', '-q');
+    fs.writeFileSync(path.join(dir, 'big.bin'), Buffer.alloc(SPEC.storage.largeFileBytes + 1, 4));
+    git(dir, 'add', 'big.bin');
+    const allowPath = path.join(dir, SPEC.storage.allowFile);
+    const r = spawnSync(process.execPath, [path.join(ROOT, 'tools/env/large-files.mjs'), '--update', '--root', dir, '--json'], { encoding: 'utf8' });
+    assert.equal(r.status, 2, `缺少白名单时 --update 应退出 2，实际 ${r.status}：${r.stdout}${r.stderr}`);
+    assert.equal(fs.existsSync(allowPath), false, '缺少白名单时不应静默写入空白名单');
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.ok, false);
+    assert.equal(j.exitCode, 2);
+    assert.equal(j.error.code, 'usage.missing-allow');
+    assert.ok(j.error.hint);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('large-files.mjs --update：白名单有语法错误时 exit 4 且拒绝覆写原文件', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-large-update-bad-'));
+  try {
+    git(dir, 'init', '-q');
+    const aBuf = Buffer.alloc(SPEC.storage.largeFileBytes + 1, 5);
+    const bBuf = Buffer.alloc(SPEC.storage.largeFileBytes + 2, 6);
+    fs.writeFileSync(path.join(dir, 'a.bin'), aBuf);
+    fs.writeFileSync(path.join(dir, 'b.bin'), bBuf);
+    git(dir, 'add', 'a.bin', 'b.bin');
+    const allowPath = path.join(dir, SPEC.storage.allowFile);
+    const before = formatAllow([{ path: 'a.bin', size: aBuf.length, sha256: sha(aBuf) }]) + 'not-a-valid-sha  1234  b.bin\n';
+    fs.writeFileSync(allowPath, before);
+    const r = spawnSync(process.execPath, [path.join(ROOT, 'tools/env/large-files.mjs'), '--update', '--root', dir, '--json'], { encoding: 'utf8' });
+    assert.equal(r.status, 4, `白名单有格式错误时 --update 应退出 4，实际 ${r.status}：${r.stdout}${r.stderr}`);
+    assert.equal(fs.readFileSync(allowPath, 'utf8'), before, '白名单有格式错误时不得覆写或丢行');
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.ok, false);
+    assert.equal(j.exitCode, 4);
+    assert.equal(j.error.code, 'contract.invalid-allow');
+    assert.match(j.error.message, /格式错误/);
+    assert.ok(j.error.hint);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('large-files.mjs --update：合法白名单正常刷新已登记文件的哈希与大小且不新增未登记文件', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-large-update-ok-'));
+  try {
+    git(dir, 'init', '-q');
+    const oldBuf = Buffer.alloc(SPEC.storage.largeFileBytes + 1, 7);
+    const unlistedBuf = Buffer.alloc(SPEC.storage.largeFileBytes + 3, 8);
+    fs.writeFileSync(path.join(dir, 'tracked.bin'), oldBuf);
+    fs.writeFileSync(path.join(dir, 'unlisted.bin'), unlistedBuf);
+    git(dir, 'add', 'tracked.bin', 'unlisted.bin');
+    const allowPath = path.join(dir, SPEC.storage.allowFile);
+    fs.writeFileSync(allowPath, formatAllow([{ path: 'tracked.bin', size: oldBuf.length, sha256: sha(oldBuf) }]));
+    const newBuf = Buffer.alloc(SPEC.storage.largeFileBytes + 17, 9);
+    fs.writeFileSync(path.join(dir, 'tracked.bin'), newBuf);
+    git(dir, 'add', 'tracked.bin');
+    const r = spawnSync(process.execPath, [path.join(ROOT, 'tools/env/large-files.mjs'), '--update', '--root', dir, '--json'], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.ok, true);
+    assert.deepEqual(j.entries, [{ path: 'tracked.bin', size: newBuf.length, sha256: sha(newBuf) }]);
+    const parsed = readAllow(dir, SPEC.storage.allowFile);
+    assert.deepEqual(parsed.errors, []);
+    assert.deepEqual(parsed.entries.map(e => ({ path: e.path, size: e.size, sha256: e.sha256 })), [{ path: 'tracked.bin', size: newBuf.length, sha256: sha(newBuf) }]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('env.python-lock：本仓库三文件协议通过；Dependabot 式 pin 清单与改 .in 不重生锁都是 error', async () => {
   const ok = await runRules(createContext(ROOT), { only: ['env.python-lock'] });
   assert.deepEqual(ok[0].findings.filter(f => f.level === 'error'), []);

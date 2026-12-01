@@ -76,11 +76,12 @@ const FIELDS = {
   event: ['id', 'frame', 'shot', 'end', 'audio', 'visual', 'domain', 'sync', 'beat', 'source', 'desc', 'note'],
   timeline: ['sections', 'beats', 'bars', 'meter', 'start', 'id', 'note'],
   tempo: ['id', 't0', 't1', 'bpm', 'meter', 'note'],
-  audio: ['mode', 'script', 'wav', 'cues', 'targetLUFS', 'truePeakDbTP', 'erb', 'note'],
+  audio: ['mode', 'script', 'wav', 'cues', 'targetLUFS', 'truePeakDbTP', 'erb', 'telemetry', 'telemetryScale', 'dialogue', 'qa', 'note'],
   audioErb: ['enabled', 'note'],
+  audioQa: ['strictMasking', 'preciseWindow'],
   style: ['id', 'version', 'preset', 'baseline', 'lock', 'note'],
   credit: ['what', 'owner', 'license', 'source', 'note'],
-  aigc: ['contains', 'kinds', 'note', 'marking', 'sources'],
+  aigc: ['contains', 'kinds', 'tools', 'note', 'marking', 'sources'],
   docs: ['brief', 'treatment', 'bible', 'styleLock', 'review'],
   mirror: ['of', 'paths', 'outDir', 'check', 'frozen', 'note'],
   native: ['entry', 'output', 'mux', 'images', 'models', 'sequences', 'audio', 'note'],
@@ -687,6 +688,27 @@ export function validateFilm(input, opts = {}) {
         if (a.erb.enabled !== undefined && typeof a.erb.enabled !== 'boolean') err('audio-erb-invalid', 'audio.erb.enabled', 'audio.erb.enabled 必须是 true / false');
       }
     }
+    if (a.telemetry !== undefined && typeof a.telemetry !== 'boolean') {
+      err('audio-telemetry-invalid', 'audio.telemetry', 'audio.telemetry 必须是 true / false');
+    }
+    if (a.telemetryScale !== undefined && !(finite(a.telemetryScale) && a.telemetryScale >= 1 && a.telemetryScale <= 32)) {
+      err('audio-telemetry-invalid', 'audio.telemetryScale', `audio.telemetryScale 必须是 1–32 之间的数字（默认 8），收到 ${JSON.stringify(a.telemetryScale)}`);
+    }
+    if (a.dialogue !== undefined && typeof a.dialogue !== 'boolean') {
+      err('audio-dialogue-invalid', 'audio.dialogue', 'audio.dialogue 必须是 true / false');
+    }
+    if (a.qa !== undefined) {
+      if (typeof a.qa === 'boolean') {
+        // true / false：开关前置声音 QA 门禁
+      } else if (isObj(a.qa)) {
+        known(a.qa, FIELDS.audioQa, 'audio.qa');
+        for (const k of FIELDS.audioQa) {
+          if (a.qa[k] !== undefined && typeof a.qa[k] !== 'boolean') err('audio-qa-invalid', `audio.qa.${k}`, `audio.qa.${k} 必须是 true / false`);
+        }
+      } else {
+        err('audio-qa-invalid', 'audio.qa', 'audio.qa 必须是 true / false，或配置对象 { strictMasking?, preciseWindow? }');
+      }
+    }
     if (a.mode === 'script' && route?.id === 'b' && f.native?.audio?.script && a.script !== f.native.audio.script) {
       err('audio-native-conflict', 'audio.script', `audio.script（${a.script}）与 native.audio.script（${f.native.audio.script}）不一致`, 'B 路线的声音写在 native.audio；film.audio 写 { "mode": "native" }');
     }
@@ -768,6 +790,11 @@ export function validateFilm(input, opts = {}) {
       if (!Array.isArray(f.aigc.kinds) || !f.aigc.kinds.length || f.aigc.kinds.some(k => !ks.includes(k)) || new Set(f.aigc.kinds).size !== f.aigc.kinds.length) {
         err('aigc-invalid', 'aigc.kinds', `kinds 是 ${ks.map(k => `${k}（${AIGC_KINDS[k]}）`).join('、')} 的非空、不重复子集`, '出片编排按它生成片尾显式标识与 mp4 comment 隐式标识（tools/compliance/lib/aigc.mjs）');
       } else if (f.aigc.contains === false) err('aigc-invalid', 'aigc.kinds', 'contains 为 false 时不能写 kinds');
+    }
+    if (f.aigc.tools !== undefined) {
+      if (!Array.isArray(f.aigc.tools) || !f.aigc.tools.length || !f.aigc.tools.every(isStr)) {
+        err('aigc-invalid', 'aigc.tools', 'tools 必须是非空字符串数组（如 ["Midjourney V8"]）', '出片编排把生成工具名写进 mp4 comment 隐式标识的人读说明');
+      } else if (f.aigc.contains === false) err('aigc-invalid', 'aigc.tools', 'contains 为 false 时不能写 tools');
     }
   }
 
@@ -1103,7 +1130,7 @@ export function loadFilm(target, opts = {}) {
     throw new FilmError('unreadable', `读取失败（${error.code ?? error.message}）：${file}`, { exitCode: 1 });
   }
   const result = validateFilm(r.value, { ...opts, filmDir });
-  const pathBase = isObj(r.value.mirror) && r.value.mirror.paths === 'repo' ? REPO_ROOT : filmDir;
+  const pathBase = isObj(r.value) && isObj(r.value.mirror) && r.value.mirror.paths === 'repo' ? REPO_ROOT : filmDir;
   return { ...result, raw: r.value, text: r.text, filmDir, file, pathBase };
 }
 

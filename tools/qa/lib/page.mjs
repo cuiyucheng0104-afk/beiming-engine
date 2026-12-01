@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { QaError, EXIT, onCleanup, withTimeout, usageError } from './cli-kit.mjs';
 import { checkRecordHash } from './probe.mjs';
+import { resolveAngle, chromeArgs as gpuChromeArgs, chromeExecutable } from '../../../engine/render/lib/gpu.mjs';
 
 export function readPageRecord(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
@@ -65,9 +66,14 @@ function serve(root, { shimThree = false } = {}) {
   });
 }
 
-function chromeArgs() {
-  const angle = process.env.BEIMING_ANGLE || (process.platform === 'darwin' ? 'metal' : 'default');
-  return [...(angle === 'default' ? [] : [`--use-angle=${angle}`]), '--enable-gpu', '--ignore-gpu-blocklist', '--font-render-hinting=none', '--force-color-profile=srgb'];
+function resolveLaunchArgs() {
+  let angle;
+  try {
+    ({ angle } = resolveAngle(null));
+  } catch (e) {
+    throw new QaError(e.code || 'usage.angle', e.message, { hint: e.hint ?? null, exitCode: EXIT.USAGE, cause: e });
+  }
+  return gpuChromeArgs(angle);
 }
 
 export async function openPage({ root, pageDir, width, height, fps, profileId, readyTimeoutMs = 120000, shimThree = false }) {
@@ -77,6 +83,7 @@ export async function openPage({ root, pageDir, width, height, fps, profileId, r
   }
   const relDir = path.relative(root, pageDir);
   if (relDir.startsWith('..') || path.isAbsolute(relDir)) throw new QaError('usage.bad-value', `页面目录 ${pageDir} 不在服务根 ${root} 之内`, { exitCode: EXIT.USAGE });
+  const launchArgs = resolveLaunchArgs();
   const server = await serve(root, { shimThree });
   const port = server.address().port;
   const origin = `http://127.0.0.1:${port}`;
@@ -88,7 +95,7 @@ export async function openPage({ root, pageDir, width, height, fps, profileId, r
   const unhook = onCleanup(close);
   try {
     try {
-      browser = await chromium.launch({ executablePath: process.env.BEIMING_CHROME || undefined, args: chromeArgs() });
+      browser = await chromium.launch({ executablePath: chromeExecutable(), args: launchArgs });
     } catch (e) {
       const missing = /Executable doesn't exist|executable.*not found|ENOENT/i.test(e.message);
       throw new QaError(missing ? 'env.browser-missing' : 'env.browser', missing ? '没有装无头浏览器（playwright 的 chromium-headless-shell）' : `浏览器启动失败：${e.message.split('\n')[0]}`,

@@ -31,7 +31,7 @@ import { preflight as envPreflight } from '../../env/preflight.mjs';
 import { fontsCheck } from './fonts.mjs';
 import { pythonEnv } from '../../env/lib/python.mjs';
 import { findSh, shFix } from '../../env/lib/sh.mjs';
-import { loadFilm, cutsOf } from './spec.mjs';
+import { loadFilm, cutsOf, resolveRenderer } from './spec.mjs';
 import { resolveProfile, framesAt } from './profiles.mjs';
 import { differs, retimeShots, writeEffectiveFilm } from './effective.mjs';
 import { parseSize } from './args.mjs';
@@ -107,7 +107,7 @@ export function planSession({ kind, filmArg, opts }) {
   const warnings = [], notes = [];
   const film = loadFilm(filmArg, { page: opts.page ? path.resolve(opts.page) : null });
   warnings.push(...film.warnings);
-  const useOffscreen = film.route !== 'b' && film.route !== 'd' && (opts.renderer === 'offscreen' || (opts.renderer === undefined && film.backend === 'webgpu'));
+  const useOffscreen = resolveRenderer(film, opts.renderer) === 'offscreen';
   const usesPage = film.route !== 'b' && !useOffscreen && (film.route !== 'd' || film.pathtrace?.overlay === 'page');
   if (usesPage && !fs.existsSync(path.join(film.pageDir, 'index.html'))) {
     throw new FilmError(EXIT.USAGE, 'page-missing', `页面目录 ${rel(film.pageDir)} 下没有 index.html`, film.pageDir === film.dir ? '页面型作品（A / C）要有 index.html；用 film new 生成的作品自带' : '检查 --page 或 film.json 的 page');
@@ -245,7 +245,7 @@ function audioOverride(film, raw) {
 export function preflightNeeds(ctx) {
   const r = ctx.film.route;
   const page = r !== 'b' && r !== 'd';
-  const isOffscreen = page && (ctx.opts?.renderer === 'offscreen' || (ctx.opts?.renderer === undefined && ctx.film.backend === 'webgpu'));
+  const isOffscreen = resolveRenderer(ctx.film, ctx.opts?.renderer) === 'offscreen';
   const dOverlay = r === 'd' && ctx.film.pathtrace?.overlay === 'page';
   const a = ctx.audio;
   const script = a.mode === 'script' ? path.extname(a.path).toLowerCase() : null;

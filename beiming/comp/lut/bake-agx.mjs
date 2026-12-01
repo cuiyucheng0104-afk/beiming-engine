@@ -2,6 +2,7 @@
 // 场景参考镜头的颜色层是场景线性光（Rec.709 原色），HDR 级会超过 1.0；三维查找表的定义域只有 0 到 1，
 // 所以必须先过对数整形再查表，不整形直接查会把 1.0 以上全部切平。显示参考镜头只差一步 sRGB 编码，不查表。
 // 这里的 applyShaperAndLut 和 ffmpegFilter 给出的滤镜链是同一条算式：整形 → lut3d（四面体插值）。
+import { Buffer } from 'node:buffer';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rename, rm } from 'node:fs/promises';
@@ -141,26 +142,41 @@ export async function bakeAgxLut({ blenderBin, gridSize = 65, outPath, limitMs }
 
 const FLT_MIN = 2 ** -126;
 const sha256Hex = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+/**
+ * 换行规整成 LF：每个 CR LF 换成 LF，单独的 CR、LF 和其他字节不动；没有 CR LF 时原样返回同一个 Buffer。
+ * Windows 官方 Blender 安装包（zip 原样解压）里 datafiles/colormanagement 下的 config.ocio 与 .cube 是 CRLF，
+ * 其他平台是 LF；内容逐行相同，规整之后逐字节相同。哈希和派生的算子文件都按规整后的字节，锁里只登记一份。
+ */
+export function lfBytes(bytes) {
+  let n = 0;
+  for (let i = 0; i + 1 < bytes.length; i++) if (bytes[i] === 0x0d && bytes[i + 1] === 0x0a) n++;
+  if (!n) return bytes;
+  const out = Buffer.allocUnsafe(bytes.length - n);
+  let j = 0;
+  for (let i = 0; i < bytes.length; i++) if (!(bytes[i] === 0x0d && bytes[i + 1] === 0x0a)) out[j++] = bytes[i];
+  return out;
+}
 const bad = (why) => new Error(`AgX 算子链：${why}`);
 
 /**
  * 从 Blender 自带的色彩配置取 AgX Medium High Contrast 的算子链（bake_agx.py 的 chain：OCIO 默认优化之后的处理器，逐个算子），
  * 三维表从 Blender 自带的 .cube 读（按格数加指纹格点认是哪一张）。返回 { blender, ocio, ops, files }：files 是配置与用到的表的
- * 文件名与 sha256（sha256: 加 64 位十六进制），进锁用；ops 里的 lut3d 带 parseCube 读出的表。
+ * 文件名与 sha256（sha256: 加 64 位十六进制，按 lfBytes 规整换行后的字节算），进锁用；ops 里的 lut3d 带 parseCube 读出的表。
  */
 export async function agxChain({ blenderBin, workDir, limitMs }) {
   const out = join(workDir, 'agx-chain.json');
   await runBlenderJob(blenderBin, { mode: 'chain', outPath: out }, limitMs);
   const desc = JSON.parse(await readFile(out, 'utf8'));
   const cubes = (await readdir(desc.luts)).filter((f) => f.endsWith('.cube')).sort();
-  const files = [{ file: 'config.ocio', sha256: `sha256:${sha256Hex(await readFile(desc.config))}` }];
+  const files = [{ file: 'config.ocio', sha256: `sha256:${sha256Hex(lfBytes(await readFile(desc.config)))}` }];
   const cache = new Map();
   for (const op of desc.ops) {
     if (op.op !== 'lut3d') continue;
     let hit = null;
     for (const f of cubes) {
       if (!cache.has(f)) {
-        const bytes = await readFile(join(desc.luts, f));
+        const bytes = lfBytes(await readFile(join(desc.luts, f)));
         try { cache.set(f, { lut: parseCube(bytes.toString('utf8')), sha256: `sha256:${sha256Hex(bytes)}` }); } catch { cache.set(f, null); }
       }
       const c = cache.get(f);

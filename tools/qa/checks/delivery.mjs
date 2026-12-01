@@ -85,18 +85,29 @@ export async function runDelivery({ input, profile, film = null, timeoutMs }) {
 
   const cfr = makeCheck('delivery.cfr', { expected: tb && pfps ? `相邻 PTS 差 = ${(tb.den * pfps.den) / (tb.num * pfps.num)} tick（1/${fmtRate(pfps)} 秒）` : '等间隔' });
   try {
-    const pk = (await videoPackets(input, { timeoutMs })).filter(p => p.pts !== null);
+    const allPackets = await videoPackets(input, { timeoutMs });
+    const pk = allPackets.filter(p => p.pts !== null && Number.isFinite(p.pts));
     const step = tb && pfps ? (tb.den * pfps.den) / (tb.num * pfps.num) : null;
+    const totalFrames = Math.max(facts.frames ?? 0, allPackets.length);
+    const missingPts = totalFrames - pk.length;
     const bad = [];
     for (let i = 1; i < pk.length; i++) {
       const d = pk[i].pts - pk[i - 1].pts;
       if (step !== null ? Math.abs(d - step) > 1 : d <= 0) bad.push({ frame: i, delta: d });
     }
-    cfr.value = bad.length ? `${bad.length} 处不等间隔` : `${pk.length} 个时间戳等间隔`;
-    cfr.evidence = { packets: pk.length, stepTicks: step, firstPts: pk[0]?.pts ?? null, irregular: bad.slice(0, 20) };
+    cfr.evidence = { packets: pk.length, totalPackets: allPackets.length, totalFrames, missingPts, stepTicks: step, firstPts: pk[0]?.pts ?? null, irregular: bad.slice(0, 20) };
     if (pk.length && pk[0].pts !== 0 && num(v.start_time) !== 0) cfr.evidence.startTime = num(v.start_time);
-    for (const b of bad.slice(0, 5)) finding(cfr, { key: `pts@${b.frame}`, frames: [b.frame, b.frame + 1], message: `第 ${b.frame} 帧与前一帧的时间戳差 ${b.delta} tick（应为 ${step ?? '正数'}）` });
-    if (bad.length > 5) finding(cfr, { key: 'pts-more', message: `另有 ${bad.length - 5} 处不等间隔` });
+    if (pk.length === 0) {
+      cfr.value = '0 个有效 PTS';
+      finding(cfr, { key: 'no-pts', message: '视频流没有有效 PTS 时间戳，无法核验恒定帧率' });
+    } else if (missingPts > 0) {
+      cfr.value = `仅 ${pk.length}/${totalFrames} 帧有有效 PTS（缺 ${missingPts} 帧）`;
+      finding(cfr, { key: 'insufficient-pts', message: `视频共 ${totalFrames} 帧，但只有 ${pk.length} 个有效 PTS 时间戳（缺 ${missingPts} 帧），无法完整核验恒定帧率` });
+    } else {
+      cfr.value = bad.length ? `${bad.length} 处不等间隔` : `${pk.length} 个时间戳等间隔`;
+      for (const b of bad.slice(0, 5)) finding(cfr, { key: `pts@${b.frame}`, frames: [b.frame, b.frame + 1], message: `第 ${b.frame} 帧与前一帧的时间戳差 ${b.delta} tick（应为 ${step ?? '正数'}）` });
+      if (bad.length > 5) finding(cfr, { key: 'pts-more', message: `另有 ${bad.length - 5} 处不等间隔` });
+    }
   } catch (e) { notRun(cfr, e.message); }
   add(cfr);
 

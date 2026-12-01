@@ -8,7 +8,7 @@ import {
   PATHTRACE_DENOISES, PATHTRACE_OVERLAYS, PATHTRACE_PRESETS, TRANSITIONS, validateFilm,
 } from '../../engine/production/film.js';
 import { BUILTIN_ROUTES } from '../../engine/production/routes.js';
-import { REPO, minimalFilm } from './helpers.mjs';
+import { REPO, minimalFilm, runFilm, tempFilm } from './helpers.mjs';
 
 const schema = JSON.parse(readFileSync(join(REPO, 'engine', 'production', 'film.schema.json'), 'utf8'));
 const P = schema.properties;
@@ -83,5 +83,80 @@ test('audio.erb：enabled 登记在契约里（打开 ERB 拟音过严格校验�
   for (const bad of [true, { enabled: 'yes' }]) {
     const f = minimalFilm(); f.audio = { ...(f.audio || { mode: 'none' }), erb: bad };
     assert.ok(validateFilm(f, { checkFiles: false }).diagnostics.some(d => d.code === 'audio-erb-invalid'), JSON.stringify(bad));
+  }
+});
+
+test('audio.telemetry / telemetryScale / dialogue / qa 与 aigc.tools 登记在白名单与 schema 中，通过 --strict 且拦截非法类型', () => {
+  // 1. 按文档写这 5 个字段跑 film.js check --strict 必须通过（0 错误、0 提示）
+  const t = tempFilm(minimalFilm({
+    audio: { mode: 'script', script: 'sound.py', telemetry: true, telemetryScale: 8, dialogue: false, qa: false },
+    aigc: { contains: true, kinds: ['visual'], tools: ['Midjourney V8', 'GPT Image 2.5'], note: '天空底板由图像模型生成后人工整理' },
+  }), { 'sound.py': '# sound\n' });
+  try {
+    const r = runFilm(['check', t.dir, '--strict', '--json']);
+    assert.equal(r.status, 0, r.stdout || r.stderr);
+    assert.equal(r.json.ok, true);
+    assert.deepEqual(r.json.data.diagnostics, []);
+  } finally { t.cleanup(); }
+
+  // 2. 白名单与 schema 对齐
+  for (const k of ['telemetry', 'telemetryScale', 'dialogue', 'qa']) {
+    assert.ok(FILM_FIELDS.audio.includes(k), `FILM_FIELDS.audio 应包含 ${k}`);
+    assert.ok(Object.hasOwn(P.audio.properties, k), `schema audio.properties 应包含 ${k}`);
+  }
+  assert.ok(Array.isArray(FILM_FIELDS.audioQa), 'FILM_FIELDS.audioQa 应存在');
+  assert.deepEqual(keys(P.audio.properties.qa.oneOf[1].properties), [...FILM_FIELDS.audioQa].sort());
+  assert.ok(FILM_FIELDS.aigc.includes('tools'), 'FILM_FIELDS.aigc 应包含 tools');
+  assert.ok(Object.hasOwn(P.aigc.properties, 'tools'), 'schema aigc.properties 应包含 tools');
+
+  // 3. 合法变体：audio.qa 布尔与细项对象、telemetryScale 边界值、audio.dialogue 为 true
+  for (const audio of [
+    { mode: 'none', telemetry: false, telemetryScale: 1, dialogue: true, qa: true },
+    { mode: 'none', telemetry: true, telemetryScale: 32, qa: { strictMasking: true, preciseWindow: false } },
+    { mode: 'none', telemetry: true, telemetryScale: 4.5, qa: { preciseWindow: true } },
+  ]) {
+    const r = validateFilm(minimalFilm({ audio }), { checkFiles: false });
+    assert.deepEqual(r.diagnostics, [], JSON.stringify(audio));
+  }
+
+  // 4. 非法类型与越界值判错
+  for (const [label, audio, code, path] of [
+    ['telemetry 非布尔', { mode: 'none', telemetry: 'true' }, 'audio-telemetry-invalid', 'audio.telemetry'],
+    ['telemetryScale 小于 1', { mode: 'none', telemetryScale: 0 }, 'audio-telemetry-invalid', 'audio.telemetryScale'],
+    ['telemetryScale 大于 32', { mode: 'none', telemetryScale: 33 }, 'audio-telemetry-invalid', 'audio.telemetryScale'],
+    ['telemetryScale 非数字', { mode: 'none', telemetryScale: '8' }, 'audio-telemetry-invalid', 'audio.telemetryScale'],
+    ['dialogue 非布尔', { mode: 'none', dialogue: 'false' }, 'audio-dialogue-invalid', 'audio.dialogue'],
+    ['qa 为字符串', { mode: 'none', qa: 'off' }, 'audio-qa-invalid', 'audio.qa'],
+    ['qa 为 null', { mode: 'none', qa: null }, 'audio-qa-invalid', 'audio.qa'],
+    ['qa 为数组', { mode: 'none', qa: [] }, 'audio-qa-invalid', 'audio.qa'],
+    ['qa.strictMasking 非布尔', { mode: 'none', qa: { strictMasking: 'yes' } }, 'audio-qa-invalid', 'audio.qa.strictMasking'],
+    ['qa.preciseWindow 非布尔', { mode: 'none', qa: { preciseWindow: 1 } }, 'audio-qa-invalid', 'audio.qa.preciseWindow'],
+  ]) {
+    const r = validateFilm(minimalFilm({ audio }), { checkFiles: false });
+    assert.ok(r.diagnostics.some(d => d.level === 'error' && d.code === code && d.path === path), `${label}: ${JSON.stringify(r.diagnostics)}`);
+  }
+
+  for (const [label, aigc] of [
+    ['tools 非数组', { contains: true, note: 'AI 生成', tools: 'Midjourney V8' }],
+    ['tools 空数组', { contains: true, note: 'AI 生成', tools: [] }],
+    ['tools 含空串', { contains: true, note: 'AI 生成', tools: ['   '] }],
+    ['tools 含非字符串', { contains: true, note: 'AI 生成', tools: [123] }],
+    ['contains=false 时写 tools', { contains: false, tools: ['Midjourney V8'] }],
+  ]) {
+    const r = validateFilm(minimalFilm({ aigc }), { checkFiles: false });
+    assert.ok(r.diagnostics.some(d => d.level === 'error' && d.code === 'aigc-invalid' && d.path === 'aigc.tools'), `${label}: ${JSON.stringify(r.diagnostics)}`);
+  }
+
+  // 5. 不放宽无关字段：拼写错的字段仍报 unknown-field
+  for (const [mutate, path] of [
+    [f => { f.audio = { mode: 'none', telemetryScales: 8 }; }, 'audio.telemetryScales'],
+    [f => { f.audio = { mode: 'none', dialog: false }; }, 'audio.dialog'],
+    [f => { f.audio = { mode: 'none', qa: { strict: true } }; }, 'audio.qa.strict'],
+    [f => { f.aigc = { contains: true, note: 'AI 生成', tool: ['Midjourney V8'] }; }, 'aigc.tool'],
+  ]) {
+    const f = minimalFilm();
+    mutate(f);
+    const r = validateFilm(f, { checkFiles: false });
+    assert.ok(r.diagnostics.some(d => d.code === 'unknown-field' && d.path === path), `${path}: ${JSON.stringify(r.diagnostics)}`);
   }
 });
