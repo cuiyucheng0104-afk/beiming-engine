@@ -1182,6 +1182,7 @@ test('A13-30 退出后清理：正常退出前派生的独立会话后台进程�
     const { options, app, own } = fixture(t);
     let backgroundPid = null;
     t.after(() => forceKillPid(backgroundPid));
+    // 后台进程自带 60 秒的退出上限：测试在投递触发信号之前被中断，它也不会一直轮询下去、留成残留进程。
     // 后台进程不按固定时长写，而是等测试在沙箱返回之后投递 go.signal 才写：回收慢（满载、Windows 上要一两秒以上）
     // 但在返回前收干净的，不会因为写文件的时刻早于返回而误报；返回后还活着的，一收到信号就会写出来。
     fs.writeFileSync(path.join(app, 'job.mjs'), [
@@ -1191,7 +1192,7 @@ test('A13-30 退出后清理：正常退出前派生的独立会话后台进程�
       "const ready = path.join(process.env.BEIMING_WORKSPACE, 'ready.signal');",
       "const trigger = path.join(process.env.BEIMING_WORKSPACE, 'go.signal');",
       "const target = path.join(process.env.BEIMING_WORKSPACE, 'delayed.txt');",
-      'const code = `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(ready)}, "ready"); setInterval(() => { if (fs.existsSync(${JSON.stringify(trigger)})) { fs.writeFileSync(${JSON.stringify(target)}, "delayed"); process.exit(0); } }, 20);`;',
+      'const code = `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(ready)}, "ready"); setInterval(() => { if (fs.existsSync(${JSON.stringify(trigger)})) { fs.writeFileSync(${JSON.stringify(target)}, "delayed"); process.exit(0); } }, 20); setTimeout(() => process.exit(0), 60000);`;',
       'try {',
       "  const child = spawn(process.execPath, ['-e', code], { detached: true, stdio: 'ignore' });",
       '  child.unref();',
