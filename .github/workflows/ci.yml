@@ -360,10 +360,14 @@ jobs:
       contents: read
       actions: read
     steps:
-      - name: render 各路都要通过（纯文档或作品站 PR 按路径过滤跳过时放行；任一路取消或工作流取消必拒）
-        if: always()
+      - name: 工作流被取消时强制失败
+        if: cancelled()
+        run: |
+          echo "::error::工作流已取消，smoke-render 汇总门不得通过"
+          exit 1
+      - name: render 各路都要通过（纯文档或作品站 PR 按路径过滤跳过时放行；任一路取消必拒）
+        if: always() && !cancelled()
         env:
-          WORKFLOW_CANCELLED: ${{ cancelled() }}
           FILTER_RESULT: ${{ needs.filter.result }}
           RUN_RENDER: ${{ needs.filter.outputs.run_render }}
           RENDER_RESULT: ${{ needs.render.result }}
@@ -379,11 +383,7 @@ jobs:
             render (smoke)
         run: |
           set -euo pipefail
-          echo "cancelled: ${WORKFLOW_CANCELLED:-false}, filter: $FILTER_RESULT, run_render: $RUN_RENDER, render: $RENDER_RESULT"
-          if [ "${WORKFLOW_CANCELLED:-false}" = true ]; then
-            echo "::error::工作流已取消，smoke-render 汇总门不得通过"
-            exit 1
-          fi
+          echo "filter: $FILTER_RESULT, run_render: $RUN_RENDER, render: $RENDER_RESULT"
           case "${NEEDS_RESULTS:-}" in
             *cancelled*|*failure*) echo "::error::上游依赖存在 cancelled 或 failure（$NEEDS_RESULTS）"; exit 1 ;;
           esac
@@ -533,10 +533,14 @@ jobs:
       contents: read
       actions: read
     steps:
-      - name: env-smoke 三平台都要通过（纯文档或作品站 PR 按路径过滤跳过时放行；任一路取消或工作流取消必拒）
-        if: always()
+      - name: 工作流被取消时强制失败
+        if: cancelled()
+        run: |
+          echo "::error::工作流已取消，env-smoke 汇总门不得通过"
+          exit 1
+      - name: env-smoke 三平台都要通过（纯文档或作品站 PR 按路径过滤跳过时放行；任一路取消必拒）
+        if: always() && !cancelled()
         env:
-          WORKFLOW_CANCELLED: ${{ cancelled() }}
           FILTER_RESULT: ${{ needs.filter.result }}
           RUN_RENDER: ${{ needs.filter.outputs.run_render }}
           ENV_RESULT: ${{ needs.env-smoke-matrix.result }}
@@ -549,11 +553,7 @@ jobs:
             env-smoke (windows-2025)
         run: |
           set -euo pipefail
-          echo "cancelled: ${WORKFLOW_CANCELLED:-false}, filter: $FILTER_RESULT, run_render: $RUN_RENDER, env-smoke-matrix: $ENV_RESULT"
-          if [ "${WORKFLOW_CANCELLED:-false}" = true ]; then
-            echo "::error::工作流已取消，env-smoke 汇总门不得通过"
-            exit 1
-          fi
+          echo "filter: $FILTER_RESULT, run_render: $RUN_RENDER, env-smoke-matrix: $ENV_RESULT"
           case "${NEEDS_RESULTS:-}" in
             *cancelled*|*failure*) echo "::error::上游依赖存在 cancelled 或 failure（$NEEDS_RESULTS）"; exit 1 ;;
           esac
@@ -716,10 +716,14 @@ jobs:
       contents: read
       actions: read
     steps:
-      - name: windows-paths 各路都要通过（纯文档或作品站 PR 按路径过滤跳过时放行；任一路取消或工作流取消必拒）
-        if: always()
+      - name: 工作流被取消时强制失败
+        if: cancelled()
+        run: |
+          echo "::error::工作流已取消，windows-paths 汇总门不得通过"
+          exit 1
+      - name: windows-paths 各路都要通过（纯文档或作品站 PR 按路径过滤跳过时放行；任一路取消必拒）
+        if: always() && !cancelled()
         env:
-          WORKFLOW_CANCELLED: ${{ cancelled() }}
           FILTER_RESULT: ${{ needs.filter.result }}
           RUN_RENDER: ${{ needs.filter.outputs.run_render }}
           WINDOWS_RESULT: ${{ needs.windows-paths-matrix.result }}
@@ -733,11 +737,7 @@ jobs:
             windows-paths (tests-rest)
         run: |
           set -euo pipefail
-          echo "cancelled: ${WORKFLOW_CANCELLED:-false}, filter: $FILTER_RESULT, run_render: $RUN_RENDER, windows-paths-matrix: $WINDOWS_RESULT"
-          if [ "${WORKFLOW_CANCELLED:-false}" = true ]; then
-            echo "::error::工作流已取消，windows-paths 汇总门不得通过"
-            exit 1
-          fi
+          echo "filter: $FILTER_RESULT, run_render: $RUN_RENDER, windows-paths-matrix: $WINDOWS_RESULT"
           case "${NEEDS_RESULTS:-}" in
             *cancelled*|*failure*) echo "::error::上游依赖存在 cancelled 或 failure（$NEEDS_RESULTS）"; exit 1 ;;
           esac

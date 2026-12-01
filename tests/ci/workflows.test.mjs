@@ -65,6 +65,42 @@ test('同一个 action 在各处用同一个哈希（dependabot 升级时不会�
   assert.ok(seen.size >= 5);
 });
 
+test('工作流里状态检查函数（cancelled / always / success / failure）只允许出现在 if: 条件中，禁止写进非 if: 表达式', () => {
+  const wfDir = path.join(REPO, '.github/workflows');
+  const files = fs.readdirSync(wfDir).filter(f => f.endsWith('.yml') || f.endsWith('.yaml')).sort();
+  assert.ok(files.length >= 3, '应扫描到至少 3 个工作流文件');
+  const statusFnRe = /\b(?:cancelled|always|success|failure)\s*\(/;
+  const bad = [];
+  for (const name of files) {
+    const rel = `.github/workflows/${name}`;
+    const lines = read(rel).split(/\r?\n/);
+    let inIfBlock = false;
+    let ifIndent = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i];
+      const noComment = raw.replace(/#.*$/, '');
+      const trimmed = noComment.trim();
+      if (!trimmed) continue;
+      const indent = raw.search(/\S/);
+      if (inIfBlock && indent <= ifIndent) { inIfBlock = false; ifIndent = -1; }
+      const ifMatch = /^(\s*)(?:-\s+)?if:\s*(.*)$/.exec(noComment);
+      if (ifMatch) {
+        const rest = ifMatch[2].trim();
+        if (/^[|>][-+]?$/.test(rest) || rest === '') {
+          inIfBlock = true;
+          ifIndent = ifMatch[1].length + (noComment.trimStart().startsWith('-') ? 2 : 0);
+        }
+        continue;
+      }
+      if (inIfBlock) continue;
+      for (const expr of noComment.matchAll(/\$\{\{([\s\S]*?)\}\}/g)) {
+        if (statusFnRe.test(expr[1])) bad.push(`${rel}:${i + 1} ${trimmed}`);
+      }
+    }
+  }
+  assert.deepEqual(bad, [], `GitHub Actions 状态检查函数禁止出现在非 if: 表达式中：\n${bad.join('\n')}`);
+});
+
 test('ci.yml：九个 job 都在（含路径过滤 filter 与 env-smoke、windows-paths 非矩阵汇总门），各有时限；权限只读；windows-paths 用 PowerShell 且去掉 Git Bash；环境自检三平台', () => {
   const text = read('.github/workflows/ci.yml'), jobs = jobsOf(text);
   assert.deepEqual(Object.keys(jobs), ['filter', 'unit', 'check', 'render', 'smoke-render', 'env-smoke-matrix', 'env-smoke', 'windows-paths-matrix', 'windows-paths']);
@@ -106,8 +142,9 @@ test('ci.yml：九个 job 都在（含路径过滤 filter 与 env-smoke、window
   ];
   for (const [jobName, resultVar, prefix, expectedLegs] of gateSpecs) {
     assert.match(jobs[jobName], /\n {4}permissions:\n {6}contents: read\n {6}actions: read\n/, `${jobName} 需要只读 actions: read 以核对矩阵各路实际结论`);
-    assert.match(jobs[jobName], /\n {6}- name: [^\n]+\n {8}if: always\(\)\n/, `${jobName} 的汇总校验步骤必须声明 if: always()，避免工作流取消时步骤被静默跳过`);
-    assert.match(jobs[jobName], /WORKFLOW_CANCELLED: \$\{\{ cancelled\(\) \}\}/, `${jobName} 必须透传 cancelled() 哨兵`);
+    assert.match(jobs[jobName], /\n {6}- name: 工作流被取消时强制失败\n {8}if: cancelled\(\)\n/, `${jobName} 必须包含 if: cancelled() 强制失败步骤`);
+    assert.match(jobs[jobName], /\n {6}- name: [^\n]+\n {8}if: always\(\) && !cancelled\(\)\n/, `${jobName} 的主汇总校验步骤必须声明 if: always() && !cancelled()`);
+    assert.doesNotMatch(jobs[jobName], /WORKFLOW_CANCELLED/, `${jobName} 不得在 env 或脚本中使用非法的 WORKFLOW_CANCELLED`);
     assert.match(jobs[jobName], /NEEDS_RESULTS: \$\{\{ toJson\(needs\.\*\.result\) \}\}/, `${jobName} 必须透传 needs.*.result`);
     assert.match(jobs[jobName], /GH_TOKEN: \$\{\{ github\.token \}\}/, `${jobName} 必须透传 github.token 给 gh api`);
     assert.match(jobs[jobName], /\/actions\/runs\/\$\{GITHUB_RUN_ID\}\/jobs\?filter=all&per_page=100/, `${jobName} 必须跨 attempt 查询完整运行的全部 job，避免局部重跑误判先前成功腿缺失`);
@@ -118,13 +155,15 @@ test('ci.yml：九个 job 都在（含路径过滤 filter 与 env-smoke、window
     const legBlock = /\n {10}EXPECTED_LEGS: \|\n((?: {12}[^\n]+\n)+)/.exec(jobs[jobName])?.[1] ?? '';
     const declaredLegs = legBlock.trim().split(/\r?\n/).map(s => s.trim()).filter(Boolean);
     assert.deepEqual(declaredLegs, expectedLegs, `${jobName} 的 EXPECTED_LEGS 必须与上游矩阵各路逐项一致`);
-    const script = runBlocks(jobs[jobName], '.github/workflows/ci.yml')[0]?.text;
-    assert.ok(script, `${jobName} 应有汇总 run 脚本`);
+    const blocks = runBlocks(jobs[jobName], '.github/workflows/ci.yml');
+    assert.equal(blocks.length, 2, `${jobName} 应包含取消兜底与主汇总校验两段 run 脚本`);
+    const cancelScript = blocks[0]?.text;
+    const script = blocks[1]?.text;
+    assert.ok(cancelScript && script, `${jobName} 应有完整的取消兜底与主汇总校验脚本`);
     const baseEnv = {
       ...process.env,
       GITHUB_ACTIONS: '',
       JOBS_JSON_FILE: '',
-      WORKFLOW_CANCELLED: 'false',
       NEEDS_RESULTS: '["success","success"]',
       GATE_PREFIX: prefix,
       EXPECTED_LEGS: expectedLegs.join('\n'),
@@ -138,10 +177,11 @@ test('ci.yml：九个 job 都在（含路径过滤 filter 与 env-smoke、window
       [{ FILTER_RESULT: 'success', RUN_RENDER: 'false', [resultVar]: 'cancelled', NEEDS_RESULTS: '["success","cancelled"]' }, 1],
       [{ FILTER_RESULT: 'cancelled', RUN_RENDER: 'false', [resultVar]: 'skipped', NEEDS_RESULTS: '["cancelled","skipped"]' }, 1],
       [{ FILTER_RESULT: 'failure', RUN_RENDER: 'false', [resultVar]: 'skipped', NEEDS_RESULTS: '["failure","skipped"]' }, 1],
-      [{ WORKFLOW_CANCELLED: 'true', FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'success' }, 1],
-      [{ WORKFLOW_CANCELLED: 'true', FILTER_RESULT: 'success', RUN_RENDER: 'false', [resultVar]: 'skipped', NEEDS_RESULTS: '["success","skipped"]' }, 1],
     ];
     if (process.platform !== 'win32') {
+      const cancelRun = spawnSync('bash', ['-c', cancelScript], { env: baseEnv, encoding: 'utf8' });
+      assert.equal(cancelRun.status, 1, `${jobName} 取消兜底步骤必须以退出码 1 拒绝通过：${cancelRun.stdout} ${cancelRun.stderr}`);
+      assert.match(cancelRun.stdout + cancelRun.stderr, /::error::/, `${jobName} 取消兜底步骤应输出 ::error:: 注解`);
       for (const [env, want] of cases) {
         const r = spawnSync('bash', ['-c', script], { env: { ...baseEnv, ...env }, encoding: 'utf8' });
         assert.equal(r.status, want, `${jobName} ${JSON.stringify(env)}：${r.stdout} ${r.stderr}`);
