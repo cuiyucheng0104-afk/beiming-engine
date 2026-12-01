@@ -9,6 +9,8 @@ import { loadQueue } from '../jobs/index.mjs';
 import { runDelegateOrchestrator } from './delegate.mjs';
 import { createStore } from './store.mjs';
 import { createWork } from './work.mjs';
+// 有终态作业 wait 立即返回的墙钟上界（< 500 毫秒）：不和别的测试同时跑，在所有并发测试之后单独跑（tools/run-tests.mjs 的串行阶段）
+export const BEIMING_TEST_SERIAL = '终态作业 wait 立即返回的墙钟上界（< 500 毫秒）';
 
 const rejections = [];
 process.on('unhandledRejection', (e) => rejections.push(e));

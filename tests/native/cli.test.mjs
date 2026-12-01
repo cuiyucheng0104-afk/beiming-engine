@@ -10,6 +10,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { CliError, EXIT, fail, runQuick, spawnStream } from '../../engine/native/cli.mjs';
 import { EXIT as LIB_EXIT, exitCodeFor } from '../../tools/lib/cli.mjs';
+// 有超时后返回的墙钟上界（< 10 秒）：不和别的测试同时跑，在所有并发测试之后单独跑（tools/run-tests.mjs 的串行阶段）
+export const BEIMING_TEST_SERIAL = '超时后返回的墙钟上界（< 10 秒）';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 

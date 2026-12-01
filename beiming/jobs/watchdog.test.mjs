@@ -20,6 +20,8 @@ import {
   processIsAlive,
   runWithWatchdog,
 } from './watchdog.mjs';
+// 有单帧超时、探针时限、关闭结算与着色器挂起的墙钟上界：不和别的测试同时跑，在所有并发测试之后单独跑（tools/run-tests.mjs 的串行阶段）
+export const BEIMING_TEST_SERIAL = '单帧超时、探针时限、关闭结算与着色器挂起的墙钟上界';
 
 const MB = 2 ** 20;
 const posix = process.platform !== 'win32';
@@ -270,16 +272,15 @@ test('A14-2 单帧超时：不理 AbortSignal 也不理 SIGTERM 的同步死循�
   assert.equal(await rejected(watchdog.runFrame(8, () => assert.fail('不该再跑'))), error);
 });
 
-test('A14-2b 单帧超时的宽限：听 SIGTERM 的进程在宽限内自己退出；按时完成的帧不受影响，计时器逐帧清掉', async (t) => {
-  const watchdog = watch(t, { quotas: { frameTimeoutMs: 400, killGraceMs: 2000 } });
+test('A14-2b 单帧超时的宽限：听 SIGTERM 的进程在宽限内自己退出；按时完成的帧不受影响，计时器逐帧清掉', { timeout: 60_000 }, async (t) => {
+  // 宽限取到计时器上限（约 24.8 天）：等满宽限的实现在这里永远返回不了，按时返回只能是「进程一退出就返回」，不靠墙钟比较
+  const watchdog = watch(t, { quotas: { frameTimeoutMs: 400, killGraceMs: 2 ** 31 - 1 } });
   for (let frame = 0; frame < 3; frame += 1) {
     assert.equal(await watchdog.runFrame(frame, async ({ frameIndex }) => { await delay(40); return frameIndex * 2; }), frame * 2);
   }
   const child = watchdog.spawnManaged(node, ['-e', IDLE], { stdio: 'ignore' });
   await delay(150);
-  const started = Date.now();
   refuses('timeout.frame', 124)(await rejected(watchdog.runFrame(3, never)));
-  assert.ok(Date.now() - started < 400 + 1500, '进程一退出就返回，不把宽限等满');
   if (posix) assert.equal(child.signalCode, 'SIGTERM');
   assert.equal(processIsAlive(child.pid), false);
 });
@@ -1058,7 +1059,7 @@ async function neighbours(t, { quotas, probeVramMB, misbehave }) {
   assert.equal(disconnected, false, '正常任务的浏览器不得断连');
   assert.equal(processIsAlive(good.pid), true);
   t.diagnostic(`显卡：${good.renderer}；正常任务 ${frames.length}/${frames.length} 帧逐像素一致（恶邻作恶期间 ${during} 帧，其中单帧最长 ${Math.max(...frames.filter((frame) => frame.during).map((frame) => frame.ms))} ms）；恶邻 ${elapsedMs} ms 后被杀（${error.code}）`);
-  return { error, elapsedMs, frames };
+  return { error, elapsedMs, settledAt: started + elapsedMs, frames };
 }
 
 test('A14-7 真实 WebGL2「故意打满显存」的恶邻：不停分配 64 MiB 纹理，越过 128 MB 配额即被 SIGKILL（最多分到 192 MiB），租约归还，同卡正常任务帧帧逐像素一致', async (t) => {
@@ -1086,11 +1087,13 @@ test('A14-7b 真实 WebGL2「不自报也照杀」：恶邻不申报，靠本机
 });
 
 test('A14-8 真实 WebGL2「死循环着色器」：渲染卡死无心跳，shaderHangMs 一到零宽限 SIGKILL，同卡正常任务帧帧逐像素一致', async (t) => {
+  let hangBegan;
   const outcome = await neighbours(t, {
     quotas: { shaderHangMs: 250 },
     misbehave: async (page, watchdog) => {
       // 先拿到这段着色器真的画出东西的回执，再开始数心跳：坏着色器在这里就失败，轮不到看门狗来「杀对」。
       assertHangShaderPrimed(await page.evaluate(primeHangShader, HANG_FRAGMENT));
+      hangBegan = Date.now();
       watchdog.beginShaderPass('bounded-shader-hang');
       const pixel = await page.evaluate(loopHangShader);
       watchdog.endShaderPass();
@@ -1100,7 +1103,9 @@ test('A14-8 真实 WebGL2「死循环着色器」：渲染卡死无心跳，shad
   if (!outcome) return;
   refuses('timeout.shader-hang', 124)(outcome.error);
   assert.deepEqual([outcome.error.label, outcome.error.shaderHangMs], ['bounded-shader-hang', 250]);
-  assert.ok(outcome.elapsedMs >= 250 && outcome.elapsedMs < 250 + 2500, `${outcome.elapsedMs} ms`);
+  // 从开始数心跳算起：起浏览器、等正常任务出帧、编译与首绘这些准备工作不归看门狗管，不算进去
+  const hangMs = outcome.settledAt - hangBegan;
+  assert.ok(hangMs >= 250 && hangMs < 250 + 2500, `从开始数心跳到被杀 ${hangMs} ms`);
 });
 
 test('A14-8b 负对照：片元着色器编译不过（或读回全零）时拿不到回执，A14-8 进不了无心跳阶段', async (t) => {

@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { parseArgs, parseTap, discover, domainOf, inScope, CliError, EXIT, isMain, timingBoundLines, isSerialPyTest, unmarkedTimingTests } from '../../tools/run-tests.mjs';
+import { parseArgs, parseTap, discover, domainOf, inScope, CliError, EXIT, isMain, timingBoundLines, isSerialPyTest, isSerialNodeTest, unmarkedTimingTests, run } from '../../tools/run-tests.mjs';
 import { makeRepo, runNode, RUN_TESTS, REPO, python, alive, waitFor, WIN } from './helpers.mjs';
 
 const PASS_NODE = `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('一加一', () => assert.equal(1 + 1, 2));\ntest('字符串', () => assert.equal('北' + '冥', '北冥'));\n`;
@@ -587,7 +587,7 @@ test('串行阶段：带 BEIMING_TEST_SERIAL 的文件不进并发分片，等�
   assert.ok(rb.json.suites[0].failures.some(f => /test_s2/.test(f.name)), JSON.stringify(rb.json.suites[0].failures));
 });
 
-test('timingBoundLines：认出由时钟算出的量做上界断言的行，不误报其他断言', () => {
+test('timingBoundLines（Python）：认出由时钟算出的量做上界断言的行，不误报下界、注释、别的函数里的同名变量与同次对照的比值', () => {
   const src = [
     'import time',
     't0 = time.monotonic()',
@@ -601,14 +601,166 @@ test('timingBoundLines：认出由时钟算出的量做上界断言的行，不�
     'self.assertLess(x, 4)',
     'self.assertEqual(dt, dt)',
     'self.assertLess(abs(xdt - 1), 0.1)',
+    'self.assertGreater(2.0, dt)',                      // 13：2.0 > dt 也是上界
+    'assert 3 > dt, "消息里的 < 不算"',                  // 14
+    'self.assertLess(dt,',                              // 15：跨行的断言
+    '                1.5)',
+    'self.assertGreater(dt, 0.5)',                      // 下界
+    'self.assertGreaterEqual(ms, 100)',                 // 下界
+    'assert dt > 0.1',                                  // 下界
+    'assert 0.1 < dt',                                  // 下界
+    '# self.assertLess(dt, 1)',                         // 注释
+    'x = 1  # self.assertLess(dt, 1)',                  // 行尾注释
+    'self.assertLess(dt, slow * 0.8)' .replace('slow', 'dt'),  // 两侧都是计时量：同次对照的比值，不算
+    'def other():',
+    '    dt = 3',
+    '    self.assertLess(dt, 4)',                       // 别的函数里的同名变量不是计时量
+    'def timed():',
+    '    took = time.monotonic() - t0',
+    '    self.assertLess(took, 4)',                     // 29
+    '    assert (took < 4)',                            // 30：外层带括号
   ].join('\n');
-  assert.deepEqual(timingBoundLines(src), [6, 7, 8, 9]);
+  assert.deepEqual(timingBoundLines(src, 'python'), [6, 7, 8, 9, 13, 14, 15, 29, 30]);
   assert.equal(isSerialPyTest("import x\nBEIMING_TEST_SERIAL = '原因'\n"), true);
   assert.equal(isSerialPyTest("# BEIMING_TEST_SERIAL = '只是注释'\n"), false);
 });
 
-test('串行名单守卫：仓库里凡是对墙钟耗时做上界断言的 Python 测试都在串行名单里', () => {
+test('timingBoundLines（Node）：assert / assert.ok 里对墙钟耗时的上界，认跨行与派生量，不误报下界、注释、字符串与同次对照的比值', () => {
+  const src = [
+    "import assert from 'node:assert/strict';",
+    'const t0 = Date.now();',
+    'const elapsed = Date.now() - t0;',
+    'const out = { ms: performance.now() - t0, n: 3 };',
+    'assert.ok(elapsed < 1500);',                                  // 5
+    'assert.ok(Date.now() - t0 < 400 + 1500, "进程一退出就返回");', // 6
+    'assert.ok(out.ms <= 200);',                                   // 7
+    'assert.ok(elapsed >= 400 && elapsed < 2900, `${elapsed} ms`);',// 8：连写的上界
+    'assert.ok(',                                                  // 9：跨行
+    '  elapsed < 100,',
+    "  '消息',",
+    ');',
+    'assert.ok(elapsed >= 400);',                                  // 下界
+    'assert.ok(2 * elapsed > 0);',                                 // 下界
+    'assert.ok(elapsed < serial * 0.8);'.replace('serial', 'out.ms'), // 两侧都是计时量：比值，不算
+    '// assert.ok(elapsed < 1);',                                  // 注释
+    "assert.ok('Date.now() < 3'.length < 20);",                    // 字符串里的不算
+    'assert.ok(out.n < 4);',                                       // 同一对象里的非计时属性
+    'assert.ok(items.filter((x) => x.size > 100).length < 3);',    // 箭头函数与括号里的 > 不算顶层比较
+    'const deadline = Date.now() + 5000;',
+    'assert.ok(Date.now() < deadline);',                           // 两侧都是计时量
+    'const ns = process.hrtime.bigint() - start;',
+    'assert(ns < 10n);',                                           // 23
+    'assert.ok((elapsed < 100));',                                 // 24：外层带括号
+    'assert.ok(elapsed >= 1 && (elapsed < 100), "m");',            // 25：子句带括号
+    'assert.ok((elapsed > 1));',                                   // 带括号的下界不算
+    'const elapsed = text.indexOf("x");',                          // 重新声明成别的东西
+    'assert.ok((elapsed < 0 || elapsed < 9));',                    // 不再算计时量
+    'const at = {};',
+    "at['end'] = Date.now();",
+    "const took = at['end'] - at['start'];",
+    'assert.ok(took < 2500);',                                     // 32：按键存的时间算出来的量
+  ].join('\n');
+  assert.deepEqual(timingBoundLines(src, 'node'), [5, 6, 7, 8, 9, 23, 24, 25, 32]);
+  assert.equal(isSerialNodeTest("import x from 'y';\nexport const BEIMING_TEST_SERIAL = '原因';\n"), true);
+  assert.equal(isSerialNodeTest("// export const BEIMING_TEST_SERIAL = '只是注释';\n"), false);
+  assert.equal(isSerialNodeTest("const BEIMING_TEST_SERIAL = '没有 export';\n"), false);
+});
+
+test('串行名单守卫：仓库里凡是对墙钟耗时做上界断言的 Python 与 Node 测试都在串行名单里', () => {
   const bad = unmarkedTimingTests(REPO);
+  const mark = { python: "在这个文件的模块顶层加一行 BEIMING_TEST_SERIAL = '<为什么要独占处理器>'", node: "在这个文件顶层加一行 export const BEIMING_TEST_SERIAL = '<为什么要独占处理器>';" };
   assert.deepEqual(bad, [], bad.map(b => `${b.file} 第 ${b.lines.join('、')} 行对墙钟耗时做了上界断言，却没进串行名单：`
-    + `在这个文件的模块顶层加一行 BEIMING_TEST_SERIAL = '<为什么要独占处理器>'，分片并发时它会在最后单独跑；断言和门槛不要放宽`).join('\n'));
+    + `${mark[b.kind]}，它会在所有并发测试跑完之后单独跑；更好的是改成与机器快慢无关的判法（同次运行里的对照比值、事件握手）；断言和门槛不要放宽`).join('\n'));
+});
+
+test('串行阶段（Node 与全局）：带标记的 Node 测试文件不进并发，等两条流水线的并发部分全部结束后用 --test-concurrency=1 依次跑；结果照常计入所在的域', { skip: !python() && '没有 Python' }, async t => {
+  const node = (name, { serial = false, fail = false } = {}) => [
+    "import test from 'node:test';",
+    "import assert from 'node:assert/strict';",
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    ...(serial ? ["export const BEIMING_TEST_SERIAL = '测试用';"] : []),
+    `test('${name}', async () => {`,
+    '  const start = Date.now();',
+    '  await new Promise(r => setTimeout(r, 300));',
+    `  fs.writeFileSync(path.join(process.env.BM_LOG_DIR, '${name}'), \`\${process.pid} \${start} \${Date.now()}\`);`,
+    ...(fail ? ['  assert.equal(1, 2);'] : []),
+    '});',
+  ].join('\n') + '\n';
+  const py = name => ['import os, time, unittest', 'class T(unittest.TestCase):', `    def test_${name}(self):`,
+    '        t0 = time.time()', '        time.sleep(0.3)',
+    `        open(os.path.join(os.environ["BM_LOG_DIR"], "${name}"), "w").write("%d %d %d" % (os.getpid(), t0 * 1000, time.time() * 1000))`].join('\n') + '\n';
+  const files = {
+    'tests/na/a.test.mjs': node('na'), 'tests/na/b.test.mjs': node('nb'),
+    'tests/na/s1.test.mjs': node('ns1', { serial: true }), 'tests/na/s2.test.mjs': node('ns2', { serial: true }),
+    'tests/nb/c.test.mjs': node('nc'), 'tests/pz/test_p.py': py('p'), 'tests/pz/test_q.py': py('q'),
+  };
+  const read = (dir, n) => { const [pid, start, end] = fs.readFileSync(path.join(dir, n), 'utf8').split(' ').map(Number); return { pid, start, end }; };
+  const { root, cleanup } = makeRepo(files);
+  t.after(cleanup);
+  const logDir = path.join(root, 'log');
+  fs.mkdirSync(logDir);
+  const r = await runNode(RUN_TESTS, ['--root', root, '--parallel', '--json'], { env: { BM_LOG_DIR: logDir } });
+  assert.equal(r.code, 0, r.stderr);
+  const na = r.json.suites.find(s => s.domain === 'na');
+  assert.deepEqual(na.counts, { tests: 4, pass: 4, fail: 0, skipped: 0, todo: 0 }, '串行阶段的结果计入所在的域');
+  const [s1, s2] = ['ns1', 'ns2'].map(n => read(logDir, n));
+  const concurrentEnd = Math.max(...['na', 'nb', 'nc', 'p', 'q'].map(n => read(logDir, n).end));
+  assert.ok(Math.min(s1.start, s2.start) >= concurrentEnd, '串行阶段要等 Node 与 Python 两条流水线的并发部分全部结束才开始');
+  assert.ok(s1.end <= s2.start || s2.end <= s1.start, '串行阶段的文件一个跑完再跑下一个');
+
+  // 串行阶段里的失败：整组 exit 1，失败的测试名进结果，计数与并发部分相加
+  const bad = makeRepo({ ...files, 'tests/na/s2.test.mjs': node('ns2', { serial: true, fail: true }) });
+  t.after(bad.cleanup);
+  const badLog = path.join(bad.root, 'log');
+  fs.mkdirSync(badLog);
+  const rb = await runNode(RUN_TESTS, ['--root', bad.root, '--parallel', '--json'], { env: { BM_LOG_DIR: badLog } });
+  assert.equal(rb.code, 1, rb.stderr);
+  const nab = rb.json.suites.find(s => s.domain === 'na');
+  assert.equal(nab.status, 'fail');
+  assert.deepEqual(nab.counts, { tests: 4, pass: 3, fail: 1, skipped: 0, todo: 0 });
+  assert.ok(nab.failures.some(f => f.name === 'ns2'), JSON.stringify(nab.failures));
+
+  // 整个域都在串行名单里：只在串行阶段跑一次
+  const only = makeRepo({ 'tests/solo/s.test.mjs': node('solo', { serial: true }) });
+  t.after(only.cleanup);
+  const onlyLog = path.join(only.root, 'log');
+  fs.mkdirSync(onlyLog);
+  const ro = await runNode(RUN_TESTS, ['--root', only.root, '--json'], { env: { BM_LOG_DIR: onlyLog } });
+  assert.equal(ro.code, 0, ro.stderr);
+  assert.deepEqual(ro.json.suites[0].counts, { tests: 1, pass: 1, fail: 0, skipped: 0, todo: 0 });
+});
+
+test('run：超时后首领先退出、孙进程仍握着输出管道且不理 SIGTERM 时，按亲手起的进程组清掉，不等孙进程自己退出', { skip: WIN && 'Windows 没有进程组', timeout: 60000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-run-group-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pidFile = path.join(dir, 'grandchild.pid');
+  // 孙进程继承标准输出、不理 SIGTERM、一直不退出；首领收到 SIGTERM 就退出
+  const leader = `const { spawn } = require('node:child_process');
+const g = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(process.env.BM_PIDFILE, String(process.pid)); setInterval(() => {}, 1000)"], { stdio: ['ignore', 'inherit', 'inherit'] });
+setInterval(() => {}, 1000);`;
+  const ready = run(process.execPath, ['-e', leader], { env: { ...process.env, BM_PIDFILE: pidFile }, timeoutMs: 1500, stdout: 'capture', stderr: 'capture' });
+  // 修之前这里要等孙进程自己退出（永远不会），由测试的 timeout 判失败
+  const r = await ready;
+  assert.equal(r.timedOut, true);
+  const pid = +fs.readFileSync(pidFile, 'utf8');
+  assert.ok(await waitFor(() => !alive(pid), 10000), `孙进程 ${pid} 还在`);
+});
+
+test('run：超时后握着输出管道的孙进程另建了进程组时，宽限一过总控关掉自己这一头的管道、按超时结算，不等它放手', { skip: WIN && 'Windows 没有进程组', timeout: 60000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-run-detached-'));
+  const pidFile = path.join(dir, 'grandchild.pid');
+  // 孙进程 detached（自己的进程组，总控按组清不到它）、继承标准输出、不理 SIGTERM、一直不退出；它是本测试起的，收尾按记下的进程号清
+  t.after(() => {
+    try { process.kill(+fs.readFileSync(pidFile, 'utf8'), 'SIGKILL'); } catch { /* 已不在 */ }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const leader = `const { spawn } = require('node:child_process');
+spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(process.env.BM_PIDFILE, String(process.pid)); setInterval(() => {}, 1000)"], { stdio: ['ignore', 'inherit', 'inherit'], detached: true }).unref();
+setInterval(() => {}, 1000);`;
+  // 修之前这里要等孙进程自己放开管道（永远不会），由测试的 timeout 判失败
+  const r = await run(process.execPath, ['-e', leader], { env: { ...process.env, BM_PIDFILE: pidFile }, timeoutMs: 250, stdout: 'capture', stderr: 'capture' });
+  assert.equal(r.timedOut, true);
+  assert.equal(r.leaked, true, '组外还握着管道的进程要记为残留');
+  assert.ok(alive(+fs.readFileSync(pidFile, 'utf8')), '组外的孙进程不该被总控按名字或进程号以外的方式清掉');
 });

@@ -15,8 +15,10 @@ import path from 'node:path';
 import { remoteCommand } from './shell.mjs';
 
 const live = new Set();
-// 中断时先关 stdin：远端 agent 把它当成「控制机已断开」，自己结束子进程、删工作树、释放锁；8 秒内没退出再强制结束
-export async function killTransports(graceMs = 8000) {
+// 中断时先关 stdin：远端 agent 把它当成「控制机已断开」，中断远端命令、写运行记录、删工作树、释放锁再退出；
+// graceMs 内没退出再按本进程起的那个子进程强制结束。
+export const STOP_REPORT_MS = 15_000;
+export async function killTransports(graceMs = STOP_REPORT_MS) {
   const waits = [...live].map(c => new Promise(resolve => {
     if (c.exitCode !== null) return resolve();
     const timer = setTimeout(() => { try { c.kill('SIGKILL'); } catch { /* 已退出 */ } resolve(); }, graceMs);
@@ -31,7 +33,8 @@ function spawnCollect(cmd, args, { input, keepStdin = false, onStderr = s => pro
   return new Promise(resolve => {
     let stdout = '', stderr = '', timedOut = false, done = false;
     let child;
-    try { child = spawn(cmd, args, { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { return resolve({ code: null, stdout, stderr, error: e }); }
+    // POSIX 上另开进程组：派发方对命令行整组发的 SIGINT 不会打断 ssh（否则代理的回报传不回来），停止只经关 stdin
+    try { child = spawn(cmd, args, { cwd, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { return resolve({ code: null, stdout, stderr, error: e }); }
     live.add(child);
     const timer = timeout > 0 ? setTimeout(() => { timedOut = true; try { child.kill('SIGKILL'); } catch { /* 已退出 */ } }, timeout) : null;
     child.stdout.on('data', d => { stdout += d.toString('utf8'); });
