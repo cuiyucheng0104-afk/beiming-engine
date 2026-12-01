@@ -7,7 +7,7 @@
 | 想做的事 | 命令 | 说明 |
 |---|---|---|
 | 跑全部测试 | `node tools/run-tests.mjs`（`npm test`） | 退出码 0 通过；1 有失败；3 环境缺依赖；124 超时 |
-| 跑全部检查 | `node tools/check-all.mjs`（`npm run check`） | 规范、测试、风格索引、案例库、导演规范、语法、更新日志 |
+| 跑全部检查 | `node tools/check-all.mjs`（`npm run check`） | 规范、测试、风格索引、案例库、导演规范、语法、更新日志、阈值与回归集（`floorgate`） |
 | 只看 lint 告警 | `node tools/check-all.mjs --only lint`（`npm run lint`） | 只报告，不影响退出码 |
 | 无显卡冒烟出片 | `node tests/ci/smoke-render.mjs` | 四条路线的模版与《北冥》都真出一遍（无外部运行时或无 GPU 时 b-render / d-render 自动跳过） |
 | 路径与编码检查 | `node tests/ci/windows-paths.mjs` | 目录联接、中文与空格路径、GBK 管道 |
@@ -33,12 +33,14 @@
 
 | 文件位置 | 域 |
 |---|---|
-| `tests/<域>/…` | `<域>`（新测试优先放这里，一个工作包一个域） |
+| `tests/<域>/…` | `<域>`（新测试优先放这里，一个工作包一个域；仓库根与 `tests/` 顶层文件属 `root`） |
 | `engine/audio/…`、`audio/…` | `audio` |
 | `engine/<其他层>/…` | `engine` |
-| `lab/…`、`tools/…` 等其他目录 | 第一级目录名 |
+| `beiming/api/…` | `beiming-api`（不归入 `beiming`，只传 `--only beiming` 会漏跑） |
+| `beiming/bench/…` | `beiming-bench`（不归入 `beiming`，只传 `--only beiming` 会漏跑） |
+| `beiming/<其他目录>/…`、`lab/…`、`tools/…` 等其他目录 | 第一级目录名 |
 
-同名的 `tests/<域>/` 与源码目录里的测试合成一个域，例如 `tests/engine/` 与 `engine/form/form.test.mjs` 都属于 `engine`。旧的 npm 脚本与域的对应：test:routes → `--only ci,production,tools`，test:engine → `--only engine,lab`，test:audio → `--only audio`，test:cases → `--only tools`。旧 `npm test` 里的 routes:check、cases:check 是检查不是测试，现在在 `tools/check-all.mjs` 里。
+同名的 `tests/<域>/` 与源码目录里的测试合成一个域，例如 `tests/engine/` 与 `engine/form/form.test.mjs` 都属于 `engine`。`beiming/api` 与 `beiming/bench` 独立归属 `beiming-api`、`beiming-bench` 域，要连同 `beiming/` 其余测试一起跑时应传 `--only beiming,beiming-api,beiming-bench`。`eval`（`tests/eval/`）属于按需运行的域（`OPT_IN_DOMAINS`），不传 `--only eval` 时默认跳过（不列入默认 `node tools/run-tests.mjs --list` 表格，在 stderr 提示「默认不跑的域：eval」），显式传 `--only eval` 才列出或执行。旧的 npm 脚本与域的对应：test:routes → `--only ci,production,tools`，test:engine → `--only engine,lab`，test:audio → `--only audio`，test:cases → `--only tools`。旧 `npm test` 里的 routes:check、cases:check 是检查不是测试，现在在 `tools/check-all.mjs` 里。
 
 每个域的 Node 测试由一个 `node --test` 进程运行，Python 测试默认由一个解释器进程运行；加上 `--parallel` 时，Python 组与 Node 组分成两条流水线同时跑，且多文件 Python 组（如 `audio:python`）会自动按文件分片并发执行（默认上限 4 进程，受 `tests/<域>/suite.json` 的 `concurrency` 约束，默认限制子进程 BLAS 单线程，也可通过 `--py-workers <n>` 显式指定或传 `1` 关闭分片）。对墙钟耗时做上界断言的 Python 测试文件在模块顶层写一行 `BEIMING_TEST_SERIAL = '<原因>'`：它们不进并发分片，等分片全部跑完再在一个进程里单独跑，结果照常计入；`run-tests.test.mjs` 的「串行名单守卫」查漏标的文件。域与域之间按顺序跑。
 
@@ -51,12 +53,12 @@
   ```
 
   缺少某项能力时，整域跳过并写明原因。能力有 `python`、`python:<模块>`、`browser`（playwright-core 锁定版本的 headless shell）、`ffmpeg`、`sh`、`gpu`、`network`；其中 `gpu` 与 `network` 不自动探测，要设 `BEIMING_TEST_GPU=1` 或 `BEIMING_TEST_NETWORK=1` 才算具备。`--require <能力,…>` 把能力变成前置条件，缺了直接退出码 3，CI 的渲染 job 用它，保证该跑的测试没有因为缺浏览器而被悄悄跳过。
-- **缺依赖不算代码坏了**：测试因为缺 `package.json` 或 `requirements*.txt` 里声明过的依赖而导入失败，整组标为「缺依赖」，退出码 3，并给出安装命令（`npm ci`；Python 侧运行 `npm run setup` 或 `pip install -r requirements.txt`，也可以用 `BEIMING_PY` 指向装好依赖的解释器）。没声明过的模块找不到，仍然按测试失败处理。
+- **缺依赖不算代码坏了**：测试因为缺 `package.json` 或 `requirements.txt` / `requirements.in` / `requirements.lock` 里声明过的依赖而导入失败，整组标为「缺依赖」，退出码 3，并给出安装命令（`npm ci`；Python 侧运行 `npm run setup` 或 `pip install -r requirements.txt`，按锁文件安装可用 `pip install --require-hashes -r requirements.lock`，也可以用 `BEIMING_PY` 指向装好依赖的解释器）。没声明过的模块找不到，仍然按测试失败处理。
 - **会开浏览器的测试**要自己判断浏览器在不在，不在就 `t.skip(原因)`；用完关掉浏览器、服务器和子进程。测试结束后进程组里还有残留进程，`run-tests` 会强制结束它们并写进 warnings。
 
 ## CI 的 job，以及在本机怎么复现
 
-工作流在 `.github/workflows/ci.yml`：filter、unit、check、render（tests-beiming、tests-beiming-api、tests-beiming-bench、tests-rest、smoke 五路并行）、smoke-render（汇总 render 各路）、env-smoke-matrix（三平台自检）、env-smoke（汇总 env-smoke-matrix）、windows-paths。直接由 `pull_request` 触发时，`filter` 用 `git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null` 判定变更是否仅限纯文档（根部 `README.md`/`CHANGELOG.md`/`CONTRIBUTING.md`/`CODE_OF_CONDUCT.md`/`SECURITY.md`、`changelog.d/*.md`、`.github/pull_request_template.md`、`.github/ISSUE_TEMPLATE/*.{md,yml,yaml}`、`docs/**/*.md` 大小写不敏感排除 `docs/style-baselines/` 与 `docs/rights/`）或作品站（`site/` 排除被 `run-tests.mjs` 发现的测试文件）；命中时保留 `check` 与 `unit (Node 22)`，跳过重型 `render`、`env-smoke-matrix` 与 `windows-paths`（非矩阵汇总门 `smoke-render` 与 `env-smoke` 在 `filter` 成功且对应上游跳过时绿灯放行，不卡分支保护）。推送 `main`、手动 `workflow_dispatch` 与 `release.yml` 复用（`workflow_call`）一律跑全套。下面每条命令都与 job 里的一致，在仓库根目录运行。每个 job 都检出完整历史（`fetch-depth: 0`）：金标准清单的源提交都要在本仓库里找得到，浅克隆会报「找不到」。
+工作流在 `.github/workflows/ci.yml`：filter、unit、check、render（tests-beiming、tests-beiming-api、tests-beiming-bench、tests-rest、smoke 五路并行）、smoke-render（汇总 render 各路）、env-smoke-matrix（三平台自检）、env-smoke（汇总 env-smoke-matrix）、windows-paths。直接由 `pull_request` 触发时，`filter` 用 `git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null` 判定变更是否仅限纯文档（根部 `README.md`/`CHANGELOG.md`/`CONTRIBUTING.md`/`CODE_OF_CONDUCT.md`/`SECURITY.md`、`changelog.d/*.md`、`.github/pull_request_template.md`、`.github/ISSUE_TEMPLATE/*.{md,yml,yaml}`、`docs/**/*.md` 大小写不敏感排除 `docs/style-baselines/` 与 `docs/rights/`）或作品站（`site/` 排除被 `run-tests.mjs` 发现的测试文件）；命中时保留 `check` 与 `unit (Node 22)`，跳过重型 `render`、`env-smoke-matrix` 与 `windows-paths`（非矩阵汇总门 `smoke-render` 与 `env-smoke` 在 `filter` 成功且对应上游跳过时绿灯放行，不卡分支保护）。推送 `main`、手动 `workflow_dispatch` 与 `release.yml` 复用（`workflow_call`）一律跑全套。下面每条命令都与 job 里的一致，在仓库根目录运行。每个 job 都检出完整历史（`fetch-depth: 0`）：金标准清单的源提交以及 `check-all` 的 `floorgate` 步骤计算 `merge-base` 都要在本仓库里找得到，浅克隆会报「找不到」或取不到基准。
 
 ### unit（Node 22、Python 3.12）
 
@@ -64,20 +66,29 @@
 
 ```sh
 npm ci
-python3.12 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt   # 有 requirements.lock 时用 --require-hashes -r requirements.lock
+python3.12 -m venv .venv && .venv/bin/python -m pip install --require-hashes -r requirements.lock   # 仓库已附带 requirements.lock（无锁文件时回退 -r requirements.txt）
+node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc
+node tools/fonts/subset.mjs films/wonderx-m0
+node tools/fonts/subset.mjs films/wonderx
 node tools/run-tests.mjs --parallel   # CI 的写法：Python 组与 Node 组两条流水线同时跑；本机想按域顺序看输出就去掉 --parallel
 ```
 
-PowerShell 的写法：`.venv\Scripts\python -m pip install -r requirements.txt`，测试命令相同。
+PowerShell 的写法：`.venv\Scripts\python -m pip install --require-hashes -r requirements.lock`，其余命令相同。干净检出里 `films/wonderx-m0/fonts/` 与 `films/wonderx/fonts/` 不进 git，未先生成这两组 WonderX 字体子集会触发 `style` 域里 `route-a.film-fonts` 规则报错。
 
 ### check
 
 ```sh
+npm ci
+python3.12 -m venv .venv && .venv/bin/python -m pip install --require-hashes -r requirements.lock
 python3.12 -m venv /tmp/bm-lint && /tmp/bm-lint/bin/python -m pip install --require-hashes -r tests/ci/requirements-lint.txt
+node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc
+node tools/fonts/subset.mjs films/wonderx-m0
+node tools/fonts/subset.mjs films/wonderx
+node beiming/kernel/guard.mjs
 PATH="/tmp/bm-lint/bin:$PATH" node tools/check-all.mjs --skip tests
 ```
 
-eslint 要等 `package.json` 的 devDependencies 登记了 eslint、@eslint/js、globals 之后，`npm ci` 才会装上；没装时这一步显示「跳过」，并写明原因。
+干净检出里 `films/wonderx-m0/fonts/` 与 `films/wonderx/fonts/` 不进 git，未先生成这两组 WonderX 字体子集（依赖 `requirements.lock` 中的 `fonttools` / `brotli`）会在 `repo` 步骤触发 `route-a.film-fonts` 报错。CI 还会先跑 `node beiming/kernel/guard.mjs` 检查 `beiming/` 的目录归属、模块引用边界、求值核纯度与体量预算。`check-all` 的阻塞步骤包含 `floorgate`（阈值与回归集，运行 `merge-base` 上的 `beiming/verify/floorguard.mjs`）：默认以 `origin/main` 为基准；推到 `main` 时 `origin/main` 已指向 `HEAD`，CI 通过环境变量 `BEIMING_FLOORGATE_BASE` 传入推前提交（PR 下留空，全零提交号亦按未设处理），本机需要换基准比对时可设 `BEIMING_FLOORGATE_BASE=<提交或引用>`。`package.json` 的 `devDependencies` 已登记 `eslint`、`@eslint/js`、`globals`，`npm ci` 会一并装上；未安装时 `eslint` 这一步显示「跳过」，并写明原因。
 
 ### render 与 smoke-render（无显卡、软件渲染）
 
@@ -87,9 +98,11 @@ CI 里这一块是 matrix 五路并行，各自做一遍环境准备（装依赖
 
 ```sh
 ./node_modules/.bin/playwright-core install chromium-headless-shell
-node tools/fonts/fetch.mjs                                      # A 模版的字体子集要锁定的 OFL 原始字体（一次即可）
+node tools/fonts/fetch.mjs                                      # A 模版与 WonderX 字体子集要锁定的 OFL 原始字体（一次即可）
 export BEIMING_ANGLE=swiftshader BEIMING_GPU=software-ok      # macOS 上也能这样模拟 CI 的软件渲染
 export BEIMING_PY="$PWD/.venv/bin/python"
+node tools/fonts/subset.mjs films/wonderx-m0                    # 干净检出需先生成 WonderX 字体子集（tests-rest 会检查）
+node tools/fonts/subset.mjs films/wonderx
 node tools/run-tests.mjs --require browser,ffmpeg,python --skip-grep "R35 墨线：宽线"
 node tests/ci/smoke-render.mjs --out out/ci/smoke
 ```
@@ -126,8 +139,12 @@ env-smoke-matrix（三平台自检，由非矩阵汇总门 `env-smoke` 收口）
 
 ```powershell
 npm ci
+python -m venv .venv; .venv\Scripts\python -m pip install --require-hashes -r requirements.lock
 $env:BEIMING_PY = "$PWD\.venv\Scripts\python.exe"
-node tools/run-tests.mjs
+node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc
+node tools/fonts/subset.mjs films/wonderx-m0
+node tools/fonts/subset.mjs films/wonderx
+node tools/run-tests.mjs --parallel
 node tools/check-all.mjs --skip tests
 node tests/ci/windows-paths.mjs
 ```

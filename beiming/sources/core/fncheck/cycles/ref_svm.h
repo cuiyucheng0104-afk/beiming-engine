@@ -10,8 +10,10 @@
 #include "kernel/svm/map_range.h"
 #include "kernel/svm/mapping_util.h"
 #include "kernel/svm/math_util.h"
+#include "kernel/svm/mix.h"
 #include "kernel/svm/noisetex.h"
 #include "kernel/svm/ramp_util.h"
+#include "kernel/svm/sepcomb_vector.h"
 #include "kernel/svm/tex_coord.h"
 #include "kernel/util/colorspace.h"
 #include "kernel/util/differential.h"
@@ -206,6 +208,78 @@ static float ref_vector_math_value(const NodeVectorMathType type, const float *i
   return value;
 }
 
+/* ---- 第三批：新版 Mix（浮点、向量、颜色）与拆合向量：kernel/svm/mix.h、sepcomb_vector.h 的真节点函数，输入编成常数 ---- */
+
+static SVMInputFloat3 svm_const3(const float *v) { return SVMInputFloat3{svm_const(v[0]), svm_const(v[1]), svm_const(v[2])}; }
+
+/* 颜色：factor、a、b 在 i[0]、i[1..3]、i[4..6]；混合方式 MIX */
+static float3 ref_mix_color(const float *i, const bool clamp_factor, const bool clamp_result)
+{
+  float stack[SVM_STACK_SIZE] = {};
+  SVMNodeMixColor node = {};
+  node.blend_type = NODE_MIX_BLEND;
+  node.fac = svm_const(i[0]);
+  node.a = svm_const3(i + 1);
+  node.b = svm_const3(i + 4);
+  node.use_clamp = clamp_factor;
+  node.use_clamp_result = clamp_result;
+  node.result_offset = 0;
+  svm_node_mix_color(stack, node);
+  return stack_load_float3(stack, 0);
+}
+
+static float ref_mix_float(const float *i, const bool clamp_factor)
+{
+  float stack[SVM_STACK_SIZE] = {};
+  SVMNodeMixFloat node = {};
+  node.fac = svm_const(i[0]);
+  node.a = svm_const(i[1]);
+  node.b = svm_const(i[2]);
+  node.use_clamp = clamp_factor;
+  node.result_offset = 0;
+  svm_node_mix_float(stack, node);
+  return stack[0];
+}
+
+static float3 ref_mix_vector(const float *i, const bool clamp_factor)
+{
+  float stack[SVM_STACK_SIZE] = {};
+  SVMNodeMixVector node = {};
+  node.fac = svm_const(i[0]);
+  node.a = svm_const3(i + 1);
+  node.b = svm_const3(i + 4);
+  node.use_clamp = clamp_factor;
+  node.result_offset = 0;
+  svm_node_mix_vector(stack, node);
+  return stack_load_float3(stack, 0);
+}
+
+/* Separate XYZ：scene/shader_nodes.cpp 的 SeparateXYZNode::compile 每个分量发一个节点，这里只发第 index 个 */
+static float ref_separate(const float *i, const uint8_t index)
+{
+  float stack[SVM_STACK_SIZE] = {};
+  SVMNodeSeparateVector node = {};
+  node.vector = svm_const3(i);
+  node.vector_index = index;
+  node.out_offset = 0;
+  svm_node_separate_vector<float3>(stack, node);
+  return stack[0];
+}
+
+/* Combine XYZ：CombineXYZNode::compile 发三个节点，各写输出的一格 */
+static float3 ref_combine(const float *i)
+{
+  float stack[SVM_STACK_SIZE] = {};
+  for (uint8_t k = 0; k < 3; k++) {
+    SVMNodeCombineVector node = {};
+    node.in = svm_const(i[k]);
+    node.vector_index = k;
+    node.out_offset = 0;
+    svm_node_combine_vector<float3>(stack, node);
+  }
+  return stack_load_float3(stack, 0);
+}
+
 static const Entry svm_table[] = {
     {"svm_math_add", 3, 1, [](const float *i, float *o) { o[0] = svm_math(NODE_MATH_ADD, i[0], i[1], i[2]); }},
     {"svm_math_subtract", 3, 1, [](const float *i, float *o) { o[0] = svm_math(NODE_MATH_SUBTRACT, i[0], i[1], i[2]); }},
@@ -235,6 +309,16 @@ static const Entry svm_table[] = {
     {"svm_node_mix_blend_clamped", 7, 3, [](const float *i, float *o) {
        put3(o, svm_mix(NODE_MIX_CLAMP, 0.0f, svm_mix_clamped_factor(NODE_MIX_BLEND, i[0], get3(i + 1), get3(i + 4)), zero_float3()));
      }},
+    {"svm_node_mix_color", 7, 3, [](const float *i, float *o) { put3(o, ref_mix_color(i, false, false)); }},
+    {"svm_node_mix_color_clamped", 7, 3, [](const float *i, float *o) { put3(o, ref_mix_color(i, true, true)); }},
+    {"svm_node_mix_float", 3, 1, [](const float *i, float *o) { o[0] = ref_mix_float(i, false); }},
+    {"svm_node_mix_float_clamped", 3, 1, [](const float *i, float *o) { o[0] = ref_mix_float(i, true); }},
+    {"svm_node_mix_vector", 7, 3, [](const float *i, float *o) { put3(o, ref_mix_vector(i, false)); }},
+    {"svm_node_mix_vector_clamped", 7, 3, [](const float *i, float *o) { put3(o, ref_mix_vector(i, true)); }},
+    {"svm_node_separate_vector_x", 3, 1, [](const float *i, float *o) { o[0] = ref_separate(i, 0); }},
+    {"svm_node_separate_vector_y", 3, 1, [](const float *i, float *o) { o[0] = ref_separate(i, 1); }},
+    {"svm_node_separate_vector_z", 3, 1, [](const float *i, float *o) { o[0] = ref_separate(i, 2); }},
+    {"svm_node_combine_vector", 3, 3, [](const float *i, float *o) { put3(o, ref_combine(i)); }},
     {"svm_convert_color_to_float", 3, 1, [](const float *i, float *o) { o[0] = linear_rgb_to_gray(kg, get3(i)); }},
     {"differential_from_compact", 4, 6, ref_differential_from_compact},
     {"svm_texco_bump_offset_dx", 10, 3, [](const float *i, float *o) { put3(o, ref_texco_object(i, NODE_BUMP_OFFSET_DX)); }},

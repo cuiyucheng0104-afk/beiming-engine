@@ -22,7 +22,8 @@
 //! 凹凸（照 Cycles 建图时的做法）：凹凸节点的高度要在着色点与偏一点的两处（`NODE_BUMP_OFFSET_DX`、`_DY`）各算一遍。能力表里
 //! 标了 `position` 的节点（坐标节点）的值随偏移变，它的 emit 里 `{bump_offset}`、`{bump_filter_width}` 换成这一遍的偏移与
 //! 凹凸节点的滤波宽度；连到这种节点上的节点跟着各算一遍，别的节点三遍共用一个变量。凹凸节点的 `bump` 写着哪个输入是高度
-//! （emit 里 `{高度}`、`{高度_dx}`、`{高度_dy}` 是三遍的值）、哪个输入是滤波宽度（只收常数）。高度里又接凹凸的不支持。
+//! （emit 里 `{高度}`、`{高度_dx}`、`{高度_dy}` 是三遍的值）、哪个输入是滤波宽度。高度里又接凹凸的不支持。
+//! 输入的定义写成带 `type` 与 `constantOnly`（原因）的对象时，这个输入只收常数，接线报 `contract.unsupported-input`；凹凸的滤波宽度就是这样。
 
 use crate::pack::{PackError, BAD_VALUE, UNKNOWN_KEY, UNKNOWN_NODE, UNSUPPORTED};
 use serde_json::{Map, Value};
@@ -156,8 +157,9 @@ enum Ty {
     Color,
 }
 
+/// 类型：输出的 `type`，或输入的定义（写类型名，或带 `type` 的对象，见 `constant_only`）。
 fn ty(v: &Value) -> Ty {
-    match v.as_str() {
+    match v.get("type").unwrap_or(v).as_str() {
         Some("float") => Ty::Float,
         Some("vector") => Ty::Vector,
         Some("color") => Ty::Color,
@@ -290,12 +292,11 @@ impl<'a> Compiler<'a> {
         if let Some(k) = n.inputs.keys().find(|k| !ins.contains_key(*k)) {
             return Err(fail(UNKNOWN_KEY, &format!("{nat}.inputs.{k}"), format!("{} 没有这个输入", self.who(i))));
         }
-        let constant = spec.get("bump").and_then(|b| b["filterWidth"].as_str());
         for (name, t) in ins {
             let iat = format!("{nat}.inputs.{name}");
             match (n.inputs.get(name), ty(t)) {
                 (None, _) => return Err(fail(BAD_VALUE, &iat, format!("{} 少了输入 {name}", self.who(i)))),
-                (Some(Input::Link { .. }), _) if constant == Some(name.as_str()) => return Err(fail(UNSUPPORTED, &iat, format!("{}的 {name} 接线核心还不支持：只收常数", self.who(i)))),
+                (Some(Input::Link { .. }), _) if t.get("constantOnly").is_some() => return Err(fail(UNSUPPORTED, &iat, format!("{}的 {name} 接线核心还不支持：{}", self.who(i), t["constantOnly"].as_str().unwrap_or("只收常数")))),
                 (Some(Input::Float(_)), Ty::Vector | Ty::Color) => return Err(fail(BAD_VALUE, &iat, "这个输入的常数要写三个数")),
                 (Some(Input::Vec3(_)), Ty::Float) => return Err(fail(BAD_VALUE, &iat, "这个输入的常数要写一个数")),
                 _ => {}
@@ -637,6 +638,48 @@ o.roughness = min(max(svm_convert_color_to_float(v0), 0.0), 1.0);
         assert_eq!(build(&g).unwrap(), want);
     }
 
+    /// 新版 Mix 的三种数据类型与拆合向量：颜色那种与旧版 MixRGB 调同一个函数（MixRGB 的系数总夹）；拆合向量逐个分量。
+    #[test]
+    fn mix_and_separate_combine_compile_to_these_calls() {
+        let g = json!({
+            "nodes": [
+                { "id": "f", "type": "mix_float", "clampFactor": false, "inputs": { "factor": 1.5, "a": 0.25, "b": { "node": "s", "output": "y" } } },
+                { "id": "v", "type": "mix_vector", "factorMode": "uniform", "clampFactor": true,
+                  "inputs": { "factor": { "node": "f", "output": "result" }, "a": [1.0, 2.0, 3.0], "b": { "node": "c", "output": "vector" } } },
+                { "id": "k", "type": "mix_color", "blendType": "mix", "clampFactor": true, "clampResult": false,
+                  "inputs": { "factor": { "node": "s", "output": "x" }, "a": [0.1, 0.2, 0.3], "b": { "node": "v", "output": "result" } } },
+                { "id": "s", "type": "separate_xyz", "inputs": { "vector": [0.5, 0.25, 0.125] } },
+                { "id": "c", "type": "combine_xyz", "inputs": { "x": { "node": "s", "output": "z" }, "y": 0.0, "z": 1.0 } }
+            ],
+            "outputs": { "baseColor": { "node": "k", "output": "result" }, "roughness": { "node": "f", "output": "result" } }
+        });
+        let want = "\
+let v0 = svm_node_separate_vector(2u, vec3f(0.5, 0.25, 0.125));
+let v1 = svm_node_combine_vector(v0, 0.0, 1.0);
+let v2 = svm_node_separate_vector(1u, vec3f(0.5, 0.25, 0.125));
+let v3 = svm_node_mix_float(false, 1.5, 0.25, v2);
+let v4 = svm_node_mix_vector(true, v3, vec3f(1.0, 2.0, 3.0), v1);
+let v5 = svm_node_separate_vector(0u, vec3f(0.5, 0.25, 0.125));
+let v6 = svm_node_mix_color(true, false, v5, vec3f(0.1, 0.2, 0.3), v4);
+o.base_color = max(v6, vec3f(0.0));
+o.roughness = min(max(v3, 0.0), 1.0);
+";
+        assert_eq!(build(&g).unwrap(), want);
+        let edit = |f: &dyn Fn(&mut Value)| {
+            let mut g = g.clone();
+            f(&mut g);
+            code_of(g)
+        };
+        let (code, msg) = edit(&|g| g["nodes"][1]["factorMode"] = json!("non_uniform"));
+        assert_eq!(code, UNSUPPORTED);
+        assert!(msg.contains("factorMode = non_uniform"), "{msg}");
+        let (code, msg) = edit(&|g| g["nodes"][2]["blendType"] = json!("multiply"));
+        assert_eq!(code, UNSUPPORTED);
+        assert!(msg.contains("blendType = multiply"), "{msg}");
+        assert_eq!(edit(&|g| g["nodes"][0]["inputs"]["a"] = json!([0.0, 0.0, 0.0])).0, BAD_VALUE);
+        assert_eq!(edit(&|g| g["nodes"][3]["inputs"]["vector"] = json!(0.5)).0, BAD_VALUE);
+    }
+
     fn code_of(v: Value) -> (&'static str, String) {
         let e = build(&v).unwrap_err();
         (e.code, format!("{} | {}", e.at, e.message))
@@ -716,7 +759,8 @@ o.roughness = min(max(svm_convert_color_to_float(v0), 0.0), 1.0);
             let mut extra: Vec<String> = vec![];
             if let Some(b) = n.get("bump") {
                 let (h, fw) = (b["height"].as_str().unwrap(), b["filterWidth"].as_str().unwrap());
-                assert!(inputs[h] == "float" && inputs[fw] == "float", "{name}");
+                assert!(ty(&inputs[h]) == Ty::Float && ty(&inputs[fw]) == Ty::Float, "{name}");
+                assert!(inputs[fw]["constantOnly"].as_str().is_some_and(|r| !r.is_empty()), "{name}: 滤波宽度只收常数，要在输入的定义里写明");
                 extra.extend([format!("{h}_dx"), format!("{h}_dy")]);
             }
             if n.get("position").is_some_and(|p| p == true) {
@@ -871,6 +915,43 @@ o.roughness = min(max(v12, 0.0), 1.0);
         assert!(msg.contains("材质 paint") && msg.contains(&format!("不超过 {bytes} 字节")), "{msg}");
         // 实际工程那样的材质（颗粒凹凸）离字节上限有几十倍的余量
         assert!(build(&grainy()).unwrap().len() * 30 < bytes);
+    }
+
+    /// 旧图在主干上能编、离字节上限很近：220 个节点，108 个 MixRGB 的颜色两两相加成一棵树，接到凹凸的高度上（各求三遍）。
+    fn near_limit_mixrgb_bump() -> Value {
+        let co = json!({ "node": "co", "output": "object" });
+        let mut g = vec![
+            json!({ "id": "co", "type": "texture_coordinate", "inputs": {} }),
+            json!({ "id": "len", "type": "vector_math", "operation": "length", "inputs": { "a": co, "b": [0.0, 0.0, 0.0] } }),
+        ];
+        let mut level: Vec<String> = (0..108).map(|k| {
+            g.push(json!({ "id": format!("m{k}"), "type": "mix", "blend": "mix", "clamp": k % 2 == 0,
+                           "inputs": { "fac": { "node": "len", "output": "value" }, "color1": [0.12345, 0.76543, 0.31416], "color2": [0.2718282, 0.5772157, 0.6180340 + k as f64] } }));
+            format!("m{k}")
+        }).collect();
+        let mut adds = 0;
+        while level.len() > 1 {
+            level = level.chunks(2).map(|p| {
+                let out = |id: &String| json!({ "node": id, "output": if id.starts_with('m') { "color" } else { "value" } });
+                let b = p.get(1).map_or(json!(0.0), out);
+                g.push(json!({ "id": format!("a{adds}"), "type": "math", "operation": "add", "clamp": false, "inputs": { "a": out(&p[0]), "b": b, "c": 0.0 } }));
+                adds += 1;
+                format!("a{}", adds - 1)
+            }).collect();
+        }
+        g.push(json!({ "id": "b", "type": "bump", "invert": false, "inputs": { "strength": 1.0, "distance": 0.1, "filterWidth": 0.1, "height": { "node": level[0], "output": "value" } } }));
+        json!({ "nodes": g, "outputs": { "normal": { "node": "b", "output": "normal" } } })
+    }
+
+    /// 已有节点编出的代码不能比主干长：主干上编得过的旧图，在这里也要编得过、字节数不变（主干实测 MAIN_BYTES）。
+    /// 旧节点的调用格式改了（哪怕只多几个字节），接近上限的旧包就会在渲染前报超限。
+    #[test]
+    fn old_graphs_compile_to_no_more_bytes_than_on_main() {
+        const MAIN_BYTES: usize = 64862;
+        let g = near_limit_mixrgb_bump();
+        assert_eq!(g["nodes"].as_array().unwrap().len(), 220);
+        let body = build(&g).unwrap();
+        assert!(body.len() <= MAIN_BYTES, "旧图编出 {} 字节，主干是 {MAIN_BYTES}：旧节点的 emit 要与主干逐字节相同，新写法用转发函数", body.len());
     }
 
     #[test]

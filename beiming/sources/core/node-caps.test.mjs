@@ -30,13 +30,19 @@ const SEEN_OPTIONS = {
 
 test('实际工程里出现过的节点类型，能力表里都登记了：支持，或写明原因的不支持', () => {
   assert.equal(caps.format, 'core-node-caps/0.1');
-  const byBlender = new Map(Object.entries(caps.nodes).map(([name, n]) => [n.blender, [name, n]]));
-  assert.equal(byBlender.size, Object.keys(caps.nodes).length, '一个 Blender 节点类型只登记一次');
+  // 一个 Blender 节点按数据类型同步成几种 Cycles 节点时（新版 Mix），每种各登记一项，写 blenderDataType；别的只登记一次
+  const key = n => `${n.blender}/${n.blenderDataType ?? ''}`;
+  const byBlender = new Map(Object.entries(caps.nodes).map(([name, n]) => [key(n), [name, n]]));
+  assert.equal(byBlender.size, Object.keys(caps.nodes).length, '一个 Blender 节点类型（与数据类型）只登记一次');
+  for (const [name, n] of Object.entries(caps.nodes)) {
+    if (n.blenderDataType) assert.ok(!byBlender.has(`${n.blender}/`), `${name}：分数据类型登记的节点不能再有一项不分的`);
+  }
   for (const type of SEEN) {
-    const hit = byBlender.get(type);
-    assert.ok(hit, `${type} 没登记：在 node-caps.json 里加一项（还没做就写 status: unsupported 与 reason）`);
-    const [name, n] = hit;
-    assert.ok(n.status === 'supported' || (n.status === 'unsupported' && n.reason), `${name} 的 status 要是 supported，或 unsupported 加 reason`);
+    const hits = [...byBlender.values()].filter(([, n]) => n.blender === type);
+    assert.ok(hits.length, `${type} 没登记：在 node-caps.json 里加一项（还没做就写 status: unsupported 与 reason）`);
+    for (const [name, n] of hits) {
+      assert.ok(n.status === 'supported' || (n.status === 'unsupported' && n.reason), `${name} 的 status 要是 supported，或 unsupported 加 reason`);
+    }
   }
 });
 
@@ -60,7 +66,14 @@ test('支持的节点：每个输出有类型与 emit，emit 里的占位都是�
     assert.match(n.source, /kernel\/svm\//, `${name} 要写数学定义的出处`);
     // 凹凸节点的高度另有偏 dx、dy 两遍的占位；坐标节点（position）的 emit 里有这一遍的偏移与滤波宽度
     const extra = [...(n.bump ? [`${n.bump.height}_dx`, `${n.bump.height}_dy`] : []), ...(n.position ? ['bump_offset', 'bump_filter_width'] : [])];
-    if (n.bump) for (const k of [n.bump.height, n.bump.filterWidth]) assert.equal(n.inputs[k], 'float', `${name}.bump 指的 ${k} 要是浮点输入`);
+    // 输入的定义：类型名，或 { type, constantOnly: 原因 }（只收常数）
+    const typeOf = v => (typeof v === 'string' ? v : v.type);
+    for (const [k, v] of Object.entries(n.inputs)) {
+      assert.ok(['float', 'vector', 'color'].includes(typeOf(v)), `${name}.inputs.${k}`);
+      if (typeof v !== 'string') assert.deepEqual(Object.keys(v).sort(), ['constantOnly', 'type'], `${name}.inputs.${k}`);
+    }
+    if (n.bump) for (const k of [n.bump.height, n.bump.filterWidth]) assert.equal(typeOf(n.inputs[k]), 'float', `${name}.bump 指的 ${k} 要是浮点输入`);
+    if (n.bump) assert.ok(n.inputs[n.bump.filterWidth].constantOnly, `${name}：滤波宽度只收常数，要在输入的定义里写 constantOnly`);
     const keys = new Set([...Object.keys(n.options ?? {}), ...Object.keys(n.inputs), ...extra]);
     for (const [out, o] of Object.entries(n.outputs)) {
       assert.ok(['float', 'vector', 'color'].includes(o.type), `${name}.${out}`);

@@ -18,6 +18,12 @@ INPUTS = {
     'math': {'Value': 'a', 'Value_001': 'b', 'Value_002': 'c'},
     'map_range': {'Value': 'value', 'From Min': 'fromMin', 'From Max': 'fromMax', 'To Min': 'toMin', 'To Max': 'toMax'},
     'mix': {'Fac': 'fac', 'Color1': 'color1', 'Color2': 'color2'},
+    # 新版 Mix：插口标识带数据类型的后缀，Cycles 同步时去掉（blender/shader.cpp）；用不到的那几组插口在 Blender 里是隐藏的
+    'mix_float': {'Factor_Float': 'factor', 'A_Float': 'a', 'B_Float': 'b'},
+    'mix_vector': {'Factor_Float': 'factor', 'A_Vector': 'a', 'B_Vector': 'b'},
+    'mix_color': {'Factor_Float': 'factor', 'A_Color': 'a', 'B_Color': 'b'},
+    'separate_xyz': {'Vector': 'vector'},
+    'combine_xyz': {'X': 'x', 'Y': 'y', 'Z': 'z'},
     'ambient_occlusion': {'Distance': 'distance'},
     'bevel': {'Radius': 'radius'},
     'mapping': {'Vector': 'vector', 'Location': 'location', 'Rotation': 'rotation', 'Scale': 'scale'},
@@ -31,6 +37,8 @@ INPUTS = {
 }
 OUTPUTS = {
     'math': {'Value': 'value'}, 'map_range': {'Result': 'result'}, 'mix': {'Color': 'color'},
+    'mix_float': {'Result_Float': 'result'}, 'mix_vector': {'Result_Vector': 'result'}, 'mix_color': {'Result_Color': 'result'},
+    'separate_xyz': {'X': 'x', 'Y': 'y', 'Z': 'z'}, 'combine_xyz': {'Vector': 'vector'},
     'ambient_occlusion': {'AO': 'ao'}, 'bevel': {'Normal': 'normal'}, 'mapping': {'Vector': 'vector'},
     'noise_texture': {'Fac': 'fac'}, 'texture_coordinate': {'Object': 'object'}, 'bump': {'Normal': 'normal'},
     'camera': {'View Distance': 'viewDistance'}, 'rgb_ramp': {'Color': 'color'},
@@ -40,6 +48,9 @@ OPTIONS = {
     'math': {'operation': lambda n: n.operation, 'clamp': lambda n: n.use_clamp},
     'map_range': {'dataType': lambda n: n.data_type, 'interpolation': lambda n: n.interpolation_type, 'clamp': lambda n: n.clamp},
     'mix': {'blend': lambda n: n.blend_type, 'clamp': lambda n: n.use_clamp},
+    'mix_float': {'clampFactor': lambda n: n.clamp_factor},
+    'mix_vector': {'factorMode': lambda n: n.factor_mode, 'clampFactor': lambda n: n.clamp_factor},
+    'mix_color': {'blendType': lambda n: n.blend_type, 'clampFactor': lambda n: n.clamp_factor, 'clampResult': lambda n: n.clamp_result},
     'ambient_occlusion': {'samples': lambda n: n.samples, 'inside': lambda n: n.inside, 'onlyLocal': lambda n: n.only_local},
     'bevel': {'samples': lambda n: n.samples},
     'mapping': {'vectorType': lambda n: n.vector_type},
@@ -50,8 +61,11 @@ OPTIONS = {
                  'elements': lambda n: n.color_ramp.elements},
     'vector_math': {'operation': lambda n: n.operation},
 }
-# 能力表里有、但核心只收常数的输入（核心 README「材质节点图」）
-CONSTANT_ONLY = {('bump', 'Filter Width'): '核心的凹凸只收常数滤波宽度'}
+
+
+def input_type(spec):
+    """能力表里一个输入的定义：类型名，或 {type, constantOnly: 原因}（只收常数，接线写不出）"""
+    return spec if isinstance(spec, str) else spec['type']
 
 
 class GraphError(ValueError):
@@ -103,7 +117,8 @@ def build_graph(material, shader, caps, scales=(1.0,)):
     （Y 朝上）里，连线上记 frame='core'，只许接原理化 BSDF 的 Normal；Blender 轴上的向量接 Normal 时补一次换轴。
 
     来源记成 ('const', 值, 类型) 或 ('link', 连线, 坐标系)。"""
-    by_blender = {e.get('blender'): (t, e) for t, e in caps['nodes'].items()}
+    # 按数据类型同步成几种 Cycles 节点的（新版 Mix）照 blenderDataType 分开登记
+    by_blender = {(e.get('blender'), e.get('blenderDataType')): (t, e) for t, e in caps['nodes'].items()}
     limits = caps['limits']
     nodes, ids, active, walking, synthetic = [], {}, set(), set(), {}
     state = {'object': False}
@@ -149,9 +164,10 @@ def build_graph(material, shader, caps, scales=(1.0,)):
     def source(socket, path, keep=False):
         """输入插口的来源。没接线时取这个插口的常数（类型是这个插口的）；keep 时（转接点、静音直通的那个输入）
         交回 DANGLING，由下游第一个真正的输入当作自己没接线（Blender 展开节点树时删掉这条悬空的连线）"""
-        if not socket.is_linked:
+        # 从停用的输出口（例如 Mix 换了数据类型后留下的）接来的连线，Cycles 同步时跳过（blender/shader.cpp 加连线时查 is_available）
+        links = [l for l in socket.links if getattr(l.from_socket, 'enabled', True)] if socket.is_linked else []
+        if not links:
             return DANGLING if keep else ('const', _constant(socket), socket_type(socket, path))
-        links = list(socket.links)
         if len(links) != 1 or not links[0].is_valid or links[0].is_muted:
             fail('unsupported', f'{socket.name} 的连线无效或被静音', node_id(path, socket.node))
         r = output(links[0].from_node, links[0].from_socket, path)
@@ -224,7 +240,11 @@ def build_graph(material, shader, caps, scales=(1.0,)):
         return ('link', link, 'core' if ntype in ('bump', 'bevel') else 'blender')
 
     def kind_of(node, where):
-        hit = by_blender.get(node.bl_idname)
+        hit = by_blender.get((node.bl_idname, None))
+        if hit is None and hasattr(node, 'data_type'):
+            hit = by_blender.get((node.bl_idname, str(node.data_type)))
+            if hit is None:
+                fail('unknown', f'{node.bl_idname}（数据类型 {node.data_type}）不在能力表里', where)
         if hit is None:
             fail('unknown', f'{node.bl_idname} 不在能力表里', where)
         if hit[1]['status'] != 'supported':
@@ -243,7 +263,13 @@ def build_graph(material, shader, caps, scales=(1.0,)):
         mapping = INPUTS[ntype]
         for socket in node.inputs:
             name = mapping.get(socket.identifier)
-            only = CONSTANT_ONLY.get((ntype, socket.identifier))
+            if not getattr(socket, 'enabled', True):
+                # 停用的输入口（Mix 别的数据类型那几组、向量数学用不到的那个）：上面留着的连线 Cycles 同步时跳过
+                # （blender/shader.cpp 加连线时查 is_available），能力表要的输入照样取插口上的常数
+                if name is not None:
+                    inputs[name] = at(('const', _constant(socket), socket_type(socket, path)), input_type(entry['inputs'][name]))[1]
+                continue
+            only = name and not isinstance(entry['inputs'][name], str) and f'核心只收常数：{entry["inputs"][name]["constantOnly"]}'
             if socket.is_linked and (name is None or only):
                 # 能力表外的输入没接线时不影响已支持的输出，接了线就写不出
                 fail('unsupported', f'{socket.name} 接了线，{only or "能力表里没有这个输入"}', where)
@@ -253,7 +279,7 @@ def build_graph(material, shader, caps, scales=(1.0,)):
             if got is DANGLING or (ntype == 'noise_texture' and name == 'vector' and not socket.is_linked):
                 # 没接线或接到悬空的转接点、静音直通：Blender 取生成坐标，契约写不出
                 fail('unsupported', '向量输入没接线时 Blender 取生成坐标，契约写不出', where)
-            got = at(got, entry['inputs'][name])
+            got = at(got, input_type(entry['inputs'][name]))
             refuse_core(got, where)
             inputs[name] = got[1]
         missing = set(entry['inputs']) - set(inputs)

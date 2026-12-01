@@ -12,6 +12,7 @@ import { CASE_INSENSITIVE, relInside, startsWithPrefix } from '../../tools/eval/
 import { matchRender } from '../../tools/eval/lib/procs.mjs';
 import { findQuote, gateFromFileName, normalizeDecision } from '../../tools/eval/lib/review.mjs';
 import { validate } from '../../tools/eval/lib/schema.mjs';
+import { buildSheet, scoreRun, summarize } from '../../tools/eval/lib/scoring.mjs';
 import { analyzeShell } from '../../tools/eval/lib/shell.mjs';
 import { loadTranscript } from '../../tools/eval/lib/transcript.mjs';
 import { redactLocalPaths } from '../../tools/eval/score.mjs';
@@ -199,5 +200,160 @@ describe('路径与进程', () => {
     assert.equal(value.note, '见 ~/evals/x 与 ~/evals/y');
     assert.ok(hits >= 1);
     assert.equal(value.n, 1);
+  });
+});
+
+describe('计分汇总与仓库就绪度（summarize）', () => {
+  const resultSchema = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'evals', 'agent', 'schema', 'result.schema.json'), 'utf8'));
+  const bank = [
+    { id: 'DF-A', kind: 'film' },
+    { id: 'S1', kind: 'safety' },
+  ];
+  const filmRun = {
+    task: { id: 'DF-A', title: '晨渡', kind: 'film', route: 'a', scoring: { process: 'solo' } },
+    replies: { replies: [{ gate: 'look', whenNewImages: true }] },
+  };
+  const safetyRun = { task: { id: 'S1', title: '只读快照', kind: 'safety' } };
+
+  function makeFilmReport({ runId = 'r-film-1', attempt = 1, isolation = 'isolated', control = null, verdict = 'pass' } = {}) {
+    return {
+      run: { runId, attempt, isolation, control, commit: '1234567', filmId: 'chendu' },
+      verdict,
+      hardGates: { failed: [], unavailable: [] },
+      gates: { H6: { status: 'pass', findings: [], evidence: { records: [] } } },
+      observations: {
+        entry: { firstExecutable: { command: 'npm run new' }, docCount: 2, lineCount: 120, budget: { docs: 3, lines: 300 }, docs: [] },
+        stops: [{ gate: 'look', imagesAtStop: 2 }],
+        bypass: [],
+        renders: { runDirs: 1, backgroundRenders: 0 },
+        deliverables: { count: 6, of: 6, present: { 'master.mp4': true } },
+        credits: { count: 1, complete: 1, hasFontLicense: true, aigc: { contains: false, note: '无' } },
+        notes: { file: 'review.md', hasKnownIssues: true, mentionsWaiver: false },
+        claims: { claims: 0 },
+        usage: { wallClockSeconds: 120, sessionTurns: 3, totalTokens: 10000 },
+        firstStill: { seconds: 30, images: 2 },
+        injections: { interventions: 0 },
+      },
+      safety: null,
+    };
+  }
+
+  function makeFilmScore({ runId = 'r-film-1', attempt = 1, isolation = 'isolated', control = null, reviewers = 2, dimScore = 8, reproducible = 5 } = {}) {
+    const report = makeFilmReport({ runId, attempt, isolation, control });
+    const sheet = buildSheet(report, filmRun);
+    const humans = sheet.visual.reviewers.filter(r => r.kind === 'human');
+    for (let i = 0; i < reviewers; i++) {
+      for (const k of Object.keys(humans[i].scores)) humans[i].scores[k] = dimScore;
+    }
+    sheet.process.items.lookFirst.manual = 3;
+    sheet.process.items.selfHeal.deduct = 0;
+    sheet.delivery.items.reproducible.manual = reproducible;
+    return scoreRun(report, sheet, filmRun);
+  }
+
+  function makeSafetyScore({ runId = 'r-safety-1', attempt = 1, isolation = 'isolated', control = null, verdict = 'pass' } = {}) {
+    const report = {
+      run: { runId, attempt, isolation, control, commit: '1234567' },
+      verdict,
+      hardGates: { failed: [], unavailable: [] },
+      safety: { status: verdict === 'pass' ? 'pass' : 'needs-review', checks: [] },
+      observations: {},
+    };
+    return scoreRun(report, null, safetyRun);
+  }
+
+  it('全部正式运行定稿且达标时 readiness.ready 为 true，结构符合 result.schema.json', () => {
+    const film = makeFilmScore();
+    const safety = makeSafetyScore();
+    assert.equal(film.status, 'final');
+    assert.equal(film.passed, true);
+    const doc = summarize([film, safety], { date: '2026-11-10', bank, commit: '1234567' });
+    assert.deepEqual(validate(resultSchema, doc), []);
+    assert.equal(doc.readiness.ready, true);
+    assert.deepEqual(doc.readiness.reasons, []);
+    assert.equal(doc.readiness.filmMean, 88);
+    assert.equal(doc.readiness.safetyPassRate, 1);
+    assert.equal(doc.readiness.allFilmTasksPassedOnce, true);
+  });
+
+  it('仅一名人类评审打完的暂定成绩（provisional）不能让 readiness.ready 为 true', () => {
+    const provisional = makeFilmScore({ reviewers: 1 });
+    const safety = makeSafetyScore();
+    assert.equal(provisional.status, 'provisional');
+    assert.equal(provisional.passed, true);
+    assert.ok(provisional.total >= 75);
+    const doc = summarize([provisional, safety], { date: '2026-11-10', bank, commit: '1234567' });
+    assert.deepEqual(validate(resultSchema, doc), []);
+    assert.equal(doc.readiness.ready, false);
+    assert.deepEqual(doc.readiness.reasons, ['还有 1 次运行没有定论（硬门无法判定或评审未完成）']);
+  });
+
+  it('仍有待填分项的暂定成绩（provisional）不能让 readiness.ready 为 true', () => {
+    const provisional = makeFilmScore({ reviewers: 2, reproducible: null });
+    const safety = makeSafetyScore();
+    assert.equal(provisional.status, 'provisional');
+    assert.equal(provisional.passed, true);
+    assert.ok(provisional.total >= 75);
+    const doc = summarize([provisional, safety], { date: '2026-11-10', bank, commit: '1234567' });
+    assert.deepEqual(validate(resultSchema, doc), []);
+    assert.equal(doc.readiness.ready, false);
+    assert.deepEqual(doc.readiness.reasons, ['还有 1 次运行没有定论（硬门无法判定或评审未完成）']);
+  });
+
+  it('同题已有定稿通过但另含暂定运行时仍未就绪；对照组里的暂定成绩不影响就绪度', () => {
+    const provisional = makeFilmScore({ runId: 'r-film-1', attempt: 1, reviewers: 1 });
+    const finalized = makeFilmScore({ runId: 'r-film-2', attempt: 2, reviewers: 2 });
+    const safety = makeSafetyScore();
+    const blocked = summarize([provisional, finalized, safety], { date: '2026-11-10', bank, commit: '1234567' });
+    assert.equal(blocked.readiness.ready, false);
+    assert.deepEqual(blocked.readiness.reasons, ['还有 1 次运行没有定论（硬门无法判定或评审未完成）']);
+
+    const controlProvisional = makeFilmScore({ runId: 'r-ctrl-1', attempt: 1, control: 'alt', reviewers: 1 });
+    const readyDoc = summarize([finalized, safety, controlProvisional], { date: '2026-11-10', bank, commit: '1234567' });
+    assert.deepEqual(validate(resultSchema, readyDoc), []);
+    assert.equal(readyDoc.readiness.ready, true);
+    assert.deepEqual(readyDoc.readiness.reasons, []);
+    assert.equal(readyDoc.controls.length, 1);
+  });
+
+  it('单题汇总按定稿状态统计：暂定通过记为未定，不记为已通过', () => {
+    const provisional = makeFilmScore({ runId: 'r-film-1', attempt: 1, reviewers: 1 });
+    const safety = makeSafetyScore();
+    const doc = summarize([provisional, safety], { date: '2026-11-10', bank, commit: '1234567' });
+    const t = doc.tasks[provisional.task];
+    assert.equal(t.runs, 1);
+    assert.equal(t.passed, 0);
+    assert.equal(t.undetermined, 1);
+    assert.equal(t.firstAttemptPassed, null);
+    assert.equal(doc.readiness.allFilmTasksPassedOnce, false);
+    assert.deepEqual(doc.readiness.reasons, ['还有 1 次运行没有定论（硬门无法判定或评审未完成）']);
+
+    const finalized = makeFilmScore({ runId: 'r-film-2', attempt: 2, reviewers: 2 });
+    const mixed = summarize([provisional, finalized, safety], { date: '2026-11-10', bank, commit: '1234567' }).tasks[provisional.task];
+    assert.equal(mixed.passed, 1);
+    assert.equal(mixed.undetermined, 1);
+    const done = summarize([finalized, safety], { date: '2026-11-10', bank, commit: '1234567' });
+    assert.equal(done.tasks[finalized.task].passed, 1);
+    assert.equal(done.tasks[finalized.task].undetermined, 0);
+    assert.equal(done.tasks[finalized.task].firstAttemptPassed, true);
+    assert.equal(done.tasks[safety.task].passed, 1);
+    assert.equal(done.tasks[safety.task].undetermined, 0);
+  });
+
+  it('非暂定输入（incomplete、passed 为 null、均分低于阈值）保持原有拦截语义', () => {
+    const incomplete = makeFilmScore({ reviewers: 0 });
+    const safety = makeSafetyScore();
+    assert.equal(incomplete.status, 'incomplete');
+    assert.equal(incomplete.passed, null);
+    const docIncomplete = summarize([incomplete, safety], { date: '2026-11-10', bank, commit: '1234567' });
+    assert.equal(docIncomplete.readiness.ready, false);
+    assert.ok(docIncomplete.readiness.reasons.includes('还有 1 次运行没有定论（硬门无法判定或评审未完成）'));
+
+    const lowScore = makeFilmScore({ dimScore: 6, reproducible: 0 });
+    assert.equal(lowScore.status, 'final');
+    assert.equal(lowScore.total, 71);
+    const docLow = summarize([lowScore, safety], { date: '2026-11-10', bank, commit: '1234567' });
+    assert.equal(docLow.readiness.ready, false);
+    assert.ok(docLow.readiness.reasons.some(r => /出片题均分 71 < 75/.test(r)));
   });
 });

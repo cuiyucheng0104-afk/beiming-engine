@@ -9,7 +9,7 @@
 //     JSON 仍然合法、换行符不变；重复执行没有副作用。改完输出「目录补丁」（每个文件的新 sha256 与大小），
 //     由 casebook 工具据此更新 cases/catalog.json，否则 casebook check 会报校验和不符。
 // D02 补充约定：这些链接属于第三方（MiniMax 的 OSS），签名已于 2026-11-04 前后过期，用户无法也无需轮换密钥，去掉查询串即可。
-// 退出码（附录 C1）：0 成功；4 list --check 发现清单过期；2 用法错误（含目标文件有未提交改动）；3 不在 git 仓库；1 工具自身出错。
+// 退出码（附录 C1）：0 成功；4 list --md --check <文件> 发现清单过期；2 用法错误（含目标文件有未提交改动）；3 不在 git 仓库；1 工具自身出错。
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
 import fs from 'node:fs';
@@ -18,17 +18,16 @@ import crypto from 'node:crypto';
 import { EXIT, parseCli, runMain, wantsHelp, UsageError, EnvError } from './lib/cli.mjs';
 import { listFiles, readEntry, lineIndex, gitLines } from './lib/repo.mjs';
 import { signedUrlInfo } from './lib/patterns.mjs';
-import { globToRegExp } from './lib/reuse.mjs';
 import { REPO_ROOT } from './lib/scan.mjs';
 
 const HELP = `北冥仓库 · 带签名查询串的链接：清单与清理（清理是草案，第二波由案例库属主执行）
 用法：
-  node tools/compliance/signed-urls.mjs list [--json] [--md] [--out <文件> | --check <文件>]
+  node tools/compliance/signed-urls.mjs list [--json] [--md [--out <文件> | --check <文件>]]
   node tools/compliance/signed-urls.mjs strip [--path <通配>] [--write] [--patch-out <文件>] [--allow-dirty] [--json]
 选项：
   --md                 清单输出成 Markdown（默认是纯文本摘要）
   --out <文件>         把 Markdown 清单写到文件（只在 list --md 时可用）
-  --check <文件>       核对该文件与当前清单一致，不一致退出码 4
+  --check <文件>       核对该文件与当前清单一致，不一致退出码 4（只在 list --md 时可用）
   --path <通配>        strip 只处理匹配的文件，默认 cases/source/**
   --write              真正改写文件；不加时只演练
   --patch-out <文件>   把目录补丁（新 sha256 与大小）写成 JSON
@@ -66,8 +65,12 @@ const caseOf = f => (f.startsWith('cases/source/') ? f.split('/')[2] : f.startsW
 
 export function renderList(items) {
   const L = ['# 带签名查询串的链接清单', ''];
-  L.push('> 本页由 `node tools/compliance/signed-urls.mjs list --md --out docs/rights/signed-urls.md` 生成，不要手改；`--check` 核对是否最新。清单不含签名、密钥与过期时间戳的原值。', '');
-  L.push('这些链接来自历史配音的 TTS 原始响应（第三方 MiniMax 的 OSS 下载地址）。按 D02 的补充约定：签名已经过期，用户无法也无需轮换密钥，在新提交里去掉查询串即可，不改写历史。清理由案例库属主（P16）在第二波用 `node tools/compliance/signed-urls.mjs strip` 执行，步骤见 [README.md](README.md)「签名链接的清理」。', '');
+  L.push('> 本页由 `node tools/compliance/signed-urls.mjs list --md --out docs/rights/signed-urls.md` 生成，不要手改；`node tools/compliance/signed-urls.mjs list --md --check docs/rights/signed-urls.md` 核对是否最新。清单不含签名、密钥与过期时间戳的原值。', '');
+  if (items.length === 0) {
+    L.push('当前仓库实扫为 **0 处**。历史配音 TTS 原始响应里留存的 281 处已过期签名下载链接已于 2026-11-10 在新提交（`2067409d`）里去掉查询串并同步 `cases/catalog.json`（不改写历史，D02 补充约定）；清理前的逐条明细可在版本历史里查看，清理与核对步骤见 [README.md](README.md)「签名链接的清理」。', '');
+  } else {
+    L.push('这些链接来自历史配音的 TTS 原始响应（第三方 MiniMax 的 OSS 下载地址）。按 D02 的补充约定：签名已经过期，用户无法也无需轮换密钥，在新提交里去掉查询串即可，不改写历史。清理由案例库属主（P16）在第二波用 `node tools/compliance/signed-urls.mjs strip` 执行，步骤见 [README.md](README.md)「签名链接的清理」。', '');
+  }
   const hosts = [...new Set(items.map(i => i.host))].sort();
   const expired = items.filter(i => i.expired === true).length, live = items.filter(i => i.expired === false).length;
   const dates = items.map(i => i.expires).filter(Boolean).sort();
@@ -87,6 +90,20 @@ export function renderList(items) {
   }
   L.push('');
   return L.join('\n');
+}
+
+// 目录边界的 **/ 支持匹配零层或多层目录（避免漏掉零层中间目录的文件）。
+function pathGlobToRegExp(glob) {
+  let re = '';
+  for (let j = 0; j < glob.length; j++) {
+    const c = glob[j];
+    if (c === '\\' && glob[j + 1] === '*') { re += '\\*'; j++; }
+    else if (c === '*' && glob[j + 1] === '*' && glob[j + 2] === '/' && (j === 0 || glob[j - 1] === '/')) { re += '(?:.*/)?'; j += 2; }
+    else if (c === '*' && glob[j + 1] === '*') { re += '.*'; j++; }
+    else if (c === '*') re += '[^/]*';
+    else re += c.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${re}$`);
 }
 
 function dirtyFiles(root, files) {
@@ -130,7 +147,7 @@ await runMain('compliance.signed-urls', async () => {
   }
   // strip（草案）
   if (values.md || values.out || values.check) throw new UsageError('--md、--out、--check 只用于 list');
-  const pathRe = globToRegExp(values.path || 'cases/source/**');
+  const pathRe = pathGlobToRegExp(values.path || 'cases/source/**');
   const items = findSignedUrls(root, { pathRe });
   const byFile = new Map();
   for (const i of items) { if (!byFile.has(i.file)) byFile.set(i.file, []); byFile.get(i.file).push(i); }
@@ -164,7 +181,7 @@ await runMain('compliance.signed-urls', async () => {
     `${values.write ? '已改写' : '演练（未写文件）'}：${files.length} 个文件，共去掉 ${items.length} 处查询串`,
     ...patch.slice(0, 10).map(p => `  ${p.file}  -${p.removed} 处  ${p.oldSize}→${p.newSize} 字节`),
     patch.length > 10 ? `  …另有 ${patch.length - 10} 个文件（--json 看全部）` : '',
-    values.write ? '下一步：用目录补丁更新 cases/catalog.json 的 sha256 与 size，再跑 python tools/casebook.py check 与 node tools/compliance/scan.mjs --only signed-urls' : '确认无误后加 --write 执行（建议同时加 --patch-out 保存目录补丁）',
+    values.write ? '下一步：用目录补丁更新 cases/catalog.json 的 sha256 与 size，再跑 node tools/env/py.mjs tools/casebook.py check 与 node tools/compliance/scan.mjs --only signed-urls' : '确认无误后加 --write 执行（建议同时加 --patch-out 保存目录补丁）',
   ].filter(Boolean).join('\n');
   return { exitCode: EXIT.OK, outputs, result: { written: !!values.write, files: patch }, text };
 }, { json });

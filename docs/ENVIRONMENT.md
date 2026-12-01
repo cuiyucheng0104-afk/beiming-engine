@@ -40,7 +40,7 @@ QA 还会用到 blackdetect、freezedetect、signalstats、select、gblur、ssim
 | 平台 | 状态 | GPU 后端（`BEIMING_ANGLE`） | 说明 |
 |---|---|---|---|
 | macOS arm64 | 2026-11-10 全新克隆实测：只装 Node 时 doctor 退出 3 并给出修复顺序；setup 之后 doctor `--gpu required` 退出 0 | `metal`（默认） | 主力开发机 |
-| Windows x64（NVIDIA RTX 工作站） | 锁文件已按此平台解析（都有二进制轮子）；`core.autocrlf=true` 的全新克隆在 macOS 上模拟实测（归档以外没有 CRLF）；setup 与 doctor 尚待在工作站上实测 | `vulkan` | 主力出片机，见 [RTX 工作站](RTX工作站.md)；出片封装暂时还要 Git for Windows 的 `sh`（`Git\bin` 加进 PATH） |
+| Windows x64（NVIDIA RTX 工作站） | 锁文件已按此平台解析（都有二进制轮子）；`core.autocrlf=true` 的全新克隆在 macOS 上模拟实测（归档以外没有 CRLF）；setup 与 doctor 尚待在工作站上实测 | `vulkan` | 主力出片机，见 [RTX 工作站](RTX工作站.md)；常规出片封装（`engine/render/lib/mux.mjs`）与声音重建（`audio/build.py`）已默认走 Node / Python，不再要求把 `Git\bin` 加进 PATH |
 | Linux x64 | 锁文件已按此平台解析；CI 目标平台 | 有 NVIDIA 用 `vulkan`；没有显卡时用 `swiftshader`，按软件渲染记录 | 需要系统库与中文字体 |
 
 ## 安装：macOS
@@ -80,7 +80,7 @@ npm ci && npm run setup && npm run env:doctor -- --route a
 - **换行**：仓库的 `.gitattributes` 已经让文本一律按 LF 检出，`core.autocrlf` 设成什么都不影响；上面那条 `git config core.autocrlf false` 是给旧检出的保险。
 - **Python**：Windows 上通常没有 `python3` 命令，`python` 可能只是应用商店的空壳。仓库的 npm 脚本与文档统一经 `node tools/env/py.mjs` 启动 Python，它会找到 `.venv`；自己调用时也这样写：`node tools/env/py.mjs tools/casebook.py list`。
 - **中文输出**：`py.mjs` 固定 `PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`，重定向到文件或管道时不会再报 `UnicodeEncodeError: 'gbk'`（用 `PYTHONIOENCODING=gbk` 模拟中文 Windows 实测：`node tools/env/py.mjs tools/casebook.py list > x.txt` 退出 0，直接用 Python 运行退出 1）。直接调用 Python 时先设 `$env:PYTHONUTF8 = '1'`。
-- **sh（过渡期）**：A 的 `build.sh`、C 的 `engine/render/build.mjs`、B 的 `native.mjs` 目前都要用 sh 调用 `engine/render/mux.sh`（清单见下文「sh 入口盘点」）。装 Git for Windows 后，doctor 会自己找到 `Git\bin\sh.exe`；但这些入口按名字调用 `sh`，所以还要把 **`Git\bin`** 加进 PATH：`$env:Path += ';C:\Program Files\Git\bin'`（当前窗口有效；长期生效在「系统属性 → 环境变量」里加）。不要加 `Git\usr\bin`：那里的 `find`、`sort` 会盖掉 Windows 自带的同名命令，而且直接用 `usr\bin\sh.exe` 时脚本里找不到 sed、awk。装在别处时设 `$env:BEIMING_SH`。Node 版封装合入后不再需要 sh。
+- **sh（仅兼容壳与 `.sh` 声音脚本用）**：常规 A/B/C/D 出片与声音重建不再依赖 `sh`——A 模版的 `build.sh` 已删，`engine/render/build.mjs` 与 `audio/check.py` 已默认走 Node 版封装 `engine/render/lib/mux.mjs`，B 的 `native.mjs` 直接调 ffmpeg，音频重建走 `audio/build.py`（`npm run audio:build`），`tools/film/lib/session.mjs` 仅在声音脚本为 `.sh` 时才把 `sh` 列入预检（清单见下文「sh 入口盘点」）。只有在直接运行保留的 `.sh` 兼容壳，或运行带 `.sh` 声音脚本的命令（例如 `npm run beiming:build` 默认传 `--audio audio/build.sh`；新作品用 `.py` 声音脚本不需要）时才需要 POSIX `sh`。装 Git for Windows 后工具会经 `findSh()` 自动找到 `Git\bin\sh.exe`，**不要求**把 `Git\bin` 加进 PATH（也不要把 `Git\usr\bin` 加进 PATH：那里的 `find`、`sort` 会盖掉 Windows 自带的同名命令，而且直接用 `usr\bin\sh.exe` 时脚本里找不到 sed、awk）。Git 装在非默认位置时设 `$env:BEIMING_SH`。
 - **PowerShell 拦截 npm**：报「此系统上禁止运行脚本」时，把命令里的 `npm` 换成 `npm.cmd`，或者由你自己决定是否执行 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`。
 - 设环境变量用 `$env:名字 = '值'`（只对当前窗口有效），不要照抄 bash 的 `名字=值 命令` 写法。
 
@@ -139,7 +139,7 @@ npm run env:doctor -- --route a
 
 ## 环境变量
 
-doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_`、`BNE_`、`RAEA_` 开头却不在下表里的变量（多半是拼错）。下表与 [`tools/env/spec.json`](../tools/env/spec.json) 一一对应；代码里新读一个变量而没有登记，`repo-check` 会报错。
+doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_`、`BNE_`、`RAEA_`、`THREERT_` 开头却不在下表里的变量（多半是拼错）。下表与 [`tools/env/spec.json`](../tools/env/spec.json) 一一对应；生产代码（含 `beiming/`、`engine/`、`tools/`、`routes/`、`.githooks/` 等目录以及 Rust `.rs` 源码）新读一个变量而没有登记，`repo-check` 会报错。
 
 | 变量 | 归属 | 作用 | 默认 |
 |---|---|---|---|
@@ -193,8 +193,13 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `BEIMING_FPS` | 声音 | 统一出片传给声音脚本的帧率；A 模版 `sound.py` 与 `film.json` 不一致时退出 4 | 由统一出片设置 |
 | `BEIMING_FRAMES` | 声音 | 统一出片传给声音脚本的总帧数，核对方式同上 | 由统一出片设置 |
 | `FREESOUND_TOKEN` | 声音（Freesound） | Freesound API Key；仅在用 `tools/fetch_sfx.py` 搜索或下载 CC0 真实录音音效（供 `audio/mix.py --real-sfx`）时需要 | 不设（默认合成音效不需要） |
+| `MINIMAX_API_KEY` | 声音（MiniMax） | MiniMax 云端语音合成（`engine.audio.voice`，`provider=minimax`）的 API Key；也可存入系统钥匙串 `beiming-minimax` | 不设（离线 `synthetic`/`say`/`command` 不需要） |
+| `BEIMING_MINIMAX_KEY` | 声音（MiniMax） | `MINIMAX_API_KEY` 的备用名；未设 `MINIMAX_API_KEY` 时由 MiniMax 配音适配层读取 | 不设 |
+| `BEIMING_SFX_ROOT` | 声音 | 音效库可选本机挂载根目录（向后兼容；解析顺序优先本机缓存，再查此目录，最后按需拉取） | 不设 |
+| `BEIMING_SFX_CACHE` | 声音 | 音效库本机缓存目录（`tools/sfx_library.py` 的 `--cache-dir` 优先） | `~/.cache/beiming/sfx` |
+| `BEIMING_SFX_REMOTE` | 声音 | 音效库按需拉取使用的 rclone 远端名（`--remote` 优先；未设时回退到索引清单配置） | 不设（按清单配置或 gid 直链拉取） |
 | `BEIMING_FONT_CACHE` | 字体（tools/fonts） | 原始 OFL 字体的缓存目录（`fetch` 下载、`subset` 子集化都读它）；多个检出可以共用一份 | 仓库根的 `.cache/fonts`（已被 git 忽略） |
-| `BEIMING_SH` | 过渡期 sh | POSIX sh 的完整路径；Windows 上 Git for Windows 装在非默认位置时用。sh 入口全部改成 Node 后不再需要 | PATH 里的 sh；Windows 上再找 Git for Windows 的 `bin\sh.exe` |
+| `BEIMING_SH` | 过渡期 sh | POSIX sh 的完整路径（Windows 上 Git for Windows 装在非默认位置时用）；常规出片已默认走 Node / Python，仅直接调用 `.sh` 兼容壳或 `.sh` 声音脚本时需要 | PATH 里的 sh；Windows 上自动查找 Git for Windows 的 `bin\sh.exe` |
 | `RAEA_BIN` | B 路线 | 原生运行时可执行文件的完整路径；安装包要保留 `bin/` 与 `share/` | 不设（B 路线必需） |
 | `BNE_ALLOW_VERSION` | B 路线 | 临时放行未验证的运行时版本（先重跑验收）；光追外部后端 rt 也认它 | 不设 |
 | `BNE_RT_BIN` | B 路线 | 光追外部后端 rt（实验）的渲染器可执行文件的完整路径；渲染器不随仓库分发，版本与哈希按 `engine/native/rt.lock.json` 核对 | 不设（只有用 `npm run b:rt` 时需要） |
@@ -208,6 +213,50 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `RAEA_BAKE_WORKERS` | B 路线（原生运行时） | 运行时的烘焙并发；逐帧比对时设 1 | 运行时默认 |
 | `BEIMING_PT_BIN` | D 路线（北冥光追） | 路径追踪运行时 `threert-render` 可执行文件的完整路径；版本与 sha256 按 `engine/pathtrace/runtime.lock.json` 核对 | `~/.cache/beiming/pathtrace/<版本>/bin/threert-render`（Windows 下 `.exe`） |
 | `BEIMING_BLENDER` | Blender（帧源 / 标准答案机 / 资产工具） | 指定 Blender 5.2.3 可执行文件的完整路径；版本与 sha256 按 `tools/env/spec.json` 的 `blender` 段核对 | macOS 优先 `/Applications/Blender.app/Contents/MacOS/Blender`，再找 PATH 里的 `blender`；Linux / Windows 找 PATH 里的 `blender` |
+| `BLENDER_BIN` | Blender（帧源 / 标准答案机 / 资产工具） | 装配烘焙工具（`beiming/sources/blender/bake.mjs`）兼容读取的 Blender 可执行路径别名，优先透传为 `BEIMING_BLENDER` | 不设（未设时回退到 `BEIMING_BLENDER` 与系统查找） |
+| `BEIMING_API_URL` | 北冥 API 与代理（`beiming/api`） | 北冥 API 命令行与 MCP 薄壳默认连接的服务地址；`--url` 优先 | `http://127.0.0.1:8080` |
+| `BEIMING_API_TOKEN` | 北冥 API 与代理（`beiming/api`） | 北冥 API 命令行与 MCP 会话的鉴权令牌；`--token` 优先 | 不设 |
+| `BEIMING_AGENT_ENDPOINT` | 北冥 API 与代理（`beiming/api`） | 北冥 API 委托模式与代理循环调用的模型接口地址 | 不设 |
+| `BEIMING_AGENT_API_KEY` | 北冥 API 与代理（`beiming/api`） | 北冥 API 委托模式与代理循环调用的模型接口密钥 | 不设 |
+| `BEIMING_AGENT_MODEL` | 北冥 API 与代理（`beiming/api`） | 北冥 API 委托模式与代理循环使用的默认模型名 | 不设 |
+| `BEIMING_DIRECTOR_MODEL` | 北冥 API 与代理（`beiming/api`） | 北冥 API 委托模式中导演角色专用模型名；未设时回退到 `BEIMING_AGENT_MODEL` | 同 `BEIMING_AGENT_MODEL` |
+| `BEIMING_WORKER_MODEL` | 北冥 API 与代理（`beiming/api`） | 北冥 API 委托模式中镜头工角色专用模型名；未设时回退到 `BEIMING_AGENT_MODEL` | 同 `BEIMING_AGENT_MODEL` |
+| `BEIMING_REVIEW_ENDPOINT` | 北冥 API 与代理（`beiming/api`） | 北冥 API 异族视觉审片客户端的模型接口地址；与 `BEIMING_REVIEW_API_KEY`、`BEIMING_REVIEW_MODEL` 齐备时启用 | 不设（未齐备时审片记 `not-run`） |
+| `BEIMING_REVIEW_API_KEY` | 北冥 API 与代理（`beiming/api`） | 北冥 API 异族视觉审片客户端的模型接口密钥 | 不设 |
+| `BEIMING_REVIEW_MODEL` | 北冥 API 与代理（`beiming/api`） | 北冥 API 异族视觉审片客户端使用的模型名 | 不设 |
+| `BEIMING_REVIEW_CONCURRENCY` | 北冥 API 与代理（`beiming/api`） | 北冥 API 异族视觉审片投票并发数上限（`1..16` 的安全整数；非法值抛参数错误） | `1` |
+| `BEIMING_DENY_READ_DIRS` | 北冥沙箱与基准（`beiming/bench`、`beiming/jobs`） | 基准评测隔离执行时额外禁止读取的目录列表（按系统路径分隔符分隔） | 不设 |
+| `BEIMING_APP` | 北冥沙箱与基准（`beiming/bench`、`beiming/jobs`） | 沙箱执行层（`beiming/jobs/sandbox.mjs`）注入给受隔离进程的只读引擎目录路径，供隔离核验读取（不要手动设） | 由沙箱层设置（容器内为 `/app`） |
+| `BEIMING_CORE_RENDER` | 北冥核心光追内核（`beiming/sources/core`） | 核心路径追踪渲染程序 `core-render` 可执行文件的完整路径；未设时查找 `chassis/build.mjs` 按当前源码编好的版本 | 不设（按源码哈希查找已编译程序） |
+| `BEIMING_OIDN_LIB` | 北冥核心光追内核（`beiming/sources/core`） | 构建和校验带 OIDN 降噪的 `core-render` 时指定的 OIDN 动态库目录；未设时从 Blender 安装目录查找 | 不设（从 `BEIMING_BLENDER` 或系统 Blender 查找） |
+| `BEIMING_CORE_LADDER_ROOT` | 北冥核心光追内核（`beiming/sources/core`） | 核心对拍阶梯（第 3–6 级与光路通道对拍）参考包根目录；`--root` 优先 | 不设 |
+| `BEIMING_CORE_TEST_PACKS` | 北冥核心光追内核（`beiming/sources/core`） | 核心同帧重渲一致性核对（`rerender.mjs`）使用的外部场景包目录列表（按系统路径分隔符分隔） | 不设 |
+| `BEIMING_CHASSIS_E2E` | 北冥核心光追内核（`beiming/sources/core`） | 设 `1` 时核心底盘解析量具自动现编 `core-render` 且渲不出时直接失败；否则仅复用已编好的程序并按环境跳过 | 不设 |
+| `BEIMING_CORE_BATCH` | 北冥核心光追内核（`beiming/sources/core`） | 固定核心路径追踪单次提交的采样批大小（`1..64` 的整数）；非法值直接报错 | 不设（由内核按步长自动调度） |
+| `BEIMING_CORE_FILM_DUMP` | 北冥核心光追内核（`beiming/sources/core`） | 调试开关：设为文件路径时把读回的原始输出缓冲（小端 f32）写盘，并旁写同名前缀的 `.params` | 不设 |
+| `CARGO_NET_OFFLINE` | 北冥核心光追内核（Cargo） | 设为 `true` 或 `1` 时，`chassis/build.mjs` 调 `cargo` 构建显式附带 `--offline`，禁止访问 crates.io | 不设 |
+| `CXX` | 北冥核心光追内核（C++ 编译器） | 编译 Cycles 对拍参考程序（`beiming/sources/core/fncheck/cycles/build.mjs`）使用的 C++20 编译器 | macOS 为 `clang++`，其余平台为 `g++` |
+| `THREERT_EDIT_RESERVE` | 北冥核心光追内核（ThreeRT） | 硬件光追下可编辑几何体预留增长空间的缩放系数（`0` 表示不预留） | `1.0` |
+| `THREERT_LOOP_GUARD` | 北冥核心光追内核（ThreeRT） | 着色器遍历循环保护步数上限（`0` 关闭，正整数覆写上限） | 软件遍历与浏览器默认 `65536`，桌面硬件光追默认不设 |
+| `THREERT_UNIFORM_TABLES` | 北冥核心光追内核（ThreeRT） | 是否把有界表（纹理页、物体、实例、介质）改放 uniform 缓冲：`1` 开启、`0` 关闭 | Android 开启，其余平台关闭 |
+| `THREERT_TABLE_VIEWS` | 北冥核心光追内核（ThreeRT） | 内核是否按独立缓冲视图绑定七张场景表：`1` 开启、`0` 走整块偏移 | 非合并布局下桌面开启、Android 关闭 |
+| `THREERT_PIPELINE_CACHE` | 北冥核心光追内核（ThreeRT） | 跨次运行复用已编译管线的磁盘缓存目录 | 不设（不落盘缓存） |
+| `THREERT_LAST_DIRECT` | 北冥核心光追内核（ThreeRT） | 路径末顶点的直接光采样模式：`1` 全部直接光、`0` 关闭、`sun` 仅方向光 | Android 为 `1`，其余平台为 `0` |
+| `THREERT_KERNEL_STRICT` | 北冥核心光追内核（ThreeRT） | 是否开启严格射线有效性守卫（拦截非有限射线或负长度射线）：`1` 开启、`0` 关闭 | Android 为 `1`，其余平台为 `0` |
+| `THREERT_CUTOUT_LITE` | 北冥核心光追内核（ThreeRT） | 硬件光追下透明镂空遍历简化档位：`0` 完整、`1` 阴影/次级射线视作不透明、`2` 主射线限最多 4 层镂空 | Android 为 `1`，其余平台为 `0` |
+| `THREERT_LIGHT_PICK` | 北冥核心光追内核（ThreeRT） | 次级顶点是否改按数量加权随机挑一类光源采样（减少每顶点阴影射线数）：`1` 开启、`0` 关闭 | `0` |
+| `THREERT_CHECKED` | 北冥核心光追内核（ThreeRT） | 驱动诊断开关：启用 naga 着色器运行时检查（`0` 关闭、`1` 全开，或位掩码 `2` 越界 / `4` 循环 / `8` 光追初始化） | `0` |
+| `THREERT_LIGHT_TILES` | 北冥核心光追内核（ThreeRT） | 多局域光场景是否启用灯光分块表（`F_LISTS`）：`1` 开启、`0` 关闭 | 桌面开启，Android 关闭 |
+| `THREERT_FEATURES` | 北冥核心光追内核（ThreeRT） | 性能分析用位掩码：按位限制编译进内核的可选特性集 | 不设（按场景实际需要启用） |
+| `THREERT_FEATURES_ON` | 北冥核心光追内核（ThreeRT） | 性能分析用位掩码：强制把指定特性位编译进内核（即便场景未用到） | 不设 |
+| `THREERT_MERGED` | 北冥核心光追内核（ThreeRT） | 设为 `1` 时在原生端强制使用与浏览器相同的合并存储缓冲布局（仅软件遍历，限 8 个存储缓冲） | wasm32 默认开启，原生端关闭 |
+| `THREERT_HWRT` | 北冥核心光追内核（ThreeRT） | 设为 `0` 时禁用硬件光追查询，改走软件 Compute BVH 求交 | 设备支持且未启用合并布局时开启 |
+| `THREERT_SEED` | 北冥核心光追内核（ThreeRT） | 路径追踪内核随机数种子（32 位无符号整数），用于多独立种子噪声地板测量 | `24301`（`0x5eed`） |
+| `THREERT_LIGHT_GROUPS` | 北冥核心光追内核（ThreeRT） | 设为 `0` 时关闭局域光分组包围球剔除，改对全部局域光逐一测试（A/B 对照用） | 开启 |
+| `THREERT_ENV_NEE` | 北冥核心光追内核（ThreeRT） | 烘焙环境贴图（HDRI / 大气天空）是否启用直接光源采样（NEE）：`1` 开启、`0` 关闭 | 桌面开启，Android 关闭 |
+| `THREERT_LTREE` | 北冥核心光追内核（ThreeRT） | 设为 `0` 时关闭发光体灯光树重要性采样，退回全局功率 CDF（A/B 对照用） | 开启 |
+| `THREERT_INSTANCING` | 北冥核心光追内核（ThreeRT） | 静态重复模型实例化开关：`0` 全部展平为独立网格，`log` 打印实例化统计 | 开启 |
+| `THREERT_POSE_SHARE` | 北冥核心光追内核（ThreeRT） | 设为 `0` 时关闭同姿态蒙皮模型网格共享，改对每个实例单独蒙皮（A/B 对照用） | 开启（需开启实例化） |
 | `LEMO_ANGLE` | C 路线历史复刻 | 风格库甲（`cases/vendor/lemo-opuscar`）渲染核心的 ANGLE 后端，作用同 `BEIMING_ANGLE` | 该库默认 |
 | `PLAYWRIGHT_CHROME` | C 路线历史复刻 | 风格库甲渲染核心的浏览器可执行文件，作用同 `BEIMING_CHROME` | 该库默认 |
 | `RENDER_SLOTS` | C 路线历史复刻 | 整机渲染并发名额：`engine/render`（`--slots` 的默认值）与风格库甲的渲染核心都认 | 不设不限（风格库甲按该库默认） |
@@ -223,6 +272,10 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `BEIMING_DEBUG` | 命令约定（tools/lib） | 设 1 时，命令遇到内部错误（`failure.internal`，退出 1）在 stderr 打印堆栈；平时只打印一句原因与下一步 | 不设 |
 | `BEIMING_TEST_GPU` | 测试与 CI | 设 1 表示本机有独显：`npm test` 才跑 `suite.json` 声明 `requires: gpu` 的测试域 | 不设，这类测试域整域跳过并写明原因 |
 | `BEIMING_TEST_NETWORK` | 测试与 CI | 设 1 表示可以联网：`npm test` 才跑声明 `requires: network` 的测试域 | 不设，同上 |
+| `BEIMING_TEST_FILES` | 测试与 CI（内部） | `npm test` 传给 Python 测试驱动子进程的待跑测试文件清单（JSON 数组），不要手动设 | 由 `run-tests` 设置 |
+| `BEIMING_TEST_ROOT` | 测试与 CI（内部） | `npm test` 传给 Python 测试驱动子进程的仓库根目录，不要手动设 | 由 `run-tests` 设置 |
+| `BEIMING_TEST_GREP` | 测试与 CI（内部） | `npm test` 传给 Python 测试驱动子进程的用例过滤关键字（对应 `--grep`），不要手动设 | 由 `run-tests` 设置 |
+| `BEIMING_TEST_SKIP` | 测试与 CI（内部） | `npm test` 传给 Python 测试驱动子进程的跳过模式列表（JSON 数组），不要手动设 | 由 `run-tests` 设置 |
 | `BEIMING_SYNTAX_ROOT` | 测试与 CI（内部） | `npm run check` 传给语法检查子进程的仓库根，不要手动设 | 由 check-all 设置 |
 | `BEIMING_SYNTAX_FILES` | 测试与 CI（内部） | `npm run check` 传给语法检查子进程的待查文件清单（JSON 数组），不要手动设 | 由 check-all 设置 |
 | `BEIMING_FLOORGATE_BASE` | 测试与 CI | `npm run check` 的「阈值与回归集」一步取 merge-base 用的基准；CI 推到 main 时设成推之前的提交，全零的提交号当没设 | `origin/main` |
@@ -230,6 +283,15 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `BEIMING_EVAL_CLAUDE` | 评测（tools/eval） | 驱动被测会话的 claude 可执行文件（也可以是 `cli.js` 或测试桩 `.mjs`）；`--claude` 优先 | PATH 里的 `claude` |
 | `BEIMING_EVAL_HOME` | 评测（tools/eval） | 评测工具当作家目录的位置；测试用，在假家目录里构造个人指令文件 | 系统家目录 |
 | `CLAUDE_CONFIG_DIR` | 评测（Claude Code） | Claude Code 的配置目录；隔离会话把它指向运行目录里的空目录 `session/config/`，`finish` 从这里找会话记录 | Claude Code 默认（家目录下的 `.claude`） |
+| `ANTHROPIC_API_KEY` | 评测（Claude Code） | 隔离评测会话（`eval:drive`）检查是否具备 Claude Code 认证凭据时读取的 API Key 环境变量之一 | 不设 |
+| `CLAUDE_CODE_OAUTH_TOKEN` | 评测（Claude Code） | 隔离评测会话（`eval:drive`）检查是否具备 Claude Code 认证凭据时读取的 OAuth 令牌变量之一 | 不设 |
+| `ANTHROPIC_AUTH_TOKEN` | 评测（Claude Code） | 隔离评测会话（`eval:drive`）检查是否具备 Claude Code 认证凭据时读取的认证令牌变量之一 | 不设 |
+| `CLAUDE_CODE_USE_BEDROCK` | 评测（Claude Code） | 隔离评测会话（`eval:drive`）识别是否走 Bedrock 认证路径的开关变量 | 不设 |
+| `CLAUDE_CODE_USE_VERTEX` | 评测（Claude Code） | 隔离评测会话（`eval:drive`）识别是否走 Vertex 认证路径的开关变量 | 不设 |
+| `CLAUDE_CODE_USE_FOUNDRY` | 评测（Claude Code） | 隔离评测会话（`eval:drive`）识别是否走 Foundry 认证路径的开关变量 | 不设 |
+| `BEIMING_PRECOMMIT_ALLOW` | 提交钩子（`.githooks`） | 提交前检查临时放行项（逗号分隔的检查 id），仅对当次提交生效，且只在非代理会话（未设 `CLAUDECODE=1`）下生效 | 不设 |
+| `BEIMING_PRECOMMIT_GIT_TIMEOUT_MS` | 提交钩子（`.githooks`） | 提交前检查调用 git 子进程的超时上限（毫秒），超时退出 124 | `60000` |
+| `CLAUDECODE` | 提交钩子（Claude Code） | Claude Code 工具为子进程设置的会话标记；提交前钩子检测到 `1`/`true`/`yes` 时忽略 `BEIMING_PRECOMMIT_ALLOW` | 由 Claude Code 设置 |
 
 ## 渲染器 × 环境变量
 
@@ -302,13 +364,13 @@ npm run setup
 
 ## sh 入口盘点
 
-仓库里还有 3 个 POSIX sh 入口（A 模版的 `build.sh` 与 `fonts/fetch_fonts.sh` 已删，分别由 `npm run film -- build` 与 `node tools/fonts/fetch.mjs` 取代）。它们是 Windows 上「PowerShell 里直接跑」的主要障碍，按下表改成 Node 或 Python 入口后，doctor 的 `shell.sh` 一项自动消失（清单的机器可读版本在 `tools/env/spec.json` 的 `shEntrypoints`，doctor 与本表同源）。
+仓库里还保留 3 个 POSIX sh 兼容壳（A 模版的 `build.sh` 与 `fonts/fetch_fonts.sh` 已删，分别由 `npm run film -- build` 与 `node tools/fonts/fetch.mjs` 取代）。三者的跨平台 Node / Python 入口均已默认生效，常规 A/B/C/D 出片与声音重建不再要求 Windows 配置 `sh` 或修改 PATH；仅直接调用这些兼容壳，或运行带 `.sh` 声音脚本的命令（如 `npm run beiming:build` 默认传 `--audio audio/build.sh`）时才会触发 `sh` 预检。装 Git for Windows 后 `findSh()` 会自动找到 `Git\bin\sh.exe`；等这 3 个兼容壳彻底移除后，doctor 的 `shell.sh` 一项自动不再要求 `sh`（清单的机器可读版本在 `tools/env/spec.json` 的 `shEntrypoints`，doctor 与本表同源）。
 
 | 入口 | 属主 | 谁在调用 | 替代方案 |
 |---|---|---|---|
-| `build.sh` | P06 | `sh build.sh`；`tests/production/render-pipeline.test.mjs` | `node tools/film/cli.mjs build . --profile beiming-1040p24`；`build.sh` 留一个版本作兼容壳 |
-| `audio/build.sh` | P11 | `build.sh` | Python 入口 `audio/build.py`，经 `node tools/env/py.mjs audio/build.py` 调用，由 tools/film 的混音步骤接上 |
-| `engine/render/mux.sh` | P04 | `build.sh`、`engine/render/build.mjs`、`engine/render/native.mjs`、`audio/check.py`、`tests/production/render-pipeline.test.mjs` | `engine/render/lib/mux.mjs`：参数与退出码不变；ffmpeg 经 `FFMPEG` / `FFPROBE` 解析；两遍响度用 ebur128 的结果在 Node 里算；`mux.sh` 改成调用它的薄壳 |
+| `build.sh` | P06 | `sh build.sh`；`tests/production/render-pipeline.test.mjs` | `npm run beiming:build`（即 `node tools/film/beiming.mjs`，等价于 `node tools/film/cli.mjs build films/beiming-10s --page films/beiming-10s --out-root out/beiming --profile beiming-1040p24 --audio audio/build.sh`）；`build.sh` 现为调用它的兼容壳 |
+| `audio/build.sh` | P11 | `sh audio/build.sh`；`tools/film/beiming.mjs`（默认传 `--audio audio/build.sh`） | `npm run audio:build`（即 `node tools/audio/build.mjs`）或 `node tools/env/py.mjs audio/build.py`；`audio/check.py` 已默认走 Node 版封装 `engine/render/lib/mux.mjs`；`audio/build.sh` 现为调用 `audio/build.py` 的兼容壳 |
+| `engine/render/mux.sh` | P04 | `sh engine/render/mux.sh`；`tests/production/render-pipeline.test.mjs`（`engine/render/build.mjs` 与 `audio/check.py` 已默认走 `engine/render/lib/mux.mjs`，`engine/render/native.mjs` 直接调 ffmpeg） | `node engine/render/lib/mux.mjs`（已默认生效：参数与退出码不变；ffmpeg 经 `FFMPEG` / `FFPROBE` 解析；两遍响度用 ebur128 的结果在 Node 里按档位算）；`mux.sh` 现为调用它的兼容壳 |
 
 给改写这些入口的人，`tools/env/` 里有现成的跨平台积木，不要再各写一套：
 
