@@ -474,13 +474,16 @@ pub struct GpuLight {
     ///    color 的口径里，面光的由内核现算）；
     /// y　平行光 one_minus_cosangle 的位（1 − cos 半角；照 Cycles 不存 cos：张角 0.526° 时 f32 的 cos 只剩约 0.5% 的有效位）；
     /// z　灯光链接的成员掩码：第 s 位是 1，接收者集合号为 s 的物体受这盏灯照（全 1：照所有物体；集合号只到 31）；
-    /// w　灯组槽位（低 16 位，`LIGHTGROUP_SLOT_NONE`：不进任何灯组）与 `SHADER_USE_MIS`。
+    /// w　灯组槽位（低 16 位，`LIGHTGROUP_SLOT_NONE`：不进任何灯组）、`SHADER_USE_MIS` 与 `SHADER_EXCLUDE_CAMERA`。
     pub cy: [u32; 4],
 }
 
 /// 灯记录 `cy.w` 里的位：这盏灯做多重重要性采样（材质采样打中它时按两侧密度加权，否则材质一侧的密度当 0），位照 Cycles 的
 /// `SHADER_USE_MIS`（kernel/types.h）。
 pub const SHADER_USE_MIS: u32 = 1 << 28;
+/// 灯记录 `cy.w` 里的位：相机射线看不见这盏灯，位照 Cycles 的 `SHADER_EXCLUDE_CAMERA`（kernel/types.h）。默认带着；只有场景包里
+/// `visibleToCamera` 的矩形灯不带（`pack::build` 清掉），内核在相机射线上看它（light.wgsl 的 `bm_rect_camera`）。
+pub const SHADER_EXCLUDE_CAMERA: u32 = 1 << 24;
 /// 灯记录 `cy.w` 的低 16 位是灯组槽位，全 1 表示不进任何灯组。
 pub const LIGHTGROUP_SLOT_MASK: u32 = 0xffff;
 pub const LIGHTGROUP_SLOT_NONE: u32 = LIGHTGROUP_SLOT_MASK;
@@ -488,7 +491,7 @@ pub const LIGHTGROUP_SLOT_NONE: u32 = LIGHTGROUP_SLOT_MASK;
 impl GpuLight {
     /// `cy` 的默认值：eval_fac 1、不是平行光、照所有物体、不进灯组，做不做多重重要性采样照 `mis`。
     fn cy_default(mis: bool) -> [u32; 4] {
-        [1f32.to_bits(), 0, u32::MAX, LIGHTGROUP_SLOT_NONE | if mis { SHADER_USE_MIS } else { 0 }]
+        [1f32.to_bits(), 0, u32::MAX, LIGHTGROUP_SLOT_NONE | SHADER_EXCLUDE_CAMERA | if mis { SHADER_USE_MIS } else { 0 }]
     }
 }
 

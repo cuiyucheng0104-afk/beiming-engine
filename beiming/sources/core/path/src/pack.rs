@@ -1093,17 +1093,16 @@ fn check_tables(p: &Pack) -> R<()> {
 /// 相机（`light` 为 None）或一盏非平行光的灯，内核从矩阵里实际要用的那几列单位化得出有限值（与内核一样按单精度算）：
 /// - 相机：-Z 列（前方）、Y 列（上方）与两者的叉积（右方；scene.rs `camera_data`、motion.rs `Cam::new`）；X 列不用。
 /// - 点光：只用平移列（表里的数都已查过是有限的），不查。
-/// - 不对相机可见的面光：-Z 列（法线）、X 列（一条边）与两者的叉积（另一条边；scene.rs `gpu_light`、light.wgsl）；Y 列不用。
-/// - 对相机可见的面光：建成发光的卡片，矩阵先拆成缩放、旋转、平移（`world_at`），X、Y、Z 三列都要单位化得出（scene.rs `card_tris`）。
+/// - 面光（对不对相机可见都一样，都建成解析的矩形纯光）：-Z 列（法线）、X 列（一条边）与两者的叉积（另一条边；scene.rs
+///   `gpu_light`、light.wgsl）；Y 列不用。
 fn used_axes_ok(m: &[f32], light: Option<&Light>) -> bool {
     let m = Mat4::from_cols_slice(m);
     let axis = |v: Vec3| m.transform_vector3(v).try_normalize();
     let pair = |a: Vec3, b: Vec3| matches!((axis(a), axis(b)), (Some(a), Some(b)) if a.cross(b).try_normalize().is_some());
-    match light.map(|l| (&l.kind, l.visible)) {
+    match light.map(|l| &l.kind) {
         None => pair(Vec3::NEG_Z, Vec3::Y),
-        Some((LightKind::Point { .. } | LightKind::Sun { .. }, _)) => true,
-        Some((LightKind::Rect { .. }, false)) => pair(Vec3::NEG_Z, Vec3::X),
-        Some((LightKind::Rect { .. }, true)) => [Vec3::X, Vec3::Y, Vec3::Z].into_iter().all(|v| axis(v).is_some()),
+        Some(LightKind::Point { .. } | LightKind::Sun { .. }) => true,
+        Some(LightKind::Rect { .. }) => pair(Vec3::NEG_Z, Vec3::X),
     }
 }
 
@@ -1247,7 +1246,10 @@ pub fn kernel_light(l: &Light, watts: f64) -> desc::Light {
             barn_door_angle: 90.0,
             volumetric_scattering: 1.0,
             specular_scale: 1.0,
-            visible: l.visible,
+            // 相机看得见的矩形灯也照解析的矩形纯光建（不建发光卡片）：灯光链接、分灯组、材质采样打中它的多重重要性采样都照纯光的
+            // 那一路走，与 Cycles 一样灯就是灯、只多一个相机可见的标志（`build` 清掉 SHADER_EXCLUDE_CAMERA）。建成发光卡片时它是
+            // 发光三角形，链接与灯组都不认
+            visible: false,
         },
         LightKind::Point { .. } => desc::Light::Point { color, cast_shadow: true, intensity: (watts / (4.0 * std::f64::consts::PI)) as f32, radius: 0.0, range: 0.0, volumetric_scattering: 1.0, specular_scale: 1.0 },
         LightKind::Sun { irradiance, .. } => desc::Light::Directional { color, cast_shadow: true, intensity: irradiance as f32, angular_diameter: SUN_ANGLE_DEG, volumetric_scattering: 1.0, specular_scale: 1.0 },
@@ -1390,7 +1392,7 @@ fn tri_normal(p: [[f64; 3]; 3]) -> [f64; 3] {
 
 /// 第 `k` 帧建成内核的 `World`。网格、材质、每行实例（一行一个 `Instanced` 物体，矩阵原样进实例表，不经平移-旋转-缩放
 /// 分解）、灯、相机、背景。缩放全为 0 的那一行这一帧不建。灯与相机的物体变换由矩阵分解得来，`build` 之后再按原样的
-/// 矩阵重算一次（矩形纯光、点光、平行光、相机）；只有相机看得见的矩形灯（发光卡片）用分解过的变换。
+/// 矩阵重算一次（矩形纯光、点光、平行光、相机）。
 /// 法线照 Cycles 的存储精度过一遍（`crate::packed_normal`）。关掉只给负对照用
 pub const CYCLES_NORMAL_PACKING: bool = true;
 
@@ -1577,6 +1579,9 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
         }
         gl.cy[2] = links.membership[j];
         gl.cy[3] = (gl.cy[3] & !scene::LIGHTGROUP_SLOT_MASK) | p.lightgroup_slot(j);
+        if l.visible && matches!(l.kind, LightKind::Rect { .. }) {
+            gl.cy[3] &= !scene::SHADER_EXCLUDE_CAMERA;
+        }
         sc.lights[slot] = gl;
     }
 
@@ -2365,8 +2370,8 @@ mod tests {
     }
 
     /// 相机与灯的矩阵只查实际要用的列：用到的列压扁成 0、共线，或小到单精度单位化不出（行列式按双精度算并不是 0）的，
-    /// 报「这里装不了」并指出是哪张表；用不到的列压扁成 0 的照收。相机用 -Z、Y；不可见的面光用 -Z、X；可见的面光（发光卡片）
-    /// X、Y、Z 都用；点光一列都不用；平行光那一行不读。
+    /// 报「这里装不了」并指出是哪张表；用不到的列压扁成 0 的照收。相机用 -Z、Y；面光（可见不可见一样）用 -Z、X；点光一列都
+    /// 不用；平行光那一行不读。
     #[test]
     fn camera_and_lights_refuse_only_the_axes_they_use() {
         // 第 c 列（0 是 X、1 是 Y、2 是 Z）的三个数
@@ -2400,12 +2405,11 @@ mod tests {
         }
         check_tables(&camera(&zero(0))).unwrap();
         // 第 0 盏是面光
-        for f in [&zero(2) as &dyn Fn(&mut [f32]), &zero(0), &same(0, 2), &tiny(0)] {
-            refused(&light(0, false, f), "frames.lights.file");
-        }
-        check_tables(&light(0, false, &zero(1))).unwrap();
-        for c in 0..3 {
-            refused(&light(0, true, &zero(c)), "frames.lights.file");
+        for visible in [false, true] {
+            for f in [&zero(2) as &dyn Fn(&mut [f32]), &zero(0), &same(0, 2), &tiny(0)] {
+                refused(&light(0, visible, f), "frames.lights.file");
+            }
+            check_tables(&light(0, visible, &zero(1))).unwrap();
         }
         // 第 1 盏是点光，第 2 盏是平行光
         check_tables(&light(1, false, &|m: &mut [f32]| m[..12].fill(0.0))).unwrap();

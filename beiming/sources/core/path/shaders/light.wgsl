@@ -360,6 +360,22 @@ fn bm_rect_hits(o: vec3<f32>, d: vec3<f32>, t_hit: f32, pdf_b: f32) {
     }
 }
 
+// 北冥：相机射线在 t_hit 之前直接看到的矩形纯光（场景包里 visibleToCamera 的矩形灯：灯记录不带 SHADER_EXCLUDE_CAMERA）。照 Cycles
+// 的 lights_intersect（kernel/light/light.h：相机射线只看 SHADER_EXCLUDE_CAMERA，不查灯光链接与 SHADER_USE_MIS）与
+// integrate_light_forward（kernel/integrator/shade_light.h：相机射线不做多重重要性采样，权重 1，写进颜色与灯所在物体的灯组），
+// 亮度与材质采样打中它时同一个式子（bm_rect_hits）。灯挡不住别的东西，射线照常往前走。
+fn bm_rect_camera(o: vec3<f32>, d: vec3<f32>, t_hit: f32) {
+    for (var i = P.counts2.x; i < P.counts.x; i++) {
+        let li = light_at(i);
+        if (u32(li.pos.w) != 3u || (li.cy.w & SHADER_EXCLUDE_CAMERA) != 0u || all(li.color.rgb <= vec3<f32>(0.0))) { continue; }
+        let r = bm_rect(li);
+        let h = area_light_intersect(o, d, 0.0, t_hit, li.pos.xyz, r.u, r.len_u, r.v, r.len_v, li.dir.xyz, r.invarea);
+        if (!h.hit) { continue; }
+        let e = area_light_eval_from_intersection(o, d, h.t, li.pos.xyz, r.u, r.len_u, r.v, r.len_v, li.dir.xyz, r.invarea);
+        film_add_forward(bm_rect_le(li, r) * e.eval_fac, light_lightgroup(li));
+    }
+}
+
 // Point / spot light seen from x: punctual intensity x attenuation (unshadowed), direction to the light centre `l`,
 // and a shadow ray toward a point sampled on the light's sphere (soft shadows).
 fn local_light(li: Light, x: vec3<f32>, u: vec2<f32>) -> LS {
@@ -793,6 +809,7 @@ fn env_light(sd: ShadingPoint, o: vec3<f32>) -> vec3<f32> {
 
 // 北冥：灯记录 cy.w（src/scene.rs GpuLight 的 cy）：SHADER_USE_MIS 那一位（位照 Cycles 的 kernel/types.h），低 16 位是灯组槽位
 const SHADER_USE_MIS: u32 = 1u << 28u;
+const SHADER_EXCLUDE_CAMERA: u32 = 1u << 24u;
 const LIGHTGROUP_SLOT_MASK: u32 = 0xffffu;
 
 // 灯光链接：照 Cycles 的 light_link_object_match（kernel/light/light.h:62-78），接收者的集合号那一位在灯的成员掩码（记录的 cy.z）里。

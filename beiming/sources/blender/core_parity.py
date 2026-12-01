@@ -113,6 +113,36 @@ def case_links8(scene):
     return {'regions': {'cube': 1, 'floor': 2}, 'layers': ['color', 'group:lamp-0', 'group:lamp-1']}
 
 
+def case_visible_rect(scene, visible=True):
+    """相机看得见的矩形灯，带灯光链接（只照方块）与分灯组：地面上它的分灯组要是 0"""
+    no_point(scene)
+    cube = BASE.cube(scene, principled('cube'), location=(0.8, 0, 0), scale=(0.5, 0.5, 0.5))
+    floor(scene, principled('ground'))
+    lamp = rect_light(scene, 'Panel', (-0.6, 0.5, 0.8), (0.8, 0.5), 200.0, visible=visible)
+    lamp.rotation_euler = (0.6, -0.4, 0)
+    group(scene, lamp, 'panel')
+    fill = rect_light(scene, 'Fill', (0, -2, 3), (1.0, 1.0), 300.0)
+    fill.rotation_euler = (-0.6, 0, 0)
+    group(scene, fill, 'fill')
+    link(scene, lamp, [cube])
+    return {'regions': {'cube': 1, 'floor': 2}, 'layers': ['color', 'group:panel', 'group:fill']}
+
+
+def case_panel_seen(scene):
+    """正对相机的可见矩形灯（相机直接看到它的发光面）：灯面上的亮度与它的分灯组"""
+    no_point(scene)
+    floor(scene, principled('ground'), index=2)
+    lamp = rect_light(scene, 'Panel', (0, 1, 0), (1.0, 0.6), 50.0, visible=True)
+    lamp.rotation_euler = (-math.pi / 2, 0, 0)
+    group(scene, lamp, 'panel')
+    return {'regions': {'floor': 2, 'panel': 0}, 'layers': ['color', 'group:panel']}
+
+
+def case_hidden_rect(scene):
+    """visible_rect 的对照：同一盏灯相机看不见"""
+    return case_visible_rect(scene, visible=False)
+
+
 def flipped(scene, faces, normal):
     m = principled('flip', (0.8, 0.8, 0.8), 0.0, 0.5)
     obj = mesh(scene, 'flip', [(-1, 0, -1), (1, 0, -1), (1, 0, 1), (-1, 0, 1)], faces, m, 1, normals=[normal] * 4)

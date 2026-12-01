@@ -416,6 +416,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;
             }
         }
+        // 北冥：相机射线直接看到的矩形纯光（bm_rect_camera）
+        if (!LIVE && depth == 0u) { bm_rect_camera(ray.P, ray.D, select(hit.t, INF, hit.tri == 0xffffffffu)); }
         if (!LIVE && state.legacy.bm_surf) {
             // （遮挡距离 hit.t 是从挪开的起点 ray.P 量的，灯距从着色点本身 mis_origin_P 量。光源采样一侧的阴影射线从挪开的
             // 起点打到灯上那一点为止；这里换成同一条判法：遮挡物离着色点本身的距离是 hit.t 加上两个起点之差在方向上的分量。
