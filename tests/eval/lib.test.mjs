@@ -420,13 +420,14 @@ describe('pathFlags 跨平台路径变体检测', () => {
   const PS_UP = '$env:USERPROFILE';
   const PS_UP_BRACE = '${env:USERPROFILE}';
   const DOT_CLAUDE = '.claude';
+  const WIN_USERS = 'Users';
 
   it('识别 Windows 正斜杠、混用斜杠、大小写与 %USERPROFILE% / $env:USERPROFILE 路径变体', () => {
     for (const s of [
-      `${WIN_C}/Users/demo/lemo-opuscar/styles`,
+      `${WIN_C}/${WIN_USERS}/demo/lemo-opuscar/styles`,
       `${WIN_c}/users/demo/lemo-opuscar/styles`,
       `${WIN_C}\\Users/demo\\lemo-opuscar`,
-      `${WIN_C}/Users/demo\\lemo-my-styles`,
+      `${WIN_C}/${WIN_USERS}/demo\\lemo-my-styles`,
       `${PS_UP}\\lemo-opuscar\\README.md`,
       `${PS_UP_BRACE}/lemo-my-styles/index.md`,
     ]) {
@@ -443,7 +444,7 @@ describe('pathFlags 跨平台路径变体检测', () => {
       `${PS_UP_BRACE}/.agents/skills/ext`,
       `${WIN_c}/users/demo/${DOT_CLAUDE}/skills/ext`,
       `${WIN_C}\\Users\\demo/${DOT_CLAUDE}/plugins/ext`,
-      `${WIN_C}/Users/demo\\.codex\\skills\\ext`,
+      `${WIN_C}/${WIN_USERS}/demo\\.codex\\skills\\ext`,
     ]) {
       assert.equal(pathFlags(s, FAKE_HOME).outsideSkills, true, `应拦住仓库外 skill 路径：${s}`);
     }
@@ -451,7 +452,7 @@ describe('pathFlags 跨平台路径变体检测', () => {
 
   it('仓库内正常路径不误报', () => {
     for (const s of [
-      `${WIN_C}/Users/demo/beiming-engine/${DOT_CLAUDE}/skills/beiming-film/SKILL.md`,
+      `${WIN_C}/${WIN_USERS}/demo/beiming-engine/${DOT_CLAUDE}/skills/beiming-film/SKILL.md`,
       `${WIN_C}\\Users\\demo\\repo\\lemo-notes.md`,
       `${UP}\\work\\repo\\${DOT_CLAUDE}\\skills\\beiming-film`,
     ]) {
