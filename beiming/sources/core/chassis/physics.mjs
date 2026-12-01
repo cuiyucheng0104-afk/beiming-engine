@@ -5,6 +5,8 @@
 //                亮度之比是 1。Cycles 在物体空间算法线贴图、整个结果再乘法线矩阵（kernel/svm/tex_coord.h 的 svm_node_normal_map），
 //                镜像时自然对称
 //   mirror       同样的摆法换成同一网格的两个实例（切线由几何与贴图坐标现算）
+//   reflection   法线贴图墙与平墙并排，粗糙度 0.35 的金属地面映着它们：漫反射墙的亮度与看的方向无关，地面倒影里两面墙之比
+//                等于直接看的那个比。Cycles 每次求材质都算法线贴图，不分弹射次数（kernel/svm/tex_coord.h，shade_surface.h）
 // 每一项渲 SEEDS 个种子，读数给均值与标准误（种子之间的散布）。
 import { Buffer } from 'node:buffer';
 import fs from 'node:fs';
@@ -133,6 +135,29 @@ export default function () {
 }`;
 }
 
+/** 两面竖墙（左边带法线贴图、右边平的）立在粗糙金属地面后面；平行光从正面斜上方照墙。上半幅直接看墙，下半幅看地面里的倒影 */
+function reflectionScene() {
+  return `${head}
+export default function () {
+  const scene = new Scene();
+  scene.environment = new SkyColor(0xffffff, 0);
+  for (const [x, map] of [[-1, true], [1, false]]) {
+    const wall = new Mesh(new PlaneGeometry(1.9, 4), map ? ${lambert(true)} : ${lambert(false)});
+    wall.position.set(x, 2, 0);
+    scene.add(wall);
+  }
+  const floor = new Mesh(new PlaneGeometry(40, 40), new MeshPhysicalMaterial({ color: 0xffffff, roughness: 0.35, metalness: 1 }));
+  floor.rotation.x = -Math.PI / 2;
+  scene.add(floor);
+  const sun = new DirectionalLight(0xffffff, Math.PI);
+  sun.angularDiameter = 0;
+  sun.position.set(0.3, 1, 1);
+  scene.add(sun);
+  ${cam('0, 0.6, 6', '0, 0.4, 0', 40)}
+  return { scene, camera: c, options: ${options()} };
+}`;
+}
+
 /** 区域 [u0, v0, u1, v1]（0 到 1，v 向下）里的平均亮度 */
 const region = ([u0, v0, u1, v1]) => ({ px, w, h }) => {
   let s = 0, n = 0;
@@ -145,6 +170,7 @@ const region = ([u0, v0, u1, v1]) => ({ px, w, h }) => {
 export const CHECKS = {
   tangentMirror: { scene: tangentMirrorScene, spp: 64, read: { a: region([0.25, 0.4, 0.4, 0.6]), b: region([0.6, 0.4, 0.75, 0.6]) }, ratio: ({ a, b }) => b / a, want: () => 1, note: '带切线的模型：镜像那块 ÷ 原件' },
   mirror: { scene: mirrorScene, spp: 64, read: { a: region([0.25, 0.4, 0.4, 0.6]), b: region([0.6, 0.4, 0.75, 0.6]) }, ratio: ({ a, b }) => b / a, want: () => 1, note: '镜像那份 ÷ 原件' },
+  reflection: { scene: reflectionScene, spp: 1024, read: { da: region([0.3, 0.12, 0.42, 0.3]), db: region([0.58, 0.12, 0.7, 0.3]), ra: region([0.3, 0.75, 0.42, 0.88]), rb: region([0.58, 0.75, 0.7, 0.88]) }, ratio: ({ ra, rb }) => ra / rb, want: ({ da, db }) => da / db, note: '倒影里贴图墙 ÷ 平墙（标准答案：直接看的那个比）' },
 };
 
 const meanSe = xs => {

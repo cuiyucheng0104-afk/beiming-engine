@@ -842,7 +842,9 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> SurfaceEval {
     s.anim = P.time.x - object_at(object_of(a) * OBJECT_STRIDE + 1u).w < 0.5;
     // Detail that only matters where it is seen directly or in mirror-like reflections (puddles, glass, chrome).
     let near = state.bounce == 0u || state.legacy.mirror_path;
-    if (has(F_TEX) && m.tex0.y >= 0 && near) {
+    // 北冥：法线贴图不看 near，每次弹射都算：Cycles 每次求材质都过法线贴图节点（kernel/svm/tex_coord.h 的 svm_node_normal_map，
+    // 不读弹射次数）。上游只在相机与镜面路径上算，粗糙度 0.3 以上的反射与漫反射弹射看到的是平的面
+    if (has(F_TEX) && m.tex0.y >= 0) {
         let tn = tex(m.tex0.y, uv, lod).xyz * 2.0 - 1.0;
         let tp = a.t.xyz - n * dot(n, a.t.xyz);
         if (dot(tp, tp) > 1e-12) {
