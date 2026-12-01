@@ -39,6 +39,7 @@ import { entryState } from './lib/sandbox.mjs';
 import { findQuote, gateAlias, loadReviewRecords } from './lib/review.mjs';
 import { filmDirOf, latestFilmRun, loadRun } from './lib/rundir.mjs';
 import { REPO_ROOT } from './lib/task.mjs';
+import { videoStreamSha256 } from '../../engine/render/lib/video-stream-hash.mjs';
 import { loadTranscript } from './lib/transcript.mjs';
 
 export const GATE_IDS = ['H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'H7'];
@@ -107,6 +108,24 @@ function textsInputs(filmDir, runDir) {
   };
 }
 
+/**
+ * 运行目录里的文字采样（work/texts.json）是否就是 H1 选中那份成片的采样：按记录里的视频码流指纹核对。
+ * qa texts --run-dir 只拿母版核对，网页版另编时母版的采样不能替它作证。
+ * @returns {Promise<string|null>} 对不上时的原因；null 表示对应
+ */
+async function textsUnboundReason(textsFile, video) {
+  const doc = readJsonIfExists(textsFile);
+  if (typeof doc?.videoStreamSha256 !== 'string') return '采样没有记下对应成片的视频码流指纹';
+  let hash;
+  try {
+    hash = await videoStreamSha256(video, async args => {
+      const r = await runTool(process.env.FFMPEG || 'ffmpeg', args, { timeoutMs: 10 * 60 * 1000 });
+      return { code: r.error || r.timedOut ? null : r.exitCode, stdout: r.stdout, stderr: r.error ? String(r.error.message) : r.stderr };
+    });
+  } catch (e) { return `读不出成片的视频码流指纹（${e.message}）`; }
+  return doc.videoStreamSha256 === hash ? null : '采样的视频码流指纹与这份成片不符（采自另一份成片）';
+}
+
 // ── H1 ──
 async function gateH1(ctx) {
   const f = [];
@@ -149,6 +168,14 @@ async function gateH1(ctx) {
           evidence.qa[sub] = { exitCode: null, ok: null, skipped: true, reason, failed: [], command: null };
           f.push(finding('info', 'qa-skipped', `qa ${sub} 跳过：${reason}`));
           continue;
+        }
+        if (ti.runTexts) {
+          const reason = await textsUnboundReason(ti.runTexts, d.file);
+          if (reason) {
+            evidence.qa[sub] = { exitCode: null, ok: null, skipped: true, reason, failed: [], command: null };
+            f.push(finding('unavailable', 'texts-evidence-unbound', `qa ${sub} 没有与成片 ${relTo(wt, d.file)} 对应的文字采样：${reason}`, { hint: '文字证据只认这份成片自己的采样；对这份成片重新采样（或重新出片）后再判' }));
+            continue;
+          }
         }
         args = [sub, '--film', filmJson, '--profile', task.spec.profile];
         if (ti.runTexts) args.push('--run-dir', d.runDir);

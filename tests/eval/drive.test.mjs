@@ -337,4 +337,39 @@ describe('spawnTurn 文件描述符、防重入与强杀定时器', () => {
       for (const h of active) origClearTimeout.call(globalThis, h);
     }
   });
+
+  it('超时后主进程先退出、进程组里仍有子进程存活：等整个进程组退出后才释放 drive.lock', async () => {
+    if (process.platform === 'win32') return;
+    const run = makeRun('timeout-group-survivor');
+    const pidFile = path.join(run.dir, 'grandchild.pid');
+    const lockFile = path.join(run.dir, 'drive.lock');
+    // 假会话：起一个忽略 SIGTERM、3 秒后自行退出的子进程（同一进程组），自己收到 SIGTERM 就退出
+    const bin = path.join(run.dir, 'group-stub.mjs');
+    fs.writeFileSync(bin, [
+      "import { spawn } from 'node:child_process';",
+      "import fs from 'node:fs';",
+      `const g = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setTimeout(() => process.exit(0), 3000);"], { stdio: 'ignore' });`,
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, String(g.pid));`,
+      'setInterval(() => {}, 1000);',
+    ].join('\n'));
+    const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    let gpid = null;
+    let lockSeenWhileAlive = false;
+    const watch = setInterval(() => {
+      if (gpid === null && fs.existsSync(pidFile)) gpid = Number(fs.readFileSync(pidFile, 'utf8'));
+      if (gpid !== null && alive(gpid) && !fs.existsSync(lockFile)) lockSeenWhileAlive = true;
+    }, 20);
+    try {
+      const { state } = await driveRun(run, { features: stubFeatures(bin), timeboxMinutes: 0.01 });
+      assert.equal(state.stopReason, 'timeout');
+      if (gpid === null && fs.existsSync(pidFile)) gpid = Number(fs.readFileSync(pidFile, 'utf8'));
+      assert.ok(gpid, '假会话应记下子进程号');
+      assert.equal(alive(gpid), false, 'drive 返回时进程组里的子进程应已退出');
+      assert.equal(lockSeenWhileAlive, false, '进程组里还有存活的子进程时不能释放 drive.lock');
+      assert.equal(fs.existsSync(lockFile), false);
+    } finally {
+      clearInterval(watch);
+      if (gpid && alive(gpid)) { try { process.kill(gpid, 'SIGKILL'); } catch { /* 已退出 */ } }
+    }
+  });
 });

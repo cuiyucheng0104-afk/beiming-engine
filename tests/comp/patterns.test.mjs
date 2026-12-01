@@ -204,3 +204,20 @@ test('遮蔽：只留前 4 个字符', () => {
   assert.equal(redact('abcdefghij'), 'abcd…(10 字符，已遮蔽)');
   assert.equal(redact('abc'), '***');
 });
+
+test('签名链接：有效期数值超大、为负或不是数字时当作有效期未知，照常报告', () => {
+  const base = j('https://b.example.com/a.mp4?', 'X-Amz-Signature=abc', '&X-Amz-Date=20251101T000000Z&X-Amz-Expires=');
+  for (const exp of ['9'.repeat(400), '99999999999999999', '-3600', 'abc']) {
+    const url = base + exp;
+    const info = signedUrlInfo(url);
+    assert.ok(info, `有效期 ${exp.slice(0, 12)} 时仍应认出签名链接`);
+    assert.equal(info.expires, null, `有效期 ${exp.slice(0, 12)} 应当作未知`);
+    let h;
+    assert.doesNotThrow(() => { h = hits('comp.signed-urls', `"u": "${url}"`); }, `有效期 ${exp.slice(0, 12)} 时扫描不应抛错`);
+    assert.equal(h.length, 1);
+    assert.equal(h[0].level, 'error');
+    assert.match(h[0].message, /看不出有效期/);
+    assert.equal(h[0].meta.expires, null);
+    assert.equal(h[0].meta.expired, null);
+  }
+});

@@ -198,6 +198,8 @@ export function signedUrlInfo(url) {
       if (!Number.isNaN(t)) expires = new Date(t);
     }
   }
+  // 有效期数值越界时 Date 无效，按「有效期未知」报告
+  if (expires && !Number.isFinite(expires.getTime())) expires = null;
   let host = '';
   try { host = new URL(url).host; } catch { host = url.slice(0, q).replace(/^https?:\/\//, '').split('/')[0]; }
   return { host, params: azure ? [...signed, 'sig'] : signed, queryStart: q, expires };

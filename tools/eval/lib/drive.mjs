@@ -197,8 +197,18 @@ function spawnTurn(run, features, { message, turn, sessionId, firstTurn, model, 
       }, 10000);
       killTimer.unref?.();
     }, Math.max(1000, timeLeftMs));
+    // 超时后主进程可能先于同组的子进程退出：等整个进程组都退出（必要时由上面的 SIGKILL 定时器收尾）再收尾、交还锁
+    const groupAlive = () => {
+      if (process.platform === 'win32' || !child.pid) return false;
+      try { process.kill(-child.pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+    };
+    const settleWhenGroupGone = (code, signal) => {
+      if (settled) return;
+      if (timedOut && groupAlive()) { setTimeout(() => settleWhenGroupGone(code, signal), 50); return; }
+      done(code, signal, null);
+    };
     child.on('error', e => done(null, null, e));
-    child.on('exit', (code, signal) => done(code, signal, null));
+    child.on('exit', (code, signal) => settleWhenGroupGone(code, signal));
     try {
       onChild(child);
     } catch (e) {
@@ -217,7 +227,8 @@ function spawnTurn(run, features, { message, turn, sessionId, firstTurn, model, 
  * 驱动一个运行目录直到代理完成、时间盒到点或出错。可在中断后再次调用，从 drive.json 记下的状态继续。
  * @param {object} run loadRun() 的结果
  * @param {{ claude?: string, model?: string, effort?: string, permissionMode?: string, timeboxMinutes?: number,
- *           maxTurns?: number, extraArgs?: string[], log?: Function, onChild?: Function, features?: object }} opts
+ *           maxTurns?: number, extraArgs?: string[], log?: Function, onChild?: Function, features?: object,
+ *           onCleanup?: (fn: Function) => void }} opts  onCleanup：拿到锁之后登记中断收尾（命令行传 ctx.onCleanup）
  */
 export async function driveRun(run, opts = {}) {
   const log = opts.log ?? (() => {});
@@ -229,14 +240,36 @@ export async function driveRun(run, opts = {}) {
   if ((run.meta.isolation ?? 'isolated') === 'isolated' && !AUTH_ENV.some(k => process.env[k]) && !opts.features) {
     log(`提示：隔离会话读不到本机的登录状态，当前终端里没有 ${AUTH_ENV.slice(0, 2).join(' / ')} 等凭据变量；第一轮若报未登录，先 claude setup-token 再 export CLAUDE_CODE_OAUTH_TOKEN=…（PowerShell：$env:CLAUDE_CODE_OAUTH_TOKEN = '…'）`);
   }
+  // 锁只由拿到它的这次调用释放：正常结束、抛错走下面的 finally；被信号打断时走 opts.onCleanup 登记的收尾。
+  // 没拿到锁（run-busy）时什么都不登记，不碰锁文件，也不改 drive.json。
   const lockFile = path.join(run.dir, 'drive.lock');
+  const driveFile = path.join(run.dir, 'drive.json');
   let lockFd;
   try { lockFd = fs.openSync(lockFile, 'wx'); } catch {
     throw new EvalError('run-busy', `另一个 drive 正在驱动这个运行目录（${lockFile} 存在）`, { exitCode: EXIT.BUSY, hint: '等它结束；确认没有在跑之后删掉 drive.lock 再重试' });
   }
+  let released = false;
+  const releaseLock = () => {
+    if (released) return;
+    released = true;
+    try { fs.closeSync(lockFd); } catch { /* 已关闭 */ }
+    try { fs.rmSync(lockFile, { force: true }); } catch { /* 已删除 */ }
+  };
+  let live = null;
+  let activeChild = null;
+  opts.onCleanup?.(() => {
+    if (released) return;
+    // 被中断：结束会话进程组，把 drive.json 标成 interrupted（之后可以用 drive 接着跑），再交还锁
+    const pid = activeChild?.pid;
+    if (pid) {
+      if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
+      else for (const sig of ['SIGTERM', 'SIGKILL']) { try { process.kill(-pid, sig); } catch { /* 已退出 */ } }
+    }
+    if (live) { try { writeJson(driveFile, { ...live, stopReason: 'interrupted', interruptedAt: new Date().toISOString() }); } catch { /* 尽力 */ } }
+    releaseLock();
+  });
   try {
     fs.writeSync(lockFd, String(process.pid));
-    const driveFile = path.join(run.dir, 'drive.json');
     const prev = readJsonIfExists(driveFile);
     const state = prev ?? {
       schemaVersion: 1,
@@ -254,6 +287,7 @@ export async function driveRun(run, opts = {}) {
     if (prev?.stopReason && !RESUMABLE.has(prev.stopReason) && !opts.next) {
       return { state: prev, alreadyFinished: true };
     }
+    live = state;
     const timeboxMs = (opts.timeboxMinutes ?? run.task.timeboxMinutes) * 60 * 1000;
     const maxTurns = opts.maxTurns ?? 12;
     const save = () => writeJson(driveFile, { ...state, updatedAt: new Date().toISOString() });
@@ -313,7 +347,7 @@ export async function driveRun(run, opts = {}) {
         const res = await spawnTurn(run, features, {
           message: next.text, turn, sessionId: state.sessionId, firstTurn: turn === 1, model: opts.model, effort: opts.effort,
           permissionMode: opts.permissionMode ?? 'acceptEdits', extraArgs: opts.extraArgs ?? [],
-        }, left, child => opts.onChild?.(child));
+        }, left, child => { activeChild = child; opts.onChild?.(child); });
         const { result, init, text } = lastResult(res.out);
         if (turn === 1 && !features.sessionId && (init?.session_id || result?.session_id)) state.sessionId = init?.session_id ?? result?.session_id;
         const seconds = (res.endedAt - res.startedAt) / 1000;
@@ -351,7 +385,6 @@ export async function driveRun(run, opts = {}) {
     }
     return { state };
   } finally {
-    try { fs.closeSync(lockFd); } catch { /* 已关闭 */ }
-    try { fs.rmSync(lockFile, { force: true }); } catch { /* 已删除 */ }
+    releaseLock();
   }
 }
