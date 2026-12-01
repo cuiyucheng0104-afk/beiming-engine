@@ -172,6 +172,8 @@ async function fetchOutputs(t, runDir, files, destRoot, { fetched = [], bad = []
   return { fetched, bad };
 }
 const allFetched = (files, fetched, bad) => bad.length === 0 && files.every(f => fetched.some(x => x.sha256 === f.sha256 && x.path.endsWith(f.path)));
+// 本机磁盘上是不是真有这些产物、内容核对得上（fetch 判断要不要再取回时看盘上，不看记录里的清单）
+const onDisk = (files, destRoot) => files.every(f => { const p = path.join(destRoot, ...f.path.split('/')); return fs.existsSync(p) && sha256File(p) === f.sha256; });
 
 // 「未启动」回执：远端命令确定没开跑（槽位被占、setup 失败、开跑前或传代码包时被中断）。回执绑定本轮的运行编号与调用方给的作业实例，
 // 作业系统核对两者都对上本轮登记的才认，没有运行记录也按实测耗时结算。这是命令行一侧唯一写出「完整」的地方。
@@ -368,7 +370,8 @@ if (isMain(import.meta.url)) {
         try { local = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* 本机没有 */ }
         let problems = [];
         // 本机没有记录、记录还标着用量不完整（例如收尾时还有后代在跑），或产物没取全：向工作站取它持久化的记录，再补取产物
-        if (!local || local.usage !== 'complete' || !allFetched(local.files || [], local.fetched || [], [])) {
+        const localDest = path.resolve(ROOT, local?.fetchedTo || shown(path.join(ROOT, 'out', 'remote', m.name, o.run)));
+        if (!local || local.usage !== 'complete' || !onDisk(local.files || [], localDest)) {
           const t = makeTransport(m);
           await upload(t, m);
           const r = await agent(t, m, 'record', { runId: o.run });
