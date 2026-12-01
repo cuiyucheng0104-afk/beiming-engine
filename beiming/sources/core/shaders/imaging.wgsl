@@ -15,7 +15,7 @@ const FILTER_TABLE_SIZE: i32 = 1024;
 fn filter_table_read(x_in: f32, offset: i32) -> f32 {
   let x = saturate(x_in) * f32(FILTER_TABLE_SIZE - 1);
 
-  let index = min(i32(x), FILTER_TABLE_SIZE - 1);
+  let index = clamp(i32(x), 0, FILTER_TABLE_SIZE - 1);  // 北冥：下头也夹，同 util.wgsl 的 lookup_table_read
   let nindex = min(index + 1, FILTER_TABLE_SIZE - 1);
   let t = x - f32(index);
 

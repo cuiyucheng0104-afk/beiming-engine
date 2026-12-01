@@ -235,8 +235,12 @@ pub fn film_bytes(w: u32, h: u32, film: &KernelFilm, limit: u64) -> Result<u64> 
     if film.film_lightgroup_first < FILM_FIXED || film.film_stride < film.film_lightgroup_first + film.num_lightgroups || lightpaths_misplaced {
         return Err(anyhow!("全局参数的 film 一块形状不对（{film:?}）：用 KernelFilm::new 填"));
     }
-    let per_vec4 = w as u64 * h as u64 * 16;
-    let bytes = per_vec4 * film.film_stride as u64;
+    if w == 0 || h == 0 {
+        return Err(anyhow!("画面的宽和高都要大于 0（现在是 {w}×{h}）"));
+    }
+    // （连乘按饱和算：宽高是任意的 32 位数，乘出界时得 64 位的最大值，落进下面「超过上限」那一支）
+    let per_vec4 = (w as u64 * h as u64).saturating_mul(16);
+    let bytes = per_vec4.saturating_mul(film.film_stride as u64);
     if bytes > limit {
         // （步长是 FILM_STRIDE_ALIGN 的倍数：放得下的最大步长先向下取整，再减去固定部分。）
         let most = (limit / per_vec4.max(1) / FILM_STRIDE_ALIGN as u64 * FILM_STRIDE_ALIGN as u64).saturating_sub(film.film_lightgroup_first as u64);
@@ -247,6 +251,27 @@ pub fn film_bytes(w: u32, h: u32, film: &KernelFilm, limit: u64) -> Result<u64> 
         ));
     }
     Ok(bytes)
+}
+
+/// 北冥：上传之前查场景的一块缓冲放不放得下，`limit` 是设备单个存储缓冲绑定的上限。超了在这里报错：不查的话 wgpu 建缓冲时
+/// 校验不过，默认的处理是 panic，常驻服务（`serve`）里连带把缓存的锁毒化，后面的请求全都失败。
+pub fn storage_fits(what: &str, bytes: u64, limit: u64) -> Result<()> {
+    if bytes > limit {
+        return Err(anyhow!("场景的{what}要 {bytes} 字节，超过这块显卡单个缓冲绑定的上限 {limit} 字节：这个场景这块显卡装不下"));
+    }
+    Ok(())
+}
+
+/// 北冥：编译缓存（着色器模块、管线）最多留几条。常驻服务（`serve`）里每来一份没见过的材质函数代码或开关组合就多存
+/// 一条，不封顶会一直涨。
+const COMPILE_CACHE_MAX: usize = 64;
+
+/// 北冥：从编译缓存里取，没有就现做一条放进去；满了先整个清掉（取出去的句柄各自计数，正在用的不受影响，只是下次再编）。
+fn cached<K: Eq + std::hash::Hash, V: Clone>(cache: &mut std::collections::HashMap<K, V>, key: K, make: impl FnOnce() -> V) -> V {
+    if cache.len() >= COMPILE_CACHE_MAX && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.entry(key).or_insert_with(make).clone()
 }
 
 impl KernelFilm {
@@ -1087,8 +1112,8 @@ pub struct KernelSwitches {
     ///    ray misses. Such a description is undefined behaviour; on Adreno 740 the odd one faulted the GPU's MMU
     ///    thousands of times a second and doubled the trace. (naga's `ray_query_initialization_tracking` would do
     ///    it with bookkeeping around every ray-query call.)
-    ///  - `env_pdf` no longer forms the index before the first entry (`select` evaluates both sides: `y - 1` at
-    ///    y = 0 is 0xffffffff, read and then not used).
+    ///  - (`env_pdf` no longer forms the index before the first entry: `select` evaluates both sides, `y - 1` at
+    ///    y = 0 is 0xffffffff, read and then not used. 北冥：这一条现在不分开关，两份都夹，见 light.wgsl 的 `env_pdf`。)
     pub strict: bool,
     /// THREERT_CUTOUT_LITE=0|1|2 (Android: 1). Hardware traversal: 1 = shadow rays and the other any-hit rays take
     /// alpha cutouts as opaque; 2 = camera rays also step through at most 4 cutouts (16 as written). Alpha-tested
@@ -1782,9 +1807,7 @@ impl Gpu {
     /// `AUX_ENTRY`）。
     pub fn pipeline_of(&self, k: &Kernel, film: FilmSwitches, entry: &'static str) -> wgpu::ComputePipeline {
         let mut cache = self.pipelines.lock().unwrap();
-        cache
-            .entry((k.features, k.hash, film, entry))
-            .or_insert_with(|| {
+        cached(&mut cache, (k.features, k.hash, film, entry), || {
                 let module = self.kernel_module(k, film);
                 let constants = k.constants();
                 let p = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -1797,8 +1820,7 @@ impl Gpu {
                 });
                 self.save_pipeline_cache();
                 p
-            })
-            .clone()
+        })
     }
 
     /// The kernel module for a scene: the shared one, or with its material functions spliced in.
@@ -1808,8 +1830,7 @@ impl Gpu {
             return self.module.clone();
         }
         let mut mods = self.modules.lock().unwrap();
-        mods.entry((k.hash, patches, film))
-            .or_insert_with(|| {
+        cached(&mut mods, (k.hash, patches, film), || {
                 let src = kernel_source(&self.source, k);
                 // The variant: this device's traversal, switches, layout and loop guard, this scene's features.
                 let v = KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), aux: film.aux, pixel_filter: film.pixel_filter, sample_clamp: film.sample_clamp, light_passes: film.light_passes, ..KernelVariant::new(self.hwrt, self.switches, patches) };
@@ -1827,8 +1848,7 @@ impl Gpu {
                     kernel_wgsl(&self.source, &v)
                 });
                 unsafe { self.device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("pathtrace+functions"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) }, kernel_checks()) }
-            })
-            .clone()
+        })
     }
 
     /// A view's buffer of the trace's samples (`Uploaded::film`; film.wgsl `film`): `film.film_stride` vec4s a pixel
@@ -1906,6 +1926,11 @@ impl Gpu {
         };
         let records: Vec<crate::scene::GpuInstance> = scene.gpu_instances.iter().chain(&scene.proc_records).copied().collect();
         let room = EditRoom::for_scene(scene, tri_verts.len() / 3, records.len(), self.hwrt);
+        // 北冥：最大的三块在建之前先对设备的上限（`storage_fits`；过程几何那一块 `upload_words` 自己查）
+        let limit = d.limits().max_storage_buffer_binding_size as u64;
+        storage_fits("三角形顶点", (std::mem::size_of_val(tri_verts) + room.tris * 48) as u64, limit)?;
+        storage_fits("三角形属性", (std::mem::size_of_val(&scene.attrs[..]) + room.tris * std::mem::size_of::<crate::scene::GpuTriAttr>()) as u64, limit)?;
+        storage_fits("加速结构节点", nodes.len() as u64, limit)?;
         let st = wgpu::BufferUsages::STORAGE;
         // (COPY_SRC: the live view's in-place edits grow these past their room by a copy, live/edits.rs `edit_geometry`.)
         let edit = st | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
@@ -1969,6 +1994,7 @@ impl Gpu {
             (Table::Patterns, bytemuck::cast_slice(&scene.patterns), 0),
         ];
         assert!(parts.iter().enumerate().all(|(k, p)| p.0.index() == k), "the tables in `Table`'s order");
+        storage_fits("各张表", Heap::<Table>::size_for(&parts.map(|p| (p.1.len() + p.2) as u64)), limit)?;
         let heap = Heap::filled(d, &parts.map(|p| (p.1.len() + p.2) as u64), |put| parts.iter().for_each(|p| put(p.0, 0, p.1)));
 
         let env_tex = self.env_texture(env);
@@ -2765,6 +2791,31 @@ mod tests {
 
     use super::*;
 
+    /// 北冥：编译缓存封顶。常驻服务里每来一份没见过的材质函数代码或开关组合就多存一条，不封顶会一直涨：满了整个清掉，
+    /// 条数不超过上限；已有的键照旧取缓存里那一条（不重做，满的时候也不清）。
+    #[test]
+    fn the_compile_caches_are_bounded() {
+        let mut cache = std::collections::HashMap::new();
+        let mut made = 0;
+        for key in 0..COMPILE_CACHE_MAX as u32 * 3 + 5 {
+            assert_eq!(cached(&mut cache, key, || { made += 1; key * 2 }), key * 2);
+            assert!(cache.len() <= COMPILE_CACHE_MAX, "第 {key} 条之后有 {} 条", cache.len());
+        }
+        let mut cache: std::collections::HashMap<u32, u32> = (0..COMPILE_CACHE_MAX as u32).map(|k| (k, k)).collect();
+        assert_eq!(cached(&mut cache, 3, || unreachable!("已经在缓存里")), 3);
+        assert_eq!(cache.len(), COMPILE_CACHE_MAX);
+        assert_eq!(made, COMPILE_CACHE_MAX * 3 + 5);
+    }
+
+    /// 北冥：上传前的大小预检：不超过上限放行（正好等于也放行），超过报错并写明是哪一块、要多少、上限多少。
+    #[test]
+    fn storage_fits_names_what_is_too_big() {
+        let limit = 4294967292u64;
+        storage_fits("三角形顶点", limit, limit).unwrap();
+        let e = storage_fits("三角形顶点", limit + 4, limit).unwrap_err().to_string();
+        assert!(e.contains("三角形顶点") && e.contains("4294967296") && e.contains("4294967292"), "{e}");
+    }
+
     /// The kernel features are one bit each, no two the same (`override FEAT` gets them all, the source-patching ones
     /// too), and pathtrace.wgsl's constants for the ones it switches on are the same bits.
     #[test]
@@ -3415,7 +3466,7 @@ mod tests {
 
     /// Each switch changes what it says, under both traversals (that every combination is valid WGSL:
     /// `every_kernel_variant_is_valid`). Strict guards every ray query the hardware kernel makes; software traversal
-    /// has none and takes only `env_pdf`'s index; the cutout switches are hardware traversal's.
+    /// has none (北冥：`env_pdf` 的下标不再归 strict 管); the cutout switches are hardware traversal's.
     #[test]
     fn the_kernel_switches_change_what_they_say() {
         let t = kernel_template();
@@ -3427,7 +3478,8 @@ mod tests {
             assert_eq!(queries, if hwrt { 1 } else { 0 });
             assert_eq!(strict.matches("ray_bad(o, d, tmax").count(), queries, "every ray query is guarded");
             assert_eq!(strict.matches("fn ray_bad(").count(), hwrt as usize);
-            assert!(!strict.contains("env_cdf_at(y - 1u)") && !strict.contains("env_cdf_at(base + x - 1u)") && plain.contains("env_cdf_at(y - 1u)"));
+            // （北冥：`env_pdf` 的下标两份都不往前越界读，见 `the_kernel_guards_what_no_valid_scene_reaches`。）
+            assert!(!strict.contains("env_cdf_at(y - 1u)") && !strict.contains("env_cdf_at(base + x - 1u)"));
             let lit = v(hwrt, KernelSwitches { strict: true, cutout_lite: 2, last_direct: true, last_sun: false, light_pick: true });
             assert_eq!(lit.matches("film_add_light(dz, depth, LIGHTGROUP_NONE);").count(), 1);
             assert!(!lit.contains("fn sun_light("), "last_direct takes the directional lights already");
@@ -3438,6 +3490,53 @@ mod tests {
             assert_eq!(lit.contains("let steps = 4u;"), hwrt);
             assert_eq!(v(hwrt, KernelSwitches { cutout_lite: 2, ..Default::default() }) == plain, !hwrt);
         }
+    }
+
+    /// 北冥：内核对坏输入的几处守卫都在源码里，两种求交、默认开关（不带 strict、不做越界检查，桌面上跑的就是这一份）都查。
+    /// 这些分支只在下标越界、除以零、区间反了、数不是有限的时候才走，合法场景的画面逐位不变（回归基线守着），渲图量不出
+    /// 它们在不在，所以照源码原文查；每一条的错法写在那一处的注释里。
+    #[test]
+    fn the_kernel_guards_what_no_valid_scene_reaches() {
+        let t = kernel_template();
+        // 查表的下标两头都夹（非数值转成整数是多少各家显卡不一样，可以是负的）：五个查表函数加像素滤波表
+        assert!(!t.contains("min(i32("), "查表的下标只夹了上头");
+        assert_eq!(t.matches("= clamp(i32(").count(), 6);
+        for hwrt in [false, true] {
+            let k = kernel_wgsl(&t, &KernelVariant::new(hwrt, KernelSwitches::default(), 0));
+            // 环境贴图的行、列累积表：第 0 行、第 0 列不往前读一格（无符号下标减 1 会绕成 0xffffffff）
+            assert!(!k.contains("env_cdf_at(y - 1u)") && !k.contains("env_cdf_at(base + x - 1u)"));
+            assert!(k.contains("env_cdf_at(max(y, 1u) - 1u)") && k.contains("env_cdf_at(base + max(x, 1u) - 1u)"));
+            // 轮盘赌（表面、介质两处）：存活概率是 0 就结束这条路径，不拿通量除以它
+            assert_eq!(k.matches("if (state.continuation_probability <= 0.0 || path_rng_1D(PRNG_TERMINATE) > state.continuation_probability) {").count(), 2);
+            assert!(!k.contains("if (path_rng_1D(PRNG_TERMINATE) > state.continuation_probability) {"));
+            // 退化三角形的几何法线（两条边叉乘是 0，归一化出非数值）：着色点、材质求值两处都退到朝向射线来的方向
+            assert_eq!(k.matches("if (non_finite(ng) || dot(ng, ng) < 0.5) {").count(), 2);
+            if !hwrt {
+                continue;
+            }
+            // 硬件求交。镂空面片步进到射线终点之外：照没打到算，不把负的最大距离交给查询
+            assert!(k.contains("if (t0 > tmax_in) {"));
+            // 跳过自己的图元、局部求交的逐次步进：下一段的起点至少是最小的规格化数（位 0x00800000，编出来的源码里写成十进制；
+            // 0 往上一位是非规格化数，硬件会冲回 0）；起点越过终点就没有下一段
+            assert!(!k.contains("bitcast<f32>(bitcast<u32>(ts) + 1u)") && !k.contains("bitcast<f32>(bitcast<u32>(h.t) + 1u)"));
+            assert!(k.contains("lo = bitcast<f32>(max(bitcast<u32>(ts) + 1u, 8388608u));") && k.contains("lo = bitcast<f32>(max(bitcast<u32>(h.t) + 1u, 8388608u));"));
+            assert!(k.contains("if (lo > hi) {"));
+            // 过程几何的候选按这次查询自己的起始距离收：起始距离之前的不生成命中，也不覆写已经记下的那一个
+            assert!(k.contains("c.world_to_object * vec4<f32>(d, 0.0), tmin, tmax);") && !k.contains("c.world_to_object * vec4<f32>(d, 0.0), 0.0, tmax);"));
+        }
+    }
+
+    /// 北冥：预期失败，还没修。一次不是有限数的贡献应当在 `film_add_light` 的入口丢掉，颜色与灯组都不收：现在只有灯组不收，
+    /// 颜色等样本结束时整个样本清零，这个样本先前已经进了灯组的贡献却留着，颜色与各灯组之和就对不上。在入口加一句
+    /// `if (non_finite(L)) { return; }` 试过：语义对，但苹果显卡上编出来的浮点次序变了，回归基线里 6 个上游场景（cache/corner、
+    /// cache/slit、material/glass-transmission-map、material/glass-transmission-map-off、volume/lamp-inside、voxel/fire-light）
+    /// 两种求交的原始输出各有 1 到 488 个像素（每张 14400 个）差一个末位，相对差不超过 2.4e-7，有亮有暗。所以要和下一次重记
+    /// 基线一起做，做了之后去掉 should_panic。
+    #[test]
+    #[should_panic(expected = "film_add_light 还没在入口丢掉非有限的贡献")]
+    fn a_non_finite_contribution_is_dropped_before_the_colour() {
+        let k = kernel_wgsl(&kernel_template(), &KernelVariant::new(false, KernelSwitches::default(), 0));
+        assert!(k.contains("fn film_add_light(L: vec3<f32>, bounce: u32, lightgroup: u32) {\n    if (non_finite(L)) {\n        return;\n"), "film_add_light 还没在入口丢掉非有限的贡献");
     }
 
     /// The uniform tables' buffers: each array fits a uniform binding of 64 KiB, the media's holds every medium a

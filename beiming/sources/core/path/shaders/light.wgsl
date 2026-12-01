@@ -171,11 +171,11 @@ fn env_pdf(d: vec3<f32>) -> f32 {
     let uv = env_uv(d);
     let x = min(u32(uv.x * f32(w)), w - 1u);
     let y = min(u32(uv.y * f32(h)), h - 1u);
-    @if(!strict) let row_p = env_cdf_at(y) - select(0.0, env_cdf_at(y - 1u), y > 0u);
-    @if(strict) let row_p = env_cdf_at(y) - select(0.0, env_cdf_at(max(y, 1u) - 1u), y > 0u);
+    // 北冥：前一格的下标先夹到不小于 0 再读。select 的两个参数都会求值：第 0 行、第 0 列时 y - 1u 绕成 0xffffffff，
+    // 内核不带越界检查，那是一次读到缓冲外面的访问（读回来的数虽然不用）。原先只有 strict 的那一份夹，现在都夹
+    let row_p = env_cdf_at(y) - select(0.0, env_cdf_at(max(y, 1u) - 1u), y > 0u);
     let base = h + y * w;
-    @if(!strict) let col_p = env_cdf_at(base + x) - select(0.0, env_cdf_at(base + x - 1u), x > 0u);
-    @if(strict) let col_p = env_cdf_at(base + x) - select(0.0, env_cdf_at(base + max(x, 1u) - 1u), x > 0u);
+    let col_p = env_cdf_at(base + x) - select(0.0, env_cdf_at(base + max(x, 1u) - 1u), x > 0u);
     let sin_t = sin((f32(y) + 0.5) / f32(h) * PI);
     return row_p * col_p * f32(w) * f32(h) / (2.0 * PI * PI * max(sin_t, 1e-4));
 }

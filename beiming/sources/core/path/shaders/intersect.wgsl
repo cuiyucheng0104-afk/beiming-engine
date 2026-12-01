@@ -140,7 +140,8 @@ fn hit_object(h: Hit) -> u32 {
             lh.inst = h.inst;
             local_record(&r, lh, max_hits);
         }
-        lo = bitcast<f32>(bitcast<u32>(h.t) + 1u);
+        // （至少是最小的规格化数：同 trace_hw.wgsl 的 trace_opaque_from）
+        lo = bitcast<f32>(max(bitcast<u32>(h.t) + 1u, 0x00800000u));
     }
     return r;
 }
