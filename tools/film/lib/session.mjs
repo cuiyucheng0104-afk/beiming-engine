@@ -57,13 +57,18 @@ export function onInterrupt(fn) { cleanups.add(fn); return () => cleanups.delete
 // 主线程卡在同步操作上（定时器排不上）时到点照样结束本进程，那种情况同样没有信封、不带用量。
 // 第二次中断立即退出（不再等清理）。不能发信号的场合（Windows）用 IPC 消息 { type: 'stop' } 通知，按 SIGTERM 处理。
 export const STOP_DEADLINE_MS = 30000;
-const WATCHDOG_SLACK_MS = 1000;
 export const wasSignalled = () => signalled;
 const realExit = process.exit.bind(process);
-function startWatchdog(ms) {
+function startWatchdog(deadlineNs) {
   try {
-    // 独立线程里的定时器不受主线程阻塞影响；到点按进程号结束本进程（就是本进程，号不会是别人的）
-    const w = new Worker(`setTimeout(() => process.kill(${process.pid}, 'SIGKILL'), ${ms});`, { eval: true });
+    // 独立线程里的定时器不受主线程阻塞影响，与主线程共用同一个单调截止点（process.hrtime.bigint 跨线程同源；不用 require/import，CJS 与 ESM 通用）
+    const w = new Worker(`const deadline = ${deadlineNs}n;
+function check() {
+  const left = Number(deadline - process.hrtime.bigint()) / 1e6;
+  if (left <= 0) { process.kill(${process.pid}, 'SIGKILL'); return; }
+  setTimeout(check, Math.ceil(left));
+}
+check();`, { eval: true });
     w.unref();
   } catch { /* 起不来就只剩主线程的定时器 */ }
 }
@@ -71,11 +76,11 @@ function onSignal(sig) {
   const code = sig === 'SIGINT' ? EXIT.SIGINT : sig === 'SIGTERM' ? EXIT.SIGTERM : 129;
   if (signalled) { realExit(code); }
   signalled = true;
-  const t0 = performance.now();
+  const deadlineNs = process.hrtime.bigint() + BigInt(STOP_DEADLINE_MS) * 1_000_000n;
   process.exit = () => {};   // 停止期间别处的退出一律挡下；只有下面的 realExit 真正退出
   process.stderr.write(`\n收到 ${sig}：结束子进程、还原旧位置、写 run.json 后退出……\n`);
   setTimeout(() => realExit(code), STOP_DEADLINE_MS);   // 不 unref：收尾卡在没有句柄的等待上时，也由它按退出码结束
-  startWatchdog(STOP_DEADLINE_MS + WATCHDOG_SLACK_MS);
+  startWatchdog(deadlineNs);
   const ctx = current;
   const err = new FilmError(code === 129 ? EXIT.SIGTERM : code, 'interrupted', `收到 ${sig}，已中断并清理`, '原因排除后重跑；输入没变的步骤会复用缓存');
   const argv = process.argv.slice(2);
@@ -84,12 +89,12 @@ function onSignal(sig) {
     .finally(() => {
       for (const fn of cleanups) { try { fn(); } catch { /* 尽力而为 */ } }
       // 收尾里的同步操作可能把定时器拖过截止：过了就不发信封（不带过时的用量），直接退出
-      if (performance.now() - t0 > STOP_DEADLINE_MS) return realExit(code);
+      if (process.hrtime.bigint() >= deadlineNs) return realExit(code);
       const outputs = ctx ? [...ctx.outputs] : [];
       const runJson = ctx ? rel(path.join(ctx.run.dir, 'run.json')) : null;
       if (runJson && fs.existsSync(path.join(ROOT, runJson))) outputs.push({ path: runJson, sha256: sha256File(path.join(ROOT, runJson)), kind: 'run-json' });
       const env = envelope({ command: argv[0] && !argv[0].startsWith('-') ? `film ${argv[0]}` : 'film', exitCode: code, error: err, outputs, runJson, warnings: ctx?.warnings || [], data: ctx?.usage ? { cost: ctx.usage } : null });
-      if (performance.now() - t0 > STOP_DEADLINE_MS) return realExit(code);
+      if (process.hrtime.bigint() >= deadlineNs) return realExit(code);
       emit(env, { json: argv.includes('--json') });
       // 管道上的 stdout 在 macOS 是异步写：等信封写完再退出（最多 1 秒）
       const bye = () => realExit(code);
@@ -231,7 +236,10 @@ export async function openSession({ command, kind, filmArg, opts, plan = null })
   // 子进程默认在仓库根运行、用隔离的 TMPDIR，输出记进当前步骤的日志
   ctx.exec = (cmd, args, o = {}) => {
     const logFile = o.logFile !== undefined ? o.logFile : (ctx.currentStep ? ctx.logFile(ctx.currentStep) : null);
-    return rawExec(cmd, args, { cwd: ROOT, env: ctx.env, ...o, logFile });
+    return rawExec(cmd, args, { cwd: ROOT, env: ctx.env, ...o, logFile }).then(
+      r => { if (r?.exited === false) ctx.exitUnconfirmed = true; return r; },
+      e => { if (e?.details?.exited === false) ctx.exitUnconfirmed = true; throw e; },
+    );
   };
   ctx.statusVocab = await knownStatuses();
   current = ctx;
@@ -477,9 +485,9 @@ export const meteredCommand = ctx => Object.hasOwn(METERED_COMMANDS, ctx.command
   (ctx.film?.route === 'a' || ctx.film?.route === 'c') && ctx.opts?.renderer !== 'offscreen';
 
 // 这一轮实际花的显卡秒（口径见 engine/render/lib/usage.mjs）→ 信封 data.cost 的形状 { gpuSeconds, renderedFrames }；量不到时为 null。
-// 没登记计量的命令是 null；登记了的：没走到逐帧渲染、整步复用缓存是 0；渲染器的运行记录没有定稿（被强杀等）是 null。
-export function renderUsage(ctx) {
-  if (!meteredCommand(ctx)) return null;
+// 没登记计量的命令是 null；登记了的：没走到逐帧渲染、整步复用缓存是 0；子进程未确认退出或渲染器的运行记录没有定稿是 null。
+export function renderUsage(ctx, { allExited = true } = {}) {
+  if (!meteredCommand(ctx) || !allExited) return null;
   const u = ctx.renderUsage;
   if (!u || u.reused) return { gpuSeconds: 0, renderedFrames: 0 };   // 确认一帧都没渲（没走到逐帧渲染、整步复用缓存）
   let usage;
@@ -493,8 +501,9 @@ export async function closeSession(ctx, { error = null, complete = false, output
   if (ctx.closed) return ctx.closed;
   ctx.closed = (async () => {
     const fe = error ? asFilmError(error) : null;
-    await killAll().catch(() => {});
-    ctx.usage = renderUsage(ctx);   // 子进程都结束了，渲染器的运行记录才是最终的
+    const stopped = await killAll().catch(() => ({ count: 0, allExited: false, results: [] }));
+    // 只有所有子进程都确认退出、且渲染器写好有效定稿才附带 cost，否则省略（宁可不完整也不报假完整）
+    ctx.usage = renderUsage(ctx, { allExited: Boolean(stopped?.allExited) && !ctx.exitUnconfirmed });
     const restored = ctx.legacy.restore();
     const restoredRel = restored.map(r => ({ path: rel(r.path), action: r.action }));
     for (const d of [ctx.run.tmp, path.join(ctx.run.work, 'legacy-backup')]) fs.rmSync(d, { recursive: true, force: true });

@@ -9,9 +9,9 @@
 // 接口：
 //   createGpuMeter()            → 计量器：
 //     begin(路)                   这一路开始渲一帧
-//     pause(路) / resume(路)      这一路暂停 / 继续计时（中途的页面质检采样）
+//     pause(路) / resume(路)      这一路暂停 / 继续计时（中途的页面质检采样、补丁守卫读记录）；可以嵌套，最外层 resume 才继续
 //     end(路)                     这一路这一帧的像素读回完成：计入耗时，renderedFrames 加一
-//     stop()                      停止：每一路正在渲的帧算到此刻，之后的事件一律不记
+//     stop()                      停止：每一路正在渲的帧算到此刻，之后的事件一律不记（渲染器收到停止、任一路单帧超时或渲染失败时同步调）
 //     usage({ final })            → { gpuSeconds, renderedFrames, final }：运行记录 usage 与信封 cost 的形状（秒保留三位小数）；
 //                                   没停时正在渲的帧算到此刻。final 只在渲染器收尾写定稿记录时为 true
 //   frameClock()                → 单调时钟读数（毫秒）
@@ -20,12 +20,20 @@ export const frameClock = () => performance.now();
 
 export function createGpuMeter() {
   let ms = 0, frames = 0, stopped = false;
-  const open = new Map();   // 路 → { acc, since }：已累计的毫秒，与正在计时的起点（暂停时为 null）
+  const open = new Map();   // 路 → { acc, since, depth }：已累计的毫秒、正在计时的起点（暂停时为 null）、暂停的层数（质检采样里套着补丁检查）
   const elapsed = (o, at) => o.acc + (o.since === null ? 0 : at - o.since);
   return {
-    begin(lane) { if (!stopped) open.set(lane, { acc: 0, since: frameClock() }); },
-    pause(lane) { const o = open.get(lane); if (!stopped && o && o.since !== null) { o.acc += frameClock() - o.since; o.since = null; } },
-    resume(lane) { const o = open.get(lane); if (!stopped && o && o.since === null) o.since = frameClock(); },
+    begin(lane) { if (!stopped) open.set(lane, { acc: 0, since: frameClock(), depth: 0 }); },
+    pause(lane) {
+      const o = open.get(lane);
+      if (stopped || !o) return;
+      if (o.depth++ === 0) { o.acc += frameClock() - o.since; o.since = null; }
+    },
+    resume(lane) {
+      const o = open.get(lane);
+      if (stopped || !o || o.depth === 0) return;
+      if (--o.depth === 0) o.since = frameClock();
+    },
     end(lane) {
       const o = open.get(lane);
       if (stopped || !o) return;

@@ -231,8 +231,7 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
     gpuMeter.stop();
     if (!finished) { try { writeRecord(runJsonPath, { ...record, status: 'failed', stage: 'stopping', usage: gpuMeter.usage() }); } catch { /* 写不了就靠 finishRecord */ } }
   }, { once: true });
-  // 收尾（逆序执行）：先写失败记录（锁还在手里），再删临时目录
-  life.defer(() => { if (workDir && !keepWork) fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  // 收尾（逆序执行）：先删临时目录，再写失败定稿（两步都在锁内；临时目录若卡住超宽限，不会提前留下 final:true）
   life.defer(async () => {
     if (finished) return;
     const e = signal.reason;
@@ -240,6 +239,7 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
     record.stage = 'failed';
     await finishRecord('failed', { error: err }).catch(() => {});
   });
+  life.defer(() => { if (workDir && !keepWork) fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
 
   const slot = await acquireSlot({ slots, wait: !opts['no-wait'], timeoutMs: (opts['wait-timeout'] ?? 1800) * 1000, signal, log });
   life.defer(slot);

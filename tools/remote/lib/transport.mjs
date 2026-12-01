@@ -14,16 +14,29 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { remoteCommand } from './shell.mjs';
 
-const live = new Set();
-// 中断时先关 stdin：远端 agent 把它当成「控制机已断开」，中断远端命令、写运行记录、删工作树、释放锁再退出；
-// graceMs 内没退出再按本进程起的那个子进程强制结束。
+const live = new Map();
+// 中断时：带 keepStdin 的（远端 agent run）先关 stdin，让它中断远端命令、写运行记录、删工作树、释放锁再退出，graceMs 内没退出再强杀该子进程；
+// 不带 keepStdin 的（scp 等传输子进程，stdin 启动时已关）直接向其进程组发终止信号并等退出，避免挂满 graceMs 或清理临时文件时仍在写盘。
 export const STOP_REPORT_MS = 15_000;
+function signalChild(c, sig, group = false) {
+  if (group && process.platform !== 'win32' && c.pid) {
+    try { process.kill(-c.pid, sig); return; } catch { /* 已退出或无进程组 */ }
+  }
+  try { c.kill(sig); } catch { /* 已退出 */ }
+}
 export async function killTransports(graceMs = STOP_REPORT_MS) {
-  const waits = [...live].map(c => new Promise(resolve => {
-    if (c.exitCode !== null) return resolve();
-    const timer = setTimeout(() => { try { c.kill('SIGKILL'); } catch { /* 已退出 */ } resolve(); }, graceMs);
-    c.once('close', () => { clearTimeout(timer); resolve(); });
-    try { c.stdin.end(); } catch { /* 已关闭 */ }
+  const waits = [...live.entries()].map(([c, { keepStdin }]) => new Promise(resolve => {
+    if (c.exitCode !== null || c.signalCode !== null) return resolve();
+    let done = false;
+    let killWait = null;
+    const finish = () => { if (done) return; done = true; clearTimeout(timer); clearTimeout(killWait); resolve(); };
+    const timer = setTimeout(() => {
+      if (keepStdin) { signalChild(c, 'SIGKILL', false); finish(); }
+      else { signalChild(c, 'SIGKILL', true); killWait = setTimeout(finish, 200); killWait.unref(); }
+    }, keepStdin ? graceMs : Math.min(graceMs, 1000));
+    c.once('close', finish);
+    if (keepStdin) { try { c.stdin.end(); } catch { /* 已关闭 */ } }
+    else signalChild(c, 'SIGTERM', true);
   }));
   await Promise.all(waits);
   live.clear();
@@ -35,7 +48,7 @@ function spawnCollect(cmd, args, { input, keepStdin = false, onStderr = s => pro
     let child;
     // POSIX 上另开进程组：派发方对命令行整组发的 SIGINT 不会打断 ssh（否则代理的回报传不回来），停止只经关 stdin
     try { child = spawn(cmd, args, { cwd, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { return resolve({ code: null, stdout, stderr, error: e }); }
-    live.add(child);
+    live.set(child, { keepStdin });
     const timer = timeout > 0 ? setTimeout(() => { timedOut = true; try { child.kill('SIGKILL'); } catch { /* 已退出 */ } }, timeout) : null;
     child.stdout.on('data', d => { stdout += d.toString('utf8'); });
     child.stderr.on('data', d => { const s = d.toString('utf8'); stderr += s; if (stderr.length > 1 << 20) stderr = stderr.slice(-(1 << 19)); onStderr?.(s); });
