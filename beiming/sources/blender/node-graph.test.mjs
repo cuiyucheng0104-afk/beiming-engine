@@ -56,7 +56,12 @@ SPEC = {
     'ShaderNodeValToRGB': (['Fac'], ['Color', 'Alpha'], {}),
     'ShaderNodeVectorMath': (['Vector', 'Vector_001', 'Vector_002', 'Scale'], ['Vector', 'Value'], dict(operation='MULTIPLY')),
     'ShaderNodeTexWave': (['Vector'], ['Fac'], {}),
-    'ShaderNodeMix': (['Factor'], ['Result'], {}),
+    'ShaderNodeMix': ([('Factor_Float', 'VALUE'), ('Factor_Vector', 'VECTOR'), ('A_Float', 'VALUE'), ('B_Float', 'VALUE'), ('A_Vector', 'VECTOR'),
+                       ('B_Vector', 'VECTOR'), ('A_Color', 'RGBA'), ('B_Color', 'RGBA')],
+                      [('Result_Float', 'VALUE'), ('Result_Vector', 'VECTOR'), ('Result_Color', 'RGBA'), ('Result_Rotation', 'ROTATION')],
+                      dict(data_type='FLOAT', blend_type='MIX', clamp_factor=True, clamp_result=False, factor_mode='UNIFORM')),
+    'ShaderNodeSeparateXYZ': (['Vector'], [('X', 'VALUE'), ('Y', 'VALUE'), ('Z', 'VALUE')], {}),
+    'ShaderNodeCombineXYZ': ([('X', 'VALUE'), ('Y', 'VALUE'), ('Z', 'VALUE')], ['Vector'], {}),
     'ShaderNodeBsdfPrincipled': (['Base Color', 'Metallic', 'Roughness', 'Normal', 'Emission Color', 'Alpha'], [], {}),
     'NodeReroute': (['Input'], ['Output'], {}),
     'NodeGroupInput': ([], [], {}),
@@ -155,14 +160,20 @@ test('一棵用到全部已支持节点的树：映射、常数输入、只写 R
     link(nz, 'Fac', bp, 'Height'), link(bp, 'Normal', b, 'Normal'), link(co, 'Object', stray, 'Vector'),
     r := run('wood', b),
     b2 := bsdf(), link(bv, 'Normal', b2, 'Normal'), r2 := run('beveled', b2),
-    {**r, 'bevel': r2})[-1])()`);
+    b3 := bsdf(), co2 := Node('ShaderNodeTexCoord', 'co2'), sep := Node('ShaderNodeSeparateXYZ', 'sep'), comb := Node('ShaderNodeCombineXYZ', 'comb'),
+    mf := Node('ShaderNodeMix', 'mf', clamp_factor=False), mv := Node('ShaderNodeMix', 'mv', data_type='VECTOR'),
+    mc := Node('ShaderNodeMix', 'mc', data_type='RGBA', clamp_result=True),
+    link(co2, 'Object', sep, 'Vector'), link(sep, 'X', mf, 'A_Float'), link(sep, 'Y', comb, 'X'), link(comb, 'Vector', mv, 'B_Vector'),
+    link(mf, 'Result_Float', mv, 'Factor_Float'), link(mv, 'Result_Vector', mc, 'B_Color'), link(sep, 'Z', mc, 'Factor_Float'),
+    link(mc, 'Result_Color', b3, 'Base Color'), link(mf, 'Result_Float', b3, 'Roughness'), r3 := run('mixes', b3),
+    {**r, 'bevel': r2, 'mixes': r3})[-1])()`);
   const { graph } = r;
   assert.deepEqual(r.bevel.graph, { nodes: [{ id: 'bevel', type: 'bevel', samples: 4, inputs: { radius: 0.5 } }],
     outputs: { normal: { node: 'bevel', output: 'normal' } } });
   assert.ok(graph, JSON.stringify(r));
   const byId = Object.fromEntries(graph.nodes.map((n) => [n.id, n]));
   assert.deepEqual(Object.keys(byId).sort(), ['ao', 'bump', 'cam', 'co', 'co#blender-axes', 'len', 'map', 'mix', 'noise', 'r', 'ramp', 'step']);
-  assert.deepEqual(new Set([...graph.nodes.map((n) => n.type), 'bevel']), new Set(Object.entries(CAPS.nodes).filter(([, e]) => e.status === 'supported').map(([t]) => t)));
+  assert.deepEqual(new Set([...graph.nodes.map((n) => n.type), 'bevel', ...r.mixes.graph.nodes.map((n) => n.type)]), new Set(Object.entries(CAPS.nodes).filter(([, e]) => e.status === 'supported').map(([t]) => t)));
   assert.deepEqual(graph.outputs, { baseColor: { node: 'mix', output: 'color' },
     roughness: { node: 'r', output: 'value' }, normal: { node: 'bump', output: 'normal' } });
   assert.equal(r.object, true);
@@ -184,6 +195,18 @@ test('一棵用到全部已支持节点的树：映射、常数输入、只写 R
     inputs: { strength: 0.5, distance: 0.5, filterWidth: 0.5, height: { node: 'noise', output: 'fac' } } });
   assert.deepEqual(byId.co, { id: 'co', type: 'texture_coordinate', inputs: {} });
   assert.deepEqual(byId.cam, { id: 'cam', type: 'camera', inputs: {} });
+  // 新版 Mix 按数据类型写成三种节点，插口标识去掉类型后缀；拆合向量逐个分量
+  const mixes = Object.fromEntries(r.mixes.graph.nodes.map((n) => [n.id, n]));
+  assert.deepEqual(Object.keys(mixes).sort(), ['co2', 'co2#blender-axes', 'comb', 'mc', 'mf', 'mv', 'sep']);
+  assert.deepEqual(r.mixes.graph.outputs, { baseColor: { node: 'mc', output: 'result' }, roughness: { node: 'mf', output: 'result' } });
+  assert.deepEqual(mixes.sep, { id: 'sep', type: 'separate_xyz', inputs: { vector: { node: 'co2#blender-axes', output: 'vector' } } });
+  assert.deepEqual(mixes.comb, { id: 'comb', type: 'combine_xyz', inputs: { x: { node: 'sep', output: 'y' }, y: 0.5, z: 0.5 } });
+  assert.deepEqual(mixes.mf, { id: 'mf', type: 'mix_float', clampFactor: false,
+    inputs: { factor: 0.5, a: { node: 'sep', output: 'x' }, b: 0.5 } });
+  assert.deepEqual(mixes.mv, { id: 'mv', type: 'mix_vector', factorMode: 'uniform', clampFactor: true,
+    inputs: { factor: { node: 'mf', output: 'result' }, a: [0.5, 0.5, 0.5], b: { node: 'comb', output: 'vector' } } });
+  assert.deepEqual(mixes.mc, { id: 'mc', type: 'mix_color', blendType: 'mix', clampFactor: true, clampResult: true,
+    inputs: { factor: { node: 'sep', output: 'z' }, a: [0.5, 0.5, 0.5], b: { node: 'mv', output: 'result' } } });
 });
 
 test('转接点折叠；静音节点照直通规则；节点组（含嵌套）展开', { skip: NO_PY }, () => {
@@ -315,7 +338,12 @@ test('经节点组直通到常数的法线照实写出，不悄悄换成着色�
 
 test('不支持的情形导出时就报带错误码的错，写明材质与节点', { skip: NO_PY }, () => {
   const cases = python('{name: f() for name, f in CASES.items()}', `CASES = {
-    'unknown': lambda: (b := bsdf(), n := Node('ShaderNodeMix', 'newmix'), link(n, 'Result', b, 'Roughness'), run('m', b))[-1],
+    'unknown': lambda: (b := bsdf(), n := Node('ShaderNodeMix', 'newmix', data_type='ROTATION'), link(n, 'Result_Rotation', b, 'Roughness'), run('m', b))[-1],
+    'unknownType': lambda: (b := bsdf(), n := Node('ShaderNodeTexWave', 'w'), setattr(n, 'bl_idname', 'ShaderNodeHologram'), link(n, 'Fac', b, 'Roughness'), run('m', b))[-1],
+    'mixNonUniform': lambda: (b := bsdf(), n := Node('ShaderNodeMix', 'nu', data_type='VECTOR', factor_mode='NON_UNIFORM'), link(n, 'Result_Vector', b, 'Base Color'), run('m', b))[-1],
+    'mixBlend': lambda: (b := bsdf(), n := Node('ShaderNodeMix', 'mul', data_type='RGBA', blend_type='MULTIPLY'), link(n, 'Result_Color', b, 'Base Color'), run('m', b))[-1],
+    'mixHidden': lambda: (b := bsdf(), c := Node('ShaderNodeCameraData', 'cam'), n := Node('ShaderNodeMix', 'hid'), link(c, 'View Distance', n, 'A_Color'),
+                          link(n, 'Result_Float', b, 'Roughness'), run('m', b))[-1],
     'unsupportedNode': lambda: (b := bsdf(), n := Node('ShaderNodeTexWave', 'wave'), link(n, 'Fac', b, 'Roughness'), run('m', b))[-1],
     'option': lambda: (b := bsdf(), n := Node('ShaderNodeMath', 'sin', operation='SINE'), link(n, 'Value', b, 'Roughness'), run('m', b))[-1],
     'unknownOption': lambda: (b := bsdf(), n := Node('ShaderNodeMath', 'odd', operation='BOGUS'), link(n, 'Value', b, 'Roughness'), run('m', b))[-1],
@@ -353,13 +381,17 @@ test('不支持的情形导出时就报带错误码的错，写明材质与节�
 }`);
   const unsupported = 'contract.unsupported-input';
   const expect = {
-    unknown: ['contract.unknown-node', /材质 m 的节点 newmix：ShaderNodeMix 不在能力表里/],
+    unknown: ['contract.unknown-node', /材质 m 的节点 newmix：ShaderNodeMix（数据类型 ROTATION）不在能力表里/],
+    unknownType: ['contract.unknown-node', /材质 m 的节点 w：ShaderNodeHologram 不在能力表里/],
+    mixNonUniform: [unsupported, /节点 nu：factorMode non_uniform 登记为不支持/],
+    mixBlend: [unsupported, /节点 mul：blendType multiply 登记为不支持/],
+    mixHidden: [unsupported, /节点 hid：A_Color 接了线，能力表里没有这个输入/],
     unsupportedNode: [unsupported, /节点 wave：wave_texture 登记为不支持：还没移植/],
     option: [unsupported, /节点 sin：operation sine 登记为不支持/],
     unknownOption: [unsupported, /节点 odd：operation bogus 不在能力表里/],
     output: [unsupported, /节点 noise：Color 输出能力表里没有/],
     bumpNormal: [unsupported, /节点 bump：Normal 接了线/],
-    filterWidth: [unsupported, /节点 bump：Filter Width 接了线，核心的凹凸只收常数滤波宽度/],
+    filterWidth: [unsupported, /节点 bump：Filter Width 接了线，核心只收常数：凹凸的偏移量在编译时定/],
     rampStops: [unsupported, /色标有 3 个/],
     rampHsv: [unsupported, /colorMode hsv 登记为不支持/],
     noiseVector: [unsupported, /节点 noise：向量输入没接线/],

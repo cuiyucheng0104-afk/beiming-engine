@@ -136,17 +136,43 @@ fn svm_node_map_range(range_type: u32, use_clamp: bool, value: f32, from_min: f3
   return r;
 }
 
+// ------------------------------------------------------------------------------------------------
+// 混合、拆合向量
+
 // kernel/svm/color_util.h: svm_mix_blend（util/math_float3.h 的 interp：a + t·(b − a)）
 fn svm_mix_blend(t: f32, col1: vec3f, col2: vec3f) -> vec3f {
   return col1 + t * (col2 - col1);
 }
 
-// MixRGB 节点的 MIX：kernel/svm/mix.h 的 svm_node_mix 经 svm_mix_clamped_factor 把系数夹到 0 到 1；勾了夹取时照
-// scene/shader_nodes.cpp 的 MixNode::compile 再过 NODE_MIX_CLAMP（svm_mix_clamp：逐分量夹到 0 到 1）
-fn svm_node_mix_blend(use_clamp: bool, fac: f32, col1: vec3f, col2: vec3f) -> vec3f {
-  let r = svm_mix_blend(min(max(fac, 0.0), 1.0), col1, col2);
-  if (use_clamp) { return min(max(r, vec3f(0.0)), vec3f(1.0)); }
+// 颜色混合的 MIX：kernel/svm/mix.h 的 svm_node_mix_color（混合方式只移植了 MIX，svm_mix 走 svm_mix_blend）。use_clamp 先把
+// 系数夹到 0 到 1，use_clamp_result 再把结果逐分量夹到 0 到 1（svm_mix_clamp）。两种 Blender 节点共用它：
+// 新版 Mix 的颜色（MixColorNode）两个开关照节点上的 clamp_factor、clamp_result；旧版 MixRGB（kernel/svm/mix.h 的 svm_node_mix
+// 经 svm_mix_clamped_factor）总夹系数，勾了夹取时照 scene/shader_nodes.cpp 的 MixNode::compile 再过 NODE_MIX_CLAMP 夹结果
+fn svm_node_mix_color(use_clamp: bool, use_clamp_result: bool, fac: f32, a: vec3f, b: vec3f) -> vec3f {
+  let t = select(fac, min(max(fac, 0.0), 1.0), use_clamp);
+  let r = svm_mix_blend(t, a, b);
+  if (use_clamp_result) { return min(max(r, vec3f(0.0)), vec3f(1.0)); }
   return r;
+}
+
+// kernel/svm/mix.h: svm_node_mix_float（新版 Mix 的浮点）。式子是 a·(1 − t) + b·t，与颜色那支的 a + t·(b − a) 舍入不同
+fn svm_node_mix_float(use_clamp: bool, fac: f32, a: f32, b: f32) -> f32 {
+  let t = select(fac, min(max(fac, 0.0), 1.0), use_clamp);
+  return a * (1.0 - t) + b * t;
+}
+
+// kernel/svm/mix.h: svm_node_mix_vector（新版 Mix 的向量，系数是一个数；分量各自的系数那支 NON_UNIFORM 没移植）
+fn svm_node_mix_vector(use_clamp: bool, fac: f32, a: vec3f, b: vec3f) -> vec3f {
+  let t = select(fac, min(max(fac, 0.0), 1.0), use_clamp);
+  return a * (vec3f(1.0) - t) + b * t;
+}
+
+// kernel/svm/sepcomb_vector.h: svm_node_separate_vector（取第 index 个分量）与 svm_node_combine_vector（三个分量各写一格）
+fn svm_node_separate_vector(index: u32, v: vec3f) -> f32 {
+  return v[index];
+}
+fn svm_node_combine_vector(x: f32, y: f32, z: f32) -> vec3f {
+  return vec3f(x, y, z);
 }
 
 // kernel/svm/convert.h 的 NODE_CONVERT_CF：颜色接到浮点输入时取亮度，linear_rgb_to_gray = dot(c, rgb_to_y)。

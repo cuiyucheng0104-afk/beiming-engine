@@ -22,7 +22,8 @@
 //! 凹凸（照 Cycles 建图时的做法）：凹凸节点的高度要在着色点与偏一点的两处（`NODE_BUMP_OFFSET_DX`、`_DY`）各算一遍。能力表里
 //! 标了 `position` 的节点（坐标节点）的值随偏移变，它的 emit 里 `{bump_offset}`、`{bump_filter_width}` 换成这一遍的偏移与
 //! 凹凸节点的滤波宽度；连到这种节点上的节点跟着各算一遍，别的节点三遍共用一个变量。凹凸节点的 `bump` 写着哪个输入是高度
-//! （emit 里 `{高度}`、`{高度_dx}`、`{高度_dy}` 是三遍的值）、哪个输入是滤波宽度（只收常数）。高度里又接凹凸的不支持。
+//! （emit 里 `{高度}`、`{高度_dx}`、`{高度_dy}` 是三遍的值）、哪个输入是滤波宽度。高度里又接凹凸的不支持。
+//! 输入的定义写成带 `type` 与 `constantOnly`（原因）的对象时，这个输入只收常数，接线报 `contract.unsupported-input`；凹凸的滤波宽度就是这样。
 
 use crate::pack::{PackError, BAD_VALUE, UNKNOWN_KEY, UNKNOWN_NODE, UNSUPPORTED};
 use serde_json::{Map, Value};
@@ -156,8 +157,9 @@ enum Ty {
     Color,
 }
 
+/// 类型：输出的 `type`，或输入的定义（写类型名，或带 `type` 的对象，见 `constant_only`）。
 fn ty(v: &Value) -> Ty {
-    match v.as_str() {
+    match v.get("type").unwrap_or(v).as_str() {
         Some("float") => Ty::Float,
         Some("vector") => Ty::Vector,
         Some("color") => Ty::Color,
@@ -290,12 +292,11 @@ impl<'a> Compiler<'a> {
         if let Some(k) = n.inputs.keys().find(|k| !ins.contains_key(*k)) {
             return Err(fail(UNKNOWN_KEY, &format!("{nat}.inputs.{k}"), format!("{} 没有这个输入", self.who(i))));
         }
-        let constant = spec.get("bump").and_then(|b| b["filterWidth"].as_str());
         for (name, t) in ins {
             let iat = format!("{nat}.inputs.{name}");
             match (n.inputs.get(name), ty(t)) {
                 (None, _) => return Err(fail(BAD_VALUE, &iat, format!("{} 少了输入 {name}", self.who(i)))),
-                (Some(Input::Link { .. }), _) if constant == Some(name.as_str()) => return Err(fail(UNSUPPORTED, &iat, format!("{}的 {name} 接线核心还不支持：只收常数", self.who(i)))),
+                (Some(Input::Link { .. }), _) if t.get("constantOnly").is_some() => return Err(fail(UNSUPPORTED, &iat, format!("{}的 {name} 接线核心还不支持：{}", self.who(i), t["constantOnly"].as_str().unwrap_or("只收常数")))),
                 (Some(Input::Float(_)), Ty::Vector | Ty::Color) => return Err(fail(BAD_VALUE, &iat, "这个输入的常数要写三个数")),
                 (Some(Input::Vec3(_)), Ty::Float) => return Err(fail(BAD_VALUE, &iat, "这个输入的常数要写一个数")),
                 _ => {}
@@ -595,7 +596,7 @@ pub(crate) mod tests {
         let want = "\
 let v0 = svm_ao(sd, (*sd).N, 0.03, 8u, false);
 let v1 = svm_node_map_range(2u, true, v0, 0.52, 0.9, 0.0, 1.0);
-let v2 = svm_node_mix_blend(false, v1, vec3f(0.004, 0.004, 0.005), vec3f(0.7, 0.1, 0.1));
+let v2 = svm_node_mix_color(true, false, v1, vec3f(0.004, 0.004, 0.005), vec3f(0.7, 0.1, 0.1));
 let v3 = svm_node_map_range(0u, true, v1, 0.0, 1.0, 0.0, 1.0);
 let v4 = svm_bevel(sd, 0.0035, 4u);
 let v5 = svm_node_map_range(0u, true, v1, 0.0, 1.0, 0.65, 0.4);
@@ -629,12 +630,54 @@ o.roughness = min(max(v5, 0.0), 1.0);
             "outputs": { "baseColor": { "node": "m", "output": "value" }, "roughness": { "node": "c", "output": "color" } }
         });
         let want = "\
-let v0 = svm_node_mix_blend(true, 0.25, vec3f(0.0, 0.0, 0.0), vec3f(1.0, 1.0, 1.0));
+let v0 = svm_node_mix_color(true, true, 0.25, vec3f(0.0, 0.0, 0.0), vec3f(1.0, 1.0, 1.0));
 let v1 = svm_node_math(36u, false, svm_convert_color_to_float(v0), (-2.0), 1e-5);
 o.base_color = max(vec3f(v1), vec3f(0.0));
 o.roughness = min(max(svm_convert_color_to_float(v0), 0.0), 1.0);
 ";
         assert_eq!(build(&g).unwrap(), want);
+    }
+
+    /// 新版 Mix 的三种数据类型与拆合向量：颜色那种与旧版 MixRGB 调同一个函数（MixRGB 的系数总夹）；拆合向量逐个分量。
+    #[test]
+    fn mix_and_separate_combine_compile_to_these_calls() {
+        let g = json!({
+            "nodes": [
+                { "id": "f", "type": "mix_float", "clampFactor": false, "inputs": { "factor": 1.5, "a": 0.25, "b": { "node": "s", "output": "y" } } },
+                { "id": "v", "type": "mix_vector", "factorMode": "uniform", "clampFactor": true,
+                  "inputs": { "factor": { "node": "f", "output": "result" }, "a": [1.0, 2.0, 3.0], "b": { "node": "c", "output": "vector" } } },
+                { "id": "k", "type": "mix_color", "blendType": "mix", "clampFactor": true, "clampResult": false,
+                  "inputs": { "factor": { "node": "s", "output": "x" }, "a": [0.1, 0.2, 0.3], "b": { "node": "v", "output": "result" } } },
+                { "id": "s", "type": "separate_xyz", "inputs": { "vector": [0.5, 0.25, 0.125] } },
+                { "id": "c", "type": "combine_xyz", "inputs": { "x": { "node": "s", "output": "z" }, "y": 0.0, "z": 1.0 } }
+            ],
+            "outputs": { "baseColor": { "node": "k", "output": "result" }, "roughness": { "node": "f", "output": "result" } }
+        });
+        let want = "\
+let v0 = svm_node_separate_vector(2u, vec3f(0.5, 0.25, 0.125));
+let v1 = svm_node_combine_vector(v0, 0.0, 1.0);
+let v2 = svm_node_separate_vector(1u, vec3f(0.5, 0.25, 0.125));
+let v3 = svm_node_mix_float(false, 1.5, 0.25, v2);
+let v4 = svm_node_mix_vector(true, v3, vec3f(1.0, 2.0, 3.0), v1);
+let v5 = svm_node_separate_vector(0u, vec3f(0.5, 0.25, 0.125));
+let v6 = svm_node_mix_color(true, false, v5, vec3f(0.1, 0.2, 0.3), v4);
+o.base_color = max(v6, vec3f(0.0));
+o.roughness = min(max(v3, 0.0), 1.0);
+";
+        assert_eq!(build(&g).unwrap(), want);
+        let edit = |f: &dyn Fn(&mut Value)| {
+            let mut g = g.clone();
+            f(&mut g);
+            code_of(g)
+        };
+        let (code, msg) = edit(&|g| g["nodes"][1]["factorMode"] = json!("non_uniform"));
+        assert_eq!(code, UNSUPPORTED);
+        assert!(msg.contains("factorMode = non_uniform"), "{msg}");
+        let (code, msg) = edit(&|g| g["nodes"][2]["blendType"] = json!("multiply"));
+        assert_eq!(code, UNSUPPORTED);
+        assert!(msg.contains("blendType = multiply"), "{msg}");
+        assert_eq!(edit(&|g| g["nodes"][0]["inputs"]["a"] = json!([0.0, 0.0, 0.0])).0, BAD_VALUE);
+        assert_eq!(edit(&|g| g["nodes"][3]["inputs"]["vector"] = json!(0.5)).0, BAD_VALUE);
     }
 
     fn code_of(v: Value) -> (&'static str, String) {
@@ -716,7 +759,8 @@ o.roughness = min(max(svm_convert_color_to_float(v0), 0.0), 1.0);
             let mut extra: Vec<String> = vec![];
             if let Some(b) = n.get("bump") {
                 let (h, fw) = (b["height"].as_str().unwrap(), b["filterWidth"].as_str().unwrap());
-                assert!(inputs[h] == "float" && inputs[fw] == "float", "{name}");
+                assert!(ty(&inputs[h]) == Ty::Float && ty(&inputs[fw]) == Ty::Float, "{name}");
+                assert!(inputs[fw]["constantOnly"].as_str().is_some_and(|r| !r.is_empty()), "{name}: 滤波宽度只收常数，要在输入的定义里写明");
                 extra.extend([format!("{h}_dx"), format!("{h}_dy")]);
             }
             if n.get("position").is_some_and(|p| p == true) {

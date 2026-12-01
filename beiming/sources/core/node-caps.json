@@ -45,7 +45,7 @@
     "mix": {
       "blender": "ShaderNodeMixRGB",
       "status": "supported",
-      "source": "kernel/svm/color_util.h svm_mix_clamped_factor、svm_mix_blend、svm_mix_clamp（scene/shader_nodes.cpp MixNode::compile）",
+      "source": "kernel/svm/mix.h svm_node_mix（color_util.h svm_mix_clamped_factor、svm_mix_blend，系数总夹），勾了夹取再过 svm_mix_clamp（scene/shader_nodes.cpp MixNode::compile）；与 mix_color 共用一个节点函数",
       "options": {
         "blend": {
           "enum": { "mix": 0 },
@@ -54,7 +54,62 @@
         "clamp": { "bool": [false, true] }
       },
       "inputs": { "fac": "float", "color1": "color", "color2": "color" },
-      "outputs": { "color": { "type": "color", "emit": "svm_node_mix_blend({clamp}, {fac}, {color1}, {color2})" } }
+      "outputs": { "color": { "type": "color", "emit": "svm_node_mix_color(true, {clamp}, {fac}, {color1}, {color2})" } }
+    },
+    "mix_float": {
+      "blender": "ShaderNodeMix",
+      "blenderDataType": "FLOAT",
+      "status": "supported",
+      "source": "kernel/svm/mix.h svm_node_mix_float（Blender 的 Mix 节点数据类型是浮点时同步成 MixFloatNode，blender/shader.cpp）",
+      "options": { "clampFactor": { "bool": [false, true] } },
+      "inputs": { "factor": "float", "a": "float", "b": "float" },
+      "outputs": { "result": { "type": "float", "emit": "svm_node_mix_float({clampFactor}, {factor}, {a}, {b})" } }
+    },
+    "mix_vector": {
+      "blender": "ShaderNodeMix",
+      "blenderDataType": "VECTOR",
+      "status": "supported",
+      "source": "kernel/svm/mix.h svm_node_mix_vector（数据类型是向量、系数一个数时同步成 MixVectorNode；分量各自的系数是 MixVectorNonUniformNode，没移植）",
+      "options": {
+        "factorMode": { "enum": { "uniform": 0 }, "unsupported": ["non_uniform"] },
+        "clampFactor": { "bool": [false, true] }
+      },
+      "inputs": { "factor": "float", "a": "vector", "b": "vector" },
+      "outputs": { "result": { "type": "vector", "emit": "svm_node_mix_vector({clampFactor}, {factor}, {a}, {b})" } }
+    },
+    "mix_color": {
+      "blender": "ShaderNodeMix",
+      "blenderDataType": "RGBA",
+      "status": "supported",
+      "source": "kernel/svm/mix.h svm_node_mix_color（color_util.h svm_mix、svm_mix_blend、svm_mix_clamp；数据类型是颜色时同步成 MixColorNode）；与 mix 共用一个节点函数",
+      "options": {
+        "blendType": {
+          "enum": { "mix": 0 },
+          "unsupported": ["darken", "multiply", "burn", "lighten", "screen", "dodge", "add", "overlay", "soft_light", "linear_light", "difference", "exclusion", "subtract", "divide", "hue", "saturation", "color", "value"]
+        },
+        "clampFactor": { "bool": [false, true] },
+        "clampResult": { "bool": [false, true] }
+      },
+      "inputs": { "factor": "float", "a": "color", "b": "color" },
+      "outputs": { "result": { "type": "color", "emit": "svm_node_mix_color({clampFactor}, {clampResult}, {factor}, {a}, {b})" } }
+    },
+    "separate_xyz": {
+      "blender": "ShaderNodeSeparateXYZ",
+      "status": "supported",
+      "source": "kernel/svm/sepcomb_vector.h svm_node_separate_vector（scene/shader_nodes.cpp SeparateXYZNode::compile 每个分量一个）",
+      "inputs": { "vector": "vector" },
+      "outputs": {
+        "x": { "type": "float", "emit": "svm_node_separate_vector(0u, {vector})" },
+        "y": { "type": "float", "emit": "svm_node_separate_vector(1u, {vector})" },
+        "z": { "type": "float", "emit": "svm_node_separate_vector(2u, {vector})" }
+      }
+    },
+    "combine_xyz": {
+      "blender": "ShaderNodeCombineXYZ",
+      "status": "supported",
+      "source": "kernel/svm/sepcomb_vector.h svm_node_combine_vector（scene/shader_nodes.cpp CombineXYZNode::compile 每个分量一个）",
+      "inputs": { "x": "float", "y": "float", "z": "float" },
+      "outputs": { "vector": { "type": "vector", "emit": "svm_node_combine_vector({x}, {y}, {z})" } }
     },
     "ambient_occlusion": {
       "blender": "ShaderNodeAmbientOcclusion",
@@ -110,7 +165,12 @@
       "source": "kernel/svm/displace.h svm_node_set_bump（不在物体空间；Normal 输入不接，取着色法线；偏导由光线锥宽度当紧凑微分展开，见 kernel/util/differential.h）",
       "options": { "invert": { "bool": [false, true] } },
       "bump": { "height": "height", "filterWidth": "filterWidth" },
-      "inputs": { "strength": "float", "distance": "float", "filterWidth": "float", "height": "float" },
+      "inputs": {
+        "strength": "float",
+        "distance": "float",
+        "filterWidth": { "type": "float", "constantOnly": "凹凸的偏移量在编译时定，滤波宽度只收常数" },
+        "height": "float"
+      },
       "outputs": { "normal": { "type": "vector", "emit": "svm_node_set_bump((*sd).N, (*sd).Ng, width, {height}, {height_dx}, {height_dy}, {strength}, {distance}, {invert}, {filterWidth})" } }
     },
     "camera": {
@@ -150,8 +210,6 @@
     },
     "wave_texture": { "blender": "ShaderNodeTexWave", "status": "unsupported", "reason": "还没移植（kernel/svm/wave.h）" },
     "voronoi_texture": { "blender": "ShaderNodeTexVoronoi", "status": "unsupported", "reason": "还没移植（kernel/svm/voronoi.h）" },
-    "combine_xyz": { "blender": "ShaderNodeCombineXYZ", "status": "unsupported", "reason": "还没移植（kernel/svm/sepcomb_vector.h）" },
-    "separate_xyz": { "blender": "ShaderNodeSeparateXYZ", "status": "unsupported", "reason": "还没移植（kernel/svm/sepcomb_vector.h）" },
     "layer_weight": { "blender": "ShaderNodeLayerWeight", "status": "unsupported", "reason": "还没移植（kernel/svm/fresnel.h svm_node_layer_weight）" },
     "tangent": { "blender": "ShaderNodeTangent", "status": "unsupported", "reason": "各向异性的闭包还没接切线" },
     "attribute": { "blender": "ShaderNodeAttribute", "status": "unsupported", "reason": "场景包的几何属性只有位置与角法线，没有自定义属性" },
