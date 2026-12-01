@@ -20,8 +20,8 @@ const skipPipeline = skipPyAudio
   || (!hasBin(ffmpeg) || !hasBin(ffprobe) ? '缺少 ffmpeg / ffprobe' : false)
   || (!browserOk ? '缺少 Playwright 无头浏览器' : false);
 
-// 并发跑 tests/film/*.test.mjs 时，兄弟进程会在根 films/p06t-* 建临时链接并在各自结束时删除；排除该前缀，核查本文件自身零泄漏。
-const SIBLING_PREFIXES = ['films/p06t-'];
+// 并发跑 tests/film/*.test.mjs 时，兄弟进程会在根 films/ 建 p06t-* 临时链接及其 new-film 暂存目录 .new-p06t-* 并在各自结束时删除；排除这些前缀，核查本文件自身零泄漏。
+const SIBLING_PREFIXES = ['films/p06t-', 'films/.new-p06t-'];
 const statusBefore = new Set(gitStatus(SIBLING_PREFIXES) || []);
 const SANDBOX = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-audio-pipeline-')));
 fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(SANDBOX, 'package.json'));

@@ -11,11 +11,11 @@ import { pathToFileURL } from 'node:url';
 import { ROOT, runCli, makeWork, snapshotDir, newEntries, gitStatus, cleanupTestRoot } from './helpers.mjs';
 
 const works = [];
-// 并发跑 tests/film/*.test.mjs 时，兄弟进程会在根 films/ 建 p06t-<路线>-<pid>-<序号> 临时作品并在结束时删除（同 audio-pipeline.test.mjs）；
+// 并发跑 tests/film/*.test.mjs 时，兄弟进程会在根 films/ 建 p06t-<路线>-<pid>-<序号> 临时作品及其 new-film 暂存目录 .new-p06t-* 并在结束时删除；
 // 只排除别的进程的，本文件自己建的照常核查
-const SIBLING = 'films/p06t-';
-const notSibling = name => !(name.startsWith('p06t-') && !name.includes(`-${process.pid}-`));
-const statusBefore = new Set(gitStatus([SIBLING]) || []);
+const SIBLING = ['films/p06t-', 'films/.new-p06t-'];
+const notSibling = name => !((name.startsWith('p06t-') || name.startsWith('.new-p06t-')) && !name.includes(`-${process.pid}-`));
+const statusBefore = new Set(gitStatus(SIBLING) || []);
 after(() => { for (const w of works) w.cleanup(); cleanupTestRoot(); });
 
 const SUBS = ['new', 'check', 'plan', 'stills', 'animatic', 'build', 'mix', 'assemble', 'render', 'qa', 'review', 'approve', 'status'];
@@ -317,7 +317,7 @@ test('审阅命令时间字段：review status 显示记录时间；review rejec
 });
 
 test('仓库卫生：上面这些命令跑完，除了测试作品自己，工作区没有多出任何改动', () => {
-  const st = gitStatus([...works.map(w => w.rel), SIBLING]);
+  const st = gitStatus([...works.map(w => w.rel), ...SIBLING]);
   if (st === null) return;   // 不是 git 检出
   assert.deepEqual(st.filter(l => !statusBefore.has(l)), []);
 });
