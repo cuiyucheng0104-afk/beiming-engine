@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -37,6 +37,38 @@ function hasControlChar(text) {
   return false;
 }
 
+// macOS 等系统上读进程表一律用绝对路径，不受调用方 PATH 影响。
+const PS = '/bin/ps';
+const sleeper = new Int32Array(new SharedArrayBuffer(4));
+// 进程组判「已停」的第二次确认前等多久：一次进程表扫描（Linux 扫 /proc、macOS 调一次 ps）在几千个进程的机器上是几毫秒到几十毫秒；
+// 组员 fork 出后继再退出时，后继在 fork 返回前就已在进程表里，漏看只会发生在同一次扫描之内。隔 100 毫秒再扫一遍，比一次扫描
+// 长一个数量级，第一次漏掉的后继这时一定看得见。只在第一次判为「没有活成员」时才等，平常不花这个时间。
+export const GROUP_RECHECK_MS = 100;
+const sleepSync = ms => Atomics.wait(sleeper, 0, 0, ms);
+
+// Linux：线程组里还有没有活线程。主线程退出后 /proc/<pid>/stat 也显示 Z，别的线程可能还在跑。
+// 交回 true（全部线程都退出了或进程已不在）、false（还有活线程）、null（读不了，拿不准）。
+function linuxThreadsFinished(pid) {
+  let tasks;
+  try {
+    tasks = fs.readdirSync(`/proc/${pid}/task`);
+  } catch (error) {
+    return error.code === 'ENOENT' || error.code === 'ESRCH' ? true : null;
+  }
+  for (const tid of tasks) {
+    let stat;
+    try {
+      stat = fs.readFileSync(`/proc/${pid}/task/${tid}/stat`, 'utf8');
+    } catch (error) {
+      if (error.code === 'ENOENT' || error.code === 'ESRCH') continue; // 这个线程刚退出
+      return null;
+    }
+    const state = stat.slice(stat.lastIndexOf(')') + 2)[0];
+    if (state !== 'Z' && state !== 'X') return false;
+  }
+  return true;
+}
+
 // 读一个进程的状态与起始标记：交回 { state, mark }，进程不在或读不到交回 null。state 是单个字母（Z 僵尸、X 已死），读不到是 null。
 // Linux 读 /proc/<pid>/stat；macOS 等用 ps -o stat=,lstart=（与取起始标记同一条途径）；Windows 只有创建时刻，没有僵尸的概念。
 function readProcess(pid) {
@@ -48,11 +80,11 @@ function readProcess(pid) {
       return { state: fields[0] || null, mark: fields[19] ? `linux:${fields[19]}` : null };
     }
     if (process.platform === 'win32') {
-      const probe = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).StartTime.ToFileTimeUtc()`], { encoding: 'utf8', windowsHide: true, timeout: 10_000 });
+      const probe = childProcess.spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).StartTime.ToFileTimeUtc()`], { encoding: 'utf8', windowsHide: true, timeout: 10_000 });
       const mark = probe.status === 0 ? probe.stdout.trim() : '';
       return mark ? { state: null, mark: `win32:${mark}` } : null;
     }
-    const probe = spawnSync('ps', ['-o', 'stat=,lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 10_000 });
+    const probe = childProcess.spawnSync(PS, ['-o', 'stat=,lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 10_000 });
     const line = probe.status === 0 ? probe.stdout.trim() : '';
     if (!line) return null;
     const [stat, ...rest] = line.split(/\s+/);
@@ -64,31 +96,41 @@ function readProcess(pid) {
 }
 
 // 僵尸（已退出、还没被父进程回收）与已死的进程不会再做任何事，判活时按已停处理：不在乎部署环境有没有替孤儿收尸的 init。
-const finished = info => info?.state === 'Z' || info?.state === 'X';
+// Linux 上状态是 Z 还要确认线程组里没有别的活线程。交回 true（已停）、false（还活着）、null（拿不准）。
+function processFinished(pid, state) {
+  if (state !== 'Z' && state !== 'X') return false;
+  return process.platform === 'linux' ? linuxThreadsFinished(pid) : true;
+}
 
-// 进程组里的成员状态：交回状态字母的数组，列不出来交回 null。
-function groupStates(pgid) {
+// 进程组里有没有活成员：'live'、'none'、'unknown'（任何一步读不了都算拿不准）。
+function groupLiveness(pgid) {
   try {
     if (process.platform === 'linux') {
-      const states = [];
+      let unknown = false;
       for (const name of fs.readdirSync('/proc')) {
         if (!/^\d+$/.test(name)) continue;
         let stat;
         try {
           stat = fs.readFileSync(`/proc/${name}/stat`, 'utf8');
-        } catch {
-          continue; // 读的途中退出了
+        } catch (error) {
+          if (error.code === 'ENOENT' || error.code === 'ESRCH') continue; // 读的途中退出了
+          unknown = true;
+          continue;
         }
         const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-        if (Number(fields[2]) === pgid) states.push(fields[0]);
+        if (Number(fields[2]) !== pgid) continue;
+        const done = processFinished(Number(name), fields[0]);
+        if (done === false) return 'live';
+        if (done === null) unknown = true;
       }
-      return states;
+      return unknown ? 'unknown' : 'none';
     }
-    const probe = spawnSync('ps', ['-A', '-o', 'pgid=,stat='], { encoding: 'utf8', timeout: 10_000 });
-    if (probe.status !== 0) return null;
-    return probe.stdout.split('\n').map(line => line.trim().split(/\s+/)).filter(([group]) => Number(group) === pgid).map(([, stat]) => stat?.[0] ?? null);
+    const probe = childProcess.spawnSync(PS, ['-A', '-o', 'pgid=,stat='], { encoding: 'utf8', timeout: 10_000 });
+    if (probe.status !== 0 || probe.error) return 'unknown';
+    const states = probe.stdout.split('\n').map(line => line.trim().split(/\s+/)).filter(([group]) => Number(group) === pgid).map(([, stat]) => stat?.[0] ?? null);
+    return states.some(state => state !== 'Z' && state !== 'X') ? 'live' : 'none';
   } catch {
-    return null;
+    return 'unknown';
   }
 }
 
@@ -100,7 +142,9 @@ export function processStartMark(pid) {
 // 登记过的执行进程（或进程组）还在不在：不在、只剩僵尸或已死、或同号的进程起始标记对不上（号已被复用），才算「已停」。
 // 进程组：组里还有成员时系统不会把这个号分给新进程，所以组还在、首领已经不在也算还在；组里只剩僵尸成员算已停。
 // 拿不到起始标记或状态时按「还在」处理。
-export function processRecordAlive({ pid, group = false, startMark = null } = {}) {
+// 进程组判已停要连续两次（间隔 GROUP_RECHECK_MS）都没有活成员；任何一步读不了、拿不准，都按还活着处理。
+// wait 是两次确认之间的等待，测试注入它，不真睡。
+export function processRecordAlive({ pid, group = false, startMark = null } = {}, { wait = sleepSync } = {}) {
   if (!Number.isSafeInteger(pid) || pid < 1) return false;
   const exists = target => {
     try {
@@ -112,47 +156,60 @@ export function processRecordAlive({ pid, group = false, startMark = null } = {}
     }
   };
   if (group && process.platform !== 'win32') {
-    if (!exists(-pid)) return false;
-    const states = groupStates(pid);
-    // 列得出成员时：一个活成员都没有（空了，或只剩僵尸、已死的）就算已停。探到组在与列成员之间最后一个僵尸刚被回收，列出来是空的，也是已停
-    if (states && !states.some(state => state !== 'Z' && state !== 'X')) return false;
+    // 组号探不到：组里一个成员都没有，后继进程也加入不了一个不存在的组
+    const check = () => (exists(-pid) ? groupLiveness(pid) : 'gone');
+    let seen = check();
+    if (seen === 'gone') return false;
+    if (seen === 'none') {
+      wait(GROUP_RECHECK_MS);
+      seen = check();
+      if (seen === 'gone' || seen === 'none') return false;
+    }
+    if (seen === 'unknown') return true;
     const leader = readProcess(pid);
     return !(leader?.mark && startMark && leader.mark !== startMark);
   }
   if (!exists(pid)) return false;
   const info = readProcess(pid);
-  if (finished(info)) return false;
   if (info === null) return exists(pid); // 探到在与读状态之间刚退出：再探一次，不在就是已停
+  const done = processFinished(pid, info.state);
+  if (done === true) return false;
+  if (done === null) return true;
   return !(info.mark && startMark && info.mark !== startMark);
 }
 
 // ---- 误杀误删的硬性防护：所有发信号、所有删除都只经下面两个入口，结构测试守着没有绕过它们的调用 ----
 
 // 本进程亲手起、登记过的进程（POSIX 上是独立进程组，组号即首领进程号）。只有登记过的才发得了信号。
-const ownedProcesses = new Set();
+// 每次登记发一个本进程内唯一的令牌（计数器），撤销时令牌对不上就不动：旧的收尾回调撤不掉同号的新一次启动。
+const ownedProcesses = new Map();
+let ownedToken = 0;
 export function registerOwnedProcess(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 1) throw codedError('jobs.signal-refused', `拒绝登记进程号 ${pid}。`);
-  ownedProcesses.add(pid);
+  ownedToken += 1;
+  ownedProcesses.set(pid, ownedToken);
+  return ownedToken;
 }
-export function forgetOwnedProcess(pid) {
-  ownedProcesses.delete(pid);
+export function forgetOwnedProcess(pid, token) {
+  if (ownedProcesses.get(pid) === token) ownedProcesses.delete(pid);
 }
 
-let ownGroup;
-// 本进程所在的进程组号：Linux 读 /proc/self/stat，macOS 等用 ps；Windows 没有进程组。拿不到交回 null。
+let ownGroup = null;
+// 本进程所在的进程组号：Linux 读 /proc/self/stat，macOS 等用 /bin/ps；Windows 没有进程组。拿不到交回 null。
+// 只缓存查到的值：查询失败不缓存，下次再查（否则一次失败之后，取消和超时都再也发不了组信号、杀不掉自己起的进程）。
 function ownProcessGroup() {
-  if (ownGroup !== undefined) return ownGroup;
-  ownGroup = null;
+  if (ownGroup !== null) return ownGroup;
+  let found = null;
   try {
     if (process.platform === 'linux') {
       const stat = fs.readFileSync('/proc/self/stat', 'utf8');
-      ownGroup = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]);
+      found = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]);
     } else if (process.platform !== 'win32') {
-      const probe = spawnSync('ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8', timeout: 10_000 });
-      if (probe.status === 0) ownGroup = Number(probe.stdout.trim());
+      const probe = childProcess.spawnSync(PS, ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8', timeout: 10_000 });
+      if (probe.status === 0) found = Number(probe.stdout.trim());
     }
   } catch {}
-  if (!Number.isSafeInteger(ownGroup) || ownGroup < 1) ownGroup = null;
+  if (Number.isSafeInteger(found) && found >= 1) ownGroup = found;
   return ownGroup;
 }
 
@@ -165,7 +222,7 @@ export function signalOwnedProcess(target, signal, { group = false } = {}) {
   if (!ownedProcesses.has(target)) refuse('不是本进程亲手起并登记过的进程');
   if (process.platform === 'win32') {
     if (group) {
-      const killed = spawnSync('taskkill', ['/PID', String(target), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 10_000 });
+      const killed = childProcess.spawnSync('taskkill', ['/PID', String(target), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 10_000 });
       return !killed.error && killed.status === 0;
     }
     process.kill(target, signal);
@@ -261,7 +318,6 @@ export function readText(file) {
   }
 }
 
-const sleeper = new Int32Array(new SharedArrayBuffer(4));
 
 // Windows 上另一个进程正在读、改时间或替换同一路径时，rename / open / unlink 会短暂报共享冲突（EPERM、EACCES、EBUSY），退避重试即可。
 // 父目录不可写是永久错误，不空等；重试用完仍失败就把原错误抛给调用方。

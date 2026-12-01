@@ -510,6 +510,7 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGrac
     let groupGone = false;
     let cleanup = 'complete';
     let registerError = null;
+    let ownedToken;
     const timers = new Set();
     const later = (ms, run) => {
       const timer = setTimeout(() => {
@@ -571,7 +572,7 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGrac
     const finish = error => {
       if (settled) return;
       settled = true;
-      if (child.pid !== undefined) forgetOwnedProcess(child.pid); // 收尾之后不再对这个号发任何信号
+      if (child.pid !== undefined) forgetOwnedProcess(child.pid, ownedToken); // 收尾之后不再对这个号发任何信号；只撤这一次启动的登记
       for (const timer of timers) clearTimeout(timer);
       timers.clear();
       if (signal) signal.removeEventListener('abort', onAbort);
@@ -635,7 +636,7 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGrac
     });
     child.on('close', () => finish());
     if (child.pid !== undefined) {
-      registerOwnedProcess(child.pid);
+      ownedToken = registerOwnedProcess(child.pid);
       try {
         onSpawn?.(child.pid);
       } catch (error) {

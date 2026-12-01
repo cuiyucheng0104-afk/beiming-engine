@@ -644,14 +644,34 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
   // 这一轮登记过、现在还活着的执行进程（组）。
   const liveProcesses = running => (running?.processes ?? []).filter(record => isAlive(record));
 
-  // 等登记过的执行进程都停下（轮询，计时器不拖住进程退出）。
+  // 等登记过的执行进程都停下（轮询）。计时器保持事件循环：旧执行的进程还在跑时，本进程要活着等它停下再释放租约；
+  // 宿主要退出时调 close() 停掉轮询，「旧执行未确认停止」的记录留在盘上，重启后的队列照样据此核验。
+  const pollTimers = new Set();
+  let closed = false;
   function processesGone(running) {
     if (liveProcesses(running).length === 0) return undefined;
     return new Promise(resolve => {
-      // 计时器保持事件循环：旧执行的进程还在跑时，本进程要活着等它停下再释放租约
-      const poll = () => (liveProcesses(running).length === 0 ? resolve() : setTimeout(poll, PROCESS_POLL_MS));
+      const poll = () => {
+        if (closed) return;
+        if (liveProcesses(running).length === 0) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => {
+          pollTimers.delete(timer);
+          poll();
+        }, PROCESS_POLL_MS);
+        pollTimers.add(timer);
+      };
       poll();
     });
+  }
+
+  // 关闭：停掉等旧执行停下的轮询，让宿主进程可以自然退出。不改盘上的任何记录，也不释放还压着的租约。
+  function close() {
+    closed = true;
+    for (const timer of pollTimers) clearTimeout(timer);
+    pollTimers.clear();
   }
 
   // 停止确认：这一轮的执行是否已经停了，没停就交回原因。队列进程崩溃之后由别的进程也能判断：
@@ -1107,7 +1127,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
     return quoteFromDraft({ ...draft, draftFrames: row.renderedFrames, draftGpuSeconds: row.gpuSeconds, draftWallMs: row.wallMs });
   }
 
-  return Object.freeze({ enqueue, runJob, getJob: id => readJob(id), listJobs, jobFile, waitForJob, cancelJob, replay,
+  return Object.freeze({ close, enqueue, runJob, getJob: id => readJob(id), listJobs, jobFile, waitForJob, cancelJob, replay,
     ledgerFile, reconcileLedger, readLedger: reconcileLedger, summarizeLedger, quoteJobFromDraft });
 }
 
