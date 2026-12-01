@@ -67,6 +67,7 @@ test('场景包的零角法线退成面法线：与照写面法线的包画面�
 
 // ------------------------------------------------------------------------------------------------ 矩形灯与夹取（场景包，不靠参考渲染器）
 
+const FLIP = (x, y, z) => [1, 0, 0, 0, 0, -1, 0, 0, 0, 0, -1, 0, x, y, z, 1]; // 绕 x 转半圈：面光朝 +Z（朝相机）
 const HIDDEN = [...Array(15).fill(0), 1];
 /** 相机在原点朝 −Z、fovY 0.6；一块 z = −3 的 8 m 见方灰墙（wall 为假时这一行矩阵是 0，不画）；lights 照写 */
 function lampPack({ wall = true, worldVisible = true, lights }) {
@@ -115,6 +116,34 @@ function renderCenter(t, bin, spec, name, { spp = 256, seed = 1, args = [], grou
   return out;
 }
 const near = (a, b, tol) => Math.abs(a - b) <= tol;
+// 正对相机的可见矩形灯：0.6 × 0.4 m、在 z = −2，辐亮度 L（功率 π·宽·高·L），组名 panel
+const L = 2;
+const PANEL = { light: { name: 'panel', type: 'area-rect', size: [0.6, 0.4], watts: Math.PI * 0.24 * L, color: [1, 1, 1], visibleToCamera: true }, mat: FLIP(0, 0, -2) };
+
+test('透明底上相机看到的可见矩形灯：颜色留着灯光、不透明度 0、灯组与颜色相同（照 Cycles 只把背景记成透明）', { timeout: 300_000 }, (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const got = renderCenter(t, bin, lampPack({ wall: false, worldVisible: false, lights: [PANEL] }), 'transparent', { spp: 16, groups: ['panel'] });
+  if (!got) return;
+  t.diagnostic(`颜色 ${got.color.map(v => v.toFixed(4))}，灯组 ${got.groups.panel.map(v => v.toFixed(4))}（灯面辐亮度 ${L}）`);
+  // 修之前颜色 0、灯组 2：灯光被背景透明一并清掉
+  for (let c = 0; c < 3; c++) {
+    assert.ok(near(got.color[c], L, 1e-3 * L), `颜色 ${got.color[c]} 不是灯面的 ${L}`);
+    assert.ok(near(got.groups.panel[c], got.color[c], 1e-5), `灯组 ${got.groups.panel[c]} 与颜色 ${got.color[c]} 不同`);
+  }
+  assert.ok(near(got.color[3], 0, 1e-6), `不透明度 ${got.color[3]}`);
+});
+
+test('--signals：相机直接看到的可见矩形灯进发光信号，不混进漫反射信号', { timeout: 300_000 }, (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const got = renderCenter(t, bin, lampPack({ lights: [PANEL] }), 'signals', { spp: 64, groups: ['panel'], signals: true });
+  if (!got) return;
+  t.diagnostic(`颜色 ${got.color[0].toFixed(4)}，发光信号 ${got.emission[0].toFixed(4)}，漫反射信号 ${got.diffuse[0].toFixed(4)}`);
+  // 灯面后面的墙也被这盏灯照（灯朝相机、背后不发光，墙只有它的间接光，很小）；修之前发光信号 0、漫反射信号约 2
+  assert.ok(near(got.emission[0], L, 2e-3 * L), `发光信号 ${got.emission[0]}`);
+  assert.ok(got.diffuse[0] < 0.01 * L, `漫反射信号 ${got.diffuse[0]}`);
+});
 
 // 9 盏点光（多于 8 盏：每个着色点均匀抽一盏、乘 9）照灰墙，各自一个灯组。直接光的夹取上限取一盏灯贡献的 2 倍：每盏灯自己都在上限以内，
 // 夹了与不夹的期望相同；先乘 9 再夹，每次都被夹到上限，只剩不夹时的约 2/9

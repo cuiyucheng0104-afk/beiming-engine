@@ -363,8 +363,10 @@ fn bm_rect_hits(o: vec3<f32>, d: vec3<f32>, t_hit: f32, pdf_b: f32) {
 // 北冥：相机射线在 t_hit 之前直接看到的矩形纯光（场景包里 visibleToCamera 的矩形灯：灯记录不带 SHADER_EXCLUDE_CAMERA）。照 Cycles
 // 的 lights_intersect（kernel/light/light.h：相机射线只看 SHADER_EXCLUDE_CAMERA，不查灯光链接与 SHADER_USE_MIS）与
 // integrate_light_forward（kernel/integrator/shade_light.h：相机射线不做多重重要性采样，权重 1，写进颜色与灯所在物体的灯组），
-// 亮度与材质采样打中它时同一个式子（bm_rect_hits）。灯挡不住别的东西，射线照常往前走。
-fn bm_rect_camera(o: vec3<f32>, d: vec3<f32>, t_hit: f32) {
+// 亮度与材质采样打中它时同一个式子（bm_rect_hits）。灯挡不住别的东西，射线照常往前走。返回加进颜色的总和（已夹取）：
+// 积分器把它记进相机直接看到的发光（--signals 的发光信号），透明底时保留它（只有背景记成透明）。
+fn bm_rect_camera(o: vec3<f32>, d: vec3<f32>, t_hit: f32) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
     for (var i = P.counts2.x; i < P.counts.x; i++) {
         let li = light_at(i);
         if (u32(li.pos.w) != 3u || (li.cy.w & SHADER_EXCLUDE_CAMERA) != 0u || all(li.color.rgb <= vec3<f32>(0.0))) { continue; }
@@ -372,8 +374,9 @@ fn bm_rect_camera(o: vec3<f32>, d: vec3<f32>, t_hit: f32) {
         let h = area_light_intersect(o, d, 0.0, t_hit, li.pos.xyz, r.u, r.len_u, r.v, r.len_v, li.dir.xyz, r.invarea);
         if (!h.hit) { continue; }
         let e = area_light_eval_from_intersection(o, d, h.t, li.pos.xyz, r.u, r.len_u, r.v, r.len_v, li.dir.xyz, r.invarea);
-        film_add_forward(bm_rect_le(li, r) * e.eval_fac, light_lightgroup(li));
+        sum += film_add_forward(bm_rect_le(li, r) * e.eval_fac, light_lightgroup(li));
     }
+    return sum;
 }
 
 // Point / spot light seen from x: punctual intensity x attenuation (unshadowed), direction to the light centre `l`,
@@ -962,8 +965,8 @@ fn film_add_direct(c: vec3<f32>, lightgroup: u32, scale: f32) {
 }
 
 // 材质采样的射线在路上打到的一盏灯（已乘 MIS 权重，没乘通量）写进颜色与它的灯组：乘通量，照积分器路上找到的发光一处的规矩
-// 夹取（弹射数用这一段射线的顶点号减 1，照 Cycles 的 film_write_surface_emission），再 film_add_light。
-fn film_add_forward(c: vec3<f32>, lightgroup: u32) {
+// 夹取（弹射数用这一段射线的顶点号减 1，照 Cycles 的 film_write_surface_emission），再 film_add_light。返回加进颜色的那个值。
+fn film_add_forward(c: vec3<f32>, lightgroup: u32) -> vec3<f32> {
     var e = state.throughput * c;
     if (state.bounce > 1u && !state.legacy.straight) {
         let lum = luminance(e);
@@ -972,6 +975,7 @@ fn film_add_forward(c: vec3<f32>, lightgroup: u32) {
     @if(sample_clamp) e = film_clamp_contribution(e, i32(state.bounce) - 1);
     film_add_light(e, state.bounce, lightgroup);
     @if(light_passes) film_lp_forward(e, false);
+    return e;
 }
 
 // 北冥：参数从 (Surface, Lobes, 视线) 换成着色点。
@@ -1091,7 +1095,6 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
         // 抽样的补偿在夹取之后乘（film_add_direct）；--signals 与光路通道记的份额照样带上它
         let scale = select(local_w, 1.0, sun);
         if (all(c == vec3<f32>(0.0))) { continue; }
-
         // 阴影射线：见 shadow_ray，到灯上那一点为止（平行光不设上限）
         let vis = shadow_ray_vis(tri, shadow_ray(tri, sd.P, sd.N, sd.Ng, ls.D, ls.P, sun), li.ext.w >= 0.5, rd_vis);
         if (!any(vis > vec3<f32>(0.0))) { continue; }

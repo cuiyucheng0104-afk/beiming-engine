@@ -286,6 +286,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var albedo = vec3<f32>(0.0);
     var normal = vec3<f32>(0.0);
     var e0 = vec3<f32>(0.0); // emission / sky seen directly (camera ray): the live denoiser leaves it unfiltered
+    // 北冥：相机射线直接看到的矩形纯光（bm_rect_camera，已夹取）：进 e0，透明底时保留
+    var cam_light = vec3<f32>(0.0);
     // Diffuse / specular split at the first hit: specular direct light, the specular share of the first BSDF sample
     // (everything gathered after it scales the same way), radiance before it.
     var spec0 = vec3<f32>(0.0);
@@ -417,7 +419,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         // 北冥：相机射线直接看到的矩形纯光（bm_rect_camera）
-        if (!LIVE && depth == 0u) { bm_rect_camera(ray.P, ray.D, select(hit.t, INF, hit.tri == 0xffffffffu)); }
+        if (!LIVE && depth == 0u) {
+            cam_light = bm_rect_camera(ray.P, ray.D, select(hit.t, INF, hit.tri == 0xffffffffu));
+            e0 += cam_light;
+        }
         if (!LIVE && state.legacy.bm_surf) {
             // （遮挡距离 hit.t 是从挪开的起点 ray.P 量的，灯距从着色点本身 mis_origin_P 量。光源采样一侧的阴影射线从挪开的
             // 起点打到灯上那一点为止；这里换成同一条判法：遮挡物离着色点本身的距离是 hit.t 加上两个起点之差在方向上的分量。
@@ -426,10 +431,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if (hit.tri == 0xffffffffu) {
             // 北冥：背景对相机不可见（P.integrator.background_transparent）时，相机射线什么都没打到的样本不透明度与颜色都记 0
-            // （输出通道契约 5.2）：路上已经加进来的雾也不算
+            // （输出通道契约 5.2）：路上已经加进来的雾也不算。相机射线先穿过的可见矩形灯照 Cycles 留着（灯对相机射线透明，
+            // kernel/integrator/shade_background.h 与 film/light_passes.h 的 film_write_background 只把背景记成透明、不动先前累加的光），颜色、灯组、发光信号一致
             if (depth == 0u && P.integrator.background_transparent != 0u) {
                 film_sample.alpha = 0.0;
-                film_sample.L = vec3<f32>(0.0);
+                film_sample.L = cam_light;
+                e0 = cam_light;
                 break;
             }
             let sky_pdf = select(0.0, state.mis_ray_pdf, depth > 0u && !state.legacy.bent);
