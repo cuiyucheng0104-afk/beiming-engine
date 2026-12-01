@@ -3,8 +3,8 @@
 
 把 site/ 装配成可以直接发布的静态站，按 site/CONTRACT.md 第 5 节的七步执行：
 
-  1. 读 cases/catalog.json + 策展规则 CURATION + site/data/works-meta.json，得到作品列表（97 部：66 / 7 / 24）
-  2. 复制 site/（不含 *.md、dev/、data/works-meta.json）到输出目录；作品区标记填进 <!-- @works -->；写 data/works.json
+  1. 读 cases/catalog.json + 策展规则 CURATION + site/data/works-meta.json + site/data/wonder-films.json，得到作品列表（97 部：66 / 7 / 24）
+  2. 复制 site/（不含 *.md、dev/、data/works-meta.json、data/wonder-films.json、data/posters/）到输出目录；作品区标记填进 <!-- @works -->；写 data/works.json
   3. 从 site/js/ 下每一个 .js 出发解析 import 图（静态、动态、new URL(…, import.meta.url)），
      只复制用到的 engine/、src/、three 与 three/addons 文件；缺文件就报错退出
   4. 复制 GSAP（gsap、ScrollTrigger、Flip）到 vendor/gsap/
@@ -18,11 +18,11 @@
      页内锚点都存在，页面可见文字里没有破折号、内部代号和工程残留
 
 用法：
-  npm run site:build                                         # = python3 tools/build-showcase.py → out/site/
-  python3 tools/build-showcase.py --out out/dev-works \\
+  npm run site:build                                         # = node tools/env/py.mjs tools/build-showcase.py → out/site/
+  node tools/env/py.mjs tools/build-showcase.py --out out/dev-works \\
       --previews-dir ~/beiming-case-audit-20261107/release    # 本地：预览视频软链接进 media/previews/
-  python3 tools/build-showcase.py --out _site --previews-dir _previews --copy-previews   # CI（GitHub Pages）
-  python3 tools/build-showcase.py --make-film-1280          # 换了 media/beiming.mp4 之后：重转手机版样片（不构建站点）
+  node tools/env/py.mjs tools/build-showcase.py --out _site --previews-dir _previews --copy-previews   # CI（GitHub Pages）
+  node tools/env/py.mjs tools/build-showcase.py --make-film-1280          # 换了 media/beiming.mp4 之后：重转手机版样片（不构建站点）
 
 不给 --previews-dir 时，作品预览直接用 GitHub Release 的下载地址。
 开发选项：--template 换模板（默认 <site>/index.html）、--site 换源目录（默认 site/）、
@@ -34,6 +34,7 @@ import argparse
 import hashlib
 import html
 import json
+import math
 import os
 import posixpath
 import re
@@ -64,12 +65,12 @@ RELEASE_TAG = 'casebook-2026.11'
 RELEASE_PAGE = f'{REPO}/releases/tag/{RELEASE_TAG}'
 CASES_PAGE = f'{REPO}/tree/main/cases'
 
-# 策展规则（与旧版作品站一致；仓库里 96 条完整档案不变，站上只展示策展版本）
+# 策展规则（仓库里 96 条完整档案不变，站上只展示策展版本；发布会动画改由 wonder-films.json 提供）
 #   · 只保留有观看预览的成片
-#   · 下掉「自研动画与预演」整组
+#   · 下掉「其他动画与预演」（local-films）与归档里的旧「发布会动画」（ppt-keynote）整组
 #   · 下掉状态为 rejected / support / interactive / previs 的记录
 CURATION = {
-    'excludeGroups': {'local-films'},
+    'excludeGroups': {'local-films', 'ppt-keynote'},
     'excludeStatuses': {'rejected', 'support', 'interactive', 'previs'},
     'requirePreview': True,
 }
@@ -118,7 +119,7 @@ FFMPEG_ERR_LINES = 60          # ffmpeg 报错原文写进构建日志时最多�
 # 手机版样片 media/beiming-1280.mp4：页面在窄屏用 <source media> 选它，原片 9 Mbps、11 MB 对手机太重。
 # 由原片转码后提交进仓库，构建只核对、复制，不在 CI 里转。1280 宽、两遍 4 Mbps 的 H.264，音轨原样复用（AAC），faststart；
 # 色彩不做转换：沿用原片的全范围与 BT.601 矩阵标记，手机上和桌面版一个颜色。
-# 元数据 comment 记下原片的 sha256：原片换了而手机版没重转，构建报错。重转：python3 tools/build-showcase.py --make-film-1280
+# 元数据 comment 记下原片的 sha256：原片换了而手机版没重转，构建报错。重转：node tools/env/py.mjs tools/build-showcase.py --make-film-1280
 FILM_1280_ENC = {'width': 1280, 'kbps': 4000, 'maxkbps': 6000, 'bufkbps': 8000, 'gop': 48}
 FILM_1280_MAX_BYTES = 6_000_000
 FILM_1280_SOURCE = re.compile(rb'beiming\.mp4 sha256=([0-9a-f]{64})')
@@ -219,6 +220,78 @@ def check_text(label: str, text: str, log: Log, *, limit: int | None = None) -> 
         log.error(f'{label} 超过 {limit} 字（{len(text)} 字）：{text}')
 
 
+def _clean_str(value) -> str:
+    return value.strip() if isinstance(value, str) else ''
+
+
+def _finite_number(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if math.isfinite(val) else None
+
+
+def _validate_work_entry(
+    *,
+    ident: str,
+    label: str,
+    group: str,
+    raw_title,
+    raw_style_name,
+    raw_blurb,
+    family,
+    family_keys: list[str],
+    site: Path,
+    poster_src: Path | None,
+    poster_override,
+    raw_duration,
+    raw_preview_start,
+    log: Log,
+) -> tuple[str, str, str, Path | None, float | None, float]:
+    """统一校验单部作品的文案、画风家族、海报、时长范围与悬停起播点。"""
+    title = _clean_str(raw_title)
+    style_name = _clean_str(raw_style_name)
+    blurb = _clean_str(raw_blurb)
+    if not title or not style_name or not blurb:
+        log.error(f'{label} 缺 title / styleName / blurb')
+    check_text(f'{label} 片名', title, log)
+    check_text(f'{label} 画风名', style_name, log)
+    check_text(f'{label} 简介', blurb, log, limit=40)
+    for pattern, what in TITLE_RESIDUE:
+        if pattern.search(title):
+            log.error(f'{label} 片名里还有{what}残留：{title}')
+    if group == 'styles':
+        if family not in family_keys:
+            log.error(f'{label} 的画风家族 {family!r} 不在 families 里')
+    elif family is not None:
+        log.error(f'{label} 不是风格样片，family 应为 null')
+
+    posters_root = (site / 'data' / 'posters').resolve()
+    if poster_override:
+        if not isinstance(poster_override, str):
+            log.error(f'{label} 的 poster 应是 posters/ 下的 .jpg：{poster_override!r}')
+            poster_src = None
+        else:
+            override = (site / 'data' / poster_override).resolve()
+            if not override.is_relative_to(posters_root) or override.suffix.lower() != '.jpg':
+                log.error(f'{label} 的 poster 应是 posters/ 下的 .jpg：{poster_override!r}')
+            poster_src = override
+    if poster_src is None or not poster_src.exists():
+        log.error(f'{ident} 缺少海报 {poster_src}')
+
+    duration = _finite_number(raw_duration)
+    lo, hi = next(g['durationRange'] for g in GROUPS if g['key'] == group)
+    if duration is None or not lo <= duration <= hi:
+        log.error(f'{ident} 时长 {raw_duration} 不在本组文案写的范围 {lo}–{hi} 秒内，请核对 DESIGN.md 文案')
+
+    start = _finite_number(raw_preview_start)
+    if start is None or start < 0 or (duration is not None and start >= duration):
+        log.error(f'{label} 的 previewStart={raw_preview_start!r} 不在 0 到时长之间')
+        start = 0.0
+
+    return title, style_name, blurb, poster_src, duration, start
+
+
 def load_works(site: Path, previews_dir: Path | None, log: Log) -> dict:
     catalog = json.loads(CATALOG.read_text(encoding='utf-8'))
     meta_path = site / 'data' / 'works-meta.json'
@@ -231,7 +304,8 @@ def load_works(site: Path, previews_dir: Path | None, log: Log) -> dict:
 
     kept = [c for c in catalog['cases'] if keep_case(c)]
     kept_ids = {c['id'] for c in kept}
-    for missing in sorted(kept_ids - set(entries)):
+    missing_ids = sorted(kept_ids - set(entries))
+    for missing in missing_ids:
         log.error(f'works-meta.json 缺少 {missing} 的策展条目')
     for stale in sorted(set(entries) - kept_ids):
         log.error(f'works-meta.json 有多余条目 {stale}（它不在策展结果里）')
@@ -239,7 +313,8 @@ def load_works(site: Path, previews_dir: Path | None, log: Log) -> dict:
         log.error(f'画风家族应为 6–9 个，现在是 {len(families)} 个')
     if len(set(family_keys)) != len(family_keys):
         log.error('画风家族的 key 有重复')
-    log.check('读取策展数据')
+    if missing_ids:
+        log.check('读取策展数据')
 
     order = {g['key']: i for i, g in enumerate(GROUPS)}
     for case in kept:
@@ -249,60 +324,44 @@ def load_works(site: Path, previews_dir: Path | None, log: Log) -> dict:
     position = {c['id']: i for i, c in enumerate(catalog['cases'])}
 
     def sort_key(case):   # 分组 → works-meta 里可选的 order → catalog.json 的原有顺序（风格样片按编号，其余按制作先后）
-        m = entries[case['id']]
+        m = entries.get(case['id']) or {}
         return (order[case['group']], m.get('order', 0), position[case['id']])
 
-    kept = [c for c in kept if c['group'] != 'ppt-keynote']
     kept.sort(key=sort_key)
     works = []
+    seen_ids: set[str] = set()
     counters = {g['key']: 0 for g in GROUPS}
     for case in kept:
-        m = entries[case['id']]
+        m = entries.get(case['id']) or {}
         group = case['group']
         counters[group] += 1
+        seen_ids.add(case['id'])
         label = f'works-meta.json · {case["id"]}'
-        title = (m.get('title') or '').strip()
-        style_name = (m.get('styleName') or '').strip()
-        blurb = (m.get('blurb') or '').strip()
-        family = m.get('family')
-        if not title or not style_name or not blurb:
-            log.error(f'{label} 缺 title / styleName / blurb')
-        check_text(f'{label} 片名', title, log)
-        check_text(f'{label} 画风名', style_name, log)
-        check_text(f'{label} 简介', blurb, log, limit=40)
-        for pattern, what in TITLE_RESIDUE:
-            if pattern.search(title):
-                log.error(f'{label} 片名里还有{what}残留：{title}')
-        if group == 'styles':
-            if family not in family_keys:
-                log.error(f'{label} 的画风家族 {family!r} 不在 families 里')
-        elif family is not None:
-            log.error(f'{label} 不是风格样片，family 应为 null')
-
         preview = case.get('preview') or {}
         filename = preview.get('filename') or f'{case["id"]}-preview.mp4'
         poster_src = ROOT / 'cases' / case['poster'] if case.get('poster') else None
         # 海报覆盖：works-meta 的 poster 是 site/data/ 下的相对路径（从预览视频里另取的一帧，见 _说明）
-        if m.get('poster'):
-            override = (site / 'data' / m['poster']).resolve()
-            if not override.is_relative_to((site / 'data' / 'posters').resolve()) or override.suffix.lower() != '.jpg':
-                log.error(f'{label} 的 poster 应是 posters/ 下的 .jpg：{m["poster"]!r}')
-            poster_src = override
-        if poster_src is None or not poster_src.exists():
-            log.error(f'{case["id"]} 缺少海报 {poster_src}')
-        duration = duration_of(case)
-        lo, hi = next(g['durationRange'] for g in GROUPS if g['key'] == group)
-        if duration is None or not lo <= duration <= hi:
-            log.error(f'{case["id"]} 时长 {duration} 不在本组文案写的范围 {lo}–{hi} 秒内，请核对 DESIGN.md 文案')
         # 悬停预览的起播点：海报就是从预览视频这一刻截的，从这里播，海报到视频没有跳变
-        start = m.get('previewStart', 0)
-        if not isinstance(start, (int, float)) or start < 0 or (duration and start >= duration):
-            log.error(f'{label} 的 previewStart={start!r} 不在 0 到时长之间')
-            start = 0
+        title, style_name, blurb, poster_src, duration, start = _validate_work_entry(
+            ident=case['id'],
+            label=label,
+            group=group,
+            raw_title=m.get('title'),
+            raw_style_name=m.get('styleName'),
+            raw_blurb=m.get('blurb'),
+            family=m.get('family'),
+            family_keys=family_keys,
+            site=site,
+            poster_src=poster_src,
+            poster_override=m.get('poster'),
+            raw_duration=duration_of(case),
+            raw_preview_start=m.get('previewStart', 0),
+            log=log,
+        )
         works.append({
             'id': case['id'],
             'group': group,
-            'family': family if group == 'styles' else None,
+            'family': m.get('family') if group == 'styles' else None,
             'n': counters[group],
             'title': title,
             'styleName': style_name,
@@ -319,25 +378,78 @@ def load_works(site: Path, previews_dir: Path | None, log: Log) -> dict:
             '_previewFile': filename,
             '_previewSha': preview.get('sha256'),
         })
-    log.check('整理作品数据')
 
-    # 项目案例只发布成片，不创建虚构的源码或归档入口。
-    films = json.loads((site / 'data' / 'wonder-films.json').read_text(encoding='utf-8'))
+    # 项目案例只发布成片，不创建虚构的源码或归档入口；与归档作品共用同一套校验规则。
+    wonder_path = site / 'data' / 'wonder-films.json'
+    if not wonder_path.exists():
+        raise BuildError(f'缺少项目案例数据 {wonder_path}')
+    films = json.loads(wonder_path.read_text(encoding='utf-8'))
+    if not isinstance(films, list):
+        raise BuildError(f'{wonder_path} 应为数组')
+    posters_root = (site / 'data' / 'posters').resolve()
     for n, film in enumerate(films, 1):
-        ident, filename = film['id'], film['filename']
+        if not isinstance(film, dict):
+            log.error(f'wonder-films.json 第 {n} 条不是对象')
+            continue
+        ident = _clean_str(film.get('id'))
+        label = f'wonder-films.json · {ident or f"#{n}"}'
+        if not ident:
+            log.error(f'wonder-films.json 第 {n} 条缺少 id')
+        elif ident in seen_ids:
+            log.error(f'{label} 重复的作品 id：{ident}')
+        else:
+            seen_ids.add(ident)
+        filename = _clean_str(film.get('filename'))
+        if not filename or '/' in filename or '\\' in filename or '..' in filename:
+            log.error(f'{label} 缺少合法的 filename：{film.get("filename")!r}')
+        raw_title = film.get('title')
+        clean_title = _clean_str(raw_title)
+        raw_blurb = film['blurb'] if 'blurb' in film else (f'{clean_title}项目成片' if clean_title else '')
+        default_poster = None
+        if ident:
+            cand = (site / 'data' / 'posters' / f'{ident}.jpg').resolve()
+            if cand.is_relative_to(posters_root) and cand.suffix.lower() == '.jpg':
+                default_poster = cand
+            else:
+                log.error(f'{label} 的 id 无法解析为 posters/ 下的海报路径：{ident!r}')
+        title, style_name, blurb, poster_src, duration, start = _validate_work_entry(
+            ident=ident or f'#{n}',
+            label=label,
+            group='ppt-keynote',
+            raw_title=raw_title,
+            raw_style_name=film.get('styleName'),
+            raw_blurb=raw_blurb,
+            family=film.get('family'),
+            family_keys=family_keys,
+            site=site,
+            poster_src=default_poster,
+            poster_override=film.get('poster'),
+            raw_duration=film.get('duration'),
+            raw_preview_start=film.get('previewStart', 5),
+            log=log,
+        )
+        counters['ppt-keynote'] += 1
         works.append({
-            'id': ident, 'group': 'ppt-keynote', 'family': None, 'n': n,
-            'title': film['title'], 'styleName': film['styleName'],
-            'blurb': film['title'] + '项目成片',
-            'duration': film['duration'], 'durationLabel': fmt_duration(film['duration']),
+            'id': ident,
+            'group': 'ppt-keynote',
+            'family': None,
+            'n': counters['ppt-keynote'],
+            'title': title,
+            'styleName': style_name,
+            'blurb': blurb,
+            'duration': round(duration, 3) if duration is not None else None,
+            'durationLabel': fmt_duration(duration),
             'poster': f'media/posters/{ident}.jpg',
             'preview': f'media/previews/{filename}' if previews_dir else f'{REPO}/releases/download/wonder-films-2026.11/{filename}',
-            'previewBytes': film['size'], 'previewStart': film.get('previewStart', 5),
-            'caseUrl': '', 'sourceUrl': '',
-            '_posterSrc': site / 'data' / 'posters' / f'{ident}.jpg',
-            '_previewFile': filename, '_previewSha': film['sha256'],
+            'previewBytes': film.get('size'),
+            'previewStart': round(float(start), 2),
+            'caseUrl': '',
+            'sourceUrl': '',
+            '_posterSrc': poster_src,
+            '_previewFile': filename,
+            '_previewSha': film.get('sha256'),
         })
-    counters['ppt-keynote'] = len(films)
+    log.check('整理作品数据')
     counts = {g['key']: counters[g['key']] for g in GROUPS}
     for key, expected in EXPECTED_COUNTS.items():
         if counts.get(key) != expected:
@@ -981,7 +1093,7 @@ def place_media(out: Path, data: dict, previews_dir: Path | None, copy_previews:
         stats['film1280'] = check_film_1280(log)
         copy_file(FILM_1280, out / 'media' / FILM_1280.name)
     else:
-        log.error(f'缺少手机版样片 {rel_posix(FILM_1280, ROOT)}；用 python3 tools/build-showcase.py --make-film-1280 从原片转出来再提交')
+        log.error(f'缺少手机版样片 {rel_posix(FILM_1280, ROOT)}；用 node tools/env/py.mjs tools/build-showcase.py --make-film-1280 从原片转出来再提交')
     return stats
 
 
@@ -1002,10 +1114,10 @@ def check_film_1280(log: Log) -> int:
     found = FILM_1280_SOURCE.search(data)
     if not found:
         log.warn(f'{name} 没记原片的 sha256，核对不了是不是从现在的 media/beiming.mp4 转的；'
-                 '建议用 python3 tools/build-showcase.py --make-film-1280 重转')
+                 '建议用 node tools/env/py.mjs tools/build-showcase.py --make-film-1280 重转')
     elif FILM.is_file() and found.group(1).decode() != sha256_file(FILM):
         log.error(f'media/beiming.mp4 换过了，{name} 还是从旧原片转的；'
-                  '运行 python3 tools/build-showcase.py --make-film-1280 重转，两个文件一起提交')
+                  '运行 node tools/env/py.mjs tools/build-showcase.py --make-film-1280 重转，两个文件一起提交')
     return len(data)
 
 

@@ -127,7 +127,7 @@ Stage = {
 </body>
 ```
 
-- `<!-- @works -->` 由构建器替换成作品区完整标记（无 JS 也能看到 79 部作品与链接）。作品区内部的标记、样式、交互全部归 works 角色；shell 只负责 `#works` 这个容器在篇章流里的位置与主题。
+- `<!-- @works -->` 由构建器替换成作品区完整标记（无 JS 也能看到 97 部作品与链接）。作品区内部的标记、样式、交互全部归 works 角色；shell 只负责 `#works` 这个容器在篇章流里的位置与主题。
 - 需要毛笔字的元素加 `class="f-brush"`，构建器按这些元素里的字子集化 Ma Shan Zheng。
 - `main.js` 负责：开场编排、动态 `import('./stage.js')` 并调 Stage API、拆层滚动叙事、主题插值、导航、调用 `initWorks()`、减少动态时的降级。
 - GSAP 用 UMD 全局：`const { gsap, ScrollTrigger, Flip } = window;`，在 `main.js` 里统一 `gsap.registerPlugin(ScrollTrigger, Flip)`。
@@ -139,10 +139,10 @@ Stage = {
 export function initWorks(root /* #works */, { gsap, ScrollTrigger, Flip, reducedMotion }) // → { destroy() }
 ```
 
-- 数据：`site/data/works-meta.json`（人工策展，提交进仓库，`_说明` 字段写了口径）：按案例 id 给出干净的中文片名 `title`、中文画风名 `styleName`、画风家族 `family`（只给北冥代码动画风格，其余为 null）、≤ 40 字的一句话简介 `blurb`（从案例的 TREATMENT、方案、旁白等原文里提炼，不编造）、`previewStart`（海报在预览视频里的时间点，秒，悬停从这一帧起播）；可选 `order`（组内排序）、`poster`（覆盖案例自带的海报，路径相对 `site/data/`，只能是 `posters/` 下的 `.jpg`）。
+- 数据：`site/data/works-meta.json`（人工策展，提交进仓库，`_说明` 字段写了口径）：按案例 id 给出干净的中文片名 `title`、中文画风名 `styleName`、画风家族 `family`（只给北冥代码动画风格，其余为 null）、≤ 40 字的一句话简介 `blurb`（从案例的 TREATMENT、方案、旁白等原文里提炼，不编造）、`previewStart`（海报在预览视频里的时间点，秒，悬停从这一帧起播）；可选 `order`（组内排序）、`poster`（覆盖案例自带的海报，路径相对 `site/data/`，只能是 `posters/` 下的 `.jpg`）。发布会动画（24 部 WONDER 项目成片）由 `site/data/wonder-films.json` 提供，与归档作品共用同一套校验规则。
 - 构建器生成 `data/works.json`（只在构建产物里）：
   ```json
-  { "counts": { "all": 79, "styles": 66, "ppt-stories": 7, "ppt-keynote": 6, "archived": 96 },
+  { "counts": { "all": 97, "styles": 66, "ppt-stories": 7, "ppt-keynote": 24, "archived": 96 },
     "groups": [ { "key": "styles", "title": "北冥代码动画风格", "count": 66 }, … ],
     "families": [ { "key": "paint", "title": "手绘与水墨", "count": 8 }, … ],
     "works": [ { "id", "group", "family", "n", "title", "styleName", "blurb", "duration", "durationLabel",
@@ -152,24 +152,24 @@ export function initWorks(root /* #works */, { gsap, ScrollTrigger, Flip, reduce
 - 作品区每一格（`li.wk-frame`）带 `data-id`、`data-group`、`data-family`、`data-n`（两位编号）、`data-preview`、`data-start`（= `previewStart`）、`data-hover`（有短循环才有）、`data-case`、`data-source`、`data-duration`、`data-bytes`；链接 `a.wk-link` 直接指向预览 mp4，没有 JS 也能看。
 - 时长标签：`20 秒`、`2 分 51 秒`，整分钟写 `3 分钟`；不补零（修掉旧站“2 分 0051 秒”的格式错误）。
 - 预览视频：构建时若给了 `--previews-dir`，把 `<id>-preview.mp4` 放进 `media/previews/`（本地默认软链接，`--copy-previews` 时复制），`preview` 用站内相对路径；没给就退回 Release 下载地址。海报复制到 `media/posters/`。
-- 悬停短循环：有本地预览且有 ffmpeg 时，构建器从 `previewStart` 起剪 4 秒、480 宽、无音轨、最高 30 帧的 H.264（每段约 100–300 KB），放进 `media/hover/`（与预览视频一样软链接或复制），标记里写 `data-hover`。悬停只播它；点开放映台才用完整预览。没有短循环时悬停播整部预览，用媒体片段 `#t=<previewStart>` 从海报那一帧起播（要服务器支持 Range；`python3 -m http.server` 不支持，会从片头播）。
+- 悬停短循环：有本地预览且有 ffmpeg 时，构建器从 `previewStart` 起剪 4 秒、480 宽、无音轨、最高 30 帧的 H.264（每段约 100–300 KB），放进 `media/hover/`（与预览视频一样软链接或复制），标记里写 `data-hover`。悬停只播它；点开放映台才用完整预览。没有短循环时悬停播整部预览，用媒体片段 `#t=<previewStart>` 从海报那一帧起播（要服务器支持 Range；`node engine/render/serve.mjs` 支持，不支持 Range 的静态服务器会从片头播）。
 - 交互：海报 `loading="lazy"`、带宽高；悬停（精确指针）或键盘聚焦 180 ms 后才加载并静音循环，离开就停并移除；减少动态、省流量（Save-Data）与触屏都不自动播。点击在原地展开“放映台”（`section#works-screen`，插在本行行尾，胶片条则在条下方）：有声、带控件，正在放映的那一格用窗灯金的油性笔圈出来；链接带 `aria-expanded`，展开时 `aria-controls="works-screen"`。
 - 放映台焦点（主会话定的口径）：打开后焦点落在放映台的片名 `h4#works-screen-title`（`tabindex="-1"`）上，键盘打开时显示窗灯金 2px 描边（`:focus-visible`；鼠标点开按全站惯例不画）；Tab 一次进入视频控件；Esc 或「收起」按钮收起放映台，焦点回到原来那一格（这一次聚焦不起播悬停预览）。焦点在片名上时空格暂停 / 继续。标记顺序是 题注 → 视频 → 收起 → 链接：Chromium 的原生控件在焦点进到控件内部之后会吞掉 Esc，所以「收起」紧跟在视频后面。
 
 ## 5. 构建与命令（works 负责实现，docs 负责写进文档）
 
 ```bash
-npm run site:build              # = python3 tools/build-showcase.py → out/site/
-npm run site:serve              # = python3 -m http.server 8090 -d out/site
-python3 tools/build-showcase.py --out _site --previews-dir <目录> [--copy-previews]
+npm run site:build              # = node tools/env/py.mjs tools/build-showcase.py → out/site/
+npm run site:serve              # = node engine/render/serve.mjs --root out/site --port 8090
+node tools/env/py.mjs tools/build-showcase.py --out _site --previews-dir <目录> [--copy-previews]
 ```
 
 依赖：Python 3.9 以上（CI 用 3.12）；`npm ci` 装好的 `three` 与 `gsap`（缺了构建失败）；ffmpeg 可选（构建时只用来剪悬停短循环，找不到就跳过，悬停退回整部预览；`--make-film-1280` 重转手机版样片时必须有）；联网可选（取字体子集，失败退回）。
 
 构建器步骤：
 
-1. 读 `cases/catalog.json` + 策展规则 + `site/data/works-meta.json` → 作品列表（79 部；数字与旧规则一致；片名残留、简介字数、时长与分组文案的范围、`previewStart` 都在这里校验）。接着剪悬停短循环：要同时有 `--previews-dir` 和 ffmpeg，没给 `--no-hover-clips`；剪好的放在缓存目录 `out/.cache/hover/<id>-<key>.mp4`，key 由预览文件的 sha256（`catalog.json` 里记的，没有就用文件大小）、`previewStart` 与剪辑参数算出，预览、起播点或参数一变就重剪；哪一部剪失败，那一部退回整部预览，ffmpeg 的完整命令与报错原文写进构建日志。
-2. 复制 `site/`（不含 `*.md`、`dev/`、`data/works-meta.json`、`data/posters/`）→ 输出目录；把作品区标记填进 `<!-- @works -->`；写 `data/works.json`。
+1. 读 `cases/catalog.json` + 策展规则 + `site/data/works-meta.json` + `site/data/wonder-films.json` → 作品列表（97 部：66 / 7 / 24；片名残留、简介字数、时长与分组文案的范围、`previewStart` 与海报存在性都在这里统一校验）。接着剪悬停短循环：要同时有 `--previews-dir` 和 ffmpeg，没给 `--no-hover-clips`；剪好的放在缓存目录 `out/.cache/hover/<id>-<key>.mp4`，key 由预览文件的 sha256（`catalog.json` 里记的，没有就用文件大小）、`previewStart` 与剪辑参数算出，预览、起播点或参数一变就重剪；哪一部剪失败，那一部退回整部预览，ffmpeg 的完整命令与报错原文写进构建日志。
+2. 复制 `site/`（不含 `*.md`、`dev/`、`data/works-meta.json`、`data/wonder-films.json`、`data/posters/`）→ 输出目录；把作品区标记填进 `<!-- @works -->`；写 `data/works.json`。
 3. 从 `site/js/` 下**每一个** `.js` 文件出发解析 import 图（静态与动态 import、`new URL(…, import.meta.url)`；相对路径、`@engine/`、`@film/`、`three/addons/`），只复制用到的 `engine/`、`src/` 文件到 `engine/`、`src/`，以及 `node_modules/three/build/three.module.min.js` 和用到的 addons 到 `vendor/three/`。缺文件就报错退出。
 4. 复制 `node_modules/gsap/dist/{gsap,ScrollTrigger,Flip}.min.js` → `vendor/gsap/`（`package.json` 锁定 `"gsap": "3.15.1"`）。
 5. 字体：收集 `.f-brush` 元素与 Stage 层名里的汉字，通过 Google Fonts CSS2 API 的 `text=` 参数取 Ma Shan Zheng 子集；Barlow 取 300/400/500/600 的 ASCII 子集；写出 `css/fonts.css`。取到的 CSS 与字体文件缓存在 `out/.cache/fonts/`（`--offline` 只用缓存）。网络失败时打印警告，退回仓库自带子集与系统字体（构建不失败）。
@@ -180,7 +180,7 @@ python3 tools/build-showcase.py --out _site --previews-dir <目录> [--copy-prev
 
 其余选项：`--template <路径>`（默认 `site/index.html`，方便在 shell 交付之前用临时模板自测）、`--site <目录>`（换站点源目录）、`--offline`、`--no-hover-clips`、`--lenient`（校验错误降为警告，只用于并行开发时本地自测，CI 不用）、`--make-film-1280`（只重转手机版样片，不构建站点）。
 
-`.github/workflows/pages.yml`：`npm ci` → Python 3.12 → `gh release download casebook-2026.11 --pattern '*-preview.mp4' --dir _previews`（`GH_TOKEN: ${{ github.token }}`）→ 装 ffmpeg（`continue-on-error`，装不上不挡发布，悬停退回整部预览）→ `actions/cache` 缓存 `out/.cache/hover`（key 取 `cases/catalog.json`、`site/data/works-meta.json`、`tools/build-showcase.py` 的哈希）→ `python tools/build-showcase.py --out _site --previews-dir _previews --copy-previews` → 上传。触发路径：`site/**`、`engine/**`、`src/**`、`fonts/**`、`cases/catalog.json`、`cases/previews/**`、两份样片、`tools/build-showcase.py`、`package.json`、`package-lock.json` 与 workflow 本身。
+`.github/workflows/pages.yml`：`npm ci` → Python 3.12 → `gh release download casebook-2026.11` 与 `wonder-films-2026.11`（`--pattern '*-preview.mp4' --dir _previews`，`GH_TOKEN: ${{ github.token }}`）→ 装 ffmpeg（`continue-on-error`，装不上不挡发布，悬停退回整部预览）→ `actions/cache` 缓存 `out/.cache/hover`（key 取 `cases/catalog.json`、`site/data/works-meta.json`、`tools/build-showcase.py` 的哈希）→ `python tools/build-showcase.py --out _site --previews-dir _previews --copy-previews` → 上传。触发路径：`site/**`、`engine/**`、`src/**`、`fonts/**`、`cases/catalog.json`、`cases/previews/**`、两份样片、`tools/build-showcase.py`、`package.json`、`package-lock.json` 与 workflow 本身。
 
 本地预览视频副本在 `~/beiming-case-audit-20261107/release/`（86 个 `*-preview.mp4`，共 406 MB），本地构建用 `--previews-dir` 指向它（软链接，不复制）。
 
@@ -198,7 +198,7 @@ python3 tools/build-showcase.py --out _site --previews-dir <目录> [--copy-prev
 | 终检 | `out/site-final/` | 8130 |
 | 第二轮集成（site-integrator） | `out/r2-integrator/` | 8221 |
 
-之后各轮新增角色的目录与端口由 workflow 指定，同样不许和上表重复。works 的构建器还没写好时，其他角色可以在 `out/` 下写临时装配脚本自测（不提交），最终一律以 `tools/build-showcase.py` 为准。服务一律用 `python3 -m http.server <端口> -d <目录>` 在后台起，用完关掉自己起的进程，不要动别人的端口。
+之后各轮新增角色的目录与端口由 workflow 指定，同样不许和上表重复。works 的构建器还没写好时，其他角色可以在 `out/` 下写临时装配脚本自测（不提交），最终一律以 `tools/build-showcase.py` 为准。服务一律用 `node engine/render/serve.mjs --root <目录> --port <端口>` 在后台起，用完关掉自己起的进程，不要动别人的端口。
 
 无头浏览器测试用仓库已装的 playwright-core：`import { chromium } from 'playwright-core'`，Mac 上加 `--use-angle=metal --enable-gpu --ignore-gpu-blocklist` 才走 GPU（参考 `engine/render/page.mjs` 的 `chromeArgs()` 与 `BEIMING_ANGLE`）。
 
@@ -213,11 +213,11 @@ python3 tools/build-showcase.py --out _site --previews-dir <目录> [--copy-prev
 | S1 构建 | `npm run site:build` 退出码 0；`out/site/` 里所有本地引用都存在 |
 | S2 加载 | 桌面 1440×900 无头 Chromium：无页面报错、无控制台错误、无 404；Stage 就绪并画出实时画面 |
 | S3 拆层 | 滚过 `#engine` 时五层依次出现，文字与画面同步；截图逐张看过 |
-| S4 作品 | 关掉 JS 也能看到 79 部作品；开 JS 时筛选、悬停预览（有短循环就播短循环）、原地放映、Esc 关闭、键盘焦点都正常。放映台按第 4 节的焦点口径验：点开后焦点落在 `#works-screen` 的片名上；键盘打开时片名的窗灯金 2px 描边看得见（计算样式与截图像素都核对）；Tab 一次进视频控件；Esc 收起、焦点回到原来那一格 |
+| S4 作品 | 关掉 JS 也能看到 97 部作品；开 JS 时筛选、悬停预览（有短循环就播短循环）、原地放映、Esc 关闭、键盘焦点都正常。放映台按第 4 节的焦点口径验：点开后焦点落在 `#works-screen` 的片名上；键盘打开时片名的窗灯金 2px 描边看得见（计算样式与截图像素都核对）；Tab 一次进视频控件；Esc 收起、焦点回到原来那一格 |
 | S5 降级 | `prefers-reduced-motion` 与禁用 WebGL 两种情况：显示海报和静帧，无报错，内容完整 |
 | S6 手机 | 390×844：无横向滚动，文字可读，截图看过 |
 | S7 性能 | 首屏海报与文字 2.5 秒内出现；除视频外首次加载 ≤ 2.5 MB；实时画面中位帧率 ≥ 50（Mac 有 GPU 时） |
-| S8 文案 | 可见文字里无破折号、无内部代号、无 TREATMENT 等残留；数字与 DESIGN.md 第 7 节一致；作品口径是新说法（引言“79 部成片，每一部都由代码合成出片”，注写明素材来源在每部的案例卡里），旧说法“每一帧都由代码渲染，不是素材剪辑”不再出现；作品标题只写片名，时长标签格式见第 4 节 |
+| S8 文案 | 可见文字里无破折号、无内部代号、无 TREATMENT 等残留；数字与 DESIGN.md 第 7 节一致；作品口径是新说法（引言“97 部成片，每一部都由代码合成出片”，注写明素材来源在每部的案例卡里），旧说法“每一帧都由代码渲染，不是素材剪辑”不再出现；作品标题只写片名，时长标签格式见第 4 节 |
 | S9 无障碍 | 地标与标题层级正确，图片有 alt，焦点可见，正文对比度 ≥ 4.5:1 |
 
 ## 7. 汇报格式

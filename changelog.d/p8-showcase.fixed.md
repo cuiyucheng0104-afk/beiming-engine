@@ -1,0 +1,2 @@
+- 修复作品站构建器 `tools/build-showcase.py` 对 `site/data/wonder-films.json` 跳过构建校验并强制要求保留已停用旧发布会条目的问题：原来发布会动画的 24 部项目成片不会接受文案、禁用词、时长范围、起播点与海报检查，且删掉 `site/data/works-meta.json` 中已不再展示的 6 条旧发布会元数据反而会报错；现在全部作品走同一套校验，且不再强制保留旧发布会条目（既有校验阈值与数据文件未改动，对影片画面和声音无影响）。
+- 同步更新 `site/CONTRACT.md` 与 `tools/build-showcase.py` 中过时的作品数量与本地命令说明（79 部改为 97 部，旧的直接 `python3` 构建与预览服务命令改为仓库统一的 `node tools/env/py.mjs tools/build-showcase.py` 与 `node engine/render/serve.mjs`）。
