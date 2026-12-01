@@ -62,7 +62,7 @@ export async function checkCommand(opts, positionals) {
       const r = await exec(process.execPath, [P05, 'check', film.dir, '--json'], { cwd: ROOT, quiet: true, timeoutSec: 120, okCodes: [0, 1, 2, 3, 4], label: 'engine/production/film.js check', sweep: false });
       const j = parseLast(r.stdout);
       const ok = r.code === 0 && (j ? j.ok !== false : true);
-      add('spec', ok ? 'pass' : r.code === 3 ? 'env' : 'fail', ok ? '作品描述通过 P05 校验' : `作品描述校验不通过（退出码 ${r.code}）${j?.error?.message ? `：${j.error.message}` : ''}`, { exitCode: r.code, diagnostics: j?.diagnostics || j?.warnings || null });
+      add('spec', ok ? 'pass' : r.code === 3 ? 'env' : 'fail', ok ? '作品描述通过 P05 校验' : `作品描述校验不通过（退出码 ${r.code}）${j?.error?.message ? `：${j.error.message}` : ''}`, { exitCode: r.code, diagnostics: j?.data?.diagnostics || j?.diagnostics || j?.warnings || null });
     } catch (e) { add('spec', 'env', `作品描述校验器运行失败：${e.message}`); }
   } else {
     // 作品描述包的校验器还没合入：先用治理骨架的轻量结构自检（tools/lib/filmspec.mjs，与 new-film、规范检查同一套规则）

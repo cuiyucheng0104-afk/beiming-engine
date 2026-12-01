@@ -14,7 +14,7 @@ export const BUILTIN = Object.freeze({
   'master-1080p24': { width: 1920, height: 1080, fps: 24, lufs: -14, lufsTol: 1, truePeak: -1.0, note: '高码率母版' },
   'uhd-2160p24': { width: 3840, height: 2160, fps: 24, lufs: -14, lufsTol: 1, truePeak: -1.0, note: '原生 4K' },
   'vertical-1080x1920-30': { width: 1080, height: 1920, fps: 30, lufs: -14, lufsTol: 1, truePeak: -1.0, note: '竖屏 9:16，安全区按 9:16' },
-  'broadcast-1080p25': { width: 1920, height: 1080, fps: 25, lufs: -23, lufsTol: 1, truePeak: -1.0, note: '广播 25 fps、−23 LUFS' },
+  'broadcast-1080p25': { width: 1920, height: 1080, fps: 25, lufs: -23, lufsTol: 0.5, truePeak: -1.0, note: '广播 25 fps、−23 LUFS' },
   'beiming-1040p24': { width: 1920, height: 1040, fps: 24, lufs: -14, lufsTol: 1, truePeak: -1.0, note: '《北冥》样片专用档' },
 });
 
@@ -29,9 +29,9 @@ function fromP05(id) {
   if (!p || typeof p !== 'object') return { known: Object.keys(map || {}) };
   const size = Array.isArray(p.size) ? p.size : [p.width ?? p.video?.width, p.height ?? p.video?.height];
   const fps = p.fps ?? p.video?.fps;
-  const lufs = num(p.lufs) ?? num(p.targetLUFS) ?? num(p.audio?.targetLUFS) ?? num(p.loudness?.integrated) ?? num(p.audio?.lufs);
-  const tol = num(p.lufsTol) ?? num(p.audio?.toleranceLU) ?? num(p.loudness?.tolerance);
-  const tp = num(p.truePeak) ?? num(p.truePeakDbTP) ?? num(p.audio?.truePeakDbTP) ?? num(p.loudness?.truePeak);
+  const lufs = num(p.lufs) ?? num(p.targetLUFS) ?? num(p.audio?.loudness?.integrated) ?? num(p.audio?.targetLUFS) ?? num(p.loudness?.integrated) ?? num(p.audio?.lufs);
+  const tol = num(p.lufsTol) ?? num(p.audio?.loudness?.tolerance) ?? num(p.audio?.toleranceLU) ?? num(p.loudness?.tolerance);
+  const tp = num(p.truePeak) ?? num(p.truePeakDbTP) ?? num(p.audio?.loudness?.truePeak) ?? num(p.audio?.truePeakDbTP) ?? num(p.loudness?.truePeak);
   if (!Number.isInteger(size[0]) || !Number.isInteger(size[1]) || !Number.isInteger(fps)) return { known: Object.keys(map) };
   return { width: size[0], height: size[1], fps, lufs, lufsTol: tol, truePeak: tp, source: 'engine/production/profiles.json' };
 }

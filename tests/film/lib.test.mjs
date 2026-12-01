@@ -676,3 +676,44 @@ test('审片记录时间与唯一真源：gateStatus 读出 at 与历史 recorde
     fs.rmSync(dir2, { recursive: true, force: true });
   }
 });
+
+test('交付档位：broadcast-1080p25 容差为 0.5 且读取 profiles.json 的 audio.loudness 字段（含新增档位）', t => {
+  assert.equal(BUILTIN['broadcast-1080p25'].lufsTol, 0.5);
+  const bc = resolveProfile({ width: 1920, height: 1080, fps: 25, frameCount: 75, profileId: 'broadcast-1080p25' }, {}, []);
+  assert.equal(bc.source, 'engine/production/profiles.json');
+  assert.equal(bc.lufs, -23);
+  assert.equal(bc.lufsTol, 0.5);
+  assert.equal(bc.truePeak, -1);
+
+  const profilesPath = path.join(ROOT, 'engine/production/profiles.json');
+  const origReadFileSync = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (p, ...rest) => {
+    if (path.resolve(String(p)) === profilesPath) {
+      return JSON.stringify({
+        schemaVersion: 2,
+        profiles: {
+          'cinema-2k24': {
+            video: { width: 2048, height: 858, fps: 24 },
+            audio: { loudness: { integrated: -18, tolerance: 0.5, truePeak: -2 } },
+          },
+          'web-1080p24': {
+            video: { width: 1920, height: 1080, fps: 24 },
+            audio: { loudness: { integrated: -16, tolerance: 0.25, truePeak: -1.5 } },
+          },
+        },
+      });
+    }
+    return origReadFileSync.call(fs, p, ...rest);
+  });
+
+  const added = resolveProfile({ width: 2048, height: 858, fps: 24, frameCount: 48, profileId: 'cinema-2k24' }, {}, []);
+  assert.equal(added.source, 'engine/production/profiles.json');
+  assert.equal(added.lufs, -18);
+  assert.equal(added.lufsTol, 0.5);
+  assert.equal(added.truePeak, -2);
+
+  const overridden = resolveProfile({ width: 1920, height: 1080, fps: 24, frameCount: 48, profileId: 'web-1080p24' }, {}, []);
+  assert.equal(overridden.lufs, -16);
+  assert.equal(overridden.lufsTol, 0.25);
+  assert.equal(overridden.truePeak, -1.5);
+});
