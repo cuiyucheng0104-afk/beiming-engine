@@ -1059,7 +1059,7 @@ async function neighbours(t, { quotas, probeVramMB, misbehave }) {
   assert.equal(disconnected, false, '正常任务的浏览器不得断连');
   assert.equal(processIsAlive(good.pid), true);
   t.diagnostic(`显卡：${good.renderer}；正常任务 ${frames.length}/${frames.length} 帧逐像素一致（恶邻作恶期间 ${during} 帧，其中单帧最长 ${Math.max(...frames.filter((frame) => frame.during).map((frame) => frame.ms))} ms）；恶邻 ${elapsedMs} ms 后被杀（${error.code}）`);
-  return { error, elapsedMs, frames };
+  return { error, elapsedMs, settledAt: started + elapsedMs, frames };
 }
 
 test('A14-7 真实 WebGL2「故意打满显存」的恶邻：不停分配 64 MiB 纹理，越过 128 MB 配额即被 SIGKILL（最多分到 192 MiB），租约归还，同卡正常任务帧帧逐像素一致', async (t) => {
@@ -1087,11 +1087,13 @@ test('A14-7b 真实 WebGL2「不自报也照杀」：恶邻不申报，靠本机
 });
 
 test('A14-8 真实 WebGL2「死循环着色器」：渲染卡死无心跳，shaderHangMs 一到零宽限 SIGKILL，同卡正常任务帧帧逐像素一致', async (t) => {
+  let hangBegan;
   const outcome = await neighbours(t, {
     quotas: { shaderHangMs: 250 },
     misbehave: async (page, watchdog) => {
       // 先拿到这段着色器真的画出东西的回执，再开始数心跳：坏着色器在这里就失败，轮不到看门狗来「杀对」。
       assertHangShaderPrimed(await page.evaluate(primeHangShader, HANG_FRAGMENT));
+      hangBegan = Date.now();
       watchdog.beginShaderPass('bounded-shader-hang');
       const pixel = await page.evaluate(loopHangShader);
       watchdog.endShaderPass();
@@ -1101,7 +1103,9 @@ test('A14-8 真实 WebGL2「死循环着色器」：渲染卡死无心跳，shad
   if (!outcome) return;
   refuses('timeout.shader-hang', 124)(outcome.error);
   assert.deepEqual([outcome.error.label, outcome.error.shaderHangMs], ['bounded-shader-hang', 250]);
-  assert.ok(outcome.elapsedMs >= 250 && outcome.elapsedMs < 250 + 2500, `${outcome.elapsedMs} ms`);
+  // 从开始数心跳算起：起浏览器、等正常任务出帧、编译与首绘这些准备工作不归看门狗管，不算进去
+  const hangMs = outcome.settledAt - hangBegan;
+  assert.ok(hangMs >= 250 && hangMs < 250 + 2500, `从开始数心跳到被杀 ${hangMs} ms`);
 });
 
 test('A14-8b 负对照：片元着色器编译不过（或读回全零）时拿不到回执，A14-8 进不了无心跳阶段', async (t) => {
