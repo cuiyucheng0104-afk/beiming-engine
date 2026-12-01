@@ -114,7 +114,7 @@ node engine/render/video.mjs films/x                          # 出到 films/x/o
 - **多路并行**：各路分别计、直接相加。4 路同时各渲 1 秒记 4 显卡秒；它是「占用显卡的工作量」，不是墙钟。
 - **被中断、单帧超时、失败时**：一收到停止，计量就停在那一刻：已读回的帧照上面算，每一路正在渲的那一帧也算到停止那一刻；`renderedFrames` 只数读回完成的帧。之后才完成的帧不再计。
 - **不算**：浏览器启动与页面加载、续跑复用的块与缓存命中的帧（这一轮没渲）、送编码器与编码、拼接、混音与封装、探测与机器 QA。
-- **写在哪**：`video.mjs` 的运行记录 `usage: { gpuSeconds, renderedFrames, final }`。一收到停止先同步写一份快照（`final: false`，只供排查），收尾做完再写定稿（`final: true`）；读用量的一方只认定稿。`film build` 的信封 `data.cost` 是同一个数（见 [tools/film](../../tools/film/README.md)「7. 退出码与 --json」）。
+- **写在哪**：`video.mjs` 的运行记录 `usage: { gpuSeconds, renderedFrames, final }`。一收到停止先同步写一份快照（`final: false`，只供事后核对），收尾做完再写定稿（`final: true`）；读用量的一方只认定稿。`film build` 的信封 `data.cost` 是同一个数（见 [tools/film](../../tools/film/README.md)「7. 退出码与 --json」）。
 - **停止通知**：父进程经 IPC 发 `{ type: 'stop' }` 时，渲染器按 SIGTERM 收尾（中止、关浏览器与 FFmpeg、写定稿）并以 143 退出。Windows 上没有能让对方收尾的信号，出片编排一律先发这个通知、等渲染器自己退出，等不到再结束进程树。
 - **还没量的**：离屏渲染器（`--renderer offscreen`）、原生（B）与光追（D）路线、`still.mjs` 与常驻守护进程、`film stills` / `film render` 帧段。哪些命令报用量只登记在 `tools/film/lib/session.mjs` 的 `METERED_COMMANDS` 一处；没登记的信封不带 `data.cost`，经远程工具派发时用量标为不完整、进待补账。
 

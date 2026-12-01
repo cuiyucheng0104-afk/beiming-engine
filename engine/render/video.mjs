@@ -225,7 +225,7 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
     writeRecord(runJsonPath, record);
   };
   writeRecord(runJsonPath, record);                       // 先占位：旧的运行记录不会被误当成这次的结果
-  // 一收到停止就把计量停在这一刻（各路正在渲的帧算到此刻），并同步写一份快照（usage.final 为 false，只供排查）；
+  // 一收到停止就把计量停在这一刻（各路正在渲的帧算到此刻），并同步写一份快照（usage.final 为 false，只供事后核对）；
   // 收尾做完 finishRecord 再写定稿
   signal.addEventListener('abort', () => {
     gpuMeter.stop();
