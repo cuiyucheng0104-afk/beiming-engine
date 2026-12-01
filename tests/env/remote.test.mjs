@@ -13,6 +13,8 @@ import { shQuote, psQuote, encodePowerShell, remoteCommand, encodeToken, decodeT
 import { validateMachine, resolveMachine, machinesFile } from '../../tools/remote/lib/profiles.mjs';
 import { createRemoteJobHandler, loadQueue, openWorkspace } from '../../beiming/jobs/index.mjs';
 
+export const BEIMING_TEST_SERIAL = '取消后取回的墙钟上界（< 25 秒）';
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 // 整棵进程树能不能确认：Linux 上有 python3 时代理用子进程回收者看守整棵树；别的平台只能盯进程组，用量一律标不完整（cleanup-untracked）
 const TREE = process.platform === 'linux' && spawnSync('python3', ['-c', 'import ctypes;raise SystemExit(ctypes.CDLL(None).prctl(36,1,0,0,0))']).status === 0;
