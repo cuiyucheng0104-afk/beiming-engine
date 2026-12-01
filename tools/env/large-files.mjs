@@ -39,8 +39,18 @@ if (isMain(import.meta.url)) {
       const allowPath = path.join(root, FILE);
       if (o.init || o.update) {
         if (o.init && fs.existsSync(allowPath)) throw new CliError(EXIT.USAGE, 'usage', `${FILE} 已存在，--init 只在第一次落地时用`, '替换已登记的文件后用 --update');
+        let listed = null;
+        if (o.update) {
+          const allow = readAllow(root, FILE);
+          if (allow.missing) {
+            throw new CliError(EXIT.USAGE, 'usage.missing-allow', `${FILE} 不存在，无法执行 --update`, `首次生成白名单请用 --init，或先恢复 ${FILE}`);
+          }
+          if (allow.errors.length) {
+            throw new CliError(EXIT.CONTRACT, 'contract.invalid-allow', `${FILE} 有 ${allow.errors.length} 处格式错误，拒绝覆写：${allow.errors.join('；')}`, '按文件头说明的格式改正后再运行 --update');
+          }
+          listed = new Set(allow.entries.map(e => e.path));
+        }
         const entries = indexEntries(root).filter(e => e.size > LIMIT);
-        const listed = o.update ? new Set(readAllow(root, FILE).entries.map(e => e.path)) : null;
         const keep = [];
         for (const e of entries) if (!listed || listed.has(e.path)) keep.push({ path: e.path, size: e.size, sha256: await blobSha256(root, e.blob) });
         const text = formatAllow(keep);

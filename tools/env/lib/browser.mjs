@@ -3,9 +3,9 @@
 // 接口：
 //   browsersDir(env, platform)            Playwright 浏览器目录（尊重 PLAYWRIGHT_BROWSERS_PATH；=0 时在 playwright-core 包内）
 //   headlessShell({root, spec, env})      → {installed, dir, executable, revision, browserVersion, reason}
-//   resolveAngle(env, platform)           → {angle, source, valid, allowed}；与 engine/render/page.mjs 的默认值一致
-//   chromeArgs(angle)                     → 启动参数的备用副本（与 engine/render/page.mjs 相同：同一组参数才能代表真实渲染）
-//   rendererArgs(root, angle)             → Promise<{args, source}>：优先用 engine/render/page.mjs 导出的 chromeArgs
+//   resolveAngle(spec, env, platform)     → {angle, source, valid, allowed}；复用 engine/render/lib/gpu.mjs 的平台默认与校验表
+//   chromeArgs(angle)                     → 直接复用 engine/render/lib/gpu.mjs 的启动参数（与真实渲染同一份定义）
+//   rendererArgs(root, angle)             → Promise<{args, source}>：优先用 engine/render/page.mjs 导出的 chromeArgs，回退到 engine/render/lib/gpu.mjs
 //   probeGpu({root, angle, chrome, timeout})  → Promise<{ok, version, webgl2, renderer, vendor, maxTexture, shaderOk, args, argsSource, ms, error}>
 //   classifyRenderer(renderer, spec)      → 'software' | 'integrated' | 'hardware' | 'unknown'
 //   nvidiaSmi()                           → Promise<{ok, gpus:[{name, driver, memoryMiB, util}], error}>（Windows / Linux）
@@ -13,7 +13,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { chromeArgs, platformDefaultAngle, validAngles } from '../../../engine/render/lib/gpu.mjs';
 import { run, which } from './proc.mjs';
+
+export { chromeArgs };
 
 export function browsersDir(env = process.env, platform = process.platform, root) {
   const p = env.PLAYWRIGHT_BROWSERS_PATH;
@@ -44,29 +47,19 @@ export function headlessShell({ root, spec, env = process.env, platform = proces
 
 export function resolveAngle(spec, env = process.env, platform = process.platform) {
   const raw = env.BEIMING_ANGLE;
-  const angle = raw || (platform === 'darwin' ? 'metal' : 'default');
-  return { angle, source: raw ? 'BEIMING_ANGLE' : '平台默认', valid: spec.gpu.angles.includes(angle), allowed: spec.gpu.angles };
+  const hasRaw = raw !== undefined && raw !== null && String(raw).trim() !== '';
+  const angle = hasRaw ? String(raw) : platformDefaultAngle(platform);
+  const allowed = [...validAngles(platform)];
+  return { angle, source: hasRaw ? 'BEIMING_ANGLE' : '平台默认', valid: allowed.includes(angle), allowed };
 }
 
-// 备用副本：engine/render/page.mjs 能加载时一律用它导出的 chromeArgs（见 rendererArgs），这份只在 npm 依赖没装好时兜底；
-// tests/env 有测试核对两者逐项相同，page.mjs 改了启动参数而这里没跟上会直接失败。
-export function chromeArgs(angle) {
-  const inContainer = process.platform === 'linux' && (process.getuid?.() === 0 || fs.existsSync('/.dockerenv') || fs.existsSync('/run/.containerenv'));
-  return [
-    ...(angle === 'default' ? [] : [`--use-angle=${angle}`]),
-    '--enable-gpu', '--ignore-gpu-blocklist', '--font-render-hinting=none', '--force-color-profile=srgb',
-    ...(angle === 'vulkan' ? ['--disable-accelerated-2d-canvas'] : []),
-    ...(inContainer ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
-  ];
-}
-
-// 渲染器自己的启动参数：import engine/render/page.mjs（它在顶层 import playwright-core，所以只在 npm 依赖装好之后调用）
+// 渲染器自己的启动参数：优先用 engine/render/page.mjs 导出的 chromeArgs，加载失败时直接复用 engine/render/lib/gpu.mjs
 export async function rendererArgs(root, angle) {
   try {
     const page = await import(pathToFileURL(path.join(root, 'engine', 'render', 'page.mjs')).href);
     if (typeof page.chromeArgs === 'function') return { args: page.chromeArgs(angle), source: 'engine/render/page.mjs' };
-  } catch { /* 下面用备用副本 */ }
-  return { args: chromeArgs(angle), source: 'tools/env/lib/browser.mjs（备用副本）' };
+  } catch { /* 下面复用 engine/render/lib/gpu.mjs */ }
+  return { args: chromeArgs(angle), source: 'engine/render/lib/gpu.mjs' };
 }
 
 export function classifyRenderer(renderer, spec) {
