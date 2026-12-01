@@ -14,7 +14,7 @@
   "libOpenImageDenoise_device_hip.so.2.3.3": "0739c3c606009b47a40bd4c541338ce6d457334153fccc0240911f4891cbb17a",
   "libOpenImageDenoise_device_sycl.so.2.3.3": "5b9219bb7a5a36774a2174cbfcb4ec52a20f25f856c13b5a624ea7a66838ff0f"
  },
- "kernel": "a450ac0f8f410835",
+ "kernel": "2e1a39c242d7810a",
  "device": "cuda",
  "prefilter": "accurate",
  "quality": "high",
@@ -22,7 +22,7 @@
  "spp": 16,
  "width": 320,
  "height": 240,
- "exrSha256": "6cacd2b8d9665b676925255e27b2da56ba28bd58e0ab8ee7ee931317fa23fbe4",
+ "exrSha256": "efcb9906badcccba52619e3c827ffdc72927326036d29e4498eedac719df6dc2",
  "sceneSha256": "376797a30ea985c51d602d933dda2020ad8cbc9de16a75b6d27d39f8a8637be6",
  "tolerance": 0.001,
  "maxAbs": 0,
@@ -34,7 +34,7 @@
  "bitwiseEqual": true,
  "noisyVsCombined": {
   "maxAbs": 8.544891357421875,
-  "maxRel": 2.6015372545472513
+  "maxRel": 2.601536960875424
  },
- "denoiseMs": 182.5
+ "denoiseMs": 164.4
 }

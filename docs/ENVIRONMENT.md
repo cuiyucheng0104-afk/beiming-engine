@@ -268,6 +268,7 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `PIP_INDEX_URL` | 安装与镜像（pip） | 没有 uv 时 pip 的 PyPI 镜像地址 | https://pypi.org/simple |
 | `npm_config_registry` | 安装与镜像（npm） | npm 镜像地址 | https://registry.npmjs.org/ |
 | `BEIMING_MACHINES` | 远程工作站（tools/remote） | 机器档案文件的路径；档案放仓库外，主机名不进仓库 | `$XDG_CONFIG_HOME/beiming/machines.json`，未设时 `~/.config/beiming/machines.json` |
+| `BEIMING_JOB_INSTANCE` | 远程工作站（tools/remote） | 作业系统派发远程作业时交给命令行的作业实例标识，写进「未启动」回执供核对；手动运行不用设 | 不设（回执里的作业实例为 null） |
 | `XDG_CONFIG_HOME` | 远程工作站（tools/remote） | 机器档案默认所在目录 | `~/.config` |
 | `BEIMING_DEBUG` | 命令约定（tools/lib） | 设 1 时，命令遇到内部错误（`failure.internal`，退出 1）在 stderr 打印堆栈；平时只打印一句原因与下一步 | 不设 |
 | `BEIMING_TEST_GPU` | 测试与 CI | 设 1 表示本机有独显：`npm test` 才跑 `suite.json` 声明 `requires: gpu` 的测试域 | 不设，这类测试域整域跳过并写明原因 |

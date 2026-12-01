@@ -5,7 +5,7 @@
   "backend": "Metal",
   "driver": ""
  },
- "kernel": "25e5d63441f57be7",
+ "kernel": "ded34ae0f744a392",
  "upstreamCommit": "c946cc96bdb08979224e851a7fc67a066b1b456b",
  "level2": {
   "白炉 GGX 0.05": 0.9999891940979738,
@@ -106,7 +106,7 @@
     "light/hidden-in-place-live": "unsupported",
     "light/hidden": "pass 385654cf1706ea995cc880a0b6d9d3f7fbcb8016f37d58bc0fe87381d0c753dc",
     "light/many-shadowed-live": "unsupported",
-    "light/many-shadowed": "pass 575d70df93afb2a9f99846c6ce8883e88a584ed83bdd03efa23e5299ce971b42",
+    "light/many-shadowed": "pass eefd5a103471be2f10e467ff69bbf4a6c6bc1df2a7102c7f572ac353e94195d8",
     "light/point-inverse-square": "pass 385654cf1706ea995cc880a0b6d9d3f7fbcb8016f37d58bc0fe87381d0c753dc",
     "light/rect-card-luminance": "pass 194df8b5ba067b3a615cdea5f22fdfde00cdfcdfa795cfe1be48c469dbe81c5c",
     "light/rect-irradiance": "pass 1e480d3679e9bf03336051d4165b734531defc09c29d157bbcafa15a1d46d5cd",
@@ -358,7 +358,7 @@
     "light/hidden-in-place-live": "unsupported",
     "light/hidden": "pass ec8d7409da21a2c638a6e1eb05e91c342dc5e35d3bddea6d3bc28acc4b1a16e3",
     "light/many-shadowed-live": "unsupported",
-    "light/many-shadowed": "pass 74ee8ed969738ed50f40061d146eb65b2074b5d37dc5511ee2e80d37b5edb55c",
+    "light/many-shadowed": "pass 62a90419952408ea248b7892cc8efecb6cde7754f627acd71e4678613025b4e8",
     "light/point-inverse-square": "pass ec8d7409da21a2c638a6e1eb05e91c342dc5e35d3bddea6d3bc28acc4b1a16e3",
     "light/rect-card-luminance": "pass 194df8b5ba067b3a615cdea5f22fdfde00cdfcdfa795cfe1be48c469dbe81c5c",
     "light/rect-irradiance": "pass 53cb9870258d172032cf677244cfd502d42b08932a830b6ae051ae50a9a3c1a1",
@@ -534,7 +534,7 @@
   }
  },
  "cargo": {
-  "passed": 127,
+  "passed": 169,
   "failed": 0,
   "ignored": 1,
   "failures": []
@@ -544,18 +544,18 @@
   "width": 1920,
   "height": 1080,
   "spp": 256,
-  "firstFrameMs": 3356.4,
-  "steadyS": 2.3575,
+  "firstFrameMs": 3634.8,
+  "steadyS": 2.0404,
   "samples": {
    "firstFrameMs": [
-    3356.4,
-    3288.1,
-    3362.1
+    3874.1,
+    3634.8,
+    3177.4
    ],
    "steadyS": [
-    2.353,
-    2.3575,
-    2.3876999999999997
+    2.0404,
+    2.2638000000000003,
+    2.0137
    ]
   }
  }
