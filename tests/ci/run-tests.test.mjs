@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { parseArgs, parseTap, discover, domainOf, inScope, CliError, EXIT, isMain } from '../../tools/run-tests.mjs';
+import { parseArgs, parseTap, discover, domainOf, inScope, CliError, EXIT, isMain, timingBoundLines, isSerialPyTest, unmarkedTimingTests } from '../../tools/run-tests.mjs';
 import { makeRepo, runNode, RUN_TESTS, REPO, python, alive, waitFor, WIN } from './helpers.mjs';
 
 const PASS_NODE = `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('一加一', () => assert.equal(1 + 1, 2));\ntest('字符串', () => assert.equal('北' + '冥', '北冥'));\n`;
@@ -544,4 +544,71 @@ test('Python 分片（I3）：共享整组 --timeout 截止时间，超时 exit 
     }
   }
   assert.ok(checked >= 1, '至少应有一个并发 Python 分片实际写出 pid 并被验证清理，避免空转假绿');
+});
+
+test('串行阶段：带 BEIMING_TEST_SERIAL 的文件不进并发分片，等分片全部跑完后在一个进程里顺序跑；失败照常让整组失败', { skip: !python() && '没有 Python' }, async t => {
+  const rec = (name, { serial = false, fail = false } = {}) => [
+    'import os, time, unittest',
+    ...(serial ? ["BEIMING_TEST_SERIAL = '测试用'"] : []),
+    'class T(unittest.TestCase):',
+    `    def test_${name}(self):`,
+    '        d = os.environ["BM_LOG_DIR"]',
+    '        t0 = time.time()',
+    '        time.sleep(0.3)',
+    `        open(os.path.join(d, "${name}"), "w").write("%d %f %f" % (os.getpid(), t0, time.time()))`,
+    ...(fail ? ['        self.assertEqual(1, 2)'] : []),
+  ].join('\n') + '\n';
+  const files = { 'tests/mix/test_a.py': rec('a'), 'tests/mix/test_b.py': rec('b'), 'tests/mix/test_c.py': rec('c'), 'tests/mix/test_s1.py': rec('s1', { serial: true }), 'tests/mix/test_s2.py': rec('s2', { serial: true }) };
+  const read = (dir, n) => { const [pid, start, end] = fs.readFileSync(path.join(dir, n), 'utf8').split(' '); return { pid, start: +start, end: +end }; };
+
+  const { root, cleanup } = makeRepo(files);
+  t.after(cleanup);
+  const logDir = path.join(root, 'log');
+  fs.mkdirSync(logDir);
+  const r = await runNode(RUN_TESTS, ['--root', root, '--parallel', '--py-workers', '3', '--json'], { env: { BM_LOG_DIR: logDir } });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(r.json.suites[0].counts, { tests: 5, pass: 5, fail: 0, skipped: 0, todo: 0 });
+  const [a, b, c, s1, s2] = ['a', 'b', 'c', 's1', 's2'].map(n => read(logDir, n));
+  assert.equal(new Set([a.pid, b.pid, c.pid]).size, 3, '普通文件应各在一个并发分片里');
+  assert.equal(s1.pid, s2.pid, '串行名单里的文件应在同一个进程里顺序跑');
+  assert.ok(![a.pid, b.pid, c.pid].includes(s1.pid), '串行名单里的文件不该出现在并发分片里');
+  const shardsEnd = Math.max(a.end, b.end, c.end);
+  assert.ok(Math.min(s1.start, s2.start) >= shardsEnd, '串行阶段要等并发分片全部跑完才开始');
+
+  // 串行阶段里的失败：整组 exit 1，失败的测试名进结果
+  const bad = makeRepo({ ...files, 'tests/mix/test_s2.py': rec('s2', { serial: true, fail: true }) });
+  t.after(bad.cleanup);
+  const badLog = path.join(bad.root, 'log');
+  fs.mkdirSync(badLog);
+  const rb = await runNode(RUN_TESTS, ['--root', bad.root, '--parallel', '--py-workers', '3', '--json'], { env: { BM_LOG_DIR: badLog } });
+  assert.equal(rb.code, 1, rb.stderr);
+  assert.equal(rb.json.suites[0].status, 'fail');
+  assert.deepEqual(rb.json.suites[0].counts, { tests: 5, pass: 4, fail: 1, skipped: 0, todo: 0 });
+  assert.ok(rb.json.suites[0].failures.some(f => /test_s2/.test(f.name)), JSON.stringify(rb.json.suites[0].failures));
+});
+
+test('timingBoundLines：认出由时钟算出的量做上界断言的行，不误报其他断言', () => {
+  const src = [
+    'import time',
+    't0 = time.monotonic()',
+    'x = 3',
+    'dt = time.monotonic() - t0',
+    'ms = dt * 1000',
+    'self.assertLess(dt, 1.5)',                         // 6
+    'self.assertLessEqual(ms, 500)',                    // 7
+    'self.assertLess(time.perf_counter() - start, 10)', // 8
+    'assert dt < 2',                                    // 9
+    'self.assertLess(x, 4)',
+    'self.assertEqual(dt, dt)',
+    'self.assertLess(abs(xdt - 1), 0.1)',
+  ].join('\n');
+  assert.deepEqual(timingBoundLines(src), [6, 7, 8, 9]);
+  assert.equal(isSerialPyTest("import x\nBEIMING_TEST_SERIAL = '原因'\n"), true);
+  assert.equal(isSerialPyTest("# BEIMING_TEST_SERIAL = '只是注释'\n"), false);
+});
+
+test('串行名单守卫：仓库里凡是对墙钟耗时做上界断言的 Python 测试都在串行名单里', () => {
+  const bad = unmarkedTimingTests(REPO);
+  assert.deepEqual(bad, [], bad.map(b => `${b.file} 第 ${b.lines.join('、')} 行对墙钟耗时做了上界断言，却没进串行名单：`
+    + `在这个文件的模块顶层加一行 BEIMING_TEST_SERIAL = '<为什么要独占处理器>'，分片并发时它会在最后单独跑；断言和门槛不要放宽`).join('\n'));
 });
