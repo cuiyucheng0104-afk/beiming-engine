@@ -14,18 +14,15 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { CliError } from '../lib/cli.mjs';
+import { CliError, repoRel } from '../lib/cli.mjs';
 import { resolvePython, pythonEnv } from '../env/lib/python.mjs';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const LOCK_FILE = path.join(ROOT, 'fonts', 'fonts.lock.json');
 const HEX64 = /^[0-9a-f]{64}$/;
 
-/** 仓库相对、正斜杠（仓库外的路径原样返回绝对路径）。 */
-export const rel = p => {
-  const r = path.relative(ROOT, path.resolve(p));
-  return r && !r.startsWith('..') && !path.isAbsolute(r) ? r.split(path.sep).join('/') : path.resolve(p);
-};
+/** 仓库相对、正斜杠（仓库根返回 "."，仓库外的路径返回正斜杠绝对路径）。 */
+export const rel = p => repoRel(ROOT, p);
 
 export function sha256File(file) {
   const h = crypto.createHash('sha256'), fd = fs.openSync(file, 'r'), b = Buffer.allocUnsafe(1 << 20);

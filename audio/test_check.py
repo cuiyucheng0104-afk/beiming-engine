@@ -196,6 +196,17 @@ class TestCheckStrictJsonErrors(unittest.TestCase):
             self.assertTrue(obj['error']['code'].startswith('env.'), obj['error'])
             self.assertTrue(obj['error']['message'])
 
+    def test_check_reuses_cli_rel_without_startswith_dotdot(self):
+        """audio/check.py 复用 engine.audio._cli.rel，不手写 startswith('..') 归一化"""
+        with open(os.path.join(HERE, 'check.py'), encoding='utf-8') as f:
+            src = f.read()
+        self.assertIn('_cli.rel(', src)
+        self.assertNotIn("os.path.relpath(QA_REPORT, ROOT)", src)
+        sys.path.insert(0, ROOT)
+        from engine.audio import _cli
+        self.assertEqual(_cli.rel(ROOT), '.')
+        self.assertEqual(_cli.rel(os.path.join(ROOT, '..foo', 'qa.json')), '..foo/qa.json')
+
 
 if __name__ == '__main__':
     unittest.main()

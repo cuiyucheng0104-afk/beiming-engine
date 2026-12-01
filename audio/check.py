@@ -494,7 +494,7 @@ if not GATE:
         sys.exit(1)
 else:
     _rc = 0 if QA['ok'] else 4
-    _rel = os.path.relpath(QA_REPORT, ROOT).replace(os.sep, '/') if not os.path.relpath(QA_REPORT, ROOT).startswith('..') else QA_REPORT
+    _rel = _cli.rel(QA_REPORT)
     if ARGS.json:
         _err = None if QA['ok'] else {'code': 'contract.audio-check', 'message': '声音门禁有硬项不达标：' + '、'.join(QA['summary']['hardFailures']),
                                      'hint': '逐项原因见 ' + _rel}

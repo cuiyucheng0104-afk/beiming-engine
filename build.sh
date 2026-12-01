@@ -6,7 +6,7 @@
 #   sh build.sh --json          stdout 只输出一个 JSON 信封（docs/CLI.md）
 #   sh build.sh --help          只打印用法（不渲染、不写文件）
 # 实际做的事在 tools/film/beiming.mjs（npm run beiming:build；Windows PowerShell 直接 node tools/film/beiming.mjs，参数相同）：
-#   node tools/film/cli.mjs build films/beiming-10s --page . --out-root out/beiming --profile beiming-1040p24 --audio audio/build.sh，
+#   node tools/film/cli.mjs build films/beiming-10s --page films/beiming-10s --out-root out/beiming --profile beiming-1040p24 --audio audio/build.sh，
 #   产物与 run.json、QA 报告在 out/beiming/<run-id>/，再按旧文件名放到 out/（video[_4k].mp4、beiming[_4k].mp4、beiming_web.mp4、
 #   beiming.html、contact_sheet.jpg、mix.wav）。
 # 新作品不要用这个脚本：npm run new -- <a|b|c> <名字> 建作品，再 npm run film -- build films/<名字>。

@@ -15,7 +15,7 @@ import { validateSets, loadSets, setHash, expandSet, resolveTimes, frameId, fram
 import { backendOf, isSoftware, deviceSlug } from '../../tools/baseline/lib/platform.mjs';
 import { framesDigest, toBaseline, validateManifest, validatePlatform, diffFrames, listReferences, readManifest } from '../../tools/baseline/lib/manifest.mjs';
 import { stripCode, scanFiles, listFiles, defaultTargets } from '../../tools/baseline/lib/scan.mjs';
-import { CliError, parseSize, codeFor, EXIT } from '../../tools/baseline/lib/cli.mjs';
+import { CliError, parseSize, codeFor, EXIT, displayPath } from '../../tools/baseline/lib/cli.mjs';
 import { materializeTemplate } from '../../tools/baseline/lib/capture.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -53,6 +53,29 @@ test('PNG：RGB 编码后能原样解回；RGBA 的五种过滤都解对', () =>
   const d = decodePNG(rgbaPngAllFilters(px, w, h));
   for (let i = 0; i < w * h; i++) for (let c = 0; c < 3; c++) assert.equal(d.rgb[i * 3 + c], px[i * 4 + c], `像素 ${i} 通道 ${c}`);
   assert.throws(() => decodePNG(Buffer.from('not a png')), /不是 PNG/);
+
+  // 截断缺少 IEND 的 PNG 必拒
+  const encoded = encodePNG(a);
+  const noIend = encoded.subarray(0, encoded.length - 12);
+  assert.throws(() => decodePNG(noIend), /IEND/);
+
+  // 损坏 chunk CRC 必拒
+  const badCrc = Buffer.from(encoded);
+  badCrc[8 + 4 + 4 + 13] ^= 0xff;
+  assert.throws(() => decodePNG(badCrc), /CRC/);
+
+  // 16 位 RGB PNG（取高字节）也能经公共 PNG 内核解码
+  const chunk = (t, data) => {
+    const h8 = Buffer.alloc(8); h8.writeUInt32BE(data.length, 0); h8.write(t, 4, 'latin1');
+    const c = Buffer.alloc(4); c.writeUInt32BE(zlib.crc32(Buffer.concat([h8.subarray(4), data])) >>> 0, 0);
+    return Buffer.concat([h8, data, c]);
+  };
+  const ihdr16 = Buffer.alloc(13); ihdr16.writeUInt32BE(2, 0); ihdr16.writeUInt32BE(1, 4); ihdr16[8] = 16; ihdr16[9] = 2;
+  const raw16 = Buffer.from([0, 0x12, 0xaa, 0x34, 0xbb, 0x56, 0xcc, 0x78, 0x00, 0x9a, 0x11, 0xbc, 0x22]);
+  const png16 = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr16), chunk('IDAT', zlib.deflateSync(raw16)), chunk('IEND', Buffer.alloc(0))]);
+  const d16 = decodePNG(png16);
+  assert.equal(d16.width, 2); assert.equal(d16.height, 1);
+  assert.deepEqual([...d16.rgb], [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]);
 });
 
 test('像素哈希只看像素：公式固定，不受 PNG 压缩影响', () => {
@@ -210,6 +233,8 @@ test('尺寸参数与错误码前缀：--size 要偶数宽高；子进程的短�
   assert.equal(codeFor(EXIT.FAIL, 'render-failed'), 'failure.render-failed');
   assert.equal(codeFor(EXIT.TIMEOUT, 'timeout'), 'timeout.timeout');
   assert.equal(codeFor(EXIT.ENV, 'env.already'), 'env.already');
+  assert.equal(displayPath(ROOT, ROOT), '.');
+  assert.equal(displayPath(ROOT, path.join(ROOT, '..foo', 'x.png')), '..foo/x.png');
 });
 
 test('页面快照：只导出指定路径，字节与提交里一致，不建 worktree', async t => {

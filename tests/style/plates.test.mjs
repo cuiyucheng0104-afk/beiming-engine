@@ -218,8 +218,60 @@ test('PNG：灰度与真彩 PNG 的 tRNS 透明块按位深解码 alpha，且与
   assert.throws(() => decodePng(badG), PngError);
   const badRgb = makeRawPng({ width: 1, height: 1, bitDepth: 8, colorType: 2, rawPixels: Uint8Array.from([0, 0, 0]), trns: Buffer.from([0, 0, 0]) });
   assert.throws(() => decodePng(badRgb), PngError);
+});
 
-  // 与 checkPlates 联动：ct=2 + tRNS 四周透明有机外形不再被误判为四边硬截断
+test('公共 PNG 内核（tools/lib/png.mjs）：复用同一实现，校验 CRC/IEND/边界，并拒坏 PNG', async () => {
+  const core = await import('../../tools/lib/png.mjs');
+  assert.equal(core.PngError, PngError);
+  assert.equal(core.readPngInfo, readPngInfo);
+  assert.equal(core.decodePng, decodePng);
+  assert.equal(core.encodePng, encodePng);
+
+  const valid = encodePng({ width: 2, height: 1, channels: 4, data: Uint8Array.from([1, 2, 3, 255, 4, 5, 6, 128]) });
+  // 去掉 IEND（12 字节）必拒
+  const noIend = valid.subarray(0, valid.length - 12);
+  assert.throws(() => decodePng(noIend), PngError);
+  assert.throws(() => readPngInfo(noIend), PngError);
+
+  // 破坏 IHDR 的 CRC 必拒
+  const badCrc = Buffer.from(valid);
+  badCrc[8 + 4 + 4 + 13] ^= 0xff;
+  assert.throws(() => decodePng(badCrc), PngError);
+  assert.throws(() => readPngInfo(badCrc), PngError);
+
+  // 破坏 IDAT 压缩流（重新算合法 CRC，测 inflate 失败）必拒且报 PngError
+  const makeChunk = (type, data) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const td = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(zlib.crc32(td) >>> 0, 0);
+    return Buffer.concat([len, td, crc]);
+  };
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr1x1 = Buffer.alloc(13); ihdr1x1.writeUInt32BE(1, 0); ihdr1x1.writeUInt32BE(1, 4); ihdr1x1[8] = 8; ihdr1x1[9] = 6;
+  const badIdat = Buffer.concat([sig, makeChunk('IHDR', ihdr1x1), makeChunk('IDAT', Buffer.from([0x78, 0x9c, 0xff, 0xff])), makeChunk('IEND', Buffer.alloc(0))]);
+  assert.throws(() => decodePng(badIdat), PngError);
+
+  // 0 宽高、16 位索引色、调色板越界均拒
+  const ihdrZero = Buffer.alloc(13); ihdrZero.writeUInt32BE(0, 0); ihdrZero.writeUInt32BE(1, 4); ihdrZero[8] = 8; ihdrZero[9] = 6;
+  assert.throws(() => decodePng(Buffer.concat([sig, makeChunk('IHDR', ihdrZero), makeChunk('IDAT', zlib.deflateSync(Buffer.from([0]))), makeChunk('IEND', Buffer.alloc(0))])), PngError);
+  const ihdrIdx16 = Buffer.alloc(13); ihdrIdx16.writeUInt32BE(1, 0); ihdrIdx16.writeUInt32BE(1, 4); ihdrIdx16[8] = 16; ihdrIdx16[9] = 3;
+  assert.throws(() => decodePng(Buffer.concat([sig, makeChunk('IHDR', ihdrIdx16), makeChunk('PLTE', Buffer.from([1, 2, 3])), makeChunk('IDAT', zlib.deflateSync(Buffer.from([0, 0, 0]))), makeChunk('IEND', Buffer.alloc(0))])), PngError);
+  const ihdrIdx8 = Buffer.alloc(13); ihdrIdx8.writeUInt32BE(1, 0); ihdrIdx8.writeUInt32BE(1, 4); ihdrIdx8[8] = 8; ihdrIdx8[9] = 3;
+  assert.throws(() => decodePng(Buffer.concat([sig, makeChunk('IHDR', ihdrIdx8), makeChunk('PLTE', Buffer.from([1, 2, 3])), makeChunk('IDAT', zlib.deflateSync(Buffer.from([0, 5]))), makeChunk('IEND', Buffer.alloc(0))])), PngError);
+
+  // encodePng 输入长度校验
+  assert.throws(() => encodePng({ width: 2, height: 2, channels: 4, data: new Uint8Array(4) }), PngError);
+
+  // 确认 tools/plates/png.mjs 不再保留手写 CRC 表
+  const platesPngSrc = fs.readFileSync(path.join(ROOT, 'tools/plates/png.mjs'), 'utf8');
+  assert.doesNotMatch(platesPngSrc, /0xedb88320/);
+});
+
+test('tRNS 与 checkPlates 联动：ct=2 + tRNS 四周透明有机外形不再被误判为四边硬截断', () => {
+  const rgb8Trns = Buffer.alloc(6);
+  rgb8Trns.writeUInt16BE(10, 0); rgb8Trns.writeUInt16BE(20, 2); rgb8Trns.writeUInt16BE(30, 4);
   const px = new Uint8Array(W * H * 3);
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {

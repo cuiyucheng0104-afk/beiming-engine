@@ -349,28 +349,90 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  # 汇总：matrix 各路的检查名是 render (tests) / render (smoke)，这里把它们收成一个沿用旧名的 smoke-render
+  # 汇总：matrix 各路的检查名是 render (tests-*) / render (smoke)，这里把它们收成一个沿用旧名的 smoke-render
   smoke-render:
     name: smoke-render
     needs: [filter, render]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     steps:
-      - name: render 各路都要通过（纯文档或作品站 PR 按路径过滤跳过时放行）
+      - name: render 各路都要通过（纯文档或作品站 PR 按路径过滤跳过时放行；任一路取消或工作流取消必拒）
+        if: always()
         env:
+          WORKFLOW_CANCELLED: ${{ cancelled() }}
           FILTER_RESULT: ${{ needs.filter.result }}
           RUN_RENDER: ${{ needs.filter.outputs.run_render }}
           RENDER_RESULT: ${{ needs.render.result }}
+          NEEDS_RESULTS: ${{ toJson(needs.*.result) }}
+          GH_TOKEN: ${{ github.token }}
+          GATE_PREFIX: render
+          EXPECTED_LEGS: |
+            render (tests-beiming)
+            render (tests-beiming-api)
+            render (tests-beiming-bench)
+            render (tests-engine)
+            render (tests-rest)
+            render (smoke)
         run: |
           set -euo pipefail
-          echo "filter: $FILTER_RESULT, run_render: $RUN_RENDER, render: $RENDER_RESULT"
+          echo "cancelled: ${WORKFLOW_CANCELLED:-false}, filter: $FILTER_RESULT, run_render: $RUN_RENDER, render: $RENDER_RESULT"
+          if [ "${WORKFLOW_CANCELLED:-false}" = true ]; then
+            echo "::error::工作流已取消，smoke-render 汇总门不得通过"
+            exit 1
+          fi
+          case "${NEEDS_RESULTS:-}" in
+            *cancelled*|*failure*) echo "::error::上游依赖存在 cancelled 或 failure（$NEEDS_RESULTS）"; exit 1 ;;
+          esac
           test "$FILTER_RESULT" = success
           if [ "$RUN_RENDER" = false ] && [ "$RENDER_RESULT" = skipped ]; then
             echo "纯文档或作品站 PR，已跳过 render（冒烟出片与渲染测试）"
             exit 0
           fi
           test "$RENDER_RESULT" = success
+          if [ -n "${JOBS_JSON_FILE:-}" ] || [ "${GITHUB_ACTIONS:-}" = true ]; then
+            check_legs() {
+              node --input-type=module -e '
+                import fs from "node:fs";
+                const raw = JSON.parse(fs.readFileSync(0, "utf8"));
+                const jobs = Array.isArray(raw) ? raw.flatMap(p => p.jobs || []) : (raw.jobs || []);
+                const expected = (process.env.EXPECTED_LEGS || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+                if (!expected.length) { console.error("::error::EXPECTED_LEGS 不能为空"); process.exit(1); }
+                const prefix = process.env.GATE_PREFIX;
+                const matchLeg = (name, leg) => name === leg || name.endsWith(` / ${leg}`);
+                const problems = [];
+                for (const leg of expected) {
+                  const hits = jobs.filter(j => matchLeg(j.name || "", leg));
+                  if (!hits.length) problems.push(`缺少矩阵一路：${leg}`);
+                  else for (const j of hits) {
+                    if (j.status !== "completed" || j.conclusion !== "success") {
+                      problems.push(`${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`);
+                    }
+                  }
+                }
+                const prefRe = new RegExp(`(?:^| / )${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`);
+                for (const j of jobs) {
+                  if (!prefRe.test(j.name || "")) continue;
+                  if (j.status !== "completed" || j.conclusion !== "success") {
+                    const msg = `${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`;
+                    if (!problems.includes(msg)) problems.push(msg);
+                  }
+                }
+                if (problems.length) {
+                  for (const p of problems) console.error(`::error::${p}`);
+                  process.exit(1);
+                }
+              '
+            }
+            if [ -n "${JOBS_JSON_FILE:-}" ]; then
+              check_legs < "$JOBS_JSON_FILE"
+            else
+              gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" | check_legs
+            fi
+          fi
 
   # 三平台按锁文件装环境、跑环境自检（tools/env 是环境工作包的入口，还没合入时这两步跳过，job 照样绿）
   env-smoke-matrix:
@@ -453,21 +515,80 @@ jobs:
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     steps:
-      - name: env-smoke 三平台都要通过（纯文档或作品站 PR 按路径过滤跳过时放行）
+      - name: env-smoke 三平台都要通过（纯文档或作品站 PR 按路径过滤跳过时放行；任一路取消或工作流取消必拒）
+        if: always()
         env:
+          WORKFLOW_CANCELLED: ${{ cancelled() }}
           FILTER_RESULT: ${{ needs.filter.result }}
           RUN_RENDER: ${{ needs.filter.outputs.run_render }}
           ENV_RESULT: ${{ needs.env-smoke-matrix.result }}
+          NEEDS_RESULTS: ${{ toJson(needs.*.result) }}
+          GH_TOKEN: ${{ github.token }}
+          GATE_PREFIX: env-smoke
+          EXPECTED_LEGS: |
+            env-smoke (ubuntu-24.04)
+            env-smoke (macos-26)
+            env-smoke (windows-2025)
         run: |
           set -euo pipefail
-          echo "filter: $FILTER_RESULT, run_render: $RUN_RENDER, env-smoke-matrix: $ENV_RESULT"
+          echo "cancelled: ${WORKFLOW_CANCELLED:-false}, filter: $FILTER_RESULT, run_render: $RUN_RENDER, env-smoke-matrix: $ENV_RESULT"
+          if [ "${WORKFLOW_CANCELLED:-false}" = true ]; then
+            echo "::error::工作流已取消，env-smoke 汇总门不得通过"
+            exit 1
+          fi
+          case "${NEEDS_RESULTS:-}" in
+            *cancelled*|*failure*) echo "::error::上游依赖存在 cancelled 或 failure（$NEEDS_RESULTS）"; exit 1 ;;
+          esac
           test "$FILTER_RESULT" = success
           if [ "$RUN_RENDER" = false ] && [ "$ENV_RESULT" = skipped ]; then
             echo "纯文档或作品站 PR，已跳过 env-smoke 三平台自检"
             exit 0
           fi
           test "$ENV_RESULT" = success
+          if [ -n "${JOBS_JSON_FILE:-}" ] || [ "${GITHUB_ACTIONS:-}" = true ]; then
+            check_legs() {
+              node --input-type=module -e '
+                import fs from "node:fs";
+                const raw = JSON.parse(fs.readFileSync(0, "utf8"));
+                const jobs = Array.isArray(raw) ? raw.flatMap(p => p.jobs || []) : (raw.jobs || []);
+                const expected = (process.env.EXPECTED_LEGS || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+                if (!expected.length) { console.error("::error::EXPECTED_LEGS 不能为空"); process.exit(1); }
+                const prefix = process.env.GATE_PREFIX;
+                const matchLeg = (name, leg) => name === leg || name.endsWith(` / ${leg}`);
+                const problems = [];
+                for (const leg of expected) {
+                  const hits = jobs.filter(j => matchLeg(j.name || "", leg));
+                  if (!hits.length) problems.push(`缺少矩阵一路：${leg}`);
+                  else for (const j of hits) {
+                    if (j.status !== "completed" || j.conclusion !== "success") {
+                      problems.push(`${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`);
+                    }
+                  }
+                }
+                const prefRe = new RegExp(`(?:^| / )${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`);
+                for (const j of jobs) {
+                  if (!prefRe.test(j.name || "")) continue;
+                  if (j.status !== "completed" || j.conclusion !== "success") {
+                    const msg = `${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`;
+                    if (!problems.includes(msg)) problems.push(msg);
+                  }
+                }
+                if (problems.length) {
+                  for (const p of problems) console.error(`::error::${p}`);
+                  process.exit(1);
+                }
+              '
+            }
+            if [ -n "${JOBS_JSON_FILE:-}" ]; then
+              check_legs < "$JOBS_JSON_FILE"
+            else
+              gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" | check_legs
+            fi
+          fi
 
   windows-paths-matrix:
     name: windows-paths (${{ matrix.part }})
@@ -563,18 +684,78 @@ jobs:
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     steps:
-      - name: windows-paths 各路都要通过（纯文档或作品站 PR 按路径过滤跳过时放行）
+      - name: windows-paths 各路都要通过（纯文档或作品站 PR 按路径过滤跳过时放行；任一路取消或工作流取消必拒）
+        if: always()
         env:
+          WORKFLOW_CANCELLED: ${{ cancelled() }}
           FILTER_RESULT: ${{ needs.filter.result }}
           RUN_RENDER: ${{ needs.filter.outputs.run_render }}
           WINDOWS_RESULT: ${{ needs.windows-paths-matrix.result }}
+          NEEDS_RESULTS: ${{ toJson(needs.*.result) }}
+          GH_TOKEN: ${{ github.token }}
+          GATE_PREFIX: windows-paths
+          EXPECTED_LEGS: |
+            windows-paths (tests-audio)
+            windows-paths (tests-beiming)
+            windows-paths (tests-bench)
+            windows-paths (tests-rest)
         run: |
           set -euo pipefail
-          echo "filter: $FILTER_RESULT, run_render: $RUN_RENDER, windows-paths-matrix: $WINDOWS_RESULT"
+          echo "cancelled: ${WORKFLOW_CANCELLED:-false}, filter: $FILTER_RESULT, run_render: $RUN_RENDER, windows-paths-matrix: $WINDOWS_RESULT"
+          if [ "${WORKFLOW_CANCELLED:-false}" = true ]; then
+            echo "::error::工作流已取消，windows-paths 汇总门不得通过"
+            exit 1
+          fi
+          case "${NEEDS_RESULTS:-}" in
+            *cancelled*|*failure*) echo "::error::上游依赖存在 cancelled 或 failure（$NEEDS_RESULTS）"; exit 1 ;;
+          esac
           test "$FILTER_RESULT" = success
           if [ "$RUN_RENDER" = false ] && [ "$WINDOWS_RESULT" = skipped ]; then
             echo "纯文档或作品站 PR，已跳过 windows-paths"
             exit 0
           fi
           test "$WINDOWS_RESULT" = success
+          if [ -n "${JOBS_JSON_FILE:-}" ] || [ "${GITHUB_ACTIONS:-}" = true ]; then
+            check_legs() {
+              node --input-type=module -e '
+                import fs from "node:fs";
+                const raw = JSON.parse(fs.readFileSync(0, "utf8"));
+                const jobs = Array.isArray(raw) ? raw.flatMap(p => p.jobs || []) : (raw.jobs || []);
+                const expected = (process.env.EXPECTED_LEGS || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+                if (!expected.length) { console.error("::error::EXPECTED_LEGS 不能为空"); process.exit(1); }
+                const prefix = process.env.GATE_PREFIX;
+                const matchLeg = (name, leg) => name === leg || name.endsWith(` / ${leg}`);
+                const problems = [];
+                for (const leg of expected) {
+                  const hits = jobs.filter(j => matchLeg(j.name || "", leg));
+                  if (!hits.length) problems.push(`缺少矩阵一路：${leg}`);
+                  else for (const j of hits) {
+                    if (j.status !== "completed" || j.conclusion !== "success") {
+                      problems.push(`${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`);
+                    }
+                  }
+                }
+                const prefRe = new RegExp(`(?:^| / )${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`);
+                for (const j of jobs) {
+                  if (!prefRe.test(j.name || "")) continue;
+                  if (j.status !== "completed" || j.conclusion !== "success") {
+                    const msg = `${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`;
+                    if (!problems.includes(msg)) problems.push(msg);
+                  }
+                }
+                if (problems.length) {
+                  for (const p of problems) console.error(`::error::${p}`);
+                  process.exit(1);
+                }
+              '
+            }
+            if [ -n "${JOBS_JSON_FILE:-}" ]; then
+              check_legs < "$JOBS_JSON_FILE"
+            else
+              gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" | check_legs
+            fi
+          fi

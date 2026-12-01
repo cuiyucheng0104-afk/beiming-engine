@@ -17,8 +17,7 @@
 //   sha256File(file) / sha256(data)
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import path from 'node:path';
-import { EXIT as BASE_EXIT, CliError } from '../../lib/cli.mjs';
+import { EXIT as BASE_EXIT, CliError, repoRel } from '../../lib/cli.mjs';
 
 export { CliError };
 export const EXIT = Object.freeze({ ...BASE_EXIT, FAIL: BASE_EXIT.FAILURE, ENV: BASE_EXIT.ENVIRONMENT });
@@ -70,12 +69,8 @@ export function parseSize(s, name = '--size') {
   return [w, h];
 }
 
-// 输出里写的路径：在仓库内写相对路径，在仓库外（--out 指到别处）写绝对路径；分隔符一律用 /，三平台一致
-export function displayPath(root, p) {
-  const r = path.relative(root, p);
-  const outside = r === '..' || r.startsWith(`..${path.sep}`) || path.isAbsolute(r);
-  return (outside ? path.resolve(p) : r).split(path.sep).join('/');
-}
+// 输出里写的路径：在仓库内写相对路径（仓库根写 "."），在仓库外（--out 指到别处）写绝对路径；分隔符一律用 /，三平台一致
+export const displayPath = (root, p) => repoRel(root, p);
 
 // 文件 sha256（大文件流式读）
 export function sha256File(file) {

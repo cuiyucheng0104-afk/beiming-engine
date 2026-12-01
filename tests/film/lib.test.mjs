@@ -740,3 +740,213 @@ test('渲染后端选择（resolveRenderer）：A/C 按 backend=webgpu 默认 of
   assert.ok(preflightNeeds(mk('canvas', undefined)).includes('browser'), 'canvas 默认页面需要 browser');
   assert.ok(!preflightNeeds(mk('canvas', 'offscreen')).includes('browser'), 'canvas 显式 --renderer offscreen 不需要 browser');
 });
+
+test('迁目录后的镜像样片混音路径：legacyOut 包含 pathBase/out 且镜像根脚本不传多余位置参数', async () => {
+  const { mix, legacyOut } = await import('../../engine/render/build.mjs');
+  const { loadFilm } = await import('../../tools/film/lib/spec.mjs');
+
+  // 1) 真实加载迁入 films/beiming-10s 后的样片：pageDir === dir，pathBase === ROOT，legacyOut 必须包含仓库根 out/
+  const realBeiming = loadFilm(path.join(ROOT, 'films/beiming-10s'), { page: path.join(ROOT, 'films/beiming-10s') });
+  assert.equal(realBeiming.pageDir, path.join(ROOT, 'films/beiming-10s'));
+  assert.equal(realBeiming.pathBase, ROOT);
+  assert.equal(typeof legacyOut, 'function', 'engine/render/build.mjs 应导出 legacyOut');
+  assert.ok(legacyOut({ film: realBeiming }).includes(path.join(ROOT, 'out')), '镜像样片 legacyOut 必须包含 pathBase/out（仓库根 out/）');
+
+  // 2) 隔离沙盒：模拟样片 audio/build.sh（.sh）与 audio/mix.py（.py）向 <pathBase>/out/mix.wav 写静音占位，测收进运行目录与还原
+  const dir = tmp();
+  try {
+    const filmDir = path.join(dir, 'films/beiming-10s');
+    const audioScriptSh = path.join(dir, 'audio/build.sh');
+    const audioScriptPy = path.join(dir, 'audio/mix.py');
+    const rootOut = path.join(dir, 'out');
+    const runDir = path.join(dir, 'out/beiming/run1');
+    fs.mkdirSync(filmDir, { recursive: true });
+    fs.mkdirSync(path.dirname(audioScriptSh), { recursive: true });
+    fs.mkdirSync(rootOut, { recursive: true });
+    fs.mkdirSync(path.join(runDir, 'work'), { recursive: true });
+    fs.writeFileSync(audioScriptSh, '#!/bin/sh\n');
+    fs.writeFileSync(audioScriptPy, '# mock\n');
+    const rootMix = path.join(rootOut, 'mix.wav');
+    fs.writeFileSync(rootMix, 'OLD-MIX');
+
+    const makeCtx = (scriptPath, onExec) => {
+      const legacy = new Legacy(path.join(runDir, 'work/legacy-backup'));
+      const notes = [], warnings = [];
+      return {
+        kind: 'build',
+        opts: { noQa: true },
+        sizeWork: false,
+        film: { dir: filmDir, pageDir: filmDir, pathBase: dir, mirror: { paths: 'repo', outDir: 'out/beiming' }, raw: { audio: { qa: false } } },
+        audio: { mode: 'script', path: scriptPath },
+        run: { dir: runDir, work: path.join(runDir, 'work') },
+        frames: 240, fps: 24, width: 1920, height: 1040,
+        profile: { id: 'beiming-1040p24', custom: false },
+        art: {}, env: {}, sh: 'sh', legacy,
+        py: a => ['python3', a],
+        rel: p => path.relative(dir, p).split(path.sep).join('/'),
+        note: (code, message) => notes.push({ code, message }),
+        warn: (code, message) => warnings.push({ code, message }),
+        fail: (exitCode, code, message, hint) => { throw new FilmError(exitCode, code, message, hint); },
+        media: { FFPROBE: () => 'ffprobe' },
+        exec: async (cmd, args) => {
+          if (cmd === 'ffprobe') {
+            return { code: 0, stdout: JSON.stringify({ streams: [{ codec_type: 'audio', sample_rate: '48000', channels: 2 }], format: { duration: '10.0' } }) };
+          }
+          return onExec(cmd, args);
+        },
+        _notes: notes,
+      };
+    };
+
+    // 2a) .sh 脚本向 <pathBase>/out/mix.wav 写新混音：收进运行目录，restore 后恢复原 out/mix.wav
+    const ctxSh = makeCtx(audioScriptSh, () => {
+      fs.writeFileSync(rootMix, 'NEW-SH-MIX');
+      return { code: 0, stdout: '', stderr: '' };
+    });
+    const metaSh = await mix.run(ctxSh);
+    assert.equal(metaSh.script, 'audio/build.sh');
+    assert.equal(fs.readFileSync(path.join(runDir, 'audio/mix.wav'), 'utf8'), 'NEW-SH-MIX');
+    assert.ok(ctxSh._notes.some(n => n.code === 'legacy-audio-out'));
+    ctxSh.legacy.restore();
+    assert.equal(fs.readFileSync(rootMix, 'utf8'), 'OLD-MIX', '保护并还原仓库根 out/mix.wav');
+
+    // 2b) 镜像作品默认 audio/mix.py（位于作品目录外）：不把 film.dir 当位置参数传给脚本，且同样收进 out/mix.wav
+    fs.rmSync(path.join(runDir, 'audio'), { recursive: true, force: true });
+    let seenPyArgs = null;
+    const ctxPy = makeCtx(audioScriptPy, (_cmd, args) => {
+      seenPyArgs = args;
+      fs.writeFileSync(rootMix, 'NEW-PY-MIX');
+      return { code: 0, stdout: '', stderr: '' };
+    });
+    await mix.run(ctxPy);
+    assert.deepEqual(seenPyArgs, [audioScriptPy], '镜像仓库根混音脚本不应附加多余的 film.dir 位置参数');
+    assert.equal(fs.readFileSync(path.join(runDir, 'audio/mix.wav'), 'utf8'), 'NEW-PY-MIX');
+    ctxPy.legacy.restore();
+    assert.equal(fs.readFileSync(rootMix, 'utf8'), 'OLD-MIX');
+
+    // 2c) 普通作品自己的 <filmDir>/mix.py 仍然接收 [script, film.dir]
+    const plainDir = path.join(dir, 'films/plain');
+    const plainScript = path.join(plainDir, 'mix.py');
+    fs.mkdirSync(path.join(plainDir, 'out'), { recursive: true });
+    fs.writeFileSync(plainScript, '# mock\n');
+    fs.rmSync(path.join(runDir, 'audio'), { recursive: true, force: true });
+    let plainArgs = null;
+    const ctxPlain = makeCtx(plainScript, (_cmd, args) => {
+      plainArgs = args;
+      fs.writeFileSync(path.join(plainDir, 'out/mix.wav'), 'PLAIN-MIX');
+      return { code: 0, stdout: '', stderr: '' };
+    });
+    ctxPlain.film = { dir: plainDir, pageDir: plainDir, pathBase: plainDir, mirror: null, raw: { audio: { qa: false } } };
+    await mix.run(ctxPlain);
+    assert.deepEqual(plainArgs, [plainScript, plainDir]);
+    assert.equal(fs.readFileSync(path.join(runDir, 'audio/mix.wav'), 'utf8'), 'PLAIN-MIX');
+    ctxPlain.legacy.restore();
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('网页版步骤（web）记录来源母版指纹并写入 step meta 与 run.json（含缓存复用与码流指纹）', async () => {
+  const { web } = await import('../../tools/film/lib/deliver.mjs');
+  const { runSteps } = await import('../../tools/film/lib/pipeline.mjs');
+  const { runJsonBody } = await import('../../tools/film/lib/session.mjs');
+  const { fileHash, hashJson, sha256File } = await import('../../tools/film/lib/repo.mjs');
+  const { exec } = await import('../../tools/film/lib/proc.mjs');
+  const media = await import('../../tools/film/lib/media.mjs');
+  const { videoStreamSha256: refStreamHash } = await import('../../engine/render/lib/video-stream-hash.mjs');
+
+  const dir = tmp();
+  try {
+    const outRoot = path.join(dir, 'out');
+    const makeRun = name => {
+      const rdir = path.join(outRoot, name);
+      fs.mkdirSync(path.join(rdir, 'work'), { recursive: true });
+      fs.mkdirSync(path.join(rdir, 'logs'), { recursive: true });
+      const video = path.join(rdir, 'work/video.mp4');
+      const master = path.join(rdir, 'master.mp4');
+      fs.writeFileSync(video, 'VIDEO-SOURCE-BYTES');
+      fs.writeFileSync(master, 'MASTER-FILE-BYTES');
+      return { rdir, video, master };
+    };
+
+    const fakeStreamHash = 'a1'.repeat(32);
+    let encodeCalls = 0;
+    const makeCtx = ({ rdir, video, master }, runId) => ({
+      command: 'build', kind: 'build', final: false,
+      opts: { encoder: 'x264' },
+      film: { id: 'demo', title: '试映', route: 'c', backend: 'canvas', relDir: 'films/demo', dir: path.join(dir, 'films/demo'), raw: {} },
+      profile: { id: 'web-1080p24', source: 'builtin', width: 1920, height: 1080, fps: 24, lufs: -14, lufsTol: 0.5, truePeak: -1 },
+      width: 1920, height: 1080, fps: 24, frames: 24, shots: [{ id: 'S1', in: 0, out: 24 }], cuts: [],
+      outRoot, run: { id: runId, dir: rdir, work: path.join(rdir, 'work'), logs: path.join(rdir, 'logs') },
+      tools: { node: process.version, ffmpeg: 'ffmpeg-test' }, git: { commit: '0'.repeat(40), short: '00000000', dirty: false },
+      startedAt: '2026-12-01T00:00:00Z',
+      art: { video, master }, meta: {}, steps: [], timing: {}, outputs: [], warnings: [], notes: [],
+      rel: p => path.relative(dir, p).split(path.sep).join('/'),
+      logFile: s => path.join(rdir, 'logs', `${s}.log`),
+      log: () => {}, warn: () => {}, note: () => {},
+      hashJson, fileHash,
+      exec: async () => ({ code: 0, stdout: '', stderr: '' }),
+      media: {
+        probe: async () => ({ width: 1920, height: 1080, color: { range: 'tv', space: 'bt709', transfer: 'bt709', primaries: 'bt709' } }),
+        encodeWeb: async (_exec, { out }) => { encodeCalls++; fs.writeFileSync(out, 'WEB-MP4-BYTES'); return out; },
+        videoStreamSha256: async (_exec, f) => {
+          assert.equal(f, master);
+          return fakeStreamHash;
+        },
+      },
+    });
+
+    const r1 = makeRun('20261201-000001-00000000');
+    const ctx1 = makeCtx(r1, '20261201-000001-00000000');
+    await runSteps(ctx1, [web]);
+    assert.equal(encodeCalls, 1);
+    const wantVideoSha = sha256File(r1.video);
+    const wantMasterSha = sha256File(r1.master);
+    assert.equal(ctx1.meta.web.from, 'out/20261201-000001-00000000/work/video.mp4');
+    assert.equal(ctx1.meta.web.fromSha256, wantVideoSha);
+    assert.equal(ctx1.meta.web.master, 'out/20261201-000001-00000000/master.mp4');
+    assert.equal(ctx1.meta.web.masterSha256, wantMasterSha);
+    assert.equal(ctx1.meta.web.masterVideoStreamSha256, fakeStreamHash);
+
+    const body1 = runJsonBody(ctx1);
+    const step1 = body1.steps.find(s => s.id === 'web');
+    assert.equal(step1?.status, 'done');
+    assert.equal(step1?.meta?.masterSha256, wantMasterSha);
+    assert.equal(step1?.meta?.masterVideoStreamSha256, fakeStreamHash);
+    assert.equal(step1?.meta?.fromSha256, wantVideoSha);
+
+    // 二次运行命中缓存：不重新编码，且 run.json 的 web step meta 仍保留来源母版指纹并指向本次运行路径
+    const r2 = makeRun('20261201-000002-00000000');
+    const ctx2 = makeCtx(r2, '20261201-000002-00000000');
+    await runSteps(ctx2, [web]);
+    assert.equal(encodeCalls, 1, '输入未变应复用 web 缓存');
+    const body2 = runJsonBody(ctx2);
+    const step2 = body2.steps.find(s => s.id === 'web');
+    assert.equal(step2?.status, 'cached');
+    assert.equal(step2?.meta?.master, 'out/20261201-000002-00000000/master.mp4');
+    assert.equal(step2?.meta?.from, 'out/20261201-000002-00000000/work/video.mp4');
+    assert.equal(step2?.meta?.masterSha256, wantMasterSha);
+    assert.equal(step2?.meta?.masterVideoStreamSha256, fakeStreamHash);
+    assert.equal(step2?.meta?.fromSha256, wantVideoSha);
+
+    // 若本机有 ffmpeg，实测 media.videoStreamSha256 与 engine/render/lib/video-stream-hash.mjs 同口径，且写容器元数据后不变
+    assert.equal(typeof media.videoStreamSha256, 'function', 'tools/film/lib/media.mjs 应导出 videoStreamSha256');
+    const ffCheck = spawnSync(media.FFMPEG(), ['-version'], { encoding: 'utf8' });
+    if (ffCheck.status === 0) {
+      const mp4 = path.join(dir, 'sample.mp4');
+      const gen = spawnSync(media.FFMPEG(), [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-f', 'lavfi', '-i', 'color=c=0x406080:s=64x64:r=24:d=0.125',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', mp4,
+      ], { encoding: 'utf8' });
+      assert.equal(gen.status, 0, gen.stderr);
+      const got = await media.videoStreamSha256(exec, mp4);
+      const ref = await refStreamHash(mp4, async args => {
+        const r = spawnSync(media.FFMPEG(), args, { encoding: 'utf8' });
+        return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+      });
+      assert.match(got, /^[0-9a-f]{64}$/);
+      assert.equal(got, ref);
+      await media.setMetadata(exec, mp4, ['-metadata', 'comment=test-fingerprint']);
+      assert.equal(await media.videoStreamSha256(exec, mp4), got, '容器加元数据后母版视频码流指纹不变');
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

@@ -91,21 +91,91 @@ test('ci.yml：九个 job 都在（含路径过滤 filter 与 env-smoke、window
   assert.match(jobs['env-smoke'], /test "\$FILTER_RESULT" = success/);
   assert.match(jobs['env-smoke'], /test "\$ENV_RESULT" = success/);
   assert.match(jobs['env-smoke'], /if \[ "\$RUN_RENDER" = false \] && \[ "\$ENV_RESULT" = skipped \]/);
-  // 真实执行 smoke-render 与 env-smoke 汇总门脚本，核验 5 种状态组合
-  for (const [jobName, resultVar] of [['smoke-render', 'RENDER_RESULT'], ['env-smoke', 'ENV_RESULT'], ['windows-paths', 'WINDOWS_RESULT']]) {
+  // 真实执行 smoke-render、env-smoke 与 windows-paths 汇总门脚本，核验状态组合与矩阵单路取消拦截
+  const gateSpecs = [
+    ['smoke-render', 'RENDER_RESULT', 'render', [
+      'render (tests-beiming)', 'render (tests-beiming-api)', 'render (tests-beiming-bench)',
+      'render (tests-engine)', 'render (tests-rest)', 'render (smoke)',
+    ]],
+    ['env-smoke', 'ENV_RESULT', 'env-smoke', [
+      'env-smoke (ubuntu-24.04)', 'env-smoke (macos-26)', 'env-smoke (windows-2025)',
+    ]],
+    ['windows-paths', 'WINDOWS_RESULT', 'windows-paths', [
+      'windows-paths (tests-audio)', 'windows-paths (tests-beiming)', 'windows-paths (tests-bench)', 'windows-paths (tests-rest)',
+    ]],
+  ];
+  for (const [jobName, resultVar, prefix, expectedLegs] of gateSpecs) {
+    assert.match(jobs[jobName], /\n {4}permissions:\n {6}contents: read\n {6}actions: read\n/, `${jobName} 需要只读 actions: read 以核对矩阵各路实际结论`);
+    assert.match(jobs[jobName], /\n {6}- name: [^\n]+\n {8}if: always\(\)\n/, `${jobName} 的汇总校验步骤必须声明 if: always()，避免工作流取消时步骤被静默跳过`);
+    assert.match(jobs[jobName], /WORKFLOW_CANCELLED: \$\{\{ cancelled\(\) \}\}/, `${jobName} 必须透传 cancelled() 哨兵`);
+    assert.match(jobs[jobName], /NEEDS_RESULTS: \$\{\{ toJson\(needs\.\*\.result\) \}\}/, `${jobName} 必须透传 needs.*.result`);
+    assert.match(jobs[jobName], /GH_TOKEN: \$\{\{ github\.token \}\}/, `${jobName} 必须透传 github.token 给 gh api`);
+    for (const leg of expectedLegs) {
+      assert.ok(jobs[jobName].includes(leg), `${jobName} 的 EXPECTED_LEGS 缺少矩阵一路：${leg}`);
+    }
+    const legBlock = /\n {10}EXPECTED_LEGS: \|\n((?: {12}[^\n]+\n)+)/.exec(jobs[jobName])?.[1] ?? '';
+    const declaredLegs = legBlock.trim().split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    assert.deepEqual(declaredLegs, expectedLegs, `${jobName} 的 EXPECTED_LEGS 必须与上游矩阵各路逐项一致`);
     const script = runBlocks(jobs[jobName], '.github/workflows/ci.yml')[0]?.text;
     assert.ok(script, `${jobName} 应有汇总 run 脚本`);
+    const baseEnv = {
+      ...process.env,
+      GITHUB_ACTIONS: '',
+      JOBS_JSON_FILE: '',
+      WORKFLOW_CANCELLED: 'false',
+      NEEDS_RESULTS: '["success","success"]',
+      GATE_PREFIX: prefix,
+      EXPECTED_LEGS: expectedLegs.join('\n'),
+    };
     const cases = [
       [{ FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'success' }, 0],
-      [{ FILTER_RESULT: 'success', RUN_RENDER: 'false', [resultVar]: 'skipped' }, 0],
-      [{ FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'skipped' }, 1],
-      [{ FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'failure' }, 1],
-      [{ FILTER_RESULT: 'failure', RUN_RENDER: 'false', [resultVar]: 'skipped' }, 1],
+      [{ FILTER_RESULT: 'success', RUN_RENDER: 'false', [resultVar]: 'skipped', NEEDS_RESULTS: '["success","skipped"]' }, 0],
+      [{ FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'skipped', NEEDS_RESULTS: '["success","skipped"]' }, 1],
+      [{ FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'failure', NEEDS_RESULTS: '["success","failure"]' }, 1],
+      [{ FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'cancelled', NEEDS_RESULTS: '["success","cancelled"]' }, 1],
+      [{ FILTER_RESULT: 'success', RUN_RENDER: 'false', [resultVar]: 'cancelled', NEEDS_RESULTS: '["success","cancelled"]' }, 1],
+      [{ FILTER_RESULT: 'cancelled', RUN_RENDER: 'false', [resultVar]: 'skipped', NEEDS_RESULTS: '["cancelled","skipped"]' }, 1],
+      [{ FILTER_RESULT: 'failure', RUN_RENDER: 'false', [resultVar]: 'skipped', NEEDS_RESULTS: '["failure","skipped"]' }, 1],
+      [{ WORKFLOW_CANCELLED: 'true', FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'success' }, 1],
+      [{ WORKFLOW_CANCELLED: 'true', FILTER_RESULT: 'success', RUN_RENDER: 'false', [resultVar]: 'skipped', NEEDS_RESULTS: '["success","skipped"]' }, 1],
     ];
     if (process.platform !== 'win32') {
       for (const [env, want] of cases) {
-        const r = spawnSync('bash', ['-c', script], { env: { ...process.env, ...env }, encoding: 'utf8' });
+        const r = spawnSync('bash', ['-c', script], { env: { ...baseEnv, ...env }, encoding: 'utf8' });
         assert.equal(r.status, want, `${jobName} ${JSON.stringify(env)}：${r.stdout} ${r.stderr}`);
+      }
+      // 矩阵各路真实 API 结论校验：即便 needs.<matrix>.result 报 success，只要任意一路为 cancelled / failure / skipped / 未完成 / 缺失，一律拦截
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `bm-gate-${jobName}-`));
+      try {
+        const writeJobs = (name, payload) => {
+          const p = path.join(tmpDir, `${name}.json`);
+          fs.writeFileSync(p, typeof payload === 'string' ? payload : JSON.stringify(payload));
+          return p;
+        };
+        const allOk = expectedLegs.map(name => ({ name, status: 'completed', conclusion: 'success' }));
+        const selfRunning = { name: jobName, status: 'in_progress', conclusion: null };
+        const legCases = [
+          ['全部通过（含汇总门自身运行中）', [{ jobs: [...allOk, selfRunning] }], 0],
+          ['workflow_call 命名空间前缀全部通过', [{ jobs: [...expectedLegs.map(name => ({ name: `ci / ${name}`, status: 'completed', conclusion: 'success' })), { name: `ci / ${jobName}`, status: 'in_progress', conclusion: null }] }], 0],
+          ['矩阵任意一路 cancelled（即使上游汇总报 success）', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'cancelled' } : j)) }], 1],
+          ['workflow_call 矩阵一路 cancelled', [{ jobs: expectedLegs.map((name, idx) => ({ name: `ci / ${name}`, status: 'completed', conclusion: idx === expectedLegs.length - 1 ? 'cancelled' : 'success' })) }], 1],
+          ['矩阵一路 failure', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'failure' } : j)) }], 1],
+          ['矩阵一路 skipped', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'skipped' } : j)) }], 1],
+          ['矩阵一路仍在执行', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, status: 'in_progress', conclusion: null } : j)) }], 1],
+          ['缺少一路矩阵任务（未调度）', [{ jobs: allOk.slice(1) }], 1],
+          ['同前缀新增一路被取消', [{ jobs: [...allOk, { name: `${prefix} (extra-shard)`, status: 'completed', conclusion: 'cancelled' }] }], 1],
+          ['损坏 JSON（fail-closed）', '{bad-json', 1],
+        ];
+        for (const [label, payload, want] of legCases) {
+          const f = writeJobs(label.replace(/[^a-z0-9]/gi, '_'), payload);
+          const r = spawnSync('bash', ['-c', script], {
+            env: { ...baseEnv, FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'success', JOBS_JSON_FILE: f },
+            encoding: 'utf8',
+          });
+          assert.equal(r.status, want, `${jobName} [${label}]：${r.stdout} ${r.stderr}`);
+        }
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     }
   }
@@ -196,6 +266,7 @@ test('release.yml：标签触发、复用 ci.yml、只有建草稿的 job 有写
   const text = read('.github/workflows/release.yml'), jobs = jobsOf(text);
   assert.match(text, /tags: \['v\*'\]/);
   assert.match(jobs.ci, /uses: \.\/\.github\/workflows\/ci\.yml/);
+  assert.match(jobs.ci, /permissions:\n {6}contents: read\n {6}actions: read/, 'release.yml 调用 ci.yml 时需透传只读 actions: read 供汇总门核对矩阵各路');
   assert.match(text, /^permissions:\n {2}contents: read$/m);
   const writers = Object.entries(jobs).filter(([, v]) => /contents: write/.test(v)).map(([k]) => k);
   assert.deepEqual(writers, ['publish']);
@@ -240,7 +311,7 @@ test('conformance-5090.yml：PR 先过轻量 filter，改到帧源且开了 5090
   assert.match(cond, /vars\.BEIMING_5090_RUNNER == 'true'/);
   assert.match(cond, /!cancelled\(\)/, 'filter 或 exam 被跳过时不能连带跳过');
   const flat = cond.replace(/\s+/g, ' ');
-  assert.ok(flat.includes(`(${PR} && needs.filter.outputs.frame_sources_changed == 'true')`), cond);
+  assert.ok(flat.includes(`(${PR} && needs.filter.result == 'success' && needs.filter.outputs.frame_sources_changed == 'true')`), cond);
   assert.ok(flat.includes(`(!${PR} && needs.exam.result == 'success')`), cond);
   // 自托管运行器只跑同仓分支的 PR：fork 的代码不受信
   const sameRepo = "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)";
