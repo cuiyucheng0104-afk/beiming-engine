@@ -73,35 +73,63 @@ function looksBinary(buf) {
   return false;
 }
 
-// 暂存区内容用一次 git cat-file --batch 取回，避免逐文件起进程。
+// 暂存区内容用 git cat-file --batch 按需批量取回，避免逐文件起进程；分批读取时补载未缓存文件，并在索引变化时刷新。
 const stagedCache = new Map();
-function loadStaged(root, rels) {
-  const key = root;
-  if (stagedCache.has(key)) return stagedCache.get(key);
-  const input = rels.map(r => `:${r}`).join('\n') + '\n';
+function indexStamp(root) {
+  try {
+    const dotGit = path.join(root, '.git');
+    const st = fs.statSync(dotGit);
+    let indexFile = null;
+    if (st.isDirectory()) indexFile = path.join(dotGit, 'index');
+    else if (st.isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+      if (m) indexFile = path.resolve(root, m[1].trim(), 'index');
+    }
+    if (!indexFile) return '';
+    const ist = fs.statSync(indexFile);
+    return `${ist.ino}:${ist.size}:${ist.mtimeMs}:${ist.ctimeMs}`;
+  } catch { return ''; }
+}
+function loadStaged(root, rel, stagedList) {
+  const key = path.resolve(root);
+  const stamp = indexStamp(key);
+  let entry = stagedCache.get(key);
+  if (!entry || entry.stamp !== stamp) {
+    entry = { stamp, map: new Map() };
+    stagedCache.set(key, entry);
+  }
+  const { map } = entry;
+  if (map.has(rel)) return map.get(rel);
+  const wanted = stagedList ? [...stagedList, rel] : [rel];
+  const needed = [];
+  const seen = new Set();
+  for (const item of wanted) {
+    if (!map.has(item) && !seen.has(item)) { seen.add(item); needed.push(item); }
+  }
+  if (!needed.length) return map.get(rel);
+  const input = needed.map(r => `:${r}`).join('\n') + '\n';
   const r = spawnSync('git', ['-C', root, 'cat-file', '--batch'], { input, maxBuffer: 1024 * 1024 * 1024 });
   if (r.status !== 0) throw new EnvError('读取暂存区内容失败（git cat-file --batch）', '确认 git 可用，或去掉 --staged');
   const buf = r.stdout;
-  const map = new Map();
   let pos = 0;
-  for (const rel of rels) {
+  for (const item of needed) {
     const nl = buf.indexOf(10, pos);
+    if (nl < 0) break;
     const header = buf.subarray(pos, nl).toString('utf8');
     pos = nl + 1;
-    if (header.endsWith(' missing')) { map.set(rel, null); continue; }
+    if (header.endsWith(' missing')) continue;
     const size = Number(header.split(' ')[2]);
-    map.set(rel, buf.subarray(pos, pos + size));
+    map.set(item, buf.subarray(pos, pos + size));
     pos += size + 1;
   }
-  stagedCache.set(key, map);
-  return map;
+  return map.get(rel);
 }
 
 export function readEntry(root, rel, { staged = false, stagedList = null } = {}) {
   const ext = path.extname(rel).toLowerCase();
   let buf;
   if (staged) {
-    buf = loadStaged(root, stagedList || [rel]).get(rel);
+    buf = loadStaged(root, rel, stagedList);
     if (buf == null) return { text: null, binary: false, size: 0, skipped: 'missing' };
   } else {
     const abs = path.join(root, rel);

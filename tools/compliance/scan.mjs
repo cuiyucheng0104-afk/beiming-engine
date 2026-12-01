@@ -10,8 +10,9 @@
 // 退出码（附录 C1）：0 没有阻断级发现；4 有阻断级发现；2 用法错误；3 环境问题（不是目录、读不到 git 暂存区）；1 工具自身出错。
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
+import fs from 'node:fs';
 import path from 'node:path';
-import { EXIT, parseCli, runMain, wantsHelp, UsageError } from './lib/cli.mjs';
+import { EXIT, parseCli, runMain, wantsHelp, UsageError, EnvError } from './lib/cli.mjs';
 import { RULES, REPO_ROOT, DEFAULT_ALLOWLIST, resolveRuleIds, scanRepository } from './lib/scan.mjs';
 
 const HELP = `北冥仓库 · 合规扫描（只读）
@@ -99,7 +100,21 @@ await runMain('compliance.scan', async () => {
   if (!Number.isInteger(limit) || limit < 1) throw new UsageError(`--limit 要写正整数，收到 ${values.limit}`);
   const only = resolveRuleIds(values.only);
   const root = values.root ? path.resolve(values.root) : REPO_ROOT;
+  const explicitAllowlist = values.allowlist !== undefined;
+  if (explicitAllowlist && !values.allowlist.trim()) {
+    throw new UsageError('--allowlist 不能为空', '填允许清单文件路径，或写 none 不用允许清单');
+  }
   const allowlistPath = values.allowlist === 'none' ? null : (values.allowlist || DEFAULT_ALLOWLIST);
+  if (explicitAllowlist && allowlistPath !== null) {
+    const resolvedAllowlist = path.resolve(root, allowlistPath);
+    let st;
+    try { st = fs.statSync(resolvedAllowlist); } catch {
+      throw new EnvError(`找不到允许清单：${allowlistPath}`, '检查 --allowlist 路径，或写 --allowlist none 不用允许清单');
+    }
+    if (!st.isFile()) {
+      throw new EnvError(`允许清单不是文件：${allowlistPath}`, '用 --allowlist 指向允许清单 JSON 文件，或写 --allowlist none 不用允许清单');
+    }
+  }
   const t0 = Date.now();
   const res = scanRepository({ root, staged: !!values.staged, only, allowlistPath, strict: !!values.strict });
   const ms = Date.now() - t0;

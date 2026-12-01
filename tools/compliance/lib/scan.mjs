@@ -21,7 +21,7 @@ import { loadAllowlist, applyAllowlist } from './allowlist.mjs';
 import { rightsReport } from './rights.mjs';
 import { docClaims, platesProvenance } from './aigc.mjs';
 import { publicCardLeakCodes } from './card-private.mjs';
-import { UsageError } from './cli.mjs';
+import { UsageError, EnvError } from './cli.mjs';
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 export const DEFAULT_ALLOWLIST = 'tools/compliance/allowlist.json';
@@ -60,9 +60,14 @@ export function resolveRuleIds(list) {
 
 const cache = new Map();
 
-export function scanRepository({ root = REPO_ROOT, staged = false, only = null, now = Date.now(), allowlistPath = DEFAULT_ALLOWLIST, strict = false } = {}) {
+export function scanRepository({ root = REPO_ROOT, staged = false, only = null, now, allowlistPath = DEFAULT_ALLOWLIST, strict = false } = {}) {
   root = path.resolve(root);
-  const key = JSON.stringify({ root, staged, only, allowlistPath, strict });
+  const hasNow = now !== undefined;
+  const nowValue = hasNow ? now : Date.now();
+  const nowKey = hasNow
+    ? (nowValue instanceof Date ? nowValue.getTime() : nowValue)
+    : `default:${new Date(nowValue).toISOString().slice(0, 10)}`;
+  const key = JSON.stringify({ root, staged, only, now: nowKey, allowlistPath, strict });
   if (cache.has(key)) return cache.get(key);
   const want = id => !only || only.includes(id);
   const { files, source } = listFiles(root, { staged });
@@ -99,7 +104,7 @@ export function scanRepository({ root = REPO_ROOT, staged = false, only = null, 
     if (e.text == null) { if (e.binary) stats.binaryFiles++; else stats.skipped++; continue; }
     stats.textFiles++;
     const lineOf = lineIndex(e.text);
-    const hits = contentRules.map(r => ({ r, hs: r.scan(e.text, rel, { now }) }));
+    const hits = contentRules.map(r => ({ r, hs: r.scan(e.text, rel, { now: nowValue }) }));
     // 签名链接里的 AccessKeyId 只按「签名链接」报一次，不再按「密钥」重复报。
     const urlSpans = (hits.find(x => x.r.id === 'comp.signed-urls') || { hs: [] }).hs.map(h => [h.index, h.index + h.length]);
     for (const { r, hs } of hits) {
@@ -226,8 +231,11 @@ export function scanRepository({ root = REPO_ROOT, staged = false, only = null, 
 
   // 8) 允许清单
   const list = loadAllowlist(allowlistPath && path.resolve(root, allowlistPath));
+  if (list.missing && allowlistPath && allowlistPath !== DEFAULT_ALLOWLIST) {
+    throw new EnvError(`找不到允许清单：${allowlistPath}`, '检查允许清单路径，或传入 allowlistPath: null 不用允许清单');
+  }
   const problems = list.problems.map(p => ({ rule: ALLOWLIST.id, level: p.level, zone: 'tree', blocking: p.level === 'error', file: allowlistPath, line: null, message: p.message, hint: p.hint }));
-  const { kept, suppressed, unused, expired } = applyAllowlist(findings, list, now, { strict });
+  const { kept, suppressed, unused, expired } = applyAllowlist(findings, list, nowValue, { strict });
   for (const e of expired) problems.push({ rule: ALLOWLIST.id, level: 'error', zone: 'tree', blocking: true, file: allowlistPath, line: null,
     message: `允许清单第 ${e.index + 1} 条（${e.rule} ${e.path}）已于 ${e.expires} 过期，豁免失效`, hint: '问题修好了就删掉这条；还需要豁免就重新判定并改 expires' });
   // 「没有匹配的发现」只在全量扫描时有意义：只跑部分规则或只扫暂存区时，条目没匹配上是正常的

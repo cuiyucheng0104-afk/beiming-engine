@@ -4,14 +4,23 @@
 //       打印要写进 mp4 comment 的隐式标识与对应的 ffmpeg 参数（只打印，不写文件）
 //   node tools/compliance/aigc.mjs check <成片.mp4>…        核对成片的 comment 里有合规的隐式标识（只读，调用 ffprobe）
 //   node tools/compliance/aigc.mjs plates [<plates.json>…]  逐张列出底板的 C2PA 与来源记录（默认 assets/plates/plates.json）
-// 退出码（附录 C1）：0 通过；4 有成片缺隐式标识或标识不合规；2 用法错误；3 找不到 ffprobe 或文件；1 工具自身出错。
+// 退出码（附录 C1）：0 通过；4 有成片缺隐式标识或标识不合规；2 用法错误；3 找不到 ffprobe 或文件；124 ffprobe 超时；1 工具自身出错。
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
 import fs from 'node:fs';
 import path from 'node:path';
-import { EXIT, parseCli, runMain, wantsHelp, UsageError, EnvError } from './lib/cli.mjs';
+import { EXIT, parseCli, runMain, wantsHelp, UsageError, EnvError, FailError } from './lib/cli.mjs';
+import { exitCodeFor } from '../lib/cli.mjs';
 import { REPO_ROOT } from './lib/scan.mjs';
 import { EXPLICIT, implicitLabel, ffmpegMetadataArgs, parseImplicitLabel, readMp4Comment, platesProvenance } from './lib/aigc.mjs';
+
+class TimeoutError extends FailError {
+  constructor(message, hint = '', code = 'timeout.ffprobe') {
+    super(message, hint);
+    this.code = code;
+    this.exitCode = exitCodeFor(code);
+  }
+}
 
 const HELP = `北冥仓库 · AI 生成内容标识（D11，规范见 docs/rights/aigc.md）
 用法：
@@ -31,7 +40,7 @@ const HELP = `北冥仓库 · AI 生成内容标识（D11，规范见 docs/right
   --json               输出附录 C2 的 JSON 信封
   -h, --help           显示本帮助
 环境变量：FFPROBE 指定 ffprobe 路径（默认在 PATH 里找）。
-退出码：0 通过；4 有成片缺标识或标识不合规；2 用法错误；3 找不到 ffprobe 或文件；1 工具自身出错。
+退出码：0 通过；4 有成片缺标识或标识不合规；2 用法错误；3 找不到 ffprobe 或文件；124 ffprobe 超时；1 工具自身出错。
 显式标识的固定文字：${Object.values(EXPLICIT).join('、')}（片尾与作品说明里写）。`;
 
 const argv = process.argv.slice(2);
@@ -69,6 +78,7 @@ await runMain('compliance.aigc', async () => {
       const r = readMp4Comment(f);
       if (r.error && r.error.code === 'env') throw new EnvError(r.error.message, '安装 FFmpeg 7 以上（带 ffprobe），或用 FFPROBE 环境变量指向它；见 npm run env:doctor');
       if (r.error && r.error.code === 'missing') throw new EnvError(r.error.message, '检查路径；成片在 films/<名>/out/<run-id>/ 下');
+      if (r.error && r.error.code === 'timeout') throw new TimeoutError(r.error.message, '确认成片未损坏或未卡在慢速存储后重跑，或用 FFPROBE 环境变量指定其他 ffprobe');
       if (r.error) { items.push({ file: f, ok: false, problems: [r.error.message] }); continue; }
       const p = parseImplicitLabel(r.comment);
       items.push({ file: f, ok: p.ok, label: p.label, statement: p.statement, problems: p.problems });
