@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { atomicWrite, checkJobId, checkKeep, locateOwned, openWorkspace, processIsAlive, readText, safePath } from './workspace.mjs';
+import { atomicWrite, checkJobId, checkKeep, locateOwned, openWorkspace, processIsAlive, readText, retrySharing, safePath } from './workspace.mjs';
 import { appendSettlement, isPlainObject, measureDiskBytes, prepareSettlement, quoteFromDraft, readJobLedger, summarizeJobLedger, withFileLock } from './ledger.mjs';
 import { defaultScheduler } from './scheduler.mjs';
 
@@ -47,6 +47,34 @@ function nextAttempt(job) {
   delete job.result;
   delete job.error;
   addEvent(job, 'queued');
+}
+
+// 撤回自己的领取标记。不「核对内容再按路径删」：两步之间作业目录可能被轮换，原路径上已是别人的同名标记。
+// 先改名成同目录下的临时名再读：是自己的凭据才删；不是就用硬链接放回原名，再到轮换后的兄弟目录里找自己的。
+function releaseClaim(file, token) {
+  for (let tries = 0; tries < 8; tries += 1) {
+    const mine = locateOwned(file, candidate => readText(candidate) === token);
+    if (!mine) return;
+    const tomb = path.join(path.dirname(mine), `.claim-tomb-${randomUUID()}`);
+    try {
+      retrySharing(mine, () => fs.renameSync(mine, tomb));
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue;
+      throw error;
+    }
+    if (readText(tomb) === token) {
+      retrySharing(tomb, () => fs.unlinkSync(tomb));
+      return;
+    }
+    try {
+      fs.linkSync(tomb, mine);
+    } catch (error) {
+      // 放回时原名上又有了第三个人的标记：什么也不删，临时名留在目录里供人查
+      throw new Error(`撤回领取标记时撞上别人的同名标记，原文件留在 ${path.basename(tomb)}。`, { cause: error });
+    }
+    retrySharing(tomb, () => fs.unlinkSync(tomb));
+  }
+  throw new Error('撤回领取标记时作业目录反复被轮换。');
 }
 
 function message(error) {
@@ -210,16 +238,16 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         lastDir = path.dirname(found);
         return path.join(lastDir, 'job.json');
       };
+      const rollback = () => releaseClaim(path.join(lastDir, ownerName), token);
       try {
         if (readLockedJob(job.id, locked).events.length !== job.events.length) {
           throw new Error('作业状态已在磁盘上更新。');
         }
       } catch (error) {
-        const mine = locateOwned(path.join(lastDir, ownerName), candidate => readText(candidate) === token);
-        if (mine) fs.rmSync(mine, { force: true });
+        rollback();
         throw error;
       }
-      return { token, resolveFile, currentDir: () => path.dirname(resolveFile()) };
+      return { token, resolveFile, currentDir: () => path.dirname(resolveFile()), rollback };
     }
   }
 
@@ -248,6 +276,20 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         }
       }
       if (!rotated && locked() === baseFile) return pid;
+    }
+  }
+
+  // 领取之后的步骤出错：在同一把作业锁里撤回自己的领取标记再抛，作业在本进程里照样能再运行、取消或重放。
+  function afterClaim(gen, run) {
+    try {
+      return run();
+    } catch (error) {
+      try {
+        gen.rollback();
+      } catch (rollbackError) {
+        throw new AggregateError([error, rollbackError], `${message(error)}；撤回领取标记也失败：${message(rollbackError)}`);
+      }
+      throw error;
     }
   }
 
@@ -457,9 +499,11 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         late();
         const nextGen = withGenLock(currentGen, locked => {
           const claimedNext = claimUnderLock(job, job.attempt + 1, locked);
-          nextAttempt(job);
-          saveUnderLock(job, locked);
-          return claimedNext;
+          return afterClaim(claimedNext, () => {
+            nextAttempt(job);
+            saveUnderLock(job, locked);
+            return claimedNext;
+          });
         });
         const activeEntry = active.get(currentGen.token);
         if (activeEntry) {
@@ -638,18 +682,20 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
       }
       if (!terminal.has(job.status) && (pid === undefined || processIsAlive(pid))) throw new Error('作业仍由执行进程领取。');
       const gen = claimUnderLock(job, job.attempt + 1, locked);
-      if (job.status === 'running') {
-        for (const step of job.steps.filter(step => step.attempt === job.attempt && !step.endEvent)) {
-          step.status = 'stopped';
-          step.endEvent = addEvent(job, 'step-end', { name: step.name, status: 'stopped' });
+      return afterClaim(gen, () => {
+        if (job.status === 'running') {
+          for (const step of job.steps.filter(step => step.attempt === job.attempt && !step.endEvent)) {
+            step.status = 'stopped';
+            step.endEvent = addEvent(job, 'step-end', { name: step.name, status: 'stopped' });
+          }
+          finishLocked(job, 'stopped', { reason: 'interrupted' }, undefined, locked);
+        } else if (job.status === 'queued') {
+          finishLocked(job, 'canceled', { reason: 'interrupted' }, undefined, locked);
         }
-        finishLocked(job, 'stopped', { reason: 'interrupted' }, undefined, locked);
-      } else if (job.status === 'queued') {
-        finishLocked(job, 'canceled', { reason: 'interrupted' }, undefined, locked);
-      }
-      nextAttempt(job);
-      saveUnderLock(job, locked);
-      return { job, handler, gen };
+        nextAttempt(job);
+        saveUnderLock(job, locked);
+        return { job, handler, gen };
+      });
     });
     return launch(claimed.job, claimed.handler, claimed.gen);
   }
@@ -666,8 +712,8 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
       if (runningEntry) return { runningEntry };
       if (job.status === 'canceled') return { job };
       if (job.status !== 'queued') throw new Error('当前作业状态不能取消。');
-      claimUnderLock(job, job.attempt, locked);
-      finishLocked(job, 'canceled', { reason: 'canceled' }, undefined, locked);
+      const gen = claimUnderLock(job, job.attempt, locked);
+      afterClaim(gen, () => finishLocked(job, 'canceled', { reason: 'canceled' }, undefined, locked));
       return { job };
     });
     if (canceled.runningEntry) {
