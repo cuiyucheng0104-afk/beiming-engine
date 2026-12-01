@@ -80,7 +80,7 @@
 - **落盘什么**：终态事件上写 `pendingSettlement: { key, version, wallMs, diskBytes?, recover?, received?, executorRunning? }`。`key` 是这次待补账的 UUID，补账只认它；`version` 每次更新加一；`wallMs`、`diskBytes` 是收尾那一刻队列自己的实测（崩溃后重放时 `wallMs` 取已落盘步骤的耗时之和）；`recover` 取执行器交回的，没有就取这一轮 `running` 事件上登记的。账本里这一轮不写任何行，零用量的行也不写。
 - **谁来补、补到哪个目录**：本进程里晚到的回报沿这一轮的领取凭据（领取标记里的 UUID）找回作业目录，作业目录被改名轮换、原路径上已是同名的替换作业时，照样补到原来那个作业上；任何进程里，`reconcileLedger()`（`readLedger`、`summarizeLedger`、`replay`、`quoteJobFromDraft` 都会先调它）对每个待补账的事件调该执行器的 `recoverCost(recover)`。两条路都在作业锁里重读 `job.json`，按 `key` 与轮次找到事件才动，替换作业即使也有同轮次的待补账也不会串账。
 - **只补一次**：事件还是待补账才写 `settlement`、删掉 `pendingSettlement`、标 `lateSettled: true`，然后照常 `appendSettlement`；账本按 `(jobId, attempt)` 去重。
-- **回报留到补上为止**：本进程收到的回报在内存里保留，补账失败（等锁超时、`job.json` 暂时读不了）按 1 秒起、翻倍到 60 秒封顶的间隔重试，直到写进 `job.json` 为止；写进之后账本追加失败的，由读账时按事件上的 `settlement` 补行（原有机制）。
+- **回报留到补上为止**：本进程收到的回报在内存里保留，补账失败（等锁超时、`job.json` 暂时读不了）按 1 秒起、翻倍到 60 秒封顶的间隔重试，直到写进 `job.json` 为止（重试只在本进程活着时进行，进程退出前没写进的回报只能靠落盘的 `recover` 事后找回）；宽限期之后执行器才调 `registerRecovery` 登记的标识，直接写进这一轮的 `pendingSettlement.recover`；写进之后账本追加失败的，由读账时按事件上的 `settlement` 补行（原有机制）。
 - **旧副本不覆盖新内容**：每次写 `job.json` 之前先读盘上的那一份，同一个事件盘上已结算就用盘上的；都还待补账就取 `version` 大的那一份。手里的旧副本只补它缺的内容，不会把刚写进去的找回标识、已收到的用量或补上的账改回去。
 - **重启后怎么接上**：待补账的状态、`recover`、`received` 都在 `job.json` 里；新进程用同一个执行器（带 `recoverCost`）打开队列，读账时就会补上。`recover` 里没有运行记录路径和运行编号的（命令行中断信封里什么也没带、执行函数挂死也没告知），只有原进程能补，原进程退出后它一直留在 `job.json` 里，作为「这一轮用量未知」的记录，不会被当成零；`received` 里有已收到的部分用量可查。
 - **汇总看得见**：`queue.summarizeLedger()` 在账本合计之外报 `pendingSettlements`（待补账的轮次数）和 `complete`（为 0 时才是 `true`）；`complete: false` 时各项合计只是已结算部分，不是这些作业的全部用量。

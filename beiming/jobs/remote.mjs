@@ -28,6 +28,10 @@ const MAX_STDERR_CHARS = 2 * 1024 * 1024;
 const KILL_GRACE_MS = 300;
 // 停下之后给执行器回报用量的时间：命令行收到中断要经 SSH 通知工作站、等运行记录写完再取回本机，要几秒到十几秒。
 export const REPORT_GRACE_MS = 30_000;
+// 命令行正常退出后等管道关闭的上限（重负载下读完缓冲要时间）；到点还没关就主动销毁，留下的后代不再拖住派发。
+const PIPE_DRAIN_MS = 5_000;
+// Windows 上 taskkill 的时限：超时按没清理成回报，不让停止一直挂着。
+const KILL_CONFIRM_MS = 10_000;
 
 function codedError(code, message, details = {}, ErrorCtor = Error) {
   return Object.assign(new ErrorCtor(message), { code }, details);
@@ -553,7 +557,7 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGrac
         cleanup = 'unconfirmed';
         return;
       }
-      const killed = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      const killed = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: KILL_CONFIRM_MS });
       if (killed.error || killed.status !== 0) {
         cleanup = 'unconfirmed';
         try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
@@ -577,7 +581,7 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGrac
       });
     };
     // 首领退出后等管道排空；还有人拿着管道（脱离进程组的后代）就主动销毁，不让调用方一直等 close。
-    const drain = () => later(KILL_GRACE_MS, () => {
+    const drain = ms => later(ms, () => {
       if (settled) return;
       cleanup = cleanup === 'complete' ? 'incomplete' : cleanup;
       child.stdout.destroy();
@@ -587,7 +591,11 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGrac
     const stop = reason => {
       if (stopped || settled) return;
       stopped = reason;
-      if (exited) return;
+      if (exited) {
+        if (posix) signalTree('SIGKILL');
+        drain(KILL_GRACE_MS);
+        return;
+      }
       if (!posix) {
         signalTree();
         return;
@@ -613,9 +621,10 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGrac
     });
     child.on('exit', () => {
       exited = true;
-      // 首领退出后组里剩下的都是这次起的后代，补一次 SIGKILL，免得它们拿着管道。
-      if (posix) signalTree('SIGKILL');
-      drain();
+      // 停止路径上首领退出后，组里剩下的都是这次起的后代，补一次 SIGKILL，免得它们拿着管道。
+      // 正常退出不补发：最常见的路径上不去碰组号复用的窗口，留下的后代拿着管道就在排空上限后销毁管道。
+      if (posix && stopped) signalTree('SIGKILL');
+      drain(stopped ? KILL_GRACE_MS : PIPE_DRAIN_MS);
     });
     child.on('close', () => finish());
   });
@@ -623,7 +632,7 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGrac
 
 // 注入的执行函数：timeoutMs 与外部中止都转成它收到的中止信号，之后最多再等 reportGraceMs。
 // 交回 { stopped, raw } / { stopped, error }；宽限期内没返回交回 { stopped, pending }（pending 是它最终的结局）。
-async function runInjected(runner, plan, { signal, timeoutMs, reportGraceMs }) {
+async function runInjected(runner, plan, { signal, timeoutMs, reportGraceMs, onRunRecord }) {
   const inner = new AbortController();
   let stopped = null;
   let onStop;
@@ -641,7 +650,7 @@ async function runInjected(runner, plan, { signal, timeoutMs, reportGraceMs }) {
   if (signal?.aborted) stop('aborted');
   if (timeoutMs !== undefined) timers.push(setTimeout(() => stop('timeout'), timeoutMs));
   const settledOutcome = Promise.resolve()
-    .then(() => runner(plan, { signal: inner.signal }))
+    .then(() => runner(plan, { signal: inner.signal, onRunRecord }))
     .then(raw => ({ raw }), error => ({ error }));
   try {
     let outcome = await Promise.race([settledOutcome, stopEvent.then(() => null)]);
@@ -658,38 +667,109 @@ async function runInjected(runner, plan, { signal, timeoutMs, reportGraceMs }) {
 
 const RECOVER_KIND = 'remote-run-record';
 
-// 读运行记录：读不到（还没取回、正写一半）交回 undefined，之后可能读得到；提交号或 runId 对不上交回 null，那不是这一轮的记录。
-function readRunRecord(file, commit) {
+// 读运行记录：读不到（还没取回、正写一半）交回 undefined，之后可能读得到；提交号或运行编号对不上交回 null，那不是这一轮的记录。
+// 停止路径与事后找回都要求知道预期的运行编号：同一提交重跑、复用了同一个记录路径时，文件可能还是上一轮的。
+function readRunRecord(file, commit, runId) {
   let parsed;
   try {
     parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch {
     return undefined;
   }
-  return checkRunRecord(parsed, commit) ? parsed : null;
+  return checkRunRecord(parsed, commit, runId) ? parsed : null;
 }
 
-function checkRunRecord(record, commit) {
-  return isPlainObject(record) && record.sha === commit &&
-    (record.runId === undefined || isValidRunIdForCommit(record.runId, commit));
+function checkRunRecord(record, commit, runId) {
+  return isPlainObject(record) && record.sha === commit && typeof runId === 'string' && record.runId === runId &&
+    isValidRunIdForCommit(runId, commit);
 }
 
-// 停下之后的回报：信封指向的运行记录读得到就从它取用量；路径知道、文件还读不到就交回找回标识，由队列标成待补账。
-function stoppedReport(raw, { commit, cwd, elapsedMs, baseCost }) {
+function hasWallSource(manifest) {
+  return [manifest?.wallSeconds, manifest?.timing?.total, manifest?.envelope?.cost?.wallMs]
+    .some(value => typeof value === 'number' && Number.isFinite(value) && value >= 0);
+}
+
+// 从运行记录取用量；记录里没有墙钟就不写 wallMs，由队列收尾时的实测补上。
+function costFromRecord(manifest, elapsedMs) {
+  const cost = extractRemoteCost(null, manifest, null, elapsedMs, undefined);
+  if (elapsedMs === undefined && !hasWallSource(manifest)) delete cost.wallMs;
+  return cost;
+}
+
+const reportedRunId = (raw, envelope) =>
+  [raw?.runId, raw?.remote?.runId, envelope?.runId, envelope?.remote?.runId].find(value => typeof value === 'string');
+
+// 停下之后的回报（交给队列的形状）：{ cost } 是最终数；{ recover, received? } 是待补账，received 是已收到的部分用量。
+// 运行记录读得到且运行编号对得上才算最终数；信封或返回值里有成本、又没有运行记录可等时，成本就是最终数；什么都没有时待补账，绝不记零。
+function stoppedReport(raw, { commit, cwd, elapsedMs, baseCost, recovery }) {
   const obj = isPlainObject(raw) ? raw : null;
   const envelope = typeof obj?.stdout === 'string' ? parseJsonEnvelope(obj.stdout) : obj;
-  let manifest = checkRunRecord(obj?.manifest, commit) ? obj.manifest : null;
+  const runId = reportedRunId(obj, envelope) ?? recovery.current().runId ?? undefined;
   const rawPath = obj?.manifestPath ?? obj?.runJson ?? envelope?.runJson ?? null;
-  if (!manifest && obj?.manifest === undefined && typeof rawPath === 'string' && rawPath) {
-    const manifestPath = path.resolve(cwd, rawPath);
-    manifest = readRunRecord(manifestPath, commit);
-    if (manifest === undefined) return { recover: { kind: RECOVER_KIND, manifestPath, commit, elapsedMs } };
+  const manifestPath = typeof rawPath === 'string' && rawPath ? path.resolve(cwd, rawPath) : undefined;
+  recovery.update({ runId, manifestPath });
+  const sources = [obj?.cost, envelope?.cost, baseCost].filter(isPlainObject);
+  const received = sources.length > 0 ? extractRemoteCost(obj, null, envelope, elapsedMs, baseCost) : undefined;
+  // 随回报一起交回的运行记录对象就是这一次的，按它自己的运行编号核对提交号前缀
+  if (isPlainObject(obj?.manifest) && checkRunRecord(obj.manifest, commit, runId ?? obj.manifest.runId)) {
+    return { cost: extractRemoteCost(obj, obj.manifest, envelope, elapsedMs, baseCost) };
   }
-  return { cost: extractRemoteCost(obj, manifest, envelope, elapsedMs, baseCost) };
+  if (manifestPath) {
+    const manifest = readRunRecord(manifestPath, commit, runId);
+    if (manifest) return { cost: extractRemoteCost(obj, manifest, envelope, elapsedMs, baseCost) };
+    return { recover: recovery.current(), ...(received && { received }) };
+  }
+  if (received) return { cost: received };
+  return { recover: recovery.current() };
 }
 
 function pendingOrCost(report) {
-  return report.recover ? { costPending: { recover: report.recover } } : { cost: report.cost };
+  if (report.cost) return { cost: report.cost };
+  return { costPending: { recover: report.recover, ...(report.received && { received: report.received }) }, ...(report.late && { lateCost: report.late }) };
+}
+
+// 本轮的找回标识：派发开始时就交给队列落盘，知道了运行编号、运行记录路径再更新。
+function createRecovery(plan, onRecover) {
+  let current = { kind: RECOVER_KIND, machine: plan.machine, commit: plan.commit, runId: null, manifestPath: null };
+  const publish = () => {
+    try {
+      onRecover?.({ ...current });
+    } catch {} // 落盘失败不挡派发：停下时同一份标识还会随待补账交回
+  };
+  return {
+    current: () => ({ ...current }),
+    start: publish,
+    update({ runId, manifestPath } = {}) {
+      const next = { ...current };
+      if (typeof runId === 'string' && isValidRunIdForCommit(runId, plan.commit)) next.runId = runId;
+      if (typeof manifestPath === 'string' && path.isAbsolute(manifestPath)) next.manifestPath = manifestPath;
+      if (next.runId === current.runId && next.manifestPath === current.manifestPath) return;
+      current = next;
+      publish();
+    },
+  };
+}
+
+// 执行函数抛出的错误换成队列的回报形状：带 cost 就是最终数；带 costPending 连同 lateCost 一起接着等；都没有就待补账。
+function errorReport(error, recovery) {
+  if (isPlainObject(error?.cost)) return { cost: error.cost };
+  if (isPlainObject(error?.costPending)) {
+    return {
+      recover: error.costPending.recover ?? recovery.current(),
+      ...(isPlainObject(error.costPending.received) && { received: error.costPending.received }),
+      ...(error.lateCost !== undefined && { late: error.lateCost }),
+    };
+  }
+  return { recover: recovery.current() };
+}
+
+function attachPending(error, report) {
+  const details = pendingOrCost(report);
+  if (error !== null && typeof error === 'object') {
+    delete error.cost;
+    return Object.assign(error, details);
+  }
+  return Object.assign(new Error(String(error)), details);
 }
 
 function stopError(stopped, details) {
@@ -807,6 +887,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
     artifactRoot: artifactRootOverride,
     cost: baseCost,
     reportGraceMs = REPORT_GRACE_MS,
+    onRecover,
   } = options;
 
   checkBoolean(verify, 'verify');
@@ -819,6 +900,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
   if (!Number.isSafeInteger(reportGraceMs) || reportGraceMs < 1 || reportGraceMs > 2147483647) {
     throw badArgument('reportGraceMs 必须是正整数毫秒。');
   }
+  if (onRecover !== undefined && typeof onRecover !== 'function') throw badArgument('onRecover 必须是函数。');
 
   const resolvedCliPath = cliOverride ?? plan.cliPath;
   if (!runner && !resolvedCliPath) {
@@ -827,23 +909,31 @@ export async function dispatchRemoteJob(spec, options = {}) {
   signal?.throwIfAborted();
 
   const startedAt = performance.now();
+  const recovery = createRecovery(plan, onRecover);
+  recovery.start();
+  const contextAt = () => ({ commit: plan.commit, cwd, elapsedMs: Math.max(0, performance.now() - startedAt), baseCost, recovery });
   let raw;
   let stopped = null;
   if (runner) {
-    const ran = await runInjected(runner, plan, { signal, timeoutMs, reportGraceMs });
+    const onRunRecord = record => recovery.update({
+      runId: record?.runId,
+      manifestPath: typeof record?.manifestPath === 'string' ? path.resolve(cwd, record.manifestPath) : undefined,
+    });
+    const ran = await runInjected(runner, plan, { signal, timeoutMs, reportGraceMs, onRunRecord });
     stopped = ran.stopped;
     if (ran.pending) {
       // 宽限期内没回报：交给队列标成待补账；执行函数最终的结局到了再由 lateCost 补上（只在本进程有效）。
-      const lateCost = ran.pending.then(outcome => {
-        const ctx = { commit: plan.commit, cwd, elapsedMs: Math.max(0, performance.now() - startedAt), baseCost };
-        if (outcome.error === undefined) return stoppedReport(outcome.raw, ctx);
-        const { error } = outcome;
-        if (isPlainObject(error?.costPending)) return error.costPending.recover ? { recover: error.costPending.recover } : undefined;
-        return { cost: isPlainObject(error?.cost) ? error.cost : extractRemoteCost(null, null, null, ctx.elapsedMs, baseCost) };
-      }).catch(() => undefined);
-      throw stopError(stopped, { costPending: {}, lateCost });
+      // lateCost 兑现也表示执行函数已经结束，队列据此交还执行权。
+      const lateCost = ran.pending.then(outcome => (outcome.error === undefined
+        ? stoppedReport(outcome.raw, contextAt())
+        : errorReport(outcome.error, recovery))).catch(() => ({ recover: recovery.current() }));
+      throw stopError(stopped, { costPending: { recover: recovery.current() }, lateCost });
     }
-    if (ran.error !== undefined) throw ran.error;
+    if (ran.error !== undefined) {
+      if (!stopped) throw ran.error;
+      // 停下之后抛的错：带着用量就照用；什么都没带也不记零，按待补账交回
+      throw attachPending(ran.error, errorReport(ran.error, recovery));
+    }
     raw = ran.raw;
   } else {
     raw = await spawnRemoteCli(resolvedCliPath, plan.args, { cwd, env, signal, timeoutMs, reportGraceMs });
@@ -852,7 +942,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
   const elapsedMs = Math.max(0, performance.now() - startedAt);
   const cleanup = typeof raw?.cleanup === 'string' && raw.cleanup !== 'complete' ? { cleanup: raw.cleanup } : {};
   // 中止或超时之后的「成功」不算数：退出码 0、执行函数正常返回也判已取消或已超时，用量照带。
-  const reportContext = { commit: plan.commit, cwd, elapsedMs, baseCost };
+  const reportContext = { commit: plan.commit, cwd, elapsedMs, baseCost, recovery };
   if (stopped) throw stopError(stopped, { ...pendingOrCost(stoppedReport(raw, reportContext)), ...cleanup });
 
   if (!isPlainObject(raw)) {
@@ -1132,7 +1222,7 @@ export function createRemoteJobHandler(options = {}) {
     throw badArgument('createRemoteJobHandler 需要提供 runner 函数或显式的 cliPath。');
   }
 
-  async function remoteJobHandler({ job, signal, step } = {}) {
+  async function remoteJobHandler({ job, signal, step, registerRecovery } = {}) {
     signal?.throwIfAborted();
     if (!isPlainObject(job?.payload)) {
       throw badArgument('远程作业的 payload 必须是普通对象。');
@@ -1166,6 +1256,7 @@ export function createRemoteJobHandler(options = {}) {
       verify,
       artifactRoot,
       ...(reportGraceMs !== undefined && { reportGraceMs }),
+      ...(typeof registerRecovery === 'function' && { onRecover: registerRecovery }),
     });
 
     return typeof step === 'function' ? step('remote-dispatch', run) : run();
@@ -1173,11 +1264,12 @@ export function createRemoteJobHandler(options = {}) {
   // 重启后补账：队列把待补账事件里落盘的找回标识交回来，运行记录读得到就交回用量，还读不到交回 undefined。
   remoteJobHandler.recoverCost = recover => {
     if (!isPlainObject(recover) || recover.kind !== RECOVER_KIND || typeof recover.manifestPath !== 'string' ||
-        !path.isAbsolute(recover.manifestPath) || typeof recover.commit !== 'string' || !COMMIT_SHA.test(recover.commit)) {
-      return undefined;
+        !path.isAbsolute(recover.manifestPath) || typeof recover.commit !== 'string' || !COMMIT_SHA.test(recover.commit) ||
+        typeof recover.runId !== 'string') {
+      return undefined; // 不知道运行记录在哪、或不知道该是哪一次运行：找不回，保持待补账
     }
-    const manifest = readRunRecord(recover.manifestPath, recover.commit);
-    return manifest ? extractRemoteCost(null, manifest, null, recover.elapsedMs, undefined) : undefined;
+    const manifest = readRunRecord(recover.manifestPath, recover.commit, recover.runId);
+    return manifest ? costFromRecord(manifest) : undefined;
   };
   return remoteJobHandler;
 }

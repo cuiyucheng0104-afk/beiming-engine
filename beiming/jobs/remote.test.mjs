@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -883,7 +884,7 @@ test('S1b 抢占：执行器收到中止信号后正常返回带用量的运行�
         if (calls > 1) return { ok: true, exitCode: 0, sha: SHA_A, cost: { gpuSeconds: 1 } };
         return new Promise(resolve => {
           begun.mark();
-          signal.addEventListener('abort', () => resolve({ ok: false, exitCode: 130, runJson: manifestPath }), { once: true });
+          signal.addEventListener('abort', () => resolve({ ok: false, exitCode: 130, runJson: manifestPath, runId: SPENT_RUN_ID }), { once: true });
         });
       },
     }),
@@ -968,7 +969,7 @@ function gatedRunner(manifestPath, begun) {
   const runner = async () => {
     begun?.mark();
     await gate;
-    return { ok: false, exitCode: 130, runJson: manifestPath };
+    return { ok: false, exitCode: 130, runJson: manifestPath, runId: SPENT_RUN_ID };
   };
   return { runner, release: () => release() };
 }
@@ -1047,10 +1048,14 @@ test('S5 进程重启后补账：待补账与找回标识落盘，新实例读�
 test('S6 一个实例补账、另一个实例拿着旧副本重放并写盘：补上的账不被覆盖，账本不多不少', async t => {
   const workspace = makeWorkspace(t);
   const dir = makeTempDir(t, 'beiming-race-');
-  const manifestPath = writeSpentManifest(dir);
+  const recordPath = path.join(dir, `${SPENT_RUN_ID}.json`); // 旧执行器停下时运行记录还没取回
   const begun = started();
-  const gated = gatedRunner(manifestPath, begun);
-  const a = loadQueue(workspace.root, { handlers: { remote: createRemoteJobHandler({ runner: gated.runner, reportGraceMs: 50 }) } });
+  const a = loadQueue(workspace.root, { handlers: { remote: createRemoteJobHandler({
+    runner: (plan, { signal }) => new Promise(resolve => {
+      begun.mark();
+      signal.addEventListener('abort', () => resolve({ ok: false, exitCode: 130, runJson: recordPath, runId: SPENT_RUN_ID }), { once: true });
+    }),
+  }) } });
   const job = remoteJob(a);
   const running = a.runJob(job.id);
   await begun.promise;
@@ -1067,8 +1072,8 @@ test('S6 一个实例补账、另一个实例拿着旧副本重放并写盘：�
   } } });
   const replayed = b.replay(job.id); // b 手里的副本：第 1 轮还是待补账
   await secondBegun.promise;
-  gated.release(); // a 补上第 1 轮
-  await until(() => rowsOf(a, job.id).some(row => row.attempt === 1));
+  writeSpentManifest(dir); // 运行记录到了，a 读账时补上第 1 轮
+  assertSpentOnce(a, job.id, 1, 'canceled');
   releaseSecond(); // b 写第 2 轮的终态
   const done = await replayed;
   assert.equal(done.status, 'succeeded');
@@ -1080,4 +1085,320 @@ test('S6 一个实例补账、另一个实例拿着旧副本重放并写盘：�
     assert.equal(rowsOf(queue, job.id).filter(row => row.attempt === 2).length, 1);
     assert.equal(rowsOf(queue, job.id).length, 2);
   }
+});
+
+// ---- 复审第二轮：八处会少记、错记用量或让同一作业重叠执行的路径 ----
+const api = new URL('./index.mjs', import.meta.url).href;
+const OLD_RUN_ID = '20261201-080000-aaaaaaa-0d0d';
+const device = () => new Scheduler({ totalMB: 1000, previewReserveMB: 200, budgetsMB: { final: 800, draft: 600, preview: 200, verify: 100 } });
+const pendingOf = (queue, jobId, attempt) => terminalEvent(queue, jobId, attempt)?.pendingSettlement;
+
+test('P1 真实命令行的中断信封不带用量也不带运行记录：待补账不记零，开跑时登记的找回标识已落盘，汇总看得见', { skip: posixOnly, timeout: 20_000 }, async t => {
+  const workspace = makeWorkspace(t);
+  const dir = makeTempDir(t, 'beiming-bare-int-');
+  const cli = path.join(dir, 'bare-int.mjs');
+  fs.writeFileSync(cli, `
+    process.on('SIGINT', () => {
+      process.stdout.write(JSON.stringify({ schemaVersion: 1, ok: false, exitCode: 130, command: 'remote run', error: { code: 'interrupted', message: '收到 SIGINT，已停止并清理' }, outputs: [], warnings: [] }) + '\\n', () => process.exit(130));
+    });
+    setInterval(() => {}, 10000);
+  `);
+  const queue = loadQueue(workspace.root, { handlers: { remote: createRemoteJobHandler({ cliPath: cli, reportGraceMs: 2000 }) } });
+  const job = remoteJob(queue);
+  const running = queue.runJob(job.id);
+  await until(() => queue.getJob(job.id).events.find(event => event.type === 'running')?.recover);
+  const registered = queue.getJob(job.id).events.find(event => event.type === 'running').recover;
+  assert.equal(registered.kind, 'remote-run-record');
+  assert.equal(registered.commit, SHA_A);
+  assert.equal(registered.machine, 'rtx');
+  await new Promise(resolve => setTimeout(resolve, 200));
+  const done = await queue.cancelJob(job.id);
+  await running;
+  assert.equal(done.status, 'canceled');
+  assert.equal(pendingOf(queue, job.id, 1).recover.commit, SHA_A);
+  assert.equal(rowsOf(queue, job.id).length, 0, '拿不到用量不得记零');
+  const sum = queue.summarizeLedger();
+  assert.equal(sum.pendingSettlements, 1);
+  assert.equal(sum.complete, false);
+});
+
+test('P2 已收到的成本与暂时读不到的运行记录同时到：成本先落盘，运行记录到了补记一次；宽限期后才抛出的晚到用量也接得住', async t => {
+  const workspace = makeWorkspace(t);
+  const dir = makeTempDir(t, 'beiming-received-');
+  const recordPath = path.join(dir, 'later.json');
+  const begun = started();
+  const queue = loadQueue(workspace.root, { handlers: { remote: createRemoteJobHandler({
+    runner: (plan, { signal }) => new Promise(resolve => {
+      begun.mark();
+      signal.addEventListener('abort', () => resolve({ ok: false, exitCode: 130, runJson: recordPath, runId: SPENT_RUN_ID, cost: SPENT }), { once: true });
+    }),
+  }) } });
+  const job = remoteJob(queue);
+  const running = queue.runJob(job.id);
+  await begun.promise;
+  await queue.cancelJob(job.id);
+  await running;
+  const pending = pendingOf(queue, job.id, 1);
+  assert.equal(pending.received.gpuSeconds, 12, '已收到的成本要先落盘');
+  assert.equal(pending.received.tokensByTier.sonnet, 345);
+  assert.equal(rowsOf(queue, job.id).length, 0);
+  writeSpentManifest(dir, 'later.json');
+  assertSpentOnce(queue, job.id, 1, 'canceled');
+
+  // 执行函数过了宽限期才抛出，错误上还挂着后续的回报
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const lateBegun = started();
+  const lateQueue = loadQueue(workspace.root, { handlers: { remote: createRemoteJobHandler({ reportGraceMs: 50, runner: async () => {
+    lateBegun.mark();
+    await gate;
+    throw Object.assign(new Error('晚到'), { costPending: {}, lateCost: Promise.resolve({ cost: SPENT }) });
+  } }) } });
+  const lateJob = remoteJob(lateQueue);
+  const lateRun = lateQueue.runJob(lateJob.id);
+  await lateBegun.promise;
+  await lateQueue.cancelJob(lateJob.id);
+  await lateRun;
+  release();
+  await until(() => rowsOf(lateQueue, lateJob.id).length === 1);
+  assertSpentOnce(lateQueue, lateJob.id, 1, 'canceled');
+});
+
+test('P3 先落盘待补账、后收到找回标识：标识写得进 job.json，重启后据此补记；补账一时写不进会重试', async t => {
+  const workspace = makeWorkspace(t);
+  const dir = makeTempDir(t, 'beiming-late-recover-');
+  const recordPath = path.join(dir, 'arrives-later.json');
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const begun = started();
+  const handlers = runner => ({ remote: createRemoteJobHandler({ reportGraceMs: 50, runner }) });
+  const queue = loadQueue(workspace.root, { handlers: handlers(async () => {
+    begun.mark();
+    await gate;
+    return { ok: false, exitCode: 130, runJson: recordPath, runId: SPENT_RUN_ID };
+  }) });
+  const job = remoteJob(queue);
+  const running = queue.runJob(job.id);
+  await begun.promise;
+  await queue.cancelJob(job.id);
+  await running;
+  release();
+  await until(() => pendingOf(queue, job.id, 1)?.recover?.manifestPath === recordPath);
+  writeSpentManifest(dir, 'arrives-later.json');
+  const restarted = loadQueue(workspace.root, { handlers: handlers(async () => ({})) });
+  assertSpentOnce(restarted, job.id, 1, 'canceled');
+
+  if (process.platform === 'win32' || process.getuid?.() === 0) return; // 改权限让 job.json 读不了：Windows 与 root 下不生效
+  let releasePlain;
+  const plainGate = new Promise(resolve => { releasePlain = resolve; });
+  const plainBegun = started();
+  const retryQueue = loadQueue(workspace.root, { settleGraceMs: 50, handlers: { plain: async () => {
+    plainBegun.mark();
+    await plainGate;
+    return { cost: SPENT };
+  } } });
+  const plain = retryQueue.enqueue({ kind: 'draft', handler: 'plain', rev: 0 });
+  const plainRun = retryQueue.runJob(plain.id);
+  await plainBegun.promise;
+  await retryQueue.cancelJob(plain.id);
+  await plainRun;
+  const file = retryQueue.jobFile(plain.id);
+  fs.chmodSync(file, 0o000);
+  try {
+    releasePlain();
+    await new Promise(resolve => setTimeout(resolve, 300)); // 这一次补账读不了 job.json
+  } finally {
+    fs.chmodSync(file, 0o644);
+  }
+  await until(() => rowsOf(retryQueue, plain.id).length === 1, 8000);
+  assertSpentOnce(retryQueue, plain.id, 1, 'canceled');
+});
+
+test('P4 重跑同一提交复用运行记录路径：旧文件运行编号对不上不采信，保持待补账，本轮的运行记录到了才补记', async t => {
+  const workspace = makeWorkspace(t);
+  const dir = makeTempDir(t, 'beiming-reused-record-');
+  const recordPath = path.join(dir, 'reused.json');
+  fs.writeFileSync(recordPath, JSON.stringify({ ...spentManifest(), runId: OLD_RUN_ID, envelope: { ok: false, exitCode: 130, cost: { gpuSeconds: 99, tokensByTier: { sonnet: 9999 } } } }));
+  const begun = started();
+  const queue = loadQueue(workspace.root, { handlers: { remote: createRemoteJobHandler({
+    runner: (plan, { signal }) => new Promise(resolve => {
+      begun.mark();
+      signal.addEventListener('abort', () => resolve({ ok: false, exitCode: 130, runJson: recordPath, runId: SPENT_RUN_ID }), { once: true });
+    }),
+  }) } });
+  const job = remoteJob(queue);
+  const running = queue.runJob(job.id);
+  await begun.promise;
+  await queue.cancelJob(job.id);
+  await running;
+  assert.ok(pendingOf(queue, job.id, 1), '上一轮的运行记录不得记到这一轮头上');
+  assert.equal(pendingOf(queue, job.id, 1).recover.runId, SPENT_RUN_ID);
+  assert.equal(rowsOf(queue, job.id).length, 0);
+  writeSpentManifest(dir, 'reused.json');
+  assertSpentOnce(queue, job.id, 1, 'canceled');
+});
+
+test('P5 待补账期间作业目录被轮换、原路径上的同名替换作业也在待补账：晚到回报补到原来那个作业上，不串账', async t => {
+  const workspace = makeWorkspace(t);
+  const dir = makeTempDir(t, 'beiming-rotate-');
+  const recordPath = writeSpentManifest(dir);
+  const firstBegun = started();
+  const first = gatedRunner(recordPath, firstBegun);
+  const a = loadQueue(workspace.root, { handlers: { remote: createRemoteJobHandler({ runner: first.runner, reportGraceMs: 50 }) } });
+  const job = remoteJob(a);
+  const running = a.runJob(job.id);
+  await firstBegun.promise;
+  await a.cancelJob(job.id);
+  await running;
+  const jobDir = path.dirname(a.jobFile(job.id));
+  const rotated = `${jobDir}.old`;
+  fs.renameSync(jobDir, rotated);
+
+  const secondBegun = started();
+  const second = gatedRunner(path.join(dir, 'never.json'), secondBegun);
+  const b = loadQueue(workspace.root, { handlers: { remote: createRemoteJobHandler({ runner: second.runner, reportGraceMs: 50 }) } });
+  b.enqueue({ id: job.id, kind: 'draft', handler: 'remote', rev: 0, payload: { machine: 'rtx', commit: SHA_A, command: ['node', 'render.mjs'] } });
+  const replacementRun = b.runJob(job.id);
+  await secondBegun.promise;
+  await b.cancelJob(job.id);
+  await replacementRun;
+  assert.ok(pendingOf(b, job.id, 1));
+
+  first.release();
+  const readRotated = () => JSON.parse(fs.readFileSync(path.join(rotated, 'job.json'), 'utf8'));
+  const settledIn = () => readRotated().events.find(event => event.attempt === 1 && event.type === 'canceled');
+  await until(() => settledIn().settlement);
+  assert.equal(settledIn().settlement.gpuSeconds, 12);
+  assert.equal(settledIn().pendingSettlement, undefined);
+  assert.ok(pendingOf(b, job.id, 1), '替换作业的待补账不得被别人的回报补掉');
+  assert.equal(terminalEvent(b, job.id, 1).settlement, undefined);
+  assertSpentOnce(b, job.id, 1, 'canceled');
+  second.release();
+});
+
+test('P6 进程在终态落盘前崩溃：登记过找回标识的中断轮次重放时待补账，不记零；运行记录到了补记一次', { timeout: 30_000 }, async t => {
+  const workspace = makeWorkspace(t);
+  const dir = makeTempDir(t, 'beiming-crash-');
+  const recordPath = path.join(dir, `${SPENT_RUN_ID}.json`);
+  const queue = loadQueue(workspace.root, { handlers: { remote: createRemoteJobHandler({ runner: async () => ({ ok: true, exitCode: 0, sha: SHA_A, cost: { gpuSeconds: 1 } }) }) } });
+  const job = remoteJob(queue);
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { createRemoteJobHandler, loadQueue } from ${JSON.stringify(api)};
+    const [root, id, runId, manifestPath] = process.argv.slice(1);
+    const queue = loadQueue(root, { handlers: { remote: createRemoteJobHandler({ runner: (plan, { onRunRecord }) => {
+      onRunRecord({ runId, manifestPath });
+      process.exit(0); // 已经在远端花了钱，终态落盘之前进程没了
+    } }) } });
+    await queue.runJob(id);
+  `, workspace.root, job.id, SPENT_RUN_ID, recordPath], { encoding: 'utf8', timeout: 25_000 });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(queue.getJob(job.id).status, 'running');
+  const replayed = await queue.replay(job.id);
+  assert.equal(replayed.status, 'succeeded');
+  assert.equal(terminalEvent(queue, job.id, 1).reason, 'interrupted');
+  assert.equal(pendingOf(queue, job.id, 1).recover.manifestPath, recordPath);
+  assert.equal(rowsOf(queue, job.id).filter(row => row.attempt === 1).length, 0, '中断轮次不得按零记');
+  writeSpentManifest(dir);
+  assertSpentOnce(queue, job.id, 1, 'stopped');
+});
+
+test('P7 工作区里只有待补账轮次时，汇总报出待补账数并标明合计不完整', async t => {
+  const workspace = makeWorkspace(t);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const begun = started();
+  const queue = loadQueue(workspace.root, { settleGraceMs: 50, handlers: { plain: async () => {
+    begun.mark();
+    await gate;
+    return { cost: SPENT };
+  } } });
+  const job = queue.enqueue({ kind: 'draft', handler: 'plain', rev: 0 });
+  const running = queue.runJob(job.id);
+  await begun.promise;
+  await queue.cancelJob(job.id);
+  await running;
+  const before = queue.summarizeLedger();
+  assert.equal(before.count, 0);
+  assert.equal(before.pendingSettlements, 1);
+  assert.equal(before.complete, false);
+  release();
+  await until(() => rowsOf(queue, job.id).length === 1);
+  const after = queue.summarizeLedger();
+  assert.equal(after.pendingSettlements, 0);
+  assert.equal(after.complete, true);
+  assert.equal(after.gpuSeconds, 12);
+  assert.equal(after.totalTokens, 345);
+});
+
+test('P8 宽限期到了旧执行器还在跑：不释放租约、不许重放；旧执行器停下后才开放，新一轮的结果不会被旧轮次覆盖', async t => {
+  const workspace = makeWorkspace(t);
+  const shared = path.join(workspace.root, 'deliver', 'outcome.txt');
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const begun = started();
+  let calls = 0;
+  const handlers = {
+    plain: async ({ job }) => {
+      calls += 1;
+      if (calls === 1) {
+        begun.mark();
+        await gate; // 不理中止信号
+      }
+      fs.mkdirSync(path.dirname(shared), { recursive: true });
+      fs.writeFileSync(shared, `attempt-${job.attempt}`);
+      return { cost: SPENT };
+    },
+    other: () => 'other',
+  };
+  const scheduler = device();
+  const queue = loadQueue(workspace.root, { scheduler, settleGraceMs: 50, handlers });
+  const job = queue.enqueue({ kind: 'draft', handler: 'plain', rev: 0 });
+  const running = queue.runJob(job.id);
+  await begun.promise;
+  assert.equal((await queue.cancelJob(job.id)).status, 'canceled');
+  await running;
+  assert.throws(() => queue.replay(job.id), /仍在运行|仍由本进程/);
+  const peer = loadQueue(workspace.root, { scheduler, handlers });
+  assert.throws(() => peer.replay(job.id), /仍在运行|仍由本进程/);
+  const other = queue.enqueue({ kind: 'draft', handler: 'other', rev: 0 });
+  const otherRun = queue.runJob(other.id);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(queue.getJob(other.id).status, 'queued', '旧执行器没停之前租约不得释放');
+
+  release();
+  assert.equal((await otherRun).status, 'succeeded');
+  await until(() => !terminalEvent(queue, job.id, 1).pendingSettlement);
+  const replayed = await queue.replay(job.id);
+  assert.equal(replayed.attempt, 2);
+  assert.equal(fs.readFileSync(shared, 'utf8'), 'attempt-2');
+  assertSpentOnce(queue, job.id, 1, 'canceled');
+});
+
+test('P9 宽限期之后执行器才登记的找回标识写进待补账，执行器一直不返回（本进程等不到）也能事后补记', async t => {
+  const workspace = makeWorkspace(t);
+  const dir = makeTempDir(t, 'beiming-late-register-');
+  const recordPath = path.join(dir, `${SPENT_RUN_ID}.json`);
+  let announce;
+  const announced = new Promise(resolve => { announce = resolve; });
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  const begun = started();
+  const queue = loadQueue(workspace.root, { scheduler: device(), settleGraceMs: 50, handlers: { remote: async ({ registerRecovery }) => {
+    begun.mark();
+    await announced; // 宽限期过了才知道运行编号和运行记录路径
+    registerRecovery({ kind: 'remote-run-record', machine: 'rtx', commit: SHA_A, runId: SPENT_RUN_ID, manifestPath: recordPath });
+    await gate;
+    return {};
+  } } });
+  const job = remoteJob(queue);
+  const running = queue.runJob(job.id);
+  await begun.promise;
+  await queue.cancelJob(job.id);
+  await running;
+  announce();
+  await until(() => pendingOf(queue, job.id, 1)?.recover?.runId === SPENT_RUN_ID);
+  writeSpentManifest(dir);
+  const restarted = loadQueue(workspace.root, { handlers: { remote: createRemoteJobHandler({ runner: async () => ({}) }) } });
+  assertSpentOnce(restarted, job.id, 1, 'canceled');
 });
