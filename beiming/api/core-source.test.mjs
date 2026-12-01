@@ -23,6 +23,8 @@ import { layerL1, readIndex, renderPlan, shotSources, sourcePool } from './pipel
 import { ensureLut, loadCardLibrary, packHashText } from './runtime.mjs';
 import { createStore } from './store.mjs';
 import { createWork } from './work.mjs';
+// 有准入时限与收尾的墙钟上界：不和别的测试同时跑，在所有并发测试之后单独跑（tools/run-tests.mjs 的串行阶段）
+export const BEIMING_TEST_SERIAL = '准入时限与收尾的墙钟上界';
 
 const E2E = process.env.BEIMING_CHASSIS_E2E === '1';
 const SIZE = [64, 36], SPP = 8, SEED = 7;
