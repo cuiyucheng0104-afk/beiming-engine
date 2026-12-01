@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createRemoteJobHandler, loadQueue, openWorkspace, Scheduler } from './index.mjs';
+import { processRecordAlive } from './workspace.mjs';
 
 const api = new URL('./index.mjs', import.meta.url).href;
 const SHA_A = 'a'.repeat(40);
@@ -88,14 +89,8 @@ const terminalEvent = (queue, jobId, attempt) =>
   queue.getJob(jobId).events.find(event => event.attempt === attempt && TERMINAL.includes(event.type));
 const pendingOf = (queue, jobId, attempt) => terminalEvent(queue, jobId, attempt)?.pendingSettlement;
 
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
-  }
-}
+// 与队列判活同一口径：被杀了、还没人收尸的僵尸算已停（不带 init 的容器里孤儿僵尸没人回收）。
+const pidAlive = pid => processRecordAlive({ pid });
 
 // 起一个独立进程组里的长命进程，当作「远程命令行还在跑」；测试收尾整组清掉。
 function liveGroup(t) {

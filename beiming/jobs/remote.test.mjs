@@ -14,6 +14,7 @@ import {
   Scheduler,
   verifyRemoteArtifacts,
 } from './index.mjs';
+import { processRecordAlive } from './workspace.mjs';
 
 const SHA_A = 'a'.repeat(40);
 const SHA_B = 'b'.repeat(40);
@@ -706,14 +707,8 @@ const posixOnly = process.platform === 'win32'
   ? '进程组与信号只在 POSIX 上有；Windows 走 taskkill，要在真 Windows 上验'
   : false;
 
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
-  }
-}
+// 与队列判活同一口径：被杀了、还没人收尸的僵尸算已停（不带 init 的容器里孤儿僵尸没人回收）。
+const pidAlive = pid => processRecordAlive({ pid });
 
 async function waitFor(check, ms = 3000) {
   for (const end = performance.now() + ms; performance.now() < end;) {

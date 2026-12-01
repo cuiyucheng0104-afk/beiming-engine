@@ -37,28 +37,69 @@ function hasControlChar(text) {
   return false;
 }
 
-// 进程的起始标记：进程号被复用时它会变，用来认出「同号的已经不是原来那个进程」。拿不到交回 null。
-// Linux 读 /proc/<pid>/stat 的启动时刻字段，macOS 等用 ps -o lstart=，Windows 用进程创建时刻。只做比较，不和当前时刻比。
-export function processStartMark(pid) {
+// 读一个进程的状态与起始标记：交回 { state, mark }，进程不在或读不到交回 null。state 是单个字母（Z 僵尸、X 已死），读不到是 null。
+// Linux 读 /proc/<pid>/stat；macOS 等用 ps -o stat=,lstart=（与取起始标记同一条途径）；Windows 只有创建时刻，没有僵尸的概念。
+function readProcess(pid) {
   if (!Number.isSafeInteger(pid) || pid < 1) return null;
   try {
     if (process.platform === 'linux') {
       const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
       const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-      return fields[19] ? `linux:${fields[19]}` : null;
+      return { state: fields[0] || null, mark: fields[19] ? `linux:${fields[19]}` : null };
     }
-    const probe = process.platform === 'win32'
-      ? spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).StartTime.ToFileTimeUtc()`], { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
-      : spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 10_000 });
-    const mark = probe.status === 0 ? probe.stdout.trim() : '';
-    return mark ? `${process.platform}:${mark}` : null;
+    if (process.platform === 'win32') {
+      const probe = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).StartTime.ToFileTimeUtc()`], { encoding: 'utf8', windowsHide: true, timeout: 10_000 });
+      const mark = probe.status === 0 ? probe.stdout.trim() : '';
+      return mark ? { state: null, mark: `win32:${mark}` } : null;
+    }
+    const probe = spawnSync('ps', ['-o', 'stat=,lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 10_000 });
+    const line = probe.status === 0 ? probe.stdout.trim() : '';
+    if (!line) return null;
+    const [stat, ...rest] = line.split(/\s+/);
+    const lstart = line.slice(line.indexOf(stat) + stat.length).trim();
+    return { state: stat ? stat[0] : null, mark: lstart && rest.length ? `${process.platform}:${lstart}` : null };
   } catch {
     return null;
   }
 }
 
-// 登记过的执行进程（或进程组）还在不在：不在、或同号的进程起始标记对不上（号已被复用），才算「已停」。
-// 进程组：组里还有成员时系统不会把这个号分给新进程，所以组还在、首领已经不在也算还在。拿不到起始标记按「还在」处理。
+// 僵尸（已退出、还没被父进程回收）与已死的进程不会再做任何事，判活时按已停处理：不在乎部署环境有没有替孤儿收尸的 init。
+const finished = info => info?.state === 'Z' || info?.state === 'X';
+
+// 进程组里的成员状态：交回状态字母的数组，列不出来交回 null。
+function groupStates(pgid) {
+  try {
+    if (process.platform === 'linux') {
+      const states = [];
+      for (const name of fs.readdirSync('/proc')) {
+        if (!/^\d+$/.test(name)) continue;
+        let stat;
+        try {
+          stat = fs.readFileSync(`/proc/${name}/stat`, 'utf8');
+        } catch {
+          continue; // 读的途中退出了
+        }
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        if (Number(fields[2]) === pgid) states.push(fields[0]);
+      }
+      return states;
+    }
+    const probe = spawnSync('ps', ['-A', '-o', 'pgid=,stat='], { encoding: 'utf8', timeout: 10_000 });
+    if (probe.status !== 0) return null;
+    return probe.stdout.split('\n').map(line => line.trim().split(/\s+/)).filter(([group]) => Number(group) === pgid).map(([, stat]) => stat?.[0] ?? null);
+  } catch {
+    return null;
+  }
+}
+
+// 进程的起始标记：进程号被复用时它会变，用来认出「同号的已经不是原来那个进程」。拿不到交回 null。只做比较，不和当前时刻比。
+export function processStartMark(pid) {
+  return readProcess(pid)?.mark ?? null;
+}
+
+// 登记过的执行进程（或进程组）还在不在：不在、只剩僵尸或已死、或同号的进程起始标记对不上（号已被复用），才算「已停」。
+// 进程组：组里还有成员时系统不会把这个号分给新进程，所以组还在、首领已经不在也算还在；组里只剩僵尸成员算已停。
+// 拿不到起始标记或状态时按「还在」处理。
 export function processRecordAlive({ pid, group = false, startMark = null } = {}) {
   if (!Number.isSafeInteger(pid) || pid < 1) return false;
   const exists = target => {
@@ -72,12 +113,15 @@ export function processRecordAlive({ pid, group = false, startMark = null } = {}
   };
   if (group && process.platform !== 'win32') {
     if (!exists(-pid)) return false;
-    const mark = processStartMark(pid);
-    return !(mark !== null && startMark && mark !== startMark);
+    const states = groupStates(pid);
+    if (states && states.length > 0 && states.every(state => state === 'Z' || state === 'X')) return false;
+    const leader = readProcess(pid);
+    return !(leader?.mark && startMark && leader.mark !== startMark);
   }
   if (!exists(pid)) return false;
-  const mark = processStartMark(pid);
-  return !(mark !== null && startMark && mark !== startMark);
+  const info = readProcess(pid);
+  if (finished(info)) return false;
+  return !(info?.mark && startMark && info.mark !== startMark);
 }
 
 // ---- 误杀误删的硬性防护：所有发信号、所有删除都只经下面两个入口，结构测试守着没有绕过它们的调用 ----

@@ -5,8 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createRemoteJobHandler, loadQueue, openWorkspace } from './index.mjs';
-import { registerOwnedProcess, removeInside, signalOwnedProcess } from './workspace.mjs';
+import { createRemoteJobHandler, loadQueue, openWorkspace, Scheduler } from './index.mjs';
+import { processRecordAlive, registerOwnedProcess, removeInside, signalOwnedProcess } from './workspace.mjs';
 
 const SHA_A = 'a'.repeat(40);
 const RUN_ID = '20261201-090000-aaaaaaa-0c0c';
@@ -157,4 +157,78 @@ test('回归：作业的取消、超时收尾、进程树清理、归档后同�
   assert.ok(alive(ownGroup.pid), '独立进程组里的旁观进程不得被波及');
   assert.equal(fs.readFileSync(path.join(sideDir, 'keep.txt'), 'utf8'), 'keep', '旁观目录不得被删');
   assert.equal(fs.readFileSync(path.join(otherJobDir, 'keep.bin'), 'utf8'), 'keep', '别的作业的中间产物不得被删');
+});
+
+// 造僵尸：外层 sh 换成不收尸的 sleep；它起的 L 用 perl 自立一个进程组，L 再起一个子进程后换成同样不收尸的 sleep。
+// 杀掉 L 的子进程，它成了 L 名下的僵尸；整组杀掉，L 成了外层名下的僵尸，组里只剩僵尸。
+function zombieFamily(t) {
+  const outer = spawn('sh', ['-c', 'perl -e \'setpgrp(0,0); exec q(sh), q(-c), q(sleep 60 & echo $! >&2; exec sleep 600)\' & echo $!; exec sleep 900'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(() => {
+    for (const target of [-family.leader, family.child]) { try { process.kill(target, 'SIGKILL'); } catch {} }
+    outer.kill('SIGKILL'); // 外层一走，僵尸改认收尸的进程
+  });
+  const family = { outer };
+  const firstLine = stream => new Promise(resolve => {
+    let text = '';
+    stream.on('data', chunk => {
+      text += chunk;
+      if (text.includes('\n')) resolve(Number(text.split('\n')[0]));
+    });
+  });
+  return Promise.all([firstLine(outer.stdout), firstLine(outer.stderr)]).then(([leader, child]) => Object.assign(family, { leader, child }));
+}
+
+const rawProbe = target => {
+  try {
+    process.kill(target, 0);
+    return true;
+  } catch (error) {
+    return error.code !== 'ESRCH';
+  }
+};
+
+test('僵尸不算活着：被杀没人收尸的进程与只剩僵尸成员的进程组都按已停判，租约能释放、重放不被拒', { skip: posix ? false : 'Windows 没有僵尸进程的概念', timeout: 30_000 }, async t => {
+  const family = await zombieFamily(t);
+  // 单个进程：杀掉之后成了僵尸（系统里还查得到这个号），判活按已停
+  process.kill(family.child, 'SIGKILL');
+  for (const end = performance.now() + 3000; performance.now() < end && processRecordAlive({ pid: family.child });) await new Promise(resolve => setTimeout(resolve, 20));
+  // 前提：它真是僵尸（0 号信号还探得到）。Linux 上必然如此；别的系统可能直接查不到，那时只断言判活结果
+  if (process.platform === 'linux') assert.equal(rawProbe(family.child), true, '前提：它是僵尸，0 号信号还探得到');
+  assert.equal(processRecordAlive({ pid: family.child }), false, '僵尸按已停判');
+
+  // 进程组：作业登记了这个组，抢占后组还活着，下一轮被拒、租约不放；整组杀掉只剩僵尸之后，租约释放、重放照常
+  const root = tempDir(t, 'beiming-zombie-');
+  const workspace = openWorkspace(path.join(root, 'ws'));
+  fs.writeFileSync(workspace.resolve('film.json'), JSON.stringify({
+    format: 'film/3.0', id: 'demo', output: { size: [16, 16], fps: '24', frames: 2 },
+    shots: [{ id: 's01', in: 0, out: 2, source: 'three', host: 'page', mode: 'build-script', entry: 'shots/s01.mjs', colorRef: 'scene' }],
+    style: { view: { scene: 'linear', display: 'srgb' } }, predicates: { base: [] }, delivery: { master: 'test' },
+  }));
+  fs.writeFileSync(workspace.resolve('shots/s01.mjs'), 'export const ok = true;\n');
+  workspace.commitRevision(0);
+  let calls = 0;
+  let begun;
+  const started = new Promise(resolve => { begun = resolve; });
+  const scheduler = new Scheduler({ totalMB: 1000, previewReserveMB: 200, budgetsMB: { final: 800, draft: 600, preview: 200, verify: 100 } });
+  const queue = loadQueue(workspace.root, { scheduler, handlers: {
+    draft: ({ signal, registerProcess }) => {
+      calls += 1;
+      if (calls > 1) return { cost: { gpuSeconds: 1 } };
+      registerProcess({ pid: family.leader, group: true });
+      begun();
+      return new Promise(resolve => signal.addEventListener('abort', () => resolve({ cost: { gpuSeconds: 12 } }), { once: true }));
+    },
+    final: () => ({ cost: { gpuSeconds: 1 } }),
+  } });
+  const job = queue.enqueue({ kind: 'draft', handler: 'draft', rev: 0 });
+  const running = queue.runJob(job.id);
+  await started;
+  const final = queue.runJob(queue.enqueue({ kind: 'final', handler: 'final', rev: 0 }).id);
+  assert.equal((await running).status, 'stopped');
+  assert.throws(() => queue.replay(job.id), new RegExp(`${family.leader}`), '组还活着时不许重放');
+  process.kill(-family.leader, 'SIGKILL');
+  assert.equal((await final).status, 'succeeded', '组里只剩僵尸，旧轮次让出租约');
+  if (process.platform === 'linux') assert.equal(rawProbe(-family.leader), true, '前提：组里还有僵尸成员，0 号信号还探得到这个组');
+  assert.equal(processRecordAlive({ pid: family.leader, group: true }), false);
+  assert.equal((await queue.replay(job.id)).attempt, 2, '只剩僵尸时重放不被拒');
 });
