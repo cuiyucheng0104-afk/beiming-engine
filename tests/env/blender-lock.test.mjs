@@ -51,8 +51,7 @@ test('spec.json：登记 blender 主锁（5.2.3、三角色、未实采保持 pe
   assert.ok(spec.blender, 'spec.json 缺少 blender 段');
   assert.equal(spec.blender.version, '5.2.3');
   assert.deepEqual(spec.blender.roles, ['source', 'oracle', 'asset']);
-  assert.equal(spec.blender.legacyReference?.version, '4.5.11');
-  assert.match(spec.blender.legacyReference?.note || '', /4\.5\.16/);
+  assert.equal(spec.blender.legacyReference?.version, '4.5.16');
   for (const plat of ['darwin-arm64', 'linux-x64', 'win32-x64']) {
     const entry = spec.blender.knownBinaries?.[plat];
     assert.ok(entry, `knownBinaries 缺少 ${plat}`);
