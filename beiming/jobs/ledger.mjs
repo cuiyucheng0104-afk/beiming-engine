@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import process from 'node:process';
-import { checkJobId, locateOwned, processIsAlive, retrySharing } from './workspace.mjs';
+import { checkJobId, instancePattern, locateOwned, processIsAlive, retrySharing } from './workspace.mjs';
 
 const FORMAT = 'job-ledger/0.1';
 const TIERS = ['fable', 'opus', 'sonnet', 'haiku', 'other'];
@@ -82,12 +82,27 @@ function checkCosts(row) {
 function checkSettlement(row) {
   checkCosts(row);
   checkJobId(row.jobId);
+  if (row.instance !== undefined && (typeof row.instance !== 'string' || !instancePattern.test(row.instance))) {
+    throw new TypeError('instance 必须是作业实例标识。');
+  }
   positiveCount(row.attempt, 'attempt');
   text(row.kind, 'kind');
   if (row.handler !== undefined) text(row.handler, 'handler');
   if (row.rev !== undefined) count(row.rev, 'rev');
   if (typeof row.gpuKnown !== 'boolean') throw new TypeError('gpuKnown 必须是布尔值。');
   return row;
+}
+
+/**
+ * 两份用量按字段合并：update 里有的字段为准，缺的保留 base 的值；分档 token 逐档合并，update 只覆盖它实际回报的档位。
+ * 已收到的部分用量与后到的运行记录合并、待补账累积已收到的值，都用它。
+ */
+export function mergeUsage(base, update) {
+  const a = isPlainObject(base) ? base : {};
+  const b = isPlainObject(update) ? update : {};
+  const merged = { ...a, ...b };
+  if (isPlainObject(a.tokensByTier) && isPlainObject(b.tokensByTier)) merged.tokensByTier = { ...a.tokensByTier, ...b.tokensByTier };
+  return merged;
 }
 
 /** 工作区常规文件的字节数；顶层 cache/ 是跨作业缓存，不入账。符号链接不跟，目录不存在算 0。 */
@@ -429,6 +444,7 @@ export function prepareSettlement(entry) {
   const tokens = { ...zeroTiers(), ...plain(tokensByTier, 'tokensByTier') };
   return checkSettlement({
     format: FORMAT,
+    ...(entry.instance !== undefined && { instance: entry.instance }),
     jobId: entry.jobId,
     attempt: entry.attempt === undefined ? 1 : entry.attempt,
     kind: entry.kind,
@@ -459,7 +475,9 @@ export function appendSettlement(ledgerPath, settlement, { lockTimeoutMs } = {})
       loaded = load(target);
     } while (locked() !== target); // 读账途中目录被轮换，读到的可能是原路径上新目录的账：认回持锁的那一代重读
     const { content, rows } = loaded;
-    const settled = rows.find(existing => existing.jobId === settlement.jobId && existing.attempt === settlement.attempt);
+    // 去重键带作业实例：同名作业归档重建后的两代各记各的；升级前没有实例的行与没有实例的作业照旧互认
+    const settled = rows.find(existing => existing.instance === settlement.instance &&
+      existing.jobId === settlement.jobId && existing.attempt === settlement.attempt);
     if (settled) return settled;
     const seq = rows.reduce((max, existing) => Math.max(max, existing.seq), 0) + 1;
     if (!Number.isSafeInteger(seq) || seq < 1) throw new RangeError('作业账本序号已达安全整数上限。');
@@ -470,7 +488,7 @@ export function appendSettlement(ledgerPath, settlement, { lockTimeoutMs } = {})
   }, lockTimeoutMs);
 }
 
-/** 同一 (jobId, attempt) 的重复结算交回首次写入的账本行。 */
+/** 同一 (instance, jobId, attempt) 的重复结算交回首次写入的账本行。 */
 export function appendJobLedger(ledgerPath, entry, options) {
   return appendSettlement(ledgerPath, prepareSettlement(entry), options);
 }
