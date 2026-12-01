@@ -145,9 +145,19 @@ export function parseFilm(raw, { dir, file = path.join(dir, 'film.json'), page =
   else audio = { mode: 'none', inferred: true };
   if (audio.path && !fs.existsSync(audio.path)) throw bad(file, [`声音${audio.mode === 'wav' ? '文件' : '脚本'}不存在：${rel(audio.path)}`]);
 
-  const g = raw.gates && typeof raw.gates === 'object' ? raw.gates : {};
-  const gate = k => (['optional', 'skip', 'not-required'].includes(g[k]) ? 'optional' : 'required');
-  const gates = { look: gate('look'), animatic: gate('animatic'), final: 'required' };
+  const GATE_KEYS = ['look', 'animatic', 'final'];
+  if (raw.gates !== undefined) {
+    if (!raw.gates || typeof raw.gates !== 'object' || Array.isArray(raw.gates)) {
+      throw bad(file, ['gates 必须是对象 { look, animatic, final }']);
+    }
+    const gateProblems = [];
+    for (const [k, v] of Object.entries(raw.gates)) {
+      if (!GATE_KEYS.includes(k)) gateProblems.push(`gates.${k} 不认识（闸门只有 ${GATE_KEYS.join(' / ')}）`);
+      else if (v !== 'required') gateProblems.push(`gates.${k} 只能是 "required"，不能在 film.json 里关掉（收到 ${JSON.stringify(v)}）`);
+    }
+    if (gateProblems.length) throw bad(file, gateProblems);
+  }
+  const gates = { look: 'required', animatic: 'required', final: 'required' };
 
   let posterFrame;
   if (isInt(raw.posterFrame)) posterFrame = raw.posterFrame;
