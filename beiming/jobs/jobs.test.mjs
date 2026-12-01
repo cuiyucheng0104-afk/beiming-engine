@@ -968,3 +968,82 @@ test('核心作业运行中且超预留额大预览排队时，预留池内的�
     }
   }
 });
+
+// 领取之后的步骤出错：把 intermediate/<id> 换成符号链接，收尾清理中间产物时就会抛错。
+function breakIntermediate(t, workspace, id) {
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'jobs-outside-'));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  const link = path.join(workspace.root, 'intermediate', id);
+  fs.rmSync(link, { recursive: true, force: true });
+  fs.symlinkSync(outside, link, 'dir');
+  return () => fs.rmSync(link, { force: true });
+}
+
+function exitDuringStep(workspace, id) {
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { loadQueue } from ${JSON.stringify(api)};
+    const [root, id] = process.argv.slice(1);
+    const queue = loadQueue(root, { handlers: { draft: ({ step }) => step('render:s01', () => process.exit(0)) } });
+    await queue.runJob(id);
+  `, workspace.root, id], { encoding: 'utf8', timeout: 25_000 });
+  assert.equal(child.status, 0, child.stderr);
+}
+
+test('Q3 取消排队作业时领取之后出错：撤掉自己的领取标记，修好后照样能取消', async t => {
+  const { workspace, queue, enqueue } = queueFixture(t);
+  const job = enqueue();
+  const repair = breakIntermediate(t, workspace, job.id);
+  assert.throws(() => queue.cancelJob(job.id), { code: 'contract.bad-path' });
+  assert.equal(queue.getJob(job.id).status, 'queued');
+  assert.deepEqual(fs.readdirSync(path.dirname(queue.jobFile(job.id))).filter(name => name.includes('.owner-')), []);
+  repair();
+  assert.equal((await queue.cancelJob(job.id)).status, 'canceled');
+});
+
+test('Q3 重放时领取下一轮之后出错：撤掉自己的领取标记，修好后照样能重放', { timeout: 30_000 }, async t => {
+  const { workspace, queue, enqueue } = queueFixture(t, { handlers: { draft: readInput } });
+  const job = enqueue();
+  exitDuringStep(workspace, job.id);
+  const repair = breakIntermediate(t, workspace, job.id);
+  assert.throws(() => queue.replay(job.id), { code: 'contract.bad-path' });
+  assert.equal(queue.getJob(job.id).attempt, 1);
+  assert.deepEqual(fs.readdirSync(path.dirname(queue.jobFile(job.id))).filter(name => name.startsWith('attempt-2.')), []);
+  repair();
+  const replayed = await queue.replay(job.id);
+  assert.equal(replayed.status, 'succeeded');
+  assert.equal(replayed.attempt, 2);
+});
+
+test('Q4 回滚领取标记时作业目录被轮换、原路径上是别人的同名标记：不误删别人的，自己的照样撤掉', { timeout: 30_000 }, async t => {
+  const { workspace, queue, enqueue } = queueFixture(t, { handlers: { draft: readInput } });
+  const job = enqueue();
+  exitDuringStep(workspace, job.id);
+  breakIntermediate(t, workspace, job.id);
+  const jobDir = path.dirname(queue.jobFile(job.id));
+  const rotated = `${jobDir}-rotated`;
+  const claimName = 'attempt-2.owner-1';
+  const foreign = `${process.pid} someone-else\n`;
+  let rotations = 0;
+  const rotateFirst = (file, run) => {
+    if (rotations === 0 && path.basename(String(file)) === claimName && path.dirname(String(file)) === jobDir) {
+      rotations += 1;
+      original.renameSync(jobDir, rotated);
+      fs.mkdirSync(jobDir);
+      fs.writeFileSync(path.join(jobDir, claimName), foreign);
+    }
+    return run();
+  };
+  const original = { renameSync: fs.renameSync, rmSync: fs.rmSync, unlinkSync: fs.unlinkSync };
+  fs.renameSync = (from, to) => rotateFirst(from, () => original.renameSync(from, to));
+  fs.rmSync = (target, options) => rotateFirst(target, () => original.rmSync(target, options));
+  fs.unlinkSync = target => rotateFirst(target, () => original.unlinkSync(target));
+  try {
+    assert.throws(() => queue.replay(job.id), { code: 'contract.bad-path' });
+  } finally {
+    Object.assign(fs, original);
+  }
+  assert.equal(rotations, 1, '回滚应当碰到领取标记');
+  assert.equal(fs.readFileSync(path.join(jobDir, claimName), 'utf8'), foreign, '别人的领取标记不得被删');
+  assert.deepEqual(fs.readdirSync(rotated).filter(name => name.startsWith('attempt-2.')), [], '自己的领取标记应当撤掉');
+  for (const dir of [jobDir, rotated]) assert.deepEqual(fs.readdirSync(dir).filter(name => name.startsWith('.claim-tomb-')), []);
+});

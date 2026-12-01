@@ -1,4 +1,6 @@
 # 北冥仓库 · 持续集成：每个 PR、每次推 main 都跑；release.yml 打标签发布前整套复用（workflow_call）。
+#   filter         轻量路径分类（仅直接 pull_request 计算三点差异）：纯文档 / 作品站 PR 跳过重型 render / env-smoke / windows-paths，
+#                  保留 check 与 unit (Node 22)；push main、workflow_dispatch、workflow_call（如 release.yml）一律跑全套。
 #   unit           Node 22、Python 3.12，不装浏览器与 FFmpeg：node tools/run-tests.mjs --parallel（= npm test）。
 #                  需要浏览器 / FFmpeg 的测试在这里自己跳过，到 render (tests-*) 里跑。Node 24 的 Linux 全量测试由 render (tests-*)
 #                  两片合起来覆盖（同一台 Ubuntu、同一个 Node 24，只是多了浏览器与 FFmpeg），不再另起一个重复的 unit (Node 24)。
@@ -17,7 +19,7 @@
 # 每个 job 在本机怎么复现、金标准首次采集后怎么提交清单、已知问题与隔离项：见 tests/ci/README.md。
 # 命令一律直接写 node <路径>，不经 npm 脚本（npm 脚本由集成负责人登记，名字变了也不影响 CI）。
 # actions 固定到提交哈希（行尾注释是对应版本，2026-11-10 核对过是各自的最新正式版）；dependabot 每周提更新。
-# 分支保护建议的必需检查：unit (Node 22)、check、smoke-render、windows-paths、env-smoke 三平台（开分支保护是仓库设置，由维护者操作）。
+# 分支保护建议的必需检查：unit (Node 22)、check、smoke-render、env-smoke、windows-paths（开分支保护是仓库设置，由维护者操作）。
 # windows-paths 与 env-smoke 红了就是红，不再有 continue-on-error 吞掉；偶发红灯要找根因修，不加重试。
 name: ci
 
@@ -38,6 +40,11 @@ on:
         type: string
         required: false
         default: '384x208'
+      from_call:
+        description: 内部哨兵（workflow_call 下默认为 true，防止从 PR 复用时跳过全套）
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -58,6 +65,36 @@ env:
   FFMPEG_WIN_SHA256: 7b801cdd3a1a0bb54ae6f572187e68b4ed54f52086cfee133fab2180bfb429fa
 
 jobs:
+  filter:
+    name: filter
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_or_site_only: ${{ steps.classify.outputs.docs_or_site_only }}
+      run_render: ${{ steps.classify.outputs.run_render }}
+    steps:
+      - name: 检出（仅直接 PR 触发时计算三点差异）
+        if: github.event_name == 'pull_request' && !inputs.from_call
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 判定是否纯文档或作品站 PR（非直接 PR 一律跑全套）
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FROM_CALL: ${{ inputs.from_call }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ] || [ "$FROM_CALL" = "true" ] || [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+            echo "docs_or_site_only=false" >> "$GITHUB_OUTPUT"
+            echo "run_render=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null >> "$GITHUB_OUTPUT"
+
   unit:
     name: unit (Node ${{ matrix.node }})
     runs-on: ubuntu-24.04
@@ -161,6 +198,8 @@ jobs:
 
   render:
     name: render (${{ matrix.part }})
+    needs: filter
+    if: needs.filter.outputs.run_render == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -309,21 +348,31 @@ jobs:
   # 汇总：matrix 各路的检查名是 render (tests) / render (smoke)，这里把它们收成一个沿用旧名的 smoke-render
   smoke-render:
     name: smoke-render
-    needs: render
+    needs: [filter, render]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: render 各路都要通过
+      - name: render 各路都要通过（纯文档或作品站 PR 按路径过滤跳过时放行）
         env:
+          FILTER_RESULT: ${{ needs.filter.result }}
+          RUN_RENDER: ${{ needs.filter.outputs.run_render }}
           RENDER_RESULT: ${{ needs.render.result }}
         run: |
-          echo "render: $RENDER_RESULT"
+          set -euo pipefail
+          echo "filter: $FILTER_RESULT, run_render: $RUN_RENDER, render: $RENDER_RESULT"
+          test "$FILTER_RESULT" = success
+          if [ "$RUN_RENDER" = false ] && [ "$RENDER_RESULT" = skipped ]; then
+            echo "纯文档或作品站 PR，已跳过 render（冒烟出片与渲染测试）"
+            exit 0
+          fi
           test "$RENDER_RESULT" = success
 
   # 三平台按锁文件装环境、跑环境自检（tools/env 是环境工作包的入口，还没合入时这两步跳过，job 照样绿）
-  env-smoke:
+  env-smoke-matrix:
     name: env-smoke (${{ matrix.os }})
+    needs: filter
+    if: needs.filter.outputs.run_render == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -393,8 +442,33 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # 汇总：三平台矩阵跳展开前不会报各子检查名，由非矩阵 env-smoke 托底分支保护
+  env-smoke:
+    name: env-smoke
+    needs: [filter, env-smoke-matrix]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: env-smoke 三平台都要通过（纯文档或作品站 PR 按路径过滤跳过时放行）
+        env:
+          FILTER_RESULT: ${{ needs.filter.result }}
+          RUN_RENDER: ${{ needs.filter.outputs.run_render }}
+          ENV_RESULT: ${{ needs.env-smoke-matrix.result }}
+        run: |
+          set -euo pipefail
+          echo "filter: $FILTER_RESULT, run_render: $RUN_RENDER, env-smoke-matrix: $ENV_RESULT"
+          test "$FILTER_RESULT" = success
+          if [ "$RUN_RENDER" = false ] && [ "$ENV_RESULT" = skipped ]; then
+            echo "纯文档或作品站 PR，已跳过 env-smoke 三平台自检"
+            exit 0
+          fi
+          test "$ENV_RESULT" = success
+
   windows-paths:
     name: windows-paths
+    needs: filter
+    if: needs.filter.outputs.run_render == 'true'
     runs-on: windows-2025
     timeout-minutes: 25
     defaults:

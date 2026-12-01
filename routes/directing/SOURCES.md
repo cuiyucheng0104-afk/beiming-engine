@@ -18,6 +18,7 @@
 | 缩写 | 位置 | 上游与固定提交 | 许可 | 许可文件 | 义务 |
 |---|---|---|---|---|---|
 | `$甲` 风格库甲 | `cases/vendor/lemo-opuscar` | lemomo-ai/lemo-opuscar `bebbbe1aa92a3cb4bb6f83500e61b23a17d1aa00` | 代码与文档 MIT，Copyright (c) 2026 LemoLab；示例影片与剧照 CC BY 4.0；示例里的第三方素材各自保留许可；三条配音轨不在 CC BY 4.0 范围内（`$甲/README.md:382-392`） | `cases/vendor/lemo-opuscar/LICENSE`；`cases/licenses/LemoLab-MIT.txt` | 保留许可与署名；改编文档、移植代码都保留派生说明；引用示例画面署名 LemoLab、附仓库链接与许可链接并注明改动；用户用它做的片子不带库方署名与水印（`$甲/AGENTS.md:16`） |
+| `$甲-v2` 风格库甲（2.0+ 考察参考，不入快照） | 不入仓（仅离线考察） | lemomo-ai/lemo-opuscar `439b98af08b04400f8fd8a8dd19cd773c0c96532` | 混合许可（版权人 SecondFirst Pty Ltd, trading as LemoLab；其中 `crayon-world` 贡献作者 `2nd1st`）：文档与提示词 CC BY-NC 4.0、代码 MIT、示例影片与静帧 CC BY 4.0 | 见上游该提交 `LICENSE` 与 `REUSE.toml` | 因上游文档转为 CC BY-NC 4.0，不复制、不翻译、不引入其文档原文、提示词、源码、字体或任何素材；仅独立撰写北冥原生工艺方法论（`craft/styles/`）并如实登记考察参考 |
 | `$乙` 风格库乙 | `cases/vendor/sy-style-100` | xiaoxiong20xx-code/sy-style-100 `e41dee31a5c05dffa12b2f241378e648d2a22df6` | MIT，Copyright (c) 2026 肖雄 XIAOXIONG | `cases/vendor/sy-style-100/LICENSE`（`vol2/LICENSE` 相同）；`cases/licenses/XIAOXIONG-MIT.txt` | 保留版权与许可声明；作者另外请求转载或二次分发时保留作者署名（`$乙/README.md:23`）；示例画面里带作者署名，`make.js brand` 命令可替换，但不覆盖 `industry/` 下的 6 个文件 |
 | three.js | `node_modules/three`（不进 git） | 0.170.0（`package.json:26`；`package-lock.json:28-32`） | MIT | `cases/licenses/three-MIT.txt`；`THIRD-PARTY.md:21` | 保留声明 |
 | playwright-core | `node_modules` | 1.63.0（`package-lock.json:16-20`） | Apache-2.0 | 随包 | 渲染脚本驱动无头浏览器用 |
@@ -54,6 +55,7 @@
 | templates/STYLE-LOCK | `styles/_template/STYLE.md`（第 18–72 行，十一节） | 风格不变量分成固定编号的十一节（本质与不是什么、材质与渲染、色彩逻辑、字体、运动、镜头词汇、声音调色板、原生招式、陷阱、引擎、变化空间）；本规范的分项由此改编 |
 | craft/toon | `styles/cel-anime-80s/STYLE.md` §1–§3、§9 | 每套光照一份色指定、线用填充色的深色版而不用纯黑、肤色每套单独给、边缘光宽度控制 |
 | C 路线范例 | 见 §3 | 各范例技法的 `$甲` 来源 |
+| `craft/styles/`（33 式同化风格工艺库） | `$甲-v2`（`439b98af`，仅离线考察） | 仅吸收 33 种新增风格的媒介物理规律、色彩职责结构、节拍与媒介陷阱等方法论思想，以北冥自有术语与引擎映射独立撰写；未引入上游任何源码、文档原文、提示词、字体或影像素材 |
 
 ### 2.2 风格库乙（`$乙` = `cases/vendor/sy-style-100`，MIT）
 
