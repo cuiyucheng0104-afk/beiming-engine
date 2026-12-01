@@ -2332,7 +2332,7 @@ async function measure5_1(question, film, rendered) {
 
   // 从真实 MP4 音轨与源配乐 track.wav 分别解码 PCM，计算 20 ms 能量包络并交 readMusicAlign
   const filmPcm = probe?.audio ? decodeAudioMono48k(deliverablePath) : new Float32Array(0);
-  const trackPcm = decodeAudioMono48k(artifacts.trackWav);
+  const trackPcm = decodeAudioMono48k(artifacts.trackWav, { ownWav: true });
   const alignArgs = question.scoring.find((s) => s.metric === 'music.align').args;
   const hitArgs = question.scoring.find((s) => s.metric === 'beat.onset-hit').args;
 

@@ -16,10 +16,13 @@
 //!                         [--denoise-device cpu|cuda|metal|default]
 //!                         [--passes DIR] [--pixel-filter box|gaussian|blackman-harris] [--filter-width PX]
 //!                         [--clamp-direct X] [--clamp-indirect X] [--filter-glossy X] [--light-paths]
+//!                         [--shutter-angle DEG [--shutter-samples N]]
 //!                         (北冥：读场景包、渲一帧。读不对时 stderr 一行 {"error":{code,at,message}}，退出码照错误码的前缀。
 //!                         --passes：照输出通道出层，每个通道一个文件，加通道声明 passes.json，见 write_passes；
 //!                         --light-paths（要同时给 --passes）：另出八个光路通道，只在这时内核才多写光路通道那一块。
-//!                         像素滤波、夹取、滤光泽照 Cycles 的口径，见 CyclesFilm；上游的亮度夹取在这一路关掉)
+//!                         像素滤波、夹取、滤光泽照 Cycles 的口径，见 CyclesFilm；上游的亮度夹取在这一路关掉；
+//!                         --shutter-angle：运动模糊的快门角（度，0 到 360，0 或不给就是不开），窗口从这一帧的起点打开，
+//!                         --shutter-samples：窗口里取几个时刻（不给就是每个颜色样本一个），见 Shutter)
 //!   core-render denoise --width W --height H --color c.f32 --albedo a.f32 --normal n.f32 -o out.f32 [--device cpu|cuda|metal|default]
 //!                         [--prefilter accurate|fast|none]   # 北冥：现成的三张图走同一个 OIDN 降噪（编进了 oidn 或 oidn23 特性时），给对拍用
 //!   core-render fncheck-host <函数标识>   # 北冥：宿主一侧照 Cycles 移植的函数，给函数级比对外壳逐组算（stdin 进 f32，stdout 出 f32）
@@ -478,6 +481,8 @@ struct PackOptions {
     filter_glossy: Option<f32>,
     #[serde(default)]
     light_paths: bool,
+    shutter_angle: Option<f32>,
+    shutter_samples: Option<u32>,
     #[serde(skip)]
     stats: Option<PathBuf>,
 }
@@ -491,6 +496,19 @@ impl PackOptions {
     fn denoise_device(&self) -> Result<(denoise::OidnDevice, bool)> {
         let Some(v) = self.denoise_device.as_deref() else { return Ok((denoise::OidnDevice::Cpu, false)) };
         Ok((denoise::OidnDevice::parse(v).ok_or_else(|| usage("--denoise-device", format!("{v:?} 不是 cpu、cuda、metal、default")))?, true))
+    }
+
+    /// 运动模糊：快门角（度）与窗口里取几个时刻；快门角是 0 或没给时 None。
+    fn shutter(&self) -> Result<Option<(f32, Option<u32>)>> {
+        let angle = self.shutter_angle.unwrap_or(0.0);
+        if !(0.0..=360.0).contains(&angle) {
+            return Err(usage("--shutter-angle", format!("{angle} 不是 [0, 360] 里的度数")));
+        }
+        match self.shutter_samples {
+            Some(0) => Err(usage("--shutter-samples", "快门窗口里至少取 1 个时刻".into())),
+            Some(n) if angle == 0.0 && n > 1 => Err(usage("--shutter-samples", format!("快门角是 0，却要取 {n} 个时刻"))),
+            n => Ok((angle > 0.0).then_some((angle, n))),
+        }
     }
 
     fn size(&self) -> Result<(u32, u32)> {
@@ -539,6 +557,7 @@ fn pack_command(cmd: &str, argv: &[String], presets: &Path) -> Result<()> {
         pixel_filter: flag("--pixel-filter"), filter_width: real("--filter-width")?,
         clamp_direct: real("--clamp-direct")?, clamp_indirect: real("--clamp-indirect")?, filter_glossy: real("--filter-glossy")?,
         light_paths: argv.iter().any(|a| a == "--light-paths"), stats: flag("--stats").map(PathBuf::from),
+        shutter_angle: real("--shutter-angle")?, shutter_samples: num("--shutter-samples")?,
     };
     if cmd == "render-pack" {
         println!("{}", render_pack(args, presets, None)?);
@@ -602,10 +621,11 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
     let size = args.size()?;
     let film = args.film()?;
     let denoise_device = args.denoise_device()?;
+    let shutter = args.shutter()?;
     let frame = args.frame.unwrap_or(0) as usize;
     let t_total = Instant::now();
     // 清单没有钉住各个数据文件的摘要；每次重读，才能看到原目录里重新导出的包。
-    let p = pack::load(&args.pack)?;
+    let mut p = pack::load(&args.pack)?;
     let cold;
     let (g, init_ms) = match warm {
         Some((gpu, ms)) => (gpu?, ms),
@@ -644,7 +664,14 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
         passes: args.passes,
         light_paths: args.light_paths,
     };
-    let mut stats = finish(g, b.scene, &job, init_ms, timings, t_total)?;
+    // 运动模糊：快门窗口是 [第 frame 帧起点, 起点 + 快门时长)（时间键契约 5.5），窗口里位置 u（[0, 1)）处的场景由
+    // `pack::build_at` 从第 frame、frame + 1 两行状态插值出来
+    let open = shutter.map_or(0.0, |(angle, _)| f64::from(angle) / 360.0);
+    let mut scene_at = |u: f64| Ok(pack::build_at(&mut p, frame, (u * open) as f32, size, job.preset.as_deref(), presets, job.overrides.as_ref())?.scene);
+    let mut stats = finish(g, b.scene, &job, init_ms, timings, t_total, shutter.map(|(_, steps)| Shutter { steps, scene_at: &mut scene_at }))?;
+    if let Some((angle, _)) = shutter {
+        stats["shutter"]["angleDeg"] = angle.into();
+    }
     stats["pack"] = serde_json::json!({ "id": p.id, "frame": frame, "frames": p.count });
     if let Some(f) = &job.stats {
         std::fs::write(f, serde_json::to_vec_pretty(&stats)?)?;
@@ -815,28 +842,24 @@ fn render(g: &gpu::Gpu, job: &Job, presets: &Path, init_ms: f64, hosts: &mut Hos
         sc?
     };
     timings.push(("load_ms".into(), sc.stats["load_ms"]));
-    finish(g, sc, job, init_ms, timings, t_total)
+    finish(g, sc, job, init_ms, timings, t_total, None)
 }
 
-/// The rest of a render once its scene is built: the GPU trace, denoise, post, the files, the stats.
-fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timings: Vec<(String, f64)>, t_total: Instant) -> Result<serde_json::Value> {
-    sc.width = job.size.0.unwrap_or(sc.width);
-    sc.height = job.size.1.unwrap_or(sc.height);
-    if let Some(c) = &job.camera {
-        override_camera(&mut sc.camera, c)?;
-    }
+/// 北冥：运动模糊（`render-pack --shutter-angle`）。快门窗口等分成 `steps` 段（不给就是每个颜色样本一段，超过采样数时取采样数），
+/// 每段取一个时刻：各段的时刻等距，整体错开一个由种子定的相位（同一个种子两遍取到同样的时刻）。快门的曝光曲线是平的，
+/// 时刻在窗口里均匀分布，与 Cycles 默认的快门曲线相同（scene/camera.cpp 第 170 到 172 行；每条相机射线的时刻取
+/// PRNG_LENS_TIME 的第一维，kernel/integrator/init_from_camera.h 第 35 到 47 行）。和 Cycles 不一样的是每一段整幅画面
+/// 用同一个时刻，见 `Gpu::render_shutter`。`scene_at` 给出窗口里位置 u（[0, 1)）处的场景。
+struct Shutter<'a> {
+    steps: Option<u32>,
+    scene_at: &'a mut dyn FnMut(f64) -> Result<scene::Scene>,
+}
 
-    let preset = sc.preset.clone();
-    let denoise = job.denoise.unwrap_or(preset.native.denoise);
-    let (device, explicit_device) = job.denoise_device;
-    let has_oidn = cfg!(any(feature = "oidn", feature = "oidn23"));
-    if denoise && explicit_device && !has_oidn {
-        return Err(anyhow!("--denoise-device 需要编进 OIDN（cargo 特性 oidn 或 oidn23）"));
-    }
-    // 北冥：软件求交算不对节点图的物体坐标时不渲（场景包的场景才会有这一项）
-    pack::check_traversal(&sc, g.hwrt)?;
-    let prep = beiming_core_path::prepare_with_seed(g.hwrt, &mut sc, &mut timings, job.kernel_seed);
-    let spp = job.spp.unwrap_or(preset.native.spp);
+/// 北冥：一份场景的准备与这次渲染的全局参数（`finish` 用；运动模糊的每个时刻各做一遍）。软件求交算不对节点图的物体坐标时
+/// 不渲（`pack::check_traversal`；场景包的场景才会有这一项）：每个时刻的场景各查一遍，快门里才被移开的实例也拦得住。
+fn ready(g: &gpu::Gpu, sc: &mut scene::Scene, job: &Job, timings: &mut Vec<(String, f64)>) -> Result<(beiming_core_path::Prepared, gpu::Params)> {
+    pack::check_traversal(sc, g.hwrt)?;
+    let prep = beiming_core_path::prepare_with_seed(g.hwrt, sc, timings, job.kernel_seed);
     let mut params = prep.params;
     if job.signals.is_some() {
         params.motion[1] = 1.0;
@@ -854,7 +877,43 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
     } else if !job.lightgroups.is_empty() {
         params.film = gpu::KernelFilm::new(job.lightgroups.len() as u32);
     }
-    let frame = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, beiming_core_path::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, params, spp, job.passes.is_some(), &mut timings)?;
+    Ok((prep, params))
+}
+
+/// The rest of a render once its scene is built: the GPU trace, denoise, post, the files, the stats.
+fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timings: Vec<(String, f64)>, t_total: Instant, shutter: Option<Shutter>) -> Result<serde_json::Value> {
+    sc.width = job.size.0.unwrap_or(sc.width);
+    sc.height = job.size.1.unwrap_or(sc.height);
+    if let Some(c) = &job.camera {
+        override_camera(&mut sc.camera, c)?;
+    }
+
+    let preset = sc.preset.clone();
+    let denoise = job.denoise.unwrap_or(preset.native.denoise);
+    let (device, explicit_device) = job.denoise_device;
+    let has_oidn = cfg!(any(feature = "oidn", feature = "oidn23"));
+    if denoise && explicit_device && !has_oidn {
+        return Err(anyhow!("--denoise-device 需要编进 OIDN（cargo 特性 oidn 或 oidn23）"));
+    }
+    let (prep, params) = ready(g, &mut sc, job, &mut timings)?;
+    let spp = job.spp.unwrap_or(preset.native.spp);
+    // 运动模糊：第 i 段（共 steps 段）的时刻在窗口里的位置是 (i + 相位) ÷ steps，渲第 ⌊i·spp ÷ steps⌋ 到 ⌊(i + 1)·spp ÷ steps⌋ 个样本
+    let steps = shutter.as_ref().map(|sh| sh.steps.unwrap_or(spp).clamp(1, spp.max(1)));
+    let mut next_step = shutter.zip(steps).map(|(sh, n)| {
+        let phase = f64::from(beiming_core_path::sample::hash_hp(params.integrator.seed ^ 0x7368_7574)) / 4294967296.0;
+        let mut i = 0u32;
+        move || -> Result<Option<gpu::ShutterStep>> {
+            if i == n {
+                return Ok(None);
+            }
+            let mut sc = (sh.scene_at)((f64::from(i) + phase) / f64::from(n))?;
+            let (prep, params) = ready(g, &mut sc, job, &mut vec![])?;
+            let samples = (u64::from(i + 1) * u64::from(spp) / u64::from(n) - u64::from(i) * u64::from(spp) / u64::from(n)) as u32;
+            i += 1;
+            Ok(Some(gpu::ShutterStep { scene: sc, prep, params, samples }))
+        }
+    });
+    let frame = g.render_shutter(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, beiming_core_path::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, params, spp, job.passes.is_some(), &mut timings, next_step.as_mut().map(|f| f as &mut dyn FnMut() -> Result<Option<gpu::ShutterStep>>))?;
     let passes = match &job.passes {
         Some(dir) => Some(write_passes(dir, &frame, &params, job.motion.as_ref(), &job.lightgroups)?),
         None => None,
@@ -961,6 +1020,9 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
     }
     if let Some(p) = passes {
         stats["passes"] = p;
+    }
+    if let Some(n) = steps {
+        stats["shutter"] = serde_json::json!({ "steps": n });
     }
     if let Some(p) = &job.stats {
         std::fs::write(p, serde_json::to_vec_pretty(&stats)?)?;

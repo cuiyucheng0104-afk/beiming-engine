@@ -72,7 +72,7 @@ const pyOk = PY && spawnSync(PY, ['-c', 'import numpy, scipy, soundfile'], { std
 test('setup 真建一次：只复制锁里的文件、链接根 node_modules、写转发小脚本；不碰 vendor 与家目录', { skip: pyOk ? false : '没有设 PYTHON / BEIMING_PY（要带 numpy、scipy、soundfile）' }, () => {
   const d = tmp(), out = path.join(d, 'rt'), home = path.join(d, 'home');
   fs.mkdirSync(home);
-  const vendorBefore = spawnSync('git', ['status', '--porcelain', '--', 'cases/vendor'], { cwd: ROOT, encoding: 'utf8' }).stdout;
+  const vendorBefore = spawnSync('git', ['status', '--porcelain', '--', 'cases/vendor'], { cwd: ROOT, encoding: 'utf8', maxBuffer: Infinity }).stdout;
   const r = run(['setup', '--out', out, '--python', PY, '--json'], { HOME: home, USERPROFILE: home });
   assert.equal(r.status, 0, r.stderr);
   const e = envOf(r);
@@ -85,7 +85,7 @@ test('setup 真建一次：只复制锁里的文件、链接根 node_modules、�
   assert.ok(fs.existsSync(path.join(out, 'node_modules', 'playwright-core', 'package.json')), 'node_modules 链接没有指到仓库根');
   assert.match(fs.readFileSync(path.join(out, '.venv', 'bin', 'python'), 'utf8'), /^#!\/bin\/sh\n# c-runtime/);
   assert.deepEqual(fs.readdirSync(home), [], '家目录里不该多出任何东西');
-  assert.equal(spawnSync('git', ['status', '--porcelain', '--', 'cases/vendor'], { cwd: ROOT, encoding: 'utf8' }).stdout, vendorBefore);
+  assert.equal(spawnSync('git', ['status', '--porcelain', '--', 'cases/vendor'], { cwd: ROOT, encoding: 'utf8', maxBuffer: Infinity }).stdout, vendorBefore);
   // 再跑一次：清单一致就跳过复制，仍然成功（幂等）
   const again = run(['setup', '--out', out, '--python', PY]);
   assert.equal(again.status, 0, again.stderr);

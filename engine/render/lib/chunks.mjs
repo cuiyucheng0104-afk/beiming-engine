@@ -18,7 +18,7 @@ import { openFilm, renderFrame, finalFaultCheck, ROOT } from '../page.mjs';
 import { RenderError } from './errors.mjs';
 import { FFMPEG, probe, streamSignature, must } from './ffmpeg.mjs';
 import { sha256, sha256File } from './record.mjs';
-import { captureGpuFrame, exposureTimes, rawYuvInputArgs } from './yuv.mjs';
+import { captureGpuFrame, exposureTimes, rawYuvInputArgs, shotLock } from './yuv.mjs';
 import { telemetrySize, telemetryOutputArgs, createVisualCollector } from './visual-telemetry.mjs';
 import { beginPageQaFrame, samplePageQaFrame, endPageQaFrame, finishPageQaChunk, mergePageQaChunks } from './page-qa.mjs';
 
@@ -239,6 +239,7 @@ export async function renderRange(o) {
         if (useGpuCapture) {
           img = await captureGpuFrame(film, t, {
             w, h, format: intermediate, samples, shutter, fps, dur: film.contract?.dur ?? Infinity,
+            lock: shotLock({ frame: f, fps, pageFps: film.contract?.pageFps }),
             timeoutMs: frameTimeoutMs, settle, where, signal, afterFirstSample: qa && recordPage,
           });
         } else {
@@ -273,11 +274,13 @@ export async function renderRange(o) {
     const replayOptions = { timeoutMs: frameTimeoutMs, settle, signal };
     async function replayFrame(probe, f, take, direct) {
       const times = exposureTimes(f / fps, samples, shutter, fps, probe.contract.dur);
+      // 与母版采集同一种调用：超采样才带选镜依据
+      const own = times.length > 1 ? { ...replayOptions, lock: shotLock({ frame: f, fps, pageFps: probe.contract?.pageFps }) } : replayOptions;
       await beginPageQaFrame(probe);
-      await renderFrame(probe, times[0], replayOptions);
+      await renderFrame(probe, times[0], own);
       await samplePageQaFrame(probe, f, fps);
       if (take) await take(probe);
-      if (!direct) for (const t of times.slice(1)) await renderFrame(probe, t, replayOptions);
+      if (!direct) for (const t of times.slice(1)) await renderFrame(probe, t, own);
     }
     async function seek(target, take) {
       seekFilm ??= await openProbe();

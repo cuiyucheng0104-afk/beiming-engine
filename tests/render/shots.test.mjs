@@ -9,7 +9,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { run, skip, frames, framemd5, miniRepo, segs, posix } from './helpers.mjs';
+import { run, skip, frames, framemd5, miniRepo, segs, posix, ROOT } from './helpers.mjs';
+import { shotsByIds } from '../../engine/render/lib/film.mjs';
 
 const json = r => { try { return JSON.parse(r.stdout); } catch { throw new Error(`stdout 不是一个 JSON 对象：\n${r.stdout}\n${r.log}`); } };
 const edit = (file, from, to) => { const s = readFileSync(file, 'utf8'); assert.ok(s.includes(from), `${file} 里没有 ${from}`); writeFileSync(file, s.replace(from, to)); };
@@ -26,6 +27,13 @@ test('镜头缓存：命中 0 帧重渲；只改一个镜头的模块只重渲�
     assert.equal(first.code, 0, first.log);
     assert.equal(rendered(first), 72);
     assert.equal(frames(out), 72);
+    const cacheDir = join(m.film, 'out', 'cache', 'shots');
+    for (const s of json(first).data.shots) {
+      assert.equal(s.key.length, 12, `${s.id} 缓存键应为前 12 位`);
+      assert.equal(existsSync(join(cacheDir, `${s.id}.${s.key}.mp4`)), true, `应写出 ${s.id}.${s.key}.mp4`);
+      assert.equal(existsSync(join(cacheDir, `${s.id}.json`)), true, `应写出旁注 ${s.id}.json`);
+      assert.equal(existsSync(join(cacheDir, `${s.id}.${s.key}.json`)), false, `不应写出带键旁注 ${s.id}.${s.key}.json`);
+    }
     const md5First = framemd5(out);
 
     await t.test('第二次：三个镜头都命中缓存，0 帧重渲，成片逐帧相同', async () => {
@@ -194,4 +202,51 @@ test('续跑：中断后改了页面源文件或参数（--crf）再 --resume，
     assert.match(b.stderr, /不符：清空后重渲/);
     assert.deepEqual(segs(m.base), []);
   } finally { m.cleanup(); }
+});
+
+test('重复镜头 ID：shotsByIds 与 shots.mjs --shots S1,S1 在渲染前报用法错误并拒绝', async () => {
+  const film = {
+    shots: [
+      { id: 'S1', in: 0, out: 24, module: 'shots/s1.js' },
+      { id: 'S2', in: 24, out: 48, module: 'shots/s2.js' },
+      { id: 'S3', in: 48, out: 72, module: 'shots/s3.js' },
+    ],
+  };
+  assert.deepEqual(shotsByIds(film, ['S3', 'S1']).map(s => s.id), ['S3', 'S1']);
+  assert.throws(
+    () => shotsByIds(film, ['S1', 'S1']),
+    err => err?.code === 'usage.duplicate' && err?.exitCode === 2 && /S1/.test(err.message) && Boolean(err.hint),
+  );
+  assert.throws(
+    () => shotsByIds(film, ['S1', 'S2', 'S1', 'S2', 'S1']),
+    err => err?.code === 'usage.duplicate' && err?.exitCode === 2 && /S1、S2/.test(err.message),
+  );
+
+  const m = miniRepo('shots', 'sx');
+  try {
+    const r = await run(m.script('shots.mjs'), [m.film, '--shots', 'S1,S1', '--json', '--progress', 'none'], { cwd: m.repo });
+    assert.deepEqual(r.leftovers, []);
+    assert.equal(r.code, 2, r.log);
+    const body = json(r);
+    assert.equal(body.ok, false);
+    assert.equal(body.error.code, 'usage.duplicate');
+    assert.match(body.error.message, /S1/);
+    assert.ok(body.error.hint, '应给出修正提示');
+    assert.equal(existsSync(join(m.film, 'out', 'cache', 'shots')), false, '重复镜头应在建立缓存目录前就被拒绝');
+  } finally { m.cleanup(); }
+});
+
+test('镜头缓存命名契约：shots.mjs 文件头注释、README 与实际写出的 mp4 / json 文件名一致', () => {
+  const shotsSrc = readFileSync(join(ROOT, 'engine/render/shots.mjs'), 'utf8');
+  const readme = readFileSync(join(ROOT, 'engine/render/README.md'), 'utf8');
+  // 实际写出的是 <镜头>.<键前12位>.mp4 与 <镜头>.json
+  assert.match(shotsSrc, /\$\{p\.s\.id\}\.\$\{key\.slice\(0, 12\)\}\.mp4/);
+  assert.match(shotsSrc, /readJson\(path\.join\(cache, `\$\{s\.id\}\.json`\)\)/);
+  assert.match(shotsSrc, /path\.join\(cache, `\$\{p\.s\.id\}\.json`\)/);
+  // 文件头注释与规格文档需与实际命名一致
+  const header = shotsSrc.split('\n').slice(0, 12).join('\n');
+  assert.match(header, /<影片>\/out\/cache\/shots\/<镜头>\.<键前12位>\.mp4 与 <镜头>\.json/);
+  assert.doesNotMatch(header, /<镜头>\.<键>\.mp4 与同名 \.json/);
+  assert.match(readme, /`films\/<名>\/out\/cache\/shots\/<镜头>\.<键前12位>\.mp4` 与 `<镜头>\.json`/);
+  assert.doesNotMatch(readme, /`films\/<名>\/out\/cache\/shots\/<镜头>\.<键>\.mp4` 与同名 `\.json`/);
 });

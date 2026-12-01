@@ -11,7 +11,7 @@
 | 项目 | ThreeRT，<https://github.com/meshy-dev/ThreeRT> |
 | 固定提交 | `c946cc96bdb08979224e851a7fc67a066b1b456b` |
 | 许可 | MIT，版权人 Meshy LLC（2026）。许可全文原样放在 [LICENSE-upstream.txt](LICENSE-upstream.txt) |
-| 本目录的许可 | 默认 MIT：上游的部分版权归 Meshy LLC，北冥改写与新增的部分版权归北冥引擎，逐路径登记在仓库根的 `REUSE.toml`。有十二个文件带着照 Blender Cycles 取的东西，版权与许可写在各自的文件头（文件头优先于 `REUSE.toml`），见下面「照 Cycles 取的部分」 |
+| 本目录的许可 | 默认 MIT：上游的部分版权归 Meshy LLC，北冥改写与新增的部分版权归北冥引擎，逐路径登记在仓库根的 `REUSE.toml`。有十六个文件带着照 Blender Cycles 取的东西，版权与许可写在各自的文件头（文件头优先于 `REUSE.toml`），见下面「照 Cycles 取的部分」 |
 
 每个源自上游的 `.rs` 与 `.wgsl` 文件第一行都写了它对应上游的哪个路径。
 
@@ -35,6 +35,7 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 | `src/pixel_filter.rs` | Apache-2.0 | 像素滤波的三个滤波函数与建重要性采样表（`filter_func_box`、`filter_func_gaussian`、`filter_func_blackman_harris`、`filter_table`），与它用的累积分布求值、反函数（对称的一支），逐行移植 | `scene/film.cpp`、`util/math_cdf.h`、`util/math_cdf.cpp`（都是 Apache-2.0） |
 | `src/packed_normal.rs` | Apache-2.0 | 法线的存储精度：`packed_normal` 的编码与解码、处理器上的 SIMD 版解码、烘进物体变换时法线码的变化，逐行移植（照搬 Cycles 内部存法线的精度，不是渲染算法） | `util/types_normal.h:26-95`、`scene/mesh.cpp:552-585`（都是 Apache-2.0） |
 | `src/scene.rs` | MIT 与 Apache-2.0 | 物体扩展表 `GpuObjectExt` 的四个字段名与物体标志的位（着色器里那一份在 CPU 上的镜像） | `kernel/types.h`（Apache-2.0） |
+| `src/cycles_transform.rs` | Apache-2.0 | 运动模糊里两个关键帧之间的变换：把矩阵拆成旋转（四元数）、平移、缩放与切变，旋转球面插值、其余线性插值，再合成矩阵（`transform_to_quat`、`transform_decompose` 生效的那一支、`transform_motion_decompose`、`transform_negative_scale`、`quat_interpolate` 的 CPU 那一支、`transform_compose`、`transform_motion_array_interpolate`），逐行移植 | `util/transform.cpp:23-195`、`util/transform.h:438-445`、`:467-490`、`:586-660`（都是 Apache-2.0） |
 
 许可全文在仓库根的 `LICENSES/`（`MIT.txt`、`Apache-2.0.txt`、`BSD-3-Clause.txt`）。其余文件（`shaders/` 下的 `volume`、`records`、`trace_hw` 与 `src/` 下表里没列的那些）没有照 Cycles 定义什么，是 MIT。这张表按「在哪个文件里定义」算：结构的字段、常数、式子写在哪个文件，哪个文件就标；别的文件只是用到这些名字的（比如 `src/merged.rs` 与 `src/gpu.rs` 的库测试里按名字核对两侧的字段表与编号、`src/lib.rs` 填积分器参数），不另标。
 
@@ -88,11 +89,11 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 | `src/denoise.rs` | `renderer/src/denoise.rs` | 小波降噪没改；`oidn()` 改照 Cycles 的口径（见 [README.md](README.md)「降噪的口径」）：不设 `inputScale`（库自己估），签名去掉曝光、加上设备与预过滤，法线由调用方给降噪特征的相机空间均值；过滤器改走 `oidn::sys` 的 C 接口（`cleanAux` 照 OIDN 的参数名设，`ACCURATE` 先单独降噪反照率与法线），返回带原因的错误 |
 | `src/desc.rs` | `renderer/src/desc.rs` | 删去切掉的几类 |
 | `src/files.rs` | `renderer/src/files.rs` | 删去切掉的几类；预设的内嵌路径改指本目录的 `presets/` |
-| `src/gpu.rs` | `renderer/src/gpu.rs` | 删去切掉的几类；接进北冥的五个着色器（见下一节）；全局参数追加四块（第四块是像素滤波表，见下一节「像素滤波与夹取」）、成像的两个编译开关、材质表与物体扩展表的上传、输出缓冲的分配与读回（见下一节末）；加了守着内核结构的测试（见下一节「四样内部结构的冻结」）；显卡上限与特性的全文：`limits_json`、`features_json` 与 `Gpu::limits_report`（`info --limits` 打的那一份），加测试 `limits_json_takes_every_limit` |
+| `src/gpu.rs` | `renderer/src/gpu.rs` | 删去切掉的几类；接进北冥的五个着色器（见下一节）；全局参数追加四块（第四块是像素滤波表，见下一节「像素滤波与夹取」）、成像的两个编译开关、材质表与物体扩展表的上传、输出缓冲的分配与读回（见下一节末）；加了守着内核结构的测试（见下一节「四样内部结构的冻结」）；显卡上限与特性的全文：`limits_json`、`features_json` 与 `Gpu::limits_report`（`info --limits` 打的那一份），加测试 `limits_json_takes_every_limit`；运动模糊的分步渲染 `render_shutter`（`render` 改成它不带快门的情形，见下一节「运动模糊」） |
 | `src/heap.rs` | `renderer/src/heap.rs` | 删去切掉的几类；多一张物体扩展表（见下一节末） |
-| `src/lib.rs` | `renderer/src/lib.rs` | 删去切掉的几类；文档里的程序名；填全局参数追加的四块 |
+| `src/lib.rs` | `renderer/src/lib.rs` | 删去切掉的几类；文档里的程序名；填全局参数追加的四块；薄透镜口径的出处注释（算式没改） |
 | `src/ltree.rs` | `renderer/src/ltree.rs` | 删去切掉的几类 |
-| `src/main.rs` | `renderer/src/main.rs` | 删去切掉的几类；库名与程序名；`render-pack` 的像素滤波、夹取、滤光泽参数与关掉上游的亮度夹取（见下一节「像素滤波与夹取」）；比对外壳用的 `fncheck-host` 子命令；`info --limits`；`camera_normals`（降噪特征的法线换到 Cycles 降噪特征的相机空间，出层的 `denoiseNormal` 与编进 OIDN 时的引导用同一份）；编进 OIDN 时 `render-pack` 照 Cycles 的行序、CPU 设备、`ACCURATE` 预过滤降噪；`denoise` 子命令（现成的三张图走同一个 `oidn()`） |
+| `src/main.rs` | `renderer/src/main.rs` | 删去切掉的几类；库名与程序名；`render-pack` 的像素滤波、夹取、滤光泽参数与关掉上游的亮度夹取（见下一节「像素滤波与夹取」）；比对外壳用的 `fncheck-host` 子命令；`info --limits`；`camera_normals`（降噪特征的法线换到 Cycles 降噪特征的相机空间，出层的 `denoiseNormal` 与编进 OIDN 时的引导用同一份）；编进 OIDN 时 `render-pack` 照 Cycles 的行序、CPU 设备、`ACCURATE` 预过滤降噪；`denoise` 子命令（现成的三张图走同一个 `oidn()`）；`render-pack` 的快门参数（`--shutter-angle`、`--shutter-samples`，见下一节「运动模糊」） |
 | `src/merged.rs` | `renderer/src/merged.rs` | 删去切掉的几类；加了锁住两侧格式与编号的测试（见下一节末与「四样内部结构的冻结」） |
 | `src/pipeline_cache.rs` | `renderer/src/pipeline_cache.rs` | 没改 |
 | `src/post.rs` | `renderer/src/post.rs` | 没改 |
@@ -116,7 +117,7 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 | `rust-toolchain.toml` | `rust-toolchain.toml` | Rust 版本不变（1.100.0）；去掉只给浏览器构建用的 wasm32 目标，注释重写 |
 | `LICENSE-upstream.txt` | `LICENSE` | 原样 |
 
-`PROVENANCE.md`、`README.md`、`STRUCTURES.md`、`FREEZE.json`、`.gitignore` 是北冥新写的。`src/pack.rs`（场景包读入器）、`src/motion.rs`（motion 层在宿主一侧的求法）与 `src/nodegraph.rs`（材质节点图编译器）也是北冥新写的（MIT，文件头写明）：三种灯的换算是辐射度量学的式子，只对过 Cycles 的口径、没有搬代码，出处写在它的注释里。`shaders/hash.wgsl` 与 `src/cycles_hash.rs` 也不是上游的文件：照 Cycles 移植的哈希函数，见下一节「随机维度」。
+`PROVENANCE.md`、`README.md`、`STRUCTURES.md`、`FREEZE.json`、`.gitignore` 是北冥新写的。`src/pack.rs`（场景包读入器）、`src/motion.rs`（motion 层在宿主一侧的求法）与 `src/nodegraph.rs`（材质节点图编译器）也是北冥新写的（MIT，文件头写明）：三种灯的换算是辐射度量学的式子，只对过 Cycles 的口径、没有搬代码，出处写在它的注释里。`shaders/hash.wgsl` 与 `src/cycles_hash.rs` 也不是上游的文件：照 Cycles 移植的哈希函数，见下一节「随机维度」。`src/cycles_transform.rs` 同样不是上游的文件：照 Cycles 移植的变换分解后插值，见下一节「运动模糊」。
 
 ## 北冥加了什么
 
@@ -354,6 +355,15 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 - `shaders/integrator.wgsl` 的主循环、`shaders/light.wgsl` 的 `film_add_direct`、`film_add_forward`、`direct_light`：在加进颜色的那几处（相机命中处的表面颜色、介质里的第一次散射、背景、发光、直接光、第一次散射的份额）各加一句 `@if(light_passes)`，原有语句没动；关着这个开关时内核的源码逐字不变（库测试 `the_light_passes_switch_is_only_the_light_paths`）。`shaders/closure.wgsl` 在同一个开关下加 `surface_shader_diffuse`、`_glossy`、`_transmission`。
 - `src/gpu.rs`：`KernelFilm::with_light_paths`、`FILM_LP_*`、`light_path_divide`、`Frame::light_paths` 与读回；`KernelVariant`、`FilmSwitches` 加 `light_passes`。`src/main.rs`：`render-pack --light-paths`，`write_passes` 出八个光路通道与三类表面颜色。
 - `src/pack.rs`：场景包材质的 `emissionColor`、`emissionStrength` 进内核材质的发光量；`src/scene.rs` 加 `Scene::sample_emission`，`src/lib.rs` 的 `prepare` 在它为假时清空灯的列表（发光面不做直接光采样，Cycles 材质的 `emission_sampling = NONE`）。
+
+### 运动模糊
+
+上游的离线渲染没有运动模糊。北冥加的一版不动内核的着色器与两种加速结构，全在宿主一侧（做法、口径与出处见 [README.md](README.md)「读场景包」的「运动模糊」一条）：
+
+- `src/cycles_transform.rs`（新文件，Apache-2.0）：照 Cycles 逐行移植的变换分解后插值。
+- `src/pack.rs` 的 `build_at`：快门窗口里一个时刻的场景，实例与相机的矩阵取每帧状态表相邻两行的插值。
+- `src/gpu.rs` 的 `Gpu::render_shutter`、`ShutterStep`：输出缓冲跨几份场景接着累加，样本号连着编。`Gpu::render` 是它不带快门的情形，调度的次序与写进缓冲的字节和改之前相同。
+- `src/main.rs`：`render-pack` 的 `--shutter-angle`、`--shutter-samples`（常驻进程的请求里是 `shutterAngle`、`shutterSamples`），`finish` 把一份场景的准备与全局参数收成一个闭包，每个时刻各做一遍。
 
 ### 材质节点图
 

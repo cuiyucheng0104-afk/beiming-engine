@@ -28,7 +28,7 @@ import { renderCommand, pickOptions, parseSize, parseFrames, positiveNumber, res
 import { resolveAngle, resolveGpuPolicy } from './lib/gpu.mjs';
 import { preflight, COLOR, TAGS, x264Args, FFMPEG, must } from './lib/ffmpeg.mjs';
 import { videoStreamSha256 } from './lib/video-stream-hash.mjs';
-import { captureGpuFrame, rawYuvInputArgs } from './lib/yuv.mjs';
+import { captureGpuFrame, rawYuvInputArgs, shotLock } from './lib/yuv.mjs';
 import { acquireLock } from './lib/lock.mjs';
 import { acquireSlot, guardGpu, slotCount } from './lib/slots.mjs';
 import { environment, baseRecord, writeRecord, writeLatest, sha256File, selfCheck, repoPath, sha256, runId as makeRunId } from './lib/record.mjs';
@@ -379,8 +379,9 @@ async function planMode({ dir, opts, log, signal, w, h, fpsReq, film, intermedia
     const crf = opts.crf ?? profile?.video?.crf ?? 14, preset = opts.preset ?? profile?.video?.preset ?? 'medium';
     const settle = opts.settle === 'auto' ? (f.info.angle === 'vulkan' ? 'raf2' : 'none') : opts.settle;
     const useGpu = intermediate === 'yuv420' || samples > 1;
-    const grab = async (film_, t) => {
-      if (useGpu) return captureGpuFrame(film_, t, { w, h, format: intermediate, samples, shutter, fps: FPS, dur: film_.contract.dur, signal, settle });
+    const grab = async (film_, frame) => {
+      const t = frame / FPS;
+      if (useGpu) return captureGpuFrame(film_, t, { w, h, format: intermediate, samples, shutter, fps: FPS, dur: film_.contract.dur, signal, settle, lock: shotLock({ frame, fps: FPS, pageFps: film_.contract.pageFps }) });
       await renderFrame(film_, t, { signal, settle });
       return film_.capture(intermediate);
     };
@@ -394,7 +395,7 @@ async function planMode({ dir, opts, log, signal, w, h, fpsReq, film, intermedia
     // 2) 每路预热一帧（着色器编译），计入起步时间
     const starts = films.map((_, i) => a + Math.min(frames - k - 1, Math.floor(((i + 0.5) * frames) / lanes)));
     const tw = Date.now();
-    await Promise.all(films.map((film_, i) => grab(film_, Math.max(a, starts[i]) / FPS)));
+    await Promise.all(films.map((film_, i) => grab(film_, Math.max(a, starts[i]))));
     const warmSeconds = (Date.now() - tw) / 1000;
 
     // 3) 几路同时各渲 k 帧，每路一个 FFmpeg 按正式参数编码
@@ -414,7 +415,7 @@ async function planMode({ dir, opts, log, signal, w, h, fpsReq, film, intermedia
       p.stdin.on('error', () => {});
       for (let j = 1; j <= k; j++) {
         const s0 = Date.now();
-        const img = await grab(film_, Math.min(b - 1, Math.max(a, starts[i]) + j) / FPS);
+        const img = await grab(film_, Math.min(b - 1, Math.max(a, starts[i]) + j));
         renderMs.push(Date.now() - s0);
         if (!p.stdin.write(img)) await Promise.race([new Promise(r => p.stdin.once('drain', r)), exited]);
       }

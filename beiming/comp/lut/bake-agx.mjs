@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { escapeFilterValue } from '../tool.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -22,11 +23,16 @@ const clamp01 = (v) => Math.min(1, Math.max(0, v));
 export const shaperEncode = (linearRgb) => linearRgb.map((v) =>
   (v > 0 ? clamp01((Math.log2(v / SHAPER.midGray) - SHAPER.minStops) / (SHAPER.maxStops - SHAPER.minStops)) : 0));
 
-/** 显示空间的线性编码值 [r, g, b] → sRGB 编码值，先截到 [0, 1]。 */
-export const srgbEncode = (linearRgb) => linearRgb.map((v) => {
+const srgbChannel = (v) => {
   const c = clamp01(v);
   return c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055;
-});
+};
+
+/** 显示空间的线性编码值 [r, g, b] → sRGB 编码值，先截到 [0, 1]（数组入参；单通道标量版见 stitch.mjs）。 */
+const srgbEncodeRgb = (linearRgb) => linearRgb.map(srgbChannel);
+
+/** 保持既有公开导出名与数组入参口径不变，内部实现以 srgbEncodeRgb 区分于 stitch.mjs 的标量版。 */
+export const srgbEncode = srgbEncodeRgb;
 
 /** 读 .cube 的文本。只认三维表、定义域 0 到 1；返回 { size, data }，data 按红最快、蓝最慢排，每点三个数。 */
 export function parseCube(text) {
@@ -76,23 +82,23 @@ export const applyShaperAndLut = (linearRgb, lut) => lookup(lut, shaperEncode(li
 
 /** 按镜头的 colorRef 分流：scene 走整形加查表（必须给 lut），display 只做 sRGB 编码。 */
 export function displayEncode(linearRgb, colorRef, lut) {
-  if (colorRef === 'display') return srgbEncode(linearRgb);
+  if (colorRef === 'display') return srgbEncodeRgb(linearRgb);
   if (colorRef === 'scene') return applyShaperAndLut(linearRgb, lut);
   throw new Error(`colorRef 只能是 scene、display，给的是 ${colorRef}`);
 }
 
 /**
  * 同一条分流写成 FFmpeg 的滤镜链，输入必须是线性光的浮点平面格式（gbrpf32le）。cubePath 是 .cube 的路径，只有 scene 用。
- * 路径里不得有单引号、冒号、反斜杠（滤镜参数的转义不在这里做）。
+ * 路径经 escapeFilterValue 按滤镜选项与滤镜图两级转义，支持 Windows 路径与含特殊字符的路径。
  */
 export function ffmpegFilter(colorRef, cubePath) {
   const planes = (expr) => ['r', 'g', 'b'].map((p) => `${p}='${expr.replaceAll('V', `${p}(X,Y)`)}'`).join(':');
   if (colorRef === 'display') return `geq=${planes('if(lte(clip(V,0,1),0.0031308),12.92*clip(V,0,1),1.055*pow(clip(V,0,1),1/2.4)-0.055)')}`;
   if (colorRef !== 'scene') throw new Error(`colorRef 只能是 scene、display，给的是 ${colorRef}`);
-  if (/['\\:]/.test(cubePath)) throw new Error('查找表的路径里不得有单引号、冒号、反斜杠');
+  if (typeof cubePath !== 'string' || !cubePath || cubePath.includes('\0')) throw new Error('查找表的路径必须是非空字符串且不含空字符');
   const { midGray, minStops, maxStops } = SHAPER;
   const shaper = `if(gt(V,0),clip((log(V/${midGray})/log(2)-(${minStops}))/${maxStops - minStops},0,1),0)`;
-  return `geq=${planes(shaper)},lut3d=file='${cubePath}':interp=tetrahedral`;
+  return `geq=${planes(shaper)},lut3d=file=${escapeFilterValue(cubePath)}:interp=tetrahedral`;
 }
 
 /** 起一个一次性的后台 Blender 跑 bake_agx.py。不出声（-noaudio），不读用户配置（--factory-startup）。 */

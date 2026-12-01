@@ -213,7 +213,7 @@ TSL 版与现有 GLSL 版在同一量级（KR 6–8 差在 ±15% 内，两边计
 
 `engine/offscreen/tsl/look.js` 把 `engine/look/index.js` 的后期链按同一个顺序在 TSL 里串起来：主场景（HalfFloat、带深度）→ 墨线（7.6）→ bloom → 调色 → 输出变换（线性 → sRGB 数值）→ Kuwahara（远处换半径，7.5）→ 叠墨线 → 纸纹 → 暗角 →（颗粒）。各道是独立模块：`tsl/{bloom,grade,paper,compose}.js`，共用 `tsl/{noise,pass,color}.js`。参数合并、默认值与种子直接用 `engine/look/index.js` 导出的纯函数（`lookDefaults`、`lookParams`、`grainCellOf`、`grainSeedOf`），语义不另抄一份，风格锁定的 `lookDefaults.params` 原样可用。
 
-用法：`const look = createLook({ THREE, TSL, renderer }, { width, height, ss: 2, msaa: 0, defaults, paper })`；每帧 `look.render(scene, camera, { t, ...每帧参数 })` 画中间缓冲，`pipeline(look.output).render()` 出最终画面。`look.node` 是与 GLSL 版写进目标的字节一致的 sRGB 数值，`look.output` 是它过了 `sRGBTransferEOTF` 的版本：宿主的渲染目标本身是 sRGB 的，直接交 `look.node` 会被编码两次。这一来一回在 8 位上至多差 1 级，是宿主目标约定带来的，不是算法差异。
+用法：`const look = createLook({ THREE, TSL, renderer }, { width, height, ss: 2, msaa: 0, defaults, paper })`；每帧 `look.render(scene, camera, { t, ...每帧参数 })` 画中间缓冲，`pipeline(look.output).render()` 出最终画面。颗粒与墨线换种子的帧率记在各自的实例上：`createLook` 写了 `fps` 就用它；没写时按 24，交给 `film.work({ fps, look })` 的由它绑成本片帧率，同一进程里帧率不同的几部作品互不影响。`look.node` 是与 GLSL 版写进目标的字节一致的 sRGB 数值，`look.output` 是它过了 `sRGBTransferEOTF` 的版本：宿主的渲染目标本身是 sRGB 的，直接交 `look.node` 会被编码两次。这一来一回在 8 位上至多差 1 级，是宿主目标约定带来的，不是算法差异。
 
 **一致性**：同一个场景（7.6 的 `ink-scene`），风格锁定 `beiming-original.v1` 的真实参数，GLSL 在无头 Chrome 的 WebGL 里跑 `createLook`（msaa 0），TSL 在 Dawn 里跑，320×180、ss = 2：
 

@@ -4,14 +4,15 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import process from 'node:process';
 import { test } from 'node:test';
 import { tools } from '../stitch.mjs';
 import { agxChain, applyAgxChain, parseCube } from './bake-agx.mjs';
-import { chainFilter, ensureViewChain, ffmpegPixels, opsFilter, opsJson, readChainLock, verifyViewChain } from './view-chain.mjs';
+import * as viewChainMod from './view-chain.mjs';
+import { chainFilter, deriveViewChain, ensureViewChain, ffmpegPixels, opsFilter, opsJson, readChainLock, verifyViewChain } from './view-chain.mjs';
 
 const hex = (b) => createHash('sha256').update(b).digest('hex');
 const code = (c) => (e) => e.code === c;
@@ -44,6 +45,210 @@ test('目录核对：缺文件报 env.missing-tool，内容不对或多出文件
   assert.deepEqual(verifyViewChain(dir, lock), [{ file: '00-ops.json', sha256: hex('[]\n') }]);
   writeFileSync(join(dir, 'extra.cube'), '');
   assert.throws(() => verifyViewChain(dir, lock), code('env.lib-mismatch'));
+});
+
+test('目录核对：异常目录项与非目录路径按契约报错，不抛裸系统错', (t) => {
+  const work = temp(t);
+  const lock = { name: 'x', blender: { '0.0': {} }, chain: [{ file: '00-ops.json', sha256: hex('[]\n') }] };
+
+  // 应为文件的算子条目实际是目录：不抛裸 EISDIR
+  const subDirCase = join(work, 'entry-is-dir');
+  mkdirSync(join(subDirCase, '00-ops.json'), { recursive: true });
+  assert.throws(() => verifyViewChain(subDirCase, lock), code('env.lib-mismatch'));
+
+  // 算子目录本身是普通文件：不抛裸 ENOTDIR
+  const fileAsDir = join(work, 'dir-is-file');
+  writeFileSync(fileAsDir, 'not-a-dir');
+  assert.throws(() => verifyViewChain(fileAsDir, lock), code('env.lib-mismatch'));
+
+  // 算子目录的上级路径是普通文件（含多层子路径）：不抛裸 ENOTDIR，也不在 Windows 返回 ENOENT 时误报缺文件
+  assert.throws(() => verifyViewChain(join(fileAsDir, 'agx-mhc'), lock), code('env.lib-mismatch'));
+  assert.throws(() => verifyViewChain(join(fileAsDir, 'nested', 'agx-mhc'), lock), code('env.lib-mismatch'));
+
+  // 正常不存在的算子目录（上级都是目录）：仍报 env.missing-tool
+  assert.throws(() => verifyViewChain(join(work, 'not-created-yet', 'agx-mhc'), lock), code('env.missing-tool'));
+
+  if (process.platform !== 'win32') {
+    const brokenLinkCase = join(work, 'entry-is-broken-link');
+    mkdirSync(brokenLinkCase, { recursive: true });
+    symlinkSync(join(work, 'no-such-target'), join(brokenLinkCase, '00-ops.json'));
+    assert.throws(() => verifyViewChain(brokenLinkCase, lock), code('env.lib-mismatch'));
+
+    const dirLinkCase = join(work, 'entry-is-link-to-dir');
+    const targetDir = join(work, 'some-dir');
+    mkdirSync(dirLinkCase, { recursive: true });
+    mkdirSync(targetDir, { recursive: true });
+    symlinkSync(targetDir, join(dirLinkCase, '00-ops.json'));
+    assert.throws(() => verifyViewChain(dirLinkCase, lock), code('env.lib-mismatch'));
+
+    const brokenRoot = join(work, 'dir-is-broken-link');
+    symlinkSync(join(work, 'missing-root-target'), brokenRoot);
+    assert.throws(() => verifyViewChain(brokenRoot, lock), code('env.lib-mismatch'));
+    assert.throws(() => verifyViewChain(join(brokenRoot, 'agx-mhc'), lock), code('env.lib-mismatch'));
+  }
+});
+
+/** 构造一个输出指定文件名但错误哈希算子链的假 Blender 启动器（仅 POSIX shell） */
+function makeFakeBlender(workDir, { fail = false } = {}) {
+  const scriptPath = join(workDir, fail ? 'fake-blender-fail.mjs' : 'fake-blender-bad-hash.mjs');
+  if (fail) {
+    writeFileSync(scriptPath, 'process.stderr.write("fake blender failed\\n"); process.exit(1);\n');
+  } else {
+    const body = `
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+const idx = process.argv.indexOf('--');
+const job = JSON.parse(process.argv[idx + 1]);
+const root = join(dirname(job.outPath), 'fake-ocio');
+const luts = join(root, 'luts');
+mkdirSync(luts, { recursive: true });
+const config = join(root, 'config.ocio');
+writeFileSync(config, 'ocio_profile_version: 2\\n');
+const mkCube = (v) => ['LUT_3D_SIZE 2', ...Array.from({ length: 8 }, () => v.join(' '))].join('\\n') + '\\n';
+writeFileSync(join(luts, 'luminance_compensation_bt2020.cube'), mkCube([0.1, 0.2, 0.3]));
+writeFileSync(join(luts, 'AgX_Base_sRGB.cube'), mkCube([0.4, 0.5, 0.6]));
+writeFileSync(job.outPath, JSON.stringify({
+  ocio: '2.5.0',
+  blender: '5.2.0 LTS',
+  config,
+  luts,
+  display: 'sRGB',
+  view: 'AgX',
+  look: 'AgX - Medium High Contrast',
+  ops: [
+    { op: 'log', base: 2, forward: true },
+    { op: 'lut3d', size: 2, probe: [[0, 0, 0, [0.1, 0.2, 0.3]]] },
+    { op: 'log', base: 2, forward: false },
+    { op: 'lut3d', size: 2, probe: [[0, 0, 0, [0.4, 0.5, 0.6]]] },
+    { op: 'exponent', value: [2.4, 2.4, 2.4, 1], negative: 'NEGATIVE_CLAMP', forward: true },
+  ],
+}));
+`;
+    writeFileSync(scriptPath, body);
+  }
+  const binPath = join(workDir, fail ? 'fake-blender-fail' : 'fake-blender-bad-hash');
+  writeFileSync(binPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, { mode: 0o700 });
+  return binPath;
+}
+
+test('ensureViewChain 派生结果核不过清单时不得落盘脏算子或破坏已有目录', { skip: process.platform === 'win32' && 'POSIX shell 启动器' }, async (t) => {
+  const work = temp(t);
+  const fakeBlender = makeFakeBlender(work);
+
+  // 目标目录尚不存在：核不过清单时不得建出脏目录，也不残留临时目录
+  const freshParent = join(work, 'fresh');
+  const freshDir = join(freshParent, 'agx-mhc');
+  await assert.rejects(() => ensureViewChain({ blenderBin: fakeBlender, dir: freshDir }), code('env.lib-mismatch'));
+  assert.equal(existsSync(freshDir), false, '核不过清单的脏算子不得落盘');
+  assert.deepEqual(readdirSync(freshParent), [], '不得残留临时目录');
+
+  // 目标目录已有旧内容：核不过清单时不得删除或覆写旧目录
+  const existingParent = join(work, 'existing');
+  const existingDir = join(existingParent, 'agx-mhc');
+  mkdirSync(existingDir, { recursive: true });
+  writeFileSync(join(existingDir, '00-ops.json'), 'old-valid-bytes\n');
+  writeFileSync(join(existingDir, 'sentinel.txt'), 'keep-me');
+  await assert.rejects(() => ensureViewChain({ blenderBin: fakeBlender, dir: existingDir }), code('env.lib-mismatch'));
+  assert.equal(readFileSync(join(existingDir, '00-ops.json'), 'utf8'), 'old-valid-bytes\n', '已有文件不得被脏算子覆盖');
+  assert.equal(readFileSync(join(existingDir, 'sentinel.txt'), 'utf8'), 'keep-me', '已有目录不得被提前删除');
+  assert.deepEqual(readdirSync(existingParent), ['agx-mhc'], '不得残留临时目录');
+});
+
+test('deriveViewChain 替换已有目录时成功则无残留，派生失败则保留旧目录', { skip: process.platform === 'win32' && 'POSIX shell 启动器' }, async (t) => {
+  const work = temp(t);
+  const okFake = makeFakeBlender(work);
+  const failFake = makeFakeBlender(work, { fail: true });
+
+  const parent = join(work, 'derive');
+  const dir = join(parent, 'agx-mhc');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'old.txt'), 'before');
+
+  // 派生阶段失败时保留旧目录且不留临时目录
+  await assert.rejects(() => deriveViewChain({ blenderBin: failFake, dir }), /fake blender failed/);
+  assert.equal(readFileSync(join(dir, 'old.txt'), 'utf8'), 'before');
+  assert.deepEqual(readdirSync(parent), ['agx-mhc']);
+
+  // 派生成功时整目录替换为新算子并清理备份与临时目录
+  const derived = await deriveViewChain({ blenderBin: okFake, dir });
+  assert.equal(derived.chain.length, 5);
+  assert.equal(existsSync(join(dir, 'old.txt')), false);
+  assert.deepEqual(readdirSync(dir).sort(), derived.chain.map((x) => x.file).sort());
+  assert.deepEqual(readdirSync(parent), ['agx-mhc']);
+});
+
+test('publishViewChainDir 替换与回滚同时失败时保留旧目录备份并报告路径，回滚成功时正常清理暂存目录', (t) => {
+  assert.equal(typeof viewChainMod.publishViewChainDir, 'function', 'view-chain.mjs 应导出 publishViewChainDir');
+  const work = temp(t);
+
+  // 1. 替换失败且回滚也失败：保留 backup 目录，错误消息与属性报告备份路径，不把恢复副本删掉
+  const case1 = join(work, 'rollback-fail');
+  const target1 = join(case1, 'agx-mhc');
+  const tmp1 = join(case1, '.view-chain-tmp1');
+  const staged1 = join(tmp1, 'chain');
+  const backup1 = join(tmp1, 'backup');
+  mkdirSync(target1, { recursive: true });
+  mkdirSync(staged1, { recursive: true });
+  writeFileSync(join(target1, 'old.txt'), 'keep-old-content');
+  writeFileSync(join(staged1, 'new.txt'), 'staged-content');
+  writeFileSync(join(tmp1, 'scratch.json'), '{}');
+
+  const replaceErr = Object.assign(new Error('EACCES: replace failed'), { code: 'EACCES' });
+  const rollbackErr = Object.assign(new Error('EIO: rollback failed'), { code: 'EIO' });
+  let caught = null;
+  try {
+    viewChainMod.publishViewChainDir(staged1, target1, tmp1, {
+      fsOps: {
+        lstatSync,
+        readdirSync,
+        rmSync,
+        renameSync: (src, dst) => {
+          if (src === target1 && dst === backup1) return renameSync(src, dst);
+          if (src === staged1 && dst === target1) throw replaceErr;
+          if (src === backup1 && dst === target1) throw rollbackErr;
+          return renameSync(src, dst);
+        },
+      },
+    });
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, '替换与回滚都失败时应抛错');
+  assert.equal(caught.code, 'EACCES');
+  assert.equal(caught.backupPath, backup1);
+  assert.equal(caught.rollbackError, rollbackErr);
+  assert.ok(caught.message.includes(backup1), `错误消息应报告备份路径：${caught.message}`);
+  assert.equal(existsSync(backup1), true, '回滚失败时必须保留旧目录备份');
+  assert.equal(readFileSync(join(backup1, 'old.txt'), 'utf8'), 'keep-old-content');
+  assert.equal(existsSync(staged1), false, '非备份的暂存内容应正常清理');
+  assert.equal(existsSync(join(tmp1, 'scratch.json')), false, '非备份的临时文件应正常清理');
+
+  // 2. 替换失败但回滚成功：恢复旧目录，并清理整个暂存目录
+  const case2 = join(work, 'rollback-ok');
+  const target2 = join(case2, 'agx-mhc');
+  const tmp2 = join(case2, '.view-chain-tmp2');
+  const staged2 = join(tmp2, 'chain');
+  mkdirSync(target2, { recursive: true });
+  mkdirSync(staged2, { recursive: true });
+  writeFileSync(join(target2, 'old.txt'), 'restored-content');
+  writeFileSync(join(staged2, 'new.txt'), 'staged-content');
+
+  assert.throws(
+    () => viewChainMod.publishViewChainDir(staged2, target2, tmp2, {
+      fsOps: {
+        lstatSync,
+        readdirSync,
+        rmSync,
+        renameSync: (src, dst) => {
+          if (src === staged2 && dst === target2) throw replaceErr;
+          return renameSync(src, dst);
+        },
+      },
+    }),
+    (err) => err === replaceErr,
+  );
+  assert.equal(readFileSync(join(target2, 'old.txt'), 'utf8'), 'restored-content');
+  assert.equal(existsSync(tmp2), false, '回滚成功后应清理整个暂存目录');
 });
 
 test('算子参数取 10 位有效数字：两种架构上 OCIO 合并矩阵末位不同的同一个数写出同样的字节，整数与字符串不动', () => {

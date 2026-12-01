@@ -221,7 +221,7 @@ function cameraAt(pack, k, size) {
 
 /**
  * 交不出的请求报带码的错：要的输出没声明 → contract.unsupported-output；快门参数出值域 → usage.bad-argument；
- * 快门角 0 配多个子帧 → contract.shutter-conflict；快门角大于 0 → contract.unsupported-option（内核没有运动模糊）；
+ * 快门角 0 配多个子帧 → contract.shutter-conflict；快门角大于 0 → contract.unsupported-option（内核有运动模糊，这里还没把快门交给它，见 README.md「运动模糊」）；
  * 采样数、缩放出值域 → usage.bad-argument。取值次序：这次调用 → 锁文件 → 镜头条目 → 能力声明。
  */
 export function planRender(c, shot, size, tier, opts, want, locked) {
