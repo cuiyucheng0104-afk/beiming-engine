@@ -5,8 +5,8 @@
 //   npm run check:fence -- --base origin/main --fence …
 // 逻辑照 cuiyucheng0104-afk/mission-orchestrator 的 scripts/check_fence.py（7688ddc）移植，零依赖。
 //
-// 改动集合（防逃逸）：回到仓库根（子目录里 ls-files 只列该子目录）；`git diff --name-only --no-renames -z <merge-base>`
-// 覆盖已提交与未提交（--no-renames：把文件移出 forbidden 目录也算碰了它）；再加 `git ls-files --others --exclude-standard -z`
+// 改动集合（防逃逸）：回到仓库根（子目录里 ls-files 只列该子目录）；`git diff --name-only --no-renames -z <merge-base>` 与
+// `git diff --cached --name-only --no-renames -z <merge-base>` 覆盖已提交、已暂存与未提交（--no-renames：把文件移出 forbidden 目录也算碰了它）；再加 `git ls-files --others --exclude-standard -z`
 // 的未跟踪文件。路径一律 NUL 分隔；git 输出的文件路径原样使用（各平台都是 /，字面带 \ 的文件名不能当目录分隔），
 // 只有用户给的模式才把 \ 归一成 /。再查 `git ls-files -v -z`：有 assume-unchanged（小写标记）或 skip-worktree（S）的文件会让 git diff
 // 看不见改动，一律拦下（稀疏检出的仓库里 skip-worktree 很常见，会被拦：在完整检出里跑）。
@@ -105,7 +105,7 @@ export const command = defineCommand({
   name: 'check-fence',
   summary: '改动围栏硬门禁：自 --base 以来改动的文件必须都在 fence 内、forbidden 外',
   usage: ['node tools/check-fence.mjs --base <基准> (--fence <模式>… [--forbidden <模式>…] | --contract <文件>) [--repo <目录>] [--json]'],
-  description: ['已提交、未提交与未跟踪的改动都查（.gitignore 忽略的文件 git 看不到，查不了）。forbidden 优先于 fence；`dir/` 只匹配目录之下。',
+  description: ['已提交、已暂存、未提交与未跟踪的改动都查（.gitignore 忽略的文件 git 看不到，查不了）。forbidden 优先于 fence；`dir/` 只匹配目录之下。',
     '--contract 与 --fence / --forbidden 可同时给，取并集。契约文件只认块状 YAML 列表，行内写法、大写或带引号的键名、`-` 后漏空格都会被拒绝。',
     '用 git update-index --assume-unchanged / --skip-worktree 藏起来的改动 git diff 看不到，一律拦下（稀疏检出里 skip-worktree 很常见，请在完整检出里跑）。'],
   options: {
@@ -135,6 +135,7 @@ export const command = defineCommand({
     const base = git1(root, 'merge-base', baseRef, 'HEAD');
     const changed = [...new Set([
       ...git(root, 'diff', '--name-only', '--no-renames', '-z', base),
+      ...git(root, 'diff', '--cached', '--name-only', '--no-renames', '-z', base),
       ...git(root, 'ls-files', '--others', '--exclude-standard', '-z'),
     ])].sort();
     // assume-unchanged（小写标记）与 skip-worktree（S）让 git diff 看不到改动：不管改没改都当作围栏不通过
