@@ -190,7 +190,8 @@ def kill_tree(p, grace=5.0):
                     # 继续处理其余子孙并尝试升级，同时保留首次硬错误。
                     if failure is None:
                         failure = exc
-        until = time.monotonic() + grace
+        wait_limit = grace if (sig == signal.SIGTERM or failure is not None) else max(grace, 5.0)
+        until = time.monotonic() + wait_limit
         while time.monotonic() < until and any(alive(x) for x in tree):
             time.sleep(0.05)
         if not any(alive(x) for x in tree):

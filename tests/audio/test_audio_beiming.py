@@ -247,13 +247,15 @@ class Interrupt(unittest.TestCase):
     def mixing(self):
         return any('mix.py' in c for c in self.cmdlines())
 
-    def imported(self):
-        """mix.py 的最后一个导入（score）已经完成：PYTHONPROFILEIMPORTTIME=1 时每个导入完成都往 stderr 写一行 `| score`。
-        信号落在 scipy 等 C 扩展的初始化中途会被包成 ImportError 并打堆栈，那不是这条测试要测的 Ctrl+C；
-        只看进程在不在不够（负载高时导入要好几秒），要等导入真的完成"""
-        self.log.flush()
-        with open(self.log.name, encoding='utf-8', errors='replace') as f:
-            return any(ln.rstrip().endswith('| score') for ln in f)
+    def jit_ready(self, cache_dir):
+        """mix.py 的首个 Numba 函数（_svf）已完成首次编译并原子落盘 .nbc 缓存。
+        信号落在顶层 C 扩展导入或 numba/llvmlite 编译期的 ctypes 回调、对象析构中途时，
+        上游会打印与本测试无关的 Traceback（甚至由 ctypes 吞掉 SystemExit）；
+        等独立缓存目录出现 .nbc 后立刻发 Ctrl+C，既避开导入与首次 JIT 初始化窗口，又停在混音主体计算期。"""
+        for _, _, files in os.walk(cache_dir):
+            if any(fn.endswith('.nbc') for fn in files):
+                return True
+        return False
 
     def cmdlines(self):
         keys = {self.td, os.path.realpath(self.td)}
@@ -286,8 +288,9 @@ class Interrupt(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.td, 'out', 'mix.wav')))
 
     def test_ctrl_c_to_callers_group_exits_130_without_traceback(self):
-        p = self.start([sys.executable, 'audio/build.py'], lambda: self.mixing() and self.imported(), PYTHONPROFILEIMPORTTIME='1')
-        time.sleep(0.5)
+        cache_dir = os.path.join(self.tmp, 'numba-cache')
+        os.makedirs(cache_dir, exist_ok=True)
+        p = self.start([sys.executable, 'audio/build.py'], lambda: self.mixing() and self.jit_ready(cache_dir), NUMBA_CACHE_DIR=cache_dir)
         os.killpg(p.pid, signal.SIGINT)   # 终端 Ctrl+C：build.py 与同组的 mix.py 一起收到
         self.assert_clean_exit(p, 130)
         self.log.seek(0)
