@@ -112,6 +112,27 @@ test('lab/kun_peng.js：传 ?cam=... 自由机位参数时必须选中 EXTRA.cus
   assert.equal(cam.fov, 45);
 });
 
+test('lab/kun_peng.js：同时传 ?view=hero&cam=... 时保留显式 view 优先级，未知 view 维持主干回退默认机位', async () => {
+  // 1. 同时传 view=hero 与 cam：显式固定机位 hero 优先，旧链接不切到自由机位
+  const both = runLabPage('lab/kun_peng.js', '?test=kun_peng&view=hero&cam=100,200,300&at=10,20,30&fov=45');
+  await both.promise;
+  assert.equal(both.win.READY, true);
+  both.win.render(0);
+  const camHero = both.getCamera();
+  assert.deepEqual(camHero.position.toArray(), [120, -60, -700], '同时传 view=hero 与 cam 时应保留 hero 固定机位');
+  assert.deepEqual(both.getLookAt(), [-70, 50, 0]);
+  assert.equal(camHero.fov, 40);
+
+  // 2. 传未知 view（无论是否带 cam）均维持主干回退 BASE_VIEWS[0] 的行为
+  for (const qs of ['?test=kun_peng&view=unknown&cam=100,200,300', '?test=kun_peng&view=unknown']) {
+    const unk = runLabPage('lab/kun_peng.js', qs);
+    await unk.promise;
+    assert.equal(unk.win.READY, true);
+    unk.win.render(0);
+    assert.deepEqual(unk.getCamera().position.toArray(), [-20, -95, -1010], `${qs} 应回退默认 BASE_VIEWS[0]`);
+  }
+});
+
 test('lab/kun_refine.js：只传 ?cam=x,y,z 省略 &at= 时默认看向 [0,0,0]，不抛 TypeError', async () => {
   const run = runLabPage('lab/kun_refine.js', '?test=kun_refine&cam=120,240,-360');
   await run.promise;

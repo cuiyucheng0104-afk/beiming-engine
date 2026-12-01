@@ -42,7 +42,7 @@ if (q.get('cam')) {
 }
 kun.group.rotation.x = ROLL;
 kun.fitShadow(key, { size: 4096 });
-const forced = EXTRA[q.get('cam') ? 'custom' : q.get('view')];
+const forced = q.get('view') ? EXTRA[q.get('view')] : (q.get('cam') ? EXTRA.custom : undefined);
 const WT = q.has('wt') ? +q.get('wt') : null, BT = q.has('bt') ? +q.get('bt') : null;
 
 window.DUR = 4;

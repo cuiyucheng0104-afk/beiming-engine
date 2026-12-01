@@ -144,7 +144,7 @@ test('createHost：初始化完成或失败后还原 globalThis.self；recordFau
     try {
       await host1.load(workFile);
       events.length = 0;
-      assert.throws(() => host1.dispose(), /work dispose boom/);
+      await assert.rejects(() => host1.dispose(), /work dispose boom/);
       assert.ok(events.includes('pipeline.dispose'), '应继续释放 pipeline');
       assert.ok(events.includes('rm:uncapturederror'), '应继续移除 GPU 错误监听');
       assert.ok(events.includes('target.dispose'), '应继续释放 RenderTarget');
@@ -160,6 +160,75 @@ test('createHost：初始化完成或失败后还原 globalThis.self；recordFau
   } finally {
     if (hadSelf && prevSelfDesc) Object.defineProperty(globalThis, 'self', prevSelfDesc);
     else delete globalThis.self;
+  }
+});
+
+test('createHost：renderer.dispose() 返回异步拒绝 Promise 时等待其落定后再销毁自有设备并抛出拒绝', async () => {
+  const events = [];
+  let rejectRendererDispose;
+  const ownDevice = {
+    limits: { maxTextureDimension2D: 8192 },
+    addEventListener(type) { events.push(`add:${type}`); },
+    removeEventListener(type) { events.push(`rm:${type}`); },
+    destroy() { events.push('ownDevice.destroy'); },
+  };
+  const mockGpu = {
+    THREE: {
+      SRGBColorSpace: 'srgb',
+      WebGPURenderer: class {
+        constructor({ device }) { this.backend = { isWebGPUBackend: true, device }; }
+        async init() {}
+        setSize() {}
+        dispose() {
+          events.push('renderer.dispose:start');
+          return new Promise((_res, rej) => { rejectRendererDispose = rej; });
+        }
+      },
+      RenderTarget: class { dispose() { events.push('target.dispose'); } },
+      RenderPipeline: class { dispose() { events.push('pipeline.dispose'); } },
+    },
+    TSL: {},
+  };
+
+  const hadNav = Object.prototype.hasOwnProperty.call(globalThis, 'navigator');
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', {
+    value: {
+      gpu: {
+        async requestAdapter() {
+          return { features: new Set(), async requestDevice() { return ownDevice; } };
+        },
+      },
+    },
+    configurable: true,
+  });
+  try {
+    const host = await createHost({ gpu: mockGpu, width: 32, height: 32 });
+    host.pipeline({});
+    events.length = 0;
+
+    const disposePromise = host.dispose();
+    // renderer.dispose() 尚未落定时，绝不可提前销毁自有设备
+    await Promise.resolve();
+    assert.ok(events.includes('renderer.dispose:start'), '应已发起 renderer.dispose()');
+    assert.equal(events.includes('ownDevice.destroy'), false, 'renderer.dispose() 落定前不得提前调用 ownDevice.destroy()');
+
+    events.push('renderer.dispose:reject');
+    rejectRendererDispose(new Error('async renderer dispose boom'));
+
+    assert.ok(disposePromise && typeof disposePromise.then === 'function', 'host.dispose() 应返回 Promise 以传播异步清理结果');
+    await assert.rejects(() => disposePromise, /async renderer dispose boom/);
+    assert.deepEqual(events, [
+      'pipeline.dispose',
+      'rm:uncapturederror',
+      'target.dispose',
+      'renderer.dispose:start',
+      'renderer.dispose:reject',
+      'ownDevice.destroy',
+    ]);
+  } finally {
+    if (hadNav && prevNavDesc) Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+    else delete globalThis.navigator;
   }
 });
 

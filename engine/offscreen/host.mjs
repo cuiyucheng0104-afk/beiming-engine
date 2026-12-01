@@ -61,8 +61,8 @@ export async function createHost({ gpu, width, height, fps = 24, device, query =
       }
     });
   } catch (e) {
-    renderer?.dispose();
-    if (ownsDevice) device.destroy();
+    try { await renderer?.dispose?.(); } catch { /* 忽略清理异常 */ }
+    if (ownsDevice) { try { device.destroy(); } catch { /* 忽略清理异常 */ } }
     throw e;
   }
   device.addEventListener('uncapturederror', onGpuError);
@@ -115,16 +115,24 @@ export async function createHost({ gpu, width, height, fps = 24, device, query =
       if (!gpuTex) throw new CliError('failure.gpu', '渲染目标未分配 GPU 纹理（作品 render(f) 没有向目标绘制任何内容）', null);
       return yuvPacker.packTexture(gpuTex).then(px => { check(); return px; });
     },
-    dispose() {
+    async dispose() {
       let firstErr;
-      const run = fn => { try { fn(); } catch (e) { firstErr ??= e; } };
-      for (const w of works) run(() => w.dispose?.());
-      for (const p of pipelines) run(() => p.dispose?.());
-      run(() => yuvPacker?.dispose());
-      run(() => device.removeEventListener('uncapturederror', onGpuError));
-      run(() => target.dispose());
-      run(() => renderer.dispose());
-      if (ownsDevice) run(() => device.destroy());
+      const run = fn => {
+        try {
+          const res = fn();
+          if (res && typeof res.then === 'function') return res.catch(e => { firstErr ??= e; });
+        } catch (e) {
+          firstErr ??= e;
+        }
+        return null;
+      };
+      for (const w of works) { const p = run(() => w.dispose?.()); if (p) await p; }
+      for (const p of pipelines) { const pr = run(() => p.dispose?.()); if (pr) await pr; }
+      { const pr = run(() => yuvPacker?.dispose()); if (pr) await pr; }
+      { const pr = run(() => device.removeEventListener('uncapturederror', onGpuError)); if (pr) await pr; }
+      { const pr = run(() => target.dispose()); if (pr) await pr; }
+      { const pr = run(() => renderer.dispose()); if (pr) await pr; }
+      if (ownsDevice) { const pr = run(() => device.destroy()); if (pr) await pr; }
       if (firstErr !== undefined) throw firstErr;
     },
   };
