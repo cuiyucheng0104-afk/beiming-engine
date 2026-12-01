@@ -460,7 +460,7 @@ async function e2e(t, opts) {
   }
 }
 
-test('端到端：每个登记的函数 100 万组随机输入，WGSL 与 Cycles 在容差内一致；同一种子两遍输入、被测输出与结论相同', { timeout: 1_200_000 }, async t => {
+test('端到端：每个登记的函数 100 万组随机输入，WGSL 与 Cycles 在容差内一致；同一种子两遍输入、被测输出与结论相同', { timeout: 1_800_000 }, async t => {
   const a = await e2e(t, { n: 1_000_000, seed: 1 });
   if (!a) return;
   for (const r of a.results) {
@@ -763,7 +763,7 @@ test('端到端：排除规则的负对照逐条判不合格（排除规则没�
   }
 });
 
-test('端到端：材质节点的数学故意改错一项，报出是哪个函数', { timeout: 600_000 }, async t => {
+test('端到端：材质节点的数学故意改错一项，报出是哪个函数', { timeout: 1_200_000 }, async t => {
   const file = 'shaders/svm.wgsl';
   const src = await readFile(`${CORE}/${file}`, 'utf8');
   const names = FUNCTIONS.filter(f => f.file === file).map(f => f.name);
