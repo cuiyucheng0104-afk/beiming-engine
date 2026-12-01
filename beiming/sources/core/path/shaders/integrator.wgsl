@@ -260,7 +260,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         jy = filter_table_read(rand_filter.y, 0);
     }
     let ndc = vec2<f32>((f32(gid.x) + jx) / f32(w) * 2.0 - 1.0, 1.0 - (f32(gid.y) + jy) / f32(h) * 2.0);
-    var d = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (ndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (ndc.y * P.cam_pos.w));
+    let dc = P.cam_fwd.xyz + P.cam_right.xyz * (ndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (ndc.y * P.cam_pos.w);
+    var d = normalize(dc);
+    // 北冥：光线锥的张角取 Cycles 相机光线在这个方向上的紧凑微分（kernel/camera/camera.h 的 camera_sample_perspective：方向往
+    // 右、往上各挪一个像素格，归一化之后与原方向的差，differential_make_compact 取两个长度的平均）。画面中心就是
+    // 2·tan(fovY/2)/高，离开中心变小（约 cos θ 到 cos² θ 之间）；原来一律取中心的值，凹凸的偏移在画面边上大出约一成
+    let px = 2.0 * P.cam_pos.w / lod_height();
+    let cone_a = 0.5 * (length(normalize(dc + P.cam_right.xyz * px) - d) + length(normalize(dc + P.cam_up.xyz * px) - d));
     var o = P.cam_pos.xyz;
     // 北冥：薄透镜（景深），P.cam_right.w 是镜头半径（0 就是针孔，这一段不进）、P.cam_up.w 是对焦距离，怎么从 f 值与传感器
     // 尺寸换来见 src/lib.rs 的 prepare_with_seed。式子照 Cycles 的 camera_sample_perspective（kernel/camera/camera.h 第 75 到
@@ -302,7 +308,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     ray.self_prim = OBJECT_NONE;
     ray.self_inst = NO_INST;
     ray.cone_w = 0.0;
-    ray.cone_a = 2.0 * P.cam_pos.w / lod_height();
+    ray.cone_a = cone_a;
 
     state.legacy.mirror_path = false;
     state.legacy.bm_surf = false;
