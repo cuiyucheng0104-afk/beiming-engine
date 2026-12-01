@@ -38,9 +38,9 @@ export function compareFrames({ ref, cur, tolerance = {}, strict = false, outDir
     summary[row.status]++;
     if (outDir && !stats.sizeMismatch) {
       const heat = diffHeatmap(A, B);
-      const f = path.join('diff', path.basename(c.file));
-      fs.writeFileSync(path.join(outDir, f), encodePNG(heat));
-      row.diff = f;
+      const name = path.win32.basename(c.file);
+      fs.writeFileSync(path.join(outDir, 'diff', name), encodePNG(heat));
+      row.diff = `diff/${name}`;
       if (row.status === 'differs' && sheetRows.length < maxSheet) sheetRows.push([A, B, heat]);
     }
     frames.push(row);

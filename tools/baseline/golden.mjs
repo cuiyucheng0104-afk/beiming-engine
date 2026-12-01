@@ -465,7 +465,7 @@ async function cmdApprove(opts, sets) {
   const pk = opts.platform;
   const doc = readPlatformSafe(pk);
   if (!doc) throw new CliError('contract.no-candidate', `没有 ${platformRel(pk)}`, { hint: `先在 ${pk} 上 capture --platform ${pk}（CI 的 smoke-render 首次运行会采集并上传工件 golden-capture，在仓库根目录解开）`, exitCode: EXIT.CONTRACT });
-  const at = new Date().toISOString(), result = [];
+  const at = new Date().toISOString(), result = [], pending = [];
   const commit = opts.commit ? resolveCommit(ROOT, opts.commit) : null;
   for (const s of names) {
     const c = doc.sets[s];
@@ -482,20 +482,23 @@ async function cmdApprove(opts, sets) {
       });
     }
     const approval = { by: opts.by.trim(), reason: opts.reason.trim(), commit: sha, at, ...(opts.ref ? { ref: opts.ref } : {}) };
-    const { status, ...rest } = c;
+    const { status: _status, ...rest } = c;
     const baseline = { ...rest, source: { ...c.source, commit: sha, ...(sha !== c.source.commit ? { capturedAt: c.source.commit } : {}) }, approval };
-    result.push({ set: s, platformKey: pk, commit: sha, capturedAt: c.source.commit, frames: c.frameCount, after: c.framesDigest, dryRun: !!opts.dryRun });
-    log(`${s}（${pk}）：候选 ${c.frameCount} 帧转正，登记提交 ${sha.slice(0, 12)}${sha !== c.source.commit ? `（采集于 ${c.source.commit.slice(0, 12)}，像素路径摘要一致）` : ''}`);
-    if (opts.dryRun) continue;
-    doc.sets[s] = baseline;
-    appendApproval(ROOT, {
+    const rec = {
       at, kind: 'golden-baseline', set: s, platformKey: pk, device: c.device, by: approval.by, reason: approval.reason, commit: sha,
       ...(opts.ref ? { ref: opts.ref } : {}), capturedAt: c.source.commit, before: null, after: c.framesDigest, setHash: c.setHash,
-      added: c.frames.length, removed: 0, changed: 0,
-    });
+      ...diffFrames(null, c.frames),
+    };
+    pending.push({ set: s, baseline, rec, frameCount: c.frameCount, sha, capturedAt: c.source.commit });
+    result.push({ set: s, platformKey: pk, commit: sha, capturedAt: c.source.commit, frames: c.frameCount, after: c.framesDigest, dryRun: !!opts.dryRun });
+  }
+  for (const p of pending) {
+    log(`${p.set}（${pk}）：候选 ${p.frameCount} 帧转正，登记提交 ${p.sha.slice(0, 12)}${p.sha !== p.capturedAt ? `（采集于 ${p.capturedAt.slice(0, 12)}，像素路径摘要一致）` : ''}`);
   }
   if (opts.dryRun) return { data: result };
+  for (const p of pending) doc.sets[p.set] = p.baseline;
   const f = writePlatform(ROOT, pk, doc);
+  for (const p of pending) appendApproval(ROOT, p.rec);
   return { outputs: [out(f, 'golden-manifest'), out(path.join(ROOT, APPROVALS), 'approval-log')], data: result };
 }
 
@@ -658,7 +661,7 @@ export const command = defineCommand({
     'node tools/baseline/golden.mjs compare --set beiming-core,lab,templates --strict',
     'node tools/baseline/golden.mjs compare --set lab --perturb lw=2            # 灵敏度自检：应当 exit 4',
     'node tools/baseline/golden.mjs compare --set beiming-core --against HEAD~3   # 二分是哪个提交改了像素',
-    'BEIMING_ANGLE=swiftshader node tools/baseline/golden.mjs compare --set beiming-core --set lab --platform linux-swiftshader --json   # CI 冒烟同款',
+    'BEIMING_ANGLE=swiftshader node tools/baseline/golden.mjs compare --set ci --platform linux-swiftshader --json   # CI 冒烟同款',
     'node tools/baseline/golden.mjs update --set lab --by 集成负责人 --reason "PR #12 有意改墨线" --commit HEAD --ref <PR 链接>',
   ],
   exitCodes: {

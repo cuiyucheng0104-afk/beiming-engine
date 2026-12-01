@@ -10,6 +10,9 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { browserOk } from '../ci/browser.mjs';
+import { setHash } from '../../tools/baseline/lib/sets.mjs';
+import { toBaseline, emptyPlatform, writePlatform } from '../../tools/baseline/lib/manifest.mjs';
+import { pixelTreeDigest } from '../../tools/baseline/lib/git.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const GOLDEN = path.join(ROOT, 'tools/baseline/golden.mjs');
@@ -113,6 +116,94 @@ test('静态扫描：仓库默认范围没有未登记的不确定 API', () => {
   const r = run(DET, ['--scan-only', '--json']);
   assert.equal(r.code, 0, r.err);
   assert.equal(envelope(r.out).data.scan.errors.length, 0);
+});
+
+test('golden --help 的 linux-swiftshader 冒烟示例引用该平台已登记的集合 ci', () => {
+  const r = run(GOLDEN, ['--help']);
+  assert.equal(r.code, 0, r.err);
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'tests/golden/linux-swiftshader/manifest.json'), 'utf8'));
+  assert.ok('ci' in manifest.sets);
+  const line = r.out.split('\n').find(l => l.includes('--platform linux-swiftshader'));
+  assert.ok(line, '帮助示例应包含 --platform linux-swiftshader');
+  assert.match(line, /--set ci\b/);
+  assert.doesNotMatch(line, /--set beiming-core\b/);
+});
+
+test('approve：审批日志 added/removed/changed 写帧编号数组，多集合部分失败时不留孤立审批行', async t => {
+  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-approve-atomic-')));
+  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+
+  for (const p of ['tools/baseline', 'tools/lib', 'tests/golden/fixtures']) {
+    fs.cpSync(path.join(ROOT, p), path.join(d, p), { recursive: true });
+  }
+  fs.writeFileSync(path.join(d, 'package.json'), JSON.stringify({ name: 'approve-sandbox', private: true, type: 'module', version: '0.0.0' }));
+  fs.writeFileSync(path.join(d, '.gitignore'), 'out/\n');
+  const base = JSON.parse(fs.readFileSync(path.join(ROOT, 'tools/baseline/sets.json'), 'utf8'));
+  const setsDoc = {
+    schema: base.schema,
+    pages: { 'fixture:pure': { dir: 'tests/golden/fixtures/pure', fps: 24 } },
+    sets: {
+      'set-a': { tolerance: base.sets.fixtures.tolerance, shots: [{ page: 'fixture:pure', size: [320, 180], times: { frames: [0, 12] } }] },
+      'set-b': { tolerance: base.sets.fixtures.tolerance, shots: [{ page: 'fixture:pure', size: [320, 180], times: { frames: [24] } }] },
+    },
+  };
+  fs.writeFileSync(path.join(d, 'tools/baseline/sets.json'), JSON.stringify(setsDoc, null, 1));
+  const git = (...a) => {
+    const r = spawnSync('git', ['-c', 'user.name=sandbox', '-c', 'user.email=sandbox', '-c', 'commit.gpgsign=false', ...a], { cwd: d, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  git('init', '-q'); git('add', '-A'); git('commit', '-q', '-m', 'init');
+  const head = git('rev-parse', 'HEAD');
+
+  const pk = 'linux-swiftshader';
+  const pixelPaths = ['tests/golden/fixtures/pure'];
+  const pixelTree = pixelTreeDigest(d, head, pixelPaths);
+  const frameIds = ['fixture:pure@320x180#f=0', 'fixture:pure@320x180#f=12'];
+  const candA = toBaseline({
+    set: 'set-a',
+    setHash: setHash(setsDoc, 'set-a'),
+    platformKey: pk,
+    device: 'swiftshader-device-subzero',
+    renderer: 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)',
+    browser: '153.0.8010.12',
+    env: { os: 'linux' },
+    source: { commit: head, dirty: false, pixelTree, pixelPaths },
+    capturedAt: '2026-11-30T00:00:00Z',
+    frames: [
+      { id: frameIds[0], page: 'fixture:pure', t: 0, f: 0, w: 320, h: 180, width: 320, height: 180, pixelSha256: 'a'.repeat(64), pngSha256: 'b'.repeat(64), bytes: 10 },
+      { id: frameIds[1], page: 'fixture:pure', t: 0.5, f: 12, w: 320, h: 180, width: 320, height: 180, pixelSha256: 'c'.repeat(64), pngSha256: 'd'.repeat(64), bytes: 10 },
+    ],
+  }, null);
+  const doc = emptyPlatform(pk);
+  doc.sets['set-a'] = candA;
+  writePlatform(d, pk, doc);
+
+  const golden = path.join(d, 'tools/baseline/golden.mjs');
+  const approvalsFile = path.join(d, 'tests/golden/approvals.jsonl');
+  const manifestFile = path.join(d, 'tests/golden', pk, 'manifest.json');
+
+  await t.test('多集合中第 2 个集合缺失候选时整体失败，不得留下第 1 个集合的孤立审批行', () => {
+    const partial = run(golden, ['approve', '--platform', pk, '--set', 'set-a,set-b', '--by', '测试审批人', '--reason', '多集合测试', '--commit', 'HEAD', '--json'], { cwd: d });
+    assert.equal(partial.code, 4, partial.err);
+    assert.equal(envelope(partial.out).error.code, 'contract.no-candidate');
+    assert.equal(fs.existsSync(approvalsFile), false, '部分失败时不得写入孤立审批行');
+    assert.equal(JSON.parse(fs.readFileSync(manifestFile, 'utf8')).sets['set-a'].status, 'candidate');
+  });
+
+  await t.test('合法转正后，approvals.jsonl 与 update 保持同构（added/removed/changed 为帧编号数组）', () => {
+    fs.rmSync(approvalsFile, { force: true });
+    const ok = run(golden, ['approve', '--platform', pk, '--set', 'set-a', '--by', '测试审批人', '--reason', '单集合转正', '--commit', 'HEAD', '--json'], { cwd: d });
+    assert.equal(ok.code, 0, ok.err);
+    const recs = fs.readFileSync(approvalsFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(recs.length, 1);
+    assert.deepEqual(recs[0].added, frameIds);
+    assert.deepEqual(recs[0].removed, []);
+    assert.deepEqual(recs[0].changed, []);
+    const afterDoc = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+    assert.equal(afterDoc.sets['set-a'].status, undefined);
+    assert.equal(afterDoc.sets['set-a'].approval.by, '测试审批人');
+  });
 });
 
 // ── 集成（要无头浏览器）──

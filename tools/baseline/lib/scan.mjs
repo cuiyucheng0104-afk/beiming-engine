@@ -22,30 +22,162 @@ const SKIP_DIRS = new Set(['node_modules', 'out', '.git', '__pycache__', 'tools'
 // engine 下跑在 Node 里的部分（渲染驱动、生产契约、原生桥）不在浏览器渲染路径上
 const NODE_SIDE = [/^engine\/render\//, /^engine\/production\//, /^engine\/native\/bridge\//, /^engine\/native\/[^/]+\.mjs$/, /^engine\/audio\//];
 
-// 把注释、字符串字面量替换成空格（保留换行与列号），只留代码
+const REGEX_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'delete', 'void', 'typeof', 'yield', 'await',
+  'in', 'instanceof', 'else', 'do', 'default', 'new',
+]);
+const CTRL_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+const isIdentStart = c => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '_' || c === '$' || c.charCodeAt(0) > 127;
+const isIdentPart = c => isIdentStart(c) || (c >= '0' && c <= '9');
+
+function scanRegexEnd(src, start) {
+  let j = start + 1, inClass = false;
+  while (j < src.length) {
+    const ch = src[j];
+    if (ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029') return -1;
+    if (ch === '\\') {
+      if (j + 1 >= src.length) return -1;
+      const nx = src[j + 1];
+      if (nx === '\n' || nx === '\r' || nx === '\u2028' || nx === '\u2029') return -1;
+      j += 2;
+      continue;
+    }
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      j++;
+      continue;
+    }
+    if (ch === '[') { inClass = true; j++; continue; }
+    if (ch === '/') {
+      j++;
+      while (j < src.length && /[A-Za-z]/.test(src[j])) j++;
+      return j;
+    }
+    j++;
+  }
+  return -1;
+}
+
+// 把注释、字符串与正则字面量替换成空格（保留换行与列号），只留代码
 export function stripCode(src) {
   let out = '', i = 0, state = 'code', quote = '';
+  let regexAllowed = true, afterDot = false, lastCtrl = false;
+  const tplStack = [];     // 每层模板插值：{ braces, parenDepth }
+  const parenStack = [];   // 每层括号是否为 if/while/for/with 条件括号
   while (i < src.length) {
     const c = src[i], n = src[i + 1];
     if (state === 'code') {
       if (c === '/' && n === '/') { state = 'line'; out += '  '; i += 2; continue; }
       if (c === '/' && n === '*') { state = 'block'; out += '  '; i += 2; continue; }
       if (c === '"' || c === "'" || c === '`') { state = 'str'; quote = c; out += ' '; i++; continue; }
-      out += c; i++; continue;
+      if (c === '<' && n === '/') {
+        out += '</'; i += 2; regexAllowed = false; afterDot = false; lastCtrl = false; continue;
+      }
+      if (c === '/' && regexAllowed) {
+        const end = scanRegexEnd(src, i);
+        if (end !== -1) {
+          out += ' '.repeat(end - i);
+          i = end;
+          regexAllowed = false; afterDot = false; lastCtrl = false;
+          continue;
+        }
+      }
+      if (c === ' ' || c === '\t' || c === '\r' || c === '\n' || c === '\f' || c === '\v') {
+        out += c; i++; continue;
+      }
+      if (isIdentStart(c)) {
+        let j = i + 1;
+        while (j < src.length && isIdentPart(src[j])) j++;
+        const word = src.slice(i, j);
+        regexAllowed = !afterDot && REGEX_KEYWORDS.has(word);
+        lastCtrl = !afterDot && CTRL_KEYWORDS.has(word);
+        afterDot = false;
+        out += word; i = j; continue;
+      }
+      if ((c >= '0' && c <= '9') || (c === '.' && n >= '0' && n <= '9')) {
+        let j = i + 1;
+        while (j < src.length && (isIdentPart(src[j]) || src[j] === '.')) j++;
+        regexAllowed = false; afterDot = false; lastCtrl = false;
+        out += src.slice(i, j); i = j; continue;
+      }
+      if (c === '.' && n === '.' && src[i + 2] === '.') {
+        out += '...'; i += 3; regexAllowed = true; afterDot = false; lastCtrl = false; continue;
+      }
+      if (c === '?' && n === '.' && !(src[i + 2] >= '0' && src[i + 2] <= '9')) {
+        out += '?.'; i += 2; regexAllowed = false; afterDot = true; lastCtrl = false; continue;
+      }
+      if (c === '.' || c === '#') {
+        out += c; i++; regexAllowed = false; afterDot = true; lastCtrl = false; continue;
+      }
+      if ((c === '+' && n === '+') || (c === '-' && n === '-')) {
+        out += c + n; i += 2; afterDot = false; lastCtrl = false; continue;
+      }
+      if (c === '(') {
+        parenStack.push(lastCtrl);
+        regexAllowed = true; afterDot = false; lastCtrl = false;
+        out += c; i++; continue;
+      }
+      if (c === ')') {
+        regexAllowed = parenStack.length ? parenStack.pop() : false;
+        afterDot = false; lastCtrl = false;
+        out += c; i++; continue;
+      }
+      if (c === '[') {
+        regexAllowed = true; afterDot = false; lastCtrl = false;
+        out += c; i++; continue;
+      }
+      if (c === ']') {
+        regexAllowed = false; afterDot = false; lastCtrl = false;
+        out += c; i++; continue;
+      }
+      if (c === '{') {
+        if (tplStack.length) tplStack[tplStack.length - 1].braces++;
+        regexAllowed = true; afterDot = false; lastCtrl = false;
+        out += c; i++; continue;
+      }
+      if (c === '}') {
+        if (tplStack.length && tplStack[tplStack.length - 1].braces === 0) {
+          const top = tplStack.pop();
+          parenStack.length = top.parenDepth;
+          state = 'str'; quote = '`';
+          out += ' '; i++; continue;
+        }
+        if (tplStack.length) tplStack[tplStack.length - 1].braces--;
+        regexAllowed = true; afterDot = false; lastCtrl = false;
+        out += c; i++; continue;
+      }
+      out += c; i++;
+      regexAllowed = true; afterDot = false; lastCtrl = false;
+      continue;
     }
     if (state === 'line') { if (c === '\n') { state = 'code'; out += '\n'; } else out += ' '; i++; continue; }
     if (state === 'block') {
       if (c === '*' && n === '/') { state = 'code'; out += '  '; i += 2; continue; }
       out += c === '\n' ? '\n' : ' '; i++; continue;
     }
-    // 字符串：模版字符串里的 ${…} 当代码看
-    if (c === '\\') { out += '  '; i += 2; continue; }
-    if (quote === '`' && c === '$' && n === '{') {
-      let depth = 1, j = i + 2;
-      while (j < src.length && depth) { if (src[j] === '{') depth++; else if (src[j] === '}') depth--; j++; }
-      out += '  ' + stripCode(src.slice(i + 2, j - 1)) + ' '; i = j; continue;
+    // 字符串：保留续行换行；模版字符串里的 ${…} 切回代码态继续词法扫描
+    if (c === '\\') {
+      if (i + 1 >= src.length) { out += ' '; i++; continue; }
+      if (n === '\n') { out += ' \n'; i += 2; continue; }
+      if (n === '\r' && src[i + 2] === '\n') { out += '  \n'; i += 3; continue; }
+      out += '  '; i += 2; continue;
     }
-    if (c === quote) { state = 'code'; out += ' '; i++; continue; }
+    if (quote === '`' && c === '$' && n === '{') {
+      tplStack.push({ braces: 0, parenDepth: parenStack.length });
+      state = 'code';
+      regexAllowed = true; afterDot = false; lastCtrl = false;
+      out += '  '; i += 2; continue;
+    }
+    if (c === quote) {
+      state = 'code';
+      regexAllowed = false; afterDot = false; lastCtrl = false;
+      out += ' '; i++; continue;
+    }
+    if (quote !== '`' && c === '\n') {
+      state = 'code';
+      regexAllowed = true; afterDot = false; lastCtrl = false;
+      out += '\n'; i++; continue;
+    }
     out += c === '\n' ? '\n' : ' '; i++;
   }
   return out;
