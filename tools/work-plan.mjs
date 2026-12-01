@@ -531,7 +531,7 @@ export const command = defineCommand({
     base: { type: 'string', arg: '<提交>', describe: '--verify-diff 的基线；不给时用任务认领记录里的 baseCommit', example: 'main' },
     cards: { type: 'boolean', describe: `按 JSON 生成 ${CARDS_DOC} 的依赖总览与任务卡（打印到 stdout）` },
     file: { type: 'string', arg: '<计划.json>', describe: `检查另一份计划（默认 ${PLAN_PATH}）`, example: 'plan.json' },
-    now: { type: 'string', arg: '<ISO 日期>', describe: '按这个时刻判断认领是否过期（默认现在；测试与复现用）', example: '2026-11-10' },
+    now: { type: 'string', arg: '<ISO 日期>', describe: '按这个时刻判断认领是否过期（默认归档日 2026-11-27 UTC，指定 --file 时默认当前时间；测试与复现用）', example: '2026-11-10' },
   },
   examples: [
     'npm run plan:check',

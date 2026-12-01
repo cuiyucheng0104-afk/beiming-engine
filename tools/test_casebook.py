@@ -1024,6 +1024,29 @@ class SchemaV2Tests(unittest.TestCase):
         (cb.ARCHIVE/'entries/ghost.md').write_text('# ghost\n', encoding='utf-8')
         self.assertEqual(cb.index_drift(self.m)[:2], (['entries/one.md'], ['entries/ghost.md']))
 
+    def test_render_gallery_checks_end_marker_and_escapes_script_and_brackets(self):
+        self.index_fixture()
+        for bad in (
+            '<html><script>const DATA=[{"id":"x"}\nshow();</script></html>\n',
+            '<html><script>const DATA=[]\nshow();</script></html>\n',
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(cb.CasebookError):
+                    cb.render_gallery(self.m, {}, bad)
+
+        tricky = '片名]; </script><script>alert(1)</script>'
+        self.m['cases'][0]['displayTitle'] = tricky
+        tpl = '<html><script>const DATA=[];\nshow();</script></html>\n'
+        first = cb.render_gallery(self.m, {}, tpl)
+        self.assertEqual(first.lower().count('</script>'), 1)
+        self.assertIn('<\\/script>', first)
+        second = cb.render_gallery(self.m, {}, first)
+        self.assertEqual(second, first)
+        _, _, rest = second.partition('const DATA=')
+        parsed, end = json.JSONDecoder().raw_decode(rest)
+        self.assertEqual(parsed[0]['title'], tricky)
+        self.assertTrue(rest[end:].startswith(';\nshow();</script></html>\n'))
+
     def test_duration_labels(self):
         for seconds, label in ((19.791667, '19.79 秒'), (19.0, '19 秒'), (194.52, '3 分 14.52 秒'), (180.0, '3 分'),
                                (124.8, '2 分 4.8 秒'), (540, '9 分'), (None, '—'), (0, '—')):
@@ -1078,6 +1101,12 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual((code, env['error']['code']), (2, error))
         code, env, err = self.envelope('list', '--group', 'style')
         self.assertIn('styles', env['error']['hint'])                    # lists the legal values
+
+    def test_invalid_check_option_reports_check_not_verify(self):
+        code, env, err = self.envelope('list', '--check')
+        self.assertEqual((code, env['error']['code']), (2, 'usage.option-not-applicable'))
+        self.assertIn('--check', env['error']['message'])
+        self.assertNotIn('--verify', env['error']['message'])
 
     def test_list_filters_and_reports_clearance(self):
         self.base.add_case('two', 'local/two', group='local-films', status='rejected', title='第二部 T−15')

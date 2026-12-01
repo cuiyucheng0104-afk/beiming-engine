@@ -339,3 +339,36 @@ test('rebuild-7 回归：lock.sources 缺失实际渲染源 three 时必须退�
   assert.equal(validReport.ok, true, JSON.stringify(validReport.error));
   assert.equal(validReport.exitCode, 0);
 });
+
+test('rebuild-8 命令行输出约定：未传 --json 时不向标准输出打印 JSON，传 --json 时输出结构化 JSON', (t) => {
+  const outDir = makeTempDir(t);
+  const { NODE_TEST_CONTEXT: _, ...baseEnv } = process.env;
+
+  // 1. 未传 --json 时的参数错误：stdout 为空，错误只走 stderr
+  const badPlain = spawnSync(process.execPath, [REBUILD_CLI, '--bad-flag'], { encoding: 'utf8' });
+  assert.equal(badPlain.status, 2);
+  assert.equal(badPlain.stdout.trim(), '', '未传 --json 时不应向 stdout 输出 JSON');
+  assert.match(badPlain.stderr, /未知参数/);
+
+  // 2. 传 --json 时的参数错误：stdout 输出单个 JSON 错误对象
+  const badJson = spawnSync(process.execPath, [REBUILD_CLI, '--bad-flag', '--json'], { encoding: 'utf8' });
+  assert.equal(badJson.status, 2);
+  const errObj = JSON.parse(badJson.stdout);
+  assert.equal(errObj.ok, false);
+  assert.equal(errObj.exitCode, 2);
+  assert.equal(errObj.error?.code, 'usage.unknown-option');
+
+  // 3. 未传 --json 时的运行失败（无浏览器 exit 3）：stdout 不输出 JSON，摘要走 stderr
+  const noJsonFail = spawnSync(
+    process.execPath,
+    [REBUILD_CLI, '--frames', '3', '--out', path.join(outDir, 'plain-no-chrome')],
+    {
+      encoding: 'utf8',
+      env: { ...baseEnv, BEIMING_CHROME: path.join(outDir, 'no-such-chrome-binary') },
+      timeout: 60000,
+    },
+  );
+  assert.equal(noJsonFail.status, 3, `无浏览器时必须 exit 3，实际 ${noJsonFail.status}: ${noJsonFail.stderr}`);
+  assert.equal(noJsonFail.stdout.trim(), '', '未传 --json 且失败时不应向 stdout 输出 JSON 报告');
+  assert.match(noJsonFail.stderr, /夜间重建未通过/);
+});
