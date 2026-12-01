@@ -13,7 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isMain, runCli } from '../../tools/lib/cli.mjs';
-import { openFilm, locateFilm, renderFrame, closeServer, ROOT } from './page.mjs';
+import { openFilm, locateFilm, renderFrame, closeServer, readyTimeoutMs as defaultReadyTimeoutMs, frameTimeoutMs as defaultFrameTimeoutMs, ROOT } from './page.mjs';
 import { parseTime, rangeTimes } from './args.mjs';
 import { RenderError } from './lib/errors.mjs';
 import { renderCommand, pickOptions, parseFrames, positiveNumber, resolveMotionBlur } from './lib/command.mjs';
@@ -137,7 +137,19 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
       readyTimeoutMs: openOptions.readyTimeoutMs, frameTimeoutMs,
       render: openOptions.render,
     };
-    const probeRes = await requestDaemon(d, '/render', { ...baseSpec, probeOnly: true }, { signal });
+    const readyMs = openOptions.readyTimeoutMs ?? defaultReadyTimeoutMs();
+    const frameMs = frameTimeoutMs ?? defaultFrameTimeoutMs();
+    const daemonOverheadMs = 30000;
+    const probeTimeoutMs = readyMs + daemonOverheadMs;
+    const renderTimeoutMs = readyMs + frameMs * Math.max(1, samples) + daemonOverheadMs;
+    const forwardWarnings = list => {
+      for (const w of list ?? []) {
+        if (typeof w === 'string') log.warn(w, 'page-warning');
+        else if (w && typeof w.message === 'string' && w.message) log.warn(w.message, w.code ?? 'page-warning', w.hint ?? null);
+      }
+    };
+    const probeRes = await requestDaemon(d, '/render', { ...baseSpec, probeOnly: true }, { timeoutMs: probeTimeoutMs, signal });
+    forwardWarnings(probeRes.warnings);
     const fps = byFrame ? decideFps({ requested: fpsReq, pageFps: probeRes.contract.pageFps, anyFps: opts['any-fps'], log }) : (fpsReq ?? probeRes.contract.pageFps ?? 24);
     const total = byFrame ? Math.round(probeRes.contract.dur * fps) : null;
     const settle = opts.settle === 'auto' ? (probeRes.info.angle === 'vulkan' ? 'raf2' : 'none') : opts.settle;
@@ -156,7 +168,8 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
       const where = p.frame !== null ? `第 ${p.frame} 帧（t=${t.toFixed(4)}s）` : `t=${p.label}s`;
       const res = await requestDaemon(d, '/render', {
         ...baseSpec, t, lock: shotLock({ frame: p.frame, start: t, fps, pageFps: probeRes.contract.pageFps }), format: p.format, quality: opts.quality, samples, shutter, fps, settle, where, texts: Boolean(texts),
-      }, { signal });
+      }, { timeoutMs: renderTimeoutMs, signal });
+      forwardWarnings(res.warnings);
       const img = Buffer.from(res.imgB64, 'base64');
       const file = path.join(outDir, p.name), tmp = `${file}.partial`;
       fs.writeFileSync(tmp, img);
