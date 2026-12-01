@@ -245,6 +245,34 @@ def mesh_field(collection, key, components, dtype):
     return values if components == 1 else values.reshape(-1, components)
 
 
+# 同一张面三角化出来、法线与面法线反向的三角形，合计面积超过这个数（平方米，照每个实例自己的矩阵量到世界尺度）就拒绝导出。
+# 1 mm²：倒角在角上留下的碎片实测都比它小（大场景里最大的一个网格合计不到 0.1 mm²）
+FOLDED_MAX_AREA = 1e-6
+
+
+def folded_triangles(mesh):
+    """面自相交的痕迹：同一张面三角化出来的三角形里，法线与这张面的法线反向（点积小于 0）的那些。自相交的面三角化后，它们
+    和同一张面里别的三角形叠在一起、朝向相反，光线打到哪一片由求交器在等距离时的取舍决定，渲染结果没有定义。mesh 已经算过
+    loop_triangles。返回 (这样的面有几张, 这些三角形三个角的局部坐标，形状 n×3×3)。"""
+    if not len(mesh.loop_triangles):
+        return 0, np.zeros((0, 3, 3))
+    polygon = mesh_field(mesh.loop_triangles, 'polygon_index', 1, np.int32)
+    triangle = mesh_field(mesh.loop_triangles, 'normal', 3, np.float32)
+    face = mesh_field(mesh.polygons, 'normal', 3, np.float32)
+    folded = np.einsum('ij,ij->i', triangle, face[polygon]) < 0
+    corners = mesh_field(mesh.loop_triangles, 'vertices', 3, np.int32)[folded]
+    co = mesh_field(mesh.vertices, 'co', 3, np.float32).astype(np.float64)
+    return int(np.unique(polygon[folded]).size), co[corners]
+
+
+def folded_area(corners, matrix):
+    """folded_triangles 的三角形经实例矩阵（取 3×3）变到世界之后的总面积，平方米。非均匀缩放照实际的算。"""
+    if not len(corners):
+        return 0.0
+    world = corners @ np.asarray(matrix, dtype=np.float64)[:3, :3].T
+    return float(0.5 * np.linalg.norm(np.cross(world[:, 1] - world[:, 0], world[:, 2] - world[:, 0]), axis=1).sum())
+
+
 def mesh_parts(mesh, scale, repaired):
     mesh.calc_loop_triangles()
     pos = mesh_field(mesh.vertices, 'co', 3, np.float32).astype(np.float64)
@@ -444,16 +472,27 @@ def static_geometry(scene, dg, entities, repaired):
             part_indices = {}
             mesh = evaluated.to_mesh()
             try:
+                mesh.calc_loop_triangles()
+                folded = folded_triangles(mesh)
                 for slot, arrays in mesh_parts(mesh, scale, repaired):
                     index = len(meshes)
                     part_indices[slot] = index
                     meshes.append((f'{index}-{obj.data.name}-{slot}', arrays))
             finally:
                 evaluated.to_mesh_clear()
-            cache[key] = float(scale), part_indices
+            cache[key] = float(scale), part_indices, folded
             stats['meshes'] += len(used)
             stats['meshTris'].extend(counts.tolist())
-        scale, part_indices = cache[key]
+        scale, part_indices, (faces, corners) = cache[key]
+        # 共用网格的每个实例各量一次：同一个网格，小的实例不到门限，放大的那个可能超过
+        # shortcut: 只照导出这一刻的实例矩阵量；实例逐帧放大到超过门限的不拦，这样的场景出现时在写逐帧矩阵的地方再查
+        area = folded_area(corners, evaluated.matrix_world)
+        if area > FOLDED_MAX_AREA:
+            raise ValueError(
+                f'{obj.name} 有 {faces} 张面自相交：三角化后有 {area * 1e6:.1f} mm² 的三角形朝向与所在的面相反、和同一张面里别的三角形叠在一起，'
+                '光线打到哪一片没有定义，不同的求交器会渲出不同的画面。修法：这些面多半是倒角、内插把窄处的两条边挤到交叉，'
+                '收小倒角或内插的宽度；手工建的面在编辑模式里沿交叉处切开，拆成几张不自相交的面。'
+                f'（判据：三角形法线与面法线反向；合计超过 {FOLDED_MAX_AREA * 1e6:g} mm² 才拦）')
         for slot, index in part_indices.items():
             material = evaluated.material_slots[slot].material if slot < len(evaluated.material_slots) else None
             material = material.original if material else None
