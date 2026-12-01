@@ -3,8 +3,11 @@
 //   闸门（D08）在不渲染的前提下就拒绝终渲；审片记录的格式与作品描述包 engine/production/review.js 一致。
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { ROOT, runCli, makeWork, snapshotDir, newEntries, gitStatus, cleanupTestRoot } from './helpers.mjs';
 
 const works = [];
@@ -18,25 +21,38 @@ after(() => { for (const w of works) w.cleanup(); cleanupTestRoot(); });
 const SUBS = ['new', 'check', 'plan', 'stills', 'animatic', 'build', 'mix', 'assemble', 'render', 'qa', 'review', 'approve', 'status'];
 const ENVELOPE_KEYS = ['schemaVersion', 'ok', 'exitCode', 'command', 'error', 'outputs', 'runJson', 'warnings', 'data'];
 
-test('--help：总帮助与每个子命令都打印用法与退出码到 stdout、退出码 0、不建任何目录', () => {
-  const films = snapshotDir(path.join(ROOT, 'films')), out = snapshotDir(path.join(ROOT, 'out'));
-  const top = runCli(['--help']);
+test('--help：总帮助与每个子命令都打印用法与退出码到 stdout、退出码 0、不建任何目录', t => {
+  // 只核对这几次调用自己写了什么：预加载钩子记下出片命令（含它起的 Node 子进程）的每一次文件系统写操作。
+  // 不看仓库 out/ 的前后差：别的测试同时往 out/ 建临时目录会被误算成这里建的。
+  const spyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-film-help-spy-'));
+  t.after(() => fs.rmSync(spyDir, { recursive: true, force: true }));
+  const spyLog = path.join(spyDir, 'writes.log');
+  const spyEnv = { NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --import ${pathToFileURL(path.join(ROOT, 'tests/film/fixtures/fs-write-spy.mjs')).href}`.trim(), BEIMING_FS_SPY_LOG: spyLog };
+  const writes = () => (fs.existsSync(spyLog) ? fs.readFileSync(spyLog, 'utf8').split('\n').filter(Boolean) : []);
+  // 负对照：钩子确实接上了，具名导入的写操作也记得到
+  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', `import { mkdirSync } from 'node:fs'; mkdirSync(${JSON.stringify(path.join(spyDir, 'probe'))});`], { env: { ...process.env, ...spyEnv }, encoding: 'utf8' });
+  assert.equal(probe.status, 0, probe.stderr);
+  assert.deepEqual(writes(), [`mkdirSync\t${path.join(spyDir, 'probe')}`], '写操作记录钩子没有接上');
+  fs.rmSync(spyLog);
+
+  const films = snapshotDir(path.join(ROOT, 'films'));
+  const top = runCli(['--help'], { env: spyEnv });
   assert.equal(top.code, 0);
   assert.match(top.stdout, /北冥出片编排/);
   assert.match(top.stdout, /退出码/);
   for (const s of SUBS) {
     for (const h of ['--help', '-h']) {
-      const r = runCli([s, h]);
+      const r = runCli([s, h], { env: spyEnv });
       assert.equal(r.code, 0, `${s} ${h} 退出码 ${r.code}：${r.stderr}`);
       assert.match(r.stdout, /用法/, `${s} ${h} 没有用法文字`);
       assert.match(r.stdout, /退出码/, `${s} ${h} 没有退出码说明`);
     }
   }
   // --help 优先于一切：带着错参数、不存在的作品也只打印帮助
-  const odd = runCli(['build', 'films/does-not-exist', '--final', '--bogus', '--help']);
+  const odd = runCli(['build', 'films/does-not-exist', '--final', '--bogus', '--help'], { env: spyEnv });
   assert.equal(odd.code, 0);
   assert.deepEqual(newEntries(films, path.join(ROOT, 'films')).filter(notSibling), []);
-  assert.deepEqual(newEntries(out, path.join(ROOT, 'out')), []);
+  assert.deepEqual(writes(), [], '--help 不该有任何文件系统写操作');
 });
 
 test('用法错误：没有子命令、不认识的子命令、未知选项、缺作品目录、互斥选项都是退出码 2；--json 时 stdout 只有一个信封对象', () => {
