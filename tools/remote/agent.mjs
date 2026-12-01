@@ -4,7 +4,8 @@
 //   node agent.mjs <操作> <base64url JSON 令牌>
 //   操作：hello（机器信息）、prepare（缓存仓库里有没有这个提交）、run（检出 → 整机锁 → setup → 命令 → 收集产物与哈希）、cleanup、gc
 // 输出：stdout 最后一行是一个 JSON 对象（C2 信封的字段 + 各操作的数据）；过程日志与被运行命令的全部输出都走 stderr（控制机实时转发）。
-// 中断：run 时 stdin 被关闭（控制机退出或 ssh 断开）就结束子进程树、删除本次工作树、释放锁，退出 130。
+// 中断：run 时 stdin 被关闭（控制机退出或 ssh 断开）就先对远端命令的进程组发 SIGINT，等它最多 INNER_GRACE_MS 交回带用量的信封，
+// 再整组 SIGKILL；照常写运行记录（已用耗时、命令信封里的用量），删除本次工作树、释放锁，退出 130，stdout 带运行记录。
 //
 // <root> 下的布局：repo.git（缓存的裸仓库，按提交保存 refs/beiming/<sha>）、runs/<run-id>/（每次一个独立工作树）、runs/<run-id>.json（运行记录）、
 //                 locks/slot-<n>.json（整机槽位锁）、locks/deps.json（建共享依赖时的锁）、deps/venv-<锁文件哈希>/（按锁文件共享的 Python 环境）
@@ -15,6 +16,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 const AGENT_VERSION = 1;
+// 中断后等远端命令自己收尾（打印带用量的信封）的上限；控制机等代理回报的上限 STOP_REPORT_MS 比它长，派发一侧的宽限期又比后者长
+const INNER_GRACE_MS = 5000;
 const [op, token] = process.argv.slice(2);
 const log = s => process.stderr.write(`[工作站] ${s}\n`);
 // 写完再退出（管道上 stdout 可能是异步的；run 时 stdin 的监听也会让进程不退出）
@@ -98,9 +101,10 @@ async function acquire(names, waitSec, info) {
 
 // ── 子进程：输出转到 stderr；记住 stdout 尾部以便读取 C2 信封 ──
 let child = null;
-function killTree(c) {
-  if (!c || c.exitCode !== null) return;
-  try { if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(c.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); else process.kill(-c.pid, 'SIGKILL'); } catch { try { c.kill('SIGKILL'); } catch { /* 已退出 */ } }
+// 只按本进程亲手起的子进程（及它的进程组）发信号；Windows 没有优雅的中断，直接结束整棵树
+function killTree(c, sig = 'SIGKILL') {
+  if (!c || c.exitCode !== null || c.signalCode !== null) return;
+  try { if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(c.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); else process.kill(-c.pid, sig); } catch { try { c.kill(sig); } catch { /* 已退出 */ } }
 }
 function runChild(cmd, args, { cwd, env }) {
   return new Promise(resolve => {
@@ -170,15 +174,23 @@ async function opRun() {
   ensureDirs(); ensureRepo();
   const runDir = path.join(D.runs, runId);
   const t0 = Date.now(), timing = {};
-  let aborted = false;
+  let aborted = false, commandStarted = false;
   const abort = () => {
     if (aborted) return;
     aborted = true;
+    if (commandStarted && child) {
+      // 命令在跑：让它自己收尾，下面的主流程等它退出后照常写运行记录
+      log('控制机已断开：中断远端命令，写运行记录后清理');
+      const c = child;
+      killTree(c, 'SIGINT');
+      setTimeout(() => killTree(c, 'SIGKILL'), INNER_GRACE_MS).unref();
+      return;
+    }
     log('控制机已断开：结束子进程、删除本次工作树、释放锁');
     killTree(child);
     try { removeWorktree(runDir); } catch { /* 尽力 */ }
     releaseAll();
-    process.exit(130);
+    die(130, 'interrupted', '远端命令开跑之前被中断，没有运行记录', null, { runId, sha, manifestPath: null, manifest: null });
   };
   if (req.watchStdin) { process.stdin.on('end', abort); process.stdin.on('close', abort); process.stdin.resume(); }
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, abort);   // 本机传输时 Ctrl+C 也会直接送到 agent
@@ -219,19 +231,35 @@ async function opRun() {
   }
   log(`运行：${req.cmd.join(' ')}`);
   const t2 = Date.now();
+  commandStarted = true;
   const r = await runChild(req.cmd[0], req.cmd.slice(1), { cwd: runDir, env });
   timing.command = (Date.now() - t2) / 1000;
   const envelope = lastEnvelope(r.tail);
-  const patterns = [...(req.fetch || []), ...((envelope?.outputs || []).map(o => o.path).filter(Boolean))];
+  // 中断后不收产物（工作树马上删掉），运行记录只为带回已用的耗时与用量
+  const patterns = aborted ? [] : [...(req.fetch || []), ...((envelope?.outputs || []).map(o => o.path).filter(Boolean))];
   const files = collect(runDir, patterns);
   timing.total = (Date.now() - t0) / 1000;
   const manifest = {
-    schemaVersion: 1, runId, sha, command: req.cmd, exitCode: r.code, error: r.error ? String(r.error.message || r.error) : null,
+    schemaVersion: 1, runId, sha, command: req.cmd, exitCode: aborted ? 130 : r.code,
+    error: aborted ? 'interrupted' : r.error ? String(r.error.message || r.error) : null,
     machine: machine(), env: Object.keys(req.env || {}), venv: venv ? path.basename(venv) : null, setup: setupResult ? { ok: setupResult.ok, steps: setupResult.steps } : null,
-    envelope: envelope ? { ok: envelope.ok, exitCode: envelope.exitCode, command: envelope.command, error: envelope.error, outputs: envelope.outputs, runJson: envelope.runJson } : null,
+    envelope: envelope ? {
+      ok: envelope.ok, exitCode: envelope.exitCode, command: envelope.command, error: envelope.error, outputs: envelope.outputs, runJson: envelope.runJson,
+      // 作业自己回报的用量（显卡秒、分档 token 等）原样带回，由控制机一侧按账本口径清洗
+      ...(envelope.cost && typeof envelope.cost === 'object' && !Array.isArray(envelope.cost) && { cost: envelope.cost }),
+    } : null,
     files, timing, finishedAt: new Date().toISOString(),
   };
   const manifestPath = path.join(D.runs, `${runId}.json`);
+  if (aborted) {
+    let written = true;
+    try { fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n'); } catch (e) { written = false; log(`写运行记录失败：${e.message}`); }
+    try { removeWorktree(runDir); } catch { /* 尽力 */ }
+    releaseAll();
+    // 运行记录没写成就不交回：控制机据此告知「没拿到用量」，不当成零
+    return done(130, { runId, sha, manifestPath: written ? manifestPath : null, manifest: written ? manifest : null },
+      { code: 'interrupted', message: written ? '控制机已断开，远端命令已中断，运行记录已写' : '控制机已断开，远端命令已中断，但运行记录没写成', hint: '重新运行同一条命令' });
+  }
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
   releaseAll();
   if (req.watchStdin) { process.stdin.off('end', abort); process.stdin.off('close', abort); process.stdin.pause(); }

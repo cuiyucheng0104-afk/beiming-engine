@@ -86,7 +86,7 @@
 - **汇总看得见**：`queue.summarizeLedger()` 在账本合计之外报 `pendingSettlements`（待补账的轮次数）和 `complete`（为 0 时才是 `true`）；`complete: false` 时各项合计只是已结算部分，不是这些作业的全部用量。
 - 晚到的 `cost` 不合法时，事件上记 `ledgerError`，`pendingSettlement` 保留，不写账。
 
-**需要远程命令行一侧配合的**（`tools/remote/`、`tools/env/lib/cli.mjs`）：现在命令行收到中断时只打印一个带 `interrupted` 错误的信封，里面没有运行编号、运行记录路径和成本；工作站代理收到中断直接退出，不写运行记录。所以真实的远程作业被取消或超时时，这一侧只能进待补账、事后补不上。要能补上，需要：①命令行一开始拿到运行编号（`prep` 之后）就在标准错误或单独一行告知运行编号和本机运行记录路径（`out/remote/<机器>/<run-id>.json`），中断信封里同样带上 `runJson` 与 `remote.runId`；②代理收到中断时，结束子进程之后照常写运行记录（含已用的耗时、已有的成本），命令行把它取回再退出；③运行记录里带作业实际回报的显卡秒与分档 token（现在只有命令信封里有）。
+**远程命令行一侧的配合**（`tools/remote/`、`tools/env/lib/cli.mjs`，细节见 [tools/remote](../../tools/remote/README.md)「可靠性约定」）：①命令行拿到运行编号（`prepare` 之后）就在标准错误单独打一行 `{"event":"remote.run-started","runJson":…,"remote":{"runId":…}}`，命令行执行器读到就用 `onRunRecord` 更新找回标识；中断信封带 `runJson` 与 `remote.runId`；②代理收到中断先对远端命令发中断、最多等 5 秒，再结束子进程，照常写运行记录（已用耗时、已有成本），命令行最多等 15 秒把它取回再退出（比 `REPORT_GRACE_MS` 短）；代理没写成、取回超时或本机写失败时中断信封的 `runJson` 为 null，这一侧照常进待补账，不记零；③运行记录的 `envelope.cost` 带作业自己回报的显卡秒与分档 token。所以真实的远程作业被取消或超时时，按运行记录里的真实用量结算。命令行连到工作站的 ssh 另开进程组，派发对命令行整组发的 `SIGINT` 打断不了它，停止只经关 stdin 通知代理。
 
 **远程命令行的进程树清理**
 

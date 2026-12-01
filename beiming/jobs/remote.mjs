@@ -494,7 +494,7 @@ function parseJsonEnvelope(stdout) {
 
 // 命令行执行器的进程树：POSIX 上以独立进程组起（组号即首领进程号），按组发信号；Windows 上只在首领未退出时按进程号 taskkill /T。
 // 只清理本函数亲手起的那一棵，次序与已知限制见 DETAILS.md「停止路径上的结算与待补账」。
-function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGraceMs } = {}) {
+function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGraceMs, onRunRecord } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason instanceof Error ? signal.reason : codedError('remote.aborted', '远程派发已取消。'));
@@ -613,8 +613,23 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGrac
     child.stdout.on('data', chunk => {
       if (stdout.length < MAX_STDOUT_CHARS) stdout += chunk.toString('utf8').slice(0, MAX_STDOUT_CHARS - stdout.length);
     });
+    // 命令行开跑时在 stderr 单独一行告知运行编号与运行记录路径（event: remote.run-started），收到就更新找回标识
+    let pendingLine = '';
     child.stderr.on('data', chunk => {
-      if (stderr.length < MAX_STDERR_CHARS) stderr += chunk.toString('utf8').slice(0, MAX_STDERR_CHARS - stderr.length);
+      const text = chunk.toString('utf8');
+      if (stderr.length < MAX_STDERR_CHARS) stderr += text.slice(0, MAX_STDERR_CHARS - stderr.length);
+      if (!onRunRecord) return;
+      const lines = (pendingLine + text).split('\n');
+      pendingLine = lines.pop().slice(-MAX_STDERR_CHARS);
+      for (const line of lines) {
+        if (!line.startsWith('{"event":"remote.run-started"')) continue;
+        try {
+          const told = JSON.parse(line);
+          onRunRecord({ runId: told.remote?.runId, manifestPath: told.runJson });
+          onRunRecord = null;
+          return;
+        } catch { /* 不是完整的告知行 */ }
+      }
     });
     child.on('error', error => {
       if (child.pid === undefined) finish(error);
@@ -914,11 +929,11 @@ export async function dispatchRemoteJob(spec, options = {}) {
   const contextAt = () => ({ commit: plan.commit, cwd, elapsedMs: Math.max(0, performance.now() - startedAt), baseCost, recovery });
   let raw;
   let stopped = null;
+  const onRunRecord = record => recovery.update({
+    runId: record?.runId,
+    manifestPath: typeof record?.manifestPath === 'string' ? path.resolve(cwd, record.manifestPath) : undefined,
+  });
   if (runner) {
-    const onRunRecord = record => recovery.update({
-      runId: record?.runId,
-      manifestPath: typeof record?.manifestPath === 'string' ? path.resolve(cwd, record.manifestPath) : undefined,
-    });
     const ran = await runInjected(runner, plan, { signal, timeoutMs, reportGraceMs, onRunRecord });
     stopped = ran.stopped;
     if (ran.pending) {
@@ -936,7 +951,7 @@ export async function dispatchRemoteJob(spec, options = {}) {
     }
     raw = ran.raw;
   } else {
-    raw = await spawnRemoteCli(resolvedCliPath, plan.args, { cwd, env, signal, timeoutMs, reportGraceMs });
+    raw = await spawnRemoteCli(resolvedCliPath, plan.args, { cwd, env, signal, timeoutMs, reportGraceMs, onRunRecord });
     stopped = raw.timedOut ? 'timeout' : raw.aborted ? 'aborted' : null;
   }
   const elapsedMs = Math.max(0, performance.now() - startedAt);

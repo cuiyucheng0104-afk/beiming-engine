@@ -19,7 +19,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXIT, CliError, runCli, isMain, log, usageError, onCleanup, choice } from '../env/lib/cli.mjs';
 import { resolveMachine, loadMachines, machinesFile } from './lib/profiles.mjs';
-import { makeTransport, killTransports } from './lib/transport.mjs';
+import { makeTransport, killTransports, STOP_REPORT_MS } from './lib/transport.mjs';
 import { encodeToken } from './lib/shell.mjs';
 import { compareRuns } from './lib/compare.mjs';
 
@@ -114,6 +114,38 @@ function makeBundle(sha, remoteTips, dir) {
   return { file: out, size: fs.statSync(out).size, incremental: not.length > 0 };
 }
 
+// 正在进行的远程运行：中断时据此等代理回报、写本机运行记录
+let active = null;
+let stopping = false;
+
+function writeRecord(m, t, manifest, { fetched = [], bad = [], t0 }) {
+  const machineDir = path.join(ROOT, 'out', 'remote', m.name);
+  fs.mkdirSync(machineDir, { recursive: true });
+  const file = path.join(machineDir, `${manifest.runId}.json`);
+  fs.writeFileSync(file, JSON.stringify({ ...manifest, machineProfile: m.name, transport: t.kind, fetched, fetchProblems: bad, controller: { host: os.hostname(), platform: process.platform }, wallSeconds: (Date.now() - t0) / 1000 }, null, 2) + '\n');
+  return file;
+}
+
+// 中断：关掉到代理的连接（代理中断远端命令、写运行记录后退出），最多等 STOP_REPORT_MS，把代理交回的运行记录写到本机。
+// 写成了信封才带 runJson；没拿到（代理没写成、取回超时、本机写失败）就只带 remote.runId，调用方据此知道这一轮用量未知。
+async function onInterrupt() {
+  stopping = true;
+  if (!active) return {};
+  const { m, t, runId, t0, run } = active;
+  await killTransports(STOP_REPORT_MS);   // 到点还没退出就强制结束本进程起的传输进程，run 随即交回
+  const res = await run.catch(() => null);
+  let runJson = null;
+  if (res?.manifest?.runId === runId) {
+    try { runJson = shown(writeRecord(m, t, res.manifest, { t0 })); } catch (e) { log(`写本机运行记录失败：${e.message}`); }
+  }
+  return {
+    message: runJson ? '收到中断，远端命令已停止，运行记录已取回' : '收到中断，远端命令已停止，但没取回运行记录（这一轮用量未知）',
+    runJson,
+    outputs: runJson ? [{ path: runJson, sha256: sha256File(path.resolve(ROOT, runJson)), kind: 'remote-run' }] : [],
+    remote: { runId, machine: res?.manifest?.machine || null, timing: res?.manifest?.timing || null, envelope: res?.manifest?.envelope || null },
+  };
+}
+
 async function remoteRun(m, { sha, cmd, fetch = [], setup = true, wait = 0, keep = false, dest = null, label }) {
   const t = makeTransport(m);
   const t0 = Date.now();
@@ -121,6 +153,8 @@ async function remoteRun(m, { sha, cmd, fetch = [], setup = true, wait = 0, keep
   await upload(t, m);
   const prep = await agent(t, m, 'prepare', { sha });
   const runId = prep.runId;
+  // 一拿到运行编号就告知调用方：单独一行 JSON 写到 stderr（--json 时 stdout 只有信封）
+  process.stderr.write(JSON.stringify({ event: 'remote.run-started', runJson: shown(path.join(ROOT, 'out', 'remote', m.name, `${runId}.json`)), remote: { runId, machine: m.name } }) + '\n');
   let bundle = false;
   if (!prep.have) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-remote-'));
@@ -131,7 +165,11 @@ async function remoteRun(m, { sha, cmd, fetch = [], setup = true, wait = 0, keep
     fs.rmSync(dir, { recursive: true, force: true });
     bundle = true;
   }
-  const res = await agent(t, m, 'run', { sha, runId, bundle, cmd, fetch, setup, wait, slots: m.slots, env: m.env, watchStdin: true }, { keepStdin: true });
+  if (stopping) throw new CliError(EXIT.SIGINT, 'interrupted', '远端命令开跑之前被中断');
+  const run = agent(t, m, 'run', { sha, runId, bundle, cmd, fetch, setup, wait, slots: m.slots, env: m.env, watchStdin: true }, { keepStdin: true });
+  active = { m, t, runId, t0, run };
+  const res = await run;
+  if (stopping) return new Promise(() => {});   // 中断由 onInterrupt 收尾并输出信封
   const manifest = res.manifest || null;
   const files = manifest?.files || [];
   const machineDir = path.join(ROOT, 'out', 'remote', m.name);
@@ -147,12 +185,7 @@ async function remoteRun(m, { sha, cmd, fetch = [], setup = true, wait = 0, keep
       fetched.push({ path: shown(local), sha256: got, kind: 'remote-output', size: f.size });
     }
   }
-  let manifestLocal = null;
-  if (manifest) {
-    fs.mkdirSync(machineDir, { recursive: true });
-    manifestLocal = path.join(machineDir, `${runId}.json`);
-    fs.writeFileSync(manifestLocal, JSON.stringify({ ...manifest, machineProfile: m.name, transport: t.kind, fetched, fetchProblems: bad, controller: { host: os.hostname(), platform: process.platform }, wallSeconds: (Date.now() - t0) / 1000 }, null, 2) + '\n');
-  }
+  const manifestLocal = manifest ? writeRecord(m, t, manifest, { fetched, bad, t0 }) : null;
   if (!keep && res.runId) await agent(t, m, 'cleanup', { runId }).catch(e => log(`清理远端工作树失败（${e.message}），之后运行 remote cleanup ${m.name}`));
   return { res, runId, fetched, bad, manifestLocal, seconds: +((Date.now() - t0) / 1000).toFixed(1) };
 }
@@ -187,7 +220,7 @@ if (isMain(import.meta.url)) {
   const passthrough = dd >= 0 ? argv.slice(dd + 1) : [];
   runCli({
     // 信封的 command 是命令名：只有认得的子命令才拼进去（拼错的选项或子命令不进命令名）
-    command: SUBS.includes(argv[0]) ? `remote ${argv[0]}` : 'remote', help: HELP, argv: dd >= 0 ? argv.slice(0, dd) : argv, maxPositionals: 3,
+    command: SUBS.includes(argv[0]) ? `remote ${argv[0]}` : 'remote', help: HELP, argv: dd >= 0 ? argv.slice(0, dd) : argv, maxPositionals: 3, onInterrupt,
     options: {
       commit: { type: 'string' }, 'allow-dirty': { type: 'boolean' }, 'no-setup': { type: 'boolean' }, wait: { type: 'string' }, keep: { type: 'boolean' },
       dest: { type: 'string' }, fetch: { type: 'string', multiple: true }, route: { type: 'string', multiple: true }, gpu: { type: 'string' }, profile: { type: 'string' },
