@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import process from 'node:process';
 import path from 'node:path';
 import { CliError, defineCommand, isMain, runCli, usageError } from '../../tools/lib/cli.mjs';
-import { createGpuMeter, writeUsageFile } from '../render/lib/usage.mjs';
+import { createGpuMeter, writeUsageFile, writeUsageReceipt } from '../render/lib/usage.mjs';
 import { loadGpu } from './load.mjs';
 import { createHost } from './host.mjs';
 import { ENCODER_CHOICES, MASTER_CQ, MODES, resolveEncodeAsync } from './encode.mjs';
@@ -26,6 +26,79 @@ export { parseFrameList, parseSize, resolveWork };
 
 // --socket：命名管道原样用，文件路径按当前目录解析
 const socketArg = (s, cwd = process.cwd()) => (s.startsWith('\\\\.\\pipe\\') ? s : path.resolve(cwd, s));
+
+// 逐级溯源规范化路径（兼容尚未创建的叶文件及悬空符号链接别名），用于首次写入前拦截 --usage 路径冲突
+function resolveCanonicalPath(p, depth = 0) {
+  const abs = path.resolve(p);
+  if (depth > 32) return abs;
+  const parts = [];
+  let cur = abs;
+  for (;;) {
+    try {
+      const real = fs.realpathSync(cur);
+      return parts.length ? path.join(real, ...parts.reverse()) : real;
+    } catch (e) {
+      if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') return abs;
+      const lst = fs.lstatSync(cur, { throwIfNoEntry: false });
+      if (lst?.isSymbolicLink()) {
+        const target = path.resolve(path.dirname(cur), fs.readlinkSync(cur));
+        return resolveCanonicalPath(parts.length ? path.join(target, ...parts.reverse()) : target, depth + 1);
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      parts.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+const pathKey = p => (process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p);
+const isAncestorOrSame = (a, b) => a === b || b.startsWith(a.endsWith(path.sep) ? a : `${a}${path.sep}`);
+
+function assertUsagePathSafe(usageFile, a, opts, cwd) {
+  if (!usageFile) return;
+  const usageCanon = resolveCanonicalPath(usageFile);
+  const usageKey = pathKey(usageCanon);
+  if (fs.statSync(usageCanon, { throwIfNoEntry: false })?.isDirectory()) {
+    throw usageError('usage-path-conflict', `--usage 不能指向已存在的目录：${opts.usage}`, '改用一个独立的 JSON 文件路径，例如 out/video.usage.json');
+  }
+  const conflicts = [];
+  const add = (label, target, { rejectIfAncestor = false } = {}) => {
+    if (!target) return;
+    const canon = resolveCanonicalPath(target);
+    conflicts.push({ label, key: pathKey(canon), rejectIfAncestor });
+  };
+  if (a.sub === 'render' || a.sub === 'stills') {
+    add('输入作品文件', a.file);
+    add(a.sub === 'render' ? '输出视频（--out）' : '输出目录（--out）', a.out, { rejectIfAncestor: true });
+    if (a.sub === 'render') {
+      const stem = path.basename(a.out, path.extname(a.out));
+      add('输出视频暂存文件', path.join(path.dirname(a.out), `.${stem}.partial.mp4`));
+    } else if (Array.isArray(a.frameList)) {
+      for (const f of a.frameList) {
+        const base = `f${String(f).padStart(6, '0')}.png`;
+        add(`静帧输出 ${base}`, path.join(a.out, base));
+        add(`静帧暂存 .${base}.partial`, path.join(a.out, `.${base}.partial`));
+      }
+    }
+    if (opts['events-out']) add('事件输出（--events-out）', path.resolve(cwd, opts['events-out']));
+  } else if (a.sub === 'batch') {
+    if (a.manifestFile) add('批量清单文件', a.manifestFile);
+    for (const j of a.jobs || []) {
+      add(`作业 ${j.id} 输入作品`, j.file);
+      add(`作业 ${j.id} 输出`, j.out, { rejectIfAncestor: true });
+      if (j.mode === 'stills' && Array.isArray(j.frameList)) {
+        for (const f of j.frameList) {
+          add(`作业 ${j.id} 静帧 f${String(f).padStart(6, '0')}.png`, path.join(j.out, `f${String(f).padStart(6, '0')}.png`));
+        }
+      }
+    }
+  }
+  for (const c of conflicts) {
+    if (usageKey === c.key || (c.rejectIfAncestor && isAncestorOrSame(usageKey, c.key))) {
+      throw usageError('usage-path-conflict', `--usage 路径与${c.label}冲突：${opts.usage}`, '计量文件必须使用独立的 JSON 路径，不得与源码、清单或任何输出路径重叠');
+    }
+  }
+}
 
 /** 校验参数（只读文件系统，不执行作品）；返回解析好的值，有问题抛用法错误 */
 export function resolveArgs({ sub, work, extra = [] }, opts, cwd = process.cwd()) {
@@ -55,7 +128,7 @@ export function resolveArgs({ sub, work, extra = [] }, opts, cwd = process.cwd()
       let raw;
       try { raw = JSON.parse(fs.readFileSync(mf, 'utf8')); }
       catch (e) { throw usageError('bad-manifest', `批量清单不是合法 JSON：${e.message}`, null); }
-      return { sub: 'batch', jobs: parseBatchJobs(raw, { cwd, manifestDir: path.dirname(mf), defaults }) };
+      return { sub: 'batch', manifestFile: mf, jobs: parseBatchJobs(raw, { cwd, manifestDir: path.dirname(mf), defaults }) };
     }
     if (!opts['out-dir']) throw usageError('missing-out', '多作品直接调用 batch 需要 --out-dir <输出目录>', '或把每项的 out 写进清单 JSON');
     const outDir = path.resolve(cwd, opts['out-dir']);
@@ -105,7 +178,7 @@ export const command = defineCommand({
     'node engine/offscreen/cli.mjs stills <作品.mjs> --out <目录> --frames 0,48,96|a:b[:step] [--size WxH] [--fps 24] [--inflight 3] [--query k=v&…] [--usage <文件>] [--daemon off|auto|on|<socket>] [--json]',
     'node engine/offscreen/cli.mjs probe  <作品.mjs> [--size WxH] [--fps 24] [--query k=v&…] [--daemon off|auto|on|<socket>] [--json]',
     'node engine/offscreen/cli.mjs profile <作品.mjs> --frames 0,48,96|a:b[:step] [--size WxH] [--fps 24] [--query k=v&…] [--daemon off|auto|on|<socket>] [--json]',
-    'node engine/offscreen/cli.mjs batch  <清单.json | 作品.mjs…> [--out-dir <目录>] [--concurrency 4] [--max-encoders 4] [--fail-fast] [--json]',
+    'node engine/offscreen/cli.mjs batch  <清单.json | 作品.mjs…> [--out-dir <目录>] [--concurrency 4] [--max-encoders 4] [--fail-fast] [--usage <文件>] [--json]',
     'node engine/offscreen/cli.mjs daemon [--socket <路径>] [--idle-timeout 600] [--max-cached-works 4] [--action start|status|stop] [--json]',
   ],
   description: [
@@ -143,7 +216,7 @@ export const command = defineCommand({
     preset: { type: 'string', default: 'medium', choices: ['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow'], arg: '<名字>', describe: 'x264 preset（默认 medium）' },
     gop: { type: 'integer', min: 1, arg: '<n>', describe: '关键帧间隔（-g）；只在切片分发（offscreen:farm）统一各片编码时显式给出，缺省用编码器默认' },
     timescale: { type: 'integer', min: 1, arg: '<n>', describe: 'MP4 视频轨时间基刻度（-video_track_timescale）；切片分发统一各片时间基用，缺省用混流器默认' },
-    usage: { type: 'string', arg: '<文件>', describe: 'render / stills 的显卡秒计量文件（口径见 engine/render/README.md「显卡秒的口径」，出片编排读它）：先写占位，收到停止写快照（final 为 false），收尾做完写定稿（final 为 true）；接入守护进程时定稿标 unmetered、不带显卡秒' },
+    usage: { type: 'string', arg: '<文件>', describe: 'render / stills / batch 的显卡秒计量文件（口径见 engine/render/README.md「显卡秒的口径」，出片编排读它）：先写占位，收到停止写快照（final 为 false），收尾做完写定稿（final 为 true）；接入守护进程时定稿标 unmetered、不带显卡秒' },
     daemon: { type: 'string', arg: '<目标>', describe: '常驻守护进程接入（默认 off；可选 off、auto、on 或 socket 路径；未传时读取 BEIMING_OFFSCREEN_DAEMON）' },
     socket: { type: 'string', arg: '<路径>', describe: 'daemon 监听或连接的本机 IPC 路径（默认 $XDG_RUNTIME_DIR/beiming-offscreen.sock，否则 <临时目录>/beiming-offscreen-<uid>/daemon.sock；父目录须本人所有且 0700）；render/stills/probe/profile 上要与 --daemon on|auto 一起用' },
     'idle-timeout': { type: 'number', default: 600, arg: '<秒>', describe: 'daemon 空闲自动退出时长（秒，默认 600；0 表示不超时）' },
@@ -197,32 +270,14 @@ export const command = defineCommand({
 
     const hashMode = ctx.opts['frame-hashes'];
     const hashFrames = hashMode === 'on' || (hashMode === 'auto' && ctx.json);
+    const cwd = process.cwd();
+    const isMetered = a.sub === 'render' || a.sub === 'stills' || a.sub === 'batch';
+    const usageFile = ctx.opts.usage ? path.resolve(cwd, ctx.opts.usage) : null;
+    if (usageFile && !isMetered) throw usageError('bad-value', `--usage 只用于 render、stills 与 batch（收到 ${a.sub}）`, null);
+    assertUsagePathSafe(usageFile, a, ctx.opts, cwd);
 
     if (a.sub === 'batch') {
-      const gpu = await loadGpu();
-      const res = await runBatch(a.jobs, {
-        gpu,
-        concurrency: ctx.opts.concurrency,
-        maxEncoders: ctx.opts['max-encoders'],
-        failFast: !!ctx.opts['fail-fast'],
-        frameHashes: hashFrames,
-        onCleanup: fn => ctx.onCleanup(fn),
-        onJobDone: r => ctx.log.info(`作业 ${r.id}：${r.ok ? `完成（${r.frames} 帧，${r.seconds}s）` : `失败（${r.error.message}）`}`),
-      });
-      const software = /swiftshader|llvmpipe|lavapipe|microsoft basic render|\bwarp\b/i.test(`${res.adapter.vendor} ${res.adapter.description}`);
-      if (software) ctx.warn('env.software-gpu', `Dawn 落在软件适配器上（${res.adapter.vendor} ${res.adapter.description}），会很慢`, '检查 NVIDIA 驱动与 Vulkan ICD');
-      ctx.out(`批量完成 ${res.succeeded}/${res.total} 个作业（共 ${res.totalFrames} 帧，${res.seconds}s，总吞吐 ${res.totalFps} 帧/秒）`);
-      if (!res.ok) {
-        const firstErr = res.results.find(r => !r.ok)?.error;
-        const exitCode = String(firstErr?.code || '').startsWith('contract.') ? 4 : 1;
-        return {
-          exitCode,
-          error: { code: firstErr?.code || 'failure.batch', message: `${res.failed}/${res.total} 个作业失败（首个：${firstErr?.message}）`, hint: '查看 data.results 里每个失败作业的 error' },
-          data: res,
-          outputs: res.outputs,
-        };
-      }
-      return { data: res, outputs: res.outputs };
+      return runBatchCli({ ctx, a, hashFrames, usageFile });
     }
 
     const jobParams = {
@@ -243,7 +298,6 @@ export const command = defineCommand({
       ...(ctx.opts['events-out'] ? { eventsOut: path.resolve(ctx.opts['events-out']) } : {}),
     };
 
-    const cwd = process.cwd();
     const sockOpt = ctx.opts.socket ? socketArg(ctx.opts.socket, cwd) : null;
     const daemonTarget = resolveDaemonTarget(ctx.opts.daemon, { socket: sockOpt, cwd });
     if (sockOpt && daemonTarget.mode === 'off') {
@@ -251,20 +305,33 @@ export const command = defineCommand({
     }
     // 显卡秒计量文件（--usage，口径见 engine/render/README.md「显卡秒的口径」）：先写一份占位（final 为 false）
     const isRender = a.sub === 'render' || a.sub === 'stills';
-    const usageFile = ctx.opts.usage ? path.resolve(cwd, ctx.opts.usage) : null;
-    if (usageFile && !isRender) throw usageError('bad-value', `--usage 只用于 render 与 stills（收到 ${a.sub}）`, null);
     const gpuMeter = createGpuMeter();
     const writeUsage = usage => {
       if (!usageFile) return;
       try { writeUsageFile(usageFile, { schemaVersion: 1, command: `offscreen ${a.sub}`, usage }); } catch { /* 写不了：读的一方拿不到定稿，按不完整处理 */ }
     };
+    const emitReceipt = (extra = {}) => {
+      if (!isRender) return;
+      writeUsageReceipt({ command: `offscreen ${a.sub}`, ...extra });
+    };
     writeUsage(gpuMeter.usage());
+    emitReceipt({ final: false });
     if (daemonTarget.mode !== 'off') {
       // 守护进程里渲的帧本进程量不到，也确认不了它停没停：定稿标 unmetered、不带显卡秒（出片编排与远程代理据此报不完整）
-      const unmetered = () => { if (isRender) writeUsage({ gpuSeconds: null, renderedFrames: null, final: true, unmetered: 'offscreen-daemon' }); };
+      const unmetered = () => {
+        if (!isRender) return;
+        writeUsage({ gpuSeconds: null, renderedFrames: null, final: true, unmetered: 'offscreen-daemon' });
+        emitReceipt({ final: true, costGap: 'offscreen-daemon' });
+      };
       const withGap = d => (isRender ? { ...(d && typeof d === 'object' ? d : {}), costGap: 'offscreen-daemon' } : d ?? null);
+      const undoDaemonSig = ctx.onCleanup(() => {
+        if (!isRender) return;
+        ctx.setSignalData({ costGap: 'offscreen-daemon' });
+        emitReceipt({ final: true, costGap: 'offscreen-daemon' });
+      });
       try {
         const res = await sendDaemonRequest(daemonTarget.socket, a.sub, jobParams);
+        undoDaemonSig();
         unmetered();
         for (const w of res.warnings || []) ctx.warn(w.code, w.message, w.hint ?? null);
         if (!res.ok) {
@@ -273,6 +340,7 @@ export const command = defineCommand({
         for (const line of res.humanLines || []) ctx.out(line);
         return { data: withGap(res.data), outputs: res.outputs ?? [] };
       } catch (e) {
+        undoDaemonSig();
         if (daemonTarget.mode === 'auto' && e?.daemonConnectError) {
           ctx.log.info(`未连上常驻守护进程（${daemonTarget.socket}），自动回退冷启动`);
         } else {
@@ -282,16 +350,124 @@ export const command = defineCommand({
       }
     }
 
-    return coldRun({ ctx, a, jobParams, t0, gpuMeter, writeUsage, isRender });
+    return coldRun({ ctx, a, jobParams, t0, gpuMeter, writeUsage, emitReceipt, isRender });
   },
 });
+
+async function runBatchCli({ ctx, a, hashFrames, usageFile }) {
+  const writeUsage = usage => {
+    if (!usageFile) return;
+    try { writeUsageFile(usageFile, { schemaVersion: 1, command: 'offscreen batch', usage }); } catch { /* 尽力 */ }
+  };
+  const emitReceipt = (extra = {}) => writeUsageReceipt({ command: 'offscreen batch', ...extra });
+  const meterController = { freeze: () => {}, usage: ({ final = false } = {}) => ({ gpuSeconds: 0, renderedFrames: 0, final }) };
+  let stopped = false, batchJob = null;
+  const ac = new AbortController();
+  writeUsage({ gpuSeconds: 0, renderedFrames: 0, final: false });
+  emitReceipt({ final: false });
+  const freeze = reason => {
+    if (stopped) return;
+    stopped = true;
+    meterController.freeze();
+    writeUsage(meterController.usage({ final: false }));
+    ac.abort(reason);
+  };
+  const onSigint = () => freeze(new CliError('signal.sigint', '收到 SIGINT，已停止并清理', { hint: null }));
+  const onSigterm = () => freeze(new CliError('signal.sigterm', '收到 SIGTERM，已停止并清理', { hint: null }));
+  process.prependOnceListener('SIGINT', onSigint);
+  process.prependOnceListener('SIGTERM', onSigterm);
+  const onIpc = m => { if (m?.type === 'stop') process.emit('SIGTERM', 'SIGTERM'); };
+  if (process.send) { process.on('message', onIpc); process.channel?.unref(); }
+  const settled = () => (batchJob ? batchJob.then(r => ({ ok: Boolean(r?.cleanupOk !== false) }), () => ({ ok: false })) : Promise.resolve({ ok: true }));
+  const within = (p, ms) => Promise.race([p, new Promise(r => setTimeout(() => r(null), ms).unref())]);
+  const undoFinal = ctx.onCleanup(async () => {
+    freeze();
+    const res = await within(settled(), 4000);
+    if (res?.ok) {
+      const u = meterController.usage({ final: true });
+      if (!u.unmetered) {
+        writeUsage(u);
+        const cost = { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames };
+        ctx.setSignalData({ cost });
+        emitReceipt({ final: true, cost });
+        return;
+      }
+      writeUsage(u);
+      ctx.setSignalData({ costGap: u.unmetered });
+      emitReceipt({ final: true, costGap: u.unmetered });
+      return;
+    }
+    ctx.setSignalData({ costGap: 'cleanup-failed' });
+    emitReceipt({ final: true, costGap: 'cleanup-failed' });
+  });
+  try {
+    const gpu = await loadGpu();
+    batchJob = runBatch(a.jobs, {
+      gpu,
+      concurrency: ctx.opts.concurrency,
+      maxEncoders: ctx.opts['max-encoders'],
+      failFast: !!ctx.opts['fail-fast'],
+      frameHashes: hashFrames,
+      signal: ac.signal,
+      meterController,
+      onCleanup: fn => ctx.onCleanup(fn),
+      onJobDone: r => ctx.log.info(`作业 ${r.id}：${r.ok ? `完成（${r.frames} 帧，${r.seconds}s）` : `失败（${r.error.message}）`}`),
+    });
+    const res = await batchJob;
+    if (!stopped) {
+      undoFinal();
+      if (res.cost) {
+        writeUsage(res.usage);
+        emitReceipt({ final: true, cost: res.cost });
+      } else {
+        const gap = res.costGap || 'cleanup-failed';
+        writeUsage({ gpuSeconds: null, renderedFrames: null, final: true, unmetered: gap });
+        emitReceipt({ final: true, costGap: gap });
+      }
+    }
+    const software = /swiftshader|llvmpipe|lavapipe|microsoft basic render|\bwarp\b/i.test(`${res.adapter.vendor} ${res.adapter.description}`);
+    if (software) ctx.warn('env.software-gpu', `Dawn 落在软件适配器上（${res.adapter.vendor} ${res.adapter.description}），会很慢`, '检查 NVIDIA 驱动与 Vulkan ICD');
+    ctx.out(`批量完成 ${res.succeeded}/${res.total} 个作业（共 ${res.totalFrames} 帧，${res.seconds}s，总吞吐 ${res.totalFps} 帧/秒）`);
+    if (!res.ok) {
+      const firstErr = res.results.find(r => !r.ok)?.error;
+      const exitCode = String(firstErr?.code || '').startsWith('contract.') ? 4 : 1;
+      return {
+        exitCode,
+        error: { code: firstErr?.code || 'failure.batch', message: `${res.failed}/${res.total} 个作业失败（首个：${firstErr?.message}）`, hint: '查看 data.results 里每个失败作业的 error' },
+        data: res,
+        outputs: res.outputs,
+      };
+    }
+    return { data: res, outputs: res.outputs };
+  } catch (e) {
+    if (stopped) throw e;
+    meterController.freeze();
+    undoFinal();
+    const u = meterController.usage({ final: true });
+    const costData = u.unmetered ? { costGap: u.unmetered } : { cost: { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames } };
+    writeUsage(u);
+    emitReceipt({ final: true, ...costData });
+    if (e instanceof CliError) {
+      return { exitCode: e.exitCode, error: e, data: { ...(e.data && typeof e.data === 'object' ? e.data : {}), ...costData }, outputs: [] };
+    }
+    const err = new CliError('failure.internal', `内部错误：${e?.message ?? e}`, {
+      hint: ctx.env?.BEIMING_DEBUG ? null : '设环境变量 BEIMING_DEBUG=1 重跑可看到堆栈；仍出错请把命令与输出一起报告',
+    });
+    if (ctx.env?.BEIMING_DEBUG && e?.stack) process.stderr.write(`${e.stack}\n`);
+    return { exitCode: err.exitCode, error: err, data: costData, outputs: [] };
+  } finally {
+    process.removeListener('SIGINT', onSigint);
+    process.removeListener('SIGTERM', onSigterm);
+    if (process.send) process.removeListener('message', onIpc);
+  }
+}
 
 // 冷启动：本进程开 GPU、渲、编码。显卡秒按同一口径计（engine/render/lib/usage.mjs），这一个进程是一路：
 //   · 收到停止（SIGINT / SIGTERM，或父进程经 IPC 发 { type: 'stop' }，按 SIGTERM 处理）：同步冻结计量、写快照（final 为 false），
 //     渲染循环不再发起新帧；命令行库随后按登记的倒序执行清理（停编码器、释放 GPU），
-//   · 最后一个清理确认渲染作业已结束（编码器已退出）、GPU 宿主已释放，才写定稿（final: true）；确认不了（超时、释放失败）就不写，
-//     留下的快照不是定稿，读的一方按不完整处理。成功与普通失败时同样先释放宿主再写定稿，并在信封 data 附带 cost（或 costGap）。
-async function coldRun({ ctx, a, jobParams, t0, gpuMeter, writeUsage, isRender }) {
+//   · 最后一个清理确认渲染作业已结束（编码器已退出）、GPU 宿主已释放，才写定稿（final: true）并在信号信封与独立回执带出 cost；
+//     确认不了（超时、释放失败）就不写定稿、信号信封与回执标 cleanup-failed。成功与普通失败时同样先释放宿主再写定稿。
+async function coldRun({ ctx, a, jobParams, t0, gpuMeter, writeUsage, emitReceipt, isRender }) {
   let stopped = false, host = null, hostClosed = null, job = null;
   const ac = new AbortController();
   const freeze = reason => {
@@ -315,7 +491,17 @@ async function coldRun({ ctx, a, jobParams, t0, gpuMeter, writeUsage, isRender }
   const undoFinal = ctx.onCleanup(async () => {
     freeze();   // 出错时多半已在失败那一刻冻结；这里只兜底
     const ok = await within(Promise.all([jobSettled(), closeHost()]), 4000);
-    if (isRender && ok?.[0] === true && ok?.[1] === true) writeUsage(gpuMeter.usage({ final: true }));
+    if (!isRender) return;
+    if (ok?.[0] === true && ok?.[1] === true) {
+      const u = gpuMeter.usage({ final: true });
+      writeUsage(u);
+      const cost = { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames };
+      ctx.setSignalData({ cost });
+      emitReceipt({ final: true, cost });
+    } else {
+      ctx.setSignalData({ costGap: 'cleanup-failed' });
+      emitReceipt({ final: true, costGap: 'cleanup-failed' });
+    }
   });
   try {
     const gpu = await loadGpu();
@@ -356,7 +542,7 @@ async function coldRun({ ctx, a, jobParams, t0, gpuMeter, writeUsage, isRender }
     }
     for (const w of res.warnings) ctx.warn(w.code, w.message, w.hint ?? null);
     for (const line of res.humanLines) ctx.out(line);
-    // 成功：渲染作业已结束、宿主已释放，写定稿并在信封 data 带 cost；收尾中途又收到停止的交给清理写
+    // 成功：渲染作业已结束、宿主已释放，写定稿并在信封 data 与独立回执带 cost；收尾中途又收到停止的交给清理写
     let data = res.data;
     if (isRender && !stopped) {
       const hostOk = await closeHost();
@@ -364,9 +550,12 @@ async function coldRun({ ctx, a, jobParams, t0, gpuMeter, writeUsage, isRender }
       if (hostOk) {
         const u = gpuMeter.usage({ final: true });
         writeUsage(u);
-        data = { ...data, cost: { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames } };
+        const cost = { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames };
+        data = { ...data, cost };
+        emitReceipt({ final: true, cost });
       } else {
         data = { ...data, costGap: 'cleanup-failed' };
+        emitReceipt({ final: true, costGap: 'cleanup-failed' });
       }
     }
     return { data, outputs: res.outputs };
@@ -384,6 +573,7 @@ async function coldRun({ ctx, a, jobParams, t0, gpuMeter, writeUsage, isRender }
     } else {
       costData = { costGap: 'cleanup-failed' };
     }
+    emitReceipt({ final: true, ...costData });
     if (e instanceof CliError) {
       return { exitCode: e.exitCode, error: e, data: { ...(e.data && typeof e.data === 'object' ? e.data : {}), ...costData }, outputs: [] };
     }

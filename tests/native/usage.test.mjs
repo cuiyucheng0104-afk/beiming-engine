@@ -52,10 +52,16 @@ case "$cmd" in
     "$BNE_TEST_FFMPEG" -hide_banner -loglevel error -nostdin -y -f lavfi -i "color=c=0x334455:s=1920x1080:r=24" -frames:v 24 -c:v libx264 -preset ultrafast \\
       -pix_fmt yuv420p -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv "$out" || exit 1
     [ -n "$man" ] && echo '{}' > "$man"
+    [ -n "$BNE_TEST_ERROR_BEFORE_STATS" ] && printf '%s\\n' "$BNE_TEST_ERROR_BEFORE_STATS"
     [ -n "$BNE_TEST_STATS_JSON" ] && printf '%s\\n' "$BNE_TEST_STATS_JSON"
+    [ -n "$BNE_TEST_ERROR_AFTER_STATS" ] && printf '%s\\n' "$BNE_TEST_ERROR_AFTER_STATS"
     [ -n "$BNE_TEST_APPLIED_LINE" ] && printf '%s\\n' "$BNE_TEST_APPLIED_LINE"
     exit 0;;
   check)
+    if [ -n "$BNE_TEST_CHECK_HANG_FILE" ]; then
+      printf '%s\\n' "$$" > "$BNE_TEST_CHECK_HANG_FILE"
+      exec sleep 60
+    fi
     if [ -n "$BNE_TEST_CHECK" ]; then printf '%s' "$BNE_TEST_CHECK" > "$out"; else printf '{"passed":["ok"],"issues":[]}' > "$out"; fi
     exit "\${BNE_TEST_CHECK_CODE:-0}";;
   *) echo usage;;
@@ -167,16 +173,43 @@ test('native.mjs：带 times.ms_per_frame 时写定稿并回报 data.cost；仅 
     const rec4 = JSON.parse(readFileSync(join(s.root, 'run4', 'run.json'), 'utf8'));
     assert.deepEqual(rec4.usage, { gpuSeconds: 1.08, renderedFrames: 24, final: true });
     assert.deepEqual(e4.data.cost, { gpuSeconds: 1.08, renderedFrames: 24 });
+
+    // 5) raea 日志含 ERROR（分别在统计 JSON 之前与之后，包括紧挨着的 8 行 errorTail 窗口内）：
+    //    产物仍判失败（exit 1 / native-error），但已确认的详细统计绝不得被吞掉或记成中途失测
+    for (const [tag, extraEnv] of [
+      ['err-before', { BNE_TEST_ERROR_BEFORE_STATS: 'ERROR: shader uniform missing' }],
+      ['err-after', { BNE_TEST_ERROR_AFTER_STATS: 'ERROR: post layer warning' }],
+    ]) {
+      const receipt = join(s.root, `${tag}.receipt.json`);
+      const rErr = await runEntry([s.film, '--skip-qa', '--no-web', '--run-dir', join(s.root, tag), '--json'], {
+        ...s.env, BNE_TEST_STATS_JSON: statsJson, ...extraEnv, BEIMING_USAGE_RECEIPT: receipt,
+      });
+      assert.equal(rErr.code, 1, `${tag}: ${rErr.err}`);
+      const eErr = JSON.parse(rErr.out);
+      assert.equal(eErr.error?.code, 'failure.native-error');
+      const recErr = JSON.parse(readFileSync(join(s.root, tag, 'run.json'), 'utf8'));
+      assert.equal(recErr.status, 'failed');
+      assert.deepEqual(recErr.usage, { gpuSeconds: 1.08, renderedFrames: 24, final: true }, `${tag} 统计被吞：${JSON.stringify(recErr.usage)}`);
+      assert.deepEqual(eErr.data?.cost, { gpuSeconds: 1.08, renderedFrames: 24 }, `${tag} 错误信封缺 cost：${rErr.out}`);
+      assert.deepEqual(JSON.parse(readFileSync(receipt, 'utf8')).cost, { gpuSeconds: 1.08, renderedFrames: 24 });
+    }
   } finally { rmSync(s.root, { recursive: true, force: true }); }
 });
 
-test('native.mjs：raea 渲染中途收到 IPC stop 中断时终止子进程、确认退出并写 unmetered 定稿', { skip, timeout: 60000 }, async () => {
+test('native.mjs：raea 渲染中途与渲染完成后收到取消信号，均终止子进程、写定稿并在信号信封与独立回执带出用量或缺口', { skip, timeout: 60000 }, async () => {
   const s = setup();
   const hangFile = join(s.root, 'raea.pid');
   const runDir = join(s.root, 'run-stop');
+  const receiptMid = join(s.root, 'mid.receipt.json');
+  const checkHangFile = join(s.root, 'check.pid');
+  const runDirAfter = join(s.root, 'run-stop-after');
+  const receiptAfter = join(s.root, 'after.receipt.json');
   try {
+    // 1) raea 渲染中途收到 IPC stop：信号信封与独立回执必须带出 costGap='native-interrupted-mid-render' 与 runJson
     let raeaPid = null;
-    const r = await runEntry([s.film, '--skip-qa', '--no-web', '--run-dir', runDir, '--json'], { ...s.env, BNE_TEST_HANG_FILE: hangFile }, {
+    const r = await runEntry([s.film, '--skip-qa', '--no-web', '--run-dir', runDir, '--json'], {
+      ...s.env, BNE_TEST_HANG_FILE: hangFile, BEIMING_USAGE_RECEIPT: receiptMid,
+    }, {
       ipc: true,
       onStart: child => {
         const poll = setInterval(() => {
@@ -197,5 +230,39 @@ test('native.mjs：raea 渲染中途收到 IPC stop 中断时终止子进程、�
     assert.equal(rec.usage.final, true);
     assert.equal(rec.usage.unmetered, 'native-interrupted-mid-render');
     assert.equal(rec.usage.gpuSeconds, null);
+    const envMid = JSON.parse(r.out);
+    assert.equal(envMid.exitCode, 143);
+    assert.equal(envMid.data?.costGap, 'native-interrupted-mid-render', `中途取消信封应带 costGap：${r.out}`);
+    assert.ok(envMid.runJson, `取消信封应带 runJson：${r.out}`);
+    const rcMid = JSON.parse(readFileSync(receiptMid, 'utf8'));
+    assert.equal(rcMid.final, true);
+    assert.equal(rcMid.costGap, 'native-interrupted-mid-render');
+
+    // 2) raea 已返回详细统计，在后续步骤（raea check 阻塞中）收到 SIGTERM：信号信封与独立回执必须带出已确认的 data.cost
+    const statsJson = JSON.stringify({
+      frames: 24, setup_s: 1.0, finish_s: 0.2,
+      times: { frames: 24, ms_per_frame: { wall: 50, sink: 5 } },
+    });
+    const rAfter = await runEntry([s.film, '--skip-qa', '--no-web', '--run-dir', runDirAfter, '--json'], {
+      ...s.env, BNE_TEST_STATS_JSON: statsJson, BNE_TEST_CHECK_HANG_FILE: checkHangFile, BEIMING_USAGE_RECEIPT: receiptAfter,
+    }, {
+      onStart: child => {
+        const poll = setInterval(() => {
+          if (!existsSync(checkHangFile)) return;
+          clearInterval(poll);
+          process.kill(child.pid, 'SIGTERM');
+        }, 50);
+      },
+    });
+    assert.equal(rAfter.code, 143, rAfter.err);
+    const recAfter = JSON.parse(readFileSync(join(runDirAfter, 'run.json'), 'utf8'));
+    assert.deepEqual(recAfter.usage, { gpuSeconds: 1.08, renderedFrames: 24, final: true });
+    const envAfter = JSON.parse(rAfter.out);
+    assert.equal(envAfter.exitCode, 143);
+    assert.deepEqual(envAfter.data?.cost, { gpuSeconds: 1.08, renderedFrames: 24 }, `封装/检查阶段取消信封绝不得丢失已定稿 cost：${rAfter.out}`);
+    assert.ok(envAfter.runJson);
+    const rcAfter = JSON.parse(readFileSync(receiptAfter, 'utf8'));
+    assert.equal(rcAfter.final, true);
+    assert.deepEqual(rcAfter.cost, { gpuSeconds: 1.08, renderedFrames: 24 });
   } finally { rmSync(s.root, { recursive: true, force: true }); }
 });

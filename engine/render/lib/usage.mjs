@@ -18,19 +18,79 @@
 //     usage({ final })            → { gpuSeconds, renderedFrames, final }：运行记录 usage 与信封 cost 的形状（秒保留三位小数）；
 //                                   没停时正在渲的帧算到此刻。final 只在渲染器收尾写定稿记录时为 true
 //   frameClock()                → 单调时钟读数（毫秒）
-//   writeUsageFile(file, body)  → 先写临时文件再改名（读的一方只会看到完整的一份）：离屏渲染器的 --usage 计量文件用它
+//   writeUsageFile(file, body)  → 独占临时文件（wx）写完再改名（读的一方只会看到完整的一份）：离屏渲染器的 --usage 计量文件用它
+//   USAGE_RECEIPT_ENV           → 远程派发传入的独立定长计量回执路径环境变量（BEIMING_USAGE_RECEIPT）
+//   writeUsageReceipt(body)     → 把本轮最终（或未定稿占位）用量 / 缺口 / 分批核实证据写入独立定长回执，不依赖 stdout 尾部缓冲
 
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 export const frameClock = () => performance.now();
+export const USAGE_RECEIPT_ENV = 'BEIMING_USAGE_RECEIPT';
 
-let tmpSeq = 0;
 export function writeUsageFile(file, body) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}-${++tmpSeq}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(body, null, 2) + '\n');
-  fs.renameSync(tmp, file);
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  let tmp = null, fd = null;
+  for (let i = 0; i < 16; i++) {
+    const cand = `${file}.${process.pid}-${randomBytes(6).toString('hex')}.tmp`;
+    try { fd = fs.openSync(cand, 'wx'); tmp = cand; break; } catch (e) { if (e?.code !== 'EEXIST') throw e; }
+  }
+  if (!tmp) throw new Error(`无法独占创建计量临时文件：${dir}`);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(body, null, 2) + '\n');
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    if (fd !== null) { try { fs.closeSync(fd); } catch { /* 已关 */ } }
+    try { fs.rmSync(tmp, { force: true }); } catch { /* 尽力 */ }
+    throw e;
+  }
+}
+
+export function compactUsageRecords(records, limit = 128) {
+  if (!Array.isArray(records) || records.length === 0) return [];
+  if (records.length <= limit) return records;
+  const head = Math.floor((limit - 1) / 2);
+  const tail = limit - 1 - head;
+  const mid = records.slice(head, records.length - tail);
+  let omittedFinal = 0, omittedGap = 0, omittedMs = 0, omittedFrames = 0;
+  for (const r of mid) {
+    if (r?.status === 'final') {
+      omittedFinal += 1;
+      if (Number.isFinite(r.gpuSeconds)) omittedMs += Math.round(r.gpuSeconds * 1000);
+      if (Number.isSafeInteger(r.renderedFrames)) omittedFrames += r.renderedFrames;
+    } else {
+      omittedGap += 1;
+    }
+  }
+  return [
+    ...records.slice(0, head),
+    { summarized: true, omittedCount: mid.length, omittedFinal, omittedGap, gpuSeconds: +(omittedMs / 1000).toFixed(3), renderedFrames: omittedFrames },
+    ...records.slice(records.length - tail),
+  ];
+}
+
+export function writeUsageReceipt(body, { file = process.env[USAGE_RECEIPT_ENV] } = {}) {
+  if (typeof file !== 'string' || !file.trim()) return false;
+  const payload = {
+    schemaVersion: 1,
+    command: String(body?.command || 'render'),
+    metered: true,
+    final: Boolean(body?.final),
+    ...(body?.cost && { cost: body.cost }),
+    ...(body?.costGap && { costGap: body.costGap }),
+    ...(body?.partialCost && { partialCost: body.partialCost }),
+    ...(Array.isArray(body?.usageRecords) && body.usageRecords.length > 0 && { usageRecords: compactUsageRecords(body.usageRecords) }),
+  };
+  try {
+    writeUsageFile(file, payload);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function createGpuMeter() {

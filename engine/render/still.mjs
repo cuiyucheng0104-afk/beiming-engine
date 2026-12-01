@@ -27,7 +27,7 @@ import { checkTexts } from './lib/contract.mjs';
 import { resolveOutputSpec, decideFps } from './video.mjs';
 import { captureGpuFrame, shotLock } from './lib/yuv.mjs';
 import { defaultStateFile, ensureDaemon, requestDaemon } from './daemon.mjs';
-import { createGpuMeter } from './lib/usage.mjs';
+import { createGpuMeter, writeUsageReceipt } from './lib/usage.mjs';
 import { meterPatchChecks } from './lib/patch-check.mjs';
 
 export const command = renderCommand({
@@ -61,7 +61,7 @@ export const command = renderCommand({
   ],
 }, main);
 
-async function main({ opts, args, log, life, signal, setRunJson }) {
+async function main({ opts, args, ctx, log, life, signal, setRunJson }) {
   life.defer(closeServer);
   const { dir, times } = args;
   locateFilm(dir);
@@ -114,6 +114,7 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
   // 本进程量不到也确认不了它停没停：定稿标 unmetered、不带显卡秒（出片编排据此报不完整）
   const gpuMeter = createGpuMeter();
   const usageNow = (o = {}) => (opts.daemon ? { gpuSeconds: null, renderedFrames: null, final: Boolean(o.final), unmetered: 'render-daemon' } : gpuMeter.usage(o));
+  const usageFields = u => (opts.daemon ? { costGap: 'render-daemon' } : { cost: { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames } });
   const finish = async (status, extra = {}) => {
     finished = true;
     gpuMeter.stop();
@@ -122,23 +123,26 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
     record.outputs = outputs;
     record.selfCheck = await selfCheck(ROOT, record);
     writeRecord(runJsonPath, record);
+    writeUsageReceipt({ command: 'engine/render/still.mjs', final: true, ...usageFields(record.usage) });
   };
   record.usage = usageNow();
   writeRecord(runJsonPath, record);                       // 先占位：旧的运行记录不会被误当成这次的结果
+  writeUsageReceipt({ command: 'engine/render/still.mjs', final: false });
   // 一收到停止就把计量停在这一刻（正在渲的那一张算到此刻），并同步写一份快照（usage.final 为 false，只供事后核对）；收尾做完再写定稿
   signal.addEventListener('abort', () => {
     gpuMeter.stop();
     if (!finished) { try { writeRecord(runJsonPath, { ...record, status: 'failed', stage: 'stopping', usage: usageNow() }); } catch { /* 写不了就靠收尾的定稿 */ } }
   }, { once: true });
-  // 收尾（逆序执行，在关浏览器之后）：写失败定稿，并在错误信封里带出定稿用量（或 --daemon 的 costGap）
+  // 收尾（逆序执行，在关浏览器之后）：写失败定稿，并在错误/信号信封里带出定稿用量（或 --daemon 的 costGap）
   life.defer(async () => {
     if (finished) return;
     const e = signal.reason;
     record.stage = 'failed';
     await finish('failed', { error: { code: e?.code ?? 'failure.internal', message: String(e?.message ?? e ?? '未知错误'), hint: e?.hint ?? null, exitCode: e?.exitCode ?? 1 } }).catch(() => {});
-    if (e && typeof e === 'object' && record.usage?.final === true) {
-      const extra = opts.daemon ? { costGap: 'render-daemon' } : { cost: { gpuSeconds: record.usage.gpuSeconds, renderedFrames: record.usage.renderedFrames } };
-      e.data = { ...(e.data && typeof e.data === 'object' ? e.data : {}), ...extra };
+    if (record.usage?.final === true) {
+      const extra = usageFields(record.usage);
+      ctx?.setSignalData?.(extra);
+      if (e && typeof e === 'object') e.data = { ...(e.data && typeof e.data === 'object' ? e.data : {}), ...extra };
     }
   });
 

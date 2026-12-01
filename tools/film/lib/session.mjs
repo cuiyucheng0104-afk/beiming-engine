@@ -29,6 +29,7 @@ import { pathToFileURL } from 'node:url';
 import { EXIT, FilmError, asFilmError } from './exit.mjs';
 import { ROOT, rel, gitInfo, toolVersions, findPython, hashTree, hashJson, fileHash, sha256File } from './repo.mjs';
 import { preflight as envPreflight } from '../../env/preflight.mjs';
+import { USAGE_RECEIPT_ENV, writeUsageReceipt } from '../../../engine/render/lib/usage.mjs';
 import { fontsCheck } from './fonts.mjs';
 import { pythonEnv } from '../../env/lib/python.mjs';
 import { findSh, shFix } from '../../env/lib/sh.mjs';
@@ -213,14 +214,17 @@ export async function openSession({ command, kind, filmArg, opts, plan = null })
   const tools = toolVersions({ python: py });
   const git = gitInfo();
   // 子进程环境：TMPDIR 指到运行目录（结束整体删掉）；Python 子进程统一 UTF-8 输出、PYTHONPATH 前置仓库根（tools/env/py.mjs 同口径）；
-  // PYTHON 指向选中的解释器，给 .sh 声音脚本与 engine/native/prepare.mjs 这类按旧约定读 PYTHON 的入口
+  // PYTHON 指向选中的解释器，给 .sh 声音脚本与 engine/native/prepare.mjs 这类按旧约定读 PYTHON 的入口；
+  // 独立计量回执环境变量由本编排进程独享并统一汇总写盘，不透传给子渲染器（防止多路静帧互相覆盖）
+  const usageReceiptFile = process.env[USAGE_RECEIPT_ENV] || null;
   const env = pythonEnv(isolatedEnv(process.env, run.tmp), { root: ROOT });
+  delete env[USAGE_RECEIPT_ENV];
   if (py.ok) env.PYTHON = py.executable;
   const sh = findSh({ env: process.env });
 
   const ctx = {
     command, kind, final: !!opts.final, opts, film, profile, width, height, fps, frames, shots, cuts, markFrames, query, audio,
-    outRoot, run, lock, pyInfo: py, python: py.cmd, pythonArgs: py.args, pythonExe: py.executable, sh: sh.path, tools, git, env, warnings, notes, startedAt: new Date().toISOString(), repoBefore,
+    outRoot, run, lock, pyInfo: py, python: py.cmd, pythonArgs: py.args, pythonExe: py.executable, sh: sh.path, tools, git, env, usageReceiptFile, warnings, notes, startedAt: new Date().toISOString(), repoBefore,
     art: {}, meta: {}, steps: [], timing: {}, qa: null, technical: null, gpu: null, nativeDevice: null, raea: null, ptRuntime: null, outputs: [],
     sizeWork: !!p.sizeWork, filmEffective: null,
     legacy: new Legacy(path.join(run.work, 'legacy-backup')), media, rel, hashTree, hashJson, fileHash, supports,
@@ -255,6 +259,7 @@ export async function openSession({ command, kind, filmArg, opts, plan = null })
     await preflight(ctx);
   } catch (e) { await closeSession(ctx, { error: e }); throw e; }
   writeRunJson(ctx, { status: 'running' });
+  if (meteredCommand(ctx) && usageReceiptFile) writeUsageReceipt({ command: `film ${command}`, final: false }, { file: usageReceiptFile });
   ctx.log(`作品 ${film.relDir}（${film.routeInfo.brand}）· ${kind}${ctx.final ? '（终渲）' : ''} · 档位 ${profile.id} ${width}×${height}@${fps} · ${frames} 帧 · 运行目录 ${rel(run.dir)}`);
   return ctx;
 }
@@ -494,7 +499,7 @@ export const ROUTE_USAGE = Object.freeze({
   page: { metered: true, by: 'engine/render/video.mjs（出片、预演）与 engine/render/still.mjs（静帧、帧段）：运行记录的 usage（--daemon 标 unmetered）' },
   offscreen: { metered: true, by: 'engine/offscreen/cli.mjs 的 --usage 计量文件（流水线在途帧不重复计；接入守护进程标 unmetered）' },
   b: { metered: true, by: 'engine/render/native.mjs 运行记录的 usage（认 times.ms_per_frame 的 wall - sink；无分段计时或渲染中途中断标 unmetered）' },
-  d: { metered: true, by: 'tools/film/lib/pathtrace-steps.mjs 写出的计量文件（逐帧 trace_ms + readback_ms，中断时同步冻结在途帧；缺 timings_ms 标 unmetered）' },
+  d: { metered: true, by: 'tools/film/lib/pathtrace-steps.mjs 写出的计量文件（仅计成片帧 trace_ms + readback_ms，排除 QA 对照帧；在途无分段计时标 unmetered 并保留已核实小计）' },
 });
 export const usageRoute = ctx => (ctx.film?.route === 'b' ? 'b' : ctx.film?.route === 'd' ? 'd' : ctx.opts?.renderer === 'offscreen' ? 'offscreen' : 'page');
 export const meteredCommand = ctx => Object.hasOwn(METERED_COMMANDS, ctx.command);
@@ -502,39 +507,92 @@ export const meteredCommand = ctx => Object.hasOwn(METERED_COMMANDS, ctx.command
 // 登记一份渲染器的用量记录（运行记录或 --usage 计量文件）：在起渲染子进程之前登记，收尾时只认它写好的定稿
 export function addUsageRecord(ctx, file) { (ctx.usageRecords ??= []).push(file); }
 
-// 一份记录的定稿 → { usage: { gpuSeconds, renderedFrames } } 或 { gap }：渲染器标了 unmetered（走常驻守护进程）的按它的原因；
-// 停止时的快照（final 为 false）、被强杀没写完的、读不出来的都不算
+const validUsageNumbers = u => u && typeof u === 'object' &&
+  typeof u.gpuSeconds === 'number' && Number.isFinite(u.gpuSeconds) && u.gpuSeconds >= 0 &&
+  Number.isSafeInteger(u.renderedFrames) && u.renderedFrames >= 0;
+
+// 一份记录的定稿 → { usage: { gpuSeconds, renderedFrames } } 或 { gap, verified? }：渲染器标了 unmetered（如守护进程、在途无分段计时）按它的原因；
+// 停止时的快照（final 为 false）、被强杀没写完的、读不出来的都不算定稿；若带已核实小计（verified），一并保留作待补账证据
 function readUsageRecord(file) {
   let u;
   try { u = JSON.parse(fs.readFileSync(file, 'utf8')).usage; } catch { return { gap: 'usage-record-missing' }; }
-  if (u?.final !== true) return { gap: 'usage-not-final' };
-  if (typeof u.unmetered === 'string' && u.unmetered) return { gap: u.unmetered };
-  if (!(Number.isFinite(u.gpuSeconds) && u.gpuSeconds >= 0 && Number.isSafeInteger(u.renderedFrames) && u.renderedFrames >= 0)) return { gap: 'usage-not-final' };
+  const verified = validUsageNumbers(u?.verified) ? { gpuSeconds: u.verified.gpuSeconds, renderedFrames: u.verified.renderedFrames } : null;
+  if (u?.final !== true) return { gap: 'usage-not-final', ...(verified && { verified }) };
+  if (typeof u.unmetered === 'string' && u.unmetered) return { gap: u.unmetered, ...(verified && { verified }) };
+  if (!validUsageNumbers(u)) return { gap: 'usage-not-final' };
   return { usage: { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames } };
 }
 
-// 这一轮实际花的显卡秒（口径见 engine/render/lib/usage.mjs）→ { cost, gap }：cost 是信封 data.cost 的形状 { gpuSeconds, renderedFrames }，
-// 量不准时 cost 为 null、gap 写原因。没登记计量的命令二者都是 null。登记了的：
-//   路线未接计量 → 缺口；子进程未确认退出 → exit-unconfirmed；一份记录都没登记（没走到逐帧渲染、整步或逐帧复用缓存）→ 0；
-//   登记了的每一份都要有有效定稿才相加，任何一份不是定稿 → 缺口
+// 这一轮实际花的显卡秒（口径见 engine/render/lib/usage.mjs）→ { cost, gap, verified, records }：
+//   · 没登记计量的命令全部为空（{ cost: null, gap: null, verified: null, records: [] }）；
+//   · 全部子记录均已定稿且子进程均确认退出 → cost 为精确和，gap 为 null；
+//   · 任一子记录缺定稿、未确认退出或求和溢出 → cost 必为 null 且给出 gap（不造假完整），同时逐批保全其余已核实批次的 records 与 verified 小计！
 export function settleUsage(ctx, { allExited = true } = {}) {
-  if (!meteredCommand(ctx)) return { cost: null, gap: null };
+  if (!meteredCommand(ctx)) return { cost: null, gap: null, verified: null, records: [] };
   const route = ROUTE_USAGE[usageRoute(ctx)];
-  if (!route.metered) return { cost: null, gap: route.gap };
-  if (!allExited) return { cost: null, gap: 'exit-unconfirmed' };
-  let ms = 0, frames = 0;
+  if (!route.metered) return { cost: null, gap: route.gap, verified: null, records: [] };
+  let totalMs = 0, totalFrames = 0, verifiedCount = 0;
+  let firstGap = allExited ? null : 'exit-unconfirmed';
+  const records = [];
   for (const file of ctx.usageRecords || []) {
     const r = readUsageRecord(file);
-    if (r.gap) return { cost: null, gap: r.gap };
-    ms += Math.round(r.usage.gpuSeconds * 1000);
-    frames += r.usage.renderedFrames;
+    const source = path.isAbsolute(file) && file.startsWith(ROOT + path.sep) ? rel(file) : file;
+    if (r.usage) {
+      const addMs = Math.round(r.usage.gpuSeconds * 1000);
+      const nextMs = totalMs + addMs;
+      const nextFrames = totalFrames + r.usage.renderedFrames;
+      if (!Number.isSafeInteger(addMs) || !Number.isSafeInteger(nextMs) || !Number.isSafeInteger(nextFrames)) {
+        firstGap ??= 'usage-overflow';
+        records.push({ source, status: 'gap', gap: 'usage-overflow' });
+        continue;
+      }
+      totalMs = nextMs;
+      totalFrames = nextFrames;
+      verifiedCount += 1;
+      records.push({ source, status: 'final', gpuSeconds: r.usage.gpuSeconds, renderedFrames: r.usage.renderedFrames });
+    } else {
+      firstGap ??= r.gap;
+      if (r.verified) {
+        const addMs = Math.round(r.verified.gpuSeconds * 1000);
+        const nextMs = totalMs + addMs;
+        const nextFrames = totalFrames + r.verified.renderedFrames;
+        if (Number.isSafeInteger(addMs) && Number.isSafeInteger(nextMs) && Number.isSafeInteger(nextFrames)) {
+          totalMs = nextMs;
+          totalFrames = nextFrames;
+          verifiedCount += 1;
+        } else {
+          firstGap = 'usage-overflow';
+        }
+      }
+      records.push({ source, status: 'gap', gap: r.gap, ...(r.verified && { verified: r.verified }) });
+    }
   }
-  return { cost: { gpuSeconds: ms / 1000, renderedFrames: frames }, gap: null };
+  const gpuSeconds = totalMs / 1000;
+  if (!Number.isFinite(gpuSeconds) || gpuSeconds < 0 || !Number.isSafeInteger(totalFrames)) {
+    return { cost: null, gap: 'usage-overflow', verified: null, records };
+  }
+  if (!firstGap) {
+    const cost = { gpuSeconds, renderedFrames: totalFrames };
+    return { cost, gap: null, verified: cost, records };
+  }
+  const verified = verifiedCount > 0 ? { gpuSeconds, renderedFrames: totalFrames } : null;
+  return { cost: null, gap: firstGap, verified, records };
 }
 export const renderUsage = (ctx, o) => settleUsage(ctx, o).cost;
 
-// 信封 data 里的用量：{ cost } 或 { costGap }（closeSession 之后才有）
-export const usageData = ctx => (ctx.usage ? { cost: ctx.usage } : ctx.costGap ? { costGap: ctx.costGap } : null);
+// 信封 data 里的用量：完整时报 { cost }；不完整时报 { costGap, partialCost?, usageRecords? }（保留其余已核实批次证据）
+export function usageData(ctx) {
+  if (ctx.usage) return { cost: ctx.usage };
+  if (ctx.costGap) {
+    const ev = ctx.usageEvidence;
+    return {
+      costGap: ctx.costGap,
+      ...(ev?.verified && { partialCost: ev.verified }),
+      ...(Array.isArray(ev?.records) && ev.records.length > 0 && { usageRecords: ev.records }),
+    };
+  }
+  return null;
+}
 
 // 结束一次运行：无论成败都走这里
 export async function closeSession(ctx, { error = null, complete = false, output = null, frameHashes = null, extra = {} } = {}) {
@@ -543,10 +601,23 @@ export async function closeSession(ctx, { error = null, complete = false, output
     const fe = error ? asFilmError(error) : null;
     ctx.closing = true;
     const stopped = await killAll().catch(() => ({ count: 0, allExited: false, results: [] }));
-    // 只有所有子进程都确认退出、且渲染器写好有效定稿才附带 cost，否则省略并写明缺口（宁可不完整也不报假完整）
+    // 只有所有子进程都确认退出、且全部子记录写好有效定稿才附带 cost，否则省略并写明缺口且逐批保全已核实证据（宁可不完整也不报假完整）
     const settled = settleUsage(ctx, { allExited: Boolean(stopped?.allExited) && !ctx.exitUnconfirmed });
     ctx.usage = settled.cost;
     ctx.costGap = settled.gap;
+    ctx.usageEvidence = meteredCommand(ctx)
+      ? { complete: !settled.gap, cost: settled.cost, costGap: settled.gap, verified: settled.verified, records: settled.records }
+      : null;
+    if (ctx.usageEvidence && ctx.usageReceiptFile) {
+      writeUsageReceipt({
+        command: `film ${ctx.command}`,
+        final: true,
+        ...(ctx.usage && { cost: ctx.usage }),
+        ...(ctx.costGap && { costGap: ctx.costGap }),
+        ...(!ctx.usage && ctx.usageEvidence.verified && { partialCost: ctx.usageEvidence.verified }),
+        ...(ctx.usageEvidence.records.length > 0 && { usageRecords: ctx.usageEvidence.records }),
+      }, { file: ctx.usageReceiptFile });
+    }
     const restored = ctx.legacy.restore();
     const restoredRel = restored.map(r => ({ path: rel(r.path), action: r.action }));
     for (const d of [ctx.run.tmp, path.join(ctx.run.work, 'legacy-backup')]) fs.rmSync(d, { recursive: true, force: true });
@@ -557,7 +628,7 @@ export async function closeSession(ctx, { error = null, complete = false, output
     const body = runJsonBody(ctx, {
       status: st, outcome, finishedAt: new Date().toISOString(), output, frameHashes: frameHashes || [], frameHashKind: frameHashes?.length ? `decoded-md5:${output?.path || ''}` : null,
       error: fe ? { code: fe.code, message: fe.message, hint: fe.hint || null, exitCode: fe.exitCode, step: ctx.currentStep || null } : null,
-      legacyRestored: restoredRel, repoTouched: touched, ...extra,
+      legacyRestored: restoredRel, repoTouched: touched, ...(ctx.usageEvidence && { usage: ctx.usageEvidence }), ...extra,
     });
     await selfValidate(ctx, body);
     try { writeAtomic(path.join(ctx.run.dir, 'run.json'), JSON.stringify(body, null, 2) + '\n'); } catch { /* 磁盘满等极端情况 */ }

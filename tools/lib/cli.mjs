@@ -384,6 +384,9 @@ export async function runCli(cmd, argv = process.argv.slice(2), io = {}) {
   const cleanups = [];
   let finished = false;
   let signalled = null;   // 收到信号后的退出码：之后 run() 再结束（例如清理杀掉了它等着的子进程）也不再写结果，由信号处理写唯一的信封
+  let signalRunJson = null;
+  let signalData = null;
+  let signalOutputs = null;
 
   const finish = (code, { error = null, data = null, outputs = [], runJson = null, humanError = true } = {}, { fromSignal = false } = {}) => {
     if (finished) return code;
@@ -432,6 +435,10 @@ export async function runCli(cmd, argv = process.argv.slice(2), io = {}) {
     out: text => { if (!jsonMode) writeSafe(stdout, text.endsWith('\n') ? text : `${text}\n`); },
     /** 登记异常退出时的清理（信号、抛错）；返回取消登记的函数。清理按登记的倒序执行。 */
     onCleanup: fn => { cleanups.push(fn); return () => { const i = cleanups.indexOf(fn); if (i >= 0) cleanups.splice(i, 1); }; },
+    /** 收到信号由外壳写最终信封时，随信封带回运行记录路径、已确认用量/缺口与产物清单 */
+    setRunJson: p => { signalRunJson = p ?? null; },
+    setSignalData: d => { signalData = d ?? null; },
+    setSignalOutputs: o => { signalOutputs = Array.isArray(o) ? o : null; },
   };
 
   const runCleanups = async () => {
@@ -452,7 +459,12 @@ export async function runCli(cmd, argv = process.argv.slice(2), io = {}) {
         if (finished || signalled !== null) return;
         signalled = code;
         await runCleanups();
-        finish(code, { error: new CliError(`signal.${sig.toLowerCase()}`, `收到 ${sig}，已停止并清理`, { hint: null }) }, { fromSignal: true });
+        finish(code, {
+          error: new CliError(`signal.${sig.toLowerCase()}`, `收到 ${sig}，已停止并清理`, { hint: null }),
+          data: signalData,
+          outputs: signalOutputs ?? [],
+          runJson: signalRunJson,
+        }, { fromSignal: true });
         // 管道上的 stdout 在 macOS 是异步写：等信封写完再退出，最多等 1 秒
         const bye = () => process.exit(code);
         setTimeout(bye, 1000);

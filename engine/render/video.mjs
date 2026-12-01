@@ -33,7 +33,7 @@ import { acquireLock } from './lib/lock.mjs';
 import { acquireSlot, guardGpu, slotCount } from './lib/slots.mjs';
 import { environment, baseRecord, writeRecord, writeLatest, sha256File, selfCheck, repoPath, sha256, runId as makeRunId } from './lib/record.mjs';
 import { resolveProfile } from './lib/profiles.mjs';
-import { createGpuMeter } from './lib/usage.mjs';
+import { createGpuMeter, writeUsageReceipt } from './lib/usage.mjs';
 import { readFilm, pickShot } from './lib/film.mjs';
 import { planFilmChunks, renderRange, concatChunks } from './lib/chunks.mjs';
 import { aigcMetadata } from './lib/mux.mjs';
@@ -158,7 +158,7 @@ export const command = renderCommand({
   ],
 }, main);
 
-async function main({ opts, args, log, life, signal, setRunJson }) {
+async function main({ opts, args, ctx, log, life, signal, setRunJson }) {
   life.defer(closeServer);
   const dir = args.dir ?? '.';
   locateFilm(dir);                                         // 找不到页面：退出码 2，不产生任何文件
@@ -223,8 +223,10 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
     record.warnings = log.warnings;
     record.selfCheck = await selfCheck(ROOT, record, { expectedFrameCount: record.output?.frames });
     writeRecord(runJsonPath, record);
+    writeUsageReceipt({ command: 'engine/render/video.mjs', final: true, cost: { gpuSeconds: record.usage.gpuSeconds, renderedFrames: record.usage.renderedFrames } });
   };
   writeRecord(runJsonPath, record);                       // 先占位：旧的运行记录不会被误当成这次的结果
+  writeUsageReceipt({ command: 'engine/render/video.mjs', final: false });
   // 一收到停止就把计量停在这一刻（各路正在渲的帧算到此刻），并同步写一份快照（usage.final 为 false，只供事后核对）；
   // 收尾做完 finishRecord 再写定稿
   signal.addEventListener('abort', () => {
@@ -238,6 +240,11 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
     const err = e instanceof RenderError || e?.code ? { code: e.code, message: e.message, hint: e.hint ?? null, exitCode: e.exitCode } : { code: 'failure.internal', message: String(e?.message ?? e ?? '未知错误'), hint: null, exitCode: 1 };
     record.stage = 'failed';
     await finishRecord('failed', { error: err }).catch(() => {});
+    if (record.usage?.final === true) {
+      const cost = { gpuSeconds: record.usage.gpuSeconds, renderedFrames: record.usage.renderedFrames };
+      ctx?.setSignalData?.({ cost });
+      if (e && typeof e === 'object') e.data = { ...(e.data && typeof e.data === 'object' ? e.data : {}), cost };
+    }
   });
   life.defer(() => { if (workDir && !keepWork) fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
 
@@ -352,7 +359,7 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
     log.info(`完成 ${repoPath(ROOT, out)}  ${m.frames} 帧（${a}–${b - 1}）  ${m.width}×${m.height} ${FPS} fps  ${record.timing.totalSeconds}s${r.stats.reusedChunks ? `（复用 ${r.stats.reusedChunks} 块）` : ''}`);
     return {
       outputs: outputsDone.map(({ probe: _, ...o }) => o),
-      data: { frames: m.frames, range: [a, b], fps: FPS, width: m.width, height: m.height, runId: record.runId, runDir: runDir ? repoPath(ROOT, runDir.dir) : null, reusedChunks: r.stats.reusedChunks, renderedFrames: r.stats.renderedFrames },
+      data: { frames: m.frames, range: [a, b], fps: FPS, width: m.width, height: m.height, runId: record.runId, runDir: runDir ? repoPath(ROOT, runDir.dir) : null, reusedChunks: r.stats.reusedChunks, renderedFrames: r.stats.renderedFrames, cost: { gpuSeconds: record.usage.gpuSeconds, renderedFrames: record.usage.renderedFrames } },
     };
   } finally {
     if (!handedOver) await probeFilm.close();

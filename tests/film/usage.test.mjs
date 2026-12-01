@@ -18,7 +18,7 @@ import {
   renderUsage, settleUsage, usageData, closeSession, METERED_COMMANDS, STOP_DEADLINE_MS,
 } from '../../tools/film/lib/session.mjs';
 import { exec, killAll } from '../../tools/film/lib/proc.mjs';
-import { pathtraceFrameMs, renderPathtraceFrames } from '../../tools/film/lib/pathtrace-steps.mjs';
+import { pathtraceFrameMs, renderPathtraceFrames, createPathtraceStep } from '../../tools/film/lib/pathtrace-steps.mjs';
 import { nativeSteps, nativeStills } from '../../tools/film/lib/native-steps.mjs';
 import { createDaemonServer } from '../../engine/offscreen/daemon.mjs';
 import { preflight as envPreflight } from '../../tools/env/preflight.mjs';
@@ -44,31 +44,61 @@ test('settleUsage / renderUsage：四条路线与四个渲染命令均受计量�
       ['build', 'd', undefined], ['render', 'd', undefined],
       ['stills', 'a', undefined], ['render', 'c', undefined],
     ]) {
-      assert.deepEqual(settleUsage(ctx(cmd, route, [], renderer)), { cost: { gpuSeconds: 0, renderedFrames: 0 }, gap: null }, `${cmd}/${route}/${renderer}`);
+      assert.deepEqual(settleUsage(ctx(cmd, route, [], renderer)), { cost: { gpuSeconds: 0, renderedFrames: 0 }, gap: null, verified: { gpuSeconds: 0, renderedFrames: 0 }, records: [] }, `${cmd}/${route}/${renderer}`);
     }
 
     // 缺记录、快照（final:false）、unmetered、异常数：一律 cost=null 并带明确 gap
-    assert.deepEqual(settleUsage(ctx('build', 'a', [rec1])), { cost: null, gap: 'usage-record-missing' });
+    assert.deepEqual(settleUsage(ctx('build', 'a', [rec1])), { cost: null, gap: 'usage-record-missing', verified: null, records: [{ source: rec1, status: 'gap', gap: 'usage-record-missing' }] });
     fs.writeFileSync(rec1, JSON.stringify({ status: 'failed', usage: { gpuSeconds: 3.25, renderedFrames: 7, final: false } }));
-    assert.deepEqual(settleUsage(ctx('build', 'a', [rec1])), { cost: null, gap: 'usage-not-final' });
+    assert.deepEqual(settleUsage(ctx('build', 'a', [rec1])), { cost: null, gap: 'usage-not-final', verified: null, records: [{ source: rec1, status: 'gap', gap: 'usage-not-final' }] });
     fs.writeFileSync(rec1, JSON.stringify({ usage: { gpuSeconds: null, renderedFrames: null, final: true, unmetered: 'offscreen-daemon' } }));
-    assert.deepEqual(settleUsage(ctx('build', 'a', [rec1], 'offscreen')), { cost: null, gap: 'offscreen-daemon' });
+    assert.deepEqual(settleUsage(ctx('build', 'a', [rec1], 'offscreen')), { cost: null, gap: 'offscreen-daemon', verified: null, records: [{ source: rec1, status: 'gap', gap: 'offscreen-daemon' }] });
     fs.writeFileSync(rec1, JSON.stringify({ usage: { gpuSeconds: null, renderedFrames: null, final: true, unmetered: 'native-no-frame-timings' } }));
-    assert.deepEqual(settleUsage(ctx('build', 'b', [rec1])), { cost: null, gap: 'native-no-frame-timings' });
+    assert.deepEqual(settleUsage(ctx('build', 'b', [rec1])), { cost: null, gap: 'native-no-frame-timings', verified: null, records: [{ source: rec1, status: 'gap', gap: 'native-no-frame-timings' }] });
 
     // 多路定稿求和（按毫秒整数相加，无浮点尾差）
     fs.writeFileSync(rec1, JSON.stringify({ usage: { gpuSeconds: 0.105, renderedFrames: 3, final: true } }));
     fs.writeFileSync(rec2, JSON.stringify({ usage: { gpuSeconds: 0.205, renderedFrames: 4, final: true } }));
-    assert.deepEqual(settleUsage(ctx('stills', 'a', [rec1, rec2])), { cost: { gpuSeconds: 0.31, renderedFrames: 7 }, gap: null });
+    const sOk = settleUsage(ctx('stills', 'a', [rec1, rec2]));
+    assert.deepEqual(sOk.cost, { gpuSeconds: 0.31, renderedFrames: 7 });
+    assert.equal(sOk.gap, null);
+    assert.equal(sOk.records.length, 2);
     assert.deepEqual(renderUsage(ctx('render', 'd', [rec1, rec2])), { gpuSeconds: 0.31, renderedFrames: 7 });
 
-    // 任一路子进程未确认退出：即使全部记录都写着 final:true，也必须省略 cost 并标 exit-unconfirmed
-    assert.deepEqual(settleUsage(ctx('build', 'a', [rec1, rec2]), { allExited: false }), { cost: null, gap: 'exit-unconfirmed' });
+    // 一批定稿 + 一批失测：cost 必须为 null（不造假完整），但必须保全前一批的已核实小计与逐批账据
+    fs.writeFileSync(rec1, JSON.stringify({ usage: { gpuSeconds: 1.5, renderedFrames: 3, final: true } }));
+    fs.writeFileSync(rec2, JSON.stringify({ usage: { gpuSeconds: 0.4, renderedFrames: 1, final: false } }));
+    const sPartial = settleUsage(ctx('stills', 'a', [rec1, rec2]));
+    assert.equal(sPartial.cost, null);
+    assert.equal(sPartial.gap, 'usage-not-final');
+    assert.deepEqual(sPartial.verified, { gpuSeconds: 1.5, renderedFrames: 3 });
+    assert.equal(sPartial.records.length, 2);
+    assert.equal(sPartial.records[0].status, 'final');
+    assert.equal(sPartial.records[1].status, 'gap');
+
+    // 任一路子进程未确认退出：即使全部记录都写着 final:true，也必须省略 cost 并标 exit-unconfirmed，同时保全已定稿批次的账据
+    fs.writeFileSync(rec2, JSON.stringify({ usage: { gpuSeconds: 0.5, renderedFrames: 2, final: true } }));
+    const sUnconf = settleUsage(ctx('build', 'a', [rec1, rec2]), { allExited: false });
+    assert.equal(sUnconf.cost, null);
+    assert.equal(sUnconf.gap, 'exit-unconfirmed');
+    assert.deepEqual(sUnconf.verified, { gpuSeconds: 2, renderedFrames: 5 });
     assert.equal(renderUsage(ctx('build', 'd', [rec1]), { allExited: false }), null);
 
-    // usageData 形状
+    // 求和溢出校验：超过安全整数上限必须拒收并标 usage-overflow
+    fs.writeFileSync(rec1, JSON.stringify({ usage: { gpuSeconds: 1, renderedFrames: Number.MAX_SAFE_INTEGER, final: true } }));
+    fs.writeFileSync(rec2, JSON.stringify({ usage: { gpuSeconds: 1, renderedFrames: 1, final: true } }));
+    const sOverflow = settleUsage(ctx('stills', 'a', [rec1, rec2]));
+    assert.equal(sOverflow.cost, null);
+    assert.equal(sOverflow.gap, 'usage-overflow');
+
+    // usageData 形状（保留 partialCost 与 usageRecords）
     assert.deepEqual(usageData({ usage: { gpuSeconds: 1.5, renderedFrames: 3 }, costGap: null }), { cost: { gpuSeconds: 1.5, renderedFrames: 3 } });
     assert.deepEqual(usageData({ usage: null, costGap: 'render-daemon' }), { costGap: 'render-daemon' });
+    assert.deepEqual(usageData({ usage: null, costGap: 'usage-not-final', usageEvidence: { verified: { gpuSeconds: 1.5, renderedFrames: 3 }, records: [{ source: 'a', status: 'final', gpuSeconds: 1.5, renderedFrames: 3 }] } }), {
+      costGap: 'usage-not-final',
+      partialCost: { gpuSeconds: 1.5, renderedFrames: 3 },
+      usageRecords: [{ source: 'a', status: 'final', gpuSeconds: 1.5, renderedFrames: 3 }],
+    });
     assert.equal(usageData({ usage: null, costGap: null }), null);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
@@ -80,7 +110,7 @@ test('没登记计量的非渲染命令（mix、assemble、qa、check……）�
     fs.writeFileSync(rec, JSON.stringify({ usage: { gpuSeconds: 1, renderedFrames: 1, final: true } }));
     for (const command of ['mix', 'assemble', 'qa', 'check', 'plan', 'status']) {
       for (const records of [[], [rec]]) {
-        assert.deepEqual(settleUsage({ command, film: { route: 'a' }, opts: {}, usageRecords: records }), { cost: null, gap: null }, `${command} 不应报用量`);
+        assert.deepEqual(settleUsage({ command, film: { route: 'a' }, opts: {}, usageRecords: records }), { cost: null, gap: null, verified: null, records: [] }, `${command} 不应报用量`);
       }
     }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
@@ -340,11 +370,11 @@ if (sub === 'serve' && process.argv[2] === '--presets') {
   return { runtime, bundler, envPatch };
 }
 
-test('光追 D 路线：pathtraceFrameMs 仅计 trace_ms + readback_ms(+aux_ms)，拒绝缺失或异常字段', () => {
+test('光追 D 路线：pathtraceFrameMs 仅计 trace_ms + readback_ms(+aux_ms)，拒绝缺失、异常与溢出字段', () => {
   assert.equal(pathtraceFrameMs({ stats: { timings_ms: { gpu_init_ms: 500, script_ms: 20, trace_ms: 80, readback_ms: 20, denoise_ms: 300, encode_ms: 100 } } }), 100);
   assert.equal(pathtraceFrameMs({ stats: { timings_ms: { trace_ms: 4.2 } } }), 4.2);
   assert.equal(pathtraceFrameMs({ stats: { timings_ms: { trace_ms: 10, readback_ms: 2.5, aux_ms: 1.5 } } }), 14);
-  for (const bad of [null, {}, { stats: {} }, { stats: { timings_ms: {} } }, { stats: { timings_ms: { trace_ms: -1 } } }, { stats: { timings_ms: { trace_ms: NaN } } }, { stats: { timings_ms: { trace_ms: 5, readback_ms: -2 } } }]) {
+  for (const bad of [null, {}, { stats: {} }, { stats: { timings_ms: {} } }, { stats: { timings_ms: { trace_ms: -1 } } }, { stats: { timings_ms: { trace_ms: NaN } } }, { stats: { timings_ms: { trace_ms: 5, readback_ms: -2 } } }, { stats: { timings_ms: { trace_ms: Number.MAX_VALUE, readback_ms: Number.MAX_VALUE } } }]) {
     assert.equal(pathtraceFrameMs(bad), null, JSON.stringify(bad));
   }
 });
@@ -394,7 +424,8 @@ test('光追 D 路线：正常完成精确计 trace_ms+readback_ms、缓存复�
     assert.equal(ctx3.usage, null, '缺 timings_ms 不得报 cost');
     assert.equal(ctx3.costGap, 'pathtrace-timings-missing');
 
-    // 4) 中断冻结：第 1 帧完成 (110ms)，第 2 帧阻塞中触发 closeSession → 冻结并确认退出后写定稿
+    // 4) 中断负对照（严禁把在途帧墙钟虚计为显卡秒）：第 1 帧实测 0.11s，第 2 帧阻塞 300ms+ 未返回 timings 期间触发 closeSession →
+    //    绝不报 0.41s 完整 cost，必须标 costGap='pathtrace-inflight-unmetered' 进待补账，并只保全第 1 帧已核实小计 { gpuSeconds: 0.11, renderedFrames: 1 }
     const pidFile4 = path.join(dir, 'pt4.pid');
     const mockHang = makeMockPathtrace(dir, { mode: 'slow-hang', pidFile: pidFile4 });
     const ctx4 = makePtCtx('run4', mockHang.envPatch);
@@ -402,12 +433,14 @@ test('光追 D 路线：正常完成精确计 trace_ms+readback_ms、缓存复�
     const p4 = renderPathtraceFrames(ctx4, [0, 1], path.join(ctx4.run.dir, 'stills'), { runtime: mockHang.runtime, bundler: mockHang.bundler }).catch(e => e);
     for (let i = 0; i < 100 && !fs.existsSync(pidFile4); i++) await sleep(30);
     assert.ok(fs.existsSync(pidFile4), 'mock threert-render 未启动');
-    await sleep(300);   // 第 1 帧已完成，第 2 帧在途约 0.25s+
-    await closeSession(ctx4, { error: new Error('interrupted'), complete: false });
+    await sleep(350);   // 第 1 帧已完成 (0.11s)，第 2 帧未执行/阻塞在脚本/BVH/降噪阶段
+    const body4 = await closeSession(ctx4, { error: new Error('interrupted'), complete: false });
     await p4;
-    assert.ok(ctx4.usage, `中断后应产出冻结定稿：costGap=${ctx4.costGap}`);
-    assert.equal(ctx4.usage.renderedFrames, 1, `第 2 帧未读回不得计入 renderedFrames：${JSON.stringify(ctx4.usage)}`);
-    assert.ok(ctx4.usage.gpuSeconds >= 0.25, `应包含第 1 帧 0.11s + 第 2 帧在途时间：${JSON.stringify(ctx4.usage)}`);
+    assert.equal(ctx4.usage, null, `在途帧无分段计时时绝不得把墙钟虚计为完整 cost：${JSON.stringify(ctx4.usage)}`);
+    assert.equal(ctx4.costGap, 'pathtrace-inflight-unmetered');
+    assert.deepEqual(ctx4.usageEvidence?.verified, { gpuSeconds: 0.11, renderedFrames: 1 }, '必须保全第 1 帧已核实小计且不混入第 2 帧墙钟');
+    assert.deepEqual(usageData(ctx4)?.partialCost, { gpuSeconds: 0.11, renderedFrames: 1 });
+    assert.deepEqual(body4.usage?.verified, { gpuSeconds: 0.11, renderedFrames: 1 });
 
     // 5) 强杀未确认退出（killTree 返回 exited:false）：必须省略 cost 且标 exit-unconfirmed
     const pidFile5 = path.join(dir, 'pt5.pid');
@@ -426,6 +459,63 @@ test('光追 D 路线：正常完成精确计 trace_ms+readback_ms、缓存复�
     try { process.kill(stuckPid, 'SIGKILL'); } catch {}
     await p5;
     await killAll();
+
+    // 6) 整片光追排除机器 QA 对照帧（state.hideTexts=true）：缓存未命中时只计成片帧，不计 QA 对照帧
+    const qaDir = path.join(dir, 'qa-contrast');
+    fs.mkdirSync(qaDir, { recursive: true });
+    const mockQa = makeMockPathtrace(qaDir, { mode: 'normal' });
+    const makeBuildPtCtx = sub => {
+      const ctx = makePtCtx(sub, mockQa.envPatch);
+      ctx.command = 'build';
+      ctx.kind = 'build';
+      ctx.frames = 3;
+      ctx.shots = [];
+      ctx.film.id = 'test-qa';
+      ctx.film.raw = { id: 'test-qa', route: 'd', output: { width: 64, height: 64, fps: 24, frameCount: 3 } };
+      ctx.outRoot = path.join(qaDir, 'out');
+      fs.writeFileSync(path.join(ctx.run.work, 'scene.bundle.js'), '// bundle\n');
+      ctx.art.bundle = path.join(ctx.run.work, 'scene.bundle.js');
+      const textsPath = path.join(ctx.run.work, 'texts.json');
+      fs.writeFileSync(textsPath, JSON.stringify({ frames: [{ frame: 1, items: [{ text: '片名', alpha: 1 }] }] }));
+      ctx.art.texts = textsPath;
+      ctx.media = {
+        FFMPEG: () => 'mock-ffmpeg',
+        probe: async () => ({ frames: 3, width: 64, height: 64, fps: 24, fpsRaw: '24/1', color: {}, pixFmt: 'yuv420p' }),
+        encoderInfo: () => 'libx264',
+      };
+      // 桩掉 FFmpeg 编码步（只验证 pathtrace 计量排除 QA 对照帧）
+      const realExec = ctx.exec;
+      ctx.exec = (cmd, args, o = {}) => {
+        if (cmd === ctx.media.FFMPEG()) {
+          fs.writeFileSync(args.at(-1), 'mock-mp4');
+          return Promise.resolve({ code: 0, stdout: '', stderr: '', exited: true });
+        }
+        return realExec(cmd, args, o);
+      };
+      return ctx;
+    };
+    const ptStep = createPathtraceStep({ runtime: mockQa.runtime, bundler: mockQa.bundler });
+    // 6a) 成片 3 帧 + 1 张 QA 对照帧均未命中缓存：只计 3 张成片帧 (0.3s)，绝不计第 4 张 QA 对照帧
+    const ctxQa1 = makeBuildPtCtx('qa1');
+    const rQa1 = await ptStep.run(ctxQa1);
+    assert.equal(rQa1.rendered, 3);
+    assert.equal(rQa1.contrastFrames, 1);
+    await closeSession(ctxQa1, { complete: true });
+    assert.deepEqual(ctxQa1.usage, { gpuSeconds: 0.3, renderedFrames: 3 }, `QA 对照帧不得计入成片账本：${JSON.stringify(ctxQa1.usage)}`);
+
+    // 6b) 成片 3 帧命中缓存，删掉对照帧缓存使其重渲：成片新渲 0 帧 → 精确报 0
+    const ptCacheRoot = path.join(qaDir, 'out', 'cache', 'pt-frames');
+    let removedOff = 0;
+    for (const k of fs.readdirSync(ptCacheRoot)) {
+      const offPng = path.join(ptCacheRoot, k, 'off_000001.png');
+      if (fs.existsSync(offPng)) { fs.rmSync(offPng); removedOff++; }
+    }
+    assert.equal(removedOff, 1, '应找到并删除对照帧缓存以触发单独重渲 QA 帧');
+    const ctxQa2 = makeBuildPtCtx('qa2');
+    const rQa2 = await ptStep.run(ctxQa2);
+    assert.equal(rQa2.rendered, 0);
+    await closeSession(ctxQa2, { complete: true });
+    assert.deepEqual(ctxQa2.usage, { gpuSeconds: 0, renderedFrames: 0 }, `只重渲 QA 对照帧时成片显卡秒应为 0：${JSON.stringify(ctxQa2.usage)}`);
   } finally {
     if (stuckPid) { try { process.kill(stuckPid, 'SIGKILL'); } catch {} }
     fs.rmSync(dir, { recursive: true, force: true });

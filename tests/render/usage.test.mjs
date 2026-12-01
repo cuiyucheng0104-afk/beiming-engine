@@ -234,12 +234,13 @@ test('still.mjs：正常出图与超采样扣除补丁检查耗时并回报 data
     assert.ok(uTo.gpuSeconds >= 0.9 && uTo.gpuSeconds <= 4.5, JSON.stringify(uTo));
     assert.deepEqual(JSON.parse(rTo.stdout).data?.cost, { gpuSeconds: uTo.gpuSeconds, renderedFrames: 0 }, '超时错误信封应带 data.cost');
 
-    // 4) 中断（SIGTERM）：第 1 张完成后第 2 张进行中发 SIGTERM，正在渲的帧计到停止那一刻
+    // 4) 中断（SIGTERM）：第 1 张完成后第 2 张进行中发 SIGTERM，正在渲的帧计到停止那一刻，信号信封与独立回执同样带出已定稿 cost
     if (posix) {
-      const outSig = path.join(dir, 'sig'), rjSig = path.join(dir, 'sig.run.json');
+      const outSig = path.join(dir, 'sig'), rjSig = path.join(dir, 'sig.run.json'), rcSig = path.join(dir, 'sig.receipt.json');
       let sent = false;
       const rSig = await run('engine/render/still.mjs', [`${FIX}/page`, '--frame', '0,1,2,3', '--size', '64x64', '--query', 'dur=1&slow=1500', '--out', outSig, '--run-json', rjSig, '--json', '--progress', 'ndjson'], {
         timeout: 90000,
+        env: { BEIMING_USAGE_RECEIPT: rcSig },
         onStart: p => {
           let err = '';
           p.stderr.on('data', d => {
@@ -257,6 +258,9 @@ test('still.mjs：正常出图与超采样扣除补丁检查耗时并回报 data
       assert.ok(uSig.renderedFrames >= 1 && uSig.renderedFrames < 4, JSON.stringify(uSig));
       const inFlight = uSig.gpuSeconds - uSig.renderedFrames * 1.5;
       assert.ok(inFlight >= 0.35 && inFlight <= 1.6, `正在渲的静帧应计入约 0.7 秒：${JSON.stringify(uSig)}`);
+      const envSig = JSON.parse(rSig.stdout);
+      assert.deepEqual(envSig.data?.cost, { gpuSeconds: uSig.gpuSeconds, renderedFrames: uSig.renderedFrames }, `still SIGTERM 信封应带 cost：${rSig.stdout}`);
+      assert.deepEqual(JSON.parse(fs.readFileSync(rcSig, 'utf8')).cost, { gpuSeconds: uSig.gpuSeconds, renderedFrames: uSig.renderedFrames });
     }
 
     // 5) --daemon：常驻守护进程模式量不准，运行记录标 unmetered，信封省略 data.cost 并带 data.costGap

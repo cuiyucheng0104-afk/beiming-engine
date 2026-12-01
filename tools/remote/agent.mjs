@@ -215,8 +215,55 @@ function runChild(cmd, args, { cwd, env, treeMark = '' }) {
   const bin = cmd === 'node' ? process.execPath : cmd;
   return process.platform === 'linux' ? runTracked(bin, args, { cwd, env, treeMark }) : runGrouped(bin, args, { cwd, env });
 }
+const TAIL_LIMIT = 1 << 20;
+const RECEIPT_MAX_BYTES = 256 << 10;
+const USAGE_RECEIPT_ENV = 'BEIMING_USAGE_RECEIPT';
+function writeJsonAtomicExclusive(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  let tmp = null, fd = null;
+  for (let i = 0; i < 16; i++) {
+    const cand = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+    try { fd = fs.openSync(cand, 'wx'); tmp = cand; break; } catch (e) { if (e.code !== 'EEXIST') throw e; }
+  }
+  if (!tmp) throw new Error(`无法在目录内独占创建临时文件：${path.dirname(file)}`);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n');
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    if (fd !== null) { try { fs.closeSync(fd); } catch { /* 已关 */ } }
+    try { fs.rmSync(tmp, { force: true }); } catch { /* 尽力 */ }
+    throw e;
+  }
+}
+async function withRecordLock(runId, fn) {
+  ensureDirs();
+  const lockPath = path.join(D.locks, `record-${runId}.json`);
+  const info = { pid: process.pid, host: os.hostname(), runId, startedAt: new Date().toISOString() };
+  const deadline = Date.now() + 5000;
+  let locked = false;
+  while (Date.now() < deadline) {
+    if (tryLock(lockPath, info)) { locked = true; break; }
+    await sleep(20);
+  }
+  try {
+    return await fn(locked);
+  } finally {
+    if (locked) { fs.rmSync(lockPath, { force: true }); held.delete(lockPath); }
+  }
+}
 function collectOutput(c, state) {
-  c.stdout.on('data', d => { toStderr(d); state.tail = (state.tail + d.toString('utf8')).slice(-(1 << 20)); });
+  c.stdout.on('data', d => {
+    toStderr(d);
+    const next = state.tail + d.toString('utf8');
+    if (next.length > TAIL_LIMIT) {
+      state.truncated = true;
+      state.tail = next.slice(-TAIL_LIMIT);
+    } else {
+      state.tail = next;
+    }
+  });
   c.stderr.on('data', d => toStderr(d));
   c.stdout.on('close', () => { state.closed = true; });
 }
@@ -226,11 +273,11 @@ async function drain(c, state) {
 }
 function runGrouped(bin, args, { cwd, env }) {
   return new Promise(resolve => {
-    const state = { tail: '', closed: false };
+    const state = { tail: '', closed: false, truncated: false };
     let c, settled = false;
-    try { c = child = spawn(bin, args, { cwd, env, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { return resolve({ code: null, signal: null, exitKnown: false, error: e, tail: '', cleanup: 'complete', tree: 'untracked' }); }
+    try { c = child = spawn(bin, args, { cwd, env, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { return resolve({ code: null, signal: null, exitKnown: false, error: e, tail: '', stdoutTruncated: false, cleanup: 'complete', tree: 'untracked' }); }
     c.stopDeadline = null;
-    const finish = r => { if (settled) return; settled = true; child = null; resolve({ tail: state.tail, tree: 'untracked', ...r }); };
+    const finish = r => { if (settled) return; settled = true; child = null; resolve({ tail: state.tail, stdoutTruncated: state.truncated, tree: 'untracked', ...r }); };
     collectOutput(c, state);
     c.on('error', e => { if (c.pid === undefined) finish({ code: null, signal: null, exitKnown: false, error: e, cleanup: 'complete' }); });
     c.on('exit', async (code, signal) => {
@@ -242,11 +289,11 @@ function runGrouped(bin, args, { cwd, env }) {
 }
 function runTracked(bin, args, { cwd, env, treeMark }) {
   return new Promise(resolve => {
-    const state = { tail: '', closed: false };
+    const state = { tail: '', closed: false, truncated: false };
     let c, settled = false, ctl = '', leader = null, exitValue = null, empty = false, reaperGone = false;
     try { c = child = spawn('python3', ['-c', REAPER, treeMark, bin, ...args], { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] }); } catch { return resolve(runGrouped(bin, args, { cwd, env })); }
     c.stopDeadline = null;
-    const finish = r => { if (settled) return; settled = true; child = null; resolve({ tail: state.tail, tree: 'tracked', ...r }); };
+    const finish = r => { if (settled) return; settled = true; child = null; resolve({ tail: state.tail, stdoutTruncated: state.truncated, tree: 'tracked', ...r }); };
     collectOutput(c, state);
     c.stdio[3].on('data', d => {
       ctl += d.toString('utf8');
@@ -321,6 +368,113 @@ function envelopeCost(envelope) {
 function envelopeCostGap(envelope) {
   const gap = envelope?.costGap ?? envelope?.data?.costGap;
   return typeof gap === 'string' && gap.trim() ? gap.trim() : null;
+}
+// 命令交回的分批已核实小计与逐批证据（某批失测时保全其余有效批次，不因单批缺口丢掉全部账据）
+function cleanPartialCost(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!(typeof raw.gpuSeconds === 'number' && Number.isFinite(raw.gpuSeconds) && raw.gpuSeconds >= 0)) return null;
+  if (!(Number.isSafeInteger(raw.renderedFrames) && raw.renderedFrames >= 0)) return null;
+  return { gpuSeconds: raw.gpuSeconds, renderedFrames: raw.renderedFrames };
+}
+function cleanUsageRecords(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const out = raw.slice(0, 128).filter(item => item && typeof item === 'object' && !Array.isArray(item));
+  return out.length ? out : null;
+}
+const envelopePartialCost = envelope => cleanPartialCost(envelope?.partialCost ?? envelope?.data?.partialCost);
+const envelopeUsageRecords = envelope => cleanUsageRecords(envelope?.usageRecords ?? envelope?.data?.usageRecords);
+
+// 识别会消耗 GPU 帧渲染的仓库命令（排除 --help / -h / --version / --plan / --check-only）：
+// 这些命令即使退出码 0，若既没有有效独立回执也没有可用 cost，一律不得按「非渲染无用量」放行为 complete
+function isRenderCommand(cmd) {
+  if (!Array.isArray(cmd) || !cmd.length) return false;
+  const norm = cmd.map(a => String(a || '').replace(/\\/g, '/'));
+  if (norm.some(a => a === '--help' || a === '-h' || a === '--version' || a === '--plan' || a === '--check-only')) return false;
+  const firstPosAfter = idx => {
+    for (let i = idx + 1; i < norm.length; i++) {
+      if (norm[i] === '--') continue;
+      if (!norm[i].startsWith('-')) return norm[i];
+    }
+    return null;
+  };
+  for (let i = 0; i < norm.length; i++) {
+    const tok = norm[i];
+    if (/(?:^|\/)engine\/render\/(?:video|still|native)\.mjs$/i.test(tok)) return true;
+    if (/(?:^|\/)engine\/offscreen\/cli\.mjs$/i.test(tok)) {
+      return ['render', 'stills', 'batch'].includes(firstPosAfter(i));
+    }
+    if (/(?:^|\/)tools\/film\/cli\.mjs$/i.test(tok)) {
+      return ['build', 'animatic', 'stills', 'render'].includes(firstPosAfter(i));
+    }
+    if ((tok === 'npm' || /(?:^|\/)npm(?:\.cmd)?$/i.test(tok)) && norm[i + 1] === 'run') {
+      const script = norm[i + 2];
+      if (script === 'beiming:build') return true;
+      if (script === 'film') return ['build', 'animatic', 'stills', 'render'].includes(firstPosAfter(i + 2));
+      if (script === 'offscreen') return ['render', 'stills', 'batch'].includes(firstPosAfter(i + 2));
+    }
+  }
+  return false;
+}
+
+// 独立定长计量回执（BEIMING_USAGE_RECEIPT，位于工作树之外）：不受 stdout 尾部 1 MiB 截断影响，且在取消清树后依然保留
+function readUsageReceiptFile(file) {
+  if (!file || !fs.existsSync(file)) return null;
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size > RECEIPT_MAX_BYTES) return { corrupt: true };
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!j || typeof j !== 'object' || Array.isArray(j)) return { corrupt: true };
+    const cost = j.cost && typeof j.cost === 'object' && !Array.isArray(j.cost) ? j.cost : null;
+    const costGap = typeof j.costGap === 'string' && j.costGap.trim() ? j.costGap.trim() : null;
+    return {
+      corrupt: false,
+      command: typeof j.command === 'string' ? j.command : null,
+      final: j.final === true,
+      cost,
+      costGap,
+      partialCost: cleanPartialCost(j.partialCost),
+      usageRecords: cleanUsageRecords(j.usageRecords),
+    };
+  } catch {
+    return { corrupt: true };
+  }
+}
+
+// 合并独立回执与信封证据：优先认独立定长回执；无回执时认信封；
+// stdout 被截断导致信封丢失、或渲染命令缺有效定稿回执时，即使退出码 0 也产出明确 costGap 送进待补账
+function resolveUsageEvidence({ envelope, receipt, stdoutTruncated = false, requireReceipt = false }) {
+  const envCost = envelopeCost(envelope);
+  const envGap = envelopeCostGap(envelope);
+  const envPartial = envelopePartialCost(envelope);
+  const envRecords = envelopeUsageRecords(envelope);
+  let cost = null, costGap = null;
+  const partialCost = receipt ? (receipt.partialCost ?? envPartial) : envPartial;
+  const usageRecords = receipt ? (receipt.usageRecords ?? envRecords) : envRecords;
+  if (receipt) {
+    if (receipt.corrupt || !receipt.final) {
+      costGap = 'receipt-not-final';
+    } else if (usableCost(receipt.cost) && !receipt.costGap) {
+      cost = receipt.cost;
+    } else {
+      costGap = receipt.costGap || envGap || 'receipt-no-cost';
+    }
+  } else {
+    cost = envCost;
+    costGap = envGap;
+    if (!usableCost(cost) && !costGap) {
+      if (stdoutTruncated && !envelope) costGap = 'envelope-truncated';
+      else if (requireReceipt) costGap = 'receipt-missing';
+    }
+  }
+  const usageReceipt = (receipt || cost || costGap || partialCost || usageRecords) ? {
+    fromFile: Boolean(receipt),
+    ...(receipt && { final: !receipt.corrupt && receipt.final === true, command: receipt.command ?? null }),
+    ...(cost && { cost }),
+    ...(costGap && { costGap }),
+    ...(partialCost && { partialCost }),
+    ...(usageRecords && { usageRecords }),
+  } : null;
+  return { cost, costGap, partialCost, usageRecords, usageReceipt };
 }
 // 能证明「用量完整」的 cost：普通对象，且显卡秒已知（gpuSeconds 是不小于 0 的有限数，或有逐帧耗时）。空对象不算。
 const usableCost = cost => cost !== null && typeof cost === 'object' && !Array.isArray(cost) &&
@@ -464,12 +618,22 @@ async function opRun() {
   const t2 = Date.now();
   commandStarted = true;
   const treeMark = path.join(D.runs, `${runId}.tree-empty`);
+  const receiptPath = path.join(D.runs, `${runId}.usage.json`);
+  fs.rmSync(receiptPath, { force: true });
+  env[USAGE_RECEIPT_ENV] = receiptPath;
   const r = await runChild(req.cmd[0], req.cmd.slice(1), { cwd: runDir, env, treeMark });
   // 标记只给「代理走了之后树才空」的情形用；树在代理眼前清空（或确认不了）的，标记当场删掉，不留在运行目录里
   if (r.cleanup !== 'tree-alive') fs.rmSync(treeMark, { force: true });
   timing.command = (Date.now() - t2) / 1000;
   const envelope = finalEnvelope(r.tail, r);
-  // 中断后不收产物（工作树马上删掉），运行记录只为带回已用的耗时与用量
+  const receipt = readUsageReceiptFile(receiptPath);
+  const evidence = resolveUsageEvidence({
+    envelope,
+    receipt,
+    stdoutTruncated: Boolean(r.stdoutTruncated),
+    requireReceipt: isRenderCommand(req.cmd),
+  });
+  // 中断后不收产物（工作树马上删掉），运行记录只为带回已用的耗时、已确认用量与分批核实证据
   const patterns = aborted ? [] : [...(req.fetch || []), ...((envelope?.outputs || []).map(o => o.path).filter(Boolean))];
   const files = collect(runDir, patterns);
   timing.total = (Date.now() - t0) / 1000;
@@ -477,21 +641,25 @@ async function opRun() {
     schemaVersion: 1, runId, sha, command: req.cmd, exitCode: aborted ? 130 : r.code, exitSignal: r.signal ?? null, exitKnown: r.exitKnown,
     error: aborted ? 'interrupted' : r.error ? String(r.error.message || r.error) : null,
     machine: machine(), env: Object.keys(req.env || {}), venv: venv ? path.basename(venv) : null, setup: setupResult ? { ok: setupResult.ok, steps: setupResult.steps } : null,
+    stdoutTruncated: Boolean(r.stdoutTruncated),
+    ...(evidence.usageReceipt && { usageReceipt: evidence.usageReceipt }),
     envelope: envelope ? {
       ok: envelope.ok, exitCode: envelope.exitCode, command: envelope.command, error: envelope.error, outputs: envelope.outputs, runJson: envelope.runJson,
-      // 作业自己回报的用量（显卡秒、分档 token 等）或用量缺口原样带回，由控制机一侧按账本口径清洗
+      // 作业自己回报的用量（显卡秒、分档 token 等）、用量缺口与分批证据原样带回，由控制机一侧按账本口径清洗
       ...(envelopeCost(envelope) && { cost: envelopeCost(envelope) }),
       ...(envelopeCostGap(envelope) && { costGap: envelopeCostGap(envelope) }),
+      ...(envelopePartialCost(envelope) && { partialCost: envelopePartialCost(envelope) }),
+      ...(envelopeUsageRecords(envelope) && { usageRecords: envelopeUsageRecords(envelope) }),
     } : null,
     files, timing, finishedAt: new Date().toISOString(),
     // 本次作业起的进程清没清空（tree：整棵树能不能确认）；没清空时可能还在消耗没记进来的显卡时间
     cleanup: r.cleanup, tree: r.tree,
-    ...usageVerdict({ aborted, run: r, cost: envelopeCost(envelope), costGap: envelopeCostGap(envelope) }),
+    ...usageVerdict({ aborted, run: r, cost: evidence.cost, costGap: evidence.costGap }),
   };
   const manifestPath = path.join(D.runs, `${runId}.json`);
   if (aborted) {
     let written = true;
-    try { fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n'); } catch (e) { written = false; log(`写运行记录失败：${e.message}`); }
+    try { writeJsonAtomicExclusive(manifestPath, manifest); } catch (e) { written = false; log(`写运行记录失败：${e.message}`); }
     try { removeWorktree(runDir); } catch { /* 尽力 */ }
     keepSlotIfLeft(r);
     releaseAll();
@@ -499,7 +667,7 @@ async function opRun() {
     return done(130, { runId, sha, manifestPath: written ? manifestPath : null, manifest: written ? manifest : null },
       { code: 'interrupted', message: written ? '控制机已断开，远端命令已中断，运行记录已写' : '控制机已断开，远端命令已中断，但运行记录没写成', hint: '重新运行同一条命令' });
   }
-  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  writeJsonAtomicExclusive(manifestPath, manifest);
   keepSlotIfLeft(r);
   releaseAll();
   if (req.watchStdin) { process.stdin.off('end', abort); process.stdin.off('close', abort); process.stdin.pause(); }
@@ -535,6 +703,7 @@ function opCleanup() {
     removeWorktree(path.join(D.runs, id));
     fs.rmSync(path.join(D.runs, `${id}.bundle`), { force: true });
     fs.rmSync(path.join(D.runs, `${id}.tree-empty`), { force: true });
+    fs.rmSync(path.join(D.runs, `${id}.usage.json`), { force: true });
     removed.push(id);
   }
   if (fs.existsSync(path.join(D.repo, 'HEAD'))) git(['-C', D.repo, 'worktree', 'prune']);
@@ -553,17 +722,32 @@ else if (op === 'cleanup') opCleanup();
 else if (op === 'record') {
   // 取回工作站上持久化的运行记录（控制机断连或被强杀后补账用）
   if (!RUN.test(req.runId || '')) die(2, 'usage', 'runId 不合法');
-  let record = null;
-  try { record = JSON.parse(fs.readFileSync(path.join(D.runs, `${req.runId}.json`), 'utf8')); } catch { die(1, 'record-missing', `工作站上没有运行记录 ${req.runId}`); }
-  if (record?.runId !== req.runId) die(1, 'record-missing', `工作站上的运行记录编号不符：${req.runId}`);
-  // 收尾时还有后代在跑（tree-alive），之后看守的小壳确认树已清空：按同一个判定重算用量完整与否，写回持久化的记录
-  if (record.cleanup === 'tree-alive' && fs.existsSync(path.join(D.runs, `${req.runId}.tree-empty`))) {
-    const run = { exitKnown: record.exitKnown !== false, code: record.exitCode, signal: record.exitSignal ?? null, tree: record.tree, cleanup: 'complete' };
-    record = { ...record, cleanup: 'complete', treeEmptied: true, ...usageVerdict({ aborted: record.error === 'interrupted', run, cost: record.envelope?.cost, costGap: record.envelope?.costGap ?? null }) };
-    const file = path.join(D.runs, `${req.runId}.json`);
-    fs.writeFileSync(`${file}.tmp`, JSON.stringify(record, null, 2) + '\n');
-    fs.renameSync(`${file}.tmp`, file);
-    fs.rmSync(path.join(D.runs, `${req.runId}.tree-empty`), { force: true });
+  const file = path.join(D.runs, `${req.runId}.json`);
+  const treeEmptyPath = path.join(D.runs, `${req.runId}.tree-empty`);
+  const readRecord = () => {
+    let rec = null;
+    try { rec = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { die(1, 'record-missing', `工作站上没有运行记录 ${req.runId}`); }
+    if (rec?.runId !== req.runId) die(1, 'record-missing', `工作站上的运行记录编号不符：${req.runId}`);
+    return rec;
+  };
+  let record = readRecord();
+  // 收尾时还有后代在跑（tree-alive），之后看守的小壳确认树已清空：在每轮独占锁内重新读盘并独占写盘，防止并发取回争用固定 .tmp 或用旧快照覆盖更新的完整记录
+  if (record.cleanup === 'tree-alive' && fs.existsSync(treeEmptyPath)) {
+    record = await withRecordLock(req.runId, () => {
+      const latest = readRecord();
+      if (latest.cleanup !== 'tree-alive' || latest.usage === 'complete') {
+        if (latest.cleanup === 'complete') fs.rmSync(treeEmptyPath, { force: true });
+        return latest;
+      }
+      if (!fs.existsSync(treeEmptyPath)) return latest;
+      const run = { exitKnown: latest.exitKnown !== false, code: latest.exitCode, signal: latest.exitSignal ?? null, tree: latest.tree, cleanup: 'complete' };
+      const cost = latest.usageReceipt?.cost ?? latest.envelope?.cost ?? null;
+      const costGap = latest.usageReceipt?.costGap ?? latest.envelope?.costGap ?? null;
+      const upgraded = { ...latest, cleanup: run.cleanup, treeEmptied: true, ...usageVerdict({ aborted: latest.error === 'interrupted', run, cost, costGap }) };
+      writeJsonAtomicExclusive(file, upgraded);
+      fs.rmSync(treeEmptyPath, { force: true });
+      return upgraded;
+    });
   }
   // 运行目录还在（产物没取回就被中断时保留着）：交回它的位置，控制机据此补取产物
   const runDir = path.join(D.runs, req.runId);
