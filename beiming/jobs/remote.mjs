@@ -12,7 +12,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import process from 'node:process';
 import { clearTimeout, setTimeout } from 'node:timers';
-import { isPlainObject } from './ledger.mjs';
+import { isPlainObject, mergeUsage } from './ledger.mjs';
 
 const PROTOCOL = 'remote-dispatch/0.1';
 const MACHINE_LABEL = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -680,14 +680,23 @@ const RECOVER_KIND = 'remote-run-record';
 
 // 读运行记录：读不到（还没取回、正写一半）交回 undefined，之后可能读得到；提交号或运行编号对不上交回 null，那不是这一轮的记录。
 // 不论成功、失败还是停下，都要知道本轮登记或回报的运行编号：同一提交重跑、复用了同一个记录路径时，文件可能还是上一轮的。
+// 读到的交回 { record, digest }，digest 是文件内容的 SHA-256，用来认出「还是原封未动的那一份」。
 function readRunRecord(file, commit, runId) {
+  let text;
   let parsed;
   try {
-    parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    text = fs.readFileSync(file, 'utf8');
+    parsed = JSON.parse(text);
   } catch {
     return undefined;
   }
-  return checkRunRecord(parsed, commit, runId) ? parsed : null;
+  return checkRunRecord(parsed, commit, runId) ? { record: parsed, digest: createHash('sha256').update(text).digest('hex') } : null;
+}
+
+// 本轮的运行编号：执行器登记的与回报的都有却不一致，说明拿到的是别的运行的东西，冲突。
+function expectedRunId(registered, reported) {
+  const conflict = typeof registered === 'string' && typeof reported === 'string' && registered !== reported;
+  return { conflict, expected: conflict ? undefined : registered ?? reported };
 }
 
 function checkRunRecord(record, commit, runId) {
@@ -739,7 +748,13 @@ function usageOf(run) {
   const elapsedMs = Math.max(0, performance.now() - run.startedAt);
   const pending = extra => ({ costPending: { recover: run.recovery.current(), ...extra } });
   // 远端开跑后没有正常收尾（失败、停下、中断）时，用量不完整就进待补账，把已有的部分作为已收到的值带上
-  const settled = (cost, record, envelope) => (usageComplete(cost, { record, envelope, succeeded: run.succeeded }) ? { cost } : pending({ received: cost }));
+  // 标明了缺项的要把缺项与当时那份运行记录的摘要一起落盘：之后只有新的、标明完整的运行记录才证明补齐了
+  const settled = (cost, record, envelope, digest) => {
+    if (usageComplete(cost, { record, envelope, succeeded: run.succeeded })) return { cost };
+    const gaps = usageGaps(record, envelope);
+    return gaps.length === 0 ? pending({ received: cost })
+      : { costPending: { recover: { ...run.recovery.current(), usageGaps: gaps, ...(digest && { recordDigest: digest }) }, received: cost } };
+  };
   if (run.pending) {
     const lateCost = run.pending.then(outcome => asReport(usageOf({
       ...run, pending: undefined, launched: true,
@@ -764,20 +779,22 @@ function usageOf(run) {
   }
   const obj = isPlainObject(run.raw) ? run.raw : null;
   const envelope = typeof obj?.stdout === 'string' ? parseJsonEnvelope(obj.stdout) : obj;
-  const expected = reportedRunId(obj, envelope) ?? run.recovery.current().runId ?? undefined;
+  const { conflict, expected } = expectedRunId(run.recovery.current().runId ?? undefined, reportedRunId(obj, envelope));
   const rawPath = obj?.manifestPath ?? obj?.runJson ?? envelope?.runJson ?? null;
   const manifestPath = typeof rawPath === 'string' && rawPath ? path.resolve(run.cwd, rawPath) : undefined;
   run.recovery.update({ runId: expected, manifestPath });
   const explicit = [obj?.cost, envelope?.cost, run.baseCost].some(isPlainObject);
   const received = explicit ? extractRemoteCost(obj, null, envelope, elapsedMs, run.baseCost) : undefined;
+  // 登记的与回报的运行编号冲突：拿到的可能是别的运行的东西，什么都不采信
+  if (conflict) return pending(received ? { received } : {});
   if (isPlainObject(obj?.manifest)) {
-    // 随回报一起交回的运行记录对象就是这一次的，按它自己的运行编号核对提交号前缀
+    // 内联与文件两种运行记录共用同一个编号校验；只有登记与回报都没有时，才按内联记录自己的编号核对提交号前缀
     if (checkRunRecord(obj.manifest, run.commit, expected ?? obj.manifest.runId)) {
       return settled(extractRemoteCost(obj, obj.manifest, envelope, elapsedMs, run.baseCost), obj.manifest, envelope);
     }
   } else if (manifestPath) {
-    const manifest = readRunRecord(manifestPath, run.commit, expected);
-    if (manifest) return settled(extractRemoteCost(obj, manifest, envelope, elapsedMs, run.baseCost), manifest, envelope);
+    const read = readRunRecord(manifestPath, run.commit, expected);
+    if (read) return settled(extractRemoteCost(obj, read.record, envelope, elapsedMs, run.baseCost), read.record, envelope, read.digest);
     return pending(received ? { received } : {});
   }
   if (received) return settled(received, undefined, envelope);
@@ -788,6 +805,14 @@ function usageOf(run) {
 // （缺项：no-cost 远端命令没交回用量、cleanup-incomplete 强杀后进程组仍有成员、cleanup-unconfirmed 组号可能被复用、no-run-record 没拿到运行记录）。
 // 有标记就按标记：任何一处标明不是 complete 都算不完整，不论成功与否。没有标记的旧记录兜底：正常成功收尾的按记录结算；
 // 其余要有 cost 且显卡秒已知（gpuSeconds 或逐帧耗时）才算完整，只有耗时的不算。
+// 运行记录与信封标明的缺项（标了不完整却没写缺项的记作 incomplete）。
+function usageGaps(record, envelope) {
+  const flagged = [record, envelope?.remote].filter(source => source?.usage !== undefined && source.usage !== 'complete');
+  if (flagged.length === 0) return [];
+  const gaps = flagged.flatMap(source => (Array.isArray(source.usageGaps) ? source.usageGaps.filter(gap => typeof gap === 'string') : []));
+  return gaps.length > 0 ? [...new Set(gaps)] : ['incomplete'];
+}
+
 function usageComplete(cost, { record, envelope, succeeded = false } = {}) {
   const flags = [record?.usage, envelope?.remote?.usage].filter(flag => flag !== undefined);
   if (flags.length > 0) return flags.every(flag => flag === 'complete');
@@ -1108,9 +1133,11 @@ export async function dispatchRemoteJob(spec, options = {}) {
           { exitCode: 4, remote: remoteMeta },
         );
       }
-      // 从路径读到的运行记录要与本轮登记或回报的运行编号一致，否则可能是同一提交上一轮留下的文件
-      const expected = reportedRunId(raw, envelope) ?? recovery.current().runId ?? undefined;
-      if (raw.manifest === undefined && (typeof expected !== 'string' || manifest.runId !== expected)) {
+      // 运行记录（内联或从路径读的）要与本轮登记或回报的运行编号一致，否则可能是同一提交上一轮留下的；登记与回报冲突也拒收。
+      // 只有登记与回报都没有时，内联记录才按它自己的编号认。
+      const { conflict, expected } = expectedRunId(recovery.current().runId ?? undefined, reportedRunId(raw, envelope));
+      const wanted = expected ?? (raw.manifest !== undefined ? manifest.runId : undefined);
+      if (conflict || typeof wanted !== 'string' || manifest.runId !== wanted) {
         throw codedError(
           'remote.run-mismatch',
           '远端运行记录的运行编号与本轮不符，产物与用量都无法核验。',
@@ -1316,10 +1343,13 @@ export function createRemoteJobHandler(options = {}) {
         typeof recover.runId !== 'string') {
       return undefined; // 不知道运行记录在哪、或不知道该是哪一次运行：找不回，保持待补账
     }
-    const manifest = readRunRecord(recover.manifestPath, recover.commit, recover.runId);
-    if (!manifest) return undefined;
-    const merged = { ...(isPlainObject(received) ? received : {}), ...costFromRecord(manifest) };
-    return usageComplete(merged, { record: manifest }) ? merged : undefined;
+    const read = readRunRecord(recover.manifestPath, recover.commit, recover.runId);
+    if (!read) return undefined;
+    // 落盘过缺项的：只有新的（内容变了）、标明完整的运行记录才证明补齐了
+    if (Array.isArray(recover.usageGaps) && recover.usageGaps.length > 0 &&
+        (read.record.usage !== 'complete' || read.digest === recover.recordDigest)) return undefined;
+    const merged = mergeUsage(received, costFromRecord(read.record));
+    return usageComplete(merged, { record: read.record }) ? merged : undefined;
   };
   return remoteJobHandler;
 }

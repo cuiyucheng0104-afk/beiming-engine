@@ -93,6 +93,18 @@ function checkSettlement(row) {
   return row;
 }
 
+/**
+ * 两份用量按字段合并：update 里有的字段为准，缺的保留 base 的值；分档 token 逐档合并，update 只覆盖它实际回报的档位。
+ * 已收到的部分用量与后到的运行记录合并、待补账累积已收到的值，都用它。
+ */
+export function mergeUsage(base, update) {
+  const a = isPlainObject(base) ? base : {};
+  const b = isPlainObject(update) ? update : {};
+  const merged = { ...a, ...b };
+  if (isPlainObject(a.tokensByTier) && isPlainObject(b.tokensByTier)) merged.tokensByTier = { ...a.tokensByTier, ...b.tokensByTier };
+  return merged;
+}
+
 /** 工作区常规文件的字节数；顶层 cache/ 是跨作业缓存，不入账。符号链接不跟，目录不存在算 0。 */
 export function measureDiskBytes(dir) {
   return directoryBytes(dir, true);

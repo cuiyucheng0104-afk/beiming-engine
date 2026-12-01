@@ -602,3 +602,164 @@ test('Y2 命令行信封标明没拿到运行记录：即使信封里带了 cost
   assert.equal(rowsOf(queue, job.id).length, 0);
   assert.equal(queue.summarizeLedger().pendingSettlements, 1);
 });
+
+// ---- 第三轮：结构里的缺口 ----
+
+test('Z1 执行器已登记本轮运行编号，回报的却是上一轮的运行记录（内联或编号冲突）：拒绝验收，用量进待补账', async t => {
+  const workspace = makeWorkspace(t);
+  const dir = makeTempDir(t, 'beiming-z1-');
+  const oldRecord = { ...record({ runId: OLD_RUN_ID, ok: true, cost: { gpuSeconds: 99, tokensByTier: { sonnet: 9999 } } }) };
+  const oldPath = path.join(dir, 'old.json');
+  fs.writeFileSync(oldPath, JSON.stringify(oldRecord));
+  let mode = 'inline';
+  const queue = loadQueue(workspace.root, { handlers: { remote: createRemoteJobHandler({
+    runner: async (plan, { onRunRecord }) => {
+      onRunRecord({ runId: SPENT_RUN_ID });
+      return mode === 'inline'
+        ? { ok: true, exitCode: 0, manifest: oldRecord }
+        : { ok: true, exitCode: 0, runJson: oldPath, runId: OLD_RUN_ID };
+    },
+  }) } });
+  for (const which of ['inline', 'conflict']) {
+    mode = which;
+    const job = remoteJob(queue);
+    const done = await queue.runJob(job.id);
+    assert.equal(done.status, 'failed', `${which}：上一轮的运行记录不得当成本轮成功`);
+    assert.ok(pendingOf(queue, job.id, 1), `${which}：用量进待补账`);
+    assert.equal(rowsOf(queue, job.id).length, 0, `${which}：上一轮的用量不得记到这一轮`);
+  }
+});
+
+test('Z2 信封标明用量不完整：缺项落盘，之后读账只凭原封未动的运行记录不结算，新记录证明补齐了才结算', async t => {
+  const workspace = makeWorkspace(t);
+  const dir = makeTempDir(t, 'beiming-z2-');
+  const recordPath = writeRecord(path.join(dir, `${SPENT_RUN_ID}.json`));
+  const begun = started();
+  const handlers = { remote: createRemoteJobHandler({
+    runner: (plan, { signal }) => new Promise(resolve => {
+      begun.mark();
+      signal.addEventListener('abort', () => resolve({ ok: false, exitCode: 130, runJson: recordPath, runId: SPENT_RUN_ID,
+        remote: { runId: SPENT_RUN_ID, usage: 'incomplete', usageGaps: ['cleanup-incomplete'] } }), { once: true });
+    }),
+  }) };
+  const queue = loadQueue(workspace.root, { handlers });
+  const job = remoteJob(queue);
+  const running = queue.runJob(job.id);
+  await begun.promise;
+  await queue.cancelJob(job.id);
+  await running;
+  assert.ok(pendingOf(queue, job.id, 1));
+  assert.deepEqual(pendingOf(queue, job.id, 1).recover.usageGaps, ['cleanup-incomplete']);
+  assert.equal(rowsOf(loadQueue(workspace.root, { handlers }), job.id).length, 0, '原封未动的运行记录不能证明缺项已补齐');
+  fs.writeFileSync(recordPath, JSON.stringify({ ...record(), usage: 'complete', usageGaps: [] }));
+  assertSpentOnce(loadQueue(workspace.root, { handlers }), job.id, 1, 'canceled');
+});
+
+test('Z3 已收到的分档 token 与找回记录里的分档逐档合并：记录只覆盖它实际回报的档位', async t => {
+  const workspace = makeWorkspace(t);
+  const dir = makeTempDir(t, 'beiming-z3-');
+  const recordPath = path.join(dir, `${SPENT_RUN_ID}.json`);
+  const begun = started();
+  const handlers = { remote: createRemoteJobHandler({
+    runner: (plan, { signal }) => new Promise(resolve => {
+      begun.mark();
+      signal.addEventListener('abort', () => resolve({ ok: false, exitCode: 130, runJson: recordPath, runId: SPENT_RUN_ID,
+        cost: { tokensByTier: { sonnet: 145 } } }), { once: true });
+    }),
+  }) };
+  const queue = loadQueue(workspace.root, { handlers });
+  const job = remoteJob(queue);
+  const running = queue.runJob(job.id);
+  await begun.promise;
+  await queue.cancelJob(job.id);
+  await running;
+  writeRecord(recordPath, { cost: { gpuSeconds: 12, tokensByTier: { opus: 200 } } });
+  const [row] = rowsOf(queue, job.id);
+  assert.equal(row.gpuSeconds, 12);
+  assert.deepEqual([row.tokensByTier.sonnet, row.tokensByTier.opus, row.totalTokens], [145, 200, 345]);
+});
+
+test('Z4 汇总途中待补账作业被改名归档：发现目录变了就重扫，不报完整；归档成 job-1-old 读账照常', async t => {
+  const workspace = makeWorkspace(t);
+  const dir = makeTempDir(t, 'beiming-z4-');
+  const begun = started();
+  const handlers = { remote: createRemoteJobHandler({
+    runner: (plan, { signal }) => new Promise(resolve => {
+      begun.mark();
+      signal.addEventListener('abort', () => resolve({ ok: false, exitCode: 130, runJson: path.join(dir, 'never.json'), runId: SPENT_RUN_ID }), { once: true });
+    }),
+  }) };
+  const queue = loadQueue(workspace.root, { handlers });
+  const job = remoteJob(queue);
+  const running = queue.runJob(job.id);
+  await begun.promise;
+  await queue.cancelJob(job.id);
+  await running;
+  const jobDir = path.dirname(queue.jobFile(job.id));
+  const target = path.join(jobDir, 'job.json');
+  const open = fs.openSync;
+  let armed = false;
+  let moved = false;
+  fs.openSync = (file, ...rest) => {
+    if (armed && !moved && path.resolve(String(file)) === target) {
+      moved = true;
+      fs.renameSync(jobDir, `${jobDir}.old`); // 列完目录、读记录之前被改名归档
+    }
+    return open(file, ...rest);
+  };
+  let sum;
+  try {
+    queue.readLedger();
+    armed = true;
+    sum = queue.summarizeLedger();
+  } finally {
+    fs.openSync = open;
+  }
+  assert.ok(moved, '应在汇总途中触发改名');
+  assert.equal(sum.pendingSettlements, 1);
+  assert.equal(sum.complete, false);
+  fs.renameSync(`${jobDir}.old`, `${jobDir}-old`);
+  assert.deepEqual(queue.readLedger(), []);
+  assert.equal(queue.summarizeLedger().pendingSettlements, 1);
+});
+
+test('Z7 队列崩溃后原进程号被无关进程复用：按进程号加起始标记认身份，重放照常恢复', { skip: posixOnly, timeout: 30_000 }, async t => {
+  const workspace = makeWorkspace(t);
+  const queue = loadQueue(workspace.root, { handlers: { draft: () => ({ cost: SPENT }) } });
+  const job = queue.enqueue({ kind: 'draft', handler: 'draft', rev: 0 });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { loadQueue } from ${JSON.stringify(api)};
+    const [root, id] = process.argv.slice(1);
+    const queue = loadQueue(root, { handlers: { draft: ({ step }) => step('render', () => process.exit(0)) } });
+    await queue.runJob(id);
+  `, workspace.root, job.id], { encoding: 'utf8', timeout: 25_000 });
+  assert.equal(child.status, 0, child.stderr);
+  // 原进程号被一个长期运行的无关进程拿去：进程号在，起始标记对不上
+  const reused = liveGroup(t);
+  const jobDir = path.dirname(queue.jobFile(job.id));
+  for (const name of fs.readdirSync(jobDir).filter(name => /^attempt-1\.owner-/.test(name))) {
+    const [first, mark] = fs.readFileSync(path.join(jobDir, name), 'utf8').split('\n');
+    const uuid = first.split(/\s+/)[1];
+    fs.writeFileSync(path.join(jobDir, name), `${reused.pid} ${uuid}\n${mark ? 'darwin:Mon Jan  1 00:00:00 2001' : ''}\n`);
+  }
+  const file = queue.jobFile(job.id);
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  for (const event of saved.events) {
+    if (event.executor) event.executor = { pid: reused.pid, startMark: 'darwin:Mon Jan  1 00:00:00 2001' };
+  }
+  fs.writeFileSync(file, JSON.stringify(saved));
+  const replayed = await queue.replay(job.id);
+  assert.equal(replayed.status, 'succeeded');
+  assert.equal(replayed.attempt, 2);
+});
+
+test('结构四：判活只有一个入口（进程号加起始标记都对上才算还活着），队列里没有只看进程号的判活', () => {
+  const queueSource = fs.readFileSync(new URL('./queue.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(queueSource, /processIsAlive/, 'queue.mjs 不得只凭进程号判活');
+  const start = queueSource.indexOf('function isAlive(');
+  assert.ok(start >= 0, '缺少唯一的判活入口 isAlive');
+  const end = queueSource.indexOf('\n  function ', start + 1);
+  const hits = [...queueSource.matchAll(/processRecordAlive\(/g)].map(match => match.index);
+  assert.equal(hits.length, 1);
+  assert.ok(hits[0] > start && (end < 0 || hits[0] < end), 'processRecordAlive 只许在 isAlive 里调用');
+});

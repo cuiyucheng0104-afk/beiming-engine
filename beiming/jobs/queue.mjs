@@ -2,8 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { atomicWrite, checkJobId, checkKeep, instancePattern, locateOwned, openWorkspace, processIsAlive, processRecordAlive, processStartMark, readText, retrySharing, safePath } from './workspace.mjs';
-import { appendSettlement, isPlainObject, measureDiskBytes, prepareSettlement, quoteFromDraft, readJobLedger, summarizeJobLedger, withFileLock } from './ledger.mjs';
+import { atomicWrite, checkJobId, checkKeep, instancePattern, locateOwned, openWorkspace, processRecordAlive, processStartMark, readText, retrySharing, safePath } from './workspace.mjs';
+import { appendSettlement, isPlainObject, measureDiskBytes, mergeUsage, prepareSettlement, quoteFromDraft, readJobLedger, summarizeJobLedger, withFileLock } from './ledger.mjs';
 import { defaultScheduler } from './scheduler.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'canceled', 'stopped']);
@@ -23,6 +23,13 @@ const PROCESS_POLL_MS = 1_000;
 
 let ownStartMark;
 const selfStartMark = () => (ownStartMark === undefined ? (ownStartMark = processStartMark(process.pid)) : ownStartMark);
+
+// 判活的唯一入口：进程号与起始标记都对上才算还活着；号在、标记对不上说明号已被无关进程复用，原进程已经不在。
+// 领取记录、执行这一轮的队列进程、执行器登记的进程（组）都经它判断。
+function isAlive(record) {
+  if (!record || !Number.isSafeInteger(record.pid) || record.pid < 1) throw new Error('作业执行进程记录损坏。');
+  return processRecordAlive(record);
+}
 
 const runningEvent = (job, attempt) => job.events.findLast(event => event.type === 'running' && event.attempt === attempt);
 const terminalEvent = (job, attempt) => job.events.find(event => event.attempt === attempt && terminal.has(event.type));
@@ -105,7 +112,11 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
   const jobFile = id => workspace.resolve(`jobs/${checkJobId(id)}/job.json`);
   const ledgerFile = () => workspace.resolve('jobs/ledger.jsonl');
   const ownerFileIn = (jobDir, attempt, generation) => path.join(jobDir, `attempt-${attempt}.owner-${generation}`);
-  const parseOwnerPid = text => Number(text.trim().split(/\s+/)[0]);
+  // 领取记录：第一行「进程号 UUID」，第二行是这个进程的起始标记（旧格式没有第二行）。
+  const parseOwner = text => {
+    const [first = '', mark = ''] = text.split('\n');
+    return { pid: Number(first.trim().split(/\s+/)[0]), startMark: mark.trim() || null };
+  };
 
   function readJob(id, file = jobFile(id)) {
     return checkJob(JSON.parse(readText(file)), id);
@@ -212,7 +223,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
     for (;;) {
       const baseFile = locked();
       let lastDir = path.dirname(baseFile);
-      const token = `${process.pid} ${randomUUID()}\n`;
+      const token = `${process.pid} ${randomUUID()}\n${selfStartMark() ?? ''}\n`;
       let claimedFile;
       let abortedRotate = false;
       for (let generation = 1; ; generation += 1) {
@@ -244,7 +255,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
             abortedRotate = true;
             break;
           }
-          if (processIsAlive(parseOwnerPid(readText(claimedFile))) || attempt === job.attempt) {
+          if (isAlive(parseOwner(readText(claimedFile))) || attempt === job.attempt) {
             throw new Error('该作业轮次已经由执行器领取。', { cause: error });
           }
         }
@@ -275,7 +286,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
     for (;;) {
       const baseFile = locked();
       const jobDir = path.dirname(baseFile);
-      let pid;
+      let owner;
       let rotated = false;
       for (let generation = 1; ; generation += 1) {
         if (locked() !== baseFile) {
@@ -285,7 +296,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         const candidate = ownerFileIn(jobDir, job.attempt, generation);
         if (!fs.lstatSync(candidate, { throwIfNoEntry: false })) break;
         try {
-          pid = parseOwnerPid(readText(candidate));
+          owner = parseOwner(readText(candidate));
         } catch (error) {
           if (error?.code === 'ENOENT' && locked() !== baseFile) {
             rotated = true;
@@ -294,7 +305,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
           throw error;
         }
       }
-      if (!rotated && locked() === baseFile) return pid;
+      if (!rotated && locked() === baseFile) return owner;
     }
   }
 
@@ -352,28 +363,41 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
     return ids.map(id => readJob(id));
   }
 
-  // 补账、读账、汇总要扫的全部作业记录：jobs/ 下所有带 job.json 的子目录（含改名归档的旧实例），作业号以记录里的为准。
-  // 当前名下的目录照旧严格校验；归档目录里不是作业记录的文件跳过。
+  // 补账、读账、汇总要扫的全部作业记录：jobs/ 下所有带 job.json 的子目录（含改名归档的旧实例，目录叫什么都行），
+  // 按记录内容认作业号与实例；认不出的记录跳过并计数（skipped），当前名下的作业照旧由 listJobs、getJob 严格报错。
+  // 列完目录到读记录之间有目录消失（被改名归档）就记 changed，汇总据此重扫。
   function scanAll() {
     const root = workspace.resolve('jobs');
     const found = [];
+    found.changed = false;
+    found.skipped = 0;
     const entries = fs.readdirSync(root, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const file = path.join(root, entry.name, 'job.json');
-      if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) continue;
-      const canonical = /^[a-z0-9][a-z0-9-]*$/.test(entry.name);
+      let text;
+      try {
+        text = readText(file);
+      } catch (error) {
+        if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') throw error;
+        if (!fs.lstatSync(path.join(root, entry.name), { throwIfNoEntry: false })) found.changed = true;
+        continue;
+      }
       let job;
       try {
-        job = checkJob(JSON.parse(readText(file)), canonical ? entry.name : undefined);
-      } catch (error) {
-        if (canonical) throw error;
+        job = checkJob(JSON.parse(text));
+        checkJobId(job.id);
+      } catch {
+        found.skipped += 1; // 认不出的记录不让读账一直报错；汇总据此标明不完整
         continue;
       }
       found.push({ job, file });
     }
     return found;
   }
+
+  const jobDirNames = () => fs.readdirSync(workspace.resolve('jobs'), { withFileTypes: true })
+    .filter(entry => entry.isDirectory()).map(entry => entry.name).sort().join('\n');
 
   // 作业实例：jobs/instance.seq 里的序号加一，在它的文件锁里取，跨进程不重号。序号文件丢了从已用过的最大序号接着数。
   function allocateInstance(jobId) {
@@ -469,13 +493,16 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         changed = true;
       }
       const recover = pick(report.costPending?.recover);
-      if (recover !== undefined) {
-        pending.recover = { ...recover, instance: job.instance ?? null, attempt };
+      if (isPlainObject(recover)) {
+        // 新登记只补它知道的字段：已落盘的缺项与运行记录摘要不被一份不带它们的登记冲掉
+        const merged = { ...(pending.recover ?? {}) };
+        for (const [field, value] of Object.entries(recover)) if (value !== null && value !== undefined) merged[field] = value;
+        pending.recover = { ...merged, instance: job.instance ?? null, attempt };
         changed = true;
       }
       const received = pick(report.costPending?.received);
       if (isPlainObject(received)) {
-        pending.received = { ...(pending.received ?? {}), ...received };
+        pending.received = mergeUsage(pending.received, received);
         changed = true;
       }
       return { changed };
@@ -486,7 +513,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
       const cost = report.cost === undefined ? {} : report.cost;
       if (!isPlainObject(cost)) throw new TypeError('执行器回报的 cost 必须是普通对象。');
       const base = pending ? { wallMs: pending.wallMs, ...(pending.diskBytes !== undefined && { diskBytes: pending.diskBytes }) } : { ...measured };
-      const merged = { ...(pending?.received ?? {}), ...cost };
+      const merged = mergeUsage(pending?.received, cost);
       if (base.diskError !== undefined && merged.diskBytes === undefined) throw new Error(base.diskError);
       delete base.diskError;
       settlement = prepareSettlement({ renderedFrames: 0, deliveredFrames: 0, workspaceDir: workspace.root, ...base, ...merged,
@@ -615,7 +642,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
   }
 
   // 这一轮登记过、现在还活着的执行进程（组）。
-  const liveProcesses = running => (running?.processes ?? []).filter(record => processRecordAlive(record));
+  const liveProcesses = running => (running?.processes ?? []).filter(record => isAlive(record));
 
   // 等登记过的执行进程都停下（轮询，计时器不拖住进程退出）。
   function processesGone(running) {
@@ -628,13 +655,13 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
 
   // 停止确认：这一轮的执行是否已经停了，没停就交回原因。队列进程崩溃之后由别的进程也能判断：
   // running 事件上记着执行这一轮的队列进程与登记过的进程（组），都带起始标记，号被复用也认得出。
-  function stillRunning(job, attempt, ownerPid) {
+  function stillRunning(job, attempt, claimOwner) {
     const running = runningEvent(job, attempt);
     if (!running) return null;
     const end = terminalEvent(job, attempt);
     if (!end || end.executorRunning) {
-      const owner = running.executor ?? (ownerPid !== undefined ? { pid: ownerPid } : undefined);
-      if (owner && processRecordAlive(owner)) {
+      const owner = running.executor ?? claimOwner;
+      if (owner && isAlive(owner)) {
         return `执行这一轮的队列进程 ${owner.pid} 仍在运行${end?.executorUnconfirmed ? '，执行器的进程树没能确认清理干净' : ''}`;
       }
     }
@@ -933,14 +960,14 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
       if (findActiveForDir(path.dirname(locked()))) throw new Error('作业仍由本进程执行。');
       const handler = getHandler(job);
       scheduler.request(job.request);
-      const pid = ownerLocked(job, locked);
-      if (job.status === 'queued' && pid === undefined) {
+      const owner = ownerLocked(job, locked);
+      if (job.status === 'queued' && owner === undefined) {
         const gen = claimUnderLock(job, job.attempt, locked);
         return { job, handler, gen };
       }
-      if (!terminal.has(job.status) && (pid === undefined || processIsAlive(pid))) throw new Error('作业仍由执行进程领取。');
+      if (!terminal.has(job.status) && (owner === undefined || isAlive(owner))) throw new Error('作业仍由执行进程领取。');
       // 手动重放与崩溃后重放都先确认上一轮的执行已经停了，确认不了就拒绝
-      const busy = stillRunning(job, job.attempt, pid);
+      const busy = stillRunning(job, job.attempt, owner);
       if (busy) throw new Error(`作业上一轮的执行仍在运行，确认不了它已停下：${busy}。确认停下之后才能重放。`);
       const gen = claimUnderLock(job, job.attempt + 1, locked);
       return afterClaim(gen, () => {
@@ -1042,7 +1069,11 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
       const keys = new Set(rows.filter(row => !row.legacyApiRow).map(rowKey));
       let pendingSettlements = 0;
       let unsettledRow = false;
-      for (const { job } of scanAll()) {
+      const namesBefore = jobDirNames();
+      const scanned = scanAll();
+      // 扫描期间有目录被改名归档或新建：这一次看到的可能少了一个实例，重扫
+      if (scanned.changed || jobDirNames() !== namesBefore) continue;
+      for (const { job } of scanned) {
         for (const event of job.events) {
           if (!terminal.has(event.type)) continue;
           if (event.pendingSettlement) pendingSettlements += 1;
@@ -1050,7 +1081,9 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         }
       }
       if (unsettledRow || readJobLedger(ledgerFile(), options).length !== rows.length) continue;
-      return { ...summarizeJobLedger(rows), pendingSettlements, complete: pendingSettlements === 0 };
+      // 认不出的作业记录里可能有待补账，合计同样不完整
+      return { ...summarizeJobLedger(rows), pendingSettlements, unreadableJobRecords: scanned.skipped,
+        complete: pendingSettlements === 0 && scanned.skipped === 0 };
     }
     throw new Error('汇总期间账本与待补账一直在变，没能取到一致的快照，请稍后再汇总。');
   }
