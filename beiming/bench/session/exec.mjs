@@ -67,7 +67,6 @@ export function runTool(cmd, args, { cwd, timeoutMs = 10 * 60 * 1000, killGraceM
             active.delete(child);
             return;
           }
-          killTree(child, 'SIGKILL');
           killTimer = setTimeout(() => confirmGroupExit(remainingChecks - 1), KILL_CONFIRM_INTERVAL_MS);
         };
         // 保持事件循环存活：宽限期满发出 SIGKILL 后，继续等到内核完成进程组回收再释放事件循环
