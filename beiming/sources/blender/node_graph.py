@@ -1,0 +1,336 @@
+"""把 Principled BSDF 上游的材质节点写成场景包的 graph（场景包契约 3.5「节点图」）。
+
+不碰 bpy：节点、插口只按属性读（bl_idname、name、mute、inputs、outputs、links、internal_links、node_tree……），
+测试用假对象驱动。哪些节点、选项、输出能写，只照核心的能力表 beiming/sources/core/node-caps.json。
+"""
+import json
+import math
+from pathlib import Path
+
+CAPS_PATH = Path(__file__).resolve().parent.parent / 'core' / 'node-caps.json'
+
+# Principled 的输入 → 契约里节点图能接的参数
+PRINCIPLED = {'Base Color': 'baseColor', 'Metallic': 'metallic', 'Roughness': 'roughness', 'Normal': 'normal',
+              'Emission Color': 'emissionColor', 'Emission Strength': 'emissionStrength'}
+
+# 每种节点：Blender 的插口标识 → 契约里的输入名、输出名；选项：契约名 → 读法。名字的集合由测试对着能力表核
+INPUTS = {
+    'math': {'Value': 'a', 'Value_001': 'b', 'Value_002': 'c'},
+    'map_range': {'Value': 'value', 'From Min': 'fromMin', 'From Max': 'fromMax', 'To Min': 'toMin', 'To Max': 'toMax'},
+    'mix': {'Fac': 'fac', 'Color1': 'color1', 'Color2': 'color2'},
+    'ambient_occlusion': {'Distance': 'distance'},
+    'bevel': {'Radius': 'radius'},
+    'mapping': {'Vector': 'vector', 'Location': 'location', 'Rotation': 'rotation', 'Scale': 'scale'},
+    'noise_texture': {'Vector': 'vector', 'Scale': 'scale', 'Detail': 'detail', 'Roughness': 'roughness',
+                      'Lacunarity': 'lacunarity', 'Distortion': 'distortion'},
+    'texture_coordinate': {},
+    'bump': {'Strength': 'strength', 'Distance': 'distance', 'Filter Width': 'filterWidth', 'Height': 'height'},
+    'camera': {},
+    'rgb_ramp': {'Fac': 'fac'},
+    'vector_math': {'Vector': 'a', 'Vector_001': 'b'},
+}
+OUTPUTS = {
+    'math': {'Value': 'value'}, 'map_range': {'Result': 'result'}, 'mix': {'Color': 'color'},
+    'ambient_occlusion': {'AO': 'ao'}, 'bevel': {'Normal': 'normal'}, 'mapping': {'Vector': 'vector'},
+    'noise_texture': {'Fac': 'fac'}, 'texture_coordinate': {'Object': 'object'}, 'bump': {'Normal': 'normal'},
+    'camera': {'View Distance': 'viewDistance'}, 'rgb_ramp': {'Color': 'color'},
+    'vector_math': {'Vector': 'vector', 'Value': 'value'},
+}
+OPTIONS = {
+    'math': {'operation': lambda n: n.operation, 'clamp': lambda n: n.use_clamp},
+    'map_range': {'dataType': lambda n: n.data_type, 'interpolation': lambda n: n.interpolation_type, 'clamp': lambda n: n.clamp},
+    'mix': {'blend': lambda n: n.blend_type, 'clamp': lambda n: n.use_clamp},
+    'ambient_occlusion': {'samples': lambda n: n.samples, 'inside': lambda n: n.inside, 'onlyLocal': lambda n: n.only_local},
+    'bevel': {'samples': lambda n: n.samples},
+    'mapping': {'vectorType': lambda n: n.vector_type},
+    'noise_texture': {'dimensions': lambda n: n.noise_dimensions, 'noiseType': lambda n: n.noise_type,
+                      'normalize': lambda n: n.normalize},
+    'bump': {'invert': lambda n: n.invert},
+    'rgb_ramp': {'interpolation': lambda n: n.color_ramp.interpolation, 'colorMode': lambda n: n.color_ramp.color_mode,
+                 'elements': lambda n: n.color_ramp.elements},
+    'vector_math': {'operation': lambda n: n.operation},
+}
+# 能力表里有、但核心只收常数的输入（核心 README「材质节点图」）
+CONSTANT_ONLY = {('bump', 'Filter Width'): '核心的凹凸只收常数滤波宽度'}
+
+
+class GraphError(ValueError):
+    """带错误码的导出失败：contract.unknown-node 或 contract.unsupported-input"""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def load_caps(path=CAPS_PATH):
+    return json.loads(Path(path).read_text(encoding='utf-8'))
+
+
+def _by_id(sockets, identifier):
+    return next(s for s in sockets if s.identifier == identifier)
+
+
+def _constant(socket):
+    v = socket.default_value
+    return [float(x) for x in v][:3] if hasattr(v, '__len__') and not isinstance(v, str) else float(v)
+
+
+SOCKET_TYPES = {'VALUE': 'float', 'RGBA': 'color', 'VECTOR': 'vector'}
+# 颜色到浮点取亮度：与核心 svm_convert_color_to_float 同一组系数（Rec.709）
+LUMA = (0.2126729, 0.7151522, 0.0721750)
+DANGLING = ('dangling',)
+
+
+def convert(value, frm, to):
+    """常数照 Cycles 连线时插的转换（kernel/svm/convert.h）：浮点到颜色或向量三个分量都取它；
+    颜色到浮点取亮度，向量到浮点取三个分量的平均；颜色与向量互换不动"""
+    if frm == to or (frm != 'float' and to != 'float'):
+        return value
+    if frm == 'float':
+        return [value] * 3
+    if frm == 'color':
+        return sum(c * k for c, k in zip(value, LUMA))
+    return (value[0] + value[1] + value[2]) / 3
+
+
+def build_graph(material, shader, caps, scales=(1.0,)):
+    """返回 (graph, params, uses_object)：graph 是 {nodes, outputs}，Principled 上没有接到节点的输入时是 None；
+    params 是接了线、却经转接点、静音节点或节点组直通到常数的那几项参数；uses_object 表示图里用了物体坐标。
+    scales 是用这个材质的网格预乘进顶点的缩放（导出器把实例矩阵缩放的立方根乘进顶点），物体坐标要把它除回去。
+    超出能力表或规模上限、或写出的图会和 Cycles 渲得不一样时抛 GraphError。
+
+    向量的坐标系：Blender 里算出的向量（物体坐标、常数）在 Blender 的轴上；核心的倒角、凹凸算出的法线在北冥的世界坐标
+    （Y 朝上）里，连线上记 frame='core'，只许接原理化 BSDF 的 Normal；Blender 轴上的向量接 Normal 时补一次换轴。
+
+    来源记成 ('const', 值, 类型) 或 ('link', 连线, 坐标系)。"""
+    by_blender = {e.get('blender'): (t, e) for t, e in caps['nodes'].items()}
+    limits = caps['limits']
+    nodes, ids, active, walking, synthetic = [], {}, set(), set(), {}
+    state = {'object': False}
+
+    def fail(kind, message, where=None):
+        code = 'contract.unknown-node' if kind == 'unknown' else 'contract.unsupported-input'
+        raise GraphError(code, f'材质 {material}' + (f' 的节点 {where}' if where else '') + f'：{message}')
+
+    def node_id(path, node):
+        return '/'.join([*(g.name for g in path), node.name])
+
+    def socket_type(socket, path):
+        t = SOCKET_TYPES.get(socket.type)
+        if t is None:
+            fail('unsupported', f'{socket.name} 是 {socket.type} 类型的插口，契约写不出', node_id(path, socket.node))
+        return t
+
+    def add(record):
+        if record['id'] in ids.values() or any(n['id'] == record['id'] for n in nodes):
+            fail('unsupported', '节点名重复（展开节点组或补上的转换节点撞名）', record['id'])
+        if len(nodes) + 1 > limits['nodes']:
+            fail('unsupported', f'节点图超过 {limits["nodes"]} 个节点')
+        nodes.append(record)
+
+    def synth(key, make):
+        """导出器补的节点（坐标轴、类型转换、常数法线），同一个来源只补一次"""
+        if key not in synthetic:
+            record, output = make()
+            add(record)
+            synthetic[key] = {'node': record['id'], 'output': output}
+        return synthetic[key]
+
+    def at(r, to):
+        """来源 r 接到 to 类型的输入上。常数在这里照 Cycles 的规则换好；连线由核心在下游输入上从源头的类型换，
+        与 Cycles 一致：Blender 展开节点组、删掉转接点和静音节点时把下游直接接到源头的输出上，中间插口的类型不参与转换
+        （实渲对照 d1、d2、d3）"""
+        return ('const', convert(r[1], r[2], to), to) if r[0] == 'const' else r
+
+    def refuse_core(r, where=None):
+        if r[0] == 'link' and r[2] == 'core':
+            fail('unsupported', f'{r[1]["node"]} 算出的法线在核心的世界坐标里，只能接原理化 BSDF 的 Normal', where)
+
+    def source(socket, path, keep=False):
+        """输入插口的来源。没接线时取这个插口的常数（类型是这个插口的）；keep 时（转接点、静音直通的那个输入）
+        交回 DANGLING，由下游第一个真正的输入当作自己没接线（Blender 展开节点树时删掉这条悬空的连线）"""
+        if not socket.is_linked:
+            return DANGLING if keep else ('const', _constant(socket), socket_type(socket, path))
+        links = list(socket.links)
+        if len(links) != 1 or not links[0].is_valid or links[0].is_muted:
+            fail('unsupported', f'{socket.name} 的连线无效或被静音', node_id(path, socket.node))
+        r = output(links[0].from_node, links[0].from_socket, path)
+        if r is DANGLING and not keep:
+            return ('const', _constant(socket), socket_type(socket, path))
+        return r
+
+    def output(node, socket, path):
+        kind = node.bl_idname
+        if kind == 'NodeReroute' or kind == 'NodeGroupInput' or node.mute or kind == 'ShaderNodeGroup':
+            key = (path, node.name, socket.identifier)
+            if key in walking:
+                fail('unsupported', '连线成环', node_id(path, node))
+            walking.add(key)
+            r = structural(node, socket, path)
+            walking.discard(key)
+            return r
+        return real(node, socket, path)
+
+    def structural(node, socket, path):
+        kind = node.bl_idname
+        if kind == 'NodeReroute':
+            return source(node.inputs[0], path, keep=True)
+        if kind == 'NodeGroupInput':
+            if not path:
+                fail('unsupported', '节点组的输入出现在组外', node_id(path, node))
+            return source(_by_id(path[-1].inputs, socket.identifier), path[:-1])
+        if node.mute:
+            # Blender 的静音直通：输出取 internal_links 里对着它的那个输入，没有对应的输入就写不出
+            through = [l for l in node.internal_links if l.to_socket.identifier == socket.identifier]
+            if not through:
+                fail('unsupported', f'静音节点的 {socket.name} 输出没有直通的输入', node_id(path, node))
+            return source(through[0].from_socket, path, keep=True)
+        if node.node_tree is None:
+            fail('unsupported', '节点组没有节点树', node_id(path, node))
+        if node in path:
+            fail('unsupported', '节点组嵌套成环', node_id(path, node))
+        outs = [n for n in node.node_tree.nodes if n.bl_idname == 'NodeGroupOutput' and n.is_active_output]
+        if len(outs) != 1:
+            fail('unsupported', '节点组缺少唯一的活动组输出', node_id(path, node))
+        return source(_by_id(outs[0].inputs, socket.identifier), (*path, node))
+
+    def real(node, socket, path):
+        where = node_id(path, node)
+        ntype, entry = kind_of(node, where)
+        name = OUTPUTS[ntype].get(socket.identifier)
+        if name not in entry['outputs']:
+            fail('unsupported', f'{socket.name} 输出能力表里没有', where)
+        key = (path, node.name)
+        if key in active:
+            fail('unsupported', '连线成环', where)
+        if key not in ids:
+            # 正在展开的节点数就是当前连线链的长度：超了就停，不靠调用栈的深度兜底
+            if len(active) >= limits['depth']:
+                fail('unsupported', f'连线链超过 {limits["depth"]} 个节点')
+            active.add(key)
+            emit(node, ntype, entry, path, where)
+            active.discard(key)
+        link = {'node': ids[key], 'output': name}
+        if ntype == 'texture_coordinate':
+            # 场景包的网格顶点是 s·A·p：p 是 Blender 物体空间的点，A 把轴换成 Y 朝上（(x, y, z) → (x, z, -y)），s 是导出器
+            # 预乘进顶点的缩放。核心的物体坐标取的就是它；补一个 Mapping：先乘 1/s，再绕 X 转 90 度（A 的逆）换回 p
+            if len(set(scales)) != 1:
+                fail('unsupported', f'材质用在预乘缩放不同的网格上（{sorted(set(scales))}），一个 Mapping 补不回物体坐标', where)
+            inv = 1.0 / scales[0]
+            link = synth((key, 'axes'), lambda: ({'id': f'{where}#blender-axes', 'type': 'mapping', 'vectorType': 'point',
+                                                  'inputs': {'vector': link, 'location': [0.0, 0.0, 0.0],
+                                                             'rotation': [math.pi / 2, 0.0, 0.0], 'scale': [inv, inv, inv]}},
+                                                 'vector'))
+        return ('link', link, 'core' if ntype in ('bump', 'bevel') else 'blender')
+
+    def kind_of(node, where):
+        hit = by_blender.get(node.bl_idname)
+        if hit is None:
+            fail('unknown', f'{node.bl_idname} 不在能力表里', where)
+        if hit[1]['status'] != 'supported':
+            fail('unsupported', f'{hit[0]} 登记为不支持：{hit[1].get("reason", "")}', where)
+        return hit
+
+    def emit(node, ntype, entry, path, where):
+        record = {'id': where, 'type': ntype}
+        for option, read in OPTIONS.get(ntype, {}).items():
+            record[option] = option_value(read(node), entry['options'][option], lambda m, o=option: fail('unsupported', f'{o} {m}', where))
+        if ntype == 'texture_coordinate':
+            if node.object is not None:
+                fail('unsupported', '物体坐标取了别的物体，契约没有这一项', where)
+            state['object'] = True
+        inputs = {}
+        mapping = INPUTS[ntype]
+        for socket in node.inputs:
+            name = mapping.get(socket.identifier)
+            only = CONSTANT_ONLY.get((ntype, socket.identifier))
+            if socket.is_linked and (name is None or only):
+                # 能力表外的输入没接线时不影响已支持的输出，接了线就写不出
+                fail('unsupported', f'{socket.name} 接了线，{only or "能力表里没有这个输入"}', where)
+            if name is None:
+                continue
+            got = source(socket, path, keep=ntype == 'noise_texture' and name == 'vector')
+            if got is DANGLING or (ntype == 'noise_texture' and name == 'vector' and not socket.is_linked):
+                # 没接线或接到悬空的转接点、静音直通：Blender 取生成坐标，契约写不出
+                fail('unsupported', '向量输入没接线时 Blender 取生成坐标，契约写不出', where)
+            got = at(got, entry['inputs'][name])
+            refuse_core(got, where)
+            inputs[name] = got[1]
+        missing = set(entry['inputs']) - set(inputs)
+        if missing:
+            fail('unsupported', f'缺少输入 {sorted(missing)}', where)
+        record['inputs'] = {k: inputs[k] for k in entry['inputs']}
+        add(record)
+        ids[(path, node.name)] = where
+
+    graph_outputs, params = {}, {}
+    for socket in shader.inputs:
+        if not socket.is_linked or not getattr(socket, 'enabled', True):
+            continue
+        key = PRINCIPLED.get(socket.identifier)
+        if key is None:
+            fail('unsupported', f'Principled 的 {socket.identifier} 接了线，契约没有这个参数')
+        if caps['outputs'][key]['status'] != 'supported':
+            fail('unsupported', f'{key} 不能接节点：{caps["outputs"][key].get("reason", "")}')
+        got = source(socket, (), keep=True)
+        if got is DANGLING:
+            continue  # 悬空的直通：等于没接线，取 params 里插口自己的值，法线取着色法线
+        got = at(got, caps['outputs'][key]['type'])
+        if key != 'normal':
+            refuse_core(got)
+            if got[0] == 'link':
+                graph_outputs[key] = got[1]
+            else:
+                params[key] = got[1]
+        elif got[0] == 'const':
+            # 经节点组等直通到常数的法线：Cycles 当成 Blender 世界坐标里的方向；换到 Y 朝上，用一个恒等节点写出来
+            x, y, z = got[1]
+            graph_outputs[key] = synth(('normal',), lambda: ({'id': 'Principled Normal#constant', 'type': 'vector_math',
+                                                              'operation': 'multiply', 'inputs': {'a': [x, z, 0.0 - y], 'b': [1.0, 1.0, 1.0]}},
+                                                             'vector'))
+        elif got[2] == 'blender':
+            # Blender 轴上算出的向量当法线：绕 X 转 -90 度换到 Y 朝上
+            link = got[1]
+            graph_outputs[key] = synth(('normal', 'axes'), lambda: ({'id': 'Principled Normal#core-axes', 'type': 'mapping', 'vectorType': 'point',
+                                                                    'inputs': {'vector': link, 'location': [0.0, 0.0, 0.0],
+                                                                               'rotation': [-math.pi / 2, 0.0, 0.0], 'scale': [1.0, 1.0, 1.0]}},
+                                                                   'vector'))
+        else:
+            graph_outputs[key] = got[1]
+    if not graph_outputs:
+        return None, params, False
+    depth = longest_chain(nodes)
+    if depth > limits['depth']:
+        fail('unsupported', f'连线链超过 {limits["depth"]} 个节点（含导出器补的节点）')
+    return {'nodes': nodes, 'outputs': graph_outputs}, params, state['object']
+
+
+def longest_chain(nodes):
+    by_id = {n['id']: n for n in nodes}
+    memo = {}
+    for n in nodes:  # nodes 按依赖先后加进来，上游总在前面
+        memo[n['id']] = 1 + max((memo[v['node']] for v in n['inputs'].values() if isinstance(v, dict) and v['node'] in by_id), default=0)
+    return max(memo.values(), default=0)
+
+
+def option_value(value, spec, bad):
+    if 'enum' in spec:
+        text = str(value).lower()
+        if text not in spec['enum']:
+            bad(f'{text} ' + ('登记为不支持' if text in spec.get('unsupported', []) else '不在能力表里'))
+        return text
+    if 'bool' in spec:
+        if bool(value) not in spec['bool']:
+            bad(f'{str(bool(value)).lower()} 不受支持')
+        return bool(value)
+    if 'int' in spec:
+        lo, hi = spec['int']
+        if not lo <= int(value) <= hi:
+            bad(f'{value} 不在 [{lo}, {hi}]')
+        return int(value)
+    if 'elements' in spec:
+        elements = list(value)
+        if len(elements) != spec['elements']:
+            bad(f'色标有 {len(elements)} 个，只支持 {spec["elements"]} 个')
+        return [{'position': float(e.position), 'color': [float(c) for c in e.color][:3]} for e in elements]
+    bad('能力表的写法不认识')

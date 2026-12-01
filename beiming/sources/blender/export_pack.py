@@ -1,5 +1,6 @@
 """从打开的 Blender 场景写出 scene-pack/0.1。pose(f) 由常驻会话提供。"""
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -15,6 +16,11 @@ import numpy as np
 
 EXPORTER = 'sources/blender@0.1'
 AXIS = np.array(((1, 0, 0, 0), (0, 0, 1, 0), (0, -1, 0, 0), (0, 0, 0, 1)), dtype=np.float64)
+_spec = importlib.util.spec_from_file_location('beiming_blender_node_graph', Path(__file__).with_name('node_graph.py'))
+NODE_GRAPH = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(NODE_GRAPH)
+GraphError = NODE_GRAPH.GraphError
+CAPS = NODE_GRAPH.load_caps()
 FILES = sorted(['pack.json', 'geometry.glb', 'instances.u32', 'frames/instances.f32',
                 'frames/camera.f32', 'frames/lights.f32'])
 
@@ -75,6 +81,10 @@ def source_node(socket):
 def constant(socket):
     if socket.is_linked:
         raise ValueError(f'{socket.node.name} 的 {socket.name} 必须是常数')
+    return constant_value(socket)
+
+
+def constant_value(socket):
     v = socket.default_value
     return list(v) if hasattr(v, '__len__') and not isinstance(v, str) else v
 
@@ -99,7 +109,8 @@ def principled_defaults():
         bpy.data.materials.remove(material)
 
 
-def material_entry(material, defaults):
+def material_entry(material, defaults, scales=(1.0,)):
+    """scales：用这个材质的网格预乘进顶点的缩放（static_geometry），物体坐标的补偿要用"""
     tree = material.node_tree
     if not tree or not material.use_nodes:
         raise ValueError(f'{material.name} 没有 Principled BSDF 节点树')
@@ -110,7 +121,60 @@ def material_entry(material, defaults):
     if any(s.is_linked for s in output.inputs if s.name != 'Surface'):
         raise ValueError(f'{material.name} 有表面以外的输出连线')
     shader = surface[0]
-    params, pattern, mix, unexported = {}, [], {}, {}
+    unexported = {}
+    linked = any(shader.inputs[n].is_linked for n in ('Base Color', 'Metallic', 'Roughness', 'Normal'))
+    graph = None
+    try:
+        params, pattern, mix = fixed_chain(material, shader)
+    except ValueError:
+        if not linked:
+            raise
+        # 不是「倒角加勾线」那条固定链：整棵树改写成节点图（graph 与 pattern 不同时出现）
+        graph, folded, uses_object = NODE_GRAPH.build_graph(material.name, shader, CAPS, scales)
+        pattern, mix, params = [], {}, {}
+        # 节点图接走的参数照样在 params 里写一个值（契约 3.5 的必填项），取插口上留着的常数
+        for name, key in [('Base Color', 'baseColor'), ('Metallic', 'metallic'), ('Roughness', 'roughness')]:
+            value = folded.get(key, constant_value(shader.inputs[name]))
+            params[key] = value[:3] if key == 'baseColor' else value
+    for socket in shader.inputs:
+        if socket.identifier in ('Base Color', 'Metallic', 'Roughness', 'Normal') or not socket.enabled:
+            continue
+        if socket.is_linked:
+            raise GraphError('contract.unsupported-input', f'{material.name} 的 Principled {socket.identifier} 不支持连线')
+        if hasattr(socket, 'default_value'):
+            value = constant(socket)
+            if defaults.get(socket.identifier) != value:
+                unexported[socket.identifier] = value
+    for values in (params, mix):
+        for value in values.values():
+            if any(not 0 <= x <= 1 for x in (value if isinstance(value, list) else [value])):
+                raise ValueError(f'{material.name} 的材质参数超出 [0, 1]')
+    # 场景包契约 3.5：自发光 = emissionColor × emissionStrength；取缺省值（强度 0、颜色 [1, 1, 1]）的不写。
+    # 强度是 0 时不发光，颜色照旧留在 unexported，没有自发光的场景导出结果（含 ext）和加这两项之前相同
+    strength = unexported.pop('Emission Strength', 0)
+    if strength < 0:
+        raise ValueError(f'{material.name} 的自发光强度是负的')
+    if strength:
+        color = unexported.pop('Emission Color', [1, 1, 1, 1])[:3]
+        if min(color) < 0:
+            raise ValueError(f'{material.name} 的自发光颜色是负的')
+        params['emissionStrength'] = strength
+        if color != [1, 1, 1]:
+            params['emissionColor'] = color
+    if graph and uses_object and strength:
+        # 核心把发光材质摊平成世界空间三角形，物体坐标在那里取不到，读入时会拒收
+        raise GraphError('contract.unsupported-input', f'{material.name} 是自发光材质，节点图又用了物体坐标，核心不支持')
+    entry = dict(name=material.name, closure='surface', params=params)
+    if pattern:
+        entry['pattern'] = pattern
+    if graph:
+        entry['graph'] = graph
+    return entry, unexported
+
+
+def fixed_chain(material, shader):
+    """「倒角加勾线」那条固定节点链，写成图案节点 pattern；树不是这个形状时抛 ValueError"""
+    params, pattern, mix = {}, [], {}
     ramp = None
 
     def read_ramp(socket):
@@ -172,35 +236,7 @@ def material_entry(material, defaults):
             params[key], mix[key] = constant(node.inputs[3]), constant(node.inputs[4])
     if mix:
         pattern.append(dict(node='mix', by='line', set=mix))
-    for socket in shader.inputs:
-        if socket.identifier in ('Base Color', 'Metallic', 'Roughness', 'Normal') or not socket.enabled:
-            continue
-        if socket.is_linked:
-            raise ValueError(f'{material.name} 的 Principled {socket.identifier} 不支持连线')
-        if hasattr(socket, 'default_value'):
-            value = constant(socket)
-            if defaults.get(socket.identifier) != value:
-                unexported[socket.identifier] = value
-    for values in (params, mix):
-        for value in values.values():
-            if any(not 0 <= x <= 1 for x in (value if isinstance(value, list) else [value])):
-                raise ValueError(f'{material.name} 的材质参数超出 [0, 1]')
-    # 场景包契约 3.5：自发光 = emissionColor × emissionStrength；取缺省值（强度 0、颜色 [1, 1, 1]）的不写。
-    # 强度是 0 时不发光，颜色照旧留在 unexported，没有自发光的场景导出结果（含 ext）和加这两项之前相同
-    strength = unexported.pop('Emission Strength', 0)
-    if strength < 0:
-        raise ValueError(f'{material.name} 的自发光强度是负的')
-    if strength:
-        color = unexported.pop('Emission Color', [1, 1, 1, 1])[:3]
-        if min(color) < 0:
-            raise ValueError(f'{material.name} 的自发光颜色是负的')
-        params['emissionStrength'] = strength
-        if color != [1, 1, 1]:
-            params['emissionColor'] = color
-    entry = dict(name=material.name, closure='surface', params=params)
-    if pattern:
-        entry['pattern'] = pattern
-    return entry, unexported
+    return params, pattern, mix
 
 
 def mesh_field(collection, key, components, dtype):
@@ -436,12 +472,16 @@ def collect(scene, entities, job, pose):
         dg = bpy.context.evaluated_depsgraph_get()
         meshes, rows, owners, materials, stats = static_geometry(scene, dg, entities, repaired)
         defaults = principled_defaults()
+        # 每个材质落在哪些预乘进顶点的缩放上：物体坐标的补偿要把它除回去（node_graph 的 build_graph）
+        scales = {}
+        for _obj, scale, _mesh, name, _entity in rows:
+            scales.setdefault(name, set()).add(scale)
         entries, unexported = [], {}
         for name, material in sorted(materials.items()):
             if material is None:
                 entries.append(dict(name=name, closure='surface', params=dict(baseColor=[0.8]*3, metallic=0, roughness=0.5)))
                 continue
-            entry, extra = material_entry(material.evaluated_get(dg), defaults)
+            entry, extra = material_entry(material.evaluated_get(dg), defaults, sorted(scales[name]))
             entries.append(entry)
             if extra:
                 unexported[name] = extra
@@ -451,7 +491,8 @@ def collect(scene, entities, job, pose):
         world = world_entry(scene)
         guarded = {obj: geometry_signature(obj.evaluated_get(dg).data) for obj in (scene.objects[n] for n in owners)
                    if len(frames) > 1 and (obj.modifiers or obj.data.shape_keys or obj.data.animation_data)}
-        material_state = {m: (e, unexported.get(e['name'], {})) for e in entries if (m := materials[e['name']]) is not None}
+        material_state = {(m, tuple(sorted(scales[e['name']]))): (e, unexported.get(e['name'], {}))
+                          for e in entries if (m := materials[e['name']]) is not None}
 
     signs = {}
     instance_table = np.empty((len(frames), len(rows), 16), dtype='<f4')
@@ -465,7 +506,7 @@ def collect(scene, entities, job, pose):
                     raise ValueError(f'第 {frame} 帧可见网格集合变化，静态实例表无法表示')
                 if any(geometry_signature(o.evaluated_get(dg).data) != signature for o, signature in guarded.items()):
                     raise ValueError(f'第 {frame} 帧出现动态网格，静态 GLB 无法表示')
-                if any(material_entry(m.evaluated_get(dg), defaults) != value for m, value in material_state.items()):
+                if any(material_entry(m.evaluated_get(dg), defaults, s) != value for (m, s), value in material_state.items()):
                     raise ValueError(f'第 {frame} 帧材质变化，静态材质表无法表示')
                 if world_entry(scene) != world or {o for o in scene.objects if o.type == 'LIGHT' and not o.hide_render} != set(lights):
                     raise ValueError(f'第 {frame} 帧世界或可见灯集合变化')
