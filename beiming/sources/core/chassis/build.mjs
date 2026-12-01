@@ -11,10 +11,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
-import { fileURLToPath } from 'node:url';
+import { URL, fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const CORE = path.join(HERE, '..');
+export const WIN_ESM_HOOK = path.join(HERE, 'win-esm-hook.mjs');
 // 缓存放在仓库根的 out/（被 git 与 ESLint 忽略）：上游自带的脚本要是放在 beiming/sources/core/out/ 会被 ESLint 查到
 export const OUT = path.join(CORE, '..', '..', '..', 'out', 'chassis');
 /** 内核源码与它的预设 */
@@ -86,14 +87,75 @@ export function ensureUpstream({ allowFetch = true } = {}) {
   return UPSTREAM;
 }
 
+const WIN_DRIVE_ABS = /^[A-Za-z]:[\\/]/;
+
+/**
+ * 若 specifier 是 Windows 带盘符绝对路径（盘符加冒号和斜杠），转成 file:// URL；其余说明符原样返回。
+ * 上游 ThreeRT 的 tools/test-render.ts 把 path.join(dir, f) 直接传给动态 import()，在 Windows 上会报
+ * ERR_UNSUPPORTED_ESM_URL_SCHEME；由 win-esm-hook.mjs 经 node --import 注入后按此规整，不改动上游检出目录。
+ */
+export function winDriveSpecifierToUrl(specifier, { platform = process.platform } = {}) {
+  if (typeof specifier !== 'string' || !WIN_DRIVE_ABS.test(specifier)) return specifier;
+  if (platform === 'win32') return pathToFileURL(specifier).href;
+  const norm = path.win32.normalize(specifier);
+  const drive = norm.slice(0, 2);
+  const rest = norm.slice(2).replaceAll('\\', '/')
+    .replaceAll('%', '%25')
+    .replaceAll('#', '%23')
+    .replaceAll('?', '%3F');
+  return new URL(`file:///${drive}${rest}`).href;
+}
+
+/** 启动上游 Node/TypeScript 脚本的参数：Windows 上挂入 ESM 路径兼容钩子，其余平台原样返回 */
+export function upstreamNodeArgs(script, args = [], { platform = process.platform } = {}) {
+  return platform === 'win32'
+    ? ['--import', pathToFileURL(WIN_ESM_HOOK).href, script, ...args]
+    : [script, ...args];
+}
+
+/**
+ * 怎么调 npm：优先找随当前 Node 一起装的 npm-cli.js（或 npm_execpath）用 node 直接跑，
+ * 避开 Windows 上 Node 22+ 禁止不经 shell 直接启动 .cmd（EINVAL）与 cmd.exe 参数转义问题；
+ * 找不到 npm-cli.js 时，Windows 退回 npm.cmd 并带 shell: true（调用方只传固定常量参数），其余平台走 npm。
+ */
+export function npmInvocation({
+  env = process.env,
+  platform = process.platform,
+  execPath = process.execPath,
+  exists = fs.existsSync,
+} = {}) {
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const dirs = [pathMod.dirname(execPath)];
+  if (exists === fs.existsSync) {
+    try {
+      const realDir = pathMod.dirname(fs.realpathSync(execPath));
+      if (!dirs.includes(realDir)) dirs.push(realDir);
+    } catch { /* execPath 不存在时忽略，继续回退 */ }
+  }
+  const candidates = [
+    env.npm_execpath,
+    ...dirs.flatMap(dir => [
+      pathMod.join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+      pathMod.join(dir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    ]),
+  ].filter(p => typeof p === 'string' && /(?:^|[\\/])npm-cli\.js$/i.test(p));
+  for (const p of candidates) {
+    if (exists(p)) return { cmd: execPath, args: [p], shell: false };
+  }
+  return platform === 'win32'
+    ? { cmd: 'npm.cmd', args: [], shell: true }
+    : { cmd: 'npm', args: [], shell: false };
+}
+
 /** 按固定提交的 package-lock.json 装上游的 npm 依赖（打场景包要 esbuild 与它的工作区包），不跑安装脚本 */
-export function ensureNodeModules() {
-  const lock = sha256(fs.readFileSync(path.join(UPSTREAM, 'package-lock.json')));
-  const stamp = path.join(UPSTREAM, 'node_modules', '.beiming-lock');
+export function ensureNodeModules({ root = UPSTREAM, env = process.env, invoke } = {}) {
+  const lock = sha256(fs.readFileSync(path.join(root, 'package-lock.json')));
+  const stamp = path.join(root, 'node_modules', '.beiming-lock');
   if (fs.existsSync(stamp) && fs.readFileSync(stamp, 'utf8') === lock) return;
-  const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  const r = sh(npm, ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: UPSTREAM });
-  if (r.status !== 0) throw missing(`npm ci 失败（网络或 npm）：${r.stderr.trim().split('\n').slice(-3).join(' ')}`);
+  const npm = invoke ?? npmInvocation({ env });
+  const r = sh(npm.cmd, [...npm.args, 'ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: root, env, shell: npm.shell, windowsHide: true });
+  if (r.status !== 0) throw missing(`npm ci 失败（网络或 npm）：${(r.stderr || r.stdout || '').trim().split('\n').slice(-3).join(' ')}`);
+  fs.mkdirSync(path.dirname(stamp), { recursive: true });
   fs.writeFileSync(stamp, lock);
 }
 

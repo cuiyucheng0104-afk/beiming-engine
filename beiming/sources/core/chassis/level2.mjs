@@ -17,7 +17,7 @@ import { createInterface } from 'node:readline';
 import { URL } from 'node:url';
 import { CliError, defineCommand, isMain, runCli } from '../../../../tools/lib/cli.mjs';
 import { polygonIrradiance } from '../fncheck/checks.mjs';
-import { COMMIT, OUT, PRESETS, UPSTREAM, buildRenderer, ensureNodeModules, ensureUpstream, missing } from './build.mjs';
+import { COMMIT, OUT, PRESETS, UPSTREAM, buildRenderer, ensureNodeModules, ensureUpstream, missing, upstreamNodeArgs } from './build.mjs';
 
 export const CYCLES = JSON.parse(fs.readFileSync(new URL('./cycles-furnace-metal.json', import.meta.url), 'utf8'));
 // 电介质与混合白炉：底色 1 的原理化 BSDF，键是「金属度/粗糙度」；做法与金属白炉相同（见那份文件的 source.method_check）
@@ -206,7 +206,7 @@ export function bundle(name, source) {
   if (fs.existsSync(out) && fs.existsSync(src) && fs.readFileSync(src, 'utf8') === source) return out;
   fs.writeFileSync(src, source);
   return new Promise((resolve, reject) => {
-    const p = spawn(process.execPath, [path.join(UPSTREAM, 'tools', 'bundle-game.ts'), src, '-o', out], { cwd: UPSTREAM, stdio: ['ignore', 'ignore', 'pipe'] });
+    const p = spawn(process.execPath, upstreamNodeArgs(path.join(UPSTREAM, 'tools', 'bundle-game.ts'), [src, '-o', out]), { cwd: UPSTREAM, stdio: ['ignore', 'ignore', 'pipe'] });
     let err = '';
     p.stderr.on('data', d => { err += d; });
     p.on('close', code => (code === 0 ? resolve(out) : reject(new Error(`打场景包 ${name} 失败：${err}`))));
@@ -428,8 +428,8 @@ export function upstreamTest(bin, { root = UPSTREAM, out = path.join(WORK, 'upst
   fs.rmSync(out, { recursive: true, force: true }); // 上一遍留下的结果与原始输出不能算进这一遍
   fs.mkdirSync(out, { recursive: true });
   return new Promise((resolve, reject) => {
-    const p = spawn(process.execPath, [path.join(root, 'tools', 'test-render.ts'), 'furnace/diffuse', '--out', out, '--json', path.join(out, 'results.json')],
-      { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, THREERT_BIN: bin, THREERT_GPU_LOCK: path.join(WORK, 'gpu.lock') } });
+    const p = spawn(process.execPath, upstreamNodeArgs(path.join(root, 'tools', 'test-render.ts'), ['furnace/diffuse', '--out', out, '--json', path.join(out, 'results.json')]),
+      { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, THREERT_BIN: bin, THREERT_GPU_LOCK: path.join(path.dirname(out), 'gpu.lock') } });
     let log = '';
     p.stdout.on('data', d => { log += d; });
     p.stderr.on('data', d => { log += d; });

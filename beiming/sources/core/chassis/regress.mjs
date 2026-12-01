@@ -19,7 +19,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { CliError, defineCommand, isMain, runCli } from '../../../../tools/lib/cli.mjs';
-import { COMMIT, KERNEL, OUT, PRESETS, UPSTREAM, buildRenderer, cargoNet, cargoPath, ensureNodeModules, ensureUpstream, freshTarget, missing, sourceKey } from './build.mjs';
+import { COMMIT, KERNEL, OUT, PRESETS, UPSTREAM, buildRenderer, cargoNet, cargoPath, ensureNodeModules, ensureUpstream, freshTarget, missing, sourceKey, upstreamNodeArgs } from './build.mjs';
 import { analytic, furnace, lineServer } from './level2.mjs';
 
 const WORK = path.join(OUT, 'regress');
@@ -57,17 +57,16 @@ function cleanEnv(extra = {}) {
 }
 
 /** 用上游自带的 tools/test-render.ts 把它的全部场景跑一遍，返回 { 场景编号: '状态 sha256' }；没有输出的场景只有状态 */
-function upstreamPass(bin, mode) {
-  const out = path.join(WORK, `upstream-${mode}`);
+export function upstreamPass(bin, mode, { root = UPSTREAM, out = path.join(WORK, `upstream-${mode}`) } = {}) {
   fs.rmSync(out, { recursive: true, force: true }); // 上一遍留下的原始输出不能算进这一遍
   fs.mkdirSync(out, { recursive: true });
   const log = fs.openSync(path.join(out, 'run.log'), 'w');
   // 它有场景不过就退出 1（被切掉的功能必然不过），所以不看退出码，看它写没写出结果
-  spawnSync(process.execPath, [path.join(UPSTREAM, 'tools', 'test-render.ts'), '--out', out, '--json', path.join(out, 'results.json')],
-    { cwd: UPSTREAM, stdio: ['ignore', log, log], env: cleanEnv({ THREERT_BIN: bin, THREERT_GPU_LOCK: path.join(WORK, 'gpu.lock'), ...(mode === 'sw' && { THREERT_HWRT: '0' }) }) });
+  spawnSync(process.execPath, upstreamNodeArgs(path.join(root, 'tools', 'test-render.ts'), ['--out', out, '--json', path.join(out, 'results.json')]),
+    { cwd: root, stdio: ['ignore', log, log], env: cleanEnv({ THREERT_BIN: bin, THREERT_GPU_LOCK: path.join(path.dirname(out), 'gpu.lock'), ...(mode === 'sw' && { THREERT_HWRT: '0' }) }) });
   fs.closeSync(log);
   // 它按文件名的次序跑、每个文件出一条结果，原始输出以文件名命名
-  const files = fs.readdirSync(path.join(UPSTREAM, 'tests', 'render')).filter(f => f.endsWith('.ts') && f !== 'lib.ts').sort();
+  const files = fs.readdirSync(path.join(root, 'tests', 'render')).filter(f => f.endsWith('.ts') && f !== 'lib.ts').sort();
   let results;
   try { results = JSON.parse(fs.readFileSync(path.join(out, 'results.json'), 'utf8')).results; } catch { throw new Error(`上游的渲染测试（${MODES[mode]}）没跑完，渲染程序可能中途退出了；日志在 ${path.join(out, 'run.log')}`); }
   const scenes = Object.fromEntries(results.map((r, k) => {
@@ -114,7 +113,7 @@ export function cargoSummary({ status, signal, stdout, stderr }) {
 async function perfTrial(bin, nonce) {
   const src = path.join(WORK, 'perf.scene.js'), game = path.join(WORK, 'perf.js');
   fs.writeFileSync(src, perfScene(nonce));
-  const b = spawnSync(process.execPath, [path.join(UPSTREAM, 'tools', 'bundle-game.ts'), src, '-o', game], { cwd: UPSTREAM, encoding: 'utf8' });
+  const b = spawnSync(process.execPath, upstreamNodeArgs(path.join(UPSTREAM, 'tools', 'bundle-game.ts'), [src, '-o', game]), { cwd: UPSTREAM, encoding: 'utf8' });
   if (b.status !== 0) throw new Error(`打计时场景的包失败：${b.stderr}`);
   const { p, lines, close } = lineServer(bin, ['serve', '--presets', PRESETS], { cwd: UPSTREAM, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnv() });
   const render = async job => {
