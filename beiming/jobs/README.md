@@ -48,7 +48,7 @@
 
 ## 多机远程派发（A18）
 
-`remote.mjs` 不导入 `beiming/` 之外的模块，由调用方注入 `runner` 或显式 `cliPath`：`planRemoteDispatch` 校验机器标识、40 位提交号、命令 argv 与安全相对路径并生成无 shell 参数；`verifyRemoteArtifacts` 经 `lstat`、`realpathSync` 与 `O_NOFOLLOW` 重算磁盘 SHA-256；`dispatchRemoteJob` 与 `createRemoteJobHandler` 接入 `loadQueue`，失败或验签不通过均判作业失败并把远端成本记入 `ledger.jsonl`。细则见 [DETAILS.md](DETAILS.md#多机远程派发a18)。
+`remote.mjs` 不导入 `beiming/` 之外的模块，由调用方注入 `runner` 或显式 `cliPath`：`planRemoteDispatch` 校验机器标识、40 位提交号、命令 argv 与安全相对路径并生成无 shell 参数；`verifyRemoteArtifacts` 经 `lstat`、`realpathSync` 与 `O_NOFOLLOW` 重算磁盘 SHA-256；`dispatchRemoteJob` 与 `createRemoteJobHandler` 接入 `loadQueue`，失败或验签不通过均判作业失败并把远端成本记入 `ledger.jsonl`；超时与取消对命令行清理整棵进程树、对注入的执行函数同样限时，中止之后的「成功」不算数。细则见 [DETAILS.md](DETAILS.md#多机远程派发a18)。
 
 ## 自检
 

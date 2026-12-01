@@ -606,7 +606,7 @@ test('Phase 4 安全与完整性回归：dispatchRemoteJob 拦截空 files 绕�
   await assert.rejects(
     () => dispatchRemoteJob(
       { machine: 'rtx', commit: SHA_A, command: ['node', 'job.mjs'], cliPath: stubbornCli },
-      { timeoutMs: 120 },
+      { timeoutMs: 120, reportGraceMs: 200 },
     ),
     err => err.code === 'remote.timeout' || err.code === 'remote.signaled',
   );
@@ -698,4 +698,100 @@ test('Phase 4 安全回归：createRemoteJobHandler 宿主钉死传输与目录�
   assert.equal(ledger[0].tokensByTier.haiku, 0);
   assert.equal(ledger[0].gpuKnown, true);
   assert.equal(ledger[0].gpuSeconds, 0.5);
+});
+
+const posixOnly = process.platform === 'win32'
+  ? '进程组与信号只在 POSIX 上有；Windows 走 taskkill，要在真 Windows 上验'
+  : false;
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+async function waitFor(check, ms = 3000) {
+  for (const end = performance.now() + ms; performance.now() < end;) {
+    if (check()) return true;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  return check();
+}
+
+// 命令行收到中断就退出，但它起的孙进程不理中断、还拿着标准输出：只杀直接子进程的话 close 永远等不到。
+function writeTreeCli(dir, { leaderOnInt }) {
+  const pidFile = path.join(dir, `grandchild-${leaderOnInt}.pid`);
+  const cli = path.join(dir, `tree-cli-${leaderOnInt}.mjs`);
+  fs.writeFileSync(cli, `
+    import { spawn } from 'node:child_process';
+    import fs from 'node:fs';
+    const child = spawn(process.execPath, ['-e', "process.on('SIGINT', () => {}); setInterval(() => {}, 10000)"], { stdio: ['ignore', 'inherit', 'inherit'] });
+    fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+    process.on('SIGINT', () => { ${leaderOnInt === 'exit' ? 'process.exit(130)' : ''} });
+    setInterval(() => {}, 10000);
+  `);
+  return { cli, pidFile };
+}
+
+test('R1 命令行超时：整棵进程树都清掉，孙进程拿着管道也不会让派发卡住', { skip: posixOnly, timeout: 20_000 }, async t => {
+  const dir = makeTempDir(t, 'beiming-remote-tree-');
+  for (const leaderOnInt of ['exit', 'ignore']) {
+    const { cli, pidFile } = writeTreeCli(dir, { leaderOnInt });
+    t.after(() => {
+      try { process.kill(Number(fs.readFileSync(pidFile, 'utf8')), 'SIGKILL'); } catch {}
+    });
+    const started = performance.now();
+    await assert.rejects(
+      dispatchRemoteJob({ machine: 'rtx', commit: SHA_A, command: ['node', 'job.mjs'], cliPath: cli },
+        { timeoutMs: 300, reportGraceMs: 200 }),
+      { code: 'remote.timeout' },
+    );
+    assert.ok(performance.now() - started < 8000, `派发应在宽限期后很快收尾（首领${leaderOnInt === 'exit' ? '收到中断就退出' : '不理中断'}）`);
+    const grandchild = Number(fs.readFileSync(pidFile, 'utf8'));
+    assert.ok(await waitFor(() => !pidAlive(grandchild)), `孙进程 ${grandchild} 应已被清理`);
+  }
+});
+
+test('R2 注入的执行函数：挂起时 timeoutMs 生效；中止之后正常返回、命令行中止后退出码 0 都不算成功', { timeout: 20_000 }, async t => {
+  const dir = makeTempDir(t, 'beiming-remote-abort-');
+  const spec = { machine: 'rtx', commit: SHA_A, command: ['node', 'job.mjs'] };
+
+  // 1) 执行函数不理中止信号、永不返回：timeoutMs 到点后再等 reportGraceMs 就交回超时
+  const started = performance.now();
+  await assert.rejects(
+    dispatchRemoteJob(spec, { runner: () => new Promise(() => {}), timeoutMs: 50, reportGraceMs: 50 }),
+    { code: 'remote.timeout' },
+  );
+  assert.ok(performance.now() - started < 5000);
+
+  // 2) 收到中止之后照常交回「成功」：判已取消，不当成功
+  const controller = new AbortController();
+  const late = dispatchRemoteJob(spec, {
+    signal: controller.signal,
+    reportGraceMs: 2000,
+    runner: (plan, { signal }) => new Promise(resolve => {
+      const done = () => resolve({ ok: true, exitCode: 0, sha: SHA_A });
+      if (signal.aborted) done();
+      else signal.addEventListener('abort', done, { once: true });
+    }),
+  });
+  controller.abort('canceled');
+  await assert.rejects(late, { code: 'remote.aborted' });
+
+  // 3) 命令行收到中断后打印成功信封并以 0 退出：同样判已取消
+  const cli = path.join(dir, 'ok-on-int.mjs');
+  fs.writeFileSync(cli, `
+    process.on('SIGINT', () => {
+      process.stdout.write(JSON.stringify({ ok: true, exitCode: 0, outputs: [], runJson: null }) + '\\n', () => process.exit(0));
+    });
+    process.stdout.write('ready\\n');
+    setInterval(() => {}, 10000);
+  `);
+  const cliController = new AbortController();
+  const viaCli = dispatchRemoteJob({ ...spec, cliPath: cli }, { signal: cliController.signal, reportGraceMs: 2000 });
+  setTimeout(() => cliController.abort('canceled'), 300);
+  await assert.rejects(viaCli, { code: 'remote.aborted' });
 });
