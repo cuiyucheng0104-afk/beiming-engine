@@ -1,6 +1,7 @@
 // agx-mhc 的算子链：交付链的场景参考分支照它出片。
-// 次序照 Blender 自带色彩配置的 OCIO 处理器（默认优化之后，bake_agx.py 的 chain）：两张三维表各是一个算子，原样复制 Blender 自带的 .cube；
+// 次序照 Blender 自带色彩配置的 OCIO 处理器（默认优化之后，bake_agx.py 的 chain）：两张三维表各是一个算子，复制 Blender 自带的 .cube（换行规整成 LF）；
 // 表前、两表之间、表后的矩阵、log2、log 式对比度、指数、sRGB 编码各连成一段，参数从处理器取出写成 JSON，也各是一个算子。
+// .cube 复制时换行规整成 LF（lfBytes）：Windows 官方 Blender 自带的是 CRLF，规整后和其他平台逐字节相同，清单只登记一份。
 // ffmpeg 里三维表走 lut3d（四面体插值，和 OCIO 同一种），JSON 段走 geq（双精度直算）。不用 lut1d：log2 作用在线性 HDR 上（样本到 2000），
 // lut1d 最多 65536 个等距点，定义域要么截掉高光、要么格距大到 0.03，暗部的 log2 插值精度达不到色彩门的 1e-4。
 // 跨通道矩阵本身可以用 colorchannelmixer 在浮点上做，这里也照样用 geq，在矩阵处切成几个 geq（见 opsFilter）。
@@ -12,7 +13,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CompError, bad, escapeFilterValue, runTool, tools } from '../tool.mjs';
-import { agxChain } from './bake-agx.mjs';
+import { agxChain, lfBytes } from './bake-agx.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const CHAIN_LOCK = join(HERE, 'view-chain-lock.json');
@@ -21,6 +22,7 @@ const hex = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const coded = (code, message) => Object.assign(new Error(message), { code });
 
 export const readChainLock = () => JSON.parse(readFileSync(CHAIN_LOCK, 'utf8'));
+export { lfBytes };
 
 /**
  * 算子参数写成 JSON，每个数取 10 位有效数字。OCIO 合并矩阵时 arm64 与 x86-64 末一两位二进制不同（同一份配置，相对差 1e-15 上下），
@@ -129,7 +131,7 @@ async function stageAndPublish({ blenderBin, dir, limitMs, verify = false }) {
     mkdirSync(staged);
     const chain = runs.map((r, i) => {
       const file = `${String(i).padStart(2, '0')}-${r.cube ?? 'ops.json'}`;
-      const bytes = r.cube ? readFileSync(join(c.luts, r.cube)) : Buffer.from(`${opsJson(r.ops)}\n`);
+      const bytes = r.cube ? lfBytes(readFileSync(join(c.luts, r.cube))) : Buffer.from(`${opsJson(r.ops)}\n`);
       writeFileSync(join(staged, file), bytes);
       return { file, from: r.cube ? `datafiles/colormanagement/luts/${r.cube}` : 'datafiles/colormanagement/config.ocio', sha256: hex(bytes) };
     });

@@ -2,6 +2,7 @@
 // 有 ffmpeg 时把一条现做的小链（各种算子都有）过 chainFilter 给的滤镜，对 applyAgxChain 逐分量比；
 // 本机还有 Blender 时现派生一遍，核它和仓库里的清单逐字节相同，再拿真链对 applyAgxChain 比。临时文件都在系统临时目录里，跑完删掉。
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -12,7 +13,7 @@ import { test } from 'node:test';
 import { tools } from '../stitch.mjs';
 import { agxChain, applyAgxChain, parseCube } from './bake-agx.mjs';
 import * as viewChainMod from './view-chain.mjs';
-import { chainFilter, deriveViewChain, ensureViewChain, ffmpegPixels, opsFilter, opsJson, readChainLock, verifyViewChain } from './view-chain.mjs';
+import { chainFilter, deriveViewChain, ensureViewChain, ffmpegPixels, lfBytes, opsFilter, opsJson, readChainLock, verifyViewChain } from './view-chain.mjs';
 
 const hex = (b) => createHash('sha256').update(b).digest('hex');
 const code = (c) => (e) => e.code === c;
@@ -88,9 +89,10 @@ test('目录核对：异常目录项与非目录路径按契约报错，不抛�
   }
 });
 
-/** 构造一个输出指定文件名但错误哈希算子链的假 Blender 启动器（仅 POSIX shell） */
-function makeFakeBlender(workDir, { fail = false } = {}) {
-  const scriptPath = join(workDir, fail ? 'fake-blender-fail.mjs' : 'fake-blender-bad-hash.mjs');
+/** 构造一个输出指定文件名但错误哈希算子链的假 Blender 启动器（仅 POSIX shell）；crlf 为真时自带的 .cube 与 config.ocio 用 CRLF 换行（同 Windows 官方安装包） */
+function makeFakeBlender(workDir, { fail = false, crlf = false } = {}) {
+  const tag = crlf ? '-crlf' : '';
+  const scriptPath = join(workDir, fail ? 'fake-blender-fail.mjs' : `fake-blender-bad-hash${tag}.mjs`);
   if (fail) {
     writeFileSync(scriptPath, 'process.stderr.write("fake blender failed\\n"); process.exit(1);\n');
   } else {
@@ -99,12 +101,13 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 const idx = process.argv.indexOf('--');
 const job = JSON.parse(process.argv[idx + 1]);
+const eol = ${JSON.stringify(crlf ? '\r\n' : '\n')};
 const root = join(dirname(job.outPath), 'fake-ocio');
 const luts = join(root, 'luts');
 mkdirSync(luts, { recursive: true });
 const config = join(root, 'config.ocio');
-writeFileSync(config, 'ocio_profile_version: 2\\n');
-const mkCube = (v) => ['LUT_3D_SIZE 2', ...Array.from({ length: 8 }, () => v.join(' '))].join('\\n') + '\\n';
+writeFileSync(config, 'ocio_profile_version: 2' + eol);
+const mkCube = (v) => ['LUT_3D_SIZE 2', ...Array.from({ length: 8 }, () => v.join(' '))].join(eol) + eol;
 writeFileSync(join(luts, 'luminance_compensation_bt2020.cube'), mkCube([0.1, 0.2, 0.3]));
 writeFileSync(join(luts, 'AgX_Base_sRGB.cube'), mkCube([0.4, 0.5, 0.6]));
 writeFileSync(job.outPath, JSON.stringify({
@@ -126,7 +129,7 @@ writeFileSync(job.outPath, JSON.stringify({
 `;
     writeFileSync(scriptPath, body);
   }
-  const binPath = join(workDir, fail ? 'fake-blender-fail' : 'fake-blender-bad-hash');
+  const binPath = join(workDir, fail ? 'fake-blender-fail' : `fake-blender-bad-hash${tag}`);
   writeFileSync(binPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, { mode: 0o700 });
   return binPath;
 }
@@ -175,6 +178,28 @@ test('deriveViewChain 替换已有目录时成功则无残留，派生失败则�
   assert.equal(existsSync(join(dir, 'old.txt')), false);
   assert.deepEqual(readdirSync(dir).sort(), derived.chain.map((x) => x.file).sort());
   assert.deepEqual(readdirSync(parent), ['agx-mhc']);
+});
+
+test('换行规整：Windows 官方 Blender 自带的色彩配置是 CRLF，规整成 LF 后和其他平台逐字节相同；不碰单独的 CR 与 LF 内容', () => {
+  assert.equal(typeof lfBytes, 'function', 'view-chain.mjs 应导出 lfBytes');
+  const lf = Buffer.from('LUT_3D_SIZE 2\n0.1 0.2 0.3\n');
+  assert.deepEqual(lfBytes(Buffer.from('LUT_3D_SIZE 2\r\n0.1 0.2 0.3\r\n')), lf);
+  assert.deepEqual(lfBytes(lf), lf);
+  assert.deepEqual(lfBytes(Buffer.from('a\rb\r\r\nc\r')), Buffer.from('a\rb\r\nc\r'));
+  assert.deepEqual(lfBytes(Buffer.alloc(0)), Buffer.alloc(0));
+});
+
+test('deriveViewChain：Blender 自带 .cube 是 CRLF 时派生出的算子文件是 LF，和 LF 安装派生的逐字节相同', { skip: process.platform === 'win32' && 'POSIX shell 启动器' }, async (t) => {
+  const work = temp(t);
+  const lfChain = await deriveViewChain({ blenderBin: makeFakeBlender(work), dir: join(work, 'lf', 'agx-mhc') });
+  const crlfDir = join(work, 'crlf', 'agx-mhc');
+  const crlfChain = await deriveViewChain({ blenderBin: makeFakeBlender(work, { crlf: true }), dir: crlfDir });
+  assert.deepEqual(crlfChain.chain, lfChain.chain);
+  for (const x of crlfChain.chain) {
+    const bytes = readFileSync(join(crlfDir, x.file));
+    assert.equal(bytes.includes(0x0d), false, `${x.file} 里不该有 CR`);
+    assert.equal(hex(bytes), x.sha256);
+  }
 });
 
 test('publishViewChainDir 替换与回滚同时失败时保留旧目录备份并报告路径，回滚成功时正常清理暂存目录', (t) => {
