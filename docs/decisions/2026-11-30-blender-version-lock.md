@@ -1,10 +1,10 @@
-# 2026-11-30 · Blender 主版本与二进制哈希锁定（U9 草案）
+# 2026-11-30 · Blender 主版本与二进制哈希锁定（U9）
 
-读者｜维护者与全部 agent　状态｜草案 / 待 `win32-x64` 真机哈希实采　依据｜[基线决策页](2026-11-10-industrial-baseline.md)（D09、D10）与本仓实机盘点（2026-11-30）
+读者｜维护者与全部 agent　状态｜生效　依据｜[基线决策页](2026-11-10-industrial-baseline.md)（D09、D10）与本仓实机盘点（2026-11-30）
 
 | 编号 | 事项 | 决定 | 来源 |
 |---|---|---|---|
-| D15 | Blender 主版本与二进制哈希锁（帧源 / 标准答案机 / 资产工具） | 三种角色（Blender 帧源 `beiming/sources/blender/`、核心对拍标准答案机、资产与场景包工具）统一锁定 **Blender 5.2.3 LTS**，在 [`tools/env/spec.json`](../../tools/env/spec.json) 的 `blender` 段登记锁定版本号、按平台-架构（`darwin-arm64`、`linux-x64`、`win32-x64`）的主可执行文件 SHA-256 与跨平台安装修复提示，由 `tools/env/doctor.mjs` 的 `blender.runtime` 项只读核对。未安装 Blender 且未设 `BEIMING_BLENDER` 的环境（包括 GitHub Actions CI）仅报 `info`、退出码仍为 0；显式设置 `BEIMING_BLENDER` 但路径失效或无法执行时判失败。4.5.x 历史参考版本统一登记为 **4.5.16**（见下面第 3 条）。在各平台真机实采哈希之前，本条目保持草案状态。 | 待用户确认（2026-11-30 草案） |
+| D15 | Blender 主版本与二进制哈希锁（帧源 / 标准答案机 / 资产工具） | 三种角色（Blender 帧源 `beiming/sources/blender/`、核心对拍标准答案机、资产与场景包工具）统一锁定 **Blender 5.2.3 LTS**，在 [`tools/env/spec.json`](../../tools/env/spec.json) 的 `blender` 段登记锁定版本号、按平台-架构（`darwin-arm64`、`linux-x64`、`win32-x64`）的主可执行文件 SHA-256 与跨平台安装修复提示，由 `tools/env/doctor.mjs` 的 `blender.runtime` 项只读核对。未安装 Blender 且未设 `BEIMING_BLENDER` 的环境（包括 GitHub Actions CI）仅报 `info`、退出码仍为 0；显式设置 `BEIMING_BLENDER` 但路径失效或无法执行时判失败。4.5.x 历史参考版本统一登记为 **4.5.16**（见下面第 3 条）。三个平台的哈希均已真机实采，本条目生效。 | 用户确认（2026-12-01） |
 
 ## 当前双机与历史构建档漂移盘点
 
@@ -28,7 +28,4 @@
 
 1. ~~升级 macOS 开发机~~：已于 2026-12-01 完成，`oidn-lock.json` 的 `darwin-arm64` 段已同步，见上面第 1 条。
 2. ~~定 4.5.x 历史参考口径~~：已定为统一登记 `4.5.16`（实机装着、OIDN 2.3.3 构建档实际链接、能实采并复跑）；`4.5.11` 只作为 01 重制片当时出片所用版本的历史说明，见上面第 3 条。
-3. **真机实采并回填 SHA-256**（`linux-x64`、`darwin-arm64` 已于 2026-12-01 完成，见上面第 1、2 条；`win32-x64` 仍待办）：在后续 `win32-x64` 工作站运行 `node tools/env/doctor.mjs --quick --json` 获取实机 `blender.runtime.data.sha256`，核对官方发行包后回填 `tools/env/spec.json` 的 `blender.knownBinaries`（更新 `sha256`、`status: "verified"`、`recordedAt`），待用户确认后将本草案转为生效。
-   届时实采值应当等于下面这个取自官方发行包的摘要（2026-12-01 下载，压缩包摘要已与官方 `blender-5.2.3.sha256` 核对；因为还没有真机核对，暂不写进 `spec.json`）：
-   - `win32-x64`：`blender-5.2.3-windows-x64.zip` 里的 `blender.exe`，`e546b2a0d81ae19bd5b306b668733102d91d23db2e2be02d68b7ecbe548af0a1`（113,041,880 字节）。
-   不相等就说明那台机器装的不是官方发行包原样，先查清再回填。
+3. ~~真机实采并回填 SHA-256~~：三个平台均已于 2026-12-01 完成。`linux-x64`、`darwin-arm64` 见上面第 1、2 条；`win32-x64` 在两台 Windows 11 真机上装官方发行包 `blender-5.2.3-windows-x64.zip`（405,839,452 字节，摘要 `723f08a4…c2fb` 与官方 `blender-5.2.3.sha256` 一致）后实采，两台的 `blender.exe` 摘要完全一致：`e546b2a0d81ae19bd5b306b668733102d91d23db2e2be02d68b7ecbe548af0a1`（113,041,880 字节），与事先从官方发行包取得的摘要相同，已回填 `tools/env/spec.json` 的 `blender.knownBinaries`。
