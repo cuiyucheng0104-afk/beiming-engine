@@ -17,6 +17,12 @@ import { defineCommand, isMain, runCli, CliError } from './lib/cli.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
+const toPosix = p => p.split(path.sep).join('/');
+function repoRel(p) {
+  const r = path.relative(ROOT, path.resolve(p));
+  if (!r) return '.';
+  return path.isAbsolute(r) ? path.basename(p) : toPosix(r);
+}
 
 function loadUserDefaults() {
   const cfgBase = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
@@ -48,7 +54,7 @@ export const command = defineCommand({
     out: { type: 'string', arg: '<文件.mp4>', describe: '本地输出 MP4 路径（默认 out/dstack_<影片名>.mp4）' },
     host: { type: 'string', arg: '<ssh别名>', describe: '算力节点 SSH 别名（未传时读 ~/.config/beiming/dstack.json）' },
     server: { type: 'string', arg: '<ssh别名>', describe: 'dstack 控制面 SSH 别名（未传时读 ~/.config/beiming/dstack.json）' },
-    backends: { type: 'string', default: 'ssh', arg: '<列表>', describe: '允许调度的 dstack 后端列表，逗号分隔（默认仅 ssh 自有机队，防止误触云端计费实例）' },
+    backends: { type: 'string', arg: '<列表>', describe: '允许调度的 dstack 后端列表，逗号分隔（未传时读 ~/.config/beiming/dstack.json，默认仅 ssh 自有机队，防止误触云端计费实例）' },
     gpu: { type: 'string', arg: '<规格>', describe: 'dstack GPU 资源声明（默认 RTX5090:1；传 none 可不设显存下界以适配 UMA 节点）' },
     image: { type: 'string', arg: '<镜像>', describe: 'dstack 容器镜像（可指定 tools/dstack/Dockerfile 构建推送后的预装镜像，0s 冷启）' },
     workers: { type: 'integer', min: 1, max: 64, default: 16, arg: '<n>', describe: '远端无头浏览器并发路数（默认 16）' },
@@ -69,7 +75,7 @@ export const command = defineCommand({
   run: async ctx => {
     const tStart = Date.now();
     const userCfg = loadUserDefaults();
-    const filmRel = path.relative(ROOT, path.resolve(ROOT, ctx.args.dir));
+    const filmRel = toPosix(path.relative(ROOT, path.resolve(ROOT, ctx.args.dir)));
     const filmAbs = path.join(ROOT, filmRel);
     if (!fs.existsSync(path.join(filmAbs, 'index.html'))) {
       throw new CliError('usage.film-not-found', `找不到影片入口 ${filmRel}/index.html`, '传入包含 index.html 的仓库内影片目录');
@@ -82,7 +88,8 @@ export const command = defineCommand({
     const host = ctx.opts.host || userCfg.host;
     const server = ctx.opts.server || userCfg.server;
     const workRoot = ctx.opts['work-root'] || userCfg.workRoot || '/var/tmp/beiming-dstack';
-    const backendsList = (ctx.opts.backends || userCfg.backends || 'ssh').split(',').map(s => s.trim()).filter(Boolean);
+    const rawBackends = ctx.opts.backends || userCfg.backends || 'ssh';
+    const backendsList = (Array.isArray(rawBackends) ? rawBackends.map(String) : String(rawBackends).split(',')).map(s => s.trim()).filter(Boolean);
     const gpuSpec = ctx.opts.gpu || userCfg.gpu || 'RTX5090:1';
     const imageSpec = ctx.opts.image || userCfg.image || 'nvidia/cuda:13.0.0-base-ubuntu24.04';
     if (!host || !server) {
@@ -112,7 +119,7 @@ export const command = defineCommand({
     const doMux = !ctx.opts['no-mux'] && !ctx.opts.frames && hasSongWav;
     const remoteTarget = doMux ? '/work/out/master_dstack.mp4' : '/work/out/raw_dstack.mp4';
     const framesArg = ctx.opts.frames ? `--frames ${ctx.opts.frames}` : '';
-    const crfArg = ctx.opts.crf !== undefined ? `--crf ${ctx.opts.crf}` : '';
+    const crfArg = ctx.opts.crf != null ? `--crf ${ctx.opts.crf}` : '';
     const filmJsonPath = path.join(filmAbs, 'film.json');
     const filmMeta = fs.existsSync(filmJsonPath) ? JSON.parse(fs.readFileSync(filmJsonPath, 'utf8')) : null;
     const totalFrames = filmMeta?.output?.frameCount || 4794;
@@ -202,7 +209,8 @@ retry:
       try { remoteRec = remoteRecRaw ? JSON.parse(remoteRecRaw) : null; } catch { /* ignore */ }
 
       // 4. 拉回成片（H.264 已高度压缩，不加 -z 避免跨网传输时白耗 CPU 二次压缩）
-      ctx.log.info(`3/4 从 ${host} 拉回成片至 ${localOut} …`);
+      const outRel = repoRel(localOut);
+      ctx.log.info(`3/4 从 ${host} 拉回成片至 ${outRel} …`);
       sh('rsync', ['-a', `${host}:${workRoot}${remoteTarget.replace(/^\/work/, '')}`, localOut], { label: '拉回成片' });
 
       const elapsedSec = +((Date.now() - tStart) / 1000).toFixed(2);
@@ -219,9 +227,9 @@ retry:
           renderSeconds: renderSec,
           renderFps: renderSec ? +(actualFrames / renderSec).toFixed(2) : null,
           totalWallSeconds: elapsedSec,
-          out: localOut,
+          out: outRel,
         },
-        outputs: [{ path: localOut, kind: doMux ? 'master' : 'video' }],
+        outputs: [{ path: outRel, kind: doMux ? 'master' : 'video' }],
       };
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

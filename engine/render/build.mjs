@@ -409,16 +409,20 @@ const video = {
   outputs: ctx => ({ video: 'work/video.mp4', ...(ctx.opts.renderer === 'offscreen' ? {} : {
     telemetry: 'work/telemetry.json', texts: 'work/texts.json', plates: 'work/plates.json',
   }) }),
-  restored: (ctx, meta) => { ctx.gpu = meta.gpu || ctx.meta.probe?.gpu || ctx.gpu; },
+  restored: (ctx, meta) => { ctx.gpu = meta.gpu || ctx.meta.probe?.gpu || ctx.gpu; ctx.renderUsage = { reused: true }; },
   async run(ctx) {
+    // 显卡秒（口径见 lib/usage.mjs）：逐帧渲染器把它写在自己运行记录的 usage 里，出片编排在渲染器退出后读定稿（tools/film/lib/session.mjs）；
+    // 离屏渲染器还没接计量（不在 METERED_COMMANDS 的范围里）
     if (ctx.opts.renderer === 'offscreen') return offscreenVideo(ctx);
     const out = path.join(ctx.run.work, 'video.mp4');
+    ctx.renderUsage = { record: `${out}.run.json` };
     const per = Math.ceil(ctx.frames / ctx.opts.workers);
     const timeoutSec = ctx.opts.timeout || Math.round(240 + per * (ctx.opts.gpu === 'required' ? 6 : 12));
     try {
       const qaFilm = ctx.filmEffective?.path || path.join(ctx.film.dir, 'film.json');
       await ctx.exec(process.execPath, [R('video.mjs'), ctx.film.pageDir, ...videoArgs(ctx), '--out', out, '--qa-records', ctx.run.work, '--qa-film', qaFilm],
-        { label: '逐帧渲染（video.mjs）', timeoutSec, stallSec: ctx.opts.stall || 300 });
+        // ipcStop：停止时先发 IPC 停止通知、等它自己收尾写完定稿（跨平台，Windows 上不能靠信号），等不到再结束进程树
+        { label: '逐帧渲染（video.mjs）', timeoutSec, stallSec: ctx.opts.stall || 300, ipcStop: true });
     } finally {
       // video.mjs 在部分失败路径上会留下 .segs-*（加固计划 TOOLS-08）：段目录只会出现在输出旁，这里统一扫掉
       for (const n of fs.existsSync(ctx.run.work) ? fs.readdirSync(ctx.run.work) : []) if (n.startsWith('.segs-')) fs.rmSync(path.join(ctx.run.work, n), { recursive: true, force: true });

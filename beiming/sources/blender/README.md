@@ -58,9 +58,10 @@ return {'entities': [{'name': 'body', 'class': 'part', 'objects': [body]}],
 - **物体坐标**：核心取到的物体坐标是 s 倍、换成 Y 朝上的 Blender 物体坐标。纹理坐标节点后面补一个 Mapping（`<id>#blender-axes`）：缩放 1/s，绕 X 转 90 度换回 Blender 的轴。同一个材质用在 s 不同的网格上时，一个 Mapping 补不回去，报不支持。
 - **类型转换**：Blender 展开节点组、删掉转接点和静音节点时把下游直接接到源头的输出上，组接口、转接点、静音节点的插口类型不参与转换（颜色经浮点接口的组接到底色上，Cycles 仍是原来的颜色），只在下游真正的输入上从源头的类型换一次，核心也是这样换。常数照它所在插口的类型在导出时换好。
 - **悬空的直通**：静音节点直通的输入或转接点没接线时，下游当作自己没接线；下游是噪声的向量输入时 Blender 取生成坐标，报不支持。
-- **法线的坐标系**：倒角、凹凸算出的法线在核心里已经是北冥的世界坐标，只许接原理化 BSDF 的 Normal，接到别处报不支持；常数或其他 Blender 轴上的向量接 Normal 时换到 Y 朝上（常数直接换好写成一个乘 1 的向量数学节点，连线补一个绕 X 转 -90 度的 Mapping）。
+- **纹理节点自带的映射**：噪声、波纹、Voronoi 的 `texture_mapping`（平移、旋转、缩放）照 Cycles 先变换坐标：不是默认值时在坐标输入前补一个 Mapping（`<id>#texture-mapping`，VECTOR 类型不平移）；TEXTURE、NORMAL 类型与轴向重映射报不支持。最小最大值的裁剪 Cycles 同步时不读，这里也不管。
+- **法线的坐标系**：倒角、凹凸、几何节点的 Normal 算出的法线在核心里已经是北冥的世界坐标，只许接原理化 BSDF 的 Normal 与能力表里标了 `worldNormal` 的输入（层权重的 Normal），接到别处报不支持；常数或其他 Blender 轴上的向量接到这些输入时换到 Y 朝上（常数直接换好写成一个乘 1 的向量数学节点，连线补一个绕 X 转 -90 度的 Mapping）。层权重的 Normal 没接线时 Cycles 取着色法线，导出器补一个几何节点（`Shading Normal#geometry`）接上。
 
-导出时就报错、不悄悄跳过：表里没有的节点类型报 `contract.unknown-node`；登记为不支持的节点、选项取值、输出口，表外的输入接了线（含凹凸、倒角、AO 的 Normal 输入），能力表里写了 `constantOnly` 的输入接了线（凹凸的 Filter Width），噪声的向量输入没接线（Blender 这时取生成坐标），物体坐标取了别的物体，Principled 上表外的输入或自发光接了节点，静音或无效的连线，连线成环（含只有转接点的环），浮点、颜色、向量以外类型的插口，超过能力表 `limits` 的节点数或连线链长度，自发光材质又用了物体坐标，都报 `contract.unsupported-input`，信息里写材质名和节点名。编出的着色代码的大小上限（`wgslBytes`）导出时算不了，留给核心读入时报。
+导出时就报错、不悄悄跳过：表里没有的节点类型报 `contract.unknown-node`；登记为不支持的节点、选项取值、输出口，表外的输入接了线（含凹凸、倒角、AO 的 Normal 输入），能力表里写了 `constantOnly` 的输入接了线（凹凸的 Filter Width），噪声、波纹、Voronoi 的向量输入没接线（Blender 这时取生成坐标），物体坐标取了别的物体，Principled 上表外的输入或自发光接了节点，静音或无效的连线，连线成环（含只有转接点的环），浮点、颜色、向量以外类型的插口，超过能力表 `limits` 的节点数或连线链长度，自发光材质又用了物体坐标，都报 `contract.unsupported-input`，信息里写材质名和节点名。编出的着色代码的大小上限（`wgslBytes`）导出时算不了，留给核心读入时报。
 
 测试：`node-graph.test.mjs` 用假节点对象测映射与每种报错，不要 Blender；`export-graph.test.mjs` 在真 Blender 里建材质、导出、过契约校验，再用编好的核心渲染程序 `pack-info` 读一遍，并核对共用网格的物体几何与实例矩阵不受节点图影响；同一个文件里的实渲对照跑 `cycles_parity.py`：每个情形程序化建一个场景，Cycles（处理器、96×96、64 采样）出漫反射颜色、降噪法线与物体编号，导出场景包后核心出 `diffuseColor`、`denoiseNormal`、`objectId`，比物体内部像素的逐像素平均差。没有 Blender 时整个文件跳过；没有编好的核心渲染程序（`BEIMING_CORE_RENDER` 或 `chassis/build.mjs` 编好的那份）时，`pack-info` 那一步和实渲对照跳过并写明原因。
 

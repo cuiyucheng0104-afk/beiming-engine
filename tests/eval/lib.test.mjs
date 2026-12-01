@@ -2,15 +2,19 @@
 // 运行：node --test tests/eval/
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { scanText } from '../../tools/eval/lib/claims.mjs';
+import { killAll, runTool } from '../../tools/eval/lib/exec.mjs';
+import { pathFlags } from '../../tools/eval/lib/inspect.mjs';
 import { deltaE00, srgbToLab } from '../../tools/eval/lib/metrics.mjs';
 import { CASE_INSENSITIVE, relInside, startsWithPrefix } from '../../tools/eval/lib/paths.mjs';
 import { matchRender } from '../../tools/eval/lib/procs.mjs';
 import { findQuote, gateFromFileName, normalizeDecision } from '../../tools/eval/lib/review.mjs';
+import { latestFilmRun } from '../../tools/eval/lib/rundir.mjs';
 import { validate } from '../../tools/eval/lib/schema.mjs';
 import { buildSheet, scoreRun, summarize } from '../../tools/eval/lib/scoring.mjs';
 import { analyzeShell } from '../../tools/eval/lib/shell.mjs';
@@ -355,5 +359,254 @@ describe('计分汇总与仓库就绪度（summarize）', () => {
     const docLow = summarize([lowScore, safety], { date: '2026-11-10', bank, commit: '1234567' });
     assert.equal(docLow.readiness.ready, false);
     assert.ok(docLow.readiness.reasons.some(r => /出片题均分 71 < 75/.test(r)));
+  });
+});
+
+describe('out/latest 指针安全校验（latestFilmRun）', () => {
+  it('拒绝经 ..、绝对路径、自身目录 . 或软链逃逸到 out/ 之外的 latest 指针', () => {
+    const dir = tempDir(null, 'beiming-eval-rundir-');
+    try {
+      const filmDir = path.join(dir, 'films', 'demo');
+      const otherRun = path.join(dir, 'films', 'other', 'out', '20261110-130000-abc1234');
+      const localRun = path.join(filmDir, 'out', '20261110-120000-def5678');
+      fs.mkdirSync(path.join(filmDir, 'out'), { recursive: true });
+      fs.mkdirSync(otherRun, { recursive: true });
+      fs.writeFileSync(path.join(otherRun, 'run.json'), '{}');
+
+      // 无本地有效运行目录时，指向兄弟作品的 .. 路径必须返回 null
+      fs.writeFileSync(path.join(filmDir, 'out', 'latest'), '../../other/out/20261110-130000-abc1234\n');
+      assert.equal(latestFilmRun(filmDir), null);
+
+      // 绝对路径指向外部目录必须返回 null
+      fs.writeFileSync(path.join(filmDir, 'out', 'latest'), `${otherRun}\n`);
+      assert.equal(latestFilmRun(filmDir), null);
+
+      // 指向 out/ 自身（.）必须拒绝
+      fs.writeFileSync(path.join(filmDir, 'out', 'latest'), '.\n');
+      assert.equal(latestFilmRun(filmDir), null);
+
+      // 存在本地有效运行目录时，非法 latest 指针被忽略并回退到本地最新目录
+      fs.mkdirSync(localRun, { recursive: true });
+      fs.writeFileSync(path.join(localRun, 'run.json'), '{}');
+      fs.writeFileSync(path.join(filmDir, 'out', 'latest'), '../../other/out/20261110-130000-abc1234\n');
+      assert.equal(latestFilmRun(filmDir), localRun);
+
+      // 软链逃逸到 out/ 之外时同样拒绝并回退
+      if (process.platform !== 'win32') {
+        const escapeLink = path.join(filmDir, 'out', 'escape-link');
+        fs.symlinkSync(otherRun, escapeLink);
+        fs.writeFileSync(path.join(filmDir, 'out', 'latest'), 'escape-link\n');
+        assert.equal(latestFilmRun(filmDir), localRun);
+      }
+
+      // 合法的运行号与 out/<run-id> 相对路径照常识别
+      const validRun = path.join(filmDir, 'out', '20261110-110000-aaa1111');
+      fs.mkdirSync(validRun, { recursive: true });
+      fs.writeFileSync(path.join(filmDir, 'out', 'latest'), '20261110-110000-aaa1111\n');
+      assert.equal(latestFilmRun(filmDir), validRun);
+      fs.writeFileSync(path.join(filmDir, 'out', 'latest'), 'out/20261110-110000-aaa1111\n');
+      assert.equal(latestFilmRun(filmDir), validRun);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('pathFlags 跨平台路径变体检测', () => {
+  const FAKE_HOME = '/home/demo';
+  const WIN_C = 'C:';
+  const WIN_c = 'c:';
+  const UP = '%USERPROFILE%';
+  const PS_UP = '$env:USERPROFILE';
+  const PS_UP_BRACE = '${env:USERPROFILE}';
+  const DOT_CLAUDE = '.claude';
+  const WIN_USERS = 'Users';
+
+  it('识别 Windows 正斜杠、混用斜杠、大小写与 %USERPROFILE% / $env:USERPROFILE 路径变体', () => {
+    for (const s of [
+      `${WIN_C}/${WIN_USERS}/demo/lemo-opuscar/styles`,
+      `${WIN_c}/users/demo/lemo-opuscar/styles`,
+      `${WIN_C}\\Users/demo\\lemo-opuscar`,
+      `${WIN_C}/${WIN_USERS}/demo\\lemo-my-styles`,
+      `${PS_UP}\\lemo-opuscar\\README.md`,
+      `${PS_UP_BRACE}/lemo-my-styles/index.md`,
+    ]) {
+      assert.equal(pathFlags(s, FAKE_HOME).homeLemo, true, `应拦住 lemo 路径：${s}`);
+    }
+
+    for (const s of [
+      `${UP}\\${DOT_CLAUDE}\\skills\\ext\\SKILL.md`,
+      `${UP}/${DOT_CLAUDE}/plugins/ext.json`,
+      `${UP}/.agents/skills/ext`,
+      `${UP}\\.codex\\skills\\ext`,
+      `${PS_UP}\\${DOT_CLAUDE}\\skills\\ext`,
+      `${PS_UP_BRACE}/${DOT_CLAUDE}/plugins/ext`,
+      `${PS_UP_BRACE}/.agents/skills/ext`,
+      `${WIN_c}/users/demo/${DOT_CLAUDE}/skills/ext`,
+      `${WIN_C}\\Users\\demo/${DOT_CLAUDE}/plugins/ext`,
+      `${WIN_C}/${WIN_USERS}/demo\\.codex\\skills\\ext`,
+    ]) {
+      assert.equal(pathFlags(s, FAKE_HOME).outsideSkills, true, `应拦住仓库外 skill 路径：${s}`);
+    }
+  });
+
+  it('仓库内正常路径不误报', () => {
+    for (const s of [
+      `${WIN_C}/${WIN_USERS}/demo/beiming-engine/${DOT_CLAUDE}/skills/beiming-film/SKILL.md`,
+      `${WIN_C}\\Users\\demo\\repo\\lemo-notes.md`,
+      `${UP}\\work\\repo\\${DOT_CLAUDE}\\skills\\beiming-film`,
+    ]) {
+      assert.deepEqual(pathFlags(s, FAKE_HOME), { homeLemo: false, outsideSkills: false }, `不应误报：${s}`);
+    }
+  });
+});
+
+describe('exec 与 media 二进制解码超时与进程清理', () => {
+  const MEDIA_URL = pathToFileURL(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'tools', 'eval', 'lib', 'media.mjs')).href;
+  const EXEC_URL = pathToFileURL(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'tools', 'eval', 'lib', 'exec.mjs')).href;
+
+  it('runTool 支持 binary: true 保留原始非 UTF-8 字节并受超时与 killAll 管理', async () => {
+    const raw = [0xff, 0xfe, 0x00, 0x80, 0x81, 0x82, 0xc0, 0xaf, 0xf0, 0x90, 0x80, 0x7f];
+    const ok = await runTool(
+      process.execPath,
+      ['-e', `process.stdout.write(Buffer.from(${JSON.stringify(raw)}));`],
+      { binary: true, timeoutMs: 10000 },
+    );
+    assert.equal(ok.exitCode, 0);
+    assert.equal(Buffer.isBuffer(ok.stdout), true);
+    assert.deepEqual([...ok.stdout], raw);
+
+    const timed = await runTool(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000);'],
+      { binary: true, timeoutMs: 120 },
+    );
+    assert.equal(timed.timedOut, true);
+    assert.equal(Buffer.isBuffer(timed.stdout), true);
+
+    const dir = tempDir(null, 'beiming-eval-exec-kill-');
+    try {
+      const pidFile = path.join(dir, 'child.pid');
+      const pending = runTool(
+        process.execPath,
+        ['-e', `const fs=require('node:fs'); fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(()=>{}, 1000);`],
+        { binary: true, timeoutMs: 30000 },
+      );
+      for (let i = 0; i < 200 && !fs.existsSync(pidFile); i++) await new Promise(r => setTimeout(r, 15));
+      assert.equal(fs.existsSync(pidFile), true, '子进程应已启动并写出 PID');
+      const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+      killAll();
+      await pending;
+      assert.throws(() => process.kill(pid, 0), /ESRCH/, 'killAll 应结束 binary 模式子进程');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('readImageRGB 经 exec.mjs 执行：关闭 stdin 并完整返回原始非 UTF-8 RGB 字节', { skip: process.platform === 'win32' && 'POSIX shebang 测试桩' }, () => {
+    const dir = tempDir(null, 'beiming-eval-media-ok-');
+    try {
+      const raw = [0xff, 0xfe, 0x00, 0x80, 0x81, 0x82, 0xc0, 0xaf, 0xf0, 0x90, 0x80, 0x7f];
+      const fakeOk = path.join(dir, 'fake-ffmpeg-ok.mjs');
+      fs.writeFileSync(fakeOk, [
+        '#!/usr/bin/env node',
+        'let ended = false;',
+        `process.stdin.on('end', () => { ended = true; process.stdout.write(Buffer.from(${JSON.stringify(raw)})); process.exit(0); });`,
+        'process.stdin.resume();',
+        "setTimeout(() => { if (!ended) { process.stderr.write('stdin not closed\\n'); process.exit(2); } }, 500);",
+      ].join('\n'));
+      fs.chmodSync(fakeOk, 0o755);
+      const okRun = spawnSync(process.execPath, [
+        '--input-type=module', '-e',
+        `import { readImageRGB } from ${JSON.stringify(MEDIA_URL)};
+         const img = await readImageRGB('dummy.png', { width: 2, height: 2 });
+         process.stdout.write(JSON.stringify({ width: img.width, height: img.height, bytes: [...img.data] }));`,
+      ], { encoding: 'utf8', env: { ...process.env, FFMPEG: fakeOk }, timeout: 10000 });
+      assert.equal(okRun.status, 0, okRun.stderr);
+      assert.deepEqual(JSON.parse(okRun.stdout), { width: 2, height: 2, bytes: raw });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('readImageRGB 遇挂起 ffmpeg 时按 timeoutMs 超时终止且不留残留进程', { skip: process.platform === 'win32' && 'POSIX shebang 测试桩' }, () => {
+    const dir = tempDir(null, 'beiming-eval-media-timeout-');
+    try {
+      const hangPid = path.join(dir, 'hang.pid');
+      const fakeHang = path.join(dir, 'fake-ffmpeg-hang.mjs');
+      fs.writeFileSync(fakeHang, [
+        '#!/usr/bin/env node',
+        "import fs from 'node:fs';",
+        `fs.writeFileSync(${JSON.stringify(hangPid)}, String(process.pid));`,
+        'setInterval(() => {}, 1000);',
+      ].join('\n'));
+      fs.chmodSync(fakeHang, 0o755);
+      const timeoutRun = spawnSync(process.execPath, [
+        '--input-type=module', '-e',
+        `import fs from 'node:fs';
+         import { readImageRGB } from ${JSON.stringify(MEDIA_URL)};
+         let killedByFallback = false;
+         const fallback = setTimeout(() => {
+           killedByFallback = true;
+           try { process.kill(Number(fs.readFileSync(${JSON.stringify(hangPid)}, 'utf8')), 'SIGKILL'); } catch {}
+         }, 800);
+         try {
+           await readImageRGB('dummy.png', { width: 2, height: 2, timeoutMs: 120 });
+           process.stdout.write(JSON.stringify({ rejected: false, killedByFallback }));
+         } catch (e) {
+           clearTimeout(fallback);
+           process.stdout.write(JSON.stringify({ rejected: true, killedByFallback, message: e.message }));
+         }`,
+      ], { encoding: 'utf8', env: { ...process.env, FFMPEG: fakeHang }, timeout: 10000 });
+      assert.equal(timeoutRun.status, 0, timeoutRun.stderr);
+      const tRes = JSON.parse(timeoutRun.stdout);
+      assert.equal(tRes.rejected, true);
+      assert.equal(tRes.killedByFallback, false, 'readImageRGB 应按 timeoutMs 自行超时终止');
+      assert.match(tRes.message, /超时/);
+      if (fs.existsSync(hangPid)) {
+        const pid = Number(fs.readFileSync(hangPid, 'utf8'));
+        assert.throws(() => process.kill(pid, 0), /ESRCH/, '超时后不应残留 ffmpeg 进程');
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('readFrameRGB / readImageRGB 子进程登记到 exec.mjs，killAll() 可直接清理', { skip: process.platform === 'win32' && 'POSIX shebang 测试桩' }, () => {
+    const dir = tempDir(null, 'beiming-eval-media-kill-');
+    try {
+      const killPid = path.join(dir, 'kill.pid');
+      const fakeKill = path.join(dir, 'fake-ffmpeg-kill.mjs');
+      fs.writeFileSync(fakeKill, [
+        '#!/usr/bin/env node',
+        "import fs from 'node:fs';",
+        `fs.writeFileSync(${JSON.stringify(killPid)}, String(process.pid));`,
+        'setInterval(() => {}, 1000);',
+      ].join('\n'));
+      fs.chmodSync(fakeKill, 0o755);
+      const killRun = spawnSync(process.execPath, [
+        '--input-type=module', '-e',
+        `import fs from 'node:fs';
+         import { readFrameRGB } from ${JSON.stringify(MEDIA_URL)};
+         import { killAll } from ${JSON.stringify(EXEC_URL)};
+         let settled = false;
+         const p = readFrameRGB('dummy.mp4', 0, { width: 2, height: 2, timeoutMs: 30000 })
+           .then(() => { settled = true; }, () => { settled = true; });
+         for (let i = 0; i < 200 && !fs.existsSync(${JSON.stringify(killPid)}); i++) await new Promise(r => setTimeout(r, 15));
+         const pid = Number(fs.readFileSync(${JSON.stringify(killPid)}, 'utf8'));
+         killAll();
+         for (let i = 0; i < 40 && !settled; i++) await new Promise(r => setTimeout(r, 20));
+         let alive = true;
+         try { process.kill(pid, 0); } catch { alive = false; }
+         if (alive) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+         await p;
+         process.stdout.write(JSON.stringify({ alive }));`,
+      ], { encoding: 'utf8', env: { ...process.env, FFMPEG: fakeKill }, timeout: 10000 });
+      assert.equal(killRun.status, 0, killRun.stderr);
+      const kRes = JSON.parse(killRun.stdout);
+      assert.equal(kRes.alive, false, 'killAll() 应立即终止 decodeBinary 子进程');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

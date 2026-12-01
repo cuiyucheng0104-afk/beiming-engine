@@ -98,8 +98,9 @@ def build(ctx):
     m = bpy.data.materials.new('waves')
     m.use_nodes = True
     bsdf = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
-    wave = m.node_tree.nodes.new('ShaderNodeTexWave')
-    m.node_tree.links.new(wave.outputs['Fac'], bsdf.inputs['Roughness'])
+    attr = m.node_tree.nodes.new('ShaderNodeAttribute')
+    attr.attribute_name = 'a'
+    m.node_tree.links.new(attr.outputs['Fac'], bsdf.inputs['Roughness'])
     cube.data.materials.append(m)
     return {'entities': [{'name': 'cube', 'class': 'part', 'objects': [cube]}]}
 `;
@@ -132,7 +133,7 @@ test('节点图导出：噪声、色带、凹凸写成 graph，旧链照旧写 p
     const waves = { ...shot, id: 'waves', entry: 'waves.py' };
     const bad = await src.open({ film: 'graph', output: { size: [160, 90], fps: '24/1' }, shot: waves }, { lock: null, tier: 'final', filmDir: root, workspace: root });
     await assert.rejects(bad.exportScenePack({ frames: [0], outDir: join(root, 'waves') }),
-      (e) => e.code === 'contract.unsupported-input' && /材质 waves 的节点 Wave Texture：wave_texture 登记为不支持/.test(e.message));
+      (e) => e.code === 'contract.unsupported-input' && /材质 waves 的节点 Attribute：attribute 登记为不支持/.test(e.message));
     await bad.close();
   } finally {
     await src.stop();
@@ -281,7 +282,7 @@ test('实渲对照：Cycles 与核心对同一棵节点树渲出的漫反射颜�
     assert.ok(row.color.meanAbs < COLOR, `${row.case} 的颜色差 ${row.color.meanAbs}`);
     assert.ok(row.normal.meanAbs < (NORMAL[row.case] ?? 0.01), `${row.case} 的法线差 ${row.normal.meanAbs}`);
   }
-  assert.deepEqual(results.map((x) => x.case).sort(), ['a1', 'a2', 'b', 'b0', 'c', 'c0', 'cal', 'd1', 'd2', 'd3', 'e', 'f', 'g', 'h']);
+  assert.deepEqual(results.map((x) => x.case).sort(), ['a1', 'a2', 'b', 'b0', 'c', 'c0', 'cal', 'd1', 'd2', 'd3', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm']);
 });
 
 const DEFAULT_PRINCIPLED_ENTRY = `import bpy

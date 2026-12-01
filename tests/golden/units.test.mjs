@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { decodePNG, encodePNG, pixelSha256 } from '../../tools/baseline/lib/png.mjs';
+import { compareFrames } from '../../tools/baseline/lib/compare.mjs';
 import { compareImages, judge, diffHeatmap, downscale, contactSheet } from '../../tools/baseline/lib/metrics.mjs';
 import { validateSets, loadSets, setHash, expandSet, resolveTimes, frameId, frameFile } from '../../tools/baseline/lib/sets.mjs';
 import { backendOf, isSoftware, deviceSlug } from '../../tools/baseline/lib/platform.mjs';
@@ -489,4 +490,257 @@ test('确定性检查针对仓库根入口时静态扫描覆盖基准样片真�
       assert.ok(rep.scan.errors.some(e => e.file === 'films/beiming-10s/src/boot.js' && e.api === 'Math.random'), `${mode} 报告应列出 films/beiming-10s/src/boot.js`);
     }
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+test('静态扫描：正则内引号、模板插值内嵌花括号与字符串续行不漏报且行号对齐', async t => {
+  const scanSnippet = (name, src) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-scan-lex-'));
+    try {
+      fs.writeFileSync(path.join(tmp, name), src);
+      return scanFiles(tmp, [name], []);
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  };
+
+  await t.test('正则字面量内的引号与字符类不吞掉后续代码，除法与 JSX 闭合标签不误判为正则', () => {
+    const src = [
+      "const r1 = /don't/; const a = Math.random();",
+      'const r2 = /["\'`]/; const b = Date.now();',
+      "if (ok) /can't/.test(s); const c = performance.now();",
+      "const r3 = /[/']/; const d = new Date();",
+      'const div = shot.in / fps + (a + b) / 2 + x++ / 2 + Math.random() / 4;',
+    ].join('\n');
+    const r = scanSnippet('regex.js', src);
+    assert.deepEqual(r.findings.map(f => [f.line, f.api, f.allowed]), [
+      [1, 'Math.random', false],
+      [2, 'Date.now', false],
+      [3, 'performance.now', false],
+      [4, 'new Date', false],
+      [5, 'Math.random', false],
+    ]);
+    const rt = scanSnippet('view.tsx', 'export const v = () => <Foo>ok</Foo><Bar>{Math.random()}</Bar>;\n');
+    assert.deepEqual(rt.findings.map(f => [f.line, f.api, f.allowed]), [[1, 'Math.random', false]]);
+  });
+
+  await t.test('对象/函数/类表达式结尾花括号后的除法不误判为正则，语句块结尾花括号后的正则仍正确剥离', () => {
+    const src = [
+      'const scale = {valueOf() { return 1; }} / Math.random() / 2;',
+      'function f() { return { valueOf() { return 1; } } / Date.now() / 2; }',
+      'const q = ok ? { a: 1 } / performance.now() / 2 : { b: 2 } / Math.random() / 2;',
+      'const nested = { inner: { valueOf() { return 1; } } / Date.now() / 2 };',
+      'const tpl = `${{ valueOf() { return 1; } } / Math.random() / 2}`;',
+      'const fnDiv = function() { return 1; } / Math.random() / 2;',
+      'const clsDiv = class { static valueOf() { return 1; } } / Date.now() / 2;',
+      "if (ok) { foo(); } /don't/.test(s); const a = Math.random();",
+      "{ foo(); } /can't/.test(s); const b = Date.now();",
+      "function decl() { return 1; } /won't/.test(s); const c = performance.now();",
+      'const arrow = () => { return 1; }',
+      "/ain't/.test(s); const d = new Date();",
+      "try { a(); } catch { b(); } /isn't/.test(s); const e = Math.random();",
+      "const fnLabel = function() { label: {} /don't/.test(s); return Math.random(); };",
+      "const objMethodLabel = { m() { label: {} /can't/.test(s); return Date.now(); } } / performance.now() / 2;",
+      'const clsFnExt = class extends function () {} {} / Math.random() / 2;',
+      'class extends function () {} {} / Math.random() / 2;',
+      'const clsClsExt = class extends class {} {} / Date.now() / 2;',
+      "class DeclFnExt extends function () {} {} /won't/.test(s); const afterDecl = Math.random();",
+    ].join('\n');
+    const r = scanSnippet('brace-div-regex.js', src);
+    assert.deepEqual(r.findings.map(f => [f.line, f.api, f.allowed]), [
+      [1, 'Math.random', false],
+      [2, 'Date.now', false],
+      [3, 'Math.random', false],
+      [3, 'performance.now', false],
+      [4, 'Date.now', false],
+      [5, 'Math.random', false],
+      [6, 'Math.random', false],
+      [7, 'Date.now', false],
+      [8, 'Math.random', false],
+      [9, 'Date.now', false],
+      [10, 'performance.now', false],
+      [12, 'new Date', false],
+      [13, 'Math.random', false],
+      [14, 'Math.random', false],
+      [15, 'Date.now', false],
+      [15, 'performance.now', false],
+      [16, 'Math.random', false],
+      [17, 'Math.random', false],
+      [18, 'Date.now', false],
+      [19, 'Math.random', false],
+    ]);
+  });
+
+  await t.test('模板插值内嵌字符串、注释、正则与嵌套模板中的花括号不提前闭合', () => {
+    const src = [
+      'const t1 = `${"}" + Math.random()}`;',
+      'const t2 = `${"{" + Date.now()}`;',
+      'const t3 = `${/* } */ performance.now()}`;',
+      'const t4 = `${/}/.test(s) ? Math.random() : 0}`;',
+      'const t5 = `${`${"}"}` + Math.random()}`;',
+      'const t6 = `${({ a: 1 }).a + Date.now()}`;',
+    ].join('\n');
+    const r = scanSnippet('tpl.js', src);
+    assert.deepEqual(r.findings.map(f => [f.line, f.api, f.allowed]), [
+      [1, 'Math.random', false],
+      [2, 'Date.now', false],
+      [3, 'performance.now', false],
+      [4, 'Math.random', false],
+      [5, 'Math.random', false],
+      [6, 'Date.now', false],
+    ]);
+    const rOpen = scanSnippet('tpl-open.js', 'const t = `${"{" + Date.now()}`;\nconst x = Math.random();\n');
+    assert.deepEqual(rOpen.findings.map(f => [f.line, f.api, f.allowed]), [
+      [1, 'Date.now', false],
+      [2, 'Math.random', false],
+    ]);
+  });
+
+  await t.test('字符串续行（LF 与 CRLF）保留换行，不使后续行号与行内豁免错位', () => {
+    const src = [
+      'const cont = "a\\',
+      'b";',
+      'const okLine = performance.now(); // determinism-ok: 计时',
+      'const sep = 1;',
+      'const badLine = Math.random();',
+    ].join('\n');
+    assert.equal(stripCode(src).split('\n').length, 5, 'LF 续行后行数必须保持为 5');
+    const r = scanSnippet('lf.js', src);
+    assert.deepEqual(r.findings.map(f => [f.line, f.api, f.allowed]), [
+      [3, 'performance.now', true],
+      [5, 'Math.random', false],
+    ]);
+
+    const crlf = 'const s = "a\\\r\nb";\r\nconst t = performance.now(); // determinism-ok: 计时\r\nconst sep = 1;\r\nconst e = Math.random();\r\n';
+    assert.equal(stripCode(crlf).split('\n').length, crlf.split('\n').length, 'CRLF 续行后行数必须保持一致');
+    const rc = scanSnippet('crlf.js', crlf);
+    assert.deepEqual(rc.findings.map(f => [f.line, f.api, f.allowed]), [
+      [3, 'performance.now', true],
+      [5, 'Math.random', false],
+    ]);
+  });
+});
+
+test('帧比对：差异热图相对路径 row.diff 始终使用 POSIX 斜杠（不受系统分隔符影响）', t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-cmp-posix-'));
+  try {
+    const refDir = path.join(tmp, 'ref'), curDir = path.join(tmp, 'cur'), outDir = path.join(tmp, 'out');
+    fs.mkdirSync(path.join(refDir, 'frames'), { recursive: true });
+    fs.mkdirSync(path.join(curDir, 'frames'), { recursive: true });
+    const a = img(8, 8, () => [10, 20, 30]);
+    const b = img(8, 8, () => [200, 20, 30]);
+    fs.writeFileSync(path.join(refDir, 'frames', 'f0.png'), encodePNG(a));
+    fs.writeFileSync(path.join(curDir, 'frames', 'f0.png'), encodePNG(b));
+
+    const origJoin = path.join;
+    t.mock.method(path, 'join', (...parts) => (parts[0] === 'diff' ? path.win32.join(...parts) : origJoin(...parts)));
+
+    const res = compareFrames({
+      ref: { dir: refDir, frames: [{ id: 'f0', width: 8, height: 8, pixelSha256: pixelSha256(a), file: 'frames/f0.png' }] },
+      cur: { dir: curDir, frames: [{ id: 'f0', width: 8, height: 8, pixelSha256: pixelSha256(b), file: 'frames/f0.png' }] },
+      tolerance: { maxFracAbove1: 0 },
+      strict: true,
+      outDir,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.frames[0].diff, 'diff/f0.png');
+    assert.ok(!res.frames[0].diff.includes('\\'));
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('确定性检查离屏路径：平台键规范化、完整 RGBA 判定（透明黑与不透明黑必判不一致）且差图路径为 POSIX 风格', async t => {
+  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-det-offscreen-align-')));
+  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+
+  for (const p of ['tools/baseline', 'tools/lib']) {
+    fs.cpSync(path.join(ROOT, p), path.join(d, p), { recursive: true });
+  }
+  fs.writeFileSync(path.join(d, 'package.json'), JSON.stringify({ name: 'det-offscreen-align', private: true, type: 'module', version: '0.0.0' }));
+  fs.writeFileSync(path.join(d, 'tools/baseline/determinism-allow.json'), JSON.stringify({ allow: [] }));
+  fs.writeFileSync(path.join(d, 'offscreen.mjs'), 'export const dur = 1;\n');
+
+  // 桩：模拟 win32 平台、带空格与标点的适配器名、以及 Windows 分隔符下的 path.join('diff', ...)
+  fs.mkdirSync(path.join(d, 'engine/offscreen'), { recursive: true });
+  fs.writeFileSync(path.join(d, 'engine/offscreen/load.mjs'), [
+    "import path from 'node:path';",
+    'export async function loadGpu() {',
+    "  Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });",
+    '  const origJoin = path.join;',
+    "  path.join = (...parts) => (parts[0] === 'diff' ? path.win32.join(...parts) : origJoin(...parts));",
+    '  return {};',
+    '}',
+  ].join('\n') + '\n');
+  fs.writeFileSync(path.join(d, 'engine/offscreen/host.mjs'), [
+    'let hostSeq = 0;',
+    'export async function createHost({ width, height, query = "" }) {',
+    '  const hid = ++hostSeq;',
+    '  return {',
+    "    device: { adapterInfo: { vendor: 'NVIDIA Corporation', architecture: 'Ada (Lovelace)', description: 'RTX Stub' } },",
+    '    load: async () => ({ dur: 1 }),',
+    '    renderFrame: async (_w, f) => {',
+    '      const px = new Uint8Array(width * height * 4);',
+    '      for (let i = 0; i < width * height; i++) {',
+    "        if (query === 'mode=alpha') {",
+    '          // 新宿主单帧为全透明黑 [0,0,0,0]，顺序渲染为不透明黑 [0,0,0,255]',
+    '          px[i * 4] = 0; px[i * 4 + 1] = 0; px[i * 4 + 2] = 0; px[i * 4 + 3] = hid <= 3 ? 0 : 255;',
+    '          continue;',
+    '        }',
+    '        let r = 80 + f * 10;',
+    '        let a = 255;',
+    "        if (query === 'mode=rgb' && hid <= 3 && f === 1) r = 240;",
+    '        px[i * 4] = r; px[i * 4 + 1] = 100; px[i * 4 + 2] = 120; px[i * 4 + 3] = a;',
+    '      }',
+    '      return px;',
+    '    },',
+    '    dispose() {},',
+    '  };',
+    '}',
+  ].join('\n') + '\n');
+  fs.writeFileSync(path.join(d, 'engine/offscreen/frames.mjs'), [
+    'export async function renderFrames({ host, work, from, to, onFrame }) {',
+    '  for (let f = from; f < to; f++) onFrame(f, await host.renderFrame(work, f));',
+    '}',
+  ].join('\n') + '\n');
+
+  const det = path.join(d, 'tools/baseline/determinism.mjs');
+  const runDet = (query, sub) => spawnSync(
+    process.execPath,
+    [det, '.', '--frames', '0,1', '--size', '16x16', '--renderer', 'offscreen', '--query', query, '--no-scan', '--gpu', 'any', '--out', path.join(d, 'out', sub), '--json'],
+    { cwd: d, encoding: 'utf8', timeout: 60000 },
+  );
+
+  await t.test('平台键使用 osKey 且 vendor 与 device 统一 slug 化', () => {
+    const r = runDet('mode=same', 'same');
+    assert.equal(r.status, 0, r.stderr);
+    const rep = JSON.parse(fs.readFileSync(path.join(d, JSON.parse(r.stdout).runJson), 'utf8'));
+    assert.equal(rep.platformKey, 'offscreen-win-nvidia-corporation');
+    assert.equal(rep.device, 'nvidia-corporation-ada-lovelace');
+  });
+
+  await t.test('全透明黑与不透明黑（仅 alpha 不同）必须判不一致，产出非零差值统计与差异热图', () => {
+    const r = runDet('mode=alpha', 'alpha');
+    assert.equal(r.status, 4, `透明黑与不透明黑必须判不一致（退出 4），实际退出 ${r.status}：${r.stderr}`);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.error.code, 'contract.nondeterministic');
+    const rep = JSON.parse(fs.readFileSync(path.join(d, j.runJson), 'utf8'));
+    assert.ok(rep.rows.every(row => row.status === 'differs'));
+    const badRow = rep.rows.find(row => row.f === 1);
+    assert.notEqual(badRow.hashes.fresh, badRow.hashes.sequential);
+    assert.equal(badRow.stats.identical, false);
+    assert.equal(badRow.stats.maxDiff, 255);
+    assert.equal(badRow.stats.alphaMaxDiff, 255);
+    assert.equal(badRow.diff, 'diff/f00001-fresh-vs-sequential.png');
+    assert.ok(!badRow.diff.includes('\\'));
+    const heat = decodePNG(fs.readFileSync(path.join(d, 'out/alpha', badRow.diff)));
+    assert.ok(heat.rgb.some(v => v > 0), '仅 alpha 差异时热图应明确标出差异像素');
+  });
+
+  await t.test('RGB 差异时退出 4，stats 与差异热图一致且 row.diff 为 POSIX 斜杠', () => {
+    const r = runDet('mode=rgb', 'rgb');
+    assert.equal(r.status, 4, `RGB 差异时应退出 4，实际退出 ${r.status}：${r.stderr}`);
+    const rep = JSON.parse(fs.readFileSync(path.join(d, JSON.parse(r.stdout).runJson), 'utf8'));
+    const badRow = rep.rows.find(row => row.f === 1);
+    assert.equal(badRow.status, 'differs');
+    assert.equal(badRow.stats.identical, false);
+    assert.ok(badRow.stats.maxDiff > 0);
+    assert.equal(badRow.diff, 'diff/f00001-fresh-vs-sequential.png');
+    assert.ok(!badRow.diff.includes('\\'));
+  });
 });

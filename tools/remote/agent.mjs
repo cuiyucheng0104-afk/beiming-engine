@@ -312,6 +312,11 @@ function finalEnvelope(text, { code, exitKnown } = {}) {
   }
   return null;
 }
+// 命令信封里的用量：仓库命令行（tools/lib 的 C2 信封）把它放在 data.cost；直接写在顶层 cost 的也认
+function envelopeCost(envelope) {
+  const cost = envelope?.cost ?? envelope?.data?.cost;
+  return cost && typeof cost === 'object' && !Array.isArray(cost) ? cost : null;
+}
 // 能证明「用量完整」的 cost：普通对象，且显卡秒已知（gpuSeconds 是不小于 0 的有限数，或有逐帧耗时）。空对象不算。
 const usableCost = cost => cost !== null && typeof cost === 'object' && !Array.isArray(cost) &&
   ((typeof cost.gpuSeconds === 'number' && Number.isFinite(cost.gpuSeconds) && cost.gpuSeconds >= 0) || (Array.isArray(cost.frameMetas) && cost.frameMetas.length > 0));
@@ -465,12 +470,12 @@ async function opRun() {
     envelope: envelope ? {
       ok: envelope.ok, exitCode: envelope.exitCode, command: envelope.command, error: envelope.error, outputs: envelope.outputs, runJson: envelope.runJson,
       // 作业自己回报的用量（显卡秒、分档 token 等）原样带回，由控制机一侧按账本口径清洗
-      ...(envelope.cost && typeof envelope.cost === 'object' && !Array.isArray(envelope.cost) && { cost: envelope.cost }),
+      ...(envelopeCost(envelope) && { cost: envelopeCost(envelope) }),
     } : null,
     files, timing, finishedAt: new Date().toISOString(),
     // 本次作业起的进程清没清空（tree：整棵树能不能确认）；没清空时可能还在消耗没记进来的显卡时间
     cleanup: r.cleanup, tree: r.tree,
-    ...usageVerdict({ aborted, run: r, cost: envelope?.cost }),
+    ...usageVerdict({ aborted, run: r, cost: envelopeCost(envelope) }),
   };
   const manifestPath = path.join(D.runs, `${runId}.json`);
   if (aborted) {
@@ -549,6 +554,8 @@ else if (op === 'record') {
     fs.renameSync(`${file}.tmp`, file);
     fs.rmSync(path.join(D.runs, `${req.runId}.tree-empty`), { force: true });
   }
-  done(0, { record });
+  // 运行目录还在（产物没取回就被中断时保留着）：交回它的位置，控制机据此补取产物
+  const runDir = path.join(D.runs, req.runId);
+  done(0, { record, runDir: fs.existsSync(runDir) ? runDir : null });
 }
 else die(2, 'usage', `不认识的操作：${op}`, '可选：hello、prepare、run、cleanup、record');

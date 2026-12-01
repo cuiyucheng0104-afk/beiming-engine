@@ -437,8 +437,8 @@ test('远端命令留下另开进程组、拿着输出管道的后代：代理�
 });
 
 // 起一个远端命令、等它开跑、读到开跑告知；返回子进程句柄与输出
-async function startRun(m, command, { args = local(m), extra = [] } = {}) {
-  const child = spawn(process.execPath, [path.join(m.repo, 'tools/remote/cli.mjs'), 'run', ...args, '--no-setup', ...extra, '--json', '--', 'node', '-e', command], { cwd: m.repo, stdio: ['ignore', 'pipe', 'pipe'] });
+async function startRun(m, command, { args = local(m), extra = [], env = process.env } = {}) {
+  const child = spawn(process.execPath, [path.join(m.repo, 'tools/remote/cli.mjs'), 'run', ...args, '--no-setup', ...extra, '--json', '--', 'node', '-e', command], { cwd: m.repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const io = { out: '', err: '' };
   child.stdout.on('data', d => { io.out += d; });
   child.stderr.on('data', d => { io.err += d; });
@@ -769,5 +769,248 @@ test('端到端：远端命令没有任何产物也照常成功（本机的取�
     const done = await queue.runJob(job.id);
     assert.equal(done.status, 'succeeded', String(done.error));
     assert.deepEqual(done.result.outputs, []);
+  } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
+});
+
+test('仓库命令行把用量放在信封 data.cost 里：运行记录照样带上，能证明用量完整', () => {
+  const m = miniRepo();
+  try {
+    const cmd = `console.log(JSON.stringify({schemaVersion:1,ok:false,exitCode:3,command:'film build',error:{code:'x',message:'x',hint:null},outputs:[],runJson:null,warnings:[],data:{cost:${JSON.stringify({ gpuSeconds: 12, renderedFrames: 3 })}}},null,2));process.exitCode=3;`;
+    const r = cli(m, ['run', ...local(m), '--no-setup', '--json', '--', 'node', '-e', cmd]);
+    assert.equal(r.status, 3, r.stderr);
+    const record = JSON.parse(fs.readFileSync(path.join(m.repo, JSON.parse(r.stdout).runJson), 'utf8'));
+    assert.deepEqual(record.envelope.cost, { gpuSeconds: 12, renderedFrames: 3 });
+    assert.deepEqual(record.usageGaps, gapsHere([]), '非零退出但交回了能用的用量：完整');
+  } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
+});
+
+test('远端命令已经跑完、还没轮到清理时被中断：照样清掉远端这次的工作树，用量照常带回', { skip: process.platform === 'win32' && 'Windows 上无法用信号模拟 Ctrl+C' }, async () => {
+  const m = miniRepo();
+  const doneFile = path.join(m.base, 'command-done');
+  // 机器档案里的 node 换成一个包装：run 这一步代理跑完之后再拖 5 秒才断开，中断落在「跑完、还没清理」之间
+  const wrapper = path.join(m.base, 'late-node.sh');
+  fs.writeFileSync(wrapper, `#!/bin/sh\nif [ "$2" = run ]; then ${JSON.stringify(process.execPath)} "$@"; c=$?; sleep 5; exit $c; fi\nexec ${JSON.stringify(process.execPath)} "$@"\n`, { mode: 0o755 });
+  const machines = path.join(m.base, 'machines.json');
+  fs.writeFileSync(machines, JSON.stringify({ machines: { late: { transport: 'local', root: m.remote, node: wrapper } } }));
+  try {
+    const cmd = `require('fs').writeFileSync(${JSON.stringify(doneFile)}, '1');console.log(JSON.stringify({ok:true,exitCode:0,command:'t',error:null,outputs:[],runJson:null,warnings:[],cost:${JSON.stringify(SPENT)}}))`;
+    const run = await startRun(m, cmd, { args: ['late', '--machines', machines] });
+    await waitFor(() => fs.existsSync(doneFile) && run.started());
+    await new Promise(r => setTimeout(r, 1000));
+    run.child.kill('SIGINT');
+    assert.equal(await run.closed, 130);
+    const env = JSON.parse(run.io.out);
+    const record = JSON.parse(fs.readFileSync(path.join(m.repo, env.runJson), 'utf8'));
+    assert.deepEqual(record.envelope.cost, SPENT);
+    assert.equal(fs.existsSync(path.join(m.remote, 'runs', run.started().remote.runId)), false, '远端工作树留在了工作站上');
+  } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
+});
+
+test('远端成功出片、产物还没取回时被中断：远端产物原样保留，本机没有半个文件；之后 fetch 取回并全部核对通过；产物被改过时取回失败、不留文件', { skip: process.platform === 'win32' && 'Windows 上无法用信号模拟 Ctrl+C' }, async () => {
+  const m = miniRepo();
+  const doneFile = path.join(m.base, 'command-done');
+  const wrapper = path.join(m.base, 'late-node.sh');
+  fs.writeFileSync(wrapper, `#!/bin/sh\nif [ "$2" = run ]; then ${JSON.stringify(process.execPath)} "$@"; c=$?; sleep 5; exit $c; fi\nexec ${JSON.stringify(process.execPath)} "$@"\n`, { mode: 0o755 });
+  const machines = path.join(m.base, 'machines.json');
+  fs.writeFileSync(machines, JSON.stringify({ machines: { late: { transport: 'local', root: m.remote, node: wrapper } } }));
+  try {
+    const cmd = "const fs=require('fs');fs.mkdirSync('out/big',{recursive:true});for(let i=0;i<4;i++)fs.writeFileSync('out/big/f'+i+'.bin',Buffer.alloc(1<<20,i+1));" +
+      `fs.writeFileSync(${JSON.stringify(doneFile)},'1');console.log(JSON.stringify({ok:true,exitCode:0,command:'t',error:null,outputs:[],runJson:null,warnings:[],cost:${JSON.stringify(SPENT)}}))`;
+    const run = await startRun(m, cmd, { args: ['late', '--machines', machines], extra: ['--fetch', 'out/big'] });
+    await waitFor(() => fs.existsSync(doneFile) && run.started());
+    await new Promise(r => setTimeout(r, 1000));
+    run.child.kill('SIGINT');
+    assert.equal(await run.closed, 130);
+    const runId = run.started().remote.runId;
+    const env = JSON.parse(run.io.out);
+    assert.equal(env.remote.kept, true, '产物没取回，远端应保留');
+    const remoteRun = path.join(m.remote, 'runs', runId);
+    assert.deepEqual(fs.readdirSync(path.join(remoteRun, 'out/big')).sort(), ['f0.bin', 'f1.bin', 'f2.bin', 'f3.bin'], '远端产物被删了');
+    const dest = path.join(m.repo, 'out/remote/late', runId);
+    const localFiles = fs.existsSync(dest) ? fs.readdirSync(dest, { recursive: true }).map(String) : [];
+    assert.ok(!localFiles.some(f => f.endsWith('.part')), `本机留了半个文件：${localFiles}`);
+    // 之后重新取回：全部取到、逐个核对通过
+    const got = cli(m, ['fetch', 'late', '--machines', machines, '--run', runId, '--json']);
+    assert.equal(got.status, 0, got.stderr);
+    const fetched = JSON.parse(got.stdout).outputs.filter(o => o.kind === 'remote-output');
+    assert.equal(fetched.length, 4);
+    for (const o of fetched) assert.equal(sha(path.join(m.repo, o.path)), o.sha256);
+    // 再来一次：本机删掉一个、远端改掉一个——核对不过，正式文件名上不出现它，也不留 .part
+    fs.rmSync(path.join(dest, 'out/big/f2.bin'));
+    fs.writeFileSync(path.join(remoteRun, 'out/big/f2.bin'), 'tampered');
+    const bad = cli(m, ['fetch', 'late', '--machines', machines, '--run', runId, '--json']);
+    assert.equal(bad.status, 1, bad.stderr);
+    assert.equal(JSON.parse(bad.stdout).error.code, 'fetch-mismatch');
+    assert.equal(fs.existsSync(path.join(dest, 'out/big/f2.bin')), false);
+    assert.equal(fs.existsSync(path.join(dest, 'out/big/f2.bin.part')), false);
+  } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
+});
+
+// ── 取回的核对、临时文件与落盘顺序 ──
+// 假 ssh / scp：远端就是本机目录。假 ssh 把命令串交给本机 sh；假 scp 去掉「fake:」前缀后在本机复制。
+// hook 是插在复制之前的一段 sh（可用 $from、$to），按源路径让这次传输失败，或写一半后挂住
+function fakeSshMachine(m, hook = '') {
+  const bin = path.join(m.base, 'fake-bin');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, 'ssh'), '#!/bin/sh\nwhile [ "$1" = -o ]; do shift 2; done\nshift\nexec /bin/sh -c "$1"\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'scp'), `#!/bin/sh\nfor a in "$@"; do from=$to; to=$a; done\nfrom=\${from#fake:}; to=\${to#fake:}\n${hook}\nmkdir -p "$(dirname "$to")" && exec cp "$from" "$to"\n`, { mode: 0o755 });
+  const machines = path.join(m.base, 'machines.json');
+  fs.writeFileSync(machines, JSON.stringify({ machines: { fake: { ssh: 'fake', shell: 'posix', root: m.remote, node: process.execPath } } }));
+  return { args: ['fake', '--machines', machines], env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` } };
+}
+// 像传到一半的 scp：先往目标写 100 字节、留下标记，等放行文件出现（最多 60 秒）才以失败退出
+const scpHang = (marker, release) => `head -c 100 "$from" > "$to"; : > ${JSON.stringify(marker)}; i=0; while [ ! -e ${JSON.stringify(release)} ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; exit 1`;
+const costEnvelope = `console.log(JSON.stringify({ok:true,exitCode:0,command:'t',error:null,outputs:[],runJson:null,warnings:[],cost:${JSON.stringify(SPENT)}}))`;
+const relUnder = (root, p) => path.relative(root, p).split(path.sep).join('/');
+
+test('取回中途被中断：内容相同的 a/master.mp4 已取回、根目录 master.mp4 的 scp 已开始写入时，按完整相对路径核对，远端产物原样保留，本机不留半个文件', { skip: process.platform === 'win32' && 'Windows 上无法用信号模拟 Ctrl+C' }, async () => {
+  const m = miniRepo();
+  const marker = path.join(m.base, 'scp-started');
+  const release = path.join(m.base, 'scp-release');
+  try {
+    const fk = fakeSshMachine(m, `case "$from" in */a/master.mp4) ;; */master.mp4) ${scpHang(marker, release)};; esac`);
+    const cmd = "const fs=require('fs');fs.mkdirSync('a',{recursive:true});fs.writeFileSync('a/master.mp4',Buffer.alloc(4096,7));fs.writeFileSync('master.mp4',Buffer.alloc(4096,7));" + costEnvelope;
+    const run = await startRun(m, cmd, { args: fk.args, extra: ['--fetch', 'a/master.mp4', '--fetch', 'master.mp4'], env: fk.env });
+    await waitFor(() => fs.existsSync(marker) && run.started());
+    run.child.kill('SIGINT');
+    assert.equal(await run.closed, 130);
+    const runId = run.started().remote.runId;
+    const env = JSON.parse(run.io.out);
+    assert.equal(env.remote.kept, true, '根目录的 master.mp4 没取回，远端应保留');
+    assert.ok(fs.existsSync(path.join(m.remote, 'runs', runId, 'master.mp4')), '还没取回的远端产物被删了');
+    const dest = path.join(m.repo, 'out/remote/fake', runId);
+    assert.equal(fs.existsSync(path.join(dest, 'master.mp4')), false);
+    assert.deepEqual(fs.readdirSync(dest, { recursive: true }).map(String).filter(f => f.endsWith('.part')), [], '本机留了半个文件');
+    assert.deepEqual(env.outputs.filter(o => o.kind === 'remote-output').map(o => relUnder(dest, path.join(m.repo, o.path))), ['a/master.mp4']);
+  } finally {
+    fs.writeFileSync(release, '');
+    fs.rmSync(m.base, { recursive: true, force: true });
+  }
+});
+
+test('取回用的临时文件：目标目录里已有同名的 .part 文件时，无论传输失败还是成功都不占用、不删除它，也不留下本次的临时文件', { skip: process.platform === 'win32' && '假 ssh / scp 用 sh 脚本' }, () => {
+  const m = miniRepo();
+  const mode = path.join(m.base, 'scp-mode');
+  try {
+    const dest = path.join(m.base, 'dest');
+    fs.mkdirSync(path.join(dest, 'out'), { recursive: true });
+    const theirs = path.join(dest, 'out', 'm.bin.part');
+    fs.writeFileSync(theirs, '别人的文件');
+    const fk = fakeSshMachine(m, `if [ -e ${JSON.stringify(mode)} ]; then case "$from" in */out/m.bin) exit 1;; esac; fi`);
+    const cmd = "const fs=require('fs');fs.mkdirSync('out',{recursive:true});fs.writeFileSync('out/m.bin',Buffer.alloc(5000,3));" + costEnvelope;
+    // 传输失败：原有的 m.bin.part 原封不动，本次建的临时文件已清掉
+    fs.writeFileSync(mode, 'fail');
+    const failed = cli(m, ['run', ...fk.args, '--no-setup', '--dest', dest, '--fetch', 'out/m.bin', '--json', '--', 'node', '-e', cmd], { env: fk.env });
+    assert.equal(failed.status, 1, failed.stderr);
+    assert.equal(fs.existsSync(path.join(dest, 'out', 'm.bin')), false);
+    assert.equal(fs.existsSync(theirs) && fs.readFileSync(theirs, 'utf8'), '别人的文件', '传输失败时删掉了已有的 m.bin.part');
+    assert.deepEqual(fs.readdirSync(path.join(dest, 'out')), ['m.bin.part'], '传输失败后留下了本次的临时文件');
+    // 传输成功：正式文件核对通过，原有的 m.bin.part 仍原封不动，不留本次的临时文件
+    fs.rmSync(mode);
+    const runId = JSON.parse(failed.stdout).remote.runId;
+    const ok = cli(m, ['fetch', ...fk.args, '--run', runId, '--json'], { env: fk.env });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.equal(sha(path.join(dest, 'out', 'm.bin')), createHash('sha256').update(Buffer.alloc(5000, 3)).digest('hex'));
+    assert.equal(fs.existsSync(theirs) && fs.readFileSync(theirs, 'utf8'), '别人的文件', '已有的 m.bin.part 被占用或删除了');
+    assert.deepEqual(fs.readdirSync(path.join(dest, 'out')).sort(), ['m.bin', 'm.bin.part'], '留下了本次的临时文件');
+  } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
+});
+
+test('补账取回：本机缺运行记录、工作站还留着产物时，先把带用量的运行记录原子写盘再取回；scp 失败或超窗终止时记录照样在且可结算', { skip: process.platform === 'win32' && '假 ssh / scp 用 sh 脚本' }, async () => {
+  const m = miniRepo();
+  const marker = path.join(m.base, 'scp-started');
+  const release = path.join(m.base, 'scp-release');
+  const mode = path.join(m.base, 'scp-mode');
+  try {
+    const fk = fakeSshMachine(m, `if [ -e ${JSON.stringify(mode)} ]; then case "$from" in */out/r.bin) if [ "$(cat ${JSON.stringify(mode)})" = fail ]; then exit 1; fi; ${scpHang(marker, release)};; esac; fi`);
+    const cmd = "const fs=require('fs');fs.mkdirSync('out',{recursive:true});fs.writeFileSync('out/r.bin',Buffer.alloc(3000,5));" + costEnvelope;
+    const r = cli(m, ['run', ...fk.args, '--no-setup', '--keep', '--fetch', 'out/r.bin', '--json', '--', 'node', '-e', cmd], { env: fk.env });
+    assert.equal(r.status, 0, r.stderr);
+    const runId = JSON.parse(r.stdout).remote.runId;
+    const recordFile = path.join(m.repo, JSON.parse(r.stdout).runJson);
+    const remoteRecordFile = path.join(m.remote, 'runs', `${runId}.json`);
+    const dest = path.join(m.repo, 'out/remote/fake', runId);
+    const reset = () => { fs.rmSync(recordFile, { force: true }); fs.rmSync(dest, { recursive: true, force: true }); fs.rmSync(marker, { force: true }); };
+    const fetchArgs = [path.join(m.repo, 'tools/remote/cli.mjs'), 'fetch', ...fk.args, '--run', runId, '--json'];
+    // scp 失败：运行记录（带用量）照样在盘上，核验清单里没有这个产物，取回报失败
+    reset();
+    fs.writeFileSync(mode, 'fail');
+    const failed = spawnSync(process.execPath, fetchArgs, { cwd: m.repo, env: fk.env, encoding: 'utf8', timeout: 120_000 });
+    assert.equal(failed.status, 1, failed.stderr);
+    assert.ok(fs.existsSync(recordFile), 'scp 失败时用量记录没有落盘');
+    const rec = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+    assert.deepEqual(rec.envelope.cost, SPENT);
+    assert.deepEqual(rec.fetched, []);
+    assert.equal(rec.fetchProblems.length, 1);
+    assert.equal(fs.existsSync(path.join(dest, 'out/r.bin')), false);
+    // 模拟自动补账（远端是完整用量记录，但 scp 失败）：recoverCost 照样拿回并结算用量
+    const remoteComplete = { ...JSON.parse(fs.readFileSync(remoteRecordFile, 'utf8')), usage: 'complete', usageGaps: [] };
+    fs.writeFileSync(remoteRecordFile, JSON.stringify(remoteComplete, null, 2) + '\n');
+    reset();
+    const handler = createRemoteJobHandler({ cliPath: path.join(m.repo, 'tools/remote/cli.mjs'), cwd: m.repo, env: fk.env, machinesFile: fk.args[2] });
+    const recovered = handler.recoverCost({ kind: 'remote-run-record', machine: 'fake', commit: m.head, runId, manifestPath: recordFile }, {});
+    assert.equal(recovered?.gpuSeconds, SPENT.gpuSeconds, 'scp 失败时自动补账也应拿到完整用量');
+    assert.equal(recovered?.tokensByTier?.sonnet, SPENT.tokensByTier.sonnet);
+    // scp 写到一半挂住并被补账窗口 SIGTERM 终止：盘上已有带用量的记录，且不留本次的临时文件
+    reset();
+    fs.writeFileSync(mode, 'hang');
+    const child = spawn(process.execPath, fetchArgs, { cwd: m.repo, env: fk.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    child.stdout.resume();
+    child.stderr.resume();
+    const closed = new Promise(res => child.on('close', res));
+    await waitFor(() => fs.existsSync(marker));
+    assert.ok(fs.existsSync(recordFile), 'scp 还在传时用量记录应已落盘');
+    assert.deepEqual(JSON.parse(fs.readFileSync(recordFile, 'utf8')).envelope.cost, SPENT);
+    const tTerm = Date.now();
+    child.kill('SIGTERM');
+    assert.equal(await closed, 143);
+    assert.ok(Date.now() - tTerm < 5000, 'scp 挂住时终止 fetch 不应长时间卡住');
+    assert.deepEqual(fs.existsSync(dest) ? fs.readdirSync(dest, { recursive: true }).map(String).filter(f => f.endsWith('.part')) : [], [], '终止 fetch 后留下了半个临时文件');
+    assert.deepEqual(JSON.parse(fs.readFileSync(recordFile, 'utf8')).envelope.cost, SPENT);
+    // 传输恢复：取回并补写核验清单
+    fs.rmSync(mode);
+    const ok = spawnSync(process.execPath, fetchArgs, { cwd: m.repo, env: fk.env, encoding: 'utf8', timeout: 120_000 });
+    assert.equal(ok.status, 0, ok.stderr);
+    const done = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+    assert.deepEqual(done.fetched.map(o => relUnder(dest, path.join(m.repo, o.path))), ['out/r.bin']);
+    assert.deepEqual(done.fetchProblems, []);
+    assert.deepEqual(done.envelope.cost, SPENT);
+  } finally {
+    fs.writeFileSync(release, '');
+    fs.rmSync(m.base, { recursive: true, force: true });
+  }
+});
+
+test('remote fetch：远端工作树已清理、本机产物被移走时，保留用量记录，outputs 只列本轮核对通过且在盘上的文件，以取回失败退出', () => {
+  const m = miniRepo();
+  try {
+    const r = cli(m, ['run', ...local(m), '--no-setup', '--fetch', 'out/a.txt', '--json', '--', 'node', '-e', WRITE]);
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    const recordFile = path.join(m.repo, j.runJson);
+    const remoteRecordFile = path.join(m.remote, 'runs', `${j.remote.runId}.json`);
+    // 显式标成完整用量，确保即使走「仅盘上缺件」触发路径也能检出缺件而不沿用旧 fetched
+    for (const p of [recordFile, remoteRecordFile]) {
+      const rec = JSON.parse(fs.readFileSync(p, 'utf8'));
+      fs.writeFileSync(p, JSON.stringify({ ...rec, usage: 'complete', usageGaps: [] }, null, 2) + '\n');
+    }
+    const before = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+    const gone = j.outputs.find(o => o.path.endsWith('out/a.txt'));
+    const kept = j.outputs.find(o => o.path.endsWith('sub/b.bin'));
+    fs.rmSync(path.join(m.repo, gone.path));
+    for (let round = 0; round < 2; round++) {
+      const f = cli(m, ['fetch', ...local(m), '--run', j.remote.runId, '--json']);
+      assert.equal(f.status, 1, f.stdout);
+      const fj = JSON.parse(f.stdout);
+      assert.equal(fj.error.code, 'fetch-mismatch');
+      assert.deepEqual(fj.outputs.filter(o => o.kind === 'remote-output').map(o => o.path), [kept.path]);
+      for (const o of fj.outputs) assert.equal(sha(path.join(m.repo, o.path)), o.sha256, `${o.path} 不在盘上或内容不符`);
+      const after = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+      assert.equal(after.runId, before.runId);
+      assert.equal(after.usage, 'complete', '已取回的完整用量记录应保留');
+      assert.deepEqual(after.envelope, before.envelope, '用量记录应保留');
+      assert.deepEqual(after.fetched.map(o => o.path), [kept.path]);
+      assert.equal(after.fetchProblems.length, 1);
+    }
   } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
 });

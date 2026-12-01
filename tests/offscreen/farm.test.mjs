@@ -4,10 +4,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, existsSync, readFileSync, copyFileSync, cpSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join, isAbsolute } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { planShards, runShards, shotSeams, checkPts, mergeAndVerify } from '../../tools/offscreen/farm.mjs';
 import { FFMPEG, FFPROBE, probe } from '../../engine/render/lib/ffmpeg.mjs';
 
@@ -343,4 +343,85 @@ test('P2 回归：缺 FFmpeg（子进程退出 3）时 farm 也退出 3，错误
     assert.match(e.error.code, /^env\./);
     assert.equal(existsSync(join(dir, 'o.mp4')), false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('--json 信封不泄漏本机绝对路径：outputs[0].path 为仓库相对路径，data.shards[].file 为切片文件名', { skip: !ffmpegOk && '没有 FFmpeg', timeout: 60000 }, t => {
+  const sb = realpathSync(tmp());
+  t.after(() => rmSync(sb, { recursive: true, force: true }));
+
+  mkdirSync(join(sb, 'tools/offscreen'), { recursive: true });
+  mkdirSync(join(sb, 'engine/offscreen'), { recursive: true });
+  mkdirSync(join(sb, 'engine/render/lib'), { recursive: true });
+  mkdirSync(join(sb, 'lab'), { recursive: true });
+  copyFileSync(join(ROOT, 'tools/offscreen/farm.mjs'), join(sb, 'tools/offscreen/farm.mjs'));
+  cpSync(join(ROOT, 'tools/lib'), join(sb, 'tools/lib'), { recursive: true });
+  copyFileSync(join(ROOT, 'package.json'), join(sb, 'package.json'));
+  writeFileSync(join(sb, 'lab/demo.mjs'), 'export function build() { return { render() {} }; }\n');
+
+  const realOffscreenCliUrl = pathToFileURL(join(ROOT, 'engine/offscreen/cli.mjs')).href;
+  const realEncodeUrl = pathToFileURL(join(ROOT, 'engine/offscreen/encode.mjs')).href;
+  const realChunksUrl = pathToFileURL(join(ROOT, 'engine/render/lib/chunks.mjs')).href;
+  const realFfmpegUrl = pathToFileURL(join(ROOT, 'engine/render/lib/ffmpeg.mjs')).href;
+  const realCliLibUrl = pathToFileURL(join(ROOT, 'tools/lib/cli.mjs')).href;
+
+  writeFileSync(join(sb, 'engine/offscreen/encode.mjs'), `export * from ${JSON.stringify(realEncodeUrl)};\n`);
+  writeFileSync(join(sb, 'engine/render/lib/chunks.mjs'), `export * from ${JSON.stringify(realChunksUrl)};\n`);
+  writeFileSync(join(sb, 'engine/render/lib/ffmpeg.mjs'), `export * from ${JSON.stringify(realFfmpegUrl)};\n`);
+  // 桩离屏 CLI：导入时复用 parseSize 并在沙盒根解析作品；作为子进程运行时用真实 FFmpeg 生成同参 BT.709 H.264 切片
+  writeFileSync(join(sb, 'engine/offscreen/cli.mjs'), `
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { parseSize } from ${JSON.stringify(realOffscreenCliUrl)};
+import { FFMPEG } from ${JSON.stringify(realFfmpegUrl)};
+import { isMain } from ${JSON.stringify(realCliLibUrl)};
+export { parseSize };
+export const resolveWork = w => path.resolve(${JSON.stringify(sb)}, w);
+
+if (isMain(import.meta.url)) {
+  const argv = process.argv.slice(2);
+  const get = flag => argv[argv.indexOf(flag) + 1];
+  const out = get('--out');
+  const [from, to] = get('--frames').split(':').map(Number);
+  const [w, h] = get('--size').split('x').map(Number);
+  const fps = Number(get('--fps'));
+  const gop = get('--gop');
+  const timescale = get('--timescale');
+  const count = to - from;
+  const r = spawnSync(FFMPEG(), [
+    '-y', '-v', 'error', '-f', 'lavfi', '-i', \`testsrc2=size=\${w}x\${h}:rate=\${fps}\`,
+    '-frames:v', String(count),
+    '-vf', 'setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709',
+    '-c:v', 'libx264', '-crf', '14', '-profile:v', 'high', '-g', gop, '-video_track_timescale', timescale,
+    '-pix_fmt', 'yuv420p', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+    out,
+  ], { encoding: 'utf8' });
+  if (r.status !== 0) { process.stderr.write(r.stderr); process.exit(1); }
+  const env = {
+    schemaVersion: 1, ok: true, exitCode: 0, command: 'offscreen', error: null, outputs: [], runJson: null, warnings: [],
+    data: {
+      frames: count, seconds: 0.1, renderFps: 100, encoder: 'x264', mode: 'pro', pixFmt: 'rgba', cq: null,
+      adapter: null, frameHashes: Array.from({ length: count }, (_, i) => String(from + i)),
+    },
+  };
+  process.stdout.write(JSON.stringify(env) + '\\n');
+}
+`);
+
+  const r = spawnSync(process.execPath, [
+    join(sb, 'tools/offscreen/farm.mjs'), 'render', 'lab/demo.mjs',
+    '--out', 'out/demo-farm.mp4', '--frames', '0:12', '--slots', '2', '--seams', '6',
+    '--size', '320x180', '--work-dir', 'out/shards', '--keep', '--json',
+  ], { cwd: sb, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(r.status, 0, `${r.stderr}\n${r.stdout}`);
+  const e = JSON.parse(r.stdout);
+  assert.equal(e.ok, true);
+  assert.equal(e.outputs[0].path, 'out/demo-farm.mp4', `outputs[0].path 应为仓库相对路径，收到 ${e.outputs[0].path}`);
+  assert.equal(isAbsolute(e.outputs[0].path), false);
+  assert.deepEqual(
+    e.data.shards.map(s => s.file),
+    ['shard-000000-000006.mp4', 'shard-000006-000012.mp4'],
+    `data.shards[].file 应为相对文件名而非本机绝对路径，收到 ${JSON.stringify(e.data.shards.map(s => s.file))}`,
+  );
+  assert.ok(e.data.shards.every(s => !isAbsolute(s.file)));
+  assert.ok(e.data.workDir.startsWith('out/shards/.offscreen-farm-') && !isAbsolute(e.data.workDir), `workDir 应为仓库相对路径：${e.data.workDir}`);
 });

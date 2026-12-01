@@ -106,11 +106,12 @@ export async function check({ names = FUNCTIONS.map(f => f.name), n = 1_000_000,
 /** 一个函数这一遍的结果：标准 ref 对被测 test 逐组比（登记的 abs），带分段平均偏差的另算一项。
  *  登记了 diagAbs 的项另拿它再比一次，结果放在 diagnostic 里、只作读数，过没过（functionOk）不看它 */
 export function judge(f, input, ref, test, n) {
-  const cmp = abs => compare({ input, nIn: width(f), ref, test, nOut: outWidth(f), rel: f.rel, abs, skip: f.skip });
+  const cmp = abs => compare({ input, nIn: width(f), ref, test, nOut: outWidth(f), rel: f.rel, abs, skip: f.skip, exempt: f.exempt });
   return {
     name: f.name,
     rel: f.rel,
     abs: f.abs,
+    ...(f.skipMax !== undefined && { skipMax: f.skipMax }),
     inputSha256: createHash('sha256').update(input).digest('hex'),
     // 被测一侧（显卡或宿主）原始输出的摘要：同一种子两遍要逐位相同，只比结论会把容差之内的抖动放过去
     outputSha256: createHash('sha256').update(new Uint8Array(test.buffer, test.byteOffset, test.byteLength)).digest('hex'),
@@ -122,9 +123,12 @@ export function judge(f, input, ref, test, n) {
   };
 }
 
+/** 不比（skip）与部分不比（exempt）的组占全部组的比例 */
+export const excludedShare = r => ((r.skipped ?? 0) + (r.exempted ?? 0)) / r.groups;
+
 /** 第 1 级一个函数这一遍过没过（登记表文件头的判据，命令行与测试都照它）：逐组全合格、实测差值在登记的 abs 的一半以内、
- *  abs 不兜底的地方相对误差不超过 1e-4、分段平均偏差不超门槛 */
-export const functionOk = r => r.fails === 0 && r.absOk && r.maxRelNonTiny <= 1e-4 && !r.bias?.fails;
+ *  abs 不兜底的地方相对误差不超过 1e-4、分段平均偏差不超门槛、登记了排除上限（skipMax）的项不比的组不超过上限 */
+export const functionOk = r => r.fails === 0 && r.absOk && r.maxRelNonTiny <= 1e-4 && !r.bias?.fails && !(r.skipMax !== undefined && excludedShare(r) > r.skipMax);
 
 /** 这一项在这块显卡上是不是登记为预期不过（登记表的 knownFail，按显卡厂商认） */
 export const expectedFail = (f, adapter) => Boolean(f.knownFail && !f.host && adapter?.vendor === f.knownFail.vendor);
@@ -153,7 +157,7 @@ export const command = defineCommand({
     const file = path.join(OUT, 'report.json');
     fs.writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
     for (const r of report.results) {
-      ctx.out(`${functionOk(r) ? '✓' : '✗'} ${r.name.padEnd(38)} 组数 ${r.groups}  最大相对误差 ${r.maxRel.toExponential(2)}（abs 不兜底处 ${r.maxRelNonTiny.toExponential(2)}）  不合格 ${r.fails}  非有限 ${r.nonFinite}  标准全零 ${r.zeroRef}  不比 ${r.skipped}  所需 abs ${r.needAbs.toExponential(2)}${r.absOk ? '' : '（超过登记的 abs 的一半）'}`);
+      ctx.out(`${functionOk(r) ? '✓' : '✗'} ${r.name.padEnd(38)} 组数 ${r.groups}  最大相对误差 ${r.maxRel.toExponential(2)}（abs 不兜底处 ${r.maxRelNonTiny.toExponential(2)}）  不合格 ${r.fails}  非有限 ${r.nonFinite}  标准全零 ${r.zeroRef}  不比 ${r.skipped}${r.exempted ? `  部分不比 ${r.exempted}` : ''}${r.skipMax !== undefined ? `（排除 ${(excludedShare(r) * 100).toFixed(4)}%，上限 ${(r.skipMax * 100).toFixed(4)}%${excludedShare(r) > r.skipMax ? '，超过上限' : ''}）` : ''}  所需 abs ${r.needAbs.toExponential(2)}${r.absOk ? '' : '（超过登记的 abs 的一半）'}`);
       if (r.expectedFail) ctx.out(`    （登记为在这块显卡上预期不过：${r.expectedFail}）${passes(r) ? '' : functionOk(r) ? '——这一遍合格了，去掉登记' : '——出了非有限值'}`);
       if (r.branches) ctx.out(`    分支：${Object.entries(r.branches).map(([b, c]) => `${b} ${(c / r.groups * 100).toFixed(2)}%`).join('，')}`);
       if (r.bias) ctx.out(`    分段平均偏差（末位）：${r.bias.segments.map(s => `[${s.lo}, ${s.hi}) 最大 ${s.worst.toFixed(3)}（门槛 ${s.max}，在 [${s.worstBin.map(x => x.toPrecision(3)).join(', ')})）${Math.abs(s.worst) <= s.max ? '' : '✗'}`).join('；')}`);

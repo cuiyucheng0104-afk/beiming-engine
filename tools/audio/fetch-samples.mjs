@@ -115,7 +115,11 @@ async function main(ctx) {
     if (!existsSync(t.dest)) { todo.push(t); continue; }
     const b = await readFile(t.dest);
     const bad = verifyBytes(b, t.entry);
-    if (bad) { data.problems.push(`${t.key}：已有文件${bad}`); if (!o['verify-only']) todo.push(t); continue; }
+    if (bad) {
+      if (o['verify-only']) data.problems.push(`${t.key}：已有文件${bad}`);
+      else { ctx.log.info(`${t.key}：已有文件${bad}，将重新下载`); todo.push(t); }
+      continue;
+    }
     shaOf.set(t, sha256(b));
     data.skipped++;
   }

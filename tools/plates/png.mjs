@@ -55,11 +55,20 @@ export function decodePng(buf) {
   if (inter) throw new PngError('不支持隔行扫描（Adam7）的 PNG：先另存为非隔行');
   if (depth !== 8 && depth !== 16) throw new PngError(`不支持位深 ${depth}：先转成 8 位 PNG`);
   if (ct === 3 && !plte) throw new PngError('索引色 PNG 缺 PLTE');
+  let trnsGray = -1, trnsRgb = null;
+  if (ct === 0 && trns) {
+    if (trns.length !== 2) throw new PngError(`灰度 PNG 的 tRNS 块长度应为 2 字节，收到 ${trns.length}`);
+    trnsGray = trns.readUInt16BE(0);
+  } else if (ct === 2 && trns) {
+    if (trns.length !== 6) throw new PngError(`真彩 PNG 的 tRNS 块长度应为 6 字节，收到 ${trns.length}`);
+    trnsRgb = [trns.readUInt16BE(0), trns.readUInt16BE(2), trns.readUInt16BE(4)];
+  }
   const raw = zlib.inflateSync(Buffer.concat(idat));
   const bpp = ch * depth / 8, stride = W * bpp;
   if (raw.length < H * (stride + 1)) throw new PngError('PNG 像素数据不完整');
   const cur = new Uint8Array(stride), prev = new Uint8Array(stride);
   const out = new Uint8Array(W * H * 4);
+  const step = depth / 8;
   for (let y = 0; y < H; y++) {
     const f = raw[y * (stride + 1)], row = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
     for (let i = 0; i < stride; i++) {
@@ -68,11 +77,16 @@ export function decodePng(buf) {
     }
     for (let x = 0; x < W; x++) {
       const s = x * bpp, o = (y * W + x) * 4;
-      const v = k => cur[s + k * (depth / 8)];      // 16 位取高字节
+      const v = k => cur[s + k * step];      // 16 位取高字节
+      const sample = k => (depth === 16 ? (cur[s + k * 2] << 8) | cur[s + k * 2 + 1] : cur[s + k]);
       if (ct === 6) { out[o] = v(0); out[o + 1] = v(1); out[o + 2] = v(2); out[o + 3] = v(3); }
-      else if (ct === 2) { out[o] = v(0); out[o + 1] = v(1); out[o + 2] = v(2); out[o + 3] = 255; }
-      else if (ct === 0) { out[o] = out[o + 1] = out[o + 2] = v(0); out[o + 3] = 255; }
-      else if (ct === 4) { out[o] = out[o + 1] = out[o + 2] = v(0); out[o + 3] = v(1); }
+      else if (ct === 2) {
+        out[o] = v(0); out[o + 1] = v(1); out[o + 2] = v(2);
+        out[o + 3] = trnsRgb && sample(0) === trnsRgb[0] && sample(1) === trnsRgb[1] && sample(2) === trnsRgb[2] ? 0 : 255;
+      } else if (ct === 0) {
+        out[o] = out[o + 1] = out[o + 2] = v(0);
+        out[o + 3] = trnsGray >= 0 && sample(0) === trnsGray ? 0 : 255;
+      } else if (ct === 4) { out[o] = out[o + 1] = out[o + 2] = v(0); out[o + 3] = v(1); }
       else { const i = cur[s]; out[o] = plte[i * 3]; out[o + 1] = plte[i * 3 + 1]; out[o + 2] = plte[i * 3 + 2]; out[o + 3] = trns && i < trns.length ? trns[i] : 255; }
     }
     prev.set(cur);

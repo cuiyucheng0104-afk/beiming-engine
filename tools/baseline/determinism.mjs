@@ -17,7 +17,7 @@ import { decodePNG, encodePNG } from './lib/png.mjs';
 import { compareImages, diffHeatmap } from './lib/metrics.mjs';
 import { scanFiles, listFiles, defaultTargets, loadAllow } from './lib/scan.mjs';
 import { runId, headCommit, dirtyPixelPaths } from './lib/git.mjs';
-import { platformKey, deviceSlug } from './lib/platform.mjs';
+import { osKey, platformKey, deviceSlug } from './lib/platform.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const ALLOW = path.join(ROOT, 'tools/baseline/determinism-allow.json');
@@ -53,6 +53,163 @@ function scanTargets(dir, template = null) {
   if (fs.existsSync(path.join(ROOT, 'films/beiming-10s/src'))) targets.push('films/beiming-10s/src');
   targets.push('src', 'engine');
   return targets;
+}
+
+const slug = (s, fallback) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || fallback;
+
+function rgbaSha256(px, width, height) {
+  return createHash('sha256').update(`RGBA8 ${width}x${height}\n`).update(px).digest('hex');
+}
+
+function rgbaToRgb(px, width, height) {
+  const rgb = Buffer.allocUnsafe(width * height * 3);
+  for (let i = 0, p = 0, q = 0, n = width * height; i < n; i++, p += 4, q += 3) {
+    rgb[q] = px[p]; rgb[q + 1] = px[p + 1]; rgb[q + 2] = px[p + 2];
+  }
+  return { width, height, rgb };
+}
+
+function compareRgbaImages(a, b) {
+  if (a.width !== b.width || a.height !== b.height) {
+    return { identical: false, sizeMismatch: true, sizeA: [a.width, a.height], sizeB: [b.width, b.height] };
+  }
+  const rgbStats = compareImages(rgbaToRgb(a.rgba, a.width, a.height), rgbaToRgb(b.rgba, b.width, b.height));
+  const A = a.rgba, B = b.rgba, n = a.width * a.height;
+  let differing = 0, above1 = 0, above2 = 0, maxDiff = 0, sse = 0;
+  let alphaDiffering = 0, alphaMaxDiff = 0;
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    const dr = A[p] - B[p], dg = A[p + 1] - B[p + 1], db = A[p + 2] - B[p + 2], da = A[p + 3] - B[p + 3];
+    if (dr === 0 && dg === 0 && db === 0 && da === 0) continue;
+    const ad = Math.abs(da);
+    if (ad > 0) {
+      alphaDiffering++;
+      if (ad > alphaMaxDiff) alphaMaxDiff = ad;
+    }
+    const m = Math.max(Math.abs(dr), Math.abs(dg), Math.abs(db), ad);
+    differing++;
+    if (m > 1) above1++;
+    if (m > 2) above2++;
+    if (m > maxDiff) maxDiff = m;
+    sse += dr * dr + dg * dg + db * db + da * da;
+  }
+  if (!alphaDiffering) return { ...rgbStats, alphaDiffering: 0, alphaMaxDiff: 0 };
+  const mse = sse / (n * 4);
+  return {
+    identical: false, pixels: n, differing,
+    fracDiffer: differing / n, fracAbove1: above1 / n, fracAbove2: above2 / n, maxDiff,
+    alphaDiffering, alphaMaxDiff,
+    psnr: Math.round(10 * Math.log10((255 * 255) / mse) * 1000) / 1000,
+    ssim: rgbStats.ssim, ssimRGB: rgbStats.ssimRGB,
+  };
+}
+
+function diffRgbaHeatmap(a, b, { gain = 8 } = {}) {
+  const w = Math.min(a.width, b.width), h = Math.min(a.height, b.height);
+  const out = Buffer.allocUnsafe(w * h * 3);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const pa = (y * a.width + x) * 4, pb = (y * b.width + x) * 4, o = (y * w + x) * 3;
+      const rgbDiff = Math.max(Math.abs(a.rgba[pa] - b.rgba[pb]), Math.abs(a.rgba[pa + 1] - b.rgba[pb + 1]), Math.abs(a.rgba[pa + 2] - b.rgba[pb + 2]));
+      const alphaDiff = Math.abs(a.rgba[pa + 3] - b.rgba[pb + 3]);
+      const m = Math.max(rgbDiff, alphaDiff);
+      if (m === 0) {
+        const l = (b.rgba[pb] * 0.2126 + b.rgba[pb + 1] * 0.7152 + b.rgba[pb + 2] * 0.0722) * 0.28;
+        out[o] = out[o + 1] = out[o + 2] = l;
+      } else if (rgbDiff > 0) {
+        const v = Math.min(1, (m * gain) / 255);
+        out[o] = 255; out[o + 1] = Math.round(235 * (1 - v)); out[o + 2] = Math.round(60 * (1 - v));
+      } else {
+        // 仅 alpha 差异时用青蓝系高亮，避免透明黑与不透明黑在 RGB 热图中隐身
+        const v = Math.min(1, (alphaDiff * gain) / 255);
+        out[o] = Math.round(60 * (1 - v)); out[o + 1] = Math.round(235 * (1 - v * 0.5)); out[o + 2] = 255;
+      }
+    }
+  }
+  return { width: w, height: h, rgb: out };
+}
+
+function selectSamples({ film, dir, fps, N, W, seed, opts }) {
+  const selectors = opts.seams || opts.cuts.length || opts.random != null || opts.frames.length;
+  const pick = new Map();   // 帧 → 理由
+  const add = (f, why) => { if (f >= 0 && f < N) pick.set(f, pick.has(f) ? `${pick.get(f)}、${why}` : why); };
+  const per = Math.ceil(N / W);
+  if (!selectors || opts.seams) for (let k = 1; k < W; k++) { const a = k * per; if (a < N) [a - 1, a, a + 1].forEach(f => add(f, `第 ${k} 段边界（${a}）`)); }
+  let cuts = ints(opts.cuts, '--cuts');
+  if (!selectors || (opts.seams && !opts.cuts.length)) cuts = filmCuts(film, dir, fps);
+  for (const c of cuts) [c - 1, c, c + 1].forEach(f => add(f, `切点 ${c}`));
+  const nRandom = opts.random ?? (selectors ? 0 : 5);
+  const R = mulberry(seed);
+  for (let i = 0, guard = 0; i < nRandom && guard < 1000; guard++) { const f = Math.floor(R() * N); if (!pick.has(f)) { add(f, '随机'); i++; } }
+  for (const f of ints(opts.frames, '--frames')) { if (f >= N) throw usage(`--frames 里的 ${f} 超出作品帧数 ${N}`); add(f, '指定'); }
+  if (!selectors) { add(0, '首帧'); add(N - 1, '尾帧'); }
+  const warnings = [];
+  if ((!selectors || opts.seams) && !cuts.length && !opts.cuts.length) warnings.push('没找到切点信息（作品 film.json 没有 shots[].in 或 cuts），没有查切点；可用 --cuts 指定');
+  const frames = [...pick.keys()].sort((a, b) => a - b);
+  if (!frames.length) throw usage('没有取到任何帧（检查 --frames / --cuts 是否超出作品帧数）');
+  log(`取样 ${frames.length} 帧（共 ${N} 帧）：${frames.join(' ')}`);
+  return { pick, per, frames, warnings };
+}
+
+function buildRows({ frames, fps, pick, outDir, hashesFor, pairImages }) {
+  const rows = [];
+  fs.mkdirSync(path.join(outDir, 'diff'), { recursive: true });
+  for (const f of frames) {
+    const hashes = hashesFor(f);
+    const same = Boolean(hashes.fresh) && Object.values(hashes).every(h => h === hashes.fresh);
+    const row = { f, t: f / fps, why: pick.get(f), status: same ? 'same' : 'differs', hashes };
+    if (!same) {
+      const pair = pairImages(f);
+      if (pair) {
+        const [A, C] = pair;
+        const isRgba = Boolean(A?.rgba && C?.rgba);
+        row.stats = isRgba ? compareRgbaImages(A, C) : compareImages(A, C);
+        if (!row.stats.identical && !row.stats.sizeMismatch) {
+          const name = `f${String(f).padStart(5, '0')}-fresh-vs-sequential.png`;
+          fs.writeFileSync(path.join(outDir, 'diff', name), encodePNG(isRgba ? diffRgbaHeatmap(A, C) : diffHeatmap(A, C)));
+          row.diff = `diff/${name}`;
+        }
+      }
+      row.differs = Object.entries(hashes).filter(([, h]) => h !== hashes.sequential).map(([k]) => k);
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+function finishReport({ outDir, label, reportDir, query, size, fps, DUR, N, W, per, seed, envInfo, modes, rows, scan, warnings, cleanupDirs = [], msg }) {
+  const bad = rows.filter(r => r.status !== 'same');
+  const report = {
+    schemaVersion: 1, kind: 'determinism', film: label, dir: reportDir, query,
+    size, fps, DUR, frames: N, workers: W, segmentLength: per, seed,
+    ...envInfo,
+    source: { commit: headCommit(ROOT).sha, dirty: dirtyPixelPaths(ROOT).length > 0 },
+    modes, samples: rows.length, ok: !bad.length && !(scan?.errors.length),
+    rows, scan: scan && { files: scan.files, findings: scan.findings.length, allowed: scan.allowedCount, errors: scan.errors },
+    warnings,
+  };
+  const rp = path.join(outDir, 'report.json');
+  fs.writeFileSync(rp, JSON.stringify(report, null, 1) + '\n');
+  if (!bad.length) for (const d of cleanupDirs) fs.rmSync(path.join(outDir, d), { recursive: true, force: true });
+  if (bad.length) {
+    log(msg.badHeader(bad.length, rows.length));
+    for (const r of bad.slice(0, 12)) {
+      log(`  ✗ 第 ${r.f} 帧（${r.why}）：${r.differs?.join('、') || '?'} 与顺序渲染不同${r.stats ? `，差 >1 级像素 ${(r.stats.fracAbove1 * 100).toFixed(3)}%，最大差 ${r.stats.maxDiff}` : ''}${r.diff ? ` · 热图 ${rel(path.join(outDir, r.diff))}` : ''}`);
+    }
+  } else log(msg.okLine(rows.length));
+  const outputs = [{ path: rel(rp), sha256: sha256File(rp), kind: 'determinism-report' }];
+  if (bad.length) {
+    return {
+      exitCode: EXIT.CONTRACT, outputs, warnings, runJson: rel(rp), data: { ok: false, bad: bad.map(r => r.f) },
+      error: { code: 'contract.nondeterministic', message: msg.badErr(bad), hint: msg.badHint },
+    };
+  }
+  if (scan?.errors.length) {
+    return {
+      exitCode: EXIT.CONTRACT, outputs, warnings, runJson: rel(rp), data: { ok: false, scanErrors: scan.errors.length },
+      error: { code: 'contract.nondeterministic-api', message: `渲染逐像素一致，但静态扫描有 ${scan.errors.length} 处不确定的 API`, hint: msg.scanHint },
+    };
+  }
+  return { outputs, warnings, runJson: rel(rp), data: { ok: true, frames: rows.length } };
 }
 
 function doScan(paths) {
@@ -121,24 +278,7 @@ async function main(opts, positionals) {
     if (N < 2) throw new CliError('contract.too-short', `作品只有 ${N} 帧，没法做确定性检查`, { exitCode: EXIT.CONTRACT });
 
     // 取样
-    const selectors = opts.seams || opts.cuts.length || opts.random != null || opts.frames.length;
-    const pick = new Map();   // 帧 → 理由
-    const add = (f, why) => { if (f >= 0 && f < N) pick.set(f, pick.has(f) ? `${pick.get(f)}、${why}` : why); };
-    const per = Math.ceil(N / W);
-    if (!selectors || opts.seams) for (let k = 1; k < W; k++) { const a = k * per; if (a < N) [a - 1, a, a + 1].forEach(f => add(f, `第 ${k} 段边界（${a}）`)); }
-    let cuts = ints(opts.cuts, '--cuts');
-    if (!selectors || (opts.seams && !opts.cuts.length)) cuts = filmCuts(film, dir, fps);
-    for (const c of cuts) [c - 1, c, c + 1].forEach(f => add(f, `切点 ${c}`));
-    const nRandom = opts.random ?? (selectors ? 0 : 5);
-    const R = mulberry(seed);
-    for (let i = 0, guard = 0; i < nRandom && guard < 1000; guard++) { const f = Math.floor(R() * N); if (!pick.has(f)) { add(f, '随机'); i++; } }
-    for (const f of ints(opts.frames, '--frames')) { if (f >= N) throw usage(`--frames 里的 ${f} 超出作品帧数 ${N}`); add(f, '指定'); }
-    if (!selectors) { add(0, '首帧'); add(N - 1, '尾帧'); }
-    const warnings = [];
-    if ((!selectors || opts.seams) && !cuts.length && !opts.cuts.length) warnings.push('没找到切点信息（作品 film.json 没有 shots[].in 或 cuts），没有查切点；可用 --cuts 指定');
-    const frames = [...pick.keys()].sort((a, b) => a - b);
-    if (!frames.length) throw usage('没有取到任何帧（检查 --frames / --cuts 是否超出作品帧数）');
-    log(`取样 ${frames.length} 帧（共 ${N} 帧）：${frames.join(' ')}`);
+    const { pick, per, frames, warnings } = selectSamples({ film, dir, fps, N, W, seed, opts });
 
     // 三种方式
     const work = path.join(outDir, '.work');
@@ -164,53 +304,29 @@ async function main(opts, positionals) {
 
     const byF = r => new Map(r.result.frames.map(x => [x.f, x]));
     const S = byF(sh), Q = byF(sq);
-    const rows = [];
-    fs.mkdirSync(path.join(outDir, 'diff'), { recursive: true });
-    for (const f of frames) {
-      const a = fresh.get(f), b = S.get(f), c = Q.get(f);
-      const hashes = { fresh: a?.pixelSha256 ?? null, shuffled: b?.pixelSha256 ?? null, sequential: c?.pixelSha256 ?? null };
-      const same = hashes.fresh && hashes.fresh === hashes.shuffled && hashes.fresh === hashes.sequential;
-      const row = { f, t: f / fps, why: pick.get(f), status: same ? 'same' : 'differs', hashes };
-      if (!same && a && c) {
-        const A = decodePNG(fs.readFileSync(a.file)), C = decodePNG(fs.readFileSync(c.file));
-        row.stats = compareImages(A, C);
-        if (!row.stats.identical && !row.stats.sizeMismatch) {
-          const fn = path.join('diff', `f${String(f).padStart(5, '0')}-fresh-vs-sequential.png`);
-          fs.writeFileSync(path.join(outDir, fn), encodePNG(diffHeatmap(A, C)));
-          row.diff = fn;
-        }
-        row.differs = Object.entries(hashes).filter(([, h]) => h !== hashes.sequential).map(([k]) => k);
-      }
-      rows.push(row);
-    }
-    const bad = rows.filter(r => r.status !== 'same');
+    const rows = buildRows({
+      frames, fps, pick, outDir,
+      hashesFor: f => ({ fresh: fresh.get(f)?.pixelSha256 ?? null, shuffled: S.get(f)?.pixelSha256 ?? null, sequential: Q.get(f)?.pixelSha256 ?? null }),
+      pairImages: f => {
+        const a = fresh.get(f), c = Q.get(f);
+        return a && c ? [decodePNG(fs.readFileSync(a.file)), decodePNG(fs.readFileSync(c.file))] : null;
+      },
+    });
     const scan = opts.noScan ? null : doScan(scanTargets(dir, tpl ? opts.template : null));
-    const report = {
-      schemaVersion: 1, kind: 'determinism', film: label, dir: tpl ? TEMPLATES[opts.template] : rel(dir) || '.', query: base.query,
-      size, fps, DUR, frames: N, workers: W, segmentLength: per, seed,
-      platformKey: platformKey(renderer), device: deviceSlug(renderer), renderer, browser: probe.result.browserVersion,
-      source: { commit: headCommit(ROOT).sha, dirty: dirtyPixelPaths(ROOT).length > 0 },
-      modes: ['fresh', 'shuffled', 'sequential'], samples: rows.length, ok: !bad.length && !(scan?.errors.length),
-      rows, scan: scan && { files: scan.files, findings: scan.findings.length, allowed: scan.allowedCount, errors: scan.errors },
-      warnings,
-    };
-    const rp = path.join(outDir, 'report.json');
-    fs.writeFileSync(rp, JSON.stringify(report, null, 1) + '\n');
-    for (const d of ['fresh', 'shuffled', 'sequential', 'probe']) if (!bad.length) fs.rmSync(path.join(outDir, d), { recursive: true, force: true });
-    if (bad.length) {
-      log(`不确定：${bad.length}/${rows.length} 帧三种方式结果不同`);
-      for (const r of bad.slice(0, 12)) log(`  ✗ 第 ${r.f} 帧（${r.why}）：${r.differs?.join('、') || '?'} 与顺序渲染不同${r.stats ? `，差 >1 级像素 ${(r.stats.fracAbove1 * 100).toFixed(3)}%，最大差 ${r.stats.maxDiff}` : ''}${r.diff ? ` · 热图 ${rel(path.join(outDir, r.diff))}` : ''}`);
-    } else log(`通过：${rows.length} 帧在新页面、乱序、顺序三种方式下逐像素一致`);
-    const outputs = [{ path: rel(rp), sha256: sha256File(rp), kind: 'determinism-report' }];
-    if (bad.length) {
-      return { exitCode: EXIT.CONTRACT, outputs, warnings, runJson: rel(rp), data: { ok: false, bad: bad.map(r => r.f) },
-        error: { code: 'contract.nondeterministic', message: `${bad.length} 帧三种渲染方式结果不同（第 ${bad.map(r => r.f).join('、')} 帧）`, hint: 'render(t) 里有累计状态、未设种子的随机或依赖上一帧的东西：改成只由 t 算出；修好之前出片用 --workers 1' } };
-    }
-    if (scan?.errors.length) {
-      return { exitCode: EXIT.CONTRACT, outputs, warnings, runJson: rel(rp), data: { ok: false, scanErrors: scan.errors.length },
-        error: { code: 'contract.nondeterministic-api', message: `渲染逐像素一致，但静态扫描有 ${scan.errors.length} 处不确定的 API`, hint: '改成由 t 与固定种子算出；只用于计时的写法在同一行加 // determinism-ok: <理由>' } };
-    }
-    return { outputs, warnings, runJson: rel(rp), data: { ok: true, frames: rows.length } };
+    return finishReport({
+      outDir, label, reportDir: tpl ? TEMPLATES[opts.template] : rel(dir) || '.', query: base.query,
+      size, fps, DUR, N, W, per, seed,
+      envInfo: { platformKey: platformKey(renderer), device: deviceSlug(renderer), renderer, browser: probe.result.browserVersion },
+      modes: ['fresh', 'shuffled', 'sequential'], rows, scan, warnings,
+      cleanupDirs: ['fresh', 'shuffled', 'sequential', 'probe'],
+      msg: {
+        badHeader: (n, total) => `不确定：${n}/${total} 帧三种方式结果不同`,
+        okLine: total => `通过：${total} 帧在新页面、乱序、顺序三种方式下逐像素一致`,
+        badErr: bad => `${bad.length} 帧三种渲染方式结果不同（第 ${bad.map(r => r.f).join('、')} 帧）`,
+        badHint: 'render(t) 里有累计状态、未设种子的随机或依赖上一帧的东西：改成只由 t 算出；修好之前出片用 --workers 1',
+        scanHint: '改成由 t 与固定种子算出；只用于计时的写法在同一行加 // determinism-ok: <理由>',
+      },
+    });
   } finally {
     tpl?.remove();
   }
@@ -252,37 +368,21 @@ async function runOffscreenDeterminism({ dir, label, film, size, fps, W, seed, g
     const DUR = N / fps;
     log(`${label}（离屏 Dawn）：${size.join('x')} @ ${fps} fps，${W} 段`);
 
-    const selectors = opts.seams || opts.cuts.length || opts.random != null || opts.frames.length;
-    const pick = new Map();
-    const add = (f, why) => { if (f >= 0 && f < N) pick.set(f, pick.has(f) ? `${pick.get(f)}、${why}` : why); };
-    const per = Math.ceil(N / W);
-    if (!selectors || opts.seams) for (let k = 1; k < W; k++) { const a = k * per; if (a < N) [a - 1, a, a + 1].forEach(f => add(f, `第 ${k} 段边界（${a}）`)); }
-    let cuts = ints(opts.cuts, '--cuts');
-    if (!selectors || (opts.seams && !opts.cuts.length)) cuts = filmCuts(film, dir, fps);
-    for (const c of cuts) [c - 1, c, c + 1].forEach(f => add(f, `切点 ${c}`));
-    const nRandom = opts.random ?? (selectors ? 0 : 5);
-    const R = mulberry(seed);
-    for (let i = 0, guard = 0; i < nRandom && guard < 1000; guard++) { const f = Math.floor(R() * N); if (!pick.has(f)) { add(f, '随机'); i++; } }
-    for (const f of ints(opts.frames, '--frames')) { if (f >= N) throw usage(`--frames 里的 ${f} 超出作品帧数 ${N}`); add(f, '指定'); }
-    if (!selectors) { add(0, '首帧'); add(N - 1, '尾帧'); }
-    const warnings = [];
-    if ((!selectors || opts.seams) && !cuts.length && !opts.cuts.length) warnings.push('没找到切点信息（作品 film.json 没有 shots[].in 或 cuts），没有查切点；可用 --cuts 指定');
-    const frames = [...pick.keys()].sort((a, b) => a - b);
-    if (!frames.length) throw usage('没有取到任何帧');
-    log(`取样 ${frames.length} 帧（共 ${N} 帧）：${frames.join(' ')}`);
+    const { pick, per, frames, warnings } = selectSamples({ film, dir, fps, N, W, seed, opts });
 
-    const shaPx = px => createHash('sha256').update(px).digest('hex');
+    const rgbaOf = px => ({ width: size[0], height: size[1], rgba: Uint8Array.from(px) });
+    const hashOf = px => rgbaSha256(px, size[0], size[1]);
     const wantSet = new Set(frames);
 
     log('① 新宿主单帧（每帧新建独立 Host）');
-    const freshPx = new Map(), freshHash = new Map();
+    const freshImg = new Map(), freshHash = new Map();
     for (const f of frames) {
       const h = await createHost({ gpu: loadedGpu, width: size[0], height: size[1], fps, device: ownerHost.device, query });
       try {
         const w = await h.load(entry);
-        const px = Uint8Array.from(await h.renderFrame(w, f));
-        freshPx.set(f, px);
-        freshHash.set(f, shaPx(px));
+        const img = rgbaOf(await h.renderFrame(w, f));
+        freshImg.set(f, img);
+        freshHash.set(f, hashOf(img.rgba));
       } finally { h.dispose(); }
     }
 
@@ -295,12 +395,12 @@ async function runOffscreenDeterminism({ dir, label, film, size, fps, W, seed, g
       const h = await createHost({ gpu: loadedGpu, width: size[0], height: size[1], fps, device: ownerHost.device, query });
       try {
         const w = await h.load(entry);
-        for (const f of shufOrder) shufHash.set(f, shaPx(await h.renderFrame(w, f)));
+        for (const f of shufOrder) shufHash.set(f, hashOf(await h.renderFrame(w, f)));
       } finally { h.dispose(); }
     }
 
     log(`③ 同一宿主从第 0 帧流水线（inflight=3）顺序渲到第 ${frames.at(-1)} 帧`);
-    const seqPx = new Map(), seqHash = new Map();
+    const seqImg = new Map(), seqHash = new Map();
     {
       const h = await createHost({ gpu: loadedGpu, width: size[0], height: size[1], fps, device: ownerHost.device, query });
       try {
@@ -309,9 +409,9 @@ async function runOffscreenDeterminism({ dir, label, film, size, fps, W, seed, g
           host: h, work: w, from: 0, to: frames.at(-1) + 1, inflight: 3,
           onFrame: (f, px) => {
             if (wantSet.has(f)) {
-              const copy = Uint8Array.from(px);
-              seqPx.set(f, copy);
-              seqHash.set(f, shaPx(copy));
+              const img = rgbaOf(px);
+              seqImg.set(f, img);
+              seqHash.set(f, hashOf(img.rgba));
             }
           },
         });
@@ -327,7 +427,7 @@ async function runOffscreenDeterminism({ dir, label, film, size, fps, W, seed, g
         const [wA, wB] = await Promise.all([hA.load(entry), hB.load(entry)]);
         const runOne = async (h, w) => {
           const map = new Map();
-          for (const f of frames) map.set(f, shaPx(await h.renderFrame(w, f)));
+          for (const f of frames) map.set(f, hashOf(await h.renderFrame(w, f)));
           return map;
         };
         const [mA, mB] = await Promise.all([runOne(hA, wA), runOne(hB, wB)]);
@@ -335,62 +435,30 @@ async function runOffscreenDeterminism({ dir, label, film, size, fps, W, seed, g
       } finally { hB.dispose(); hA.dispose(); }
     }
 
-    const rows = [];
-    fs.mkdirSync(path.join(outDir, 'diff'), { recursive: true });
-    for (const f of frames) {
-      const hashes = { fresh: freshHash.get(f) ?? null, shuffled: shufHash.get(f) ?? null, sequential: seqHash.get(f) ?? null, concurrent: concHash.get(f) ?? null };
-      const same = hashes.fresh && hashes.fresh === hashes.shuffled && hashes.fresh === hashes.sequential && hashes.fresh === hashes.concurrent;
-      const row = { f, t: f / fps, why: pick.get(f), status: same ? 'same' : 'differs', hashes };
-      if (!same && freshPx.has(f) && seqPx.has(f)) {
-        const toRgb = px => {
-          const rgb = new Uint8Array(size[0] * size[1] * 3);
-          for (let i = 0, p = 0, q = 0; i < size[0] * size[1]; i++, p += 4, q += 3) { rgb[q] = px[p]; rgb[q + 1] = px[p + 1]; rgb[q + 2] = px[p + 2]; }
-          return { width: size[0], height: size[1], rgb };
-        };
-        const A = toRgb(freshPx.get(f)), C = toRgb(seqPx.get(f));
-        row.stats = compareImages(A, C);
-        if (!row.stats.identical && !row.stats.sizeMismatch) {
-          const fn = path.join('diff', `f${String(f).padStart(5, '0')}-fresh-vs-sequential.png`);
-          fs.writeFileSync(path.join(outDir, fn), encodePNG(diffHeatmap(A, C)));
-          row.diff = fn;
-        }
-        row.differs = Object.entries(hashes).filter(([, h]) => h !== hashes.sequential).map(([k]) => k);
-      }
-      rows.push(row);
-    }
-
-    const bad = rows.filter(r => r.status !== 'same');
+    const rows = buildRows({
+      frames, fps, pick, outDir,
+      hashesFor: f => ({ fresh: freshHash.get(f) ?? null, shuffled: shufHash.get(f) ?? null, sequential: seqHash.get(f) ?? null, concurrent: concHash.get(f) ?? null }),
+      pairImages: f => (freshImg.has(f) && seqImg.has(f) ? [freshImg.get(f), seqImg.get(f)] : null),
+    });
     const scan = opts.noScan ? null : doScan(scanTargets(dir));
-    const report = {
-      schemaVersion: 1, kind: 'determinism', film: label, dir: rel(dir) || '.', query,
-      size, fps, DUR, frames: N, workers: W, segmentLength: per, seed,
-      platformKey: `offscreen-${process.platform}-${info.vendor || 'gpu'}`, device: [info.vendor, info.architecture].filter(Boolean).join('-') || 'dawn',
-      renderer: rendererStr, browser: null,
-      source: { commit: headCommit(ROOT).sha, dirty: dirtyPixelPaths(ROOT).length > 0 },
-      modes: ['fresh', 'shuffled', 'sequential', 'concurrent'], samples: rows.length, ok: !bad.length && !(scan?.errors.length),
-      rows, scan: scan && { files: scan.files, findings: scan.findings.length, allowed: scan.allowedCount, errors: scan.errors },
-      warnings,
-    };
-    const rp = path.join(outDir, 'report.json');
-    fs.writeFileSync(rp, JSON.stringify(report, null, 1) + '\n');
-    if (bad.length) {
-      log(`不确定：${bad.length}/${rows.length} 帧四路离屏方式结果不同`);
-      for (const r of bad.slice(0, 12)) log(`  ✗ 第 ${r.f} 帧（${r.why}）：${r.differs?.join('、') || '?'} 与顺序渲染不同`);
-    } else log(`通过：${rows.length} 帧在新宿主、乱序、顺序流水线、同卡并发四路下逐像素一致`);
-    const outputs = [{ path: rel(rp), sha256: sha256File(rp), kind: 'determinism-report' }];
-    if (bad.length) {
-      return {
-        exitCode: EXIT.CONTRACT, outputs, warnings, runJson: rel(rp), data: { ok: false, bad: bad.map(r => r.f) },
-        error: { code: 'contract.nondeterministic', message: `${bad.length} 帧离屏渲染方式结果不同（第 ${bad.map(r => r.f).join('、')} 帧）`, hint: 'render(f) 里有累计状态、未设种子的随机或依赖上一帧的东西：改成只由整数帧号 f 算出' },
-      };
-    }
-    if (scan?.errors.length) {
-      return {
-        exitCode: EXIT.CONTRACT, outputs, warnings, runJson: rel(rp), data: { ok: false, scanErrors: scan.errors.length },
-        error: { code: 'contract.nondeterministic-api', message: `渲染逐像素一致，但静态扫描有 ${scan.errors.length} 处不确定的 API`, hint: '改成由 f 与固定种子算出；只用于计时的写法在同一行加 // determinism-ok: <理由>' },
-      };
-    }
-    return { outputs, warnings, runJson: rel(rp), data: { ok: true, frames: rows.length } };
+    return finishReport({
+      outDir, label, reportDir: rel(dir) || '.', query,
+      size, fps, DUR, N, W, per, seed,
+      envInfo: {
+        platformKey: `offscreen-${osKey()}-${slug(info.vendor, 'gpu')}`,
+        device: slug([info.vendor, info.architecture].filter(Boolean).join(' '), 'dawn'),
+        renderer: rendererStr,
+        browser: null,
+      },
+      modes: ['fresh', 'shuffled', 'sequential', 'concurrent'], rows, scan, warnings,
+      msg: {
+        badHeader: (n, total) => `不确定：${n}/${total} 帧四路离屏方式结果不同`,
+        okLine: total => `通过：${total} 帧在新宿主、乱序、顺序流水线、同卡并发四路下逐像素一致`,
+        badErr: bad => `${bad.length} 帧离屏渲染方式结果不同（第 ${bad.map(r => r.f).join('、')} 帧）`,
+        badHint: 'render(f) 里有累计状态、未设种子的随机或依赖上一帧的东西：改成只由整数帧号 f 算出',
+        scanHint: '改成由 f 与固定种子算出；只用于计时的写法在同一行加 // determinism-ok: <理由>',
+      },
+    });
   } finally {
     ownerHost?.dispose();
   }

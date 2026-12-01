@@ -21,6 +21,7 @@ import { sha256, sha256File } from './record.mjs';
 import { captureGpuFrame, exposureTimes, rawYuvInputArgs, shotLock } from './yuv.mjs';
 import { telemetrySize, telemetryOutputArgs, createVisualCollector } from './visual-telemetry.mjs';
 import { beginPageQaFrame, samplePageQaFrame, endPageQaFrame, finishPageQaChunk, mergePageQaChunks } from './page-qa.mjs';
+import { meterPatchChecks } from './patch-check.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms).unref());
 const pad = n => String(n).padStart(6, '0');
@@ -97,15 +98,18 @@ async function feed(ff, buf, exited, signal, where) {
  * @param {object} [o.firstFilm]                   已打开的探测页，给第 0 路复用（省一次冷启动）
  * @param {AbortSignal} o.signal @param {Set} o.live  还没退出的子进程（调用方在 exit 钩子里杀）
  * @param {(e: {done:number, total:number, reused:number}) => void} [o.onProgress]
+ * @param {object} [o.gpuMeter]  显卡秒计量器（lib/usage.mjs 的 createGpuMeter）：每一路开始渲一帧 begin、像素读回 end，补丁守卫读记录的那段扣掉；
+ *                                任一路单帧超时、渲染失败或外面中止时这里同步 stop（先冻结计量再清理）
  */
 export async function renderRange(o) {
   const {
     dir, query, w, h, fps, chunks, intermediate, outputs, workDir, reuse = false, key = null,
-    openOptions, signal: outer, live, onProgress, settle = 'none', frameTimeoutMs,
+    openOptions, signal: outer, live, onProgress, settle = 'none', frameTimeoutMs, gpuMeter,
     samples = 1, shutter = 0.5,
   } = o;
   const ac = new AbortController();
-  const abort = e => { if (!ac.signal.aborted) ac.abort(e); };
+  // 任一路单帧超时、渲染失败或外面中止，都先走这里：同步冻结显卡秒计量（各路正在渲的帧算到此刻，之后读回的帧不再数），再去清理
+  const abort = e => { if (!ac.signal.aborted) { gpuMeter?.stop(); ac.abort(e); } };
   const onOuter = () => abort(outer.reason);
   if (outer.aborted) throw outer.reason;
   const signal = ac.signal;
@@ -247,18 +251,21 @@ export async function renderRange(o) {
         const f0 = Date.now();
         let img;
         const recordPage = async (onPng = null) => {
-          pageFrames.push(await endPageQaFrame(film, { frame: f, fps, onPng, peaks }));
+          gpuMeter?.pause(k);   // 页面质检采样不算显卡秒（读回之后才采的那次，这一路已经结算，暂停与继续都不起作用）
+          try { pageFrames.push(await endPageQaFrame(film, { frame: f, fps, onPng, peaks })); } finally { gpuMeter?.resume(k); }
         };
         if (qa) await beginPageQaFrame(film);
+        gpuMeter?.begin(k);                            // 出帧计时从质检初始化做完开始……
+        const onReadback = () => gpuMeter?.end(k);     // ……到像素读回主机内存那一刻止（之后的检查不算）
         if (useGpuCapture) {
           img = await captureGpuFrame(film, t, {
             w, h, format: intermediate, samples, shutter, fps, dur: film.contract?.dur ?? Infinity,
             lock: shotLock({ frame: f, fps, pageFps: film.contract?.pageFps }),
-            timeoutMs: frameTimeoutMs, settle, where, signal, afterFirstSample: qa && recordPage,
+            timeoutMs: frameTimeoutMs, settle, where, signal, afterFirstSample: qa && recordPage, onReadback,
           });
         } else {
           await renderFrame(film, t, { timeoutMs: frameTimeoutMs, settle, where, signal });
-          img = await film.capture(intermediate);
+          img = await film.capture(intermediate, undefined, onReadback);
           film.check();
         }
         if (qa && samples === 1) await recordPage(intermediate === 'png' ? img : null);
@@ -275,6 +282,9 @@ export async function renderRange(o) {
       if (qa) meta.pageQa = await finishPageQaChunk(film, pageFrames, peaks, revisit, { ...qa.plates, signal });
       handedOff = true;
       return { done: finish(meta).finally(cleanup) };
+    } catch (e) {
+      abort(e);   // 先中止各路、冻结计量，再等 FFmpeg 清理（清理要等它退出，不能让别的路在这段时间里继续计费、多记完成帧）
+      throw e;
     } finally {
       if (!handedOff) await cleanup();
     }
@@ -317,6 +327,8 @@ export async function renderRange(o) {
       if (signal.aborted) throw signal.reason;
       if (claimPeek() === null && !film) return;   // 没活：不必开浏览器
       film ??= await openFilm(dir, { ...openOptions, handleSignals: false, signal });
+      // 计量边界：这一路页面上补丁守卫读记录的耗时从显卡秒里扣掉（守卫照常判补丁失败）
+      if (gpuMeter) meterPatchChecks(film.page, { pause: () => gpuMeter.pause(k), resume: () => gpuMeter.resume(k) });
       for (const p of film.requests.keys()) hashOf(p);   // 页面刚就绪时的内容：渲染中途有人改文件，旁注也不会记成改后的
       info ??= film.info; contract ??= film.contract;
       for (let i = claim(); i !== null; i = claim()) {
@@ -338,6 +350,7 @@ export async function renderRange(o) {
       if (tail) await tail.catch(() => {});   // 关浏览器、返回之前，后台收尾的 FFmpeg 与半成品都已清理
       await Promise.all([sequentialFilm?.close(), seekFilm?.close()]);
       if (film) {
+        if (gpuMeter) meterPatchChecks(film.page, null);
         for (const [p, s] of film.requests) deps.set(p, s);
         for (const u of film.external) external.add(u);
         for (const w of film.warnings) warnings.push(w);

@@ -39,6 +39,8 @@
 //                                     evaluate 自己失败时也先读，有记录抛 failure.shader-error（render(t) 抛的补丁错不归 render-throw），没有再抛原错
 //   patchCheck(page, where?)          读记录，有一条就抛 failure.shader-error。没被 watchPatchModules 看着的页面（调用方自己开的）
 //                                     改在页面里按资源加载记录找 patch.js 的地址，不跳过
+//   meterPatchChecks(page, { pause, resume } | null)   计量边界：守卫读记录的那段前后调 pause / resume，显卡秒扣掉检查耗时
+//   evaluateReturning(page, onReturn, fn, arg) → Promise   经守卫 evaluate；结果交回主机那一刻（读记录之前）调 onReturn（出帧路径记读回完成）
 //   readPatchErrors({ urls, re, secret }) → Promise<[{ fn, anchor, message }]>   在页面里执行（page.evaluate）：urls 是渲染器认下来的 patch.js 地址（不带 #片段），
 //                                     null = 按 re 在 performance 的资源记录里找；secret 是这一页登记口的口令（没有登记口的不用给）
 //   patchMiss(src, where?) → RenderError | null   src 是记录数组，或页面的报错文字（可带堆栈）；都只认带 PATCH_TAG 的（数组里不看排第几，有几条算几处）；where 写在信息前面
@@ -47,7 +49,7 @@ import { RenderError } from './errors.mjs';
 
 export const PATCH_TAG = '[BEIMING_SHADER_PATCH_ERROR]';
 
-const PATCH_MODULE = /^[^?#]*\/shade\/patch\.js([?#]|$)/, WATCHED = new WeakMap();   // page → { urls: 这一页加载过、认下来的 patch.js 地址, pending: 还在比正文的响应, evaluate: 没加守卫的 page.evaluate, secret: 登记口的口令 }
+const PATCH_MODULE = /^[^?#]*\/shade\/patch\.js([?#]|$)/, WATCHED = new WeakMap();   // page → { urls: 这一页加载过、认下来的 patch.js 地址, pending: 还在比正文的响应, evaluate: 没加守卫的 page.evaluate, secret: 登记口的口令, boundary: 计量边界 }
 export const isPatchModule = url => PATCH_MODULE.test(String(url));
 
 // 同一个地址再 import 一次拿到的是页面模块表里的同一个实例；加载失败的（404）页面自己也没加载成，不会有记录
@@ -115,15 +117,42 @@ export async function watchPatchModules(page) {
     const p = r.text().then(text => { if (text === source) urls.add(r.url().split('#')[0]); }, () => {}).finally(() => pending.delete(p));   // 页面已关之类取不到正文的：不认
     pending.add(p);
   });
-  page.evaluate = async (...args) => {
-    let out;
-    try { out = await evaluate(...args); } catch (e) {
-      await patchCheck(page).catch(miss => { if (miss instanceof RenderError) throw miss; });   // 页面已关之类读不了的：抛原来的错
-      throw e;
-    }
-    await patchCheck(page);
-    return out;
-  };
+  page.evaluate = (...args) => guarded(page, args, null);
+}
+
+// 守卫：evaluate 的结果交回调用方之前读一遍补丁记录（evaluate 自己失败时也先读）。onReturn 在页面把结果交回主机的那一刻调，
+// 早于读记录；读记录那段按这一页登记的计量边界扣掉（meterPatchChecks）。补丁失败的判定与没有计量时完全一样
+async function guarded(page, args, onReturn) {
+  const { evaluate } = WATCHED.get(page);
+  let out;
+  try { out = await evaluate(...args); } catch (e) {
+    await meteredCheck(page).catch(miss => { if (miss instanceof RenderError) throw miss; });   // 页面已关之类读不了的：抛原来的错
+    throw e;
+  }
+  onReturn?.();
+  await meteredCheck(page);
+  return out;
+}
+async function meteredCheck(page) {
+  const boundary = WATCHED.get(page)?.boundary;
+  boundary?.pause();
+  try { await patchCheck(page); } finally { boundary?.resume(); }
+}
+
+// 计量边界（显卡秒，口径见 lib/usage.mjs）：出帧的一路给自己的页面登记 { pause(), resume() }，守卫每次读补丁记录前后各调一次，
+// 检查耗时单独扣掉；传 null 撤掉。没被 watchPatchModules 看着的页面没有守卫，登记不起作用
+export function meterPatchChecks(page, boundary) {
+  const st = WATCHED.get(page);
+  if (st) st.boundary = boundary;
+}
+
+// 经守卫驱动一次 evaluate，像素等结果从页面交回主机的那一刻（守卫读补丁记录之前）调 onReturn：出帧路径在这里记读回完成，
+// 之后读记录时取消也不漏记这一帧。没被看着的页面照常 evaluate，返回后调 onReturn
+export async function evaluateReturning(page, onReturn, ...args) {
+  if (WATCHED.has(page)) return guarded(page, args, onReturn);
+  const out = await page.evaluate(...args);
+  onReturn?.();
+  return out;
 }
 
 export async function patchCheck(page, where = '') {

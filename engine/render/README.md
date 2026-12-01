@@ -106,6 +106,18 @@ node engine/render/video.mjs films/x                          # 出到 films/x/o
 - **渲染槽位**（可选）：设 `RENDER_SLOTS=N`（或 `--slots N`）时整台机器同时最多 N 个渲染，多出来的排队（`--no-wait` 直接退出 5，等超过 `--wait-timeout` 退出 124）。
 - **共享 GPU 守卫**：有 `nvidia-smi` 的工作站开渲前采样，任一卡占用 > `BEIMING_GPU_BUSY_UTIL`（默认 10%）、空闲显存 < `BEIMING_GPU_MIN_FREE_MB`（默认 2048）或 ComfyUI 队列（`COMFY_URL`）有任务就等；从不终止别人的进程。`--no-guard` 关掉。
 
+### 显卡秒的口径
+
+全仓库只有这一处定义，代码在 `lib/usage.mjs`；出片管线（`beiming/api` 的帧源 render 调用）、逐帧渲染器与出片编排都按它计，作业系统的账本据此记 `gpuSeconds`。
+
+- **从哪一刻到哪一刻**：每一路每一帧，从这一帧的页面质检初始化做完、开始渲（定位到这一时刻、画、时间超采样的各个子帧）起，到这一帧的像素读回主机内存那一刻止，单调时钟计。中途的页面质检采样与补丁守卫检查扣掉；读回之后的补丁检查、解码、哈希都不算。
+- **多路并行**：各路分别计、直接相加。4 路同时各渲 1 秒记 4 显卡秒；它是「占用显卡的工作量」，不是墙钟。
+- **被中断、单帧超时、失败时**：一收到停止、任一路首次单帧超时或渲染失败，所有路的计量同步冻结在这一刻：已读回的帧照上面算，每一路正在渲的那一帧也算到停止那一刻；`renderedFrames` 只数读回完成的帧。清理期间其他路之后才完成的帧不再计。
+- **不算**：浏览器启动与页面加载、续跑复用的块与缓存命中的帧（这一轮没渲）、送编码器与编码、拼接、混音与封装、探测与机器 QA。
+- **写在哪**：`video.mjs` 的运行记录 `usage: { gpuSeconds, renderedFrames, final }`。一收到停止先同步写一份快照（`final: false`，只供事后核对），收尾做完再写定稿（`final: true`）；读用量的一方只认定稿。`film build` 的信封 `data.cost` 是同一个数（见 [tools/film](../../tools/film/README.md)「7. 退出码与 --json」）。
+- **停止通知**：父进程经 IPC 发 `{ type: 'stop' }` 时，渲染器按 SIGTERM 收尾（中止、关浏览器与 FFmpeg、写定稿）并以 143 退出。Windows 上没有能让对方收尾的信号，出片编排一律先发这个通知、等渲染器自己退出，等不到再结束进程树。
+- **还没量的**：离屏渲染器（`--renderer offscreen`）、原生（B）与光追（D）路线、`still.mjs` 与常驻守护进程、`film stills` / `film render` 帧段。哪些命令报用量只登记在 `tools/film/lib/session.mjs` 的 `METERED_COMMANDS` 一处；没登记的信封不带 `data.cost`，经远程工具派发时用量标为不完整、进待补账。
+
 ## 8. 失败、信号与退出码
 
 任何失败都停下其余各路，杀掉 FFmpeg、关掉浏览器、删掉临时目录、释放锁与槽位，写 `status: failed` 的运行记录，然后按下表退出——渲染错误 30 秒内退出（`tests/render/failure.test.mjs` 逐个夹具核对，含进程残留检查）。收到 SIGINT / SIGTERM 同样收尾，退出 130 / 143；SIGHUP 按 SIGTERM 处理；收尾时再按一次 Ctrl-C 立即退出。

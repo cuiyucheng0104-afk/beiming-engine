@@ -44,7 +44,7 @@ export function parseModule(file) {
   if (/^export\s+default\s+/m.test(src)) add('default', 'default');
 
   const deps = [];
-  for (const m of src.matchAll(/^import\s+(?:[\w$]+\s*,?\s*)?(?:\{[^}]*\})?\s*(?:[\w$]+)?\s*from\s*['"]([^'"]+)['"]/gm)) deps.push(resolveDep(file, m[1]));
+  for (const m of src.matchAll(/^import\s+(?:(?:[\w$]+\s*,\s*)?(?:\*\s+as\s+[\w$]+\s+|\{[^}]*\}\s*)|[\w$]+\s+)from\s*['"]([^'"]+)['"]/gm)) deps.push(resolveDep(file, m[1]));
 
   const head = src.split('\n', 1)[0] ?? '';
   const summary = head.startsWith(PREFIX) ? head.slice(PREFIX.length).replace(/\s*$/, '') : '';
@@ -89,12 +89,20 @@ export const command = defineCommand({
   options: {
     check: { type: 'boolean', describe: '只核对，不写文件（漂移时退出 4）' },
   },
-  exitCodes: { 0: '成功', 2: '用法错误', 4: '核对不通过（索引与 engine/offscreen/tsl/*.js 漂移）' },
+  exitCodes: { 0: '成功', 2: '用法错误', 4: '核对不通过（索引缺失或与 engine/offscreen/tsl/*.js 漂移）' },
   examples: ['node tools/tsl-skill-index.mjs --check'],
   run(ctx) {
     const mods = scanModules();
     if (ctx.opts.check) {
-      const have = fs.readFileSync(OUT_FILE, 'utf8');
+      let have;
+      try {
+        have = fs.readFileSync(OUT_FILE, 'utf8');
+      } catch (e) {
+        if (e?.code === 'ENOENT') {
+          throw new CliError('contract.stale', `${OUT_REL} 缺失`, '运行 node tools/tsl-skill-index.mjs 重新生成，再提交生成物；不要手改');
+        }
+        throw e;
+      }
       if (have !== renderIndex(mods)) {
         throw new CliError('contract.stale', `${OUT_REL} 与 engine/offscreen/tsl/*.js 漂移`, '运行 node tools/tsl-skill-index.mjs 重新生成，再提交生成物；不要手改');
       }

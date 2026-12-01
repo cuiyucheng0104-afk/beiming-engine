@@ -208,9 +208,67 @@
         "value": { "type": "float", "emit": "svm_vector_math_value({operation}u, {a}, {b})" }
       }
     },
-    "wave_texture": { "blender": "ShaderNodeTexWave", "status": "unsupported", "reason": "还没移植（kernel/svm/wave.h）" },
-    "voronoi_texture": { "blender": "ShaderNodeTexVoronoi", "status": "unsupported", "reason": "还没移植（kernel/svm/voronoi.h）" },
-    "layer_weight": { "blender": "ShaderNodeLayerWeight", "status": "unsupported", "reason": "还没移植（kernel/svm/fresnel.h svm_node_layer_weight）" },
+    "geometry": {
+      "blender": "ShaderNodeNewGeometry",
+      "status": "supported",
+      "source": "kernel/svm/geometry.h svm_node_geometry（只有 Normal 输出：NODE_GEOM_N 取 sd->N，世界坐标）",
+      "inputs": {},
+      "outputs": { "normal": { "type": "vector", "emit": "svm_geometry_normal((*sd).N)" } }
+    },
+    "layer_weight": {
+      "blender": "ShaderNodeLayerWeight",
+      "status": "supported",
+      "source": "kernel/svm/fresnel.h svm_node_layer_weight（closure/bsdf_util.h fresnel_dielectric_cos）",
+      "inputs": {
+        "blend": "float",
+        "normal": { "type": "vector", "worldNormal": "世界坐标里的法线；Blender 里没接线时 Cycles 取着色法线，导出器接一个几何法线节点" }
+      },
+      "outputs": {
+        "fresnel": { "type": "float", "emit": "svm_layer_weight_fresnel({blend}, {normal}, (*sd).wi, ((*sd).flag & SD_BACKFACING) != 0u)" },
+        "facing": { "type": "float", "emit": "svm_layer_weight_facing({blend}, {normal}, (*sd).wi)" }
+      }
+    },
+    "wave_texture": {
+      "blender": "ShaderNodeTexWave",
+      "status": "supported",
+      "source": "kernel/svm/wave.h svm_node_tex_wave、svm_wave（扭曲那一支调 kernel/svm/fractal_noise.h noise_fbm）",
+      "options": {
+        "waveType": { "enum": { "bands": 0, "rings": 1 } },
+        "bandsDirection": { "enum": { "x": 0, "y": 1, "z": 2, "diagonal": 3 } },
+        "ringsDirection": { "enum": { "x": 0, "y": 1, "z": 2, "spherical": 3 } },
+        "waveProfile": { "enum": { "sin": 0, "saw": 1, "tri": 2 } }
+      },
+      "inputs": {
+        "vector": "vector",
+        "scale": "float",
+        "distortion": "float",
+        "detail": { "type": "float", "constantOnly": "扭曲的倍频数照 Cycles 不封顶，编译时要知道它不超过核心的上限", "max": 31, "min": 0, "legacyBelowMin": "Blender 的细节不小于 0，导出器照下限拒；核心不拒旧场景包里的负细节，照旧版至少算一层（Cycles 在不大于 −1 时一层也不算、归一成 0/0）" },
+        "detailScale": "float",
+        "detailRoughness": "float",
+        "phaseOffset": "float"
+      },
+      "outputs": {
+        "fac": { "type": "float", "emit": "svm_node_tex_wave({waveType}u, {bandsDirection}u, {ringsDirection}u, {waveProfile}u, {vector}, {scale}, {distortion}, {detail}, {detailScale}, {detailRoughness}, {phaseOffset})" },
+        "color": { "type": "color", "emit": "svm_node_tex_wave_color({waveType}u, {bandsDirection}u, {ringsDirection}u, {waveProfile}u, {vector}, {scale}, {distortion}, {detail}, {detailScale}, {detailRoughness}, {phaseOffset})" }
+      }
+    },
+    "voronoi_texture": {
+      "blender": "ShaderNodeTexVoronoi",
+      "status": "supported",
+      "source": "kernel/svm/voronoi.h svm_node_tex_voronoi、fractal_voronoi_x_fx、voronoi_f1（三维），util/hash.h hash_int3_to_float3",
+      "options": {
+        "dimensions": { "enum": { "3d": 3 }, "unsupported": ["1d", "2d", "4d"] },
+        "feature": { "enum": { "f1": 0 }, "unsupported": ["f2", "smooth_f1", "distance_to_edge", "n_sphere_radius"] },
+        "distance": { "enum": { "euclidean": 0, "manhattan": 1, "chebychev": 2 }, "unsupported": ["minkowski"] },
+        "normalize": { "bool": [false, true] }
+      },
+      "inputs": { "vector": "vector", "scale": "float", "detail": "float", "roughness": "float", "lacunarity": "float", "randomness": "float" },
+      "outputs": {
+        "distance": { "type": "float", "emit": "svm_node_tex_voronoi_f1_3d_distance({distance}u, {normalize}, {vector}, {scale}, {detail}, {roughness}, {lacunarity}, {randomness})" },
+        "color": { "type": "color", "emit": "svm_node_tex_voronoi_f1_3d_color({distance}u, {normalize}, {vector}, {scale}, {detail}, {roughness}, {lacunarity}, {randomness})" },
+        "position": { "type": "vector", "emit": "svm_node_tex_voronoi_f1_3d_position({distance}u, {normalize}, {vector}, {scale}, {detail}, {roughness}, {lacunarity}, {randomness})" }
+      }
+    },
     "tangent": { "blender": "ShaderNodeTangent", "status": "unsupported", "reason": "各向异性的闭包还没接切线" },
     "attribute": { "blender": "ShaderNodeAttribute", "status": "unsupported", "reason": "场景包的几何属性只有位置与角法线，没有自定义属性" },
     "emission": { "blender": "ShaderNodeEmission", "status": "unsupported", "reason": "闭包节点：节点图现在只接原理化 BSDF 的输入" },

@@ -2909,7 +2909,7 @@ mod tests {
             ],
             "outputs": { "baseColor": { "node": "c", "output": "color" }, "normal": { "node": "mul", "output": "vector" } }
         });
-        let (functions, dispatch) = kernel_code(&[(0, body(&inked)), (3, body(&math)), (5, body(&crate::nodegraph::tests::grainy())), (6, body(&ramp))]);
+        let (functions, dispatch) = kernel_code(&[(0, body(&inked)), (3, body(&math)), (5, body(&crate::nodegraph::tests::grainy())), (6, body(&ramp)), (7, body(&crate::nodegraph::tests::layered()))]);
         let mut k = Kernel { features: 0, functions: String::new(), volume_functions: String::new(), geometry_functions: String::new(), graph_functions: String::new(), graph_dispatch: String::new(), hash: 0 };
         let template = kernel_template();
         assert_eq!(kernel_source(&template, &k), template);
@@ -3562,12 +3562,13 @@ mod tests {
             "outputs": { "baseColor": { "node": "c", "output": "color" } }
         });
         let body = |g: &serde_json::Value| compile(&Graph::parse(g, "g").unwrap(), "m", "g").unwrap();
-        let (functions, dispatch) = kernel_code(&[(0, body(&crate::nodegraph::tests::grainy())), (1, body(&ramp))]);
+        let (functions, dispatch) = kernel_code(&[(0, body(&crate::nodegraph::tests::grainy())), (1, body(&ramp)), (2, body(&crate::nodegraph::tests::layered()))]);
         let k = Kernel { features: 0, functions: String::new(), volume_functions: String::new(), geometry_functions: String::new(), graph_functions: format!("{SVM}\n{functions}"), graph_dispatch: dispatch, hash: 0 };
         let graphed = kernel_source(&t, &k);
         assert!(!graphed.contains("min(i32("));
-        assert_eq!(graphed.matches("= clamp(i32(").count(), 6 + 2);
-        assert!(graphed.contains("let n = clamp(i32(detail), 0, 15);") && graphed.contains("let i = clamp(i32(f), 0, RAMP_TABLE_SIZE - 1);"));
+        assert_eq!(graphed.matches("= clamp(i32(").count(), 6 + 3);
+        assert!(graphed.contains("let n = clamp(i32(min(max(detail, 0.0), f32(max_octaves))), 0, max_octaves);") && graphed.contains("let i = clamp(i32(f), 0, RAMP_TABLE_SIZE - 1);"));
+        assert!(graphed.contains("let n = clamp(i32(ceil(detail)), 0, 15);"), "Voronoi 的倍频数同样两头夹");
         for (t, hwrt) in [(&t, false), (&t, true), (&graphed, false), (&graphed, true)] {
             let k = kernel_wgsl(t, &KernelVariant::new(hwrt, KernelSwitches::default(), 0));
             // 环境贴图的行、列累积表：第 0 行、第 0 列不往前读一格（无符号下标减 1 会绕成 0xffffffff）

@@ -28,7 +28,13 @@ const OFFSCREEN_CLI = path.join(ROOT, 'engine', 'offscreen', 'cli.mjs');
 const OWNER_MARK = '.offscreen-farm-owner';
 const pad = n => String(n).padStart(6, '0');
 const sha256File = p => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
-const repoRel = p => { const r = path.relative(ROOT, p); return (r.startsWith('..') || path.isAbsolute(r) ? p : r.split(path.sep).join('/')); };
+const repoRel = p => {
+  const abs = path.resolve(p);
+  const r = path.relative(ROOT, abs);
+  if (!r) return '.';
+  if (r === '..' || r.startsWith(`..${path.sep}`) || path.isAbsolute(r)) return abs;
+  return r.split(path.sep).join('/');
+};
 
 // ── 切片规划（纯函数；边界只由 from/to/target/seams/block 决定，与槽位数无关，同一区间切法永远相同） ──
 
@@ -339,13 +345,13 @@ export const command = defineCommand({
       data: {
         work: repoRel(file), from, to, width, height, fps, slots, gop, timescale, seconds: +seconds.toFixed(2),
         workDir: o.keep ? repoRel(workDir) : null,
-        shards: results.map(({ frameHashes, ...r }) => r),
+        shards: results.map(({ frameHashes, file: shardPath, ...r }) => ({ ...r, file: path.basename(shardPath) })),
         frameHashes: results.flatMap(r => r.frameHashes ?? []),
         verify: merged.verify,
         adapter: first.adapter,
         env: { node: process.version, ffmpeg: ffLine },
       },
-      outputs: [{ path: out, sha256: sha256File(out), kind: 'video' }],
+      outputs: [{ path: repoRel(out), sha256: sha256File(out), kind: 'video' }],
     };
   },
 });
