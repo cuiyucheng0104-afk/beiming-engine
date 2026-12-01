@@ -186,25 +186,6 @@ node --test 'beiming/kernel/conformance/*.test.mjs' 'beiming/calib/*.test.mjs' \
 node tools/nightly/rebuild.mjs                                                                          # 夜间第三步：带锁基准探针样片两次独立实渲逐位重建核验
 ```
 
-### 自有执行机（仓库变量 `BEIMING_OWN_RUNNERS`）
-
-GitHub 的 4 核托管机器上，一个 PR 的检查要十三四分钟，慢在运行本身（排队只有几秒）。Linux 上的重活可以挪到维护者自己的机器上：
-
-| 检查 | 变量为 `true` 时去哪 |
-|---|---|
-| `unit (Node 22)`、`render (tests-beiming)`、`render (tests-beiming-api)`、`render (tests-beiming-bench)`、`render (tests-engine)`、`render (tests-rest)`、`render (smoke)` | Linux 执行机，标签 `[self-hosted, linux, x64, beiming-linux]`（`rog-5090` 上的两个容器 `rog-5090-linux-1`、`rog-5090-linux-2`；两台 Windows 机器的 WSL 里各一个 `window-A1-linux`、`window-B1-linux`） |
-| `windows-paths` 四路与汇总门、`filter`、`check`、`smoke-render`、`env-smoke` 三平台与汇总门 | 始终在托管机器 |
-
-- **开关**：`runs-on` 写成 `vars.BEIMING_OWN_RUNNERS == 'true' && (非 PR，或本仓库分支且不是 dependabot 的 PR) && 自有标签 || 'ubuntu-24.04'`。变量没设或不是 `true` 时取值就是原来的 `ubuntu-24.04`，行为一个字不变；检查名不变，`smoke-render` 照旧汇总。
-- **信任边界**：只有推送、手动、`release.yml` 复用和本仓库分支的 PR 会上自有机器；外部仓库的 PR 与 dependabot 的依赖升级 PR 一律留在托管机器（不受信的代码和新依赖的安装脚本不碰自有机器）。`tests/ci/workflows.test.mjs` 核对 `unit`、`render` 的写法，其他 job 不许指向自有机器。
-- **windows-paths 为什么不挪**：在两台 Windows 机器上照这个 job 的步骤实测，单跑一遍 928 秒，比托管机器（约 800 秒）还慢；同一台同时跑两遍各 1231 秒，空闲内存只剩 319 MB。这一项主要耗在单线程的 Python 测试和进程开销上，多核帮不上；另外这两台有真显卡，托管机器上因为没显卡而跳过的离屏出片测试会真跑，在这两台上不过。所以不设 Windows 原生执行机，这两台只用 Linux 子系统里、不挂宿主盘的容器接 CI；`windows-paths` 靠拆成四路缩短。
-- **每个执行机一次只接一个任务**，并行靠多台：Linux 执行机各是一个独立容器（自己的 `/tmp`、家目录缓存、网络和端口，`apt` 锁互不相干），两个任务同时跑不会互相踩临时目录、端口或输出目录。
-- **工作区**：执行机复用工作目录，`actions/checkout` 默认先 `git clean -ffdx` 再检出，上一次的 `out/`、`node_modules/`、字体子集都会清掉；`npm ci` 本来就重装 `node_modules`。家目录里的缓存（npm、FFmpeg、Playwright 浏览器、工具缓存里的 Node 与 Python）留着复用，内容都按版本或哈希定位。Python 依赖装进工具缓存里的那份 Python，会在两次任务之间留下：锁文件按哈希重装，不会装错版本，但别的分支装过、本分支没声明的包可能还在。
-- **与托管机器对齐**：容器基于 Ubuntu 24.04，预装锁定版本 headless shell 的系统库与字体、Rust（托管镜像也有）；Node、Python、FFmpeg、浏览器本体仍由流程自己装。实测同一提交在容器里跑，各路的通过数与跳过数和托管机器一致，`smoke` 的金标准比对通过。
-- **资源**：`rog-5090` 上的两个容器各钉 6 个能效核、CPU 权重调低、内存封顶 14 GiB，不给显卡、不挂宿主其他目录，显卡任务照常；Windows 机器的 WSL 虚拟机封顶 8 个逻辑核、9 GiB（渲染测试一路实测峰值约 6.6 GiB）。
-
-关掉：把仓库变量删掉或改成别的值，下一次运行就回到托管机器。执行机都离线时任务会一直排队（不会自动退回托管机器），这时也应先关掉变量。
-
 ## 金标准首次采集
 
 smoke-render 在 SwiftShader 下的平台键是 `linux-swiftshader`（本机用 SwiftShader 模拟时是 `<系统>-swiftshader`）。比对工具与清单格式归 `tools/baseline/`、`docs/style-baselines/POLICY.md`（基线工作包）。`tests/golden/linux-swiftshader/manifest.json` 已审批入库，CI 默认执行比对；其他尚未建基线的平台在 `--golden auto` 下会直接跳过采集（避免每次空耗 3–4 分钟只采不比）。需要为新平台首次采集候选时，可按环境二选一：
