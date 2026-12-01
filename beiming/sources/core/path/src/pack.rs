@@ -1663,6 +1663,10 @@ pub fn build_at(p: &mut Pack, k: usize, t: f32, size: (u32, u32), preset: Option
         }
     }
     let cam = between(p.camera_matrix(k), p.camera_matrix(k + 1), "frames.camera")?;
+    // 两行各自过了 `check_tables`，插值出来的却可能压扁（前后两帧镜像相反时窗口正中左上 3×3 全 0），相机的朝向会算出非数值
+    if !used_axes_ok(&cam.to_cols_array(), None) {
+        return Err(fail(UNSUPPORTED, "frames.camera", format!("第 {k}、{} 帧之间快门里位置 {t} 处插值出的相机矩阵 -Z 列、Y 列有压扁成 0 的或两列共线，定不出相机的朝向，这个读入器不收", k + 1)).into());
+    }
     for (i, m) in mats {
         p.frames_instances.data[ri.start + i * 16..][..16].copy_from_slice(&m.to_cols_array());
     }
@@ -2305,6 +2309,12 @@ mod tests {
         assert_eq!(world(&build_at(&mut p, 0, 0.9, (64, 32), None, &presets(), None).unwrap(), 1), Mat4::IDENTITY);
         let e = build_at(&mut p, 1, 0.5, (64, 32), None, &presets(), None).map(|_| ()).unwrap_err();
         assert_eq!(e.downcast_ref::<PackError>().map(|e| (e.code, e.at.as_str())), Some((BAD_ARGUMENT, "frame")));
+        // 相机前后两帧镜像相反：两行各自合法，窗口正中插值出的左上 3×3 全 0，报不支持，不让非数值进相机
+        p.frames_camera.data[2..18].copy_from_slice(&Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0)).to_cols_array());
+        check_tables(&p).unwrap();
+        let e = build_at(&mut p, 0, 0.5, (64, 32), None, &presets(), None).map(|_| ()).unwrap_err();
+        assert_eq!(e.downcast_ref::<PackError>().map(|e| (e.code, e.at.as_str())), Some((UNSUPPORTED, "frames.camera")));
+        p.frames_camera.data.copy_from_slice(&before.1);
         // 镜像又带切变的实例在快门内平移：Cycles 的分解合不回原样，报不支持，状态表不动
         let ms = |x: f32| Mat4::from_cols(glam::Vec4::new(-1.0, 0.0, 0.0, 0.0), glam::Vec4::new(1.0, 1.0, 0.0, 0.0), glam::Vec4::Z, glam::Vec4::new(x, 0.0, 0.0, 1.0));
         p.frames_instances.data[16..32].copy_from_slice(&ms(0.0).to_cols_array());
