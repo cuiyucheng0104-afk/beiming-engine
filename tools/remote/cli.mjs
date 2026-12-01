@@ -116,6 +116,7 @@ function makeBundle(sha, remoteTips, dir) {
 
 // 正在进行的远程运行：中断时据此等代理回报、写本机运行记录
 let active = null;
+const PIPE_GIVEUP_MS = 1000;
 let stopping = false;
 
 function writeRecord(m, t, manifest, { fetched = [], bad = [], t0 }) {
@@ -126,23 +127,36 @@ function writeRecord(m, t, manifest, { fetched = [], bad = [], t0 }) {
   return file;
 }
 
+// 信封里的用量标记取运行记录上的：usage 'complete' | 'incomplete'，usageGaps 写缺了什么；没有运行记录就是 incomplete / no-run-record
+const usageOf = record => (record?.usage ? { usage: record.usage, usageGaps: record.usageGaps || [] } : { usage: 'incomplete', usageGaps: ['no-run-record'] });
+
 // 中断：关掉到代理的连接（代理中断远端命令、写运行记录后退出），最多等 STOP_REPORT_MS，把代理交回的运行记录写到本机。
-// 写成了信封才带 runJson；没拿到（代理没写成、取回超时、本机写失败）就只带 remote.runId，调用方据此知道这一轮用量未知。
+// 本机记录已经写好（产物取回、核对完，正在等远端清理）时复用它，只补中断标记，不动已核验的交付清单。
+// 写成了信封才带 runJson；没拿到（代理没写成、取回超时、本机写失败）就只带 remote.runId 和用量不完整的标记。
 async function onInterrupt() {
   stopping = true;
   if (!active) return {};
-  const { m, t, runId, t0, run } = active;
-  await killTransports(STOP_REPORT_MS);   // 到点还没退出就强制结束本进程起的传输进程，run 随即交回
-  const res = await run.catch(() => null);
-  let runJson = null;
-  if (res?.manifest?.runId === runId) {
-    try { runJson = shown(writeRecord(m, t, res.manifest, { t0 })); } catch (e) { log(`写本机运行记录失败：${e.message}`); }
-  }
+  const { m, t, runId, t0, run, fetched, bad } = active;
+  await killTransports(STOP_REPORT_MS);   // 到点还没退出就强制结束本进程起的传输进程
+  // 传输进程的后代还拿着输出管道时 run 交不回来：再等一小会儿就当没拿到
+  const res = await Promise.race([run.catch(() => null), new Promise(r => setTimeout(r, PIPE_GIVEUP_MS).unref())]) ?? null;
+  let file = null, record = null;
+  try {
+    if (active.recordFile) {
+      record = { ...JSON.parse(fs.readFileSync(active.recordFile, 'utf8')), controllerInterrupted: true };
+      fs.writeFileSync(active.recordFile, JSON.stringify(record, null, 2) + '\n');
+      file = active.recordFile;
+    } else if (res?.manifest?.runId === runId) {
+      file = writeRecord(m, t, res.manifest, { fetched, bad, t0 });
+      record = res.manifest;
+    }
+  } catch (e) { file = null; record = null; log(`写本机运行记录失败：${e.message}`); }
+  const runJson = file ? shown(file) : null;
   return {
     message: runJson ? '收到中断，远端命令已停止，运行记录已取回' : '收到中断，远端命令已停止，但没取回运行记录（这一轮用量未知）',
     runJson,
-    outputs: runJson ? [{ path: runJson, sha256: sha256File(path.resolve(ROOT, runJson)), kind: 'remote-run' }] : [],
-    remote: { runId, machine: res?.manifest?.machine || null, timing: res?.manifest?.timing || null, envelope: res?.manifest?.envelope || null },
+    outputs: runJson ? [...(record.fetched || fetched), { path: runJson, sha256: sha256File(file), kind: 'remote-run' }] : [],
+    remote: { runId, machine: record?.machine || null, timing: record?.timing || null, envelope: record?.envelope || null, ...usageOf(record) },
   };
 }
 
@@ -167,16 +181,17 @@ async function remoteRun(m, { sha, cmd, fetch = [], setup = true, wait = 0, keep
   }
   if (stopping) throw new CliError(EXIT.SIGINT, 'interrupted', '远端命令开跑之前被中断');
   const run = agent(t, m, 'run', { sha, runId, bundle, cmd, fetch, setup, wait, slots: m.slots, env: m.env, watchStdin: true }, { keepStdin: true });
-  active = { m, t, runId, t0, run };
+  active = { m, t, runId, t0, run, fetched: [], bad: [], recordFile: null };
   const res = await run;
   if (stopping) return new Promise(() => {});   // 中断由 onInterrupt 收尾并输出信封
   const manifest = res.manifest || null;
   const files = manifest?.files || [];
   const machineDir = path.join(ROOT, 'out', 'remote', m.name);
   const destRoot = dest ? path.resolve(dest) : label === 'render' ? ROOT : path.join(machineDir, runId);
-  const fetched = [], bad = [];
+  const { fetched, bad } = active;
   if (res.runDir && files.length) {
     for (const f of files) {
+      if (stopping) return new Promise(() => {});
       const local = path.join(destRoot, ...f.path.split('/'));
       if (fs.existsSync(local) && sha256File(local) !== f.sha256) { bad.push(`${f.path}：本地已有同名但内容不同的文件，没有覆盖`); continue; }
       await t.get(t.remotePath(res.runDir, ...f.path.split('/')), local);
@@ -185,7 +200,9 @@ async function remoteRun(m, { sha, cmd, fetch = [], setup = true, wait = 0, keep
       fetched.push({ path: shown(local), sha256: got, kind: 'remote-output', size: f.size });
     }
   }
+  if (stopping) return new Promise(() => {});
   const manifestLocal = manifest ? writeRecord(m, t, manifest, { fetched, bad, t0 }) : null;
+  active.recordFile = manifestLocal;
   if (!keep && res.runId) await agent(t, m, 'cleanup', { runId }).catch(e => log(`清理远端工作树失败（${e.message}），之后运行 remote cleanup ${m.name}`));
   return { res, runId, fetched, bad, manifestLocal, seconds: +((Date.now() - t0) / 1000).toFixed(1) };
 }
@@ -198,7 +215,7 @@ function finish(r, label) {
     exitCode, outputs, runJson: r.manifestLocal ? shown(r.manifestLocal) : null,
     error: remoteCode !== 0 ? (r.res.error || { code: 'remote-failed', message: `远端退出码 ${remoteCode}`, hint: '看上面转发的日志' })
       : r.bad.length ? { code: 'fetch-mismatch', message: `取回校验失败：${r.bad.join('；')}`, hint: '重跑；已核对通过的文件保留在本地' } : null,
-    remote: { runId: r.runId, machine: r.res.manifest?.machine || null, timing: r.res.manifest?.timing || null, envelope: r.res.manifest?.envelope || null },
+    remote: { runId: r.runId, machine: r.res.manifest?.machine || null, timing: r.res.manifest?.timing || null, envelope: r.res.manifest?.envelope || null, ...usageOf(r.manifestLocal && r.res.manifest) },
     human: `${label}：远端退出码 ${remoteCode}；取回 ${r.fetched.length} 个文件（sha256 全部核对${r.bad.length ? `，${r.bad.length} 个失败` : '通过'}）；运行记录 ${r.manifestLocal ? shown(r.manifestLocal) : '无'}；用时 ${r.seconds} 秒${r.fetched.length ? `\n${r.fetched.map(f => `  ${f.path}  ${f.sha256.slice(0, 16)}…`).join('\n')}` : ''}`,
   };
 }

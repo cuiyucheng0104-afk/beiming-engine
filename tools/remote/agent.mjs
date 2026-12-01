@@ -19,10 +19,16 @@ const AGENT_VERSION = 1;
 // 中断后等远端命令自己收尾（打印带用量的信封）的上限；控制机等代理回报的上限 STOP_REPORT_MS 比它长，派发一侧的宽限期又比后者长
 const INNER_GRACE_MS = 5000;
 const [op, token] = process.argv.slice(2);
-const log = s => process.stderr.write(`[工作站] ${s}\n`);
+// 控制机被强杀时 stdin、stderr、stdout 的管道一起断开：之后只停止转发与输出，不因写管道出错退出，照常收集用量、写运行记录、清理
+let stderrOpen = true;
+process.stderr.on('error', () => { stderrOpen = false; });
+process.stdout.on('error', () => {});
+const toStderr = d => { if (!stderrOpen) return; try { process.stderr.write(d); } catch { stderrOpen = false; } };
+const log = s => toStderr(`[工作站] ${s}\n`);
 // 写完再退出（管道上 stdout 可能是异步的；run 时 stdin 的监听也会让进程不退出）
 const done = (exitCode, data = {}, error = null) => {
-  process.stdout.write(JSON.stringify({ ok: exitCode === 0, exitCode, command: `remote-agent ${op}`, error, outputs: [], runJson: null, warnings: [], agentVersion: AGENT_VERSION, ...data }) + '\n', () => process.exit(exitCode));
+  const text = JSON.stringify({ ok: exitCode === 0, exitCode, command: `remote-agent ${op}`, error, outputs: [], runJson: null, warnings: [], agentVersion: AGENT_VERSION, ...data }) + '\n';
+  try { process.stdout.write(text, () => process.exit(exitCode)); } catch { process.exit(exitCode); }
 };
 const die = (exitCode, code, message, hint = null, data = {}) => {
   try { fs.writeSync(1, JSON.stringify({ ok: false, exitCode, command: `remote-agent ${op}`, error: { code, message, hint }, outputs: [], runJson: null, warnings: [], agentVersion: AGENT_VERSION, ...data }) + '\n'); } catch { /* stdout 已关闭 */ }
@@ -74,13 +80,22 @@ function ensureRepo() {
 
 // ── 整机锁：文件独占创建；持有者进程已不在时接管 ──
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+// 本次作业的进程组（组号是远端命令首领的进程号）还有没有成员：true 有；false 已清空；null 确认不了。
+// 首领已回收时，组里还有成员系统就不会把这个号再分给新进程；与组号同号的进程又出现了，说明号已被复用，不能再认这个组。
+function groupAlive(pgid) {
+  if (process.platform === 'win32' || !pgid) return null;
+  try { process.kill(pgid, 0); return null; } catch (e) { if (e.code !== 'ESRCH') return null; }
+  try { process.kill(-pgid, 0); return true; } catch (e) { return e.code === 'ESRCH' ? false : null; }
+}
+// 槽位持有者还在：代理进程活着，或它留下的、确认归属的进程组还有成员
+const holderAlive = h => alive(h.pid) || (h.pgid ? groupAlive(h.pgid) === true : false);
 const held = new Set();
 function tryLock(p, info) {
   try { fs.writeFileSync(p, JSON.stringify(info), { flag: 'wx' }); held.add(p); return true; } catch (e) {
     if (e.code !== 'EEXIST') throw e;
     let cur = null;
     try { cur = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { /* 写到一半 */ }
-    if (cur && cur.host === os.hostname() && !alive(cur.pid)) { fs.rmSync(p, { force: true }); return tryLock(p, info); }
+    if (cur && cur.host === os.hostname() && !holderAlive(cur)) { fs.rmSync(p, { force: true }); return tryLock(p, info); }
     return false;
   }
 }
@@ -100,21 +115,52 @@ async function acquire(names, waitSec, info) {
 }
 
 // ── 子进程：输出转到 stderr；记住 stdout 尾部以便读取 C2 信封 ──
+// 子进程在 POSIX 上自成一组（组号 = 它的进程号），信号只发给这个组，从不按名字杀。
+// 首领退出后照样监管这个组：停止时在宽限期满还剩的成员整组 SIGKILL，正常结束时剩下的成员直接 SIGKILL；
+// 组清空（或确认不了）之后才交回结果，cleanup 写明：complete 已清空；incomplete 强杀后仍有成员；unconfirmed 组号可能已被复用、没再发信号。
+// 另开会话（setsid）的后代不在组里，管不到；它们拿着输出管道时，排空上限到了就销毁管道。
+const KILL_CONFIRM_MS = 3000;
+const PIPE_DRAIN_MS = 1000;
 let child = null;
 // 只按本进程亲手起的子进程（及它的进程组）发信号；Windows 没有优雅的中断，直接结束整棵树
 function killTree(c, sig = 'SIGKILL') {
   if (!c || c.exitCode !== null || c.signalCode !== null) return;
   try { if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(c.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); else process.kill(-c.pid, sig); } catch { try { c.kill(sig); } catch { /* 已退出 */ } }
 }
+async function clearGroup(pgid, untilMs) {
+  let killed = false;
+  for (;;) {
+    const state = groupAlive(pgid);
+    if (state === false) return 'complete';
+    if (state === null) return 'unconfirmed';
+    if (Date.now() >= untilMs) {
+      if (killed) return 'incomplete';
+      try { process.kill(-pgid, 'SIGKILL'); } catch { /* 下一轮再看 */ }
+      killed = true;
+      untilMs = Date.now() + KILL_CONFIRM_MS;
+    }
+    await sleep(50);
+  }
+}
 function runChild(cmd, args, { cwd, env }) {
   return new Promise(resolve => {
-    let tail = '';
+    let tail = '', settled = false, closed = false, exit = null;
     const bin = cmd === 'node' ? process.execPath : cmd;
-    try { child = spawn(bin, args, { cwd, env, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { return resolve({ code: null, error: e, tail }); }
-    child.stdout.on('data', d => { process.stderr.write(d); tail = (tail + d.toString('utf8')).slice(-(1 << 20)); });
-    child.stderr.on('data', d => process.stderr.write(d));
-    child.on('error', e => resolve({ code: null, error: e, tail }));
-    child.on('close', (code, signal) => { child = null; resolve({ code: code ?? (signal ? 128 + ({ SIGKILL: 9, SIGTERM: 15, SIGINT: 2 }[signal] || 1) : 1), tail }); });
+    let c;
+    try { c = child = spawn(bin, args, { cwd, env, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { return resolve({ code: null, error: e, tail, cleanup: 'complete' }); }
+    c.stopDeadline = null;   // 停止时由 abort 设：到点还剩的组成员整组强杀
+    const finish = result => { if (settled) return; settled = true; child = null; resolve({ tail, ...result }); };
+    c.stdout.on('data', d => { toStderr(d); tail = (tail + d.toString('utf8')).slice(-(1 << 20)); });
+    c.stderr.on('data', d => toStderr(d));
+    c.on('error', e => { if (c.pid === undefined) finish({ code: null, error: e, cleanup: 'complete' }); });
+    c.stdout.on('close', () => { closed = true; });
+    c.on('exit', async (code, signal) => {
+      exit = code ?? (signal ? 128 + ({ SIGKILL: 9, SIGTERM: 15, SIGINT: 2 }[signal] || 1) : 1);
+      const cleanup = process.platform === 'win32' ? 'complete' : await clearGroup(c.pid, c.stopDeadline ?? Date.now());
+      for (const end = Date.now() + PIPE_DRAIN_MS; !closed && Date.now() < end;) await sleep(20);
+      if (!closed) { c.stdout.destroy(); c.stderr.destroy(); }
+      finish({ code: exit, cleanup, pgid: c.pid });
+    });
   });
 }
 function lastEnvelope(text) {
@@ -179,9 +225,10 @@ async function opRun() {
     if (aborted) return;
     aborted = true;
     if (commandStarted && child) {
-      // 命令在跑：让它自己收尾，下面的主流程等它退出后照常写运行记录
+      // 命令在跑：让它自己收尾，下面的主流程等本次的进程组清空后照常写运行记录
       log('控制机已断开：中断远端命令，写运行记录后清理');
       const c = child;
+      c.stopDeadline = Date.now() + INNER_GRACE_MS;
       killTree(c, 'SIGINT');
       setTimeout(() => killTree(c, 'SIGKILL'), INNER_GRACE_MS).unref();
       return;
@@ -229,6 +276,12 @@ async function opRun() {
     }
     env.BEIMING_PYTHON = venvPython(venv);
   }
+  // 本次的进程组强杀后仍有成员（确认归属）时不交还槽位：锁里记下组号，组清空之前别的任务拿不到这个槽位（见 holderAlive）。
+  // 组号确认不了（可能已被复用）时照常释放：那时已无法判断剩下的是不是本次的进程，记在运行记录的 cleanup 里。
+  const keepSlotIfLeft = res => {
+    if (res.cleanup !== 'incomplete' || typeof slot !== 'string') return;
+    try { fs.writeFileSync(slot, JSON.stringify({ ...info, pgid: res.pgid, leftover: true })); held.delete(slot); } catch { /* 写不了就照常释放 */ }
+  };
   log(`运行：${req.cmd.join(' ')}`);
   const t2 = Date.now();
   commandStarted = true;
@@ -249,18 +302,25 @@ async function opRun() {
       ...(envelope.cost && typeof envelope.cost === 'object' && !Array.isArray(envelope.cost) && { cost: envelope.cost }),
     } : null,
     files, timing, finishedAt: new Date().toISOString(),
+    // 本次作业起的进程清没清空；没清空时可能还在消耗没记进来的显卡时间
+    cleanup: r.cleanup,
   };
+  // 用量是否完整：远端命令交回了 cost，且本次的进程都已清空，才算完整；缺哪样就写进 usageGaps，不让读的人去猜
+  manifest.usageGaps = [...(manifest.envelope?.cost ? [] : ['no-cost']), ...(r.cleanup === 'complete' ? [] : [`cleanup-${r.cleanup}`])];
+  manifest.usage = manifest.usageGaps.length ? 'incomplete' : 'complete';
   const manifestPath = path.join(D.runs, `${runId}.json`);
   if (aborted) {
     let written = true;
     try { fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n'); } catch (e) { written = false; log(`写运行记录失败：${e.message}`); }
     try { removeWorktree(runDir); } catch { /* 尽力 */ }
+    keepSlotIfLeft(r);
     releaseAll();
     // 运行记录没写成就不交回：控制机据此告知「没拿到用量」，不当成零
     return done(130, { runId, sha, manifestPath: written ? manifestPath : null, manifest: written ? manifest : null },
       { code: 'interrupted', message: written ? '控制机已断开，远端命令已中断，运行记录已写' : '控制机已断开，远端命令已中断，但运行记录没写成', hint: '重新运行同一条命令' });
   }
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  keepSlotIfLeft(r);
   releaseAll();
   if (req.watchStdin) { process.stdin.off('end', abort); process.stdin.off('close', abort); process.stdin.pause(); }
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.off(sig, abort);
@@ -276,7 +336,7 @@ function opCleanup() {
     const maxAge = (req.days ?? 7) * 86400_000;
     for (const e of fs.readdirSync(D.runs, { withFileTypes: true })) {
       if (!e.isDirectory()) continue;
-      const lockedBy = fs.readdirSync(D.locks).map(n => { try { return JSON.parse(fs.readFileSync(path.join(D.locks, n), 'utf8')); } catch { return null; } }).filter(h => h && alive(h.pid)).map(h => h.runId);
+      const lockedBy = fs.readdirSync(D.locks).map(n => { try { return JSON.parse(fs.readFileSync(path.join(D.locks, n), 'utf8')); } catch { return null; } }).filter(h => h && holderAlive(h)).map(h => h.runId);
       if (lockedBy.includes(e.name)) continue;
       if (Date.now() - fs.statSync(path.join(D.runs, e.name)).mtimeMs > maxAge || req.all) ids.push(e.name);
     }
@@ -284,7 +344,7 @@ function opCleanup() {
       const p = path.join(D.locks, n);
       let h = null;
       try { h = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { /* 坏锁 */ }
-      if (!h || (h.host === os.hostname() && !alive(h.pid))) fs.rmSync(p, { force: true });
+      if (!h || (h.host === os.hostname() && !holderAlive(h))) fs.rmSync(p, { force: true });
     }
   }
   const removed = [];

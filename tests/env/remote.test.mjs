@@ -264,6 +264,10 @@ test('remote run（local）：开跑即在标准错误告知运行编号与运�
     assert.equal(record.sha, m.head);
     assert.equal(record.exitCode, 130);
     assert.deepEqual(record.envelope.cost, SPENT);
+    assert.equal(record.usage, 'complete');
+    assert.deepEqual(record.usageGaps, []);
+    assert.equal(record.cleanup, 'complete');
+    assert.equal(env.remote.usage, 'complete');
     assert.ok(record.timing.total >= 0 && record.wallSeconds >= 0);
     assert.deepEqual(fs.readdirSync(path.join(m.remote, 'runs')).filter(n => !n.endsWith('.json')), [], '远端工作树应删掉');
     assert.deepEqual(fs.readdirSync(path.join(m.remote, 'locks')), [], '锁应释放');
@@ -331,31 +335,161 @@ test('端到端取消：代理写运行记录失败时，作业系统标待补�
   } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
 });
 
-test('端到端取消：工作站代理卡住、取回超时时，命令行限时退出，作业系统标待补账，不记零用量', { skip: process.platform === 'win32' && 'Windows 上没有优雅的中断信号' }, async () => {
+test('端到端取消：工作站代理的回报传不回来、取回超时时，命令行限时退出，作业系统标待补账，不记零用量', { skip: process.platform === 'win32' && 'Windows 上没有优雅的中断信号' }, async () => {
   const m = miniRepo();
   const pidFile = path.join(m.base, 'child.pid');
-  const orphanFile = path.join(m.base, 'orphan.pid');
-  // 远端命令不理中断，还起了一个另开进程组、拿着输出管道的后代：代理等不到它关管道，一直卡住
-  const stuck = "const fs=require('fs');const {spawn}=require('child_process');" +
-    `const o=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:['ignore','inherit','inherit']});fs.writeFileSync(${JSON.stringify(orphanFile)},String(o.pid));` +
-    `fs.writeFileSync(${JSON.stringify(pidFile)},String(process.pid));process.on('SIGINT',()=>{});setInterval(()=>{},1000);`;
+  const sleeperFile = path.join(m.base, 'sleeper.pid');
+  // 机器档案里的 node 换成一个包装：run 这一步把代理的输出丢掉，代理退出后还留一个拿着输出管道的进程，像断了线又不释放的连接
+  const wrapper = path.join(m.base, 'lossy-node.sh');
+  fs.writeFileSync(wrapper, `#!/bin/sh\nif [ "$2" = run ]; then ${JSON.stringify(process.execPath)} "$@" >/dev/null; sleep 60 & echo $! > ${JSON.stringify(sleeperFile)}; wait; exit 0; fi\nexec ${JSON.stringify(process.execPath)} "$@"\n`, { mode: 0o755 });
+  const machines = path.join(m.base, 'machines.json');
+  fs.writeFileSync(machines, JSON.stringify({ machines: { lossy: { transport: 'local', root: m.remote, node: wrapper } } }));
   try {
-    const queue = remoteQueue(m, makeJobWorkspace(m.base));
-    const job = enqueueRemote(queue, m, ['node', '-e', stuck]);
+    const queue = loadQueue(makeJobWorkspace(m.base).root, { handlers: { remote: createRemoteJobHandler({ cliPath: path.join(m.repo, 'tools/remote/cli.mjs'), cwd: m.repo, machinesFile: machines, verify: true }) } });
+    const job = queue.enqueue({ kind: 'draft', handler: 'remote', rev: 0, payload: { machine: 'lossy', commit: m.head, setup: false, command: ['node', '-e', spendOnInt(pidFile)] } });
     const running = queue.runJob(job.id);
-    await waitFor(() => fs.existsSync(pidFile) && fs.existsSync(orphanFile));
+    await waitFor(() => fs.existsSync(pidFile));
     const t0 = Date.now();
     const done = await queue.cancelJob(job.id);
     assert.equal(done.status, 'canceled');
     await running;
-    assert.ok(Date.now() - t0 < 30_000, '取回要有时限，不能让取消一直挂着');
+    assert.ok(Date.now() - t0 < 25_000, '取回要有时限，不能让取消一直挂着');
     assert.equal(queue.readLedger().filter(r => r.jobId === job.id).length, 0, '没拿到用量不许写零用量的行');
     const pending = terminalOf(queue, job.id).pendingSettlement;
     assert.ok(pending, '应标记待补账');
     assert.match(pending.recover.runId, new RegExp(`-${m.head.slice(0, 7)}-`));
   } finally {
-    // 只清理本测试的远端命令亲手起的那个后代
+    // 只清理本测试的包装脚本亲手起的那个进程
+    try { process.kill(+fs.readFileSync(sleeperFile, 'utf8'), 'SIGKILL'); } catch { /* 已不在 */ }
+    fs.rmSync(m.base, { recursive: true, force: true });
+  }
+});
+
+test('远端命令留下另开进程组、拿着输出管道的后代：代理限时销毁管道，照常写运行记录（用量不完整）', { skip: process.platform === 'win32' && 'Windows 上没有优雅的中断信号' }, async () => {
+  const m = miniRepo();
+  const pidFile = path.join(m.base, 'child.pid');
+  const orphanFile = path.join(m.base, 'orphan.pid');
+  const stuck = "const fs=require('fs');const {spawn}=require('child_process');" +
+    `const o=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:['ignore','inherit','inherit']});fs.writeFileSync(${JSON.stringify(orphanFile)},String(o.pid));` +
+    `fs.writeFileSync(${JSON.stringify(pidFile)},String(process.pid));process.on('SIGINT',()=>{});setInterval(()=>{},1000);`;
+  try {
+    const run = await startRun(m, stuck);
+    await waitFor(() => fs.existsSync(pidFile) && fs.existsSync(orphanFile));
+    run.child.kill('SIGINT');
+    assert.equal(await run.closed, 130);
+    const env = JSON.parse(run.io.out);
+    const record = JSON.parse(fs.readFileSync(path.join(m.repo, env.runJson), 'utf8'));
+    assert.equal(record.usage, 'incomplete');
+    assert.deepEqual(record.usageGaps, ['no-cost']);
+    assert.equal(env.remote.usage, 'incomplete');
+    assert.equal(alivePid(+fs.readFileSync(pidFile, 'utf8')), false, '本次进程组的首领应已强杀');
+  } finally {
     try { process.kill(+fs.readFileSync(orphanFile, 'utf8'), 'SIGKILL'); } catch { /* 已不在 */ }
     fs.rmSync(m.base, { recursive: true, force: true });
   }
+});
+
+// 起一个远端命令、等它开跑、读到开跑告知；返回子进程句柄与输出
+async function startRun(m, command, { args = local(m), extra = [] } = {}) {
+  const child = spawn(process.execPath, [path.join(m.repo, 'tools/remote/cli.mjs'), 'run', ...args, '--no-setup', ...extra, '--json', '--', 'node', '-e', command], { cwd: m.repo, stdio: ['ignore', 'pipe', 'pipe'] });
+  const io = { out: '', err: '' };
+  child.stdout.on('data', d => { io.out += d; });
+  child.stderr.on('data', d => { io.err += d; });
+  const closed = new Promise(r => child.on('close', r));
+  const started = () => io.err.split('\n').map(l => { try { return JSON.parse(l); } catch { return null; } }).find(j => j?.event === 'remote.run-started');
+  return { child, io, closed, started };
+}
+const alivePid = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+
+test('中断时远端命令没交回用量：运行记录与中断信封明确标出用量不完整', { skip: process.platform === 'win32' && 'Windows 上无法用信号模拟 Ctrl+C' }, async () => {
+  const m = miniRepo();
+  const pidFile = path.join(m.base, 'child.pid');
+  try {
+    const run = await startRun(m, `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`);
+    await waitFor(() => fs.existsSync(pidFile));
+    run.child.kill('SIGINT');
+    assert.equal(await run.closed, 130);
+    const env = JSON.parse(run.io.out);
+    const record = JSON.parse(fs.readFileSync(path.join(m.repo, env.runJson), 'utf8'));
+    assert.equal(record.envelope, null);
+    assert.equal(record.usage, 'incomplete');
+    assert.deepEqual(record.usageGaps, ['no-cost']);
+    assert.equal(env.remote.usage, 'incomplete');
+    assert.deepEqual(env.remote.usageGaps, ['no-cost']);
+  } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
+});
+
+test('中断时远端命令先退出、同组子进程不理中断：代理清空本次的进程组之后才写运行记录、释放槽位', { skip: process.platform === 'win32' && 'Windows 上没有进程组' }, async () => {
+  const m = miniRepo();
+  const pidFile = path.join(m.base, 'child.pid');
+  const kidFile = path.join(m.base, 'kid.pid');
+  // 首领收到中断交回用量就退出；它起的同组子进程不理中断、也不拿输出管道，一直在跑
+  const cmd = "const fs=require('fs');const {spawn}=require('child_process');" +
+    `const k=spawn(process.execPath,['-e',"process.on('SIGINT',()=>{});setInterval(()=>{},1000)"],{stdio:'ignore'});fs.writeFileSync(${JSON.stringify(kidFile)},String(k.pid));` +
+    `fs.writeFileSync(${JSON.stringify(pidFile)},String(process.pid));` +
+    "process.on('SIGINT',()=>{process.stdout.write(JSON.stringify({ok:false,exitCode:130,command:'t',error:null,outputs:[],runJson:null,warnings:[]," +
+    `cost:${JSON.stringify(SPENT)}})+'\\n',()=>process.exit(130));});setInterval(()=>{},1000);`;
+  let kid;
+  try {
+    const run = await startRun(m, cmd);
+    await waitFor(() => fs.existsSync(pidFile) && fs.existsSync(kidFile));
+    kid = +fs.readFileSync(kidFile, 'utf8');
+    run.child.kill('SIGINT');
+    assert.equal(await run.closed, 130);
+    assert.equal(alivePid(kid), false, '同组子进程在运行记录写出时还活着');
+    const record = JSON.parse(fs.readFileSync(path.join(m.repo, JSON.parse(run.io.out).runJson), 'utf8'));
+    assert.equal(record.cleanup, 'complete');
+    assert.equal(record.usage, 'complete');
+    assert.deepEqual(fs.readdirSync(path.join(m.remote, 'locks')), []);
+  } finally {
+    if (kid && alivePid(kid)) process.kill(kid, 'SIGKILL');   // 只清本测试的远端命令亲手起的那个子进程
+    fs.rmSync(m.base, { recursive: true, force: true });
+  }
+});
+
+test('命令行被强杀（代理的 stdin、stderr 一起断开）：代理不因写日志出错退出，照常写运行记录并清理', { skip: process.platform === 'win32' && 'Windows 上无法用信号模拟' }, async () => {
+  const m = miniRepo();
+  const pidFile = path.join(m.base, 'child.pid');
+  try {
+    // 远端命令收到中断后还往标准错误写日志，再交回用量
+    const cmd = spendOnInt(pidFile).replace("process.on('SIGINT',()=>{", "process.on('SIGINT',()=>{for(let i=0;i<50;i++)process.stderr.write('收尾日志 '+i+'\\n');");
+    const run = await startRun(m, cmd);
+    await waitFor(() => fs.existsSync(pidFile) && run.started());
+    const runId = run.started().remote.runId;
+    run.child.kill('SIGKILL');
+    await run.closed;
+    const record = path.join(m.remote, 'runs', `${runId}.json`);
+    await waitFor(() => fs.existsSync(record) && fs.readdirSync(path.join(m.remote, 'locks')).length === 0 && !fs.existsSync(path.join(m.remote, 'runs', runId)), 20_000);
+    const rec = JSON.parse(fs.readFileSync(record, 'utf8'));
+    assert.deepEqual(rec.envelope.cost, SPENT);
+    assert.equal(rec.usage, 'complete');
+    assert.equal(alivePid(+fs.readFileSync(pidFile, 'utf8')), false);
+  } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
+});
+
+test('取回产物、写好本机运行记录之后、等远端清理时被中断：复用已落盘的记录，不覆盖已核验的交付清单', { skip: process.platform === 'win32' && 'Windows 上无法用信号模拟 Ctrl+C' }, async () => {
+  const m = miniRepo();
+  // 机器档案里的 node 换成一个包装：远端清理这一步先停 5 秒，好在这时中断
+  const wrapper = path.join(m.base, 'slow-node.sh');
+  fs.writeFileSync(wrapper, `#!/bin/sh\nif [ "$2" = cleanup ]; then sleep 5; fi\nexec ${JSON.stringify(process.execPath)} "$@"\n`, { mode: 0o755 });
+  const machines = path.join(m.base, 'machines.json');
+  fs.writeFileSync(machines, JSON.stringify({ machines: { slow: { transport: 'local', root: m.remote, node: wrapper } } }));
+  try {
+    const run = await startRun(m, WRITE, { args: ['slow', '--machines', machines], extra: ['--fetch', 'out/a.txt'] });
+    await waitFor(() => run.started());
+    const recordFile = path.join(m.repo, run.started().runJson);
+    await waitFor(() => fs.existsSync(recordFile));
+    await new Promise(r => setTimeout(r, 300));
+    const before = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+    assert.equal(before.fetched.length, 2);
+    run.child.kill('SIGINT');
+    assert.equal(await run.closed, 130);
+    const env = JSON.parse(run.io.out);
+    assert.equal(env.runJson, run.started().runJson);
+    const after = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+    assert.deepEqual(after.fetched, before.fetched, '已核验的交付清单被覆盖');
+    assert.deepEqual(after.fetchProblems, []);
+    assert.equal(after.exitCode, 0);
+    assert.ok(env.outputs.some(o => o.kind === 'remote-output'), '中断信封应带上已取回的产物');
+  } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
 });

@@ -86,7 +86,7 @@
 - **汇总看得见**：`queue.summarizeLedger()` 在账本合计之外报 `pendingSettlements`（待补账的轮次数）和 `complete`（为 0 时才是 `true`）；`complete: false` 时各项合计只是已结算部分，不是这些作业的全部用量。
 - 晚到的 `cost` 不合法时，事件上记 `ledgerError`，`pendingSettlement` 保留，不写账。
 
-**远程命令行一侧的配合**（`tools/remote/`、`tools/env/lib/cli.mjs`，细节见 [tools/remote](../../tools/remote/README.md)「可靠性约定」）：①命令行拿到运行编号（`prepare` 之后）就在标准错误单独打一行 `{"event":"remote.run-started","runJson":…,"remote":{"runId":…}}`，命令行执行器读到就用 `onRunRecord` 更新找回标识；中断信封带 `runJson` 与 `remote.runId`；②代理收到中断先对远端命令发中断、最多等 5 秒，再结束子进程，照常写运行记录（已用耗时、已有成本），命令行最多等 15 秒把它取回再退出（比 `REPORT_GRACE_MS` 短）；代理没写成、取回超时或本机写失败时中断信封的 `runJson` 为 null，这一侧照常进待补账，不记零；③运行记录的 `envelope.cost` 带作业自己回报的显卡秒与分档 token。所以真实的远程作业被取消或超时时，按运行记录里的真实用量结算。命令行连到工作站的 ssh 另开进程组，派发对命令行整组发的 `SIGINT` 打断不了它，停止只经关 stdin 通知代理。
+**远程命令行一侧的配合**（`tools/remote/`、`tools/env/lib/cli.mjs`，细节见 [tools/remote](../../tools/remote/README.md)「可靠性约定」）：①命令行拿到运行编号（`prepare` 之后）就在标准错误单独打一行 `{"event":"remote.run-started","runJson":…,"remote":{"runId":…}}`，命令行执行器读到就用 `onRunRecord` 更新找回标识；中断信封带 `runJson` 与 `remote.runId`；②代理收到中断先对远端命令发中断、最多等 5 秒，再结束子进程，照常写运行记录（已用耗时、已有成本），命令行最多等 15 秒把它取回再退出（比 `REPORT_GRACE_MS` 短）；代理没写成、取回超时或本机写失败时中断信封的 `runJson` 为 null，这一侧照常进待补账，不记零；③运行记录的 `envelope.cost` 带作业自己回报的显卡秒与分档 token；运行记录顶层与命令行信封的 `remote` 上另有 `usage`（`complete` / `incomplete`）与 `usageGaps`（`no-cost`、`cleanup-incomplete`、`cleanup-unconfirmed`、`no-run-record`），标明用量是否完整。所以真实的远程作业被取消或超时时，按运行记录里的真实用量结算。命令行连到工作站的 ssh 另开进程组，派发对命令行整组发的 `SIGINT` 打断不了它，停止只经关 stdin 通知代理。
 
 **远程命令行的进程树清理**
 
