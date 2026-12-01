@@ -124,7 +124,6 @@ def build(ctx):
     paint.use_nodes = True
     tree = paint.node_tree
     bsdf = next(n for n in tree.nodes if n.type == 'BSDF_PRINCIPLED')
-    bsdf.inputs['IOR'].default_value = 1.8
     bevel = tree.nodes.new('ShaderNodeBevel')
     ao = tree.nodes.new('ShaderNodeAmbientOcclusion')
     ramp = tree.nodes.new('ShaderNodeMapRange')
@@ -182,7 +181,7 @@ test('S19 内建：跨帧换轴、镜像共享、求值修改器、分材质与�
       assert.deepEqual(rows('mirror').map((r) => [r[0], r[3]]), rows('base').map((r) => [r[0], 1]));
       assert.deepEqual(pack.world, { color: [0, 0, 0], visibleToCamera: false });
       assert.deepEqual(pack.materials.find((m) => m.name === 'paint').pattern.map((n) => n.node), ['bevel', 'ao', 'smoothstep', 'mix']);
-      assert.ok(pack.ext['blender.unexported'].paint.IOR > 1.7);
+      assert.deepEqual(pack.ext['blender.unexported'], {});
       const material = (name) => pack.materials.find((m) => m.name === name);
       assert.deepEqual([material('metal').params.emissionColor, material('metal').params.emissionStrength], [[1, 0.5, 0.25], 2.5]);
       assert.ok(!('emissionStrength' in material('paint').params) && !('emissionColor' in material('paint').params));
@@ -215,6 +214,40 @@ test('S19 内建：跨帧换轴、镜像共享、求值修改器、分材质与�
       await writeFile(join(b.outDir, 'junk'), '');
       await assert.rejects(async () => verifyScenePackDir(b.outDir), /SP1/);
     } });
+});
+
+test('S19 忽略输入：Principled 的 IOR 改离默认值时报 contract.unsupported-input', { skip: SKIP }, async (t) => {
+  const filmDir = await temporary(t);
+  await writeFile(join(filmDir, 'ior.py'), `
+import bpy
+
+
+def build(ctx):
+    scene = bpy.context.scene
+    bpy.ops.object.camera_add(location=(0, -7, 2))
+    scene.camera = bpy.context.object
+    bpy.ops.mesh.primitive_cube_add()
+    cube = bpy.context.object
+    paint = bpy.data.materials.new('paint')
+    paint.use_nodes = True
+    bsdf = next(n for n in paint.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    bsdf.inputs['IOR'].default_value = 1.8
+    cube.data.materials.append(paint)
+    return {'entities': [{'name': 'cube', 'class': 'part', 'objects': [cube]}]}
+`);
+  const src = await startSource({ blenderBin: BLENDER, device: 'cpu', limitMs: 60000 });
+  try {
+    const shot = { id: 'ior', in: 0, out: 1, source: 'blender', host: 'cycles', mode: 'build-script', entry: 'ior.py', colorRef: 'scene', seed: 7 };
+    const session = await src.open({ film: 's19', output: { size: [160, 90], fps: '24/1' }, shot },
+      { lock: null, tier: 'final', filmDir, workspace: filmDir });
+    await assert.rejects(
+      session.exportScenePack({ frames: [0], packId: 'pack:ior@1', label: 'ior', outDir: join(filmDir, 'out') }),
+      (e) => e.code === 'contract.unsupported-input' && /paint/.test(e.message) && /IOR/.test(e.message),
+    );
+    await session.close();
+  } finally {
+    await src.stop();
+  }
 });
 
 test('S19 自发光参数：白光只写强度，强度 0 时颜色照旧列进 unexported，负强度报错', { skip: SKIP }, () => {
@@ -422,3 +455,69 @@ for (const spec of ownScenes) {
     }
   });
 }
+
+test('S19 自相交的面：三角化后有成块的重合反向三角形就拒绝导出，报出物体、面数与修法；凹面与角上的碎片不算', { skip: SKIP }, () => {
+  const code = `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(fileURLToPath(new URL('.', import.meta.url)))})
+import bpy, export_pack
+for o in list(bpy.data.objects):
+    bpy.data.objects.remove(o)
+def plate(name, outline, scale=0.001):
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([(x * scale, y * scale, 0) for x, y in outline], [], [list(range(len(outline)))])
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
+def measure(ob):
+    bpy.context.view_layer.update()
+    ob.data.calc_loop_triangles()
+    faces, corners = export_pack.folded_triangles(ob.data)
+    return [faces, export_pack.folded_area(corners, ob.matrix_world)]
+def export(*obs):
+    dg = bpy.context.evaluated_depsgraph_get(); dg.update()
+    try:
+        export_pack.static_geometry(bpy.context.scene, dg, [{'name': ob.name, '_roots': [ob.name]} for ob in obs], {'face': 0, 'fallbackZ': 0})
+    except ValueError as err:
+        return str(err)
+    return 'ok'
+# 毫米。窄颈处两条边交叉的八边形（倒角把窄处的边挤过头就是这个样子）、同一个轮廓不交叉的凹八边形、缩到 1/20 的交叉八边形（翻面的不到 1 mm²）
+crossed = [(1.84, 104.36), (1.12, 92.65), (20.43, 84.49), (49.78, 80.53), (44.39, 90.23), (22.96, 92.75), (20.49, 84.2), (16.49, 93.78)]
+concave = [(1.4, 105.3), (0.6, 92.32), (20.3, 84.0), (50.7, 79.9), (44.7, 90.7), (22.6, 93.3), (20.4, 85.7), (16.9, 94.1)]
+out = {}
+bad = plate('eyeline', crossed); out['crossed'] = measure(bad); out['crossedExport'] = export(bad)
+bpy.data.objects.remove(bad)
+good = plate('concave', concave); out['concave'] = measure(good); out['concaveExport'] = export(good)
+bpy.data.objects.remove(good)
+tiny = plate('tiny', crossed, 0.00005); out['tiny'] = measure(tiny); out['tinyExport'] = export(tiny)
+# 实例的非均匀缩放：面在 XY 平面里，X、Y 各放大 10 倍、Z 压到 1/100，行列式还是 1，世界里的面积是 100 倍
+tiny.scale = (10, 10, 0.01); out['stretched'] = measure(tiny); out['stretchedExport'] = export(tiny)
+tiny.scale = (1, 1, 1)
+# 共用网格：先轮到的小实例不到门限，后面放大 20 倍的那个超过，报的是它
+big = bpy.data.objects.new('tiny_big', tiny.data); bpy.context.scene.collection.objects.link(big); big.scale = (20, 20, 20)
+out['sharedExport'] = export(tiny, big)
+bpy.data.objects.remove(big)
+# 旁边有一个只有边、没有面的网格：量出来是 0，不碍事
+wire = bpy.data.meshes.new('wire'); wire.from_pydata([(0, 0, 0), (1, 0, 0)], [(0, 1)], [])
+wire.calc_loop_triangles(); faces, corners = export_pack.folded_triangles(wire)
+out['wire'] = [faces, export_pack.folded_area(corners, [[1, 0, 0], [0, 1, 0], [0, 0, 1]])]
+out['max'] = export_pack.FOLDED_MAX_AREA
+print('S19JSON' + json.dumps(out))
+`;
+  const out = execFileSync(BLENDER, ['-b', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
+  const r = JSON.parse(out.split('\n').find((l) => l.startsWith('S19JSON')).slice(7));
+  assert.equal(r.max, 1e-6);
+  assert.equal(r.crossed[0], 1);
+  assert.ok(r.crossed[1] > 50e-6 && r.crossed[1] < 1000e-6, `交叉八边形翻面的三角形 ${r.crossed[1]} m²`);
+  assert.match(r.crossedExport, /eyeline 有 1 张面自相交/);
+  assert.match(r.crossedExport, /mm²/);
+  assert.match(r.crossedExport, /收小倒角/);
+  assert.deepEqual(r.concave, [0, 0]);
+  assert.equal(r.concaveExport, 'ok');
+  assert.ok(r.tiny[0] === 1 && r.tiny[1] > 0 && r.tiny[1] < r.max, `缩小后的翻面面积 ${r.tiny[1]} m²`);
+  assert.equal(r.tinyExport, 'ok');
+  assert.ok(Math.abs(r.stretched[1] / r.tiny[1] - 100) < 0.01 && r.stretched[1] > r.max, `非均匀缩放后照世界里的面积算：${r.stretched[1]} m²`);
+  assert.match(r.stretchedExport, /tiny 有 1 张面自相交/);
+  assert.match(r.sharedExport, /tiny_big 有 1 张面自相交/, '共用网格的每个实例各查一次');
+  assert.deepEqual(r.wire, [0, 0]);
+});

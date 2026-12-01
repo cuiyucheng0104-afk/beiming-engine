@@ -5,7 +5,7 @@
   "version": "v1",
   "route": "beiming",
   "derivedFrom": null,
-  "sourceCommit": "3b979466d1608e53a4a68347e15cf85fc043ebd5",
+  "sourceCommit": "a15e635d049216c8fd05fec5fa1e584ae7d9e399",
 
   "status": {
     "output": "rendered",
@@ -57,7 +57,7 @@
     "rules": [
       "灯只给方向和投影，颜色全部按色板绝对给定（films/beiming-10s/src/toon.js:4-5）",
       "阴影换色相，不靠压暗：单色物体直接给 shade1/shade2，实例色物体用 tintFrom(亮, 影)（engine/shade/toon.js:46-49）",
-      "显示层两色只属于显示层（docs/作品.md:47-53）",
+      "显示层两色只属于显示层（docs/北冥样片.md:49-55）",
       "墨色吸 15% 底色；底色比墨还暗时线取底色×0.5，暗部的线也看得见（films/beiming-10s/src/look.js:37-38）"
     ],
     "knownDuplicates": [
@@ -67,12 +67,12 @@
   },
 
   "colorScript": {
-    "source": "docs/作品.md:55-65",
+    "source": "docs/北冥样片.md:57-67",
     "segments": [
-      { "id": "fog-night", "colors": "青灰、蓝灰", "meaning": "困、钝", "valueKey": "中低调、低反差：主体与背景明度接近，最亮处不超过中灰", "valueKeySource": "目标，由 docs/作品.md:59 推出（推断）", "implemented": false },
-      { "id": "city-lights", "colors": "钠灯橙、霓虹品红，自下而上", "meaning": "假的暖：饱和、平、刺眼", "valueKey": "中调、高彩度、反差平：亮部多而碎，光从下方来", "valueKeySource": "目标，由 docs/作品.md:60 推出（推断）", "implemented": false },
-      { "id": "moon-river", "colors": "银蓝，海草冷绿荧光", "meaning": "轻、自由", "valueKey": "中低调、冷：荧光海草是唯一的亮点群", "valueKeySource": "目标，由 docs/作品.md:61 推出（推断）", "implemented": false },
-      { "id": "lights-out", "colors": "近乎全黑，只剩红绿两点航行灯", "meaning": "静、悬", "valueKey": "极低调：暗部约占画面九成以上，只留两点", "valueKeySource": "目标，由 docs/作品.md:62 推出（推断）", "implemented": false },
+      { "id": "fog-night", "colors": "青灰、蓝灰", "meaning": "困、钝", "valueKey": "中低调、低反差：主体与背景明度接近，最亮处不超过中灰", "valueKeySource": "目标，由 docs/北冥样片.md:61 推出（推断）", "implemented": false },
+      { "id": "city-lights", "colors": "钠灯橙、霓虹品红，自下而上", "meaning": "假的暖：饱和、平、刺眼", "valueKey": "中调、高彩度、反差平：亮部多而碎，光从下方来", "valueKeySource": "目标，由 docs/北冥样片.md:62 推出（推断）", "implemented": false },
+      { "id": "moon-river", "colors": "银蓝，海草冷绿荧光", "meaning": "轻、自由", "valueKey": "中低调、冷：荧光海草是唯一的亮点群", "valueKeySource": "目标，由 docs/北冥样片.md:63 推出（推断）", "implemented": false },
+      { "id": "lights-out", "colors": "近乎全黑，只剩红绿两点航行灯", "meaning": "静、悬", "valueKey": "极低调：暗部约占画面九成以上，只留两点", "valueKeySource": "目标，由 docs/北冥样片.md:64 推出（推断）", "implemented": false },
       { "id": "sunrise", "colors": "粉紫、橙、金，逆光", "meaning": "真的暖：柔、透、从背后来", "valueKey": "中高调、逆光：天空最亮，主体落在一影（鲲一影 OKLab L≈0.47，天顶 L≈0.52）", "valueKeySource": "样片色板复算（craft/toon.md §5.2 的命令）", "implemented": true, "shots": ["A", "B", "C"] }
     ]
   },
@@ -80,7 +80,7 @@
   "light": {
     "key": {
       "model": "场景里第一盏投影的平行光，只取方向和投影；灯色与强度不进卡通材质",
-      "intent": "本风格（北冥日出段）选低角度逆光或侧逆光（docs/作品.md:63）；只描述本风格，不是新作品的默认，新片按镜头的读形目标定主光",
+      "intent": "本风格（北冥日出段）选低角度逆光或侧逆光（docs/北冥样片.md:65）；只描述本风格，不是新作品的默认，新片按镜头的读形目标定主光",
       "elevationDeg": [6.9, 7.0],
       "$elevationDeg": "镜头 A 6.9°（films/beiming-10s/src/shotA.js:55）、镜头 C 7.0°（films/beiming-10s/src/shotC.js:112）；自测页 lab/kun.js:34-35 的 5.8° 不属于样片；镜头 B 没有平行光",
       "perShot": {
@@ -167,7 +167,7 @@
 
   "camera": {
     "rules": ["默认固定机位或缓推；每个运镜写动机", "不变焦、不甩镜、不斜构图", "城市段长焦、竖向压迫；海面段广角、横向舒展", "不做长时间正面特写", "相机默认不量化；跟拍一拍 n 的主体时，主体根运动走平滑或相机瞄准连续轨迹（VISUAL-DESIGN §4.3）", "镜头间连续性按 VISUAL-DESIGN §4.4（轴线、视线、落点、光向）"],
-    "rulesSource": "docs/作品.md:69-72",
+    "rulesSource": "docs/北冥样片.md:73-76",
     "fovDeg": { "A": 16, "B": 30, "C": 31 },
     "fovSource": "films/beiming-10s/src/shotA.js:19; films/beiming-10s/src/shotB.js:13; films/beiming-10s/src/shotC.js:23"
   },
@@ -185,11 +185,11 @@
       { "id": "peng", "step": 1, "implemented": false }
     ],
     "rules": ["切点与节拍切换放在所有轨道的公倍数帧（一拍二＋一拍三取 6 的倍数）", "周期动作频率不超过 fps/(2n)"],
-    "source": "docs/作品.md:74-84"
+    "source": "docs/北冥样片.md:78-88"
   },
 
   "form": {
-    "rules": ["先保证远中近景轮廓，再提高细分；拓扑密度不等于美术复杂度（docs/routes/beiming-style.md:36）", "低 LOD 时装饰数量少、单个大，覆盖面积不变（films/beiming-10s/src/kun.js:147）", "鲲约 600 m、远看像一座岛（docs/作品.md:30）：尺度靠参照物（渡船、楼群、人）和放慢的动作时间来卖（craft/animation.md §3.9）"],
+    "rules": ["先保证远中近景轮廓，再提高细分；拓扑密度不等于美术复杂度（docs/routes/beiming-style.md:36）", "低 LOD 时装饰数量少、单个大，覆盖面积不变（films/beiming-10s/src/kun.js:147）", "鲲约 600 m、远看像一座岛（docs/北冥样片.md:32）：尺度靠参照物（渡船、楼群、人）和放慢的动作时间来卖（craft/animation.md §3.9）"],
     "lineup": null,
     "$lineup": "比例对照表（鲲、渡船、人、楼并排）样片没有，新版本应补"
   },
@@ -203,8 +203,8 @@
   "soundPalette": {
     "families": ["汽笛与鲲鸣同一发声器、同一谐波谱（audio/design.py:3-5）"],
     "layers": ["眼镜提示音干声、居中、不进世界混响（audio/design.py:6-7）"],
-    "rules": ["配乐稀疏，全片只出现三次，关灯段完全撤掉（docs/作品.md:88）"],
-    "source": "audio/design.py:3-7; docs/作品.md:88-90"
+    "rules": ["配乐稀疏，全片只出现三次，关灯段完全撤掉（docs/北冥样片.md:92）"],
+    "source": "audio/design.py:3-7; docs/北冥样片.md:92-94"
   },
 
   "metrics": {
@@ -217,7 +217,7 @@
   "overlay": {
     "rules": ["最后叠加，不经后期：不加颗粒、不受泛光、永远锐利", "只在戴着眼镜时出现", "只画真实功能", "同时最多两行字", "提示音干声、居中、不进世界混响"],
     "theme": "neutral",
-    "source": "docs/作品.md:45-53; engine/stage/film.js:2,30-33; films/beiming-10s/src/hud.js:53; films/beiming-10s/src/main.js:30; audio/design.py:6-7"
+    "source": "docs/北冥样片.md:47-55; engine/stage/film.js:2,30-33; films/beiming-10s/src/hud.js:53; films/beiming-10s/src/main.js:30; audio/design.py:6-7"
   },
 
   "allowedOverrides": [
@@ -239,20 +239,20 @@
   ],
 
   "lockedFiles": [
-    { "path": "films/beiming-10s/src/toon.js", "sha256": "c2b039950ee37f61e7572f7cdd6f70eb2ae340919f29a60e3dbd716ed24e7718" },
-    { "path": "films/beiming-10s/src/look.js", "sha256": "83f4fe837de77f6b19ea829121bfe3b52a29215ddcc2f61cb1b83908b65186b9" },
-    { "path": "films/beiming-10s/src/kun.js", "sha256": "497a9362bafebc7f9d69122cc2a2b9620c3dc7cd56a2ba9ef3985355662585af" },
-    { "path": "films/beiming-10s/src/girl.js", "sha256": "2d340817f80bf326658a9911a38ec50ec5af888c785758ca507790ce71e17f89" },
-    { "path": "films/beiming-10s/src/shotA.js", "sha256": "258cb25bc970653966cf26f6618aae45e33f7824281f7c4e99201e9369ece41e" },
-    { "path": "films/beiming-10s/src/shotB.js", "sha256": "9db99d3744d3e11ebe81a8d8ef89538ceca554fa88a1db60ca5c22801fb59c0b" },
-    { "path": "films/beiming-10s/src/shotC.js", "sha256": "27af741bb4fc0a09ce97308eb5dbd4eeadfd42016c704aba9fac31eaaaf958eb" },
-    { "path": "films/beiming-10s/src/hud.js", "sha256": "57eeea365acd50d29f85e402a2cc01a9cecdea8b73991ae1d0f70419ce601036" },
-    { "path": "assets/plates/plates.json", "sha256": "24b770d7abc44ae479bf2fefe8644a84f25a3a85578807ff7d894c3845b9bfd9" }
+    { "path": "films/beiming-10s/src/toon.js", "sha256": "0434e03a260430d14089223e03d7eb40fdbd601e81e58644b7a861a990a8c1cf" },
+    { "path": "films/beiming-10s/src/look.js", "sha256": "d07a3f6d7eec7506cebc6d60c5b4cdc69d1f86619d81c60fd4948b6c12c4859c" },
+    { "path": "films/beiming-10s/src/kun.js", "sha256": "e636cdcda2b0bca81c0f0e4251d3723466f6a5d04a94f17f51ed834d7d7015d2" },
+    { "path": "films/beiming-10s/src/girl.js", "sha256": "24ae3fe2b00be909e2b82cfcfb78d20356a306734937fe1986fc6609a47286f7" },
+    { "path": "films/beiming-10s/src/shotA.js", "sha256": "0dcef46b18badeec21c4091a564285df0f8da728ba92aae967f4421dea5c9ebd" },
+    { "path": "films/beiming-10s/src/shotB.js", "sha256": "fd8a0d4ca1f58a0a49ab9de7bb8c73b4eb8a71a9ea5eb5df379018e557ad3ba0" },
+    { "path": "films/beiming-10s/src/shotC.js", "sha256": "e37cdca3d821518d7caa7f7900a4caefb9283b31f9ae6255426810dc3177ed13" },
+    { "path": "films/beiming-10s/src/hud.js", "sha256": "26bac4df963b312889f8ab5b11c94bee1ff61d526b74c982f2d4d82357655514" },
+    { "path": "assets/plates/plates.json", "sha256": "c6a77c08bfd9c86bf769c0cb3821eb80e87180f649320c84bae34e6ed441fc4a" }
   ],
   "$lockedFiles": "文件哈希只是证据：证明风格来源没被改动，不证明画风合格（九分钟版只锁哈希，作品被否）。",
 
   "sources": [
-    "docs/作品.md",
+    "docs/北冥样片.md",
     "docs/routes/beiming-style.md:36,128,175",
     "films/beiming-10s/src/toon.js:4-76",
     "films/beiming-10s/src/look.js:19-47",

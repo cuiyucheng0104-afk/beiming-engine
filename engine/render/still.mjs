@@ -131,14 +131,14 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
   if (opts.daemon) {
     const stateFile = path.resolve(opts['daemon-state'] ?? defaultStateFile());
     const d = await ensureDaemon({ stateFile, gpu: opts.gpu ?? undefined, angle: opts.angle ?? undefined, signal });
+    const readyMs = openOptions.readyTimeoutMs ?? defaultReadyTimeoutMs();
+    const frameMs = frameTimeoutMs ?? defaultFrameTimeoutMs();
     const baseSpec = {
       dir, w, h, query: opts.query, gpu: opts.gpu ?? undefined, angle: opts.angle ?? undefined,
       allowNetwork: opts['allow-network'], lenientAssets: opts['lenient-assets'], allowGlErrors: opts['allow-gl-errors'],
-      readyTimeoutMs: openOptions.readyTimeoutMs, frameTimeoutMs,
+      readyTimeoutMs: readyMs, frameTimeoutMs: frameMs,
       render: openOptions.render,
     };
-    const readyMs = openOptions.readyTimeoutMs ?? defaultReadyTimeoutMs();
-    const frameMs = frameTimeoutMs ?? defaultFrameTimeoutMs();
     // 守护进程按串行队列服务多个客户端：分开计算排队期限（沿用 180 秒上限）与本次请求的页面就绪、单帧渲染期限；
     // 守护进程内部仍按透传的 readyTimeoutMs / frameTimeoutMs 限时
     const daemonQueueTimeoutMs = 180000;

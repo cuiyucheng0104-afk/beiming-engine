@@ -542,7 +542,7 @@ test('中间产物 failed-only 策略留下失败产物并清掉成功产物', a
   const passed = await queue.runJob(enqueue({ keep: 'failed-only' }).id);
   assert.equal(failed.status, 'failed');
   assert.equal(passed.status, 'succeeded');
-  assert.ok(fs.existsSync(path.join(workspace.intermediateDir(failed.id, 1), 'partial.bin')));
+  assert.ok(fs.existsSync(path.join(workspace.intermediateDir(failed.id, 1, failed.instance), 'partial.bin')));
   assert.equal(fs.existsSync(workspace.intermediateDir(passed.id)), false);
 });
 
@@ -552,7 +552,7 @@ test('中间产物 all 策略保留各次重放的产物', async t => {
   const job = await queue.runJob(enqueue({ keep: 'all' }).id);
   const replay = await replayJob(queue.jobFile(job.id), handlers);
   assert.equal(replay.attempt, 2);
-  for (const attempt of [1, 2]) assert.ok(fs.existsSync(path.join(workspace.intermediateDir(job.id, attempt), 'partial.bin')));
+  for (const attempt of [1, 2]) assert.ok(fs.existsSync(path.join(workspace.intermediateDir(job.id, attempt, job.instance), 'partial.bin')));
 });
 
 test('长轮询在终态返回状态与最近 5 条事件', { timeout: 30_000 }, async t => {

@@ -976,6 +976,9 @@ const rangeGen = next => {
 };
 const RANGE = [['value', 'f32'], ['from_min', 'f32'], ['from_max', 'f32'], ['to_min', 'f32'], ['to_max', 'f32']];
 const MIX = [['fac', 'f32', [-0.5, 1.5]], ['col1', 'vec3f', [0, 2]], ['col2', 'vec3f', [0, 2]]];
+const MIX_F = [['fac', 'f32', [-0.5, 1.5]], ['a', 'f32', [-2, 2]], ['b', 'f32', [-2, 2]]];
+const MIX_V = [['fac', 'f32', [-0.5, 1.5]], ['a', 'vec3f', [-2, 2]], ['b', 'vec3f', [-2, 2]]];
+const V5_MIX = [-5, 5];
 FUNCTIONS.push(
   ...Object.entries(MATH).map(([op, code]) => svm(`svm_math_${op}`, ABC, 1, op === 'multiply_add' ? 4 * 16 * ULP1 : 0, { wgsl: 'svm_math', call: a => `svm_math(${code}u, ${a.join(', ')})`, ...(MATH_GEN[op] ? { gen: MATH_GEN[op] } : {}) })),
   svm('svm_node_math_clamped', ABC, 1, 4 * 16 * ULP1, { wgsl: 'svm_node_math', call: a => `svm_node_math(${MATH.multiply_add}u, true, ${a.join(', ')})` }),
@@ -986,8 +989,19 @@ FUNCTIONS.push(
   svm('svm_map_range_smootherstep', RANGE, 1, 4 * 8 * ULP1, { wgsl: 'svm_map_range', call: a => `svm_map_range(3u, ${a.join(', ')})`, gen: rangeGen }),
   svm('svm_node_map_range_clamped', RANGE, 1, 4 * 64 * ULP1, { wgsl: 'svm_node_map_range', call: a => `svm_node_map_range(0u, true, ${a.join(', ')})`, gen: rangeGen }),
   // 系数取到 0 到 1 之外：节点先把它夹回去。a + t·(b − a) 同样可能合成 FMA，量级 2
+  // 旧版 MixRGB（svm_node_mix_blend，转发）与新版 Mix 的颜色调同一个函数：MixRGB 总夹系数，夹取那个开关夹结果；新版两个开关各管一样
   svm('svm_node_mix_blend', MIX, 3, 4 * 2 * ULP1, { call: a => `svm_node_mix_blend(false, ${a.join(', ')})` }),
   svm('svm_node_mix_blend_clamped', MIX, 3, 4 * 2 * ULP1, { wgsl: 'svm_node_mix_blend', call: a => `svm_node_mix_blend(true, ${a.join(', ')})` }),
+  svm('svm_node_mix_color', MIX, 3, 4 * 2 * ULP1, { call: a => `svm_node_mix_color(false, false, ${a.join(', ')})` }),
+  svm('svm_node_mix_color_clamped', MIX, 3, 4 * 2 * ULP1, { wgsl: 'svm_node_mix_color', call: a => `svm_node_mix_color(true, true, ${a.join(', ')})` }),
+  // 新版 Mix 的浮点与向量：a·(1 − t) + b·t，系数到 1.5、两头到 2，乘积到 3，后一步的加法可能合成 FMA，量级 4
+  svm('svm_node_mix_float', MIX_F, 1, 4 * 4 * ULP1, { call: a => `svm_node_mix_float(false, ${a.join(', ')})` }),
+  svm('svm_node_mix_float_clamped', MIX_F, 1, 4 * 4 * ULP1, { wgsl: 'svm_node_mix_float', call: a => `svm_node_mix_float(true, ${a.join(', ')})` }),
+  svm('svm_node_mix_vector', MIX_V, 3, 4 * 4 * ULP1, { call: a => `svm_node_mix_vector(false, ${a.join(', ')})` }),
+  svm('svm_node_mix_vector_clamped', MIX_V, 3, 4 * 4 * ULP1, { wgsl: 'svm_node_mix_vector', call: a => `svm_node_mix_vector(true, ${a.join(', ')})` }),
+  // 拆合向量只搬数，逐位相同
+  ...['x', 'y', 'z'].map((c, k) => svm(`svm_node_separate_vector_${c}`, [['v', 'vec3f', V5_MIX]], 1, 0, { wgsl: 'svm_node_separate_vector', call: ([v]) => `svm_node_separate_vector(${k}u, ${v})` })),
+  svm('svm_node_combine_vector', [['x', 'f32', V5_MIX], ['y', 'f32', V5_MIX], ['z', 'f32', V5_MIX]], 3, 0),
   svm('svm_convert_color_to_float', [['c', 'vec3f', [0, 4]]], 1, 0),
 );
 

@@ -47,7 +47,8 @@ await s.close(); await src.stop();
 
 - **现在接到哪**：场景包材质上的可选字段 `graph`（场景包契约 3.5「节点图」），读入时解析，建场景时编译。Blender 导出器（`../blender/export_pack.py`）照这张能力表把材质节点树写成 `graph`，「倒角加勾线」那条固定链照旧写图案节点（[说明](../blender/README.md#场景包导出材质)）。没有节点图的场景包编出的内核里没有这段代码，渲染结果与加这项功能之前逐字节相同。图案节点（契约里已有的四种）照旧走原来的路；一个材质两样都带时读入就报 `contract.unsupported-input`。
 - **能力表** `node-caps.json`：编译器只认这张表。`supported` 的节点照表里的 `emit` 编；`unsupported` 的节点、选项里列为不支持的取值、还不能接节点的输出，编译时报 `contract.unsupported-input`，说明里写材质名与节点的 `id`；表里没有的节点类型报 `contract.unknown-node`。不会退回默认材质接着渲。
-- **已支持**：`math`（17 种运算）、`map_range`（浮点；线性、平滑阶梯、更平滑阶梯）、`mix`（MixRGB 的 MIX）、`ambient_occlusion`、`bevel`；`texture_coordinate`（只有 Object 输出）、`mapping`（POINT）、`noise_texture`（3D、fBM，Fac 输出）、`rgb_ramp`（线性、RGB、两个色标）、`vector_math`（乘、长度）、`camera`（View Distance）、`bump`（Normal 输入不接，滤波宽度只收常数）。
+- **已支持**：`math`（17 种运算）、`map_range`（浮点；线性、平滑阶梯、更平滑阶梯）、`mix`（MixRGB 的 MIX）、`mix_float`、`mix_vector`、`mix_color`（新版 Mix 的浮点、向量（系数一个数）、颜色（MIX），能力表按 `blenderDataType` 分三项登记；颜色那种与 MixRGB 调同一个函数，MixRGB 总夹系数）、`separate_xyz`、`combine_xyz`、`ambient_occlusion`、`bevel`；`texture_coordinate`（只有 Object 输出）、`mapping`（POINT）、`noise_texture`（3D、fBM，Fac 输出）、`rgb_ramp`（线性、RGB、两个色标）、`vector_math`（乘、长度）、`camera`（View Distance）、`bump`（Normal 输入不接，滤波宽度只收常数）。
+- **只收常数的输入**：能力表里输入的定义写成 `{ "type": …, "constantOnly": 原因 }` 时，这个输入接线就报 `contract.unsupported-input`（凹凸的滤波宽度）。编译器与 Blender 导出器都只从这里读这条规则。
 - **凹凸与坐标**：凹凸照 Cycles 建图的做法把高度在着色点与偏一点的两处各求一遍，偏多少是坐标对屏幕的偏导乘滤波宽度。偏导用光线锥在命中处的宽度当 Cycles 的紧凑微分，沿几何法线展开；相机光线在画面中心与 Cycles 的相同，离开中心略有差别（Cycles 用的是每个像素实际的方向差）。物体坐标用放置三角形的实例记录的逆变换。摊平成世界空间三角形的实例没有实例记录：发光材质在建场景时摊平，软件求交在渲染前把全部实例摊平。这两种情形下，用了物体坐标的图落在矩阵不是单位阵的实例上时报 `contract.unsupported-input`（前一种建场景时报，后一种渲染前报），不悄悄算成世界坐标。开快门时每个时刻的场景照那一刻插值后的实例矩阵建，这两条检查对每个时刻各做一遍；硬件求交下每个时刻用那一刻的实例记录，物体坐标跟着快门里移动的实例走。
 - **登记为不支持**（实际工程里出现过、还没做的，与没出现过、场景包也没有对应数据的）：见能力表里各项的 `reason`。
 - **确定性**：同一张图编出的文本逐字节相同，与节点在数组里的次序、`id` 的名字无关；函数体相同的材质共用一个函数。
@@ -119,4 +120,5 @@ node beiming/sources/core/probe.mjs [--out 报告.json] [--machine 名字]   # �
 - 七项用的场景、读数名与门限和 three、blender 两个帧源的探针相同，量法写在 `probe.mjs` 文件头。差别：相机约定少了转台摆臂的变换先后（只比 8 个锚点）；转台快门角是 0；用 draft 档；场景包的材质还没有发光闭包，灰阶的色块写成对相机可见的矩形面光。
 - 确定性：能力声明写 `hash-same-machine`。依据：苹果 M5 Pro（Metal）与 RTX 5090（Vulkan）两台机器上，转台第 0、12、24、36、48 帧顺序渲、同一会话再渲一遍、另起帧源乱序渲，颜色层与法线层逐字节相同；两份从 Blender 导出的场景包同一帧渲两遍，颜色、深度、编号、覆盖率、法线层逐字节相同（苹果显卡上量的）。跨机器不比。
 - 场景包同帧两遍（`chassis/rerender.mjs`，记录在 `chassis/rerender/`，用法见 path/README.md「场景包同帧两遍」）：两份从 Blender 导出的包（03B 零件 L-1 第 12 帧、03 头部第 0 帧，两台机器上包的内容摘要相同），1280×720、每像素 256 个采样、内核种子 0，软件与硬件求交各两个独立进程，苹果 M5 Pro（Metal）与 RTX 5090（Linux，Vulkan）上八组都逐位相同（每个通道文件、降噪之后的线性颜色、PNG），出层转 EXR 的往返也逐位相同。跨机器颜色与深度不同（物体编号在零件包上相同、在头部包上也不同）。回归基线里苹果显卡的硬件求交有 3 个上游的程序化阴影场景两遍不同，这两份场景包上没有出现。
+- 与 Cycles 逐样本对不上的一处已知偏离：直接光每盏灯各采一次，Cycles 按灯光树每个着色点挑一盏。期望相同、噪声更小，但分灯组层的暗部噪声形态不同（这里是密集的微小值，Cycles 是稀疏的亮点），条文见 `path/STRUCTURES.md`「与 Cycles、与上游不一样的地方」第 11 条。
 - 结论：**同一台机器、同一个内核种子用哈希档（逐字节相同），跨机器用容差档**；内核种子在键里，只改种子画面就变。两台机器的显卡上限与特性全文在 `chassis/limits/`（`core-render info --limits`）。

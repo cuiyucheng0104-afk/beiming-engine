@@ -142,26 +142,164 @@ async function ruleVersions(ctx) {
 }
 
 // ── 6 环境变量：代码里读到的 ⊆ spec 登记 = docs/ENVIRONMENT.md 的表 ──
-// 按语言分开匹配：Python 文件里的 JS 字符串（测试夹具）不算 JS 读取，反之亦然
+// 按语言分开匹配：Python 文件里的 JS 字符串（测试夹具）不算 JS 读取；JS 里的内嵌 Python 驱动脚本、解构/常量索引与 Rust 生产代码一并纳入。
 const READ_PATTERNS = {
-  js: [/process\.env\.([A-Z][A-Z0-9_]*)/g, /process\.env\[['"]([A-Z_][A-Z0-9_]*)['"]\]/g, /\benv\.([A-Z][A-Z0-9_]{2,})\b/g, /\benv\[['"]([A-Z_][A-Z0-9_]*)['"]\]/g],
-  py: [/os\.environ(?:\.get|\.setdefault|\.pop)?\(\s*['"]([A-Z_][A-Z0-9_]*)['"]/g, /os\.environ\[['"]([A-Z_][A-Z0-9_]*)['"]\]/g, /os\.getenv\(\s*['"]([A-Z_][A-Z0-9_]*)['"]/g],
+  js: [
+    /process\.env\.([A-Z][A-Z0-9_]*)\b/g,
+    /process\.env\[['"]([A-Z_][A-Z0-9_]*)['"]\]/g,
+    /\benv(?:\?\.|\.)([A-Z][A-Z0-9_]{2,})\b/g,
+    /\benv\[['"]([A-Z_][A-Z0-9_]*)['"]\]/g,
+  ],
+  py: [
+    /os\.environ(?:\.get|\.setdefault|\.pop)?\(\s*['"]([A-Z_][A-Z0-9_]*)['"]/g,
+    /os\.environ\[['"]([A-Z_][A-Z0-9_]*)['"]\]/g,
+    /os\.getenv\(\s*['"]([A-Z_][A-Z0-9_]*)['"]/g,
+  ],
   sh: [/\$\{([A-Z_][A-Z0-9_]*):?[-=]/g],
+  rs: [
+    /(?:std::)?env::(?:var|var_os)\(\s*"([A-Z_][A-Z0-9_]*)"\s*\)/g,
+    /\boption_env!\(\s*"([A-Z_][A-Z0-9_]*)"\s*\)/g,
+  ],
 };
-const LANG = { mjs: 'js', cjs: 'js', js: 'js', ts: 'js', tsx: 'js', py: 'py', sh: 'sh' };
-const SCAN = /^(engine|tools|routes|examples|audio|src|lab)\/|^[^/]+\.sh$/;
-const CODE_EXT = /\.(mjs|cjs|js|ts|tsx|py|sh)$/;
+const LANG = { mjs: 'js', cjs: 'js', js: 'js', ts: 'js', tsx: 'js', py: 'py', sh: 'sh', rs: 'rs' };
+const SCAN = /^(beiming|engine|tools|routes|examples|audio|src|lab|\.githooks)\/|^[^/]+\.sh$/;
+const CODE_EXT = /\.(mjs|cjs|js|ts|tsx|py|sh|rs)$/;
+const TEST_FILE = /\.test\.(mjs|cjs|js|ts|tsx)$|(?:^|\/)test_[^/]+\.py$|\/tests\//;
 // sh 里 ${NAME:-默认} 既可能读环境变量，也可能只是脚本自己的变量：同一文件里先赋过值的（NAME=…）算脚本变量，不算读环境
 const shAssigned = text => new Set([...text.matchAll(/(?:^|[\s;&|(])([A-Z_][A-Z0-9_]*)=/gm)].map(m => m[1]));
+
+// 剥掉 Rust 里带 #[cfg(test)] 标注的测试函数/测试模块，避免把测试专用变量误判为生产读取，同时保留后续生产代码。
+function stripRustTestBlocks(src) {
+  let out = '';
+  let i = 0;
+  const n = src.length;
+  const consumeStringOrComment = emit => {
+    if (src[i] === '/' && src[i + 1] === '/') {
+      while (i < n && src[i] !== '\n') { if (emit) out += src[i]; i++; }
+      return true;
+    }
+    if (src[i] === '/' && src[i + 1] === '*') {
+      let depth = 1; if (emit) out += '/*'; i += 2;
+      while (i < n && depth > 0) {
+        if (src[i] === '/' && src[i + 1] === '*') { depth++; if (emit) out += '/*'; i += 2; }
+        else if (src[i] === '*' && src[i + 1] === '/') { depth--; if (emit) out += '*/'; i += 2; }
+        else { if (emit) out += src[i]; else if (src[i] === '\n') out += '\n'; i++; }
+      }
+      return true;
+    }
+    if (src[i] === 'r' && (src[i + 1] === '"' || src[i + 1] === '#')) {
+      let j = i + 1;
+      while (j < n && src[j] === '#') j++;
+      if (src[j] === '"') {
+        const hashes = j - (i + 1);
+        const start = i;
+        i = j + 1;
+        while (i < n) {
+          if (src[i] === '"') {
+            let k = i + 1;
+            while (k < n && k - (i + 1) < hashes && src[k] === '#') k++;
+            if (k - (i + 1) === hashes) { i = k; break; }
+          }
+          i++;
+        }
+        out += emit ? src.slice(start, i) : src.slice(start, i).replace(/[^\n]/g, ' ');
+        return true;
+      }
+    }
+    if (src[i] === '"') {
+      const start = i++;
+      while (i < n && src[i] !== '"') { if (src[i] === '\\') i++; i++; }
+      if (i < n) i++;
+      out += emit ? src.slice(start, i) : src.slice(start, i).replace(/[^\n]/g, ' ');
+      return true;
+    }
+    return false;
+  };
+  while (i < n) {
+    if (consumeStringOrComment(true)) continue;
+    if (src.startsWith('#[cfg(test)]', i)) {
+      i += '#[cfg(test)]'.length;
+      while (i < n) {
+        if (consumeStringOrComment(false)) continue;
+        if (src[i] === '#' && src[i + 1] === '[') {
+          let d = 0;
+          while (i < n) {
+            if (src[i] === '[') d++;
+            else if (src[i] === ']') { d--; i++; if (d === 0) break; continue; }
+            if (src[i] === '\n') out += '\n';
+            i++;
+          }
+          continue;
+        }
+        if (src[i] === ';') { i++; break; }
+        if (src[i] === '{') {
+          let depth = 1; i++;
+          while (i < n && depth > 0) {
+            if (consumeStringOrComment(false)) continue;
+            if (src[i] === '{') depth++;
+            else if (src[i] === '}') depth--;
+            else if (src[i] === '\n') out += '\n';
+            i++;
+          }
+          break;
+        }
+        if (src[i] === '\n') out += '\n';
+        i++;
+      }
+      continue;
+    }
+    out += src[i++];
+  }
+  return out;
+}
+
 export function envReadsInText(text, lang) {
   const names = new Set();
-  for (const re of READ_PATTERNS[lang] || []) for (const m of text.matchAll(re)) names.add(m[1]);
+  const body = lang === 'rs' ? stripRustTestBlocks(text) : text;
+  for (const re of READ_PATTERNS[lang] || []) for (const m of body.matchAll(re)) names.add(m[1]);
+  if (lang === 'js') {
+    for (const re of READ_PATTERNS.py) for (const m of body.matchAll(re)) names.add(m[1]);
+    for (const m of body.matchAll(/\{([^{}]*)\}\s*=\s*(?:process\.)?env\b/g)) {
+      for (const k of m[1].matchAll(/(?:^|,)\s*([A-Z][A-Z0-9_]{2,})\s*(?=[:=,}]|$)/g)) names.add(k[1]);
+    }
+    const consts = new Map();
+    for (const m of body.matchAll(/\b(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*['"]([A-Z][A-Z0-9_]{2,})['"]/g)) consts.set(m[1], m[2]);
+    for (const m of body.matchAll(/\b(?:process\.)?env\[([A-Za-z_$][A-Za-z0-9_$]*)\]/g)) {
+      if (consts.has(m[1])) names.add(consts.get(m[1]));
+    }
+    const arrConsts = new Map();
+    for (const m of body.matchAll(/\bconst\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\[([^\]]+)\]/g)) {
+      const items = [...m[2].matchAll(/['"]([A-Z][A-Z0-9_]{2,})['"]/g)].map(x => x[1]);
+      if (items.length) arrConsts.set(m[1], items);
+    }
+    for (const m of body.matchAll(/\b([A-Za-z_$][A-Za-z0-9_$]*)\.(?:some|every|forEach|map|filter)\(\s*(?:\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)?)\s*=>[^;\n]*\b(?:process\.)?env\[\2\]/g)) {
+      for (const n of arrConsts.get(m[1]) || []) names.add(n);
+    }
+  }
+  if (lang === 'py') {
+    const consts = new Map();
+    for (const m of body.matchAll(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*['"]([A-Z][A-Z0-9_]{2,})['"]/gm)) consts.set(m[1], m[2]);
+    for (const re of [/os\.environ(?:\.get|\.setdefault|\.pop)?\(\s*([A-Za-z_][A-Za-z0-9_]*)/g, /os\.environ\[([A-Za-z_][A-Za-z0-9_]*)\]/g, /os\.getenv\(\s*([A-Za-z_][A-Za-z0-9_]*)/g]) {
+      for (const m of body.matchAll(re)) if (consts.has(m[1])) names.add(consts.get(m[1]));
+    }
+    const tuples = new Map();
+    for (const m of body.matchAll(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[([]([^)\]]+)[)\]]/gm)) {
+      const items = [...m[2].matchAll(/['"]([A-Z][A-Z0-9_]{2,})['"]/g)].map(x => x[1]);
+      if (items.length) tuples.set(m[1], items);
+    }
+    for (const m of body.matchAll(/get_secret\([^,\n]+,\s*(?:self\.)?([A-Za-z_][A-Za-z0-9_]*)/g)) {
+      for (const n of tuples.get(m[1]) || []) names.add(n);
+    }
+  }
+  if (lang === 'rs' && /from_vars\([^)]*std::env::var/.test(body)) {
+    for (const m of body.matchAll(/\b(?:var|num)\(\s*"([A-Z][A-Z0-9_]{2,})"/g)) names.add(m[1]);
+  }
   if (lang === 'sh') {
-    const local = shAssigned(text);
+    const local = shAssigned(body);
     // 「PY=${PYTHON:-python3}」里 PYTHON 是读环境，PY 是脚本变量；只有在读取它之前没赋值过的名字才算环境变量
     for (const n of [...names]) {
-      const firstRead = text.search(new RegExp(`\\$\\{${n}:?[-=]`));
-      const firstAssign = text.search(new RegExp(`(?:^|[\\s;&|(])${n}=`, 'm'));
+      const firstRead = body.search(new RegExp(`\\$\\{${n}:?[-=]`));
+      const firstAssign = body.search(new RegExp(`(?:^|[\\s;&|(])${n}=`, 'm'));
       if (local.has(n) && firstAssign >= 0 && firstAssign < firstRead) names.delete(n);
     }
   }
@@ -170,7 +308,7 @@ export function envReadsInText(text, lang) {
 export function scanEnvReads(ctx) {
   const reads = new Map();
   for (const p of ctx.tracked()) {
-    if (!SCAN.test(p) || !CODE_EXT.test(p) || p.startsWith('tools/repo-check/rules/env/')) continue;
+    if (!SCAN.test(p) || !CODE_EXT.test(p) || TEST_FILE.test(p) || p.startsWith('tools/repo-check/rules/env/')) continue;
     const t = ctx.read(p);
     if (!t) continue;
     for (const n of envReadsInText(t, LANG[p.split('.').pop()])) { if (!reads.has(n)) reads.set(n, new Set()); reads.get(n).add(p); }

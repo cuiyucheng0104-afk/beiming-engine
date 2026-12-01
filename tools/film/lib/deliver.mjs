@@ -38,7 +38,7 @@ export const web = {
 export function aigcLabel(ctx) {
   const a = ctx.film.raw?.aigc;
   if (!a || a.contains !== true) return null;
-  const kinds = Array.isArray(a.kinds) && a.kinds.length && a.kinds.every(k => EXPLICIT[k]) ? a.kinds : ['visual'];
+  const kinds = Array.isArray(a.kinds) && a.kinds.length && a.kinds.every(k => Object.hasOwn(EXPLICIT, k)) ? a.kinds : ['visual'];
   const tools = Array.isArray(a.tools) ? a.tools.filter(t => typeof t === 'string' && t.trim()) : [];
   const opts = { producer: '北冥引擎 Beiming Engine', produceId: `${ctx.film.id}@${ctx.run.id}`, kinds, tools };
   const args = ffmpegMetadataArgs(opts);

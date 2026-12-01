@@ -257,7 +257,7 @@ test('A15-6 队列终态自动结算：20 个真实作业各落一行六维账�
   rows.forEach((row, index) => {
     const cost = costOf(index + 1);
     assert.deepEqual({ ...row, diskBytes: 0 }, {
-      format: 'job-ledger/0.1', seq: index + 1, jobId: `job-${index + 1}`, attempt: 1, kind: 'draft', handler: 'draft', rev: 0,
+      format: 'job-ledger/0.1', seq: index + 1, instance: queue.getJob(`job-${index + 1}`).instance, jobId: `job-${index + 1}`, attempt: 1, kind: 'draft', handler: 'draft', rev: 0,
       status: (index + 1) % 5 === 0 ? 'failed' : 'succeeded', wallMs: cost.wallMs,
       gpuSeconds: (cost.frameMetas[0].timing.renderMs + 80) / 1000, gpuKnown: true,
       tokensByTier: { ...zeroTiers, ...cost.tokensByTier }, totalTokens: cost.tokensByTier.opus + 7,

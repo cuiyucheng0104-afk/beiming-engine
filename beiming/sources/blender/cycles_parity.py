@@ -227,6 +227,41 @@ def case_g(scene):
     cube(scene, m, rotation=(0.4, 0.3, 0.9))
 
 
+def by_id(sockets, identifier):
+    """新版 Mix 的几组插口同名（A、B、Factor），按标识取"""
+    return next(s for s in sockets if s.identifier == identifier)
+
+
+def case_h(scene):
+    """新版 Mix 的浮点、向量、颜色三种与拆合向量：物体坐标拆开再换序合上，三种混合串起来接底色；另有一条接在停用插口上的连线"""
+    m, t, b = material('h')
+    co = object_coords(t)
+    sep = t.nodes.new('ShaderNodeSeparateXYZ')
+    comb = t.nodes.new('ShaderNodeCombineXYZ')
+    mf = t.nodes.new('ShaderNodeMix')
+    mf.data_type, mf.clamp_factor = 'FLOAT', False
+    by_id(mf.inputs, 'A_Float').default_value, by_id(mf.inputs, 'B_Float').default_value = 0.1, 0.9
+    mv = t.nodes.new('ShaderNodeMix')
+    mv.data_type = 'VECTOR'
+    by_id(mv.inputs, 'Factor_Float').default_value = 0.35
+    mc = t.nodes.new('ShaderNodeMix')
+    mc.data_type, mc.clamp_result = 'RGBA', True
+    by_id(mc.inputs, 'A_Color').default_value = (0.9, 0.15, 0.05, 1)
+    t.links.new(co, sep.inputs['Vector'])
+    t.links.new(sep.outputs['Z'], comb.inputs['X'])
+    t.links.new(sep.outputs['X'], comb.inputs['Y'])
+    t.links.new(sep.outputs['Y'], comb.inputs['Z'])
+    t.links.new(co, by_id(mv.inputs, 'A_Vector'))
+    t.links.new(comb.outputs['Vector'], by_id(mv.inputs, 'B_Vector'))
+    t.links.new(sep.outputs['Y'], by_id(mf.inputs, 'Factor_Float'))
+    t.links.new(by_id(mf.outputs, 'Result_Float'), by_id(mc.inputs, 'Factor_Float'))
+    t.links.new(by_id(mv.outputs, 'Result_Vector'), by_id(mc.inputs, 'B_Color'))
+    t.links.new(by_id(mc.outputs, 'Result_Color'), b.inputs['Base Color'])
+    # 换数据类型留下的连线：浮点混合停用的颜色输入口上接着物体坐标，Cycles 同步时跳过，导出也要跳过
+    t.links.new(co, by_id(mf.inputs, 'A_Color'))
+    cube(scene, m, rotation=(0.4, 0.3, 0.9), unit=True)
+
+
 CASES = {k[5:]: v for k, v in globals().items() if k.startswith('case_')}
 
 

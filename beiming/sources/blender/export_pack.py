@@ -99,6 +99,56 @@ def active_output(tree, kind):
     return outputs[0]
 
 
+# Cycles（intern/cycles/kernel/svm/closure.h）在这些权重不大于关闭阈值时整层跳过，名下的输入取什么值都不影响画面。
+# 键是从属输入，值是控制它的权重；列了几个权重的，要全部关闭才算不起作用。表的出处见 DETAILS.md
+PRINCIPLED_GATES = {
+    'Subsurface Radius': ('Subsurface Weight',), 'Subsurface Scale': ('Subsurface Weight',),
+    'Subsurface IOR': ('Subsurface Weight',), 'Subsurface Anisotropy': ('Subsurface Weight',),
+    'Thin Wall': ('Transmission Weight', 'Subsurface Weight'),
+    'Anisotropic Rotation': ('Anisotropic',), 'Tangent': ('Anisotropic',),
+    'Coat Roughness': ('Coat Weight',), 'Coat IOR': ('Coat Weight',), 'Coat Tint': ('Coat Weight',),
+    'Coat Normal': ('Coat Weight',),
+    'Sheen Roughness': ('Sheen Weight',), 'Sheen Tint': ('Sheen Weight',),
+    'Emission Color': ('Emission Strength',),
+    'Thin Film IOR': ('Thin Film Thickness',),
+}
+# 关闭阈值，精确比较：权重不大于它就不起作用，其余权重是 0。薄膜厚度不大于 THINFILM_THICKNESS_CUTOFF
+# （单精度 0.1 纳米）时 Cycles 不启用薄膜（kernel/svm/closure.h、kernel/closure/bsdf_microfacet.h），厚度本身在这个范围内也不影响画面
+OFF_AT_OR_BELOW = {'Thin Film Thickness': float(np.float32(0.1))}
+# Cycles 只读 RGB 的颜色输入（kernel/svm/node_types.h 的 SVMNodePrincipledBsdfData 里是 SVMInputFloat3），比默认值时不看第 4 个分量
+RGB_ONLY = {'Specular Tint', 'Coat Tint', 'Sheen Tint'}
+# 只用于判断核心不支持的输入是否等于默认值。插口值以单精度存储，机器精度 2^-23；脚本里几步单精度运算的舍入
+# 累积在 4 个步长以内。量级按 max(|a|, |b|, 1) 取，接近 0 的值（相消得到的残差）按绝对误差 4 × 2^-23 ≈ 4.8e-7 算
+F32_TOLERANCE = 4 * 2.0 ** -23
+
+
+def same_value(a, b):
+    """浮点逐分量带容差比较；布尔、整数、枚举精确比较"""
+    if isinstance(a, list) or isinstance(b, list):
+        return isinstance(a, list) and isinstance(b, list) and len(a) == len(b) and all(map(same_value, a, b))
+    if isinstance(a, float) or isinstance(b, float):
+        return abs(a - b) <= F32_TOLERANCE * max(abs(a), abs(b), 1.0)
+    return a == b
+
+
+def ignored_unchanged(identifier, default, value):
+    """核心不支持的输入是否等于节点默认值（带容差；只读 RGB 的颜色只比前三个分量）"""
+    if identifier in OFF_AT_OR_BELOW and value <= OFF_AT_OR_BELOW[identifier]:
+        return True
+    if identifier in RGB_ONLY:
+        return same_value(default[:3], value[:3])
+    return same_value(default, value)
+
+
+def gated_off(shader, identifier):
+    """控制这个输入的权重全部没连线且不大于关闭阈值：Cycles 跳过这一层，这个输入不影响画面"""
+    gates = PRINCIPLED_GATES.get(identifier)
+    if not gates:
+        return False
+    sockets = {s.identifier: s for s in shader.inputs}
+    return all(not sockets[g].is_linked and sockets[g].default_value <= OFF_AT_OR_BELOW.get(g, 0) for g in gates)
+
+
 def principled_defaults():
     material = bpy.data.materials.new('scene-pack-defaults')
     try:
@@ -136,15 +186,28 @@ def material_entry(material, defaults, scales=(1.0,)):
         for name, key in [('Base Color', 'baseColor'), ('Metallic', 'metallic'), ('Roughness', 'roughness')]:
             value = folded.get(key, constant_value(shader.inputs[name]))
             params[key] = value[:3] if key == 'baseColor' else value
+    linked_bad, changed_bad = [], []
     for socket in shader.inputs:
         if socket.identifier in ('Base Color', 'Metallic', 'Roughness', 'Normal') or not socket.enabled:
             continue
+        off = gated_off(shader, socket.identifier)
         if socket.is_linked:
-            raise GraphError('contract.unsupported-input', f'{material.name} 的 Principled {socket.identifier} 不支持连线')
+            if not off:
+                linked_bad.append(socket.identifier)
+            continue
         if hasattr(socket, 'default_value'):
             value = constant(socket)
-            if defaults.get(socket.identifier) != value:
-                unexported[socket.identifier] = value
+            if socket.identifier in NODE_GRAPH.PRINCIPLED:
+                # 核心认的输入原值写进场景包，精确比较，不用容差
+                if socket.identifier not in defaults or defaults[socket.identifier] != value:
+                    unexported[socket.identifier] = value
+            elif not off and (socket.identifier not in defaults
+                              or not ignored_unchanged(socket.identifier, defaults[socket.identifier], value)):
+                changed_bad.append(socket.identifier)
+    if linked_bad or changed_bad:
+        parts = [f'{"、".join(names)} {why}' for names, why in
+                 [(linked_bad, '不支持连线'), (changed_bad, '核心不支持，不能改离默认值')] if names]
+        raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 ' + '；'.join(parts))
     for values in (params, mix):
         for value in values.values():
             if any(not 0 <= x <= 1 for x in (value if isinstance(value, list) else [value])):
@@ -243,6 +306,34 @@ def mesh_field(collection, key, components, dtype):
     values = np.empty(len(collection) * components, dtype=dtype)
     collection.foreach_get(key, values)
     return values if components == 1 else values.reshape(-1, components)
+
+
+# 同一张面三角化出来、法线与面法线反向的三角形，合计面积超过这个数（平方米，照每个实例自己的矩阵量到世界尺度）就拒绝导出。
+# 1 mm²：倒角在角上留下的碎片实测都比它小（大场景里最大的一个网格合计不到 0.1 mm²）
+FOLDED_MAX_AREA = 1e-6
+
+
+def folded_triangles(mesh):
+    """面自相交的痕迹：同一张面三角化出来的三角形里，法线与这张面的法线反向（点积小于 0）的那些。自相交的面三角化后，它们
+    和同一张面里别的三角形叠在一起、朝向相反，光线打到哪一片由求交器在等距离时的取舍决定，渲染结果没有定义。mesh 已经算过
+    loop_triangles。返回 (这样的面有几张, 这些三角形三个角的局部坐标，形状 n×3×3)。"""
+    if not len(mesh.loop_triangles):
+        return 0, np.zeros((0, 3, 3))
+    polygon = mesh_field(mesh.loop_triangles, 'polygon_index', 1, np.int32)
+    triangle = mesh_field(mesh.loop_triangles, 'normal', 3, np.float32)
+    face = mesh_field(mesh.polygons, 'normal', 3, np.float32)
+    folded = np.einsum('ij,ij->i', triangle, face[polygon]) < 0
+    corners = mesh_field(mesh.loop_triangles, 'vertices', 3, np.int32)[folded]
+    co = mesh_field(mesh.vertices, 'co', 3, np.float32).astype(np.float64)
+    return int(np.unique(polygon[folded]).size), co[corners]
+
+
+def folded_area(corners, matrix):
+    """folded_triangles 的三角形经实例矩阵（取 3×3）变到世界之后的总面积，平方米。非均匀缩放照实际的算。"""
+    if not len(corners):
+        return 0.0
+    world = corners @ np.asarray(matrix, dtype=np.float64)[:3, :3].T
+    return float(0.5 * np.linalg.norm(np.cross(world[:, 1] - world[:, 0], world[:, 2] - world[:, 0]), axis=1).sum())
 
 
 def mesh_parts(mesh, scale, repaired):
@@ -444,16 +535,27 @@ def static_geometry(scene, dg, entities, repaired):
             part_indices = {}
             mesh = evaluated.to_mesh()
             try:
+                mesh.calc_loop_triangles()
+                folded = folded_triangles(mesh)
                 for slot, arrays in mesh_parts(mesh, scale, repaired):
                     index = len(meshes)
                     part_indices[slot] = index
                     meshes.append((f'{index}-{obj.data.name}-{slot}', arrays))
             finally:
                 evaluated.to_mesh_clear()
-            cache[key] = float(scale), part_indices
+            cache[key] = float(scale), part_indices, folded
             stats['meshes'] += len(used)
             stats['meshTris'].extend(counts.tolist())
-        scale, part_indices = cache[key]
+        scale, part_indices, (faces, corners) = cache[key]
+        # 共用网格的每个实例各量一次：同一个网格，小的实例不到门限，放大的那个可能超过
+        # shortcut: 只照导出这一刻的实例矩阵量；实例逐帧放大到超过门限的不拦，这样的场景出现时在写逐帧矩阵的地方再查
+        area = folded_area(corners, evaluated.matrix_world)
+        if area > FOLDED_MAX_AREA:
+            raise ValueError(
+                f'{obj.name} 有 {faces} 张面自相交：三角化后有 {area * 1e6:.1f} mm² 的三角形朝向与所在的面相反、和同一张面里别的三角形叠在一起，'
+                '光线打到哪一片没有定义，不同的求交器会渲出不同的画面。修法：这些面多半是倒角、内插把窄处的两条边挤到交叉，'
+                '收小倒角或内插的宽度；手工建的面在编辑模式里沿交叉处切开，拆成几张不自相交的面。'
+                f'（判据：三角形法线与面法线反向；合计超过 {FOLDED_MAX_AREA * 1e6:g} mm² 才拦）')
         for slot, index in part_indices.items():
             material = evaluated.material_slots[slot].material if slot < len(evaluated.material_slots) else None
             material = material.original if material else None
