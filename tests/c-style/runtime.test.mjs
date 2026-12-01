@@ -169,11 +169,13 @@ function fakeRestore(script) {
   fs.writeFileSync(path.join(film, 'build.sh'), `LIB=/x\n${script}\n`);
   return { d, rt, film };
 }
+// pgrep 看的是整台机器：标记带上本进程号（定宽补零，互不为前缀），别的工作树同时跑这组测试时不会把对方的 sleep 当成自己的残留
+const sleepMarker = secs => `sleep ${secs}.${String(process.pid).padStart(7, '0')}`;
 const alive = marker => spawnSync('pgrep', ['-f', marker], { encoding: 'utf8' }).stdout.trim();
 const skipKill = process.platform === 'win32' ? 'POSIX 进程组；Windows 另测' : !hasFfmpeg ? '没有 ffmpeg / ffprobe' : false;
 
 test('build --timeout：超时退出 124，历史脚本整组结束（不留 sleep）', { skip: skipKill }, () => {
-  const marker = 'sleep 47.25';
+  const marker = sleepMarker(47);
   const { d, rt, film } = fakeRestore(`${marker} & ${marker}`);
   try {
     const t0 = Date.now();
@@ -186,7 +188,7 @@ test('build --timeout：超时退出 124，历史脚本整组结束（不留 sle
 });
 
 test('build 收到 SIGTERM：退出 143，信封照样输出，历史脚本整组结束', { skip: skipKill }, async () => {
-  const marker = 'sleep 53.75';
+  const marker = sleepMarker(53);
   const { d, rt, film } = fakeRestore(`${marker} & ${marker}`);
   try {
     const { spawn } = await import('node:child_process');
