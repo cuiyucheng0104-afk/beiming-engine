@@ -67,8 +67,13 @@ def build(ctx):
     scene = bpy.context.scene
     bpy.ops.object.camera_add(location=(0, -6, 2))
     scene.camera = bpy.context.object
-    bpy.ops.mesh.primitive_cube_add(location=(-1.5, 0, 1))
+    bpy.ops.mesh.primitive_cube_add(location=(-1.5, 0, 1), rotation=(0.3, 0, 0.7))
     wood = bpy.context.object
+    wood.scale = (2, 1.5, 0.5)
+    wood.data.name = 'wood_mesh'
+    # 网格不对称地挪开，物体坐标的轴换错了在顶点上看得出来
+    for v in wood.data.vertices:
+        v.co = (v.co.x + 0.25, v.co.y + 0.5, v.co.z + 0.75)
     wood.data.materials.append(grain_material(bpy)[0])
     bpy.ops.mesh.primitive_cube_add(location=(1.5, 0, 1))
     ink = bpy.context.object
@@ -135,8 +140,24 @@ test('节点图导出：噪声、色带、凹凸写成 graph，旧链照旧写 p
   assert.equal(ink.graph, undefined);
   assert.deepEqual(ink.pattern.map((n) => n.node), ['bevel', 'ao', 'smoothstep', 'mix']);
   assert.equal(grain.pattern, undefined);
-  assert.deepEqual(grain.graph.nodes.map((n) => n.type).sort(), ['bump', 'mapping', 'noise_texture', 'rgb_ramp', 'texture_coordinate']);
+  assert.deepEqual(grain.graph.nodes.map((n) => n.type).sort(), ['bump', 'mapping', 'mapping', 'noise_texture', 'rgb_ramp', 'texture_coordinate']);
   assert.deepEqual(Object.keys(grain.graph.outputs).sort(), ['baseColor', 'normal']);
+  // 用物体坐标的网格不预乘缩放：顶点是 Blender 物体空间换成 Y 朝上（(x, y, z) → (x, z, -y)），缩放留在实例矩阵里
+  const glb = await readFile(join(outDir, 'geometry.glb'));
+  const doc = JSON.parse(glb.subarray(20, 20 + glb.readUInt32LE(12)).toString('utf8'));
+  const body = 20 + glb.readUInt32LE(12) + 8;
+  const mesh = pack.geometry.meshes.findIndex((m) => m.name.includes('-wood_mesh-'));
+  const view = doc.bufferViews[doc.accessors[doc.meshes[mesh].primitives[0].attributes.POSITION].bufferView];
+  const got = new Set();
+  for (let i = 0; i < view.byteLength; i += 12) got.add([0, 4, 8].map((o) => Math.round(glb.readFloatLE(body + view.byteOffset + i + o) * 1e4) / 1e4).join(','));
+  const want = new Set();
+  for (const x of [-1, 1]) for (const y of [-1, 1]) for (const z of [-1, 1]) want.add([x + 0.25, z + 0.75, -(y + 0.5)].map((v) => Math.round(v * 1e4) / 1e4 + 0).join(','));
+  assert.deepEqual([...got].sort(), [...want].sort());
+  const row = pack.instances.names.indexOf('wood');
+  const mats = await readFile(join(outDir, pack.frames.instances.file));
+  const norms = [0, 1, 2].map((c) => Math.hypot(...[0, 1, 2].map((r) => mats.readFloatLE(4 * (16 * row + 4 * c + r)))));
+  assert.deepEqual(norms.map((n) => Math.round(n * 1e5) / 1e5), [2, 0.5, 1.5]);
+  assert.ok(grain.graph.nodes.some((n) => n.type === 'mapping' && n.inputs.rotation[0] === Math.PI / 2));
   const ramp = grain.graph.nodes.find((n) => n.type === 'rgb_ramp');
   assert.deepEqual(ramp.elements.map((e) => e.color.length), [3, 3]);
   assert.equal(grain.graph.nodes.find((n) => n.type === 'noise_texture').inputs.scale, 12);

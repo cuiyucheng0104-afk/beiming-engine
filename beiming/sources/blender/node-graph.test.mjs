@@ -19,9 +19,10 @@ class Sockets(list):
         return next(s for s in self if s.identifier == key) if isinstance(key, str) else list.__getitem__(self, key)
 
 class Sock:
-    def __init__(self, node, identifier, value=0.0, hide_value=False):
+    def __init__(self, node, identifier, value=0.0, hide_value=False, type=None):
         self.node, self.identifier, self.name, self.default_value = node, identifier, identifier, value
         self.links, self.enabled, self.hide_value = [], True, hide_value
+        self.type = type or (('RGBA' if 'Color' in identifier else 'VECTOR') if isinstance(value, list) else 'VALUE')
     @property
     def is_linked(self):
         return bool(self.links)
@@ -62,20 +63,27 @@ SPEC = {
     'NodeGroupOutput': ([], [], dict(is_active_output=True)),
     'ShaderNodeGroup': ([], [], dict(node_tree=None)),
 }
+OUT_TYPES = {'Fac': 'VALUE', 'Value': 'VALUE', 'Result': 'VALUE', 'AO': 'VALUE', 'View Distance': 'VALUE', 'View Z Depth': 'VALUE',
+             'Alpha': 'VALUE', 'Color': 'RGBA'}
 VECTORS = {'Vector', 'Location', 'Rotation', 'Normal', 'Vector_001', 'Vector_002', 'Color', 'Color1', 'Color2', 'Base Color', 'Emission Color'}
 
 class Node:
     count = 0
-    def __init__(self, kind, name=None, ins=None, outs=None, **options):
+    def __init__(self, kind, name=None, ins=None, outs=None, rtype='VALUE', **options):
+        # 组接口与转接点的插口：ins/outs 里写 (标识, 类型)，转接点用 rtype
         Node.count += 1
         spec_in, spec_out, defaults = SPEC[kind]
         self.bl_idname, self.name, self.mute, self.internal_links = kind, name or f'{kind}.{Node.count:03d}', False, []
         vec = lambda i: [0.5, 0.25, 0.125, 1.0] if i.startswith('Color') or i.endswith('Color') else [0.0, 0.0, 0.0]
-        self.inputs = Sockets(Sock(self, i, vec(i) if i in VECTORS and not (kind == 'ShaderNodeMapping' and i == 'Scale') else 0.5,
-                                    hide_value=(kind, i) == ('ShaderNodeTexNoise', 'Vector')) for i in (ins or spec_in))
+        ident = lambda i: i if isinstance(i, str) else i[0]
+        typed = lambda i: rtype if kind == 'NodeReroute' else (None if isinstance(i, str) else i[1])
+        value = lambda i, t: (0.5 if t in (None, 'VALUE') else [0.5, 0.5, 0.5, 1.0]) if not isinstance(i, str) or kind == 'NodeReroute' else \
+            (vec(i) if i in VECTORS and not (kind == 'ShaderNodeMapping' and i == 'Scale') else 0.5)
+        self.inputs = Sockets(Sock(self, ident(i), value(i, typed(i)), hide_value=(kind, i) == ('ShaderNodeTexNoise', 'Vector'), type=typed(i))
+                              for i in (ins or spec_in))
         if kind == 'ShaderNodeMapping':
-            self.inputs['Scale'].default_value = [1.0, 1.0, 1.0]
-        self.outputs = Sockets(Sock(self, o) for o in (outs or spec_out))
+            self.inputs['Scale'].default_value, self.inputs['Scale'].type = [1.0, 1.0, 1.0], 'VECTOR'
+        self.outputs = Sockets(Sock(self, ident(o), type=typed(o) or OUT_TYPES.get(ident(o), 'VECTOR')) for o in (outs or spec_out))
         for k, v in {**defaults, **options}.items():
             setattr(self, k, v)
         if kind == 'ShaderNodeValToRGB' and 'color_ramp' not in options:
@@ -149,7 +157,7 @@ test('一棵用到全部已支持节点的树：映射、常数输入、只写 R
   const { graph } = r;
   assert.ok(graph, JSON.stringify(r));
   const byId = Object.fromEntries(graph.nodes.map((n) => [n.id, n]));
-  assert.deepEqual(Object.keys(byId).sort(), ['ao', 'bevel', 'bump', 'cam', 'co', 'len', 'map', 'mix', 'noise', 'r', 'ramp', 'step']);
+  assert.deepEqual(Object.keys(byId).sort(), ['ao', 'bevel', 'bump', 'cam', 'co', 'co#blender-axes', 'len', 'map', 'mix', 'noise', 'r', 'ramp', 'step']);
   assert.deepEqual(new Set(graph.nodes.map((n) => n.type)), new Set(Object.entries(CAPS.nodes).filter(([, e]) => e.status === 'supported').map(([t]) => t)));
   assert.deepEqual(graph.outputs, { baseColor: { node: 'mix', output: 'color' }, metallic: { node: 'bevel', output: 'normal' },
     roughness: { node: 'r', output: 'value' }, normal: { node: 'bump', output: 'normal' } });
@@ -157,7 +165,7 @@ test('一棵用到全部已支持节点的树：映射、常数输入、只写 R
   assert.deepEqual(byId.noise, { id: 'noise', type: 'noise_texture', dimensions: '3d', noiseType: 'fbm', normalize: true,
     inputs: { vector: { node: 'map', output: 'vector' }, scale: 0.5, detail: 0.5, roughness: 0.5, lacunarity: 0.5, distortion: 0.5 } });
   assert.deepEqual(byId.map, { id: 'map', type: 'mapping', vectorType: 'point',
-    inputs: { vector: { node: 'co', output: 'object' }, location: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] } });
+    inputs: { vector: { node: 'co#blender-axes', output: 'vector' }, location: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] } });
   assert.deepEqual(byId.ramp, { id: 'ramp', type: 'rgb_ramp', interpolation: 'linear', colorMode: 'rgb',
     elements: [{ position: 0, color: [0, 0, 0] }, { position: 1, color: [1, 0.5, 0.25] }], inputs: { fac: { node: 'noise', output: 'fac' } } });
   assert.deepEqual(byId.mix, { id: 'mix', type: 'mix', blend: 'mix', clamp: false,
@@ -167,7 +175,7 @@ test('一棵用到全部已支持节点的树：映射、常数输入、只写 R
   assert.deepEqual(byId.ao, { id: 'ao', type: 'ambient_occlusion', samples: 8, inside: false, onlyLocal: true, inputs: { distance: 0.5 } });
   assert.deepEqual(byId.r, { id: 'r', type: 'math', operation: 'multiply_add', clamp: true,
     inputs: { a: { node: 'len', output: 'value' }, b: { node: 'cam', output: 'viewDistance' }, c: 0.5 } });
-  assert.deepEqual(byId.len, { id: 'len', type: 'vector_math', operation: 'length', inputs: { a: { node: 'co', output: 'object' }, b: [0, 0, 0] } });
+  assert.deepEqual(byId.len, { id: 'len', type: 'vector_math', operation: 'length', inputs: { a: { node: 'co#blender-axes', output: 'vector' }, b: [0, 0, 0] } });
   assert.deepEqual(byId.bump, { id: 'bump', type: 'bump', invert: true,
     inputs: { strength: 0.5, distance: 0.5, filterWidth: 0.5, height: { node: 'noise', output: 'fac' } } });
   assert.deepEqual(byId.bevel, { id: 'bevel', type: 'bevel', samples: 4, inputs: { radius: 0.5 } });
@@ -179,7 +187,7 @@ test('转接点折叠；静音节点照直通规则；节点组（含嵌套）�
   const r = python(`(lambda: (
     b := bsdf(),
     nz := Node('ShaderNodeTexNoise', 'noise'), co := Node('ShaderNodeTexCoord', 'co'),
-    r1 := Node('NodeReroute', 'r1'), r2 := Node('NodeReroute', 'r2'),
+    r1 := Node('NodeReroute', 'r1', rtype='VECTOR'), r2 := Node('NodeReroute', 'r2'),
     muted := Node('ShaderNodeMath', 'muted'),
     link(co, 'Object', r1, 'Input'), link(r1, 'Output', nz, 'Vector'),
     link(nz, 'Fac', muted, 'Value'), link(muted, 'Value', r2, 'Input'), link(r2, 'Output', b, 'Roughness'),
@@ -201,19 +209,78 @@ test('转接点折叠；静音节点照直通规则；节点组（含嵌套）�
     setattr(m2.inputs['Value'], 'default_value', 0.3), link(m2, 'Value', b, 'Base Color'),
     run('grouped', b))[-1])()`);
   const ids = r.graph.nodes.map((n) => n.id).sort();
-  assert.deepEqual(ids, ['Outer/Inner/Math', 'Outer/Math', 'co', 'noise']);
+  assert.deepEqual(ids, ['Outer/Inner/Math', 'Outer/Math', 'co', 'co#blender-axes', 'noise']);
   assert.deepEqual(r.graph.outputs, { roughness: { node: 'noise', output: 'fac' }, metallic: { node: 'Outer/Inner/Math', output: 'value' } });
   const outerMath = r.graph.nodes.find((n) => n.id === 'Outer/Math');
   assert.deepEqual(outerMath.inputs, { a: { node: 'noise', output: 'fac' }, b: 0.75, c: 0.5 });
   assert.deepEqual(r.graph.nodes.find((n) => n.id === 'Outer/Inner/Math').inputs.a, { node: 'Outer/Math', output: 'value' });
-  assert.deepEqual(r.graph.nodes.find((n) => n.id === 'noise').inputs.vector, { node: 'co', output: 'object' });
-  assert.deepEqual(r.params, { baseColor: [0.3, 0.3, 0.3] });
+  assert.deepEqual(r.graph.nodes.find((n) => n.id === 'noise').inputs.vector, { node: 'co#blender-axes', output: 'vector' });
+  // 静音的 m2 直通的输入没接线：Cycles 把底色当没接线，取 Principled 自己的值，不写进 params
+  assert.deepEqual(r.params, {});
 });
 
-test('全是常数（经转接点）的树不写 graph', { skip: NO_PY }, () => {
+test('全是常数的树不写 graph：组输出的常数照转换写进 params，悬空的转接点等于没接线', { skip: NO_PY }, () => {
   const r = python(`(lambda: (b := bsdf(), rr := Node('NodeReroute', 'r'), setattr(rr.inputs[0], 'default_value', 0.25),
-    link(rr, 'Output', b, 'Roughness'), run('flat', b))[-1])()`);
-  assert.deepEqual(r, { graph: null, params: { roughness: 0.25 }, object: false });
+    link(rr, 'Output', b, 'Roughness'),
+    gout := Node('NodeGroupOutput', 'out', ins=[('Socket_0', 'VALUE')]), setattr(gout.inputs['Socket_0'], 'default_value', 0.5),
+    g := Node('ShaderNodeGroup', 'G', outs=[('Socket_0', 'VALUE')], node_tree=Tree([gout])),
+    link(g, 'Socket_0', b, 'Base Color'), run('flat', b))[-1])()`);
+  assert.deepEqual(r, { graph: null, params: { baseColor: [0.5, 0.5, 0.5] }, object: false });
+});
+
+test('物体坐标先换回 Blender 的轴：Object 直连底色时经过绕 X 转 90 度的 Mapping', { skip: NO_PY }, () => {
+  const r = python(`(lambda: (b := bsdf(), co := Node('ShaderNodeTexCoord', 'co'), link(co, 'Object', b, 'Base Color'), run('axes', b))[-1])()`);
+  assert.deepEqual(r.graph.outputs, { baseColor: { node: 'co#blender-axes', output: 'vector' } });
+  assert.deepEqual(r.graph.nodes.find((n) => n.id === 'co#blender-axes'), { id: 'co#blender-axes', type: 'mapping', vectorType: 'point',
+    inputs: { vector: { node: 'co', output: 'object' }, location: [0, 0, 0], rotation: [Math.PI / 2, 0, 0], scale: [1, 1, 1] } });
+  assert.equal(r.object, true);
+});
+
+test('组接口、转接点、静音直通上的类型转换照 Cycles 落实', { skip: NO_PY }, () => {
+  const r = python(`(lambda: (
+    b := bsdf(), ramp := Node('ShaderNodeValToRGB', 'ramp'), nz := Node('ShaderNodeTexNoise', 'noise'), co := Node('ShaderNodeTexCoord', 'co'),
+    link(co, 'Object', nz, 'Vector'),
+    # 色带的颜色经浮点接口的组再接底色：Cycles 先取亮度，再三个分量都取它
+    gin := Node('NodeGroupInput', 'in', outs=[('Socket_0', 'VALUE')]), gout := Node('NodeGroupOutput', 'out', ins=[('Socket_1', 'VALUE')]),
+    link(gin, 'Socket_0', gout, 'Socket_1'),
+    g := Node('ShaderNodeGroup', 'Gray', ins=[('Socket_0', 'VALUE')], outs=[('Socket_1', 'VALUE')], node_tree=Tree([gin, gout])),
+    link(ramp, 'Color', g, 'Socket_0'), link(g, 'Socket_1', b, 'Base Color'),
+    # 色带的颜色经向量类型的转接点再接浮点输入：Cycles 取三个分量的平均，核心直接从颜色换会取亮度
+    rv := Node('NodeReroute', 'rv', rtype='VECTOR'), m := Node('ShaderNodeMath', 'm'),
+    link(ramp, 'Color', rv, 'Input'), link(rv, 'Output', m, 'Value'), link(m, 'Value', b, 'Roughness'),
+    # 噪声的浮点经颜色类型的转接点再接浮点：亮度系数加起来是 1，值不变，不用补节点
+    rc := Node('NodeReroute', 'rc', rtype='RGBA'), m2 := Node('ShaderNodeMath', 'm2'),
+    link(nz, 'Fac', rc, 'Input'), link(rc, 'Output', m2, 'Value'), link(m2, 'Value', b, 'Metallic'),
+    run('convert', b))[-1])()`);
+  const byId = Object.fromEntries(r.graph.nodes.map((n) => [n.id, n]));
+  assert.deepEqual(r.graph.outputs.baseColor, { node: 'ramp.color#float', output: 'value' });
+  assert.deepEqual(byId['ramp.color#float'], { id: 'ramp.color#float', type: 'math', operation: 'add', clamp: false,
+    inputs: { a: { node: 'ramp', output: 'color' }, b: 0, c: 0 } });
+  assert.deepEqual(byId.m.inputs.a, { node: 'ramp.color#vector', output: 'vector' });
+  assert.deepEqual(byId['ramp.color#vector'], { id: 'ramp.color#vector', type: 'vector_math', operation: 'multiply',
+    inputs: { a: { node: 'ramp', output: 'color' }, b: [1, 1, 1] } });
+  assert.deepEqual(byId.m2.inputs.a, { node: 'noise', output: 'fac' });
+});
+
+test('静音节点直通的输入悬空：下游当没接线，取下游输入自己的值', { skip: NO_PY }, () => {
+  const r = python(`(lambda: (
+    b := bsdf(), q := Node('ShaderNodeMath', 'quiet'), setattr(q, 'mute', True), q.internal_links.append(Link(q.inputs['Value'], q.outputs['Value'])),
+    setattr(q.inputs['Value'], 'default_value', 0.9), link(q, 'Value', b, 'Roughness'),
+    q2 := Node('ShaderNodeMath', 'quiet2'), setattr(q2, 'mute', True), q2.internal_links.append(Link(q2.inputs['Value'], q2.outputs['Value'])),
+    setattr(q2.inputs['Value'], 'default_value', 0.9), m := Node('ShaderNodeMath', 'm'), setattr(m.inputs['Value'], 'default_value', 0.125),
+    link(q2, 'Value', m, 'Value'), link(m, 'Value', b, 'Metallic'),
+    run('muted', b))[-1])()`);
+  assert.deepEqual(r.params, {});
+  assert.deepEqual(r.graph.nodes.find((n) => n.id === 'm').inputs.a, 0.125);
+});
+
+test('经节点组直通到常数的法线照实写出，不悄悄换成着色法线', { skip: NO_PY }, () => {
+  const r = python(`(lambda: (
+    b := bsdf(), gout := Node('NodeGroupOutput', 'out', ins=[('Socket_0', 'VECTOR')]), setattr(gout.inputs['Socket_0'], 'default_value', [1.0, 0.0, 0.0]),
+    g := Node('ShaderNodeGroup', 'N', outs=[('Socket_0', 'VECTOR')], node_tree=Tree([gout])), link(g, 'Socket_0', b, 'Normal'),
+    run('flatnormal', b))[-1])()`);
+  assert.deepEqual(r.graph, { nodes: [{ id: 'Principled Normal#constant', type: 'vector_math', operation: 'multiply', inputs: { a: [1, 0, 0], b: [1, 1, 1] } }],
+    outputs: { normal: { node: 'Principled Normal#constant', output: 'vector' } } });
 });
 
 test('不支持的情形导出时就报带错误码的错，写明材质与节点', { skip: NO_PY }, () => {
@@ -240,9 +307,10 @@ test('不支持的情形导出时就报带错误码的错，写明材质与节�
                             link(c, 'Object', v, 'Vector'), link(v, 'Value', b, 'Roughness'), run('m', b))[-1],
     'mutedLink': lambda: (b := bsdf(), n := Node('ShaderNodeCameraData', 'cam'), setattr(link(n, 'View Distance', b, 'Roughness'), 'is_muted', True), run('m', b))[-1],
     'mutedNoThrough': lambda: (b := bsdf(), n := Node('ShaderNodeMath', 'quiet'), setattr(n, 'mute', True), link(n, 'Value', b, 'Roughness'), run('m', b))[-1],
-    'mutedConstType': lambda: (b := bsdf(), n := Node('ShaderNodeMapping', 'mp'), setattr(n, 'mute', True),
-                               n.internal_links.append(Link(n.inputs['Vector'], n.outputs['Vector'])),
-                               m := Node('ShaderNodeMath', 'add'), link(n, 'Vector', m, 'Value'), link(m, 'Value', b, 'Roughness'), run('m', b))[-1],
+    'intSocket': lambda: (b := bsdf(), gout := Node('NodeGroupOutput', 'out', ins=[('Socket_0', 'INT')]),
+                          g := Node('ShaderNodeGroup', 'G', outs=[('Socket_0', 'INT')], node_tree=Tree([gout])), link(g, 'Socket_0', b, 'Roughness'), run('m', b))[-1],
+    'rerouteCycle': lambda: (b := bsdf(), r1 := Node('NodeReroute', 'r1'), r2 := Node('NodeReroute', 'r2'),
+                             link(r1, 'Output', r2, 'Input'), link(r2, 'Output', r1, 'Input'), link(r2, 'Output', b, 'Roughness'), run('m', b))[-1],
     'cycle': lambda: (b := bsdf(), x := Node('ShaderNodeMath', 'x'), y := Node('ShaderNodeMath', 'y'),
                       link(x, 'Value', y, 'Value'), link(y, 'Value', x, 'Value'), link(y, 'Value', b, 'Roughness'), run('m', b))[-1],
     'tooMany': lambda: (b := bsdf(), x := Node('ShaderNodeMath', 'x'), y := Node('ShaderNodeCameraData', 'c1'), z := Node('ShaderNodeCameraData', 'c2'),
@@ -271,7 +339,8 @@ test('不支持的情形导出时就报带错误码的错，写明材质与节�
     otherObject: [unsupported, /物体坐标取了别的物体/],
     mutedLink: [unsupported, /连线无效或被静音/],
     mutedNoThrough: [unsupported, /节点 quiet：静音节点的 Value 输出没有直通的输入/],
-    mutedConstType: [unsupported, /节点 add：Value：输入是浮点，常数却是 3 个分量/],
+    intSocket: [unsupported, /Socket_0 是 INT 类型的插口/],
+    rerouteCycle: [unsupported, /节点 r\d：连线成环/],
     cycle: [unsupported, /连线成环/],
     tooMany: [unsupported, /材质 m：节点图超过 2 个节点/],
     tooDeep: [unsupported, /材质 m：连线链超过 64 个节点/],

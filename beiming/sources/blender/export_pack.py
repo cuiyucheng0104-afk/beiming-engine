@@ -404,7 +404,7 @@ def geometry_signature(mesh):
     return digest.digest()
 
 
-def static_geometry(scene, dg, entities, repaired):
+def static_geometry(scene, dg, entities, repaired, object_space=lambda material: False):
     owners = {obj: entity for entity in entities for obj in entity['_roots']}
     for obj in scene.objects:
         if not obj.hide_render and (obj.is_instancer or obj.type in ('CURVE', 'SURFACE', 'META', 'FONT', 'CURVES', 'POINTCLOUD', 'VOLUME')):
@@ -428,16 +428,20 @@ def static_geometry(scene, dg, entities, repaired):
     for obj in objects:
         entity = owners[obj.name]
         evaluated = obj.evaluated_get(dg)
-        key = ('object', obj) if obj.modifiers or obj.data.shape_keys else ('data', obj.data)
         # 独立用 Blender 自己的三角形材质槽计数，不从 GLB、实例行或索引数组倒算。
         measured = evaluated.data
         measured.calc_loop_triangles()
         slots = mesh_field(measured.loop_triangles, 'material_index', 1, np.int32)
         used, counts = np.unique(slots, return_counts=True)
+        # 用到物体坐标的网格不预乘缩放：核心按实例矩阵的逆变换取物体坐标，网格要留在 Blender 的物体空间里（只差换轴）
+        unit = any(object_space(evaluated.material_slots[i].material.original) for i in used.tolist()
+                   if i < len(evaluated.material_slots) and evaluated.material_slots[i].material)
+        key = ('object', obj) if obj.modifiers or obj.data.shape_keys else ('data', obj.data)
+        key = (*key, 'unit') if unit else key
         stats['instances'] += len(used)
         stats['instanceTris'] += len(slots)
         if key not in cache:
-            scale = abs(np.linalg.det(np.array(evaluated.matrix_world)[:3, :3])) ** (1 / 3)
+            scale = 1.0 if unit else abs(np.linalg.det(np.array(evaluated.matrix_world)[:3, :3])) ** (1 / 3)
             if not (scale > 0 and math.isfinite(scale)):
                 raise ValueError(f'{entity["name"]} 的实例矩阵行列式为零或非有限')
             part_indices = {}
@@ -469,14 +473,25 @@ def collect(scene, entities, job, pose):
     repaired = dict(face=0, fallbackZ=0)
     with pose(frames[0]):
         dg = bpy.context.evaluated_depsgraph_get()
-        meshes, rows, owners, materials, stats = static_geometry(scene, dg, entities, repaired)
         defaults = principled_defaults()
+        entries_of = {}
+
+        def entry_of(material):
+            if material not in entries_of:
+                entries_of[material] = material_entry(material.evaluated_get(dg), defaults)
+            return entries_of[material]
+
+        def object_space(material):
+            graph = entry_of(material)[0].get('graph')
+            return bool(graph) and any(n['type'] == 'texture_coordinate' for n in graph['nodes'])
+
+        meshes, rows, owners, materials, stats = static_geometry(scene, dg, entities, repaired, object_space)
         entries, unexported = [], {}
         for name, material in sorted(materials.items()):
             if material is None:
                 entries.append(dict(name=name, closure='surface', params=dict(baseColor=[0.8]*3, metallic=0, roughness=0.5)))
                 continue
-            entry, extra = material_entry(material.evaluated_get(dg), defaults)
+            entry, extra = entry_of(material)
             entries.append(entry)
             if extra:
                 unexported[name] = extra
