@@ -55,7 +55,14 @@ SPEC = {
     'ShaderNodeCameraData': ([], ['View Vector', 'View Z Depth', 'View Distance'], {}),
     'ShaderNodeValToRGB': (['Fac'], ['Color', 'Alpha'], {}),
     'ShaderNodeVectorMath': (['Vector', 'Vector_001', 'Vector_002', 'Scale'], ['Vector', 'Value'], dict(operation='MULTIPLY')),
-    'ShaderNodeTexWave': (['Vector'], ['Fac'], {}),
+    'ShaderNodeTexWave': (['Vector', 'Scale', 'Distortion', 'Detail', 'Detail Scale', 'Detail Roughness', 'Phase Offset'], [('Color', 'RGBA'), ('Fac', 'VALUE')],
+                          dict(wave_type='BANDS', bands_direction='X', rings_direction='X', wave_profile='SIN')),
+    'ShaderNodeTexVoronoi': (['Vector', 'W', 'Scale', 'Detail', 'Roughness', 'Lacunarity', 'Smoothness', 'Exponent', 'Randomness'],
+                             [('Distance', 'VALUE'), ('Color', 'RGBA'), ('Position', 'VECTOR'), ('W', 'VALUE'), ('Radius', 'VALUE')],
+                             dict(voronoi_dimensions='3D', feature='F1', distance='EUCLIDEAN', normalize=False)),
+    'ShaderNodeLayerWeight': (['Blend', 'Normal'], [('Fresnel', 'VALUE'), ('Facing', 'VALUE')], {}),
+    'ShaderNodeNewGeometry': ([], ['Position', 'Normal', 'Incoming', ('Backfacing', 'VALUE')], {}),
+    'ShaderNodeAttribute': ([], [('Fac', 'VALUE')], dict(attribute_type='GEOMETRY', attribute_name='a')),
     'ShaderNodeMix': ([('Factor_Float', 'VALUE'), ('Factor_Vector', 'VECTOR'), ('A_Float', 'VALUE'), ('B_Float', 'VALUE'), ('A_Vector', 'VECTOR'),
                        ('B_Vector', 'VECTOR'), ('A_Color', 'RGBA'), ('B_Color', 'RGBA')],
                       [('Result_Float', 'VALUE'), ('Result_Vector', 'VECTOR'), ('Result_Color', 'RGBA'), ('Result_Rotation', 'ROTATION')],
@@ -166,14 +173,21 @@ test('一棵用到全部已支持节点的树：映射、常数输入、只写 R
     link(co2, 'Object', sep, 'Vector'), link(sep, 'X', mf, 'A_Float'), link(sep, 'Y', comb, 'X'), link(comb, 'Vector', mv, 'B_Vector'),
     link(mf, 'Result_Float', mv, 'Factor_Float'), link(mv, 'Result_Vector', mc, 'B_Color'), link(sep, 'Z', mc, 'Factor_Float'),
     link(mc, 'Result_Color', b3, 'Base Color'), link(mf, 'Result_Float', b3, 'Roughness'), r3 := run('mixes', b3),
-    {**r, 'bevel': r2, 'mixes': r3})[-1])()`);
+    b4 := bsdf(), co4 := Node('ShaderNodeTexCoord', 'co4'), lw := Node('ShaderNodeLayerWeight', 'lw'),
+    wv := Node('ShaderNodeTexWave', 'wave', bands_direction='Z'), vo := Node('ShaderNodeTexVoronoi', 'cells', distance='CHEBYCHEV'),
+    m4 := Node('ShaderNodeMath', 'm4', operation='MULTIPLY_ADD'),
+    [setattr(vo.inputs[k], 'enabled', False) for k in ('W', 'Smoothness', 'Exponent')],
+    link(co4, 'Object', wv, 'Vector'), link(co4, 'Object', vo, 'Vector'), link(lw, 'Facing', m4, 'Value'), link(wv, 'Fac', m4, 'Value_001'),
+    link(vo, 'Distance', m4, 'Value_002'), link(m4, 'Value', b4, 'Roughness'), link(vo, 'Color', b4, 'Base Color'), link(lw, 'Fresnel', b4, 'Metallic'),
+    r4 := run('layered', b4),
+    {**r, 'bevel': r2, 'mixes': r3, 'layered': r4})[-1])()`);
   const { graph } = r;
   assert.deepEqual(r.bevel.graph, { nodes: [{ id: 'bevel', type: 'bevel', samples: 4, inputs: { radius: 0.5 } }],
     outputs: { normal: { node: 'bevel', output: 'normal' } } });
   assert.ok(graph, JSON.stringify(r));
   const byId = Object.fromEntries(graph.nodes.map((n) => [n.id, n]));
   assert.deepEqual(Object.keys(byId).sort(), ['ao', 'bump', 'cam', 'co', 'co#blender-axes', 'len', 'map', 'mix', 'noise', 'r', 'ramp', 'step']);
-  assert.deepEqual(new Set([...graph.nodes.map((n) => n.type), 'bevel', ...r.mixes.graph.nodes.map((n) => n.type)]), new Set(Object.entries(CAPS.nodes).filter(([, e]) => e.status === 'supported').map(([t]) => t)));
+  assert.deepEqual(new Set([...graph.nodes.map((n) => n.type), 'bevel', ...r.mixes.graph.nodes.map((n) => n.type), ...r.layered.graph.nodes.map((n) => n.type)]), new Set(Object.entries(CAPS.nodes).filter(([, e]) => e.status === 'supported').map(([t]) => t)));
   assert.deepEqual(graph.outputs, { baseColor: { node: 'mix', output: 'color' },
     roughness: { node: 'r', output: 'value' }, normal: { node: 'bump', output: 'normal' } });
   assert.equal(r.object, true);
@@ -207,6 +221,16 @@ test('一棵用到全部已支持节点的树：映射、常数输入、只写 R
     inputs: { factor: { node: 'mf', output: 'result' }, a: [0.5, 0.5, 0.5], b: { node: 'comb', output: 'vector' } } });
   assert.deepEqual(mixes.mc, { id: 'mc', type: 'mix_color', blendType: 'mix', clampFactor: true, clampResult: true,
     inputs: { factor: { node: 'sep', output: 'z' }, a: [0.5, 0.5, 0.5], b: { node: 'mv', output: 'result' } } });
+  // 层权重的法线没接线：接一个几何法线节点（着色法线）；波纹、Voronoi 的选项与输入照能力表写，停用的插口不写
+  const layered = Object.fromEntries(r.layered.graph.nodes.map((n) => [n.id, n]));
+  assert.deepEqual(Object.keys(layered).sort(), ['Shading Normal#geometry', 'cells', 'co4', 'co4#blender-axes', 'lw', 'm4', 'wave']);
+  assert.deepEqual(layered['Shading Normal#geometry'], { id: 'Shading Normal#geometry', type: 'geometry', inputs: {} });
+  assert.deepEqual(layered.lw, { id: 'lw', type: 'layer_weight', inputs: { blend: 0.5, normal: { node: 'Shading Normal#geometry', output: 'normal' } } });
+  assert.deepEqual(layered.wave, { id: 'wave', type: 'wave_texture', waveType: 'bands', bandsDirection: 'z', ringsDirection: 'x', waveProfile: 'sin',
+    inputs: { vector: { node: 'co4#blender-axes', output: 'vector' }, scale: 0.5, distortion: 0.5, detail: 0.5, detailScale: 0.5, detailRoughness: 0.5, phaseOffset: 0.5 } });
+  assert.deepEqual(layered.cells, { id: 'cells', type: 'voronoi_texture', dimensions: '3d', feature: 'f1', distance: 'chebychev', normalize: false,
+    inputs: { vector: { node: 'co4#blender-axes', output: 'vector' }, scale: 0.5, detail: 0.5, roughness: 0.5, lacunarity: 0.5, randomness: 0.5 } });
+  assert.deepEqual(r.layered.graph.outputs, { baseColor: { node: 'cells', output: 'color' }, metallic: { node: 'lw', output: 'fresnel' }, roughness: { node: 'm4', output: 'value' } });
 });
 
 test('转接点折叠；静音节点照直通规则；节点组（含嵌套）展开', { skip: NO_PY }, () => {
@@ -354,6 +378,24 @@ test('Mix 换了数据类型：停用插口上留着的连线照 Cycles 跳过�
   assert.deepEqual(v.graph?.nodes, [{ id: 'len', type: 'vector_math', operation: 'length', inputs: { a: [0, 0, 0], b: [0, 0, 0] } }]);
 });
 
+test('层权重的法线：凹凸、几何法线直接接；Blender 轴上的向量补换轴；常数换到 Y 朝上；悬空时接几何法线', { skip: NO_PY }, () => {
+  const r = python(`(lambda: (
+    b := bsdf(), bp := Node('ShaderNodeBump', 'bump'), lw := Node('ShaderNodeLayerWeight', 'lw'),
+    link(bp, 'Normal', lw, 'Normal'), link(lw, 'Fresnel', b, 'Roughness'), r1 := run('m', b),
+    b2 := bsdf(), co := Node('ShaderNodeTexCoord', 'co'), lw2 := Node('ShaderNodeLayerWeight', 'lw2'),
+    link(co, 'Object', lw2, 'Normal'), link(lw2, 'Facing', b2, 'Roughness'), r2 := run('m', b2),
+    b3 := bsdf(), rr := Node('NodeReroute', 'rr', rtype='VECTOR'), lw3 := Node('ShaderNodeLayerWeight', 'lw3'),
+    link(rr, 'Output', lw3, 'Normal'), link(lw3, 'Facing', b3, 'Roughness'), r3 := run('m', b3),
+    {'bump': r1, 'object': r2, 'dangling': r3})[-1])()`);
+  const byId = (g) => Object.fromEntries(g.nodes.map((n) => [n.id, n]));
+  assert.deepEqual(byId(r.bump.graph).lw.inputs.normal, { node: 'bump', output: 'normal' });
+  const o = byId(r.object.graph);
+  assert.deepEqual(o.lw2.inputs.normal, { node: 'lw2 Normal#core-axes', output: 'vector' });
+  assert.deepEqual(o['lw2 Normal#core-axes'].inputs.vector, { node: 'co#blender-axes', output: 'vector' });
+  assert.deepEqual(o['lw2 Normal#core-axes'].inputs.rotation, [-Math.PI / 2, 0, 0]);
+  assert.deepEqual(byId(r.dangling.graph).lw3.inputs.normal, { node: 'Shading Normal#geometry', output: 'normal' });
+});
+
 test('不支持的情形导出时就报带错误码的错，写明材质与节点', { skip: NO_PY }, () => {
   const cases = python('{name: f() for name, f in CASES.items()}', `CASES = {
     'unknown': lambda: (b := bsdf(), n := Node('ShaderNodeMix', 'newmix', data_type='ROTATION'), link(n, 'Result_Rotation', b, 'Roughness'), run('m', b))[-1],
@@ -362,7 +404,18 @@ test('不支持的情形导出时就报带错误码的错，写明材质与节�
     'mixBlend': lambda: (b := bsdf(), n := Node('ShaderNodeMix', 'mul', data_type='RGBA', blend_type='MULTIPLY'), link(n, 'Result_Color', b, 'Base Color'), run('m', b))[-1],
     'mixHidden': lambda: (b := bsdf(), c := Node('ShaderNodeCameraData', 'cam'), n := Node('ShaderNodeMix', 'hid'), link(c, 'View Distance', n, 'A_Color'),
                           link(n, 'Result_Float', b, 'Roughness'), run('m', b))[-1],
-    'unsupportedNode': lambda: (b := bsdf(), n := Node('ShaderNodeTexWave', 'wave'), link(n, 'Fac', b, 'Roughness'), run('m', b))[-1],
+    'waveGenerated': lambda: (b := bsdf(), n := Node('ShaderNodeTexWave', 'wv'), link(n, 'Fac', b, 'Roughness'), run('m', b))[-1],
+    'voronoiGenerated': lambda: (b := bsdf(), n := Node('ShaderNodeTexVoronoi', 'vo'), link(n, 'Distance', b, 'Roughness'), run('m', b))[-1],
+    'voronoiMinkowski': lambda: (b := bsdf(), c := Node('ShaderNodeTexCoord', 'co'), n := Node('ShaderNodeTexVoronoi', 'vo', distance='MINKOWSKI'),
+                                 link(c, 'Object', n, 'Vector'), link(n, 'Distance', b, 'Roughness'), run('m', b))[-1],
+    'voronoiF2': lambda: (b := bsdf(), c := Node('ShaderNodeTexCoord', 'co'), n := Node('ShaderNodeTexVoronoi', 'vo', feature='F2'),
+                          link(c, 'Object', n, 'Vector'), link(n, 'Distance', b, 'Roughness'), run('m', b))[-1],
+    'voronoi2d': lambda: (b := bsdf(), c := Node('ShaderNodeTexCoord', 'co'), n := Node('ShaderNodeTexVoronoi', 'vo', voronoi_dimensions='2D'),
+                          link(c, 'Object', n, 'Vector'), link(n, 'Distance', b, 'Roughness'), run('m', b))[-1],
+    'geometryPosition': lambda: (b := bsdf(), n := Node('ShaderNodeNewGeometry', 'geo'), link(n, 'Position', b, 'Base Color'), run('m', b))[-1],
+    'geometryNormalElsewhere': lambda: (b := bsdf(), n := Node('ShaderNodeNewGeometry', 'geo'), v := Node('ShaderNodeVectorMath', 'len', operation='LENGTH'),
+                                        link(n, 'Normal', v, 'Vector'), link(v, 'Value', b, 'Roughness'), run('m', b))[-1],
+    'unsupportedNode': lambda: (b := bsdf(), n := Node('ShaderNodeAttribute', 'attr'), link(n, 'Fac', b, 'Roughness'), run('m', b))[-1],
     'option': lambda: (b := bsdf(), n := Node('ShaderNodeMath', 'sin', operation='SINE'), link(n, 'Value', b, 'Roughness'), run('m', b))[-1],
     'unknownOption': lambda: (b := bsdf(), n := Node('ShaderNodeMath', 'odd', operation='BOGUS'), link(n, 'Value', b, 'Roughness'), run('m', b))[-1],
     'output': lambda: (b := bsdf(), c := Node('ShaderNodeTexCoord', 'co'), n := Node('ShaderNodeTexNoise', 'noise'), link(c, 'Object', n, 'Vector'),
@@ -404,7 +457,14 @@ test('不支持的情形导出时就报带错误码的错，写明材质与节�
     mixNonUniform: [unsupported, /节点 nu：factorMode non_uniform 登记为不支持/],
     mixBlend: [unsupported, /节点 mul：blendType multiply 登记为不支持/],
     mixHidden: [unsupported, /节点 hid：A_Color 接了线，能力表里没有这个输入/],
-    unsupportedNode: [unsupported, /节点 wave：wave_texture 登记为不支持：还没移植/],
+    waveGenerated: [unsupported, /节点 wv：向量输入没接线时 Blender 取生成坐标/],
+    voronoiGenerated: [unsupported, /节点 vo：向量输入没接线时 Blender 取生成坐标/],
+    voronoiMinkowski: [unsupported, /节点 vo：distance minkowski 登记为不支持/],
+    voronoiF2: [unsupported, /节点 vo：feature f2 登记为不支持/],
+    voronoi2d: [unsupported, /节点 vo：dimensions 2d 登记为不支持/],
+    geometryPosition: [unsupported, /节点 geo：Position 输出能力表里没有/],
+    geometryNormalElsewhere: [unsupported, /节点 len：geo 算出的法线在核心的世界坐标里/],
+    unsupportedNode: [unsupported, /节点 attr：attribute 登记为不支持：场景包的几何属性/],
     option: [unsupported, /节点 sin：operation sine 登记为不支持/],
     unknownOption: [unsupported, /节点 odd：operation bogus 不在能力表里/],
     output: [unsupported, /节点 noise：Color 输出能力表里没有/],

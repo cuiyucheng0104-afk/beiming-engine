@@ -34,6 +34,12 @@ INPUTS = {
     'camera': {},
     'rgb_ramp': {'Fac': 'fac'},
     'vector_math': {'Vector': 'a', 'Vector_001': 'b'},
+    'geometry': {},
+    'layer_weight': {'Blend': 'blend', 'Normal': 'normal'},
+    'wave_texture': {'Vector': 'vector', 'Scale': 'scale', 'Distortion': 'distortion', 'Detail': 'detail', 'Detail Scale': 'detailScale',
+                     'Detail Roughness': 'detailRoughness', 'Phase Offset': 'phaseOffset'},
+    'voronoi_texture': {'Vector': 'vector', 'Scale': 'scale', 'Detail': 'detail', 'Roughness': 'roughness', 'Lacunarity': 'lacunarity',
+                        'Randomness': 'randomness'},
 }
 OUTPUTS = {
     'math': {'Value': 'value'}, 'map_range': {'Result': 'result'}, 'mix': {'Color': 'color'},
@@ -43,6 +49,8 @@ OUTPUTS = {
     'noise_texture': {'Fac': 'fac'}, 'texture_coordinate': {'Object': 'object'}, 'bump': {'Normal': 'normal'},
     'camera': {'View Distance': 'viewDistance'}, 'rgb_ramp': {'Color': 'color'},
     'vector_math': {'Vector': 'vector', 'Value': 'value'},
+    'geometry': {'Normal': 'normal'}, 'layer_weight': {'Fresnel': 'fresnel', 'Facing': 'facing'},
+    'wave_texture': {'Fac': 'fac', 'Color': 'color'}, 'voronoi_texture': {'Distance': 'distance', 'Color': 'color', 'Position': 'position'},
 }
 OPTIONS = {
     'math': {'operation': lambda n: n.operation, 'clamp': lambda n: n.use_clamp},
@@ -60,7 +68,15 @@ OPTIONS = {
     'rgb_ramp': {'interpolation': lambda n: n.color_ramp.interpolation, 'colorMode': lambda n: n.color_ramp.color_mode,
                  'elements': lambda n: n.color_ramp.elements},
     'vector_math': {'operation': lambda n: n.operation},
+    'wave_texture': {'waveType': lambda n: n.wave_type, 'bandsDirection': lambda n: n.bands_direction,
+                     'ringsDirection': lambda n: n.rings_direction, 'waveProfile': lambda n: n.wave_profile},
+    'voronoi_texture': {'dimensions': lambda n: n.voronoi_dimensions, 'feature': lambda n: n.feature, 'distance': lambda n: n.distance,
+                        'normalize': lambda n: n.normalize},
 }
+# 算出的向量已在北冥的世界坐标里的节点（法线）：只能接原理化 BSDF 的 Normal 或标了 worldNormal 的输入
+CORE_FRAME = ('bump', 'bevel', 'geometry')
+# 向量输入没接线时 Blender 取生成坐标的纹理节点：契约写不出生成坐标，没接线就报不支持
+GENERATED = ('noise_texture', 'wave_texture', 'voronoi_texture')
 
 
 def input_type(spec):
@@ -159,7 +175,23 @@ def build_graph(material, shader, caps, scales=(1.0,)):
 
     def refuse_core(r, where=None):
         if r[0] == 'link' and r[2] == 'core':
-            fail('unsupported', f'{r[1]["node"]} 算出的法线在核心的世界坐标里，只能接原理化 BSDF 的 Normal', where)
+            fail('unsupported', f'{r[1]["node"]} 算出的法线在核心的世界坐标里，只能接原理化 BSDF 的 Normal 或层权重的 Normal 一类要世界坐标法线的输入', where)
+
+    def to_core(got, tag, label):
+        """接到要世界坐标法线的输入上（原理化 BSDF 的 Normal、能力表里标了 worldNormal 的输入）的来源，换成北冥的世界坐标。
+        核心算出的法线（frame='core'）直接接；tag、label 定补的节点的去重键与 id"""
+        if got[0] == 'const':
+            # 经节点组等直通到常数的法线：Cycles 当成 Blender 世界坐标里的方向；换到 Y 朝上，用一个恒等节点写出来
+            x, y, z = got[1]
+            return synth(tag, lambda: ({'id': f'{label}#constant', 'type': 'vector_math',
+                                        'operation': 'multiply', 'inputs': {'a': [x, z, 0.0 - y], 'b': [1.0, 1.0, 1.0]}}, 'vector'))
+        if got[2] == 'blender':
+            # Blender 轴上算出的向量当法线：绕 X 转 -90 度换到 Y 朝上
+            link = got[1]
+            return synth((*tag, 'axes'), lambda: ({'id': f'{label}#core-axes', 'type': 'mapping', 'vectorType': 'point',
+                                                   'inputs': {'vector': link, 'location': [0.0, 0.0, 0.0],
+                                                              'rotation': [-math.pi / 2, 0.0, 0.0], 'scale': [1.0, 1.0, 1.0]}}, 'vector'))
+        return got[1]
 
     def source(socket, path, keep=False):
         """输入插口的来源。没接线时取这个插口的常数（类型是这个插口的）；keep 时（转接点、静音直通的那个输入）
@@ -237,7 +269,7 @@ def build_graph(material, shader, caps, scales=(1.0,)):
                                                   'inputs': {'vector': link, 'location': [0.0, 0.0, 0.0],
                                                              'rotation': [math.pi / 2, 0.0, 0.0], 'scale': [inv, inv, inv]}},
                                                  'vector'))
-        return ('link', link, 'core' if ntype in ('bump', 'bevel') else 'blender')
+        return ('link', link, 'core' if ntype in CORE_FRAME else 'blender')
 
     def kind_of(node, where):
         hit = by_blender.get((node.bl_idname, None))
@@ -269,14 +301,24 @@ def build_graph(material, shader, caps, scales=(1.0,)):
                 if name is not None:
                     inputs[name] = at(('const', _constant(socket), socket_type(socket, path)), input_type(entry['inputs'][name]))[1]
                 continue
-            only = name and not isinstance(entry['inputs'][name], str) and f'核心只收常数：{entry["inputs"][name]["constantOnly"]}'
+            reason = name and not isinstance(entry['inputs'][name], str) and entry['inputs'][name].get('constantOnly')
+            only = reason and f'核心只收常数：{reason}'
             if socket.is_linked and (name is None or only):
                 # 能力表外的输入没接线时不影响已支持的输出，接了线就写不出
                 fail('unsupported', f'{socket.name} 接了线，{only or "能力表里没有这个输入"}', where)
             if name is None:
                 continue
-            got = source(socket, path, keep=ntype == 'noise_texture' and name == 'vector')
-            if got is DANGLING or (ntype == 'noise_texture' and name == 'vector' and not socket.is_linked):
+            spec = entry['inputs'][name]
+            if not isinstance(spec, str) and spec.get('worldNormal'):
+                # 世界坐标的法线：没接线（或悬空的直通）时 Cycles 取着色法线，接一个几何法线节点；别的来源换到北冥的世界坐标
+                got = source(socket, path, keep=True)
+                if got is DANGLING:
+                    got = ('link', synth(('shading-normal',), lambda: ({'id': 'Shading Normal#geometry', 'type': 'geometry', 'inputs': {}}, 'normal')), 'core')
+                inputs[name] = to_core(at(got, spec['type']), (path, node.name, name), f'{where} {socket.name}')
+                continue
+            generated = ntype in GENERATED and name == 'vector'
+            got = source(socket, path, keep=generated)
+            if got is DANGLING or (generated and not socket.is_linked):
                 # 没接线或接到悬空的转接点、静音直通：Blender 取生成坐标，契约写不出
                 fail('unsupported', '向量输入没接线时 Blender 取生成坐标，契约写不出', where)
             got = at(got, input_type(entry['inputs'][name]))
@@ -308,21 +350,8 @@ def build_graph(material, shader, caps, scales=(1.0,)):
                 graph_outputs[key] = got[1]
             else:
                 params[key] = got[1]
-        elif got[0] == 'const':
-            # 经节点组等直通到常数的法线：Cycles 当成 Blender 世界坐标里的方向；换到 Y 朝上，用一个恒等节点写出来
-            x, y, z = got[1]
-            graph_outputs[key] = synth(('normal',), lambda: ({'id': 'Principled Normal#constant', 'type': 'vector_math',
-                                                              'operation': 'multiply', 'inputs': {'a': [x, z, 0.0 - y], 'b': [1.0, 1.0, 1.0]}},
-                                                             'vector'))
-        elif got[2] == 'blender':
-            # Blender 轴上算出的向量当法线：绕 X 转 -90 度换到 Y 朝上
-            link = got[1]
-            graph_outputs[key] = synth(('normal', 'axes'), lambda: ({'id': 'Principled Normal#core-axes', 'type': 'mapping', 'vectorType': 'point',
-                                                                    'inputs': {'vector': link, 'location': [0.0, 0.0, 0.0],
-                                                                               'rotation': [-math.pi / 2, 0.0, 0.0], 'scale': [1.0, 1.0, 1.0]}},
-                                                                   'vector'))
         else:
-            graph_outputs[key] = got[1]
+            graph_outputs[key] = to_core(got, ('normal',), 'Principled Normal')
     if not graph_outputs:
         return None, params, False
     depth = longest_chain(nodes)

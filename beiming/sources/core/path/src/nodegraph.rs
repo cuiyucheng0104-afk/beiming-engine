@@ -680,6 +680,57 @@ o.roughness = min(max(v3, 0.0), 1.0);
         assert_eq!(edit(&|g| g["nodes"][3]["inputs"]["vector"] = json!(0.5)).0, BAD_VALUE);
     }
 
+    /// 层权重（法线来自几何法线节点）、波纹、Voronoi 各一个，接到底色、金属度、粗糙度上。
+    pub(crate) fn layered() -> Value {
+        let co = json!({ "node": "co", "output": "object" });
+        json!({
+            "nodes": [
+                { "id": "co", "type": "texture_coordinate", "inputs": {} },
+                { "id": "n", "type": "geometry", "inputs": {} },
+                { "id": "lw", "type": "layer_weight", "inputs": { "blend": 0.45, "normal": { "node": "n", "output": "normal" } } },
+                { "id": "w", "type": "wave_texture", "waveType": "bands", "bandsDirection": "z", "ringsDirection": "x", "waveProfile": "sin",
+                  "inputs": { "vector": co, "scale": 3.0, "distortion": 0.0, "detail": 2.0, "detailScale": 1.0, "detailRoughness": 0.5, "phaseOffset": 0.0 } },
+                { "id": "v", "type": "voronoi_texture", "dimensions": "3d", "feature": "f1", "distance": "chebychev", "normalize": false,
+                  "inputs": { "vector": co, "scale": 5.0, "detail": 0.0, "roughness": 0.5, "lacunarity": 2.0, "randomness": 1.0 } },
+                { "id": "m", "type": "math", "operation": "multiply_add", "clamp": false,
+                  "inputs": { "a": { "node": "lw", "output": "facing" }, "b": { "node": "w", "output": "fac" }, "c": { "node": "v", "output": "distance" } } }
+            ],
+            "outputs": { "baseColor": { "node": "v", "output": "color" }, "roughness": { "node": "m", "output": "value" }, "metallic": { "node": "lw", "output": "fresnel" } }
+        })
+    }
+
+    /// 层权重（法线来自几何法线节点）、波纹、Voronoi 编成这些调用；Voronoi 的度量与特征、层权重读着色点的来路与背面标志。
+    #[test]
+    fn layer_weight_wave_and_voronoi_compile_to_these_calls() {
+        let g = layered();
+        let want = "\
+let v0 = node_graph_texco_object(sd, width, 0u, 0.0);
+let v1 = svm_node_tex_voronoi_f1_3d_color(2u, false, v0, 5.0, 0.0, 0.5, 2.0, 1.0);
+let v2 = svm_geometry_normal((*sd).N);
+let v3 = svm_layer_weight_fresnel(0.45, v2, (*sd).wi, ((*sd).flag & SD_BACKFACING) != 0u);
+let v4 = svm_layer_weight_facing(0.45, v2, (*sd).wi);
+let v5 = svm_node_tex_wave(0u, 2u, 0u, 0u, v0, 3.0, 0.0, 2.0, 1.0, 0.5, 0.0);
+let v6 = svm_node_tex_voronoi_f1_3d_distance(2u, false, v0, 5.0, 0.0, 0.5, 2.0, 1.0);
+let v7 = svm_node_math(36u, false, v4, v5, v6);
+o.base_color = max(v1, vec3f(0.0));
+o.metallic = min(max(v3, 0.0), 1.0);
+o.roughness = min(max(v7, 0.0), 1.0);
+";
+        assert_eq!(build(&g).unwrap(), want);
+        let edit = |f: &dyn Fn(&mut Value)| {
+            let mut g = g.clone();
+            f(&mut g);
+            code_of(g)
+        };
+        for (i, key, value) in [(4, "distance", "minkowski"), (4, "feature", "f2"), (4, "dimensions", "2d")] {
+            let (code, msg) = edit(&|g| g["nodes"][i][key] = json!(value));
+            assert_eq!(code, UNSUPPORTED, "{key}");
+            assert!(msg.contains(&format!("{key} = {value}")), "{msg}");
+        }
+        assert_eq!(edit(&|g| g["nodes"][3]["waveProfile"] = json!("square")).0, BAD_VALUE);
+        assert_eq!(edit(&|g| g["nodes"][2]["inputs"]["normal"] = json!(0.5)).0, BAD_VALUE);
+    }
+
     fn code_of(v: Value) -> (&'static str, String) {
         let e = build(&v).unwrap_err();
         (e.code, format!("{} | {}", e.at, e.message))
@@ -693,9 +744,9 @@ o.roughness = min(max(v3, 0.0), 1.0);
             g["nodes"].as_array_mut().unwrap().push(node);
             g
         };
-        let (code, msg) = code_of(with(json!({ "id": "grain", "type": "wave_texture", "inputs": {} })));
+        let (code, msg) = code_of(with(json!({ "id": "grain", "type": "attribute", "inputs": {} })));
         assert_eq!(code, UNSUPPORTED);
-        assert!(msg.contains("g.nodes[6].type") && msg.contains("材质 paint 的节点 grain（wave_texture）"), "{msg}");
+        assert!(msg.contains("g.nodes[6].type") && msg.contains("材质 paint 的节点 grain（attribute）"), "{msg}");
         let (code, msg) = code_of(with(json!({ "id": "x", "type": "hologram", "inputs": {} })));
         assert_eq!(code, UNKNOWN_NODE);
         assert!(msg.contains("材质 paint 的节点 x（hologram）"), "{msg}");

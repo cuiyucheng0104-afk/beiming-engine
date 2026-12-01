@@ -365,6 +365,234 @@ fn svm_node_tex_noise_fbm_3d(vector: vec3f, scale: f32, detail_in: f32, roughnes
 }
 
 // ------------------------------------------------------------------------------------------------
+// 波纹纹理
+
+// kernel/svm/types.h: NodeWaveType、NodeWaveBandsDirection、NodeWaveRingsDirection、NodeWaveProfile
+const NODE_WAVE_BANDS: u32 = 0u;
+const NODE_WAVE_RINGS: u32 = 1u;
+const NODE_WAVE_BANDS_DIRECTION_X: u32 = 0u;
+const NODE_WAVE_BANDS_DIRECTION_Y: u32 = 1u;
+const NODE_WAVE_BANDS_DIRECTION_Z: u32 = 2u;
+const NODE_WAVE_BANDS_DIRECTION_DIAGONAL: u32 = 3u;
+const NODE_WAVE_RINGS_DIRECTION_X: u32 = 0u;
+const NODE_WAVE_RINGS_DIRECTION_Y: u32 = 1u;
+const NODE_WAVE_RINGS_DIRECTION_Z: u32 = 2u;
+const NODE_WAVE_RINGS_DIRECTION_SPHERICAL: u32 = 3u;
+const NODE_WAVE_PROFILE_SIN: u32 = 0u;
+const NODE_WAVE_PROFILE_SAW: u32 = 1u;
+const NODE_WAVE_PROFILE_TRI: u32 = 2u;
+
+// kernel/svm/wave.h: svm_wave。扭曲那一支调 kernel/svm/fractal_noise.h 的 noise_fbm（lacunarity 2、归一），细节不夹
+fn svm_wave(wave_type: u32, bands_dir: u32, rings_dir: u32, profile: u32, p_in: vec3f, distortion: f32, detail: f32, dscale: f32, droughness: f32, phase: f32) -> f32 {
+  // Cycles：防止整数坐标上的精度问题
+  let p = (p_in + 0.000001) * 0.999999;
+  var n: f32;
+  if (wave_type == NODE_WAVE_BANDS) {
+    if (bands_dir == NODE_WAVE_BANDS_DIRECTION_X) { n = p.x * 20.0; }
+    else if (bands_dir == NODE_WAVE_BANDS_DIRECTION_Y) { n = p.y * 20.0; }
+    else if (bands_dir == NODE_WAVE_BANDS_DIRECTION_Z) { n = p.z * 20.0; }
+    else { n = (p.x + p.y + p.z) * 10.0; }
+  } else {
+    var rp = p;
+    if (rings_dir == NODE_WAVE_RINGS_DIRECTION_X) { rp *= vec3f(0.0, 1.0, 1.0); }
+    else if (rings_dir == NODE_WAVE_RINGS_DIRECTION_Y) { rp *= vec3f(1.0, 0.0, 1.0); }
+    else if (rings_dir == NODE_WAVE_RINGS_DIRECTION_Z) { rp *= vec3f(1.0, 1.0, 0.0); }
+    n = len_ccl(rp) * 20.0;
+  }
+  n += phase;
+  if (distortion != 0.0) {
+    n += distortion * (noise_fbm_3d(p * dscale, detail, droughness, 2.0, true) * 2.0 - 1.0);
+  }
+  if (profile == NODE_WAVE_PROFILE_SIN) {
+    return 0.5 + 0.5 * sin(n - 1.5707963267948966);
+  }
+  let m = n / 6.2831853071795864;
+  if (profile == NODE_WAVE_PROFILE_SAW) {
+    return m - floor(m);
+  }
+  return abs(m - floor(m + 0.5)) * 2.0;
+}
+
+// Wave Texture 节点：kernel/svm/wave.h 的 svm_node_tex_wave（坐标先乘缩放）。Fac 输出；Color 输出是三个分量都取 Fac
+fn svm_node_tex_wave(wave_type: u32, bands_dir: u32, rings_dir: u32, profile: u32, co: vec3f, scale: f32, distortion: f32, detail: f32, dscale: f32, droughness: f32, phase: f32) -> f32 {
+  return svm_wave(wave_type, bands_dir, rings_dir, profile, co * scale, distortion, detail, dscale, droughness, phase);
+}
+fn svm_node_tex_wave_color(wave_type: u32, bands_dir: u32, rings_dir: u32, profile: u32, co: vec3f, scale: f32, distortion: f32, detail: f32, dscale: f32, droughness: f32, phase: f32) -> vec3f {
+  return vec3f(svm_node_tex_wave(wave_type, bands_dir, rings_dir, profile, co, scale, distortion, detail, dscale, droughness, phase));
+}
+
+// ------------------------------------------------------------------------------------------------
+// Voronoi 纹理（3D、F1）
+
+// kernel/svm/types.h: NodeVoronoiDistanceMetric（MINKOWSKI = 3 没移植）
+const NODE_VORONOI_EUCLIDEAN: u32 = 0u;
+const NODE_VORONOI_MANHATTAN: u32 = 1u;
+const NODE_VORONOI_CHEBYCHEV: u32 = 2u;
+
+// util/hash.h: hash_pcg3d_i 与 hash_int3_to_float3（有符号整数的乘加照二进制补码回绕，右移是算术移位）
+fn hash_pcg3d_i(k: vec3i) -> vec3i {
+  var v = k * vec3i(1664525) + vec3i(1013904223);
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  v = v ^ (v >> vec3u(16u));
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  return v & vec3i(0x7fffffff);
+}
+fn hash_int3_to_float3(k: vec3i) -> vec3f {
+  // 1 / (float)0x7FFFFFFFu：0x7FFFFFFF 转成单精度是 2³¹
+  return vec3f(hash_pcg3d_i(k)) * (1.0 / 2147483648.0);
+}
+
+// kernel/svm/voronoi.h: voronoi_distance 与 voronoi_distance_bound（三维）。欧氏距离的「界」是距离的平方
+fn voronoi_distance_3d(metric: u32, a: vec3f, b: vec3f) -> f32 {
+  if (metric == NODE_VORONOI_EUCLIDEAN) { return len_ccl(a - b); }
+  if (metric == NODE_VORONOI_MANHATTAN) { let d = abs(a - b); return d.x + d.y + d.z; }
+  if (metric == NODE_VORONOI_CHEBYCHEV) { return reduce_max(abs(a - b)); }
+  return 0.0;
+}
+fn voronoi_distance_bound_3d(metric: u32, a: vec3f, b: vec3f) -> f32 {
+  if (metric == NODE_VORONOI_EUCLIDEAN) { let d = a - b; return dot(d, d); }
+  return voronoi_distance_3d(metric, a, b);
+}
+
+// voronoi.h 的 VoronoiOutput（三维：位置的 w 恒 0，不带）
+struct VoronoiOutput3 {
+  distance: f32,
+  color: vec3f,
+  position: vec3f,
+};
+
+// kernel/svm/voronoi.h: voronoi_f1（三维）
+fn voronoi_f1_3d(metric: u32, randomness: f32, coord: vec3f) -> VoronoiOutput3 {
+  let cell_f = floor(coord);
+  let local = coord - cell_f;
+  let cell = vec3i(cell_f);
+  var min_distance = bitcast<f32>(0x7f7fffffu); // FLT_MAX
+  var target_offset = vec3i(0);
+  var target_position = vec3f(0.0);
+  for (var k = -1; k <= 1; k++) {
+    for (var j = -1; j <= 1; j++) {
+      for (var i = -1; i <= 1; i++) {
+        let offset = vec3i(i, j, k);
+        let point = vec3f(offset) + hash_int3_to_float3(cell + offset) * randomness;
+        let d = voronoi_distance_bound_3d(metric, point, local);
+        if (d < min_distance) {
+          target_offset = offset;
+          min_distance = d;
+          target_position = point;
+        }
+      }
+    }
+  }
+  var o = VoronoiOutput3();
+  o.distance = voronoi_distance_3d(metric, target_position, local);
+  o.color = hash_int3_to_float3(cell + target_offset);
+  o.position = target_position + cell_f;
+  return o;
+}
+
+// Voronoi Texture 节点（3D、F1）：kernel/svm/voronoi.h 的 svm_node_tex_voronoi（夹细节、粗糙度、随机度，坐标乘缩放，
+// max_distance 照度量算）与 fractal_voronoi_x_fx。三个输出各调一个包装，各自整套重算
+fn svm_voronoi_f1_3d(metric: u32, use_normalize: bool, vector: vec3f, scale: f32, detail_in: f32, roughness_in: f32, lacunarity: f32, randomness_in: f32) -> VoronoiOutput3 {
+  let detail = min(max(detail_in, 0.0), 15.0);
+  let roughness = min(max(roughness_in, 0.0), 1.0);
+  let randomness = min(max(randomness_in, 0.0), 1.0);
+  let coord = vector * scale;
+  let h = 0.5 + 0.5 * randomness;
+  let max_distance = voronoi_distance_3d(metric, vec3f(0.0), vec3f(h, h, h));
+  var amplitude = 1.0;
+  var max_amplitude = 0.0;
+  var fscale = 1.0;
+  var out = VoronoiOutput3();
+  let zero_input = detail == 0.0 || roughness == 0.0;
+  // ceilf(detail)：detail 已夹到 0 到 15；非数值时各家显卡转整数不一，循环次数再夹一次（同 noise_fbm_3d）
+  let n = clamp(i32(ceil(detail)), 0, 15);
+  for (var i = 0; i <= n; i++) {
+    let octave = voronoi_f1_3d(metric, randomness, coord * fscale);
+    if (zero_input) {
+      max_amplitude = 1.0;
+      out = octave;
+      break;
+    }
+    if (f32(i) <= detail) {
+      max_amplitude += amplitude;
+      out.distance += octave.distance * amplitude;
+      out.color += octave.color * amplitude;
+      out.position = out.position + amplitude * (octave.position / fscale - out.position);
+      fscale *= lacunarity;
+      amplitude *= roughness;
+    } else {
+      let remainder = detail - floor(detail);
+      if (remainder != 0.0) {
+        max_amplitude = max_amplitude + remainder * ((max_amplitude + amplitude) - max_amplitude);
+        out.distance = out.distance + remainder * ((out.distance + octave.distance * amplitude) - out.distance);
+        out.color = out.color + remainder * ((out.color + octave.color * amplitude) - out.color);
+        let lerp_position = out.position + amplitude * (octave.position / fscale - out.position);
+        out.position = out.position + remainder * (lerp_position - out.position);
+      }
+    }
+  }
+  if (use_normalize) {
+    out.distance /= max_amplitude * max_distance;
+    out.color /= max_amplitude;
+  }
+  out.position = select(vec3f(0.0), out.position / scale, scale != 0.0);
+  return out;
+}
+fn svm_node_tex_voronoi_f1_3d_distance(metric: u32, use_normalize: bool, vector: vec3f, scale: f32, detail: f32, roughness: f32, lacunarity: f32, randomness: f32) -> f32 {
+  return svm_voronoi_f1_3d(metric, use_normalize, vector, scale, detail, roughness, lacunarity, randomness).distance;
+}
+fn svm_node_tex_voronoi_f1_3d_color(metric: u32, use_normalize: bool, vector: vec3f, scale: f32, detail: f32, roughness: f32, lacunarity: f32, randomness: f32) -> vec3f {
+  return svm_voronoi_f1_3d(metric, use_normalize, vector, scale, detail, roughness, lacunarity, randomness).color;
+}
+fn svm_node_tex_voronoi_f1_3d_position(metric: u32, use_normalize: bool, vector: vec3f, scale: f32, detail: f32, roughness: f32, lacunarity: f32, randomness: f32) -> vec3f {
+  return svm_voronoi_f1_3d(metric, use_normalize, vector, scale, detail, roughness, lacunarity, randomness).position;
+}
+
+// ------------------------------------------------------------------------------------------------
+// 层权重、几何法线
+
+// kernel/closure/bsdf_util.h: fresnel_dielectric_cos
+fn fresnel_dielectric_cos(cosi: f32, eta: f32) -> f32 {
+  let c = abs(cosi);
+  var g = eta * eta - 1.0 + c * c;
+  if (g > 0.0) {
+    g = sqrt(g);
+    let A = (g - c) / (g + c);
+    let B = (c * (g + c) - 1.0) / (c * (g - c) + 1.0);
+    return 0.5 * A * A * (1.0 + B * B);
+  }
+  return 1.0;
+}
+
+// Layer Weight 节点：kernel/svm/fresnel.h 的 svm_node_layer_weight。wi 是指向来路的方向（sd->wi），backfacing 是着色点的
+// SD_BACKFACING；normal 没接线时由图里的几何法线节点给着色法线（sd->N）
+fn svm_layer_weight_fresnel(blend: f32, normal: vec3f, wi: vec3f, backfacing: bool) -> f32 {
+  var eta = max(1.0 - blend, 1e-5);
+  eta = select(1.0 / eta, eta, backfacing);
+  return fresnel_dielectric_cos(dot(wi, normal), eta);
+}
+fn svm_layer_weight_facing(blend_in: f32, normal: vec3f, wi: vec3f) -> f32 {
+  var f = abs(dot(wi, normal));
+  var blend = blend_in;
+  if (blend != 0.5) {
+    blend = min(max(blend, 0.0), 1.0 - 1e-5);
+    blend = select(0.5 / (1.0 - blend), 2.0 * blend, blend < 0.5);
+    // powf：底数 0 时 WGSL 的 pow 没定义，照 C 的 powf 写出（0 的 0 次方是 1，正数次方是 0）
+    f = select(pow(f, blend), select(0.0, 1.0, blend == 0.0), f == 0.0);
+  }
+  return 1.0 - f;
+}
+
+// Geometry 节点的 Normal 输出：kernel/svm/geometry.h 的 svm_node_geometry（NODE_GEOM_N 取 sd->N）。北冥的世界坐标
+fn svm_geometry_normal(N: vec3f) -> vec3f {
+  return N;
+}
+
+// ------------------------------------------------------------------------------------------------
 // 色带、向量数学、相机数据
 
 // kernel/types.h: RAMP_TABLE_SIZE

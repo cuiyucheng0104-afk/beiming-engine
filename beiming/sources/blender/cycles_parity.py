@@ -262,6 +262,52 @@ def case_h(scene):
     cube(scene, m, rotation=(0.4, 0.3, 0.9), unit=True)
 
 
+def case_i(scene):
+    """层权重：Fresnel、Facing 两个输出拼成底色（法线不接，取着色法线；Blend 取实际工程里的 0.45）"""
+    m, t, b = material('i')
+    lw = t.nodes.new('ShaderNodeLayerWeight')
+    lw.inputs['Blend'].default_value = 0.45
+    comb = t.nodes.new('ShaderNodeCombineXYZ')
+    comb.inputs['Z'].default_value = 0.2
+    t.links.new(lw.outputs['Fresnel'], comb.inputs['X'])
+    t.links.new(lw.outputs['Facing'], comb.inputs['Y'])
+    t.links.new(comb.outputs['Vector'], b.inputs['Base Color'])
+    cube(scene, m, rotation=(0.4, 0.3, 0.9))
+
+
+def case_j(scene):
+    """波纹：Z 向条纹（正弦）与球形圆环（锯齿、带扭曲）拼成底色"""
+    m, t, b = material('j')
+    co = object_coords(t)
+    bands = t.nodes.new('ShaderNodeTexWave')
+    bands.bands_direction = 'Z'
+    bands.inputs['Scale'].default_value = 0.6
+    rings = t.nodes.new('ShaderNodeTexWave')
+    rings.wave_type, rings.rings_direction, rings.wave_profile = 'RINGS', 'SPHERICAL', 'SAW'
+    rings.inputs['Scale'].default_value = 0.4
+    rings.inputs['Distortion'].default_value = 1.0
+    comb = t.nodes.new('ShaderNodeCombineXYZ')
+    comb.inputs['Z'].default_value = 0.3
+    t.links.new(co, bands.inputs['Vector'])
+    t.links.new(co, rings.inputs['Vector'])
+    t.links.new(bands.outputs['Fac'], comb.inputs['X'])
+    t.links.new(rings.outputs['Fac'], comb.inputs['Y'])
+    t.links.new(comb.outputs['Vector'], b.inputs['Base Color'])
+    cube(scene, m, rotation=(0.4, 0.3, 0.9), unit=True)
+
+
+def case_k(scene):
+    """Voronoi（三维、F1、切比雪夫，实际工程里的那一种）：Color 输出接底色。格子要比像素大得多：格子边上的像素两边采样位置不同、
+    每个像素差到 0.05 上下（随机的，不是偏），格子越密这部分越大"""
+    m, t, b = material('k')
+    vo = t.nodes.new('ShaderNodeTexVoronoi')
+    vo.distance = 'CHEBYCHEV'
+    vo.inputs['Scale'].default_value = 2.0
+    t.links.new(object_coords(t), vo.inputs['Vector'])
+    t.links.new(vo.outputs['Color'], b.inputs['Base Color'])
+    cube(scene, m, rotation=(0.4, 0.3, 0.9), unit=True)
+
+
 CASES = {k[5:]: v for k, v in globals().items() if k.startswith('case_')}
 
 

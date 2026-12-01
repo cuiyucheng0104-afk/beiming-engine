@@ -628,7 +628,7 @@ test('端到端：材质节点的数学故意改错一项，报出是哪个函�
   const file = 'shaders/svm.wgsl';
   const src = await readFile(`${CORE}/${file}`, 'utf8');
   const names = FUNCTIONS.filter(f => f.file === file).map(f => f.name);
-  assert.equal(names.length, 50);
+  assert.equal(names.length, 70);
   for (const [from, to, expect, nIn, nOut] of [
     // 乘加的加号改成减号：这一项与勾了夹取的 Math 节点不合格，别的运算不动
     ['case NODE_MATH_MULTIPLY_ADD: { return a * b + c; }', 'case NODE_MATH_MULTIPLY_ADD: { return a * b - c; }', ['svm_math_multiply_add', 'svm_node_math_clamped'], 3, 1],
@@ -644,12 +644,23 @@ test('端到端：材质节点的数学故意改错一项，报出是哪个函�
     // 拆向量取反了分量的次序：x、z 不合格，y 不动；合向量把 y、z 对调
     ['return v[index];', 'return v[2u - index];', ['svm_node_separate_vector_x', 'svm_node_separate_vector_z'], 3, 1],
     ['return vec3f(x, y, z);', 'return vec3f(x, z, y);', ['svm_node_combine_vector'], 3, 3],
+    // 波纹：Z 向的条纹读成了 Y 分量（Z 向那一项与带扭曲的那一项不合格）；正弦波形整体放大 1%（正弦的九项全不合格；
+    // 放大而不是挪相位：标准答案是 0 的组差也是 0，最差的一组落在有值的地方，相对误差才量得出）
+    ['n = p.z * 20.0;', 'n = p.y * 20.0;', ['svm_node_tex_wave_bands_z', 'svm_node_tex_wave_distorted'], 9, 1],
+    ['return 0.5 + 0.5 * sin(n - 1.5707963267948966);', 'return (0.5 + 0.5 * sin(n - 1.5707963267948966)) * 1.01;', ['svm_node_tex_wave_bands_x', 'svm_node_tex_wave_bands_y', 'svm_node_tex_wave_bands_z', 'svm_node_tex_wave_bands_diagonal', 'svm_node_tex_wave_rings_x', 'svm_node_tex_wave_rings_y', 'svm_node_tex_wave_rings_z', 'svm_node_tex_wave_rings_spherical', 'svm_node_tex_wave_distorted'], 9, 1],
+    // Voronoi：格点哈希的移位差一位（六项全不合格）；切比雪夫距离少了绝对值（切比雪夫的两项不合格）
+    ['v = v ^ (v >> vec3u(16u));', 'v = v ^ (v >> vec3u(15u));', ['svm_voronoi_f1_3d_euclidean', 'svm_voronoi_f1_3d_euclidean_normalized', 'svm_voronoi_f1_3d_manhattan', 'svm_voronoi_f1_3d_manhattan_normalized', 'svm_voronoi_f1_3d_chebychev', 'svm_voronoi_f1_3d_chebychev_normalized'], 8, 7],
+    ['return reduce_max(abs(a - b));', 'return reduce_max(a - b);', ['svm_voronoi_f1_3d_chebychev', 'svm_voronoi_f1_3d_chebychev_normalized'], 8, 7],
+    // 层权重：正反面的折射率对调；朝向那一项整体放大 1%（同上，标准答案是 0 的组差也是 0）；几何法线取反
+    ['eta = select(1.0 / eta, eta, backfacing);', 'eta = select(eta, 1.0 / eta, backfacing);', ['svm_layer_weight_fresnel'], 8, 1],
+    ['return 1.0 - f;', 'return (1.0 - f) * 1.01;', ['svm_layer_weight_facing'], 8, 1],
+    ['return N;', 'return -N;', ['svm_geometry_normal'], 3, 3],
     // 凹凸偏移 dy 那一遍偏成了 dx：只有 dy 那一项不合格
     ['if (bump_offset == NODE_BUMP_OFFSET_DY) { return val + dy * bump_filter_width; }', 'if (bump_offset == NODE_BUMP_OFFSET_DY) { return val + dx * bump_filter_width; }', ['svm_texco_bump_offset_dy'], 10, 3],
     // 欧拉角旋转矩阵第一行的一个符号
     ['let tx = vec3f(c.y * c.z, s.y * s.x * c.z - c.x * s.z,', 'let tx = vec3f(c.y * c.z, s.y * s.x * c.z + c.x * s.z,', ['svm_mapping_point'], 12, 3],
-    // 噪声的缓和曲线改了一个系数：三项噪声都不合格
-    ['return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);', 'return t * t * t * (t * (t * 6.0 - 14.0) + 10.0);', ['svm_node_tex_noise_fbm_3d', 'svm_node_tex_noise_fbm_3d_raw', 'svm_node_tex_noise_fbm_3d_distorted'], 8, 1],
+    // 噪声的缓和曲线改了一个系数：三项噪声都不合格，带扭曲的波纹（扭曲量是一次分形噪声）也不合格
+    ['return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);', 'return t * t * t * (t * (t * 6.0 - 14.0) + 10.0);', ['svm_node_tex_noise_fbm_3d', 'svm_node_tex_noise_fbm_3d_raw', 'svm_node_tex_noise_fbm_3d_distorted', 'svm_node_tex_wave_distorted'], 8, 1],
     // hash_uint2 的初值写成了 hash_uint3 的：只有扭曲用到它
     ['var a = 0xdeadbeefu + (2u << 2u) + 13u;', 'var a = 0xdeadbeefu + (3u << 2u) + 13u;', ['svm_node_tex_noise_fbm_3d_distorted'], 8, 1],
     // 色带格的插值把两个色标对调
