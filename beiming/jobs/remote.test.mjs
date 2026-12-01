@@ -911,10 +911,14 @@ function writeRecordCli(dir, { manifestPath, onInt }) {
       ${onInt === 'exit' ? "process.stdout.write(envelope + '\\n', () => process.exit(130));" : ''}
     });
     ${onInt === 'exit' ? '' : "process.stdout.write(envelope + '\\n');"}
+    fs.writeFileSync(${JSON.stringify(path.join(dir, `record-cli-${onInt}.ready`))}, 'ready'); // 中断处理装好了再告诉测试
     setInterval(() => {}, 10000);
   `);
   return cli;
 }
+
+// 等伪命令行装好中断处理再取消：固定等几百毫秒在慢机器上会赶在它装好之前，中断就直接把它杀了。
+const cliReady = (cli, ms) => until(() => fs.existsSync(cli.replace(/\.mjs$/, '.ready')), ms);
 
 test('S2 命令行取消或超时：已经输出的运行记录里有显卡秒与 token，从运行记录里取用量', { skip: posixOnly, timeout: 20_000 }, async t => {
   const workspace = makeWorkspace(t);
@@ -937,7 +941,7 @@ test('S2 命令行取消或超时：已经输出的运行记录里有显卡秒�
   }) } });
   const canceled = remoteJob(cancelQueue);
   const running = cancelQueue.runJob(canceled.id);
-  await new Promise(resolve => setTimeout(resolve, 300));
+  await cliReady(path.join(dir, 'record-cli-exit.mjs'));
   const done = await cancelQueue.cancelJob(canceled.id);
   assert.equal(done.status, 'canceled');
   await running;
@@ -1030,7 +1034,7 @@ test('S5 进程重启后补账：待补账与找回标识落盘，新实例读�
   const before = loadQueue(workspace.root, { handlers: handlers() });
   const job = remoteJob(before);
   const running = before.runJob(job.id);
-  await new Promise(resolve => setTimeout(resolve, 300));
+  await cliReady(cliPath);
   await before.cancelJob(job.id);
   await running;
   const pending = terminalEvent(before, job.id, 1).pendingSettlement;
@@ -1101,6 +1105,7 @@ test('P1 真实命令行的中断信封不带用量也不带运行记录：待�
     process.on('SIGINT', () => {
       process.stdout.write(JSON.stringify({ schemaVersion: 1, ok: false, exitCode: 130, command: 'remote run', error: { code: 'interrupted', message: '收到 SIGINT，已停止并清理' }, outputs: [], warnings: [] }) + '\\n', () => process.exit(130));
     });
+    (await import('node:fs')).writeFileSync(${JSON.stringify(path.join(dir, 'bare-int.ready'))}, 'ready');
     setInterval(() => {}, 10000);
   `);
   const queue = loadQueue(workspace.root, { handlers: { remote: createRemoteJobHandler({ cliPath: cli, reportGraceMs: 2000 }) } });
@@ -1111,7 +1116,7 @@ test('P1 真实命令行的中断信封不带用量也不带运行记录：待�
   assert.equal(registered.kind, 'remote-run-record');
   assert.equal(registered.commit, SHA_A);
   assert.equal(registered.machine, 'rtx');
-  await new Promise(resolve => setTimeout(resolve, 200));
+  await until(() => fs.existsSync(path.join(dir, 'bare-int.ready')));
   const done = await queue.cancelJob(job.id);
   await running;
   assert.equal(done.status, 'canceled');
