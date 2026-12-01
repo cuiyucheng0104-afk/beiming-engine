@@ -114,14 +114,16 @@ export function processRecordAlive({ pid, group = false, startMark = null } = {}
   if (group && process.platform !== 'win32') {
     if (!exists(-pid)) return false;
     const states = groupStates(pid);
-    if (states && states.length > 0 && states.every(state => state === 'Z' || state === 'X')) return false;
+    // 列得出成员时：一个活成员都没有（空了，或只剩僵尸、已死的）就算已停。探到组在与列成员之间最后一个僵尸刚被回收，列出来是空的，也是已停
+    if (states && !states.some(state => state !== 'Z' && state !== 'X')) return false;
     const leader = readProcess(pid);
     return !(leader?.mark && startMark && leader.mark !== startMark);
   }
   if (!exists(pid)) return false;
   const info = readProcess(pid);
   if (finished(info)) return false;
-  return !(info?.mark && startMark && info.mark !== startMark);
+  if (info === null) return exists(pid); // 探到在与读状态之间刚退出：再探一次，不在就是已停
+  return !(info.mark && startMark && info.mark !== startMark);
 }
 
 // ---- 误杀误删的硬性防护：所有发信号、所有删除都只经下面两个入口，结构测试守着没有绕过它们的调用 ----
