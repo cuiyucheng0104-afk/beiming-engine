@@ -181,10 +181,10 @@ node beiming/sources/core/chassis/oidn-parity.mjs [--device cpu|cuda|metal] [--p
 
 | 机器 | Blender | 设备 | 预过滤 | 最大绝对差 | 最大相对差 | 判据 |
 |---|---|---|---|---|---|---|
-| 苹果 M5 Pro | 5.2.0 | CPU | `ACCURATE` | 1.49e-4 | 5.37e-6 | 过 |
-| 苹果 M5 Pro | 5.2.0 | CPU | `FAST` | 2.33e-4 | 6.80e-6 | 过 |
-| 苹果 M5 Pro | 5.2.0 | CPU | `NONE` | 2.48e-4 | 6.07e-6 | 过 |
-| 苹果 M5 Pro | 5.2.0 | Metal | `ACCURATE` | 0（逐位相同） | 0 | 过 |
+| 苹果 M5 Pro | 5.2.3 | CPU | `ACCURATE` | 1.49e-4 | 5.37e-6 | 过 |
+| 苹果 M5 Pro | 5.2.3 | CPU | `FAST` | 2.33e-4 | 6.80e-6 | 过 |
+| 苹果 M5 Pro | 5.2.3 | CPU | `NONE` | 2.48e-4 | 6.07e-6 | 过 |
+| 苹果 M5 Pro | 5.2.3 | Metal | `ACCURATE` | 0（逐位相同） | 0 | 过 |
 | RTX 5090（Linux） | 5.2.3 | CPU | `ACCURATE` | 1.49e-4 | 6.29e-6 | 过 |
 | RTX 5090（Linux） | 5.2.3 | CPU | `FAST` | 1.91e-4 | 6.09e-6 | 过 |
 | RTX 5090（Linux） | 5.2.3 | CPU | `NONE` | 1.49e-4 | 5.85e-6 | 过 |
