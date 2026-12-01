@@ -43,6 +43,22 @@ test('场景包材质的自发光参数：负的强度、负的颜色分量是�
   }
 });
 
+test('场景包材质的节点图：与图案节点同时出现、输出接到登记表之外的参数、连线多了键，都是结构非法', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const text = await readFile(new URL('./scene-pack/examples/graph.json', import.meta.url), 'utf8');
+  assert.deepEqual(loaded.validate(JSON.parse(text)).schemaErrors, []);
+  for (const edit of [
+    (m) => { m.pattern = [{ node: 'bevel', radius: 0.01, samples: 4, out: 'normal' }]; },
+    (m) => { m.graph.outputs.sheen = { node: 'r', output: 'value' }; },
+    (m) => { m.graph.nodes[2].inputs.a.extra = 1; },
+    (m) => { delete m.graph.nodes[0].inputs; },
+  ]) {
+    const pack = JSON.parse(text);
+    edit(pack.materials[0]);
+    assert.notDeepEqual(loaded.validate(pack).schemaErrors, [], String(edit));
+  }
+});
+
 test('锁文件的算子链：空数组是结构非法', async () => {
   const { readFile } = await import('node:fs/promises');
   const lock = JSON.parse(await readFile(new URL('./lock/examples/view-chain.json', import.meta.url), 'utf8'));

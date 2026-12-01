@@ -604,7 +604,7 @@ test('端到端：材质节点的数学故意改错一项，报出是哪个函�
   const file = 'shaders/svm.wgsl';
   const src = await readFile(`${CORE}/${file}`, 'utf8');
   const names = FUNCTIONS.filter(f => f.file === file).map(f => f.name);
-  assert.equal(names.length, 27);
+  assert.equal(names.length, 40);
   for (const [from, to, expect, nIn, nOut] of [
     // 乘加的加号改成减号：这一项与勾了夹取的 Math 节点不合格，别的运算不动
     ['case NODE_MATH_MULTIPLY_ADD: { return a * b + c; }', 'case NODE_MATH_MULTIPLY_ADD: { return a * b - c; }', ['svm_math_multiply_add', 'svm_node_math_clamped'], 3, 1],
@@ -612,6 +612,18 @@ test('端到端：材质节点的数学故意改错一项，报出是哪个函�
     ['return (3.0 - 2.0 * t) * (t * t);', 'return (3.0 - 2.0 * t) * t;', ['svm_map_range_smoothstep'], 5, 1],
     // 混合的两个颜色对调
     ['return col1 + t * (col2 - col1);', 'return col2 + t * (col1 - col2);', ['svm_node_mix_blend', 'svm_node_mix_blend_clamped'], 7, 3],
+    // 凹凸偏移 dy 那一遍偏成了 dx：只有 dy 那一项不合格
+    ['if (bump_offset == NODE_BUMP_OFFSET_DY) { return val + dy * bump_filter_width; }', 'if (bump_offset == NODE_BUMP_OFFSET_DY) { return val + dx * bump_filter_width; }', ['svm_texco_bump_offset_dy'], 10, 3],
+    // 欧拉角旋转矩阵第一行的一个符号
+    ['let tx = vec3f(c.y * c.z, s.y * s.x * c.z - c.x * s.z,', 'let tx = vec3f(c.y * c.z, s.y * s.x * c.z + c.x * s.z,', ['svm_mapping_point'], 12, 3],
+    // 噪声的缓和曲线改了一个系数：三项噪声都不合格
+    ['return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);', 'return t * t * t * (t * (t * 6.0 - 14.0) + 10.0);', ['svm_node_tex_noise_fbm_3d', 'svm_node_tex_noise_fbm_3d_raw', 'svm_node_tex_noise_fbm_3d_distorted'], 8, 1],
+    // hash_uint2 的初值写成了 hash_uint3 的：只有扭曲用到它
+    ['var a = 0xdeadbeefu + (2u << 2u) + 13u;', 'var a = 0xdeadbeefu + (3u << 2u) + 13u;', ['svm_node_tex_noise_fbm_3d_distorted'], 8, 1],
+    // 色带格的插值把两个色标对调
+    ['return (1.0 - fac) * c1 + fac * c0;', 'return (1.0 - fac) * c0 + fac * c1;', ['svm_rgb_ramp_linear2'], 9, 3],
+    // 凹凸的强度不夹到 0 以上：负的强度那些组不合格
+    ['let strength = max(strength_in, 0.0);', 'let strength = strength_in;', ['svm_node_set_bump', 'svm_node_set_bump_inverted'], 13, 3],
   ]) {
     await breakOne(t, file, src, from, to, expect, nIn, nOut, names);
   }

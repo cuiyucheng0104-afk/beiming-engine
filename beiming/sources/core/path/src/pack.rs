@@ -301,7 +301,7 @@ pub struct Material {
     pub name: String,
     pub params: Params,
     pub pattern: Vec<Node>,
-    /// 节点图（nodegraph.rs）。场景包契约还没有这一段，清单里读不出来（恒为 None）；现在只由测试直接填。
+    /// 节点图（场景包契约 3.5「节点图」；表示与编译见 nodegraph.rs）。与 `pattern` 不同时出现。
     pub graph: Option<crate::nodegraph::Graph>,
 }
 
@@ -721,7 +721,7 @@ fn value_name(v: &Value, at: &str) -> R<String> {
 
 fn material(v: &Value, at: &str) -> R<Material> {
     let o = object(v, at)?;
-    only(o, at, &["name", "closure", "params", "pattern"])?;
+    only(o, at, &["name", "closure", "params", "pattern", "graph"])?;
     let name = nonempty(need(o, at, "name")?, &join(at, "name"))?.to_string();
     let closure = string(need(o, at, "closure")?, &join(at, "closure"))?;
     if !["surface", "toon", "emission", "transparent"].contains(&closure) {
@@ -774,7 +774,12 @@ fn material(v: &Value, at: &str) -> R<Material> {
     if closure != "surface" {
         return Err(fail(UNSUPPORTED, &join(at, "closure"), format!("材质 {name} 的闭包 {closure}：契约还没登记它的参数，这个读入器不收")));
     }
-    Ok(Material { name, params: p, pattern, graph: None })
+    let graph = match o.get("graph") {
+        Some(_) if !pattern.is_empty() => return Err(fail(UNSUPPORTED, &join(at, "graph"), format!("材质 {name} 同时带图案节点与节点图，内核只求值其中一样"))),
+        Some(g) => Some(crate::nodegraph::Graph::parse(g, &join(at, "graph"))?),
+        None => None,
+    };
+    Ok(Material { name, params: p, pattern, graph })
 }
 
 fn pattern_node(v: &Value, at: &str) -> R<Node> {
@@ -1545,9 +1550,6 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
     for (i, m) in p.materials.iter().enumerate() {
         let Some(g) = &m.graph else { continue };
         let at = format!("materials[{i}].graph");
-        if !m.pattern.is_empty() {
-            return Err(fail(UNSUPPORTED, &at, format!("材质 {} 同时带图案节点与节点图，内核只求值其中一样", m.name)).into());
-        }
         let body = crate::nodegraph::compile(g, &m.name, &at)?;
         if let Some(&slot) = sc.retained.materials.get(&(1 + i as u32)) {
             sc.graphs.push((slot, body));
@@ -1622,9 +1624,29 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
             ext[o as usize].shadow_terminator_geometry_offset = SHADOW_TERMINATOR_GEOMETRY_OFFSET;
         }
         placed.push(Placed { row: i, object, drawn, triangles: if drawn { g.indices.len() / 3 } else { 0 }, probe });
+        // 物体坐标（节点图的 texture_coordinate）靠放置三角形的实例记录的逆变换。矩阵是单位阵时物体坐标就是世界坐标，怎么画都对；
+        // 不是时：建场景时就摊平在世界空间里的（发光材质、关了实例化）拿不到矩阵，报错；共用网格的，硬件求交对，软件求交时
+        // 实例同样被摊平（lib.rs `prepare`），记下来由 `check_traversal` 在渲染前报
+        let mat = &p.materials[r[1] as usize];
+        if drawn && mat.graph.as_ref().is_some_and(|g| g.nodes.iter().any(|n| n.kind == "texture_coordinate")) && p.frames_instances.row(k, i) != &Mat4::IDENTITY.to_cols_array()[..] {
+            let what = format!("材质 {} 的节点图用了物体坐标，实例 {}（第 {i} 行）的矩阵不是单位阵", mat.name, p.names[i]);
+            if !sc.retained.instanced(id).is_some_and(|ip| ip.mesh.is_some()) {
+                return Err(fail(UNSUPPORTED, &format!("materials[{}].graph", r[1]), format!("{what}，而内核建场景时把它摊平在世界空间里（发光材质，或关了实例化），拿不到实例的矩阵")).into());
+            }
+            sc.object_space.push(what);
+        }
     }
     sc.object_ext = ext;
     Ok(Built { scene: sc, placed })
+}
+
+/// 渲染前查一次：软件求交（`hwrt` 为假）把实例摊平成世界空间的三角形，节点图的物体坐标拿不到实例的矩阵，会悄悄算成世界坐标，
+/// 噪声与凹凸在物体表面上滑动。`build` 记下了这种实例（`Scene::object_space`）时报 `contract.unsupported-input`。
+pub fn check_traversal(sc: &scene::Scene, hwrt: bool) -> std::result::Result<(), PackError> {
+    match sc.object_space.first() {
+        Some(what) if !hwrt => Err(fail(UNSUPPORTED, "materials", format!("{what}；这台机器走软件求交，实例被摊平成世界空间的三角形，物体坐标核心还算不对（共 {} 处）", sc.object_space.len()))),
+        _ => Ok(()),
+    }
 }
 
 /// 北冥：运动模糊的一个时刻（快门开着时颜色样本用的场景）：第 `k` 帧起点之后 `t` 帧（[0, 1)）的状态建成内核的场景。
@@ -2008,7 +2030,7 @@ mod tests {
 
     /// 节点图端到端（要显卡，没有就跳过）：一张算出常数的图渲出来，与把那几个常数直接写进材质参数的包逐字节相同；
     /// 拿掉图、参数不动就不同（图确实改了材质）。图里的数都取二进制下精确的，两边的浮点结果相同。
-    /// 没有节点图的包编出的内核不带节点图的代码；带了图而又带图案节点的材质不收。
+    /// 没有节点图的包编出的内核不带节点图的代码；清单里的 graph 读得出来，带了图而又带图案节点的材质读入时就不收。
     #[test]
     fn a_node_graph_that_computes_constants_renders_like_those_constants() {
         let graph = serde_json::json!({
@@ -2030,13 +2052,23 @@ mod tests {
         let none = crate::gpu::Kernel::new(&scene(&plain), [0; crate::GROUPS]);
         assert!(none.graph_functions.is_empty() && none.graph_dispatch.is_empty());
         let some = crate::gpu::Kernel::new(&scene(&graphed), [0; crate::GROUPS]);
-        assert!(some.graph_functions.contains("fn svm_math(") && some.graph_functions.contains("fn node_graph_0(") && some.graph_dispatch.contains("node_graph_0(sd, r.inputs)"));
+        assert!(some.graph_functions.contains("fn svm_math(") && some.graph_functions.contains("fn node_graph_0(") && some.graph_dispatch.contains("node_graph_0(sd, r.inputs, width)"));
         assert_ne!(none.hash, some.hash);
+        // 编译缓存按内核的哈希取（gpu.rs `cached`，封顶后整个清掉）：同一张图哈希相同，图里只差一个常数哈希就不同
+        assert_eq!(crate::gpu::Kernel::new(&scene(&graphed), [0; crate::GROUPS]).hash, some.hash);
+        let mut other = bare.clone();
+        let g2 = serde_json::to_string(&graph).unwrap().replace("0.25", "0.375");
+        other.materials[0].graph = Some(crate::nodegraph::Graph::parse(&serde_json::from_str(&g2).unwrap(), "g").unwrap());
+        assert_ne!(crate::gpu::Kernel::new(&scene(&other), [0; crate::GROUPS]).hash, some.hash);
 
-        let mut both = graphed.clone();
-        both.materials[0].pattern = vec![Node::Bevel { radius: 0.01, samples: 4 }];
-        let e = build(&both, 0, (64, 32), None, &presets(), None).err().unwrap();
-        assert_eq!(e.downcast_ref::<PackError>().unwrap().code, UNSUPPORTED);
+        let m = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({ "name": "m", "closure": "surface", "params": { "baseColor": [0.5, 0.5, 0.5], "metallic": 0.0, "roughness": 0.5 }, "graph": graph });
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            material(&v, "materials[0]")
+        };
+        assert_eq!(m(serde_json::json!({})).unwrap().graph, graphed.materials[0].graph, "清单里的 graph 读出来就是这张图");
+        let e = m(serde_json::json!({ "pattern": [{ "node": "bevel", "radius": 0.01, "samples": 4, "out": "normal" }] })).unwrap_err();
+        assert_eq!((e.code, e.at.as_str()), (UNSUPPORTED, "materials[0].graph"));
 
         let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
             Ok(g) => g,
@@ -2052,6 +2084,226 @@ mod tests {
         assert!(want.chunks(4).any(|x| f32::from_le_bytes(x.try_into().unwrap()) > 0.0), "场景是黑的，比不出东西");
         assert_eq!(render(&graphed), want, "节点图算出的常数与写进参数的常数应渲得逐字节相同");
         assert_ne!(render(&bare), want, "拿掉节点图画面应不同");
+    }
+
+    /// 噪声那一条链的端到端（要显卡，没有就跳过）：底色接「物体坐标 → Mapping → 噪声 → 色带」，图从清单的 JSON 读进来。
+    /// 同一个包渲两遍颜色逐字节相同；底色换成等价的常数（色带在噪声取 0.5 时的颜色）画面不同，说明图真的在起作用。
+    /// 颗粒凹凸的图同样渲两遍相同、改了画面。发光的材质带物体坐标的图建场景时就拒（内核把它摊平在世界空间里，拿不到实例的矩阵）。
+    #[test]
+    fn a_noise_graph_on_object_coordinates_renders_the_same_twice() {
+        let graph = serde_json::json!({
+            "nodes": [
+                { "id": "co", "type": "texture_coordinate", "inputs": {} },
+                { "id": "map", "type": "mapping", "vectorType": "point",
+                  "inputs": { "vector": { "node": "co", "output": "object" }, "location": [0.1, 0.2, 0.3], "rotation": [0.0, 0.0, 0.5], "scale": [8.0, 8.0, 8.0] } },
+                { "id": "grain", "type": "noise_texture", "dimensions": "3d", "noiseType": "fbm", "normalize": true,
+                  "inputs": { "vector": { "node": "map", "output": "vector" }, "scale": 2.0, "detail": 3.0, "roughness": 0.5, "lacunarity": 2.0, "distortion": 0.0 } },
+                { "id": "ramp", "type": "rgb_ramp", "interpolation": "linear", "colorMode": "rgb",
+                  "elements": [{ "position": 0.3, "color": [0.9, 0.2, 0.1] }, { "position": 0.7, "color": [0.1, 0.3, 0.9] }],
+                  "inputs": { "fac": { "node": "grain", "output": "fac" } } }
+            ],
+            "outputs": { "baseColor": { "node": "ramp", "output": "color" } }
+        });
+        let read = |params: serde_json::Value, graph: Option<&serde_json::Value>| {
+            let mut v = serde_json::json!({ "name": "grain", "closure": "surface", "params": params });
+            if let Some(g) = graph {
+                v["graph"] = g.clone();
+            }
+            material(&v, "materials[0]").unwrap()
+        };
+        let params = serde_json::json!({ "baseColor": [0.5, 0.25, 0.5], "metallic": 0.0, "roughness": 0.5 });
+        let mut constant = pack(0, false);
+        constant.materials[0] = read(params.clone(), None);
+        let mut graphed = constant.clone();
+        graphed.materials[0] = read(params, Some(&graph));
+        let scene = |p: &Pack| build(p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        let k = crate::gpu::Kernel::new(&scene(&graphed), [0; crate::GROUPS]);
+        assert!(k.graph_functions.contains("fn node_graph_texco_object(") && k.graph_functions.contains("svm_node_tex_noise_fbm_3d("));
+
+        let mut glowing = graphed.clone();
+        glowing.materials[0].params.emission_strength = Some(1.0);
+        let e = build(&glowing, 0, (64, 32), None, &presets(), None).err().unwrap();
+        assert_eq!(e.downcast_ref::<PackError>().unwrap().code, UNSUPPORTED);
+
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let render = |p: &Pack| {
+            let mut sc = scene(p);
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, false, &mut vec![]).unwrap();
+            bytemuck::cast_slice::<[f32; 3], u8>(&f.color).to_vec()
+        };
+        let once = render(&graphed);
+        assert!(once.chunks(4).any(|x| f32::from_le_bytes(x.try_into().unwrap()) > 0.0), "场景是黑的，比不出东西");
+        assert_eq!(render(&graphed), once, "同一个包渲两遍应逐字节相同");
+        assert_ne!(render(&constant), once, "底色换成常数画面应不同");
+        // 颗粒凹凸（噪声当高度，三遍求值）同样渲两遍相同、与不带凹凸的不同
+        let mut bumpy = constant.clone();
+        bumpy.materials[0].graph = Some(crate::nodegraph::Graph::parse(&crate::nodegraph::tests::grainy(), "g").unwrap());
+        let b = render(&bumpy);
+        assert_eq!(render(&bumpy), b);
+        assert_ne!(b, render(&constant), "凹凸应改了画面");
+    }
+
+    /// 物体坐标的图：底色接「物体坐标 → Mapping → 噪声 → 色带」，两个实例各平移了 ±1。
+    fn object_noise(location: [f64; 3]) -> Pack {
+        let graph = serde_json::json!({
+            "nodes": [
+                { "id": "co", "type": "texture_coordinate", "inputs": {} },
+                { "id": "map", "type": "mapping", "vectorType": "point",
+                  "inputs": { "vector": { "node": "co", "output": "object" }, "location": location, "rotation": [0.0, 0.0, 0.0], "scale": [8.0, 8.0, 8.0] } },
+                { "id": "grain", "type": "noise_texture", "dimensions": "3d", "noiseType": "fbm", "normalize": true,
+                  "inputs": { "vector": { "node": "map", "output": "vector" }, "scale": 1.0, "detail": 2.0, "roughness": 0.5, "lacunarity": 2.0, "distortion": 0.0 } },
+                { "id": "ramp", "type": "rgb_ramp", "interpolation": "linear", "colorMode": "rgb",
+                  "elements": [{ "position": 0.3, "color": [0.9, 0.2, 0.1] }, { "position": 0.7, "color": [0.1, 0.3, 0.9] }],
+                  "inputs": { "fac": { "node": "grain", "output": "fac" } } }
+            ],
+            "outputs": { "baseColor": { "node": "ramp", "output": "color" } }
+        });
+        let mut p = pack(0, false);
+        p.materials[0] = material(&serde_json::json!({ "name": "grain", "closure": "surface", "params": { "baseColor": [0.5, 0.5, 0.5], "metallic": 0.0, "roughness": 0.5 }, "graph": graph }), "materials[0]").unwrap();
+        p
+    }
+
+    /// 整个场景（两个实例、相机、灯）一起平移 d：矩阵第 12 到 14 个数是平移
+    fn shifted(mut p: Pack, d: [f32; 3]) -> Pack {
+        for (t, stride) in [(&mut p.frames_instances, 16), (&mut p.frames_camera, 19), (&mut p.frames_lights, 17)] {
+            for row in t.data.chunks_mut(stride) {
+                for c in 0..3 {
+                    row[12 + c] += d[c];
+                }
+            }
+        }
+        p
+    }
+
+    /// 两帧的包：第 1 帧是第 0 帧整个（实例、相机、灯）平移 d。
+    fn two_frames(p: Pack, d: [f32; 3]) -> Pack {
+        let next = shifted(p.clone(), d);
+        let mut p = p;
+        p.count = 2;
+        for (t, n) in [(&mut p.frames_instances, &next.frames_instances), (&mut p.frames_camera, &next.frames_camera), (&mut p.frames_lights, &next.frames_lights)] {
+            t.shape[0] = 2;
+            t.data.extend_from_slice(&n.data);
+        }
+        check_tables(&p).unwrap();
+        p
+    }
+
+    /// 快门里的物体坐标：每个时刻的场景照那一刻插值后的实例矩阵建（`build_at`），软件求交的检查对每个时刻的场景照样生效
+    /// （读入时是单位阵、快门里才被移开的实例也拦得住）；硬件求交下（要显卡，没有就跳过）每个时刻用那一刻的实例记录，
+    /// 整个场景在快门里匀速平移时，开快门渲出的画面与不动时几乎一样（平均差远小于噪声滑半段的画面与不动时的差）。
+    #[test]
+    fn object_coordinates_follow_the_object_inside_the_shutter() {
+        let scene = |p: &Pack| build(p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        // 第 0 行在第 0 帧是单位阵、第 1 帧平移：读入（第 0 帧）不记，快门里的时刻要记
+        let mut p = two_frames(object_noise([0.0; 3]), [0.5, 0.0, 0.0]);
+        p.frames_instances.data[..16].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
+        let at_open = scene(&p);
+        assert!(at_open.object_space.iter().all(|w| !w.contains("第 0 行")), "{:?}", at_open.object_space);
+        let mid = build_at(&mut p, 0, 0.5, (64, 32), None, &presets(), None).unwrap().scene;
+        assert!(mid.object_space.iter().any(|w| w.contains("第 0 行")), "{:?}", mid.object_space);
+        assert_eq!(check_traversal(&mid, false).unwrap_err().code, UNSUPPORTED);
+
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        if !g.hwrt {
+            return eprintln!("skipped: 这块显卡没有硬件求交，上面已核对软件求交报错");
+        }
+        let spp = 16;
+        let still = |p: &Pack| {
+            let mut sc = scene(p);
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, spp, false, &mut vec![]).unwrap().color
+        };
+        // 快门里灯不插值（取第 k 帧的），所以这里只靠均匀的背景光照亮：整个场景平移时光照不变
+        let lit = |mut p: Pack| {
+            for row in p.frames_lights.data.chunks_mut(17) {
+                row[16] = 0.0;
+            }
+            p.world_color = [1.0, 1.0, 1.0];
+            p
+        };
+        let d = [0.37f32, 0.21, 0.0];
+        let mut moving = two_frames(lit(object_noise([0.0; 3])), d);
+        let mut sc = scene(&moving);
+        let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+        let (steps, mut i) = (4u32, 0u32);
+        let mut next = || -> Result<Option<crate::gpu::ShutterStep>> {
+            if i == steps {
+                return Ok(None);
+            }
+            let mut sc = build_at(&mut moving, 0, (i as f32 + 0.5) / steps as f32, (64, 32), None, &presets(), None)?.scene;
+            check_traversal(&sc, true)?;
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let params = prep.params;
+            i += 1;
+            Ok(Some(crate::gpu::ShutterStep { scene: sc, prep, params, samples: spp / steps }))
+        };
+        let blurred = g.render_shutter(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, spp, false, &mut vec![], Some(&mut next)).unwrap().color;
+        let a = still(&lit(object_noise([0.0; 3])));
+        // 噪声在物体上滑了半段（快门里平均的位移）的画面
+        let slid = still(&lit(object_noise([(d[0] * 4.0) as f64, (d[1] * 4.0) as f64, 0.0])));
+        let diff = |x: &[[f32; 3]], y: &[[f32; 3]]| x.iter().zip(y).map(|(p, q)| (0..3).map(|c| (p[c] - q[c]).abs()).sum::<f32>()).sum::<f32>() / x.len() as f32;
+        let (same, wrong) = (diff(&a, &blurred), diff(&a, &slid));
+        assert!(wrong > 0.0 && same < 0.1 * wrong, "开快门与不动的平均差 {same}，噪声滑半段时 {wrong}");
+    }
+
+    /// 物体坐标跟着物体走：软件求交拿不到实例的矩阵，带非单位变换的实例在渲染前就报错（不悄悄算成世界坐标）；矩阵是单位阵的、
+    /// 发光而被摊平的实例照样能渲。硬件求交下（要显卡，没有就跳过）整个场景平移一段之后，画面与平移前几乎一样
+    /// （平均差远小于「噪声在物体表面上滑了同样一段」的画面与平移前的差）。
+    #[test]
+    fn object_coordinates_follow_the_object() {
+        let scene = |p: &Pack| build(p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        let moved = scene(&object_noise([0.0; 3]));
+        assert_eq!(moved.object_space.len(), 2, "两个实例都平移了");
+        let e = check_traversal(&moved, false).unwrap_err();
+        assert!(e.code == UNSUPPORTED && e.message.contains("材质 grain") && e.message.contains("软件求交"), "{}", e.message);
+        check_traversal(&moved, true).unwrap();
+        // 矩阵是单位阵：软件求交也对；发光的材质建场景时摊平，单位阵时同样能渲，平移了就报错
+        let mut still = object_noise([0.0; 3]);
+        still.rows.truncate(1);
+        still.names.truncate(1);
+        still.frames_instances.data = Mat4::IDENTITY.to_cols_array().to_vec();
+        still.frames_instances.shape = vec![1, 1, 16];
+        let sc = scene(&still);
+        assert!(sc.object_space.is_empty());
+        check_traversal(&sc, false).unwrap();
+        let mut glowing = still.clone();
+        glowing.materials[0].params.emission_strength = Some(1.0);
+        build(&glowing, 0, (64, 32), None, &presets(), None).unwrap();
+        let mut glowing = object_noise([0.0; 3]);
+        glowing.materials[0].params.emission_strength = Some(1.0);
+        let e = build(&glowing, 0, (64, 32), None, &presets(), None).err().unwrap();
+        let e = e.downcast_ref::<PackError>().unwrap();
+        assert!(e.code == UNSUPPORTED && e.message.contains("摊平"), "{}", e.message);
+
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        if !g.hwrt {
+            return eprintln!("skipped: 这块显卡没有硬件求交，上面已核对软件求交报错");
+        }
+        let render = |p: &Pack| {
+            let mut sc = scene(p);
+            check_traversal(&sc, g.hwrt).unwrap();
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, false, &mut vec![]).unwrap();
+            f.color
+        };
+        let d = [0.37f32, 0.21, 0.0];
+        let a = render(&object_noise([0.0; 3]));
+        let b = render(&shifted(object_noise([0.0; 3]), d));
+        // 噪声滑了 d 的画面：物体坐标若错成世界坐标，平移后看到的就是它。Mapping 先乘 scale 再加 location
+        let slid = render(&shifted(object_noise([(d[0] * 8.0) as f64, (d[1] * 8.0) as f64, 0.0]), d));
+        let diff = |x: &[[f32; 3]], y: &[[f32; 3]]| x.iter().zip(y).map(|(p, q)| (0..3).map(|c| (p[c] - q[c]).abs()).sum::<f32>()).sum::<f32>() / x.len() as f32;
+        let (same, wrong) = (diff(&a, &b), diff(&a, &slid));
+        assert!(wrong > 0.0 && same < 0.1 * wrong, "平移后与平移前的平均差 {same}，噪声滑动时 {wrong}");
     }
 
     #[test]

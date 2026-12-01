@@ -1,10 +1,13 @@
+// SPDX-FileCopyrightText: 2009-2010 Sony Pictures Imageworks Inc., et al. All Rights Reserved.
 // SPDX-FileCopyrightText: 2011-2022 Blender Foundation
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 //
-// 材质节点的数学，照 Cycles（Blender v5.2.3）的 SVM 节点逐式移植；这些源文件都是 Apache-2.0。路径相对 intern/cycles/。
+// 材质节点的数学，照 Cycles（Blender v5.2.3）的 SVM 节点逐式移植。路径相对 intern/cycles/；噪声那一段取自 kernel/svm/noise.h
+// （BSD-3-Clause，改编自 Open Shading Language），其余源文件都是 Apache-2.0。
 // 节点图编译器（../path/src/nodegraph.rs）把材质的节点图编成对这里函数的调用，哪个节点调哪个函数写在 ../node-caps.json。
-// 这个文件只拼进带节点图的内核；没有节点图的内核里没有它。用到 util.wgsl 的 safe_divide、safe_sqrtf、average。
+// 这个文件只拼进带节点图的内核；没有节点图的内核里没有它。用到 util.wgsl 的 safe_divide、safe_sqrtf、average、len_ccl、
+// normalize_ccl、safe_normalize_fallback、make_orthonormals，与内核 ../path/shaders/hash.wgsl 的 hash_rot、hash_uint3。
 // 枚举的数值照 Cycles 的次序（kernel/svm/types.h），只列移植了的；没列的取值编译器不会写出来。
 
 // kernel/svm/types.h: NodeMathType
@@ -150,4 +153,263 @@ fn svm_node_mix_blend(use_clamp: bool, fac: f32, col1: vec3f, col2: vec3f) -> ve
 // rgb_to_y 在 Cycles 里由场景线性空间的 XYZ 矩阵算出（scene/shader.cpp）；场景包的颜色是 Rec.709 原色，取它的亮度系数。
 fn svm_convert_color_to_float(c: vec3f) -> f32 {
   return dot(c, vec3f(0.2126729, 0.7151522, 0.0721750));
+}
+
+// ------------------------------------------------------------------------------------------------
+// 纹理坐标与 Mapping
+
+// kernel/util/differential.h: differential_from_compact。Cycles 的紧凑微分只有一个宽度 dD，展开成垂直于 D 的两个切向量
+// （util/math_float3.h 的 make_orthonormals）各乘 dD。
+struct Differential3 { dx: vec3f, dy: vec3f };
+fn differential_from_compact(D: vec3f, dD: f32) -> Differential3 {
+  let o = make_orthonormals(D);
+  return Differential3(dD * o.a, dD * o.b);
+}
+
+// kernel/svm/types.h: NodeBumpOffset
+const NODE_BUMP_OFFSET_CENTER: u32 = 0u;
+const NODE_BUMP_OFFSET_DX: u32 = 1u;
+const NODE_BUMP_OFFSET_DY: u32 = 2u;
+
+// kernel/svm/tex_coord.h: svm_node_tex_coord_derivative 的凹凸偏移（data.val += data.dx · bump_filter_width）。凹凸节点要高度
+// 在偏一点的地方再算两遍：Cycles 建图时把高度的上游复制两份，其中的坐标节点带 NODE_BUMP_OFFSET_DX、_DY，偏的量是坐标对屏幕
+// 的偏导乘凹凸节点的滤波宽度。val、dx、dy 已经在坐标所在的空间里。
+fn svm_texco_bump_offset(val: vec3f, dx: vec3f, dy: vec3f, bump_offset: u32, bump_filter_width: f32) -> vec3f {
+  if (bump_offset == NODE_BUMP_OFFSET_DX) { return val + dx * bump_filter_width; }
+  if (bump_offset == NODE_BUMP_OFFSET_DY) { return val + dy * bump_filter_width; }
+  return val;
+}
+
+// kernel/svm/mapping_util.h: svm_mapping 的 NODE_MAPPING_TYPE_POINT（只移植了这一种）。旋转矩阵照 util/transform.h 的
+// euler_to_transform（三行 tx、ty、tz），transform_direction 是三行各与向量点乘一次。
+fn svm_mapping_point(vector: vec3f, location: vec3f, rotation: vec3f, scale: vec3f) -> vec3f {
+  let c = cos(rotation);
+  let s = sin(rotation);
+  let tx = vec3f(c.y * c.z, s.y * s.x * c.z - c.x * s.z, s.y * c.x * c.z + s.x * s.z);
+  let ty = vec3f(c.y * s.z, s.y * s.x * s.z + c.x * c.z, s.y * c.x * s.z - s.x * c.z);
+  let tz = vec3f(-s.y, c.y * s.x, c.y * c.x);
+  let v = vector * scale;
+  return vec3f(dot(tx, v), dot(ty, v), dot(tz, v)) + location;
+}
+
+// ------------------------------------------------------------------------------------------------
+// 噪声纹理（3D、fBM）。kernel/svm/noise.h 是 BSD-3-Clause（Copyright 2009-2010 Sony Pictures Imageworks Inc., et al.；
+// 2011-2022 Blender Foundation；改编自 Open Shading Language），取的是它不用 SSE 的那一支（显卡上 Cycles 也走这一支）。
+
+// util/hash.h: hash_uint2（Bob Jenkins 的 lookup3；final 混合与 hash_uint3 相同，hash_rot、hash_uint3 在 ../path/shaders/hash.wgsl）
+fn hash_uint2(kx: u32, ky: u32) -> u32 {
+  var a = 0xdeadbeefu + (2u << 2u) + 13u;
+  var b = a;
+  var c = a;
+  b += ky;
+  a += kx;
+  c ^= b; c -= hash_rot(b, 14u);
+  a ^= c; a -= hash_rot(c, 11u);
+  b ^= a; b -= hash_rot(a, 25u);
+  c ^= b; c -= hash_rot(b, 16u);
+  a ^= c; a -= hash_rot(c, 4u);
+  b ^= a; b -= hash_rot(a, 14u);
+  c ^= b; c -= hash_rot(b, 24u);
+  return c;
+}
+
+// util/hash.h: uint_to_float_incl（乘的是 1 / (float)0xFFFFFFFF，即 2^-32）、hash_float2_to_float
+fn hash_float2_to_float(k: vec2f) -> f32 {
+  return f32(hash_uint2(bitcast<u32>(k.x), bitcast<u32>(k.y))) * (1.0 / 4294967296.0);
+}
+
+// kernel/svm/noisetex.h: random_float3_offset
+fn random_float3_offset(seed: f32) -> vec3f {
+  return vec3f(100.0 + hash_float2_to_float(vec2f(seed, 0.0)) * 100.0,
+               100.0 + hash_float2_to_float(vec2f(seed, 1.0)) * 100.0,
+               100.0 + hash_float2_to_float(vec2f(seed, 2.0)) * 100.0);
+}
+
+// kernel/svm/noise.h: fade、negate_if、grad3、tri_mix
+fn noise_fade(t: f32) -> f32 {
+  return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+fn negate_if(val: f32, condition: u32) -> f32 {
+  return select(val, -val, condition != 0u);
+}
+fn grad3(hash: u32, x: f32, y: f32, z: f32) -> f32 {
+  let h = hash & 15u;
+  let u = select(y, x, h < 8u);
+  let vt = select(z, x, (h == 12u) || (h == 14u));
+  let v = select(vt, y, h < 4u);
+  return negate_if(u, h & 1u) + negate_if(v, h & 2u);
+}
+fn tri_mix(v0: f32, v1: f32, v2: f32, v3: f32, v4: f32, v5: f32, v6: f32, v7: f32, x: f32, y: f32, z: f32) -> f32 {
+  let x1 = 1.0 - x;
+  let y1 = 1.0 - y;
+  let z1 = 1.0 - z;
+  return z1 * (y1 * (v0 * x1 + v1 * x) + y * (v2 * x1 + v3 * x)) + z * (y1 * (v4 * x1 + v5 * x) + y * (v6 * x1 + v7 * x));
+}
+
+// kernel/svm/noise.h: perlin_3d（floorfrac 照 util/math_base.h：整数部分是 floorf 的结果转 int）。格点的整数坐标按位当 uint
+// 交给 hash_uint3，同 Cycles 里 int 到 uint 的隐式转换。
+fn perlin_3d(x: f32, y: f32, z: f32) -> f32 {
+  let f = floor(vec3f(x, y, z));
+  let X = bitcast<u32>(i32(f.x));
+  let Y = bitcast<u32>(i32(f.y));
+  let Z = bitcast<u32>(i32(f.z));
+  let fx = x - f.x;
+  let fy = y - f.y;
+  let fz = z - f.z;
+  let u = noise_fade(fx);
+  let v = noise_fade(fy);
+  let w = noise_fade(fz);
+  return tri_mix(grad3(hash_uint3(X, Y, Z), fx, fy, fz),
+                 grad3(hash_uint3(X + 1u, Y, Z), fx - 1.0, fy, fz),
+                 grad3(hash_uint3(X, Y + 1u, Z), fx, fy - 1.0, fz),
+                 grad3(hash_uint3(X + 1u, Y + 1u, Z), fx - 1.0, fy - 1.0, fz),
+                 grad3(hash_uint3(X, Y, Z + 1u), fx, fy, fz - 1.0),
+                 grad3(hash_uint3(X + 1u, Y, Z + 1u), fx - 1.0, fy, fz - 1.0),
+                 grad3(hash_uint3(X, Y + 1u, Z + 1u), fx, fy - 1.0, fz - 1.0),
+                 grad3(hash_uint3(X + 1u, Y + 1u, Z + 1u), fx - 1.0, fy - 1.0, fz - 1.0),
+                 u, v, w);
+}
+
+// C 的 fmodf：x − n·y，n 是商向零取整，结果与 x 同号、精确（fmodf 的结果总能精确表示）。WGSL 的 %（x − y·trunc(x / y)）在
+// |x| 远大于 y 时乘积与相减各舍入一次，不精确；高倍频的噪声坐标会到 1e5 以上（倍频的缩放是 lacunarity 的 detail 次方）。
+// 这里一次 fma 算 x − n·y；x / y 舍入后 n 可能多一或少一，结果出了 (−|y|, |y|) 或与 x 反号时补一个 y。
+fn fmodf_ccl(x: vec3f, y: f32) -> vec3f {
+  let n = trunc(x / y);
+  var r = fma(-n, vec3f(y), x);
+  let s = select(vec3f(-1.0), vec3f(1.0), x >= vec3f(0.0));
+  r = select(r, r + s * y, r * s < vec3f(0.0));
+  r = select(r, r - s * y, abs(r) >= vec3f(abs(y)));
+  return r;
+}
+
+// kernel/svm/noise.h: snoise_3d（含 noise_scale3）
+fn snoise_3d(p_in: vec3f) -> f32 {
+  let precision_correction = 0.5 * select(vec3f(0.0), vec3f(1.0), abs(p_in) >= vec3f(1000000.0));
+  let p = fmodf_ccl(p_in, 100000.0) + precision_correction;
+  return 0.9820 * perlin_3d(p.x, p.y, p.z);
+}
+
+// kernel/svm/fractal_noise.h: noise_fbm（float3 的那个；mix 照 util/math_base.h：a + t·(b − a)）
+fn noise_fbm_3d(p: vec3f, detail: f32, roughness: f32, lacunarity: f32, use_normalize: bool) -> f32 {
+  var fscale = 1.0;
+  var amp = 1.0;
+  var maxamp = 0.0;
+  var sum = 0.0;
+  // float_to_int(detail)。detail 在节点里已夹到 0 到 15；非数值经 min、max 之后各家显卡给的不一样，转整数可能是任意数，
+  // 循环次数再两头夹一次（与查表下标同一种守卫），有效的输入结果不变
+  let n = clamp(i32(detail), 0, 15);
+  for (var i = 0; i <= n; i++) {
+    let t = snoise_3d(fscale * p);
+    sum += t * amp;
+    maxamp += amp;
+    amp *= roughness;
+    fscale *= lacunarity;
+  }
+  let rmd = detail - floor(detail);
+  if (rmd != 0.0) {
+    let t = snoise_3d(fscale * p);
+    let sum2 = sum + t * amp;
+    if (use_normalize) {
+      let a = 0.5 * sum / maxamp + 0.5;
+      return a + rmd * ((0.5 * sum2 / (maxamp + amp) + 0.5) - a);
+    }
+    return sum + rmd * (sum2 - sum);
+  }
+  if (use_normalize) { return 0.5 * sum / maxamp + 0.5; }
+  return sum;
+}
+
+// Noise Texture 节点的 Fac 输出：kernel/svm/noisetex.h 的 svm_node_tex_noise（dimensions = 3）与 noise_texture_3d，
+// noise_select 取 NODE_NOISE_FBM（只移植了这一种；offset、gain 只有别的种类用）；Color 输出没移植。
+fn svm_node_tex_noise_fbm_3d(vector: vec3f, scale: f32, detail_in: f32, roughness_in: f32, lacunarity: f32, distortion: f32, use_normalize: bool) -> f32 {
+  let detail = min(max(detail_in, 0.0), 15.0);
+  let roughness = max(roughness_in, 0.0);
+  var p = vector * scale;
+  if (distortion != 0.0) {
+    p += vec3f(snoise_3d(p + random_float3_offset(0.0)) * distortion,
+               snoise_3d(p + random_float3_offset(1.0)) * distortion,
+               snoise_3d(p + random_float3_offset(2.0)) * distortion);
+  }
+  return noise_fbm_3d(p, detail, roughness, lacunarity, use_normalize);
+}
+
+// ------------------------------------------------------------------------------------------------
+// 色带、向量数学、相机数据
+
+// kernel/types.h: RAMP_TABLE_SIZE
+const RAMP_TABLE_SIZE: i32 = 256;
+
+// 色带交给 Cycles 时是一张 RAMP_TABLE_SIZE 格的表：Blender 同步时在 i / (RAMP_TABLE_SIZE − 1) 处求色带的颜色（Blender 的
+// BKE_colorband_evaluate，不在 Cycles 源码里）。这里只有两个色标（p0 ≤ p1）、线性插值、RGB 混色的那种：不大于 p0 取 c0；
+// 找第一个位置大于 x 的色标，找不到（x ≥ p1）取 c1；否则 fac = (x − p1) / (p0 − p1)，颜色 = (1 − fac)·c1 + fac·c0。
+// 格的位置要与处理器上的 float(i) / 255 逐位相同：两个色标挨得近时色带很陡，位置差一个末位颜色就差到 1e-4。WGSL 的除法不保证
+// 正确舍入，所以用 fma 求出余数再修一次（余数是精确的）。
+fn ramp_linear2_at(i: i32, p0: f32, c0: vec3f, p1: f32, c1: vec3f) -> vec3f {
+  let n = f32(i);
+  let d = f32(RAMP_TABLE_SIZE - 1);
+  let q = n / d;
+  let x = q + fma(-q, d, n) / d;
+  if (x <= p0 || x >= p1) { return select(c1, c0, x <= p0); }
+  let fac = (x - p1) / (p0 - p1);
+  return (1.0 - fac) * c1 + fac * c0;
+}
+
+// ColorRamp 节点的 Color 输出：kernel/svm/ramp.h 的 svm_node_rgb_ramp 与 rgb_ramp_lookup（插值、不外推），表的格现算
+// （ramp_linear2_at），不另存一张表。Alpha 输出没移植。
+fn svm_rgb_ramp_linear2(fac: f32, p0: f32, c0: vec3f, p1: f32, c1: vec3f) -> vec3f {
+  let f = min(max(fac, 0.0), 1.0) * f32(RAMP_TABLE_SIZE - 1);
+  let i = clamp(i32(f), 0, RAMP_TABLE_SIZE - 1);
+  let t = f - f32(i);
+  var result = ramp_linear2_at(i, p0, c0, p1, c1);
+  if (t > 0.0) {
+    result = (1.0 - t) * result + t * ramp_linear2_at(i + 1, p0, c0, p1, c1);
+  }
+  return result;
+}
+
+// kernel/svm/types.h: NodeVectorMathType（只列移植了的）
+const NODE_VECTOR_MATH_MULTIPLY: u32 = 2u;
+const NODE_VECTOR_MATH_LENGTH: u32 = 9u;
+
+// kernel/svm/math_util.h: svm_vector_math，拆成 Vector 与 Value 两个输出（svm_node_vector_math 先把两个都置零，运算只写其中一个）
+fn svm_vector_math_vector(op: u32, a: vec3f, b: vec3f) -> vec3f {
+  if (op == NODE_VECTOR_MATH_MULTIPLY) { return a * b; }
+  return vec3f(0.0);
+}
+fn svm_vector_math_value(op: u32, a: vec3f, b: vec3f) -> f32 {
+  if (op == NODE_VECTOR_MATH_LENGTH) { return len_ccl(a); }
+  return 0.0;
+}
+
+// kernel/svm/camera.h: svm_node_camera 的 View Distance：len(transform_point(worldtocamera, P))。Cycles 的相机矩阵去掉了缩放，
+// worldtocamera 是刚体变换，这个长度就是 P 到相机位置的距离。
+fn svm_camera_view_distance(P: vec3f, camera_position: vec3f) -> f32 {
+  return len_ccl(P - camera_position);
+}
+
+// ------------------------------------------------------------------------------------------------
+// 凹凸
+
+// util/math_base.h: signf（0 给 1）
+fn signf(f: f32) -> f32 {
+  return select(1.0, -1.0, f < 0.0);
+}
+
+// kernel/svm/displace.h: svm_node_set_bump。不在物体空间（use_object_space 为假）；没有置换，取 bump_state_offset 无效那一支：
+// dP 由紧凑微分沿几何法线展开（differential_from_compact(sd->Ng, sd->dP)）。normal_in 是 Normal 输入（没接时是着色法线），
+// scale 是 Distance 输入，h_c、h_x、h_y 是高度在中心与偏 dx、dy 处的值。
+fn svm_node_set_bump(normal_in: vec3f, Ng: vec3f, dP_compact: f32, h_c: f32, h_x: f32, h_y: f32, strength_in: f32, scale_in: f32, invert: bool, bump_filter_width: f32) -> vec3f {
+  let dP = differential_from_compact(Ng, dP_compact);
+  let Rx = cross(dP.dy, normal_in);
+  let Ry = cross(normal_in, dP.dx);
+  let det = dot(dP.dx, Rx);
+  let surfgrad = (h_x - h_c) * Rx + (h_y - h_c) * Ry;
+  let absdet = abs(det);
+  let scale = select(scale_in, -scale_in, invert);
+  let strength = max(strength_in, 0.0);
+  var normal_out = safe_normalize_fallback(bump_filter_width * absdet * normal_in - scale * signf(det) * surfgrad, vec3f(0.0));
+  if (all(normal_out == vec3f(0.0))) {
+    return normal_in;
+  }
+  return normalize_ccl(strength * normal_out + (1.0 - strength) * normal_in);
 }

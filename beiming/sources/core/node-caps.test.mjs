@@ -21,6 +21,11 @@ const SEEN_OPTIONS = {
   map_range: { dataType: ['float'], interpolation: ['linear', 'smoothstep'], clamp: [true] },
   mix: { blend: ['mix'], clamp: [false] },
   ambient_occlusion: { inside: [false], onlyLocal: [false] },
+  mapping: { vectorType: ['point'] },
+  noise_texture: { dimensions: ['3d'], noiseType: ['fbm'], normalize: [true] },
+  bump: { invert: [false] },
+  rgb_ramp: { interpolation: ['linear'], colorMode: ['rgb'] },
+  vector_math: { operation: ['multiply', 'length'] },
 };
 
 test('实际工程里出现过的节点类型，能力表里都登记了：支持，或写明原因的不支持', () => {
@@ -53,7 +58,10 @@ test('实际工程里用到的选项取值，支持的节点都认：能编，�
 test('支持的节点：每个输出有类型与 emit，emit 里的占位都是它的选项或输入；枚举的数值与着色器里的常数一致', () => {
   for (const [name, n] of Object.entries(caps.nodes).filter(([, n]) => n.status === 'supported')) {
     assert.match(n.source, /kernel\/svm\//, `${name} 要写数学定义的出处`);
-    const keys = new Set([...Object.keys(n.options ?? {}), ...Object.keys(n.inputs)]);
+    // 凹凸节点的高度另有偏 dx、dy 两遍的占位；坐标节点（position）的 emit 里有这一遍的偏移与滤波宽度
+    const extra = [...(n.bump ? [`${n.bump.height}_dx`, `${n.bump.height}_dy`] : []), ...(n.position ? ['bump_offset', 'bump_filter_width'] : [])];
+    if (n.bump) for (const k of [n.bump.height, n.bump.filterWidth]) assert.equal(n.inputs[k], 'float', `${name}.bump 指的 ${k} 要是浮点输入`);
+    const keys = new Set([...Object.keys(n.options ?? {}), ...Object.keys(n.inputs), ...extra]);
     for (const [out, o] of Object.entries(n.outputs)) {
       assert.ok(['float', 'vector', 'color'].includes(o.type), `${name}.${out}`);
       for (const [, key] of o.emit.matchAll(/\{(\w+)\}/g)) assert.ok(keys.has(key), `${name}.${out} 的 emit 里 {${key}} 不是选项也不是输入`);
@@ -65,4 +73,5 @@ test('支持的节点：每个输出有类型与 emit，emit 里的占位都是�
   const constant = id => Number(svm.match(new RegExp(`const ${id}: u32 = (\\d+)u;`))?.[1]);
   for (const [op, code] of Object.entries(caps.nodes.math.options.operation.enum)) assert.equal(constant(`NODE_MATH_${op.toUpperCase()}`), code, op);
   for (const [kind, code] of Object.entries(caps.nodes.map_range.options.interpolation.enum)) assert.equal(constant(`NODE_MAP_RANGE_${kind.toUpperCase()}`), code, kind);
+  for (const [op, code] of Object.entries(caps.nodes.vector_math.options.operation.enum)) assert.equal(constant(`NODE_VECTOR_MATH_${op.toUpperCase()}`), code, op);
 });
