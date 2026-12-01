@@ -3,8 +3,9 @@
 // evaluateSourceConformance 判。场景、读数名与门限和 three、blender 两个帧源的探针相同（beiming/kernel/conformance/fixtures/v4-probe.mjs、
 // probe-observations.mjs 与 beiming/calib/table/ 里那几行），差别有四处：相机约定只用 8 个锚点（三个端头球与五个标记块），
 // 没有转台摆臂第 24、48 帧的变换先后；转台快门角是 0（核心拒绝大于 0 的快门角）；用 draft 档 16 采样；灰阶色块用矩形面光（见下）：
-//   颜色线性度  probe-gray-chart：灰阶与色卡中心像素、背景像素的线性值对规格里的发光值。场景包的材质还没有发光闭包（场景包契约
-//              第 6 节「材质参数登记」待定），色块写成对相机可见的矩形面光，辐亮度照内核读包的换算（功率 ÷ (π·宽·高) × 灯色）取成发光值
+//   颜色线性度  probe-gray-chart：灰阶与色卡中心像素、背景像素的线性值对规格里的发光值。色块写成自发光的平板（场景包材质的
+//              emissionColor × emissionStrength，强度 1：辐亮度就是发光值），底色黑、金属度 1，不把背景反射进来。不写成对相机可见的
+//              矩形面光：照 Cycles 灯对相机射线是透明的（kernel/integrator/shade_light.h 打中灯之后路径照常往前走），背景会叠在灯面上
 //   深度        probe-plane-steps：规格里八个像素的平面深度对深度层，取相对误差的中位
 //   编号与元数据 probe-occlusion：三个方块各自单独渲（场景包里另两个方块这一帧的矩阵为 0），编号层反算的包围盒对元数据的 bbox2d 求交并比
 //   法线        probe-axes-turntable：三个端头球内部像素（probe-observations.mjs 的 spherePixels）的法线层对规格法线的相机空间
@@ -102,28 +103,22 @@ const clamp01 = (rgb) => { const m = Math.max(...rgb, 1); return rgb.map((v) => 
 
 /**
  * 校准场景写成场景包的 spec（给 writePack）。frames：每一帧 { t, only? }，t 是规格的时刻（帧），only 给了就只画这个物体（别的行矩阵为 0）。
- * asLights：物体写成对相机可见的矩形面光（只用于全是平面发光块的灰阶），几何里只留一个这一帧不画的小三角形。
+ * emissive：物体写成自发光的平板（只用于全是平面发光块的灰阶），场景里没有灯。
  */
-export function packOf(s, frames, { asLights = false } = {}) {
-  const objs = asLights ? [] : s.objects;
-  const meshes = asLights ? [{ name: 'unused', positions: [0, 0, 0, 1, 0, 0, 0, 1, 0], normals: [0, 0, 1, 0, 0, 1, 0, 0, 1], indices: [0, 1, 2] }] : objs.map(meshOf);
-  const rows = asLights ? [[0, 0, 1, 0]] : objs.map((o, i) => [i, i, o.idIndex, 0]);
-  const flip = [1, 0, 0, 0, 0, -1, 0, 0, 0, 0, -1, 0];
-  // 面光：发光面朝局部 −Z，绕 x 转半圈让它朝 +Z（朝相机）；功率 π·宽·高 时辐亮度就是灯色
-  const lights = asLights
-    ? s.objects.map((o) => ({ name: o.id, type: 'area-rect', size: o.sizeM, watts: Math.PI * o.sizeM[0] * o.sizeM[1], color: o.emissionLinear, visibleToCamera: true }))
-    : [{ name: 'key', type: 'area-rect', size: [2, 2], watts: 400, color: [1, 1, 1], visibleToCamera: false }];
+export function packOf(s, frames, { emissive = false } = {}) {
+  const objs = s.objects;
+  const meshes = objs.map(meshOf);
+  const rows = objs.map((o, i) => [i, i, o.idIndex, 0]);
   // 别的场景：注视点正上方 4 米一盏朝下的面光（颜色只给乱序、重复两项一张有明暗的画）
-  const lightMats = asLights ? s.objects.map((o) => [...flip, ...o.positionM, 1]) : [rotX(-Math.PI / 2, s.camera.lookAtM[0], s.camera.lookAtM[1] + 4, s.camera.lookAtM[2])];
+  const lights = emissive ? [] : [{ name: 'key', type: 'area-rect', size: [2, 2], watts: 400, color: [1, 1, 1], visibleToCamera: false }];
+  const lightMats = emissive ? [] : [rotX(-Math.PI / 2, s.camera.lookAtM[0], s.camera.lookAtM[1] + 4, s.camera.lookAtM[2])];
   const manifest = {
     format: 'scene-pack/0.1',
     id: `pack:${s.id}@1`,
     units: { meter: 1, up: 'Y', hand: 'right' },
     geometry: { file: 'geometry.glb', meshes: meshes.map((m) => ({ name: m.name, tris: m.indices.length / 3, attrs: ['position', 'cornerNormal'] })) },
-    instances: { file: 'instances.u32', shape: [rows.length, 4], names: asLights ? ['unused'] : objs.map((o) => entityName(o.id)), class: rows.map(() => 'part') },
-    materials: asLights
-      ? [{ name: 'm', closure: 'surface', params: { baseColor: [0, 0, 0], metallic: 0, roughness: 1 } }]
-      : objs.map((o) => ({ name: entityName(o.id), closure: 'surface', params: { baseColor: clamp01(o.emissionLinear), metallic: 0, roughness: 1 } })),
+    instances: { file: 'instances.u32', shape: [rows.length, 4], names: objs.map((o) => entityName(o.id)), class: rows.map(() => 'part') },
+    materials: objs.map((o) => ({ name: entityName(o.id), closure: 'surface', params: emissive ? { baseColor: [0, 0, 0], metallic: 1, roughness: 1, emissionColor: o.emissionLinear, emissionStrength: 1 } : { baseColor: clamp01(o.emissionLinear), metallic: 0, roughness: 1 } })),
     lights,
     world: { color: s.backgroundLinear, visibleToCamera: true },
     camera: { type: 'persp', near: s.camera.nearM, far: s.camera.farM },
@@ -135,7 +130,7 @@ export function packOf(s, frames, { asLights = false } = {}) {
     },
     source: { exporter: 'core/probe@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
   };
-  const instances = frames.flatMap(({ t, only }) => (asLights ? [ZERO] : objs.map((o) => (only && only !== o.id ? ZERO : mat16(objectTransform(o, t))))).flat());
+  const instances = frames.flatMap(({ t, only }) => objs.map((o) => (only && only !== o.id ? ZERO : mat16(objectTransform(o, t)))).flat());
   const camera = frames.flatMap(() => [...cameraMat(s.camera), (s.camera.yFovDeg * Math.PI) / 180]);
   return { manifest, meshes, rows, tables: { instances, camera, lights: frames.flatMap(() => lightMats.flat()) } };
 }
@@ -170,7 +165,7 @@ export async function runProbe({ machine = null, bin } = {}) {
   try {
     // 颜色线性度
     const gray = scene('probe-gray-chart'), W = gray.camera.widthPx;
-    const g = await (await opened(gray, [{ t: 0 }], { asLights: true })).render(0, {}, ['color']);
+    const g = await (await opened(gray, [{ t: 0 }], { emissive: true })).render(0, {}, ['color']);
     const color = readLayer(env.workspace, g.layers.color);
     const at = (px) => { const i = Math.floor(px[1]) * W + Math.floor(px[0]); return [0, 1, 2].map((c) => color[i * 4 + c]); };
     const patches = gray.expected.filter((e) => e.kind === 'patchColor').map((e) => ({ what: e.objectId, expected: e.valueLinear, got: at(e.pixelPx) }));
