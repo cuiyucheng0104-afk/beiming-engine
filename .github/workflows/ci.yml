@@ -6,18 +6,20 @@
 #                  两片合起来覆盖（同一台 Ubuntu、同一个 Node 24，只是多了浏览器与 FFmpeg），不再另起一个重复的 unit (Node 24)。
 #   check          node tools/check-all.mjs --skip tests（= npm run check，测试在 unit 与 render 里跑）：仓库规范、工程计划、风格索引、案例库、
 #                  导演规范、语法、更新日志；eslint 与 ruff 只报告告警数、不阻塞。
-#   render         无显卡（SwiftShader 软件 WebGL）+ FFmpeg 8 + 锁定版本的 headless shell，五路并行（matrix.part，环境准备各做一份）：
-#                  tests-beiming / tests-beiming-api / tests-beiming-bench / tests-rest  全部测试再跑一遍（这次浏览器与 FFmpeg 都在，渲染失败夹具、GPU 回归、混音测试都会真跑），
-#                         分四片并行：beiming + audio 一片，beiming-api 一片，beiming-bench 一片，其余域（--skip 同一组并集）一片，新增的域自动落进后一片，不会漏；
+#   render         无显卡（SwiftShader 软件 WebGL）+ FFmpeg 8 + 锁定版本的 headless shell，六路并行（matrix.part，环境准备各做一份）：
+#                  tests-beiming / tests-beiming-api / tests-beiming-bench / tests-engine / tests-rest  全部测试再跑一遍（这次浏览器与 FFmpeg 都在，渲染失败夹具、GPU 回归、混音测试都会真跑），
+#                         分五片并行：beiming + audio 一片，beiming-api 一片，beiming-bench 一片，engine + qa 一片，其余域（--skip 同一组并集）一片，新增的域自动落进后一片，不会漏；
 #                  smoke  tests/ci/smoke-render.mjs：A / C 模版小尺寸出片并核对规格，B 模版资产桥导出并核对可复现，
 #                         《北冥》与 lab 静帧，与 linux-swiftshader 金标准比对（还没有清单时首次采集并上传工件）。
 #   smoke-render   汇总 render 各路：都通过才绿。检查名与产物名（smoke-render，release.yml 取接触印与静帧）沿用拆分前，
 #                  分支保护只需要选它，不会漏掉任何一路。
 #   env-smoke      Linux、macOS、Windows 三平台：按锁文件一键装环境（tools/env/setup.mjs）并跑环境自检（tools/env/doctor.mjs）。
-#   windows-paths  Windows Server 2025 + PowerShell、去掉 Git Bash：测试、检查、目录联接与中文路径、GBK 管道。
+#   windows-paths-matrix  Windows Server 2025 + PowerShell、去掉 Git Bash，四路并行（matrix.part）：测试按域分四片，
+#                  tests-rest 一路另跑检查与路径编码（目录联接、中文与空格路径、GBK 管道）。
+#   windows-paths  汇总 windows-paths-matrix 各路：都通过才绿；检查名沿用拆分前，分支保护只需要选它。
 # 自有执行机（仓库变量 BEIMING_OWN_RUNNERS 为 true 时）：unit 与 render 五路上 beiming-linux；
 #   只接推送、手动、release 复用与本仓库分支的 PR，外部仓库与 dependabot 的 PR 一律留在 GitHub 托管机器。
-#   变量没开时与原来完全一样。其余 job（filter、check、windows-paths、两个汇总门、env-smoke 三平台）始终在托管机器。见 tests/ci/README.md「自有执行机」。
+#   变量没开时与原来完全一样。其余 job（filter、check、windows-paths 四路与汇总门、smoke-render、env-smoke 三平台与汇总门）始终在托管机器。见 tests/ci/README.md「自有执行机」。
 # 测试一律加 --parallel：Python 组（多是单线程数值计算）与 Node 组两条流水线同时跑，吃满 4 核 runner。
 # 每个 job 在本机怎么复现、金标准首次采集后怎么提交清单、已知问题与隔离项：见 tests/ci/README.md。
 # 命令一律直接写 node <路径>，不经 npm 脚本（npm 脚本由集成负责人登记，名字变了也不影响 CI）。
@@ -215,8 +217,10 @@ jobs:
             tests_args: --only beiming-api
           - part: tests-beiming-bench
             tests_args: --only beiming-bench
+          - part: tests-engine
+            tests_args: --only engine,qa
           - part: tests-rest
-            tests_args: --skip beiming,beiming-api,beiming-bench,audio
+            tests_args: --skip beiming,beiming-api,beiming-bench,audio,engine,qa
           - part: smoke
     env:
       # 没有显卡：Chrome 的 WebGL 走 ANGLE + SwiftShader；金标准的平台键因此是 linux-swiftshader
@@ -272,7 +276,7 @@ jobs:
       - name: 取锁定的 OFL 字体（= npm run fonts:fetch）
         run: node tools/fonts/fetch.mjs
       - name: 生成 WonderX 字体子集
-        if: matrix.part == 'tests-rest'
+        if: matrix.part == 'tests-rest' || matrix.part == 'tests-engine'
         run: node tools/fonts/subset.mjs films/wonderx-m0
       - name: 缓存 Playwright 浏览器
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -296,7 +300,7 @@ jobs:
       - name: 安装 headless shell（playwright-core 锁定版本自带的那一版）与系统依赖
         run: ./node_modules/.bin/playwright-core install --with-deps chromium-headless-shell
       - name: 生成 WonderX Phase 2 字体子集
-        if: matrix.part == 'tests-rest'
+        if: matrix.part == 'tests-rest' || matrix.part == 'tests-engine'
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: node tools/fonts/subset.mjs films/wonderx
@@ -468,12 +472,27 @@ jobs:
           fi
           test "$ENV_RESULT" = success
 
-  windows-paths:
-    name: windows-paths
+  windows-paths-matrix:
+    name: windows-paths (${{ matrix.part }})
     needs: filter
     if: needs.filter.outputs.run_render == 'true'
     runs-on: windows-2025
     timeout-minutes: 25
+    strategy:
+      fail-fast: false   # 一路红了其他路照样跑完
+      matrix:
+        # 按 GitHub windows-2025 上的实测耗时配平（Node 组各域顺序跑，Python 组与之并行）：
+        #   audio 的 Python 组约 414 秒；beiming 253 + offscreen 136；beiming-bench 183 + agent-layer 145；
+        #   其余各域合计约 230 秒，再加检查约 72 秒、路径与编码约 42 秒。新增的域自动落进 tests-rest，不会漏
+        include:
+          - part: tests-audio
+            tests_args: --only audio
+          - part: tests-beiming
+            tests_args: --only beiming,offscreen
+          - part: tests-bench
+            tests_args: --only beiming-bench,agent-layer
+          - part: tests-rest
+            tests_args: --skip audio,beiming,offscreen,beiming-bench,agent-layer
     defaults:
       run:
         shell: pwsh
@@ -517,17 +536,17 @@ jobs:
           $sh = Get-Command sh -ErrorAction SilentlyContinue
           if ($sh) { Write-Output "::warning title=sh 仍在 PATH 里::$($sh.Source)" } else { Write-Output 'sh 不在 PATH 里（与只有 PowerShell 的工作站一致）' }
       # PowerShell 调 npm.ps1 时会吞掉单独的 --，参数传不到脚本里，所以直接用 node 调入口（与 npm test / npm run check 等价）
-      - name: 测试（= npm test）
+      - name: 测试（= npm test 的这一路，分片见本 job 的 matrix）
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
-        run: node tools/run-tests.mjs --parallel --report out/ci/windows-unit.json
+        run: node tools/run-tests.mjs --parallel ${{ matrix.tests_args }} --report out/ci/windows-unit-${{ matrix.part }}.json
       - name: 检查（= npm run check，不依赖 sh）
-        if: always()
+        if: always() && matrix.part == 'tests-rest'
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: node tools/check-all.mjs --skip tests --report out/ci/windows-check.json
       - name: 路径与编码（目录联接、中文与空格路径、GBK 管道）
-        if: always()
+        if: always() && matrix.part == 'tests-rest'
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
         run: node tests/ci/windows-paths.mjs --report out/ci/windows-paths.json
@@ -535,7 +554,30 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-paths
+          name: windows-paths-${{ matrix.part }}
           path: out/ci/
           if-no-files-found: ignore
           retention-days: 14
+
+  # 汇总：矩阵各路的检查名是 windows-paths (tests-*)，这里收成沿用旧名的 windows-paths，分支保护只需要选它
+  windows-paths:
+    name: windows-paths
+    needs: [filter, windows-paths-matrix]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: windows-paths 各路都要通过（纯文档或作品站 PR 按路径过滤跳过时放行）
+        env:
+          FILTER_RESULT: ${{ needs.filter.result }}
+          RUN_RENDER: ${{ needs.filter.outputs.run_render }}
+          WINDOWS_RESULT: ${{ needs.windows-paths-matrix.result }}
+        run: |
+          set -euo pipefail
+          echo "filter: $FILTER_RESULT, run_render: $RUN_RENDER, windows-paths-matrix: $WINDOWS_RESULT"
+          test "$FILTER_RESULT" = success
+          if [ "$RUN_RENDER" = false ] && [ "$WINDOWS_RESULT" = skipped ]; then
+            echo "纯文档或作品站 PR，已跳过 windows-paths"
+            exit 0
+          fi
+          test "$WINDOWS_RESULT" = success
