@@ -342,6 +342,10 @@ var<private> P: Params;
                     self.draw(self.sub(rd ^ 0x8000_0000, 0x1000 + k), what);
                 }
                 self.ray(self.sub(rd, 0xffff_ffff), what);
+                // light.wgsl direct_light：本地灯多于 RIS_EXACT 盏时抽哪一盏
+                if !vol {
+                    self.draw(self.sub(rd, 0xffff_fffe), what);
+                }
             }
         }
 

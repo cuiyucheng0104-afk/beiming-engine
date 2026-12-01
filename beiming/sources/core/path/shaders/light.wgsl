@@ -1015,16 +1015,29 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
     }
     @if(light_pick) let sum_sun = sum;
     @if(light_pick) let spec_sun = state.legacy.dl_spec;
-    // 照 Cycles 逐盏的灯：先平行光（下标在 P.counts2.x 之前），本地灯不超过 RIS_EXACT 盏时接着算本地灯
+    // 照 Cycles 逐盏的灯：先平行光（下标在 P.counts2.x 之前），本地灯不超过 RIS_EXACT 盏时接着逐盏算本地灯；本地灯更多时
+    // 均匀抽一盏、权重乘本地灯的盏数，同样走下面逐盏的那一路（灯光链接、灯组、
+    // 灯自己的 SHADER_USE_MIS 位都照逐盏的规矩）。原来这时退回上游的 local_lights，三样都丢了。
+    // 抽一盏是期望不变的估计，与 Cycles 的灯光树（kernel/light/tree.h）期望相同、噪声分布不同
+    var want_local = true;
+    @if(light_pick) { want_local = take_local; }
+    let n_local = P.counts.x - P.counts2.x;
     var lamp_end = select(0u, P.counts2.x, ported);
-    var lamp_local = ported && P.counts.x - P.counts2.x <= RIS_EXACT;
-    @if(light_pick) if (!take_local) { lamp_local = false; }
+    let lamp_local = ported && want_local && n_local <= RIS_EXACT;
     if (lamp_local) { lamp_end = P.counts.x; }
     var local_w = 1.0;
     @if(light_pick) { local_w = pick_w; }
+    var lamp_count = lamp_end;
+    var picked = 0u;
+    if (ported && want_local && !lamp_local && n_local > 0u) {
+        picked = P.counts2.x + min(u32(rng1(rng_sub(rng_legacy(D_LOCAL), 0xfffffffeu)) * f32(n_local)), n_local - 1u);
+        lamp_count = lamp_end + 1u;
+        local_w *= f32(n_local);
+    }
     let receiver = light_receiver_set(sd.object);
     let tri = shadow_tri(sd.object, sd.prim, sd.inst, sd.u, sd.v);
-    for (var i = 0u; i < lamp_end; i++) {
+    for (var k = 0u; k < lamp_count; k++) {
+        let i = select(k, picked, k == lamp_end);
         let li = light_at(i);
         // A light gone black (a moon that has set, the sun at night) costs neither its BSDF nor its shadow ray.
         if (all(li.color.rgb <= vec3<f32>(0.0)) || !light_linked(li, receiver)) { continue; }
@@ -1071,8 +1084,9 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
         }
         film_add_direct(c, light_lightgroup(li));
     }
-    @if(!light_pick) if (!lamp_local) { sum += local_lights(sd, o, sd.P, false, vec3<f32>(0.0), rng_legacy(D_LOCAL)); }
-    @if(light_pick) if (take_local && !lamp_local) { sum += local_lights(sd, o, sd.P, false, vec3<f32>(0.0), rng_legacy(D_LOCAL)); }
+    // （上游顶替的闭包照旧走上游的本地灯）
+    @if(!light_pick) if (!ported) { sum += local_lights(sd, o, sd.P, false, vec3<f32>(0.0), rng_legacy(D_LOCAL)); }
+    @if(light_pick) if (take_local && !ported) { sum += local_lights(sd, o, sd.P, false, vec3<f32>(0.0), rng_legacy(D_LOCAL)); }
     // Emissive triangles (incl. rect lights)
     // (Rough glass takes emitters from both sides: as a point without a hemisphere does, the samples and `emit_mis`
     // alike. The tree's bound has no two-sided cosine; without one the estimate is the same, its noise a little more.)

@@ -90,6 +90,29 @@ def no_point(scene):
 
 # ------------------------------------------------------------------------------------------------ 情形
 
+def case_links9(scene):
+    """超过 8 盏的本地灯（9 盏小矩形灯，各自一个分灯组）：第 0 盏只链接到方块，地面上它的分灯组要是 0、地面也不能更亮"""
+    no_point(scene)
+    cube = BASE.cube(scene, principled('cube'), scale=(0.6, 0.6, 0.6))
+    ground = floor(scene, principled('ground'))
+    lamps = []
+    for k in range(9):
+        a = 2 * math.pi * k / 9
+        lamp = rect_light(scene, f'Lamp {k}', (2.2 * math.cos(a), 2.2 * math.sin(a) - 0.5, 2.0), (0.4, 0.4), 60.0 if k else 400.0)
+        lamp.rotation_euler = (0, 0, 0)
+        group(scene, lamp, f'lamp-{k}')
+        lamps.append(lamp)
+    link(scene, lamps[0], [cube])
+    return {'regions': {'cube': 1, 'floor': 2}, 'layers': ['color', 'group:lamp-0', 'group:lamp-1']}
+
+
+def case_links8(scene):
+    """links9 的对照：只留 8 盏（核心逐盏算的那一路），同样的链接与分灯组"""
+    case_links9(scene)
+    bpy.data.objects.remove(scene.objects['Lamp 8'], do_unlink=True)
+    return {'regions': {'cube': 1, 'floor': 2}, 'layers': ['color', 'group:lamp-0', 'group:lamp-1']}
+
+
 def flipped(scene, faces, normal):
     m = principled('flip', (0.8, 0.8, 0.8), 0.0, 0.5)
     obj = mesh(scene, 'flip', [(-1, 0, -1), (1, 0, -1), (1, 0, 1), (-1, 0, 1)], faces, m, 1, normals=[normal] * 4)

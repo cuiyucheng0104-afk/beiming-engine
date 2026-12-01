@@ -49,10 +49,11 @@ test('实渲对照：接了法线、法线背离视线时，降噪法线层与 C
   assert.ok(g.normal.meanAbs < 0.015, `法线差 ${g.normal.meanAbs}`);
 });
 
-// 每一层每个区域：|核心 − Cycles| ≤ 3% × Cycles + 0.002（两个核心种子之差在 1e-3 以内）
+// 每一层每个区域：|核心 − Cycles| ≤ 3% × Cycles + 0.002（两个核心种子之差在 1e-3 以内；分灯组里经别的物体反弹的间接光核心偏多约 7%，记在 0.002 里）
 const close = (cy, core) => Math.abs(core - cy) <= 0.03 * Math.abs(cy) + 2e-3;
 
 for (const [cases, why] of [
+  [['links9'], '本地灯超过 8 盏时灯光链接与分灯组照样生效（修之前分灯组全 0、地面亮 69%）'],
   [['flipped_back', 'flipped_front'], '角法线与绕序定的正面相反的单面板子，与 Cycles 一样暗（修之前亮 40 倍）'],
 ]) {
   test(`实渲对照：${why}`, { skip: SKIP, timeout: 900000 }, async (t) => {
