@@ -532,6 +532,9 @@ for s in probe_bsdf.inputs:
     for g in export_pack.PRINCIPLED_GATES.get(s.identifier, ()):
         b.inputs[g].default_value = 500.0 if g == 'Thin Film Thickness' else 0.5
     mutate(b.inputs[s.identifier])
+    if s.identifier == 'Thin Film Thickness':
+        # 0.1 纳米以内 Cycles 不启用薄膜，改到阈值以外才算改动
+        b.inputs[s.identifier].default_value = 500.0
     checked_values[s.identifier] = [m.name, try_entry(m)]
 
 # 切到 RANDOM_WALK_SKIN 后启用的 Subsurface IOR
@@ -714,4 +717,107 @@ print('GATEJSON' + json.dumps(out, ensure_ascii=False))
   }
   assert.ok(data.weightLinked[1].includes('Coat Weight'));
   assert.equal(data.emissionOffLink, null);
+});
+
+// 核心认的输入（底色、金属度、粗糙度、法线、自发光）原值导出，不经过容差：几组非默认值，含微小强度配大颜色、
+// 只差一个单精度步长的颜色，导出结果必须与加入不支持输入检查之前的导出器逐字节相同
+const SUPPORTED_INPUTS_PY = (dir) => `
+import hashlib, json, sys
+sys.path.insert(0, ${JSON.stringify(dir)})
+import bpy, numpy as np, export_pack
+
+defaults = export_pack.principled_defaults()
+
+def fresh(name, values):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    t = m.node_tree
+    b = next(n for n in t.nodes if n.type == 'BSDF_PRINCIPLED')
+    for k, v in values.items():
+        b.inputs[k].default_value = v
+    return m, t, b
+
+def down(x):
+    return float(np.nextafter(np.float32(x), np.float32(0)))
+
+cases = [
+    ('tiny_strength', {'Emission Strength': 4e-7, 'Emission Color': (1e7, 0, 0, 1)}),
+    ('ulp_emission', {'Emission Strength': 2.0, 'Emission Color': (down(1.0), 1.0, 1.0, 1.0)}),
+    ('ulp_alpha_emission', {'Emission Strength': 1.5, 'Emission Color': (0.25, 0.5, 0.75, down(1.0))}),
+    ('dark_emission', {'Emission Strength': 0.0, 'Emission Color': (0.1, 0.2, 0.3, 1.0)}),
+    ('ulp_base', {'Base Color': (down(0.8), 0.8, 0.8, 1.0), 'Metallic': 1e-7, 'Roughness': down(0.5)}),
+    ('plain', {'Base Color': (0.2, 0.4, 0.6, 1.0), 'Metallic': 0.75, 'Roughness': 0.25, 'Emission Strength': 3.0}),
+]
+out = []
+for name, values in cases:
+    m, t, b = fresh(name, values)
+    out.append([name, export_pack.material_entry(m, defaults)])
+m, t, b = fresh('bevel_emission', {'Emission Strength': 4e-7, 'Emission Color': (0.5, 0.25, 0.125, 1.0)})
+t.links.new(t.nodes.new('ShaderNodeBevel').outputs['Normal'], b.inputs['Normal'])
+out.append(['bevel_emission', export_pack.material_entry(m, defaults)])
+text = json.dumps(out, sort_keys=True)
+print('SUPJSON' + json.dumps({'sha': hashlib.sha256(text.encode()).hexdigest(), 'out': out}))
+`;
+// 加入不支持输入检查之前（87bc7864）与加入时（dbb8191a）的导出器在 Blender 5.2.3 上跑出的同一组结果
+const SUPPORTED_INPUTS_SHA = '477c5e5873b70730c26b6d2979093d8f48bc077c62328cc61e0d536a12f73cda';
+
+test('Principled BSDF 材质输入：核心认的输入原值导出，与加入不支持输入检查之前逐字节相同', { skip: SKIP, timeout: 60000 }, () => {
+  const r = spawnSync(BLENDER, ['-b', '-noaudio', '--factory-startup', '--python-exit-code', '1', '--python-expr', SUPPORTED_INPUTS_PY(HERE)], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const data = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('SUPJSON')).slice(7));
+  const tiny = Object.fromEntries(data.out)['tiny_strength'][0].params;
+  // Cycles 的发光是颜色 × 强度 ≈ (4, 0, 0)：强度与颜色都要原样写进场景包
+  assert.equal(Math.fround(tiny.emissionStrength), Math.fround(4e-7));
+  assert.deepEqual(tiny.emissionColor, [1e7, 0, 0]);
+  assert.equal(data.sha, SUPPORTED_INPUTS_SHA, JSON.stringify(data.out));
+});
+
+test('Principled BSDF 材质输入：薄膜厚度 0.1 纳米以内不启用薄膜、只读 RGB 的颜色不比第 4 个分量', { skip: SKIP, timeout: 60000 }, () => {
+  const code = `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(HERE)})
+import bpy, numpy as np, export_pack
+
+defaults = export_pack.principled_defaults()
+
+def entry(name, values):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    b = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    for k, v in values.items():
+        b.inputs[k].default_value = v
+    try:
+        export_pack.material_entry(m, defaults)
+        return None
+    except export_pack.GraphError as e:
+        return [e.code, str(e)]
+
+f32_cutoff = float(np.float32(0.1))
+above = float(np.nextafter(np.float32(0.1), np.float32(1)))
+print('TFJSON' + json.dumps({
+    'filmAtCutoff': entry('film_cut', {'Thin Film Thickness': f32_cutoff, 'Thin Film IOR': 2.0}),
+    'filmNegative': entry('film_neg', {'Thin Film Thickness': -3.0, 'Thin Film IOR': 2.0}),
+    'filmAbove': entry('film_above', {'Thin Film Thickness': above, 'Thin Film IOR': 2.0}),
+    'specAlpha': entry('spec_alpha', {'Specular Tint': (1.0, 1.0, 1.0, 0.3)}),
+    'specRed': entry('spec_red', {'Specular Tint': (0.7, 1.0, 1.0, 1.0)}),
+    'coatAlpha': entry('coat_alpha', {'Coat Weight': 0.5, 'Coat Tint': (1.0, 1.0, 1.0, 0.3)}),
+    'coatGreen': entry('coat_green', {'Coat Weight': 0.5, 'Coat Tint': (1.0, 0.6, 1.0, 1.0)}),
+    'sheenAlpha': entry('sheen_alpha', {'Sheen Weight': 0.5, 'Sheen Tint': (1.0, 1.0, 1.0, 0.3)}),
+    'sheenBlue': entry('sheen_blue', {'Sheen Weight': 0.5, 'Sheen Tint': (1.0, 1.0, 0.2, 1.0)}),
+}, ensure_ascii=False))
+`;
+  const r = spawnSync(BLENDER, ['-b', '-noaudio', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const data = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('TFJSON')).slice(6));
+  assert.equal(data.filmAtCutoff, null);
+  assert.equal(data.filmNegative, null);
+  assert.equal(data.filmAbove?.[0], 'contract.unsupported-input');
+  assert.ok(data.filmAbove[1].includes('Thin Film Thickness') && data.filmAbove[1].includes('Thin Film IOR'), data.filmAbove[1]);
+  assert.equal(data.specAlpha, null);
+  assert.ok(data.specRed?.[1].includes('Specular Tint'));
+  // 权重打开本身就报；只改第 4 个分量的颜色不能出现在报错里，改了 RGB 的要出现
+  for (const [key, input, listed] of [['coatAlpha', 'Coat Tint', false], ['coatGreen', 'Coat Tint', true], ['sheenAlpha', 'Sheen Tint', false], ['sheenBlue', 'Sheen Tint', true]]) {
+    assert.equal(data[key]?.[0], 'contract.unsupported-input', key);
+    assert.equal(data[key][1].includes(input), listed, `${key}: ${data[key][1]}`);
+  }
 });

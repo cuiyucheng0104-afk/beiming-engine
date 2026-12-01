@@ -149,9 +149,9 @@ node beiming/sources/blender/kit.mjs <清单.json>… [--json] [--tol <米>]
 
 - **默认值直接取自 Blender 节点**：`export_pack.py` 的 `principled_defaults()` 每次导出时新建临时 Principled BSDF 节点读取各插口的真实 `default_value`（用完立即清理），不手抄常数表。
 - **只报真会改变 Cycles 画面的输入**：启用状态（`enabled == True`）的被忽略输入连了线、或常数值和 Blender 节点默认值不同（容差见下）时，导出器抛出带错误码 `contract.unsupported-input` 的 `GraphError`（与不支持节点走同一错误通道与退出行为），无论材质走纯常数、固定链（`pattern`）还是节点图（`graph`）；一次列出这个材质全部有问题的输入名。例外是下表的从属输入：控制它的权重全部没连线且不大于 0 时，Cycles 整层跳过，这个输入取什么值、连没连线都不影响画面，不报。权重连了线的，按可能不为零处理，从属输入照常检查。`Emission Color` 与 `Emission Strength` 仅收常数：强度连线、或强度不为零时颜色连线，报 `contract.unsupported-input`；强度为 0 时不发光，颜色的常数值照旧只记进 `ext["blender.unexported"]`、颜色连线也不报。
-- **和默认值比较的容差**：浮点输入（`VALUE`，以及 `RGBA`、`VECTOR` 的每个分量）按 `|a − b| ≤ 4 × 2⁻²³ × max(|a|, |b|, 1)` 判为相等。插口值以单精度存储，单精度机器精度是 2⁻²³（约 1.19 × 10⁻⁷），脚本里几步单精度运算（例如 0.1 × 0.3 当作清漆粗糙度）的舍入累积不超过几个步长，4 个步长把这类误差都算作没改；量级取 `max(|a|, |b|, 1)`，让接近 0 的相消残差按约 4.8 × 10⁻⁷ 的绝对误差处理。这个量级远小于任何会被看出来的改动。布尔、整数与枚举精确比较。默认值仍由 `principled_defaults()` 从新建节点读，不手抄。
+- **和默认值比较的容差**：只用在一处，判断核心不支持的输入是否等于默认值。核心认的输入（底色、金属度、粗糙度、法线、自发光强度与颜色）原值写进场景包，精确比较，不用容差，导出结果与加入这项检查之前逐字节相同。核心不支持的浮点输入（`VALUE`，以及 `RGBA`、`VECTOR` 的每个分量）按 `|a − b| ≤ 4 × 2⁻²³ × max(|a|, |b|, 1)` 判为相等。插口值以单精度存储，单精度机器精度是 2⁻²³（约 1.19 × 10⁻⁷），脚本里几步单精度运算（例如 0.1 × 0.3 当作清漆粗糙度）的舍入累积不超过几个步长，4 个步长把这类误差都算作没改；量级取 `max(|a|, |b|, 1)`，让接近 0 的相消残差按约 4.8 × 10⁻⁷ 的绝对误差处理。这个量级远小于任何会被看出来的改动。布尔、整数与枚举精确比较。`Specular Tint`、`Coat Tint`、`Sheen Tint` 在 Cycles 里只读 RGB（`kernel/svm/node_types.h` 的 `SVMNodePrincipledBsdfData` 中是 `SVMInputFloat3`），只比前三个分量；`Subsurface Radius` 等 `VECTOR` 输入本来就是三个分量。默认值仍由 `principled_defaults()` 从新建节点读，不手抄。
 
-从属输入与控制它的权重（依据 Blender 5.2.3 自带的 Cycles 内核 `intern/cycles/kernel/svm/closure.h` 中 `principled_bsdf_emission()` 与 `svm_node_closure_bsdf()` 的 Principled 分支；代码里是 `export_pack.py` 的 `PRINCIPLED_GATES`）：
+从属输入与控制它的权重（除薄膜厚度外，「关闭」指精确的不大于 0，不带容差；依据 Blender 5.2.3 自带的 Cycles 内核 `intern/cycles/kernel/svm/closure.h` 中 `principled_bsdf_emission()` 与 `svm_node_closure_bsdf()` 的 Principled 分支；代码里是 `export_pack.py` 的 `PRINCIPLED_GATES`）：
 
 | 控制权重 | 从属输入 | Cycles 里的跳过条件 |
 | --- | --- | --- |
@@ -161,7 +161,7 @@ node beiming/sources/blender/kit.mjs <清单.json>… [--json] [--tol <米>]
 | `Coat Weight` | `Coat Roughness`、`Coat IOR`、`Coat Tint`、`Coat Normal` | `coat_weight > CLOSURE_WEIGHT_CUTOFF` 才建清漆层；光泽层用的 `mix(N, coat_normal, coat_weight)` 在权重为零时就是 `N` |
 | `Sheen Weight` | `Sheen Roughness`、`Sheen Tint` | `sheen_weight > CLOSURE_WEIGHT_CUTOFF` 才建光泽层 |
 | `Emission Strength` | `Emission Color` | 发光量是颜色乘强度，为零时 `is_zero(emission)` 跳过 |
-| `Thin Film Thickness` | `Thin Film IOR` | 厚度不超过 `THINFILM_THICKNESS_CUTOFF`（0.1）时薄膜折射率取 0、不参与计算 |
+| `Thin Film Thickness`（不大于单精度 0.1 纳米即关闭） | `Thin Film IOR` | 厚度不超过 `THINFILM_THICKNESS_CUTOFF`（0.1）时薄膜折射率取 0，`kernel/closure/bsdf_microfacet.h` 里的薄膜项也全部跳过；厚度本身在这个范围内（含负值）同样不影响画面，不报 |
 
 其余被忽略输入（`IOR`、`Alpha`、`Diffuse Roughness`、`Specular IOR Level`、`Specular Tint`，以及上表里的各个权重本身）在默认材质上就参与着色，没有控制它们的权重，改值或连线照常报。旧版本 Blender 存下、带着历史默认值的材质（例如 4.5 的节点保留 `Subsurface Scale = 0.05`，5.2.3 新节点默认 0.005）在次表面权重为零时因此不报。
 - **停用插口与节点枚举选项**：Blender 里 `enabled == False` 的插口（例如 `Weight`、以及默认 `subsurface_method = RANDOM_WALK` 下的 `Subsurface IOR`）在 Cycles 同步时本就不参与着色，导出器同样跳过；若切换到 `RANDOM_WALK_SKIN` 使 `Subsurface IOR` 启用，在次表面权重不为零（或连了线）时改值或连线照常报错。节点上的 `distribution`（`MULTI_GGX` / `GGX`）与 `subsurface_method` 不是输入插口，场景包不传输这两项。
