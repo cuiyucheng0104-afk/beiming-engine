@@ -1500,6 +1500,15 @@
       ]
     },
     {
+      "name": "BEIMING_JOB_INSTANCE",
+      "group": "远程工作站（tools/remote）",
+      "purpose": "作业系统派发远程作业时交给命令行的作业实例标识，写进「未启动」回执供核对；手动运行不用设",
+      "default": "不设（回执里的作业实例为 null）",
+      "readBy": [
+        "tools/remote/cli.mjs"
+      ]
+    },
+    {
       "name": "XDG_CONFIG_HOME",
       "group": "远程工作站（tools/remote）",
       "purpose": "机器档案与算力池默认配置的所在目录",
