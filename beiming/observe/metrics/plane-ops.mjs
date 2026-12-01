@@ -547,3 +547,50 @@ export function createStreamingPlaneProcessor(frameBytes, scratchBytes = 65536) 
     },
   };
 }
+
+const F64_BUF = new ArrayBuffer(8);
+const F64_VIEW = new DataView(F64_BUF);
+
+/**
+ * 按 IEEE-754 二进制双精度真值复现 C `printf("%g")`（6 位有效数字、向偶数舍入），
+ * 与 FFmpeg `signalstats`（YDIF / UDIF / VDIF）读回数值逐位一致。
+ */
+export function roundSignalStats6(value) {
+  if (!Number.isFinite(value) || value === 0) return value === 0 ? 0 : value;
+  const neg = value < 0;
+  const ax = neg ? -value : value;
+  F64_VIEW.setFloat64(0, ax, false);
+  const bits = F64_VIEW.getBigUint64(0, false);
+  const rawExp = Number((bits >> 52n) & 0x7ffn);
+  const frac = bits & ((1n << 52n) - 1n);
+  const m = rawExp === 0 ? frac : ((1n << 52n) | frac);
+  const e2 = rawExp === 0 ? -1074 : (rawExp - 1075);
+  const num = e2 >= 0 ? (m << BigInt(e2)) : m;
+  const den = e2 >= 0 ? 1n : (1n << BigInt(-e2));
+  let k = Math.floor(Math.log10(ax));
+  let s = 5 - k;
+  let scaledNum = s >= 0 ? num * (10n ** BigInt(s)) : num;
+  let scaledDen = s >= 0 ? den : den * (10n ** BigInt(-s));
+  while (scaledNum >= scaledDen * 1000000n) {
+    k += 1;
+    s = 5 - k;
+    scaledNum = s >= 0 ? num * (10n ** BigInt(s)) : num;
+    scaledDen = s >= 0 ? den : den * (10n ** BigInt(-s));
+  }
+  while (scaledNum < scaledDen * 100000n) {
+    k -= 1;
+    s = 5 - k;
+    scaledNum = s >= 0 ? num * (10n ** BigInt(s)) : num;
+    scaledDen = s >= 0 ? den : den * (10n ** BigInt(-s));
+  }
+  let q = scaledNum / scaledDen;
+  const twiceR = (scaledNum % scaledDen) << 1n;
+  if (twiceR > scaledDen || (twiceR === scaledDen && (q & 1n) === 1n)) {
+    q += 1n;
+    if (q === 1000000n) {
+      q = 100000n;
+      k += 1;
+    }
+  }
+  return Number(`${neg ? '-' : ''}${q}e${k - 5}`);
+}

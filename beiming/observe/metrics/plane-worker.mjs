@@ -2,11 +2,12 @@
 // 把 blackFreezeDup / readYdifSeries 的大吞吐管道读取与融合 SIMD128 运算下沉到工作线程，
 // 避免并发调用争抢主线程事件循环；空闲工作线程自动 unref 并在超时后回收，零残留句柄。
 import { availableParallelism } from 'node:os';
-import { env as processEnv } from 'node:process';
+import { resolve } from 'node:path';
+import { env as processEnv, execArgv as processExecArgv } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { isMainThread, parentPort, Worker } from 'node:worker_threads';
 import { streamY4mRaw } from './media-io.mjs';
-import { createStreamingPlaneProcessor } from './plane-ops.mjs';
+import { createStreamingPlaneProcessor, roundSignalStats6 } from './plane-ops.mjs';
 
 export async function scanBlackFreezeDup(filePath, {
   blackLevel,
@@ -82,9 +83,9 @@ export async function scanBlackFreezeDup(filePath, {
     onFrame({ frame: n }) {
       if (blackCount * 100 >= blackMinPixels) black.push(n);
       if (n > 0) {
-        const ydif = ySad / planeLen;
-        const udif = uSad / planeLen;
-        const vdif = vSad / planeLen;
+        const ydif = roundSignalStats6(ySad / planeLen);
+        const udif = roundSignalStats6(uSad / planeLen);
+        const vdif = roundSignalStats6(vSad / planeLen);
         const diff = Math.max(ydif, udif, vdif);
         if (diff <= duplicateDiff) duplicates.push(n);
         if (diff > freezeDiff) {
@@ -126,7 +127,7 @@ export async function scanYdifSeries(filePath, { filter, env = processEnv }) {
       else ySad += proc.sadAndCopy(chunk, pos, offset, take);
     },
     onFrame({ frame: n }) {
-      values.push(n === 0 ? 0 : ySad / planeLen);
+      values.push(n === 0 ? 0 : roundSignalStats6(ySad / planeLen));
       ySad = 0;
     },
   });
@@ -152,21 +153,34 @@ if (!isMainThread && parentPort) {
       });
     }
   });
+  parentPort.postMessage({ type: 'ready' });
 }
 
 const SELF_PATH = fileURLToPath(import.meta.url);
 const MAX_WORKERS = Math.min(4, Math.max(1, (typeof availableParallelism === 'function' ? availableParallelism() : 2) - 1));
 const IDLE_REAP_MS = 5000;
 
-const pool = [];
-const queue = [];
-let nextTaskId = 1;
-let workerDisabled = false;
-
-function runInProcess(kind, filePath, opts) {
+function defaultRunInProcess(kind, filePath, opts) {
   return kind === 'blackFreezeDup'
     ? scanBlackFreezeDup(filePath, opts)
     : scanYdifSeries(filePath, opts);
+}
+
+/** 过滤仅用于字符串/标准输入模式的 Node 启动参数，避免文件型 Worker 继承后报 ERR_INPUT_TYPE_NOT_ALLOWED。 */
+export function filterWorkerExecArgv(argv = processExecArgv) {
+  const out = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--input-type' || arg === '-e' || arg === '--eval' || arg === '-p' || arg === '--print' || arg === '-pe' || arg === '-ep') {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--input-type=') || arg.startsWith('--eval=') || arg.startsWith('--print=')) {
+      continue;
+    }
+    out.push(arg);
+  }
+  return out;
 }
 
 function reviveError(serialized) {
@@ -176,111 +190,181 @@ function reviveError(serialized) {
   return err;
 }
 
-function removeSlot(slot) {
-  if (slot.idleTimer) {
-    clearTimeout(slot.idleTimer);
-    slot.idleTimer = null;
-  }
-  const idx = pool.indexOf(slot);
-  if (idx >= 0) pool.splice(idx, 1);
-}
+/** 构造轻量媒体扫描工作线程池（导出供单测验证投递异常回收与异步启动失败回退）。 */
+export function createPlaneWorkerPool({
+  createWorker = () => new Worker(SELF_PATH, { execArgv: filterWorkerExecArgv() }),
+  runInProcess = defaultRunInProcess,
+  maxWorkers = MAX_WORKERS,
+  idleReapMs = IDLE_REAP_MS,
+  getEnv = () => processEnv,
+} = {}) {
+  const pool = [];
+  const queue = [];
+  let nextTaskId = 1;
+  let workerDisabled = false;
 
-function scheduleIdleReap(slot) {
-  if (slot.idleTimer) clearTimeout(slot.idleTimer);
-  slot.worker.unref();
-  slot.idleTimer = setTimeout(() => {
-    if (!slot.busy) {
-      removeSlot(slot);
-      slot.worker.terminate().catch(() => {});
+  function fallbackQueued() {
+    while (queue.length > 0) {
+      const task = queue.shift();
+      runInProcess(task.kind, task.filePath, task.opts).then(task.resolve, task.reject);
     }
-  }, IDLE_REAP_MS);
-  slot.idleTimer.unref();
-}
-
-function dispatchToSlot(slot, task) {
-  if (slot.idleTimer) {
-    clearTimeout(slot.idleTimer);
-    slot.idleTimer = null;
   }
-  slot.busy = true;
-  slot.current = task;
-  slot.worker.ref();
-  slot.worker.postMessage({
-    id: task.id,
-    kind: task.kind,
-    filePath: task.filePath,
-    opts: { ...task.opts, env: { ...processEnv } },
-  });
-}
 
-function drainQueue() {
-  while (queue.length > 0) {
-    let slot = pool.find((s) => !s.busy);
-    if (!slot) {
-      if (pool.length >= MAX_WORKERS) return;
-      try {
-        slot = createSlot();
-      } catch {
-        workerDisabled = true;
-        while (queue.length > 0) {
-          const task = queue.shift();
-          runInProcess(task.kind, task.filePath, task.opts).then(task.resolve, task.reject);
-        }
-        return;
+  function removeSlot(slot) {
+    if (slot.idleTimer) {
+      clearTimeout(slot.idleTimer);
+      slot.idleTimer = null;
+    }
+    const idx = pool.indexOf(slot);
+    if (idx >= 0) pool.splice(idx, 1);
+  }
+
+  function scheduleIdleReap(slot) {
+    if (slot.idleTimer) clearTimeout(slot.idleTimer);
+    slot.worker.unref();
+    slot.idleTimer = setTimeout(() => {
+      if (!slot.busy) {
+        slot.reaped = true;
+        removeSlot(slot);
+        Promise.resolve(slot.worker.terminate()).catch(() => {});
       }
-    }
-    dispatchToSlot(slot, queue.shift());
+    }, idleReapMs);
+    slot.idleTimer.unref();
   }
-}
 
-function createSlot() {
-  const worker = new Worker(SELF_PATH);
-  const slot = { worker, busy: false, current: null, idleTimer: null };
-  pool.push(slot);
-
-  const finishCurrent = (fn, arg) => {
-    const task = slot.current;
-    slot.current = null;
-    slot.busy = false;
-    if (task) fn(arg);
-  };
-
-  worker.on('message', (msg) => {
-    const task = slot.current;
-    if (!task || msg.id !== task.id) return;
-    finishCurrent(msg.ok ? task.resolve : task.reject, msg.ok ? msg.result : reviveError(msg.error));
-    if (queue.length > 0) drainQueue();
-    else scheduleIdleReap(slot);
-  });
-
-  worker.on('error', (err) => {
-    const pending = slot.current;
-    slot.current = null;
-    slot.busy = false;
-    removeSlot(slot);
-    if (pending) pending.reject(err);
-    drainQueue();
-  });
-
-  worker.on('exit', (code) => {
-    const pending = slot.current;
-    slot.current = null;
-    slot.busy = false;
-    removeSlot(slot);
-    if (pending) {
-      pending.reject(new Error(`媒体扫描工作线程异常退出 (code=${code})`));
+  function dispatchToSlot(slot, task) {
+    if (slot.idleTimer) {
+      clearTimeout(slot.idleTimer);
+      slot.idleTimer = null;
     }
-    drainQueue();
-  });
+    slot.busy = true;
+    slot.current = task;
+    slot.worker.ref();
+    try {
+      slot.worker.postMessage({
+        id: task.id,
+        kind: task.kind,
+        filePath: task.filePath,
+        opts: { ...task.opts, env: { ...(task.opts?.env ?? getEnv()) } },
+      });
+      return true;
+    } catch (error) {
+      slot.current = null;
+      slot.busy = false;
+      scheduleIdleReap(slot);
+      task.reject(error);
+      return false;
+    }
+  }
 
-  return slot;
+  function handleWorkerFailure(slot, error) {
+    if (slot.reaped) return;
+    const pending = slot.current;
+    const wasReady = slot.ready;
+    slot.current = null;
+    slot.busy = false;
+    removeSlot(slot);
+    if (!wasReady) {
+      // 工作线程在初始化完成前即异步报错或退出：禁用线程池并将当前与排队任务无感回退主线程内执行
+      workerDisabled = true;
+      if (pending) {
+        runInProcess(pending.kind, pending.filePath, pending.opts).then(pending.resolve, pending.reject);
+      }
+      fallbackQueued();
+      return;
+    }
+    if (pending) pending.reject(error);
+    drainQueue();
+  }
+
+  function drainQueue() {
+    if (workerDisabled) {
+      fallbackQueued();
+      return;
+    }
+    while (queue.length > 0) {
+      let slot = pool.find((s) => !s.busy);
+      if (!slot) {
+        if (pool.length >= maxWorkers) return;
+        try {
+          slot = createSlot();
+        } catch {
+          workerDisabled = true;
+          fallbackQueued();
+          return;
+        }
+      }
+      dispatchToSlot(slot, queue.shift());
+    }
+  }
+
+  function createSlot() {
+    const worker = createWorker();
+    const slot = { worker, busy: false, ready: false, reaped: false, current: null, idleTimer: null };
+    pool.push(slot);
+
+    worker.on('message', (msg) => {
+      slot.ready = true;
+      if (msg?.type === 'ready') return;
+      const task = slot.current;
+      if (!task || msg?.id !== task.id) return;
+      slot.current = null;
+      slot.busy = false;
+      if (msg.ok) task.resolve(msg.result);
+      else task.reject(reviveError(msg.error));
+      if (queue.length > 0) drainQueue();
+      else scheduleIdleReap(slot);
+    });
+
+    worker.on('error', (err) => {
+      handleWorkerFailure(slot, err);
+    });
+
+    worker.on('exit', (code) => {
+      handleWorkerFailure(slot, new Error(`媒体扫描工作线程异常退出 (code=${code})`));
+    });
+
+    return slot;
+  }
+
+  async function run(kind, filePath, opts) {
+    const resolvedPath = resolve(filePath);
+    if (workerDisabled) return runInProcess(kind, resolvedPath, opts);
+    return new Promise((accept, reject) => {
+      queue.push({ id: nextTaskId++, kind, filePath: resolvedPath, opts, resolve: accept, reject });
+      drainQueue();
+    });
+  }
+
+  function stats() {
+    return {
+      active: pool.length,
+      busy: pool.filter((s) => s.busy).length,
+      queued: queue.length,
+      disabled: workerDisabled,
+    };
+  }
+
+  async function terminateAll() {
+    const slots = pool.splice(0, pool.length);
+    for (const slot of slots) {
+      slot.reaped = true;
+      if (slot.idleTimer) {
+        clearTimeout(slot.idleTimer);
+        slot.idleTimer = null;
+      }
+      await Promise.resolve(slot.worker.terminate()).catch(() => {});
+    }
+  }
+
+  return { run, stats, terminateAll };
 }
+
+const defaultPool = createPlaneWorkerPool();
 
 /** 调度单遍流式 Y4M 平面扫描：主线程自动下沉工作线程池（受限环境回退主线程内执行）。 */
-export function runPlaneScan(kind, filePath, opts) {
-  if (!isMainThread || workerDisabled) return runInProcess(kind, filePath, opts);
-  return new Promise((resolve, reject) => {
-    queue.push({ id: nextTaskId++, kind, filePath, opts, resolve, reject });
-    drainQueue();
-  });
+export async function runPlaneScan(kind, filePath, opts) {
+  const resolvedPath = resolve(filePath);
+  if (!isMainThread) return defaultRunInProcess(kind, resolvedPath, opts);
+  return defaultPool.run(kind, resolvedPath, opts);
 }

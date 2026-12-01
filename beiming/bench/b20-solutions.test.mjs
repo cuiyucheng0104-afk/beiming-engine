@@ -21,7 +21,7 @@ import {
   validateSolutionFilm,
 } from './solutions/index.mjs';
 import { runFfmpegAsync } from './solutions/media.mjs';
-import { ocrSubtitleLineFromGray, resolve30_1Events } from './solutions/renderers.mjs';
+import { decode18_1Media, ocrSubtitleLineFromGray, resolve30_1Events } from './solutions/renderers.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SOLUTIONS_DIR = join(HERE, 'solutions');
@@ -456,6 +456,101 @@ test('B20-7 基础谓词统一口径：renderers.mjs 正确剥离比较单位、
     { eventFrames: { cue_a: 200 }, audioOnsetFrames: [200] },
   );
   assert.equal(outScopeOnset.pass, false, 'onset 落在作用域外必须判失败');
+});
+
+test('B20-8 18-1 并发解码生命周期：字幕扫描先失败无未处理拒绝，音频/灰度先失败等扫描结束后再释放字幕句柄', async () => {
+  const question = loadSolutionSpec('18-1').question;
+  const lagArgs = question.scoring.find((s) => s.args.maxSubtitleLagSec !== undefined).args;
+  const paletteArgs = question.scoring.find((s) => s.metric === 'color.palette').args;
+  const probe = { width: 160, height: 100, fps: 24, fpsFraction: '24/1', frames: 24, audio: true };
+  const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const unhandled = [];
+  const onUnhandled = (reason) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    // 1) 字幕扫描先失败，音频与灰度解码后结束：不得触发 unhandledRejection，最终抛出扫描错并释放字幕句柄
+    let disposedA = false;
+    await assert.rejects(() => decode18_1Media({
+      deliverablePath: 'fake-a.mp4',
+      probe,
+      specPromise: Promise.resolve({ details: { frameRate: '24/1' } }),
+      question,
+      lagArgs,
+      paletteArgs,
+      deps: {
+        buildSubs: () => ({
+          subsHandle: {
+            object: { table: [{ startFrame: 0, endFrame: 24, text: 'hello' }] },
+            meta: () => ({ texts: [] }),
+            dispose: () => { disposedA = true; },
+          },
+        }),
+        scanCroppedGrayFrames: async () => {
+          await delay(5);
+          throw new Error('scan failed early');
+        },
+        decodeAudioMono48k: async () => {
+          await delay(60);
+          return new Float32Array(0);
+        },
+        decodeAllFramesGray: async () => {
+          await delay(60);
+          return [];
+        },
+        decodeSelectedFramesRgb: async () => new Map(),
+      },
+    }), /scan failed early/);
+    await delay(20);
+    assert.equal(disposedA, true, '字幕句柄应在扫描失败后释放');
+    assert.deepEqual(unhandled, [], '扫描先失败时不得触发 unhandledRejection');
+
+    // 2) 音频/灰度解码先失败而字幕扫描仍在回调中：必须等扫描彻底结束后再调用 subsHandle.dispose()
+    const events = [];
+    let disposedB = false;
+    let metaAfterDispose = false;
+    await assert.rejects(() => decode18_1Media({
+      deliverablePath: 'fake-b.mp4',
+      probe,
+      specPromise: Promise.resolve({ details: { frameRate: '24/1' } }),
+      question,
+      lagArgs,
+      paletteArgs,
+      deps: {
+        buildSubs: () => ({
+          subsHandle: {
+            object: { table: [{ startFrame: 0, endFrame: 24, text: 'hello' }] },
+            meta: (f) => {
+              if (disposedB) metaAfterDispose = true;
+              events.push(`meta:${f}`);
+              return { texts: [] };
+            },
+            dispose: () => {
+              disposedB = true;
+              events.push('dispose');
+            },
+          },
+        }),
+        scanCroppedGrayFrames: async (_p, crop, onFrame) => {
+          await delay(50);
+          onFrame(0, Buffer.alloc(crop.width * crop.height, 245));
+          events.push('scan-done');
+        },
+        decodeAudioMono48k: async () => new Float32Array(0),
+        decodeAllFramesGray: async () => {
+          await delay(5);
+          throw new Error('gray decode failed early');
+        },
+        decodeSelectedFramesRgb: async () => new Map(),
+      },
+    }), /gray decode failed early/);
+    assert.equal(disposedB, true, '字幕句柄最终应被释放');
+    assert.equal(metaAfterDispose, false, '不得在 subsHandle.dispose() 之后仍回调 subsHandle.meta()');
+    assert.deepEqual(events, ['meta:0', 'scan-done', 'dispose']);
+    assert.deepEqual(unhandled, [], '音频/灰度先失败时同样不得触发 unhandledRejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
 });
 
 

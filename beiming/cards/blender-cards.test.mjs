@@ -192,7 +192,7 @@ describe('Blender 实跑 film-min 的 s01', { concurrency: false }, () => {
           assert.deepEqual(judged(meta), CLEAN, `第 ${f} 帧的元数据`);
           assert.deepEqual([meta.film, meta.shot, meta.frame, meta.shotFrame, meta.seed, meta.size, meta.colorRef], [FILM.id, 's01', f, f, S01.seed, [960, 540], 'scene']);
           assert.deepEqual([meta.source.renderer, meta.source.host, meta.source.version, meta.source.tier, meta.source.samples, meta.camera.shutterAngleDeg], ['blender', 'cycles', version, 'draft', S01.tiers.draft.samples, 180]);
-          if (src.device.backend !== 'CPU') assert.equal(meta.source.denoise, 'oidn-gpu');
+          if (src.device.backend !== 'CPU') assert.equal(meta.source.denoise, src.device.oidnGpu ? 'oidn-gpu' : 'oidn-cpu');
           assert.deepEqual(Object.keys(layers).sort(), ['color', 'depth', 'normal', 'objectId']);
           const color = await readLayer(env('draft').workspace, layers.color, 'f32'), depth = await readLayer(env('draft').workspace, layers.depth, 'f32');
           const ids = await readLayer(env('draft').workspace, layers.objectId, 'u32'), normal = await readLayer(env('draft').workspace, layers.normal, 'f32');

@@ -1,13 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { layoutEdges, pixelBbox, colorPalette, motionZoomPan, loopClosurePsnr,
   deliverSpec, audioLoudness, BLACK_FREEZE_DUP_DEFAULTS, blackFreezeDup, cutYdif, cutScene } from './index.mjs';
-import { createPlaneWorkspace, createStreamingPlaneProcessor } from './plane-ops.mjs';
-import { readSignalFrames } from './video-audio.mjs';
+import { EventEmitter } from 'node:events';
+import { createPlaneWorkspace, createStreamingPlaneProcessor, roundSignalStats6 } from './plane-ops.mjs';
+import { createPlaneWorkerPool, filterWorkerExecArgv } from './plane-worker.mjs';
+import { readSignalFrames, readYdifSeries } from './video-audio.mjs';
+import { evaluateAssertion } from '../../verify/predicates.mjs';
 
 function frame(width, height, pixel) {
   const rgba = new Uint8Array(width * height * 4);
@@ -319,4 +323,273 @@ test('blackFreezeDup 与 cutYdif 的流式 Y4M/SIMD 实现与 FFmpeg signalstats
     assert.deepEqual(fastCuts.value, refCropCuts);
   } finally { rmSync(dir, { recursive: true, force: true }); }
   assert.equal(existsSync(dir), false);
+});
+
+async function buildLosslessYuv444Mp4(file, width, height, fps, writeFrames) {
+  const args = [
+    '-nostdin', '-hide_banner', '-v', 'error', '-y',
+    '-f', 'rawvideo', '-pix_fmt', 'yuv444p', '-s', `${width}x${height}`, '-r', String(fps), '-i', 'pipe:0',
+    '-c:v', 'libx264', '-qp', '0', '-preset', 'ultrafast', '-pix_fmt', 'yuv444p',
+    '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709', '-color_range', 'tv',
+    file,
+  ];
+  const child = spawn('ffmpeg', args, { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', (c) => { stderr += c; });
+  const closed = new Promise((accept, reject) => {
+    child.once('error', reject);
+    child.once('close', (code) => {
+      if (code === 0) accept();
+      else reject(new Error(`ffmpeg exit ${code}: ${stderr}`));
+    });
+  });
+  const push = (buf) => (child.stdin.write(buf)
+    ? null
+    : new Promise((accept, reject) => {
+      const cleanup = () => { child.stdin.off('drain', onDrain); child.stdin.off('error', onErr); };
+      const onDrain = () => { cleanup(); accept(); };
+      const onErr = (err) => { cleanup(); reject(err); };
+      child.stdin.once('drain', onDrain);
+      child.stdin.once('error', onErr);
+    }));
+  try {
+    await writeFrames(push);
+    child.stdin.end();
+    await closed;
+  } catch (err) {
+    if (child.exitCode === null) child.kill();
+    throw err;
+  }
+}
+
+function makeYuv444Frame(width, height, yBase, deltaPixels = 0, deltaStep = 1) {
+  const plane = width * height;
+  const buf = Buffer.allocUnsafe(plane * 3);
+  buf.fill(yBase, 0, plane);
+  buf.fill(128, plane, plane * 3);
+  for (let i = 0; i < deltaPixels; i++) buf[i] = yBase + deltaStep;
+  return buf;
+}
+
+test('帧差复现 signalstats 六位有效数字 %g（含偶数舍入中点）且 1080p 交付硬门不翻转', async t => {
+  if (!hasFfmpeg()) return t.skip('环境缺少音视频工具');
+  const dir = mkdtempSync(join(tmpdir(), 'observe-g6-gate-'));
+  try {
+    // 1) 精确舍入中点：32x16（512 像素）下 SAD=1/3/5 对应 1/512=0.001953125、3/512=0.005859375、5/512=0.009765625
+    const midFile = join(dir, 'midpoints.mp4');
+    await buildLosslessYuv444Mp4(midFile, 32, 16, 24, async (push) => {
+      const seq = [
+        makeYuv444Frame(32, 16, 128, 0),
+        makeYuv444Frame(32, 16, 128, 1, 1),   // |1 - 0| = 1 -> 0.00195312
+        makeYuv444Frame(32, 16, 128, 4, 1),   // |4 - 1| = 3 -> 0.00585938
+        makeYuv444Frame(32, 16, 128, 9, 1),   // |9 - 4| = 5 -> 0.00976562
+      ];
+      for (const f of seq) { const w = push(f); if (w) await w; }
+    });
+    const refMid = [];
+    await readSignalFrames(midFile, 'format=yuv444p,signalstats', (_n, tags) => {
+      refMid.push(tags.get('lavfi.signalstats.YDIF'));
+    });
+    const gotMid = await readYdifSeries(midFile);
+    assert.deepEqual(refMid, [0, 0.00195312, 0.00585938, 0.00976562]);
+    assert.deepEqual(gotMid, refMid);
+
+    // 2) 1080p 24fps 12 帧冻结边界：SAD = 311041 -> 0.150000482...，旧版 %g 读作 0.15，触发未声明半秒冻结（delivery fail）
+    const freezeFile = join(dir, 'freeze-1080p-boundary.mp4');
+    const base1080 = makeYuv444Frame(1920, 1080, 128, 0);
+    const nudged1080 = makeYuv444Frame(1920, 1080, 128, 311041, 1);
+    await buildLosslessYuv444Mp4(freezeFile, 1920, 1080, 24, async (push) => {
+      for (let i = 0; i < 12; i++) {
+        const w = push(i % 2 === 0 ? base1080 : nudged1080);
+        if (w) await w;
+      }
+    });
+    const freezeStats = await blackFreezeDup(freezeFile);
+    assert.deepEqual(freezeStats.details.freezes, [[0, 11]]);
+    const freezeFilm = { output: { size: [1920, 1080], fps: '24/1', frames: 12 }, shots: [{ id: 's01', in: 0, out: 12 }] };
+    const deliveryVerdict = evaluateAssertion('delivery(output)', freezeFilm, {
+      output: { size: [1920, 1080], fps: '24/1', frames: 12, colorTag: 'bt709' },
+      blackFrames: freezeStats.details.black,
+      freezes: freezeStats.details.freezes.map(([a, b]) => ({ in: a, out: b + 1 })),
+    });
+    assert.equal(deliveryVerdict.status, 'fail');
+    assert.equal(deliveryVerdict.counterexampleFrame, 0);
+
+    // 3) 1080p 24fps 切点边界：SAD = 49766401 -> 24.000000482...，旧版 %g 读作 24，不误报切点（no_cut @ all pass）
+    const cutFile = join(dir, 'cut-1080p-boundary.mp4');
+    const step24Plus1 = makeYuv444Frame(1920, 1080, 152, 1, 1); // 2073599 * 24 + 1 * 25 = 49766401
+    await buildLosslessYuv444Mp4(cutFile, 1920, 1080, 24, async (push) => {
+      const seq = [base1080, step24Plus1, base1080, base1080];
+      for (const f of seq) { const w = push(f); if (w) await w; }
+    });
+    const cutBfd = await blackFreezeDup(cutFile, { cutThreshold: 24 });
+    const cutOnly = await cutYdif(cutFile, 24);
+    assert.deepEqual(cutBfd.details.cuts, []);
+    assert.deepEqual(cutOnly.value, []);
+    const cutFilm = { output: { size: [1920, 1080], fps: '24/1', frames: 4 }, shots: [{ id: 's01', in: 0, out: 4 }] };
+    const noCutFromBfd = evaluateAssertion('no_cut @ all', cutFilm, { cuts: cutBfd.details.cuts });
+    const noCutFromYdif = evaluateAssertion('no_cut @ all', cutFilm, { cuts: cutOnly.value });
+    assert.equal(noCutFromBfd.status, 'pass');
+    assert.equal(noCutFromYdif.status, 'pass');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  assert.equal(existsSync(dir), false);
+});
+
+test('plane-worker 入口：非法路径类型在入队前拒绝且不阻塞 Node 自然退出', () => {
+  const indexUrl = pathToFileURL(join(import.meta.dirname, 'index.mjs')).href;
+  const script = `
+    import(${JSON.stringify(indexUrl)}).then(async ({ blackFreezeDup }) => {
+      let caught = null;
+      try { await blackFreezeDup(() => {}); } catch (err) { caught = err; }
+      if (!caught || caught.name !== 'TypeError') {
+        console.error('unexpected:', caught);
+        process.exit(2);
+      }
+    });
+  `;
+  const res = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+  assert.equal(res.error, undefined, `子进程不应超时卡死: ${res.error?.message}`);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+});
+
+test('plane-worker 入口：node --input-type=module -e 调用量测正常执行不报 ERR_INPUT_TYPE_NOT_ALLOWED', async t => {
+  if (!hasFfmpeg()) return t.skip('环境缺少音视频工具');
+  const dir = mkdtempSync(join(tmpdir(), 'observe-input-type-'));
+  try {
+    const file = join(dir, 'sample.mp4');
+    buildLosslessMp4(file, ['color=black:s=64x48:r=24:d=0.25'], '[0:v]null');
+    const indexUrl = pathToFileURL(join(import.meta.dirname, 'index.mjs')).href;
+    const script = `
+      import { blackFreezeDup, cutYdif } from ${JSON.stringify(indexUrl)};
+      const bfd = await blackFreezeDup(${JSON.stringify(file)}, { cutThreshold: 24 });
+      const cut = await cutYdif(${JSON.stringify(file)}, 24);
+      console.log(JSON.stringify({ black: bfd.value.blackFrames, freezes: bfd.details.freezes, cuts: cut.value }));
+    `;
+    const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+      timeout: 15000,
+      windowsHide: true,
+    });
+    assert.equal(res.error, undefined, res.error?.message);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const out = JSON.parse(res.stdout.trim());
+    assert.deepEqual(out, { black: 6, freezes: [[0, 5]], cuts: [] });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  assert.equal(existsSync(dir), false);
+});
+
+test('roundSignalStats6 与 filterWorkerExecArgv 精确处理舍入中点与启动参数过滤', () => {
+  assert.ok(Object.is(roundSignalStats6(0), 0));
+  assert.ok(Object.is(roundSignalStats6(-0), 0));
+  assert.equal(roundSignalStats6(1 / 512), 0.00195312);
+  assert.equal(roundSignalStats6(3 / 512), 0.00585938);
+  assert.equal(roundSignalStats6(5 / 512), 0.00976562);
+  assert.equal(roundSignalStats6(311041 / 2073600), 0.15);
+  assert.equal(roundSignalStats6(311042 / 2073600), 0.150001);
+  assert.equal(roundSignalStats6(49766401 / 2073600), 24);
+  assert.equal(roundSignalStats6(49766503 / 2073600), 24);
+  assert.equal(roundSignalStats6(49766504 / 2073600), 24.0001);
+  assert.equal(roundSignalStats6(9999995 / 1000000), 10);
+  assert.equal(roundSignalStats6(1 / 2073600), 4.82253e-7);
+
+  assert.deepEqual(
+    filterWorkerExecArgv(['--max-old-space-size=4096', '--input-type=module', '-e', 'console.log(1)', '--conditions=development']),
+    ['--max-old-space-size=4096', '--conditions=development'],
+  );
+  assert.deepEqual(
+    filterWorkerExecArgv(['--input-type', 'commonjs', '--eval=1+1', '-p', '2', '--print=3', '--trace-warnings']),
+    ['--trace-warnings'],
+  );
+});
+
+test('plane-worker 线程池：postMessage 抛错立即回收忙槽位并 unref，后续任务正常复用', async () => {
+  class MockWorker extends EventEmitter {
+    constructor() {
+      super();
+      this.refCount = 0;
+      this.unrefCount = 0;
+      this.terminated = false;
+      queueMicrotask(() => this.emit('message', { type: 'ready' }));
+    }
+    ref() { this.refCount += 1; }
+    unref() { this.unrefCount += 1; }
+    terminate() { this.terminated = true; return Promise.resolve(0); }
+    postMessage(msg) {
+      if (msg.opts?.bad) throw new DOMException('cannot clone', 'DataCloneError');
+      queueMicrotask(() => this.emit('message', { id: msg.id, ok: true, result: { echoed: msg.filePath } }));
+    }
+  }
+  const created = [];
+  const pool = createPlaneWorkerPool({
+    createWorker: () => {
+      const w = new MockWorker();
+      created.push(w);
+      return w;
+    },
+    runInProcess: async () => { throw new Error('should not fallback'); },
+    maxWorkers: 1,
+    idleReapMs: 5000,
+  });
+  try {
+    // 非字符串路径在入队前即报 TypeError，不创建任何 worker
+    await assert.rejects(() => pool.run('blackFreezeDup', () => {}, {}), { name: 'TypeError' });
+    assert.equal(created.length, 0);
+
+    // 不可克隆的 opts 在 postMessage 抛 DataCloneError，槽位立即释放且调用 unref()
+    await assert.rejects(() => pool.run('blackFreezeDup', 'demo.mp4', { bad: true }), { name: 'DataCloneError' });
+    assert.equal(created.length, 1);
+    assert.deepEqual(pool.stats(), { active: 1, busy: 0, queued: 0, disabled: false });
+    assert.equal(created[0].unrefCount, 1);
+
+    // 后续合法任务直接复用已回收的同一槽位
+    const ok = await pool.run('blackFreezeDup', 'good.mp4', {});
+    assert.ok(ok.echoed.endsWith('good.mp4'));
+    assert.equal(created.length, 1);
+    assert.deepEqual(pool.stats(), { active: 1, busy: 0, queued: 0, disabled: false });
+  } finally {
+    await pool.terminateAll();
+  }
+});
+
+test('plane-worker 线程池：Worker 异步启动失败（error 或 exit）无感回退进程内执行', async () => {
+  for (const mode of ['error', 'exit']) {
+    const inProcCalls = [];
+    class FailingStartWorker extends EventEmitter {
+      ref() {}
+      unref() {}
+      terminate() { return Promise.resolve(0); }
+      postMessage() {
+        queueMicrotask(() => {
+          this.emit('online');
+          if (mode === 'error') {
+            this.emit('error', Object.assign(new Error('boot boom'), { code: 'ERR_INPUT_TYPE_NOT_ALLOWED' }));
+            this.emit('exit', 1);
+          } else {
+            this.emit('exit', 1);
+          }
+        });
+      }
+    }
+    const pool = createPlaneWorkerPool({
+      createWorker: () => new FailingStartWorker(),
+      runInProcess: async (kind, filePath) => {
+        inProcCalls.push({ kind, filePath });
+        return { fallback: true, kind, filePath };
+      },
+      maxWorkers: 1,
+      idleReapMs: 5000,
+    });
+    const [r1, r2] = await Promise.all([
+      pool.run('blackFreezeDup', 'a.mp4', {}),
+      pool.run('ydifSeries', 'b.mp4', {}),
+    ]);
+    assert.equal(r1.fallback, true);
+    assert.equal(r2.fallback, true);
+    assert.equal(inProcCalls.length, 2);
+    assert.equal(pool.stats().disabled, true);
+    // 后续调用直接走进程内回退，不再创建 Worker
+    const r3 = await pool.run('blackFreezeDup', 'c.mp4', {});
+    assert.equal(r3.fallback, true);
+    assert.equal(inProcCalls.length, 3);
+  }
 });

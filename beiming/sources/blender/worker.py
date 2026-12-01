@@ -124,7 +124,7 @@ def rigid(matrix_world):
 
 
 def op_hello(_job):
-    return {'version': bpy.app.version_string.split(' ')[0], **DEVICE}
+    return {'version': bpy.app.version_string.split(' ')[0], **DEVICE, 'oidnGpu': bool(oidn_on_gpu())}
 
 
 def uncrop(r):
