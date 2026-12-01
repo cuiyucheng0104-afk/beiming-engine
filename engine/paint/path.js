@@ -84,6 +84,9 @@ export function toPath2D(cmds, p = new Path2D()) {
 }
 
 export function samplePath(cmds, step = 3) {
+  if (!(typeof step === 'number' && Number.isFinite(step) && step > 0)) {
+    throw new TypeError(`samplePath：step 必须是有限正数，收到 ${JSON.stringify(step)}`);
+  }
   const polys = []; let cur = null, x = 0, y = 0, sx = 0, sy = 0;
   for (const c of cmds) {
     if (c[0] === 'M') { cur = [[c[1], c[2]]]; polys.push(cur); x = sx = c[1]; y = sy = c[2]; continue; }
@@ -111,7 +114,7 @@ export function samplePath(cmds, step = 3) {
   return polys;
 }
 
-export const polyPath = pts => [['M', pts[0][0], pts[0][1]], ...pts.slice(1).map(p => ['L', p[0], p[1]]), ['Z']];
+export const polyPath = pts => (!pts || !pts.length ? [] : [['M', pts[0][0], pts[0][1]], ...pts.slice(1).map(p => ['L', p[0], p[1]]), ['Z']]);
 
 export function smoothClosed(pts, p = new Path2D()) {
   const n = pts.length; if (n < 3) return p;

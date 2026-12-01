@@ -17,10 +17,15 @@ function list(x, name, min = 1) {
   for (let i = 0; i < x.length; i++) need(Object.hasOwn(x, i), `${name}[${i}]: 缺少观测`);
   return x;
 }
+function gcd(a, b) {
+  while (b !== 0) { const t = a % b; a = b; b = t; }
+  return a;
+}
 function rate(fps) {
   need(typeof fps === 'string' && /^[1-9]\d*\/[1-9]\d*$/.test(fps), 'fps: 需要正有理数，如 24000/1001');
   const parts = fps.split('/').map(Number);
   need(parts.every(posInt), 'fps: 分子与分母必须是安全整数');
+  need(gcd(parts[0], parts[1]) === 1, 'fps: 分子与分母必须互质');
   return parts;
 }
 
@@ -189,6 +194,10 @@ function baseline({ baselineMachine, baselinePlatform, baselinePath, approvedRef
 
 const exitCodes = new Map(errors.prefixes.map(({ prefix, exitCode }) => [prefix, exitCode]));
 const registeredCodes = new Set(errors.codes.map(({ code }) => code));
+const outputKind = /^[a-z][a-z0-9-]*$/;
+const diagnosticLayers = new Set(['L1', 'L2', 'L3', 'L4', 'L5']);
+const diagnosticSeverities = new Set(['error', 'warning']);
+const nextVerb = /^(?:GET|POST|PUT|DELETE) \/v1\/\S+$/;
 function envelope(e, name) {
   need(record(e) && e.format === 'envelope/0.1', `${name}: 需要 envelope/0.1 信封`);
   need(nat(e.exitCode) && e.ok === (e.exitCode === 0), `${name}: ok 与 exitCode 不一致`);
@@ -200,10 +209,16 @@ function envelope(e, name) {
     need(!Object.hasOwn(e.error, 'hint') || text(e.error.hint), `${name}: 错误提示格式无效`);
   }
   need(record(e.data), `${name}: data 必须是对象`);
-  need(record(e.cost) && nat(e.cost.tokens) && [e.cost.gpuSeconds, e.cost.wallMs].every((v) => finite(v) && v >= 0), `${name}: token 数、GPU 秒数或墙钟毫秒数无效`);
-  for (const o of list(e.outputs, `${name}.outputs`, 0)) need(record(o) && text(o.kind) && text(o.url) && (!Object.hasOwn(o, 'sha256') || digest(o.sha256)), `${name}: 产物引用无效`);
-  for (const d of list(e.diagnostics, `${name}.diagnostics`, 0)) need(record(d) && registeredCodes.has(d.code) && text(d.message), `${name}: 诊断记录无效`);
-  for (const a of list(e.next, `${name}.next`, 0)) need(record(a) && text(a.verb) && text(a.why), `${name}: 下一步动作无效`);
+  need(record(e.cost) && nat(e.cost.tokens) && finite(e.cost.gpuSeconds) && e.cost.gpuSeconds >= 0 && nat(e.cost.wallMs), `${name}: token 数、GPU 秒数或墙钟毫秒数无效`);
+  for (const o of list(e.outputs, `${name}.outputs`, 0)) {
+    need(record(o) && typeof o.kind === 'string' && outputKind.test(o.kind) && text(o.url) && (!Object.hasOwn(o, 'sha256') || digest(o.sha256)), `${name}: 产物引用无效`);
+  }
+  for (const d of list(e.diagnostics, `${name}.diagnostics`, 0)) {
+    need(record(d) && registeredCodes.has(d.code) && diagnosticLayers.has(d.layer) && diagnosticSeverities.has(d.severity) && text(d.message) && (!Object.hasOwn(d, 'value') || d.value !== null), `${name}: 诊断记录无效`);
+  }
+  for (const a of list(e.next, `${name}.next`, 0)) {
+    need(record(a) && typeof a.verb === 'string' && nextVerb.test(a.verb) && (!Object.hasOwn(a, 'why') || text(a.why)), `${name}: 下一步动作无效`);
+  }
 }
 function uniformEnvelope({ cli, http, processExitCode }) {
   envelope(cli, 'cli');

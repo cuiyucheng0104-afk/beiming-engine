@@ -34,3 +34,12 @@ test('meetsGate：PSNR 够且大差像素少 → 通过；否则写明原因', (
   const big = meetsGate({ pixels: 1000, bigPixels: 5, psnr: 60 });
   assert.equal(big.ok, false); assert.match(big.reasons[0], /差 5 级以上的像素占 0\.500%/);
 });
+
+test('diffRgba 与 meetsGate：拒绝 0/负/非整数画幅，NaN 或零像素统计不得静默通过质量门', () => {
+  assert.throws(() => diffRgba(new Uint8Array(0), new Uint8Array(0), { width: 0, height: 0 }), RangeError);
+  assert.throws(() => diffRgba(new Uint8Array(4), new Uint8Array(4), { width: -1, height: -1 }), RangeError);
+  assert.throws(() => diffRgba(new Uint8Array(12), new Uint8Array(12), { width: 1.5, height: 2 }), RangeError);
+  assert.equal(meetsGate({ pixels: 0, bigPixels: 0, psnr: NaN }).ok, false);
+  assert.equal(meetsGate({ pixels: 100, bigPixels: 0, psnr: NaN }).ok, false);
+  assert.equal(meetsGate({ pixels: 100, bigPixels: NaN, psnr: 60 }).ok, false);
+});

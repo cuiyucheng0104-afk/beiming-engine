@@ -7,6 +7,9 @@
 export const BIG_DELTA = 5;
 
 export function diffRgba(a, b, { width, height }) {
+  if (!(Number.isInteger(width) && width > 0 && Number.isInteger(height) && height > 0)) {
+    throw new RangeError(`画幅宽高必须是正整数，收到 ${width}×${height}`);
+  }
   const pixels = width * height;
   if (a.length !== pixels * 4 || b.length !== pixels * 4) {
     throw new RangeError(`像素字节数应为 ${pixels * 4}（${width}×${height}×4），收到 ${a.length} 与 ${b.length}`);
@@ -23,8 +26,19 @@ export function diffRgba(a, b, { width, height }) {
 
 export function meetsGate(stats, { minPsnr = 50, maxBigFraction = 0.001 } = {}) {
   const reasons = [];
-  if (stats.psnr < minPsnr) reasons.push(`PSNR ${stats.psnr.toFixed(1)} dB 低于 ${minPsnr} dB`);
-  const frac = stats.bigPixels / stats.pixels;
-  if (frac > maxBigFraction) reasons.push(`差 ${BIG_DELTA} 级以上的像素占 ${(frac * 100).toFixed(3)}%，超过 ${(maxBigFraction * 100).toFixed(3)}%`);
+  if (!(typeof stats?.pixels === 'number' && Number.isFinite(stats.pixels) && stats.pixels > 0)) {
+    reasons.push(`总像素数无效（${stats?.pixels}）`);
+  }
+  if (!(typeof stats?.psnr === 'number' && stats.psnr >= minPsnr)) {
+    const shown = typeof stats?.psnr === 'number' && !Number.isNaN(stats.psnr) ? stats.psnr.toFixed(1) : String(stats?.psnr);
+    reasons.push(`PSNR ${shown} dB 低于 ${minPsnr} dB`);
+  }
+  if (typeof stats?.pixels === 'number' && stats.pixels > 0) {
+    const frac = stats.bigPixels / stats.pixels;
+    if (!(Number.isFinite(frac) && frac >= 0 && frac <= maxBigFraction)) {
+      const pct = Number.isFinite(frac) ? `${(frac * 100).toFixed(3)}%` : String(frac);
+      reasons.push(`差 ${BIG_DELTA} 级以上的像素占 ${pct}，超过 ${(maxBigFraction * 100).toFixed(3)}%`);
+    }
+  }
   return { ok: reasons.length === 0, reasons };
 }

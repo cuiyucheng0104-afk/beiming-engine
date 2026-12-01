@@ -68,10 +68,12 @@ export function createGpuTimer(device, { capacity = 128 } = {}) {
     zero: label => zeroLabels.push(String(label)),
     end: () => write(null),
     async read() {
-      const n = labels.length;
+      const done = labels;
+      labels = [];
+      const n = done.length;
       const withZeros = result => {
-        const done = zeroLabels; zeroLabels = [];
-        for (const label of done) if (!result.spans.some(s => s.label === label)) result.spans.push({ label, ms: 0 });
+        const z = zeroLabels; zeroLabels = [];
+        for (const label of z) if (!result.spans.some(s => s.label === label)) result.spans.push({ label, ms: 0 });
         return result;
       };
       if (!n) return withZeros({ spans: [], totalMs: 0, clamped: 0 });
@@ -80,9 +82,12 @@ export function createGpuTimer(device, { capacity = 128 } = {}) {
       enc.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, n * 8);
       device.queue.submit([enc.finish()]);
       await readBuf.mapAsync(GPUMapMode.READ, 0, n * 8);
-      const ticks = [...new BigUint64Array(readBuf.getMappedRange(0, n * 8).slice(0))];
-      readBuf.unmap();
-      const done = labels; labels = [];
+      let ticks;
+      try {
+        ticks = [...new BigUint64Array(readBuf.getMappedRange(0, n * 8).slice(0))];
+      } finally {
+        readBuf.unmap();
+      }
       return withZeros(spansFrom(done, ticks));
     },
     dispose() { marker.destroy(); querySet.destroy(); resolveBuf.destroy(); readBuf.destroy(); },

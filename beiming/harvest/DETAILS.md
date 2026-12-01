@@ -7,7 +7,7 @@
 | `kind` | 输入 | 判成同一样的条件 |
 |---|---|---|
 | `module` | `nativeModules[]` 的 `sourceCode` 或模块描述。镜头 `shotPredicatesPassed: true`；`belongsToCard` 和 `cards-data` 模式不收此类。 | 去空白和注释的源码 SHA-256 相同，或入口签名相同、共有参数名数 ≥ 较大参数集合的 80%。 |
-| `check` | `passedExtraPredicates[]`、`reviewSuggestedPredicates[]` 中的断言；检查登记表，按 `filmType` 写 `targetTemplate`。 | 按谓词登记表绑定参数后比较；命名实参的顺序和数值阈值不影响结果，目标不同或比较方向不同则不同。 |
+| `check` | `passedExtraPredicates[]`、`reviewSuggestedPredicates[]` 中的断言；检查登记表，按 `filmType` 写 `targetTemplate`。 | 按谓词登记表绑定参数后比较；命名实参的顺序和数值阈值不影响结果，目标模板（`targetTemplate`）、断言范围（`@`，省略等价于 `@ all`）、目标参数或比较方向任一不同则不同。 |
 | `prior` | `cardParamReadbacks[]` 的 `cardId, paramName, value, unit, readback`；`sceneScale, fps, viewTransform` 可由行或片子提供。 | 同卡、同参数。记录保留设置值和读回量，不能把设置值充当量测；缺证据、单位、上下文或有私有内容都不收。 |
 | `pitfall` | `reworkRecords[]` 的 `code` 或 `category`，可带 `filmId, checkTarget, fixHint`。默认两条记录才起草；`options.minOccurrences` 可覆盖。 | `errorCode` 或 `ruleId` 任一相同。`occurrences` 是故障次数，队列的 `usedCount` 则数不同的片。 |
 
@@ -39,4 +39,4 @@ if (result.ok) {
 }
 ```
 
-`createPromotionProposal(item, { asOf })` 可独立检查复用门槛。`promoteCandidateCard` 不带 `queue` 是纯预检；带 `queue`（或直接 `queue.promote`）才提交状态变化。队列按自己的待审条目重新核验片号、写片会话和单位，不接受调用方改写的提案作为证据。三道门的布尔值和宿主环境应来自独立代理完成的实际试跑，不从候选草稿推断。未满两片返回 `harvest.insufficient-reuse`，写片会话自己晋升返回 `harvest.independent-agent-required`；缺证据返回 `harvest.missing-evidence` 和逐项 `missing`。正式卡契约未通过返回 `harvest.invalid-card` 及 `validateCard` 的诊断。失败不改变待审和看板；成功移除候选标记、写入带 `asOf` 的 `reproduced` 状态，只计一次晋升。
+`createPromotionProposal(item, { asOf })` 可独立检查复用门槛。`promoteCandidateCard` 不带 `queue` 是纯预检；带 `queue`（或直接 `queue.promote`）才提交状态变化。队列按自己的待审条目重新核验片号、写片会话和单位，不接受调用方改写的提案作为证据。写片或复用片省略/空白 `authorSessionId` 时会保留缺失占位（`null`）并阻止晋升。三道门的布尔值和宿主环境应来自独立代理完成的实际试跑，不从候选草稿推断。未满两片返回 `harvest.insufficient-reuse`，写片会话自己晋升或缺少任一片作者会话返回 `harvest.independent-agent-required`，畸形或与待审条目不匹配的提案返回 `harvest.proposal-mismatch`；缺证据返回 `harvest.missing-evidence` 和逐项 `missing`。正式卡契约未通过返回 `harvest.invalid-card` 及 `validateCard` 的诊断。失败不改变待审和看板；成功移除候选标记、写入带 `asOf` 的 `reproduced` 状态，只计一次晋升。

@@ -1,7 +1,7 @@
 // 光追分层风格化自测页：?test=rt_look&dir=out/rt/kun&frame=0
 // 读 dir 里一帧的分层图（颜色、深度、物体编号、法线 + meta.json），经 engine/look/layers.js 画成北冥画风。
 // 可选参数：&view=color|ids|edge|toon|final（默认 final）  &split=1（左半原始光追、右半风格化）
-//   &lw=3.2（线宽）  &bands=3（色阶档数）  &kr=3（Kuwahara 半径）  &ps=0.1（纸纹强度）  &dt=0.03&nt=0.5（折痕 / 法线阈值）  &t=0（墨线抖动时刻）
+//   &lw=2.4（线宽）  &bands=3（色阶档数）  &kr=3（Kuwahara 半径）  &ps=0.1（纸纹强度）  &dt=0.03&nt=0.5（折痕 / 法线阈值）  &t=0（墨线抖动时刻）
 import * as THREE from 'three';
 import { createLayerLook, loadLayers } from '../engine/look/layers.js';
 

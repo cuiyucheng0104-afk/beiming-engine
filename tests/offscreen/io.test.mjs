@@ -103,6 +103,37 @@ test('decodeRgbaPng 与 tools/plates/png.mjs 逐字节一致，坏文件抛错',
   await assert.rejects(() => decodeRgbaPng(new Uint8Array([1, 2, 3])), /不是 PNG/);
 });
 
+test('decodeRgbaPng / decodeLayerPng：拒绝 0 宽高 PNG、16 位索引色 PNG 及越界调色板索引', async () => {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const mkChunk = (type, data) => {
+    const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
+    return Buffer.concat([len, Buffer.from(type, 'latin1'), data, Buffer.alloc(4)]);
+  };
+  const makeRawPng = ({ width, height, depth, colorType, plte = null, raw }) => {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = depth; ihdr[9] = colorType;
+    const parts = [sig, mkChunk('IHDR', ihdr)];
+    if (plte) parts.push(mkChunk('PLTE', plte));
+    parts.push(mkChunk('IDAT', zlib.deflateSync(raw)), mkChunk('IEND', Buffer.alloc(0)));
+    return Buffer.concat(parts);
+  };
+
+  // 1. 0 宽高 PNG
+  const zeroPng = makeRawPng({ width: 0, height: 1, depth: 8, colorType: 6, raw: Buffer.from([0]) });
+  assert.throws(() => decodeRgbaPngSync(zeroPng), /宽高/);
+  assert.throws(() => decodeLayerPngSync(zeroPng), /宽高/);
+
+  // 2. 16 位索引色 PNG（PNG 规范不允许 colorType=3 且 depth=16）
+  const idx16 = makeRawPng({ width: 1, height: 1, depth: 16, colorType: 3, plte: Buffer.from([10, 20, 30]), raw: Buffer.from([0, 0, 0]) });
+  assert.throws(() => decodeRgbaPngSync(idx16), /索引色|位深/);
+
+  // 3. 索引色 PNG 调色板索引越界
+  const oobPlte = makeRawPng({ width: 1, height: 1, depth: 8, colorType: 3, plte: Buffer.from([10, 20, 30]), raw: Buffer.from([0, 5]) });
+  assert.throws(() => decodeRgbaPngSync(oobPlte), /调色板|PLTE/);
+});
+
 test('decodeLayerPng 保留完整 16 位 Uint16Array 精度并与 engine/look/layers.js 一致', async () => {
   const vals = new Uint16Array([0x0000, 0x0102, 0x1234, 0x7fff, 0xabcd, 0xffff]);
   const png = make16BitGrayPng(3, 2, vals);

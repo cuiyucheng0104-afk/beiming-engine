@@ -40,6 +40,8 @@ export function profileBody({ xs, top, bottom, width, exp: [eUp, eDown], deform 
 }
 
 export function axisStations(x0, x1, n, k = 0.5) {
+  if (n <= 0) return [];
+  if (n === 1) return [x0];
   const xs = [];
   for (let j = 0; j < n; j++) { const u = j / (n - 1), w = 0.5 - 0.5 * Math.cos(Math.PI * u); xs.push(lerp(x0, x1, lerp(u, w, k))); }
   return xs;
@@ -58,7 +60,7 @@ export function loftRings(rings, { startCap, endCap, attrs = {} } = {}) {
     idx.push(a, b, c, b, d, c);
   }
   const extra = {};
-  for (const n in attrs) extra[n] = attrs[n].data.slice();
+  for (const n in attrs) extra[n] = Array.from(attrs[n].data);
   const cap = (pt, j, rev, capAttr) => {
     const ci = pos.length / 3; pos.push(pt.x, pt.y, pt.z);
     for (const n in attrs) {
@@ -104,6 +106,9 @@ export function loftWing({ nS, nC, span0, span1, plan, attrs = {} }) {
 }
 
 export function unwrap(body, x0, x1, M = 160) {
+  if (!(Number.isInteger(M) && M > 0 && M % 2 === 0)) {
+    throw new TypeError(`unwrap：M 必须是正偶数，收到 ${JSON.stringify(M)}`);
+  }
   const _a = new THREE.Vector3(), _b = new THREE.Vector3();
   function ring(x) {
     const tab = new Float32Array(M + 1);
@@ -122,13 +127,19 @@ export function unwrap(body, x0, x1, M = 160) {
     prev.copy(cur); xs.push(x); tabs.push(ring(x)); Us.push(U);
   }
   const n = xs.length;
-  const at = x => { const f = clamp(x - x0, 0, n - 1.0001); const i = Math.floor(f); return [i, f - i]; };
-  const Ux = x => { const [i, t] = at(x); return Us[i] + (Us[i + 1] - Us[i]) * t; };
-  const sX = (x, ph) => { const [i, t] = at(x); return lerp(sOf(tabs[i], ph), sOf(tabs[i + 1], ph), t); };
+  const at = x => {
+    if (n <= 1) return [0, 0];
+    const f = clamp(x - x0, 0, n - 1.0001);
+    const i = Math.floor(f);
+    return [i, f - i];
+  };
+  const Ux = x => { if (n <= 1) return Us[0] ?? 0; const [i, t] = at(x); return Us[i] + (Us[i + 1] - Us[i]) * t; };
+  const sX = (x, ph) => { if (n <= 1) return sOf(tabs[0], ph); const [i, t] = at(x); return lerp(sOf(tabs[i], ph), sOf(tabs[i + 1], ph), t); };
   const xU = u => {
-    if (u <= Us[0]) return xs[0]; if (u >= Us[n - 1]) return xs[n - 1];
+    if (n <= 1 || u <= Us[0]) return xs[0]; if (u >= Us[n - 1]) return xs[n - 1];
     let lo = 0, hi = n - 1; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (Us[m] <= u) lo = m; else hi = m; }
-    return xs[lo] + (u - Us[lo]) / (Us[hi] - Us[lo]);
+    const span = Us[hi] - Us[lo];
+    return span > 0 ? xs[lo] + (u - Us[lo]) / span : xs[lo];
   };
   let smax = 0; for (const t of tabs) smax = Math.max(smax, t[M], -t[0]);
   const st = x => sX(x, Math.PI / 2), sb = x => -sX(x, -Math.PI / 2);

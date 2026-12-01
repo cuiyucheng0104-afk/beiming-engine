@@ -27,17 +27,26 @@
 //   CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 //   IN THE SOFTWARE.
 
+const isSeq6 = m => (Array.isArray(m) || ArrayBuffer.isView(m)) && m.length >= 6;
 export function asMatrix(m) {
-  if (m && m.length >= 6) return m;
-  if (m && typeof m.a === 'number' && typeof m.f === 'number') return [m.a, m.b, m.c, m.d, m.e, m.f];
+  if (isSeq6(m)) return m;
+  if (m && typeof m === 'object'
+    && typeof m.a === 'number' && typeof m.b === 'number' && typeof m.c === 'number'
+    && typeof m.d === 'number' && typeof m.e === 'number' && typeof m.f === 'number') {
+    return [m.a, m.b, m.c, m.d, m.e, m.f];
+  }
   throw new TypeError(`矩阵要么是 [a, b, c, d, e, f] 数组，要么是 DOMMatrix：${m}`);
 }
-const M6 = m => (m.length >= 6 ? m : asMatrix(m));
+const M6 = m => (isSeq6(m) ? m : asMatrix(m));
 
 export const mul = (m, n) => { m = M6(m); n = M6(n); return [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3], m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]]; };
 export const translate = (x, y) => [1, 0, 0, 1, x, y];
 export const scale = k => [k, 0, 0, k, 0, 0];
 export const rotate = a => { const c = Math.cos(a), s = Math.sin(a); return [c, s, -s, c, 0, 0]; };
 export const apply = (m, p) => { m = M6(m); return [m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5]]; };
-export const chain = (...ms) => ms.reduce((a, b) => mul(a, b));
+export const chain = (...ms) => {
+  if (!ms.length) return [1, 0, 0, 1, 0, 0];
+  if (ms.length === 1) return asMatrix(ms[0]);
+  return ms.reduce((a, b) => mul(a, b));
+};
 export const zoomAt = (x, y, k) => chain(translate(x, y), scale(k), translate(-x, -y));

@@ -14,7 +14,10 @@ import { isCalendarDate } from '../cards/status.mjs';
 import { isPlainObject, withFileLock } from '../jobs/ledger.mjs';
 import { checkExtra } from '../verify/predicates.mjs';
 import { escapeHtml } from './board.mjs';
+import { hasDuplicateJsonKeys, hasPrivateMarker, listRegularTargets, publishFilesAtomic } from './publish.mjs';
 import { scanQuestionLeaks } from './validate-question.mjs';
+
+export { hasDuplicateJsonKeys };
 
 export const WALL_FORMAT = 'bench-wall/0.1';
 export const LEDGER_FORMAT = 'bench-rejection-ledger/0.1';
@@ -144,8 +147,6 @@ function normalizeSeed(seed, fallback) {
   bad('seed 必须是非空字符串或安全整数');
 }
 
-const hasPrivateMarker = (s) => scanQuestionLeaks(String(s)).some((l) => l.code !== 'local-path');
-
 export function safeDecodePercentOnce(str) {
   try {
     return decodeURIComponent(str);
@@ -245,30 +246,6 @@ export function ensureRegularTarget(filePath, what) {
   }
 }
 
-export function hasDuplicateJsonKeys(raw) {
-  const open = [];
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw.charCodeAt(i);
-    if (ch === 123 || ch === 91) open.push(ch === 123 ? new Set() : null);
-    else if (ch === 125 || ch === 93) open.pop();
-    else if (ch === 34) {
-      const start = i;
-      for (i += 1; i < raw.length && raw.charCodeAt(i) !== 34; i += 1) {
-        if (raw.charCodeAt(i) === 92) i += 1;
-      }
-      let next = i + 1;
-      while (next < raw.length && raw.charCodeAt(next) <= 32) next += 1;
-      if (raw.charCodeAt(next) === 58 && open.at(-1)) {
-        const key = JSON.parse(raw.slice(start, i + 1));
-        if (open.at(-1).has(key)) return true;
-        open.at(-1).add(key);
-        i = next;
-      }
-    }
-  }
-  return false;
-}
-
 export function checkControlledDir(dir, what) {
   nonEmptyText(dir, `${what}目录`);
   if (hasPrivateMarker(dir)) bad(`${what}目录路径含有私有标记，拒绝读写`);
@@ -282,13 +259,7 @@ export function checkControlledDir(dir, what) {
   return resolved;
 }
 
-function atomicWriteJson(filePath, data) {
-  ensureRegularTarget(filePath, '快照');
-  const dir = path.dirname(filePath);
-  const tmpFile = path.join(dir, `.tmp-${path.basename(filePath)}-${process.pid}`);
-  fs.writeFileSync(tmpFile, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  fs.renameSync(tmpFile, filePath);
-}
+const LEDGER_SNAPSHOT_NAMES = ['entries.json', 'predicate-additions.json', 'unmeasurable-dimensions.json', 'weekly-stats.json'];
 
 /* ---------------- HTML 模板与安全转义 ---------------- */
 
@@ -935,11 +906,17 @@ function materializeLedger(events) {
   };
 }
 
-function flushLedgerSnapshots(dir, state) {
-  atomicWriteJson(path.join(dir, 'entries.json'), state.entries);
-  atomicWriteJson(path.join(dir, 'predicate-additions.json'), state.predicateAdditions);
-  atomicWriteJson(path.join(dir, 'unmeasurable-dimensions.json'), state.unmeasurableDimensions);
-  atomicWriteJson(path.join(dir, 'weekly-stats.json'), state.weeklyStats);
+function flushLedgerSnapshots(dir, state, existing = null) {
+  publishFilesAtomic(dir, LEDGER_SNAPSHOT_NAMES, {
+    'entries.json': `${JSON.stringify(state.entries, null, 2)}\n`,
+    'predicate-additions.json': `${JSON.stringify(state.predicateAdditions, null, 2)}\n`,
+    'unmeasurable-dimensions.json': `${JSON.stringify(state.unmeasurableDimensions, null, 2)}\n`,
+    'weekly-stats.json': `${JSON.stringify(state.weeklyStats, null, 2)}\n`,
+  }, {
+    prefix: '.ledger-',
+    existing,
+    onInvalidTarget: () => bad('快照目标文件必须是普通文件（不接受软链接或目录）'),
+  });
 }
 
 function mutateLedger(ledgerDir, mutator) {
@@ -953,13 +930,15 @@ function mutateLedger(ledgerDir, mutator) {
     const nextEvents = [...events, event];
     const nextState = materializeLedger(nextEvents);
     ensureRegularTarget(targetEventsFile, '账本事件日志');
+    if (extraReadLine) ensureRegularTarget(path.join(dir, 'reads.jsonl'), '读取记录日志');
+    const existingSnapshots = listRegularTargets(dir, LEDGER_SNAPSHOT_NAMES, () => {
+      bad('快照目标文件必须是普通文件（不接受软链接或目录）');
+    });
     fs.appendFileSync(targetEventsFile, `${JSON.stringify(event)}\n`, 'utf8');
     if (extraReadLine) {
-      const readsFile = path.join(dir, 'reads.jsonl');
-      ensureRegularTarget(readsFile, '读取记录日志');
-      fs.appendFileSync(readsFile, `${JSON.stringify(extraReadLine)}\n`, 'utf8');
+      fs.appendFileSync(path.join(dir, 'reads.jsonl'), `${JSON.stringify(extraReadLine)}\n`, 'utf8');
     }
-    flushLedgerSnapshots(dir, nextState);
+    flushLedgerSnapshots(dir, nextState, existingSnapshots);
     return freezeDeep(selectResult(nextState));
   });
 }

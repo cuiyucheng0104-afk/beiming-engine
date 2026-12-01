@@ -8,12 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import {
-  checkAssertion,
-  evaluateAssertion,
-  parseFps,
-  scopeRange,
-} from '../verify/predicates.mjs';
+import { parseFps } from '../verify/predicates.mjs';
+import { evaluateBasePredicateStatus } from './base-predicates.mjs';
 import {
   B6_NEGATIVE_KINDS,
   B6_QUESTION_IDS,
@@ -205,112 +201,9 @@ function sameDeliverableSpec(spec, deliverable) {
     && spec.audioChannels === CHANNELS[deliverable.audio];
 }
 
-function dropComparisonUnit(text) {
-  const masked = text.replace(/"[^"]*"/g, (quoted) => `"${'_'.repeat(quoted.length - 2)}"`);
-  const hit = /((?:>=|<=)\s*-?\d+(?:\.\d+)?|\bin\s*\[[^\][]*\])\s*(?:deg|mm|f|s)(?=\s*(?:@|$))/.exec(masked);
-  return hit ? text.slice(0, hit.index + hit[1].length) + text.slice(hit.index + hit[0].length) : text;
-}
-
-function cmpHolds(value, cmp) {
-  if (!cmp || !isFiniteNum(value)) return false;
-  if (cmp.op === '>=') return value >= cmp.value;
-  if (cmp.op === '<=') return value <= cmp.value;
-  if (cmp.op === 'in') return value >= cmp.lo && value <= cmp.hi;
-  return false;
-}
-
-/**
- * 基于真实量测证据逐条如实求值基础谓词（绝不按题面盲填 pass）：
- * - 已上线谓词（since: 0.1）直接交 verify/predicates.mjs 的 evaluateAssertion；
- * - planned 谓词（bbox_w / bbox_h / margin_lr / margin_tb / orbit_total / onset）
- *   从实际量测的逐帧包围盒、相机环绕角、音频起声帧号如实比对；
- * - 任何缺失证据、未支持谓词或互斥条件均如实返回 'fail'。
- */
-function evaluateBasePredicate(text, film, measured) {
-  const stripped = dropComparisonUnit(text);
-  const checked = checkAssertion(stripped);
-  if (checked.ok) {
-    return evaluateAssertion(stripped, film, measured).status === 'pass' ? 'pass' : 'fail';
-  }
-  const onlyPlanned = Boolean(checked.assertion)
-    && checked.errors.length > 0
-    && checked.errors.every((e) => e.evidence === 'predicate.planned');
-  if (!onlyPlanned) return 'fail';
-
-  const a = checked.assertion;
-  const bound = checked.bound;
-  const range = scopeRange(a.scope, film);
-  if (!range) return 'fail';
-
-  if (a.name === 'bbox_w' || a.name === 'bbox_h' || a.name === 'margin_lr' || a.name === 'margin_tb') {
-    const entityName = bound.entity?.kind === 'ident' ? bound.entity.name : null;
-    if (!entityName || !a.cmp || !Array.isArray(measured?.frames)) return 'fail';
-    const inRange = measured.frames.filter(
-      (f) => Number.isInteger(f?.frame) && f.frame >= range[0] && f.frame < range[1],
-    );
-    if (inRange.length === 0) return 'fail';
-    for (const f of inRange) {
-      const size = f.meta?.size;
-      if (!Array.isArray(size) || size.length !== 2 || !(size[0] > 0) || !(size[1] > 0)) return 'fail';
-      const ent = Array.isArray(f.meta?.entities)
-        ? f.meta.entities.find((e) => e?.name === entityName)
-        : null;
-      const box = ent?.bbox2d;
-      if (!Array.isArray(box) || box.length !== 4 || !box.every(isFiniteNum)) return 'fail';
-      const [x0, y0, x1, y1] = box;
-      const [w, h] = size;
-      let val;
-      if (a.name === 'bbox_w') val = (x1 - x0) / w;
-      else if (a.name === 'bbox_h') val = (y1 - y0) / h;
-      else if (a.name === 'margin_lr') val = Math.min(x0, w - x1) / w;
-      else val = Math.min(y0, h - y1) / h;
-      if (!cmpHolds(val, a.cmp)) return 'fail';
-    }
-    return 'pass';
-  }
-
-  if (a.name === 'orbit_total') {
-    const cam = bound.camera?.kind === 'ident' ? bound.camera.name : null;
-    const subj = bound.subject?.kind === 'ident' ? bound.subject.name : null;
-    if (!cam || !subj || !a.cmp) return 'fail';
-    const key = `${cam}:${subj}`;
-    const filmFrames = Number.isInteger(film?.output?.frames) ? film.output.frames : 0;
-    const coversWholeFilm = a.scope.kind === 'all'
-      || (filmFrames > 0 && range[0] === 0 && range[1] === filmFrames);
-    if (coversWholeFilm) {
-      if (!isPlainObj(measured?.orbitTotalDeg) || !Object.hasOwn(measured.orbitTotalDeg, key)) return 'fail';
-      return cmpHolds(measured.orbitTotalDeg[key], a.cmp) ? 'pass' : 'fail';
-    }
-    const series = isPlainObj(measured?.orbitAnglesDeg) && Object.hasOwn(measured.orbitAnglesDeg, key)
-      ? measured.orbitAnglesDeg[key]
-      : null;
-    if (!Array.isArray(series)) return 'fail';
-    const inRange = series
-      .filter((s) => Number.isInteger(s?.frame) && isFiniteNum(s?.deg) && s.frame >= range[0] && s.frame < range[1])
-      .sort((x, y) => x.frame - y.frame);
-    if (inRange.length === 0) return 'fail';
-    let spanDeg = 0;
-    for (let i = 1; i < inRange.length; i++) {
-      spanDeg += Math.abs(inRange[i].deg - inRange[i - 1].deg);
-    }
-    return cmpHolds(spanDeg, a.cmp) ? 'pass' : 'fail';
-  }
-
-  if (a.name === 'onset') {
-    const audioRef = bound.audio?.kind === 'ident' ? bound.audio.name : null;
-    const evId = bound.event?.kind === 'ref' && bound.event.ref === 'event' ? bound.event.id : null;
-    if (audioRef !== 'audio' || !evId || !isPlainObj(measured?.audioOnsets)) return 'fail';
-    if (!Object.hasOwn(measured.audioOnsets, evId)) return 'fail';
-    const frame = measured.audioOnsets[evId];
-    return isFiniteNum(frame) && frame >= range[0] && frame < range[1] ? 'pass' : 'fail';
-  }
-
-  return 'fail';
-}
-
 export function evaluateBasePredicates(question, film, measured) {
   return Object.fromEntries(
-    (question.basePredicates ?? []).map((text) => [text, evaluateBasePredicate(text, film, measured)]),
+    (question.basePredicates ?? []).map((text) => [text, evaluateBasePredicateStatus(text, film, measured)]),
   );
 }
 

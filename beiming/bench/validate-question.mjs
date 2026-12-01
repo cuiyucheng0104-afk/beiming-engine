@@ -4,6 +4,7 @@ import Ajv2020 from 'ajv/dist/2020.js';
 import { checks } from '../kernel/contracts/question-file/check.mjs';
 import schema from '../kernel/contracts/question-file/schema/question.schema.json' with { type: 'json' };
 import { REGISTRY, checkAssertion, parseFps, stripQuoted } from '../verify/predicates.mjs';
+import { dropComparisonUnit } from './base-predicates.mjs';
 
 const ajv = new Ajv2020({ allErrors: true, strict: false, ownProperties: true });
 const validateStructure = ajv.compile(schema);
@@ -153,13 +154,6 @@ function toJsonData(value, path = '', active = new Set(), makeError = defaultThr
   if (array && Object.keys(slots).length !== value.length + 1) return bad('带了下标以外的属性');
   active.delete(value);
   return copy;
-}
-
-// shortcut: 比较后面的单位后缀（冻结样题的 `in [359, 361] deg`）verify 的解析器不认，这里摘掉再交给它；谓词文法定稿（PR 契约第 6 节）后删
-function dropComparisonUnit(text) {
-  const masked = text.replace(/"[^"]*"/g, (quoted) => `"${'_'.repeat(quoted.length - 2)}"`);
-  const hit = /((?:>=|<=)\s*-?\d+(?:\.\d+)?|\bin\s*\[[^\][]*\])\s*(?:deg|mm|f|s)(?=\s*(?:@|$))/.exec(masked);
-  return hit ? text.slice(0, hit.index + hit[1].length) + text.slice(hit.index + hit[0].length) : text;
 }
 
 // 写给人看的文字字段：指标名单独出现在这里要带 metric: 前缀（契约 5.3）

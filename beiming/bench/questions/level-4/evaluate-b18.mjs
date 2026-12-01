@@ -509,6 +509,7 @@ const metricsById = new Map([
 function evaluateBase(text, q, r) {
   const { assertion: a, bound: b, errors } = checkAssertion(text);
   if (!a || errors.some((e) => e.evidence !== 'predicate.planned')) return false;
+  if (a.cmp) return false;
   const n = q.deliverable.frames;
   const range = scopeRange(a.scope, { output: { frames: n } });
   if (!range || range[0] < 0 || range[1] > n || range[0] >= range[1]) return false;

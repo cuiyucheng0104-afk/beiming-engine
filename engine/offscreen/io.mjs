@@ -160,6 +160,7 @@ function parsePngChunks(bytes) {
   if (!ihdr || ihdr.length < 13) throw new Error('PNG 缺 IHDR');
   const hdv = new DataView(ihdr.buffer, ihdr.byteOffset, ihdr.byteLength);
   const width = hdv.getUint32(0), height = hdv.getUint32(4), depth = ihdr[8], colorType = ihdr[9], interlace = ihdr[12];
+  if (width === 0 || height === 0) throw new Error(`PNG 宽高必须大于 0（收到 ${width}×${height}）`);
   const joined = new Uint8Array(idat.reduce((n, c) => n + c.length, 0));
   let off = 0;
   for (const c of idat) { joined.set(c, off); off += c.length; }
@@ -208,6 +209,7 @@ function finishRgbaPng(meta, raw) {
   if (!ch) throw new Error(`不认识的 PNG 色彩类型 ${ct}`);
   if (interlace) throw new Error('不支持隔行扫描（Adam7）的 PNG：先另存为非隔行');
   if (depth !== 8 && depth !== 16) throw new Error(`不支持位深 ${depth}：先转成 8 位 PNG`);
+  if (ct === 3 && depth !== 8) throw new Error(`索引色 PNG 只支持 8 位深（收到 ${depth} 位）`);
   if (ct === 3 && !plte) throw new Error('索引色 PNG 缺 PLTE');
   const bpp = ch * depth / 8, stride = W * bpp;
   const px = unfilterScanlines(raw, W, H, bpp);
@@ -221,7 +223,11 @@ function finishRgbaPng(meta, raw) {
       else if (ct === 2) { out[o] = v(0); out[o + 1] = v(1); out[o + 2] = v(2); out[o + 3] = 255; }
       else if (ct === 0) { out[o] = out[o + 1] = out[o + 2] = v(0); out[o + 3] = 255; }
       else if (ct === 4) { out[o] = out[o + 1] = out[o + 2] = v(0); out[o + 3] = v(1); }
-      else { const idx = px[s]; out[o] = plte[idx * 3]; out[o + 1] = plte[idx * 3 + 1]; out[o + 2] = plte[idx * 3 + 2]; out[o + 3] = trns && idx < trns.length ? trns[idx] : 255; }
+      else {
+        const idx = px[s];
+        if (idx * 3 + 2 >= plte.length) throw new Error(`索引色 PNG 调色板索引越界：${idx}（PLTE 仅 ${Math.floor(plte.length / 3)} 项）`);
+        out[o] = plte[idx * 3]; out[o + 1] = plte[idx * 3 + 1]; out[o + 2] = plte[idx * 3 + 2]; out[o + 3] = trns && idx < trns.length ? trns[idx] : 255;
+      }
     }
   }
   return { width: W, height: H, channels: 4, data: out };

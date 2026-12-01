@@ -307,3 +307,73 @@ test('H4 队列晋升收到畸形或非法类别提案时返回提案不匹配�
   }
   assert.deepEqual(queue.getState(), before);
 });
+
+test('候选检查去重区分 targetTemplate 与 @ 范围，省略范围等价于 @ all', async () => {
+  const q = createHarvestQueue();
+  const [asm] = (await draft({
+    mode: 'cards-data',
+    filmId: 'film-a',
+    filmType: 'assembly',
+    passedExtraPredicates: ['visible(hero) >= 0.8'],
+  })).candidates;
+  const [web] = (await draft({
+    mode: 'cards-data',
+    filmId: 'film-b',
+    filmType: 'delivery-web',
+    passedExtraPredicates: ['visible(hero) >= 0.8'],
+  })).candidates;
+
+  assert.notEqual(computeCandidateKey(asm), computeCandidateKey(web));
+  assert.equal(isSameThing(asm, web), false);
+  assert.equal(isSameThing(asm, check('visible(hero) >= 0.8')), false);
+
+  const first = q.enqueue(asm, use('film-a'));
+  const second = q.enqueue(web, use('film-b'));
+  assert.notEqual(first.id, second.id);
+  assert.equal(first.usedCount, 1);
+  assert.equal(second.usedCount, 1);
+  assert.equal(second.promotionProposal, null);
+  assert.equal(q.getState().pending.length, 2);
+
+  // 同模板下省略范围与 @ all 等价，不同阈值仍判同物
+  const allImplicit = { ...asm, assertion: 'visible(hero) >= 0.8' };
+  const allExplicit = { ...asm, assertion: 'visible(hero) >= 0.6 @ all' };
+  assert.equal(computeCandidateKey(allImplicit), computeCandidateKey(allExplicit));
+  assert.equal(isSameThing(allImplicit, allExplicit), true);
+
+  // 同模板不同 @ 范围（shot / range / cut / event）必须各自成键、不得误合并
+  const scopedAssertions = [
+    'visible(hero) >= 0.8 @ all',
+    'visible(hero) >= 0.8 @ shot(s01)',
+    'visible(hero) >= 0.8 @ shot(s02)',
+    'visible(hero) >= 0.8 @ [0,24)',
+    'visible(hero) >= 0.8 @ [24,48)',
+    'visible(hero) >= 0.8 @ cut(1)',
+    'visible(hero) >= 0.8 @ cut(2)',
+    'visible(hero) >= 0.8 @ event(hit) + 2',
+  ];
+  const scopedCandidates = scopedAssertions.map((assertion) => ({
+    format: HARVEST_FORMAT,
+    kind: 'check',
+    assertion,
+    targetTemplate: 'template:assembly@1',
+  }));
+  const keys = new Set(scopedCandidates.map((c) => computeCandidateKey(c)));
+  assert.equal(keys.size, scopedCandidates.length);
+  for (let i = 0; i < scopedCandidates.length; i++) {
+    for (let j = i + 1; j < scopedCandidates.length; j++) {
+      assert.equal(isSameThing(scopedCandidates[i], scopedCandidates[j]), false, `${scopedAssertions[i]} vs ${scopedAssertions[j]}`);
+    }
+  }
+
+  const scopedQueue = createHarvestQueue();
+  const s1 = scopedQueue.enqueue(scopedCandidates[1], use('film-a'));
+  const s2 = scopedQueue.enqueue(scopedCandidates[2], use('film-b'));
+  assert.notEqual(s1.id, s2.id);
+  assert.equal(s2.usedCount, 1);
+  assert.equal(s2.promotionProposal, null);
+
+  for (const badTemplate of ['', '   ', 123, null]) {
+    assert.throws(() => computeCandidateKey({ ...asm, targetTemplate: badTemplate }), TypeError);
+  }
+});

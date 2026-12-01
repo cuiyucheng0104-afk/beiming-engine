@@ -6,5 +6,5 @@
 - [离屏宿主](offscreen/README.md) 通过 Node 与 Dawn 运行双宿主像素对拍。启用条件和主线档位限制以组件说明为准。
 
 ```sh
-node --test beiming/host/page/host.test.mjs
+node --test "beiming/host/**/*.test.mjs"
 ```

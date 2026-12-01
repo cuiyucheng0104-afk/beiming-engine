@@ -82,7 +82,7 @@ const FX = {
 };
 
 export function glyphState(name, { i = 0, n = 1, p, seed = 1, phase = 'in' }) {
-  const f = FX[name];
+  const f = Object.hasOwn(FX, name) ? FX[name] : null;
   if (!f) throw new Error(`glyphState：不认识的动效“${name}”，可用：${Object.keys(EFFECTS).join(' ')}`);
   const q = clamp(phase === 'out' ? 1 - p : p);
   const r = { dx: 0, dy: 0, rot: 0, sx: 1, sy: 1, alpha: 1, blur: 0, ...f(q, { i, n, seed }) };
@@ -103,6 +103,12 @@ export function progressOf({ i, n, p, stagger = 0.5, order = 'forward', seed = 1
 }
 
 export function quantizeP({ p, dur = 1, hold, fps }) {
+  if (!(typeof dur === 'number' && Number.isFinite(dur) && dur > 0)) {
+    throw new TypeError(`quantizeP：dur 必须是有限正数，收到 ${JSON.stringify(dur)}`);
+  }
+  if (hold !== undefined && hold !== null && hold !== 0 && !(typeof hold === 'number' && Number.isFinite(hold) && hold > 0)) {
+    throw new TypeError(`quantizeP：hold 必须是有限正数，收到 ${JSON.stringify(hold)}`);
+  }
   if (!hold || p <= 0 || p >= 1) return clamp(p);
   return clamp(heldAt(p * dur, hold, fps) / dur);
 }
@@ -191,7 +197,8 @@ const drawInk = (ctx, ch, font, size, color, reveal, alpha) => {
 };
 
 export function drawKinetic(ctx, glyphs, { effect, p, phase = 'in', font, size, color = '#fff', seed = 1, stagger, order, overlay, id = 'kinetic', hold, fps, dur, blur = true }) {
-  const fx = EFFECTS[effect]; if (!fx) throw new Error(`drawKinetic：不认识的动效“${effect}”`);
+  const fx = Object.hasOwn(EFFECTS, effect) ? EFFECTS[effect] : null;
+  if (!fx) throw new Error(`drawKinetic：不认识的动效“${effect}”`);
   const pp = quantizeP({ p, dur, hold, fps }), st = stagger ?? fx.stagger, od = order ?? fx.order, n = glyphs.length;
   let maxA = 0;
   const draw = !overlay || overlay.draw !== false;

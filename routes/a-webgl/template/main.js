@@ -21,7 +21,10 @@ import { createTitle } from './title.js';
 
 const q = new URLSearchParams(location.search);
 if (q.has('lookdev')) window.__LOOKDEV = JSON.parse(q.get('lookdev'));
-const FILM = await (await fetch(new URL('./film.json', import.meta.url))).json();
+const filmUrl = new URL('./film.json', import.meta.url);
+const filmRes = await fetch(filmUrl);
+if (!filmRes.ok) throw new Error(`[{{NAME}}] 作品描述加载失败：${filmUrl}（HTTP ${filmRes.status}）`);
+const FILM = await filmRes.json();
 const OUT = FILM.output, FPS = OUT.fps, N = OUT.frameCount;
 const fail = m => { throw new Error(`[{{NAME}}] ${m}`); };
 if (FILM.schemaVersion !== 2) fail('film.json 要是 schemaVersion 2（附录 C6）');

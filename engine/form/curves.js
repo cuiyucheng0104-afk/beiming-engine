@@ -29,7 +29,9 @@ import * as THREE from 'three';
 import { clamp, TAU } from '../core/math.js';
 
 export function catmull(pts, per = 8, closed = false) {
+  if (!(Number.isInteger(per) && per >= 1)) throw new TypeError(`catmull：per 必须是正整数，收到 ${JSON.stringify(per)}`);
   const n = pts.length, out = [];
+  if (!n) return out;
   const P = i => closed ? pts[(i + n) % n] : pts[clamp(i, 0, n - 1)];
   const segs = closed ? n : n - 1;
   for (let i = 0; i < segs; i++) {
@@ -44,6 +46,7 @@ export function catmull(pts, per = 8, closed = false) {
 }
 
 export function spiral(cx, cy, r0, turns, dir = 1, a0 = 0, pitch = null) {
+  if (!(r0 > 0) || !(turns > 0)) return [];
   const pr = pitch ?? r0 / (turns + 0.55), pts = [], Nn = Math.ceil(turns * 56);
   for (let i = 0; i <= Nn; i++) {
     const t = i / Nn * turns * TAU, r = r0 - pr * t / TAU;
@@ -54,6 +57,7 @@ export function spiral(cx, cy, r0, turns, dir = 1, a0 = 0, pitch = null) {
 }
 
 export function withSpiral(pts, c, turns, pitch = null) {
+  if (!Array.isArray(pts) || pts.length < 2) throw new TypeError('withSpiral：折线至少需要 2 个点');
   const e = pts[pts.length - 1], p = pts[pts.length - 2];
   const rx = e[0] - c[0], ry = e[1] - c[1], tx = e[0] - p[0], ty = e[1] - p[1];
   const dir = rx * ty - ry * tx > 0 ? 1 : -1;
@@ -61,6 +65,7 @@ export function withSpiral(pts, c, turns, pitch = null) {
 }
 
 export function squareSpiral(L, Rt, B, T, p) {
+  if (!(typeof p === 'number' && Number.isFinite(p) && p > 0)) throw new TypeError(`squareSpiral：圈距 p 必须是有限正数，收到 ${JSON.stringify(p)}`);
   const pts = [[L, T]];
   let l = L, r = Rt, b = B, t = T - p, x = L, y = T, dir = 0;
   for (let it = 0; it < 40; it++) {

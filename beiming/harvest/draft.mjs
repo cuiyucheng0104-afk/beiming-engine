@@ -83,6 +83,13 @@ function moduleInfo(mod) {
   return { entrySignature, contentHash: /^[a-f0-9]{64}$/.test(hex) ? `sha256:${hex}` : null, names, python, extracted, described };
 }
 
+function checkScope(scope) {
+  if (!scope || scope.kind === 'all') return ['all'];
+  if (scope.kind === 'range') return ['range', scope.from, scope.to];
+  if (scope.kind === 'shot') return ['shot', scope.id];
+  return ['time', scope.expr];
+}
+
 function checkShape(expr) {
   const { ok, assertion, bound } = checkAssertion(expr);
   if (!ok) throw new TypeError('候选检查的断言无效');
@@ -90,7 +97,7 @@ function checkShape(expr) {
     const value = bound[name];
     return [name, value.kind === 'number' ? { kind: 'number', unit: value.unit } : value];
   });
-  return [assertion.name, args, assertion.cmp?.op ?? null];
+  return [assertion.name, args, assertion.cmp?.op ?? null, checkScope(assertion.scope)];
 }
 
 /** 精确键用于存储。模块的近似匹配和规则的两个别名由 isSameThing 处理。 */
@@ -103,7 +110,13 @@ export function computeCandidateKey(candidate) {
       parts = contentHash ? [contentHash] : [entrySignature, names];
       break;
     }
-    case 'check': parts = checkShape(candidate.assertion); break;
+    case 'check': {
+      const hasTemplate = candidate.targetTemplate !== undefined;
+      if (hasTemplate && !text(candidate.targetTemplate)) throw new TypeError('候选检查的目标模板无效');
+      const targetTemplate = hasTemplate ? candidate.targetTemplate.trim() : null;
+      parts = [targetTemplate, ...checkShape(candidate.assertion)];
+      break;
+    }
     case 'prior':
       if (!text(candidate.cardId) || !text(candidate.paramName)) throw new TypeError('候选先验缺卡名或参数名');
       parts = [candidate.cardId, candidate.paramName];

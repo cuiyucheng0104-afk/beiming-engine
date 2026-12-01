@@ -7,7 +7,8 @@
 // 每次核验互不相干：本文件的常量表都冻住，回给调用方的参数和读数是另拷的一份，改它动不到下一次核验。
 import { readFileSync } from 'node:fs';
 import { URL } from 'node:url';
-import { checkAssertion, evaluateAssertion, parseFps, scopeRange } from '../../../verify/predicates.mjs';
+import { parseFps } from '../../../verify/predicates.mjs';
+import { evaluateBasePredicateStatus } from '../../base-predicates.mjs';
 import {
   argsOf,
   readClosure,
@@ -163,65 +164,10 @@ function analyzeRectFrames(width, height, bgRgb, rectFrames) {
   return { blackFrames, freezes, cuts };
 }
 
-function dropComparisonUnit(text) {
-  const masked = text.replace(/"[^"]*"/g, (quoted) => `"${'_'.repeat(quoted.length - 2)}"`);
-  const hit = /((?:>=|<=)\s*-?\d+(?:\.\d+)?|\bin\s*\[[^\][]*\])\s*(?:deg|mm|f|s)(?=\s*(?:@|$))/.exec(masked);
-  return hit ? text.slice(0, hit.index + hit[1].length) + text.slice(hit.index + hit[0].length) : text;
-}
-
-function cmpHolds(value, cmp) {
-  if (!cmp || !Number.isFinite(value)) return false;
-  if (cmp.op === '>=') return value >= cmp.value;
-  if (cmp.op === '<=') return value <= cmp.value;
-  if (cmp.op === 'in') return value >= cmp.lo && value <= cmp.hi;
-  return false;
-}
-
-// 基础谓词如实求值：已上线谓词走 verify/predicates.mjs 的 evaluateAssertion，planned 几何/环绕谓词从合成信号的包围盒与环绕角逐帧核对
-function evaluateBasePredicate(text, film, measured) {
-  const stripped = dropComparisonUnit(text);
-  const checked = checkAssertion(stripped);
-  if (checked.ok) {
-    return evaluateAssertion(stripped, film, measured).status === 'pass' ? 'pass' : 'fail';
-  }
-  const onlyPlanned = Boolean(checked.assertion)
-    && checked.errors.length > 0
-    && checked.errors.every((e) => e.evidence === 'predicate.planned');
-  if (!onlyPlanned) return 'fail';
-  const a = checked.assertion, bound = checked.bound, range = scopeRange(a.scope, film);
-  if (!range) return 'fail';
-  if (a.name === 'bbox_w' || a.name === 'bbox_h' || a.name === 'margin_lr' || a.name === 'margin_tb') {
-    const entityName = bound.entity?.kind === 'ident' ? bound.entity.name : null;
-    if (!entityName || !a.cmp || !Array.isArray(measured?.frames)) return 'fail';
-    const inRange = measured.frames.filter((f) => Number.isInteger(f?.frame) && f.frame >= range[0] && f.frame < range[1]);
-    if (!inRange.length) return 'fail';
-    for (const f of inRange) {
-      const [w, h] = f.meta?.size ?? [];
-      const ent = f.meta?.entities?.find((e) => e?.name === entityName);
-      if (!(w > 0) || !(h > 0) || !Array.isArray(ent?.bbox2d) || ent.bbox2d.length !== 4) return 'fail';
-      const [x0, y0, x1, y1] = ent.bbox2d;
-      const val = a.name === 'bbox_w' ? (x1 - x0) / w
-        : a.name === 'bbox_h' ? (y1 - y0) / h
-        : a.name === 'margin_lr' ? Math.min(x0, w - x1) / w
-        : Math.min(y0, h - y1) / h;
-      if (!cmpHolds(val, a.cmp)) return 'fail';
-    }
-    return 'pass';
-  }
-  if (a.name === 'orbit_total') {
-    const cam = bound.camera?.kind === 'ident' ? bound.camera.name : null;
-    const subj = bound.subject?.kind === 'ident' ? bound.subject.name : null;
-    if (!cam || !subj || !a.cmp) return 'fail';
-    const deg = measured?.orbitTotalDeg?.[`${cam}:${subj}`];
-    return cmpHolds(deg, a.cmp) ? 'pass' : 'fail';
-  }
-  return 'fail';
-}
-
 function buildBaseEvidence(q, measured) {
   const fps = fpsOf(q), { size: [width, height], frames, audio } = q.deliverable;
   const film = { output: { size: [width, height], fps: q.deliverable.fps, frames }, shots: [{ id: 's01', in: 0, out: frames }] };
-  const predicates = Object.fromEntries(q.basePredicates.map((text) => [text, evaluateBasePredicate(text, film, measured)]));
+  const predicates = Object.fromEntries(q.basePredicates.map((text) => [text, evaluateBasePredicateStatus(text, film, measured)]));
   return {
     spec: { width, height, fps, frames, audioChannels: CHANNELS[audio] },
     predicates,

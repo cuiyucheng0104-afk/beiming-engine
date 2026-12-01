@@ -248,64 +248,71 @@ export function createLayerLook({ THREE, TSL, renderer }, w, h, o = {}) {
     const k = h / 1080;
     const OL = opt(p.outline, D_OUT), TN = opt(p.toon, D_TOON), KU = opt(p.kuwahara, D_KUWA), PA = opt(p.paper, D_PAPER);
     const prevRT = renderer.getRenderTarget();
+    const prevClear = renderer.getClearColor(new THREE.Color());
+    const prevAlpha = renderer.getClearAlpha();
     const outTarget = p.target !== undefined ? p.target : prevRT;
 
-    tColor.value = cT;
-    tDepth.value = dT;
-    tId.value = iT;
-    tNormal.value = nT;
+    try {
+      tColor.value = cT;
+      tDepth.value = dT;
+      tId.value = iT;
+      tNormal.value = nT;
 
-    paper.prepare();
+      paper.prepare();
 
-    const radPx = (KU?.radius ?? 2) * k;
-    const KR = Math.max(2, Math.min(10, Math.ceil(radPx)));
-    U.kuwaRad.value = radPx;
-    U.kuwaQ.value = KU?.q ?? 8;
-    U.kuwaStr.value = KU ? KU.strength : 0;
-    fx.draw(kuwaMaterial(KR), T.kuwa);
+      const radPx = (KU?.radius ?? 2) * k;
+      const KR = Math.max(2, Math.min(10, Math.ceil(radPx)));
+      U.kuwaRad.value = radPx;
+      U.kuwaQ.value = KU?.q ?? 8;
+      U.kuwaStr.value = KU ? KU.strength : 0;
+      fx.draw(kuwaMaterial(KR), T.kuwa);
 
-    if (OL) {
-      U.halfW.value = OL.width * 0.5 * k;
-      U.inner.value = OL.inner;
-      U.depthThr.value = OL.depthThreshold;
-      U.normThr.value = OL.normalThreshold;
-      U.opacity.value = OL.opacity;
-      fx.draw(edgeMat, T.edge);
+      if (OL) {
+        U.halfW.value = OL.width * 0.5 * k;
+        U.inner.value = OL.inner;
+        U.depthThr.value = OL.depthThreshold;
+        U.normThr.value = OL.normalThreshold;
+        U.opacity.value = OL.opacity;
+        fx.draw(edgeMat, T.edge);
 
-      const SR = Math.max(2, Math.min(16, Math.ceil(OL.width * 0.5 * k * (1 + OL.pressure) + 1)));
-      U.wobble.value = OL.wobble * k;
-      U.warp.value = OL.warp * k;
-      U.pressure.value = OL.pressure;
-      U.seed.value = Math.floor((p.t ?? 0) * OL.boilFps + 1e-6) % 100000;
-      fx.draw(strokeMaterial(SR), T.line);
-    } else {
-      renderer.setRenderTarget(T.line);
-      renderer.setClearColor(0, 1);
-      renderer.clear(true, false, false);
+        const SR = Math.max(2, Math.min(16, Math.ceil(OL.width * 0.5 * k * (1 + OL.pressure) + 1)));
+        U.wobble.value = OL.wobble * k;
+        U.warp.value = OL.warp * k;
+        U.pressure.value = OL.pressure;
+        U.seed.value = Math.floor((p.t ?? 0) * OL.boilFps + 1e-6) % 100000;
+        fx.draw(strokeMaterial(SR), T.line);
+      } else {
+        renderer.setRenderTarget(T.line);
+        renderer.setClearColor(0, 1);
+        renderer.clear(true, false, false);
+        renderer.setClearColor(prevClear, prevAlpha);
+      }
+
+      const pl = PA ? paper.layer(PA, Math.max(1, Math.round(k)), k) : null;
+      linVec(THREE, OL?.color ?? D_OUT.color, U.ink.value);
+      U.tint.value = OL?.tint ?? 0;
+      U.view.value = VIEWS[p.view ?? 'final'] ?? 0;
+      U.split.value = p.split ?? 0;
+      U.paper.value = pl?.strength ?? 0;
+      U.useProcMid.value = pl && pl.mid === null ? 1 : 0;
+      U.paperMid.value = pl?.mid ?? 0.5;
+      tPaper.value = pl?.texture ?? cT;
+      U.paperSize.value.set(pl?.w ?? 1, pl?.h ?? 1);
+      U.bands.value = TN?.bands ?? 0;
+      U.skyBands.value = TN?.sky ?? 0;
+      U.soft.value = TN?.soft ?? 0.07;
+      U.lo.value = TN?.lo ?? 0.35;
+      U.hi.value = TN?.hi ?? 0.92;
+
+      if (!p.skipOutputDraw) {
+        const targetIsSrgb = outTarget?.texture?.colorSpace === THREE.SRGBColorSpace;
+        U.encodeEotf.value = targetIsSrgb ? 1 : 0;
+        fx.draw(finalMat, outTarget);
+      }
+    } finally {
+      renderer.setClearColor(prevClear, prevAlpha);
+      renderer.setRenderTarget(prevRT);
     }
-
-    const pl = PA ? paper.layer(PA, Math.max(1, Math.round(k)), k) : null;
-    linVec(THREE, OL?.color ?? D_OUT.color, U.ink.value);
-    U.tint.value = OL?.tint ?? 0;
-    U.view.value = VIEWS[p.view ?? 'final'] ?? 0;
-    U.split.value = p.split ?? 0;
-    U.paper.value = pl?.strength ?? 0;
-    U.useProcMid.value = pl && pl.mid === null ? 1 : 0;
-    U.paperMid.value = pl?.mid ?? 0.5;
-    tPaper.value = pl?.texture ?? cT;
-    U.paperSize.value.set(pl?.w ?? 1, pl?.h ?? 1);
-    U.bands.value = TN?.bands ?? 0;
-    U.skyBands.value = TN?.sky ?? 0;
-    U.soft.value = TN?.soft ?? 0.07;
-    U.lo.value = TN?.lo ?? 0.35;
-    U.hi.value = TN?.hi ?? 0.92;
-
-    if (!p.skipOutputDraw) {
-      const targetIsSrgb = outTarget?.texture?.colorSpace === THREE.SRGBColorSpace;
-      U.encodeEotf.value = targetIsSrgb ? 1 : 0;
-      fx.draw(finalMat, outTarget);
-    }
-    renderer.setRenderTarget(prevRT);
   }
 
   return {

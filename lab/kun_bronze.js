@@ -17,9 +17,9 @@ const t0 = performance.now();
 const kun = createKun({ lod: +(q.get('lod') || 1) });
 console.warn(`[kun_bronze] 构建 ${(performance.now() - t0).toFixed(0)} ms ${JSON.stringify(kun.debug.timings)}，描边网格 ${kun.outlineMeshes.length} 个，${JSON.stringify(kun.debug.counts)}`);
 
-// —— 调试：2D 看纹样展开图 / 鳍的距离场 ——
+// —— 调试：2D 看纹样展开图 / 鳍的距离场（其余 ?dbg=<后期视图> 交给 3D labPipeline） ——
 const DBG = q.get('dbg');
-if (DBG) {
+if (DBG === 'pattern' || DBG === 'fins') {
   const cv = document.createElement('canvas'); cv.width = W; cv.height = H; document.body.appendChild(cv);
   const g = cv.getContext('2d');
   g.fillStyle = '#1b1d24'; g.fillRect(0, 0, W, H);

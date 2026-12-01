@@ -42,8 +42,21 @@ test('快门角为 0 且子帧采样数大于 1 时抛 contract.shutter-conflict
 
 test('流名是四段，参数必须正好两段', () => {
   assert.equal(streamName(20261118, 's02', 'scatter/rock.03'), '20261118/s02/scatter/rock.03');
-  for (const bad of ['scatter', 'a/b/c', 'a /b', '/b', 'a/']) assert.throws(() => streamName(1, 's01', bad), RangeError);
-  assert.throws(() => streamName(-1, 's01', 'a/b'), RangeError);
+  for (const bad of ['scatter', 'a/b/c', 'a /b', '/b', 'a/', 123, {}, null, undefined, 1n, Symbol('arg')]) {
+    assert.throws(() => streamName(1, 's01', bad), RangeError);
+  }
+  for (const badShot of ['', 's01/extra', 's 01', 's01\t', 123, {}, { a: 1 }, null, undefined, 1n, Symbol('shot')]) {
+    assert.throws(() => streamName(1, badShot, 'a/b'), RangeError);
+  }
+  for (const badSeed of [-1, 1.5, 4294967296, '1', NaN, Symbol('seed')]) {
+    assert.throws(() => streamName(badSeed, 's01', 'a/b'), RangeError);
+  }
+});
+
+test('随机流拒绝非字符串流名，防止不同入参静默碰撞到空串序列', () => {
+  for (const bad of [123, 456, 0, true, false, {}, { length: 0 }, [], null, undefined, 1n, Symbol('rng'), new String('7/s01/a/b')]) {
+    assert.throws(() => stream(bad), TypeError);
+  }
 });
 
 test('同名的流出同样的序列，和别的流、取数先后无关', () => {

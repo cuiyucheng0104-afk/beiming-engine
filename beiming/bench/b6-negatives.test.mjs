@@ -443,3 +443,20 @@ test('B6-7 12 份夹具、核验模块和本测试文件零泄露、零私有路
   // 夹具对象本身也过一遍泄露门禁（对象口径）
   for (const id of CONTROL_IDS) assert.deepEqual(scanQuestionLeaks(loadControl(id)), [], id);
 });
+
+test('B6-8 randomBeats 对非法或放不下的区间立即抛 RangeError，对高密度贪心死角区间有限步必终止', async () => {
+  const mod = await import('./negatives/level-2-b/run-b6.mjs');
+  assert.equal(typeof mod.randomBeats, 'function', 'run-b6.mjs 应导出带边界与终止保护的 randomBeats');
+  assert.throws(() => mod.randomBeats(1, 5, [0, 10], 4), RangeError);
+  assert.throws(() => mod.randomBeats(1, 2, [10, 10], 1), RangeError);
+  assert.throws(() => mod.randomBeats(1, -1, [0, 10], 1), RangeError);
+  assert.throws(() => mod.randomBeats(1, 2, [0, 10], 0), RangeError);
+  assert.deepEqual(mod.randomBeats(1, 0, [0, 10], 2), []);
+  // 高密度区间 [0, 100) 取 2 点、间隔 55：原拒绝抽样在首点落入 [45, 55) 时必死循环，现须必终止且满足约束
+  for (let seed = 0; seed < 50; seed++) {
+    const beats = mod.randomBeats(seed, 2, [0, 100], 55);
+    assert.equal(beats.length, 2);
+    assert.ok(beats[0] >= 0 && beats[1] < 100 && beats[1] - beats[0] >= 55, `seed=${seed}: ${JSON.stringify(beats)}`);
+  }
+});
+

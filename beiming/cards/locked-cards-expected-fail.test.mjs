@@ -1,16 +1,22 @@
 // 已上锁 measured 卡的缺陷复现用例（预期失败 / todo）：
-// atmo.height-fog、post.grade-cl、post.lens-fx 均位于 fire-breath/film.lock 中且处于 M4 V15 复核晋升的 measured 状态。
+// 下列卡片均位于 fire-breath/film.lock 中且处于 M4 V15 复核晋升的 measured 状态。
 // 按卡文件契约（CF §5.6、status.mjs checkVersionBump / verifyStatusUpdateAuthor），修改实现文件必须升版本，
 // 并由独立复核方重做 1920×1080 实测负对照与晋升后才能重签 film.lock；实现方不得自行改 status 或跳过实测晋升。
-// 因此本分支撤回三张卡的实现改动，在卡目录之外保留复现测试并标为预期失败（todo），不污染任何卡目录哈希。
+// 因此不在任何已上锁卡目录内改动实现，而是在卡目录之外保留复现测试并标为预期失败（todo），不污染任何卡目录哈希。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import * as THREE from 'three';
 import { create as createHeightFog } from './atmosphere/height-fog/three.js';
+import { compileRail } from './motion/sweep-body/index.mjs';
+import { evaluate as evaluateBreath } from './particle/fx-breath/index.mjs';
 import { create as createGradeComp, evaluate as evaluateGradeComp } from './post/grade-cl/comp.mjs';
 import { create as createGradeThree } from './post/grade-cl/three.js';
 import { create as createLensFx } from './post/lens-fx/three.js';
+import { create as createPxLod } from './shading/px-lod/three.js';
+import { create as createThinLine } from './shading/thin-line/three.js';
+import { evaluate as evaluateBake } from './time/bake/index.mjs';
+import { evaluate as evaluatePostState } from './time/fx-post-state/index.mjs';
 
 const sha = (buf) => createHash('sha256').update(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)).digest('base64');
 
@@ -136,5 +142,196 @@ test(
     assert.equal(handle.uniforms.uKick.value, 0, '部分状态覆盖不得残留前帧 kick');
     assert.equal(handle.uniforms.uFringe.value, 0.5);
     handle.dispose();
+  },
+);
+
+test(
+  'fx.post-state（预期失败）：parseFps 应拒绝无斜杠小数串与非整数分数串，且默认帧率应与 24/1 统一',
+  { todo: 'fx.post-state 为已上锁 measured 卡（fire-breath/film.lock），修改实现需升版本并由复核方重做负对照晋升与重签锁文件' },
+  () => {
+    for (const badFps of ['29.97', '24', '24.5/1']) {
+      assert.throws(
+        () => evaluatePostState({ fps: badFps }, {}, 0, 0),
+        (err) => err?.code === 'usage.bad-argument',
+        `fx.post-state 应拒绝非规范有理数帧率串 ${JSON.stringify(badFps)}`,
+      );
+    }
+    const atDefault = evaluatePostState({}, { fadeInSec: 1 }, 24, 0);
+    const at24 = evaluatePostState({ fps: '24/1' }, { fadeInSec: 1 }, 24, 0);
+    assert.deepEqual(atDefault, at24, '未传 inputs.fps 时默认帧率应按 24/1 计算而非 60/1');
+  },
+);
+
+test(
+  'time.bake（预期失败）：parseFps 应拒绝零分子 0/1 与前导零帧率串，且默认帧率应与 24/1 统一',
+  { todo: 'time.bake 为已上锁 measured 卡（fire-breath/film.lock），修改实现需升版本并由复核方重做负对照晋升与重签锁文件' },
+  () => {
+    const spec = {
+      durationS: 2.0,
+      sampleHz: 24,
+      substeps: 1,
+      warmupSteps: 0,
+      interpolation: 'linear',
+      tracks: [
+        { id: 'p', lengthM: 1.5, drag: 0.088, damping: 0.3, windBase: [1, 0], gustAmp: 0, gustTimeS: 0 },
+      ],
+    };
+    assert.throws(
+      () => evaluateBake({ fps: '0/1', time: 0.5 }, { spec }, 0, 0),
+      (err) => err?.code === 'usage.bad-argument',
+      'time.bake 应拒绝分子为 0 的帧率串 0/1',
+    );
+    assert.throws(
+      () => evaluateBake({ fps: '024/1' }, { spec }, 24, 0),
+      (err) => err?.code === 'usage.bad-argument',
+      'time.bake 应拒绝带前导零的帧率串 024/1',
+    );
+    const outDefault = evaluateBake({}, { spec }, 24, 0);
+    assert.equal(outDefault.baked.time, 1, '未传 ctx.fps 时第 24 帧应为 1.0 秒（24/1）而非 0.4 秒（60/1）');
+  },
+);
+
+test(
+  'fx.breath（预期失败）：parseFps 应拒绝零分子 0/1 与前导零帧率串，且默认帧率应与 24/1 统一',
+  { todo: 'fx.breath 为已上锁 measured 卡（fire-breath/film.lock），修改实现需升版本并由复核方重做负对照晋升与重签锁文件' },
+  () => {
+    const spec = { count: 8, seed: 11 };
+    assert.throws(
+      () => evaluateBreath({ fps: '0/1', time: 0.5 }, { spec }, 0, 0),
+      (err) => err?.code === 'usage.bad-argument',
+      'fx.breath 应拒绝分子为 0 的帧率串 0/1',
+    );
+    assert.throws(
+      () => evaluateBreath({ fps: '024/1' }, { spec }, 24, 0),
+      (err) => err?.code === 'usage.bad-argument',
+      'fx.breath 应拒绝带前导零的帧率串 024/1',
+    );
+    const outDefault = evaluateBreath({}, { spec }, 24, 0);
+    const out24 = evaluateBreath({ fps: '24/1' }, { spec }, 24, 0);
+    assert.deepEqual(outDefault.particles, out24.particles, '未传 ctx.fps 时默认帧率应按 24/1 计算而非 60/1');
+  },
+);
+
+function makeSweepRailFixture() {
+  const controlPoints = [
+    [0, 0, 0],
+    [20, 4, 8],
+    [40, 8, -8],
+    [60, 12, 8],
+    [80, 16, 0],
+  ];
+  const probe = compileRail({ controlPoints, railSampleSpacing: 2 });
+  const railS = new Float64Array((probe.n + 1) * 3);
+  for (let j = 0; j <= probe.n; j++) {
+    railS[j * 3] = 0;
+    railS[j * 3 + 1] = 0;
+    railS[j * 3 + 2] = 1;
+  }
+  return { controlPoints, railS };
+}
+
+test(
+  'motion.sweep-body（预期失败 1/3）：compileRail 传 railS 与 seat 区域且未传 railWOverride 时不得丢弃 railW',
+  { todo: 'motion.sweep-body 为已上锁 measured 卡（fire-breath/film.lock），修改实现需升版本并由复核方重做负对照晋升与重签锁文件' },
+  () => {
+    const { controlPoints, railS } = makeSweepRailFixture();
+    const seatOnly = compileRail({
+      controlPoints,
+      railSampleSpacing: 2,
+      zones: [{ kind: 'seat', fromCp: 1, toCp: 3, edge: 2 }],
+      railS,
+    });
+    const seatWithOverride = compileRail({
+      controlPoints,
+      railSampleSpacing: 2,
+      zones: [{ kind: 'seat', fromCp: 1, toCp: 3, edge: 2 }],
+      railS,
+      railWOverride: seatOnly.railW,
+    });
+    assert.deepEqual(
+      seatOnly.railN,
+      seatWithOverride.railN,
+      '传 railS 与 seat 区域且未传 railWOverride 时，railN 应与显式传入同值 railWOverride 一致',
+    );
+  },
+);
+
+test(
+  'motion.sweep-body（预期失败 2/3）：compileRail 不传 zones 仅传 railWOverride 时 railWOverride 不得失效',
+  { todo: 'motion.sweep-body 为已上锁 measured 卡（fire-breath/film.lock），修改实现需升版本并由复核方重做负对照晋升与重签锁文件' },
+  () => {
+    const { controlPoints, railS } = makeSweepRailFixture();
+    const seatOnly = compileRail({
+      controlPoints,
+      railSampleSpacing: 2,
+      zones: [{ kind: 'seat', fromCp: 1, toCp: 3, edge: 2 }],
+      railS,
+    });
+    const overrideOnly = compileRail({
+      controlPoints,
+      railSampleSpacing: 2,
+      railS,
+      railWOverride: seatOnly.railW,
+    });
+    assert.ok(overrideOnly.railW !== null, '无 zones 时传入 railWOverride 仍应生成有效 railW');
+  },
+);
+
+test(
+  'motion.sweep-body（预期失败 3/3）：compileRail 遇到未知 zone.kind 应报错拒绝而非静默落入 railW',
+  { todo: 'motion.sweep-body 为已上锁 measured 卡（fire-breath/film.lock），修改实现需升版本并由复核方重做负对照晋升与重签锁文件' },
+  () => {
+    const { controlPoints } = makeSweepRailFixture();
+    assert.throws(
+      () => compileRail({
+        controlPoints,
+        railSampleSpacing: 2,
+        zones: [{ kind: 'unknown-kind', fromCp: 1, toCp: 3, edge: 2 }],
+      }),
+      (err) => err?.code === 'usage.bad-argument',
+      'compileRail 遇到未知 zone.kind 应以 usage.bad-argument 拒绝',
+    );
+  },
+);
+
+test(
+  'atmo.height-fog（预期失败）：声明 readings:frame-meta 端口的已上锁 measured 卡须实现 Handle.meta()',
+  { todo: 'atmo.height-fog 为已上锁 measured 卡（fire-breath/film.lock），修改实现需升版本并由复核方重做负对照晋升与重签锁文件' },
+  () => {
+    const fog = createHeightFog({ THREE }, {});
+    try {
+      assert.equal(typeof fog.meta, 'function', 'atmo.height-fog 声明了 readings:frame-meta 端口，Handle 须提供 meta(f)');
+      assert.equal(typeof fog.meta(0)?.readings, 'object');
+    } finally {
+      fog.dispose();
+    }
+  },
+);
+
+test(
+  'shade.px-lod（预期失败）：声明 readings:frame-meta 端口的已上锁 measured 卡须实现 Handle.meta()',
+  { todo: 'shade.px-lod 为已上锁 measured 卡（fire-breath/film.lock），修改实现需升版本并由复核方重做负对照晋升与重签锁文件' },
+  () => {
+    const pxLod = createPxLod({ THREE, size: [1920, 1080] }, {});
+    try {
+      assert.equal(typeof pxLod.meta, 'function', 'shade.px-lod 声明了 readings:frame-meta 端口，Handle 须提供 meta(f)');
+      assert.equal(typeof pxLod.meta(0)?.readings, 'object');
+    } finally {
+      pxLod.dispose();
+    }
+  },
+);
+
+test(
+  'shade.thin-line（预期失败）：声明 readings:frame-meta 端口的已上锁 measured 卡须实现 Handle.meta()',
+  { todo: 'shade.thin-line 为已上锁 measured 卡（fire-breath/film.lock），修改实现需升版本并由复核方重做负对照晋升与重签锁文件' },
+  () => {
+    const thinLine = createThinLine({ THREE, size: [1920, 1080] }, {});
+    try {
+      assert.equal(typeof thinLine.meta, 'function', 'shade.thin-line 声明了 readings:frame-meta 端口，Handle 须提供 meta(f)');
+      assert.equal(typeof thinLine.meta(0)?.readings, 'object');
+    } finally {
+      thinLine.dispose();
+    }
   },
 );

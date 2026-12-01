@@ -15,6 +15,7 @@ import { samplePath, smoothClosed } from './path.js';
 const SPACING = 3;   // 等距重采样的点距（像素）
 
 export function createInk(noise) {
+  if (typeof noise !== 'function') throw new TypeError('createInk 需要一个噪声函数，例如 createInk(createNoise2D(mulberry(7)))');
   function line(g, poly, o) {
     if (!poly || poly.length < 3) return;
     const pts = [poly[0]]; let acc = 0;
@@ -38,8 +39,11 @@ export function createInk(noise) {
       start: { taper: (o.t0 ?? 7) * size }, end: { taper: (o.t1 ?? 7) * size },
     });
     const a0 = g.globalAlpha, f0 = g.fillStyle;
-    g.globalAlpha = a0 * (o.alpha ?? 1); g.fillStyle = o.color || '#000'; g.fill(smoothClosed(ol));
-    g.globalAlpha = a0; g.fillStyle = f0;
+    try {
+      g.globalAlpha = a0 * (o.alpha ?? 1); g.fillStyle = o.color || '#000'; g.fill(smoothClosed(ol));
+    } finally {
+      g.globalAlpha = a0; g.fillStyle = f0;
+    }
   }
   const path = (g, cmds, o) => { for (const pl of samplePath(cmds, o.sample ?? 2.5)) line(g, pl, o); };
   return { line, path };

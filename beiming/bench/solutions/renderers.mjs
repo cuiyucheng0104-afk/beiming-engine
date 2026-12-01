@@ -20,7 +20,8 @@ import { create as createPanels } from '../../cards/two-d/layout-panels/comp.mjs
 import { create as createCursor } from '../../cards/two-d/overlay-cursor/comp.mjs';
 import { create as createSubs } from '../../cards/two-d/overlay-subs/comp.mjs';
 import { audioLoudness, blackFreezeDup, deliverSpec } from '../../observe/metrics/index.mjs';
-import { checkAssertion, evaluateAssertion, parseFps, scopeRange } from '../../verify/predicates.mjs';
+import { parseFps } from '../../verify/predicates.mjs';
+import { evaluateBasePredicateDetail } from '../base-predicates.mjs';
 import {
   argsOf as argsOfL1,
   readClosure,
@@ -172,90 +173,17 @@ function makeRng(seed) {
   };
 }
 
-function cmpHolds(value, cmp) {
-  if (!cmp || !Number.isFinite(value)) return false;
-  if (cmp.op === '>=') return value >= cmp.value;
-  if (cmp.op === '<=') return value <= cmp.value;
-  if (cmp.op === 'in') return value >= cmp.lo && value <= cmp.hi;
-  return false;
-}
-
-const dropComparisonUnit = (text) => text.replace(/(\])\s*(?:deg|f|s|mm)\b/g, '$1');
-
 /** 通用基础谓词求值：已上线谓词交 verify/predicates.mjs，planned 几何/环绕/起音谓词由真实量测逐项核对 */
 export function evaluateBasePredicate(text, film, measured, deliverable = null) {
-  const stripped = dropComparisonUnit(text);
-  const checked = checkAssertion(stripped);
-  if (checked.ok) {
-    const res = evaluateAssertion(stripped, film, measured);
-    if (res.status === 'pass' && checked.assertion.name === 'delivery' && deliverable) {
-      const extras = checkProbeDeliverableExtras(measured?.output, deliverable);
-      if (!extras.ok) {
-        return {
-          predicate: text,
-          pass: false,
-          status: 'fail',
-          detail: { ...res, ok: false, status: 'fail', mismatched: extras.mismatched },
-        };
+  return evaluateBasePredicateDetail(text, film, measured, {
+    onPassedBuiltin: (checked) => {
+      if (checked.assertion.name === 'delivery' && deliverable) {
+        const extras = checkProbeDeliverableExtras(measured?.output, deliverable);
+        if (!extras.ok) return { ok: false, detail: { mismatched: extras.mismatched } };
       }
-    }
-    return { predicate: text, pass: res.status === 'pass', status: res.status, detail: res };
-  }
-  const onlyPlanned = Boolean(checked.assertion)
-    && checked.errors.length > 0
-    && checked.errors.every((e) => e.evidence === 'predicate.planned');
-  if (!onlyPlanned) {
-    return { predicate: text, pass: false, status: 'fail', detail: { errors: checked.errors } };
-  }
-  const a = checked.assertion;
-  const bound = checked.bound;
-  const range = scopeRange(a.scope, film);
-  if (!range) return { predicate: text, pass: false, status: 'fail', detail: { reason: '范围无法解析' } };
-
-  if (a.name === 'bbox_w' || a.name === 'bbox_h' || a.name === 'margin_lr' || a.name === 'margin_tb') {
-    const entityName = bound.entity?.kind === 'ident' ? bound.entity.name : null;
-    if (!entityName || !a.cmp || !Array.isArray(measured?.frames)) {
-      return { predicate: text, pass: false, status: 'fail', detail: { reason: '缺少逐帧实体元数据' } };
-    }
-    const inRange = measured.frames.filter((f) => Number.isInteger(f?.frame) && f.frame >= range[0] && f.frame < range[1]);
-    if (!inRange.length) return { predicate: text, pass: false, status: 'fail', detail: { reason: '范围内无帧元数据' } };
-    for (const f of inRange) {
-      const [w, h] = f.meta?.size ?? [];
-      const ent = f.meta?.entities?.find((e) => e?.name === entityName);
-      if (!(w > 0) || !(h > 0) || !Array.isArray(ent?.bbox2d) || ent.bbox2d.length !== 4) {
-        return { predicate: text, pass: false, status: 'fail', detail: { frame: f.frame, reason: '缺少 bbox2d' } };
-      }
-      const [x0, y0, x1, y1] = ent.bbox2d;
-      const val = a.name === 'bbox_w' ? (x1 - x0) / w
-        : a.name === 'bbox_h' ? (y1 - y0) / h
-        : a.name === 'margin_lr' ? Math.min(x0, w - x1) / w
-        : Math.min(y0, h - y1) / h;
-      if (!cmpHolds(val, a.cmp)) {
-        return { predicate: text, pass: false, status: 'fail', detail: { frame: f.frame, value: val } };
-      }
-    }
-    return { predicate: text, pass: true, status: 'pass', detail: { frames: inRange.length } };
-  }
-
-  if (a.name === 'orbit_total') {
-    const cam = bound.camera?.kind === 'ident' ? bound.camera.name : null;
-    const subj = bound.subject?.kind === 'ident' ? bound.subject.name : null;
-    if (!cam || !subj || !a.cmp) return { predicate: text, pass: false, status: 'fail', detail: {} };
-    const deg = measured?.orbitTotalDeg?.[`${cam}:${subj}`];
-    const ok = cmpHolds(deg, a.cmp);
-    return { predicate: text, pass: ok, status: ok ? 'pass' : 'fail', detail: { deg } };
-  }
-
-  if (a.name === 'onset') {
-    const refArg = Object.values(bound).find((v) => v?.kind === 'ref' && v.ref === 'event');
-    const evId = refArg?.id ?? null;
-    const targetFrame = evId ? measured?.eventFrames?.[evId] : null;
-    const onsets = measured?.audioOnsetFrames ?? [];
-    const ok = Number.isFinite(targetFrame) && onsets.some((f) => Math.abs(f - targetFrame) <= 1);
-    return { predicate: text, pass: ok, status: ok ? 'pass' : 'fail', detail: { event: evId, targetFrame } };
-  }
-
-  return { predicate: text, pass: false, status: 'fail', detail: { reason: `未支持的 planned 谓词 ${a.name}` } };
+      return { ok: true };
+    },
+  });
 }
 
 /** 根据逐帧相机位置计算绕目标点的真实累计环绕角（含闭合末步） */

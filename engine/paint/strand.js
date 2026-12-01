@@ -13,6 +13,7 @@ import { ss, seg } from '../core/math.js';
 const D2R = Math.PI / 180;
 
 export function strandSpine(s, t, wind, noise, { n, stretch, wave, drift, sway }) {
+  if (!(Number.isInteger(n) && n >= 1)) throw new TypeError(`strandSpine：n 必须是正整数，收到 ${JSON.stringify(n)}`);
   const segL = s.len * (1 + stretch * wind) / n, C = [];
   let x = s.r[0], y = s.r[1];
   for (let i = 0; i <= n; i++) {
@@ -25,6 +26,7 @@ export function strandSpine(s, t, wind, noise, { n, stretch, wave, drift, sway }
 }
 
 export function strandOutline(spine, s, { bulge = 0.14, taper = [1.45, 0.75], side = [1.08, 0.92] } = {}) {
+  if (!spine || spine.length < 2) return [];
   const N = spine.length - 1, Lp = [], Rp = [];
   for (let i = 0; i <= N; i++) {
     const u = i / N, [px, py, a] = spine[i];

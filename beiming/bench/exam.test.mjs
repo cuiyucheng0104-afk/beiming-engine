@@ -912,3 +912,29 @@ test('exam-16 M4 B19：level-4 四级整镜公开题（42-1）纳入 exam 19 题
   assert.equal(rBadRef.ok, false);
   assert.equal(rBadRef.exitCode, 4);
 });
+
+test('exam-17 谓词统一口径：非有限 size 拒收，且四级评分器拒绝布尔谓词尾随比较', async () => {
+  const { evaluateBasePredicates } = await import('./exam.mjs');
+  const { scoreSteppingStone } = await import('./questions/level-4/evaluate-b18.mjs');
+  const { scoreLevel4Shot } = await import('./questions/level-4/evaluate-b19.mjs');
+
+  const film = { output: { size: [100, 100], fps: '24/1', frames: 24 }, shots: [{ id: 's01', in: 0, out: 24 }] };
+  const res = evaluateBasePredicates(
+    { basePredicates: ['margin_lr(hero) <= 0.5 @ all'] },
+    film,
+    { frames: [{ frame: 0, meta: { size: [Infinity, 100], entities: [{ name: 'hero', bbox2d: [10, 10, 90, 90] }] } }] },
+  );
+  assert.equal(res['margin_lr(hero) <= 0.5 @ all'], 'fail', 'Infinity 画幅尺寸不得通过 margin_lr');
+
+  const q41 = JSON.parse(fs.readFileSync(path.join(QUESTIONS_DIR, 'level-4/41-1.json'), 'utf8'));
+  const ref41 = JSON.parse(fs.readFileSync(path.join(HERE, 'refs/level-4/41-1.json'), 'utf8')).readings;
+  const badQ41 = { ...q41, basePredicates: ['no_cut >= 999 @ all'] };
+  const v41 = scoreSteppingStone(badQ41, ref41);
+  assert.equal(v41.basePass, false, 'b18 布尔谓词尾随比较必须判失败');
+
+  const q42 = JSON.parse(fs.readFileSync(path.join(QUESTIONS_DIR, 'level-4/42-1.json'), 'utf8'));
+  const ref42 = JSON.parse(fs.readFileSync(path.join(HERE, 'refs/level-4/42-1.json'), 'utf8')).readings;
+  const badQ42 = { ...q42, basePredicates: ['no_cut >= 999 @ all'] };
+  const v42 = scoreLevel4Shot(badQ42, ref42);
+  assert.equal(v42.basePass, false, 'b19 布尔谓词尾随比较必须判失败');
+});

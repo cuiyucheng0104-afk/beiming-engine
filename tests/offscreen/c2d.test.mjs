@@ -103,3 +103,105 @@ test('createCanvasFilm：C 路线水墨层（canvasFor + multiply）+ 毛笔题�
     postRun.work.dispose(); postRun.host.dispose();
   }
 });
+
+test('createCanvasFilm：每帧隔离 draw 的 2D 状态变更（漏 restore、裁剪与抛错不污染下一帧）', async t => {
+  try { await (await import('../../engine/offscreen/canvas.mjs')).loadCanvas(); }
+  catch (e) { if (String(e.code).startsWith('env.')) return t.skip(`离屏 Canvas 不可用：${e.message}`); throw e; }
+
+  const makeMockEnv = () => {
+    const THREE = {
+      NoToneMapping: 0,
+      RGBAFormat: 1023,
+      NoColorSpace: '',
+      NearestFilter: 1003,
+      DataTexture: class DataTexture {
+        constructor(_data, width, height) { this.image = { width, height }; }
+        dispose() {}
+      },
+    };
+    const TSL = {
+      texture: () => ({ load: () => ({ rgb: {} }) }),
+      ivec2: () => ({}),
+      vec4: () => ({}),
+      screenCoordinate: { xy: {} },
+      sRGBTransferEOTF: () => ({}),
+    };
+    const renderer = { toneMapping: 0 };
+    const pipeline = () => ({ render() {} });
+    return { THREE, TSL, renderer, pipeline };
+  };
+
+  const W = 16, H = 8;
+  const pxAt = (ctx, x, y) => Array.from(ctx.getImageData(x, y, 1, 1).data);
+
+  const env1 = makeMockEnv();
+  const c1 = await createCanvasFilm({ ...env1, width: W, height: H });
+  const w1 = c1.work({
+    dur: 3 / 24, fps: 24,
+    draw(ctx, _t, f) {
+      if (f === 0) {
+        ctx.fillStyle = '#ff0000';
+        ctx.fillRect(0, 0, W, H);
+        ctx.translate(6, 0);
+        ctx.beginPath();
+        ctx.rect(0, 0, 2, 2);
+        ctx.clip();
+        ctx.save();   // 刻意漏掉 restore()
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, 2, 2);
+      } else if (f === 1) {
+        ctx.fillStyle = '#00ff00';
+        ctx.fillRect(2, 2, 1, 1);
+      }
+    },
+  });
+  w1.render(0);
+  w1.render(1);
+  assert.deepEqual(pxAt(c1.ctx, 0, 0), [0, 0, 0, 0], '上一帧遗留的裁剪与变换不得阻止清屏');
+  assert.deepEqual(pxAt(c1.ctx, 6, 0), [0, 0, 0, 0], '上一帧绘制像素必须全部清净');
+  assert.deepEqual(pxAt(c1.ctx, 2, 2), [0, 255, 0, 255], '下一帧应在默认变换、无裁剪状态下绘制');
+
+  const envRef = makeMockEnv();
+  const cRef = await createCanvasFilm({ ...envRef, width: W, height: H });
+  const wRef = cRef.work({
+    dur: 3 / 24, fps: 24,
+    draw(ctx, _t, f) {
+      if (f === 1) {
+        ctx.fillStyle = '#00ff00';
+        ctx.fillRect(2, 2, 1, 1);
+      }
+    },
+  });
+  wRef.render(1);
+  assert.deepEqual(
+    Array.from(c1.ctx.getImageData(0, 0, W, H).data),
+    Array.from(cRef.ctx.getImageData(0, 0, W, H).data),
+    '顺序渲染第 1 帧必须与直接跳帧渲染逐像素一致',
+  );
+  w1.dispose();
+  wRef.dispose();
+
+  const env2 = makeMockEnv();
+  const c2 = await createCanvasFilm({ ...env2, width: W, height: H });
+  const w2 = c2.work({
+    dur: 2 / 24, fps: 24,
+    draw(ctx, _t, f) {
+      if (f === 0) {
+        ctx.fillStyle = '#ff0000';
+        ctx.fillRect(0, 0, W, H);
+        ctx.beginPath();
+        ctx.rect(0, 0, 2, 2);
+        ctx.clip();
+        ctx.save();
+        throw new Error('simulated c2d draw failure');
+      }
+      ctx.fillStyle = '#0000ff';
+      ctx.fillRect(4, 4, 1, 1);
+    },
+  });
+  assert.throws(() => w2.render(0), /simulated c2d draw failure/);
+  w2.render(1);
+  assert.deepEqual(pxAt(c2.ctx, 0, 0), [0, 0, 0, 0], '抛错帧已绘制像素应在下一帧清净');
+  assert.deepEqual(pxAt(c2.ctx, 4, 4), [0, 0, 255, 255], '抛错帧裁剪状态不得泄漏到下一帧');
+  w2.dispose();
+});

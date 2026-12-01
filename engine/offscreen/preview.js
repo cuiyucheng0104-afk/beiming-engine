@@ -30,8 +30,13 @@ export function extractWorkQuery(search = location.search) {
 export async function createPreviewHost({ THREE, TSL, canvas, width, height, fps = 24, query: defaultQuery = '' }) {
   if (!navigator.gpu) throw new Error('这个浏览器没有 WebGPU（navigator.gpu 不存在）');
   const renderer = new THREE.WebGPURenderer({ canvas: canvas ?? document.createElement('canvas'), antialias: false, powerPreference: 'high-performance' });
-  await renderer.init();
-  if (!renderer.backend.isWebGPUBackend) throw new Error('WebGPURenderer 落到了 WebGL 后端：浏览器拿不到 WebGPU 适配器');
+  try {
+    await renderer.init();
+    if (!renderer.backend.isWebGPUBackend) throw new Error('WebGPURenderer 落到了 WebGL 后端：浏览器拿不到 WebGPU 适配器');
+  } catch (e) {
+    try { renderer.dispose?.(); } catch { /* 忽略清理异常 */ }
+    throw e;
+  }
   renderer.setSize(width, height, false);
   const target = new THREE.RenderTarget(width, height, { colorSpace: THREE.SRGBColorSpace });
   const pipelines = [], works = [];
@@ -52,6 +57,7 @@ export async function createPreviewHost({ THREE, TSL, canvas, width, height, fps
       if (typeof mod.build !== 'function') throw new TypeError(`${url} 没有导出 build(ctx)`);
       const query = opts.query !== undefined ? toSearchParams(opts.query) : new URLSearchParams(baseQuery);
       const work = await mod.build({ THREE, TSL, renderer, width, height, fps, pipeline, query });
+      if (typeof work?.render !== 'function') throw new TypeError(`${url} 的 build() 要返回 { render(f) }`);
       works.push(work);
       return work;
     },
@@ -70,10 +76,13 @@ export async function createPreviewHost({ THREE, TSL, canvas, width, height, fps
       return ts;
     },
     dispose() {
-      for (const w of works) w.dispose?.();
-      for (const p of pipelines) p.dispose?.();
-      target.dispose();
-      renderer.dispose();
+      let firstErr;
+      const run = fn => { try { fn(); } catch (e) { firstErr ??= e; } };
+      for (const w of works) run(() => w.dispose?.());
+      for (const p of pipelines) run(() => p.dispose?.());
+      run(() => target.dispose());
+      run(() => renderer.dispose());
+      if (firstErr !== undefined) throw firstErr;
     },
   };
   return host;

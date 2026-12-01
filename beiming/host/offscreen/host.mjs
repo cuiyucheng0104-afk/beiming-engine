@@ -1,17 +1,54 @@
 // 离屏实验宿主（Node + Dawn WebGPU）：仅供 three 帧源在实验对拍模式下渲染 host:'any'（或实验指定 offscreen）镜头，
 // 并与页面宿主（Chromium WebGL2）做双宿主像素对拍（PSNR ≥ 50 dB 且单通道差 > 5/255 的像素占比 ≤ 0.1%）。
 // 严禁进入主线验收与基准考题；不引用 engine/offscreen/ 旧目录，保持架构守卫 100% 绿灯。
+import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { renderingOf, SHOT_INPUT_EXAM } from '../../kernel/eval/input.mjs';
 import { stream, streamName } from '../../kernel/eval/rng.mjs';
+import { globalFrame } from '../../kernel/eval/time.mjs';
 import { caps, VERSION } from '../../sources/three/caps.mjs';
 import { resolveThreeHost, THREE_HOSTS } from '../../sources/three/hosts.mjs';
 import { planFrame, planOpen, planRender, SourceError } from '../../sources/three/plan.mjs';
+import { monotonicMs } from '../page/clock.js';
+import { clipStats, lumaStats, measureEntity, placeAnchors } from '../page/measure.js';
 
 const bad = (message) => new SourceError('usage.bad-argument', message);
 const isPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const hasExam = (v) => v === true || (typeof v === 'string' && v.trim().length > 0) || (isPlainObj(v) && Object.keys(v).length > 0);
+const META_KEYS = ['texts', 'anchors', 'readings'];
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+function pointsOf(loaded, name, THREE) {
+  const points = [];
+  const v = new THREE.Vector3();
+  const world = new THREE.Matrix4();
+  loaded.entities[name].traverse((o) => {
+    const pos = o.geometry?.attributes.position;
+    if (!pos) return;
+    for (let k = 0; k < (o.isInstancedMesh ? o.count : 1); k++) {
+      if (o.isInstancedMesh) {
+        o.getMatrixAt(k, world);
+        world.premultiply(o.matrixWorld);
+      } else {
+        world.copy(o.matrixWorld);
+      }
+      for (let i = 0; i < pos.count; i++) {
+        points.push(v.fromBufferAttribute(pos, i).applyMatrix4(world).toArray());
+      }
+    }
+  });
+  if (!points.length) throw new Error(`实体 ${name} 没有几何，量不出包围盒`);
+  return points;
+}
+
+function openGlProjection(camera, aspect, THREE) {
+  const glCam = camera.clone(false);
+  glCam.coordinateSystem = THREE.WebGLCoordinateSystem;
+  glCam.aspect = aspect;
+  glCam.updateProjectionMatrix();
+  return [...glCam.projectionMatrix.elements];
+}
 
 function createFrameClock() {
   const queue = new Map();
@@ -152,7 +189,19 @@ export async function openOffscreenHost(opts = {}) {
   }
 
   const library = isPlainObj(opts?.cards) ? opts.cards : {};
-  const CAPS = caps(library, { experimentalHosts: true });
+  const baseCaps = caps({}, { experimentalHosts: true });
+  const CAPS = {
+    ...baseCaps,
+    outputs: {
+      ...baseCaps.outputs,
+      depth: false,
+      objectId: false,
+      normal: false,
+    },
+    sceneQuery: [],
+    modes: ['native-code'],
+    metaNull: ['stats.noise', 'stats.tris', 'lights'],
+  };
   const probed = await probeOffscreenGpu();
   if (!probed.available) {
     throw new SourceError('env.webgpu-unavailable', `Node + Dawn 离屏实验宿主不可用：${probed.reason}`);
@@ -286,11 +335,13 @@ export async function openOffscreenHost(opts = {}) {
         planFrame(frames, f);
         const plan = planRender(CAPS, input.shot, [baseW, baseH], tier, renderOpts, want, locked);
         const [w, h] = plan.size;
-        rt.setSize(w, h);
-        renderer.setSize(w, h, false);
+        const wantColor = plan.layers.includes('color');
+        let stateMs = 0;
+        let renderMs = 0;
+        let readbackMs = 0;
 
-        const sum = new Float64Array(w * h * 4);
-        for (const sub of plan.subs) {
+        const applySub = (sub) => {
+          const t0 = monotonicMs();
           clock.tick(((f + sub) * 1000) / fps);
           loaded.state?.(f, sub);
           if (loaded.camera?.isPerspectiveCamera) {
@@ -302,16 +353,97 @@ export async function openOffscreenHost(opts = {}) {
           }
           loaded.scene.updateMatrixWorld(true);
           loaded.camera.updateMatrixWorld(true);
-          renderer.setRenderTarget(rt);
-          renderer.render(loaded.scene, loaded.camera);
-          const subPx = await renderer.readRenderTargetPixelsAsync(rt, 0, 0, w, h);
-          for (let i = 0; i < sum.length; i++) sum[i] += subPx[i];
+          stateMs += Math.max(0, monotonicMs() - t0);
+        };
+
+        const captureSub0 = () => {
+          if (!loaded.camera?.isPerspectiveCamera) throw new Error('离屏实验宿主现在只量透视相机');
+          const shotMeta = typeof loaded.meta === 'function' ? (loaded.meta(f) ?? {}) : {};
+          if (!isPlainObj(shotMeta)) throw bad('镜头 meta(f) 必须返回普通对象');
+          const badKeys = Object.keys(shotMeta).filter((k) => !META_KEYS.includes(k));
+          if (badKeys.length) throw new Error(`meta(f) 交了不许交的键：${badKeys.join('、')}`);
+
+          const view = [...loaded.camera.matrixWorldInverse.elements];
+          const proj = openGlProjection(loaded.camera, w / h, THREE);
+          const camera = {
+            world: [...loaded.camera.matrixWorld.elements],
+            proj,
+            fovYDeg: loaded.camera.fov,
+            near: loaded.camera.near,
+            far: loaded.camera.far,
+            shutterAngleDeg: plan.angleDeg,
+          };
+          const entityNames = manifest.entities.map((e) => e.name);
+          const anchors = placeAnchors(view, proj, [w, h], Object.entries(shotMeta.anchors ?? {}), entityNames);
+          const entities = manifest.entities.map((e) => {
+            const m = measureEntity(view, proj, [w, h], pointsOf(loaded, e.name, THREE));
+            const role = input.shot.roles?.hero === e.name
+              ? 'hero'
+              : input.shot.roles?.mustSee?.includes(e.name) ? 'mustSee' : null;
+            return {
+              id: e.id,
+              name: e.name,
+              class: e.class,
+              ...(role ? { role } : {}),
+              bbox2d: m.bbox2d,
+              bbox3d: m.bbox3d,
+              visible: null,
+              pxArea: m.pxArea,
+              depth: m.depth,
+              ...(Object.hasOwn(anchors, e.name) ? { anchors: anchors[e.name] } : {}),
+            };
+          });
+          const [rx, ry] = [w / baseW, h / baseH];
+          const texts = (shotMeta.texts ?? []).map((t) => ((rx === 1 && ry === 1) || !Array.isArray(t.bbox2d)
+            ? structuredClone(t)
+            : { ...structuredClone(t), bbox2d: [t.bbox2d[0] * rx, t.bbox2d[1] * ry, t.bbox2d[2] * rx, t.bbox2d[3] * ry] }));
+          const readings = isPlainObj(shotMeta.readings) ? structuredClone(shotMeta.readings) : {};
+          return { camera, entities, texts, readings };
+        };
+
+        let sub0 = null;
+        let colorF32 = null;
+        let rgba = null;
+        if (wantColor) {
+          rt.setSize(w, h);
+          renderer.setSize(w, h, false);
+          const sum = new Float64Array(w * h * 4);
+          for (const sub of plan.subs) {
+            applySub(sub);
+            if (sub === 0 && !sub0) sub0 = captureSub0();
+            const tRender = monotonicMs();
+            renderer.setRenderTarget(rt);
+            renderer.render(loaded.scene, loaded.camera);
+            renderMs += Math.max(0, monotonicMs() - tRender);
+            const tRead = monotonicMs();
+            const subPx = await renderer.readRenderTargetPixelsAsync(rt, 0, 0, w, h);
+            readbackMs += Math.max(0, monotonicMs() - tRead);
+            for (let i = 0; i < sum.length; i++) sum[i] += subPx[i];
+          }
+          colorF32 = Float32Array.from(sum, (v) => v / plan.subs.length);
+          rgba = linearRgbaToUint8(colorF32);
+        }
+        if (!sub0) {
+          applySub(0);
+          sub0 = captureSub0();
         }
 
-        const colorF32 = Float32Array.from(sum, (v) => v / plan.subs.length);
-        const rgba = linearRgbaToUint8(colorF32);
-        const shotMeta = typeof loaded.meta === 'function' ? (loaded.meta(f) ?? {}) : {};
-        const readings = isPlainObj(shotMeta.readings) ? shotMeta.readings : {};
+        const frame = globalFrame(f, input.shot.in);
+        const frameEvents = (input.events?.events ?? [])
+          .filter((e) => e.frame === frame)
+          .map((e) => ({ id: e.id, frame: e.frame }));
+        const stats = wantColor
+          ? {
+            luma: lumaStats(colorF32),
+            ...(input.shot.colorRef === 'display' ? clipStats(colorF32) : {}),
+            noise: null,
+            tris: null,
+          }
+          : null;
+        const colorHash = wantColor
+          ? `sha256:${sha256(Buffer.from(colorF32.buffer, colorF32.byteOffset, colorF32.byteLength))}`
+          : null;
+
         return {
           width: w,
           height: h,
@@ -321,9 +453,20 @@ export async function openOffscreenHost(opts = {}) {
             format: 'meta/0.1',
             film: input.film,
             shot: input.shot.id,
+            frame,
             shotFrame: f,
+            seed: locked.seed,
+            fps: input.output.fps,
             size: [w, h],
-            ...(Object.keys(readings).length ? { readings } : {}),
+            colorRef: input.shot.colorRef,
+            units: { meter: 1, up: 'Y', hand: 'right' },
+            camera: sub0.camera,
+            entities: sub0.entities,
+            lights: null,
+            events: frameEvents,
+            texts: sub0.texts,
+            ...(Object.keys(sub0.readings).length ? { readings: sub0.readings } : {}),
+            stats,
             source: {
               id: input.shot.source,
               renderer: CAPS.id,
@@ -334,6 +477,14 @@ export async function openOffscreenHost(opts = {}) {
               experimental: true,
               samples: plan.pixelSamples,
             },
+            timing: { stateMs, renderMs, readbackMs },
+            origin: {
+              host: ['camera', 'entities', 'lights', 'stats', 'source', 'timing'],
+              shot: ['entities.*.anchors', 'texts', 'readings'],
+              kernel: ['events'],
+            },
+            hash: { color: colorHash },
+            ext: { 'three.experimental': true },
           },
         };
       },

@@ -13,6 +13,14 @@ import { assertEvalRoot, resolveEvalRoot } from './session/sandbox.mjs';
 import { isCalendarDate } from '../cards/status.mjs';
 import { isPlainObject, withFileLock } from '../jobs/ledger.mjs';
 import { BOARD_FORMAT, appendBoardHistory, buildBoard, buildHiddenIdMap, renderBoardHtml } from './board.mjs';
+import {
+  hasDuplicateJsonKeys,
+  hasLocalPath,
+  hasPrivateMarker,
+  inspectRawJsonLeaks,
+  listRegularTargets,
+  publishFilesAtomic,
+} from './publish.mjs';
 import { RESULT_FORMAT, SOURCES, hasBlockedByChanged, runExamQuestion } from './runner.mjs';
 import { scanQuestionLeaks, validateQuestion } from './validate-question.mjs';
 
@@ -35,18 +43,38 @@ export const B19_LEVEL4_SHOT_IDS = Object.freeze(['42-1']);
 
 const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
-function hasLocalPath(value) {
-  const plain = value.normalize('NFKC').replace(/\p{Cf}/gu, '');
-  return /file:\/|~[\\/]|(?<![a-z0-9])[a-z]:[\\/]|\\\\[^\\/\s]+[\\/][^\\/\s]+/i.test(plain)
-    || /(?<![\p{L}\p{N}_.])(?<!https?:\/)\/(?:Users|home|tmp|var|private|etc|opt|Volumes|mnt|root|usr|proc|dev|bin|sbin|lib|Library|System|Applications)(?:[\\/]|$)/iu.test(plain);
-}
-
-function hasPrivateMarker(s) {
-  return scanQuestionLeaks(String(s)).some((l) => l.code !== 'local-path');
-}
-
 function shownPath(s) {
   return /^(?:[\\/]|file:|~[\\/]|[a-z]:[\\/])/i.test(s) || hasLocalPath(s) || hasPrivateMarker(s) ? '<路径已隐去>' : s;
+}
+
+function gateRawJson(raw, what) {
+  const { overflow, leaks } = inspectRawJsonLeaks(raw);
+  if (overflow) {
+    throw usageError(`${what}含有超长词元，无法完成泄露扫描`, '检查输入 JSON 文件后重试', 'usage.bad-argument');
+  }
+  if (leaks.length > 0) {
+    throw contractError('contract.leak-detected', `${what}含有私有内容`, '移除泄露内容后重试');
+  }
+  if (hasDuplicateJsonKeys(raw)) {
+    throw usageError(`${what}含有重复的 JSON 键`, '去重 JSON 键后重试', 'usage.bad-argument');
+  }
+}
+
+function readGatedJson(file, what) {
+  let raw, data;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    const code = typeof e?.code === 'string' ? e.code : '读取失败';
+    throw usageError(`无法读取${what}（${code}）`, '检查文件路径与权限后重试', 'usage.bad-argument');
+  }
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw usageError(`${what}不是合法的 JSON`, '修正 JSON 语法后重试', 'usage.bad-argument');
+  }
+  gateRawJson(raw, what);
+  return { raw, data };
 }
 
 function withErrorMeta(err, code, exitCode) {
@@ -759,14 +787,22 @@ function collectEvalResults(evalRoot) {
   const files = listJsonFilesRecursive(evalRoot, RUN_PRIVATE_DIRS);
   const results = [];
   for (const abs of files) {
-    let data;
+    let raw, data;
     try {
-      data = JSON.parse(fs.readFileSync(abs, 'utf8'));
+      raw = fs.readFileSync(abs, 'utf8');
+      data = JSON.parse(raw);
     } catch {
       continue;
     }
     if (data?.format === RESULT_FORMAT) {
-      results.push(projectResultForBoard(data));
+      if (hasDuplicateJsonKeys(raw)) {
+        throw usageError('结果文件含有重复的 JSON 键', '去重 JSON 键后重试', 'usage.bad-argument');
+      }
+      const projected = projectResultForBoard(data);
+      if (scanSuiteLeaks(projected).length > 0) {
+        throw contractError('contract.leak-detected', '结果文件含有私有内容', '移除泄露内容后重试');
+      }
+      results.push(projected);
     }
   }
   return results;
@@ -787,11 +823,14 @@ function loadCardsForBoard(cardsDir) {
   const cards = [];
   for (const abs of files) {
     const raw = fs.readFileSync(abs, 'utf8');
-    if (scanQuestionLeaks(raw).length > 0) {
-      throw contractError('contract.leak-detected', '卡文件含有私有内容', '移除泄露内容后重试');
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      throw usageError('卡文件不是合法的 JSON', '修正卡文件 JSON 语法后重试', 'usage.bad-argument');
     }
-    const data = JSON.parse(raw);
     if (path.basename(abs) === 'card.json' || data?.format === 'card/0.1') {
+      gateRawJson(raw, '卡文件');
       cards.push(data);
     }
   }
@@ -808,11 +847,7 @@ function loadPriorsForBoard(priors) {
       if (hasPrivateMarker(item)) {
         throw usageError(`priors[${i}] 路径含有私有标记`, '使用合规文件路径', 'usage.bad-argument');
       }
-      const raw = fs.readFileSync(path.resolve(item), 'utf8');
-      if (scanQuestionLeaks(raw).length > 0) {
-        throw contractError('contract.leak-detected', '先验表含有私有内容', '移除泄露内容后重试');
-      }
-      return JSON.parse(raw);
+      return readGatedJson(path.resolve(item), '先验表').data;
     }
     return item;
   });
@@ -940,32 +975,13 @@ function writeSuiteAtomic(boardDir, names, buildFn) {
   return withFileLock(path.join(boardDir, 'history.json'), (locked) => {
     const historyFile = locked();
     const dir = path.dirname(historyFile);
-    const existing = names.filter((name) => {
-      const st = fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false });
-      if (st && !st.isFile()) throw usageError(`输出目标 ${name} 必须是普通文件`, '检查 --board-dir', 'usage.bad-argument');
-      return Boolean(st);
+    const existing = listRegularTargets(dir, names, (name) => {
+      throw usageError(`输出目标 ${name} 必须是普通文件`, '检查 --board-dir', 'usage.bad-argument');
     });
-    const existingHistory = existing.includes('history.json') ? JSON.parse(fs.readFileSync(historyFile, 'utf8')) : [];
+    const existingHistory = existing.includes('history.json') ? readGatedJson(historyFile, '已有的历史').data : [];
     const priorIdentities = collectPriorIdentities(dir, existing);
     const rendered = buildFn(existingHistory, priorIdentities);
-    const staging = fs.mkdtempSync(path.join(dir, '.suite-'));
-    const replaced = [];
-    try {
-      for (const name of existing) fs.copyFileSync(path.join(dir, name), path.join(staging, `${name}.old`));
-      for (const name of names) fs.writeFileSync(path.join(staging, name), rendered.contents[name]);
-      for (const name of names) {
-        fs.renameSync(path.join(staging, name), path.join(dir, name));
-        replaced.push(name);
-      }
-    } catch (error) {
-      for (const name of replaced.reverse()) {
-        if (existing.includes(name)) fs.renameSync(path.join(staging, `${name}.old`), path.join(dir, name));
-        else fs.unlinkSync(path.join(dir, name));
-      }
-      throw error;
-    } finally {
-      fs.rmSync(staging, { recursive: true, force: true });
-    }
+    publishFilesAtomic(dir, names, rendered.contents, { prefix: '.suite-', existing });
     return rendered.meta;
   });
 }
@@ -1141,7 +1157,7 @@ export async function runExamSuite({
 
   const { historyRows, suiteReport } = writeSuiteAtomic(
     resolvedBoardDir,
-    ['board.json', 'history.json', 'index.html', 'suite-report.json'],
+    ['board.json', 'index.html', 'suite-report.json', 'history.json'],
     (existingHistory, priorIdentities) => {
       const retiredHidden = maskHiddenIds ? priorIdentities.filter((item) => item.hidden === true) : [];
       const priorPublicIds = priorIdentities.filter((item) => item.hidden === false).map((item) => item.questionId);
@@ -1371,11 +1387,7 @@ async function runFullCli({ opts }, ctx, mode) {
   requireCommonOpts(opts);
   let previousBlockedBy = {};
   if (opts['previous-blocked-by']) {
-    try {
-      previousBlockedBy = JSON.parse(fs.readFileSync(path.resolve(opts['previous-blocked-by']), 'utf8'));
-    } catch {
-      throw usageError('无法读取 --previous-blocked-by 文件', '提供合法 JSON 文件', 'usage.bad-argument');
-    }
+    previousBlockedBy = readGatedJson(path.resolve(opts['previous-blocked-by']), '--previous-blocked-by 文件').data;
   }
   try {
     const res = await runExamSuite({

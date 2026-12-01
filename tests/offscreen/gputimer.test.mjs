@@ -51,6 +51,87 @@ test('createGpuTimer：设备没有 timestamp-query 时返回 null（调用方�
   assert.equal(createGpuTimer({ features: new Set() }), null);
 });
 
+test('createGpuTimer：read() 在 mapAsync 前清空已读标记且失败/异常后仍释放映射并不污染后续帧', async () => {
+  const hadUsage = Object.prototype.hasOwnProperty.call(globalThis, 'GPUBufferUsage');
+  const hadMap = Object.prototype.hasOwnProperty.call(globalThis, 'GPUMapMode');
+  const prevUsage = globalThis.GPUBufferUsage;
+  const prevMap = globalThis.GPUMapMode;
+  globalThis.GPUBufferUsage ??= { STORAGE: 1, QUERY_RESOLVE: 2, COPY_SRC: 4, COPY_DST: 8, MAP_READ: 16 };
+  globalThis.GPUMapMode ??= { READ: 1 };
+  try {
+    let mapImpl = () => Promise.resolve();
+    let getRangeImpl = (_off, len) => {
+      const ab = new ArrayBuffer(len);
+      const view = new BigUint64Array(ab);
+      for (let i = 0; i < view.length; i++) view[i] = BigInt(i) * 1_000_000n;
+      return ab;
+    };
+    let unmapCount = 0;
+    const readBuf = {
+      mapAsync: (...a) => mapImpl(...a),
+      getMappedRange: (...a) => getRangeImpl(...a),
+      unmap: () => { unmapCount++; },
+      destroy() {},
+    };
+    const mockDevice = {
+      features: new Set(['timestamp-query']),
+      createShaderModule: () => ({}),
+      createComputePipeline: () => ({ getBindGroupLayout: () => ({}) }),
+      createBuffer: ({ usage }) => ((usage & globalThis.GPUBufferUsage.MAP_READ) ? readBuf : { destroy() {} }),
+      createBindGroup: () => ({}),
+      createQuerySet: () => ({ destroy() {} }),
+      createCommandEncoder: () => ({
+        beginComputePass: () => ({ setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} }),
+        resolveQuerySet() {},
+        copyBufferToBuffer() {},
+        finish: () => ({}),
+      }),
+      queue: { submit() {} },
+    };
+
+    const timer = createGpuTimer(mockDevice, { capacity: 16 });
+    // 1. mapAsync 挂起期间写入下一帧标记，不能导致第一帧 read() 长度不匹配
+    let resolveMap;
+    mapImpl = () => new Promise(r => { resolveMap = r; });
+    timer.mark('a');
+    timer.end();
+    const p1 = timer.read();
+    timer.mark('b');
+    timer.end();
+    resolveMap();
+    const r1 = await p1;
+    assert.deepEqual(r1.spans.map(s => s.label), ['a']);
+
+    // 2. 下一帧正常读出 'b'
+    mapImpl = () => Promise.resolve();
+    const r2 = await timer.read();
+    assert.deepEqual(r2.spans.map(s => s.label), ['b']);
+
+    // 3. mapAsync 失败后 labels 必须已清空，不残留污染后续帧
+    mapImpl = () => Promise.reject(new Error('map failed'));
+    timer.mark('stale');
+    timer.end();
+    await assert.rejects(() => timer.read(), /map failed/);
+    mapImpl = () => Promise.resolve();
+    timer.mark('fresh');
+    timer.end();
+    const r3 = await timer.read();
+    assert.deepEqual(r3.spans.map(s => s.label), ['fresh']);
+
+    // 4. getMappedRange 抛错时仍须调用 unmap()
+    unmapCount = 0;
+    getRangeImpl = () => { throw new Error('range boom'); };
+    timer.mark('x');
+    timer.end();
+    await assert.rejects(() => timer.read(), /range boom/);
+    assert.equal(unmapCount, 1, 'getMappedRange 抛错时必须调用 readBuf.unmap()');
+    timer.dispose();
+  } finally {
+    if (!hadUsage) delete globalThis.GPUBufferUsage; else globalThis.GPUBufferUsage = prevUsage;
+    if (!hadMap) delete globalThis.GPUMapMode; else globalThis.GPUMapMode = prevMap;
+  }
+});
+
 async function gpuHost(t, opts) {
   try {
     const { loadGpu } = await import('../../engine/offscreen/load.mjs');

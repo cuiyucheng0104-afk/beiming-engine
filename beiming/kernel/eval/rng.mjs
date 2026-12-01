@@ -1,12 +1,15 @@
 // 命名随机流：一条序列只由流名决定，和别的流存不存在、调用先后无关。
 // 纯函数，不依赖渲染库；页面和 node 两边都引用。
 
+const SHOT = /^[^/\s]+$/;
 const ARG = /^[^/\s]+\/[^/\s]+$/;
+const show = (v) => (typeof v === 'string' ? JSON.stringify(v) : typeof v === 'object' && v !== null ? Object.prototype.toString.call(v) : String(v));
 
 /** 流名 = <镜头种子>/<镜头>/<用途>/<对象>；arg 是调用方给的 "<用途>/<对象>"。 */
 export function streamName(seed, shotId, arg) {
-  if (!Number.isInteger(seed) || seed < 0 || seed > 4294967295) throw new RangeError(`镜头种子必须是 [0, 4294967295] 里的整数，给的是 ${seed}`);
-  if (typeof arg !== 'string' || !ARG.test(arg)) throw new RangeError(`随机流的参数必须是 "<用途>/<对象>"，给的是 ${JSON.stringify(arg)}`);
+  if (!Number.isInteger(seed) || seed < 0 || seed > 4294967295) throw new RangeError(`镜头种子必须是 [0, 4294967295] 里的整数，给的是 ${show(seed)}`);
+  if (typeof shotId !== 'string' || !SHOT.test(shotId)) throw new RangeError(`镜头标识必须是不含 / 和空白的非空字符串，给的是 ${show(shotId)}`);
+  if (typeof arg !== 'string' || !ARG.test(arg)) throw new RangeError(`随机流的参数必须是 "<用途>/<对象>"，给的是 ${show(arg)}`);
   return `${seed}/${shotId}/${arg}`;
 }
 
@@ -15,6 +18,7 @@ export function streamName(seed, shotId, arg) {
  * 流名先散列成四个 32 位状态（cyrb128），再用 sfc32 出数；每条流的状态只在自己的闭包里。
  */
 export function stream(name) {
+  if (typeof name !== 'string') throw new TypeError(`随机流名必须是字符串，给的是 ${typeof name}`);
   let h1 = 1779033703, h2 = 3144134277, h3 = 1013904242, h4 = 2773480762;
   for (let i = 0; i < name.length; i++) {
     const k = name.charCodeAt(i);

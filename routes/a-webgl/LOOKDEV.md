@@ -38,7 +38,7 @@ npm run film -- stills films/<名> --times 1.5,3.6,6.5                 # 钥匙�
 npm run film -- stills films/<名> --times 1.5,6.5 --query sil=1       # 剪影检查（三维主体涂黑、白底、不过后期）
 ```
 
-每张钥匙帧配三样检查，结果写进 `review/`：剪影（`sil_*.jpg` 缩到 160 px 宽仍认得出主体）、灰度缩略图（`ffmpeg -i <帧> -vf "format=gray,scale=240:-2,gblur=sigma=2" <缩略图>.png`，主体是第一落点）、与基准帧的同帧对照（北冥画风对 `media/shot_*.jpg`）。再出一条色彩脚本条（每镜一张，时间顺序并排，`python tools/contact_sheet.py`）。
+每张钥匙帧配三样检查，结果写进 `review/`：剪影（`sil_*.jpg` 缩到 160 px 宽仍认得出主体）、灰度缩略图（`ffmpeg -i <帧> -vf "format=gray,scale=240:-2,gblur=sigma=2" <缩略图>.png`，主体是第一落点）、与基准帧的同帧对照（北冥画风对 `media/shot_*.jpg`）。再出一条色彩脚本条（每镜一张，时间顺序并排，`node tools/env/py.mjs tools/contact_sheet.py`）。
 
 ## 4. ⛔ look 闸：用户签认
 
@@ -81,4 +81,4 @@ node tools/lookdev/sweep.mjs . --t 1.0 --q test=look --q kr=3,5,7      # 自测�
 - 跳过钥匙帧直接做整片；或者把参考图、别的工具出的图当钥匙帧。
 - 在镜头模块里直接写后期数值（绕开注册表）；或者给 `lookOverrides` 写超出范围的值后把 `strict` 关掉。
 - 把 `tonal-40` 的某一组当成「用户选过的画风」；把 `indirect` 写成 `approved`。
-- 改了 `src/` 原片去试画风（原片是基准，只读）。
+- 改了 `films/beiming-10s/src/` 原片去试画风（原片是基准，只读）。

@@ -29,6 +29,8 @@
 import { clamp, lerp } from '../core/math.js';
 
 export function catmullRom(P, steps) {
+  if (!(Number.isInteger(steps) && steps >= 1)) throw new TypeError(`catmullRom：steps 必须是正整数，收到 ${JSON.stringify(steps)}`);
+  if (!P || !P.length) return { pts: [], L: [], total: 0 };
   const out = [];
   for (let i = 0; i < P.length - 1; i++) {
     const p0 = P[Math.max(0, i - 1)], p1 = P[i], p2 = P[i + 1], p3 = P[Math.min(P.length - 1, i + 2)];
@@ -50,6 +52,9 @@ export function pointAt(sp, d) {
 }
 
 export function spanPoints(sp, d0, d1, step, f) {
+  if (!(typeof step === 'number' && Number.isFinite(step) && step > 0)) {
+    throw new TypeError(`spanPoints：step 必须是有限正数，收到 ${JSON.stringify(step)}`);
+  }
   const pts = [];
   for (let d = d0; d < d1; d += step) { const q = pointAt(sp, d); pts.push([q[0], q[1], f(d)]); }
   const q1 = pointAt(sp, d1); pts.push([q1[0], q1[1], f(d1)]);
@@ -57,8 +62,10 @@ export function spanPoints(sp, d0, d1, step, f) {
 }
 
 export function project(sp, x, y) {
-  let best = 1e9, bs = 0, side = 1;
   const { pts, L } = sp;
+  if (!pts.length) return [Infinity, 0, 1];
+  if (pts.length === 1) return [Math.hypot(pts[0][0] - x, pts[0][1] - y), L[0] ?? 0, 1];
+  let best = Infinity, bs = 0, side = 1;
   for (let i = 0; i < pts.length - 1; i++) {
     const ax = pts[i][0], ay = pts[i][1], bx = pts[i + 1][0], by = pts[i + 1][1];
     const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy || 1e-9;

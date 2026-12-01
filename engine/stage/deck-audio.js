@@ -172,7 +172,7 @@ export function createDeckAudio() {
   }
 
   // 登记或更新单个分轨（懒初始化：不在手势前主动创建实时 AudioContext）
-  function setStem(key, { name, buffer, volume = 1 } = {}) {
+  function setStem(key, { name, buffer, volume } = {}) {
     let st = stems.get(key);
     if (!st) {
       let g = null;
@@ -180,14 +180,14 @@ export function createDeckAudio() {
         g = audioCtx.createGain();
         g.connect(masterGain);
       }
-      st = { name: name || key, buffer: null, gainNode: g, muted: false, soloed: false, volume };
+      st = { name: name || key, buffer: null, gainNode: g, muted: false, soloed: false, volume: volume ?? 1 };
       stems.set(key, st);
     } else if (!st.gainNode && audioCtx && masterGain) {
       st.gainNode = audioCtx.createGain();
       st.gainNode.connect(masterGain);
     }
     st.buffer = buffer ?? st.buffer;
-    st.volume = volume;
+    if (volume !== undefined) st.volume = volume;
     st.name = name || st.name;
     if (audioCtx) {
       applyGains(true);

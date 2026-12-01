@@ -458,11 +458,16 @@ export function foregroundTexture({ seed = 5, w = 1600, h = 700 } = {}) {
 }
 
 // ───────── 底板：读共享登记表 assets/plates/plates.json，按 file 取图、取关键位置（不往代码里手抄坐标） ─────────
-// engine/stage/plates.js 的 loadPlates 按页面相对的 url 取图，作品页在 films/<名>/ 下会取错，这里按登记表的 file 自己拼地址。
+// 相对 ../../assets/plates/ 解析登记表并缓存，提供按单张名读取与水平翻转的便捷封装。
 const PLATES = new URL('../../assets/plates/', import.meta.url);
 let REG = null;
 export async function plateMeta(name) {
-  REG ??= await (await fetch(new URL('plates.json', PLATES))).json();
+  if (!REG) {
+    const url = new URL('plates.json', PLATES);
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`底板登记表加载失败：${url}（HTTP ${res.status}）`);
+    REG = await res.json();
+  }
   const m = REG.plates.find(p => p.name === name);
   if (!m) throw new Error(`assets/plates/plates.json 里没有底板 ${name}`);
   return m;

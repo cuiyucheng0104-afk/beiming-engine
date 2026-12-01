@@ -13,8 +13,10 @@ const C_BIAS = (128 << 18) + (1 << 17);
 
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 
+const isValidYuvSize = (w, h) => Number.isInteger(w) && Number.isInteger(h) && w >= 2 && h >= 2 && w % 2 === 0 && h % 2 === 0;
+
 export function rgbaToYuv420pCpu(rgba, width, height) {
-  if (width < 2 || height < 2 || width % 2 || height % 2) throw new RangeError(`yuv420p 要求偶数宽高，收到 ${width}x${height}`);
+  if (!isValidYuvSize(width, height)) throw new RangeError(`yuv420p 要求偶数宽高，收到 ${width}x${height}`);
   if (rgba.length !== width * height * 4) throw new RangeError(`RGBA 字节数不符：收到 ${rgba.length}，应为 ${width * height * 4}`);
   const luma = width * height, cw = width >> 1, ch = height >> 1, chroma = cw * ch;
   const out = new Uint8Array(luma + chroma * 2);
@@ -115,7 +117,7 @@ function getPipeline(device) {
 }
 
 export function createYuvPacker({ device, width, height }) {
-  if (width < 2 || height < 2 || width % 2 || height % 2) throw new RangeError(`yuv420p 要求偶数宽高，收到 ${width}x${height}`);
+  if (!isValidYuvSize(width, height)) throw new RangeError(`yuv420p 要求偶数宽高，收到 ${width}x${height}`);
   const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
   const strideU32 = bytesPerRow >>> 2;
   const lumaPixels = width * height, lumaWords = lumaPixels >>> 2;
@@ -151,19 +153,24 @@ export function createYuvPacker({ device, width, height }) {
     packTexture(gpuTexture) {
       if (disposed) return Promise.reject(new Error('YuvPacker 已释放'));
       const staging = takeStaging();
-      const encoder = device.createCommandEncoder();
-      encoder.copyTextureToBuffer(
-        { texture: gpuTexture, origin: { x: 0, y: 0, z: 0 } },
-        { buffer: srcBuf, bytesPerRow },
-        { width, height, depthOrArrayLayers: 1 },
-      );
-      const pass = encoder.beginComputePass();
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, bindGroup);
-      pass.dispatchWorkgroups(workgroups);
-      pass.end();
-      encoder.copyBufferToBuffer(yuvBuf, 0, staging, 0, gpuBytes);
-      device.queue.submit([encoder.finish()]);
+      try {
+        const encoder = device.createCommandEncoder();
+        encoder.copyTextureToBuffer(
+          { texture: gpuTexture, origin: { x: 0, y: 0, z: 0 } },
+          { buffer: srcBuf, bytesPerRow },
+          { width, height, depthOrArrayLayers: 1 },
+        );
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+        pass.dispatchWorkgroups(workgroups);
+        pass.end();
+        encoder.copyBufferToBuffer(yuvBuf, 0, staging, 0, gpuBytes);
+        device.queue.submit([encoder.finish()]);
+      } catch (err) {
+        try { staging.destroy(); } catch { /* 已销毁 */ }
+        throw err;
+      }
 
       return staging.mapAsync(M.READ).then(() => {
         const mapped = new Uint8Array(staging.getMappedRange(0, gpuBytes));
