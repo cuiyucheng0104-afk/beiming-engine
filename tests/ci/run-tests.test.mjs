@@ -618,8 +618,9 @@ test('timingBoundLines（Python）：认出由时钟算出的量做上界断言�
     'def timed():',
     '    took = time.monotonic() - t0',
     '    self.assertLess(took, 4)',                     // 29
+    '    assert (took < 4)',                            // 30：外层带括号
   ].join('\n');
-  assert.deepEqual(timingBoundLines(src, 'python'), [6, 7, 8, 9, 13, 14, 15, 29]);
+  assert.deepEqual(timingBoundLines(src, 'python'), [6, 7, 8, 9, 13, 14, 15, 29, 30]);
   assert.equal(isSerialPyTest("import x\nBEIMING_TEST_SERIAL = '原因'\n"), true);
   assert.equal(isSerialPyTest("# BEIMING_TEST_SERIAL = '只是注释'\n"), false);
 });
@@ -649,8 +650,17 @@ test('timingBoundLines（Node）：assert / assert.ok 里对墙钟耗时的上�
     'assert.ok(Date.now() < deadline);',                           // 两侧都是计时量
     'const ns = process.hrtime.bigint() - start;',
     'assert(ns < 10n);',                                           // 23
+    'assert.ok((elapsed < 100));',                                 // 24：外层带括号
+    'assert.ok(elapsed >= 1 && (elapsed < 100), "m");',            // 25：子句带括号
+    'assert.ok((elapsed > 1));',                                   // 带括号的下界不算
+    'const elapsed = text.indexOf("x");',                          // 重新声明成别的东西
+    'assert.ok((elapsed < 0 || elapsed < 9));',                    // 不再算计时量
+    'const at = {};',
+    "at['end'] = Date.now();",
+    "const took = at['end'] - at['start'];",
+    'assert.ok(took < 2500);',                                     // 32：按键存的时间算出来的量
   ].join('\n');
-  assert.deepEqual(timingBoundLines(src, 'node'), [5, 6, 7, 8, 9, 23]);
+  assert.deepEqual(timingBoundLines(src, 'node'), [5, 6, 7, 8, 9, 23, 24, 25, 32]);
   assert.equal(isSerialNodeTest("import x from 'y';\nexport const BEIMING_TEST_SERIAL = '原因';\n"), true);
   assert.equal(isSerialNodeTest("// export const BEIMING_TEST_SERIAL = '只是注释';\n"), false);
   assert.equal(isSerialNodeTest("const BEIMING_TEST_SERIAL = '没有 export';\n"), false);
@@ -735,4 +745,22 @@ setInterval(() => {}, 1000);`;
   assert.equal(r.timedOut, true);
   const pid = +fs.readFileSync(pidFile, 'utf8');
   assert.ok(await waitFor(() => !alive(pid), 10000), `孙进程 ${pid} 还在`);
+});
+
+test('run：超时后握着输出管道的孙进程另建了进程组时，宽限一过总控关掉自己这一头的管道、按超时结算，不等它放手', { skip: WIN && 'Windows 没有进程组', timeout: 60000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-run-detached-'));
+  const pidFile = path.join(dir, 'grandchild.pid');
+  // 孙进程 detached（自己的进程组，总控按组清不到它）、继承标准输出、不理 SIGTERM、一直不退出；它是本测试起的，收尾按记下的进程号清
+  t.after(() => {
+    try { process.kill(+fs.readFileSync(pidFile, 'utf8'), 'SIGKILL'); } catch { /* 已不在 */ }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const leader = `const { spawn } = require('node:child_process');
+spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(process.env.BM_PIDFILE, String(process.pid)); setInterval(() => {}, 1000)"], { stdio: ['ignore', 'inherit', 'inherit'], detached: true }).unref();
+setInterval(() => {}, 1000);`;
+  // 修之前这里要等孙进程自己放开管道（永远不会），由测试的 timeout 判失败
+  const r = await run(process.execPath, ['-e', leader], { env: { ...process.env, BM_PIDFILE: pidFile }, timeoutMs: 250, stdout: 'capture', stderr: 'capture' });
+  assert.equal(r.timedOut, true);
+  assert.equal(r.leaked, true, '组外还握着管道的进程要记为残留');
+  assert.ok(alive(+fs.readFileSync(pidFile, 'utf8')), '组外的孙进程不该被总控按名字或进程号以外的方式清掉');
 });

@@ -194,20 +194,13 @@ export function run(cmd, args, opts = {}) {
       if (process.platform === 'win32') { killTree(child, signal); return; }
       try { process.kill(-child.pid, signal); } catch { /* 组已空 */ }
     };
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        timedOut = true; killGroup('SIGTERM');
-        hard = setTimeout(() => killGroup('SIGKILL'), 3000);
-      }, timeoutMs);
-    }
-    let spawnError = null;
-    child.on('error', e => { spawnError = e; });
-    // 超时后首领已经退出：组里剩下的不再给宽限，直接强杀，管道随之关闭
-    child.on('exit', () => { if (timedOut) killGroup('SIGKILL'); });
-    child.on('close', (code, signal) => {
+    let settled = false, graceOver = false;
+    const settle = (code, signal, forced) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer); clearTimeout(hard); live.delete(child);
       // 进程组里还有孙进程（例如测试启动后没关的浏览器、服务器）：记为残留并清掉
-      let leaked = false;
+      let leaked = forced;
       if (process.platform !== 'win32' && child.pid) {
         try { process.kill(-child.pid, 0); leaked = true; process.kill(-child.pid, 'SIGKILL'); } catch { /* 组已空 */ }
       }
@@ -215,7 +208,25 @@ export function run(cmd, args, opts = {}) {
         code, signal, timedOut, leaked, error: spawnError, durationMs: Date.now() - t0,
         stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'),
       });
-    });
+    };
+    // 宽限结束且首领已退出，管道却还没关：握着管道的是组外的进程（另建了进程组），不按名字去找它，
+    // 由总控关掉自己这一头的管道，按超时结算
+    const forceClose = () => {
+      if (settled || child.exitCode === null && child.signalCode === null) return;
+      for (const s of [child.stdout, child.stderr]) if (s && !s.destroyed) s.destroy();
+      settle(child.exitCode, child.signalCode, true);
+    };
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true; killGroup('SIGTERM');
+        hard = setTimeout(() => { graceOver = true; killGroup('SIGKILL'); forceClose(); }, 3000);
+      }, timeoutMs);
+    }
+    let spawnError = null;
+    child.on('error', e => { spawnError = e; });
+    // 超时后首领已经退出：组里剩下的不再给宽限，直接强杀，管道随之关闭；宽限已过的直接结算
+    child.on('exit', () => { if (timedOut) { killGroup('SIGKILL'); if (graceOver) forceClose(); } });
+    child.on('close', (code, signal) => settle(code, signal, false));
   });
 }
 
@@ -676,6 +687,9 @@ function stripComment(line, kind) {
 // 两侧都是计时量（同一次运行里的对照比值）不算；下界（耗时至少多少）不算
 function upperBound(expr, refs, kind) {
   for (const clause of splitTop(expr, kind === 'python' ? /^\s(?:and|or)\s/ : /^(?:&&|\|\|)/).filter((_, i) => i % 2 === 0)) {
+    // 整个子句外面套着括号（assert.ok((elapsed < 100))）：剥掉再看
+    const c = clause.trim();
+    if (c.startsWith('(') && inParens(c, 0) === c.slice(1, -1)) { if (upperBound(c.slice(1, -1), refs, kind)) return true; continue; }
     const parts = splitTop(clause, /^(?:<=|>=|<(?![<-])|>(?![>=]))/);
     for (let i = 1; i + 1 < parts.length; i += 2) {
       const [left, op, right] = [parts[i - 1], parts[i], parts[i + 1]];
@@ -705,7 +719,7 @@ export function timingBoundLines(text, kind = 'python') {
     for (let grew = true; grew;) {
       grew = false;
       for (const l of lines) {
-        for (const m of l.matchAll(/([A-Za-z_$][\w$]*)\s*(?:=(?![=>])|:(?!:))(?=\s*([^;]+))/g)) {   // 前瞻取值：对象字面量里的属性也逐个匹配到
+        for (const m of l.matchAll(/([A-Za-z_$][\w$]*)(?:\[[^\]]*\])*\s*(?:=(?![=>])|:(?!:))(?=\s*([^;]+))/g)) {   // 前瞻取值：对象字面量里的属性也逐个匹配到
           // 对象字面量里的属性各记各的（{ ms: Date.now() - t0, n: 3 } 里只有 ms 是），所以取值时把花括号里的内容去掉：
           // 对象本身、以及把含时间戳的选项对象传进去的调用结果都不算计时量
           const value = splitTop(m[2], /^,/)[0].replace(/\{[^{}]*\}/g, '{}');
@@ -733,6 +747,12 @@ export function timingBoundLines(text, kind = 'python') {
       if (st && upperBound(splitTop(st[1], /^,/)[0], refs, kind)) hits.push(i + 1);
       return;
     }
+    // 声明按行序覆盖：后面重新声明成别的东西的同名变量（const start = text.indexOf(...)）从这一行起不再算计时量
+    for (const d of l.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=(?![=>])\s*([^;]+)/g)) {
+      scopes[0].names.set(d[1], refs(splitTop(d[2], /^,/)[0].replace(/\{[^{}]*\}/g, '{}')));
+    }
+    // 往对象或数组里按键存时间（at[name] = Date.now()）：这个对象算计时量
+    for (const e of l.matchAll(/([A-Za-z_$][\w$]*)\[[^\]]*\]\s*=(?![=>])\s*([^;]+)/g)) if (refs(e[2])) scopes[0].names.set(e[1], true);
     for (const call of l.matchAll(/\bassert(?:\.ok|\.equal|\.strictEqual)?\s*\(/g)) {
       const src = rest(), body = inParens(src, src.indexOf('(', call.index));
       if (body !== null && upperBound(splitTop(body, /^,/)[0], refs, kind)) { hits.push(i + 1); break; }
