@@ -25,6 +25,8 @@ export {
   UNSUPPORTED_REASON,
   appendBoardHistory,
   buildBoard,
+  buildHiddenIdMap,
+  escapeHtml,
   renderBoardHtml,
 } from './board.mjs';
 export { WALL_FORMAT, DEFAULT_MAX_DAILY, buildFilmWall, renderFilmWallHtml } from './wall.mjs';
@@ -54,13 +56,19 @@ export {
   SUITE_FORMAT,
   DEFAULT_MINI_MAX_BUDGET_SHARE,
   DEFAULT_T2_UNIT_TOKENS,
+  B18_STEPPING_STONE_IDS,
+  B19_LEVEL4_SHOT_IDS,
   discoverQuestions,
   discoverSuiteQuestions,
   planMiniExam,
   planFullExam1,
   planFullExam2,
+  planFullExam3,
+  planFullExam4,
   runExamSuite,
   runFullExam2,
+  runFullExam3,
+  runFullExam4,
 } from './suite.mjs';
 export {
   BLIND_SUITE_PUBLIC_FORMAT,

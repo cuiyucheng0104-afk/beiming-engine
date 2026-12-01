@@ -11,6 +11,14 @@ import { types } from 'node:util';
 import { contractError, runCli, usageError } from './session/cli.mjs';
 import { isCalendarDate } from '../cards/status.mjs';
 import { normalizeLedgerEntry, summarizeJobLedger, withFileLock } from '../jobs/ledger.mjs';
+import {
+  hasDuplicateJsonKeys,
+  hasLocalPath,
+  hasPrivateMarker,
+  inspectRawJsonLeaks,
+  listRegularTargets,
+  publishFilesAtomic,
+} from './publish.mjs';
 import { scanQuestionLeaks, validateQuestion } from './validate-question.mjs';
 
 export const BOARD_FORMAT = 'bench-board/0.1';
@@ -54,13 +62,6 @@ function bad(message, Type = TypeError, extra) {
     Object.defineProperty(err, k, { __proto__: null, value: v, enumerable: true, writable: true, configurable: true });
   }
   throw err;
-}
-
-// 题面和先验表里常用斜杠表示除法或分隔选项；正文中的 POSIX 路径按系统根目录识别。
-function hasLocalPath(value) {
-  const plain = value.normalize('NFKC').replace(/\p{Cf}/gu, '');
-  return /file:\/|~[\\/]|(?<![a-z0-9])[a-z]:[\\/]|\\\\[^\\/\s]+[\\/][^\\/\s]+/i.test(plain)
-    || /(?<![\p{L}\p{N}_.])(?<!https?:\/)\/(?:Users|home|tmp|var|private|etc|opt|Volumes|mnt|root|usr|proc|dev|bin|sbin|lib|Library|System|Applications)(?:[\\/]|$)/iu.test(plain);
 }
 
 const hasPrivateText = (s) => hasLocalPath(s) || scanQuestionLeaks(s).length > 0;
@@ -1522,7 +1523,6 @@ export function renderBoardHtml(board) {
 const RUN_PRIVATE_DIRS = new Set(['worktree', 'session', 'tmp', 'transcript', '.git', 'node_modules']);
 const CARD_SKIP_DIRS = new Set(['.git', 'node_modules', 'priors-data']);
 const EXTRA_KEYS = ['sourceCapabilities', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'packParity', 'harvest', 'scoreboardMetric', 'frameMeta', 'coreVsCycles'];
-const hasPrivateMarker = (s) => scanQuestionLeaks(String(s)).some((l) => l.code !== 'local-path');
 function shownPath(s) {
   return /^(?:[\\/]|file:|~[\\/]|[a-z]:[\\/])/i.test(s) || hasPrivateText(s) ? '<路径已隐去>' : s;
 }
@@ -1539,35 +1539,9 @@ function statSafe(target, what) {
   }
 }
 
-function hasDuplicateJsonKeys(raw) {
-  const open = [];
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw.charCodeAt(i);
-    if (ch === 123 || ch === 91) open.push(ch === 123 ? new Set() : null);
-    else if (ch === 125 || ch === 93) open.pop();
-    else if (ch === 34) {
-      const start = i;
-      for (i += 1; i < raw.length && raw.charCodeAt(i) !== 34; i += 1) {
-        if (raw.charCodeAt(i) === 92) i += 1;
-      }
-      let next = i + 1;
-      while (next < raw.length && raw.charCodeAt(next) <= 32) next += 1;
-      if (raw.charCodeAt(next) === 58) {
-        const key = JSON.parse(raw.slice(start, i + 1));
-        if (open.at(-1).has(key)) return true;
-        open.at(-1).add(key);
-        i = next;
-      }
-    }
-  }
-  return false;
-}
-
 function rejectRawLeaks(raw, what) {
-  let leaks;
-  try { leaks = scanQuestionLeaks(raw); } catch {
-    throw wrong(`${what}含有超长词元，无法完成泄露扫描`);
-  }
+  const { overflow, leaks } = inspectRawJsonLeaks(raw);
+  if (overflow) throw wrong(`${what}含有超长词元，无法完成泄露扫描`);
   if (leaks.length) throw wrong(`${what}里有私有内容，不生成看板：${leaks.slice(0, 8).map((l) => `${l.code}@L${l.line}`).join('，')}`);
 }
 
@@ -1609,10 +1583,8 @@ function publishBoard(outDir, inputs) {
     const history = locked();
     const dir = path.dirname(history);
     const names = ['board.json', 'index.html', 'history.json'];
-    const existing = names.filter((name) => {
-      const st = fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false });
-      if (st && !st.isFile()) throw wrong('看板输出目标必须是普通文件');
-      return Boolean(st);
+    const existing = listRegularTargets(dir, names, () => {
+      throw wrong('看板输出目标必须是普通文件');
     });
     let priorIdentities = [];
     if (inputs.maskHiddenIds && existing.includes('board.json')) {
@@ -1628,25 +1600,11 @@ function publishBoard(outDir, inputs) {
           ...(mergedIdentities.length ? { historyIdentities: mergedIdentities } : {}),
         })
       : fresh;
-    const content = [JSON.stringify(board, null, 2) + '\n', renderBoardHtml(board), JSON.stringify(board.history, null, 2) + '\n'];
-    const staging = fs.mkdtempSync(path.join(dir, '.board-'));
-    const replaced = [];
-    try {
-      for (const name of existing) fs.copyFileSync(path.join(dir, name), path.join(staging, `${name}.old`));
-      names.forEach((name, i) => fs.writeFileSync(path.join(staging, name), content[i]));
-      for (const name of names) {
-        fs.renameSync(path.join(staging, name), path.join(dir, name));
-        replaced.push(name);
-      }
-    } catch (error) {
-      for (const name of replaced.reverse()) {
-        if (existing.includes(name)) fs.renameSync(path.join(staging, `${name}.old`), path.join(dir, name));
-        else fs.unlinkSync(path.join(dir, name));
-      }
-      throw error;
-    } finally {
-      fs.rmSync(staging, { recursive: true, force: true });
-    }
+    publishFilesAtomic(dir, names, {
+      'board.json': `${JSON.stringify(board, null, 2)}\n`,
+      'index.html': renderBoardHtml(board),
+      'history.json': `${JSON.stringify(board.history, null, 2)}\n`,
+    }, { prefix: '.board-', existing });
     return board;
   });
 }
@@ -1762,7 +1720,18 @@ const BUILD = {
 };
 
 function sanitizeArgv(rawArgv) {
-  const valueOpts = new Set(Object.keys(BUILD.spec.options));
+  const valueOpts = new Set(
+    Object.entries(BUILD.spec.options)
+      .filter(([, def]) => def.type !== 'boolean')
+      .map(([name]) => name),
+  );
+  const boolOpts = new Set([
+    'help',
+    'json',
+    ...Object.entries(BUILD.spec.options)
+      .filter(([, def]) => def.type === 'boolean')
+      .map(([name]) => name),
+  ]);
   const redactArg = (arg) => {
     const value = arg.startsWith('--') ? arg.slice(2) : arg;
     const eq = value.indexOf('=');
@@ -1778,10 +1747,14 @@ function sanitizeArgv(rawArgv) {
     if (rest) { out.push(redactArg(arg)); continue; }
     if (arg === '--') { out.push(arg); rest = true; continue; }
     if (i === 0 && arg === 'build') { out.push(arg); continue; }
-    if (arg === '-h' || arg === '--help' || arg === '--json') { out.push(arg); continue; }
+    if (arg === '-h') { out.push(arg); continue; }
     if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
       const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2);
+      if (boolOpts.has(name)) {
+        out.push(eq > 0 ? `--${name}=x` : arg);
+        continue;
+      }
       if (valueOpts.has(name)) {
         out.push(arg);
         if (eq < 0 && rawArgv[i + 1] !== undefined && !(rawArgv[i + 1].startsWith('--') && rawArgv[i + 1].length > 2)) {
@@ -1789,7 +1762,6 @@ function sanitizeArgv(rawArgv) {
         }
         continue;
       }
-      if (eq > 0 && (name === 'help' || name === 'json')) { out.push(`--${name}=x`); continue; }
     }
     out.push(redactArg(arg));
   }

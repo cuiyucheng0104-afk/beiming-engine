@@ -47,14 +47,28 @@ function rng(seed) {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
-// 随机拍点：[from, to) 里取 count 个帧号，两两至少隔 gap 帧，回升序
-function randomBeats(seed, count, [from, to], gap = 1) {
+// 随机拍点：[from, to) 里取 count 个帧号，两两至少隔 gap 帧，回升序。
+// 先验区间与容积，正常区间沿用既定拒绝抽样序列（保持已有夹具读数不变），遇高密度贪心死角超过尝试上限时回退无放回 Floyd 抽样保证必终止。
+export function randomBeats(seed, count, [from, to], gap = 1) {
+  if (!Number.isInteger(from) || !Number.isInteger(to) || !Number.isInteger(count) || count < 0 || !Number.isInteger(gap) || gap < 1) {
+    throw new RangeError('randomBeats 的区间、拍点数与最小间隔要是合法整数');
+  }
+  if (count === 0) return [];
+  const slack = (to - from) - (count - 1) * (gap - 1);
+  if (slack < count) throw new RangeError('randomBeats 的帧区间放不下这么多带间隔的拍点');
   const rand = rng(seed), beats = [];
-  while (beats.length < count) {
+  const maxAttempts = Math.max(256, count * 64);
+  for (let attempts = 0; beats.length < count && attempts < maxAttempts; attempts++) {
     const frame = from + Math.floor(rand() * (to - from));
     if (beats.every((other) => Math.abs(other - frame) >= gap)) beats.push(frame);
   }
-  return beats.sort((a, b) => a - b);
+  if (beats.length === count) return beats.sort((a, b) => a - b);
+  const picked = new Set();
+  for (let j = slack - count; j < slack; j++) {
+    const r = Math.floor(rand() * (j + 1));
+    picked.add(picked.has(r) ? j : r);
+  }
+  return [...picked].sort((a, b) => a - b).map((u, i) => from + u + i * (gap - 1));
 }
 // 连续的纹理（两层格点噪声），任意坐标可取值；shot 换一套格点，就是另一个镜头的画面
 function texture(x, y, shot = 0) {

@@ -1,6 +1,6 @@
 // B11：成片墙（Daily Film Wall）、原话账本五步流程（Verbatim Rejection Ledger）与盲选页（Blind A/B Page）测试
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -1328,3 +1328,23 @@ test('R2-4 成片墙点击一句话打回前严格校验 frameEnd >= frameStart�
     assert.doesNotThrow(() => recordRejection(ledgerDir, receipt));
   });
 });
+
+test('原话账本快照原子提交：任一目标为非普通文件时整组失败，不写半截快照也不留临时文件', () => {
+  withTmpDir((ledgerDir) => {
+    mkdirSync(join(ledgerDir, 'predicate-additions.json'));
+    assert.throws(
+      () => recordRejection(ledgerDir, {
+        filmId: 'film-atomic',
+        template: 'turntable',
+        frames: [0, 4],
+        verbatim: '原子快照失败不应残留半截文件',
+        at: '2026-11-24T10:00:00Z',
+      }),
+      isBadArg,
+    );
+    assert.equal(existsSync(join(ledgerDir, 'entries.json')), false, '快照整组失败时不应先落盘 entries.json');
+    const leftovers = readdirSync(ledgerDir).filter((name) => name.startsWith('.tmp-') || name.startsWith('.ledger-'));
+    assert.deepEqual(leftovers, [], '失败后不得残留临时文件或暂存目录');
+  });
+});
+

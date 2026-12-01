@@ -407,3 +407,51 @@ test('B20-6 噪声地板比对守卫：Infinity 退化为有限数、键增删�
   assert.equal(nanDiff.byMetric.bad, Infinity);
 });
 
+test('B20-7 基础谓词统一口径：renderers.mjs 正确剥离比较单位、拒收非有限 bbox/size、严守 orbit_total 与 onset 作用域', async () => {
+  const { evaluateBasePredicate } = await import('./solutions/renderers.mjs');
+  const film = { output: { size: [100, 100], fps: '24/1', frames: 240 }, shots: [{ id: 's01', in: 0, out: 240 }] };
+
+  // 1) >= N deg / <= N mm 等非括号比较后缀必须正确剥离单位
+  const cmpUnit = evaluateBasePredicate(
+    'orbit_total(camera, subject) >= 359 deg @ all',
+    film,
+    { orbitTotalDeg: { 'camera:subject': 360 } },
+  );
+  assert.equal(cmpUnit.pass, true, `>= N deg 应判通过，实得：${JSON.stringify(cmpUnit)}`);
+
+  // 2) bbox2d 含 null / 非有限数不得隐式转成 0 放行
+  const nullBox = evaluateBasePredicate(
+    'bbox_w(hero) >= 0.1 @ all',
+    film,
+    { frames: [{ frame: 0, meta: { size: [100, 100], entities: [{ name: 'hero', bbox2d: [null, 0, 50, 50] }] } }] },
+  );
+  assert.equal(nullBox.pass, false, 'bbox2d 含 null 必须判失败');
+
+  const infSize = evaluateBasePredicate(
+    'margin_lr(hero) <= 0.5 @ all',
+    film,
+    { frames: [{ frame: 0, meta: { size: [Infinity, 100], entities: [{ name: 'hero', bbox2d: [10, 10, 90, 90] }] } }] },
+  );
+  assert.equal(infSize.pass, false, 'size 含 Infinity 必须判失败');
+
+  // 3) orbit_total 带子区间作用域时必须按区间角度序列求值，不得直接拿全片 orbitTotalDeg 放行
+  const subOrbit = evaluateBasePredicate(
+    'orbit_total(camera, subject) in [359, 361] deg @ [0, 10)',
+    film,
+    {
+      orbitTotalDeg: { 'camera:subject': 360 },
+      orbitAnglesDeg: { 'camera:subject': [{ frame: 0, deg: 0 }, { frame: 5, deg: 10 }] },
+    },
+  );
+  assert.equal(subOrbit.pass, false, '子区间仅转 10 deg 不得借全片 360 deg 放行');
+
+  // 4) onset 带作用域或非 audio 引用时必须严守作用域与引用名
+  const outScopeOnset = evaluateBasePredicate(
+    'onset(audio, event(cue_a)) @ [0, 10)',
+    film,
+    { eventFrames: { cue_a: 200 }, audioOnsetFrames: [200] },
+  );
+  assert.equal(outScopeOnset.pass, false, 'onset 落在作用域外必须判失败');
+});
+
+

@@ -1087,6 +1087,159 @@ test('suite 掩码下退役隐藏题可凭旧记录掩码、无法确认身份�
   }
 });
 
+test('index.mjs 补齐导出全部套卷与看板公共符号（含 full-3/full-4、四级常量与 buildHiddenIdMap）', async () => {
+  const suiteMod = await import('./suite.mjs');
+  const boardMod = await import('./board.mjs');
+  for (const name of [
+    'B18_STEPPING_STONE_IDS',
+    'B19_LEVEL4_SHOT_IDS',
+    'planFullExam3',
+    'planFullExam4',
+    'runFullExam3',
+    'runFullExam4',
+  ]) {
+    assert.ok(Object.hasOwn(bench, name), `index.mjs 缺少 suite 导出 ${name}`);
+    assert.equal(bench[name], suiteMod[name], `index.mjs 导出的 ${name} 应与 suite.mjs 一致`);
+  }
+  for (const name of ['buildHiddenIdMap', 'escapeHtml']) {
+    assert.ok(Object.hasOwn(bench, name), `index.mjs 缺少 board 导出 ${name}`);
+    assert.equal(bench[name], boardMod[name], `index.mjs 导出的 ${name} 应与 board.mjs 一致`);
+  }
+});
+
+test('suite 与 board 共享原始 JSON 重复键/泄露门禁与原子发布（history.json 最后落盘）', async (t) => {
+  const root = makeTempDir(t, 'beiming-suite-gate-');
+  const qDir = path.join(root, 'questions');
+  fs.mkdirSync(qDir, { recursive: true });
+  fs.copyFileSync(path.join(QUESTIONS_DIR, 'level-1', '01-1.json'), path.join(qDir, '01-1.json'));
+  const passAll = {
+    solver: () => ({ tokens: 100, turns: 1, toolCalls: 0, gpuSeconds: 0 }),
+    judge: ({ question }) => ({
+      metrics: Object.fromEntries(question.scoring.map((s) => [s.metric, { pass: true }])),
+      predicates: Object.fromEntries(question.basePredicates.map((p) => [p, true])),
+    }),
+  };
+
+  // 1) 已有 history.json 含重复键遮蔽泄露串：必须拒收且不改写磁盘
+  const evalHist = path.join(root, 'eval-hist');
+  const boardHist = path.join(root, 'board-hist');
+  fs.mkdirSync(boardHist, { recursive: true });
+  const poisonedHistory = '[{"asOf":"lab://secret-hist","asOf":"2026-11-24","scoredCells":0,"unsupportedCells":0,"overallMean":null,"passRateByLevel":{},"unattendedRate":null,"wallSecPerFilmSec":null,"cardsReproducedOrAbove":0,"cardsVerifiedOrAbove":0,"readOnlyPlaceholders":0,"priorsVerifiedRatio":0,"verifiedPacks":0,"ablatedSwitches":0,"expectedFailQuestions":0,"staleReproducedCards":0,"calibration":[],"calibrationChanged":[]}]\n';
+  fs.writeFileSync(path.join(boardHist, 'history.json'), poisonedHistory);
+  await assert.rejects(
+    () => runExamSuite({
+      mode: 'mini',
+      asOf: '2026-11-25',
+      questionsDir: qDir,
+      evalRoot: evalHist,
+      boardDir: boardHist,
+      models: ['family-a'],
+      count: 1,
+      ...passAll,
+    }),
+    (err) => err?.code === 'contract.leak-detected' || err?.code === 'usage.bad-argument',
+    'history.json 含重复键遮蔽泄露串时 suite 必须拒收',
+  );
+  assert.equal(fs.readFileSync(path.join(boardHist, 'history.json'), 'utf8'), poisonedHistory, '拒收后不得改写既有 history.json');
+  assert.equal(fs.existsSync(path.join(boardHist, 'board.json')), false, '拒收后不得写出 board.json');
+
+  // 2) evalRoot 下既有 bench-result/0.1 含重复键遮蔽泄露串：必须拒收且不落盘看板
+  const evalDupRes = path.join(root, 'eval-dup-res');
+  const boardDupRes = path.join(root, 'board-dup-res');
+  fs.mkdirSync(path.join(evalDupRes, '1-1', 'old-run'), { recursive: true });
+  fs.writeFileSync(
+    path.join(evalDupRes, '1-1', 'old-run', 'result.json'),
+    '{"format":"bench-result/0.1","questionId":"1-1","level":1,"source":"lab://secret-res","source":"three","model":"family-a","status":"pass","score":1}\n',
+  );
+  await assert.rejects(
+    () => runExamSuite({
+      mode: 'mini',
+      asOf: '2026-11-25',
+      questionsDir: qDir,
+      evalRoot: evalDupRes,
+      boardDir: boardDupRes,
+      models: ['family-a'],
+      count: 1,
+      ...passAll,
+    }),
+    (err) => err?.code === 'contract.leak-detected' || err?.code === 'usage.bad-argument',
+    'evalRoot 结果 JSON 含重复键遮蔽泄露串时 suite 必须拒收',
+  );
+  assert.equal(fs.existsSync(path.join(boardDupRes, 'board.json')), false, '拒收后不得落盘 board.json');
+
+  // 3) priors / cards JSON 含重复键：必须拒收且不落盘
+  const evalDupPriors = path.join(root, 'eval-dup-priors');
+  const boardDupPriors = path.join(root, 'board-dup-priors');
+  const dupPriorsFile = path.join(root, 'dup-priors.json');
+  fs.writeFileSync(dupPriorsFile, '{"format":"priors/0.1","entries":[{"id":"p.1","verifiedInOurStack":false,"verifiedInOurStack":true}]}\n');
+  await assert.rejects(
+    () => runExamSuite({
+      mode: 'mini',
+      asOf: '2026-11-25',
+      questionsDir: qDir,
+      evalRoot: evalDupPriors,
+      boardDir: boardDupPriors,
+      models: ['family-a'],
+      count: 1,
+      priors: [dupPriorsFile],
+      ...passAll,
+    }),
+    (err) => err?.code === 'usage.bad-argument',
+    'priors JSON 含重复键时 suite 必须拒收',
+  );
+  assert.equal(fs.existsSync(path.join(boardDupPriors, 'board.json')), false);
+
+  const dupCardsDir = path.join(root, 'dup-cards');
+  fs.mkdirSync(dupCardsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(dupCardsDir, 'card.json'),
+    '{"format":"card/0.1","id":"c.dup","kind":"time","livesIn":["data"],"status":[{"level":"reproduced","host":"h","source":"s","gpu":"g","date":"2026-11-20"}],"exams":[],"id":"c.dup2"}\n',
+  );
+  const evalDupCards = path.join(root, 'eval-dup-cards');
+  const boardDupCards = path.join(root, 'board-dup-cards');
+  await assert.rejects(
+    () => runExamSuite({
+      mode: 'mini',
+      asOf: '2026-11-25',
+      questionsDir: qDir,
+      evalRoot: evalDupCards,
+      boardDir: boardDupCards,
+      models: ['family-a'],
+      count: 1,
+      cardsDir: dupCardsDir,
+      ...passAll,
+    }),
+    (err) => err?.code === 'usage.bad-argument',
+    'card.json 含重复键时 suite 必须拒收',
+  );
+  assert.equal(fs.existsSync(path.join(boardDupCards, 'board.json')), false);
+
+  // 4) 输出目标（suite-report.json）为目录时：整组原子失败，不改写已有 history.json 也不残留 .suite-* 暂存目录
+  const evalBadTarget = path.join(root, 'eval-bad-target');
+  const boardBadTarget = path.join(root, 'board-bad-target');
+  fs.mkdirSync(path.join(boardBadTarget, 'suite-report.json'), { recursive: true });
+  const validHist = '[{"asOf":"2026-11-24","scoredCells":0,"unsupportedCells":0,"overallMean":null,"passRateByLevel":{},"unattendedRate":null,"wallSecPerFilmSec":null,"cardsReproducedOrAbove":0,"cardsVerifiedOrAbove":0,"readOnlyPlaceholders":0,"priorsVerifiedRatio":0,"verifiedPacks":0,"ablatedSwitches":0,"expectedFailQuestions":0,"staleReproducedCards":0,"calibration":[],"calibrationChanged":[]}]\n';
+  fs.writeFileSync(path.join(boardBadTarget, 'history.json'), validHist);
+  await assert.rejects(
+    () => runExamSuite({
+      mode: 'mini',
+      asOf: '2026-11-25',
+      questionsDir: qDir,
+      evalRoot: evalBadTarget,
+      boardDir: boardBadTarget,
+      models: ['family-a'],
+      count: 1,
+      ...passAll,
+    }),
+    (err) => err?.code === 'usage.bad-argument',
+    'suite-report.json 为目录时必须整组原子拒收',
+  );
+  assert.equal(fs.readFileSync(path.join(boardBadTarget, 'history.json'), 'utf8'), validHist);
+  assert.equal(fs.existsSync(path.join(boardBadTarget, 'board.json')), false);
+  assert.deepEqual(fs.readdirSync(boardBadTarget).filter((name) => name.startsWith('.suite-')), []);
+});
+
+
 
 
 

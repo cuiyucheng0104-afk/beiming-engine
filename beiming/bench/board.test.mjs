@@ -1571,6 +1571,25 @@ test('开启掩码时，历史里已退役的隐藏题能用旧看板确认身�
   assert.equal(existsSync(join(outBare, 'board.json')), false, '拦截后不得写出 board.json');
 });
 
+test('--mask-hidden-ids 开关不吞后续参数，紧跟本机路径、私有标记或内联值时报错仍完全脱敏', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-b9-mask-redact-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const outDir = join(dir, 'out');
+  for (const [args, secret] of [
+    [['build', '--out-dir', outDir, '--mask-hidden-ids', '/private/var/board-canary/secret.json', '--json'], 'board-canary'],
+    [['build', '--out-dir', outDir, '--mask-hidden-ids', 'lab://board-canary/item'], 'board-canary'],
+    [['build', '--out-dir', outDir, '--mask-hidden-ids=/private/var/board-canary/secret', '--json'], 'board-canary'],
+  ]) {
+    const res = run(args);
+    assert.equal(res.code, 2, `${args.join(' ')} 应返回 exit 2，实得 ${res.code}: ${res.stderr}`);
+    assert.equal((res.stdout + res.stderr).includes(secret), false, `报错输出不得回显敏感串：${res.stdout}\n${res.stderr}`);
+  }
+  assert.equal(existsSync(outDir), false, '参数报错后不得创建输出目录');
+  const ok = run(['build', '--out-dir', outDir, '--mask-hidden-ids', '--as-of', '2026-11-26']);
+  assert.equal(ok.code, 0, ok.stderr);
+});
+
+
 
 
 
