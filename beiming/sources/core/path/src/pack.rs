@@ -2128,6 +2128,80 @@ mod tests {
         p
     }
 
+    /// 两帧的包：第 1 帧是第 0 帧整个（实例、相机、灯）平移 d。
+    fn two_frames(p: Pack, d: [f32; 3]) -> Pack {
+        let next = shifted(p.clone(), d);
+        let mut p = p;
+        p.count = 2;
+        for (t, n) in [(&mut p.frames_instances, &next.frames_instances), (&mut p.frames_camera, &next.frames_camera), (&mut p.frames_lights, &next.frames_lights)] {
+            t.shape[0] = 2;
+            t.data.extend_from_slice(&n.data);
+        }
+        check_tables(&p).unwrap();
+        p
+    }
+
+    /// 快门里的物体坐标：每个时刻的场景照那一刻插值后的实例矩阵建（`build_at`），软件求交的检查对每个时刻的场景照样生效
+    /// （读入时是单位阵、快门里才被移开的实例也拦得住）；硬件求交下（要显卡，没有就跳过）每个时刻用那一刻的实例记录，
+    /// 整个场景在快门里匀速平移时，开快门渲出的画面与不动时几乎一样（平均差远小于噪声滑半段的画面与不动时的差）。
+    #[test]
+    fn object_coordinates_follow_the_object_inside_the_shutter() {
+        let scene = |p: &Pack| build(p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        // 第 0 行在第 0 帧是单位阵、第 1 帧平移：读入（第 0 帧）不记，快门里的时刻要记
+        let mut p = two_frames(object_noise([0.0; 3]), [0.5, 0.0, 0.0]);
+        p.frames_instances.data[..16].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
+        let at_open = scene(&p);
+        assert!(at_open.object_space.iter().all(|w| !w.contains("第 0 行")), "{:?}", at_open.object_space);
+        let mid = build_at(&mut p, 0, 0.5, (64, 32), None, &presets(), None).unwrap().scene;
+        assert!(mid.object_space.iter().any(|w| w.contains("第 0 行")), "{:?}", mid.object_space);
+        assert_eq!(check_traversal(&mid, false).unwrap_err().code, UNSUPPORTED);
+
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        if !g.hwrt {
+            return eprintln!("skipped: 这块显卡没有硬件求交，上面已核对软件求交报错");
+        }
+        let spp = 16;
+        let still = |p: &Pack| {
+            let mut sc = scene(p);
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, spp, false, &mut vec![]).unwrap().color
+        };
+        // 快门里灯不插值（取第 k 帧的），所以这里只靠均匀的背景光照亮：整个场景平移时光照不变
+        let lit = |mut p: Pack| {
+            for row in p.frames_lights.data.chunks_mut(17) {
+                row[16] = 0.0;
+            }
+            p.world_color = [1.0, 1.0, 1.0];
+            p
+        };
+        let d = [0.37f32, 0.21, 0.0];
+        let mut moving = two_frames(lit(object_noise([0.0; 3])), d);
+        let mut sc = scene(&moving);
+        let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+        let (steps, mut i) = (4u32, 0u32);
+        let mut next = || -> Result<Option<crate::gpu::ShutterStep>> {
+            if i == steps {
+                return Ok(None);
+            }
+            let mut sc = build_at(&mut moving, 0, (i as f32 + 0.5) / steps as f32, (64, 32), None, &presets(), None)?.scene;
+            check_traversal(&sc, true)?;
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let params = prep.params;
+            i += 1;
+            Ok(Some(crate::gpu::ShutterStep { scene: sc, prep, params, samples: spp / steps }))
+        };
+        let blurred = g.render_shutter(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, spp, false, &mut vec![], Some(&mut next)).unwrap().color;
+        let a = still(&lit(object_noise([0.0; 3])));
+        // 噪声在物体上滑了半段（快门里平均的位移）的画面
+        let slid = still(&lit(object_noise([(d[0] * 4.0) as f64, (d[1] * 4.0) as f64, 0.0])));
+        let diff = |x: &[[f32; 3]], y: &[[f32; 3]]| x.iter().zip(y).map(|(p, q)| (0..3).map(|c| (p[c] - q[c]).abs()).sum::<f32>()).sum::<f32>() / x.len() as f32;
+        let (same, wrong) = (diff(&a, &blurred), diff(&a, &slid));
+        assert!(wrong > 0.0 && same < 0.1 * wrong, "开快门与不动的平均差 {same}，噪声滑半段时 {wrong}");
+    }
+
     /// 物体坐标跟着物体走：软件求交拿不到实例的矩阵，带非单位变换的实例在渲染前就报错（不悄悄算成世界坐标）；矩阵是单位阵的、
     /// 发光而被摊平的实例照样能渲。硬件求交下（要显卡，没有就跳过）整个场景平移一段之后，画面与平移前几乎一样
     /// （平均差远小于「噪声在物体表面上滑了同样一段」的画面与平移前的差）。
