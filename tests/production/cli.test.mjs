@@ -247,3 +247,17 @@ test('review --score：接受全部官方评分维度（含驼峰 avText），�
     assert.deepEqual(saved.scores, expected);
   } finally { t.cleanup(); }
 });
+
+test('check：film.json 顶层为 null 时返回契约错误退出码 4，不抛内部异常', () => {
+  const t = tempFilm('null\n');
+  try {
+    const j = runFilm(['check', t.dir, '--json']);
+    assert.equal(j.status, 4, j.stdout || j.stderr);
+    assert.equal(j.json.ok, false);
+    assert.equal(j.json.error.code, 'contract.film-invalid');
+    assert.ok(j.json.data.diagnostics.some(d => d.level === 'error' && d.code === 'film-invalid' && d.path === '$'));
+    const h = runFilm(['check', t.dir]);
+    assert.equal(h.status, 4, h.stderr);
+    assert.doesNotMatch(h.stderr, /TypeError|failure\.internal/);
+  } finally { t.cleanup(); }
+});

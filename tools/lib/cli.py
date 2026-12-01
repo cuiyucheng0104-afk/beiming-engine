@@ -22,7 +22,7 @@
 - -h/--help 打印到 stdout、退出 0、不执行 main；未知选项、缺参数、非法取值退出 2，并给出「是不是想写」的建议；
   不接受选项缩写（--jso 不会被当成 --json）。
 - --json 时 stdout 只有一个 JSON 对象（字段同 cli.mjs 的 envelope），成功与失败都输出；日志一律走 stderr。
-- CliError(code, message, hint) 的 code 前缀决定退出码：usage.→2、env.→3、contract.→4、busy.→5、timeout→124；
+- CliError(code, message, hint) 的 code 前缀决定退出码：usage.→2、env.→3、contract./auth.→4、busy.→5、timeout.→124；
   其他异常按 1（failure.internal）处理，设 BEIMING_DEBUG=1 才打印堆栈。Ctrl+C → 130，SIGTERM → 143，退出前执行 ctx.on_cleanup 登记的清理。
 - stdout / stderr 统一改成 UTF-8（Windows 的 GBK 控制台与管道不会因中文抛 UnicodeEncodeError）。
 """
@@ -60,8 +60,8 @@ EXIT_MEANING = {
 }
 
 _PREFIX_EXIT = [('usage.', EXIT.USAGE), ('env.', EXIT.ENVIRONMENT), ('contract.', EXIT.CONTRACT),
-                ('busy.', EXIT.BUSY), ('timeout', EXIT.TIMEOUT), ('signal.sigint', EXIT.SIGINT),
-                ('signal.sigterm', EXIT.SIGTERM)]
+                ('auth.', EXIT.CONTRACT), ('busy.', EXIT.BUSY), ('timeout.', EXIT.TIMEOUT),
+                ('signal.sigint', EXIT.SIGINT), ('signal.sigterm', EXIT.SIGTERM)]
 
 
 def exit_code_for(code: str) -> int:

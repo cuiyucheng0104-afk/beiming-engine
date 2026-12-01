@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { EXPLICIT, implicitLabel, ffmpegMetadataArgs, parseImplicitLabel, hasC2pa, fileHasC2pa, platesProvenance, docClaims } from '../../tools/compliance/lib/aigc.mjs';
 import { REPO, mkRepo, rm, runCli, parseEnvelope } from './helpers.mjs';
@@ -116,4 +117,52 @@ test('隐式标识：Label 只认 "1"、"2"、"3"，对象原型上的属性名�
     assert.throws(() => implicitLabel({ producer: 'a', produceId: 'b', label: bad }), /Label/);
     assert.throws(() => implicitLabel({ producer: 'a', produceId: 'b', kinds: [bad] }), /kinds/);
   }
+});
+
+test('命令行：check 遇到 ffprobe 超时时返回退出码 124 与 timeout.ffprobe 错误码', () => {
+  const tmp = mkRepo({ 'clip.mp4': Buffer.from('not-a-real-mp4') }, { commit: false });
+  try {
+    const fakeFfprobe = path.join(tmp, 'fake-ffprobe');
+    const preload = path.join(tmp, 'timeout-preload.mjs');
+    fs.writeFileSync(preload, [
+      "import cp from 'node:child_process';",
+      "import { syncBuiltinESMExports } from 'node:module';",
+      'const orig = cp.spawnSync;',
+      'cp.spawnSync = function (cmd, args, opts) {',
+      '  if (cmd === process.env.FFPROBE) {',
+      "    return { status: null, signal: 'SIGTERM', stdout: '', stderr: '', error: Object.assign(new Error('spawnSync ETIMEDOUT'), { code: 'ETIMEDOUT' }) };",
+      '  }',
+      '  return orig.call(this, cmd, args, opts);',
+      '};',
+      'syncBuiltinESMExports();',
+      '',
+    ].join('\n'));
+    const clip = path.join(tmp, 'clip.mp4');
+    const runWithPreload = args => {
+      const r = spawnSync(
+        process.execPath,
+        ['--import', pathToFileURL(preload).href, path.join(REPO, 'tools/compliance/aigc.mjs'), ...args],
+        { cwd: REPO, encoding: 'utf8', env: { ...process.env, FFPROBE: fakeFfprobe }, timeout: 30000 },
+      );
+      return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+    };
+
+    const human = runWithPreload(['check', clip]);
+    assert.equal(human.code, 124, `人读模式应退出 124，实际 ${human.code}：stdout=${human.stdout} stderr=${human.stderr}`);
+    assert.equal(human.stdout, '', '超时错误不应写到 stdout');
+    assert.match(human.stderr, /超过 30 秒/);
+    assert.match(human.stderr, /下一步/);
+
+    const json = runWithPreload(['check', clip, '--json']);
+    assert.equal(json.code, 124, `JSON 模式应退出 124，实际 ${json.code}：stdout=${json.stdout} stderr=${json.stderr}`);
+    const env = parseEnvelope(json.stdout);
+    assert.equal(env.ok, false);
+    assert.equal(env.exitCode, 124);
+    assert.equal(env.error.code, 'timeout.ffprobe');
+    assert.match(env.error.message, /超过 30 秒/);
+
+    const help = runCli('tools/compliance/aigc.mjs', ['--help']);
+    assert.equal(help.code, 0);
+    assert.match(help.stdout, /124/);
+  } finally { rm(tmp); }
 });

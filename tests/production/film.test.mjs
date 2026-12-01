@@ -483,3 +483,23 @@ test('《北冥》镜像作品通过校验：v2、beiming-1040p24、三镜、路
   assert.equal(raw.mirror.frozen, true);
   assert.equal(clone(raw).schemaVersion, 2);
 });
+
+test('loadFilm 遇到顶层为 null 或非对象的 film.json 不抛 TypeError，返回 film-invalid 诊断', () => {
+  for (const [label, body, expectedRaw] of [
+    ['null', 'null\n', null],
+    ['数组', '[]\n', []],
+    ['数字', '42\n', 42],
+    ['字符串', '"abc"\n', 'abc'],
+    ['布尔', 'false\n', false],
+  ]) {
+    const t = tempFilm(body);
+    try {
+      const L = loadFilm(t.dir);
+      assert.equal(L.ok, false, label);
+      assert.equal(L.film, null, label);
+      assert.deepEqual(L.raw, expectedRaw, label);
+      assert.equal(L.pathBase, t.dir, label);
+      assert.ok(errors(L).includes('film-invalid'), label);
+    } finally { t.cleanup(); }
+  }
+});

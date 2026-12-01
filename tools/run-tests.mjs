@@ -26,8 +26,9 @@
 //   缺少某项能力时整域跳过并写明原因；--require <能力,…> 把能力变成前置条件（缺了 exit 3），CI 的渲染 job 用它。
 //   gpu、network 不自动探测：设 BEIMING_TEST_GPU=1、BEIMING_TEST_NETWORK=1 才算具备。
 //
-// Python 解释器：依次用 --python、BEIMING_PY、BEIMING_PYTHON、PYTHON、tools/env/py.mjs（环境包的统一入口）、仓库 .venv、
-//   python3、python、py -3 中第一个能跑的。子进程统一设 PYTHONUTF8=1、PYTHONIOENCODING=utf-8。
+// Python 解释器：--python 优先，其余复用 tools/env/lib/python.mjs 的查找顺序（BEIMING_PYTHON → BEIMING_PY → PYTHON →
+//   仓库 .venv → python3 → python → py -3.12 → py -3）；显式指定或 .venv 不可用时直接报错，不静默回退。
+//   子进程统一设 PYTHONUTF8=1、PYTHONIOENCODING=utf-8、PYTHONPATH 前置仓库根。
 //
 // 退出码（附录 C1）：0 全部通过（跳过不算失败）；1 有测试失败；2 用法错误；3 环境缺失（Node < 22、要跑 Python 却找不到解释器、
 //   --require 的能力缺失、测试因缺第三方依赖而导入失败——npm 包没装或 Python 解释器缺 requirements 里的模块）；
@@ -38,6 +39,10 @@
 // 本文件同时导出一组命令约定的小工具（参数解析、退出码、--json 信封、带超时与进程树清理的子进程），供 tools/check-all.mjs
 // 与 tests/ci/ 下的脚本复用。P02 的 tools/lib/cli.mjs 合入后，这些工具改为从那里导入，行为保持附录 C1/C2 不变。
 import { CliError as BaseCliError, EXIT as BASE_EXIT, commandEnvelope, scanArgv } from './lib/cli.mjs';
+import { candidates as envPythonCandidates, pythonEnv as envPythonEnv } from './env/lib/python.mjs';
+import { headlessShell } from './env/lib/browser.mjs';
+import { ffmpegBins, parseVersion as parseFfmpegVersion } from './env/lib/ffmpeg.mjs';
+import { which as envWhich } from './env/lib/proc.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -248,36 +253,52 @@ export function onSignals(onSignal) {
 
 // ───────────────────────── Python 解释器 ─────────────────────────
 
-const PY_ENV = { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', PYTHONDONTWRITEBYTECODE: '1' };
-export const pythonEnv = (extra = {}) => ({ ...process.env, ...PY_ENV, ...extra });
+export const pythonEnv = (extra = {}, { root = ROOT } = {}) => ({
+  ...envPythonEnv(process.env, { root }),
+  PYTHONDONTWRITEBYTECODE: '1',
+  ...extra,
+});
 
-// 返回 { cmd, pre: [...前置参数], label, version } 或 null；resolvePython.tried 记下试过的候选（报错时列出）。
-// 优先级：明确指定的优先于仓库默认，仓库默认优先于系统：
-//   --python（只用它，坏了就报错，不往下猜）→ 环境变量 BEIMING_PY、BEIMING_PYTHON、PYTHON（CI 与工作站用它们指定解释器）
-//   → tools/env/py.mjs（环境包的统一入口，按 requirements.lock 建的 .venv）→ 仓库 .venv → python3、python、Windows 上的 py -3。
-// 某个候选跑不起来就试下一个；最后用上的解释器缺依赖时，测试会判「缺依赖」并给出安装命令。
-export function resolvePython(root = ROOT, override = null) {
+// 返回 { cmd, pre: [...前置参数], label, version } 或 null；resolvePython.tried / lastError / lastHint 记录查找过程与失败原因。
+// 复用 tools/env/lib/python.mjs 的候选与失败口径：
+//   --python → BEIMING_PYTHON → BEIMING_PY → PYTHON → 仓库 .venv → python3 → python → Windows 上的 py -3.12、py -3。
+// 显式指定（--python / 环境变量）或仓库 .venv 不可用时直接停止并报错，不静默回退到下一个候选。
+export function resolvePython(root = ROOT, override = null, { env = process.env, platform = process.platform } = {}) {
   const probe = (cmd, pre) => {
-    const r = spawnSync(cmd, [...pre, '-c', 'import sys; print(sys.version.split()[0])'], { encoding: 'utf8', env: pythonEnv(), timeout: 20000, windowsHide: true });
-    return r.status === 0 ? r.stdout.trim() : null;
+    const resolved = (cmd.includes('/') || cmd.includes('\\')) ? cmd : envWhich(cmd, { env, platform });
+    if (!resolved) return { ok: false, error: `PATH 里没有 ${cmd}` };
+    if (!fs.existsSync(resolved)) return { ok: false, error: `文件不存在：${resolved}` };
+    const r = spawnSync(resolved, [...pre, '-c', 'import sys; print(sys.version.split()[0])'], {
+      encoding: 'utf8',
+      env: { ...env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', PYTHONDONTWRITEBYTECODE: '1' },
+      timeout: 20000,
+      windowsHide: true,
+    });
+    if (r.error) return { ok: false, error: `无法启动 ${resolved}：${r.error.code || r.error.message}` };
+    if (r.status !== 0) {
+      const detail = (r.stderr || '').trim().split(/\r?\n/).pop();
+      return { ok: false, error: `${resolved} 退出码 ${r.status}${detail ? `：${detail}` : ''}` };
+    }
+    const v = r.stdout.trim().split(/\r?\n/).pop();
+    return v ? { ok: true, cmd: resolved, version: v } : { ok: false, error: `${resolved} 未输出版本号` };
   };
-  const candidates = [];
-  if (override) candidates.push([override, [], '--python']);
-  else {
-    for (const k of ['BEIMING_PY', 'BEIMING_PYTHON', 'PYTHON']) if (process.env[k]) candidates.push([process.env[k], [], k]);
-    const pyMjs = path.join(root, 'tools/env/py.mjs');
-    if (fs.existsSync(pyMjs)) candidates.push([process.execPath, [pyMjs], 'tools/env/py.mjs']);
-    const venv = process.platform === 'win32' ? path.join(root, '.venv', 'Scripts', 'python.exe') : path.join(root, '.venv', 'bin', 'python');
-    if (fs.existsSync(venv)) candidates.push([venv, [], '.venv']);
-    candidates.push(['python3', [], 'python3'], ['python', [], 'python']);
-    if (process.platform === 'win32') candidates.push(['py', ['-3'], 'py -3']);
-  }
+  const list = override
+    ? [{ source: '--python', cmd: String(override).trim() || String(override), args: [], explicit: true }]
+    : envPythonCandidates({ env, root, platform });
   resolvePython.tried = [];
-  for (const [cmd, pre, label] of candidates) {
-    resolvePython.tried.push(label);
-    const v = probe(cmd, pre);
-    if (v) return { cmd, pre, label, version: v.split(/\r?\n/).pop() };
-    if (override) break;   // 指定了就不再往下猜，免得用错解释器
+  resolvePython.lastError = null;
+  resolvePython.lastHint = null;
+  for (const c of list) {
+    resolvePython.tried.push(c.source);
+    const p = probe(c.cmd, c.args);
+    if (p.ok) return { cmd: p.cmd, pre: c.args, label: c.source, version: p.version };
+    if (c.explicit) {
+      resolvePython.lastError = `${c.source}=${c.cmd} 无法使用：${p.error}`;
+      resolvePython.lastHint = c.source === '.venv'
+        ? '仓库里的 .venv 坏了（常见原因：建它的 Python 被删或升级）。删掉 .venv 后重跑 npm run setup'
+        : `${c.source} 指向的解释器不可用：改成能运行的 Python 3.12 的完整路径，或取消这个变量（让工具用 .venv）`;
+      break;
+    }
   }
   return null;
 }
@@ -286,46 +307,79 @@ export function resolvePython(root = ROOT, override = null) {
 
 export const CAPABILITIES = ['python', 'browser', 'ffmpeg', 'sh', 'gpu', 'network'];   // 另有 python:<模块>
 
-function browserPresent(root) {
-  if (process.env.BEIMING_CHROME) return fs.existsSync(process.env.BEIMING_CHROME) ? `BEIMING_CHROME=${process.env.BEIMING_CHROME}` : null;
-  let rev;
+function browserProbe(root, { env = process.env, platform = process.platform } = {}) {
+  const chrome = (env.BEIMING_CHROME || '').trim();
+  if (chrome) {
+    let isFile = false;
+    try { isFile = fs.statSync(chrome).isFile(); } catch { /* 不存在 */ }
+    return isFile
+      ? { ok: true, detail: `BEIMING_CHROME=${chrome}` }
+      : { ok: false, detail: `BEIMING_CHROME=${chrome} 不可用（文件不存在）` };
+  }
+  let browser;
   try {
     const bj = JSON.parse(fs.readFileSync(path.join(root, 'node_modules/playwright-core/browsers.json'), 'utf8'));
-    rev = bj.browsers.find(b => b.name === 'chromium-headless-shell')?.revision;
-  } catch { return null; }
-  if (!rev) return null;
-  const env = process.env.PLAYWRIGHT_BROWSERS_PATH;
-  const base = env === '0' ? path.join(root, 'node_modules/playwright-core/.local-browsers')
-    : env ? env
-      : process.platform === 'darwin' ? path.join(os.homedir(), 'Library/Caches/ms-playwright')
-        : process.platform === 'win32' ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData/Local'), 'ms-playwright')
-          : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'ms-playwright');
-  const dir = path.join(base, `chromium_headless_shell-${rev}`);
-  return fs.existsSync(dir) ? `chromium-headless-shell r${rev}` : null;
+    browser = bj.browsers?.find(b => b.name === 'chromium-headless-shell');
+  } catch {
+    return { ok: false, detail: '没装 playwright-core（npm ci）' };
+  }
+  if (!browser?.revision) return { ok: false, detail: 'playwright-core/browsers.json 缺少 chromium-headless-shell 版本信息' };
+  const hs = headlessShell({
+    root,
+    spec: { playwright: { revision: browser.revision, browserVersion: browser.browserVersion || null } },
+    env,
+    platform,
+  });
+  return hs.installed
+    ? { ok: true, detail: `chromium-headless-shell r${hs.revision}` }
+    : { ok: false, detail: `没装 playwright-core 的 chromium-headless-shell（${hs.reason}；运行 npm run setup 或 npx playwright-core install chromium-headless-shell）` };
 }
-const cmdOk = (cmd, args) => spawnSync(cmd, args, { stdio: 'ignore', timeout: 15000, windowsHide: true }).status === 0;
+
+function probeFfmpegBinSync(bin, { env = process.env, platform = process.platform } = {}) {
+  const resolved = (bin.includes('/') || bin.includes('\\')) ? bin : envWhich(bin, { env, platform });
+  if (!resolved) return { ok: false, error: `PATH 里没有 ${bin}` };
+  const r = spawnSync(resolved, ['-hide_banner', '-version'], { encoding: 'utf8', env, timeout: 15000, windowsHide: true });
+  if (r.error || r.status !== 0) {
+    return { ok: false, path: resolved, error: r.error ? `无法启动（${r.error.code || r.error.message}）` : `-version 退出码 ${r.status}` };
+  }
+  return { ok: true, path: resolved, ...parseFfmpegVersion(r.stdout) };
+}
+
+function ffmpegProbe({ env = process.env, platform = process.platform } = {}) {
+  const bins = ffmpegBins(env);
+  const ff = probeFfmpegBinSync(bins.ffmpeg, { env, platform });
+  if (!ff.ok) return { ok: false, detail: `${(env.FFMPEG || '').trim() ? `FFMPEG=${bins.ffmpeg}：` : ''}${ff.error}` };
+  const fp = probeFfmpegBinSync(bins.ffprobe, { env, platform });
+  if (!fp.ok) return { ok: false, detail: `${(env.FFPROBE || '').trim() ? `FFPROBE=${bins.ffprobe}：` : ''}${fp.error}` };
+  return { ok: true, detail: ff.version ? `ffmpeg ${ff.version}、ffprobe 可用` : 'ffmpeg、ffprobe 可用' };
+}
+
+const cmdOk = (cmd, args, env = process.env) => spawnSync(cmd, args, { env, stdio: 'ignore', timeout: 15000, windowsHide: true }).status === 0;
 
 // 探测一项能力 → { ok, detail }；未知名字 → { ok:false, unknown:true }
 export function probeCapability(name, ctx) {
   const memo = ctx.memo || (ctx.memo = new Map());
   if (memo.has(name)) return memo.get(name);
+  const env = ctx.env || process.env;
+  const platform = ctx.platform || process.platform;
   let r;
-  if (name === 'python') { const py = ctx.python(); r = py ? { ok: true, detail: `${py.label}（Python ${py.version}）` } : { ok: false, detail: '找不到 Python 解释器' }; }
-  else if (name.startsWith('python:')) {
+  if (name === 'python') {
+    const py = ctx.python();
+    r = py ? { ok: true, detail: `${py.label}（Python ${py.version}）` }
+      : { ok: false, detail: resolvePython.lastError || '找不到 Python 解释器' };
+  } else if (name.startsWith('python:')) {
     const mods = name.slice(7).split('+').filter(Boolean);
     const py = ctx.python();
-    if (!py || !mods.length) r = { ok: false, detail: py ? '没写模块名' : '找不到 Python 解释器' };
+    if (!py || !mods.length) r = { ok: false, detail: py ? '没写模块名' : (resolvePython.lastError || '找不到 Python 解释器') };
     else {
-      const p = spawnSync(py.cmd, [...py.pre, '-c', `import ${mods.join(', ')}`], { env: pythonEnv(), stdio: 'ignore', timeout: 60000, windowsHide: true });
+      const p = spawnSync(py.cmd, [...py.pre, '-c', `import ${mods.join(', ')}`], { env: pythonEnv({}, { root: ctx.root || ROOT }), stdio: 'ignore', timeout: 60000, windowsHide: true });
       r = p.status === 0 ? { ok: true, detail: `可导入 ${mods.join('、')}` } : { ok: false, detail: `${py.label} 导入 ${mods.join('、')} 失败` };
     }
-  } else if (name === 'browser') { const d = browserPresent(ctx.root); r = d ? { ok: true, detail: d } : { ok: false, detail: '没装 playwright-core 的 chromium-headless-shell（npx playwright-core install chromium-headless-shell）' }; }
-  else if (name === 'ffmpeg') {
-    const ff = process.env.FFMPEG || 'ffmpeg';
-    r = cmdOk(ff, ['-version']) && cmdOk('ffprobe', ['-version']) ? { ok: true, detail: 'ffmpeg、ffprobe 可用' } : { ok: false, detail: 'PATH 里没有可用的 ffmpeg / ffprobe' };
-  } else if (name === 'sh') r = cmdOk('sh', ['-c', 'exit 0']) ? { ok: true, detail: 'POSIX sh 可用' } : { ok: false, detail: '没有 POSIX sh（Windows 上不依赖 Git Bash 的检查会跳过）' };
-  else if (name === 'gpu') r = process.env.BEIMING_TEST_GPU === '1' ? { ok: true, detail: 'BEIMING_TEST_GPU=1' } : { ok: false, detail: '需要 GPU 的测试默认不跑：在有独显的机器上设 BEIMING_TEST_GPU=1' };
-  else if (name === 'network') r = process.env.BEIMING_TEST_NETWORK === '1' ? { ok: true, detail: 'BEIMING_TEST_NETWORK=1' } : { ok: false, detail: '需要外网的测试默认不跑：设 BEIMING_TEST_NETWORK=1' };
+  } else if (name === 'browser') r = browserProbe(ctx.root, { env, platform });
+  else if (name === 'ffmpeg') r = ffmpegProbe({ env, platform });
+  else if (name === 'sh') r = cmdOk('sh', ['-c', 'exit 0'], env) ? { ok: true, detail: 'POSIX sh 可用' } : { ok: false, detail: '没有 POSIX sh（Windows 上不依赖 Git Bash 的检查会跳过）' };
+  else if (name === 'gpu') r = env.BEIMING_TEST_GPU === '1' ? { ok: true, detail: 'BEIMING_TEST_GPU=1' } : { ok: false, detail: '需要 GPU 的测试默认不跑：在有独显的机器上设 BEIMING_TEST_GPU=1' };
+  else if (name === 'network') r = env.BEIMING_TEST_NETWORK === '1' ? { ok: true, detail: 'BEIMING_TEST_NETWORK=1' } : { ok: false, detail: '需要外网的测试默认不跑：设 BEIMING_TEST_NETWORK=1' };
   else r = { ok: false, unknown: true, detail: `未知能力「${name}」（可用：${CAPABILITIES.join('、')}、python:<模块>）` };
   memo.set(name, r);
   return r;
@@ -578,12 +632,12 @@ export function pyWorkersFor(s, { parallel = false, pyWorkers = null } = {}) {
   return Math.max(1, Math.min(s.files.length, want));
 }
 
-function shardedPyEnv(extra) {
+function shardedPyEnv(extra, root = ROOT) {
   const base = {};
   for (const k of BLAS_ENV_KEYS) {
     if (!process.env[k]) base[k] = '1';
   }
-  return pythonEnv({ ...base, ...extra });
+  return pythonEnv({ ...base, ...extra }, { root });
 }
 
 async function runPythonBatch(files, ctx, { timeoutMs, stderrMode, sharded, label }) {
@@ -594,7 +648,7 @@ async function runPythonBatch(files, ctx, { timeoutMs, stderrMode, sharded, labe
     BEIMING_TEST_GREP: ctx.grep || '',
     BEIMING_TEST_SKIP: JSON.stringify(ctx.skipGrep),
   };
-  const env = sharded ? shardedPyEnv(payload) : pythonEnv(payload);
+  const env = sharded ? shardedPyEnv(payload, ctx.root) : pythonEnv(payload, { root: ctx.root });
   const r = await run(py.cmd, [...py.pre, '-c', PY_DRIVER], { cwd: ctx.root, env, timeoutMs, stdout: 'capture', stderr: stderrMode });
   const MARK = '@@BEIMING-UNITTEST@@';
   const mark = r.stdout.lastIndexOf(MARK);
@@ -899,7 +953,7 @@ export const HELP = `北冥仓库 · 测试总入口（npm test）
                        （不论加不加 --parallel：顶层写了 BEIMING_TEST_SERIAL 的 Python / Node 测试文件不和别的测试同时跑，
                        等全部并发部分跑完，再按域依次单独跑，Node 用 --test-concurrency=1，各有一份完整的整组时限）
   --py-workers <n>     显式指定多文件 Python 组的并发进程数（正整数；受 suite.json 的 concurrency 上限约束；传 1 可关闭分片）
-  --python <解释器>    指定 Python（默认依次找 BEIMING_PY、PYTHON、tools/env/py.mjs、.venv、python3、python、py -3）
+  --python <解释器>    指定 Python（默认依次找 BEIMING_PYTHON、BEIMING_PY、PYTHON、.venv、python3、python、py -3.12、py -3；显式指定或 .venv 不可用时不静默回退）
   --root <目录>        在另一个检出里发现并运行（给 tests/ci 的夹具用）
   --json               stdout 只输出一个 JSON 对象（附录 C2 信封 + summary、suites）；进度在 stderr
   --report <文件>      另把同一个 JSON 写进文件（CI 上传为工件）
@@ -1042,8 +1096,9 @@ export async function main(argv = process.argv.slice(2)) {
     return finish(e.exitCode, { suites: [] }, e);
   }
   if (pyMissing.length) {
-    const e = new CliError(EXIT.ENV, 'PYTHON_MISSING', `有 ${pyMissing.length} 组 Python 测试，但找不到可用的 Python 解释器（试过：${(resolvePython.tried || []).join('、')}）`,
-      '装 Python 3.12，或用 --python / BEIMING_PY 指向解释器；只跑 Node 测试时加 --skip 对应的域');
+    const detail = resolvePython.lastError ? `：${resolvePython.lastError}` : `（试过：${(resolvePython.tried || []).join('、')}）`;
+    const e = new CliError(EXIT.ENV, 'PYTHON_MISSING', `有 ${pyMissing.length} 组 Python 测试，但找不到可用的 Python 解释器${detail}`,
+      resolvePython.lastHint || '装 Python 3.12，或用 --python / BEIMING_PYTHON / BEIMING_PY 指向解释器；只跑 Node 测试时加 --skip 对应的域');
     process.stderr.write(e.message + '\n' + e.hint + '\n');
     return finish(e.exitCode, { suites: suites.map(view) }, e);
   }
@@ -1072,7 +1127,7 @@ export async function main(argv = process.argv.slice(2)) {
       s.status = 'env';
       s.skipReason = s.kind === 'node'
         ? `缺 npm 依赖 ${s.missingDeps.join('、')}：在仓库根目录运行 npm ci（按 package-lock.json 安装）`
-        : `Python 解释器 ${ctx.python()?.label}（${ctx.python()?.version}）缺 ${s.missingDeps.join('、')}：运行 npm run setup，或 <python> -m pip install -r requirements.txt；也可以用 BEIMING_PY / PYTHON 指向已经装好 requirements 的解释器`;
+        : `Python 解释器 ${ctx.python()?.label}（${ctx.python()?.version}）缺 ${s.missingDeps.join('、')}：运行 npm run setup，或 <python> -m pip install -r requirements.txt；也可以用 BEIMING_PYTHON / BEIMING_PY / PYTHON 指向已经装好 requirements 的解释器`;
     }
     if (r.leaked) warnings.push(`${s.id} 结束后进程组里还有残留进程（已强制结束）：检查测试里启动的浏览器、服务器、子进程有没有关闭`);
     if (s.status !== 'pass' && opts.bail) stop = true;

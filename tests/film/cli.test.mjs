@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ROOT, runCli, makeWork, snapshotDir, newEntries, gitStatus, cleanupTestRoot } from './helpers.mjs';
+import { ROOT, CLI, runCli, makeWork, snapshotDir, newEntries, gitStatus, cleanupTestRoot } from './helpers.mjs';
 
 const works = [];
 // 并发跑 tests/film/*.test.mjs 时，兄弟进程会在根 films/ 建 p06t-<路线>-<pid>-<序号> 临时作品并在结束时删除（同 audio-pipeline.test.mjs）；
@@ -314,6 +314,213 @@ test('审阅命令时间字段：review status 显示记录时间；review rejec
   const runBody = JSON.parse(fs.readFileSync(path.join(finalDir, 'run.json'), 'utf8'));
   const entry = runBody.creativeAcceptance.reviews.at(-1);
   assert.equal(entry.recordedAt, finRec.at, 'run.json 的审片条目应保留时间字段');
+});
+
+test('film check：film.js check 报错时保留 data.diagnostics 中的全部错误诊断', () => {
+  const w = makeWork('c', { backend: 'webgpu' });
+  works.push(w);
+  const fj = path.join(w.dir, 'film.json');
+  const raw = JSON.parse(fs.readFileSync(fj, 'utf8'));
+  // 删除 aigc 并制造镜头表断层：loadFilm 放行，但 engine/production/film.js check 报 error 诊断
+  delete raw.aigc;
+  raw.shots = [{ id: 'S1', in: 0, out: 12 }, { id: 'S2', in: 24, out: raw.output.frameCount }];
+  fs.writeFileSync(fj, `${JSON.stringify(raw, null, 2)}\n`);
+  // 去掉 offscreen.mjs 避免启动 Dawn，只验证 spec 检查项的诊断传递
+  fs.rmSync(path.join(w.dir, 'offscreen.mjs'), { force: true });
+
+  const r = runCli(['check', w.rel, '--json']);
+  assert.equal(r.code, 4, r.stderr);
+  const spec = r.json?.data?.checks?.find(c => c.id === 'spec');
+  assert.ok(spec, '应包含 spec 检查项');
+  assert.equal(spec.status, 'fail');
+  assert.equal(spec.exitCode, 4);
+  assert.ok(Array.isArray(spec.diagnostics), `spec.diagnostics 应为数组，收到：${JSON.stringify(spec.diagnostics)}`);
+  assert.ok(spec.diagnostics.some(d => d.level === 'error'), `spec.diagnostics 不应丢失 error 诊断：${JSON.stringify(spec.diagnostics)}`);
+});
+
+test('film plan：与 build 共用后端选择（纯离屏与双实现 WebGPU 默认走 offscreen，非 WebGPU 默认走 page，可用 --renderer 切换）', t => {
+  const spyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-film-plan-hook-'));
+  t.after(() => fs.rmSync(spyDir, { recursive: true, force: true }));
+  const callsLog = path.join(spyDir, 'calls.jsonl');
+  const offStub = path.join(spyDir, 'offscreen-stub.mjs');
+  const videoStub = path.join(spyDir, 'video-stub.mjs');
+  const hookOff = path.join(spyDir, 'hook-offscreen.mjs');
+  const hookBoth = path.join(spyDir, 'hook-both.mjs');
+
+  fs.writeFileSync(offStub, `import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+const outIdx = args.indexOf('--out');
+const outFile = outIdx >= 0 ? args[outIdx + 1] : null;
+const framesIdx = args.indexOf('--frames');
+const framesSpec = framesIdx >= 0 ? args[framesIdx + 1] : '0:4';
+const [a, b] = framesSpec.split(':').map(Number);
+const sample = Math.max(1, (b || 4) - (a || 0));
+if (outFile) {
+  fs.mkdirSync(path.dirname(outFile), { recursive: true });
+  fs.writeFileSync(outFile, Buffer.alloc(sample * 1024));
+}
+process.stdout.write(JSON.stringify({
+  schemaVersion: 1, ok: true, exitCode: 0, command: 'offscreen', error: null, outputs: [], runJson: null, warnings: [],
+  data: {
+    frames: sample, from: a || 0, to: b || sample, width: 1920, height: 1080, fps: 24,
+    pixFmt: 'rgba', encoder: 'x264', mode: 'pro', cq: null, profile: 'high', reason: null,
+    seconds: 0.75, renderFps: 16,
+    adapter: { vendor: 'TestGPU', architecture: 'MockArch', description: 'TestGPU MockArch' },
+    frameHashes: null,
+  },
+}) + '\\n');
+`);
+
+  fs.writeFileSync(videoStub, `process.stdout.write(JSON.stringify({
+  schemaVersion: 1, ok: true, exitCode: 0, command: 'video', error: null, outputs: [], runJson: null, warnings: [],
+  data: {
+    plan: {
+      frames: 192, lanes: 4, perLaneFrameMs: 40, estSeconds: 5.5,
+      estOutputBytes: 4 * 1024 * 1024, needBytes: 8 * 1024 * 1024, freeBytes: 100 * 1024 ** 3,
+      gpu: 'MockANGLE', software: false,
+    },
+  },
+}) + '\\n');
+`);
+
+  const realOff = path.join(ROOT, 'engine/offscreen/cli.mjs');
+  const realVideo = path.join(ROOT, 'engine/render/video.mjs');
+  const makeHook = stubVideo => `import cp from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const LOG = ${JSON.stringify(callsLog)};
+const REAL_OFF = ${JSON.stringify(realOff)};
+const REAL_VIDEO = ${JSON.stringify(realVideo)};
+const OFF_STUB = ${JSON.stringify(offStub)};
+const VIDEO_STUB = ${JSON.stringify(videoStub)};
+const STUB_VIDEO = ${JSON.stringify(stubVideo)};
+const origSpawn = cp.spawn;
+cp.spawn = (cmd, args, ...rest) => {
+  if (Array.isArray(args) && args.length) {
+    fs.appendFileSync(LOG, JSON.stringify({ cmd, script: args[0], args }) + '\\n');
+    if (args[0] === REAL_OFF) return origSpawn(cmd, [OFF_STUB, ...args.slice(1)], ...rest);
+    if (STUB_VIDEO && args[0] === REAL_VIDEO) return origSpawn(cmd, [VIDEO_STUB, ...args.slice(1)], ...rest);
+  }
+  return origSpawn(cmd, args, ...rest);
+};
+syncBuiltinESMExports();
+`;
+  fs.writeFileSync(hookOff, makeHook(false));
+  fs.writeFileSync(hookBoth, makeHook(true));
+
+  const runWithHook = (hookFile, cliArgs) => {
+    fs.rmSync(callsLog, { force: true });
+    const r = spawnSync(process.execPath, ['--import', pathToFileURL(hookFile).href, CLI, ...cliArgs], {
+      cwd: ROOT, encoding: 'utf8', maxBuffer: 64 << 20,
+    });
+    let json = null;
+    try { json = JSON.parse(r.stdout); } catch { /* 非单 JSON */ }
+    const calls = fs.existsSync(callsLog) ? fs.readFileSync(callsLog, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
+    return { code: r.status, stdout: r.stdout || '', stderr: r.stderr || '', json, calls };
+  };
+
+  // 1) 纯离屏 WebGPU 作品（new-film c --backend webgpu，无 index.html）：应调用 offscreen render 估算，不调 video.mjs
+  const wc = makeWork('c', { backend: 'webgpu' });
+  works.push(wc);
+  assert.ok(!fs.existsSync(path.join(wc.dir, 'index.html')), 'webgpu 脚手架不应生成 index.html');
+  const specC = JSON.parse(fs.readFileSync(path.join(wc.dir, 'film.json'), 'utf8'));
+  const beforeC = fs.readdirSync(wc.dir).sort();
+  const resOff = runWithHook(hookOff, ['plan', wc.rel, '--json']);
+  assert.equal(resOff.code, 0, `纯离屏作品 film plan 应成功，收到 ${resOff.code}：${resOff.stderr}${resOff.stdout}`);
+  assert.ok(resOff.calls.some(c => c.script === realOff), `应调用 engine/offscreen/cli.mjs，实际调用：${JSON.stringify(resOff.calls.map(c => c.script))}`);
+  assert.ok(!resOff.calls.some(c => c.script === realVideo), '纯离屏作品不应调用 video.mjs');
+  assert.equal(resOff.json?.data?.renderer, 'offscreen');
+  assert.equal(resOff.json?.data?.workers, 1);
+  assert.equal(resOff.json?.data?.frames, specC.output.frameCount);
+  assert.equal(resOff.json?.data?.entry, `${wc.rel}/offscreen.mjs`);
+  assert.equal(resOff.json?.data?.plan?.frames, specC.output.frameCount);
+  assert.ok(resOff.json?.data?.plan?.perLaneFrameMs > 0);
+  assert.ok(resOff.json?.data?.plan?.estSeconds > 0);
+  assert.equal(resOff.json?.data?.plan?.estOutputBytes, specC.output.frameCount * 1024);
+  assert.equal(resOff.json?.data?.plan?.needBytes, specC.output.frameCount * 1024 * 2);
+  assert.equal(resOff.json?.data?.plan?.gpu, 'TestGPU MockArch');
+  assert.deepEqual(fs.readdirSync(wc.dir).sort(), beforeC, 'plan 不应写入作品目录');
+
+  // 2) 纯离屏 WebGPU 作品缺少 offscreen.mjs：直接退出 2（usage.no-offscreen-entry），不调 video.mjs；显式 --renderer page 因缺 index.html 退出 2（usage.page-missing）
+  fs.rmSync(path.join(wc.dir, 'offscreen.mjs'));
+  const resMissingOff = runWithHook(hookOff, ['plan', wc.rel, '--json']);
+  assert.equal(resMissingOff.code, 2, resMissingOff.stderr);
+  assert.equal(resMissingOff.json?.error?.code, 'usage.no-offscreen-entry');
+  assert.equal(resMissingOff.calls.length, 0, '缺 offscreen.mjs 时不应启动任何子进程');
+  const resMissingPage = runWithHook(hookBoth, ['plan', wc.rel, '--renderer', 'page', '--json']);
+  assert.equal(resMissingPage.code, 2, resMissingPage.stderr);
+  assert.equal(resMissingPage.json?.error?.code, 'usage.page-missing');
+  assert.equal(resMissingPage.calls.length, 0, '缺 index.html 时不应启动 video.mjs');
+
+  // 3) A 路线纯离屏 WebGPU 作品（new-film a --backend webgpu，无 index.html，未生成字体子集）：退出 4（contract.fonts-stale），不因缺 index.html 报错
+  const wa = makeWork('a', { backend: 'webgpu', fonts: false });
+  works.push(wa);
+  assert.ok(!fs.existsSync(path.join(wa.dir, 'index.html')), 'A 路线 webgpu 脚手架不应生成 index.html');
+  const resA = runWithHook(hookOff, ['plan', wa.rel, '--json']);
+  assert.equal(resA.code, 4, `${resA.code}：${resA.stderr}${resA.stdout}`);
+  assert.equal(resA.json?.error?.code, 'contract.fonts-stale');
+  assert.equal(resA.calls.length, 0, '字体子集未生成时应直接提示生成，不启动子进程');
+
+  // 4) 双实现 WebGPU 作品（backend = webgpu，同时有 index.html 与 offscreen.mjs）：
+  //    默认 plan 必须与默认 build 一致走 offscreen；显式 --renderer page 走 video.mjs --plan；
+  //    缺 offscreen.mjs 时默认 plan 与默认 build 一致退出 2（usage.no-offscreen-entry）
+  const wd = makeWork('c');
+  works.push(wd);
+  const fjD = path.join(wd.dir, 'film.json');
+  const rawD = JSON.parse(fs.readFileSync(fjD, 'utf8'));
+  rawD.backend = 'webgpu';
+  fs.writeFileSync(fjD, `${JSON.stringify(rawD, null, 2)}\n`);
+  fs.writeFileSync(path.join(wd.dir, 'offscreen.mjs'), 'export async function build() { return { dur: 1, render() {} }; }\n');
+  assert.ok(fs.existsSync(path.join(wd.dir, 'index.html')));
+  assert.ok(fs.existsSync(path.join(wd.dir, 'offscreen.mjs')));
+  const beforeD = fs.readdirSync(wd.dir).sort();
+  const resDual = runWithHook(hookBoth, ['plan', wd.rel, '--json']);
+  assert.equal(resDual.code, 0, resDual.stderr);
+  assert.ok(resDual.calls.some(c => c.script === realOff), `双实现 WebGPU 作品默认 plan 应走 offscreen，实际调用：${JSON.stringify(resDual.calls.map(c => c.script))}`);
+  assert.ok(!resDual.calls.some(c => c.script === realVideo), '双实现 WebGPU 作品默认 plan 不应走 video.mjs');
+  assert.equal(resDual.json?.data?.renderer, 'offscreen');
+  assert.equal(resDual.json?.data?.workers, 1);
+  assert.equal(resDual.json?.data?.entry, `${wd.rel}/offscreen.mjs`);
+  assert.equal(resDual.json?.data?.plan?.gpu, 'TestGPU MockArch');
+  assert.equal(resDual.json?.data?.plan?.estOutputBytes, rawD.output.frameCount * 1024);
+  assert.equal(resDual.json?.data?.plan?.needBytes, rawD.output.frameCount * 1024 * 2);
+  assert.deepEqual(fs.readdirSync(wd.dir).sort(), beforeD, 'plan 不应写入作品目录');
+
+  const resDualPage = runWithHook(hookBoth, ['plan', wd.rel, '--renderer', 'page', '--json']);
+  assert.equal(resDualPage.code, 0, resDualPage.stderr);
+  assert.ok(resDualPage.calls.some(c => c.script === realVideo), '显式 --renderer page 应走 video.mjs --plan');
+  assert.ok(!resDualPage.calls.some(c => c.script === realOff), '显式 --renderer page 不应走 offscreen');
+  assert.equal(resDualPage.json?.data?.renderer, 'page');
+  assert.equal(resDualPage.json?.data?.page, wd.rel);
+
+  fs.rmSync(path.join(wd.dir, 'offscreen.mjs'));
+  const resDualMissingOff = runWithHook(hookBoth, ['plan', wd.rel, '--json']);
+  assert.equal(resDualMissingOff.code, 2, resDualMissingOff.stderr);
+  assert.equal(resDualMissingOff.json?.error?.code, 'usage.no-offscreen-entry');
+  assert.equal(resDualMissingOff.calls.length, 0, 'backend = webgpu 缺 offscreen.mjs 时不应回退启动浏览器');
+  const resDualMissingPage = runWithHook(hookBoth, ['plan', wd.rel, '--renderer', 'page', '--json']);
+  assert.equal(resDualMissingPage.code, 0, resDualMissingPage.stderr);
+  assert.ok(resDualMissingPage.calls.some(c => c.script === realVideo));
+
+  // 5) 非 WebGPU 双实现作品（backend = canvas，同时有 index.html 与 offscreen.mjs）：
+  //    默认走 video.mjs --plan；显式 --renderer offscreen 走 offscreen
+  const wp = makeWork('c');
+  works.push(wp);
+  fs.writeFileSync(path.join(wp.dir, 'offscreen.mjs'), 'export async function build() { return { dur: 1, render() {} }; }\n');
+  const resPageDefault = runWithHook(hookBoth, ['plan', wp.rel, '--json']);
+  assert.equal(resPageDefault.code, 0, resPageDefault.stderr);
+  assert.ok(resPageDefault.calls.some(c => c.script === realVideo), '非 WebGPU 作品默认应走 video.mjs --plan');
+  assert.ok(!resPageDefault.calls.some(c => c.script === realOff), '非 WebGPU 作品默认不应走 offscreen');
+  assert.equal(resPageDefault.json?.data?.renderer, 'page');
+  assert.equal(resPageDefault.json?.data?.page, wp.rel);
+
+  const resPageOff = runWithHook(hookBoth, ['plan', wp.rel, '--renderer', 'offscreen', '--json']);
+  assert.equal(resPageOff.code, 0, resPageOff.stderr);
+  assert.ok(resPageOff.calls.some(c => c.script === realOff), '非 WebGPU 作品显式 --renderer offscreen 应走 offscreen');
+  assert.ok(!resPageOff.calls.some(c => c.script === realVideo));
+  assert.equal(resPageOff.json?.data?.renderer, 'offscreen');
+  assert.equal(resPageOff.json?.data?.entry, `${wp.rel}/offscreen.mjs`);
 });
 
 test('仓库卫生：上面这些命令跑完，除了测试作品自己，工作区没有多出任何改动', () => {

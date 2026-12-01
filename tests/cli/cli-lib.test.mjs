@@ -8,6 +8,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CliError, EXIT, defineCommand, envelope, exitCodeFor, formatHelp, parseArgs, runCli, suggest } from '../../tools/lib/cli.mjs';
+import { Fail as CRuntimeFail } from '../../tools/c-runtime.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -46,12 +47,51 @@ test('退出码常量与附录 C1 一致', () => {
   assert.equal(exitCodeFor('usage.x'), 2);
   assert.equal(exitCodeFor('env.ffmpeg'), 3);
   assert.equal(exitCodeFor('contract.qa'), 4);
+  assert.equal(exitCodeFor('auth.base-readonly'), 4);
   assert.equal(exitCodeFor('busy.lock'), 5);
-  assert.equal(exitCodeFor('timeout'), 124);
+  assert.equal(exitCodeFor('timeout.budget'), 124);
+  assert.equal(exitCodeFor('timeout'), 1);
+  assert.equal(exitCodeFor('timeoutfoo'), 1);
   assert.equal(exitCodeFor('failure.io'), 1);
   assert.equal(new CliError('contract.x', 'm').exitCode, 4);
+  assert.equal(new CliError('auth.base-readonly', '无权写入').exitCode, 4);
+  assert.equal(new CliError('timeout.ffmpeg', '超时').exitCode, 124);
+  assert.equal(new CliError('timeout', '裸码').exitCode, 1);
   assert.equal(new CliError('usage.x', 'm', '直接给提示').hint, '直接给提示');
   assert.equal(new CliError('usage.x', 'm', { hint: '对象写法' }).hint, '对象写法');
+});
+
+test('runCli 按 auth. 与点分 timeout. 前缀映射退出码', async () => {
+  const authThrow = makeCmd(async () => { throw new CliError('auth.base-readonly', '无权写入'); }).cmd;
+  const rAuthThrow = await invoke(authThrow, ['x', '--json']);
+  assert.equal(rAuthThrow.code, 4);
+  assert.equal(JSON.parse(rAuthThrow.out).exitCode, 4);
+
+  const authReturn = makeCmd(async () => ({ error: { code: 'auth.base-readonly', message: '无权写入', hint: null } })).cmd;
+  const rAuthRet = await invoke(authReturn, ['x', '--json']);
+  assert.equal(rAuthRet.code, 4);
+  assert.equal(JSON.parse(rAuthRet.out).exitCode, 4);
+
+  const timeoutRet = makeCmd(async () => ({ error: { code: 'timeout.ffmpeg', message: '超时', hint: null } })).cmd;
+  assert.equal((await invoke(timeoutRet, ['x', '--json'])).code, 124);
+
+  const bareTimeoutRet = makeCmd(async () => ({ error: { code: 'timeout', message: '裸码', hint: null } })).cmd;
+  assert.equal((await invoke(bareTimeoutRet, ['x', '--json'])).code, 1);
+});
+
+test('c-runtime Fail 超时错误带点分后缀并与 exitCodeFor 一致', () => {
+  const def = new CRuntimeFail(124, '历史脚本超时');
+  assert.equal(def.exitCode, 124);
+  assert.equal(def.code, 'timeout.c-runtime');
+  assert.equal(exitCodeFor(def.code), 124);
+
+  const custom = new CRuntimeFail(124, '下载超时', '重试', 'assets');
+  assert.equal(custom.exitCode, 124);
+  assert.equal(custom.code, 'timeout.assets');
+  assert.equal(exitCodeFor(custom.code), 124);
+
+  assert.equal(new CRuntimeFail(130, '中断').code, 'signal.sigint');
+  assert.equal(new CRuntimeFail(143, '终止').code, 'signal.sigterm');
 });
 
 test('位置参数可以在任意位置；--k v 与 --k=v 都行；-- 之后都是位置参数', () => {
@@ -131,6 +171,52 @@ test('--json：stdout 只有一个对象，成功与失败都输出，日志走 
   assert.equal(e.exitCode, 2);
   assert.equal(e.error.code, 'usage.unknown-option');
   assert.match(bad.err, /错误\[usage\.unknown-option\]/);
+});
+
+test('--json 后跟 --json=false / --json=0 时按最终开关生效，stdout 不混排文本与信封', async () => {
+  const { cmd } = makeCmd(async ctx => {
+    ctx.out('给人看的文本');
+    return { data: { n: 1 } };
+  });
+
+  for (const off of ['--json=false', '--json=0']) {
+    const r = await invoke(cmd, ['x', '--json', off]);
+    assert.equal(r.code, 0, off);
+    assert.equal(r.out, '给人看的文本\n', off);
+  }
+
+  const errCmd = makeCmd(async () => { throw new CliError('contract.demo', '契约不符'); }).cmd;
+  for (const off of ['--json=false', '--json=0']) {
+    const r = await invoke(errCmd, ['x', '--json', off]);
+    assert.equal(r.code, 4, off);
+    assert.equal(r.out, '', off);
+    assert.match(r.err, /错误\[contract\.demo\]/, off);
+  }
+
+  for (const off of ['--json=false', '--json=0']) {
+    const r = await invoke(cmd, ['x', '--json', off, '--no-such-flag']);
+    assert.equal(r.code, 2, off);
+    assert.equal(r.out, '', off);
+    assert.match(r.err, /用法：/, off);
+    assert.match(r.err, /错误\[usage\.unknown-option\]/, off);
+  }
+
+  for (const on of ['--json', '--json=true', '--json=1']) {
+    const ok = await invoke(cmd, ['x', '--json=false', on]);
+    assert.equal(ok.code, 0, on);
+    assert.deepEqual(JSON.parse(ok.out).data, { n: 1 }, on);
+    assert.doesNotMatch(ok.out, /给人看的文本/, on);
+
+    const bad = await invoke(cmd, ['x', '--json=false', on, '--no-such-flag']);
+    assert.equal(bad.code, 2, on);
+    assert.equal(JSON.parse(bad.out).error.code, 'usage.unknown-option', on);
+  }
+
+  // -- 之后的 --json=false 视为位置参数，不关闭前面的 --json
+  const afterSep = await invoke(cmd, ['--json', '--', '--json=false']);
+  assert.equal(afterSep.code, 0);
+  assert.deepEqual(JSON.parse(afterSep.out).data, { n: 1 });
+  assert.doesNotMatch(afterSep.out, /给人看的文本/);
 });
 
 test('run 抛 CliError 时按错误码退出；返回 error 时带着 data 失败；未知异常是 1 且默认不打印堆栈', async () => {

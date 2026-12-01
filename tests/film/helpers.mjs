@@ -30,11 +30,13 @@ export function runCli(args, { env = {}, timeout = 600000, stubQa = false } = {}
 }
 
 let seq = 0;
-export function makeWork(route, { title = '自检短片', fonts = true } = {}) {
+export function makeWork(route, { title = '自检短片', fonts = true, backend = null } = {}) {
   const name = `p06t-${route}-${process.pid}-${++seq}`;
   const rel = `films/${name}`;
   const inRepo = path.join(ROOT, rel);
-  const r = spawnSync(process.execPath, [path.join(ROOT, 'tools/new-film.mjs'), route, name, '--title', title], { cwd: ROOT, encoding: 'utf8' });
+  const args = [path.join(ROOT, 'tools/new-film.mjs'), route, name, '--title', title];
+  if (backend) args.push('--backend', backend);
+  const r = spawnSync(process.execPath, args, { cwd: ROOT, encoding: 'utf8' });
   if (r.status !== 0) throw new Error(`new-film 失败：${r.stderr || r.stdout}`);
   let real = inRepo;
   const keepInRepo = route === 'b' || route === 'd';

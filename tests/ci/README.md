@@ -47,7 +47,7 @@
 对墙钟耗时做上界断言的测试文件要进「串行名单」：Python 在模块顶层写一行 `BEIMING_TEST_SERIAL = '<原因>'`，Node 在文件顶层写一行 `export const BEIMING_TEST_SERIAL = '<原因>';`。它们不和别的测试同时跑：不论加不加 `--parallel`，所有域的并发部分（Python 分片、`node --test` 的多文件并发、两条流水线）全部结束之后，再按域依次单独跑（Python 在一个进程里，Node 用 `--test-concurrency=1`），结果照常计入所在的域，时限按整组另算一份。`run-tests.test.mjs` 的「串行名单守卫」查漏标的文件：Python 认 `assertLess` 一类与带比较号的 `assert`，Node 认 `assert` / `assert.ok` / `assert.equal` 第一个参数里的比较，都按比较方向只认上界（两侧都是同次运行里的计时量的比值不算），注释与字符串里的不算；Python 变量按函数作用域记，Node 变量与对象属性按整个文件记，从别的文件导入的计时量（例如 `tests/ci/helpers.mjs` 的 `runNode` 交回的 `ms`）认不出来，靠评审。比起进串行名单，更好的是改成与机器快慢无关的判法：同一次运行里先量一个对照再断言比例，或者用事件、握手确认后台动作已经结束再断言。
 
 - **Python 模块名**：所在目录有 `__init__.py` 时，按相对仓库根的点分名导入，例如 `engine/audio/test_audio.py` 导入为 `engine.audio.test_audio`，包内的绝对导入照常可用。不是包时，把文件所在目录加进 `sys.path`，用文件名导入。
-- **Python 解释器**：依次用 `--python`、`BEIMING_PY`、`BEIMING_PYTHON`、`PYTHON`、`tools/env/py.mjs`（环境包的统一入口）、仓库 `.venv`、`python3`、`python`、`py -3` 中第一个能跑的。明确指定的优先，`--python` 指向的解释器跑不起来时直接报错，不往下猜。
+- **Python 解释器**：`--python` 优先，其余复用 `tools/env/lib/python.mjs` 的查找顺序：依次为 `BEIMING_PYTHON`、`BEIMING_PY`、`PYTHON`、仓库 `.venv`、`python3`、`python`、`py -3.12`、`py -3`。显式指定（`--python`、`BEIMING_PYTHON`、`BEIMING_PY`、`PYTHON`）或仓库 `.venv` 不可用时直接报错，不静默回退。
 - **域的运行要求**：可以在 `tests/<域>/suite.json` 里声明，对整个域生效：
 
   ```json
@@ -55,7 +55,7 @@
   ```
 
   缺少某项能力时，整域跳过并写明原因。能力有 `python`、`python:<模块>`、`browser`（playwright-core 锁定版本的 headless shell）、`ffmpeg`、`sh`、`gpu`、`network`；其中 `gpu` 与 `network` 不自动探测，要设 `BEIMING_TEST_GPU=1` 或 `BEIMING_TEST_NETWORK=1` 才算具备。`--require <能力,…>` 把能力变成前置条件，缺了直接退出码 3，CI 的渲染 job 用它，保证该跑的测试没有因为缺浏览器而被悄悄跳过。
-- **缺依赖不算代码坏了**：测试因为缺 `package.json` 或 `requirements.txt` / `requirements.in` / `requirements.lock` 里声明过的依赖而导入失败，整组标为「缺依赖」，退出码 3，并给出安装命令（`npm ci`；Python 侧运行 `npm run setup` 或 `pip install -r requirements.txt`，按锁文件安装可用 `pip install --require-hashes -r requirements.lock`，也可以用 `BEIMING_PY` 指向装好依赖的解释器）。没声明过的模块找不到，仍然按测试失败处理。
+- **缺依赖不算代码坏了**：测试因为缺 `package.json` 或 `requirements.txt` / `requirements.in` / `requirements.lock` 里声明过的依赖而导入失败，整组标为「缺依赖」，退出码 3，并给出安装命令（`npm ci`；Python 侧运行 `npm run setup` 或 `pip install -r requirements.txt`，按锁文件安装可用 `pip install --require-hashes -r requirements.lock`，也可以用 `BEIMING_PYTHON` / `BEIMING_PY` 指向装好依赖的解释器）。没声明过的模块找不到，仍然按测试失败处理。
 - **会开浏览器的测试**要自己判断浏览器在不在，不在就 `t.skip(原因)`；用完关掉浏览器、服务器和子进程。测试结束后进程组里还有残留进程，`run-tests` 会强制结束它们并写进 warnings。
 
 ## CI 的 job，以及在本机怎么复现

@@ -248,3 +248,21 @@ test('语法检查：仓库没有 JS 与 Python 文件（空列表）时正常�
   assert.equal(r.code, 0, r.stderr);
   assert.deepEqual(r.json.steps[0].details, { js: 0, json: 1, py: 0, sh: 0, failures: [] });
 });
+
+test('--help 列出 BEIMING_PYTHON；显式 BEIMING_PYTHON 不可用时不静默回退', async t => {
+  await t.test('--help 按 BEIMING_PYTHON → BEIMING_PY → PYTHON 顺序列出', async () => {
+    const help = await runNode(CHECK_ALL, ['--help']);
+    assert.equal(help.code, 0);
+    assert.match(help.stdout, /BEIMING_PYTHON.*BEIMING_PY.*PYTHON/, '--help 应按 BEIMING_PYTHON → BEIMING_PY → PYTHON 顺序列出');
+  });
+  await t.test('显式 BEIMING_PYTHON 不可用时不静默回退到系统 Python', async t2 => {
+    const { root, cleanup } = makeRepo(base());
+    t2.after(cleanup);
+    const missingPy = path.join(root, 'no-such-python');
+    const r = await runNode(CHECK_ALL, ['--root', root, '--only', 'cases', '--json'], {
+      env: { BEIMING_PYTHON: missingPy, BEIMING_PY: '', PYTHON: '' },
+    });
+    assert.equal(r.code, 3, `坏 BEIMING_PYTHON 不应静默回退到系统 Python：${r.stdout}`);
+    assert.match(r.json.steps[0].reason, /BEIMING_PYTHON/);
+  });
+});

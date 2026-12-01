@@ -8,7 +8,7 @@
 //   用法错误的码与 tools/lib/cli.mjs 同名（docs/CLI.md 第 4 节）：usage.unknown-option（「不认识的选项 --xxx」）、
 //   usage.missing-value、usage.bad-value、usage.missing-argument、usage.extra-argument
 //   onCleanup(fn) / trackChild(cp) / runCleanups()   登记清理动作与子进程；退出、出错、收到信号时统一清理
-//   installSignalHandlers()      SIGINT → 清理后 exit 130；SIGTERM → 清理后 exit 143
+//   installSignalHandlers(opts)  SIGINT → 清理后 exit 130；SIGTERM → 清理后 exit 143（--json 时写出终止信封）
 //   log(...)                     供人阅读的日志，一律写 stderr
 import { commandEnvelope, scanArgv } from '../../lib/cli.mjs';
 import { QaError, EXIT } from '../../../engine/render/lib/qa-error.mjs';
@@ -36,6 +36,7 @@ export function parseArgs(argv, spec) {
   }
   const positionals = scanArgv(argv, {
     isOption: arg => arg.startsWith('-') && arg !== '-',
+    delimiterAsValue: false,
     apply({ flag, inline, value }) {
       const o = byName.get(flag);
       if (!o) {
@@ -108,13 +109,43 @@ export async function runCleanups() {
   }
 }
 let installed = false;
-export function installSignalHandlers() {
-  if (installed) return;
+export function installSignalHandlers({ json = false, command = 'qa', onSignal = null, stdout = process.stdout, exit = code => process.exit(code) } = {}) {
+  if (installed) return () => {};
   installed = true;
+  let signalled = false;
+  const handlers = [];
   for (const [sig, code] of [['SIGINT', EXIT.SIGINT], ['SIGTERM', EXIT.SIGTERM]]) {
-    process.once(sig, () => {
+    const handler = () => {
+      if (signalled) return;
+      signalled = true;
       log(`收到 ${sig}，正在清理子进程与临时文件…`);
-      runCleanups().finally(() => process.exit(code));
-    });
+      onSignal?.(sig, code);
+      runCleanups().finally(() => {
+        const useJson = typeof json === 'function' ? json() : json;
+        if (useJson) {
+          const cmd = typeof command === 'function' ? command() : command;
+          const err = new QaError(`signal.${sig.toLowerCase()}`, `收到 ${sig}，已停止并清理`, { hint: null, exitCode: code });
+          try {
+            stdout.write(JSON.stringify(envelope({ ok: false, exitCode: code, command: cmd, error: err })) + '\n');
+          } catch { /* stdout 可能已关闭 */ }
+        }
+        let exited = false;
+        const bye = () => {
+          if (exited) return;
+          exited = true;
+          clearTimeout(timer);
+          exit(code);
+        };
+        const timer = setTimeout(bye, 1000);
+        timer.unref?.();
+        try { stdout.write('', bye); } catch { bye(); }
+      });
+    };
+    process.once(sig, handler);
+    handlers.push([sig, handler]);
   }
+  return () => {
+    for (const [sig, handler] of handlers) process.removeListener(sig, handler);
+    installed = false;
+  };
 }
