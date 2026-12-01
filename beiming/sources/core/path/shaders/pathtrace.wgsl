@@ -126,6 +126,7 @@ const F_VCOLOR: u32 = 4194304u; // vertex colours (`vcolor`)
 const F_GRID: u32 = 33554432u; // density grids (`vgrid`)
 const F_LISTS: u32 = 134217728u; // light tiles (`lt_list_start`): a scene whose shadow-casting local lights are resampled
 const F_PATTERN: u32 = 536870912u; // 北冥：有材质带图案节点（Material.pattern_count 不为 0）：材质求值走图案节点的解释器（shader_eval_pattern）
+const F_RECT_CAMERA: u32 = 1073741824u; // 北冥：有对相机可见的矩形纯光（灯记录不带 SHADER_EXCLUDE_CAMERA）：相机射线逐盏看本地灯（bm_rect_camera）
 const F_SPECULAR_TINT: u32 = 268435456u; // 北冥：有材质的边缘色（Material.specular_tint）不是白：材质求值从材质记录读它
 fn has(f: u32) -> bool { return (FEAT & f) != 0u; }
 

@@ -420,7 +420,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // 背景对相机不可见时一路都不进：输出通道契约 5.2 透明底「只算几何」，只打到灯的样本颜色与不透明度都是 0（交付的预乘
         // 图可以安全地转直通透明度）。这一处与 Cycles 不同（Cycles 记不透明度 0、颜色是灯面的辐亮度），见 ../STRUCTURES.md
         // 「与 Cycles、与上游不一样的地方」第 67 条。灯对相机射线照旧透明，灯后面的几何照常算；灯的照明、反射里看到的灯不受影响
-        if (!LIVE && depth == 0u && P.integrator.background_transparent == 0u) {
+        // 只在有这种灯的场景里（场景特性位 F_RECT_CAMERA）：别的场景编译期去掉，相机射线不逐盏读本地灯
+        if (has(F_RECT_CAMERA) && !LIVE && depth == 0u && P.integrator.background_transparent == 0u) {
             e0 += bm_rect_camera(ray.P, ray.D, select(hit.t, INF, hit.tri == 0xffffffffu));
         }
         if (!LIVE && state.legacy.bm_surf) {

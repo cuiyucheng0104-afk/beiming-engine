@@ -1485,6 +1485,10 @@ pub const F_SPECULAR_TINT: u32 = 1 << 28;
 /// 北冥：有材质带图案节点（`GpuMaterial::pattern_count` 不为 0）：材质求值走图案节点的解释器（shader.wgsl
 /// `shader_eval_pattern`）。别的场景里那一段编译期去掉，内核与加这一位之前逐字相同。
 pub const F_PATTERN: u32 = 1 << 29;
+/// 北冥：有对相机可见的矩形纯光（灯记录 `cy.w` 不带 `scene::SHADER_EXCLUDE_CAMERA`，只有场景包里 `visibleToCamera` 的矩形灯）：
+/// 相机射线逐盏看本地灯（light.wgsl `bm_rect_camera`）。别的场景里那一段编译期去掉：每个样本的相机射线逐盏读一遍本地灯，
+/// 24 盏点光的计时场景稳态慢 24%（RTX 5090）。
+pub const F_RECT_CAMERA: u32 = 1 << 30;
 /// Whether a scene with more such lights has the light tiles (`F_LISTS`): `THREERT_LIGHT_TILES=1|0`, else everywhere
 /// but Android. On Adreno 740 they took OpenStrikeRT's Foundry from 31 to 48 ms a frame (249 x 140, one bounce):
 /// there the lights are resampled as in a scene of fewer, unguided (docs/RUNTIME.md "Android").
@@ -1549,12 +1553,13 @@ pub fn environment_features(fog: Option<&crate::desc::Fog>, background: bool, ae
 
 /// Kernel features of the scene's structure, which parameter edits do not change: F_INST and F_MASKED for the
 /// instanced meshes (cutout triangles among them), F_MEDIA for participating media (F_HMEDIA for homogeneous ones),
-/// F_PEMIT for opaque particles, F_PROC for procedural geometry, F_TINT for instance colours.
+/// F_PEMIT for opaque particles, F_PROC for procedural geometry, F_TINT for instance colours,
+/// 北冥：F_RECT_CAMERA for a rect light the camera sees (its record without `SHADER_EXCLUDE_CAMERA`).
 pub fn instance_features(scene: &Scene) -> u32 {
     // (F_GRID also for a volume function that calls `vgrid` on a node without a grid: it reads zeros.)
     let grid = !scene.grids.is_empty() || (!scene.media.is_empty() && scene.volume_fns.iter().any(|(_, code, helpers)| code.contains("vgrid(") || helpers.contains("vgrid(")));
     let media = if scene.media.is_empty() { 0 } else { F_MEDIA } | if scene.media.iter().any(|m| m.a[2] != 0) { F_HMEDIA } else { 0 } | if grid { F_GRID } else { 0 };
-    let particles = if scene.procs.is_empty() { 0 } else { F_PROC } | if scene.tinted { F_TINT } else { 0 } | if scene.gpu_vcolors.is_empty() { 0 } else { F_VCOLOR } | if light_tiles_on() && scene.lights.iter().filter(|l| l.pos[3] != 0.0 && l.ext[3] >= 0.5).count() > RIS_EXACT { F_LISTS } else { 0 };
+    let particles = if scene.procs.is_empty() { 0 } else { F_PROC } | if scene.tinted { F_TINT } else { 0 } | if scene.gpu_vcolors.is_empty() { 0 } else { F_VCOLOR } | if scene.lights.iter().any(|l| l.pos[3] == 3.0 && l.cy[3] & crate::scene::SHADER_EXCLUDE_CAMERA == 0) { F_RECT_CAMERA } else { 0 } | if light_tiles_on() && scene.lights.iter().filter(|l| l.pos[3] != 0.0 && l.ext[3] >= 0.5).count() > RIS_EXACT { F_LISTS } else { 0 };
     if scene.gpu_instances.is_empty() {
         return media | particles;
     }
@@ -2825,7 +2830,7 @@ mod tests {
             ("F_GLASS", F_GLASS), ("F_COAT", F_COAT), ("F_HUGE", F_HUGE), ("F_INST", F_INST), ("F_MEDIA", F_MEDIA), ("F_PEMIT", F_PEMIT),
             ("F_HMEDIA", F_HMEDIA), ("F_PROC", F_PROC), ("F_TINT", F_TINT), ("F_UNLIT", F_UNLIT), ("F_BACKGROUND", F_BACKGROUND),
             ("F_VCOLOR", F_VCOLOR), ("F_AERIAL", F_AERIAL), ("F_GRID", F_GRID), ("F_LISTS", F_LISTS),
-            ("F_SPECULAR_TINT", F_SPECULAR_TINT), ("F_PATTERN", F_PATTERN),
+            ("F_SPECULAR_TINT", F_SPECULAR_TINT), ("F_PATTERN", F_PATTERN), ("F_RECT_CAMERA", F_RECT_CAMERA),
         ];
         let mut seen = 0u32;
         for (name, bit) in all {
