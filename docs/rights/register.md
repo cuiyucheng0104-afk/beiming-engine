@@ -311,7 +311,7 @@
 - **授权范围**：待补（音色的商用范围、MiniMax-Music3 本机部署所用模型权重的许可）
 - **期限**：待补
 - **书面证据存放位置**：待补
-- **状态**：服务条款与套餐待核对；历史 TTS 原始响应里留有已过期的签名下载链接，清单与处理脚本见 docs/rights/signed-urls.md
+- **状态**：服务条款与套餐待核对；历史 TTS 原始响应里的 281 处已过期签名下载链接已于 2026-11-10 在新提交里去掉查询串并同步 cases/catalog.json，当前实扫 0 处；清零清单与核对脚本见 docs/rights/signed-urls.md
 - **证据位置**：
   - cases/source/ppt-dance-mentor/方案.md:55（MiniMax 音色名）
   - cases/source/ppt-before-sunset/film/build.py:7（MiniMax 旁白与 Music3 分幕配乐）

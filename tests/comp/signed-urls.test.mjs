@@ -125,3 +125,22 @@ test('signed-urls --write 下一步提示与 docs/rights/README.md 统一经 nod
   assert.match(readme, /node tools\/env\/py\.mjs tools\/casebook\.py check/, 'docs/rights/README.md 应经 node tools/env/py.mjs 运行 casebook.py');
   assert.doesNotMatch(readme, /^\s*python\s+tools\/casebook\.py/m, 'docs/rights/README.md 不应写裸 python');
 });
+
+test('signed-urls 仓库现状：list --md --check docs/rights/signed-urls.md 退出 0，空清单如实记录历史清理日期与出处', { skip: !hasGit }, () => {
+  const r = runCli(SCRIPT, ['list', '--md', '--check', 'docs/rights/signed-urls.md']);
+  assert.equal(r.code, 0, `docs/rights/signed-urls.md 应与当前仓库一致（exit 0）：${r.stdout}${r.stderr}`);
+
+  const repoDoc = fs.readFileSync(path.join(REPO, 'docs/rights/signed-urls.md'), 'utf8');
+  assert.match(repoDoc, /共 \*\*0\*\* 处/);
+  assert.match(repoDoc, /2026-11-10/);
+  assert.match(repoDoc, /版本历史/);
+
+  // 非空清单仍保留原清理指引文案，不被空清单说明替代
+  const dir = mkRepo({ 'cases/source/c1/tts.json': `{"url":"${FAKE_URL}"}\n` });
+  try {
+    const nonEmpty = runCli(SCRIPT, ['list', '--md', '--root', dir]);
+    assert.equal(nonEmpty.code, 0, nonEmpty.stderr);
+    assert.match(nonEmpty.stdout, /共 \*\*1\*\* 处/);
+    assert.doesNotMatch(nonEmpty.stdout, /当前仓库实扫为 \*\*0 处\*\*/);
+  } finally { rm(dir); }
+});

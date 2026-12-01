@@ -66,7 +66,11 @@ const caseOf = f => (f.startsWith('cases/source/') ? f.split('/')[2] : f.startsW
 export function renderList(items) {
   const L = ['# 带签名查询串的链接清单', ''];
   L.push('> 本页由 `node tools/compliance/signed-urls.mjs list --md --out docs/rights/signed-urls.md` 生成，不要手改；`node tools/compliance/signed-urls.mjs list --md --check docs/rights/signed-urls.md` 核对是否最新。清单不含签名、密钥与过期时间戳的原值。', '');
-  L.push('这些链接来自历史配音的 TTS 原始响应（第三方 MiniMax 的 OSS 下载地址）。按 D02 的补充约定：签名已经过期，用户无法也无需轮换密钥，在新提交里去掉查询串即可，不改写历史。清理由案例库属主（P16）在第二波用 `node tools/compliance/signed-urls.mjs strip` 执行，步骤见 [README.md](README.md)「签名链接的清理」。', '');
+  if (items.length === 0) {
+    L.push('当前仓库实扫为 **0 处**。历史配音 TTS 原始响应里留存的 281 处已过期签名下载链接已于 2026-11-10 在新提交（`2067409d`）里去掉查询串并同步 `cases/catalog.json`（不改写历史，D02 补充约定）；清理前的逐条明细可在版本历史里查看，清理与核对步骤见 [README.md](README.md)「签名链接的清理」。', '');
+  } else {
+    L.push('这些链接来自历史配音的 TTS 原始响应（第三方 MiniMax 的 OSS 下载地址）。按 D02 的补充约定：签名已经过期，用户无法也无需轮换密钥，在新提交里去掉查询串即可，不改写历史。清理由案例库属主（P16）在第二波用 `node tools/compliance/signed-urls.mjs strip` 执行，步骤见 [README.md](README.md)「签名链接的清理」。', '');
+  }
   const hosts = [...new Set(items.map(i => i.host))].sort();
   const expired = items.filter(i => i.expired === true).length, live = items.filter(i => i.expired === false).length;
   const dates = items.map(i => i.expires).filter(Boolean).sort();
