@@ -144,6 +144,8 @@ test('A14-1 入参防御：Proxy、取值器、未知键、Symbol 键、类实�
     ['options 有未知键', () => createJobWatchdog({ quota: {} })],
     ['计时类配额超过定时器上限', () => createJobWatchdog({ quotas: { frameTimeoutMs: 2 ** 31 } })],
     ['killGraceMs 是负数', () => createJobWatchdog({ quotas: { killGraceMs: -1 } })],
+    ['killWaitMs 是负数', () => createJobWatchdog({ quotas: { killWaitMs: -1 } })],
+    ['killWaitMs 超过定时器上限', () => createJobWatchdog({ quotas: { killWaitMs: 2 ** 31 } })],
     ['探针不是函数', () => createJobWatchdog({ quotas: { vramQuotaMB: 1 }, probeVramMB: 128 })],
     ['给了显存探针没给配额', () => createJobWatchdog({ quotas: {}, probeVramMB: () => 0 })],
     ['quotas 整个没给', () => createJobWatchdog({})],
@@ -202,8 +204,8 @@ test('A14-1 入参防御：Proxy、取值器、未知键、Symbol 键、类实�
     ['signal 是仿造的（只有原型对得上）', () => runWithWatchdog({ quotas: {}, signal: Object.create(AbortSignal.prototype) }, task)],
     ['signal 是 Proxy', () => runWithWatchdog({ quotas: {}, signal: trap.proxy }, task)],
   ];
-  for (const key of ['frameTimeoutMs', 'shaderHangMs', 'pollIntervalMs', 'vramQuotaMB', 'diskQuotaBytes', 'maxFiles', 'killGraceMs']) {
-    for (const value of [key === 'killGraceMs' ? -1 : 0, 1.5, NaN, Infinity, '100', 2 ** 53, 10n, null, undefined, true]) {
+  for (const key of ['frameTimeoutMs', 'shaderHangMs', 'pollIntervalMs', 'vramQuotaMB', 'diskQuotaBytes', 'maxFiles', 'killGraceMs', 'killWaitMs']) {
+    for (const value of [key === 'killGraceMs' || key === 'killWaitMs' ? -1 : 0, 1.5, NaN, Infinity, '100', 2 ** 53, 10n, null, undefined, true]) {
       mutants.push([`quotas.${key} = ${String(value)}`, () => createJobWatchdog({ quotas: { [key]: value }, workspaceDir: dir })]);
     }
   }
@@ -331,6 +333,65 @@ test('A14-2d 受管名单不留死人：已经退出的进程除名，之后越�
   assert.throws(() => watchdog.registerProcess(already), (thrown) => thrown === error);
   t.mock.restoreAll();
   assert.deepEqual(sent, []);
+});
+
+test('A14-2e 强杀后满载延迟退出超过 2 秒：可靠等到进程彻底退出（survivors 为空）且一退出立刻返回；真正杀不死的残留受 killWaitMs 封顶并照还租约', async (t) => {
+  // 1) 模拟满载下进程在强杀后 2.35 秒才完成内核收尾：旧版固定 2 秒上限会提前放弃并误报 survivors；
+  //    修复后默认等待应可靠等到进程退出并返回空 survivors，且不会盲目硬睡到上限。
+  const slowDog = watch(t, { quotas: {} });
+  const slowChild = slowDog.spawnManaged(node, ['-e', IDLE], { stdio: 'ignore' });
+  const realKill = process.kill;
+  let releaseAt = Infinity;
+  let rekillCount = 0;
+  t.mock.method(process, 'kill', (pid, signal) => {
+    const absPid = Math.abs(pid);
+    if (absPid === slowChild.pid) {
+      if (signal === 0 && Date.now() < releaseAt) return true;
+      if (signal === 'SIGKILL') rekillCount += 1;
+    }
+    return realKill.call(process, pid, signal);
+  });
+  const started = Date.now();
+  releaseAt = started + 2350;
+  const slowErr = await rejected(slowDog.guard(() => {
+    slowDog.reportGpuLost('full-load-delayed-exit');
+    return never();
+  }));
+  const slowElapsed = Date.now() - started;
+  t.mock.restoreAll();
+  refuses('failure.gpu-lost', 1)(slowErr);
+  assert.deepEqual(slowErr.survivors, [], `强杀后 2.35s 退出的进程不应误报为 survivors：${JSON.stringify(slowErr.survivors)}`);
+  assert.ok(slowElapsed >= 2300 && slowElapsed < 5000, `应在退出后立即返回，实际 ${slowElapsed} ms`);
+  assert.equal(processIsAlive(slowChild.pid), false);
+  if (posix) assert.ok(rekillCount >= 2, `满载迟迟未退出时应补发强杀，实际发了 ${rekillCount} 次`);
+
+  // 2) 真正杀不死的残留：按 killWaitMs 封顶收尾、准确写入 survivors，并正常归还调度器租约。
+  const scheduler = new Scheduler({ totalMB: 512, previewReserveMB: 64 });
+  let stuckPid;
+  const stuckStart = Date.now();
+  const stuckErr = await rejected(runWithWatchdog({
+    scheduler,
+    scheduleSpec: { kind: 'draft', vramMB: 128 },
+    quotas: { killWaitMs: 300 },
+  }, ({ watchdog }) => {
+    const child = watchdog.spawnManaged(node, ['-e', IDLE], { stdio: 'ignore' });
+    stuckPid = child.pid;
+    t.mock.method(process, 'kill', (pid, signal) => {
+      if (Math.abs(pid) === stuckPid && signal === 0) return true;
+      return realKill.call(process, pid, signal);
+    });
+    watchdog.reportGpuLost('unkillable-survivor');
+    return never();
+  }));
+  const stuckElapsed = Date.now() - stuckStart;
+  t.mock.restoreAll();
+  refuses('failure.gpu-lost', 1)(stuckErr);
+  assert.deepEqual(stuckErr.survivors, [stuckPid], '真正未退出的进程应被明确记入 survivors');
+  assert.ok(stuckElapsed >= 250 && stuckElapsed < 1500, `应按 killWaitMs 封顶返回，实际 ${stuckElapsed} ms`);
+  assert.equal(processIsAlive(stuckPid), false);
+  const lease = await Promise.race([scheduler.acquire({ kind: 'draft', vramMB: 448 }), delay(1000).then(() => null)]);
+  assert.ok(lease, '带 survivors 收尾后调度器租约仍须归还');
+  lease.release();
 });
 
 test('A14-3c 探针不回话：过了 probeTimeoutMs 按失败处理；探针挂着的时候磁盘照查', async (t) => {

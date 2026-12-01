@@ -11,9 +11,9 @@ const MAX_Y4M_LINE = 4096;
 export const FFMPEG_DECODE_ARGS = Object.freeze(['-nostdin', '-hide_banner', '-v', 'error', '-xerror']);
 
 /** 解析 ffmpeg / ffprobe 可执行路径：优先取对应环境变量，未设或空白时回落默认命令名。 */
-export function resolveMediaTool(tool) {
+export function resolveMediaTool(tool, customEnv = env) {
   const key = tool === 'ffmpeg' ? 'FFMPEG' : tool === 'ffprobe' ? 'FFPROBE' : null;
-  const configured = key ? (env[key] ?? '').trim() : '';
+  const configured = key ? (customEnv[key] ?? '').trim() : '';
   return configured || tool;
 }
 
@@ -45,9 +45,10 @@ export async function measureMedia(metric, unit, run, { statusOnMissing } = {}) 
   }
 }
 
-function spawnMediaTool(tool, args) {
-  const child = spawn(resolveMediaTool(tool), args, {
+function spawnMediaTool(tool, args, spawnEnv = env) {
+  const child = spawn(resolveMediaTool(tool, spawnEnv), args, {
     stdio: ['ignore', 'pipe', 'pipe'],
+    env: spawnEnv,
     windowsHide: true,
   });
   let stderr = '';
@@ -127,19 +128,17 @@ export async function runMediaStdout(tool, args) {
 }
 
 /** 运行媒体工具并按二进制块流式消费 stdout；onChunk 返回 false 可提前安全终止。 */
-export async function streamMediaStdout(tool, args, onChunk) {
-  const proc = spawnMediaTool(tool, args);
+export async function streamMediaStdout(tool, args, onChunk, { env: spawnEnv = env } = {}) {
+  const proc = spawnMediaTool(tool, args, spawnEnv);
   let stoppedEarly = false;
   let readerError = null;
-  try {
+  proc.child.stdout.on('data', chunk => {
+    if (stoppedEarly) return;
     try {
-      for await (const chunk of proc.child.stdout) {
-        if (onChunk(chunk) === false) {
-          stoppedEarly = true;
-          proc.child.stdout.destroy();
-          proc.stop();
-          break;
-        }
+      if (onChunk(chunk) === false) {
+        stoppedEarly = true;
+        proc.child.stdout.destroy();
+        proc.stop();
       }
     } catch (err) {
       readerError = err;
@@ -147,6 +146,10 @@ export async function streamMediaStdout(tool, args, onChunk) {
       proc.child.stdout.destroy();
       proc.stop();
     }
+  });
+  // 防止提前销毁 stdout 时触发未捕获的 stream error
+  proc.child.stdout.on('error', () => {});
+  try {
     const code = await proc.closed;
     if (readerError) throw readerError;
     const spawnError = proc.getSpawnError();
@@ -309,6 +312,124 @@ export async function streamY4mGray(filePath, { onHeader, shouldReadFrame, onFra
 
   if (!aborted && (!headerParsed || state !== 'frame-hdr' || lineLen > 0 || frameIndex === 0)) {
     throw new Error('灰度视频流缺帧或被截断');
+  }
+  return { width, height, decoded: frameIndex, aborted };
+}
+
+function parseY4mHeader(line, chromaPattern, planes) {
+  const wm = /\bW(\d+)\b/.exec(line);
+  const hm = /\bH(\d+)\b/.exec(line);
+  const width = wm ? Number(wm[1]) : 0;
+  const height = hm ? Number(hm[1]) : 0;
+  if (
+    !line.startsWith('YUV4MPEG2 ')
+    || !chromaPattern.test(line)
+    || !(width > 0 && height > 0 && Number.isSafeInteger(width * height * planes))
+  ) {
+    throw new Error('无效 Y4M 流头');
+  }
+  return { width, height };
+}
+
+/**
+ * 流式解码 8 位平面 Y4M（yuv4mpegpipe）视频帧，保留 VFR 原帧序：
+ * 支持自定义滤镜链（vf）、像素格式（pixFmt）、逐块回调（onData，零整帧缓冲拷贝）与复用目标缓冲（getTarget）。
+ */
+export async function streamY4mRaw(filePath, {
+  vf,
+  pixFmt = 'gray',
+  chromaPattern = pixFmt === 'yuv444p' ? /\bC444\b/ : /\bCmono\b/,
+  planes = pixFmt === 'yuv444p' ? 3 : 1,
+  onHeader,
+  getTarget,
+  onData,
+  onFrame,
+  env: spawnEnv = env,
+} = {}) {
+  let state = 'header';
+  let lineChunks = [];
+  let lineLen = 0;
+  let width = 0;
+  let height = 0;
+  let frameBytes = 0;
+  let frameIndex = 0;
+  let offset = 0;
+  let currentBuf = null;
+  let headerParsed = false;
+
+  const takeLine = (chunk, pos) => {
+    const nl = chunk.indexOf(0x0a, pos);
+    if (nl === -1) {
+      const slice = chunk.subarray(pos);
+      lineLen += slice.length;
+      if (lineLen > MAX_Y4M_LINE) throw new Error('Y4M 头行过长');
+      lineChunks.push(slice);
+      return { line: null, nextPos: chunk.length };
+    }
+    const slice = chunk.subarray(pos, nl);
+    lineLen += slice.length;
+    if (lineLen > MAX_Y4M_LINE) throw new Error('Y4M 头行过长');
+    lineChunks.push(slice);
+    const line = Buffer.concat(lineChunks).toString('ascii').replace(/\r$/, '');
+    lineChunks = [];
+    lineLen = 0;
+    return { line, nextPos: nl + 1 };
+  };
+
+  const args = [
+    '-nostdin', '-hide_banner', '-v', 'error',
+    '-i', resolve(filePath),
+    '-map', '0:v:0',
+    ...(vf ? ['-vf', vf] : []),
+    '-fps_mode', 'passthrough',
+    '-strict', '-1',
+    '-f', 'yuv4mpegpipe', '-pix_fmt', pixFmt, '-',
+  ];
+
+  const { aborted } = await streamMediaStdout('ffmpeg', args, chunk => {
+    let pos = 0;
+    while (pos < chunk.length) {
+      if (state === 'header') {
+        const { line, nextPos } = takeLine(chunk, pos);
+        pos = nextPos;
+        if (line === null) break;
+        ({ width, height } = parseY4mHeader(line, chromaPattern, planes));
+        frameBytes = width * height * planes;
+        headerParsed = true;
+        if (onHeader && onHeader({ width, height, frameBytes }) === false) return false;
+        state = 'frame-hdr';
+      } else if (state === 'frame-hdr') {
+        const { line, nextPos } = takeLine(chunk, pos);
+        pos = nextPos;
+        if (line === null) break;
+        if (!/^FRAME(?:\s|$)/.test(line)) throw new Error('无效 Y4M 帧头');
+        offset = 0;
+        currentBuf = onData ? null : (getTarget ? getTarget(frameIndex, frameBytes) : new Uint8Array(frameBytes));
+        state = 'frame-data';
+      } else {
+        const need = frameBytes - offset;
+        const take = Math.min(need, chunk.length - pos);
+        if (onData) {
+          onData(frameIndex, offset, chunk, pos, take);
+        } else if (currentBuf) {
+          currentBuf.set(chunk.subarray(pos, pos + take), offset);
+        }
+        offset += take;
+        pos += take;
+        if (offset === frameBytes) {
+          if (onFrame && onFrame({ frame: frameIndex, width, height, data: currentBuf }) === false) return false;
+          currentBuf = null;
+          frameIndex++;
+          offset = 0;
+          state = 'frame-hdr';
+        }
+      }
+    }
+    return true;
+  }, { env: spawnEnv });
+
+  if (!aborted && (!headerParsed || state !== 'frame-hdr' || lineLen > 0 || frameIndex === 0)) {
+    throw new Error('缺少视频帧量测');
   }
   return { width, height, decoded: frameIndex, aborted };
 }

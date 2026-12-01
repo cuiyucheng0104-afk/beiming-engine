@@ -75,13 +75,77 @@ export function placeAnchors(view, proj, size, pairs, names) {
   return Object.fromEntries([...byEntity].map(([entity, list]) => [entity, Object.fromEntries(list)]));
 }
 
+const RADIX_SCRATCH_U32 = new Uint32Array(1);
+const RADIX_SCRATCH_F32 = new Float32Array(RADIX_SCRATCH_U32.buffer);
+
 /** 亮度的第 1、50、99 百分位，在颜色层的线性编码数值上算。rgba 是每像素四个数的浮点数组；亮度用 Rec.709 的权重。 */
 export function lumaStats(rgba) {
-  const n = rgba.length / 4, luma = new Float32Array(n);
+  const n = rgba.length / 4;
+  if (n === 0) return { p1: undefined, p50: undefined, p99: undefined };
+  const luma = new Float32Array(n);
   for (let i = 0; i < n; i++) luma[i] = 0.2126 * rgba[i * 4] + 0.7152 * rgba[i * 4 + 1] + 0.0722 * rgba[i * 4 + 2];
-  luma.sort();
-  const at = (q) => luma[Math.max(0, Math.ceil(q * n) - 1)];
-  return { p1: at(0.01), p50: at(0.5), p99: at(0.99) };
+  const at = (q) => Math.max(0, Math.ceil(q * n) - 1);
+  if (n <= 1024) {
+    luma.sort();
+    return { p1: luma[at(0.01)], p50: luma[at(0.5)], p99: luma[at(0.99)] };
+  }
+  // 大画幅用两趟 16 位保序基数选择，O(N) 精确求出三个分位，与 Float32Array.prototype.sort 逐位一致。
+  const u32 = new Uint32Array(luma.buffer);
+  const hiHist = new Uint32Array(65536);
+  for (let i = 0; i < n; i++) {
+    const u = u32[i];
+    if ((u & 0x7fffffff) > 0x7f800000) {
+      luma.sort();
+      return { p1: luma[at(0.01)], p50: luma[at(0.5)], p99: luma[at(0.99)] };
+    }
+    const k = (u & 0x80000000) ? (~u >>> 0) : (u ^ 0x80000000) >>> 0;
+    hiHist[k >>> 16]++;
+  }
+  const need = [at(0.01), at(0.5), at(0.99)].map((rank) => ({ rank, hi: -1, offset: 0, value: 0 }));
+  let acc = 0;
+  for (let b = 0; b < 65536; b++) {
+    const c = hiHist[b];
+    if (!c) continue;
+    const next = acc + c;
+    for (const t of need) {
+      if (t.hi === -1 && t.rank < next) {
+        t.hi = b;
+        t.offset = t.rank - acc;
+      }
+    }
+    acc = next;
+  }
+  const uniqueHi = [...new Set(need.map((t) => t.hi))];
+  const loHist = new Uint32Array(65536);
+  for (const hi of uniqueHi) {
+    let minLo = 65536, maxLo = -1;
+    for (let i = 0; i < n; i++) {
+      const u = u32[i];
+      const k = (u & 0x80000000) ? (~u >>> 0) : (u ^ 0x80000000) >>> 0;
+      if ((k >>> 16) === hi) {
+        const lo = k & 0xffff;
+        loHist[lo]++;
+        if (lo < minLo) minLo = lo;
+        if (lo > maxLo) maxLo = lo;
+      }
+    }
+    for (const t of need) {
+      if (t.hi !== hi) continue;
+      let rem = t.offset;
+      let found = minLo;
+      for (let lo = minLo; lo <= maxLo; lo++) {
+        const c = loHist[lo];
+        if (!c) continue;
+        if (rem < c) { found = lo; break; }
+        rem -= c;
+      }
+      const k = ((hi << 16) | found) >>> 0;
+      RADIX_SCRATCH_U32[0] = (k & 0x80000000) ? ((k ^ 0x80000000) >>> 0) : (~k >>> 0);
+      t.value = RADIX_SCRATCH_F32[0];
+    }
+    loHist.fill(0, minLo, maxLo + 1);
+  }
+  return { p1: need[0].value, p50: need[1].value, p99: need[2].value };
 }
 
 /** 显示参考镜头的溢出和压死占比：任何一个通道的线性编码值不小于 1 算溢出，三个通道都不大于 0 算压死。 */

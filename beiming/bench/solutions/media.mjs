@@ -51,6 +51,40 @@ export function runFfmpegSync(args, opts = {}) {
   return runExecSync(ffmpegBin(), ['-nostdin', '-hide_banner', '-v', 'error', '-y', ...args], opts);
 }
 
+export function runFfmpegAsync(args) {
+  return new Promise((accept, reject) => {
+    const child = spawn(ffmpegBin(), ['-nostdin', '-hide_banner', '-v', 'error', '-y', ...args], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      windowsHide: true,
+    });
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr = (stderr + chunk).slice(-2048); });
+    child.once('error', reject);
+    child.once('close', (code) => {
+      if (code === 0) accept();
+      else reject(new Error(`${ffmpegBin()} 失败 (code=${code}): ${stderr}`));
+    });
+  });
+}
+
+export function runFfmpegStdoutAsync(args) {
+  return new Promise((accept, reject) => {
+    const child = spawn(ffmpegBin(), ['-nostdin', '-hide_banner', '-v', 'error', '-y', ...args], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const chunks = [];
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { chunks.push(chunk); });
+    child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr = (stderr + chunk).slice(-2048); });
+    child.once('error', reject);
+    child.once('close', (code) => {
+      if (code === 0) accept(Buffer.concat(chunks));
+      else reject(new Error(`${ffmpegBin()} 失败 (code=${code}): ${stderr}`));
+    });
+  });
+}
+
 /** 写 48 kHz 16-bit PCM WAV（1 或 2 声道 Float32Array，范围 [-1, 1]） */
 export function writeWav48k(filePath, channels, sampleRate = SAMPLE_RATE) {
   const list = Array.isArray(channels) ? channels : [channels];
@@ -196,6 +230,18 @@ export async function encodeRawFramesStream({
   return outPath;
 }
 
+function unpackSelectedRgb(raw, unique, width, height) {
+  const stride = width * height * 4;
+  const decodedCount = Math.min(unique.length, Math.floor(raw.length / stride));
+  const map = new Map();
+  for (let i = 0; i < decodedCount; i++) {
+    const slice = new Uint8Array(stride);
+    slice.set(raw.subarray(i * stride, (i + 1) * stride));
+    map.set(unique[i], { width, height, rgba: slice });
+  }
+  return map;
+}
+
 /** 用单次 FFmpeg select 解码指定帧号列表（返回 Map<frameIndex, { width, height, rgba }>，短片自动钳制不抛越界错） */
 export function decodeSelectedFramesRgb(filePath, frameIndices, [width, height]) {
   if (!(width > 0 && height > 0)) return new Map();
@@ -208,15 +254,34 @@ export function decodeSelectedFramesRgb(filePath, frameIndices, [width, height])
     '-fps_mode', 'passthrough',
     '-f', 'rawvideo', '-pix_fmt', 'rgba', '-',
   ], { maxBuffer: unique.length * width * height * 4 + 1024 * 1024 });
-  const stride = width * height * 4;
-  const decodedCount = Math.min(unique.length, Math.floor(raw.length / stride));
-  const map = new Map();
-  for (let i = 0; i < decodedCount; i++) {
-    const slice = new Uint8Array(stride);
-    slice.set(raw.subarray(i * stride, (i + 1) * stride));
-    map.set(unique[i], { width, height, rgba: slice });
+  return unpackSelectedRgb(raw, unique, width, height);
+}
+
+/** 异步版本：用单次 FFmpeg select 解码指定帧号列表（不阻塞事件循环，可与指标并行） */
+export async function decodeSelectedFramesRgbAsync(filePath, frameIndices, [width, height]) {
+  if (!(width > 0 && height > 0)) return new Map();
+  const unique = [...new Set(frameIndices.filter((n) => Number.isInteger(n) && n >= 0))].sort((a, b) => a - b);
+  if (!unique.length) return new Map();
+  const expr = unique.map((n) => `eq(n\\,${n})`).join('+');
+  const raw = await runFfmpegStdoutAsync([
+    '-i', resolve(filePath),
+    '-vf', `select='${expr}',format=rgba`,
+    '-fps_mode', 'passthrough',
+    '-f', 'rawvideo', '-pix_fmt', 'rgba', '-',
+  ]);
+  return unpackSelectedRgb(raw, unique, width, height);
+}
+
+function unpackAllGray(raw, outW, outH) {
+  const stride = outW * outH;
+  const count = Math.floor(raw.length / stride);
+  const frames = new Array(count);
+  for (let i = 0; i < count; i++) {
+    const plane = new Uint8Array(stride);
+    plane.set(raw.subarray(i * stride, (i + 1) * stride));
+    frames[i] = plane;
   }
-  return map;
+  return frames;
 }
 
 /** 解码全部帧为灰度（可选缩放到 [outW, outH] 加速运动与淡出分析） */
@@ -228,15 +293,30 @@ export function decodeAllFramesGray(filePath, [outW, outH], expectedFrames) {
     '-vf', `scale=${outW}:${outH}:flags=area,format=gray`,
     '-f', 'rawvideo', '-pix_fmt', 'gray', '-',
   ], { maxBuffer: safeExpected * outW * outH + 8 * 1024 * 1024 });
-  const stride = outW * outH;
-  const count = Math.floor(raw.length / stride);
-  const frames = new Array(count);
-  for (let i = 0; i < count; i++) {
+  return unpackAllGray(raw, outW, outH);
+}
+
+/** 异步版本：解码全部帧为灰度（不阻塞事件循环，可与指标并行） */
+export async function decodeAllFramesGrayAsync(filePath, [outW, outH]) {
+  if (!(outW > 0 && outH > 0)) return [];
+  const raw = await runFfmpegStdoutAsync([
+    '-i', resolve(filePath),
+    '-vf', `scale=${outW}:${outH}:flags=area,format=gray`,
+    '-f', 'rawvideo', '-pix_fmt', 'gray', '-',
+  ]);
+  return unpackAllGray(raw, outW, outH);
+}
+
+function unpackSelectedGray(raw, unique, width, height) {
+  const stride = width * height;
+  const decodedCount = Math.min(unique.length, Math.floor(raw.length / stride));
+  const map = new Map();
+  for (let i = 0; i < decodedCount; i++) {
     const plane = new Uint8Array(stride);
     plane.set(raw.subarray(i * stride, (i + 1) * stride));
-    frames[i] = plane;
+    map.set(unique[i], plane);
   }
-  return frames;
+  return map;
 }
 
 /** 解码指定帧号列表为灰度帧（Map<frameIndex, Uint8Array>，短片自动钳制不抛越界错） */
@@ -251,15 +331,22 @@ export function decodeSelectedFramesGray(filePath, frameIndices, [width, height]
     '-fps_mode', 'passthrough',
     '-f', 'rawvideo', '-pix_fmt', 'gray', '-',
   ], { maxBuffer: unique.length * width * height + 1024 * 1024 });
-  const stride = width * height;
-  const decodedCount = Math.min(unique.length, Math.floor(raw.length / stride));
-  const map = new Map();
-  for (let i = 0; i < decodedCount; i++) {
-    const plane = new Uint8Array(stride);
-    plane.set(raw.subarray(i * stride, (i + 1) * stride));
-    map.set(unique[i], plane);
-  }
-  return map;
+  return unpackSelectedGray(raw, unique, width, height);
+}
+
+/** 异步版本：解码指定帧号列表为灰度帧（不阻塞事件循环，可与指标并行） */
+export async function decodeSelectedFramesGrayAsync(filePath, frameIndices, [width, height]) {
+  if (!(width > 0 && height > 0)) return new Map();
+  const unique = [...new Set(frameIndices.filter((n) => Number.isInteger(n) && n >= 0))].sort((a, b) => a - b);
+  if (!unique.length) return new Map();
+  const expr = unique.map((n) => `eq(n\\,${n})`).join('+');
+  const raw = await runFfmpegStdoutAsync([
+    '-i', resolve(filePath),
+    '-vf', `select='${expr}',format=gray`,
+    '-fps_mode', 'passthrough',
+    '-f', 'rawvideo', '-pix_fmt', 'gray', '-',
+  ]);
+  return unpackSelectedGray(raw, unique, width, height);
 }
 
 /** 流式裁剪并逐帧解码全片灰度带（单帧缓冲复用、零整片堆峰值，用于全帧逐字节字幕带覆查） */
@@ -326,6 +413,20 @@ export function decodeAudioMono48k(filePath, { ownWav = false } = {}) {
     '-ac', '1',
     '-f', 'f32le', '-',
   ], { maxBuffer: 64 * 1024 * 1024 });
+  const aligned = new Uint8Array(raw.length & ~3);
+  aligned.set(raw.subarray(0, aligned.length));
+  return new Float32Array(aligned.buffer);
+}
+
+/** 异步版本：解码音轨为 48 kHz 单声道 Float32Array（不阻塞事件循环，可与指标并行） */
+export async function decodeAudioMono48kAsync(filePath, { ownWav = false } = {}) {
+  const raw = await runFfmpegStdoutAsync([
+    ...(ownWav ? ['-f', 'wav'] : []), '-i', resolve(filePath),
+    '-map', '0:a:0',
+    '-ar', String(SAMPLE_RATE),
+    '-ac', '1',
+    '-f', 'f32le', '-',
+  ]);
   const aligned = new Uint8Array(raw.length & ~3);
   aligned.set(raw.subarray(0, aligned.length));
   return new Float32Array(aligned.buffer);

@@ -7,12 +7,15 @@ import path from 'node:path';
 import process from 'node:process';
 import { ChildProcess, execFile, spawn, spawnSync } from 'node:child_process';
 import { clearInterval, clearTimeout, setInterval, setTimeout } from 'node:timers';
+import { performance } from 'node:perf_hooks';
 import { types } from 'node:util';
 import { Scheduler } from './scheduler.mjs';
 
 const MB = 2 ** 20;
 const MAX_TIMER_MS = 2 ** 31 - 1; // setTimeout 超过这个数会当成 1 ms
-const KILL_WAIT_MS = 2000;
+const DEFAULT_KILL_WAIT_MS = 10_000; // 满载下（如 Windows 杀浏览器 / 渲染进程树）留足退出收尾时限；进程一退出立刻返回，不硬睡
+const REKILL_INTERVAL_MS = 500;
+const TASKKILL_TIMEOUT_MS = 5000;
 const posix = process.platform !== 'win32';
 const exitCodes = { usage: 2, env: 3, timeout: 124, failure: 1 };
 // 各配额的取值区间。给了就必须落在区间里；没给的那一维不查。
@@ -22,6 +25,7 @@ const quotaRanges = {
   pollIntervalMs: [1, MAX_TIMER_MS],
   probeTimeoutMs: [1, MAX_TIMER_MS],
   killGraceMs: [0, MAX_TIMER_MS],
+  killWaitMs: [0, MAX_TIMER_MS],
   vramQuotaMB: [1, Number.MAX_SAFE_INTEGER],
   diskQuotaBytes: [1, Number.MAX_SAFE_INTEGER],
   maxFiles: [1, Number.MAX_SAFE_INTEGER],
@@ -76,8 +80,6 @@ function checkQuotas(input) {
   for (const [key, value] of Object.entries(quotas)) int(value, `quotas.${key}`, ...quotaRanges[key]);
   return quotas;
 }
-
-const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
 // 发一次信号。目标不在了（ESRCH）或只剩僵尸（macOS 对僵尸进程组报 EPERM）都算没发到。
 function send(target, signal) {
@@ -148,14 +150,40 @@ function checkKillTarget(pid, processGroup, raw) {
 function signalTrees(roots, signal, known = []) {
   if (!posix) {
     // taskkill /T 连子进程一起结束；Windows 没有可拦的 SIGTERM，两种信号都是强制结束。
-    for (const { pid } of roots) spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    return roots.map((root) => root.pid);
+    for (const { pid } of roots) {
+      const res = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore', windowsHide: true, timeout: TASKKILL_TIMEOUT_MS,
+      });
+      if (res.error || (res.status !== 0 && processIsAlive(pid))) send(pid, 'SIGKILL');
+    }
+    return [...new Set([...known, ...roots.map((root) => root.pid)])];
   }
   // 先拍下进程树再发信号：根一死，孙进程改认 1 号进程，再按父进程号就找不回来了。
   const pids = [...new Set([...known, ...treePids(roots, listProcesses() ?? [])])].filter((pid) => pid > 1 && pid !== process.pid && pid !== process.ppid);
   for (const { pid, processGroup } of roots) if (processGroup) send(-pid, signal); // 整组一次发到，中途新起的成员也跑不掉
   for (const pid of pids) send(pid, signal);
   return pids;
+}
+
+function taskkillTreeAsync(pid) {
+  return new Promise((resolve) => {
+    execFile('taskkill', ['/PID', String(pid), '/T', '/F'], {
+      timeout: TASKKILL_TIMEOUT_MS, windowsHide: true,
+    }, (error) => {
+      if (error && processIsAlive(pid)) send(pid, 'SIGKILL');
+      resolve();
+    });
+  });
+}
+
+// 异步向一批根进程连同后代发信号：Windows 下避免同步 taskkill 阻塞事件循环导致子进程 exit 事件迟迟不能送达。
+async function signalTreesAsync(roots, signal, known = []) {
+  if (!posix) {
+    const live = roots.filter((root) => !root.groupOnly && processIsAlive(root.pid));
+    await Promise.all(live.map(({ pid }) => taskkillTreeAsync(pid)));
+    return [...new Set([...known, ...roots.map((root) => root.pid)])];
+  }
+  return signalTrees(roots, signal, known);
 }
 
 /**
@@ -264,14 +292,14 @@ export function createVramProbe(options = {}) {
 /**
  * 建一个看门狗。quotas 里给了哪一维就查哪一维：
  * frameTimeoutMs（单帧超时）、shaderHangMs（着色器挂起）、vramQuotaMB（显存）、diskQuotaBytes / maxFiles（工作区磁盘），
- * 另有 pollIntervalMs（轮询间隔，默认 250）、probeTimeoutMs（探针不回话的时限，默认 5000）与 killGraceMs（单帧超时从 SIGTERM 升级到 SIGKILL 的宽限，默认 150）。
+ * 另有 pollIntervalMs（轮询间隔，默认 250）、probeTimeoutMs（探针不回话的时限，默认 5000）、killGraceMs（单帧超时从 SIGTERM 升级到 SIGKILL 的宽限，默认 150）与 killWaitMs（强杀后等待目标进程树退出的上限，默认 10000；进程一退出立刻返回）。
  * quotas 必须显式给（一维都不设写 {}）；一个看门狗同时只跑一帧。
  * 第一次越线就定案：中止 signal，强杀全部受管进程树，杀完再让 runFrame / guard / check 以这次的错拒绝。
  */
 export function createJobWatchdog(input) {
   const options = snapshot(input, 'options', ['quotas', 'workspaceDir', 'probeVramMB', 'probeGpuHealth']);
-  const quotas = { pollIntervalMs: 250, killGraceMs: 150, probeTimeoutMs: 5000, ...checkQuotas(options.quotas) };
-  const { frameTimeoutMs, shaderHangMs, vramQuotaMB, diskQuotaBytes, maxFiles, pollIntervalMs, killGraceMs, probeTimeoutMs } = quotas;
+  const quotas = { pollIntervalMs: 250, killGraceMs: 150, killWaitMs: DEFAULT_KILL_WAIT_MS, probeTimeoutMs: 5000, ...checkQuotas(options.quotas) };
+  const { frameTimeoutMs, shaderHangMs, vramQuotaMB, diskQuotaBytes, maxFiles, pollIntervalMs, killGraceMs, killWaitMs, probeTimeoutMs } = quotas;
   const { workspaceDir, probeVramMB, probeGpuHealth } = options;
   const diskLimited = diskQuotaBytes !== undefined || maxFiles !== undefined;
   for (const [name, probe] of [['probeVramMB', probeVramMB], ['probeGpuHealth', probeGpuHealth]]) {
@@ -315,18 +343,79 @@ export function createJobWatchdog(input) {
   async function killManaged(graceMs) {
     const roots = liveRoots();
     if (!roots.length) return { killed: [], survivors: [] };
-    const until = async (deadline, done) => {
-      while (!done() && Date.now() < deadline) await sleep(5);
-    };
     let killed = [];
     const alive = () => [...new Set([...killed.filter((pid) => processIsAlive(pid)), ...roots.filter(entryAlive).map((root) => root.pid)])];
+    const waitForExit = async (budgetMs, rekill) => {
+      if (!alive().length || budgetMs <= 0) return;
+      const start = performance.now();
+      const deadline = start + budgetMs;
+      let nextRekill = start + REKILL_INTERVAL_MS;
+      let wake = null;
+      const notify = () => {
+        if (!wake) return;
+        const fn = wake;
+        wake = null;
+        fn();
+      };
+      const attached = [];
+      for (const root of roots) {
+        if (root.child && root.child.exitCode === null && root.child.signalCode === null) {
+          root.child.once('exit', notify);
+          root.child.once('close', notify);
+          attached.push(root.child);
+        }
+      }
+      try {
+        let pollMs = 10;
+        while (alive().length) {
+          const now = performance.now();
+          if (now >= deadline) break;
+          if (rekill && now >= nextRekill) {
+            const stillAlive = new Set(alive());
+            const liveTargetRoots = roots.filter((root) => (
+              (!root.groupOnly && processIsAlive(root.pid))
+              || (root.processGroup && processIsAlive(root.pid, { processGroup: true }))
+            ));
+            const liveKnown = killed.filter((pid) => stillAlive.has(pid) && processIsAlive(pid));
+            if (liveTargetRoots.length || liveKnown.length) {
+              const newlyKilled = await signalTreesAsync(liveTargetRoots, 'SIGKILL', liveKnown);
+              killed = [...new Set([...killed, ...newlyKilled])];
+              if (!alive().length) break;
+            }
+            nextRekill = performance.now() + REKILL_INTERVAL_MS;
+          }
+          const waitMs = Math.min(pollMs, Math.max(1, deadline - performance.now()));
+          await new Promise((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              if (wake === finish) wake = null;
+              resolve();
+            };
+            wake = finish;
+            const timer = setTimeout(finish, waitMs);
+          });
+          pollMs = Math.min(pollMs * 2, 50);
+        }
+      } finally {
+        for (const child of attached) {
+          child.off('exit', notify);
+          child.off('close', notify);
+        }
+      }
+    };
     if (graceMs > 0) {
-      killed = signalTrees(roots, 'SIGTERM');
-      await until(Date.now() + graceMs, () => !alive().length);
+      killed = await signalTreesAsync(roots, 'SIGTERM');
+      await waitForExit(graceMs, false);
     }
-    // 过了宽限不管根进程死没死都补一刀，连第一轮点到的进程号一起：根死后不理 SIGTERM 的孙进程已经改认 1 号进程。
-    killed = signalTrees(roots, 'SIGKILL', killed);
-    await until(Date.now() + KILL_WAIT_MS, () => !alive().length);
+    // POSIX 过了宽限不管根进程死没死都补一刀（根死后不理 SIGTERM 的孙进程已改认 1 号进程）；
+    // Windows 的首轮 taskkill /T /F 已经是硬杀，若全部已退出则不重复发第二轮。
+    if (posix || graceMs === 0 || alive().length) {
+      killed = await signalTreesAsync(roots, 'SIGKILL', killed);
+    }
+    await waitForExit(killWaitMs, true);
     return { killed, survivors: alive() };
   }
 
@@ -612,7 +701,7 @@ export function createJobWatchdog(input) {
 /**
  * 带着看门狗跑一个任务：task 收到 { watchdog, lease, signal }。
  * 给了 scheduler 就先按 scheduleSpec 拿租约，显存配额默认取租约的 vramMB、不得比它大；任务正常返回之前再 check() 一遍，越线照样拒绝；不论成败，强杀结束之后归还租约
- * （等满 2 秒还杀不死的进程列在错误的 survivors 里，租约照还）。
+ * （超过 killWaitMs 仍未退出的进程列在错误的 survivors 里，租约照还）。
  * signal 在越线、租约被抢占或调用方的 signal 中止时中止。
  */
 export async function runWithWatchdog(input, task) {
