@@ -33,6 +33,7 @@ import { acquireLock } from './lib/lock.mjs';
 import { acquireSlot, guardGpu, slotCount } from './lib/slots.mjs';
 import { environment, baseRecord, writeRecord, writeLatest, sha256File, selfCheck, repoPath, sha256, runId as makeRunId } from './lib/record.mjs';
 import { resolveProfile } from './lib/profiles.mjs';
+import { createGpuMeter } from './lib/usage.mjs';
 import { readFilm, pickShot } from './lib/film.mjs';
 import { planFilmChunks, renderRange, concatChunks } from './lib/chunks.mjs';
 import { aigcMetadata } from './lib/mux.mjs';
@@ -211,17 +212,26 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
   setRunJson(repoPath(ROOT, runJsonPath));
   const t0 = Date.now();
   let workDir = null, keepWork = false, finished = false;
+  // 这一轮实际花的显卡秒（口径见 lib/usage.mjs）：成功、失败、被中断都写进运行记录的 usage；写定稿记录时 usage.final 为 true，
+  // 读用量的一方只认定稿（停止时先写的快照不算）
+  const gpuMeter = createGpuMeter();
   const finishRecord = async (status, extra = {}) => {
     finished = true;
-    Object.assign(record, extra, { status, finishedAt: new Date().toISOString() });
+    gpuMeter.stop();
+    Object.assign(record, extra, { status, finishedAt: new Date().toISOString(), usage: gpuMeter.usage({ final: true }) });
     record.timing.totalSeconds = +((Date.now() - t0) / 1000).toFixed(2);
     record.warnings = log.warnings;
     record.selfCheck = await selfCheck(ROOT, record, { expectedFrameCount: record.output?.frames });
     writeRecord(runJsonPath, record);
   };
   writeRecord(runJsonPath, record);                       // 先占位：旧的运行记录不会被误当成这次的结果
-  // 收尾（逆序执行）：先写失败记录（锁还在手里），再删临时目录
-  life.defer(() => { if (workDir && !keepWork) fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  // 一收到停止就把计量停在这一刻（各路正在渲的帧算到此刻），并同步写一份快照（usage.final 为 false，只供事后核对）；
+  // 收尾做完 finishRecord 再写定稿
+  signal.addEventListener('abort', () => {
+    gpuMeter.stop();
+    if (!finished) { try { writeRecord(runJsonPath, { ...record, status: 'failed', stage: 'stopping', usage: gpuMeter.usage() }); } catch { /* 写不了就靠 finishRecord */ } }
+  }, { once: true });
+  // 收尾（逆序执行）：先删临时目录，再写失败定稿（两步都在锁内；临时目录若卡住超宽限，不会提前留下 final:true）
   life.defer(async () => {
     if (finished) return;
     const e = signal.reason;
@@ -229,6 +239,7 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
     record.stage = 'failed';
     await finishRecord('failed', { error: err }).catch(() => {});
   });
+  life.defer(() => { if (workDir && !keepWork) fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
 
   const slot = await acquireSlot({ slots, wait: !opts['no-wait'], timeoutMs: (opts['wait-timeout'] ?? 1800) * 1000, signal, log });
   life.defer(slot);
@@ -301,7 +312,7 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
       dir, query: opts.query, w, h, fps: FPS, chunks, shots: qaFilm?.shots, workers: opts.workers, intermediate, samples, shutter, outputs, workDir,
       reuse: Boolean(opts.resume), key, qaSpec, keepQaParts: persistent, openOptions, firstFilm: probeFilm, signal, live: life.procs, settle,
       frameTimeoutMs: opts['frame-timeout'] ? opts['frame-timeout'] * 1000 : undefined,
-      onProgress: makeProgress(log, b - a),
+      onProgress: makeProgress(log, b - a), gpuMeter,
     });
     record.timing.renderSeconds = +((Date.now() - tr) / 1000).toFixed(2);
     record.render.reusedChunks = r.stats.reusedChunks;

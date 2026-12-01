@@ -351,13 +351,14 @@ export async function openFilm(dir, {
     if (contract) { phase = '核对页面约定'; pageContract = await readContract(page, dir); }
     check();
     let cdp = null;
-    /** 截一帧：png（CDP，optimizeForSpeed，与 Playwright PNG 像素一致）或 jpeg（Playwright，quality 默认 95） */
-    const capture = async (format = 'png', quality = 95) => {
+    /** 截一帧：png（CDP，optimizeForSpeed，与 Playwright PNG 像素一致）或 jpeg（Playwright，quality 默认 95）；onReadback 在像素读回、补丁检查之前调用 */
+    const capture = async (format = 'png', quality = 95, onReadback = null) => {
       let shot;
       if (format === 'png') {
         cdp ??= await page.context().newCDPSession(page);
         shot = Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png', optimizeForSpeed: true, fromSurface: true })).data, 'base64');
       } else shot = await page.screenshot({ type: 'jpeg', quality });
+      onReadback?.();
       // 截图不经 page.evaluate，守卫管不到：render(t) 返回之后、截图之前才冒出来的补丁错（页面里没等的异步活）在这里读，图不交回去
       await patchCheck(page);
       return shot;

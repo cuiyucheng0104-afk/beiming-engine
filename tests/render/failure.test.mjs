@@ -136,6 +136,9 @@ test('video.mjs：收到 SIGTERM / SIGINT、FFmpeg 中途被杀，都能收尾�
         assert.deepEqual(r.leftovers, [], '残留子进程');
         const rec = JSON.parse(readFileSync(join(dir, 'v.mp4.run.json'), 'utf8'));
         assert.equal(rec.status, 'failed');
+        // 被中断、失败也写到那一刻为止已花的显卡秒
+        assert.ok(Number.isFinite(rec.usage?.gpuSeconds) && rec.usage.gpuSeconds >= 0, JSON.stringify(rec.usage));
+        assert.ok(Number.isSafeInteger(rec.usage.renderedFrames));
         if (code !== 1) assert.equal(rec.error.code, code === 130 ? 'signal.sigint' : 'signal.sigterm');
         const envl = JSON.parse(r.stdout);
         assert.equal(envl.exitCode, code);

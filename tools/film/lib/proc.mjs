@@ -2,11 +2,13 @@
 // 现有渲染器（engine/render/{still,video}.mjs、mux.sh、native.mjs）在页面报错、缺 ffmpeg、收到 SIGTERM 时会挂住或留下
 // 无头 Chrome / ffmpeg（加固计划 TOOLS-01、CODE-02）；这里在编排层兜住：任何失败路径都先收集整棵子进程树再逐个结束。
 //
-//   exec(cmd, args, { cwd, env, label, timeoutSec, stallSec, logFile, quiet, input, okCodes, sweep }) → Promise<{ code, stdout, stderr, seconds }>
+//   exec(cmd, args, { cwd, env, label, timeoutSec, stallSec, logFile, quiet, input, okCodes, sweep, ipcStop }) → Promise<{ code, stdout, stderr, seconds }>
+//     ipcStop：子进程带 IPC 通道（Node 程序）。要停它时先发 { type: 'stop' }、最多等 STOP_GRACE_MS 让它自己收尾退出
+//     （跨平台；Windows 上没有能让对方收尾的信号），等不到再结束整棵进程树
 //     退出码非 0 → FilmError(1)；命令不存在 → FilmError(3)；超时 / 看门狗 → 结束进程树后 FilmError(124)
 //     子进程的 stdout / stderr 都转给本进程的 stderr（stdout 只留给 --json 信封），同时写进 logFile；quiet 时只收集不转发
 //     sweep（默认 true）：子进程正常退出后再扫一次它的进程组，结束遗留的孙进程（ffprobe 这类一次性查询传 false）
-//   killAll(signal)   结束所有在跑的子进程树（信号处理与异常退出时调用）
+//   killAll(opts?)    结束所有在跑的子进程树并返回 { count, allExited, results }（信号处理与异常退出时调用）
 //   which(cmd)        在 PATH 里找可执行文件（Windows 认 PATHEXT），找不到返回 null
 //   isolatedEnv(base, tmpDir)  把 TMPDIR / TMP / TEMP 指到运行目录内，结束后整体删掉，$TMPDIR 不留文件
 //
@@ -65,12 +67,17 @@ function myGroup() {
   return ownGroup;
 }
 
-// 结束 pid 为根的整棵进程树（含被 Playwright 放进独立进程组的浏览器）；返回被处理的进程数
-export async function killTree(pid, { graceMs = 2500 } = {}) {
-  if (!pid) return 0;
+// 结束 pid 为根的整棵进程树（含被 Playwright 放进独立进程组的浏览器）；返回 { count, exited }（exited 为 true 表示整棵树确已退出）
+export async function killTree(pid, { graceMs = 2500, forceWaitMs = 2000 } = {}) {
+  if (!pid) return { count: 0, exited: true };
   if (WIN) {
-    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', timeout: 15000 });
-    return 1;
+    if (!alive(pid)) return { count: 0, exited: true };
+    const r = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', timeout: 15000 });
+    // taskkill 退出码 0（已结束）或 128（进程已不存在）才算成功，再复核目标进程确已不在
+    const ok = !r.error && (r.status === 0 || r.status === 128);
+    const until = performance.now() + forceWaitMs;
+    while (alive(pid) && performance.now() < until) await new Promise(r => setTimeout(r, 50));
+    return { count: 1, exited: ok && !alive(pid) };
   }
   const mine = myGroup();
   const { procs, groups } = treeOf(pid, mine);
@@ -78,19 +85,86 @@ export async function killTree(pid, { graceMs = 2500 } = {}) {
     for (const g of groups) { try { process.kill(-g, sig); } catch { /* 组已不在 */ } }
     for (const p of procs) { try { process.kill(p.pid, sig); } catch { /* 已退出 */ } }
   };
-  if (!procs.some(p => alive(p.pid))) return 0;
+  const stillAlive = () => procs.some(p => alive(p.pid));
+  if (!stillAlive()) return { count: 0, exited: true };
   send('SIGTERM');
-  const until = Date.now() + graceMs;
-  while (Date.now() < until && procs.some(p => alive(p.pid))) await new Promise(r => setTimeout(r, 100));
-  if (procs.some(p => alive(p.pid))) send('SIGKILL');
-  return procs.length;
+  const until = performance.now() + graceMs;
+  while (performance.now() < until && stillAlive()) await new Promise(r => setTimeout(r, 100));
+  if (stillAlive()) {
+    send('SIGKILL');
+    const killUntil = performance.now() + forceWaitMs;
+    while (performance.now() < killUntil && stillAlive()) await new Promise(r => setTimeout(r, 50));
+  }
+  return { count: procs.length, exited: !stillAlive() };
 }
 
-export async function killAll() {
+export const STOP_GRACE_MS = 10000;
+const childDone = child => child.exitCode !== null || child.signalCode !== null;
+
+function waitExit(child, ms) {
+  if (childDone(child)) return Promise.resolve(true);
+  return new Promise(resolve => {
+    let settled = false;
+    const done = ok => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.off('exit', onExit);
+      child.off('close', onExit);
+      resolve(ok);
+    };
+    const onExit = () => done(true);
+    const timer = setTimeout(() => done(childDone(child)), ms);
+    timer.unref?.();
+    child.once('exit', onExit);
+    child.once('close', onExit);
+  });
+}
+
+// 先请子进程自己停（IPC 停止通知），等它退出；等不到（或没有 IPC 通道）再强杀进程树并等 exit 确认退出。
+// 超时与取消复用同一个进行中的停止请求（entry.stopping），同一子进程只发一次 IPC stop，避免收尾中收到第二次而提前退出。
+// 返回 { label, pid, graceful, exited }：exited 为 true 表示子进程与整棵树都已确认退出。
+function stopEntry(entry, opts = {}) {
+  if (entry.stopping) return entry.stopping;
+  const run = (async () => {
+    const { child } = entry;
+    const graceMs = opts.stopGraceMs ?? entry.stopGraceMs ?? STOP_GRACE_MS;
+    const killGraceMs = opts.killGraceMs ?? entry.killGraceMs ?? 2500;
+    const forceWaitMs = opts.forceWaitMs ?? entry.forceWaitMs ?? 2000;
+    const killer = opts.killTree ?? entry.killTree ?? killTree;
+    if (childDone(child)) {
+      const swept = child.pid ? await killer(child.pid, { graceMs: Math.min(killGraceMs, 1500), forceWaitMs }) : { count: 0, exited: true };
+      return { label: entry.label, pid: child.pid ?? null, graceful: true, exited: Boolean(swept?.exited) };
+    }
+    if (entry.ipcStop && !entry.ipcSent && child.connected) {
+      entry.ipcSent = true;
+      try { child.send({ type: 'stop' }); } catch { /* 通道已断 */ }
+      if (await waitExit(child, graceMs)) {
+        const swept = child.pid ? await killer(child.pid, { graceMs: Math.min(killGraceMs, 1500), forceWaitMs }) : { count: 0, exited: true };
+        return { label: entry.label, pid: child.pid ?? null, graceful: true, exited: childDone(child) && Boolean(swept?.exited) };
+      }
+    }
+    const tree = child.pid ? await killer(child.pid, { graceMs: killGraceMs, forceWaitMs }) : { count: 0, exited: true };
+    const exited = tree?.exited ? await waitExit(child, forceWaitMs) : childDone(child);
+    return { label: entry.label, pid: child.pid ?? null, graceful: false, exited: Boolean(tree?.exited) && exited };
+  })();
+  entry.stopping = run;
+  run.then(res => {
+    if (!res.exited && entry.stopping === run) entry.stopping = null;
+  }, () => {
+    if (entry.stopping === run) entry.stopping = null;
+  });
+  return run;
+}
+
+export async function killAll(opts = {}) {
   const list = [...active];
-  active.clear();
-  await Promise.all(list.map(a => killTree(a.child.pid)));
-  return list.length;
+  const results = await Promise.all(list.map(async entry => {
+    const res = await stopEntry(entry, opts).catch(() => ({ label: entry.label, pid: entry.child.pid ?? null, graceful: false, exited: false }));
+    if (res.exited || childDone(entry.child)) active.delete(entry);
+    return res;
+  }));
+  return { count: results.length, allExited: results.every(r => r.exited), results };
 }
 export const activeCount = () => active.size;
 
@@ -100,7 +174,10 @@ export function isolatedEnv(base, tmpDir) {
 }
 
 export function exec(cmd, args, o = {}) {
-  const { cwd, env = process.env, label = path.basename(cmd), timeoutSec = 0, stallSec = 0, logFile = null, quiet = false, input = null, okCodes = [0], sweep = true } = o;
+  const {
+    cwd, env = process.env, label = path.basename(cmd), timeoutSec = 0, stallSec = 0, logFile = null, quiet = false, input = null,
+    okCodes = [0], sweep = true, ipcStop = false, stopGraceMs = STOP_GRACE_MS, killGraceMs = 2500, forceWaitMs = 2000, killTree: killTreeFn = killTree,
+  } = o;
   const resolved = which(cmd);
   if (!resolved) {
     return Promise.reject(new FilmError(EXIT.ENV, 'missing-tool', `找不到可执行文件「${cmd}」（${label}）`,
@@ -115,8 +192,8 @@ export function exec(cmd, args, o = {}) {
     if (logFile) { fs.mkdirSync(path.dirname(logFile), { recursive: true }); log = fs.createWriteStream(logFile, { flags: 'a' }); log.write(`$ ${[cmd, ...args].join(' ')}\n`); }
     // Windows 上 .cmd/.bat 需要 shell；其余一律不经 shell（参数里的空格与中文原样传）
     const useShell = WIN && /\.(cmd|bat)$/i.test(resolved);
-    const child = spawn(resolved, args, { cwd, env, detached: !WIN, shell: useShell, windowsHide: true, stdio: [input === null ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
-    const entry = { child, label };
+    const child = spawn(resolved, args, { cwd, env, detached: !WIN, shell: useShell, windowsHide: true, stdio: [input === null ? 'ignore' : 'pipe', 'pipe', 'pipe', ...(ipcStop ? ['ipc'] : [])] });
+    const entry = { child, label, ipcStop, stopGraceMs, killGraceMs, forceWaitMs, killTree: killTreeFn, ipcSent: false, stopping: null };
     active.add(entry);
     let stdout = '', stderr = '', last = Date.now(), done = false, why = null;
     const tail = s => s.length > 400000 ? s.slice(-400000) : s;
@@ -134,29 +211,39 @@ export function exec(cmd, args, o = {}) {
     const stop = reason => {
       if (done || why) return;
       why = reason;
-      killTree(child.pid).catch(() => {});
+      stopEntry(entry).then(res => {
+        if (!res.exited) finish(null, null, null, res);
+      }, () => {
+        finish(null, null, null, { label: entry.label, pid: child.pid ?? null, graceful: false, exited: false });
+      });
     };
     if (timeoutSec > 0) timers.push(setTimeout(() => stop('timeout'), timeoutSec * 1000));
     if (stallSec > 0) timers.push(setInterval(() => { if (Date.now() - last > stallSec * 1000) stop('stall'); }, 1000));
-    const finish = (err, code, signal) => {
+    const finish = (err, code, signal, stopRes = null) => {
       if (done) return;
       done = true;
       timers.forEach(t => { clearTimeout(t); clearInterval(t); });
-      active.delete(entry);
       const seconds = (Date.now() - t0) / 1000;
-      const end = () => {
-        if (err) return reject(new FilmError(EXIT.ENV, 'spawn-failed', `无法启动 ${label}：${err.message}`, '检查命令是否已安装、PATH 与权限'));
-        if (why === 'timeout') return reject(new FilmError(EXIT.TIMEOUT, 'timeout', `${label} 超过 ${timeoutSec} 秒未完成，已结束它的整棵进程树`, '加大 --timeout，或先用 --size 小画幅 / --frames 少量帧确认页面能正常出帧', { stdout, stderr, seconds }));
-        if (why === 'stall') return reject(new FilmError(EXIT.TIMEOUT, 'stalled', `${label} 连续 ${stallSec} 秒没有任何输出，判为挂住，已结束它的整棵进程树`, '多半是页面 render(t) 抛错或 READY 一直不置；先 node tools/film/cli.mjs check <作品目录> 看页面契约', { stdout, stderr, seconds }));
-        if (!okCodes.includes(code)) {
-          const lastLine = (stderr.trim() || stdout.trim()).split('\n').filter(Boolean).slice(-1)[0] || '';
-          return reject(new FilmError(EXIT.RUN, 'step-failed', `${label} 失败（退出码 ${code ?? signal}）${lastLine ? `：${lastLine.slice(0, 300)}` : ''}`, logFile ? `完整输出见 ${logFile}` : null, { code, signal, stdout, stderr, seconds }));
-        }
-        resolve({ code, stdout, stderr, seconds });
+      const settle = async () => {
+        let res = stopRes;
+        if (!res && entry.stopping) res = await entry.stopping.catch(() => ({ exited: false }));
+        else if (!res && sweep && !WIN && child.pid) res = await killTreeFn(child.pid, { graceMs: 1500, forceWaitMs }).catch(() => ({ exited: false }));
+        const exited = err ? true : res ? Boolean(res.exited) && childDone(child) : childDone(child);
+        if (exited || childDone(child)) active.delete(entry);
+        else child.once('close', () => active.delete(entry));
+        const end = () => {
+          if (err) return reject(new FilmError(EXIT.ENV, 'spawn-failed', `无法启动 ${label}：${err.message}`, '检查命令是否已安装、PATH 与权限'));
+          if (why === 'timeout') return reject(new FilmError(EXIT.TIMEOUT, 'timeout', `${label} 超过 ${timeoutSec} 秒未完成，已结束它的整棵进程树`, '加大 --timeout，或先用 --size 小画幅 / --frames 少量帧确认页面能正常出帧', { stdout, stderr, seconds, exited }));
+          if (why === 'stall') return reject(new FilmError(EXIT.TIMEOUT, 'stalled', `${label} 连续 ${stallSec} 秒没有任何输出，判为挂住，已结束它的整棵进程树`, '多半是页面 render(t) 抛错或 READY 一直不置；先 node tools/film/cli.mjs check <作品目录> 看页面契约', { stdout, stderr, seconds, exited }));
+          if (!okCodes.includes(code)) {
+            const lastLine = (stderr.trim() || stdout.trim()).split('\n').filter(Boolean).slice(-1)[0] || '';
+            return reject(new FilmError(EXIT.RUN, 'step-failed', `${label} 失败（退出码 ${code ?? signal}）${lastLine ? `：${lastLine.slice(0, 300)}` : ''}`, logFile ? `完整输出见 ${logFile}` : null, { code, signal, stdout, stderr, seconds, exited }));
+          }
+          resolve({ code, stdout, stderr, seconds, exited });
+        };
+        if (log) log.end(end); else end();
       };
-      // 正常退出也要确认没有遗留子孙（例如页面 process.exit 后浏览器还在）：只在 POSIX 上查一次
-      const swept = sweep && !WIN && child.pid ? killTree(child.pid, { graceMs: 1500 }).catch(() => {}) : Promise.resolve();
-      swept.then(() => { if (log) log.end(end); else end(); });
+      void settle();
     };
     child.on('error', e => finish(e));
     child.on('close', (code, signal) => finish(null, code, signal));

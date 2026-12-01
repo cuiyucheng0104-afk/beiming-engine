@@ -58,6 +58,13 @@ function buildAndCheck(route) {
   const run = readRun(r.json.runJson);
   assert.equal(!!JSON.parse(fs.readFileSync(path.join(runDir, 'qa/report.json'), 'utf8')).stubArgs, STUB_QA, STUB_QA ? '替身钩子没接上：跑的是真 QA' : '要用真 QA');
   assert.equal(run.kind, 'preview', '工作版出片记为 preview（作品描述包的运行类别）');
+  // 显卡秒：页面型路线（A、C）的信封 data.cost 带这一轮逐帧渲染实际花的显卡秒；原生路线还没量，不带
+  const frameCount = JSON.parse(fs.readFileSync(path.join(w.dir, 'film.json'), 'utf8')).output.frameCount;
+  if (route === 'b') assert.equal(r.json.data.cost, undefined);
+  else {
+    assert.equal(r.json.data.cost.renderedFrames, frameCount);
+    assert.ok(r.json.data.cost.gpuSeconds > 0, JSON.stringify(r.json.data.cost));
+  }
   assert.equal(run.job, 'build');
   assert.equal(run.technicalAcceptance.status, 'passed');
   assert.deepEqual(run.technicalAcceptance.evidence, ['qa/report.json'], '技术验收证据相对运行目录');
@@ -99,6 +106,7 @@ test('A 路线：模版作品按 G1 命令出片，--from mux 只重跑封装及
   assert.equal(again.code, 0, again.stderr.slice(-1500));
   const st = Object.fromEntries(again.json.data.steps.map(s => [s.id, s.status]));
   assert.equal(st.video, 'cached');
+  assert.deepEqual(again.json.data.cost, { gpuSeconds: 0, renderedFrames: 0 }, '逐帧渲染整步复用：这一轮没花显卡秒');
   assert.equal(st.mix, 'cached');
   assert.equal(st.mux, 'done');
   const one = runCli(['render', w.rel, '--profile', 'web-1080p24', '--frames', '0:4', '--json'], opts(tmp));
@@ -235,6 +243,67 @@ test('中断：渲染中收到 SIGINT 退出码 130，run.json 记 interrupted�
   const ps = spawnSync('ps', ['-A', '-o', 'command'], { encoding: 'utf8' }).stdout || '';
   assert.deepEqual(ps.split('\n').filter(l => l.includes(fs.realpathSync(runDir)) || l.includes(runDir)), [], '还有进程在用这次的运行目录');
   assert.deepEqual(fs.readdirSync(tmp), []);
+});
+
+// 受控慢帧：测试作品的 render(t) 每帧先在页面里忙等 --query slow=<毫秒>（只改临时作品，不碰模版）
+function slowWork() {
+  const w = makeWork('c');
+  works.push(w);
+  const main = path.join(w.dir, 'main.js');
+  const src = fs.readFileSync(main, 'utf8');
+  assert.ok(src.includes('window.render = render;'));
+  fs.writeFileSync(main, src.replace('window.render = render;', "const SLOW = Number(new URLSearchParams(location.search).get('slow') || 0);\nwindow.render = t => { const end = performance.now() + SLOW; while (performance.now() < end); return render(t); };"));
+  return w;
+}
+const SLOW_MS = 1000;
+const slowArgs = w => ['build', w.rel, '--no-qa', '--no-cache', '--workers', '1', '--query', `slow=${SLOW_MS}`, '--json'];
+// 一路、每帧至少 SLOW_MS：已完成的帧每帧至少 1 秒；一路的显卡秒不可能超过它跑的墙钟（截图开销随机器不同，不另设比例）。
+// 正在渲的帧计到停止那一刻由 tests/render/usage.test.mjs 用确定的时序单独核对
+function assertSlowCost(cost, how, wallSeconds) {
+  assert.ok(cost, `${how}：信封没带显卡秒`);
+  assert.ok(cost.renderedFrames >= 1, `${how}：${JSON.stringify(cost)}`);
+  assert.ok(cost.gpuSeconds >= cost.renderedFrames * SLOW_MS / 1000, `${how}：已完成的帧每帧至少 ${SLOW_MS} 毫秒：${JSON.stringify(cost)}`);
+  assert.ok(cost.gpuSeconds <= wallSeconds, `${how}：一路不该超过墙钟 ${wallSeconds.toFixed(1)} 秒：${JSON.stringify(cost)}`);
+}
+async function startSlow(w, tmp, { ipc = false } = {}) {
+  const child = spawn(process.execPath, [CLI, ...slowArgs(w)], { cwd: ROOT, env: { ...process.env, ...env(tmp) }, stdio: ['ignore', 'pipe', 'pipe', ...(ipc ? ['ipc'] : [])] });
+  let out = '', err = '';
+  child.stdout.on('data', b => { out += b; });
+  const closed = new Promise(r => child.on('close', c => r(c)));
+  const started = new Promise(resolve => child.stderr.on('data', b => { err += b; if (/▶ 逐帧渲染/.test(err)) resolve('started'); }));
+  let guard;
+  const first = await Promise.race([started, closed.then(() => 'exited'), new Promise(r => { guard = setTimeout(() => r('timeout'), 120000); })]);
+  clearTimeout(guard);
+  assert.equal(first, 'started', `渲染开始前命令就退出了：${err.slice(-1500)}`);
+  const t0 = performance.now();
+  await new Promise(r => setTimeout(r, 6500));   // 页面就绪之后至少渲完几帧
+  return { child, closed, io: () => ({ out, err }), wall: () => (performance.now() - t0) / 1000 };
+}
+
+test('中断（SIGINT）与受控慢帧：信封带到停止那一刻的显卡秒，已完成帧每帧至少 1 秒、正在渲的帧计入', { skip: skip || (process.platform === 'win32' && 'Windows 没有 SIGINT 的等价发送方式，见下一条 IPC 停止通知'), timeout: 300000 }, async () => {
+  const w = slowWork();
+  const s = await startSlow(w, sysTmp());
+  s.child.kill('SIGINT');
+  assert.equal(await s.closed, 130, s.io().err.slice(-1500));
+  assertSlowCost(JSON.parse(s.io().out).data?.cost, 'SIGINT', s.wall());
+});
+
+test('停止通知（IPC，Windows 上的取消办法）与受控慢帧：以 143 退出，信封带到停止那一刻的显卡秒', { skip, timeout: 300000 }, async () => {
+  const w = slowWork();
+  const s = await startSlow(w, sysTmp(), { ipc: true });
+  s.child.send({ type: 'stop' });
+  assert.equal(await s.closed, 143, s.io().err.slice(-1500));
+  const e = JSON.parse(s.io().out);
+  assert.equal(e.error.code, 'signal.sigterm');
+  assertSlowCost(e.data?.cost, 'IPC 停止', s.wall());
+});
+
+test('单步超时（--timeout）与受控慢帧：以 124 退出，信封带到超时停下那一刻的显卡秒', { skip, timeout: 300000 }, () => {
+  const w = slowWork();
+  const t0 = performance.now();
+  const r = runCli([...slowArgs(w).filter(a => a !== '--json'), '--timeout', '25', '--json'], { env: env(sysTmp()), stubQa: false });
+  assert.equal(r.code, 124, r.stderr.slice(-1500));
+  assertSlowCost(r.json?.data?.cost, '超时', (performance.now() - t0) / 1000);
 });
 
 test('仓库卫生：端到端跑完，除了测试作品自己，工作区没有多出任何改动', { skip }, () => {

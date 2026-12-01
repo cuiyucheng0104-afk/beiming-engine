@@ -391,7 +391,7 @@ const floatsOf = (buf) => new Float32Array(buf.buffer.slice(buf.byteOffset, buf.
  * records 每项 { frame, shot, meta, metaPath, color, objectId, files, shape, exr, png }（路径是绝对路径），从缓存来的多一个 cached: true；
  * files 是这一帧颜色层之外的文件 { 文件名: 路径 }：辅助层，加上场景参考通路帧源另交的 frame.exr、objectId2x.u32。
  * 帧源要交的层见 layersOf：终渲档带上 delivery.layers 点名的通道，帧源交不出的通道由帧源报 contract.unsupported-output。
- * gpuSeconds 是帧源 render 调用的耗时之和（单调时钟），帧源在显卡上出帧；renderedFrames 只数真调了帧源的帧，cachedFrames 数缓存命中的帧，
+ * gpuSeconds 是帧源 render 调用的耗时之和（单调时钟），帧源在显卡上出帧（全仓库同一口径，见 engine/render/README.md「显卡秒的口径」）；renderedFrames 只数真调了帧源的帧，cachedFrames 数缓存命中的帧，
  * shots 是每个镜头的 { shot, renderedFrames, cachedFrames, seam? }；
  * versions 是 { 镜头: { entry, hit } }（走了缓存的镜头才有）：entry 是这一版镜头的一个帧条目，hit 是这一轮是不是全部命中，给 layerL2 用。
  * cache 是 jobs/cache.mjs 的 openShotCache 句柄，不给就每帧都渲（和接缓存之前一样）。给了：

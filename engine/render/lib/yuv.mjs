@@ -10,6 +10,7 @@
 //                                        页面按它选镜头，硬切前一帧的曝光不混进下一镜；单样本只调 render(t)
 //   shotLock({ frame, start, fps, pageFps })   超采样时交给页面的选镜依据，成片采集、QA 重放、静帧、试渲共用这一条规则
 import { RenderError } from './errors.mjs';
+import { evaluateReturning } from './patch-check.mjs';
 
 const clampByte = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 
@@ -572,7 +573,7 @@ function subscribeFatal(failed, onFatal) {
  */
 export async function captureGpuFrame(film, t, {
   w, h, format = 'yuv420', quality = 95, samples = 1, shutter = 0.5, fps = 24, dur = Infinity,
-  timeoutMs = 60000, settle = 'none', where = `t=${t}`, signal, afterFirstSample, lock = null,
+  timeoutMs = 60000, settle = 'none', where = `t=${t}`, signal, afterFirstSample, lock = null, onReadback = null,
 } = {}) {
   film.check();
   if (signal?.aborted) throw signal.reason;
@@ -609,7 +610,8 @@ export async function captureGpuFrame(film, t, {
       await Promise.race([afterFirstSample(), guard]);
       args.phase = 'remaining';
     }
-    res = await Promise.race([film.page.evaluate(browserCaptureStep, args), guard]);
+    // 像素从页面交回主机内存那一刻记读回完成（onReadback）：早于补丁守卫读记录，之后的检查与解码不算显卡秒，检查时取消也不漏记这一帧
+    res = await Promise.race([evaluateReturning(film.page, onReadback, browserCaptureStep, args), guard]);
   } catch (e) {
     if (signal?.aborted) throw signal.reason;
     film.check();
