@@ -4,12 +4,15 @@
 //   1. BEIMING_PYTHON   正式名
 //   2. BEIMING_PY       别名（C 路线 build.mjs 沿用）
 //   3. PYTHON           旧写法（sh 入口、B 路线 prepare 沿用；node-gyp 也读它，所以排在仓库专用名之后）
-//   4. <仓库>/.venv     npm run setup 建的虚拟环境（POSIX: .venv/bin/python；Windows: .venv\Scripts\python.exe）
+//   4. <仓库>/.venv     npm run setup 建的虚拟环境（POSIX: .venv/bin/python；Windows: .venv\Scripts\python.exe）；
+//                       若在 git 关联工作树（worktree）且本目录无 .venv，继承主工作树的 .venv
 //   5. python3 → python → py -3.12 → py -3（系统解释器，多半缺依赖，doctor 会指出）
 //
 // 接口：
 //   ROOT                                   仓库根目录
 //   venvPython(venvDir, platform)          虚拟环境里解释器的路径
+//   mainWorktreeRoot(root)                 若 root 是 git 关联工作树，返回主工作树根目录；否则 null
+//   repoVenvDir(root)                      返回 {dir, inherited}（本地 .venv 优先，否则主工作树 .venv）或 null
 //   candidates({env, root, platform})      按顺序列出候选 [{source, cmd, args, explicit}]
 //   probePython(cmd, args, {env})          运行一次解释器取版本信息 → {ok, version:[x,y,z], executable, prefix, basePrefix, platform, machine, implementation, error}
 //   resolvePython({env, root, platform, probe, want})
@@ -27,14 +30,48 @@ export function venvPython(venvDir, platform = process.platform) {
   return platform === 'win32' ? path.join(venvDir, 'Scripts', 'python.exe') : path.join(venvDir, 'bin', 'python');
 }
 
+function samePath(a, b) {
+  try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return path.resolve(a) === path.resolve(b); }
+}
+
+export function mainWorktreeRoot(root = ROOT) {
+  const dotGit = path.join(root, '.git');
+  let st;
+  try { st = fs.lstatSync(dotGit); } catch { return null; }
+  if (!st.isFile()) return null;
+  let content;
+  try { content = fs.readFileSync(dotGit, 'utf8'); } catch { return null; }
+  const m = /^gitdir:\s*(.+?)\s*$/m.exec(content);
+  if (!m) return null;
+  const gitdir = path.resolve(root, m[1]);
+  let commonRel;
+  try { commonRel = fs.readFileSync(path.join(gitdir, 'commondir'), 'utf8').trim(); } catch { return null; }
+  if (!commonRel) return null;
+  const commonGit = path.resolve(gitdir, commonRel);
+  if (path.basename(commonGit) !== '.git') return null;
+  const mainRoot = path.dirname(commonGit);
+  return samePath(mainRoot, root) ? null : mainRoot;
+}
+
+export function repoVenvDir(root = ROOT) {
+  const direct = path.join(root, '.venv');
+  if (fs.existsSync(direct)) return { dir: direct, inherited: false };
+  const mainRoot = mainWorktreeRoot(root);
+  if (mainRoot) {
+    const shared = path.join(mainRoot, '.venv');
+    if (fs.existsSync(shared)) return { dir: shared, inherited: true };
+  }
+  return null;
+}
+
 export function candidates({ env = process.env, root = ROOT, platform = process.platform } = {}) {
   const list = [];
   for (const name of ['BEIMING_PYTHON', 'BEIMING_PY', 'PYTHON']) {
     const v = (env[name] || '').trim();
     if (v) list.push({ source: name, cmd: v, args: [], explicit: true });
   }
-  const venv = venvPython(path.join(root, '.venv'), platform);
-  if (fs.existsSync(path.join(root, '.venv'))) list.push({ source: '.venv', cmd: venv, args: [], explicit: true });
+  const venv = repoVenvDir(root);
+  if (venv) list.push({ source: '.venv', cmd: venvPython(venv.dir, platform), args: [], explicit: !venv.inherited });
   list.push({ source: 'python3', cmd: 'python3', args: [], explicit: false });
   list.push({ source: 'python', cmd: 'python', args: [], explicit: false });
   if (platform === 'win32') {

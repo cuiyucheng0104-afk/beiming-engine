@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { candidates, resolvePython, pythonEnv, venvPython, probePython } from '../../tools/env/lib/python.mjs';
+import { candidates, resolvePython, pythonEnv, venvPython, probePython, mainWorktreeRoot, repoVenvDir } from '../../tools/env/lib/python.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const PY_MJS = path.join(ROOT, 'tools/env/py.mjs');
@@ -129,4 +129,74 @@ test('py.mjs：参数原样透传、退出码透传、GBK 环境下按 UTF-8 输
   const pp = spawnSync(process.execPath, [PY_MJS, '-c', 'import os; print(os.environ["PYTHONPATH"].split(os.pathsep)[0])'], { encoding: 'utf8', env, cwd: os.tmpdir() });
   assert.equal(pp.status, 0, pp.stderr);
   assert.equal(fs.realpathSync(pp.stdout.trim()), fs.realpathSync(ROOT));
+});
+
+test('git worktree：关联工作树无本地 .venv 时继承主工作树 .venv；本地坏 .venv 仍严格报错；子模块与裸仓不误继承', async () => {
+  const base = tmp();
+  try {
+    const main = path.join(base, 'main-repo');
+    const wt = path.join(base, 'wt-a');
+    const wtGitDir = path.join(main, '.git', 'worktrees', 'wt-a');
+    fs.mkdirSync(wtGitDir, { recursive: true });
+    fs.mkdirSync(path.join(main, '.venv'), { recursive: true });
+    fs.mkdirSync(wt, { recursive: true });
+    fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${wtGitDir}\n`);
+    fs.writeFileSync(path.join(wtGitDir, 'commondir'), '../..\n');
+
+    assert.equal(fs.realpathSync(mainWorktreeRoot(wt)), fs.realpathSync(main));
+    const found = repoVenvDir(wt);
+    assert.equal(found?.inherited, true);
+    assert.equal(fs.realpathSync(found.dir), fs.realpathSync(path.join(main, '.venv')));
+
+    const list = candidates({ env: {}, root: wt, platform: 'linux' });
+    assert.deepEqual(list.map(c => c.source), ['.venv', 'python3', 'python']);
+    assert.equal(list[0].cmd, venvPython(path.join(main, '.venv'), 'linux'));
+    assert.equal(list[0].explicit, false);
+
+    // 主工作树 .venv 可用时优先于系统 python3
+    const mainPy = venvPython(path.join(main, '.venv'), 'linux');
+    const ok = await resolvePython({ env: {}, root: wt, platform: 'linux', probe: fakeProbe({ [mainPy]: OK312, python3: OK312 }) });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.source, '.venv');
+    assert.equal(ok.cmd, '/x/python3.12');
+
+    // 继承的主工作树 .venv 不可用时，不把错误安在当前工作树上，回退到下一个候选
+    const fallback = await resolvePython({ env: {}, root: wt, platform: 'linux', probe: fakeProbe({ python3: OK312 }) });
+    assert.equal(fallback.ok, true);
+    assert.equal(fallback.source, 'python3');
+
+    // 显式 BEIMING_PYTHON 坏了仍然直接报错，不回退到主工作树 .venv
+    const badEnv = await resolvePython({ env: { BEIMING_PYTHON: '/nope/py' }, root: wt, platform: 'linux', probe: fakeProbe({ [mainPy]: OK312 }) });
+    assert.equal(badEnv.ok, false);
+    assert.equal(badEnv.source, 'BEIMING_PYTHON');
+
+    // 工作树本地建了坏 .venv 时优先且 fail-closed，不静默回退到主工作树 .venv
+    fs.mkdirSync(path.join(wt, '.venv'), { recursive: true });
+    assert.equal(repoVenvDir(wt)?.inherited, false);
+    const badLocal = await resolvePython({ env: {}, root: wt, platform: 'linux', probe: fakeProbe({ [mainPy]: OK312, python3: OK312 }) });
+    assert.equal(badLocal.ok, false);
+    assert.equal(badLocal.source, '.venv');
+    assert.match(badLocal.hint, /删掉 \.venv 后重跑 npm run setup/);
+
+    // 负对照 1：git 子模块（.git 文件指向 modules/<name>，无 commondir）不得继承父仓 .venv
+    const sub = path.join(main, 'sub');
+    const subGitDir = path.join(main, '.git', 'modules', 'sub');
+    fs.mkdirSync(subGitDir, { recursive: true });
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(sub, '.git'), `gitdir: ${subGitDir}\n`);
+    assert.equal(mainWorktreeRoot(sub), null);
+    assert.equal(repoVenvDir(sub), null);
+
+    // 负对照 2：裸仓关联工作树（commondir 指向 foo.git 而非 .git）不得误把裸仓上级目录当主工作树
+    const bareParent = path.join(base, 'bare-parent');
+    const bareWt = path.join(base, 'bare-wt');
+    const bareWtGitDir = path.join(bareParent, 'repo.git', 'worktrees', 'bare-wt');
+    fs.mkdirSync(bareWtGitDir, { recursive: true });
+    fs.mkdirSync(path.join(bareParent, '.venv'), { recursive: true });
+    fs.mkdirSync(bareWt, { recursive: true });
+    fs.writeFileSync(path.join(bareWt, '.git'), `gitdir: ${bareWtGitDir}\n`);
+    fs.writeFileSync(path.join(bareWtGitDir, 'commondir'), '../..\n');
+    assert.equal(mainWorktreeRoot(bareWt), null);
+    assert.equal(repoVenvDir(bareWt), null);
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
 });
