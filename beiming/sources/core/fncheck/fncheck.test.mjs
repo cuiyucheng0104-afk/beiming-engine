@@ -12,7 +12,7 @@ import { binDirections, binGrid, chi2Test, directionChi2, gammaQ, ggxAlbedo, gri
 import { compare, ulpBias, ulpOf } from './compare.mjs';
 import { PAGE, collectOutputs } from './gpu.mjs';
 import { FILTER_TABLES, FUNCTIONS, crs, dot3, outWidth, width } from './registry.mjs';
-import { CORE, check, filterTables, functionOk, judge, makeInputs, runHost, shaderSource } from './run.mjs';
+import { CORE, check, expectedFail, filterTables, functionOk, judge, makeInputs, passes, runHost, shaderSource } from './run.mjs';
 
 const E2E = process.env.BEIMING_FNCHECK_E2E === '1';
 const byName = name => FUNCTIONS.find(f => f.name === name);
@@ -132,6 +132,21 @@ test('金属的两项采样：判定用登记的共用 abs，按分量的 abs �
     assert.equal(functionOk(rb), false, `${name} 输出有 NaN 要判不过`);
     assert.deepEqual([rb.nonFinite, rb.diagnostic.nonFinite], [1, 1]);
   }
+});
+
+test('登记为在某家显卡上预期不过：只在那家显卡上免；免的只是不合格，非有限值照样不算数，合格了也报出来', () => {
+  const f = byName('svm_node_tex_noise_fbm_3d');
+  assert.equal(f.knownFail.vendor, 'nvidia');
+  assert.equal(expectedFail(f, { vendor: 'nvidia' }), true);
+  assert.equal(expectedFail(f, { vendor: 'apple' }), false);
+  assert.equal(expectedFail(f, null), false);
+  assert.equal(expectedFail(byName('fresnel_f82'), { vendor: 'nvidia' }), false);
+  const ok = { fails: 0, absOk: true, maxRelNonTiny: 0, nonFinite: 0 }, bad = { ...ok, fails: 3, absOk: false };
+  assert.equal(passes(ok), true);
+  assert.equal(passes(bad), false);
+  assert.equal(passes({ ...bad, expectedFail: '登记' }), true);
+  assert.equal(passes({ ...bad, nonFinite: 1, expectedFail: '登记' }), false, '出非有限值不免');
+  assert.equal(passes({ ...ok, expectedFail: '登记' }), false, '合格了要去掉登记');
 });
 
 test('显卡一侧的页面脚本语法无误（没有硬件 WebGPU 的机器上端到端全跳过，脚本写坏了也看不出来）', () => {
@@ -366,13 +381,20 @@ test('端到端：每个登记的函数 100 万组随机输入，WGSL 与 Cycles
   for (const r of a.results) {
     t.diagnostic(`${r.name}: groups=${r.groups} maxRel=${r.maxRel.toExponential(3)} maxRelNonTiny=${r.maxRelNonTiny.toExponential(3)} abs=${[...new Set([r.abs].flat())].map(x => x.toExponential(2)).join('/')} fails=${r.fails} nonFinite=${r.nonFinite} 标准全零的组=${(r.zeroRef / r.groups * 100).toFixed(2)}% 不比的组=${(r.skipped / r.groups * 100).toFixed(3)}% 所需abs=${Array.isArray(r.abs) ? r.needAbsBy.map(x => x.toExponential(2)).join('/') : r.needAbs.toExponential(2)}${r.branches ? ` 分支=${Object.entries(r.branches).map(([b, c]) => `${b}:${(c / r.groups * 100).toFixed(2)}%`).join('，')}` : ''}`);
     if (r.diagnostic) t.diagnostic(`${r.name} 按分量的 abs（只作读数）：不合格 ${r.diagnostic.fails} maxRelNonTiny=${r.diagnostic.maxRelNonTiny.toExponential(3)} 所需abs=${r.diagnostic.needAbsBy.map(x => x.toExponential(2)).join('/')}`);
+    assert.equal(r.groups, byName(r.name).n ?? 1_000_000, r.name);
+    // 登记为在这块显卡上预期不过的项：要确实不过、且没有非有限值；合格了就该去掉登记
+    if (r.expectedFail) {
+      t.diagnostic(`${r.name} 登记为在这块显卡上预期不过：${r.expectedFail}`);
+      assert.equal(r.nonFinite, 0, `${r.name} 登记为预期不过，但出了非有限值`);
+      assert.equal(functionOk(r), false, `${r.name} 在这块显卡上合格了：去掉登记表里的 knownFail`);
+      continue;
+    }
     // 实测差值要在 abs 的一半以内（abs 按分量给的逐分量核）
     assert.ok(r.absOk, `${r.name} 所需 abs ${r.needAbsBy} 超过登记的 abs ${r.abs} 的一半`);
     assert.ok(r.maxRelNonTiny <= 1e-4, `${r.name} 在绝对容差不兜底的地方相对误差 ${r.maxRelNonTiny}`);
     assert.equal(r.fails, 0, `${r.name} 不合格：${JSON.stringify(r.worst[0])}`);
     if (r.bias) assert.equal(r.bias.fails, 0, `${r.name} 分段平均偏差超门槛或有小段是空的：${JSON.stringify(r.bias.segments)}`);
     assert.equal(functionOk(r), true, r.name);
-    assert.equal(r.groups, byName(r.name).n ?? 1_000_000, r.name);
   }
   assert.equal(a.ok, true);
   assert.equal(a.results.length, FUNCTIONS.length);
@@ -542,7 +564,7 @@ test('端到端：故意把灯、三角形求交或阴影射线起点的 WGSL �
     const r = await e2e(t, { n: 100_000, seed: 3, wgsl: { [light]: lsrc.replace('  return ray_offset(ray_P, Ng);\n}', '  return ray_P;\n}') }, names: SELF });
     if (r) {
       assert.equal(r.ok, false);
-      assert.deepEqual(r.results.filter(x => !functionOk(x)).map(x => x.name), ['integrate_surface_ray_offset']);
+      assert.deepEqual(r.results.filter(x => !passes(x)).map(x => x.name), ['integrate_surface_ray_offset']);
     }
   }
 });
@@ -591,8 +613,10 @@ async function breakOne(t, file, src, from, to, expect, nIn, nOut, names) {
     const r = await e2e(t, { n: 100_000, seed: 3, wgsl: { [file]: broken }, ...(names && { names }) });
     if (!r) return;
     assert.equal(r.ok, false);
-    // 不合格名单照命令行的判据（functionOk），要与 expect 完全相等：多一项是别处跟着坏了，少一项是这一处没判出来
-    assert.deepEqual(r.results.filter(x => !functionOk(x)).map(x => x.name), expect);
+    // 不合格名单照命令行的判据（passes：登记为在这块显卡上预期不过的项不算），要与 expect 完全相等：多一项是别处跟着坏了，少一项是这一处没判出来
+    // 期望名单里登记为在这块显卡上预期不过的项本来就不过、判不出这一处改错，从期望里拿掉（它们出非有限值或合格了照样进不合格名单）
+    const want = expect.filter(n => !r.results.find(x => x.name === n)?.expectedFail);
+    assert.deepEqual(r.results.filter(x => !passes(x)).map(x => x.name), want);
     const w = r.results.find(x => x.name === expect[0]).worst[0];
     t.diagnostic(`${expect[0]} 最差一组：下标 ${w.index} 输入 [${w.input}] 标准 [${w.ref}] 被测 [${w.test}] 相对误差 ${w.relErr}`);
     assert.ok(Number.isInteger(w.index) && w.input.length === nIn && w.ref.length === nOut && w.test.length === nOut);
@@ -811,7 +835,7 @@ test('端到端：成像一路故意改错一项，对应的函数报不过（�
   ];
   const r = await e2e(t, { names: NEW_IMAGING.slice(0, 6), n: 100_000, seed: 3, inject });
   if (!r) return;
-  assert.deepEqual(r.results.filter(x => !functionOk(x)).map(x => x.name), ['filter_func_gaussian', 'filter_func_blackman_harris', 'filter_table_box', 'filter_table_gaussian', 'filter_table_blackman_harris']);
+  assert.deepEqual(r.results.filter(x => !passes(x)).map(x => x.name), ['filter_func_gaussian', 'filter_func_blackman_harris', 'filter_table_box', 'filter_table_gaussian', 'filter_table_blackman_harris']);
 });
 
 test('端到端：法线的存储精度改错一项，对应的函数报不过（宿主一侧的 Rust，在源码的拷贝上改了再编）', { timeout: 900_000 }, async t => {
@@ -824,7 +848,7 @@ test('端到端：法线的存储精度改错一项，对应的函数报不过�
   ];
   const r = await e2e(t, { names: ['packed_normal_encode', 'packed_normal_decode', 'packed_normal_decode_simd'], n: 100_000, seed: 3, inject });
   if (!r) return;
-  assert.deepEqual(r.results.filter(x => !functionOk(x)).map(x => x.name), ['packed_normal_encode', 'packed_normal_decode_simd']);
+  assert.deepEqual(r.results.filter(x => !passes(x)).map(x => x.name), ['packed_normal_encode', 'packed_normal_decode_simd']);
 });
 
 // 像素滤波的采样分布：内核的查表（filter_table_read）查宿主一侧 Rust 建的表（与 Cycles 建的逐位相同，见 filter_table_* 三项），

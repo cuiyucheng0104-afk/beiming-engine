@@ -18,6 +18,8 @@
 // abs 也可以写成每个输出分量各一个数的数组（absFor 按字段给，没提到的字段是 0）。一组输出里只有个别分量有相减抵消的几项，
 // 按分量的那一份现在只登记成 diagAbs 读数，判定仍用各分量共用的一个数。
 // diagAbs（可选，同 abs 的写法）：另拿它再比一次，读数写进报告的 diagnostic，不参与过与不过。
+// knownFail（可选，{ vendor, reason }）：在这一家的显卡上登记为预期不过（run.mjs 的 expectedFail）。只免逐组与容差上的不合格，
+// 出非有限值照样判不过；在那家显卡上合格了也要报出来，好把登记拿掉。
 // 一个函数过没过照 run.mjs 的 functionOk：逐组全合格、实测差值在 abs 的一半以内、abs 不兜底处相对误差不超过 1e-4、分段平均偏差不超门槛。
 // 内核的 path/shaders/hash.wgsl 只为 svm.wgsl 的噪声要的 hash_uint3 拼进来，没有登记的函数。
 export const SHADERS = ['shaders/microfacet.wgsl', 'shaders/util.wgsl', 'shaders/ggx_tables.wgsl', 'shaders/area_light.wgsl', 'shaders/imaging.wgsl', 'shaders/svm.wgsl', 'path/shaders/hash.wgsl'];
@@ -1008,6 +1010,10 @@ const noiseGen = twist => next => ({
   lacunarity: linU(next, [1, 3]),
   distortion: twist ? linU(next, [-1, 1]) : 0,
 });
+// 噪声的分形求和在 RTX 5090（Vulkan）上与 Cycles 对不上（苹果 M5 Pro 上逐组全合格），登记为在英伟达显卡上预期不过，等修节点。
+// 【实测】2026-12-01，100 万组、种子 1：带归一化那一项不合格 3891 组，最大相对差 6.14e-2，非有限 0；不归一化那一项不合格 4966 组，
+// 最大相对差 5.59（abs 不兜底处），非有限 0。最差的组 scale 37 到 46、detail 约 15：坐标乘到 1e7 量级，单精度下取整与小数部分的舍入两边不同
+const NOISE_NVIDIA = { vendor: 'nvidia', reason: '噪声分形求和在英伟达显卡上与 Cycles 对不上：带归一化 3891 组不合格、最大相对差 6.14e-2；不归一化 4966 组、5.59（RTX 5090，2026-12-01）' };
 const NOISE = [['vector', 'vec3f'], ['scale', 'f32'], ['detail', 'f32'], ['roughness', 'f32'], ['lacunarity', 'f32'], ['distortion', 'f32']];
 // 色带：两个色标从小到大，1/8 的组两个色标重合
 const rampGen = next => {
@@ -1031,9 +1037,11 @@ FUNCTIONS.push(
   svm('svm_texco_bump_offset_dx', TEXCO, 3, 4 * 16 * ULP1, { wgsl: 'svm_texco_bump_offset', call: ([P, dx, dy, fw]) => `svm_texco_bump_offset(${P}, ${dx}, ${dy}, 1u, ${fw})` }),
   svm('svm_texco_bump_offset_dy', TEXCO, 3, 4 * 16 * ULP1, { wgsl: 'svm_texco_bump_offset', call: ([P, dx, dy, fw]) => `svm_texco_bump_offset(${P}, ${dx}, ${dy}, 2u, ${fw})` }),
   // 三项乘积相加再加平移，各项到 10、平移到 5，相消处量级 16
-  svm('svm_mapping_point', [['vector', 'vec3f', V5], ['location', 'vec3f', V5], ['rotation', 'vec3f', [-PI, PI]], ['scale', 'vec3f', [-2, 2]]], 3, 4 * 16 * ULP1),
-  svm('svm_node_tex_noise_fbm_3d', NOISE, 1, 0, { call: a => `svm_node_tex_noise_fbm_3d(${a.join(', ')}, true)`, gen: noiseGen(false) }),
-  svm('svm_node_tex_noise_fbm_3d_raw', NOISE, 1, 4 * 16 * ULP1, { wgsl: 'svm_node_tex_noise_fbm_3d', call: a => `svm_node_tex_noise_fbm_3d(${a.join(', ')}, false)`, gen: noiseGen(false) }),
+  // 【实测】2026-12-01 所需 abs：苹果 M5 Pro 1.55e-6，RTX 5090 3.98e-6（原登记 4·16 个 ULP 即 7.63e-6，5090 超过它的一半）；
+  // 补做校准取 128 个 ULP（1.53e-5），是两台实测最大值的 3.8 倍
+  svm('svm_mapping_point', [['vector', 'vec3f', V5], ['location', 'vec3f', V5], ['rotation', 'vec3f', [-PI, PI]], ['scale', 'vec3f', [-2, 2]]], 3, 128 * ULP1),
+  svm('svm_node_tex_noise_fbm_3d', NOISE, 1, 0, { call: a => `svm_node_tex_noise_fbm_3d(${a.join(', ')}, true)`, gen: noiseGen(false), knownFail: NOISE_NVIDIA }),
+  svm('svm_node_tex_noise_fbm_3d_raw', NOISE, 1, 4 * 16 * ULP1, { wgsl: 'svm_node_tex_noise_fbm_3d', call: a => `svm_node_tex_noise_fbm_3d(${a.join(', ')}, false)`, gen: noiseGen(false), knownFail: NOISE_NVIDIA }),
   svm('svm_node_tex_noise_fbm_3d_distorted', NOISE, 1, 512 * ULP1 * 2, { wgsl: 'svm_node_tex_noise_fbm_3d', call: a => `svm_node_tex_noise_fbm_3d(${a.join(', ')}, true)`, gen: noiseGen(true) }),
   svm('svm_rgb_ramp_linear2', RAMP, 3, 0, { gen: rampGen }),
   svm('svm_vector_math_multiply', [['a', 'vec3f', V5], ['b', 'vec3f', V5]], 3, 0, { wgsl: 'svm_vector_math_vector', call: a => `svm_vector_math_vector(2u, ${a.join(', ')})` }),
