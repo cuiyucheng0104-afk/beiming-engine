@@ -554,6 +554,8 @@ else if (op === 'record') {
     fs.renameSync(`${file}.tmp`, file);
     fs.rmSync(path.join(D.runs, `${req.runId}.tree-empty`), { force: true });
   }
-  done(0, { record });
+  // 运行目录还在（产物没取回就被中断时保留着）：交回它的位置，控制机据此补取产物
+  const runDir = path.join(D.runs, req.runId);
+  done(0, { record, runDir: fs.existsSync(runDir) ? runDir : null });
 }
 else die(2, 'usage', `不认识的操作：${op}`, '可选：hello、prepare、run、cleanup、record');

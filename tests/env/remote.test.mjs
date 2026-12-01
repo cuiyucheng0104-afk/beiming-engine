@@ -805,3 +805,43 @@ test('远端命令已经跑完、还没轮到清理时被中断：照样清掉�
     assert.equal(fs.existsSync(path.join(m.remote, 'runs', run.started().remote.runId)), false, '远端工作树留在了工作站上');
   } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
 });
+
+test('远端成功出片、产物还没取回时被中断：远端产物原样保留，本机没有半个文件；之后 fetch 取回并全部核对通过；产物被改过时取回失败、不留文件', { skip: process.platform === 'win32' && 'Windows 上无法用信号模拟 Ctrl+C' }, async () => {
+  const m = miniRepo();
+  const doneFile = path.join(m.base, 'command-done');
+  const wrapper = path.join(m.base, 'late-node.sh');
+  fs.writeFileSync(wrapper, `#!/bin/sh\nif [ "$2" = run ]; then ${JSON.stringify(process.execPath)} "$@"; c=$?; sleep 5; exit $c; fi\nexec ${JSON.stringify(process.execPath)} "$@"\n`, { mode: 0o755 });
+  const machines = path.join(m.base, 'machines.json');
+  fs.writeFileSync(machines, JSON.stringify({ machines: { late: { transport: 'local', root: m.remote, node: wrapper } } }));
+  try {
+    const cmd = "const fs=require('fs');fs.mkdirSync('out/big',{recursive:true});for(let i=0;i<4;i++)fs.writeFileSync('out/big/f'+i+'.bin',Buffer.alloc(1<<20,i+1));" +
+      `fs.writeFileSync(${JSON.stringify(doneFile)},'1');console.log(JSON.stringify({ok:true,exitCode:0,command:'t',error:null,outputs:[],runJson:null,warnings:[],cost:${JSON.stringify(SPENT)}}))`;
+    const run = await startRun(m, cmd, { args: ['late', '--machines', machines], extra: ['--fetch', 'out/big'] });
+    await waitFor(() => fs.existsSync(doneFile) && run.started());
+    await new Promise(r => setTimeout(r, 1000));
+    run.child.kill('SIGINT');
+    assert.equal(await run.closed, 130);
+    const runId = run.started().remote.runId;
+    const env = JSON.parse(run.io.out);
+    assert.equal(env.remote.kept, true, '产物没取回，远端应保留');
+    const remoteRun = path.join(m.remote, 'runs', runId);
+    assert.deepEqual(fs.readdirSync(path.join(remoteRun, 'out/big')).sort(), ['f0.bin', 'f1.bin', 'f2.bin', 'f3.bin'], '远端产物被删了');
+    const dest = path.join(m.repo, 'out/remote/late', runId);
+    const localFiles = fs.existsSync(dest) ? fs.readdirSync(dest, { recursive: true }).map(String) : [];
+    assert.ok(!localFiles.some(f => f.endsWith('.part')), `本机留了半个文件：${localFiles}`);
+    // 之后重新取回：全部取到、逐个核对通过
+    const got = cli(m, ['fetch', 'late', '--machines', machines, '--run', runId, '--json']);
+    assert.equal(got.status, 0, got.stderr);
+    const fetched = JSON.parse(got.stdout).outputs.filter(o => o.kind === 'remote-output');
+    assert.equal(fetched.length, 4);
+    for (const o of fetched) assert.equal(sha(path.join(m.repo, o.path)), o.sha256);
+    // 再来一次：本机删掉一个、远端改掉一个——核对不过，正式文件名上不出现它，也不留 .part
+    fs.rmSync(path.join(dest, 'out/big/f2.bin'));
+    fs.writeFileSync(path.join(remoteRun, 'out/big/f2.bin'), 'tampered');
+    const bad = cli(m, ['fetch', 'late', '--machines', machines, '--run', runId, '--json']);
+    assert.equal(bad.status, 1, bad.stderr);
+    assert.equal(JSON.parse(bad.stdout).error.code, 'fetch-mismatch');
+    assert.equal(fs.existsSync(path.join(dest, 'out/big/f2.bin')), false);
+    assert.equal(fs.existsSync(path.join(dest, 'out/big/f2.bin.part')), false);
+  } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
+});

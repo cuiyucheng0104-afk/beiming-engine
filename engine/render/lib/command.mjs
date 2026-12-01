@@ -154,7 +154,7 @@ export class Lifecycle {
     this.log = log;
     const kill = () => { for (const p of this.procs) { try { p.kill('SIGKILL'); } catch {} } };
     this.killAll = kill;
-    const onSignal = (sig, code) => () => {
+    const onSignal = (sig, code, label = sig) => () => {
       if (this.signalled) {
         // 收尾中又收到一次：立即杀掉子进程退出（外壳的处理器已摘掉，默认动作会直接结束进程，这里先把子进程带走）
         kill();
@@ -162,14 +162,21 @@ export class Lifecycle {
       }
       this.signalled = sig;
       this.abort(new RenderError(code === EXIT.SIGINT ? 'signal.sigint' : 'signal.sigterm',
-        `收到 ${sig}${sig === 'SIGHUP' ? '（终端断开，按 SIGTERM 处理）' : ''}：已停下渲染，关闭浏览器与 FFmpeg，删掉临时文件`, { hint: null }));
-      log?.error(`\n收到 ${sig}：停下渲染，关闭浏览器与 FFmpeg，清理临时文件…${sig === 'SIGINT' ? '（再按一次 Ctrl-C 立即退出）' : ''}`);
+        `收到 ${label}${label === 'SIGHUP' ? '（终端断开，按 SIGTERM 处理）' : ''}：已停下渲染，关闭浏览器与 FFmpeg，删掉临时文件`, { hint: null }));
+      log?.error(`\n收到 ${label}：停下渲染，关闭浏览器与 FFmpeg，清理临时文件…${sig === 'SIGINT' ? '（再按一次 Ctrl-C 立即退出）' : ''}`);
       // SIGINT / SIGTERM 由命令约定库收尾并以 130 / 143 退出；SIGHUP 它不管：这里中止后，run 带着 signal.sigterm 的错误返回，
       // 外壳照常输出信封、以 143 退出（不向自己再发 SIGTERM——Windows 上那会直接结束进程，跳过收尾）
       void this.teardown();
     };
     this.handlers = [['SIGINT', EXIT.SIGINT], ['SIGTERM', EXIT.SIGTERM], ['SIGHUP', EXIT.SIGTERM]].map(([s, c]) => [s, onSignal(s, c)]);
     for (const [s, h] of this.handlers) process.on(s, h);
+    // 父进程经 IPC 发 { type: 'stop' }（不能靠信号让对方收尾的场合，例如 Windows）：按 SIGHUP 那样处理——中止、收尾，以 143 退出
+    if (process.send) {
+      const onStop = onSignal('SIGHUP', EXIT.SIGTERM, '停止通知');
+      this.onIpc = m => { if (m?.type === 'stop') onStop(); };
+      process.on('message', this.onIpc);
+      process.channel?.unref();   // IPC 通道不让进程在正常结束后挂着
+    }
     process.on('exit', kill);
     this.undoExit = () => process.removeListener('exit', kill);
     // 外壳在收到信号、或 run 抛错时执行登记的清理：这里就是整套收尾
@@ -207,6 +214,7 @@ export class Lifecycle {
 
   dispose() {
     for (const [s, h] of this.handlers) process.removeListener(s, h);
+    if (this.onIpc) process.removeListener('message', this.onIpc);
     this.undoCleanup();
     // 进程退出钩子留到真正退出：万一还有子进程没收走，退出时一并杀掉
   }

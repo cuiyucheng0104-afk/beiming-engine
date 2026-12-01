@@ -8,7 +8,7 @@
 //   node tools/remote/cli.mjs run    <机器> [--commit <rev>] [--fetch <路径或模式>]… -- <命令…>
 //   node tools/remote/cli.mjs compare <左运行记录.json> <右运行记录.json>
 //   node tools/remote/cli.mjs cleanup <机器> [--run <run-id>] [--all]
-//   node tools/remote/cli.mjs fetch   <机器> --run <run-id>                本机缺运行记录或那份还标着不完整时，从工作站取回持久化的那一份（补账用）
+//   node tools/remote/cli.mjs fetch   <机器> --run <run-id>                本机缺运行记录、记录标着不完整或产物没取全时，从工作站取回记录与产物（逐个核对）
 // 机器档案在仓库外（BEIMING_MACHINES 或 ~/.config/beiming/machines.json），也可以用 --ssh / --shell / --root 临时给出；格式见 tools/remote/README.md。
 // 做法：git bundle 只发远端缺的提交 → 远端缓存仓库里按 sha 建独立工作树 → 整机槽位锁 → （setup）→ 运行命令 → 产物与运行记录回传 → 本地核对 sha256 → 删除远端工作树。
 // 退出码：远端命令的退出码原样返回；0 成功；2 用法错误；3 连不上或远端缺工具；5 远端槽位被占；1 传输或核对失败；130/143 中断（远端随即停止并清理）。
@@ -39,7 +39,7 @@ const HELP = `北冥仓库 · 控制机 ↔ 工作站
   node tools/remote/cli.mjs run     <机器> [--commit <rev>] [--fetch <路径或模式>]… [--dest <本地目录>] -- <命令…>
   node tools/remote/cli.mjs compare <左运行记录.json> <右运行记录.json> [--mode strict|inventory|tolerance] [--min-psnr <dB>] [--max-lufs-diff <LUFS>] [--max-peak-diff <dB>] [--max-duration-diff <sec>] [--left-root <目录>] [--right-root <目录>] [--json]
   node tools/remote/cli.mjs cleanup <机器> [--run <run-id>] [--all] [--json]
-  node tools/remote/cli.mjs fetch   <机器> --run <run-id> [--json]      本机缺运行记录或标着不完整时从工作站取回
+  node tools/remote/cli.mjs fetch   <机器> --run <run-id> [--json]      本机缺记录、记录不完整或产物没取全时从工作站取回并核对
 
 通用选项：
   --commit <rev>      在远端运行的提交（默认 HEAD）；工作区有未提交改动时拒绝，除非加 --allow-dirty（远端仍只拿到已提交的内容）
@@ -131,12 +131,47 @@ function writeJsonAtomic(file, value) {
   } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
 }
 const recordFile = (m, runId) => path.join(ROOT, 'out', 'remote', m.name, `${runId}.json`);
-function writeRecord(m, t, manifest, { fetched = [], bad = [], t0 }) {
+function writeRecord(m, t, manifest, { fetched = [], bad = [], t0, destRoot = null }) {
   const file = recordFile(m, manifest.runId);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  writeJsonAtomic(file, { ...manifest, machineProfile: m.name, transport: t.kind, fetched, fetchProblems: bad, controller: { host: os.hostname(), platform: process.platform }, wallSeconds: (Date.now() - t0) / 1000 });
+  writeJsonAtomic(file, { ...manifest, machineProfile: m.name, transport: t.kind, fetched, fetchProblems: bad, ...(destRoot && { fetchedTo: shown(destRoot) }), controller: { host: os.hostname(), platform: process.platform }, wallSeconds: (Date.now() - t0) / 1000 });
   return file;
 }
+
+// 取回一个产物：先下到同目录的 .part，核对 sha256 通过才改名成正式文件名；不通过或中途断了，.part 删掉，正式文件名上不会出现半个文件
+let partInFlight = null;
+async function getVerified(t, remote, local, sha) {
+  const part = `${local}.part`;
+  partInFlight = part;
+  try {
+    await t.get(remote, part);
+    const got = sha256File(part);
+    if (got !== sha) return got;
+    fs.renameSync(part, local);
+    return got;
+  } finally {
+    fs.rmSync(part, { force: true });
+    partInFlight = null;
+  }
+}
+// 把记录里列的产物取回到 destRoot（已有且核对通过的跳过）；交回 { fetched, bad }。全部取回并核对通过（bad 为空）之前，远端的产物不许删
+async function fetchOutputs(t, runDir, files, destRoot, { fetched = [], bad = [], shouldStop = () => false } = {}) {
+  for (const f of files) {
+    if (shouldStop()) break;
+    const local = path.join(destRoot, ...f.path.split('/'));
+    if (fs.existsSync(local)) {
+      if (sha256File(local) === f.sha256) { fetched.push({ path: shown(local), sha256: f.sha256, kind: 'remote-output', size: f.size }); continue; }
+      bad.push(`${f.path}：本地已有同名但内容不同的文件，没有覆盖`);
+      continue;
+    }
+    fs.mkdirSync(path.dirname(local), { recursive: true });
+    const got = await getVerified(t, t.remotePath(runDir, ...f.path.split('/')), local, f.sha256);
+    if (got !== f.sha256) { bad.push(`${f.path}：sha256 不一致（远端 ${f.sha256.slice(0, 12)}，取回 ${got.slice(0, 12)}）`); continue; }
+    fetched.push({ path: shown(local), sha256: got, kind: 'remote-output', size: f.size });
+  }
+  return { fetched, bad };
+}
+const allFetched = (files, fetched, bad) => bad.length === 0 && files.every(f => fetched.some(x => x.sha256 === f.sha256 && x.path.endsWith(f.path)));
 
 // 「未启动」回执：远端命令确定没开跑（槽位被占、setup 失败、开跑前或传代码包时被中断）。回执绑定本轮的运行编号与调用方给的作业实例，
 // 作业系统核对两者都对上本轮登记的才认，没有运行记录也按实测耗时结算。这是命令行一侧唯一写出「完整」的地方。
@@ -167,21 +202,26 @@ async function onInterrupt() {
       writeJsonAtomic(active.recordFile, record);
       file = active.recordFile;
     } else if (res?.manifest?.runId === runId) {
-      file = writeRecord(m, t, res.manifest, { fetched, bad, t0 });
+      file = writeRecord(m, t, res.manifest, { fetched, bad, t0, destRoot: active.destRoot });
       record = res.manifest;
     }
   } catch (e) { file = null; record = null; log(`写本机运行记录失败：${e.message}`); }
+  if (partInFlight) fs.rmSync(partInFlight, { force: true });   // 中断在下载中途：半个文件不留
   const runJson = file ? shown(file) : null;
-  // 远端命令已经跑完（代理交回了它的工作树）、还没轮到清理就被中断：限时把远端这次的工作树清掉，不留在工作站上
-  if (res?.runDir && res.runId === runId && !active.keep) {
+  // 远端命令已经跑完（代理交回了它的工作树）、还没轮到清理就被中断：产物全部取回并核对通过了才限时清掉远端工作树；
+  // 还有没取回的产物就整个留在工作站上（之后用 fetch 取回、再 cleanup），绝不先删
+  const files = res?.manifest?.runId === runId ? res.manifest.files || [] : [];
+  const kept = Boolean(res?.runDir && res.runId === runId && !active.keep && !allFetched(files, fetched, bad));
+  if (res?.runDir && res.runId === runId && !active.keep && !kept) {
     await Promise.race([agent(t, m, 'cleanup', { runId }).catch(() => {}), new Promise(r => setTimeout(r, CLEANUP_ON_STOP_MS).unref())]);
     await killTransports(1000);
   }
+  if (kept) log(`远端产物还没全部取回：工作站上保留这次的运行目录；之后运行 remote fetch ${m.name} --run ${runId} 取回，再 remote cleanup ${m.name} --run ${runId}`);
   return {
     message: runJson ? '收到中断，远端命令已停止，运行记录已取回' : '收到中断，远端命令已停止，但没取回运行记录（这一轮用量未知）',
     runJson,
     outputs: runJson ? [...(record.fetched || fetched), { path: runJson, sha256: sha256File(file), kind: 'remote-run' }] : [],
-    remote: { runId, machine: record?.machine || null, timing: record?.timing || null, envelope: record?.envelope || null, ...usageOf(record, res, runId) },
+    remote: { runId, machine: record?.machine || null, timing: record?.timing || null, envelope: record?.envelope || null, ...usageOf(record, res, runId), ...(kept && { kept: true }) },
   };
 }
 
@@ -194,7 +234,8 @@ async function remoteRun(m, { sha, cmd, fetch = [], setup = true, wait = 0, keep
   const runId = prep.runId;
   // 一拿到运行编号就告知调用方：单独一行 JSON 写到 stderr（--json 时 stdout 只有信封）
   process.stderr.write(JSON.stringify({ event: 'remote.run-started', runJson: shown(recordFile(m, runId)), remote: { runId, machine: m.name } }) + '\n');
-  active = { m, t, runId, t0, run: null, fetched: [], bad: [], recordFile: null, keep };
+  const destRoot = dest ? path.resolve(dest) : label === 'render' ? ROOT : path.join(ROOT, 'out', 'remote', m.name, runId);
+  active = { m, t, runId, t0, run: null, fetched: [], bad: [], recordFile: null, keep, destRoot };
   let bundle = false;
   if (!prep.have) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-remote-'));
@@ -215,26 +256,16 @@ async function remoteRun(m, { sha, cmd, fetch = [], setup = true, wait = 0, keep
   // 只认本轮的运行记录：编号对不上就当没有
   const manifest = res.manifest?.runId === runId ? res.manifest : null;
   const files = manifest?.files || [];
-  const machineDir = path.join(ROOT, 'out', 'remote', m.name);
-  const destRoot = dest ? path.resolve(dest) : label === 'render' ? ROOT : path.join(machineDir, runId);
   const { fetched, bad } = active;
-  if (res.runDir && files.length) {
-    for (const f of files) {
-      if (stopping) return new Promise(() => {});
-      const local = path.join(destRoot, ...f.path.split('/'));
-      if (fs.existsSync(local) && sha256File(local) !== f.sha256) { bad.push(`${f.path}：本地已有同名但内容不同的文件，没有覆盖`); continue; }
-      await t.get(t.remotePath(res.runDir, ...f.path.split('/')), local);
-      const got = sha256File(local);
-      if (got !== f.sha256) { bad.push(`${f.path}：sha256 不一致（远端 ${f.sha256.slice(0, 12)}，取回 ${got.slice(0, 12)}）`); fs.rmSync(local, { force: true }); continue; }
-      fetched.push({ path: shown(local), sha256: got, kind: 'remote-output', size: f.size });
-    }
-  }
+  if (res.runDir && files.length) await fetchOutputs(t, res.runDir, files, destRoot, { fetched, bad, shouldStop: () => stopping });
   if (stopping) return new Promise(() => {});
   // 取回目录照样建好：没有产物的运行，调用方按这个目录核验时不会因为目录不存在判失败
   if (manifest) fs.mkdirSync(destRoot, { recursive: true });
-  const manifestLocal = manifest ? writeRecord(m, t, manifest, { fetched, bad, t0 }) : null;
+  const manifestLocal = manifest ? writeRecord(m, t, manifest, { fetched, bad, t0, destRoot }) : null;
   active.recordFile = manifestLocal;
-  if (!keep && res.runId) await agent(t, m, 'cleanup', { runId }).catch(e => log(`清理远端工作树失败（${e.message}），之后运行 remote cleanup ${m.name}`));
+  // 产物没全部取回并核对通过时不清远端：留着重新取回
+  if (!keep && res.runId && allFetched(files, fetched, bad)) await agent(t, m, 'cleanup', { runId }).catch(e => log(`清理远端工作树失败（${e.message}），之后运行 remote cleanup ${m.name}`));
+  else if (!keep && res.runId) log(`有产物没取回或没核对通过：工作站上保留这次的运行目录；之后运行 remote fetch ${m.name} --run ${runId} 重新取回`);
   return { res, runId, fetched, bad, manifestLocal, seconds: +((Date.now() - t0) / 1000).toFixed(1) };
 }
 
@@ -335,18 +366,29 @@ if (isMain(import.meta.url)) {
         const file = recordFile(m, o.run);
         let local = null;
         try { local = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* 本机没有 */ }
-        // 本机没有，或本机那份还标着用量不完整（例如收尾时还有后代在跑）：向工作站取它持久化的那份
-        if (!local || local.usage !== 'complete') {
+        let problems = [];
+        // 本机没有记录、记录还标着用量不完整（例如收尾时还有后代在跑），或产物没取全：向工作站取它持久化的记录，再补取产物
+        if (!local || local.usage !== 'complete' || !allFetched(local.files || [], local.fetched || [], [])) {
           const t = makeTransport(m);
           await upload(t, m);
           const r = await agent(t, m, 'record', { runId: o.run });
           if (!r.ok || r.record?.runId !== o.run) throw new CliError(EXIT.FAIL, r.error?.code || 'record-missing', r.error?.message || `工作站上没有运行记录 ${o.run}`, '确认运行编号；工作站上的记录被清掉就只能保持待补账');
-          // 本机才有的字段（已核验的交付清单等）保留
-          const kept = local ? Object.fromEntries(['fetched', 'fetchProblems', 'machineProfile', 'transport', 'controller', 'wallSeconds', 'controllerInterrupted'].filter(k => k in local).map(k => [k, local[k]])) : {};
+          // 本机才有的字段（已核验的交付清单、取回位置等）保留
+          const kept = local ? Object.fromEntries(['fetched', 'fetchProblems', 'fetchedTo', 'machineProfile', 'transport', 'controller', 'wallSeconds', 'controllerInterrupted'].filter(k => k in local).map(k => [k, local[k]])) : {};
+          const record = { machineProfile: m.name, transport: t.kind, fetched: [], fetchProblems: [], ...r.record, ...kept, refetched: true };
+          if (r.runDir && (record.files || []).length) {
+            const destRoot = path.resolve(ROOT, record.fetchedTo || shown(path.join(ROOT, 'out', 'remote', m.name, o.run)));
+            const got = await fetchOutputs(t, r.runDir, record.files, destRoot, { fetched: [] });
+            Object.assign(record, { fetched: got.fetched, fetchProblems: got.bad, fetchedTo: shown(destRoot) });
+            problems = got.bad;
+          }
           fs.mkdirSync(path.dirname(file), { recursive: true });
-          writeJsonAtomic(file, { machineProfile: m.name, transport: t.kind, fetched: [], fetchProblems: [], ...r.record, ...kept, refetched: true });
+          writeJsonAtomic(file, record);
+          local = record;
         }
-        return { runJson: shown(file), outputs: [{ path: shown(file), sha256: sha256File(file), kind: 'remote-run' }], human: `运行记录 ${shown(file)}` };
+        const outputs = [...(local.fetched || []), { path: shown(file), sha256: sha256File(file), kind: 'remote-run' }];
+        if (problems.length) throw Object.assign(new CliError(EXIT.FAIL, 'fetch-mismatch', `取回校验失败：${problems.join('；')}`, '工作站上的产物与运行记录不符；已核对通过的文件保留在本地'), { extra: { runJson: shown(file), outputs } });
+        return { runJson: shown(file), outputs, human: `运行记录 ${shown(file)}；产物 ${(local.fetched || []).length} 个` };
       }
       if (sub === 'cleanup') {
         const t = makeTransport(m);

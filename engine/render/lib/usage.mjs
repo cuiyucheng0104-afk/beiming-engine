@@ -1,28 +1,50 @@
 // 北冥仓库 · 显卡秒的唯一口径（定义与说明见 engine/render/README.md「显卡秒的口径」）。
 //
-// 显卡秒 = 每一帧「出帧调用」的耗时之和：从开始渲这一帧（定位到这一时刻、画、多重采样）到这一帧的像素读回主机内存为止，
-// 单调时钟计；多路并行渲染时各路分别计、直接相加（4 路同时各渲 1 秒记 4 显卡秒）。
-// 不算：浏览器启动与页面加载、复用的块与缓存命中的帧（这一轮没渲）、像素读回之后的哈希、页面 QA 采样、送编码器与编码、拼接、混音、封装。
+// 显卡秒 = 每一路每一帧「出帧」的耗时之和：从页面质检的本帧初始化做完、开始渲这一帧起，到这一帧的像素读回主机内存那一刻止，
+// 单调时钟计；中途的页面质检采样扣掉。多路并行渲染时各路分别计、直接相加（4 路同时各渲 1 秒记 4 显卡秒）。
+// 被中断或失败时，每一路正在渲的那一帧也算到停止那一刻；renderedFrames 只数读回完成的帧。
+// 不算：浏览器启动与页面加载、复用的块与缓存命中的帧、读回之后的检查与哈希、送编码器与编码、拼接、混音、封装。
 // 出片管线（beiming/api 的帧源 render 调用）按同一口径计。
 //
 // 接口：
-//   createGpuMeter()          → { add(ms), frames, ms, report() }；add 记一帧的出帧耗时（毫秒）
-//   gpuUsage(meter)           → { gpuSeconds, renderedFrames }：写进运行记录 usage 与信封 cost 的形状（秒保留三位小数）
-//   frameClock()              → 单调时钟读数（毫秒），出帧计时都用它
+//   createGpuMeter()            → 计量器：
+//     begin(路)                   这一路开始渲一帧
+//     pause(路) / resume(路)      这一路暂停 / 继续计时（中途的页面质检采样）
+//     end(路)                     这一路这一帧的像素读回完成：计入耗时，renderedFrames 加一
+//     stop()                      停止：每一路正在渲的帧算到此刻，之后的事件一律不记
+//     usage({ final })            → { gpuSeconds, renderedFrames, final }：运行记录 usage 与信封 cost 的形状（秒保留三位小数）；
+//                                   没停时正在渲的帧算到此刻。final 只在渲染器收尾写定稿记录时为 true
+//   frameClock()                → 单调时钟读数（毫秒）
 
 export const frameClock = () => performance.now();
 
 export function createGpuMeter() {
-  let ms = 0, frames = 0;
+  let ms = 0, frames = 0, stopped = false;
+  const open = new Map();   // 路 → { acc, since }：已累计的毫秒，与正在计时的起点（暂停时为 null）
+  const elapsed = (o, at) => o.acc + (o.since === null ? 0 : at - o.since);
   return {
-    add(elapsedMs) {
-      if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return;
-      ms += elapsedMs;
+    begin(lane) { if (!stopped) open.set(lane, { acc: 0, since: frameClock() }); },
+    pause(lane) { const o = open.get(lane); if (!stopped && o && o.since !== null) { o.acc += frameClock() - o.since; o.since = null; } },
+    resume(lane) { const o = open.get(lane); if (!stopped && o && o.since === null) o.since = frameClock(); },
+    end(lane) {
+      const o = open.get(lane);
+      if (stopped || !o) return;
+      ms += elapsed(o, frameClock());
       frames += 1;
+      open.delete(lane);
     },
-    get ms() { return ms; },
-    get frames() { return frames; },
+    stop() {
+      if (stopped) return;
+      const at = frameClock();
+      for (const o of open.values()) ms += elapsed(o, at);
+      open.clear();
+      stopped = true;
+    },
+    usage({ final = false } = {}) {
+      const at = frameClock();
+      let total = ms;
+      for (const o of open.values()) total += elapsed(o, at);
+      return { gpuSeconds: +(total / 1000).toFixed(3), renderedFrames: frames, final };
+    },
   };
 }
-
-export const gpuUsage = meter => ({ gpuSeconds: +(meter.ms / 1000).toFixed(3), renderedFrames: meter.frames });

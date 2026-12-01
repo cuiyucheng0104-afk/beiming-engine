@@ -2,7 +2,9 @@
 // 现有渲染器（engine/render/{still,video}.mjs、mux.sh、native.mjs）在页面报错、缺 ffmpeg、收到 SIGTERM 时会挂住或留下
 // 无头 Chrome / ffmpeg（加固计划 TOOLS-01、CODE-02）；这里在编排层兜住：任何失败路径都先收集整棵子进程树再逐个结束。
 //
-//   exec(cmd, args, { cwd, env, label, timeoutSec, stallSec, logFile, quiet, input, okCodes, sweep }) → Promise<{ code, stdout, stderr, seconds }>
+//   exec(cmd, args, { cwd, env, label, timeoutSec, stallSec, logFile, quiet, input, okCodes, sweep, ipcStop }) → Promise<{ code, stdout, stderr, seconds }>
+//     ipcStop：子进程带 IPC 通道（Node 程序）。要停它时先发 { type: 'stop' }、最多等 STOP_GRACE_MS 让它自己收尾退出
+//     （跨平台；Windows 上没有能让对方收尾的信号），等不到再结束整棵进程树
 //     退出码非 0 → FilmError(1)；命令不存在 → FilmError(3)；超时 / 看门狗 → 结束进程树后 FilmError(124)
 //     子进程的 stdout / stderr 都转给本进程的 stderr（stdout 只留给 --json 信封），同时写进 logFile；quiet 时只收集不转发
 //     sweep（默认 true）：子进程正常退出后再扫一次它的进程组，结束遗留的孙进程（ffprobe 这类一次性查询传 false）
@@ -86,10 +88,26 @@ export async function killTree(pid, { graceMs = 2500 } = {}) {
   return procs.length;
 }
 
+export const STOP_GRACE_MS = 10000;
+// 先请子进程自己停（IPC 停止通知），等它退出；等不到（或没有 IPC 通道）再结束进程树。返回它是不是自己收尾退出的
+async function stopEntry(entry) {
+  const { child } = entry;
+  if (entry.ipcStop && child.connected && child.exitCode === null && child.signalCode === null) {
+    const exited = new Promise(r => child.once('exit', () => r(true)));
+    try { child.send({ type: 'stop' }); } catch { /* 通道已断 */ }
+    if (await Promise.race([exited, new Promise(r => setTimeout(() => r(false), STOP_GRACE_MS).unref())])) {
+      await killTree(child.pid, { graceMs: 1500 });   // 它自己退出了，再扫一遍遗留的子孙
+      return true;
+    }
+  }
+  await killTree(child.pid);
+  return false;
+}
+
 export async function killAll() {
   const list = [...active];
   active.clear();
-  await Promise.all(list.map(a => killTree(a.child.pid)));
+  await Promise.all(list.map(stopEntry));
   return list.length;
 }
 export const activeCount = () => active.size;
@@ -100,7 +118,7 @@ export function isolatedEnv(base, tmpDir) {
 }
 
 export function exec(cmd, args, o = {}) {
-  const { cwd, env = process.env, label = path.basename(cmd), timeoutSec = 0, stallSec = 0, logFile = null, quiet = false, input = null, okCodes = [0], sweep = true } = o;
+  const { cwd, env = process.env, label = path.basename(cmd), timeoutSec = 0, stallSec = 0, logFile = null, quiet = false, input = null, okCodes = [0], sweep = true, ipcStop = false } = o;
   const resolved = which(cmd);
   if (!resolved) {
     return Promise.reject(new FilmError(EXIT.ENV, 'missing-tool', `找不到可执行文件「${cmd}」（${label}）`,
@@ -115,8 +133,8 @@ export function exec(cmd, args, o = {}) {
     if (logFile) { fs.mkdirSync(path.dirname(logFile), { recursive: true }); log = fs.createWriteStream(logFile, { flags: 'a' }); log.write(`$ ${[cmd, ...args].join(' ')}\n`); }
     // Windows 上 .cmd/.bat 需要 shell；其余一律不经 shell（参数里的空格与中文原样传）
     const useShell = WIN && /\.(cmd|bat)$/i.test(resolved);
-    const child = spawn(resolved, args, { cwd, env, detached: !WIN, shell: useShell, windowsHide: true, stdio: [input === null ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
-    const entry = { child, label };
+    const child = spawn(resolved, args, { cwd, env, detached: !WIN, shell: useShell, windowsHide: true, stdio: [input === null ? 'ignore' : 'pipe', 'pipe', 'pipe', ...(ipcStop ? ['ipc'] : [])] });
+    const entry = { child, label, ipcStop };
     active.add(entry);
     let stdout = '', stderr = '', last = Date.now(), done = false, why = null;
     const tail = s => s.length > 400000 ? s.slice(-400000) : s;
@@ -134,7 +152,7 @@ export function exec(cmd, args, o = {}) {
     const stop = reason => {
       if (done || why) return;
       why = reason;
-      killTree(child.pid).catch(() => {});
+      stopEntry(entry).catch(() => {});
     };
     if (timeoutSec > 0) timers.push(setTimeout(() => stop('timeout'), timeoutSec * 1000));
     if (stallSec > 0) timers.push(setInterval(() => { if (Date.now() - last > stallSec * 1000) stop('stall'); }, 1000));

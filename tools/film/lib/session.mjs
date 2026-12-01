@@ -24,6 +24,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
 import { pathToFileURL } from 'node:url';
 import { EXIT, FilmError, asFilmError } from './exit.mjs';
 import { ROOT, rel, gitInfo, toolVersions, findPython, hashTree, hashJson, fileHash, sha256File } from './repo.mjs';
@@ -50,19 +51,31 @@ export function onInterrupt(fn) { cleanups.add(fn); return () => cleanups.delete
 
 // 收到中断：结束子进程树、还原旧位置、写 run.json、放锁，再按附录 C2 输出信封（--json 时 stdout 仍只有一个对象），以 130 / 143 退出。
 // 收到信号之后，正在跑的子命令再怎么结束（子进程被杀而抛错）都不再输出结果：唯一的信封由这里写（tools/film/cli.mjs 用 wasSignalled 判断）。
-// 信封里带到这一刻为止已花的显卡秒（data.cost）。收尾期间挡下别处的退出（例如浏览器启动器默认的信号处理会自己以 130 退出），
-// 等信封写完再退；收尾有时限：STOP_DEADLINE_MS 到点仍然退出，那时信封没写出来，调用方据此知道用量没拿到。
-// 第二次中断立即退出（不再等清理）。
+// 信封里带到停止那一刻为止已花的显卡秒（data.cost，只有登记了计量的命令带，见 METERED_COMMANDS）。
+// 收尾期间挡下别处的退出（例如浏览器启动器默认的信号处理会自己以 130 退出），等信封写完再退。
+// 收尾有时限 STOP_DEADLINE_MS：发信封前按单调时钟复查，过了截止就不发信封直接退出；另有一个独立线程的看门狗，
+// 主线程卡在同步操作上（定时器排不上）时到点照样结束本进程，那种情况同样没有信封、不带用量。
+// 第二次中断立即退出（不再等清理）。不能发信号的场合（Windows）用 IPC 消息 { type: 'stop' } 通知，按 SIGTERM 处理。
 export const STOP_DEADLINE_MS = 30000;
+const WATCHDOG_SLACK_MS = 1000;
 export const wasSignalled = () => signalled;
 const realExit = process.exit.bind(process);
+function startWatchdog(ms) {
+  try {
+    // 独立线程里的定时器不受主线程阻塞影响；到点按进程号结束本进程（就是本进程，号不会是别人的）
+    const w = new Worker(`setTimeout(() => process.kill(${process.pid}, 'SIGKILL'), ${ms});`, { eval: true });
+    w.unref();
+  } catch { /* 起不来就只剩主线程的定时器 */ }
+}
 function onSignal(sig) {
   const code = sig === 'SIGINT' ? EXIT.SIGINT : sig === 'SIGTERM' ? EXIT.SIGTERM : 129;
   if (signalled) { realExit(code); }
   signalled = true;
+  const t0 = performance.now();
   process.exit = () => {};   // 停止期间别处的退出一律挡下；只有下面的 realExit 真正退出
   process.stderr.write(`\n收到 ${sig}：结束子进程、还原旧位置、写 run.json 后退出……\n`);
   setTimeout(() => realExit(code), STOP_DEADLINE_MS);   // 不 unref：收尾卡在没有句柄的等待上时，也由它按退出码结束
+  startWatchdog(STOP_DEADLINE_MS + WATCHDOG_SLACK_MS);
   const ctx = current;
   const err = new FilmError(code === 129 ? EXIT.SIGTERM : code, 'interrupted', `收到 ${sig}，已中断并清理`, '原因排除后重跑；输入没变的步骤会复用缓存');
   const argv = process.argv.slice(2);
@@ -70,10 +83,13 @@ function onSignal(sig) {
     .catch(() => {})
     .finally(() => {
       for (const fn of cleanups) { try { fn(); } catch { /* 尽力而为 */ } }
+      // 收尾里的同步操作可能把定时器拖过截止：过了就不发信封（不带过时的用量），直接退出
+      if (performance.now() - t0 > STOP_DEADLINE_MS) return realExit(code);
       const outputs = ctx ? [...ctx.outputs] : [];
       const runJson = ctx ? rel(path.join(ctx.run.dir, 'run.json')) : null;
       if (runJson && fs.existsSync(path.join(ROOT, runJson))) outputs.push({ path: runJson, sha256: sha256File(path.join(ROOT, runJson)), kind: 'run-json' });
       const env = envelope({ command: argv[0] && !argv[0].startsWith('-') ? `film ${argv[0]}` : 'film', exitCode: code, error: err, outputs, runJson, warnings: ctx?.warnings || [], data: ctx?.usage ? { cost: ctx.usage } : null });
+      if (performance.now() - t0 > STOP_DEADLINE_MS) return realExit(code);
       emit(env, { json: argv.includes('--json') });
       // 管道上的 stdout 在 macOS 是异步写：等信封写完再退出（最多 1 秒）
       const bye = () => realExit(code);
@@ -84,6 +100,10 @@ function onSignal(sig) {
 
 export function installSignals() {
   for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(s, onSignal);
+  if (process.send) {
+    process.on('message', m => { if (m?.type === 'stop') onSignal('SIGTERM'); });
+    process.channel?.unref();   // IPC 通道不让进程在正常结束后挂着
+  }
 }
 
 // ANGLE 的渲染器字符串（或离屏出片记的「Dawn WebGPU（离屏）：适配器」）→ { device, backend }
@@ -447,17 +467,25 @@ async function selfValidate(ctx, body) {
   }
 }
 
+// 接了逐帧显卡秒计量的命令，全仓库只在这里登记：登记了的命令才在信封里报 data.cost（含确认一帧都没渲时的 0），
+// 没登记的命令一律不带（经远程工具派发时据此标为用量不完整、进待补账）。
+export const METERED_COMMANDS = Object.freeze({
+  build: '页面型路线（A、C）出片：逐帧渲染器 engine/render/video.mjs 计量',
+  animatic: '页面型路线（A、C）预演：同上',
+});
+export const meteredCommand = ctx => Object.hasOwn(METERED_COMMANDS, ctx.command) &&
+  (ctx.film?.route === 'a' || ctx.film?.route === 'c') && ctx.opts?.renderer !== 'offscreen';
+
 // 这一轮实际花的显卡秒（口径见 engine/render/lib/usage.mjs）→ 信封 data.cost 的形状 { gpuSeconds, renderedFrames }；量不到时为 null。
-// 只有页面型路线（A、C）的逐帧渲染器量了：没走到逐帧渲染是 0；逐帧渲染整步复用缓存是 0；渲染器的运行记录里没有 usage（被强杀等）是 null。
+// 没登记计量的命令是 null；登记了的：没走到逐帧渲染、整步复用缓存是 0；渲染器的运行记录没有定稿（被强杀等）是 null。
 export function renderUsage(ctx) {
-  if (ctx.film?.route !== 'a' && ctx.film?.route !== 'c') return null;
+  if (!meteredCommand(ctx)) return null;
   const u = ctx.renderUsage;
-  if (!u) return { gpuSeconds: 0, renderedFrames: 0 };
-  if (u.reused) return { gpuSeconds: 0, renderedFrames: 0 };
-  if (!u.record) return null;
+  if (!u || u.reused) return { gpuSeconds: 0, renderedFrames: 0 };   // 确认一帧都没渲（没走到逐帧渲染、整步复用缓存）
   let usage;
   try { usage = JSON.parse(fs.readFileSync(u.record, 'utf8')).usage; } catch { return null; }
-  return usage && Number.isFinite(usage.gpuSeconds) && Number.isSafeInteger(usage.renderedFrames) ? { gpuSeconds: usage.gpuSeconds, renderedFrames: usage.renderedFrames } : null;
+  // 只认渲染器收尾时写的定稿（usage.final）；停止时的快照、被强杀没写完的都不算
+  return usage?.final === true && Number.isFinite(usage.gpuSeconds) && Number.isSafeInteger(usage.renderedFrames) ? { gpuSeconds: usage.gpuSeconds, renderedFrames: usage.renderedFrames } : null;
 }
 
 // 结束一次运行：无论成败都走这里

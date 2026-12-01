@@ -58,7 +58,7 @@ export function makeTransport(m) {
       describe: () => `本机目录 ${m.root}`,
       exec: (argv, opts = {}) => spawnCollect(argv[0] === 'node' ? process.execPath : argv[0], argv.slice(1), opts),
       put: async (l, r) => { fs.mkdirSync(path.dirname(r), { recursive: true }); fs.copyFileSync(l, r); },
-      get: async (r, l) => { fs.mkdirSync(path.dirname(l), { recursive: true }); fs.copyFileSync(r, l); },
+      get: async (r, l) => { fs.mkdirSync(path.dirname(l), { recursive: true }); await fs.promises.copyFile(r, l); },
     };
   }
   const base = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=30', ...m.sshOptions];

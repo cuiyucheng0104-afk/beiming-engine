@@ -572,7 +572,7 @@ function subscribeFatal(failed, onFatal) {
  */
 export async function captureGpuFrame(film, t, {
   w, h, format = 'yuv420', quality = 95, samples = 1, shutter = 0.5, fps = 24, dur = Infinity,
-  timeoutMs = 60000, settle = 'none', where = `t=${t}`, signal, afterFirstSample, lock = null,
+  timeoutMs = 60000, settle = 'none', where = `t=${t}`, signal, afterFirstSample, lock = null, onReadback = null,
 } = {}) {
   film.check();
   if (signal?.aborted) throw signal.reason;
@@ -610,6 +610,7 @@ export async function captureGpuFrame(film, t, {
       args.phase = 'remaining';
     }
     res = await Promise.race([film.page.evaluate(browserCaptureStep, args), guard]);
+    onReadback?.();   // 像素已读回主机内存（之后的检查与解码不算显卡秒）
   } catch (e) {
     if (signal?.aborted) throw signal.reason;
     film.check();

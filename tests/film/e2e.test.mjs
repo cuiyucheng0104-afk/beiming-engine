@@ -234,8 +234,6 @@ test('中断：渲染中收到 SIGINT 退出码 130，run.json 记 interrupted�
   assert.equal(code, 130, err.slice(-1500));
   const env1 = JSON.parse(out);
   assert.equal(env1.exitCode, 130);
-  // 中断的信封带到那一刻为止已花的显卡秒
-  assert.ok(Number.isFinite(env1.data?.cost?.gpuSeconds) && Number.isSafeInteger(env1.data.cost.renderedFrames), JSON.stringify(env1.data));
   assert.equal(env1.error.code, 'signal.sigint');
   const run = readRun(env1.runJson);
   assert.equal(run.outcome, 'interrupted');
@@ -245,6 +243,64 @@ test('中断：渲染中收到 SIGINT 退出码 130，run.json 记 interrupted�
   const ps = spawnSync('ps', ['-A', '-o', 'command'], { encoding: 'utf8' }).stdout || '';
   assert.deepEqual(ps.split('\n').filter(l => l.includes(fs.realpathSync(runDir)) || l.includes(runDir)), [], '还有进程在用这次的运行目录');
   assert.deepEqual(fs.readdirSync(tmp), []);
+});
+
+// 受控慢帧：测试作品的 render(t) 每帧先在页面里忙等 --query slow=<毫秒>（只改临时作品，不碰模版）
+function slowWork() {
+  const w = makeWork('c');
+  works.push(w);
+  const main = path.join(w.dir, 'main.js');
+  const src = fs.readFileSync(main, 'utf8');
+  assert.ok(src.includes('window.render = render;'));
+  fs.writeFileSync(main, src.replace('window.render = render;', "const SLOW = Number(new URLSearchParams(location.search).get('slow') || 0);\nwindow.render = t => { const end = performance.now() + SLOW; while (performance.now() < end); return render(t); };"));
+  return w;
+}
+const SLOW_MS = 1000;
+const slowArgs = w => ['build', w.rel, '--no-qa', '--no-cache', '--workers', '1', '--query', `slow=${SLOW_MS}`, '--json'];
+// 一路、每帧至少 SLOW_MS：已完成的帧每帧至少 1 秒（另有每帧几十毫秒的截图开销，按 20% 放宽）；正在渲的那一帧计到停止那一刻，不到一帧
+function assertSlowCost(cost, how) {
+  assert.ok(cost, `${how}：信封没带显卡秒`);
+  assert.ok(cost.renderedFrames >= 1, `${how}：${JSON.stringify(cost)}`);
+  const beyond = cost.gpuSeconds - cost.renderedFrames * SLOW_MS / 1000;
+  assert.ok(beyond >= 0 && beyond < cost.renderedFrames * 0.2 + SLOW_MS / 1000 + 0.6, `${how}：已完成帧与正在渲的帧应都计入：${JSON.stringify(cost)}`);
+}
+async function startSlow(w, tmp, { ipc = false } = {}) {
+  const child = spawn(process.execPath, [CLI, ...slowArgs(w)], { cwd: ROOT, env: { ...process.env, ...env(tmp) }, stdio: ['ignore', 'pipe', 'pipe', ...(ipc ? ['ipc'] : [])] });
+  let out = '', err = '';
+  child.stdout.on('data', b => { out += b; });
+  const closed = new Promise(r => child.on('close', c => r(c)));
+  const started = new Promise(resolve => child.stderr.on('data', b => { err += b; if (/▶ 逐帧渲染/.test(err)) resolve('started'); }));
+  let guard;
+  const first = await Promise.race([started, closed.then(() => 'exited'), new Promise(r => { guard = setTimeout(() => r('timeout'), 120000); })]);
+  clearTimeout(guard);
+  assert.equal(first, 'started', `渲染开始前命令就退出了：${err.slice(-1500)}`);
+  await new Promise(r => setTimeout(r, 6500));   // 页面就绪之后至少渲完几帧
+  return { child, closed, io: () => ({ out, err }) };
+}
+
+test('中断（SIGINT）与受控慢帧：信封带到停止那一刻的显卡秒，已完成帧每帧至少 1 秒、正在渲的帧计入', { skip: skip || (process.platform === 'win32' && 'Windows 没有 SIGINT 的等价发送方式，见下一条 IPC 停止通知'), timeout: 300000 }, async () => {
+  const w = slowWork();
+  const s = await startSlow(w, sysTmp());
+  s.child.kill('SIGINT');
+  assert.equal(await s.closed, 130, s.io().err.slice(-1500));
+  assertSlowCost(JSON.parse(s.io().out).data?.cost, 'SIGINT');
+});
+
+test('停止通知（IPC，Windows 上的取消办法）与受控慢帧：以 143 退出，信封带到停止那一刻的显卡秒', { skip, timeout: 300000 }, async () => {
+  const w = slowWork();
+  const s = await startSlow(w, sysTmp(), { ipc: true });
+  s.child.send({ type: 'stop' });
+  assert.equal(await s.closed, 143, s.io().err.slice(-1500));
+  const e = JSON.parse(s.io().out);
+  assert.equal(e.error.code, 'signal.sigterm');
+  assertSlowCost(e.data?.cost, 'IPC 停止');
+});
+
+test('单步超时（--timeout）与受控慢帧：以 124 退出，信封带到超时停下那一刻的显卡秒', { skip, timeout: 300000 }, () => {
+  const w = slowWork();
+  const r = runCli([...slowArgs(w).filter(a => a !== '--json'), '--timeout', '25', '--json'], { env: env(sysTmp()), stubQa: false });
+  assert.equal(r.code, 124, r.stderr.slice(-1500));
+  assertSlowCost(r.json?.data?.cost, '超时');
 });
 
 test('仓库卫生：端到端跑完，除了测试作品自己，工作区没有多出任何改动', { skip }, () => {

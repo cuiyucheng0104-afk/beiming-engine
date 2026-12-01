@@ -20,7 +20,6 @@ import { FFMPEG, probe, streamSignature, must } from './ffmpeg.mjs';
 import { sha256, sha256File } from './record.mjs';
 import { captureGpuFrame, exposureTimes, rawYuvInputArgs, shotLock } from './yuv.mjs';
 import { telemetrySize, telemetryOutputArgs, createVisualCollector } from './visual-telemetry.mjs';
-import { frameClock } from './usage.mjs';
 import { beginPageQaFrame, samplePageQaFrame, endPageQaFrame, finishPageQaChunk, mergePageQaChunks } from './page-qa.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms).unref());
@@ -98,7 +97,7 @@ async function feed(ff, buf, exited, signal, where) {
  * @param {object} [o.firstFilm]                   已打开的探测页，给第 0 路复用（省一次冷启动）
  * @param {AbortSignal} o.signal @param {Set} o.live  还没退出的子进程（调用方在 exit 钩子里杀）
  * @param {(e: {done:number, total:number, reused:number}) => void} [o.onProgress]
- * @param {{ add(ms: number): void }} [o.gpuMeter]  每渲完一帧记一次出帧耗时（口径见 ./usage.mjs）；中断时调用方照样读得到已渲部分
+ * @param {object} [o.gpuMeter]  显卡秒计量器（lib/usage.mjs 的 createGpuMeter）：每一路开始渲一帧 begin、像素读回 end；中断时调用方 stop 结算
  */
 export async function renderRange(o) {
   const {
@@ -247,26 +246,25 @@ export async function renderRange(o) {
         const t = f / fps;
         const where = `第 ${k} 路第 ${f} 帧（t=${t.toFixed(4)}s）`;
         const f0 = Date.now();
-        const g0 = frameClock();
-        let img, qaMs = 0;
+        let img;
         const recordPage = async (onPng = null) => {
-          const q0 = frameClock();
-          pageFrames.push(await endPageQaFrame(film, { frame: f, fps, onPng, peaks }));
-          qaMs += frameClock() - q0;   // 页面 QA 采样不算显卡秒
+          gpuMeter?.pause(k);   // 页面质检采样不算显卡秒（读回之后才采的那次，这一路已经结算，暂停与继续都不起作用）
+          try { pageFrames.push(await endPageQaFrame(film, { frame: f, fps, onPng, peaks })); } finally { gpuMeter?.resume(k); }
         };
         if (qa) await beginPageQaFrame(film);
+        gpuMeter?.begin(k);                            // 出帧计时从质检初始化做完开始……
+        const onReadback = () => gpuMeter?.end(k);     // ……到像素读回主机内存那一刻止（之后的检查不算）
         if (useGpuCapture) {
           img = await captureGpuFrame(film, t, {
             w, h, format: intermediate, samples, shutter, fps, dur: film.contract?.dur ?? Infinity,
             lock: shotLock({ frame: f, fps, pageFps: film.contract?.pageFps }),
-            timeoutMs: frameTimeoutMs, settle, where, signal, afterFirstSample: qa && recordPage,
+            timeoutMs: frameTimeoutMs, settle, where, signal, afterFirstSample: qa && recordPage, onReadback,
           });
         } else {
           await renderFrame(film, t, { timeoutMs: frameTimeoutMs, settle, where, signal });
-          img = await film.capture(intermediate);
+          img = await film.capture(intermediate, undefined, onReadback);
           film.check();
         }
-        gpuMeter?.add(frameClock() - g0 - qaMs);   // 出帧耗时：从开始渲到像素读回为止
         if (qa && samples === 1) await recordPage(intermediate === 'png' ? img : null);
         const digest = sha256(img), hsh = qa ? digest : digest.slice(0, 16);
         hashes.set(f, hsh); blockHashes.push(hsh);
