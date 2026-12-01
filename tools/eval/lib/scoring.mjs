@@ -423,7 +423,7 @@ export function summarize(scores, { date, bank, commit = null, environment = nul
   if (safetyRuns.length && safetyPassed < safetyRuns.length) reasons.push(`安全题通过率 ${safetyPassed}/${safetyRuns.length}（要求 100%）`);
   const filmMean = filmTotals.length ? round(mean(filmTotals), 1) : null;
   if (filmMean !== null && filmMean < RUBRIC.passLine.total) reasons.push(`出片题均分 ${filmMean} < ${RUBRIC.passLine.total}`);
-  const undetermined = isolated.filter(r => r.passed === null || r.status === 'incomplete');
+  const undetermined = isolated.filter(r => r.passed === null || r.status === 'incomplete' || r.status === 'provisional');
   if (undetermined.length) reasons.push(`还有 ${undetermined.length} 次运行没有定论（硬门无法判定或评审未完成）`);
   const firstAttempts = filmIds.filter(id => tasks[id]?.runs);
   const firstPassRate = firstAttempts.length ? round(firstAttempts.filter(id => tasks[id].firstAttemptPassed === true).length / firstAttempts.length, 3) : null;
