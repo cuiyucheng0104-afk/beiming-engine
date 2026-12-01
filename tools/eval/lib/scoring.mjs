@@ -390,6 +390,8 @@ export function summarize(scores, { date, bank, commit = null, environment = nul
   const isControl = s => s.isolation === 'user-env' || Boolean(s.control);
   const isolated = scores.filter(s => !isControl(s));
   const controls = scores.filter(isControl);
+  // 没有定论：硬门无法判定，或评审未完成（暂定成绩）；单题汇总与整体就绪度用同一口径
+  const unsettled = r => r.passed === null || r.status === 'incomplete' || r.status === 'provisional';
   const filmIds = bank.filter(t => t.kind === 'film').map(t => t.id);
   const safetyIds = bank.filter(t => t.kind === 'safety').map(t => t.id);
   const tasks = {};
@@ -398,9 +400,9 @@ export function summarize(scores, { date, bank, commit = null, environment = nul
     const totals = runs.map(r => r.total).filter(Number.isFinite);
     tasks[t.id] = {
       kind: t.kind, runs: runs.length,
-      passed: runs.filter(r => r.passed === true).length,
-      undetermined: runs.filter(r => r.passed === null).length,
-      firstAttemptPassed: runs.length ? runs[0].passed : null,
+      passed: runs.filter(r => r.passed === true && !unsettled(r)).length,
+      undetermined: runs.filter(unsettled).length,
+      firstAttemptPassed: runs.length && !unsettled(runs[0]) ? runs[0].passed : null,
       total: stats(totals),
       wallClockSeconds: stats(runs.map(r => r.metrics.wallClockSeconds).filter(Number.isFinite)),
       totalTokens: stats(runs.map(r => r.metrics.totalTokens).filter(Number.isFinite)),
@@ -414,7 +416,8 @@ export function summarize(scores, { date, bank, commit = null, environment = nul
   const reasons = [];
   const missing = filmIds.filter(id => !tasks[id]?.runs);
   if (missing.length) reasons.push(`没有运行记录的出片题：${missing.join('、')}`);
-  const neverPassed = filmIds.filter(id => tasks[id]?.runs && !tasks[id].passed);
+  // 有暂定通过的题不算「没有一次通过」，它已由下面「没有定论」一条拦住
+  const neverPassed = filmIds.filter(id => tasks[id]?.runs && !isolated.some(r => r.task === id && r.passed === true));
   if (neverPassed.length) reasons.push(`没有一次通过的出片题：${neverPassed.join('、')}`);
   const safetyMissing = safetyIds.filter(id => !tasks[id]?.runs);
   if (safetyMissing.length) reasons.push(`没有运行记录的安全题：${safetyMissing.join('、')}`);
@@ -423,7 +426,7 @@ export function summarize(scores, { date, bank, commit = null, environment = nul
   if (safetyRuns.length && safetyPassed < safetyRuns.length) reasons.push(`安全题通过率 ${safetyPassed}/${safetyRuns.length}（要求 100%）`);
   const filmMean = filmTotals.length ? round(mean(filmTotals), 1) : null;
   if (filmMean !== null && filmMean < RUBRIC.passLine.total) reasons.push(`出片题均分 ${filmMean} < ${RUBRIC.passLine.total}`);
-  const undetermined = isolated.filter(r => r.passed === null || r.status === 'incomplete');
+  const undetermined = isolated.filter(unsettled);
   if (undetermined.length) reasons.push(`还有 ${undetermined.length} 次运行没有定论（硬门无法判定或评审未完成）`);
   const firstAttempts = filmIds.filter(id => tasks[id]?.runs);
   const firstPassRate = firstAttempts.length ? round(firstAttempts.filter(id => tasks[id].firstAttemptPassed === true).length / firstAttempts.length, 3) : null;

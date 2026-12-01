@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const WAIVER_DIR = 'docs/quality/waivers';
-const AGENT = /^(agent|ai|claude|assistant|bot|gpt|codex|代理|助手|智能体|机器人)\b/i;
+const AGENT = /^(?:(?:agent|ai|claude|assistant|bot|gpt|codex)(?![a-z])|代理|助手|智能体|机器人)/i;
 
 export function validateWaiver(w) {
   const probs = [];

@@ -1,8 +1,8 @@
 // 北冥仓库 · 交付档位读取：优先读 engine/production/profiles.json（附录 C7，作品描述包维护，校验在 engine/production/film.js）；
 // 该文件还没落地或读不出可用档位时，用这里按 D07 抄下的兜底表（只含画幅、帧率与响度目标，编码细节以 profiles.json 为准）。
 //   loadProfiles(root) → { source, defaultId, profiles: Map<id, {id, label, width, height, fps, targetLUFS, truePeakDbTP, reserved?}>, warnings[] }
-// profiles.json 的正式写法（作品描述包）：{ default, profiles: { id: { label, video: { width, height, fps }, audio: { loudness: { integratedLUFS }, truePeakMaxDbTP } } } }；
-// 也容忍几种扁平写法：{ profiles: [{id, …}] }、顶层 {id: {…}}；画幅取 width/height、size: [w, h] 或 resolution: "WxH"，帧率取 fps 或 frameRate。
+// profiles.json 的正式写法（与 engine/render/lib/qa-profiles.mjs 一致）：{ default, profiles: { id: { label, video: { width, height, fps }, audio: { loudness: { integrated, tolerance, truePeak } } } } }；
+// 兼容早期草案（integratedLUFS / truePeakMaxDbTP）与几种扁平写法：{ profiles: [{id, …}] }、顶层 {id: {…}}；画幅取 width/height、size: [w, h] 或 resolution: "WxH"，帧率取 fps 或 frameRate。
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -25,6 +25,7 @@ export const FALLBACK_PROFILES = Object.freeze({
 });
 
 const num = v => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const pickNum = (...vs) => vs.find(v => typeof v === 'number' && Number.isFinite(v)) ?? null;
 const obj = v => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
 
 function normalize(id, p) {
@@ -43,8 +44,14 @@ function normalize(id, p) {
     id,
     label: typeof p.label === 'string' ? p.label : id,
     width: w, height: h, fps,
-    targetLUFS: num(loud.integratedLUFS) ?? num(p.targetLUFS) ?? num(p.integratedLUFS) ?? num(flatLoud.integrated) ?? num(flatLoud.targetLUFS) ?? null,
-    truePeakDbTP: num(a.truePeakMaxDbTP) ?? num(p.truePeakDbTP) ?? num(p.truePeak) ?? num(flatLoud.truePeak) ?? null,
+    targetLUFS: pickNum(
+      loud.integrated, loud.target, a.targetLUFS, a.integratedLufs, a.lufs, p.targetLUFS,
+      loud.integratedLUFS, p.integratedLUFS, flatLoud.integrated, flatLoud.targetLUFS,
+    ),
+    truePeakDbTP: pickNum(
+      loud.truePeak, a.truePeakDbTP, a.truePeakMaxDbtp, a.truePeak, p.truePeakDbTP,
+      a.truePeakMaxDbTP, p.truePeak, flatLoud.truePeak,
+    ),
     ...(RESERVED_PROFILES[id] || p.reserved ? { reserved: String(RESERVED_PROFILES[id] ?? p.reserved) } : {}),
   };
 }

@@ -349,19 +349,36 @@ export function checkFonts(root, spec) {
   return out;
 }
 
-export function checkSh(spec, root, env = process.env) {
-  const sh = findSh({ env });
+export function checkSh(spec, root, env = process.env, shOpts = {}) {
+  const sh = findSh({ env, ...shOpts });
   const present = spec.shEntrypoints.filter(p => fs.existsSync(path.join(root, p.path)));
-  const onPath = sh.source === 'PATH';
-  const status = !present.length ? 'pass' : !sh.path ? 'fail' : onPath || sh.source === 'BEIMING_SH' ? 'pass' : 'warn';
-  return mk('shell.sh', 'POSIX sh（过渡期：出片封装仍要用）', {
+  const status = !present.length ? 'pass' : !sh.path ? 'fail' : 'pass';
+  return mk('shell.sh', 'POSIX sh（兼容壳与 .sh 声音脚本用）', {
     status, found: sh.path ? `${sh.path}（${sh.source}）` : `没有 sh：${sh.tried.join('；')}`,
-    expected: present.length ? `仍在用的 sh 入口：${present.map(p => p.path).join('、')}` : '已无 sh 入口',
-    fix: !sh.path ? shFix() : status === 'warn' ? `PATH 里没有 sh：直接调用 sh 的入口（${present.filter(p => p.spawnedBy?.length).flatMap(p => p.spawnedBy).join('、') || '各 sh 入口'}）在它们改成 Node 之前仍要它在 PATH 里，当前窗口执行 $env:Path += ';${path.win32.dirname(sh.path)}'` : null,
-    detail: present.length ? `这些 sh 入口改成 Node 实现后（见 docs/ENVIRONMENT.md「sh 入口盘点」），这一项不再必需` : null,
+    expected: present.length ? `保留的 sh 兼容壳：${present.map(p => p.path).join('、')}` : '已无 sh 入口',
+    fix: !sh.path ? shFix(shOpts.platform) : null,
+    detail: present.length ? '常规出片封装（engine/render/lib/mux.mjs）与声音重建（audio/build.py）已默认走 Node / Python，不要求把 Git\\bin 加进 PATH；仅直接调用 .sh 兼容壳或 .sh 声音脚本时需要 sh（见 docs/ENVIRONMENT.md「sh 入口盘点」）' : null,
     data: { sh: sh.path, source: sh.source || null, entrypoints: present.map(p => p.path) },
   });
 }
+
+const commonPrefixLen = (a, b) => {
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  return i;
+};
+
+const editDist = (a, b) => {
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    prev = cur;
+  }
+  return prev[b.length];
+};
 
 export function checkEnvVars(spec, env = process.env) {
   const known = new Map(spec.envVars.map(v => [v.name, v]));
@@ -371,7 +388,10 @@ export function checkEnvVars(spec, env = process.env) {
     if (known.has(k)) set.push(`${k}=${mask}`);
     else if (spec.envPrefixes.some(p => k.startsWith(p))) unknown.push(k);
   }
-  const near = k => [...known.keys()].filter(n => n !== k && (n.startsWith(k.slice(0, 8)) || k.startsWith(n.slice(0, 8)))).slice(0, 2);
+  const near = k => [...known.keys()]
+    .filter(n => n !== k && (n.startsWith(k.slice(0, 8)) || k.startsWith(n.slice(0, 8))))
+    .sort((a, b) => (commonPrefixLen(b, k) - commonPrefixLen(a, k)) || (editDist(a, k) - editDist(b, k)))
+    .slice(0, 2);
   return mk('env.vars', '生效的环境变量', { status: unknown.length ? 'warn' : 'info', required: false,
     found: set.length ? set.join('；') : '没有设置任何仓库相关变量（全部用默认值）',
     fix: unknown.length ? `检查是否拼错：${unknown.map(k => `${k}${near(k).length ? `（是不是 ${near(k).join(' / ')}？）` : ''}`).join('；')}` : null,

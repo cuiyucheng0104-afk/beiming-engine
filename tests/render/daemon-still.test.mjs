@@ -669,3 +669,100 @@ setTimeout(() => { window.READY = true; }, 2500);
     m.cleanup();
   }
 });
+
+test('still --daemon 向常驻守护进程透传环境变量与生效的就绪/单帧超时', { timeout: 60000 }, async () => {
+  const m = miniRepo(null, 'envtimeout');
+  mkdirSync(m.film, { recursive: true });
+  writeFileSync(join(m.film, 'index.html'), '<!doctype html><script>window.DUR=1;window.FPS=24;window.READY=true;window.render=()=>{};</script>');
+  const stateFile = join(m.base, 'env-timeout-state.json');
+
+  const runAsync = (nodeArgs, envOverrides = {}) => new Promise(resolve => {
+    const env = { ...process.env, BEIMING_GPU: 'software-ok' };
+    delete env.BEIMING_READY_TIMEOUT;
+    delete env.BEIMING_FRAME_TIMEOUT;
+    Object.assign(env, envOverrides);
+    const p = spawn(process.execPath, nodeArgs, {
+      cwd: m.repo,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '';
+    p.stdout.on('data', d => { stdout += d; });
+    p.stderr.on('data', d => { stderr += d; });
+    p.on('exit', status => resolve({ status, stdout, stderr }));
+  });
+
+  const token = 'mock-token-env-timeout';
+  const bodies = [];
+  const server = http.createServer((req, res) => {
+    const reply = obj => {
+      const b = Buffer.from(JSON.stringify(obj), 'utf8');
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': b.length });
+      res.end(b);
+    };
+    if (req.url === '/status') return reply({ ok: true, pid: process.pid, protocol: CAPTURE_PROTOCOL, renders: bodies.length, idleSeconds: 0 });
+    const chunks = [];
+    req.on('data', d => chunks.push(d));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      bodies.push(body);
+      const base = {
+        ok: true,
+        reloaded: false,
+        info: { renderer: 'Mock GPU', angle: 'metal', software: false, browserVersion: 'mock' },
+        contract: { dur: 1, pageFps: 24, texts: false, ev: null, timeline: false, version: 1 },
+        warnings: [],
+      };
+      if (body.probeOnly) return reply(base);
+      return reply({ ...base, imgB64: TINY_PNG_B64, textsRaw: null });
+    });
+  });
+
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  writeFileSync(stateFile, JSON.stringify({ pid: process.pid, port: server.address().port, token }));
+
+  try {
+    // 场景 1：仅通过环境变量放宽超时时，/render 请求体也必须携带 220000ms 与 210000ms，不能留空让已运行守护进程回退到默认 180s/60s
+    const r1 = await runAsync([
+      m.script('still.mjs'), m.film,
+      '--frame', '0', '--size', '64x64',
+      '--daemon', '--daemon-state', stateFile, '--out', join(m.base, 'out-env'), '--json',
+    ], { BEIMING_READY_TIMEOUT: '220', BEIMING_FRAME_TIMEOUT: '210' });
+    assert.equal(r1.status, 0, r1.stdout + r1.stderr);
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[0].readyTimeoutMs, 220000, '探针请求应透传 BEIMING_READY_TIMEOUT=220');
+    assert.equal(bodies[0].frameTimeoutMs, 210000, '探针请求应透传 BEIMING_FRAME_TIMEOUT=210');
+    assert.equal(bodies[1].readyTimeoutMs, 220000, '渲染请求应透传 BEIMING_READY_TIMEOUT=220');
+    assert.equal(bodies[1].frameTimeoutMs, 210000, '渲染请求应透传 BEIMING_FRAME_TIMEOUT=210');
+
+    // 场景 2：命令行显式参数优先于环境变量
+    const r2 = await runAsync([
+      m.script('still.mjs'), m.film,
+      '--frame', '0', '--size', '64x64',
+      '--ready-timeout', '240', '--frame-timeout', '70',
+      '--daemon', '--daemon-state', stateFile, '--out', join(m.base, 'out-cli'), '--json',
+    ], { BEIMING_READY_TIMEOUT: '220', BEIMING_FRAME_TIMEOUT: '210' });
+    assert.equal(r2.status, 0, r2.stdout + r2.stderr);
+    assert.equal(bodies.length, 4);
+    assert.equal(bodies[2].readyTimeoutMs, 240000);
+    assert.equal(bodies[2].frameTimeoutMs, 70000);
+    assert.equal(bodies[3].readyTimeoutMs, 240000);
+    assert.equal(bodies[3].frameTimeoutMs, 70000);
+
+    // 场景 3：均未设置时透传客户端默认超时（180000ms / 60000ms），与直出行为一致
+    const r3 = await runAsync([
+      m.script('still.mjs'), m.film,
+      '--frame', '0', '--size', '64x64',
+      '--daemon', '--daemon-state', stateFile, '--out', join(m.base, 'out-def'), '--json',
+    ]);
+    assert.equal(r3.status, 0, r3.stdout + r3.stderr);
+    assert.equal(bodies.length, 6);
+    assert.equal(bodies[4].readyTimeoutMs, 180000);
+    assert.equal(bodies[4].frameTimeoutMs, 60000);
+    assert.equal(bodies[5].readyTimeoutMs, 180000);
+    assert.equal(bodies[5].frameTimeoutMs, 60000);
+  } finally {
+    await new Promise(r => server.close(r));
+    m.cleanup();
+  }
+});

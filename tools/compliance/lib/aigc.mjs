@@ -24,8 +24,8 @@ const FIELD_ORDER = ['Label', 'ContentProducer', 'ProduceID', 'ReservedCode1', '
 // kinds：['visual','voice','music'] 中的若干；tools：生成工具清单（写进人读说明，便于追溯）
 export function implicitLabel({ producer, produceId, label = '1', kinds = ['visual'], tools = [] } = {}) {
   if (!producer || !produceId) throw new Error('implicitLabel 需要 producer（制作方）与 produceId（作品 id 与运行 id）');
-  if (!LABELS[label]) throw new Error(`Label 只能是 1 / 2 / 3，收到 ${label}`);
-  const bad = kinds.filter(k => !EXPLICIT[k]);
+  if (!Object.hasOwn(LABELS, label)) throw new Error(`Label 只能是 1 / 2 / 3，收到 ${label}`);
+  const bad = kinds.filter(k => !Object.hasOwn(EXPLICIT, k));
   if (!kinds.length || bad.length) throw new Error(`kinds 只能取 ${Object.keys(EXPLICIT).join(' / ')}，收到 ${kinds.join(',') || '空'}`);
   const fields = { Label: String(label), ContentProducer: producer, ProduceID: produceId, ReservedCode1: '', ContentPropagator: '', PropagateID: '', ReservedCode2: '' };
   const statement = kinds.map(k => EXPLICIT[k]).join('；') + (tools.length ? `（生成工具：${tools.join('、')}）` : '');
@@ -52,7 +52,8 @@ export function parseImplicitLabel(comment) {
   let fields;
   try { fields = JSON.parse(comment.slice(at + 4, end + 1)); } catch (e) { return { ok: false, label: null, fields: null, statement: '', problems: [`AIGC{…} 不是合法 JSON：${e.message}`] }; }
   const label = fields && typeof fields.Label === 'string' ? fields.Label : null;
-  if (!LABELS[label]) problems.push(`Label 应为 "1"、"2" 或 "3"，现在是 ${JSON.stringify(fields && fields.Label)}`);
+  // 用 hasOwn：Label 为 "constructor" 这类原型属性名时下标取值为真，会被误判合法
+  if (!Object.hasOwn(LABELS, label)) problems.push(`Label 应为 "1"、"2" 或 "3"，现在是 ${JSON.stringify(fields && fields.Label)}`);
   for (const k of ['ContentProducer', 'ProduceID']) if (!fields || typeof fields[k] !== 'string' || !fields[k].trim()) problems.push(`缺 ${k}`);
   const statement = comment.slice(end + 1).trim();
   if (!Object.values(EXPLICIT).some(s => statement.includes(s))) problems.push(`AIGC{…} 后面要跟一句人读说明（${Object.values(EXPLICIT).join(' / ')}）`);

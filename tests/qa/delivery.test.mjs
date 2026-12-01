@@ -2,9 +2,11 @@
 // 跑法：node --test "tests/qa/*.test.mjs"（Node ≥ 22 支持引号里的通配；Windows PowerShell 同样写法）
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { haveFfmpeg, tmp, cleanup, clip, ffmpeg, qa, check, writeJson, TEST_PROFILES } from './helpers.mjs';
+import { ROOT, haveFfmpeg, tmp, cleanup, clip, ffmpeg, qa, check, writeJson, TEST_PROFILES } from './helpers.mjs';
+import { ffmpegMetadataArgs } from '../../tools/compliance/lib/aigc.mjs';
 
 const skip = haveFfmpeg ? false : '没有 FFmpeg ≥ 7（D09），跳过';
 after(cleanup);
@@ -104,9 +106,14 @@ test('作品含 AI 生成画面而 comment 没写标识：aigc-label 不通过�
   const r1 = qa(['delivery', good, '--film', fm]);
   assert.equal(r1.code, 4);
   assert.ok(fails(r1.env).includes('delivery.aigc-label'));
-  const tagged = clip(path.join(dir, 'aigc.mp4'), { extra: ['-metadata', 'comment=含 AI 生成画面（AIGC）'] });
+  const tagged = clip(path.join(dir, 'aigc.mp4'), {
+    extra: ffmpegMetadataArgs({ producer: '北冥引擎 Beiming Engine', produceId: 'qa-delivery@20261110-160000-abc1234', kinds: ['visual'] }),
+  });
   const r2 = qa(['delivery', tagged, '--film', fm]);
+  assert.equal(r2.code, 0, fails(r2.env).join());
   assert.equal(check(r2.env, 'delivery.aigc-label').status, 'pass');
+  const comp = spawnSync(process.execPath, [path.join(ROOT, 'tools/compliance/aigc.mjs'), 'check', tagged], { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(comp.status, 0, comp.stdout + comp.stderr);
 });
 
 test('画幅与档位不符：size 不通过；--profile 换档后通过', { skip }, () => {
@@ -119,4 +126,79 @@ test('画幅与档位不符：size 不通过；--profile 换档后通过', { ski
   const r2 = qa(['delivery', f, '--profile', 't-360p24', '--profiles-file', TEST_PROFILES]);
   assert.equal(check(r2.env, 'delivery.size').status, 'pass');
   assert.ok(r2.env.warnings.some(w => /内置值|QA 内置/.test(w)), '测试档位缺的字段用内置值兜底，要报 warn');
+});
+
+function remuxComment(name, extra) {
+  const f = path.join(dir, name);
+  ffmpeg(['-i', good, '-c', 'copy', '-movflags', '+faststart', ...extra, f]);
+  return f;
+}
+
+function compAigcCheck(file) {
+  return spawnSync(process.execPath, [path.join(ROOT, 'tools/compliance/aigc.mjs'), 'check', file], { cwd: ROOT, encoding: 'utf8' });
+}
+
+test('作品含 AI 生成内容时，仅写宽松文案被拦截，与 compliance/aigc 一致', { skip }, () => {
+  const fm = writeJson(path.join(dir, 'film-aigc-loose.json'), { ...JSON.parse(fs.readFileSync(film, 'utf8')), aigc: { contains: true, note: '测试' } });
+  const cases = [
+    ['aigc-loose-zh.mp4', '含 AI 生成画面（AIGC）'],
+    ['aigc-loose-en.mp4', 'AI generated'],
+    ['aigc-loose-cn.mp4', '人工智能生成'],
+  ];
+  for (const [name, comment] of cases) {
+    const f = remuxComment(name, ['-metadata', `comment=${comment}`]);
+    const comp = compAigcCheck(f);
+    assert.equal(comp.status, 4, `${name} 应被 compliance/aigc 拦截`);
+    const r = qa(['delivery', f, '--film', fm]);
+    assert.equal(r.code, 4, `${name}（${comment}）应被 QA 拦截`);
+    assert.ok(fails(r.env).includes('delivery.aigc-label'), `${name} 应命中 delivery.aigc-label`);
+  }
+});
+
+test('作品含 AI 生成内容时，残缺或不合规的 AIGC{…} 隐式标识被拦截，与 compliance/aigc 一致', { skip }, () => {
+  const fm = writeJson(path.join(dir, 'film-aigc-bad.json'), { ...JSON.parse(fs.readFileSync(film, 'utf8')), aigc: { contains: true, note: '测试' } });
+  const cases = [
+    ['aigc-unclosed.mp4', 'AIGC{"Label":"1"'],
+    ['aigc-bad-label.mp4', 'AIGC{"Label":"9","ContentProducer":"北冥引擎 Beiming Engine","ProduceID":"qa-delivery@r1"} 含 AI 生成画面'],
+    ['aigc-proto-label.mp4', 'AIGC{"Label":"constructor","ContentProducer":"北冥引擎 Beiming Engine","ProduceID":"qa-delivery@r1"} 含 AI 生成画面'],
+    ['aigc-no-producer.mp4', 'AIGC{"Label":"1","ContentProducer":"","ProduceID":"qa-delivery@r1"} 含 AI 生成画面'],
+    ['aigc-no-produce-id.mp4', 'AIGC{"Label":"1","ContentProducer":"北冥引擎 Beiming Engine","ProduceID":""} 含 AI 生成画面'],
+    ['aigc-no-statement.mp4', 'AIGC{"Label":"1","ContentProducer":"北冥引擎 Beiming Engine","ProduceID":"qa-delivery@r1"}'],
+  ];
+  for (const [name, comment] of cases) {
+    const f = remuxComment(name, ['-metadata', `comment=${comment}`]);
+    const comp = compAigcCheck(f);
+    assert.equal(comp.status, 4, `${name} 应被 compliance/aigc 拦截`);
+    const r = qa(['delivery', f, '--film', fm]);
+    assert.equal(r.code, 4, `${name} 应被 QA 拦截`);
+    assert.ok(fails(r.env).includes('delivery.aigc-label'), `${name} 应命中 delivery.aigc-label`);
+  }
+});
+
+test('原本判不过的无效/空白 comment 仍被拦截，合法多类别隐式标识与未声明 aigc 行为不变', { skip }, () => {
+  const fm = writeJson(path.join(dir, 'film-aigc-compat.json'), { ...JSON.parse(fs.readFileSync(film, 'utf8')), aigc: { contains: true, note: '测试' } });
+  for (const [name, comment] of [['aigc-unrelated.mp4', 'encoded by test'], ['aigc-blank.mp4', '   ']]) {
+    const f = remuxComment(name, ['-metadata', `comment=${comment}`]);
+    assert.equal(compAigcCheck(f).status, 4, `${name} 应被 compliance/aigc 拦截`);
+    const r = qa(['delivery', f, '--film', fm]);
+    assert.equal(r.code, 4, `${name} 应继续被 QA 拦截`);
+    assert.ok(fails(r.env).includes('delivery.aigc-label'), `${name} 应命中 delivery.aigc-label`);
+  }
+  const multi = remuxComment('aigc-multi.mp4', ffmpegMetadataArgs({
+    producer: '北冥引擎 Beiming Engine',
+    produceId: 'qa-delivery@20261110-160000-abc1234',
+    kinds: ['voice', 'music'],
+    tools: ['测试工具'],
+  }));
+  assert.equal(compAigcCheck(multi).status, 0);
+  const rMulti = qa(['delivery', multi, '--film', fm]);
+  assert.equal(rMulti.code, 0, fails(rMulti.env).join());
+  assert.equal(check(rMulti.env, 'delivery.aigc-label').status, 'pass');
+
+  const base = JSON.parse(fs.readFileSync(film, 'utf8'));
+  delete base.aigc;
+  const fmUndeclared = writeJson(path.join(dir, 'film-no-aigc.json'), base);
+  const rWarn = qa(['delivery', good, '--film', fmUndeclared]);
+  assert.equal(rWarn.code, 0, fails(rWarn.env).join());
+  assert.equal(check(rWarn.env, 'delivery.aigc-label').status, 'warn');
 });
