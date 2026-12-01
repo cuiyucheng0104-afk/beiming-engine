@@ -47,6 +47,11 @@
         let t = t0 + h.t;
         if (solid || is_proc(h) || !cutout(h.tri) || alpha_pass(h.tri, h.inst, h.u, h.v, t)) { return Hit(t, h.tri, h.u, h.v, h.inst); }
         if (first) { first = false; } else { t0 = t + 1e-4 * max(1.0, t); }
+        // 北冥：步过去的起点越过了射线的终点：剩下的一段是空的，照没打到算（同上面没打到的那一支），不把负的最大距离交给查询
+        if (t0 > tmax_in) {
+            if (any) { state.legacy.shadow_hole = true; }
+            return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST);
+        }
     }
     if (any) { return Hit(t0, 0u, 0.0, 0.0, NO_INST); }
     return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST);
@@ -88,8 +93,11 @@
         }
         // the stretch after the own triangle
         before = false;
-        lo = bitcast<f32>(bitcast<u32>(ts) + 1u);
+        // 北冥：起点至少是最小的规格化数（位 0x00800000）：自己的图元在距离 0 上时，往上一位是非规格化数，硬件会把它冲回 0，
+        // 又打到自己。自己的图元正好在终点上时起点越过了终点，没有后一段（区间反着交给查询是未定义的）
+        lo = bitcast<f32>(max(bitcast<u32>(ts) + 1u, 0x00800000u));
         hi = tmax_in;
+        if (lo > hi) { break; }
     }
     return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST);
 }
@@ -114,7 +122,9 @@
             if (c.kind != RAY_QUERY_INTERSECTION_AABB) { continue; }
             let cur = rayQueryGetCommittedIntersection(&rq);
             let tmax = select(tmax_in, cur.t, cur.kind != RAY_QUERY_INTERSECTION_NONE);
-            let g = proc_box(c.instance_custom_data, c.primitive_index, c.world_to_object * vec4<f32>(o, 1.0), c.world_to_object * vec4<f32>(d, 0.0), 0.0, tmax);
+            // 北冥：下界是这次查询的起始距离 tmin，不是 0：起始距离之前的候选 proc_box 就拒掉（返回 -1），不拿去生成命中
+            // （那是区间外的距离），也不覆写前面已经记下的 pg、pprim
+            let g = proc_box(c.instance_custom_data, c.primitive_index, c.world_to_object * vec4<f32>(o, 1.0), c.world_to_object * vec4<f32>(d, 0.0), tmin, tmax);
             // (naga: the hit distance as its own value, not `g.t`, which it scopes wrongly for the ray-query statement.)
             let gt = g.t;
             if (gt >= 0.0) {

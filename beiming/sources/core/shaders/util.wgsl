@@ -236,10 +236,12 @@ fn roughness_to_alpha(roughness: f32) -> f32 {
 }
 
 // kernel/util/lookup_table.h:13-28: lookup_table_read
+// 北冥：下面几个查表函数的下标两头都夹（Cycles 只夹上头）：输入是非数值时 saturate 的结果、再转成整数是多少，各家显卡
+// 不一样，可以是负的，内核不带越界检查。输入是有限数时下标本来就不小于 0，读数不变
 fn lookup_table_read(x_in: f32, offset: i32, size: i32) -> f32 {
   let x = saturate(x_in) * f32(size - 1);
 
-  let index = min(i32(x), size - 1);
+  let index = clamp(i32(x), 0, size - 1);
   let nindex = min(index + 1, size - 1);
   let t = x - f32(index);
 
@@ -256,7 +258,7 @@ fn lookup_table_read(x_in: f32, offset: i32, size: i32) -> f32 {
 fn lookup_table_read_2D(x: f32, y_in: f32, offset: i32, xsize: i32, ysize: i32) -> f32 {
   let y = saturate(y_in) * f32(ysize - 1);
 
-  let index = min(i32(y), ysize - 1);
+  let index = clamp(i32(y), 0, ysize - 1);
   let nindex = min(index + 1, ysize - 1);
   let t = y - f32(index);
 
@@ -278,7 +280,7 @@ fn lookup_table_read_2D(x: f32, y_in: f32, offset: i32, xsize: i32, ysize: i32) 
 fn lookup_table_read_buf(x_in: f32, offset: i32, size: i32) -> f32 {
   let x = saturate(x_in) * f32(size - 1);
 
-  let index = min(i32(x), size - 1);
+  let index = clamp(i32(x), 0, size - 1);
   let nindex = min(index + 1, size - 1);
   let t = x - f32(index);
 
@@ -295,7 +297,7 @@ fn lookup_table_read_buf(x_in: f32, offset: i32, size: i32) -> f32 {
 fn lookup_table_read_2D_buf(x: f32, y_in: f32, offset: i32, xsize: i32, ysize: i32) -> f32 {
   let y = saturate(y_in) * f32(ysize - 1);
 
-  let index = min(i32(y), ysize - 1);
+  let index = clamp(i32(y), 0, ysize - 1);
   let nindex = min(index + 1, ysize - 1);
   let t = y - f32(index);
 
@@ -312,7 +314,7 @@ fn lookup_table_read_2D_buf(x: f32, y_in: f32, offset: i32, xsize: i32, ysize: i
 fn lookup_table_read_3D(x: f32, y: f32, z_in: f32, offset: i32, xsize: i32, ysize: i32, zsize: i32) -> f32 {
   let z = saturate(z_in) * f32(zsize - 1);
 
-  let index = min(i32(z), zsize - 1);
+  let index = clamp(i32(z), 0, zsize - 1);
   let nindex = min(index + 1, zsize - 1);
   let t = z - f32(index);
 

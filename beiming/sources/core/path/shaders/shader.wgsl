@@ -163,6 +163,8 @@ fn shader_setup_from_hit(sd: ptr<function, ShadingPoint>, o: vec3<f32>, d: vec3<
         (*sd).P = p;
         let w = 1.0 - h.u - h.v;
         ng = normalize(cross(e1, e2));
+        // 北冥：退化的三角形（两条边叉乘是 0）归一化出来不是有限的数（有的显卡给 0）：退到朝着射线来的方向。按位判，不用浮点比
+        if (non_finite(ng) || dot(ng, ng) < 0.5) { ng = -d; }
         // 着色法线不用内建 normalize：它在显卡上偏向一边，经 GGX 的 1 − cos_NH² 放大（util.wgsl 的 normalize_unbiased）
         n = normalize_unbiased(a.n0.xyz * w + a.n1.xyz * h.u + a.n2.xyz * h.v);
         (*sd).object = object_of(a);
@@ -797,6 +799,8 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> SurfaceEval {
     }
     let w = 1.0 - h.u - h.v;
     var ng = normalize(cross(e1, e2));
+    // 北冥：退化的三角形，同 shader_setup_from_hit
+    if (non_finite(ng) || dot(ng, ng) < 0.5) { ng = -d; }
     // 北冥：镜像的实例取反，同 shader_setup_from_hit
     if (has(F_INST) && h.inst != NO_INST && (object_ext_at(object_of(a)).object_flag & SD_OBJECT_NEGATIVE_SCALE) != 0u) { ng = -ng; }
     // 着色法线不用内建 normalize：它在显卡上偏向一边，经 GGX 的 1 − cos_NH² 放大（util.wgsl 的 normalize_unbiased）
