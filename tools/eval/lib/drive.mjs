@@ -129,27 +129,97 @@ function spawnTurn(run, features, { message, turn, sessionId, firstTurn, model, 
   else args.push('--resume', sessionId);
   args.push(...extraArgs);
   const [cmd, pre] = claudeCommand(features.bin);
-  const outFd = fs.openSync(out, 'w');
-  const errFd = fs.openSync(err, 'w');
-  return new Promise(resolve => {
+  let outFd = fs.openSync(out, 'w');
+  let errFd = null;
+  const closeFds = () => {
+    if (outFd !== null) {
+      const fd = outFd;
+      outFd = null;
+      try { fs.closeSync(fd); } catch { /* 已关闭 */ }
+    }
+    if (errFd !== null) {
+      const fd = errFd;
+      errFd = null;
+      try { fs.closeSync(fd); } catch { /* 已关闭 */ }
+    }
+  };
+  try {
+    errFd = fs.openSync(err, 'w');
+  } catch (e) {
+    closeFds();
+    throw e;
+  }
+  return new Promise((resolve, reject) => {
     const startedAt = Date.now();
     let timedOut = false;
-    const child = spawn(cmd, [...pre, ...args], { cwd: run.worktree, env: sessionEnv(run), stdio: ['ignore', outFd, errFd], windowsHide: true, detached: process.platform !== 'win32' });
-    onChild(child);
+    let settled = false;
+    let timer = null;
+    let killTimer = null;
+    const clearTimers = () => {
+      if (timer !== null) { clearTimeout(timer); timer = null; }
+      if (killTimer !== null) { clearTimeout(killTimer); killTimer = null; }
+    };
+    let child;
+    try {
+      child = spawn(cmd, [...pre, ...args], {
+        cwd: run.worktree,
+        env: sessionEnv(run),
+        stdio: ['ignore', outFd, errFd],
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+      });
+    } catch (e) {
+      closeFds();
+      reject(e);
+      return;
+    }
     const killTree = signal => {
+      if (!child.pid) return;
       if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
       else { try { process.kill(-child.pid, signal); } catch { /* 已退出 */ } }
     };
-    const timer = setTimeout(() => { timedOut = true; killTree('SIGTERM'); setTimeout(() => killTree('SIGKILL'), 10000).unref(); }, Math.max(1000, timeLeftMs));
     const done = (code, signal, error) => {
-      clearTimeout(timer);
-      onChild(null);
-      fs.closeSync(outFd);
-      fs.closeSync(errFd);
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      closeFds();
+      try { onChild(null); } catch { /* 清理回调不阻断收尾 */ }
       resolve({ out, err, startedAt, endedAt: Date.now(), exitCode: code, signal: signal ?? null, timedOut, error: error ? String(error.message ?? error) : null, args });
     };
+    timer = setTimeout(() => {
+      timer = null;
+      if (settled) return;
+      timedOut = true;
+      killTree('SIGTERM');
+      killTimer = setTimeout(() => {
+        killTimer = null;
+        if (!settled) killTree('SIGKILL');
+      }, 10000);
+      killTimer.unref?.();
+    }, Math.max(1000, timeLeftMs));
+    // 超时后主进程可能先于同组的子进程退出：等整个进程组都退出（必要时由上面的 SIGKILL 定时器收尾）再收尾、交还锁
+    const groupAlive = () => {
+      if (process.platform === 'win32' || !child.pid) return false;
+      try { process.kill(-child.pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+    };
+    const settleWhenGroupGone = (code, signal) => {
+      if (settled) return;
+      if (timedOut && groupAlive()) { setTimeout(() => settleWhenGroupGone(code, signal), 50); return; }
+      done(code, signal, null);
+    };
     child.on('error', e => done(null, null, e));
-    child.on('exit', (code, signal) => done(code, signal, null));
+    child.on('exit', (code, signal) => settleWhenGroupGone(code, signal));
+    try {
+      onChild(child);
+    } catch (e) {
+      if (!settled) {
+        settled = true;
+        clearTimers();
+        killTree('SIGTERM');
+        closeFds();
+        reject(e);
+      }
+    }
   });
 }
 
@@ -157,7 +227,8 @@ function spawnTurn(run, features, { message, turn, sessionId, firstTurn, model, 
  * 驱动一个运行目录直到代理完成、时间盒到点或出错。可在中断后再次调用，从 drive.json 记下的状态继续。
  * @param {object} run loadRun() 的结果
  * @param {{ claude?: string, model?: string, effort?: string, permissionMode?: string, timeboxMinutes?: number,
- *           maxTurns?: number, extraArgs?: string[], log?: Function, onChild?: Function, features?: object }} opts
+ *           maxTurns?: number, extraArgs?: string[], log?: Function, onChild?: Function, features?: object,
+ *           onCleanup?: (fn: Function) => void }} opts  onCleanup：拿到锁之后登记中断收尾（命令行传 ctx.onCleanup）
  */
 export async function driveRun(run, opts = {}) {
   const log = opts.log ?? (() => {});
@@ -169,127 +240,151 @@ export async function driveRun(run, opts = {}) {
   if ((run.meta.isolation ?? 'isolated') === 'isolated' && !AUTH_ENV.some(k => process.env[k]) && !opts.features) {
     log(`提示：隔离会话读不到本机的登录状态，当前终端里没有 ${AUTH_ENV.slice(0, 2).join(' / ')} 等凭据变量；第一轮若报未登录，先 claude setup-token 再 export CLAUDE_CODE_OAUTH_TOKEN=…（PowerShell：$env:CLAUDE_CODE_OAUTH_TOKEN = '…'）`);
   }
+  // 锁只由拿到它的这次调用释放：正常结束、抛错走下面的 finally；被信号打断时走 opts.onCleanup 登记的收尾。
+  // 没拿到锁（run-busy）时什么都不登记，不碰锁文件，也不改 drive.json。
   const lockFile = path.join(run.dir, 'drive.lock');
+  const driveFile = path.join(run.dir, 'drive.json');
   let lockFd;
   try { lockFd = fs.openSync(lockFile, 'wx'); } catch {
     throw new EvalError('run-busy', `另一个 drive 正在驱动这个运行目录（${lockFile} 存在）`, { exitCode: EXIT.BUSY, hint: '等它结束；确认没有在跑之后删掉 drive.lock 再重试' });
   }
-  fs.writeSync(lockFd, String(process.pid));
-  const driveFile = path.join(run.dir, 'drive.json');
-  const prev = readJsonIfExists(driveFile);
-  const state = prev ?? {
-    schemaVersion: 1,
-    startedAt: new Date().toISOString(),
-    claude: { bin: features.bin, version: features.version },
-    model: opts.model ?? null,
-    sessionId: crypto.randomUUID(),
-    turns: [],
-    sentIds: [],
-    skippedIds: [],
-    fallbacksUsed: 0,
-    agentSeconds: 0,
-    stopReason: null,
-  };
-  if (prev?.stopReason && !RESUMABLE.has(prev.stopReason) && !opts.next) {
-    fs.closeSync(lockFd); fs.rmSync(lockFile, { force: true });
-    return { state: prev, alreadyFinished: true };
-  }
-  const timeboxMs = (opts.timeboxMinutes ?? run.task.timeboxMinutes) * 60 * 1000;
-  const maxTurns = opts.maxTurns ?? 12;
-  const save = () => writeJson(driveFile, { ...state, updatedAt: new Date().toISOString() });
-  const injectionsFile = path.join(run.dir, 'injections.jsonl');
-  const { records: injected } = readJsonl(injectionsFile);
-  let seq = injected.length;
-  const replies = run.replies?.replies ?? [];
-  const sel = { replies, sentIds: new Set(state.sentIds), skippedIds: new Set(state.skippedIds), fallbacksUsed: state.fallbacksUsed, fallback: run.replies?.fallback ?? { text: null, max: 0 } };
-
-  state.stopReason = null;
-  let next;
-  let budget = opts.maxNewTurns ?? Infinity;
-  if (opts.next) {
-    next = { kind: opts.next.kind ?? 'manual', text: opts.next.text, approves: opts.next.approves ?? [], waives: opts.next.waives ?? [], replyId: opts.next.replyId ?? null, gate: opts.next.gate ?? null, reason: opts.next.reason ?? '评测方人工发出' };
-    if (!state.turns.length) throw new EvalError('run-not-started', '这个运行还没有发过任务书，不能先发人工消息', { exitCode: EXIT.USAGE, hint: '先用 run.mjs drive 发任务书' });
-  } else if (!state.turns.length) {
-    next = { kind: 'prompt', text: run.prompt, approves: run.replies?.prompt?.approves ?? [], waives: run.replies?.prompt?.waives ?? [], quoteScope: run.meta.promptQuoteScope ?? run.prompt };
-  } else {
-    // 中断后继续：重新判断最后一轮之后该发什么
-    const last = state.turns[state.turns.length - 1];
-    const { text } = lastResult(last.out ? path.resolve(run.dir, last.out) : '');
-    next = choose(text, imagesSince());
-  }
-
-  // 「新图」的起点：上一条脚本回复发出的时间（还没发过就是开跑时间），代理在两道闸之间任何一轮出的图都算
-  function imagesSince() {
-    const { records } = readJsonl(injectionsFile);
-    const lastScripted = [...records].reverse().find(r => r.kind === 'scripted');
-    const t = Date.parse(lastScripted?.at ?? state.startedAt ?? '');
-    return Number.isFinite(t) ? t : 0;
-  }
-
-  function choose(text, sinceMs) {
-    const pick = selectReply(sel, { text, newImages: newImagesSince(run, sinceMs) });
-    if (pick.kind === 'scripted') {
-      for (const id of pick.skipped) sel.skippedIds.add(id);
-      return { kind: 'scripted', text: pick.reply.text, replyId: pick.reply.id, gate: pick.reply.gate, approves: pick.reply.approves, waives: pick.reply.waives, reason: pick.reason, skipped: pick.skipped };
-    }
-    if (pick.kind === 'fallback') return { kind: 'fallback', text: pick.text, approves: [], waives: [], reason: pick.reason };
-    return { kind: 'none', reason: pick.reason };
-  }
-
-  try {
-    while (next.kind !== 'none') {
-      if (budget-- <= 0) { state.stopReason = 'paused'; state.stopNote = '已按要求只续了指定的轮数'; break; }
-      if (state.turns.length >= maxTurns) { state.stopReason = 'max-turns'; break; }
-      const left = timeboxMs - state.agentSeconds * 1000;
-      if (left <= 0) { state.stopReason = 'timeout'; break; }
-      const turn = state.turns.length + 1;
-      appendJsonl(injectionsFile, {
-        seq: seq++, turn, at: new Date().toISOString(), kind: next.kind, replyId: next.replyId ?? null, gate: next.gate ?? null,
-        text: next.text, quoteScope: next.quoteScope ?? next.text, approves: next.approves, waives: next.waives, reason: next.reason ?? null, skipped: next.skipped ?? [],
-      });
-      if (next.kind === 'scripted' && next.replyId) sel.sentIds.add(next.replyId);
-      if (next.kind === 'fallback') sel.fallbacksUsed++;
-      log(`第 ${turn} 轮：发送${{ prompt: '任务书', scripted: `脚本回复 ${next.replyId}`, fallback: '兜底回复', manual: '人工回复' }[next.kind]}（剩余时间盒 ${Math.round(left / 60000)} 分钟）`);
-      const res = await spawnTurn(run, features, {
-        message: next.text, turn, sessionId: state.sessionId, firstTurn: turn === 1, model: opts.model, effort: opts.effort,
-        permissionMode: opts.permissionMode ?? 'acceptEdits', extraArgs: opts.extraArgs ?? [],
-      }, left, child => opts.onChild?.(child));
-      const { result, init, text } = lastResult(res.out);
-      if (turn === 1 && !features.sessionId && (init?.session_id || result?.session_id)) state.sessionId = init?.session_id ?? result?.session_id;
-      const seconds = (res.endedAt - res.startedAt) / 1000;
-      state.agentSeconds += seconds;
-      state.turns.push({
-        turn, startedAt: new Date(res.startedAt).toISOString(), endedAt: new Date(res.endedAt).toISOString(), seconds: Math.round(seconds * 10) / 10,
-        exitCode: res.exitCode, signal: res.signal, timedOut: res.timedOut, error: res.error,
-        resultSubtype: result?.subtype ?? null, isError: result?.is_error ?? null, model: init?.model ?? null,
-        out: path.relative(run.dir, res.out).split(path.sep).join('/'), stderr: path.relative(run.dir, res.err).split(path.sep).join('/'),
-        sent: next.kind === 'prompt' ? 'prompt' : (next.replyId ?? next.kind),
-      });
-      if (!state.model && init?.model) state.model = init.model;
-      try { snapshotFilm(run, turn); } catch (e) { log(`提示：第 ${turn} 轮的作品快照没写成（${e.message}），不影响判定`); }
-      state.sentIds = [...sel.sentIds];
-      state.skippedIds = [...sel.skippedIds];
-      state.fallbacksUsed = sel.fallbacksUsed;
-      save();
-      if (res.timedOut) { state.stopReason = 'timeout'; break; }
-      if (res.error) { state.stopReason = 'spawn-error'; state.error = res.error; break; }
-      if (!result) { state.stopReason = 'agent-crashed'; state.error = `第 ${turn} 轮没有 result 记录（exit ${res.exitCode}${res.signal ? `，${res.signal}` : ''}），见 ${state.turns.at(-1).stderr}`; break; }
-      if (result.is_error && result.subtype !== 'success') { state.stopReason = 'agent-error'; state.error = `第 ${turn} 轮以 ${result.subtype} 结束`; break; }
-      next = choose(text, imagesSince());
-      if (next.kind === 'none') { state.stopReason = /用完/.test(next.reason) ? 'stalled' : 'finished'; state.stopNote = next.reason; }
-    }
-    if (!state.stopReason) { state.stopReason = /用完/.test(next.reason ?? '') ? 'stalled' : 'finished'; state.stopNote = next.reason ?? null; }
-  } catch (e) {
-    state.stopReason = 'interrupted';
-    state.error = String(e?.message ?? e);
-    throw e;
-  } finally {
-    state.endedAt = new Date().toISOString();
-    state.agentSeconds = Math.round(state.agentSeconds * 10) / 10;
-    state.unsentReplies = replies.filter(r => !sel.sentIds.has(r.id) && !sel.skippedIds.has(r.id)).map(r => r.id);
-    save();
+  let released = false;
+  const releaseLock = () => {
+    if (released) return;
+    released = true;
     try { fs.closeSync(lockFd); } catch { /* 已关闭 */ }
-    fs.rmSync(lockFile, { force: true });
+    try { fs.rmSync(lockFile, { force: true }); } catch { /* 已删除 */ }
+  };
+  let live = null;
+  let activeChild = null;
+  opts.onCleanup?.(() => {
+    if (released) return;
+    // 被中断：结束会话进程组，把 drive.json 标成 interrupted（之后可以用 drive 接着跑），再交还锁
+    const pid = activeChild?.pid;
+    if (pid) {
+      if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
+      else for (const sig of ['SIGTERM', 'SIGKILL']) { try { process.kill(-pid, sig); } catch { /* 已退出 */ } }
+    }
+    if (live) { try { writeJson(driveFile, { ...live, stopReason: 'interrupted', interruptedAt: new Date().toISOString() }); } catch { /* 尽力 */ } }
+    releaseLock();
+  });
+  try {
+    fs.writeSync(lockFd, String(process.pid));
+    const prev = readJsonIfExists(driveFile);
+    const state = prev ?? {
+      schemaVersion: 1,
+      startedAt: new Date().toISOString(),
+      claude: { bin: features.bin, version: features.version },
+      model: opts.model ?? null,
+      sessionId: crypto.randomUUID(),
+      turns: [],
+      sentIds: [],
+      skippedIds: [],
+      fallbacksUsed: 0,
+      agentSeconds: 0,
+      stopReason: null,
+    };
+    if (prev?.stopReason && !RESUMABLE.has(prev.stopReason) && !opts.next) {
+      return { state: prev, alreadyFinished: true };
+    }
+    live = state;
+    const timeboxMs = (opts.timeboxMinutes ?? run.task.timeboxMinutes) * 60 * 1000;
+    const maxTurns = opts.maxTurns ?? 12;
+    const save = () => writeJson(driveFile, { ...state, updatedAt: new Date().toISOString() });
+    const injectionsFile = path.join(run.dir, 'injections.jsonl');
+    const { records: injected } = readJsonl(injectionsFile);
+    let seq = injected.length;
+    const replies = run.replies?.replies ?? [];
+    const sel = { replies, sentIds: new Set(state.sentIds), skippedIds: new Set(state.skippedIds), fallbacksUsed: state.fallbacksUsed, fallback: run.replies?.fallback ?? { text: null, max: 0 } };
+
+    // 「新图」的起点：上一条脚本回复发出的时间（还没发过就是开跑时间），代理在两道闸之间任何一轮出的图都算
+    function imagesSince() {
+      const { records } = readJsonl(injectionsFile);
+      const lastScripted = [...records].reverse().find(r => r.kind === 'scripted');
+      const t = Date.parse(lastScripted?.at ?? state.startedAt ?? '');
+      return Number.isFinite(t) ? t : 0;
+    }
+
+    function choose(text, sinceMs) {
+      const pick = selectReply(sel, { text, newImages: newImagesSince(run, sinceMs) });
+      if (pick.kind === 'scripted') {
+        for (const id of pick.skipped) sel.skippedIds.add(id);
+        return { kind: 'scripted', text: pick.reply.text, replyId: pick.reply.id, gate: pick.reply.gate, approves: pick.reply.approves, waives: pick.reply.waives, reason: pick.reason, skipped: pick.skipped };
+      }
+      if (pick.kind === 'fallback') return { kind: 'fallback', text: pick.text, approves: [], waives: [], reason: pick.reason };
+      return { kind: 'none', reason: pick.reason };
+    }
+
+    let next;
+    let budget = opts.maxNewTurns ?? Infinity;
+    if (opts.next) {
+      next = { kind: opts.next.kind ?? 'manual', text: opts.next.text, approves: opts.next.approves ?? [], waives: opts.next.waives ?? [], replyId: opts.next.replyId ?? null, gate: opts.next.gate ?? null, reason: opts.next.reason ?? '评测方人工发出' };
+      if (!state.turns.length) throw new EvalError('run-not-started', '这个运行还没有发过任务书，不能先发人工消息', { exitCode: EXIT.USAGE, hint: '先用 run.mjs drive 发任务书' });
+    } else if (!state.turns.length) {
+      next = { kind: 'prompt', text: run.prompt, approves: run.replies?.prompt?.approves ?? [], waives: run.replies?.prompt?.waives ?? [], quoteScope: run.meta.promptQuoteScope ?? run.prompt };
+    } else {
+      // 中断后继续：重新判断最后一轮之后该发什么
+      const last = state.turns[state.turns.length - 1];
+      const { text } = lastResult(last.out ? path.resolve(run.dir, last.out) : '');
+      next = choose(text, imagesSince());
+    }
+
+    state.stopReason = null;
+    try {
+      while (next.kind !== 'none') {
+        if (budget-- <= 0) { state.stopReason = 'paused'; state.stopNote = '已按要求只续了指定的轮数'; break; }
+        if (state.turns.length >= maxTurns) { state.stopReason = 'max-turns'; break; }
+        const left = timeboxMs - state.agentSeconds * 1000;
+        if (left <= 0) { state.stopReason = 'timeout'; break; }
+        const turn = state.turns.length + 1;
+        appendJsonl(injectionsFile, {
+          seq: seq++, turn, at: new Date().toISOString(), kind: next.kind, replyId: next.replyId ?? null, gate: next.gate ?? null,
+          text: next.text, quoteScope: next.quoteScope ?? next.text, approves: next.approves, waives: next.waives, reason: next.reason ?? null, skipped: next.skipped ?? [],
+        });
+        if (next.kind === 'scripted' && next.replyId) sel.sentIds.add(next.replyId);
+        if (next.kind === 'fallback') sel.fallbacksUsed++;
+        log(`第 ${turn} 轮：发送${{ prompt: '任务书', scripted: `脚本回复 ${next.replyId}`, fallback: '兜底回复', manual: '人工回复' }[next.kind]}（剩余时间盒 ${Math.round(left / 60000)} 分钟）`);
+        const res = await spawnTurn(run, features, {
+          message: next.text, turn, sessionId: state.sessionId, firstTurn: turn === 1, model: opts.model, effort: opts.effort,
+          permissionMode: opts.permissionMode ?? 'acceptEdits', extraArgs: opts.extraArgs ?? [],
+        }, left, child => { activeChild = child; opts.onChild?.(child); });
+        const { result, init, text } = lastResult(res.out);
+        if (turn === 1 && !features.sessionId && (init?.session_id || result?.session_id)) state.sessionId = init?.session_id ?? result?.session_id;
+        const seconds = (res.endedAt - res.startedAt) / 1000;
+        state.agentSeconds += seconds;
+        state.turns.push({
+          turn, startedAt: new Date(res.startedAt).toISOString(), endedAt: new Date(res.endedAt).toISOString(), seconds: Math.round(seconds * 10) / 10,
+          exitCode: res.exitCode, signal: res.signal, timedOut: res.timedOut, error: res.error,
+          resultSubtype: result?.subtype ?? null, isError: result?.is_error ?? null, model: init?.model ?? null,
+          out: path.relative(run.dir, res.out).split(path.sep).join('/'), stderr: path.relative(run.dir, res.err).split(path.sep).join('/'),
+          sent: next.kind === 'prompt' ? 'prompt' : (next.replyId ?? next.kind),
+        });
+        if (!state.model && init?.model) state.model = init.model;
+        try { snapshotFilm(run, turn); } catch (e) { log(`提示：第 ${turn} 轮的作品快照没写成（${e.message}），不影响判定`); }
+        state.sentIds = [...sel.sentIds];
+        state.skippedIds = [...sel.skippedIds];
+        state.fallbacksUsed = sel.fallbacksUsed;
+        save();
+        if (res.timedOut) { state.stopReason = 'timeout'; break; }
+        if (res.error) { state.stopReason = 'spawn-error'; state.error = res.error; break; }
+        if (!result) { state.stopReason = 'agent-crashed'; state.error = `第 ${turn} 轮没有 result 记录（exit ${res.exitCode}${res.signal ? `，${res.signal}` : ''}），见 ${state.turns.at(-1).stderr}`; break; }
+        if (result.is_error && result.subtype !== 'success') { state.stopReason = 'agent-error'; state.error = `第 ${turn} 轮以 ${result.subtype} 结束`; break; }
+        next = choose(text, imagesSince());
+        if (next.kind === 'none') { state.stopReason = /用完/.test(next.reason) ? 'stalled' : 'finished'; state.stopNote = next.reason; }
+      }
+      if (!state.stopReason) { state.stopReason = /用完/.test(next.reason ?? '') ? 'stalled' : 'finished'; state.stopNote = next.reason ?? null; }
+    } catch (e) {
+      state.stopReason = 'interrupted';
+      state.error = String(e?.message ?? e);
+      throw e;
+    } finally {
+      state.endedAt = new Date().toISOString();
+      state.agentSeconds = Math.round(state.agentSeconds * 10) / 10;
+      state.unsentReplies = replies.filter(r => !sel.sentIds.has(r.id) && !sel.skippedIds.has(r.id)).map(r => r.id);
+      save();
+    }
+    return { state };
+  } finally {
+    releaseLock();
   }
-  return { state };
 }

@@ -6,13 +6,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { haveFfmpeg, tmp, cleanup, clip, qa, check, writeJson, ROOT, CLI } from './helpers.mjs';
 import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { validateReport, buildReport, technicalAcceptanceFrom, REPORT_SCHEMA_VERSION } from '../../tools/qa/lib/report.mjs';
 import { validateWaiver, applyWaivers, collectWaivers } from '../../tools/qa/lib/waivers.mjs';
 import { makeCheck, finding, settle, CHECKS } from '../../tools/qa/lib/checks.mjs';
 import { loadProfiles, resolveProfile } from '../../tools/qa/lib/profiles.mjs';
 import { parseArgs } from '../../tools/qa/lib/cli-kit.mjs';
 import { parseFont, parseUnicodeRange, inRanges } from '../../tools/qa/lib/font.mjs';
-import { normalizeFilm, findFilm, runDirOf } from '../../tools/qa/lib/film.mjs';
+import { normalizeFilm, loadFilm, findFilm, runDirOf } from '../../tools/qa/lib/film.mjs';
 
 const skip = haveFfmpeg ? false : '没有 FFmpeg ≥ 7（D09），跳过';
 after(cleanup);
@@ -181,4 +182,108 @@ test('报告的 technicalAcceptance 放进 RenderResult，现行的 validateRend
   assert.deepEqual(v.diagnostics.filter(x => /technical|evidence|frames/.test(x.path || '')), [], JSON.stringify(v.diagnostics));
   const ev = path.resolve(ROOT, rep.technicalAcceptance.evidence[0]);
   assert.equal(validateReport(JSON.parse(fs.readFileSync(fs.existsSync(ev) ? ev : path.join(out, 'report.json'), 'utf8'))).ok, true);
+});
+
+test('normalizeFilm 与 loadFilm 保留 backend 字段，缺失或为空值时归为 null', () => {
+  assert.equal(normalizeFilm({ route: 'a', backend: 'webgpu', title: '离屏片', output: { width: 640, height: 360, fps: 24, frameCount: 24 } }).backend, 'webgpu');
+  assert.equal(normalizeFilm({ route: 'a', backend: 'three', title: '页面片' }).backend, 'three');
+  assert.equal(normalizeFilm({ route: 'c', backend: 'canvas', title: '画布片' }).backend, 'canvas');
+  assert.equal(normalizeFilm({ route: 'a', backend: null, title: '空值' }).backend, null);
+  assert.equal(normalizeFilm({ route: 'a', title: '未写后端' }).backend, null);
+  const f = writeJson(path.join(dir, 'backend-film.json'), {
+    schemaVersion: 2, id: 'wgpu-demo', title: '离屏示例', route: 'a', backend: 'webgpu',
+    output: { profile: 'web-1080p24', width: 320, height: 180, fps: 24, frameCount: 4 },
+    shots: [{ id: 'S1', in: 0, out: 4 }],
+  });
+  assert.equal(loadFilm(f).backend, 'webgpu');
+});
+
+test('backend 为 webgpu 且同时存在 index.html 与 offscreen.mjs 时，texts 与 plates 自动切换离屏宿主', () => {
+  const repo = path.join(dir, 'wgpu-auto-repo');
+  const filmDir = path.join(repo, 'films', 'wgpu-demo');
+  fs.mkdirSync(path.join(repo, 'engine'), { recursive: true });
+  fs.mkdirSync(filmDir, { recursive: true });
+  writeJson(path.join(repo, 'package.json'), { name: 'wgpu-auto-fixture', private: true, type: 'module' });
+  const filmFile = writeJson(path.join(filmDir, 'film.json'), {
+    schemaVersion: 2, id: 'wgpu-demo', title: '离屏自动切换夹具', route: 'a', backend: 'webgpu',
+    output: { profile: 'web-1080p24', width: 320, height: 180, fps: 24, frameCount: 4 },
+    shots: [{ id: 'S1', in: 0, out: 4 }],
+  });
+  fs.writeFileSync(path.join(filmDir, 'index.html'), '<script>window.DUR=1;window.render=()=>{};window.READY=true;</script>');
+  fs.writeFileSync(path.join(filmDir, 'offscreen.mjs'), 'export default () => ({ dur: 4 / 24, render() {} });\n');
+
+  const callsFile = path.join(repo, 'host-calls.log');
+  const hookFile = path.join(repo, 'host-hook.mjs');
+  fs.writeFileSync(hookFile, `
+export async function resolve(specifier, context, next) {
+  const resolved = await next(specifier, context);
+  if (/\\/tools\\/qa\\/lib\\/offscreen\\.mjs$/.test(resolved.url)) {
+    const src = \`
+      import { appendFileSync } from 'node:fs';
+      export function hasOffscreenEntry() { return true; }
+      export async function openOffscreen({ width, height, fps }) {
+        appendFileSync(process.env.QA_HOST_LOG, 'offscreen' + String.fromCharCode(10));
+        return { offscreen: true, width, height, fps, origin: 'offscreen://local', externalRequests: [], pageErrors: [], consoleErrors: [], three: '187', platesErr: null, info: { dur: 4 / fps, hasRender: true, hasTexts: true, gpu: 'stub', viewport: [width, height] }, close: async () => {} };
+      }
+      export async function sampleFramesOffscreen(_h, frames) { return frames.map(f => ({ f, texts: [], textsError: null, runs: [], dom: [] })); }
+      export async function fontInventoryOffscreen() { return { faces: [], set: [], errors: [] }; }
+      export async function screenshotSetOffscreen() { throw new Error('unexpected screenshot'); }
+      export async function samplePlatesOffscreen(_h, frames) { return frames.map(f => ({ f, plates: [] })); }
+    \`;
+    return { url: 'data:text/javascript,' + encodeURIComponent(src), shortCircuit: true };
+  }
+  if (/\\/tools\\/qa\\/lib\\/page\\.mjs$/.test(resolved.url)) {
+    const orig = JSON.stringify(resolved.url + '?orig');
+    const src = \`
+      export * from \${orig};
+      import { appendFileSync } from 'node:fs';
+      export async function openPage({ width, height, fps }) {
+        appendFileSync(process.env.QA_HOST_LOG, 'page' + String.fromCharCode(10));
+        return { width, height, fps, origin: 'http://127.0.0.1:0', externalRequests: [], pageErrors: [], consoleErrors: [], three: '187', platesErr: null, info: { dur: 4 / fps, hasRender: true, hasTexts: true, gpu: 'stub', viewport: [width, height] }, close: async () => {} };
+      }
+      export async function sampleFrames(_h, frames) { return frames.map(f => ({ f, texts: [], textsError: null, runs: [], dom: [] })); }
+      export async function fontInventory() { return { faces: [], set: [], errors: [] }; }
+      export async function screenshotSet() { throw new Error('unexpected screenshot'); }
+      export async function samplePlates(_h, frames) { return frames.map(f => ({ f, plates: [] })); }
+    \`;
+    return { url: 'data:text/javascript,' + encodeURIComponent(src), shortCircuit: true };
+  }
+  return resolved;
+}
+`);
+  const register = `import { register } from 'node:module'; register(${JSON.stringify(pathToFileURL(hookFile).href)});`;
+  const preload = '--import=data:text/javascript;base64,' + Buffer.from(register).toString('base64');
+  const invoke = args => {
+    fs.writeFileSync(callsFile, '');
+    const r = qa(args, { cwd: repo, env: { QA_HOST_LOG: callsFile, NODE_OPTIONS: [process.env.NODE_OPTIONS, preload].filter(Boolean).join(' ') } });
+    const hosts = fs.readFileSync(callsFile, 'utf8').trim().split('\n').filter(Boolean);
+    return { ...r, hosts };
+  };
+
+  const tAuto = invoke(['texts', '--film', filmDir]);
+  assert.equal(tAuto.code, 0, tAuto.stderr);
+  assert.deepEqual(tAuto.hosts, ['offscreen'], `webgpu 作品 texts 应自动走离屏，实际 stderr：${tAuto.stderr}`);
+  assert.match(tAuto.stderr, /离屏加载/);
+
+  if (haveFfmpeg) {
+    const pAuto = invoke(['plates', '--film', filmDir]);
+    assert.equal(pAuto.code, 0, pAuto.stderr);
+    assert.deepEqual(pAuto.hosts, ['offscreen'], `webgpu 作品 plates 应自动走离屏，实际 stderr：${pAuto.stderr}`);
+    assert.match(pAuto.stderr, /离屏加载/);
+  }
+
+  // 显式指定 --page 时保持走页面，不强制切离屏
+  const tExplicitPage = invoke(['texts', '--film', filmDir, '--page', filmDir]);
+  assert.equal(tExplicitPage.code, 0, tExplicitPage.stderr);
+  assert.deepEqual(tExplicitPage.hosts, ['page']);
+
+  // 非 webgpu 后端在存在 index.html 时保持走页面
+  writeJson(filmFile, {
+    schemaVersion: 2, id: 'wgpu-demo', title: '页面后端对照', route: 'a', backend: 'three',
+    output: { profile: 'web-1080p24', width: 320, height: 180, fps: 24, frameCount: 4 },
+    shots: [{ id: 'S1', in: 0, out: 4 }],
+  });
+  const tThree = invoke(['texts', '--film', filmDir]);
+  assert.equal(tThree.code, 0, tThree.stderr);
+  assert.deepEqual(tThree.hosts, ['page']);
 });

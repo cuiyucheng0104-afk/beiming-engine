@@ -2,9 +2,10 @@
 // --help 输出到 stdout、exit 0、不读写作品；未知参数 exit 2；--json 时 stdout 只有一个信封（结果在 data）；写文件原子、不留临时文件。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { RUBRIC_DIMENSIONS } from '../../engine/production/vocab.js';
 import { REPO, minimalFilm, runFilm, tempFilm } from './helpers.mjs';
 
 const SUBCOMMANDS = ['check', 'validate-result', 'status', 'gate', 'review', 'retime', 'expect', 'export', 'upgrade', 'profiles'];
@@ -206,5 +207,43 @@ test('validate-result：验收题库 H5 的调用（只给 run.json）按运行�
     // 坏 JSON：4；不存在：2
     writeFileSync(join(runDir, 'run.json'), '{');
     assert.equal(runFilm(['validate-result', join(runDir, 'run.json'), '--json'], { cwd: root }).json.error.code, 'contract.json-invalid');
+  } finally { t.cleanup(); }
+});
+
+test('review --score：接受全部官方评分维度（含驼峰 avText），拦截非法维度、越界分值与重复维度', () => {
+  const t = tempFilm();
+  const base = ['review', t.dir, '--gate', 'final', '--decision', 'comment', '--summary', '代理检查通过'];
+  try {
+    // 单独传驼峰维度 avText（--dry-run）
+    const single = runFilm([...base, '--score', 'avText=8', '--dry-run', '--json']);
+    assert.equal(single.status, 0, single.stderr);
+    assert.deepEqual(single.json.data.record.scores, { avText: 8 });
+    assert.equal(existsSync(join(t.dir, 'review')), false);
+
+    // 非法维度（大小写不符、未登记、原型链属性名）与越界/畸形分值：一律 exit 2（usage.bad-value）且不写文件
+    for (const raw of ['avtext=8', 'unknownDim=8', 'constructor=8', 'toString=8', 'avText=0', 'avText=11', 'style=0', 'style=11', 'avText=-1', 'avText=8.5', 'avText=abc', 'avText']) {
+      const r = runFilm([...base, '--score', raw, '--json']);
+      assert.equal(r.status, 2, raw);
+      assert.equal(r.json.error.code, 'usage.bad-value', raw);
+    }
+    const typo = runFilm([...base, '--score', 'avtext=8', '--json']);
+    assert.match(typo.json.error.hint, /avText/);
+    // 重复维度：exit 2（usage.repeated-option）且不写文件
+    const dup = runFilm([...base, '--score', 'avText=8', '--score', 'avText=9', '--json']);
+    assert.equal(dup.status, 2);
+    assert.equal(dup.json.error.code, 'usage.repeated-option');
+    assert.equal(existsSync(join(t.dir, 'review')), false);
+
+    // 全部官方维度（含边界值 1 与 10）写盘落档
+    const expected = { style: 1, texture: 5, narrative: 7, camera: 8, composition: 9, avText: 10 };
+    assert.deepEqual(Object.keys(expected), Object.keys(RUBRIC_DIMENSIONS));
+    const scoreArgs = Object.entries(expected).flatMap(([k, v]) => ['--score', `${k}=${v}`]);
+    const ok = runFilm([...base, ...scoreArgs, '--json']);
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.equal(ok.json.ok, true);
+    assert.deepEqual(ok.json.data.record.scores, expected);
+    assert.equal(ok.json.outputs.length, 1);
+    const saved = JSON.parse(readFileSync(join(t.dir, ...ok.json.outputs[0].path.split('/').slice(-2)), 'utf8'));
+    assert.deepEqual(saved.scores, expected);
   } finally { t.cleanup(); }
 });

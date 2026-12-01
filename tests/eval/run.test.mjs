@@ -364,6 +364,35 @@ describe('驱动', () => {
     assert.equal(fs.existsSync(path.join(p.runDir, 'drive.lock')), false);
   });
 
+  it('同一运行目录已有 drive 在跑：命令行第二次 drive 报 run-busy，不动锁文件也不改 drive.json', async () => {
+    const p = prepare('S1');
+    const lockFile = path.join(p.runDir, 'drive.lock');
+    const driveFile = path.join(p.runDir, 'drive.json');
+    // 已暂停、尚未发出任务书的记录：第一次 drive 从它接着跑，跑完第一轮之前不会改写它
+    fs.writeFileSync(driveFile, JSON.stringify({ schemaVersion: 1, startedAt: new Date().toISOString(), sessionId: '11111111-1111-4111-8111-111111111111', turns: [], sentIds: [], skippedIds: [], fallbacksUsed: 0, agentSeconds: 0, stopReason: 'paused' }, null, 2));
+    const file = script([{ text: '完成。', sleepMs: 4000 }]);
+    const run = loadRun(p.runDir);
+    const old = process.env.EVAL_STUB_CLAUDE;
+    process.env.EVAL_STUB_CLAUDE = file;
+    try {
+      const first = driveRun(run, { claude: STUB });
+      const t0 = Date.now();
+      while (!fs.existsSync(lockFile) && Date.now() - t0 < 5000) await new Promise(r => setTimeout(r, 20));
+      assert.ok(fs.existsSync(lockFile), '第一次 drive 应已拿到锁');
+      await new Promise(r => setTimeout(r, 100));
+      const lockBefore = fs.readFileSync(lockFile, 'utf8');
+      const driveBefore = fs.readFileSync(driveFile, 'utf8');
+      const second = cli(RUN, ['drive', p.runDir, '--claude', STUB, '--json'], { EVAL_STUB_CLAUDE: file });
+      assert.equal(second.envelope.error.code, 'run-busy', second.stderr);
+      assert.equal(fs.existsSync(lockFile), true, '没拿到锁的调用不许删锁文件');
+      assert.equal(fs.readFileSync(lockFile, 'utf8'), lockBefore, '锁文件内容不应变');
+      assert.equal(fs.readFileSync(driveFile, 'utf8'), driveBefore, '没拿到锁的调用不许改 drive.json');
+      const { state } = await first;
+      assert.equal(state.stopReason, 'finished');
+      assert.equal(fs.existsSync(lockFile), false, '持锁的 drive 正常结束后应释放锁');
+    } finally { if (old === undefined) delete process.env.EVAL_STUB_CLAUDE; else process.env.EVAL_STUB_CLAUDE = old; }
+  });
+
   it('reply：记人工消息；脚本回复不许改字；任务书只能记一次', () => {
     const p = prepare('DF-A');
     const a = cli(RUN, ['reply', p.runDir, '--prompt', '--json']);
