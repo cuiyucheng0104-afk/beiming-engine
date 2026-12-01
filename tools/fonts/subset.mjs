@@ -122,7 +122,7 @@ export const command = defineCommand({
   summary: '按作品 film.json 的文字，从锁定的完整 OFL 字体离线生成本片字体子集与覆盖率报告；缺字直接失败',
   usage: ['node tools/fonts/subset.mjs <作品目录> [--check] [--cache <目录>] [--python <解释器>] [--json]'],
   description: [
-    '产物写进 <作品目录>/fonts/：<字族>-<字重>.woff2、fonts.json（清单 + 每条文字的覆盖率报告）、OFL 许可全文。提交进作品源码。',
+    '产物写进 <作品目录>/fonts/：<字族>-<字重>.<内容哈希>.woff2、fonts.json（清单 + 每条文字的覆盖率报告）、OFL 许可全文。提交进作品源码。',
     'film.json 里这样写：',
     '  "fonts": [ { "family": "BM Title", "source": "ma-shan-zheng" },',
     '             { "family": "BM Text", "source": "noto-sans-sc", "weight": 400, "extra": "0123456789" } ],',
@@ -190,6 +190,7 @@ export const command = defineCommand({
       const manifest = { schemaVersion: 1, generator: GEN, film: filmId, inputs: sha256(JSON.stringify(items.map(x => [x.family, x.src.id, x.src.sha256, x.weight, x.chars, GEN]))), fontTools: py.fontTools, fonts: [], licenses: [], coverage: [] };
       const licenses = new Map();
       const stagedFonts = [];
+      const usedOutFiles = new Set();
       for (const it of items) {
         const src = srcInfo.get(it.src.id);
         let from = src.path;
@@ -201,7 +202,7 @@ export const command = defineCommand({
         }
         const txt = path.join(tmp, `.in-${stem}.txt`);
         fs.writeFileSync(txt, it.chars, 'utf8');
-        const dst = path.join(outDir, it.file), dstTmp = path.join(tmp, it.file);
+        const dstTmp = path.join(tmp, it.file);
         await runPy(py, ['-m', 'fontTools.subset', from, `--text-file=${txt}`, `--output-file=${dstTmp}`, '--flavor=woff2',
           '--layout-features=*', '--name-IDs=*', '--name-languages=*', '--name-legacy', '--notdef-outline', '--no-hinting', '--drop-tables+=DSIG'],
         { what: `${it.family} 子集化`, epoch, timeoutSec, onCleanup: ctx.onCleanup });
@@ -211,9 +212,23 @@ export const command = defineCommand({
         const lic = path.basename(it.src.licenseFile);
         licenses.set(lic, it.src);
         const sha = sha256File(dstTmp), bytes = fs.statSync(dstTmp).size;
-        stagedFonts.push({ tmpPath: dstTmp, dst, it, bytes });
+        // 带内容哈希的文件名确保新子集不覆写上一版可用文件；fonts.json 切换成功后再清理旧文件
+        let hashLen = 8;
+        let outFile = `${stem}.${sha.slice(0, hashLen)}.woff2`;
+        while (
+          usedOutFiles.has(outFile)
+          || (fs.existsSync(path.join(outDir, outFile)) && sha256File(path.join(outDir, outFile)) !== sha)
+        ) {
+          if (hashLen >= sha.length) break;
+          hashLen += 4;
+          outFile = `${stem}.${sha.slice(0, hashLen)}.woff2`;
+        }
+        usedOutFiles.add(outFile);
+        const dst = path.join(outDir, outFile);
+        const reuseExisting = fs.existsSync(dst) && sha256File(dst) === sha;
+        stagedFonts.push({ tmpPath: dstTmp, dst, reuseExisting, it, bytes });
         manifest.fonts.push({
-          family: it.family, file: it.file, weight: String(it.weight), style: 'normal',
+          family: it.family, file: outFile, weight: String(it.weight), style: 'normal',
           chars: it.chars, codepoints: it.cps.length, unicodeRange: unicodeRange(new Set(it.cps)),
           sha256: sha, bytes, texts: it.texts,
           source: { id: it.src.id, family: it.src.family, style: it.src.style, version: it.src.version, sha256: it.src.sha256, license: it.src.license, licenseFile: lic, copyright: it.src.copyright, reservedFontNames: it.src.reservedFontNames || [] },
@@ -231,7 +246,8 @@ export const command = defineCommand({
         fs.writeFileSync(tmpPath, licenseText(src));
         manifest.licenses.push(lic);
         const sha = sha256File(tmpPath);
-        stagedLicenses.push({ tmpPath, dst });
+        const reuseExisting = fs.existsSync(dst) && sha256File(dst) === sha;
+        stagedLicenses.push({ tmpPath, dst, reuseExisting });
         outputs.push({ path: rel(dst), sha256: sha, kind: 'license' });
       }
       const mf = path.join(outDir, 'fonts.json'), mfTmp = path.join(tmp, 'fonts.json');
@@ -239,14 +255,29 @@ export const command = defineCommand({
       const mfSha = sha256File(mfTmp);
       let old = [];
       try { old = JSON.parse(fs.readFileSync(mf, 'utf8')).fonts || []; } catch { old = []; }
-      // 所有子集、许可与清单均已就绪，统一原子改名提交到目标目录
-      for (const s of stagedFonts) {
-        fs.renameSync(s.tmpPath, s.dst);
-        ctx.log.info(`✓ ${s.it.family} ← ${s.it.src.family} ${s.it.src.version}：${s.it.cps.length} 个字 → ${rel(s.dst)}（${s.bytes} 字节）`);
+      // 所有子集、许可与清单均已就绪：先放不覆写旧文件名的新子集，再原子切换 fonts.json；若切换失败清理本次新文件
+      const placedFiles = [];
+      try {
+        for (const s of stagedFonts) {
+          if (!s.reuseExisting) {
+            fs.renameSync(s.tmpPath, s.dst);
+            placedFiles.push(s.dst);
+          }
+          ctx.log.info(`✓ ${s.it.family} ← ${s.it.src.family} ${s.it.src.version}：${s.it.cps.length} 个字 → ${rel(s.dst)}（${s.bytes} 字节）`);
+        }
+        for (const s of stagedLicenses) {
+          if (!s.reuseExisting) {
+            const existed = fs.existsSync(s.dst);
+            fs.renameSync(s.tmpPath, s.dst);
+            if (!existed) placedFiles.push(s.dst);
+          }
+        }
+        fs.renameSync(mfTmp, mf);
+        committed = true;
+      } catch (e) {
+        for (const p of placedFiles) fs.rmSync(p, { force: true });
+        throw e;
       }
-      for (const s of stagedLicenses) fs.renameSync(s.tmpPath, s.dst);
-      fs.renameSync(mfTmp, mf);
-      committed = true;
       // 旧的、本片已不用的子集文件删掉（只删本工具生成的 *.woff2，别的文件不碰）
       const keep = new Set(manifest.fonts.map(f => f.file));
       for (const f of old) if (f.file && !keep.has(f.file) && /^[\w.-]+\.woff2$/.test(f.file)) fs.rmSync(path.join(outDir, f.file), { force: true });

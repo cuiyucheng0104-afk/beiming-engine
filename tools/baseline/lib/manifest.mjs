@@ -17,7 +17,7 @@
 //   toBaseline(capture, approval) → 集合基线对象（去掉本机路径）；approval 为 null 时是候选
 //   validateManifest(m, { allowCandidate }) / validatePlatform(doc, pk)   → 错误列表（repo-check 规则也用）
 //   diffFrames(before, after)  → { added, removed, changed }
-//   appendApproval(root, rec) / readApprovals(root)
+//   appendApproval(root, rec) / appendApprovals(root, recs) / readApprovals(root)
 //   referencePath(root, id, pk) / listReferences(root)
 import fs from 'node:fs';
 import path from 'node:path';
@@ -120,10 +120,42 @@ export function readApprovals(root) {
     try { return JSON.parse(l); } catch { return { invalid: true, line: i + 1 }; }
   });
 }
-export function appendApproval(root, rec) {
+function sameApproval(a, b) {
+  if (!a || a.invalid || !b) return false;
+  const eq = k => (a[k] ?? null) === (b[k] ?? null);
+  return eq('kind') && eq('referenceId') && eq('set') && eq('platformKey') && eq('device')
+    && eq('by') && eq('reason') && eq('commit') && eq('ref') && eq('capturedAt')
+    && eq('before') && eq('after') && eq('setHash')
+    && JSON.stringify(a.added ?? null) === JSON.stringify(b.added ?? null)
+    && JSON.stringify(a.removed ?? null) === JSON.stringify(b.removed ?? null)
+    && JSON.stringify(a.changed ?? null) === JSON.stringify(b.changed ?? null);
+}
+export function appendApprovals(root, recs) {
+  const list = Array.isArray(recs) ? recs : [recs];
+  if (!list.length) return [];
   const f = path.join(root, APPROVALS);
-  fs.mkdirSync(path.dirname(f), { recursive: true });
-  fs.appendFileSync(f, JSON.stringify(rec) + '\n');
+  const existing = readApprovals(root).filter(r => !r.invalid);
+  const toWrite = [];
+  const persisted = [];
+  for (const rec of list) {
+    const hit = existing.find(r => sameApproval(r, rec)) || toWrite.find(r => sameApproval(r, rec));
+    if (hit) { persisted.push(hit); continue; }
+    toWrite.push(rec);
+    persisted.push(rec);
+  }
+  if (toWrite.length) {
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    let prefix = '';
+    if (fs.existsSync(f)) {
+      const raw = fs.readFileSync(f, 'utf8');
+      if (raw.length && !raw.endsWith('\n')) prefix = '\n';
+    }
+    fs.appendFileSync(f, prefix + toWrite.map(r => JSON.stringify(r) + '\n').join(''));
+  }
+  return persisted;
+}
+export function appendApproval(root, rec) {
+  return appendApprovals(root, [rec])[0];
 }
 export function readManifest(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
@@ -143,7 +175,7 @@ export function writePlatform(root, pk, doc) {
   fs.mkdirSync(path.dirname(f), { recursive: true });
   const tmp = `${f}.tmp-${process.pid}`;
   fs.writeFileSync(tmp, JSON.stringify({ schema: PLATFORM_SCHEMA, platformKey: pk, sets }, null, 1) + '\n');
-  fs.renameSync(tmp, f);
+  try { fs.renameSync(tmp, f); } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
   return f;
 }
 export function listPlatforms(root) {

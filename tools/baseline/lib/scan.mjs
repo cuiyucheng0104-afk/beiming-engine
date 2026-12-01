@@ -26,6 +26,10 @@ const REGEX_KEYWORDS = new Set([
   'return', 'case', 'throw', 'delete', 'void', 'typeof', 'yield', 'await',
   'in', 'instanceof', 'else', 'do', 'default', 'new',
 ]);
+const EXPR_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'delete', 'void', 'typeof', 'yield', 'await',
+  'in', 'instanceof', 'default', 'new',
+]);
 const CTRL_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 const isIdentStart = c => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '_' || c === '$' || c.charCodeAt(0) > 127;
 const isIdentPart = c => isIdentStart(c) || (c >= '0' && c <= '9');
@@ -61,9 +65,20 @@ function scanRegexEnd(src, start) {
 // 把注释、字符串与正则字面量替换成空格（保留换行与列号），只留代码
 export function stripCode(src) {
   let out = '', i = 0, state = 'code', quote = '';
-  let regexAllowed = true, afterDot = false, lastCtrl = false;
-  const tplStack = [];     // 每层模板插值：{ braces, parenDepth }
-  const parenStack = [];   // 每层括号是否为 if/while/for/with 条件括号
+  let regexAllowed = true, expectExpr = false, afterDot = false, lastCtrl = false;
+  let afterAsyncExpr = false, afterExport = false, afterExportDefault = false;
+  let pendingFnExpr = false, nextBraceExpr = false;
+  const tplStack = [];     // 每层模板插值：{ braces, scopeDepth }
+  const scopeStack = [{ kind: 'root', ternary: 0, pendingClass: false }];
+  const resetTransient = () => {
+    afterDot = false;
+    lastCtrl = false;
+    afterAsyncExpr = false;
+    afterExport = false;
+    afterExportDefault = false;
+    pendingFnExpr = false;
+    nextBraceExpr = false;
+  };
   while (i < src.length) {
     const c = src[i], n = src[i + 1];
     if (state === 'code') {
@@ -71,14 +86,14 @@ export function stripCode(src) {
       if (c === '/' && n === '*') { state = 'block'; out += '  '; i += 2; continue; }
       if (c === '"' || c === "'" || c === '`') { state = 'str'; quote = c; out += ' '; i++; continue; }
       if (c === '<' && n === '/') {
-        out += '</'; i += 2; regexAllowed = false; afterDot = false; lastCtrl = false; continue;
+        out += '</'; i += 2; regexAllowed = false; expectExpr = false; resetTransient(); continue;
       }
       if (c === '/' && regexAllowed) {
         const end = scanRegexEnd(src, i);
         if (end !== -1) {
           out += ' '.repeat(end - i);
           i = end;
-          regexAllowed = false; afterDot = false; lastCtrl = false;
+          regexAllowed = false; expectExpr = false; resetTransient();
           continue;
         }
       }
@@ -89,65 +104,132 @@ export function stripCode(src) {
         let j = i + 1;
         while (j < src.length && isIdentPart(src[j])) j++;
         const word = src.slice(i, j);
-        regexAllowed = !afterDot && REGEX_KEYWORDS.has(word);
-        lastCtrl = !afterDot && CTRL_KEYWORDS.has(word);
-        afterDot = false;
+        if (!afterDot && word === 'async') {
+          const prevExpr = expectExpr && !afterExportDefault;
+          regexAllowed = false; expectExpr = false; resetTransient();
+          afterAsyncExpr = prevExpr;
+        } else if (!afterDot && word === 'export') {
+          regexAllowed = false; expectExpr = false; resetTransient();
+          afterExport = true;
+        } else if (!afterDot && word === 'default' && afterExport) {
+          regexAllowed = true; expectExpr = true; resetTransient();
+          afterExportDefault = true;
+        } else if (!afterDot && word === 'function') {
+          const isFnExpr = (expectExpr && !afterExportDefault) || afterAsyncExpr;
+          regexAllowed = false; expectExpr = false; resetTransient();
+          pendingFnExpr = isFnExpr;
+        } else if (!afterDot && word === 'class') {
+          if (expectExpr && !afterExportDefault) scopeStack[scopeStack.length - 1].pendingClass = true;
+          regexAllowed = false; expectExpr = false; resetTransient();
+        } else {
+          const keepFnName = !afterDot && pendingFnExpr && !REGEX_KEYWORDS.has(word);
+          regexAllowed = !afterDot && REGEX_KEYWORDS.has(word);
+          expectExpr = !afterDot && EXPR_KEYWORDS.has(word);
+          const ctrl = !afterDot && CTRL_KEYWORDS.has(word);
+          resetTransient();
+          lastCtrl = ctrl;
+          pendingFnExpr = keepFnName;
+        }
         out += word; i = j; continue;
       }
       if ((c >= '0' && c <= '9') || (c === '.' && n >= '0' && n <= '9')) {
         let j = i + 1;
         while (j < src.length && (isIdentPart(src[j]) || src[j] === '.')) j++;
-        regexAllowed = false; afterDot = false; lastCtrl = false;
+        regexAllowed = false; expectExpr = false; resetTransient();
         out += src.slice(i, j); i = j; continue;
       }
       if (c === '.' && n === '.' && src[i + 2] === '.') {
-        out += '...'; i += 3; regexAllowed = true; afterDot = false; lastCtrl = false; continue;
+        out += '...'; i += 3; regexAllowed = true; expectExpr = true; resetTransient(); continue;
       }
       if (c === '?' && n === '.' && !(src[i + 2] >= '0' && src[i + 2] <= '9')) {
-        out += '?.'; i += 2; regexAllowed = false; afterDot = true; lastCtrl = false; continue;
+        out += '?.'; i += 2; regexAllowed = false; expectExpr = false; resetTransient(); afterDot = true; continue;
+      }
+      if (c === '?' && n === '?') {
+        const step = src[i + 2] === '=' ? 3 : 2;
+        out += src.slice(i, i + step); i += step; regexAllowed = true; expectExpr = true; resetTransient(); continue;
+      }
+      if (c === '?') {
+        scopeStack[scopeStack.length - 1].ternary++;
+        out += '?'; i++; regexAllowed = true; expectExpr = true; resetTransient(); continue;
+      }
+      if (c === ':') {
+        const top = scopeStack[scopeStack.length - 1];
+        if (top.ternary > 0) {
+          top.ternary--;
+          expectExpr = true;
+        } else if (top.kind === 'expr') {
+          expectExpr = true;
+        } else {
+          expectExpr = false;
+        }
+        regexAllowed = true; resetTransient();
+        out += ':'; i++; continue;
+      }
+      if (c === '=' && n === '>') {
+        out += '=>'; i += 2; regexAllowed = true; expectExpr = false; resetTransient(); continue;
+      }
+      if (c === ';') {
+        scopeStack[scopeStack.length - 1].pendingClass = false;
+        out += ';'; i++; regexAllowed = true; expectExpr = false; resetTransient(); continue;
       }
       if (c === '.' || c === '#') {
-        out += c; i++; regexAllowed = false; afterDot = true; lastCtrl = false; continue;
+        out += c; i++; regexAllowed = false; expectExpr = false; resetTransient(); afterDot = true; continue;
       }
       if ((c === '+' && n === '+') || (c === '-' && n === '-')) {
-        out += c + n; i += 2; afterDot = false; lastCtrl = false; continue;
+        out += c + n; i += 2; resetTransient(); continue;
       }
       if (c === '(') {
-        parenStack.push(lastCtrl);
-        regexAllowed = true; afterDot = false; lastCtrl = false;
+        scopeStack.push({ kind: 'paren', isCtrl: lastCtrl, isFnExpr: pendingFnExpr, ternary: 0, pendingClass: false });
+        regexAllowed = true; expectExpr = true; resetTransient();
         out += c; i++; continue;
       }
       if (c === ')') {
-        regexAllowed = parenStack.length ? parenStack.pop() : false;
-        afterDot = false; lastCtrl = false;
+        const top = scopeStack.length > 1 && scopeStack[scopeStack.length - 1].kind === 'paren' ? scopeStack.pop() : null;
+        regexAllowed = top ? top.isCtrl : false;
+        expectExpr = false; resetTransient();
+        nextBraceExpr = Boolean(top?.isFnExpr);
         out += c; i++; continue;
       }
       if (c === '[') {
-        regexAllowed = true; afterDot = false; lastCtrl = false;
+        scopeStack.push({ kind: 'bracket', ternary: 0, pendingClass: false });
+        regexAllowed = true; expectExpr = true; resetTransient();
         out += c; i++; continue;
       }
       if (c === ']') {
-        regexAllowed = false; afterDot = false; lastCtrl = false;
+        if (scopeStack.length > 1 && scopeStack[scopeStack.length - 1].kind === 'bracket') scopeStack.pop();
+        regexAllowed = false; expectExpr = false; resetTransient();
         out += c; i++; continue;
       }
       if (c === '{') {
+        const top = scopeStack[scopeStack.length - 1];
+        const isExpr = nextBraceExpr || top.pendingClass || expectExpr;
+        top.pendingClass = false;
         if (tplStack.length) tplStack[tplStack.length - 1].braces++;
-        regexAllowed = true; afterDot = false; lastCtrl = false;
+        scopeStack.push({ kind: isExpr ? 'expr' : 'block', ternary: 0, pendingClass: false });
+        regexAllowed = true; expectExpr = false; resetTransient();
         out += c; i++; continue;
       }
       if (c === '}') {
         if (tplStack.length && tplStack[tplStack.length - 1].braces === 0) {
           const top = tplStack.pop();
-          parenStack.length = top.parenDepth;
+          scopeStack.length = top.scopeDepth;
           state = 'str'; quote = '`';
           out += ' '; i++; continue;
         }
         if (tplStack.length) tplStack[tplStack.length - 1].braces--;
-        regexAllowed = true; afterDot = false; lastCtrl = false;
+        const closed = scopeStack.length > 1
+          && (scopeStack[scopeStack.length - 1].kind === 'expr' || scopeStack[scopeStack.length - 1].kind === 'block')
+          ? scopeStack.pop()
+          : null;
+        // 表达式结尾的 `}`（对象字面量 / 函数表达式 / 类表达式）后 `/` 是除法；语句块结尾的 `}` 后 `/` 可起正则
+        regexAllowed = closed?.kind !== 'expr';
+        expectExpr = false; resetTransient();
         out += c; i++; continue;
       }
+      const keepFnStar = c === '*' && pendingFnExpr;
       out += c; i++;
-      regexAllowed = true; afterDot = false; lastCtrl = false;
+      regexAllowed = true; expectExpr = true; resetTransient();
+      pendingFnExpr = keepFnStar;
       continue;
     }
     if (state === 'line') { if (c === '\n') { state = 'code'; out += '\n'; } else out += ' '; i++; continue; }
@@ -163,19 +245,20 @@ export function stripCode(src) {
       out += '  '; i += 2; continue;
     }
     if (quote === '`' && c === '$' && n === '{') {
-      tplStack.push({ braces: 0, parenDepth: parenStack.length });
+      tplStack.push({ braces: 0, scopeDepth: scopeStack.length });
+      scopeStack.push({ kind: 'tpl', ternary: 0, pendingClass: false });
       state = 'code';
-      regexAllowed = true; afterDot = false; lastCtrl = false;
+      regexAllowed = true; expectExpr = true; resetTransient();
       out += '  '; i += 2; continue;
     }
     if (c === quote) {
       state = 'code';
-      regexAllowed = false; afterDot = false; lastCtrl = false;
+      regexAllowed = false; expectExpr = false; resetTransient();
       out += ' '; i++; continue;
     }
     if (quote !== '`' && c === '\n') {
       state = 'code';
-      regexAllowed = true; afterDot = false; lastCtrl = false;
+      regexAllowed = true; expectExpr = false; resetTransient();
       out += '\n'; i++; continue;
     }
     out += c === '\n' ? '\n' : ' '; i++;

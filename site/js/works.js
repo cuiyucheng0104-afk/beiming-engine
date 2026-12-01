@@ -181,16 +181,46 @@ export function initWorks(root, options = {}) {
     return host;
   }
 
-  // 同一行最后一格（跳过筛掉的格子与放映台本身）
-  function rowEnd(frame) {
-    const top = frame.offsetTop;
-    let end = frame;
-    for (let n = frame.nextElementSibling; n; n = n.nextElementSibling) {
-      if (n.classList.contains('wk-screen-row') || n.hidden) continue;
-      if (n.offsetTop !== top) break;
-      end = n;
+  // 当前网格一行的列数：优先读 CSS Grid 解析后的列轨道数，无样式引擎时按可见卡片各行最大格数兜底
+  function gridCols(grid, visible) {
+    if (typeof getComputedStyle === 'function') {
+      const tpl = getComputedStyle(grid)?.gridTemplateColumns;
+      if (typeof tpl === 'string') {
+        const trimmed = tpl.replace(/\[[^\]]*\]/g, '').trim();
+        if (trimmed && trimmed !== 'none' && !/\b(?:repeat|minmax)\s*\(/.test(trimmed)) {
+          const tracks = trimmed.split(/\s+/).filter(Boolean);
+          if (tracks.length) return tracks.length;
+        }
+      }
     }
-    return end;
+    let cols = 0;
+    let run = 0;
+    let lastTop = null;
+    for (const el of visible) {
+      const top = el.offsetTop;
+      if (top === lastTop) {
+        run += 1;
+      } else {
+        lastTop = top;
+        run = 1;
+      }
+      if (run > cols) cols = run;
+    }
+    return cols || 1;
+  }
+
+  // 同一行最后一格（按可见卡片顺序与当前列数重算，避免已展开的放映台占满旧行挤走后续卡片）
+  function rowEnd(frame) {
+    const grid = gridSheetOf(frame);
+    if (!grid) return frame;
+    const visible = Array.from(grid.children).filter(
+      (n) => !n.classList.contains('wk-screen-row') && !n.hidden,
+    );
+    const idx = visible.indexOf(frame);
+    if (idx < 0) return frame;
+    const cols = gridCols(grid, visible);
+    const endIdx = Math.min(visible.length - 1, Math.floor(idx / cols) * cols + cols - 1);
+    return visible[endIdx];
   }
 
   function placeHost(frame, host) {
@@ -320,8 +350,9 @@ export function initWorks(root, options = {}) {
     revealFrames(frames, true);
 
     const host = hostFor(frame);
+    const targetEnd = isGridHost(host) ? rowEnd(frame) : null;
     const sameSpot = Boolean(current) && host === currentHost &&
-      (!isGridHost(host) || rowEnd(frame) === rowEnd(current));
+      (!isGridHost(host) || (targetEnd === rowEnd(current) && targetEnd.nextElementSibling === host));
     if (current && !sameSpot) closeNow();
     if (current) {
       current.classList.remove('is-current');

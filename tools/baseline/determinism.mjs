@@ -6,13 +6,14 @@
 //   node tools/baseline/determinism.mjs --scan-only [--path <目录>]…   只做静态扫描
 // 命令约定（参数、--help、--json 信封、退出码、信号收尾）用 tools/lib/cli.mjs（docs/CLI.md）。
 import { readFilmDocument } from '../lib/film-json.mjs';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineCommand, runCli, isMain } from '../lib/cli.mjs';
 import { CliError, EXIT, codeFor, usage, log, setQuiet, bindCleanups, echoWarnings, parseSize, sha256File, displayPath } from './lib/cli.mjs';
 import { runWorker, materializeTemplate, noBrowserHint } from './lib/capture.mjs';
-import { decodePNG, encodePNG, pixelSha256 } from './lib/png.mjs';
+import { decodePNG, encodePNG } from './lib/png.mjs';
 import { compareImages, diffHeatmap } from './lib/metrics.mjs';
 import { scanFiles, listFiles, defaultTargets, loadAllow } from './lib/scan.mjs';
 import { runId, headCommit, dirtyPixelPaths } from './lib/git.mjs';
@@ -56,12 +57,75 @@ function scanTargets(dir, template = null) {
 
 const slug = (s, fallback) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || fallback;
 
+function rgbaSha256(px, width, height) {
+  return createHash('sha256').update(`RGBA8 ${width}x${height}\n`).update(px).digest('hex');
+}
+
 function rgbaToRgb(px, width, height) {
   const rgb = Buffer.allocUnsafe(width * height * 3);
   for (let i = 0, p = 0, q = 0, n = width * height; i < n; i++, p += 4, q += 3) {
     rgb[q] = px[p]; rgb[q + 1] = px[p + 1]; rgb[q + 2] = px[p + 2];
   }
   return { width, height, rgb };
+}
+
+function compareRgbaImages(a, b) {
+  if (a.width !== b.width || a.height !== b.height) {
+    return { identical: false, sizeMismatch: true, sizeA: [a.width, a.height], sizeB: [b.width, b.height] };
+  }
+  const rgbStats = compareImages(rgbaToRgb(a.rgba, a.width, a.height), rgbaToRgb(b.rgba, b.width, b.height));
+  const A = a.rgba, B = b.rgba, n = a.width * a.height;
+  let differing = 0, above1 = 0, above2 = 0, maxDiff = 0, sse = 0;
+  let alphaDiffering = 0, alphaMaxDiff = 0;
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    const dr = A[p] - B[p], dg = A[p + 1] - B[p + 1], db = A[p + 2] - B[p + 2], da = A[p + 3] - B[p + 3];
+    if (dr === 0 && dg === 0 && db === 0 && da === 0) continue;
+    const ad = Math.abs(da);
+    if (ad > 0) {
+      alphaDiffering++;
+      if (ad > alphaMaxDiff) alphaMaxDiff = ad;
+    }
+    const m = Math.max(Math.abs(dr), Math.abs(dg), Math.abs(db), ad);
+    differing++;
+    if (m > 1) above1++;
+    if (m > 2) above2++;
+    if (m > maxDiff) maxDiff = m;
+    sse += dr * dr + dg * dg + db * db + da * da;
+  }
+  if (!alphaDiffering) return { ...rgbStats, alphaDiffering: 0, alphaMaxDiff: 0 };
+  const mse = sse / (n * 4);
+  return {
+    identical: false, pixels: n, differing,
+    fracDiffer: differing / n, fracAbove1: above1 / n, fracAbove2: above2 / n, maxDiff,
+    alphaDiffering, alphaMaxDiff,
+    psnr: Math.round(10 * Math.log10((255 * 255) / mse) * 1000) / 1000,
+    ssim: rgbStats.ssim, ssimRGB: rgbStats.ssimRGB,
+  };
+}
+
+function diffRgbaHeatmap(a, b, { gain = 8 } = {}) {
+  const w = Math.min(a.width, b.width), h = Math.min(a.height, b.height);
+  const out = Buffer.allocUnsafe(w * h * 3);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const pa = (y * a.width + x) * 4, pb = (y * b.width + x) * 4, o = (y * w + x) * 3;
+      const rgbDiff = Math.max(Math.abs(a.rgba[pa] - b.rgba[pb]), Math.abs(a.rgba[pa + 1] - b.rgba[pb + 1]), Math.abs(a.rgba[pa + 2] - b.rgba[pb + 2]));
+      const alphaDiff = Math.abs(a.rgba[pa + 3] - b.rgba[pb + 3]);
+      const m = Math.max(rgbDiff, alphaDiff);
+      if (m === 0) {
+        const l = (b.rgba[pb] * 0.2126 + b.rgba[pb + 1] * 0.7152 + b.rgba[pb + 2] * 0.0722) * 0.28;
+        out[o] = out[o + 1] = out[o + 2] = l;
+      } else if (rgbDiff > 0) {
+        const v = Math.min(1, (m * gain) / 255);
+        out[o] = 255; out[o + 1] = Math.round(235 * (1 - v)); out[o + 2] = Math.round(60 * (1 - v));
+      } else {
+        // 仅 alpha 差异时用青蓝系高亮，避免透明黑与不透明黑在 RGB 热图中隐身
+        const v = Math.min(1, (alphaDiff * gain) / 255);
+        out[o] = Math.round(60 * (1 - v)); out[o + 1] = Math.round(235 * (1 - v * 0.5)); out[o + 2] = 255;
+      }
+    }
+  }
+  return { width: w, height: h, rgb: out };
 }
 
 function selectSamples({ film, dir, fps, N, W, seed, opts }) {
@@ -97,10 +161,11 @@ function buildRows({ frames, fps, pick, outDir, hashesFor, pairImages }) {
       const pair = pairImages(f);
       if (pair) {
         const [A, C] = pair;
-        row.stats = compareImages(A, C);
+        const isRgba = Boolean(A?.rgba && C?.rgba);
+        row.stats = isRgba ? compareRgbaImages(A, C) : compareImages(A, C);
         if (!row.stats.identical && !row.stats.sizeMismatch) {
           const name = `f${String(f).padStart(5, '0')}-fresh-vs-sequential.png`;
-          fs.writeFileSync(path.join(outDir, 'diff', name), encodePNG(diffHeatmap(A, C)));
+          fs.writeFileSync(path.join(outDir, 'diff', name), encodePNG(isRgba ? diffRgbaHeatmap(A, C) : diffHeatmap(A, C)));
           row.diff = `diff/${name}`;
         }
       }
@@ -305,7 +370,8 @@ async function runOffscreenDeterminism({ dir, label, film, size, fps, W, seed, g
 
     const { pick, per, frames, warnings } = selectSamples({ film, dir, fps, N, W, seed, opts });
 
-    const rgbOf = px => rgbaToRgb(px, size[0], size[1]);
+    const rgbaOf = px => ({ width: size[0], height: size[1], rgba: Uint8Array.from(px) });
+    const hashOf = px => rgbaSha256(px, size[0], size[1]);
     const wantSet = new Set(frames);
 
     log('① 新宿主单帧（每帧新建独立 Host）');
@@ -314,9 +380,9 @@ async function runOffscreenDeterminism({ dir, label, film, size, fps, W, seed, g
       const h = await createHost({ gpu: loadedGpu, width: size[0], height: size[1], fps, device: ownerHost.device, query });
       try {
         const w = await h.load(entry);
-        const img = rgbOf(await h.renderFrame(w, f));
+        const img = rgbaOf(await h.renderFrame(w, f));
         freshImg.set(f, img);
-        freshHash.set(f, pixelSha256(img));
+        freshHash.set(f, hashOf(img.rgba));
       } finally { h.dispose(); }
     }
 
@@ -329,7 +395,7 @@ async function runOffscreenDeterminism({ dir, label, film, size, fps, W, seed, g
       const h = await createHost({ gpu: loadedGpu, width: size[0], height: size[1], fps, device: ownerHost.device, query });
       try {
         const w = await h.load(entry);
-        for (const f of shufOrder) shufHash.set(f, pixelSha256(rgbOf(await h.renderFrame(w, f))));
+        for (const f of shufOrder) shufHash.set(f, hashOf(await h.renderFrame(w, f)));
       } finally { h.dispose(); }
     }
 
@@ -343,9 +409,9 @@ async function runOffscreenDeterminism({ dir, label, film, size, fps, W, seed, g
           host: h, work: w, from: 0, to: frames.at(-1) + 1, inflight: 3,
           onFrame: (f, px) => {
             if (wantSet.has(f)) {
-              const img = rgbOf(px);
+              const img = rgbaOf(px);
               seqImg.set(f, img);
-              seqHash.set(f, pixelSha256(img));
+              seqHash.set(f, hashOf(img.rgba));
             }
           },
         });
@@ -361,7 +427,7 @@ async function runOffscreenDeterminism({ dir, label, film, size, fps, W, seed, g
         const [wA, wB] = await Promise.all([hA.load(entry), hB.load(entry)]);
         const runOne = async (h, w) => {
           const map = new Map();
-          for (const f of frames) map.set(f, pixelSha256(rgbOf(await h.renderFrame(w, f))));
+          for (const f of frames) map.set(f, hashOf(await h.renderFrame(w, f)));
           return map;
         };
         const [mA, mB] = await Promise.all([runOne(hA, wA), runOne(hB, wB)]);

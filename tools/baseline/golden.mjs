@@ -14,7 +14,7 @@ import { compareFrames, summaryLine, worstStats } from './lib/compare.mjs';
 import { headCommit, resolveCommit, commitExists, pixelTreeDigest, dirtyPixelPaths, withSnapshot, runId, isGitRepo, PIXEL_PATHS } from './lib/git.mjs';
 import {
   platformRel, readPlatform, writePlatform, emptyPlatform, referencePath, toBaseline, validateManifest, diffFrames,
-  appendApproval, readManifest, listManifests, listReferences, APPROVALS, PK_RE, REFERENCE_DIR,
+  appendApproval, appendApprovals, readManifest, listManifests, listReferences, APPROVALS, PK_RE, REFERENCE_DIR,
 } from './lib/manifest.mjs';
 import { decodePNG, encodePNG } from './lib/png.mjs';
 import { contactSheet, downscale } from './lib/metrics.mjs';
@@ -435,18 +435,21 @@ async function cmdUpdate(opts, sets, { reference = false } = {}) {
     log(`${s} → ${rel(target)}${reference ? '' : ` 的 ${s}`}：${before ? `新增 ${d.added.length}、删除 ${d.removed.length}、像素变化 ${d.changed.length}` : `首次建立（${baseline.frames.length} 帧）`}${same ? '（与现有基线逐帧相同）' : ''}`);
     result.push({ set: s, manifest: rel(target), platformKey: m.platformKey, device: m.device, frames: baseline.frames.length, before: before?.framesDigest ?? null, after: baseline.framesDigest, ...d, dryRun: !!opts.dryRun, ...(reference ? { referenceId: opts.id } : {}) });
     if (opts.dryRun) continue;
-    if (reference) {
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, JSON.stringify(baseline, null, 1) + '\n');
-    } else {
-      docs[m.platformKey].sets[s] = baseline;
-      writePlatform(ROOT, m.platformKey, docs[m.platformKey]);
-    }
-    appendApproval(ROOT, {
+    const persisted = appendApproval(ROOT, {
       at: approval.at, kind: reference ? 'style-reference' : 'golden-baseline', ...(reference ? { referenceId: opts.id } : {}),
       set: s, platformKey: m.platformKey, device: m.device, by: approval.by, reason: approval.reason, commit: sha,
       ...(opts.ref ? { ref: opts.ref } : {}), before: before?.framesDigest ?? null, after: baseline.framesDigest, setHash: baseline.setHash, ...d,
     });
+    if (persisted?.at) baseline.approval.at = persisted.at;
+    if (reference) {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      const tmp = `${target}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(baseline, null, 1) + '\n');
+      try { fs.renameSync(tmp, target); } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
+    } else {
+      docs[m.platformKey].sets[s] = baseline;
+      writePlatform(ROOT, m.platformKey, docs[m.platformKey]);
+    }
     if (!outputs.some(o => o.file === target)) outputs.push({ file: target, kind: reference ? 'style-reference' : 'golden-manifest' });
   }
   const outs = outputs.map(o => out(o.file, o.kind));
@@ -496,9 +499,11 @@ async function cmdApprove(opts, sets) {
     log(`${p.set}（${pk}）：候选 ${p.frameCount} 帧转正，登记提交 ${p.sha.slice(0, 12)}${p.sha !== p.capturedAt ? `（采集于 ${p.capturedAt.slice(0, 12)}，像素路径摘要一致）` : ''}`);
   }
   if (opts.dryRun) return { data: result };
-  for (const p of pending) doc.sets[p.set] = p.baseline;
+  const persisted = appendApprovals(ROOT, pending.map(p => p.rec));
+  pending.forEach((p, i) => {
+    doc.sets[p.set] = { ...p.baseline, approval: { ...p.baseline.approval, at: persisted[i].at } };
+  });
   const f = writePlatform(ROOT, pk, doc);
-  for (const p of pending) appendApproval(ROOT, p.rec);
   return { outputs: [out(f, 'golden-manifest'), out(path.join(ROOT, APPROVALS), 'approval-log')], data: result };
 }
 

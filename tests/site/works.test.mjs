@@ -717,7 +717,7 @@ function createAnimationMocks() {
   return { gsap, Flip, ScrollTrigger, calls, flushTweens, clearCalls };
 }
 
-function withDomEnv(fn) {
+function withDomEnv(fn, { computedStyle = null } = {}) {
   const doc = new MockDocument();
   const resizeObservers = [];
 
@@ -775,7 +775,7 @@ function withDomEnv(fn) {
     ResizeObserver: MockResizeObserver,
     IntersectionObserver: MockIntersectionObserver,
     requestAnimationFrame: () => 0,
-    getComputedStyle: () => ({ scrollPaddingLeft: '0' }),
+    getComputedStyle: computedStyle || (() => ({ scrollPaddingLeft: '0' })),
   };
 
   const saved = new Map();
@@ -917,10 +917,88 @@ test('网格作品组接入 ResizeObserver，列数变化时放映台跟随挪�
       sheetRO.trigger();
       assert.equal(dom.filmsFrames[1].nextElementSibling, host, '缩窄列数后放映台应挪到新的第 1 行末尾');
       assert.equal(dom.filmsFrames[2].nextElementSibling === host, false, '放映台不应停留在旧行尾');
+
+      // 再拓宽回 3 列后触发 ResizeObserver：放映台应重算行尾挪回索引 2 之后，索引 2 补回第 1 行第 3 列
+      dom.filmsSheet._cols = 3;
+      sheetRO.trigger();
+      assert.ok(dom.filmsFrames[2].nextElementSibling === host, '从 2 列拓宽为 3 列后放映台应挪到第 1 行新行尾（索引 2 之后）');
+      assert.ok(dom.filmsFrames[1].nextElementSibling === dom.filmsFrames[2], '索引 2 应紧跟索引 1，不被放映台挤走');
+      assert.equal(dom.filmsFrames[2].offsetTop, dom.filmsFrames[0].offsetTop, '索引 2 应回到第 1 行与索引 0 对齐');
     } finally {
       works.destroy();
     }
   });
+});
+
+test('发布会网格从 2 列拓宽为 3 列时，各行展开的放映台与筛选态均按可见卡片顺序重算行尾', () => {
+  // 1. 不依赖 getComputedStyle.gridTemplateColumns（原有 DOM 夹具）：第 1 行、第 2 行展开后从 2 列拓宽为 3 列
+  withDomEnv(({ doc, resizeObservers }) => {
+    const dom = createWorksDom(doc, { filmsCols: 2 });
+    const anim = createAnimationMocks();
+    const works = initWorks(dom.root, { gsap: anim.gsap, Flip: anim.Flip, ScrollTrigger: anim.ScrollTrigger });
+
+    try {
+      const sheetRO = resizeObservers.find((ro) => ro.observed.has(dom.filmsSheet));
+      assert.ok(sheetRO);
+
+      // 2 列下点击索引 2（旧第 2 行第 1 格，旧行尾为索引 3）；拓宽为 3 列后索引 2 变为第 1 行末格
+      dom.filmsFrames[2].querySelector('.wk-link').click();
+      const host = dom.filmsFrames[3].nextElementSibling;
+      assert.ok(host && host.classList.contains('wk-screen-row'));
+
+      dom.filmsSheet._cols = 3;
+      sheetRO.trigger();
+      assert.ok(dom.filmsFrames[2].nextElementSibling === host, '索引 2 拓宽后应成为第 1 行末格，放映台紧跟其后');
+      assert.equal(dom.filmsFrames[2].offsetTop, dom.filmsFrames[0].offsetTop, '索引 2 应补回第 1 行');
+
+      // 切回 2 列点击索引 3（旧第 2 行末格），拓宽为 3 列后索引 3 属于第 2 行 [3, 4, 5]，放映台应挪到索引 5 之后
+      dom.filmsSheet._cols = 2;
+      sheetRO.trigger();
+      dom.filmsFrames[3].querySelector('.wk-link').click();
+      assert.ok(dom.filmsFrames[3].nextElementSibling === host);
+
+      dom.filmsSheet._cols = 3;
+      sheetRO.trigger();
+      assert.ok(dom.filmsFrames[5].nextElementSibling === host, '索引 3 拓宽为 3 列后应把放映台挪到第 2 行新行尾（索引 5 之后）');
+      assert.equal(dom.filmsFrames[4].offsetTop, dom.filmsFrames[3].offsetTop, '索引 4 应与索引 3 同处第 2 行');
+      assert.equal(dom.filmsFrames[5].offsetTop, dom.filmsFrames[3].offsetTop, '索引 5 应与索引 3 同处第 2 行');
+    } finally {
+      works.destroy();
+    }
+  });
+
+  // 2. 真实浏览器 CSS Grid 轨道查询：筛选后仅剩 3 张可见卡片，2 列拓宽为 3 列时也能准确挪到第 3 张卡片之后
+  withDomEnv(
+    ({ doc, resizeObservers }) => {
+      const dom = createWorksDom(doc, { sheetCols: 2, filmsCols: 2 });
+      const anim = createAnimationMocks();
+      const works = initWorks(dom.root, { gsap: anim.gsap, Flip: anim.Flip, ScrollTrigger: anim.ScrollTrigger });
+
+      try {
+        const sheetRO = resizeObservers.find((ro) => ro.observed.has(dom.sheet));
+        assert.ok(sheetRO);
+
+        // 筛选 ink：仅索引 0、2、4 可见
+        dom.chips.ink.click();
+        dom.sheetFrames[0].querySelector('.wk-link').click();
+        const host = dom.sheetFrames[2].nextElementSibling;
+        assert.ok(host && host.classList.contains('wk-screen-row'), '2 列筛选态下放映台应插在第 2 张可见卡片（索引 2）后');
+
+        dom.sheet._cols = 3;
+        sheetRO.trigger();
+        assert.ok(dom.sheetFrames[4].nextElementSibling === host, '3 列筛选态下放映台应挪到第 3 张可见卡片（索引 4）后');
+        assert.equal(dom.sheetFrames[4].offsetTop, dom.sheetFrames[0].offsetTop, '索引 4 应与索引 0 同处第 1 行');
+      } finally {
+        works.destroy();
+      }
+    },
+    {
+      computedStyle: (el) => ({
+        scrollPaddingLeft: '0',
+        gridTemplateColumns: el && el._cols ? Array(el._cols).fill('240px').join(' ') : 'none',
+      }),
+    },
+  );
 });
 
 test('画风家族筛选将后续网格分组纳入 Flip 平滑位移，且不误关该组已开放映台', () => {

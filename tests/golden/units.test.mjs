@@ -521,6 +521,40 @@ test('静态扫描：正则内引号、模板插值内嵌花括号与字符串�
     assert.deepEqual(rt.findings.map(f => [f.line, f.api, f.allowed]), [[1, 'Math.random', false]]);
   });
 
+  await t.test('对象/函数/类表达式结尾花括号后的除法不误判为正则，语句块结尾花括号后的正则仍正确剥离', () => {
+    const src = [
+      'const scale = {valueOf() { return 1; }} / Math.random() / 2;',
+      'function f() { return { valueOf() { return 1; } } / Date.now() / 2; }',
+      'const q = ok ? { a: 1 } / performance.now() / 2 : { b: 2 } / Math.random() / 2;',
+      'const nested = { inner: { valueOf() { return 1; } } / Date.now() / 2 };',
+      'const tpl = `${{ valueOf() { return 1; } } / Math.random() / 2}`;',
+      'const fnDiv = function() { return 1; } / Math.random() / 2;',
+      'const clsDiv = class { static valueOf() { return 1; } } / Date.now() / 2;',
+      "if (ok) { foo(); } /don't/.test(s); const a = Math.random();",
+      "{ foo(); } /can't/.test(s); const b = Date.now();",
+      "function decl() { return 1; } /won't/.test(s); const c = performance.now();",
+      'const arrow = () => { return 1; }',
+      "/ain't/.test(s); const d = new Date();",
+      "try { a(); } catch { b(); } /isn't/.test(s); const e = Math.random();",
+    ].join('\n');
+    const r = scanSnippet('brace-div-regex.js', src);
+    assert.deepEqual(r.findings.map(f => [f.line, f.api, f.allowed]), [
+      [1, 'Math.random', false],
+      [2, 'Date.now', false],
+      [3, 'Math.random', false],
+      [3, 'performance.now', false],
+      [4, 'Date.now', false],
+      [5, 'Math.random', false],
+      [6, 'Math.random', false],
+      [7, 'Date.now', false],
+      [8, 'Math.random', false],
+      [9, 'Date.now', false],
+      [10, 'performance.now', false],
+      [12, 'new Date', false],
+      [13, 'Math.random', false],
+    ]);
+  });
+
   await t.test('模板插值内嵌字符串、注释、正则与嵌套模板中的花括号不提前闭合', () => {
     const src = [
       'const t1 = `${"}" + Math.random()}`;',
@@ -598,7 +632,7 @@ test('帧比对：差异热图相对路径 row.diff 始终使用 POSIX 斜杠（
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
-test('确定性检查离屏路径：平台键规范化、RGB 通道口径统一且差图路径为 POSIX 风格', async t => {
+test('确定性检查离屏路径：平台键规范化、完整 RGBA 判定（透明黑与不透明黑必判不一致）且差图路径为 POSIX 风格', async t => {
   const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-det-offscreen-align-')));
   t.after(() => fs.rmSync(d, { recursive: true, force: true }));
 
@@ -630,9 +664,13 @@ test('确定性检查离屏路径：平台键规范化、RGB 通道口径统一�
     '    renderFrame: async (_w, f) => {',
     '      const px = new Uint8Array(width * height * 4);',
     '      for (let i = 0; i < width * height; i++) {',
+    "        if (query === 'mode=alpha') {",
+    '          // 新宿主单帧为全透明黑 [0,0,0,0]，顺序渲染为不透明黑 [0,0,0,255]',
+    '          px[i * 4] = 0; px[i * 4 + 1] = 0; px[i * 4 + 2] = 0; px[i * 4 + 3] = hid <= 3 ? 0 : 255;',
+    '          continue;',
+    '        }',
     '        let r = 80 + f * 10;',
     '        let a = 255;',
-    "        if (query === 'mode=alpha' && hid <= 3) a = 128;",
     "        if (query === 'mode=rgb' && hid <= 3 && f === 1) r = 240;",
     '        px[i * 4] = r; px[i * 4 + 1] = 100; px[i * 4 + 2] = 120; px[i * 4 + 3] = a;',
     '      }',
@@ -663,11 +701,22 @@ test('确定性检查离屏路径：平台键规范化、RGB 通道口径统一�
     assert.equal(rep.device, 'nvidia-corporation-ada-lovelace');
   });
 
-  await t.test('仅 alpha 差异时按统一 RGB 口径一致通过，不产出矛盾报告', () => {
+  await t.test('全透明黑与不透明黑（仅 alpha 不同）必须判不一致，产出非零差值统计与差异热图', () => {
     const r = runDet('mode=alpha', 'alpha');
-    assert.equal(r.status, 0, `仅 alpha 差异时应按统一 RGB 口径通过，实际退出 ${r.status}：${r.stderr}`);
-    const rep = JSON.parse(fs.readFileSync(path.join(d, JSON.parse(r.stdout).runJson), 'utf8'));
-    assert.ok(rep.rows.every(row => row.status === 'same'));
+    assert.equal(r.status, 4, `透明黑与不透明黑必须判不一致（退出 4），实际退出 ${r.status}：${r.stderr}`);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.error.code, 'contract.nondeterministic');
+    const rep = JSON.parse(fs.readFileSync(path.join(d, j.runJson), 'utf8'));
+    assert.ok(rep.rows.every(row => row.status === 'differs'));
+    const badRow = rep.rows.find(row => row.f === 1);
+    assert.notEqual(badRow.hashes.fresh, badRow.hashes.sequential);
+    assert.equal(badRow.stats.identical, false);
+    assert.equal(badRow.stats.maxDiff, 255);
+    assert.equal(badRow.stats.alphaMaxDiff, 255);
+    assert.equal(badRow.diff, 'diff/f00001-fresh-vs-sequential.png');
+    assert.ok(!badRow.diff.includes('\\'));
+    const heat = decodePNG(fs.readFileSync(path.join(d, 'out/alpha', badRow.diff)));
+    assert.ok(heat.rgb.some(v => v > 0), '仅 alpha 差异时热图应明确标出差异像素');
   });
 
   await t.test('RGB 差异时退出 4，stats 与差异热图一致且 row.diff 为 POSIX 斜杠', () => {
