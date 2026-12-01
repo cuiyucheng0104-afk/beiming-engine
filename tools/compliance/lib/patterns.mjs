@@ -87,7 +87,7 @@ const PATH_RULES = [
   { re: /(?<![\w/])\/mnt\/[a-z]\/(?=\S)/g, what: () => 'WSL 挂载的本机盘符（/mnt/<盘>/）' },
   { re: /\\\\wsl(?:\$|\.localhost)\\/gi, what: () => 'WSL 网络路径（\\\\' + 'wsl$…）' },
   { // Windows 盘符路径：盘符加冒号再接反斜杠或斜杠（D 盘下的项目目录、C 盘的 Users 目录等）。系统目录（Windows、Program Files）不算本机隐私。
-    re: /(?<![A-Za-z0-9_])([A-Za-z]):(?:\\\\|\\|\/)(?!\/)([^\\/\s"'`<>|?*\]),;]+)((?: [^\\/"'`<>|?*\]),;]+)*)/g,
+    re: /(?<![A-Za-z0-9_])([A-Za-z]):(?:\\\\|\\|\/)(?!\/)([^\\/\s"'`<>|?*\]),;]+)((?: [^\\/\r\n"'`<>|?*\]),;]+)*)/g,
     check: m => {
       const seg = m[2];
       if (WIN_SYSTEM.test((m[2] + (m[3] || '')).trim())) return false;
@@ -164,7 +164,7 @@ const URL_RE = /https?:\/\/[^\s"'<>`\\)\]]+/g;
 const SIGN_PARAMS = ['OSSAccessKeyId', 'AccessKeyId', 'Signature', 'X-Amz-Signature', 'X-Amz-Credential', 'X-Amz-Security-Token',
   'X-Goog-Signature', 'X-Goog-Credential', 'x-oss-signature', 'x-oss-credential', 'X-Tos-Signature', 'X-Tos-Credential',
   'q-signature', 'auth_key'];
-const SIGN_SET = new Set(SIGN_PARAMS);
+const SIGN_SET = new Set(SIGN_PARAMS.map(p => p.toLowerCase()));
 export function signedUrlInfo(url) {
   const q = url.indexOf('?');
   if (q < 0) return null;
@@ -173,10 +173,14 @@ export function signedUrlInfo(url) {
     return i < 0 ? [kv, ''] : [kv.slice(0, i), kv.slice(i + 1)];
   });
   const names = params.map(([k]) => k);
-  const signed = names.filter(n => SIGN_SET.has(n));
-  const azure = names.includes('sig') && (names.includes('se') || names.includes('sv'));
+  const lowerNames = names.map(n => n.toLowerCase());
+  const signed = names.filter((_, i) => SIGN_SET.has(lowerNames[i]));
+  const azure = lowerNames.includes('sig') && (lowerNames.includes('se') || lowerNames.includes('sv'));
   if (!signed.length && !azure) return null;
-  const get = n => (params.find(([k]) => k === n) || [])[1];
+  const get = n => {
+    const lower = n.toLowerCase();
+    return (params.find(([k]) => k.toLowerCase() === lower) || [])[1];
+  };
   let expires = null;
   const ex = get('Expires') || get('x-oss-expires');
   if (ex && /^\d{9,11}$/.test(ex)) expires = new Date(Number(ex) * 1000);
@@ -185,7 +189,15 @@ export function signedUrlInfo(url) {
     const d = amzDate;
     expires = new Date(Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8), +d.slice(9, 11), +d.slice(11, 13), +d.slice(13, 15)) + Number(amzExp) * 1000);
   }
-  if (!expires && azure && get('se')) { const t = Date.parse(decodeURIComponent(get('se'))); if (!Number.isNaN(t)) expires = new Date(t); }
+  const se = get('se');
+  if (!expires && azure && se) {
+    let decoded;
+    try { decoded = decodeURIComponent(se); } catch { decoded = null; }
+    if (decoded) {
+      const t = Date.parse(decoded);
+      if (!Number.isNaN(t)) expires = new Date(t);
+    }
+  }
   let host = '';
   try { host = new URL(url).host; } catch { host = url.slice(0, q).replace(/^https?:\/\//, '').split('/')[0]; }
   return { host, params: azure ? [...signed, 'sig'] : signed, queryStart: q, expires };
