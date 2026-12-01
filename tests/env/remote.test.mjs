@@ -572,8 +572,10 @@ test('命令自己以非零退出、被信号结束，又没交回用量：运�
     assert.deepEqual(JSON.parse(nonzero.stdout).remote.usageGaps, gapsHere(['no-cost', 'exit-nonzero']));
     const killed = cli(m, ['run', ...local(m), '--no-setup', '--json', '--', 'node', '-e', "process.kill(process.pid, 'SIGKILL')"]);
     assert.equal(record(killed).usage, 'incomplete');
-    assert.deepEqual(record(killed).usageGaps, gapsHere(['no-cost', 'exit-signal']));
-    assert.equal(record(killed).exitSignal, 9);
+    // Windows 没有信号终止：进程自己 kill 自己是 TerminateProcess，Node 的 exit 事件给 code 1、signal null，所以记成 exit-nonzero
+    assert.equal(record(killed).usage, 'incomplete');
+    assert.deepEqual(record(killed).usageGaps, gapsHere(['no-cost', process.platform === 'win32' ? 'exit-nonzero' : 'exit-signal']));
+    assert.equal(record(killed).exitSignal, process.platform === 'win32' ? null : 9);
     const clean = cli(m, ['run', ...local(m), '--no-setup', '--json', '--', 'node', '-e', '0']);
     assert.equal(clean.status, 0, clean.stderr);
     assert.equal(record(clean).usage, usageHere([]));
@@ -581,7 +583,7 @@ test('命令自己以非零退出、被信号结束，又没交回用量：运�
   } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
 });
 
-test('端到端：命令以非零退出、没交回用量时，作业系统进待补账，不按耗时结算', async () => {
+test('端到端：命令以非零退出、被信号结束，没交回用量时，作业系统进待补账，不按耗时结算', async () => {
   const m = miniRepo();
   try {
     const queue = remoteQueue(m, makeJobWorkspace(m.base));
@@ -590,6 +592,12 @@ test('端到端：命令以非零退出、没交回用量时，作业系统进�
     assert.equal(done.status, 'failed');
     assert.equal(queue.readLedger().filter(r => r.jobId === job.id).length, 0, '不许只按耗时结算');
     assert.ok(terminalOf(queue, job.id).pendingSettlement.recover.usageGaps.includes('exit-nonzero'));
+    // 被信号结束（Windows 上表现为非零退出，见上一条测试）：同样标不完整、进待补账、不按耗时结算
+    const killed = enqueueRemote(queue, m, ['node', '-e', "process.kill(process.pid, 'SIGKILL')"]);
+    assert.equal((await queue.runJob(killed.id)).status, 'failed');
+    assert.equal(queue.readLedger().filter(r => r.jobId === killed.id).length, 0, '不许只按耗时结算');
+    const gaps = terminalOf(queue, killed.id).pendingSettlement.recover.usageGaps;
+    assert.ok(gaps.includes('no-cost') && gaps.includes(process.platform === 'win32' ? 'exit-nonzero' : 'exit-signal'), String(gaps));
   } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
 });
 
