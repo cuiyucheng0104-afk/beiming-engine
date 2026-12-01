@@ -40,7 +40,7 @@
 
 同名的 `tests/<域>/` 与源码目录里的测试合成一个域，例如 `tests/engine/` 与 `engine/form/form.test.mjs` 都属于 `engine`。旧的 npm 脚本与域的对应：test:routes → `--only ci,production,tools`，test:engine → `--only engine,lab`，test:audio → `--only audio`，test:cases → `--only tools`。旧 `npm test` 里的 routes:check、cases:check 是检查不是测试，现在在 `tools/check-all.mjs` 里。
 
-每个域的 Node 测试由一个 `node --test` 进程运行，Python 测试由一个解释器进程运行，域与域之间按顺序跑。
+每个域的 Node 测试由一个 `node --test` 进程运行，Python 测试默认由一个解释器进程运行；加上 `--parallel` 时，Python 组与 Node 组分成两条流水线同时跑，且多文件 Python 组（如 `audio:python`）会自动按文件分片并发执行（默认上限 4 进程，受 `tests/<域>/suite.json` 的 `concurrency` 约束，默认限制子进程 BLAS 单线程，也可通过 `--py-workers <n>` 显式指定或传 `1` 关闭分片）。对墙钟耗时做上界断言的 Python 测试文件在模块顶层写一行 `BEIMING_TEST_SERIAL = '<原因>'`：它们不进并发分片，等分片全部跑完再在一个进程里单独跑，结果照常计入；`run-tests.test.mjs` 的「串行名单守卫」查漏标的文件。域与域之间按顺序跑。
 
 - **Python 模块名**：所在目录有 `__init__.py` 时，按相对仓库根的点分名导入，例如 `engine/audio/test_audio.py` 导入为 `engine.audio.test_audio`，包内的绝对导入照常可用。不是包时，把文件所在目录加进 `sys.path`，用文件名导入。
 - **Python 解释器**：依次用 `--python`、`BEIMING_PY`、`BEIMING_PYTHON`、`PYTHON`、`tools/env/py.mjs`（环境包的统一入口）、仓库 `.venv`、`python3`、`python`、`py -3` 中第一个能跑的。明确指定的优先，`--python` 指向的解释器跑不起来时直接报错，不往下猜。
@@ -56,7 +56,7 @@
 
 ## CI 的 job，以及在本机怎么复现
 
-工作流在 `.github/workflows/ci.yml`：unit、check、render（tests-beiming、tests-beiming-api、tests-beiming-bench、tests-rest、smoke 五路并行）、smoke-render（汇总 render 各路）、env-smoke、windows-paths。下面每条命令都与 job 里的一致，在仓库根目录运行。每个 job 都检出完整历史（`fetch-depth: 0`）：金标准清单的源提交都要在本仓库里找得到，浅克隆会报「找不到」。
+工作流在 `.github/workflows/ci.yml`：filter、unit、check、render（tests-beiming、tests-beiming-api、tests-beiming-bench、tests-rest、smoke 五路并行）、smoke-render（汇总 render 各路）、env-smoke-matrix（三平台自检）、env-smoke（汇总 env-smoke-matrix）、windows-paths。直接由 `pull_request` 触发时，`filter` 用 `git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null` 判定变更是否仅限纯文档（根部 `README.md`/`CHANGELOG.md`/`CONTRIBUTING.md`/`CODE_OF_CONDUCT.md`/`SECURITY.md`、`changelog.d/*.md`、`.github/pull_request_template.md`、`.github/ISSUE_TEMPLATE/*.{md,yml,yaml}`、`docs/**/*.md` 大小写不敏感排除 `docs/style-baselines/` 与 `docs/rights/`）或作品站（`site/` 排除被 `run-tests.mjs` 发现的测试文件）；命中时保留 `check` 与 `unit (Node 22)`，跳过重型 `render`、`env-smoke-matrix` 与 `windows-paths`（非矩阵汇总门 `smoke-render` 与 `env-smoke` 在 `filter` 成功且对应上游跳过时绿灯放行，不卡分支保护）。推送 `main`、手动 `workflow_dispatch` 与 `release.yml` 复用（`workflow_call`）一律跑全套。下面每条命令都与 job 里的一致，在仓库根目录运行。每个 job 都检出完整历史（`fetch-depth: 0`）：金标准清单的源提交都要在本仓库里找得到，浅克隆会报「找不到」。
 
 ### unit（Node 22、Python 3.12）
 
@@ -120,7 +120,7 @@ node tools/env/doctor.mjs --route a --json
 node tools/env/doctor.mjs --route c --json
 ```
 
-env-smoke 与 windows-paths 都没有 `continue-on-error`：红了就是红，偶发红灯找根因修、不加重试。建议在分支保护里把它们加为必需检查。
+env-smoke-matrix（三平台自检，由非矩阵汇总门 `env-smoke` 收口）与 windows-paths 都没有 `continue-on-error`：红了就是红，偶发红灯找根因修、不加重试。建议在分支保护里把 `env-smoke`（非矩阵汇总门）与 `windows-paths` 加为必需检查。
 
 ### windows-paths（Windows Server 2025、PowerShell、无 Git Bash）
 

@@ -15,6 +15,8 @@ from engine.audio import dsp as D
 from engine.audio import qa as QA
 from engine.audio import sync_kernel as SK
 
+BEIMING_TEST_SERIAL = '同步核的耗时断言（< 500 毫秒）要独占处理器：分片并发时不进并发分片，最后单独跑'
+
 
 def _build_synthetic_sync_scene(dur_s: float = 10.0, fps: int = 24, sr: int = D.SR):
     """构造 10 s 确定性合成音画同步测试集：非均匀冲击帧点（含奇偶帧），含 actor 轨迹、screen.motion、灰度帧与对齐 sfx。"""

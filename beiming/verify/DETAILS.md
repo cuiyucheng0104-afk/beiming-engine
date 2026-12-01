@@ -133,6 +133,7 @@ const w = welchGate(coreSeeds, cyclesSeeds);                                // �
 
 - **判据**：核心对 Cycles 的 HDR-FLIP 平均值 ≤ k × `pack.floor.seedVsSeedFlipMean`，k = 1.25，等于算过。地板是 Cycles 换种子对 Cycles，同采样、同机器，由标准答案机填进参考包清单（[参考包契约](../kernel/contracts/ref-pack/CONTRACT.md) 3.3、5.4）。
 - **`value` 怎么量**：核心的一张种子图对 Cycles 的一张种子图，采样数都是 `pack.samples`，HDR-FLIP 的参数和标准答案机量地板时一样。不能拿收敛图去比：收敛图的噪声小，门会松约 √2 倍。地板的 FLIP 用哪一种、怎么挑种子，参考包契约 5.4 还是待探针，标准答案机定下来以后两边照同一组参数。
+- **曝光区间**：`hdrFlip` 默认由参考图自己定曝光区间，终点是「中位亮度映射到 0.85」那一档。比一张图的子层（分灯组、光路通道）时，子层大半像素是 0、中位亮度是 0，自己定出的终点会到 +24 档，比的是暗部像素是否恰好为 0。这时用 `options.exposure` 给整幅图（`color` 层）的区间（`hdrFlipExposure(图)` 的返回值），量差距与量地板两边用同一个；对拍阶梯第 5 级这样判子层。不给 `exposure` 时结果与之前逐位相同。
 - **未定线**：`floor` 缺段、缺键或有一项是 `null`，返回 `unset`，不判过，也不产出 `judging`（RP3）。判了的返回 `judging: { metric, k, threshold }`，门值就是地板乘 k（RP4），可以直接放进参考包核对记录的 `judgings`。
 - **拒收**：`value` 不在 [0, 1] 内；地板不在 (0, 1] 内，地板是 0 说明两个种子出了同一张图，是坏包。
 - **只收 FLIP**：峰值信噪比越大越好，乘 k 没有意义，也不适合比带噪的图。

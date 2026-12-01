@@ -21,6 +21,8 @@ import soundfile as sf
 import _audiotest as H
 from engine.audio.voice import align as AL, dialogue as DL, providers as PV, secrets as SEC, subtitles as ST
 
+BEIMING_TEST_SERIAL = '钥匙串查询超时的墙钟上界断言（< 10 秒）：分片并发时不进并发分片，最后单独跑'
+
 FPS = 24
 LINES = [
     {'id': 'L1', 'speaker': 'narrator', 'text': '北冥有鱼，其名为鲲。', 'at': 24},

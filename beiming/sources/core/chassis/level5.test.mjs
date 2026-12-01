@@ -1,4 +1,4 @@
-// 对拍阶梯第 5 级（level5.mjs）的测试。纯逻辑部分任何机器都跑：门读阈值文件、取值点与漏判、核心的出图参数、分位数、逐层判法。
+// 对拍阶梯第 5 级（level5.mjs）的测试。纯逻辑部分任何机器都跑：门读阈值文件、取值点与漏判、核心的出图参数、分位数、逐层判法、子层的曝光区间、分灯组负对照的场景包。
 // 实跑要标准答案机的参考包（1920 × 1080、16 个种子），由命令行跑，不进测试。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { THRESHOLDS } from '../../../verify/floorgate.mjs';
-import { LIMITS, REF_FILTER, REQUIRED, coreArgs, judgeChannel, judgedChannels, level5Points, lumaPercentiles, percentile } from './level5.mjs';
+import { hdrFlipExposure } from '../../../verify/hdrflip.mjs';
+import { LIGHT_NEGATIVE, LIMITS, REF_FILTER, REQUIRED, coreArgs, judgeChannel, judgedChannels, level5Points, lumaPercentiles, percentile, scaledLightsPack, lightNegativeCaught } from './level5.mjs';
 
 const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'level5-')); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
 
@@ -105,4 +106,82 @@ test('逐层判法：能量对、画面不对时 HDR-FLIP 判不过；color 的�
   assert.ok(bad.floor.status === 'fail' && !bad.ok, '清单地板是 0（坏包）判不过、不抛错');
   const zero = new Float32Array(n), zeros = Array.from({ length: 16 }, () => zero), pm = zero.map((_, i) => (i === 0 ? 1 : i === 1 ? -1 : 0));
   assert.equal(judgeChannel('transmissionDirect', w, h, { cores: zeros, seeds: zeros, converged: pm, ref }).ok, false);
+});
+
+test('子层用 color 层的曝光区间：暗部一密一疏不算差，亮处真有差照样判不过；这一层自己的曝光下的读数照记', () => {
+  const w = 48, h = 48, n = w * h;
+  let x = 11;
+  const rnd = () => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return (x >>> 0) / 4294967296; };
+  // 分灯组层：左边 6 列被这盏灯照亮，其余是暗部。参考的暗部是稀疏的亮点（5% 的像素 2e-5），核心是密集的微小值（每个像素 1e-6），期望相同
+  const layer = (dense, gain = 1) => { const a = new Float32Array(3 * n); for (let i = 0; i < n; i++) { const v = i % w < 6 ? gain * (0.5 + 0.02 * rnd()) : dense ? 1e-6 : rnd() < 0.05 ? 2e-5 : 0; a[3 * i] = a[3 * i + 1] = a[3 * i + 2] = v; } return a; };
+  const color = Float32Array.from({ length: 3 * n }, () => 0.3 + 0.02 * rnd());
+  const exposure = hdrFlipExposure({ width: w, height: h, data: color });
+  const seeds = Array.from({ length: 16 }, () => layer(false)), conv = layer(false), ref = {};
+  const dense = Array.from({ length: 16 }, () => layer(true));
+  const own = judgeChannel('lightgroup:rim', w, h, { cores: dense, seeds, converged: conv, ref, welch: false });
+  assert.equal(own.floor.status, 'fail', '这一层自己的曝光区间（终点 +24 档）：密对疏判不过');
+  assert.equal(own.floor.ownExposure, undefined);
+  const now = judgeChannel('lightgroup:rim', w, h, { cores: dense, seeds, converged: conv, ref, welch: false, exposure });
+  assert.ok(now.ok && now.floor.status === 'pass', `color 层的曝光区间：过（${now.floor.value} / ${now.floor.threshold}）`);
+  assert.deepEqual(now.floor.exposure, { from: 'color', start: exposure.startExposure, stop: exposure.stopExposure });
+  assert.ok(now.floor.ownExposure.recordOnly && Math.abs(now.floor.ownExposure.value - own.floor.value) < 1e-12 && now.floor.ownExposure.ratio > THRESHOLDS.k, '旧判法的读数照记');
+  const bright = judgeChannel('lightgroup:rim', w, h, { cores: Array.from({ length: 16 }, () => layer(true, 1.04)), seeds, converged: conv, ref, welch: false, exposure });
+  assert.ok(bright.energyOk && bright.floor.status === 'fail' && !bright.ok, '亮处亮 4%（能量比在门内）：HDR-FLIP 判不过');
+});
+
+test('分灯组的负对照：场景包抄一份，每盏灯的功率乘 1.05；灯的功率不在清单里就报错', (t) => {
+  const root = tmp(t), src = path.join(root, 'p'), out = path.join(root, 'work', 'p');
+  fs.mkdirSync(path.join(src, 'frames'), { recursive: true });
+  fs.writeFileSync(path.join(src, 'frames', 'lights.f32'), 'x');
+  fs.writeFileSync(path.join(src, 'pack.json'), JSON.stringify({ id: 'pack:p@1', lights: [{ name: 'key', watts: 20 }, { name: 'rim', watts: 30 }] }));
+  assert.equal(LIGHT_NEGATIVE, 1.05);
+  assert.equal(scaledLightsPack(src, LIGHT_NEGATIVE, out), out);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(out, 'pack.json'), 'utf8')).lights, [{ name: 'key', watts: 21 }, { name: 'rim', watts: 31.5 }]);
+  assert.equal(fs.readFileSync(path.join(out, 'frames', 'lights.f32'), 'utf8'), 'x');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(src, 'pack.json'), 'utf8')).lights[0], { name: 'key', watts: 20 }, '原来的场景包不动');
+  fs.writeFileSync(path.join(src, 'pack.json'), JSON.stringify({ lights: [{ name: 'sun' }] }));
+  assert.throws(() => scaledLightsPack(src, LIGHT_NEGATIVE, out), /负对照改不了它的功率/);
+  // 灯表带 watts 列：渲染读的是表，改清单不起作用，拒绝
+  fs.writeFileSync(path.join(src, 'pack.json'), JSON.stringify({ lights: [{ name: 'key', watts: 20 }], frames: { lights: { fields: ['mat16', 'watts'] } } }));
+  assert.throws(() => scaledLightsPack(src, LIGHT_NEGATIVE, out), /逐帧给.*负对照改不了它的功率/);
+});
+
+test('分灯组的负对照：场景包目录、里面的文件是软链接时抄的是实际内容，原包一个字节不动', (t) => {
+  const root = tmp(t), real = path.join(root, 'archive', 'p'), link = path.join(root, 'scene-packs', 'p'), out = path.join(root, 'work', 'p');
+  fs.mkdirSync(path.join(real, 'frames'), { recursive: true });
+  fs.mkdirSync(path.dirname(link), { recursive: true });
+  const manifest = JSON.stringify({ lights: [{ name: 'key', watts: 20 }] });
+  fs.writeFileSync(path.join(root, 'archive', 'pack.json'), manifest);
+  fs.symlinkSync(path.join(root, 'archive', 'pack.json'), path.join(real, 'pack.json'));
+  fs.writeFileSync(path.join(real, 'frames', 'lights.f32'), 'x');
+  fs.symlinkSync(real, link, 'dir');
+  scaledLightsPack(link, LIGHT_NEGATIVE, out);
+  assert.ok(fs.lstatSync(out).isDirectory() && fs.lstatSync(path.join(out, 'pack.json')).isFile(), '副本是真目录、清单是普通文件');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(out, 'pack.json'), 'utf8')).lights[0].watts, 21);
+  assert.equal(fs.readFileSync(path.join(root, 'archive', 'pack.json'), 'utf8'), manifest, '原包的清单没被写');
+  assert.ok(fs.lstatSync(path.join(real, 'pack.json')).isSymbolicLink() && fs.lstatSync(link).isSymbolicLink());
+  // 副本的位置和原包重叠（软链接指回原包、原包里面、原包外面一层）：先删旧副本就是删原包，一律拒绝，原包还在
+  fs.symlinkSync(real, path.join(root, 'work', 'loop'), 'dir');
+  for (const bad of [link, real, path.join(root, 'work', 'loop'), path.join(real, 'copy'), path.join(root, 'archive')]) {
+    assert.throws(() => scaledLightsPack(link, LIGHT_NEGATIVE, bad), /和原包重叠/, bad);
+  }
+  assert.equal(fs.readFileSync(path.join(real, 'frames', 'lights.f32'), 'utf8'), 'x');
+  assert.equal(fs.readFileSync(path.join(root, 'archive', 'pack.json'), 'utf8'), manifest);
+});
+
+test('分灯组的负对照：一层要从过变成不过才算判出，没乘之前同一批种子就不过的不算', () => {
+  const layerBefore = (seeds, floor = 'pass') => ({ energySeeds: seeds, floor: { status: floor } });
+  const steady = layerBefore(Array(16).fill(1.0002));
+  assert.deepEqual(lightNegativeCaught(steady, { ok: false }), { before: { energy: 1.0002, floor: 'pass', ok: true }, caught: true });
+  assert.equal(lightNegativeCaught(steady, { ok: true }).caught, false, '乘了之后还过：没判出');
+  // 16 个种子的均值在门内（1.015），前 4 个种子的均值出门（1.06）：没乘之前这 4 个种子就判不过，乘了之后不过说明不了灯变了
+  const noisy = layerBefore([1.06, 1.06, 1.06, 1.06, ...Array(12).fill(1.0)]);
+  const r = lightNegativeCaught(noisy, { ok: false });
+  assert.ok(Math.abs(r.before.energy - 1.06) < 1e-12 && !r.before.ok && !r.caught);
+  assert.equal(lightNegativeCaught(layerBefore(Array(16).fill(1), 'fail'), { ok: false }).caught, false, '没乘之前 HDR-FLIP 就不过：不算');
+  assert.equal(lightNegativeCaught(layerBefore(null), { ok: false }).caught, false, '参考全黑的层没有能量比：不算');
+  assert.equal(lightNegativeCaught(undefined, { ok: false }).caught, false, '正式那一轮没有这一层：不算');
+  // 整条负对照：每一个灯组都判出才算
+  const all = [lightNegativeCaught(steady, { ok: false }), lightNegativeCaught(noisy, { ok: false })];
+  assert.equal(all.every((x) => x.caught), false);
 });

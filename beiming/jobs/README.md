@@ -28,7 +28,7 @@
 
 ## 作业成本账本
 
-作业每一轮到终态，队列往工作区的 `jobs/ledger.jsonl` 追加一行 `job-ledger/0.1`：墙钟、显卡秒（`gpuKnown` 标明是不是实测）、分档 token、渲帧数、交付帧数、磁盘字节。同一个 `(jobId, attempt)` 只记一次，`replay` 记新行。账本不进快照。记账失败不扣住作业，原因写在终态事件的 `ledgerError`。执行器用返回值或错误上的 `cost` 回报成本。
+作业每一轮到终态，队列往工作区的 `jobs/ledger.jsonl` 追加一行 `job-ledger/0.1`：墙钟、显卡秒（`gpuKnown` 标明是不是实测）、分档 token、渲帧数、交付帧数、磁盘字节。同一个 `(jobId, attempt)` 只记一次，`replay` 记新行。账本不进快照。记账失败不扣住作业，原因写在终态事件的 `ledgerError`。执行器用返回值或错误上的 `cost` 回报成本。停下之后报不上来的轮次先标待补账，到了补记一次（[细则](DETAILS.md#停止路径上的结算与待补账)）。
 
 ## 镜头帧缓存（A16）
 
@@ -48,7 +48,7 @@
 
 ## 多机远程派发（A18）
 
-`remote.mjs` 不导入 `beiming/` 之外的模块，由调用方注入 `runner` 或显式 `cliPath`：`planRemoteDispatch` 校验机器标识、40 位提交号、命令 argv 与安全相对路径并生成无 shell 参数；`verifyRemoteArtifacts` 经 `lstat`、`realpathSync` 与 `O_NOFOLLOW` 重算磁盘 SHA-256；`dispatchRemoteJob` 与 `createRemoteJobHandler` 接入 `loadQueue`，失败或验签不通过均判作业失败并把远端成本记入 `ledger.jsonl`。细则见 [DETAILS.md](DETAILS.md#多机远程派发a18)。
+`remote.mjs` 不导入 `beiming/` 之外的模块，由调用方注入 `runner` 或显式 `cliPath`：`planRemoteDispatch` 校验机器标识、40 位提交号、命令 argv 与安全相对路径并生成无 shell 参数；`verifyRemoteArtifacts` 经 `lstat`、`realpathSync` 与 `O_NOFOLLOW` 重算磁盘 SHA-256；`dispatchRemoteJob` 与 `createRemoteJobHandler` 接入 `loadQueue`，失败或验签不通过均判作业失败并把远端成本记入 `ledger.jsonl`；超时与取消清理整棵进程树。细则见 [DETAILS.md](DETAILS.md#多机远程派发a18)。
 
 ## 自检
 

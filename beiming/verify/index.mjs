@@ -4,6 +4,6 @@ export * from './l2.mjs';
 export * from './predicates.mjs';
 export { welchTest, benjaminiHochberg, studentTwoSidedP } from './welch.mjs';
 export * from './controllability.mjs';
-export { hdrFlip } from './hdrflip.mjs';
+export { hdrFlip, hdrFlipExposure } from './hdrflip.mjs';
 export { floorGate, welchGate, THRESHOLDS as FLOOR_GATE_THRESHOLDS } from './floorgate.mjs';
 export { verifyRendererProcesses, verifyReferenceIsolation, runAntiCheatChecks } from './anti-cheat.mjs';
