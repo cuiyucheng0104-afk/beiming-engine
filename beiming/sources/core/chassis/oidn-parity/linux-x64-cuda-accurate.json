@@ -1,6 +1,7 @@
 {
  "format": "core-oidn-parity/0.1",
  "platform": "linux-x64",
+ "build": "oidn",
  "blender": "5.2.3",
  "oidn": "2.5.0",
  "oidnLibs": {
@@ -13,7 +14,7 @@
   "libOpenImageDenoise_device_hip.so.2.5.0": "3524049f5761fecaf7cd9e4253221da5b16eda941254a40b8dd4e0fc3b085b99",
   "libOpenImageDenoise_device_sycl.so.2.5.0": "78ddd99ed0d3721c0537084943ce4dd198cdfab04087b6c374e9fde3c945e8b7"
  },
- "kernel": "de9c69f3c8126ed6",
+ "kernel": "f79d2c5bf25f8a5b",
  "device": "cuda",
  "prefilter": "accurate",
  "quality": "high",
@@ -21,8 +22,8 @@
  "spp": 16,
  "width": 320,
  "height": 240,
- "exrSha256": "1a997d2dbfc14ae59c0b933d995015d30c701cd6e0cbbb7cc413de320b1c2a19",
- "sceneSha256": "911135423cbcd373a2e69a601e97c6ee0d5c134c7a74f9f718ee5839425fe0da",
+ "exrSha256": "66a5e5f89bfc7f381fdb3f2f1a63708d4f807273ae82d1e1490d60e566c1c11c",
+ "sceneSha256": "376797a30ea985c51d602d933dda2020ad8cbc9de16a75b6d27d39f8a8637be6",
  "tolerance": 0.001,
  "maxAbs": 0,
  "maxRel": 0,
@@ -35,5 +36,5 @@
   "maxAbs": 8.763900756835938,
   "maxRel": 2.601536960875424
  },
- "denoiseMs": 155.1
+ "denoiseMs": 161.6
 }
