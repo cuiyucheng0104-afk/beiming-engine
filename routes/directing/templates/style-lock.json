@@ -5,7 +5,7 @@
   "version": "v1",
   "route": "beiming",
   "derivedFrom": null,
-  "sourceCommit": "3b979466d1608e53a4a68347e15cf85fc043ebd5",
+  "sourceCommit": "a15e635d049216c8fd05fec5fa1e584ae7d9e399",
 
   "status": {
     "output": "rendered",
@@ -239,15 +239,15 @@
   ],
 
   "lockedFiles": [
-    { "path": "films/beiming-10s/src/toon.js", "sha256": "c2b039950ee37f61e7572f7cdd6f70eb2ae340919f29a60e3dbd716ed24e7718" },
-    { "path": "films/beiming-10s/src/look.js", "sha256": "83f4fe837de77f6b19ea829121bfe3b52a29215ddcc2f61cb1b83908b65186b9" },
-    { "path": "films/beiming-10s/src/kun.js", "sha256": "497a9362bafebc7f9d69122cc2a2b9620c3dc7cd56a2ba9ef3985355662585af" },
-    { "path": "films/beiming-10s/src/girl.js", "sha256": "2d340817f80bf326658a9911a38ec50ec5af888c785758ca507790ce71e17f89" },
-    { "path": "films/beiming-10s/src/shotA.js", "sha256": "258cb25bc970653966cf26f6618aae45e33f7824281f7c4e99201e9369ece41e" },
-    { "path": "films/beiming-10s/src/shotB.js", "sha256": "9db99d3744d3e11ebe81a8d8ef89538ceca554fa88a1db60ca5c22801fb59c0b" },
-    { "path": "films/beiming-10s/src/shotC.js", "sha256": "27af741bb4fc0a09ce97308eb5dbd4eeadfd42016c704aba9fac31eaaaf958eb" },
-    { "path": "films/beiming-10s/src/hud.js", "sha256": "57eeea365acd50d29f85e402a2cc01a9cecdea8b73991ae1d0f70419ce601036" },
-    { "path": "assets/plates/plates.json", "sha256": "24b770d7abc44ae479bf2fefe8644a84f25a3a85578807ff7d894c3845b9bfd9" }
+    { "path": "films/beiming-10s/src/toon.js", "sha256": "0434e03a260430d14089223e03d7eb40fdbd601e81e58644b7a861a990a8c1cf" },
+    { "path": "films/beiming-10s/src/look.js", "sha256": "d07a3f6d7eec7506cebc6d60c5b4cdc69d1f86619d81c60fd4948b6c12c4859c" },
+    { "path": "films/beiming-10s/src/kun.js", "sha256": "e636cdcda2b0bca81c0f0e4251d3723466f6a5d04a94f17f51ed834d7d7015d2" },
+    { "path": "films/beiming-10s/src/girl.js", "sha256": "24ae3fe2b00be909e2b82cfcfb78d20356a306734937fe1986fc6609a47286f7" },
+    { "path": "films/beiming-10s/src/shotA.js", "sha256": "0dcef46b18badeec21c4091a564285df0f8da728ba92aae967f4421dea5c9ebd" },
+    { "path": "films/beiming-10s/src/shotB.js", "sha256": "fd8a0d4ca1f58a0a49ab9de7bb8c73b4eb8a71a9ea5eb5df379018e557ad3ba0" },
+    { "path": "films/beiming-10s/src/shotC.js", "sha256": "e37cdca3d821518d7caa7f7900a4caefb9283b31f9ae6255426810dc3177ed13" },
+    { "path": "films/beiming-10s/src/hud.js", "sha256": "26bac4df963b312889f8ab5b11c94bee1ff61d526b74c982f2d4d82357655514" },
+    { "path": "assets/plates/plates.json", "sha256": "c6a77c08bfd9c86bf769c0cb3821eb80e87180f649320c84bae34e6ed441fc4a" }
   ],
   "$lockedFiles": "文件哈希只是证据：证明风格来源没被改动，不证明画风合格（九分钟版只锁哈希，作品被否）。",
 

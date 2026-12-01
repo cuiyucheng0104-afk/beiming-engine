@@ -1,11 +1,12 @@
 // 画风注册表与字体加载回归测试：node --test tests/style/style-fixes.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  parseStyleRef, parseLookPreset, loadRegistrySync, loadStyleSync, setStyleJsonLoader,
+  parseStyleRef, parseLookPreset, loadRegistrySync, loadStyle, loadStyleSync, setStyleJsonLoader,
   resolveLook, checkOverrides, mergeParams, validateStyleLock, StyleError,
 } from '../../engine/style/index.js';
 import { loadFilmFonts } from '../../engine/style/fonts.js';
@@ -301,5 +302,124 @@ test('画风锁定与模板中的 docs/ 文档引用全部存在且行号落在�
     checkFieldRef(doc.soundPalette.source, 'docs/北冥样片.md:92-94', /配乐稀疏[\s\S]*提示音/);
     checkFieldRef(doc.overlay.source, 'docs/北冥样片.md:47-55', /两层世界[\s\S]*眼镜显示层/);
     assert.ok(doc.sources.includes('docs/北冥样片.md'), `${relLock} 的 sources 应列出 docs/北冥样片.md`);
+  }
+});
+
+function formatLockedFilesError(relLock, issues) {
+  return [
+    `${relLock} 中的 lockedFiles 哈希核对失败（共 ${issues.length} 处）：`,
+    ...issues.map(line => `  - ${line}`),
+    '处理步骤：',
+    '  1. 先跑 `npm run golden -- compare --set beiming-core,lab,templates,fixtures --strict` 确认金标准画面仍逐像素一致；若画面是有意变更，须按 `docs/style-baselines/POLICY.md` 第 6 节审批，不得自行批准。',
+    '  2. 确认无误后，重算各锁定文件的 SHA-256，并同步更新 `engine/style/beiming-original.v1.json` 与 `routes/directing/templates/style-lock.json` 中的 `lockedFiles[].sha256` 与 `sourceCommit`。',
+  ].join('\n');
+}
+
+function verifyLockedFiles(relLock, doc, root = ROOT) {
+  const issues = [];
+  if (!Array.isArray(doc?.lockedFiles) || doc.lockedFiles.length === 0) {
+    issues.push('缺少 lockedFiles 列表');
+  } else {
+    for (const item of doc.lockedFiles) {
+      const abs = path.join(root, item.path);
+      if (!fs.existsSync(abs)) {
+        issues.push(`${item.path}：文件不存在（登记 ${item.sha256}）`);
+        continue;
+      }
+      const actual = crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
+      if (actual !== item.sha256) {
+        issues.push(`${item.path}：登记 ${item.sha256}，实际 ${actual}`);
+      }
+    }
+  }
+  return issues.length ? formatLockedFilesError(relLock, issues) : null;
+}
+
+function collectDollarKeys(v, prefix = '', out = []) {
+  if (Array.isArray(v)) {
+    v.forEach((item, i) => collectDollarKeys(item, `${prefix}[${i}]`, out));
+  } else if (v && typeof v === 'object') {
+    for (const [k, val] of Object.entries(v)) {
+      const p = prefix ? `${prefix}.${k}` : k;
+      if (k.startsWith('$')) out.push(p);
+      collectDollarKeys(val, p, out);
+    }
+  }
+  return out;
+}
+
+test('画风锁定与模板中登记的 9 个 lockedFiles 均存在且当前 SHA-256 逐个一致', () => {
+  const lockFiles = [
+    'engine/style/beiming-original.v1.json',
+    'routes/directing/templates/style-lock.json',
+  ];
+  for (const relLock of lockFiles) {
+    const doc = JSON.parse(fs.readFileSync(path.join(ROOT, relLock), 'utf8'));
+    assert.equal(doc.lockedFiles.length, 9, `${relLock} 应登记 9 个锁定文件`);
+    assert.match(doc.sourceCommit, /^[0-9a-f]{40}$/, `${relLock} 的 sourceCommit 应为 40 位提交号`);
+    const err = verifyLockedFiles(relLock, doc, ROOT);
+    assert.equal(err, null, err || '');
+  }
+});
+
+test('lockedFiles 哈希失配或文件缺失时，报错信息写清金标准核对、审批与同步更新步骤', () => {
+  const relLock = 'engine/style/beiming-original.v1.json';
+  const doc = JSON.parse(fs.readFileSync(path.join(ROOT, relLock), 'utf8'));
+  const tampered = structuredClone(doc);
+  tampered.lockedFiles[0].sha256 = '0'.repeat(64);
+  tampered.lockedFiles.push({ path: 'films/beiming-10s/src/no-such-file.js', sha256: 'f'.repeat(64) });
+  const msg = verifyLockedFiles(relLock, tampered, ROOT);
+  assert.ok(msg, '篡改哈希与缺失文件必须返回报错信息');
+  assert.match(msg, /films\/beiming-10s\/src\/toon\.js/);
+  assert.match(msg, /no-such-file\.js：文件不存在/);
+  assert.match(msg, /npm run golden -- compare --set beiming-core,lab,templates,fixtures --strict/);
+  assert.match(msg, /docs\/style-baselines\/POLICY\.md` 第 6 节/);
+  assert.match(msg, /engine\/style\/beiming-original\.v1\.json/);
+  assert.match(msg, /routes\/directing\/templates\/style-lock\.json/);
+  assert.match(msg, /lockedFiles\[\]\.sha256/);
+  assert.match(msg, /sourceCommit/);
+});
+
+test('loadStyle 与 loadStyleSync 递归跳过所有 $ 开头键，toonGlobals 不再混入 $comment', async () => {
+  const rawDisk = JSON.parse(fs.readFileSync(path.join(ROOT, 'engine/style/beiming-original.v1.json'), 'utf8'));
+  assert.ok('$comment' in rawDisk.lookPresets['hero-sunrise'].toonGlobals, '原 JSON 中的 $comment 保持不动');
+
+  try {
+    setStyleJsonLoader(null);
+    const stSync = loadStyleSync('beiming-original@v1');
+    assert.deepEqual(collectDollarKeys(stSync), [], 'loadStyleSync 返回结果不应含任何 $ 开头键');
+    const syncSunrise = resolveLook(stSync, 'hero-sunrise');
+    assert.deepEqual(syncSunrise.toonGlobals, { fillGain: 0.62, exposure: 1.12 });
+    assert.equal('$comment' in syncSunrise.toonGlobals, false);
+
+    setStyleJsonLoader(null);
+    const stAsync = await loadStyle('beiming-original@v1');
+    assert.deepEqual(collectDollarKeys(stAsync), [], 'loadStyle 返回结果不应含任何 $ 开头键');
+    const asyncSunrise = resolveLook(stAsync, 'hero-sunrise');
+    assert.deepEqual(asyncSunrise.toonGlobals, { fillGain: 0.62, exposure: 1.12 });
+    assert.deepEqual(stAsync, stSync, 'loadStyle 与 loadStyleSync 结果应一致');
+
+    const rawReg = structuredClone(loadRegistrySync());
+    const custom = structuredClone(rawDisk);
+    custom.$extra = '顶层注释';
+    custom.palette.colors[0].$note = '数组元素内注释';
+    custom.allowedOverrides[0].paths.$doc = '路径表内注释';
+    custom.lookPresets.hero.toonGlobals = { fillGain: 0.85, exposure: 1.05, $comment: '不应进入运行时参数' };
+
+    setStyleJsonLoader(rel => (rel === 'registry.json' ? rawReg : custom));
+    const injectedSync = loadStyleSync('beiming-original@v1');
+    assert.deepEqual(collectDollarKeys(injectedSync), [], '经 setStyleJsonLoader 同步读取也应跳过所有 $ 键');
+    assert.deepEqual(resolveLook(injectedSync, 'hero').toonGlobals, { fillGain: 0.85, exposure: 1.05 });
+    assert.equal(custom.$extra, '顶层注释', '过滤不得就地改写调用方原始对象');
+    assert.equal(custom.lookPresets.hero.toonGlobals.$comment, '不应进入运行时参数');
+    assert.throws(() => { injectedSync.lookPresets.hero.toonGlobals.fillGain = 0; }, TypeError, '过滤后的缓存对象仍应深冻结');
+
+    setStyleJsonLoader(rel => (rel === 'registry.json' ? rawReg : custom));
+    const injectedAsync = await loadStyle('beiming-original@v1');
+    assert.deepEqual(collectDollarKeys(injectedAsync), [], '经 setStyleJsonLoader 异步读取也应跳过所有 $ 键');
+    assert.deepEqual(resolveLook(injectedAsync, 'hero').toonGlobals, { fillGain: 0.85, exposure: 1.05 });
+    assert.deepEqual(injectedAsync, injectedSync);
+  } finally {
+    setStyleJsonLoader(null);
   }
 });
