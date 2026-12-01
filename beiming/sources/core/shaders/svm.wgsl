@@ -321,14 +321,15 @@ fn snoise_3d(p_in: vec3f) -> f32 {
 }
 
 // kernel/svm/fractal_noise.h: noise_fbm（float3 的那个；mix 照 util/math_base.h：a + t·(b − a)）
-fn noise_fbm_3d(p: vec3f, detail: f32, roughness: f32, lacunarity: f32, use_normalize: bool) -> f32 {
+// max_octaves：倍频数 float_to_int(detail) 的上限（噪声节点先把 detail 夹到 15；波纹的扭曲不夹，由能力表限定常数的上限）
+fn noise_fbm_3d(p: vec3f, detail: f32, roughness: f32, lacunarity: f32, use_normalize: bool, max_octaves: i32) -> f32 {
   var fscale = 1.0;
   var amp = 1.0;
   var maxamp = 0.0;
   var sum = 0.0;
-  // float_to_int(detail)。detail 在节点里已夹到 0 到 15；非数值经 min、max 之后各家显卡给的不一样，转整数可能是任意数，
+  // float_to_int(detail)：向零取整，detail 不大于 −1 时一层也不算（循环 0 到 n）。非数值转整数各家显卡给的不一样，可能是任意数，
   // 循环次数再两头夹一次（与查表下标同一种守卫），有效的输入结果不变
-  let n = clamp(i32(detail), 0, 15);
+  let n = clamp(i32(detail), -1, max_octaves);
   for (var i = 0; i <= n; i++) {
     let t = snoise_3d(fscale * p);
     sum += t * amp;
@@ -361,7 +362,7 @@ fn svm_node_tex_noise_fbm_3d(vector: vec3f, scale: f32, detail_in: f32, roughnes
                snoise_3d(p + random_float3_offset(1.0)) * distortion,
                snoise_3d(p + random_float3_offset(2.0)) * distortion);
   }
-  return noise_fbm_3d(p, detail, roughness, lacunarity, use_normalize);
+  return noise_fbm_3d(p, detail, roughness, lacunarity, use_normalize, 15);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -382,6 +383,11 @@ const NODE_WAVE_PROFILE_SIN: u32 = 0u;
 const NODE_WAVE_PROFILE_SAW: u32 = 1u;
 const NODE_WAVE_PROFILE_TRI: u32 = 2u;
 
+// 波纹扭曲的倍频数上限：Cycles 不夹 detail（float_to_int(detail) + 1 层）；这里收不大于 WAVE_MAX_OCTAVES 的常数 detail
+// （能力表 wave_texture 的 detail 只收常数、max 31），倍频数与 Cycles 相同。再往上第 k 层的坐标是 2^k 倍，过了 1.6e12
+// snoise_3d 的 fmodf_ccl 就不再精确（商超过 2^24），与 Cycles 显卡内核的精确 fmodf 对不上
+const WAVE_MAX_OCTAVES: i32 = 31;
+
 // kernel/svm/wave.h: svm_wave。扭曲那一支调 kernel/svm/fractal_noise.h 的 noise_fbm（lacunarity 2、归一），细节不夹
 fn svm_wave(wave_type: u32, bands_dir: u32, rings_dir: u32, profile: u32, p_in: vec3f, distortion: f32, detail: f32, dscale: f32, droughness: f32, phase: f32) -> f32 {
   // Cycles：防止整数坐标上的精度问题
@@ -401,7 +407,7 @@ fn svm_wave(wave_type: u32, bands_dir: u32, rings_dir: u32, profile: u32, p_in: 
   }
   n += phase;
   if (distortion != 0.0) {
-    n += distortion * (noise_fbm_3d(p * dscale, detail, droughness, 2.0, true) * 2.0 - 1.0);
+    n += distortion * (noise_fbm_3d(p * dscale, detail, droughness, 2.0, true, WAVE_MAX_OCTAVES) * 2.0 - 1.0);
   }
   if (profile == NODE_WAVE_PROFILE_SIN) {
     return 0.5 + 0.5 * sin(n - 1.5707963267948966);

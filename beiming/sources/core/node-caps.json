@@ -238,7 +238,15 @@
         "ringsDirection": { "enum": { "x": 0, "y": 1, "z": 2, "spherical": 3 } },
         "waveProfile": { "enum": { "sin": 0, "saw": 1, "tri": 2 } }
       },
-      "inputs": { "vector": "vector", "scale": "float", "distortion": "float", "detail": "float", "detailScale": "float", "detailRoughness": "float", "phaseOffset": "float" },
+      "inputs": {
+        "vector": "vector",
+        "scale": "float",
+        "distortion": "float",
+        "detail": { "type": "float", "constantOnly": "扭曲的倍频数照 Cycles 不封顶，编译时要知道它不超过核心的上限", "max": 31 },
+        "detailScale": "float",
+        "detailRoughness": "float",
+        "phaseOffset": "float"
+      },
       "outputs": {
         "fac": { "type": "float", "emit": "svm_node_tex_wave({waveType}u, {bandsDirection}u, {ringsDirection}u, {waveProfile}u, {vector}, {scale}, {distortion}, {detail}, {detailScale}, {detailRoughness}, {phaseOffset})" },
         "color": { "type": "color", "emit": "svm_node_tex_wave_color({waveType}u, {bandsDirection}u, {ringsDirection}u, {waveProfile}u, {vector}, {scale}, {distortion}, {detail}, {detailScale}, {detailRoughness}, {phaseOffset})" }

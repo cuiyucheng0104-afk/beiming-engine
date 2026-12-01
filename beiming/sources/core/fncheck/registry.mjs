@@ -11,6 +11,10 @@
 // 经存储缓冲交给着色器（gpu.mjs 的 runGpu 的 filterTables）。
 // branch：可选，(一组输入) => 分支名，只用来在报告里数各分支的比例。
 // skip：可选，(标准答案的一组输出, 被测的一组输出, 这一组的输入) => 真时这一组不比、只计数。只给登记处写明了理由的病态区域用。
+// exempt：可选，同样的参数，返回这一组里不比的输出分量下标（一组里只有部分输出病态时用，别的分量照比）。
+// skipMax：有 skip 或 exempt 的项必填，不比（含部分不比）的组占全部组的比例上限，超过就判不合格（run.mjs 的 functionOk）。
+// negatives：有 skip 或 exempt 的项必填，[{ from, to, why }]：在这一项的 WGSL 文件里把 from 换成 to 的改错版本，这一项必须判不合格；
+// 证明排除规则没把真错误一起排掉（fncheck.test.mjs 逐条在显卡上跑）。缺上限或负对照的登记由 fncheck.test.mjs 拦下，存量的记在那里的欠账表。
 // 合格：|被测−标准| ≤ rel·|标准| + abs。rel 一律 1e-4。
 // abs 只给有相减抵消的函数：两个 O(1) 的数相减得到接近 0 的结果时，两边哪怕只差 1 ULP 的舍入（WGSL 的 sqrt、
 // 除法不保证正确舍入，编译器还可能合成 FMA），相对误差也会大到几十个百分点。这类函数的 abs 取「抵消发生处的
@@ -22,6 +26,7 @@
 // 出非有限值照样判不过；在那家显卡上合格了也要报出来，好把登记拿掉。
 // 一个函数过没过照 run.mjs 的 functionOk：逐组全合格、实测差值在 abs 的一半以内、abs 不兜底处相对误差不超过 1e-4、分段平均偏差不超门槛。
 // 内核的 path/shaders/hash.wgsl 只为 svm.wgsl 的噪声要的 hash_uint3 拼进来，没有登记的函数。
+import { ulpOf } from './compare.mjs';
 export const SHADERS = ['shaders/microfacet.wgsl', 'shaders/util.wgsl', 'shaders/ggx_tables.wgsl', 'shaders/area_light.wgsl', 'shaders/imaging.wgsl', 'shaders/svm.wgsl', 'path/shaders/hash.wgsl'];
 const BSD = SHADERS[0], APACHE = SHADERS[1], LIGHT = SHADERS[3];
 const entry = (name, inputs, out, abs = 0, more = {}) => ({ name, file: BSD, wgsl: name, ref: name, inputs, out, rel: 1e-4, abs, ...more });
@@ -1069,8 +1074,11 @@ FUNCTIONS.push(
 // 第四批（波纹、Voronoi 三维 F1、层权重、几何法线）。标准答案同在 cycles/ref_svm.h：调 wave.h、voronoi.h、fresnel.h、geometry.h 的
 // 真节点函数，坐标放在栈上、其余输入编成常数。
 // 波纹：坐标乘缩放到 6 以内，n 到 20·6·√3 上下；sin 的实参在 200 以内，n 的末位（约 1.5e-5）乘导数 0.5 是结果的误差量级。
-// 锯齿在 n / 2π 落在整数上时跳一整格，两边舍入不同就差 1：那一小段不比（skip，按输入在双精度下离整数多近判）
+// 锯齿在 n / 2π 落在整数上时跳一整格，两边舍入不同就差 1：那一小段不比（skip，按输入在双精度下离整数多近判；上限 0.03%）
 const WAVE = [['co', 'vec3f', [-2, 2]], ['scale', 'f32', [0.1, 3]], ['distortion', 'f32'], ['detail', 'f32', [0, 4]], ['dscale', 'f32', [0.5, 3]], ['droughness', 'f32', [0, 1]], ['phase', 'f32', [-3, 3]]];
+// 扭曲那一项的细节只取到 4：扭曲量是一次分形噪声，坐标 (co·scale + 1e-6)·0.999999 显卡上可能换个次序算、差一个末位，第 k 层把它放大 2^k 倍，
+// 层数一高就落到别的格点上，两边整个不同（同 svm_node_tex_noise_fbm_3d_distorted 的说明，Cycles 自己在处理器与显卡之间也是这样）。
+// 倍频数一直数到能力表的上限 31 由 noise_fbm_3d_wave 一项单独比（坐标直接给，层层乘 2 是精确的）
 const waveGen = twist => next => ({ co: [0, 1, 2].map(() => linU(next, [-2, 2])), scale: linU(next, [0.1, 3]), distortion: twist ? linU(next, [-2, 2]) : 0, detail: linU(next, [0, 4]), dscale: linU(next, [0.5, 3]), droughness: linU(next, [0, 1]), phase: linU(next, [-3, 3]) });
 const WAVE_CODES = { bands_x: [0, 0, 0, 0], bands_y: [0, 1, 0, 0], bands_z: [0, 2, 0, 0], bands_diagonal: [0, 3, 0, 0], rings_x: [1, 0, 0, 0], rings_y: [1, 0, 1, 0], rings_z: [1, 0, 2, 0], rings_spherical: [1, 0, 3, 0], saw: [0, 0, 0, 1], tri: [0, 0, 0, 2], distorted: [0, 2, 0, 0] };
 const sawEdge = i => { const p = (i[0] * i[3] + 0.000001) * 0.999999, m = (p * 20 + i[8]) / (2 * Math.PI); return Math.abs(m - Math.round(m)) < 1e-4; };
@@ -1080,23 +1088,63 @@ const VORONOI_OUT = { distance: 1, color: 3, position: 3 };
 // 距离与颜色靠相对容差；位置是格点坐标加哈希再除以缩放，分量接近 0 时相消，量级 4 上取 4 个末位
 // 【实测】2026-12-01 苹果 M5 Pro 上六项所需 abs 最大 8.6e-8（位置分量），登记的是它的 22 倍
 const VORONOI_ABS = 4 * 4 * ULP1;
-// 两个特征点离着色点几乎一样远时，哪个算最近取决于末位（点的位置是格点加哈希乘随机度，显卡上可能合成 FMA），两边取到不同的格，
-// 颜色、位置不同，距离却相同（高倍频上的那一格乘了振幅，差得小些）：距离合格、颜色或位置不合格的组不比。哈希或度量写错时
-// 距离跟着错，照样判不合格
-const voronoiOk = (r, t) => Math.abs(t - r) <= 1e-4 * Math.abs(r) + VORONOI_ABS;
-const voronoiTie = (ref, test) => voronoiOk(ref[0], test[0]) && [1, 2, 3, 4, 5, 6].some(k => !voronoiOk(ref[k], test[k]));
+// 两个特征点离着色点几乎一样远时，哪个算最近取决于末位（点的位置是格点加哈希乘随机度，显卡上可能合成 FMA），两边取到不同的格。
+// 判「近等距」只看标准答案一侧：照 voronoi.h 在单精度下重算每个倍频 27 个候选点到着色点的距离，最近两个的差不超过这一层坐标
+// 量级上 VORONOI_TIE_ULPS 个末位（格内坐标由这一层的坐标减去取整得来，精度就是坐标的末位；高倍频坐标到几百，末位到 3e-5）时，
+// 这一组的颜色与位置不比（exempt），距离照比
+// （等距的两点距离相同）。只在这种组里豁免，上限 0.1%（skipMax）；颜色全黑、位置换轴、选错格、少一层、不归一这几种改错都过不了（negatives）
+const VORONOI_TIE_ULPS = 8;
+const f32 = Math.fround;
+const pcg3 = (x, y, z) => {
+  let a = (Math.imul(x, 1664525) + 1013904223) | 0, b = (Math.imul(y, 1664525) + 1013904223) | 0, c = (Math.imul(z, 1664525) + 1013904223) | 0;
+  a = (a + Math.imul(b, c)) | 0; b = (b + Math.imul(c, a)) | 0; c = (c + Math.imul(a, b)) | 0;
+  a ^= a >> 16; b ^= b >> 16; c ^= c >> 16;
+  a = (a + Math.imul(b, c)) | 0; b = (b + Math.imul(c, a)) | 0; c = (c + Math.imul(a, b)) | 0;
+  return [a & 0x7fffffff, b & 0x7fffffff, c & 0x7fffffff].map(h => f32(f32(h) * 2 ** -31));
+};
+const voronoiDistance = (metric, d) => (metric === 0 ? Math.hypot(d[0], d[1], d[2]) : metric === 1 ? Math.abs(d[0]) + Math.abs(d[1]) + Math.abs(d[2]) : Math.max(...d.map(Math.abs)));
+/** 这一组（照 svm_voronoi_f1_3d 的倍频次序）有没有哪个算进结果的倍频最近两点近等距 */
+const voronoiNearTie = metric => i => {
+  const detail = Math.min(Math.max(i[4], 0), 15), roughness = Math.min(Math.max(i[5], 0), 1), randomness = Math.min(Math.max(i[7], 0), 1);
+  const coord = [0, 1, 2].map(k => f32(i[k] * i[3]));
+  // 算进结果的倍频：细节或粗糙度为 0 时只有第一层，否则 0 到 ceil(detail) 每层都算（最后一层不满一层时按余数混进去）
+  const octaves = detail === 0 || roughness === 0 ? 1 : Math.ceil(detail) + 1;
+  let fscale = 1;
+  for (let o = 0; o < octaves; o++) {
+    const c = coord.map(x => f32(x * fscale)), cell = c.map(Math.floor), local = c.map((x, k) => f32(x - cell[k]));
+    let d1 = Infinity, d2 = Infinity;
+    for (let z = -1; z <= 1; z++) for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) {
+      const h = pcg3(cell[0] + x, cell[1] + y, cell[2] + z), p = [x, y, z].map((q, k) => f32(q + f32(h[k] * randomness)));
+      const d = voronoiDistance(metric, p.map((q, k) => q - local[k]));
+      if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) d2 = d;
+    }
+    if (d2 - d1 <= VORONOI_TIE_ULPS * ulpOf(Math.max(...c.map(Math.abs), 1))) return true;
+    fscale = f32(fscale * i[6]);
+  }
+  return false;
+};
+const VORONOI_NEGATIVES = [
+  { from: 'o.color = hash_int3_to_float3(cell + target_offset);', to: 'o.color = vec3f(0.0);', why: '颜色全黑' },
+  { from: 'o.position = target_position + cell_f;', to: 'o.position = (target_position + cell_f).yxz;', why: '位置交换 X 与 Y' },
+  { from: 'o.color = hash_int3_to_float3(cell + target_offset);', to: 'o.color = hash_int3_to_float3(cell + target_offset + vec3i(1, 0, 0));', why: '选错一格（颜色取了旁边那格）' },
+  { from: 'let n = clamp(i32(ceil(detail)), 0, 15);', to: 'let n = clamp(i32(ceil(detail)) - 1, 0, 15);', why: '层级少算一层' },
+];
+const VORONOI_NO_NORMALIZE = { from: 'if (use_normalize) {\n    out.distance /= max_amplitude * max_distance;', to: 'if (false) {\n    out.distance /= max_amplitude * max_distance;', why: '归一关掉' };
 // 层权重：法线、来路是任意单位向量；blend 取到 0 到 1 之外（节点先夹）；背面的组占一半
 const LAYER = [['normal', 'dir'], ['wi', 'dir'], ['blend', 'f32'], ['backfacing', 'f32']];
 // 菲涅耳一项在两处病态：来路贴着表面时 c = |wi·N| 是相消出来的小数，eta 很大时结果随 c 剧烈变；blend 贴近 0 时 eta 贴近 1，
-// eta² − 1 相消。那些组输入里一个末位的差就让结果差过容差，不是移植的差别：在双精度下把 c 挪一个 2⁻²⁴、eta 挪它自己的一次舍入，
-// 结果变化超过容差的组不比（skip）
-// 结果在 0 到 1；eta 贴近 1 时 eta² − 1 相消，量级 1 上取 8 个末位
-const FRESNEL_ABS = 8 * ULP1;
+// eta² − 1 相消。那些组输入里一个末位的差就让结果差过容差，不是移植的差别：在双精度下把 c 挪 2⁻²³（点积三项各一次舍入）、eta 挪它自己舍入量的两倍（1 − blend 与取倒数各一次，显卡的除法不保证正确舍入），
+// 结果变化超过这一组判合格用的容差（1e-4·|结果| + abs）的组不比（skip）。eta 夹到 1e-5 时那是精确的常数，只有正面取倒数的那一次舍入。
+// 上限 0.1%（skipMax）；把夹的下限改成 1e-4 的版本过不了（negatives）
+// 结果在 0 到 1；eta 贴近 1 时 eta² − 1 相消，量级 1 上取 16 个末位。
+// 【实测】2026-12-01 苹果 M5 Pro 上不比的规则收窄到病态处之后，所需 abs 一度到 4.9e-7，超过 8 个末位的一半（4.8e-7）
+const FRESNEL_ABS = 16 * ULP1;
 const fresnelF = (cosi, eta) => { const c = Math.abs(cosi); let g = eta * eta - 1 + c * c; if (g <= 0) return 1; g = Math.sqrt(g); const A = (g - c) / (g + c), B = (c * (g + c) - 1) / (c * (g - c) + 1); return 0.5 * A * A * (1 + B * B); };
 const fresnelIll = i => {
-  const c = i[0] * i[3] + i[1] * i[4] + i[2] * i[5], e = Math.max(1 - i[6], 1e-5), eta = i[7] !== 0 ? e : 1 / e;
-  const dc = 2 ** -24, de = eta * (2 ** -24 / e + 2 ** -24), f = fresnelF(c, eta);
-  return [[c + dc, eta], [c - dc, eta], [c, eta + de], [c, eta - de]].some(([a, b]) => Math.abs(fresnelF(a, b) - f) > FRESNEL_ABS);
+  const back = i[7] !== 0, c = i[0] * i[3] + i[1] * i[4] + i[2] * i[5], clamped = 1 - i[6] <= 1e-5, e = Math.max(1 - i[6], 1e-5), eta = back ? e : 1 / e;
+  const de = clamped ? (back ? 0 : eta * 2 ** -23) : eta * (2 ** -23 / e + (back ? 0 : 2 ** -23));
+  const dc = 2 ** -23, f = fresnelF(c, eta), tol = 1e-4 * Math.abs(f) + FRESNEL_ABS;
+  return [[c + dc, eta], [c - dc, eta], [c, eta + de], [c, eta - de]].some(([a, b]) => Math.abs(fresnelF(a, b) - f) > tol);
 };
 const FACING_ABS = 64 * ULP1;
 const facingF = (c, blend) => {
@@ -1106,20 +1154,31 @@ const facingF = (c, blend) => {
 };
 const facingIll = i => {
   const c = Math.abs(i[0] * i[3] + i[1] * i[4] + i[2] * i[5]), f = facingF(c, i[6]);
-  return [c + 2 ** -24, Math.max(c - 2 ** -24, 0)].some(x => Math.abs(facingF(Math.min(x, 1), i[6]) - f) > FACING_ABS);
+  return [c + 2 ** -24, Math.max(c - 2 ** -24, 0)].some(x => Math.abs(facingF(Math.min(x, 1), i[6]) - f) > 1e-4 * Math.abs(f) + FACING_ABS);
 };
 const layerGen = next => ({ normal: dirU(next, [-1, 1]), wi: dirU(next, [-1, 1]), blend: next() < 1 / 16 ? 0.5 : linU(next, [-0.25, 1.25]), backfacing: next() < 0.5 ? 1 : 0 });
 FUNCTIONS.push(
   ...Object.entries(WAVE_CODES).map(([k, [t, b, r, p]]) => svm(`svm_node_tex_wave_${k}`, WAVE, 1, 4 * 128 * ULP1, {
-    wgsl: 'svm_node_tex_wave', call: a => `svm_node_tex_wave(${t}u, ${b}u, ${r}u, ${p}u, ${a.join(', ')})`, gen: waveGen(k === 'distorted'), ...(k === 'saw' ? { skip: (ref, test, i) => sawEdge(i) } : {}),
+    wgsl: 'svm_node_tex_wave', call: a => `svm_node_tex_wave(${t}u, ${b}u, ${r}u, ${p}u, ${a.join(', ')})`, gen: waveGen(k === 'distorted'), ...(k === 'saw' ? { skip: (ref, test, i) => sawEdge(i), skipMax: 3e-4, negatives: [{ from: 'return m - floor(m);', to: 'return m - floor(m + 1e-3);', why: '锯齿在整数前 1e-3 处提前跳' }] } : {}),
   })),
   ...[['euclidean', 0], ['manhattan', 1], ['chebychev', 2]].flatMap(([m, code]) => [false, true].map(norm => svm(`svm_voronoi_f1_3d_${m}${norm ? '_normalized' : ''}`, VORONOI, VORONOI_OUT, VORONOI_ABS, {
-    wgsl: 'svm_voronoi_f1_3d', call: a => `svm_voronoi_f1_3d(${code}u, ${norm}, ${a.join(', ')})`, skip: voronoiTie,
+    wgsl: 'svm_voronoi_f1_3d', call: a => `svm_voronoi_f1_3d(${code}u, ${norm}, ${a.join(', ')})`,
+    exempt: (() => { const tie = voronoiNearTie(code); return (ref, test, i) => (tie(i) ? [1, 2, 3, 4, 5, 6] : null); })(), skipMax: 1e-3,
+    negatives: [...VORONOI_NEGATIVES, ...(norm ? [VORONOI_NO_NORMALIZE] : [])],
   }))),
-  svm('svm_layer_weight_fresnel', LAYER, 1, FRESNEL_ABS, { call: ([n, wi, blend, back]) => `svm_layer_weight_fresnel(${blend}, ${n}, ${wi}, ${back} != 0.0)`, gen: layerGen, skip: (ref, test, i) => fresnelIll(i) }),
+  // 波纹扭曲用的分形噪声：倍频数照 Cycles 的 float_to_int(detail) + 1 一直到能力表的上限 31（整数细节占 1/8，最后一层整层）；
+  // 坐标到 5，第 31 层到 1e10，fmodf_ccl 在 1.6e12 以内精确。各层振幅相加，量级 1 上取 4 个末位
+  svm('noise_fbm_3d_wave', [['p', 'vec3f'], ['detail', 'f32'], ['roughness', 'f32']], 1, 4 * ULP1, {
+    wgsl: 'noise_fbm_3d',
+    call: ([p, d, r]) => `noise_fbm_3d(${p}, ${d}, ${r}, 2.0, true, WAVE_MAX_OCTAVES)`,
+    gen: next => ({ p: [0, 1, 2].map(() => linU(next, [-5, 5])), detail: next() < 1 / 8 ? Math.floor(linU(next, [0, 32])) : linU(next, [0, 31]), roughness: linU(next, [0, 1]) }),
+  }),
+  svm('svm_layer_weight_fresnel', LAYER, 1, FRESNEL_ABS, { call: ([n, wi, blend, back]) => `svm_layer_weight_fresnel(${blend}, ${n}, ${wi}, ${back} != 0.0)`, gen: layerGen, skip: (ref, test, i) => fresnelIll(i), skipMax: 1e-3,
+    negatives: [{ from: 'var eta = max(1.0 - blend, 1e-5);', to: 'var eta = max(1.0 - blend, 1e-4);', why: '折射率的下限夹错' }] }),
   // 1 − f^k：blend 贴近 1 时指数 k = 0.5 / (1 − blend) 到几十，显卡的 pow（exp2·log2）的误差放大 k 倍，结果又在 1 附近相消，量级 1 上取 64 个末位。
   // blend 夹到 1 − 1e-5 时 k 到 5 万：f = |wi·N| 一个末位的差就让结果差到千分之几（f 是点积，显卡上可能合成 FMA），那些组不比（facingIll）。
   // 【实测】2026-12-01 RTX 5090 上不加这条有 11 组不合格，全在 blend 大于 1 处；苹果显卡上 0 组
-  svm('svm_layer_weight_facing', LAYER, 1, FACING_ABS, { call: ([n, wi, blend]) => `svm_layer_weight_facing(${blend}, ${n}, ${wi})`, gen: layerGen, skip: (ref, test, i) => facingIll(i) }),
+  svm('svm_layer_weight_facing', LAYER, 1, FACING_ABS, { call: ([n, wi, blend]) => `svm_layer_weight_facing(${blend}, ${n}, ${wi})`, gen: layerGen, skip: (ref, test, i) => facingIll(i), skipMax: 2e-4,
+    negatives: [{ from: 'blend = min(max(blend, 0.0), 1.0 - 1e-5);', to: 'blend = min(max(blend, 0.0), 1.0 - 1e-4);', why: 'blend 的上限夹错' }] }),
   svm('svm_geometry_normal', [['N', 'dir', [-1, 1]]], 3, 0),
 );

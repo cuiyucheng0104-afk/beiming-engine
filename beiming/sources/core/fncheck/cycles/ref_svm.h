@@ -416,6 +416,7 @@ static const Entry svm_table[] = {
     {"svm_voronoi_f1_3d_manhattan_normalized", 8, 7, [](const float *i, float *o) { ref_voronoi(i, o, NODE_VORONOI_MANHATTAN, true); }},
     {"svm_voronoi_f1_3d_chebychev", 8, 7, [](const float *i, float *o) { ref_voronoi(i, o, NODE_VORONOI_CHEBYCHEV, false); }},
     {"svm_voronoi_f1_3d_chebychev_normalized", 8, 7, [](const float *i, float *o) { ref_voronoi(i, o, NODE_VORONOI_CHEBYCHEV, true); }},
+    {"noise_fbm_3d_wave", 5, 1, [](const float *i, float *o) { o[0] = noise_fbm(get3(i), i[3], i[4], 2.0f, true); }},
     {"svm_layer_weight_fresnel", 8, 1, [](const float *i, float *o) { o[0] = ref_layer_weight(i, NODE_LAYER_WEIGHT_FRESNEL); }},
     {"svm_layer_weight_facing", 8, 1, [](const float *i, float *o) { o[0] = ref_layer_weight(i, NODE_LAYER_WEIGHT_FACING); }},
     {"svm_geometry_normal", 3, 3, [](const float *i, float *o) { ShaderData sd = {}; sd.N = get3(i); float stack[SVM_STACK_SIZE] = {}; SVMNodeGeometry node = {}; node.geom_type = NODE_GEOM_N; node.out_offset = 0; svm_node_geometry<float3>(kg, &sd, stack, node); put3(o, stack_load_float3(stack, 0)); }},

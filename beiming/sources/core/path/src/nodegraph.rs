@@ -24,6 +24,7 @@
 //! 凹凸节点的滤波宽度；连到这种节点上的节点跟着各算一遍，别的节点三遍共用一个变量。凹凸节点的 `bump` 写着哪个输入是高度
 //! （emit 里 `{高度}`、`{高度_dx}`、`{高度_dy}` 是三遍的值）、哪个输入是滤波宽度。高度里又接凹凸的不支持。
 //! 输入的定义写成带 `type` 与 `constantOnly`（原因）的对象时，这个输入只收常数，接线报 `contract.unsupported-input`；凹凸的滤波宽度就是这样。
+//! 再带 `max` 时常数不得大于它，大了同样报 `contract.unsupported-input`（波纹扭曲的细节：倍频数在编译时定上限）。
 
 use crate::pack::{PackError, BAD_VALUE, UNKNOWN_KEY, UNKNOWN_NODE, UNSUPPORTED};
 use serde_json::{Map, Value};
@@ -297,6 +298,7 @@ impl<'a> Compiler<'a> {
             match (n.inputs.get(name), ty(t)) {
                 (None, _) => return Err(fail(BAD_VALUE, &iat, format!("{} 少了输入 {name}", self.who(i)))),
                 (Some(Input::Link { .. }), _) if t.get("constantOnly").is_some() => return Err(fail(UNSUPPORTED, &iat, format!("{}的 {name} 接线核心还不支持：{}", self.who(i), t["constantOnly"].as_str().unwrap_or("只收常数")))),
+                (Some(Input::Float(x)), _) if t.get("max").and_then(Value::as_f64).is_some_and(|m| *x > m) => return Err(fail(UNSUPPORTED, &iat, format!("{}的 {name} = {x} 超过核心的上限 {}", self.who(i), t["max"]))),
                 (Some(Input::Float(_)), Ty::Vector | Ty::Color) => return Err(fail(BAD_VALUE, &iat, "这个输入的常数要写三个数")),
                 (Some(Input::Vec3(_)), Ty::Float) => return Err(fail(BAD_VALUE, &iat, "这个输入的常数要写一个数")),
                 _ => {}
@@ -728,6 +730,14 @@ o.roughness = min(max(v7, 0.0), 1.0);
             assert!(msg.contains(&format!("{key} = {value}")), "{msg}");
         }
         assert_eq!(edit(&|g| g["nodes"][3]["waveProfile"] = json!("square")).0, BAD_VALUE);
+        // 波纹的细节只收常数、不超过 31（扭曲的倍频数照 Cycles 不封顶，核心编译时要知道上限）
+        assert_eq!(build(&{ let mut g = g.clone(); g["nodes"][3]["inputs"]["detail"] = json!(31.0); g }).map(|_| ()), Ok(()));
+        let (code, msg) = edit(&|g| g["nodes"][3]["inputs"]["detail"] = json!(31.5));
+        assert_eq!(code, UNSUPPORTED);
+        assert!(msg.contains("detail = 31.5 超过核心的上限 31"), "{msg}");
+        let (code, msg) = edit(&|g| g["nodes"][3]["inputs"]["detail"] = json!({ "node": "lw", "output": "facing" }));
+        assert_eq!(code, UNSUPPORTED);
+        assert!(msg.contains("detail 接线核心还不支持"), "{msg}");
         assert_eq!(edit(&|g| g["nodes"][2]["inputs"]["normal"] = json!(0.5)).0, BAD_VALUE);
     }
 

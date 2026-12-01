@@ -36,6 +36,11 @@ class Ramp:
     def __init__(self, elements, interpolation='LINEAR', color_mode='RGB'):
         self.elements, self.interpolation, self.color_mode = elements, interpolation, color_mode
 
+class TexMapping:
+    def __init__(self, translation=(0.0, 0.0, 0.0), rotation=(0.0, 0.0, 0.0), scale=(1.0, 1.0, 1.0), vector_type='POINT', axes=('X', 'Y', 'Z')):
+        self.translation, self.rotation, self.scale, self.vector_type = translation, rotation, scale, vector_type
+        self.mapping_x, self.mapping_y, self.mapping_z = axes
+
 class El:
     def __init__(self, position, color):
         self.position, self.color = position, color
@@ -394,6 +399,38 @@ test('层权重的法线：凹凸、几何法线直接接；Blender 轴上的向
   assert.deepEqual(o['lw2 Normal#core-axes'].inputs.vector, { node: 'co#blender-axes', output: 'vector' });
   assert.deepEqual(o['lw2 Normal#core-axes'].inputs.rotation, [-Math.PI / 2, 0, 0]);
   assert.deepEqual(byId(r.dangling.graph).lw3.inputs.normal, { node: 'Shading Normal#geometry', output: 'normal' });
+});
+
+test('纹理节点自带的映射：默认不补节点；平移旋转缩放补一个 Mapping 接在坐标前（VECTOR 不平移）；逆变换、法线、轴向重映射报不支持', { skip: NO_PY }, () => {
+  const r = python('{name: f() for name, f in CASES.items()}', `
+def tex(kind, out, mapping):
+    b = bsdf(); co = Node('ShaderNodeTexCoord', 'co'); n = Node(kind, 'tex')
+    if mapping is not None:
+        n.texture_mapping = mapping
+    link(co, 'Object', n, 'Vector'); link(n, out, b, 'Roughness')
+    return run('m', b)
+CASES = {
+    'none': lambda: tex('ShaderNodeTexWave', 'Fac', None),
+    'default': lambda: tex('ShaderNodeTexWave', 'Fac', TexMapping()),
+    'point': lambda: tex('ShaderNodeTexWave', 'Fac', TexMapping((0.1, 0.2, 0.3), (0.4, 0.5, 0.6), (2.0, 1.0, 0.5))),
+    'vector': lambda: tex('ShaderNodeTexVoronoi', 'Distance', TexMapping((0.1, 0.2, 0.3), (0.0, 0.0, 0.7), (1.0, 3.0, 1.0), 'VECTOR')),
+    'noise': lambda: tex('ShaderNodeTexNoise', 'Fac', TexMapping((0.0, 0.0, 1.5))),
+    'texture': lambda: tex('ShaderNodeTexWave', 'Fac', TexMapping((0.1, 0.0, 0.0), vector_type='TEXTURE')),
+    'normal': lambda: tex('ShaderNodeTexWave', 'Fac', TexMapping(scale=(2.0, 2.0, 2.0), vector_type='NORMAL')),
+    'axes': lambda: tex('ShaderNodeTexNoise', 'Fac', TexMapping(axes=('Y', 'X', 'Z'))),
+}`);
+  assert.deepEqual(r.default, r.none, '默认映射与没有映射导出的图逐项相同');
+  const map = (x) => x.graph.nodes.find((n) => n.id === 'tex#texture-mapping');
+  assert.deepEqual(map(r.point), { id: 'tex#texture-mapping', type: 'mapping', vectorType: 'point',
+    inputs: { vector: { node: 'co#blender-axes', output: 'vector' }, location: [0.1, 0.2, 0.3], rotation: [0.4, 0.5, 0.6], scale: [2, 1, 0.5] } });
+  assert.deepEqual(r.point.graph.nodes.find((n) => n.id === 'tex').inputs.vector, { node: 'tex#texture-mapping', output: 'vector' });
+  assert.deepEqual(map(r.vector).inputs.location, [0, 0, 0]);
+  assert.deepEqual(map(r.vector).inputs.rotation, [0, 0, 0.7]);
+  assert.deepEqual(map(r.noise).inputs.location, [0, 0, 1.5]);
+  assert.equal(r.texture.code, 'contract.unsupported-input');
+  assert.match(r.texture.message, /节点 tex：纹理映射的类型 TEXTURE 核心不支持/);
+  assert.match(r.normal.message, /纹理映射的类型 NORMAL 核心不支持/);
+  assert.match(r.axes.message, /节点 tex：纹理映射的轴向重映射（Y、X、Z）核心不支持/);
 });
 
 test('不支持的情形导出时就报带错误码的错，写明材质与节点', { skip: NO_PY }, () => {

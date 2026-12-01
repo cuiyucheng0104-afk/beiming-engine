@@ -193,6 +193,29 @@ def build_graph(material, shader, caps, scales=(1.0,)):
                                                               'rotation': [-math.pi / 2, 0.0, 0.0], 'scale': [1.0, 1.0, 1.0]}}, 'vector'))
         return got[1]
 
+    def texture_mapping(node, got, path, where):
+        """纹理节点自带的映射（Blender 的 texture_mapping，Cycles 同步成 TextureMapping，blender/shader.cpp get_tex_mapping）：
+        Cycles 先按它变换坐标输入，再交给节点（scene/shader_nodes.cpp TextureMapping::compile_begin）。平移、旋转、缩放都是默认、
+        轴向是 X、Y、Z 时 Cycles 不变换（TextureMapping::skip），这里也不补节点。POINT 是 平移·旋转·缩放，VECTOR 少平移，
+        正好是一个 POINT 的 Mapping 节点（svm_mapping：rotate(v·scale) + location）；TEXTURE（逆变换）、NORMAL（逆转置再单位化）、
+        轴向重映射写不成一个 Mapping，报不支持。最小最大值的裁剪 Cycles 同步时不读（get_tex_mapping 不设 use_minmax），这里也不管"""
+        m = getattr(node, 'texture_mapping', None)
+        if m is None:
+            return refuse_core(got, where) or got
+        t, r, sc = [float(x) for x in m.translation], [float(x) for x in m.rotation], [float(x) for x in m.scale]
+        axes = (m.mapping_x, m.mapping_y, m.mapping_z)
+        if t == [0.0] * 3 and r == [0.0] * 3 and sc == [1.0] * 3 and axes == ('X', 'Y', 'Z'):
+            return refuse_core(got, where) or got
+        if axes != ('X', 'Y', 'Z'):
+            fail('unsupported', f'纹理映射的轴向重映射（{"、".join(axes)}）核心不支持', where)
+        if m.vector_type not in ('POINT', 'VECTOR'):
+            fail('unsupported', f'纹理映射的类型 {m.vector_type} 核心不支持（只收 POINT、VECTOR）', where)
+        refuse_core(got, where)
+        location, value = (t if m.vector_type == 'POINT' else [0.0, 0.0, 0.0]), got[1]
+        return ('link', synth(((path, node.name), 'texture-mapping'),
+                              lambda: ({'id': f'{where}#texture-mapping', 'type': 'mapping', 'vectorType': 'point',
+                                        'inputs': {'vector': value, 'location': location, 'rotation': r, 'scale': sc}}, 'vector')), 'blender')
+
     def source(socket, path, keep=False):
         """输入插口的来源。没接线时取这个插口的常数（类型是这个插口的）；keep 时（转接点、静音直通的那个输入）
         交回 DANGLING，由下游第一个真正的输入当作自己没接线（Blender 展开节点树时删掉这条悬空的连线）"""
@@ -321,8 +344,13 @@ def build_graph(material, shader, caps, scales=(1.0,)):
             if got is DANGLING or (generated and not socket.is_linked):
                 # 没接线或接到悬空的转接点、静音直通：Blender 取生成坐标，契约写不出
                 fail('unsupported', '向量输入没接线时 Blender 取生成坐标，契约写不出', where)
+            if generated:
+                got = texture_mapping(node, got, path, where)
             got = at(got, input_type(entry['inputs'][name]))
             refuse_core(got, where)
+            limit = None if isinstance(spec, str) else spec.get('max')
+            if limit is not None and got[0] == 'const' and got[1] > limit:
+                fail('unsupported', f'{socket.name} = {got[1]} 超过核心的上限 {limit}', where)
             inputs[name] = got[1]
         missing = set(entry['inputs']) - set(inputs)
         if missing:

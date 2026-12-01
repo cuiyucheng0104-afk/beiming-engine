@@ -3567,7 +3567,7 @@ mod tests {
         let graphed = kernel_source(&t, &k);
         assert!(!graphed.contains("min(i32("));
         assert_eq!(graphed.matches("= clamp(i32(").count(), 6 + 3);
-        assert!(graphed.contains("let n = clamp(i32(detail), 0, 15);") && graphed.contains("let i = clamp(i32(f), 0, RAMP_TABLE_SIZE - 1);"));
+        assert!(graphed.contains("let n = clamp(i32(detail), -1, max_octaves);") && graphed.contains("let i = clamp(i32(f), 0, RAMP_TABLE_SIZE - 1);"));
         assert!(graphed.contains("let n = clamp(i32(ceil(detail)), 0, 15);"), "Voronoi 的倍频数同样两头夹");
         for (t, hwrt) in [(&t, false), (&t, true), (&graphed, false), (&graphed, true)] {
             let k = kernel_wgsl(t, &KernelVariant::new(hwrt, KernelSwitches::default(), 0));

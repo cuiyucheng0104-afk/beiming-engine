@@ -72,8 +72,10 @@ test('支持的节点：每个输出有类型与 emit，emit 里的占位都是�
     const typeOf = v => (typeof v === 'string' ? v : v.type);
     for (const [k, v] of Object.entries(n.inputs)) {
       assert.ok(['float', 'vector', 'color'].includes(typeOf(v)), `${name}.inputs.${k}`);
-      // 第二个键是说明：constantOnly（只收常数的原因）或 worldNormal（世界坐标里的法线：没接线时取着色法线）
-      if (typeof v !== 'string') assert.ok(['constantOnly', 'worldNormal'].some(m => JSON.stringify(Object.keys(v).sort()) === JSON.stringify([m, 'type'].sort()) && v[m]), `${name}.inputs.${k}`);
+      // 其余的键是说明：constantOnly（只收常数的原因，可再带 max：常数的上限）或 worldNormal（世界坐标里的法线：没接线时取着色法线）
+      const shapes = [['constantOnly', 'type'], ['constantOnly', 'max', 'type'], ['type', 'worldNormal']];
+      if (typeof v !== 'string') assert.ok(shapes.some(keys => JSON.stringify(Object.keys(v).sort()) === JSON.stringify(keys)) && (v.constantOnly || v.worldNormal), `${name}.inputs.${k}`);
+      if (typeof v !== 'string' && 'max' in v) assert.ok(Number.isFinite(v.max) && v.type === 'float', `${name}.inputs.${k}.max`);
       if (typeof v !== 'string' && v.worldNormal) assert.equal(v.type, 'vector', `${name}.inputs.${k}`);
     }
     if (n.bump) for (const k of [n.bump.height, n.bump.filterWidth]) assert.equal(typeOf(n.inputs[k]), 'float', `${name}.bump 指的 ${k} 要是浮点输入`);

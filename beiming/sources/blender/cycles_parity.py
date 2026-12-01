@@ -308,6 +308,54 @@ def case_k(scene):
     cube(scene, m, rotation=(0.4, 0.3, 0.9), unit=True)
 
 
+def case_l(scene):
+    """Voronoi（欧氏、分数细节 1.5、粗糙度 1、开归一）：Distance、Position 的 X 与 Y 拼成底色，层级、归一、位置写错都看得出来"""
+    m, t, b = material('l')
+    vo = t.nodes.new('ShaderNodeTexVoronoi')
+    vo.normalize = True
+    vo.inputs['Scale'].default_value = 1.5
+    vo.inputs['Detail'].default_value = 1.5
+    vo.inputs['Roughness'].default_value = 1.0
+    sep = t.nodes.new('ShaderNodeSeparateXYZ')
+    comb = t.nodes.new('ShaderNodeCombineXYZ')
+    t.links.new(object_coords(t), vo.inputs['Vector'])
+    t.links.new(vo.outputs['Position'], sep.inputs['Vector'])
+    t.links.new(vo.outputs['Distance'], comb.inputs['X'])
+    t.links.new(sep.outputs['X'], comb.inputs['Y'])
+    t.links.new(sep.outputs['Y'], comb.inputs['Z'])
+    t.links.new(comb.outputs['Vector'], b.inputs['Base Color'])
+    cube(scene, m, rotation=(0.4, 0.3, 0.9), unit=True)
+
+
+def case_m(scene):
+    """纹理节点自带的映射（平移、旋转、缩放；Voronoi 那一个是 VECTOR 类型、不平移）：波纹、噪声、Voronoi 各一个拼成底色"""
+    m, t, b = material('m')
+    co = object_coords(t)
+    wave = t.nodes.new('ShaderNodeTexWave')
+    wave.bands_direction = 'Z'
+    wave.inputs['Scale'].default_value = 0.6
+    wave.texture_mapping.translation = (0.1, 0.0, 0.2)
+    wave.texture_mapping.rotation = (0.3, 0.0, 0.6)
+    wave.texture_mapping.scale = (1.0, 1.0, 1.5)
+    noise = t.nodes.new('ShaderNodeTexNoise')
+    noise.inputs['Scale'].default_value = 2.0
+    noise.texture_mapping.translation = (0.0, 0.4, 0.0)
+    noise.texture_mapping.scale = (2.0, 1.0, 1.0)
+    vo = t.nodes.new('ShaderNodeTexVoronoi')
+    vo.inputs['Scale'].default_value = 1.5
+    vo.texture_mapping.vector_type = 'VECTOR'
+    vo.texture_mapping.translation = (5.0, 5.0, 5.0)
+    vo.texture_mapping.rotation = (0.0, 0.0, 0.8)
+    comb = t.nodes.new('ShaderNodeCombineXYZ')
+    for n in (wave, noise, vo):
+        t.links.new(co, n.inputs['Vector'])
+    t.links.new(wave.outputs['Fac'], comb.inputs['X'])
+    t.links.new(noise.outputs['Fac'], comb.inputs['Y'])
+    t.links.new(vo.outputs['Distance'], comb.inputs['Z'])
+    t.links.new(comb.outputs['Vector'], b.inputs['Base Color'])
+    cube(scene, m, rotation=(0.4, 0.3, 0.9), unit=True)
+
+
 CASES = {k[5:]: v for k, v in globals().items() if k.startswith('case_')}
 
 
