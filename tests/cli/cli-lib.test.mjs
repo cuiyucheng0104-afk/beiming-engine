@@ -339,3 +339,15 @@ await runCli(cmd);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('repoRel：仓库根返回 "."、不把 "..foo" 误判越界、跨平台统一正斜杠', async () => {
+  const { repoRel } = await import('../../tools/lib/cli.mjs');
+  assert.equal(typeof repoRel, 'function');
+  assert.equal(repoRel(ROOT, ROOT), '.');
+  assert.equal(repoRel(ROOT, path.join(ROOT, 'tools', 'lib', 'cli.mjs')), 'tools/lib/cli.mjs');
+  assert.equal(repoRel(ROOT, path.join(ROOT, '..foo')), '..foo');
+  assert.equal(repoRel(ROOT, path.join(ROOT, '..foo', 'bar.txt')), '..foo/bar.txt');
+  const outside = path.resolve(ROOT, '..', 'outside-repo-sibling', 'x.txt');
+  assert.equal(repoRel(ROOT, outside), outside.split(path.sep).join('/'));
+  assert.ok(!repoRel(ROOT, outside).includes('\\'));
+});

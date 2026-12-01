@@ -118,8 +118,12 @@ export const probe = {
   },
 };
 
-// 现有声音脚本写死的输出位置（按约定）：页面目录与作品目录下的 out/
-const legacyOut = ctx => [...new Set([path.join(ctx.film.pageDir, 'out'), path.join(ctx.film.dir, 'out')])];
+// 现有声音脚本写死的输出位置（按约定）：页面目录、作品目录与路径基准目录（镜像作品 mirror.paths=repo 是仓库根）下的 out/
+export const legacyOut = ctx => [...new Set([
+  path.join(ctx.film.pageDir, 'out'),
+  path.join(ctx.film.dir, 'out'),
+  ...(ctx.film.pathBase ? [path.join(ctx.film.pathBase, 'out')] : []),
+])];
 const dialoguePathOf = ctx => path.join(ctx.film.dir, 'dialogue.json');
 const hasDialogueSpec = ctx => ctx.audio.mode === 'script' && ctx.film.raw?.audio?.dialogue !== false && fs.existsSync(dialoguePathOf(ctx));
 const shouldRunAudioQa = ctx => ctx.kind === 'build' && !ctx.opts.noQa && !ctx.sizeWork && ctx.film.raw?.audio?.qa !== false;
@@ -278,7 +282,13 @@ export const mix = {
       BEIMING_WIDTH: String(ctx.width), BEIMING_HEIGHT: String(ctx.height), BEIMING_PROFILE: ctx.profile.id,
     };
     const t0 = Date.now() - 2000;
-    const [cmd, args] = ext === '.py' ? ctx.py([script, ctx.film.dir]) : ext === '.sh' ? [ctx.sh || 'sh', [script]] : ['.mjs', '.js'].includes(ext) ? [process.execPath, [script, ctx.film.dir]] : [null, null];
+    const isMirrorRepoScript = ctx.film.mirror?.paths === 'repo'
+      && !path.resolve(script).startsWith(path.resolve(ctx.film.dir) + path.sep);
+    const scriptArgs = isMirrorRepoScript ? [] : [ctx.film.dir];
+    const [cmd, args] = ext === '.py' ? ctx.py([script, ...scriptArgs])
+      : ext === '.sh' ? [ctx.sh || 'sh', [script]]
+        : ['.mjs', '.js'].includes(ext) ? [process.execPath, [script, ...scriptArgs]]
+          : [null, null];
     if (!cmd) ctx.fail(4, 'audio-script-type', `声音脚本只支持 .py / .sh / .mjs：${ctx.rel(script)}`);
     await ctx.exec(cmd, args, { label: `声音脚本 ${ctx.rel(script)}`, env, timeoutSec: ctx.opts.timeout || 1800, stallSec: ctx.opts.stall || 600 });
     if (!fs.existsSync(out)) {

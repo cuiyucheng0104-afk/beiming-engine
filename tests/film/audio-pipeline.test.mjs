@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { ROOT, gitStatus, removeLink } from './helpers.mjs';
 import { browserOk } from '../ci/browser.mjs';
 import { ffmpegBins } from '../../tools/env/lib/ffmpeg.mjs';
+import { repoVenvDir } from '../../tools/env/lib/python.mjs';
 
 const PY_RUNNER = path.join(ROOT, 'tools/env/py.mjs');
 const { ffmpeg, ffprobe } = ffmpegBins(process.env);
@@ -30,8 +31,9 @@ for (const rel of ['routes', 'engine', 'tools']) {
 }
 const SANDBOX_LINKS = ['node_modules', 'assets', 'media', 'fonts', '.venv'];
 for (const rel of SANDBOX_LINKS) {
-  if (fs.existsSync(path.join(ROOT, rel))) {
-    fs.symlinkSync(path.join(ROOT, rel), path.join(SANDBOX, rel), process.platform === 'win32' ? 'junction' : 'dir');
+  const src = rel === '.venv' ? repoVenvDir(ROOT)?.dir : path.join(ROOT, rel);
+  if (src && fs.existsSync(src)) {
+    fs.symlinkSync(src, path.join(SANDBOX, rel), process.platform === 'win32' ? 'junction' : 'dir');
   }
 }
 fs.mkdirSync(path.join(SANDBOX, 'films'), { recursive: true });

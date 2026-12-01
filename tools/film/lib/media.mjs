@@ -1,6 +1,7 @@
 // 北冥仓库 · 出片编排 · 媒体工具（全部经 FFmpeg / ffprobe，路径与参数都不经 shell）：
 //   probe(file)                  ffprobe 完整解码计数：{ width, height, fps, frames, duration, pixFmt, color{range,space,transfer,primaries}, audio{codec,rate,channels}|null }
 //   framemd5(file)               解码后逐帧 md5（写进 run.json 的 frameHashes，复现时逐帧比对）
+//   videoStreamSha256(exec, file) 视频首流码流 SHA-256（与 engine/render/lib/video-stream-hash.mjs 同口径，不受容器元数据修改影响）
 //   extractFrames(file, frames, dir)   一次解码按帧号取出 PNG（联系表、海报只用本次运行的帧；按色彩标记精确换算成 RGB）
 //   encodeWeb({ src, audioFrom, out, fps })   网页版：H.264 High@4.1、GOP 2 秒、faststart；色彩一次性转成 BT.709 有限范围并写全四个标签；
 //                                声音直接复制母版的 AAC（不做 AAC→AAC 二次编码，响度与母版一致）
@@ -15,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EXIT, FilmError } from './exit.mjs';
 import { ffmpegBins } from './repo.mjs';
+import { videoStreamSha256 as rawVideoStreamSha256 } from '../../../engine/render/lib/video-stream-hash.mjs';
 
 export const FFMPEG = () => ffmpegBins().ffmpeg;
 export const FFPROBE = () => ffmpegBins().ffprobe;
@@ -88,6 +90,12 @@ export async function framemd5(exec, file) {
   } finally {
     fs.rmSync(tmp, { force: true });
   }
+}
+
+export async function videoStreamSha256(exec, file) {
+  return rawVideoStreamSha256(file, args => exec(FFMPEG(), ['-hide_banner', ...args], {
+    label: `视频码流指纹 ${path.basename(file)}`, quiet: true, timeoutSec: 600, sweep: false, okCodes: [0, 1],
+  }));
 }
 
 // 取帧时的 YUV → RGB：按码流标记精确换算。FFmpeg 默认的快速换算会把有限范围画面整体读暗约 2 级
