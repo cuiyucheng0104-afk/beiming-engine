@@ -117,7 +117,11 @@ function renderCenter(t, bin, spec, name, { spp = 256, seed = 1, args = [], grou
     for (let y = LH / 2 - 3; y < LH / 2 + 3; y++) for (let x = LW / 2 - 3; x < LW / 2 + 3; x++) for (let c = 0; c < k; c++) s[c] += v[(y * LW + x) * k + c] / 36;
     return s;
   };
-  const out = { color: mean(path.join(dir, 'color.f32'), 4), groups: Object.fromEntries(groups.map(g => [g, mean(path.join(dir, `lightgroup-${g}.f32`), 3)])) };
+  const full = (() => { const b = fs.readFileSync(path.join(dir, 'color.f32')); return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4); })();
+  // 全幅：不透明度 0 而颜色不是 0 的像素数（透明底的输出里不许有）
+  let alphaZeroLit = 0;
+  for (let i = 0; i < full.length; i += 4) if (full[i + 3] === 0 && (full[i] !== 0 || full[i + 1] !== 0 || full[i + 2] !== 0)) alphaZeroLit++;
+  const out = { alphaZeroLit, color: mean(path.join(dir, 'color.f32'), 4), groups: Object.fromEntries(groups.map(g => [g, mean(path.join(dir, `lightgroup-${g}.f32`), 3)])) };
   if (signals) for (const s of ['diffuse', 'specular', 'emission']) out[s] = mean(path.join(dir, `sig-${s}.raw`), 3);
   if (lightPaths) {
     const read = f => { const b = fs.readFileSync(path.join(dir, f)); return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4); };
@@ -139,18 +143,49 @@ const near = (a, b, tol) => Math.abs(a - b) <= tol;
 const L = 2;
 const PANEL = { light: { name: 'panel', type: 'area-rect', size: [0.6, 0.4], watts: Math.PI * 0.24 * L, color: [1, 1, 1], visibleToCamera: true }, mat: FLIP(0, 0, -2) };
 
-test('透明底上相机看到的可见矩形灯：颜色留着灯光、不透明度 0、灯组与颜色相同（照 Cycles 只把背景记成透明）', { timeout: 300_000 }, (t) => {
+// 透明底上相机直接看到的可见矩形灯：照输出通道契约 5.2「只算几何」，不进任何一路（与 Cycles 不同，Cycles 记不透明度 0、颜色 2，
+// 见 path/STRUCTURES.md「与 Cycles、与上游不一样的地方」第 67 条）
+test('透明底上相机直视可见矩形灯：颜色、不透明度、灯组、发光信号都是 0，全幅没有不透明度 0 而颜色非 0 的像素', { timeout: 300_000 }, (t) => {
   const bin = renderer(t);
   if (!bin) return;
-  const got = renderCenter(t, bin, lampPack({ wall: false, worldVisible: false, lights: [PANEL] }), 'transparent', { spp: 16, groups: ['panel'] });
+  const got = renderCenter(t, bin, lampPack({ wall: false, worldVisible: false, lights: [PANEL] }), 'transparent', { spp: 16, groups: ['panel'], signals: true });
   if (!got) return;
-  t.diagnostic(`颜色 ${got.color.map(v => v.toFixed(4))}，灯组 ${got.groups.panel.map(v => v.toFixed(4))}（灯面辐亮度 ${L}）`);
-  // 修之前颜色 0、灯组 2：灯光被背景透明一并清掉
+  t.diagnostic(`颜色 ${got.color.map(v => v.toFixed(4))}，灯组 ${got.groups.panel.map(v => v.toFixed(4))}，发光信号 ${got.emission[0].toFixed(4)}，全幅不透明度 0 而有颜色的像素 ${got.alphaZeroLit}`);
+  for (let c = 0; c < 4; c++) assert.equal(got.color[c], 0, `颜色第 ${c} 分量 ${got.color[c]}`);
+  for (let c = 0; c < 3; c++) assert.equal(got.groups.panel[c], 0, `灯组 ${got.groups.panel[c]}`);
+  assert.equal(got.emission[0], 0, `发光信号 ${got.emission[0]}`);
+  assert.equal(got.alphaZeroLit, 0);
+});
+
+// 灯后面有几何：灯朝相机发光、照不到它后面的墙（墙由一盏相机看不见的点光照着）。透明底下墙的颜色与不透明度和没有这盏可见灯时一样
+test('透明底上可见矩形灯后面的几何：颜色与不透明度和没有这盏灯时相同', { timeout: 300_000 }, (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const fill = { light: { name: 'fill', type: 'point', watts: 40, color: [1, 1, 1], visibleToCamera: false }, mat: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, -1, 1] };
+  const a = renderCenter(t, bin, lampPack({ worldVisible: false, lights: [fill] }), 'behind-without', { spp: 64 });
+  if (!a) return;
+  const b = renderCenter(t, bin, lampPack({ worldVisible: false, lights: [fill, PANEL] }), 'behind-with', { spp: 64 });
+  t.diagnostic(`没有灯 ${a.color.map(v => v.toFixed(5))}，有灯 ${b.color.map(v => v.toFixed(5))}；全幅不透明度 0 而有颜色的像素 ${b.alphaZeroLit}`);
+  assert.ok(a.color[0] > 0 && near(a.color[3], 1, 1e-5), '墙没照亮或没挡住画面中心，判不了');
+  for (let c = 0; c < 4; c++) assert.ok(near(b.color[c], a.color[c], 1e-5 * Math.max(a.color[c], 1)), `第 ${c} 分量：有灯 ${b.color[c]}，没有灯 ${a.color[c]}`);
+  assert.equal(b.alphaZeroLit, 0);
+});
+
+// 有不透明背景时照 Cycles：直视的灯进颜色、灯组、发光信号与光路通道（emission），各路之和等于颜色
+test('不透明背景上相机直视可见矩形灯：进颜色与各路，各路之和等于颜色', { timeout: 300_000 }, (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const got = renderCenter(t, bin, lampPack({ wall: false, lights: [PANEL] }), 'opaque', { spp: 16, groups: ['panel'], signals: true, lightPaths: true });
+  if (!got) return;
+  const sig = got.diffuse[0] + got.specular[0] + got.emission[0];
+  t.diagnostic(`颜色 ${got.color.map(v => v.toFixed(4))}，灯组 ${got.groups.panel[0].toFixed(4)}，信号之和 ${sig.toFixed(4)}（发光 ${got.emission[0].toFixed(4)}），光路重组 ${got.rebuilt[0].toFixed(4)}`);
   for (let c = 0; c < 3; c++) {
     assert.ok(near(got.color[c], L, 1e-3 * L), `颜色 ${got.color[c]} 不是灯面的 ${L}`);
-    assert.ok(near(got.groups.panel[c], got.color[c], 1e-5), `灯组 ${got.groups.panel[c]} 与颜色 ${got.color[c]} 不同`);
+    assert.ok(near(got.groups.panel[c], got.color[c], 1e-5), `灯组 ${got.groups.panel[c]}`);
+    assert.ok(near(got.rebuilt[c], got.color[c], 1e-4 * L), `光路重组 ${got.rebuilt[c]}`);
   }
-  assert.ok(near(got.color[3], 0, 1e-6), `不透明度 ${got.color[3]}`);
+  assert.ok(near(got.color[3], 1, 1e-5), `不透明度 ${got.color[3]}`);
+  assert.ok(near(got.emission[0], got.color[0], 1e-4 * L) && near(sig, got.color[0], 1e-4 * L), `发光信号 ${got.emission[0]}，信号之和 ${sig}`);
 });
 
 test('--signals：相机直接看到的可见矩形灯进发光信号，不混进漫反射信号', { timeout: 300_000 }, (t) => {

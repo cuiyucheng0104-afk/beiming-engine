@@ -364,7 +364,7 @@ fn bm_rect_hits(o: vec3<f32>, d: vec3<f32>, t_hit: f32, pdf_b: f32) {
 // 的 lights_intersect（kernel/light/light.h：相机射线只看 SHADER_EXCLUDE_CAMERA，不查灯光链接与 SHADER_USE_MIS）与
 // integrate_light_forward（kernel/integrator/shade_light.h：相机射线不做多重重要性采样，权重 1，写进颜色与灯所在物体的灯组），
 // 亮度与材质采样打中它时同一个式子（bm_rect_hits）。灯挡不住别的东西，射线照常往前走。返回加进颜色的总和（已夹取）：
-// 积分器把它记进相机直接看到的发光（--signals 的发光信号），透明底时保留它（只有背景记成透明）。
+// 积分器把它记进相机直接看到的发光（--signals 的发光信号）。背景对相机不可见时积分器不调它（输出通道契约 5.2）。
 fn bm_rect_camera(o: vec3<f32>, d: vec3<f32>, t_hit: f32) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     for (var i = P.counts2.x; i < P.counts.x; i++) {
