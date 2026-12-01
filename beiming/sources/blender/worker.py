@@ -478,6 +478,8 @@ def op_export_pack(job):
     try:
         r.resolution_x, r.resolution_y = STATE['export_size']
         return EXPORT_PACK.export_scene_pack(scene, STATE['entities'], job, pose)
+    except EXPORT_PACK.GraphError as e:
+        raise Fail(e.code, str(e)) from e
     finally:
         r.resolution_x, r.resolution_y = previous_size
 

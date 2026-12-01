@@ -43,6 +43,20 @@ return {'entities': [{'name': 'body', 'class': 'part', 'objects': [body]}],
 
 检查次序见帧源接口 5.14：模式不支持报 `contract.unsupported-mode`，缺锁报 `env.lock-required`，卡、资产或轨道不合报 `contract.unsupported-input`。
 
+## 场景包导出：材质
+
+`session.exportScenePack` 写 `scene-pack/0.1`（`export_pack.py`）。每个材质的表面必须直接接原理化 BSDF，它的输入按下面的次序写：
+
+- **都是常数**：写进 `params`，和以前一样。
+- **「倒角加勾线」固定链**（倒角 → 法线，AO → 平滑阶梯 → MixRGB／线性映射 → 底色、金属度、粗糙度）：照旧写成图案节点 `pattern`。已有的场景包逐字节不变。
+- **别的接法**：整棵树写成节点图 `graph`（场景包契约 3.5「节点图」，`node_graph.py`），不再写 `pattern`；两样不同时出现。被节点接走的参数在 `params` 里仍写插口上留着的常数（契约的必填项）。
+
+写 `graph` 只认核心的节点能力表 `../core/node-caps.json`：节点类型、选项取值、输出口都照表里的名字写，每个输入写全（接了线写连线，没接线写插口上的常数，颜色只写 RGB）。转接点折叠掉；节点组（含嵌套）展开，节点名写成 `组节点名/节点名`；静音节点照 Blender 的直通规则接到它直通的那个输入上，没有直通的输入就报错；没连到原理化 BSDF 的节点不写。
+
+导出时就报错、不悄悄跳过：表里没有的节点类型报 `contract.unknown-node`；登记为不支持的节点、选项取值、输出口，表外的输入接了线（含凹凸、倒角、AO 的 Normal 输入，凹凸的 Filter Width），噪声的向量输入没接线（Blender 这时取生成坐标），物体坐标取了别的物体，Principled 上表外的输入或自发光接了节点，静音或无效的连线，连线成环，超过能力表 `limits` 的节点数或连线链长度，自发光材质又用了物体坐标，都报 `contract.unsupported-input`，信息里写材质名和节点名。编出的着色代码的大小上限（`wgslBytes`）导出时算不了，留给核心读入时报。
+
+测试：`node-graph.test.mjs` 用假节点对象测映射与每种报错，不要 Blender；`export-graph.test.mjs` 在真 Blender 里建材质、导出、过契约校验，再用编好的核心渲染程序 `pack-info` 读一遍（没有编好的程序时只跳过这一步并写明原因）。
+
 ## 场景查询
 
 `session.query(f, q)` 在局部整帧回答 `bbox3d`、`anchor`、`intersect`、`contact`、`belowGround`。`of: ['part.*']` 可检查装配，每次最多 50 项。见[量测细则](DETAILS.md)。
