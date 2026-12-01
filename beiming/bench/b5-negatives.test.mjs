@@ -718,13 +718,20 @@ test('B5-14 R1 回归：23-1-shift-2f 提前 2 帧闭合且总转角 360.8°，�
 });
 
 test('B5-15 R1 回归：Floyd 无放回抽样遍历 seed = 700..799（含 701）全部确定性快速返回、零超时', () => {
-  const start = performance.now();
+  // 守的是抽样本身不重试、不卡住：随机拍点这一路的总耗时不得超过同一次运行里不抽样的同题求值（对照）的 2 倍。
+  // 两路交替跑，机器快慢与负载对两边同样起作用；本机实测比值约 0.8，旧的拒绝式抽样在 701 上会卡住而远超此比。
+  let randomMs = 0, controlMs = 0;
   for (let seed = 700; seed <= 799; seed++) {
+    let t0 = performance.now();
     const r = evaluateL1Perturbed('23-1', { orbitMode: 'random-beats' }, seed);
+    randomMs += performance.now() - t0;
     assert.equal(r.verdict.pass, false, `23-1 seed=${seed} 应判不过`);
+    t0 = performance.now();
+    evaluateL1Perturbed('23-1', {});
+    controlMs += performance.now() - t0;
   }
-  const elapsedMs = performance.now() - start;
-  assert.ok(elapsedMs < 3000, `100 个种子（含 701）耗时 ${elapsedMs.toFixed(1)}ms 应远低于 3000ms`);
+  assert.ok(randomMs < 2 * controlMs,
+    `100 个种子（含 701）耗时 ${randomMs.toFixed(1)}ms，超过同次不抽样对照 ${controlMs.toFixed(1)}ms 的 2 倍`);
 });
 
 /* ---------------- R2（B5-A 裁定）定点回归门禁 ---------------- */
