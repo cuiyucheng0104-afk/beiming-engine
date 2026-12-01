@@ -1,8 +1,9 @@
 // 常驻热浏览器守护进程与静帧复用回归测试：
 //   - 采集协议版本与按版本隔离状态文件保护
 //   - GET /status 与未鉴权请求不刷新 lastActive，idleSeconds 真实增长且不阻止空闲退出，鉴权 /render 刷新活跃时间
+//   - 有排队或执行中的渲染请求时暂停空闲退出，完成后从最后一个请求完成时刻重新计时
 //   - daemon start / serve 透传并校验 --size / --query / --ready-timeout 预热参数
-//   - still --daemon 按 ready/frame 超时与 samples 动态计算请求超时，并将 daemon 返回的 warnings 写入 log.warn
+//   - still --daemon 分开计算排队期限与页面就绪/渲染期限，动态放宽大超时，小 --ready-timeout 不缩短排队等待上限，并将 daemon 返回的 warnings 写入 log.warn
 //   node --test "tests/render/daemon-still.test.mjs"
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -428,6 +429,240 @@ fetch('./optional-missing.bin').catch(() => {}).finally(() => { window.READY = t
     assert.ok(runD.warnings.some(w => w.code === 'asset-missing-allowed'), '真实 daemon 模式下 still.run.json 应包含 asset-missing-allowed');
     assert.equal(sha(join(outDaemon, 'f000000.png')), sha(join(outDirect, 'f000000.png')), '第 0 帧输出应与直出逐字节一致');
     assert.equal(sha(join(outDaemon, 'f000001.png')), sha(join(outDirect, 'f000001.png')), '第 1 帧输出应与直出逐字节一致');
+  } finally {
+    await new Promise(r => server.close(r));
+    spawnSync(process.execPath, [m.script('daemon.mjs'), 'stop', '--state-file', realState], { cwd: m.repo });
+    m.cleanup();
+  }
+});
+
+test('有排队或执行中的渲染请求时暂停空闲退出，完成后从最后一个请求完成时刻重新计时', { skip, timeout: 120000 }, async () => {
+  const m = miniRepo(null, 'busyidle');
+  const stateFile = join(m.base, 'busy-state.json');
+  mkdirSync(m.film, { recursive: true });
+  writeFileSync(join(m.film, 'index.html'), `<!doctype html><meta charset="utf-8"><style>html,body{margin:0}canvas{display:block}</style>
+<canvas id="c" width="64" height="64"></canvas><script>
+const g = document.getElementById('c').getContext('2d');
+window.DUR = 1; window.FPS = 24;
+window.render = () => new Promise(r => setTimeout(() => { g.fillStyle = '#2277aa'; g.fillRect(0, 0, 64, 64); r(); }, 1000));
+setTimeout(() => { window.READY = true; }, 1400);
+</script>`);
+
+  const child = spawn(process.execPath, [
+    m.script('daemon.mjs'), 'serve',
+    '--state-file', stateFile,
+    '--idle-timeout', '0.8',
+    '--gpu', 'software-ok',
+  ], { cwd: m.repo, stdio: ['ignore', 'pipe', 'pipe'] });
+  let exited = false;
+  let exitCode = null;
+  let exitedAt = 0;
+  const exitPromise = new Promise(resolve => {
+    child.on('exit', code => { exited = true; exitCode = code; exitedAt = Date.now(); resolve(code); });
+  });
+
+  try {
+    const st = await waitForFile(stateFile, 10000);
+    assert.ok(st && st.port, '守护进程应写出状态文件');
+
+    // 连续提交探针（页面加载 > 空闲上限）与排在其后的渲染请求（单帧耗时 > 空闲上限）
+    const probeP = requestDaemon(st, '/render', {
+      dir: m.film, w: 64, h: 64, query: '', gpu: 'software-ok', probeOnly: true,
+    }, { timeoutMs: 30000 });
+    const frameP = requestDaemon(st, '/render', {
+      dir: m.film, w: 64, h: 64, query: '', gpu: 'software-ok', t: 0, format: 'png',
+    }, { timeoutMs: 30000 });
+
+    let probeDone = false;
+    let allDone = false;
+    probeP.then(() => { probeDone = true; }, () => { probeDone = true; });
+    const bothP = Promise.all([probeP, frameP]);
+    bothP.then(() => { allDone = true; }, () => { allDone = true; });
+
+    // 执行与排队期间持续轮询 /status：不得触发空闲退出，也不得把处理中计作空闲
+    const inFlightIdleSamples = [];
+    while (!allDone) {
+      await sleep(200);
+      if (allDone) break;
+      const s = await requestDaemon(st, '/status', null, { timeoutMs: 2500 }).catch(() => null);
+      if (s && !probeDone) inFlightIdleSamples.push(s.idleSeconds);
+    }
+
+    const [probe, frame] = await bothP;
+    const lastDoneAt = Date.now();
+    assert.equal(exited, false, '有请求加载或排队期间不得触发空闲退出');
+    assert.equal(probe.ok, true, '耗时超过空闲上限的探针请求应顺利完成');
+    assert.equal(frame.ok, true, '排队在后的渲染请求应顺利完成');
+    assert.ok(frame.imgB64 && frame.imgB64.length > 0, '排队渲染请求应返回图像数据');
+    assert.ok(inFlightIdleSamples.length >= 2, `处理期间应至少采样 2 次 /status，实际 ${inFlightIdleSamples.length}`);
+    assert.ok(inFlightIdleSamples.every(v => v === 0), `处理中时 /status 的 idleSeconds 应始终为 0，实际采样 ${JSON.stringify(inFlightIdleSamples)}`);
+
+    const after = await requestDaemon(st, '/status', null, { timeoutMs: 2500 });
+    assert.ok(after.idleSeconds <= 0.3, `最后一个请求刚完成时 idleSeconds 应重置接近 0，实际 ${after.idleSeconds}`);
+
+    // 全部完成后继续轮询 /status，应在真正空闲满 0.8s 后正常退出
+    const deadline = Date.now() + 4000;
+    while (!exited && Date.now() < deadline) {
+      await requestDaemon(st, '/status', null, { timeoutMs: 1000 }).catch(() => {});
+      await sleep(200);
+    }
+    assert.equal(exited, true, '全部请求完成后空闲满上限应正常退出');
+    await exitPromise;
+    assert.equal(exitCode, 0, `空闲超时后守护进程应以 0 正常退出，实际退出码 ${exitCode}`);
+    assert.ok(exitedAt - lastDoneAt >= 650, `应从最后一个请求完成时刻重新计空闲上限（间隔 ${exitedAt - lastDoneAt}ms）`);
+  } finally {
+    if (!exited) {
+      const st = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : null;
+      if (st) await requestDaemon(st, '/stop', {}, { timeoutMs: 3000 }).catch(() => {});
+      const done = await Promise.race([exitPromise.then(() => true), sleep(3000).then(() => false)]);
+      if (!done) { try { child.kill('SIGKILL'); } catch {} await exitPromise; }
+    }
+    m.cleanup();
+  }
+});
+
+test('still --daemon 区分排队期限与页面就绪期限：小 --ready-timeout 不缩短排队等待上限，且守护进程内仍按指定就绪超时判失败', { timeout: 120000 }, async () => {
+  const m = miniRepo(null, 'queuefilm');
+  mkdirSync(m.film, { recursive: true });
+  writeFileSync(join(m.film, 'index.html'), '<!doctype html><script>window.DUR=1;window.FPS=24;window.READY=true;window.render=()=>{};</script>');
+  const stateFile = join(m.base, 'queue-mock-state.json');
+  const spyLog = join(m.base, 'queue-http-timeouts.jsonl');
+  const spyMod = join(m.base, 'queue-spy-http.mjs');
+
+  writeFileSync(spyMod, `import http from 'node:http';
+import fs from 'node:fs';
+const orig = http.request.bind(http);
+http.request = function wrapped(options, cb) {
+  if (options && typeof options === 'object' && options.path === '/render') {
+    fs.appendFileSync(${JSON.stringify(spyLog)}, JSON.stringify({ path: options.path, timeout: options.timeout }) + '\\n');
+  }
+  return orig(options, cb);
+};
+`);
+
+  const runAsync = (nodeArgs, env = {}) => new Promise(resolve => {
+    const p = spawn(process.execPath, nodeArgs, {
+      cwd: m.repo,
+      env: { ...process.env, BEIMING_GPU: 'software-ok', ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '';
+    p.stdout.on('data', d => { stdout += d; });
+    p.stderr.on('data', d => { stderr += d; });
+    p.on('exit', status => resolve({ status, stdout, stderr }));
+  });
+
+  const token = 'mock-token-queue';
+  const bodies = [];
+  const server = http.createServer((req, res) => {
+    const reply = obj => {
+      const b = Buffer.from(JSON.stringify(obj), 'utf8');
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': b.length });
+      res.end(b);
+    };
+    if (req.url === '/status') return reply({ ok: true, pid: process.pid, protocol: CAPTURE_PROTOCOL, renders: bodies.length, idleSeconds: 0 });
+    const chunks = [];
+    req.on('data', d => chunks.push(d));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      bodies.push(body);
+      const base = {
+        ok: true,
+        reloaded: false,
+        info: { renderer: 'Mock GPU', angle: 'metal', software: false, browserVersion: 'mock' },
+        contract: { dur: 1, pageFps: 24, texts: false, ev: null, timeline: false, version: 1 },
+        warnings: [],
+      };
+      if (body.probeOnly) return reply(base);
+      return reply({ ...base, imgB64: TINY_PNG_B64, textsRaw: null });
+    });
+  });
+
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  writeFileSync(stateFile, JSON.stringify({ pid: process.pid, port: server.address().port, token }));
+
+  const realState = join(m.base, 'queue-real-state.json');
+  try {
+    // 场景 1：显式 --ready-timeout 5，HTTP 探测超时不得缩至 35s，应保留 180s 排队期限 + 5s 就绪期限
+    const out1 = join(m.base, 'out-q1');
+    const r1 = await runAsync([
+      '--import', pathToFileURL(spyMod).href,
+      m.script('still.mjs'), m.film,
+      '--frame', '0', '--size', '64x64', '--ready-timeout', '5',
+      '--daemon', '--daemon-state', stateFile, '--out', out1, '--json',
+    ]);
+    assert.equal(r1.status, 0, r1.stdout + r1.stderr);
+    const calls1 = readFileSync(spyLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(calls1.length, 2);
+    assert.ok(calls1[0].timeout >= 180000 + 5000, `--ready-timeout 5 时探针 HTTP 超时应保留至少 180s 排队期限 + 5s 就绪期限（>=185000ms），实际为 ${calls1[0].timeout}`);
+    assert.ok(calls1[1].timeout >= 180000 + 5000 + 60000, `--ready-timeout 5 时渲染 HTTP 超时应保留排队 + 就绪 + 默认帧期限（>=245000ms），实际为 ${calls1[1].timeout}`);
+    assert.equal(bodies[0].readyTimeoutMs, 5000, '探针请求仍应向守护进程透传 5000ms 的页面就绪超时');
+
+    // 场景 2：显式 --ready-timeout 5 --frame-timeout 5，渲染 HTTP 超时同样保留排队期限
+    writeFileSync(spyLog, '');
+    const out2 = join(m.base, 'out-q2');
+    const r2 = await runAsync([
+      '--import', pathToFileURL(spyMod).href,
+      m.script('still.mjs'), m.film,
+      '--frame', '0', '--size', '64x64', '--ready-timeout', '5', '--frame-timeout', '5',
+      '--daemon', '--daemon-state', stateFile, '--out', out2, '--json',
+    ]);
+    assert.equal(r2.status, 0, r2.stdout + r2.stderr);
+    const calls2 = readFileSync(spyLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(calls2.length, 2);
+    assert.ok(calls2[0].timeout >= 180000 + 5000, `探针 HTTP 超时应 >=185000ms，实际为 ${calls2[0].timeout}`);
+    assert.ok(calls2[1].timeout >= 180000 + 5000 + 5000, `渲染 HTTP 超时应 >=190000ms，实际为 ${calls2[1].timeout}`);
+    assert.equal(bodies[2].readyTimeoutMs, 5000);
+    assert.equal(bodies[3].frameTimeoutMs, 5000);
+
+    // 场景 3（真实共享守护进程）：前一张较慢静帧占队列时，后续小 --ready-timeout 探测不因排队超时，而真正超时的慢就绪页面仍退出 124
+    if (!skip) {
+      const slowFilm = join(m.repo, 'films', 'slow-frame');
+      const hangFilm = join(m.repo, 'films', 'slow-ready');
+      mkdirSync(slowFilm, { recursive: true });
+      mkdirSync(hangFilm, { recursive: true });
+      writeFileSync(join(slowFilm, 'index.html'), `<!doctype html><meta charset="utf-8"><style>html,body{margin:0}canvas{display:block}</style>
+<canvas id="c" width="64" height="64"></canvas><script>
+const g = document.getElementById('c').getContext('2d');
+window.DUR = 1; window.FPS = 24; window.READY = true;
+window.render = () => new Promise(r => setTimeout(() => { g.fillStyle = '#44aa66'; g.fillRect(0, 0, 64, 64); r(); }, 1800));
+</script>`);
+      writeFileSync(join(hangFilm, 'index.html'), `<!doctype html><meta charset="utf-8"><script>
+window.DUR = 1; window.FPS = 24; window.render = () => {};
+setTimeout(() => { window.READY = true; }, 2500);
+</script>`);
+
+      const bootReal = spawnSync(process.execPath, [
+        m.script('daemon.mjs'), 'start', '--state-file', realState, '--gpu', 'software-ok', '--json',
+      ], { cwd: m.repo, encoding: 'utf8' });
+      assert.equal(bootReal.status, 0, bootReal.stdout + bootReal.stderr);
+      const st = JSON.parse(readFileSync(realState, 'utf8'));
+
+      const slowP = requestDaemon(st, '/render', {
+        dir: slowFilm, w: 64, h: 64, query: '', gpu: 'software-ok', t: 0, format: 'png',
+      }, { timeoutMs: 30000 });
+      await sleep(150);
+
+      const outFast = join(m.base, 'out-fast');
+      const fastP = run(m.script('still.mjs'), [
+        m.film, '--frame', '0', '--size', '64x64', '--ready-timeout', '1',
+        '--daemon', '--daemon-state', realState, '--out', outFast, '--json',
+      ], { cwd: m.repo });
+
+      const [slowRes, fastRes] = await Promise.all([slowP, fastP]);
+      assert.equal(slowRes.ok, true, '前序较慢静帧应正常完成');
+      assert.equal(fastRes.code, 0, `排队超过 1s 后快速就绪页面的 --ready-timeout 1 应顺利出帧，实际退出 ${fastRes.code}：${fastRes.log}`);
+      assert.equal(existsSync(join(outFast, 'f000000.png')), true);
+
+      const outHang = join(m.base, 'out-hang');
+      const hangRes = await run(m.script('still.mjs'), [
+        hangFilm, '--frame', '0', '--size', '64x64', '--ready-timeout', '0.6',
+        '--daemon', '--daemon-state', realState, '--out', outHang, '--json',
+      ], { cwd: m.repo });
+      assert.equal(hangRes.code, 124, `真正 2.5s 才 READY 的页面在 --ready-timeout 0.6 下应由守护进程判 124，实际 ${hangRes.code}：${hangRes.log}`);
+      assert.equal(jsonOut(hangRes).error.code, 'timeout.ready');
+      assert.ok(hangRes.ms < 15000, `守护进程内就绪超时应快速返回而非苦等 180s，实际耗时 ${hangRes.ms}ms`);
+    }
   } finally {
     await new Promise(r => server.close(r));
     spawnSync(process.execPath, [m.script('daemon.mjs'), 'stop', '--state-file', realState], { cwd: m.repo });

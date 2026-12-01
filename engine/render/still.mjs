@@ -139,9 +139,12 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
     };
     const readyMs = openOptions.readyTimeoutMs ?? defaultReadyTimeoutMs();
     const frameMs = frameTimeoutMs ?? defaultFrameTimeoutMs();
+    // 守护进程按串行队列服务多个客户端：分开计算排队期限（沿用 180 秒上限）与本次请求的页面就绪、单帧渲染期限；
+    // 守护进程内部仍按透传的 readyTimeoutMs / frameTimeoutMs 限时
+    const daemonQueueTimeoutMs = 180000;
     const daemonOverheadMs = 30000;
-    const probeTimeoutMs = readyMs + daemonOverheadMs;
-    const renderTimeoutMs = readyMs + frameMs * Math.max(1, samples) + daemonOverheadMs;
+    const probeTimeoutMs = daemonQueueTimeoutMs + readyMs + daemonOverheadMs;
+    const renderTimeoutMs = daemonQueueTimeoutMs + readyMs + frameMs * Math.max(1, samples) + daemonOverheadMs;
     const forwardWarnings = list => {
       for (const w of list ?? []) {
         if (typeof w === 'string') log.warn(w, 'page-warning');

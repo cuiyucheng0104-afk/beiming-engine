@@ -254,6 +254,7 @@ async function runServeLoop({ opts, args, stateFile, log, life, signal }) {
   const token = randomBytes(24).toString('hex');
   const idleMs = opts['idle-timeout'] * 1000;
   let lastActive = Date.now();
+  let inFlight = 0;
   let renders = 0;
   let active = null; // { key, film, stamps: Map<rel, stamp>, rel }
   let queue = Promise.resolve();
@@ -331,6 +332,7 @@ async function runServeLoop({ opts, args, stateFile, log, life, signal }) {
 
   const server = http.createServer((req, res) => {
     const reply = (status, obj) => {
+      if (res.writableEnded || res.destroyed) return;
       const body = Buffer.from(JSON.stringify(obj), 'utf8');
       res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': body.length });
       res.end(body);
@@ -350,7 +352,7 @@ async function runServeLoop({ opts, args, stateFile, log, life, signal }) {
         renders,
         loadedFilm: active?.rel ?? null,
         trackedFiles: active ? active.stamps.size : 0,
-        idleSeconds: +(Math.max(0, Date.now() - lastActive) / 1000).toFixed(1),
+        idleSeconds: inFlight > 0 ? 0 : +(Math.max(0, Date.now() - lastActive) / 1000).toFixed(1),
       });
     }
     if (req.method === 'POST' && req.url === '/stop') {
@@ -359,69 +361,83 @@ async function runServeLoop({ opts, args, stateFile, log, life, signal }) {
       return;
     }
     if (req.method === 'POST' && req.url === '/render') {
+      inFlight++;
       lastActive = Date.now();
+      let settled = false;
+      const finishRequest = () => {
+        if (settled) return;
+        settled = true;
+        inFlight = Math.max(0, inFlight - 1);
+        lastActive = Date.now();
+      };
       const chunks = [];
+      let enqueued = false;
       req.on('data', d => chunks.push(d));
+      req.on('error', () => { if (!enqueued) finishRequest(); });
+      req.on('close', () => { if (!enqueued && !req.complete) finishRequest(); });
       req.on('end', () => {
+        enqueued = true;
         enqueue(async () => {
           lastActive = Date.now();
-          let body;
-          try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch {
-            return reply(400, { ok: false, error: { code: 'usage.bad-value', message: '请求体不是合法 JSON', exitCode: 2 } });
-          }
           try {
-            const { film, reloaded } = await ensureFilmLoaded(body);
-            if (body.probeOnly) {
-              lastActive = Date.now();
-              return reply(200, { ok: true, reloaded, info: film.info, contract: film.contract, warnings: film.warnings });
+            let body;
+            try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch {
+              return reply(400, { ok: false, error: { code: 'usage.bad-value', message: '请求体不是合法 JSON', exitCode: 2 } });
             }
-            const settle = body.settle === 'auto' ? (film.info.angle === 'vulkan' ? 'raf2' : 'none') : (body.settle ?? 'none');
-            const samples = body.samples ?? 1;
-            const shutter = body.shutter ?? 0.5;
-            const format = body.format ?? 'png';
-            let img;
-            if (samples > 1 || format === 'yuv420') {
-              img = await captureGpuFrame(film, body.t, {
-                w: body.w, h: body.h, format, quality: body.quality ?? 92,
-                samples, shutter, fps: body.fps ?? 24, dur: film.contract?.dur ?? Infinity, lock: body.lock ?? null,
-                timeoutMs: body.frameTimeoutMs, settle, where: body.where ?? `t=${body.t}`, signal,
+            try {
+              const { film, reloaded } = await ensureFilmLoaded(body);
+              if (body.probeOnly) {
+                return reply(200, { ok: true, reloaded, info: film.info, contract: film.contract, warnings: film.warnings });
+              }
+              const settle = body.settle === 'auto' ? (film.info.angle === 'vulkan' ? 'raf2' : 'none') : (body.settle ?? 'none');
+              const samples = body.samples ?? 1;
+              const shutter = body.shutter ?? 0.5;
+              const format = body.format ?? 'png';
+              let img;
+              if (samples > 1 || format === 'yuv420') {
+                img = await captureGpuFrame(film, body.t, {
+                  w: body.w, h: body.h, format, quality: body.quality ?? 92,
+                  samples, shutter, fps: body.fps ?? 24, dur: film.contract?.dur ?? Infinity, lock: body.lock ?? null,
+                  timeoutMs: body.frameTimeoutMs, settle, where: body.where ?? `t=${body.t}`, signal,
+                });
+              } else {
+                await renderFrame(film, body.t, { timeoutMs: body.frameTimeoutMs, settle, where: body.where ?? `t=${body.t}`, signal });
+                img = await film.capture(format, body.quality ?? 92);
+                film.check();
+              }
+              // 更新动态加载的新文件指纹
+              for (const [p, status] of film.requests) {
+                if (status >= 200 && status < 400 && !active.stamps.has(p)) active.stamps.set(p, fileStamp(p));
+              }
+              let textsRaw = null;
+              if (body.texts) {
+                textsRaw = await film.page.evaluate(async x => {
+                  if (typeof window.TEXTS !== 'function') return { missing: true };
+                  try {
+                    let v = window.TEXTS(x);
+                    if (v && typeof v.then === 'function') v = await v;
+                    return { value: JSON.parse(JSON.stringify(v ?? null)) };
+                  } catch (e) {
+                    return { error: String(e?.message ?? e) };
+                  }
+                }, body.t);
+              }
+              renders++;
+              return reply(200, {
+                ok: true,
+                reloaded,
+                info: film.info,
+                contract: film.contract,
+                warnings: film.warnings,
+                imgB64: img.toString('base64'),
+                textsRaw,
               });
-            } else {
-              await renderFrame(film, body.t, { timeoutMs: body.frameTimeoutMs, settle, where: body.where ?? `t=${body.t}`, signal });
-              img = await film.capture(format, body.quality ?? 92);
-              film.check();
+            } catch (e) {
+              const d = describeError(e);
+              return reply(422, { ok: false, error: d });
             }
-            // 更新动态加载的新文件指纹
-            for (const [p, status] of film.requests) {
-              if (status >= 200 && status < 400 && !active.stamps.has(p)) active.stamps.set(p, fileStamp(p));
-            }
-            let textsRaw = null;
-            if (body.texts) {
-              textsRaw = await film.page.evaluate(async x => {
-                if (typeof window.TEXTS !== 'function') return { missing: true };
-                try {
-                  let v = window.TEXTS(x);
-                  if (v && typeof v.then === 'function') v = await v;
-                  return { value: JSON.parse(JSON.stringify(v ?? null)) };
-                } catch (e) {
-                  return { error: String(e?.message ?? e) };
-                }
-              }, body.t);
-            }
-            renders++;
-            lastActive = Date.now();
-            return reply(200, {
-              ok: true,
-              reloaded,
-              info: film.info,
-              contract: film.contract,
-              warnings: film.warnings,
-              imgB64: img.toString('base64'),
-              textsRaw,
-            });
-          } catch (e) {
-            const d = describeError(e);
-            return reply(422, { ok: false, error: d });
+          } finally {
+            finishRequest();
           }
         });
       });
@@ -456,8 +472,8 @@ async function runServeLoop({ opts, args, stateFile, log, life, signal }) {
   log.info(`守护进程已驻留 127.0.0.1:${port}（PID ${process.pid}，空闲上限 ${opts['idle-timeout']}s）`);
 
   const idleTimer = setInterval(() => {
-    if (Date.now() - lastActive > idleMs) resolveExit();
-  }, Math.min(5000, Math.max(500, idleMs / 4)));
+    if (inFlight === 0 && Date.now() - lastActive > idleMs) resolveExit();
+  }, Math.min(5000, Math.max(100, idleMs / 4)));
   idleTimer.unref();
 
   try {
