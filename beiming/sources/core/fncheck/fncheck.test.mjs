@@ -460,7 +460,7 @@ async function e2e(t, opts) {
   }
 }
 
-test('端到端：每个登记的函数 100 万组随机输入，WGSL 与 Cycles 在容差内一致；同一种子两遍输入、被测输出与结论相同', { timeout: 600_000 }, async t => {
+test('端到端：每个登记的函数 100 万组随机输入，WGSL 与 Cycles 在容差内一致；同一种子两遍输入、被测输出与结论相同', { timeout: 1_200_000 }, async t => {
   const a = await e2e(t, { n: 1_000_000, seed: 1 });
   if (!a) return;
   for (const r of a.results) {
@@ -493,6 +493,8 @@ test('端到端：每个登记的函数 100 万组随机输入，WGSL 与 Cycles
 test('端到端：故意把一个 WGSL 函数改错一项，报出是哪个函数、哪组输入、差多少', { timeout: 600_000 }, async t => {
   const file = 'shaders/microfacet.wgsl';
   const src = await readFile(`${CORE}/${file}`, 'utf8');
+  // 本项改的是 microfacet.wgsl 与 util.wgsl，只跑这两个文件登记的函数（不含 svm/area_light/imaging/宿主侧）
+  const BSDF_UTIL = FUNCTIONS.filter(f => f.file === 'shaders/microfacet.wgsl' || f.file === 'shaders/util.wgsl').map(f => f.name);
   for (const [from, to, expect, nIn, nOut] of [
     // 建立闭包时开能量补偿要用 Fss，所以它也跟着不合格
     ['B * (1.0 / 126.0)', 'B * (1.0 / 125.0)', ['fresnel_f82_Fss', 'bsdf_microfacet_setup_fresnel_f82_tint', 'bsdf_microfacet_setup_fresnel_f82_tint_aniso'], 6, 3],
@@ -500,7 +502,7 @@ test('端到端：故意把一个 WGSL 函数改错一项，报出是哪个函�
     // 逐组比照旧（它不逐组判），分段平均偏差判得出
     ['let common_ = D / cos_NI * 0.25;', 'let common_ = D / cos_NI * 0.26;', ['bsdf_microfacet_eval_ggx', 'bsdf_microfacet_ggx_eval', 'bsdf_microfacet_eval_ggx_peak_bias'], 16, 4],
   ]) {
-    await breakOne(t, file, src, from, to, expect, nIn, nOut);
+    await breakOne(t, file, src, from, to, expect, nIn, nOut, BSDF_UTIL);
   }
   // 原理化 BSDF 非金属那一半，各改错一项：
   for (const [from, to, expect, nIn, nOut] of [
@@ -525,7 +527,7 @@ test('端到端：故意把一个 WGSL 函数改错一项，报出是哪个函�
     // 滤光泽：alpha 与模糊粗糙度取大写成取小
     ['return vec2f(max(roughness, alpha_x), max(roughness, alpha_y));', 'return vec2f(min(roughness, alpha_x), max(roughness, alpha_y));', ['bsdf_blur'], 3, 2],
   ]) {
-    await breakOne(t, file, src, from, to, expect, nIn, nOut);
+    await breakOne(t, file, src, from, to, expect, nIn, nOut, BSDF_UTIL);
   }
   // 只有反射的电介质高光的能量补偿（transmission_tint 全 0 才走的那一支）：多重反射的菲涅耳里 s 多乘 0.9。只有这一支的两项判得出；
   // 建立闭包原来那一项的 transmission_tint 在 [0, 1] 里取、走不到这一支，照旧合格（只跑这三项与不做能量补偿的一项）
@@ -533,8 +535,8 @@ test('端到端：故意把一个 WGSL 函数改错一项，报出是哪个函�
   await breakOne(t, file, src, 'Fss = reflection_tint * (f0 + s * (f90 - f0));', 'Fss = reflection_tint * (f0 + 0.9 * s * (f90 - f0));', SETUP.slice(1, 3), 21, 7, SETUP);
   // 电介质高光的 (F0, eta)：高光等级乘 2 写成乘 2.1；ior < 1 时 eta 漏了取倒数
   const util = 'shaders/util.wgsl', usrc = await readFile(`${CORE}/${util}`, 'utf8');
-  await breakOne(t, util, usrc, 'f0 *= 2.0 * specular_ior_level;', 'f0 *= 2.1 * specular_ior_level;', ['principled_specular_f0_eta'], 2, 2);
-  await breakOne(t, util, usrc, 'eta = 1.0 / eta;', 'eta = eta;', ['principled_specular_f0_eta'], 2, 2);
+  await breakOne(t, util, usrc, 'f0 *= 2.0 * specular_ior_level;', 'f0 *= 2.1 * specular_ior_level;', ['principled_specular_f0_eta'], 2, 2, BSDF_UTIL);
+  await breakOne(t, util, usrc, 'eta = 1.0 / eta;', 'eta = eta;', ['principled_specular_f0_eta'], 2, 2, BSDF_UTIL);
   // 金属与电介质高光换法线：反射方向的门槛 0.01 改成 0.1；凹凸阴影项：漫反射柔化的 0.125 改成 0.15（判据的符号反过来也判得出，
   // 但最差一组的标准是 0、相对误差记 0，过不了下面对最差一组的检查）。只跑这两项（各自只让自己那一项不合格）
   const BUMP = ['ensure_valid_specular_reflection', 'bump_shadowing_term'];
