@@ -223,7 +223,8 @@ test('闸门（内置实现，与 engine/production/review.js 同格式）：没
     assert.equal(passes(st.look), false);
     await assert.rejects(async () => assertFinalAllowed(film, st), e => /内部豁免说明/.test(e.message));
     // 用户认可 look、用户豁免 animatic → 放行
-    const look = await buildRecord(film, { gate: 'look', decision: 'approve', reviewer: { kind: 'human', name: '用户' }, quote: '这版可以', source: sourceOf('会话第 3 条'), reviewed: [path.join(dir, 'seen.jpg')] }, { now: new Date('2026-11-10T10:00:00Z') });
+    const lookNow = new Date('2026-11-10T10:00:00Z');
+    const look = await buildRecord(film, { gate: 'look', decision: 'approve', reviewer: { kind: 'human', name: '用户' }, quote: '这版可以', source: sourceOf('会话第 3 条', {}, lookNow), reviewed: [path.join(dir, 'seen.jpg')] }, { now: lookNow });
     assert.deepEqual(reviewProblems(look, { filmId: 't' }), []);
     assert.equal(look.reviewed[0].path, 'seen.jpg');
     await writeRecord(film, look);
@@ -527,4 +528,151 @@ test('《北冥》旧文件名：放过去的是独立的一份（cp 原地替�
     assert.equal(fs.readFileSync(dst, 'utf8'), 'B');
     assert.deepEqual(fs.readdirSync(dir).filter(n => n.endsWith('.tmp')), [], '不该留下 <名>.<pid>.tmp');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('闸门配置：film.json 将闸门设为 optional / skip / not-required 或非 required 值时按契约错误退出 4，且 review 模式恒要求全部闸门', async () => {
+  const dir = path.join(ROOT, 'routes/c-style/template');
+  const base = {
+    schemaVersion: 2, route: 'c', title: '闸门测试',
+    output: { profile: 'web-1080p24', width: 1920, height: 1080, fps: 24, frameCount: 96 },
+    shots: [{ id: 'S1', in: 0, out: 96 }], events: [], audio: { mode: 'none' },
+  };
+  for (const badGates of [
+    { look: 'skip', animatic: 'optional', final: 'required' },
+    { look: 'not-required', animatic: 'required', final: 'required' },
+    { look: 'required', animatic: 'optional', final: 'required' },
+    { look: 'required', animatic: 'required', final: 'skip' },
+    { look: false, animatic: 'required', final: 'required' },
+    { structure: 'required' },
+    'skip',
+    null,
+    [],
+  ]) {
+    throwsCode(() => parseFilm({ ...base, gates: badGates }, { dir }), EXIT.CONTRACT, 'film-json-invalid');
+  }
+  const omitted = parseFilm(base, { dir });
+  assert.deepEqual(omitted.gates, { look: 'required', animatic: 'required', final: 'required' });
+  const explicit = parseFilm({ ...base, gates: { look: 'required', animatic: 'required', final: 'required' } }, { dir });
+  assert.deepEqual(explicit.gates, { look: 'required', animatic: 'required', final: 'required' });
+
+  const workDir = tmp();
+  try {
+    const forgedFilm = { dir: workDir, relDir: 'films/t', id: 't', raw: base, fps: 24, frameCount: 96, gates: { look: 'optional', animatic: 'optional', final: 'required' } };
+    const stRev = await rawGateStatus(forgedFilm, { deliveryMode: 'review' });
+    assert.equal(stRev.look.required, true);
+    assert.equal(stRev.animatic.required, true);
+    assert.equal(stRev.final.required, true);
+    throwsCode(() => rawAssertFinalAllowed(forgedFilm, {
+      look: { required: false, state: 'missing', invalid: [], comments: 0 },
+      animatic: { required: false, state: 'missing', invalid: [], comments: 0 },
+      final: { required: false, state: 'missing', invalid: [], comments: 0 },
+    }, { deliveryMode: 'review' }), EXIT.CONTRACT, 'gate-blocked');
+    const stAuto = await rawGateStatus(forgedFilm, { deliveryMode: 'automatic' });
+    assert.equal(stAuto.look.required, false);
+    assert.deepEqual(rawAssertFinalAllowed(forgedFilm, stAuto, { deliveryMode: 'automatic' }), [{ mode: 'automatic', checked: false }]);
+  } finally { fs.rmSync(workDir, { recursive: true, force: true }); }
+});
+
+test('审片记录时间与唯一真源：gateStatus 读出 at 与历史 recordedAt，拒绝提示带真实时间而非 null，校验拦住 agent 伪造名并读取 waivers.json', async () => {
+  const dir = tmp();
+  try {
+    const raw = {
+      schemaVersion: 2, id: 't', title: '审片时间测试', route: 'c', backend: 'canvas',
+      output: { profile: 'web-1080p24', width: 1920, height: 1080, fps: 24, frameCount: 96 },
+      shots: [{ id: 'S1', in: 0, out: 48 }, { id: 'S2', in: 48, out: 96 }], events: [],
+      audio: { mode: 'none' }, deliveries: ['web-1080p24'], credits: [], aigc: { contains: false },
+      gates: { look: 'required', animatic: 'required', final: 'required' },
+    };
+    fs.writeFileSync(path.join(dir, 'film.json'), `${JSON.stringify(raw, null, 2)}\n`);
+    fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html>\n');
+    fs.writeFileSync(path.join(dir, 'seen.jpg'), 'jpg');
+    const film = { dir, relDir: 'films/t', id: 't', raw, fps: 24, frameCount: 96, gates: raw.gates };
+
+    const t1 = new Date('2026-11-10T10:00:00Z');
+    const look = await buildRecord(film, {
+      gate: 'look', decision: 'approve', reviewer: { kind: 'human', name: '用户' },
+      quote: '这版色彩可以', source: sourceOf('会话第 1 条', {}, t1), reviewed: [path.join(dir, 'seen.jpg')],
+    }, { now: t1 });
+    assert.ok(look.at, '新记录应写 at 时间字段');
+    assert.equal(look.recordedAt, undefined, '新记录不写旧字段 recordedAt');
+    assert.deepEqual(reviewProblems(look, { filmId: 't' }), [], 'reviewProblems 应认可现行 at 字段');
+    await writeRecord(film, look);
+
+    const st1 = await gateStatus(film);
+    assert.equal(st1.look.state, 'approved');
+    assert.equal(st1.look.at, look.at, 'gateStatus 应读出 review.js 输出的 at');
+
+    // 历史 recordedAt 记录仍兼容可读
+    const legacyAnim = {
+      schemaVersion: 1, film: 't', gate: 'animatic', decision: 'waive',
+      reviewer: { kind: 'human', name: '用户' }, quote: '预演不用看了',
+      source: { kind: 'session', ref: '会话第 2 条', at: '2026-11-10T18:01:00+08:00' },
+      recordedBy: { kind: 'ai', name: 'agent' }, recordedAt: '2026-11-10T18:02:00+08:00',
+    };
+    fs.writeFileSync(path.join(dir, 'review', 'animatic-2026-11-10.json'), `${JSON.stringify(legacyAnim, null, 2)}\n`);
+    assert.deepEqual(reviewProblems(legacyAnim, { filmId: 't' }), []);
+    const stLegacy = await gateStatus(film);
+    assert.equal(stLegacy.animatic.state, 'waived');
+    assert.equal(stLegacy.animatic.at, '2026-11-10T18:02:00+08:00');
+
+    // 拒绝后，assertFinalAllowed 提示应包含真实拒绝时间而非（null）
+    const t2 = new Date('2026-11-10T10:05:00Z');
+    const rej = await buildRecord(film, {
+      gate: 'look', decision: 'reject', reviewer: { kind: 'human', name: '用户' },
+      quote: '画面偏暗，调亮一点', source: sourceOf('会话第 3 条', {}, t2),
+    }, { now: t2 });
+    await writeRecord(film, rej);
+    const stRej = await gateStatus(film);
+    assert.equal(stRej.look.state, 'rejected');
+    assert.equal(stRej.look.at, rej.at);
+    assert.throws(
+      () => assertFinalAllowed(film, stRej),
+      e => e instanceof FilmError && e.short === 'gate-blocked' && e.message.includes(`用户要求修改（${rej.at}）`) && !e.message.includes('（null）'),
+    );
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+
+  // 切到 useBuiltinReviewLib(true) 时同样与 review.js 同口径：校验 at、拦截伪造 agent 名、读取 waivers.json
+  const dir2 = tmp();
+  useBuiltinReviewLib(true);
+  try {
+    const raw = {
+      schemaVersion: 2, output: { profile: 'web-1080p24', width: 1920, height: 1080, fps: 24, frameCount: 96 },
+      shots: [{ id: 'S1', in: 0, out: 96 }], events: [],
+    };
+    const film = { dir: dir2, relDir: 'films/t2', id: 't2', raw, fps: 24, frameCount: 96, gates: { look: 'required', animatic: 'required', final: 'required' } };
+    fs.writeFileSync(path.join(dir2, 'seen.jpg'), 'jpg');
+    const t1 = new Date('2026-11-10T10:00:00Z');
+    for (const fakeName of ['agent', 'Claude', '助手', 'GPT-5']) {
+      const spoofed = await buildRecord(film, {
+        gate: 'look', decision: 'approve', reviewer: { kind: 'human', name: fakeName },
+        quote: '这版画面可以', source: sourceOf('会话第 1 条', {}, t1), reviewed: [path.join(dir2, 'seen.jpg')],
+      }, { now: t1 });
+      assert.ok(reviewProblems(spoofed, { filmId: 't2' }).length > 0, `应拦截冒充人类的 agent 名：${fakeName}`);
+      await rejectsCode(writeRecord(film, spoofed), EXIT.CONTRACT, 'review-invalid');
+    }
+    fs.mkdirSync(path.join(dir2, 'review'), { recursive: true });
+    fs.writeFileSync(path.join(dir2, 'review', 'waivers.json'), `${JSON.stringify({
+      schemaVersion: 1,
+      waivers: [
+        {
+          gate: 'animatic', reviewer: { kind: 'human', name: '用户' }, quote: '动态预演不用看了',
+          source: { kind: 'session', ref: '会话第 4 条', at: '2026-11-10T18:09:00+08:00' },
+          recordedBy: { kind: 'ai', name: 'agent' }, at: '2026-11-10T18:10:00+08:00',
+        },
+        {
+          gate: 'final', reviewer: { kind: 'human', name: '用户' }, quote: '成片不用看了',
+          source: { kind: 'session', ref: '会话第 5 条', at: '2026-11-10T18:11:00+08:00' },
+          recordedBy: { kind: 'ai', name: 'agent' }, at: '2026-11-10T18:12:00+08:00',
+        },
+      ],
+    }, null, 2)}\n`);
+    const st2 = await gateStatus(film);
+    assert.equal(st2.animatic.state, 'waived');
+    assert.equal(st2.animatic.at, '2026-11-10T18:10:00+08:00');
+    assert.equal(st2.final.state, 'missing');
+    assert.ok(st2.final.invalid.includes('waivers.json#2'));
+  } finally {
+    useBuiltinReviewLib(false);
+    fs.rmSync(dir2, { recursive: true, force: true });
+  }
 });

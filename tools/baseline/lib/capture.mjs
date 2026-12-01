@@ -49,7 +49,11 @@ export function materializeTemplate(tree, rel, vars, tag) {
     if (r.status !== 0) {
       remove();
       const tail = String(r.stderr || r.error?.message || '').trim().split('\n').slice(-2).join(' ');
-      throw new CliError(r.status === 3 ? EXIT.ENV : EXIT.FAIL, 'template-fonts', `模版 ${rel} 的字体子集没生成：${tail}`, '先跑 node tools/fonts/fetch.mjs 取原始字体（要联网，一次即可），并确认 Python 装了 fonttools、brotli（npm run setup）');
+      const exitCode = r.status === 3 ? EXIT.ENV : EXIT.FAIL;
+      throw new CliError(codeFor(exitCode, 'template-fonts'), `模版 ${rel} 的字体子集没生成：${tail}`, {
+        hint: '先跑 node tools/fonts/fetch.mjs 取原始字体（要联网，一次即可），并确认 Python 装了 fonttools、brotli（npm run setup）',
+        exitCode,
+      });
     }
   }
   remove.sync = remove;

@@ -29,7 +29,7 @@ npm run env:doctor -- --route a
 | Python | 3.12 | `.python-version`；`requirements.in` → `requirements.lock`（macOS arm64、Windows x64、Linux x64，带哈希，只用二进制轮子） | `python.interpreter`、`python.packages` |
 | 原生运行时（B 路线） | 0.1.4 | `RAEA_BIN` 指向的安装包里的 `share/raea/VERSION`；可执行文件的 sha256 与 `tools/env/spec.json` 的 `raea.knownBinaries` 按平台登记的已验证构建比对（不同则告警） | `raea.runtime`（`--route b`） |
 | 路径追踪运行时（D 路线） | 0.1.1-beiming.1 | `BEIMING_PT_BIN` 或默认缓存 `~/.cache/beiming/pathtrace/<版本>/bin/threert-render`；可执行文件的 sha256 与 `engine/pathtrace/runtime.lock.json` 按平台锁定值核对 | `pathtrace.runtime`（`--route d`） |
-| Blender（帧源 / 标准答案机 / 资产工具） | 5.2.3（LTS 主锁）；历史参考 4.5.16（5090 OIDN 2.3.3 档所用；01 重制片当时出片用 4.5.11，仅作历史记录，见 [D15 草案](decisions/2026-11-30-blender-version-lock.md)） | `BEIMING_BLENDER`、macOS `/Applications/Blender.app` 或 PATH；可执行文件的 sha256 与 `tools/env/spec.json` 的 `blender.knownBinaries` 按平台登记值核对（未采集或不一致则告警） | `blender.runtime` |
+| Blender（帧源 / 标准答案机 / 资产工具） | 5.2.3（LTS 主锁）；历史参考 4.5.16（5090 OIDN 2.3.3 档所用；01 重制片当时出片用 4.5.11，仅作历史记录，见 [D15](decisions/2026-11-30-blender-version-lock.md)） | `BEIMING_BLENDER`、macOS `/Applications/Blender.app` 或 PATH；可执行文件的 sha256 与 `tools/env/spec.json` 的 `blender.knownBinaries` 按平台登记值核对（未采集或不一致则告警） | `blender.runtime` |
 
 锁文件里的 Python 包：numpy 2.5.4、scipy 1.18.1、numba 0.68.1（llvmlite 0.50.0）、soundfile 0.14.0、soxr 1.1.0、pillow 13.0.0、fonttools 4.68.0、brotli 1.2.1（A 路线字体子集化），以及它们的依赖。完整清单与哈希见 [`requirements.lock`](../requirements.lock)。三个目标平台解析出同一组版本，且都有 Python 3.12 的二进制轮子（`node tools/env/lock.mjs --check` 核对）。在锁定环境里重建《北冥》混音，`out/mix.wav` 的 sha256 是 `aebcb955d73e…`，与 numpy 2.5.3 / numba 0.67.0 的旧环境逐字节相同（2026-11-10，macOS arm64）；各平台的混音金标准由声音链路维护。
 
@@ -278,7 +278,6 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `BEIMING_TEST_GREP` | 测试与 CI（内部） | `npm test` 传给 Python 测试驱动子进程的用例过滤关键字（对应 `--grep`），不要手动设 | 由 `run-tests` 设置 |
 | `BEIMING_TEST_SKIP` | 测试与 CI（内部） | `npm test` 传给 Python 测试驱动子进程的跳过模式列表（JSON 数组），不要手动设 | 由 `run-tests` 设置 |
 | `BEIMING_SYNTAX_ROOT` | 测试与 CI（内部） | `npm run check` 传给语法检查子进程的仓库根，不要手动设 | 由 check-all 设置 |
-| `BEIMING_SYNTAX_FILES` | 测试与 CI（内部） | `npm run check` 传给语法检查子进程的待查文件清单（JSON 数组），不要手动设 | 由 check-all 设置 |
 | `BEIMING_FLOORGATE_BASE` | 测试与 CI | `npm run check` 的「阈值与回归集」一步取 merge-base 用的基准；CI 推到 main 时设成推之前的提交，全零的提交号当没设 | `origin/main` |
 | `BEIMING_EVAL_ROOT` | 评测（tools/eval） | 评测根：被测检出、会话记录与报告都在这里；必须在仓库外，且各级上级目录里没有 `CLAUDE.md`、`AGENTS.md`（见 [evals/agent/README.md](../evals/agent/README.md)「会话隔离」）；`--root` 优先 | `~/.cache/beiming/evals`；家目录里有个人指令文件时会被拒绝，正式评测设到家目录之外 |
 | `BEIMING_EVAL_CLAUDE` | 评测（tools/eval） | 驱动被测会话的 claude 可执行文件（也可以是 `cli.js` 或测试桩 `.mjs`）；`--claude` 优先 | PATH 里的 `claude` |

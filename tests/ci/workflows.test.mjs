@@ -65,9 +65,9 @@ test('同一个 action 在各处用同一个哈希（dependabot 升级时不会�
   assert.ok(seen.size >= 5);
 });
 
-test('ci.yml：八个 job 都在（含路径过滤 filter 与 env-smoke 非矩阵汇总门），各有时限；权限只读；windows-paths 用 PowerShell 且去掉 Git Bash；环境自检三平台', () => {
+test('ci.yml：九个 job 都在（含路径过滤 filter 与 env-smoke、windows-paths 非矩阵汇总门），各有时限；权限只读；windows-paths 用 PowerShell 且去掉 Git Bash；环境自检三平台', () => {
   const text = read('.github/workflows/ci.yml'), jobs = jobsOf(text);
-  assert.deepEqual(Object.keys(jobs), ['filter', 'unit', 'check', 'render', 'smoke-render', 'env-smoke-matrix', 'env-smoke', 'windows-paths']);
+  assert.deepEqual(Object.keys(jobs), ['filter', 'unit', 'check', 'render', 'smoke-render', 'env-smoke-matrix', 'env-smoke', 'windows-paths-matrix', 'windows-paths']);
   assert.match(jobs.filter, /timeout-minutes: 5\b/);
   assert.match(jobs.filter, /fetch-depth: 0\b/);
   assert.match(jobs.filter, /if: github\.event_name == 'pull_request' && !inputs\.from_call\b/);
@@ -80,7 +80,7 @@ test('ci.yml：八个 job 都在（含路径过滤 filter 与 env-smoke 非矩�
   assert.match(jobs.filter, /set -euo pipefail/);
   assert.match(jobs.filter, /git diff -z --name-only --no-renames "\$BASE_SHA\.\.\.\$HEAD_SHA" \| node tests\/ci\/ci-filter\.mjs --null >> "\$GITHUB_OUTPUT"/);
   assert.match(text, /\n {6}from_call:\n(?: {8}.*\n)*? {8}type: boolean\n(?: {8}.*\n)*? {8}default: true\n/, 'ci.yml 的 workflow_call 要有布尔哨兵 from_call，默认 true');
-  for (const k of ['render', 'env-smoke-matrix', 'windows-paths']) {
+  for (const k of ['render', 'env-smoke-matrix', 'windows-paths-matrix']) {
     assert.match(jobs[k], /needs: filter\b/, `${k} 要依赖 filter`);
     assert.match(jobs[k], /if: needs\.filter\.outputs\.run_render == 'true'/, `${k} 要按 filter 路径结果门控`);
   }
@@ -92,7 +92,7 @@ test('ci.yml：八个 job 都在（含路径过滤 filter 与 env-smoke 非矩�
   assert.match(jobs['env-smoke'], /test "\$ENV_RESULT" = success/);
   assert.match(jobs['env-smoke'], /if \[ "\$RUN_RENDER" = false \] && \[ "\$ENV_RESULT" = skipped \]/);
   // 真实执行 smoke-render 与 env-smoke 汇总门脚本，核验 5 种状态组合
-  for (const [jobName, resultVar] of [['smoke-render', 'RENDER_RESULT'], ['env-smoke', 'ENV_RESULT']]) {
+  for (const [jobName, resultVar] of [['smoke-render', 'RENDER_RESULT'], ['env-smoke', 'ENV_RESULT'], ['windows-paths', 'WINDOWS_RESULT']]) {
     const script = runBlocks(jobs[jobName], '.github/workflows/ci.yml')[0]?.text;
     assert.ok(script, `${jobName} 应有汇总 run 脚本`);
     const cases = [
@@ -115,18 +115,18 @@ test('ci.yml：八个 job 都在（含路径过滤 filter 与 env-smoke 非矩�
   assert.match(text, /^permissions:\n {2}contents: read$/m);
   // Node 24 + Linux 全量由 render (tests-*) 两片覆盖，unit 只留没有浏览器与 FFmpeg 的 Node 22，不再重复跑一遍 Node 24
   assert.match(jobs.unit, /node: \['22'\]/);
-  for (const k of ['unit', 'windows-paths']) assert.match(jobs[k], /node tools\/run-tests\.mjs --parallel /, `${k} 要用 --parallel 让 Python 组与 Node 组同时跑`);
+  for (const k of ['unit', 'windows-paths-matrix']) assert.match(jobs[k], /node tools\/run-tests\.mjs --parallel /, `${k} 要用 --parallel 让 Python 组与 Node 组同时跑`);
   assert.match(jobs.unit, /python-version: '3\.12'/);
   assert.match(jobs.render, /BEIMING_ANGLE: swiftshader/);
   assert.match(jobs.render, /sha256sum -c/);
-  assert.match(jobs['windows-paths'], /shell: pwsh/);
-  assert.match(jobs['windows-paths'], /notmatch '\\\\Git\\\\\(usr\\\\\)\?bin/);
+  assert.match(jobs['windows-paths-matrix'], /shell: pwsh/);
+  assert.match(jobs['windows-paths-matrix'], /notmatch '\\\\Git\\\\\(usr\\\\\)\?bin/);
   assert.match(text, /workflow_call:/);
 });
 
-test('ci.yml：render 的 tests 四片与 smoke 并行且互不拖累；smoke-render 汇总各路，release.yml 要的产物名只由 smoke 一路上传', () => {
+test('ci.yml：render 的 tests 五片与 smoke 并行且互不拖累；smoke-render 汇总各路，release.yml 要的产物名只由 smoke 一路上传', () => {
   const jobs = jobsOf(read('.github/workflows/ci.yml'));
-  assert.match(jobs.render, /- part: tests-beiming\n\s+tests_args: --only beiming,audio\n\s+- part: tests-beiming-api\n\s+tests_args: --only beiming-api\n\s+- part: tests-beiming-bench\n\s+tests_args: --only beiming-bench\n\s+- part: tests-rest\n\s+tests_args: --skip beiming,beiming-api,beiming-bench,audio\n\s+- part: smoke\n/);
+  assert.match(jobs.render, /- part: tests-beiming\n\s+tests_args: --only beiming,audio\n\s+- part: tests-beiming-api\n\s+tests_args: --only beiming-api\n\s+- part: tests-beiming-bench\n\s+tests_args: --only beiming-bench\n\s+- part: tests-engine\n\s+tests_args: --only engine,qa\n\s+- part: tests-rest\n\s+tests_args: --skip beiming,beiming-api,beiming-bench,audio,engine,qa\n\s+- part: smoke\n/);
   // 各 --only 分片并集要等于 --skip 集合，确保不漏域（新增的域自动落进 --skip 那一片）
   const onlyDomains = [...jobs.render.matchAll(/--only ([\w,-]+)/g)].flatMap(m => m[1].split(',')).sort();
   const skipDomains = /--skip ([\w,-]+)/.exec(jobs.render)[1].split(',').sort();
@@ -151,6 +151,45 @@ test('ci.yml：render 的 tests 四片与 smoke 并行且互不拖累；smoke-re
   assert.match(jobs['smoke-render'], /test "\$FILTER_RESULT" = success/);
   assert.match(jobs['smoke-render'], /test "\$RENDER_RESULT" = success/);
   assert.match(read('.github/workflows/release.yml'), /name: smoke-render\n\s+path: smoke/);
+});
+
+// 分片的测试全集：按矩阵每一路的 tests_args 让 run-tests 只列不跑，取出各路实际会跑的测试文件
+function shardFiles(args) {
+  const r = spawnSync(process.execPath, [path.join(REPO, 'tools/run-tests.mjs'), '--list', '--json', ...args], { cwd: REPO, encoding: 'utf8' });
+  assert.equal(r.status, 0, `run-tests --list ${args.join(' ')} 失败（域名写错会退出 2）：${r.stderr}`);
+  return JSON.parse(r.stdout).suites.flatMap(s => s.files.map(f => `${s.domain}:${f}`));
+}
+function shardArgs(jobText) {
+  return [...jobText.matchAll(/- part: ([\w-]+)\n\s+tests_args: (.+)\n/g)].map(m => [m[1], m[2].trim().split(/\s+/)]);
+}
+
+test('分片不重不漏：windows-paths 四路、render 的 tests 五片，各自并起来等于原来一个 job 跑的全集，且两两不相交', () => {
+  const jobs = jobsOf(read('.github/workflows/ci.yml'));
+  const all = shardFiles([]).sort();
+  assert.ok(all.length > 100, '默认全集不该这么少');
+  for (const [job, want] of [['windows-paths-matrix', 4], ['render', 5]]) {
+    const shards = shardArgs(jobs[job]);
+    assert.equal(shards.length, want, `${job} 应有 ${want} 路测试分片`);
+    const seen = new Map();
+    for (const [part, args] of shards) {
+      for (const f of shardFiles(args)) {
+        assert.ok(!seen.has(f), `${job}：${f} 同时在 ${seen.get(f)} 与 ${part} 两路里跑`);
+        seen.set(f, part);
+      }
+    }
+    assert.deepEqual([...seen.keys()].sort(), all, `${job} 各路并起来要恰好等于不分片时的全集`);
+  }
+  // windows-paths 的检查与路径编码只在一路里跑，且那一路仍在失败后照跑（if: always()）
+  const steps = jobs['windows-paths-matrix'].split(/\n {6}- /);
+  for (const re of [/node tools\/check-all\.mjs --skip tests/, /node tests\/ci\/windows-paths\.mjs/]) {
+    const step = steps.find(x => re.test(x));
+    assert.match(step, /if: always\(\) && matrix\.part == 'tests-rest'/);
+  }
+  assert.match(jobs['windows-paths-matrix'], /fail-fast: false/);
+  assert.match(jobs['windows-paths-matrix'], /name: windows-paths-\$\{\{ matrix\.part \}\}\n/, '各路报告用自己的产物名，不撞');
+  assert.match(jobs['windows-paths'], /^ {4}name: windows-paths$/m, '汇总门沿用必需检查名 windows-paths');
+  assert.match(jobs['windows-paths'], /needs: \[filter, windows-paths-matrix\]/);
+  assert.match(jobs['windows-paths'], /if: always\(\)/);
 });
 
 test('release.yml：标签触发、复用 ci.yml、只有建草稿的 job 有写权限，发布由人工点', () => {

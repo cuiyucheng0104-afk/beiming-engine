@@ -203,9 +203,13 @@
       },
       "win32-x64": {
         "version": "5.2.3",
-        "sha256": null,
-        "status": "pending-capture",
-        "recordedAt": null
+        "sha256": "e546b2a0d81ae19bd5b306b668733102d91d23db2e2be02d68b7ecbe548af0a1",
+        "status": "verified",
+        "recordedAt": "2026-12-01",
+        "package": {
+          "file": "blender-5.2.3-windows-x64.zip",
+          "sha256": "723f08a4401502561eb763cdeacf8745b31e5f3f154d287d3830d97cf75dc2fb"
+        }
       }
     },
     "fix": {
@@ -1585,15 +1589,6 @@
       "name": "BEIMING_SYNTAX_ROOT",
       "group": "测试与 CI（tools/run-tests、tools/check-all）",
       "purpose": "npm run check 传给语法检查子进程的仓库根（工具设置，不要手动设）",
-      "default": "由 check-all 设置",
-      "readBy": [
-        "tools/check-all.mjs"
-      ]
-    },
-    {
-      "name": "BEIMING_SYNTAX_FILES",
-      "group": "测试与 CI（tools/run-tests、tools/check-all）",
-      "purpose": "npm run check 传给语法检查子进程的待查文件清单（JSON 数组；工具设置，不要手动设）",
       "default": "由 check-all 设置",
       "readBy": [
         "tools/check-all.mjs"

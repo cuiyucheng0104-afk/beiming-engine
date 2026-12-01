@@ -144,3 +144,24 @@ test('signed-urls 仓库现状：list --md --check docs/rights/signed-urls.md �
     assert.doesNotMatch(nonEmpty.stdout, /当前仓库实扫为 \*\*0 处\*\*/);
   } finally { rm(dir); }
 });
+
+test('signed-urls list：签名参数大小写变体与畸形百分号过期值不崩溃并全部检出', { skip: !hasGit }, () => {
+  const badSe = j('https://b.example.com/a.mp3?', 'sig=abc', '&se=%ZZ');
+  const lowerAmz = j('https://b.example.com/b.mp3?', 'x-amz-signature=abc', '&x-amz-date=20251101T000000Z&x-amz-expires=3600');
+  const upperOss = j('https://b.example.com/c.mp3?', 'X-OSS-Signature=abc', '&X-OSS-Expires=1762300000');
+  const dir = mkRepo({
+    'cases/source/c1/a.json': `{"u":"${badSe}"}\n`,
+    'cases/source/c1/b.json': `{"u":"${lowerAmz}"}\n`,
+    'cases/source/c1/c.json': `{"u":"${upperOss}"}\n`,
+  });
+  try {
+    const r = runCli(SCRIPT, ['list', '--root', dir, '--json']);
+    assert.equal(r.code, 0, r.stderr);
+    const env = parseEnvelope(r.stdout);
+    assert.equal(env.result.count, 3);
+    const byFile = new Map(env.result.items.map(i => [i.file, i]));
+    assert.equal(byFile.get('cases/source/c1/a.json')?.expires, null);
+    assert.equal(byFile.get('cases/source/c1/b.json')?.expires, '2025-11-01T01:00:00.000Z');
+    assert.equal(byFile.get('cases/source/c1/c.json')?.expires, new Date(1762300000 * 1000).toISOString());
+  } finally { rm(dir); }
+});
