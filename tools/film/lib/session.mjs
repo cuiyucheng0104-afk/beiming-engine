@@ -50,14 +50,19 @@ export function onInterrupt(fn) { cleanups.add(fn); return () => cleanups.delete
 
 // 收到中断：结束子进程树、还原旧位置、写 run.json、放锁，再按附录 C2 输出信封（--json 时 stdout 仍只有一个对象），以 130 / 143 退出。
 // 收到信号之后，正在跑的子命令再怎么结束（子进程被杀而抛错）都不再输出结果：唯一的信封由这里写（tools/film/cli.mjs 用 wasSignalled 判断）。
-// 第二次中断立即退出（不再等清理）；清理本身最多等 30 秒。
+// 信封里带到这一刻为止已花的显卡秒（data.cost）。收尾期间挡下别处的退出（例如浏览器启动器默认的信号处理会自己以 130 退出），
+// 等信封写完再退；收尾有时限：STOP_DEADLINE_MS 到点仍然退出，那时信封没写出来，调用方据此知道用量没拿到。
+// 第二次中断立即退出（不再等清理）。
+export const STOP_DEADLINE_MS = 30000;
 export const wasSignalled = () => signalled;
+const realExit = process.exit.bind(process);
 function onSignal(sig) {
   const code = sig === 'SIGINT' ? EXIT.SIGINT : sig === 'SIGTERM' ? EXIT.SIGTERM : 129;
-  if (signalled) { process.exit(code); }
+  if (signalled) { realExit(code); }
   signalled = true;
+  process.exit = () => {};   // 停止期间别处的退出一律挡下；只有下面的 realExit 真正退出
   process.stderr.write(`\n收到 ${sig}：结束子进程、还原旧位置、写 run.json 后退出……\n`);
-  setTimeout(() => process.exit(code), 30000);
+  setTimeout(() => realExit(code), STOP_DEADLINE_MS);   // 不 unref：收尾卡在没有句柄的等待上时，也由它按退出码结束
   const ctx = current;
   const err = new FilmError(code === 129 ? EXIT.SIGTERM : code, 'interrupted', `收到 ${sig}，已中断并清理`, '原因排除后重跑；输入没变的步骤会复用缓存');
   const argv = process.argv.slice(2);
@@ -68,10 +73,10 @@ function onSignal(sig) {
       const outputs = ctx ? [...ctx.outputs] : [];
       const runJson = ctx ? rel(path.join(ctx.run.dir, 'run.json')) : null;
       if (runJson && fs.existsSync(path.join(ROOT, runJson))) outputs.push({ path: runJson, sha256: sha256File(path.join(ROOT, runJson)), kind: 'run-json' });
-      const env = envelope({ command: argv[0] && !argv[0].startsWith('-') ? `film ${argv[0]}` : 'film', exitCode: code, error: err, outputs, runJson, warnings: ctx?.warnings || [] });
+      const env = envelope({ command: argv[0] && !argv[0].startsWith('-') ? `film ${argv[0]}` : 'film', exitCode: code, error: err, outputs, runJson, warnings: ctx?.warnings || [], data: ctx?.usage ? { cost: ctx.usage } : null });
       emit(env, { json: argv.includes('--json') });
       // 管道上的 stdout 在 macOS 是异步写：等信封写完再退出（最多 1 秒）
-      const bye = () => process.exit(code);
+      const bye = () => realExit(code);
       setTimeout(bye, 1000);
       try { process.stdout.write('', bye); } catch { bye(); }
     });
@@ -442,12 +447,26 @@ async function selfValidate(ctx, body) {
   }
 }
 
+// 这一轮实际花的显卡秒（口径见 engine/render/lib/usage.mjs）→ 信封 data.cost 的形状 { gpuSeconds, renderedFrames }；量不到时为 null。
+// 只有页面型路线（A、C）的逐帧渲染器量了：没走到逐帧渲染是 0；逐帧渲染整步复用缓存是 0；渲染器的运行记录里没有 usage（被强杀等）是 null。
+export function renderUsage(ctx) {
+  if (ctx.film?.route !== 'a' && ctx.film?.route !== 'c') return null;
+  const u = ctx.renderUsage;
+  if (!u) return { gpuSeconds: 0, renderedFrames: 0 };
+  if (u.reused) return { gpuSeconds: 0, renderedFrames: 0 };
+  if (!u.record) return null;
+  let usage;
+  try { usage = JSON.parse(fs.readFileSync(u.record, 'utf8')).usage; } catch { return null; }
+  return usage && Number.isFinite(usage.gpuSeconds) && Number.isSafeInteger(usage.renderedFrames) ? { gpuSeconds: usage.gpuSeconds, renderedFrames: usage.renderedFrames } : null;
+}
+
 // 结束一次运行：无论成败都走这里
 export async function closeSession(ctx, { error = null, complete = false, output = null, frameHashes = null, extra = {} } = {}) {
   if (ctx.closed) return ctx.closed;
   ctx.closed = (async () => {
     const fe = error ? asFilmError(error) : null;
     await killAll().catch(() => {});
+    ctx.usage = renderUsage(ctx);   // 子进程都结束了，渲染器的运行记录才是最终的
     const restored = ctx.legacy.restore();
     const restoredRel = restored.map(r => ({ path: rel(r.path), action: r.action }));
     for (const d of [ctx.run.tmp, path.join(ctx.run.work, 'legacy-backup')]) fs.rmSync(d, { recursive: true, force: true });

@@ -154,7 +154,7 @@ films/<名>/out/
 
 `0` 成功 · `1` 运行失败 · `2` 用法错误 · `3` 环境或依赖缺失（ffmpeg、Python 包、浏览器、RAEA_BIN、软件渲染、QA 缺环境）· `4` 契约 / QA / 闸门不通过 · `5` 作品被占用 · `124` 超时（单步超时或连续无输出的看门狗，已结束整棵进程树）· `130` / `143` 收到 SIGINT / SIGTERM（已结束子进程、还原旧位置、写好 run.json、放锁）。
 
-`--json` 时 stdout 只有一个对象 `{ schemaVersion: 1, ok, exitCode, command, error: {code, message, hint} | null, outputs: [{path, sha256, kind}], runJson, warnings[], data }`，过程日志全部走 stderr。`error.code` 的前缀与退出码对应（`usage.` 2、`env.` 3、`contract.` 4、`busy.` 5、`timeout.` 124、`signal.` 130 / 143、其余 1）。build 的 `outputs` 列出成片、网页版、播放页、联系表、QA 报告与 run.json（仓库相对路径、带 sha256，`tools/remote` 据此取回并核对）；`data` 有 `runId`、`runDir`、`status`、`technicalAcceptance`、`steps`。出错时信息只有一行原因加一行下一步；`BEIMING_DEBUG=1` 时内部错误另打堆栈。
+`--json` 时 stdout 只有一个对象 `{ schemaVersion: 1, ok, exitCode, command, error: {code, message, hint} | null, outputs: [{path, sha256, kind}], runJson, warnings[], data }`，过程日志全部走 stderr。`error.code` 的前缀与退出码对应（`usage.` 2、`env.` 3、`contract.` 4、`busy.` 5、`timeout.` 124、`signal.` 130 / 143、其余 1）。build 的 `outputs` 列出成片、网页版、播放页、联系表、QA 报告与 run.json（仓库相对路径、带 sha256，`tools/remote` 据此取回并核对）；`data` 有 `runId`、`runDir`、`status`、`technicalAcceptance`、`steps`；页面型路线（A、C）另有 `cost: { gpuSeconds, renderedFrames }`，是这一轮逐帧渲染实际花的显卡秒（口径见 [engine/render/README.md](../../engine/render/README.md)「显卡秒的口径」；整步复用缓存时是 0，量不到时不带）。被中断（130 / 143）时的信封同样带到那一刻为止已花的显卡秒：收尾期间挡下别处的退出（例如浏览器启动器默认的信号处理会自己以 130 退出），等信封写完再退；收尾最多 30 秒，到点仍然退出，那时没有信封。出错时信息只有一行原因加一行下一步；`BEIMING_DEBUG=1` 时内部错误另打堆栈。
 
 ## 8. 环境变量
 

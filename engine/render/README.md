@@ -106,6 +106,17 @@ node engine/render/video.mjs films/x                          # 出到 films/x/o
 - **渲染槽位**（可选）：设 `RENDER_SLOTS=N`（或 `--slots N`）时整台机器同时最多 N 个渲染，多出来的排队（`--no-wait` 直接退出 5，等超过 `--wait-timeout` 退出 124）。
 - **共享 GPU 守卫**：有 `nvidia-smi` 的工作站开渲前采样，任一卡占用 > `BEIMING_GPU_BUSY_UTIL`（默认 10%）、空闲显存 < `BEIMING_GPU_MIN_FREE_MB`（默认 2048）或 ComfyUI 队列（`COMFY_URL`）有任务就等；从不终止别人的进程。`--no-guard` 关掉。
 
+### 显卡秒的口径
+
+全仓库只有这一处定义，代码在 `lib/usage.mjs`；出片管线（`beiming/api` 的帧源 render 调用）、逐帧渲染器与出片编排都按它计，作业系统的账本据此记 `gpuSeconds`。
+
+- **算什么**：每一帧「出帧调用」的耗时，从开始渲这一帧（定位到这一时刻、画、时间超采样的各个子帧）到这一帧的像素读回主机内存为止，单调时钟计。
+- **多路并行**：各路分别计、直接相加。4 路同时各渲 1 秒记 4 显卡秒；它是「占用显卡的工作量」，不是墙钟。
+- **不算**：浏览器启动与页面加载、续跑复用的块与缓存命中的帧（这一轮没渲）、读回之后的哈希、页面 QA 采样、送编码器与编码、拼接、混音与封装、探测与机器 QA。
+- **被中断时**：只算已渲完的帧；正在渲的那一帧不算。渲染器一收到停止就先把这个数同步写进运行记录，再关浏览器和 FFmpeg。
+- **写在哪**：`video.mjs` 的运行记录 `usage: { gpuSeconds, renderedFrames }`（成功、失败、被中断都写）；`film build` 的信封 `data.cost` 同一形状（页面型路线 A、C；逐帧渲染整步复用缓存时是 0；没量到时不带）。
+- **还没量的**：离屏渲染器（`--renderer offscreen`）、原生（B）与光追（D）路线、`still.mjs` 与常驻守护进程、`film stills` / `film render` 帧段。它们的信封不带 `data.cost`，经远程工具派发时用量标为不完整、进待补账。
+
 ## 8. 失败、信号与退出码
 
 任何失败都停下其余各路，杀掉 FFmpeg、关掉浏览器、删掉临时目录、释放锁与槽位，写 `status: failed` 的运行记录，然后按下表退出——渲染错误 30 秒内退出（`tests/render/failure.test.mjs` 逐个夹具核对，含进程残留检查）。收到 SIGINT / SIGTERM 同样收尾，退出 130 / 143；SIGHUP 按 SIGTERM 处理；收尾时再按一次 Ctrl-C 立即退出。

@@ -218,7 +218,11 @@ export async function runBuild(kind, opts, positionals, command = kind) {
     }
   } catch (e) { error = e; }
   const body = await closeSession(ctx, { error, complete, output, frameHashes });
-  if (error) { error.runJson = rel(path.join(ctx.run.dir, 'run.json')); error.outputs = withRunJson(ctx); error.warnings = ctx.warnings; throw error; }
+  if (error) {
+    error.runJson = rel(path.join(ctx.run.dir, 'run.json')); error.outputs = withRunJson(ctx); error.warnings = ctx.warnings;
+    if (ctx.usage) error.data = { ...(error.data || {}), cost: ctx.usage };
+    throw error;
+  }
   return { ctx, body };
 }
 
@@ -285,7 +289,7 @@ export function summarize(ctx, body) {
 export async function buildCommand(opts, positionals, kind = 'build', command = kind) {
   const { ctx, body } = await runBuild(kind, opts, positionals, command);
   return {
-    env: envelope({ command: `film ${command}`, exitCode: 0, outputs: withRunJson(ctx), runJson: rel(path.join(ctx.run.dir, 'run.json')), warnings: ctx.warnings, data: { runId: ctx.run.id, runDir: rel(ctx.run.dir), status: body.status, deliverable: body.deliverable, technicalAcceptance: body.technicalAcceptance.status, filmEffective: body.filmEffective?.path || null, steps: ctx.steps.map(s => ({ id: s.id, status: s.status, seconds: s.seconds })) } }),
+    env: envelope({ command: `film ${command}`, exitCode: 0, outputs: withRunJson(ctx), runJson: rel(path.join(ctx.run.dir, 'run.json')), warnings: ctx.warnings, data: { runId: ctx.run.id, runDir: rel(ctx.run.dir), status: body.status, deliverable: body.deliverable, technicalAcceptance: body.technicalAcceptance.status, filmEffective: body.filmEffective?.path || null, steps: ctx.steps.map(s => ({ id: s.id, status: s.status, seconds: s.seconds })), ...(ctx.usage && { cost: ctx.usage }) } }),
     human: summarize(ctx, body),
   };
 }

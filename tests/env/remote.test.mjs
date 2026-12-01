@@ -771,3 +771,15 @@ test('端到端：远端命令没有任何产物也照常成功（本机的取�
     assert.deepEqual(done.result.outputs, []);
   } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
 });
+
+test('仓库命令行把用量放在信封 data.cost 里：运行记录照样带上，能证明用量完整', () => {
+  const m = miniRepo();
+  try {
+    const cmd = `console.log(JSON.stringify({schemaVersion:1,ok:false,exitCode:3,command:'film build',error:{code:'x',message:'x',hint:null},outputs:[],runJson:null,warnings:[],data:{cost:${JSON.stringify({ gpuSeconds: 12, renderedFrames: 3 })}}},null,2));process.exitCode=3;`;
+    const r = cli(m, ['run', ...local(m), '--no-setup', '--json', '--', 'node', '-e', cmd]);
+    assert.equal(r.status, 3, r.stderr);
+    const record = JSON.parse(fs.readFileSync(path.join(m.repo, JSON.parse(r.stdout).runJson), 'utf8'));
+    assert.deepEqual(record.envelope.cost, { gpuSeconds: 12, renderedFrames: 3 });
+    assert.deepEqual(record.usageGaps, gapsHere([]), '非零退出但交回了能用的用量：完整');
+  } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
+});

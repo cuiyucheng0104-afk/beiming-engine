@@ -33,6 +33,7 @@ import { acquireLock } from './lib/lock.mjs';
 import { acquireSlot, guardGpu, slotCount } from './lib/slots.mjs';
 import { environment, baseRecord, writeRecord, writeLatest, sha256File, selfCheck, repoPath, sha256, runId as makeRunId } from './lib/record.mjs';
 import { resolveProfile } from './lib/profiles.mjs';
+import { createGpuMeter, gpuUsage } from './lib/usage.mjs';
 import { readFilm, pickShot } from './lib/film.mjs';
 import { planFilmChunks, renderRange, concatChunks } from './lib/chunks.mjs';
 import { aigcMetadata } from './lib/mux.mjs';
@@ -211,15 +212,22 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
   setRunJson(repoPath(ROOT, runJsonPath));
   const t0 = Date.now();
   let workDir = null, keepWork = false, finished = false;
+  // 这一轮实际花的显卡秒（口径见 lib/usage.mjs）：成功、失败、被中断都写进运行记录的 usage，被中断时是到那一刻为止已渲的部分
+  const gpuMeter = createGpuMeter();
   const finishRecord = async (status, extra = {}) => {
     finished = true;
-    Object.assign(record, extra, { status, finishedAt: new Date().toISOString() });
+    Object.assign(record, extra, { status, finishedAt: new Date().toISOString(), usage: gpuUsage(gpuMeter) });
     record.timing.totalSeconds = +((Date.now() - t0) / 1000).toFixed(2);
     record.warnings = log.warnings;
     record.selfCheck = await selfCheck(ROOT, record, { expectedFrameCount: record.output?.frames });
     writeRecord(runJsonPath, record);
   };
   writeRecord(runJsonPath, record);                       // 先占位：旧的运行记录不会被误当成这次的结果
+  // 一收到停止就同步写下到这一刻为止的显卡秒（只算已渲完的帧）：后面关浏览器、FFmpeg 可能被调用方的宽限期打断，用量先落盘；
+  // 收尾来得及时 finishRecord 再写完整的失败记录
+  signal.addEventListener('abort', () => {
+    if (!finished) { try { writeRecord(runJsonPath, { ...record, status: 'failed', stage: 'stopping', usage: gpuUsage(gpuMeter) }); } catch { /* 写不了就靠 finishRecord */ } }
+  }, { once: true });
   // 收尾（逆序执行）：先写失败记录（锁还在手里），再删临时目录
   life.defer(() => { if (workDir && !keepWork) fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   life.defer(async () => {
@@ -301,7 +309,7 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
       dir, query: opts.query, w, h, fps: FPS, chunks, shots: qaFilm?.shots, workers: opts.workers, intermediate, samples, shutter, outputs, workDir,
       reuse: Boolean(opts.resume), key, qaSpec, keepQaParts: persistent, openOptions, firstFilm: probeFilm, signal, live: life.procs, settle,
       frameTimeoutMs: opts['frame-timeout'] ? opts['frame-timeout'] * 1000 : undefined,
-      onProgress: makeProgress(log, b - a),
+      onProgress: makeProgress(log, b - a), gpuMeter,
     });
     record.timing.renderSeconds = +((Date.now() - tr) / 1000).toFixed(2);
     record.render.reusedChunks = r.stats.reusedChunks;

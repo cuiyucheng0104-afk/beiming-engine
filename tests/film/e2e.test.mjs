@@ -58,6 +58,13 @@ function buildAndCheck(route) {
   const run = readRun(r.json.runJson);
   assert.equal(!!JSON.parse(fs.readFileSync(path.join(runDir, 'qa/report.json'), 'utf8')).stubArgs, STUB_QA, STUB_QA ? '替身钩子没接上：跑的是真 QA' : '要用真 QA');
   assert.equal(run.kind, 'preview', '工作版出片记为 preview（作品描述包的运行类别）');
+  // 显卡秒：页面型路线（A、C）的信封 data.cost 带这一轮逐帧渲染实际花的显卡秒；原生路线还没量，不带
+  const frameCount = JSON.parse(fs.readFileSync(path.join(w.dir, 'film.json'), 'utf8')).output.frameCount;
+  if (route === 'b') assert.equal(r.json.data.cost, undefined);
+  else {
+    assert.equal(r.json.data.cost.renderedFrames, frameCount);
+    assert.ok(r.json.data.cost.gpuSeconds > 0, JSON.stringify(r.json.data.cost));
+  }
   assert.equal(run.job, 'build');
   assert.equal(run.technicalAcceptance.status, 'passed');
   assert.deepEqual(run.technicalAcceptance.evidence, ['qa/report.json'], '技术验收证据相对运行目录');
@@ -99,6 +106,7 @@ test('A 路线：模版作品按 G1 命令出片，--from mux 只重跑封装及
   assert.equal(again.code, 0, again.stderr.slice(-1500));
   const st = Object.fromEntries(again.json.data.steps.map(s => [s.id, s.status]));
   assert.equal(st.video, 'cached');
+  assert.deepEqual(again.json.data.cost, { gpuSeconds: 0, renderedFrames: 0 }, '逐帧渲染整步复用：这一轮没花显卡秒');
   assert.equal(st.mix, 'cached');
   assert.equal(st.mux, 'done');
   const one = runCli(['render', w.rel, '--profile', 'web-1080p24', '--frames', '0:4', '--json'], opts(tmp));
@@ -226,6 +234,8 @@ test('中断：渲染中收到 SIGINT 退出码 130，run.json 记 interrupted�
   assert.equal(code, 130, err.slice(-1500));
   const env1 = JSON.parse(out);
   assert.equal(env1.exitCode, 130);
+  // 中断的信封带到那一刻为止已花的显卡秒
+  assert.ok(Number.isFinite(env1.data?.cost?.gpuSeconds) && Number.isSafeInteger(env1.data.cost.renderedFrames), JSON.stringify(env1.data));
   assert.equal(env1.error.code, 'signal.sigint');
   const run = readRun(env1.runJson);
   assert.equal(run.outcome, 'interrupted');

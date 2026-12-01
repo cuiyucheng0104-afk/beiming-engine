@@ -409,10 +409,13 @@ const video = {
   outputs: ctx => ({ video: 'work/video.mp4', ...(ctx.opts.renderer === 'offscreen' ? {} : {
     telemetry: 'work/telemetry.json', texts: 'work/texts.json', plates: 'work/plates.json',
   }) }),
-  restored: (ctx, meta) => { ctx.gpu = meta.gpu || ctx.meta.probe?.gpu || ctx.gpu; },
+  restored: (ctx, meta) => { ctx.gpu = meta.gpu || ctx.meta.probe?.gpu || ctx.gpu; ctx.renderUsage = { reused: true }; },
   async run(ctx) {
-    if (ctx.opts.renderer === 'offscreen') return offscreenVideo(ctx);
+    // 显卡秒（口径见 lib/usage.mjs）：逐帧渲染器把它写在自己运行记录的 usage 里，出片编排收尾时读（tools/film/lib/session.mjs）；
+    // 离屏渲染器还没量，记为没量过
+    if (ctx.opts.renderer === 'offscreen') { ctx.renderUsage = { unmeasured: true }; return offscreenVideo(ctx); }
     const out = path.join(ctx.run.work, 'video.mp4');
+    ctx.renderUsage = { record: `${out}.run.json` };
     const per = Math.ceil(ctx.frames / ctx.opts.workers);
     const timeoutSec = ctx.opts.timeout || Math.round(240 + per * (ctx.opts.gpu === 'required' ? 6 : 12));
     try {

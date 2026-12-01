@@ -20,6 +20,7 @@ import { FFMPEG, probe, streamSignature, must } from './ffmpeg.mjs';
 import { sha256, sha256File } from './record.mjs';
 import { captureGpuFrame, exposureTimes, rawYuvInputArgs, shotLock } from './yuv.mjs';
 import { telemetrySize, telemetryOutputArgs, createVisualCollector } from './visual-telemetry.mjs';
+import { frameClock } from './usage.mjs';
 import { beginPageQaFrame, samplePageQaFrame, endPageQaFrame, finishPageQaChunk, mergePageQaChunks } from './page-qa.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms).unref());
@@ -97,11 +98,12 @@ async function feed(ff, buf, exited, signal, where) {
  * @param {object} [o.firstFilm]                   已打开的探测页，给第 0 路复用（省一次冷启动）
  * @param {AbortSignal} o.signal @param {Set} o.live  还没退出的子进程（调用方在 exit 钩子里杀）
  * @param {(e: {done:number, total:number, reused:number}) => void} [o.onProgress]
+ * @param {{ add(ms: number): void }} [o.gpuMeter]  每渲完一帧记一次出帧耗时（口径见 ./usage.mjs）；中断时调用方照样读得到已渲部分
  */
 export async function renderRange(o) {
   const {
     dir, query, w, h, fps, chunks, intermediate, outputs, workDir, reuse = false, key = null,
-    openOptions, signal: outer, live, onProgress, settle = 'none', frameTimeoutMs,
+    openOptions, signal: outer, live, onProgress, settle = 'none', frameTimeoutMs, gpuMeter,
     samples = 1, shutter = 0.5,
   } = o;
   const ac = new AbortController();
@@ -245,9 +247,12 @@ export async function renderRange(o) {
         const t = f / fps;
         const where = `第 ${k} 路第 ${f} 帧（t=${t.toFixed(4)}s）`;
         const f0 = Date.now();
-        let img;
+        const g0 = frameClock();
+        let img, qaMs = 0;
         const recordPage = async (onPng = null) => {
+          const q0 = frameClock();
           pageFrames.push(await endPageQaFrame(film, { frame: f, fps, onPng, peaks }));
+          qaMs += frameClock() - q0;   // 页面 QA 采样不算显卡秒
         };
         if (qa) await beginPageQaFrame(film);
         if (useGpuCapture) {
@@ -261,6 +266,7 @@ export async function renderRange(o) {
           img = await film.capture(intermediate);
           film.check();
         }
+        gpuMeter?.add(frameClock() - g0 - qaMs);   // 出帧耗时：从开始渲到像素读回为止
         if (qa && samples === 1) await recordPage(intermediate === 'png' ? img : null);
         const digest = sha256(img), hsh = qa ? digest : digest.slice(0, 16);
         hashes.set(f, hsh); blockHashes.push(hsh);

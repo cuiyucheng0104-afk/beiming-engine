@@ -74,6 +74,9 @@ test('video.mjs：帧准确、色彩标记、运行记录（附录 C8）、--fra
       for (const k of ['node', 'playwright', 'browser', 'ffmpeg']) assert.ok(rec.tools[k], `tools.${k}`);
       assert.ok(Array.isArray(rec.argv));
       assert.ok(rec.timing.totalSeconds > 0);
+      // 显卡秒（口径见 engine/render/lib/usage.mjs）：24 帧都是这一轮渲的
+      assert.equal(rec.usage.renderedFrames, 24);
+      assert.ok(rec.usage.gpuSeconds > 0, JSON.stringify(rec.usage));
     });
     await t.test('--frames 5:13 只出 8 帧，内容就是第 5–12 帧', async () => {
       const o = join(dir, 'part.mp4');
