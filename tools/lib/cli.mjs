@@ -7,7 +7,7 @@
 //   - --json：stdout 只输出一个 JSON 对象（信封，字段见 envelope()），成功、失败、用法错误都输出；
 //     供人阅读的日志一律走 stderr；--quiet 只关掉进度日志，警告与错误照常打印。
 //   - 退出码（docs/CLI.md 第 1 节，附录 C1）：EXIT 常量；错误类 CliError {code, message, hint}，
-//     code 的前缀决定退出码（usage.* → 2、env.* → 3、contract.* → 4、busy.* → 5、timeout.* → 124）。
+//     code 的前缀决定退出码（usage.* → 2、env.* → 3、contract.* / auth.* → 4、busy.* → 5、timeout.* → 124）。
 //   - SIGINT / SIGTERM：依次执行 ctx.onCleanup 登记的清理，再以 130 / 143 退出（--json 时照样输出信封）。
 //
 // 用法：
@@ -43,8 +43,8 @@ export const EXIT_MEANING = Object.freeze({
 });
 
 const CODE_PREFIX_EXIT = [
-  ['usage.', EXIT.USAGE], ['env.', EXIT.ENVIRONMENT], ['contract.', EXIT.CONTRACT],
-  ['busy.', EXIT.BUSY], ['timeout', EXIT.TIMEOUT], ['signal.sigint', EXIT.SIGINT], ['signal.sigterm', EXIT.SIGTERM],
+  ['usage.', EXIT.USAGE], ['env.', EXIT.ENVIRONMENT], ['contract.', EXIT.CONTRACT], ['auth.', EXIT.CONTRACT],
+  ['busy.', EXIT.BUSY], ['timeout.', EXIT.TIMEOUT], ['signal.sigint', EXIT.SIGINT], ['signal.sigterm', EXIT.SIGTERM],
 ];
 
 /** 由错误码前缀推出退出码；没有已知前缀时是 1（运行失败）。 */
@@ -171,6 +171,7 @@ function scanGlobals(argv) {
     if (a === '--help' || a === '-h') found.help = true;
     else if (a === '--version') found.version = true;
     else if (a === '--json' || a === '--json=true' || a === '--json=1') found.json = true;
+    else if (a === '--json=false' || a === '--json=0') found.json = false;
   }
   return found;
 }
@@ -378,6 +379,7 @@ export async function runCli(cmd, argv = process.argv.slice(2), io = {}) {
   const env = io.env ?? process.env;
   const signals = io.signals ?? true;
   const g = scanGlobals(argv);
+  let jsonMode = g.json;
   const warnings = [];
   const cleanups = [];
   let finished = false;
@@ -391,7 +393,7 @@ export async function runCli(cmd, argv = process.argv.slice(2), io = {}) {
       writeSafe(stderr, `错误[${error.code}]：${error.message}\n`);
       if (error.hint) writeSafe(stderr, `提示：${error.hint}\n`);
     }
-    if (g.json) writeSafe(stdout, JSON.stringify(envelope({ command: cmd.name, exitCode: code, error, outputs, runJson, warnings, data }), null, 2) + '\n');
+    if (jsonMode) writeSafe(stdout, JSON.stringify(envelope({ command: cmd.name, exitCode: code, error, outputs, runJson, warnings, data }), null, 2) + '\n');
     if (io.setExitCode !== false) process.exitCode = code;
     return code;
   };
@@ -402,11 +404,12 @@ export async function runCli(cmd, argv = process.argv.slice(2), io = {}) {
   let parsed;
   try { parsed = parseArgs(cmd, argv); } catch (e) {
     if (e instanceof CliError) {
-      if (!g.json) writeSafe(stderr, `用法：${(cmd.usage || [cmd.name])[0]}（完整说明：--help）\n`);
+      if (!jsonMode) writeSafe(stderr, `用法：${(cmd.usage || [cmd.name])[0]}（完整说明：--help）\n`);
       return finish(e.exitCode, { error: e });
     }
     throw e;
   }
+  jsonMode = parsed.opts.json;
   const quiet = parsed.opts.quiet;
   const log = {
     info: msg => { if (!quiet) writeSafe(stderr, `${msg}\n`); },
@@ -420,13 +423,13 @@ export async function runCli(cmd, argv = process.argv.slice(2), io = {}) {
     command: cmd.name,
     opts: parsed.opts,
     args: parsed.args,
-    json: parsed.opts.json,
+    json: jsonMode,
     quiet,
     env,
     log,
     warn: log.warn,
     /** 主结果（给人看的）：普通模式写 stdout，--json 模式不写（结果在信封的 data 里）。 */
-    out: text => { if (!parsed.opts.json) writeSafe(stdout, text.endsWith('\n') ? text : `${text}\n`); },
+    out: text => { if (!jsonMode) writeSafe(stdout, text.endsWith('\n') ? text : `${text}\n`); },
     /** 登记异常退出时的清理（信号、抛错）；返回取消登记的函数。清理按登记的倒序执行。 */
     onCleanup: fn => { cleanups.push(fn); return () => { const i = cleanups.indexOf(fn); if (i >= 0) cleanups.splice(i, 1); }; },
   };

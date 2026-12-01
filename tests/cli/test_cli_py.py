@@ -40,6 +40,17 @@ class ExitCodes(unittest.TestCase):
         self.assertEqual(exit_code_for('failure.io'), 1)
         self.assertEqual(CliError('busy.gpu', 'm').exit_code, 5)
 
+    def test_auth_and_dotted_timeout_prefixes(self):
+        self.assertEqual(exit_code_for('auth.base-readonly'), 4)
+        self.assertEqual(CliError('auth.base-readonly', '无权写入').exit_code, 4)
+        self.assertEqual(exit_code_for('timeout.budget'), 124)
+        self.assertEqual(CliError('timeout.ffmpeg', '超时').exit_code, 124)
+        self.assertEqual(exit_code_for('timeout'), 1)
+        self.assertEqual(exit_code_for('timeoutfoo'), 1)
+        self.assertEqual(CliError('timeout', '裸码').exit_code, 1)
+        self.assertEqual(exit_code_for('signal.sigint'), 130)
+        self.assertEqual(exit_code_for('signal.sigterm'), 143)
+
 
 class Parsing(unittest.TestCase):
     def test_unknown_option_is_usage_error_with_suggestion(self):
@@ -111,6 +122,21 @@ class Envelope(unittest.TestCase):
         self.assertFalse(e['ok'])
         self.assertEqual(e['error'], {'code': 'env.ffmpeg', 'message': '没有 ffmpeg', 'hint': '装 FFmpeg 7'})
         self.assertEqual(e['warnings'], [{'code': 'warning', 'message': '一句话', 'hint': None}])
+
+    def test_run_maps_auth_and_dotted_timeout_exit_codes(self):
+        def auth_err(args, ctx):
+            raise CliError('auth.base-readonly', '无权写入')
+        code, out, _ = call(auth_err, ['x', '--json'])
+        self.assertEqual(code, 4)
+        self.assertEqual(json.loads(out)['exitCode'], 4)
+
+        code, out, _ = call(lambda a, c: {'error': {'code': 'timeout.ffmpeg', 'message': '超时'}}, ['x', '--json'])
+        self.assertEqual(code, 124)
+        self.assertEqual(json.loads(out)['exitCode'], 124)
+
+        code, out, _ = call(lambda a, c: {'error': {'code': 'timeout', 'message': '裸码'}}, ['x', '--json'])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)['exitCode'], 1)
 
 
 if __name__ == '__main__':

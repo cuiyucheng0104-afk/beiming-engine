@@ -179,7 +179,7 @@ test('build --timeout：超时退出 124，历史脚本整组结束（不留 sle
     const t0 = Date.now();
     const r = run(['build', film, '--out', rt, '--timeout', '1', '--json']);
     assert.equal(r.status, 124, r.stderr);
-    assert.equal(envOf(r).error.code, 'timeout');
+    assert.equal(envOf(r).error.code, 'timeout.c-runtime');
     assert.ok(Date.now() - t0 < 15000, '超时后应在几秒内结束');
     assert.equal(alive(marker), '', '超时后历史脚本的子进程应全部结束');
   } finally { fs.rmSync(d, { recursive: true, force: true }); }
