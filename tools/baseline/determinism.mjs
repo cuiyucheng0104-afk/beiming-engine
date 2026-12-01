@@ -45,6 +45,16 @@ function filmCuts(film, dir, fps) {
   return [];
 }
 
+function scanTargets(dir, template = null) {
+  if (template) return [TEMPLATES[template], 'engine'];
+  const r = rel(dir);
+  if (r) return [r, 'engine'];
+  const targets = [];
+  if (fs.existsSync(path.join(ROOT, 'films/beiming-10s/src'))) targets.push('films/beiming-10s/src');
+  targets.push('src', 'engine');
+  return targets;
+}
+
 function doScan(paths) {
   const files = listFiles(ROOT, paths);
   const r = scanFiles(ROOT, files, loadAllow(ALLOW));
@@ -174,7 +184,7 @@ async function main(opts, positionals) {
       rows.push(row);
     }
     const bad = rows.filter(r => r.status !== 'same');
-    const scan = opts.noScan ? null : doScan(tpl ? [TEMPLATES[opts.template], 'engine'] : rel(dir) ? [rel(dir), 'engine'] : ['src', 'engine']);
+    const scan = opts.noScan ? null : doScan(scanTargets(dir, tpl ? opts.template : null));
     const report = {
       schemaVersion: 1, kind: 'determinism', film: label, dir: tpl ? TEMPLATES[opts.template] : rel(dir) || '.', query: base.query,
       size, fps, DUR, frames: N, workers: W, segmentLength: per, seed,
@@ -350,7 +360,7 @@ async function runOffscreenDeterminism({ dir, label, film, size, fps, W, seed, g
     }
 
     const bad = rows.filter(r => r.status !== 'same');
-    const scan = opts.noScan ? null : doScan(rel(dir) ? [rel(dir), 'engine'] : ['src', 'engine']);
+    const scan = opts.noScan ? null : doScan(scanTargets(dir));
     const report = {
       schemaVersion: 1, kind: 'determinism', film: label, dir: rel(dir) || '.', query,
       size, fps, DUR, frames: N, workers: W, segmentLength: per, seed,
