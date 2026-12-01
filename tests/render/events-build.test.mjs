@@ -5,7 +5,9 @@
 //      使软件渲染下 --gpu software-ok 不断链，--gpu required 仍返回退出码 3；
 //   3. events.mjs 接收 --fps 并写入 window.__RENDER.fps（同时供 --telemetry 采样使用），build.mjs 透传 ctx.fps，
 //      使帧率自适应页面在非 24fps 终渲时通过检查，而未声明 window.FPS 的固定帧率页面仍被终渲拦截；
-//   4. build.mjs 的 video.key(ctx) 纳入 engine/render/lib/patch-check.mjs，着色器补丁检查改动后不命中旧视频缓存。
+//   4. build.mjs 的 video.key(ctx) 纳入 engine/render/lib/patch-check.mjs，着色器补丁检查改动后不命中旧视频缓存；
+//   5. events.mjs --telemetry 合入不同帧率的 window.KINEMATICS.tracks 时按目标帧率重采样并保持峰值时刻与脉冲/标记不丢失，
+//      同帧率时逐项保持原数组不变。
 //   node --test tests/render/events-build.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -79,6 +81,31 @@ export async function openFilm(dir, {
   } else if (scenario === 'bad-texts') {
     win.render = () => {};
     win.TEXTS = 42;
+  } else if (scenario === 'kinematics-30fps' || scenario === 'kinematics-30fps-no-kin-fps') {
+    win.FPS = 30;
+    win.render = () => {};
+    win.TEXTS = () => [];
+    const speed = Array.from({ length: 30 }, (_, i) => (i === 15 ? 1 : +(Math.max(0, 1 - Math.abs(i - 15) / 6) * 0.5).toFixed(5)));
+    const x = Array.from({ length: 30 }, (_, i) => +((i / 30) * 2 - 1).toFixed(5));
+    const contact = new Array(30).fill(0);
+    contact[2] = 0.85;
+    contact[15] = 0.9;
+    const visible = Array.from({ length: 30 }, (_, i) => (i >= 6 && i < 24 ? 1 : 0));
+    const cut = new Array(30).fill(0);
+    cut[13] = 1;
+    win.KINEMATICS = scenario === 'kinematics-30fps'
+      ? { fps: 30, dur: 1, tracks: { hero: { speed, x, contact, visible, cut } } }
+      : { tracks: { hero: { speed } } };
+  } else if (scenario === 'kinematics-24fps') {
+    win.FPS = 24;
+    win.render = () => {};
+    win.TEXTS = () => [];
+    const speed = Array.from({ length: 24 }, (_, i) => (i === 12 ? 0.9876543 : +(i * 0.01).toFixed(5)));
+    const contact = new Array(24).fill(0);
+    contact[12] = 0.88;
+    const cut = new Array(24).fill(0);
+    cut[6] = 1;
+    win.KINEMATICS = { fps: 24, dur: 1, tracks: { hero: { speed, contact, cut } } };
   }
 
   if (contract) {
@@ -365,6 +392,84 @@ test('events.mjs 与 build.mjs：--fps 写入 render.fps，非 24fps 自适应�
       err => err.exitCode === 4 && err.code === 'page-fps',
       '未声明 window.FPS 的页面在非 24fps 终渲仍应退出 4（page-fps）',
     );
+  } finally {
+    stub.cleanup();
+  }
+});
+
+test('events.mjs --telemetry：合入异帧率 KINEMATICS.tracks 按目标帧率重采样且峰值不错拍，同帧率逐项不变', () => {
+  const stub = createStubEventsRepo();
+  const argMax = arr => arr.reduce((best, v, i) => (v > arr[best] ? i : best), 0);
+  try {
+    // 1. 30 fps 轨迹（峰值在 0.5s 即第 15 帧）在 24 fps 遥测下应重采样到 24 帧，峰值仍在 0.5s（第 12 帧），而非 0.625s（第 15 帧）
+    const out30To24 = path.join(stub.base, 'kin-30-to-24');
+    const r30To24 = stub.runEvents([stub.filmDir, '--size', '64x64', '--fps', '24', '--telemetry', '--telemetry-scale', '2', '--out', out30To24, '--json'], {
+      STUB_SCENARIO: 'kinematics-30fps',
+    });
+    assert.equal(r30To24.status, 0, `30→24 遥测应成功：\nstdout=${r30To24.stdout}\nstderr=${r30To24.stderr}`);
+    const kin24 = JSON.parse(fs.readFileSync(path.join(out30To24, 'kinematics.json'), 'utf8'));
+    assert.equal(kin24.fps, 24);
+    const hero24 = kin24.tracks.hero;
+    assert.equal(hero24.speed.length, 24, '30 fps 轨迹按 24 fps 合并后长度应为 24');
+    const peakFrame24 = argMax(hero24.speed);
+    assert.equal(peakFrame24, 12, `0.5s 峰值在 24 fps 下应落在第 12 帧（0.5s），实际第 ${peakFrame24} 帧（${peakFrame24 / 24}s）`);
+    assert.equal(peakFrame24 / kin24.fps, 0.5);
+    assert.equal(hero24.speed[12], 1);
+    // 连续位置通道：0.5s 处取值保持一致
+    assert.equal(hero24.x.length, 24);
+    assert.equal(hero24.x[0], -1);
+    assert.equal(hero24.x[12], 0);
+    // 脉冲通道：0.5s 峰值与非整倍帧位（第 2 帧 @30fps）单帧撞击峰均保留原强度，不被线性插值削平
+    assert.equal(hero24.contact.length, 24);
+    assert.equal(hero24.contact[12], 0.9);
+    assert.equal(hero24.contact[2], 0.85);
+    // 切点标记：非整倍帧位（第 13 帧 @30fps → 第 10 帧 @24fps）保持为 1，不因插值降到 0.5 丢失
+    assert.equal(hero24.cut.length, 24);
+    assert.equal(hero24.cut[10], 1);
+    assert.equal(hero24.cut.filter(v => v > 0.5).length, 1);
+    // 可见性状态掩码：保持 0/1 二值且起止时刻与 [0.2s, 0.8s) 对齐
+    assert.equal(hero24.visible.length, 24);
+    assert.ok(hero24.visible.every(v => v === 0 || v === 1), 'visible 重采样后应保持 0/1 二值');
+    assert.equal(hero24.visible[4], 0);
+    assert.equal(hero24.visible[5], 1);
+    assert.equal(hero24.visible[18], 1);
+    assert.equal(hero24.visible[19], 0);
+
+    // 2. 同帧率（24 fps 轨迹 + 24 fps 出片）：原数组逐项不变（不做插值或舍入改写）
+    const out24Same = path.join(stub.base, 'kin-24-same');
+    const r24Same = stub.runEvents([stub.filmDir, '--size', '64x64', '--fps', '24', '--telemetry', '--telemetry-scale', '2', '--out', out24Same, '--json'], {
+      STUB_SCENARIO: 'kinematics-24fps',
+    });
+    assert.equal(r24Same.status, 0);
+    const kin24Same = JSON.parse(fs.readFileSync(path.join(out24Same, 'kinematics.json'), 'utf8'));
+    const expected24Speed = Array.from({ length: 24 }, (_, i) => (i === 12 ? 0.9876543 : +(i * 0.01).toFixed(5)));
+    assert.deepEqual(kin24Same.tracks.hero.speed, expected24Speed, '同帧率时连续通道应逐项保持原样');
+    assert.equal(kin24Same.tracks.hero.contact[12], 0.88);
+    assert.equal(kin24Same.tracks.hero.cut[6], 1);
+
+    // 3. 升采样（24 fps 轨迹 + 30 fps 出片）：0.5s 峰值对齐到第 15 帧，切点不重复分裂
+    const out24To30 = path.join(stub.base, 'kin-24-to-30');
+    const r24To30 = stub.runEvents([stub.filmDir, '--size', '64x64', '--fps', '30', '--telemetry', '--telemetry-scale', '2', '--out', out24To30, '--json'], {
+      STUB_SCENARIO: 'kinematics-24fps',
+    });
+    assert.equal(r24To30.status, 0);
+    const kin30Up = JSON.parse(fs.readFileSync(path.join(out24To30, 'kinematics.json'), 'utf8'));
+    assert.equal(kin30Up.fps, 30);
+    assert.equal(kin30Up.tracks.hero.speed.length, 30);
+    assert.equal(argMax(kin30Up.tracks.hero.speed), 15);
+    assert.equal(kin30Up.tracks.hero.contact[15], 0.88);
+    assert.equal(kin30Up.tracks.hero.cut.filter(v => v > 0.5).length, 1, '升采样时单帧切点不应被复制成多帧');
+    assert.equal(kin30Up.tracks.hero.cut[8], 1);
+
+    // 4. KINEMATICS 未显式写 fps 时，以页面声明的 window.FPS 作为源帧率重采样
+    const outNoKinFps = path.join(stub.base, 'kin-30-no-fps');
+    const rNoKinFps = stub.runEvents([stub.filmDir, '--size', '64x64', '--fps', '24', '--telemetry', '--telemetry-scale', '2', '--out', outNoKinFps, '--json'], {
+      STUB_SCENARIO: 'kinematics-30fps-no-kin-fps',
+    });
+    assert.equal(rNoKinFps.status, 0);
+    const kinNoFps = JSON.parse(fs.readFileSync(path.join(outNoKinFps, 'kinematics.json'), 'utf8'));
+    assert.equal(kinNoFps.tracks.hero.speed.length, 24);
+    assert.equal(argMax(kinNoFps.tracks.hero.speed), 12);
   } finally {
     stub.cleanup();
   }

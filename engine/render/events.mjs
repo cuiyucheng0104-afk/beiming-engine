@@ -21,6 +21,99 @@ import { CliError, defineCommand, isMain, runCli } from '../../tools/lib/cli.mjs
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const repoRel = p => path.relative(REPO, p).split(path.sep).join('/');   // 信封里的路径：仓库相对、正斜杠（docs/CLI.md 第 2 节）
 const clamp255 = v => (v < 0 ? 0 : v > 255 ? 255 : v);
+const round6 = v => {
+  const r = Math.round(v * 1e6) / 1e6;
+  return r === 0 ? 0 : r;
+};
+const EVENT_FLAG_CHANNELS = new Set(['cut']);
+const MASK_CHANNELS = new Set(['hold', 'visible']);
+const IMPULSE_CHANNELS = new Set(['impact', 'impulse', 'contact', 'hit']);
+
+function resampleChannel(seq, chName, srcFps, dstFps) {
+  if (!Array.isArray(seq) || seq.length <= 1) return seq;
+  if (!seq.some(v => typeof v === 'number' && Number.isFinite(v))) return seq;
+  const srcLen = seq.length;
+  const dstLen = Math.max(1, Math.round((srcLen * dstFps) / srcFps));
+  const at = i => {
+    const v = seq[i];
+    return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+  };
+
+  if (EVENT_FLAG_CHANNELS.has(chName)) {
+    const dst = new Array(dstLen).fill(0);
+    for (let i = 0; i < srcLen; i++) {
+      const v = at(i);
+      if (v > 0) {
+        const f = Math.min(dstLen - 1, Math.max(0, Math.round((i * dstFps) / srcFps)));
+        const rv = round6(v);
+        if (rv > dst[f]) dst[f] = rv;
+      }
+    }
+    return dst;
+  }
+
+  if (MASK_CHANNELS.has(chName)) {
+    const dst = new Array(dstLen);
+    for (let f = 0; f < dstLen; f++) {
+      const i = Math.min(srcLen - 1, Math.max(0, Math.round((f * srcFps) / dstFps)));
+      dst[f] = round6(at(i));
+    }
+    return dst;
+  }
+
+  // 连续曲线与脉冲底曲线按物理时刻 t = f / dstFps 在原帧率网格线性插值
+  const dst = new Array(dstLen);
+  for (let f = 0; f < dstLen; f++) {
+    const u = (f * srcFps) / dstFps;
+    const i0 = Math.floor(u);
+    if (i0 >= srcLen - 1) {
+      dst[f] = round6(at(srcLen - 1));
+    } else {
+      const frac = u - i0;
+      const v0 = at(i0);
+      const v1 = at(i0 + 1);
+      dst[f] = round6(v0 + (v1 - v0) * frac);
+    }
+  }
+
+  // 瞬态脉冲通道保留原局部峰值，避免跨帧率重采样把单帧撞击峰削平或漏采
+  if (IMPULSE_CHANNELS.has(chName)) {
+    for (let i = 0; i < srcLen; i++) {
+      const v = at(i);
+      if (v <= 0) continue;
+      const prev = i > 0 ? at(i - 1) : 0;
+      const next = i + 1 < srcLen ? at(i + 1) : 0;
+      if (v >= prev && v >= next && (v > prev || v > next)) {
+        const f = Math.min(dstLen - 1, Math.max(0, Math.round((i * dstFps) / srcFps)));
+        const rv = round6(v);
+        if (rv > dst[f]) dst[f] = rv;
+      }
+    }
+  }
+
+  return dst;
+}
+
+function resampleBaseTracks(tracks, srcFps, dstFps) {
+  if (!tracks || typeof tracks !== 'object') return {};
+  if (!(Number.isFinite(srcFps) && srcFps > 0 && Number.isFinite(dstFps) && dstFps > 0) || Math.abs(srcFps - dstFps) <= 1e-9) {
+    return { ...tracks };
+  }
+  const out = {};
+  for (const [tk, chs] of Object.entries(tracks)) {
+    if (!chs || typeof chs !== 'object' || Array.isArray(chs)) {
+      out[tk] = chs;
+      continue;
+    }
+    const nextChs = {};
+    for (const [ck, seq] of Object.entries(chs)) {
+      nextChs[ck] = resampleChannel(seq, ck, srcFps, dstFps);
+    }
+    out[tk] = nextChs;
+  }
+  return out;
+}
+
 function percentileFromHist(hist, total, q) {
   const target = total * q;
   let acc = 0;
@@ -201,9 +294,15 @@ export const command = defineCommand({
           }
         }
         if (nFrames > 1) motion[0] = motion[1];
-        const baseTracks = (info.kin && typeof info.kin === 'object')
-          ? (info.kin.tracks && typeof info.kin.tracks === 'object' ? { ...info.kin.tracks } : {})
-          : {};
+        const rawBaseTracks = (info.kin && typeof info.kin === 'object' && info.kin.tracks && typeof info.kin.tracks === 'object')
+          ? info.kin.tracks
+          : null;
+        const rawKinFps = (info.kin && typeof info.kin === 'object'
+          && typeof info.kin.fps === 'number' && Number.isFinite(info.kin.fps) && info.kin.fps > 0)
+          ? info.kin.fps
+          : null;
+        const baseFps = rawKinFps ?? info.fpsDeclared ?? info.timelineFps ?? 24;
+        const baseTracks = rawBaseTracks ? resampleBaseTracks(rawBaseTracks, baseFps, fps) : {};
         info.kin = {
           fps,
           dur: info.dur,
