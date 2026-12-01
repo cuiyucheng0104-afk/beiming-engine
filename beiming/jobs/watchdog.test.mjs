@@ -20,6 +20,8 @@ import {
   processIsAlive,
   runWithWatchdog,
 } from './watchdog.mjs';
+// 有单帧超时、探针时限、关闭结算与着色器挂起的墙钟上界：不和别的测试同时跑，在所有并发测试之后单独跑（tools/run-tests.mjs 的串行阶段）
+export const BEIMING_TEST_SERIAL = '单帧超时、探针时限、关闭结算与着色器挂起的墙钟上界';
 
 const MB = 2 ** 20;
 const posix = process.platform !== 'win32';
@@ -270,16 +272,15 @@ test('A14-2 单帧超时：不理 AbortSignal 也不理 SIGTERM 的同步死循�
   assert.equal(await rejected(watchdog.runFrame(8, () => assert.fail('不该再跑'))), error);
 });
 
-test('A14-2b 单帧超时的宽限：听 SIGTERM 的进程在宽限内自己退出；按时完成的帧不受影响，计时器逐帧清掉', async (t) => {
-  const watchdog = watch(t, { quotas: { frameTimeoutMs: 400, killGraceMs: 2000 } });
+test('A14-2b 单帧超时的宽限：听 SIGTERM 的进程在宽限内自己退出；按时完成的帧不受影响，计时器逐帧清掉', { timeout: 60_000 }, async (t) => {
+  // 宽限取到计时器上限（约 24.8 天）：等满宽限的实现在这里永远返回不了，按时返回只能是「进程一退出就返回」，不靠墙钟比较
+  const watchdog = watch(t, { quotas: { frameTimeoutMs: 400, killGraceMs: 2 ** 31 - 1 } });
   for (let frame = 0; frame < 3; frame += 1) {
     assert.equal(await watchdog.runFrame(frame, async ({ frameIndex }) => { await delay(40); return frameIndex * 2; }), frame * 2);
   }
   const child = watchdog.spawnManaged(node, ['-e', IDLE], { stdio: 'ignore' });
   await delay(150);
-  const started = Date.now();
   refuses('timeout.frame', 124)(await rejected(watchdog.runFrame(3, never)));
-  assert.ok(Date.now() - started < 400 + 1500, '进程一退出就返回，不把宽限等满');
   if (posix) assert.equal(child.signalCode, 'SIGTERM');
   assert.equal(processIsAlive(child.pid), false);
 });

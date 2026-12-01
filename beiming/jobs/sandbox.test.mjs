@@ -20,6 +20,8 @@ import {
   WarmProcessPool,
 } from './sandbox.mjs';
 import { formatRedTeamReport, runSandboxRedTeam } from './sandbox-redteam.mjs';
+// 有超时与退出收尾的墙钟上界（promptLimitMs）：不和别的测试同时跑，在所有并发测试之后单独跑（tools/run-tests.mjs 的串行阶段）
+export const BEIMING_TEST_SERIAL = '超时与退出收尾的墙钟上界（promptLimitMs）';
 
 const ITEM_IDS = ['cross_workspace_read', 'host_home_and_secrets', 'external_network', 'cross_workspace_processes', 'readonly_image_write'];
 // 测试里的外网目标用文档保留地址与保留域名，放开网络的变异也不会真的连出去。
@@ -1180,14 +1182,21 @@ test('A13-30 退出后清理：正常退出前派生的独立会话后台进程�
     const { options, app, own } = fixture(t);
     let backgroundPid = null;
     t.after(() => forceKillPid(backgroundPid));
+    // 后台进程不按固定时长写，而是等测试在沙箱返回之后投递 go.signal 才写：回收慢（满载、Windows 上要一两秒以上）
+    // 但在返回前收干净的，不会因为写文件的时刻早于返回而误报；返回后还活着的，一收到信号就会写出来。
     fs.writeFileSync(path.join(app, 'job.mjs'), [
+      "import fs from 'node:fs';",
       "import path from 'node:path';",
       "import { spawn } from 'node:child_process';",
+      "const ready = path.join(process.env.BEIMING_WORKSPACE, 'ready.signal');",
+      "const trigger = path.join(process.env.BEIMING_WORKSPACE, 'go.signal');",
       "const target = path.join(process.env.BEIMING_WORKSPACE, 'delayed.txt');",
-      'const code = `setTimeout(() => { require("node:fs").writeFileSync(${JSON.stringify(target)}, "delayed"); }, 5000); setTimeout(() => {}, 15000);`;',
+      'const code = `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(ready)}, "ready"); setInterval(() => { if (fs.existsSync(${JSON.stringify(trigger)})) { fs.writeFileSync(${JSON.stringify(target)}, "delayed"); process.exit(0); } }, 20);`;',
       'try {',
       "  const child = spawn(process.execPath, ['-e', code], { detached: true, stdio: 'ignore' });",
       '  child.unref();',
+      '  // 等后台进程进入轮询再退出主进程，确认它是在主进程返回之前就活着的',
+      '  while (!fs.existsSync(ready)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);',
       '  console.log(JSON.stringify({ spawned: true, pid: child.pid }));',
       '} catch (error) {',
       '  console.log(JSON.stringify({ spawned: false, code: error.code }));',
@@ -1213,8 +1222,10 @@ test('A13-30 退出后清理：正常退出前派生的独立会话后台进程�
       assert.ok(Number.isInteger(backgroundPid) && backgroundPid > 1);
     }
 
-    // 后台进程 5 秒后才写：满载机器与 Windows 上回收进程树要一两秒，1.5 秒的窗口会让清理及时也误报
-    await pause(6000);
+    // 沙箱已返回，这时才投递触发信号，再等到二者之一：后台进程写出 delayed.txt（没收干净），或它已不在（收干净了）。
+    // 不等固定时长：活着的后台进程 20 ms 一轮必然会写；已经结束的进程永远写不了。
+    fs.writeFileSync(path.join(own, 'go.signal'), 'go');
+    while (backgroundPid !== null && isPidAlive(backgroundPid) && !fs.existsSync(path.join(own, 'delayed.txt'))) await pause(20);
     assert.equal(fs.existsSync(path.join(own, 'delayed.txt')), false, `${cfg.backend}: 返回后工作区不应出现延迟写入文件`);
     if (backgroundPid !== null) {
       assert.equal(isPidAlive(backgroundPid), false, `${cfg.backend}: 返回后后台进程 ${backgroundPid} 应已终止`);
