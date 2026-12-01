@@ -11,6 +11,8 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { formatFilmJson } from '../../tools/lib/filmspec.mjs';
+// 有校验器启动的墙钟上界（< 15 秒）：不和别的测试同时跑，在所有并发测试之后单独跑（tools/run-tests.mjs 的串行阶段）
+export const BEIMING_TEST_SERIAL = '校验器启动的墙钟上界（< 15 秒）';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const made = [];

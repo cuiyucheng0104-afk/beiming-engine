@@ -13,6 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { acquireSlot, checkSharedGpu, guardGpu, tryTake } from '../../engine/render/lib/slots.mjs';
 import { RenderError } from '../../engine/render/lib/errors.mjs';
 import { specHash } from '../../engine/native/prepare.mjs';
+// 有已中止信号立刻返回的墙钟上界：不和别的测试同时跑，在所有并发测试之后单独跑（tools/run-tests.mjs 的串行阶段）
+export const BEIMING_TEST_SERIAL = '已中止信号立刻返回的墙钟上界';
 
 const NATIVE_ENTRY = fileURLToPath(new URL('../../engine/render/native.mjs', import.meta.url));
 const ff = process.env.FFMPEG || 'ffmpeg';

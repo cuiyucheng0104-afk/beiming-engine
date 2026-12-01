@@ -13,6 +13,8 @@ import { eventsTable, shotInput as kernelShotInput } from '../../kernel/eval/inp
 import { upgradeFilmV2ToV3 } from '../../kernel/film-upgrade.mjs';
 import * as legacyPage from './index.mjs';
 import { publishedBaseline, staticEnvMismatch } from './locks.mjs';
+// 有退出收尾的墙钟上界（< 5 秒）：不和别的测试同时跑，在所有并发测试之后单独跑（tools/run-tests.mjs 的串行阶段）
+export const BEIMING_TEST_SERIAL = '退出收尾的墙钟上界（< 5 秒）';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 // validate 交回 { schemaErrors, violations }：两样都空才算过

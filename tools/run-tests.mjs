@@ -15,8 +15,8 @@
 //   域：tests/<域>/… → <域>；engine/audio/… → audio（与 audio/、tests/audio/ 同属声音链路）；beiming/api/… → beiming-api；beiming/bench/… → beiming-bench；其余按第一级目录
 //       （engine、lab、audio、tools…），根目录下的文件 → root。同名的 tests/<域>/ 与同名目录里的测试合成一个域。
 // 每个域的 Node 测试由一个 `node --test` 进程运行，Python 测试默认由一个解释器进程运行（加 `--parallel` 或 `--py-workers <n>` 时，
-// 多文件 Python 域按文件分片并发执行，受 `suite.json` 的 `concurrency` 约束；串行名单里的文件不进分片，等分片跑完再单独跑）；
-// 域之间顺序执行。
+// 多文件 Python 域按文件分片并发执行，受 `suite.json` 的 `concurrency` 约束）；域之间顺序执行。
+// 串行名单（对墙钟耗时做上界断言的文件，见 isSerialTest）不进以上任何并发：所有域的并发部分结束之后，按域依次单独跑，结果计入所在的域。
 // 与旧的 npm 脚本对应：test:routes → --only ci,production,tools；test:engine → --only engine,lab；test:audio → --only audio；
 //   test:cases → --only tools。旧 `npm test` 里的 routes:check、cases:check 是检查不是测试，在 tools/check-all.mjs 里。
 //
@@ -188,14 +188,22 @@ export function run(cmd, args, opts = {}) {
     if (child.stderr) child.stderr.on('data', d => { err.push(d); if (stderr === 'pipe') process.stderr.write(d); });
     if (input != null) { child.stdin.on('error', () => {}); child.stdin.end(input); }
     let timedOut = false, timer = null, hard = null;
+    // 超时按进程组清：组号就是这里亲手起的子进程号（detached 时它是组长），首领先退出了也照样清组里剩下的（不按名字找）。
+    // 不清的话，还握着输出管道的孙进程会让 'close' 一直等到它自己退出
+    const killGroup = signal => {
+      if (process.platform === 'win32') { killTree(child, signal); return; }
+      try { process.kill(-child.pid, signal); } catch { /* 组已空 */ }
+    };
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
-        timedOut = true; killTree(child, 'SIGTERM');
-        hard = setTimeout(() => killTree(child, 'SIGKILL'), 3000);
+        timedOut = true; killGroup('SIGTERM');
+        hard = setTimeout(() => killGroup('SIGKILL'), 3000);
       }, timeoutMs);
     }
     let spawnError = null;
     child.on('error', e => { spawnError = e; });
+    // 超时后首领已经退出：组里剩下的不再给宽限，直接强杀，管道随之关闭
+    child.on('exit', () => { if (timedOut) killGroup('SIGKILL'); });
     child.on('close', (code, signal) => {
       clearTimeout(timer); clearTimeout(hard); live.delete(child);
       // 进程组里还有孙进程（例如测试启动后没关的浏览器、服务器）：记为残留并清掉
@@ -524,13 +532,14 @@ function flushBuffered(s, r, ctx) {
   if (ctx.stderrMode === 'capture' && r.stderr) process.stderr.write(`\n──── ${s.id} 的输出 ────\n${r.stderr}${r.stderr.endsWith('\n') ? '' : '\n'}`);
 }
 
-async function runNodeSuite(s, ctx) {
+async function runNodeSuite(s, ctx, { serial = false } = {}) {
   const c = s.config;
   const args = ['--test', '--test-reporter=spec', '--test-reporter-destination=stderr', '--test-reporter=tap', '--test-reporter-destination=stdout'];
   // --grep / --skip-grep 是「名字含这段文字」，node 的参数是正则：转义后再传
   if (ctx.grep) args.push(`--test-name-pattern=${escapeRegExp(ctx.grep)}`);
   for (const k of ctx.skipGrep) args.push(`--test-skip-pattern=${escapeRegExp(k)}`);
-  if (c.concurrency) args.push(`--test-concurrency=${c.concurrency}`);
+  if (serial) args.push('--test-concurrency=1');   // 串行阶段：一个文件跑完再跑下一个
+  else if (c.concurrency) args.push(`--test-concurrency=${c.concurrency}`);
   if (c.testTimeoutSec) args.push(`--test-timeout=${c.testTimeoutSec * 1000}`);
   args.push(...s.files.map(f => f.split('/').join(path.sep)));
   // 本入口自己也可能是在某个 node --test 里被调起的（tests/ci 就是）：去掉测试运行器给子进程设的 NODE_TEST_CONTEXT，
@@ -604,38 +613,142 @@ async function runPythonBatch(files, ctx, { timeoutMs, stderrMode, sharded, labe
   };
 }
 
-// 串行名单：对墙钟耗时做上界断言的 Python 测试文件在模块顶层写一行 `BEIMING_TEST_SERIAL = '<原因>'`。分片并发时这些文件
-// 不进并发分片，等并发分片全部跑完再在一个进程里顺序跑（和别的分片抢处理器会让卡绝对耗时的断言超时）。
+// 串行名单：对墙钟耗时做上界断言的测试文件带一个标记——Python 在模块顶层写一行 `BEIMING_TEST_SERIAL = '<原因>'`，
+// Node 在文件顶层写一行 `export const BEIMING_TEST_SERIAL = '<原因>';`。这些文件不和别的测试同时跑：所有域的并发部分
+// （Python 分片、Node 的 node --test 并发、--parallel 的两条流水线）全部结束之后，按域依次单独跑（Python 一个进程、
+// Node 用 --test-concurrency=1），结果照常计入所在的域。
 // 守卫：tests/ci/run-tests.test.mjs 的「串行名单守卫」用 unmarkedTimingTests() 查出有计时上界断言却没加标记的文件。
-const SERIAL_MARK = /^BEIMING_TEST_SERIAL\s*=/m;
-export const isSerialPyTest = text => SERIAL_MARK.test(text);
+const SERIAL_MARK = { python: /^BEIMING_TEST_SERIAL\s*=/m, node: /^export const BEIMING_TEST_SERIAL\s*=/m };
+export const isSerialPyTest = text => SERIAL_MARK.python.test(text);
+export const isSerialNodeTest = text => SERIAL_MARK.node.test(text);
+export const isSerialTest = (text, kind) => SERIAL_MARK[kind].test(text);
 
 // 读时钟的调用；由它算出来的变量（含层层派生）也算计时量
-const CLOCK_CALL = /\btime\.(?:monotonic|perf_counter|time)(?:_ns)?\(\)|(?<![.\w])(?:monotonic|perf_counter)(?:_ns)?\(\)/;
-// 一段 Python 源码里对计时量做上界断言的行号（1 起）。只认单行写完的断言：assertLess / LessEqual / Greater / GreaterEqual、
-// 带比较号的 assert 语句；跨行的断言与子进程 timeout= 这类只防卡死的上限认不出来，靠评审
-export function timingBoundLines(text) {
-  const lines = text.split(/\r?\n/);
-  const names = new Set();
-  const refsClock = l => CLOCK_CALL.test(l) || [...names].some(n => new RegExp(`(?<![.\\w])${n}(?!\\w)`).test(l));
-  const hits = [];
-  lines.forEach((l, i) => {
-    const a = /^\s*([A-Za-z_]\w*)\s*=(?!=)(.*)$/.exec(l);
-    if (a && refsClock(a[2])) names.add(a[1]);
-    if ((/\bassert(?:Less|LessEqual|Greater|GreaterEqual)\s*\(/.test(l) || /^\s*assert\s.*[<>]/.test(l)) && refsClock(l)) hits.push(i + 1);
-  });
-  return hits;
+const CLOCK_CALL = {
+  python: /\btime\.(?:monotonic|perf_counter|time)(?:_ns)?\(\)|(?<![.\w])(?:monotonic|perf_counter)(?:_ns)?\(\)/,
+  node: /\bDate\.now\(\)|\bperformance\.now\(\)|\bprocess\.hrtime\b|\bhrtime\.bigint\(\)/,
+};
+
+// 从 src[open]（左括号）取到配对的右括号之间的文本；跳过字符串字面量。配不上交回 null
+function inParens(src, open) {
+  let depth = 0, quote = null;
+  for (let i = open; i < src.length; i++) {
+    const c = src[i];
+    if (quote) { if (c === '\\') i++; else if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'" || c === '`') quote = c;
+    else if ('([{'.includes(c)) depth++;
+    else if (')]}'.includes(c) && --depth === 0) return src.slice(open + 1, i);
+  }
+  return null;
+}
+// 按顶层（不在括号、字符串里）的分隔符切开；sep 是正则，从当前位置往后匹配
+function splitTop(s, sep) {
+  const parts = [];
+  let depth = 0, quote = null, last = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) { if (c === '\\') i++; else if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'" || c === '`') { quote = c; continue; }
+    if ('([{'.includes(c)) depth++;
+    else if (')]}'.includes(c) && --depth < 0) { parts.push(s.slice(last, i)); return parts; }   // 出了所在的括号：表达式到此为止
+    else if (depth === 0) {
+      const m = sep.exec(s.slice(i));
+      if (m && m.index === 0) { parts.push(s.slice(last, i), m[0]); i += m[0].length - 1; last = i + 1; }
+    }
+  }
+  parts.push(s.slice(last));
+  return parts;
+}
+// 去掉行尾注释，并把字符串字面量的内容清空（只留一对引号）：注释与字符串里写的 Date.now()、变量名都不算
+function stripComment(line, kind) {
+  let quote = null, out = '';
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) { if (c === '\\') i++; else if (c === quote) { quote = null; out += c; } continue; }
+    if (c === '"' || c === "'" || c === '`') { quote = c; out += c; }
+    else if (kind === 'python' ? c === '#' : c === '/' && line[i + 1] === '/') return out;
+    else out += c;
+  }
+  return out;
 }
 
-// 仓库里有计时上界断言却没进串行名单的 Python 测试 → [{ file, lines }]
+// 一个比较表达式（可带 and / or / && / || 与连比）里有没有对计时量的上界：较小的一侧引用了计时量、较大的一侧没有。
+// 两侧都是计时量（同一次运行里的对照比值）不算；下界（耗时至少多少）不算
+function upperBound(expr, refs, kind) {
+  for (const clause of splitTop(expr, kind === 'python' ? /^\s(?:and|or)\s/ : /^(?:&&|\|\|)/).filter((_, i) => i % 2 === 0)) {
+    const parts = splitTop(clause, /^(?:<=|>=|<(?![<-])|>(?![>=]))/);
+    for (let i = 1; i + 1 < parts.length; i += 2) {
+      const [left, op, right] = [parts[i - 1], parts[i], parts[i + 1]];
+      if (/[=-]$/.test(left) && op.startsWith('>')) continue;   // => 与 -> 不是比较
+      const [small, big] = op.startsWith('<') ? [left, right] : [right, left];
+      if (refs(small) && !refs(big)) return true;
+    }
+  }
+  return false;
+}
+
+// 一段测试源码里对墙钟耗时做上界断言的行号（1 起）。kind 为 'python' 或 'node'。
+//   Python：assertLess / LessEqual / Greater / GreaterEqual（按参数顺序认方向）与带比较号的 assert 语句；变量按函数作用域记。
+//   Node：assert(…)、assert.ok(…)、assert.equal(…) 的第一个参数里的比较；变量与对象属性按整个文件记（同名的别处变量会被算上）。
+//   断言可以跨行；注释里的不算。子进程 timeout=、测试的 { timeout } 这类只防卡死的上限不认。
+export function timingBoundLines(text, kind = 'python') {
+  const lines = text.split(/\r?\n/).map(l => stripComment(l, kind));
+  const clock = CLOCK_CALL[kind];
+  // Python：作用域栈，每层 { indent, names: Map(名字 → 是否计时量) }；Node：只有一层
+  const scopes = [{ indent: -1, names: new Map() }];
+  const isClockName = n => { for (let k = scopes.length - 1; k >= 0; k--) if (scopes[k].names.has(n)) return scopes[k].names.get(n); return false; };
+  const refs = expr => clock.test(expr) || [...(expr.match(kind === 'python' ? /(?<![.\w])[A-Za-z_]\w*/g : /[A-Za-z_$][\w$]*/g) || [])].some(isClockName);
+  const hits = [];
+  if (kind === 'node') {
+    // 整个文件先收一遍：赋值与对象属性里由时钟算出的名字，层层派生直到不再增加
+    const names = scopes[0].names;
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const l of lines) {
+        for (const m of l.matchAll(/([A-Za-z_$][\w$]*)\s*(?:=(?![=>])|:(?!:))(?=\s*([^;]+))/g)) {   // 前瞻取值：对象字面量里的属性也逐个匹配到
+          // 对象字面量里的属性各记各的（{ ms: Date.now() - t0, n: 3 } 里只有 ms 是），所以取值时把花括号里的内容去掉：
+          // 对象本身、以及把含时间戳的选项对象传进去的调用结果都不算计时量
+          const value = splitTop(m[2], /^,/)[0].replace(/\{[^{}]*\}/g, '{}');
+          if (!names.get(m[1]) && refs(value)) { names.set(m[1], true); grew = true; }
+        }
+      }
+    }
+  }
+  lines.forEach((l, i) => {
+    if (!l.trim()) return;
+    const rest = () => lines.slice(i, i + 20).join('\n');
+    if (kind === 'python') {
+      const indent = l.length - l.trimStart().length;
+      while (scopes.length > 1 && indent <= scopes[scopes.length - 1].indent) scopes.pop();
+      const a = /^\s*([A-Za-z_]\w*)\s*=(?!=)(.*)$/.exec(l);
+      if (a) scopes[scopes.length - 1].names.set(a[1], refs(a[2]));
+      if (/^\s*(?:async\s+)?(?:def|class)\s/.test(l)) scopes.push({ indent, names: new Map() });
+      const call = /\bassert(Less|LessEqual|Greater|GreaterEqual)\s*\(/.exec(l);
+      if (call) {
+        const src = rest(), args = splitTop(inParens(src, src.indexOf('(', call.index)) ?? '', /^,/).filter((_, k) => k % 2 === 0);
+        const [small, big] = call[1].startsWith('Less') ? [args[0], args[1]] : [args[1], args[0]];
+        if (small !== undefined && big !== undefined && refs(small) && !refs(big)) hits.push(i + 1);
+      }
+      const st = /^\s*assert\s+(.*)$/.exec(l);
+      if (st && upperBound(splitTop(st[1], /^,/)[0], refs, kind)) hits.push(i + 1);
+      return;
+    }
+    for (const call of l.matchAll(/\bassert(?:\.ok|\.equal|\.strictEqual)?\s*\(/g)) {
+      const src = rest(), body = inParens(src, src.indexOf('(', call.index));
+      if (body !== null && upperBound(splitTop(body, /^,/)[0], refs, kind)) { hits.push(i + 1); break; }
+    }
+  });
+  return [...new Set(hits)];
+}
+
+// 仓库里有计时上界断言却没进串行名单的测试 → [{ file, kind, lines }]
 export function unmarkedTimingTests(root = ROOT) {
   const out = [];
   for (const s of discover(root)) {
-    if (s.kind !== 'python') continue;
     for (const f of s.files) {
       const text = fs.readFileSync(path.join(root, f), 'utf8');
-      const lines = timingBoundLines(text);
-      if (lines.length && !isSerialPyTest(text)) out.push({ file: f, lines });
+      const lines = timingBoundLines(text, s.kind);
+      if (lines.length && !isSerialTest(text, s.kind)) out.push({ file: f, kind: s.kind, lines });
     }
   }
   return out;
@@ -652,13 +765,11 @@ async function runPythonSuite(s, ctx) {
   const t0 = Date.now();
   const deadline = t0 + ctx.timeoutMs(s);
   // 按文件字节数降序调度，重文件先启动、小文件填尾；结果仍按 s.files 原始索引有序归并
-  const items = s.files.map((f, idx) => {
-    let text = '';
-    try { text = fs.readFileSync(path.join(ctx.root, f), 'utf8'); } catch { /* 忽略 */ }
-    return { f, idx, size: Buffer.byteLength(text), serial: isSerialPyTest(text) };
-  });
-  const serial = items.filter(it => it.serial).map(it => it.f);   // 串行名单：不进并发分片，最后单独跑
-  const queue = items.filter(it => !it.serial).sort((a, b) => (b.size - a.size) || (a.idx - b.idx));
+  const queue = s.files.map((f, idx) => {
+    let size = 0;
+    try { size = fs.statSync(path.join(ctx.root, f)).size; } catch { /* 忽略 */ }
+    return { f, idx, size };
+  }).sort((a, b) => (b.size - a.size) || (a.idx - b.idx));
   const results = new Array(s.files.length);
   let cursor = 0;
   let timedOut = false;
@@ -675,19 +786,12 @@ async function runPythonSuite(s, ctx) {
     }
   };
   await Promise.all(Array.from({ length: workers }, () => worker()));
-  // 串行阶段：并发分片全部结束后，名单里的文件在一个进程里顺序跑，环境与不分片时相同
-  let serialRes = null;
-  if (serial.length && !timedOut && !ctx.isInterrupted?.()) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) timedOut = true;
-    else serialRes = await runPythonBatch(serial, ctx, { timeoutMs: remaining, stderrMode: 'capture', sharded: false, label: `${s.id}（串行阶段）` });
-  }
   if (ctx.isInterrupted?.()) {
     return { code: null, timedOut: false, leaked: false, durationMs: Date.now() - t0, failures: [], spawnError: null, noTests: false, counts: { tests: 0, pass: 0, fail: 0, skipped: 0, todo: 0 } };
   }
 
-  const completed = [...results.filter(Boolean), ...(serialRes ? [serialRes] : [])];
-  const coveredFiles = results.filter(Boolean).length + (serialRes ? serial.length : 0);
+  const completed = results.filter(Boolean);
+  const coveredFiles = completed.length;
   const allTimedOut = timedOut || completed.some(r => r.timedOut);
   const stderrAll = completed.map(r => r.stderr).filter(Boolean).join('');
   if (stderrAll) {
@@ -771,8 +875,9 @@ export const HELP = `北冥仓库 · 测试总入口（npm test）
   --timeout <秒>       每一组的总时限（默认 600；tests/<域>/suite.json 的 timeoutSec 优先于默认值，本参数优先于两者）
   --bail               有一组失败就停，剩下的标为未运行
   --parallel           Python 组与 Node 组分成两条流水线同时跑，且多文件 Python 组自动按文件分片并发执行（上限 4 进程，
-                       受 suite.json 的 concurrency 约束，默认限制子进程 BLAS 线程为 1；顶层写了 BEIMING_TEST_SERIAL 的文件
-                       不进分片，等分片全部跑完再单独跑）；每组输出等跑完一次性打印，不交错
+                       受 suite.json 的 concurrency 约束，默认限制子进程 BLAS 线程为 1）；每组输出等跑完一次性打印，不交错
+                       （不论加不加 --parallel：顶层写了 BEIMING_TEST_SERIAL 的 Python / Node 测试文件不和别的测试同时跑，
+                       等全部并发部分跑完，再按域依次单独跑，Node 用 --test-concurrency=1，各有一份完整的整组时限）
   --py-workers <n>     显式指定多文件 Python 组的并发进程数（正整数；受 suite.json 的 concurrency 上限约束；传 1 可关闭分片）
   --python <解释器>    指定 Python（默认依次找 BEIMING_PY、PYTHON、tools/env/py.mjs、.venv、python3、python、py -3）
   --root <目录>        在另一个检出里发现并运行（给 tests/ci 的夹具用）
@@ -787,6 +892,18 @@ export const HELP = `北冥仓库 · 测试总入口（npm test）
 
 退出码：0 通过；1 有失败；2 用法错误；3 环境缺失（含测试缺声明过的依赖）；4 没发现测试；124 超时；
         130/143 被中断（已清理子进程）`;
+
+// 同一组的并发部分与串行阶段的结果合成一份：计数、失败相加；任一超时算超时；退出码取第一个真正失败的那份
+function mergeResults(a, b) {
+  const counts = {};
+  for (const k of ['tests', 'pass', 'fail', 'skipped', 'todo']) counts[k] = (a.counts[k] || 0) + (b.counts[k] || 0);
+  const bad = [a, b].find(r => r.code !== 0 && !r.noTests);
+  return {
+    code: a.timedOut || b.timedOut ? null : bad ? bad.code : a.noTests && b.noTests ? 5 : 0,
+    timedOut: a.timedOut || b.timedOut, leaked: a.leaked || b.leaked, durationMs: a.durationMs + b.durationMs,
+    failures: [...a.failures, ...b.failures], spawnError: a.spawnError || b.spawnError, noTests: Boolean(a.noTests && b.noTests), counts,
+  };
+}
 
 export async function main(argv = process.argv.slice(2)) {
   let opts;
@@ -920,15 +1037,10 @@ export async function main(argv = process.argv.slice(2)) {
     finish(code, { summary: summarize(suites, started), suites: suites.map(view) }, e);
   });
   let stop = false;
-  const runOne = async s => {
-    if (s.status !== 'pending') return;
-    if (stop) { s.status = 'not-run'; return; }
-    s.status = 'running';
-    const pyWorkers = s.kind === 'python' ? pyWorkersFor(s, { parallel: ctx.parallel, pyWorkers: ctx.pyWorkers }) : 1;
-    process.stderr.write(`\n▶ ${s.domain}（${s.kind === 'node' ? 'Node' : 'Python'}，${s.files.length} 个文件${pyWorkers > 1 ? `，${pyWorkers} 进程并发` : ''}）\n`);
-    const r = s.kind === 'node' ? await runNodeSuite(s, ctx) : await runPythonSuite(s, ctx);
-    if (interrupted) return;
+  // 一组的结果 → 状态。并发部分跑完先定一次；有串行阶段的，串行阶段跑完按两部分合起来的结果再定一次
+  const settle = (s, r) => {
     Object.assign(s, { exitCode: r.code, durationMs: r.durationMs, counts: r.counts, failures: r.failures });
+    s.skipReason = null;
     if (r.timedOut) { s.status = 'timeout'; s.skipReason = `超过 ${ctx.timeoutMs(s) / 1000} 秒没有结束，已结束整棵进程树（可能有没关闭的服务器、子进程或定时器）`; }
     else if (r.spawnError) { s.status = 'fail'; s.skipReason = `启动失败：${r.spawnError.message}`; }
     else if (r.noTests && (ctx.grep || ctx.skipGrep.length)) s.status = 'pass';   // 按名字筛选后这一组没有要跑的，不算失败
@@ -945,8 +1057,40 @@ export async function main(argv = process.argv.slice(2)) {
     if (r.leaked) warnings.push(`${s.id} 结束后进程组里还有残留进程（已强制结束）：检查测试里启动的浏览器、服务器、子进程有没有关闭`);
     if (s.status !== 'pass' && opts.bail) stop = true;
   };
+  const runOne = async s => {
+    if (s.status !== 'pending') return;
+    if (stop) { s.status = 'not-run'; return; }
+    s.status = 'running';
+    // 串行名单里的文件留到全部并发部分结束之后再跑（见 isSerialTest）
+    const serialText = f => { try { return isSerialTest(fs.readFileSync(path.join(ctx.root, f), 'utf8'), s.kind); } catch { return false; } };
+    s.serialFiles = s.files.filter(serialText);
+    const files = s.files.filter(f => !s.serialFiles.includes(f));
+    if (!files.length) return;
+    const part = { ...s, files };
+    const pyWorkers = s.kind === 'python' ? pyWorkersFor(part, { parallel: ctx.parallel, pyWorkers: ctx.pyWorkers }) : 1;
+    process.stderr.write(`\n▶ ${s.domain}（${s.kind === 'node' ? 'Node' : 'Python'}，${files.length} 个文件${pyWorkers > 1 ? `，${pyWorkers} 进程并发` : ''}${s.serialFiles.length ? `；另有 ${s.serialFiles.length} 个留到最后的串行阶段` : ''}）\n`);
+    const r = s.kind === 'node' ? await runNodeSuite(part, ctx) : await runPythonSuite(part, ctx);
+    if (interrupted) return;
+    s.partial = r;
+    settle(s, r);
+  };
   const lanes = opts.parallel ? [suites.filter(s => s.kind === 'python'), suites.filter(s => s.kind !== 'python')] : [suites];
   await Promise.all(lanes.map(async lane => { for (const s of lane) await runOne(s); }));
+  // 串行阶段：两条流水线的并发部分全部结束之后，按域依次单独跑串行名单里的文件，此时没有别的测试在抢处理器
+  for (const s of suites) {
+    if (interrupted) break;
+    if (!s.serialFiles?.length) continue;
+    if (stop) {
+      if (s.partial) warnings.push(`${s.id} 的串行阶段（${s.serialFiles.length} 个文件）因 --bail 未运行`);
+      else s.status = 'not-run';
+      continue;
+    }
+    process.stderr.write(`\n▶ ${s.domain} 串行阶段（${s.kind === 'node' ? 'Node' : 'Python'}，${s.serialFiles.length} 个文件，不与其他测试同时跑）\n`);
+    const part = { ...s, files: s.serialFiles };
+    const r = s.kind === 'node' ? await runNodeSuite(part, ctx, { serial: true }) : await runPythonSuite(part, { ...ctx, parallel: false, pyWorkers: 1 });
+    if (interrupted) break;
+    settle(s, s.partial ? { ...mergeResults(s.partial, r), leaked: r.leaked } : r);   // 并发部分的残留进程已经告警过
+  }
   if (interrupted) return EXIT.SIGINT;
 
 
