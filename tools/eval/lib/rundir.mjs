@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EvalError, EXIT } from './cli.mjs';
 import { readJson, readJsonIfExists, readJsonl, walk, writeJson } from './files.mjs';
+import { relInside } from './paths.mjs';
 import { validate } from './schema.mjs';
 import { loadSchema } from './task.mjs';
 
@@ -84,7 +85,7 @@ export function latestFilmRun(filmDir) {
     const text = fs.readFileSync(pointer, 'utf8').trim().split(/\r?\n/)[0]?.trim();
     if (text) {
       const candidates = [path.resolve(out, text), path.resolve(filmDir, text)];
-      for (const c of candidates) if (fs.existsSync(c) && fs.statSync(c).isDirectory()) return c;
+      for (const c of candidates) if (fs.existsSync(c) && fs.statSync(c).isDirectory() && relInside(out, c)) return c;
     }
   }
   if (!fs.existsSync(out)) return null;

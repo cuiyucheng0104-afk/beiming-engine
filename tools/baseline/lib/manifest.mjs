@@ -17,7 +17,7 @@
 //   toBaseline(capture, approval) → 集合基线对象（去掉本机路径）；approval 为 null 时是候选
 //   validateManifest(m, { allowCandidate }) / validatePlatform(doc, pk)   → 错误列表（repo-check 规则也用）
 //   diffFrames(before, after)  → { added, removed, changed }
-//   appendApproval(root, rec) / readApprovals(root)
+//   appendApproval(root, rec) / appendApprovals(root, recs) / readApprovals(root)
 //   referencePath(root, id, pk) / listReferences(root)
 import fs from 'node:fs';
 import path from 'node:path';
@@ -120,10 +120,52 @@ export function readApprovals(root) {
     try { return JSON.parse(l); } catch { return { invalid: true, line: i + 1 }; }
   });
 }
-export function appendApproval(root, rec) {
+function sameApproval(a, b) {
+  if (!a || a.invalid || !b) return false;
+  const eq = k => (a[k] ?? null) === (b[k] ?? null);
+  return eq('kind') && eq('referenceId') && eq('set') && eq('platformKey') && eq('device')
+    && eq('by') && eq('reason') && eq('commit') && eq('ref') && eq('capturedAt')
+    && eq('before') && eq('after') && eq('setHash')
+    && JSON.stringify(a.added ?? null) === JSON.stringify(b.added ?? null)
+    && JSON.stringify(a.removed ?? null) === JSON.stringify(b.removed ?? null)
+    && JSON.stringify(a.changed ?? null) === JSON.stringify(b.changed ?? null);
+}
+export function appendApprovals(root, recs) {
+  const list = Array.isArray(recs) ? recs : [recs];
+  if (!list.length) return [];
   const f = path.join(root, APPROVALS);
-  fs.mkdirSync(path.dirname(f), { recursive: true });
-  fs.appendFileSync(f, JSON.stringify(rec) + '\n');
+  const existed = fs.existsSync(f);
+  const raw = existed ? fs.readFileSync(f, 'utf8') : '';
+  const existing = raw.split('\n').filter(l => l.trim()).map((l, i) => {
+    try { return JSON.parse(l); } catch { return { invalid: true, line: i + 1 }; }
+  }).filter(r => !r.invalid);
+  const toWrite = [];
+  const persisted = [];
+  for (const rec of list) {
+    const hit = existing.find(r => sameApproval(r, rec)) || toWrite.find(r => sameApproval(r, rec));
+    if (hit) { persisted.push(hit); continue; }
+    toWrite.push(rec);
+    persisted.push(rec);
+  }
+  if (toWrite.length) {
+    const dir = path.dirname(f);
+    fs.mkdirSync(dir, { recursive: true });
+    if (existed) fs.accessSync(f, fs.constants.W_OK);
+    const prefix = raw.length && !raw.endsWith('\n') ? '\n' : '';
+    const nextContent = raw + prefix + toWrite.map(r => JSON.stringify(r) + '\n').join('');
+    const tmp = path.join(dir, `.${path.basename(f)}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+    try {
+      fs.writeFileSync(tmp, nextContent, { encoding: 'utf8', flag: 'wx' });
+      fs.renameSync(tmp, f);
+    } catch (e) {
+      fs.rmSync(tmp, { force: true });
+      throw e;
+    }
+  }
+  return persisted;
+}
+export function appendApproval(root, rec) {
+  return appendApprovals(root, [rec])[0];
 }
 export function readManifest(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
@@ -140,10 +182,16 @@ export function readPlatform(root, pk) {
 export function writePlatform(root, pk, doc) {
   const f = platformFile(root, pk);
   const sets = Object.fromEntries(Object.keys(doc.sets).sort().map(k => [k, doc.sets[k]]));
-  fs.mkdirSync(path.dirname(f), { recursive: true });
-  const tmp = `${f}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify({ schema: PLATFORM_SCHEMA, platformKey: pk, sets }, null, 1) + '\n');
-  fs.renameSync(tmp, f);
+  const dir = path.dirname(f);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.${path.basename(f)}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify({ schema: PLATFORM_SCHEMA, platformKey: pk, sets }, null, 1) + '\n', { encoding: 'utf8', flag: 'wx' });
+    fs.renameSync(tmp, f);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
   return f;
 }
 export function listPlatforms(root) {

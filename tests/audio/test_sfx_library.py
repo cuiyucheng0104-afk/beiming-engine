@@ -223,6 +223,63 @@ class CliTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('来源注记:third-party-files', r.stdout)
 
+    def test_json_flag_before_subcommand_preserves_clean_json_envelope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rows, _ = _build(tmp)
+            idx = os.path.join(tmp, 'index.jsonl')
+            man = os.path.join(tmp, 'manifest.json')
+            lsj = os.path.join(tmp, 'lsjson.json')
+            sfx_library.write_index(rows, idx)
+            sfx_library.write_manifest(sfx_library.build_manifest(rows), man)
+            with open(lsj, 'w', encoding='utf-8') as f:
+                json.dump([{'Path': 'Lib/Sub A/ok_hit.wav', 'ID': 'gid-ok-001', 'IsDir': False}], f)
+
+            r_man = _cli('--json', 'manifest', '--manifest', man)
+            self.assertEqual(r_man.returncode, 0, r_man.stderr)
+            env_man = json.loads(r_man.stdout)
+            self.assertTrue(env_man['ok'])
+            self.assertEqual(env_man['data']['stats']['total'], 4)
+
+            r_sea = _cli('--json', 'search', 'water', '--index', idx)
+            self.assertEqual(r_sea.returncode, 0, r_sea.stderr)
+            env_sea = json.loads(r_sea.stdout)
+            self.assertEqual([h['file'] for h in env_sea['data']['hits']], ['ok_hit.wav'])
+
+            tid = sfx_library.stable_id('Lib/Sub A/ok_hit.wav')
+            r_inf = _cli('--json', 'info', tid, '--index', idx)
+            self.assertEqual(r_inf.returncode, 0, r_inf.stderr)
+            env_inf = json.loads(r_inf.stdout)
+            self.assertEqual(env_inf['data']['id'], tid)
+
+            r_bf = _cli('--json', 'backfill-gids', '--lsjson', lsj, '--index', idx, '--out', idx, '--manifest', man)
+            self.assertEqual(r_bf.returncode, 0, r_bf.stderr)
+            env_bf = json.loads(r_bf.stdout)
+            self.assertEqual(env_bf['data']['matched'], 1)
+
+    def test_quiet_flag_before_subcommand_suppresses_human_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rows, _ = _build(tmp)
+            idx = os.path.join(tmp, 'index.jsonl')
+            man = os.path.join(tmp, 'manifest.json')
+            sfx_library.write_index(rows, idx)
+            sfx_library.write_manifest(sfx_library.build_manifest(rows), man)
+
+            r_man_pre = _cli('--quiet', 'manifest', '--manifest', man)
+            self.assertEqual(r_man_pre.returncode, 0, r_man_pre.stderr)
+            self.assertEqual(r_man_pre.stdout, '')
+
+            r_sea_pre = _cli('--quiet', 'search', 'water', '--index', idx)
+            self.assertEqual(r_sea_pre.returncode, 0, r_sea_pre.stderr)
+            self.assertEqual(r_sea_pre.stdout, '')
+
+            r_man_post = _cli('manifest', '--manifest', man, '--quiet')
+            self.assertEqual(r_man_post.returncode, 0, r_man_post.stderr)
+            self.assertEqual(r_man_post.stdout, '')
+
+            r_man_plain = _cli('manifest', '--manifest', man)
+            self.assertEqual(r_man_plain.returncode, 0, r_man_plain.stderr)
+            self.assertIn('总地图', r_man_plain.stdout)
+
 
 class CatalogV2Tests(unittest.TestCase):
     """Step 1 方案 B：结构化增强（id/role/norm_cat/vgroup）、总地图 manifest、FTS5 检索、gid 回填、按需拉取与音频加载。"""

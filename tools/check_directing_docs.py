@@ -9,8 +9,11 @@
 4. RAEA 大写写法：只报告位置，供人工核对是否属于路径、命令或出处，不算错误。
 
 用法：
-    python3 tools/check_directing_docs.py <规范目录>      # 有问题时退出码 1
+    python3 tools/check_directing_docs.py <规范目录>      # 有问题时退出码 1；目录不存在或用法错误退出码 2
     python3 tools/check_directing_docs.py --self-test     # 每条规则用应当报错的样例自测
+    python3 tools/check_directing_docs.py --help          # 显示本说明并退出 0
+
+退出码：0 通过；1 发现规范问题；2 用法错误或目录不存在。
 """
 import re
 import sys
@@ -47,6 +50,11 @@ WHOLE_OK = {'SOURCES.md'}
 
 
 def scan(root: Path):
+    root = Path(root)
+    if not root.exists():
+        raise FileNotFoundError(f'目录不存在：{root}')
+    if not root.is_dir():
+        raise NotADirectoryError(f'不是目录：{root}')
     problems, notes = [], []
     for f in sorted(root.rglob('*')):
         if f.suffix not in ('.md', '.json') or not f.is_file():
@@ -119,9 +127,27 @@ def self_test() -> int:
 
 
 def main() -> int:
-    if len(sys.argv) > 1 and sys.argv[1] == '--self-test':
+    args = sys.argv[1:]
+    if any(a in ('-h', '--help') for a in args):
+        print(__doc__.strip())
+        return 0
+    if '--self-test' in args:
+        if args != ['--self-test']:
+            print('用法错误：--self-test 不接受额外参数（加 --help 看用法）', file=sys.stderr)
+            return 2
         return self_test()
-    root = Path(sys.argv[1] if len(sys.argv) > 1 else '.').resolve()
+    if any(a.startswith('-') for a in args):
+        bad = next(a for a in args if a.startswith('-'))
+        print(f'用法错误：不认识的选项 {bad}（加 --help 看用法）', file=sys.stderr)
+        return 2
+    if len(args) > 1:
+        print(f'用法错误：多余的参数 {" ".join(args[1:])}（加 --help 看用法）', file=sys.stderr)
+        return 2
+    target = args[0] if args else '.'
+    root = Path(target).resolve()
+    if not root.is_dir():
+        print(f'用法错误：规范目录不存在或不是目录：{target}', file=sys.stderr)
+        return 2
     problems, notes = scan(root)
     for line in problems + notes:
         print(line)

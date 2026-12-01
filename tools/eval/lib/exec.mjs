@@ -2,7 +2,7 @@
 //
 // 一律参数数组、不经 shell；有超时（到点先 SIGTERM，5 秒后 SIGKILL；Windows 用 taskkill /T /F 结束进程树）。
 // 子进程放在独立进程组里（POSIX），收到中断时由 killAll() 连同孙进程一起结束，不留残留。
-// 接口：runTool(cmd, args, { cwd, timeoutMs, env }) → { exitCode, stdout, stderr, timedOut, error }
+// 接口：runTool(cmd, args, { cwd, timeoutMs, env, input, binary }) → { exitCode, stdout, stderr, timedOut, error }
 //       runNode(script, args, opts)；parseEnvelope(stdout) → { envelope, problems }；killAll()
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -21,33 +21,58 @@ export function killAll() {
   active.clear();
 }
 
-export function runTool(cmd, args, { cwd, timeoutMs = 10 * 60 * 1000, env = process.env, input = null } = {}) {
+export function runTool(cmd, args, { cwd, timeoutMs = 10 * 60 * 1000, env = process.env, input = null, binary = false } = {}) {
   return new Promise(resolve => {
+    const chunks = binary ? [] : null;
+    let stdoutBytes = 0;
     let stdout = '';
     let stderr = '';
     let timedOut = false;
     let settled = false;
+    let killTimer = null;
     let child;
+    const finish = (exitCode, error) => {
+      if (settled) return;
+      settled = true;
+      active.delete(child);
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolve({ exitCode, stdout: binary ? Buffer.concat(chunks) : stdout, stderr, timedOut, error });
+    };
     try {
       child = spawn(cmd, args, { cwd, env, windowsHide: true, stdio: [input === null ? 'ignore' : 'pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     } catch (error) {
-      resolve({ exitCode: null, stdout, stderr, timedOut, error });
+      resolve({ exitCode: null, stdout: binary ? Buffer.alloc(0) : stdout, stderr, timedOut, error });
       return;
     }
     active.add(child);
     const kill = () => {
       killTree(child, 'SIGTERM');
-      if (process.platform !== 'win32') setTimeout(() => killTree(child, 'SIGKILL'), 5000).unref();
+      if (process.platform !== 'win32') {
+        killTimer = setTimeout(() => killTree(child, 'SIGKILL'), 5000);
+        killTimer.unref();
+      }
     };
     const timer = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
     timer.unref();
-    child.stdout.setEncoding('utf8');
+    if (!binary) child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
-    child.stdout.on('data', d => { if (stdout.length < 64 * 1024 * 1024) stdout += d; });
+    child.stdout.on('data', d => {
+      if (binary) {
+        const limit = 64 * 1024 * 1024;
+        if (stdoutBytes < limit) {
+          const remain = limit - stdoutBytes;
+          chunks.push(d.length <= remain ? d : d.subarray(0, remain));
+          stdoutBytes += Math.min(d.length, remain);
+        }
+      } else if (stdout.length < 64 * 1024 * 1024) {
+        stdout += d;
+      }
+    });
     child.stderr.on('data', d => { if (stderr.length < 8 * 1024 * 1024) stderr += d; });
     if (input !== null) { child.stdin.end(input); }
-    child.on('error', error => { if (settled) return; settled = true; active.delete(child); clearTimeout(timer); resolve({ exitCode: null, stdout, stderr, timedOut, error }); });
-    child.on('close', code => { if (settled) return; settled = true; active.delete(child); clearTimeout(timer); resolve({ exitCode: code, stdout, stderr, timedOut, error: null }); });
+    child.on('error', error => finish(null, error));
+    child.on('close', code => finish(code, null));
   });
 }
 

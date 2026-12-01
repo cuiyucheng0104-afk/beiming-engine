@@ -430,3 +430,52 @@ test('稳定排版与作品描述包的 formatJson 逐字节一致', { skip: HAS
     assert.equal(formatFilmJson(res.json.data.filmJson), formatJson(res.json.data.filmJson), r);
   }
 });
+
+test('--help 用法行含 --backend 且路线位置参数说明包含 d', () => {
+  const dir = sandbox();
+  const r = newFilm(dir, ['--help']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.out, /用法：[^\n]*--backend/, `用法行缺少 --backend：\n${r.out}`);
+  assert.match(r.out, /<路线>\s+a \/ b \/ c \/ d/, `路线参数说明缺少 d：\n${r.out}`);
+});
+
+test('跨帧率新建带 qa.intentional 与 qa.waivers[].frames 的模版：帧段按比例换算夹紧并可通过 film.js check', { skip: HAS_VALIDATOR ? false : '仓库里还没有 engine/production/film.js' }, () => {
+  const dir = sandbox({ withEngine: true });
+  // 30 fps（90 帧）模版换到 24 fps（72 帧）：不换算会越界触发 film.js check 退出 4
+  v2Template(dir, {
+    output: { profile: 'vertical-1080x1920-30', width: 1080, height: 1920, fps: 30, frameCount: 90 },
+    shots: [{ id: 'S1', in: 0, out: 45 }, { id: 'S2', in: 45, out: 90 }],
+    events: [{ id: 'title.land', frame: 50, shot: 'S2', visual: '片名落定' }],
+    deliveries: ['vertical-1080x1920-30'],
+    posterFrame: 85,
+    qa: {
+      intentional: [
+        { kind: 'freeze', from: 35, to: 45, shot: 'S1', reason: '首镜尾停顿' },
+        { kind: 'black', from: 75, to: 90, reason: '结尾落黑' },
+      ],
+      waivers: [
+        { check: 'texts.duration', status: 'proposed', frames: [70, 90] },
+      ],
+    },
+  });
+  const down = newFilm(dir, ['c', 'qa-down', '--profile', 'web-1080p24', '--json']);
+  assert.equal(down.code, 0, `${down.out}\n${down.err}`);
+  const fjDown = readJson(path.join(dir, 'films/qa-down/film.json'));
+  assert.equal(fjDown.output.frameCount, 72);
+  assert.deepEqual(fjDown.qa.intentional[0], { kind: 'freeze', from: 28, to: 36, shot: 'S1', reason: '首镜尾停顿' });
+  assert.deepEqual(fjDown.qa.intentional[1], { kind: 'black', from: 60, to: 72, reason: '结尾落黑' });
+  assert.deepEqual(fjDown.qa.waivers[0].frames, [56, 72]);
+
+  // 24 fps（72 帧）模版升到 30 fps（90 帧）：同样按比例换算且落在所属镜头内
+  v2Template(dir, {
+    qa: {
+      intentional: [{ kind: 'freeze', from: 0, to: 12, shot: 'S1', reason: '开场静帧' }],
+      waivers: [{ check: 'texts.duration', status: 'proposed', frames: [40, 72] }],
+    },
+  });
+  const up = newFilm(dir, ['c', 'qa-up', '--profile', 'vertical-1080x1920-30', '--json']);
+  assert.equal(up.code, 0, `${up.out}\n${up.err}`);
+  const fjUp = readJson(path.join(dir, 'films/qa-up/film.json'));
+  assert.deepEqual(fjUp.qa.intentional[0], { kind: 'freeze', from: 0, to: 15, shot: 'S1', reason: '开场静帧' });
+  assert.deepEqual(fjUp.qa.waivers[0].frames, [50, 90]);
+});

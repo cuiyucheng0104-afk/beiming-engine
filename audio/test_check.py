@@ -103,6 +103,99 @@ class TestCheckWhenMuxCannotRun(unittest.TestCase):
         self.assertIn('I_LUFS', rep['deliverable'])
         self.assertEqual(r.returncode, 0 if rep['ok'] else 1, rep['problems'])
 
+    def test_strict_missing_stems_does_not_crash_and_fails_ui_snr_gate(self):
+        """仅有 out/mix.wav 而缺少 audio/stems/ 时，画图不崩，门禁按规则将 audio.ui-snr 判失败并退出 4"""
+        stems_dir = os.path.join(self.td, 'audio', 'stems')
+        stems_bak = os.path.join(self.td, 'audio', 'stems.bak')
+        overview = os.path.join(self.td, 'audio', 'check', 'overview.png')
+        qa_path = os.path.join(self.td, 'audio', 'check', 'qa.json')
+        rep_path = os.path.join(self.td, 'audio', 'check', 'report.json')
+        for p in (overview, qa_path, rep_path):
+            if os.path.exists(p):
+                os.remove(p)
+        os.rename(stems_dir, stems_bak)
+        try:
+            r = subprocess.run(
+                [sys.executable, os.path.join(self.td, 'audio', 'check.py'), '--strict', '--json'],
+                cwd=self.td,
+                env=self.env,
+                capture_output=True,
+                encoding='utf-8',
+                errors='replace',
+            )
+            self.assertNotIn('Traceback', r.stderr, r.stderr[-1500:])
+            self.assertNotIn('LibsndfileError', r.stderr, r.stderr[-1500:])
+            self.assertEqual(r.returncode, 4, r.stderr[-1500:])
+            env = json.loads(r.stdout)
+            self.assertEqual(env['schemaVersion'], 1)
+            self.assertFalse(env['ok'])
+            self.assertEqual(env['exitCode'], 4)
+            self.assertEqual(env['command'], 'audio:check')
+            self.assertEqual(env['error']['code'], 'contract.audio-check')
+            self.assertIn('audio.ui-snr', env['data']['summary']['hardFailures'])
+            self.assertTrue(os.path.exists(overview), '缺分轨时仍应生成 overview.png')
+            self.assertTrue(os.path.exists(qa_path), '缺分轨时应写出门禁报告 qa.json')
+            self.assertTrue(os.path.exists(rep_path), '缺分轨时应写出 report.json')
+        finally:
+            os.rename(stems_bak, stems_dir)
+
+
+class TestCheckStrictJsonErrors(unittest.TestCase):
+    """--strict --json 缺输入或缺少 ffmpeg 时也必须向 stdout 输出合法 JSON 信封并退出 3。"""
+
+    def _make_minimal_tree(self, td):
+        shutil.copytree(HERE, os.path.join(td, 'audio'), ignore=SKIP)
+        shutil.copytree(os.path.join(ROOT, 'engine', 'audio'), os.path.join(td, 'engine', 'audio'), ignore=SKIP)
+        shutil.copytree(os.path.join(ROOT, 'tools', 'lib'), os.path.join(td, 'tools', 'lib'), ignore=SKIP)
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONIOENCODING='utf-8')
+        return env
+
+    def test_strict_json_missing_mix_emits_envelope_and_exits_3(self):
+        with tempfile.TemporaryDirectory(prefix='beiming-check-nomix-') as td:
+            env = self._make_minimal_tree(td)
+            r = subprocess.run(
+                [sys.executable, os.path.join(td, 'audio', 'check.py'), '--strict', '--json'],
+                cwd=td,
+                env=env,
+                capture_output=True,
+                encoding='utf-8',
+                errors='replace',
+            )
+            self.assertEqual(r.returncode, 3, r.stderr)
+            obj = json.loads(r.stdout)
+            self.assertEqual(obj['schemaVersion'], 1)
+            self.assertFalse(obj['ok'])
+            self.assertEqual(obj['exitCode'], 3)
+            self.assertEqual(obj['command'], 'audio:check')
+            self.assertTrue(obj['error']['code'].startswith('env.'), obj['error'])
+            self.assertTrue(obj['error']['message'])
+
+    def test_strict_json_missing_ffmpeg_emits_envelope_and_exits_3(self):
+        import numpy as np
+        import soundfile as sf
+
+        with tempfile.TemporaryDirectory(prefix='beiming-check-noff-') as td:
+            env = self._make_minimal_tree(td)
+            os.makedirs(os.path.join(td, 'out'), exist_ok=True)
+            sf.write(os.path.join(td, 'out', 'mix.wav'), np.zeros((4800, 2), dtype=np.float64), 48000, subtype='PCM_24')
+            env['FFMPEG'] = os.path.join(td, 'no-such-ffmpeg')
+            r = subprocess.run(
+                [sys.executable, os.path.join(td, 'audio', 'check.py'), '--strict', '--json'],
+                cwd=td,
+                env=env,
+                capture_output=True,
+                encoding='utf-8',
+                errors='replace',
+            )
+            self.assertEqual(r.returncode, 3, r.stderr)
+            obj = json.loads(r.stdout)
+            self.assertEqual(obj['schemaVersion'], 1)
+            self.assertFalse(obj['ok'])
+            self.assertEqual(obj['exitCode'], 3)
+            self.assertEqual(obj['command'], 'audio:check')
+            self.assertTrue(obj['error']['code'].startswith('env.'), obj['error'])
+            self.assertTrue(obj['error']['message'])
+
 
 if __name__ == '__main__':
     unittest.main()
