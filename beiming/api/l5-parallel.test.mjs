@@ -120,28 +120,32 @@ test('L5-PAR-2: 真实并发提速与乱序返回严格按 slotIndex 保序（9 
   await new Promise((r) => mockVision.listen(0, '127.0.0.1', r));
 
   try {
-    const reviewer = createOpenAiVisionReviewer({
-      endpoint: `http://127.0.0.1:${mockVision.address().port}/v1`,
-      apiKey: 'test-key',
-      model: 'vision-par',
-      ledgerPath,
-      concurrency: 3,
-    });
-    const t0 = Date.now();
-    const res = await reviewer.review({
-      brief: '并发与保序测试',
-      images: [],
-      film: FILM,
-      filmId: FILM.id,
-    });
-    const elapsedMs = Date.now() - t0;
+    const timedReview = async (concurrency, path) => {
+      const reviewer = createOpenAiVisionReviewer({
+        endpoint: `http://127.0.0.1:${mockVision.address().port}/v1`,
+        apiKey: 'test-key',
+        model: 'vision-par',
+        ledgerPath: path,
+        concurrency,
+      });
+      const t0 = performance.now();
+      const res = await reviewer.review({ brief: '并发与保序测试', images: [], film: FILM, filmId: FILM.id });
+      return { res, ms: performance.now() - t0 };
+    };
+    // 对照：同一进程、同一个桩服务、同样 9 票，串行跑一遍；提速按两者之比判，机器快慢与负载对两遍同样起作用
+    const serial = await timedReview(1, join(dir, 'serial-ledger.jsonl'));
+    assert.equal(maxInFlight, 1, '对照组 concurrency: 1 不应并发');
+    maxInFlight = 0;
+    completionOrder.length = 0;
+    const { res, ms: elapsedMs } = await timedReview(3, ledgerPath);
 
     assert.equal(res.ballots.length, 9);
     assert.equal(res.invalidBallots.length, 0);
     assert.equal(res.executedBallots, 9);
     assert.ok(maxInFlight >= 2 && maxInFlight <= 3, `期望 maxInFlight 在 2..3 之间，实际 ${maxInFlight}`);
-    // 串行理论下限为 220 + 8 * 40 = 540ms；并发 3 约 220~270ms
-    assert.ok(elapsedMs < 430, `并发 3 总耗时 ${elapsedMs}ms 应显著低于串行下限 540ms`);
+    // 串行理论下限 220 + 8 * 40 = 540ms，并发 3 约 220~270ms；比例门 430 / 540 与原先的绝对门一致
+    assert.ok(elapsedMs < serial.ms * (430 / 540),
+      `并发 3 总耗时 ${elapsedMs.toFixed(0)}ms 应显著低于同一次运行里串行对照的 ${serial.ms.toFixed(0)}ms（门槛为其 430/540）`);
     assert.notEqual(
       completionOrder[0],
       'composition-readability:0',
