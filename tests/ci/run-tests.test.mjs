@@ -859,34 +859,109 @@ test('浏览器探测：空目录、缺 INSTALLATION_COMPLETE、缺可执行文�
 test('FFmpeg 探测：尊重 FFPROBE 与 FFMPEG 环境变量，坏 FFPROBE 不得放行', async t => {
   const { root, cleanup } = makeRepo({ 'tests/f/a.test.mjs': PASS_NODE });
   t.after(cleanup);
+  const missingFf = path.join(root, 'no-such-ffmpeg');
   const missingProbe = path.join(root, 'no-such-ffprobe');
+  const pathBinDir = path.join(root, 'path-bin');
+  const customBinDir = path.join(root, 'custom-bin');
+  fs.mkdirSync(pathBinDir, { recursive: true });
+  fs.mkdirSync(customBinDir, { recursive: true });
 
-  // 1. 显式设置不存在的 FFPROBE：即使 PATH 里有 ffmpeg / ffprobe 也必须 exit 3
-  const badProbe = await runNode(RUN_TESTS, ['--root', root, '--require', 'ffmpeg', '--json'], {
-    env: { FFPROBE: missingProbe },
-  });
+  const ext = WIN ? '.exe' : '';
+  const pathFf = path.join(pathBinDir, `ffmpeg${ext}`);
+  const pathFp = path.join(pathBinDir, `ffprobe${ext}`);
+  const fakeFf = path.join(customBinDir, `my-ffmpeg${ext}`);
+  const fakeFp = path.join(customBinDir, `my-ffprobe${ext}`);
+
+  let runFfmpegProbe;
+  if (!WIN) {
+    for (const [p, banner] of [
+      [pathFf, 'ffmpeg version 8.0.1 Copyright'],
+      [pathFp, 'ffprobe version 8.0.1 Copyright'],
+      [fakeFf, 'ffmpeg version 8.0.1 Copyright'],
+      [fakeFp, 'ffprobe version 8.0.1 Copyright'],
+    ]) {
+      fs.writeFileSync(p, `#!/bin/sh\necho "${banner}"\n`);
+      fs.chmodSync(p, 0o755);
+    }
+    runFfmpegProbe = env => runNode(RUN_TESTS, ['--root', root, '--require', 'ffmpeg', '--json'], { env });
+  } else {
+    // Windows 下不能不经 shell 直接 spawn .cmd/.bat，无 FFmpeg 的 runner 也缺宿主 ffmpeg；
+    // 用空文件让 which 真实命中 PATH 替身，并在子进程里仅拦截这四个替身路径的 spawnSync
+    for (const p of [pathFf, pathFp, fakeFf, fakeFp]) fs.writeFileSync(p, '');
+    const fakeOutputs = {
+      [pathFf]: 'ffmpeg version 8.0.1 Copyright\n',
+      [pathFp]: 'ffprobe version 8.0.1 Copyright\n',
+      [fakeFf]: 'ffmpeg version 8.0.1 Copyright\n',
+      [fakeFp]: 'ffprobe version 8.0.1 Copyright\n',
+    };
+    const hookFile = path.join(root, 'fake-ffmpeg-hook.mjs');
+    fs.writeFileSync(hookFile, `
+const BASE_URL = ${JSON.stringify(pathToFileURL(RUN_TESTS).href)};
+const FAKE = ${JSON.stringify(fakeOutputs)};
+export async function resolve(specifier, context, next) {
+  if (specifier === 'node:child_process' && !context.parentURL?.startsWith('data:')) {
+    const src = [
+      'import { createRequire } from "node:module";',
+      'const cp = createRequire(' + JSON.stringify(BASE_URL) + ')("node:child_process");',
+      'const FAKE = ' + JSON.stringify(FAKE) + ';',
+      'export const { spawn, exec, execFile, execSync, execFileSync, fork } = cp;',
+      'export function spawnSync(cmd, args, opts) {',
+      '  if (Object.hasOwn(FAKE, cmd)) return { status: 0, stdout: FAKE[cmd], stderr: "", error: null };',
+      '  return cp.spawnSync(cmd, args, opts);',
+      '}',
+      'export default cp;',
+    ].join('\\n');
+    return { url: 'data:text/javascript,' + encodeURIComponent(src), shortCircuit: true };
+  }
+  return next(specifier, context);
+}
+`);
+    const preload = '--import=data:text/javascript;base64,' + Buffer.from(
+      `import { register } from 'node:module'; register(${JSON.stringify(pathToFileURL(hookFile).href)});`,
+    ).toString('base64');
+    runFfmpegProbe = env => new Promise(resolve => {
+      const child = spawn(process.execPath, [preload, RUN_TESTS, '--root', root, '--require', 'ffmpeg', '--json'], {
+        cwd: REPO,
+        env: { ...process.env, GITHUB_ACTIONS: '', ...env },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', d => { stdout += d; });
+      child.stderr.on('data', d => { stderr += d; });
+      child.on('close', code => {
+        let json = null;
+        try { json = JSON.parse(stdout); } catch { /* 非 JSON */ }
+        resolve({ code, stdout, stderr, json });
+      });
+    });
+  }
+
+  // 1. 隔离 PATH（自带可用 ffmpeg / ffprobe 替身）+ 显式坏 FFPROBE：不依赖宿主 FFmpeg，必须走到 FFPROBE 分支并 exit 3
+  const badProbe = await runFfmpegProbe({ PATH: pathBinDir, Path: pathBinDir, FFMPEG: '', FFPROBE: missingProbe });
   assert.equal(badProbe.code, 3, `坏 FFPROBE 不应被忽略：${badProbe.stdout}`);
   assert.equal(badProbe.json.error.code, 'ENV_MISSING');
   assert.match(badProbe.json.error.message, /FFPROBE/);
 
-  // 2. POSIX 下用自定义路径的 FFMPEG / FFPROBE 替身，清空 PATH 仍可通过，且任一指向坏路径时失败
-  if (!WIN) {
-    const binDir = path.join(root, 'custom-bin');
-    fs.mkdirSync(binDir, { recursive: true });
-    const fakeFf = path.join(binDir, 'my-ffmpeg');
-    const fakeFp = path.join(binDir, 'my-ffprobe');
-    fs.writeFileSync(fakeFf, '#!/bin/sh\necho "ffmpeg version 8.0.1 Copyright"\n');
-    fs.writeFileSync(fakeFp, '#!/bin/sh\necho "ffprobe version 8.0.1 Copyright"\n');
-    fs.chmodSync(fakeFf, 0o755);
-    fs.chmodSync(fakeFp, 0o755);
-    const customOk = await runNode(RUN_TESTS, ['--root', root, '--require', 'ffmpeg', '--json'], {
-      env: { PATH: '', FFMPEG: fakeFf, FFPROBE: fakeFp },
-    });
-    assert.equal(customOk.code, 0, `双变量自定义 FFMPEG / FFPROBE 应不依赖 PATH 通过：${customOk.stderr}`);
-    const customBadFp = await runNode(RUN_TESTS, ['--root', root, '--require', 'ffmpeg', '--json'], {
-      env: { PATH: '', FFMPEG: fakeFf, FFPROBE: missingProbe },
-    });
-    assert.equal(customBadFp.code, 3);
-    assert.equal(customBadFp.json.error.code, 'ENV_MISSING');
-  }
+  // 2. 双变量自定义 FFMPEG / FFPROBE 替身，清空 PATH 仍可通过
+  const customOk = await runFfmpegProbe({ PATH: '', Path: '', FFMPEG: fakeFf, FFPROBE: fakeFp });
+  assert.equal(customOk.code, 0, `双变量自定义 FFMPEG / FFPROBE 应不依赖 PATH 通过：${customOk.stderr || customOk.stdout}`);
+
+  // 3. 清空 PATH + 可用 FFMPEG 替身 + 坏 FFPROBE：稳定报错提到 FFPROBE
+  const customBadFp = await runFfmpegProbe({ PATH: '', Path: '', FFMPEG: fakeFf, FFPROBE: missingProbe });
+  assert.equal(customBadFp.code, 3);
+  assert.equal(customBadFp.json.error.code, 'ENV_MISSING');
+  assert.match(customBadFp.json.error.message, /FFPROBE/);
+
+  // 4. 清空 PATH + 坏 FFMPEG + 可用 FFPROBE 替身：报错提到 FFMPEG
+  const customBadFf = await runFfmpegProbe({ PATH: '', Path: '', FFMPEG: missingFf, FFPROBE: fakeFp });
+  assert.equal(customBadFf.code, 3);
+  assert.equal(customBadFf.json.error.code, 'ENV_MISSING');
+  assert.match(customBadFf.json.error.message, /FFMPEG/);
+
+  // 5. 清空 PATH 且未设变量：明确报 PATH 里没有 ffmpeg
+  const noFfmpeg = await runFfmpegProbe({ PATH: '', Path: '', FFMPEG: '', FFPROBE: '' });
+  assert.equal(noFfmpeg.code, 3);
+  assert.equal(noFfmpeg.json.error.code, 'ENV_MISSING');
+  assert.match(noFfmpeg.json.error.message, /PATH 里没有 ffmpeg/);
 });

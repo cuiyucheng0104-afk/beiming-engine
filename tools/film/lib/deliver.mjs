@@ -13,6 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT } from './repo.mjs';
+import { resolveRenderer } from './spec.mjs';
 import { runQa } from './qa.mjs';
 import { ffmpegMetadataArgs, parseImplicitLabel, EXPLICIT } from '../../compliance/lib/aigc.mjs';
 
@@ -144,7 +145,7 @@ export function qaInputs({ film, runDir, width, height, filmEffective = null, re
   const dNoOverlay = film.route === 'd' && film.pathtrace?.overlay !== 'page';
   const hasPage = film.route !== 'b' && !dNoOverlay && fs.existsSync(path.join(film.pageDir, 'index.html'));
   const hasOff = film.route !== 'b' && film.route !== 'd' && fs.existsSync(path.join(film.dir, 'offscreen.mjs'));
-  const useOff = hasOff && (renderer === 'offscreen' || !hasPage || (renderer === null && film.backend === 'webgpu'));
+  const useOff = hasOff && (!hasPage || resolveRenderer(film, renderer) === 'offscreen');
   const active = hasPage || useOff;
   const ev = path.join(runDir, 'events.json');
   const texts = !active && film.route === 'd' ? path.join(runDir, 'work', 'texts.json') : null;

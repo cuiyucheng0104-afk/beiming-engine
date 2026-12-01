@@ -306,3 +306,99 @@ test('scan：显式传入不存在或非法的 --allowlist 时报错，默认无
     assert.throws(() => scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: 'no-such-allowlist.json' }), err => err.exitCode === 3);
   } finally { rm(dir); }
 });
+
+test('scanRepository：同进程当天重新暂存、提交或修改允许清单后缓存失效，未变化时仍复用缓存', { skip: !hasGit }, () => {
+  const token = j('gh', 'p_', 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5');
+  const cleanSameLen = 'x'.repeat(token.length);
+  const dir = mkRepo({ 'src/a.js': 'export const ok = 1;\n' });
+  try {
+    // 1) staged 模式：重新暂存同长度修复、新增暂存文件、提交清空暂存区都会让缓存失效
+    fs.writeFileSync(path.join(dir, 'src/a.js'), `const t = "${token}";\n`);
+    git(dir, ['add', '--', 'src/a.js']);
+
+    const s1 = scanRepository({ root: dir, staged: true, only: ['comp.secrets'], allowlistPath: null });
+    assert.deepEqual(s1.findings.map(f => f.file), ['src/a.js'], '首次暂存违规文件应命中');
+    const s1Again = scanRepository({ root: dir, staged: true, only: ['comp.secrets'], allowlistPath: null });
+    assert.strictEqual(s1, s1Again, '暂存区与允许清单未变化时应继续复用缓存');
+
+    fs.writeFileSync(path.join(dir, 'src/a.js'), `const t = "${cleanSameLen}";\n`);
+    git(dir, ['add', '--', 'src/a.js']);
+    const s2 = scanRepository({ root: dir, staged: true, only: ['comp.secrets'], allowlistPath: null });
+    assert.equal(s2.findings.length, 0, '重新暂存修复后的同长度内容后不能返回旧报告');
+
+    fs.writeFileSync(path.join(dir, 'src/b.js'), `const k = "${token}";\n`);
+    git(dir, ['add', '--', 'src/b.js']);
+    const s3 = scanRepository({ root: dir, staged: true, only: ['comp.secrets'], allowlistPath: null });
+    assert.deepEqual(s3.findings.map(f => f.file), ['src/b.js'], '新增暂存违规文件后应重新扫描');
+
+    git(dir, ['commit', '-q', '-m', 'commit staged files']);
+    const s4 = scanRepository({ root: dir, staged: true, only: ['comp.secrets'], allowlistPath: null });
+    assert.equal(s4.findings.length, 0, '提交后暂存区为空，不能继续返回旧暂存报告');
+
+    // 2) 允许清单修改（含同长度原地改写）、删除与默认清单新建都会让缓存失效
+    const allowFile = path.join(dir, 'allow.json');
+    const makeAllow = targetPath => JSON.stringify({
+      schemaVersion: 1,
+      entries: targetPath ? [{
+        rule: 'comp.secrets',
+        path: targetPath,
+        kind: 'false-positive',
+        reason: '测试同进程修改允许清单后刷新扫描结果',
+        owner: 'test',
+        added: '2026-11-01',
+      }] : [],
+    }, null, 2);
+
+    fs.writeFileSync(allowFile, makeAllow(null));
+    const a1 = scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: 'allow.json' });
+    assert.deepEqual(a1.findings.filter(f => f.blocking).map(f => f.file), ['src/b.js']);
+    assert.equal(a1.suppressed.length, 0);
+
+    fs.writeFileSync(allowFile, makeAllow('src/b.js'));
+    const a2 = scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: 'allow.json' });
+    assert.equal(a2.findings.filter(f => f.blocking).length, 0, '修改允许清单新增豁免后不能返回旧报告');
+    assert.equal(a2.suppressed.length, 1);
+
+    // 同长度原地改写（src/b.js -> src/c.js），不依赖 mtime 精度也能失效
+    fs.writeFileSync(allowFile, makeAllow('src/c.js'));
+    const a3 = scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: 'allow.json' });
+    assert.deepEqual(a3.findings.filter(f => f.blocking).map(f => f.file), ['src/b.js'], '同长度改写允许清单后缓存必须失效');
+    assert.equal(a3.suppressed.length, 0);
+
+    // 删除自定义允许清单后不能返回旧报告，应按不存在报错
+    fs.unlinkSync(allowFile);
+    assert.throws(
+      () => scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: 'allow.json' }),
+      err => err.exitCode === 3,
+      '删除自定义允许清单后不能继续返回旧缓存',
+    );
+
+    // staged 模式下仅改允许清单（暂存区不动）也必须失效
+    fs.writeFileSync(path.join(dir, 'src/a.js'), `const t = "${token}";\n`);
+    git(dir, ['add', '--', 'src/a.js']);
+    fs.writeFileSync(allowFile, makeAllow(null));
+    const sa1 = scanRepository({ root: dir, staged: true, only: ['comp.secrets'], allowlistPath: 'allow.json' });
+    assert.deepEqual(sa1.findings.filter(f => f.blocking).map(f => f.file), ['src/a.js']);
+    fs.writeFileSync(allowFile, makeAllow('src/a.js'));
+    const sa2 = scanRepository({ root: dir, staged: true, only: ['comp.secrets'], allowlistPath: 'allow.json' });
+    assert.equal(sa2.findings.filter(f => f.blocking).length, 0, '暂存区不变但允许清单变化时不能返回旧报告');
+    assert.equal(sa2.suppressed.length, 1);
+
+    // 默认允许清单从无到有创建后也必须失效
+    const d1 = scanRepository({ root: dir, only: ['comp.secrets'] });
+    assert.equal(d1.findings.filter(f => f.blocking).length, 2);
+    const defaultAllow = path.join(dir, 'tools/compliance/allowlist.json');
+    fs.mkdirSync(path.dirname(defaultAllow), { recursive: true });
+    fs.writeFileSync(defaultAllow, makeAllow('src/*.js'));
+    const d2 = scanRepository({ root: dir, only: ['comp.secrets'] });
+    assert.equal(d2.findings.filter(f => f.blocking).length, 0, '新建默认允许清单后不能返回旧报告');
+    assert.equal(d2.suppressed.length, 2);
+
+    // 3) 非 staged 模式：工作区原地同长度修改已跟踪文件后缓存也应失效
+    const w1 = scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: null });
+    assert.deepEqual(w1.findings.map(f => f.file).sort(), ['src/a.js', 'src/b.js']);
+    fs.writeFileSync(path.join(dir, 'src/b.js'), `const k = "${cleanSameLen}";\n`);
+    const w2 = scanRepository({ root: dir, only: ['comp.secrets'], allowlistPath: null });
+    assert.deepEqual(w2.findings.map(f => f.file), ['src/a.js'], '修改工作区已跟踪文件后不能返回旧报告');
+  } finally { rm(dir); }
+});

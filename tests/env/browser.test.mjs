@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromeArgs, rendererArgs, classifyRenderer, resolveAngle, headlessShell, browsersDir } from '../../tools/env/lib/browser.mjs';
-import { chromeArgs as gpuChromeArgs, platformDefaultAngle, validAngles } from '../../engine/render/lib/gpu.mjs';
+import { chromeArgs as gpuChromeArgs, platformDefaultAngle, resolveAngle as gpuResolveAngle, validAngles } from '../../engine/render/lib/gpu.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const SPEC = JSON.parse(fs.readFileSync(path.join(ROOT, 'tools/env/spec.json'), 'utf8'));
@@ -36,10 +36,18 @@ test('classifyRenderer：软件渲染、核显、独显', () => {
   assert.equal(k(null), 'unknown');
 });
 
-test('resolveAngle：平台默认与渲染器一致；大小写或拼写不对判为不合法（渲染器会悄悄落到默认后端）', () => {
+test('resolveAngle：直接复用渲染器解析逻辑（去空白转小写、平台默认与合法清单一致、拼错判不合法）', () => {
   assert.deepEqual([resolveAngle(SPEC, {}, 'darwin').angle, resolveAngle(SPEC, {}, 'win32').angle, resolveAngle(SPEC, {}, 'linux').angle], ['metal', 'vulkan', 'default']);
   assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: 'vulkan' }, 'win32').valid, true);
-  assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: 'Vulkan' }, 'win32').valid, false);
+  for (const raw of ['Vulkan', ' Vulkan ', '\tD3D11\n']) {
+    const env = { BEIMING_ANGLE: raw };
+    const got = resolveAngle(SPEC, env, 'win32');
+    const want = gpuResolveAngle(undefined, { platform: 'win32', env });
+    assert.equal(got.valid, true, `win32 上 BEIMING_ANGLE=${JSON.stringify(raw)} 应与渲染器一致判有效`);
+    assert.equal(got.angle, want.angle);
+    assert.equal(got.source, 'BEIMING_ANGLE');
+  }
+  assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: ' Vulkan ' }, 'darwin').valid, false);
   assert.equal(resolveAngle(SPEC, { BEIMING_ANGLE: 'vulcan' }, 'linux').valid, false);
 });
 

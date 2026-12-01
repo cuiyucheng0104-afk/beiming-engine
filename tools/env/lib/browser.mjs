@@ -3,7 +3,7 @@
 // 接口：
 //   browsersDir(env, platform)            Playwright 浏览器目录（尊重 PLAYWRIGHT_BROWSERS_PATH；=0 时在 playwright-core 包内）
 //   headlessShell({root, spec, env})      → {installed, dir, executable, revision, browserVersion, reason}
-//   resolveAngle(spec, env, platform)     → {angle, source, valid, allowed}；复用 engine/render/lib/gpu.mjs 的平台默认与校验表
+//   resolveAngle(spec, env, platform)     → {angle, source, valid, allowed}；直接复用 engine/render/lib/gpu.mjs 的解析与平台校验
 //   chromeArgs(angle)                     → 直接复用 engine/render/lib/gpu.mjs 的启动参数（与真实渲染同一份定义）
 //   rendererArgs(root, angle)             → Promise<{args, source}>：优先用 engine/render/page.mjs 导出的 chromeArgs，回退到 engine/render/lib/gpu.mjs
 //   probeGpu({root, angle, chrome, timeout})  → Promise<{ok, version, webgl2, renderer, vendor, maxTexture, shaderOk, args, argsSource, ms, error}>
@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { chromeArgs, platformDefaultAngle, validAngles } from '../../../engine/render/lib/gpu.mjs';
+import { chromeArgs, resolveAngle as resolveGpuAngle, validAngles } from '../../../engine/render/lib/gpu.mjs';
 import { run, which } from './proc.mjs';
 
 export { chromeArgs };
@@ -46,11 +46,14 @@ export function headlessShell({ root, spec, env = process.env, platform = proces
 }
 
 export function resolveAngle(spec, env = process.env, platform = process.platform) {
-  const raw = env.BEIMING_ANGLE;
-  const hasRaw = raw !== undefined && raw !== null && String(raw).trim() !== '';
-  const angle = hasRaw ? String(raw) : platformDefaultAngle(platform);
   const allowed = [...validAngles(platform)];
-  return { angle, source: hasRaw ? 'BEIMING_ANGLE' : '平台默认', valid: allowed.includes(angle), allowed };
+  try {
+    const { angle, source } = resolveGpuAngle(undefined, { platform, env });
+    return { angle, source: source === 'platform-default' ? '平台默认' : source, valid: true, allowed };
+  } catch (e) {
+    if (e?.code !== 'usage.angle') throw e;
+    return { angle: String(env.BEIMING_ANGLE ?? '').trim(), source: 'BEIMING_ANGLE', valid: false, allowed };
+  }
 }
 
 // 渲染器自己的启动参数：优先用 engine/render/page.mjs 导出的 chromeArgs，加载失败时直接复用 engine/render/lib/gpu.mjs

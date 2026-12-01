@@ -3,12 +3,14 @@
 //   listFiles(root, { staged }) → { files: [相对路径（正斜杠）], source: 'git'|'git-index'|'walk' }
 //     默认取 git 已跟踪文件（git ls-files -z）；staged 时只取暂存区里新增或改动的文件；
 //     不是 git 仓库时退回目录遍历（跳过 .git、node_modules、out、.venv、__pycache__）。
-//   readEntry(root, rel, { staged }) → { text|null, binary, size, skipped? }：二进制或过大文件 text 为 null。
+//   readEntry(root, rel, { staged, stagedList, stagedStamp }) → { text|null, binary, size, skipped? }：二进制或过大文件 text 为 null。
+//   repoStamp(root, { staged }) → 仓库或暂存区当前状态的摘要串（用于扫描结果缓存失效），无法取状态时返回 null。
 //   zoneOf(rel) → 'archive'（cases/source、cases/vendor：历史归档与第三方快照，只报告不阻塞）| 'tree'
 //   gitLines(root, args) → 字符串数组：给历史邮箱检查等少量只读 git 查询用。
 // 路径一律用正斜杠的仓库相对路径，Windows 与 macOS / Linux 输出一致。
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -75,24 +77,156 @@ function looksBinary(buf) {
 
 // 暂存区内容用 git cat-file --batch 按需批量取回，避免逐文件起进程；分批读取时补载未缓存文件，并在索引变化时刷新。
 const stagedCache = new Map();
+function findGitIndex(root) {
+  let cur = path.resolve(root);
+  while (true) {
+    const dotGit = path.join(cur, '.git');
+    try {
+      const st = fs.statSync(dotGit);
+      if (st.isDirectory()) return path.join(dotGit, 'index');
+      if (st.isFile()) {
+        const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+        if (m) return path.resolve(cur, m[1].trim(), 'index');
+      }
+    } catch { /* 继续向上找 .git */ }
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+function indexTailDigest(indexFile, size) {
+  if (size < 32) {
+    return createHash('sha256').update(fs.readFileSync(indexFile)).digest('hex');
+  }
+  const tail = Buffer.alloc(32);
+  const fd = fs.openSync(indexFile, 'r');
+  try {
+    fs.readSync(fd, tail, 0, 32, size - 32);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (tail.subarray(12).every(b => b === 0)) {
+    return createHash('sha256').update(fs.readFileSync(indexFile)).digest('hex');
+  }
+  return tail.toString('hex');
+}
 function indexStamp(root) {
   try {
-    const dotGit = path.join(root, '.git');
-    const st = fs.statSync(dotGit);
-    let indexFile = null;
-    if (st.isDirectory()) indexFile = path.join(dotGit, 'index');
-    else if (st.isFile()) {
-      const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, 'utf8'));
-      if (m) indexFile = path.resolve(root, m[1].trim(), 'index');
-    }
+    const indexFile = findGitIndex(root);
     if (!indexFile) return '';
-    const ist = fs.statSync(indexFile);
-    return `${ist.ino}:${ist.size}:${ist.mtimeMs}:${ist.ctimeMs}`;
+    let ist;
+    try { ist = fs.statSync(indexFile); } catch (e) {
+      return e && e.code === 'ENOENT' ? 'missing' : '';
+    }
+    return `file:${ist.ino}:${ist.size}:${ist.mtimeMs}:${ist.ctimeMs}:${indexTailDigest(indexFile, ist.size)}`;
   } catch { return ''; }
 }
-function loadStaged(root, rel, stagedList) {
+function fileDigest(abs) {
+  try {
+    const st = fs.lstatSync(abs);
+    if (st.isSymbolicLink()) return `symlink:${fs.readlinkSync(abs)}`;
+    if (!st.isFile()) return `other:${st.mode}`;
+    if (st.size > MAX_TEXT_BYTES) return `large:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+    const buf = fs.readFileSync(abs);
+    return `file:${buf.length}:${createHash('sha256').update(buf).digest('hex')}`;
+  } catch (e) {
+    return `missing:${e?.code || 'err'}`;
+  }
+}
+function nthSpaceRest(line, n) {
+  let idx = -1;
+  for (let i = 0; i < n; i++) {
+    idx = line.indexOf(' ', idx + 1);
+    if (idx < 0) return null;
+  }
+  return line.slice(idx + 1);
+}
+function walkStamp(root) {
+  try {
+    const files = walk(root).sort();
+    const hash = createHash('sha256');
+    let readBudget = 1024 * 1024;
+    for (const rel of files) {
+      const abs = path.join(root, rel);
+      hash.update(rel);
+      hash.update('\0');
+      try {
+        const st = fs.lstatSync(abs);
+        if (st.isFile() && st.size <= readBudget) {
+          const buf = fs.readFileSync(abs);
+          readBudget -= buf.length;
+          hash.update(`f:${buf.length}:`);
+          hash.update(buf);
+        } else {
+          hash.update(`s:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`);
+        }
+      } catch (e) {
+        hash.update(`m:${e?.code || 'err'}`);
+      }
+      hash.update('\0');
+    }
+    return `walk:${hash.digest('hex')}`;
+  } catch {
+    return null;
+  }
+}
+export function repoStamp(root, { staged = false } = {}) {
+  try {
+    if (!fs.statSync(root).isDirectory()) return null;
+  } catch { return null; }
+  if (staged) {
+    const r = spawnSync(
+      'git',
+      ['--no-optional-locks', '-C', root, 'diff', '--cached', '--raw', '-z', '--no-abbrev', '--diff-filter=ACMR'],
+      { maxBuffer: 64 * 1024 * 1024 },
+    );
+    if (r.error || r.status !== 0) return null;
+    return `staged:${createHash('sha256').update(r.stdout).digest('hex')}`;
+  }
+  const r = spawnSync(
+    'git',
+    ['--no-optional-locks', '-C', root, 'status', '--porcelain=v2', '--branch', '-z', '-uno'],
+    { maxBuffer: 64 * 1024 * 1024 },
+  );
+  if (!r.error && r.status === 0) {
+    const hash = createHash('sha256');
+    hash.update(r.stdout);
+    let baseDir = root;
+    if (!fs.existsSync(path.join(root, '.git'))) {
+      const top = spawnSync('git', ['--no-optional-locks', '-C', root, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' });
+      if (!top.error && top.status === 0 && top.stdout.trim()) baseDir = top.stdout.trim();
+    }
+    const records = r.stdout.toString('utf8').split('\0');
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      if (!rec || rec.startsWith('# ')) continue;
+      let rel = null;
+      let worktreeDirty = false;
+      if (rec.startsWith('1 ')) {
+        worktreeDirty = rec[3] !== '.';
+        rel = nthSpaceRest(rec, 8);
+      } else if (rec.startsWith('2 ')) {
+        worktreeDirty = rec[3] !== '.';
+        rel = nthSpaceRest(rec, 9);
+        i++;
+      } else if (rec.startsWith('u ')) {
+        worktreeDirty = true;
+        rel = nthSpaceRest(rec, 10);
+      }
+      if (worktreeDirty && rel) {
+        hash.update('\0wt:');
+        hash.update(rel);
+        hash.update('\0');
+        hash.update(fileDigest(path.join(baseDir, rel)));
+      }
+    }
+    return `git:${hash.digest('hex')}`;
+  }
+  return walkStamp(root);
+}
+function loadStaged(root, rel, stagedList, stagedStamp) {
   const key = path.resolve(root);
-  const stamp = indexStamp(key);
+  const stamp = stagedStamp ? `staged:${stagedStamp}` : `index:${indexStamp(key)}`;
   let entry = stagedCache.get(key);
   if (!entry || entry.stamp !== stamp) {
     entry = { stamp, map: new Map() };
@@ -125,11 +259,11 @@ function loadStaged(root, rel, stagedList) {
   return map.get(rel);
 }
 
-export function readEntry(root, rel, { staged = false, stagedList = null } = {}) {
+export function readEntry(root, rel, { staged = false, stagedList = null, stagedStamp = null } = {}) {
   const ext = path.extname(rel).toLowerCase();
   let buf;
   if (staged) {
-    buf = loadStaged(root, rel, stagedList);
+    buf = loadStaged(root, rel, stagedList, stagedStamp);
     if (buf == null) return { text: null, binary: false, size: 0, skipped: 'missing' };
   } else {
     const abs = path.join(root, rel);

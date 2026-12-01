@@ -12,7 +12,7 @@ import { RUN_ID_RE, createRunDir, acquireLock, setLatest, readLatest, listRuns }
 import { Legacy } from '../../tools/film/lib/legacy.mjs';
 import * as cache from '../../tools/film/lib/cache.mjs';
 import { resolveProfile, framesAt, BUILTIN } from '../../tools/film/lib/profiles.mjs';
-import { parseFilm, shotsAt, cutsOf, normalizeRoute } from '../../tools/film/lib/spec.mjs';
+import { parseFilm, shotsAt, cutsOf, normalizeRoute, resolveRenderer } from '../../tools/film/lib/spec.mjs';
 import { gateStatus as rawGateStatus, assertFinalAllowed as rawAssertFinalAllowed, passes, reviewProblems, buildRecord, writeRecord, recordWaivers, sourceOf, timingSnapshot, filmView, useBuiltinReviewLib } from '../../tools/film/lib/gates.mjs';
 import { imageSize, encoderInfo, clickTrack, timecode, framemd5 } from '../../tools/film/lib/media.mjs';
 import { rerunCommand } from '../../tools/film/lib/session.mjs';
@@ -716,4 +716,27 @@ test('交付档位：broadcast-1080p25 容差为 0.5 且读取 profiles.json 的
   assert.equal(overridden.lufs, -16);
   assert.equal(overridden.lufsTol, 0.25);
   assert.equal(overridden.truePeak, -1.5);
+});
+
+test('渲染后端选择（resolveRenderer）：A/C 按 backend=webgpu 默认 offscreen，显式 --renderer 优先；B/D 固定 native/pathtrace；与 preflightNeeds 同口径', async () => {
+  assert.equal(resolveRenderer({ route: 'a', backend: 'webgpu' }), 'offscreen');
+  assert.equal(resolveRenderer({ route: 'c', backend: 'webgpu' }), 'offscreen');
+  assert.equal(resolveRenderer({ route: 'c', backend: 'webgpu' }, null), 'offscreen');
+  assert.equal(resolveRenderer({ route: 'a', backend: 'webgpu' }, 'page'), 'page');
+  assert.equal(resolveRenderer({ route: 'c', backend: 'webgpu' }, 'page'), 'page');
+  assert.equal(resolveRenderer({ route: 'a', backend: 'three' }), 'page');
+  assert.equal(resolveRenderer({ route: 'c', backend: 'canvas' }), 'page');
+  assert.equal(resolveRenderer({ route: 'a', backend: 'three' }, 'offscreen'), 'offscreen');
+  assert.equal(resolveRenderer({ route: 'c', backend: 'canvas' }, 'offscreen'), 'offscreen');
+  assert.equal(resolveRenderer({ route: 'b', backend: 'webgpu' }), 'native');
+  assert.equal(resolveRenderer({ route: 'b', backend: 'native' }, 'offscreen'), 'native');
+  assert.equal(resolveRenderer({ route: 'd', backend: 'webgpu' }), 'pathtrace');
+  assert.equal(resolveRenderer({ route: 'd', backend: 'pathtrace' }, 'offscreen'), 'pathtrace');
+
+  const { preflightNeeds } = await import('../../tools/film/lib/session.mjs');
+  const mk = (backend, renderer) => ({ kind: 'build', audio: { mode: 'none' }, film: { route: 'c', backend, cuecheck: null }, opts: { renderer } });
+  assert.ok(!preflightNeeds(mk('webgpu', undefined)).includes('browser'), 'webgpu 默认离屏不需要 browser');
+  assert.ok(preflightNeeds(mk('webgpu', 'page')).includes('browser'), 'webgpu 显式 --renderer page 需要 browser');
+  assert.ok(preflightNeeds(mk('canvas', undefined)).includes('browser'), 'canvas 默认页面需要 browser');
+  assert.ok(!preflightNeeds(mk('canvas', 'offscreen')).includes('browser'), 'canvas 显式 --renderer offscreen 不需要 browser');
 });
