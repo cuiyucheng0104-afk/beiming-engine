@@ -155,6 +155,11 @@ fn svm_node_mix_color(use_clamp: bool, use_clamp_result: bool, fac: f32, a: vec3
   return r;
 }
 
+// MixRGB 节点：系数总夹，use_clamp 夹结果。保留这个名字与参数表，旧节点图编出的代码与之前逐字节相同（字节数有上限）
+fn svm_node_mix_blend(use_clamp: bool, fac: f32, col1: vec3f, col2: vec3f) -> vec3f {
+  return svm_node_mix_color(true, use_clamp, fac, col1, col2);
+}
+
 // kernel/svm/mix.h: svm_node_mix_float（新版 Mix 的浮点）。式子是 a·(1 − t) + b·t，与颜色那支的 a + t·(b − a) 舍入不同
 fn svm_node_mix_float(use_clamp: bool, fac: f32, a: f32, b: f32) -> f32 {
   let t = select(fac, min(max(fac, 0.0), 1.0), use_clamp);

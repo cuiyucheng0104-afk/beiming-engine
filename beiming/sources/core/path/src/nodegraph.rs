@@ -596,7 +596,7 @@ pub(crate) mod tests {
         let want = "\
 let v0 = svm_ao(sd, (*sd).N, 0.03, 8u, false);
 let v1 = svm_node_map_range(2u, true, v0, 0.52, 0.9, 0.0, 1.0);
-let v2 = svm_node_mix_color(true, false, v1, vec3f(0.004, 0.004, 0.005), vec3f(0.7, 0.1, 0.1));
+let v2 = svm_node_mix_blend(false, v1, vec3f(0.004, 0.004, 0.005), vec3f(0.7, 0.1, 0.1));
 let v3 = svm_node_map_range(0u, true, v1, 0.0, 1.0, 0.0, 1.0);
 let v4 = svm_bevel(sd, 0.0035, 4u);
 let v5 = svm_node_map_range(0u, true, v1, 0.0, 1.0, 0.65, 0.4);
@@ -630,7 +630,7 @@ o.roughness = min(max(v5, 0.0), 1.0);
             "outputs": { "baseColor": { "node": "m", "output": "value" }, "roughness": { "node": "c", "output": "color" } }
         });
         let want = "\
-let v0 = svm_node_mix_color(true, true, 0.25, vec3f(0.0, 0.0, 0.0), vec3f(1.0, 1.0, 1.0));
+let v0 = svm_node_mix_blend(true, 0.25, vec3f(0.0, 0.0, 0.0), vec3f(1.0, 1.0, 1.0));
 let v1 = svm_node_math(36u, false, svm_convert_color_to_float(v0), (-2.0), 1e-5);
 o.base_color = max(vec3f(v1), vec3f(0.0));
 o.roughness = min(max(svm_convert_color_to_float(v0), 0.0), 1.0);
@@ -915,6 +915,43 @@ o.roughness = min(max(v12, 0.0), 1.0);
         assert!(msg.contains("材质 paint") && msg.contains(&format!("不超过 {bytes} 字节")), "{msg}");
         // 实际工程那样的材质（颗粒凹凸）离字节上限有几十倍的余量
         assert!(build(&grainy()).unwrap().len() * 30 < bytes);
+    }
+
+    /// 旧图在主干上能编、离字节上限很近：220 个节点，108 个 MixRGB 的颜色两两相加成一棵树，接到凹凸的高度上（各求三遍）。
+    fn near_limit_mixrgb_bump() -> Value {
+        let co = json!({ "node": "co", "output": "object" });
+        let mut g = vec![
+            json!({ "id": "co", "type": "texture_coordinate", "inputs": {} }),
+            json!({ "id": "len", "type": "vector_math", "operation": "length", "inputs": { "a": co, "b": [0.0, 0.0, 0.0] } }),
+        ];
+        let mut level: Vec<String> = (0..108).map(|k| {
+            g.push(json!({ "id": format!("m{k}"), "type": "mix", "blend": "mix", "clamp": k % 2 == 0,
+                           "inputs": { "fac": { "node": "len", "output": "value" }, "color1": [0.12345, 0.76543, 0.31416], "color2": [0.2718282, 0.5772157, 0.6180340 + k as f64] } }));
+            format!("m{k}")
+        }).collect();
+        let mut adds = 0;
+        while level.len() > 1 {
+            level = level.chunks(2).map(|p| {
+                let out = |id: &String| json!({ "node": id, "output": if id.starts_with('m') { "color" } else { "value" } });
+                let b = p.get(1).map_or(json!(0.0), out);
+                g.push(json!({ "id": format!("a{adds}"), "type": "math", "operation": "add", "clamp": false, "inputs": { "a": out(&p[0]), "b": b, "c": 0.0 } }));
+                adds += 1;
+                format!("a{}", adds - 1)
+            }).collect();
+        }
+        g.push(json!({ "id": "b", "type": "bump", "invert": false, "inputs": { "strength": 1.0, "distance": 0.1, "filterWidth": 0.1, "height": { "node": level[0], "output": "value" } } }));
+        json!({ "nodes": g, "outputs": { "normal": { "node": "b", "output": "normal" } } })
+    }
+
+    /// 已有节点编出的代码不能比主干长：主干上编得过的旧图，在这里也要编得过、字节数不变（主干实测 MAIN_BYTES）。
+    /// 旧节点的调用格式改了（哪怕只多几个字节），接近上限的旧包就会在渲染前报超限。
+    #[test]
+    fn old_graphs_compile_to_no_more_bytes_than_on_main() {
+        const MAIN_BYTES: usize = 64862;
+        let g = near_limit_mixrgb_bump();
+        assert_eq!(g["nodes"].as_array().unwrap().len(), 220);
+        let body = build(&g).unwrap();
+        assert!(body.len() <= MAIN_BYTES, "旧图编出 {} 字节，主干是 {MAIN_BYTES}：旧节点的 emit 要与主干逐字节相同，新写法用转发函数", body.len());
     }
 
     #[test]

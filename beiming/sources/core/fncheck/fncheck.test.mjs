@@ -635,9 +635,9 @@ test('端到端：材质节点的数学故意改错一项，报出是哪个函�
     // 平滑阶梯少乘一个 t：只有它不合格
     ['return (3.0 - 2.0 * t) * (t * t);', 'return (3.0 - 2.0 * t) * t;', ['svm_map_range_smoothstep'], 5, 1],
     // 混合的两个颜色对调
-    ['return col1 + t * (col2 - col1);', 'return col2 + t * (col1 - col2);', ['svm_node_mix_rgb', 'svm_node_mix_rgb_clamped', 'svm_node_mix_color', 'svm_node_mix_color_clamped'], 7, 3],
+    ['return col1 + t * (col2 - col1);', 'return col2 + t * (col1 - col2);', ['svm_node_mix_blend', 'svm_node_mix_blend_clamped', 'svm_node_mix_color', 'svm_node_mix_color_clamped'], 7, 3],
     // 颜色混合的系数不夹：MixRGB（总夹系数）与勾了夹系数的新版颜色混合不合格，不夹的那一项不动
-    ['let t = select(fac, min(max(fac, 0.0), 1.0), use_clamp);\n  let r = svm_mix_blend(t, a, b);', 'let t = fac;\n  let r = svm_mix_blend(t, a, b);', ['svm_node_mix_rgb', 'svm_node_mix_rgb_clamped', 'svm_node_mix_color_clamped'], 7, 3],
+    ['let t = select(fac, min(max(fac, 0.0), 1.0), use_clamp);\n  let r = svm_mix_blend(t, a, b);', 'let t = fac;\n  let r = svm_mix_blend(t, a, b);', ['svm_node_mix_blend', 'svm_node_mix_blend_clamped', 'svm_node_mix_color_clamped'], 7, 3],
     // 浮点混合的两个系数对调；向量混合的系数不夹
     ['return a * (1.0 - t) + b * t;', 'return a * t + b * (1.0 - t);', ['svm_node_mix_float', 'svm_node_mix_float_clamped'], 3, 1],
     ['let t = select(fac, min(max(fac, 0.0), 1.0), use_clamp);\n  return a * (vec3f(1.0) - t) + b * t;', 'let t = fac;\n  return a * (vec3f(1.0) - t) + b * t;', ['svm_node_mix_vector_clamped'], 7, 3],

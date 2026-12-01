@@ -989,9 +989,9 @@ FUNCTIONS.push(
   svm('svm_map_range_smootherstep', RANGE, 1, 4 * 8 * ULP1, { wgsl: 'svm_map_range', call: a => `svm_map_range(3u, ${a.join(', ')})`, gen: rangeGen }),
   svm('svm_node_map_range_clamped', RANGE, 1, 4 * 64 * ULP1, { wgsl: 'svm_node_map_range', call: a => `svm_node_map_range(0u, true, ${a.join(', ')})`, gen: rangeGen }),
   // 系数取到 0 到 1 之外：节点先把它夹回去。a + t·(b − a) 同样可能合成 FMA，量级 2
-  // 旧版 MixRGB 与新版 Mix 的颜色调同一个函数：MixRGB 总夹系数，夹取那个开关夹结果；新版两个开关各管一样
-  svm('svm_node_mix_rgb', MIX, 3, 4 * 2 * ULP1, { wgsl: 'svm_node_mix_color', call: a => `svm_node_mix_color(true, false, ${a.join(', ')})` }),
-  svm('svm_node_mix_rgb_clamped', MIX, 3, 4 * 2 * ULP1, { wgsl: 'svm_node_mix_color', call: a => `svm_node_mix_color(true, true, ${a.join(', ')})` }),
+  // 旧版 MixRGB（svm_node_mix_blend，转发）与新版 Mix 的颜色调同一个函数：MixRGB 总夹系数，夹取那个开关夹结果；新版两个开关各管一样
+  svm('svm_node_mix_blend', MIX, 3, 4 * 2 * ULP1, { call: a => `svm_node_mix_blend(false, ${a.join(', ')})` }),
+  svm('svm_node_mix_blend_clamped', MIX, 3, 4 * 2 * ULP1, { wgsl: 'svm_node_mix_blend', call: a => `svm_node_mix_blend(true, ${a.join(', ')})` }),
   svm('svm_node_mix_color', MIX, 3, 4 * 2 * ULP1, { call: a => `svm_node_mix_color(false, false, ${a.join(', ')})` }),
   svm('svm_node_mix_color_clamped', MIX, 3, 4 * 2 * ULP1, { wgsl: 'svm_node_mix_color', call: a => `svm_node_mix_color(true, true, ${a.join(', ')})` }),
   // 新版 Mix 的浮点与向量：a·(1 − t) + b·t，系数到 1.5、两头到 2，乘积到 3，后一步的加法可能合成 FMA，量级 4

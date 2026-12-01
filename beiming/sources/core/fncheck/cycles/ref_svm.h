@@ -305,8 +305,8 @@ static const Entry svm_table[] = {
     {"svm_map_range_smoothstep", 5, 1, [](const float *i, float *o) { o[0] = ref_map_range(NODE_MAP_RANGE_SMOOTHSTEP, i); }},
     {"svm_map_range_smootherstep", 5, 1, [](const float *i, float *o) { o[0] = ref_map_range(NODE_MAP_RANGE_SMOOTHERSTEP, i); }},
     {"svm_node_map_range_clamped", 5, 1, [](const float *i, float *o) { o[0] = ref_clamp(NODE_CLAMP_RANGE, ref_map_range(NODE_MAP_RANGE_LINEAR, i), i[3], i[4]); }},
-    {"svm_node_mix_rgb", 7, 3, [](const float *i, float *o) { put3(o, svm_mix_clamped_factor(NODE_MIX_BLEND, i[0], get3(i + 1), get3(i + 4))); }},
-    {"svm_node_mix_rgb_clamped", 7, 3, [](const float *i, float *o) {
+    {"svm_node_mix_blend", 7, 3, [](const float *i, float *o) { put3(o, svm_mix_clamped_factor(NODE_MIX_BLEND, i[0], get3(i + 1), get3(i + 4))); }},
+    {"svm_node_mix_blend_clamped", 7, 3, [](const float *i, float *o) {
        put3(o, svm_mix(NODE_MIX_CLAMP, 0.0f, svm_mix_clamped_factor(NODE_MIX_BLEND, i[0], get3(i + 1), get3(i + 4)), zero_float3()));
      }},
     {"svm_node_mix_color", 7, 3, [](const float *i, float *o) { put3(o, ref_mix_color(i, false, false)); }},

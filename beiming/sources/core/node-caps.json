@@ -45,7 +45,7 @@
     "mix": {
       "blender": "ShaderNodeMixRGB",
       "status": "supported",
-      "source": "kernel/svm/mix.h svm_node_mix（color_util.h svm_mix_clamped_factor、svm_mix_blend，系数总夹），勾了夹取再过 svm_mix_clamp（scene/shader_nodes.cpp MixNode::compile）；与 mix_color 共用一个节点函数",
+      "source": "kernel/svm/mix.h svm_node_mix（color_util.h svm_mix_clamped_factor、svm_mix_blend，系数总夹），勾了夹取再过 svm_mix_clamp（scene/shader_nodes.cpp MixNode::compile）；svm_node_mix_blend 原样转发给与 mix_color 共用的 svm_node_mix_color",
       "options": {
         "blend": {
           "enum": { "mix": 0 },
@@ -54,7 +54,7 @@
         "clamp": { "bool": [false, true] }
       },
       "inputs": { "fac": "float", "color1": "color", "color2": "color" },
-      "outputs": { "color": { "type": "color", "emit": "svm_node_mix_color(true, {clamp}, {fac}, {color1}, {color2})" } }
+      "outputs": { "color": { "type": "color", "emit": "svm_node_mix_blend({clamp}, {fac}, {color1}, {color2})" } }
     },
     "mix_float": {
       "blender": "ShaderNodeMix",

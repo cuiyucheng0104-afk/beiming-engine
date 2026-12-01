@@ -336,6 +336,24 @@ test('经节点组直通到常数的法线照实写出，不悄悄换成着色�
     outputs: { normal: { node: 'Principled Normal#constant', output: 'vector' } } });
 });
 
+test('Mix 换了数据类型：停用插口上留着的连线照 Cycles 跳过，不报错也不写进图', { skip: NO_PY }, () => {
+  const r = python(`(lambda: (
+    b := bsdf(), cam := Node('ShaderNodeCameraData', 'cam'), mx := Node('ShaderNodeMix', 'sw', data_type='FLOAT'),
+    [setattr(s, 'enabled', False) for s in [*mx.inputs, *mx.outputs] if not s.identifier.endswith('_Float')],
+    link(cam, 'View Distance', mx, 'A_Color'), link(mx, 'Result_Float', b, 'Roughness'), link(mx, 'Result_Color', b, 'Base Color'),
+    run('m', b))[-1])()`);
+  assert.deepEqual(r.graph, { nodes: [{ id: 'sw', type: 'mix_float', clampFactor: true, inputs: { factor: 0.5, a: 0.5, b: 0.5 } }],
+    outputs: { roughness: { node: 'sw', output: 'result' } } });
+  // 底色上留着的连线来自停用的输出口：当作没接线，不进 params（导出器照常取插口自己的常数）
+  assert.deepEqual(r.params, {});
+  // 停用、却是能力表要的输入（长度运算用不到的第二个向量）：连线跳过，照样写插口上的常数
+  const v = python(`(lambda: (
+    b := bsdf(), cam := Node('ShaderNodeCameraData', 'cam'), vm := Node('ShaderNodeVectorMath', 'len', operation='LENGTH'),
+    setattr(vm.inputs['Vector_001'], 'enabled', False), link(cam, 'View Distance', vm, 'Vector_001'), link(vm, 'Value', b, 'Roughness'),
+    run('m', b))[-1])()`);
+  assert.deepEqual(v.graph?.nodes, [{ id: 'len', type: 'vector_math', operation: 'length', inputs: { a: [0, 0, 0], b: [0, 0, 0] } }]);
+});
+
 test('不支持的情形导出时就报带错误码的错，写明材质与节点', { skip: NO_PY }, () => {
   const cases = python('{name: f() for name, f in CASES.items()}', `CASES = {
     'unknown': lambda: (b := bsdf(), n := Node('ShaderNodeMix', 'newmix', data_type='ROTATION'), link(n, 'Result_Rotation', b, 'Roughness'), run('m', b))[-1],

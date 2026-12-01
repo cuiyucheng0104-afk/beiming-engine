@@ -164,9 +164,10 @@ def build_graph(material, shader, caps, scales=(1.0,)):
     def source(socket, path, keep=False):
         """输入插口的来源。没接线时取这个插口的常数（类型是这个插口的）；keep 时（转接点、静音直通的那个输入）
         交回 DANGLING，由下游第一个真正的输入当作自己没接线（Blender 展开节点树时删掉这条悬空的连线）"""
-        if not socket.is_linked:
+        # 从停用的输出口（例如 Mix 换了数据类型后留下的）接来的连线，Cycles 同步时跳过（blender/shader.cpp 加连线时查 is_available）
+        links = [l for l in socket.links if getattr(l.from_socket, 'enabled', True)] if socket.is_linked else []
+        if not links:
             return DANGLING if keep else ('const', _constant(socket), socket_type(socket, path))
-        links = list(socket.links)
         if len(links) != 1 or not links[0].is_valid or links[0].is_muted:
             fail('unsupported', f'{socket.name} 的连线无效或被静音', node_id(path, socket.node))
         r = output(links[0].from_node, links[0].from_socket, path)
@@ -262,6 +263,12 @@ def build_graph(material, shader, caps, scales=(1.0,)):
         mapping = INPUTS[ntype]
         for socket in node.inputs:
             name = mapping.get(socket.identifier)
+            if not getattr(socket, 'enabled', True):
+                # 停用的输入口（Mix 别的数据类型那几组、向量数学用不到的那个）：上面留着的连线 Cycles 同步时跳过
+                # （blender/shader.cpp 加连线时查 is_available），能力表要的输入照样取插口上的常数
+                if name is not None:
+                    inputs[name] = at(('const', _constant(socket), socket_type(socket, path)), input_type(entry['inputs'][name]))[1]
+                continue
             only = name and not isinstance(entry['inputs'][name], str) and f'核心只收常数：{entry["inputs"][name]["constantOnly"]}'
             if socket.is_linked and (name is None or only):
                 # 能力表外的输入没接线时不影响已支持的输出，接了线就写不出
