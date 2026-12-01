@@ -80,6 +80,90 @@ export function processRecordAlive({ pid, group = false, startMark = null } = {}
   return !(mark !== null && startMark && mark !== startMark);
 }
 
+// ---- 误杀误删的硬性防护：所有发信号、所有删除都只经下面两个入口，结构测试守着没有绕过它们的调用 ----
+
+// 本进程亲手起、登记过的进程（POSIX 上是独立进程组，组号即首领进程号）。只有登记过的才发得了信号。
+const ownedProcesses = new Set();
+export function registerOwnedProcess(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) throw codedError('jobs.signal-refused', `拒绝登记进程号 ${pid}。`);
+  ownedProcesses.add(pid);
+}
+export function forgetOwnedProcess(pid) {
+  ownedProcesses.delete(pid);
+}
+
+let ownGroup;
+// 本进程所在的进程组号：Linux 读 /proc/self/stat，macOS 等用 ps；Windows 没有进程组。拿不到交回 null。
+function ownProcessGroup() {
+  if (ownGroup !== undefined) return ownGroup;
+  ownGroup = null;
+  try {
+    if (process.platform === 'linux') {
+      const stat = fs.readFileSync('/proc/self/stat', 'utf8');
+      ownGroup = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]);
+    } else if (process.platform !== 'win32') {
+      const probe = spawnSync('ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8', timeout: 10_000 });
+      if (probe.status === 0) ownGroup = Number(probe.stdout.trim());
+    }
+  } catch {}
+  if (!Number.isSafeInteger(ownGroup) || ownGroup < 1) ownGroup = null;
+  return ownGroup;
+}
+
+// 发信号的唯一入口。target 是登记过的进程号；group 时对整组发（POSIX）。拒绝：0、1、负数与非整数，没登记过的，
+// 本进程自己、本进程所在的组（拿不到本进程的组号时也拒绝）。Windows 上整棵树用 taskkill /T，同样只对登记过的进程号。
+export function signalOwnedProcess(target, signal, { group = false } = {}) {
+  const refuse = reason => { throw codedError('jobs.signal-refused', `拒绝向 ${target} 发信号：${reason}。`); };
+  if (!Number.isSafeInteger(target) || target <= 1) refuse('进程号无效');
+  if (target === process.pid) refuse('是本进程自己');
+  if (!ownedProcesses.has(target)) refuse('不是本进程亲手起并登记过的进程');
+  if (process.platform === 'win32') {
+    if (group) {
+      const killed = spawnSync('taskkill', ['/PID', String(target), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 10_000 });
+      return !killed.error && killed.status === 0;
+    }
+    process.kill(target, signal);
+    return true;
+  }
+  if (group) {
+    const own = ownProcessGroup();
+    if (own === null) refuse('拿不到本进程所在的进程组号，无法确认目标不是自己的组');
+    if (own === target) refuse('是本进程所在的进程组');
+    process.kill(-target, signal);
+    return true;
+  }
+  process.kill(target, signal);
+  return true;
+}
+
+// 删除的唯一入口：target 解析真实路径后必须严格在 boundary（解析真实路径）之内，否则拒绝并报错。
+// kind：'tree' 递归删目录或文件，'empty-dir' 只删空目录，'file' 删单个文件。目标的上一级已不在时什么也不做。
+export function removeInside(boundary, target, kind) {
+  if (!['tree', 'empty-dir', 'file'].includes(kind)) throw new TypeError('删除方式无效。');
+  let root;
+  try {
+    root = fs.realpathSync(boundary);
+  } catch (error) {
+    if (error.code === 'ENOENT') return; // 边界目录都不在，里面没有东西可删
+    throw error;
+  }
+  let parent;
+  try {
+    parent = fs.realpathSync(path.dirname(target));
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  const real = path.join(parent, path.basename(target));
+  const relative = path.relative(root, real);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+    throw codedError('contract.bad-path', `拒绝删除 ${real}：不在 ${root} 之内。`);
+  }
+  if (kind === 'tree') fs.rmSync(real, { recursive: true, force: true, maxRetries: 5, retryDelay: 10 });
+  else if (kind === 'empty-dir') fs.rmdirSync(real);
+  else fs.unlinkSync(real);
+}
+
 // 领取文件与账本锁都靠它判断留下记录的进程还在不在。
 export function processIsAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid < 1) throw new Error('作业执行进程记录损坏。');
@@ -200,7 +284,7 @@ export function atomicWrite(file, text, { stagingParent = path.dirname(file), cr
     });
   } finally {
     const mine = locateOwned(staging);
-    if (mine) fs.rmSync(mine, { recursive: true, force: true, maxRetries: 5, retryDelay: 10 });
+    if (mine) removeInside(path.dirname(path.dirname(mine)), mine, 'tree'); // 暂存目录在 stagingParent 或它轮换后的兄弟目录里
   }
 }
 
@@ -340,7 +424,7 @@ export function openWorkspace(dir) {
       }
       return snapshotRef(manifest);
     } finally {
-      fs.rmSync(staging, { recursive: true, force: true });
+      removeInside(path.dirname(staging), staging, 'tree');
     }
   }
 
@@ -379,12 +463,14 @@ export function openWorkspace(dir) {
     checkKeep(keep);
     const dir = intermediateDir(id, attempt, instance);
     if (keep === 'all' || (keep === 'failed-only' && status === 'failed')) return;
-    fs.rmSync(dir, { recursive: true, force: true });
+    // 递归删除只在本作业实例自己的目录之内（没有实例的旧作业是 intermediate/<作业号>）
+    const own = attempt === undefined ? resolve('intermediate') : intermediateDir(id, undefined, instance);
+    removeInside(own, dir, 'tree');
     if (attempt === undefined) return;
     // 只收掉已经空了的上级目录，别的实例或轮次还在用的不碰
     for (const parent of instance === undefined ? [intermediateDir(id)] : [intermediateDir(id, undefined, instance), intermediateDir(id)]) {
       try {
-        fs.rmdirSync(parent);
+        removeInside(resolve('intermediate'), parent, 'empty-dir');
       } catch (error) {
         if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
       }

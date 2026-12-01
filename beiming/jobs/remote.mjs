@@ -5,7 +5,7 @@
 // - createRemoteJobHandler：生成可挂载到 loadQueue(dir, { handlers: { remote } }) 的异步执行器。
 // 架构边界：本模块不导入 beiming/ 目录之外的任何仓库模块，远端 CLI 路径或 runner 由宿主显式注入。
 import { Buffer } from 'node:buffer';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -13,6 +13,7 @@ import { performance } from 'node:perf_hooks';
 import process from 'node:process';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { isPlainObject, mergeUsage } from './ledger.mjs';
+import { forgetOwnedProcess, registerOwnedProcess, signalOwnedProcess } from './workspace.mjs';
 
 const PROTOCOL = 'remote-dispatch/0.1';
 const MACHINE_LABEL = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -547,7 +548,7 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGrac
           }
         }
         try {
-          process.kill(-child.pid, sig);
+          signalOwnedProcess(child.pid, sig, { group: true }); // 只认本函数亲手起并登记过的组，拒绝 0、1 与本进程所在的组
         } catch (error) {
           if (error.code === 'ESRCH') groupGone = true;
           else cleanup = 'unconfirmed';
@@ -558,15 +559,19 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGrac
         cleanup = 'unconfirmed';
         return;
       }
-      const killed = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: KILL_CONFIRM_MS });
-      if (killed.error || killed.status !== 0) {
+      let treeKilled = false;
+      try {
+        treeKilled = signalOwnedProcess(child.pid, 'SIGKILL', { group: true }); // Windows：taskkill /T，限时 KILL_CONFIRM_MS
+      } catch {}
+      if (!treeKilled) {
         cleanup = 'unconfirmed';
-        try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
+        try { signalOwnedProcess(child.pid, 'SIGKILL'); } catch { /* 已退出 */ }
       }
     };
     const finish = error => {
       if (settled) return;
       settled = true;
+      if (child.pid !== undefined) forgetOwnedProcess(child.pid); // 收尾之后不再对这个号发任何信号
       for (const timer of timers) clearTimeout(timer);
       timers.clear();
       if (signal) signal.removeEventListener('abort', onAbort);
@@ -630,6 +635,7 @@ function spawnRemoteCli(cliPath, args, { cwd, env, signal, timeoutMs, reportGrac
     });
     child.on('close', () => finish());
     if (child.pid !== undefined) {
+      registerOwnedProcess(child.pid);
       try {
         onSpawn?.(child.pid);
       } catch (error) {

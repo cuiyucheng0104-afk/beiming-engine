@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { atomicWrite, checkJobId, checkKeep, instancePattern, locateOwned, openWorkspace, processRecordAlive, processStartMark, readText, retrySharing, safePath } from './workspace.mjs';
+import { atomicWrite, checkJobId, checkKeep, instancePattern, locateOwned, openWorkspace, processRecordAlive, processStartMark, readText, removeInside, retrySharing, safePath } from './workspace.mjs';
 import { appendSettlement, isPlainObject, measureDiskBytes, mergeUsage, prepareSettlement, quoteFromDraft, readJobLedger, summarizeJobLedger, withFileLock } from './ledger.mjs';
 import { defaultScheduler } from './scheduler.mjs';
 
@@ -84,7 +84,7 @@ function releaseClaim(file, token) {
       throw error;
     }
     if (readText(tomb) === token) {
-      retrySharing(tomb, () => fs.unlinkSync(tomb));
+      retrySharing(tomb, () => removeInside(path.dirname(path.dirname(tomb)), tomb, 'file'));
       return;
     }
     try {
@@ -93,7 +93,7 @@ function releaseClaim(file, token) {
       // 放回时原名上又有了第三个人的标记：什么也不删，临时名留在目录里供人查
       throw new Error(`撤回领取标记时撞上别人的同名标记，原文件留在 ${path.basename(tomb)}。`, { cause: error });
     }
-    retrySharing(tomb, () => fs.unlinkSync(tomb));
+    retrySharing(tomb, () => removeInside(path.dirname(path.dirname(tomb)), tomb, 'file'));
   }
   throw new Error('撤回领取标记时作业目录反复被轮换。');
 }
@@ -648,7 +648,8 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
   function processesGone(running) {
     if (liveProcesses(running).length === 0) return undefined;
     return new Promise(resolve => {
-      const poll = () => (liveProcesses(running).length === 0 ? resolve() : setTimeout(poll, PROCESS_POLL_MS).unref?.());
+      // 计时器保持事件循环：旧执行的进程还在跑时，本进程要活着等它停下再释放租约
+      const poll = () => (liveProcesses(running).length === 0 ? resolve() : setTimeout(poll, PROCESS_POLL_MS));
       poll();
     });
   }
