@@ -134,7 +134,11 @@ export function appendApprovals(root, recs) {
   const list = Array.isArray(recs) ? recs : [recs];
   if (!list.length) return [];
   const f = path.join(root, APPROVALS);
-  const existing = readApprovals(root).filter(r => !r.invalid);
+  const existed = fs.existsSync(f);
+  const raw = existed ? fs.readFileSync(f, 'utf8') : '';
+  const existing = raw.split('\n').filter(l => l.trim()).map((l, i) => {
+    try { return JSON.parse(l); } catch { return { invalid: true, line: i + 1 }; }
+  }).filter(r => !r.invalid);
   const toWrite = [];
   const persisted = [];
   for (const rec of list) {
@@ -144,13 +148,19 @@ export function appendApprovals(root, recs) {
     persisted.push(rec);
   }
   if (toWrite.length) {
-    fs.mkdirSync(path.dirname(f), { recursive: true });
-    let prefix = '';
-    if (fs.existsSync(f)) {
-      const raw = fs.readFileSync(f, 'utf8');
-      if (raw.length && !raw.endsWith('\n')) prefix = '\n';
+    const dir = path.dirname(f);
+    fs.mkdirSync(dir, { recursive: true });
+    if (existed) fs.accessSync(f, fs.constants.W_OK);
+    const prefix = raw.length && !raw.endsWith('\n') ? '\n' : '';
+    const nextContent = raw + prefix + toWrite.map(r => JSON.stringify(r) + '\n').join('');
+    const tmp = path.join(dir, `.${path.basename(f)}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+    try {
+      fs.writeFileSync(tmp, nextContent, { encoding: 'utf8', flag: 'wx' });
+      fs.renameSync(tmp, f);
+    } catch (e) {
+      fs.rmSync(tmp, { force: true });
+      throw e;
     }
-    fs.appendFileSync(f, prefix + toWrite.map(r => JSON.stringify(r) + '\n').join(''));
   }
   return persisted;
 }
@@ -172,10 +182,16 @@ export function readPlatform(root, pk) {
 export function writePlatform(root, pk, doc) {
   const f = platformFile(root, pk);
   const sets = Object.fromEntries(Object.keys(doc.sets).sort().map(k => [k, doc.sets[k]]));
-  fs.mkdirSync(path.dirname(f), { recursive: true });
-  const tmp = `${f}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify({ schema: PLATFORM_SCHEMA, platformKey: pk, sets }, null, 1) + '\n');
-  try { fs.renameSync(tmp, f); } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
+  const dir = path.dirname(f);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.${path.basename(f)}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify({ schema: PLATFORM_SCHEMA, platformKey: pk, sets }, null, 1) + '\n', { encoding: 'utf8', flag: 'wx' });
+    fs.renameSync(tmp, f);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
   return f;
 }
 export function listPlatforms(root) {

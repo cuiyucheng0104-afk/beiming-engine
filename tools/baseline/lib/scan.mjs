@@ -67,17 +67,20 @@ export function stripCode(src) {
   let out = '', i = 0, state = 'code', quote = '';
   let regexAllowed = true, expectExpr = false, afterDot = false, lastCtrl = false;
   let afterAsyncExpr = false, afterExport = false, afterExportDefault = false;
-  let pendingFnExpr = false, nextBraceExpr = false;
+  let pendingFn = null, nextBraceKind = null;
   const tplStack = [];     // 每层模板插值：{ braces, scopeDepth }
-  const scopeStack = [{ kind: 'root', ternary: 0, pendingClass: false }];
+  const makeScope = (kind, extra = {}) => ({
+    kind, isObject: false, closeAsExpr: false, isCtrl: false, fnKind: null, ternary: 0, classHeaders: [], ...extra,
+  });
+  const scopeStack = [makeScope('root')];
   const resetTransient = () => {
     afterDot = false;
     lastCtrl = false;
     afterAsyncExpr = false;
     afterExport = false;
     afterExportDefault = false;
-    pendingFnExpr = false;
-    nextBraceExpr = false;
+    pendingFn = null;
+    nextBraceKind = null;
   };
   while (i < src.length) {
     const c = src[i], n = src[i + 1];
@@ -104,6 +107,7 @@ export function stripCode(src) {
         let j = i + 1;
         while (j < src.length && isIdentPart(src[j])) j++;
         const word = src.slice(i, j);
+        const top = scopeStack[scopeStack.length - 1];
         if (!afterDot && word === 'async') {
           const prevExpr = expectExpr && !afterExportDefault;
           regexAllowed = false; expectExpr = false; resetTransient();
@@ -117,18 +121,30 @@ export function stripCode(src) {
         } else if (!afterDot && word === 'function') {
           const isFnExpr = (expectExpr && !afterExportDefault) || afterAsyncExpr;
           regexAllowed = false; expectExpr = false; resetTransient();
-          pendingFnExpr = isFnExpr;
+          pendingFn = isFnExpr ? 'fn-expr' : 'fn-decl';
         } else if (!afterDot && word === 'class') {
-          if (expectExpr && !afterExportDefault) scopeStack[scopeStack.length - 1].pendingClass = true;
+          top.classHeaders.push({
+            isExpr: expectExpr && !afterExportDefault,
+            sawName: false,
+            inExtends: false,
+            isExportDefault: afterExportDefault,
+          });
           regexAllowed = false; expectExpr = false; resetTransient();
+        } else if (!afterDot && word === 'extends' && top.classHeaders.length) {
+          top.classHeaders[top.classHeaders.length - 1].inExtends = true;
+          regexAllowed = false; expectExpr = true; resetTransient();
         } else {
-          const keepFnName = !afterDot && pendingFnExpr && !REGEX_KEYWORDS.has(word);
+          if (!afterDot && top.classHeaders.length) {
+            const cls = top.classHeaders[top.classHeaders.length - 1];
+            if (!cls.inExtends && !cls.sawName) cls.sawName = true;
+          }
+          const keepFn = !afterDot && pendingFn && !REGEX_KEYWORDS.has(word) ? pendingFn : null;
           regexAllowed = !afterDot && REGEX_KEYWORDS.has(word);
           expectExpr = !afterDot && EXPR_KEYWORDS.has(word);
           const ctrl = !afterDot && CTRL_KEYWORDS.has(word);
           resetTransient();
           lastCtrl = ctrl;
-          pendingFnExpr = keepFnName;
+          pendingFn = keepFn;
         }
         out += word; i = j; continue;
       }
@@ -157,7 +173,7 @@ export function stripCode(src) {
         if (top.ternary > 0) {
           top.ternary--;
           expectExpr = true;
-        } else if (top.kind === 'expr') {
+        } else if (top.isObject) {
           expectExpr = true;
         } else {
           expectExpr = false;
@@ -169,7 +185,7 @@ export function stripCode(src) {
         out += '=>'; i += 2; regexAllowed = true; expectExpr = false; resetTransient(); continue;
       }
       if (c === ';') {
-        scopeStack[scopeStack.length - 1].pendingClass = false;
+        scopeStack[scopeStack.length - 1].classHeaders.length = 0;
         out += ';'; i++; regexAllowed = true; expectExpr = false; resetTransient(); continue;
       }
       if (c === '.' || c === '#') {
@@ -179,7 +195,7 @@ export function stripCode(src) {
         out += c + n; i += 2; resetTransient(); continue;
       }
       if (c === '(') {
-        scopeStack.push({ kind: 'paren', isCtrl: lastCtrl, isFnExpr: pendingFnExpr, ternary: 0, pendingClass: false });
+        scopeStack.push(makeScope('paren', { isCtrl: lastCtrl, fnKind: pendingFn }));
         regexAllowed = true; expectExpr = true; resetTransient();
         out += c; i++; continue;
       }
@@ -187,11 +203,11 @@ export function stripCode(src) {
         const top = scopeStack.length > 1 && scopeStack[scopeStack.length - 1].kind === 'paren' ? scopeStack.pop() : null;
         regexAllowed = top ? top.isCtrl : false;
         expectExpr = false; resetTransient();
-        nextBraceExpr = Boolean(top?.isFnExpr);
+        nextBraceKind = top?.fnKind || null;
         out += c; i++; continue;
       }
       if (c === '[') {
-        scopeStack.push({ kind: 'bracket', ternary: 0, pendingClass: false });
+        scopeStack.push(makeScope('bracket'));
         regexAllowed = true; expectExpr = true; resetTransient();
         out += c; i++; continue;
       }
@@ -202,10 +218,20 @@ export function stripCode(src) {
       }
       if (c === '{') {
         const top = scopeStack[scopeStack.length - 1];
-        const isExpr = nextBraceExpr || top.pendingClass || expectExpr;
-        top.pendingClass = false;
+        let isObject = false;
+        let closeAsExpr = false;
+        if (nextBraceKind) {
+          // 函数体（含函数表达式与函数声明）自身仍是语句上下文，且不得抢占外层 class extends 的类体
+          closeAsExpr = nextBraceKind === 'fn-expr';
+        } else if (expectExpr) {
+          isObject = true;
+          closeAsExpr = true;
+        } else if (top.classHeaders.length) {
+          const cls = top.classHeaders.pop();
+          closeAsExpr = cls.isExpr || (!cls.sawName && !cls.isExportDefault);
+        }
         if (tplStack.length) tplStack[tplStack.length - 1].braces++;
-        scopeStack.push({ kind: isExpr ? 'expr' : 'block', ternary: 0, pendingClass: false });
+        scopeStack.push(makeScope('brace', { isObject, closeAsExpr }));
         regexAllowed = true; expectExpr = false; resetTransient();
         out += c; i++; continue;
       }
@@ -217,19 +243,18 @@ export function stripCode(src) {
           out += ' '; i++; continue;
         }
         if (tplStack.length) tplStack[tplStack.length - 1].braces--;
-        const closed = scopeStack.length > 1
-          && (scopeStack[scopeStack.length - 1].kind === 'expr' || scopeStack[scopeStack.length - 1].kind === 'block')
+        const closed = scopeStack.length > 1 && scopeStack[scopeStack.length - 1].kind === 'brace'
           ? scopeStack.pop()
           : null;
         // 表达式结尾的 `}`（对象字面量 / 函数表达式 / 类表达式）后 `/` 是除法；语句块结尾的 `}` 后 `/` 可起正则
-        regexAllowed = closed?.kind !== 'expr';
+        regexAllowed = !closed?.closeAsExpr;
         expectExpr = false; resetTransient();
         out += c; i++; continue;
       }
-      const keepFnStar = c === '*' && pendingFnExpr;
+      const keepFnStar = c === '*' ? pendingFn : null;
       out += c; i++;
       regexAllowed = true; expectExpr = true; resetTransient();
-      pendingFnExpr = keepFnStar;
+      pendingFn = keepFnStar;
       continue;
     }
     if (state === 'line') { if (c === '\n') { state = 'code'; out += '\n'; } else out += ' '; i++; continue; }
@@ -246,7 +271,7 @@ export function stripCode(src) {
     }
     if (quote === '`' && c === '$' && n === '{') {
       tplStack.push({ braces: 0, scopeDepth: scopeStack.length });
-      scopeStack.push({ kind: 'tpl', ternary: 0, pendingClass: false });
+      scopeStack.push(makeScope('tpl'));
       state = 'code';
       regexAllowed = true; expectExpr = true; resetTransient();
       out += '  '; i += 2; continue;

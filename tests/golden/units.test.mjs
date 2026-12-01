@@ -536,6 +536,12 @@ test('静态扫描：正则内引号、模板插值内嵌花括号与字符串�
       'const arrow = () => { return 1; }',
       "/ain't/.test(s); const d = new Date();",
       "try { a(); } catch { b(); } /isn't/.test(s); const e = Math.random();",
+      "const fnLabel = function() { label: {} /don't/.test(s); return Math.random(); };",
+      "const objMethodLabel = { m() { label: {} /can't/.test(s); return Date.now(); } } / performance.now() / 2;",
+      'const clsFnExt = class extends function () {} {} / Math.random() / 2;',
+      'class extends function () {} {} / Math.random() / 2;',
+      'const clsClsExt = class extends class {} {} / Date.now() / 2;',
+      "class DeclFnExt extends function () {} {} /won't/.test(s); const afterDecl = Math.random();",
     ].join('\n');
     const r = scanSnippet('brace-div-regex.js', src);
     assert.deepEqual(r.findings.map(f => [f.line, f.api, f.allowed]), [
@@ -552,6 +558,13 @@ test('静态扫描：正则内引号、模板插值内嵌花括号与字符串�
       [10, 'performance.now', false],
       [12, 'new Date', false],
       [13, 'Math.random', false],
+      [14, 'Math.random', false],
+      [15, 'Date.now', false],
+      [15, 'performance.now', false],
+      [16, 'Math.random', false],
+      [17, 'Math.random', false],
+      [18, 'Date.now', false],
+      [19, 'Math.random', false],
     ]);
   });
 

@@ -214,12 +214,31 @@ test('approve：审批日志 added/removed/changed 写帧编号数组，多集�
       "import path from 'node:path';",
       'const failAppend = process.env.BM_TEST_FAIL_APPEND;',
       'const failRename = process.env.BM_TEST_FAIL_RENAME;',
+      'const partialEnospc = process.env.BM_TEST_PARTIAL_ENOSPC;',
       'const origAppend = fs.appendFileSync;',
-      'fs.appendFileSync = function appendPatched(target, ...rest) {',
+      'fs.appendFileSync = function appendPatched(target, data, ...rest) {',
+      "  if (partialEnospc && typeof target === 'string' && path.resolve(target) === path.resolve(partialEnospc)) {",
+      '    const half = String(data).slice(0, Math.min(24, Math.max(1, String(data).length - 1)));',
+      '    origAppend.call(this, target, half, ...rest);',
+      "    const e = new Error('ENOSPC: no space left on device (partial append)'); e.code = 'ENOSPC'; throw e;",
+      '  }',
       "  if (failAppend && typeof target === 'string' && path.resolve(target) === path.resolve(failAppend)) {",
       "    const e = new Error('EACCES: injected approval log failure'); e.code = 'EACCES'; throw e;",
       '  }',
-      '  return origAppend.call(this, target, ...rest);',
+      '  return origAppend.call(this, target, data, ...rest);',
+      '};',
+      'const origWrite = fs.writeFileSync;',
+      'fs.writeFileSync = function writePatched(target, data, ...rest) {',
+      "  if (partialEnospc && typeof target === 'string') {",
+      '    const tAbs = path.resolve(target), pAbs = path.resolve(partialEnospc);',
+      '    if (tAbs === pAbs || (path.dirname(tAbs) === path.dirname(pAbs) && path.basename(tAbs).includes(path.basename(pAbs)))) {',
+      '      const str = typeof data === "string" ? data : Buffer.from(data).toString("utf8");',
+      '      const half = str.slice(0, Math.max(1, Math.floor(str.length / 2)));',
+      '      origWrite.call(this, target, half, ...rest);',
+      "      const e = new Error('ENOSPC: no space left on device (partial write)'); e.code = 'ENOSPC'; throw e;",
+      '    }',
+      '  }',
+      '  return origWrite.call(this, target, data, ...rest);',
       '};',
       'const origRename = fs.renameSync;',
       'fs.renameSync = function renamePatched(src, dst) {',
@@ -252,9 +271,9 @@ test('approve：审批日志 added/removed/changed 写帧编号数组，多集�
     writePlatform(d, pk, freshDoc);
     fs.rmSync(approvalsFile, { force: true });
 
-    // 1. 审批日志写入失败：退出 1，清单保持 candidate，恢复后重试可转正并通过 baseline.approvals
+    // 1. 审批日志不可写（写前失败）：退出 1，清单保持 candidate，恢复后重试可转正并通过 baseline.approvals
     const failLog = run(golden, ['approve', '--platform', pk, '--set', 'set-a', '--by', '测试审批人', '--reason', '日志失败恢复', '--commit', 'HEAD', '--json'], {
-      cwd: d, nodeArgs: preloadArgs, env: { BM_TEST_FAIL_APPEND: approvalsFile },
+      cwd: d, nodeArgs: preloadArgs, env: { BM_TEST_FAIL_APPEND: approvalsFile, BM_TEST_FAIL_RENAME: approvalsFile },
     });
     assert.equal(failLog.code, 1, failLog.out || failLog.err);
     assert.equal(JSON.parse(fs.readFileSync(manifestFile, 'utf8')).sets['set-a'].status, 'candidate', '日志写失败时候选不得已转正');
@@ -265,6 +284,17 @@ test('approve：审批日志 added/removed/changed 写帧编号数组，多集�
     assert.equal(JSON.parse(fs.readFileSync(manifestFile, 'utf8')).sets['set-a'].status, undefined);
     const recsAfterA = fs.readFileSync(approvalsFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
     assert.equal(recsAfterA.length, 1);
+    assert.deepEqual(approvalsRule.run(createContext({ root: d })), []);
+
+    // 1b. 审批日志写入部分字节后抛 ENOSPC：原 approvals.jsonl 绝不留半行损坏，空间恢复重试后退出 0 且 baseline.approvals 0 错误
+    const approvalsBeforeEnospc = fs.readFileSync(approvalsFile, 'utf8');
+    const failEnospc = run(golden, ['approve', '--platform', pk, '--set', 'set-b', '--by', '测试审批人', '--reason', '半行ENOSPC恢复', '--commit', 'HEAD', '--json'], {
+      cwd: d, nodeArgs: preloadArgs, env: { BM_TEST_PARTIAL_ENOSPC: approvalsFile },
+    });
+    assert.equal(failEnospc.code, 1, failEnospc.out || failEnospc.err);
+    assert.equal(fs.readFileSync(approvalsFile, 'utf8'), approvalsBeforeEnospc, '写入部分字节遇 ENOSPC 时原 approvals.jsonl 不得残留半行');
+    assert.equal(JSON.parse(fs.readFileSync(manifestFile, 'utf8')).sets['set-b'].status, 'candidate', 'ENOSPC 失败时候选应保持 candidate');
+    assert.equal(fs.readdirSync(path.dirname(approvalsFile)).some(n => n.includes('.tmp-')), false, 'ENOSPC 失败后不得残留临时文件');
     assert.deepEqual(approvalsRule.run(createContext({ root: d })), []);
 
     // 2. 审批日志已持久化但替换 manifest.json 失败：候选仍为 candidate，重试后幂等不写重复行
@@ -281,6 +311,7 @@ test('approve：审批日志 added/removed/changed 写帧编号数组，多集�
     const finalDoc = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
     assert.equal(finalDoc.sets['set-b'].status, undefined);
     const recsFinal = fs.readFileSync(approvalsFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(recsFinal.length, 2, '恢复重试后 approvals.jsonl 应仅含 2 条合法记录且无损坏行');
     assert.equal(recsFinal.filter(r => r.set === 'set-b').length, 1, '重试后不得重复追加相同审批行');
     assert.equal(finalDoc.sets['set-b'].approval.at, recsMid.find(r => r.set === 'set-b').at, '重试应复用已持久化的审批时间戳');
     assert.deepEqual(approvalsRule.run(createContext({ root: d })), []);
