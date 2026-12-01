@@ -1,0 +1,917 @@
+{
+  "schema": "beiming.assimilated-styles/1",
+  "count": 33,
+  "provenanceDoc": "routes/directing/SOURCES.md",
+  "families": [
+    {
+      "id": "sketch-and-illustration",
+      "title": "绘画插画与速写板书",
+      "doc": "sketch-and-illustration.md",
+      "count": 5
+    },
+    {
+      "id": "print-craft-and-flat",
+      "title": "传统工艺、印刷版画与平面排版",
+      "doc": "print-craft-and-flat.md",
+      "count": 7
+    },
+    {
+      "id": "technical-diagrams",
+      "title": "线稿图解与工程示意",
+      "doc": "technical-diagrams.md",
+      "count": 5
+    },
+    {
+      "id": "cartoon-and-film",
+      "title": "卡通分格与胶片暗房",
+      "doc": "cartoon-and-film.md",
+      "count": 4
+    },
+    {
+      "id": "screen-and-luminous",
+      "title": "屏幕像素与发光线条",
+      "doc": "screen-and-luminous.md",
+      "count": 6
+    },
+    {
+      "id": "spatial-and-instruments",
+      "title": "立体微缩、仪器实证与数据地图",
+      "doc": "spatial-and-instruments.md",
+      "count": 6
+    }
+  ],
+  "styles": [
+    {
+      "id": "bm/colored-pencil-cutaway",
+      "name": "彩铅科普插画",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "colored-pencil-cutaway",
+      "routes": ["a", "c"],
+      "surfaces": ["WebGL2", "Canvas2D"],
+      "fps": 24,
+      "cadence": "相机一拍一，动态植物与石墨轮廓一拍二",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白冷压纸底 + 自然地层色 + 最多 3 语义强调色 + 暗土白铅线",
+      "engineModules": [
+        "engine/core/clock.js",
+        "engine/core/math.js",
+        "engine/overlay/skeleton.js",
+        "engine/overlay/text.js",
+        "engine/look/ids.js",
+        "engine/audio/director.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "参考相机锚点 G-Buffer 四层彩铅着色器",
+        "绘制完整度景深替代 pass"
+      ],
+      "keywords": ["自然科普", "剖面", "彩铅", "绘本", "地下构造", "放大镜"]
+    },
+    {
+      "id": "bm/dotgrid-sketchnote",
+      "name": "视觉笔记",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "dotgrid-sketchnote",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 24,
+      "cadence": "相机一拍一，针管笔线一拍二微沸腾，马克笔不沸腾",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白点阵纸 + 近黑针管笔 + 三阶灰马克笔 + 唯一黄色主线马克笔",
+      "engineModules": [
+        "engine/paint/ink.js",
+        "engine/paint/curve.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/skeleton.js",
+        "engine/overlay/brush.js",
+        "engine/core/clock.js",
+        "engine/core/tempo.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/cues.py",
+        "engine/audio/cuecheck.py"
+      ],
+      "unimplemented": [
+        "倾角排笔加边缘积墨的 multiply 马克笔填充器"
+      ],
+      "keywords": ["笔记", "板书", "科普", "一页海报", "手写", "点阵纸"]
+    },
+    {
+      "id": "bm/curve-stick-figure",
+      "name": "火柴人讲解",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "curve-stick-figure",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 60,
+      "cadence": "全片一拍一，分层阻尼弹簧确定性积分",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白纸 + 深墨等粗曲线 + 两档纸感灰 + 唯一红橙信号强调色",
+      "engineModules": [
+        "engine/core/math.js",
+        "engine/core/tempo.js",
+        "engine/paint/affine.js",
+        "engine/overlay/text.js",
+        "engine/overlay/cjk.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/director.py",
+        "engine/audio/procedural.py"
+      ],
+      "unimplemented": [
+        "双臂切线连续握手曲线与确定性分段弹簧骨骼求解器"
+      ],
+      "keywords": ["火柴人", "社会网络", "传播", "人数对比", "分形拉镜", "科普"]
+    },
+    {
+      "id": "bm/stylus-offset-sketch",
+      "name": "平板速写讲解",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "stylus-offset-sketch",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "WebGL2"],
+      "fps": 24,
+      "cadence": "一拍一不沸腾，双指手势运镜配手写笔起落",
+      "assetMode": "code-only",
+      "colorRoleSummary": "奶白画布 + 暖褐石墨线 + 浅灰构造线 + 珊瑚红批注 + 芥末黄标题块 + 柔和主题色",
+      "engineModules": [
+        "engine/paint/curve.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/skeleton.js",
+        "engine/core/math.js",
+        "engine/core/noise.js",
+        "engine/audio/director.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "纸齿阈值化铅笔笔刷合成器",
+        "牛耕往复错位色块填色揭露器"
+      ],
+      "keywords": ["平板", "速写", "生活科普", "手作", "错位色块", "手写笔"]
+    },
+    {
+      "id": "bm/tri-ink-marker",
+      "name": "马克笔白纸速写",
+      "family": "sketch-and-illustration",
+      "doc": "sketch-and-illustration.md",
+      "anchor": "tri-ink-marker",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 24,
+      "cadence": "图形线一拍二 3 张微沸腾，文字不沸腾，相机一拍一",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白哑光纸 + 黑色结构主墨 + 蓝色已知条件 + 红色未知与最终答案",
+      "engineModules": [
+        "engine/core/clock.js",
+        "engine/core/math.js",
+        "engine/paint/ink.js",
+        "engine/paint/curve.js",
+        "engine/overlay/skeleton.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/cues.py",
+        "engine/audio/director.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "墨水密度缓冲非线性透射合成器",
+        "页角折卷掀页转场模块"
+      ],
+      "keywords": ["马克笔", "白纸", "推导", "数学", "科普", "一页一题"]
+    },
+    {
+      "id": "bm/goldleaf-miniature",
+      "name": "金箔彩绘",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "goldleaf-miniature",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "WebGL2"],
+      "fps": 30,
+      "cadence": "一拍一平稳运镜，画内光源掠过金箔逐片闪亮",
+      "assetMode": "code-only",
+      "colorRoleSummary": "深青金石蓝夜底 + 矿物平涂三阶 + 铅白点线 + 方片真金箔独立受光",
+      "engineModules": [
+        "engine/paint/canvas.js",
+        "engine/paint/path.js",
+        "engine/core/math.js",
+        "engine/core/noise.js",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/sampler.py"
+      ],
+      "unimplemented": [
+        "方片倾角金箔纹理生成器",
+        "独立金箔遮罩闪光合成器"
+      ],
+      "keywords": ["金箔", "彩绘", "寓言", "节庆", "细密画", "传统工艺"]
+    },
+    {
+      "id": "bm/halftone-pop-wall",
+      "name": "波普艺术",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "halftone-pop-wall",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "WebGL2"],
+      "fps": 24,
+      "cadence": "踩拍盖章落印或逐版叠印，对数平滑拉镜",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白纸 + 粗黑主版 + 红黄蓝三原色网点套印",
+      "engineModules": [
+        "engine/paint/canvas.js",
+        "engine/core/math.js",
+        "engine/core/tempo.js",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/mixing.py"
+      ],
+      "unimplemented": [
+        "纸面锚定 45° 网点与套印错位 WebGL2 合成器"
+      ],
+      "keywords": ["波普", "丝网印刷", "网点", "海报", "复制墙", "马赛克"]
+    },
+    {
+      "id": "bm/cutout-etching-collage",
+      "name": "复古版画拼贴",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "cutout-etching-collage",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "纸片剪影一拍二定格微颤，台面相机一拍一",
+      "assetMode": "public-domain-assets",
+      "colorRoleSummary": "旧纸台面 + 奶白卡片 + 暖黑墨 + 赭红/青绿/芥末黄六色盘",
+      "engineModules": [
+        "engine/core/clock.js",
+        "engine/paint/affine.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "公有领域图像撕边分色与铜版刻线精灵烘焙工具",
+        "纸片高度双影与纸背翻面合成器"
+      ],
+      "keywords": ["拼贴", "复古版画", "定格剪纸", "杂志", "铜版刻线", "历史"]
+    },
+    {
+      "id": "bm/bauhaus-area-grid",
+      "name": "包豪斯几何",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "bauhaus-area-grid",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 30,
+      "cadence": "一拍一稳健几何缓动，按真实数学面积缩放与纯滚动",
+      "assetMode": "code-only",
+      "colorRoleSummary": "浅哑光纸底 + 主角单元色 + 单一主色场 + 支点基座色 + 辅助轨迹色 + 深蓝黑结构墨",
+      "engineModules": [
+        "engine/core/math.js",
+        "engine/core/tempo.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/director.py",
+        "engine/audio/procedural.py"
+      ],
+      "unimplemented": [
+        "六职责几何色盘与构造线自动伸缩排版库"
+      ],
+      "keywords": ["包豪斯", "几何", "面积比例", "构造网格", "金融", "片头"]
+    },
+    {
+      "id": "bm/log-scale-voyage",
+      "name": "扁平尺度漫游",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "log-scale-voyage",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "SVG"],
+      "fps": 24,
+      "cadence": "一拍一对数跨尺度漫游，硬边双阶与两环辉光",
+      "assetMode": "code-only",
+      "colorRoleSummary": "深夜蓝底与两档亮环 + 蓝/薄荷/珊瑚/日光黄/奶白双阶平涂，日光黄专司指向",
+      "engineModules": [
+        "engine/core/math.js",
+        "engine/paint/curve.js",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "对数尺度视差相机与联动视野标尺组件"
+      ],
+      "keywords": ["尺度", "数量级", "扁平科普", "宇宙", "微观", "漫游"]
+    },
+    {
+      "id": "bm/mincho-flash-cut",
+      "name": "文字闪切",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "mincho-flash-cut",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 30,
+      "cadence": "强节拍网格短帧瞬闪快切，逐段缩短镜头帧数加速",
+      "assetMode": "image-gen-aigc",
+      "colorRoleSummary": "红/黑/纸白极简三色 + 中性灰外文 + 发言人固定栏色 + 红黑反相重音",
+      "engineModules": [
+        "engine/core/tempo.js",
+        "engine/core/clock.js",
+        "engine/overlay/text.js",
+        "engine/overlay/cjk.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/cues.py",
+        "engine/audio/cuecheck.py",
+        "engine/audio/mixing.py"
+      ],
+      "unimplemented": [
+        "红黑反相后处理滤镜",
+        "竖排标点字格右上偏移排版器"
+      ],
+      "keywords": ["文字闪切", "先锋动画", "字卡", "悬疑预告", "宣言", "红黑白"]
+    },
+    {
+      "id": "bm/sunset-silhouette-beat",
+      "name": "剪影律动",
+      "family": "print-craft-and-flat",
+      "doc": "print-craft-and-flat.md",
+      "anchor": "sunset-silhouette-beat",
+      "routes": ["c", "a"],
+      "surfaces": ["Canvas2D", "WebGL2"],
+      "fps": 30,
+      "cadence": "一拍一踩拍快落定姿，高潮主体与水波冻结唯天色沉降",
+      "assetMode": "code-only",
+      "colorRoleSummary": "近黑剪影 + 金/橙/珊瑚/绯红/洋红/深紫日落天色时钟 + 日光奶白字",
+      "engineModules": [
+        "engine/core/tempo.js",
+        "engine/core/math.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/audio/cues.py",
+        "engine/audio/cuecheck.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "水面双层波纹倒影与多步屏幕空间日轮体积光合成着色器"
+      ],
+      "keywords": ["剪影", "卡点", "日落", "水面倒影", "定格", "音乐短片"]
+    },
+    {
+      "id": "bm/cad-cutaway-lines",
+      "name": "线稿剖面图解",
+      "family": "technical-diagrams",
+      "doc": "technical-diagrams.md",
+      "anchor": "cad-cutaway-lines",
+      "routes": ["a", "c"],
+      "surfaces": ["WebGL2", "Canvas2D"],
+      "fps": 24,
+      "cadence": "一拍一无沸腾，极短快门多样本亚像素抗闪烁",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白网格纸 + 五阶浅灰 + 三级像素墨线 + 单一物理通路强调色",
+      "engineModules": [
+        "engine/look/ids.js",
+        "engine/look/ink.js",
+        "engine/render/lib/yuv.mjs",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "三级屏幕线宽深度法线边缘着色器",
+        "多样本旋转网格短快门亚像素累积器",
+        "3D 剖面 45° 材质区分斜线着色器"
+      ],
+      "keywords": ["线稿", "剖面", "硬件拆解", "工程制图", "技术科普", "爆炸图"]
+    },
+    {
+      "id": "bm/system-coded-mech",
+      "name": "分色机械图解",
+      "family": "technical-diagrams",
+      "doc": "technical-diagrams.md",
+      "anchor": "system-coded-mech",
+      "routes": ["a", "c"],
+      "surfaces": ["WebGL2", "Canvas2D"],
+      "fps": 24,
+      "cadence": "统一主时钟平滑变速积分，真实齿比啮合无漂移",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖浅底 + 中性骨架 + 能源黄/传动绿/控制紫三系统色 + 单一主角红橙 + 自身深色描边",
+      "engineModules": [
+        "engine/shade/toon.js",
+        "engine/look/ids.js",
+        "engine/look/ink.js",
+        "engine/core/math.js",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "自身色混墨描边 pass",
+        "球面波前染色着色器",
+        "渐开线齿轮参数化几何库"
+      ],
+      "keywords": ["机械", "齿轮", "解剖分色", "传动", "工程原理", "剖切"]
+    },
+    {
+      "id": "bm/ortho-assembly-guide",
+      "name": "说明书插画",
+      "family": "technical-diagrams",
+      "doc": "technical-diagrams.md",
+      "anchor": "ortho-assembly-guide",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 30,
+      "cadence": "一拍一先符号后落位，45° 真等距正交不旋转",
+      "assetMode": "code-only",
+      "colorRoleSummary": "印刷纸底 + 统一墨黑 + 三阶纯白件 + 安全黄仅标新装/操作件 + 红✗蓝✓",
+      "engineModules": [
+        "engine/core/math.js",
+        "engine/paint/affine.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/cues.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "真等距 45° 分组深度排序渲染器",
+        "等距两段式人偶与近景手部骨架库"
+      ],
+      "keywords": ["说明书", "等距", "装配指南", "安全规范", "步骤", "无字图解"]
+    },
+    {
+      "id": "bm/flatbed-pen-plotter",
+      "name": "笔式绘图仪",
+      "family": "technical-diagrams",
+      "doc": "technical-diagrams.md",
+      "anchor": "flatbed-pen-plotter",
+      "routes": ["a", "c"],
+      "surfaces": ["WebGL2", "Canvas2D"],
+      "fps": 30,
+      "cadence": "梯形真实笔速配节拍跳剪延时，相机连续推进",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖灯奶油纸 + 暗室冷反光 + 黑/褐/淡灰/后发强调红至多四支笔",
+      "engineModules": [
+        "engine/core/math.js",
+        "engine/core/tempo.js",
+        "engine/overlay/skeleton.js",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "梯形加减速绘图仪运动学编译器",
+        "增量整纸与高分局部补丁贴图渲染器"
+      ],
+      "keywords": ["绘图仪", "单线", "等高线", "地形", "机械画图", "排线"]
+    },
+    {
+      "id": "bm/cutaway-factory-flow",
+      "name": "流水线图解",
+      "family": "technical-diagrams",
+      "doc": "technical-diagrams.md",
+      "anchor": "cutaway-factory-flow",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "SVG", "offscreen-c2d"],
+      "fps": 24,
+      "cadence": "一拍一传送带恒动，货物到站踩拍启动工位与工人",
+      "assetMode": "code-only",
+      "colorRoleSummary": "外暖纸 + 深内底 + 壳体色 + 至多四专色作为管道与产出物唯一图例",
+      "engineModules": [
+        "engine/core/tempo.js",
+        "engine/core/math.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/cues.py",
+        "engine/audio/cuecheck.py",
+        "engine/audio/director.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "矢量套印微错位合成滤镜",
+        "分级 LOD 正立面剖壳工位与管道图元库"
+      ],
+      "keywords": ["流水线", "工厂剖面", "流程图解", "生理机制", "供应链", "管道图例"]
+    },
+    {
+      "id": "bm/paper-puppet-chronicle",
+      "name": "搞笑历史卡通",
+      "family": "cartoon-and-film",
+      "doc": "cartoon-and-film.md",
+      "anchor": "paper-puppet-chronicle",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 24,
+      "cadence": "纸偶一拍二弹性过冲表演，漫画页相机一拍一",
+      "assetMode": "image-gen-aigc",
+      "colorRoleSummary": "暖旧纸地图 + 双主角印刷色(新补丁深浅错一档) + 强调红专给剪刀柄与气泡中文",
+      "engineModules": [
+        "engine/core/clock.js",
+        "engine/paint/affine.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "绿幕纸偶分件自动抠图扩白边流水线",
+        "翻折纸角变形器与分格页面相机框架"
+      ],
+      "keywords": ["历史卡通", "纸偶", "地图", "疆域", "漫画页", "喜剧科普"]
+    },
+    {
+      "id": "bm/mono-screentone-manga",
+      "name": "黑白漫画分格",
+      "family": "cartoon-and-film",
+      "doc": "cartoon-and-film.md",
+      "anchor": "mono-screentone-manga",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D"],
+      "fps": 30,
+      "cadence": "分格墨入踩拍剪辑，集中线/速度线/拟声字 8–12 Hz 沸腾",
+      "assetMode": "image-gen-aigc",
+      "colorRoleSummary": "暖白纸 + 纯墨零灰阶 45° 网点 + 唯一主体专色",
+      "engineModules": [
+        "engine/core/tempo.js",
+        "engine/core/clock.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/overlay/cjk.js",
+        "engine/audio/cues.py",
+        "engine/audio/cuecheck.py"
+      ],
+      "unimplemented": [
+        "按显示尺寸分级 45° AM 网点转化器",
+        "出格白边预处理与竖排漫画框/气泡排版器"
+      ],
+      "keywords": ["黑白漫画", "分格", "网点纸", "拟声字", "出格", "热血片头"]
+    },
+    {
+      "id": "bm/direct-film-etch",
+      "name": "胶片直刻",
+      "family": "cartoon-and-film",
+      "doc": "cartoon-and-film.md",
+      "anchor": "direct-film-etch",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "WebGL2"],
+      "fps": 30,
+      "cadence": "画面与镜头同步一拍二（15 张/秒）手刻沸腾",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖黑乳剂底(≥50%) + 唯一奶白刻痕光 + 一色一类物半透染液",
+      "engineModules": [
+        "engine/core/clock.js",
+        "engine/paint/curve.js",
+        "engine/paint/ink.js",
+        "engine/paint/light.js",
+        "engine/overlay/text.js",
+        "engine/audio/procedural.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "屏幕像素定幅针刻崩边笔刷",
+        "双层乳剂加色透光晕与片门微抖合成 pass"
+      ],
+      "keywords": ["胶片直刻", "直接动画", "针刻", "沸腾", "暗夜微光", "手刻"]
+    },
+    {
+      "id": "bm/darkroom-double-exp",
+      "name": "双重曝光",
+      "family": "cartoon-and-film",
+      "doc": "cartoon-and-film.md",
+      "anchor": "darkroom-double-exp",
+      "routes": ["a", "c"],
+      "surfaces": ["WebGL2"],
+      "fps": 24,
+      "cadence": "一拍一流畅视差，双整影 screen 叠印换角，内外同源套准",
+      "assetMode": "public-domain-assets",
+      "colorRoleSummary": "高调黑白摄影微冷暗暖亮分离 + 唯一窗内暖黄灯光色",
+      "engineModules": [
+        "engine/form/sdf.js",
+        "engine/core/math.js",
+        "engine/look/grade.js",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/ambience.py"
+      ],
+      "unimplemented": [
+        "沿脊线迭代逆映射弯曲采样着色器",
+        "screen 滤色双曝与内外同源水线折射合成 pass"
+      ],
+      "keywords": ["双重曝光", "剪影窗口", "黑白摄影", "动物迁徙", "城市片头", "暗房"]
+    },
+    {
+      "id": "bm/formula-grid-sheet",
+      "name": "表格动画",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "formula-grid-sheet",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "offscreen-c2d"],
+      "fps": 24,
+      "cadence": "缩放滚动平滑，单元格与选框离散整格跳跃",
+      "assetMode": "code-only",
+      "colorRoleSummary": "白格底 + 暖灰通用软件壳 + 至多五条件格式功能色 + 公式引用同色框",
+      "engineModules": [
+        "engine/core/math.js",
+        "engine/core/tempo.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/offscreen/c2d.mjs",
+        "engine/audio/cues.py",
+        "engine/audio/cuecheck.py"
+      ],
+      "unimplemented": [
+        "可变列宽前缀和表格引擎",
+        "单元格整格飞排与条件格式波纹模块"
+      ],
+      "keywords": ["表格", "电子表格", "条件格式", "公式栏", "数据分析", "像素表"]
+    },
+    {
+      "id": "bm/bilevel-dither-3d",
+      "name": "1-bit 点阵",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "bilevel-dither-3d",
+      "routes": ["a", "c"],
+      "surfaces": ["WebGL2"],
+      "fps": 30,
+      "cadence": "一拍一连续速度无断崖，半分辨率整数倍内分无损直出单次编码",
+      "assetMode": "code-only",
+      "colorRoleSummary": "全片严格仅两色（近黑墨 + 微调纸白），短促反相为唯一重音",
+      "engineModules": [
+        "engine/core/math.js",
+        "engine/render/video.mjs",
+        "engine/overlay/text.js",
+        "engine/audio/foley.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "物体空间多八度锚定 Bayer 抖动着色器",
+        "Atkinson 误差扩散与 2 的幂次块解析转场 pass"
+      ],
+      "keywords": ["1-bit", "点阵", "二值抖动", "Bayer", "传真", "跨媒介"]
+    },
+    {
+      "id": "bm/conserved-bokeh-swarm",
+      "name": "萤火光点",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "conserved-bokeh-swarm",
+      "routes": ["c", "a"],
+      "surfaces": ["WebGL2", "Python"],
+      "fps": 60,
+      "cadence": "一拍一柔弧流动，180° 快门拉光丝，全片粒子数守恒零硬切",
+      "assetMode": "code-only",
+      "colorRoleSummary": "深黑底(≥50%) + 暖黄绿家族 + 角色专属恒定色 + 极少冷星雨",
+      "engineModules": [
+        "engine/core/math.js",
+        "engine/core/noise.js",
+        "engine/render/lib/yuv.mjs",
+        "engine/audio/sampler.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "五级分辨率散景金字塔加色泼溅引擎",
+        "二维骨骼自遮挡并集轮廓粒子采样器"
+      ],
+      "keywords": ["萤火", "光点", "点彩", "散景", "守恒粒子", "夜色抒情"]
+    },
+    {
+      "id": "bm/vector-flow-chart",
+      "name": "流场风线",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "vector-flow-chart",
+      "routes": ["c", "a"],
+      "surfaces": ["WebGL2", "Canvas2D"],
+      "fps": 30,
+      "cadence": "一拍一永动连续，单调时间映射无停顿闪烁",
+      "assetMode": "public-data",
+      "colorRoleSummary": "暖纸航海底 + 蓝黑平静墨 + 物理阈值暖阶色带（朱红留给极值与结论）",
+      "engineModules": [
+        "engine/core/math.js",
+        "engine/core/noise.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/audio/procedural.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "世界锚定多级 LOD 固定步长 RK2 流线引擎",
+        "WebGL 印刷晕渲航海底图着色器"
+      ],
+      "keywords": ["流场", "风线", "台风", "洋流", "矢量场", "航海图"]
+    },
+    {
+      "id": "bm/phosphor-scope-math",
+      "name": "示波器数学",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "phosphor-scope-math",
+      "routes": ["c"],
+      "surfaces": ["Canvas2D", "SVG", "WebGL2"],
+      "fps": 30,
+      "cadence": "一拍一真频率旋转，单帧子帧重影余晖，STOP 冻结信号",
+      "assetMode": "code-only",
+      "colorRoleSummary": "深黑绿屏底 + 磷绿主光束 + 浅绿标尺字 + 白热新点 + 琥珀专司第二测量通道",
+      "engineModules": [
+        "engine/core/math.js",
+        "engine/look/bloom.js",
+        "engine/overlay/text.js",
+        "engine/audio/synth.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "5 倍对数细分示波标尺组件",
+        "子帧重影余晖电子束着色器与公式矢量路径桥"
+      ],
+      "keywords": ["示波器", "数学", "傅里叶", "电子束", "磷光", "公式"]
+    },
+    {
+      "id": "bm/wet-street-neon",
+      "name": "霓虹灯管",
+      "family": "screen-and-luminous",
+      "doc": "screen-and-luminous.md",
+      "anchor": "wet-street-neon",
+      "routes": ["c", "a"],
+      "surfaces": ["Canvas2D", "WebGL2"],
+      "fps": 30,
+      "cadence": "踩拍电路硬切单管姿态（绝不补间），起辉多段快闪配工频微颤",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暗湿夜街中性底 + 真实气体物理色 + 深底板 + 主角/对手独占高对比色",
+      "engineModules": [
+        "engine/form/sdf.js",
+        "engine/overlay/skeleton.js",
+        "engine/core/tempo.js",
+        "engine/look/bloom.js",
+        "engine/audio/cues.py",
+        "engine/audio/synth.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "圆柱高度剖面 Sobel 法线霓虹玻璃着色器",
+        "雨夜水洼波纹镜面反射器与字骨回折路由检查器"
+      ],
+      "keywords": ["霓虹灯管", "雨夜", "水洼倒影", "电路硬切", "城市片头", "灯牌"]
+    },
+    {
+      "id": "bm/wax-crayon-diorama",
+      "name": "蜡笔立体世界",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "wax-crayon-diorama",
+      "routes": ["a", "c"],
+      "surfaces": ["WebGL2", "Canvas2D"],
+      "fps": 24,
+      "cadence": "24 fps 下重绘一拍二（12 张/秒），静物锚定不沸腾，第一人称滞后视线",
+      "assetMode": "code-only",
+      "colorRoleSummary": "静止纹纸 + 约十二支蜡笔盒 + 唯一深色轮廓(非纯黑) + 单一叙事专属色",
+      "engineModules": [
+        "engine/core/clock.js",
+        "engine/core/math.js",
+        "engine/paint/canvas.js",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/ambience.py"
+      ],
+      "unimplemented": [
+        "半分辨率区域 ID Marching Squares 轮廓追踪器",
+        "对象锚定蜡笔压感纸齿 WebGL2 合成器"
+      ],
+      "keywords": ["蜡笔", "立体世界", "第一人称", "3D重绘", "童趣", "漫游"]
+    },
+    {
+      "id": "bm/dual-energy-xray",
+      "name": "安检 X 光",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "dual-energy-xray",
+      "routes": ["a", "c"],
+      "surfaces": ["WebGL2", "Canvas2D"],
+      "fps": 30,
+      "cadence": "一拍一传送带惯性启停，右向左扫描线擦入与 3D CT 环绕",
+      "assetMode": "code-only",
+      "colorRoleSummary": "深藏青传送带 + 有机橙/混合绿/金属蓝/高密黑四材独占 + 琥珀/红/绿操作员判定色",
+      "engineModules": [
+        "engine/core/math.js",
+        "engine/look/bloom.js",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "双面加色三通道射线路径长度渲染 pass",
+        "双能衰减伪彩映射器与 CT 体积视图模块"
+      ],
+      "keywords": ["安检", "X光", "透视", "双能伪彩", "CT", "查验规则"]
+    },
+    {
+      "id": "bm/radar-sweep-doc",
+      "name": "雷达扫描纪录片",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "radar-sweep-doc",
+      "routes": ["a", "c"],
+      "surfaces": ["WebGL2", "Canvas2D"],
+      "fps": 24,
+      "cadence": "一拍一扫描面踩拍脉冲推进，机械留线框时间残影",
+      "assetMode": "code-only",
+      "colorRoleSummary": "纯黑未见底 + 冰蓝白回波与冷边光 + 唯一暖金目标色 + 超限警示红",
+      "engineModules": [
+        "engine/core/math.js",
+        "engine/look/bloom.js",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/ambience.py",
+        "engine/audio/synth.py"
+      ],
+      "unimplemented": [
+        "共享解析扫描面与径向波材质注入器",
+        "双视口亮边扫描擦合成器"
+      ],
+      "keywords": ["雷达扫描", "纪录片", "回波", "科学史", "考古", "航天"]
+    },
+    {
+      "id": "bm/radiometric-thermal",
+      "name": "热成像",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "radiometric-thermal",
+      "routes": ["a", "c"],
+      "surfaces": ["WebGL2", "Canvas2D"],
+      "fps": 30,
+      "cadence": "一拍一热噪逐帧更新，仪表读数约 6 Hz 刷新，追踪点锚定物体不抖",
+      "assetMode": "code-only",
+      "colorRoleSummary": "铁红伪彩单调温标 + 等温线独占饱和绿 + 自然本色可见光对照",
+      "engineModules": [
+        "engine/core/math.js",
+        "engine/look/bloom.js",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/foley.py"
+      ],
+      "unimplemented": [
+        "可见光/辐射温度双材质切换器",
+        "超采转传感器网格噪声模拟与回读测温 HUD"
+      ],
+      "keywords": ["热成像", "红外", "测温", "建筑节能", "发射率", "等温线"]
+    },
+    {
+      "id": "bm/relief-data-atlas",
+      "name": "立体地图解说",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "relief-data-atlas",
+      "routes": ["a", "c"],
+      "surfaces": ["WebGL2", "Canvas2D"],
+      "fps": 24,
+      "cadence": "一拍一对数流畅俯冲，球面↔墨卡托匹配大气叠化",
+      "assetMode": "public-data",
+      "colorRoleSummary": "真实暖调地貌 + 水深海域 + 琥珀主数据 + 冷白边界 + 暖白动体量尺 + 青绿对比色",
+      "engineModules": [
+        "engine/core/math.js",
+        "engine/look/bloom.js",
+        "engine/look/grade.js",
+        "engine/overlay/text.js",
+        "engine/audio/director.py",
+        "engine/audio/ambience.py"
+      ],
+      "unimplemented": [
+        "公开高程/海深瓦片烘焙低阳影预处理链",
+        "墨卡托与球面精确相机匹配器",
+        "像素保底宽加色辉光数据丝带着色器"
+      ],
+      "keywords": ["立体地图", "三维地形", "地层剖面", "航运", "新闻地理", "高程"]
+    },
+    {
+      "id": "bm/flocked-agent-board",
+      "name": "小人模拟实验",
+      "family": "spatial-and-instruments",
+      "doc": "spatial-and-instruments.md",
+      "anchor": "flocked-agent-board",
+      "routes": ["a", "c"],
+      "surfaces": ["WebGL2", "Canvas2D"],
+      "fps": 24,
+      "cadence": "确定性仿真记录回放，步距积分跳跃，三遍半径排斥防穿模",
+      "assetMode": "code-only",
+      "colorRoleSummary": "暖白厚纸实验板 + 五档 OKLab 性状色阶 + 正交独立资源强调色 + 耗尽暖灰",
+      "engineModules": [
+        "engine/core/math.js",
+        "engine/shade/surface.js",
+        "engine/overlay/text.js",
+        "engine/audio/cues.py",
+        "engine/audio/procedural.py",
+        "engine/audio/director.py"
+      ],
+      "unimplemented": [
+        "确定性多智能体模拟记录回放框架",
+        "三遍半径防穿模松弛器与实例化植绒微缩小偶组件"
+      ],
+      "keywords": ["模拟实验", "多智能体", "演化", "博弈", "植绒小偶", "统计直方图"]
+    }
+  ]
+}

@@ -134,6 +134,7 @@ Skia Canvas 仅在仓库外做过 C 模版对照实验（MIT），没有加入�
 | [852wa/JIZURA](https://github.com/852wa/JIZURA) | MIT，Copyright (c) 2026 hakoniwa | `engine/overlay/kinetic.js` | 文字入场部件的分类方式；用它在中文上渲过样张来挑动效 |
 | [dososo/blcaptain-measure-cjk](https://github.com/dososo/blcaptain-measure-cjk)（分寸 · Measure） | 代码 Apache-2.0；规则文本与数据 CC BY 4.0，作者 爆裂队长NEXT（BLCaptain） | `engine/overlay/cjk.js`、QA 检查 `texts.cjk-break` | 行高取值区间的建议（默认行高 1.7 落在它建议的 1.6–1.9 内）、把排版规则做成机器检查的做法 |
 | [feitangyuan/onetake@4e024be4c6c696b260f39a35aee6bd56d303b679](https://github.com/feitangyuan/onetake/tree/4e024be4c6c696b260f39a35aee6bd56d303b679) | [PolyForm Noncommercial License 1.0.0（上游 LICENSE）](https://github.com/feitangyuan/onetake/blob/4e024be4c6c696b260f39a35aee6bd56d303b679/LICENSE)，版权人 Patrick | [长镜头与媒介交接](routes/directing/craft/continuous-take.md)、[技术考察](routes/directing/craft/onetake-study.md)、[《校准环》](films/calibration-ring/README.md) | 参考节拍间视觉承接、连续运镜与量测复查。未引入上游源码、文档文字、成片、字体、音效、其他素材或运行时 |
+| [lemomo-ai/lemo-opuscar@439b98af08b04400f8fd8a8dd19cd773c0c96532](https://github.com/lemomo-ai/lemo-opuscar/tree/439b98af08b04400f8fd8a8dd19cd773c0c96532) | 混合许可（文档与提示词 [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)，代码 MIT，示例影片与静帧 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)；版权人 SecondFirst Pty Ltd, trading as LemoLab；其中 `crayon-world` 贡献作者 `2nd1st`） | [同化风格工艺库（33 式）](routes/directing/craft/styles/README.md) 及同目录六篇分册与 `catalog.json` | 离线考察 33 种新增风格的媒介物理规律、色彩职责与制作方法论并独立撰写为北冥原生工艺与引擎映射。未修改 `cases/vendor/` 只读快照，未引入上游任何源码、文档原文、提示词、字体、音效、成片或静帧 |
 
 ## 14. 核心帧源 OIDN 档的运行时库（不入仓、不分发）
 
