@@ -104,10 +104,16 @@ fn area_light_rect_sample(P: vec3f, light_p: vec3f, axis_u: vec3f, len_u: f32, a
 const RECT_VOS_MIN_S: f32 = 5e-5;
 fn rect_solid_angle_pdf_S(S: f32, x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, len_u: f32, len_v: f32) -> f32 {
   if (S < RECT_VOS_MIN_S) { return S; }
-  let a = vec3f(x0, y0, z0);
-  let b = vec3f(x1, y0, z0);
-  let c = vec3f(x1, y1, z0);
-  let d = vec3f(x0, y1, z0);
+  // 立体角与尺度无关：先用 ldexp 按四角坐标与边长最大值的 2 的整数次幂归一（只改指数不改尾数，常规尺度下零舍入变化，
+  // 且不会被驱动的快数学乘法结合律反推回未缩放的乘积，避免大尺度如 2^44 溢出成 +Inf 或极小尺度如 2^-44 下溢成 0）
+  let scale = max(max(max(abs(x0), abs(x1)), max(abs(y0), abs(y1))), max(abs(z0), max(len_u, len_v)));
+  if (!(scale > 0.0) || bitcast<u32>(scale) >= 0x7f800000u) { return S; }
+  let neg_e = -clamp(i32((bitcast<u32>(scale) >> 23u) & 0xffu) - 127, -126, 126);
+  let neg_e3 = vec3<i32>(neg_e);
+  let a = ldexp(vec3f(x0, y0, z0), neg_e3);
+  let b = ldexp(vec3f(x1, y0, z0), neg_e3);
+  let c = ldexp(vec3f(x1, y1, z0), neg_e3);
+  let d = ldexp(vec3f(x0, y1, z0), neg_e3);
   let ab = dot(a, b);
   let ac = dot(a, c);
   let bc = dot(b, c);
@@ -118,7 +124,7 @@ fn rect_solid_angle_pdf_S(S: f32, x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, l
   let rb = len_ccl(b);
   let rc = len_ccl(c);
   let rd = len_ccl(d);
-  let n = abs(z0) * len_u * len_v;
+  let n = ldexp(abs(z0), neg_e) * ldexp(len_u, neg_e) * ldexp(len_v, neg_e);
   let m1 = ra * rb * rc + ab * rc + ac * rb + bc * ra;
   let m2 = ra * rc * rd + ac * rd + ad * rc + cd * ra;
   // 上面的点积判断成立时这一句恒真（m1、m2 是正数之和：长度为正，点积都大于 0），现在不会走到；留着防以后改了点积判断

@@ -3584,13 +3584,16 @@ mod tests {
             }
             // 硬件求交。镂空面片步进到射线终点之外：照没打到算，不把负的最大距离交给查询
             assert!(k.contains("if (t0 > tmax_in) {"));
-            // 跳过自己的图元、局部求交的逐次步进：下一段的起点至少是最小的规格化数（位 0x00800000，编出来的源码里写成十进制；
-            // 0 往上一位是非规格化数，硬件会冲回 0）；起点越过终点就没有下一段
+            // 跳过自己的图元、局部求交的逐次步进：统一通过 next_f32_pos 归一化 ±0/负数、夹到最小规格化正数（0x00800000 = 8388608u）
+            // 到 +Inf（0x7f800000 = 2139095040u），查询入口无条件检查有效区间 t0 >= 0 && t0 <= tmax_in
             assert!(!k.contains("bitcast<f32>(bitcast<u32>(ts) + 1u)") && !k.contains("bitcast<f32>(bitcast<u32>(h.t) + 1u)"));
-            assert!(k.contains("lo = bitcast<f32>(max(bitcast<u32>(ts) + 1u, 8388608u));") && k.contains("lo = bitcast<f32>(max(bitcast<u32>(h.t) + 1u, 8388608u));"));
-            assert!(k.contains("if (lo > hi) {"));
-            // 过程几何的候选按这次查询自己的起始距离收：起始距离之前的不生成命中，也不覆写已经记下的那一个
-            assert!(k.contains("c.world_to_object * vec4<f32>(d, 0.0), tmin, tmax);") && !k.contains("c.world_to_object * vec4<f32>(d, 0.0), 0.0, tmax);"));
+            assert!(k.contains("let x = select(t, 0.0, t <= 0.0);"));
+            assert!(k.contains("return bitcast<f32>(max(min(bitcast<u32>(x) + 1u, 2139095040u), 8388608u));"));
+            assert!(k.contains("let lo = next_f32_pos(ts);") && k.contains("lo = next_f32_pos(h.t);"));
+            assert!(k.contains("if (!(t0 >= 0.0 && t0 <= tmax_in)) {"));
+            assert!(k.contains("if (!need_skip && lo <= tmax_in && !tmin_shift_overshoots(o, d, lo)) {") && k.contains("if (lo >= ray.tmax) {"));
+            // 过程几何的候选按这次查询自己的起始距离 t0 收：起始距离之前的不生成命中，也不覆写已经记下的那一个
+            assert!(k.contains("c.world_to_object * vec4<f32>(d, 0.0), t0, tmax);") && !k.contains("c.world_to_object * vec4<f32>(d, 0.0), 0.0, tmax);"));
         }
     }
 
@@ -3753,5 +3756,268 @@ mod tests {
         let have: Vec<&str> = r["adapterFeatures"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
         assert!(r["deviceFeatures"].as_array().unwrap().iter().all(|f| have.contains(&f.as_str().unwrap())));
         assert_eq!(r["hwrt"], g.hwrt);
+    }
+
+    /// 北冥：直接在目标显卡上跑核心着色器里的无偏反三角与面光立体角函数（`util.wgsl` 的 `atan2_pos`、`safe_asinf`，
+    /// `area_light.wgsl` 的 `rect_solid_angle_pdf_S`、`sun_light_eval_from_intersection`）：
+    /// 1) `atan2_pos` 的坐标轴、零点、`tan(π/8)` 分段两侧、极端比例（如 `2^-4 / 2^126` 不溢出），以及 `[1e-4, 100]`
+    ///    上的分段 ULP 误差、符号均值偏差与实测 GPU 耗时；
+    /// 2) `rect_solid_angle_pdf_S` 在常规尺度、超大尺度 `2^44` 与极小尺度 `2^-44` 下的尺度不变性与防溢出；
+    /// 3) 平行光盘半角还原 `2 * safe_asinf(sqrt(0.5 * one_minus_cosangle))` 与 `sun_light_eval_from_intersection` 盘内外边界。
+    /// 没有显卡时跳过。
+    #[test]
+    fn integrator_math_boundaries_and_accuracy_on_gpu() {
+        let g = match super::Gpu::new_with(super::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let d = &g.device;
+        let info = g.adapter.get_info();
+        let prelude = "fn lookup_table_fetch(i: i32) -> f32 { return 0.0; }\nfn table_ggx_gen_schlick_ior_s() -> i32 { return 0; }\nfn table_ggx_gen_schlick_s() -> i32 { return 0; }\n";
+        let shared = format!(
+            "{prelude}\n{}\n{}\n{}\n{}\n",
+            include_str!("../../shaders/microfacet.wgsl"),
+            include_str!("../../shaders/util.wgsl"),
+            include_str!("../../shaders/area_light.wgsl"),
+            include_str!("../../shaders/ggx_tables.wgsl"),
+        );
+
+        let run_compute = |entry_wgsl: &str, input: &[f32], out_len: usize| -> (Vec<f32>, f64) {
+            let src = format!("{shared}\n{entry_wgsl}");
+            let scope = d.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("integrator-math-test"),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
+            let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("integrator-math-pipe"),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            let in_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(input),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let out_bytes = (out_len * 4) as u64;
+            let out_buf = d.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: out_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let read_buf = d.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: out_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: in_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: out_buf.as_entire_binding() },
+                ],
+            });
+            let groups = ((out_len as u32) + 63) / 64;
+            let t0 = std::time::Instant::now();
+            let mut enc = d.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(groups, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(&out_buf, 0, &read_buf, 0, out_bytes);
+            g.queue.submit([enc.finish()]);
+            assert!(pollster::block_on(scope.pop()).is_none(), "validation error in integrator math compute test");
+            read_buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            d.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let out: Vec<f32> = bytemuck::cast_slice(&read_buf.slice(..).get_mapped_range().unwrap()).to_vec();
+            (out, elapsed_ms)
+        };
+
+        // 1) atan2_pos: axes, tan(pi/8) transition sides, extreme ratios, and [1e-4, 100] accuracy/bias/timing
+        let mut atan_cases: Vec<(f32, f32, bool)> = vec![
+            (0.0, 0.0, false),
+            (0.0, 1.0, false),
+            (-0.0, 1.0, false),
+            (1.0, 0.0, false),
+            (1.0, -0.0, false),
+            (1.0, 1.0, false),
+            (0.41421354, 1.0, true), // just below tan(pi/8), swap=false
+            (0.41421356, 1.0, true), // at tan(pi/8), swap=false
+            (0.41421360, 1.0, true), // just above tan(pi/8), swap=false
+            (1.0, 0.41421354, true), // just below tan(pi/8), swap=true
+            (1.0, 0.41421356, true), // at tan(pi/8), swap=true
+            (1.0, 0.41421360, true), // just above tan(pi/8), swap=true
+            (2.0_f32.powi(-4), 2.0_f32.powi(126), false),
+            (2.0_f32.powi(126), 2.0_f32.powi(-4), false),
+            (2.0_f32.powi(126), 2.0_f32.powi(126), false),
+            (2.0_f32.powi(-120), 2.0_f32.powi(-120), false),
+        ];
+        let n_fixed = atan_cases.len();
+        let n_sweep = 65536usize;
+        for i in 0..n_sweep {
+            let frac = i as f64 / (n_sweep - 1) as f64;
+            let r = 10.0_f64.powf(-4.0 + 6.0 * frac) as f32; // [1e-4, 100]
+            atan_cases.push((r, 1.0, true));
+        }
+        let atan_in: Vec<f32> = atan_cases.iter().flat_map(|&(y, x, _)| [y, x]).collect();
+        let (atan_out, atan_ms) = run_compute(
+            "@group(0) @binding(0) var<storage, read> inp: array<f32>;\n\
+             @group(0) @binding(1) var<storage, read_write> outp: array<f32>;\n\
+             @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid: vec3u) {\n\
+               let i = gid.x;\n\
+               if (i >= arrayLength(&outp)) { return; }\n\
+               outp[i] = atan2_pos(inp[i * 2u], inp[i * 2u + 1u]);\n\
+             }\n",
+            &atan_in,
+            atan_cases.len(),
+        );
+        let ulp_diff = |got: f32, want: f64| -> f64 {
+            let w32 = want as f32;
+            let step = (f32::from_bits(w32.to_bits() + 1) - w32) as f64;
+            if step == 0.0 { 0.0 } else { (got as f64 - want) / step }
+        };
+        assert_eq!(atan_out[0], 0.0, "atan2_pos(0, 0)");
+        assert_eq!(atan_out[1], 0.0, "atan2_pos(0, 1)");
+        assert_eq!(atan_out[2], 0.0, "atan2_pos(-0, 1)");
+        assert!((atan_out[3] - std::f32::consts::FRAC_PI_2).abs() <= 1e-7, "atan2_pos(1, 0)={}", atan_out[3]);
+        assert!((atan_out[4] - std::f32::consts::FRAC_PI_2).abs() <= 1e-7, "atan2_pos(1, -0)={}", atan_out[4]);
+        assert!((atan_out[5] - std::f32::consts::FRAC_PI_4).abs() <= 1e-7, "atan2_pos(1, 1)={}", atan_out[5]);
+        // tan(pi/8) transition: monotonic & within 2 ULP on both swap=false and swap=true
+        assert!(atan_out[6] <= atan_out[7] && atan_out[7] <= atan_out[8], "non-monotone around tan(pi/8) swap=false: {:?}", &atan_out[6..9]);
+        assert!(atan_out[9] >= atan_out[10] && atan_out[10] >= atan_out[11], "non-monotone around tan(pi/8) swap=true: {:?}", &atan_out[9..12]);
+        for i in 6..12 {
+            let (y, x, _) = atan_cases[i];
+            let err = ulp_diff(atan_out[i], (y as f64).atan2(x as f64)).abs();
+            assert!(err <= 2.0, "tan(pi/8) case {i} ({y}, {x}): got={}, err={err:.3} ULP", atan_out[i]);
+        }
+        // Extreme ratios: finite, no overflow in unselected branch
+        assert!(atan_out[12].is_finite() && (atan_out[12] as f64 - 2.0_f64.powi(-130)).abs() <= 1e-38, "extreme (2^-4, 2^126)={}", atan_out[12]);
+        assert!(atan_out[13].is_finite() && (atan_out[13] - std::f32::consts::FRAC_PI_2).abs() <= 1e-6, "extreme (2^126, 2^-4)={}", atan_out[13]);
+        assert!(atan_out[14].is_finite() && (atan_out[14] - std::f32::consts::FRAC_PI_4).abs() <= 1e-6, "extreme (2^126, 2^126)={}", atan_out[14]);
+        assert!(atan_out[15].is_finite() && (atan_out[15] - std::f32::consts::FRAC_PI_4).abs() <= 1e-6, "extreme (2^-120, 2^-120)={}", atan_out[15]);
+        // Accuracy sweep across [1e-4, 100]
+        let bands = [(1e-4_f64, 1e-2_f64), (1e-2, 0.5), (0.5, 2.0), (2.0, 100.01)];
+        let mut band_sum = [0.0_f64; 4];
+        let mut band_cnt = [0usize; 4];
+        let mut max_ulp = 0.0_f64;
+        for i in n_fixed..atan_cases.len() {
+            let (y, x, _) = atan_cases[i];
+            let got = atan_out[i];
+            assert!(got.is_finite(), "atan2_pos non-finite at ({y}, {x})");
+            let u = ulp_diff(got, (y as f64).atan2(x as f64));
+            if u.abs() > max_ulp { max_ulp = u.abs(); }
+            for (b, &(lo, hi)) in bands.iter().enumerate() {
+                if (y as f64) >= lo && (y as f64) < hi {
+                    band_sum[b] += u;
+                    band_cnt[b] += 1;
+                }
+            }
+        }
+        let band_means: Vec<f64> = (0..4).map(|b| band_sum[b] / band_cnt[b] as f64).collect();
+        eprintln!(
+            "integrator_math [{} / {:?}] atan2_pos({n_sweep} pts): max_ulp={max_ulp:.3}, band_mean_ulp={:?}, gpu_ms={atan_ms:.2}",
+            info.name, info.backend, band_means.iter().map(|v| format!("{v:+.4}")).collect::<Vec<_>>()
+        );
+        assert!(max_ulp <= 2.5, "atan2_pos max_ulp={max_ulp:.3} > 2.5");
+        for (b, &m) in band_means.iter().enumerate() {
+            assert!(m.abs() <= 0.1, "atan2_pos band {b} mean ULP bias {m:+.4} exceeds 0.1");
+        }
+
+        // 2) rect_solid_angle_pdf_S: scale 1, extreme scale 2^44 (overflow guard), tiny scale 2^-44, plus negative controls
+        let rect_case = |s: f32, scale: f32| -> [f32; 8] {
+            [s, -0.5 * scale, 0.5 * scale, -0.5 * scale, 0.5 * scale, -1.0 * scale, 1.0 * scale, 1.0 * scale]
+        };
+        let exact_unit_vos = {
+            // 1x1 square at z=-1: corners (+-0.5, +-0.5, -1), exact solid angle = 4 * asin(1/6) -> 4 * atan(0.25 / sqrt(1.5))
+            4.0_f64 * (0.25_f64 / (1.5_f64).sqrt()).atan()
+        };
+        let rect_cases: Vec<[f32; 8]> = vec![
+            rect_case(0.8, 1.0),                 // standard scale
+            rect_case(0.8, 2.0_f32.powi(44)),    // large scale 2^44: previously overflowed n, m1, m2 to +Inf
+            rect_case(0.8, 2.0_f32.powi(-44)),   // tiny scale 2^-44: previously underflowed to 0
+            rect_case(1e-6, 1.0),                // below RECT_VOS_MIN_S -> returns S unchanged
+            [0.8, -4.0, 4.0, -4.0, 4.0, -0.5, 8.0, 8.0], // obtuse corners (dot <= 0) -> returns S unchanged
+        ];
+        let rect_in: Vec<f32> = rect_cases.iter().flat_map(|c| *c).collect();
+        let (rect_out, rect_ms) = run_compute(
+            "@group(0) @binding(0) var<storage, read> inp: array<f32>;\n\
+             @group(0) @binding(1) var<storage, read_write> outp: array<f32>;\n\
+             @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid: vec3u) {\n\
+               let i = gid.x;\n\
+               if (i >= arrayLength(&outp)) { return; }\n\
+               let b = i * 8u;\n\
+               outp[i] = rect_solid_angle_pdf_S(inp[b], inp[b+1u], inp[b+2u], inp[b+3u], inp[b+4u], inp[b+5u], inp[b+6u], inp[b+7u]);\n\
+             }\n",
+            &rect_in,
+            rect_cases.len(),
+        );
+        eprintln!("integrator_math [{} / {:?}] rect_solid_angle_pdf_S: got={rect_out:?}, exact={exact_unit_vos:.8}, gpu_ms={rect_ms:.2}", info.name, info.backend);
+        for (i, &v) in rect_out.iter().enumerate() {
+            assert!(v.is_finite(), "rect_solid_angle_pdf_S[{i}] non-finite: {v}");
+        }
+        for i in 0..3 {
+            let rel = ((rect_out[i] as f64) - exact_unit_vos).abs() / exact_unit_vos;
+            assert!(rel <= 1e-5, "rect_solid_angle_pdf_S[{i}]={:.8} vs exact {exact_unit_vos:.8} (rel={rel:.2e})", rect_out[i]);
+        }
+        assert_eq!(rect_out[0].to_bits(), rect_out[1].to_bits(), "power-of-two scaling should preserve bits at 2^44");
+        assert_eq!(rect_out[0].to_bits(), rect_out[2].to_bits(), "power-of-two scaling should preserve bits at 2^-44");
+        assert_eq!(rect_out[3], 1e-6_f32, "small S fallback");
+        assert_eq!(rect_out[4], 0.8_f32, "obtuse corner fallback");
+
+        // 3) Sun disk half-angle recovery (2 * safe_asinf(sqrt(0.5 * one_minus_cosangle))) & inside/outside boundary
+        let half_degs = [0.05_f64, 0.265, 2.5, 15.0];
+        let mut sun_in: Vec<f32> = Vec::new();
+        for &deg in &half_degs {
+            let half = deg.to_radians();
+            let omc = (2.0 * (0.5 * half).sin().powi(2)) as f32;
+            let inside = half * (1.0 - 5e-4);
+            let outside = half * (1.0 + 5e-4);
+            // Pack (omc, inside_theta, outside_theta, 0)
+            sun_in.extend_from_slice(&[omc, inside as f32, outside as f32, 0.0]);
+        }
+        let (sun_out, sun_ms) = run_compute(
+            "@group(0) @binding(0) var<storage, read> inp: array<f32>;\n\
+             @group(0) @binding(1) var<storage, read_write> outp: array<f32>;\n\
+             @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid: vec3u) {\n\
+               let i = gid.x;\n\
+               if (i >= arrayLength(&outp) / 4u) { return; }\n\
+               let b = i * 4u;\n\
+               let omc = inp[b];\n\
+               let angle = 2.0 * safe_asinf(sqrt(0.5 * omc));\n\
+               let co = vec3f(0.0, 0.0, -1.0);\n\
+               let ti = inp[b + 1u];\n\
+               let to = inp[b + 2u];\n\
+               let ei = sun_light_eval_from_intersection(co, angle, 1.0, M_1_2PI_F / omc, vec3f(sin(ti), 0.0, cos(ti)));\n\
+               let eo = sun_light_eval_from_intersection(co, angle, 1.0, M_1_2PI_F / omc, vec3f(sin(to), 0.0, cos(to)));\n\
+               outp[b] = angle;\n\
+               outp[b + 1u] = ei.eval_fac;\n\
+               outp[b + 2u] = eo.eval_fac;\n\
+               outp[b + 3u] = ei.pdf;\n\
+             }\n",
+            &sun_in,
+            half_degs.len() * 4,
+        );
+        for (i, &deg) in half_degs.iter().enumerate() {
+            let want = deg.to_radians();
+            let got = sun_out[i * 4];
+            let err_ulp = ulp_diff(got, want).abs();
+            let ei = sun_out[i * 4 + 1];
+            let eo = sun_out[i * 4 + 2];
+            let pdf = sun_out[i * 4 + 3];
+            eprintln!("integrator_math [{} / {:?}] sun half={deg}deg: angle_ulp={err_ulp:.2}, inside={ei}, outside={eo}, pdf={pdf:.4}, gpu_ms={sun_ms:.2}", info.name, info.backend);
+            assert!(err_ulp <= 4.0, "sun half={deg}deg: angle={got} vs {want} ({err_ulp:.2} ULP)");
+            assert_eq!(ei, 1.0, "sun half={deg}deg: ray inside disk missed");
+            assert_eq!(eo, 0.0, "sun half={deg}deg: ray outside disk hit");
+            assert!(pdf.is_finite() && pdf > 0.0, "sun half={deg}deg: bad pdf={pdf}");
+        }
     }
 }

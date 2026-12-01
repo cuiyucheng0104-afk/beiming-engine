@@ -120,40 +120,32 @@ fn hit_object(h: Hit) -> u32 {
 @if(hwrt) fn trace_local(ray: Ray, object: u32, lcg_state: u32, max_hits: u32) -> LocalIntersection {
     var r = LocalIntersection();
     r.lcg_state = lcg_state;
-    if (state.legacy.rays_off) { return r; }
-    // 起点固定在 ray.P，每步从上一个命中的距离之后的下一个 f32 再查：距离只增不减，同一距离上的第二个三角形（公共边）
-    // 不再收，与 local_record 的「距离相同不算」一致；不会在公共边两侧的两个三角形之间来回打。
-    // 若硬件光线查询以平移起点实现 tmin，当下一个 f32 落在起点坐标的舍入步长以内时会重复打中同一个三角形，此时不重复记录，
-    // 按几何步长推过舍入下限（同 trace_hw.wgsl 的 trace_opaque_from）
-    var lo = ray.tmin;
+    if (state.legacy.rays_off || !(ray.tmin < ray.tmax)) { return r; }
+    // 起点固定在 ray.P，先沿不透明快路径每步从上一个命中的距离之后的下一个 f32 再查：距离只增不减，同一距离上的第二个三角形
+    // （公共边）不再收，与 local_record 的「距离相同不算」一致；不会在公共边两侧的两个三角形之间来回打。
+    // 若硬件光线查询以平移起点实现 tmin 而导致推进 1 ULP 后重复命中同一三角形（或步进次数耗尽仍未扫完区间），
+    // 则退回原射线区间上的候选枚举（TRACE_QUERY_LOCAL），按原射线距离枚举全部命中并经 local_record 去重与蓄水池抽样，绝不跨过薄层
+    var lo = select(ray.tmin, 0.0, ray.tmin == 0.0);
     var prev_tri = 0xffffffffu;
     var prev_inst = NO_INST;
-    var step = 0.0;
-    var steps = 0u;
-    for (var k = 0u; k < LOCAL_STEPS * 4u && steps < LOCAL_STEPS; k++) {
+    var prev_t = -1.0;
+    var fallback = true;
+    for (var k = 0u; k < LOCAL_STEPS; k++) {
         let h = trace_opaque_from(ray.P, ray.D, lo, ray.tmax, 0xffu, false);
-        if (h.tri == 0xffffffffu || h.t >= ray.tmax) { break; }
-        if (!is_proc(h) && h.tri == prev_tri && h.inst == prev_inst) {
-            let cur = max(lo, h.t);
-            if (step == 0.0) {
-                let p = ray.P + ray.D * cur;
-                let m = max(max(abs(p.x), max(abs(p.y), abs(p.z))), 1.0 / 32.0);
-                step = m * 2.3841858e-7;
-            } else {
-                step *= 4.0;
-            }
-            let nxt = bitcast<f32>(max(bitcast<u32>(cur) + 1u, 0x00800000u));
-            lo = max(nxt, cur + step);
-            if (lo >= ray.tmax) { break; }
-            continue;
+        if (h.tri == 0xffffffffu || h.t >= ray.tmax) {
+            fallback = false;
+            break;
+        }
+        if ((k > 0u && h.t <= prev_t) || (!is_proc(h) && h.tri == prev_tri && h.inst == prev_inst)) {
+            break;
         }
         prev_tri = h.tri;
         prev_inst = h.inst;
-        step = 0.0;
-        steps += 1u;
+        prev_t = h.t;
         if (!is_proc(h) && h.t > ray.tmin && hit_object(h) == object) {
             if (max_hits == 0u) {
                 r.num_hits = 1u;
+                fallback = false;
                 break;
             }
             var lh = LocalHit();
@@ -164,8 +156,22 @@ fn hit_object(h: Hit) -> u32 {
             lh.inst = h.inst;
             local_record(&r, lh, max_hits);
         }
-        // （至少是最小的规格化数：同 trace_hw.wgsl 的 trace_opaque_from）
-        lo = bitcast<f32>(max(bitcast<u32>(h.t) + 1u, 0x00800000u));
+        lo = next_f32_pos(h.t);
+        if (lo >= ray.tmax) {
+            fallback = false;
+            break;
+        }
+        if (tmin_shift_overshoots(ray.P, ray.D, lo)) {
+            break;
+        }
+    }
+    if (fallback) {
+        local_query_obj = object;
+        local_query_max = max_hits;
+        local_query_res = LocalIntersection();
+        local_query_res.lcg_state = lcg_state;
+        _ = trace_query(ray.P, ray.D, ray.tmin, ray.tmax, 0xffu, false, TRACE_QUERY_LOCAL);
+        return local_query_res;
     }
     return r;
 }
