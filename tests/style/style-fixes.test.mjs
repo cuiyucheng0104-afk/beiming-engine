@@ -1,11 +1,16 @@
 // 画风注册表与字体加载回归测试：node --test tests/style/style-fixes.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   parseStyleRef, parseLookPreset, loadRegistrySync, loadStyleSync, setStyleJsonLoader,
   resolveLook, checkOverrides, mergeParams, validateStyleLock, StyleError,
 } from '../../engine/style/index.js';
 import { loadFilmFonts } from '../../engine/style/fonts.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 function withMockBrowserFonts(fn) {
   const prevFontFace = Object.getOwnPropertyDescriptor(globalThis, 'FontFace');
@@ -223,4 +228,78 @@ test('画风锁定校验：支持 d 路线，并校验强调色 only 规则', ()
   const emptyOnly = structuredClone(base);
   emptyOnly.palette.colors.find(c => c.id === 'window').only = [];
   assert.match(validateStyleLock(emptyOnly).join('\n'), /only/);
+});
+
+test('画风锁定与模板中的 docs/ 文档引用全部存在且行号落在实际内容上', () => {
+  const lockFiles = [
+    'engine/style/beiming-original.v1.json',
+    'routes/directing/templates/style-lock.json',
+  ];
+  const docRefRe = /(?<![A-Za-z0-9_/-])(docs\/[A-Za-z0-9_\u4e00-\u9fff./-]+\.(?:md|json))(?::(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*))?/g;
+  const lineCache = new Map();
+  const readLines = rel => {
+    if (!lineCache.has(rel)) {
+      lineCache.set(rel, fs.readFileSync(path.join(ROOT, rel), 'utf8').split('\n'));
+    }
+    return lineCache.get(rel);
+  };
+
+  for (const relLock of lockFiles) {
+    const raw = fs.readFileSync(path.join(ROOT, relLock), 'utf8');
+    const doc = JSON.parse(raw);
+    assert.deepEqual(validateStyleLock(doc), [], `${relLock} 应通过画风锁定校验`);
+
+    const missing = [];
+    const outOfRange = [];
+    let count = 0;
+    for (const m of raw.matchAll(docRefRe)) {
+      count++;
+      const [, docRel, rangeSpec] = m;
+      const abs = path.join(ROOT, docRel);
+      if (!fs.existsSync(abs)) {
+        missing.push(m[0]);
+        continue;
+      }
+      if (!rangeSpec) continue;
+      const lines = readLines(docRel);
+      for (const part of rangeSpec.split(',')) {
+        const [aStr, bStr] = part.split('-');
+        const start = Number(aStr);
+        const end = bStr === undefined ? start : Number(bStr);
+        if (!(start >= 1 && end >= start && end <= lines.length)) {
+          outOfRange.push(`${m[0]}（共 ${lines.length} 行）`);
+        }
+      }
+    }
+    assert.ok(count >= 14, `${relLock} 应包含可核对的 docs/ 引用`);
+    assert.deepEqual(missing, [], `${relLock} 不应存在指向缺失文档的引用`);
+    assert.deepEqual(outOfRange, [], `${relLock} 引用的文档行号不得越界`);
+    assert.equal(raw.includes('docs/作品.md'), false, `${relLock} 不得残留已更名的 docs/作品.md 引用`);
+
+    // 核对各字段里 docs/北冥样片.md 的行号确实落在对应段落
+    const sampleLines = readLines('docs/北冥样片.md');
+    const checkFieldRef = (text, expectedRef, expectedPattern) => {
+      assert.ok(text.includes(expectedRef), `${relLock} 应引用 ${expectedRef}，实际：${text}`);
+      const m = /docs\/北冥样片\.md:(\d+)(?:-(\d+))?/.exec(expectedRef);
+      if (m) {
+        const a = Number(m[1]);
+        const b = m[2] ? Number(m[2]) : a;
+        assert.match(sampleLines.slice(a - 1, b).join('\n'), expectedPattern, `${expectedRef} 对应原文不符`);
+      }
+    };
+    checkFieldRef(doc.palette.rules.join('\n'), 'docs/北冥样片.md:49-55', /现实层[\s\S]*眼镜显示层/);
+    checkFieldRef(doc.colorScript.source, 'docs/北冥样片.md:57-67', /色板由冷到暖/);
+    checkFieldRef(doc.colorScript.segments.find(s => s.id === 'fog-night').valueKeySource, 'docs/北冥样片.md:61', /雾夜/);
+    checkFieldRef(doc.colorScript.segments.find(s => s.id === 'city-lights').valueKeySource, 'docs/北冥样片.md:62', /城市灯海/);
+    checkFieldRef(doc.colorScript.segments.find(s => s.id === 'moon-river').valueKeySource, 'docs/北冥样片.md:63', /月光下江/);
+    checkFieldRef(doc.colorScript.segments.find(s => s.id === 'lights-out').valueKeySource, 'docs/北冥样片.md:64', /关灯/);
+    checkFieldRef(doc.light.key.intent, 'docs/北冥样片.md:65', /日出/);
+    checkFieldRef(doc.camera.rulesSource, 'docs/北冥样片.md:73-76', /固定机位或缓推/);
+    checkFieldRef(doc.motion.source, 'docs/北冥样片.md:78-88', /帧节奏/);
+    checkFieldRef(doc.form.rules.join('\n'), 'docs/北冥样片.md:32', /鲲.*600 米/);
+    checkFieldRef(doc.soundPalette.rules.join('\n'), 'docs/北冥样片.md:92', /配乐稀疏/);
+    checkFieldRef(doc.soundPalette.source, 'docs/北冥样片.md:92-94', /配乐稀疏[\s\S]*提示音/);
+    checkFieldRef(doc.overlay.source, 'docs/北冥样片.md:47-55', /两层世界[\s\S]*眼镜显示层/);
+    assert.ok(doc.sources.includes('docs/北冥样片.md'), `${relLock} 的 sources 应列出 docs/北冥样片.md`);
+  }
 });
