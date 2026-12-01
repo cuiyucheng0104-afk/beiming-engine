@@ -18,8 +18,10 @@ import { pathToFileURL } from 'node:url';
 import { EXIT, FilmError } from './exit.mjs';
 import { ROOT } from './repo.mjs';
 import { linkOrCopy } from './cache.mjs';
+import { addUsageRecord } from './session.mjs';
 import { mix, cuecheck, mux, preview } from '../../../engine/render/build.mjs';
 import { COLOR, TAGS } from '../../../engine/render/lib/ffmpeg.mjs';
+import { frameClock, writeUsageFile } from '../../../engine/render/lib/usage.mjs';
 
 const SOFTWARE_RE = /swiftshader|llvmpipe|lavapipe|softpipe|software|basic render|\bwarp\b/i;
 const pad6 = n => String(n).padStart(6, '0');
@@ -174,29 +176,119 @@ function pickContrastFrames(textsPath) {
   return [...picked].sort((a, b) => a - b);
 }
 
-async function runServeJobs(ctx, rt, presetsDir, jobs, label) {
+// 从 threert-render serve 单帧应答提取显卡时间（毫秒，口径见 engine/render/README.md「显卡秒的口径」）：
+// 只计 GPU 追踪（trace_ms）+ 像素读回（readback_ms，如有）+ 辅助层（aux_ms，如有），
+// 排除 gpu_init_ms、script_ms、load_ms、bvh_ms、denoise_ms、post_ms、encode_ms。缺 trace_ms 或字段异常一律返回 null（不凑数）。
+export function pathtraceFrameMs(msg) {
+  const t = msg?.stats?.timings_ms;
+  if (!t || typeof t !== 'object') return null;
+  const trace = t.trace_ms;
+  if (!(typeof trace === 'number' && Number.isFinite(trace) && trace >= 0)) return null;
+  const readback = t.readback_ms;
+  if (readback !== undefined && !(typeof readback === 'number' && Number.isFinite(readback) && readback >= 0)) return null;
+  const aux = t.aux_ms;
+  if (aux !== undefined && !(typeof aux === 'number' && Number.isFinite(aux) && aux >= 0)) return null;
+  return trace + (readback ?? 0) + (aux ?? 0);
+}
+
+async function runServeJobs(ctx, rt, presetsDir, jobs, label, { usageFile = null } = {}) {
   if (!jobs.length) return { adapter: ctx.nativeDevice?.device || null, traceMs: 0, jobs: 0 };
   const input = jobs.map(j => JSON.stringify(j)).join('\n') + '\n';
   const timeoutSec = ctx.opts?.timeout || Math.max(300, jobs.length * 45);
-  const r = await ctx.exec(rt.exe, ['serve', '--presets', presetsDir], {
-    label, input, quiet: true, timeoutSec, stallSec: ctx.opts?.stall || 600,
-  });
-  const lines = String(r.stdout || '').split('\n').map(l => l.trim()).filter(Boolean);
-  let adapter = null, traceMs = 0;
+  const expectedIds = new Set(jobs.map(j => j.id));
+  const seenIds = new Set();
   const results = new Map();
-  for (const line of lines) {
-    let msg;
-    try { msg = JSON.parse(line); } catch { continue; }
-    if (msg.ready && msg.adapter) adapter = msg.adapter;
-    if (msg.id !== undefined) {
-      if (msg.ok === false) {
-        ctx.fail(EXIT.RUN, 'pathtrace-job-failed', `threert-render 第 ${msg.id} 号任务失败：${msg.error || line.slice(0, 200)}`,
-          ctx.currentStep ? `完整输出见 ${ctx.relLog(ctx.currentStep)}` : null);
-      }
-      results.set(msg.id, msg);
-      traceMs += Number(msg.stats?.timings_ms?.trace_ms || 0);
+  let adapter = null, traceMs = 0, completedGpuMs = 0, completedFrames = 0, inFlightMs = 0;
+  let readySeen = false, inFlightStart = null, timingInvalid = false, frozen = false, finalized = false, firstJobError = null;
+  const writeUsage = usage => {
+    if (!usageFile) return;
+    try { writeUsageFile(usageFile, { schemaVersion: 1, command: 'pathtrace serve', usage }); } catch { /* 写不了按不完整处理 */ }
+  };
+  const freeze = () => {
+    if (frozen) return;
+    frozen = true;
+    if (inFlightStart !== null) {
+      inFlightMs += Math.max(0, frameClock() - inFlightStart);
+      inFlightStart = null;
     }
+    writeUsage(timingInvalid
+      ? { gpuSeconds: null, renderedFrames: null, final: false, unmetered: 'pathtrace-timings-missing' }
+      : { gpuSeconds: +((completedGpuMs + inFlightMs) / 1000).toFixed(3), renderedFrames: completedFrames, final: false });
+  };
+  const finalize = exited => {
+    if (finalized) return;
+    freeze();
+    if (!exited) return;   // 子进程未确认退出：留 final:false 快照，由 session 标 exit-unconfirmed
+    finalized = true;
+    writeUsage(timingInvalid
+      ? { gpuSeconds: null, renderedFrames: null, final: true, unmetered: 'pathtrace-timings-missing' }
+      : { gpuSeconds: +((completedGpuMs + inFlightMs) / 1000).toFixed(3), renderedFrames: completedFrames, final: true });
+  };
+  if (usageFile) {
+    writeUsage({ gpuSeconds: 0, renderedFrames: 0, final: false });
+    addUsageRecord(ctx, usageFile);
   }
+  const onStdoutLine = (raw, stopNow) => {
+    const line = String(raw || '').trim();
+    if (!line) return;
+    let msg;
+    try { msg = JSON.parse(line); } catch { return; }
+    if (msg.ready && msg.adapter) adapter = msg.adapter;
+    if (msg.ready && !frozen && !readySeen) {
+      readySeen = true;
+      inFlightStart = frameClock();
+    }
+    if (msg.id === undefined) return;
+    results.set(msg.id, msg);
+    if (frozen) return;   // 停止/失败后清理期间晚到的应答一律不记
+    if (msg.ok === false) {
+      firstJobError ??= { msg, line };
+      freeze();
+      stopNow?.();
+      return;
+    }
+    if (expectedIds.has(msg.id) && !seenIds.has(msg.id)) {
+      seenIds.add(msg.id);
+      const ms = pathtraceFrameMs(msg);
+      if (ms === null) timingInvalid = true;
+      else {
+        completedGpuMs += ms;
+        traceMs += Number(msg.stats?.timings_ms?.trace_ms || 0);
+      }
+      completedFrames += 1;
+      readySeen = true;
+      inFlightStart = completedFrames < jobs.length ? frameClock() : null;
+    }
+  };
+
+  let r;
+  try {
+    r = await ctx.exec(rt.exe, ['serve', '--presets', presetsDir], {
+      label, input, quiet: true, timeoutSec, stallSec: ctx.opts?.stall || 600,
+      onStdoutLine,
+      onStop: () => freeze(),
+      onStopped: res => finalize(Boolean(res?.exited)),
+    });
+  } catch (e) {
+    finalize(e?.details?.exited !== false);
+    if (firstJobError) {
+      ctx.fail(EXIT.RUN, 'pathtrace-job-failed', `threert-render 第 ${firstJobError.msg.id} 号任务失败：${firstJobError.msg.error || firstJobError.line.slice(0, 200)}`,
+        ctx.currentStep ? `完整输出见 ${ctx.relLog(ctx.currentStep)}` : null);
+    }
+    throw e;
+  }
+  // 兜底：测试若注入不转发 onStdoutLine 的自定义 ctx.exec，按 r.stdout 逐行补解析
+  if (!readySeen && seenIds.size === 0 && r?.stdout) {
+    for (const line of String(r.stdout).split(/\r?\n/)) onStdoutLine(line);
+  }
+  if (firstJobError) {
+    finalize(r?.exited !== false);
+    ctx.fail(EXIT.RUN, 'pathtrace-job-failed', `threert-render 第 ${firstJobError.msg.id} 号任务失败：${firstJobError.msg.error || firstJobError.line.slice(0, 200)}`,
+      ctx.currentStep ? `完整输出见 ${ctx.relLog(ctx.currentStep)}` : null);
+  }
+  if (completedFrames !== jobs.length) timingInvalid = true;
+  inFlightStart = null;
+  finalize(r?.exited !== false);
   for (const j of jobs) {
     if (!fs.existsSync(j.out)) {
       ctx.fail(EXIT.RUN, 'pathtrace-frame-missing', `threert-render 没有写出帧图 ${path.basename(j.out)}`,
@@ -381,7 +473,7 @@ export function createPathtraceStep(opts = {}) {
       let serveStats = { adapter: null, traceMs: 0 };
       if (wireJobs.length) {
         ctx.log(`  路径追踪：新渲 ${jobs.length} 帧${contrastJobs.length ? `（另含文字对照 ${contrastJobs.length} 帧）` : ''}，复用 ${reused} 帧 · preset=${cfg.preset}`);
-        serveStats = await runServeJobs(ctx, rt, presetsDir, wireJobs, `路径追踪渲染（threert-render serve，${wireJobs.length} 张）`);
+        serveStats = await runServeJobs(ctx, rt, presetsDir, wireJobs, `路径追踪渲染（threert-render serve，${wireJobs.length} 张）`, { usageFile: path.join(ctx.run.work, 'pathtrace.usage.json') });
         if (serveStats.adapter && ctx.nativeDevice) ctx.nativeDevice.device = serveStats.adapter;
         for (const j of jobs) {
           linkOrCopy(j.out, path.join(cacheDir, ptFrameName(j._frame)));
@@ -510,7 +602,7 @@ export async function renderPathtraceFrames(ctx, frames, destDir, opts = {}) {
   try {
     if (jobs.length) {
       const wire = jobs.map(({ _frame, ...clean }) => clean);
-      const stats = await runServeJobs(ctx, rt, presetsDir, wire, `光追静帧（threert-render serve，${wire.length} 张）`);
+      const stats = await runServeJobs(ctx, rt, presetsDir, wire, `光追静帧（threert-render serve，${wire.length} 张）`, { usageFile: path.join(ctx.run.work, 'pathtrace-stills.usage.json') });
       if (stats.adapter && ctx.nativeDevice) ctx.nativeDevice.device = stats.adapter;
       for (const j of jobs) {
         linkOrCopy(j.out, path.join(cacheDir, ptFrameName(j._frame)));

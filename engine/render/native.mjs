@@ -51,6 +51,33 @@ const repoRel = p => { const r = relative(ROOT, p); return r.startsWith('..') ? 
 const now = () => performance.now() / 1000;
 const ANSI = /\u001b\[[0-9;]*m/g;
 
+// 从原生运行时自报的 JSON 统计提取显卡秒（口径见 engine/render/README.md「显卡秒的口径」）：
+// 只认带 times.frames 与 times.ms_per_frame（含 wall 与 sink）的详细分段统计，每帧取 wall - sink（排除 setup_s / finish_s / sound_s 与编码 sink）。
+// 命中内部导出缓存（cached: true）或 0 帧报 0；仅有含编码的 APPLIED 摘要、缺分段统计或数值异常一律返回 null（宁可进待补账也不凑数）。
+export function nativeUsageFromStats(stats) {
+  if (!stats || typeof stats !== 'object' || Array.isArray(stats)) return null;
+  if (stats.cached === true) return { gpuSeconds: 0, renderedFrames: 0 };
+  const t = stats.times;
+  if (!t || typeof t !== 'object') return null;
+  const frames = t.frames;
+  if (!Number.isSafeInteger(frames) || frames < 0) return null;
+  if (frames === 0) return { gpuSeconds: 0, renderedFrames: 0 };
+  const m = t.ms_per_frame;
+  if (!m || typeof m !== 'object') return null;
+  const wall = m.wall, sink = m.sink;
+  if (!(typeof wall === 'number' && Number.isFinite(wall) && wall >= 0)) return null;
+  if (!(typeof sink === 'number' && Number.isFinite(sink) && sink >= 0 && sink <= wall)) return null;
+  const totalMs = frames * (wall - sink);
+  if (!Number.isFinite(totalMs) || totalMs < 0) return null;
+  return { gpuSeconds: +(totalMs / 1000).toFixed(3), renderedFrames: frames };
+}
+function usageEnvelopeFields(u) {
+  if (u?.final === true && !u.unmetered && Number.isFinite(u.gpuSeconds) && Number.isSafeInteger(u.renderedFrames)) {
+    return { cost: { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames } };
+  }
+  return { costGap: typeof u?.unmetered === 'string' && u.unmetered ? u.unmetered : 'usage-not-final' };
+}
+
 // ───────── 预检 ─────────
 // FFmpeg 先过环境包的快速预检（与 npm run env:doctor 同一套判据：版本 ≥ 7、带 libx264、ffprobe 可用，修复命令也一样），
 // 再查这条出片链要的组件（aac、ebur128、colorspace）。原生运行时的版本与哈希按 engine/native/runtime.lock.json 核对（更严：哈希不符即 exit 3）。
@@ -390,21 +417,38 @@ async function run(ctx) {
     expected: { width: spec.width, height: spec.height, fps: spec.fps, frames: spec.frames, dur: spec.dur },
     inputs: { film: repoRel(spec.dir), entry: spec.native.entry, sources: {}, assets: assets.hashes, prepared: assets.prepared },
     gpuGuard: guard, outputs: {}, output: null, frameHashes: null, audio: null, aigc: null, checks: {}, qa: null, timing, warnings: [], error: null,
+    // 显卡秒计量占位（口径见 engine/render/README.md「显卡秒的口径」）：清理完成才写 final: true 定稿
+    usage: { gpuSeconds: 0, renderedFrames: 0, final: false },
     technicalAcceptance: { status: 'not-run', evidence: [] },
     creativeAcceptance: { status: 'not-reviewed', reviews: [], events: [], styleComparison: [], issues: [] },
     selfCheck: null,
   };
   for (const f of await sourceFiles(spec.dir)) record.inputs.sources[f] = await sha256File(join(spec.dir, f));
   const runJsonPath = join(runDir, 'run.json');
-  // run.json 的写入排成一条队：中断清理（信号）与失败收尾（被杀的子进程让渲染抛错）可能同时发生
+  // 父进程经 IPC 发 { type: 'stop' }（Windows 上不能靠信号让对方收尾）：按 SIGTERM 触发同一套清理与定稿
+  const onIpc = m => { if (m?.type === 'stop') process.emit('SIGTERM', 'SIGTERM'); };
+  if (process.send) { process.on('message', onIpc); process.channel?.unref(); }
+  // 渲染阶段状态：before（未启 raea，0 帧）| running（raea 运行中，中断/失败拿不准真实显卡秒）| done（raea 已返回统计或确认缺分段统计）
+  let renderState = 'before', measuredUsage = null;
+  const finalUsageFor = midReason => {
+    if (renderState === 'before') return { gpuSeconds: 0, renderedFrames: 0, final: true };
+    if (renderState === 'done') return { ...measuredUsage, final: true };
+    return { gpuSeconds: null, renderedFrames: null, final: true, unmetered: midReason };
+  };
+  // run.json 的写入排成一条队：中断清理（信号）与失败收尾（被杀的子进程让渲染抛错）可能同时发生；
+  // 信号到来瞬间同步置 interrupted，避免子进程被杀触发的 catch 抢先摘掉 cleanup 或用 failed 覆盖 interrupted
   let saving = Promise.resolve(), interrupted = false;
+  const markInterrupted = () => { interrupted = true; };
+  process.prependOnceListener('SIGINT', markInterrupted);
+  process.prependOnceListener('SIGTERM', markInterrupted);
   const save = () => (saving = saving.then(async () => { record.timing.total = now() - T0; record.warnings = getWarnings(); await writeJsonAtomic(runJsonPath, record); }));
   await save();
   const parts = [];
-  const cleanup = onCleanup(async () => {
+  const cleanup = onCleanup(async ({ allExited = true } = {}) => {
     interrupted = true;
     for (const f of parts) await rm(f, { force: true });
     record.status = 'failed'; record.error = { code: 'interrupted', message: '运行被中断（收到 SIGINT / SIGTERM），子进程已终止、半成品已删除' }; record.finishedAt = new Date().toISOString();
+    record.usage = allExited ? finalUsageFor('native-interrupted-mid-render') : { gpuSeconds: null, renderedFrames: null, final: false, unmetered: 'exit-unconfirmed' };
     try { await save(); } catch { /* 尽力 */ }
   });
   const noteDevice = r => {
@@ -435,7 +479,10 @@ async function run(ctx) {
         ? ['render', spec.native.entry, '--frame', String(stillFrames[0]), '-o', rel(`stills/f${pad(stillFrames[0])}.png`)]
         : ['render', spec.native.entry, '--at', stillFrames.join(','), '-o', `${rel('stills')}/`];
       log(`原生草图帧：${stillFrames.join(', ')}（${spec.width}×${spec.height}）`);
+      renderState = 'running';
       const r = await raeaRender(rt, spec, args, { label: '原生草图帧', logFile: join(runDir, 'render.log'), timeoutMs, env });
+      measuredUsage = nativeUsageFromStats(r.stats) ?? { gpuSeconds: null, renderedFrames: null, unmetered: 'native-no-frame-timings' };
+      renderState = 'done';
       if (stillFrames.length > 1) {
         const got = (await readdir(dir)).filter(f => /^frame-\d+\.png$/.test(f)).sort();
         if (got.length !== stillFrames.length) throw fail(EXIT.CONTRACT, 'stills', `要 ${stillFrames.length} 帧，运行时只写出 ${got.length} 帧`);
@@ -446,10 +493,11 @@ async function run(ctx) {
       const outputs = [];
       for (const f of stillFrames) { const file = join(dir, `f${pad(f)}.png`); outputs.push({ path: repoRel(file), sha256: await sha256File(file), kind: 'still' }); }
       record.status = 'rendered'; record.outputs = { stills: outputs }; record.finishedAt = new Date().toISOString();
+      record.usage = finalUsageFor();
       await save();
       offCleanup(cleanup);
       log(`草图帧已写到 ${repoRel(dir)}/（文件名是帧号）。草图帧不是成片，不做交付检查。`);
-      return { outputs: [...outputs, { path: repoRel(runJsonPath), sha256: await sha256File(runJsonPath), kind: 'run-json' }], runJson: repoRel(runJsonPath) };
+      return { outputs: [...outputs, { path: repoRel(runJsonPath), sha256: await sha256File(runJsonPath), kind: 'run-json' }], runJson: repoRel(runJsonPath), data: { runId, status: record.status, frames: stillFrames.length, ...usageEnvelopeFields(record.usage) } };
     }
 
     // 3b 原生渲染
@@ -457,8 +505,11 @@ async function run(ctx) {
     const native = join(runDir, 'native.mp4');
     parts.push(native);
     log(`原生渲染：${spec.width}×${spec.height} ${spec.fps}fps ${spec.frames} 帧，质量 ${quality}，后端 ${env.WGPU_BACKEND || '运行时默认'}`);
+    renderState = 'running';
     const r = await raeaRender(rt, spec, ['render', spec.native.entry, '-o', rel('native.mp4'), '--quality', quality, '--manifest', rel('render.json')],
       { label: '原生渲染', logFile: join(runDir, 'render.log'), timeoutMs, env });
+    measuredUsage = nativeUsageFromStats(r.stats) ?? { gpuSeconds: null, renderedFrames: null, unmetered: 'native-no-frame-timings' };
+    renderState = 'done';
     timing.render = now() - t;
     noteDevice(r);
     record.encoders.master = r.encoder ?? (r.applied && process.platform === 'darwin' ? 'VideoToolbox' : null);
@@ -584,6 +635,7 @@ async function run(ctx) {
     }
 
     record.finishedAt = new Date().toISOString();
+    record.usage = finalUsageFor();
     record.selfCheck = await selfCheck(record, spec.frames);
     await save();
     // out/latest 只在运行目录是 <作品>/out/<run-id>/ 时写；--run-dir 由编排器管理自己的指针
@@ -593,22 +645,30 @@ async function run(ctx) {
     log(`已出片 ${repoRel(runDir)}/：母版 ${(statSync(master).size / 1e6).toFixed(1)} MB（原生编码器 ${record.encoders.master || '未知'}）${record.outputs.web ? `、网页版 ${(statSync(join(runDir, 'web.mp4')).size / 1e6).toFixed(1)} MB` : ''}；`
       + `${spec.width}×${spec.height} ${spec.fps}fps ${spec.frames} 帧${record.audio?.web ? `，${record.audio.web.I} LUFS / ${record.audio.web.TP} dBTP` : ''}；原生渲染 ${timing.render.toFixed(1)} 秒；`
       + `${record.status === 'passed' ? '机器 QA 通过' : '机器 QA 没跑（status = rendered）'}。技术检查通过 ≠ 画面通过：看 contact.jpg 与整片。`);
-    return { outputs, runJson: repoRel(runJsonPath), data: { runId, status: record.status, profile: p.name, frames: spec.frames } };
+    return { outputs, runJson: repoRel(runJsonPath), data: { runId, status: record.status, profile: p.name, frames: spec.frames, ...usageEnvelopeFields(record.usage) } };
   } catch (e) {
+    if (interrupted) throw e;   // 收到信号/IPC stop：由信号清理统一杀子进程、删半成品、写 interrupted 与定稿，这里不摘 cleanup 也不覆盖
     offCleanup(cleanup);
     for (const f of parts) if (f.endsWith('.part')) await rm(f, { force: true });
+    // 先终止可能残留的子进程并确认退出，再写最终运行记录与定稿用量
+    const cleaned = await cleanupAll();
     if (!interrupted) {   // 被信号中断时由清理写 interrupted，这里不覆盖
       record.status = 'failed';
       record.error = e?.code ? { code: e.code, exitCode: e.exitCode, message: e.message, hint: e.hint ?? null } : { code: 'failure.internal', message: String(e?.message || e) };
       record.finishedAt = new Date().toISOString();
+      const midReason = e?.exitCode === EXIT.TIMEOUT ? 'native-timeout-mid-render' : 'native-failed-mid-render';
+      record.usage = cleaned.allExited ? finalUsageFor(midReason) : { gpuSeconds: null, renderedFrames: null, final: false, unmetered: 'exit-unconfirmed' };
       try { record.selfCheck = await selfCheck(record, spec.frames); await save(); } catch { /* 运行目录可能不可写 */ }
     }
-    await cleanupAll();   // 不再抛给命令约定库（它只在抛错时清理）：这里自己终止可能残留的子进程
     // 运行目录已经建好：不抛出，而是把运行记录与已产出的文件交回信封，编排器按 runJson / outputs 找 run.json、QA 报告与日志
     const err = e instanceof CliError ? e : fail(EXIT.FAIL, 'internal', `内部错误：${e?.message ?? e}`, '设环境变量 BEIMING_DEBUG=1 重跑可看到堆栈；仍出错请把命令与 run.json 一起报告');
     if (!(e instanceof CliError) && process.env.BEIMING_DEBUG && e?.stack) log(e.stack);
     if (!String(err.hint ?? '').includes('run.json')) err.hint = `${err.hint ? `${err.hint}；` : ''}运行记录：${repoRel(runJsonPath)}`;
-    return { exitCode: err.exitCode, error: err, runJson: repoRel(runJsonPath), outputs: await runOutputs(runDir, record).catch(() => []), data: { runId, status: record.status } };
+    return { exitCode: err.exitCode, error: err, runJson: repoRel(runJsonPath), outputs: await runOutputs(runDir, record).catch(() => []), data: { runId, status: record.status, ...usageEnvelopeFields(record.usage) } };
+  } finally {
+    process.removeListener('SIGINT', markInterrupted);
+    process.removeListener('SIGTERM', markInterrupted);
+    if (process.send) process.removeListener('message', onIpc);
   }
 }
 

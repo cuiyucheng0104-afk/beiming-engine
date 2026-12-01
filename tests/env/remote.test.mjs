@@ -1014,3 +1014,114 @@ test('remote fetch：远端工作树已清理、本机产物被移走时，保�
     }
   } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
 });
+
+test('端到端：命令退出码 0 但信封声明 data.costGap（例如走守护进程或运行时缺逐帧计量）时，必须标不完整进待补账，绝不按零结算', async () => {
+  const m = miniRepo();
+  try {
+    const gapEnv = JSON.stringify({
+      schemaVersion: 1, ok: true, exitCode: 0, command: 'film stills', error: null, outputs: [], runJson: null, warnings: [],
+      data: { costGap: 'offscreen-daemon' },
+    });
+    const r = cli(m, ['run', ...local(m), '--no-setup', '--json', '--', 'node', '-e', `process.stdout.write(${JSON.stringify(gapEnv)} + '\\n')`]);
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    const rec = JSON.parse(fs.readFileSync(path.join(m.repo, j.runJson), 'utf8'));
+    assert.equal(rec.usage, 'incomplete', '带 costGap 的成功命令不得标 complete');
+    assert.deepEqual(rec.usageGaps, gapsHere(['no-cost', 'cost-gap:offscreen-daemon']));
+    assert.equal(rec.envelope.cost, undefined);
+    assert.equal(rec.envelope.costGap, 'offscreen-daemon');
+    assert.equal(j.remote.usage, 'incomplete');
+    assert.deepEqual(j.remote.usageGaps, gapsHere(['no-cost', 'cost-gap:offscreen-daemon']));
+
+    // 经作业系统派发：虽退出 0，但因 costGap 标不完整 → 必须进待补账、不写假完整账本行
+    const queue = remoteQueue(m, makeJobWorkspace(m.base));
+    const job = enqueueRemote(queue, m, ['node', '-e', `process.stdout.write(${JSON.stringify(gapEnv)} + '\\n')`]);
+    const done = await queue.runJob(job.id);
+    assert.equal(done.status, 'succeeded');
+    assert.equal(queue.readLedger().filter(row => row.jobId === job.id).length, 0, '带 costGap 的轮次不得按假完整写账本');
+    const pending = terminalOf(queue, job.id).pendingSettlement;
+    assert.ok(pending, '必须进待补账');
+    assert.ok(pending.recover.usageGaps.includes('cost-gap:offscreen-daemon'), JSON.stringify(pending.recover.usageGaps));
+
+    // 对照：op=record 在 tree-empty 刷新后仍保留 costGap，不得把带 costGap 的记录误翻成 complete
+    const remoteRecPath = path.join(m.remote, 'runs', `${j.remote.runId}.json`);
+    const stale = JSON.parse(fs.readFileSync(remoteRecPath, 'utf8'));
+    fs.writeFileSync(remoteRecPath, JSON.stringify({ ...stale, cleanup: 'tree-alive', tree: 'tracked', usage: 'incomplete', usageGaps: ['no-cost', 'cost-gap:offscreen-daemon', 'cleanup-tree-alive'] }, null, 2) + '\n');
+    fs.writeFileSync(path.join(m.remote, 'runs', `${j.remote.runId}.tree-empty`), '1');
+    const fetched = cli(m, ['fetch', ...local(m), '--run', j.remote.runId, '--json']);
+    assert.equal(fetched.status, 0, fetched.stderr);
+    const refreshed = JSON.parse(fs.readFileSync(remoteRecPath, 'utf8'));
+    assert.equal(refreshed.cleanup, 'complete');
+    assert.equal(refreshed.usage, 'incomplete', 'tree-empty 刷新不得吞掉 costGap');
+    assert.deepEqual(refreshed.usageGaps, ['no-cost', 'cost-gap:offscreen-daemon']);
+  } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
+});
+
+test('端到端：命令回报 data.cost（含 0 显卡秒的缓存复用与非零显卡秒）时，经作业系统正确写入账本 gpuSeconds 与 renderedFrames', async () => {
+  const m = miniRepo();
+  try {
+    const queue = remoteQueue(m, makeJobWorkspace(m.base));
+    const emit = cost => `process.stdout.write(${JSON.stringify(JSON.stringify({
+      schemaVersion: 1, ok: true, exitCode: 0, command: 'film build', error: null, outputs: [], runJson: null, warnings: [],
+      data: { cost },
+    }))} + '\\n')`;
+    const jobSpent = enqueueRemote(queue, m, ['node', '-e', emit({ gpuSeconds: 2.345, renderedFrames: 12 })]);
+    const doneSpent = await queue.runJob(jobSpent.id);
+    assert.equal(doneSpent.status, 'succeeded');
+    const rowSpent = queue.readLedger().find(row => row.jobId === jobSpent.id);
+    // 在 macOS/Windows（tree: untracked）下 agent 标 cleanup-untracked 会进待补账；验证远端运行记录里的 cost 完整透传
+    if (process.platform === 'linux') {
+      assert.ok(rowSpent, 'Linux 下应直接结算进账本');
+      assert.equal(rowSpent.gpuSeconds, 2.345);
+      assert.equal(rowSpent.renderedFrames, 12);
+    } else {
+      const p = terminalOf(queue, jobSpent.id).pendingSettlement;
+      assert.equal(p?.received?.gpuSeconds, 2.345);
+      assert.equal(p?.received?.renderedFrames, 12);
+    }
+    const jobCached = enqueueRemote(queue, m, ['node', '-e', emit({ gpuSeconds: 0, renderedFrames: 0 })]);
+    await queue.runJob(jobCached.id);
+    if (process.platform === 'linux') {
+      const rowCached = queue.readLedger().find(row => row.jobId === jobCached.id);
+      assert.equal(rowCached.gpuSeconds, 0);
+      assert.equal(rowCached.renderedFrames, 0);
+      assert.equal(rowCached.gpuKnown, true);
+    } else {
+      const p = terminalOf(queue, jobCached.id).pendingSettlement;
+      assert.equal(p?.received?.gpuSeconds, 0);
+      assert.equal(p?.received?.renderedFrames, 0);
+    }
+    // 跨平台直验作业账本结算（含正常非零、缓存复用报 0、以及带 cost-gap 标 incomplete 进待补账）
+    const cases = [
+      { usage: 'complete', usageGaps: [], cost: { gpuSeconds: 2.345, renderedFrames: 12 }, expectLedger: true },
+      { usage: 'complete', usageGaps: [], cost: { gpuSeconds: 0, renderedFrames: 0 }, expectLedger: true },
+      { usage: 'incomplete', usageGaps: ['no-cost', 'cost-gap:render-daemon'], cost: null, expectLedger: false },
+    ];
+    for (const c of cases) {
+      const rq = runnerQueue(fs.mkdtempSync(path.join(m.base, 'rq-')), async (_args, o) => {
+        o.onRunRecord?.({ runId: CUR });
+        return {
+          ok: true, exitCode: 0, sha: RSHA, runId: CUR,
+          remote: { runId: CUR, usage: c.usage, usageGaps: c.usageGaps },
+          manifest: {
+            schemaVersion: 1, runId: CUR, sha: RSHA, exitCode: 0, files: [], usage: c.usage, usageGaps: c.usageGaps,
+            envelope: { ok: true, exitCode: 0, ...(c.cost ? { cost: c.cost } : { costGap: 'render-daemon' }) },
+          },
+        };
+      });
+      const rj = runnerJob(rq);
+      await rq.runJob(rj.id);
+      const rows = rq.readLedger().filter(row => row.jobId === rj.id);
+      if (c.expectLedger) {
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].gpuSeconds, c.cost.gpuSeconds);
+        assert.equal(rows[0].renderedFrames, c.cost.renderedFrames);
+        assert.equal(rows[0].gpuKnown, true);
+      } else {
+        assert.equal(rows.length, 0, '带 cost-gap 不得写账本');
+        assert.deepEqual(terminalOf(rq, rj.id).pendingSettlement.recover.usageGaps, ['no-cost', 'cost-gap:render-daemon']);
+      }
+    }
+  } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
+});
+

@@ -356,8 +356,12 @@ const offscreenEncode = ctx => resolveEncode({ mode: ctx.opts.mode, encoder: ctx
 async function offscreenVideo(ctx) {
   if (!fs.existsSync(offscreenEntry(ctx))) ctx.fail(2, 'no-offscreen-entry', `--renderer offscreen 要作品目录里有 offscreen.mjs：${path.relative(process.cwd(), offscreenEntry(ctx))} 不存在`, '作品要写成双实现（A 路线页面与离屏共用场景），做法见 docs/offscreen/README.md 7.11；不是双实现就去掉 --renderer');
   const out = path.join(ctx.run.work, 'video.mp4');
-  const r = await ctx.exec(process.execPath, [OFFSCREEN_CLI, ...offscreenArgs(ctx), '--out', out, '--json'],
-    { label: '离屏出片（engine/offscreen/cli.mjs）', timeoutSec: ctx.opts.timeout || Math.round(240 + ctx.frames * 2), stallSec: ctx.opts.stall || 300 });
+  // 显卡秒：离屏渲染器写 --usage 计量文件（口径见 lib/usage.mjs），出片编排在它确认退出后只认定稿（tools/film/lib/session.mjs 的 addUsageRecord 同一做法）
+  const usage = path.join(ctx.run.work, 'video.usage.json');
+  (ctx.usageRecords ??= []).push(usage);
+  // --usage 不进 offscreenArgs：那是缓存键的一部分，计量文件的位置每次不同。ipcStop：停止时先发 IPC 停止通知、等它写完定稿
+  const r = await ctx.exec(process.execPath, [OFFSCREEN_CLI, ...offscreenArgs(ctx), '--out', out, '--usage', usage, '--json'],
+    { label: '离屏出片（engine/offscreen/cli.mjs）', timeoutSec: ctx.opts.timeout || Math.round(240 + ctx.frames * 2), stallSec: ctx.opts.stall || 300, ipcStop: true });
   let offData = null;
   try { offData = JSON.parse(String(r?.stdout ?? '').trim()).data ?? null; } catch { /* --json 的 stdout 只有信封；读不到就只记离屏 */ }
   const adapter = offData?.adapter ?? null;
@@ -409,13 +413,14 @@ const video = {
   outputs: ctx => ({ video: 'work/video.mp4', ...(ctx.opts.renderer === 'offscreen' ? {} : {
     telemetry: 'work/telemetry.json', texts: 'work/texts.json', plates: 'work/plates.json',
   }) }),
-  restored: (ctx, meta) => { ctx.gpu = meta.gpu || ctx.meta.probe?.gpu || ctx.gpu; ctx.renderUsage = { reused: true }; },
+  // 整步复用缓存：这一轮没渲，不登记用量记录（出片编排据此记 0）
+  restored: (ctx, meta) => { ctx.gpu = meta.gpu || ctx.meta.probe?.gpu || ctx.gpu; },
   async run(ctx) {
-    // 显卡秒（口径见 lib/usage.mjs）：逐帧渲染器把它写在自己运行记录的 usage 里，出片编排在渲染器退出后读定稿（tools/film/lib/session.mjs）；
-    // 离屏渲染器还没接计量（不在 METERED_COMMANDS 的范围里）
+    // 显卡秒（口径见 lib/usage.mjs）：逐帧渲染器把它写在自己运行记录的 usage 里（离屏渲染器写 --usage 计量文件），
+    // 出片编排在渲染器确认退出后读定稿（tools/film/lib/session.mjs）；起渲染器之前先登记记录的位置
     if (ctx.opts.renderer === 'offscreen') return offscreenVideo(ctx);
     const out = path.join(ctx.run.work, 'video.mp4');
-    ctx.renderUsage = { record: `${out}.run.json` };
+    (ctx.usageRecords ??= []).push(`${out}.run.json`);
     const per = Math.ceil(ctx.frames / ctx.opts.workers);
     const timeoutSec = ctx.opts.timeout || Math.round(240 + per * (ctx.opts.gpu === 'required' ? 6 : 12));
     try {

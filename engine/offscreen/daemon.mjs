@@ -221,7 +221,8 @@ export function computeWorkSignature(workFile) {
   return hash.digest('hex').slice(0, 16);
 }
 
-/** 冷启动与守护进程共用的单套作业执行器（确保输出文件、像素、JSON 信封字段逐字节一致） */
+/** 冷启动与守护进程共用的单套作业执行器（确保输出文件、像素、JSON 信封字段逐字节一致）。
+ *  gpuMeter / signal 只有冷启动的命令行传（显卡秒计量与停止，见 cli.mjs 的 --usage）：交给 frames.mjs 的流水线；守护进程不传，不计量 */
 export async function executeOffscreenJob({
   method,
   params,
@@ -233,6 +234,8 @@ export async function executeOffscreenJob({
   encodePending = null,
   onCleanup = () => () => {},
   onLog = () => {},
+  gpuMeter = null,
+  signal = null,
 }) {
   const warnings = [];
   const humanLines = [];
@@ -333,7 +336,7 @@ export async function executeOffscreenJob({
       const outputs = [];
       const t1 = process.hrtime.bigint();
       await renderFrameList({
-        host, work, frames: params.frameList, inflight: params.inflight,
+        host, work, frames: params.frameList, inflight: params.inflight, gpuMeter, signal,
         onFrame: async (f, px) => {
           if (params.hashFrames) hashes.push(sha16(px));
           const base = `f${String(f).padStart(6, '0')}.png`;
@@ -388,7 +391,7 @@ export async function executeOffscreenJob({
       let done = 0;
       const t1 = process.hrtime.bigint();
       await renderFrames({
-        host, work, from: params.from, to: params.to, inflight: params.inflight, format: pixFmt,
+        host, work, from: params.from, to: params.to, inflight: params.inflight, format: pixFmt, gpuMeter, signal,
         onFrame: async (f, px) => {
           if (params.hashFrames) hashes.push(sha16(px));
           await enc.write(px);
@@ -417,6 +420,7 @@ export async function executeOffscreenJob({
         humanLines,
       };
     } catch (e) {
+      gpuMeter?.stop();   // 先冻结显卡秒计量，再等编码器退出、删半成品
       if (enc && !settled) { try { await enc.abort(); } catch { /* 忽略清理错误 */ } }
       fs.rmSync(partial, { force: true });
       throw e;

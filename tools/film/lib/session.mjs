@@ -51,7 +51,7 @@ export function onInterrupt(fn) { cleanups.add(fn); return () => cleanups.delete
 
 // 收到中断：结束子进程树、还原旧位置、写 run.json、放锁，再按附录 C2 输出信封（--json 时 stdout 仍只有一个对象），以 130 / 143 退出。
 // 收到信号之后，正在跑的子命令再怎么结束（子进程被杀而抛错）都不再输出结果：唯一的信封由这里写（tools/film/cli.mjs 用 wasSignalled 判断）。
-// 信封里带到停止那一刻为止已花的显卡秒（data.cost，只有登记了计量的命令带，见 METERED_COMMANDS）。
+// 信封里带到停止那一刻为止已花的显卡秒（data.cost），量不准时改带 data.costGap（缺口的原因；只有登记了计量的命令带二者之一，见 METERED_COMMANDS）。
 // 收尾期间挡下别处的退出（例如浏览器启动器默认的信号处理会自己以 130 退出），等信封写完再退。
 // 收尾有时限 STOP_DEADLINE_MS：发信封前按单调时钟复查，过了截止就不发信封直接退出；另有一个独立线程的看门狗，
 // 主线程卡在同步操作上（定时器排不上）时到点照样结束本进程，那种情况同样没有信封、不带用量。
@@ -93,7 +93,7 @@ function onSignal(sig) {
       const outputs = ctx ? [...ctx.outputs] : [];
       const runJson = ctx ? rel(path.join(ctx.run.dir, 'run.json')) : null;
       if (runJson && fs.existsSync(path.join(ROOT, runJson))) outputs.push({ path: runJson, sha256: sha256File(path.join(ROOT, runJson)), kind: 'run-json' });
-      const env = envelope({ command: argv[0] && !argv[0].startsWith('-') ? `film ${argv[0]}` : 'film', exitCode: code, error: err, outputs, runJson, warnings: ctx?.warnings || [], data: ctx?.usage ? { cost: ctx.usage } : null });
+      const env = envelope({ command: argv[0] && !argv[0].startsWith('-') ? `film ${argv[0]}` : 'film', exitCode: code, error: err, outputs, runJson, warnings: ctx?.warnings || [], data: ctx ? usageData(ctx) : null });
       if (process.hrtime.bigint() >= deadlineNs) return realExit(code);
       emit(env, { json: argv.includes('--json') });
       // 管道上的 stdout 在 macOS 是异步写：等信封写完再退出（最多 1 秒）
@@ -233,8 +233,10 @@ export async function openSession({ command, kind, filmArg, opts, plan = null })
   };
   // Python 命令行：[解释器, [解释器自带参数（Windows 的 py -3.12）, ...args]]，用法 ctx.exec(...ctx.py([脚本, 参数]), 选项)
   ctx.py = args => [ctx.python || 'python3', [...(ctx.pythonArgs || []), ...args]];
-  // 子进程默认在仓库根运行、用隔离的 TMPDIR，输出记进当前步骤的日志
+  // 子进程默认在仓库根运行、用隔离的 TMPDIR，输出记进当前步骤的日志。
+  // 收尾开始（closeSession）之后不再起新的子进程：还在跑的步骤（并行的几路静帧）不会在清点子进程之后又起一个没人核验、没人计量的渲染
   ctx.exec = (cmd, args, o = {}) => {
+    if (ctx.closing) return Promise.reject(new FilmError(EXIT.RUN, 'session-closing', `这次运行已在收尾，不再启动 ${o.label || path.basename(cmd)}`, null));
     const logFile = o.logFile !== undefined ? o.logFile : (ctx.currentStep ? ctx.logFile(ctx.currentStep) : null);
     return rawExec(cmd, args, { cwd: ROOT, env: ctx.env, ...o, logFile }).then(
       r => { if (r?.exited === false) ctx.exitUnconfirmed = true; return r; },
@@ -475,35 +477,76 @@ async function selfValidate(ctx, body) {
   }
 }
 
-// 接了逐帧显卡秒计量的命令，全仓库只在这里登记：登记了的命令才在信封里报 data.cost（含确认一帧都没渲时的 0），
-// 没登记的命令一律不带（经远程工具派发时据此标为用量不完整、进待补账）。
+// 接了逐帧显卡秒计量的命令，全仓库只在这里登记：登记了的命令在信封里报 data.cost（含确认一帧都没渲时的 0），
+// 量不准时报 data.costGap（缺口的原因，远程派发据此把这一轮标为用量不完整、进待补账，见 tools/remote/agent.mjs）；
+// 没登记的命令（check、qa、review……，不渲帧）二者都不带。
 export const METERED_COMMANDS = Object.freeze({
-  build: '页面型路线（A、C）出片：逐帧渲染器 engine/render/video.mjs 计量',
-  animatic: '页面型路线（A、C）预演：同上',
+  build: '出片（render --final 不给帧段时同此）',
+  animatic: '预演',
+  stills: '风格关键帧（逐帧静帧）',
+  render: '帧段（--frames / --shot 逐帧静帧）',
 });
-export const meteredCommand = ctx => Object.hasOwn(METERED_COMMANDS, ctx.command) &&
-  (ctx.film?.route === 'a' || ctx.film?.route === 'c') && ctx.opts?.renderer !== 'offscreen';
+// 各条出帧路线的显卡秒计量来源（口径统一见 engine/render/lib/usage.mjs）：
+//   每条路线都在起渲染子进程前通过 addUsageRecord 登记计量记录，收尾时经子进程退出核验且全部记录写好定稿（final: true）才相加；
+//   任一子模式或运行时拿不准真实显卡秒（如守护进程、原生运行时缺分段计时、光追缺 timings_ms）时在定稿写 unmetered，
+//   这里一律省略 cost 并输出 costGap（宁可标不完整进待补账也不报假完整）。
+export const ROUTE_USAGE = Object.freeze({
+  page: { metered: true, by: 'engine/render/video.mjs（出片、预演）与 engine/render/still.mjs（静帧、帧段）：运行记录的 usage（--daemon 标 unmetered）' },
+  offscreen: { metered: true, by: 'engine/offscreen/cli.mjs 的 --usage 计量文件（流水线在途帧不重复计；接入守护进程标 unmetered）' },
+  b: { metered: true, by: 'engine/render/native.mjs 运行记录的 usage（认 times.ms_per_frame 的 wall - sink；无分段计时或渲染中途中断标 unmetered）' },
+  d: { metered: true, by: 'tools/film/lib/pathtrace-steps.mjs 写出的计量文件（逐帧 trace_ms + readback_ms，中断时同步冻结在途帧；缺 timings_ms 标 unmetered）' },
+});
+export const usageRoute = ctx => (ctx.film?.route === 'b' ? 'b' : ctx.film?.route === 'd' ? 'd' : ctx.opts?.renderer === 'offscreen' ? 'offscreen' : 'page');
+export const meteredCommand = ctx => Object.hasOwn(METERED_COMMANDS, ctx.command);
 
-// 这一轮实际花的显卡秒（口径见 engine/render/lib/usage.mjs）→ 信封 data.cost 的形状 { gpuSeconds, renderedFrames }；量不到时为 null。
-// 没登记计量的命令是 null；登记了的：没走到逐帧渲染、整步复用缓存是 0；子进程未确认退出或渲染器的运行记录没有定稿是 null。
-export function renderUsage(ctx, { allExited = true } = {}) {
-  if (!meteredCommand(ctx) || !allExited) return null;
-  const u = ctx.renderUsage;
-  if (!u || u.reused) return { gpuSeconds: 0, renderedFrames: 0 };   // 确认一帧都没渲（没走到逐帧渲染、整步复用缓存）
-  let usage;
-  try { usage = JSON.parse(fs.readFileSync(u.record, 'utf8')).usage; } catch { return null; }
-  // 只认渲染器收尾时写的定稿（usage.final）；停止时的快照、被强杀没写完的都不算
-  return usage?.final === true && Number.isFinite(usage.gpuSeconds) && Number.isSafeInteger(usage.renderedFrames) ? { gpuSeconds: usage.gpuSeconds, renderedFrames: usage.renderedFrames } : null;
+// 登记一份渲染器的用量记录（运行记录或 --usage 计量文件）：在起渲染子进程之前登记，收尾时只认它写好的定稿
+export function addUsageRecord(ctx, file) { (ctx.usageRecords ??= []).push(file); }
+
+// 一份记录的定稿 → { usage: { gpuSeconds, renderedFrames } } 或 { gap }：渲染器标了 unmetered（走常驻守护进程）的按它的原因；
+// 停止时的快照（final 为 false）、被强杀没写完的、读不出来的都不算
+function readUsageRecord(file) {
+  let u;
+  try { u = JSON.parse(fs.readFileSync(file, 'utf8')).usage; } catch { return { gap: 'usage-record-missing' }; }
+  if (u?.final !== true) return { gap: 'usage-not-final' };
+  if (typeof u.unmetered === 'string' && u.unmetered) return { gap: u.unmetered };
+  if (!(Number.isFinite(u.gpuSeconds) && u.gpuSeconds >= 0 && Number.isSafeInteger(u.renderedFrames) && u.renderedFrames >= 0)) return { gap: 'usage-not-final' };
+  return { usage: { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames } };
 }
+
+// 这一轮实际花的显卡秒（口径见 engine/render/lib/usage.mjs）→ { cost, gap }：cost 是信封 data.cost 的形状 { gpuSeconds, renderedFrames }，
+// 量不准时 cost 为 null、gap 写原因。没登记计量的命令二者都是 null。登记了的：
+//   路线未接计量 → 缺口；子进程未确认退出 → exit-unconfirmed；一份记录都没登记（没走到逐帧渲染、整步或逐帧复用缓存）→ 0；
+//   登记了的每一份都要有有效定稿才相加，任何一份不是定稿 → 缺口
+export function settleUsage(ctx, { allExited = true } = {}) {
+  if (!meteredCommand(ctx)) return { cost: null, gap: null };
+  const route = ROUTE_USAGE[usageRoute(ctx)];
+  if (!route.metered) return { cost: null, gap: route.gap };
+  if (!allExited) return { cost: null, gap: 'exit-unconfirmed' };
+  let ms = 0, frames = 0;
+  for (const file of ctx.usageRecords || []) {
+    const r = readUsageRecord(file);
+    if (r.gap) return { cost: null, gap: r.gap };
+    ms += Math.round(r.usage.gpuSeconds * 1000);
+    frames += r.usage.renderedFrames;
+  }
+  return { cost: { gpuSeconds: ms / 1000, renderedFrames: frames }, gap: null };
+}
+export const renderUsage = (ctx, o) => settleUsage(ctx, o).cost;
+
+// 信封 data 里的用量：{ cost } 或 { costGap }（closeSession 之后才有）
+export const usageData = ctx => (ctx.usage ? { cost: ctx.usage } : ctx.costGap ? { costGap: ctx.costGap } : null);
 
 // 结束一次运行：无论成败都走这里
 export async function closeSession(ctx, { error = null, complete = false, output = null, frameHashes = null, extra = {} } = {}) {
   if (ctx.closed) return ctx.closed;
   ctx.closed = (async () => {
     const fe = error ? asFilmError(error) : null;
+    ctx.closing = true;
     const stopped = await killAll().catch(() => ({ count: 0, allExited: false, results: [] }));
-    // 只有所有子进程都确认退出、且渲染器写好有效定稿才附带 cost，否则省略（宁可不完整也不报假完整）
-    ctx.usage = renderUsage(ctx, { allExited: Boolean(stopped?.allExited) && !ctx.exitUnconfirmed });
+    // 只有所有子进程都确认退出、且渲染器写好有效定稿才附带 cost，否则省略并写明缺口（宁可不完整也不报假完整）
+    const settled = settleUsage(ctx, { allExited: Boolean(stopped?.allExited) && !ctx.exitUnconfirmed });
+    ctx.usage = settled.cost;
+    ctx.costGap = settled.gap;
     const restored = ctx.legacy.restore();
     const restoredRel = restored.map(r => ({ path: rel(r.path), action: r.action }));
     for (const d of [ctx.run.tmp, path.join(ctx.run.work, 'legacy-backup')]) fs.rmSync(d, { recursive: true, force: true });

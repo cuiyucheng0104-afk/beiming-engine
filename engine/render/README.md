@@ -108,15 +108,24 @@ node engine/render/video.mjs films/x                          # 出到 films/x/o
 
 ### 显卡秒的口径
 
-全仓库只有这一处定义，代码在 `lib/usage.mjs`；出片管线（`beiming/api` 的帧源 render 调用）、逐帧渲染器与出片编排都按它计，作业系统的账本据此记 `gpuSeconds`。
+全仓库只有这一处定义，代码在 `lib/usage.mjs`；出片管线（`beiming/api` 的帧源 render 调用）、逐帧渲染器（页面、离屏、原生、光追）与出片编排都按它计，作业系统的账本据此记 `gpuSeconds`。
 
 - **从哪一刻到哪一刻**：每一路每一帧，从这一帧的页面质检初始化做完、开始渲（定位到这一时刻、画、时间超采样的各个子帧）起，到这一帧的像素读回主机内存那一刻止，单调时钟计。中途的页面质检采样与补丁守卫检查扣掉；读回之后的补丁检查、解码、哈希都不算。
+  - **页面静帧（`still.mjs`）**：同 `video.mjs`，单路计每张从开始渲到像素读回主机内存（扣掉补丁守卫检查，不含写盘、哈希与 `--texts`）。
+  - **离屏渲染器（`engine/offscreen/cli.mjs` 的 `render` / `stills`）**：单设备队列流水线读回（`inflight` 多帧在途），同一路按「有帧在途」的活跃区间计，在途重叠不翻倍、在途归零后的编码与写盘空档不算；`yuv420p` 下 `stateKey` 复用的帧不计。
+  - **原生路线（B，`engine/render/native.mjs`）**：只认运行时自报的逐帧分段统计（`times.frames` × `times.ms_per_frame` 的 `wall - sink`，排除 `setup_s`、`finish_s`、`sound_s` 与编码 `sink`）；命中内部导出缓存报 0。
+  - **光追路线（D，`tools/film/lib/pathtrace-steps.mjs`）**：已完成的每帧取 `threert-render serve` 自报的 `trace_ms + readback_ms`（有辅助层时加 `aux_ms`），排除 `gpu_init_ms`、`script_ms`、`load_ms`、`bvh_ms`、`denoise_ms`、`post_ms`、`encode_ms` 与 FFmpeg 编码。
 - **多路并行**：各路分别计、直接相加。4 路同时各渲 1 秒记 4 显卡秒；它是「占用显卡的工作量」，不是墙钟。
 - **被中断、单帧超时、失败时**：一收到停止、任一路首次单帧超时或渲染失败，所有路的计量同步冻结在这一刻：已读回的帧照上面算，每一路正在渲的那一帧也算到停止那一刻；`renderedFrames` 只数读回完成的帧。清理期间其他路之后才完成的帧不再计。
-- **不算**：浏览器启动与页面加载、续跑复用的块与缓存命中的帧（这一轮没渲）、送编码器与编码、拼接、混音与封装、探测与机器 QA。
-- **写在哪**：`video.mjs` 的运行记录 `usage: { gpuSeconds, renderedFrames, final }`。一收到停止先同步写一份快照（`final: false`，只供事后核对），收尾做完再写定稿（`final: true`）；读用量的一方只认定稿。`film build` 的信封 `data.cost` 是同一个数（见 [tools/film](../../tools/film/README.md)「7. 退出码与 --json」）。
-- **停止通知**：父进程经 IPC 发 `{ type: 'stop' }` 时，渲染器按 SIGTERM 收尾（中止、关浏览器与 FFmpeg、写定稿）并以 143 退出。Windows 上没有能让对方收尾的信号，出片编排一律先发这个通知、等渲染器自己退出，等不到再结束进程树。
-- **还没量的**：离屏渲染器（`--renderer offscreen`）、原生（B）与光追（D）路线、`still.mjs` 与常驻守护进程、`film stills` / `film render` 帧段。哪些命令报用量只登记在 `tools/film/lib/session.mjs` 的 `METERED_COMMANDS` 一处；没登记的信封不带 `data.cost`，经远程工具派发时用量标为不完整、进待补账。
+- **不算**：浏览器 / 运行时启动与页面加载、续跑复用的块与缓存命中的帧（这一轮没渲）、送编码器与编码、拼接、混音与封装、探测与机器 QA。
+- **写在哪**：`video.mjs` / `still.mjs` / `native.mjs` 写在各自运行记录的 `usage: { gpuSeconds, renderedFrames, final }`，离屏 `offscreen` 写在 `--usage <文件>`，光追写在 `work/pathtrace*.usage.json`。收到停止先同步写快照（`final: false`，只供事后核对），子进程与设备收尾完成再写定稿（`final: true`）；读用量的一方只认定稿。出片编排信封的 `data.cost` 是同一口径的汇总（见 [tools/film](../../tools/film/README.md)「7. 退出码与 --json」）。
+- **停止通知**：父进程经 IPC 发 `{ type: 'stop' }` 时，渲染器按 SIGTERM 收尾（冻结计量、关浏览器 / GPU 宿主 / 子进程、写定稿）并以 143 退出。Windows 上没有能让对方收尾的信号，出片编排一律先发这个通知、等渲染器自己退出，等不到再结束进程树。
+- **拿不准的一律标不完整进待补账**：以下子模式无法确认真实显卡秒，定稿写 `unmetered`、信封省略 `data.cost` 并带 `data.costGap`（经远程工具派发时即使退出码 0 也标 `incomplete`、进待补账，绝不凑数或报假零）：
+  - 常驻守护进程模式：`still.mjs --daemon`（`render-daemon`）、`offscreen` 接入守护进程（`offscreen-daemon`）；
+  - 原生（B）运行时缺逐帧分段统计（仅报含编码的 `APPLIED` 摘要或草图帧无分段计时：`native-no-frame-timings`），或在 `raea` 渲染中途被中断 / 超时 / 崩溃（`native-interrupted-mid-render` / `native-timeout-mid-render` / `native-failed-mid-render`）；
+  - 光追（D）运行时应答缺有效 `timings_ms.trace_ms`（`pathtrace-timings-missing`）；
+  - 任何路线强杀后子进程树未确认退出（`exit-unconfirmed`）或未写出 `final: true` 定稿（`usage-not-final` / `usage-record-missing`）。
+  哪些命令报用量只登记在 `tools/film/lib/session.mjs` 的 `METERED_COMMANDS` 一处（`build`、`animatic`、`stills`、`render`）；不渲帧的命令（`mix`、`assemble`、`qa`、`check` 等）既不带 `data.cost` 也不带 `data.costGap`。
 
 ## 8. 失败、信号与退出码
 

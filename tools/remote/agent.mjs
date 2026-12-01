@@ -317,17 +317,27 @@ function envelopeCost(envelope) {
   const cost = envelope?.cost ?? envelope?.data?.cost;
   return cost && typeof cost === 'object' && !Array.isArray(cost) ? cost : null;
 }
+// 命令自己声明的用量缺口（例如走常驻守护进程、运行时缺逐帧计量）：放在 data.costGap 或顶层 costGap，即使退出码 0 也标不完整进待补账
+function envelopeCostGap(envelope) {
+  const gap = envelope?.costGap ?? envelope?.data?.costGap;
+  return typeof gap === 'string' && gap.trim() ? gap.trim() : null;
+}
 // 能证明「用量完整」的 cost：普通对象，且显卡秒已知（gpuSeconds 是不小于 0 的有限数，或有逐帧耗时）。空对象不算。
 const usableCost = cost => cost !== null && typeof cost === 'object' && !Array.isArray(cost) &&
   ((typeof cost.gpuSeconds === 'number' && Number.isFinite(cost.gpuSeconds) && cost.gpuSeconds >= 0) || (Array.isArray(cost.frameMetas) && cost.frameMetas.length > 0));
 // 运行记录里「用量是否完整」的唯一判断（「未启动」回执由控制机另出）。能判完整的只有两种：
-//   命令以退出码 0 正常结束、没被中断（报没报 cost 都算），或者交回了能用的 cost；同时整棵进程树已确认清空。
-// 缺什么写进 usageGaps：no-cost 加上退出的情形（interrupted / exit-nonzero / exit-signal / exit-unknown），cleanup-* 是清理的情形。
-function usageVerdict({ aborted, run, cost }) {
+//   命令以退出码 0 正常结束、没被中断、且没有声明 costGap（报没报 cost 都算），或者交回了能用的 cost；同时整棵进程树已确认清空。
+// 缺什么写进 usageGaps：no-cost 加上退出的情形（interrupted / exit-nonzero / exit-signal / exit-unknown）或 cost-gap:<原因>，cleanup-* 是清理的情形。
+function usageVerdict({ aborted, run, cost, costGap = null }) {
   const gaps = [];
   const cleanExit = !aborted && run.exitKnown && run.signal === null && run.code === 0;
-  if (!cleanExit && !usableCost(cost)) {
-    gaps.push('no-cost', aborted ? 'interrupted' : !run.exitKnown ? 'exit-unknown' : run.signal !== null ? 'exit-signal' : 'exit-nonzero');
+  if (!usableCost(cost)) {
+    if (!cleanExit) {
+      gaps.push('no-cost', aborted ? 'interrupted' : !run.exitKnown ? 'exit-unknown' : run.signal !== null ? 'exit-signal' : 'exit-nonzero');
+      if (costGap) gaps.push(`cost-gap:${costGap}`);
+    } else if (costGap) {
+      gaps.push('no-cost', `cost-gap:${costGap}`);
+    }
   }
   if (run.tree !== 'tracked') gaps.push('cleanup-untracked');
   if (run.cleanup !== 'complete') gaps.push(`cleanup-${run.cleanup}`);
@@ -469,13 +479,14 @@ async function opRun() {
     machine: machine(), env: Object.keys(req.env || {}), venv: venv ? path.basename(venv) : null, setup: setupResult ? { ok: setupResult.ok, steps: setupResult.steps } : null,
     envelope: envelope ? {
       ok: envelope.ok, exitCode: envelope.exitCode, command: envelope.command, error: envelope.error, outputs: envelope.outputs, runJson: envelope.runJson,
-      // 作业自己回报的用量（显卡秒、分档 token 等）原样带回，由控制机一侧按账本口径清洗
+      // 作业自己回报的用量（显卡秒、分档 token 等）或用量缺口原样带回，由控制机一侧按账本口径清洗
       ...(envelopeCost(envelope) && { cost: envelopeCost(envelope) }),
+      ...(envelopeCostGap(envelope) && { costGap: envelopeCostGap(envelope) }),
     } : null,
     files, timing, finishedAt: new Date().toISOString(),
     // 本次作业起的进程清没清空（tree：整棵树能不能确认）；没清空时可能还在消耗没记进来的显卡时间
     cleanup: r.cleanup, tree: r.tree,
-    ...usageVerdict({ aborted, run: r, cost: envelopeCost(envelope) }),
+    ...usageVerdict({ aborted, run: r, cost: envelopeCost(envelope), costGap: envelopeCostGap(envelope) }),
   };
   const manifestPath = path.join(D.runs, `${runId}.json`);
   if (aborted) {
@@ -548,7 +559,7 @@ else if (op === 'record') {
   // 收尾时还有后代在跑（tree-alive），之后看守的小壳确认树已清空：按同一个判定重算用量完整与否，写回持久化的记录
   if (record.cleanup === 'tree-alive' && fs.existsSync(path.join(D.runs, `${req.runId}.tree-empty`))) {
     const run = { exitKnown: record.exitKnown !== false, code: record.exitCode, signal: record.exitSignal ?? null, tree: record.tree, cleanup: 'complete' };
-    record = { ...record, cleanup: 'complete', treeEmptied: true, ...usageVerdict({ aborted: record.error === 'interrupted', run, cost: record.envelope?.cost }) };
+    record = { ...record, cleanup: 'complete', treeEmptied: true, ...usageVerdict({ aborted: record.error === 'interrupted', run, cost: record.envelope?.cost, costGap: record.envelope?.costGap ?? null }) };
     const file = path.join(D.runs, `${req.runId}.json`);
     fs.writeFileSync(`${file}.tmp`, JSON.stringify(record, null, 2) + '\n');
     fs.renameSync(`${file}.tmp`, file);

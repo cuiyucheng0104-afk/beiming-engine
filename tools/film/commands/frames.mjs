@@ -11,7 +11,7 @@ import { loadFilm } from '../lib/spec.mjs';
 import { gateStatus, assertFinalAllowed } from '../lib/gates.mjs';
 import { ROOT, rel, sha256File } from '../lib/repo.mjs';
 import { parseFrames, parseTimes } from '../lib/args.mjs';
-import { planSession, openSession, closeSession, addOutput } from '../lib/session.mjs';
+import { planSession, openSession, closeSession, addOutput, addUsageRecord, usageData } from '../lib/session.mjs';
 import { runSteps } from '../lib/pipeline.mjs';
 import { frameCacheDir, linkOrCopy } from '../lib/cache.mjs';
 import { writeContactSheet } from '../lib/deliver.mjs';
@@ -99,11 +99,21 @@ async function renderPageFrames(ctx, frames, cacheDir) {
   todo.forEach((f, i) => chunks[i % workers].push(f));
   const batches = [];
   for (const [k, c] of chunks.entries()) for (let i = 0; i < c.length; i += 300) batches.push({ k, frames: c.slice(i, i + 300) });
+  let failed = false;
   const runBatch = async (b, idx) => {
+    if (failed || ctx.closing) return;
     const out = path.join(ctx.run.work, `stills-${idx}`);
+    // 计量记录放在 out 之外（out 用完即删），起渲染器之前登记，收尾时由 session 核验退出并汇总定稿
+    const runJson = path.join(ctx.run.work, `stills-${idx}.run.json`);
     const times = b.frames.map(f => tStr(f, ctx.fps));
-    await ctx.exec(process.execPath, [STILL, ctx.film.pageDir, ...times, '--size', `${ctx.width}x${ctx.height}`, ...(ctx.query ? ['--query', ctx.query] : []), '--out', out, '--prefix', 'f'],
-      { label: `静帧 ${b.frames.length} 张（still.mjs 第 ${idx + 1} 路）`, timeoutSec: ctx.opts.timeout || 180 + b.frames.length * 8, stallSec: 300, logFile: ctx.logFile(`stills-${idx}`) });
+    addUsageRecord(ctx, runJson);
+    try {
+      await ctx.exec(process.execPath, [STILL, ctx.film.pageDir, ...times, '--size', `${ctx.width}x${ctx.height}`, ...(ctx.opts.gpu ? ['--gpu', ctx.opts.gpu] : []), ...(ctx.query ? ['--query', ctx.query] : []), '--out', out, '--prefix', 'f', '--run-json', runJson],
+        { label: `静帧 ${b.frames.length} 张（still.mjs 第 ${idx + 1} 路）`, timeoutSec: ctx.opts.timeout || 180 + b.frames.length * 8, stallSec: 300, logFile: ctx.logFile(`stills-${idx}`), ipcStop: true });
+    } catch (e) {
+      failed = true;
+      throw e;
+    }
     b.frames.forEach((f, i) => {
       const src = path.join(out, `f${times[i]}.jpg`);
       if (!fs.existsSync(src)) ctx.fail(1, 'still-missing', `still.mjs 没有写出第 ${f} 帧（${path.basename(src)}）`, `看 ${ctx.relLog(`stills-${idx}`)}`);
@@ -114,7 +124,7 @@ async function renderPageFrames(ctx, frames, cacheDir) {
   // 每路一个进程；路数以内并行
   let next = 0;
   const pool = Array.from({ length: workers }, async () => {
-    while (next < batches.length) { const i = next++; await runBatch(batches[i], i); }
+    while (!failed && !ctx.closing && next < batches.length) { const i = next++; await runBatch(batches[i], i); }
   });
   await Promise.all(pool);
   return todo.length;
@@ -194,9 +204,11 @@ export async function runFrames(kind, opts, positionals) {
       ctx.currentStep = 'stills';
       const t0 = Date.now();
       if (todo.length) {
-        const args = ['stills', offEntry, '--out', cdir, '--frames', todo.join(','), '--size', `${ctx.width}x${ctx.height}`, '--fps', String(ctx.fps), ...(ctx.query ? ['--query', ctx.query] : []), '--json'];
+        const usageFile = path.join(ctx.run.work, 'stills-offscreen.usage.json');
+        addUsageRecord(ctx, usageFile);
+        const args = ['stills', offEntry, '--out', cdir, '--frames', todo.join(','), '--size', `${ctx.width}x${ctx.height}`, '--fps', String(ctx.fps), ...(ctx.query ? ['--query', ctx.query] : []), '--usage', usageFile, '--json'];
         const r = await ctx.exec(process.execPath, [OFFSCREEN_CLI, ...args],
-          { label: `离屏静帧 ${todo.length} 张（offscreen stills）`, timeoutSec: ctx.opts.timeout || 180 + todo.length * 4, stallSec: 300, logFile: ctx.logFile('stills-offscreen') });
+          { label: `离屏静帧 ${todo.length} 张（offscreen stills）`, timeoutSec: ctx.opts.timeout || 180 + todo.length * 4, stallSec: 300, logFile: ctx.logFile('stills-offscreen'), ipcStop: true });
         let adapter = null;
         try { adapter = JSON.parse(String(r?.stdout ?? '').trim()).data?.adapter ?? null; } catch { /* 读不到只记离屏 */ }
         const name = [adapter?.vendor, adapter?.architecture].filter(Boolean).join(' ') || adapter?.description;
@@ -257,7 +269,12 @@ export async function runFrames(kind, opts, positionals) {
     ctx.log(`${kind === 'stills' ? '关键帧' : '帧段'}：${frames.length} 帧，新渲 ${rendered}，复用 ${frames.length - rendered}`);
   } catch (e) { error = e; }
   const body = await closeSession(ctx, { error, complete: !error, output, extra: { framesRendered: extra.rendered ?? null, framesReused: extra.reused ?? null } });
-  if (error) { error.runJson = rel(path.join(ctx.run.dir, 'run.json')); error.outputs = withRunJson(ctx); error.warnings = ctx.warnings; throw error; }
+  if (error) {
+    error.runJson = rel(path.join(ctx.run.dir, 'run.json')); error.outputs = withRunJson(ctx); error.warnings = ctx.warnings;
+    const u = usageData(ctx);
+    if (u) error.data = { ...(error.data || {}), ...u };
+    throw error;
+  }
   return { ctx, body, extra };
 }
 
@@ -272,7 +289,7 @@ export async function framesCommand(kind, opts, positionals) {
     kind === 'stills' ? `下一步：把联系表给用户看；用户认可后 npm run film -- review approve look ${ctx.film.relDir} --quote "<原话>" --source "<出处>" --reviewer "<审阅人>"` : null,
   ].filter(Boolean).join('\n');
   return {
-    env: envelope({ command: `film ${kind}`, exitCode: 0, outputs: withRunJson(ctx), runJson: rel(path.join(ctx.run.dir, 'run.json')), warnings: ctx.warnings, data: { runId: ctx.run.id, runDir: rel(ctx.run.dir), frames: extra.frames, rendered: extra.rendered, reused: extra.reused } }),
+    env: envelope({ command: `film ${kind}`, exitCode: 0, outputs: withRunJson(ctx), runJson: rel(path.join(ctx.run.dir, 'run.json')), warnings: ctx.warnings, data: { runId: ctx.run.id, runDir: rel(ctx.run.dir), frames: extra.frames, rendered: extra.rendered, reused: extra.reused, ...(usageData(ctx) || {}) } }),
     human,
   };
 }
