@@ -105,3 +105,49 @@ node beiming/sources/blender/kit.mjs <清单.json>… [--json] [--tol <米>]
 - 量法是定数网格逐层收缩，重叠区又窄又斜时会量浅；方块的倒角不计，管线拐点外侧按直圆柱的并集算。
 - 量的是理想的曲面。Blender 里圆柱、车削件按 48 段、球按 48 × 24 段搭，面最多比理想曲面凹进半径的 0.21%：半径超过约 0.14 米时这个差就大过默认容差，审计说贴上了，渲出来可能有一丝缝。
 - 零件词汇和「先记下真实形状、再量穿模与支撑」的思路参考了 `wheresryan22/anatomy`（MIT），实现是另写的，没有用它的代码。
+
+## 场景包导出：Principled BSDF 输入清单
+
+导出场景包（`export_pack.py`、`node_graph.py`）时，核心帧源只认 Principled BSDF 的 6 个输入，其余 26 个输入在核心里都不起作用。下表按 Blender 5.2.3 LTS 的 `ShaderNodeBsdfPrincipled.inputs` 顺序列出全部 32 个输入，逐项对照三处依据：导出器写出的字段、`beiming/sources/core/node-caps.json` 的 `outputs` 表、以及核心读场景包的代码（`beiming/sources/core/path/src/pack.rs`、`nodegraph.rs`、`scene.rs` 与 `shaders/shader.wgsl`）。
+
+| 输入名（`identifier`） | 类型 | 核心状态 | 导出器写出字段 | `node-caps.json`（`outputs`） | 核心读入与着色依据 |
+| --- | --- | --- | --- | --- | --- |
+| `Base Color` | `RGBA` | 认 | `params.baseColor`（取 RGB）、`pattern` 的 `mix.set.baseColor`、`graph.outputs.baseColor` | `baseColor`: `supported` | `pack.rs` `params()` 读入，`world_at()` 写入 `desc::Material.color`；`pattern_table()` 编入混合第 0 位；`nodegraph.rs` 写入 `o.base_color` |
+| `Metallic` | `VALUE` | 认 | `params.metallic`、`pattern` 的 `mix.set.metallic`、`graph.outputs.metallic` | `metallic`: `supported` | `pack.rs` `params()` 读入，`world_at()` 写入 `desc::Material.metalness`；`pattern_table()` 编入混合第 1 位；`nodegraph.rs` 写入 `o.metallic` |
+| `Roughness` | `VALUE` | 认 | `params.roughness`、`pattern` 的 `mix.set.roughness`、`graph.outputs.roughness` | `roughness`: `supported` | `pack.rs` `params()` 读入，`world_at()` 写入 `desc::Material.roughness`；`pattern_table()` 编入混合第 2 位；`nodegraph.rs` 写入 `o.roughness` |
+| `IOR` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 不收；`world_at()` 固定传 `ior: None`，`scene.rs` 回落为 `1.5` |
+| `Alpha` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 不收；`world_at()` 固定写 `opacity: 1.0`、`alpha_test: None`、`transparent: false` |
+| `Thin Wall` | `BOOLEAN` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 与 `desc::Material` 均无此字段 |
+| `Normal` | `VECTOR` | 认（仅连线） | `pattern` 的 `bevel`（`out: "normal"`）、`graph.outputs.normal`；未连线不写 | `normal`: `supported` | `pack.rs` `pattern_table()` 编入倒角；`nodegraph.rs` 写入 `o.N`；未连线时着色器取插值着色法线 `(*sd).N` |
+| `Weight` | `VALUE` | 忽略（默认停用） | 不写出 | 未登记 | Cycles 内部权重插口，默认 `enabled = False`；`pack.rs` 与 `desc::Material` 均无此字段 |
+| `Diffuse Roughness` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 不收；内核按朗伯漫反射求值（`diffuse_roughness` 恒为 `0`） |
+| `Subsurface Weight` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 与 `desc::Material` 均无次表面散射字段 |
+| `Subsurface Radius` | `VECTOR` | 忽略 | 不写出 | 未登记 | 同 `Subsurface Weight` |
+| `Subsurface Scale` | `VALUE` | 忽略 | 不写出 | 未登记 | 同 `Subsurface Weight` |
+| `Subsurface IOR` | `VALUE` | 忽略（仅 `RANDOM_WALK_SKIN` 启用） | 不写出 | 未登记 | 默认 `subsurface_method = RANDOM_WALK` 时 `enabled = False`，切到 `RANDOM_WALK_SKIN` 时启用；内核无次表面字段 |
+| `Subsurface Anisotropy` | `VALUE` | 忽略 | 不写出 | 未登记 | 同 `Subsurface Weight` |
+| `Specular IOR Level` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 不收；`world_at()` 固定传 `specular_intensity: None`，`scene.rs` 固定折成 `0.5` |
+| `Specular Tint` | `RGBA` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 与 `desc::Material` 均不传递高光染色，`scene.rs` 固定默认 `[1, 1, 1]` |
+| `Anisotropic` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 与 `desc::Material` 均无各向异性字段 |
+| `Anisotropic Rotation` | `VALUE` | 忽略 | 不写出 | 未登记 | 同 `Anisotropic` |
+| `Tangent` | `VECTOR` | 忽略 | 不写出 | 未登记（`tangent` 节点也登记为 `unsupported`） | 核心闭包未接切线输入 |
+| `Transmission Weight` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 不收；`world_at()` 固定传 `transmission: None`，`scene.rs` 折成 `0` |
+| `Coat Weight` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 不收；`world_at()` 固定传 `clearcoat: None`，`scene.rs` 折成 `0` |
+| `Coat Roughness` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 不收；`world_at()` 固定传 `clearcoat_roughness: None`，`scene.rs` 折成 `0` |
+| `Coat IOR` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 与 `desc::Material` 均无清漆折射率字段 |
+| `Coat Tint` | `RGBA` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 与 `desc::Material` 均无清漆染色字段 |
+| `Coat Normal` | `VECTOR` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 与 `desc::Material` 均无清漆法线字段 |
+| `Sheen Weight` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 与 `desc::Material` 均无光泽字段 |
+| `Sheen Roughness` | `VALUE` | 忽略 | 不写出 | 未登记 | 同 `Sheen Weight` |
+| `Sheen Tint` | `RGBA` | 忽略 | 不写出 | 未登记 | 同 `Sheen Weight` |
+| `Emission Color` | `RGBA` | 认（仅常数支持，连线报错） | `Emission Strength > 0` 且颜色非 `[1, 1, 1]` 时写 `params.emissionColor`（取 RGB）；强度为 0 时非默认色留在 `ext["blender.unexported"]`；连线报错 | `emissionColor`: `unsupported`（自发光接节点时发光面采样口径未定） | `pack.rs` `params()` 读入，`world_at()` 写 `desc::Material.emissive`（缺省 `[1, 1, 1]`）；`nodegraph.rs` 拒绝该输出 |
+| `Emission Strength` | `VALUE` | 认（仅常数支持，连线报错） | 常数 `> 0` 时写 `params.emissionStrength`，为 `0` 时不写，负值报错；连线报错 | `emissionStrength`: `unsupported`（同 `emissionColor`） | `pack.rs` `params()` 读入，`world_at()` 写 `desc::Material.emissive_intensity`（缺省 `0`）；`nodegraph.rs` 拒绝该输出 |
+| `Thin Film Thickness` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 与 `desc::Material` 均无薄膜干涉字段 |
+| `Thin Film IOR` | `VALUE` | 忽略 | 不写出 | 未登记 | 同 `Thin Film Thickness` |
+
+导出检查口径：
+
+- **默认值直接取自 Blender 节点**：`export_pack.py` 的 `principled_defaults()` 每次导出时新建临时 Principled BSDF 节点读取各插口的真实 `default_value`（用完立即清理），不手抄常数表。
+- **被忽略的输入改值或连线一律报错**：所有启用状态（`enabled == True`）的被忽略输入，只要连了线、或常数值不等于 Blender 节点默认值，无论材质走纯常数、固定链（`pattern`）还是节点图（`graph`），导出器都抛出带错误码 `contract.unsupported-input` 的 `GraphError`（与不支持节点走同一错误通道与退出行为），信息中写明材质名和输入名。`Emission Color` 与 `Emission Strength` 仅收常数，连线同样报 `contract.unsupported-input`；强度为 0 时双方均不发光，非默认的自发光颜色不触发该错误。
+- **停用插口与节点枚举选项**：Blender 里 `enabled == False` 的插口（例如 `Weight`、以及默认 `subsurface_method = RANDOM_WALK` 下的 `Subsurface IOR`）在 Cycles 同步时本就不参与着色，导出器同样跳过；若切换到 `RANDOM_WALK_SKIN` 使 `Subsurface IOR` 启用，改值或连线会照常报错。节点上的 `distribution`（`MULTI_GGX` / `GGX`）与 `subsurface_method` 不是输入插口，场景包不传输这两项。
+- **全默认材质逐字节不变**：被忽略输入均保持默认值且未连线时，`pack.json`（含 `ext["blender.unexported"]`）及全部二进制表与加入该检查前逐字节一致。

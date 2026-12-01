@@ -1,6 +1,8 @@
 // 场景包导出的材质节点图（graph）：真 Blender 建材质 → 导出 → 契约校验 → 核心读入。找不到 Blender 就跳过。
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -280,4 +282,308 @@ test('实渲对照：Cycles 与核心对同一棵节点树渲出的漫反射颜�
     assert.ok(row.normal.meanAbs < (NORMAL[row.case] ?? 0.01), `${row.case} 的法线差 ${row.normal.meanAbs}`);
   }
   assert.deepEqual(results.map((x) => x.case).sort(), ['a1', 'a2', 'b', 'b0', 'c', 'c0', 'cal', 'd1', 'd2', 'd3', 'e', 'f', 'g', 'h']);
+});
+
+const DEFAULT_PRINCIPLED_ENTRY = `import bpy
+
+
+def build(ctx):
+    scene = bpy.context.scene
+    bpy.ops.object.camera_add(location=(0, -6, 2))
+    scene.camera = bpy.context.object
+    bpy.ops.mesh.primitive_cube_add(location=(0, 0, 1))
+    cube = bpy.context.object
+    m = bpy.data.materials.new('default_principled')
+    m.use_nodes = True
+    cube.data.materials.append(m)
+    bpy.ops.object.light_add(type='POINT', location=(2, -2, 4))
+    lamp = bpy.context.object
+    lamp.name = 'fill'
+    lamp.data.energy = 100.0
+    return {'entities': [{'name': 'cube', 'class': 'part', 'objects': [cube]}]}
+`;
+
+const SUPPORTED_VALUES_ENTRY = `import bpy
+
+
+def build(ctx):
+    scene = bpy.context.scene
+    bpy.ops.object.camera_add(location=(0, -6, 2))
+    scene.camera = bpy.context.object
+    bpy.ops.mesh.primitive_cube_add(location=(0, 0, 1))
+    cube = bpy.context.object
+    m = bpy.data.materials.new('supported_mat')
+    m.use_nodes = True
+    t = m.node_tree
+    bsdf = next(n for n in t.nodes if n.type == 'BSDF_PRINCIPLED')
+    bsdf.inputs['Base Color'].default_value = (0.2, 0.4, 0.6, 1.0)
+    bsdf.inputs['Metallic'].default_value = 0.75
+    bsdf.inputs['Roughness'].default_value = 0.25
+    bsdf.inputs['Emission Color'].default_value = (0.9, 0.3, 0.1, 1.0)
+    bsdf.inputs['Emission Strength'].default_value = 3.0
+    bevel = t.nodes.new('ShaderNodeBevel')
+    t.links.new(bevel.outputs['Normal'], bsdf.inputs['Normal'])
+    cube.data.materials.append(m)
+    return {'entities': [{'name': 'cube', 'class': 'part', 'objects': [cube]}]}
+`;
+
+const IGNORED_VALUE_ENTRY = `import bpy
+
+
+def build(ctx):
+    scene = bpy.context.scene
+    bpy.ops.object.camera_add(location=(0, -6, 2))
+    scene.camera = bpy.context.object
+    bpy.ops.mesh.primitive_cube_add(location=(0, 0, 1))
+    cube = bpy.context.object
+    m = bpy.data.materials.new('gloss_bad')
+    m.use_nodes = True
+    bsdf = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    bsdf.inputs['Specular IOR Level'].default_value = 0.8
+    cube.data.materials.append(m)
+    return {'entities': [{'name': 'cube', 'class': 'part', 'objects': [cube]}]}
+`;
+
+const IGNORED_LINK_ENTRY = `import bpy
+
+
+def build(ctx):
+    scene = bpy.context.scene
+    bpy.ops.object.camera_add(location=(0, -6, 2))
+    scene.camera = bpy.context.object
+    bpy.ops.mesh.primitive_cube_add(location=(0, 0, 1))
+    cube = bpy.context.object
+    m = bpy.data.materials.new('glass_link')
+    m.use_nodes = True
+    t = m.node_tree
+    bsdf = next(n for n in t.nodes if n.type == 'BSDF_PRINCIPLED')
+    cam = t.nodes.new('ShaderNodeCameraData')
+    t.links.new(cam.outputs['View Distance'], bsdf.inputs['Transmission Weight'])
+    cube.data.materials.append(m)
+    return {'entities': [{'name': 'cube', 'class': 'part', 'objects': [cube]}]}
+`;
+
+const EMISSION_LINK_ENTRY = `import bpy
+
+
+def build(ctx):
+    scene = bpy.context.scene
+    bpy.ops.object.camera_add(location=(0, -6, 2))
+    scene.camera = bpy.context.object
+    bpy.ops.mesh.primitive_cube_add(location=(0, 0, 1))
+    cube = bpy.context.object
+    m = bpy.data.materials.new('em_link')
+    m.use_nodes = True
+    t = m.node_tree
+    bsdf = next(n for n in t.nodes if n.type == 'BSDF_PRINCIPLED')
+    cam = t.nodes.new('ShaderNodeCameraData')
+    t.links.new(cam.outputs['View Distance'], bsdf.inputs['Emission Color'])
+    cube.data.materials.append(m)
+    return {'entities': [{'name': 'cube', 'class': 'part', 'objects': [cube]}]}
+`;
+
+const DEFAULT_PRINCIPLED_FILES = ['frames/camera.f32', 'frames/instances.f32', 'frames/lights.f32', 'geometry.glb', 'instances.u32', 'pack.json'];
+// 改动前对 DEFAULT_PRINCIPLED_ENTRY（全默认未连线 Principled BSDF）的六文件基线摘要（Blender 5.2.3 精确摘要与版本号归一化摘要）。
+const DEFAULT_PRINCIPLED_DIGEST_523 = 'sha256:0554ac8432cf8a3c85ec5096073f2a6f9264f506ae10596d7e34698da383af66';
+const DEFAULT_PRINCIPLED_DIGEST_NORMALIZED = 'sha256:2b9e6182d702ec4c9cda8a4fdb361d304ab49b69d8177857dbf71cd1957c4285';
+
+async function normalizedPackDigest(dir) {
+  const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  const lines = [];
+  for (const name of DEFAULT_PRINCIPLED_FILES) {
+    let bytes = await readFile(join(dir, name));
+    if (name === 'pack.json') {
+      bytes = Buffer.from(bytes.toString('utf8').replace(/"blender": "[^"]+"/, '"blender": "0.0.0"'), 'utf8');
+    }
+    lines.push(`${sha(bytes)}  ${name}\n`);
+  }
+  return `sha256:${sha(lines.join(''))}`;
+}
+
+test('Principled BSDF 材质输入：全默认导出与改前逐字节相同，核心认的输入改值不报，被忽略输入改值或连线报不支持', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'beiming-pack-principled-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, 'default.py'), DEFAULT_PRINCIPLED_ENTRY);
+  await writeFile(join(root, 'supported.py'), SUPPORTED_VALUES_ENTRY);
+  await writeFile(join(root, 'ignored-value.py'), IGNORED_VALUE_ENTRY);
+  await writeFile(join(root, 'ignored-link.py'), IGNORED_LINK_ENTRY);
+  await writeFile(join(root, 'emission-link.py'), EMISSION_LINK_ENTRY);
+  const src = await startSource({ blenderBin: BLENDER, device: 'cpu', limitMs: 60000 });
+  try {
+    const open = (id, entry) => src.open(
+      { film: 'defmat', output: { size: [160, 90], fps: '24/1' }, shot: { id, in: 0, out: 1, source: 'blender', host: 'cycles', mode: 'build-script', entry, colorRef: 'scene', seed: 1 } },
+      { lock: null, tier: 'final', filmDir: root, workspace: root },
+    );
+
+    const defSession = await open('defmat', 'default.py');
+    const opts = { frames: [0], packId: 'pack:defmat@1', label: 'defmat' };
+    const pass1 = await defSession.exportScenePack({ ...opts, outDir: join(root, 'def-1') });
+    const pass2 = await defSession.exportScenePack({ ...opts, outDir: join(root, 'def-2') });
+    const defVerified = await verifyScenePackDir(pass1.outDir, { blenderStats: pass1.stats, secondPassDir: pass2.outDir });
+    assert.deepEqual(defVerified.pack.ext['blender.unexported'], {});
+    assert.equal(await normalizedPackDigest(pass1.outDir), DEFAULT_PRINCIPLED_DIGEST_NORMALIZED);
+    if (defVerified.pack.source.blender === '5.2.3') {
+      assert.equal(pass1.digest, DEFAULT_PRINCIPLED_DIGEST_523);
+    }
+    await defSession.close();
+
+    const supSession = await open('supmat', 'supported.py');
+    const sup = await supSession.exportScenePack({ frames: [0], packId: 'pack:supmat@1', label: 'supmat', outDir: join(root, 'sup') });
+    const supVerified = await verifyScenePackDir(sup.outDir, { blenderStats: sup.stats });
+    const supMat = supVerified.pack.materials.find((m) => m.name === 'supported_mat');
+    assert.equal(supMat.params.metallic, 0.75);
+    assert.equal(supMat.params.roughness, 0.25);
+    assert.equal(supMat.params.emissionStrength, 3);
+    assert.equal(supMat.params.emissionColor.length, 3);
+    assert.deepEqual(supMat.pattern.map((n) => n.node), ['bevel']);
+    assert.deepEqual(supVerified.pack.ext['blender.unexported'], {});
+    await supSession.close();
+
+    const badVal = await open('badval', 'ignored-value.py');
+    await assert.rejects(
+      badVal.exportScenePack({ frames: [0], packId: 'pack:badval@1', label: 'badval', outDir: join(root, 'badval') }),
+      (e) => e.code === 'contract.unsupported-input' && /gloss_bad/.test(e.message) && /Specular IOR Level/.test(e.message),
+    );
+    await badVal.close();
+
+    const badLink = await open('badlink', 'ignored-link.py');
+    await assert.rejects(
+      badLink.exportScenePack({ frames: [0], packId: 'pack:badlink@1', label: 'badlink', outDir: join(root, 'badlink') }),
+      (e) => e.code === 'contract.unsupported-input' && /glass_link/.test(e.message) && /Transmission Weight/.test(e.message),
+    );
+    await badLink.close();
+
+    const badEmLink = await open('bademlink', 'emission-link.py');
+    await assert.rejects(
+      badEmLink.exportScenePack({ frames: [0], packId: 'pack:bademlink@1', label: 'bademlink', outDir: join(root, 'bademlink') }),
+      (e) => e.code === 'contract.unsupported-input' && /em_link/.test(e.message) && /Emission Color/.test(e.message),
+    );
+    await badEmLink.close();
+  } finally {
+    await src.stop();
+  }
+});
+
+test('Principled BSDF 材质输入：全部忽略输入按 Blender 节点默认值逐项核对，改值或连线（含节点图与固定链）均报不支持', { skip: SKIP, timeout: 60000 }, () => {
+  const code = `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(HERE)})
+import bpy, export_pack
+${MATERIALS}
+
+defaults = export_pack.principled_defaults()
+probe = bpy.data.materials.new('probe_defaults')
+probe.use_nodes = True
+probe_bsdf = next(n for n in probe.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+fresh_defaults = {s.identifier: export_pack.constant(s) for s in probe_bsdf.inputs if hasattr(s, 'default_value')}
+assert defaults == fresh_defaults, 'principled_defaults 必须与新建 Principled BSDF 节点的默认值一致'
+
+recognized = set(export_pack.NODE_GRAPH.PRINCIPLED)
+assert recognized == {'Base Color', 'Metallic', 'Roughness', 'Normal', 'Emission Color', 'Emission Strength'}
+assert set(export_pack.NODE_GRAPH.PRINCIPLED.values()) == set(export_pack.CAPS['outputs'])
+
+def mutate(socket):
+    v = export_pack.constant(socket)
+    if socket.type == 'BOOLEAN':
+        socket.default_value = not v
+    elif socket.type == 'RGBA':
+        socket.default_value = (0.5 if v[0] >= 0.8 else 0.9, v[1], v[2], v[3])
+    elif socket.type == 'VECTOR':
+        socket.default_value = (v[0] - 0.25 if v[0] >= 0.5 else v[0] + 0.25, v[1], v[2])
+    else:
+        socket.default_value = v - 0.1 if v >= 0.5 else v + 0.1
+    assert export_pack.constant(socket) != v, f'{socket.identifier} 改值后被钳回默认值'
+
+def try_entry(m):
+    try:
+        export_pack.material_entry(m, defaults)
+        return None
+    except export_pack.GraphError as e:
+        return [e.code, str(e)]
+
+checked_values = {}
+for s in probe_bsdf.inputs:
+    if s.identifier in recognized or not s.enabled:
+        continue
+    m = bpy.data.materials.new(f'mat_{s.identifier}')
+    m.use_nodes = True
+    b = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    assert try_entry(m) is None, f'{s.identifier} 默认值不应报错'
+    mutate(b.inputs[s.identifier])
+    checked_values[s.identifier] = [m.name, try_entry(m)]
+
+# 切到 RANDOM_WALK_SKIN 后启用的 Subsurface IOR
+skin = bpy.data.materials.new('skin_ior')
+skin.use_nodes = True
+skin_bsdf = next(n for n in skin.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+skin_bsdf.subsurface_method = 'RANDOM_WALK_SKIN'
+assert skin_bsdf.inputs['Subsurface IOR'].enabled
+assert try_entry(skin) is None
+mutate(skin_bsdf.inputs['Subsurface IOR'])
+checked_values['Subsurface IOR'] = [skin.name, try_entry(skin)]
+
+# 带节点图（graph）和带固定链（pattern）的材质改了被忽略的值也必须报不支持
+gmat, gbsdf = grain_material(bpy)
+gmat.name = 'grain_coat'
+gbsdf.inputs['Coat Weight'].default_value = 0.25
+graph_ignored_val = try_entry(gmat)
+
+imat = ink_material(bpy)
+imat.name = 'ink_trans'
+ibsdf = next(n for n in imat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+ibsdf.inputs['Transmission Weight'].default_value = 0.2
+pattern_ignored_val = try_entry(imat)
+
+# 给被忽略输入和自发光强度连线（纯材质与带节点图两种路径）
+lmat = bpy.data.materials.new('link_alpha')
+lmat.use_nodes = True
+lt = lmat.node_tree
+lbsdf = next(n for n in lt.nodes if n.type == 'BSDF_PRINCIPLED')
+lcam = lt.nodes.new('ShaderNodeCameraData')
+lt.links.new(lcam.outputs['View Distance'], lbsdf.inputs['Alpha'])
+plain_ignored_link = try_entry(lmat)
+
+lgmat, lgbsdf = grain_material(bpy)
+lgmat.name = 'grain_alpha'
+lgcam = lgmat.node_tree.nodes.new('ShaderNodeCameraData')
+lgmat.node_tree.links.new(lgcam.outputs['View Distance'], lgbsdf.inputs['Alpha'])
+graph_ignored_link = try_entry(lgmat)
+
+esmat = bpy.data.materials.new('link_em_strength')
+esmat.use_nodes = True
+est = esmat.node_tree
+esbsdf = next(n for n in est.nodes if n.type == 'BSDF_PRINCIPLED')
+escam = est.nodes.new('ShaderNodeCameraData')
+est.links.new(escam.outputs['View Distance'], esbsdf.inputs['Emission Strength'])
+emission_strength_link = try_entry(esmat)
+
+print('PRINCIPLEDJSON' + json.dumps({
+    'checkedValues': checked_values,
+    'graphIgnoredVal': graph_ignored_val,
+    'patternIgnoredVal': pattern_ignored_val,
+    'plainIgnoredLink': plain_ignored_link,
+    'graphIgnoredLink': graph_ignored_link,
+    'emissionStrengthLink': emission_strength_link,
+}, ensure_ascii=False))
+`;
+  const r = spawnSync(BLENDER, ['-b', '-noaudio', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const data = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('PRINCIPLEDJSON')).slice(14));
+  const entries = Object.entries(data.checkedValues);
+  assert.ok(entries.length >= 24, `应覆盖全部启用的忽略输入，实际 ${entries.length}`);
+  for (const [inputName, [matName, err]] of entries) {
+    assert.ok(Array.isArray(err), `修改 ${inputName} 必须报错，实际通过了`);
+    assert.equal(err[0], 'contract.unsupported-input', inputName);
+    assert.ok(err[1].includes(matName) && err[1].includes(inputName), `${inputName}: ${err[1]}`);
+  }
+  assert.equal(data.graphIgnoredVal?.[0], 'contract.unsupported-input');
+  assert.ok(data.graphIgnoredVal?.[1].includes('grain_coat') && data.graphIgnoredVal?.[1].includes('Coat Weight'));
+  assert.equal(data.patternIgnoredVal?.[0], 'contract.unsupported-input');
+  assert.ok(data.patternIgnoredVal?.[1].includes('ink_trans') && data.patternIgnoredVal?.[1].includes('Transmission Weight'));
+  assert.equal(data.plainIgnoredLink?.[0], 'contract.unsupported-input');
+  assert.ok(data.plainIgnoredLink?.[1].includes('link_alpha') && data.plainIgnoredLink?.[1].includes('Alpha'));
+  assert.equal(data.graphIgnoredLink?.[0], 'contract.unsupported-input');
+  assert.ok(data.graphIgnoredLink?.[1].includes('grain_alpha') && data.graphIgnoredLink?.[1].includes('Alpha'));
+  assert.equal(data.emissionStrengthLink?.[0], 'contract.unsupported-input');
+  assert.ok(data.emissionStrengthLink?.[1].includes('link_em_strength') && data.emissionStrengthLink?.[1].includes('Emission Strength'));
 });

@@ -140,10 +140,12 @@ def material_entry(material, defaults, scales=(1.0,)):
         if socket.identifier in ('Base Color', 'Metallic', 'Roughness', 'Normal') or not socket.enabled:
             continue
         if socket.is_linked:
-            raise GraphError('contract.unsupported-input', f'{material.name} 的 Principled {socket.identifier} 不支持连线')
+            raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 {socket.identifier} 不支持连线')
         if hasattr(socket, 'default_value'):
             value = constant(socket)
-            if defaults.get(socket.identifier) != value:
+            if socket.identifier not in defaults or defaults[socket.identifier] != value:
+                if socket.identifier not in NODE_GRAPH.PRINCIPLED:
+                    raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 {socket.identifier} 核心不支持，不能改离默认值')
                 unexported[socket.identifier] = value
     for values in (params, mix):
         for value in values.values():

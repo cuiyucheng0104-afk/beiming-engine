@@ -124,7 +124,6 @@ def build(ctx):
     paint.use_nodes = True
     tree = paint.node_tree
     bsdf = next(n for n in tree.nodes if n.type == 'BSDF_PRINCIPLED')
-    bsdf.inputs['IOR'].default_value = 1.8
     bevel = tree.nodes.new('ShaderNodeBevel')
     ao = tree.nodes.new('ShaderNodeAmbientOcclusion')
     ramp = tree.nodes.new('ShaderNodeMapRange')
@@ -182,7 +181,7 @@ test('S19 内建：跨帧换轴、镜像共享、求值修改器、分材质与�
       assert.deepEqual(rows('mirror').map((r) => [r[0], r[3]]), rows('base').map((r) => [r[0], 1]));
       assert.deepEqual(pack.world, { color: [0, 0, 0], visibleToCamera: false });
       assert.deepEqual(pack.materials.find((m) => m.name === 'paint').pattern.map((n) => n.node), ['bevel', 'ao', 'smoothstep', 'mix']);
-      assert.ok(pack.ext['blender.unexported'].paint.IOR > 1.7);
+      assert.deepEqual(pack.ext['blender.unexported'], {});
       const material = (name) => pack.materials.find((m) => m.name === name);
       assert.deepEqual([material('metal').params.emissionColor, material('metal').params.emissionStrength], [[1, 0.5, 0.25], 2.5]);
       assert.ok(!('emissionStrength' in material('paint').params) && !('emissionColor' in material('paint').params));
@@ -215,6 +214,40 @@ test('S19 内建：跨帧换轴、镜像共享、求值修改器、分材质与�
       await writeFile(join(b.outDir, 'junk'), '');
       await assert.rejects(async () => verifyScenePackDir(b.outDir), /SP1/);
     } });
+});
+
+test('S19 忽略输入：Principled 的 IOR 改离默认值时报 contract.unsupported-input', { skip: SKIP }, async (t) => {
+  const filmDir = await temporary(t);
+  await writeFile(join(filmDir, 'ior.py'), `
+import bpy
+
+
+def build(ctx):
+    scene = bpy.context.scene
+    bpy.ops.object.camera_add(location=(0, -7, 2))
+    scene.camera = bpy.context.object
+    bpy.ops.mesh.primitive_cube_add()
+    cube = bpy.context.object
+    paint = bpy.data.materials.new('paint')
+    paint.use_nodes = True
+    bsdf = next(n for n in paint.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    bsdf.inputs['IOR'].default_value = 1.8
+    cube.data.materials.append(paint)
+    return {'entities': [{'name': 'cube', 'class': 'part', 'objects': [cube]}]}
+`);
+  const src = await startSource({ blenderBin: BLENDER, device: 'cpu', limitMs: 60000 });
+  try {
+    const shot = { id: 'ior', in: 0, out: 1, source: 'blender', host: 'cycles', mode: 'build-script', entry: 'ior.py', colorRef: 'scene', seed: 7 };
+    const session = await src.open({ film: 's19', output: { size: [160, 90], fps: '24/1' }, shot },
+      { lock: null, tier: 'final', filmDir, workspace: filmDir });
+    await assert.rejects(
+      session.exportScenePack({ frames: [0], packId: 'pack:ior@1', label: 'ior', outDir: join(filmDir, 'out') }),
+      (e) => e.code === 'contract.unsupported-input' && /paint/.test(e.message) && /IOR/.test(e.message),
+    );
+    await session.close();
+  } finally {
+    await src.stop();
+  }
 });
 
 test('S19 自发光参数：白光只写强度，强度 0 时颜色照旧列进 unexported，负强度报错', { skip: SKIP }, () => {
