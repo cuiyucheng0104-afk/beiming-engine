@@ -148,6 +148,16 @@ test('仓库的 13 张底板全部通过准入（逐像素）；命令行退出�
   assert.equal(JSON.parse(j.stdout).ok, true);
 });
 
+// 纯 JS IEEE CRC32（不依赖 Node 22.2+ 的 zlib.crc32，保证 Node 22.0/22.1 也能构造测试 PNG 夹具）
+function fixtureCrc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
 // 合成任意色彩类型/位深且可带 tRNS 块的测试 PNG（滤波 0）
 function makeRawPng({ width, height, bitDepth, colorType, rawPixels, trns = null }) {
   const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -156,7 +166,7 @@ function makeRawPng({ width, height, bitDepth, colorType, rawPixels, trns = null
     len.writeUInt32BE(data.length, 0);
     const td = Buffer.concat([Buffer.from(type, 'latin1'), data]);
     const crc = Buffer.alloc(4);
-    crc.writeUInt32BE(zlib.crc32(td) >>> 0, 0);
+    crc.writeUInt32BE(fixtureCrc32(td), 0);
     return Buffer.concat([len, td, crc]);
   };
   const ihdr = Buffer.alloc(13);
@@ -245,7 +255,7 @@ test('公共 PNG 内核（tools/lib/png.mjs）：复用同一实现，校验 CRC
     len.writeUInt32BE(data.length, 0);
     const td = Buffer.concat([Buffer.from(type, 'latin1'), data]);
     const crc = Buffer.alloc(4);
-    crc.writeUInt32BE(zlib.crc32(td) >>> 0, 0);
+    crc.writeUInt32BE(fixtureCrc32(td), 0);
     return Buffer.concat([len, td, crc]);
   };
   const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
