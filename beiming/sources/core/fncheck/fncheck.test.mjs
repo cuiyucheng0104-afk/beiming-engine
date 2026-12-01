@@ -389,8 +389,9 @@ test('端到端：故意把一个 WGSL 函数改错一项，报出是哪个函�
   for (const [from, to, expect, nIn, nOut] of [
     // 建立闭包时开能量补偿要用 Fss，所以它也跟着不合格
     ['B * (1.0 / 126.0)', 'B * (1.0 / 125.0)', ['fresnel_f82_Fss', 'bsdf_microfacet_setup_fresnel_f82_tint'], 6, 3],
-    // 新移植的闭包求值：反射的公共因子 0.25 改成 0.26，只有求值与它的包装不合格
-    ['let common_ = D / cos_NI * 0.25;', 'let common_ = D / cos_NI * 0.26;', ['bsdf_microfacet_eval_ggx', 'bsdf_microfacet_ggx_eval'], 16, 4],
+    // 新移植的闭包求值：反射的公共因子 0.25 改成 0.26，只有求值与它的包装不合格；查峰值处平均偏差的那一项也经这一行，
+    // 逐组比照旧（它不逐组判），分段平均偏差判得出
+    ['let common_ = D / cos_NI * 0.25;', 'let common_ = D / cos_NI * 0.26;', ['bsdf_microfacet_eval_ggx', 'bsdf_microfacet_ggx_eval', 'bsdf_microfacet_eval_ggx_peak_bias'], 16, 4],
   ]) {
     await breakOne(t, file, src, from, to, expect, nIn, nOut);
   }
@@ -541,7 +542,7 @@ test('端到端：故意把灯、三角形求交或阴影射线起点的 WGSL �
     const r = await e2e(t, { n: 100_000, seed: 3, wgsl: { [light]: lsrc.replace('  return ray_offset(ray_P, Ng);\n}', '  return ray_P;\n}') }, names: SELF });
     if (r) {
       assert.equal(r.ok, false);
-      assert.deepEqual(r.results.filter(x => x.fails > 0).map(x => x.name), ['integrate_surface_ray_offset']);
+      assert.deepEqual(r.results.filter(x => !functionOk(x)).map(x => x.name), ['integrate_surface_ray_offset']);
     }
   }
 });
@@ -590,7 +591,8 @@ async function breakOne(t, file, src, from, to, expect, nIn, nOut, names) {
     const r = await e2e(t, { n: 100_000, seed: 3, wgsl: { [file]: broken }, ...(names && { names }) });
     if (!r) return;
     assert.equal(r.ok, false);
-    assert.deepEqual(r.results.filter(x => x.fails > 0).map(x => x.name), expect);
+    // 不合格名单照命令行的判据（functionOk），要与 expect 完全相等：多一项是别处跟着坏了，少一项是这一处没判出来
+    assert.deepEqual(r.results.filter(x => !functionOk(x)).map(x => x.name), expect);
     const w = r.results.find(x => x.name === expect[0]).worst[0];
     t.diagnostic(`${expect[0]} 最差一组：下标 ${w.index} 输入 [${w.input}] 标准 [${w.ref}] 被测 [${w.test}] 相对误差 ${w.relErr}`);
     assert.ok(Number.isInteger(w.index) && w.input.length === nIn && w.ref.length === nOut && w.test.length === nOut);
@@ -797,7 +799,7 @@ test('端到端：成像一路故意改错一项，对应的函数报不过（�
   ];
   const r = await e2e(t, { names: NEW_IMAGING.slice(0, 6), n: 100_000, seed: 3, inject });
   if (!r) return;
-  assert.deepEqual(r.results.filter(x => x.fails > 0).map(x => x.name), ['filter_func_gaussian', 'filter_func_blackman_harris', 'filter_table_box', 'filter_table_gaussian', 'filter_table_blackman_harris']);
+  assert.deepEqual(r.results.filter(x => !functionOk(x)).map(x => x.name), ['filter_func_gaussian', 'filter_func_blackman_harris', 'filter_table_box', 'filter_table_gaussian', 'filter_table_blackman_harris']);
 });
 
 test('端到端：法线的存储精度改错一项，对应的函数报不过（宿主一侧的 Rust，在源码的拷贝上改了再编）', { timeout: 900_000 }, async t => {
@@ -810,7 +812,7 @@ test('端到端：法线的存储精度改错一项，对应的函数报不过�
   ];
   const r = await e2e(t, { names: ['packed_normal_encode', 'packed_normal_decode', 'packed_normal_decode_simd'], n: 100_000, seed: 3, inject });
   if (!r) return;
-  assert.deepEqual(r.results.filter(x => x.fails > 0).map(x => x.name), ['packed_normal_encode', 'packed_normal_decode_simd']);
+  assert.deepEqual(r.results.filter(x => !functionOk(x)).map(x => x.name), ['packed_normal_encode', 'packed_normal_decode_simd']);
 });
 
 // 像素滤波的采样分布：内核的查表（filter_table_read）查宿主一侧 Rust 建的表（与 Cycles 建的逐位相同，见 filter_table_* 三项），

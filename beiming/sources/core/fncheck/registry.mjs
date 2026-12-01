@@ -15,8 +15,8 @@
 // abs 只给有相减抵消的函数：两个 O(1) 的数相减得到接近 0 的结果时，两边哪怕只差 1 ULP 的舍入（WGSL 的 sqrt、
 // 除法不保证正确舍入，编译器还可能合成 FMA），相对误差也会大到几十个百分点。这类函数的 abs 取「抵消发生处的
 // 量级上 4 个 ULP」，再乘上相减之后的放大系数；实测的最大差值都在它的一半以内。
-// 一组输出里只有个别分量有相减抵消时，abs 写成每个输出分量各一个数的数组（absFor 按字段给，没提到的字段是 0）：别的分量
-// 不靠它兜底，照 rel 比，也进「abs 不兜底处的相对误差」那一项。
+// abs 也可以写成每个输出分量各一个数的数组（absFor 按字段给，没提到的字段是 0）。一组输出里只有个别分量有相减抵消的几项，
+// 按分量的那一份现在只登记成 diagAbs 读数，判定仍用各分量共用的一个数。
 // diagAbs（可选，同 abs 的写法）：另拿它再比一次，读数写进报告的 diagnostic，不参与过与不过。
 // 一个函数过没过照 run.mjs 的 functionOk：逐组全合格、实测差值在 abs 的一半以内、abs 不兜底处相对误差不超过 1e-4、分段平均偏差不超门槛。
 export const SHADERS = ['shaders/microfacet.wgsl', 'shaders/util.wgsl', 'shaders/ggx_tables.wgsl', 'shaders/area_light.wgsl', 'shaders/imaging.wgsl', 'shaders/svm.wgsl'];
@@ -99,7 +99,7 @@ const SAMPLE_OUT = { label: 1, eval: 3, wo: 3, pdf: 1 };
 // 求值那一项登记的 abs（金属是 0，电介质高光是 4 个 ULP：见 sampleAbs）
 const SAMPLE_WO_ABS = 2e-5;
 const sampleAbs = (evalAbs = 0) => absFor(SAMPLE_OUT, { eval: evalAbs, wo: SAMPLE_WO_ABS });
-// 金属的两项采样判定仍用各分量共用的 abs（见下面那两项的说明）
+// 采样四项判定用各分量共用的 abs（主干的判定线）；按分量的 sampleAbs 只作 diagAbs 读数
 const SAMPLE_ABS = SAMPLE_WO_ABS;
 // 出射方向贴着地平线（cos_NO < 1e-2，N 固定为 z 轴所以就是 wo.z）的组不逐组比：求值里 λO ∝ 1/cos_NO，
 // cos_NO 的绝对误差（约 4e-7，来自上一条）变成求值结果 δcos/cos 的相对误差，用 abs 兜不住；cos_NO 贴着 0 时
@@ -277,8 +277,9 @@ FUNCTIONS.push(
   // [1e-6, π) 上按对数均匀取，小的 au 对应采样点贴着垂足（fu 的分母 sin(au) 很小）。门槛照实测定：SINCOS_BIAS 处的注释
   entry('sinf_ulp_bias', [['x', 'f32', [1e-6, Math.PI, 'log']]], 1, 0, { file: APACHE, wgsl: 'sincosf', ref: 'sinf', call: a => `sincosf(${a[0]}).x`, ulpBias: SINCOS_BIAS }),
   entry('cosf_ulp_bias', [['x', 'f32', [1e-6, Math.PI, 'log']]], 1, 0, { file: APACHE, wgsl: 'sincosf', ref: 'cosf', call: a => `sincosf(${a[0]}).y`, ulpBias: SINCOS_BIAS }),
-  // 概率密度在 WELL 里直接比，abs 只为采样点
-  light('area_light_rect_sample', RECT_IN, { pdf: 1, P: 3 }, absFor({ pdf: 1, P: 3 }, { P: ABS_SAMPLE }), {
+  // 概率密度在 WELL 里直接比，abs 只为采样点。判定用各分量共用的 abs；只给采样点的那一份（diagAbs）只作读数
+  light('area_light_rect_sample', RECT_IN, { pdf: 1, P: 3 }, ABS_SAMPLE, {
+    diagAbs: absFor({ pdf: 1, P: 3 }, { P: ABS_SAMPLE }),
     gen: next => ({ ...lightGeom(next, WELL), rand: [linU(next, RAND_WELL), linU(next, RAND_WELL)] }), branch: rectBranchOf,
     call: a => `area_light_rect_sample(${a.join(', ')}, true)`,
     skip: (ref, test, i) => atPole(at(ref, 1), at(i, 0), at(i, 6), i[9]) || atPole(at(test, 1), at(i, 0), at(i, 6), i[9]),
@@ -316,8 +317,9 @@ FUNCTIONS.push(
     branch: i => (vosGuarded(at(i, 0), at(i, 3), at(i, 6), i[9], at(i, 10), i[13]) ? '有一个三角形大于 π' : '两个三角形都小于 π'),
     call: a => `1.0 / area_light_rect_sample(${a.join(', ')}, false).pdf`,
   }),
-  // 正反两面各半；abs 只为采样点与方向
-  light('area_light_sample', [['rand', 'vec2f'], ['P', 'vec3f'], ...LIGHT_IN], { ok: 1, P: 3, D: 3, t: 1, pdf: 1, eval_fac: 1 }, absFor({ ok: 1, P: 3, D: 3, t: 1, pdf: 1, eval_fac: 1 }, { P: ABS_SAMPLE, D: ABS_SAMPLE }), {
+  // 正反两面各半；abs 只为采样点与方向。判定用各分量共用的 abs；只给采样点与方向的那一份（diagAbs）只作读数
+  light('area_light_sample', [['rand', 'vec2f'], ['P', 'vec3f'], ...LIGHT_IN], { ok: 1, P: 3, D: 3, t: 1, pdf: 1, eval_fac: 1 }, ABS_SAMPLE, {
+    diagAbs: absFor({ ok: 1, P: 3, D: 3, t: 1, pdf: 1, eval_fac: 1 }, { P: ABS_SAMPLE, D: ABS_SAMPLE }),
     gen: next => ({ ...lightGeom(next, WELL), rand: [linU(next, RAND_WELL), linU(next, RAND_WELL)] }),
     branch: i => (dot3(add(at(i, 5), at(i, 2), -1), at(i, 16)) > 0 ? '灯背面' : rectBranch(at(i, 2), at(i, 5), at(i, 8), i[11], at(i, 12), i[15])),
     // ok 为假（灯背面）的组输出全零，照常比；只有两边都采到了点才看是不是在间断上
@@ -559,12 +561,13 @@ FUNCTIONS.push(
   entry('bsdf_microfacet_eval_ggx_generalized_schlick', GS_EVAL_IN, EVAL_OUT, 4 * ULP1),
   entry('bsdf_microfacet_eval_ggx_generalized_schlick_singular', [['N', 'dir', NZ], ['wi', 'dir', HEMI], ['wo', 'dir', [-0.2, 1]], ['alpha', 'f32', ALPHA_SINGULAR], ...GS_IN], EVAL_OUT, 0, { wgsl: 'bsdf_microfacet_eval_ggx_generalized_schlick', ref: 'bsdf_microfacet_eval_ggx_generalized_schlick' }),
   entry('bsdf_microfacet_ggx_eval_generalized_schlick', [...GS_EVAL_IN, ['energy_scale', 'f32', [1, 2]]], EVAL_OUT, 4 * ULP1),
-  // 求值的 abs 同上面求值那两项（反射率里 F = f0 + s·(f90 − f0) 的相减），方向的 abs 同金属的采样
-  entry('bsdf_microfacet_sample_ggx_generalized_schlick', [...GS_SAMPLE_IN(ALPHA_CLOSURE), ['rand', 'vec2f', RAND]], SAMPLE_OUT, sampleAbs(4 * ULP1), { skip: GRAZING }),
+  // 判定同金属的采样，用各分量共用的 abs。按分量的那一份（diagAbs）只作读数：求值的 abs 同上面求值那两项（反射率里
+  // F = f0 + s·(f90 − f0) 的相减），方向的 abs 同金属的采样
+  entry('bsdf_microfacet_sample_ggx_generalized_schlick', [...GS_SAMPLE_IN(ALPHA_CLOSURE), ['rand', 'vec2f', RAND]], SAMPLE_OUT, SAMPLE_ABS, { skip: GRAZING, diagAbs: sampleAbs(4 * ULP1) }),
   // 纯镜面：求值乘了 1e6，反射率里 s = (F_real − F0)/(1 − F0) 在正入射附近的相消（量级 1 上的几个 ULP）跟着放大 1e6 倍；
   // abs 兜不住求值又不能放宽到方向上，所以 f0、f90 取 [0.01, 1]（反射率不低于 0.01 的量级），不取 0 附近
   entry('bsdf_microfacet_sample_ggx_generalized_schlick_singular', [['N', 'dir', NZ], ['Ng', 'dir', NDIR], ['wi', 'dir', HEMI], ['alpha', 'f32', ALPHA_SINGULAR], ['ior', 'f32', IOR], ['f0', 'vec3f', [0.01, 1]], ['f90', 'vec3f', [0.01, 1]], ['exponent', 'f32', NEG_EXP], ['reflection_tint', 'vec3f', [0.01, 1]], ['transmission_tint', 'vec3f', UNIT], ['rand', 'vec2f', UNIT]], SAMPLE_OUT, 4 * ULP1, { wgsl: 'bsdf_microfacet_sample_ggx_generalized_schlick', ref: 'bsdf_microfacet_sample_ggx_generalized_schlick' }),
-  entry('bsdf_microfacet_ggx_sample_generalized_schlick', [...GS_SAMPLE_IN(ALPHA_CLOSURE), ['energy_scale', 'f32', [1, 2]], ['rand', 'vec2f', RAND]], SAMPLE_OUT, sampleAbs(4 * ULP1), { skip: GRAZING }),
+  entry('bsdf_microfacet_ggx_sample_generalized_schlick', [...GS_SAMPLE_IN(ALPHA_CLOSURE), ['energy_scale', 'f32', [1, 2]], ['rand', 'vec2f', RAND]], SAMPLE_OUT, SAMPLE_ABS, { skip: GRAZING, diagAbs: sampleAbs(4 * ULP1) }),
   // 滤光泽：Cycles 的 bsdf_blur 分发到 bsdf_microfacet_blur（kernel/closure/bsdf.h），alpha 与模糊粗糙度取大
   entry('bsdf_blur', [['alpha_x', 'f32', UNIT], ['alpha_y', 'f32', UNIT], ['roughness', 'f32', [0, 0.5]]], 2, 0, { wgsl: 'bsdf_microfacet_blur' }),
   // 余弦半球采样：随机数离开圆盘边缘（理由同 microfacet_ggx_sample_vndf），方向分量经 make_orthonormals 与 to_global 相加抵消
@@ -744,8 +747,9 @@ FUNCTIONS.push(
   // u、v、t。u、v 是 U/(U+V+W)，贴边时 U 抵消到接近 0，abs 给在 u、v 上。【实测】u、v 的差最大 7.9e-6（苹果显卡；英伟达显卡 7.8e-6；
   // 都在 κ 为 8 到 16 那一档），t 的相对差最大 2.8e-6（英伟达 2.5e-6）。比对外壳按 |差| − rel·|标准| 算的所需 abs：苹果 5.1e-6、
   // 英伟达 7.8e-6；外壳要求它在 abs 的一半以内，abs 取 256 个 [1, 2) 的 ULP（3.1e-5）
-  // abs 只给 u、v：中没中是 0 或 1，t 没有贴边的相消，照 rel 比
-  entry('ray_triangle_intersect', TRI_IN, { hit: 1, u: 1, v: 1, t: 1 }, absFor({ hit: 1, u: 1, v: 1, t: 1 }, { u: 256 * ULP1, v: 256 * ULP1 }), {
+  // 判定用各分量共用的 abs。只给 u、v 的那一份（diagAbs）只作读数：中没中是 0 或 1，t 没有贴边的相消
+  entry('ray_triangle_intersect', TRI_IN, { hit: 1, u: 1, v: 1, t: 1 }, 256 * ULP1, {
+    diagAbs: absFor({ hit: 1, u: 1, v: 1, t: 1 }, { u: 256 * ULP1, v: 256 * ULP1 }),
     file: APACHE,
     gen: next => triCase(next, TRI_KINDS[Math.floor(next() * 4)]),
     branch: i => { const { mb } = triCond(i); return i[7] < 1e29 ? 'tmax 截断' : Math.abs(mb) < 1e-5 ? '贴边或贴顶点' : mb < 0 ? '三角形外' : '三角形内'; },
