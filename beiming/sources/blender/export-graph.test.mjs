@@ -270,19 +270,45 @@ test('实渲对照：Cycles 与核心对同一棵节点树渲出的漫反射颜�
   // 法线：平面上两边几乎相同（约 0.001）；凹凸与常数法线上 Cycles 会把背离视线的法线拉回来、核心的凹凸偏导用光线锥估，
   // 两样都在核心一侧，量得 0.02 到 0.04；轴换错或凹凸方向反了差 0.5 以上
   const NORMAL = { c: 0.04, c0: 0.04, g: 0.05 };
+  // 光泽通道（高光等级、各向异性、切线）：glossyColor 实测 0.00013–0.00032，glossyDirect 实测 0.0016–0.0027；
+  // 负对照（高光等级改回 0.5 使 glossyColor 差 0.028–0.045；关各向异性/去旋转/切线轴 X→Z 使 glossyDirect 差 0.076–0.166）
+  const GLOSSY_COLOR = 0.005;
+  const GLOSSY_DIRECT = 0.015;
+  const NEG_SPEC = { n1_spec_hi: 'spec05', n1_spec_lo: 'spec05', n1_spec_link: 'spec05' };
+  const NEG_DIR = { n1_aniso_metal: ['iso'], n1_aniso_diel: ['rot0', 'iso'], n1_tan_x: ['axisZ'] };
   for (const row of results) {
-    t.diagnostic(`${row.case}：${JSON.stringify(row.export ?? { color: row.color, normal: row.normal })}`);
+    t.diagnostic(`${row.case}：${JSON.stringify(row.export ?? { color: row.color, normal: row.normal, ...(row.case.startsWith('n1_') ? { glossyColor: row.glossyColor, glossyDirect: row.glossyDirect, negatives: row.negatives } : {}) })}`);
     if (row.case === 'f') {
       assert.equal(row.export?.code, 'contract.unsupported-input', 'f：悬空的转接点接噪声的向量必须报不支持');
       assert.ok(Math.max(...row.cyclesColorStd) > 0.01, 'f：Cycles 用生成坐标，表面上的颜色有变化');
+      continue;
+    }
+    if (row.case === 'n1_tan_uv') {
+      assert.equal(row.export?.code, 'contract.unsupported-input', 'n1_tan_uv：UV_MAP 切线节点必须报不支持');
+      assert.match(row.export?.message ?? '', /directionType uv_map/);
       continue;
     }
     assert.equal(row.export, undefined, `${row.case} 应能导出：${row.export?.message}`);
     assert.ok(row.pixels > 300, `${row.case} 的取样像素太少`);
     assert.ok(row.color.meanAbs < COLOR, `${row.case} 的颜色差 ${row.color.meanAbs}`);
     assert.ok(row.normal.meanAbs < (NORMAL[row.case] ?? 0.01), `${row.case} 的法线差 ${row.normal.meanAbs}`);
+    if (row.case.startsWith('n1_')) {
+      assert.ok(row.glossyColor.meanAbs < GLOSSY_COLOR, `${row.case} 的光泽颜色差 ${row.glossyColor.meanAbs}`);
+      assert.ok(row.glossyDirect.meanAbs < GLOSSY_DIRECT, `${row.case} 的光泽直接光差 ${row.glossyDirect.meanAbs}`);
+      if (row.case in NEG_SPEC) {
+        const neg = row.negatives[NEG_SPEC[row.case]];
+        assert.ok(neg.glossyColor.meanAbs > 0.02, `${row.case} 负对照应使光泽颜色显著偏离：${neg.glossyColor.meanAbs}`);
+      }
+      for (const nk of NEG_DIR[row.case] ?? []) {
+        const neg = row.negatives[nk];
+        assert.ok(neg.glossyDirect.meanAbs > 0.05, `${row.case} 负对照 ${nk} 应使光泽直接光显著偏离：${neg.glossyDirect.meanAbs}`);
+      }
+    }
   }
-  assert.deepEqual(results.map((x) => x.case).sort(), ['a1', 'a2', 'b', 'b0', 'c', 'c0', 'cal', 'd1', 'd2', 'd3', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm']);
+  assert.deepEqual(results.map((x) => x.case).sort(), [
+    'a1', 'a2', 'b', 'b0', 'c', 'c0', 'cal', 'd1', 'd2', 'd3', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',
+    'n1_aniso_diel', 'n1_aniso_metal', 'n1_spec_hi', 'n1_spec_link', 'n1_spec_lo', 'n1_tan_uv', 'n1_tan_x',
+  ]);
 });
 
 const DEFAULT_PRINCIPLED_ENTRY = `import bpy
