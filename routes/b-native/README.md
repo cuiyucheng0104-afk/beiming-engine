@@ -4,7 +4,7 @@
 
 ## 这条路线是什么
 
-**北冥原生 · BNE**（Beiming Native Edition，北冥原生版）是本仓库的通用原生渲染路线，定位 **render anything**：作品写成一个 TSX 编排文件，由外部原生 GPU 运行时逐帧、确定性地渲出来；程序化造型、外部模型、绘画底板、视频、A / C 路线的页面作品都能进同一个原生场景，不必套北冥画风。**基于 `RAEA` 原生运行时（FSL-1.1-ALv2）**：BNE 是我方路线名，不是自研运行时；运行时与 SDK 归上游所有，不随仓库分发，本路线只作内部制作层（自制影片、向客户交付成片，决定 D03）。许可边界见下文「边界与常见坑」与 [docs/rights/fsl-boundary.md](../../docs/rights/fsl-boundary.md)。
+**北冥原生 · BNE**（Beiming Native Edition，北冥原生版）是本仓库的通用原生渲染路线，定位 **render anything**：作品写成一个 TSX 编排文件，由外部原生 GPU 运行时逐帧、确定性地渲出来；程序化造型、外部模型、绘画底板、视频、A / C 路线的页面作品都能进同一个原生场景，不必套北冥画风。**基于 `RAEA` 原生运行时（FSL-1.1-ALv2）**：BNE 是我方路线名，不是自研运行时；运行时与 SDK 归上游所有，不随仓库分发。依据[2026-12-03 架构与边界决定书](../../docs/decisions/2026-12-03-architecture-and-boundaries.md)（D18），本路线定位已调整为后续迁出的独立外部插件壳，不再作为主干内建长期主线；迁出前继续按 D03 仅作内部制作层（自制影片、向客户交付成片）。许可边界见下文「边界与常见坑」与 [docs/rights/fsl-boundary.md](../../docs/rights/fsl-boundary.md)。
 
 - **执行面**：React/TypeScript 编排 → Rust 引擎（三维走 Bevy，页面层走原生排版）→ GPU 合成 → 编码。画面只由帧号决定（`useCurrentFrame()`），同一帧重渲在可复现误差内一致。
 - **仓库里的部分**：`engine/native/`（TSX 组件库 + 准备阶段工具 + 资产桥 + 交付）、`engine/render/native.mjs`（唯一出片入口）、`routes/b-native/template/`（最小作品模版）、`routes/b-native/recipes/`（四类画面配方样张）、`examples/raea/`（《北冥》10 秒例片；目录名是上游项目名，内部沿用）。
@@ -150,4 +150,4 @@ films/<名字>/
 
 - `routes/b-native/template/`：最小作品——程序化浮标（Idle）+ 天空底板 + 前后两层云海（软边、截断端在画外）+ 灯晕 + 纸纹 + 逐字片名 + 声音，新作品从这里复制。
 - `examples/raea/`：《北冥》10 秒例片——三个镜头、骨骼鲲（配方导出）、渡船（通用导出、朝速度方向）、绘画水面与尾迹着色器、按镜头摆的云、天空跟镜头、毛笔片名、事件表驱动的声音；资产桥细节见 `examples/raea/ASSET-BRIDGE.md`。
-- 深入资料：[原生运行时模块详解](../../docs/routes/raea-native.md)、[源码对照、实验记录与集成设计](../../docs/raea/README.md)。运行时自带写作指南：`$(dirname $RAEA_BIN)/../share/raea/skills/raea/SKILL.md`。
+- 深入资料：[原生运行时模块详解（已归档）](../../docs/routes/archive/raea-native.md)、[源码对照、实验记录与集成设计](../../docs/raea/README.md)。运行时自带写作指南：`$(dirname $RAEA_BIN)/../share/raea/skills/raea/SKILL.md`。

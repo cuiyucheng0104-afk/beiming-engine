@@ -253,7 +253,7 @@ o = f·|T⊥|/D + f·tan|Δ转角| − a·(1 − 1/m)
 
 **A 路线全程直通。**【仓库实证】three 的贴图缺省 `premultiplyAlpha=false`（node_modules/three/src/textures/Texture.js:61），材质缺省 `premultipliedAlpha=false`（node_modules/three/src/materials/Material.js:83），cutoutPlane 的彩色层也显式写了 false（plates.js:80）。
 
-**B 路线不要预乘。**【仓库实证】原生端的图片卡在生成 mip 链时，会在线性空间里把直通 alpha 预乘一次，所以**输入不能预先预乘**（docs/routes/raea-native.md:279）。
+**B 路线不要预乘。**【仓库实证】原生端的图片卡在生成 mip 链时，会在线性空间里把直通 alpha 预乘一次，所以**输入不能预先预乘**（docs/routes/archive/raea-native.md:294）。
 
 **四方连续的边是不透明的。**【仓库实证·复算】mist_low 左右两列的 alpha 是 255，这样横向平铺才无缝：首末两列的平均差 1.74，中间相邻列的平均差 0.38（8 位色阶）。代价是：用它做一条**在画内结束**的条带时，端头是一道硬切口。见 §5 第 1 行的 veil。
 
@@ -518,8 +518,8 @@ o = f·|T⊥|/D + f·tan|Δ转角| − a·(1 − 1/m)
 | 4 | **比例不一致** | 楼变矮胖，天空被拉伸，三维物体与画中城市的大小打架 | 摆放尺寸与贴图宽高比不一致；画出来的尺度和摆放深度不一致 | 【仓库实证】不给 hpx 时按贴图宽高比自动算（plates.js:36；camera.js:33）；雾带用 `tileRepeat` 保持不变形（plates.js:46；src/shotA.js:33, 42, 46）。江面 2400×1150 与贴图的 2:1 有约 4% 的横向拉伸（src/shotA.js:36）。**B 路线**：天际线卡片设成 180×30，即 6:1，而原图是 2:1（film.tsx:85）——如果 height 按缩放理解，会纵向压扁到 1/3；联系图里的楼群明显矮胖。天空 img 设成 2040×1105，与原图 2:1 相比，按 CSS 默认的拉伸填充会纵向拉伸 8%（film.tsx:74），原生页面层是否完全按 CSS 默认处理没有实测。尺度与深度的不一致见 §4.2 | 原生端要核实 ImagePlane 的 height 语义；修正参数让 width/height 等于原图比例 |
 | 5 | **视差方向或大小错误** | 远景跟着镜头"粘住"，或者朝反方向漂；近景滑移；遮挡关系和视差互相矛盾 | 二维层没有跟随相机旋转；用了错误的相机去摆；D 和 renderOrder 不同序；按元数据做假视差 | 【仓库实证】面片用 t0 机位或克隆相机来摆（src/shotA.js:25；src/shotC.js:61-62, 73-74）；穹顶跟随相机位置、随世界转动（src/shotC.js:159）；二维系数法的方向正确，背景推 30%（src/shotB.js:34）。**B 路线**【复算】：页面层天空只是每秒左漂 2 px（film.tsx:74），而三段机位的水平朝向依次是 −17.1°→−12.5°、+29.4°→+42.4°、+37.5°→+36.9°（film.tsx:68-70，按 lookAt 复算）。第 2 段相机向左摇了约 13°，无穷远的天空应该向右移约 f·tan13° ≈ 390 px，但页面天空只向左动了 5 px；第 3 段俯角加大 3.2°，天空应该上移约 76 px，实际没动。plates.json 的"视差"字段与实际 1/D 不符（§2.7） | B 路线的天空改用随相机旋转的穹顶或天空盒，或者按相机的水平角、仰角给页面层加偏移。一律以 D 定视差，弃用"视差"字段 |
 | 6 | **远景闪烁** | 远处细节逐帧闪烁、爬动 | 缩小时混叠；远处的细小几何；有意的抖动被误当成毛病 | 【仓库实证】三线性 mipmap 加 8 倍各向异性（plates.js:22）；透明区填色防止 mip 黑边（plates.json:4, 7）；远景鲲用低细节版本（`lod 0.42`，src/shotA.js:59）；主场景 4 倍 MSAA，墨线用 2 倍超采样（src/main.js:24；index.js:11-12）；远处墨线变细变淡（src/shotA.js:60, 147）。**以下是有意的抖动，不要当成故障**：墨线每秒 12 拍"沸腾"（src/look.js:27），倒影一拍二横抖（src/shotA.js:99-100），颗粒每帧换种子（compose.js:42-47） | 运动模糊、时间抗锯齿均仅有占位卡（[相机运动的子帧模糊](../../../beiming/cards/mechanism/craft-motion-blur/card.json)、[时间抗锯齿](../../../beiming/cards/post/craft-temporal-aa/card.json)，均只读过，尚未接入渲染）。快摇时注意 §3.3 的速度上限 |
-| 7 | **mip 模糊、放大发虚** | 底板发软，云边、剪影变糊 | ρ < 1 被放大；非等比缩放让 mip 层按压得更狠的那个轴来选；看不到各向异性设置 | 【仓库实证·复算】4K 下，镜头 A 的 sky、river 约 0.72–0.75，镜头 C 的各穹顶 0.42–0.79（§2.2）；渲染对照显示 4K 的云边并不比 1080 放大更清楚。雾带用 tileRepeat 保持等比缩小。**B 路线**的 ImagePlane 没有公开采样器属性，没法设各向异性（docs/routes/raea-native.md:282）；天际线卡片如果被压扁 3 倍，纵向会多缩小 3 倍 | 按 §2.2 的表重新出 4K 图；不要对底板做非等比缩放 |
-| 8 | **透明黑边、雾里出现矩形** | 云边有一圈黑线或白线；开雾后看出卡片的矩形 | 透明区 RGB 没填；重复预乘；雾按卡片几何或深度去算 | 【仓库实证】A：直通 alpha 加透明区填色（§2.3），底板不吃雾（plates.js:30），屏幕空间雾关闭。B：雾会暴露透明底板的矩形边缘，所以关掉了距离雾，空气透视改由画来表达（experiment.md:31；film.tsx:81）；输入不要预乘（raea-native.md:279） | B 端预乘、雾、遮罩的处理顺序要单独测（experiment.md:31 已列为后续工作） |
+| 7 | **mip 模糊、放大发虚** | 底板发软，云边、剪影变糊 | ρ < 1 被放大；非等比缩放让 mip 层按压得更狠的那个轴来选；看不到各向异性设置 | 【仓库实证·复算】4K 下，镜头 A 的 sky、river 约 0.72–0.75，镜头 C 的各穹顶 0.42–0.79（§2.2）；渲染对照显示 4K 的云边并不比 1080 放大更清楚。雾带用 tileRepeat 保持等比缩小。**B 路线**的 ImagePlane 没有公开采样器属性，没法设各向异性（docs/routes/archive/raea-native.md:297）；天际线卡片如果被压扁 3 倍，纵向会多缩小 3 倍 | 按 §2.2 的表重新出 4K 图；不要对底板做非等比缩放 |
+| 8 | **透明黑边、雾里出现矩形** | 云边有一圈黑线或白线；开雾后看出卡片的矩形 | 透明区 RGB 没填；重复预乘；雾按卡片几何或深度去算 | 【仓库实证】A：直通 alpha 加透明区填色（§2.3），底板不吃雾（plates.js:30），屏幕空间雾关闭。B：雾会暴露透明底板的矩形边缘，所以关掉了距离雾，空气透视改由画来表达（experiment.md:31；film.tsx:81）；输入不要预乘（docs/routes/archive/raea-native.md:294） | B 端预乘、雾、遮罩的处理顺序要单独测（experiment.md:31 已列为后续工作） |
 | 9 | **纸纹尺度随分辨率变化** | 4K 下纸纹颗粒相对画面小了一半 | 外部纸纹按输出像素 1:1 平铺，不乘 K | 【仓库实证】compose.js:34；paper.js:71-72；src/look.js:45 | 需要两种分辨率观感一致时，令 paper.scale = K。自动跟随（[占位卡：只读过，尚未接入渲染](../../../beiming/cards/post/craft-paper-scale/card.json)） |
 | 10 | **底板被二次处理** | 底板发灰、发闷，颜色和画稿差得远 | 底板吃了场景雾或色调映射 | 【仓库实证】plateMat 设了 `fog:false, toneMapped:false`（plates.js:30），渲染器不做色调映射（film.js:25）。但调色对所有层都生效（§2.4） | 自写的底板材质也必须带上这两个开关 |
 
@@ -539,13 +539,13 @@ o = f·|T⊥|/D + f·tan|Δ转角| − a·(1 − 1/m)
 
 迁移要点：
 
-1. **不要照搬 A 路线的 placeOnScreen 思路**。原生端用世界坐标和宽度来摆卡片（docs/routes/raea-native.md:29：宽度是场景单位，高度默认随图片比例）。所以应先在 A 路线里确定每层的屏幕矩形和 D，再换算成世界坐标和宽度，并核对宽高比（§5 第 4 行）。
+1. **不要照搬 A 路线的 placeOnScreen 思路**。原生端用世界坐标和宽度来摆卡片（docs/routes/archive/raea-native.md:42：宽度是场景单位，高度默认随图片比例）。所以应先在 A 路线里确定每层的屏幕矩形和 D，再换算成世界坐标和宽度，并核对宽高比（§5 第 4 行）。
 2. **天空要能跟随相机旋转**。把天空放在页面层只能解决露边，解决不了旋转视差（§5 第 5 行）。原生端用天空球或穹顶是否可行，要在目标版本上实测，本章没有验证。
-3. **alpha**：输入直通 alpha、透明区填色；不要预乘（raea-native.md:279）。
-4. **采样**：ImagePlane 没有公开采样器（raea-native.md:282），没法像 A 路线那样设各向异性，所以更要避免非等比缩放和 ρ < 1。
+3. **alpha**：输入直通 alpha、透明区填色；不要预乘（docs/routes/archive/raea-native.md:294）。
+4. **采样**：ImagePlane 没有公开采样器（docs/routes/archive/raea-native.md:297），没法像 A 路线那样设各向异性，所以更要避免非等比缩放和 ρ < 1。
 5. **雾**：例片关掉了距离雾。要恢复空气透视，只能在画面上表达，或者等预乘、雾、遮罩的处理顺序验证之后再开（docs/raea/experiment.md:31）。
 6. **笔触按深度变化**：A 路线靠 cutoutPlane 的深度遮罩加 Kuwahara；原生端没有对等实现。"原版墨线和 Kuwahara 与此实现视觉等价"属于未验证项（docs/raea/experiment.md:40；docs/raea/integration.md:154, 162）。
-7. **验收**：前后层要有真实视差；近机位、远机位都不能露出图片的矩形边；字幕要在目标层级上（docs/routes/raea-native.md:41）。底板与 alpha 一项，要在"最大相机运动处"检查（docs/routes/validation-and-rtx.md:320）。
+7. **验收**：前后层要有真实视差；近机位、远机位都不能露出图片的矩形边；字幕要在目标层级上（docs/routes/archive/raea-native.md:54）。底板与 alpha 一项，要在"最大相机运动处"检查（docs/routes/validation-and-rtx.md:320）。
 
 ---
 
@@ -618,7 +618,7 @@ o = f·|T⊥|/D + f·tan|Δ转角| − a·(1 − 1/m)
 - docs/raea/experiment.md:31, 32, 40, 49
 - docs/raea/integration.md:154, 162
 - docs/raea/architecture.md:189
-- docs/routes/raea-native.md:29, 41, 279, 282
+- docs/routes/archive/raea-native.md:42, 54, 294, 297
 - docs/routes/validation-and-rtx.md:320, 333
 - docs/routes/contracts.md:139
 
