@@ -1758,7 +1758,7 @@ out['volMix'] = try_entry(m)
 def _noop_pose(_frame):
     yield
 
-def _collect_mesh(tag, verts, faces, mats, world_vol=False):
+def _collect_mesh(tag, verts, faces, mats, world_vol=False, scale=(1.0, 1.0, 1.0)):
     scene = bpy.data.scenes.new(f'sc_vol_{tag}')
     w = bpy.data.worlds.new(f'w_vol_{tag}')
     w.use_nodes = True
@@ -1785,6 +1785,7 @@ def _collect_mesh(tag, verts, faces, mats, world_vol=False):
         mesh.polygons[0].material_index = 0
         mesh.polygons[1].material_index = 1
     obj = bpy.data.objects.new(f'obj_{tag}', mesh)
+    obj.scale = scale
     scene.collection.objects.link(obj)
     entities = [{'name': obj.name, 'class': 'part', 'id': 1, '_roots': [obj.name]}]
     job = {'frames': [1], 'packId': f'pack:vol-{tag}@1', 'sourceSha256': '0'*64, 'label': tag}
@@ -1797,6 +1798,12 @@ def _collect_mesh(tag, verts, faces, mats, world_vol=False):
 cube_v = [(-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),(-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1)]
 cube_f = [(0,3,2,1),(4,5,6,7),(0,1,5,4),(2,3,7,6),(1,2,6,5),(3,0,4,7)]
 cube_flipped_f = [(0,1,2,3),(4,5,6,7),(0,1,5,4),(2,3,7,6),(1,2,6,5),(3,0,4,7)]
+cube_all_flipped_f = [tuple(reversed(f)) for f in cube_f]
+inner_v = [(x * 0.5, y * 0.5, z * 0.5) for (x, y, z) in cube_v]
+hollow_v = cube_v + inner_v
+hollow_valid_f = cube_f + [tuple(i + 8 for i in reversed(f)) for f in cube_f]
+hollow_bad_cavity_f = cube_f + [tuple(i + 8 for i in f) for f in cube_f]
+tiny_cube_v = [(x * 1e-7, y * 1e-7, z * 1e-7) for (x, y, z) in cube_v]
 zero_area_v = [(0,0,0),(1,0,0),(0,1,0),(0,0,0)]
 zero_area_f = [(0,2,1),(0,1,3),(1,2,3),(2,0,3)]
 plane_v = [(-1,-1,0),(1,-1,0),(1,1,0),(-1,1,0)]
@@ -1805,8 +1812,14 @@ mat_plain = bpy.data.materials.new('volPlain')
 mat_plain.use_nodes = True
 
 out['closedVolAndWorld'] = _collect_mesh('closed', cube_v, cube_f, [bpy.data.materials['volSc']], world_vol=True)
+out['hollowValidVol'] = _collect_mesh('hollow_ok', hollow_v, hollow_valid_f, [bpy.data.materials['volSc']])
+out['mirroredOutwardVol'] = _collect_mesh('mirror_ok', cube_v, cube_f, [bpy.data.materials['volSc']], scale=(-1.0, 1.0, 1.0))
+out['tinyScaledUpVol'] = _collect_mesh('tiny_ok', tiny_cube_v, cube_f, [bpy.data.materials['volSc']], scale=(1e7, 1e7, 1e7))
 out['openVolMesh'] = _collect_mesh('open', plane_v, plane_f, [bpy.data.materials['volSc']])
 out['flippedVolMesh'] = _collect_mesh('flipped', cube_v, cube_flipped_f, [bpy.data.materials['volSc']])
+out['allFlippedVolMesh'] = _collect_mesh('all_flipped', cube_v, cube_all_flipped_f, [bpy.data.materials['volSc']])
+out['mirroredInwardVol'] = _collect_mesh('mirror_bad', cube_v, cube_all_flipped_f, [bpy.data.materials['volSc']], scale=(-1.0, 1.0, 1.0))
+out['hollowBadCavityVol'] = _collect_mesh('hollow_bad', hollow_v, hollow_bad_cavity_f, [bpy.data.materials['volSc']])
 out['zeroAreaVolMesh'] = _collect_mesh('zeroarea', zero_area_v, zero_area_f, [bpy.data.materials['volSc']])
 out['multiSlotVol'] = _collect_mesh('multislot', cube_v, cube_f, [mat_plain, bpy.data.materials['volSc']])
 
@@ -1869,11 +1882,17 @@ print('VOLJSON' + json.dumps(out, ensure_ascii=False))
   assert.equal(d.closedVolAndWorld[0], 'ok', JSON.stringify(d.closedVolAndWorld));
   assert.equal(d.closedVolAndWorld[1].volume.kind, 'scatter');
   assert.ok(Math.abs(d.closedVolAndWorld[1].volume.density - 0.08) < 1e-5);
-  for (const k of ['volHetero', 'volBlackbody', 'volNonHg', 'volMix', 'openVolMesh', 'flippedVolMesh', 'zeroAreaVolMesh', 'multiSlotVol', 'frame0Vdb', 'lateVdb']) {
+  for (const k of ['hollowValidVol', 'mirroredOutwardVol', 'tinyScaledUpVol']) {
+    assert.equal(d[k][0], 'ok', `${k} 合法体积网格应放行：${JSON.stringify(d[k])}`);
+  }
+  for (const k of ['volHetero', 'volBlackbody', 'volNonHg', 'volMix', 'openVolMesh', 'flippedVolMesh', 'allFlippedVolMesh', 'mirroredInwardVol', 'hollowBadCavityVol', 'zeroAreaVolMesh', 'multiSlotVol', 'frame0Vdb', 'lateVdb']) {
     assert.equal(d[k][0], 'err', `${k} 必须被显式拒收`);
     assert.equal(d[k][1], 'contract.unsupported-input', `${k}: ${JSON.stringify(d[k])}`);
   }
   assert.match(d.lateVdb[2], /第 2 帧/, `次帧显现 VDB 报错应带帧号：${d.lateVdb[2]}`);
-  assert.match(d.flippedVolMesh[2], /绕序/, `翻面立方体应报绕序冲突：${d.flippedVolMesh[2]}`);
+  assert.match(d.flippedVolMesh[2], /绕序/, `单面翻面立方体应报绕序冲突：${d.flippedVolMesh[2]}`);
+  assert.match(d.allFlippedVolMesh[2], /朝向错误|整壳反向/, `整壳反向立方体应报朝向错误：${d.allFlippedVolMesh[2]}`);
+  assert.match(d.mirroredInwardVol[2], /朝向错误|整壳反向/, `镜像整壳反向立方体应报朝向错误：${d.mirroredInwardVol[2]}`);
+  assert.match(d.hollowBadCavityVol[2], /内腔壳/, `错误内腔朝向应报内腔壳朝向错误：${d.hollowBadCavityVol[2]}`);
   assert.match(d.zeroAreaVolMesh[2], /零面积/, `零面积网格应报零面积退化：${d.zeroAreaVolMesh[2]}`);
 });

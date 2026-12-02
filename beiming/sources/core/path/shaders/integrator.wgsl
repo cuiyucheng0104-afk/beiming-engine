@@ -254,7 +254,7 @@ fn aux_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
     state.bounce = 0u;
     let ndc = vec2<f32>((f32(gid.x) + 0.5) / f32(w) * 2.0 - 1.0, 1.0 - (f32(gid.y) + 0.5) / f32(h) * 2.0);
     let d = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (ndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (ndc.y * P.cam_pos.w));
-    @if(!n2_vol_homo) let ray_o = P.cam_pos.xyz;
+    @if(!n2_vol_homo) let hit = trace(P.cam_pos.xyz, d, INF, TRACE_CLOSEST);
     @if(n2_vol_homo) var ray_o = P.cam_pos.xyz;
     @if(n2_vol_homo) var near_t = 0.0;
     @if(n2_vol_homo) if (has(F_VOL_HOMO)) {
@@ -268,12 +268,13 @@ fn aux_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
-    let hit = trace(ray_o, d, INF, TRACE_CLOSEST);
+    @if(n2_vol_homo) let hit = trace(ray_o, d, INF, TRACE_CLOSEST);
     var aux = AuxSample();
     aux.depth = 1e10;
     if (hit.tri != 0xffffffffu) {
         var sd = ShadingPoint();
-        shader_setup_from_hit(&sd, ray_o, d, hit);
+        @if(!n2_vol_homo) shader_setup_from_hit(&sd, P.cam_pos.xyz, d, hit);
+        @if(n2_vol_homo) shader_setup_from_hit(&sd, ray_o, d, hit);
         @if(!n2_vol_homo) aux.depth = hit.t * dot(d, P.cam_fwd.xyz);
         @if(n2_vol_homo) aux.depth = (hit.t + near_t) * dot(d, P.cam_fwd.xyz);
         aux.object_id = u32(object_ext_at(sd.object).entity_id);
@@ -743,10 +744,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     state.legacy.mirror_path = false;
     state.legacy.bm_surf = false;
     @if(n2_vol_homo) if (has(F_VOL_HOMO)) {
-        // 对齐 Cycles kernel/camera/camera.h:165-168：透视相机射线从近裁面出发，避免相机位于均质体积内时多积分近裁面前 [0, near/cosθ] 一段光学厚度
+        // 对齐 Cycles kernel/camera/camera.h:165-168：透视相机射线从近裁面出发，景深下沿实际 ray.D 推进到近裁面
         let cam_near = bitcast<f32>(P.n2.cam_near_bits);
         if (cam_near > 0.0) {
-            let z_cos = dot(normalize(dc), P.cam_fwd.xyz);
+            let z_cos = dot(ray.D, P.cam_fwd.xyz);
             if (z_cos > 1e-6) {
                 let near_t = cam_near / z_cos;
                 ray.P += near_t * ray.D;

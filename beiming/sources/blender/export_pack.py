@@ -451,8 +451,28 @@ def _volume_entry(owner, shader):
     )
 
 
-def _check_closed_manifold(obj, mesh, material_names):
-    """检查挂载物体体积的三角化网格是否为可定向闭合流形：至少有三角形、无零面积/退化三角形、每条无向边恰好属于 2 个三角形且共享边绕序相反。"""
+def _solid_angle_winding(point, v0, v1, v2):
+    """Van Oosterom & Strackee 闭壳立体角绕数：点严格在壳内时 |W| ≈ 1，壳外时 ≈ 0，无射线擦边退化。"""
+    a = v0 - point
+    b = v1 - point
+    c = v2 - point
+    la = np.linalg.norm(a, axis=1)
+    lb = np.linalg.norm(b, axis=1)
+    lc = np.linalg.norm(c, axis=1)
+    num = np.einsum('ij,ij->i', a, np.cross(b, c))
+    den = (
+        la * lb * lc
+        + np.einsum('ij,ij->i', a, b) * lc
+        + np.einsum('ij,ij->i', b, c) * la
+        + np.einsum('ij,ij->i', c, a) * lb
+    )
+    return float(np.sum(2.0 * np.arctan2(num, den)) / (4.0 * math.pi))
+
+
+def _check_closed_manifold(obj, mesh, material_names, matrix_world=None):
+    """检查挂载物体体积的三角化网格是否为朝向正确的可定向闭合流形：
+    非空、无世界尺度零面积/退化三角形、每条无向边恰好属于 2 个三角形、共享边绕序相反，
+    且每个连通闭壳按嵌套层级校验有效有向体积（外壳 > 0、内腔壳 < 0）。"""
     mesh.calc_loop_triangles()
     n_tris = len(mesh.loop_triangles)
     if n_tris == 0:
@@ -463,12 +483,19 @@ def _check_closed_manifold(obj, mesh, material_names):
     if np.any((tri_verts[:, 0] == tri_verts[:, 1]) | (tri_verts[:, 1] == tri_verts[:, 2]) | (tri_verts[:, 2] == tri_verts[:, 0])):
         raise GraphError('contract.unsupported-input', f'物体 {obj.name} 挂载了体积材质（{", ".join(material_names)}），但网格包含退化三角形，无法保证闭合体积堆栈')
     verts_co = mesh_field(mesh.vertices, 'co', 3, np.float32).reshape(-1, 3).astype(np.float64)
-    v0 = verts_co[tri_verts[:, 0]]
-    v1 = verts_co[tri_verts[:, 1]]
-    v2 = verts_co[tri_verts[:, 2]]
-    cross = np.cross(v1 - v0, v2 - v0)
-    cross_norm_sq = np.einsum('ij,ij->i', cross, cross)
-    zero_area = int(np.sum((~np.isfinite(cross_norm_sq)) | (cross_norm_sq <= 1e-24)))
+    if matrix_world is not None:
+        lin = np.array(matrix_world, dtype=np.float64)[:3, :3]
+        det = float(np.linalg.det(lin))
+        verts_w = verts_co @ lin.T
+    else:
+        det = 1.0
+        verts_w = verts_co
+    v0_w = verts_w[tri_verts[:, 0]]
+    v1_w = verts_w[tri_verts[:, 1]]
+    v2_w = verts_w[tri_verts[:, 2]]
+    cross_w = np.cross(v1_w - v0_w, v2_w - v0_w)
+    cross_w_sq = np.einsum('ij,ij->i', cross_w, cross_w)
+    zero_area = int(np.sum((~np.isfinite(cross_w_sq)) | (cross_w_sq <= 1e-24)))
     if zero_area > 0:
         raise GraphError(
             'contract.unsupported-input',
@@ -480,7 +507,9 @@ def _check_closed_manifold(obj, mesh, material_names):
     undir_edges = np.sort(dir_edges, axis=1)
     n_verts = max(len(mesh.vertices), 1)
     undir_keys = undir_edges[:, 0].astype(np.int64) * np.int64(n_verts) + undir_edges[:, 1].astype(np.int64)
-    _, counts = np.unique(undir_keys, return_counts=True)
+    order = np.argsort(undir_keys, kind='mergesort')
+    sorted_keys = undir_keys[order]
+    _, counts = np.unique(sorted_keys, return_counts=True)
     open_edges = int(np.sum(counts == 1))
     non_manifold = int(np.sum(counts > 2))
     if open_edges > 0 or non_manifold > 0:
@@ -496,6 +525,61 @@ def _check_closed_manifold(obj, mesh, material_names):
             'contract.unsupported-input',
             f'物体 {obj.name} 挂载了体积材质（{", ".join(material_names)}），但网格存在 {winding_conflicts} 条共享边绕序冲突（相邻面法线翻转/不可定向）：'
             '会导致体积堆栈入出反转，请统一网格法线朝向后重试。')
+    # 按共享无向边拆分连通闭壳（每条无向边已证恰好属于 2 个三角形）
+    parent = list(range(n_tris))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    tri_pairs = (order % n_tris).reshape(-1, 2).tolist()
+    for t1, t2 in tri_pairs:
+        r1, r2 = find(t1), find(t2)
+        if r1 != r2:
+            parent[r2] = r1
+    groups = {}
+    for ti in range(n_tris):
+        groups.setdefault(find(ti), []).append(ti)
+    # 渲染器与 Cycles 均对负行列式实例翻转几何法线（SD_OBJECT_NEGATIVE_SCALE / 展平换绕序），
+    # 故运行时有效法线对应的世界空间有向体积为 sign(det) * 6V_world_raw = |det| * 6V_local。
+    det_sign = -1.0 if det < 0.0 else 1.0
+    shells = []
+    for tris_list in groups.values():
+        idx = np.asarray(tris_list, dtype=np.int32)
+        s0, s1, s2 = v0_w[idx], v1_w[idx], v2_w[idx]
+        origin = s0[0]
+        six_vol_raw = float(np.sum(np.einsum('ij,ij->i', s0 - origin, np.cross(s1 - origin, s2 - origin))))
+        six_vol_eff = det_sign * six_vol_raw
+        if not math.isfinite(six_vol_eff) or abs(six_vol_eff) <= 1e-24:
+            raise GraphError(
+                'contract.unsupported-input',
+                f'物体 {obj.name} 挂载了体积材质（{", ".join(material_names)}），但包含有效体积为零的退化闭壳，显式拒收。')
+        pts_all = np.concatenate([s0, s1, s2], axis=0)
+        bb_min = pts_all.min(axis=0)
+        bb_max = pts_all.max(axis=0)
+        best_tri = int(np.argmax(cross_w_sq[idx]))
+        probe = (s0[best_tri] + s1[best_tri] + s2[best_tri]) / 3.0
+        shells.append((six_vol_eff, bb_min, bb_max, probe, s0, s1, s2))
+    for i, (six_vol_i, _min_i, _max_i, probe_i, _s0, _s1, _s2) in enumerate(shells):
+        depth = 0
+        if len(shells) > 1:
+            abs_vol_i = abs(six_vol_i)
+            for j, (six_vol_j, min_j, max_j, _pj, s0_j, s1_j, s2_j) in enumerate(shells):
+                if i == j or abs(six_vol_j) <= abs_vol_i:
+                    continue
+                if np.any(probe_i < min_j - 1e-9) or np.any(probe_i > max_j + 1e-9):
+                    continue
+                if round(abs(_solid_angle_winding(probe_i, s0_j, s1_j, s2_j))) % 2 == 1:
+                    depth += 1
+        want_positive = (depth % 2 == 0)
+        if (want_positive and six_vol_i < 0.0) or (not want_positive and six_vol_i > 0.0):
+            kind_desc = '外壳（偶数嵌套层）法线朝内/整壳反向' if want_positive else '内腔壳（奇数嵌套层）法线朝外'
+            raise GraphError(
+                'contract.unsupported-input',
+                f'物体 {obj.name} 挂载了体积材质（{", ".join(material_names)}），但闭壳朝向错误（{kind_desc}）：'
+                '会导致体积堆栈入出反转与前景体积丢失，请翻转法线使外壳朝外、内腔朝内后重试。')
 
 
 def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACES):
@@ -1135,7 +1219,7 @@ def collect(scene, entities, job, pose):
                         raise GraphError('contract.unsupported-input', f'物体 {obj.name} 带有网格属性 density 且使用 Principled Volume（非均匀体积属性），显式拒收')
                 mesh = evaluated.to_mesh()
                 try:
-                    _check_closed_manifold(obj, mesh, vol_names)
+                    _check_closed_manifold(obj, mesh, vol_names, evaluated.matrix_world)
                 finally:
                     evaluated.to_mesh_clear()
         lights = sorted((o for o in scene.objects if o.type == 'LIGHT' and not o.hide_render), key=lambda o: o.name)
