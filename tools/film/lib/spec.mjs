@@ -12,42 +12,44 @@
 //              cuecheck, posterFrame, native, pageDir, pathBase, outRoot, mirror, warnings[] }
 //   镜像作品（mirror.paths = "repo"，如 films/beiming-10s 描述仓库根的《北冥》样片）：路径（entry、audio.script…）相对仓库根，
 //   页面目录是 entry 所在目录，运行目录默认在 mirror.outDir（《北冥》是 out/beiming）；普通作品都相对作品目录。
-//   ROUTE_INFO   路线 id → { slug, brand, renderer }；有 routes/routes.json（P02）时以它为准
+//   ROUTE_INFO   路线 id → { slug, brand, defaultRenderer, renderer, renderers, backend, legacy, aliases }；经 tools/lib/routes.mjs 读取 routes/routes.json
 import { readFilmDocument } from '../../lib/film-json.mjs';
+import { normalizeRouteEntry, readRegistry } from '../../lib/routes.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EXIT, FilmError } from './exit.mjs';
 import { ROOT, rel } from './repo.mjs';
 
 const BUILTIN_ROUTES = {
-  a: { slug: 'a-webgl', brand: '北冥风格路线 · WebGL 三渲二', renderer: 'page', backend: 'three', legacy: ['beiming'], aliases: [] },
-  b: { slug: 'b-native', brand: '北冥原生 · BNE', renderer: 'native', backend: 'native', legacy: ['raea'], aliases: [] },
-  c: { slug: 'c-style', brand: '北冥代码动画风格 · 86 式', renderer: 'page', backend: 'page', legacy: [], aliases: [] },
-  d: { slug: 'd-pathtrace', brand: '北冥光追 · 物理路径追踪', renderer: 'pathtrace', backend: 'pathtrace', legacy: [], aliases: ['pathtrace'] },
+  a: { slug: 'a-webgl', brand: '北冥风格路线 · WebGL 三渲二', defaultRenderer: 'page', renderer: 'page', renderers: ['page', 'offscreen'], backend: 'three', legacy: ['beiming'], aliases: [] },
+  b: { slug: 'b-native', brand: '北冥原生 · BNE', defaultRenderer: 'native', renderer: 'native', renderers: ['native', 'page'], backend: 'native', legacy: ['raea'], aliases: [] },
+  c: { slug: 'c-style', brand: '北冥代码动画风格 · 86 式', defaultRenderer: 'page', renderer: 'page', renderers: ['page', 'offscreen'], backend: 'page', legacy: [], aliases: [] },
+  d: { slug: 'd-pathtrace', brand: '北冥光追 · 物理路径追踪', defaultRenderer: 'pathtrace', renderer: 'pathtrace', renderers: ['pathtrace'], backend: 'pathtrace', legacy: [], aliases: ['pathtrace'] },
 };
 
-function loadRegistry() {
-  const f = path.join(ROOT, 'routes/routes.json');
-  if (!fs.existsSync(f)) return BUILTIN_ROUTES;
-  try {
-    const j = JSON.parse(fs.readFileSync(f, 'utf8'));
-    const list = Array.isArray(j) ? j : Array.isArray(j.routes) ? j.routes : Object.entries(j).map(([id, v]) => ({ id, ...v }));
-    const out = {};
-    for (const r of list) {
-      if (!r || !['a', 'b', 'c', 'd'].includes(r.id)) continue;
-      const base = BUILTIN_ROUTES[r.id];
-      out[r.id] = {
-        ...base,
-        slug: r.slug || base.slug,
-        brand: r.brand || base.brand,
-        legacy: [...new Set([...(base.legacy || []), r.legacyId].filter(Boolean))],
-        aliases: [...new Set([...(base.aliases || []), ...(Array.isArray(r.aliases) ? r.aliases : [])].filter(Boolean))],
-      };
-    }
-    return Object.keys(out).length >= 3 ? { ...BUILTIN_ROUTES, ...out } : BUILTIN_ROUTES;
-  } catch { return BUILTIN_ROUTES; }
+function loadRouteInfo() {
+  const { raw, error } = readRegistry(ROOT);
+  if (error || !raw) return BUILTIN_ROUTES;
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw.routes) ? raw.routes : Object.entries(raw).map(([id, v]) => ({ id, ...v }));
+  const out = {};
+  for (const item of list) {
+    if (!item || !['a', 'b', 'c', 'd'].includes(item.id)) continue;
+    const base = BUILTIN_ROUTES[item.id];
+    const r = normalizeRouteEntry(item, base);
+    out[r.id] = {
+      ...base,
+      slug: r.slug || base.slug,
+      brand: r.brand || base.brand,
+      defaultRenderer: r.defaultRenderer ?? base.defaultRenderer,
+      renderer: r.renderer ?? base.renderer,
+      renderers: r.renderers?.length ? [...r.renderers] : [...base.renderers],
+      legacy: [...new Set([...(base.legacy || []), r.legacyId].filter(Boolean))],
+      aliases: [...new Set([...(base.aliases || []), ...(Array.isArray(r.aliases) ? r.aliases : [])].filter(Boolean))],
+    };
+  }
+  return Object.keys(out).length >= 3 ? { ...BUILTIN_ROUTES, ...out } : BUILTIN_ROUTES;
 }
-export const ROUTE_INFO = loadRegistry();
+export const ROUTE_INFO = loadRouteInfo();
 
 export function normalizeRoute(raw) {
   const v = String(raw ?? '').trim().toLowerCase();
