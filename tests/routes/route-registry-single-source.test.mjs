@@ -1,11 +1,11 @@
 // 路线注册表单一真源回归测试：
-//   1. 全仓（除 tools/film/lib/spec.mjs 历史兼容入口外）直接读取 routes/routes.json 的源码点唯一为 tools/lib/routes.mjs；
-//      engine/ 下不存在直接读取 routes/routes.json 的实现。
+//   1. 全仓（engine/ + tools/ + routes/）直接读取 routes/routes.json 的生产源码文件计数严格为 1，
+//      唯一实现为 tools/lib/routes.mjs；engine/ 下为 0。
 //   2. routes/routes.json 统一区分 defaultRenderer（单数默认）与 renderers（支持列表），
-//      tools/lib/routes.mjs 与 engine/production/routes.js 返回完全一致的 renderer 语义。
+//      tools/lib/routes.mjs、engine/production/routes.js 与 tools/film/lib/spec.mjs 返回完全一致的 renderer 语义。
 //   3. 修改临时仓库的 routes/routes.json 时，tools/ 与 engine/production/ 侧看到一致的 defaultRenderer / renderer / renderers，
 //      不再出现 engine/production/routes.js 静默丢弃 routes.json 渲染器并覆写回内置值的问题。
-//   4. engine/production/project.js、film.js 与 tools/repo-check/rules/core/_shared.mjs 全部与唯一注册表一致。
+//   4. engine/production/project.js、film.js、tools/film/lib/spec.mjs 与 tools/repo-check/rules/core/_shared.mjs 全部与唯一注册表一致。
 //   node --test tests/routes/route-registry-single-source.test.mjs
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -17,6 +17,7 @@ import { loadRegistry, readRegistry, validateRegistry } from '../../tools/lib/ro
 import { loadRouteRegistry, resolveRoute } from '../../engine/production/routes.js';
 import { BACKENDS, DEFAULT_BACKEND, LEGACY_ROUTES, ROUTES } from '../../engine/production/project.js';
 import { loadRouteRegistry as filmLoadRouteRegistry } from '../../engine/production/film.js';
+import { ROUTE_INFO, normalizeRoute } from '../../tools/film/lib/spec.mjs';
 import { createContext } from '../../tools/repo-check/core/context.mjs';
 import { routeTokens } from '../../tools/repo-check/rules/core/_shared.mjs';
 
@@ -82,14 +83,16 @@ function makeTempRepoWithRegistry(mutator) {
   return dir;
 }
 
-test('源码读取点审计：engine/ 为 0，唯一直接读取 routes/routes.json 的共享模块是 tools/lib/routes.mjs', () => {
+test('源码读取点审计：全仓（engine/ + tools/ + routes/）直接读取 routes/routes.json 计数严格为 1（唯一 tools/lib/routes.mjs）', () => {
   const engineReaders = walkSourceFiles('engine').filter(readsRoutesJsonDirectly);
   assert.deepEqual(engineReaders, [], `engine/ 不应直接读取 routes/routes.json，实际发现：${engineReaders.join(', ')}`);
 
-  const allReaders = [...walkSourceFiles('engine'), ...walkSourceFiles('tools')].filter(readsRoutesJsonDirectly);
-  // tools/film/ 属于独立出片编排包范围，其余全仓只允许 tools/lib/routes.mjs 这一处直接读取
-  const inScopeReaders = allReaders.filter(f => f !== 'tools/film/lib/spec.mjs');
-  assert.deepEqual(inScopeReaders, ['tools/lib/routes.mjs'], `路线注册表直接读取点应唯一为 tools/lib/routes.mjs，实际：${inScopeReaders.join(', ')}`);
+  const allReaders = [
+    ...walkSourceFiles('engine'),
+    ...walkSourceFiles('tools'),
+    ...walkSourceFiles('routes'),
+  ].filter(readsRoutesJsonDirectly);
+  assert.deepEqual(allReaders, ['tools/lib/routes.mjs'], `全仓直接读取 routes/routes.json 的源码文件必须严格唯一，实际：${allReaders.join(', ')}`);
 });
 
 test('语义统一：tools/lib/routes.mjs 与 engine/production/routes.js 暴露完全一致的 defaultRenderer / renderer / renderers', () => {
@@ -188,5 +191,14 @@ test('project.js 导出常量与 repo-check core/_shared.mjs 全部与唯一路�
   assert.deepEqual([...ids], toolsReg.ids);
   for (const r of toolsReg.routes) {
     for (const a of r.aliases) assert.equal(aliases.get(a), r.id, `repo-check 别名 ${a}`);
+    const info = ROUTE_INFO[r.id];
+    assert.ok(info, `tools/film/lib/spec.mjs ROUTE_INFO 缺少路线 ${r.id}`);
+    assert.equal(info.slug, r.slug);
+    assert.equal(info.brand, r.brand);
+    assert.equal(info.defaultRenderer, r.defaultRenderer);
+    assert.equal(info.renderer, r.renderer);
+    assert.deepEqual(info.renderers, r.renderers);
   }
+  assert.deepEqual(normalizeRoute('beiming'), { id: 'a', legacy: true });
+  assert.deepEqual(normalizeRoute('c-style'), { id: 'c', legacy: false });
 });
