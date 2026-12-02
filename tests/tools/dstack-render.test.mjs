@@ -214,7 +214,7 @@ function writeDelayedGuardDescendant(sb) {
     const fs = require('node:fs');
     fs.writeFileSync('descendant.pid.tmp', String(process.pid));
     fs.renameSync('descendant.pid.tmp', 'descendant.pid');
-    setTimeout(() => fs.writeFileSync('late-marker', ''), 2600);
+    setTimeout(() => fs.writeFileSync('late-marker', ''), 4500);
   `);
 }
 
@@ -225,8 +225,10 @@ function assertGuardTimeout(sb, r) {
   assert.equal(fs.existsSync(path.join(sb.repo, 'late-marker')), false, '门禁返回前后代已写入标记文件');
 }
 
-function readDescendantPid(sb) {
-  const pid = Number(fs.readFileSync(path.join(sb.repo, 'descendant.pid'), 'utf8'));
+function readDescendantPid(sb, r) {
+  const pidPath = path.join(sb.repo, 'descendant.pid');
+  assert.ok(fs.existsSync(pidPath), `后代进程未写出 PID 文件\n${r.stderr}\n${r.stdout}`);
+  const pid = Number(fs.readFileSync(pidPath, 'utf8'));
   assert.ok(Number.isInteger(pid) && pid > 0);
   return pid;
 }
@@ -235,35 +237,39 @@ async function assertGuardDescendantTerminated(sb, descendantPid) {
   try {
     assert.ok(isTerminated(descendantPid), `超时后代进程 ${descendantPid} 仍在运行`);
   } finally {
-    await delay(1400);
+    await delay(2500);
     assert.equal(fs.existsSync(path.join(sb.repo, 'late-marker')), false, '超时后代进程仍写入了标记文件');
   }
 }
 
 test('字符串门禁超时会终止后代进程', async t => {
-  const sb = makeSandbox(t, { host: 'mock-gpu', server: 'mock-control', guardTimeoutMs: 1500 });
+  const sb = makeSandbox(t, { host: 'mock-gpu', server: 'mock-control', guardTimeoutMs: 2500 });
   writeDelayedGuardDescendant(sb);
   const r = runDstack(sb, [
     'films/demo', '--guard', `"${process.execPath}" descendant.cjs && echo guard-complete`, '--json',
   ]);
   assertGuardTimeout(sb, r);
-  await assertGuardDescendantTerminated(sb, readDescendantPid(sb));
+  await assertGuardDescendantTerminated(sb, readDescendantPid(sb, r));
 });
 
 test('数组门禁父进程先退出时仍会按期限返回超时', async t => {
   const sb = makeSandbox(t, {
-    host: 'mock-gpu', server: 'mock-control', guardTimeoutMs: 1500,
+    host: 'mock-gpu', server: 'mock-control', guardTimeoutMs: 2500,
     guards: { 'mock-gpu': [process.execPath, 'parent.cjs'] },
   });
   writeDelayedGuardDescendant(sb);
   fs.writeFileSync(path.join(sb.repo, 'parent.cjs'), `
     const { spawn } = require('node:child_process');
+    const fs = require('node:fs');
     spawn(process.execPath, ['descendant.cjs'], { stdio: 'inherit' });
-    process.exit(0);
+    setInterval(() => {
+      if (fs.existsSync('descendant.pid')) process.exit(0);
+    }, 20);
   `);
 
   const r = runDstack(sb, ['films/demo', '--json']);
-  const descendantPid = readDescendantPid(sb);
+  assertGuardTimeout(sb, r);
+  const descendantPid = readDescendantPid(sb, r);
   if (IS_WIN) {
     t.after(() => {
       try { process.kill(descendantPid, 'SIGKILL'); } catch (error) {
@@ -271,6 +277,5 @@ test('数组门禁父进程先退出时仍会按期限返回超时', async t => 
       }
     });
   }
-  assertGuardTimeout(sb, r);
   if (!IS_WIN) await assertGuardDescendantTerminated(sb, descendantPid);
 });
