@@ -5,11 +5,11 @@
 # Build, verify, register, and manage the containerized RTX 5090 GitHub Actions runner.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 image_name="beiming-rtx5090-runner:ubuntu24.04"
 container_name="beiming-rtx5090-runner"
-state_dir="$PWD/.runner-state"
-work_dir="$PWD/.runner-work"
+state_dir="${HOME}/.local/state/beiming-rtx5090-runner/state"
+work_dir="${HOME}/.local/state/beiming-rtx5090-runner/work"
 runner_name="rtx5090-container"
 runner_labels="self-hosted,linux,x64,rtx5090"
 shm_size="2g"
@@ -22,31 +22,106 @@ Global options:
   --image <tag>          Docker image tag (default: beiming-rtx5090-runner:ubuntu24.04)
   --container <name>     Docker container name (default: beiming-rtx5090-runner)
   --state-dir <dir>      Host directory for persisted runner credentials/state
+                         (default: $HOME/.local/state/beiming-rtx5090-runner/state)
   --work-dir <dir>       Host directory for runner job workspace
+                         (default: $HOME/.local/state/beiming-rtx5090-runner/work)
   --shm-size <size>      Shared memory size for Chromium (default: 2g)
 
 Commands:
   build [--uid <n>] [--gid <n>]
                          Build the Blender-free RTX 5090 runner container image.
-  verify [--repo <dir>]  Run GPU/Vulkan, no-Blender, and network/RO isolation checks
+  verify [--repo <dir>]  Run GPU/Vulkan, no-Blender, PTY secret-hygiene, and network/RO isolation checks
                          (with --repo, also verify headless Chromium hardware WebGL + three source).
   register --url <repo-url> [--name <name>] [--labels <labels>]
-                         Register the runner into --state-dir using a registration token read from stdin.
+                         Register the runner into --state-dir via a no-echo PTY prompt (token read from stdin)
+                         with --disableupdate enabled for immutable container operation.
   start                  Start the persistent containerized runner (--restart=unless-stopped).
-  stop                   Stop and remove the running runner container (preserves state/work dirs).
+  stop                   Gracefully stop and remove the runner container (preserves state/work dirs).
   status                 Print container status and security settings.
   logs [docker args]     Show container logs.
 EOF
 }
 
+require_opt_val() {
+  local opt="$1"
+  local count="$2"
+  local val="${3:-}"
+  if [ "$count" -lt 2 ] || [ -z "$val" ]; then
+    echo "ERROR: option ${opt} requires a non-empty value." >&2
+    exit 2
+  fi
+}
+
+validate_common() {
+  if [[ ! "${image_name}" =~ ^[A-Za-z0-9._:/@-]+$ ]]; then
+    echo "ERROR: invalid --image value: ${image_name}" >&2
+    exit 2
+  fi
+  if [[ ! "${container_name}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+    echo "ERROR: invalid --container name: ${container_name}" >&2
+    exit 2
+  fi
+  if [[ ! "${shm_size}" =~ ^[0-9]+[bkmgBKMG]?$ ]]; then
+    echo "ERROR: invalid --shm-size value: ${shm_size}" >&2
+    exit 2
+  fi
+}
+
+require_image_present() {
+  if ! docker image inspect "${image_name}" >/dev/null 2>&1; then
+    echo "ERROR: Docker image not found: ${image_name}. Run 'run.sh build' first." >&2
+    exit 2
+  fi
+}
+
+ensure_abs_dir() {
+  local dir="$1"
+  local mode="${2:-}"
+  if [ -n "${mode}" ]; then
+    (
+      umask 077
+      mkdir -p "${dir}"
+      chmod "${mode}" "${dir}"
+    )
+  else
+    mkdir -p "${dir}"
+  fi
+  (cd "${dir}" && pwd -P)
+}
+
+require_existing_abs_dir() {
+  local dir="$1"
+  if [ ! -d "${dir}" ]; then
+    echo "ERROR: directory does not exist: ${dir}" >&2
+    exit 2
+  fi
+  (cd "${dir}" && pwd -P)
+}
+
+container_exists() {
+  docker container inspect "${container_name}" >/dev/null 2>&1
+}
+
+stop_and_remove_existing_container() {
+  if ! container_exists; then
+    return 0
+  fi
+  local running
+  running="$(docker container inspect --format '{{.State.Running}}' "${container_name}")"
+  if [ "${running}" = "true" ]; then
+    docker stop --time 30 "${container_name}" >/dev/null
+  fi
+  docker rm "${container_name}" >/dev/null
+}
+
 parse_common_flags() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --image) image_name="${2:-}"; shift 2 ;;
-      --container) container_name="${2:-}"; shift 2 ;;
-      --state-dir) state_dir="${2:-}"; shift 2 ;;
-      --work-dir) work_dir="${2:-}"; shift 2 ;;
-      --shm-size) shm_size="${2:-}"; shift 2 ;;
+      --image) require_opt_val "$1" "$#" "${2:-}"; image_name="$2"; shift 2 ;;
+      --container) require_opt_val "$1" "$#" "${2:-}"; container_name="$2"; shift 2 ;;
+      --state-dir) require_opt_val "$1" "$#" "${2:-}"; state_dir="$2"; shift 2 ;;
+      --work-dir) require_opt_val "$1" "$#" "${2:-}"; work_dir="$2"; shift 2 ;;
+      --shm-size) require_opt_val "$1" "$#" "${2:-}"; shm_size="$2"; shift 2 ;;
       *) break ;;
     esac
   done
@@ -59,12 +134,17 @@ cmd_build() {
   gid="$(id -g)"
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --uid) uid="${2:-}"; shift 2 ;;
-      --gid) gid="${2:-}"; shift 2 ;;
-      --image) image_name="${2:-}"; shift 2 ;;
+      --uid) require_opt_val "$1" "$#" "${2:-}"; uid="$2"; shift 2 ;;
+      --gid) require_opt_val "$1" "$#" "${2:-}"; gid="$2"; shift 2 ;;
+      --image) require_opt_val "$1" "$#" "${2:-}"; image_name="$2"; shift 2 ;;
       *) echo "Unknown option for build: $1" >&2; exit 2 ;;
     esac
   done
+  validate_common
+  if [[ ! "${uid}" =~ ^[0-9]+$ ]] || [[ ! "${gid}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: --uid and --gid must be non-negative integers." >&2
+    exit 2
+  fi
   docker build \
     --build-arg "RUNNER_UID=${uid}" \
     --build-arg "RUNNER_GID=${gid}" \
@@ -78,14 +158,16 @@ cmd_verify() {
   local repo_dir=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --repo) repo_dir="${2:-}"; shift 2 ;;
-      --image) image_name="${2:-}"; shift 2 ;;
-      --shm-size) shm_size="${2:-}"; shift 2 ;;
+      --repo) require_opt_val "$1" "$#" "${2:-}"; repo_dir="$2"; shift 2 ;;
+      --image) require_opt_val "$1" "$#" "${2:-}"; image_name="$2"; shift 2 ;;
+      --shm-size) require_opt_val "$1" "$#" "${2:-}"; shm_size="$2"; shift 2 ;;
       *) echo "Unknown option for verify: $1" >&2; exit 2 ;;
     esac
   done
+  validate_common
+  require_image_present
 
-  echo "=== [1/4] GPU, Vulkan hardware passthrough, and unprivileged boundary ==="
+  echo "=== [1/5] GPU, Vulkan hardware passthrough, and unprivileged boundary ==="
   docker run --rm --gpus all \
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
@@ -105,20 +187,72 @@ cmd_verify() {
       vulkaninfo --summary | grep -q "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"
     '
 
-  echo "=== [2/4] Container-wide Blender executable count ==="
+  echo "=== [2/5] Container-wide Blender executable count ==="
   docker run --rm --gpus all \
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     "${image_name}" \
-    bash -euo pipefail -c '
-      ! command -v blender
-      ! which blender >/dev/null 2>&1
-      count="$({ find / -xdev \( -name "blender" -o -name "blender-*" \) \( -type f -o -type l \) -perm /111 2>/dev/null || true; } | wc -l | tr -d " ")"
-      echo "blender_executable_count=${count}"
-      test "${count}" -eq 0
-    '
+    --check-no-blender
 
-  echo "=== [3/4] Isolation test (--network=none + read-only mount) ==="
+  echo "=== [3/5] PTY secret hygiene & --disableupdate self-test ==="
+  docker run --rm -i --gpus all \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges:true \
+    "${image_name}" \
+    bash -euo pipefail -s <<'VERIFY_PTY'
+tmp="$(mktemp -d)"
+trap 'rm -rf "${tmp}"' EXIT
+mock_home="${tmp}/runner"
+mock_state="${tmp}/state"
+mock_work="${tmp}/work"
+mkdir -p "${mock_home}"
+secret="PTY_TEST_ONLY_SECRET_VALUE_987654"
+cat > "${mock_home}/config.sh" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+printf "%s\n" "$@" > "$PWD/captured.argv"
+tr "\0" "\n" < "/proc/$$/cmdline" > "$PWD/captured.cmdline"
+tr "\0" "\n" < "/proc/$PPID/cmdline" > "$PWD/captured.parent_cmdline"
+tr "\0" "\n" < "/proc/$$/environ" > "$PWD/captured.environ"
+tr "\0" "\n" < "/proc/$PPID/environ" > "$PWD/captured.parent_environ"
+printf "What is your runner register token? "
+IFS= read -r tok
+printf "%s" "$tok" > "$PWD/captured.token"
+printf "\n[press Enter for Default]: "
+IFS= read -r _grp
+printf '{"agentName":"mock","disableUpdate":true}\n' > "$PWD/.runner"
+printf '{"scheme":"OAuth"}\n' > "$PWD/.credentials"
+printf '{"d":"mock"}\n' > "$PWD/.credentials_rsaparams"
+echo "Mock registration OK"
+MOCK
+chmod 0755 "${mock_home}/config.sh"
+out="$(printf "%s\n" "${secret}" | /usr/local/bin/runner-entrypoint.sh --register \
+  --runner-home "${mock_home}" \
+  --state-dir "${mock_state}" \
+  --work-dir "${mock_work}" \
+  --url "https://github.com/example/repo" \
+  --name "mock-runner" \
+  --labels "self-hosted,linux,x64,rtx5090" 2>&1)"
+if printf "%s" "${out}" | grep -Fq "${secret}"; then
+  echo "ERROR: token leaked to registration logs!" >&2; exit 1
+fi
+for f in captured.argv captured.cmdline captured.parent_cmdline captured.environ captured.parent_environ; do
+  if grep -Fq "${secret}" "${mock_home}/${f}"; then
+    echo "ERROR: token leaked to ${f}!" >&2; exit 1
+  fi
+done
+if grep -Fq -- "--token" "${mock_home}/captured.cmdline"; then
+  echo "ERROR: --token CLI flag must not be passed!" >&2; exit 1
+fi
+grep -Fxq -- "--disableupdate" "${mock_home}/captured.cmdline"
+test "$(cat "${mock_home}/captured.token")" = "${secret}"
+test "$(stat -c %a "${mock_state}")" = "700"
+test "$(stat -c %a "${mock_state}/.credentials")" = "600"
+test "$(stat -c %a "${mock_state}/.credentials_rsaparams")" = "600"
+echo "pty_token_hygiene_and_disableupdate=ok"
+VERIFY_PTY
+
+  echo "=== [4/5] Isolation test (--network=none + read-only mount) ==="
   local ro_dir
   ro_dir="$(mktemp -d)"
   trap 'rm -rf "${ro_dir}"' RETURN
@@ -144,9 +278,9 @@ cmd_verify() {
     '
 
   if [ -n "${repo_dir}" ]; then
-    echo "=== [4/4] Headless Chromium hardware WebGL + three frame source ==="
+    echo "=== [5/5] Headless Chromium hardware WebGL + three frame source ==="
     local abs_repo
-    abs_repo="$(cd "${repo_dir}" && pwd)"
+    abs_repo="$(require_existing_abs_dir "${repo_dir}")"
     docker run --rm --gpus all \
       --cap-drop=ALL \
       --security-opt=no-new-privileges:true \
@@ -160,7 +294,7 @@ cmd_verify() {
         node --input-type=module -e "const { startSource } = await import(\"./beiming/host/page/host.mjs\"); const s = await startSource(); console.log(\"three_source_caps=\" + s.caps().id + \"@\" + s.caps().version); await s.stop(); console.log(\"three_source_boot_stop=ok\");"
       '
   else
-    echo "=== [4/4] Skipped repo Chromium/three check (pass --repo <dir> to run) ==="
+    echo "=== [5/5] Skipped repo Chromium/three check (pass --repo <dir> to run) ==="
   fi
 }
 
@@ -170,26 +304,30 @@ cmd_register() {
   local labels="${runner_labels}"
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --url) repo_url="${2:-}"; shift 2 ;;
-      --name) name="${2:-}"; shift 2 ;;
-      --labels) labels="${2:-}"; shift 2 ;;
-      --state-dir) state_dir="${2:-}"; shift 2 ;;
-      --work-dir) work_dir="${2:-}"; shift 2 ;;
-      --image) image_name="${2:-}"; shift 2 ;;
+      --url) require_opt_val "$1" "$#" "${2:-}"; repo_url="$2"; shift 2 ;;
+      --name) require_opt_val "$1" "$#" "${2:-}"; name="$2"; shift 2 ;;
+      --labels) require_opt_val "$1" "$#" "${2:-}"; labels="$2"; shift 2 ;;
+      --state-dir) require_opt_val "$1" "$#" "${2:-}"; state_dir="$2"; shift 2 ;;
+      --work-dir) require_opt_val "$1" "$#" "${2:-}"; work_dir="$2"; shift 2 ;;
+      --image) require_opt_val "$1" "$#" "${2:-}"; image_name="$2"; shift 2 ;;
       *) echo "Unknown option for register: $1" >&2; exit 2 ;;
     esac
   done
-  if [ -z "${repo_url}" ]; then
-    echo "ERROR: --url <repo-url> is required." >&2
+  validate_common
+  if [[ ! "${repo_url}" =~ ^https://[^[:space:]]+$ ]]; then
+    echo "ERROR: --url must be a valid https:// repository URL." >&2
     exit 2
   fi
-  mkdir -p "${state_dir}" "${work_dir}"
-  chmod 700 "${state_dir}"
+  require_image_present
+
+  local abs_state abs_work
+  abs_state="$(ensure_abs_dir "${state_dir}" 700)"
+  abs_work="$(ensure_abs_dir "${work_dir}")"
   docker run --rm -i --gpus all \
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
-    -v "${state_dir}:/runner-state" \
-    -v "${work_dir}:/runner-work" \
+    -v "${abs_state}:/runner-state" \
+    -v "${abs_work}:/runner-work" \
     "${image_name}" \
     --register \
     --url "${repo_url}" \
@@ -200,23 +338,27 @@ cmd_register() {
 cmd_start() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --state-dir) state_dir="${2:-}"; shift 2 ;;
-      --work-dir) work_dir="${2:-}"; shift 2 ;;
-      --image) image_name="${2:-}"; shift 2 ;;
-      --container) container_name="${2:-}"; shift 2 ;;
-      --shm-size) shm_size="${2:-}"; shift 2 ;;
+      --state-dir) require_opt_val "$1" "$#" "${2:-}"; state_dir="$2"; shift 2 ;;
+      --work-dir) require_opt_val "$1" "$#" "${2:-}"; work_dir="$2"; shift 2 ;;
+      --image) require_opt_val "$1" "$#" "${2:-}"; image_name="$2"; shift 2 ;;
+      --container) require_opt_val "$1" "$#" "${2:-}"; container_name="$2"; shift 2 ;;
+      --shm-size) require_opt_val "$1" "$#" "${2:-}"; shm_size="$2"; shift 2 ;;
       *) echo "Unknown option for start: $1" >&2; exit 2 ;;
     esac
   done
-  if [ ! -f "${state_dir}/.runner" ] || [ ! -f "${state_dir}/.credentials" ]; then
-    echo "ERROR: ${state_dir} is not registered yet. Run 'run.sh register' first." >&2
+  validate_common
+  require_image_present
+
+  local abs_state abs_work
+  abs_state="$(require_existing_abs_dir "${state_dir}")"
+  if [ ! -f "${abs_state}/.runner" ] || [ ! -f "${abs_state}/.credentials" ]; then
+    echo "ERROR: ${abs_state} is not registered yet. Run 'run.sh register' first." >&2
     exit 2
   fi
-  mkdir -p "${work_dir}"
-  if docker ps -a --format '{{.Names}}' | grep -qx "${container_name}"; then
-    docker stop --time 30 "${container_name}" >/dev/null || true
-    docker rm "${container_name}" >/dev/null || true
-  fi
+  abs_work="$(ensure_abs_dir "${work_dir}")"
+
+  stop_and_remove_existing_container
+
   docker run -d \
     --name "${container_name}" \
     --hostname "${container_name}" \
@@ -228,8 +370,8 @@ cmd_start() {
     -e "BEIMING_ANGLE=vulkan" \
     -e "PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright" \
     -e "RUNNER_TOOL_CACHE=/opt/hostedtoolcache" \
-    -v "${state_dir}:/runner-state" \
-    -v "${work_dir}:/runner-work" \
+    -v "${abs_state}:/runner-state" \
+    -v "${abs_work}:/runner-work" \
     "${image_name}"
   echo "Started container: ${container_name}"
 }
@@ -237,13 +379,13 @@ cmd_start() {
 cmd_stop() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --container) container_name="${2:-}"; shift 2 ;;
+      --container) require_opt_val "$1" "$#" "${2:-}"; container_name="$2"; shift 2 ;;
       *) echo "Unknown option for stop: $1" >&2; exit 2 ;;
     esac
   done
-  if docker ps -a --format '{{.Names}}' | grep -qx "${container_name}"; then
-    docker stop --time 30 "${container_name}" >/dev/null || true
-    docker rm "${container_name}" >/dev/null || true
+  validate_common
+  if container_exists; then
+    stop_and_remove_existing_container
     echo "Stopped and removed container: ${container_name}"
   else
     echo "Container not present: ${container_name}"
@@ -253,17 +395,19 @@ cmd_stop() {
 cmd_status() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --container) container_name="${2:-}"; shift 2 ;;
+      --container) require_opt_val "$1" "$#" "${2:-}"; container_name="$2"; shift 2 ;;
       *) echo "Unknown option for status: $1" >&2; exit 2 ;;
     esac
   done
+  validate_common
   docker ps -a --filter "name=^/${container_name}$"
-  if docker ps -a --format '{{.Names}}' | grep -qx "${container_name}"; then
+  if container_exists; then
     docker inspect --format 'Image={{.Config.Image}} Privileged={{.HostConfig.Privileged}} SecurityOpt={{.HostConfig.SecurityOpt}} CapDrop={{.HostConfig.CapDrop}} Restart={{.HostConfig.RestartPolicy.Name}} ShmSize={{.HostConfig.ShmSize}}' "${container_name}"
   fi
 }
 
 cmd_logs() {
+  validate_common
   docker logs "$@" "${container_name}"
 }
 

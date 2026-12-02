@@ -540,46 +540,80 @@ test('conformance-5090.yml：PR 先过轻量 filter，改到帧源且开了 5090
   // 自托管运行器只跑同仓分支的 PR：fork 的代码不受信
   const sameRepo = "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)";
   assert.ok(flat.includes(sameRepo), 'conformance-5090 缺同仓来源守卫');
-  // 一致性运行器必须先核查容器内无 Blender 可执行文件（PATH、环境变量与常见路径），命中时以退出码 3 拦截
-  const noBlenderBlock = runBlocks(gpu, '.github/workflows/conformance-5090.yml').find(b => /which blender/.test(b.text));
-  assert.ok(noBlenderBlock, 'conformance-5090 缺无 Blender 隔离核查步骤');
-  assert.match(noBlenderBlock.text, /command -v blender\b/, '无 Blender 核查需覆盖 command -v blender');
+  // 一致性运行器必须先核查容器内无 Blender 可执行文件（PATH、环境变量与常见路径），命中或扫描失败均以退出码 3 拦截
+  const gpuSteps = gpu.split(/\n {6}- /).slice(1).map(s => `- ${s}`);
+  const noBlenderIdx = gpuSteps.findIndex(s => /^- id: check-no-blender\b/.test(s));
+  const npmCiIdx = gpuSteps.findIndex(s => /run:\s*npm ci\b/.test(s));
+  const suiteIdx = gpuSteps.findIndex(s => s.includes("node --test 'beiming/kernel/conformance/"));
+  assert.ok(noBlenderIdx >= 0, 'conformance-5090 缺 id: check-no-blender 隔离核查步骤');
+  assert.ok(npmCiIdx > noBlenderIdx, 'check-no-blender 步骤必须在 npm ci 之前执行');
+  assert.ok(suiteIdx > npmCiIdx, '一致性测试套件必须在 npm ci 与隔离核查之后执行');
+  const noBlenderStep = gpuSteps[noBlenderIdx];
+  const noBlenderBlock = runBlocks(noBlenderStep, '.github/workflows/conformance-5090.yml')[0];
+  assert.ok(noBlenderBlock, 'check-no-blender 步骤缺 run 脚本');
+  assert.match(noBlenderBlock.text, /command -v "\$name"/, '无 Blender 核查需覆盖 command -v');
+  assert.match(noBlenderBlock.text, /which "\$name"/, '无 Blender 核查需覆盖 which');
   assert.match(noBlenderBlock.text, /::error::/, '无 Blender 核查失败时应输出 ::error:: 注解');
-  assert.ok(gpu.indexOf(noBlenderBlock.text.split('\n')[0].trim()) < gpu.indexOf("node --test 'beiming/kernel/conformance/"), '无 Blender 核查要在跑套件之前');
   if (process.platform !== 'win32') {
     const nbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'i6-no-blender-'));
     try {
       const cleanBin = path.join(nbDir, 'clean-bin');
+      const failFindBin = path.join(nbDir, 'fail-find-bin');
       const dirtyBin = path.join(nbDir, 'dirty-bin');
       const scanDir = path.join(nbDir, 'scan');
+      const scanLinkDir = path.join(nbDir, 'scan-link');
       const scanClean = path.join(nbDir, 'scan-clean');
       fs.mkdirSync(cleanBin, { recursive: true });
+      fs.mkdirSync(failFindBin, { recursive: true });
       fs.mkdirSync(dirtyBin, { recursive: true });
       fs.mkdirSync(path.join(scanDir, 'blender-5.2'), { recursive: true });
+      fs.mkdirSync(scanLinkDir, { recursive: true });
       fs.mkdirSync(path.join(scanClean, 'blender'), { recursive: true });
+      fs.mkdirSync(path.join(scanClean, 'nonexec'), { recursive: true });
       fs.writeFileSync(path.join(scanClean, 'blender', 'readme.txt'), 'dir named blender only\n');
+      // 放行边界：无执行权限同名文件、无关 blender-foo 可执行文件、悬空软链接均不得误报
+      fs.writeFileSync(path.join(scanClean, 'nonexec', 'blender'), 'not executable\n', { mode: 0o644 });
+      fs.writeFileSync(path.join(scanClean, 'blender-foo'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      fs.symlinkSync(path.join(nbDir, 'does-not-exist-target'), path.join(scanClean, 'blender-launcher'));
+      fs.symlinkSync(path.join(scanClean, 'blender'), path.join(scanClean, 'blender-softwaregl'));
+      // 拦截目标：PATH 内可执行文件、常见路径内可执行文件、指向可执行文件的软链接、BEIMING_BLENDER 与 find 失败
       const fakePathBin = path.join(dirtyBin, 'blender');
       fs.writeFileSync(fakePathBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
       const fakeScanBin = path.join(scanDir, 'blender-5.2', 'blender');
       fs.writeFileSync(fakeScanBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      const realExecTarget = path.join(nbDir, 'real-bin-target');
+      fs.writeFileSync(realExecTarget, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      fs.symlinkSync(realExecTarget, path.join(scanLinkDir, 'blender-softwaregl'));
+      fs.writeFileSync(path.join(failFindBin, 'find'), '#!/bin/sh\necho "permission denied" >&2\nexit 1\n', { mode: 0o755 });
       const bashBin = ['/bin/bash', '/usr/bin/bash'].find(p => fs.existsSync(p)) ?? 'bash';
       const findBin = ['/usr/bin/find', '/bin/find'].find(p => fs.existsSync(p));
       const whichBin = ['/usr/bin/which', '/bin/which'].find(p => fs.existsSync(p));
       if (findBin) fs.symlinkSync(findBin, path.join(cleanBin, 'find'));
-      if (whichBin) fs.symlinkSync(whichBin, path.join(cleanBin, 'which'));
+      if (whichBin) {
+        fs.symlinkSync(whichBin, path.join(cleanBin, 'which'));
+        fs.symlinkSync(whichBin, path.join(failFindBin, 'which'));
+      }
       const safePath = findBin ? cleanBin : `${cleanBin}:/usr/bin:/bin`;
       const baseEnv = { ...process.env, PATH: safePath, HOME: nbDir, BLENDER_CHECK_DIRS: scanClean, BEIMING_BLENDER: '', BLENDER_BIN: '' };
       const rOk = spawnSync(bashBin, ['-c', noBlenderBlock.text], { env: baseEnv, encoding: 'utf8' });
-      assert.equal(rOk.status, 0, `无 Blender 环境应放行：${rOk.stdout} ${rOk.stderr}`);
+      assert.equal(rOk.status, 0, `无 Blender 环境（含同名目录、无执行权限文件、无关 blender-foo、悬空与目录软链）应放行：${rOk.stdout} ${rOk.stderr}`);
       const rPath = spawnSync(bashBin, ['-c', noBlenderBlock.text], { env: { ...baseEnv, PATH: `${dirtyBin}:${safePath}` }, encoding: 'utf8' });
       assert.equal(rPath.status, 3, `PATH 中存在 blender 时应 exit 3：${rPath.stdout} ${rPath.stderr}`);
       assert.match(rPath.stdout + rPath.stderr, /::error::/);
       const rDir = spawnSync(bashBin, ['-c', noBlenderBlock.text], { env: { ...baseEnv, BLENDER_CHECK_DIRS: scanDir }, encoding: 'utf8' });
       assert.equal(rDir.status, 3, `常见路径中存在 blender 时应 exit 3：${rDir.stdout} ${rDir.stderr}`);
       assert.match(rDir.stdout + rDir.stderr, /::error::/);
+      const rLink = spawnSync(bashBin, ['-c', noBlenderBlock.text], { env: { ...baseEnv, BLENDER_CHECK_DIRS: scanLinkDir }, encoding: 'utf8' });
+      assert.equal(rLink.status, 3, `指向可执行普通文件的 blender-softwaregl 软链应 exit 3：${rLink.stdout} ${rLink.stderr}`);
+      assert.match(rLink.stdout + rLink.stderr, /::error::/);
       const rEnv = spawnSync(bashBin, ['-c', noBlenderBlock.text], { env: { ...baseEnv, BEIMING_BLENDER: fakeScanBin }, encoding: 'utf8' });
       assert.equal(rEnv.status, 3, `BEIMING_BLENDER 指向可执行文件时应 exit 3：${rEnv.stdout} ${rEnv.stderr}`);
       assert.match(rEnv.stdout + rEnv.stderr, /::error::/);
+      const rEnvDir = spawnSync(bashBin, ['-c', noBlenderBlock.text], { env: { ...baseEnv, BEIMING_BLENDER: path.join(scanClean, 'blender') }, encoding: 'utf8' });
+      assert.equal(rEnvDir.status, 0, `BEIMING_BLENDER 指向目录时不应误报：${rEnvDir.stdout} ${rEnvDir.stderr}`);
+      const rFindFail = spawnSync(bashBin, ['-c', noBlenderBlock.text], { env: { ...baseEnv, PATH: failFindBin }, encoding: 'utf8' });
+      assert.equal(rFindFail.status, 3, `find 扫描失败时必须 fail-closed（exit 3），不得当成零命中：${rFindFail.stdout} ${rFindFail.stderr}`);
+      assert.match(rFindFail.stdout + rFindFail.stderr, /::error::/);
     } finally {
       fs.rmSync(nbDir, { recursive: true, force: true });
     }

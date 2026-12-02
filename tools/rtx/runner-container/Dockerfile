@@ -4,7 +4,7 @@
 # Reproducible, unprivileged, Blender-free GitHub Actions self-hosted runner image
 # for RTX 5090 conformance and headless Chromium (Vulkan/EGL) verification.
 
-ARG BASE_IMAGE=nvidia/cuda:13.0.0-base-ubuntu24.04
+ARG BASE_IMAGE=nvidia/cuda:13.0.0-base-ubuntu24.04@sha256:6e43a6b02e5f16e4a715953be8b29c40acbe84aed11a61357ef0fc899967fbd9
 FROM ${BASE_IMAGE}
 
 ARG NODE_VERSION=24.23.0
@@ -12,12 +12,13 @@ ARG NODE_SHA256=2fc22187ff0f84142061112bb34fa8e1f5161172f0735b8aa98ba45917fa2369
 ARG RUNNER_VERSION=2.338.2
 ARG RUNNER_SHA256=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
 ARG PLAYWRIGHT_VERSION=1.63.0
+ARG PLAYWRIGHT_INTEGRITY=sha512-rYCsBF/M5HjUch52bbtVONEFjv6Xu8sm8h72dNlR5bzIE1fvC/bxgspzkjSfU+MweEMmPM8KJebG6nnyxo5mCg==
 ARG RUNNER_UID=1000
 ARG RUNNER_GID=1000
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# 1. Base utilities, Vulkan/EGL/GLVND runtime, Python 3 (for pure-stdlib tests).
+# 1. Base utilities, Vulkan/EGL/GLVND runtime, Python 3 (for PTY registration and pure-stdlib tests).
 #    Intentionally omits Blender and mesa-vulkan-drivers (avoiding software Lavapipe ICD).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
@@ -72,13 +73,15 @@ RUN set -eux; \
   rm -f /tmp/node.tar.xz; \
   node -v && npm -v
 
-# 4. Playwright Chromium Headless Shell + system shared-library dependencies.
+# 4. Integrity-verified Playwright Chromium Headless Shell + system shared-library dependencies.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN set -eux; \
   mkdir -p /tmp/pw-setup "${PLAYWRIGHT_BROWSERS_PATH}"; \
+  curl -fsSL "https://registry.npmjs.org/playwright-core/-/playwright-core-${PLAYWRIGHT_VERSION}.tgz" -o /tmp/pw-setup/playwright-core.tgz; \
+  node -e 'const fs = require("node:fs"), crypto = require("node:crypto"); const got = "sha512-" + crypto.createHash("sha512").update(fs.readFileSync("/tmp/pw-setup/playwright-core.tgz")).digest("base64"); if (got !== process.argv[1]) { console.error("integrity mismatch:", got); process.exit(1); }' "${PLAYWRIGHT_INTEGRITY}"; \
   cd /tmp/pw-setup; \
   npm init -y >/dev/null; \
-  npm install --no-save --no-audit --no-fund "playwright-core@${PLAYWRIGHT_VERSION}"; \
+  npm install --no-save --no-audit --no-fund --offline /tmp/pw-setup/playwright-core.tgz; \
   apt-get update; \
   ./node_modules/.bin/playwright-core install-deps chromium-headless-shell; \
   ./node_modules/.bin/playwright-core install chromium-headless-shell; \
@@ -99,11 +102,21 @@ RUN set -eux; \
 
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/runner-entrypoint.sh
 
-# 6. Anti-cheat build-time assertion: Blender MUST NOT exist anywhere in the image.
-RUN ! command -v blender \
- && ! command -v blender-launcher \
- && test -z "$(find / -maxdepth 4 -name blender -type f 2>/dev/null)" \
- && test -z "$(find / -maxdepth 4 -name 'blender-*' -type f -executable 2>/dev/null)"
+# 6. Anti-cheat build-time assertion: resolved executable regular Blender binaries MUST NOT exist.
+RUN bash -euo pipefail -c ' \
+  for name in blender blender-launcher blender-softwaregl; do \
+    resolved="$(command -v "$name" 2>/dev/null || true)"; \
+    if [ -n "$resolved" ] && [ -f "$resolved" ] && [ -x "$resolved" ]; then \
+      echo "ERROR: blender executable found in PATH: $resolved" >&2; exit 3; \
+    fi; \
+  done; \
+  out="$(find / -xdev -maxdepth 4 \( -name "blender" -o -name "blender-launcher" -o -name "blender-softwaregl" \) \( -type f -o -type l \))"; \
+  while IFS= read -r p; do \
+    if [ -n "$p" ] && [ -f "$p" ] && [ -x "$p" ]; then \
+      echo "ERROR: blender executable found in image: $p" >&2; exit 3; \
+    fi; \
+  done <<< "$out" \
+'
 
 ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
