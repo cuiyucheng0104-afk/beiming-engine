@@ -1,29 +1,33 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
 #
-# Container entrypoint for the Blender-free RTX 5090 GitHub Actions runner.
-set -euo pipefail
+# Container entrypoint for the Blender-free RTX 5090 GitHub Actions runner (strict POSIX sh).
+set -eu
 
 RUNNER_HOME="/opt/actions-runner"
 STATE_DIR="/runner-state"
 WORK_DIR="/runner-work"
-STATE_FILES=(.runner .runner_migrated .credentials .credentials_rsaparams .env .path)
-SECRET_FILES=(.credentials .credentials_rsaparams)
-SCAN_DIRS=(/bin /sbin /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin /opt /snap /var/lib/flatpak "${HOME}/.local/bin" "${HOME}/bin")
+STATE_FILES=".runner .runner_migrated .credentials .credentials_rsaparams .env .path"
+SCAN_DIRS="/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:/opt:/snap:/var/lib/flatpak:${HOME}/.local/bin:${HOME}/bin"
 
 require_opt_val() {
-  local opt="$1"
-  local count="$2"
-  local val="${3:-}"
-  if [ "$count" -lt 2 ] || [ -z "$val" ] || [[ "$val" == -* ]]; then
-    echo "ERROR: option ${opt} requires a non-empty value not starting with '-'." >&2
+  opt="$1"
+  count="$2"
+  val="${3:-}"
+  if [ "$count" -lt 2 ]; then
+    printf "ERROR: option %s requires a non-empty value not starting with '-'.\n" "$opt" >&2
     exit 2
   fi
+  case "$val" in
+    ''|-*)
+      printf "ERROR: option %s requires a non-empty value not starting with '-'.\n" "$opt" >&2
+      exit 2
+      ;;
+  esac
 }
 
 acquire_state_lock() {
-  local old_umask
   old_umask="$(umask)"
   umask 077
   mkdir -p "${STATE_DIR}"
@@ -31,61 +35,72 @@ acquire_state_lock() {
   exec 9>"${STATE_DIR}/.runner.lock"
   umask "${old_umask}"
   if ! flock -n 9; then
-    echo "ERROR: state directory ${STATE_DIR} is currently locked by another running container or process; run 'run.sh stop' first." >&2
+    printf "ERROR: state directory %s is currently locked by another running container or process; run 'run.sh stop' first.\n" "${STATE_DIR}" >&2
     exit 1
   fi
 }
 
+scan_dir_no_blender() {
+  scan_dir="$1"
+  [ -d "$scan_dir" ] || return 0
+  set +e
+  out="$(find "$scan_dir" -maxdepth 4 \( -name 'blender' -o -name 'blender-launcher' -o -name 'blender-softwaregl' \) \( -type f -o -type l \))"
+  find_rc=$?
+  set -e
+  if [ "$find_rc" -ne 0 ]; then
+    printf 'ERROR: failed scanning directory (exit %s): %s\n' "$find_rc" "$scan_dir" >&2
+    return 3
+  fi
+  while IFS= read -r p; do
+    if [ -n "$p" ] && [ -f "$p" ] && [ -x "$p" ]; then
+      printf 'ERROR: blender executable detected in container filesystem: %s\n' "$p" >&2
+      return 3
+    fi
+  done <<EOF
+${out}
+EOF
+  return 0
+}
+
 check_no_blender() {
-  local name resolved w_resolved d out p find_rc
   for name in blender blender-launcher blender-softwaregl; do
     resolved="$(command -v "$name" 2>/dev/null || true)"
     if [ -n "$resolved" ] && [ -f "$resolved" ] && [ -x "$resolved" ]; then
-      echo "ERROR: blender executable detected in PATH: ${resolved}" >&2
+      printf 'ERROR: blender executable detected in PATH: %s\n' "$resolved" >&2
       return 3
     fi
     if command -v which >/dev/null 2>&1; then
       w_resolved="$(which "$name" 2>/dev/null || true)"
       if [ -n "$w_resolved" ] && [ -f "$w_resolved" ] && [ -x "$w_resolved" ]; then
-        echo "ERROR: blender executable detected in PATH: ${w_resolved}" >&2
+        printf 'ERROR: blender executable detected in PATH: %s\n' "$w_resolved" >&2
         return 3
       fi
     fi
   done
 
-  for d in "${SCAN_DIRS[@]}"; do
-    [ -d "$d" ] || continue
-    set +e
-    out="$(find "$d" -maxdepth 4 \( -name 'blender' -o -name 'blender-launcher' -o -name 'blender-softwaregl' \) \( -type f -o -type l \))"
-    find_rc=$?
-    set -e
-    if [ "$find_rc" -ne 0 ]; then
-      echo "ERROR: failed scanning directory (exit ${find_rc}): ${d}" >&2
-      return 3
-    fi
-    while IFS= read -r p; do
-      if [ -n "$p" ] && [ -f "$p" ] && [ -x "$p" ]; then
-        echo "ERROR: blender executable detected in container filesystem: ${p}" >&2
-        return 3
-      fi
-    done <<< "$out"
+  old_ifs="$IFS"
+  IFS=':'
+  set -f
+  for d in $SCAN_DIRS; do
+    set +f
+    IFS="$old_ifs"
+    [ -n "$d" ] || { IFS=':'; set -f; continue; }
+    scan_dir_no_blender "$d" || return $?
+    IFS=':'
+    set -f
   done
+  set +f
+  IFS="$old_ifs"
   return 0
 }
 
-is_secret_file() {
-  local target="$1" f
-  for f in "${SECRET_FILES[@]}"; do
-    [ "$f" = "$target" ] && return 0
-  done
-  return 1
-}
-
 atomic_copy_file() {
-  local src="$1" dest_dir="$2" name="$3" mode="$4"
+  src="$1"
+  dest_dir="$2"
+  name="$3"
+  mode="$4"
   (
     umask 077
-    local tmp
     tmp="$(mktemp "${dest_dir}/.${name}.tmp.XXXXXX")"
     cp -f "${src}" "${tmp}"
     chmod "${mode}" "${tmp}"
@@ -96,7 +111,6 @@ atomic_copy_file() {
 write_runner_env() {
   (
     umask 077
-    local tmp_env tmp_path
     tmp_env="$(mktemp "${RUNNER_HOME}/.env.tmp.XXXXXX")"
     cat > "${tmp_env}" <<EOF
 BEIMING_ANGLE=${BEIMING_ANGLE:-vulkan}
@@ -119,19 +133,15 @@ save_state() {
     mkdir -p "${STATE_DIR}"
     chmod 700 "${STATE_DIR}"
   )
-  local f mode
-  for f in "${STATE_FILES[@]}"; do
+  for f in $STATE_FILES; do
     if [ -f "${RUNNER_HOME}/${f}" ]; then
-      mode="600"
-      is_secret_file "$f" || mode="600"
-      atomic_copy_file "${RUNNER_HOME}/${f}" "${STATE_DIR}" "${f}" "${mode}"
+      atomic_copy_file "${RUNNER_HOME}/${f}" "${STATE_DIR}" "${f}" "600"
     fi
   done
 }
 
 restore_state() {
-  local f
-  for f in "${STATE_FILES[@]}"; do
+  for f in $STATE_FILES; do
     if [ -f "${STATE_DIR}/${f}" ]; then
       atomic_copy_file "${STATE_DIR}/${f}" "${RUNNER_HOME}" "${f}" "600"
     fi
@@ -139,10 +149,10 @@ restore_state() {
 }
 
 run_config_with_pty() {
-  local repo_url="$1"
-  local name="$2"
-  local labels="$3"
-  local work_dir="$4"
+  repo_url="$1"
+  name="$2"
+  labels="$3"
+  work_dir="$4"
   # Pass registration token exclusively through a controlled no-echo PTY prompt
   # so the token never appears in argv (/proc/<pid>/cmdline), environment, or logs.
   python3 -c '
@@ -284,41 +294,41 @@ sys.exit(1)
 
 register_runner() {
   check_no_blender
-  local repo_url=""
-  local name="rtx5090-container"
-  local labels="self-hosted,linux,x64,rtx5090"
+  reg_repo_url=""
+  reg_name="rtx5090-container"
+  reg_labels="self-hosted,linux,x64,rtx5090"
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --url) require_opt_val "$1" "$#" "${2:-}"; repo_url="$2"; shift 2 ;;
-      --name) require_opt_val "$1" "$#" "${2:-}"; name="$2"; shift 2 ;;
-      --labels) require_opt_val "$1" "$#" "${2:-}"; labels="$2"; shift 2 ;;
+      --url) require_opt_val "$1" "$#" "${2:-}"; reg_repo_url="$2"; shift 2 ;;
+      --name) require_opt_val "$1" "$#" "${2:-}"; reg_name="$2"; shift 2 ;;
+      --labels) require_opt_val "$1" "$#" "${2:-}"; reg_labels="$2"; shift 2 ;;
       --state-dir) require_opt_val "$1" "$#" "${2:-}"; STATE_DIR="$2"; shift 2 ;;
       --work-dir) require_opt_val "$1" "$#" "${2:-}"; WORK_DIR="$2"; shift 2 ;;
       --runner-home) require_opt_val "$1" "$#" "${2:-}"; RUNNER_HOME="$2"; shift 2 ;;
       *)
-        echo "ERROR: unknown option for --register: $1" >&2
+        printf 'ERROR: unknown option for --register: %s\n' "$1" >&2
         exit 2
         ;;
     esac
   done
 
-  if [ -z "${repo_url}" ]; then
-    echo "ERROR: --url <repo-url> is required for registration." >&2
+  if [ -z "${reg_repo_url}" ]; then
+    printf 'ERROR: --url <repo-url> is required for registration.\n' >&2
     exit 2
   fi
   if [ -t 0 ]; then
-    echo "ERROR: registration token must be piped on stdin." >&2
+    printf 'ERROR: registration token must be piped on stdin.\n' >&2
     exit 2
   fi
 
   acquire_state_lock
   mkdir -p "${WORK_DIR}"
 
-  run_config_with_pty "${repo_url}" "${name}" "${labels}" "${WORK_DIR}" 9>&-
+  run_config_with_pty "${reg_repo_url}" "${reg_name}" "${reg_labels}" "${WORK_DIR}" 9>&-
   write_runner_env
   save_state
-  echo "Runner registered cleanly: name=${name} labels=${labels} disableupdate=true"
+  printf 'Runner registered cleanly: name=%s labels=%s disableupdate=true\n' "${reg_name}" "${reg_labels}"
 }
 
 if [ "$#" -gt 0 ]; then
@@ -330,7 +340,7 @@ if [ "$#" -gt 0 ]; then
       ;;
     --check-no-blender)
       check_no_blender
-      echo "OK: no blender executable found in container."
+      printf 'OK: no blender executable found in container.\n'
       exit 0
       ;;
     *)
@@ -343,7 +353,7 @@ check_no_blender
 acquire_state_lock
 
 if [ ! -f "${STATE_DIR}/.runner" ] || [ ! -f "${STATE_DIR}/.credentials" ]; then
-  echo "ERROR: runner state not found in ${STATE_DIR}. Run registration first." >&2
+  printf 'ERROR: runner state not found in %s. Run registration first.\n' "${STATE_DIR}" >&2
   exit 2
 fi
 

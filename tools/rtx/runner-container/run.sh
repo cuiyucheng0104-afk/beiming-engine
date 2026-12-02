@@ -1,11 +1,11 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
 #
-# Build, verify, register, and manage the containerized RTX 5090 GitHub Actions runner.
-set -euo pipefail
+# Build, verify, register, and manage the containerized RTX 5090 GitHub Actions runner (strict POSIX sh).
+set -eu
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 image_name="beiming-rtx5090-runner:ubuntu24.04"
 container_name="beiming-rtx5090-runner"
 state_dir="${HOME}/.local/state/beiming-rtx5090-runner/state"
@@ -43,33 +43,48 @@ Commands:
 EOF
 }
 
+match_re() {
+  val="$1"
+  re="$2"
+  case "$val" in
+    *'
+'*) return 1 ;;
+  esac
+  printf '%s\n' "$val" | grep -Eq -- "$re"
+}
+
 require_opt_val() {
-  local opt="$1"
-  local count="$2"
-  local val="${3:-}"
-  if [ "$count" -lt 2 ] || [ -z "$val" ] || [[ "$val" == -* ]]; then
-    echo "ERROR: option ${opt} requires a non-empty value not starting with '-'." >&2
+  opt="$1"
+  count="$2"
+  val="${3:-}"
+  if [ "$count" -lt 2 ]; then
+    printf "ERROR: option %s requires a non-empty value not starting with '-'.\n" "$opt" >&2
     exit 2
   fi
+  case "$val" in
+    ''|-*)
+      printf "ERROR: option %s requires a non-empty value not starting with '-'.\n" "$opt" >&2
+      exit 2
+      ;;
+  esac
 }
 
 validate_common() {
-  if [[ ! "${image_name}" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]]; then
-    echo "ERROR: invalid --image value: ${image_name}" >&2
+  if ! match_re "${image_name}" '^[A-Za-z0-9][A-Za-z0-9._:/@-]*$'; then
+    printf 'ERROR: invalid --image value: %s\n' "${image_name}" >&2
     exit 2
   fi
-  if [[ ! "${container_name}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
-    echo "ERROR: invalid --container name: ${container_name}" >&2
+  if ! match_re "${container_name}" '^[A-Za-z0-9][A-Za-z0-9_.-]*$'; then
+    printf 'ERROR: invalid --container name: %s\n' "${container_name}" >&2
     exit 2
   fi
-  if [[ ! "${shm_size}" =~ ^[0-9]+[bkmgBKMG]?$ ]]; then
-    echo "ERROR: invalid --shm-size value: ${shm_size}" >&2
+  if ! match_re "${shm_size}" '^[0-9]+[bkmgBKMG]?$'; then
+    printf 'ERROR: invalid --shm-size value: %s\n' "${shm_size}" >&2
     exit 2
   fi
 }
 
 require_image_present() {
-  local err rc
   set +e
   err="$(docker image inspect -- "${image_name}" 2>&1 >/dev/null)"
   rc=$?
@@ -78,16 +93,16 @@ require_image_present() {
     return 0
   fi
   if printf '%s' "${err}" | grep -qiE 'no such (image|object)'; then
-    echo "ERROR: Docker image not found: ${image_name}. Run 'run.sh build' first." >&2
+    printf "ERROR: Docker image not found: %s. Run 'run.sh build' first.\n" "${image_name}" >&2
     exit 2
   fi
-  echo "ERROR: docker image inspect failed (exit ${rc}): ${err}" >&2
+  printf 'ERROR: docker image inspect failed (exit %s): %s\n' "${rc}" "${err}" >&2
   exit 1
 }
 
 ensure_abs_dir() {
-  local dir="$1"
-  local mode="${2:-}"
+  dir="$1"
+  mode="${2:-}"
   if [ -n "${mode}" ]; then
     (
       umask 077
@@ -101,16 +116,15 @@ ensure_abs_dir() {
 }
 
 require_existing_abs_dir() {
-  local dir="$1"
+  dir="$1"
   if [ ! -d "${dir}" ]; then
-    echo "ERROR: directory does not exist: ${dir}" >&2
+    printf 'ERROR: directory does not exist: %s\n' "${dir}" >&2
     exit 2
   fi
   (cd "${dir}" && pwd -P)
 }
 
 container_exists() {
-  local err rc
   set +e
   err="$(docker container inspect -- "${container_name}" 2>&1 >/dev/null)"
   rc=$?
@@ -121,38 +135,46 @@ container_exists() {
   if printf '%s' "${err}" | grep -qiE 'no such (container|object)'; then
     return 1
   fi
-  echo "ERROR: docker container inspect failed (exit ${rc}): ${err}" >&2
+  printf 'ERROR: docker container inspect failed (exit %s): %s\n' "${rc}" "${err}" >&2
   exit 1
 }
 
+check_container_mounts() {
+  cid="$1"
+  target_state="$2"
+  mounts="$(docker container inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' -- "${cid}")"
+  while IFS= read -r src; do
+    [ -n "${src}" ] || continue
+    if [ -d "${src}" ] && [ -x "${src}" ]; then
+      src="$(cd "${src}" 2>/dev/null && pwd -P || printf '%s' "${src}")"
+    fi
+    if [ "${src}" = "${target_state}" ]; then
+      cname="$(docker container inspect --format '{{.Name}}' -- "${cid}")"
+      printf "ERROR: state directory '%s' is currently mounted by running container '%s' (%s); run 'run.sh stop' first.\n" "${target_state}" "${cname#/}" "${cid}" >&2
+      exit 1
+    fi
+  done <<EOF
+${mounts}
+EOF
+}
+
 check_state_dir_not_in_use() {
-  local target_state="$1"
+  target_state="$1"
   if container_exists; then
-    local running
     running="$(docker container inspect --format '{{.State.Running}}' -- "${container_name}")"
     if [ "${running}" = "true" ]; then
-      echo "ERROR: container '${container_name}' is currently running; run 'run.sh stop' before re-registering." >&2
+      printf "ERROR: container '%s' is currently running; run 'run.sh stop' before re-registering.\n" "${container_name}" >&2
       exit 1
     fi
   fi
-  local running_ids cid mounts src cname
   running_ids="$(docker ps -q)"
   if [ -n "${running_ids}" ]; then
     while IFS= read -r cid; do
       [ -n "${cid}" ] || continue
-      mounts="$(docker container inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' -- "${cid}")"
-      while IFS= read -r src; do
-        [ -n "${src}" ] || continue
-        if [ -d "${src}" ] && [ -x "${src}" ]; then
-          src="$(cd "${src}" 2>/dev/null && pwd -P || printf '%s' "${src}")"
-        fi
-        if [ "${src}" = "${target_state}" ]; then
-          cname="$(docker container inspect --format '{{.Name}}' -- "${cid}")"
-          echo "ERROR: state directory '${target_state}' is currently mounted by running container '${cname#/}' (${cid}); run 'run.sh stop' first." >&2
-          exit 1
-        fi
-      done <<< "${mounts}"
-    done <<< "${running_ids}"
+      check_container_mounts "${cid}" "${target_state}"
+    done <<EOF
+${running_ids}
+EOF
   fi
 }
 
@@ -160,7 +182,6 @@ stop_and_remove_existing_container() {
   if ! container_exists; then
     return 0
   fi
-  local running
   running="$(docker container inspect --format '{{.State.Running}}' -- "${container_name}")"
   if [ "${running}" = "true" ]; then
     docker stop --time 30 -- "${container_name}" >/dev/null
@@ -168,22 +189,7 @@ stop_and_remove_existing_container() {
   docker rm -- "${container_name}" >/dev/null
 }
 
-parse_common_flags() {
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --image) require_opt_val "$1" "$#" "${2:-}"; image_name="$2"; shift 2 ;;
-      --container) require_opt_val "$1" "$#" "${2:-}"; container_name="$2"; shift 2 ;;
-      --state-dir) require_opt_val "$1" "$#" "${2:-}"; state_dir="$2"; shift 2 ;;
-      --work-dir) require_opt_val "$1" "$#" "${2:-}"; work_dir="$2"; shift 2 ;;
-      --shm-size) require_opt_val "$1" "$#" "${2:-}"; shm_size="$2"; shift 2 ;;
-      *) break ;;
-    esac
-  done
-  REMAINING_ARGS=("$@")
-}
-
 cmd_build() {
-  local uid gid
   uid="$(id -u)"
   gid="$(id -g)"
   while [ "$#" -gt 0 ]; do
@@ -191,12 +197,12 @@ cmd_build() {
       --uid) require_opt_val "$1" "$#" "${2:-}"; uid="$2"; shift 2 ;;
       --gid) require_opt_val "$1" "$#" "${2:-}"; gid="$2"; shift 2 ;;
       --image) require_opt_val "$1" "$#" "${2:-}"; image_name="$2"; shift 2 ;;
-      *) echo "Unknown option for build: $1" >&2; exit 2 ;;
+      *) printf 'Unknown option for build: %s\n' "$1" >&2; exit 2 ;;
     esac
   done
   validate_common
-  if [[ ! "${uid}" =~ ^[0-9]+$ ]] || [[ ! "${gid}" =~ ^[0-9]+$ ]]; then
-    echo "ERROR: --uid and --gid must be non-negative integers." >&2
+  if ! match_re "${uid}" '^[0-9]+$' || ! match_re "${gid}" '^[0-9]+$'; then
+    printf 'ERROR: --uid and --gid must be non-negative integers.\n' >&2
     exit 2
   fi
   docker build \
@@ -204,24 +210,24 @@ cmd_build() {
     --build-arg "RUNNER_GID=${gid}" \
     -t "${image_name}" \
     "${SCRIPT_DIR}"
-  echo "Built image: ${image_name}"
+  printf 'Built image: %s\n' "${image_name}"
   docker image inspect --format 'Image ID: {{.Id}}' -- "${image_name}"
 }
 
 cmd_verify() {
-  local repo_dir=""
+  repo_dir=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --repo) require_opt_val "$1" "$#" "${2:-}"; repo_dir="$2"; shift 2 ;;
       --image) require_opt_val "$1" "$#" "${2:-}"; image_name="$2"; shift 2 ;;
       --shm-size) require_opt_val "$1" "$#" "${2:-}"; shm_size="$2"; shift 2 ;;
-      *) echo "Unknown option for verify: $1" >&2; exit 2 ;;
+      *) printf 'Unknown option for verify: %s\n' "$1" >&2; exit 2 ;;
     esac
   done
   validate_common
   require_image_present
 
-  echo "=== [1/5] GPU, Vulkan hardware passthrough, and unprivileged boundary ==="
+  printf '=== [1/5] GPU, Vulkan hardware passthrough, and unprivileged boundary ===\n'
   docker run --rm --gpus all \
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
@@ -241,14 +247,14 @@ cmd_verify() {
       vulkaninfo --summary | grep -q "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"
     '
 
-  echo "=== [2/5] Container-wide Blender executable count ==="
+  printf '=== [2/5] Container-wide Blender executable count ===\n'
   docker run --rm --gpus all \
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     -- "${image_name}" \
     --check-no-blender
 
-  echo "=== [3/5] PTY secret hygiene, --disableupdate, and state lock self-test ==="
+  printf '=== [3/5] PTY secret hygiene, --disableupdate, and state lock self-test ===\n'
   docker run --rm -i --gpus all \
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
@@ -323,34 +329,34 @@ test "$(stat -c %a "${mock_state}/.credentials_rsaparams")" = "600"
 echo "pty_token_hygiene_disableupdate_and_lock=ok"
 VERIFY_PTY
 
-  echo "=== [4/5] Isolation test (--network=none + read-only mount) ==="
-  local ro_dir
-  ro_dir="$(mktemp -d)"
-  trap 'rm -rf "${ro_dir}"' RETURN
-  printf 'readonly-probe\n' > "${ro_dir}/probe.txt"
-  docker run --rm --gpus all \
-    --network=none \
-    --cap-drop=ALL \
-    --security-opt=no-new-privileges:true \
-    -v "${ro_dir}:/mnt/ro:ro" \
-    -- "${image_name}" \
-    bash -euo pipefail -c '
-      test "$(cat /mnt/ro/probe.txt)" = "readonly-probe"
-      if touch /mnt/ro/should-fail 2>/dev/null; then
-        echo "ERROR: read-only mount was writable!" >&2
-        exit 1
-      fi
-      echo "ro_mount_write_blocked=ok"
-      if curl -fsS --connect-timeout 3 https://example.com >/dev/null 2>&1; then
-        echo "ERROR: network access succeeded under --network=none!" >&2
-        exit 1
-      fi
-      echo "network_none_blocked=ok"
-    '
+  printf '=== [4/5] Isolation test (--network=none + read-only mount) ===\n'
+  (
+    ro_dir="$(mktemp -d)"
+    trap 'rm -rf "${ro_dir}"' EXIT
+    printf 'readonly-probe\n' > "${ro_dir}/probe.txt"
+    docker run --rm --gpus all \
+      --network=none \
+      --cap-drop=ALL \
+      --security-opt=no-new-privileges:true \
+      -v "${ro_dir}:/mnt/ro:ro" \
+      -- "${image_name}" \
+      bash -euo pipefail -c '
+        test "$(cat /mnt/ro/probe.txt)" = "readonly-probe"
+        if touch /mnt/ro/should-fail 2>/dev/null; then
+          echo "ERROR: read-only mount was writable!" >&2
+          exit 1
+        fi
+        echo "ro_mount_write_blocked=ok"
+        if curl -fsS --connect-timeout 3 https://example.com >/dev/null 2>&1; then
+          echo "ERROR: network access succeeded under --network=none!" >&2
+          exit 1
+        fi
+        echo "network_none_blocked=ok"
+      '
+  )
 
   if [ -n "${repo_dir}" ]; then
-    echo "=== [5/5] Headless Chromium hardware WebGL + three frame source ==="
-    local abs_repo
+    printf '=== [5/5] Headless Chromium hardware WebGL + three frame source ===\n'
     abs_repo="$(require_existing_abs_dir "${repo_dir}")"
     docker run --rm --gpus all \
       --cap-drop=ALL \
@@ -365,14 +371,14 @@ VERIFY_PTY
         node --input-type=module -e "const { startSource } = await import(\"./beiming/host/page/host.mjs\"); const s = await startSource(); console.log(\"three_source_caps=\" + s.caps().id + \"@\" + s.caps().version); await s.stop(); console.log(\"three_source_boot_stop=ok\");"
       '
   else
-    echo "=== [5/5] Skipped repo Chromium/three check (pass --repo <dir> to run) ==="
+    printf '=== [5/5] Skipped repo Chromium/three check (pass --repo <dir> to run) ===\n'
   fi
 }
 
 cmd_register() {
-  local repo_url=""
-  local name="${runner_name}"
-  local labels="${runner_labels}"
+  repo_url=""
+  name="${runner_name}"
+  labels="${runner_labels}"
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --url) require_opt_val "$1" "$#" "${2:-}"; repo_url="$2"; shift 2 ;;
@@ -382,17 +388,16 @@ cmd_register() {
       --work-dir) require_opt_val "$1" "$#" "${2:-}"; work_dir="$2"; shift 2 ;;
       --image) require_opt_val "$1" "$#" "${2:-}"; image_name="$2"; shift 2 ;;
       --container) require_opt_val "$1" "$#" "${2:-}"; container_name="$2"; shift 2 ;;
-      *) echo "Unknown option for register: $1" >&2; exit 2 ;;
+      *) printf 'Unknown option for register: %s\n' "$1" >&2; exit 2 ;;
     esac
   done
   validate_common
-  if [[ ! "${repo_url}" =~ ^https://[^[:space:]]+$ ]]; then
-    echo "ERROR: --url must be a valid https:// repository URL." >&2
+  if ! match_re "${repo_url}" '^https://[^[:space:]]+$'; then
+    printf 'ERROR: --url must be a valid https:// repository URL.\n' >&2
     exit 2
   fi
   require_image_present
 
-  local abs_state abs_work
   abs_state="$(ensure_abs_dir "${state_dir}" 700)"
   check_state_dir_not_in_use "${abs_state}"
   abs_work="$(ensure_abs_dir "${work_dir}")"
@@ -416,23 +421,21 @@ cmd_start() {
       --image) require_opt_val "$1" "$#" "${2:-}"; image_name="$2"; shift 2 ;;
       --container) require_opt_val "$1" "$#" "${2:-}"; container_name="$2"; shift 2 ;;
       --shm-size) require_opt_val "$1" "$#" "${2:-}"; shm_size="$2"; shift 2 ;;
-      *) echo "Unknown option for start: $1" >&2; exit 2 ;;
+      *) printf 'Unknown option for start: %s\n' "$1" >&2; exit 2 ;;
     esac
   done
   validate_common
   require_image_present
 
-  local abs_state abs_work
   abs_state="$(require_existing_abs_dir "${state_dir}")"
   if [ ! -f "${abs_state}/.runner" ] || [ ! -f "${abs_state}/.credentials" ]; then
-    echo "ERROR: ${abs_state} is not registered yet. Run 'run.sh register' first." >&2
+    printf "ERROR: %s is not registered yet. Run 'run.sh register' first.\n" "${abs_state}" >&2
     exit 2
   fi
   abs_work="$(ensure_abs_dir "${work_dir}")"
 
   stop_and_remove_existing_container
 
-  local cid running
   cid="$(docker run -d \
     --name "${container_name}" \
     --hostname "${container_name}" \
@@ -447,32 +450,32 @@ cmd_start() {
     -v "${abs_state}:/runner-state" \
     -v "${abs_work}:/runner-work" \
     -- "${image_name}")"
-  if [[ ! "${cid}" =~ ^[0-9a-f]{12,64}$ ]]; then
-    echo "ERROR: docker run did not return a valid container ID: ${cid}" >&2
+  if ! match_re "${cid}" '^[0-9a-f]{12,64}$'; then
+    printf 'ERROR: docker run did not return a valid container ID: %s\n' "${cid}" >&2
     exit 1
   fi
   running="$(docker container inspect --format '{{.State.Running}}' -- "${cid}")"
   if [ "${running}" != "true" ]; then
-    echo "ERROR: container ${container_name} (${cid}) is not running (State.Running=${running})." >&2
+    printf 'ERROR: container %s (%s) is not running (State.Running=%s).\n' "${container_name}" "${cid}" "${running}" >&2
     docker logs --tail 30 -- "${cid}" >&2 || true
     exit 1
   fi
-  echo "Started container: ${container_name} (${cid})"
+  printf 'Started container: %s (%s)\n' "${container_name}" "${cid}"
 }
 
 cmd_stop() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --container) require_opt_val "$1" "$#" "${2:-}"; container_name="$2"; shift 2 ;;
-      *) echo "Unknown option for stop: $1" >&2; exit 2 ;;
+      *) printf 'Unknown option for stop: %s\n' "$1" >&2; exit 2 ;;
     esac
   done
   validate_common
   if container_exists; then
     stop_and_remove_existing_container
-    echo "Stopped and removed container: ${container_name}"
+    printf 'Stopped and removed container: %s\n' "${container_name}"
   else
-    echo "Container not present: ${container_name}"
+    printf 'Container not present: %s\n' "${container_name}"
   fi
 }
 
@@ -480,7 +483,7 @@ cmd_status() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --container) require_opt_val "$1" "$#" "${2:-}"; container_name="$2"; shift 2 ;;
-      *) echo "Unknown option for status: $1" >&2; exit 2 ;;
+      *) printf 'Unknown option for status: %s\n' "$1" >&2; exit 2 ;;
     esac
   done
   validate_common
@@ -495,8 +498,17 @@ cmd_logs() {
   docker logs "$@" -- "${container_name}"
 }
 
-parse_common_flags "$@"
-set -- "${REMAINING_ARGS[@]}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --image) require_opt_val "$1" "$#" "${2:-}"; image_name="$2"; shift 2 ;;
+    --container) require_opt_val "$1" "$#" "${2:-}"; container_name="$2"; shift 2 ;;
+    --state-dir) require_opt_val "$1" "$#" "${2:-}"; state_dir="$2"; shift 2 ;;
+    --work-dir) require_opt_val "$1" "$#" "${2:-}"; work_dir="$2"; shift 2 ;;
+    --shm-size) require_opt_val "$1" "$#" "${2:-}"; shm_size="$2"; shift 2 ;;
+    *) break ;;
+  esac
+done
+
 cmd="${1:-}"
 [ -n "${cmd}" ] || { usage; exit 2; }
 shift
@@ -510,5 +522,5 @@ case "${cmd}" in
   status) cmd_status "$@" ;;
   logs) cmd_logs "$@" ;;
   -h|--help|help) usage ;;
-  *) echo "Unknown command: ${cmd}" >&2; usage; exit 2 ;;
+  *) printf 'Unknown command: %s\n' "${cmd}" >&2; usage; exit 2 ;;
 esac
