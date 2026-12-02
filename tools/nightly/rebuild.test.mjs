@@ -1179,9 +1179,20 @@ test('rebuild-18 真截止时间提前中止落盘红灯 + 次日调度读取上
     backend: 'mac-metal',
     includePublished: true,
     renderLocked: makeSyntheticRenderer(),
-    renderPublishedWork: async ({ workId, workBaseline }) => {
+    renderPublishedWork: async ({ workId, workBaseline, signal }) => {
       renderedWorks.push(workId);
-      await new Promise((r) => setTimeout(r, 55));
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 55);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(Object.assign(new Error('aborted'), { isDeadlineError: true, code: 'nightly.budget-deadline-exceeded' }));
+        };
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
       return {
         hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
         totalFramesRendered: workBaseline.frames.length,
@@ -1388,9 +1399,11 @@ test('rebuild-20 R2 回归：键控 stageResults 禁强转布尔、重复 JSON �
   });
   assert.equal(evaluateIntegrationTestJson(allPassJson, 0).ok, true);
 
-  // 4. 探针宿主卡死（startSource / session.render 永不返回）时，AbortSignal/deadlineMs 主动中止并调用 close/stop
+  // 4. 探针宿主卡死（startSource / session.render 长期挂起）时，AbortSignal/deadlineMs 主动中止并调用 close/stop
   let stoppedOnAbort = false;
   let closedOnAbort = false;
+  let cancelHungRender = null;
+  t.after(() => cancelHungRender?.());
   const hungRender = await runNightlyRebuild({
     outDir: path.join(dir, 'hung-probe'),
     frames: 3,
@@ -1401,12 +1414,27 @@ test('rebuild-20 R2 回归：键控 stageResults 禁强转布尔、重复 JSON �
     writeMarkdown: true,
     writeBoardExtra: true,
     browserOk: true,
-    startSource: async () => ({
+    startSource: async ({ signal } = {}) => ({
       open: async () => ({
-        render: () => new Promise(() => {}), // 永不 resolve
-        close: async () => { closedOnAbort = true; },
+        render: () => new Promise((_, reject) => {
+          const timer = setTimeout(() => reject(new Error('mock-timeout')), 10_000);
+          const abort = () => {
+            clearTimeout(timer);
+            reject(new Error('mock-aborted'));
+          };
+          cancelHungRender = abort;
+          if (signal?.aborted) abort();
+          else signal?.addEventListener('abort', abort, { once: true });
+        }),
+        close: async () => {
+          closedOnAbort = true;
+          cancelHungRender?.();
+        },
       }),
-      stop: async () => { stoppedOnAbort = true; },
+      stop: async () => {
+        stoppedOnAbort = true;
+        cancelHungRender?.();
+      },
     }),
   });
   assert.equal(hungRender.ok, false);
@@ -1492,8 +1520,19 @@ test('rebuild-21 R2 回归：packParity 看板防覆盖、发布失败顶层与�
     backend: 'mac-metal',
     includePublished: true,
     renderLocked: makeSyntheticRenderer(),
-    renderPublishedWork: async ({ workBaseline }) => {
-      await new Promise((r) => setTimeout(r, 95));
+    renderPublishedWork: async ({ workBaseline, signal }) => {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 95);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(Object.assign(new Error('aborted'), { isDeadlineError: true, code: 'nightly.budget-deadline-exceeded' }));
+        };
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
       return {
         hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
         totalFramesRendered: workBaseline.frames.length,

@@ -358,7 +358,6 @@ function raceWithDeadline(promise, { deadlineMs, signal, where, onAbort } = {}) 
     if (signal) signal.addEventListener('abort', onTrigger, { once: true });
     if (hasDeadline) {
       timer = setTimeout(onTrigger, Math.max(1, deadlineMs - Date.now()));
-      if (typeof timer.unref === 'function') timer.unref();
     }
     promise.then(
       (val) => {

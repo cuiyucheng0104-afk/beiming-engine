@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compareImages } from '../baseline/lib/metrics.mjs';
+import { readFilmDocument } from '../lib/film-json.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '../..');
@@ -106,7 +107,6 @@ function raceDeadline(promise, { deadlineMs, signal, where, onAbort } = {}) {
     if (signal) signal.addEventListener('abort', onTrigger, { once: true });
     if (hasDeadline) {
       timer = setTimeout(onTrigger, Math.max(1, deadlineMs - Date.now()));
-      if (typeof timer.unref === 'function') timer.unref();
     }
     promise.then(
       (val) => {
@@ -613,7 +613,7 @@ async function defaultRenderPublishedWork({
   }
 
   const filmDir = path.join(repoRoot, 'films', workId);
-  const film = upgradeFilmV2ToV3(JSON.parse(fs.readFileSync(path.join(filmDir, 'film.json'), 'utf8')));
+  const film = upgradeFilmV2ToV3(readFilmDocument(path.join(filmDir, 'film.json')).value);
   const events = eventsTable(film);
   const keyframeByFrame = new Map(workBaseline.frames.map((f) => [f.frame, f]));
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), `beiming-nightly-${workId}-`));
