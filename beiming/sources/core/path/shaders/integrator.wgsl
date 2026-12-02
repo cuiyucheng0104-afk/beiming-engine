@@ -845,28 +845,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     bm_rect_hits_range(state.mis_origin_P, ray.D, t_min_r, select(hit.t + d_orig, INF, hit.tri == 0xffffffffu), state.mis_ray_pdf);
                 }
             }
-            if (hit.tri == 0xffffffffu) {
-                // 北冥：背景对相机不可见（P.integrator.background_transparent）时，相机射线什么都没打到的样本不透明度与颜色都记 0
-                // （输出通道契约 5.2）：路上已经加进来的雾也不算（相机直视的矩形灯这时本来就没加进来，见上）
-                if (depth == 0u && P.integrator.background_transparent != 0u) {
-                    film_sample.alpha = 0.0;
-                    film_sample.L = vec3<f32>(0.0);
-                    break;
-                }
-                let sky_pdf = select(0.0, state.mis_ray_pdf, depth > 0u && !state.legacy.bent);
-                // 平行光的盘：逐盏写进颜色与灯组（sun_disks），不进 c
-                if (sky_pdf > 0.0) { sun_disks(ray.D, sky_pdf); }
-                var c = state.throughput * sky_mis(ray.D, sky_pdf);
-                if (depth > 1u && !state.legacy.straight) {
-                    let lum = luminance(c);
-                    if (lum > clamp_v) { c *= clamp_v / lum; }
-                }
-                @if(sample_clamp) c = film_clamp_contribution(c, i32(depth) - 1);
-                if (depth == 0u) { e0 += c; }
-                film_add_light(c, depth, LIGHTGROUP_NONE);
-                @if(light_passes) film_lp_forward(c, true);
+        }
+        if (hit.tri == 0xffffffffu) {
+            // 北冥：背景对相机不可见（P.integrator.background_transparent）时，相机射线什么都没打到的样本不透明度与颜色都记 0
+            // （输出通道契约 5.2）：路上已经加进来的雾也不算（相机直视的矩形灯这时本来就没加进来，见上）
+            if (depth == 0u && P.integrator.background_transparent != 0u) {
+                film_sample.alpha = 0.0;
+                film_sample.L = vec3<f32>(0.0);
                 break;
             }
+            let sky_pdf = select(0.0, state.mis_ray_pdf, depth > 0u && !state.legacy.bent);
+            // 平行光的盘：逐盏写进颜色与灯组（sun_disks），不进 c
+            if (sky_pdf > 0.0) { sun_disks(ray.D, sky_pdf); }
+            var c = state.throughput * sky_mis(ray.D, sky_pdf);
+            if (depth > 1u && !state.legacy.straight) {
+                let lum = luminance(c);
+                if (lum > clamp_v) { c *= clamp_v / lum; }
+            }
+            @if(sample_clamp) c = film_clamp_contribution(c, i32(depth) - 1);
+            if (depth == 0u) { e0 += c; }
+            film_add_light(c, depth, LIGHTGROUP_NONE);
+            @if(light_passes) film_lp_forward(c, true);
+            break;
         }
         @if(!n2_subsurface) let width = ray.cone_w + ray.cone_a * hit.t;
         @if(n2_subsurface) let width = select(ray.cone_w + ray.cone_a * hit.t, sss_exit_width, sss_on_exit);

@@ -280,6 +280,29 @@ def _validate_sss_params(material_name, params):
             raise ValueError(f'{material_name} 的 roughness 必须在 [0, 1] 内')
 
 
+def _enabled_socket(shader, name):
+    """返回同名且启用的输入插口；停用插口保留旧默认值，按契约必须忽略。"""
+    for sock in shader.inputs:
+        if (sock.identifier == name or sock.name == name) and getattr(sock, 'enabled', True):
+            return sock
+    return None
+
+
+def _has_volumetric_sss(entry):
+    closure = entry.get('closure')
+    if closure == 'subsurface_scattering':
+        return True
+    if closure != 'surface':
+        return False
+    params = entry.get('params', {})
+    if params.get('thinWall'):
+        return False
+    if float(params.get('subsurfaceWeight', 0.0)) > 0.0:
+        return True
+    graph = entry.get('graph')
+    return bool(graph and 'subsurfaceWeight' in graph.get('outputs', {}))
+
+
 def _subsurface_entry(material, shader, scales, texspaces):
     falloff = getattr(shader, 'falloff', 'RANDOM_WALK')
     method = SSS_METHODS.get(falloff)
@@ -294,9 +317,12 @@ def _subsurface_entry(material, shader, scales, texspaces):
     color = folded.get('color', constant_value(shader.inputs['Color']))[:3]
     radius = folded.get('subsurfaceRadius', constant_value(shader.inputs['Radius']))[:3]
     scale = float(folded.get('subsurfaceScale', constant_value(shader.inputs['Scale'])))
-    sior = float(folded.get('subsurfaceIor', constant_value(shader.inputs['IOR']) if 'IOR' in shader.inputs else 1.4))
-    rough = float(folded.get('roughness', constant_value(shader.inputs['Roughness']) if 'Roughness' in shader.inputs else 1.0))
-    aniso = float(folded.get('subsurfaceAnisotropy', constant_value(shader.inputs['Anisotropy']) if 'Anisotropy' in shader.inputs else 0.0))
+    sior_sock = _enabled_socket(shader, 'IOR')
+    rough_sock = _enabled_socket(shader, 'Roughness')
+    aniso_sock = _enabled_socket(shader, 'Anisotropy')
+    sior = float(folded.get('subsurfaceIor', constant_value(sior_sock) if sior_sock is not None else 1.4))
+    rough = float(folded.get('roughness', constant_value(rough_sock) if rough_sock is not None else 1.0))
+    aniso = float(folded.get('subsurfaceAnisotropy', constant_value(aniso_sock) if aniso_sock is not None else 0.0))
     params = dict(
         color=color,
         subsurfaceRadius=radius,
@@ -362,10 +388,12 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
     aniso_maybe_on = aniso_sock.is_linked or constant_value(aniso_sock) >= NODE_GRAPH.ANISOTROPIC_CUTOFF
     spec_linked = shader.inputs['Specular IOR Level'].is_linked
     n2a_linked = any(shader.inputs[n].is_linked for n in ('IOR', 'Transmission Weight', 'Specular Tint') if n in shader.inputs)
-    sss_sock = shader.inputs.get('Subsurface Weight')
+    sss_sock = _enabled_socket(shader, 'Subsurface Weight')
     sss_maybe_on = sss_sock is not None and (sss_sock.is_linked or constant_value(sss_sock) > 0.0)
-    n2b_linked = sss_maybe_on and any(shader.inputs[n].is_linked for n in ('Subsurface Weight', 'Subsurface Radius', 'Subsurface Scale', 'Subsurface IOR', 'Subsurface Anisotropy') if n in shader.inputs)
-    thin_sock = shader.inputs.get('Thin Wall')
+    n2b_linked = sss_maybe_on and any(
+        (sock := _enabled_socket(shader, n)) is not None and sock.is_linked
+        for n in ('Subsurface Weight', 'Subsurface Radius', 'Subsurface Scale', 'Subsurface IOR', 'Subsurface Anisotropy'))
+    thin_sock = _enabled_socket(shader, 'Thin Wall')
     if thin_sock is not None and thin_sock.is_linked and not gated_off(shader, 'Thin Wall'):
         raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 Thin Wall 不支持连线')
     linked = any(shader.inputs[n].is_linked for n in ('Base Color', 'Metallic', 'Roughness', 'Normal'))
@@ -430,20 +458,20 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
                 sw_val = float(constant_value(sss_sock))
                 if sw_val != defaults.get('Subsurface Weight', 0.0):
                     params['subsurfaceWeight'] = sw_val
-                if 'Subsurface Radius' in shader.inputs:
-                    sr_val = constant_value(shader.inputs['Subsurface Radius'])[:3]
+                if (sock := _enabled_socket(shader, 'Subsurface Radius')) is not None:
+                    sr_val = constant_value(sock)[:3]
                     if sr_val != defaults.get('Subsurface Radius', sr_val)[:3]:
                         params['subsurfaceRadius'] = sr_val
-                if 'Subsurface Scale' in shader.inputs:
-                    sc_val = float(constant_value(shader.inputs['Subsurface Scale']))
+                if (sock := _enabled_socket(shader, 'Subsurface Scale')) is not None:
+                    sc_val = float(constant_value(sock))
                     if sc_val != defaults.get('Subsurface Scale', sc_val):
                         params['subsurfaceScale'] = sc_val
-                if 'Subsurface IOR' in shader.inputs:
-                    sior_val = float(constant_value(shader.inputs['Subsurface IOR']))
+                if (sock := _enabled_socket(shader, 'Subsurface IOR')) is not None:
+                    sior_val = float(constant_value(sock))
                     if sior_val != defaults.get('Subsurface IOR', sior_val):
                         params['subsurfaceIor'] = sior_val
-                if 'Subsurface Anisotropy' in shader.inputs:
-                    sa_val = float(constant_value(shader.inputs['Subsurface Anisotropy']))
+                if (sock := _enabled_socket(shader, 'Subsurface Anisotropy')) is not None:
+                    sa_val = float(constant_value(sock))
                     if sa_val != defaults.get('Subsurface Anisotropy', sa_val):
                         params['subsurfaceAnisotropy'] = sa_val
             apply_thin_wall(params, None)
@@ -889,6 +917,18 @@ def collect(scene, entities, job, pose):
             entries.append(entry)
             if extra:
                 unexported[name] = extra
+        entries_by_name = {e['name']: e for e in entries}
+        obj_materials = {}
+        for obj, _scale, _mesh, name, _entity in rows:
+            obj_materials.setdefault(obj, []).append(name)
+        for obj, mnames in obj_materials.items():
+            if len(mnames) > 1 and any(_has_volumetric_sss(entries_by_name[m]) for m in mnames):
+                sss_names = sorted({m for m in mnames if _has_volumetric_sss(entries_by_name[m])})
+                raise GraphError(
+                    'contract.unsupported-input',
+                    f'物体 {obj.name} 在网格上使用了 {len(mnames)} 个材质槽（含实体次表面散射材质 {", ".join(sss_names)}）：'
+                    '核心按材质槽拆分为独立实例对象，实体次表面散射（Random Walk / Skin / Burley）无法跨材质槽追踪同一物体的其余表面；'
+                    '请将该物体合并为单一材质槽，或改用 Thin Wall 薄壁次表面。')
         lights = sorted((o for o in scene.objects if o.type == 'LIGHT' and not o.hide_render), key=lambda o: o.name)
         light_defs = [light_entry(o, o.evaluated_get(dg), owners) for o in lights]
         stats.update(lights=len(lights), lightWatts={o.name: o.evaluated_get(dg).data.energy for o in lights}, frames=frames)

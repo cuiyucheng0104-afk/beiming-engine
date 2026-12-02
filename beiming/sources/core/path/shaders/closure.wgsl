@@ -395,18 +395,18 @@ fn surface_shader_bsdf_bssrdf_pick(sd: ShadingPoint, rand: vec3<f32>) -> BsdfPic
             let sw4 = select(0.0, sd.closure[4].sample_weight, sd.num_closure > 4u);
             let sw5 = select(0.0, sd.closure[5].sample_weight, sd.num_closure > 5u);
             let sum = (((sw0 + sw1) + sw2) + sw3) + (sw4 + sw5);
-            let rr = rand.z * sum;
+            let rr_n2 = rand.z * sum;
             let s0 = sw0;
             let s1 = s0 + sw1;
             let s2 = s1 + sw2;
             let s3 = s2 + sw3;
             let s4 = s3 + sw4;
-            if (rr < s0) { r.closure = 0u; r.rand.z = rr / sw0; }
-            else if (rr < s1) { r.closure = 1u; r.rand.z = (rr - s0) / sw1; }
-            else if (rr < s2) { r.closure = 2u; r.rand.z = (rr - s1) / sw2; }
-            else if (rr < s3) { r.closure = 3u; r.rand.z = (rr - s2) / sw3; }
-            else if (rr < s4) { r.closure = 4u; r.rand.z = (rr - s3) / sw4; }
-            else { r.closure = 5u; r.rand.z = (rr - s4) / max(sw5, 1e-30); }
+            if (rr_n2 < s0) { r.closure = 0u; r.rand.z = rr_n2 / sw0; }
+            else if (rr_n2 < s1) { r.closure = 1u; r.rand.z = (rr_n2 - s0) / sw1; }
+            else if (rr_n2 < s2) { r.closure = 2u; r.rand.z = (rr_n2 - s1) / sw2; }
+            else if (rr_n2 < s3) { r.closure = 3u; r.rand.z = (rr_n2 - s2) / sw3; }
+            else if (rr_n2 < s4) { r.closure = 4u; r.rand.z = (rr_n2 - s3) / sw4; }
+            else { r.closure = 5u; r.rand.z = (rr_n2 - s4) / max(sw5, 1e-30); }
         }
     }
     return r;
@@ -743,18 +743,18 @@ fn surface_shader_denoising_normal(sd: ShadingPoint, n: vec3<f32>) -> vec3<f32> 
             let sw4 = select(0.0, (*sd).closure[4].sample_weight, nc > 4u);
             let sw5 = select(0.0, (*sd).closure[5].sample_weight, nc > 5u);
             let sum = (((sw0 + sw1) + sw2) + sw3) + (sw4 + sw5);
-            let rr = rand.z * sum;
+            let rr_n2 = rand.z * sum;
             let s0 = sw0;
             let s1 = s0 + sw1;
             let s2 = s1 + sw2;
             let s3 = s2 + sw3;
             let s4 = s3 + sw4;
-            if (rr < s0) { r.closure = 0u; r.rand.z = rr / sw0; }
-            else if (rr < s1) { r.closure = 1u; r.rand.z = (rr - s0) / sw1; }
-            else if (rr < s2) { r.closure = 2u; r.rand.z = (rr - s1) / sw2; }
-            else if (rr < s3) { r.closure = 3u; r.rand.z = (rr - s2) / sw3; }
-            else if (rr < s4) { r.closure = 4u; r.rand.z = (rr - s3) / sw4; }
-            else { r.closure = 5u; r.rand.z = (rr - s4) / max(sw5, 1e-30); }
+            if (rr_n2 < s0) { r.closure = 0u; r.rand.z = rr_n2 / sw0; }
+            else if (rr_n2 < s1) { r.closure = 1u; r.rand.z = (rr_n2 - s0) / sw1; }
+            else if (rr_n2 < s2) { r.closure = 2u; r.rand.z = (rr_n2 - s1) / sw2; }
+            else if (rr_n2 < s3) { r.closure = 3u; r.rand.z = (rr_n2 - s2) / sw3; }
+            else if (rr_n2 < s4) { r.closure = 4u; r.rand.z = (rr_n2 - s3) / sw4; }
+            else { r.closure = 5u; r.rand.z = (rr_n2 - s4) / max(sw5, 1e-30); }
         }
         return r;
     }
