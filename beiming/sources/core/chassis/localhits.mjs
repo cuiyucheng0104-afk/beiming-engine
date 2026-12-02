@@ -12,7 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { CliError, defineCommand, isMain, runCli } from '../../../../tools/lib/cli.mjs';
+import { CliError, defineCommand, isMain, runCli } from '../../../kernel/cli.mjs';
 import { bevelBand, entityMask, normalMismatch } from '../../../verify/gauges.mjs';
 import { OUT, buildRenderer } from './build.mjs';
 import { NEGATIVES, renderPasses } from './level4.mjs';

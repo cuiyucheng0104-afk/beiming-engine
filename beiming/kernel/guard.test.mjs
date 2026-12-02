@@ -207,19 +207,28 @@ test('CLI 的 --root 和 --json 反映通过与违例的退出状态', () => {
   });
 });
 
-test('日常守卫仅容许冻结工具的精确引用；拆仓守卫逐条报出', () => {
+test('核心目录不再存在旧目录放行白名单，默认与拆仓模式均拦截旧导入', () => {
   withFixture(({ root, put }) => {
-    const coreTool = 'beiming/sources/core/chassis/freeze.mjs';
-    put(coreTool, "import '../../../../tools/lib/cli.mjs';");
-    assert.deepEqual(checkArchitecture(root).problems, []);
+    const coreCli = 'beiming/sources/core/chassis/freeze.mjs';
+    const coreGpu = 'beiming/sources/core/fncheck/gpu.mjs';
+    put(coreCli, "import '../../../../tools/lib/cli.mjs';");
+    put(coreGpu, "import '../../../../engine/render/lib/gpu.mjs';");
+    const expected = [
+      [coreCli, 'no-legacy-import'],
+      [coreGpu, 'no-legacy-import'],
+    ];
+    assert.deepEqual(
+      problemsFor(root, 'no-legacy-import').map((p) => [p.file, p.rule]).sort(),
+      expected,
+    );
     const strict = spawnSync(process.execPath, [guardFile, '--root', root, '--json', '--standalone'], { encoding: 'utf8' });
-    const [problem] = JSON.parse(strict.stdout).problems;
     assert.equal(strict.status, 1);
-    assert.equal(problem.file, coreTool);
-    assert.equal(problem.rule, 'no-legacy-import');
-    put(coreTool, "import '../../../../tools/lib/other.mjs';");
-    put('beiming/sources/core/chassis/extra.mjs', "import '../../../../tools/lib/cli.mjs';");
-    assert.equal(problemsFor(root, 'no-legacy-import').length, 2);
+    const strictResult = JSON.parse(strict.stdout);
+    assert.equal(strictResult.ok, false);
+    assert.deepEqual(
+      strictResult.problems.map((p) => [p.file, p.rule]).sort(),
+      expected,
+    );
   });
 });
 
@@ -244,6 +253,11 @@ test('真实仓库架构守卫通过', () => {
   assert.ok(result.scannedFiles > 0);
   assert.deepEqual(result.problems, []);
   assert.equal(result.ok, true);
+  const strict = checkArchitecture(repoRoot, { standalone: true });
+  assert.deepEqual(
+    strict.problems.filter((p) => p.rule === 'no-legacy-import' || p.file.startsWith('beiming/sources/core/')),
+    [],
+  );
 });
 
 // 复核独立夹具：每组单独建最小归属表和源码，经命令行比对规则名与归责文件。

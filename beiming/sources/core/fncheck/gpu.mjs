@@ -7,7 +7,7 @@ import http from 'node:http';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { chromeArgs, chromeExecutable } from '../../../../engine/render/lib/gpu.mjs';
+import { chromeArgs, chromeExecutable } from '../../../host/page/gpu.mjs';
 import { missing } from './cycles/build.mjs';
 import { FILTER_TABLES, FILTER_TABLE_SIZE, size } from './registry.mjs';
 

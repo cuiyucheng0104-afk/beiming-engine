@@ -18,7 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { CliError, defineCommand, isMain, runCli } from '../../../../tools/lib/cli.mjs';
+import { CliError, defineCommand, isMain, runCli } from '../../../kernel/cli.mjs';
 import { COMMIT, KERNEL, OUT, PRESETS, UPSTREAM, buildRenderer, cargoNet, cargoPath, ensureNodeModules, ensureUpstream, freshTarget, missing, sourceKey, upstreamNodeArgs } from './build.mjs';
 import { analytic, furnace, lineServer } from './level2.mjs';
 
