@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { CliError, usageError } from '../../tools/lib/cli.mjs';
 import { encodePng } from '../../tools/plates/png.mjs';
 import { probe } from '../render/lib/ffmpeg.mjs';
+import { createGpuMeter } from '../render/lib/usage.mjs';
 import { loadGpu } from './load.mjs';
 import { createHost } from './host.mjs';
 import { renderFrames, renderFrameList } from './frames.mjs';
@@ -98,7 +99,7 @@ export function parseBatchJobs(input, { cwd = process.cwd(), manifestDir = null,
 }
 
 export async function runBatch(jobs, {
-  gpu = null, device = null, concurrency = 4, maxEncoders = 4, failFast = false, frameHashes: hashFrames = true, onJobDone = null, onCleanup = null,
+  gpu = null, device = null, concurrency = 4, maxEncoders = 4, failFast = false, frameHashes: hashFrames = true, onJobDone = null, onCleanup = null, signal = null, meterController = null, createHostFn = createHost,
 } = {}) {
   if (!(concurrency >= 1)) throw usageError('bad-value', `--concurrency 要 ≥ 1，收到 ${concurrency}`, null);
   if (!(maxEncoders >= 1)) throw usageError('bad-value', `--max-encoders 要 ≥ 1，收到 ${maxEncoders}`, null);
@@ -106,7 +107,7 @@ export async function runBatch(jobs, {
   const loadedGpu = gpu || await loadGpu();
   let ownerHost = null;
   if (!device) {
-    ownerHost = await createHost({ gpu: loadedGpu, width: 16, height: 16, fps: 24 });
+    ownerHost = await createHostFn({ gpu: loadedGpu, width: 16, height: 16, fps: 24 });
     device = ownerHost.device;
   }
   const info = device.adapterInfo ?? {};
@@ -116,17 +117,59 @@ export async function runBatch(jobs, {
   const activeHosts = new Set();
   const activeEncoders = new Set();
   const activePartials = new Set();
-  let aborted = false;
+  const jobMeters = new Map();
+  let aborted = false, cleanupOk = true;
+  const summarizeUsage = ({ final = false } = {}) => {
+    let totalMs = 0, totalFrames = 0;
+    for (const m of jobMeters.values()) {
+      const u = m.usage({ final });
+      const addMs = Math.round(u.gpuSeconds * 1000);
+      const nextMs = totalMs + addMs;
+      const nextFrames = totalFrames + u.renderedFrames;
+      if (!Number.isSafeInteger(nextMs) || !Number.isSafeInteger(nextFrames)) {
+        return { gpuSeconds: null, renderedFrames: null, final, unmetered: 'usage-overflow' };
+      }
+      totalMs = nextMs;
+      totalFrames = nextFrames;
+    }
+    const gpuSeconds = totalMs / 1000;
+    if (!Number.isFinite(gpuSeconds) || gpuSeconds < 0) return { gpuSeconds: null, renderedFrames: null, final, unmetered: 'usage-overflow' };
+    return { gpuSeconds, renderedFrames: totalFrames, final };
+  };
+  const freezeAll = () => { for (const m of jobMeters.values()) m.stop(); };
+  if (meterController) {
+    meterController.freeze = freezeAll;
+    meterController.usage = summarizeUsage;
+  }
+  const onAbort = () => { aborted = true; freezeAll(); };
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  const disposedHosts = new WeakMap();
+  const disposeHostSafe = h => {
+    if (!h) return Promise.resolve(true);
+    let pending = disposedHosts.get(h);
+    if (!pending) {
+      pending = Promise.resolve().then(() => h.dispose()).then(() => true, () => { cleanupOk = false; return false; });
+      disposedHosts.set(h, pending);
+    }
+    return pending;
+  };
 
   const abortAll = async () => {
     aborted = true;
-    await Promise.all([...activeEncoders].map(e => e.abort().catch(() => {})));
+    freezeAll();
+    const encResults = await Promise.all([...activeEncoders].map(e => e.abort().then(() => true, () => false)));
+    if (encResults.some(ok => !ok)) cleanupOk = false;
     activeEncoders.clear();
-    for (const p of activePartials) fs.rmSync(p, { force: true });
+    for (const p of activePartials) { try { fs.rmSync(p, { force: true }); } catch { /* 尽力 */ } }
     activePartials.clear();
-    for (const h of activeHosts) { try { h.dispose(); } catch { /* 尽力清理 */ } }
+    const hosts = [...activeHosts];
     activeHosts.clear();
-    if (ownerHost) { try { ownerHost.dispose(); } catch { /* 尽力清理 */ } ownerHost = null; }
+    await Promise.all(hosts.map(disposeHostSafe));
+    if (ownerHost) { const oh = ownerHost; ownerHost = null; await disposeHostSafe(oh); }
   };
   const undo = onCleanup ? onCleanup(abortAll) : null;
 
@@ -137,6 +180,8 @@ export async function runBatch(jobs, {
   async function executeOne(j, idx) {
     const t0 = process.hrtime.bigint();
     let host = null, enc = null, encHeld = false;
+    const jobMeter = createGpuMeter();
+    jobMeters.set(idx, jobMeter);
     const jobPartials = new Set();
     const addPartial = p => { jobPartials.add(p); activePartials.add(p); };
     const delPartial = p => { jobPartials.delete(p); activePartials.delete(p); };
@@ -145,20 +190,22 @@ export async function runBatch(jobs, {
       mode: j.encodeMode, encoder: 'auto', pixFmt: j.requestedPixFmt, width: j.width, height: j.height,
     }) : null;
     try {
-      host = await createHost({ gpu: loadedGpu, width: j.width, height: j.height, fps: j.fps, device, query: j.query });
+      if (aborted || signal?.aborted) throw signal?.reason || new CliError('signal.sigterm', '收到停止信号，已中止批量作业', { hint: null });
+      host = await createHostFn({ gpu: loadedGpu, width: j.width, height: j.height, fps: j.fps, device, query: j.query });
       activeHosts.add(host);
       const work = await host.load(j.file);
       if (encodePending) {
         const picked = await encodePending;
         j = { ...j, encodeMode: picked.mode, encoder: picked.encoder, pixFmt: picked.pixFmt };
       }
+      if (aborted || signal?.aborted) throw signal?.reason || new CliError('signal.sigterm', '收到停止信号，已中止批量作业', { hint: null });
 
       if (j.mode === 'stills') {
         fs.mkdirSync(j.out, { recursive: true });
         const hashes = hashFrames ? [] : null, outs = [];
         const t1 = process.hrtime.bigint();
         await renderFrameList({
-          host, work, frames: j.frameList, inflight: j.inflight,
+          host, work, frames: j.frameList, inflight: j.inflight, gpuMeter: jobMeter, signal,
           onFrame: async (f, px) => {
             if (hashFrames) hashes.push(sha16(px));
             const base = `f${String(f).padStart(6, '0')}.png`;
@@ -172,11 +219,14 @@ export async function runBatch(jobs, {
             outs.push({ path: dst, sha256: shaHex(png), kind: 'image', job: j.id });
           },
         });
+        jobMeter.stop();
+        const u = jobMeter.usage({ final: true });
         const renderS = elapsed(t1);
         const res = {
           id: j.id, ok: true, mode: 'stills', work: repoRel(j.file), out: j.out,
           frames: j.frameList.length, width: j.width, height: j.height, fps: j.fps,
           seconds: +elapsed(t0).toFixed(2), renderFps: +(j.frameList.length / Math.max(renderS, 1e-6)).toFixed(1),
+          cost: { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames },
           frameHashes: hashes, outputs: outs,
         };
         return res;
@@ -193,18 +243,20 @@ export async function runBatch(jobs, {
       const total = j.to - j.from, hashes = hashFrames ? [] : null;
       const t1 = process.hrtime.bigint();
       await renderFrames({
-        host, work, from: j.from, to: j.to, inflight: j.inflight, format: j.pixFmt,
+        host, work, from: j.from, to: j.to, inflight: j.inflight, format: j.pixFmt, gpuMeter: jobMeter, signal,
         onFrame: async (_f, px) => {
           if (hashFrames) hashes.push(sha16(px));
           await enc.write(px);
         },
       });
+      jobMeter.stop();
       await enc.finish();
       activeEncoders.delete(enc);
       enc = null;
       encSem.release();
       encHeld = false;
 
+      const u = jobMeter.usage({ final: true });
       const renderS = elapsed(t1);
       const gotFrames = (await probe(partial)).video?.frames;
       if (gotFrames !== total) throw new CliError('contract.frame-count', `作业 ${j.id} 编出来是 ${gotFrames} 帧，应为 ${total} 帧`, null);
@@ -215,12 +267,15 @@ export async function runBatch(jobs, {
         id: j.id, ok: true, mode: 'render', work: repoRel(j.file), out: j.out,
         frames: total, from: j.from, to: j.to, width: j.width, height: j.height, fps: j.fps, pixFmt: j.pixFmt, encoder: j.encoder, cq: j.encoder === 'nvenc' ? j.cq : null,
         seconds: +elapsed(t0).toFixed(2), renderFps: +(total / Math.max(renderS, 1e-6)).toFixed(1),
+        cost: { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames },
         frameHashes: hashes, outputs: [outEntry],
       };
     } catch (e) {
+      jobMeter.stop();
       if (enc) {
         activeEncoders.delete(enc);
-        await enc.abort().catch(() => {});
+        const abortedOk = await enc.abort().then(() => true, () => false);
+        if (!abortedOk) cleanupOk = false;
         enc = null;
       }
       for (const p of jobPartials) {
@@ -229,9 +284,11 @@ export async function runBatch(jobs, {
       }
       jobPartials.clear();
       if (failFast) stopNew = true;
+      const u = jobMeter.usage({ final: true });
       return {
         id: j.id, ok: false, mode: j.mode, work: repoRel(j.file), out: j.out,
         seconds: +elapsed(t0).toFixed(2),
+        cost: { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames },
         error: { code: e?.code || 'failure.job', message: String(e?.message ?? e) },
         outputs: [],
       };
@@ -239,7 +296,7 @@ export async function runBatch(jobs, {
       if (encHeld) encSem.release();
       if (host) {
         activeHosts.delete(host);
-        try { host.dispose(); } catch { /* 已销毁 */ }
+        await disposeHostSafe(host);
       }
     }
   }
@@ -257,10 +314,13 @@ export async function runBatch(jobs, {
       }
     }));
   } finally {
+    if (signal) signal.removeEventListener('abort', onAbort);
     undo?.();
-    for (const h of activeHosts) { try { h.dispose(); } catch { /* 忽略 */ } }
+    freezeAll();
+    const remainingHosts = [...activeHosts];
     activeHosts.clear();
-    if (ownerHost) { ownerHost.dispose(); ownerHost = null; }
+    await Promise.all(remainingHosts.map(disposeHostSafe));
+    if (ownerHost) { const oh = ownerHost; ownerHost = null; await disposeHostSafe(oh); }
   }
 
   const validResults = results.filter(Boolean);
@@ -268,6 +328,14 @@ export async function runBatch(jobs, {
   const failed = validResults.length - succeeded;
   const totalFrames = validResults.filter(r => r.ok).reduce((s, r) => s + (r.frames || 0), 0);
   const secs = +elapsed(tBatch).toFixed(2);
+  const rawUsage = summarizeUsage({ final: true });
+  const verified = !rawUsage.unmetered ? { gpuSeconds: rawUsage.gpuSeconds, renderedFrames: rawUsage.renderedFrames } : null;
+  const totalUsage = cleanupOk
+    ? rawUsage
+    : { gpuSeconds: null, renderedFrames: null, final: true, unmetered: 'cleanup-failed', ...(verified && { verified }) };
+  const costField = cleanupOk && !rawUsage.unmetered
+    ? { cost: verified }
+    : { costGap: cleanupOk ? rawUsage.unmetered : 'cleanup-failed', ...(verified && { partialCost: verified }) };
   return {
     ok: failed === 0 && validResults.length === jobs.length,
     total: jobs.length,
@@ -278,6 +346,9 @@ export async function runBatch(jobs, {
     seconds: secs,
     totalFps: +(totalFrames / Math.max(secs, 1e-6)).toFixed(1),
     adapter,
+    cleanupOk,
+    usage: totalUsage,
+    ...costField,
     results: validResults,
     outputs: allOutputs.map(({ path: p, sha256, kind }) => ({ path: p, sha256, kind })),
   };

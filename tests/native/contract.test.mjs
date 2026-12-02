@@ -2,32 +2,63 @@
 // 未知参数 exit 2；--json 时 stdout 只有一个 C2 信封；缺原生运行时的预检 exit 3，stderr 一行原因 + 一行下一步（验收 B1）。不启动 GPU。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
+const FS_SPY_URL = pathToFileURL(join(ROOT, 'tests/film/fixtures/fs-write-spy.mjs')).href;
 const ENTRIES = [
   'engine/render/native.mjs', 'engine/native/prepare.mjs', 'engine/native/sequence.mjs', 'engine/native/runtime.mjs',
   'engine/native/bridge/export.mjs', 'engine/native/bridge/validate.mjs',
   'examples/raea/tools/prepare.mjs', 'examples/raea/tools/render.mjs', 'examples/raea/tools/export-kun.mjs', 'examples/raea/tools/export-kun-validate.mjs',
 ];
 const run = (args, env = process.env) => spawnSync(process.execPath, args, { cwd: ROOT, encoding: 'utf8', env, timeout: 60000 });
-// 带 --ignored 的清单会把虚拟环境等目录逐个文件列出来，能超过默认的 1 MiB 缓冲；不设上限，超时或失败直接抛错，不拿截断的输出去比
-const status = () => execFileSync('git', ['status', '--porcelain', '--untracked-files=all', '--ignored'], { cwd: ROOT, encoding: 'utf8', timeout: 30000, maxBuffer: Infinity });
 const noRuntime = () => { const env = { ...process.env }; delete env.RAEA_BIN; return env; };
+// 只核对本次 --help 调用自己做了什么：预加载钩子记录每一次文件系统写操作与每一次起子进程，
+// 不看整仓 git status 前后差（并发跑别的测试时会在 films/、out/ 建临时目录，会被误算成这里产生的副作用）
+function withWriteSpy(t, baseEnv = noRuntime()) {
+  const spyDir = mkdtempSync(join(tmpdir(), 'bm-native-help-spy-'));
+  t.after(() => rmSync(spyDir, { recursive: true, force: true }));
+  const spyLog = join(spyDir, 'writes.log');
+  const env = {
+    ...baseEnv,
+    NODE_OPTIONS: `${baseEnv.NODE_OPTIONS || ''} --import ${FS_SPY_URL}`.trim(),
+    BEIMING_FS_SPY_LOG: spyLog,
+  };
+  const writes = () => (existsSync(spyLog) ? readFileSync(spyLog, 'utf8').split('\n').filter(Boolean) : []);
+  const clear = () => { if (existsSync(spyLog)) rmSync(spyLog); };
+  return { spyDir, env, writes, clear };
+}
+
+test('副作用记录钩子负对照：能抓到本进程写文件与经子进程写文件', t => {
+  const { spyDir, env, writes, clear } = withWriteSpy(t);
+  const probeDir = join(spyDir, 'probe');
+  const p = run(['--input-type=module', '-e', `import { mkdirSync } from 'node:fs'; mkdirSync(${JSON.stringify(probeDir)});`], env);
+  assert.equal(p.status, 0, p.stderr);
+  assert.deepEqual(writes(), [`mkdirSync\t${probeDir}`], '写操作记录钩子没有接上');
+  clear();
+  const childDir = join(spyDir, 'by-child');
+  const [prog, ...progArgs] = process.platform === 'win32' ? ['cmd', '/d', '/c', 'mkdir', childDir] : ['mkdir', childDir];
+  const c = run(['--input-type=module', '-e', `import { spawnSync } from 'node:child_process'; process.exit(spawnSync(${JSON.stringify(prog)}, ${JSON.stringify(progArgs)}).status);`], env);
+  assert.equal(c.status, 0, c.stderr);
+  assert.ok(existsSync(childDir), '负对照子进程未建出目录');
+  assert.deepEqual(writes(), [`spawnSync\t${prog}`], '起子进程记录钩子没有接上');
+});
 
 for (const entry of ENTRIES) {
-  test(`${entry}：用命令约定库；--help 退出 0、写 stdout、不产生文件`, () => {
+  test(`${entry}：用命令约定库；--help 退出 0、写 stdout、不产生文件`, t => {
     const src = readFileSync(new URL(`../../${entry}`, import.meta.url), 'utf8');
     assert.match(src, /tools\/lib\/cli\.mjs['"]/, '入口直接 import tools/lib/cli.mjs（P02 契约测试按这个认）');
     assert.match(src, /\brunCli\(/);
-    const before = status();
-    const r = run([entry, '--help'], noRuntime());
+    const { env, writes } = withWriteSpy(t);
+    const r = run([entry, '--help'], env);
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /用法/);
     assert.match(r.stdout, /退出码/);
-    assert.equal(status(), before, '--help 不能有副作用');
+    assert.deepEqual(writes(), [], '--help 不能有副作用（不得写文件系统或起子进程）');
   });
   test(`${entry}：未知参数 exit 2；--json 时 stdout 只有一个 C2 信封`, () => {
     const r = run([entry, '--no-such-flag', '--json'], noRuntime());

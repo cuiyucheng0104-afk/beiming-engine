@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT } from './repo.mjs';
+import { addUsageRecord } from './session.mjs';
 
 const NATIVE = path.join(ROOT, 'engine/render/native.mjs');
 const PREPARE = path.join(ROOT, 'engine/native/prepare.mjs');
@@ -101,10 +102,12 @@ function nativeStep({ kind }) {
     restored: (ctx, meta) => { ctx.gpu = meta.gpu || null; ctx.nativeDevice = meta.device || null; },
     async run(ctx) {
       const nd = path.join(ctx.run.dir, 'native');
+      // 显卡秒：原生渲染器把用量定稿（或 unmetered）写进 native/run.json，起进程前先登记
+      addUsageRecord(ctx, path.join(nd, 'run.json'));
       // 原生入口自己的网页版与机器 QA 交给编排器的交付步骤（网页版、AIGC 标识、联系表、QA 门三条路线同一套）
       const args = [NATIVE, ctx.film.dir, '--run-dir', nd, '--json', '--skip-qa', '--no-web', '--quality', draft ? 'draft' : 'master'];
       if (ctx.opts.timeout) args.push('--timeout', String(ctx.opts.timeout));
-      await ctx.exec(process.execPath, args, { label: draft ? '原生预演' : '原生渲染', env: ctx.env, timeoutSec: ctx.opts.timeout || Math.round(300 + ctx.frames * 2), stallSec: ctx.opts.stall || 600 });
+      await ctx.exec(process.execPath, args, { label: draft ? '原生预演' : '原生渲染', env: ctx.env, timeoutSec: ctx.opts.timeout || Math.round(300 + ctx.frames * 2), stallSec: ctx.opts.stall || 600, ipcStop: true });
       const src = path.join(nd, 'master.mp4');
       if (!fs.existsSync(src)) ctx.fail(1, 'native-output', '原生渲染跑完了，但运行目录里没有 master.mp4', `看 ${ctx.rel(path.join(nd, 'render.log'))}`);
       fs.renameSync(src, path.join(ctx.run.dir, outName));
@@ -121,28 +124,30 @@ export function nativeSteps({ kind = 'build' } = {}) {
   return [prepare, preflight, nativeStep({ kind })];
 }
 
-// B 的静帧：native.mjs --at 写到 <run-dir>/stills/f<帧号>.png（帧号补到 6 位），一次最多 200 帧
+// B 的静帧：native.mjs --at 写到 <run-dir>/stills/f<帧号>.png（帧号补到 6 位），一次最多 200 帧。
+// 每批用独立的 work/native-stills-<idx> 运行目录，收尾只清 stills/、保留 run.json 供 closeSession 汇总显卡秒定稿
 export async function nativeStills(ctx, frames, destDir) {
   requireRaea(ctx);
   const sorted = [...new Set(frames)].sort((a, b) => a - b);
   const done = new Map();
-  const tmp = path.join(ctx.run.dir, 'native-stills');
-  try {
-    for (let i = 0; i < sorted.length; i += 200) {
-      const batch = sorted.slice(i, i + 200);
-      fs.rmSync(tmp, { recursive: true, force: true });
-      await ctx.exec(process.execPath, [NATIVE, ctx.film.dir, '--run-dir', tmp, '--json', '--at', batch.join(',')], { label: `原生静帧 ${batch.length} 张`, env: ctx.env, timeoutSec: ctx.opts.timeout || 120 + batch.length * 10, stallSec: ctx.opts.stall || 600 });
+  for (let i = 0, batchIdx = 0; i < sorted.length; i += 200, batchIdx++) {
+    const batch = sorted.slice(i, i + 200);
+    const batchDir = path.join(ctx.run.work, `native-stills-${batchIdx}`);
+    fs.rmSync(batchDir, { recursive: true, force: true });
+    addUsageRecord(ctx, path.join(batchDir, 'run.json'));
+    try {
+      await ctx.exec(process.execPath, [NATIVE, ctx.film.dir, '--run-dir', batchDir, '--json', '--at', batch.join(',')], { label: `原生静帧 ${batch.length} 张`, env: ctx.env, timeoutSec: ctx.opts.timeout || 120 + batch.length * 10, stallSec: ctx.opts.stall || 600, ipcStop: true });
       fs.mkdirSync(destDir, { recursive: true });
       for (const f of batch) {
-        const src = path.join(tmp, 'stills', `f${String(f).padStart(6, '0')}.png`);
-        if (!fs.existsSync(src)) ctx.fail(1, 'native-stills', `原生静帧缺第 ${f} 帧`, `看 ${ctx.rel(path.join(tmp, 'render.log'))}`);
+        const src = path.join(batchDir, 'stills', `f${String(f).padStart(6, '0')}.png`);
+        if (!fs.existsSync(src)) ctx.fail(1, 'native-stills', `原生静帧缺第 ${f} 帧`, `看 ${ctx.rel(path.join(batchDir, 'render.log'))}`);
         const dst = path.join(destDir, `f${String(f).padStart(6, '0')}.png`);
         fs.renameSync(src, dst);
         done.set(f, dst);
       }
+    } finally {
+      fs.rmSync(path.join(batchDir, 'stills'), { recursive: true, force: true });
     }
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
   }
   return done;
 }

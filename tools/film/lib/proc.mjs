@@ -126,6 +126,15 @@ function waitExit(child, ms) {
 // 返回 { label, pid, graceful, exited }：exited 为 true 表示子进程与整棵树都已确认退出。
 function stopEntry(entry, opts = {}) {
   if (entry.stopping) return entry.stopping;
+  // 停止瞬间同步通知调用方（冻结显卡秒计量等），同一子进程只触发一次
+  if (!entry.stopNotified) {
+    entry.stopNotified = true;
+    try { entry.onStop?.(); } catch { /* 钩子异常不得阻断杀进程 */ }
+  }
+  const notifyStopped = res => {
+    try { entry.onStopped?.(res); } catch { /* 尽力而为 */ }
+    return res;
+  };
   const run = (async () => {
     const { child } = entry;
     const graceMs = opts.stopGraceMs ?? entry.stopGraceMs ?? STOP_GRACE_MS;
@@ -134,19 +143,19 @@ function stopEntry(entry, opts = {}) {
     const killer = opts.killTree ?? entry.killTree ?? killTree;
     if (childDone(child)) {
       const swept = child.pid ? await killer(child.pid, { graceMs: Math.min(killGraceMs, 1500), forceWaitMs }) : { count: 0, exited: true };
-      return { label: entry.label, pid: child.pid ?? null, graceful: true, exited: Boolean(swept?.exited) };
+      return notifyStopped({ label: entry.label, pid: child.pid ?? null, graceful: true, exited: Boolean(swept?.exited) });
     }
     if (entry.ipcStop && !entry.ipcSent && child.connected) {
       entry.ipcSent = true;
       try { child.send({ type: 'stop' }); } catch { /* 通道已断 */ }
       if (await waitExit(child, graceMs)) {
         const swept = child.pid ? await killer(child.pid, { graceMs: Math.min(killGraceMs, 1500), forceWaitMs }) : { count: 0, exited: true };
-        return { label: entry.label, pid: child.pid ?? null, graceful: true, exited: childDone(child) && Boolean(swept?.exited) };
+        return notifyStopped({ label: entry.label, pid: child.pid ?? null, graceful: true, exited: childDone(child) && Boolean(swept?.exited) });
       }
     }
     const tree = child.pid ? await killer(child.pid, { graceMs: killGraceMs, forceWaitMs }) : { count: 0, exited: true };
     const exited = tree?.exited ? await waitExit(child, forceWaitMs) : childDone(child);
-    return { label: entry.label, pid: child.pid ?? null, graceful: false, exited: Boolean(tree?.exited) && exited };
+    return notifyStopped({ label: entry.label, pid: child.pid ?? null, graceful: false, exited: Boolean(tree?.exited) && exited });
   })();
   entry.stopping = run;
   run.then(res => {
@@ -177,6 +186,7 @@ export function exec(cmd, args, o = {}) {
   const {
     cwd, env = process.env, label = path.basename(cmd), timeoutSec = 0, stallSec = 0, logFile = null, quiet = false, input = null,
     okCodes = [0], sweep = true, ipcStop = false, stopGraceMs = STOP_GRACE_MS, killGraceMs = 2500, forceWaitMs = 2000, killTree: killTreeFn = killTree,
+    onStdoutLine = null, onStop = null, onStopped = null,
   } = o;
   const resolved = which(cmd);
   if (!resolved) {
@@ -187,27 +197,16 @@ export function exec(cmd, args, o = {}) {
             : `安装 ${cmd} 或检查 PATH`));
   }
   return new Promise((resolve, reject) => {
-    const t0 = Date.now();
+    const t0 = performance.now();
     let log = null;
     if (logFile) { fs.mkdirSync(path.dirname(logFile), { recursive: true }); log = fs.createWriteStream(logFile, { flags: 'a' }); log.write(`$ ${[cmd, ...args].join(' ')}\n`); }
     // Windows 上 .cmd/.bat 需要 shell；其余一律不经 shell（参数里的空格与中文原样传）
     const useShell = WIN && /\.(cmd|bat)$/i.test(resolved);
     const child = spawn(resolved, args, { cwd, env, detached: !WIN, shell: useShell, windowsHide: true, stdio: [input === null ? 'ignore' : 'pipe', 'pipe', 'pipe', ...(ipcStop ? ['ipc'] : [])] });
-    const entry = { child, label, ipcStop, stopGraceMs, killGraceMs, forceWaitMs, killTree: killTreeFn, ipcSent: false, stopping: null };
+    const entry = { child, label, ipcStop, stopGraceMs, killGraceMs, forceWaitMs, killTree: killTreeFn, ipcSent: false, stopNotified: false, onStop, onStopped, stopping: null };
     active.add(entry);
-    let stdout = '', stderr = '', last = Date.now(), done = false, why = null;
+    let stdout = '', stderr = '', stdoutCarry = '', last = performance.now(), done = false, why = null;
     const tail = s => s.length > 400000 ? s.slice(-400000) : s;
-    const onData = (buf, isErr) => {
-      last = Date.now();
-      const s = buf.toString();
-      if (isErr) stderr = tail(stderr + s); else stdout = tail(stdout + s);
-      if (log) log.write(s);
-      if (!quiet) process.stderr.write(s);
-    };
-    child.stdout.on('data', b => onData(b, false));
-    child.stderr.on('data', b => onData(b, true));
-    if (input !== null) { child.stdin.on('error', () => {}); child.stdin.end(input); }
-    const timers = [];
     const stop = reason => {
       if (done || why) return;
       why = reason;
@@ -217,13 +216,33 @@ export function exec(cmd, args, o = {}) {
         finish(null, null, null, { label: entry.label, pid: child.pid ?? null, graceful: false, exited: false });
       });
     };
+    const onData = (buf, isErr) => {
+      last = performance.now();
+      const s = buf.toString();
+      if (isErr) stderr = tail(stderr + s);
+      else {
+        stdout = tail(stdout + s);
+        if (onStdoutLine) {
+          const lines = (stdoutCarry + s).split(/\r?\n/);
+          stdoutCarry = lines.pop();
+          for (const line of lines) onStdoutLine(line, () => stop('abort'));
+        }
+      }
+      if (log) log.write(s);
+      if (!quiet) process.stderr.write(s);
+    };
+    child.stdout.on('data', b => onData(b, false));
+    child.stderr.on('data', b => onData(b, true));
+    if (input !== null) { child.stdin.on('error', () => {}); child.stdin.end(input); }
+    const timers = [];
     if (timeoutSec > 0) timers.push(setTimeout(() => stop('timeout'), timeoutSec * 1000));
-    if (stallSec > 0) timers.push(setInterval(() => { if (Date.now() - last > stallSec * 1000) stop('stall'); }, 1000));
+    if (stallSec > 0) timers.push(setInterval(() => { if (performance.now() - last > stallSec * 1000) stop('stall'); }, 1000));
     const finish = (err, code, signal, stopRes = null) => {
       if (done) return;
       done = true;
+      if (onStdoutLine && stdoutCarry) { const rem = stdoutCarry; stdoutCarry = ''; onStdoutLine(rem, () => stop('abort')); }
       timers.forEach(t => { clearTimeout(t); clearInterval(t); });
-      const seconds = (Date.now() - t0) / 1000;
+      const seconds = Math.max(0, (performance.now() - t0) / 1000);
       const settle = async () => {
         let res = stopRes;
         if (!res && entry.stopping) res = await entry.stopping.catch(() => ({ exited: false }));

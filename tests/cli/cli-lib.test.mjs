@@ -340,6 +340,45 @@ await runCli(cmd);
   }
 });
 
+test('BEIMING_OUTPUTS_MANIFEST：runCli 原子写出独立完整产物清单（含多产物）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-cli-outmanifest-'));
+  const manifestPath = path.join(dir, 'outputs.json');
+  try {
+    const cmd = defineCommand({
+      name: 'demo-stills',
+      summary: 'demo',
+      run: async () => ({
+        outputs: [
+          { path: 'out/stills/f000000.png', sha256: 'a'.repeat(64), kind: 'still' },
+          { path: 'out/stills/f000001.png', sha256: 'b'.repeat(64), kind: 'still' },
+        ],
+        runJson: 'out/run.json',
+        data: { count: 2 },
+      }),
+    });
+    const out = [];
+    const code = await runCli(cmd, ['--json'], {
+      stdout: { write: s => out.push(s) },
+      stderr: { write: () => {} },
+      env: { ...process.env, BEIMING_OUTPUTS_MANIFEST: manifestPath },
+      signals: false,
+      setExitCode: false,
+    });
+    assert.equal(code, 0);
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    assert.equal(parsed.schemaVersion, 1);
+    assert.equal(parsed.command, 'demo-stills');
+    assert.equal(parsed.exitCode, 0);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.runJson, 'out/run.json');
+    assert.equal(parsed.outputs.length, 2);
+    assert.equal(parsed.outputs[1].path, 'out/stills/f000001.png');
+    assert.deepEqual(fs.readdirSync(dir).filter(f => f.includes('.tmp')), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('repoRel：仓库根返回 "."、不把 "..foo" 误判越界、跨平台统一正斜杠', async () => {
   const { repoRel } = await import('../../tools/lib/cli.mjs');
   assert.equal(typeof repoRel, 'function');

@@ -227,8 +227,8 @@ async function fetchOutputs(t, runDir, files, destRoot, { fetched = [], bad = []
   return { fetched, bad };
 }
 // 是否全部取回：按目标根目录下的完整相对路径逐项核对，确保每项都在本次核验清单里且实际在盘上（同内容、同文件名但在别的子目录里的不算）；
-// 只有它为真才允许删远端的产物
-const allFetched = (files, fetched, bad, destRoot) => bad.length === 0 && files.every(f => {
+// 若远端产物清单因 stdout 截断不可核验（outputsUnverifiable），一律判 false，绝不把空清单当成已取回并删掉远端工作树
+const allFetched = (files, fetched, bad, destRoot, { outputsUnverifiable = false } = {}) => !outputsUnverifiable && bad.length === 0 && files.every(f => {
   const local = localOf(destRoot, f.path);
   return local !== null && fetched.some(x => x.path === shown(local) && x.sha256 === f.sha256) && fs.existsSync(local);
 });
@@ -271,7 +271,8 @@ async function onInterrupt() {
   // 远端命令已经跑完（代理交回了它的工作树）、还没轮到清理就被中断：产物全部取回并核对通过了才限时清掉远端工作树；
   // 还有没取回的产物就整个留在工作站上（之后用 fetch 取回、再 cleanup），绝不先删
   const files = res?.manifest?.runId === runId ? res.manifest.files || [] : [];
-  const kept = Boolean(res?.runDir && res.runId === runId && !active.keep && !allFetched(files, fetched, bad, active.destRoot));
+  const outputsUnverifiable = Boolean(res?.manifest?.runId === runId && res.manifest.outputsUnverifiable);
+  const kept = Boolean(res?.runDir && res.runId === runId && !active.keep && !allFetched(files, fetched, bad, active.destRoot, { outputsUnverifiable }));
   if (res?.runDir && res.runId === runId && !active.keep && !kept) {
     await Promise.race([agent(t, m, 'cleanup', { runId }).catch(() => {}), new Promise(r => setTimeout(r, CLEANUP_ON_STOP_MS).unref())]);
     await killTransports(1000);
@@ -316,15 +317,17 @@ async function remoteRun(m, { sha, cmd, fetch = [], setup = true, wait = 0, keep
   // 只认本轮的运行记录：编号对不上就当没有
   const manifest = res.manifest?.runId === runId ? res.manifest : null;
   const files = manifest?.files || [];
+  const outputsUnverifiable = Boolean(manifest?.outputsUnverifiable);
   const { fetched, bad } = active;
+  if (outputsUnverifiable) bad.push('远端标准输出超过上限被截断且缺少完整产物清单，产物无法核验；工作站运行目录已保留');
   if (res.runDir && files.length) await fetchOutputs(t, res.runDir, files, destRoot, { fetched, bad, shouldStop: () => stopping });
   if (stopping) return new Promise(() => {});
   // 取回目录照样建好：没有产物的运行，调用方按这个目录核验时不会因为目录不存在判失败
   if (manifest) fs.mkdirSync(destRoot, { recursive: true });
   const manifestLocal = manifest ? writeRecord(m, t, manifest, { fetched, bad, t0, destRoot }) : null;
   active.recordFile = manifestLocal;
-  // 产物没全部取回并核对通过时不清远端：留着重新取回
-  if (!keep && res.runId && allFetched(files, fetched, bad, destRoot)) await agent(t, m, 'cleanup', { runId }).catch(e => log(`清理远端工作树失败（${e.message}），之后运行 remote cleanup ${m.name}`));
+  // 产物没全部取回并核对通过（或清单不可核验）时不清远端：留着重新取回
+  if (!keep && res.runId && allFetched(files, fetched, bad, destRoot, { outputsUnverifiable })) await agent(t, m, 'cleanup', { runId }).catch(e => log(`清理远端工作树失败（${e.message}），之后运行 remote cleanup ${m.name}`));
   else if (!keep && res.runId) log(`有产物没取回或没核对通过：工作站上保留这次的运行目录；之后运行 remote fetch ${m.name} --run ${runId} 重新取回`);
   return { res, runId, fetched, bad, manifestLocal, seconds: +((Date.now() - t0) / 1000).toFixed(1) };
 }
@@ -432,8 +435,8 @@ if (isMain(import.meta.url)) {
         const localDisk = local ? checkOnDisk(Array.isArray(local.files) ? local.files : [], destOf(local)) : null;
         let verified = localDisk ? localDisk.fetched : [];
         let problems = [];
-        // 本机没有记录、记录还标着用量不完整（例如收尾时还有后代在跑），或产物没在盘上核验齐全：向工作站取它持久化的记录，先原子写盘再补取产物
-        if (!local || local.usage !== 'complete' || localDisk.bad.length || localDisk.absent.length) {
+        // 本机没有记录、记录还标着用量不完整（例如收尾时还有后代在跑）、产物清单不可核验，或产物没在盘上核验齐全：向工作站取它持久化的记录，先原子写盘再补取产物
+        if (!local || local.usage !== 'complete' || local.outputsUnverifiable || localDisk.bad.length || localDisk.absent.length) {
           const t = makeTransport(m);
           await upload(t, m);
           const r = await agent(t, m, 'record', { runId: o.run });
@@ -444,7 +447,8 @@ if (isMain(import.meta.url)) {
           const files = Array.isArray(r.record.files) ? r.record.files : [];
           const disk = checkOnDisk(files, destRoot);
           const missingMsg = r.runDir ? '尚未取回' : '本机缺失且工作站上的运行目录已清理，无法重新取回';
-          const initialProblems = [...disk.bad, ...disk.absent.map(f => `${f.path}：${missingMsg}`)];
+          const unverifProblems = r.record.outputsUnverifiable ? ['远端标准输出超过上限被截断且缺少完整产物清单，产物无法核验'] : [];
+          const initialProblems = [...unverifProblems, ...disk.bad, ...disk.absent.map(f => `${f.path}：${missingMsg}`)];
           const record = {
             machineProfile: m.name, transport: t.kind, ...r.record, ...kept,
             fetched: disk.fetched, fetchProblems: initialProblems, fetchedTo: shown(destRoot), refetched: true,
@@ -457,10 +461,11 @@ if (isMain(import.meta.url)) {
           if (r.runDir && disk.absent.length) {
             const got = await fetchOutputs(t, r.runDir, files, destRoot, { fetched: [], shouldStop: () => stopping });
             if (stopping) return new Promise(() => {});
-            Object.assign(record, { fetched: got.fetched, fetchProblems: got.bad, fetchedTo: shown(destRoot) });
+            const allProblems = [...unverifProblems, ...got.bad];
+            Object.assign(record, { fetched: got.fetched, fetchProblems: allProblems, fetchedTo: shown(destRoot) });
             writeJsonAtomic(file, record);
             verified = got.fetched;
-            problems = got.bad;
+            problems = allProblems;
           }
           local = record;
         } else if (JSON.stringify(local.fetched || []) !== JSON.stringify(verified) || (local.fetchProblems || []).length) {

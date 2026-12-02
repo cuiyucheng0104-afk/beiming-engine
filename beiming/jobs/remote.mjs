@@ -729,18 +729,45 @@ function checkRunRecord(record, commit, runId) {
 }
 
 function hasWallSource(manifest) {
-  return [manifest?.wallSeconds, manifest?.timing?.total, manifest?.envelope?.cost?.wallMs]
+  return [manifest?.wallSeconds, manifest?.timing?.total, manifest?.envelope?.cost?.wallMs, manifest?.usageReceipt?.cost?.wallMs]
     .some(value => typeof value === 'number' && Number.isFinite(value) && value >= 0);
 }
 
 // 事后找回时从运行记录取用量：只交回记录里真有的字段，缺的由队列保留已收到的值（按字段合并）。
 function costFromRecord(manifest) {
   const cost = extractRemoteCost(null, manifest, null, undefined, undefined);
-  const source = isPlainObject(manifest?.envelope?.cost) ? manifest.envelope.cost : {};
+  const source = isPlainObject(manifest?.usageReceipt?.cost)
+    ? manifest.usageReceipt.cost
+    : isPlainObject(manifest?.envelope?.cost) ? manifest.envelope.cost : {};
   if (!hasWallSource(manifest)) delete cost.wallMs;
   if (source.renderedFrames === undefined) delete cost.renderedFrames;
   if (source.deliveredFrames === undefined) delete cost.deliveredFrames;
   return cost;
+}
+
+// 提取未完整轮次中已核实的批次小计与逐批证据，随待补账 recover 一起落盘（远端清树后仍保留证据）
+function partialEvidenceOf(record, envelope) {
+  const sources = [record?.usageReceipt, record?.envelope, envelope?.data, envelope].filter(isPlainObject);
+  let partialCost;
+  for (const s of sources) {
+    const p = s.partialCost;
+    if (isPlainObject(p) && typeof p.gpuSeconds === 'number' && Number.isFinite(p.gpuSeconds) && p.gpuSeconds >= 0 &&
+        Number.isSafeInteger(p.renderedFrames) && p.renderedFrames >= 0) {
+      partialCost = { gpuSeconds: p.gpuSeconds, renderedFrames: p.renderedFrames };
+      break;
+    }
+  }
+  let usageRecords;
+  for (const s of sources) {
+    if (Array.isArray(s.usageRecords) && s.usageRecords.length > 0) {
+      const clean = s.usageRecords.slice(0, 128).filter(isPlainObject);
+      if (clean.length > 0) { usageRecords = clean; break; }
+    }
+  }
+  return {
+    ...(partialCost && { partialCost }),
+    ...(usageRecords && { usageRecords }),
+  };
 }
 
 const reportedRunId = (raw, envelope) =>
@@ -776,8 +803,9 @@ function usageOf(run) {
   const settled = (cost, record, envelope, digest) => {
     if (usageComplete(cost, { record, envelope, succeeded: run.succeeded })) return { cost };
     const gaps = usageGaps(record, envelope);
-    return gaps.length === 0 ? pending({ received: cost })
-      : { costPending: { recover: { ...run.recovery.current(), usageGaps: gaps, ...(digest && { recordDigest: digest }) }, received: cost } };
+    const partial = partialEvidenceOf(record, envelope);
+    return gaps.length === 0 && Object.keys(partial).length === 0 ? pending({ received: cost })
+      : { costPending: { recover: { ...run.recovery.current(), ...(gaps.length > 0 && { usageGaps: gaps }), ...(digest && { recordDigest: digest }), ...partial }, received: cost } };
   };
   if (run.pending) {
     const lateCost = run.pending.then(outcome => asReport(usageOf({
@@ -919,7 +947,7 @@ function sanitizeFrameMetas(rawMetas) {
 }
 
 function extractRemoteCost(raw, manifest, envelope, elapsedMs, baseCost) {
-  const sources = [raw?.cost, envelope?.cost, manifest?.envelope?.cost, baseCost].filter(isPlainObject);
+  const sources = [raw?.cost, envelope?.cost, manifest?.usageReceipt?.cost, manifest?.envelope?.cost, baseCost].filter(isPlainObject);
   const pick = key => sources.map(s => s[key]);
   const secToMs = s => (typeof s === 'number' && Number.isFinite(s) && s >= 0 ? s * 1000 : undefined);
 
