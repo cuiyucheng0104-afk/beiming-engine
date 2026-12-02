@@ -215,8 +215,21 @@ test('buildRemoteBlenderCommand：Linux 生成 nice -n 15 ionice -c 3，macOS �
   assert.deepEqual(l.priority, { nice: 15, ioniceClass: 3 });
 
   const blend = buildRemoteBlenderCommand({ node: { id: 'm', os: 'macos', blender: '/Applications/Blender.app/Contents/MacOS/Blender', niceLevel: 10 }, sceneScript: '/tmp/a.blend', startFrame: 1, endFrame: 2, outDir: 'o' });
-  assert.equal(blend.command, 'nice -n 10 /Applications/Blender.app/Contents/MacOS/Blender --factory-startup -b /tmp/a.blend -- --start 1 --end 2 --out o');
+  assert.equal(blend.command, "nice -n 10 /Applications/Blender.app/Contents/MacOS/Blender --factory-startup -b /tmp/a.blend -o 'o/frame_######' -s 1 -e 1 -a");
   assert.deepEqual(blend.priority, { nice: 10, ioniceClass: null }, 'macOS 没有 ionice');
+  // .blend 在 Linux / Windows 下生成真实原生 CLI 渲染命令：半开转闭区间，去尾斜杠，extraArgs 放在 -a 前，-- 及后续放 -a 后
+  const blendLinux = buildRemoteBlenderCommand({
+    node: E4_NODES[0], sceneScript: '/srv/shot.blend', startFrame: 10, endFrame: 25, outDir: '/srv/out/',
+    extraArgs: ['-F', 'OPEN_EXR_MULTILAYER', '--', '--custom', '1'],
+  });
+  assert.equal(blendLinux.command, "nice -n 15 ionice -c 3 blender --factory-startup -b /srv/shot.blend -o '/srv/out/frame_######' -s 10 -e 24 -F OPEN_EXR_MULTILAYER -a -- --custom 1");
+  const blendWin = buildRemoteBlenderCommand({
+    node: E4_NODES[1], sceneScript: 'scenes\\shot.blend', startFrame: 10, endFrame: 25, outDir: 'farm\\out\\',
+    extraArgs: ['-F', 'OPEN_EXR_MULTILAYER'],
+  });
+  assert.equal(blendWin.os, 'windows');
+  assert.ok(blendWin.command.startsWith('powershell -NoProfile -EncodedCommand '));
+  assert.ok(blendWin.script.includes("& 'blender.exe' '--factory-startup' '-b' 'scenes\\shot.blend' '-o' 'farm\\out\\frame_######' '-s' '10' '-e' '24' '-F' 'OPEN_EXR_MULTILAYER' '-a'"), blendWin.script);
   const forced = buildRemoteBlenderCommand({ node: { id: 'm', os: 'macos', ionice: true, ioniceClass: 2 }, sceneScript: 's.py', startFrame: 1, endFrame: 2, outDir: 'o' });
   assert.ok(forced.command.startsWith('nice -n 15 ionice -c 2 '), 'node.ionice 可显式开');
   const plain = buildRemoteBlenderCommand({ node: { id: 'l', os: 'linux', nice: false }, sceneScript: 's.py', startFrame: 1, endFrame: 2, outDir: 'o' });
@@ -255,6 +268,26 @@ test('runNodeGuard：退出码 0 判 idle，非零判 busy，超时判忙并杀�
   assert.equal(out.stderr, 'warn');
   assert.throws(() => runNodeGuard(node({ nope: 1 })), e => e.code === 'usage.bad-guard');
   assert.throws(() => runNodeGuard(node(['x']), { timeoutMs: -1 }), e => e.code === 'usage.bad-guard-timeout');
+  // timeoutMs === 0 立即按超时返回，不无限等待
+  const zero = await runNodeGuard(node([process.execPath, '-e', 'setTimeout(() => {}, 5000)']), { timeoutMs: 0 });
+  assert.equal(zero.status, 'busy');
+  assert.equal(zero.reason, 'guard-timeout');
+});
+
+test('runNodeGuard：超时杀掉整个进程组（含占住 stdout/stderr 的孙进程），不阻塞且孙进程不写标记文件', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-guard-tree-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const marker = path.join(dir, 'grandchild-ran.txt');
+  const grandchildCode = `setTimeout(() => { require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'alive'); }, 1500);`;
+  const parentCode = `const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', ${JSON.stringify(grandchildCode)}], { stdio: 'inherit' }); setTimeout(() => {}, 5000);`;
+  const t0 = Date.now();
+  const r = await runNodeGuard({ id: 'g', guard: [process.execPath, '-e', parentCode] }, { timeoutMs: 150 });
+  const elapsed = Date.now() - t0;
+  assert.equal(r.status, 'busy');
+  assert.equal(r.reason, 'guard-timeout');
+  assert.ok(elapsed < 500, `超时后应立即结束整棵进程树，实际耗时 ${elapsed} ms`);
+  await new Promise(resolve => setTimeout(resolve, 1700));
+  assert.equal(fs.existsSync(marker), false, '孙进程应已被杀死，不写标记文件');
 });
 
 // ───────────────────────── 沙盒：cli.mjs ─────────────────────────
@@ -519,6 +552,20 @@ test('seamBoundaries / seamMetrics / neighborBaseline / judgeSeam / evaluateSeam
   const rep = { seams: [{ status: 'pass' }, { status: 'fail' }, { meanAbs: 9, ge15Pct: 12, neighborMedian: 1.36, ge15Baseline: 0 }, { status: 'inconclusive' }] };
   const v = evaluateSeamReport(rep);
   assert.deepEqual([v.ok, v.checked, v.failures.length, v.inconclusive.length, v.thresholds], [false, 4, 2, 1, { maxSeamRatio: 2.5, maxGe15Delta: 0.5 }], '没写 status 的按指标现算');
+  // 仅含 inconclusive 时也必须判 ok: false
+  const incOnly = evaluateSeamReport({ seams: [{ frame: 0, next: 1, left: { nodeId: 'a', backend: 'OPTIX' }, right: { nodeId: 'b', backend: 'HIP-RT' }, meanAbs: 3, ge15Pct: 0, neighborMedian: null, ge15Baseline: null, status: 'inconclusive' }] });
+  assert.equal(incOnly.ok, false, '含 inconclusive 的报告不得判 ok: true');
+  assert.equal(incOnly.inconclusive.length, 1);
+  // 传入更严 / 更宽阈值时忽略旧 status，按实测指标重算并翻转结果
+  const savedPass = { thresholds: { maxSeamRatio: 2.5, maxGe15Delta: 0.5 }, seams: [{ meanAbs: 20, neighborMedian: 10, ge15Pct: 30, ge15Baseline: 0, status: 'pass' }] };
+  const stricter = evaluateSeamReport(savedPass, { maxSeamRatio: 1, maxGe15Delta: 0.5 });
+  assert.equal(stricter.ok, false, '更严阈值忽略旧 status=pass 判 fail');
+  assert.equal(stricter.seams[0].status, 'fail');
+  assert.equal(stricter.seams[0].seamRatio, 2);
+  const savedFail = { thresholds: { maxSeamRatio: 1, maxGe15Delta: 0.5 }, seams: [{ meanAbs: 20, neighborMedian: 10, ge15Pct: 30, ge15Baseline: 0, status: 'fail' }] };
+  const looser = evaluateSeamReport(savedFail, { maxSeamRatio: 5, maxGe15Delta: 0.5 });
+  assert.equal(looser.ok, true, '放宽阈值忽略旧 status=fail 翻 pass');
+  assert.equal(looser.seams[0].status, 'pass');
   assert.equal(evaluateSeamReport({ seams: [] }).ok, true, '整段同一节点没有接缝也算通过');
   const raw = { thresholds: { maxSeamRatio: 1, maxGe15Delta: 1 }, seams: [{ meanAbs: 9, ge15Pct: 12, neighborMedian: 1.36, ge15Baseline: 0 }] };
   assert.equal(evaluateSeamReport(raw).ok, false, '阈值优先用报告里记的');
@@ -599,12 +646,45 @@ test('沙盒 check-seams（纯 Node）：读 PNG 预览核验接缝，报告写�
   assert.equal(repeated.status, 2);
   assert.equal(envelopeOf(repeated).error.code, 'usage.repeated-option');
 
-  // --evaluate：只评判已有报告
+  // --evaluate：只评判已有报告，换用更严/更宽阈值时重算状态并翻转退出码
   const ev = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/flicker', '--report', 'films/demo/out/flicker/seam-report.json', '--evaluate', '--json']);
   assert.equal(ev.status, 4);
   const eve = envelopeOf(ev);
   assert.equal(eve.error.code, 'contract.seam-flicker');
   assert.equal(eve.data.source, 'evaluated');
+  const evLooser = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/flicker', '--report', 'films/demo/out/flicker/seam-report.json', '--evaluate', '--max-seam-ratio', '100', '--max-ge15-delta', '100', '--json']);
+  assert.equal(evLooser.status, 0, evLooser.stderr);
+  assert.equal(envelopeOf(evLooser).data.seams[0].status, 'pass');
+  const savedBorder = path.join(farm, 'border-report.json');
+  fs.writeFileSync(savedBorder, JSON.stringify({
+    schemaVersion: 1, ok: true, thresholds: { maxSeamRatio: 2.5, maxGe15Delta: 0.5 }, frames: 8, errors: [], missingFrames: [], overlap: [],
+    seams: [{ frame: 3, next: 4, left: { nodeId: 'a', backend: 'OPTIX' }, right: { nodeId: 'b', backend: 'HIP-RT' }, meanAbs: 20, neighborMedian: 10, ge15Pct: 30, ge15Baseline: 0, seamRatio: 2, ge15Delta: 30, status: 'pass', ratioOnly: false }],
+  }));
+  const evStricter = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/farm', '--report', 'films/demo/out/farm/border-report.json', '--evaluate', '--max-seam-ratio', '1', '--json']);
+  assert.equal(evStricter.status, 4);
+  assert.equal(envelopeOf(evStricter).data.seams[0].status, 'fail');
+  // inconclusive 接缝退出码 4
+  const incDir = path.join(sb.repo, 'films', 'demo', 'out', 'inconclusive');
+  const incManifest = writePreviews(path.join(incDir, 'preview'), { frames: 2, seamAt: 1 });
+  fs.writeFileSync(path.join(incDir, 'manifest.json'), JSON.stringify(incManifest));
+  const incRes = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/inconclusive', '--manifest', 'films/demo/out/inconclusive/manifest.json', '--json']);
+  assert.equal(incRes.status, 4);
+  assert.equal(envelopeOf(incRes).error.code, 'contract.seam-inconclusive');
+  // 单节点连续帧（无接缝）清单里指向不存在 / 损坏的 preview 也必须报错（不再退出 0）
+  const singleMissing = path.join(sb.repo, 'films', 'demo', 'out', 'single-missing');
+  const sm = writePreviews(path.join(singleMissing, 'preview'), { frames: 4 });
+  sm.frames[2].preview = undefined;
+  fs.writeFileSync(path.join(singleMissing, 'manifest.json'), JSON.stringify(sm));
+  const smRes = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/single-missing', '--manifest', 'films/demo/out/single-missing/manifest.json', '--json']);
+  assert.equal(smRes.status, 3);
+  assert.equal(envelopeOf(smRes).error.code, 'env.preview-missing');
+  const singleCorrupt = path.join(sb.repo, 'films', 'demo', 'out', 'single-corrupt');
+  const sc = writePreviews(path.join(singleCorrupt, 'preview'), { frames: 4 });
+  fs.writeFileSync(path.join(singleCorrupt, 'preview', 'f0002.png'), 'not-a-png');
+  fs.writeFileSync(path.join(singleCorrupt, 'manifest.json'), JSON.stringify(sc));
+  const scRes = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/single-corrupt', '--manifest', 'films/demo/out/single-corrupt/manifest.json', '--json']);
+  assert.equal(scRes.status, 3);
+  assert.equal(envelopeOf(scRes).error.code, 'env.preview-unreadable');
   const evOk = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/farm', '--evaluate']);
   assert.equal(evOk.status, 0, evOk.stderr);
   assert.match(evOk.stdout, /跨端接缝核验（评判已有报告）：24 帧，接缝 1 处，闪跳 0 处/);
@@ -1037,4 +1117,153 @@ print(json.dumps(out))
   assert.deepEqual(out.kept, [640, 360], '抛错时 resolution 保持上一次的值，绝不写 0（会被 Blender 钳成 4×4）');
   assert.deepEqual(out.direct, [640, 360, 640, 360], 'ima.size 正常时直接用，不读文件');
   assert.equal(out.cleaned, true, '临时目录清掉');
+});
+
+test('oidn_denoise.py：find_socket 按候选优先级选 Denoising Normal；同名不同目录 EXR 写独立路径；单帧失败保留报告退出 1；--skip-denoise 加载 overlap 预览', { skip: PY_SKIP }, t => {
+  const code = `
+import importlib.util, json, os, shutil, sys, tempfile
+import numpy as np
+spec = importlib.util.spec_from_file_location("oidn", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+${FAKE_BPY_PY}
+
+# 7) find_socket 按候选优先级选 Denoising Normal，即使 Normal 排在前面
+s_norm = Sock("Normal")
+s_dnorm = Sock("Denoising Normal")
+picked = m.find_socket([s_norm, s_dnorm], ["Denoising Normal", "Normal"], "Normal")
+assert picked is s_dnorm, f"应选 Denoising Normal，收到 {picked.name}"
+
+d = tempfile.mkdtemp(prefix="bf-py-reg-")
+try:
+    # 准备假 bpy：不同输入写不同像素到目标 png_path，read_png_rgb 从磁盘读回 JSON 像素数组
+    def make_sim_bpy(fail_files=None):
+        fail_files = set(fail_files or [])
+        bpy, scene, tree, calls = make_bpy(image_size=(4, 4))
+        vals = {}
+        def fake_load(p, check_existing=False):
+            if p in fail_files:
+                raise RuntimeError(f"boom on {os.path.basename(p)}")
+            img = Image(p)
+            if p.endswith(".png"):
+                arr = np.array(json.loads(open(p, "r", encoding="utf-8").read()), dtype=np.float32)
+                img.size = (arr.shape[1], arr.shape[0])
+                rgba = np.concatenate([arr / 255.0, np.ones((*arr.shape[:2], 1), dtype=np.float32)], axis=2).ravel()
+                class Pix:
+                    def __len__(self): return len(rgba)
+                    def foreach_get(self, buf): buf[:] = rgba
+                img.pixels = Pix()
+            else:
+                def save_render(png_p, scene=None):
+                    # exr_path 对应的像素值从 vals 取
+                    v = vals.get(p, 0)
+                    arr = np.full((4, 4, 3), v, dtype=np.float32)
+                    os.makedirs(os.path.dirname(png_p), exist_ok=True)
+                    with open(png_p, "w", encoding="utf-8") as fh:
+                        json.dump(arr.tolist(), fh)
+                img.save_render = save_render
+            return img
+        bpy.data.images.load = fake_load
+        def fake_render(**kw):
+            # 把当前 img_node.image.filepath 对应的像素值绑到刚写出的 exr 路径
+            src = None
+            for n in tree.nodes:
+                if n.typ == "CompositorNodeImage":
+                    src = n.image.filepath
+            exr_p = scene.render.filepath + ".exr"
+            vals[exr_p] = vals.get(src, 0)
+            os.makedirs(os.path.dirname(exr_p), exist_ok=True)
+            with open(exr_p, "wb") as fh: fh.write(b"exr")
+        bpy.ops.render.render = fake_render
+        return bpy, vals
+
+    # 2) 同名 basename 不同目录 EXR（raw/a/render.exr 与 raw/b/render.exr）写出不同路径、互不覆盖且接缝读回各自画面
+    d2 = os.path.join(d, "same-name")
+    os.makedirs(os.path.join(d2, "raw", "a"), exist_ok=True)
+    os.makedirs(os.path.join(d2, "raw", "b"), exist_ok=True)
+    fa = os.path.join(d2, "raw", "a", "render.exr")
+    fb = os.path.join(d2, "raw", "b", "render.exr")
+    open(fa, "wb").close(); open(fb, "wb").close()
+    m2_path = os.path.join(d2, "manifest.json")
+    with open(m2_path, "w", encoding="utf-8") as fh:
+        json.dump({"schemaVersion": 1, "frames": [
+            {"frame": 0, "nodeId": "node-a", "backend": "OPTIX", "file": "raw/a/render.exr"},
+            {"frame": 1, "nodeId": "node-b", "backend": "HIP-RT", "file": "raw/b/render.exr"},
+        ]}, fh)
+    bpy2, vals2 = make_sim_bpy()
+    vals2[fa] = 10; vals2[fb] = 50
+    sys.modules["bpy"] = bpy2
+    rep2_path = os.path.join(d2, "seam-report.json")
+    code2 = m.main(["--manifest", m2_path, "--out-dir", d2, "--seam-report", rep2_path])
+    rep2 = json.loads(open(rep2_path, "r", encoding="utf-8").read())
+
+    # 6) 接缝帧降噪失败时仍完整写出 --seam-report（含 errors）并返回退出码 1
+    d6 = os.path.join(d, "fail-frame")
+    os.makedirs(os.path.join(d6, "raw"), exist_ok=True)
+    f6_0 = os.path.join(d6, "raw", "f0.exr")
+    f6_1 = os.path.join(d6, "raw", "f1.exr")
+    open(f6_0, "wb").close(); open(f6_1, "wb").close()
+    m6_path = os.path.join(d6, "manifest.json")
+    with open(m6_path, "w", encoding="utf-8") as fh:
+        json.dump({"schemaVersion": 1, "frames": [
+            {"frame": 0, "nodeId": "node-a", "backend": "OPTIX", "file": "raw/f0.exr"},
+            {"frame": 1, "nodeId": "node-b", "backend": "HIP-RT", "file": "raw/f1.exr"},
+        ]}, fh)
+    bpy6, vals6 = make_sim_bpy(fail_files=[f6_1])
+    vals6[f6_0] = 20
+    sys.modules["bpy"] = bpy6
+    rep6_path = os.path.join(d6, "seam-report.json")
+    code6 = m.main(["--manifest", m6_path, "--out-dir", d6, "--seam-report", rep6_path])
+    rep6 = json.loads(open(rep6_path, "r", encoding="utf-8").read())
+
+    # 8) --skip-denoise 加载 overlap 预览并计算 overlapPairs > 0
+    d8 = os.path.join(d, "skip-overlap")
+    os.makedirs(os.path.join(d8, "prev"), exist_ok=True)
+    def write_fake_png(p, v):
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(np.full((4, 4, 3), v, dtype=np.float32).tolist(), fh)
+    write_fake_png(os.path.join(d8, "prev", "f0.png"), 100)
+    write_fake_png(os.path.join(d8, "prev", "f1.png"), 101)
+    write_fake_png(os.path.join(d8, "prev", "ov_a.png"), 100)
+    write_fake_png(os.path.join(d8, "prev", "ov_b.png"), 102)
+    m8_path = os.path.join(d8, "manifest.json")
+    with open(m8_path, "w", encoding="utf-8") as fh:
+        json.dump({"schemaVersion": 1, "frames": [
+            {"frame": 0, "nodeId": "node-a", "backend": "OPTIX", "file": "raw/f0.exr", "preview": "prev/f0.png"},
+            {"frame": 1, "nodeId": "node-a", "backend": "OPTIX", "file": "raw/f1.exr", "preview": "prev/f1.png"},
+        ], "overlap": [
+            {"frame": 1, "renders": [
+                {"nodeId": "node-a", "backend": "OPTIX", "file": "raw/a/f1.exr", "preview": "prev/ov_a.png"},
+                {"nodeId": "node-b", "backend": "HIP-RT", "file": "raw/b/f1.exr", "preview": "prev/ov_b.png"},
+            ]}
+        ]}, fh)
+    bpy8, _ = make_sim_bpy()
+    sys.modules["bpy"] = bpy8
+    rep8_path = os.path.join(d8, "seam-report.json")
+    code8 = m.main(["--manifest", m8_path, "--out-dir", d8, "--seam-report", rep8_path, "--skip-denoise"])
+    rep8 = json.loads(open(rep8_path, "r", encoding="utf-8").read())
+
+    print(json.dumps({
+        "picked": picked.name,
+        "code2": code2, "denoised2": [(x["exr"], x["png"]) for x in rep2["denoised"]], "seam2MeanAbs": rep2["seams"][0]["meanAbs"],
+        "code6": code6, "rep6Exists": os.path.exists(rep6_path), "rep6Errors": len(rep6["errors"]), "rep6SeamStatus": rep6["seams"][0]["status"],
+        "code8": code8, "rep8OverlapPairs": rep8["summary"]["overlapPairs"], "rep8PairMeanAbs": rep8["overlap"][0]["pairs"][0]["meanAbs"],
+    }))
+finally:
+    sys.modules.pop("bpy", None)
+    shutil.rmtree(d, ignore_errors=True)
+`;
+  const r = runPy(['-c', code, path.join(ROOT, 'tools/blender-farm/oidn_denoise.py')]);
+  if (r.status !== 0 && /No module named ['"]numpy['"]/.test(r.stderr)) { t.skip('这个 Python 没装 numpy'); return; }
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout.trim().split('\n').at(-1));
+  assert.equal(out.picked, 'Denoising Normal', '优先选 Denoising Normal');
+  assert.notEqual(out.denoised2[0][0], out.denoised2[1][0], '同名不同目录 EXR 写出不同降噪 EXR 路径');
+  assert.notEqual(out.denoised2[0][1], out.denoised2[1][1], '同名不同目录 EXR 写出不同 PNG 预览路径');
+  assert.equal(out.seam2MeanAbs, 40, '接缝读回各自独立画面（50 - 10 = 40），未互相覆盖');
+  assert.equal(out.code6, 1, '接缝帧降噪失败返回退出码 1');
+  assert.equal(out.rep6Exists, true, '降噪失败时仍完整写出 --seam-report');
+  assert.equal(out.rep6Errors, 1);
+  assert.equal(out.rep6SeamStatus, 'error');
+  assert.equal(out.code8, 0, '--skip-denoise 无接缝且 overlap 正常时退出 0');
+  assert.equal(out.rep8OverlapPairs, 1, '--skip-denoise 加载并比对 overlap 预览');
+  assert.equal(out.rep8PairMeanAbs, 2, 'overlap 预览像素差 102 - 100 = 2');
 });

@@ -28,6 +28,7 @@
 import argparse
 import json
 import os
+import re
 import struct
 import sys
 
@@ -39,6 +40,10 @@ MAX_ERROR_LEN = 300
 
 class InputError(Exception):
     """缺输入或清单不合格（退出码 3）。"""
+
+
+class _DenoiseMissingError(Exception):
+    """某帧降噪失败导致缺少 PNG 预览，接缝核验时跳过该帧并保留失败报告（退出码 1）。"""
 
 
 def parse_args(argv):
@@ -88,7 +93,7 @@ def load_manifest(path):
         for r in renders:
             if not isinstance(r, dict) or not isinstance(r.get("file"), str):
                 raise InputError(f"overlap[{i}].renders 每一项都要有字符串 file")
-            items.append({**r, "abs": resolve(base, r["file"])})
+            items.append({**r, "abs": resolve(base, r["file"]), "preview_abs": resolve(base, r["preview"]) if isinstance(r.get("preview"), str) else None})
         overlap.append({"frame": o["frame"], "renders": items})
     return {"frames": frames, "overlap": overlap}
 
@@ -166,7 +171,10 @@ def neighbor_baseline(frames, seam, metrics_of, window=OVERLAP_WINDOW):
             a, b = frames[min(i, j)], frames[max(i, j)]
             if b["frame"] != a["frame"] + 1 or not owns(a) or not owns(b):
                 break
-            out.append(metrics_of(a, b))
+            m = metrics_of(a, b)
+            if m is None:
+                break
+            out.append(m)
             i = j
         return out
 
@@ -253,10 +261,15 @@ def _norm(name):
 
 
 def find_socket(sockets, candidates, what):
-    wanted = {_norm(c) for c in candidates}
+    by_name = {}
     for s in sockets:
-        if _norm(s.name) in wanted:
-            return s
+        key = _norm(s.name)
+        if key not in by_name:
+            by_name[key] = s
+    for c in candidates:
+        sock = by_name.get(_norm(c))
+        if sock is not None:
+            return sock
     raise RuntimeError(f"合成器节点上找不到 {what} 插口（试过 {candidates}）；现有插口：{[s.name for s in sockets]}")
 
 
@@ -442,6 +455,31 @@ def rel(path, base):
         return os.path.basename(path)
 
 
+def _safe_token(value, fallback=""):
+    """清洗文件名/目录片段：只保留安全字符，防止路径穿越与特殊字符冲突。"""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value or "")).strip("._-")
+    return cleaned or fallback
+
+
+def output_target(kind, item, used):
+    """为每条 (kind, frame, nodeId) 派生唯一且安全的降噪输出子目录与无扩展名文件名。"""
+    frame_tag = f"f{item['frame']:06d}"
+    safe_stem = _safe_token(os.path.splitext(os.path.basename(item["file"]))[0])
+    base_name = f"{frame_tag}_{safe_stem}" if safe_stem else frame_tag
+    if kind == "frame":
+        sub = "denoised"
+    else:
+        safe_node = _safe_token(item.get("nodeId"), fallback="node")
+        sub = os.path.join("denoised", "overlap", safe_node)
+    name = base_name
+    suffix = 1
+    while (sub, name) in used:
+        suffix += 1
+        name = f"{base_name}_{suffix}"
+    used.add((sub, name))
+    return sub, name
+
+
 def run_in_blender(args):
     import bpy  # noqa: PLC0415  只有在 Blender 里才导得到
 
@@ -459,26 +497,33 @@ def run_in_blender(args):
 
     jobs = [("frame", f) for f in manifest["frames"]] + [("overlap", r | {"frame": o["frame"]}) for o in manifest["overlap"] for r in o["renders"]]
     previews = {}
+    failed_keys = set()
+    used_outputs = set()
     if not args.skip_denoise:
         scene, tree, img_node, den, options = setup_compositor(bpy)
         report["denoiseOptions"] = options
         for kind, item in jobs:
-            stem = os.path.splitext(os.path.basename(item["file"]))[0]
-            sub = "denoised" if kind == "frame" else os.path.join("denoised", "overlap", str(item.get("nodeId", "node")))
+            sub, out_name = output_target(kind, item, used_outputs)
             os.makedirs(os.path.join(out_dir, sub), exist_ok=True)
+            key = (kind, item["frame"], item.get("nodeId"))
             try:
-                res = denoise_one(bpy, scene, tree, img_node, den, item["abs"], os.path.join(out_dir, sub, stem), args)
+                res = denoise_one(bpy, scene, tree, img_node, den, item["abs"], os.path.join(out_dir, sub, out_name), args)
             except Exception as e:  # noqa: BLE001  单帧失败记下来继续，最后整体按失败退出
+                failed_keys.add(key)
                 report["errors"].append({"frame": item["frame"], "nodeId": item.get("nodeId"), "file": rel(item["abs"], out_dir), "message": str(e)[:MAX_ERROR_LEN]})
                 print(f"错误：第 {item['frame']} 帧（{item.get('nodeId')}）降噪失败：{e}", file=sys.stderr)
                 continue
-            previews[(kind, item["frame"], item.get("nodeId"))] = res["png"]
+            previews[key] = res["png"]
             report["denoised"].append({"frame": item["frame"], "nodeId": item.get("nodeId"), "backend": item.get("backend"), "kind": kind,
                                        "exr": rel(res["exr"], out_dir), "png": rel(res["png"], out_dir), "width": res["width"], "height": res["height"]})
     elif not args.skip_seams:
         for f in manifest["frames"]:
             if f["preview_abs"]:
                 previews[("frame", f["frame"], f.get("nodeId"))] = f["preview_abs"]
+        for o in manifest["overlap"]:
+            for r in o["renders"]:
+                if r.get("preview_abs"):
+                    previews[("overlap", o["frame"], r.get("nodeId"))] = r["preview_abs"]
 
     if not args.skip_seams:
         frames = manifest["frames"]
@@ -487,20 +532,29 @@ def run_in_blender(args):
         def png_of(f):
             key = ("frame", f["frame"], f.get("nodeId"))
             if key not in previews:
+                if key in failed_keys:
+                    raise _DenoiseMissingError(f"第 {f['frame']} 帧（{f.get('nodeId')}）降噪失败，缺少 PNG 预览")
                 raise InputError(f"第 {f['frame']} 帧没有 PNG 预览可供核验接缝（先降噪，或在清单里写 preview）")
             if key not in cache:
                 cache[key] = read_png_rgb(bpy, previews[key])
             return cache[key]
 
         def metrics_of(a, b):
-            return seam_metrics(png_of(a), png_of(b))
+            try:
+                return seam_metrics(png_of(a), png_of(b))
+            except _DenoiseMissingError:
+                return None
 
         gaps = missing_frames(frames)
         if gaps:
             report["missingFrames"] = gaps
         for seam in seam_boundaries(frames):
             a, b = frames[[f["frame"] for f in frames].index(seam["frame"])], frames[[f["frame"] for f in frames].index(seam["next"])]
-            metrics = seam_metrics(png_of(a), png_of(b))
+            try:
+                metrics = seam_metrics(png_of(a), png_of(b))
+            except _DenoiseMissingError as e:
+                report["seams"].append({**seam, "status": "error", "error": str(e), "seamRatio": None, "ge15Delta": None, "ratioOnly": False})
+                continue
             metrics.update(neighbor_baseline(frames, seam, metrics_of))
             metrics.update(seam)
             report["seams"].append(judge_seam(metrics, thresholds))

@@ -9,9 +9,9 @@
 //   seamBoundaries(frames) / seamMetrics / neighborBaseline / evaluateSeamReport   跨端接缝的位置、指标与判定（与 oidn_denoise.py 同一口径）
 //   fleetFile(env) / normalizeFleet(json) / weightOf / spfOf                          节点清单文件位置与校验
 // 主机名、账号、盘符只写在仓库外的节点清单里；这里的函数与输出都不带本机绝对路径。说明见 README.md。
-import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
+import { run } from '../env/lib/proc.mjs';
 import { CliError, usageError } from '../lib/cli.mjs';
 import { encodePowerShell, psQuote, shQuote } from '../remote/lib/shell.mjs';
 
@@ -218,9 +218,21 @@ export function buildRemoteBlenderCommand({ node, sceneScript, startFrame, endFr
   if (!Array.isArray(extraArgs) || extraArgs.some(a => typeof a !== 'string')) throw usageError('bad-extra-args', 'extraArgs 要是字符串数组', null);
   const blender = String(node.blender ?? 'blender');
   const isBlend = /\.blend$/i.test(sceneScript);
-  const args = [blender, '--factory-startup',
-    ...(isBlend ? ['-b', sceneScript] : ['-b', '--python-exit-code', '1', '--python', sceneScript]),
-    '--', '--start', String(startFrame), '--end', String(endFrame), '--out', outDir, ...extraArgs];
+  let args;
+  if (isBlend) {
+    const sep = osName === 'windows' && outDir.includes('\\') && !outDir.includes('/') ? '\\' : '/';
+    const cleanOut = outDir.replace(/[\\/]+$/, '') || outDir;
+    const outPattern = cleanOut.endsWith('/') || cleanOut.endsWith('\\') ? `${cleanOut}frame_######` : `${cleanOut}${sep}frame_######`;
+    const dd = extraArgs.indexOf('--');
+    const beforeDd = dd === -1 ? extraArgs : extraArgs.slice(0, dd);
+    const fromDd = dd === -1 ? [] : extraArgs.slice(dd);
+    args = [blender, '--factory-startup', '-b', sceneScript,
+      '-o', outPattern, '-s', String(startFrame), '-e', String(endFrame - 1),
+      ...beforeDd, '-a', ...fromDd];
+  } else {
+    args = [blender, '--factory-startup', '-b', '--python-exit-code', '1', '--python', sceneScript,
+      '--', '--start', String(startFrame), '--end', String(endFrame), '--out', outDir, ...extraArgs];
+  }
   if (osName === 'windows') {
     const script = `$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; & ${args.map(psQuote).join(' ')}; exit $LASTEXITCODE`;
     const encoded = encodePowerShell(script);
@@ -258,20 +270,13 @@ export function runNodeGuard(node, { timeoutMs = 30_000, env = process.env } = {
   const argv = guardArgv(node.guard, id);
   if (!argv) return Promise.resolve({ nodeId: id, status: 'idle', ok: true, exitCode: null, reason: 'no-guard', ms: 0 });
   if (!Number.isInteger(timeoutMs) || timeoutMs < 0) throw usageError('bad-guard-timeout', `guard 超时要是 ≥ 0 的整数毫秒，收到 ${timeoutMs}`, null);
-  const t0 = Date.now();
-  return new Promise(resolve => {
-    let timedOut = false, out = '', err = '';
-    const child = spawn(argv[0], argv.slice(1), { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env });
-    const timer = setTimeout(() => { timedOut = true; try { child.kill('SIGKILL'); } catch { /* 已退出 */ } }, timeoutMs);
-    child.stdout.on('data', d => { if (out.length < 4096) out += d; });
-    child.stderr.on('data', d => { if (err.length < 4096) err += d; });
-    const done = r => { clearTimeout(timer); resolve({ nodeId: id, ms: Date.now() - t0, stdout: out.trim().slice(-200), stderr: err.trim().slice(-200), ...r }); };
-    child.once('error', e => done({ status: 'error', ok: false, exitCode: null, reason: 'guard-error', error: e?.code ?? String(e?.message ?? e) }));
-    child.once('close', code => {
-      if (timedOut) return done({ status: 'busy', ok: false, exitCode: code, reason: 'guard-timeout' });
-      if (code === 0) return done({ status: 'idle', ok: true, exitCode: 0, reason: 'guard-pass' });
-      done({ status: 'busy', ok: false, exitCode: code, reason: 'guard-exit' });
-    });
+  if (timeoutMs === 0) return Promise.resolve({ nodeId: id, status: 'busy', ok: false, exitCode: null, reason: 'guard-timeout', ms: 0, stdout: '', stderr: '' });
+  return run(argv[0], argv.slice(1), { env, timeout: timeoutMs, group: true, shell: false }).then(r => {
+    const base = { nodeId: id, ms: r.ms, stdout: r.stdout.trim().slice(-200), stderr: r.stderr.trim().slice(-200) };
+    if (r.error) return { ...base, status: 'error', ok: false, exitCode: null, reason: 'guard-error', error: r.error?.code ?? String(r.error?.message ?? r.error) };
+    if (r.timedOut) return { ...base, status: 'busy', ok: false, exitCode: r.code, reason: 'guard-timeout' };
+    if (r.code === 0) return { ...base, status: 'idle', ok: true, exitCode: 0, reason: 'guard-pass' };
+    return { ...base, status: 'busy', ok: false, exitCode: r.code, reason: 'guard-exit' };
   });
 }
 
@@ -399,17 +404,29 @@ export function judgeSeam({ meanAbs, ge15Pct, neighborMedian, ge15Baseline }, { 
 }
 
 /**
- * 判定一份接缝报告（oidn_denoise.py 或 check-seams 自己算的）：返回 { ok, failures, inconclusive }。
- * 阈值优先用参数，没给就用报告里记的 thresholds。没有接缝（整段同一节点同一后端）也算通过，checked 为 0。
+ * 判定一份接缝报告（oidn_denoise.py 或 check-seams 自己算的）：返回 { ok, thresholds, checked, seams, failures, inconclusive }。
+ * 阈值优先用参数，没给就用报告里记的 thresholds。含实测数值的接缝一律按目标阈值重算；没有接缝（整段同一节点同一后端）也算通过，checked 为 0。
+ * 含任何 fail 或 inconclusive（或其它非 pass 状态）时 ok 为 false。
  */
 export function evaluateSeamReport(report, { maxSeamRatio, maxGe15Delta } = {}) {
   if (!report || !Array.isArray(report.seams)) throw usageError('bad-seam-report', '接缝报告要是有 seams 数组的对象', null);
   const th = { maxSeamRatio: maxSeamRatio ?? report.thresholds?.maxSeamRatio ?? 2.5, maxGe15Delta: maxGe15Delta ?? report.thresholds?.maxGe15Delta ?? 0.5 };
-  const failures = [], inconclusive = [];
+  const seams = [], failures = [], inconclusive = [];
   for (const s of report.seams) {
-    const status = s.status ?? judgeSeam(s, th).status;
-    if (status === 'fail') failures.push(s);
-    else if (status !== 'pass') inconclusive.push(s);
+    let evaluated = s;
+    if (Number.isFinite(s.meanAbs) && Number.isFinite(s.ge15Pct)) {
+      const judged = judgeSeam({
+        meanAbs: s.meanAbs,
+        ge15Pct: s.ge15Pct,
+        neighborMedian: s.neighborMedian ?? null,
+        ge15Baseline: s.ge15Baseline ?? null,
+      }, th);
+      evaluated = { ...s, ...judged };
+    }
+    const status = evaluated.status ?? 'inconclusive';
+    seams.push(evaluated);
+    if (status === 'fail') failures.push(evaluated);
+    else if (status !== 'pass') inconclusive.push(evaluated);
   }
-  return { ok: failures.length === 0, thresholds: th, checked: report.seams.length, failures, inconclusive };
+  return { ok: failures.length === 0 && inconclusive.length === 0, thresholds: th, checked: seams.length, seams, failures, inconclusive };
 }

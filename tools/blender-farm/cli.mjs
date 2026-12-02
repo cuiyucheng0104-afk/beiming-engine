@@ -273,14 +273,24 @@ function nodeSeamReport(ctx, { manifestPath, thresholds }) {
   const metricsOf = (a, b) => seamMetrics(load(a), load(b));
   const byFrame = new Map(frames.map(f => [f.frame, f]));
 
+  // 先校验清单里全部 frames 与 overlap.renders 的 preview，避免单节点或接缝邻域外的缺/坏预览漏检
+  for (const f of frames) load(f);
+  const overlapEntries = (Array.isArray(manifest.overlap) ? manifest.overlap : []).map(entry => ({
+    frame: entry.frame,
+    renders: (Array.isArray(entry?.renders) ? entry.renders : []).map(r => ({ ...r, frame: entry.frame, nodeId: nodeIdOf(r) || '(未登记)', backend: backendOf(r) })),
+  }));
+  for (const entry of overlapEntries) {
+    for (const r of entry.renders) load(r, '重叠校准帧的 PNG 预览');
+  }
+
   const seams = seamBoundaries(frames).map(seam => {
     const a = byFrame.get(seam.frame), b = byFrame.get(seam.next);
     const metrics = seamMetrics(load(a), load(b));
     const baseline = neighborBaseline(frames, seam, metricsOf);
     return { ...seam, ...metrics, ...baseline, ...judgeSeam({ ...metrics, ...baseline }, thresholds) };
   });
-  const overlap = (Array.isArray(manifest.overlap) ? manifest.overlap : []).map(entry => {
-    const renders = (Array.isArray(entry?.renders) ? entry.renders : []).map(r => ({ ...r, frame: entry.frame, nodeId: nodeIdOf(r) || '(未登记)', backend: backendOf(r) }));
+  const overlap = overlapEntries.map(entry => {
+    const { renders } = entry;
     const pairs = [];
     for (let i = 1; i < renders.length; i++) {
       const m = seamMetrics(load(renders[i - 1], '重叠校准帧的 PNG 预览'), load(renders[i], '重叠校准帧的 PNG 预览'));
@@ -336,6 +346,7 @@ function finishSeams(ctx, report, { thresholds, source, reportPath, write }) {
   const verdict = evaluateSeamReport(report, thresholds);
   const gaps = Array.isArray(report.missingFrames) ? report.missingFrames : [];
   const errors = Array.isArray(report.errors) ? report.errors : [];
+  report.seams = verdict.seams;
   report.thresholds = verdict.thresholds;
   report.ok = verdict.ok && !gaps.length && !errors.length;
   report.summary = { ...(report.summary ?? {}), frames: report.frames ?? report.summary?.frames ?? null, seams: verdict.checked, seamsFailed: verdict.failures.length,

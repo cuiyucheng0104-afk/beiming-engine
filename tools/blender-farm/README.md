@@ -98,7 +98,7 @@ node tools/blender-farm/cli.mjs plan --from 0 --to 240 --fleet blender-farm.json
 - **Windows**：`powershell -NoProfile -EncodedCommand <Base64>`，脚本本体是 UTF-16LE 的 PowerShell（`$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = UTF8; & '<blender.exe>' --factory-startup -b --python-exit-code 1 --python '<脚本>' -- --start 10 --end 28 --out '<目录>' …; exit $LASTEXITCODE`），避开 SSH → cmd → PowerShell 三层引号与中文编码；返回值里同时给出 `script` 与 `encoded`。
 - **Linux**：`nice -n 15 ionice -c 3 blender --factory-startup -b --python-exit-code 1 --python <脚本> -- --start <帧> --end <帧> --out <目录> …`
 - **macOS**：`nice -n 15 blender …`（没有 `ionice`；`node.ionice: true` 可显式加）。
-- `--scene-script` 以 `.blend` 结尾时用 `-b <文件>`，否则当 `--python` 脚本。帧区间、输出目录与 `--extra-arg` 都在 `--` 之后交给脚本，脚本按 `--out` 写 `f####.exr`，命名由脚本定，清单里按实际文件名登记。
+- `--scene-script` 以 `.blend` 结尾时用 Blender 原生 CLI 渲染参数：`-b <文件> -o <outDir>/frame_###### -s <startFrame> -e <endFrame - 1> [extraArgs] -a`（半开区间 `[startFrame, endFrame)` 转为 Blender 闭区间；`--extra-arg` 里 `--` 之前的渲染选项放在 `-a` 之前，`--` 及后续参数放在 `-a` 之后）；否则当 `--python` 脚本，帧区间、输出目录与 `--extra-arg` 都在 `--` 之后交给脚本。
 
 ## 硬契约：Cycles 异构无闪跳
 
