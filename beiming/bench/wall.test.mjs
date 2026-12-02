@@ -1384,9 +1384,10 @@ test('成片墙可控栏恒显夜间重建总态（含仅超预算红灯），�
   assert.match(wall.fourIndicators.controllability.display, /夜间重建 红灯（超预算）/);
   assert.ok(wall.fourIndicators.controllability.value < 1, '夜跑整体红灯时成片墙可控值不得显示 100%');
 
-  // 2. 拒收含 /srv 绝对路径或未知透传字段的 nightlyRebuild
+  // 2. 拒收含 /srv 绝对路径、非法 policyMode 或未知透传字段的 nightlyRebuild（含已归一化 { value, display, detail } 形态）
   for (const badNightly of [
-    { ...budgetRedBoard.fourIndicators.controllability.nightlyRebuild, reportPath: '/srv/runner/report.json' },
+    { ...budgetRedBoard.fourIndicators.controllability.nightlyRebuild, reportPath: ['', 'srv', 'runner', 'report.json'].join('/') },
+    { ...budgetRedBoard.fourIndicators.controllability.nightlyRebuild, coverage: { ...budgetRedBoard.fourIndicators.controllability.nightlyRebuild.coverage, policyMode: ['', 'srv', 'bad'].join('/') } },
     { ...budgetRedBoard.fourIndicators.controllability.nightlyRebuild, sneakyExtra: 'leak' },
   ]) {
     assert.throws(
@@ -1397,6 +1398,40 @@ test('成片墙可控栏恒显夜间重建总态（含仅超预算红灯），�
       }),
       isBadArg,
     );
+    assert.throws(
+      () => buildFilmWall({
+        date: '2026-12-02',
+        films: [],
+        scoreboard: { fourIndicators: { controllability: { value: 1, display: '100%', detail: { nightlyRebuild: badNightly } } } },
+      }),
+      isBadArg,
+    );
   }
+
+  // 3. 已归一化 { value: 1, display: '100%', detail: { nightlyRebuild: { ok: false, deadlineTriggered: true } } } 绝不得隐藏红灯
+  const normalizedDeadlineWall = buildFilmWall({
+    date: '2026-12-02',
+    films: [],
+    scoreboard: {
+      fourIndicators: {
+        controllability: {
+          value: 1,
+          display: '同机重建 100.0% · 旧作品夜间重建 100.0%',
+          detail: {
+            nightlyRebuild: {
+              ...budgetRedBoard.fourIndicators.controllability.nightlyRebuild,
+              wallMs: 60_000,
+              budgetUtilizationRatio: 0.008333,
+              withinBudget: false,
+              deadlineTriggered: true,
+              ok: false,
+            },
+          },
+        },
+      },
+    },
+  });
+  assert.match(normalizedDeadlineWall.fourIndicators.controllability.display, /夜间重建 红灯（触发截止时间）/);
+  assert.equal(normalizedDeadlineWall.fourIndicators.controllability.value, 0);
 });
 

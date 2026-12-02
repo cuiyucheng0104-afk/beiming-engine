@@ -12,6 +12,10 @@ import { contractError, runCli, usageError } from './session/cli.mjs';
 import { isCalendarDate } from '../cards/status.mjs';
 import { normalizeLedgerEntry, summarizeJobLedger, withFileLock } from '../jobs/ledger.mjs';
 import {
+  NIGHTLY_COVERAGE_MODE_ENUM,
+  NIGHTLY_HASH_ENUM,
+  NIGHTLY_POLICY_ENUM,
+  NIGHTLY_TOL_ENUM,
   hasDuplicateJsonKeys,
   hasLocalPath,
   hasPrivateMarker,
@@ -556,8 +560,11 @@ function tally(input, at) {
   return tallyOf(t.passed, t.total);
 }
 
-const NIGHTLY_HASH_STATUSES = ['pass', 'fail', 'not-run'];
-const NIGHTLY_TOLERANCE_STATUSES = ['pass', 'fail', 'not-applicable', 'not-run'];
+const NIGHTLY_HASH_STATUSES = [...NIGHTLY_HASH_ENUM];
+const NIGHTLY_TOLERANCE_STATUSES = [...NIGHTLY_TOL_ENUM];
+const NIGHTLY_POLICY_MODES = [...NIGHTLY_POLICY_ENUM];
+const NIGHTLY_COVERAGE_MODES = [...NIGHTLY_COVERAGE_MODE_ENUM];
+const NIGHTLY_WORK_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 const NIGHTLY_STATUS_LABEL = Object.freeze(Object.assign(emptyObj(), { pass: '通过', fail: '红灯', 'not-applicable': '不适用', 'not-run': '未跑' }));
 
 /** 校验并归一每日夜间重建结果（接入看板「可控与可复现」栏，100% 向后兼容）。 */
@@ -565,7 +572,7 @@ function readNightlyRebuild(input, at = '/nightlyRebuild') {
   if (input === undefined) return null;
   const n = only(
     obj(input, at),
-    ['ok', 'date', 'recordedAt', 'reportPath', 'coverage', 'hashStatus', 'toleranceStatus', 'wallMs', 'budgetMaxWallSec', 'budgetUtilizationRatio', 'withinBudget'],
+    ['ok', 'date', 'recordedAt', 'reportPath', 'coverage', 'hashStatus', 'toleranceStatus', 'wallMs', 'budgetMaxWallSec', 'budgetUtilizationRatio', 'withinBudget', 'deadlineTriggered'],
     at,
   );
   if (typeof n.ok !== 'boolean') bad(`${at}/ok 必须是布尔值`);
@@ -578,15 +585,24 @@ function readNightlyRebuild(input, at = '/nightlyRebuild') {
   }
   const cov = only(
     obj(n.coverage, `${at}/coverage`),
-    ['totalWorks', 'coveredWorks', 'nextDayWorks', 'passedWorks', 'splitHalfActive', 'policyMode'],
+    ['mode', 'totalWorks', 'coveredWorks', 'nextDayWorks', 'passedWorks', 'splitHalfActive', 'policyMode'],
     `${at}/coverage`,
   );
   const totalWorks = count(cov.totalWorks, `${at}/coverage/totalWorks`);
   const coveredWorks = texts(cov.coveredWorks, `${at}/coverage/coveredWorks`);
   const nextDayWorks = cov.nextDayWorks === undefined ? [] : texts(cov.nextDayWorks, `${at}/coverage/nextDayWorks`);
+  if (!coveredWorks.every((w) => NIGHTLY_WORK_ID_RE.test(w))) bad(`${at}/coverage/coveredWorks 只能包含小写作品标识`);
+  if (!nextDayWorks.every((w) => NIGHTLY_WORK_ID_RE.test(w))) bad(`${at}/coverage/nextDayWorks 只能包含小写作品标识`);
   const passedWorks = count(cov.passedWorks, `${at}/coverage/passedWorks`);
   const splitHalfActive = flag(cov.splitHalfActive, `${at}/coverage/splitHalfActive`);
-  const policyMode = cov.policyMode === undefined ? 'alternate-half-nightly' : text(cov.policyMode, `${at}/coverage/policyMode`);
+  const policyMode = cov.policyMode === undefined
+    ? 'alternate-half-nightly'
+    : oneOf(cov.policyMode, NIGHTLY_POLICY_MODES, `${at}/coverage/policyMode`);
+  const mode = cov.mode === undefined
+    ? (splitHalfActive ? 'split-half' : 'full')
+    : oneOf(cov.mode, NIGHTLY_COVERAGE_MODES, `${at}/coverage/mode`);
+  if (mode === 'split-half' && !splitHalfActive) bad(`${at}/coverage/mode 为 split-half 时 splitHalfActive 必须为 true`, RangeError);
+  if (mode === 'full' && splitHalfActive) bad(`${at}/coverage/mode 为 full 时 splitHalfActive 必须为 false`, RangeError);
   if (passedWorks > coveredWorks.length) bad(`${at}/coverage/passedWorks 不能超过 coveredWorks 数量`, RangeError);
   if (coveredWorks.length + nextDayWorks.length > totalWorks) bad(`${at}/coverage 覆盖集与次日待跑集之和不能超过 totalWorks`, RangeError);
   if (coveredWorks.some((w) => nextDayWorks.includes(w))) bad(`${at}/coverage 覆盖集与次日待跑集不得重叠`, RangeError);
@@ -600,34 +616,39 @@ function readNightlyRebuild(input, at = '/nightlyRebuild') {
   if (Math.abs(budgetUtilizationRatio - expectedRatio) > 1e-3) {
     bad(`${at}/budgetUtilizationRatio 与 wallMs / (budgetMaxWallSec * 1000) 不一致`, RangeError);
   }
-  const expectedWithin = wallMs <= budgetMaxWallSec * 1000;
+  const deadlineTriggered = n.deadlineTriggered === undefined ? false : (typeof n.deadlineTriggered === 'boolean' ? n.deadlineTriggered : bad(`${at}/deadlineTriggered 必须是布尔值`));
+  const expectedWithin = !deadlineTriggered && wallMs <= budgetMaxWallSec * 1000;
   const withinBudget = n.withinBudget === undefined ? expectedWithin : (typeof n.withinBudget === 'boolean' ? n.withinBudget : bad(`${at}/withinBudget 必须是布尔值`));
-  if (withinBudget !== expectedWithin) bad(`${at}/withinBudget 与耗时/预算上限不一致`, RangeError);
+  if (withinBudget !== expectedWithin) bad(`${at}/withinBudget 与耗时/截止状态及预算上限不一致`, RangeError);
   if (
     n.ok === true
     && (
-      totalWorks < 1
+      deadlineTriggered
+      || totalWorks < 1
       || coveredWorks.length < 1
       || passedWorks < coveredWorks.length
       || hashStatus !== 'pass'
       || (toleranceStatus !== 'pass' && toleranceStatus !== 'not-applicable')
       || !withinBudget
+      || (mode === 'full' && (coveredWorks.length !== totalWorks || nextDayWorks.length !== 0))
+      || (mode === 'split-half' && totalWorks > 1 && (nextDayWorks.length === 0 || coveredWorks.length + nextDayWorks.length !== totalWorks))
     )
   ) {
-    bad(`${at}/ok 为 true 但覆盖作品为空或哈希/容差/覆盖/预算状态未通过`, RangeError);
+    bad(`${at}/ok 为 true 但覆盖模式/作品数或哈希/容差/截止/预算状态未通过`, RangeError);
   }
   return {
     ok: n.ok,
     ...(date ? { date } : {}),
     recordedAt,
     reportPath,
-    coverage: { totalWorks, coveredWorks, nextDayWorks, passedWorks, splitHalfActive, policyMode },
+    coverage: { mode, totalWorks, coveredWorks, nextDayWorks, passedWorks, splitHalfActive, policyMode },
     hashStatus,
     toleranceStatus,
     wallMs,
     budgetMaxWallSec,
     budgetUtilizationRatio,
     withinBudget,
+    deadlineTriggered,
   };
 }
 
@@ -1265,6 +1286,9 @@ function checkBoard(board) {
   const b = obj(intake(board, '看板'), '看板');
   if (b.format !== BOARD_FORMAT) bad(`看板的 format 不是 ${BOARD_FORMAT}`);
   day(b.asOf, '看板的 asOf');
+  if (b.standaloneNightlyBoard !== undefined && typeof b.standaloneNightlyBoard !== 'boolean') {
+    bad('看板的 standaloneNightlyBoard 必须是布尔值');
+  }
   if (b.coreFrameShare !== undefined) readCoreFrameShare(b.coreFrameShare, '看板的 coreFrameShare');
   if (b.coreVsCycles !== undefined) readCoreVsCyclesSnapshot(b.coreVsCycles, '看板的 coreVsCycles');
   if (b.fourIndicators?.controllability?.nightlyRebuild !== undefined) {
@@ -1463,10 +1487,10 @@ function page(board) {
     ['旧作品夜间重建', frac(control.rebuild.nightlyLegacy)],
     ...(control.nightlyRebuild
       ? [
-        ['夜间重建总态', control.nightlyRebuild.ok ? '通过' : '红灯'],
+        ['夜间重建总态', control.nightlyRebuild.ok ? '通过' : control.nightlyRebuild.deadlineTriggered ? '红灯（触发截止时间）' : control.nightlyRebuild.withinBudget === false ? '红灯（超预算）' : '红灯'],
         [
           '夜间作品覆盖',
-          `${fmt(control.nightlyRebuild.coverage.passedWorks, 0)} / ${fmt(control.nightlyRebuild.coverage.coveredWorks.length, 0)} 通过（共 ${fmt(control.nightlyRebuild.coverage.totalWorks, 0)} 部${control.nightlyRebuild.coverage.splitHalfActive ? `，轮跑一半，次日待跑 ${control.nightlyRebuild.coverage.nextDayWorks.join('、') || '无'}` : '，全量覆盖'}）`,
+          `${fmt(control.nightlyRebuild.coverage.passedWorks, 0)} / ${fmt(control.nightlyRebuild.coverage.coveredWorks.length, 0)} 通过（登记 ${fmt(control.nightlyRebuild.coverage.totalWorks, 0)} 部${control.nightlyRebuild.coverage.mode === 'split-half' ? `，轮跑一半，次日待跑 ${control.nightlyRebuild.coverage.nextDayWorks.join('、') || '无'}` : control.nightlyRebuild.coverage.mode === 'subset' ? `，指定子集 ${control.nightlyRebuild.coverage.coveredWorks.join('、') || '无'}` : control.nightlyRebuild.coverage.coveredWorks.length === control.nightlyRebuild.coverage.totalWorks ? '，全量覆盖' : '，未全量覆盖'}）`,
         ],
         [
           '夜间哈希 / 容差',

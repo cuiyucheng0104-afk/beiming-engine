@@ -667,7 +667,13 @@ test('conformance-5090.yml：PR 先过轻量 filter，改到帧源且开了 5090
     assert.ok(fs.existsSync(path.join(REPO, entry)), `定时任务入口 ${entry} 必须真实存在`);
   }
   assert.match(jobs.exam, /run:\s*npm ci && node beiming\/bench\/exam\.mjs\b/);
-  assert.match(nightly, /run:\s*npm ci && node tools\/nightly\/rebuild\.mjs\b/);
+  assert.match(jobs.exam, /uses:\s*actions\/upload-artifact@/);
+  assert.match(nightly, /timeout-minutes:\s*130\b/, 'nightly-rebuild 作业超时需为 130 分钟（120 分钟预算 + 10 分钟红灯落盘余量）');
+  assert.match(nightly, /uses:\s*actions\/cache@/, 'nightly-rebuild 需跨夜缓存 .nightly-state 供次日轮跑调度');
+  assert.match(nightly, /save-always:\s*true\b/, 'nightly-rebuild 缓存需开启 save-always 保证预算超限红灯也能落盘供次日切半');
+  assert.match(nightly, /uses:\s*actions\/download-artifact@/, 'nightly-rebuild 需下载上游 exam 考试报告');
+  assert.match(nightly, /node tools\/nightly\/rebuild\.mjs --run-pipeline --published --backend linux-vulkan-5090 --stage-results out\/nightly-stage-results\.json\b/);
+  assert.match(nightly, /--prev-report \.nightly-state\/prev-report\.json/);
   assert.doesNotMatch(text, /hashFiles\(|还没有合入|还没合入|::notice::/, 'conformance-5090.yml 不得保留缺入口假绿跳过回退');
   // 只有一致性任务进显卡队：别的 job 用了 gpu-5090 会挤掉排队中的那个
   assert.equal((text.match(/group: gpu-5090/g) || []).length, 1);

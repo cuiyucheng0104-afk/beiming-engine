@@ -16,12 +16,57 @@ const ALLOWED_STATUSES = new Set(['pass', 'fail', 'error', 'skipped', 'not-run']
 const isPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const round = (v, digits = 6) => Math.round(v * 10 ** digits) / 10 ** digits;
 
-const LOCAL_PATH_RE = /(?:file:\/\/[^\s"'`<>()[\]{}，。；：、]+|(?<![a-z0-9])[a-z]:[\\/][^\s"'`<>()[\]{}，。；：、]*|\\\\[^\\/\s]+[\\/][^\s"'`<>()[\]{}，。；：、]+|~[\\/][^\s"'`<>()[\]{}，。；：、]*|(?<![\p{L}\p{N}_.])(?<!https?:\/)\/(?:Users|home|srv|tmp|var|private|etc|opt|Volumes|mnt|root|usr|proc|dev|bin|sbin|lib|Library|System|Applications)(?:\/[^\s"'`<>()[\]{}，。；：、]*)?)/giu;
+const LOCAL_PATH_RE = /(?:file:\/\/[^\s"'`<>()[\]{}，。；：、]+|(?<![a-z0-9])[a-z]:[\\/][^\s"'`<>()[\]{}，。；：、]*|\\\\[^\\/\s]+[\\/][^\s"'`<>()[\]{}，。；：、]+|~[\\/][^\s"'`<>()[\]{}，。；：、]*|(?<![\p{L}\p{N}_.:/-])\/(?:Users|home|srv|tmp|var|private|etc|opt|data|Volumes|mnt|root|usr|proc|dev|bin|sbin|lib|Library|System|Applications)(?:\/[^\s"'`<>()[\]{}，。；：、]*)?|(?<![\p{L}\p{N}_.:/-])\/[A-Za-z0-9._-]+(?:\/[^\s"'`<>()[\]{}，。；：、]+)+)/giu;
 
-/** 统一脱敏文本中的本机绝对路径（POSIX /Users /home /srv /tmp ...、Windows 盘符、UNC、file://、~/）。 */
+/** 轻量词法扫描：拦截同一 JSON 对象内的重复键（供 --stage-results 在 JSON.parse 前调用）。 */
+export function hasDuplicateJsonKeys(raw) {
+  if (typeof raw !== 'string') return false;
+  const open = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw.charCodeAt(i);
+    if (ch === 123 || ch === 91) open.push(ch === 123 ? new Set() : null);
+    else if (ch === 125 || ch === 93) open.pop();
+    else if (ch === 34) {
+      const start = i;
+      for (i += 1; i < raw.length && raw.charCodeAt(i) !== 34; i += 1) {
+        if (raw.charCodeAt(i) === 92) i += 1;
+      }
+      let next = i + 1;
+      while (next < raw.length && raw.charCodeAt(next) <= 32) next += 1;
+      if (raw.charCodeAt(next) === 58 && open.at(-1)) {
+        const key = JSON.parse(raw.slice(start, i + 1));
+        if (open.at(-1).has(key)) return true;
+        open.at(-1).add(key);
+        i = next;
+      }
+    }
+  }
+  return false;
+}
+
+/** 统一脱敏文本中的任意 POSIX 绝对路径（系统根目录、数据挂载目录与家目录等）、Windows 盘符、UNC、file://、~/（保留 https:// 与仓库相对路径）。 */
 export function redactLocalPaths(value) {
   if (typeof value !== 'string' || !value) return '';
   return value.replace(LOCAL_PATH_RE, '<路径已隐去>');
+}
+
+/** 在 JSON 输出边界递归脱敏报告对象中的全部字符串（避免浏览器错误、作品明细或阶段摘要带出任意本机绝对路径）。 */
+export function redactObjectLocalPaths(value, memo = new WeakMap()) {
+  if (typeof value === 'string') return redactLocalPaths(value);
+  if (value === null || typeof value !== 'object') return value;
+  if (memo.has(value)) return memo.get(value);
+  if (Array.isArray(value)) {
+    const arr = [];
+    memo.set(value, arr);
+    for (const item of value) arr.push(redactObjectLocalPaths(item, memo));
+    return arr;
+  }
+  const out = {};
+  memo.set(value, out);
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = redactObjectLocalPaths(v, memo);
+  }
+  return out;
 }
 
 /** 将文件路径归一化为公开安全的仓库相对 POSIX 路径，杜绝本机绝对路径进入报告或看板。 */
@@ -57,7 +102,14 @@ export function normalizeExternalStageResults(raw) {
   } else if (isPlainObj(raw) && Array.isArray(raw.stages)) {
     entries = raw.stages;
   } else if (isPlainObj(raw)) {
-    entries = Object.entries(raw).map(([id, val]) => (isPlainObj(val) ? { id, ...val } : { id, ok: Boolean(val) }));
+    entries = Object.entries(raw).map(([id, val]) => {
+      if (typeof val === 'boolean') return { id, ok: val };
+      if (isPlainObj(val)) return { id, ...val };
+      throw Object.assign(
+        new TypeError(`阶段 ${id} 的取值必须是布尔值或结果对象，收到 ${typeof val}（禁止将字符串强转为布尔值）`),
+        { code: 'usage.invalid-stage-results', exitCode: 2 },
+      );
+    });
   } else {
     throw Object.assign(new TypeError('stageResults 必须是数组、含 stages 的对象或按阶段 id 索引的对象'), {
       code: 'usage.invalid-stage-results',
@@ -85,13 +137,17 @@ export function normalizeExternalStageResults(raw) {
         { code: 'usage.stage-blocking-override', exitCode: 2 },
       );
     }
+    if (typeof item.status !== 'string' && typeof item.ok !== 'boolean') {
+      throw Object.assign(
+        new TypeError(`阶段 ${item.id} 必须提供布尔值 ok 或合法 status 字段`),
+        { code: 'usage.invalid-stage-results', exitCode: 2 },
+      );
+    }
     const status = typeof item.status === 'string'
       ? item.status
       : item.ok === true
         ? 'pass'
-        : item.ok === false
-          ? 'fail'
-          : 'not-run';
+        : 'fail';
     if (!ALLOWED_STATUSES.has(status)) {
       throw Object.assign(new RangeError(`阶段 ${item.id} 的状态非法：${status}`), {
         code: 'usage.invalid-stage-results',
@@ -274,14 +330,18 @@ export function buildBoardControllabilityPayload({
   const safeWallMs = typeof wallMs === 'number' && Number.isFinite(wallMs) && wallMs >= 0 ? Math.round(wallMs) : 0;
   const maxWallSec = budget?.maxWallSec ?? 7200;
   const utilizationRatio = round(safeWallMs / (maxWallSec * 1000), 6);
-  const withinBudget = !budget?.deadlineExceeded && safeWallMs <= maxWallSec * 1000;
+  const deadlineTriggered = Boolean(budget?.deadlineExceeded);
+  const withinBudget = !deadlineTriggered && safeWallMs <= maxWallSec * 1000;
 
   const totalWorks = published?.counts?.registeredTotal ?? 0;
   const coveredWorks = published?.schedule?.selectedWorks ? [...published.schedule.selectedWorks] : [];
   const nextDayWorks = published?.schedule?.nextDayWorks ? [...published.schedule.nextDayWorks] : [];
   const passedWorks = published?.counts?.passedTotal ?? 0;
   const splitHalfActive = Boolean(published?.schedule?.splitHalfActive);
-  const policyMode = published?.schedule?.policyMode ?? 'alternate-half-nightly';
+  const rawPolicy = published?.schedule?.policyMode ?? 'alternate-half-nightly';
+  const policyMode = ['alternate-half-nightly', 'full-nightly'].includes(rawPolicy) ? rawPolicy : 'alternate-half-nightly';
+  const coverageMode = published?.schedule?.coverageMode
+    ?? (splitHalfActive ? 'split-half' : (totalWorks > 0 && coveredWorks.length < totalWorks ? 'subset' : 'full'));
 
   const probeOk = probe ? Boolean(probe.ok) : null;
   const pubHash = published?.hashStatus ?? 'not-run';
@@ -321,6 +381,7 @@ export function buildBoardControllabilityPayload({
       recordedAt,
       reportPath: sanitizePublicPath(reportPath),
       coverage: {
+        mode: coverageMode,
         totalWorks,
         coveredWorks,
         nextDayWorks,
@@ -334,6 +395,7 @@ export function buildBoardControllabilityPayload({
       budgetMaxWallSec: maxWallSec,
       budgetUtilizationRatio: utilizationRatio,
       withinBudget,
+      deadlineTriggered,
     },
   };
 }

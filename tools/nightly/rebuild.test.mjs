@@ -1111,8 +1111,19 @@ test('rebuild-17 串行阶段硬门回归：禁外部覆盖 blocking、禁重复
   assert.equal(skippedStage.exitCode, 1);
   assert.ok(skippedStage.pipeline.blockingFailedIds.includes('mini-exam'));
 
-  // 4. 非完整流水线入口明确标 mode: 'legacy-probe'
-  const legacyRun = await runNightlyRebuild({
+  // 4. 区分纯探针旧入口（legacy-probe）与显式已发布作品模式（published-rebuild）
+  const pureProbeRun = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(pureProbeRun.ok, true);
+  assert.equal(pureProbeRun.mode, 'legacy-probe');
+  assert.equal(pureProbeRun.published, null);
+
+  const pubRun = await runNightlyRebuild({
     outDir: null,
     frames: 3,
     size: [16, 9],
@@ -1123,8 +1134,10 @@ test('rebuild-17 串行阶段硬门回归：禁外部覆盖 blocking、禁重复
     renderLocked: makeSyntheticRenderer(),
     renderPublishedWork: okPublished,
   });
-  assert.equal(legacyRun.ok, true);
-  assert.equal(legacyRun.mode, 'legacy-probe');
+  assert.equal(pubRun.ok, true);
+  assert.equal(pubRun.mode, 'published-rebuild');
+  assert.equal(pubRun.published.counts.registeredTotal, 3, '--works 子集不得缩小已登记作品总数');
+  assert.equal(pubRun.published.schedule.coverageMode, 'subset');
 
   // 5. 建议 #2：浏览器启动失败退出 3 时保留已完成阶段的真实 pass 状态，仅标红出错阶段
   const browserFailMid = await runNightlyRebuild({
@@ -1312,4 +1325,227 @@ test('rebuild-19 --board-out 无损合并同日完整看板并拒覆跨日完整
   // 4. 建议 #1：--out 保留首尾空格原字符串解析
   const spaced = parseRebuildArgs(['--out', '  out-with-space  ']);
   assert.equal(spaced.outDir, path.resolve('  out-with-space  '));
+});
+
+test('rebuild-20 R2 回归：键控 stageResults 禁强转布尔、重复 JSON 键拦截、run-tests 跳过域判红、探针宿主中止信号贯通', async (t) => {
+  const { evaluateIntegrationTestJson, parseStageResultsJson } = await import(pathToFileURL(REBUILD_CLI).href);
+  const dir = makeTempDir(t);
+  const okPublished = async ({ workBaseline }) => ({
+    hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+    totalFramesRendered: workBaseline.frames.length,
+    env: { ...workBaseline.env },
+  });
+
+  // 1. 按 ID 索引传入字符串 "fail" 或 "skipped" 绝不得 Boolean("fail")===true 放行
+  for (const badVal of ['fail', 'skipped', 1, null]) {
+    const res = await runNightlyRebuild({
+      outDir: null,
+      frames: 3,
+      size: [16, 9],
+      date: '2026-12-02',
+      backend: 'mac-metal',
+      works: ['du'],
+      includePublished: true,
+      stageResults: { 'integration-tests': true, 'mini-exam': badVal },
+      renderLocked: makeSyntheticRenderer(),
+      renderPublishedWork: okPublished,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.exitCode, 2, `stageResults 字符串/非布尔值 ${String(badVal)} 必须 exit 2 拒收`);
+  }
+
+  // 2. 同一 JSON 对象内重复阶段键必须在 JSON.parse 前被拦（直接 exit 2）
+  const dupJsonText = '{"integration-tests":{"ok":true},"mini-exam":{"ok":false},"mini-exam":{"ok":true}}';
+  assert.throws(() => parseStageResultsJson(dupJsonText), /重复键/);
+  const dupFile = path.join(dir, 'dup-stages.json');
+  fs.writeFileSync(dupFile, dupJsonText, 'utf8');
+  const dupCli = spawnSync(
+    process.execPath,
+    [REBUILD_CLI, '--out', path.join(dir, 'out-dup'), '--stage-results', dupFile, '--json'],
+    { cwd: REPO, encoding: 'utf8', timeout: 30_000 },
+  );
+  assert.equal(dupCli.status, 2, `重复键 --stage-results 应退出 2，实际 ${dupCli.status}`);
+  assert.equal(JSON.parse(dupCli.stdout).error?.code, 'usage.duplicate-stage-key');
+
+  // 3. tools/run-tests.mjs --json 存在 skip 域时即使退出码 0 也必须判红
+  const skippedSuitesJson = JSON.stringify({
+    summary: { suites: 2, ran: 1, skippedSuites: 1, pass: 10, fail: 0 },
+    suites: [
+      { id: 'ci', domain: 'ci', status: 'pass', counts: { pass: 10, fail: 0 } },
+      { id: 'render', domain: 'render', status: 'skip', skipReason: '缺少无头浏览器' },
+    ],
+  });
+  const skipVerdict = evaluateIntegrationTestJson(skippedSuitesJson, 0);
+  assert.equal(skipVerdict.ok, false);
+  assert.equal(skipVerdict.code, 'stage.integration-tests.skipped-suites');
+
+  const allPassJson = JSON.stringify({
+    summary: { suites: 2, ran: 2, skippedSuites: 0, pass: 25, fail: 0 },
+    suites: [
+      { id: 'ci', domain: 'ci', status: 'pass', counts: { pass: 10, fail: 0 } },
+      { id: 'env', domain: 'env', status: 'pass', counts: { pass: 15, fail: 0 } },
+    ],
+  });
+  assert.equal(evaluateIntegrationTestJson(allPassJson, 0).ok, true);
+
+  // 4. 探针宿主卡死（startSource / session.render 永不返回）时，AbortSignal/deadlineMs 主动中止并调用 close/stop
+  let stoppedOnAbort = false;
+  let closedOnAbort = false;
+  const hungRender = await runNightlyRebuild({
+    outDir: path.join(dir, 'hung-probe'),
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    maxWallSec: 0.12,
+    includePublished: false,
+    writeMarkdown: true,
+    writeBoardExtra: true,
+    browserOk: true,
+    startSource: async () => ({
+      open: async () => ({
+        render: () => new Promise(() => {}), // 永不 resolve
+        close: async () => { closedOnAbort = true; },
+      }),
+      stop: async () => { stoppedOnAbort = true; },
+    }),
+  });
+  assert.equal(hungRender.ok, false);
+  assert.equal(hungRender.exitCode, 1);
+  assert.equal(hungRender.error?.code, 'nightly.budget-deadline-exceeded');
+  assert.equal(hungRender.budget.deadlineExceeded, true);
+  assert.equal(closedOnAbort || stoppedOnAbort, true, '触发截止时间时应主动关闭卡住的宿主/会话');
+});
+
+test('rebuild-21 R2 回归：packParity 看板防覆盖、发布失败顶层与摘要统一、提前截止红灯进看板/成片墙、--works 子集与全边界路径脱敏', async (t) => {
+  const { buildBoard, renderBoardHtml } = await import(pathToFileURL(path.join(REPO, 'beiming', 'bench', 'board.mjs')).href);
+  const { buildFilmWall } = await import(pathToFileURL(path.join(REPO, 'beiming', 'bench', 'wall.mjs')).href);
+  const dir = makeTempDir(t);
+  const okPublished = async ({ workBaseline }) => ({
+    hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+    totalFramesRendered: workBaseline.frames.length,
+    env: { ...workBaseline.env },
+  });
+
+  // 1. 仅含 packParity 数据的普通看板（无 standaloneNightlyBoard: true）：同日无损保留 packParity 与 history.json，跨日拒覆且双份摘要统一为红
+  const packBoardDir = path.join(dir, 'pack-board');
+  fs.mkdirSync(packBoardDir, { recursive: true });
+  const packBoard = buildBoard({ asOf: '2026-12-02', packParity: { verifiedPacks: 2, ablatedSwitches: 15 } });
+  const origPackHist = `${JSON.stringify(packBoard.history, null, 2)}\n`;
+  fs.writeFileSync(path.join(packBoardDir, 'board.json'), `${JSON.stringify(packBoard, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(path.join(packBoardDir, 'history.json'), origPackHist, 'utf8');
+  fs.writeFileSync(path.join(packBoardDir, 'index.html'), renderBoardHtml(packBoard), 'utf8');
+
+  const sameDayPack = await runNightlyRebuild({
+    outDir: path.join(dir, 'nightly-pack-same'),
+    boardOutDir: packBoardDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(sameDayPack.ok, true, JSON.stringify(sameDayPack.error));
+  assert.equal(sameDayPack.boardPublish.mode, 'in-place-merge');
+  const mergedPack = JSON.parse(fs.readFileSync(path.join(packBoardDir, 'board.json'), 'utf8'));
+  assert.equal(mergedPack.integrationProgress.packParity.verifiedPacks, 2, '不得覆毁 packParity.verifiedPacks');
+  assert.equal(mergedPack.integrationProgress.packParity.ablatedSwitches, 15, '不得覆毁 packParity.ablatedSwitches');
+  assert.equal(fs.readFileSync(path.join(packBoardDir, 'history.json'), 'utf8'), origPackHist, '同日合并不得覆写 history.json');
+
+  // 跨日拒覆 -> 顶层 ok=false 且嵌入 boardControllability 与独立 board-controllability.json 同步为 ok=false
+  const crossNightlyDir = path.join(dir, 'nightly-pack-cross');
+  const crossDayPack = await runNightlyRebuild({
+    outDir: crossNightlyDir,
+    boardOutDir: packBoardDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-03',
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(crossDayPack.ok, false);
+  assert.equal(crossDayPack.exitCode, 1);
+  assert.equal(crossDayPack.boardControllability.nightlyRebuild.ok, false, '发布失败时嵌入摘要必须与顶层同为红');
+  const standaloneSummary = JSON.parse(fs.readFileSync(path.join(crossNightlyDir, 'board-controllability.json'), 'utf8'));
+  assert.equal(standaloneSummary.nightlyRebuild.ok, false, '发布失败时独立摘要必须与顶层同为红');
+  // 并且 board.mjs --nightly-report 能无阻滞导入这份统一红灯报告
+  const boardCli = path.join(REPO, 'beiming', 'bench', 'board.mjs');
+  const rRedImport = spawnSync(
+    process.execPath,
+    [boardCli, 'build', '--as-of', '2026-12-03', '--out-dir', path.join(dir, 'board-from-red'), '--nightly-report', path.join(crossNightlyDir, 'report.json')],
+    { encoding: 'utf8', timeout: 30_000 },
+  );
+  assert.equal(rRedImport.status, 0, `统一红灯报告应能导入看板，实际 ${rRedImport.status}: ${rRedImport.stderr}`);
+
+  // 2. 提前截止触发红灯（deadlineTriggered=true, withinBudget=false, 实测耗时仍小于名义上限）必须能进入看板与成片墙
+  const earlyDeadlineDir = path.join(dir, 'nightly-early-deadline');
+  const earlyRes = await runNightlyRebuild({
+    outDir: earlyDeadlineDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    maxWallSec: 0.08,
+    splitHalf: false,
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: async ({ workBaseline }) => {
+      await new Promise((r) => setTimeout(r, 95));
+      return {
+        hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+        totalFramesRendered: workBaseline.frames.length,
+        env: { ...workBaseline.env },
+      };
+    },
+  });
+  assert.equal(earlyRes.ok, false);
+  assert.equal(earlyRes.boardControllability.nightlyRebuild.deadlineTriggered, true);
+  assert.equal(earlyRes.boardControllability.nightlyRebuild.withinBudget, false);
+  // 构造一个实测 wallMs < budgetMaxWallSec*1000 但 deadlineTriggered=true 的典型提前截止快照，确认 board 与 wall 均正常接收
+  const earlyBoardPayload = {
+    ...earlyRes.boardControllability.nightlyRebuild,
+    wallMs: 60,
+    budgetMaxWallSec: 1,
+    budgetUtilizationRatio: 0.06,
+    withinBudget: false,
+    deadlineTriggered: true,
+    ok: false,
+  };
+  const earlyBoard = buildBoard({ asOf: '2026-12-02', nightlyRebuild: earlyBoardPayload });
+  assert.match(renderBoardHtml(earlyBoard), /红灯（触发截止时间）/);
+  const earlyWall = buildFilmWall({ date: '2026-12-02', films: [], scoreboard: earlyBoard });
+  assert.match(earlyWall.fourIndicators.controllability.display, /红灯（触发截止时间）/);
+  assert.ok(earlyWall.fourIndicators.controllability.value < 1);
+
+  // 3. 递归输出边界脱敏：/data/... 与 /opt/... 在阶段摘要与作品浏览器报错中均被脱敏，JSON/Markdown 均零泄露
+  const leakDir = path.join(dir, 'nightly-boundary-redact');
+  const dataPath = ['', 'data', 'builds', 'runner.log'].join('/');
+  const optPath = ['', 'opt', 'chrome', 'headless-shell'].join('/');
+  const leakRes = await runNightlyRebuild({
+    outDir: leakDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    works: ['du'],
+    includePublished: true,
+    stageResults: [
+      { id: 'integration-tests', ok: true, summary: `产物在 ${dataPath}` },
+      { id: 'mini-exam', ok: true, summary: '通过' },
+    ],
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: async () => {
+      throw new Error(`browserType.launch: Executable doesn't exist at ${optPath}`);
+    },
+  });
+  assert.equal(leakRes.exitCode, 3);
+  const rawJson = fs.readFileSync(path.join(leakDir, 'report.json'), 'utf8');
+  const rawMd = fs.readFileSync(path.join(leakDir, 'report.md'), 'utf8');
+  assert.equal(rawJson.includes(dataPath), false, 'report.json 不得泄露 /data/... 路径');
+  assert.equal(rawJson.includes(optPath), false, 'report.json 作品错误明细不得泄露 /opt/... 路径');
+  assert.equal(rawMd.includes(dataPath), false, 'report.md 不得泄露 /data/... 路径');
+  assert.equal(rawMd.includes(optPath), false, 'report.md 不得泄露 /opt/... 路径');
 });

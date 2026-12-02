@@ -50,9 +50,11 @@ export const DEFAULT_BASELINES_FILE = path.join(
   'baselines',
   'published-baselines.json',
 );
-export const REGISTERED_PUBLISHED_WORKS = Object.freeze(['beiming-10s', 'chendu', 'du']);
+const locksBootstrap = await loadRepoModule('beiming', 'sources', 'legacy-page', 'locks.mjs');
+export const REGISTERED_PUBLISHED_WORKS = locksBootstrap.PUBLISHED_WORKS;
 export const DEFAULT_NIGHTLY_MAX_WALL_SEC = 7200;
 export const DEFAULT_SPLIT_HALF_MODE = 'alternate-half-nightly';
+const ALLOWED_POLICY_MODES = new Set(['alternate-half-nightly', 'full-nightly']);
 
 /** 标定跨后端容差阈值的独立安全上下界（防空阈值或极端放宽阈值导致假绿）。 */
 export const TOLERANCE_THRESHOLD_BOUNDS = Object.freeze({
@@ -76,6 +78,50 @@ function makeDeadlineError(where) {
   return Object.assign(new Error(`夜间重建触达预算截止时间，已在 ${where} 主动中断以便落盘红灯报告`), {
     code: 'nightly.budget-deadline-exceeded',
     isDeadlineError: true,
+  });
+}
+
+function raceDeadline(promise, { deadlineMs, signal, where, onAbort } = {}) {
+  if (isPastDeadline(deadlineMs, signal)) {
+    try { onAbort?.(); } catch { /* ignore */ }
+    promise.catch(() => {});
+    return Promise.reject(makeDeadlineError(where));
+  }
+  const hasDeadline = typeof deadlineMs === 'number' && Number.isFinite(deadlineMs);
+  if (!hasDeadline && !signal) return promise;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const cleanup = () => {
+      if (timer !== null) { clearTimeout(timer); timer = null; }
+      if (signal) signal.removeEventListener('abort', onTrigger);
+    };
+    const onTrigger = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try { onAbort?.(); } catch { /* ignore */ }
+      reject(makeDeadlineError(where));
+    };
+    if (signal) signal.addEventListener('abort', onTrigger, { once: true });
+    if (hasDeadline) {
+      timer = setTimeout(onTrigger, Math.max(1, deadlineMs - Date.now()));
+      if (typeof timer.unref === 'function') timer.unref();
+    }
+    promise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
   });
 }
 
@@ -265,10 +311,12 @@ export function planNightlyWorkSchedule({
     });
   }
   const triggerAboveSec = maxWallSec ?? policyCfg.triggerAboveSec ?? resolvedMaxWallSec;
-  const policyMode = typeof policyCfg.mode === 'string' && policyCfg.mode ? policyCfg.mode : DEFAULT_SPLIT_HALF_MODE;
+  const rawPolicyMode = typeof policyCfg.mode === 'string' && policyCfg.mode ? policyCfg.mode : DEFAULT_SPLIT_HALF_MODE;
+  const policyMode = ALLOWED_POLICY_MODES.has(rawPolicyMode) ? rawPolicyMode : DEFAULT_SPLIT_HALF_MODE;
 
   const registeredWorks = Object.keys(baselines.works);
   let candidateWorks = registeredWorks;
+  let isSubsetFilter = false;
   if (Array.isArray(worksFilter) && worksFilter.length > 0) {
     const unknown = worksFilter.filter((w) => !registeredWorks.includes(w));
     if (unknown.length > 0) {
@@ -278,6 +326,7 @@ export function planNightlyWorkSchedule({
       );
     }
     candidateWorks = [...new Set(worksFilter)];
+    isSubsetFilter = candidateWorks.length < registeredWorks.length;
   }
 
   const perWorkBudget = isPlainObj(budgetCfg.works) ? budgetCfg.works : {};
@@ -342,10 +391,15 @@ export function planNightlyWorkSchedule({
     ? round(selectedWorks.reduce((sum, id) => sum + estimateFor(id), 0), 2)
     : resolvedEstimatedFullWallSec;
 
+  const coverageMode = isSubsetFilter
+    ? 'subset'
+    : (splitHalfActive && candidateWorks.length > 1 ? 'split-half' : 'full');
+
   return {
     date,
     dayParity,
     policyMode,
+    coverageMode,
     maxWallSec: resolvedMaxWallSec,
     triggerAboveSec,
     estimatedFullWallSec: resolvedEstimatedFullWallSec,
@@ -353,12 +407,13 @@ export function planNightlyWorkSchedule({
     estimatedUtilizationRatio: round(resolvedEstimatedFullWallSec / resolvedMaxWallSec, 4),
     previousActualWallSec: typeof previousActualWallSec === 'number' && Number.isFinite(previousActualWallSec) ? round(previousActualWallSec, 3) : null,
     previousReportSource: previousReportSource ?? null,
-    splitHalfActive,
+    splitHalfActive: coverageMode === 'split-half',
     splitHalfReason,
-    allWorks: candidateWorks,
+    registeredWorks,
+    allWorks: registeredWorks,
     selectedWorks,
     nextDayWorks,
-    coverageRatio: candidateWorks.length > 0 ? round(selectedWorks.length / candidateWorks.length, 4) : 0,
+    coverageRatio: registeredWorks.length > 0 ? round(selectedWorks.length / registeredWorks.length, 4) : 0,
   };
 }
 
@@ -712,30 +767,30 @@ export async function verifyPublishedWork(workId, {
 
   const runPass = async (pass) => {
     if (isPastDeadline(deadlineMs, signal)) throw makeDeadlineError(`作品 ${workId} 第 ${pass} 遍渲染前`);
-    if (typeof renderWork === 'function') {
-      return renderWork({
-        workId,
-        workBaseline,
-        backendProfile,
-        mode,
-        tier,
-        pass,
-        expectedFrames,
-        deadlineMs,
-        signal,
-      });
-    }
-    return defaultRenderPublishedWork({
-      workId,
-      workBaseline,
-      mode,
-      tier,
-      repoRoot,
-      driver,
-      keepRgb: needLiveReference && pass === 1,
-      deadlineMs,
-      signal,
-    });
+    const workPromise = typeof renderWork === 'function'
+      ? Promise.resolve().then(() => renderWork({
+          workId,
+          workBaseline,
+          backendProfile,
+          mode,
+          tier,
+          pass,
+          expectedFrames,
+          deadlineMs,
+          signal,
+        }))
+      : defaultRenderPublishedWork({
+          workId,
+          workBaseline,
+          mode,
+          tier,
+          repoRoot,
+          driver,
+          keepRgb: needLiveReference && pass === 1,
+          deadlineMs,
+          signal,
+        });
+    return raceDeadline(workPromise, { deadlineMs, signal, where: `作品 ${workId} 第 ${pass} 遍` });
   };
 
   let pass1;
@@ -1094,7 +1149,7 @@ export async function runPublishedWorksRebuild({
       recommendSplitHalfNextNight: !withinBudget || schedule.estimatedFullWallSec > schedule.triggerAboveSec,
     },
     counts: {
-      registeredTotal: schedule.allWorks.length,
+      registeredTotal: schedule.registeredWorks.length,
       selectedTotal: schedule.selectedWorks.length,
       executedTotal: workResults.length,
       passedTotal: passedWorks.length,

@@ -26,17 +26,20 @@ export function isSafeRepoRelativePath(value) {
   return true;
 }
 
-const NIGHTLY_HASH_ENUM = new Set(['pass', 'fail', 'not-run']);
-const NIGHTLY_TOL_ENUM = new Set(['pass', 'fail', 'not-applicable', 'not-run']);
+export const NIGHTLY_HASH_ENUM = new Set(['pass', 'fail', 'not-run']);
+export const NIGHTLY_TOL_ENUM = new Set(['pass', 'fail', 'not-applicable', 'not-run']);
+export const NIGHTLY_POLICY_ENUM = new Set(['alternate-half-nightly', 'full-nightly']);
+export const NIGHTLY_COVERAGE_MODE_ENUM = new Set(['full', 'split-half', 'subset']);
+const WORK_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 const NIGHTLY_ALLOWED_KEYS = new Set([
   'ok', 'date', 'recordedAt', 'reportPath', 'coverage', 'hashStatus', 'toleranceStatus',
-  'wallMs', 'budgetMaxWallSec', 'budgetUtilizationRatio', 'withinBudget',
+  'wallMs', 'budgetMaxWallSec', 'budgetUtilizationRatio', 'withinBudget', 'deadlineTriggered',
 ]);
 const NIGHTLY_COVERAGE_KEYS = new Set([
-  'totalWorks', 'coveredWorks', 'nextDayWorks', 'passedWorks', 'splitHalfActive', 'policyMode',
+  'mode', 'totalWorks', 'coveredWorks', 'nextDayWorks', 'passedWorks', 'splitHalfActive', 'policyMode',
 ]);
 
-/** 严格白名单清洗 nightlyRebuild 摘要（供看板与成片墙共用，不原样透传未校验字段或本机路径）。 */
+/** 严格白名单清洗 nightlyRebuild 摘要（供看板与成片墙两种输入形态共用，不原样透传未校验字段或本机路径）。 */
 export function sanitizeNightlyRebuildDetail(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   if (!Object.keys(raw).every((k) => NIGHTLY_ALLOWED_KEYS.has(k))) return null;
@@ -49,7 +52,9 @@ export function sanitizeNightlyRebuildDetail(raw) {
   const expectedRatio = raw.wallMs / (raw.budgetMaxWallSec * 1000);
   const budgetUtilizationRatio = raw.budgetUtilizationRatio === undefined ? Math.round(expectedRatio * 1e6) / 1e6 : raw.budgetUtilizationRatio;
   if (typeof budgetUtilizationRatio !== 'number' || !Number.isFinite(budgetUtilizationRatio) || budgetUtilizationRatio < 0 || Math.abs(budgetUtilizationRatio - expectedRatio) > 1e-3) return null;
-  const expectedWithin = raw.wallMs <= raw.budgetMaxWallSec * 1000;
+  const deadlineTriggered = raw.deadlineTriggered === undefined ? false : raw.deadlineTriggered;
+  if (typeof deadlineTriggered !== 'boolean') return null;
+  const expectedWithin = !deadlineTriggered && raw.wallMs <= raw.budgetMaxWallSec * 1000;
   const withinBudget = raw.withinBudget === undefined ? expectedWithin : raw.withinBudget;
   if (typeof withinBudget !== 'boolean' || withinBudget !== expectedWithin) return null;
   const cov = raw.coverage;
@@ -57,24 +62,34 @@ export function sanitizeNightlyRebuildDetail(raw) {
   if (!Object.keys(cov).every((k) => NIGHTLY_COVERAGE_KEYS.has(k))) return null;
   if (!Number.isSafeInteger(cov.totalWorks) || cov.totalWorks < 0) return null;
   if (!Number.isSafeInteger(cov.passedWorks) || cov.passedWorks < 0) return null;
-  if (!Array.isArray(cov.coveredWorks) || !cov.coveredWorks.every((w) => typeof w === 'string' && w && !hasLocalPath(w) && !hasPrivateMarker(w))) return null;
+  if (!Array.isArray(cov.coveredWorks) || !cov.coveredWorks.every((w) => typeof w === 'string' && WORK_ID_RE.test(w))) return null;
   const nextDayWorks = cov.nextDayWorks === undefined ? [] : cov.nextDayWorks;
-  if (!Array.isArray(nextDayWorks) || !nextDayWorks.every((w) => typeof w === 'string' && w && !hasLocalPath(w) && !hasPrivateMarker(w))) return null;
+  if (!Array.isArray(nextDayWorks) || !nextDayWorks.every((w) => typeof w === 'string' && WORK_ID_RE.test(w))) return null;
+  if (new Set(cov.coveredWorks).size !== cov.coveredWorks.length || new Set(nextDayWorks).size !== nextDayWorks.length) return null;
   if (cov.passedWorks > cov.coveredWorks.length || cov.coveredWorks.length + nextDayWorks.length > cov.totalWorks) return null;
   if (cov.coveredWorks.some((w) => nextDayWorks.includes(w))) return null;
   const splitHalfActive = cov.splitHalfActive === undefined ? false : cov.splitHalfActive;
   if (typeof splitHalfActive !== 'boolean') return null;
   const policyMode = cov.policyMode === undefined ? 'alternate-half-nightly' : cov.policyMode;
-  if (typeof policyMode !== 'string' || !policyMode || hasLocalPath(policyMode) || hasPrivateMarker(policyMode)) return null;
-  if (raw.ok === true && (cov.totalWorks < 1 || cov.coveredWorks.length < 1 || cov.passedWorks < cov.coveredWorks.length || raw.hashStatus !== 'pass' || (raw.toleranceStatus !== 'pass' && raw.toleranceStatus !== 'not-applicable') || !withinBudget)) {
-    return null;
+  if (typeof policyMode !== 'string' || !NIGHTLY_POLICY_ENUM.has(policyMode)) return null;
+  const mode = cov.mode === undefined ? (splitHalfActive ? 'split-half' : 'full') : cov.mode;
+  if (typeof mode !== 'string' || !NIGHTLY_COVERAGE_MODE_ENUM.has(mode)) return null;
+  if (mode === 'split-half' && !splitHalfActive) return null;
+  if (mode === 'full' && splitHalfActive) return null;
+  if (raw.ok === true) {
+    if (deadlineTriggered || !withinBudget) return null;
+    if (cov.totalWorks < 1 || cov.coveredWorks.length < 1 || cov.passedWorks < cov.coveredWorks.length) return null;
+    if (raw.hashStatus !== 'pass' || (raw.toleranceStatus !== 'pass' && raw.toleranceStatus !== 'not-applicable')) return null;
+    if (mode === 'full' && (cov.coveredWorks.length !== cov.totalWorks || nextDayWorks.length !== 0)) return null;
+    if (mode === 'split-half' && cov.totalWorks > 1 && (nextDayWorks.length === 0 || cov.coveredWorks.length + nextDayWorks.length !== cov.totalWorks)) return null;
   }
-  const out = {
+  return {
     ok: raw.ok,
     ...(typeof raw.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.date) ? { date: raw.date } : {}),
     recordedAt: raw.recordedAt,
     reportPath: raw.reportPath,
     coverage: {
+      mode,
       totalWorks: cov.totalWorks,
       coveredWorks: [...cov.coveredWorks],
       nextDayWorks: [...nextDayWorks],
@@ -88,8 +103,8 @@ export function sanitizeNightlyRebuildDetail(raw) {
     budgetMaxWallSec: raw.budgetMaxWallSec,
     budgetUtilizationRatio,
     withinBudget,
+    deadlineTriggered,
   };
-  return out;
 }
 
 export function hasDuplicateJsonKeys(raw) {

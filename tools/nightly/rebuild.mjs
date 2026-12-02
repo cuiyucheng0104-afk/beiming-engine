@@ -30,8 +30,10 @@ import {
   buildBoardControllabilityPayload,
   buildSerialPipelineReport,
   collectBlockingAlerts,
+  hasDuplicateJsonKeys,
   normalizeExternalStageResults,
   redactLocalPaths,
+  redactObjectLocalPaths,
   renderNightlyMarkdownReport,
   sanitizePublicPath,
 } from './report.mjs';
@@ -53,6 +55,7 @@ const HELP = `北冥夜间加锁重建与串行流水线核验入口
   --no-split-half               强制禁用轮跑一半（即使预估耗时超 2 小时）
   --max-wall-sec <秒>           覆盖夜间预算上限（正数，默认读取基线 nightlyBudget.maxWallSec=7200）
   --prev-report <文件>          指定上一次夜间报告或 controllability.jsonl，读取实测耗时驱动次日轮跑调度
+  --published                   显式开启已发布作品基线/容差重建（无参旧入口默认仅跑探针 legacy-probe）
   --published-mode <模式>       已发布作品渲染范围：keyframes（默认，关键帧）| full（全量帧）
   --published-2x                已发布作品强制执行同机 2 遍独立渲染逐字节一致校验
   --backend <口径>              后端口径：auto（默认）| mac-metal | linux-vulkan-5090
@@ -330,6 +333,50 @@ function makeDeadlineError(where) {
   });
 }
 
+function raceWithDeadline(promise, { deadlineMs, signal, where, onAbort } = {}) {
+  if (isPastDeadline(deadlineMs, signal)) {
+    try { onAbort?.(); } catch { /* ignore */ }
+    promise.catch(() => {});
+    return Promise.reject(makeDeadlineError(where));
+  }
+  const hasDeadline = typeof deadlineMs === 'number' && Number.isFinite(deadlineMs);
+  if (!hasDeadline && !signal) return promise;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const cleanup = () => {
+      if (timer !== null) { clearTimeout(timer); timer = null; }
+      if (signal) signal.removeEventListener('abort', onTrigger);
+    };
+    const onTrigger = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try { onAbort?.(); } catch { /* ignore */ }
+      reject(makeDeadlineError(where));
+    };
+    if (signal) signal.addEventListener('abort', onTrigger, { once: true });
+    if (hasDeadline) {
+      timer = setTimeout(onTrigger, Math.max(1, deadlineMs - Date.now()));
+      if (typeof timer.unref === 'function') timer.unref();
+    }
+    promise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
 async function renderFilmOnPageHost({ source, film, lock, filmDir, shotInput, deadlineMs, signal }) {
   if (isPastDeadline(deadlineMs, signal)) throw makeDeadlineError('探针样片开渲前');
   if (source?.caps?.id) {
@@ -353,16 +400,35 @@ async function renderFilmOnPageHost({ source, film, lock, filmDir, shotInput, de
     for (const shot of film.shots) {
       if (isPastDeadline(deadlineMs, signal)) throw makeDeadlineError(`探针样片镜头 ${shot.id}`);
       const shotWorkspace = path.join(workspace, shot.id);
-      const session = await source.open(shotInput(film, shot.id), {
+      const openPromise = Promise.resolve().then(() => source.open(shotInput(film, shot.id), {
         lock,
         tier: 'final',
         workspace: shotWorkspace,
         filmDir,
+        ...(signal ? { signal } : {}),
+      }));
+      const session = await raceWithDeadline(openPromise, {
+        deadlineMs,
+        signal,
+        where: `探针样片打开镜头 ${shot.id}`,
+        onAbort: () => {
+          openPromise.then((s) => s?.close?.()).catch(() => {});
+          Promise.resolve(source.stop?.()).catch(() => {});
+        },
       });
       try {
         for (let f = shot.in; f < shot.out; f++) {
           if (isPastDeadline(deadlineMs, signal)) throw makeDeadlineError(`探针样片镜头 ${shot.id} 第 ${f} 帧`);
-          const rendered = await session.render(f - shot.in, {}, ['color']);
+          const renderPromise = Promise.resolve().then(() => session.render(f - shot.in, {}, ['color']));
+          const rendered = await raceWithDeadline(renderPromise, {
+            deadlineMs,
+            signal,
+            where: `探针样片渲染镜头 ${shot.id} 第 ${f} 帧`,
+            onAbort: () => {
+              Promise.resolve(session.close?.()).catch(() => {});
+              Promise.resolve(source.stop?.()).catch(() => {});
+            },
+          });
           const { color } = rendered.layers;
           const bytes = await fs.promises.readFile(path.join(shotWorkspace, color.file));
           const floatColor = new Float32Array(
@@ -503,6 +569,92 @@ export function readPreviousNightlyTiming({ prevReportFile = null, prevReport = 
   return null;
 }
 
+/** 解析 --stage-results 原文（先拦同一 JSON 对象内重复键，防后项静默覆盖前项失败）。 */
+export function parseStageResultsJson(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw Object.assign(new Error('--stage-results 文件为空'), { code: 'usage.invalid-stage-results', exitCode: 2 });
+  }
+  if (hasDuplicateJsonKeys(raw)) {
+    throw Object.assign(new Error('--stage-results JSON 含有重复键（禁止后项覆盖前项阶段状态）'), {
+      code: 'usage.duplicate-stage-key',
+      exitCode: 2,
+    });
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    throw Object.assign(new Error(`--stage-results 不是合法 JSON（${e.name}）`), {
+      code: 'usage.invalid-stage-results',
+      exitCode: 2,
+    });
+  }
+}
+
+/** 核验 tools/run-tests.mjs --json 输出：除退出码外，同时核对必跑测试域无 fail / timeout / env / 意外 skip。 */
+export function evaluateIntegrationTestJson(rawStdout, exitCode, { allowedSkippedDomains = [] } = {}) {
+  const allowed = new Set(allowedSkippedDomains);
+  let doc;
+  try {
+    doc = JSON.parse(String(rawStdout ?? ''));
+  } catch {
+    return {
+      ok: false,
+      code: 'stage.integration-tests.invalid-json',
+      message: `tools/run-tests.mjs --json 输出不是合法 JSON（exit ${exitCode ?? 'error'}）`,
+    };
+  }
+  const suites = Array.isArray(doc?.suites) ? doc.suites : null;
+  if (!suites || suites.length === 0) {
+    return {
+      ok: false,
+      code: 'stage.integration-tests.empty-suites',
+      message: '全量集成测试报告缺少有效 suites 列表或 0 组测试',
+    };
+  }
+  const badSuites = [];
+  const unexpectedSkipped = [];
+  for (const s of suites) {
+    const id = String(s?.id ?? s?.domain ?? 'unknown');
+    const domain = String(s?.domain ?? id);
+    if (s?.status === 'skip') {
+      if (!allowed.has(domain) && !allowed.has(id)) {
+        unexpectedSkipped.push(`${id}${s.skipReason ? `(${redactLocalPaths(String(s.skipReason))})` : ''}`);
+      }
+      continue;
+    }
+    if (s?.status !== 'pass' || (s?.counts?.fail ?? 0) > 0) {
+      badSuites.push(`${id}[${s?.status ?? 'unknown'}]`);
+    }
+  }
+  const ranCount = doc?.summary?.ran ?? suites.filter((s) => s?.status === 'pass').length;
+  if (exitCode !== 0 || badSuites.length > 0) {
+    return {
+      ok: false,
+      code: 'stage.integration-tests.failed',
+      message: `全量集成测试存在失败域（exit ${exitCode}）：${badSuites.join('、') || '非零退出'}`,
+    };
+  }
+  if (unexpectedSkipped.length > 0) {
+    return {
+      ok: false,
+      code: 'stage.integration-tests.skipped-suites',
+      message: `全量集成测试存在未允许跳过的测试域（禁止跳过当绿灯）：${unexpectedSkipped.join('、')}`,
+    };
+  }
+  if (!(ranCount > 0)) {
+    return {
+      ok: false,
+      code: 'stage.integration-tests.zero-ran',
+      message: '全量集成测试实际运行测试组数为 0',
+    };
+  }
+  return {
+    ok: true,
+    code: null,
+    message: `全量集成测试通过（${ranCount}/${suites.length} 组，${doc?.summary?.pass ?? 0} 项通过，0 意外跳过）`,
+  };
+}
+
 async function runSerialCommandStage(stageId, { stageRunners, repoRoot, deadlineMs, signal }) {
   const t0 = Date.now();
   if (isPastDeadline(deadlineMs, signal)) {
@@ -519,7 +671,10 @@ async function runSerialCommandStage(stageId, { stageRunners, repoRoot, deadline
   }
   if (typeof stageRunners?.[stageId] === 'function') {
     try {
-      const res = await stageRunners[stageId]({ deadlineMs, signal });
+      const res = await raceWithDeadline(
+        Promise.resolve().then(() => stageRunners[stageId]({ deadlineMs, signal })),
+        { deadlineMs, signal, where: `串行阶段 ${stageId}` },
+      );
       const ok = Boolean(res?.ok);
       const status = res?.status ?? (ok ? 'pass' : 'fail');
       return {
@@ -563,55 +718,65 @@ async function runSerialCommandStage(stageId, { stageRunners, repoRoot, deadline
     maxBuffer: 32 * 1024 * 1024,
   });
   const timedOut = r.error?.code === 'ETIMEDOUT' || isPastDeadline(deadlineMs, signal);
-  const ok = !r.error && !timedOut && r.status === 0;
   const wallMs = Date.now() - t0;
+  if (timedOut) {
+    return {
+      id: stageId,
+      status: 'fail',
+      ok: false,
+      wallMs,
+      command: displayCmd,
+      summary: `串行阶段 ${stageId} 触达夜间预算截止时间已终止`,
+      error: { code: 'nightly.budget-deadline-exceeded', message: `命令 ${displayCmd} 触达预算截止时间` },
+      isDeadlineError: true,
+    };
+  }
+  if (r.error) {
+    return {
+      id: stageId,
+      status: 'error',
+      ok: false,
+      wallMs,
+      command: displayCmd,
+      summary: `串行执行出错（${redactLocalPaths(r.error.message)}）`,
+      error: { code: `stage.${stageId}.error`, message: redactLocalPaths(r.error.message) },
+      isDeadlineError: false,
+    };
+  }
+  if (stageId === 'integration-tests') {
+    const verdict = evaluateIntegrationTestJson(r.stdout, r.status);
+    return {
+      id: stageId,
+      status: verdict.ok ? 'pass' : 'fail',
+      ok: verdict.ok,
+      wallMs,
+      command: displayCmd,
+      summary: verdict.message,
+      error: verdict.ok ? null : { code: verdict.code, message: verdict.message },
+      isDeadlineError: false,
+    };
+  }
+  const ok = r.status === 0;
   return {
     id: stageId,
-    status: timedOut ? 'fail' : r.error ? 'error' : ok ? 'pass' : 'fail',
+    status: ok ? 'pass' : 'fail',
     ok,
     wallMs,
     command: displayCmd,
     summary: ok
       ? `串行执行通过（${(wallMs / 1000).toFixed(2)}s）`
-      : timedOut
-        ? `串行阶段 ${stageId} 触达夜间预算截止时间已终止`
-        : `串行执行失败（exit ${r.status ?? 'error'}）`,
+      : `串行执行失败（exit ${r.status ?? 'error'}）`,
     error: ok
       ? null
-      : {
-          code: timedOut ? 'nightly.budget-deadline-exceeded' : `stage.${stageId}.failed`,
-          message: timedOut
-            ? `命令 ${displayCmd} 触达预算截止时间`
-            : r.error
-              ? redactLocalPaths(r.error.message)
-              : `命令 ${displayCmd} 返回非零退出码 ${r.status}`,
-        },
-    isDeadlineError: timedOut,
+      : { code: `stage.${stageId}.failed`, message: `命令 ${displayCmd} 返回非零退出码 ${r.status}` },
+    isDeadlineError: false,
   };
 }
 
-/** 判断已有看板快照是否包含非纯夜跑的完整业务数据（考题/卡/成绩/账本/先验/核心对 Cycles 等）。 */
-function isRichFullBoardSnapshot(board) {
-  if (!isPlainObj(board)) return false;
-  return Boolean(
-    (Array.isArray(board.matrix?.rows) && board.matrix.rows.length > 0)
-    || (board.matrix?.scoredCells ?? 0) > 0
-    || (board.integrationProgress?.cards?.total ?? 0) > 0
-    || (board.fourIndicators?.unattended?.total ?? 0) > 0
-    || (board.fourIndicators?.speedAndCost?.totals?.count ?? 0) > 0
-    || (board.integrationProgress?.priorsVerified?.detailCount ?? 0) > 0
-    || (board.coreVsCycles?.overall?.sceneCount ?? 0) > 0
-    || board.scoreboardMetric !== undefined
-    || board.fourIndicators?.ceiling?.parityHeadroom !== null
-    || board.fourIndicators?.ceiling?.blindPick !== null,
-  );
-}
-
 /**
- * 将夜间重建结果发布到看板目录：
- * - 若目标目录尚无完整看板（独立夜跑看板目录），正常产出 board.json / history.json / index.html；
- * - 若目标目录已有同日完整看板，仅无损原地合并 fourIndicators.controllability（保留全部考题/卡/成绩/历史行，绝不抹除）；
- * - 若目标目录已有跨日完整看板，明确拒绝覆盖（退出 1，提示使用独立目录或 board.mjs build --nightly-report）。
+ * 将夜间重建结果发布到看板目录（阻断 #4：仅凭显式 standaloneNightlyBoard: true 判定独立夜跑看板）：
+ * - 若目标目录无 board.json 或已有 board.json 显式标注 standaloneNightlyBoard: true，则构建并更新独立夜跑看板；
+ * - 其余任意合法看板（含仅有 packParity 等任意业务数据的看板）：同日仅无损原地合并 fourIndicators.controllability（绝不改动 history.json 或其它业务数据），跨日直接拒覆。
  */
 async function publishNightlyToBoardDir(boardOutDir, { date, boardControllability }) {
   const boardMod = await loadRepoModule('beiming', 'bench', 'board.mjs');
@@ -635,14 +800,19 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
           code: 'nightly.board-overwrite-refused',
         });
       }
-      if (isRichFullBoardSnapshot(existingBoard)) {
+      if (!isPlainObj(existingBoard) || existingBoard.format !== boardMod.BOARD_FORMAT) {
+        throw Object.assign(new Error('目标目录已有非标准看板 board.json，拒绝覆盖'), {
+          code: 'nightly.board-overwrite-refused',
+        });
+      }
+      if (existingBoard.standaloneNightlyBoard !== true) {
         if (existingBoard.asOf !== date) {
           throw Object.assign(
-            new Error(`目标看板目录已存在 ${existingBoard.asOf} 的完整看板（含考题/卡/历史），拒绝直接以 ${date} 夜跑数据覆盖；请改用独立夜跑目录或通过 node beiming/bench/board.mjs build --nightly-report 合并发布`),
+            new Error(`目标看板目录已存在 ${existingBoard.asOf} 的非独立夜跑看板，拒绝直接以 ${date} 夜跑数据覆盖；请改用独立夜跑目录或通过 node beiming/bench/board.mjs build --nightly-report 合并发布`),
             { code: 'nightly.board-overwrite-refused' },
           );
         }
-        // 同日完整看板：先校验本次 nightlyRebuild 合法性，再无损原地合并 controllability，绝不修改考题/卡/history.json
+        // 同日已有看板：无损原地合并 fourIndicators.controllability，完整保留 packParity / 考题 / 卡 / history.json
         const validated = boardMod.buildBoard({
           asOf: date,
           ...(boardControllability.rebuild ? { rebuild: boardControllability.rebuild } : {}),
@@ -687,9 +857,10 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
       ...(boardControllability.rebuild ? { rebuild: boardControllability.rebuild } : {}),
       nightlyRebuild: boardControllability.nightlyRebuild,
     });
+    const standaloneBoard = { ...board, standaloneNightlyBoard: true };
     publishFilesAtomic(dir, allNames, {
-      'board.json': `${JSON.stringify(board, null, 2)}\n`,
-      'index.html': boardMod.renderBoardHtml(board),
+      'board.json': `${JSON.stringify(standaloneBoard, null, 2)}\n`,
+      'index.html': boardMod.renderBoardHtml(standaloneBoard),
       'history.json': `${JSON.stringify(board.history, null, 2)}\n`,
     }, { prefix: '.board-', existing });
     return {
@@ -710,15 +881,22 @@ export async function runNightlyRebuild(options = {}) {
   const allowPartialLock = options.allowPartialLock ?? true;
   const date = options.date ?? new Date().toISOString().slice(0, 10);
 
-  const hasProbeTestInjection = Boolean(
-    options.renderLocked || options.film || options.lock || options.perturb || options.size || options.startSource,
-  );
   const hasPublishedInjection = Boolean(options.renderPublishedWork || options.publishedDriver || options.baselines);
+  const strictPipeline = Boolean(options.runPipeline || options.stageResults);
   const includePublished = options.includePublished !== undefined
     ? Boolean(options.includePublished)
-    : (!hasProbeTestInjection || hasPublishedInjection);
-  const strictPipeline = Boolean(options.runPipeline || options.stageResults);
-  const runMode = strictPipeline ? 'full-pipeline' : 'legacy-probe';
+    : Boolean(
+        strictPipeline
+        || hasPublishedInjection
+        || options.works
+        || options.splitHalf !== undefined
+        || options.referenceDir
+        || options.referenceFrames
+        || options.prevReportFile
+        || options.prevReport
+        || options.boardOutDir,
+      );
+  const runMode = strictPipeline ? 'full-pipeline' : includePublished ? 'published-rebuild' : 'legacy-probe';
   const writeMarkdown = options.writeMarkdown ?? includePublished;
   const writeBoardExtra = options.writeBoardExtra ?? includePublished;
   const publicReportPath = outDir
@@ -728,18 +906,19 @@ export async function runNightlyRebuild(options = {}) {
   const writeOut = (report) => {
     if (!outDir) return [];
     fs.mkdirSync(outDir, { recursive: true });
+    const safeReport = redactObjectLocalPaths(report);
     const files = [];
     const reportFile = path.join(outDir, 'report.json');
-    fs.writeFileSync(reportFile, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(reportFile, `${JSON.stringify(safeReport, null, 2)}\n`, 'utf8');
     files.push(reportFile);
     if (writeMarkdown) {
       const mdFile = path.join(outDir, 'report.md');
-      fs.writeFileSync(mdFile, renderNightlyMarkdownReport(report), 'utf8');
+      fs.writeFileSync(mdFile, renderNightlyMarkdownReport(safeReport), 'utf8');
       files.push(mdFile);
     }
-    if (writeBoardExtra && report.boardControllability) {
+    if (writeBoardExtra && safeReport.boardControllability) {
       const boardFile = path.join(outDir, 'board-controllability.json');
-      fs.writeFileSync(boardFile, `${JSON.stringify(report.boardControllability, null, 2)}\n`, 'utf8');
+      fs.writeFileSync(boardFile, `${JSON.stringify(safeReport.boardControllability, null, 2)}\n`, 'utf8');
       files.push(boardFile);
     }
     return files;
@@ -798,8 +977,9 @@ export async function runNightlyRebuild(options = {}) {
     };
     delete report.hint;
     delete report.probeOk;
-    if (exitCode !== 2) report.outputs = writeOut(report);
-    return report;
+    const redacted = redactObjectLocalPaths(report);
+    if (exitCode !== 2) redacted.outputs = writeOut(redacted);
+    return redacted;
   };
 
   // 先校验日期、后端口径、外部阶段结果与预算参数，用法错误直接 exit 2 且绝不覆写已有报告
@@ -939,19 +1119,21 @@ export async function runNightlyRebuild(options = {}) {
       }
     }
 
-    // 串行阶段 1 & 2（仅当启用 --run-pipeline 时由本进程串行执行；否则采信外部阶段结果）
+    // 串行阶段 1 & 2（启用 --run-pipeline 时，未由上游 stageResults 提供的阶段由本进程串行真实执行）
     let deadlineHitInEarlyStage = false;
     if (options.runPipeline) {
-      const intStage = await runSerialCommandStage('integration-tests', {
-        stageRunners: options.stageRunners,
-        repoRoot: REPO,
-        deadlineMs,
-        signal: deadlineController.signal,
-      });
-      executedStages.set('integration-tests', intStage);
-      if (intStage.isDeadlineError) deadlineHitInEarlyStage = true;
+      if (!externalStages.has('integration-tests')) {
+        const intStage = await runSerialCommandStage('integration-tests', {
+          stageRunners: options.stageRunners,
+          repoRoot: REPO,
+          deadlineMs,
+          signal: deadlineController.signal,
+        });
+        executedStages.set('integration-tests', intStage);
+        if (intStage.isDeadlineError) deadlineHitInEarlyStage = true;
+      }
 
-      if (!deadlineHitInEarlyStage) {
+      if (!deadlineHitInEarlyStage && !externalStages.has('mini-exam')) {
         const examStage = await runSerialCommandStage('mini-exam', {
           stageRunners: options.stageRunners,
           repoRoot: REPO,
@@ -963,7 +1145,7 @@ export async function runNightlyRebuild(options = {}) {
       }
     }
 
-    // 串行阶段 3：加锁探针终渲（两次独立渲染逐帧逐位哈希校验）
+    // 串行阶段 3：加锁探针终渲（两次独立渲染逐帧逐位哈希校验，贯通 AbortSignal/deadlineMs）
     const probeStartedAt = Date.now();
     const startSourceFn = options.startSource
       ?? (await loadRepoModule('beiming', 'host', 'page', 'host.mjs')).startSource;
@@ -979,9 +1161,21 @@ export async function runNightlyRebuild(options = {}) {
       }
       let source;
       try {
-        source = await startSourceFn();
+        const startPromise = Promise.resolve().then(() => startSourceFn({ signal: deadlineController.signal, deadlineMs }));
+        source = await raceWithDeadline(startPromise, {
+          deadlineMs,
+          signal: deadlineController.signal,
+          where: `启动页面宿主（第 ${info.run} 遍）`,
+          onAbort: () => {
+            startPromise.then((s) => s?.stop?.()).catch(() => {});
+          },
+        });
       } catch (e) {
-        browserLaunchError = e;
+        if (e?.isDeadlineError || deadlineController.signal.aborted) {
+          probeDeadlineError = e;
+        } else {
+          browserLaunchError = e;
+        }
         throw e;
       }
       try {
@@ -1001,7 +1195,7 @@ export async function runNightlyRebuild(options = {}) {
         if (e?.isDeadlineError || deadlineController.signal.aborted) probeDeadlineError = e;
         throw e;
       } finally {
-        await source.stop();
+        await Promise.resolve(source.stop?.()).catch(() => {});
       }
     };
 
@@ -1011,7 +1205,14 @@ export async function runNightlyRebuild(options = {}) {
         probeDeadlineError = makeDeadlineError(`探针样片第 ${info.run} 遍`);
         throw probeDeadlineError;
       }
-      const out = await baseRenderLocked(filmCopy, lockCopy, info);
+      const p = Promise.resolve().then(() => baseRenderLocked(filmCopy, lockCopy, info));
+      const out = await (options.renderLocked
+        ? raceWithDeadline(p, { deadlineMs, signal: deadlineController.signal, where: `探针样片第 ${info.run} 遍渲染` })
+        : p
+      ).catch((e) => {
+        if (e?.isDeadlineError || deadlineController.signal.aborted) probeDeadlineError = e;
+        throw e;
+      });
       const list = Array.isArray(out) ? out : Array.isArray(out?.frames) ? out.frames : null;
       if (list) {
         capturedRuns.set(info.run, list.map(cloneFrame));
@@ -1315,6 +1516,8 @@ export async function runNightlyRebuild(options = {}) {
     });
 
     let boardPublish = null;
+    let finalPass = pass;
+    let boardPublishError = null;
     if (options.boardOutDir) {
       try {
         boardPublish = await publishNightlyToBoardDir(path.resolve(options.boardOutDir), {
@@ -1322,13 +1525,42 @@ export async function runNightlyRebuild(options = {}) {
           boardControllability,
         });
       } catch (e) {
-        return failReport(
-          1,
-          e.code ?? 'nightly.board-publish-failed',
-          `写入看板目录失败：${e.message}`,
-          { filmId: film.id ?? null, tier, probeOk: rebuildReport.pass, published: publishedResult, pipeline, budget, boardControllability },
-        );
+        finalPass = false;
+        boardPublishError = {
+          code: e.code ?? 'nightly.board-publish-failed',
+          message: redactLocalPaths(`写入看板目录失败：${e.message}`),
+        };
       }
+    }
+
+    // 阻断 #5：等含看板发布在内的全部阶段落定后，由同一份最终顶层结论生成嵌入与独立双份摘要，绝不出现顶层红而摘要绿
+    const finalBoardControllability = finalPass === pass
+      ? boardControllability
+      : buildBoardControllabilityPayload({
+          ok: false,
+          date,
+          recordedAt,
+          reportPath: publicReportPath,
+          probe: { ok: rebuildReport.pass },
+          published: publishedResult,
+          budget,
+          wallMs: totalWallMs,
+        });
+    if (boardPublishError) {
+      return failReport(
+        1,
+        boardPublishError.code,
+        boardPublishError.message,
+        {
+          filmId: film.id ?? null,
+          tier,
+          probeOk: rebuildReport.pass,
+          published: publishedResult,
+          pipeline,
+          budget,
+          boardControllability: finalBoardControllability,
+        },
+      );
     }
 
     const probeFailureMsg = !rebuildReport.pass
@@ -1383,21 +1615,22 @@ export async function runNightlyRebuild(options = {}) {
       labStatus,
       alerts,
       controllabilityRow,
-      boardControllability,
+      boardControllability: finalBoardControllability,
       ...(boardPublish ? { boardPublish } : {}),
       outputs: [],
       error: primaryError,
       createdAt: recordedAt,
     };
 
-    const outputs = writeOut(report);
+    const redactedReport = redactObjectLocalPaths(report);
+    const outputs = writeOut(redactedReport);
     if (outDir) {
       const jsonlFile = path.join(outDir, 'controllability.jsonl');
       await appendControllabilityRow(jsonlFile, controllabilityRow);
       outputs.push(jsonlFile);
     }
-    report.outputs = outputs;
-    return report;
+    redactedReport.outputs = outputs;
+    return redactedReport;
   } finally {
     clearTimeout(deadlineTimer);
   }
@@ -1417,7 +1650,9 @@ export function parseRebuildArgs(argv) {
     splitHalf: 'auto',
     maxWallSec: null,
     prevReportFile: null,
+    published: false,
     publishedMode: 'keyframes',
+    publishedModeExplicit: false,
     published2x: null,
     backend: 'auto',
     works: null,
@@ -1456,6 +1691,7 @@ export function parseRebuildArgs(argv) {
       if (flag === '--help' || flag === '-h') { noInline(); opts.help = true; return; }
       if (flag === '--json') { noInline(); opts.json = true; return; }
       if (flag === '--probe-only') { noInline(); opts.probeOnly = true; return; }
+      if (flag === '--published') { noInline(); opts.published = true; return; }
       if (flag === '--published-2x') { noInline(); opts.published2x = true; return; }
       if (flag === '--run-pipeline') { noInline(); opts.runPipeline = true; return; }
       if (flag === '--split-half') {
@@ -1530,6 +1766,7 @@ export function parseRebuildArgs(argv) {
           throw Object.assign(new Error(`--published-mode 只能是 keyframes 或 full，收到 ${val}`), { exitCode: 2, code: 'usage.invalid-published-mode' });
         }
         opts.publishedMode = val;
+        opts.publishedModeExplicit = true;
         return;
       }
       if (flag === '--backend') {
@@ -1601,23 +1838,40 @@ export async function main(argv = process.argv.slice(2)) {
   let stageResults = null;
   if (opts.stageResultsFile) {
     try {
-      stageResults = JSON.parse(fs.readFileSync(opts.stageResultsFile, 'utf8'));
+      const raw = fs.readFileSync(opts.stageResultsFile, 'utf8');
+      stageResults = parseStageResultsJson(raw);
     } catch (e) {
-      const msg = `无法读取或解析 --stage-results 文件（${e.code ?? e.name}）`;
+      const msg = e.code?.startsWith('usage.')
+        ? e.message
+        : `无法读取或解析 --stage-results 文件（${e.code ?? e.name}）`;
       if (wantJson) {
         const errObj = commandEnvelope({
           command: 'tools/nightly/rebuild.mjs',
           exitCode: 2,
-          error: { code: 'usage.invalid-stage-results', message: msg, hint: '检查 --stage-results 指向的 JSON 文件' },
+          error: { code: e.code ?? 'usage.invalid-stage-results', message: redactLocalPaths(msg), hint: '检查 --stage-results 指向的 JSON 文件' },
           format: NIGHTLY_REBUILD_FORMAT,
           pass: false,
         });
         process.stdout.write(`${JSON.stringify(errObj, null, 2)}\n`);
       }
-      process.stderr.write(`${msg}\n`);
+      process.stderr.write(`${redactLocalPaths(msg)}\n`);
       return 2;
     }
   }
+
+  // 阻断 #1：无参旧入口默认保持纯探针 legacy-probe 语义；已发布作品与完整 5 阶段夜跑由显式参数驱动
+  const wantPublished = !opts.probeOnly && Boolean(
+    opts.published
+    || opts.runPipeline
+    || opts.stageResultsFile
+    || opts.works
+    || opts.splitHalf !== 'auto'
+    || opts.publishedModeExplicit
+    || opts.published2x
+    || opts.referenceDir
+    || opts.prevReportFile
+    || opts.boardOutDir,
+  );
 
   const report = await runNightlyRebuild({
     outDir: opts.outDir,
@@ -1632,12 +1886,12 @@ export async function main(argv = process.argv.slice(2)) {
     works: opts.works,
     baselinesFile: opts.baselinesFile,
     referenceDir: opts.referenceDir,
-    includePublished: !opts.probeOnly,
+    includePublished: wantPublished,
     runPipeline: opts.runPipeline,
     stageResults,
     boardOutDir: opts.boardOutDir,
-    writeMarkdown: true,
-    writeBoardExtra: true,
+    writeMarkdown: wantPublished,
+    writeBoardExtra: wantPublished,
   });
 
   const pubSuffix = report.published

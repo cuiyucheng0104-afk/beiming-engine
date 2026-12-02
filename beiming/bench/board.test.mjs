@@ -1596,6 +1596,7 @@ test('可控与可复现栏接入每日夜间重建结果：纯函数、静态�
     recordedAt: '2026-11-23T02:30:00.000Z',
     reportPath: 'out/nightly-rebuild/report.json',
     coverage: {
+      mode: 'split-half',
       totalWorks: 3,
       coveredWorks: ['beiming-10s', 'du'],
       nextDayWorks: ['chendu'],
@@ -1609,6 +1610,7 @@ test('可控与可复现栏接入每日夜间重建结果：纯函数、静态�
     budgetMaxWallSec: 7200,
     budgetUtilizationRatio: 0.025,
     withinBudget: true,
+    deadlineTriggered: false,
   };
 
   // 1. 未传 nightlyRebuild 时保持 100% 向后兼容（不新增键）
@@ -1634,16 +1636,51 @@ test('可控与可复现栏接入每日夜间重建结果：纯函数、静态�
     { ...sampleNightly, ok: true, toleranceStatus: 'not-run' },
     { ...sampleNightly, ok: true, coverage: { ...sampleNightly.coverage, coveredWorks: [], passedWorks: 0 }, hashStatus: 'not-run', toleranceStatus: 'not-run' },
     { ...sampleNightly, ok: true, coverage: { ...sampleNightly.coverage, passedWorks: 1 } },
+    { ...sampleNightly, ok: true, coverage: { mode: 'full', totalWorks: 3, coveredWorks: ['du'], nextDayWorks: [], passedWorks: 1, splitHalfActive: false, policyMode: 'alternate-half-nightly' } },
+    { ...sampleNightly, coverage: { ...sampleNightly.coverage, policyMode: ['', 'srv', 'bad', 'policy'].join('/') } },
     { ...sampleNightly, reportPath: '/private/var/out/report.json' },
     { ...sampleNightly, reportPath: '/srv/ci/nightly/report.json' },
     { ...sampleNightly, reportPath: '../secret/report.json' },
     { ...sampleNightly, budgetUtilizationRatio: 0.9 },
     { ...sampleNightly, withinBudget: false },
+    { ...sampleNightly, ok: true, deadlineTriggered: true, withinBudget: false },
     { ...sampleNightly, coverage: { ...sampleNightly.coverage, nextDayWorks: ['du'] } },
   ];
   for (const bad of badSamples) {
     assert.throws(() => buildBoard({ asOf: AS_OF, nightlyRebuild: bad }), isBadArgument);
   }
+  // 提前截止红灯（deadlineTriggered=true, withinBudget=false, ok=false，实测耗时低于名义上限）必须被看板正常接收并展示
+  const earlyDeadlineBoard = buildBoard({
+    asOf: AS_OF,
+    nightlyRebuild: {
+      ...sampleNightly,
+      ok: false,
+      withinBudget: false,
+      deadlineTriggered: true,
+    },
+  });
+  assert.equal(earlyDeadlineBoard.fourIndicators.controllability.nightlyRebuild.deadlineTriggered, true);
+  assert.match(renderBoardHtml(earlyDeadlineBoard), /红灯（触发截止时间）/);
+
+  // 指定子集模式（mode='subset'）显示「指定子集」而非「全量覆盖」
+  const subsetBoard = buildBoard({
+    asOf: AS_OF,
+    nightlyRebuild: {
+      ...sampleNightly,
+      coverage: {
+        mode: 'subset',
+        totalWorks: 3,
+        coveredWorks: ['du'],
+        nextDayWorks: [],
+        passedWorks: 1,
+        splitHalfActive: false,
+        policyMode: 'alternate-half-nightly',
+      },
+    },
+  });
+  const subsetHtml = renderBoardHtml(subsetBoard);
+  assert.match(subsetHtml, /指定子集 du/);
+  assert.doesNotMatch(subsetHtml, /全量覆盖/);
   const tamperedSnapshot = structuredClone(board);
   tamperedSnapshot.fourIndicators.controllability.nightlyRebuild.hashStatus = 'fail';
   assert.throws(() => renderBoardHtml(tamperedSnapshot), isBadArgument);
