@@ -212,8 +212,8 @@ const checkSeamsCommand = defineCommand({
     'view-transform': { type: 'string', arg: '<名>', describe: 'PNG 预览的视图变换（Blender 路径）', default: 'AgX' },
     look: { type: 'string', arg: '<名>', describe: 'PNG 预览的 look', default: 'None' },
     exposure: { type: 'number', arg: '<档>', describe: 'PNG 预览的曝光', default: 0 },
-    'max-seam-ratio': { type: 'number', arg: '<倍>', describe: '接缝跳变比上限', min: 0, default: 2.5 },
-    'max-ge15-delta': { type: 'number', arg: '<百分点>', describe: '接缝 ge15 比邻域基准多出的百分点上限', default: 0.5 },
+    'max-seam-ratio': { type: 'number', arg: '<倍>', describe: '接缝跳变比上限（默认 2.5；--evaluate 不传时沿用报告内阈值）', min: 0 },
+    'max-ge15-delta': { type: 'number', arg: '<百分点>', describe: '接缝 ge15 比邻域基准多出的百分点上限（默认 0.5；--evaluate 不传时沿用报告内阈值）' },
     timeout: { type: 'integer', arg: '<毫秒>', describe: 'Blender 的超时，0 为不限', min: 0, default: 0 },
   },
   examples: [
@@ -232,12 +232,14 @@ const checkSeamsCommand = defineCommand({
     const manifestPath = o.manifest ? path.resolve(o.manifest) : null;
     const reportPath = o.report ? path.resolve(o.report) : framesDir && path.join(framesDir, 'seam-report.json');
     if (!reportPath) throw new CliError('usage.missing-value', '--evaluate 要知道报告在哪：给 --report <json> 或 --frames-dir <目录>', { hint: '例：… check-seams --frames-dir out/farm --evaluate' });
-    const thresholds = { maxSeamRatio: o['max-seam-ratio'], maxGe15Delta: o['max-ge15-delta'] };
-
     if (o.evaluate) {
       const report = readJson(reportPath, 'bad-seam-report', '接缝报告', '先跑一次 check-seams（或 oidn_denoise.py --seam-report）生成报告');
-      return finishSeams(ctx, report, { thresholds, source: 'evaluated', reportPath, write: false });
+      const overrides = {};
+      if (o['max-seam-ratio'] !== undefined) overrides.maxSeamRatio = o['max-seam-ratio'];
+      if (o['max-ge15-delta'] !== undefined) overrides.maxGe15Delta = o['max-ge15-delta'];
+      return finishSeams(ctx, report, { thresholds: overrides, source: 'evaluated', reportPath, write: false });
     }
+    const thresholds = { maxSeamRatio: o['max-seam-ratio'] ?? 2.5, maxGe15Delta: o['max-ge15-delta'] ?? 0.5 };
 
     let report;
     if (o.blender || String(ctx.env.BEIMING_BLENDER ?? '').trim()) {
@@ -249,39 +251,62 @@ const checkSeamsCommand = defineCommand({
   },
 });
 
+/** 纯 Node 路径解码预览的 LRU 缓存上限（足以覆盖单条接缝与两侧邻域窗口，防止长片全量驻留 OOM）。 */
+export const PREVIEW_CACHE_LIMIT = 16;
+
 /** 纯 Node 路径：读清单里的 preview PNG 算接缝与重叠校准指标；没有预览的帧报 env.preview-missing。 */
 function nodeSeamReport(ctx, { manifestPath, thresholds }) {
   const manifest = readManifest(manifestPath);
   const base = path.dirname(manifestPath);
   const frames = sortFrames(manifest.frames).map(f => ({ ...f, nodeId: nodeIdOf(f) || '(未登记)', backend: backendOf(f) }));
-  const cache = new Map();
-  const load = (f, what = ' PNG 预览') => {
+  const resolvePreview = (f, what = ' PNG 预览') => {
     if (typeof f.preview !== 'string' || !f.preview) {
       throw new CliError('env.preview-missing', `第 ${f.frame} 帧（${f.nodeId}）没有${what}（preview）`, {
         hint: '装了 Blender 5.2.3 就加 --blender <路径>（或设 BEIMING_BLENDER），由 oidn_denoise.py 统一降噪并生成预览；否则在清单里给每帧写 preview',
         data: { frame: f.frame },
       });
     }
-    const abs = path.resolve(base, f.preview);
-    if (!cache.has(abs)) {
-      try { cache.set(abs, decodePng(readFileSync(abs))); } catch (e) {
-        throw new CliError('env.preview-unreadable', `读不了第 ${f.frame} 帧的预览 ${shown(abs)}：${e.message}`, { hint: '预览要是 8 位非隔行 PNG（oidn_denoise.py 写的就是）' });
-      }
-    }
-    return cache.get(abs);
+    return path.resolve(base, f.preview);
   };
-  const metricsOf = (a, b) => seamMetrics(load(a), load(b));
-  const byFrame = new Map(frames.map(f => [f.frame, f]));
-
-  // 先校验清单里全部 frames 与 overlap.renders 的 preview，避免单节点或接缝邻域外的缺/坏预览漏检
-  for (const f of frames) load(f);
+  const decodePreview = (f, abs) => {
+    try { return decodePng(readFileSync(abs)); } catch (e) {
+      throw new CliError('env.preview-unreadable', `读不了第 ${f.frame} 帧的预览 ${shown(abs)}：${e.message}`, { hint: '预览要是 8 位非隔行 PNG（oidn_denoise.py 写的就是）' });
+    }
+  };
+  // 全量校验阶段不把解码后的 RGBA 像素驻留缓存，校验完即释放，避免长片 OOM
+  const validated = new Set();
+  const validate = (f, what = ' PNG 预览') => {
+    const abs = resolvePreview(f, what);
+    if (validated.has(abs)) return;
+    decodePreview(f, abs);
+    validated.add(abs);
+  };
   const overlapEntries = (Array.isArray(manifest.overlap) ? manifest.overlap : []).map(entry => ({
     frame: entry.frame,
     renders: (Array.isArray(entry?.renders) ? entry.renders : []).map(r => ({ ...r, frame: entry.frame, nodeId: nodeIdOf(r) || '(未登记)', backend: backendOf(r) })),
   }));
+  for (const f of frames) validate(f);
   for (const entry of overlapEntries) {
-    for (const r of entry.renders) load(r, '重叠校准帧的 PNG 预览');
+    for (const r of entry.renders) validate(r, '重叠校准帧的 PNG 预览');
   }
+
+  // 比对阶段使用有界 LRU 缓存（最多保留 PREVIEW_CACHE_LIMIT 张解码图）
+  const cache = new Map();
+  const load = (f, what = ' PNG 预览') => {
+    const abs = resolvePreview(f, what);
+    if (cache.has(abs)) {
+      const hit = cache.get(abs);
+      cache.delete(abs);
+      cache.set(abs, hit);
+      return hit;
+    }
+    const img = decodePreview(f, abs);
+    cache.set(abs, img);
+    if (cache.size > PREVIEW_CACHE_LIMIT) cache.delete(cache.keys().next().value);
+    return img;
+  };
+  const metricsOf = (a, b) => seamMetrics(load(a), load(b));
+  const byFrame = new Map(frames.map(f => [f.frame, f]));
 
   const seams = seamBoundaries(frames).map(seam => {
     const a = byFrame.get(seam.frame), b = byFrame.get(seam.next);

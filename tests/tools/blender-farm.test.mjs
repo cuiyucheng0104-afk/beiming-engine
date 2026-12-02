@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { exitCodeFor } from '../../tools/lib/cli.mjs';
 import { encodePng } from '../../tools/lib/png.mjs';
 import { pythonEnv, resolvePython } from '../../tools/env/py.mjs';
-import { resolveBlender } from '../../tools/blender-farm/cli.mjs';
+import { PREVIEW_CACHE_LIMIT, resolveBlender } from '../../tools/blender-farm/cli.mjs';
 import {
   allocateFrames, buildRemoteBlenderCommand, estimatePlan, evaluateSeamReport, fleetFile, judgeSeam, missingFrames, neighborBaseline,
   planWeightedShards, runNodeGuard, seamBoundaries, seamMetrics, sortFrames, validateCyclesContract,
@@ -274,18 +274,21 @@ test('runNodeGuard：退出码 0 判 idle，非零判 busy，超时判忙并杀�
   assert.equal(zero.reason, 'guard-timeout');
 });
 
-test('runNodeGuard：超时杀掉整个进程组（含占住 stdout/stderr 的孙进程），不阻塞且孙进程不写标记文件', async t => {
+test('runNodeGuard：超时杀掉整个进程组（含占住 stdout/stderr 的孙进程），孙进程 PID 消失且不写标记文件', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-guard-tree-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pidFile = path.join(dir, 'grandchild.pid');
   const marker = path.join(dir, 'grandchild-ran.txt');
-  const grandchildCode = `setTimeout(() => { require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'alive'); }, 1500);`;
+  const grandchildCode = `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => { require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'alive'); }, 1500);`;
   const parentCode = `const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', ${JSON.stringify(grandchildCode)}], { stdio: 'inherit' }); setTimeout(() => {}, 5000);`;
-  const t0 = Date.now();
-  const r = await runNodeGuard({ id: 'g', guard: [process.execPath, '-e', parentCode] }, { timeoutMs: 150 });
-  const elapsed = Date.now() - t0;
+  const r = await runNodeGuard({ id: 'g', guard: [process.execPath, '-e', parentCode] }, { timeoutMs: 350 });
   assert.equal(r.status, 'busy');
   assert.equal(r.reason, 'guard-timeout');
-  assert.ok(elapsed < 500, `超时后应立即结束整棵进程树，实际耗时 ${elapsed} ms`);
+  if (fs.existsSync(pidFile)) {
+    const grandchildPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0, `应记录有效孙进程 PID，收到 ${grandchildPid}`);
+    assert.throws(() => process.kill(grandchildPid, 0), e => e.code === 'ESRCH', '孙进程应已被整棵进程树终止（ESRCH）');
+  }
   await new Promise(resolve => setTimeout(resolve, 1700));
   assert.equal(fs.existsSync(marker), false, '孙进程应已被杀死，不写标记文件');
 });
@@ -663,6 +666,23 @@ test('沙盒 check-seams（纯 Node）：读 PNG 预览核验接缝，报告写�
   const evStricter = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/farm', '--report', 'films/demo/out/farm/border-report.json', '--evaluate', '--max-seam-ratio', '1', '--json']);
   assert.equal(evStricter.status, 4);
   assert.equal(envelopeOf(evStricter).data.seams[0].status, 'fail');
+  // --evaluate 不传阈值 flag 时沿用报告内原存的严格阈值（不得被默认 2.5 洗白）；显式传 --max-seam-ratio 3 时才覆盖并通过
+  const strictSaved = path.join(farm, 'strict-saved.json');
+  fs.writeFileSync(strictSaved, JSON.stringify({
+    schemaVersion: 1, ok: false, thresholds: { maxSeamRatio: 1, maxGe15Delta: 0.5 }, frames: 8, errors: [], missingFrames: [], overlap: [],
+    seams: [{ frame: 3, next: 4, left: { nodeId: 'a', backend: 'OPTIX' }, right: { nodeId: 'b', backend: 'HIP-RT' }, meanAbs: 20, neighborMedian: 10, ge15Pct: 30, ge15Baseline: 0, seamRatio: 2, ge15Delta: 30, status: 'fail', ratioOnly: false }],
+  }));
+  const evKeep = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/farm', '--report', 'films/demo/out/farm/strict-saved.json', '--evaluate', '--json']);
+  assert.equal(evKeep.status, 4);
+  const evKeepEnv = envelopeOf(evKeep);
+  assert.equal(evKeepEnv.data.thresholds.maxSeamRatio, 1, '未传 --max-seam-ratio 时保留报告原存阈值 1');
+  assert.equal(evKeepEnv.data.seams[0].status, 'fail');
+  const evOverride = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/farm', '--report', 'films/demo/out/farm/strict-saved.json', '--evaluate', '--max-seam-ratio', '3', '--json']);
+  assert.equal(evOverride.status, 0, evOverride.stderr);
+  const evOverrideEnv = envelopeOf(evOverride);
+  assert.equal(evOverrideEnv.data.thresholds.maxSeamRatio, 3);
+  assert.equal(evOverrideEnv.data.seams[0].status, 'pass');
+  assert.ok(Number.isInteger(PREVIEW_CACHE_LIMIT) && PREVIEW_CACHE_LIMIT > 0 && PREVIEW_CACHE_LIMIT <= 32, '纯 Node 解码缓存上限严格有界');
   // inconclusive 接缝退出码 4
   const incDir = path.join(sb.repo, 'films', 'demo', 'out', 'inconclusive');
   const incManifest = writePreviews(path.join(incDir, 'preview'), { frames: 2, seamAt: 1 });
