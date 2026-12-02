@@ -418,9 +418,10 @@ function normalizeIndicator(raw, kind) {
     const exact = isPlainObject(o.rebuild) ? extractTallyRate(o.rebuild.exact) : null;
     const tol = isPlainObject(o.rebuild) ? extractTallyRate(o.rebuild.tolerance) : null;
     const legacy = isPlainObject(o.rebuild) ? extractTallyRate(o.rebuild.nightlyLegacy) : null;
+    const nightly = isPlainObject(o.nightlyRebuild) && typeof o.nightlyRebuild.ok === 'boolean' ? o.nightlyRebuild : null;
     const rates = [gate, loc, exact, tol, legacy].filter((r) => r !== null).map((r) => r.rate);
-    if (!rates.length) return { value: null, display: '暂无', detail: o };
-    const avg = rates.reduce((a, b) => a + b, 0) / rates.length;
+    if (!rates.length && nightly === null) return { value: null, display: '暂无', detail: o };
+    const avg = rates.length ? rates.reduce((a, b) => a + b, 0) / rates.length : (nightly.ok ? 1 : 0);
     const parts = [];
     if (gate !== null) parts.push(`纯函数门 ${pct(gate.rate)}`);
     if (loc !== null) parts.push(`局部性 ${pct(loc.rate)}`);
@@ -433,6 +434,7 @@ function normalizeIndicator(raw, kind) {
       );
     }
     if (legacy !== null) parts.push(`旧作品夜间重建 ${pct(legacy.rate)}`);
+    else if (nightly !== null) parts.push(`夜间重建 ${nightly.ok ? '通过' : '红灯'}`);
     return { value: avg, display: parts.join(' · '), detail: o };
   }
   return { value: null, display: '暂无', detail: null };

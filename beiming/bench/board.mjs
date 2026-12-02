@@ -49,7 +49,7 @@ const CARD_STATUS = { read: 'read-only', 'read-only': 'read-only', candidate: 'c
 const STATUS_ORDER = ['read-only', 'candidate', 'reproduced', 'verified', 'production-proven'];
 const RULERS = ['noise.residual', 'clip.highlight-ratio', 'alias.edge'];
 const MASKED_HIDDEN_ID_RE = /^hidden-L[1-9]\d*-[1-9]\d*$/;
-const INPUT_KEYS = ['asOf', 'questions', 'results', 'cards', 'sourceCapabilities', 'ledger', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'priors', 'packParity', 'harvest', 'history', 'historyIdentities', 'scoreboardMetric', 'frameMeta', 'coreVsCycles', 'maskHiddenIds'];
+const INPUT_KEYS = ['asOf', 'questions', 'results', 'cards', 'sourceCapabilities', 'ledger', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'nightlyRebuild', 'priors', 'packParity', 'harvest', 'history', 'historyIdentities', 'scoreboardMetric', 'frameMeta', 'coreVsCycles', 'maskHiddenIds'];
 
 /* ---------------- 入参门禁 ---------------- */
 
@@ -553,6 +553,71 @@ function tally(input, at) {
   const t = only(obj(input, at), ['passed', 'total'], at);
   if (count(t.passed, `${at}/passed`) > count(t.total, `${at}/total`)) bad(`${at} 的 passed 不能超过 total`, RangeError);
   return tallyOf(t.passed, t.total);
+}
+
+const NIGHTLY_HASH_STATUSES = ['pass', 'fail', 'not-run'];
+const NIGHTLY_TOLERANCE_STATUSES = ['pass', 'fail', 'not-applicable', 'not-run'];
+const NIGHTLY_STATUS_LABEL = Object.freeze(Object.assign(emptyObj(), { pass: '通过', fail: '红灯', 'not-applicable': '不适用', 'not-run': '未跑' }));
+
+/** 校验并归一每日夜间重建结果（接入看板「可控与可复现」栏，100% 向后兼容）。 */
+function readNightlyRebuild(input, at = '/nightlyRebuild') {
+  if (input === undefined) return null;
+  const n = only(
+    obj(input, at),
+    ['ok', 'date', 'recordedAt', 'reportPath', 'coverage', 'hashStatus', 'toleranceStatus', 'wallMs', 'budgetMaxWallSec', 'budgetUtilizationRatio', 'withinBudget'],
+    at,
+  );
+  if (typeof n.ok !== 'boolean') bad(`${at}/ok 必须是布尔值`);
+  const date = n.date === undefined ? null : day(n.date, `${at}/date`);
+  const recordedAt = text(n.recordedAt, `${at}/recordedAt`);
+  resultTime(recordedAt, `${at}/recordedAt`);
+  const reportPath = text(n.reportPath, `${at}/reportPath`);
+  if (hasLocalPath(reportPath) || /(?:^|\/)\.\.(?:\/|$)|\\/.test(reportPath)) {
+    bad(`${at}/reportPath 必须是公开安全的相对路径`);
+  }
+  const cov = only(
+    obj(n.coverage, `${at}/coverage`),
+    ['totalWorks', 'coveredWorks', 'nextDayWorks', 'passedWorks', 'splitHalfActive', 'policyMode'],
+    `${at}/coverage`,
+  );
+  const totalWorks = count(cov.totalWorks, `${at}/coverage/totalWorks`);
+  const coveredWorks = texts(cov.coveredWorks, `${at}/coverage/coveredWorks`);
+  const nextDayWorks = cov.nextDayWorks === undefined ? [] : texts(cov.nextDayWorks, `${at}/coverage/nextDayWorks`);
+  const passedWorks = count(cov.passedWorks, `${at}/coverage/passedWorks`);
+  const splitHalfActive = flag(cov.splitHalfActive, `${at}/coverage/splitHalfActive`);
+  const policyMode = cov.policyMode === undefined ? 'alternate-half-nightly' : text(cov.policyMode, `${at}/coverage/policyMode`);
+  if (passedWorks > coveredWorks.length) bad(`${at}/coverage/passedWorks 不能超过 coveredWorks 数量`, RangeError);
+  if (coveredWorks.length + nextDayWorks.length > totalWorks) bad(`${at}/coverage 覆盖集与次日待跑集之和不能超过 totalWorks`, RangeError);
+  if (coveredWorks.some((w) => nextDayWorks.includes(w))) bad(`${at}/coverage 覆盖集与次日待跑集不得重叠`, RangeError);
+  const hashStatus = oneOf(n.hashStatus, NIGHTLY_HASH_STATUSES, `${at}/hashStatus`);
+  const toleranceStatus = oneOf(n.toleranceStatus, NIGHTLY_TOLERANCE_STATUSES, `${at}/toleranceStatus`);
+  const wallMs = amount(n.wallMs, `${at}/wallMs`);
+  const budgetMaxWallSec = amount(n.budgetMaxWallSec, `${at}/budgetMaxWallSec`);
+  if (!(budgetMaxWallSec > 0)) bad(`${at}/budgetMaxWallSec 必须大于 0`, RangeError);
+  const expectedRatio = wallMs / (budgetMaxWallSec * 1000);
+  const budgetUtilizationRatio = n.budgetUtilizationRatio === undefined ? Math.round(expectedRatio * 1e6) / 1e6 : amount(n.budgetUtilizationRatio, `${at}/budgetUtilizationRatio`);
+  if (Math.abs(budgetUtilizationRatio - expectedRatio) > 1e-3) {
+    bad(`${at}/budgetUtilizationRatio 与 wallMs / (budgetMaxWallSec * 1000) 不一致`, RangeError);
+  }
+  const expectedWithin = wallMs <= budgetMaxWallSec * 1000;
+  const withinBudget = n.withinBudget === undefined ? expectedWithin : (typeof n.withinBudget === 'boolean' ? n.withinBudget : bad(`${at}/withinBudget 必须是布尔值`));
+  if (withinBudget !== expectedWithin) bad(`${at}/withinBudget 与耗时/预算上限不一致`, RangeError);
+  if (n.ok === true && (hashStatus === 'fail' || toleranceStatus === 'fail' || !withinBudget || passedWorks < coveredWorks.length)) {
+    bad(`${at}/ok 为 true 但哈希/容差/覆盖或预算状态未通过`, RangeError);
+  }
+  return {
+    ok: n.ok,
+    ...(date ? { date } : {}),
+    recordedAt,
+    reportPath,
+    coverage: { totalWorks, coveredWorks, nextDayWorks, passedWorks, splitHalfActive, policyMode },
+    hashStatus,
+    toleranceStatus,
+    wallMs,
+    budgetMaxWallSec,
+    budgetUtilizationRatio,
+    withinBudget,
+  };
 }
 
 /* ---------------- 整合进度与反向指标 ---------------- */
@@ -1191,6 +1256,9 @@ function checkBoard(board) {
   day(b.asOf, '看板的 asOf');
   if (b.coreFrameShare !== undefined) readCoreFrameShare(b.coreFrameShare, '看板的 coreFrameShare');
   if (b.coreVsCycles !== undefined) readCoreVsCyclesSnapshot(b.coreVsCycles, '看板的 coreVsCycles');
+  if (b.fourIndicators?.controllability?.nightlyRebuild !== undefined) {
+    readNightlyRebuild(b.fourIndicators.controllability.nightlyRebuild, '看板的 fourIndicators/controllability/nightlyRebuild');
+  }
   return b;
 }
 
@@ -1223,6 +1291,12 @@ export function buildBoard(inputs) {
     retiredHidden,
   });
   const rebuild = input.rebuild === undefined ? emptyObj() : only(obj(input.rebuild, '/rebuild'), ['exact', 'tolerance', 'nightlyLegacy'], '/rebuild');
+  const nightlyRebuild = readNightlyRebuild(input.nightlyRebuild, '/nightlyRebuild');
+  const nightlyLegacyInput = rebuild.nightlyLegacy !== undefined
+    ? rebuild.nightlyLegacy
+    : (nightlyRebuild && nightlyRebuild.coverage.coveredWorks.length > 0
+        ? { passed: nightlyRebuild.coverage.passedWorks, total: nightlyRebuild.coverage.coveredWorks.length }
+        : undefined);
   const scoreboardMetric = readScoreboardMetric(input.scoreboardMetric);
   const coreFrameShare = readFrameMeta(input.frameMeta);
   const coreVsCycles = input.coreVsCycles === undefined ? null : readCoreVsCycles(input.coreVsCycles);
@@ -1236,7 +1310,8 @@ export function buildBoard(inputs) {
       controllability: {
         pureFunctionGate: tally(input.pureFunctionGate, '/pureFunctionGate'),
         locality: tally(input.locality, '/locality'),
-        rebuild: { exact: tally(rebuild.exact, '/rebuild/exact'), tolerance: tally(rebuild.tolerance, '/rebuild/tolerance'), nightlyLegacy: tally(rebuild.nightlyLegacy, '/rebuild/nightlyLegacy') },
+        rebuild: { exact: tally(rebuild.exact, '/rebuild/exact'), tolerance: tally(rebuild.tolerance, '/rebuild/tolerance'), nightlyLegacy: tally(nightlyLegacyInput, '/rebuild/nightlyLegacy') },
+        ...(nightlyRebuild ? { nightlyRebuild } : {}),
       },
     },
     coreFrameShare,
@@ -1375,6 +1450,24 @@ function page(board) {
     ['重建：同机比哈希', frac(control.rebuild.exact)],
     ['重建：跨机容差', frac(control.rebuild.tolerance)],
     ['旧作品夜间重建', frac(control.rebuild.nightlyLegacy)],
+    ...(control.nightlyRebuild
+      ? [
+        ['夜间重建总态', control.nightlyRebuild.ok ? '通过' : '红灯'],
+        [
+          '夜间作品覆盖',
+          `${fmt(control.nightlyRebuild.coverage.passedWorks, 0)} / ${fmt(control.nightlyRebuild.coverage.coveredWorks.length, 0)} 通过（共 ${fmt(control.nightlyRebuild.coverage.totalWorks, 0)} 部${control.nightlyRebuild.coverage.splitHalfActive ? `，轮跑一半，次日待跑 ${control.nightlyRebuild.coverage.nextDayWorks.join('、') || '无'}` : '，全量覆盖'}）`,
+        ],
+        [
+          '夜间哈希 / 容差',
+          `哈希 ${label(NIGHTLY_STATUS_LABEL, control.nightlyRebuild.hashStatus)} / 容差 ${label(NIGHTLY_STATUS_LABEL, control.nightlyRebuild.toleranceStatus)}`,
+        ],
+        [
+          '夜间耗时与预算占比',
+          `${fmt(control.nightlyRebuild.wallMs / 1000, 2)} 秒 / ${fmt(control.nightlyRebuild.budgetMaxWallSec, 0)} 秒（${pct(control.nightlyRebuild.budgetUtilizationRatio)}）`,
+        ],
+        ['夜间报告与时间戳', `${control.nightlyRebuild.reportPath}（${control.nightlyRebuild.recordedAt}）`],
+      ]
+      : []),
   ])}</article>
 </div>`;
 
@@ -1522,7 +1615,7 @@ export function renderBoardHtml(board) {
 // 做题目录等是做题方能写的地方，里面的 JSON 不当成绩读
 const RUN_PRIVATE_DIRS = new Set(['worktree', 'session', 'tmp', 'transcript', '.git', 'node_modules']);
 const CARD_SKIP_DIRS = new Set(['.git', 'node_modules', 'priors-data']);
-const EXTRA_KEYS = ['sourceCapabilities', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'packParity', 'harvest', 'scoreboardMetric', 'frameMeta', 'coreVsCycles'];
+const EXTRA_KEYS = ['sourceCapabilities', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'nightlyRebuild', 'packParity', 'harvest', 'scoreboardMetric', 'frameMeta', 'coreVsCycles'];
 function shownPath(s) {
   return /^(?:[\\/]|file:|~[\\/]|[a-z]:[\\/])/i.test(s) || hasPrivateText(s) ? '<路径已隐去>' : s;
 }
@@ -1619,6 +1712,29 @@ function extractCoreVsCyclesFileEntries(data) {
   throw wrong('核心对 Cycles 结果文件必须是条目数组、单条场景对象或含 entries 数组的对象');
 }
 
+function extractNightlyReportInput(data) {
+  if (!isObj(data)) throw wrong('夜间重建报告文件必须是 JSON 对象');
+  if (data.format === 'nightly-rebuild-report/0.1') {
+    if (!isObj(data.boardControllability) || !isObj(data.boardControllability.nightlyRebuild)) {
+      throw wrong('夜间重建报告缺少 boardControllability.nightlyRebuild 字段');
+    }
+    return {
+      nightlyRebuild: data.boardControllability.nightlyRebuild,
+      rebuild: isObj(data.boardControllability.rebuild) ? data.boardControllability.rebuild : null,
+    };
+  }
+  if (isObj(data.nightlyRebuild)) {
+    return {
+      nightlyRebuild: data.nightlyRebuild,
+      rebuild: isObj(data.rebuild) ? data.rebuild : null,
+    };
+  }
+  if (Object.hasOwn(data, 'ok') && Object.hasOwn(data, 'recordedAt') && Object.hasOwn(data, 'coverage')) {
+    return { nightlyRebuild: data, rebuild: null };
+  }
+  throw wrong('夜间重建报告文件必须是 nightly-rebuild-report/0.1、board-controllability.json 或 nightlyRebuild 对象');
+}
+
 const BUILD = {
   spec: {
     summary: '生成看板：board.json（bench-board/0.1）、history.json（每天一行）、index.html（离线静态页）',
@@ -1632,6 +1748,7 @@ const BUILD = {
       'cards-dir': { type: 'string', placeholder: '目录', desc: '技术卡目录，递归找 card.json' },
       priors: { type: 'list', placeholder: '文件,…', desc: '先验表（priors/0.1），可以写几份' },
       'core-vs-cycles': { type: 'string', placeholder: '文件或目录', desc: '核心对 Cycles（G 组与 V19）结果 JSON 文件或目录' },
+      'nightly-report': { type: 'string', placeholder: '文件', desc: '每日夜间重建报告 JSON（report.json 或 board-controllability.json）' },
       extra: { type: 'string', placeholder: '文件', desc: `别处来的数，一个 JSON 对象，键只能是 ${EXTRA_KEYS.join('、')}` },
       'mask-hidden-ids': { type: 'boolean', desc: '将隐藏题原始题号掩码为匿名编号（hidden-L<级>-<序号> / 隐藏题 #<序号>）' },
     },
@@ -1697,6 +1814,22 @@ const BUILD = {
         ? extractCoreVsCyclesFileEntries(readJsonFile(target, '核心对 Cycles 结果').data)
         : jsonFilesIn(target, '核心对 Cycles 结果', DEFAULT_SKIP_DIRS, { scanRaw: true, rejectDuplicates: true })
           .flatMap(({ data }) => extractCoreVsCyclesFileEntries(data));
+    }
+    if (opts['nightly-report']) {
+      if (inputs.nightlyRebuild !== undefined) throw wrong('--nightly-report 与 --extra.nightlyRebuild 不能同时提供');
+      const target = cliPath(opts['nightly-report'], '夜间重建报告');
+      if (!statSafe(target, '夜间重建报告')?.isFile()) throw wrong(`读不到夜间重建报告 ${shownPath(target)}`);
+      const extracted = extractNightlyReportInput(readJsonFile(target, '夜间重建报告').data);
+      inputs.nightlyRebuild = extracted.nightlyRebuild;
+      if (extracted.rebuild) {
+        const cur = isObj(inputs.rebuild) ? inputs.rebuild : {};
+        inputs.rebuild = {
+          ...(extracted.rebuild.exact !== undefined && cur.exact === undefined ? { exact: extracted.rebuild.exact } : {}),
+          ...(extracted.rebuild.tolerance !== undefined && cur.tolerance === undefined ? { tolerance: extracted.rebuild.tolerance } : {}),
+          ...(extracted.rebuild.nightlyLegacy !== undefined && cur.nightlyLegacy === undefined ? { nightlyLegacy: extracted.rebuild.nightlyLegacy } : {}),
+          ...cur,
+        };
+      }
     }
     let board;
     try {
