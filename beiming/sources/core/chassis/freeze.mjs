@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defineCommand, isMain, runCli } from '../../../../tools/lib/cli.mjs';
+import { defineCommand, isMain, runCli } from '../../../kernel/cli.mjs';
 import { SHADERS } from './build.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));

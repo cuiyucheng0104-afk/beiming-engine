@@ -29,7 +29,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
-import { CliError, defineCommand, isMain, runCli } from '../../../../tools/lib/cli.mjs';
+import { CliError, defineCommand, isMain, runCli } from '../../../kernel/cli.mjs';
 import { runBlenderJob } from '../../../comp/lut/bake-agx.mjs';
 import { deriveViewChain, ffmpegPixels, readChainLock, verifyViewChain } from '../../../comp/lut/view-chain.mjs';
 import { branchFilter } from '../../../comp/stitch.mjs';

@@ -23,7 +23,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { spawnSync } from 'node:child_process';
 import { URL } from 'node:url';
-import { CliError, defineCommand, isMain, runCli } from '../../../../tools/lib/cli.mjs';
+import { CliError, defineCommand, isMain, runCli } from '../../../kernel/cli.mjs';
 import { crs, dot3 } from '../fncheck/registry.mjs';
 import { PRESETS, buildRenderer, missing } from './build.mjs';
 import { IDENTITY, translate, writePack } from './scenepack.mjs';

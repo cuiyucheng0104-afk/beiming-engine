@@ -19,10 +19,12 @@
 //   if (isMain(import.meta.url)) runCli(cmd);
 // run(ctx) 返回 { exitCode?, error?, data?, outputs?, warnings?, runJson? }，或抛 CliError；exitCode 缺省为 0。
 // 选项类型：boolean、string、integer、number、list（可重复，也可用 split 指定分隔符一次给多个）；string 可带 choices。
-import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+export const OUTPUTS_MANIFEST_ENV = 'BEIMING_OUTPUTS_MANIFEST';
 
 /** 退出码（附录 C1）。改动前先改 docs/CLI.md 并通知所有命令的属主。 */
 export const EXIT = Object.freeze({
@@ -172,6 +174,7 @@ function scanGlobals(argv) {
     if (a === '--help' || a === '-h') found.help = true;
     else if (a === '--version') found.version = true;
     else if (a === '--json' || a === '--json=true' || a === '--json=1') found.json = true;
+    else if (a === '--json=false' || a === '--json=0') found.json = false;
   }
   return found;
 }
@@ -326,13 +329,15 @@ export function envelope({ command, exitCode = 0, error = null, outputs = [], ru
 
 export const sha256 = buf => createHash('sha256').update(buf).digest('hex');
 
-/** 本文件是不是被 node 直接执行（而不是被 import）。按真实路径比较：经符号链接或 /tmp 这类别名路径调用也认得出。 */
+/** 本文件是不是被 node 直接执行（而不是被 import）。按真实路径比较：经符号链接、/tmp 别名或 Windows 目录联接调用也认得出。 */
 export function isMain(metaUrl) {
   if (!process.argv[1]) return false;
   try {
     const self = fileURLToPath(metaUrl);
-    const real = p => { try { return realpathSync(p); } catch { return resolve(p); } };
-    return real(resolve(process.argv[1])) === real(self);
+    const real = p => { try { return (realpathSync.native ?? realpathSync)(p); } catch { return resolve(p); } };
+    const a = real(resolve(process.argv[1]));
+    const b = real(self);
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
   } catch { return false; }
 }
 
@@ -350,6 +355,28 @@ function writeSafe(stream, text) {
   try { stream.write(text); } catch (e) { if (e?.code !== 'EPIPE') throw e; }
 }
 
+function writeOutputsManifestFile(file, body) {
+  if (typeof file !== 'string' || !file.trim()) return;
+  const target = file.trim();
+  const dir = dirname(target);
+  let tmp = null, fd = null;
+  try {
+    mkdirSync(dir, { recursive: true });
+    for (let i = 0; i < 16; i++) {
+      const cand = `${target}.${process.pid}-${randomBytes(6).toString('hex')}.tmp`;
+      try { fd = openSync(cand, 'wx'); tmp = cand; break; } catch (e) { if (e?.code !== 'EEXIST') throw e; }
+    }
+    if (!tmp) return;
+    writeFileSync(fd, JSON.stringify(body) + '\n');
+    closeSync(fd);
+    fd = null;
+    renameSync(tmp, target);
+  } catch {
+    if (fd !== null) { try { closeSync(fd); } catch { /* 已关 */ } }
+    if (tmp) { try { rmSync(tmp, { force: true }); } catch { /* 尽力 */ } }
+  }
+}
+
 /**
  * 运行一个命令：解析 → run(ctx) → 输出 → 返回退出码（并设 process.exitCode）。
  * io 可注入 { stdout, stderr, env, exit, signals } 以便测试；默认用 process 的。
@@ -359,6 +386,7 @@ export async function runCli(cmd, argv = process.argv.slice(2), io = {}) {
   const env = io.env ?? process.env;
   const signals = io.signals ?? true;
   const g = scanGlobals(argv);
+  let jsonMode = g.json;
   const warnings = [];
   const cleanups = [];
   let finished = false;
@@ -372,7 +400,18 @@ export async function runCli(cmd, argv = process.argv.slice(2), io = {}) {
       writeSafe(stderr, `错误[${error.code}]：${error.message}\n`);
       if (error.hint) writeSafe(stderr, `提示：${error.hint}\n`);
     }
-    if (g.json) writeSafe(stdout, JSON.stringify(envelope({ command: cmd.name, exitCode: code, error, outputs, runJson, warnings, data }), null, 2) + '\n');
+    const envObj = envelope({ command: cmd.name, exitCode: code, error, outputs, runJson, warnings, data });
+    if (typeof env[OUTPUTS_MANIFEST_ENV] === 'string' && env[OUTPUTS_MANIFEST_ENV].trim()) {
+      writeOutputsManifestFile(env[OUTPUTS_MANIFEST_ENV], {
+        schemaVersion: 1,
+        command: envObj.command,
+        exitCode: envObj.exitCode,
+        ok: envObj.ok,
+        outputs: envObj.outputs,
+        runJson: envObj.runJson,
+      });
+    }
+    if (jsonMode) writeSafe(stdout, JSON.stringify(envObj, null, 2) + '\n');
     if (io.setExitCode !== false) process.exitCode = code;
     return code;
   };
@@ -383,11 +422,12 @@ export async function runCli(cmd, argv = process.argv.slice(2), io = {}) {
   let parsed;
   try { parsed = parseArgs(cmd, argv); } catch (e) {
     if (e instanceof CliError) {
-      if (!g.json) writeSafe(stderr, `用法：${(cmd.usage || [cmd.name])[0]}（完整说明：--help）\n`);
+      if (!jsonMode) writeSafe(stderr, `用法：${(cmd.usage || [cmd.name])[0]}（完整说明：--help）\n`);
       return finish(e.exitCode, { error: e });
     }
     throw e;
   }
+  jsonMode = Boolean(parsed.opts.json);
   const quiet = parsed.opts.quiet;
   const log = {
     info: msg => { if (!quiet) writeSafe(stderr, `${msg}\n`); },
@@ -401,13 +441,13 @@ export async function runCli(cmd, argv = process.argv.slice(2), io = {}) {
     command: cmd.name,
     opts: parsed.opts,
     args: parsed.args,
-    json: parsed.opts.json,
+    json: jsonMode,
     quiet,
     env,
     log,
     warn: log.warn,
     /** 主结果（给人看的）：普通模式写 stdout，--json 模式不写（结果在信封的 data 里）。 */
-    out: text => { if (!parsed.opts.json) writeSafe(stdout, text.endsWith('\n') ? text : `${text}\n`); },
+    out: text => { if (!jsonMode) writeSafe(stdout, text.endsWith('\n') ? text : `${text}\n`); },
     /** 登记异常退出时的清理（信号、抛错）；返回取消登记的函数。清理按登记的倒序执行。 */
     onCleanup: fn => { cleanups.push(fn); return () => { const i = cleanups.indexOf(fn); if (i >= 0) cleanups.splice(i, 1); }; },
   };

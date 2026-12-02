@@ -991,6 +991,32 @@ test('A15-23 活锁持有期间不每轮重复抢 .lock.break 读 .lock，避免
   rmSync(lock);
 });
 
+test('A15-23b 短超时（320 ms）下持锁者在首查后退出，仍可在截止前复查清理陈旧锁', t => {
+  const file = join(tempDir(t, 'short-recheck'), 'ledger.jsonl');
+  const lock = `${file}.lock`;
+  const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
+  writeFileSync(lock, `${process.pid} live-then-dead\n`);
+  let elapsed = 0;
+  let switched = false;
+  t.mock.method(performance, 'now', () => elapsed);
+  t.mock.method(Atomics, 'wait', (_array, _index, _value, ms) => {
+    elapsed += ms;
+    if (!switched && elapsed >= 100) {
+      switched = true;
+      // 模拟持锁进程在第 100 ms 退出（保持同一锁文件节点不变）
+      const st = fs.statSync(lock);
+      writeFileSync(lock, `${deadPid} live-then-dead\n`);
+      fs.utimesSync(lock, st.atime, st.mtime);
+    }
+  });
+  let entered = 0;
+  withFileLock(file, () => { entered += 1; }, 320);
+  assert.equal(entered, 1);
+  assert.equal(switched, true);
+  assert.ok(elapsed < 320, `应在 320 ms 内复查并取锁，实际 ${elapsed} ms`);
+  assert.equal(existsSync(lock), false);
+});
+
 test('A15-24 慢刷盘下 4 进程并发追加不因单进程连抢或重复刷锁饿死超时', { timeout: 30000 }, async t => {
   const file = join(tempDir(t, 'slow-flush'), 'ledger.jsonl');
   const script = `

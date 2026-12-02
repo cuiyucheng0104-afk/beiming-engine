@@ -19,7 +19,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { CliError, defineCommand, isMain, runCli } from '../../../../tools/lib/cli.mjs';
+import { CliError, defineCommand, isMain, runCli } from '../../../kernel/cli.mjs';
 import { readExr } from '../../../verify/exr/exr.mjs';
 import { floorGate, welchGate, THRESHOLDS } from '../../../verify/floorgate.mjs';
 import { hdrFlip } from '../../../verify/hdrflip.mjs';
