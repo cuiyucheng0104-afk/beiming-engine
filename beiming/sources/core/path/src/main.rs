@@ -325,20 +325,20 @@ fn main() -> Result<()> {
                 };
                 let result = match v.get("op") {
                     None => device().and_then(|gpu| game_request(&v, gpu, &presets, std::mem::take(&mut init_ms), &mut hosts)),
-                    Some(op) => (|| {
-                        let args: PackOptions = serde_json::from_value(v.clone())?;
-                        match op.as_str() {
-                            Some("pack-info") => {
-                                let frames: Vec<u32> = serde_json::from_value(v["frames"].clone())?;
-                                Ok(serde_json::json!({ "info": pack_infos(&args, &frames, &presets, None, None)? }))
-                            }
-                            Some("render-pack") => {
-                                let stats = render_pack(args, &presets, Some((device(), init_ms)))?;
-                                init_ms = 0.0;
-                                Ok(serde_json::json!({ "stats": stats }))
-                            }
-                            _ => Err(anyhow!("不认识的作业 op：{op}")),
+                    Some(op) => (|| match op.as_str() {
+                        Some("check-wgsl") => check_wgsl_request(&v, device()?),
+                        Some("pack-info") => {
+                            let args: PackOptions = serde_json::from_value(v.clone())?;
+                            let frames: Vec<u32> = serde_json::from_value(v["frames"].clone())?;
+                            Ok(serde_json::json!({ "info": pack_infos(&args, &frames, &presets, None, None)? }))
                         }
+                        Some("render-pack") => {
+                            let args: PackOptions = serde_json::from_value(v.clone())?;
+                            let stats = render_pack(args, &presets, Some((device(), init_ms)))?;
+                            init_ms = 0.0;
+                            Ok(serde_json::json!({ "stats": stats }))
+                        }
+                        _ => Err(anyhow!("不认识的作业 op：{op}")),
                     })(),
                 };
                 let mut reply = match result {
@@ -379,6 +379,21 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn check_wgsl_request(v: &serde_json::Value, gpu: &gpu::Gpu) -> Result<serde_json::Value> {
+    let material_functions = match v.get("material_functions") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.as_str()),
+        Some(other) => return Err(anyhow!("check-wgsl：material_functions 应为字符串，收到 {other}")),
+    };
+    let hwrt = match v.get("hwrt") {
+        None | Some(serde_json::Value::Null) => gpu.hwrt,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(other) => return Err(anyhow!("check-wgsl：hwrt 应为布尔值，收到 {other}")),
+    };
+    let compile_ms = gpu.check_wgsl(material_functions, gpu.switches, hwrt)?;
+    Ok(serde_json::json!({ "compile_ms": compile_ms, "hwrt": hwrt }))
 }
 
 fn game_request(v: &serde_json::Value, g: &gpu::Gpu, presets: &Path, init_ms: f64, hosts: &mut Hosts) -> Result<serde_json::Value> {
@@ -1017,7 +1032,10 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
         "adapter": g.adapter_info.name, "backend": format!("{:?}", g.adapter_info.backend), "hwrt": g.hwrt,
         "ev100": ev100, "denoise": denoiser, "preset": preset.name,
         "samples_per_sec": (w * h) as f64 * spp as f64 / (trace_ms / 1000.0).max(1e-9),
-        "timings_ms": timings.iter().map(|(k, v)| (k.clone(), serde_json::json!((v * 10.0).round() / 10.0))).collect::<serde_json::Map<_, _>>(),
+        "timings_ms": timings.iter().map(|(k, v)| {
+            let scale = if k == "gpu_trace_ms" { 1000.0 } else { 10.0 };
+            (k.clone(), serde_json::json!((v * scale).round() / scale))
+        }).collect::<serde_json::Map<_, _>>(),
     });
     let mut stats = stats;
     if denoiser == "oidn" {

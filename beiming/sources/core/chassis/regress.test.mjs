@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { COMMIT } from './build.mjs';
-import { BASELINES, OUTPUT_ONLY, baselineName, cargoSummary, compare, tally, upstreamPass } from './regress.mjs';
+import { BASELINES, OUTPUT_ONLY, PERF, baselineName, cargoSummary, compare, summarizePerf, tally, upstreamPass } from './regress.mjs';
 
 const A = 'a'.repeat(64), B = 'b'.repeat(64);
 const sample = () => ({
@@ -132,4 +132,47 @@ fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify({ results: [{ id
 `);
   const scenes = upstreamPass('none', 'sw', { root, out: path.join(root, 'out') });
   assert.match(scenes['furnace/alpha'], /^pass [0-9a-f]{64}$/);
+});
+
+test('性能汇总：聚合 gpuSteadyMs 中位数，无硬件计时时安全退化为 null，且不破坏旧基线对比', () => {
+  assert.ok(Number.isInteger(PERF.warmupSpp) && PERF.warmupSpp > 0 && PERF.warmupSpp < PERF.spp);
+  const withGpu = summarizePerf([
+    { firstFrameMs: 1200, steadyS: 2.2, gpuSteadyMs: 1850.4 },
+    { firstFrameMs: 980, steadyS: 1.9, gpuSteadyMs: 1710.2 },
+    { firstFrameMs: 1050, steadyS: 2.0, gpuSteadyMs: 1760.8 },
+  ]);
+  assert.equal(withGpu.firstFrameMs, 1050);
+  assert.equal(withGpu.steadyS, 2.0);
+  assert.equal(withGpu.gpuSteadyMs, 1760.8);
+  assert.deepEqual(withGpu.samples, {
+    firstFrameMs: [1200, 980, 1050],
+    steadyS: [2.2, 1.9, 2.0],
+    gpuSteadyMs: [1850.4, 1710.2, 1760.8],
+  });
+
+  const withoutGpu = summarizePerf([
+    { firstFrameMs: 1100, steadyS: 2.1, gpuSteadyMs: null },
+    { firstFrameMs: 1000, steadyS: 2.0 },
+    { firstFrameMs: 1050, steadyS: 2.2, gpuSteadyMs: Number.NaN },
+  ]);
+  assert.equal(withoutGpu.gpuSteadyMs, null);
+  assert.deepEqual(withoutGpu.samples.gpuSteadyMs, [null, null, null]);
+
+  // 旧基线缺少 gpuSteadyMs 时，与新测量结果比较不报错也不误告警
+  const oldBase = sample();
+  const newNow = sample();
+  newNow.perf = { ...newNow.perf, gpuSteadyMs: 1760.8, samples: withGpu.samples };
+  assert.deepEqual(compare(oldBase, newNow), { diffs: [], warnings: [] });
+  newNow.perf.gpuSteadyMs = null;
+  assert.deepEqual(compare(oldBase, newNow), { diffs: [], warnings: [] });
+
+  // 新旧均有正 gpuSteadyMs 时，超过 10% 只告警不算差异
+  const gpuBase = sample();
+  gpuBase.perf = { ...gpuBase.perf, gpuSteadyMs: 1000 };
+  const gpuNow = sample();
+  gpuNow.perf = { ...gpuNow.perf, gpuSteadyMs: 1150 };
+  const compared = compare(gpuBase, gpuNow);
+  assert.deepEqual(compared.diffs, []);
+  assert.equal(compared.warnings.length, 1);
+  assert.match(compared.warnings[0], /GPU 稳态变慢.*\+15\.0%/);
 });
