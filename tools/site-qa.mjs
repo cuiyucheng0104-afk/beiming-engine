@@ -33,7 +33,7 @@ import zlib from 'node:zlib';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-import { isMain, scanArgv, wantsLiteralHelp } from './lib/cli.mjs';
+import { isMain, scanArgv } from './lib/cli.mjs';
 import { resolvePython, pythonEnv } from './env/py.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -86,18 +86,24 @@ const USAGE = `用法：node tools/site-qa.mjs --dir <构建目录> --port <端�
   --chrome <路径>       指定 Chromium 可执行文件（默认 playwright-core 自带）`;
 
 function parseArgs(argv) {
-  if (wantsLiteralHelp(argv, { stopAtDelimiter: true })) {
-    console.log(USAGE);
-    process.exit(0);
-  }
   const o = { dir: 'out/site', port: 8110, out: 'out/qa/latest', only: null, server: 'python', build: false, previewsDir: null,
     chrome: process.env.BEIMING_CHROME || null };
   const positionals = scanArgv(argv, {
     isOption: arg => arg.startsWith('-'),
     delimiterAsValue: false,
     apply({ arg, flag, inline, value }) {
-      const val = () => value(() => new QAError(`${flag} 需要一个值`));
+      const val = () => {
+        const v = value(() => new QAError(`${flag} 需要一个值`));
+        if (!String(v).trim()) throw new QAError(`${flag} 需要一个值`);
+        return v;
+      };
       switch (flag) {
+        case '-h':
+        case '--help':
+          if (inline !== undefined) throw new QAError(`不认识的参数：${arg}\n${USAGE}`);
+          console.log(USAGE);
+          process.exit(0);
+          break;
         case '--dir': o.dir = val(); break;
         case '--port': o.port = Number(val()); break;
         case '--out': o.out = val(); break;
@@ -113,6 +119,7 @@ function parseArgs(argv) {
       }
     },
   });
+  if (argv.includes('--')) throw new QAError(`不认识的参数：--\n${USAGE}`);
   if (positionals.length) throw new QAError(`不认识的参数：${positionals[0]}\n${USAGE}`);
   if (!Number.isInteger(o.port) || o.port < 1024 || o.port > 65535) throw new QAError('--port 要是 1024–65535 之间的整数');
   if (!['python', 'range'].includes(o.server)) throw new QAError('--server 只能是 python 或 range');
@@ -120,6 +127,7 @@ function parseArgs(argv) {
   const home = p => (p && p.startsWith('~/') ? path.join(process.env.HOME || '', p.slice(2)) : p);
   o.dir = path.resolve(ROOT, home(o.dir));
   o.out = path.resolve(ROOT, home(o.out));
+  if (o.out === ROOT) throw new QAError('--out 不能指向仓库根目录');
   if (o.previewsDir) o.previewsDir = path.resolve(ROOT, home(o.previewsDir));
   return o;
 }
@@ -1702,6 +1710,7 @@ function gateStatus(id) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   OUT = opts.out;
+  if (!OUT || path.resolve(OUT) === ROOT) throw new QAError('--out 不能指向仓库根目录');
   CHROME = opts.chrome;
   SERVER_KIND = opts.server;
   fs.mkdirSync(OUT, { recursive: true });

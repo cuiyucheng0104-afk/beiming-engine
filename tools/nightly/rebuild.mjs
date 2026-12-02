@@ -391,7 +391,7 @@ export async function runNightlyRebuild(options = {}) {
       createdAt: new Date().toISOString(),
     };
     delete report.hint;
-    report.outputs = writeOut(report);
+    if (exitCode !== 2) report.outputs = writeOut(report);
     return report;
   };
 
@@ -584,6 +584,7 @@ export function parseRebuildArgs(argv) {
   };
   const positionals = scanArgv(argv, {
     isOption: arg => arg.startsWith('-'),
+    delimiterAsValue: false,
     apply({ arg, flag, inline, value }) {
       if (flag === '--help' || flag === '-h') {
         if (inline !== undefined) throw Object.assign(new Error(`未知参数：${arg}`), { exitCode: 2, code: 'usage.unknown-option' });
@@ -597,7 +598,7 @@ export function parseRebuildArgs(argv) {
       }
       if (flag === '--out') {
         const val = value(() => Object.assign(new Error('--out 需要指定目录路径'), { exitCode: 2, code: 'usage.missing-out' }));
-        if (!val || val.startsWith('-')) {
+        if (!val || !val.trim() || val.startsWith('-')) {
           throw Object.assign(new Error('--out 需要指定目录路径'), { exitCode: 2, code: 'usage.missing-out' });
         }
         opts.outDir = path.resolve(val);
@@ -605,7 +606,7 @@ export function parseRebuildArgs(argv) {
       }
       if (flag === '--frames') {
         const val = value(() => Object.assign(new Error('--frames 需要指定正整数'), { exitCode: 2, code: 'usage.invalid-frames' }));
-        if (!val || !/^\d+$/.test(val)) {
+        if (!val || !/^[1-9]\d*$/.test(val)) {
           throw Object.assign(new Error('--frames 需要指定正整数'), { exitCode: 2, code: 'usage.invalid-frames' });
         }
         opts.frames = Number.parseInt(val, 10);
@@ -614,6 +615,9 @@ export function parseRebuildArgs(argv) {
       throw Object.assign(new Error(`未知参数：${arg}`), { exitCode: 2, code: 'usage.unknown-option' });
     },
   });
+  if (argv.includes('--')) {
+    throw Object.assign(new Error('未知参数：--'), { exitCode: 2, code: 'usage.unknown-option' });
+  }
   if (positionals.length) {
     throw Object.assign(new Error(`未知参数：${positionals[0]}`), { exitCode: 2, code: 'usage.unknown-option' });
   }

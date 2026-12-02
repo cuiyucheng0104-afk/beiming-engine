@@ -190,14 +190,14 @@ if (isMain(import.meta.url)) {
   }
   const bad = [];
   let wantJson = false;
-  const positionals = scanArgv(args, {
-    isOption: arg => arg.startsWith('-'),
+  const rest = scanArgv(args, {
+    isOption: () => true,
     apply({ arg, flag, inline }) {
       if (flag === '--json' && inline === undefined) { wantJson = true; return; }
       bad.push(arg);
     },
   });
-  bad.push(...positionals);
+  if (args.includes('--')) bad.push('--', ...rest);
   if (bad.length) { process.stderr.write(`未知参数 ${bad.join(' ')}\n下一步：node tools/repo-check/rules/qa/index.mjs --help\n`); process.exit(2); }
   const res = await runAll();
   const ok = res.every(r => r.ok);

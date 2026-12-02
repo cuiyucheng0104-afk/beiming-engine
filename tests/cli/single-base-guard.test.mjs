@@ -56,41 +56,99 @@ function stripJsComments(src) {
   );
 }
 
+/**
+ * 扫描单个源码文件中绕过 tools/lib/film-json.mjs 的 film.json / filmEffective 散读点。
+ * 覆盖：单行 JSON.parse(readFile*(...))、两步（先读文本变量再 JSON.parse / 先拼路径变量再读并解析）、
+ * 本地 readJson*(...film.json) 与 await json(...film.json)。
+ * 说明：repo-check 规则通过公共上下文 ctx.readJson 读取通用 JSON 缓存，不在本守卫范围内。
+ */
+function findDirectFilmJsonReaders(rel, source) {
+  if (rel === 'tools/lib/film-json.mjs') return [];
+  const code = stripJsComments(source);
+  const lines = code.split(/\r?\n/);
+  const hits = new Set();
+
+  // 逐行追踪指向 film.json 的路径变量与读取出的原始文本变量（仅在其声明行之后生效，避免误伤同名形参）
+  const filmPathVars = new Set();
+  const rawTextVars = new Map();
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const pathAssign = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*[^;\n]*['"]film\.json['"]/.exec(line);
+    if (pathAssign) filmPathVars.add(pathAssign[1]);
+
+    const filmRefPattern = filmPathVars.size
+      ? new RegExp(`(?:film\\.json|filmEffective|${[...filmPathVars].map(v => `\\b${v}\\b`).join('|')})`)
+      : /(?:film\.json|filmEffective)/;
+
+    // 1. 单行直接 JSON.parse(readFileSync / readFile(... film.json / filmEffective / filmPathVar))
+    if (/JSON\.parse\s*\([^)]*(?:readFileSync|readFile)\s*\(/.test(line) && filmRefPattern.test(line)) {
+      hits.add(`${rel}:${i + 1}`);
+      continue;
+    }
+    // 2. 本地 readJson* 辅助直读 film.json（排除 repo-check 上下文的通用 ctx.readJson）
+    if (/(?<!ctx\.)\breadJson(?:File|Safe|IfExists|Sync)?\s*\([^)]*film\.json/.test(line)) {
+      hits.add(`${rel}:${i + 1}`);
+      continue;
+    }
+    // 3. 本地 json(path.join(..., 'film.json')) 包装直读
+    if (/\bawait\s+json\s*\([^)]*film\.json/.test(line)) {
+      hits.add(`${rel}:${i + 1}`);
+      continue;
+    }
+    // 4. 在 film.json 分支里直接 JSON.parse(read(...).text)
+    if (/film\\\.json/.test(line)) {
+      const windowText = lines.slice(i, Math.min(lines.length, i + 4)).join('\n');
+      if (/JSON\.parse\s*\(\s*read\(/.test(windowText)) {
+        hits.add(`${rel}:${i + 1}`);
+      }
+    }
+    // 5. 多行两步：先 const txt = (await) readFileSync/readFile(...film.json/filmPathVar...)，再 JSON.parse(txt)
+    const textAssign = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?(?:[A-Za-z_$][\w$]*\.)?readFile(?:Sync)?\s*\(([^)]*)\)/.exec(line);
+    if (textAssign && filmRefPattern.test(textAssign[2])) {
+      rawTextVars.set(textAssign[1], i + 1);
+      continue;
+    }
+    for (const [varName, declLine] of rawTextVars) {
+      if (new RegExp(`JSON\\.parse\\s*\\([^)]*\\b${varName}\\b`).test(line)) {
+        hits.add(`${rel}:${declLine}`);
+      }
+    }
+  }
+  return [...hits];
+}
+
+/** 仅当文件从 node:util 导入 parseArgs（命名导入或命名空间调用 util.parseArgs）时返回 true。 */
+function importsNodeUtilParseArgs(source) {
+  const code = stripJsComments(source);
+  for (const m of code.matchAll(/import\s+([\s\S]*?)\s+from\s+['"]node:util['"]/g)) {
+    const clause = m[1];
+    if (/\bparseArgs\b/.test(clause)) return true;
+    const ns = /\*\s+as\s+([A-Za-z_$][\w$]*)/.exec(clause);
+    if (ns && new RegExp(`\\b${ns[1]}\\.parseArgs\\b`).test(code)) return true;
+  }
+  return false;
+}
+
+/** 匹配任意手拼的 C2 命令信封对象字面量（含 schemaVersion: 1 及 exitCode / command / outputs / warnings）。 */
+function constructsCommandEnvelopeLiteral(source) {
+  const code = stripJsComments(source);
+  for (const m of code.matchAll(/\{[^{}]{0,600}schemaVersion\s*:\s*1[^{}]{0,600}\}/g)) {
+    const block = m[0];
+    if (/\bexitCode\b/.test(block) && /\bcommand\b/.test(block) && /\boutputs\b/.test(block) && /\bwarnings\b/.test(block)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 test('静态守卫：全仓工具与引擎源码中 film.json 原始读取器计数严格为 1（tools/lib/film-json.mjs）', () => {
   const files = [...walkSourceFiles('tools'), ...walkSourceFiles('engine')];
   const directReaders = [];
 
   for (const rel of files) {
-    if (rel === 'tools/lib/film-json.mjs') continue;
     const raw = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    const code = stripJsComments(raw);
-    const lines = code.split(/\r?\n/);
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      // 1. 直接在同一语句里 JSON.parse(readFileSync / readFile(... film.json / filmEffective ...))
-      if (/JSON\.parse\s*\([^)]*(?:readFileSync|readFile)\s*\([^)]*(?:film\.json|filmEffective|filmJsonPath)/.test(line)) {
-        directReaders.push(`${rel}:${i + 1}`);
-        continue;
-      }
-      // 2. 用本地 readJson* 辅助直读 film.json（排除 repo-check 上下文的通用 ctx.readJson）
-      if (/(?<!ctx\.)\breadJson(?:File|Safe|IfExists|Sync)?\s*\([^)]*film\.json/.test(line)) {
-        directReaders.push(`${rel}:${i + 1}`);
-        continue;
-      }
-      // 3. 本地 json(path.join(..., 'film.json')) 包装直读
-      if (/\bawait\s+json\s*\([^)]*film\.json/.test(line)) {
-        directReaders.push(`${rel}:${i + 1}`);
-        continue;
-      }
-      // 4. 在 film.json 分支里直接 JSON.parse(read(...).text)
-      if (/film\\\.json/.test(line)) {
-        const windowText = lines.slice(i, Math.min(lines.length, i + 4)).join('\n');
-        if (/JSON\.parse\s*\(\s*read\(/.test(windowText)) {
-          directReaders.push(`${rel}:${i + 1}`);
-        }
-      }
-    }
+    directReaders.push(...findDirectFilmJsonReaders(rel, raw));
   }
 
   assert.deepEqual(
@@ -106,7 +164,7 @@ test('静态守卫：tools/ 下 CLI 底座计数严格为 1（tools/lib/cli.mjs�
 
   // 1. 直接从 node:util 导入 parseArgs 的文件只能是 tools/lib/cli.mjs
   const nodeParseArgsUsers = [];
-  // 2. 直接构造 C2 命令信封字面量（schemaVersion: 1 + exitCode + command + outputs + warnings）的文件只能是 tools/lib/cli.mjs
+  // 2. 直接构造 C2 命令信封字面量的文件只能是 tools/lib/cli.mjs
   const rawEnvelopeBuilders = [];
   // 3. 自实现 isMain / isEntry / invokedDirectly 的文件只能是 tools/lib/cli.mjs（单文件上传的 tools/remote/agent.mjs 与独立的 tools/work-plan.mjs 除外）
   const entryDetectors = [];
@@ -116,14 +174,11 @@ test('静态守卫：tools/ 下 CLI 底座计数严格为 1（tools/lib/cli.mjs�
     const raw = fs.readFileSync(path.join(ROOT, rel), 'utf8');
     const code = stripJsComments(raw);
 
-    if (/from\s+['"]node:util['"]/.test(code) && /\bparseArgs\b/.test(code)) {
+    if (importsNodeUtilParseArgs(raw)) {
       nodeParseArgsUsers.push(rel);
     }
 
-    if (
-      /function\s+envelope\b[\s\S]{0,400}schemaVersion\s*:\s*1/.test(code) ||
-      /function\s+commandEnvelope\b[\s\S]{0,400}schemaVersion\s*:\s*1/.test(code)
-    ) {
+    if (constructsCommandEnvelopeLiteral(raw)) {
       rawEnvelopeBuilders.push(rel);
     }
 
@@ -161,6 +216,47 @@ test('静态守卫：tools/ 下 CLI 底座计数严格为 1（tools/lib/cli.mjs�
     const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
     assert.match(src, /lib\/cli\.mjs['"]/, `${rel} 必须复用 tools/lib/cli.mjs`);
   }
+});
+
+test('守卫自测：检测器覆盖单行/多行 film.json 散读、精准 node:util parseArgs 与任意命名的 C2 信封字面量且无误报', () => {
+  // film.json 散读正例：单行与多行先读再解析
+  assert.deepEqual(
+    findDirectFilmJsonReaders('tools/x.mjs', `const doc = JSON.parse(fs.readFileSync(path.join(dir, 'film.json'), 'utf8'));`),
+    ['tools/x.mjs:1'],
+  );
+  assert.deepEqual(
+    findDirectFilmJsonReaders(
+      'tools/x.mjs',
+      `const p = path.join(dir, 'film.json');\nconst raw = fs.readFileSync(p, 'utf8');\nconst doc = JSON.parse(raw);`,
+    ),
+    ['tools/x.mjs:2'],
+  );
+  // film.json 反例：经 tools/lib/film-json.mjs 读取后紧邻读取 lock.json 不误报
+  assert.deepEqual(
+    findDirectFilmJsonReaders(
+      'tools/x.mjs',
+      `const rawFilm = readFilmDocument(path.join(dir, 'film.json')).value;\nconst rawLock = JSON.parse(fs.readFileSync(path.join(dir, 'lock.json'), 'utf8'));`,
+    ),
+    [],
+  );
+
+  // node:util parseArgs 正反例
+  assert.equal(importsNodeUtilParseArgs(`import { parseArgs } from 'node:util';`), true);
+  assert.equal(importsNodeUtilParseArgs(`import * as u from 'node:util';\nu.parseArgs({ args: [] });`), true);
+  assert.equal(
+    importsNodeUtilParseArgs(`import { stripVTControlCharacters } from 'node:util';\nimport { parseArgs } from './lib/cli.mjs';`),
+    false,
+  );
+
+  // C2 信封字面量正反例（任意函数名 / 箭头函数均能捕获，非信封对象不误报）
+  assert.equal(
+    constructsCommandEnvelopeLiteral(`const mk = () => ({ schemaVersion: 1, ok: false, exitCode: 2, command: 'x', error: null, outputs: [], warnings: [] });`),
+    true,
+  );
+  assert.equal(
+    constructsCommandEnvelopeLiteral(`const usage = { schemaVersion: 1, command: 'pathtrace serve', usage: {} };`),
+    false,
+  );
 });
 
 test('tools/lib/film-json.mjs：宽松读取辅助保留 BOM 剥离、null 文档区分与缺失容错', async t => {
@@ -230,7 +326,7 @@ test('tools/lib/cli.mjs：parseNodeArgs、hasFlagBeforeDelimiter 与 isMain 符�
   }
 });
 
-test('收口后的独立工具入口保持帮助、未知参数与 JSON 信封兼容', () => {
+test('收口后的独立工具入口保持帮助、裸 -- 拒收、未知参数顺序与 C2 JSON 信封兼容', () => {
   const siteQaHelp = spawnSync(process.execPath, [path.join(ROOT, 'tools/site-qa.mjs'), '--help'], { encoding: 'utf8' });
   assert.equal(siteQaHelp.status, 0);
   assert.match(siteQaHelp.stdout, /用法：node tools\/site-qa\.mjs/);
@@ -239,10 +335,16 @@ test('收口后的独立工具入口保持帮助、未知参数与 JSON 信封�
   assert.equal(siteQaBad.status, 2);
   assert.match(siteQaBad.stderr, /不认识的参数：--no-such-flag/);
 
-  const qaRuleJson = spawnSync(process.execPath, [path.join(ROOT, 'tools/repo-check/rules/qa/index.mjs'), '--json'], {
-    cwd: ROOT,
-    encoding: 'utf8',
-  });
+  const qaRule = path.join(ROOT, 'tools/repo-check/rules/qa/index.mjs');
+  const qaBareDash = spawnSync(process.execPath, [qaRule, '--'], { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(qaBareDash.status, 2);
+  assert.match(qaBareDash.stderr, /未知参数 --/);
+
+  const qaOrder = spawnSync(process.execPath, [qaRule, 'first', '--second'], { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(qaOrder.status, 2);
+  assert.match(qaOrder.stderr, /未知参数 first --second/);
+
+  const qaRuleJson = spawnSync(process.execPath, [qaRule, '--json'], { cwd: ROOT, encoding: 'utf8' });
   assert.equal(qaRuleJson.status, 0, qaRuleJson.stderr);
   const env = JSON.parse(qaRuleJson.stdout);
   assert.equal(env.schemaVersion, 1);

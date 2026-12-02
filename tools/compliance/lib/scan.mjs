@@ -240,8 +240,9 @@ export function scanRepository({ root = REPO_ROOT, staged = false, only = null, 
             hint: '派生图用 C2PA 工具写入引用原图的新清单，或在该底板条目下写「来源」字段（工具、模型、日期、提示词位置、原图 sha256、人工修改）；见 docs/rights/aigc.md「来源链」' });
         }
         if (/^films\/[^/]+\/film\.json$/.test(rel) || /^routes\/[^/]+\/template\/film\.json$/.test(rel)) {
-          const parsedFilm = tryParseFilmDocument(read(rel).text || '');
-          if (!parsedFilm) continue;   // 结构问题归 film.json 的校验器
+          let parsedFilm;
+          try { parsedFilm = tryParseFilmDocument(read(rel).text || ''); } catch { continue; }   // 读取或结构问题归 film.json 的校验器
+          if (!parsedFilm) continue;
           const film = parsedFilm.value;
           const a = film && film.aigc;
           if (!a || typeof a.contains !== 'boolean') add(AIGC, { file: rel, line: 1, level: 'warn', message: 'film.json 没有声明 aigc.contains（D11：是否含 AI 生成内容）',
