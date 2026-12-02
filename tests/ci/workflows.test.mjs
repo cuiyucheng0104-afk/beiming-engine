@@ -540,6 +540,50 @@ test('conformance-5090.yml：PR 先过轻量 filter，改到帧源且开了 5090
   // 自托管运行器只跑同仓分支的 PR：fork 的代码不受信
   const sameRepo = "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)";
   assert.ok(flat.includes(sameRepo), 'conformance-5090 缺同仓来源守卫');
+  // 一致性运行器必须先核查容器内无 Blender 可执行文件（PATH、环境变量与常见路径），命中时以退出码 3 拦截
+  const noBlenderBlock = runBlocks(gpu, '.github/workflows/conformance-5090.yml').find(b => /which blender/.test(b.text));
+  assert.ok(noBlenderBlock, 'conformance-5090 缺无 Blender 隔离核查步骤');
+  assert.match(noBlenderBlock.text, /command -v blender\b/, '无 Blender 核查需覆盖 command -v blender');
+  assert.match(noBlenderBlock.text, /::error::/, '无 Blender 核查失败时应输出 ::error:: 注解');
+  assert.ok(gpu.indexOf(noBlenderBlock.text.split('\n')[0].trim()) < gpu.indexOf("node --test 'beiming/kernel/conformance/"), '无 Blender 核查要在跑套件之前');
+  if (process.platform !== 'win32') {
+    const nbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'i6-no-blender-'));
+    try {
+      const cleanBin = path.join(nbDir, 'clean-bin');
+      const dirtyBin = path.join(nbDir, 'dirty-bin');
+      const scanDir = path.join(nbDir, 'scan');
+      const scanClean = path.join(nbDir, 'scan-clean');
+      fs.mkdirSync(cleanBin, { recursive: true });
+      fs.mkdirSync(dirtyBin, { recursive: true });
+      fs.mkdirSync(path.join(scanDir, 'blender-5.2'), { recursive: true });
+      fs.mkdirSync(path.join(scanClean, 'blender'), { recursive: true });
+      fs.writeFileSync(path.join(scanClean, 'blender', 'readme.txt'), 'dir named blender only\n');
+      const fakePathBin = path.join(dirtyBin, 'blender');
+      fs.writeFileSync(fakePathBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      const fakeScanBin = path.join(scanDir, 'blender-5.2', 'blender');
+      fs.writeFileSync(fakeScanBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      const bashBin = ['/bin/bash', '/usr/bin/bash'].find(p => fs.existsSync(p)) ?? 'bash';
+      const findBin = ['/usr/bin/find', '/bin/find'].find(p => fs.existsSync(p));
+      const whichBin = ['/usr/bin/which', '/bin/which'].find(p => fs.existsSync(p));
+      if (findBin) fs.symlinkSync(findBin, path.join(cleanBin, 'find'));
+      if (whichBin) fs.symlinkSync(whichBin, path.join(cleanBin, 'which'));
+      const safePath = findBin ? cleanBin : `${cleanBin}:/usr/bin:/bin`;
+      const baseEnv = { ...process.env, PATH: safePath, HOME: nbDir, BLENDER_CHECK_DIRS: scanClean, BEIMING_BLENDER: '', BLENDER_BIN: '' };
+      const rOk = spawnSync(bashBin, ['-c', noBlenderBlock.text], { env: baseEnv, encoding: 'utf8' });
+      assert.equal(rOk.status, 0, `无 Blender 环境应放行：${rOk.stdout} ${rOk.stderr}`);
+      const rPath = spawnSync(bashBin, ['-c', noBlenderBlock.text], { env: { ...baseEnv, PATH: `${dirtyBin}:${safePath}` }, encoding: 'utf8' });
+      assert.equal(rPath.status, 3, `PATH 中存在 blender 时应 exit 3：${rPath.stdout} ${rPath.stderr}`);
+      assert.match(rPath.stdout + rPath.stderr, /::error::/);
+      const rDir = spawnSync(bashBin, ['-c', noBlenderBlock.text], { env: { ...baseEnv, BLENDER_CHECK_DIRS: scanDir }, encoding: 'utf8' });
+      assert.equal(rDir.status, 3, `常见路径中存在 blender 时应 exit 3：${rDir.stdout} ${rDir.stderr}`);
+      assert.match(rDir.stdout + rDir.stderr, /::error::/);
+      const rEnv = spawnSync(bashBin, ['-c', noBlenderBlock.text], { env: { ...baseEnv, BEIMING_BLENDER: fakeScanBin }, encoding: 'utf8' });
+      assert.equal(rEnv.status, 3, `BEIMING_BLENDER 指向可执行文件时应 exit 3：${rEnv.stdout} ${rEnv.stderr}`);
+      assert.match(rEnv.stdout + rEnv.stderr, /::error::/);
+    } finally {
+      fs.rmSync(nbDir, { recursive: true, force: true });
+    }
+  }
   // 一致性要真跑帧源实渲测试（只读表的测试把 render() 改坏也全绿），且先确认浏览器在，免得实渲测试自己跳过
   for (const g of ['beiming/kernel/conformance/', 'beiming/calib/', 'beiming/sources/three/', 'beiming/sources/blender/', 'beiming/host/page/']) {
     assert.ok(gpu.includes(`'${g}*.test.mjs'`), `一致性命令缺 ${g}`);

@@ -1,0 +1,2 @@
+- 新增 RTX 5090 自托管运行器容器化配置（`tools/rtx/runner-container/`），基于 Ubuntu 24.04、NVIDIA Vulkan/EGL 透传、Node 24 与 Playwright Chromium Headless Shell，以非特权最小权限（`--cap-drop=ALL`、`--security-opt=no-new-privileges:true`）运行，并在镜像构建与容器启动时强制校验不含 Blender 可执行文件。
+- 在 `.github/workflows/conformance-5090.yml` 新增无 Blender 隔离核查步骤并补充 `tests/ci/workflows.test.mjs` 正负向校验，对作品画面无影响。

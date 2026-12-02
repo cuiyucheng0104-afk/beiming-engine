@@ -91,6 +91,33 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+      - name: 核查运行器无 Blender 隔离边界（防作弊：PATH 与常见路径不得存在 Blender 可执行文件）
+        run: |
+          set -euo pipefail
+          if command -v blender >/dev/null 2>&1 || (command -v which >/dev/null 2>&1 && which blender >/dev/null 2>&1) || command -v blender-launcher >/dev/null 2>&1; then
+            echo "::error::5090 运行器 PATH 中检测到 Blender 可执行文件，违反无 Blender 隔离约束"
+            exit 3
+          fi
+          for env_bin in "${BEIMING_BLENDER:-}" "${BLENDER_BIN:-}"; do
+            if [ -n "$env_bin" ] && [ -x "$env_bin" ]; then
+              echo "::error::5090 运行器环境变量指向可执行 Blender：${env_bin}"
+              exit 3
+            fi
+          done
+          SEARCH_DIRS="${BLENDER_CHECK_DIRS:-/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:/opt:/snap:/var/lib/flatpak:${HOME}/.local/bin:${HOME}/bin}"
+          FOUND=""
+          IFS=':' read -r -a DIRS <<< "$SEARCH_DIRS"
+          for d in "${DIRS[@]}"; do
+            [ -n "$d" ] && [ -d "$d" ] || continue
+            while IFS= read -r p; do
+              [ -n "$p" ] && [ -x "$p" ] && FOUND="${FOUND:+$FOUND, }${p}"
+            done < <(find "$d" -maxdepth 4 \( -name 'blender' -o -name 'blender-*' \) \( -type f -o -type l \) 2>/dev/null || true)
+          done
+          if [ -n "$FOUND" ]; then
+            echo "::error::5090 运行器常见路径中检测到 Blender 可执行文件：${FOUND}"
+            exit 3
+          fi
+          echo "无 Blender 隔离核查通过（PATH 与常见路径 0 命中）"
       - name: 安装 Node 依赖（按 package-lock.json）
         run: npm ci
       - name: 确认无头浏览器可用（缺了实渲测试会自己跳过，不能当绿灯）

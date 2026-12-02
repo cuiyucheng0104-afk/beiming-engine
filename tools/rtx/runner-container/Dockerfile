@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
+#
+# Reproducible, unprivileged, Blender-free GitHub Actions self-hosted runner image
+# for RTX 5090 conformance and headless Chromium (Vulkan/EGL) verification.
+
+ARG BASE_IMAGE=nvidia/cuda:13.0.0-base-ubuntu24.04
+FROM ${BASE_IMAGE}
+
+ARG NODE_VERSION=24.23.0
+ARG NODE_SHA256=2fc22187ff0f84142061112bb34fa8e1f5161172f0735b8aa98ba45917fa2369
+ARG RUNNER_VERSION=2.338.2
+ARG RUNNER_SHA256=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
+ARG PLAYWRIGHT_VERSION=1.63.0
+ARG RUNNER_UID=1000
+ARG RUNNER_GID=1000
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# 1. Base utilities, Vulkan/EGL/GLVND runtime, Python 3 (for pure-stdlib tests).
+#    Intentionally omits Blender and mesa-vulkan-drivers (avoiding software Lavapipe ICD).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    curl \
+    debianutils \
+    git \
+    gnupg \
+    jq \
+    libdrm2 \
+    libegl1 \
+    libgbm1 \
+    libgl1 \
+    libglx0 \
+    libvulkan1 \
+    locales \
+    procps \
+    python3 \
+    tar \
+    tzdata \
+    unzip \
+    vulkan-tools \
+    xz-utils \
+    zstd \
+  && locale-gen en_US.UTF-8 \
+  && rm -rf /var/lib/apt/lists/*
+
+# 2. Dedicated non-root runner user matching host UID/GID for bind-mounted state/work dirs.
+RUN set -eux; \
+  existing_user="$(getent passwd "${RUNNER_UID}" | cut -d: -f1 || true)"; \
+  if [ -n "${existing_user}" ] && [ "${existing_user}" != "runner" ]; then \
+    userdel -r "${existing_user}" 2>/dev/null || userdel "${existing_user}"; \
+  fi; \
+  existing_group="$(getent group "${RUNNER_GID}" | cut -d: -f1 || true)"; \
+  if [ -n "${existing_group}" ] && [ "${existing_group}" != "runner" ]; then \
+    groupdel "${existing_group}" 2>/dev/null || true; \
+  fi; \
+  groupadd --gid "${RUNNER_GID}" runner; \
+  useradd --uid "${RUNNER_UID}" --gid "${RUNNER_GID}" --create-home --home-dir /home/runner --shell /bin/bash runner
+
+# 3. Pinned Node.js 24 installed into hostedtoolcache so actions/setup-node hits cache immediately.
+RUN set -eux; \
+  curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" -o /tmp/node.tar.xz; \
+  echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c -; \
+  mkdir -p "/opt/hostedtoolcache/node/${NODE_VERSION}/x64"; \
+  tar -xJf /tmp/node.tar.xz --strip-components=1 -C "/opt/hostedtoolcache/node/${NODE_VERSION}/x64"; \
+  touch "/opt/hostedtoolcache/node/${NODE_VERSION}/x64.complete"; \
+  ln -sf "/opt/hostedtoolcache/node/${NODE_VERSION}/x64/bin/node" /usr/local/bin/node; \
+  ln -sf "/opt/hostedtoolcache/node/${NODE_VERSION}/x64/bin/npm" /usr/local/bin/npm; \
+  ln -sf "/opt/hostedtoolcache/node/${NODE_VERSION}/x64/bin/npx" /usr/local/bin/npx; \
+  ln -sf "/opt/hostedtoolcache/node/${NODE_VERSION}/x64/bin/corepack" /usr/local/bin/corepack; \
+  rm -f /tmp/node.tar.xz; \
+  node -v && npm -v
+
+# 4. Playwright Chromium Headless Shell + system shared-library dependencies.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN set -eux; \
+  mkdir -p /tmp/pw-setup "${PLAYWRIGHT_BROWSERS_PATH}"; \
+  cd /tmp/pw-setup; \
+  npm init -y >/dev/null; \
+  npm install --no-save --no-audit --no-fund "playwright-core@${PLAYWRIGHT_VERSION}"; \
+  apt-get update; \
+  ./node_modules/.bin/playwright-core install-deps chromium-headless-shell; \
+  ./node_modules/.bin/playwright-core install chromium-headless-shell; \
+  rm -rf /tmp/pw-setup /var/lib/apt/lists/* /root/.npm; \
+  chown -R runner:runner "${PLAYWRIGHT_BROWSERS_PATH}"
+
+# 5. Pinned GitHub Actions Runner + .NET runtime dependencies.
+RUN set -eux; \
+  mkdir -p /opt/actions-runner /runner-state /runner-work; \
+  curl -fsSL "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz" -o /tmp/actions-runner.tar.gz; \
+  echo "${RUNNER_SHA256}  /tmp/actions-runner.tar.gz" | sha256sum -c -; \
+  tar -xzf /tmp/actions-runner.tar.gz -C /opt/actions-runner; \
+  rm -f /tmp/actions-runner.tar.gz; \
+  apt-get update; \
+  /opt/actions-runner/bin/installdependencies.sh; \
+  rm -rf /var/lib/apt/lists/*; \
+  chown -R runner:runner /opt/actions-runner /opt/hostedtoolcache /runner-state /runner-work /home/runner
+
+COPY --chmod=0755 entrypoint.sh /usr/local/bin/runner-entrypoint.sh
+
+# 6. Anti-cheat build-time assertion: Blender MUST NOT exist anywhere in the image.
+RUN ! command -v blender \
+ && ! command -v blender-launcher \
+ && test -z "$(find / -maxdepth 4 -name blender -type f 2>/dev/null)" \
+ && test -z "$(find / -maxdepth 4 -name 'blender-*' -type f -executable 2>/dev/null)"
+
+ENV LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    HOME=/home/runner \
+    BEIMING_ANGLE=vulkan \
+    RUNNER_TOOL_CACHE=/opt/hostedtoolcache \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,graphics,utility,video,display
+
+USER runner
+WORKDIR /opt/actions-runner
+ENTRYPOINT ["/usr/local/bin/runner-entrypoint.sh"]
