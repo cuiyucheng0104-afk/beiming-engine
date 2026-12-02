@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { shQuote, psQuote, encodePowerShell, remoteCommand, encodeToken, decodeToken } from '../../tools/remote/lib/shell.mjs';
 import { validateMachine, resolveMachine, machinesFile } from '../../tools/remote/lib/profiles.mjs';
 import { isRenderCommand, resolveUsageEvidence, runGrouped, stopChildGracefully } from '../../tools/remote/agent.mjs';
+import { fetchOutputs, allFetched } from '../../tools/remote/cli.mjs';
 import { createRemoteJobHandler, loadQueue, openWorkspace } from '../../beiming/jobs/index.mjs';
 
 export const BEIMING_TEST_SERIAL = '取消后取回的墙钟上界（< 25 秒）';
@@ -1499,6 +1500,132 @@ test('远端代理：已知渲染入口识别（含 package.json 全量渲染脚
     assert.equal(hangStop.method, 'ipc');
     await hangPromise;
     assert.deepEqual(hangKills, ['SIGKILL'], '宽限超时未退出必须回退强杀');
+  } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
+});
+
+test('并发取回同名异内容产物不得覆盖先落盘文件且 allFetched 必须现场复核磁盘哈希防误删远端原件；损坏/不可读远端记录保留真实错误码', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-remote-race-'));
+  try {
+    const srcA = path.join(tmpDir, 'remote-a', 'out', 'shared.txt');
+    const srcB = path.join(tmpDir, 'remote-b', 'out', 'shared.txt');
+    const dest = path.join(tmpDir, 'dest');
+    fs.mkdirSync(path.dirname(srcA), { recursive: true });
+    fs.mkdirSync(path.dirname(srcB), { recursive: true });
+    fs.mkdirSync(dest, { recursive: true });
+    fs.writeFileSync(srcA, 'payload-from-run-A\n');
+    fs.writeFileSync(srcB, 'payload-from-run-B\n');
+    const shaA = createHash('sha256').update(fs.readFileSync(srcA)).digest('hex');
+    const shaB = createHash('sha256').update(fs.readFileSync(srcB)).digest('hex');
+
+    // 1) 精确复现并发窗口：两路都在下载前观察到目标文件不存在，随后 A 先落盘、B 后落盘
+    let arrived = 0;
+    let releaseBoth;
+    const bothInFlight = new Promise(resolve => { releaseBoth = resolve; });
+    let releaseB;
+    const afterA = new Promise(resolve => { releaseB = resolve; });
+    const makeBarrierTransport = isB => ({
+      remotePath: (...segs) => path.join(...segs),
+      get: async (remote, local) => {
+        fs.copyFileSync(remote, local);
+        arrived += 1;
+        if (arrived === 2) releaseBoth();
+        await bothInFlight;
+        if (isB) await afterA;
+      },
+    });
+    const fileA = { path: 'out/shared.txt', size: fs.statSync(srcA).size, sha256: shaA };
+    const fileB = { path: 'out/shared.txt', size: fs.statSync(srcB).size, sha256: shaB };
+    const pA = fetchOutputs(makeBarrierTransport(false), path.join(tmpDir, 'remote-a'), [fileA], dest).then(r => { releaseB(); return r; });
+    const pB = fetchOutputs(makeBarrierTransport(true), path.join(tmpDir, 'remote-b'), [fileB], dest);
+    const [resA, resB] = await Promise.all([pA, pB]);
+
+    const destFile = path.join(dest, 'out', 'shared.txt');
+    assert.equal(fs.readFileSync(destFile, 'utf8'), 'payload-from-run-A\n', '后完成者不得覆盖先落盘的已验收产物');
+    assert.equal(resA.bad.length, 0, JSON.stringify(resA.bad));
+    assert.equal(allFetched([fileA], resA.fetched, resA.bad, dest), true, '先落盘者磁盘哈希一致，允许清理远端');
+    assert.equal(resB.bad.length, 1, '同名异内容后完成者必须报冲突');
+    assert.match(resB.bad[0], /同名但内容不同/);
+    assert.equal(allFetched([fileB], resB.fetched, resB.bad, dest), false, '冲突方严禁清理远端工作树');
+    assert.deepEqual(fs.readdirSync(path.dirname(destFile)).filter(f => f.includes('.part')), [], '不应残留 .part 临时文件');
+
+    // 2) 同名同内容并发取回：两者都成功复用，不报冲突
+    const sameDest = path.join(tmpDir, 'dest-same');
+    fs.mkdirSync(sameDest, { recursive: true });
+    const srcA2 = path.join(tmpDir, 'remote-a2', 'out', 'same.txt');
+    fs.mkdirSync(path.dirname(srcA2), { recursive: true });
+    fs.writeFileSync(srcA2, 'identical-payload\n');
+    const shaSame = createHash('sha256').update('identical-payload\n').digest('hex');
+    const fileSame = { path: 'out/same.txt', size: Buffer.byteLength('identical-payload\n'), sha256: shaSame };
+    let arrivedSame = 0;
+    let releaseSame;
+    const bothSame = new Promise(resolve => { releaseSame = resolve; });
+    const sameTransport = {
+      remotePath: (...segs) => path.join(...segs),
+      get: async (remote, local) => {
+        fs.copyFileSync(remote, local);
+        arrivedSame += 1;
+        if (arrivedSame === 2) releaseSame();
+        await bothSame;
+      },
+    };
+    const [s1, s2] = await Promise.all([
+      fetchOutputs(sameTransport, path.join(tmpDir, 'remote-a2'), [fileSame], sameDest),
+      fetchOutputs(sameTransport, path.join(tmpDir, 'remote-a2'), [fileSame], sameDest),
+    ]);
+    assert.equal(s1.bad.length, 0, JSON.stringify(s1.bad));
+    assert.equal(s2.bad.length, 0, JSON.stringify(s2.bad));
+    assert.equal(allFetched([fileSame], s1.fetched, s1.bad, sameDest), true);
+    assert.equal(allFetched([fileSame], s2.fetched, s2.bad, sameDest), true);
+
+    // 3) allFetched 清理前必须现场复核磁盘哈希：即使历史 fetched 列表记录过旧哈希，磁盘被改写后绝不允许清理远端
+    fs.writeFileSync(destFile, 'tampered-after-fetch\n');
+    assert.equal(allFetched([fileA], resA.fetched, resA.bad, dest), false, '磁盘内容已被篡改，allFetched 必须拒绝放行远端清理');
+
+    // 4) op=record 区分 ENOENT（record-missing）与 JSON 损坏（record-corrupt）及失效锁并发原子接管
+    const m = miniRepo();
+    try {
+      const baseRun = cli(m, ['run', ...local(m), '--no-setup', '--json', '--', 'node', '-e', 'process.exit(0)']);
+      assert.equal(baseRun.status, 0, baseRun.stderr);
+      const baseJson = JSON.parse(baseRun.stdout);
+      const baseId = baseJson.remote.runId;
+      const remoteRecPath = path.join(m.remote, 'runs', `${baseId}.json`);
+      const localRecPath = path.join(m.repo, baseJson.runJson);
+      const treeEmptyPath = path.join(m.remote, 'runs', `${baseId}.tree-empty`);
+      const lockPath = path.join(m.remote, 'locks', `record-${baseId}.json`);
+      const baseRec = JSON.parse(fs.readFileSync(remoteRecPath, 'utf8'));
+      const pendingState = { ...baseRec, cleanup: 'tree-alive', tree: 'tracked', usage: 'incomplete', usageGaps: ['cleanup-tree-alive'] };
+
+      // 4a) 预置死进程（不可能存活的超高 PID）的失效锁 + 4 路并发 fetch，验证原子接管与所有权释放零冲突
+      fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+      fs.writeFileSync(remoteRecPath, JSON.stringify(pendingState, null, 2) + '\n');
+      fs.writeFileSync(localRecPath, JSON.stringify(pendingState, null, 2) + '\n');
+      fs.writeFileSync(treeEmptyPath, '1');
+      fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999999, host: os.hostname(), runId: baseId, startedAt: '2020-01-01T00:00:00.000Z' }));
+      const staleConc = await Promise.all(Array.from({ length: 4 }, () => new Promise(resolve => {
+        const c = spawn(process.execPath, [path.join(m.repo, 'tools/remote/cli.mjs'), 'fetch', ...local(m), '--run', baseId, '--json'], { cwd: m.repo, stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = '', err = '';
+        c.stdout.on('data', d => { out += d; });
+        c.stderr.on('data', d => { err += d; });
+        c.on('close', code => resolve({ code, out, err }));
+      })));
+      for (const r of staleConc) assert.equal(r.code, 0, r.err || r.out);
+      assert.equal(JSON.parse(fs.readFileSync(remoteRecPath, 'utf8')).cleanup, 'complete');
+      assert.equal(fs.existsSync(lockPath), false, '失效锁接管完成后不应残留锁文件');
+      assert.deepEqual(fs.readdirSync(path.dirname(lockPath)).filter(f => f.includes('.reap')), [], '不应残留接管锁文件');
+
+      // 4b) 远端记录 JSON 损坏时必须报 record-corrupt 而非 record-missing
+      fs.writeFileSync(remoteRecPath, '{corrupt-json');
+      fs.rmSync(localRecPath, { force: true });
+      const rCorrupt = cli(m, ['fetch', ...local(m), '--run', baseId, '--json']);
+      assert.equal(rCorrupt.status, 1);
+      assert.equal(JSON.parse(rCorrupt.stdout).error.code, 'record-corrupt');
+
+      // 4c) 远端记录确实不存在时照常报 record-missing
+      fs.rmSync(remoteRecPath, { force: true });
+      const rMissing = cli(m, ['fetch', ...local(m), '--run', baseId, '--json']);
+      assert.equal(rMissing.status, 1);
+      assert.equal(JSON.parse(rMissing.stdout).error.code, 'record-missing');
+    } finally { fs.rmSync(m.base, { recursive: true, force: true }); }
   } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
 });
 

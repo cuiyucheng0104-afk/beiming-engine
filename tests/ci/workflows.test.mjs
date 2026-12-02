@@ -65,39 +65,70 @@ test('同一个 action 在各处用同一个哈希（dependabot 升级时不会�
   assert.ok(seen.size >= 5);
 });
 
-test('工作流里状态检查函数（cancelled / always / success / failure）只允许出现在 if: 条件中，禁止写进非 if: 表达式', () => {
+// 逐键收集 YAML 标量值（覆盖单行、跨行缩进续行与块标量 |/>），供状态函数守卫检查跨行 ${{ ... }} 表达式
+function scanNonIfStatusFns(text, rel) {
+  const statusFnRe = /\b(?:cancelled|always|success|failure)\s*\(/;
+  const lines = text.split(/\r?\n/);
+  const stripComment = s => {
+    let quote = null;
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (quote) {
+        if (quote === '"' && c === '\\') { i++; continue; }
+        if (c === quote) quote = null;
+        continue;
+      }
+      if (c === '"' || c === "'") { quote = c; continue; }
+      if (c === '#' && (i === 0 || /\s/.test(s[i - 1]))) return s.slice(0, i);
+    }
+    return s;
+  };
+  const entries = [];
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const clean = stripComment(raw);
+    const m = /^(\s*)(?:-\s+)?([A-Za-z0-9_.-]+):\s*(.*)$/.exec(clean);
+    if (!m) continue;
+    const keyIndent = m[1].length + (clean.trimStart().startsWith('-') ? 2 : 0);
+    const key = m[2];
+    const rest = m[3].trim();
+    const isBlock = /^[|>][-+]?$/.test(rest);
+    const body = isBlock ? [] : [rest];
+    let j = i + 1;
+    for (; j < lines.length; j++) {
+      const nextRaw = lines[j];
+      if (nextRaw.trim() === '') { body.push(''); continue; }
+      const nextIndent = nextRaw.search(/\S/);
+      if (nextIndent <= keyIndent) break;
+      if (!isBlock) {
+        const nextClean = stripComment(nextRaw);
+        if (/^\s*(?:-\s+)?[A-Za-z0-9_.-]+:\s*/.test(nextClean)) break;
+        body.push(nextClean);
+      } else {
+        body.push(nextRaw);
+      }
+    }
+    entries.push({ key, line: i + 1, value: body.join('\n') });
+    if (isBlock) i = j - 1;
+  }
+  const bad = [];
+  for (const e of entries) {
+    if (e.key === 'if') continue;
+    for (const expr of e.value.matchAll(/\$\{\{([\s\S]*?)\}\}/g)) {
+      if (statusFnRe.test(expr[1])) bad.push(`${rel}:${e.line} ${e.key}: ${expr[0].replace(/\s+/g, ' ')}`);
+    }
+  }
+  return bad;
+}
+
+test('工作流里状态检查函数（cancelled / always / success / failure）只允许出现在 if: 条件中，禁止写进非 if: 表达式（含跨行表达式）', () => {
+  // 守卫自检：跨行非 if: 表达式必被拦截，跨行 if: 块标量正常放行
+  assert.equal(scanNonIfStatusFns('jobs:\n  a:\n    steps:\n      - env:\n          BAD: |\n            ${{\n              cancelled()\n            }}\n', 'synthetic.yml').length, 1);
+  assert.equal(scanNonIfStatusFns('jobs:\n  a:\n    steps:\n      - if: >-\n          !cancelled() &&\n          always()\n        run: echo ok\n', 'synthetic.yml').length, 0);
   const wfDir = path.join(REPO, '.github/workflows');
   const files = fs.readdirSync(wfDir).filter(f => f.endsWith('.yml') || f.endsWith('.yaml')).sort();
   assert.ok(files.length >= 3, '应扫描到至少 3 个工作流文件');
-  const statusFnRe = /\b(?:cancelled|always|success|failure)\s*\(/;
-  const bad = [];
-  for (const name of files) {
-    const rel = `.github/workflows/${name}`;
-    const lines = read(rel).split(/\r?\n/);
-    let inIfBlock = false;
-    let ifIndent = -1;
-    for (let i = 0; i < lines.length; i++) {
-      const raw = lines[i];
-      const noComment = raw.replace(/#.*$/, '');
-      const trimmed = noComment.trim();
-      if (!trimmed) continue;
-      const indent = raw.search(/\S/);
-      if (inIfBlock && indent <= ifIndent) { inIfBlock = false; ifIndent = -1; }
-      const ifMatch = /^(\s*)(?:-\s+)?if:\s*(.*)$/.exec(noComment);
-      if (ifMatch) {
-        const rest = ifMatch[2].trim();
-        if (/^[|>][-+]?$/.test(rest) || rest === '') {
-          inIfBlock = true;
-          ifIndent = ifMatch[1].length + (noComment.trimStart().startsWith('-') ? 2 : 0);
-        }
-        continue;
-      }
-      if (inIfBlock) continue;
-      for (const expr of noComment.matchAll(/\$\{\{([\s\S]*?)\}\}/g)) {
-        if (statusFnRe.test(expr[1])) bad.push(`${rel}:${i + 1} ${trimmed}`);
-      }
-    }
-  }
+  const bad = files.flatMap(name => scanNonIfStatusFns(read(`.github/workflows/${name}`), `.github/workflows/${name}`));
   assert.deepEqual(bad, [], `GitHub Actions 状态检查函数禁止出现在非 if: 表达式中：\n${bad.join('\n')}`);
 });
 
@@ -342,9 +373,13 @@ function renderMatrixLegs(jobText) {
   }));
 }
 
-// 真实源码扫描：识别域内测试文件是否实际依赖无头浏览器（Playwright/Chromium）或 FFmpeg/ffprobe
-function domainMediaDeps(files) {
-  let browser = false, ffmpeg = false;
+// 真实源码扫描（结合 suite.json 显式 requires 声明）：识别域内测试文件是否直接或经声明依赖无头浏览器（Playwright/Chromium）或 FFmpeg/ffprobe。
+// 若某域仅通过跨目录辅助模块间接启动浏览器或 FFmpeg，应在 tests/<域>/suite.json 的 requires 中显式声明 ["browser"] / ["ffmpeg"]，
+// 本函数会同时采信 suite.json 的 requires 与测试文件源码扫描结果，避免间接媒体依赖落进无浏览器/FFmpeg 的 unit-node24。
+function domainMediaDeps(files, config = {}) {
+  const reqs = new Set(Array.isArray(config?.requires) ? config.requires : []);
+  let browser = reqs.has('browser');
+  let ffmpeg = reqs.has('ffmpeg');
   for (const rel of files) {
     if (rel === 'tests/ci/workflows.test.mjs') continue; // 避免本守卫函数自身正则字面量自匹配
     const code = read(rel).replace(/^\s*(?:\/\/|#).*$/gm, '');
@@ -415,14 +450,14 @@ test('分片不重不漏且按真实媒体依赖划分：windows-paths 四路、
   }
   assert.deepEqual([...seenN24.keys()].sort(), all, 'Node 24（unit-node24 + render 五片）并起来要恰好等于不分片时的全集');
 
-  // 3) 真实源码扫描每个域的 browser / ffmpeg 依赖，验证域划分严格符合真实能力需求
-  const filesByDomain = new Map();
+  // 3) 真实源码扫描 + suite.json requires 核对每个域的 browser / ffmpeg 依赖，验证域划分严格符合真实能力需求
+  const infoByDomain = new Map();
   for (const s of allSuites) {
-    if (!filesByDomain.has(s.domain)) filesByDomain.set(s.domain, []);
-    filesByDomain.get(s.domain).push(...s.files);
+    if (!infoByDomain.has(s.domain)) infoByDomain.set(s.domain, { files: [], config: s.config });
+    infoByDomain.get(s.domain).files.push(...s.files);
   }
-  for (const [domain, files] of [...filesByDomain.entries()].sort()) {
-    const deps = domainMediaDeps(files);
+  for (const [domain, info] of [...infoByDomain.entries()].sort()) {
+    const deps = domainMediaDeps(info.files, info.config);
     const leg = domainToLeg.get(domain);
     assert.ok(leg, `域 ${domain} 未分配到任何 Node 24 分片`);
     if (deps.browser) {

@@ -105,25 +105,68 @@ function retrySharing(fn, retries = 20) {
 }
 const rmForce = p => retrySharing(() => fs.rmSync(p, { force: true }));
 
-const held = new Set();
-function tryLock(p, info, staleRetry = true) {
-  try { fs.writeFileSync(p, JSON.stringify(info), { flag: 'wx' }); held.add(p); return true; } catch (e) {
-    if (process.platform === 'win32' && SHARING_CODES.has(e?.code)) {
-      // Windows NTFS 下刚被删掉且尚有读句柄的锁文件处于 delete-pending 状态，独占创建会短暂报 EACCES/EPERM/EBUSY；
-      // 确认父目录仍可写后按锁竞争退避重试，父目录不可写时照常抛错
-      try { fs.accessSync(path.dirname(p), fs.constants.W_OK); return false; } catch { throw e; }
+const held = new Map();
+const readLockMeta = p => {
+  try { return JSON.parse(retrySharing(() => fs.readFileSync(p, 'utf8'), 4)); } catch { return null; }
+};
+const lockIdentity = cur => (cur ? (cur.token || `${cur.pid}:${cur.startedAt || ''}`) : null);
+const isOwnedLock = (p, token) => {
+  const cur = readLockMeta(p);
+  return Boolean(cur && cur.token === token && cur.pid === process.pid);
+};
+function releaseLock(p) {
+  const token = held.get(p);
+  if (!token) return;
+  held.delete(p);
+  try {
+    if (isOwnedLock(p, token)) rmForce(p);
+  } catch { /* 尽力 */ }
+}
+function writeExclusiveLock(p, lockInfo) {
+  retrySharing(() => fs.writeFileSync(p, JSON.stringify(lockInfo), { flag: 'wx' }));
+}
+function tryReapStaleLock(p, staleId) {
+  const reapPath = `${p}.reap`;
+  const reapToken = randomBytes(12).toString('hex');
+  const reapInfo = { pid: process.pid, host: os.hostname(), token: reapToken, startedAt: new Date().toISOString() };
+  try {
+    writeExclusiveLock(reapPath, reapInfo);
+  } catch (e) {
+    if (e?.code !== 'EEXIST') throw e;
+    const reapCur = readLockMeta(reapPath);
+    if (reapCur && reapCur.host === os.hostname() && !holderAlive(reapCur)) {
+      try {
+        if (Date.now() - fs.statSync(reapPath).mtimeMs > 1000) rmForce(reapPath);
+      } catch { /* 已被其他进程清理 */ }
     }
-    if (e.code !== 'EEXIST') throw e;
-    let cur = null;
-    try { cur = JSON.parse(retrySharing(() => fs.readFileSync(p, 'utf8'), 6)); } catch { /* 写到一半 */ }
-    if (staleRetry && cur && cur.host === os.hostname() && !holderAlive(cur)) {
-      try { rmForce(p); } catch { return false; }
-      return tryLock(p, info, false);
+    return false;
+  }
+  try {
+    const latest = readLockMeta(p);
+    if (!latest || lockIdentity(latest) !== staleId || latest.host !== os.hostname() || holderAlive(latest)) return false;
+    rmForce(p);
+    return true;
+  } finally {
+    try { if (isOwnedLock(reapPath, reapToken)) rmForce(reapPath); } catch { /* 尽力 */ }
+  }
+}
+function tryLock(p, info, allowReap = true) {
+  const token = randomBytes(12).toString('hex');
+  const lockInfo = { ...info, token };
+  try {
+    writeExclusiveLock(p, lockInfo);
+    held.set(p, token);
+    return true;
+  } catch (e) {
+    if (e?.code !== 'EEXIST') throw e;
+    const cur = readLockMeta(p);
+    if (allowReap && cur && cur.host === os.hostname() && !holderAlive(cur)) {
+      if (tryReapStaleLock(p, lockIdentity(cur))) return tryLock(p, info, false);
     }
     return false;
   }
 }
-function releaseAll() { for (const p of held) { try { rmForce(p); } catch { /* 尽力 */ } } held.clear(); }
+function releaseAll() { for (const p of [...held.keys()]) releaseLock(p); }
 process.on('exit', releaseAll);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function acquire(names, waitSec, info) {
@@ -302,7 +345,7 @@ async function withRecordLock(runId, fn, waitMs = 5000) {
   try {
     return await fn(locked);
   } finally {
-    if (locked) { try { rmForce(lockPath); } finally { held.delete(lockPath); } }
+    if (locked) releaseLock(lockPath);
   }
 }
 function collectOutput(c, state) {
@@ -684,7 +727,7 @@ async function opRun() {
     log(`setup（共享 Python 环境 ${path.basename(venv)}）…`);
     const t1 = Date.now();
     const s = await runChild('node', [setupJs, '--json', '--venv', venv, '--no-hooks'], { cwd: runDir, env });
-    fs.rmSync(depsLock, { force: true }); held.delete(depsLock);
+    releaseLock(depsLock);
     setupResult = finalEnvelope(s.tail, s);
     timing.setup = (Date.now() - t1) / 1000;
     if (s.code !== 0) {
@@ -858,8 +901,19 @@ async function main() {
     const file = path.join(D.runs, `${req.runId}.json`);
     const treeEmptyPath = path.join(D.runs, `${req.runId}.tree-empty`);
     const readRecord = () => {
+      let raw;
+      try {
+        raw = retrySharing(() => fs.readFileSync(file, 'utf8'));
+      } catch (e) {
+        if (e?.code === 'ENOENT') die(1, 'record-missing', `工作站上没有运行记录 ${req.runId}`);
+        die(1, 'record-read-failed', `读取工作站运行记录 ${req.runId} 失败（${e?.code || 'ERR'}）：${e?.message || e}`);
+      }
       let rec = null;
-      try { rec = JSON.parse(retrySharing(() => fs.readFileSync(file, 'utf8'))); } catch { die(1, 'record-missing', `工作站上没有运行记录 ${req.runId}`); }
+      try {
+        rec = JSON.parse(raw);
+      } catch (e) {
+        die(1, 'record-corrupt', `工作站运行记录 ${req.runId} JSON 损坏：${e?.message || e}`);
+      }
       if (rec?.runId !== req.runId) die(1, 'record-missing', `工作站上的运行记录编号不符：${req.runId}`);
       return rec;
     };

@@ -160,14 +160,17 @@ test('回归：作业的取消、超时收尾、进程树清理、归档后同�
 });
 
 // 造僵尸：直接由 perl 派生三层进程（外层 → 自立进程组的组长 L → 子进程），全程不经 sh、不 exec 切换、不调用 waitpid，
-// 消除原 sh 在打印 $! 与 exec sleep 之间收到 SIGCHLD 顺手收尸的时序竞态。
+// 消除原 sh 在打印 $! 与 exec sleep 之间收到 SIGCHLD 顺手收尸的时序竞态；
+// 外层阻塞监控 stdin 控制管道，测试端断开或超时退出时立即整组强杀 L 及后代，不留孤儿进程。
 // 杀掉 L 的子进程，它成了 L 名下的僵尸；整组杀掉，L 成了外层名下的僵尸，组里只剩僵尸。
 function zombieFamily(t) {
   const script = [
+    'use Errno qw(EINTR);',
     "$SIG{CHLD} = 'DEFAULT';",
     '$| = 1;',
     'my $leader = fork(); die $! unless defined $leader;',
     'if ($leader == 0) {',
+    '  open STDIN, "<", "/dev/null";',
     '  setpgrp(0, 0) or die $!;',
     '  my $child = fork(); die $! unless defined $child;',
     '  if ($child == 0) { open STDOUT, ">", "/dev/null"; open STDERR, ">", "/dev/null"; sleep 60 while 1; }',
@@ -176,11 +179,19 @@ function zombieFamily(t) {
     '  sleep 60 while 1;',
     '}',
     'open STDOUT, ">", "/dev/null"; open STDERR, ">", "/dev/null";',
-    'sleep 60 while 1;',
+    'while (1) {',
+    '  my $n = sysread(STDIN, my $buf, 1);',
+    '  next if !defined($n) && $!{EINTR};',
+    '  last if !defined($n) || $n == 0;',
+    '}',
+    "kill 'KILL', -$leader;",
+    "kill 'KILL', $leader;",
+    'exit 0;',
   ].join('\n');
-  const outer = spawn('perl', ['-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const outer = spawn('perl', ['-e', script], { stdio: ['pipe', 'pipe', 'pipe'] });
   const family = { outer };
   t.after(() => {
+    try { outer.stdin.end(); } catch {}
     for (const target of [family.leader ? -family.leader : null, family.child]) {
       if (target) { try { process.kill(target, 'SIGKILL'); } catch {} }
     }
