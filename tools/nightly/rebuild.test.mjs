@@ -386,12 +386,18 @@ test('rebuild-9 参数错误不得覆写已有报告：--frames=0、--frames 0�
     ['--out', outDir, '--frames', '9999'],
     ['--out', outDir, '--'],
     ['--out='],
+    ['--out', '.'],
+    ['--out=.'],
   ];
   for (const args of cases) {
-    const r = spawnSync(process.execPath, [REBUILD_CLI, ...args, '--json'], { encoding: 'utf8', timeout: 30_000 });
+    const r = spawnSync(process.execPath, [REBUILD_CLI, ...args, '--json'], { cwd: REPO, encoding: 'utf8', timeout: 30_000 });
     assert.equal(r.status, 2, `rebuild ${args.join(' ')} 应退出 2，实际 ${r.status}\nstdout:${r.stdout}\nstderr:${r.stderr}`);
     assert.equal(fs.readFileSync(reportFile, 'utf8'), sentinel, `rebuild ${args.join(' ')} 不得覆写已有 report.json`);
   }
+
+  // 允许带前导零的正整数 --frames 0006
+  assert.equal(parseRebuildArgs(['--frames', '0006']).frames, 6);
+  assert.equal(parseRebuildArgs(['--frames=0006']).frames, 6);
 
   // 冻结 --json 用法错误信封带 schemaVersion: 1
   const badJson = spawnSync(process.execPath, [REBUILD_CLI, '--frames=0', '--json'], { encoding: 'utf8', timeout: 30_000 });

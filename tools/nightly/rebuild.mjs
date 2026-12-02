@@ -601,15 +601,25 @@ export function parseRebuildArgs(argv) {
         if (!val || !val.trim() || val.startsWith('-')) {
           throw Object.assign(new Error('--out 需要指定目录路径'), { exitCode: 2, code: 'usage.missing-out' });
         }
-        opts.outDir = path.resolve(val);
+        const resolvedOut = path.resolve(val);
+        const norm = p => {
+          let r;
+          try { r = (fs.realpathSync.native ?? fs.realpathSync)(p); } catch { r = path.resolve(p); }
+          return process.platform === 'win32' ? r.toLowerCase() : r;
+        };
+        if (norm(resolvedOut) === norm(REPO)) {
+          throw Object.assign(new Error('--out 不能指向仓库根目录'), { exitCode: 2, code: 'usage.invalid-out' });
+        }
+        opts.outDir = resolvedOut;
         return;
       }
       if (flag === '--frames') {
         const val = value(() => Object.assign(new Error('--frames 需要指定正整数'), { exitCode: 2, code: 'usage.invalid-frames' }));
-        if (!val || !/^[1-9]\d*$/.test(val)) {
+        const parsedFrames = val && /^\d+$/.test(val) ? Number.parseInt(val, 10) : NaN;
+        if (!Number.isSafeInteger(parsedFrames) || parsedFrames < 1) {
           throw Object.assign(new Error('--frames 需要指定正整数'), { exitCode: 2, code: 'usage.invalid-frames' });
         }
-        opts.frames = Number.parseInt(val, 10);
+        opts.frames = parsedFrames;
         return;
       }
       throw Object.assign(new Error(`未知参数：${arg}`), { exitCode: 2, code: 'usage.unknown-option' });

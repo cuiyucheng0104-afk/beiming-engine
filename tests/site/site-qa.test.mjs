@@ -643,7 +643,9 @@ test('参数校验与防误删：裸 --、空 --out=、--out 指向仓库根与 
       ['--out', ''],
       ['--out', '.'],
       ['--dir=', '--out', outDir],
+      ['--dir=out/review-no-such-build', '--out', outDir],
       ['--out', outDir, '--bogus', '--help'],
+      ['first', '--help'],
     ];
     for (const args of cases) {
       const r = spawnSync(process.execPath, [SITE_QA, ...args], { cwd: ROOT, encoding: 'utf8', timeout: 15_000 });

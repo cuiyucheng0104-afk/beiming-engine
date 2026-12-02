@@ -30,4 +30,7 @@ macOS arm64 上，Node 24.13.1 与 25.6.0 分别在基线实现及改动后运�
 2. **工具侧 CLI 底座计数 = 1（[`tools/lib/cli.mjs`](../../tools/lib/cli.mjs)）**
    - 在 `tools/lib/cli.mjs` 内集中封装 `parseNodeArgs`（唯一 `node:util` `parseArgs` 入口）、`hasFlagBeforeDelimiter` 与跨平台（含 Windows 大小写不敏感与目录联接）`isMain`。
    - `tools/compliance/lib/cli.mjs`、`tools/env/lib/cli.mjs`、`tools/rtx/capture-bench.mjs` 全部改为经 `tools/lib/cli.mjs` 调用 `parseNodeArgs`、`commandEnvelope`、`EXIT` 与 `isMain`；`tools/site-qa.mjs`、`tools/nightly/rebuild.mjs`、`tools/repo-check/rules/qa/index.mjs` 改为经 `scanArgv`、`wantsLiteralHelp`、`commandEnvelope`、`isMain` 解析与输出；`tools/run-tests.mjs`、`tools/qa/cli.mjs`、`tools/eval/{lib/cli,gates,run,score}.mjs` 同步去除重复的 `isMain` 与前置标志扫描逻辑。
-   - 所有既有命令的 CLI 标志、退出码与人读 stdout/stderr 语义维持兼容；其中 `tools/nightly/rebuild.mjs` 的 `--json` 参数错误输出与 `tools/repo-check/rules/qa/index.mjs --json` 经 `commandEnvelope` 补齐标准 `schemaVersion: 1` 及 C2 信封字段（`outputs`、`runJson`、`warnings`），保留全部原有字段。`tools/site-qa.mjs` 与 `tools/nightly/rebuild.mjs` 在参数校验阶段即拒收裸 `--`、空路径值、指向仓库根的 `--out` 及非正整数 `--frames`（退出 2 且不触碰已有输出目录或报告文件）。
+   - 既有命令的 CLI 标志、退出码与人读 stdout/stderr 语义维持兼容；各独立入口的 JSON 输出明细如下：
+     - `tools/repo-check/rules/qa/index.mjs --json`：经 `commandEnvelope` 保留全部原有字段（`ok`、`exitCode`、`command`、`error`、`outputs`、`runJson`、字符串数组 `warnings`、`result`），补充 `schemaVersion: 1`。
+     - `tools/nightly/rebuild.mjs --json`：参数解析期错误经 `commandEnvelope` 输出 `schemaVersion: 1`、`outputs`、`runJson`、`warnings` 并保留原有 `format`、`ok`、`pass`、`exitCode`、`command`、`error`；运行期错误（含超上限帧数）仍沿用 `failReport` 结构且在退出码 2 时不覆写已有 `report.json`。
+     - `tools/site-qa.mjs` 与 `tools/nightly/rebuild.mjs` 均在清理或写入输出目录前完成参数校验（拒收裸 `--`、空路径值、指向仓库根的 `--out`、非正整数 `--frames`，以及 `site-qa.mjs` 非 `--build` 模式下不存在的 `--dir`），退出 2 且不触碰已有产物。

@@ -69,16 +69,16 @@ function findDirectFilmJsonReaders(rel, source) {
   const hits = new Set();
 
   // 逐行追踪指向 film.json 的路径变量与读取出的原始文本变量（仅在其声明行之后生效，避免误伤同名形参）
-  const filmPathVars = new Set();
+  const filmPathVars = new Map();
   const rawTextVars = new Map();
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const pathAssign = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*[^;\n]*['"]film\.json['"]/.exec(line);
-    if (pathAssign) filmPathVars.add(pathAssign[1]);
+    if (pathAssign) filmPathVars.set(pathAssign[1], i + 1);
 
     const filmRefPattern = filmPathVars.size
-      ? new RegExp(`(?:film\\.json|filmEffective|${[...filmPathVars].map(v => `\\b${v}\\b`).join('|')})`)
+      ? new RegExp(`(?:film\\.json|filmEffective|${[...filmPathVars.keys()].map(v => `\\b${v}\\b`).join('|')})`)
       : /(?:film\.json|filmEffective)/;
 
     // 1. 单行直接 JSON.parse(readFileSync / readFile(... film.json / filmEffective / filmPathVar))
@@ -103,7 +103,7 @@ function findDirectFilmJsonReaders(rel, source) {
         hits.add(`${rel}:${i + 1}`);
       }
     }
-    // 5. 多行两步：先 const txt = (await) readFileSync/readFile(...film.json/filmPathVar...)，再 JSON.parse(txt)
+    // 5. 多行两步（单行读取调用）：先 const txt = (await) readFileSync/readFile(...film.json/filmPathVar...)，再 JSON.parse(txt)
     const textAssign = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?(?:[A-Za-z_$][\w$]*\.)?readFile(?:Sync)?\s*\(([^)]*)\)/.exec(line);
     if (textAssign && filmRefPattern.test(textAssign[2])) {
       rawTextVars.set(textAssign[1], i + 1);
@@ -115,13 +115,28 @@ function findDirectFilmJsonReaders(rel, source) {
       }
     }
   }
+
+  // 6. 调用本身跨多行的 readFileSync(...) / readFile(...) 赋给变量后再 JSON.parse(...)
+  for (const m of code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?(?:[A-Za-z_$][\w$]*\.)?readFile(?:Sync)?\s*\(([\s\S]{0,240}?)\)/g)) {
+    const [, varName, argsText] = m;
+    const declLine = code.slice(0, m.index).split(/\r?\n/).length;
+    const visiblePathVars = [...filmPathVars.entries()].filter(([, ln]) => ln <= declLine).map(([v]) => v);
+    const refRe = visiblePathVars.length
+      ? new RegExp(`(?:film\\.json|filmEffective|${visiblePathVars.map(v => `\\b${v}\\b`).join('|')})`)
+      : /(?:film\.json|filmEffective)/;
+    if (!refRe.test(argsText)) continue;
+    const after = code.slice(m.index + m[0].length);
+    if (new RegExp(`JSON\\.parse\\s*\\([\\s\\S]{0,120}?\\b${varName}\\b`).test(after)) {
+      hits.add(`${rel}:${declLine}`);
+    }
+  }
   return [...hits];
 }
 
 /** 仅当文件从 node:util 导入 parseArgs（命名导入或命名空间调用 util.parseArgs）时返回 true。 */
 function importsNodeUtilParseArgs(source) {
   const code = stripJsComments(source);
-  for (const m of code.matchAll(/import\s+([\s\S]*?)\s+from\s+['"]node:util['"]/g)) {
+  for (const m of code.matchAll(/\bimport\s+([^;]*?)\s+from\s+['"]node:util['"]/g)) {
     const clause = m[1];
     if (/\bparseArgs\b/.test(clause)) return true;
     const ns = /\*\s+as\s+([A-Za-z_$][\w$]*)/.exec(clause);
@@ -130,11 +145,31 @@ function importsNodeUtilParseArgs(source) {
   return false;
 }
 
-/** 匹配任意手拼的 C2 命令信封对象字面量（含 schemaVersion: 1 及 exitCode / command / outputs / warnings）。 */
+/** 匹配任意手拼的 C2 命令信封对象字面量（含 schemaVersion: 1 及 exitCode / command / outputs / warnings，支持嵌套对象如 error: { ... }）。 */
 function constructsCommandEnvelopeLiteral(source) {
   const code = stripJsComments(source);
-  for (const m of code.matchAll(/\{[^{}]{0,600}schemaVersion\s*:\s*1[^{}]{0,600}\}/g)) {
-    const block = m[0];
+  for (const m of code.matchAll(/\bschemaVersion\s*:\s*1\b/g)) {
+    let depth = 0;
+    let start = -1;
+    for (let i = m.index - 1; i >= 0; i--) {
+      if (code[i] === '}') depth++;
+      else if (code[i] === '{') {
+        if (depth === 0) { start = i; break; }
+        depth--;
+      }
+    }
+    if (start < 0) continue;
+    depth = 0;
+    let end = -1;
+    for (let i = start; i < code.length && i - start < 2000; i++) {
+      if (code[i] === '{') depth++;
+      else if (code[i] === '}') {
+        depth--;
+        if (depth === 0) { end = i + 1; break; }
+      }
+    }
+    if (end < 0) continue;
+    const block = code.slice(start, end);
     if (/\bexitCode\b/.test(block) && /\bcommand\b/.test(block) && /\boutputs\b/.test(block) && /\bwarnings\b/.test(block)) {
       return true;
     }
@@ -231,6 +266,13 @@ test('守卫自测：检测器覆盖单行/多行 film.json 散读、精准 node
     ),
     ['tools/x.mjs:2'],
   );
+  assert.deepEqual(
+    findDirectFilmJsonReaders(
+      'tools/x.mjs',
+      `const raw = fs.readFileSync(\n  path.join(dir, 'film.json'),\n  'utf8',\n);\nconst doc = JSON.parse(raw);`,
+    ),
+    ['tools/x.mjs:1'],
+  );
   // film.json 反例：经 tools/lib/film-json.mjs 读取后紧邻读取 lock.json 不误报
   assert.deepEqual(
     findDirectFilmJsonReaders(
@@ -240,17 +282,25 @@ test('守卫自测：检测器覆盖单行/多行 film.json 散读、精准 node
     [],
   );
 
-  // node:util parseArgs 正反例
+  // node:util parseArgs 正反例（含共享 parseArgs 导入在前的顺序）
   assert.equal(importsNodeUtilParseArgs(`import { parseArgs } from 'node:util';`), true);
   assert.equal(importsNodeUtilParseArgs(`import * as u from 'node:util';\nu.parseArgs({ args: [] });`), true);
   assert.equal(
     importsNodeUtilParseArgs(`import { stripVTControlCharacters } from 'node:util';\nimport { parseArgs } from './lib/cli.mjs';`),
     false,
   );
+  assert.equal(
+    importsNodeUtilParseArgs(`import { parseArgs } from './lib/cli.mjs';\nimport { stripVTControlCharacters } from 'node:util';`),
+    false,
+  );
 
-  // C2 信封字面量正反例（任意函数名 / 箭头函数均能捕获，非信封对象不误报）
+  // C2 信封字面量正反例（任意函数名、带嵌套 error 对象均能捕获，非信封对象不误报）
   assert.equal(
     constructsCommandEnvelopeLiteral(`const mk = () => ({ schemaVersion: 1, ok: false, exitCode: 2, command: 'x', error: null, outputs: [], warnings: [] });`),
+    true,
+  );
+  assert.equal(
+    constructsCommandEnvelopeLiteral(`const mk = () => ({ schemaVersion: 1, ok: false, exitCode: 2, command: 'x', error: { code: 'e', message: 'm' }, outputs: [], warnings: [] });`),
     true,
   );
   assert.equal(
@@ -343,6 +393,10 @@ test('收口后的独立工具入口保持帮助、裸 -- 拒收、未知参数�
   const qaOrder = spawnSync(process.execPath, [qaRule, 'first', '--second'], { cwd: ROOT, encoding: 'utf8' });
   assert.equal(qaOrder.status, 2);
   assert.match(qaOrder.stderr, /未知参数 first --second/);
+
+  const qaDashJson = spawnSync(process.execPath, [qaRule, '--', '--json'], { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(qaDashJson.status, 2);
+  assert.match(qaDashJson.stderr, /^未知参数 --\n/);
 
   const qaRuleJson = spawnSync(process.execPath, [qaRule, '--json'], { cwd: ROOT, encoding: 'utf8' });
   assert.equal(qaRuleJson.status, 0, qaRuleJson.stderr);

@@ -89,7 +89,7 @@ function parseArgs(argv) {
   const o = { dir: 'out/site', port: 8110, out: 'out/qa/latest', only: null, server: 'python', build: false, previewsDir: null,
     chrome: process.env.BEIMING_CHROME || null };
   const positionals = scanArgv(argv, {
-    isOption: arg => arg.startsWith('-'),
+    isOption: () => true,
     delimiterAsValue: false,
     apply({ arg, flag, inline, value }) {
       const val = () => {
@@ -1711,6 +1711,7 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   OUT = opts.out;
   if (!OUT || path.resolve(OUT) === ROOT) throw new QAError('--out 不能指向仓库根目录');
+  if (!opts.build && !fs.existsSync(opts.dir)) throw new QAError(`构建目录 ${opts.dir} 不存在：先跑 npm run site:build`);
   CHROME = opts.chrome;
   SERVER_KIND = opts.server;
   fs.mkdirSync(OUT, { recursive: true });

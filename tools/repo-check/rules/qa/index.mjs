@@ -197,7 +197,13 @@ if (isMain(import.meta.url)) {
       bad.push(arg);
     },
   });
-  if (args.includes('--')) bad.push('--', ...rest);
+  if (args.includes('--')) {
+    bad.push('--');
+    for (const a of rest) {
+      if (a === '--json') wantJson = true;
+      else bad.push(a);
+    }
+  }
   if (bad.length) { process.stderr.write(`未知参数 ${bad.join(' ')}\n下一步：node tools/repo-check/rules/qa/index.mjs --help\n`); process.exit(2); }
   const res = await runAll();
   const ok = res.every(r => r.ok);
