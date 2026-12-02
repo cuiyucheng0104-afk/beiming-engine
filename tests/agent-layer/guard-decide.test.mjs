@@ -42,7 +42,7 @@ test('写文件工具：受保护区域拒绝，作品目录放行', () => {
     [R('cases', 'source', 'style-02-watercolor', 'main.js'), 'zone-source'],
     [R('src', 'main.js'), 'zone-src'],
     [R('LICENSE'), 'zone-license'],
-    [R('cases', 'licenses', 'MIT.txt'), 'zone-license'],
+    [R('LICENSES', 'third-party', 'LemoLab-MIT.txt'), 'zone-license'],
     [R('LICENSES', 'MIT.txt'), 'zone-license'],
     [R('cases', 'catalog.json'), 'zone-catalog'],
     [R('.claude', 'settings.json'), 'zone-agent-layer'],

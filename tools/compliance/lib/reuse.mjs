@@ -14,9 +14,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-// reuse 规范明确忽略的文件：许可文件本身、REUSE.toml、LICENSES/ 目录、.git 等。
+// reuse 规范明确忽略的文件：许可文件本身、REUSE.toml、LICENSES/ 顶层 SPDX 许可全文、.git 等。
+// LICENSES/third-party/ 收录带原作者版权行的第三方许可原文，由 REUSE.toml 逐文件标注，不作为顶层 SPDX 模板跳过。
 const IGNORED = [/^LICEN[CS]E([-.].*)?$/, /^COPYING([-.].*)?$/, /^REUSE\.toml$/, /\.license$/, /\.spdx(\.json)?$/];
-export const isReuseIgnored = rel => rel.startsWith('LICENSES/') || rel.startsWith('.reuse/') || IGNORED.some(re => re.test(rel.split('/').pop()));
+const ALLOWED_LIC_SUBDIRS = new Set(['third-party']);
+export const isReuseIgnored = rel => /^LICENSES\/[^/]+$/.test(rel) || rel.startsWith('.reuse/') || IGNORED.some(re => re.test(rel.split('/').pop()));
 
 // ── TOML 子集：注释、[[annotations]]、key = "..." / '...' / 整数 / 字符串数组（可跨行）──
 export function parseReuseToml(text) {
@@ -162,9 +164,14 @@ export function reuseReport({ root, files, read }) {
   }
   if (doc.version !== 1) err('REUSE.toml', `version 应为 1，现在是 ${doc.version}`, '第一个键写 version = 1');
   const licDir = path.join(root, 'LICENSES');
-  const licFiles = fs.existsSync(licDir) ? fs.readdirSync(licDir).filter(f => !f.startsWith('.')) : [];
+  const licEntries = fs.existsSync(licDir) ? fs.readdirSync(licDir, { withFileTypes: true }).filter(e => !e.name.startsWith('.')) : [];
   const available = new Map();   // 标识 → 文件名
-  for (const f of licFiles) {
+  for (const e of licEntries) {
+    if (e.isDirectory()) {
+      if (!ALLOWED_LIC_SUBDIRS.has(e.name)) err(`LICENSES/${e.name}`, `LICENSES/ 里存在未允许的子目录：${e.name}`, '顶层仅放 <SPDX 标识>.txt 或 LicenseRef-<名字>.txt，第三方带署名原文放 LICENSES/third-party/');
+      continue;
+    }
+    const f = e.name;
     const id = f.replace(/\.[^.]+$/, '');
     if (!ID_OK.test(id) || !/\.(txt|md)$/i.test(f)) err(`LICENSES/${f}`, `LICENSES/ 里的文件名不是合法许可标识：${f}`, '文件名写成 <SPDX 标识>.txt，自定义许可写成 LicenseRef-<名字>.txt');
     available.set(id, f);

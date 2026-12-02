@@ -23,6 +23,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CliError, defineCommand, isMain, runCli, sha256 } from './lib/cli.mjs';
+import { readVendorLock, resolveVendorPackage, VENDOR_ENV } from './lib/vendor.mjs';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const OUT_MD = 'routes/c-style/STYLES.md';
@@ -33,14 +34,22 @@ const SY_DIR = 'cases/vendor/sy-style-100', LEMO_DIR = 'cases/vendor/lemo-opusca
 const missing = (message, hint) => new CliError('env.missing-source', message, hint);
 
 // ———————————————————————————— 读数据 ————————————————————————————
-const abs = r => path.join(ROOT, r);
-const read = r => fs.readFileSync(abs(r), 'utf8');
-const isFile = r => { try { return fs.statSync(abs(r)).isFile(); } catch { return false; } };
 const posix = p => p.split(path.sep).join('/');
-const json = r => JSON.parse(read(r));
-
-function need(r) {
-  if (!fs.existsSync(abs(r))) throw missing(`缺少数据源 ${r}`, '这份索引从风格库快照与案例目录生成：确认在完整检出的仓库根目录运行，且没有删掉 cases/vendor 或 cases/catalog.json');
+function makeReader(vendorDirs = null) {
+  const abs = r => {
+    if (vendorDirs) {
+      if (r === LEMO_DIR || r.startsWith(`${LEMO_DIR}/`)) return path.join(vendorDirs.lemo, r.slice(LEMO_DIR.length));
+      if (r === SY_DIR || r.startsWith(`${SY_DIR}/`)) return path.join(vendorDirs.sy, r.slice(SY_DIR.length));
+    }
+    return path.join(ROOT, r);
+  };
+  const read = r => fs.readFileSync(abs(r), 'utf8');
+  const isFile = r => { try { return fs.statSync(abs(r)).isFile(); } catch { return false; } };
+  const json = r => JSON.parse(read(r));
+  const need = r => {
+    if (!fs.existsSync(abs(r))) throw missing(`缺少数据源 ${r}`, `这份索引从风格库快照与案例目录生成：确认在完整检出的仓库根目录运行，且挂载源（--vendor-root / ${VENDOR_ENV} 或仓内 cases/vendor）与 cases/catalog.json 完整`);
+  };
+  return { abs, read, isFile, json, need };
 }
 
 // 执行面检测：顺着引用读页面用到的脚本
@@ -51,13 +60,13 @@ const PATTERNS = [
   ['SVG', /createElementNS\([^)]*svg|<svg[\s>]/],
   ['DOM/CSS', /preserve-3d|perspective\s*:\s*\d/],
 ];
-function surfaces(entry, libRoot) {
+function surfaces(entry, libRoot, io) {
   const seen = new Set(), found = new Set(), queue = [entry];
   while (queue.length) {
     const f = queue.shift();
-    if (seen.has(f) || !isFile(f)) continue;
+    if (seen.has(f) || !io.isFile(f)) continue;
     seen.add(f);
-    const src = read(f);
+    const src = io.read(f);
     for (const [name, re] of PATTERNS) if (re.test(src)) found.add(name);
     const refs = [...src.matchAll(/<script[^>]*\ssrc=["']([^"']+)["']/g), ...src.matchAll(/['"]((?:\.{1,2})?\/[^'"\s]+\.m?js)['"]/g)].map(m => m[1]);
     for (const r of refs) {
@@ -66,7 +75,7 @@ function surfaces(entry, libRoot) {
     }
   }
   if (found.has('three.js')) found.add('WebGL');
-  if (!found.size && isFile(posix(path.join(path.dirname(entry), 'tools/render.py')))) found.add('Python 合成');
+  if (!found.size && io.isFile(posix(path.join(path.dirname(entry), 'tools/render.py')))) found.add('Python 合成');
   const order = ['WebGL', 'three.js', 'Canvas2D', 'SVG', 'DOM/CSS', 'Python 合成'];
   const list = order.filter(k => found.has(k));
   const text = list.filter(k => k !== 'three.js').map(k => (k === 'WebGL' && found.has('three.js') ? 'WebGL（three.js）' : k)).join(' + ') || '未检出';
@@ -78,25 +87,28 @@ const BPM = /(?:\bBPM|\bbpm|\bTEMPO|\btempo)\s*[:=]\s*(\d+(?:\.\d+)?)/g;
 const cell = s => String(s ?? '').replace(/\|/g, '\\|').replace(/\s+/g, ' ').trim();
 const fpsOf = v => { const [a, b = '1'] = String(v || '').split('/'); const x = +a / +b; return Number.isFinite(x) && x > 0 ? +x.toFixed(3) : null; };
 
-function lockInfo() {
-  need('cases/vendor/lock.json');
-  const lock = json('cases/vendor/lock.json'), out = {};
-  for (const r of lock.repositories || []) {
-    out[r.name] = { repository: r.repository, commit: r.commit, short: String(r.commit).slice(0, 7), files: new Map((r.files || []).map(f => [f.path, f.sha256])) };
-  }
-  for (const k of ['lemo-opuscar', 'sy-style-100']) if (!out[k]) throw missing(`cases/vendor/lock.json 里没有 ${k}`, '风格库快照的锁文件不完整：不要手改 lock.json，按 cases/vendor/README.md 的流程重新导入快照');
-  return out;
+function lockInfo({ vendorRoot = null, env = process.env } = {}) {
+  const { vendor, lemo, sy } = readVendorLock({ vendorRoot, env, root: ROOT });
+  const lemoPkg = resolveVendorPackage(vendor, lemo, { root: ROOT });
+  const syPkg = resolveVendorPackage(vendor, sy, { root: ROOT });
+  const fmt = r => ({ repository: r.repository, commit: r.commit, short: String(r.commit).slice(0, 7), files: new Map((r.files || []).map(f => [f.path, f.sha256])) });
+  return {
+    vendor,
+    vendorDirs: { lemo: lemoPkg.dir, sy: syPkg.dir },
+    'lemo-opuscar': fmt(lemo),
+    'sy-style-100': fmt(sy),
+  };
 }
 
 // 我们那部（cases/catalog.json）的页面信息
-function caseInfo(c) {
+function caseInfo(c, io) {
   const pages = c.files.filter(f => /\.(html|js|mjs)$/.test(f.path) && !f.path.startsWith('tools/') && f.source);
   let core = false;
-  for (const f of pages) if (CORE_ABS.test(read(`cases/${f.source}`))) { core = true; break; }
+  for (const f of pages) if (CORE_ABS.test(io.read(`cases/${f.source}`))) { core = true; break; }
   const bpm = new Set();
   for (const f of c.files) {
     if (!f.source || !/\.(js|mjs|py|json)$/.test(f.path)) continue;
-    for (const m of read(`cases/${f.source}`).matchAll(BPM)) { const v = +m[1]; if (v >= 40 && v <= 220) bpm.add(v); }
+    for (const m of io.read(`cases/${f.source}`).matchAll(BPM)) { const v = +m[1]; if (v >= 40 && v <= 220) bpm.add(v); }
   }
   const master = (c.artifacts || []).find(a => a.role === 'master' && a.video) || (c.artifacts || []).find(a => a.video);
   const v = master?.video;
@@ -123,36 +135,38 @@ function section(md, n) {
   return out.join('\n').trim();
 }
 
-export function collect() {
-  for (const r of ['cases/catalog.json', 'cases/references.json', `${SY_DIR}/comp/meta.js`, `${SY_DIR}/docs/STYLES.md`, `${LEMO_DIR}/styles`]) need(r);
-  const lock = lockInfo(), problems = [];
-  const catalog = json('cases/catalog.json'), refs = json('cases/references.json');
+export function collect({ vendorRoot = null, env = process.env } = {}) {
+  const lock = lockInfo({ vendorRoot, env });
+  const io = makeReader(lock.vendorDirs);
+  for (const r of ['cases/catalog.json', 'cases/references.json', `${SY_DIR}/comp/meta.js`, `${SY_DIR}/docs/STYLES.md`, `${LEMO_DIR}/styles`]) io.need(r);
+  const problems = [];
+  const catalog = io.json('cases/catalog.json'), refs = io.json('cases/references.json');
   const caseById = new Map(catalog.cases.map(c => [c.id, c]));
   const lemo = lock['lemo-opuscar'], sy = lock['sy-style-100'];
   const inLock = (lib, rel, what) => { if (!lib.files.has(rel)) problems.push(`${what}：${rel} 不在 cases/vendor/lock.json 的文件清单里（快照与锁不一致）`); };
   const libs = [
     { id: 'lemo', name: 'lemo-opuscar', repository: lemo.repository, commit: lemo.commit, license: 'MIT', author: 'LemoLab', path: LEMO_DIR,
-      guides: ['DIRECTOR.md', 'TECHNIQUE.md', 'MY-STYLES.md'].map(f => `${LEMO_DIR}/${f}`).filter(isFile) },
+      guides: ['DIRECTOR.md', 'TECHNIQUE.md', 'MY-STYLES.md'].map(f => `${LEMO_DIR}/${f}`).filter(io.isFile) },
     { id: 'sy', name: 'sy-style-100', repository: sy.repository, commit: sy.commit, license: 'MIT', author: '肖雄 XIAOXIONG', path: SY_DIR,
-      guides: ['README.md', 'SKILL.md', 'docs/STYLES.md'].map(f => `${SY_DIR}/${f}`).filter(isFile) },
+      guides: ['README.md', 'SKILL.md', 'docs/STYLES.md'].map(f => `${SY_DIR}/${f}`).filter(io.isFile) },
   ];
   for (const l of libs) {
     const lic = `${l.path}/LICENSE`;
-    if (!isFile(lic) || !/MIT License/i.test(read(lic))) problems.push(`${lic}：缺失或不是 MIT 许可文本（索引写的是 MIT，要与许可证一致）`);
+    if (!io.isFile(lic) || !/MIT License/i.test(io.read(lic))) problems.push(`${lic}：缺失或不是 MIT 许可文本（索引写的是 MIT，要与许可证一致）`);
   }
 
   // —— Lemo 66 种 ——
   const exBySlug = new Map(refs.examples.filter(e => e.repository === 'lemo').map(e => [e.id, e]));
   // 按库内编号排（L-01、L-02…），类别按第一次出现的顺序成节
-  const slugs = fs.readdirSync(abs(`${LEMO_DIR}/styles`)).filter(d => !d.startsWith('_') && isFile(`${LEMO_DIR}/styles/${d}/style.json`))
-    .map(d => [json(`${LEMO_DIR}/styles/${d}/style.json`).num, d]).sort((a, b) => String(a[0]).localeCompare(String(b[0])) || a[1].localeCompare(b[1])).map(x => x[1]);
+  const slugs = fs.readdirSync(io.abs(`${LEMO_DIR}/styles`)).filter(d => !d.startsWith('_') && io.isFile(`${LEMO_DIR}/styles/${d}/style.json`))
+    .map(d => [io.json(`${LEMO_DIR}/styles/${d}/style.json`).num, d]).sort((a, b) => String(a[0]).localeCompare(String(b[0])) || a[1].localeCompare(b[1])).map(x => x[1]);
   const styles = [];
   for (const slug of slugs) {
-    const dir = `${LEMO_DIR}/styles/${slug}`, sj = json(`${dir}/style.json`), styleMd = `${dir}/STYLE.md`, demo = `${dir}/demo/index.html`;
+    const dir = `${LEMO_DIR}/styles/${slug}`, sj = io.json(`${dir}/style.json`), styleMd = `${dir}/STYLE.md`, demo = `${dir}/demo/index.html`;
     inLock(lemo, `styles/${slug}/style.json`, `L-${sj.num}`);
-    if (!isFile(styleMd)) problems.push(`${styleMd} 缺失`);
-    const md = isFile(styleMd) ? read(styleMd) : '';
-    const sf = surfaces(demo, LEMO_DIR);
+    if (!io.isFile(styleMd)) problems.push(`${styleMd} 缺失`);
+    const md = io.isFile(styleMd) ? io.read(styleMd) : '';
+    const sf = surfaces(demo, LEMO_DIR, io);
     const local = exBySlug.get(slug)?.localCase || null;
     let ours = null;
     if (local) {
@@ -160,11 +174,11 @@ export function collect() {
       if (!c) problems.push(`cases/references.json 说 ${slug} 的本机案例是 ${local}，但 cases/catalog.json 里没有这条`);
       else {
         if (c.upstreamStyle && c.upstreamStyle !== slug) problems.push(`${local} 的 upstreamStyle 是 ${c.upstreamStyle}，与风格 ${slug} 对不上`);
-        ours = caseInfo(c);
+        ours = caseInfo(c, io);
       }
     }
     const pit = section(md, 9).split('\n').filter(l => l.startsWith('- ')).map(l => l.slice(2).trim());
-    const selfContained = ours ? ours.selfContained : !surfacesUseCore(demo);
+    const selfContained = ours ? ours.selfContained : !surfacesUseCore(demo, io);
     styles.push({
       id: `lemo/${slug}`, code: `L-${sj.num}`, library: 'lemo', upstreamPath: `styles/${slug}`,
       name: { zh: sj.cn, en: sj.en }, category: { zh: sj.category_cn || '', en: sj.category_en || '' },
@@ -176,18 +190,18 @@ export function collect() {
       tempo: ours?.tempo || null, maturity: ours ? 'made' : 'demo',
       case: ours,
       upstreamDemo: { duration: sj.dur ?? null },
-      method: { style: styleMd, demo: isFile(demo) ? demo : null },
+      method: { style: styleMd, demo: io.isFile(demo) ? demo : null },
       gpuEnv: selfContained ? ['BEIMING_ANGLE'] : ['LEMO_ANGLE'],
       source: `lemo-opuscar@${lemo.short}`, license: 'MIT',
     });
   }
 
   // —— SY 20 种 ——
-  const metaSrc = read(`${SY_DIR}/comp/meta.js`);
+  const metaSrc = io.read(`${SY_DIR}/comp/meta.js`);
   const metas = [...metaSrc.matchAll(/\{\s*id:\s*'(\d+)',\s*dir:\s*'([^']+)',\s*zh:\s*\[([^\]]*)\],\s*en:\s*'([^']+)'[\s\S]*?desc:\s*'([^']*)',\s*tags:\s*\[([^\]]*)\]/g)]
     .map(m => ({ id: m[1], dir: m[2], zh: [...m[3].matchAll(/'([^']+)'/g)].map(x => x[1]).join(' · '), en: m[4], desc: m[5], tags: [...m[6].matchAll(/'([^']+)'/g)].map(x => x[1]) }));
   const syDoc = {};
-  for (const line of read(`${SY_DIR}/docs/STYLES.md`).split('\n')) {
+  for (const line of io.read(`${SY_DIR}/docs/STYLES.md`).split('\n')) {
     const m = /^\|\s*(\d{2})\s*\|[^|]*\|\s*([^|]*)\|\s*([^|]*)\|/.exec(line);
     if (m) syDoc[m[1]] = { scene: m[2].trim(), tech: m[3].trim() };
   }
@@ -195,9 +209,9 @@ export function collect() {
   for (const s of metas) {
     const entry = `${SY_DIR}/styles/${s.dir}/index.html`;
     inLock(sy, `styles/${s.dir}/index.html`, `SY-${s.id}`);
-    const page = isFile(entry) ? read(entry) : '';
+    const page = io.isFile(entry) ? io.read(entry) : '';
     if (page && !/Reel\.scene\s*\(/.test(page)) problems.push(`${entry} 里没找到 Reel.scene(...)：SY 页面契约变了，"页面契约"一列要重新核对`);
-    const sf = surfaces(entry, SY_DIR);
+    const sf = surfaces(entry, SY_DIR, io);
     const fonts = [...new Set([...page.matchAll(/px\s+\\?["']([^"'\\]+)\\?["']/g), ...page.matchAll(/px\s+([A-Z][A-Za-z]+)\b/g)].map(m => m[1].trim())
       .concat([...page.matchAll(/font-family\s*:\s*([^;"]+)/g)].flatMap(m => m[1].split(',').map(x => x.replace(/['"]/g, '').trim())))
       .filter(f => f && !/^(serif|sans-serif|monospace|system-ui|cursive|fantasy|inherit)$/i.test(f) && /^[A-Za-z][\w .-]*$/.test(f)))].sort();
@@ -210,7 +224,7 @@ export function collect() {
       surfaces: sf.list.filter(k => k !== 'three.js').concat(sf.list.includes('three.js') ? ['three.js'] : []), surfaceText: sf.text,
       contract: '__seek(t)', renderer: 'sy-render', selfContained: true, needs: [], systemFonts: fonts,
       tempo: { bpm, fps }, maturity: 'method', case: null, upstreamDemo: { duration: dur },
-      method: { style: `${SY_DIR}/docs/STYLES.md`, demo: entry, readme: isFile(`${SY_DIR}/styles/${s.dir}/README.md`) ? `${SY_DIR}/styles/${s.dir}/README.md` : null },
+      method: { style: `${SY_DIR}/docs/STYLES.md`, demo: entry, readme: io.isFile(`${SY_DIR}/styles/${s.dir}/README.md`) ? `${SY_DIR}/styles/${s.dir}/README.md` : null },
       gpuEnv: ['HWGPU', 'BEIMING_ANGLE'],
       source: `sy-style-100@${sy.short}`, license: 'MIT',
     });
@@ -223,15 +237,15 @@ export function collect() {
   for (const c of styleCases) if (!madeCases.has(c.id)) problems.push(`cases/catalog.json 的风格实验 ${c.id}（upstreamStyle ${c.upstreamStyle}）没有对应到任何一式`);
   const ids = new Set();
   for (const s of styles) { if (ids.has(s.id)) problems.push(`编号重复：${s.id}`); ids.add(s.id); }
-  for (const s of styles) for (const f of [s.method.style, s.method.demo, s.case?.entry, s.case?.poster].filter(Boolean)) if (!isFile(f)) problems.push(`${s.id} 引用的 ${f} 不存在`);
-  return { libs, styles, problems, counts: { lemo: lemoRows.length, sy: styles.length - lemoRows.length, made: madeCases.size } };
+  for (const s of styles) for (const f of [s.method.style, s.method.demo, s.case?.entry, s.case?.poster].filter(Boolean)) if (!io.isFile(f)) problems.push(`${s.id} 引用的 ${f} 不存在`);
+  return { libs, styles, problems, counts: { lemo: lemoRows.length, sy: styles.length - lemoRows.length, made: madeCases.size }, vendor: { source: lock.vendor.source, external: lock.vendor.isExternal } };
 }
 
-function surfacesUseCore(demo) {
+function surfacesUseCore(demo, io) {
   // 没有本机案例时（现在没有这种情况）退回看上游示例页本身
-  if (!isFile(demo)) return false;
+  if (!io.isFile(demo)) return false;
   const dir = path.dirname(demo);
-  return fs.readdirSync(abs(dir)).filter(f => /\.(html|js|mjs)$/.test(f)).some(f => CORE_ABS.test(read(`${dir}/${f}`)));
+  return fs.readdirSync(io.abs(dir)).filter(f => /\.(html|js|mjs)$/.test(f)).some(f => CORE_ABS.test(io.read(`${dir}/${f}`)));
 }
 
 // ———————————————————————————— 写表 ————————————————————————————
@@ -368,17 +382,19 @@ export const command = defineCommand({
   name: 'c-styles',
   summary: '86 式风格索引：生成、核对（--check）、按题材查候选（find）',
   usage: [
-    'node tools/c-styles.mjs [--check]',
-    'node tools/c-styles.mjs find <关键词…> [--tech canvas2d|webgl|svg|dom|three] [--contract render|seek] [--made] [--top 5]',
+    'node tools/c-styles.mjs [--check] [--vendor-root <目录>]',
+    'node tools/c-styles.mjs find <关键词…> [--tech canvas2d|webgl|svg|dom|three] [--contract render|seek] [--made] [--top 5] [--vendor-root <目录>]',
   ],
   description: [
     `不带参数：按快照与案例目录重写 ${OUT_MD} 与 ${OUT_JSON}（生成物，别手改）。`,
     '--check：只核对两个文件是否最新、数据有没有矛盾，不写文件。',
     'find：按题材、名称、画面描述给候选打分排序（关键词中英文都行，多个词取并集）；--made 只要我们做过成片的。',
+    `外部源码包挂载：支持 --vendor-root <目录> 或 ${VENDOR_ENV}，默认回落到仓内 cases/vendor。`,
   ],
   positionals: [{ name: 'words', label: '[find <关键词…>]', describe: '查候选：第一个词写 find，后面是关键词', required: false, variadic: true }],
   options: {
     check: { type: 'boolean', describe: '只核对，不写文件（过期或数据矛盾时退出码 4）' },
+    'vendor-root': { type: 'string', arg: '<目录>', describe: `外部源码包根目录（覆盖 ${VENDOR_ENV}；默认回落到仓内 cases/vendor）` },
     tech: { type: 'string', arg: '<执行面>', choices: Object.keys(TECH), describe: 'find：只要用到这种执行面的' },
     contract: { type: 'string', arg: '<契约>', choices: ['render', 'seek'], describe: 'find：页面契约 render(t) 或 __seek(t)' },
     made: { type: 'boolean', describe: 'find：只要我们做过成片的' },
@@ -397,7 +413,7 @@ export const command = defineCommand({
     if (isFind && o.check) throw new CliError('usage.conflict', 'find 不接受 --check', '核对索引：node tools/c-styles.mjs --check');
     const findOnly = FIND_ONLY.filter(k => (k === 'top' ? o.top !== 5 : k === 'made' ? o.made : o[k] !== null));
     if (!isFind && findOnly.length) throw new CliError('usage.find-only', `${findOnly.map(k => `--${k}`).join(' / ')} 只用于 find`, '写成 node tools/c-styles.mjs find <关键词…> --tech …');
-    const data = collect();
+    const data = collect({ vendorRoot: o['vendor-root'] ?? null, env: ctx.env });
     if (isFind) {
       const res = find(data.styles, words.slice(1), o);
       if (!res.length) ctx.out('没有匹配的风格：换个说法（中英文都试试），或去掉 --tech / --contract / --made');
@@ -415,16 +431,17 @@ export const command = defineCommand({
     const targets = [[OUT_MD, md, 'styles-index'], [OUT_JSON, js, 'styles-json']];
     const outputs = targets.map(([f, txt, kind]) => ({ path: f, sha256: sha256(txt), kind }));
     const summary = { styles: data.styles.length, lemo: data.counts.lemo, sy: data.counts.sy, made: data.counts.made };
+    const absOut = f => path.join(ROOT, f);
     if (o.check) {
       // 按 LF 比：仓库 .gitattributes 要求 LF，万一按 CRLF 检出也不误报过期
-      const stale = targets.filter(([f, txt]) => !fs.existsSync(abs(f)) || fs.readFileSync(abs(f), 'utf8').replace(/\r\n/g, '\n') !== txt).map(([f]) => f);
+      const stale = targets.filter(([f, txt]) => !fs.existsSync(absOut(f)) || fs.readFileSync(absOut(f), 'utf8').replace(/\r\n/g, '\n') !== txt).map(([f]) => f);
       if (stale.length) throw new CliError('contract.stale', `${stale.join('、')} 不是最新（与快照或案例目录不一致，或被手改过）`, '运行 node tools/c-styles.mjs 重新生成，再提交生成物；不要手改');
       ctx.out(`${OUT_MD} 与 ${OUT_JSON} 已是最新（${summary.styles} 式：Lemo ${summary.lemo} + SY ${summary.sy}，做过 ${summary.made}）`);
       return { data: summary, outputs };
     }
     for (const [f, txt] of targets) {
-      fs.mkdirSync(path.dirname(abs(f)), { recursive: true });
-      fs.writeFileSync(abs(f), txt);
+      fs.mkdirSync(path.dirname(absOut(f)), { recursive: true });
+      fs.writeFileSync(absOut(f), txt);
     }
     ctx.log.info(`写入 ${OUT_MD}、${OUT_JSON}：${summary.styles} 式（Lemo ${summary.lemo} + SY ${summary.sy}），做过 ${summary.made}`);
     return { data: summary, outputs };

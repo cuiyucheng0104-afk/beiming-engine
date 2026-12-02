@@ -481,7 +481,7 @@ node engine/render/still.mjs . 7.5 --size 3840x2080 --query "dbg=scene&nohud=1" 
 
 - **路径缩写**：`$甲` = `cases/vendor/lemo-opuscar`（风格库甲，固定提交 `bebbbe1a`，MIT，LemoLab）；`$乙` = `cases/vendor/sy-style-100`（风格库乙，固定提交 `e41dee31`，MIT，肖雄 XIAOXIONG）；`<研究工作区>` = 研究期的临时目录，未入库（说明见 [README](README.md) §8）。快照只读，许可与署名不得删改（`AGENTS.md:51,56`；`THIRD-PARTY.md:32-38`）。
 
-- **three.js r170**（MIT）：`package.json:26`，`THIRD-PARTY.md:21`，许可文件 `cases/licenses/three-MIT.txt`。卡通材质是对它的 `MeshToonMaterial` 注入补丁，锚点按 r170 写，升级后锚点缺失会直接报错（`engine/shade/patch.js:18-24`）。本章核对过锚点：
+- **three.js r170**（MIT）：`package.json:26`，`THIRD-PARTY.md:21`，许可文件 `LICENSES/third-party/three-MIT.txt`。卡通材质是对它的 `MeshToonMaterial` 注入补丁，锚点按 r170 写，升级后锚点缺失会直接报错（`engine/shade/patch.js:18-24`）。本章核对过锚点：
   ```sh
   node --input-type=module -e "import * as THREE from 'three'; const a='return mix( 1.0, shadow, shadowIntensity );'; console.log(THREE.REVISION, THREE.ShaderChunk.shadowmap_pars_fragment.split(a).length-1, THREE.ShaderLib.toon.fragmentShader.includes('vec3 outgoingLight = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse + totalEmissiveRadiance;'))"
   # 输出：170 2 true（阴影量化锚点 2 处，被 replaceAll 一起替换；光照锚点存在）

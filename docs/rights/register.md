@@ -24,7 +24,7 @@
 | R07 | 鼓组采样 MuldjordKit（FreePats 版，CC BY 4.0） | Lars Muldjord（drumgizmo.org） | Lars Muldjord（按 CC BY 4.0 公开许可） | CC BY 4.0：可复制、改编、商用，须署名并注明修改 | 公开许可，无期限 | 许可地址 https://creativecommons.org/licenses/by/4.0/（记录在各案例 CREDITS） | 公开许可，按许可义务使用 | 11 |
 | R08 | 图像与视频生成服务：Midjourney、OpenAI GPT Image、Qwen-Image 等生成的画面 | 生成内容的权利归属以各服务条款为准（待补） | Midjourney、OpenAI（按各自服务条款）；Qwen-Image（本地运行的开放权重模型，按模型许可，许可名称待补核） | 待补（各服务的使用条款与套餐：例如审计 COMP-04 提示 Midjourney 对年收入超过 100 万美元的公司要求 Pro 或 Mega 套餐，需核对实际账号） | 待补 | 待补（条款快照与账号套餐记录的存放位置） | 服务条款与套餐待核对 | 12 |
 | R09 | 语音与音乐生成：MiniMax 语音合成、MiniMax-Music3、Edge TTS | 合成语音与音乐的权利归属以各服务或模型的条款为准（待补） | MiniMax（法律主体待补）、微软（Edge 在线朗读服务）等服务方，按各自条款；MiniMax-Music3 本机部署部分按模型许可（待补） | 待补（音色的商用范围、MiniMax-Music3 本机部署所用模型权重的许可） | 待补 | 待补 | 服务条款与套餐待核对 | 9 |
-| R10 | 上游开源快照与随库字体：LemoLab、肖雄 XIAOXIONG、Poly Haven、three.js、OFL 字体 | LemoLab；肖雄 XIAOXIONG；Poly Haven；three.js authors；各字体的版权人（见 REUSE.toml） | 同权利方（公开许可） | lemo-opuscar：代码与文档 MIT，例片与静帧 CC BY 4.0；sy-style-100：MIT；Poly Haven：CC0；three.js：MIT；字体：SIL OFL 1.1 | 公开许可，无期限 | 许可全文在 LICENSES/ 与 cases/licenses/；逐路径对照在 REUSE.toml | 公开许可，按许可义务使用 | — |
+| R10 | 上游开源快照与随库字体：LemoLab、肖雄 XIAOXIONG、Poly Haven、three.js、OFL 字体 | LemoLab；肖雄 XIAOXIONG；Poly Haven；three.js authors；各字体的版权人（见 REUSE.toml） | 同权利方（公开许可） | lemo-opuscar：代码与文档 MIT，例片与静帧 CC BY 4.0；sy-style-100：MIT；Poly Haven：CC0；three.js：MIT；字体：SIL OFL 1.1 | 公开许可，无期限 | 许可全文统一收口在 LICENSES/（含 LICENSES/third-party/）；逐路径对照在 REUSE.toml | 公开许可，按许可义务使用 | — |
 | R11 | 公有领域与开放数据的图像、影像与数据（NASA、美国国会图书馆、USGS、NOAA、Wikimedia 公有领域图、Natural Earth 等） | 各素材来源（见各案例 CREDITS） | 公有领域或 CC0 / PDDL 等开放许可 | 按各自许可；公有领域无署名义务，案例 CREDITS 里的署名是致谢。另：大量风格案例用到 CC0 采样（VSCO 2 CE、VCSL、FreePats 的 CC0 部分），CC0 无署名义务，不逐案登记 | 公开许可，无期限 | 各案例 CREDITS 记录的来源链接 | 公开许可，按许可义务使用 | 17 |
 | R12 | 《北冥》样片与本项目自有影像（底板、样片、展示图、作品站画面） | 待补（根 LICENSE 与 REUSE.toml 暂写「北冥引擎 Beiming Engine」，这是项目名，不是法律主体） | 不适用（自有作品）；如属委托作品，委托方与权利约定待补 | 保留所有权利（LICENSES/LicenseRef-AllRightsReserved.txt） | 待补 | 待补（若《北冥》属于乐奇项目的委托作品，合同中的权利约定存放位置） | 本项目作品，权利主体待补 | — |
 | R13 | 上游原生运行时 RAEA（B 路线 · 北冥原生 · BNE 调用，不随仓库分发） | Shane Murphy（上游仓库 shinyobjectz/raea 的版权人） | 同权利方（按 FSL-1.1-ALv2 公开许可） | FSL-1.1-ALv2：允许内部使用、为本身持有许可的客户提供专业服务；排除竞争性使用（对外提供替代 RAEA 或功能实质相似的商业产品或服务）；每个版本发布满两年转为 Apache-2.0 | 实际运行的 v0.1.4（2026-11-15 发布）于 2028-11-15 转为 Apache-2.0；升级版本时按新版本的发布日另算 | 公开许可，以上游固定提交的 LICENSE 为准；若要对外商业化，所需的书面商业许可或法律意见：待补 | 公开许可，按许可义务使用 | — |
@@ -342,11 +342,11 @@
 
 ## R10 上游开源快照与随库字体：LemoLab、肖雄 XIAOXIONG、Poly Haven、three.js、OFL 字体
 
-- **权利方**：LemoLab；肖雄 XIAOXIONG；Poly Haven；three.js authors；各字体的版权人（见 REUSE.toml）（依据：cases/licenses/、cases/vendor/lemo-opuscar/README.md「Licence」节、cases/vendor/lemo-opuscar/core/assets/polyhaven/SOURCES.md、fonts/LICENSE.md）
+- **权利方**：LemoLab；肖雄 XIAOXIONG；Poly Haven；three.js authors；各字体的版权人（见 REUSE.toml）（依据：LICENSES/third-party/、cases/vendor/lemo-opuscar/README.md「Licence」节、cases/vendor/lemo-opuscar/core/assets/polyhaven/SOURCES.md、fonts/LICENSE.md）
 - **授权方**：同权利方（公开许可）
 - **授权范围**：lemo-opuscar：代码与文档 MIT，例片与静帧 CC BY 4.0；sy-style-100：MIT；Poly Haven：CC0；three.js：MIT；字体：SIL OFL 1.1
 - **期限**：公开许可，无期限
-- **书面证据存放位置**：许可全文在 LICENSES/ 与 cases/licenses/；逐路径对照在 REUSE.toml
+- **书面证据存放位置**：许可全文统一收口在 LICENSES/（含 LICENSES/third-party/）；逐路径对照在 REUSE.toml
 - **状态**：公开许可，按许可义务使用
 - **证据位置**：
   - REUSE.toml
@@ -354,7 +354,7 @@
   - cases/vendor/lock.json（固定提交与逐文件哈希）
 - **义务与做法**：保留版权与许可声明；从上游改写进本仓库主体的代码写来源头（docs/rights/licensing.md）；复用 LemoLab 的例片静帧要按 CC BY 4.0 署名
 - **agent 规则**：不就地修改 cases/vendor/；借鉴上游代码写进 engine/ 等目录时必须加来源头，规范检查 comp.provenance 会查
-- **仓库主体里的相关文件**：`cases/vendor/**`、`cases/licenses/**`、`fonts/**`
+- **仓库主体里的相关文件**：`cases/vendor/**`、`LICENSES/third-party/**`、`fonts/**`
 
 ## R11 公有领域与开放数据的图像、影像与数据（NASA、美国国会图书馆、USGS、NOAA、Wikimedia 公有领域图、Natural Earth 等）
 

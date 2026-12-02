@@ -1230,6 +1230,26 @@ class RealArchiveTests(unittest.TestCase):
         self.assertEqual(json.loads((target/'ARCHIVE-RESTORED.json').read_text(encoding='utf-8'))['relatedCases'],
                          ['keynote-shared'])
 
+    def test_consolidated_licenses_and_external_vendor_mount_errors(self):
+        for name, (src, _) in cb.LICENSE_TEXTS.items():
+            self.assertTrue(src.is_file(), f'LICENSE_TEXTS[{name}] 指向的文件缺失：{src}')
+            self.assertEqual(src.relative_to(cb.ROOT).parts[0], 'LICENSES')
+        missing = Path(tempfile.gettempdir()) / f'casebook-no-such-vendor-{os.getpid()}'
+        with self.assertRaises(cb.CliError) as cm:
+            cb.resolve_vendor_root(missing)
+        self.assertEqual(cm.exception.code, 'env.vendor-missing')
+        old = os.environ.get('BEIMING_VENDOR_ROOT')
+        try:
+            os.environ['BEIMING_VENDOR_ROOT'] = str(missing)
+            with self.assertRaises(cb.CliError) as cm2:
+                cb.resolve_vendor_root(None)
+            self.assertEqual(cm2.exception.code, 'env.vendor-missing')
+        finally:
+            if old is None:
+                os.environ.pop('BEIMING_VENDOR_ROOT', None)
+            else:
+                os.environ['BEIMING_VENDOR_ROOT'] = old
+
 
 if __name__ == '__main__':
     unittest.main()

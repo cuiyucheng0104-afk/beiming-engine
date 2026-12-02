@@ -132,6 +132,37 @@ test('REUSE 覆盖：缺注释、缺许可全文、多余许可都报', () => {
   } finally { rm(dir); }
 });
 
+test('REUSE 覆盖：LICENSES/third-party/ 收录第三方带署名原文（须由 REUSE.toml 标注），其他子目录报错', () => {
+  const dir = mkRepo({
+    'REUSE.toml': [
+      'version = 1',
+      '[[annotations]]',
+      'path = "src/**"',
+      'SPDX-FileCopyrightText = "2026 甲"',
+      'SPDX-License-Identifier = "MIT"',
+      '[[annotations]]',
+      'path = "LICENSES/third-party/Upstream-MIT.txt"',
+      'SPDX-FileCopyrightText = "2026 Upstream"',
+      'SPDX-License-Identifier = "MIT"',
+    ].join('\n') + '\n',
+    'LICENSES/MIT.txt': 'MIT',
+    'LICENSES/third-party/Upstream-MIT.txt': 'MIT License\n',
+    'src/a.js': 'x',
+    'LICENSE': 'MIT',
+  }, { commit: false });
+  try {
+    const files = ['REUSE.toml', 'LICENSES/MIT.txt', 'LICENSES/third-party/Upstream-MIT.txt', 'src/a.js', 'LICENSE'];
+    const read = rel => ({ text: fs.readFileSync(path.join(dir, rel), 'utf8') });
+    const ok = reuseReport({ root: dir, files, read });
+    assert.deepEqual(ok.problems, []);
+    assert.equal(ok.stats.covered, 2);
+
+    fs.mkdirSync(path.join(dir, 'LICENSES', 'unexpected'));
+    const bad = reuseReport({ root: dir, files, read });
+    assert.match(bad.problems.map(p => p.message).join('\n'), /未允许的子目录/);
+  } finally { rm(dir); }
+});
+
 test('允许清单：两类豁免、pending 必填项、过期与 --strict', () => {
   const dir = mkRepo({ 'allow.json': JSON.stringify({ schemaVersion: 1, entries: [
     { rule: 'comp.local-paths', path: 'tests/**', match: 'abs', reason: '测试里的构造样例', added: '2026-11-10' },

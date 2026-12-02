@@ -4,7 +4,7 @@
 
 ## 三条原则
 
-1. **只用固定快照。** 上游风格库按 `cases/vendor/lock.json` 锁定的提交（lemo-opuscar@bebbbe1、sy-style-100@e41dee3）运行，不联网拉代码。大素材（采样乐器等）也按快照里锁好的 sha256 下载，校验不过就不用。
+1. **只用固定快照。** 上游风格库按 `cases/vendor/lock.json` 锁定的提交（lemo-opuscar@bebbbe1、sy-style-100@e41dee3）运行，不联网拉代码。默认从仓内 `cases/vendor/` 读取，也支持通过 `--vendor-root <目录>` 或 `BEIMING_VENDOR_ROOT` 挂载外部只读源码包目录（用法与校验见 [cases/vendor/README.md](../../cases/vendor/README.md)）。大素材（采样乐器等）也按快照里锁好的 sha256 下载，校验不过就不用。
 2. **不改归档，不碰家目录。** `cases/vendor/`、`cases/source/` 只读；运行环境建在 `out/runtime/` 下；`~/lemo-opuscar` 不读不写。
 3. **不要运行 vendor 自带的 `setup.sh`**（`cases/vendor/lemo-opuscar/plugin/skills/lemo-opuscar/scripts/setup.sh`）。它会去找或克隆 `~/lemo-opuscar`，对自己管理的克隆执行 `fetch origin main` 和 `reset --hard`，拿到的是上游最新代码而不是固定快照。上游 `tools/fetch.sh` 出错时也会提示你跑它——别跑，按下面的表处理。
 

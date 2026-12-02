@@ -27,6 +27,49 @@
 
 本机案例中137处逐字相同的上游代码引用这份快照，恢复案例时还原原有路径，不再保存第二份相同源码。其余差异版本仍独立保留。
 
+## 外部源码包挂载（`BEIMING_VENDOR_ROOT` / `--vendor-root`）
+
+当第三方风格库源码包需要挂载在仓库外部只读目录（例如共享盘、本地镜像或后续拆仓后的外部源码包目录）时，`tools/c-runtime.mjs`、`tools/c-styles.mjs` 与 `tools/casebook.py` 均支持按以下优先级解析源码包根目录：
+
+1. **显式 CLI 参数**：`--vendor-root <目录>`（优先级最高）
+2. **环境变量**：`BEIMING_VENDOR_ROOT`
+3. **默认回落**：仓库内 `cases/vendor`
+
+外部挂载目录内需包含 `lemo-opuscar/` 与 `sy-style-100/`（与 `cases/vendor/lock.json` 登记的提交一致；挂载目录本身保持只读，不向其中写入运行时或生成物）。
+
+```bash
+export BEIMING_VENDOR_ROOT="<外部源码包目录>"
+node tools/c-styles.mjs --check
+node tools/c-runtime.mjs setup --dry-run
+node tools/c-runtime.mjs sy 18-ink
+node tools/env/py.mjs tools/casebook.py check
+```
+
+```powershell
+$env:BEIMING_VENDOR_ROOT = '<外部源码包目录>'
+node tools/c-styles.mjs --check
+node tools/c-runtime.mjs setup --dry-run
+node tools/c-runtime.mjs sy 18-ink
+node tools/env/py.mjs tools/casebook.py check
+```
+
+也可在单次调用时通过 `--vendor-root <目录>` 临时指定（覆盖 `BEIMING_VENDOR_ROOT`）：
+
+```bash
+node tools/c-runtime.mjs setup --vendor-root "<外部源码包目录>" --dry-run
+node tools/c-styles.mjs --check --vendor-root "<外部源码包目录>"
+node tools/env/py.mjs tools/casebook.py check --vendor-root "<外部源码包目录>"
+```
+
+### 锁文件校验与错误码
+
+- **可信锁优先**：默认以仓库内 `cases/vendor/lock.json` 为准逐文件校验挂载快照（存在、大小、SHA256）；仅在仓内锁文件缺失时回落读取 `<vendor-root>/lock.json`。若仓内与外部挂载目录同时存在 `lock.json`，工具会先核对两处锁定的提交完全一致。
+- **SY 外部挂载适配**：`engine/render` 静态服务禁止越出仓库根与符号链接逃逸；当 `c-runtime sy` 从仓库外部挂载目录读取 `sy-style-100` 时，会先按 `lock.json` 逐文件校验，再原子暂存到 `<out>/_vendor/sy-style-100` 供适配页通过 `<base href>` 加载，外部挂载源保持只读。
+- **退出码与错误码**：
+  - 退出码 **3**（`env.vendor-missing`）：`--vendor-root` 或 `BEIMING_VENDOR_ROOT` 指向的目录不存在、不是目录，或缺少 `lemo-opuscar/`、`sy-style-100/` 子目录。
+  - 退出码 **3**（`env.vendor-lock-missing`）：仓内 `cases/vendor/lock.json` 与挂载目录 `lock.json` 均不存在。
+  - 退出码 **4**（`contract.vendor-lock-mismatch` / `contract.c-runtime`）：外部 `lock.json` 提交与仓内锁不一致、锁文件损坏，或挂载快照的文件清单/大小/SHA256 与锁文件不符。
+
 ## 上游指令与本仓库做法对照
 
 两套库写给"在它们自己的仓库里干活"的 agent；搬进本仓库后，下列说法不适用。行号对应固定快照。

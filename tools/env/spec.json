@@ -1461,6 +1461,16 @@
       "external": "cases/vendor/sy-style-100/render.js"
     },
     {
+      "name": "BEIMING_VENDOR_ROOT",
+      "group": "C 路线历史复刻",
+      "purpose": "外部第三方风格库快照挂载根目录（包含 lemo-opuscar/ 与 sy-style-100/）；显式 --vendor-root 优先，未设时默认回落到仓内 cases/vendor；挂载目录仍按 cases/vendor/lock.json 逐文件校验",
+      "default": "仓内 cases/vendor",
+      "readBy": [
+        "tools/lib/vendor.mjs",
+        "tools/casebook.py"
+      ]
+    },
+    {
       "name": "PLAYWRIGHT_BROWSERS_PATH",
       "group": "安装与镜像",
       "purpose": "浏览器安装目录；设成仓库内 .cache/ms-playwright 可避免与别的项目共用全局缓存",

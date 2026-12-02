@@ -34,6 +34,7 @@ from cli import ArgumentParser, CliError, run  # noqa: E402  命令约定库（d
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE = ROOT / 'cases'
+VENDOR_ENV = 'BEIMING_VENDOR_ROOT'
 PACK_ORIGIN = 'https://github.com/cuiyucheng0104-afk/beiming-engine/releases/download/'
 CHUNK = 1 << 20
 VERIFIED = '.casebook-verified.json'        # pack folder: (size, mtime) of packs already hashed
@@ -772,22 +773,62 @@ def check_modes(modes, summary, problems):
     summary['fileModes'] = 'checked'
 
 
-def check_vendor(lock, crlf, summary, problems):
+def resolve_vendor_root(vendor_root=None):
+    """Resolve external vendor mount root: --vendor-root > BEIMING_VENDOR_ROOT > cases/vendor."""
+    env_val = os.environ.get(VENDOR_ENV, '').strip()
+    if vendor_root is not None:
+        raw, source = Path(vendor_root), '--vendor-root'
+    elif env_val:
+        raw, source = Path(env_val), VENDOR_ENV
+    else:
+        return ARCHIVE / 'vendor'
+    resolved = raw.expanduser().resolve()
+    if not resolved.is_dir():
+        raise CliError(
+            'env.vendor-missing',
+            f'外部源码包根目录不存在或不是目录：{resolved}（来源：{source}）',
+            hint=f'确认挂载目录已就绪，或取消 --vendor-root / {VENDOR_ENV} 以回落到仓内 cases/vendor',
+        )
+    return resolved
+
+
+def resolve_archive_source(rel, vendor_root=None):
+    """Resolve an archive-relative source path; vendor/* redirects to vendor_root when mounted externally.
+    Allows top-level package directories (e.g. lemo-opuscar, sy-style-100) under vendor_root to be symlinks
+    while still enforcing safe_path containment for every path inside the package."""
+    if rel.startswith('vendor/') and vendor_root is not None and vendor_root != ARCHIVE / 'vendor':
+        sub = rel[len('vendor/'):]
+        p = PurePosixPath(sub)
+        if not sub or p.is_absolute() or '..' in p.parts or '\\' in sub or ':' in sub:
+            raise ValueError(f'Unsafe archive path: {rel}')
+        pkg_root = (vendor_root / p.parts[0]).resolve()
+        if len(p.parts) == 1:
+            return pkg_root
+        return safe_path(pkg_root, PurePosixPath(*p.parts[1:]).as_posix())
+    return safe_path(ARCHIVE, rel)
+
+
+def check_vendor(lock, crlf, summary, problems, vendor_root=None):
     modes, files, repos = [], 0, 0
     for repo in json.loads(lock.read_text(encoding='utf-8'))['repositories']:
         repos += 1
         try:
-            folder = safe_path(ARCHIVE, repo['path'])
+            folder = resolve_archive_source(repo['path'], vendor_root)
         except ValueError as error:
             problems.append(f'vendor/lock.json {repo.get("name")}: {error}')
             continue
+        if not folder.is_dir():
+            problems.append(f'Vendor snapshot directory missing: {repo["name"]} ({folder})')
+            continue
         expected = {f['path'] for f in repo['files']}
         keep_dirs = {str(p) for f in expected for p in PurePosixPath(f).parents}
-        ignore = GitIgnore(ARCHIVE.parent)
+        folder_root = folder.resolve()
+        repo_root = ARCHIVE.parent.resolve()
+        ignore = GitIgnore(repo_root if folder_root.is_relative_to(repo_root) else folder_root)
         actual, extra = set(), []
-        for dirpath, dirnames, filenames in os.walk(folder):
+        for dirpath, dirnames, filenames in os.walk(folder_root):
             here = Path(dirpath)
-            rel_dir = here.relative_to(folder).as_posix()
+            rel_dir = here.relative_to(folder_root).as_posix()
             rel = (lambda n: n if rel_dir == '.' else f'{rel_dir}/{n}')
             dirnames[:] = [d for d in dirnames if rel(d) in keep_dirs or not (
                 d in LOCAL_DIRS or ignore.ignored(here / d, True))]
@@ -1177,13 +1218,14 @@ def check_rights(manifest, summary, problems):
                                   f'{"、".join(mixed)}；新打的包要分 audience=public / internal。')
 
 
-def check(manifest, summary=None, rights=False):
+def check(manifest, summary=None, rights=False, vendor_root=None):
     """Verify catalog and archive, collecting every problem before failing (CheckFailed lists them all).
     `summary`, when given, receives 'notices' (worth reading although the check passed), 'fileModes'
     (checked, skipped, unsupported or absent), 'vendorFiles' and 'vendorRepos'. `rights` also compares the
     rights fields with docs/rights/register.json and audits the packs. Returns (records, sources)."""
     summary = {} if summary is None else summary
     summary.setdefault('notices', [])
+    vroot = resolve_vendor_root(vendor_root)
     problems = []
     layout = Layout(manifest)
     check_layout(manifest, layout, problems)
@@ -1216,7 +1258,7 @@ def check(manifest, summary=None, rights=False):
             paths.add(key)
             if 'source' in item:
                 try:
-                    p = safe_path(ARCHIVE, item['source'])
+                    p = resolve_archive_source(item['source'], vroot)
                 except ValueError as error:
                     problems.append(f'{label}: source {error}')
                     continue
@@ -1256,8 +1298,10 @@ def check(manifest, summary=None, rights=False):
             problems.append(f'Missing entry point: {cid}')
     check_stray_sources(set(verified), problems)
     lock = ARCHIVE / 'vendor/lock.json'
+    if not lock.exists() and (vroot / 'lock.json').exists():
+        lock = vroot / 'lock.json'
     if lock.exists():
-        check_vendor(lock, crlf, summary, problems)
+        check_vendor(lock, crlf, summary, problems, vendor_root=vroot)
     if crlf:
         problems.append(f'Checksum mismatch（换行被改成 CRLF）：{len(crlf)} 个文件{listing(crlf, 10)}\n{CRLF_HINT}')
     check_cards(manifest, summary, problems)
@@ -1328,9 +1372,9 @@ def plan_restore(manifest, case_id, output, pack_dir, source_only=False, include
 
 LICENSE_TEXTS = {   # restore 复制进 ARCHIVE-LICENSES/ 的许可文本：键 → (源文件, 什么时候需要)
     'LicenseRef-Casebook-Archive.txt': (ROOT / 'LICENSES' / 'LicenseRef-Casebook-Archive.txt', '归档源码与文本的权利说明（每个案例都带）'),
-    'OFL-1.1.txt': (ARCHIVE / 'licenses' / 'OFL-1.1.txt', '案例里有字体文件（OFL 第 2 条：随字体分发许可全文；子集也是修改版）'),
-    'LemoLab-MIT.txt': (ARCHIVE / 'licenses' / 'LemoLab-MIT.txt', '用到或改写了 LemoLab lemo-opuscar 的代码'),
-    'three-MIT.txt': (ARCHIVE / 'licenses' / 'three-MIT.txt', '打包了 three.js'),
+    'OFL-1.1.txt': (ROOT / 'LICENSES' / 'OFL-1.1.txt', '案例里有字体文件（OFL 第 2 条：随字体分发许可全文；子集也是修改版）'),
+    'LemoLab-MIT.txt': (ROOT / 'LICENSES' / 'third-party' / 'LemoLab-MIT.txt', '用到或改写了 LemoLab lemo-opuscar 的代码'),
+    'three-MIT.txt': (ROOT / 'LICENSES' / 'third-party' / 'three-MIT.txt', '打包了 three.js'),
     'CC-BY-4.0.txt': (ROOT / 'LICENSES' / 'CC-BY-4.0.txt', '用了 CC BY 4.0 的素材（署名见 RIGHTS.json）'),
 }
 
@@ -1370,7 +1414,8 @@ def rights_record(manifest, case, written, withheld, include_internal, register=
 
 def restore(manifest, case_id, output, pack_dir, download=False, source_only=False, lemo=None, rog=None,
             reverify=False, *, include_internal=False, strict=False, mirror=None, retries=3, progress=None,
-            log=None, sleep=time.sleep):
+            log=None, sleep=time.sleep, vendor_root=None):
+    vroot = resolve_vendor_root(vendor_root)
     plan = plan_restore(manifest, case_id, output, pack_dir, source_only, include_internal)
     case, target = plan['case'], plan['target']
     if target.exists():
@@ -1378,7 +1423,7 @@ def restore(manifest, case_id, output, pack_dir, download=False, source_only=Fal
     layout = Layout(manifest)
     packs = {p['filename']: p for p in manifest['packs']}
     values = {'@@CASE_ROOT@@': target.resolve().as_posix(), '@@WORKSPACE_ROOT@@': output.resolve().as_posix(),
-              '@@LEMO_ROOT@@': (lemo or ARCHIVE/'vendor/lemo-opuscar').resolve().as_posix()}
+              '@@LEMO_ROOT@@': (lemo or vroot / 'lemo-opuscar').resolve().as_posix()}
     if rog:
         values['@@ROG_HOST@@'] = rog
     report = {'case': case_id, 'sourceOnly': source_only, 'entries': case['entrypoints'],
@@ -1393,7 +1438,7 @@ def restore(manifest, case_id, output, pack_dir, download=False, source_only=Fal
     for item in case['files']:
         if 'source' not in item:
             continue
-        raw = safe_path(ARCHIVE, item['source']).read_bytes()
+        raw = resolve_archive_source(item['source'], vroot).read_bytes()
         data = archived_bytes(raw, item)
         if data is None:
             raise ChecksumError(f'Checksum mismatch: {case_id}/{item["path"]} (source {item["source"]})',
@@ -1929,7 +1974,7 @@ OPTION_COMMANDS = {
     'lemo': {'restore'}, 'rog_host': {'restore'}, 'reverify': {'restore'}, 'mirror': {'restore'},
     'retries': {'restore'}, 'if_exists': {'restore'}, 'include_internal': {'restore'}, 'strict': {'restore'},
     'dry_run': {'restore', 'rehash', 'index'}, 'patch': {'rehash'}, 'mark': {'rehash'},
-    'rights': {'check'}, 'write': {'rights'}, 'verify': {'rights', 'index'},
+    'rights': {'check'}, 'vendor_root': {'check', 'restore'}, 'write': {'rights'}, 'verify': {'rights', 'index'},
 }
 EPILOG = '''示例：
   node tools/env/py.mjs tools/casebook.py list --group ppt-stories
@@ -1991,6 +2036,8 @@ def build_parser():
     p.add_argument('case', nargs='?', metavar='案例编号', help='restore 要还原的案例（list 第一列）')
     g = p.add_argument_group('check')
     g.add_argument('--rights', action='store_true', help='另核对 rights 字段与授权登记册一致、公开素材包不含内部素材')
+    g.add_argument('--vendor-root', type=Path, metavar='<目录>',
+                   help=f'check / restore：外部源码包根目录（覆盖 {VENDOR_ENV}；默认回落到仓内 cases/vendor）')
     g = p.add_argument_group('list')
     g.add_argument('--group', metavar='<分组>', help='只列这一组：styles、ppt-stories、ppt-keynote、beiming-labs、local-films')
     g = p.add_argument_group('restore')
@@ -2118,7 +2165,7 @@ def cmd_list(args, ctx, manifest):
 def cmd_check(args, ctx, manifest):
     summary = {}
     try:
-        records, sources = check(manifest, summary, rights=args.rights)
+        records, sources = check(manifest, summary, rights=args.rights, vendor_root=args.vendor_root)
     except CheckFailed as failed:
         for problem in failed.problems:
             err_print(ctx, f'问题：{problem}')
@@ -2201,7 +2248,7 @@ def cmd_restore(args, ctx, manifest):
                        hint='加 --download 下载（可先加 --dry-run 看要多少磁盘），或用 --packs 指向已下载的目录；只看代码加 --source-only')
     target = restore(manifest, args.case, args.out, args.packs, args.download, args.source_only, args.lemo, args.rog_host,
                      args.reverify, include_internal=args.include_internal, strict=args.strict, mirror=args.mirror,
-                     retries=args.retries, progress=Progress(ctx), log=ctx.log)
+                     retries=args.retries, progress=Progress(ctx), log=ctx.log, vendor_root=args.vendor_root)
     report_path = target / 'ARCHIVE-RESTORED.json'
     report = json.loads(report_path.read_text(encoding='utf-8'))
     ctx.out(shown_path(target))

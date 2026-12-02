@@ -397,11 +397,11 @@
       "title": "上游开源快照与随库字体：LemoLab、肖雄 XIAOXIONG、Poly Haven、three.js、OFL 字体",
       "kind": "open-license",
       "holder": "LemoLab；肖雄 XIAOXIONG；Poly Haven；three.js authors；各字体的版权人（见 REUSE.toml）",
-      "holderBasis": "cases/licenses/、cases/vendor/lemo-opuscar/README.md「Licence」节、cases/vendor/lemo-opuscar/core/assets/polyhaven/SOURCES.md、fonts/LICENSE.md",
+      "holderBasis": "LICENSES/third-party/、cases/vendor/lemo-opuscar/README.md「Licence」节、cases/vendor/lemo-opuscar/core/assets/polyhaven/SOURCES.md、fonts/LICENSE.md",
       "licensor": "同权利方（公开许可）",
       "scope": "lemo-opuscar：代码与文档 MIT，例片与静帧 CC BY 4.0；sy-style-100：MIT；Poly Haven：CC0；three.js：MIT；字体：SIL OFL 1.1",
       "term": "公开许可，无期限",
-      "writtenEvidence": "许可全文在 LICENSES/ 与 cases/licenses/；逐路径对照在 REUSE.toml",
+      "writtenEvidence": "许可全文统一收口在 LICENSES/（含 LICENSES/third-party/）；逐路径对照在 REUSE.toml",
       "status": "license-known",
       "evidence": [
         "REUSE.toml",
@@ -412,7 +412,7 @@
       "agentRule": "不就地修改 cases/vendor/；借鉴上游代码写进 engine/ 等目录时必须加来源头，规范检查 comp.provenance 会查",
       "gitPaths": [
         "cases/vendor/**",
-        "cases/licenses/**",
+        "LICENSES/third-party/**",
         "fonts/**"
       ]
     },

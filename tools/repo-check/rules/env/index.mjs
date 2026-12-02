@@ -36,7 +36,7 @@ export function createContext(root = HERE_ROOT, { staged = false } = {}) {
 }
 
 const spec = ctx => JSON.parse(ctx.read('tools/env/spec.json'));
-const ARCHIVE = /^cases\/(source|vendor|licenses)\//;
+const ARCHIVE = /^cases\/(source|vendor)\//;
 
 // ── 1 .gitattributes：用 git check-attr 验证语义，而不是比对文本 ──
 async function ruleGitattributes(ctx) {
@@ -45,7 +45,7 @@ async function ruleGitattributes(ctx) {
     ['x.sh', { text: 'set', eol: 'lf' }], ['x.py', { text: 'set', eol: 'lf' }], ['x.mjs', { text: 'set', eol: 'lf' }], ['x.json', { text: 'set', eol: 'lf' }], ['x.md', { text: 'set', eol: 'lf' }],
     ['x.unknownext', { text: 'auto', eol: 'lf' }], ['x.ps1', { text: 'set', eol: 'crlf' }], ['x.cmd', { text: 'set', eol: 'crlf' }],
     ['x.png', { binary: 'set' }], ['x.mp4', { binary: 'set' }], ['x.wav', { binary: 'set' }], ['x.woff2', { binary: 'set' }], ['x.npz', { binary: 'set' }], ['x.glb', { binary: 'set' }],
-    ['cases/source/a/build.sh', { text: 'unset' }], ['cases/vendor/a/x.json', { text: 'unset' }], ['cases/licenses/x.txt', { text: 'unset' }],
+    ['cases/source/a/build.sh', { text: 'unset' }], ['cases/vendor/a/x.json', { text: 'unset' }],
   ];
   const out = ctx.git(['check-attr', 'text', 'eol', 'binary', '--', ...probes.map(p => p[0])]);
   const got = {};

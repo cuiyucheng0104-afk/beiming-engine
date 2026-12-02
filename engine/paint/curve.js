@@ -7,13 +7,13 @@
 //
 // 来源：catmullRom() 改写自 LemoLab 的 lemo-opuscar（cases/vendor/lemo-opuscar/styles/urban-sketch/demo/engine.js 的 spline，
 // 固定提交 bebbbe1）；曲线对象 { pts, L, total } 与 pointAt、project 的做法取自同库 styles/transit-map/demo/film.js；按其 MIT 许可
-// 使用并保留版权声明，许可全文见 cases/licenses/LemoLab-MIT.txt；spanPoints 与 project 的侧向符号为北冥引擎原创。
+// 使用并保留版权声明，许可全文见 LICENSES/third-party/LemoLab-MIT.txt；spanPoints 与 project 的侧向符号为北冥引擎原创。
 // @provenance lemo-opuscar@bebbbe1:styles/urban-sketch/demo/engine.js
 // @provenance lemo-opuscar@bebbbe1:styles/transit-map/demo/film.js
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
 // SPDX-FileCopyrightText: 2026 LemoLab
-// LemoLab 部分的许可原文（作品站按文件分发这些模块，许可声明随文件走；与 cases/licenses/LemoLab-MIT.txt 相同）：
+// LemoLab 部分的许可原文（作品站按文件分发这些模块，许可声明随文件走；与 LICENSES/third-party/LemoLab-MIT.txt 相同）：
 //   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
 //   documentation files (the "Software"), to deal in the Software without restriction, including without limitation
 //   the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and

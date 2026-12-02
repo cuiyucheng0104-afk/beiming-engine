@@ -9,12 +9,12 @@
 //
 // 来源：mul、translate、rotate、scale、apply 与矩阵约定（[a, b, c, d, e, f]，与 Canvas 2D setTransform 同序）改写自 LemoLab 的
 // lemo-opuscar（cases/vendor/lemo-opuscar/styles/papercut-red/demo/rig.js 的 mul / T / R / S / ap，固定提交 bebbbe1），按其 MIT 许可
-// 使用并保留版权声明，许可全文见 cases/licenses/LemoLab-MIT.txt；asMatrix、chain、zoomAt 为北冥引擎原创。
+// 使用并保留版权声明，许可全文见 LICENSES/third-party/LemoLab-MIT.txt；asMatrix、chain、zoomAt 为北冥引擎原创。
 // @provenance lemo-opuscar@bebbbe1:styles/papercut-red/demo/rig.js
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
 // SPDX-FileCopyrightText: 2026 LemoLab
-// LemoLab 部分的许可原文（作品站按文件分发这些模块，许可声明随文件走；与 cases/licenses/LemoLab-MIT.txt 相同）：
+// LemoLab 部分的许可原文（作品站按文件分发这些模块，许可声明随文件走；与 LICENSES/third-party/LemoLab-MIT.txt 相同）：
 //   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
 //   documentation files (the "Software"), to deal in the Software without restriction, including without limitation
 //   the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
