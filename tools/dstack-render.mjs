@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { killAll, run } from './env/lib/proc.mjs';
 import { defineCommand, isMain, runCli, CliError } from './lib/cli.mjs';
 import { readFilmDocument } from './lib/film-json.mjs';
 
@@ -48,7 +49,7 @@ function resolveGuard(cliGuard, userCfg, host) {
   return null;
 }
 
-function runPreDispatchGuard(guardSpec, { host, server, gpuSpec, filmRel, timeoutMs = 30_000 }) {
+async function runPreDispatchGuard(guardSpec, { host, server, gpuSpec, filmRel, timeoutMs }) {
   const env = {
     ...process.env,
     BEIMING_DSTACK_HOST: String(host),
@@ -56,30 +57,23 @@ function runPreDispatchGuard(guardSpec, { host, server, gpuSpec, filmRel, timeou
     BEIMING_DSTACK_GPU: String(gpuSpec),
     BEIMING_DSTACK_FILM: String(filmRel),
   };
-  const opts = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: timeoutMs, env };
-  let r;
-  if (Array.isArray(guardSpec)) {
-    r = spawnSync(guardSpec[0], guardSpec.slice(1), { ...opts, shell: false });
-  } else {
-    const looksLikeDirectPath = !/\s/.test(guardSpec) && (path.isAbsolute(guardSpec) || guardSpec.startsWith('.'));
-    r = looksLikeDirectPath
-      ? spawnSync(guardSpec, [], { ...opts, shell: false })
-      : spawnSync(guardSpec, { ...opts, shell: true });
-  }
+  const [cmd, ...args] = Array.isArray(guardSpec) ? guardSpec : [guardSpec];
+  const shell = !Array.isArray(guardSpec) && (/\s/.test(cmd) || (!path.isAbsolute(cmd) && !cmd.startsWith('.')));
+  const r = await run(cmd, args, { env, timeout: timeoutMs, group: true, shell });
   const detail = [r.stdout, r.stderr].filter(Boolean).join('\n').trim().split('\n').slice(-4).join(' | ');
-  if (r.error?.code === 'ETIMEDOUT' || r.signal === 'SIGTERM' || r.signal === 'SIGKILL') {
+  if (r.timedOut || r.signal === 'SIGTERM' || r.signal === 'SIGKILL') {
     throw new CliError('timeout.remote-guard', `节点 ${host} 派发前门禁超时（>${Math.round(timeoutMs / 1000)}s）${detail ? `：${detail}` : ''}`, '检查门禁脚本与目标节点 SSH 连通性后重试');
   }
-  if (r.error?.code === 'ENOENT' || r.status === 127) {
-    throw new CliError('env.guard-not-found', `派发前门禁命令不可用：${Array.isArray(guardSpec) ? guardSpec[0] : guardSpec}`, '检查 --guard 或 ~/.config/beiming/dstack.json 中配置的门禁脚本路径与可执行权限');
+  if (r.error?.code === 'ENOENT' || r.code === 127) {
+    throw new CliError('env.guard-not-found', `派发前门禁命令不可用：${cmd}`, '检查 --guard 或 ~/.config/beiming/dstack.json 中配置的门禁脚本路径与可执行权限');
   }
   if (r.error) {
     throw new CliError('env.guard-error', `派发前门禁执行失败：${r.error.message}`, '检查门禁脚本路径与权限');
   }
-  if (r.status !== 0) {
+  if (r.code !== 0) {
     throw new CliError(
       'busy.remote-guard',
-      `节点 ${host} 未通过派发前门禁（退出码 ${r.status}）${detail ? `：${detail}` : ''}`,
+      `节点 ${host} 未通过派发前门禁（退出码 ${r.code}）${detail ? `：${detail}` : ''}`,
       '目标算力节点当前繁忙或未满足空闲条件，请待空闲后重试或改派其他节点',
     );
   }
@@ -150,9 +144,17 @@ export const command = defineCommand({
     }
     const guardSpec = resolveGuard(ctx.opts.guard, userCfg, host);
     if (guardSpec) {
-      const guardTimeoutMs = Number.isFinite(userCfg.guardTimeoutMs) && userCfg.guardTimeoutMs > 0 ? userCfg.guardTimeoutMs : 30_000;
-      const guardOut = runPreDispatchGuard(guardSpec, { host, server, gpuSpec, filmRel, timeoutMs: guardTimeoutMs });
-      ctx.log.info(`0/4 派发前门禁通过（${host}）${guardOut ? `：${guardOut}` : ''}`);
+      const configuredTimeout = userCfg.guardTimeoutMs;
+      const guardTimeoutMs = Number.isInteger(configuredTimeout) && configuredTimeout > 0 && configuredTimeout <= 2 ** 31 - 1
+        ? configuredTimeout
+        : 30_000;
+      const unregisterCleanup = ctx.onCleanup(killAll);
+      try {
+        const guardOut = await runPreDispatchGuard(guardSpec, { host, server, gpuSpec, filmRel, timeoutMs: guardTimeoutMs });
+        ctx.log.info(`0/4 派发前门禁通过（${host}）${guardOut ? `：${guardOut}` : ''}`);
+      } finally {
+        unregisterCleanup();
+      }
     }
     const runSlug = Date.now().toString(36).slice(-5);
     const taskName = `bm-${filmName.replace(/[^a-z0-9-]/gi, '-').toLowerCase().slice(0, 12)}-${runSlug}`;
