@@ -353,7 +353,7 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 
 - `shaders/film.wgsl`：编译开关 `light_passes` 下加光路通道那一块的位置常数 `FILM_LP_*`、一个样本的光路状态 `film_lp` 与 `film_lp_*` 一组函数。`shaders/pathtrace.wgsl`：`KernelFilm` 的预留格起名 `film_lightpath_first`，开头的开关表加一行。
 - `shaders/integrator.wgsl` 的主循环、`shaders/light.wgsl` 的 `film_add_direct`、`film_add_forward`、`direct_light`：在加进颜色的那几处（相机命中处的表面颜色、介质里的第一次散射、背景、发光、直接光、第一次散射的份额）各加一句 `@if(light_passes)`，原有语句没动；关着这个开关时内核的源码逐字不变（库测试 `the_light_passes_switch_is_only_the_light_paths`）。`shaders/closure.wgsl` 在同一个开关下加 `surface_shader_diffuse`、`_glossy`、`_transmission`。
-- `src/gpu.rs`：`KernelFilm::with_light_paths`、`FILM_LP_*`、`light_path_divide`、`Frame::light_paths` 与读回；`KernelVariant`、`FilmSwitches` 加 `light_passes`（1.2.9 起只给光路通道那一趟：颜色由不带它的内核出，光路通道再跑一趟，见 STRUCTURES.md「光路通道」）。`src/main.rs`：`render-pack --light-paths`，`write_passes` 出八个光路通道与三类表面颜色。
+- `src/gpu.rs`：`KernelFilm::with_light_paths`、`FILM_LP_*`、`light_path_divide`、`Frame::light_paths` 与读回；`KernelVariant`、`FilmSwitches` 加 `light_passes`（与颜色、灯组、降噪特征合在同一趟出图；第 0 次弹射份额在 `integrator.wgsl` 中不读 `bs.eval` 并于 `film_clamp_contribution` 固定舍入边界以保持三家显卡颜色逐位相同，见 STRUCTURES.md「光路通道」）。`src/main.rs`：`render-pack --light-paths`，`write_passes` 出八个光路通道与三类表面颜色。
 - `src/pack.rs`：场景包材质的 `emissionColor`、`emissionStrength` 进内核材质的发光量；`src/scene.rs` 加 `Scene::sample_emission`，`src/lib.rs` 的 `prepare` 在它为假时清空灯的列表（发光面不做直接光采样，Cycles 材质的 `emission_sampling = NONE`）。
 
 ### 坏输入的守卫

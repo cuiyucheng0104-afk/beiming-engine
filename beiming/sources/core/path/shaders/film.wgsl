@@ -142,10 +142,9 @@ fn film_pixel_first() -> u32 { return state.render_pixel_index * P.film.film_str
 // 现在各处传的都是 LIGHTGROUP_NONE，而且一次调用里还是几盏灯的和：把算灯的函数改成逐盏调用、带上灯组槽位，
 // 是做灯的人的活。夹取在调用处：上游的亮度夹取，编译开关 sample_clamp 的变体里再经 film_clamp_contribution（Cycles 的口径）。
 // 一个像素一条线程，直接加没有竞争。非有限的值不进灯组（颜色那边在样本结束时整个样本一起查）。
-// 光路通道那一趟（编译开关 light_passes）不写灯组：颜色那一趟写过了。
 fn film_add_light(L: vec3<f32>, bounce: u32, lightgroup: u32) {
     film_sample.L += L;
-    @if(!light_passes) if (lightgroup != LIGHTGROUP_NONE && lightgroup < P.film.num_lightgroups && !non_finite(L)) {
+    if (lightgroup != LIGHTGROUP_NONE && lightgroup < P.film.num_lightgroups && !non_finite(L)) {
         let i = film_pixel_first() + P.film.film_lightgroup_first + lightgroup;
         film[i] += vec4<f32>(L, 0.0);
     }
@@ -156,10 +155,14 @@ fn film_add_light(L: vec3<f32>, bounce: u32, lightgroup: u32) {
 // 减 1（相机射线是 -1）；所以相机看到的、第一次弹射之后打到的发光都算直接光。两个上限是 Cycles 内核的口径（用户值乘 3，
 // render-pack 照命令行写），是 0 的那一个不夹（Cycles 在那里写 FLT_MAX）。只在编译开关 sample_clamp 的变体里调（两个上限
 // 有一个不是 0 时 src/gpu.rs 打开它）；没有它时只有调用处上游的亮度夹取 P.misc.x。
+// 返回前固定舍入边界（同 svm.wgsl 的 pin_rounding）：避免无 light_passes 时编译器把 L * (limit / sum) 与随后
+// film_add_light 的加法合成 FMA，而开 light_passes 时因同一值再传给 film_lp_* 失去单次使用不再融合导致末位差 1 ULP。
 fn film_clamp_contribution(L: vec3<f32>, bounce: i32) -> vec3<f32> {
     let direct = P.integrator.sample_clamp_direct;
     let indirect = P.integrator.sample_clamp_indirect;
-    return film_clamp_light(L, bounce, select(direct, 3.4028235e38, direct == 0.0), select(indirect, 3.4028235e38, indirect == 0.0));
+    let r = film_clamp_light(L, bounce, select(direct, 3.4028235e38, direct == 0.0), select(indirect, 3.4028235e38, indirect == 0.0));
+    let z = select(0u, 1u, abs(r.x) > 3.0e38);
+    return bitcast<vec3<f32>>(bitcast<vec3<u32>>(r) ^ vec3<u32>(z));
 }
 
 // 北冥：像素滤波表的第 i 个数（../../shaders/imaging.wgsl 的 filter_table_read 调它）：表在全局参数的 filter_table 一块
@@ -185,7 +188,7 @@ fn film_write_aux(aux: AuxSample) {
 
 // ------------------------------------------------------------------------------------------------
 // 北冥：光路通道（输出通道契约 3.1、5.11），只在编译开关 light_passes 的变体里：这次渲染请求了光路通道（P.film.film_lightpath_first
-// 不是 0）时，颜色由不带这个开关的内核出，同样的样本再用带它的内核跑一趟，只写这一块（src/gpu.rs FilmSwitches）。照 Cycles 的 kernel/film/light_passes.h：每次贡献（已乘通量、已夹取，与加进颜色的是同一个值）按路径第一次散射时定下的
+// 不是 0）时，与颜色、灯组、降噪特征在同一趟渲染里一起写出（src/gpu.rs FilmSwitches）。照 Cycles 的 kernel/film/light_passes.h：每次贡献（已乘通量、已夹取，与加进颜色的是同一个值）按路径第一次散射时定下的
 // 分类写进 film 里光路通道那一块的一格；相机射线第一次命中处的三类表面颜色（kernel/film/data_passes.h 的 DIFFUSE_COLOR 一类）
 // 另写三格，读出时直接光、间接光除以同类表面颜色的累加和（gpu.rs 照 kernel/film/read.h 的 safe_divide_even_color）。
 // 一个像素一条线程，直接加没有竞争。非有限的值不进这一块（同灯组）。雾、大气、介质（体积一类）的贡献不进任何一层。
@@ -221,9 +224,10 @@ fn film_write_aux(aux: AuxSample) {
     };
     var<private> film_lp: LightPathState;
 
-    // part ÷ sum，逐分量，sum 是 0 的分量取 0（Cycles 的 safe_divide）
+    // part ÷ sum，逐分量，sum 是 0 的分量取 0（Cycles 的 safe_divide；避开丢弃车道里 0 ÷ 0 出 NaN）
     fn film_lp_share(part: vec3<f32>, sum: vec3<f32>) -> vec3<f32> {
-        return select(vec3<f32>(0.0), part / sum, sum != vec3<f32>(0.0));
+        let nz = sum != vec3<f32>(0.0);
+        return select(vec3<f32>(0.0), part / select(vec3<f32>(1.0), sum, nz), nz);
     }
 
     // 加进光路通道那一块的第 slot 格
@@ -281,9 +285,6 @@ fn film_write_aux(aux: AuxSample) {
 // 样本结束时写其余通道（颜色、样本数、降噪用的反照率与法线、上游的几格）。每个样本调一次。
 // 这一段是上游 main 末尾写累加缓冲的语句，次序没动；只是每个通道各自成了 film 里的一格。
 fn film_write_sample(r: SampleResult) {
-    // 北冥：光路通道那一趟（编译开关 light_passes）只写光路通道那一块：颜色、降噪特征、方差、信号都由颜色那一趟写（src/gpu.rs
-    // FilmSwitches）
-    @if(light_passes) { return; }
     var radiance = r.L;
     var albedo = r.albedo;
     var normal = r.normal;

@@ -555,11 +555,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             split = true;
         }
         if ((!through && pdf <= 0.0) || all(wgt <= vec3<f32>(0.0))) { break; }
-        // 北冥：光路通道：第一次散射在表面，份额照 Cycles 取这次采样的求值（漫反射、光泽各占和的多少）。上游顶替的闭包没有
-        // 分开的求值：透射的一瓣（标签带 LABEL_TRANSMIT）全算透射，别的照上游的高光份额 split_frac 分光泽，其余算漫反射
+        // 北冥：光路通道：第一次散射在表面，份额照 Cycles 取这次采样的求值（漫反射、光泽各占和的多少）。
+        // 不读 bs.eval，让 surface_shader_bsdf_sample_closure 在带与不带 light_passes 两种变体里保留完全相同的死代码消除与乘加融合，
+        // 保证各家显卡上颜色层逐位相同；多闭包非奇异散射仅在 depth == 0u 单独按方向 l 调 surface_shader_bsdf_eval 取份额。
+        // 上游顶替的闭包没有分开的求值：透射的一瓣（标签带 LABEL_TRANSMIT）全算透射，别的照上游的高光份额 split_frac 分光泽，其余算漫反射
         @if(light_passes) if (depth == 0u) {
             if (sd.closure[0].kind != CLOSURE_LEGACY) {
-                film_lp_scatter(LIGHT_PATH_SURFACE, film_lp_share(bs.eval.diffuse, bs.eval.sum), film_lp_share(bs.eval.glossy, bs.eval.sum));
+                let d_fb = select(vec3<f32>(0.0), vec3<f32>(1.0), (bs.label & LABEL_DIFFUSE) != 0);
+                let g_fb = select(vec3<f32>(0.0), vec3<f32>(1.0), (bs.label & (LABEL_DIFFUSE | LABEL_TRANSMIT)) == 0);
+                if (sd.num_closure > 1u && (bs.label & LABEL_SINGULAR) == 0) {
+                    let lp_e = surface_shader_bsdf_eval(sd, l, 0u);
+                    let nz = lp_e.sum != vec3<f32>(0.0);
+                    let safe_sum = select(vec3<f32>(1.0), lp_e.sum, nz);
+                    film_lp_scatter(LIGHT_PATH_SURFACE, select(d_fb, lp_e.diffuse / safe_sum, nz), select(g_fb, lp_e.glossy / safe_sum, nz));
+                } else {
+                    film_lp_scatter(LIGHT_PATH_SURFACE, d_fb, g_fb);
+                }
             } else if ((bs.label & LABEL_TRANSMIT) != 0) {
                 film_lp_scatter(LIGHT_PATH_SURFACE, vec3<f32>(0.0), vec3<f32>(0.0));
             } else {

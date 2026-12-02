@@ -2,19 +2,22 @@
 // 背板、一块带高光的板、一块自发光的板加一盏矩形面光，「参考包」由核心自己换一组种子出（不是标准答案机的，只验工具的读法、门与负对照）。
 // 没有编好的渲染程序又没设 BEIMING_CHASSIS_E2E=1 就跳过；负对照要另编两份渲染程序，只在 BEIMING_CHASSIS_E2E=1 时跑。
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { writeExr } from '../../../verify/exr/exr.mjs';
 import { hdrFlip } from '../../../verify/hdrflip.mjs';
 import { LIGHT_PATHS } from '../caps.mjs';
-import { OUT, buildRenderer, sourceKey } from './build.mjs';
+import { OUT, PRESETS, buildRenderer, sourceKey } from './build.mjs';
 import { SEEDS } from './level3.mjs';
 import { renderPasses } from './level4.mjs';
 import { COLORS, NEGATIVES, composition, lightPathGates, lightPathPoints, readLightPathRef, runLightPaths } from './lightpaths.mjs';
-import { IDENTITY, translate, writePack } from './scenepack.mjs';
+import { IDENTITY, movingPack, translate, writePack } from './scenepack.mjs';
 
 const E2E = process.env.BEIMING_CHASSIS_E2E === '1';
 const tmp = (t, name) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), name)); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
@@ -183,4 +186,85 @@ test('端到端：自己构造的参考目录，八个光路通道两道门都�
   assert.ok(row.composition.core.rel < 1e-5 && row.composition.oracle.rel < 1e-5, JSON.stringify(row.composition));
   for (const n of rep.negatives) assert.ok(n.caught, `负对照 ${n.name} 判不出`);
   if (E2E) assert.equal(rep.negatives.length, NEGATIVES.length);
+});
+
+test('端到端：一趟合流派发，带不带光路通道的颜色、辅助层与灯组逐位相同（含夹取滤波与快门，硬件与软件求交）', { timeout: 600_000 }, async (t) => {
+  if (!E2E && !built()) { t.skip('没有编好的渲染程序（设 BEIMING_CHASSIS_E2E=1 现编）'); return; }
+  const bin = buildRenderer().bin;
+  const root = tmp(t, 'lightpaths-single-pass-');
+  const staticDir = path.join(root, 'pack-static');
+  const movingDir = path.join(root, 'pack-moving');
+  writePack(staticDir, lightPathsScenePack());
+  writePack(movingDir, movingPack({ count: 3, board: (k) => translate(k * 0.4, 0, 0), camera: () => translate(0, 0, 3) }));
+
+  const rgbaToRgb = (buf) => {
+    const f = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+    const n = f.length / 4;
+    const out = Buffer.allocUnsafe(n * 3 * 4);
+    const o = new Float32Array(out.buffer, out.byteOffset, n * 3);
+    for (let i = 0; i < n; i++) { o[3 * i] = f[4 * i]; o[3 * i + 1] = f[4 * i + 1]; o[3 * i + 2] = f[4 * i + 2]; }
+    return out;
+  };
+  const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+
+  const cases = [
+    { name: 'static', pack: staticDir, width: 64, height: 48, spp: 16, opts: {} },
+    { name: 'clamp-filter', pack: staticDir, width: 64, height: 48, spp: 16, opts: { clampDirect: 4.0, clampIndirect: 2.0, pixelFilter: 'blackman-harris', filterWidth: 1.5 } },
+    { name: 'shutter', pack: movingDir, width: 64, height: 36, spp: 12, opts: { shutterAngle: 180, shutterSamples: 4 } },
+  ];
+
+  for (const mode of ['default', 'swrt']) {
+    const env = { ...process.env };
+    if (mode === 'swrt') env.THREERT_HWRT = '0';
+    else delete env.THREERT_HWRT;
+    const child = spawn(bin, ['serve', '--presets', PRESETS], { stdio: ['pipe', 'pipe', 'inherit'], env });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    let id = 1;
+    try {
+      const ready = JSON.parse((await lines.next()).value);
+      assert.equal(ready.ready, true);
+      const runJob = async (body) => {
+        child.stdin.write(`${JSON.stringify({ id: id++, op: 'render-pack', frame: 0, seed: 7, denoise: false, ...body })}\n`);
+        const res = JSON.parse((await lines.next()).value);
+        if (!res.ok) throw new Error(JSON.stringify(res));
+        return res.stats.timings_ms;
+      };
+      for (const c of cases) {
+        const dPlain = path.join(root, `${mode}-${c.name}-plain`);
+        const dAux = path.join(root, `${mode}-${c.name}-aux`);
+        const dLp = path.join(root, `${mode}-${c.name}-lp`);
+        for (const d of [dPlain, dAux, dLp]) fs.mkdirSync(d, { recursive: true });
+        const hdrPlain = path.join(dPlain, 'color.f32');
+        await runJob({ pack: c.pack, width: c.width, height: c.height, spp: c.spp, out: path.join(dPlain, 'o.png'), hdr: hdrPlain, ...c.opts });
+        const tAux = await runJob({ pack: c.pack, width: c.width, height: c.height, spp: c.spp, out: path.join(dAux, 'o.png'), passes: dAux, ...c.opts });
+        const tLp = await runJob({ pack: c.pack, width: c.width, height: c.height, spp: c.spp, out: path.join(dLp, 'o.png'), passes: dLp, lightPaths: true, ...c.opts });
+
+        assert.equal(tLp.submits, tAux.submits, `${mode}/${c.name}：开光路通道多跑了 GPU 提交（${tLp.submits} vs ${tAux.submits}）`);
+        assert.equal(tLp.syncs, tAux.syncs, `${mode}/${c.name}：开光路通道多跑了 GPU 同步（${tLp.syncs} vs ${tAux.syncs}）`);
+
+        const cPlain = fs.readFileSync(hdrPlain);
+        const cAuxRaw = fs.readFileSync(path.join(dAux, 'color.f32'));
+        const cLpRaw = fs.readFileSync(path.join(dLp, 'color.f32'));
+        assert.equal(sha(rgbaToRgb(cAuxRaw)), sha(cPlain), `${mode}/${c.name}：aux 与 plain 颜色不一致`);
+        assert.equal(sha(rgbaToRgb(cLpRaw)), sha(cPlain), `${mode}/${c.name}：lightPaths 与 plain 颜色不一致`);
+        assert.equal(Buffer.compare(cLpRaw, cAuxRaw), 0, `${mode}/${c.name}：lightPaths 与 aux 的 color.f32 有字节差异`);
+
+        for (const f of fs.readdirSync(dAux).filter((x) => x.endsWith('.f32') || x.endsWith('.u32'))) {
+          assert.equal(Buffer.compare(fs.readFileSync(path.join(dLp, f)), fs.readFileSync(path.join(dAux, f))), 0, `${mode}/${c.name}：公共层 ${f} 有字节差异`);
+        }
+
+        const layers = {};
+        for (const k of ['color', ...LIGHT_PATHS, ...COLORS]) {
+          const raw = fs.readFileSync(path.join(dLp, `${k}.f32`));
+          const buf = k === 'color' ? rgbaToRgb(raw) : raw;
+          layers[k] = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+        }
+        const comp = composition(layers);
+        assert.ok(comp && comp.rel < 1e-5, `${mode}/${c.name}：光路能量守恒超限 ${JSON.stringify(comp)}`);
+      }
+    } finally {
+      child.stdin.end();
+      await new Promise((ok) => child.on('close', ok));
+    }
+  }
 });
