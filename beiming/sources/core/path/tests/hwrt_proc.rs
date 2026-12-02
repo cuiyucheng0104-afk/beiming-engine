@@ -22,7 +22,25 @@ use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
 const PROC_BIT: u32 = 0x8000_0000;
-const OP_RAY_QUERY_GENERATE_INTERSECTION_KHR: u16 = 4433;
+/// SPV_KHR_ray_query 规范指令 `OpRayQueryGenerateIntersectionKHR` 的操作码（`0x117b` = 4475）。
+const OP_RAY_QUERY_GENERATE_INTERSECTION_KHR: u16 = 4475;
+
+/// 遍历 SPIR-V 二进制指令流，检测是否包含指定操作码。
+fn spirv_has_op(words: &[u32], target_op: u16) -> bool {
+    assert!(words.len() >= 5, "SPIR-V stream shorter than 5-word header");
+    let mut idx = 5usize;
+    while idx < words.len() {
+        let word = words[idx];
+        let wc = (word >> 16) as usize;
+        let op = (word & 0xffff) as u16;
+        assert!(wc > 0 && idx + wc <= words.len(), "malformed SPIR-V instruction at {idx}");
+        if op == target_op {
+            return true;
+        }
+        idx += wc;
+    }
+    false
+}
 
 /// 从展开后的 WGSL 源码中提取 `fn trace_query(...) { ... }` 完整函数体。
 fn extract_fn(wgsl: &str, name: &str) -> String {
@@ -51,6 +69,43 @@ fn hwrt_proc_query_avoids_naga_spirv_ray_query_bugs() {
         assert!(
             !raw_trace_hw.to_ascii_lowercase().contains(&format!("if ({vendor}")),
             "trace_hw.wgsl must not branch by GPU vendor: {vendor}"
+        );
+    }
+
+    // 负对照：含 `rayQueryGenerateIntersection` 的迷你着色器必须产出 OpRayQueryGenerateIntersectionKHR (4475)，
+    // 证明二进制扫描器会真实捕获目标指令而不漏检
+    {
+        let neg_wgsl = "\
+enable wgpu_ray_query;
+@group(0) @binding(0) var acc: acceleration_structure;
+@group(0) @binding(1) var<storage, read_write> outp: array<u32>;
+@compute @workgroup_size(1) fn main() {
+    var rq: ray_query;
+    rayQueryInitialize(&rq, acc, RayDesc(0u, 0xffu, 0.0, 10.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, -1.0)));
+    while (rayQueryProceed(&rq)) {
+        rayQueryGenerateIntersection(&rq, 1.0);
+    }
+    let it = rayQueryGetCommittedIntersection(&rq);
+    outp[0] = it.kind;
+}
+";
+        let neg_mod = naga::front::wgsl::parse_str(neg_wgsl).expect("neg wgsl parse");
+        let neg_info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&neg_mod)
+        .expect("neg naga validate");
+        let spv_opts = naga::back::spv::Options {
+            lang_version: (1, 4),
+            flags: naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE,
+            ..Default::default()
+        };
+        let neg_spv = naga::back::spv::write_vec(&neg_mod, &neg_info, &spv_opts, None)
+            .expect("neg naga spv write_vec");
+        assert!(
+            spirv_has_op(&neg_spv, OP_RAY_QUERY_GENERATE_INTERSECTION_KHR),
+            "negative control shader must emit OpRayQueryGenerateIntersectionKHR (4475)"
         );
     }
 
@@ -126,25 +181,33 @@ fn hwrt_proc_query_avoids_naga_spirv_ray_query_bugs() {
         };
         let spv_words = naga::back::spv::write_vec(&module, &info, &spv_opts, None)
             .expect("naga spv write_vec(F_PROC)");
-        let mut idx = 5usize; // SPIR-V 5-word header
-        while idx < spv_words.len() {
-            let word = spv_words[idx];
-            let wc = (word >> 16) as usize;
-            let op = (word & 0xffff) as u16;
-            assert!(wc > 0 && idx + wc <= spv_words.len(), "malformed SPIR-V instruction at {idx}");
-            assert_ne!(
-                op, OP_RAY_QUERY_GENERATE_INTERSECTION_KHR,
-                "SPIR-V for F_PROC(strict={strict}) must not emit OpRayQueryGenerateIntersectionKHR"
-            );
-            idx += wc;
-        }
+        assert!(
+            !spirv_has_op(&spv_words, OP_RAY_QUERY_GENERATE_INTERSECTION_KHR),
+            "SPIR-V for F_PROC(strict={strict}) must not emit OpRayQueryGenerateIntersectionKHR (4475)"
+        );
 
         let msl_opts = naga::back::msl::Options {
             lang_version: (2, 4),
             ..Default::default()
         };
-        let _msl = naga::back::msl::write_string(&module, &info, &msl_opts, &naga::back::msl::PipelineOptions::default())
-            .expect("naga msl write_string(F_PROC)");
+        let (msl_src, msl_info) = naga::back::msl::write_string(
+            &module,
+            &info,
+            &msl_opts,
+            &naga::back::msl::PipelineOptions::default(),
+        )
+        .expect("naga msl write_string(F_PROC)");
+        assert!(
+            !msl_info.entry_point_names.is_empty()
+                && msl_info.entry_point_names.iter().all(|ep| ep.is_ok()),
+            "MSL codegen for F_PROC(strict={strict}) had failed entry points: {:?}",
+            msl_info.entry_point_names
+        );
+        let entry_name = msl_info.entry_point_names[0].as_ref().unwrap();
+        assert!(
+            msl_src.contains(&format!("kernel void {entry_name}(")),
+            "MSL output missing generated compute entry `{entry_name}`"
+        );
     }
 }
 
@@ -167,12 +230,14 @@ fn hwrt_proc_multi_aabb_and_triangles_on_gpu() {
     //   Tri 2: z = -1.0，覆盖 (10, 0)（供 TRACE_QUERY_SKIP_SELF 跳过）
     //   Tri 3: z = -8.0，覆盖 (10, 0)（位于 Tri 2 与过程 Box 6 之后）
     //   Tri 4: z = -1.0，覆盖 (15, 0)（供 TRACE_QUERY_SKIP_SELF 跳过，背后无三角形）
-    let tri_verts: [[f32; 3]; 15] = [
+    //   Tri 5: z = -3.0，覆盖 (21, 0)（与过程 Box 10 前表面严格同距 t = 3.0，检验同距择近边界）
+    let tri_verts: [[f32; 3]; 18] = [
         [-4.0, -5.0, -10.0], [4.0, -5.0, -10.0], [0.0, 8.0, -10.0],
         [3.5, -2.0, -2.0], [6.5, -2.0, -2.0], [5.0, 3.0, -2.0],
         [8.5, -2.0, -1.0], [11.5, -2.0, -1.0], [10.0, 3.0, -1.0],
         [8.5, -2.0, -8.0], [11.5, -2.0, -8.0], [10.0, 3.0, -8.0],
         [13.5, -2.0, -1.0], [16.5, -2.0, -1.0], [15.0, 3.0, -1.0],
+        [19.5, -2.0, -3.0], [22.5, -2.0, -3.0], [21.0, 3.0, -3.0],
     ];
     let vbuf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("hwrt-proc-tris"),
@@ -195,7 +260,7 @@ fn hwrt_proc_multi_aabb_and_triangles_on_gpu() {
         wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![tri_size.clone()] },
     );
 
-    // 过程几何 BLAS A（record = 0, func = 0, world = I）：10 个 AABB
+    // 过程几何 BLAS A（record = 0, func = 0, world = I）：11 个 AABB
     let boxes_a: Vec<f32> = vec![
         -1.0, -1.0, -8.5,  1.0,  1.0, -7.5, // Box 0: x=0,y=0, z in [-8.5, -7.5] (远)
         -1.0, -1.0, -4.5,  1.0,  1.0, -3.5, // Box 1: x=0,y=0, z in [-4.5, -3.5] (近)
@@ -207,6 +272,7 @@ fn hwrt_proc_multi_aabb_and_triangles_on_gpu() {
         14.0, -1.0, -5.0, 16.0,  1.0, -4.0, // Box 7: x=+15,y=0, 在 Tri 4 之后，无背景三角
         -1.0,  1.0, -6.0,  1.0,  3.0, -5.0, // Box 8: x=0,y=+2, 在 Proc B Box 0 之后
         -1.0, -3.0, -3.5,  1.0, -1.0, -2.5, // Box 9: x=0,y=-2, 在 Proc B Box 1 之前
+        20.0, -1.0, -4.0, 22.0,  1.0, -2.5, // Box 10: x=+21,y=0, AABB 包围 t=3.0 供同距与近 1 ULP 边界测试
     ];
     // 过程几何 BLAS B（record = 1, func = 1, world = translate(0, 0, -0.5)）：2 个 AABB
     let boxes_b: Vec<f32> = vec![
@@ -229,7 +295,7 @@ fn hwrt_proc_multi_aabb_and_triangles_on_gpu() {
             materials: vec![0; 12],
             cast_shadow: true,
             lo: Vec3::new(-6.0, -3.0, -8.5),
-            hi: Vec3::new(16.0, 3.0, -2.5),
+            hi: Vec3::new(22.0, 3.0, -2.5),
             sub: None,
             hidden: false,
         },
@@ -297,9 +363,9 @@ fn hwrt_proc_multi_aabb_and_triangles_on_gpu() {
         flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
         update_mode: wgpu::AccelerationStructureUpdateMode::Build,
     });
-    tlas[0] = Some(wgpu::TlasInstance::new(&tri_blas, tlas_rows(Mat4::IDENTITY), 0, 0xff));
-    tlas[1] = Some(wgpu::TlasInstance::new(&proc_blas_a, tlas_rows(world_a), 0, 0xff));
-    tlas[2] = Some(wgpu::TlasInstance::new(&proc_blas_b, tlas_rows(world_b), 1, 0xff));
+    tlas[0] = Some(wgpu::TlasInstance::new(&tri_blas, tlas_rows(Mat4::IDENTITY), 0, 0x01));
+    tlas[1] = Some(wgpu::TlasInstance::new(&proc_blas_a, tlas_rows(world_a), 0, 0x02));
+    tlas[2] = Some(wgpu::TlasInstance::new(&proc_blas_b, tlas_rows(world_b), 1, 0x02));
 
     let tri_entry = wgpu::BlasBuildEntry {
         blas: &tri_blas,
@@ -342,7 +408,13 @@ fn hwrt_proc_multi_aabb_and_triangles_on_gpu() {
     let g_begin = tpl.find("// @geometry-functions-begin").expect("geometry-functions-begin");
     let g_end = tpl.find("// @geometry-functions-end").expect("geometry-functions-end");
     let custom_gf = "\
+var<private> probe_tie_t: f32 = 3.0;\n\
 fn geometry_function(f: u32, i: GIn) -> GOut {\n\
+    if (f == 0u && i.prim == 10u) {\n\
+        let tt = probe_tie_t;\n\
+        if (!(tt > i.tmin && tt < i.tmax)) { return GOut(-1.0, vec3<f32>(0.0, 1.0, 0.0), 0u, vec2<f32>(0.0)); }\n\
+        return GOut(tt, vec3<f32>(0.0, 0.0, 1.0), (i.prim + 1u) & 255u, vec2<f32>(f32(i.prim), 0.0));\n\
+    }\n\
     let inv_d = 1.0 / select(i.d, vec3<f32>(1e-20), abs(i.d) < vec3<f32>(1e-20));\n\
     let t0 = (i.lo - i.o) * inv_d;\n\
     let t1 = (i.hi - i.o) * inv_d;\n\
@@ -400,7 +472,7 @@ fn geometry_function(f: u32, i: GIn) -> GOut {\n\
             // 11: 多过程实例 + 背景 Tri 0：Proc A Box 9 (inst=0, t=2.5) 近于 Proc B Box 1 (inst=1, t=5.0)\n\
             write_hit(11u, trace_opaque_from(vec3<f32>(0.0, -2.0, 0.0), dz_neg, 0.0, 20.0, 0xffu, false));\n\
             // 12: 纯未命中 -> tri == 0xffffffffu\n\
-            write_hit(12u, trace_opaque_from(vec3<f32>(25.0, 0.0, 0.0), dz_neg, 0.0, 20.0, 0xffu, false));\n\
+            write_hit(12u, trace_opaque_from(vec3<f32>(30.0, 0.0, 0.0), dz_neg, 0.0, 20.0, 0xffu, false));\n\
             // 13: tmax=2.0 截断在全部 AABB 与 Tri 0 之前 -> tri == 0xffffffffu\n\
             write_hit(13u, trace_opaque_from(vec3<f32>(0.0, 0.0, 0.0), dz_neg, 0.0, 2.0, 0xffu, false));\n\
             // 14: TRACE_QUERY_LOCAL 沿 x=10 应忽略过程 Box 6、完整收齐 Tri 2 与 Tri 3\n\
@@ -410,6 +482,16 @@ fn geometry_function(f: u32, i: GIn) -> GOut {\n\
             var lmask = 0u;\n\
             for (var k = 0u; k < min(loc.num_hits, 4u); k++) {{ lmask |= 1u << loc.hits[k].tri; }}\n\
             film[14] = vec4<f32>(bitcast<f32>(loc.num_hits), bitcast<f32>(lmask), 0.0, 0.0);\n\
+            // 15: 边界 t == t0（Box 1 前表面恰在 t=3.5 == t0，后表面 t=4.5 > tmax=4.0）-> 开区间必未命中\n\
+            write_hit(15u, trace_opaque_from(vec3<f32>(0.0, 0.0, 0.0), dz_neg, 3.5, 4.0, 0xffu, false));\n\
+            // 16: 边界 t == tmax（Box 1 前表面恰在 t=3.5 == tmax）-> 开区间必未命中\n\
+            write_hit(16u, trace_opaque_from(vec3<f32>(0.0, 0.0, 0.0), dz_neg, 0.0, 3.5, 0xffu, false));\n\
+            // 17 & 18: 先仅用掩码 0x01 读取当前硬件对 Tri 5 的精确交距，再分别以逐位相等与小 1 ULP 测同距择近边界\n\
+            let h_tri5_only = trace_opaque_from(vec3<f32>(21.0, 0.0, 0.0), dz_neg, 0.0, 20.0, 0x01u, false);\n\
+            probe_tie_t = h_tri5_only.t;\n\
+            write_hit(17u, trace_opaque_from(vec3<f32>(21.0, 0.0, 0.0), dz_neg, 0.0, 20.0, 0xffu, false));\n\
+            probe_tie_t = bitcast<f32>(bitcast<u32>(h_tri5_only.t) - 1u);\n\
+            write_hit(18u, trace_opaque_from(vec3<f32>(21.0, 0.0, 0.0), dz_neg, 0.0, 20.0, 0xffu, false));\n\
         }}\n"
     );
 
@@ -436,7 +518,7 @@ fn geometry_function(f: u32, i: GIn) -> GOut {\n\
     });
     let attrs_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
-        contents: &vec![0u8; 5 * 96],
+        contents: &vec![0u8; 6 * 96],
         usage: wgpu::BufferUsages::STORAGE,
     });
     let tables_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -449,7 +531,7 @@ fn geometry_function(f: u32, i: GIn) -> GOut {\n\
         contents: bytemuck::cast_slice(&proc_words),
         usage: wgpu::BufferUsages::STORAGE,
     });
-    let n_slots = 15usize;
+    let n_slots = 19usize;
     let out_bytes = (n_slots * 16) as u64;
     let film_buf = d.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -560,15 +642,22 @@ fn geometry_function(f: u32, i: GIn) -> GOut {\n\
     assert_eq!(tri5, 1, "ray5 expected Tri 1, got {tri5}");
     assert!((t5 - 2.0).abs() <= 1e-4, "ray5 expected t=2.0, got {t5}");
 
-    // 6: any=true 阴影射线打无三角形背景的过程 AABB
+    // 6: any=true 阴影射线打无三角形背景的过程 AABB，按实际命中的砖块精准校验对应距离
     let (tri6, t6, inst6) = slot(6);
     assert_ne!(tri6, 0xffff_ffff, "ray6 any=true shadow ray missed proc AABB");
     assert_ne!(tri6 & PROC_BIT, 0, "ray6 any=true expected proc hit, got tri={tri6:#x}");
     let prim6 = tri6 & 0x7f_ffff;
-    assert!(prim6 == 3 || prim6 == 4, "ray6 any=true unexpected prim={prim6}");
+    let want_t6 = match prim6 {
+        3 => 5.0_f32,
+        4 => 3.0_f32,
+        other => panic!("ray6 any=true unexpected prim={other} (t={t6})"),
+    };
     assert_eq!((tri6 >> 23) & 0xff, prim6 + 1, "ray6 any=true mat/prim mismatch");
     assert_eq!(inst6, 0, "ray6 any=true unexpected inst={inst6}");
-    assert!(t6 > 0.0 && t6 < 20.0, "ray6 any=true invalid t={t6}");
+    assert!(
+        (t6 - want_t6).abs() <= 1e-4,
+        "ray6 any=true prim={prim6} expected t={want_t6}, got t={t6}"
+    );
 
     // 7: SKIP_SELF 跳过 Tri 2 (t=1.0)，命中间的 Box 6 (t=4.0) 而非背景 Tri 3 (t=8.0)
     assert_proc(7, "ray7 SKIP_SELF Tri 2 -> proc Box 6 before Tri 3", 4.0, 6, 0, 0);
@@ -600,4 +689,17 @@ fn geometry_function(f: u32, i: GIn) -> GOut {\n\
     let (loc_num, loc_mask) = (w1[14 * 4], w1[14 * 4 + 1]);
     assert_eq!(loc_num, 2, "ray14 trace_local expected 2 triangle hits (Tri 2 & Tri 3), got {loc_num}");
     assert_eq!(loc_mask, (1 << 2) | (1 << 3), "ray14 trace_local mask={loc_mask:#b}");
+
+    // 15 & 16: 恰等于 t0 与恰等于 tmax 的开区间端点必未命中
+    assert_eq!(slot(15).0, 0xffff_ffff, "ray15 t == t0 endpoint must miss, got {:?}", slot(15));
+    assert_eq!(slot(16).0, 0xffff_ffff, "ray16 t == tmax endpoint must miss, got {:?}", slot(16));
+
+    // 17: 与三角形逐位同距（tmax == it.t）时，严格 tmax < it.t 下由已提交 Tri 5 胜出
+    let (tri17, t17, _) = slot(17);
+    assert_eq!(tri17 & PROC_BIT, 0, "ray17 equal-t tie must select triangle Tri 5, got tri={tri17:#x} t={t17}");
+    assert_eq!(tri17, 5, "ray17 expected Tri 5, got {tri17}");
+    assert!((t17 - 3.0).abs() <= 1e-4, "ray17 expected t=3.0, got {t17}");
+
+    // 18: 仅比三角形近 1 ULP（tmax < it.t）时，由过程 Box 10 胜出
+    assert_proc(18, "ray18 1-ULP closer proc Box 10 beats Tri 5", t17, 10, 0, 0);
 }
