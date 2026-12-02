@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineCommand, runCli, isMain } from '../lib/cli.mjs';
 import { CliError, EXIT, usage, log, setQuiet, bindCleanups, echoWarnings, onCleanup, offCleanup, sha256File, sha256, displayPath } from './lib/cli.mjs';
-import { loadSets, setHash, shotOf } from './lib/sets.mjs';
+import { loadSets, setHash, shotOf, pageForSet } from './lib/sets.mjs';
 import { captureSet, captureUsable, assertCaptured } from './lib/capture.mjs';
 import { compareFrames, summaryLine, worstStats } from './lib/compare.mjs';
 import { headCommit, resolveCommit, commitExists, pixelTreeDigest, dirtyPixelPaths, withSnapshot, runId, isGitRepo, PIXEL_PATHS } from './lib/git.mjs';
@@ -67,7 +67,7 @@ function lock(dir) {
 function pagePaths(sets, names) {
   const ps = new Set();
   for (const n of names) for (const g of sets.sets[n].shots) {
-    const p = sets.pages[g.page];
+    const p = pageForSet(sets, n, g.page);
     for (const r of [p.dir, p.template, p.requires]) if (r && r !== '.') ps.add(r);
   }
   return [...ps];

@@ -113,6 +113,17 @@ function filmSize(film) {
   return Array.isArray(size) && size.length === 2 ? size : null;
 }
 
+export function resolvePageDir(tree, sets, pageId, page) {
+  const dir = path.join(tree, page.dir);
+  if (fs.existsSync(path.join(dir, 'index.html'))) return dir;
+  const legacyDir = sets?.annotations?.[pageId]?.legacyDir;
+  if (typeof legacyDir === 'string') {
+    const fallback = path.join(tree, legacyDir);
+    if (fs.existsSync(path.join(fallback, 'index.html'))) return fallback;
+  }
+  return null;
+}
+
 export async function captureSet({ tree, sets, setName, outDir, gpu = 'required', jobs = 2, frameTimeoutMs = 60000, log = () => {}, source = {}, perturb = '' }) {
   const groups = expandSet(sets, setName);
   fs.mkdirSync(outDir, { recursive: true });
@@ -130,8 +141,8 @@ export async function captureSet({ tree, sets, setName, outDir, gpu = 'required'
       tpl = materializeTemplate(tree, p.template, p.vars, g.pageId);
       dir = tpl.dir;
     } else {
-      dir = path.join(tree, p.dir);
-      if (!fs.existsSync(path.join(dir, 'index.html'))) {
+      dir = resolvePageDir(tree, sets, g.pageId, p);
+      if (!dir) {
         return { group: g, exitCode: EXIT.CONTRACT, error: { code: 'missing-page', message: `被测工作树里没有 ${p.dir}/index.html（页面 ${g.pageId}）` } };
       }
     }
