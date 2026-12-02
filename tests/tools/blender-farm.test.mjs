@@ -274,22 +274,45 @@ test('runNodeGuard：退出码 0 判 idle，非零判 busy，超时判忙并杀�
   assert.equal(zero.reason, 'guard-timeout');
 });
 
+function isTerminated(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch (e) {
+    if (e.code === 'ESRCH') return true;
+    throw e;
+  }
+  if (process.platform === 'linux') {
+    try {
+      const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+      return /^State:\s*[ZX]/m.test(status);
+    } catch (e) {
+      if (e.code === 'ENOENT') return true;
+      throw e;
+    }
+  }
+  return false;
+}
+
 test('runNodeGuard：超时杀掉整个进程组（含占住 stdout/stderr 的孙进程），孙进程 PID 消失且不写标记文件', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-guard-tree-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pidTmp = path.join(dir, 'grandchild.pid.tmp');
   const pidFile = path.join(dir, 'grandchild.pid');
   const marker = path.join(dir, 'grandchild-ran.txt');
-  const grandchildCode = `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => { require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'alive'); }, 1500);`;
+  const grandchildCode = `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(pidTmp)}, String(process.pid)); fs.renameSync(${JSON.stringify(pidTmp)}, ${JSON.stringify(pidFile)}); setTimeout(() => { fs.writeFileSync(${JSON.stringify(marker)}, 'alive'); }, 2000);`;
   const parentCode = `const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', ${JSON.stringify(grandchildCode)}], { stdio: 'inherit' }); setTimeout(() => {}, 5000);`;
-  const r = await runNodeGuard({ id: 'g', guard: [process.execPath, '-e', parentCode] }, { timeoutMs: 350 });
+  const r = await runNodeGuard({ id: 'g', guard: [process.execPath, '-e', parentCode] }, { timeoutMs: 600 });
   assert.equal(r.status, 'busy');
   assert.equal(r.reason, 'guard-timeout');
   if (fs.existsSync(pidFile)) {
     const grandchildPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
     assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0, `应记录有效孙进程 PID，收到 ${grandchildPid}`);
-    assert.throws(() => process.kill(grandchildPid, 0), e => e.code === 'ESRCH', '孙进程应已被整棵进程树终止（ESRCH）');
+    for (let i = 0; i < 20 && !isTerminated(grandchildPid); i++) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(isTerminated(grandchildPid), true, '孙进程应已被整棵进程树终止（ESRCH 或 Z/X 态）');
   }
-  await new Promise(resolve => setTimeout(resolve, 1700));
+  await new Promise(resolve => setTimeout(resolve, 1800));
   assert.equal(fs.existsSync(marker), false, '孙进程应已被杀死，不写标记文件');
 });
 
