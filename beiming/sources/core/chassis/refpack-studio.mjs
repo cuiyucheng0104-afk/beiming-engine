@@ -6,7 +6,7 @@
 //   studio-motion  多帧棚拍动态包（默认 25 帧）：在同套程序化几何与材质上加入物体平移/旋转与相机微移，
 //                  中间帧同时覆盖非零 motion、镜像实例、图案节点、自发光、四组分灯组与八个光路通道。
 //   node beiming/sources/core/chassis/refpack-studio.mjs --out <目录> [--only still|motion|all] [--frames 25]
-//       [--width 1280 --height 720] [--samples 1024] [--seeds 16] [--converged 16384,16]
+//       [--width 640 --height 360] [--samples 1024] [--seeds 16] [--converged 16384,16] [--force]
 import console from 'node:console';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -229,6 +229,50 @@ function buildStudioSpec({ id, count, motion }) {
   return { manifest, meshes, rows: ROWS, tables: { instances, camera, lights: frameLights } };
 }
 
+/** 允许的参数范围（全部须为安全整数，防内存爆分配与非法参数） */
+export const STUDIO_LIMITS = {
+  frames: [2, 10000],
+  width: [1, 16384],
+  height: [1, 16384],
+  samples: [1, 1048576],
+  seeds: [1, 1024],
+  convergedSamples: [1, 1048576],
+  convergedParts: [1, 1024],
+};
+
+function checkIntRange(name, n, [min, max]) {
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw usage(`${name} 须为 ${min} 到 ${max} 的安全整数，收到 ${n}`);
+  }
+  return n;
+}
+
+function parseStrictInt(name, raw, range) {
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) throw usage(`${name} 须为正整数，收到 ${raw}`);
+  return checkIntRange(name, Number(raw), range);
+}
+
+function existsPath(p) {
+  try { fs.lstatSync(p); return true; } catch (e) { if (e.code === 'ENOENT') return false; throw e; }
+}
+
+/** 校验整次写出参数（首次触盘前一次性完成，避免半截写盘破坏目录） */
+export function validateStudioOptions({ only = 'all', frames = 25, size = [640, 360], samples = 1024, seeds = 16, converged = [16384, 16], force = false } = {}) {
+  if (!['all', 'still', 'motion'].includes(only)) throw usage(`--only 只认 all、still、motion，收到 ${only}`);
+  if (typeof force !== 'boolean') throw usage('force 须为布尔值');
+  if (only !== 'still') checkIntRange('--frames', frames, STUDIO_LIMITS.frames);
+  else checkIntRange('--frames', frames, [1, STUDIO_LIMITS.frames[1]]);
+  if (!Array.isArray(size) || size.length !== 2) throw usage('size 须为 [width, height]');
+  checkIntRange('--width', size[0], STUDIO_LIMITS.width);
+  checkIntRange('--height', size[1], STUDIO_LIMITS.height);
+  checkIntRange('--samples', samples, STUDIO_LIMITS.samples);
+  checkIntRange('--seeds', seeds, STUDIO_LIMITS.seeds);
+  if (!Array.isArray(converged) || converged.length !== 2) throw usage('--converged 写法为 <总采样>,<份数>');
+  checkIntRange('--converged 总采样', converged[0], STUDIO_LIMITS.convergedSamples);
+  checkIntRange('--converged 份数', converged[1], STUDIO_LIMITS.convergedParts);
+  return { only, frames, size: [size[0], size[1]], samples, seeds, converged: [converged[0], converged[1]], force };
+}
+
 /** 第 5 级程序化棚拍静帧包（1 帧，零外部资产） */
 export function studioStillPack() {
   return buildStudioSpec({ id: 'pack:studio-still@1', count: 1, motion: false });
@@ -236,17 +280,18 @@ export function studioStillPack() {
 
 /** 多帧程序化棚拍动态包（默认 25 帧，覆盖非零 motion 与全部通道） */
 export function studioMotionPack(count = 25) {
-  if (!Number.isInteger(count) || count < 2) throw new Error(`动态包帧数须为不小于 2 的整数，收到 ${count}`);
+  checkIntRange('动态包帧数', count, STUDIO_LIMITS.frames);
   return buildStudioSpec({ id: 'pack:studio-motion@1', count, motion: true });
 }
 
 /** 第 5 级参考包作业表（供标准答案机按物理参考与生产参考两套配置出参考包） */
 export function studioL5Jobs({ size = [640, 360], samples = 1024, seeds = 16, converged = [16384, 16] } = {}) {
+  const v = validateStudioOptions({ only: 'still', size, samples, seeds, converged });
   return {
-    size,
-    samples,
-    seeds,
-    converged,
+    size: v.size,
+    samples: v.samples,
+    seeds: v.seeds,
+    converged: v.converged,
     jobs: ['physical', 'production'].map((profile) => ({
       id: `studio-still-${profile}`,
       pack: 'studio-still',
@@ -257,48 +302,126 @@ export function studioL5Jobs({ size = [640, 360], samples = 1024, seeds = 16, co
   };
 }
 
-/** 写出场景包与第 5 级作业表到 root，返回各包目录与内容摘要 */
-export function writeStudioPacks(root, { only = 'all', frames = 25, size = [640, 360], samples = 1024, seeds = 16, converged = [16384, 16] } = {}) {
-  const out = {};
+/** 写出场景包与第 5 级作业表到 root，返回各包目录与内容摘要；先校验全部参数与目标占用，暂存完整后再替换 */
+export function writeStudioPacks(root, options = {}) {
+  if (typeof root !== 'string' || !root.trim()) throw usage('缺有效输出目录');
+  const { only, frames, size, samples, seeds, converged, force } = validateStudioOptions(options);
+  const wantStill = only === 'all' || only === 'still';
+  const wantMotion = only === 'all' || only === 'motion';
+
+  // 先在内存中构好全部请求产物，写盘前排除规格错误
+  const stillSpec = wantStill ? studioStillPack() : null;
+  const jobsText = wantStill ? `${JSON.stringify(studioL5Jobs({ size, samples, seeds, converged }), null, 2)}\n` : null;
+  const motionSpec = wantMotion ? studioMotionPack(frames) : null;
+
   const packsRoot = path.join(root, 'scene-packs');
-  if (only === 'all' || only === 'still') {
-    const dir = path.join(packsRoot, 'studio-still');
-    writePack(dir, studioStillPack());
-    out.still = { dir, id: 'pack:studio-still@1', contentSha256: packDigest(dir) };
-    const jobsFile = path.join(root, 'l5-jobs.json');
-    fs.writeFileSync(jobsFile, `${JSON.stringify(studioL5Jobs({ size, samples, seeds, converged }), null, 2)}\n`);
-    out.jobsFile = jobsFile;
+  const rootExisted = existsPath(root);
+  if (rootExisted && !fs.statSync(root).isDirectory()) throw new Error(`输出路径不是目录：${root}`);
+  const packsExisted = existsPath(packsRoot);
+  if (packsExisted && !fs.statSync(packsRoot).isDirectory()) throw new Error(`场景包父路径不是目录：${packsRoot}`);
+
+  const stillDir = path.join(packsRoot, 'studio-still');
+  const motionDir = path.join(packsRoot, 'studio-motion');
+  const jobsFile = path.join(root, 'l5-jobs.json');
+  const targets = [
+    ...(wantStill ? [stillDir, jobsFile] : []),
+    ...(wantMotion ? [motionDir] : []),
+  ];
+  const existing = targets.filter(existsPath);
+  if (!force && existing.length) {
+    throw Object.assign(new Error(`目标已存在，拒绝覆盖（如需覆盖请传 --force）：${existing.join('、')}`), { code: 'EEXIST' });
   }
-  if (only === 'all' || only === 'motion') {
-    const dir = path.join(packsRoot, 'studio-motion');
-    writePack(dir, studioMotionPack(frames));
-    out.motion = { dir, id: 'pack:studio-motion@1', contentSha256: packDigest(dir) };
+
+  if (!rootExisted) fs.mkdirSync(root, { recursive: true });
+  const stageDir = fs.mkdtempSync(path.join(root, '.refpack-studio-stage-'));
+  const backupDir = path.join(stageDir, '.backup');
+  let committed = false;
+  try {
+    const out = {};
+    const plan = [];
+    if (wantStill) {
+      const stagedStill = path.join(stageDir, 'studio-still');
+      writePack(stagedStill, stillSpec);
+      const stagedJobs = path.join(stageDir, 'l5-jobs.json');
+      fs.writeFileSync(stagedJobs, jobsText);
+      out.still = { dir: stillDir, id: 'pack:studio-still@1', contentSha256: packDigest(stagedStill) };
+      out.jobsFile = jobsFile;
+      plan.push({ staged: stagedStill, target: stillDir, backupName: 'studio-still' });
+      plan.push({ staged: stagedJobs, target: jobsFile, backupName: 'l5-jobs.json' });
+    }
+    if (wantMotion) {
+      const stagedMotion = path.join(stageDir, 'studio-motion');
+      writePack(stagedMotion, motionSpec);
+      out.motion = { dir: motionDir, id: 'pack:studio-motion@1', contentSha256: packDigest(stagedMotion) };
+      plan.push({ staged: stagedMotion, target: motionDir, backupName: 'studio-motion' });
+    }
+
+    if (!packsExisted) fs.mkdirSync(packsRoot, { recursive: true });
+    const moved = [];
+    try {
+      for (const item of plan) {
+        let backup = null;
+        if (existsPath(item.target)) {
+          fs.mkdirSync(backupDir, { recursive: true });
+          backup = path.join(backupDir, item.backupName);
+          fs.renameSync(item.target, backup);
+        }
+        const entry = { target: item.target, backup, placed: false };
+        moved.push(entry);
+        fs.renameSync(item.staged, item.target);
+        entry.placed = true;
+      }
+      committed = true;
+      return out;
+    } catch (err) {
+      for (const entry of moved.reverse()) {
+        try {
+          if (entry.placed) fs.rmSync(entry.target, { recursive: true, force: true });
+          if (entry.backup && existsPath(entry.backup)) fs.renameSync(entry.backup, entry.target);
+        } catch { /* 尽量回滚已有目标 */ }
+      }
+      throw err;
+    }
+  } finally {
+    fs.rmSync(stageDir, { recursive: true, force: true });
+    if (!committed) {
+      try { if (!packsExisted && existsPath(packsRoot) && !fs.readdirSync(packsRoot).length) fs.rmdirSync(packsRoot); } catch { /* 忽略清理错误 */ }
+      try { if (!rootExisted && existsPath(root) && !fs.readdirSync(root).length) fs.rmdirSync(root); } catch { /* 忽略清理错误 */ }
+    }
   }
-  return out;
 }
 
 export function main(argv) {
   const { values: o } = parseArgs({
     args: argv,
-    options: Object.fromEntries(['out', 'only', 'frames', 'width', 'height', 'samples', 'seeds', 'converged'].map((k) => [k, { type: 'string' }])),
+    options: {
+      ...Object.fromEntries(['out', 'only', 'frames', 'width', 'height', 'samples', 'seeds', 'converged'].map((k) => [k, { type: 'string' }])),
+      force: { type: 'boolean' },
+    },
   });
   if (!o.out) throw usage('缺 --out <目录>');
   const only = o.only ?? 'all';
-  if (!['all', 'still', 'motion'].includes(only)) throw usage('--only 只认 all、still、motion');
-  const posInt = (name, def) => {
-    const n = Number(o[name] ?? def);
-    if (!Number.isInteger(n) || n <= 0) throw usage(`--${name} 须为正整数`);
-    return n;
-  };
-  const conv = (o.converged ?? '16384,16').split(',').map(Number);
-  if (conv.length !== 2 || conv.some((x) => !Number.isInteger(x) || x <= 0)) throw usage('--converged 写法为 <总采样>,<份数>');
+  if (!['all', 'still', 'motion'].includes(only)) throw usage(`--only 只认 all、still、motion，收到 ${only}`);
+  const framesRange = only === 'still' ? [1, STUDIO_LIMITS.frames[1]] : STUDIO_LIMITS.frames;
+  const frames = o.frames === undefined ? 25 : parseStrictInt('--frames', o.frames, framesRange);
+  const width = o.width === undefined ? 640 : parseStrictInt('--width', o.width, STUDIO_LIMITS.width);
+  const height = o.height === undefined ? 360 : parseStrictInt('--height', o.height, STUDIO_LIMITS.height);
+  const samples = o.samples === undefined ? 1024 : parseStrictInt('--samples', o.samples, STUDIO_LIMITS.samples);
+  const seeds = o.seeds === undefined ? 16 : parseStrictInt('--seeds', o.seeds, STUDIO_LIMITS.seeds);
+  const convParts = (o.converged ?? '16384,16').split(',');
+  if (convParts.length !== 2) throw usage('--converged 写法为 <总采样>,<份数>');
+  const converged = [
+    parseStrictInt('--converged 总采样', convParts[0], STUDIO_LIMITS.convergedSamples),
+    parseStrictInt('--converged 份数', convParts[1], STUDIO_LIMITS.convergedParts),
+  ];
   const res = writeStudioPacks(path.resolve(o.out), {
     only,
-    frames: posInt('frames', 25),
-    size: [posInt('width', 640), posInt('height', 360)],
-    samples: posInt('samples', 1024),
-    seeds: posInt('seeds', 16),
-    converged: conv,
+    frames,
+    size: [width, height],
+    samples,
+    seeds,
+    converged,
+    force: Boolean(o.force),
   });
   console.log(JSON.stringify(res, null, 2));
   return 0;

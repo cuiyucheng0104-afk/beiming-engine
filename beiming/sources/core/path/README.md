@@ -202,7 +202,7 @@ node beiming/sources/core/chassis/oidn-parity.mjs [--device cpu|cuda|metal] [--p
 
 ### 对拍阶梯第 3、4 级重登（`79f9130638d69ee9`）
 
-在合并面光立体角与近距求交修正、单趟光路合流及硬件求交过程几何择近修复后的当前内核（源码摘要 `79f9130638d69ee9`）上，于 RTX 5090（Linux，Vulkan）重跑第 3 级（`level3.mjs`）与第 4 级（`level4.mjs`）【实测】：
+在合并面光立体角与近距求交修正、单趟光路合流及硬件求交过程几何择近修复后的本次实测内核快照（源码摘要 `79f9130638d69ee9`）上，于 RTX 5090（Linux，Vulkan）重跑第 3 级（`level3.mjs`）与第 4 级（`level4.mjs`）【实测】：
 
 - **第 3 级（`level3.mjs`）**：6 组程序化材质球参考包全部通过，退出 0（含首次负对照另编，总墙钟 359.9 秒），全部 HDR-FLIP 低于 1.25× 地板且 Welch 显著比例为 0、p 值直方图平：`l3-furnace-rough-m0` 2.801e-4 / 3.481e-4、`l3-furnace-rough-m1` 4.089e-4 / 5.128e-4、`l3-furnace-base` 7.406e-4 / 8.991e-4、`l3-area-rough-m0` 7.552e-3 / 9.338e-3、`l3-area-rough-m1` 1.758e-2 / 2.160e-2、`l3-area-base` 1.114e-2 / 1.320e-2；两条负对照（关闭多重散射 GGX 能量补偿、常量世界强行开回环境光源采样）均判出。
 - **第 4 级（`level4.mjs`）**：
