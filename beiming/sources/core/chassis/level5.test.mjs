@@ -129,14 +129,14 @@ test('子层用 color 层的曝光区间：暗部一密一疏不算差，亮处�
   assert.ok(bright.energyOk && bright.floor.status === 'fail' && !bright.ok, '亮处亮 4%（能量比在门内）：HDR-FLIP 判不过');
 });
 
-test('分灯组的负对照：场景包抄一份，每盏灯的功率乘 1.05；灯的功率不在清单里就报错', (t) => {
+test('分灯组的负对照：场景包抄一份，每盏灯的功率乘 1.10；灯的功率不在清单里就报错', (t) => {
   const root = tmp(t), src = path.join(root, 'p'), out = path.join(root, 'work', 'p');
   fs.mkdirSync(path.join(src, 'frames'), { recursive: true });
   fs.writeFileSync(path.join(src, 'frames', 'lights.f32'), 'x');
   fs.writeFileSync(path.join(src, 'pack.json'), JSON.stringify({ id: 'pack:p@1', lights: [{ name: 'key', watts: 20 }, { name: 'rim', watts: 30 }] }));
-  assert.equal(LIGHT_NEGATIVE, 1.05);
+  assert.equal(LIGHT_NEGATIVE, 1.1);
   assert.equal(scaledLightsPack(src, LIGHT_NEGATIVE, out), out);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(out, 'pack.json'), 'utf8')).lights, [{ name: 'key', watts: 21 }, { name: 'rim', watts: 31.5 }]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(out, 'pack.json'), 'utf8')).lights, [{ name: 'key', watts: 22 }, { name: 'rim', watts: 33 }]);
   assert.equal(fs.readFileSync(path.join(out, 'frames', 'lights.f32'), 'utf8'), 'x');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(src, 'pack.json'), 'utf8')).lights[0], { name: 'key', watts: 20 }, '原来的场景包不动');
   fs.writeFileSync(path.join(src, 'pack.json'), JSON.stringify({ lights: [{ name: 'sun' }] }));
@@ -157,7 +157,7 @@ test('分灯组的负对照：场景包目录、里面的文件是软链接时�
   fs.symlinkSync(real, link, 'dir');
   scaledLightsPack(link, LIGHT_NEGATIVE, out);
   assert.ok(fs.lstatSync(out).isDirectory() && fs.lstatSync(path.join(out, 'pack.json')).isFile(), '副本是真目录、清单是普通文件');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(out, 'pack.json'), 'utf8')).lights[0].watts, 21);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(out, 'pack.json'), 'utf8')).lights[0].watts, 22);
   assert.equal(fs.readFileSync(path.join(root, 'archive', 'pack.json'), 'utf8'), manifest, '原包的清单没被写');
   assert.ok(fs.lstatSync(path.join(real, 'pack.json')).isSymbolicLink() && fs.lstatSync(link).isSymbolicLink());
   // 副本的位置和原包重叠（软链接指回原包、原包里面、原包外面一层）：先删旧副本就是删原包，一律拒绝，原包还在
