@@ -288,3 +288,86 @@ export function reciprocityOf(o, n) {
   }
   return { maxRel, worst, counted, nonFinite };
 }
+
+/**
+ * GGX 玻璃（反射 + 折射双半球）的方向反照率 ∫_{S²} eval(wi, wo) dωo（eval 已含 |N·wo|）。
+ * 反射与折射分别换到上半球半向量 h 上，按 GGX 的 D(h)·cos θh 分层求积：
+ *   - 反射：wo_r = reflect(wi, h)，当 wo_r.z > 0 时雅可比 |∂ωo/∂ωh| = 4·(wi·h)；
+ *   - 折射：由 fresnel_dielectric_ccl_cos_t 得 cos_theta_t，非全反射且 wo_t = refract_angle(...) 满足 wo_t.z < 0 时，
+ *     雅可比 |∂ωo/∂ωh| = (cos_HO + cos_HI / ior)² / |cos_HO|（Walter 2007 式 17 的逆）。
+ * 仅在物理合法的反射/折射支撑集上积分，避开 Cycles bsdf_microfacet_eval 对非物理折射对的未过滤尾巴。
+ */
+export async function ggxGlassAlbedo({ source, cases, m = 1024 }) {
+  const jobs = cases.map((c, k) => ({ name: `ga${k}`, input: new Float32Array(1), n: m, nOut: 1, code: job(source, `fn glass_albedo_eval(N: vec3f, wi: vec3f, wo: vec3f, alpha: f32, ior: f32) -> f32 { return ${c.eval}; }`, `
+  if (i >= ${m}u) { return; }
+  let alpha = f32(${c.alpha});
+  let cos_i = f32(${c.cosI});
+  let ior = f32(${c.ior});
+  let inv_eta = 1.0 / ior;
+  let N = vec3f(0.0, 0.0, 1.0);
+  let wi = vec3f(sqrt(max(1.0 - cos_i * cos_i, 0.0)), 0.0, cos_i);
+  let xi1 = (f32(i) + 0.5) / ${m}.0;
+  let t2 = alpha * alpha * xi1 / (1.0 - xi1);
+  let cos_h = 1.0 / sqrt(1.0 + t2);
+  let sin_h = sqrt(max(1.0 - cos_h * cos_h, 0.0));
+  let a2 = alpha * alpha;
+  let pdf_h = a2 * sqr(1.0 + t2) / (M_PI_F * sqr(t2 + a2)) * cos_h;
+  var sum = 0.0;
+  for (var j = 0u; j < ${m}u; j++) {
+    let phi = 6.283185307179586 * (f32(j) + 0.5) / ${m}.0;
+    let h = vec3f(sin_h * cos(phi), sin_h * sin(phi), cos_h);
+    let wi_h = dot(wi, h);
+    if (wi_h <= 0.0) { continue; }
+    let wo_r = 2.0 * wi_h * h - wi;
+    if (wo_r.z > 0.0) {
+      sum += glass_albedo_eval(N, wi, wo_r, alpha, ior) * 4.0 * wi_h / pdf_h;
+    }
+    let fr = fresnel_dielectric_ccl_cos_t(wi_h, ior);
+    if (fr.F < 1.0 && abs(fr.cos_theta_t) > 1e-5) {
+      let wo_t = refract_angle(wi, h, fr.cos_theta_t, inv_eta);
+      if (wo_t.z < 0.0) {
+        let jac_t = sqr(fr.cos_theta_t + wi_h * inv_eta) / abs(fr.cos_theta_t);
+        sum += glass_albedo_eval(N, wi, wo_t, alpha, ior) * jac_t / pdf_h;
+      }
+    }
+  }
+  outp[i] = sum;`) }));
+  const { outputs } = await runGpu(jobs);
+  return outputs.map(rows => rows.reduce((s, v) => s + v, 0) / (m * m));
+}
+
+/**
+ * 透射叶的带 η² 互易（Veach 1998 辐射率折射定律）：
+ *   eval(N, wi, wo, η) / (|wo·N| · η²) = eval(-N, wo, wi, 1/η) / |wi·N|
+ * cases: [{ name, ior, eval, scale? }]，eval 是 WGSL 表达式，可用 N、wi、wo、ior，给出求值的一个通道（Cycles 约定已含 |wo·N|）；
+ * scale 默认取 ior*ior（反例可传 1.0 证实漏掉 η² 会立刻判不过）。
+ * wi 在上半球、wo 在下半球均匀取，且只取合法折射锥内并避开微表面掠射临界带（|H·wi| > 0.08 且 |H·wo| > 0.08）。
+ */
+export async function transmissionReciprocity({ source, cases, n = 1_000_000, seed = 1, cosMin = 0.05 }) {
+  const u = makeInputs({ name: 'transmissionReciprocity', inputs: [['u', 'vec3f', [0, 1]], ['v', 'f32', [0, 1]]] }, n, seed);
+  const jobs = cases.map((c, k) => ({ name: `tr${k}`, input: u, n, nOut: 4, code: job(source, `fn trecip_eval(N: vec3f, wi: vec3f, wo: vec3f, ior: f32) -> f32 { return ${c.eval}; }
+fn trecip_dir(z: f32, phi: f32) -> vec3f { let r = sqrt(max(1.0 - z * z, 0.0)); return vec3f(r * cos(phi), r * sin(phi), z); }`, `
+  if (i >= ${n}u) { return; }
+  let N = vec3f(0.0, 0.0, 1.0);
+  let ior = f32(${c.ior});
+  let scale = f32(${c.scale ?? c.ior * c.ior});
+  let wi = trecip_dir(${cosMin} + (1.0 - ${cosMin}) * inp[i * 4u], 6.283185307179586 * inp[i * 4u + 1u]);
+  let wo = trecip_dir(-(${cosMin} + (1.0 - ${cosMin}) * inp[i * 4u + 2u]), 6.283185307179586 * inp[i * 4u + 3u]);
+  let H_raw = -(ior * wo + wi);
+  let inv_hl = inverse_len(H_raw);
+  let H = H_raw * inv_hl;
+  let c_i = dot(H, wi);
+  let c_o = dot(H, wo);
+  let valid = (c_i * c_o < 0.0) && (abs(c_i) > 0.14) && (abs(c_o) > 0.14) && (dot(N, H) * select(-1.0, 1.0, ior > 1.0) > 0.0);
+  if (valid) {
+    outp[i * 4u] = trecip_eval(N, wi, wo, ior) / (abs(wo.z) * scale);
+    outp[i * 4u + 1u] = trecip_eval(-N, wo, wi, 1.0 / ior) / abs(wi.z);
+  } else {
+    outp[i * 4u] = 0.0;
+    outp[i * 4u + 1u] = 0.0;
+  }
+  outp[i * 4u + 2u] = wi.z;
+  outp[i * 4u + 3u] = wo.z;`) }));
+  const { outputs } = await runGpu(jobs);
+  return cases.map((c, k) => ({ ...c, ...reciprocityOf(outputs[k], n) }));
+}

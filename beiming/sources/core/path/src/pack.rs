@@ -124,6 +124,11 @@ fn specular_ior_level(v: &Value, at: &str) -> R<f64> {
     let x = non_negative(v, at)?;
     if x <= SPECULAR_IOR_LEVEL_MAX { Ok(x) } else { Err(bad(at, format!("必须在 [0, 1e38] 里，现在是 {x}"))) }
 }
+const IOR_MAX: f64 = 1000.0;
+fn ior_val(v: &Value, at: &str) -> R<f64> {
+    let x = positive(v, at)?;
+    if x <= IOR_MAX { Ok(x) } else { Err(bad(at, format!("必须在 (0, 1000] 里，现在是 {x}"))) }
+}
 fn unit(v: &Value, at: &str) -> R<f64> {
     let x = number(v, at)?;
     if (0.0..=1.0).contains(&x) { Ok(x) } else { Err(bad(at, format!("必须在 [0, 1] 里，现在是 {x}"))) }
@@ -226,10 +231,16 @@ fn rel_path(v: &Value, at: &str, ext: &str) -> R<String> {
 
 // ------------------------------------------------------------------------------------------ 读出来的包
 
-/// 材质参数（参数登记表：`baseColor`、`metallic`、`roughness`，可选的 `emissionColor`、`emissionStrength`、`specularIorLevel`、
-/// `anisotropic`、`anisotropicRotation`）；`mix` 的 `set` 只列其中几个。
-/// 自发光两项在 `world_at` 里进内核材质的发光量（发光面不做直接光采样）；`mix` 节点改这两项的那一支不求值（`pattern_table` 只编底色、金属度、粗糙度）。
-/// 高光等级与各向异性的三项由 `build` 写进材质记录（`material_record`）；`mix` 的 `set` 不收这三项（读入时报不支持）。
+/// 场景包材质的闭包种类（本读入器支持的几种）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Closure {
+    #[default]
+    Surface,
+    Glass,
+    Refraction,
+}
+
+/// 材质参数（参数登记表）；`mix` 的 `set` 只列其中几个（底色、金属度、粗糙度及两项自发光）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Params {
     pub base_color: Option<[f64; 3]>,
@@ -240,27 +251,65 @@ pub struct Params {
     pub specular_ior_level: Option<f64>,
     pub anisotropic: Option<f64>,
     pub anisotropic_rotation: Option<f64>,
+    pub ior: Option<f64>,
+    pub transmission_weight: Option<f64>,
+    pub thin_wall: Option<bool>,
+    pub specular_tint: Option<[f64; 3]>,
+    pub color: Option<[f64; 3]>,
+    pub distribution: Option<String>,
 }
 
 /// 这个材质会不会各向异性：参数 `anisotropic` 大于 0，或节点图接了 `anisotropic`（场景包契约 3.5：这时节点图必须接 `tangent`）。
 pub fn anisotropic(m: &Material) -> bool {
-    m.params.anisotropic.is_some_and(|a| a > 0.0) || m.graph.as_ref().is_some_and(|g| g.outputs.contains_key("anisotropic"))
+    m.closure == Closure::Surface && (m.params.anisotropic.is_some_and(|a| a > 0.0) || m.graph.as_ref().is_some_and(|g| g.outputs.contains_key("anisotropic")))
 }
 
-/// 场景包材质的参数里材质记录另写的几格（`world_at` 经场景描述建出的记录上再写）：高光等级、各向异性、旋转与
-/// `MATERIAL_FLAG_ANISOTROPIC`。三项都不写时记录不动，与加这三项之前逐位相同。
+/// 场景包材质的参数里材质记录另写的几格（`world_at` 经场景描述建出的记录上再写）：高光等级、各向异性、旋转、IOR、
+/// Cycles 透射权重、薄壁标志、边缘染色及独立 `glass`/`refraction` 闭包大类。
+/// 绝不写 `layer[0]`（`layer[0]` 专属 ThreeRT 旧玻璃，与 Cycles 透射 100% 物理隔离）；不写新参数时记录逐位不变。
 pub fn material_record(g: &mut scene::GpuMaterial, m: &Material) {
-    if let Some(level) = m.params.specular_ior_level {
-        g.specular_ior_level = level as f32;
-    }
-    if let Some(a) = m.params.anisotropic {
-        g.anisotropic = a as f32;
-    }
-    if let Some(r) = m.params.anisotropic_rotation {
-        g.anisotropic_rotation = r as f32;
-    }
-    if anisotropic(m) {
-        g.flags |= scene::MATERIAL_FLAG_ANISOTROPIC;
+    match m.closure {
+        Closure::Surface => {
+            if let Some(level) = m.params.specular_ior_level {
+                g.specular_ior_level = level as f32;
+            }
+            if let Some(a) = m.params.anisotropic {
+                g.anisotropic = a as f32;
+            }
+            if let Some(r) = m.params.anisotropic_rotation {
+                g.anisotropic_rotation = r as f32;
+            }
+            if anisotropic(m) {
+                g.flags |= scene::MATERIAL_FLAG_ANISOTROPIC;
+            }
+            if let Some(ior) = m.params.ior {
+                g.layer[1] = (ior as f32).max(1e-5);
+            }
+            if let Some(tint) = m.params.specular_tint {
+                g.specular_tint = tint.map(|x| x as f32);
+            }
+            let has_trans = m.params.transmission_weight.is_some_and(|w| w > 0.0) || m.graph.as_ref().is_some_and(|gr| gr.outputs.contains_key("transmissionWeight"));
+            if let Some(tw) = m.params.transmission_weight {
+                g.cycles_transmission = tw as f32;
+            }
+            if has_trans {
+                g.flags |= scene::MATERIAL_FLAG_CYCLES_TRANSMISSION;
+                if m.params.thin_wall == Some(true) {
+                    g.flags |= scene::MATERIAL_FLAG_THIN_WALLED;
+                }
+            }
+        }
+        Closure::Glass => {
+            g.layer[1] = (m.params.ior.unwrap_or(1.5) as f32).max(1e-5);
+            g.flags = (g.flags & !scene::MATERIAL_FLAG_CLASS_MASK) | (scene::MATERIAL_CLASS_GLASS << scene::MATERIAL_FLAG_CLASS_SHIFT);
+            if m.params.distribution.as_deref() != Some("ggx") {
+                g.flags |= scene::MATERIAL_FLAG_MULTISCATTER;
+            }
+        }
+        Closure::Refraction => {
+            g.layer[1] = (m.params.ior.unwrap_or(1.45) as f32).max(1e-5);
+            g.flags = (g.flags & !scene::MATERIAL_FLAG_CLASS_MASK) | (scene::MATERIAL_CLASS_REFRACTION << scene::MATERIAL_FLAG_CLASS_SHIFT);
+        }
     }
 }
 
@@ -332,6 +381,7 @@ pub fn pattern_table(m: &Material, at: &str) -> R<Vec<[u32; 4]>> {
 #[derive(Clone, Debug)]
 pub struct Material {
     pub name: String,
+    pub closure: Closure,
     pub params: Params,
     pub pattern: Vec<Node>,
     /// 节点图（场景包契约 3.5「节点图」；表示与编译见 nodegraph.rs）。与 `pattern` 不同时出现。
@@ -731,16 +781,31 @@ fn table(v: &Value, at: &str) -> R<Table> {
 
 fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
     let o = object(v, at)?;
-    only(o, at, &["baseColor", "metallic", "roughness", "emissionColor", "emissionStrength", "specularIorLevel", "anisotropic", "anisotropicRotation"])?;
+    only(o, at, &[
+        "baseColor", "metallic", "roughness", "emissionColor", "emissionStrength",
+        "specularIorLevel", "anisotropic", "anisotropicRotation",
+        "ior", "transmissionWeight", "thinWall", "specularTint", "color", "distribution",
+    ])?;
     if min_one && o.is_empty() {
         return Err(bad(at, "至少要有 1 个参数"));
     }
-    // `mix` 的 set（min_one）：图案节点只混底色、金属度、粗糙度（与两项自发光，见 Params），高光等级与各向异性混不了，不丢、报不支持
+    // `mix` 的 set（min_one）：图案节点只混底色、金属度、粗糙度（与两项自发光），其余参数混不了，不丢、报不支持
     if min_one {
-        if let Some(k) = ["specularIorLevel", "anisotropic", "anisotropicRotation"].into_iter().find(|k| o.contains_key(*k)) {
+        if let Some(k) = ["specularIorLevel", "anisotropic", "anisotropicRotation", "ior", "transmissionWeight", "thinWall", "specularTint", "color", "distribution"].into_iter().find(|k| o.contains_key(*k)) {
             return Err(fail(UNSUPPORTED, &join(at, k), format!("图案节点 mix 混不了 {k}，内核不求值这一项")));
         }
     }
+    let distribution = match o.get("distribution") {
+        None => None,
+        Some(v) => {
+            let s = string(v, &join(at, "distribution"))?;
+            match s {
+                "multi_ggx" | "ggx" => Some(s.to_string()),
+                "beckmann" => return Err(fail(UNSUPPORTED, &join(at, "distribution"), "微表面分布 beckmann 核心不支持（仅支持 multi_ggx 与 ggx）")),
+                _ => return Err(bad(&join(at, "distribution"), format!("{s:?} 不是 multi_ggx 或 ggx"))),
+            }
+        }
+    };
     Ok(Params {
         base_color: o.get("baseColor").map(|c| rgb(c, &join(at, "baseColor"), true)).transpose()?,
         metallic: o.get("metallic").map(|x| unit(x, &join(at, "metallic"))).transpose()?,
@@ -750,6 +815,12 @@ fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
         specular_ior_level: o.get("specularIorLevel").map(|x| specular_ior_level(x, &join(at, "specularIorLevel"))).transpose()?,
         anisotropic: o.get("anisotropic").map(|x| unit(x, &join(at, "anisotropic"))).transpose()?,
         anisotropic_rotation: o.get("anisotropicRotation").map(|x| unit(x, &join(at, "anisotropicRotation"))).transpose()?,
+        ior: o.get("ior").map(|x| ior_val(x, &join(at, "ior"))).transpose()?,
+        transmission_weight: o.get("transmissionWeight").map(|x| unit(x, &join(at, "transmissionWeight"))).transpose()?,
+        thin_wall: o.get("thinWall").map(|x| boolean(x, &join(at, "thinWall"))).transpose()?,
+        specular_tint: o.get("specularTint").map(|c| rgb(c, &join(at, "specularTint"), false)).transpose()?,
+        color: o.get("color").map(|c| rgb(c, &join(at, "color"), false)).transpose()?,
+        distribution,
     })
 }
 
@@ -765,17 +836,47 @@ fn material(v: &Value, at: &str) -> R<Material> {
     let o = object(v, at)?;
     only(o, at, &["name", "closure", "params", "pattern", "graph"])?;
     let name = nonempty(need(o, at, "name")?, &join(at, "name"))?.to_string();
-    let closure = string(need(o, at, "closure")?, &join(at, "closure"))?;
-    if !["surface", "toon", "emission", "transparent"].contains(&closure) {
-        return Err(bad(&join(at, "closure"), format!("{closure:?} 不是 surface、toon、emission、transparent")));
+    let closure_str = string(need(o, at, "closure")?, &join(at, "closure"))?;
+    if !["surface", "toon", "emission", "transparent", "glass", "refraction"].contains(&closure_str) {
+        return Err(bad(&join(at, "closure"), format!("{closure_str:?} 不是 surface、toon、emission、transparent、glass、refraction")));
     }
     let p = params(need(o, at, "params")?, &join(at, "params"), false)?;
-    if closure == "surface" {
-        for (k, has) in [("baseColor", p.base_color.is_some()), ("metallic", p.metallic.is_some()), ("roughness", p.roughness.is_some())] {
-            if !has {
-                return Err(bad(&join(&join(at, "params"), k), "缺必填字段（surface 闭包三个参数都必填）"));
+    let pat_at = join(at, "params");
+    match closure_str {
+        "surface" => {
+            for (k, has) in [("baseColor", p.base_color.is_some()), ("metallic", p.metallic.is_some()), ("roughness", p.roughness.is_some())] {
+                if !has {
+                    return Err(bad(&join(&pat_at, k), "缺必填字段（surface 闭包三个参数都必填）"));
+                }
+            }
+            for (k, has) in [("color", p.color.is_some()), ("distribution", p.distribution.is_some())] {
+                if has {
+                    return Err(fail(UNSUPPORTED, &join(&pat_at, k), format!("材质 {name} 是 surface 闭包，不收 {k} 参数")));
+                }
             }
         }
+        "glass" | "refraction" => {
+            for (k, has) in [("color", p.color.is_some()), ("roughness", p.roughness.is_some()), ("ior", p.ior.is_some())] {
+                if !has {
+                    return Err(bad(&join(&pat_at, k), format!("缺必填字段（{closure_str} 闭包 color、roughness、ior 必填）")));
+                }
+            }
+            if closure_str == "refraction" && p.distribution.as_deref().is_some_and(|d| d != "ggx") {
+                return Err(fail(UNSUPPORTED, &join(&pat_at, "distribution"), format!("材质 {name} 的 refraction 闭包仅支持 ggx 分布")));
+            }
+            for (k, has) in [
+                ("baseColor", p.base_color.is_some()), ("metallic", p.metallic.is_some()),
+                ("emissionColor", p.emission_color.is_some()), ("emissionStrength", p.emission_strength.is_some()),
+                ("specularIorLevel", p.specular_ior_level.is_some()), ("anisotropic", p.anisotropic.is_some()),
+                ("anisotropicRotation", p.anisotropic_rotation.is_some()), ("transmissionWeight", p.transmission_weight.is_some()),
+                ("thinWall", p.thin_wall.is_some()), ("specularTint", p.specular_tint.is_some()),
+            ] {
+                if has {
+                    return Err(fail(UNSUPPORTED, &join(&pat_at, k), format!("材质 {name} 是 {closure_str} 闭包，不收 {k} 参数")));
+                }
+            }
+        }
+        _ => {}
     }
     let mut pattern = vec![];
     if let Some(pv) = o.get("pattern") {
@@ -813,15 +914,37 @@ fn material(v: &Value, at: &str) -> R<Material> {
             pattern.push(node);
         }
     }
-    if closure != "surface" {
-        return Err(fail(UNSUPPORTED, &join(at, "closure"), format!("材质 {name} 的闭包 {closure}：契约还没登记它的参数，这个读入器不收")));
+    let closure = match closure_str {
+        "surface" => Closure::Surface,
+        "glass" => Closure::Glass,
+        "refraction" => Closure::Refraction,
+        _ => return Err(fail(UNSUPPORTED, &join(at, "closure"), format!("材质 {name} 的闭包 {closure_str}：契约还没登记它的参数，这个读入器不收"))),
+    };
+    if closure != Closure::Surface && !pattern.is_empty() {
+        return Err(fail(UNSUPPORTED, &join(at, "pattern"), format!("材质 {name} 是 {closure_str} 闭包，不支持图案节点 pattern（请用 graph）")));
     }
     let graph = match o.get("graph") {
         Some(_) if !pattern.is_empty() => return Err(fail(UNSUPPORTED, &join(at, "graph"), format!("材质 {name} 同时带图案节点与节点图，内核只求值其中一样"))),
         Some(g) => Some(crate::nodegraph::Graph::parse(g, &join(at, "graph"))?),
         None => None,
     };
-    let m = Material { name, params: p, pattern, graph };
+    if let Some(g) = &graph {
+        match closure {
+            Closure::Surface => {
+                if g.outputs.contains_key("color") {
+                    return Err(fail(UNSUPPORTED, &join(&join(at, "graph"), "outputs.color"), format!("材质 {name} 是 surface 闭包，颜色端口请用 baseColor 而非 color")));
+                }
+            }
+            Closure::Glass | Closure::Refraction => {
+                for k in g.outputs.keys() {
+                    if !matches!(k.as_str(), "color" | "roughness" | "ior" | "normal") {
+                        return Err(fail(UNSUPPORTED, &join(&join(at, "graph"), &format!("outputs.{k}")), format!("材质 {name} 是 {closure_str} 闭包，不支持节点图输出 {k}")));
+                    }
+                }
+            }
+        }
+    }
+    let m = Material { name, closure, params: p, pattern, graph };
     // 各向异性要切线（契约 3.5）：Cycles 的原理化 BSDF 在各向异性不为 0 时总有切线（没接线时自动接几何节点的切线），
     // 场景包写不出那个缺省的切线，由导出器补成节点图；没接 tangent 就读不出 Cycles 的样子，报不支持，不退回各向同性
     if anisotropic(&m) && !m.graph.as_ref().is_some_and(|g| g.outputs.contains_key("tangent")) {
@@ -1510,17 +1633,32 @@ pub fn world_at(p: &Pack, k: usize, size: (u32, u32)) -> Result<world::World> {
         w.set_geometry(1 + i as u32, g)?;
     }
     for (i, m) in p.materials.iter().enumerate() {
-        let c = m.params.base_color.unwrap_or([0.8; 3]).map(|x| x as f32);
+        let (c, metalness, roughness, emissive, emissive_intensity) = match m.closure {
+            Closure::Surface => (
+                m.params.base_color.unwrap_or([0.8; 3]).map(|x| x as f32),
+                m.params.metallic.unwrap_or(0.0) as f32,
+                m.params.roughness.unwrap_or(0.5) as f32,
+                m.params.emission_color.unwrap_or([1.0; 3]).map(|x| x as f32),
+                m.params.emission_strength.unwrap_or(0.0) as f32,
+            ),
+            Closure::Glass | Closure::Refraction => (
+                m.params.color.unwrap_or([1.0; 3]).map(|x| x as f32),
+                0.0,
+                m.params.roughness.unwrap_or(0.0) as f32,
+                [1.0; 3],
+                0.0,
+            ),
+        };
         w.set_material(1 + i as u32, desc::Material {
             name: m.name.clone(),
             color: c,
             opacity: 1.0,
-            metalness: m.params.metallic.unwrap_or(0.0) as f32,
-            roughness: m.params.roughness.unwrap_or(0.5) as f32,
+            metalness,
+            roughness,
             // 场景包材质的自发光（场景包契约 3.5）：辐亮度 = emissionColor × emissionStrength，不写时颜色是 [1, 1, 1]、强度是 0。
             // 强度是 0 时这两格乘出来是 0，与没有这两个参数时逐位相同
-            emissive: m.params.emission_color.unwrap_or([1.0; 3]).map(|x| x as f32),
-            emissive_intensity: m.params.emission_strength.unwrap_or(0.0) as f32,
+            emissive,
+            emissive_intensity,
             map: None,
             normal_map: None,
             normal_scale: None,
@@ -2828,6 +2966,764 @@ mod tests {
         assert_eq!(table_bytes(&p, 1000, 1000).unwrap(), [128, 76, 204]);
         assert_eq!(table_bytes(&p, 200, 1000).unwrap_err().at, "frames.lights.shape");
         assert_eq!(table_bytes(&p, 1000, 150).unwrap_err().at, "frames.camera.shape");
+    }
+
+    #[test]
+    fn n2a_transmission_glass_refraction_and_rejections() {
+        // 1. Principled 透射 + 薄壁 + IOR + specularTint：写入独立槽，layer[0] 恒 0（与 ThreeRT F_GLASS 隔离）
+        let mut p = pack(0, false);
+        let mut m0 = p.materials[0].clone();
+        m0.params.ior = Some(1.6);
+        m0.params.transmission_weight = Some(0.8);
+        m0.params.thin_wall = Some(true);
+        m0.params.specular_tint = Some([0.8, 0.9, 1.0]);
+        p.materials[0] = m0;
+        let built = build(&p, 0, (32, 32), None, &presets(), None).unwrap();
+        let slot = built.scene.retained.materials[&1] as usize;
+        let gm = built.scene.materials[slot];
+        assert_eq!(gm.layer[0], 0.0, "Cycles 透射绝不污染 layer[0]（ThreeRT 旧玻璃）");
+        assert!((gm.layer[1] - 1.6).abs() < 1e-6);
+        assert!((gm.cycles_transmission - 0.8).abs() < 1e-6);
+        assert_eq!(gm.specular_tint, [0.8, 0.9, 1.0]);
+        assert_ne!(gm.flags & scene::MATERIAL_FLAG_CYCLES_TRANSMISSION, 0);
+        assert_ne!(gm.flags & scene::MATERIAL_FLAG_THIN_WALLED, 0);
+        let feats = crate::gpu::features_of(&built.scene.materials, 0, false, false, [0; crate::GROUPS], 0);
+        assert_eq!(feats & crate::gpu::F_GLASS, 0, "绝不触发 ThreeRT F_GLASS");
+        assert_ne!(feats & crate::gpu::F_TRANSMISSION, 0);
+        assert_ne!(feats & crate::gpu::F_SPECULAR_TINT, 0);
+
+        // 2. 独立 glass（multi_ggx / ggx）与 refraction 闭包
+        for (closure, dist, want_class, want_ms) in [
+            ("glass", Some("multi_ggx"), scene::MATERIAL_CLASS_GLASS, true),
+            ("glass", Some("ggx"), scene::MATERIAL_CLASS_GLASS, false),
+            ("refraction", Some("ggx"), scene::MATERIAL_CLASS_REFRACTION, false),
+        ] {
+            let mut v = manifest();
+            let mut mp = json!({ "color": [0.9, 0.95, 1.0], "roughness": 0.15, "ior": 1.5 });
+            if let Some(d) = dist { mp["distribution"] = json!(d); }
+            v["materials"][0] = json!({ "name": "g", "closure": closure, "params": mp });
+            let parsed = parse_manifest(&v).unwrap();
+            let mut p2 = pack(0, false);
+            p2.materials[0] = parsed.materials[0].clone();
+            let b = build(&p2, 0, (32, 32), None, &presets(), None).unwrap();
+            let gm = b.scene.materials[b.scene.retained.materials[&1] as usize];
+            assert_eq!(gm.layer[0], 0.0);
+            assert_eq!((gm.flags & scene::MATERIAL_FLAG_CLASS_MASK) >> scene::MATERIAL_FLAG_CLASS_SHIFT, want_class);
+            assert_eq!((gm.flags & scene::MATERIAL_FLAG_MULTISCATTER) != 0, want_ms);
+            let f2 = crate::gpu::features_of(&b.scene.materials, 0, false, false, [0; crate::GROUPS], 0);
+            assert_ne!(f2 & crate::gpu::F_TRANSMISSION, 0);
+        }
+
+        // 3. 节点图驱动 glass.color / ior / roughness 与 surface.transmissionWeight
+        let mut vg = manifest();
+        vg["materials"][0] = json!({
+            "name": "g",
+            "closure": "glass",
+            "params": { "color": [1.0, 1.0, 1.0], "roughness": 0.1, "ior": 1.5 },
+            "graph": {
+                "nodes": [{ "id": "m", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 1.2, "b": 0.3, "c": 0.0 } }],
+                "outputs": { "ior": { "node": "m", "output": "value" }, "color": { "node": "m", "output": "value" } }
+            }
+        });
+        let parsed = parse_manifest(&vg).unwrap();
+        let mut p3 = pack(0, false);
+        p3.materials[0] = parsed.materials[0].clone();
+        let b3 = build(&p3, 0, (32, 32), None, &presets(), None).unwrap();
+        assert_eq!(b3.scene.graphs.len(), 1);
+
+        // 4. 显式拒收：beckmann、refraction+multi_ggx、跨闭包参数与端口、mix.set 混新参数
+        for (edit, want_code) in [
+            (Box::new(|v: &mut Value| { v["materials"][0] = json!({ "name": "g", "closure": "glass", "params": { "color": [1, 1, 1], "roughness": 0.1, "ior": 1.5, "distribution": "beckmann" } }); }) as Box<dyn Fn(&mut Value)>, UNSUPPORTED),
+            (Box::new(|v: &mut Value| { v["materials"][0] = json!({ "name": "g", "closure": "refraction", "params": { "color": [1, 1, 1], "roughness": 0.1, "ior": 1.45, "distribution": "multi_ggx" } }); }), UNSUPPORTED),
+            (Box::new(|v: &mut Value| { v["materials"][0]["params"]["color"] = json!([1, 1, 1]); }), UNSUPPORTED),
+            (Box::new(|v: &mut Value| { v["materials"][0] = json!({ "name": "g", "closure": "glass", "params": { "color": [1, 1, 1], "roughness": 0.1, "ior": 1.5, "metallic": 0.5 } }); }), UNSUPPORTED),
+            (Box::new(|v: &mut Value| { v["materials"][0] = json!({ "name": "g", "closure": "glass", "params": { "color": [1, 1, 1], "roughness": 0.1, "ior": 1.5 }, "graph": { "nodes": [{ "id": "m", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 0.5, "b": 0.0, "c": 0.0 } }], "outputs": { "metallic": { "node": "m", "output": "value" } } } }); }), UNSUPPORTED),
+            (Box::new(|v: &mut Value| { v["materials"][0]["graph"] = json!({ "nodes": [{ "id": "m", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 0.5, "b": 0.0, "c": 0.0 } }], "outputs": { "color": { "node": "m", "output": "value" } } }); }), UNSUPPORTED),
+            (Box::new(|v: &mut Value| { v["materials"][0]["params"]["ior"] = json!(0.0); }), BAD_VALUE),
+            (Box::new(|v: &mut Value| { v["materials"][0]["params"]["ior"] = json!(1001.0); }), BAD_VALUE),
+        ] {
+            let mut v = manifest();
+            edit(&mut v);
+            let e = parse_manifest(&v).unwrap_err();
+            assert_eq!(e.code, want_code, "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn n2a_thin_wall_continues_under_last_direct_and_last_sun() {
+        let quad = |size: f32| {
+            let h = size * 0.5;
+            world::Geometry {
+                positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+                normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+                uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                groups: vec![],
+                colors: vec![],
+            }
+        };
+        let base_mat = |name: &str, color: [f32; 3], metallic: f32, roughness: f32, emissive: [f32; 3], emissive_intensity: f32| desc::Material {
+            name: name.into(),
+            color,
+            opacity: 1.0,
+            metalness: metallic,
+            roughness,
+            emissive,
+            emissive_intensity,
+            map: None,
+            normal_map: None,
+            normal_scale: None,
+            roughness_map: None,
+            metalness_map: None,
+            ao_map: None,
+            emissive_map: None,
+            specular_intensity: None,
+            clearcoat: None,
+            clearcoat_roughness: None,
+            transmission: None,
+            transmission_map: None,
+            ior: None,
+            double_sided: true,
+            alpha_test: None,
+            transparent: false,
+            shader: None,
+            unlit: false,
+            vertex_colors: false,
+        };
+        let build_scene = || {
+            let mut w = world::World::default();
+            w.set_geometry(1, quad(4.0)).unwrap();
+            w.set_geometry(2, quad(6.0)).unwrap();
+            w.set_material(1, base_mat("mirror", [1.0, 1.0, 1.0], 1.0, 0.0, [0.0; 3], 0.0));
+            w.set_material(2, base_mat("thin", [0.5, 0.9, 0.6], 0.0, 0.0, [0.0; 3], 0.0));
+            w.set_material(3, base_mat("emit", [0.0, 0.0, 0.0], 0.0, 1.0, [10.0, 10.0, 10.0], 1.0));
+            // 相机 (-2, 0, 2) 朝 (0, 0, 0) 射向镜面，反射沿 (+1, 0, +1) 经 (1, 0, 1) 光滑薄壁打到 (2, 0, 2) 发光板
+            w.set_object(1, "mirror".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(1, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            let face_back = glam::Quat::from_rotation_y(-std::f32::consts::FRAC_PI_4 * 3.0);
+            w.set_object(2, "thin".into(), None, world::Kind::Mesh { geometry: 1, material: 2, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(2, Vec3::new(1.0, 0.0, 1.0), face_back, Vec3::ONE).unwrap();
+            w.set_object(3, "emit".into(), None, world::Kind::Mesh { geometry: 2, material: 3, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(3, Vec3::new(2.0, 0.0, 2.0), face_back, Vec3::ONE).unwrap();
+            // 放一盏不照亮镜面/发光板的平行光以实际走通 last_sun 分支
+            w.set_object(4, "sun".into(), None, world::Kind::Light(desc::Light::Directional { color: [0.0, 0.0, 0.0], cast_shadow: false, intensity: 0.0, angular_diameter: 0.5, volumetric_scattering: 1.0, specular_scale: 1.0 }), true, false).unwrap();
+            w.set_transform(4, Vec3::new(0.0, 5.0, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            let cam_m = Mat4::look_at_rh(Vec3::new(-2.0, 0.0, 2.0), Vec3::ZERO, Vec3::Y).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(5, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 30.0, near: 0.1, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(5, t, r, s).unwrap();
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: [0.0; 3], intensity: 0.0, sky_light_intensity: 0.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings {
+                name: "n2a-b3".into(),
+                preset: "cinematic".into(),
+                overrides: Some(json!({ "native": { "maxBounces": 1, "fireflyClamp": 1e6, "energyCompensation": 1 } })),
+                width: 32,
+                height: 32,
+                time: 0.0,
+                camera: Some(5),
+            });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            let slot = sc.retained.materials[&2] as usize;
+            let gm = &mut sc.materials[slot];
+            gm.layer[0] = 0.0;
+            gm.layer[1] = 1.5;
+            gm.cycles_transmission = 1.0;
+            gm.flags |= scene::MATERIAL_FLAG_CYCLES_TRANSMISSION | scene::MATERIAL_FLAG_THIN_WALLED | scene::MATERIAL_FLAG_MULTISCATTER;
+            sc
+        };
+        let render_mode = |switches: crate::gpu::KernelSwitches, light_paths: bool| -> Option<([f32; 3], Option<[f32; 3]>)> {
+            let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions { kernel: switches, ..Default::default() }) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("skipped: {e}");
+                    return None;
+                }
+            };
+            let mut sc = build_scene();
+            let mut prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            assert_eq!(prep.params.counts[2], 1, "弹射上限须为 1");
+            assert_eq!(prep.params.n2.has_thin_shadow, 1, "光滑薄壁须置 has_thin_shadow");
+            if light_paths {
+                prep.params.film = crate::gpu::KernelFilm::with_light_paths(0);
+            }
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 8, false, &mut vec![]).unwrap();
+            let mut sum = [0.0f64; 3];
+            let mut n = 0usize;
+            for y in 12..20 {
+                for x in 12..20 {
+                    let p = f.color[y * 32 + x];
+                    for c in 0..3 { sum[c] += p[c] as f64; }
+                    n += 1;
+                }
+            }
+            let col = [0, 1, 2].map(|c| (sum[c] / n as f64) as f32);
+            let lp_gi = f.light_paths.as_ref().map(|lp| {
+                let mut gs = [0.0f64; 3];
+                for y in 12..20 {
+                    for x in 12..20 {
+                        let idx = y * 32 + x;
+                        for c in 0..3 {
+                            gs[c] += (lp.layers[2][idx][c] + lp.layers[3][idx][c]) as f64 * lp.colors[1][idx][c] as f64;
+                        }
+                    }
+                }
+                [0, 1, 2].map(|c| (gs[c] / n as f64) as f32)
+            });
+            Some((col, lp_gi))
+        };
+        let Some((base, _)) = render_mode(crate::gpu::KernelSwitches::default(), false) else { return; };
+        assert!(base[1] > 4.0 && base[0] > 2.0 && base[1] > base[0] * 1.4, "默认变体应经镜面+薄壁看到绿色发光面：{base:?}");
+        for (name, sw) in [
+            ("last_direct", crate::gpu::KernelSwitches { last_direct: true, ..Default::default() }),
+            ("last_sun", crate::gpu::KernelSwitches { last_sun: true, ..Default::default() }),
+        ] {
+            let (col, lp_g) = render_mode(sw, true).unwrap();
+            let lp_g = lp_g.unwrap();
+            for c in 0..3 {
+                assert!((col[c] - base[c]).abs() < 1e-3, "{name} 截断了光滑薄壁透明续行：got={col:?} want={base:?}");
+                assert!((lp_g[c] - col[c]).abs() < 1e-2, "{name} 光路通道丢失了薄壁后发光贡献：lp={lp_g:?} col={col:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn n2a_unrelated_thin_wall_preserves_legacy_glass_shadow_tint_and_sky_parity() {
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let horiz_quad = |size: f32| {
+            let h = size * 0.5;
+            world::Geometry {
+                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h],
+                normals: vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+                uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                groups: vec![],
+                colors: vec![],
+            }
+        };
+        let make_mat = |name: &str, color: [f32; 3], roughness: f32, transmission: Option<f32>, ior: Option<f32>| desc::Material {
+            name: name.into(),
+            color,
+            opacity: 1.0,
+            metalness: 0.0,
+            roughness,
+            emissive: [0.0; 3],
+            emissive_intensity: 0.0,
+            map: None,
+            normal_map: None,
+            normal_scale: None,
+            roughness_map: None,
+            metalness_map: None,
+            ao_map: None,
+            emissive_map: None,
+            specular_intensity: None,
+            clearcoat: None,
+            clearcoat_roughness: None,
+            transmission,
+            transmission_map: None,
+            ior,
+            double_sided: true,
+            alpha_test: None,
+            transparent: false,
+            shader: None,
+            unlit: false,
+            vertex_colors: false,
+        };
+        let render_floor = |sky_mode: bool, add_unrelated_thin: bool, add_blocking_thin: bool| -> [f32; 3] {
+            let mut w = world::World::default();
+            w.set_geometry(1, horiz_quad(8.0)).unwrap();
+            w.set_geometry(2, horiz_quad(if sky_mode { 400.0 } else { 8.0 })).unwrap();
+            w.set_geometry(3, horiz_quad(8.0)).unwrap();
+            w.set_material(1, make_mat("floor", [0.8, 0.8, 0.8], 1.0, None, None));
+            // ThreeRT 旧玻璃（带 layer[0] = 1.0 与 TRI_NO_SHADOW）
+            w.set_material(2, make_mat("legacy_glass", [0.1, 0.9, 0.2], 0.02, Some(1.0), Some(1.5)));
+            w.set_material(3, make_mat("n2a_thin", if add_blocking_thin { [0.9, 0.9, 0.15] } else { [1.0, 1.0, 1.0] }, 0.0, None, None));
+            w.set_object(1, "floor".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(1, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            w.set_object(2, "legacy_glass".into(), None, world::Kind::Mesh { geometry: 2, material: 2, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(2, Vec3::new(0.0, 1.5, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            if add_unrelated_thin || add_blocking_thin {
+                w.set_object(3, "n2a_thin".into(), None, world::Kind::Mesh { geometry: 3, material: 3, own_blas: false, materials: vec![] }, true, false).unwrap();
+                let pos = if add_blocking_thin { Vec3::new(0.0, 0.9, 0.0) } else { Vec3::new(50.0, 50.0, 0.0) };
+                w.set_transform(3, pos, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            }
+            if !sky_mode {
+                w.set_object(4, "pt".into(), None, world::Kind::Light(desc::Light::Point { color: [1.0, 1.0, 1.0], cast_shadow: true, intensity: 40.0, radius: 0.0, range: 0.0, volumetric_scattering: 1.0, specular_scale: 1.0 }), true, false).unwrap();
+                w.set_transform(4, Vec3::new(0.0, 3.0, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            }
+            let cam_m = Mat4::look_at_rh(Vec3::new(0.0, 0.7, 2.5), Vec3::ZERO, Vec3::Y).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(5, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 30.0, near: 0.1, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(5, t, r, s).unwrap();
+            let sky_col = if sky_mode { [2.0, 2.0, 2.0] } else { [0.0, 0.0, 0.0] };
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: sky_col, intensity: 1.0, sky_light_intensity: 1.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings {
+                name: "n2a-b4".into(),
+                preset: "cinematic".into(),
+                overrides: Some(json!({ "native": { "maxBounces": 1, "fireflyClamp": 1e6, "energyCompensation": 1 } })),
+                width: 32,
+                height: 32,
+                time: 0.0,
+                camera: Some(5),
+            });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            if add_unrelated_thin || add_blocking_thin {
+                let slot = sc.retained.materials[&3] as usize;
+                let gm = &mut sc.materials[slot];
+                gm.layer[0] = 0.0;
+                gm.layer[1] = 1.5;
+                gm.cycles_transmission = 1.0;
+                gm.flags |= scene::MATERIAL_FLAG_CYCLES_TRANSMISSION | scene::MATERIAL_FLAG_THIN_WALLED | scene::MATERIAL_FLAG_MULTISCATTER;
+            }
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            assert_eq!(prep.params.n2.has_thin_shadow, u32::from(add_unrelated_thin || add_blocking_thin));
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, false, &mut vec![]).unwrap();
+            let mut sum = [0.0f64; 3];
+            let mut n = 0usize;
+            for y in 16..24 {
+                for x in 12..20 {
+                    let p = f.color[y * 32 + x];
+                    for c in 0..3 { sum[c] += p[c] as f64; }
+                    n += 1;
+                }
+            }
+            [0, 1, 2].map(|c| (sum[c] / n as f64) as f32)
+        };
+        // 1. 点光经有色 ThreeRT 旧玻璃投射到地面：加入无关 N2a 薄壁后染色与衰减必须保持一致
+        let pt_base = render_floor(false, false, false);
+        let pt_mixed = render_floor(false, true, false);
+        assert!(pt_base[1] > 0.1 && pt_base[1] > pt_base[0] * 5.0, "基准旧玻璃阴影应明显呈绿色：{pt_base:?}");
+        for c in 0..3 {
+            assert!((pt_mixed[c] - pt_base[c]).abs() < 1e-3, "无关 N2a 薄壁破坏了旧玻璃阴影染色：mixed={pt_mixed:?} base={pt_base:?}");
+        }
+        // 2. 天空光经单层 ThreeRT 旧玻璃（奇数层）：加入无关 N2a 薄壁后仍必须保持奇偶阻挡
+        let sky_base = render_floor(true, false, false);
+        let sky_mixed = render_floor(true, true, false);
+        assert!(sky_base[1] < 0.02, "基准奇数层旧玻璃应阻挡天空光：{sky_base:?}");
+        for c in 0..3 {
+            assert!((sky_mixed[c] - sky_base[c]).abs() < 1e-3, "无关 N2a 薄壁破坏了旧玻璃天空光奇偶阻挡：mixed={sky_mixed:?} base={sky_base:?}");
+        }
+        // 3. 同一阴影射线先后穿过旧玻璃 [0.1,0.9,0.2] 与 N2a 薄壁 [0.9,0.9,0.15]：二者衰减相乘
+        let pt_both = render_floor(false, false, true);
+        assert!(pt_both[1] > 0.05 && pt_both[1] > pt_both[0] * 5.0 && pt_both[1] > pt_both[2] * 15.0, "双层混合透射阴影应保留两层叠加衰减：{pt_both:?}");
+    }
+
+    /// B1 边界回归：着色法线偏离几何法线（N != Ng）时，N2a 玻璃与纯折射的直接光求值必须按几何法线 Ng
+    /// 严格核对反射（dot(Ng, wo) > 0）与透射（dot(Ng, wo) < 0）侧，不得出现与采样端矛盾的虚假同侧透射或背侧反射。
+    #[test]
+    fn n2a_tilted_normal_rejects_wrong_geometric_side_direct_light() {
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let deg = |d: f32| d.to_radians();
+        // 平面置于 z = 0，几何法线 Ng = (0, 0, +1)，但顶点着色法线 N 朝 +X 倾斜 60°
+        let nx = deg(60.0).sin();
+        let nz = deg(60.0).cos();
+        let tilted_quad = world::Geometry {
+            positions: vec![-4.0, -4.0, 0.0, 4.0, -4.0, 0.0, 4.0, 4.0, 0.0, -4.0, 4.0, 0.0],
+            normals: vec![nx, 0.0, nz, nx, 0.0, nz, nx, 0.0, nz, nx, 0.0, nz],
+            uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            groups: vec![],
+            colors: vec![],
+        };
+        let make_mat = |name: &str| desc::Material {
+            name: name.into(),
+            color: [1.0, 1.0, 1.0],
+            opacity: 1.0,
+            metalness: 0.0,
+            roughness: 0.5,
+            emissive: [0.0; 3],
+            emissive_intensity: 0.0,
+            map: None,
+            normal_map: None,
+            normal_scale: None,
+            roughness_map: None,
+            metalness_map: None,
+            ao_map: None,
+            emissive_map: None,
+            specular_intensity: None,
+            clearcoat: None,
+            clearcoat_roughness: None,
+            transmission: None,
+            transmission_map: None,
+            ior: Some(1.5),
+            double_sided: true,
+            alpha_test: None,
+            transparent: false,
+            shader: None,
+            unlit: false,
+            vertex_colors: false,
+        };
+        // 相机在平面正面偏 +X 70°：dot(Ng, wi) = cos70° > 0，dot(N, wi) = cos10° > 0
+        let cam_pos = Vec3::new(2.0 * deg(70.0).sin(), 0.0, 2.0 * deg(70.0).cos());
+        let render_case = |mat_class: u32, light_pos: Vec3| -> f32 {
+            let mut w = world::World::default();
+            w.set_geometry(1, tilted_quad.clone()).unwrap();
+            w.set_material(1, make_mat("pane"));
+            w.set_object(1, "pane".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(1, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            w.set_object(2, "pt".into(), None, world::Kind::Light(desc::Light::Point { color: [1.0, 1.0, 1.0], cast_shadow: true, intensity: 200.0, radius: 0.0, range: 0.0, volumetric_scattering: 1.0, specular_scale: 1.0 }), true, false).unwrap();
+            w.set_transform(2, light_pos, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            let cam_m = Mat4::look_at_rh(cam_pos, Vec3::ZERO, Vec3::Y).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(3, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 15.0, near: 0.1, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(3, t, r, s).unwrap();
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: [0.0; 3], intensity: 0.0, sky_light_intensity: 0.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings {
+                name: "n2a-b1-ng".into(),
+                preset: "cinematic".into(),
+                overrides: Some(json!({ "native": { "maxBounces": 1, "fireflyClamp": 1e6, "energyCompensation": 1 } })),
+                width: 16,
+                height: 16,
+                time: 0.0,
+                camera: Some(3),
+            });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            let slot = sc.retained.materials[&1] as usize;
+            let gm = &mut sc.materials[slot];
+            gm.layer[0] = 0.0;
+            gm.layer[1] = 1.5;
+            gm.cycles_transmission = 0.0;
+            gm.flags = (gm.flags & !scene::MATERIAL_FLAG_CLASS_MASK) | (mat_class << scene::MATERIAL_FLAG_CLASS_SHIFT);
+            if mat_class == scene::MATERIAL_CLASS_GLASS {
+                gm.flags |= scene::MATERIAL_FLAG_MULTISCATTER;
+            }
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 8, false, &mut vec![]).unwrap();
+            let mut sum = 0.0f64;
+            for y in 4..12 {
+                for x in 4..12 {
+                    sum += f.color[y * 16 + x][0] as f64;
+                }
+            }
+            (sum / 64.0) as f32
+        };
+        // 点光在平面正面偏 -X 80°：dot(Ng, wo) = cos80° > 0（几何同侧），但 dot(N, wo) = cos140° < 0（着色法线背面）
+        let front_wrong_side = Vec3::new(-2.0 * deg(80.0).sin(), 0.0, 2.0 * deg(80.0).cos());
+        let refr_same_side = render_case(scene::MATERIAL_CLASS_REFRACTION, front_wrong_side);
+        assert!(refr_same_side < 1e-5, "粗糙纯折射不应计入几何同侧点光的虚假透射照明：got={refr_same_side}");
+        let glass_same_side = render_case(scene::MATERIAL_CLASS_GLASS, front_wrong_side);
+        assert!(glass_same_side < 1e-5, "粗糙玻璃不应计入几何同侧（dot(N,wo)<0）点光的虚假透射照明：got={glass_same_side}");
+        // 点光在平面背面偏 +X 80°：dot(Ng, wo) = -cos80° < 0（几何背面），但 dot(N, wo) = cos20° > 0（着色法线正面）
+        let back_wrong_refl = Vec3::new(2.0 * deg(80.0).sin(), 0.0, -2.0 * deg(80.0).cos());
+        let glass_back_refl = render_case(scene::MATERIAL_CLASS_GLASS, back_wrong_refl);
+        assert!(glass_back_refl < 1e-5, "粗糙玻璃不应计入几何背面点光的虚假反射照明：got={glass_back_refl}");
+        // 正对照：点光在平面背面偏 -X 20°（dot(Ng, wo) < 0 且 dot(N, wo) < 0，且在折射合法锥内）须为正
+        let back_valid_trans = Vec3::new(-2.0 * deg(20.0).sin(), 0.0, -2.0 * deg(20.0).cos());
+        let refr_valid = render_case(scene::MATERIAL_CLASS_REFRACTION, back_valid_trans);
+        assert!(refr_valid > 0.05, "合法背面折射正对照应有显著亮度：got={refr_valid}");
+    }
+
+    /// B3 边界回归：非奇异漫反射表面配合发光体光树（>=256 发光三角），光线穿过光滑薄壁（ior=1 全透明）
+    /// 打到发光体时，无论是 last_direct 总弹射上限、常规弹射还是分类弹射上限（PATH_RAY_TERMINATE_AFTER_TRANSPARENT），
+    /// 均须保留上一真实散射点的 state.legacy.mis_n，与无薄壁基线无偏一致。
+    #[test]
+    fn n2a_thin_wall_preserves_light_tree_mis_normal_across_bounce_limits() {
+        let horiz_quad = |size: f32| {
+            let h = size * 0.5;
+            world::Geometry {
+                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h],
+                normals: vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+                uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                groups: vec![],
+                colors: vec![],
+            }
+        };
+        // 构造双层发光网格（上层 y=+2.5 共 162 三角，下层 y=-2.5 共 162 三角，合计 324 >= MIN_STATIC=256 必启光树）
+        let emitter_grid = |nx: usize, nz: usize, size: f32, y_upper: f32, y_lower: f32| {
+            let mut positions = Vec::new();
+            let mut normals = Vec::new();
+            let mut uvs = Vec::new();
+            let mut indices = Vec::new();
+            for &(y, ny) in &[(y_upper, -1.0f32), (y_lower, 1.0f32)] {
+                let base = (positions.len() / 3) as u32;
+                for iz in 0..=nz {
+                    for ix in 0..=nx {
+                        let fx = ix as f32 / nx as f32;
+                        let fz = iz as f32 / nz as f32;
+                        positions.extend_from_slice(&[(fx - 0.5) * size, y, (fz - 0.5) * size]);
+                        normals.extend_from_slice(&[0.0, ny, 0.0]);
+                        uvs.extend_from_slice(&[fx, fz]);
+                    }
+                }
+                let stride = (nx + 1) as u32;
+                for iz in 0..nz as u32 {
+                    for ix in 0..nx as u32 {
+                        let a = base + iz * stride + ix;
+                        let b = a + 1;
+                        let c = a + stride + 1;
+                        let d = a + stride;
+                        indices.extend_from_slice(&[a, b, c, a, c, d]);
+                    }
+                }
+            }
+            world::Geometry { positions, normals, uvs, indices, groups: vec![], colors: vec![] }
+        };
+        let make_mat = |name: &str, color: [f32; 3], roughness: f32, emissive: [f32; 3], emissive_intensity: f32| desc::Material {
+            name: name.into(),
+            color,
+            opacity: 1.0,
+            metalness: 0.0,
+            roughness,
+            emissive,
+            emissive_intensity,
+            map: None,
+            normal_map: None,
+            normal_scale: None,
+            roughness_map: None,
+            metalness_map: None,
+            ao_map: None,
+            emissive_map: None,
+            specular_intensity: None,
+            clearcoat: None,
+            clearcoat_roughness: None,
+            transmission: None,
+            transmission_map: None,
+            ior: None,
+            double_sided: true,
+            alpha_test: None,
+            transparent: false,
+            shader: None,
+            unlit: false,
+            vertex_colors: false,
+        };
+        let render_floor = |switches: crate::gpu::KernelSwitches, max_bounces: u32, max_diffuse: u32, with_thin: bool| -> Option<f32> {
+            let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions { kernel: switches, ..Default::default() }) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("skipped: {e}");
+                    return None;
+                }
+            };
+            let mut w = world::World::default();
+            w.set_geometry(1, horiz_quad(6.0)).unwrap();
+            w.set_geometry(2, horiz_quad(10.0)).unwrap();
+            w.set_geometry(3, emitter_grid(9, 9, 5.0, 2.5, -2.5)).unwrap();
+            w.set_material(1, make_mat("floor", [0.8, 0.8, 0.8], 1.0, [0.0; 3], 0.0));
+            // 100% 透明薄壁（ior=1.0, roughness=0.0, color=[1,1,1]），若 MIS 法线未受损，与无薄壁渲染期望完全一致
+            w.set_material(2, make_mat("clear_thin", [1.0, 1.0, 1.0], 0.0, [0.0; 3], 0.0));
+            w.set_material(3, make_mat("emit", [0.0, 0.0, 0.0], 1.0, [4.0, 4.0, 4.0], 1.0));
+            w.set_object(1, "floor".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(1, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            if with_thin {
+                w.set_object(2, "clear_thin".into(), None, world::Kind::Mesh { geometry: 2, material: 2, own_blas: false, materials: vec![] }, true, false).unwrap();
+                w.set_transform(2, Vec3::new(0.0, 1.0, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            }
+            w.set_object(3, "emit".into(), None, world::Kind::Mesh { geometry: 3, material: 3, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(3, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            let cam_m = Mat4::look_at_rh(Vec3::new(0.0, 0.6, 1.8), Vec3::ZERO, Vec3::Y).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(4, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 30.0, near: 0.1, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(4, t, r, s).unwrap();
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: [0.0; 3], intensity: 0.0, sky_light_intensity: 0.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings {
+                name: "n2a-b3-ltree".into(),
+                preset: "cinematic".into(),
+                overrides: Some(json!({ "native": { "maxBounces": max_bounces, "fireflyClamp": 1e6, "energyCompensation": 1 } })),
+                width: 16,
+                height: 16,
+                time: 0.0,
+                camera: Some(4),
+            });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            if with_thin {
+                let slot = sc.retained.materials[&2] as usize;
+                let gm = &mut sc.materials[slot];
+                gm.layer[0] = 0.0;
+                gm.layer[1] = 1.0;
+                gm.cycles_transmission = 1.0;
+                gm.flags |= scene::MATERIAL_FLAG_CYCLES_TRANSMISSION | scene::MATERIAL_FLAG_THIN_WALLED | scene::MATERIAL_FLAG_MULTISCATTER;
+            }
+            let mut prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            assert!(prep.light_tree.is_some(), "324 个发光三角须启用发光体光树");
+            prep.params.integrator.max_diffuse_bounce = max_diffuse;
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 64, false, &mut vec![]).unwrap();
+            let mut sum = 0.0f64;
+            for y in 6..12 {
+                for x in 4..12 {
+                    sum += f.color[y * 16 + x][0] as f64;
+                }
+            }
+            Some((sum / 48.0) as f32)
+        };
+        let Some(ref_val) = render_floor(crate::gpu::KernelSwitches::default(), 1, u32::MAX, false) else { return; };
+        assert!(ref_val > 0.5, "无薄壁基线地面亮度应显著大于 0：{ref_val}");
+        for (label, sw, mb, md) in [
+            ("last_direct 总弹射上限(maxBounces=1)", crate::gpu::KernelSwitches { last_direct: true, ..Default::default() }, 1, u32::MAX),
+            ("default 常规弹射(maxBounces=2)", crate::gpu::KernelSwitches::default(), 2, u32::MAX),
+            ("default 分类弹射上限(maxDiffuse=1)", crate::gpu::KernelSwitches::default(), 4, 1),
+            ("last_direct 分类弹射上限(maxDiffuse=1)", crate::gpu::KernelSwitches { last_direct: true, ..Default::default() }, 4, 1),
+        ] {
+            let with_val = render_floor(sw, mb, md, true).unwrap();
+            let rel = (with_val - ref_val).abs() / ref_val;
+            assert!(rel < 0.06, "{label} 穿过全透明薄壁后发光体光树 MIS 偏离基线：with={with_val} ref={ref_val} rel={rel:.4}");
+        }
+    }
+
+    /// B4 边界回归：旧材质接收面（CLOSURE_LEGACY，如开启 clearcoat 的地板）在混合场景中同样必须走
+    /// shadow_tr_cycles 对应模式（0 点光 / 1 天空 / 2 发光面），保留 RGB 透射权重、天空旧玻璃奇偶阻挡、
+    /// 发光面 TRI_NO_SHADOW 截断及 castShadow=false 跳过。
+    #[test]
+    fn n2a_legacy_receiver_honors_thin_wall_and_mixed_shadow_modes() {
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let horiz_quad = |size: f32| {
+            let h = size * 0.5;
+            world::Geometry {
+                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h],
+                normals: vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+                uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                groups: vec![],
+                colors: vec![],
+            }
+        };
+        let make_mat = |name: &str, color: [f32; 3], roughness: f32, clearcoat: Option<f32>, transmission: Option<f32>, ior: Option<f32>, emissive: [f32; 3]| desc::Material {
+            name: name.into(),
+            color,
+            opacity: 1.0,
+            metalness: 0.0,
+            roughness,
+            emissive,
+            emissive_intensity: if emissive[0] > 0.0 || emissive[1] > 0.0 || emissive[2] > 0.0 { 1.0 } else { 0.0 },
+            map: None,
+            normal_map: None,
+            normal_scale: None,
+            roughness_map: None,
+            metalness_map: None,
+            ao_map: None,
+            emissive_map: None,
+            specular_intensity: None,
+            clearcoat,
+            clearcoat_roughness: clearcoat.map(|_| 0.5),
+            transmission,
+            transmission_map: None,
+            ior,
+            double_sided: true,
+            alpha_test: None,
+            transparent: false,
+            shader: None,
+            unlit: false,
+            vertex_colors: false,
+        };
+        #[derive(Clone, Copy)]
+        enum LightMode {
+            Point,
+            Sky,
+            Emitter,
+        }
+        let render_legacy_floor = |mode: LightMode, put_legacy_glass: bool, thin_pos: Option<Vec3>, put_no_shadow_blocker: bool, instanced_blocker: bool| -> [f32; 3] {
+            let mut w = world::World::default();
+            w.set_geometry(1, horiz_quad(8.0)).unwrap();
+            w.set_geometry(2, horiz_quad(if matches!(mode, LightMode::Sky) { 400.0 } else { 8.0 })).unwrap();
+            w.set_geometry(3, horiz_quad(if matches!(mode, LightMode::Sky) { 400.0 } else { 8.0 })).unwrap();
+            w.set_geometry(4, horiz_quad(8.0)).unwrap();
+            w.set_geometry(5, horiz_quad(0.3)).unwrap();
+            // 接收地板开 clearcoat=0.5 强制进入 CLOSURE_LEGACY
+            w.set_material(1, make_mat("legacy_floor", [0.8, 0.8, 0.8], 1.0, Some(0.5), None, None, [0.0; 3]));
+            // ThreeRT 旧玻璃（绿色 [0.1, 0.9, 0.2] + TRI_NO_SHADOW）
+            w.set_material(2, make_mat("legacy_glass", [0.1, 0.9, 0.2], 0.02, None, Some(1.0), Some(1.5), [0.0; 3]));
+            // N2a 光滑薄壁（黄绿色 [0.9, 0.9, 0.15]）
+            w.set_material(3, make_mat("n2a_thin", [0.9, 0.9, 0.15], 0.0, None, None, None, [0.0; 3]));
+            // 不透明遮挡物（castShadow=false 用）
+            w.set_material(4, make_mat("opaque_noshadow", [0.0, 0.0, 0.0], 1.0, None, None, None, [0.0; 3]));
+            // 小面积高亮发光面板（实测 NEE 阴影射线，立体角极小避免前向 BSDF 掩盖 NEE 缺陷）
+            w.set_material(5, make_mat("emit", [0.0, 0.0, 0.0], 1.0, None, None, None, [1200.0, 1200.0, 1200.0]));
+            w.set_object(1, "legacy_floor".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(1, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            if put_legacy_glass {
+                w.set_object(2, "legacy_glass".into(), None, world::Kind::Mesh { geometry: 2, material: 2, own_blas: false, materials: vec![] }, true, false).unwrap();
+                w.set_transform(2, Vec3::new(0.0, 1.5, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            }
+            if let Some(pos) = thin_pos {
+                w.set_object(3, "n2a_thin".into(), None, world::Kind::Mesh { geometry: 3, material: 3, own_blas: false, materials: vec![] }, true, false).unwrap();
+                w.set_transform(3, pos, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            }
+            if put_no_shadow_blocker {
+                w.set_object(6, "noshadow_blk".into(), None, world::Kind::Mesh { geometry: 4, material: 4, own_blas: instanced_blocker, materials: vec![] }, false, false).unwrap();
+                w.set_transform(6, Vec3::new(0.0, 2.0, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            }
+            match mode {
+                LightMode::Point => {
+                    w.set_object(4, "pt".into(), None, world::Kind::Light(desc::Light::Point { color: [1.0, 1.0, 1.0], cast_shadow: true, intensity: 40.0, radius: 0.0, range: 0.0, volumetric_scattering: 1.0, specular_scale: 1.0 }), true, false).unwrap();
+                    w.set_transform(4, Vec3::new(0.0, 3.0, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+                }
+                LightMode::Emitter => {
+                    w.set_object(4, "emit".into(), None, world::Kind::Mesh { geometry: 5, material: 5, own_blas: false, materials: vec![] }, true, false).unwrap();
+                    w.set_transform(4, Vec3::new(0.0, 3.0, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+                }
+                LightMode::Sky => {}
+            }
+            let cam_m = Mat4::look_at_rh(Vec3::new(0.0, 0.6, 2.4), Vec3::ZERO, Vec3::Y).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(5, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 30.0, near: 0.1, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(5, t, r, s).unwrap();
+            let sky_col = if matches!(mode, LightMode::Sky) { [2.0, 2.0, 2.0] } else { [0.0, 0.0, 0.0] };
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: sky_col, intensity: 1.0, sky_light_intensity: 1.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings {
+                name: "n2a-b4-legacy".into(),
+                preset: "cinematic".into(),
+                overrides: Some(json!({ "native": { "maxBounces": 1, "fireflyClamp": 1e6, "energyCompensation": 1 } })),
+                width: 32,
+                height: 32,
+                time: 0.0,
+                camera: Some(5),
+            });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            if thin_pos.is_some() {
+                let slot = sc.retained.materials[&3] as usize;
+                let gm = &mut sc.materials[slot];
+                gm.layer[0] = 0.0;
+                gm.layer[1] = 1.5;
+                gm.cycles_transmission = 1.0;
+                gm.flags |= scene::MATERIAL_FLAG_CYCLES_TRANSMISSION | scene::MATERIAL_FLAG_THIN_WALLED | scene::MATERIAL_FLAG_MULTISCATTER;
+            }
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            assert_eq!(prep.params.n2.has_thin_shadow, u32::from(thin_pos.is_some()));
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, false, &mut vec![]).unwrap();
+            let mut sum = [0.0f64; 3];
+            let mut n = 0usize;
+            for y in 16..24 {
+                for x in 12..20 {
+                    let p = f.color[y * 32 + x];
+                    for c in 0..3 { sum[c] += p[c] as f64; }
+                    n += 1;
+                }
+            }
+            [0, 1, 2].map(|c| (sum[c] / n as f64) as f32)
+        };
+        let blocking_thin = Some(Vec3::new(0.0, 0.9, 0.0));
+        let unrelated_thin = Some(Vec3::new(50.0, 50.0, 0.0));
+        // 1. 点光经有色旧玻璃 [0.1,0.9,0.2] + N2a 薄壁 [0.9,0.9,0.15] 照到 CLOSURE_LEGACY 地板：保留双层 RGB 衰减（不得黑影）
+        let pt_both = render_legacy_floor(LightMode::Point, true, blocking_thin, false, false);
+        assert!(pt_both[1] > 0.05 && pt_both[1] > pt_both[0] * 5.0 && pt_both[1] > pt_both[2] * 15.0, "CLOSURE_LEGACY 点光双层透射阴影失真或黑影：{pt_both:?}");
+        // 2. 天空光：单独 N2a 薄壁透射保留黄绿染色；奇数层旧玻璃 + 无关薄壁仍保持奇偶阻挡
+        let sky_thin = render_legacy_floor(LightMode::Sky, false, blocking_thin, false, false);
+        assert!(sky_thin[0] > 0.15 && sky_thin[1] > 0.15 && sky_thin[1] > sky_thin[2] * 3.0, "CLOSURE_LEGACY 天空光经 N2a 薄壁应保留 RGB 染色透射：{sky_thin:?}");
+        let sky_odd = render_legacy_floor(LightMode::Sky, true, unrelated_thin, false, false);
+        assert!(sky_odd[1] < 0.02, "CLOSURE_LEGACY 天空光经奇数层旧玻璃应保持阻挡：{sky_odd:?}");
+        // 3. 发光面（mode=2）：经 N2a 薄壁应有黄绿直接光；经旧玻璃（TRI_NO_SHADOW）+ 无关薄壁仍被截断归零
+        let em_thin = render_legacy_floor(LightMode::Emitter, false, blocking_thin, false, false);
+        assert!(em_thin[0] > 0.2 && em_thin[1] > 0.2 && em_thin[1] > em_thin[2] * 3.0, "CLOSURE_LEGACY 发光面经 N2a 薄壁应保留 RGB 透射：{em_thin:?}");
+        let em_legacy_glass = render_legacy_floor(LightMode::Emitter, true, unrelated_thin, false, false);
+        assert!(em_legacy_glass[1] < 0.01, "CLOSURE_LEGACY 发光面经旧玻璃（TRI_NO_SHADOW）应保持阻挡：{em_legacy_glass:?}");
+        // 4. castShadow=false 遮挡物（直接三角与独立 BLAS 实例）不得阻挡 CLOSURE_LEGACY 地板的点光
+        let pt_thin_only = render_legacy_floor(LightMode::Point, false, blocking_thin, false, false);
+        let pt_ns_tri = render_legacy_floor(LightMode::Point, false, blocking_thin, true, false);
+        let pt_ns_inst = render_legacy_floor(LightMode::Point, false, blocking_thin, true, true);
+        assert!(pt_thin_only[1] > 0.2, "基准薄壁点光应有亮度：{pt_thin_only:?}");
+        for (tag, got) in [("三角 castShadow=false", pt_ns_tri), ("实例 castShadow=false", pt_ns_inst)] {
+            for c in 0..3 {
+                assert!((got[c] - pt_thin_only[c]).abs() < 1e-3, "{tag} 误挡 CLOSURE_LEGACY 地板点光：got={got:?} want={pt_thin_only:?}");
+            }
+        }
     }
 
     #[test]

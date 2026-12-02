@@ -24,7 +24,7 @@ export const PRESETS = path.join(KERNEL, 'presets');
 export const SHADERS = ['microfacet.wgsl', 'util.wgsl', 'area_light.wgsl', 'ggx_tables.wgsl', 'imaging.wgsl', 'svm.wgsl'];
 /** 进构建的东西（相对 beiming/sources/core/）：内核的清单、锁、工具链、源码、着色器、预设，加上六个移植的着色器（svm.wgsl 只拼进带材质节点图的内核）、节点能力表 node-caps.json 与
  *  内核 include_str! 读的广义 Schlick 两张表的数据（path/src/lib.rs 的 ggx_gen_schlick_tables） */
-const INPUTS = ['path/Cargo.toml', 'path/Cargo.lock', 'path/Cargo-oidn23.lock', 'path/rust-toolchain.toml', 'path/src', 'path/shaders', 'path/presets', ...SHADERS.map(f => `shaders/${f}`), 'shaders/ggx_gen_schlick.tables', 'node-caps.json'];
+const INPUTS = ['path/Cargo.toml', 'path/Cargo.lock', 'path/Cargo-oidn23.lock', 'path/rust-toolchain.toml', 'path/src', 'path/shaders', 'path/presets', ...SHADERS.map(f => `shaders/${f}`), 'shaders/ggx_gen_schlick.tables', 'shaders/ggx_glass.tables', 'node-caps.json'];
 const EXE = process.platform === 'win32' ? '.exe' : '';
 
 export const COMMIT = 'c946cc96bdb08979224e851a7fc67a066b1b456b';

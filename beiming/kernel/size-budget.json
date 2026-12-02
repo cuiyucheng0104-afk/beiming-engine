@@ -65,12 +65,13 @@
     },
     "beiming/sources/blender": {
       "baselineLines": 5833,
-      "maxLines": 7900,
-      "reason": "材质节点图新增高光等级、各向异性、径向切线导出与 Cycles 实渲对拍场景（原上限 7300 在合入前已满）"
+      "maxLines": 8500,
+      "reason": "材质节点图新增 N1（高光等级、各向异性、径向切线）与 N2a（Principled 透射/薄壁/IOR、独立 Glass/Refraction BSDF 导出与拒收测试）"
     },
     "beiming/sources/core": {
       "baselineLines": 33586,
-      "maxLines": 42000
+      "maxLines": 46000,
+      "reason": "N2a 落地 Cycles v5.2.3 透射/玻璃/折射/薄壁 BSDF、n2_closures 变体、薄壁透明阴影、pack/nodegraph 支持与 fncheck 34 项函数级对拍"
     },
     "beiming/sources/legacy-page": {
       "baselineLines": 2195,

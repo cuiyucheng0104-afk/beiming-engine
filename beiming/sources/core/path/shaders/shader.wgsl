@@ -35,14 +35,18 @@
 // 字段的状态：「已落地」有写有读；「已写未读」现在就写、还没人读；「已定义」含义定了、等后面的移植来写。
 
 // 一个着色点上同时存在的闭包个数上限。只在这里定义。
-const MAX_CLOSURE: u32 = 4u;
+@if(!n2_closures) const MAX_CLOSURE: u32 = 4u;
+@if(n2_closures) const MAX_CLOSURE: u32 = 6u;
 
 // 闭包种类。名字照 Cycles，数值是这里自己的：往后追加，已有的数值不改。
 const CLOSURE_NONE: u32 = 0u;
 const CLOSURE_LEGACY: u32 = 1u;                // 上游顶替：求值与采样转给上游的 eval_bsdf_k、pdf_bsdf、sample_bsdf
-const CLOSURE_BSDF_MICROFACET_GGX: u32 = 2u;   // GGX 微表面反射，各向同性。接了 F82_TINT（金属）与 GENERALIZED_SCHLICK（电介质高光）两种菲涅耳
+const CLOSURE_BSDF_MICROFACET_GGX: u32 = 2u;   // GGX 微表面反射（F82_TINT、GENERALIZED_SCHLICK、薄壁反射 FRESNEL_NONE）
 const CLOSURE_BSDF_DIFFUSE: u32 = 3u;          // 朗伯漫反射（bsdf_diffuse）
-const CLOSURE_BSDF_TRANSPARENT: u32 = 4u;      // 已定义
+const CLOSURE_BSDF_TRANSPARENT: u32 = 4u;      // 透明闭包（bsdf_transparent，薄壁光滑玻璃非相机射线与阴影）
+const CLOSURE_BSDF_MICROFACET_GGX_GLASS: u32 = 5u;       // GGX 玻璃（反射 + 折射，广义 Schlick，4 表能量补偿）
+const CLOSURE_BSDF_MICROFACET_GGX_REFRACTION: u32 = 6u;  // GGX 纯折射（FRESNEL_NONE，不做多散射）
+const CLOSURE_BSDF_THIN_GLASS_TRANSMISSION: u32 = 7u;    // OpenPBR 薄壁玻璃透射叶（镜像 GGX 反射，FRESNEL_NONE）
 
 // 菲涅耳种类，数值照 Cycles 的 MicrofacetFresnel。F82_TINT、GENERALIZED_SCHLICK 已落地，其余已定义。
 // （CONDUCTOR 要一个复数折射率，Closure 里还没有放它的字段：种类号先占着，用到时加两个字段。）
@@ -446,11 +450,23 @@ fn shader_eval_pattern(sd: ptr<function, ShadingPoint>, inputs_in: ShaderInputs,
 // 把闭包放进第 n 格。下标写成常数：按变量下标往着色点的闭包数组里写，苹果显卡上整个着色点会被挪到内存里，
 // 有 24 盏灯的计时场景稳态慢了几倍（实测）
 fn closure_store(sd: ptr<function, ShadingPoint>, n: u32, c: Closure) {
-    switch (n) {
-        case 0u: { (*sd).closure[0] = c; }
-        case 1u: { (*sd).closure[1] = c; }
-        case 2u: { (*sd).closure[2] = c; }
-        default: { (*sd).closure[3] = c; }
+    @if(!n2_closures) {
+        switch (n) {
+            case 0u: { (*sd).closure[0] = c; }
+            case 1u: { (*sd).closure[1] = c; }
+            case 2u: { (*sd).closure[2] = c; }
+            default: { (*sd).closure[3] = c; }
+        }
+    }
+    @if(n2_closures) {
+        switch (n) {
+            case 0u: { (*sd).closure[0] = c; }
+            case 1u: { (*sd).closure[1] = c; }
+            case 2u: { (*sd).closure[2] = c; }
+            case 3u: { (*sd).closure[3] = c; }
+            case 4u: { (*sd).closure[4] = c; }
+            default: { (*sd).closure[5] = c; }
+        }
     }
 }
 
@@ -462,11 +478,80 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
     c.weight = vec3<f32>(1.0);
     c.sample_weight = 1.0;
     c.N = inputs.N;
-    if (inputs.coat_weight > 0.0 || inputs.transmission_weight > 0.0 || inputs.diffuse_roughness > 0.0 || inputs.alpha < 1.0) {
+    @if(n2_closures) {
+        let mat_class = (inputs.flags & MATERIAL_FLAG_CLASS_MASK) >> MATERIAL_FLAG_CLASS_SHIFT;
+        if (mat_class == MATERIAL_CLASS_GLASS) {
+            let wi = (*sd).wi;
+            let valid_reflection_N = maybe_ensure_valid_specular_reflection((*sd).Ng, wi, inputs.N);
+            let ior = max(inputs.ior, 1e-5);
+            let backfacing = ((*sd).flag & SD_BACKFACING) != 0u;
+            let preserve = (inputs.flags & MATERIAL_FLAG_MULTISCATTER) != 0u;
+            let alpha = saturate(roughness_to_alpha(inputs.roughness));
+            let col = max(inputs.base_color, vec3<f32>(0.0));
+            c = Closure();
+            c.weight = vec3<f32>(1.0);
+            c.sample_weight = closure_sample_weight(c.weight);
+            if (c.sample_weight > 0.0) {
+                c.kind = CLOSURE_BSDF_MICROFACET_GGX_GLASS;
+                c.N = valid_reflection_N;
+                c.ior = select(ior, 1.0 / ior, backfacing);
+                c.alpha_x = alpha;
+                c.alpha_y = alpha;
+                c.fresnel_type = FRESNEL_GENERALIZED_SCHLICK;
+                c.f90_or_b = vec3<f32>(1.0);
+                c.exponent = -ior;
+                c.reflection_tint = col;
+                c.transmission_tint = col;
+                let gs = bsdf_microfacet_setup_fresnel_generalized_schlick_glass(valid_reflection_N, wi, alpha, c.ior, vec3<f32>(F0_from_ior(ior)), c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, preserve);
+                c.f0 = gs.f0;
+                c.sample_weight *= average(bsdf_microfacet_estimate_albedo_generalized_schlick(valid_reflection_N, wi, alpha, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, true, true));
+                c.energy_scale = gs.energy_scale;
+                if (preserve) {
+                    c.weight *= gs.weight;
+                    c.sample_weight *= average(gs.weight);
+                }
+                closure_store(sd, 0u, c);
+                (*sd).num_closure = 1u;
+            }
+            return;
+        }
+        if (mat_class == MATERIAL_CLASS_REFRACTION) {
+            let wi = (*sd).wi;
+            let valid_reflection_N = maybe_ensure_valid_specular_reflection((*sd).Ng, wi, inputs.N);
+            let ior = max(inputs.ior, 1e-5);
+            let backfacing = ((*sd).flag & SD_BACKFACING) != 0u;
+            let alpha = saturate(roughness_to_alpha(inputs.roughness));
+            c = Closure();
+            c.weight = max(inputs.base_color, vec3<f32>(0.0));
+            c.sample_weight = closure_sample_weight(c.weight);
+            if (c.sample_weight > 0.0) {
+                c.kind = CLOSURE_BSDF_MICROFACET_GGX_REFRACTION;
+                c.N = valid_reflection_N;
+                c.ior = select(ior, 1.0 / ior, backfacing);
+                c.alpha_x = alpha;
+                c.alpha_y = alpha;
+                c.fresnel_type = FRESNEL_NONE;
+                c.energy_scale = 1.0;
+                closure_store(sd, 0u, c);
+                (*sd).num_closure = 1u;
+            }
+            return;
+        }
+    }
+    @if(!n2_closures) if (inputs.coat_weight > 0.0 || inputs.transmission_weight > 0.0 || inputs.diffuse_roughness > 0.0 || inputs.alpha < 1.0) {
         c.kind = CLOSURE_LEGACY;
         (*sd).closure[0] = c;
         (*sd).num_closure = 1u;
         return;
+    }
+    @if(n2_closures) {
+        let cycles_trans = (inputs.flags & MATERIAL_FLAG_CYCLES_TRANSMISSION) != 0u;
+        if (inputs.coat_weight > 0.0 || (!cycles_trans && inputs.transmission_weight > 0.0) || inputs.diffuse_roughness > 0.0 || inputs.alpha < 1.0) {
+            c.kind = CLOSURE_LEGACY;
+            (*sd).closure[0] = c;
+            (*sd).num_closure = 1u;
+            return;
+        }
     }
     let N = inputs.N;
     let wi = (*sd).wi;
@@ -524,6 +609,91 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
             n += 1u;
         }
         weight *= 1.0 - inputs.metallic;
+    }
+    // 1b. 透射（Cycles 原理化 BSDF：实体 GGX 玻璃或 OpenPBR 薄壁玻璃，排在金属之后、电介质高光之前）
+    @if(n2_closures) if ((inputs.flags & MATERIAL_FLAG_CYCLES_TRANSMISSION) != 0u && inputs.transmission_weight > 1e-5) {
+        let clamped_base_color = clamp(inputs.base_color, vec3<f32>(0.0), vec3<f32>(1.0));
+        let ior = max(inputs.ior, 1e-5);
+        if ((inputs.flags & MATERIAL_FLAG_THIN_WALLED) != 0u) {
+            let fr = bsdf_thin_glass_fresnel(inputs.specular_tint, clamped_base_color, ior, dot(valid_reflection_N, wi));
+            if (!all(fr.reflectance == vec3<f32>(0.0))) {
+                c = Closure();
+                c.weight = fr.reflectance * inputs.transmission_weight * weight;
+                c.sample_weight = closure_sample_weight(c.weight);
+                if (c.sample_weight > 0.0) {
+                    c.kind = CLOSURE_BSDF_MICROFACET_GGX;
+                    c.N = valid_reflection_N;
+                    c.alpha_x = alpha;
+                    c.alpha_y = alpha;
+                    c.ior = 1.0;
+                    c.fresnel_type = FRESNEL_NONE;
+                    let e = bsdf_microfacet_setup_fresnel_constant(valid_reflection_N, wi, alpha, inputs.specular_tint);
+                    c.energy_scale = e.energy_scale;
+                    c.weight *= e.darkening;
+                    c.sample_weight *= average(e.darkening);
+                    closure_store(sd, n, c);
+                    n += 1u;
+                }
+            }
+            if (!all(fr.transmittance == vec3<f32>(0.0))) {
+                let trans_rough = bsdf_thin_glass_transmission_roughness(alpha, ior);
+                let tw = fr.transmittance * inputs.transmission_weight * weight;
+                let sw = closure_sample_weight(tw);
+                if (sw > 0.0) {
+                    if ((state.visibility & PATH_RAY_VISIBILITY_CAMERA) == 0u && roughness_is_almost_specular(trans_rough, trans_rough)) {
+                        c = Closure();
+                        c.kind = CLOSURE_BSDF_TRANSPARENT;
+                        c.weight = tw;
+                        c.sample_weight = sw;
+                        c.N = (*sd).N;
+                        closure_store(sd, n, c);
+                        n += 1u;
+                    } else {
+                        c = Closure();
+                        c.kind = CLOSURE_BSDF_THIN_GLASS_TRANSMISSION;
+                        c.weight = tw;
+                        c.sample_weight = sw;
+                        c.N = -valid_reflection_N;
+                        c.alpha_x = trans_rough;
+                        c.alpha_y = trans_rough;
+                        c.ior = 1.0;
+                        c.fresnel_type = FRESNEL_NONE;
+                        let e = bsdf_microfacet_setup_fresnel_constant(c.N, reflect(wi, valid_reflection_N), trans_rough, vec3<f32>(1.0));
+                        c.energy_scale = e.energy_scale;
+                        closure_store(sd, n, c);
+                        n += 1u;
+                    }
+                }
+            }
+        } else {
+            c = Closure();
+            c.weight = inputs.transmission_weight * weight;
+            c.sample_weight = closure_sample_weight(c.weight);
+            if (c.sample_weight > 0.0) {
+                let backfacing = ((*sd).flag & SD_BACKFACING) != 0u;
+                c.kind = CLOSURE_BSDF_MICROFACET_GGX_GLASS;
+                c.N = valid_reflection_N;
+                c.alpha_x = alpha;
+                c.alpha_y = alpha;
+                c.ior = select(ior, 1.0 / ior, backfacing);
+                c.fresnel_type = FRESNEL_GENERALIZED_SCHLICK;
+                c.f90_or_b = vec3<f32>(1.0);
+                c.exponent = -ior;
+                c.reflection_tint = vec3<f32>(1.0);
+                c.transmission_tint = sqrt(clamped_base_color);
+                let g = bsdf_microfacet_setup_fresnel_generalized_schlick_glass(valid_reflection_N, wi, alpha, c.ior, vec3<f32>(F0_from_ior(ior)) * inputs.specular_tint, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, preserve);
+                c.f0 = g.f0;
+                c.sample_weight *= average(bsdf_microfacet_estimate_albedo_generalized_schlick(valid_reflection_N, wi, alpha, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, true, true));
+                c.energy_scale = g.energy_scale;
+                if (preserve) {
+                    c.weight *= g.weight;
+                    c.sample_weight *= average(g.weight);
+                }
+                closure_store(sd, n, c);
+                n += 1u;
+            }
+        }
+        weight *= 1.0 - inputs.transmission_weight;
     }
     // 2. 电介质高光
     let fe = principled_specular_f0_eta(inputs.ior, inputs.specular_ior_level);
@@ -594,6 +764,35 @@ fn shader_eval_shadow(h: Hit, d: vec3<f32>, t: f32) -> vec3<f32> {
     if (!alpha_pass(h.tri, h.inst, h.u, h.v, t)) { return vec3<f32>(1.0); }
     let g = glass_hit(h, d, t);
     return g.share * g.tint;
+}
+
+// 北冥：N2a 光滑薄壁玻璃阴影透射衰减（仅在 n2_closures 变体存在）。
+// 非薄壁或粗糙薄壁直接返回 0（不透明阻挡，实体玻璃亦不穿透）；光滑薄壁返回 bsdf_thin_glass_fresnel 的透射权重，并回写命中面几何法线（已翻向 -d）。
+@if(n2_closures) fn shader_eval_thin_shadow(h: Hit, o: vec3<f32>, d: vec3<f32>, out_ng: ptr<function, vec3<f32>>) -> vec3<f32> {
+    if (is_proc(h)) { return vec3<f32>(0.0); }
+    var a = attrs[h.tri];
+    if (has(F_INST) && h.inst != NO_INST) { a = inst_attr(instance_at(h.inst), a); }
+    let m = material_at(bitcast<u32>(a.uv.w));
+    let thin_mask = MATERIAL_FLAG_CYCLES_TRANSMISSION | MATERIAL_FLAG_THIN_WALLED;
+    if ((m.flags & thin_mask) != thin_mask) { return vec3<f32>(0.0); }
+    var sd_s = ShadingPoint();
+    shader_setup_from_hit(&sd_s, o, d, h);
+    (*out_ng) = sd_s.Ng;
+    let inp = shader_eval_inputs(&sd_s, o, d, h, 0.0);
+    if (inp.coat_weight > 0.0 || inp.diffuse_roughness > 0.0 || inp.alpha < 1.0) { return vec3<f32>(0.0); }
+    if (!(inp.transmission_weight > 1e-5)) { return vec3<f32>(0.0); }
+    let base_w = select(1.0, 1.0 - inp.metallic, inp.metallic > 1e-5);
+    let w = inp.transmission_weight * base_w;
+    if (!(w > 1e-5)) { return vec3<f32>(0.0); }
+    let alpha = saturate(roughness_to_alpha(inp.roughness));
+    let ior = max(inp.ior, 1e-5);
+    let trans_rough = bsdf_thin_glass_transmission_roughness(alpha, ior);
+    if (!roughness_is_almost_specular(trans_rough, trans_rough)) { return vec3<f32>(0.0); }
+    let valid_N = maybe_ensure_valid_specular_reflection(sd_s.Ng, sd_s.wi, inp.N);
+    let fr = bsdf_thin_glass_fresnel(inp.specular_tint, clamp(inp.base_color, vec3<f32>(0.0), vec3<f32>(1.0)), ior, dot(valid_N, sd_s.wi));
+    let tw = fr.transmittance * w;
+    if (!(closure_sample_weight(tw) > 0.0)) { return vec3<f32>(0.0); }
+    return tw;
 }
 
 // 灯采样点上的发光：发光三角 `em` 上重心坐标 (b1, b2) 的一点朝 -l 发出的辐亮度。口径照 Cycles 在灯采样点上求的表面发光
@@ -820,6 +1019,9 @@ fn legacy_shader_inputs(m: Material, emissive: vec3<f32>, base: vec3<f32>, rough
     inp.flags = m.flags;
     inp.coat_weight = coat;
     inp.transmission_weight = transmission;
+    @if(n2_closures) if ((m.flags & MATERIAL_FLAG_CYCLES_TRANSMISSION) != 0u) {
+        inp.transmission_weight = clamp(m.cycles_transmission, 0.0, 1.0);
+    }
     inp.N = n;
     inp.anisotropic = 0.0;
     inp.anisotropic_rotation = 0.0;

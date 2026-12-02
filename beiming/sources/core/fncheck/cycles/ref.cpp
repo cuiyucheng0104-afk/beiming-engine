@@ -70,6 +70,10 @@ static void init_tables()
   g->data.tables.ggx_Eavg = add_table(table_ggx_Eavg, 32);
   g->data.tables.ggx_gen_schlick_ior_s = add_table(table_ggx_gen_schlick_ior_s, 4096);
   g->data.tables.ggx_gen_schlick_s = add_table(table_ggx_gen_schlick_s, 4096);
+  g->data.tables.ggx_glass_E = add_table(table_ggx_glass_E, 4096);
+  g->data.tables.ggx_glass_Eavg = add_table(table_ggx_glass_Eavg, 256);
+  g->data.tables.ggx_glass_inv_E = add_table(table_ggx_glass_inv_E, 4096);
+  g->data.tables.ggx_glass_inv_Eavg = add_table(table_ggx_glass_inv_Eavg, 256);
   g->lookup_table.data = lut.data();
   g->lookup_table.width = int(lut.size());
 }
@@ -149,6 +153,87 @@ struct Dielectric {
     bsdf->fresnel_type = MicrofacetFresnel::GENERALIZED_SCHLICK;
     bsdf->fresnel = &fresnel;
     bsdf->energy_scale = energy_scale;
+  }
+};
+
+/* 玻璃闭包：CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID + GENERALIZED_SCHLICK（无薄膜、各向同性）。
+ * 输入 i 依次是 ior、f0、f90、exponent、reflection_tint、transmission_tint（14 个 float） */
+struct Glass {
+  ShaderClosure sc = {};
+  FresnelGeneralizedSchlick fresnel = {};
+  MicrofacetBsdf *bsdf = (MicrofacetBsdf *)&sc;
+
+  Glass(const float3 N, const float alpha, const float *i, const float energy_scale = 1.0f)
+  {
+    bsdf->N = N;
+    bsdf->T = zero_float3();
+    bsdf->weight = one_spectrum();
+    bsdf->sample_weight = 1.0f;
+    bsdf->alpha_x = bsdf->alpha_y = alpha;
+    bsdf->ior = i[0];
+    bsdf_microfacet_ggx_glass_setup(bsdf);
+    fresnel.f0 = get3(i + 1);
+    fresnel.f90 = get3(i + 4);
+    fresnel.exponent = i[7];
+    fresnel.reflection_tint = get3(i + 8);
+    fresnel.transmission_tint = get3(i + 11);
+    bsdf->fresnel_type = MicrofacetFresnel::GENERALIZED_SCHLICK;
+    bsdf->fresnel = &fresnel;
+    bsdf->energy_scale = energy_scale;
+  }
+};
+
+/* 纯折射闭包：CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID + FRESNEL_NONE */
+struct Refraction {
+  ShaderClosure sc = {};
+  MicrofacetBsdf *bsdf = (MicrofacetBsdf *)&sc;
+
+  Refraction(const float3 N, const float alpha, const float ior)
+  {
+    bsdf->N = N;
+    bsdf->T = zero_float3();
+    bsdf->weight = one_spectrum();
+    bsdf->sample_weight = 1.0f;
+    bsdf->alpha_x = bsdf->alpha_y = alpha;
+    bsdf->ior = ior;
+    bsdf_microfacet_ggx_refraction_setup(bsdf);
+  }
+};
+
+/* 常菲涅耳纯反射闭包：CLOSURE_BSDF_MICROFACET_GGX_ID + FRESNEL_NONE（薄壁玻璃反射叶用） */
+struct ConstantReflect {
+  ShaderClosure sc = {};
+  MicrofacetBsdf *bsdf = (MicrofacetBsdf *)&sc;
+
+  ConstantReflect(const float3 N, const float alpha, const float energy_scale = 1.0f)
+  {
+    bsdf->N = N;
+    bsdf->T = zero_float3();
+    bsdf->weight = one_spectrum();
+    bsdf->sample_weight = 1.0f;
+    bsdf->alpha_x = bsdf->alpha_y = alpha;
+    bsdf->ior = 1.0f;
+    bsdf_microfacet_ggx_setup(bsdf);
+    bsdf->energy_scale = energy_scale;
+  }
+};
+
+/* 薄壁玻璃透射闭包：CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID + FRESNEL_NONE（N_neg 为 -valid_reflection_N） */
+struct ThinGlassTrans {
+  ShaderClosure sc = {};
+  MicrofacetBsdf *bsdf = (MicrofacetBsdf *)&sc;
+
+  ThinGlassTrans(const float3 N_neg, const float alpha, const float energy_scale = 1.0f)
+  {
+    bsdf->N = N_neg;
+    bsdf->T = zero_float3();
+    bsdf->weight = one_spectrum();
+    bsdf->sample_weight = 1.0f;
+    bsdf->alpha_x = bsdf->alpha_y = saturatef(alpha);
+    bsdf->ior = 1.0f;
+    bsdf->fresnel_type = MicrofacetFresnel::NONE;
+    bsdf->energy_scale = energy_scale;
+    bsdf->type = CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID;
   }
 };
 
@@ -867,6 +952,172 @@ static const Entry table[] = {
        float pdf = 0.0f, eta;
        float2 rough;
        const int label = bsdf_microfacet_ggx_sample(kg, &d.sc, get3(i + 6), get3(i + 9), make_float3(i[29], i[30], 0.0f), &eval, &wo, &pdf, &rough, &eta);
+       sample_out(o, label, eval, wo, pdf);
+     }},
+    /* 透射 / 玻璃 / 折射 / 薄壁玻璃（N2a） */
+    {"refract_angle", 8, 3, [](const float *i, float *o) {
+       put3(o, refract_angle(get3(i), get3(i + 3), i[6], i[7]));
+     }},
+    {"fresnel_dielectric_ccl_cos_t", 2, 2, [](const float *i, float *o) {
+       float cos_t = 0.0f;
+       o[0] = fresnel_dielectric(i[0], i[1], &cos_t);
+       o[1] = cos_t;
+     }},
+    {"generalized_schlick_fresnel_cos_t", 15, 7, [](const float *i, float *o) {
+       FresnelGeneralizedSchlick f = {};
+       f.f0 = get3(i + 2);
+       f.f90 = get3(i + 5);
+       f.exponent = i[8];
+       f.reflection_tint = get3(i + 9);
+       f.transmission_tint = get3(i + 12);
+       Spectrum r = zero_spectrum(), t = zero_spectrum();
+       float cos_t = 0.0f;
+       generalized_schlick_fresnel(kg, &f, i[0], i[1], &cos_t, &r, &t);
+       put3(o, r);
+       put3(o + 3, t);
+       o[6] = cos_t;
+     }},
+    {"lookup_table_read_ggx_glass_E", 3, 1, [](const float *i, float *o) {
+       o[0] = lookup_table_read_3D(kg, i[0], i[1], i[2], kg->data.tables.ggx_glass_E, 16, 16, 16);
+     }},
+    {"lookup_table_read_ggx_glass_Eavg", 2, 1, [](const float *i, float *o) {
+       o[0] = lookup_table_read_2D(kg, i[0], i[1], kg->data.tables.ggx_glass_Eavg, 16, 16);
+     }},
+    {"lookup_table_read_ggx_glass_inv_E", 3, 1, [](const float *i, float *o) {
+       o[0] = lookup_table_read_3D(kg, i[0], i[1], i[2], kg->data.tables.ggx_glass_inv_E, 16, 16, 16);
+     }},
+    {"lookup_table_read_ggx_glass_inv_Eavg", 2, 1, [](const float *i, float *o) {
+       o[0] = lookup_table_read_2D(kg, i[0], i[1], kg->data.tables.ggx_glass_inv_Eavg, 16, 16);
+     }},
+    {"microfacet_ggx_preserve_energy_glass", 11, 4, [](const float *i, float *o) {
+       float g_in[14] = {i[7], 0, 0, 0, 1, 1, 1, -1.5f, 1, 1, 1, 1, 1, 1};
+       Glass g(get3(i), i[6], g_in);
+       microfacet_ggx_preserve_energy(kg, g.bsdf, get3(i + 3), get3(i + 8));
+       o[0] = g.bsdf->energy_scale;
+       put3(o + 1, g.bsdf->weight);
+     }},
+    {"bsdf_microfacet_setup_fresnel_generalized_schlick_glass", 21, 7, [](const float *i, float *o) {
+       Glass g(get3(i), i[6], i + 7);
+       bsdf_microfacet_setup_fresnel_generalized_schlick(kg, g.bsdf, get3(i + 3), &g.fresnel, true);
+       put3(o, g.fresnel.f0);
+       o[3] = g.bsdf->energy_scale;
+       put3(o + 4, g.bsdf->weight);
+     }},
+    {"bsdf_microfacet_setup_fresnel_generalized_schlick_glass_plain", 21, 7, [](const float *i, float *o) {
+       Glass g(get3(i), i[6], i + 7);
+       bsdf_microfacet_setup_fresnel_generalized_schlick(kg, g.bsdf, get3(i + 3), &g.fresnel, false);
+       put3(o, g.fresnel.f0);
+       o[3] = g.bsdf->energy_scale;
+       put3(o + 4, g.bsdf->weight);
+     }},
+    {"bsdf_microfacet_setup_fresnel_constant", 10, 4, [](const float *i, float *o) {
+       ConstantReflect c(get3(i), i[6]);
+       bsdf_microfacet_setup_fresnel_constant(kg, c.bsdf, get3(i + 3), get3(i + 7));
+       o[0] = c.bsdf->energy_scale;
+       put3(o + 1, c.bsdf->weight);
+     }},
+    {"bsdf_microfacet_estimate_albedo_refraction", 7, 3, [](const float *i, float *o) {
+       Refraction r(get3(i), 0.25f, i[6]);
+       put3(o, bsdf_microfacet_estimate_albedo(kg, get3(i + 3), r.bsdf, false, true));
+     }},
+    {"bsdf_microfacet_eval_ggx_glass", 24, 4, [](const float *i, float *o) {
+       Glass g(get3(i), i[9], i + 10);
+       float pdf = 0.0f;
+       const Spectrum e = bsdf_microfacet_eval<MicrofacetType::GGX>(kg, &g.sc, get3(i + 3), get3(i + 6), &pdf);
+       eval_out(o, e, pdf);
+     }},
+    {"bsdf_microfacet_ggx_eval_glass", 25, 4, [](const float *i, float *o) {
+       Glass g(get3(i), i[9], i + 10, i[24]);
+       float pdf = 0.0f;
+       const Spectrum e = bsdf_microfacet_ggx_eval(kg, &g.sc, get3(i + 3), get3(i + 6), &pdf);
+       eval_out(o, e, pdf);
+     }},
+    {"bsdf_microfacet_sample_ggx_glass", 27, 8, [](const float *i, float *o) {
+       Glass g(get3(i), i[9], i + 10);
+       Spectrum eval = zero_spectrum();
+       float3 wo = zero_float3();
+       float pdf = 0.0f, eta;
+       float2 rough;
+       const int label = bsdf_microfacet_sample<MicrofacetType::GGX>(kg, &g.sc, get3(i + 3), get3(i + 6), get3(i + 24), &eval, &wo, &pdf, &rough, &eta);
+       sample_out(o, label, eval, wo, pdf);
+     }},
+    {"bsdf_microfacet_ggx_sample_glass", 28, 8, [](const float *i, float *o) {
+       Glass g(get3(i), i[9], i + 10, i[24]);
+       Spectrum eval = zero_spectrum();
+       float3 wo = zero_float3();
+       float pdf = 0.0f, eta;
+       float2 rough;
+       const int label = bsdf_microfacet_ggx_sample(kg, &g.sc, get3(i + 3), get3(i + 6), get3(i + 25), &eval, &wo, &pdf, &rough, &eta);
+       sample_out(o, label, eval, wo, pdf);
+     }},
+    {"bsdf_microfacet_eval_ggx_refraction", 11, 4, [](const float *i, float *o) {
+       Refraction r(get3(i), i[9], i[10]);
+       float pdf = 0.0f;
+       const Spectrum e = bsdf_microfacet_eval<MicrofacetType::GGX>(kg, &r.sc, get3(i + 3), get3(i + 6), &pdf);
+       eval_out(o, e, pdf);
+     }},
+    {"bsdf_microfacet_sample_ggx_refraction", 13, 8, [](const float *i, float *o) {
+       Refraction r(get3(i), i[9], i[10]);
+       Spectrum eval = zero_spectrum();
+       float3 wo = zero_float3();
+       float pdf = 0.0f, eta;
+       float2 rough;
+       const int label = bsdf_microfacet_sample<MicrofacetType::GGX>(kg, &r.sc, get3(i + 3), get3(i + 6), make_float3(i[11], i[12], 0.0f), &eval, &wo, &pdf, &rough, &eta);
+       sample_out(o, label, eval, wo, pdf);
+     }},
+    {"bsdf_microfacet_eval_ggx_constant", 10, 4, [](const float *i, float *o) {
+       ConstantReflect c(get3(i), i[9]);
+       float pdf = 0.0f;
+       const Spectrum e = bsdf_microfacet_eval<MicrofacetType::GGX>(kg, &c.sc, get3(i + 3), get3(i + 6), &pdf);
+       eval_out(o, e, pdf);
+     }},
+    {"bsdf_microfacet_ggx_eval_constant", 11, 4, [](const float *i, float *o) {
+       ConstantReflect c(get3(i), i[9], i[10]);
+       float pdf = 0.0f;
+       const Spectrum e = bsdf_microfacet_ggx_eval(kg, &c.sc, get3(i + 3), get3(i + 6), &pdf);
+       eval_out(o, e, pdf);
+     }},
+    {"bsdf_microfacet_sample_ggx_constant", 12, 8, [](const float *i, float *o) {
+       ConstantReflect c(get3(i), i[9]);
+       Spectrum eval = zero_spectrum();
+       float3 wo = zero_float3();
+       float pdf = 0.0f, eta;
+       float2 rough;
+       const int label = bsdf_microfacet_sample<MicrofacetType::GGX>(kg, &c.sc, get3(i + 3), get3(i + 6), make_float3(i[10], i[11], 0.0f), &eval, &wo, &pdf, &rough, &eta);
+       sample_out(o, label, eval, wo, pdf);
+     }},
+    {"bsdf_microfacet_ggx_sample_constant", 13, 8, [](const float *i, float *o) {
+       ConstantReflect c(get3(i), i[9], i[10]);
+       Spectrum eval = zero_spectrum();
+       float3 wo = zero_float3();
+       float pdf = 0.0f, eta;
+       float2 rough;
+       const int label = bsdf_microfacet_ggx_sample(kg, &c.sc, get3(i + 3), get3(i + 6), make_float3(i[11], i[12], 0.0f), &eval, &wo, &pdf, &rough, &eta);
+       sample_out(o, label, eval, wo, pdf);
+     }},
+    {"bsdf_thin_glass_fresnel", 8, 6, [](const float *i, float *o) {
+       Spectrum refl = zero_spectrum(), trans = zero_spectrum();
+       FresnelThinFilm tf = {0.0f, 0.0f};
+       bsdf_thin_glass_fresnel(kg, true, true, get3(i), get3(i + 3), tf, i[6], i[7], &refl, &trans);
+       put3(o, refl);
+       put3(o + 3, trans);
+     }},
+    {"bsdf_thin_glass_transmission_roughness", 2, 1, [](const float *i, float *o) {
+       o[0] = bsdf_thin_glass_transmission_roughness(i[0], i[1]);
+     }},
+    {"bsdf_thin_glass_transmission_eval", 11, 4, [](const float *i, float *o) {
+       ThinGlassTrans tg(get3(i), i[9], i[10]);
+       float pdf = 0.0f;
+       const Spectrum e = bsdf_thin_glass_transmission_eval(kg, &tg.sc, get3(i + 3), get3(i + 6), &pdf);
+       eval_out(o, e, pdf);
+     }},
+    {"bsdf_thin_glass_transmission_sample", 13, 8, [](const float *i, float *o) {
+       ThinGlassTrans tg(get3(i), i[9], i[10]);
+       Spectrum eval = zero_spectrum();
+       float3 wo = zero_float3();
+       float pdf = 0.0f, eta;
+       float2 rough;
+       const int label = bsdf_thin_glass_transmission_sample(kg, &tg.sc, get3(i + 3), get3(i + 6), make_float3(i[11], i[12], 0.0f), &eval, &wo, &pdf, &rough, &eta);
        sample_out(o, label, eval, wo, pdf);
      }},
 };

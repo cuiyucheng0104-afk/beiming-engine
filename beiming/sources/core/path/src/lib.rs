@@ -706,6 +706,21 @@ pub fn prepare_with_seed(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(S
         table_first_ext: [[0; 4]; 2],
         // （北冥：不查滤波表，像素内均匀抖动。要像素滤波的调用方换成 `KernelFilterTable::new`。）
         filter_table: gpu::KernelFilterTable::default(),
+        n2: gpu::KernelN2Ext {
+            has_thin_shadow: u32::from(sc.materials.iter().enumerate().any(|(idx, m)| {
+                if (m.flags & scene::MATERIAL_FLAG_THIN_WALLED) == 0 || (m.flags & scene::MATERIAL_FLAG_CYCLES_TRANSMISSION) == 0 {
+                    return false;
+                }
+                if m.pattern_count > 0 || sc.graphs.iter().any(|(g_idx, _)| *g_idx as usize == idx) {
+                    return true;
+                }
+                let alpha = m.params[1].clamp(0.0, 1.0).powi(2);
+                let eta = m.layer[1].max(1e-5);
+                let tr = (alpha * (3.4 * (eta - 1.0) * (eta - 0.5).powi(2) / (eta * eta * eta)).max(0.0).sqrt()).clamp(0.0, 1.0);
+                tr * tr <= 2e-10
+            })),
+            ..Default::default()
+        },
     };
     let mut params = params;
     params.set_preset(&sc.preset.native, &cam.exposure);
@@ -969,6 +984,27 @@ pub fn glass_energy(mu: f64, alpha: f64, eta: f64, n: usize) -> f64 {
 
 /// 北冥：广义 Schlick 的一张表有几个数（16×16×16）。
 pub const GGX_GEN_SCHLICK_LEN: usize = 4096;
+
+/// 北冥：Cycles 4 张玻璃能量补偿表的总长（`E[4096] + Eavg[256] + inv_E[4096] + inv_Eavg[256]` = 8704 个 f32）。
+pub const GGX_GLASS_TABLES_LEN: usize = 4096 + 256 + 4096 + 256;
+
+/// 北冥：Cycles 的 4 张玻璃能量补偿表接在一起（`table_ggx_glass_E`、`Eavg`、`inv_E`、`inv_Eavg`），
+/// 从 ../../shaders/ggx_glass.tables 读，放进 `heap::Table::GgxGlassTables`（`table_first_ext[1].x`）。
+pub fn ggx_glass_tables() -> &'static [f32] {
+    static T: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let v: Vec<f32> = include_str!("../../shaders/ggx_glass.tables")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(|l| l.split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('f').parse::<f32>().expect("ggx_glass.tables: a number"))
+            .collect();
+        assert_eq!(v.len(), GGX_GLASS_TABLES_LEN, "ggx_glass.tables");
+        v
+    })
+}
 
 /// 北冥：Cycles 的 table_ggx_gen_schlick_ior_s 与 table_ggx_gen_schlick_s 接在一起（各 `GGX_GEN_SCHLICK_LEN` 个），
 /// 从 ../shaders/ggx_gen_schlick.tables 读（`//` 开头的行是注释，其余是带 f 后缀、逗号分隔的数）。内核按 float 读

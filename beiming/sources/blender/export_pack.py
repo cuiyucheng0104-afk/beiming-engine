@@ -118,6 +118,7 @@ PRINCIPLED_GATES = {
 OFF_AT_OR_BELOW = {'Thin Film Thickness': float(np.float32(0.1))}
 # 节点图与 material_entry 直接处理的 Principled 输入（其余两个核心认的输入是仅收常数的自发光）
 GRAPH_INPUTS = ('Base Color', 'Metallic', 'Roughness', 'Normal',
+                'IOR', 'Transmission Weight', 'Specular Tint', 'Thin Wall',
                 'Specular IOR Level', 'Anisotropic', 'Anisotropic Rotation', 'Tangent')
 DEFAULT_TEXSPACES = (((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),)
 # Cycles 只读 RGB 的颜色输入（kernel/svm/node_types.h 的 SVMNodePrincipledBsdfData 里是 SVMInputFloat3），比默认值时不看第 4 个分量
@@ -183,6 +184,71 @@ def mesh_texspace(obj, evaluated):
     return tuple(float(x) for x in mesh.texspace_location), tuple(float(x) for x in mesh.texspace_size)
 
 
+def _validate_glass_refraction_params(material_name, params):
+    color = params['color']
+    if any(not math.isfinite(x) or x < 0 for x in color):
+        raise ValueError(f'{material_name} 的 color 分量必须有限且不小于 0')
+    rough = params['roughness']
+    if not math.isfinite(rough) or not 0 <= rough <= 1:
+        raise ValueError(f'{material_name} 的 roughness 必须在 [0, 1] 内')
+    ior = params['ior']
+    if not math.isfinite(ior) or not 0 < ior <= 1000:
+        raise ValueError(f'{material_name} 的 ior 必须在 (0, 1000] 内')
+
+
+def _glass_entry(material, shader, scales, texspaces):
+    dist = getattr(shader, 'distribution', 'MULTI_GGX')
+    if dist == 'MULTI_GGX':
+        dist_out = 'multi_ggx'
+    elif dist == 'GGX':
+        dist_out = 'ggx'
+    else:
+        raise GraphError('contract.unsupported-input', f'材质 {material.name}：Glass BSDF 的 distribution={dist} 核心不支持，仅支持 MULTI_GGX 与 GGX')
+    tf_thick = shader.inputs.get('Thin Film Thickness')
+    if tf_thick is not None and getattr(tf_thick, 'enabled', True):
+        if tf_thick.is_linked:
+            raise GraphError('contract.unsupported-input', f'材质 {material.name}：Glass BSDF 的 Thin Film Thickness 不支持连线')
+        tf_val = float(constant_value(tf_thick))
+        if tf_val > OFF_AT_OR_BELOW['Thin Film Thickness']:
+            raise GraphError('contract.unsupported-input', f'材质 {material.name}：Glass BSDF 的 Thin Film Thickness={tf_val} 超过 0.1 nm，核心不支持薄膜干涉')
+    for sock in shader.inputs:
+        if not getattr(sock, 'enabled', True) or sock.identifier in NODE_GRAPH.GLASS or sock.identifier in ('Thin Film Thickness', 'Thin Film IOR'):
+            continue
+        if sock.is_linked:
+            raise GraphError('contract.unsupported-input', f'材质 {material.name}：Glass BSDF 的 {sock.identifier} 不支持连线')
+    graph, folded, _uses_object = NODE_GRAPH.build_graph(material.name, shader, CAPS, scales, texspaces, closure='glass')
+    color = folded.get('color', constant_value(shader.inputs['Color']))[:3]
+    rough = float(folded.get('roughness', constant_value(shader.inputs['Roughness'])))
+    ior = float(folded.get('ior', constant_value(shader.inputs['IOR'])))
+    params = dict(color=color, roughness=rough, ior=ior, distribution=dist_out)
+    _validate_glass_refraction_params(material.name, params)
+    entry = dict(name=material.name, closure='glass', params=params)
+    if graph:
+        entry['graph'] = graph
+    return entry, {}
+
+
+def _refraction_entry(material, shader, scales, texspaces):
+    dist = getattr(shader, 'distribution', 'BECKMANN')
+    if dist != 'GGX':
+        raise GraphError('contract.unsupported-input', f'材质 {material.name}：Refraction BSDF 的 distribution={dist} 核心不支持，仅支持 GGX')
+    for sock in shader.inputs:
+        if not getattr(sock, 'enabled', True) or sock.identifier in NODE_GRAPH.REFRACTION:
+            continue
+        if sock.is_linked:
+            raise GraphError('contract.unsupported-input', f'材质 {material.name}：Refraction BSDF 的 {sock.identifier} 不支持连线')
+    graph, folded, _uses_object = NODE_GRAPH.build_graph(material.name, shader, CAPS, scales, texspaces, closure='refraction')
+    color = folded.get('color', constant_value(shader.inputs['Color']))[:3]
+    rough = float(folded.get('roughness', constant_value(shader.inputs['Roughness'])))
+    ior = float(folded.get('ior', constant_value(shader.inputs['IOR'])))
+    params = dict(color=color, roughness=rough, ior=ior, distribution='ggx')
+    _validate_glass_refraction_params(material.name, params)
+    entry = dict(name=material.name, closure='refraction', params=params)
+    if graph:
+        entry['graph'] = graph
+    return entry, {}
+
+
 def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACES):
     """scales：用这个材质的网格预乘进顶点的缩放（static_geometry），物体坐标的补偿要用；
     texspaces：用这个材质的网格的纹理空间 ((location, size), ...) 或不支持原因字符串，切线生成坐标要用"""
@@ -190,12 +256,20 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
     if not tree or not material.use_nodes:
         raise ValueError(f'{material.name} 没有 Principled BSDF 节点树')
     output = active_output(tree, 'OUTPUT_MATERIAL')
-    surface = source_node(output.inputs['Surface'])
-    if not surface or surface[0].type != 'BSDF_PRINCIPLED':
-        raise ValueError(f'{material.name} 的 Surface 必须直接连接 Principled BSDF')
     if any(s.is_linked for s in output.inputs if s.name != 'Surface'):
-        raise ValueError(f'{material.name} 有表面以外的输出连线')
+        raise GraphError('contract.unsupported-input', f'{material.name} 有表面以外的输出连线')
+    surface = source_node(output.inputs['Surface'])
+    if not surface:
+        raise GraphError('contract.unsupported-input', f'{material.name} 的 Surface 没有连接着色器节点')
     shader = surface[0]
+    if shader.type == 'BSDF_GLASS':
+        return _glass_entry(material, shader, scales, texspaces)
+    if shader.type == 'BSDF_REFRACTION':
+        return _refraction_entry(material, shader, scales, texspaces)
+    if shader.type in ('MIX_SHADER', 'ADD_SHADER'):
+        raise GraphError('contract.unsupported-input', f'材质 {material.name} 的 Surface 连接了闭包混合节点 {shader.bl_idname}（{shader.name}），核心不支持 Mix/Add Shader 任意闭包组合')
+    if shader.type != 'BSDF_PRINCIPLED':
+        raise GraphError('contract.unsupported-input', f'材质 {material.name} 的 Surface 必须直接连接 Principled / Glass / Refraction BSDF（当前是 {shader.bl_idname}）')
     dist = getattr(shader, 'distribution', 'MULTI_GGX')
     if dist != 'MULTI_GGX':
         raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 distribution={dist} 核心不支持，仅支持 MULTI_GGX')
@@ -203,8 +277,19 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
     aniso_sock = shader.inputs['Anisotropic']
     aniso_maybe_on = aniso_sock.is_linked or constant_value(aniso_sock) >= NODE_GRAPH.ANISOTROPIC_CUTOFF
     spec_linked = shader.inputs['Specular IOR Level'].is_linked
+    n2a_linked = any(shader.inputs[n].is_linked for n in ('IOR', 'Transmission Weight', 'Specular Tint') if n in shader.inputs)
+    thin_sock = shader.inputs.get('Thin Wall')
+    if thin_sock is not None and thin_sock.is_linked and not gated_off(shader, 'Thin Wall'):
+        raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 Thin Wall 不支持连线')
     linked = any(shader.inputs[n].is_linked for n in ('Base Color', 'Metallic', 'Roughness', 'Normal'))
     graph, uses_object = None, False
+
+    def apply_thin_wall(p, g):
+        if thin_sock is None or thin_sock.is_linked:
+            return
+        trans_on = (g is not None and 'transmissionWeight' in g['outputs']) or p.get('transmissionWeight', 0.0) > 0.0
+        if trans_on and bool(constant_value(thin_sock)):
+            p['thinWall'] = True
 
     def as_graph():
         g, folded, obj = NODE_GRAPH.build_graph(material.name, shader, CAPS, scales, texspaces)
@@ -213,12 +298,13 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
         for name, key in [('Base Color', 'baseColor'), ('Metallic', 'metallic'), ('Roughness', 'roughness')]:
             value = folded.get(key, constant_value(shader.inputs[name]))
             p[key] = value[:3] if key == 'baseColor' else value
-        for key in ('specularIorLevel', 'anisotropic', 'anisotropicRotation'):
+        for key in ('specularIorLevel', 'anisotropic', 'anisotropicRotation', 'ior', 'transmissionWeight', 'specularTint'):
             if key in folded:
                 p[key] = folded[key]
+        apply_thin_wall(p, g)
         return g, p, obj
 
-    if spec_linked or aniso_maybe_on:
+    if spec_linked or aniso_maybe_on or n2a_linked:
         # 新输入接了线或各向异性可能起作用（起作用时必须写 graph.outputs.tangent，不与 pattern 共存）：整棵树进节点图
         graph, params, uses_object = as_graph()
         pattern, mix = [], {}
@@ -228,6 +314,19 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
             spec = constant_value(shader.inputs['Specular IOR Level'])
             if spec != defaults['Specular IOR Level']:
                 params['specularIorLevel'] = spec
+            if 'IOR' in shader.inputs:
+                ior_val = float(constant_value(shader.inputs['IOR']))
+                if ior_val != defaults['IOR']:
+                    params['ior'] = ior_val
+            if 'Transmission Weight' in shader.inputs:
+                tw_val = float(constant_value(shader.inputs['Transmission Weight']))
+                if tw_val != defaults['Transmission Weight']:
+                    params['transmissionWeight'] = tw_val
+            if 'Specular Tint' in shader.inputs:
+                st_val = constant_value(shader.inputs['Specular Tint'])[:3]
+                if st_val != defaults['Specular Tint'][:3]:
+                    params['specularTint'] = st_val
+            apply_thin_wall(params, None)
         except ValueError:
             if not linked:
                 raise
@@ -261,6 +360,15 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
             if key == 'specularIorLevel':
                 if not math.isfinite(value) or not 0 <= value <= 1e38:
                     raise ValueError(f'{material.name} 的高光等级必须在 [0, 1e38] 内')
+            elif key == 'ior':
+                if not math.isfinite(value) or not 0 < value <= 1000:
+                    raise ValueError(f'{material.name} 的折射率 IOR 必须在 (0, 1000] 内')
+            elif key == 'thinWall':
+                if not isinstance(value, bool):
+                    raise ValueError(f'{material.name} 的 thinWall 必须是布尔')
+            elif key == 'specularTint':
+                if any(not math.isfinite(x) or x < 0 for x in value):
+                    raise ValueError(f'{material.name} 的 specularTint 分量必须有限且不小于 0')
             elif any(not 0 <= x <= 1 for x in (value if isinstance(value, list) else [value])):
                 raise ValueError(f'{material.name} 的材质参数超出 [0, 1]')
     # 场景包契约 3.5：自发光 = emissionColor × emissionStrength；取缺省值（强度 0、颜色 [1, 1, 1]）的不写。

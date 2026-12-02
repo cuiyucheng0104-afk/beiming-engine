@@ -57,7 +57,7 @@
         "additionalProperties": false,
         "properties": {
           "name": { "type": "string", "minLength": 1 },
-          "closure": { "enum": ["surface", "toon", "emission", "transparent"] },
+          "closure": { "enum": ["surface", "toon", "emission", "transparent", "glass", "refraction"] },
           "params": { "$ref": "#/$defs/params" },
           "pattern": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/node" } },
           "graph": { "$ref": "#/$defs/graph" }
@@ -66,7 +66,54 @@
         "allOf": [
           {
             "if": { "properties": { "closure": { "const": "surface" } } },
-            "then": { "properties": { "params": { "required": ["baseColor", "metallic", "roughness"] } } }
+            "then": {
+              "properties": {
+                "params": {
+                  "required": ["baseColor", "metallic", "roughness"],
+                  "propertyNames": { "not": { "enum": ["color", "distribution"] } }
+                },
+                "graph": {
+                  "properties": {
+                    "outputs": { "propertyNames": { "not": { "const": "color" } } }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": { "properties": { "closure": { "const": "glass" } } },
+            "then": {
+              "not": { "required": ["pattern"] },
+              "properties": {
+                "params": {
+                  "required": ["color", "roughness", "ior"],
+                  "propertyNames": { "enum": ["color", "roughness", "ior", "distribution"] }
+                },
+                "graph": {
+                  "properties": {
+                    "outputs": { "propertyNames": { "enum": ["color", "roughness", "ior", "normal"] } }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": { "properties": { "closure": { "const": "refraction" } } },
+            "then": {
+              "not": { "required": ["pattern"] },
+              "properties": {
+                "params": {
+                  "required": ["color", "roughness", "ior"],
+                  "propertyNames": { "enum": ["color", "roughness", "ior", "distribution"] },
+                  "properties": { "distribution": { "const": "ggx" } }
+                },
+                "graph": {
+                  "properties": {
+                    "outputs": { "propertyNames": { "enum": ["color", "roughness", "ior", "normal"] } }
+                  }
+                }
+              }
+            }
           },
           {
             "description": "启用各向异性（params.anisotropic > 0 或 graph.outputs 含 anisotropic）时，必须通过 graph.outputs.tangent 提供切线。",
@@ -206,7 +253,13 @@
         "emissionStrength": { "type": "number", "minimum": 0 },
         "specularIorLevel": { "type": "number", "minimum": 0, "maximum": 1e38 },
         "anisotropic": { "type": "number", "minimum": 0, "maximum": 1 },
-        "anisotropicRotation": { "type": "number", "minimum": 0, "maximum": 1 }
+        "anisotropicRotation": { "type": "number", "minimum": 0, "maximum": 1 },
+        "ior": { "type": "number", "exclusiveMinimum": 0, "maximum": 1000 },
+        "transmissionWeight": { "type": "number", "minimum": 0, "maximum": 1 },
+        "thinWall": { "type": "boolean" },
+        "specularTint": { "$ref": "#/$defs/rgb" },
+        "color": { "$ref": "#/$defs/rgb" },
+        "distribution": { "enum": ["multi_ggx", "ggx"] }
       }
     },
     "mixParams": {
@@ -241,7 +294,7 @@
         "outputs": {
           "type": "object",
           "minProperties": 1,
-          "propertyNames": { "enum": ["baseColor", "metallic", "roughness", "emissionColor", "emissionStrength", "specularIorLevel", "anisotropic", "anisotropicRotation", "normal", "tangent"] },
+          "propertyNames": { "enum": ["baseColor", "metallic", "roughness", "emissionColor", "emissionStrength", "specularIorLevel", "anisotropic", "anisotropicRotation", "ior", "transmissionWeight", "specularTint", "color", "normal", "tangent"] },
           "additionalProperties": { "$ref": "#/$defs/graphLink" }
         }
       }

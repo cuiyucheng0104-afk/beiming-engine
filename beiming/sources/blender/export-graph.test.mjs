@@ -374,10 +374,10 @@ def build(ctx):
     scene.camera = bpy.context.object
     bpy.ops.mesh.primitive_cube_add(location=(0, 0, 1))
     cube = bpy.context.object
-    m = bpy.data.materials.new('ior_bad')
+    m = bpy.data.materials.new('coat_bad')
     m.use_nodes = True
     bsdf = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
-    bsdf.inputs['IOR'].default_value = 1.8
+    bsdf.inputs['Coat Weight'].default_value = 0.5
     cube.data.materials.append(m)
     return {'entities': [{'name': 'cube', 'class': 'part', 'objects': [cube]}]}
 `;
@@ -391,12 +391,12 @@ def build(ctx):
     scene.camera = bpy.context.object
     bpy.ops.mesh.primitive_cube_add(location=(0, 0, 1))
     cube = bpy.context.object
-    m = bpy.data.materials.new('glass_link')
+    m = bpy.data.materials.new('coat_link')
     m.use_nodes = True
     t = m.node_tree
     bsdf = next(n for n in t.nodes if n.type == 'BSDF_PRINCIPLED')
     cam = t.nodes.new('ShaderNodeCameraData')
-    t.links.new(cam.outputs['View Distance'], bsdf.inputs['Transmission Weight'])
+    t.links.new(cam.outputs['View Distance'], bsdf.inputs['Coat Weight'])
     cube.data.materials.append(m)
     return {'entities': [{'name': 'cube', 'class': 'part', 'objects': [cube]}]}
 `;
@@ -499,14 +499,14 @@ test('Principled BSDF 材质输入：全默认导出与改前逐字节相同，�
     const badVal = await open('badval', 'ignored-value.py');
     await assert.rejects(
       badVal.exportScenePack({ frames: [0], packId: 'pack:badval@1', label: 'badval', outDir: join(root, 'badval') }),
-      (e) => e.code === 'contract.unsupported-input' && /ior_bad/.test(e.message) && /IOR/.test(e.message),
+      (e) => e.code === 'contract.unsupported-input' && /coat_bad/.test(e.message) && /Coat Weight/.test(e.message),
     );
     await badVal.close();
 
     const badLink = await open('badlink', 'ignored-link.py');
     await assert.rejects(
       badLink.exportScenePack({ frames: [0], packId: 'pack:badlink@1', label: 'badlink', outDir: join(root, 'badlink') }),
-      (e) => e.code === 'contract.unsupported-input' && /glass_link/.test(e.message) && /Transmission Weight/.test(e.message),
+      (e) => e.code === 'contract.unsupported-input' && /coat_link/.test(e.message) && /Coat Weight/.test(e.message),
     );
     await badLink.close();
 
@@ -535,9 +535,9 @@ probe_bsdf = next(n for n in probe.node_tree.nodes if n.type == 'BSDF_PRINCIPLED
 fresh_defaults = {s.identifier: export_pack.constant(s) for s in probe_bsdf.inputs if hasattr(s, 'default_value')}
 assert defaults == fresh_defaults, 'principled_defaults 必须与新建 Principled BSDF 节点的默认值一致'
 
-recognized = set(export_pack.NODE_GRAPH.PRINCIPLED)
-assert recognized == {'Base Color', 'Metallic', 'Roughness', 'Normal', 'Specular IOR Level', 'Anisotropic', 'Anisotropic Rotation', 'Tangent', 'Emission Color', 'Emission Strength'}
-assert set(export_pack.NODE_GRAPH.PRINCIPLED.values()) == set(export_pack.CAPS['outputs'])
+recognized = set(export_pack.NODE_GRAPH.PRINCIPLED) | {'Thin Wall'}
+assert recognized == {'Base Color', 'Metallic', 'Roughness', 'Normal', 'IOR', 'Transmission Weight', 'Specular Tint', 'Thin Wall', 'Specular IOR Level', 'Anisotropic', 'Anisotropic Rotation', 'Tangent', 'Emission Color', 'Emission Strength'}
+assert (set(export_pack.NODE_GRAPH.PRINCIPLED.values()) | set(export_pack.NODE_GRAPH.GLASS.values()) | set(export_pack.NODE_GRAPH.REFRACTION.values())) == set(export_pack.CAPS['outputs'])
 
 def mutate(socket):
     v = export_pack.constant(socket)
@@ -593,9 +593,9 @@ gbsdf.inputs['Coat Weight'].default_value = 0.25
 graph_ignored_val = try_entry(gmat)
 
 imat = ink_material(bpy)
-imat.name = 'ink_trans'
+imat.name = 'ink_sheen'
 ibsdf = next(n for n in imat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
-ibsdf.inputs['Transmission Weight'].default_value = 0.2
+ibsdf.inputs['Sheen Weight'].default_value = 0.2
 pattern_ignored_val = try_entry(imat)
 
 # 给被忽略输入和自发光强度连线（纯材质与带节点图两种路径）
@@ -634,7 +634,7 @@ print('PRINCIPLEDJSON' + json.dumps({
   assert.equal(r.status, 0, r.stderr + r.stdout);
   const data = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('PRINCIPLEDJSON')).slice(14));
   const entries = Object.entries(data.checkedValues);
-  assert.ok(entries.length >= 21, `应覆盖全部启用的忽略输入，实际 ${entries.length}`);
+  assert.ok(entries.length >= 17, `应覆盖全部启用的忽略输入，实际 ${entries.length}`);
   for (const [inputName, [matName, err]] of entries) {
     assert.ok(Array.isArray(err), `修改 ${inputName} 必须报错，实际通过了`);
     assert.equal(err[0], 'contract.unsupported-input', inputName);
@@ -643,7 +643,7 @@ print('PRINCIPLEDJSON' + json.dumps({
   assert.equal(data.graphIgnoredVal?.[0], 'contract.unsupported-input');
   assert.ok(data.graphIgnoredVal?.[1].includes('grain_coat') && data.graphIgnoredVal?.[1].includes('Coat Weight'));
   assert.equal(data.patternIgnoredVal?.[0], 'contract.unsupported-input');
-  assert.ok(data.patternIgnoredVal?.[1].includes('ink_trans') && data.patternIgnoredVal?.[1].includes('Transmission Weight'));
+  assert.ok(data.patternIgnoredVal?.[1].includes('ink_sheen') && data.patternIgnoredVal?.[1].includes('Sheen Weight'));
   assert.equal(data.plainIgnoredLink?.[0], 'contract.unsupported-input');
   assert.ok(data.plainIgnoredLink?.[1].includes('link_alpha') && data.plainIgnoredLink?.[1].includes('Alpha'));
   assert.equal(data.graphIgnoredLink?.[0], 'contract.unsupported-input');
@@ -677,14 +677,11 @@ def ulp_up(x):
 
 out = {}
 
-# 差一个单精度步长：不受权重控制的输入（标量与颜色分量）
+# 差一个单精度步长：不受权重控制的忽略输入（标量）
 m, b = fresh('ulp')
-b.inputs['IOR'].default_value = ulp_up(b.inputs['IOR'].default_value)
 b.inputs['Diffuse Roughness'].default_value = ulp_up(b.inputs['Diffuse Roughness'].default_value)
-tint = list(b.inputs['Specular Tint'].default_value)
-tint[1] = float(np.nextafter(np.float32(tint[1]), np.float32(0)))
-b.inputs['Specular Tint'].default_value = tint
-assert export_pack.constant(b.inputs['IOR']) != defaults['IOR']
+b.inputs['Alpha'].default_value = float(np.nextafter(np.float32(b.inputs['Alpha'].default_value), np.float32(0)))
+assert export_pack.constant(b.inputs['Diffuse Roughness']) != defaults['Diffuse Roughness']
 out['ulp'] = try_entry(m)
 # 审查给的例子：单精度算 0.1 × 0.3 当清漆粗糙度，和默认 0.03 只差一个步长；打开清漆后也不该报
 m, b = fresh('ulp_coat')
@@ -838,6 +835,13 @@ print('TFJSON' + json.dumps({
     'filmAbove': entry('film_above', {'Thin Film Thickness': above, 'Thin Film IOR': 2.0}),
     'specAlpha': entry('spec_alpha', {'Specular Tint': (1.0, 1.0, 1.0, 0.3)}),
     'specRed': entry('spec_red', {'Specular Tint': (0.7, 1.0, 1.0, 1.0)}),
+    'specRedParams': (lambda: (
+        m := bpy.data.materials.new('spec_red_p'),
+        setattr(m, 'use_nodes', True),
+        b := next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'),
+        setattr(b.inputs['Specular Tint'], 'default_value', (0.7, 1.0, 1.0, 1.0)),
+        export_pack.material_entry(m, defaults)[0]['params'],
+    )[-1])(),
     'coatAlpha': entry('coat_alpha', {'Coat Weight': 0.5, 'Coat Tint': (1.0, 1.0, 1.0, 0.3)}),
     'coatGreen': entry('coat_green', {'Coat Weight': 0.5, 'Coat Tint': (1.0, 0.6, 1.0, 1.0)}),
     'sheenAlpha': entry('sheen_alpha', {'Sheen Weight': 0.5, 'Sheen Tint': (1.0, 1.0, 1.0, 0.3)}),
@@ -852,7 +856,8 @@ print('TFJSON' + json.dumps({
   assert.equal(data.filmAbove?.[0], 'contract.unsupported-input');
   assert.ok(data.filmAbove[1].includes('Thin Film Thickness') && data.filmAbove[1].includes('Thin Film IOR'), data.filmAbove[1]);
   assert.equal(data.specAlpha, null);
-  assert.ok(data.specRed?.[1].includes('Specular Tint'));
+  assert.equal(data.specRed, null);
+  assert.ok(Math.abs(data.specRedParams.specularTint[0] - 0.7) < 1e-6);
   // 权重打开本身就报；只改第 4 个分量的颜色不能出现在报错里，改了 RGB 的要出现
   for (const [key, input, listed] of [['coatAlpha', 'Coat Tint', false], ['coatGreen', 'Coat Tint', true], ['sheenAlpha', 'Sheen Tint', false], ['sheenBlue', 'Sheen Tint', true]]) {
     assert.equal(data[key]?.[0], 'contract.unsupported-input', key);
@@ -1312,5 +1317,125 @@ print('TSGGX' + json.dumps({
     assert.equal(data[k]?.[0], 'graph', `${k} 单次散射 GGX 应报不支持：${JSON.stringify(data[k])}`);
     assert.equal(data[k][1], 'contract.unsupported-input', k);
     assert.match(data[k][2], /distribution.*GGX/, k);
+  }
+});
+
+test('N2a 导出与拒收边界：Principled 透射/薄壁/IOR/SpecularTint、独立 Glass/Refraction BSDF 与显式拒收', { skip: SKIP, timeout: 60000 }, () => {
+  const code = `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(HERE)})
+import bpy, numpy as np, export_pack
+
+defaults = export_pack.principled_defaults()
+
+def try_entry(m):
+    try:
+        return ['ok', export_pack.material_entry(m, defaults)[0]]
+    except export_pack.GraphError as e:
+        return ['err', e.code, str(e)]
+
+def new_surf(name, node_cls):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    t = m.node_tree
+    out = next(n for n in t.nodes if n.type == 'OUTPUT_MATERIAL')
+    for n in list(t.nodes):
+        if n != out:
+            t.nodes.remove(n)
+    sh = t.nodes.new(node_cls)
+    t.links.new(sh.outputs[0], out.inputs['Surface'])
+    return m, t, sh
+
+out = {}
+# 1. Principled 透射 + 薄壁 + IOR + Specular Tint
+m, t, b = new_surf('p_thin', 'ShaderNodeBsdfPrincipled')
+b.inputs['IOR'].default_value = 1.65
+b.inputs['Transmission Weight'].default_value = 0.8
+b.inputs['Thin Wall'].default_value = True
+b.inputs['Specular Tint'].default_value = (0.8, 0.9, 1.0, 0.25)
+out['pThin'] = try_entry(m)
+
+# 2. Principled 透射权重 0 但 Thin Wall=True：门控关闭，不导出 thinWall 且不报错
+m, t, b = new_surf('p_thin_gated', 'ShaderNodeBsdfPrincipled')
+b.inputs['Thin Wall'].default_value = True
+out['pThinGated'] = try_entry(m)
+
+# 3. Principled Thin Wall 连线（透射开）→ 拒收
+m, t, b = new_surf('p_thin_link', 'ShaderNodeBsdfPrincipled')
+b.inputs['Transmission Weight'].default_value = 0.5
+cam = t.nodes.new('ShaderNodeCameraData')
+t.links.new(cam.outputs['View Distance'], b.inputs['Thin Wall'])
+out['pThinLink'] = try_entry(m)
+
+# 4. Glass BSDF MULTI_GGX / GGX / BECKMANN / 薄膜 > 0.1 / 节点图
+m, t, g = new_surf('glass_multi', 'ShaderNodeBsdfGlass')
+g.distribution = 'MULTI_GGX'
+g.inputs['Color'].default_value = (0.9, 0.95, 1.0, 1.0)
+g.inputs['Roughness'].default_value = 0.2
+g.inputs['IOR'].default_value = 1.52
+out['glassMulti'] = try_entry(m)
+
+m, t, g = new_surf('glass_ggx', 'ShaderNodeBsdfGlass')
+g.distribution = 'GGX'
+g.inputs['Thin Film Thickness'].default_value = float(np.float32(0.1))
+out['glassGgx'] = try_entry(m)
+
+m, t, g = new_surf('glass_beckmann', 'ShaderNodeBsdfGlass')
+g.distribution = 'BECKMANN'
+out['glassBeckmann'] = try_entry(m)
+
+m, t, g = new_surf('glass_film', 'ShaderNodeBsdfGlass')
+g.inputs['Thin Film Thickness'].default_value = 500.0
+out['glassFilm'] = try_entry(m)
+
+m, t, g = new_surf('glass_graph', 'ShaderNodeBsdfGlass')
+cam = t.nodes.new('ShaderNodeCameraData')
+t.links.new(cam.outputs['View Distance'], g.inputs['Roughness'])
+out['glassGraph'] = try_entry(m)
+
+# 5. Refraction BSDF：默认 BECKMANN 必须拒收，切到 GGX 正常导出
+m, t, rf = new_surf('refr_default', 'ShaderNodeBsdfRefraction')
+out['refrDefault'] = try_entry(m)
+
+m, t, rf = new_surf('refr_ggx', 'ShaderNodeBsdfRefraction')
+rf.distribution = 'GGX'
+rf.inputs['Color'].default_value = (0.85, 0.95, 1.0, 1.0)
+rf.inputs['Roughness'].default_value = 0.15
+rf.inputs['IOR'].default_value = 1.45
+out['refrGgx'] = try_entry(m)
+
+# 6. Mix Shader / Add Shader 显式拒收 contract.unsupported-input
+for key, cls in (('mixShader', 'ShaderNodeMixShader'), ('addShader', 'ShaderNodeAddShader')):
+    m, t, sh = new_surf(key, cls)
+    out[key] = try_entry(m)
+
+print('N2AJSON' + json.dumps(out, ensure_ascii=False))
+`;
+  const r = spawnSync(BLENDER, ['-b', '-noaudio', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const d = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('N2AJSON')).slice(7));
+  assert.equal(d.pThin[0], 'ok');
+  assert.equal(d.pThin[1].closure, 'surface');
+  assert.ok(Math.abs(d.pThin[1].params.ior - 1.65) < 1e-5);
+  assert.ok(Math.abs(d.pThin[1].params.transmissionWeight - 0.8) < 1e-5);
+  assert.equal(d.pThin[1].params.thinWall, true);
+  assert.ok(Math.abs(d.pThin[1].params.specularTint[0] - 0.8) < 1e-5);
+  assert.equal(d.pThinGated[0], 'ok');
+  assert.equal('thinWall' in d.pThinGated[1].params, false);
+  assert.equal(d.pThinLink[0], 'err');
+  assert.equal(d.pThinLink[1], 'contract.unsupported-input');
+  assert.equal(d.glassMulti[0], 'ok');
+  assert.equal(d.glassMulti[1].closure, 'glass');
+  assert.equal(d.glassMulti[1].params.distribution, 'multi_ggx');
+  assert.equal(d.glassGgx[0], 'ok');
+  assert.equal(d.glassGgx[1].params.distribution, 'ggx');
+  assert.equal(d.glassGraph[0], 'ok');
+  assert.ok(d.glassGraph[1].graph?.outputs?.roughness);
+  assert.equal(d.refrGgx[0], 'ok');
+  assert.equal(d.refrGgx[1].closure, 'refraction');
+  assert.equal(d.refrGgx[1].params.distribution, 'ggx');
+  for (const k of ['glassBeckmann', 'glassFilm', 'refrDefault', 'mixShader', 'addShader']) {
+    assert.equal(d[k][0], 'err', `${k} 应被拒收`);
+    assert.equal(d[k][1], 'contract.unsupported-input', `${k}: ${d[k]}`);
   }
 });
