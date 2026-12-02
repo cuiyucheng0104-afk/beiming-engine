@@ -16,14 +16,14 @@
 
 ---
 
-## 二、4K 成片校验清单与存储说明（遵守 D10 存储分层）
+## 二、4K 成片与网页预览下载（遵守 D10 存储分层）
 
-依据 [工业基线决定书 D10](../../decisions/2026-11-10-industrial-baseline.md)，大于 5 MiB 的二进制渲染产物永不提交进 Git；鉴于本案例使用了内部研究用三维车型商模与参考音乐素材（`rights.clearance: "internal"`），视频成片仅保存在团队内部归档，不向公开 GitHub Release 分发。仓库内维护完整的校验清单 [media-manifest.json](media-manifest.json) 与关键实机抽帧图集：
+依据 [工业基线决定书 D10](../../decisions/2026-11-10-industrial-baseline.md)，大于 5 MiB 的二进制渲染产物不直接提交进 Git，统一托管于本仓库 GitHub Release（[`gt3rs-v6-2026.12`](https://github.com/cuiyucheng0104-afk/beiming-engine/releases/tag/gt3rs-v6-2026.12)），并同步接入[北冥作品站](https://cuiyucheng0104-afk.github.io/beiming-engine/#works-webgl-3d)在线点播。仓库内维护校验清单 [media-manifest.json](media-manifest.json) 与关键实机抽帧图集：
 
-| 文件名 | 规格与用途 | 体积 | 归档状态与 SHA-256 |
+| 文件名 | 规格与用途 | 体积 | GitHub Release 下载与 SHA-256 |
 |---|---|---|---|
-| `gt3rs_60s_4k_v6_release.mp4` | 4K 10-bit HEVC (`hvc1`, `yuv420p10le`, `113.76 Mbps`, AAC `48 kHz 316k`)，原画质发行版 | `815.97 MiB` (`855,609,362 B`) | 内部归档 · `606da76536af0ddefb547b490f7a95a1d6bb9bc2ccdb6593c2c1e2e24e3165b6` |
-| `gt3rs_60s_1080p_v6_web.mp4` | 1080p 8-bit H.264 (`yuv420p`, `faststart`, AAC `192k`)，快速流式审片版 | `24.77 MiB` (`25,977,514 B`) | 内部归档 · `4f52d64ec62d1ae6f4ca6e514b58f965eaca5e4338c991b6754f2080b28bbd16` |
+| `gt3rs_60s_4k_v6_release.mp4` | 4K 10-bit HEVC (`hvc1`, `yuv420p10le`, `113.76 Mbps`, AAC `48 kHz 316k`)，原画质发行版 | `815.97 MiB` (`855,609,362 B`) | [下载 4K 原片](https://github.com/cuiyucheng0104-afk/beiming-engine/releases/download/gt3rs-v6-2026.12/gt3rs_60s_4k_v6_release.mp4) · `606da76536af0ddefb547b490f7a95a1d6bb9bc2ccdb6593c2c1e2e24e3165b6` |
+| `gt3rs-provoke-v6-preview.mp4` | 1080p 8-bit H.264 (`yuv420p`, `faststart`, AAC `192k`)，作品站与浏览器流式预览版 | `24.77 MiB` (`25,977,514 B`) | [在线观看 / 下载 1080p](https://github.com/cuiyucheng0104-afk/beiming-engine/releases/download/gt3rs-v6-2026.12/gt3rs-provoke-v6-preview.mp4) · `4f52d64ec62d1ae6f4ca6e514b58f965eaca5e4338c991b6754f2080b28bbd16` |
 
 ---
 
