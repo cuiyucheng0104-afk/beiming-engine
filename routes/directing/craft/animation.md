@@ -575,13 +575,13 @@ AAC 编码本身会带来固定的小延迟：《见龙》的互相关核对全�
 - **路径缩写**：`$甲` = `cases/vendor/lemo-opuscar`（风格库甲，固定提交 `bebbbe1a`，MIT，LemoLab）；`$乙` = `cases/vendor/sy-style-100`（风格库乙，固定提交 `e41dee31`，MIT，肖雄 XIAOXIONG）；`<研究工作区>` = 研究期的临时目录，未入库（说明见 [README](README.md) §8）。快照只读，许可与署名不得删改（`AGENTS.md:51,56`；`THIRD-PARTY.md:32-38`）。
 
 - 本章引用的 `cases/source/*` 文件是本仓库归档的历史作品，但不都是原创：catalog 只给与上游逐字相同的文件打 `upstream` 标记，没有标记不等于原创（`cases/NOTICES.md` 第 2 条）。已核对到的上游来源：`style-62-archive-lighttable` 改编自风格库甲 archive-lighttable 的示例片，`film.js` 579 行里 166 行与上游 `demo/film.js` 逐字相同；`style-34-silent-film` 的 `timeline.js` 有 7 行、`film.js` 有 33 行与上游示例相同，手摇采样来自上游 `styles/silent-film/STYLE.md:39-40`；《追帽子》的 `engine/` 子目录来自第三方，本章没有引用它；`style-25` 的过冲关键帧表通过上游 `core/lib.js` 实现（见下）。全部来源见 [../SOURCES.md §3](../SOURCES.md)。这些案例状态均为 historical-render，《北冥九分钟》为 rejected，用法见篇首。
-- 第三方风格库 lemo-opuscar（固定提交 `bebbbe1aa92a3cb4bb6f83500e61b23a17d1aa00`，MIT，Copyright (c) 2026 LemoLab；`cases/vendor/lemo-opuscar/LICENSE`、`cases/licenses/LemoLab-MIT.txt`、`THIRD-PARTY.md:10`）的导演与技术文档里有本章沿用的做法：
+- 第三方风格库 lemo-opuscar（固定提交 `bebbbe1aa92a3cb4bb6f83500e61b23a17d1aa00`，MIT，Copyright (c) 2026 LemoLab；`cases/vendor/lemo-opuscar/LICENSE`、`docs/rights/third-party-notices/LemoLab-MIT.txt`、`THIRD-PARTY.md:10`）的导演与技术文档里有本章沿用的做法：
   - `cases/vendor/lemo-opuscar/TECHNIQUE.md:67`：人物可以一拍二，但镜头和光每帧平滑，并指出步进的镜头会被观众读成卡顿；
   - `TECHNIQUE.md` 第 3 节（:84-93）：一份时间线驱动画面、配乐、混音、字幕和核对，事件写成（段，拍），用核对脚本对到 0 ms；
   - `DIRECTOR.md` 第 7 节（:75-85）：先写拍点表再做动画、快慢交替、不要每拍都切、字幕与卡片的最短停留；第 9 节（:94-102）：预备—动作—跟随、姿态用关键帧与缓动混合而不在 `if` 里硬切、手持物在两掌之间；
   - `core/lib.js:9` 的 back 缓动与 `:17-18` 的单调三次插值——《Lumen》（style-25）的过冲与关键帧表即通过它们实现；北冥自有 `engine/core/math.js:33-55` 有同类单调插值；
   - 《见龙》用到的阅读时长检查工具也来自该库（`cases/source/ppt-jianlong/jianlong/ARCH.md:139`）。
-- 第三方风格库 sy-style-100（固定提交 `e41dee31a5c05dffa12b2f241378e648d2a22df6`，MIT，`cases/vendor/sy-style-100/LICENSE`、`cases/licenses/XIAOXIONG-MIT.txt`、`THIRD-PARTY.md:9`）：本章没有引用其具体内容。
+- 第三方风格库 sy-style-100（固定提交 `e41dee31a5c05dffa12b2f241378e648d2a22df6`，MIT，`cases/vendor/sy-style-100/LICENSE`、`docs/rights/third-party-notices/XIAOXIONG-MIT.txt`、`THIRD-PARTY.md:9`）：本章没有引用其具体内容。
 - 两套快照不就地修改，许可证与署名不得删改（`AGENTS.md:51,56`）。
 
 ---

@@ -1,0 +1,511 @@
+// 夜间重建串行流水线编排、结构化 Markdown/JSON 报告与看板可控栏数据映射（tools/nightly/report.mjs）。
+// 严禁在公开报告字段、阶段摘要、错误信息或看板输入中泄露本机绝对路径、用户名或裸 SHA-256 哈希；
+// 5 个串行阶段的阻断属性由代码内固定定义，严禁外部 JSON 覆写或重复阶段 ID 覆盖失败态。
+import path from 'node:path';
+
+export const SERIAL_PIPELINE_STAGES = Object.freeze([
+  Object.freeze({ id: 'integration-tests', label: '全量集成测试', order: 1, blocking: true, defaultCommand: 'node tools/run-tests.mjs --json' }),
+  Object.freeze({ id: 'mini-exam', label: '小卷', order: 2, blocking: true, defaultCommand: 'node beiming/bench/exam.mjs --json' }),
+  Object.freeze({ id: 'final-render', label: '终渲', order: 3, blocking: true, defaultCommand: 'node tools/nightly/rebuild.mjs --probe-only' }),
+  Object.freeze({ id: 'published-rebuild', label: '已发布作品重建/容差校验', order: 4, blocking: true, defaultCommand: 'node tools/nightly/rebuild.mjs' }),
+  Object.freeze({ id: 'lab-status', label: '实验室状态汇总', order: 5, blocking: true, defaultCommand: 'built-in:lab-status' }),
+]);
+
+const STAGE_DEF_BY_ID = new Map(SERIAL_PIPELINE_STAGES.map((s) => [s.id, s]));
+const ALLOWED_STATUSES = new Set(['pass', 'fail', 'error', 'skipped', 'not-run']);
+const isPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const round = (v, digits = 6) => Math.round(v * 10 ** digits) / 10 ** digits;
+
+const LOCAL_PATH_RE = /(?:file:\/\/[^\s"'`<>()[\]{}，。；：、]+|(?<![a-z0-9])[a-z]:[\\/][^\s"'`<>()[\]{}，。；：、]*|\\\\[^\\/\s]+[\\/][^\s"'`<>()[\]{}，。；：、]+|~[\\/][^\s"'`<>()[\]{}，。；：、]*|(?<![\p{L}\p{N}_.:/-])\/(?:Users|home|srv|tmp|var|private|etc|opt|data|Volumes|mnt|root|usr|proc|dev|bin|sbin|lib|Library|System|Applications)(?:\/[^\s"'`<>()[\]{}，。；：、]*)?|(?<![\p{L}\p{N}_.:/-])\/[A-Za-z0-9._-]+(?:\/[^\s"'`<>()[\]{}，。；：、]+)+)/giu;
+
+/** 轻量词法扫描：拦截同一 JSON 对象内的重复键（供 --stage-results 在 JSON.parse 前调用）。 */
+export function hasDuplicateJsonKeys(raw) {
+  if (typeof raw !== 'string') return false;
+  const open = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw.charCodeAt(i);
+    if (ch === 123 || ch === 91) open.push(ch === 123 ? new Set() : null);
+    else if (ch === 125 || ch === 93) open.pop();
+    else if (ch === 34) {
+      const start = i;
+      for (i += 1; i < raw.length && raw.charCodeAt(i) !== 34; i += 1) {
+        if (raw.charCodeAt(i) === 92) i += 1;
+      }
+      let next = i + 1;
+      while (next < raw.length && raw.charCodeAt(next) <= 32) next += 1;
+      if (raw.charCodeAt(next) === 58 && open.at(-1)) {
+        const key = JSON.parse(raw.slice(start, i + 1));
+        if (open.at(-1).has(key)) return true;
+        open.at(-1).add(key);
+        i = next;
+      }
+    }
+  }
+  return false;
+}
+
+/** 统一脱敏文本中的任意 POSIX 绝对路径（系统根目录、数据挂载目录与家目录等）、Windows 盘符、UNC、file://、~/（保留 https:// 与仓库相对路径）。 */
+export function redactLocalPaths(value) {
+  if (typeof value !== 'string' || !value) return '';
+  return value.replace(LOCAL_PATH_RE, '<路径已隐去>');
+}
+
+/** 在 JSON 输出边界递归脱敏报告对象中的全部字符串（避免浏览器错误、作品明细或阶段摘要带出任意本机绝对路径）。 */
+export function redactObjectLocalPaths(value, memo = new WeakMap()) {
+  if (typeof value === 'string') return redactLocalPaths(value);
+  if (value === null || typeof value !== 'object') return value;
+  if (memo.has(value)) return memo.get(value);
+  if (Array.isArray(value)) {
+    const arr = [];
+    memo.set(value, arr);
+    for (const item of value) arr.push(redactObjectLocalPaths(item, memo));
+    return arr;
+  }
+  const out = {};
+  memo.set(value, out);
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = redactObjectLocalPaths(v, memo);
+  }
+  return out;
+}
+
+/** 将文件路径归一化为公开安全的仓库相对 POSIX 路径，杜绝本机绝对路径进入报告或看板。 */
+export function sanitizePublicPath(filePath, repoRoot) {
+  if (typeof filePath !== 'string' || !filePath.trim()) return 'out/nightly-rebuild/report.json';
+  const normalized = filePath.replace(/\\/g, '/');
+  if (repoRoot) {
+    const rel = path.relative(repoRoot, filePath).replace(/\\/g, '/');
+    if (rel && !rel.startsWith('..') && !rel.startsWith('/') && !path.isAbsolute(rel) && !/^[a-zA-Z]:\//.test(rel)) {
+      return rel;
+    }
+  }
+  if (
+    !path.isAbsolute(filePath)
+    && !normalized.startsWith('/')
+    && !normalized.startsWith('~')
+    && !/^[a-zA-Z0-9+.-]+:/i.test(normalized)
+    && !normalized.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')
+  ) {
+    return normalized;
+  }
+  const base = path.posix.basename(normalized);
+  return base && base !== '.' && base !== '..' ? base : 'report.json';
+}
+
+/** 解析上游传入的串行阶段结果（拒绝重复阶段 ID、拒绝覆写固定 blocking 属性、脱敏摘要与错误路径）。 */
+export function normalizeExternalStageResults(raw) {
+  if (raw === undefined || raw === null) return new Map();
+  const map = new Map();
+  let entries = [];
+  if (Array.isArray(raw)) {
+    entries = raw;
+  } else if (isPlainObj(raw) && Array.isArray(raw.stages)) {
+    entries = raw.stages;
+  } else if (isPlainObj(raw)) {
+    entries = Object.entries(raw).map(([id, val]) => {
+      if (typeof val === 'boolean') return { id, ok: val };
+      if (isPlainObj(val)) return { id, ...val };
+      throw Object.assign(
+        new TypeError(`阶段 ${id} 的取值必须是布尔值或结果对象，收到 ${typeof val}（禁止将字符串强转为布尔值）`),
+        { code: 'usage.invalid-stage-results', exitCode: 2 },
+      );
+    });
+  } else {
+    throw Object.assign(new TypeError('stageResults 必须是数组、含 stages 的对象或按阶段 id 索引的对象'), {
+      code: 'usage.invalid-stage-results',
+      exitCode: 2,
+    });
+  }
+
+  for (const item of entries) {
+    if (!isPlainObj(item) || typeof item.id !== 'string' || !STAGE_DEF_BY_ID.has(item.id)) {
+      throw Object.assign(new RangeError(`未知流水线阶段 id：${String(item?.id)}`), {
+        code: 'usage.invalid-stage-results',
+        exitCode: 2,
+      });
+    }
+    if (map.has(item.id)) {
+      throw Object.assign(new RangeError(`流水线阶段 ${item.id} 重复出现（禁止后项覆盖前项状态）`), {
+        code: 'usage.duplicate-stage-id',
+        exitCode: 2,
+      });
+    }
+    const def = STAGE_DEF_BY_ID.get(item.id);
+    if (item.blocking !== undefined && item.blocking !== def.blocking) {
+      throw Object.assign(
+        new RangeError(`阶段 ${item.id} 的阻断属性由代码固定为 ${def.blocking}，禁止外部输入覆写为 ${String(item.blocking)}`),
+        { code: 'usage.stage-blocking-override', exitCode: 2 },
+      );
+    }
+    if (typeof item.status !== 'string' && typeof item.ok !== 'boolean') {
+      throw Object.assign(
+        new TypeError(`阶段 ${item.id} 必须提供布尔值 ok 或合法 status 字段`),
+        { code: 'usage.invalid-stage-results', exitCode: 2 },
+      );
+    }
+    const status = typeof item.status === 'string'
+      ? item.status
+      : item.ok === true
+        ? 'pass'
+        : 'fail';
+    if (!ALLOWED_STATUSES.has(status)) {
+      throw Object.assign(new RangeError(`阶段 ${item.id} 的状态非法：${status}`), {
+        code: 'usage.invalid-stage-results',
+        exitCode: 2,
+      });
+    }
+    const ok = status === 'pass' ? true : (status === 'fail' || status === 'error') ? false : null;
+    if (typeof item.ok === 'boolean' && ok !== null && item.ok !== ok) {
+      throw Object.assign(new RangeError(`阶段 ${item.id} 的 ok(${item.ok}) 与 status(${status}) 矛盾`), {
+        code: 'usage.invalid-stage-results',
+        exitCode: 2,
+      });
+    }
+    const wallMs = typeof item.wallMs === 'number' && Number.isFinite(item.wallMs) && item.wallMs >= 0 ? Math.round(item.wallMs) : 0;
+    const safeSummary = redactLocalPaths(typeof item.summary === 'string' ? item.summary : '');
+    const safeCommand = typeof item.command === 'string' ? redactLocalPaths(item.command) : undefined;
+    map.set(item.id, {
+      id: item.id,
+      status,
+      ok,
+      wallMs,
+      blocking: def.blocking,
+      summary: safeSummary,
+      command: safeCommand,
+      error: isPlainObj(item.error)
+        ? { code: String(item.error.code ?? `stage.${item.id}.failed`), message: redactLocalPaths(String(item.error.message ?? '阶段失败')) }
+        : ok === false
+          ? { code: `stage.${item.id}.failed`, message: safeSummary || `阶段 ${item.id} 未通过` }
+          : null,
+    });
+  }
+  return map;
+}
+
+/** 组装 5 阶段串行夜间流水线报告（阻断属性写死于阶段定义；strictCompleteness=true 时缺项与 skipped 也判阻断红灯）。 */
+export function buildSerialPipelineReport({
+  externalStages = new Map(),
+  executedStages = new Map(),
+  strictCompleteness = false,
+} = {}) {
+  const stages = SERIAL_PIPELINE_STAGES.map((def) => {
+    const entry = executedStages.get(def.id) ?? externalStages.get(def.id) ?? null;
+    if (!entry) {
+      const missingErr = strictCompleteness && def.blocking
+        ? { code: `stage.${def.id}.missing`, message: `完整流水线模式缺少阻断阶段「${def.label}」的真实执行结果` }
+        : null;
+      return {
+        id: def.id,
+        label: def.label,
+        order: def.order,
+        blocking: def.blocking,
+        status: 'not-run',
+        ok: strictCompleteness && def.blocking ? false : null,
+        wallMs: 0,
+        command: def.defaultCommand,
+        summary: strictCompleteness && def.blocking
+          ? '完整流水线模式缺少该阻断阶段结果（禁止缺项放行）'
+          : '本轮未直接执行（可由上游作业结果注入或启用 --run-pipeline 串行执行）',
+        error: missingErr,
+      };
+    }
+    const status = entry.status ?? (entry.ok === true ? 'pass' : entry.ok === false ? 'fail' : 'not-run');
+    const isIncompleteInStrict = strictCompleteness && def.blocking && (status === 'not-run' || status === 'skipped');
+    const ok = status === 'pass'
+      ? true
+      : (status === 'fail' || status === 'error' || isIncompleteInStrict)
+        ? false
+        : null;
+    const safeSummary = redactLocalPaths(entry.summary ?? '');
+    const safeError = entry.error
+      ? { code: String(entry.error.code ?? `stage.${def.id}.failed`), message: redactLocalPaths(String(entry.error.message ?? `${def.label}未通过`)) }
+      : isIncompleteInStrict
+        ? { code: `stage.${def.id}.${status}`, message: `完整流水线模式禁止阻断阶段「${def.label}」处于 ${status} 状态` }
+        : ok === false
+          ? { code: `stage.${def.id}.failed`, message: safeSummary || `${def.label}未通过` }
+          : null;
+    return {
+      id: def.id,
+      label: def.label,
+      order: def.order,
+      blocking: def.blocking,
+      status,
+      ok,
+      wallMs: typeof entry.wallMs === 'number' && Number.isFinite(entry.wallMs) && entry.wallMs >= 0 ? Math.round(entry.wallMs) : 0,
+      command: redactLocalPaths(entry.command ?? def.defaultCommand),
+      summary: safeSummary,
+      error: safeError,
+    };
+  });
+
+  const blockingFailedStages = stages.filter((s) => s.blocking && (
+    s.ok === false
+    || s.status === 'fail'
+    || s.status === 'error'
+    || (strictCompleteness && s.status !== 'pass')
+  ));
+  const totalWallMs = stages.reduce((sum, s) => sum + s.wallMs, 0);
+
+  return {
+    mode: 'serial',
+    strictCompleteness: Boolean(strictCompleteness),
+    ok: blockingFailedStages.length === 0,
+    totalWallMs,
+    executedCount: stages.filter((s) => s.status !== 'not-run').length,
+    passedCount: stages.filter((s) => s.status === 'pass').length,
+    failedCount: blockingFailedStages.length,
+    blockingFailedIds: blockingFailedStages.map((s) => s.id),
+    stages,
+  };
+}
+
+/** 汇总所有阻断级红灯告警（统一脱敏本机路径，用于报告置顶展示与非零退出判定）。 */
+export function collectBlockingAlerts({ pipeline, probe, published, budget, topError } = {}) {
+  const alerts = [];
+  const seen = new Set();
+  const push = (source, code, message) => {
+    const cleanMsg = redactLocalPaths(String(message ?? ''));
+    const key = `${source}|${code}|${cleanMsg}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    alerts.push({ severity: 'blocking', source, code, message: cleanMsg });
+  };
+
+  if (topError) {
+    push('nightly-rebuild', topError.code ?? 'nightly.error', topError.message ?? '夜间重建失败');
+  }
+
+  for (const stage of pipeline?.stages ?? []) {
+    if (stage.blocking && (stage.ok === false || stage.status === 'fail' || stage.status === 'error')) {
+      push(`stage:${stage.id}`, stage.error?.code ?? `stage.${stage.id}.failed`, `${stage.label}红灯：${stage.error?.message ?? (stage.summary || '未通过')}`);
+    }
+  }
+
+  if (probe && probe.ok === false) {
+    push(
+      'final-render',
+      probe.error?.code ?? 'rebuild.failed',
+      probe.error?.message ?? `加锁探针重建未通过（${probe.filmId ?? 'probe'}）`,
+    );
+  }
+
+  if (published && published.ok === false) {
+    for (const work of published.works ?? []) {
+      if (!work.ok) {
+        push(`published:${work.workId}`, work.error?.code ?? 'nightly.published-work-failed', work.error?.message ?? `已发布作品 ${work.workId} 未通过`);
+      }
+    }
+    if ((published.works ?? []).every((w) => w.ok) && published.error) {
+      push('published-rebuild', published.error.code ?? 'nightly.published-works-failed', published.error.message);
+    }
+  }
+
+  if (budget && (budget.withinBudget === false || budget.deadlineExceeded === true)) {
+    push(
+      'budget',
+      budget.deadlineExceeded ? 'nightly.budget-deadline-exceeded' : 'nightly.budget-exceeded',
+      budget.deadlineExceeded
+        ? `夜间重建触达预算截止时间并提前中止落盘（耗时 ${budget.actualWallSec} 秒 / 上限 ${budget.maxWallSec} 秒）`
+        : `夜间总耗时 ${budget.actualWallSec} 秒超出上限 ${budget.maxWallSec} 秒（占比 ${(budget.actualUtilizationRatio * 100).toFixed(2)}%）`,
+    );
+  }
+
+  return alerts;
+}
+
+/**
+ * 组装可供 beiming/bench/board.mjs 直接消费的看板可控栏数据（--extra 或 --nightly-report）。
+ * 100% 公开安全（无本机绝对路径、无裸哈希），并严格保持与 buildBoard 的 rebuild / nightlyRebuild 口径一致。
+ */
+export function buildBoardControllabilityPayload({
+  ok,
+  date,
+  recordedAt,
+  reportPath,
+  probe = null,
+  published = null,
+  budget = null,
+  wallMs = 0,
+} = {}) {
+  const safeWallMs = typeof wallMs === 'number' && Number.isFinite(wallMs) && wallMs >= 0 ? Math.round(wallMs) : 0;
+  const maxWallSec = budget?.maxWallSec ?? 7200;
+  const utilizationRatio = round(safeWallMs / (maxWallSec * 1000), 6);
+  const deadlineTriggered = Boolean(budget?.deadlineExceeded);
+  const withinBudget = !deadlineTriggered && safeWallMs <= maxWallSec * 1000;
+
+  const totalWorks = published?.counts?.registeredTotal ?? 0;
+  const coveredWorks = published?.schedule?.selectedWorks ? [...published.schedule.selectedWorks] : [];
+  const nextDayWorks = published?.schedule?.nextDayWorks ? [...published.schedule.nextDayWorks] : [];
+  const passedWorks = published?.counts?.passedTotal ?? 0;
+  const splitHalfActive = Boolean(published?.schedule?.splitHalfActive);
+  const rawPolicy = published?.schedule?.policyMode ?? 'alternate-half-nightly';
+  const policyMode = ['alternate-half-nightly', 'full-nightly'].includes(rawPolicy) ? rawPolicy : 'alternate-half-nightly';
+  const coverageMode = published?.schedule?.coverageMode
+    ?? (splitHalfActive ? 'split-half' : (totalWorks > 0 && coveredWorks.length < totalWorks ? 'subset' : 'full'));
+
+  const probeOk = probe ? Boolean(probe.ok) : null;
+  const pubHash = published?.hashStatus ?? 'not-run';
+  let hashStatus = 'not-run';
+  if (probeOk === false || pubHash === 'fail') hashStatus = 'fail';
+  else if (probeOk === true || pubHash === 'pass') hashStatus = 'pass';
+
+  const toleranceStatus = published?.toleranceStatus ?? 'not-run';
+
+  const exactItems = [];
+  if (probeOk !== null) exactItems.push({ pass: probeOk });
+  for (const w of published?.works ?? []) {
+    const exactOk = Boolean(w.missingFrames?.length === 0 && w.mismatchedFrames?.length === 0 && w.sameMachine2xOk !== false && w.envCheck?.ok);
+    exactItems.push({ pass: exactOk });
+  }
+  const toleranceItems = (published?.works ?? [])
+    .filter((w) => w.toleranceGate?.applicable)
+    .map((w) => ({ pass: Boolean(w.toleranceGate.ok) }));
+  const nightlyLegacyItems = (published?.works ?? []).map((w) => ({ pass: Boolean(w.ok) }));
+
+  const rebuild = {};
+  if (exactItems.length > 0) {
+    rebuild.exact = { passed: exactItems.filter((x) => x.pass).length, total: exactItems.length };
+  }
+  if (toleranceItems.length > 0) {
+    rebuild.tolerance = { passed: toleranceItems.filter((x) => x.pass).length, total: toleranceItems.length };
+  }
+  if (nightlyLegacyItems.length > 0) {
+    rebuild.nightlyLegacy = { passed: nightlyLegacyItems.filter((x) => x.pass).length, total: nightlyLegacyItems.length };
+  }
+
+  return {
+    ...(Object.keys(rebuild).length > 0 ? { rebuild } : {}),
+    nightlyRebuild: {
+      ok: Boolean(ok),
+      date,
+      recordedAt,
+      reportPath: sanitizePublicPath(reportPath),
+      coverage: {
+        mode: coverageMode,
+        totalWorks,
+        coveredWorks,
+        nextDayWorks,
+        passedWorks,
+        splitHalfActive,
+        policyMode,
+      },
+      hashStatus,
+      toleranceStatus,
+      wallMs: safeWallMs,
+      budgetMaxWallSec: maxWallSec,
+      budgetUtilizationRatio: utilizationRatio,
+      withinBudget,
+      deadlineTriggered,
+    },
+  };
+}
+
+const fmtSec = (ms) => `${(ms / 1000).toFixed(2)}s`;
+const fmtPct = (ratio) => (typeof ratio === 'number' && Number.isFinite(ratio) ? `${(ratio * 100).toFixed(2)}%` : '—');
+const statusBadge = (status) => ({
+  pass: '通过 (pass)',
+  fail: '红灯 (fail)',
+  error: '出错 (error)',
+  skipped: '跳过 (skipped)',
+  'not-run': '未执行 (not-run)',
+}[status] ?? String(status));
+
+/** 渲染每日夜间重建 Markdown 摘要报告（全量本机路径脱敏 + 阻断告警置顶 + 串行阶段清单 + 预算轮跑策略 + 作品明细 + 看板可控栏字段）。 */
+export function renderNightlyMarkdownReport(report) {
+  const lines = [];
+  const overallLabel = report.ok ? '通过（GREEN）' : `红灯阻断（RED，exit ${report.exitCode}）`;
+
+  lines.push(`# 北冥每日夜间重建报告（${report.date ?? report.createdAt?.slice(0, 10) ?? '未知日期'}）`);
+  lines.push('');
+
+  if (Array.isArray(report.alerts) && report.alerts.length > 0) {
+    lines.push('> [!CAUTION]');
+    lines.push(`> **阻断告警（共 ${report.alerts.length} 项）—— 本轮夜间流水线红灯（exit ${report.exitCode}）**`);
+    lines.push('');
+    for (const alert of report.alerts) {
+      lines.push(`- **[${alert.source}]** \`${alert.code}\`：${redactLocalPaths(alert.message)}`);
+    }
+    lines.push('');
+  }
+
+  lines.push('## 总览');
+  lines.push('');
+  lines.push('| 字段 | 值 |');
+  lines.push('| --- | --- |');
+  lines.push(`| 总结论 | ${overallLabel} |`);
+  lines.push(`| 运行模式 | \`${report.mode ?? 'legacy-probe'}\` |`);
+  lines.push(`| 报告日期 / 时间戳 | ${report.date ?? '—'} / ${report.createdAt ?? '—'} |`);
+  lines.push(`| 运行后端口径 | ${report.published?.backendProfile ?? report.labStatus?.backendProfile ?? 'mac-metal'} |`);
+  lines.push(`| 总墙钟耗时 | ${fmtSec(report.wallMs ?? 0)}（${report.wallMs ?? 0} ms） |`);
+  if (report.budget) {
+    lines.push(`| 预算上限与占比 | ${report.budget.maxWallSec}s（${(report.budget.maxWallSec / 3600).toFixed(1)}h），实测占比 ${fmtPct(report.budget.actualUtilizationRatio)}，预算内：${report.budget.withinBudget ? '是' : '否'} |`);
+  }
+  lines.push(`| 报告路径 | \`${report.boardControllability?.nightlyRebuild?.reportPath ?? 'out/nightly-rebuild/report.json'}\` |`);
+  lines.push('');
+
+  if (report.pipeline?.stages?.length) {
+    lines.push('## 串行流水线阶段清单');
+    lines.push('');
+    lines.push('| 顺序 | 阶段 | 阻断项 | 状态 | 耗时 | 摘要 |');
+    lines.push('| --- | --- | --- | --- | --- | --- |');
+    for (const st of report.pipeline.stages) {
+      const summary = redactLocalPaths(String(st.summary || st.error?.message || '—')).replace(/\|/g, '\\|');
+      lines.push(`| ${st.order} | ${st.label} (\`${st.id}\`) | ${st.blocking ? '是' : '否'} | ${statusBadge(st.status)} | ${fmtSec(st.wallMs)} | ${summary} |`);
+    }
+    lines.push('');
+  }
+
+  if (report.budget) {
+    const b = report.budget;
+    lines.push('## 夜间预算与 2 小时轮跑一半策略');
+    lines.push('');
+    lines.push('| 项 | 取值 |');
+    lines.push('| --- | --- |');
+    lines.push(`| 预算上限 | ${b.maxWallSec} 秒（触发阈值 ${b.triggerAboveSec} 秒） |`);
+    lines.push(`| 轮跑策略 | \`${b.policyMode}\`（当前${b.splitHalfActive ? `已启用，原因：${b.splitHalfReason}` : `未触发，原因：${b.splitHalfReason}`}） |`);
+    lines.push(`| 当日日期与奇偶 | ${b.date}（${b.dayParity === 'even' ? '偶数日' : b.dayParity === 'odd' ? '奇数日' : '—'}） |`);
+    lines.push(`| 全量预估耗时 / 占比 | ${b.estimatedFullWallSec} 秒 / ${fmtPct(b.estimatedUtilizationRatio)} |`);
+    if (b.previousActualWallSec != null) {
+      lines.push(`| 上次实测耗时 | ${b.previousActualWallSec} 秒（来源：${b.previousReportSource ?? '历史记录'}） |`);
+    }
+    lines.push(`| 实测耗时 / 占比 | ${b.actualWallSec} 秒 / ${fmtPct(b.actualUtilizationRatio)} |`);
+    lines.push(`| 本晚覆盖集 | ${b.selectedWorks?.length ? b.selectedWorks.map((w) => `\`${w}\``).join('、') : '无'} |`);
+    lines.push(`| 次日待跑集 | ${b.nextDayWorks?.length ? b.nextDayWorks.map((w) => `\`${w}\``).join('、') : '无（本晚已全量覆盖）'} |`);
+    lines.push('');
+  }
+
+  if (report.published?.works?.length) {
+    lines.push('## 已发布作品重建与跨后端容差明细');
+    lines.push('');
+    lines.push('| 作品 | 模式 | 后端口径 | 关键帧逐字节匹配 | 同机 2 遍 | 标定跨后端容差门 | 最低 PSNR / SSIM / >5 级占比 | 耗时 | 结论 |');
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+    for (const w of report.published.works) {
+      const tol = w.toleranceGate;
+      const tolText = !tol?.applicable
+        ? '不适用（同后端逐字节）'
+        : tol.ok
+          ? `通过（${tol.mode}）`
+          : `红灯（${redactLocalPaths(tol.reasons?.join('；') || '超容差')}）`;
+      const metricsText = tol?.summary
+        ? `${tol.summary.minPsnr ?? '∞'} dB / ${tol.summary.minSsim ?? '—'} / ${tol.summary.maxFracAbove5 != null ? fmtPct(tol.summary.maxFracAbove5) : '—'}`
+        : '—';
+      const exact2xText = w.sameMachine2xOk === null ? '单遍基线核对' : w.sameMachine2xOk ? '一致' : '漂移';
+      lines.push(`| \`${w.workId}\` | ${w.mode} | ${w.backendProfile} | ${w.matchedKeyframes}/${w.keyframeCount} | ${exact2xText} | ${tolText.replace(/\|/g, '\\|')} | ${metricsText} | ${fmtSec(w.wallMs)} | ${w.ok ? '通过' : '红灯'} |`);
+    }
+    lines.push('');
+  }
+
+  lines.push('## 加锁探针终渲与看板可控栏接入');
+  lines.push('');
+  lines.push(`- 探针样片 \`${report.filmId ?? 'skeleton-calib'}\`：逐位一致帧 ${report.identicalFrames ?? 0}/${report.totalFrames ?? 0}，锁校验 \`${report.lockCheck ?? '—'}\`，失配交付件 ${report.mismatchedDeliverables?.length ?? 0}。`);
+  if (report.controllabilityRow) {
+    lines.push(`- 可控栏行（\`controllability-row/0.1\`）：\`overallPass=${report.controllabilityRow.overallPass}\`，\`legacyNightlyPass=${String(report.controllabilityRow.legacyNightlyPass)}\`。`);
+  }
+  if (report.boardControllability?.nightlyRebuild) {
+    const nr = report.boardControllability.nightlyRebuild;
+    lines.push(`- 看板可控栏字段：\`ok=${nr.ok}\`，覆盖 ${nr.coverage.passedWorks}/${nr.coverage.coveredWorks.length}（全量 ${nr.coverage.totalWorks} 部），哈希 \`${nr.hashStatus}\`，容差 \`${nr.toleranceStatus}\`，总耗时 ${fmtSec(nr.wallMs)}（预算占比 ${fmtPct(nr.budgetUtilizationRatio)}）。`);
+  }
+  lines.push('');
+
+  return `${lines.join('\n')}`;
+}

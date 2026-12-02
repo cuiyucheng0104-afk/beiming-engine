@@ -27,6 +27,51 @@
 
 本机案例中137处逐字相同的上游代码引用这份快照，恢复案例时还原原有路径，不再保存第二份相同源码。其余差异版本仍独立保留。
 
+## 外部源码包挂载（`BEIMING_VENDOR_ROOT` / `--vendor-root`）
+
+当第三方风格库源码包需要挂载在仓库外部只读目录（例如共享盘、本地镜像或后续拆仓后的外部源码包目录）时，`tools/c-runtime.mjs`、`tools/c-styles.mjs` 与 `tools/casebook.py` 均支持按以下优先级解析源码包根目录：
+
+1. **显式 CLI 参数**：`--vendor-root <目录>`（优先级最高）
+2. **环境变量**：`BEIMING_VENDOR_ROOT`
+3. **默认回落**：仓库内 `cases/vendor`
+
+外部挂载目录内需包含 `lemo-opuscar/` 与 `sy-style-100/`（与 `cases/vendor/lock.json` 登记的提交一致；挂载目录本身保持只读，不向其中写入运行时或生成物）。
+
+```bash
+export BEIMING_VENDOR_ROOT="<外部源码包目录>"
+node tools/c-styles.mjs --check
+node tools/c-runtime.mjs setup --dry-run
+node tools/c-runtime.mjs sy 18-ink
+node tools/env/py.mjs tools/casebook.py check
+```
+
+```powershell
+$env:BEIMING_VENDOR_ROOT = '<外部源码包目录>'
+node tools/c-styles.mjs --check
+node tools/c-runtime.mjs setup --dry-run
+node tools/c-runtime.mjs sy 18-ink
+node tools/env/py.mjs tools/casebook.py check
+```
+
+也可在单次调用时通过 `--vendor-root <目录>` 临时指定（覆盖 `BEIMING_VENDOR_ROOT`）：
+
+```bash
+node tools/c-runtime.mjs setup --vendor-root "<外部源码包目录>" --dry-run
+node tools/c-styles.mjs --check --vendor-root "<外部源码包目录>"
+node tools/env/py.mjs tools/casebook.py check --vendor-root "<外部源码包目录>"
+```
+
+### 锁文件校验与错误码
+
+- **可信锁锚定**：权威锁始终锚定仓库内 `cases/vendor/lock.json`，逐文件核对挂载快照的相对路径、禁止包内符号链接、文件大小与 SHA256；仓内锁文件缺失时直接报退出码 **3**，不回落信任外部挂载目录自带的 `lock.json`。若外部挂载目录同时存在 `lock.json`，工具会先核对其结构、提交与完整清单与仓内可信锁完全一致。
+- **SY 适配与隔离暂存**：`c-runtime sy` 仅从可信锁清单枚举允许的 SY 风格入口（拒绝锁外新增 HTML），始终按锁全量校验并按清单摘要原子发布不可变副本至 `<out>/_vendor/sy-<摘要>/` 后再生成适配页；同时解析输出目录真实祖先路径，拒绝任何与挂载源重叠的 `--out`。
+- **外部挂载还原隔离**：在外部挂载下使用 `casebook.py restore` 还原依赖 `@@LEMO_ROOT@@` 的案例时，必须先经 `c-runtime setup` 生成隔离运行时并通过 `--lemo` 传入（经锁清单逐文件校验），避免把未校验的外部挂载路径写入还原后的可执行脚本。
+- **退出码与错误码**：
+  - 退出码 **2**（`usage.*`）：`--out` 位于仓库根外、或真实路径与 `cases/` 及挂载源发生重叠。
+  - 退出码 **3**（`env.vendor-missing`）：`--vendor-root` 或 `BEIMING_VENDOR_ROOT` 指向的目录不存在、不是目录，或缺少 `lemo-opuscar/`、`sy-style-100/` 子目录。
+  - 退出码 **3**（`env.vendor-lock-missing`）：仓内可信锁文件 `cases/vendor/lock.json` 不存在。
+  - 退出码 **4**（`contract.vendor-lock-mismatch` / `contract.vendor-mismatch` / `contract.lemo-runtime-required` / `contract.c-runtime`）：锁文件结构非法或含越界路径、外部 `lock.json` 与仓内锁不一致、快照含符号链接/越界路径/SHA256 不符，或外部挂载还原缺少已校验的 `--lemo` 隔离运行时。
+
 ## 上游指令与本仓库做法对照
 
 两套库写给"在它们自己的仓库里干活"的 agent；搬进本仓库后，下列说法不适用。行号对应固定快照。

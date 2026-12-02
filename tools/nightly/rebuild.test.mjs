@@ -408,3 +408,1183 @@ test('rebuild-9 参数错误不得覆写已有报告：--frames=0、--frames 0�
   assert.equal(env.exitCode, 2);
   assert.equal(env.error?.code, 'usage.invalid-frames');
 });
+
+test('rebuild-10 已发布作品 Mac 逐字节基线重建：覆盖全部三部作品，哈希失配或环境不符必退出 1 且写入 legacyNightlyPass', async (t) => {
+  const { loadPublishedBaselines } = await import(pathToFileURL(path.join(HERE, 'published.mjs')).href);
+  const baselines = loadPublishedBaselines();
+  const outDir = makeTempDir(t);
+
+  const makeBaselinePassRenderer = ({ corruptWork = null, corruptEnv = false } = {}) => async ({ workId, workBaseline }) => {
+    const hashes = Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash]));
+    if (workId === corruptWork) {
+      hashes[workBaseline.frames[0].id] = `sha256:${'f'.repeat(64)}`;
+    }
+    return {
+      hashes,
+      totalFramesRendered: workBaseline.frames.length,
+      env: corruptEnv
+        ? { ...workBaseline.env, renderer: 'ANGLE (Unknown, Fake GPU)' }
+        : { ...workBaseline.env },
+    };
+  };
+
+  // 1. 三部已发布作品全量通过
+  const okReport = await runNightlyRebuild({
+    outDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: makeBaselinePassRenderer(),
+  });
+  assert.equal(okReport.ok, true, JSON.stringify(okReport.error));
+  assert.equal(okReport.exitCode, 0);
+  assert.deepEqual(okReport.published.passedWorks, ['beiming-10s', 'chendu', 'du']);
+  assert.deepEqual(okReport.published.failedWorks, []);
+  assert.equal(okReport.published.hashStatus, 'pass');
+  assert.equal(okReport.published.toleranceStatus, 'not-applicable');
+  assert.equal(okReport.controllabilityRow.legacyNightlyPass, true);
+  assert.equal(okReport.controllabilityRow.overallPass, true);
+  assert.deepEqual(okReport.alerts, []);
+  assert.ok(fs.existsSync(path.join(outDir, 'report.md')));
+  assert.ok(fs.existsSync(path.join(outDir, 'board-controllability.json')));
+  const md = fs.readFileSync(path.join(outDir, 'report.md'), 'utf8');
+  assert.match(md, /beiming-10s/);
+  assert.match(md, /chendu/);
+  assert.match(md, /du/);
+  assert.doesNotMatch(md, /阻断告警/);
+
+  // 2. chendu 哈希失配 -> exit 1，legacyNightlyPass=false，Markdown 置顶阻断告警
+  const failDir = makeTempDir(t);
+  const hashFail = await runNightlyRebuild({
+    outDir: failDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: makeBaselinePassRenderer({ corruptWork: 'chendu' }),
+  });
+  assert.equal(hashFail.ok, false);
+  assert.equal(hashFail.exitCode, 1);
+  assert.deepEqual(hashFail.published.failedWorks, ['chendu']);
+  assert.equal(hashFail.published.hashStatus, 'fail');
+  assert.equal(hashFail.controllabilityRow.legacyNightlyPass, false);
+  assert.equal(hashFail.controllabilityRow.overallPass, false);
+  assert.ok(hashFail.alerts.length > 0);
+  const failMd = fs.readFileSync(path.join(failDir, 'report.md'), 'utf8');
+  assert.match(failMd, /> \[!CAUTION\]/);
+  assert.match(failMd, /chendu/);
+
+  // 3. GPU 环境不匹配 -> exit 1（绝不假绿）
+  const envFail = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    includePublished: true,
+    baselines,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: makeBaselinePassRenderer({ corruptEnv: true }),
+  });
+  assert.equal(envFail.ok, false);
+  assert.equal(envFail.exitCode, 1);
+  assert.equal(envFail.published.works[0].envCheck.ok, false);
+});
+
+test('rebuild-11 Linux Vulkan / RTX 5090 双重核验：同机 2 遍逐字节哈希 + 标定跨后端容差门（基线模式与实算参考帧模式 + 负对照）', async (t) => {
+  const { loadPublishedBaselines } = await import(pathToFileURL(path.join(HERE, 'published.mjs')).href);
+  const baselines = loadPublishedBaselines();
+
+  const make5090Renderer = ({ driftPass2Work = null, rgbByWork = null } = {}) => async ({ workId, workBaseline, pass }) => {
+    const rtx = workBaseline.rtx5090Tolerance;
+    const hashes = Object.fromEntries(rtx.frames.map((f) => [f.id, f.hash]));
+    if (workId === driftPass2Work && pass === 2) {
+      hashes[rtx.frames[0].id] = `sha256:${'a'.repeat(64)}`;
+    }
+    return {
+      hashes,
+      rgbImages: rgbByWork?.[workId] ?? {},
+      totalFramesRendered: rtx.frames.length,
+      env: { ...rtx.env },
+    };
+  };
+
+  // 1. 标定基线模式正对照：同机 2 遍逐字节一致 + 标定容差门全通过
+  const ok5090 = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'linux-vulkan-5090',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: make5090Renderer(),
+  });
+  assert.equal(ok5090.ok, true, JSON.stringify(ok5090.error));
+  assert.equal(ok5090.exitCode, 0);
+  assert.equal(ok5090.published.backendProfile, 'linux-vulkan-5090');
+  assert.equal(ok5090.published.hashStatus, 'pass');
+  assert.equal(ok5090.published.toleranceStatus, 'pass');
+  for (const w of ok5090.published.works) {
+    assert.equal(w.sameMachine2xOk, true);
+    assert.equal(w.toleranceGate.applicable, true);
+    assert.equal(w.toleranceGate.ok, true);
+    assert.equal(w.toleranceGate.mode, 'calibrated-baseline');
+  }
+  assert.deepEqual(ok5090.boardControllability.rebuild.tolerance, { passed: 3, total: 3 });
+
+  // 2. 负对照：5090 第二遍渲染发生非确定性漂移 -> exit 1
+  const drift5090 = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'linux-vulkan-5090',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: make5090Renderer({ driftPass2Work: 'du' }),
+  });
+  assert.equal(drift5090.ok, false);
+  assert.equal(drift5090.exitCode, 1);
+  const duWork = drift5090.published.works.find((w) => w.workId === 'du');
+  assert.equal(duWork.sameMachine2xOk, false);
+
+  // 3. 负对照：篡改标定基线读数使其低于 calibratedCrossBackend.thresholds -> exit 1
+  const tamperedBaselines = structuredClone(baselines);
+  tamperedBaselines.works.chendu.rtx5090Tolerance.frames[0].psnr = 32.0; // 低于 chendu 标定门 37 dB
+  const badCal = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'linux-vulkan-5090',
+    includePublished: true,
+    baselines: tamperedBaselines,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: make5090Renderer(),
+  });
+  assert.equal(badCal.ok, false);
+  assert.equal(badCal.exitCode, 1);
+  assert.equal(badCal.published.toleranceStatus, 'fail');
+
+  // 4. 实算参考帧模式（live-reference）：先核对参考图 Mac RGB8 SHA-256，再算 PSNR/SSIM/fracAbove5，防错放 5090 图自比满分
+  const { hashRgb8 } = await import(pathToFileURL(path.join(HERE, 'published.mjs')).href);
+  const { encodePNG } = await import(pathToFileURL(path.join(REPO, 'beiming', 'sources', 'legacy-page', 'baseline-png.mjs')).href);
+  const makeSolidImg = (val) => {
+    const rgb = Buffer.alloc(16 * 16 * 3, val);
+    return { width: 16, height: 16, rgb };
+  };
+  const duIds = baselines.works.du.rtx5090Tolerance.frames.map((f) => f.id);
+  const macRefImg = makeSolidImg(120);
+  const macRefHash = hashRgb8(macRefImg);
+  const liveBaselines = structuredClone(baselines);
+  for (const fr of liveBaselines.works.du.frames) fr.hash = macRefHash;
+
+  const refFramesOk = { du: Object.fromEntries(duIds.map((id) => [id, macRefImg])) };
+  const curFramesOk = { du: Object.fromEntries(duIds.map((id) => [id, makeSolidImg(120)])) };
+  const curFramesBad = { du: Object.fromEntries(duIds.map((id) => [id, makeSolidImg(180)])) };
+
+  const livePass = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'linux-vulkan-5090',
+    works: ['du'],
+    baselines: liveBaselines,
+    includePublished: true,
+    referenceFrames: refFramesOk,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: make5090Renderer({ rgbByWork: curFramesOk }),
+  });
+  assert.equal(livePass.ok, true, JSON.stringify(livePass.error));
+  assert.equal(livePass.published.works[0].toleranceGate.mode, 'live-reference');
+  assert.equal(livePass.published.works[0].toleranceGate.ok, true);
+
+  const liveFail = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'linux-vulkan-5090',
+    works: ['du'],
+    baselines: liveBaselines,
+    includePublished: true,
+    referenceFrames: refFramesOk,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: make5090Renderer({ rgbByWork: curFramesBad }),
+  });
+  assert.equal(liveFail.ok, false);
+  assert.equal(liveFail.exitCode, 1);
+  assert.equal(liveFail.published.works[0].toleranceGate.ok, false);
+  assert.equal(liveFail.published.works[0].toleranceGate.failedFrames.length, duIds.length);
+
+  // 5. 负对照（阻断 #2）：--reference-dir 错放非 Mac 图（例如拿 5090 自己画面当参考图自比）与损坏 PNG 均必须结构化红灯
+  const fakeRefDir = makeTempDir(t);
+  fs.mkdirSync(path.join(fakeRefDir, 'du'), { recursive: true });
+  const fake5090SelfImg = makeSolidImg(180);
+  fs.writeFileSync(path.join(fakeRefDir, 'du', `${duIds[0]}.png`), encodePNG(fake5090SelfImg));
+  fs.writeFileSync(path.join(fakeRefDir, 'du', `${duIds[1]}.png`), Buffer.from('not-a-valid-png'));
+  // duIds[2] 故意缺失
+  const selfCompareFail = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'linux-vulkan-5090',
+    works: ['du'],
+    baselines: liveBaselines,
+    includePublished: true,
+    referenceDir: fakeRefDir,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: make5090Renderer({ rgbByWork: { du: Object.fromEntries(duIds.map((id) => [id, fake5090SelfImg])) } }),
+  });
+  assert.equal(selfCompareFail.ok, false);
+  assert.equal(selfCompareFail.exitCode, 1);
+  assert.equal(selfCompareFail.published.works[0].toleranceGate.ok, false);
+  assert.equal(selfCompareFail.published.works[0].toleranceGate.failedFrames.length, 3);
+  assert.match(selfCompareFail.published.works[0].toleranceGate.reasons.join(' '), /登记 Mac 基线/);
+  assert.match(selfCompareFail.published.works[0].toleranceGate.reasons.join(' '), /解码失败/);
+  assert.match(selfCompareFail.published.works[0].toleranceGate.reasons.join(' '), /缺少参考 PNG/);
+
+  // 6. 负对照（阻断 #1）：删作品、少录 5090 帧 + 空阈值、清空 5090 帧表、篡改极宽松阈值均必须红灯（禁止漏查/0 帧假绿）
+  const droppedWork = structuredClone(baselines);
+  delete droppedWork.works.chendu;
+  const droppedRes = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    baselines: droppedWork,
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: make5090Renderer(),
+  });
+  assert.equal(droppedRes.ok, false);
+  assert.equal(droppedRes.exitCode, 1);
+  assert.equal(droppedRes.error?.code, 'nightly.baseline-incomplete');
+
+  const partialFramesEmptyTh = structuredClone(baselines);
+  partialFramesEmptyTh.works.du.rtx5090Tolerance.frames = [partialFramesEmptyTh.works.du.rtx5090Tolerance.frames[0]];
+  partialFramesEmptyTh.works.du.rtx5090Tolerance.calibratedCrossBackend.thresholds = {};
+  const partialRes = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'linux-vulkan-5090',
+    works: ['du'],
+    baselines: partialFramesEmptyTh,
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: make5090Renderer(),
+  });
+  assert.equal(partialRes.ok, false);
+  assert.equal(partialRes.exitCode, 1);
+  assert.equal(partialRes.published.works[0].error?.code, 'nightly.invalid-5090-baseline');
+
+  const zeroFramesLive = structuredClone(liveBaselines);
+  zeroFramesLive.works.du.rtx5090Tolerance.frames = [];
+  const zeroRes = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'linux-vulkan-5090',
+    works: ['du'],
+    baselines: zeroFramesLive,
+    includePublished: true,
+    referenceFrames: refFramesOk,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: make5090Renderer({ rgbByWork: curFramesOk }),
+  });
+  assert.equal(zeroRes.ok, false);
+  assert.equal(zeroRes.exitCode, 1);
+
+  const looseTh = structuredClone(baselines);
+  looseTh.works.du.rtx5090Tolerance.calibratedCrossBackend.thresholds.psnrMin = 10;
+  const looseRes = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'linux-vulkan-5090',
+    works: ['du'],
+    baselines: looseTh,
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: make5090Renderer(),
+  });
+  assert.equal(looseRes.ok, false);
+  assert.equal(looseRes.exitCode, 1);
+
+  // 7. 负对照（建议 #3）：5090 同机 2 遍实际 renderer 发生变化时必须红灯
+  const swappedGpu = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'linux-vulkan-5090',
+    works: ['du'],
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: async ({ workBaseline, pass }) => {
+      const rtx = workBaseline.rtx5090Tolerance;
+      return {
+        hashes: Object.fromEntries(rtx.frames.map((f) => [f.id, f.hash])),
+        totalFramesRendered: rtx.frames.length,
+        env: pass === 1 ? { ...rtx.env } : { ...rtx.env, renderer: 'ANGLE (Google, Vulkan SwiftShader)' },
+      };
+    },
+  });
+  assert.equal(swappedGpu.ok, false);
+  assert.equal(swappedGpu.exitCode, 1);
+  assert.equal(swappedGpu.published.works[0].sameMachine2xOk, false);
+  assert.equal(swappedGpu.published.works[0].envCheck.ok, false);
+  assert.ok(swappedGpu.published.works[0].envCheck.actualPass2);
+  assert.ok(t);
+});
+
+test('rebuild-12 2 小时预算与 alternate-half-nightly 奇偶日确定性轮跑一半策略：覆盖集与次日待跑集互斥互补，超时必红灯', async (t) => {
+  const { loadPublishedBaselines, planNightlyWorkSchedule } = await import(pathToFileURL(path.join(HERE, 'published.mjs')).href);
+  const baselines = loadPublishedBaselines();
+
+  // 1. 预算内（501.84s <= 7200s）默认全量运行
+  const normalPlan = planNightlyWorkSchedule({ baselines, date: '2026-12-02' });
+  assert.equal(normalPlan.maxWallSec, 7200);
+  assert.equal(normalPlan.splitHalfActive, false);
+  assert.deepEqual(normalPlan.selectedWorks, ['beiming-10s', 'chendu', 'du']);
+  assert.deepEqual(normalPlan.nextDayWorks, []);
+
+  // 2. 预估超 2 小时（7500s > 7200s）自动触发 alternate-half-nightly，相邻两日互斥且并集覆盖 100%
+  const dayA = planNightlyWorkSchedule({ baselines, date: '2026-12-02', estimatedWallSec: 7500 });
+  const dayB = planNightlyWorkSchedule({ baselines, date: '2026-12-03', estimatedWallSec: 7500 });
+  assert.equal(dayA.splitHalfActive, true);
+  assert.equal(dayA.splitHalfReason, 'over-budget-estimate');
+  assert.equal(dayB.splitHalfActive, true);
+  assert.notEqual(dayA.dayParity, dayB.dayParity);
+  assert.deepEqual(dayA.selectedWorks, dayB.nextDayWorks);
+  assert.deepEqual(dayA.nextDayWorks, dayB.selectedWorks);
+  const union = new Set([...dayA.selectedWorks, ...dayB.selectedWorks]);
+  assert.deepEqual([...union].sort(), ['beiming-10s', 'chendu', 'du']);
+
+  // 3. 端到端运行显式 splitHalf=true，验证报告与 Markdown 明示覆盖集与次日待跑集
+  const outDir = makeTempDir(t);
+  const executed = [];
+  const splitReport = await runNightlyRebuild({
+    outDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    splitHalf: true,
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: async ({ workId, workBaseline }) => {
+      executed.push(workId);
+      return {
+        hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+        totalFramesRendered: workBaseline.frames.length,
+        env: { ...workBaseline.env },
+      };
+    },
+  });
+  assert.equal(splitReport.ok, true, JSON.stringify(splitReport.error));
+  assert.deepEqual(executed, dayA.selectedWorks);
+  assert.deepEqual(splitReport.budget.selectedWorks, dayA.selectedWorks);
+  assert.deepEqual(splitReport.budget.nextDayWorks, dayA.nextDayWorks);
+  assert.equal(splitReport.boardControllability.nightlyRebuild.coverage.splitHalfActive, true);
+  assert.deepEqual(splitReport.boardControllability.nightlyRebuild.coverage.nextDayWorks, dayA.nextDayWorks);
+  const md = fs.readFileSync(path.join(outDir, 'report.md'), 'utf8');
+  assert.match(md, /本晚覆盖集/);
+  assert.match(md, /次日待跑集/);
+  assert.match(md, /alternate-half-nightly/);
+
+  // 4. 负对照：实测耗时超过 maxWallSec -> 红灯 exit 1 并置顶预算告警
+  const overrun = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    maxWallSec: 0.005,
+    splitHalf: false,
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: async ({ workBaseline }) => {
+      await new Promise((r) => setTimeout(r, 15));
+      return {
+        hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+        totalFramesRendered: workBaseline.frames.length,
+        env: { ...workBaseline.env },
+      };
+    },
+  });
+  assert.equal(overrun.ok, false);
+  assert.equal(overrun.exitCode, 1);
+  assert.equal(overrun.budget.withinBudget, false);
+  assert.ok(overrun.alerts.some((a) => a.code === 'nightly.budget-exceeded' || a.code === 'nightly.budget-deadline-exceeded'));
+});
+
+test('rebuild-13 5 阶段串行流水线编排与阻断红灯告警：集成测试→小卷→终渲→作品重建→实验室状态汇总', async (t) => {
+  const outDir = makeTempDir(t);
+  const order = [];
+  const okPublished = async ({ workBaseline }) => {
+    order.push('published-rebuild');
+    return {
+      hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+      totalFramesRendered: workBaseline.frames.length,
+      env: { ...workBaseline.env },
+    };
+  };
+
+  // 1. 全 5 阶段串行通过
+  const allGreen = await runNightlyRebuild({
+    outDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    works: ['du'],
+    includePublished: true,
+    runPipeline: true,
+    stageRunners: {
+      'integration-tests': async () => { order.push('integration-tests'); return { ok: true, wallMs: 120, summary: '集成测试 120/120 通过' }; },
+      'mini-exam': async () => { order.push('mini-exam'); return { ok: true, wallMs: 80, summary: '小卷全部题组通过' }; },
+    },
+    renderLocked: async (...args) => {
+      if (!order.includes('final-render')) order.push('final-render');
+      return makeSyntheticRenderer()(...args);
+    },
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(allGreen.ok, true, JSON.stringify(allGreen.error));
+  assert.equal(allGreen.exitCode, 0);
+  assert.deepEqual(order, ['integration-tests', 'mini-exam', 'final-render', 'published-rebuild']);
+  assert.deepEqual(allGreen.pipeline.stages.map((s) => s.id), [
+    'integration-tests',
+    'mini-exam',
+    'final-render',
+    'published-rebuild',
+    'lab-status',
+  ]);
+  assert.equal(allGreen.pipeline.passedCount, 5);
+  assert.equal(allGreen.pipeline.failedCount, 0);
+
+  // 2. 上游小卷阶段阻断红灯 -> 整体必退 exit 1，并在 Markdown 顶部置顶告警
+  const redDir = makeTempDir(t);
+  const examRed = await runNightlyRebuild({
+    outDir: redDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    works: ['du'],
+    includePublished: true,
+    stageResults: {
+      'integration-tests': { ok: true, wallMs: 500, summary: '全绿' },
+      'mini-exam': { ok: false, wallMs: 320, summary: '小卷负对照 23-1 失守' },
+    },
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: async ({ workBaseline }) => ({
+      hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+      totalFramesRendered: workBaseline.frames.length,
+      env: { ...workBaseline.env },
+    }),
+  });
+  assert.equal(examRed.ok, false);
+  assert.equal(examRed.exitCode, 1);
+  assert.deepEqual(examRed.pipeline.blockingFailedIds, ['mini-exam']);
+  assert.ok(examRed.alerts.some((a) => a.source === 'stage:mini-exam'));
+  const redMd = fs.readFileSync(path.join(redDir, 'report.md'), 'utf8');
+  assert.ok(redMd.indexOf('> [!CAUTION]') < redMd.indexOf('## 总览'), '阻断告警必须置顶于报告总览之前');
+  assert.match(redMd, /小卷负对照 23-1 失守/);
+});
+
+test('rebuild-14 看板可控栏端到端接入：--board-out 与 board.mjs build --nightly-report 双向消费且零本机路径泄露', async (t) => {
+  const { buildBoard, renderBoardHtml } = await import(pathToFileURL(path.join(REPO, 'beiming', 'bench', 'board.mjs')).href);
+  const { buildFilmWall } = await import(pathToFileURL(path.join(REPO, 'beiming', 'bench', 'wall.mjs')).href);
+  const outDir = makeTempDir(t);
+  const boardOutDir = path.join(outDir, 'board-direct');
+  const boardCliDir = path.join(outDir, 'board-cli');
+  const nightlyDir = path.join(outDir, 'nightly');
+
+  const report = await runNightlyRebuild({
+    outDir: nightlyDir,
+    boardOutDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: async ({ workBaseline }) => ({
+      hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+      totalFramesRendered: workBaseline.frames.length,
+      env: { ...workBaseline.env },
+    }),
+  });
+  assert.equal(report.ok, true, JSON.stringify(report.error));
+
+  // 1. 直接写出的看板目录可读且包含完整可控栏字段
+  const directBoard = JSON.parse(fs.readFileSync(path.join(boardOutDir, 'board.json'), 'utf8'));
+  const directHtml = fs.readFileSync(path.join(boardOutDir, 'index.html'), 'utf8');
+  assert.equal(directBoard.fourIndicators.controllability.nightlyRebuild.ok, true);
+  assert.deepEqual(directBoard.fourIndicators.controllability.nightlyRebuild.coverage.coveredWorks, ['beiming-10s', 'chendu', 'du']);
+  assert.deepEqual(directBoard.fourIndicators.controllability.rebuild.nightlyLegacy, { passed: 3, total: 3, rate: 1 });
+  assert.match(directHtml, /夜间重建总态/);
+  assert.match(directHtml, /夜间耗时与预算占比/);
+  assert.doesNotMatch(directHtml, /\/Users\/|\/tmp\/|\/var\//);
+
+  // 2. 通过 board.mjs build --nightly-report 直接消费 report.json
+  const boardCli = path.join(REPO, 'beiming', 'bench', 'board.mjs');
+  const r = spawnSync(
+    process.execPath,
+    [boardCli, 'build', '--as-of', '2026-12-02', '--out-dir', boardCliDir, '--nightly-report', path.join(nightlyDir, 'report.json')],
+    { encoding: 'utf8', timeout: 30_000 },
+  );
+  assert.equal(r.status, 0, `board.mjs --nightly-report 应成功，实际 ${r.status}: ${r.stderr}`);
+  const cliBoard = JSON.parse(fs.readFileSync(path.join(boardCliDir, 'board.json'), 'utf8'));
+  assert.equal(cliBoard.fourIndicators.controllability.nightlyRebuild.ok, true);
+  assert.equal(cliBoard.fourIndicators.controllability.nightlyRebuild.hashStatus, 'pass');
+  assert.deepEqual(cliBoard.fourIndicators.controllability.rebuild.nightlyLegacy, { passed: 3, total: 3, rate: 1 });
+
+  // 3. 兼容 buildBoard + renderBoardHtml + buildFilmWall 消费路径
+  const pureBoard = buildBoard({ asOf: '2026-12-02', ...report.boardControllability });
+  assert.ok(renderBoardHtml(pureBoard).includes('夜间作品覆盖'));
+  const wall = buildFilmWall({ date: '2026-12-02', films: [], scoreboard: pureBoard });
+  assert.equal(wall.fourIndicators.controllability.value, 1);
+  assert.match(wall.fourIndicators.controllability.display, /旧作品夜间重建 100\.0%/);
+});
+
+test('rebuild-15 新命令行参数严格校验：非法日期/预算/后端/冲突开关/未知作品均退出 2 且不覆写已有报告', (t) => {
+  const outDir = makeTempDir(t);
+  const reportFile = path.join(outDir, 'report.json');
+  const sentinel = '{"keep":true}\n';
+  fs.writeFileSync(reportFile, sentinel, 'utf8');
+
+  const invalidCases = [
+    ['--out', outDir, '--date', '2026-02-30'],
+    ['--out', outDir, '--max-wall-sec', '0'],
+    ['--out', outDir, '--max-wall-sec', '-10'],
+    ['--out', outDir, '--published-mode', 'invalid'],
+    ['--out', outDir, '--backend', 'swiftshader'],
+    ['--out', outDir, '--split-half', '--no-split-half'],
+    ['--out', outDir, '--board-out', '.'],
+    ['--out', outDir, '--works', 'no-such-work'],
+    ['--out', outDir, '--stage-results', path.join(outDir, 'missing.json')],
+  ];
+  for (const args of invalidCases) {
+    const r = spawnSync(process.execPath, [REBUILD_CLI, ...args, '--json'], { cwd: REPO, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(r.status, 2, `rebuild ${args.join(' ')} 应退出 2，实际 ${r.status}\nstderr:${r.stderr}`);
+    assert.equal(fs.readFileSync(reportFile, 'utf8'), sentinel, `rebuild ${args.join(' ')} 不得覆写已有 report.json`);
+  }
+
+  const parsed = parseRebuildArgs(['--date', '2026-12-02', '--split-half', '--max-wall-sec', '3600', '--backend', 'linux-vulkan-5090', '--works', 'beiming-10s,du', '--published-mode', 'full', '--published-2x', '--run-pipeline']);
+  assert.equal(parsed.date, '2026-12-02');
+  assert.equal(parsed.splitHalf, true);
+  assert.equal(parsed.maxWallSec, 3600);
+  assert.equal(parsed.backend, 'linux-vulkan-5090');
+  assert.deepEqual(parsed.works, ['beiming-10s', 'du']);
+  assert.equal(parsed.publishedMode, 'full');
+  assert.equal(parsed.published2x, true);
+  assert.equal(parsed.runPipeline, true);
+});
+
+test('rebuild-16 真实页面宿主已发布作品夜间重建：本机 Mac 环境匹配基线时端到端实跑 du 与奇偶轮跑并写入看板可控栏', async (t) => {
+  const { browserOk } = await import(pathToFileURL(path.join(REPO, 'tests', 'ci', 'browser.mjs')).href);
+  const { loadPublishedBaselines } = await import(pathToFileURL(path.join(HERE, 'published.mjs')).href);
+  const baselines = loadPublishedBaselines();
+  const wantEnv = baselines.works.du.env;
+  if (!browserOk || process.platform !== wantEnv.platform || process.arch !== wantEnv.arch) {
+    t.skip('当前环境与 Mac 基线平台不一致或无无头浏览器，跳过真机已发布作品实渲测试');
+    return;
+  }
+
+  const outDir = makeTempDir(t);
+  const boardDir = path.join(outDir, 'board');
+  const r = spawnSync(
+    process.execPath,
+    [REBUILD_CLI, '--frames', '3', '--works', 'du', '--date', '2026-12-02', '--out', path.join(outDir, 'nightly'), '--board-out', boardDir, '--json'],
+    { cwd: REPO, encoding: 'utf8', timeout: 120_000 },
+  );
+  assert.equal(r.status, 0, `真实 Mac 夜间重建应通过，实际 ${r.status}\nstderr:${r.stderr}`);
+  const parsed = JSON.parse(r.stdout);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.published.works[0].workId, 'du');
+  assert.equal(parsed.published.works[0].ok, true);
+  assert.equal(parsed.published.works[0].matchedKeyframes, 3);
+  assert.ok(fs.existsSync(path.join(outDir, 'nightly', 'report.md')));
+  assert.ok(fs.existsSync(path.join(boardDir, 'board.json')));
+  const board = JSON.parse(fs.readFileSync(path.join(boardDir, 'board.json'), 'utf8'));
+  assert.equal(board.fourIndicators.controllability.nightlyRebuild.ok, true);
+});
+
+test('rebuild-17 串行阶段硬门回归：禁外部覆盖 blocking、禁重复阶段 ID、完整模式拒缺项/跳过、旧入口标 legacy-probe、浏览器失败保留已完成阶段', async () => {
+  const okPublished = async ({ workBaseline }) => ({
+    hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+    totalFramesRendered: workBaseline.frames.length,
+    env: { ...workBaseline.env },
+  });
+
+  // 1. 外部 stageResults 企图把失败阶段改成 blocking: false -> 直接 exit 2 拒收
+  const overrideRes = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    works: ['du'],
+    includePublished: true,
+    stageResults: [
+      { id: 'integration-tests', ok: true, summary: 'ok' },
+      { id: 'mini-exam', ok: false, blocking: false, summary: '企图降级为非阻断' },
+    ],
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(overrideRes.ok, false);
+  assert.equal(overrideRes.exitCode, 2);
+  assert.equal(overrideRes.error?.code, 'usage.stage-blocking-override');
+
+  // 2. 重复阶段 ID（前 fail 后 pass） -> 直接 exit 2 拒收
+  const dupRes = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    works: ['du'],
+    includePublished: true,
+    stageResults: [
+      { id: 'integration-tests', ok: true },
+      { id: 'mini-exam', ok: false },
+      { id: 'mini-exam', ok: true },
+    ],
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(dupRes.ok, false);
+  assert.equal(dupRes.exitCode, 2);
+  assert.equal(dupRes.error?.code, 'usage.duplicate-stage-id');
+
+  // 3. 完整流水线模式下缺阶段或 skipped 阶段 -> 必红灯 exit 1
+  const missingStage = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    works: ['du'],
+    includePublished: true,
+    stageResults: [{ id: 'integration-tests', ok: true, summary: '通过' }],
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(missingStage.mode, 'full-pipeline');
+  assert.equal(missingStage.ok, false);
+  assert.equal(missingStage.exitCode, 1);
+  assert.ok(missingStage.pipeline.blockingFailedIds.includes('mini-exam'));
+
+  const skippedStage = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    works: ['du'],
+    includePublished: true,
+    stageResults: [
+      { id: 'integration-tests', ok: true },
+      { id: 'mini-exam', status: 'skipped', summary: '被跳过' },
+    ],
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(skippedStage.ok, false);
+  assert.equal(skippedStage.exitCode, 1);
+  assert.ok(skippedStage.pipeline.blockingFailedIds.includes('mini-exam'));
+
+  // 4. 区分纯探针旧入口（legacy-probe）与显式已发布作品模式（published-rebuild）
+  const pureProbeRun = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(pureProbeRun.ok, true);
+  assert.equal(pureProbeRun.mode, 'legacy-probe');
+  assert.equal(pureProbeRun.published, null);
+
+  const pubRun = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    works: ['du'],
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(pubRun.ok, true);
+  assert.equal(pubRun.mode, 'published-rebuild');
+  assert.equal(pubRun.published.counts.registeredTotal, 3, '--works 子集不得缩小已登记作品总数');
+  assert.equal(pubRun.published.schedule.coverageMode, 'subset');
+
+  // 5. 建议 #2：浏览器启动失败退出 3 时保留已完成阶段的真实 pass 状态，仅标红出错阶段
+  const browserFailMid = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    works: ['du'],
+    includePublished: true,
+    runPipeline: true,
+    stageRunners: {
+      'integration-tests': async () => ({ ok: true, wallMs: 10, summary: '已通过' }),
+      'mini-exam': async () => ({ ok: true, wallMs: 10, summary: '已通过' }),
+    },
+    browserOk: true,
+    startSource: async () => {
+      throw new Error("browserType.launch: Executable doesn't exist");
+    },
+  });
+  assert.equal(browserFailMid.exitCode, 3);
+  const byId = Object.fromEntries(browserFailMid.pipeline.stages.map((s) => [s.id, s]));
+  assert.equal(byId['integration-tests'].status, 'pass');
+  assert.equal(byId['mini-exam'].status, 'pass');
+  assert.equal(byId['final-render'].status, 'error');
+});
+
+test('rebuild-18 真截止时间提前中止落盘红灯 + 次日调度读取上次实测超限自动切轮跑一半', async (t) => {
+  const outDir = makeTempDir(t);
+  const renderedWorks = [];
+  // 1. 设极短预算 0.08s，每部作品睡 50ms -> 在跑完第 1~2 部前触达 deadlineMs 立即中止并写出红灯报告
+  const aborted = await runNightlyRebuild({
+    outDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    maxWallSec: 0.08,
+    splitHalf: false,
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: async ({ workId, workBaseline, signal }) => {
+      renderedWorks.push(workId);
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 55);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(Object.assign(new Error('aborted'), { isDeadlineError: true, code: 'nightly.budget-deadline-exceeded' }));
+        };
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+      return {
+        hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+        totalFramesRendered: workBaseline.frames.length,
+        env: { ...workBaseline.env },
+      };
+    },
+  });
+  assert.equal(aborted.ok, false);
+  assert.equal(aborted.exitCode, 1);
+  assert.equal(aborted.budget.withinBudget, false);
+  assert.ok(renderedWorks.length < 3, `触达截止时间后应提前中止，实际跑了 ${renderedWorks.length} 部`);
+  assert.ok(fs.existsSync(path.join(outDir, 'report.json')));
+  assert.ok(fs.existsSync(path.join(outDir, 'report.md')));
+
+  // 2. 次日调度读取上次超限报告（--prev-report 或 outDir 既有 report.json），即使未传 --split-half 也自动切入 alternate-half-nightly
+  const prevOverrunFile = path.join(outDir, 'prev-overrun.json');
+  fs.writeFileSync(prevOverrunFile, JSON.stringify({
+    format: NIGHTLY_REBUILD_FORMAT,
+    ok: false,
+    wallMs: 7500_000,
+    budget: { maxWallSec: 7200, actualWallSec: 7500, withinBudget: false },
+  }, null, 2));
+
+  const nextDayWorks = [];
+  const nextDay = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-03',
+    prevReportFile: prevOverrunFile,
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: async ({ workId, workBaseline }) => {
+      nextDayWorks.push(workId);
+      return {
+        hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+        totalFramesRendered: workBaseline.frames.length,
+        env: { ...workBaseline.env },
+      };
+    },
+  });
+  assert.equal(nextDay.ok, true, JSON.stringify(nextDay.error));
+  assert.equal(nextDay.budget.splitHalfActive, true);
+  assert.equal(nextDay.budget.splitHalfReason, 'previous-run-over-budget');
+  assert.equal(nextDay.budget.previousActualWallSec, 7500);
+  assert.ok(nextDayWorks.length < 3 && nextDay.budget.nextDayWorks.length > 0);
+});
+
+test('rebuild-19 --board-out 无损合并同日完整看板并拒覆跨日完整看板 + 报告全量路径脱敏 + --out 保留空格', async (t) => {
+  const { buildBoard, renderBoardHtml } = await import(pathToFileURL(path.join(REPO, 'beiming', 'bench', 'board.mjs')).href);
+  const dir = makeTempDir(t);
+  const fullBoardDir = path.join(dir, 'full-board');
+  fs.mkdirSync(fullBoardDir, { recursive: true });
+
+  const fullBoard = buildBoard({
+    asOf: '2026-12-02',
+    questions: [{ id: '1-1', level: 1, title: '测试题', needs: [] }],
+    results: [{ format: 'bench-result/0.1', questionId: '1-1', level: 1, source: 'three', model: 'm', status: 'pass', score: 0.9 }],
+    cards: [{ id: 'c.test', category: 'time', livesIn: ['data'], status: 'verified', exams: ['1-1'] }],
+    history: [{ asOf: '2026-12-01', scoredCells: 1, overallMean: 0.8 }],
+  });
+  const origHistory = `${JSON.stringify(fullBoard.history, null, 2)}\n`;
+  fs.writeFileSync(path.join(fullBoardDir, 'board.json'), `${JSON.stringify(fullBoard, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(path.join(fullBoardDir, 'history.json'), origHistory, 'utf8');
+  fs.writeFileSync(path.join(fullBoardDir, 'index.html'), renderBoardHtml(fullBoard), 'utf8');
+
+  const okPublished = async ({ workBaseline }) => ({
+    hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+    totalFramesRendered: workBaseline.frames.length,
+    env: { ...workBaseline.env },
+  });
+
+  // 1. 同日完整看板：无损原地合并，保留原有考题矩阵、卡与 history.json，同时写入 nightlyRebuild
+  const sameDay = await runNightlyRebuild({
+    outDir: path.join(dir, 'nightly-same'),
+    boardOutDir: fullBoardDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(sameDay.ok, true, JSON.stringify(sameDay.error));
+  assert.equal(sameDay.boardPublish.mode, 'in-place-merge');
+  const merged = JSON.parse(fs.readFileSync(path.join(fullBoardDir, 'board.json'), 'utf8'));
+  assert.equal(merged.matrix.rows.length, 1, '不得抹掉原看板考题矩阵');
+  assert.equal(merged.matrix.overallMean, 0.9, '不得抹掉原看板成绩');
+  assert.equal(merged.integrationProgress.cards.total, 1, '不得抹掉原看板卡数据');
+  assert.equal(merged.fourIndicators.controllability.nightlyRebuild.ok, true);
+  assert.equal(fs.readFileSync(path.join(fullBoardDir, 'history.json'), 'utf8'), origHistory, '同日合并不得覆写已有 history.json');
+
+  // 2. 跨日完整看板：明确拒绝覆盖并保持原看板完好
+  const beforeCrossBoard = fs.readFileSync(path.join(fullBoardDir, 'board.json'), 'utf8');
+  const crossDay = await runNightlyRebuild({
+    outDir: path.join(dir, 'nightly-cross'),
+    boardOutDir: fullBoardDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-03',
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(crossDay.ok, false);
+  assert.equal(crossDay.exitCode, 1);
+  assert.equal(crossDay.error?.code, 'nightly.board-overwrite-refused');
+  assert.equal(fs.readFileSync(path.join(fullBoardDir, 'board.json'), 'utf8'), beforeCrossBoard, '拒覆后原 board.json 必须原封不动');
+
+  // 3. 阻断 #7：上游阶段摘要中含 POSIX 绝对路径与 Windows 盘符路径，JSON 与 Markdown 报告必须全部脱敏
+  const redactDir = path.join(dir, 'nightly-redact');
+  const sampleSrvPath = ['', 'srv', 'runner', 'work', 'test.log'].join('/');
+  const sampleHomePath = ['', 'home', 'builder', 'a.txt'].join('/');
+  const sampleWinPath = ['C:', 'work', 'exam', 'case.json'].join('\\');
+  const redacted = await runNightlyRebuild({
+    outDir: redactDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    includePublished: true,
+    stageResults: [
+      { id: 'integration-tests', ok: true, summary: `日志在 ${sampleSrvPath} 与 ${sampleHomePath}` },
+      { id: 'mini-exam', ok: false, summary: `失败于 ${sampleWinPath}` },
+    ],
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(redacted.ok, false);
+  const rawReportJson = fs.readFileSync(path.join(redactDir, 'report.json'), 'utf8');
+  const rawReportMd = fs.readFileSync(path.join(redactDir, 'report.md'), 'utf8');
+  for (const leak of [sampleSrvPath, sampleHomePath, sampleWinPath, sampleWinPath.replace(/\\/g, '\\\\')]) {
+    assert.equal(rawReportJson.includes(leak), false, `report.json 不得泄露路径 ${leak}`);
+    assert.equal(rawReportMd.includes(leak), false, `report.md 不得泄露路径 ${leak}`);
+  }
+  assert.match(rawReportMd, /<路径已隐去>/);
+
+  // 4. 建议 #1：--out 保留首尾空格原字符串解析
+  const spaced = parseRebuildArgs(['--out', '  out-with-space  ']);
+  assert.equal(spaced.outDir, path.resolve('  out-with-space  '));
+});
+
+test('rebuild-20 R2 回归：键控 stageResults 禁强转布尔、重复 JSON 键拦截、run-tests 跳过域判红、探针宿主中止信号贯通', async (t) => {
+  const { evaluateIntegrationTestJson, parseStageResultsJson } = await import(pathToFileURL(REBUILD_CLI).href);
+  const dir = makeTempDir(t);
+  const okPublished = async ({ workBaseline }) => ({
+    hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+    totalFramesRendered: workBaseline.frames.length,
+    env: { ...workBaseline.env },
+  });
+
+  // 1. 按 ID 索引传入字符串 "fail" 或 "skipped" 绝不得 Boolean("fail")===true 放行
+  for (const badVal of ['fail', 'skipped', 1, null]) {
+    const res = await runNightlyRebuild({
+      outDir: null,
+      frames: 3,
+      size: [16, 9],
+      date: '2026-12-02',
+      backend: 'mac-metal',
+      works: ['du'],
+      includePublished: true,
+      stageResults: { 'integration-tests': true, 'mini-exam': badVal },
+      renderLocked: makeSyntheticRenderer(),
+      renderPublishedWork: okPublished,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.exitCode, 2, `stageResults 字符串/非布尔值 ${String(badVal)} 必须 exit 2 拒收`);
+  }
+
+  // 2. 同一 JSON 对象内重复阶段键必须在 JSON.parse 前被拦（直接 exit 2）
+  const dupJsonText = '{"integration-tests":{"ok":true},"mini-exam":{"ok":false},"mini-exam":{"ok":true}}';
+  assert.throws(() => parseStageResultsJson(dupJsonText), /重复键/);
+  const dupFile = path.join(dir, 'dup-stages.json');
+  fs.writeFileSync(dupFile, dupJsonText, 'utf8');
+  const dupCli = spawnSync(
+    process.execPath,
+    [REBUILD_CLI, '--out', path.join(dir, 'out-dup'), '--stage-results', dupFile, '--json'],
+    { cwd: REPO, encoding: 'utf8', timeout: 30_000 },
+  );
+  assert.equal(dupCli.status, 2, `重复键 --stage-results 应退出 2，实际 ${dupCli.status}`);
+  assert.equal(JSON.parse(dupCli.stdout).error?.code, 'usage.duplicate-stage-key');
+
+  // 3. tools/run-tests.mjs --json 存在 skip 域时即使退出码 0 也必须判红
+  const skippedSuitesJson = JSON.stringify({
+    summary: { suites: 2, ran: 1, skippedSuites: 1, pass: 10, fail: 0 },
+    suites: [
+      { id: 'ci', domain: 'ci', status: 'pass', counts: { pass: 10, fail: 0 } },
+      { id: 'render', domain: 'render', status: 'skip', skipReason: '缺少无头浏览器' },
+    ],
+  });
+  const skipVerdict = evaluateIntegrationTestJson(skippedSuitesJson, 0);
+  assert.equal(skipVerdict.ok, false);
+  assert.equal(skipVerdict.code, 'stage.integration-tests.skipped-suites');
+
+  const allPassJson = JSON.stringify({
+    summary: { suites: 2, ran: 2, skippedSuites: 0, pass: 25, fail: 0 },
+    suites: [
+      { id: 'ci', domain: 'ci', status: 'pass', counts: { pass: 10, fail: 0 } },
+      { id: 'env', domain: 'env', status: 'pass', counts: { pass: 15, fail: 0 } },
+    ],
+  });
+  assert.equal(evaluateIntegrationTestJson(allPassJson, 0).ok, true);
+
+  // 4. 探针宿主卡死（startSource / session.render 长期挂起）时，AbortSignal/deadlineMs 主动中止并调用 close/stop
+  let stoppedOnAbort = false;
+  let closedOnAbort = false;
+  let cancelHungRender = null;
+  t.after(() => cancelHungRender?.());
+  const hungRender = await runNightlyRebuild({
+    outDir: path.join(dir, 'hung-probe'),
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    maxWallSec: 0.12,
+    includePublished: false,
+    writeMarkdown: true,
+    writeBoardExtra: true,
+    browserOk: true,
+    startSource: async ({ signal } = {}) => ({
+      open: async () => ({
+        render: () => new Promise((_, reject) => {
+          const timer = setTimeout(() => reject(new Error('mock-timeout')), 10_000);
+          const abort = () => {
+            clearTimeout(timer);
+            reject(new Error('mock-aborted'));
+          };
+          cancelHungRender = abort;
+          if (signal?.aborted) abort();
+          else signal?.addEventListener('abort', abort, { once: true });
+        }),
+        close: async () => {
+          closedOnAbort = true;
+          cancelHungRender?.();
+        },
+      }),
+      stop: async () => {
+        stoppedOnAbort = true;
+        cancelHungRender?.();
+      },
+    }),
+  });
+  assert.equal(hungRender.ok, false);
+  assert.equal(hungRender.exitCode, 1);
+  assert.equal(hungRender.error?.code, 'nightly.budget-deadline-exceeded');
+  assert.equal(hungRender.budget.deadlineExceeded, true);
+  assert.equal(closedOnAbort || stoppedOnAbort, true, '触发截止时间时应主动关闭卡住的宿主/会话');
+});
+
+test('rebuild-21 R2 回归：packParity 看板防覆盖、发布失败顶层与摘要统一、提前截止红灯进看板/成片墙、--works 子集与全边界路径脱敏', async (t) => {
+  const { buildBoard, renderBoardHtml } = await import(pathToFileURL(path.join(REPO, 'beiming', 'bench', 'board.mjs')).href);
+  const { buildFilmWall } = await import(pathToFileURL(path.join(REPO, 'beiming', 'bench', 'wall.mjs')).href);
+  const dir = makeTempDir(t);
+  const okPublished = async ({ workBaseline }) => ({
+    hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+    totalFramesRendered: workBaseline.frames.length,
+    env: { ...workBaseline.env },
+  });
+
+  // 1. 仅含 packParity 数据的普通看板（无 standaloneNightlyBoard: true）：同日无损保留 packParity 与 history.json，跨日拒覆且双份摘要统一为红
+  const packBoardDir = path.join(dir, 'pack-board');
+  fs.mkdirSync(packBoardDir, { recursive: true });
+  const packBoard = buildBoard({ asOf: '2026-12-02', packParity: { verifiedPacks: 2, ablatedSwitches: 15 } });
+  const origPackHist = `${JSON.stringify(packBoard.history, null, 2)}\n`;
+  fs.writeFileSync(path.join(packBoardDir, 'board.json'), `${JSON.stringify(packBoard, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(path.join(packBoardDir, 'history.json'), origPackHist, 'utf8');
+  fs.writeFileSync(path.join(packBoardDir, 'index.html'), renderBoardHtml(packBoard), 'utf8');
+
+  const sameDayPack = await runNightlyRebuild({
+    outDir: path.join(dir, 'nightly-pack-same'),
+    boardOutDir: packBoardDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(sameDayPack.ok, true, JSON.stringify(sameDayPack.error));
+  assert.equal(sameDayPack.boardPublish.mode, 'in-place-merge');
+  const mergedPack = JSON.parse(fs.readFileSync(path.join(packBoardDir, 'board.json'), 'utf8'));
+  assert.equal(mergedPack.integrationProgress.packParity.verifiedPacks, 2, '不得覆毁 packParity.verifiedPacks');
+  assert.equal(mergedPack.integrationProgress.packParity.ablatedSwitches, 15, '不得覆毁 packParity.ablatedSwitches');
+  assert.equal(fs.readFileSync(path.join(packBoardDir, 'history.json'), 'utf8'), origPackHist, '同日合并不得覆写 history.json');
+
+  // 跨日拒覆 -> 顶层 ok=false 且嵌入 boardControllability 与独立 board-controllability.json 同步为 ok=false
+  const crossNightlyDir = path.join(dir, 'nightly-pack-cross');
+  const crossDayPack = await runNightlyRebuild({
+    outDir: crossNightlyDir,
+    boardOutDir: packBoardDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-03',
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(crossDayPack.ok, false);
+  assert.equal(crossDayPack.exitCode, 1);
+  assert.equal(crossDayPack.boardControllability.nightlyRebuild.ok, false, '发布失败时嵌入摘要必须与顶层同为红');
+  const standaloneSummary = JSON.parse(fs.readFileSync(path.join(crossNightlyDir, 'board-controllability.json'), 'utf8'));
+  assert.equal(standaloneSummary.nightlyRebuild.ok, false, '发布失败时独立摘要必须与顶层同为红');
+  // 并且 board.mjs --nightly-report 能无阻滞导入这份统一红灯报告
+  const boardCli = path.join(REPO, 'beiming', 'bench', 'board.mjs');
+  const rRedImport = spawnSync(
+    process.execPath,
+    [boardCli, 'build', '--as-of', '2026-12-03', '--out-dir', path.join(dir, 'board-from-red'), '--nightly-report', path.join(crossNightlyDir, 'report.json')],
+    { encoding: 'utf8', timeout: 30_000 },
+  );
+  assert.equal(rRedImport.status, 0, `统一红灯报告应能导入看板，实际 ${rRedImport.status}: ${rRedImport.stderr}`);
+
+  // 2. 提前截止触发红灯（deadlineTriggered=true, withinBudget=false, 实测耗时仍小于名义上限）必须能进入看板与成片墙
+  const earlyDeadlineDir = path.join(dir, 'nightly-early-deadline');
+  const earlyRes = await runNightlyRebuild({
+    outDir: earlyDeadlineDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    maxWallSec: 0.08,
+    splitHalf: false,
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: async ({ workBaseline, signal }) => {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 95);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(Object.assign(new Error('aborted'), { isDeadlineError: true, code: 'nightly.budget-deadline-exceeded' }));
+        };
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+      return {
+        hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+        totalFramesRendered: workBaseline.frames.length,
+        env: { ...workBaseline.env },
+      };
+    },
+  });
+  assert.equal(earlyRes.ok, false);
+  assert.equal(earlyRes.boardControllability.nightlyRebuild.deadlineTriggered, true);
+  assert.equal(earlyRes.boardControllability.nightlyRebuild.withinBudget, false);
+  // 构造一个实测 wallMs < budgetMaxWallSec*1000 但 deadlineTriggered=true 的典型提前截止快照，确认 board 与 wall 均正常接收
+  const earlyBoardPayload = {
+    ...earlyRes.boardControllability.nightlyRebuild,
+    wallMs: 60,
+    budgetMaxWallSec: 1,
+    budgetUtilizationRatio: 0.06,
+    withinBudget: false,
+    deadlineTriggered: true,
+    ok: false,
+  };
+  const earlyBoard = buildBoard({ asOf: '2026-12-02', nightlyRebuild: earlyBoardPayload });
+  assert.match(renderBoardHtml(earlyBoard), /红灯（触发截止时间）/);
+  const earlyWall = buildFilmWall({ date: '2026-12-02', films: [], scoreboard: earlyBoard });
+  assert.match(earlyWall.fourIndicators.controllability.display, /红灯（触发截止时间）/);
+  assert.ok(earlyWall.fourIndicators.controllability.value < 1);
+
+  // 3. 递归输出边界脱敏：/data/... 与 /opt/... 在阶段摘要与作品浏览器报错中均被脱敏，JSON/Markdown 均零泄露
+  const leakDir = path.join(dir, 'nightly-boundary-redact');
+  const dataPath = ['', 'data', 'builds', 'runner.log'].join('/');
+  const optPath = ['', 'opt', 'chrome', 'headless-shell'].join('/');
+  const leakRes = await runNightlyRebuild({
+    outDir: leakDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    works: ['du'],
+    includePublished: true,
+    stageResults: [
+      { id: 'integration-tests', ok: true, summary: `产物在 ${dataPath}` },
+      { id: 'mini-exam', ok: true, summary: '通过' },
+    ],
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: async () => {
+      throw new Error(`browserType.launch: Executable doesn't exist at ${optPath}`);
+    },
+  });
+  assert.equal(leakRes.exitCode, 3);
+  const rawJson = fs.readFileSync(path.join(leakDir, 'report.json'), 'utf8');
+  const rawMd = fs.readFileSync(path.join(leakDir, 'report.md'), 'utf8');
+  assert.equal(rawJson.includes(dataPath), false, 'report.json 不得泄露 /data/... 路径');
+  assert.equal(rawJson.includes(optPath), false, 'report.json 作品错误明细不得泄露 /opt/... 路径');
+  assert.equal(rawMd.includes(dataPath), false, 'report.md 不得泄露 /data/... 路径');
+  assert.equal(rawMd.includes(optPath), false, 'report.md 不得泄露 /opt/... 路径');
+});

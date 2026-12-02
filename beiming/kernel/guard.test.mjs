@@ -232,18 +232,33 @@ test('核心目录不再存在旧目录放行白名单，默认与拆仓模式�
   });
 });
 
-test('锁卡自测只保留原来的浏览器依赖，拆仓检查区分其签名影响', () => {
+test('原已锁卡自测路径不再存在白名单，默认与拆仓模式均拦截旧目录回退导入', () => {
   withFixture(({ root, put, setOwnership }) => {
     setOwnership([...registered, 'cards']);
-    const spec = '../../../../engine/render/lib/gpu.mjs';
-    const file = 'beiming/cards/post/bloom/selftest.test.mjs';
-    put(file, `import '${spec}';`);
-    assert.deepEqual(checkArchitecture(root).problems, []);
+    const retiredLockedCardTests = [
+      ['beiming/cards/assembly/explode/selftest.test.mjs', "const PYTHON = fileURLToPath(new URL('../../../../tools/env/py.mjs', import.meta.url));"],
+      ['beiming/cards/assembly/schedule/selftest.test.mjs', "const PYTHON = fileURLToPath(new URL('../../../../tools/env/py.mjs', import.meta.url));"],
+      ['beiming/cards/camera/fit/blender_selftest.test.mjs', "const PYTHON = fileURLToPath(new URL('../../../../tools/env/py.mjs', import.meta.url));"],
+      ['beiming/cards/camera/shake/selftest.test.mjs', "const PYTHON = fileURLToPath(new URL('../../../../tools/env/py.mjs', import.meta.url));"],
+      ['beiming/cards/mechanism/page-det2d/selftest.test.mjs', "import { chromeArgs } from '../../../../engine/render/lib/gpu.mjs';"],
+      ['beiming/cards/motion/snap/selftest.test.mjs', "const PYTHON = fileURLToPath(new URL('../../../../tools/env/py.mjs', import.meta.url));"],
+      ['beiming/cards/post/bloom/selftest.test.mjs', "import { launchBrowser } from '../../../../engine/render/lib/gpu.mjs';"],
+      ['beiming/cards/post/volumetric/selftest.test.mjs', "import { launchBrowser } from '../../../../engine/render/lib/gpu.mjs';"],
+    ];
+    for (const [file, source] of retiredLockedCardTests) put(file, `${source}\n`);
+    const expected = retiredLockedCardTests
+      .map(([file]) => [file, 'no-legacy-import'])
+      .sort((a, b) => a[0].localeCompare(b[0]));
+    assert.deepEqual(
+      problemsFor(root, 'no-legacy-import').map((p) => [p.file, p.rule]).sort((a, b) => a[0].localeCompare(b[0])),
+      expected,
+    );
     const strict = checkArchitecture(root, { standalone: true });
-    assert.deepEqual(strict.problems.map(p => [p.file, p.rule]), [[file, 'locked-card-test-import']]);
-    put(file, "import '../../../../tools/lib/cli.mjs';");
-    put('beiming/cards/post/bloom/runtime.mjs', `import '${spec}';`);
-    assert.equal(problemsFor(root, 'no-legacy-import').length, 2);
+    assert.equal(strict.ok, false);
+    assert.deepEqual(
+      strict.problems.map((p) => [p.file, p.rule]).sort((a, b) => a[0].localeCompare(b[0])),
+      expected,
+    );
   });
 });
 
@@ -254,23 +269,8 @@ test('真实仓库架构守卫通过', () => {
   assert.deepEqual(result.problems, []);
   assert.equal(result.ok, true);
   const strict = checkArchitecture(repoRoot, { standalone: true });
-  assert.deepEqual(
-    strict.problems.filter((p) => p.rule === 'no-legacy-import' || p.file.startsWith('beiming/sources/core/')),
-    [],
-  );
-  assert.deepEqual(
-    strict.problems.map((p) => [p.file, p.rule]).sort((a, b) => a[0].localeCompare(b[0])),
-    [
-      'beiming/cards/assembly/explode/selftest.test.mjs',
-      'beiming/cards/assembly/schedule/selftest.test.mjs',
-      'beiming/cards/camera/fit/blender_selftest.test.mjs',
-      'beiming/cards/camera/shake/selftest.test.mjs',
-      'beiming/cards/mechanism/page-det2d/selftest.test.mjs',
-      'beiming/cards/motion/snap/selftest.test.mjs',
-      'beiming/cards/post/bloom/selftest.test.mjs',
-      'beiming/cards/post/volumetric/selftest.test.mjs',
-    ].map((file) => [file, 'locked-card-test-import']),
-  );
+  assert.equal(strict.ok, true);
+  assert.deepEqual(strict.problems, []);
 });
 
 // 复核独立夹具：每组单独建最小归属表和源码，经命令行比对规则名与归责文件。

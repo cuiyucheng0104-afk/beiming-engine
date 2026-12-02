@@ -11,7 +11,7 @@
 //
 // 来源：WebGL 全屏三角形的编译与绑定写法改写自 LemoLab 的 lemo-opuscar
 // （cases/vendor/lemo-opuscar/styles/urban-sketch/demo/engine.js，固定提交 bebbbe1），按其 MIT 许可使用并保留版权声明，许可全文见
-// cases/licenses/LemoLab-MIT.txt；其余部分为北冥引擎原创。
+// docs/rights/third-party-notices/LemoLab-MIT.txt；其余部分为北冥引擎原创。
 // @provenance lemo-opuscar@bebbbe1:styles/urban-sketch/demo/engine.js
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine

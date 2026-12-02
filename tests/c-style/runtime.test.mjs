@@ -10,6 +10,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { rewriteBuild, syAdapter, samplerNeeds, parse, Fail } from '../../tools/c-runtime.mjs';
+import { copyLockedFiles, manifestOfFiles } from '../../tools/lib/vendor.mjs';
 // 有超时后结束的墙钟上界（< 15 秒）：不和别的测试同时跑，在所有并发测试之后单独跑（tools/run-tests.mjs 的串行阶段）
 export const BEIMING_TEST_SERIAL = '超时后结束的墙钟上界（< 15 秒）';
 
@@ -163,8 +164,16 @@ const hasFfmpeg = ['ffmpeg', 'ffprobe'].every(b => spawnSync(b, ['-version'], { 
 function fakeRestore(script) {
   const d = tmp(), rt = path.join(d, 'rt'), film = path.join(d, 'film');
   const lock = JSON.parse(fs.readFileSync(path.join(ROOT, 'cases/vendor/lock.json'), 'utf8')).repositories.find(x => x.name === 'lemo-opuscar');
-  fs.mkdirSync(rt, { recursive: true }); fs.mkdirSync(film, { recursive: true });
-  fs.writeFileSync(path.join(rt, 'runtime.json'), JSON.stringify({ commit: lock.commit, files: 0, python: { executable: process.execPath, version: 'x' } }));
+  copyLockedFiles(path.join(ROOT, 'cases/vendor/lemo-opuscar'), rt, lock.files);
+  const rootNm = path.join(ROOT, 'node_modules');
+  if (fs.existsSync(rootNm)) fs.symlinkSync(rootNm, path.join(rt, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+  fs.mkdirSync(film, { recursive: true });
+  fs.writeFileSync(path.join(rt, 'runtime.json'), JSON.stringify({
+    commit: lock.commit,
+    manifest: manifestOfFiles(lock.files),
+    files: lock.files.length,
+    python: { executable: process.execPath, version: 'x' },
+  }));
   fs.writeFileSync(path.join(film, 'ARCHIVE-RESTORED.json'), JSON.stringify({ case: 'style-02-watercolor', sourceOnly: false }));
   fs.writeFileSync(path.join(film, 'build.sh'), `LIB=/x\n${script}\n`);
   return { d, rt, film };

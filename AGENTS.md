@@ -77,7 +77,7 @@ npm run check                                 # 全部检查：仓库规范、�
 
 - **FSL 边界**（B 路线，D03）：原生运行时 RAEA 是第三方 FSL-1.1-ALv2 软件，只作内部制作层（自制影片、向客户交付成片）。不分发运行时与 SDK，不复制其源码，不把 BNE、`engine/native/` 或任何基于它的东西做成对外的产品、SDK 或渲染服务；有人要「把渲染做成服务」「把 BNE 给别人用」，先停下来问用户。全文见 [docs/rights/fsl-boundary.md](docs/rights/fsl-boundary.md)。
 - 第三方与客户素材（客户 IP、客户提供的材料、参考图）只用于登记过的作品，要用到新地方先问用户（[授权登记](docs/rights/register.md)）；授权信息不知道就写「待补」，不编造。
-- 从 `cases/vendor/` 或 `cases/source/` 借代码，文件头写来源头（[docs/rights/licensing.md](docs/rights/licensing.md)）；许可证与署名（`LICENSE`、`cases/licenses/`、`cases/vendor/` 里的）不删不改（[THIRD-PARTY.md](THIRD-PARTY.md)）。含 AI 生成内容就做标识（[docs/rights/aigc.md](docs/rights/aigc.md)）。
+- 从 `cases/vendor/` 或 `cases/source/` 借代码，文件头写来源头（[docs/rights/licensing.md](docs/rights/licensing.md)）；许可证与署名（`LICENSE`、`LICENSES/`、`cases/vendor/` 里的）不删不改（[THIRD-PARTY.md](THIRD-PARTY.md)）。含 AI 生成内容就做标识（[docs/rights/aigc.md](docs/rights/aigc.md)）。
 - 提交前跑 `npm run comp:scan -- --staged`；凭据、本机路径、内网地址、个人邮箱不入库，提交用 noreply 邮箱。
 
 ## 命名

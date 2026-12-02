@@ -114,6 +114,7 @@ node beiming/bench/board.mjs build --out-dir <目录> [--as-of <YYYY-MM-DD>] [--
 | `energy` | 能量尺子读数 `{ metric, value }`，只认 `noise.residual`、`clip.highlight-ratio`、`alias.edge` |
 | `blindPicks` | 盲选记录 `{ outcome: 'win' \| 'tie' \| 'loss' }` |
 | `pureFunctionGate`、`locality`、`rebuild.exact`、`rebuild.tolerance`、`rebuild.nightlyLegacy` | 逐条的 `[{ pass }]`，或数好的 `{ passed, total }`；没给记 `not-run` |
+| `nightlyRebuild` | 每日夜间重建摘要（`ok`、`date?`、`recordedAt`、`reportPath`、`coverage: { totalWorks, coveredWorks, nextDayWorks, passedWorks, splitHalfActive, policyMode }`、`hashStatus`、`toleranceStatus`、`wallMs`、`budgetMaxWallSec`、`budgetUtilizationRatio`、`withinBudget`）；命令行也可经 `--nightly-report <文件>` 直接接入 `tools/nightly/rebuild.mjs` 产出的 `report.json` 或 `board-controllability.json`，未显式传入 `rebuild.nightlyLegacy` 时自动由覆盖集汇总 |
 | `priors` | 先验表（`priors/0.1`，带 `entries`）或单条先验 |
 | `packParity` | `{ verifiedPacks, ablatedSwitches }`（分母固定为 5 和 56；若写 `totalPacks`、`totalSwitches` 必须等于 5 和 56） |
 | `harvest` | `{ drafted, promoted, archived, reproducedPromotions }` |

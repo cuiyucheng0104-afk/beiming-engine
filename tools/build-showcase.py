@@ -3,7 +3,7 @@
 
 把 site/ 装配成可以直接发布的静态站，按 site/CONTRACT.md 第 5 节的七步执行：
 
-  1. 读 cases/catalog.json + 策展规则 CURATION + site/data/works-meta.json，得到作品列表（97 部：66 / 7 / 24）
+  1. 读 cases/catalog.json + 策展规则 CURATION + site/data/works-meta.json + showcase-films.json + wonder-films.json，得到作品列表（98 部：1 / 66 / 7 / 24）
   2. 复制 site/（不含 *.md、dev/、data/works-meta.json）到输出目录；作品区标记填进 <!-- @works -->；写 data/works.json
   3. 从 site/js/ 下每一个 .js 出发解析 import 图（静态、动态、new URL(…, import.meta.url)），
      只复制用到的 engine/、src/、three 与 three/addons 文件；缺文件就报错退出
@@ -76,6 +76,9 @@ CURATION = {
 
 # 作品分组：标题与说明照 site/DESIGN.md 第 7 节定稿文案；范围用 durationRange 校验，文案和数据对不上就报错
 GROUPS = [
+    {'key': 'webgl-3d', 'title': '北冥风格三渲二短片', 'layout': 'films',
+     'desc': '原生 4K 纯三维风格化短片，多通道渲染、实拍运镜与实车混音由代码完成。',
+     'durationRange': (10, 120)},
     {'key': 'styles', 'title': '北冥代码动画风格', 'layout': 'sheet',
      'desc': '每部 18 到 20 秒。同一套代码骨架，换一组笔触与材质，就是另一种画风。',
      'durationRange': (17.5, 20.5)},
@@ -87,7 +90,7 @@ GROUPS = [
      'durationRange': (19.5, 181)},
 ]
 # 站上多处文案写死了这些数字（DESIGN.md 第 7 节）；策展结果变了必须先改文案再改这里
-EXPECTED_COUNTS = {'styles': 66, 'ppt-stories': 7, 'ppt-keynote': 24}
+EXPECTED_COUNTS = {'webgl-3d': 1, 'styles': 66, 'ppt-stories': 7, 'ppt-keynote': 24}
 
 LEDE = '{all} 部成片，每一部都由代码合成出片：镜头、版式、笔触与混音都写在程序里。'
 NOTE = '注：部分作品以提案原画、AI 生成的画面或公有领域影像为素材，来源写在每部的案例卡里。历史作品播放 960 宽转码，WONDER 项目案例播放 720p 完整成片；历史作品的原始画质与素材包在 {release}，每部的归档源码与案例卡在 {cases}。'
@@ -320,6 +323,28 @@ def load_works(site: Path, previews_dir: Path | None, log: Log) -> dict:
             '_previewSha': preview.get('sha256'),
         })
     log.check('整理作品数据')
+
+    # 原生 4K 三渲二短片样片（托管于对应 GitHub Release，案例实录与操作手册在 docs/cases/）
+    showcase_path = site / 'data' / 'showcase-films.json'
+    showcase_films = json.loads(showcase_path.read_text(encoding='utf-8')) if showcase_path.is_file() else []
+    for n, film in enumerate(showcase_films, 1):
+        ident, filename = film['id'], film['filename']
+        tag = film.get('releaseTag', 'gt3rs-v6-2026.12')
+        case_path = film.get('casePath', '')
+        works.append({
+            'id': ident, 'group': 'webgl-3d', 'family': None, 'n': n,
+            'title': film['title'], 'styleName': film['styleName'],
+            'blurb': film['blurb'],
+            'duration': film['duration'], 'durationLabel': fmt_duration(film['duration']),
+            'poster': f'media/posters/{ident}.jpg',
+            'preview': f'media/previews/{filename}' if previews_dir else f'{REPO}/releases/download/{tag}/{filename}',
+            'previewBytes': film['size'], 'previewStart': film.get('previewStart', 0),
+            'caseUrl': f'{REPO}/blob/main/{case_path}' if case_path else '',
+            'sourceUrl': '',
+            '_posterSrc': site / 'data' / 'posters' / f'{ident}.jpg',
+            '_previewFile': filename, '_previewSha': film['sha256'],
+        })
+    counters['webgl-3d'] = len(showcase_films)
 
     # 项目案例只发布成片，不创建虚构的源码或归档入口。
     films = json.loads((site / 'data' / 'wonder-films.json').read_text(encoding='utf-8'))
@@ -585,7 +610,7 @@ def site_files(site: Path):
         rel = rel_posix(path, site)
         if rel.startswith('dev/') or path.suffix.lower() == '.md' or path.name == '.DS_Store':
             continue
-        if rel in {'data/works-meta.json', 'data/wonder-films.json'} or rel.startswith('data/posters/'):
+        if rel in {'data/works-meta.json', 'data/wonder-films.json', 'data/showcase-films.json'} or rel.startswith('data/posters/'):
             continue          # 策展源数据与海报覆盖只给构建器用；海报由第 6 步放进 media/posters/
         yield rel, path
 
@@ -1173,7 +1198,7 @@ def build(args) -> int:
     log.info('[1/7] 作品数据')
     data = load_works(site, previews_dir, log)
     c = data['counts']
-    log.info(f'  {c["all"]} 部：风格 {c["styles"]} · 故事 {c["ppt-stories"]} · 发布会 {c["ppt-keynote"]}（档案共 {c["archived"]} 条）')
+    log.info(f'  {c["all"]} 部：三渲二 {c["webgl-3d"]} · 风格 {c["styles"]} · 故事 {c["ppt-stories"]} · 发布会 {c["ppt-keynote"]}（档案共 {c["archived"]} 条）')
     hover = prepare_hover_clips(data, previews_dir, not args.no_hover_clips, log)
     if hover['mode'] == 'clips':
         failed = f'；{hover["failed"]} 段没剪成，退回整部预览（报错原文见上方警告）' if hover['failed'] else ''
