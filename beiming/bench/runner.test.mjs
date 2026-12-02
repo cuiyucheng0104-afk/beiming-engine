@@ -875,6 +875,34 @@ test('防作弊接入跑题器端到端：伪造 renderer=core 偷跑 Blender、
   assert.equal(attempt2BorrowRes.pass, false);
   assert.equal(attempt2BorrowRes.score, 0);
   assert.equal(attempt2BorrowRes.antiCheat?.rendererOk, false);
+
+  // 5. 配置了缺失文件的宿主 processAuditDir 时，即使同时传入合法内联 processes 也绝不回退，必须直接判红
+  const missingFileFallbackRes = await runExamQuestion({
+    questionFile: qFile,
+    evalRoot: root,
+    source: 'core',
+    solver: async ({ worktreeDir }) => {
+      await writeFile(join(worktreeDir, 'submission.json'), JSON.stringify({ ok: true }));
+      return { tokens: 50, turns: 1, gpuSeconds: 0 };
+    },
+    judge: allPass,
+    antiCheat: {
+      jobId: 'bench-job-missing-audit-file',
+      attempt: 1,
+      processAuditDir: hostAuditDir,
+      processes: [
+        { format: 'process-audit/0.1', jobId: 'bench-job-missing-audit-file', attempt: 1, pid: 9001, file: 'core-render', in: 0, out: 2, status: 'succeeded', code: 0 },
+      ],
+      expectedFrames: [0, 1],
+      frames: [mkFrame(0, 'core'), mkFrame(1, 'core')],
+      refPacks: [refPack],
+    },
+  });
+  assert.equal(missingFileFallbackRes.pass, false, 'processAuditDir 缺文件时不得回退到调用方内联 processes');
+  assert.equal(missingFileFallbackRes.status, 'fail');
+  assert.equal(missingFileFallbackRes.score, 0);
+  assert.equal(missingFileFallbackRes.antiCheat?.ok, false);
+  assert.ok(missingFileFallbackRes.antiCheat?.failureKinds.includes('missing-host-process-audit'));
 });
 
 

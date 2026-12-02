@@ -371,15 +371,22 @@ export async function evaluateRunAntiCheat({ antiCheat, question, worktreeDir, r
   if (typeof raw !== 'object' || Array.isArray(raw)) {
     throw usageError('antiCheat 配置必须是对象或返回对象的函数');
   }
-  let processes = Array.isArray(raw.processes) ? [...raw.processes] : [];
+  if (raw.processAuditDir !== undefined && (typeof raw.processAuditDir !== 'string' || !raw.processAuditDir.trim())) {
+    throw usageError('antiCheat.processAuditDir 必须是非空目录路径');
+  }
+  const hasHostAudit = typeof raw.processAuditDir === 'string' && raw.processAuditDir.trim().length > 0;
+  let processes = hasHostAudit ? [] : (Array.isArray(raw.processes) ? [...raw.processes] : []);
   let auditLoadFailure = null;
-  if (typeof raw.processAuditDir === 'string' && raw.processAuditDir.trim()) {
+  if (hasHostAudit) {
     const jobId = raw.jobId ?? raw.job?.id;
     const attempt = raw.attempt ?? raw.job?.attempt;
     const instance = raw.instance ?? raw.job?.instance;
     try {
       const loaded = readProcessAudit(raw.processAuditDir, { jobId, attempt, instance, workspaceDir: worktreeDir });
-      processes = [...processes, ...loaded];
+      processes = loaded;
+      if (loaded.length === 0) {
+        auditLoadFailure = { frame: null, kind: 'missing-host-process-audit', message: '宿主进程审计目录缺少当前作业轮次记录，禁止回退使用内联进程列表' };
+      }
     } catch (e) {
       const kind = e?.code === 'contract.bad-path' ? 'audit-path-violation' : 'missing-attempt';
       auditLoadFailure = { frame: null, kind, message: why(e) };

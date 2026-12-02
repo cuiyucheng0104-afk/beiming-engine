@@ -1195,3 +1195,90 @@ test('进程审计多步汇总不占成本账本、成本零丢失、跨 attempt
   assert.equal(audit2.length, 2);
   assert.ok(audit2.every((p) => p.attempt === 2 && p.pid >= 3102));
 });
+
+test('进程审计边界加固：大小写未建子目录重叠拒收、预检 EIO 可重试、异源 (jobId, attempt, instance) 拒收不静默覆盖', async (t) => {
+  const base = tempDir(t, 'proc-audit-harden');
+  const wsDir = join(base, 'CaseWorktree');
+  const hostAuditDir = join(base, 'host-audit');
+  mkdirSync(join(wsDir, 'sub'), { recursive: true });
+  mkdirSync(hostAuditDir, { recursive: true });
+
+  const baseRecord = {
+    jobId: 'current',
+    attempt: 2,
+    instance: '1-a1b2c3d4',
+    processes: [{ pid: 4100, file: 'core-render', args: ['--host', 'offscreen'], in: 0, out: 2, status: 'succeeded', code: 0 }],
+  };
+
+  // 1. 大小写不敏感平台（darwin/win32）下，未创建子目录的大小写变体路径不得绕过工作区重叠校验，且不得先建目录
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    const upperSub = join(base, 'CASEWORKTREE', 'sub', 'new-audit-subdir');
+    assert.throws(
+      () => jobs.resolveHostAuditPath(upperSub, 'current', { workspaceDir: wsDir, createDir: true }),
+      (err) => err?.code === 'contract.bad-path',
+    );
+    assert.equal(existsSync(join(wsDir, 'sub', 'new-audit-subdir')), false, '重叠路径被拒前不得提前创建子目录');
+  }
+
+  // 2. tryAppendProcessAudit 路径预检阶段 lstatSync 报 EIO 时返回可重试状态，而非直接抛出
+  const origLstat = fs.lstatSync;
+  let injectedEio = false;
+  const lstatMock = t.mock.method(fs, 'lstatSync', (target, ...rest) => {
+    if (!injectedEio && typeof target === 'string' && target.endsWith('current.process-audit.jsonl')) {
+      injectedEio = true;
+      throw Object.assign(new Error('input/output error'), { code: 'EIO' });
+    }
+    return origLstat(target, ...rest);
+  });
+  const eioRes = jobs.tryAppendProcessAudit(hostAuditDir, baseRecord, { workspaceDir: wsDir });
+  lstatMock.mock.restore();
+  assert.equal(injectedEio, true);
+  assert.equal(eioRes.ok, false);
+  assert.equal(eioRes.retryable, true);
+  assert.equal(eioRes.code, 'EIO');
+  assert.equal(eioRes.pendingRecord?.jobId, 'current');
+  assert.equal(eioRes.pendingRecord?.attempt, 2);
+
+  // 安全违例 contract.bad-path 仍必须直接抛出
+  assert.throws(
+    () => jobs.tryAppendProcessAudit(join(wsDir, 'sub'), baseRecord, { workspaceDir: wsDir }),
+    (err) => err?.code === 'contract.bad-path',
+  );
+
+  // 3. prepareProcessAuditRecord 拒绝异源 jobId / attempt / instance，绝不静默改写
+  assert.throws(
+    () => jobs.prepareProcessAuditRecord({ ...baseRecord, processes: [{ pid: 4101, file: 'core-render', jobId: 'other-job' }] }),
+    (err) => err?.code === 'contract.bad-value',
+  );
+  assert.throws(
+    () => jobs.prepareProcessAuditRecord({ ...baseRecord, processes: [{ pid: 4101, file: 'core-render', attempt: 1 }] }),
+    (err) => err?.code === 'contract.bad-value',
+  );
+  assert.throws(
+    () => jobs.prepareProcessAuditRecord({ ...baseRecord, processes: [{ pid: 4101, file: 'core-render', instance: '2-deadbeef' }] }),
+    (err) => err?.code === 'contract.bad-value',
+  );
+
+  // 4. 队列 recordProcessAudit 同样拒绝异源 jobId / attempt
+  const ws = jobs.openWorkspace(join(base, 'q-ws'));
+  writeFileSync(ws.resolve('film.json'), JSON.stringify({
+    format: 'film/3.0', id: 'demo', output: { size: [16, 16], fps: '24', frames: 1 },
+    shots: [{ id: 's01', in: 0, out: 1, source: 'core', host: 'offscreen', mode: 'build-script', entry: 'shots/s01.mjs', colorRef: 'scene' }],
+    style: { view: { scene: 'linear', display: 'srgb' } }, predicates: { base: [] }, delivery: { master: 'test' },
+  }));
+  writeFileSync(ws.resolve('shots/s01.mjs'), 'export const ok = true;\n');
+  ws.commitRevision(0);
+  const queue = jobs.loadQueue(ws.root, {
+    processAuditDir: hostAuditDir,
+    handlers: {
+      draft: ({ recordProcessAudit }) => {
+        recordProcessAudit({ pid: 4102, file: 'core-render', jobId: 'wrong-job', attempt: 1 });
+        return { ok: true };
+      },
+    },
+  });
+  const queued = queue.enqueue({ id: 'right-job', kind: 'draft', rev: 0 });
+  const failed = await queue.runJob(queued.id);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.error ?? '', /不符/);
+});

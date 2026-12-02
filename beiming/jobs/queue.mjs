@@ -938,6 +938,10 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
       };
       const recordProcessAudit = entry => {
         if (!isPlainObject(entry)) throw new TypeError('进程审计条目必须是普通对象。');
+        if ((entry.jobId !== undefined && entry.jobId !== job.id) || (entry.attempt !== undefined && entry.attempt !== attempt)
+          || (entry.instance !== undefined && job.instance !== undefined && entry.instance !== job.instance)) {
+          throw Object.assign(new Error('进程审计条目的 jobId/attempt/instance 与当前作业轮次不符。'), { code: 'contract.bad-value' });
+        }
         auditProcesses.push(jsonValue({ ...entry, jobId: job.id, attempt, ...(job.instance !== undefined && { instance: job.instance }) }));
       };
       const withAudit = out => (auditProcesses.length ? { ...out, auditProcesses } : out);

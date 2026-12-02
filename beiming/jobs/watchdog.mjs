@@ -628,28 +628,44 @@ export function createJobWatchdog(input) {
     return entry;
   }
 
+  function probeSpawnError(file, cwd, env) {
+    if (cwd !== undefined) {
+      try { if (!fs.statSync(cwd).isDirectory()) return 'ENOTDIR'; } catch (e) { if (e?.code) return e.code; }
+    }
+    const check = (target) => {
+      try {
+        if (fs.statSync(target).isDirectory()) return 'EACCES';
+        fs.accessSync(target, fs.constants.X_OK);
+        return null;
+      } catch (e) { return e?.code ?? null; }
+    };
+    if (/[\\/]/.test(file)) return check(file) ?? 'ENOEXEC';
+    const pathVar = env?.PATH ?? env?.Path ?? process.env.PATH ?? '';
+    let fallback = 'ENOENT';
+    for (const dir of pathVar.split(path.delimiter).filter(Boolean)) {
+      const code = check(path.join(dir, file));
+      if (code === null) return 'ENOEXEC';
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') fallback = code;
+    }
+    return fallback;
+  }
+
   function flushProcessAudit() {
     if (!auditCfg || auditEntries.length === 0) return auditStatus;
     if (auditCfg.auditDir === undefined) {
       auditStatus = { ok: true, retryable: false, deferred: true, count: auditEntries.length };
-      auditCfg.onStatus?.(auditStatus);
-      return auditStatus;
-    }
-    try {
-      auditStatus = tryAppendProcessAudit(
-        auditCfg.auditDir,
-        {
-          jobId: auditCfg.jobId,
-          attempt: auditCfg.attempt,
+    } else {
+      try {
+        auditStatus = tryAppendProcessAudit(auditCfg.auditDir, {
+          jobId: auditCfg.jobId, attempt: auditCfg.attempt,
           ...(auditCfg.instance !== undefined && { instance: auditCfg.instance }),
           processes: auditEntries,
-        },
-        { workspaceDir: auditCfg.workspaceDir },
-      );
-    } catch (error) {
-      auditStatus = { ok: false, retryable: false, code: error?.code ?? 'EIO', error: error?.message || String(error) };
+        }, { workspaceDir: auditCfg.workspaceDir });
+      } catch (error) {
+        auditStatus = { ok: false, retryable: false, code: error?.code ?? 'EIO', error: error?.message || String(error) };
+      }
     }
-    auditCfg.onStatus?.(auditStatus);
+    try { auditCfg.onStatus?.(auditStatus); } catch {}
     return auditStatus;
   }
 
@@ -685,10 +701,16 @@ export function createJobWatchdog(input) {
       const procAudit = safe.audit === undefined ? {} : snapshot(safe.audit, 'spawnManaged 的 audit', ['renderer', 'step', 'frame', 'frames', 'in', 'out', 'shot']);
       if (violation) throw violation; // 已经越线：不再起新进程
       if (closed) throw bad('看门狗已经关闭。');
-      const child = spawn(file, args, { cwd, env, stdio, detached: posix, windowsHide: true });
+      let child;
+      try {
+        child = spawn(file, args, { cwd, env, stdio, detached: posix, windowsHide: true });
+      } catch (err) {
+        recordAuditEntry({ ...procAudit, pid: null, file, args: [...args], command: [file, ...args], status: 'spawn-failed', spawnError: err?.code ?? 'SPAWN_ERROR' });
+        throw coded('env.missing-tool', `起不了进程：${file}`, { cause: err });
+      }
       if (child.pid === undefined) {
-        child.once('error', () => {});
-        recordAuditEntry({ ...procAudit, pid: null, file, args: [...args], command: [file, ...args], status: 'spawn-failed', spawnError: 'ENOENT' });
+        const failedEntry = recordAuditEntry({ ...procAudit, pid: null, file, args: [...args], command: [file, ...args], status: 'spawn-failed', spawnError: probeSpawnError(file, cwd, env) });
+        child.once('error', (err) => { if (failedEntry && typeof err?.code === 'string' && err.code) failedEntry.spawnError = err.code; });
         throw coded('env.missing-tool', `起不了进程：${file}`);
       }
       register(child, posix, false); // 自己 detached 起的，一定是组长，不用再对进程表

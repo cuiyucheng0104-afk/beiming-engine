@@ -1282,4 +1282,81 @@ test('看门狗进程审计：ENOSPC 写盘失败绝不卡死终渲租约、保�
   assert.equal(failedAudit.length, 1);
   assert.equal(failedAudit[0].status, 'spawn-failed');
   assert.equal(failedAudit[0].pid, null);
+  assert.equal(failedAudit[0].spawnError, 'ENOENT');
+});
+
+test('看门狗进程审计边界加固：onStatus 抛错不吞任务返回值与原始错误且照还租约，无执行权限文件记录真实 EACCES', async (t) => {
+  const { base, dir } = workspace(t);
+  const hostAuditDir = path.join(base, 'host-audit-harden');
+  fs.mkdirSync(hostAuditDir, { recursive: true });
+  const scheduler = new Scheduler({ totalMB: 1000, previewReserveMB: 200, budgetsMB: { final: 800, draft: 600, preview: 200, verify: 100 } });
+
+  // 1. audit.onStatus 抛 ENOSPC 时，成功任务的返回值 42 必须原样返回且租约正常释放
+  const okVal = await runWithWatchdog({
+    scheduler,
+    scheduleSpec: { kind: 'final' },
+    quotas: { diskQuotaBytes: 64 * MB },
+    workspaceDir: dir,
+    audit: {
+      jobId: 'onstatus-ok',
+      attempt: 1,
+      auditDir: hostAuditDir,
+      onStatus: () => { throw Object.assign(new Error('disk full in callback'), { code: 'ENOSPC' }); },
+    },
+  }, async ({ watchdog }) => {
+    const child = watchdog.spawnManaged(node, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+    await new Promise((resolve) => child.once('exit', resolve));
+    return 42;
+  });
+  assert.equal(okVal, 42, 'onStatus 抛错不得覆盖正常任务返回值');
+
+  // 2. audit.onStatus 抛 ENOSPC 时，失败任务的原始错误（exitCode: 17）必须原样保留且租约正常释放
+  const boom = Object.assign(new Error('render failed'), { exitCode: 17 });
+  const caught = await rejected(runWithWatchdog({
+    scheduler,
+    scheduleSpec: { kind: 'final' },
+    quotas: { diskQuotaBytes: 64 * MB },
+    workspaceDir: dir,
+    audit: {
+      jobId: 'onstatus-fail',
+      attempt: 1,
+      auditDir: hostAuditDir,
+      onStatus: () => { throw Object.assign(new Error('disk full in callback'), { code: 'ENOSPC' }); },
+    },
+  }, async ({ watchdog }) => {
+    const child = watchdog.spawnManaged(node, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+    await new Promise((resolve) => child.once('exit', resolve));
+    throw boom;
+  }));
+  assert.equal(caught, boom, 'onStatus 抛错不得覆盖原始任务错误');
+  assert.equal(caught.exitCode, 17);
+
+  // 两次 onStatus 抛错后调度器租约均已释放，下一单终渲可立即拿租约
+  const leased = await Promise.race([
+    runWithWatchdog({ scheduler, scheduleSpec: { kind: 'final' }, quotas: {} }, async () => 'lease-free'),
+    delay(2000).then(() => 'DEADLOCKED'),
+  ]);
+  assert.equal(leased, 'lease-free');
+
+  // 3. POSIX 下拉起无执行权限的普通文件，审计记录必须记为 EACCES 而非 ENOENT
+  if (posix) {
+    const nonExecFile = path.join(base, 'not-executable.txt');
+    fs.writeFileSync(nonExecFile, 'plain text\n', { mode: 0o644 });
+    await assert.rejects(
+      () => runWithWatchdog({
+        scheduler,
+        scheduleSpec: { kind: 'final' },
+        quotas: { diskQuotaBytes: 64 * MB },
+        workspaceDir: dir,
+        audit: { jobId: 'spawn-eacces', attempt: 1, auditDir: hostAuditDir },
+      }, async ({ watchdog }) => {
+        watchdog.spawnManaged(nonExecFile, [], { audit: { in: 0, out: 1 } });
+      }),
+      (err) => err?.code === 'env.missing-tool',
+    );
+    const eaccesAudit = jobs.readProcessAudit(hostAuditDir, { jobId: 'spawn-eacces', attempt: 1, workspaceDir: dir });
+    assert.equal(eaccesAudit.length, 1);
+    assert.equal(eaccesAudit[0].status, 'spawn-failed');
+    assert.equal(eaccesAudit[0].spawnError, 'EACCES');
+  }
 });

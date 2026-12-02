@@ -565,12 +565,26 @@ export function quoteFromDraft({ draftFrames, draftGpuSeconds, draftWallMs, draf
 const AUDIT_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW ?? 0);
 const AUDIT_READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
 const AUDIT_STATUSES = new Set(['succeeded', 'failed', 'timed-out', 'spawn-failed', 'running']);
+const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
 const auditError = (code, message, Base = Error) => Object.assign(new Base(message), { code });
+const normCase = (p) => (CASE_INSENSITIVE_FS ? p.toLowerCase() : p);
 const insidePath = (parent, child) => {
-  const rel = path.relative(parent, child);
+  const rel = path.relative(normCase(parent), normCase(child));
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 };
 const tryRealNative = (target) => { try { return fs.realpathSync.native(target); } catch { return target; } };
+function canonicalizePath(target) {
+  let cur = path.resolve(target);
+  const tail = [];
+  while (!fs.lstatSync(cur, { throwIfNoEntry: false })) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    tail.push(path.basename(cur));
+    cur = parent;
+  }
+  const base = tryRealNative(cur);
+  return tail.length ? path.join(base, ...tail.reverse()) : base;
+}
 
 function assertNoSymlinkSegments(absDir, createDir) {
   let startDir = path.parse(absDir).root;
@@ -594,23 +608,24 @@ function assertNoSymlinkSegments(absDir, createDir) {
       if (!created || created.isSymbolicLink() || !created.isDirectory()) throw auditError('contract.bad-path', '进程审计目录创建后校验失败。');
     }
   }
-  return fs.lstatSync(absDir, { throwIfNoEntry: false }) ? fs.realpathSync.native(absDir) : path.join(tryRealNative(startDir), rel);
+  return canonicalizePath(absDir);
 }
 
-/** 校验并解析宿主独占进程审计目录及作业审计文件路径：逐级防符号链接、拒绝与沙箱工作区重叠。 */
+/** 校验并解析宿主独占进程审计目录及作业审计文件路径：逐级防符号链接、大小写规范化防工作区重叠。 */
 export function resolveHostAuditPath(auditDir, jobId, { workspaceDir = null, createDir = false } = {}) {
   if (typeof auditDir !== 'string' || !auditDir.trim() || auditDir.includes('\0')) throw auditError('usage.bad-argument', '进程审计目录必须是非空字符串路径。', TypeError);
   if (auditDir.split(/[\\/]/).includes('..')) throw auditError('contract.bad-path', '进程审计目录路径不得包含 .. 段。');
   const absDir = path.resolve(auditDir);
   if (path.parse(absDir).root === absDir) throw auditError('contract.bad-path', '进程审计目录不得是文件系统根目录。');
   const safeId = jobId === null ? null : checkJobId(jobId);
-  const realDir = assertNoSymlinkSegments(absDir, createDir);
+  let realDir = assertNoSymlinkSegments(absDir, false);
   for (const ws of (Array.isArray(workspaceDir) ? workspaceDir : [workspaceDir]).filter((w) => typeof w === 'string' && w.trim())) {
-    const wsAbs = path.resolve(ws), wsReal = tryRealNative(wsAbs);
+    const wsAbs = path.resolve(ws), wsReal = canonicalizePath(wsAbs);
     if (insidePath(wsAbs, absDir) || insidePath(absDir, wsAbs) || insidePath(wsReal, realDir) || insidePath(realDir, wsReal)) {
       throw auditError('contract.bad-path', '进程审计目录必须位于沙箱工作区之外的宿主独占目录。');
     }
   }
+  if (createDir) realDir = assertNoSymlinkSegments(absDir, true);
   if (safeId === null) return { dir: realDir, file: null };
   const file = path.join(realDir, `${safeId}.process-audit.jsonl`);
   const fst = fs.lstatSync(file, { throwIfNoEntry: false });
@@ -620,23 +635,19 @@ export function resolveHostAuditPath(auditDir, jobId, { workspaceDir = null, cre
 
 function normalizeAuditProcess(proc, { jobId, attempt, instance }) {
   plain(proc, '进程审计条目');
+  if (proc.jobId !== undefined && proc.jobId !== jobId) throw auditError('contract.bad-value', `进程审计条目的 jobId（${String(proc.jobId)}）与目标作业（${jobId}）不符。`);
+  if (proc.attempt !== undefined && proc.attempt !== attempt) throw auditError('contract.bad-value', `进程审计条目的 attempt（${String(proc.attempt)}）与目标轮次（${attempt}）不符。`);
+  if (proc.instance !== undefined && instance !== undefined && proc.instance !== instance) throw auditError('contract.bad-value', `进程审计条目的 instance（${String(proc.instance)}）与目标实例（${instance}）不符。`);
   const command = Array.isArray(proc.command) && proc.command.length > 0 && proc.command.every((a) => typeof a === 'string')
     ? [...proc.command]
-    : (typeof proc.file === 'string' && proc.file.trim()
-        ? [proc.file, ...(Array.isArray(proc.args) ? proc.args.map(String) : [])]
-        : null);
+    : (typeof proc.file === 'string' && proc.file.trim() ? [proc.file, ...(Array.isArray(proc.args) ? proc.args.map(String) : [])] : null);
   if (!command) throw auditError('usage.bad-argument', '进程审计条目必须提供真实可执行命令（command 或 file）。', TypeError);
   const status = proc.status ?? 'succeeded';
   if (!AUDIT_STATUSES.has(status)) throw auditError('usage.bad-argument', `进程审计状态无效：${String(status)}`, RangeError);
-  const entry = {
-    jobId,
-    attempt,
-    ...(instance !== undefined && { instance }),
+  return {
+    jobId, attempt, ...(instance !== undefined && { instance }),
     pid: Number.isSafeInteger(proc.pid) && proc.pid >= 1 ? proc.pid : null,
-    file: command[0],
-    args: command.slice(1),
-    command,
-    status,
+    file: command[0], args: command.slice(1), command, status,
     ...(typeof proc.outerFile === 'string' && proc.outerFile ? { outerFile: proc.outerFile } : {}),
     ...(typeof proc.backend === 'string' && proc.backend ? { backend: proc.backend } : {}),
     ...(typeof proc.renderer === 'string' && proc.renderer ? { renderer: proc.renderer } : {}),
@@ -651,28 +662,17 @@ function normalizeAuditProcess(proc, { jobId, attempt, instance }) {
     ...(typeof proc.spawnError === 'string' && proc.spawnError ? { spawnError: proc.spawnError } : {}),
     recordedAt: typeof proc.recordedAt === 'string' && proc.recordedAt ? proc.recordedAt : new Date().toISOString(),
   };
-  return entry;
 }
 
 export function prepareProcessAuditRecord(record) {
   plain(record, '进程审计记录');
   const jobId = checkJobId(record.jobId);
-  if (!Number.isSafeInteger(record.attempt) || record.attempt < 1) {
-    throw auditError('usage.bad-argument', '进程审计必须显式绑定正整数 attempt。', RangeError);
-  }
-  const attempt = record.attempt;
-  const instance = record.instance === undefined ? undefined : record.instance;
-  if (instance !== undefined && (typeof instance !== 'string' || !instancePattern.test(instance))) {
-    throw auditError('usage.bad-argument', '进程审计的 instance 必须是有效作业实例标识。', TypeError);
-  }
-  if (!Array.isArray(record.processes) || record.processes.length === 0) {
-    throw auditError('usage.bad-argument', '进程审计记录必须包含至少一条进程条目。', RangeError);
-  }
+  if (!Number.isSafeInteger(record.attempt) || record.attempt < 1) throw auditError('usage.bad-argument', '进程审计必须显式绑定正整数 attempt。', RangeError);
+  const { attempt, instance } = record;
+  if (instance !== undefined && (typeof instance !== 'string' || !instancePattern.test(instance))) throw auditError('usage.bad-argument', '进程审计的 instance 必须是有效作业实例标识。', TypeError);
+  if (!Array.isArray(record.processes) || record.processes.length === 0) throw auditError('usage.bad-argument', '进程审计记录必须包含至少一条进程条目。', RangeError);
   return {
-    format: PROCESS_AUDIT_FORMAT,
-    ...(instance !== undefined && { instance }),
-    jobId,
-    attempt,
+    format: PROCESS_AUDIT_FORMAT, ...(instance !== undefined && { instance }), jobId, attempt,
     processes: record.processes.map((proc) => normalizeAuditProcess(proc, { jobId, attempt, instance })),
     recordedAt: typeof record.recordedAt === 'string' && record.recordedAt ? record.recordedAt : new Date().toISOString(),
   };
@@ -685,15 +685,11 @@ export function appendProcessAudit(auditDir, record, { workspaceDir = null, lock
   return withFileLock(file, (locked) => {
     const target = locked();
     const fst = fs.lstatSync(target, { throwIfNoEntry: false });
-    if (fst && (fst.isSymbolicLink() || !fst.isFile())) {
-      throw auditError('contract.bad-path', '进程审计文件必须是普通文件，不得是符号链接。');
-    }
+    if (fst && (fst.isSymbolicLink() || !fst.isFile())) throw auditError('contract.bad-path', '进程审计文件必须是普通文件，不得是符号链接。');
     let fd;
     try {
       fd = fs.openSync(target, AUDIT_WRITE_FLAGS, 0o600);
-      if (!fs.fstatSync(fd).isFile()) {
-        throw auditError('contract.bad-path', '进程审计目标必须是普通文件。');
-      }
+      if (!fs.fstatSync(fd).isFile()) throw auditError('contract.bad-path', '进程审计目标必须是普通文件。');
       fs.writeSync(fd, `${JSON.stringify(row)}\n`, null, 'utf8');
       fs.fsyncSync(fd);
     } catch (error) {
@@ -706,18 +702,14 @@ export function appendProcessAudit(auditDir, record, { workspaceDir = null, lock
   }, lockTimeoutMs, '进程审计');
 }
 
-/** 安全写盘封装：安全/入参违规仍抛出，磁盘写满（ENOSPC）等 I/O 故障返回可重试状态而不拖垮租约释放或子进程结果。 */
+/** 安全写盘封装：安全/入参违规仍抛出，路径预检与写入期的 ENOSPC/EIO 等 I/O 故障统一返回可重试状态。 */
 export function tryAppendProcessAudit(auditDir, record, options = {}) {
   const row = prepareProcessAuditRecord(record);
-  resolveHostAuditPath(auditDir, row.jobId, { workspaceDir: options.workspaceDir ?? null, createDir: false });
   try {
-    const { path: target } = appendProcessAudit(auditDir, row, options);
-    return { ok: true, retryable: false, path: target, record: row };
+    return { ok: true, retryable: false, path: appendProcessAudit(auditDir, row, options).path, record: row };
   } catch (error) {
     const code = typeof error?.code === 'string' ? error.code : '';
-    if (code.startsWith('contract.') || code.startsWith('usage.') || error instanceof TypeError || error instanceof RangeError) {
-      throw error;
-    }
+    if (code.startsWith('contract.') || code.startsWith('usage.') || error instanceof TypeError || error instanceof RangeError) throw error;
     return { ok: false, retryable: true, code: code || 'EIO', error: error?.message || String(error), pendingRecord: row };
   }
 }
@@ -725,12 +717,9 @@ export function tryAppendProcessAudit(auditDir, record, options = {}) {
 /** 按 (jobId, attempt) 严格读取宿主独占进程审计记录；省略或非法 attempt 一律拒收，合并同轮全部步骤不丢记录。 */
 export function readProcessAudit(auditDir, { jobId, attempt, instance, workspaceDir = null } = {}) {
   const safeId = checkJobId(jobId);
-  if (!Number.isSafeInteger(attempt) || attempt < 1) {
-    throw auditError('usage.bad-argument', '读取进程审计必须显式指定正整数 attempt，禁止省略轮次。', RangeError);
-  }
+  if (!Number.isSafeInteger(attempt) || attempt < 1) throw auditError('usage.bad-argument', '读取进程审计必须显式指定正整数 attempt，禁止省略轮次。', RangeError);
   const { file } = resolveHostAuditPath(auditDir, safeId, { workspaceDir, createDir: false });
-  let fd;
-  let content;
+  let fd, content;
   try {
     fd = fs.openSync(file, AUDIT_READ_FLAGS);
     if (!fs.fstatSync(fd).isFile()) throw auditError('contract.bad-path', '进程审计文件必须是普通文件。');
@@ -746,24 +735,11 @@ export function readProcessAudit(auditDir, { jobId, attempt, instance, workspace
   content.split('\n').forEach((line, index) => {
     if (!line.trim()) return;
     let parsed;
-    try {
-      parsed = JSON.parse(line);
-    } catch (error) {
-      throw new Error(`进程审计第 ${index + 1} 行损坏：${error.message}`, { cause: error });
-    }
-    if (!isPlainObject(parsed) || parsed.format !== PROCESS_AUDIT_FORMAT || !Array.isArray(parsed.processes)) {
-      throw new Error(`进程审计第 ${index + 1} 行格式无效。`);
-    }
-    if (parsed.jobId !== safeId || parsed.attempt !== attempt) return;
-    if (instance !== undefined && parsed.instance !== instance) return;
+    try { parsed = JSON.parse(line); } catch (error) { throw new Error(`进程审计第 ${index + 1} 行损坏：${error.message}`, { cause: error }); }
+    if (!isPlainObject(parsed) || parsed.format !== PROCESS_AUDIT_FORMAT || !Array.isArray(parsed.processes)) throw new Error(`进程审计第 ${index + 1} 行格式无效。`);
+    if (parsed.jobId !== safeId || parsed.attempt !== attempt || (instance !== undefined && parsed.instance !== instance)) return;
     for (const proc of parsed.processes) {
-      matched.push({
-        ...proc,
-        format: PROCESS_AUDIT_FORMAT,
-        jobId: parsed.jobId,
-        attempt: parsed.attempt,
-        ...(parsed.instance !== undefined ? { instance: parsed.instance } : {}),
-      });
+      matched.push({ ...proc, format: PROCESS_AUDIT_FORMAT, jobId: parsed.jobId, attempt: parsed.attempt, ...(parsed.instance !== undefined ? { instance: parsed.instance } : {}) });
     }
   });
   return matched;
