@@ -118,9 +118,11 @@ fn non_negative(v: &Value, at: &str) -> R<f64> {
     let x = number(v, at)?;
     if x >= 0.0 { Ok(x) } else { Err(bad(at, format!("不能小于 0，现在是 {x}"))) }
 }
-fn non_negative_f32(v: &Value, at: &str) -> R<f64> {
+/// 高光等级上限：着色器按 `2.0 * specular_ior_level` 算电介质 F0 倍数，必须留在 f32 有限范围内。
+const SPECULAR_IOR_LEVEL_MAX: f64 = 1e38;
+fn specular_ior_level(v: &Value, at: &str) -> R<f64> {
     let x = non_negative(v, at)?;
-    if (x as f32).is_finite() { Ok(x) } else { Err(bad(at, format!("超出单精度有限范围，现在是 {x}"))) }
+    if x <= SPECULAR_IOR_LEVEL_MAX { Ok(x) } else { Err(bad(at, format!("必须在 [0, 1e38] 里，现在是 {x}"))) }
 }
 fn unit(v: &Value, at: &str) -> R<f64> {
     let x = number(v, at)?;
@@ -745,7 +747,7 @@ fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
         roughness: o.get("roughness").map(|x| unit(x, &join(at, "roughness"))).transpose()?,
         emission_color: o.get("emissionColor").map(|c| rgb(c, &join(at, "emissionColor"), false)).transpose()?,
         emission_strength: o.get("emissionStrength").map(|x| non_negative(x, &join(at, "emissionStrength"))).transpose()?,
-        specular_ior_level: o.get("specularIorLevel").map(|x| non_negative_f32(x, &join(at, "specularIorLevel"))).transpose()?,
+        specular_ior_level: o.get("specularIorLevel").map(|x| specular_ior_level(x, &join(at, "specularIorLevel"))).transpose()?,
         anisotropic: o.get("anisotropic").map(|x| unit(x, &join(at, "anisotropic"))).transpose()?,
         anisotropic_rotation: o.get("anisotropicRotation").map(|x| unit(x, &join(at, "anisotropicRotation"))).transpose()?,
     })
@@ -2024,13 +2026,14 @@ mod tests {
         let p = parse_manifest(&v).unwrap();
         assert_eq!(p.materials[0].params.specular_ior_level, Some(2.5));
         assert_eq!(err_of(|v| v["materials"][0]["params"]["specularIorLevel"] = json!(-0.1)).code, BAD_VALUE);
+        assert_eq!(err_of(|v| v["materials"][0]["params"]["specularIorLevel"] = json!(2e38)).code, BAD_VALUE);
         assert_eq!(err_of(|v| v["materials"][0]["params"]["specularIorLevel"] = json!(1e39)).code, BAD_VALUE);
         let mut v_max = manifest();
         v_max["materials"][0]["params"]["specularIorLevel"] = json!(1e38);
         let p_max = parse_manifest(&v_max).unwrap();
         let mut gm_max = scene::GpuMaterial::default();
         material_record(&mut gm_max, &p_max.materials[0]);
-        assert!(gm_max.specular_ior_level.is_finite());
+        assert!((2.0 * gm_max.specular_ior_level).is_finite());
         assert_eq!(err_of(|v| v["materials"][0]["pattern"][1]["set"]["specularIorLevel"] = json!(0.2)).code, UNSUPPORTED);
         assert_eq!(err_of(|v| v["materials"][0]["pattern"][1]["set"]["anisotropic"] = json!(0.5)).code, UNSUPPORTED);
         assert_eq!(err_of(|v| v["materials"][0]["pattern"][1]["set"]["anisotropicRotation"] = json!(0.25)).code, UNSUPPORTED);

@@ -721,9 +721,10 @@ const NODE_TANGENT_AXIS_Y: u32 = 1u;
 const NODE_TANGENT_AXIS_Z: u32 = 2u;
 
 // kernel/svm/tex_coord.h:345-417: svm_node_tangent 的 RADIAL 一支（kernel/geom/object.h:201-216 object_normal_transform）。
-// n0、n1、n2 是逆转置矩阵的三行，第 i 分量 dot(n_i, t) 对应 Cycles 的 transform_direction_transposed(&itfm, t)；
-// N 是着色法线（sd->N）。非退化输入逐位同 Cycles；径向轴心零切线、与 N 近共线（例如 x=0 的 YZ 平面配径向 Z，含 16 位
-// 法线量化误差）或非有限输入在原式里会做 0/0 出 NaN 或放大噪声，这里回退到确定性正交基 make_orthonormals(N).a
+// n0、n1、n2 是逆转置矩阵 M_n 的三行，第 i 分量 dot(n_i, t) 对应 Cycles 的 transform_direction_transposed(&itfm, t)；
+// N 是着色法线（sd->N）。常规非退化输入逐位同 Cycles；先做尺度无关单位化，并用缩放伴随矩阵 adj(R)*N 把 N 拉回对象空间
+// 判共线（消除非等比实例缩放对 16 位法线量化误差的放大，如 x=0 的 YZ 平面加 X 缩放 10 倍），再做世界空间正交化与有限性守卫，
+// 退化或非有限输入回退到确定性正交基 make_orthonormals(N).a
 fn svm_node_tangent_radial(axis: u32, generated: vec3f, n0: vec3f, n1: vec3f, n2: vec3f, N: vec3f) -> vec3f {
   var tangent: vec3f;
   if (axis == NODE_TANGENT_AXIS_X) {
@@ -733,19 +734,58 @@ fn svm_node_tangent_radial(axis: u32, generated: vec3f, n0: vec3f, n1: vec3f, n2
   } else {
     tangent = vec3f(-(generated.y - 0.5), generated.x - 0.5, 0.0);
   }
+  let t_obj = safe_unit_vec3(tangent);
+  if (dot(t_obj, t_obj) <= 0.5 || !vec3_finite(n0) || !vec3_finite(n1) || !vec3_finite(n2) || !vec3_finite(N)) {
+    return make_orthonormals(N).a;
+  }
+  let m_scale = max(
+    max(abs(n0.x), max(abs(n0.y), abs(n0.z))),
+    max(max(abs(n1.x), max(abs(n1.y), abs(n1.z))), max(abs(n2.x), max(abs(n2.y), abs(n2.z))))
+  );
+  if (m_scale < 1.17549435e-38) {
+    return make_orthonormals(N).a;
+  }
+  let r0 = n0 / m_scale;
+  let r1 = n1 / m_scale;
+  let r2 = n2 / m_scale;
+  // M_n 把对象空间法线 N_obj 映到世界空间 N，故 adj(R) * N 与 N_obj 共线；在对象空间判共线不被非等比缩放放大法线量化误差
+  let u_obj = N.x * cross(r1, r2) + N.y * cross(r2, r0) + N.z * cross(r0, r1);
+  let n_obj = safe_unit_vec3(u_obj);
+  if (dot(n_obj, n_obj) <= 0.5) {
+    return make_orthonormals(N).a;
+  }
+  let co = cross(t_obj, n_obj);
+  if (dot(co, co) <= 1e-8) {
+    return make_orthonormals(N).a;
+  }
+  let t_scaled = vec3f(dot(r0, t_obj), dot(r1, t_obj), dot(r2, t_obj));
+  let t_unit = safe_unit_vec3(t_scaled);
+  if (dot(t_unit, t_unit) <= 0.5) {
+    return make_orthonormals(N).a;
+  }
+  let cu = cross(t_unit, N);
+  if (dot(cu, cu) <= 1e-8) {
+    return make_orthonormals(N).a;
+  }
   let t_world = vec3f(dot(n0, tangent), dot(n1, tangent), dot(n2, tangent));
   let t_l2 = dot(t_world, t_world);
-  if (t_l2 > 1e-12 && t_l2 <= 3.4028234e38) {
-    tangent = t_world / sqrt(t_l2);
-    let c = cross(tangent, N);
-    let c_l2 = dot(c, c);
-    if (c_l2 > 1e-8 && c_l2 <= 3.4028234e38) {
-      let b = c / sqrt(c_l2);
-      let b2 = dot(b, b);
-      if (b2 >= 0.99 && b2 <= 1.01) {
-        return cross(N, b);
-      }
-    }
+  var t_dir: vec3f;
+  if (vec3_finite(t_world) && (bitcast<u32>(t_l2) & 0x7fffffffu) < 0x7f800000u && t_l2 > 1e-30) {
+    t_dir = t_world / sqrt(t_l2);
+  } else {
+    t_dir = t_unit;
+  }
+  let c = cross(t_dir, N);
+  let c_l2 = dot(c, c);
+  var b: vec3f;
+  if (vec3_finite(c) && (bitcast<u32>(c_l2) & 0x7fffffffu) < 0x7f800000u && c_l2 > 1e-30) {
+    b = c / sqrt(c_l2);
+  } else {
+    b = safe_unit_vec3(cu);
+  }
+  let b2 = dot(b, b);
+  if (vec3_finite(b) && b2 >= 0.99 && b2 <= 1.01) {
+    return cross(N, b);
   }
   return make_orthonormals(N).a;
 }

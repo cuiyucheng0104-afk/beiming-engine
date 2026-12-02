@@ -68,6 +68,14 @@ test('场景包材质的节点图：与图案节点同时出现、输出接到�
   okTan.materials[0].params.anisotropic = 0.8;
   okTan.materials[0].graph.outputs.tangent = { node: 'r', output: 'value' };
   assert.deepEqual(loaded.validate(okTan).schemaErrors, []);
+  const okSpecMax = JSON.parse(text);
+  okSpecMax.materials[0].params.specularIorLevel = 1e38;
+  assert.deepEqual(loaded.validate(okSpecMax).schemaErrors, []);
+  for (const badSpec of [2e38, 1e39]) {
+    const pack = JSON.parse(text);
+    pack.materials[0].params.specularIorLevel = badSpec;
+    assert.notDeepEqual(loaded.validate(pack).schemaErrors, [], `specularIorLevel=${badSpec} 应被 schema 拒收`);
+  }
 });
 
 test('场景包图案节点 mix.set：不得出现高光等级与各向异性参数', async () => {

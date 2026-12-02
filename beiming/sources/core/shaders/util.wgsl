@@ -556,18 +556,54 @@ fn vector_angle(a: vec3f, b: vec3f) -> f32 {
 // util/math_base.h:63: M_2PI_F
 const M_2PI_F: f32 = 6.2831853071795864;
 
+// 按整数位逐分量判断是否有限（不用浮点比较，避免快速数学折掉 NaN 比较；口径同 imaging.wgsl 的 isfinite_safe）
+fn vec3_finite(v: vec3f) -> bool {
+  return all((bitcast<vec3u>(v) & vec3u(0x7fffffffu)) < vec3u(0x7f800000u));
+}
+
+// 尺度无关的单位化：先按最大绝对分量缩放到 [-1, 1]，极短（如 1e-25）或极大（如 1e25）向量都能安全求方向而不下溢或溢出；
+// 零向量、非规格化极小量或非有限输入返回 vec3f(0.0)
+fn safe_unit_vec3(v: vec3f) -> vec3f {
+  if (!vec3_finite(v)) {
+    return vec3f(0.0);
+  }
+  let m = max(abs(v.x), max(abs(v.y), abs(v.z)));
+  if (m < 1.17549435e-38) {
+    return vec3f(0.0);
+  }
+  let s = v / m;
+  let l2 = dot(s, s);
+  if ((bitcast<u32>(l2) & 0x7fffffffu) >= 0x7f800000u || l2 <= 0.0) {
+    return vec3f(0.0);
+  }
+  let u = s / sqrt(l2);
+  let u2 = dot(u, u);
+  if (!vec3_finite(u) || u2 < 0.99 || u2 > 1.01) {
+    return vec3f(0.0);
+  }
+  return u;
+}
+
 // kernel/sample/mapping.h:46-68: make_orthonormals_tangent / make_orthonormals_safe_tangent(N, T, &a, &b)。
-// 非退化输入逐位同 Cycles make_orthonormals_tangent；零长、与 N 近共线（含 16 位法线量化误差量级）、溢出或非有限切线
-// 在 Cycles 原式里会做 0/0 出 NaN，这里照 make_orthonormals_safe_tangent 回退到确定性正交基 make_orthonormals(N)
+// 常规非退化输入逐位同 Cycles make_orthonormals_tangent；先用尺度无关单位化判共线与有限性，使极短/极大正交切线保持方向，
+// 零长、与 N 近共线（含 16 位法线量化误差量级）或非有限输入则照 make_orthonormals_safe_tangent 回退到 make_orthonormals(N)
 fn make_orthonormals_tangent(N: vec3f, T: vec3f) -> Orthonormals {
-  let t2 = dot(T, T);
-  let c = cross(N, T);
-  let l2 = dot(c, c);
-  if (t2 > 0.0 && t2 <= 3.4028234e38 && l2 > 1e-8 * t2 && l2 <= 3.4028234e38) {
-    let b = c / sqrt(l2);
-    let b2 = dot(b, b);
-    if (b2 >= 0.99 && b2 <= 1.01) {
-      return Orthonormals(cross(b, N), b);
+  let t = safe_unit_vec3(T);
+  if (dot(t, t) > 0.5 && vec3_finite(N)) {
+    let cu = cross(N, t);
+    if (dot(cu, cu) > 1e-8) {
+      let c = cross(N, T);
+      let l2 = dot(c, c);
+      var b: vec3f;
+      if (vec3_finite(c) && (bitcast<u32>(l2) & 0x7fffffffu) < 0x7f800000u && l2 > 1e-30) {
+        b = c / sqrt(l2);
+      } else {
+        b = safe_unit_vec3(cu);
+      }
+      let b2 = dot(b, b);
+      if (vec3_finite(b) && b2 >= 0.99 && b2 <= 1.01) {
+        return Orthonormals(cross(b, N), b);
+      }
     }
   }
   return make_orthonormals(N);

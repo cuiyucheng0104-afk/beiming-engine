@@ -1331,7 +1331,7 @@ test('端到端互易：各向异性 GGX（金属 F82 与电介质高光）交�
   }
 });
 
-test('端到端退化切线：零长、共线（含 x=0 YZ 平面默认径向 Z）、极值与非有限切线不产生 NaN，回退确定性正交基并保持有效光泽反射', { timeout: 300_000 }, async t => {
+test('端到端退化切线：零长、共线（含 x=0 YZ 平面及非等比缩放放大法线量化偏角）与非有限切线回退正交基；极短/极大有效切线保持方向不变', { timeout: 300_000 }, async t => {
   const code = `${shaderSource()}
 ${LUT_PRELUDE}
 @group(0) @binding(0) var<storage, read> inp: array<f32>;
@@ -1339,17 +1339,20 @@ ${LUT_PRELUDE}
 @compute @workgroup_size(64)
 fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
-  let nCases = arrayLength(&inp) / 10u;
+  let nCases = arrayLength(&inp) / 19u;
   if (i >= nCases) { return; }
-  let b = i * 10u;
+  let b = i * 19u;
   let kind = u32(inp[b]);
   let N = vec3f(inp[b + 1u], inp[b + 2u], inp[b + 3u]);
   let T_in = vec3f(inp[b + 4u], inp[b + 5u], inp[b + 6u]);
   let gen = vec3f(inp[b + 7u], inp[b + 8u], inp[b + 9u]);
-  // kind==0 直接喂 T_in；kind==1 走 svm_node_tangent_radial(Z, gen, I, N)
+  let n0 = vec3f(inp[b + 10u], inp[b + 11u], inp[b + 12u]);
+  let n1 = vec3f(inp[b + 13u], inp[b + 14u], inp[b + 15u]);
+  let n2 = vec3f(inp[b + 16u], inp[b + 17u], inp[b + 18u]);
+  // kind==0 直接喂 T_in；kind==1 走 svm_node_tangent_radial(Z, gen, n0..n2, N)
   var T = T_in;
   if (kind == 1u) {
-    T = svm_node_tangent_radial(NODE_TANGENT_AXIS_Z, gen, vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0), N);
+    T = svm_node_tangent_radial(NODE_TANGENT_AXIS_Z, gen, n0, n1, n2, N);
   }
   let onb = make_orthonormals_tangent(N, T);
   let ref_onb = make_orthonormals(N);
@@ -1370,36 +1373,57 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
   outp[c + 20u] = ev_d.eval.x; outp[c + 21u] = ev_d.pdf;
   outp[c + 22u] = f32(sp_d.label); outp[c + 23u] = sp_d.eval.x;
 }`;
+  const ID = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  // X 缩放 10 倍（Blender Z-up → 北冥 Y-up 后）：W^{-T} A 行为 (0.1,0,0), (0,0,1), (0,-1,0)，16 位法线量化偏角 1.52e-5 被放大 10× 至 1.52e-4
+  const SX10 = [[0.1, 0, 0], [0, 0, 1], [0, -1, 0]];
   const cases = [
-    ['零切线', 0, [1, 0, 0], [0, 0, 0], [0, 0, 0]],
-    ['与 N 同向', 0, [1, 0, 0], [1, 0, 0], [0, 0, 0]],
-    ['与 N 反向', 0, [0, 0, 1], [0, 0, -2], [0, 0, 0]],
-    ['极小下溢切线', 0, [1, 0, 0], [0, 1e-25, 0], [0, 0, 0]],
-    ['极大溢出切线', 0, [1, 0, 0], [0, 1e25, 0], [0, 0, 0]],
-    ['NaN 切线', 0, [1, 0, 0], [NaN, 1, 0], [0, 0, 0]],
-    ['Inf 切线', 0, [1, 0, 0], [Infinity, 0, 0], [0, 0, 0]],
-    ['x=0 YZ 平面径向 Z（t||N）', 1, [1, 0, 0], [0, 0, 0], [0.5, 0.25, 0.7]],
-    ['x=0 YZ 平面径向 Z（含 16 位法线量化偏角）', 1, [0.9999999, 1.52e-5, 0], [0, 0, 0], [0.5, 0.25, 0.7]],
-    ['径向 Z 轴心（t=0）', 1, [0, 0, 1], [0, 0, 0], [0.5, 0.5, 0.3]],
-    ['径向 Z 非有限输入', 1, [1, 0, 0], [0, 0, 0], [NaN, 0.2, 0.3]],
+    // [label, kind, N, T, gen, rows, expectOnbA (null 表示应回退 make_orthonormals(N))]
+    ['零切线', 0, [1, 0, 0], [0, 0, 0], [0, 0, 0], ID, null],
+    ['与 N 同向', 0, [1, 0, 0], [1, 0, 0], [0, 0, 0], ID, null],
+    ['与 N 反向', 0, [0, 0, 1], [0, 0, -2], [0, 0, 0], ID, null],
+    ['极小共线切线', 0, [1, 0, 0], [1e-25, 0, 0], [0, 0, 0], ID, null],
+    ['极大共线切线', 0, [1, 0, 0], [1e25, 0, 0], [0, 0, 0], ID, null],
+    ['NaN 切线', 0, [1, 0, 0], [NaN, 1, 0], [0, 0, 0], ID, null],
+    ['Inf 切线', 0, [1, 0, 0], [Infinity, 0, 0], [0, 0, 0], ID, null],
+    ['x=0 YZ 平面径向 Z（t||N）', 1, [1, 0, 0], [0, 0, 0], [0.5, 0.25, 0.7], ID, null],
+    ['x=0 YZ 平面径向 Z（含 16 位法线量化偏角）', 1, [0.9999999, 1.52e-5, 0], [0, 0, 0], [0.5, 0.25, 0.7], ID, null],
+    ['x=0 YZ 平面径向 Z + X 缩放 10 倍（放大后偏角 1.52e-4）', 1, [0.99999999, 0, -1.52e-4], [0, 0, 0], [0.5, 0.25, 0.7], SX10, null],
+    ['径向 Z 轴心（t=0）', 1, [0, 0, 1], [0, 0, 0], [0.5, 0.5, 0.3], ID, null],
+    ['径向 Z 非有限输入', 1, [1, 0, 0], [0, 0, 0], [NaN, 0.2, 0.3], ID, null],
+    // 尺度不变正例：极短与极大但方向有效的切线必须保持方向（不误回退到 make_orthonormals(N)）
+    ['极短正交切线（1e-25）保持方向', 0, [1, 0, 0], [0, 1e-25, 0], [0, 0, 0], ID, [0, 1, 0]],
+    ['极大正交切线（1e25）保持方向', 0, [1, 0, 0], [0, 1e25, 0], [0, 0, 0], ID, [0, 1, 0]],
+    ['径向 Z 极短有效切线（1e-18）保持方向', 1, [1, 0, 0], [0, 0, 0], [0.5 + 1e-7, 0.5, 0.5], [[1e-11, 0, 0], [0, 1e-11, 0], [0, 0, 1e-11]], [0, 1, 0]],
   ];
-  const input = Float32Array.from(cases.flatMap(([, k, N, T, g]) => [k, ...N, ...T, ...g]));
+  const input = Float32Array.from(cases.flatMap(([, k, N, T, g, rows]) => [k, ...N, ...T, ...g, ...rows[0], ...rows[1], ...rows[2]]));
   const r = await gpuOnly(t, () => runGpu([{ name: 'degen_tangent', code, input, n: cases.length, nOut: 24 }]));
   if (!r) return;
   const out = r.outputs[0];
   for (let i = 0; i < cases.length; i++) {
-    const [label, kind] = cases[i];
+    const [label, kind, , , , , expectA] = cases[i];
     const row = out.subarray(i * 24, (i + 1) * 24);
     for (let k = kind === 1 ? 0 : 3; k < 24; k++) {
       assert.ok(Number.isFinite(row[k]), `${label} 输出[${k}] 非有限：${row[k]}`);
     }
-    // 退化切线必须回退到 make_orthonormals(N)
-    for (let k = 0; k < 6; k++) {
-      assert.ok(Math.abs(row[3 + k] - row[9 + k]) < 1e-5, `${label} 正交基[${k}] 未回退到 make_orthonormals(N)：${row[3 + k]} vs ${row[9 + k]}`);
-    }
-    if (kind === 1) {
+    if (expectA === null) {
+      // 退化切线必须回退到 make_orthonormals(N)
+      for (let k = 0; k < 6; k++) {
+        assert.ok(Math.abs(row[3 + k] - row[9 + k]) < 1e-5, `${label} 正交基[${k}] 未回退到 make_orthonormals(N)：${row[3 + k]} vs ${row[9 + k]}`);
+      }
+      if (kind === 1) {
+        for (let k = 0; k < 3; k++) {
+          assert.ok(Math.abs(row[k] - row[9 + k]) < 1e-5, `${label} 径向切线[${k}] 未回退到 make_orthonormals(N).a：${row[k]} vs ${row[9 + k]}`);
+        }
+      }
+    } else {
+      // 极短/极大有效切线必须保持原方向，不得被绝对阈值误判为退化
       for (let k = 0; k < 3; k++) {
-        assert.ok(Math.abs(row[k] - row[9 + k]) < 1e-5, `${label} 径向切线[${k}] 未回退到 make_orthonormals(N).a：${row[k]} vs ${row[9 + k]}`);
+        assert.ok(Math.abs(row[3 + k] - expectA[k]) < 1e-5, `${label} 正交基 a[${k}] 未保持方向：${row[3 + k]} vs ${expectA[k]}`);
+      }
+      if (kind === 1) {
+        for (let k = 0; k < 3; k++) {
+          assert.ok(Math.abs(row[k] - expectA[k]) < 1e-5, `${label} 径向切线[${k}] 未保持方向：${row[k]} vs ${expectA[k]}`);
+        }
       }
     }
     assert.ok(row[15] > 0 && row[16] > 0, `${label} 金属 GGX 求值丢失：eval=${row[15]} pdf=${row[16]}`);

@@ -204,7 +204,7 @@
         "roughness": { "type": "number", "minimum": 0, "maximum": 1 },
         "emissionColor": { "$ref": "#/$defs/rgb" },
         "emissionStrength": { "type": "number", "minimum": 0 },
-        "specularIorLevel": { "type": "number", "minimum": 0 },
+        "specularIorLevel": { "type": "number", "minimum": 0, "maximum": 1e38 },
         "anisotropic": { "type": "number", "minimum": 0, "maximum": 1 },
         "anisotropicRotation": { "type": "number", "minimum": 0, "maximum": 1 }
       }

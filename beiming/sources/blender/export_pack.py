@@ -259,8 +259,8 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
     for values in (params, mix):
         for key, value in values.items():
             if key == 'specularIorLevel':
-                if not math.isfinite(value) or value < 0 or not math.isfinite(float(np.float32(value))):
-                    raise ValueError(f'{material.name} 的高光等级必须是单精度范围内的非负有限数')
+                if not math.isfinite(value) or not 0 <= value <= 1e38:
+                    raise ValueError(f'{material.name} 的高光等级必须在 [0, 1e38] 内')
             elif any(not 0 <= x <= 1 for x in (value if isinstance(value, list) else [value])):
                 raise ValueError(f'{material.name} 的材质参数超出 [0, 1]')
     # 场景包契约 3.5：自发光 = emissionColor × emissionStrength；取缺省值（强度 0、颜色 [1, 1, 1]）的不写。
@@ -547,6 +547,11 @@ def geometry_signature(mesh):
     return digest.digest()
 
 
+def slot_material(evaluated, slot):
+    material = evaluated.material_slots[slot].material if slot < len(evaluated.material_slots) else None
+    return material.original if material else None
+
+
 def static_geometry(scene, dg, entities, repaired):
     owners = {obj: entity for entity in entities for obj in entity['_roots']}
     for obj in scene.objects:
@@ -562,7 +567,7 @@ def static_geometry(scene, dg, entities, repaired):
     if any(not re.fullmatch(r'[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*', n) or
            any('.'.join(n.split('.')[:i]) in names for i in range(1, len(n.split('.')))) for n in names):
         raise ValueError('实例行必须属于合法的叶子实体名')
-    meshes, rows, cache, materials = [], [], {}, {}
+    meshes, rows, row_slots, cache, materials = [], [], [], {}, {}
     stats = dict(meshes=0, meshTris=[], instances=0, instanceTris=0)
     # 未分配材质的面用默认漫反射表面。名字单独分配，避免和用户材质相撞。
     default_name = 'default'
@@ -608,14 +613,14 @@ def static_geometry(scene, dg, entities, repaired):
                 '收小倒角或内插的宽度；手工建的面在编辑模式里沿交叉处切开，拆成几张不自相交的面。'
                 f'（判据：三角形法线与面法线反向；合计超过 {FOLDED_MAX_AREA * 1e6:g} mm² 才拦）')
         for slot, index in part_indices.items():
-            material = evaluated.material_slots[slot].material if slot < len(evaluated.material_slots) else None
-            material = material.original if material else None
+            material = slot_material(evaluated, slot)
             name = material.name if material else default_name
             materials[name] = material
             rows.append((obj, scale, index, name, entity))
+            row_slots.append((obj, slot, material))
     if not rows:
         raise ValueError('场景没有可导出的三角形')
-    return meshes, rows, owners, materials, stats
+    return meshes, rows, owners, materials, stats, row_slots
 
 
 def collect_texspaces(rows, dg):
@@ -630,7 +635,7 @@ def collect(scene, entities, job, pose):
     repaired = dict(face=0, fallbackZ=0)
     with pose(frames[0]):
         dg = bpy.context.evaluated_depsgraph_get()
-        meshes, rows, owners, materials, stats = static_geometry(scene, dg, entities, repaired)
+        meshes, rows, owners, materials, stats, row_slots = static_geometry(scene, dg, entities, repaired)
         defaults = principled_defaults()
         # 每个材质落在哪些预乘进顶点的缩放与网格纹理空间上：物体坐标与切线生成坐标的补偿要用（node_graph 的 build_graph）
         scales = {}
@@ -652,6 +657,7 @@ def collect(scene, entities, job, pose):
         world = world_entry(scene)
         guarded = {obj: geometry_signature(obj.evaluated_get(dg).data) for obj in (scene.objects[n] for n in owners)
                    if len(frames) > 1 and (obj.modifiers or obj.data.shape_keys or obj.data.animation_data)}
+        mesh_data0 = {obj: obj.data for obj in (scene.objects[n] for n in owners)} if len(frames) > 1 else {}
         material_state = {(e['name'], m, tuple(sorted(scales[e['name']]))): (e, unexported.get(e['name'], {}))
                           for e in entries if (m := materials[e['name']]) is not None}
 
@@ -667,6 +673,18 @@ def collect(scene, entities, job, pose):
                     raise ValueError(f'第 {frame} 帧可见网格集合变化，静态实例表无法表示')
                 if any(geometry_signature(o.evaluated_get(dg).data) != signature for o, signature in guarded.items()):
                     raise ValueError(f'第 {frame} 帧出现动态网格，静态 GLB 无法表示')
+                for o, d0 in mesh_data0.items():
+                    if o in guarded:
+                        continue
+                    try:
+                        swapped = o.data != d0 or bool(o.modifiers or o.data.shape_keys)
+                        changed = swapped and geometry_signature(o.evaluated_get(dg).data) != geometry_signature(d0)
+                    except ReferenceError:
+                        changed = True
+                    if changed:
+                        raise ValueError(f'第 {frame} 帧出现动态网格，静态 GLB 无法表示')
+                if any(slot_material(obj.evaluated_get(dg), slot) != expected for obj, slot, expected in row_slots):
+                    raise ValueError(f'第 {frame} 帧材质绑定变化，静态材质表无法表示')
                 frame_texspaces = collect_texspaces(rows, dg)
                 if any(material_entry(m.evaluated_get(dg), defaults, s, frame_texspaces[name]) != value for (name, m, s), value in material_state.items()):
                     raise ValueError(f'第 {frame} 帧材质变化，静态材质表无法表示')
