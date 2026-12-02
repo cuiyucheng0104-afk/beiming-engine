@@ -40,6 +40,11 @@ import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { CliError, defineCommand, isMain, parseArgs, runCli } from './lib/cli.mjs';
+import {
+  readVendorLock, resolveVendorPackage, verifyVendorPackage, copyLockedFiles,
+  manifestOfFiles, realPathWithAncestor, pathsOverlap, insideDir, sameFsStat,
+  sameFsTarget, readVerifiedVendorFile, VENDOR_ENV,
+} from './lib/vendor.mjs';
 import { resolvePython } from './env/py.mjs';
 import { findSh, shFix } from './env/lib/sh.mjs';
 import { ffmpegBins } from './env/lib/ffmpeg.mjs';
@@ -67,45 +72,104 @@ const sha256File = f => crypto.createHash('sha256').update(fs.readFileSync(f)).d
 const sha256Text = t => crypto.createHash('sha256').update(t).digest('hex');
 
 // ———————————————————————————— 快照与锁 ————————————————————————————
-export function readLock() {
-  const f = path.join(ROOT, 'cases/vendor/lock.json');
-  if (!fs.existsSync(f)) throw new Fail(3, '缺少 cases/vendor/lock.json', '在完整检出的仓库根目录运行');
-  const lock = JSON.parse(fs.readFileSync(f, 'utf8'));
-  const repo = name => {
-    const r = (lock.repositories || []).find(x => x.name === name);
-    if (!r) throw new Fail(4, `cases/vendor/lock.json 里没有 ${name}`, '锁文件不完整：不要手改 lock.json，按 cases/vendor/README.md 重新导入快照');
-    return r;
-  };
-  return { lemo: repo('lemo-opuscar'), sy: repo('sy-style-100') };
+export function readLock({ vendorRoot = null, env = process.env } = {}) {
+  return readVendorLock({ vendorRoot, env, root: ROOT });
 }
-const manifestOf = files => sha256Text(files.map(f => `${f.path}\t${f.sha256}\t${f.size}\n`).sort().join(''));
+const manifestOf = files => manifestOfFiles(files);
 
 // 逐文件核对快照：返回 [{ path, problem }]
-function verifyVendor(lemo, { hash = true } = {}) {
-  const base = path.join(ROOT, VENDOR.lemo), bad = [];
-  for (const f of lemo.files) {
-    const p = path.join(base, f.path);
-    let st; try { st = fs.statSync(p); } catch { bad.push({ path: f.path, problem: '缺失' }); continue; }
-    if (st.size !== f.size) { bad.push({ path: f.path, problem: `大小 ${st.size}，锁里是 ${f.size}` }); continue; }
-    if (hash && sha256File(p) !== f.sha256) bad.push({ path: f.path, problem: 'sha256 与锁不符' });
-  }
-  return bad;
+function verifyVendor(lemo, { hash = true, dir = path.join(ROOT, VENDOR.lemo) } = {}) {
+  return verifyVendorPackage(dir, lemo, { hash });
 }
 
 // ———————————————————————————— 运行时目录 ————————————————————————————
-export function runtimeDir(lemo, out) {
+export function runtimeDir(lemo, out, vendor = null, pkg = null) {
   const d = path.resolve(out || path.join(ROOT, 'out', 'runtime', `lemo-${lemo.commit.slice(0, 8)}`));
-  const home = os.homedir(), vendor = path.join(ROOT, 'cases');
-  const inside = (a, b) => a === b || a.startsWith(b + path.sep);
-  if (inside(d, vendor)) throw new Fail(2, `运行时目录不能放在 cases/ 下（${rel(d)}）`, 'cases/ 是只读归档；用默认的 out/runtime/ 或别的空目录');
-  if (d === home || inside(d, path.join(home, 'lemo-opuscar'))) throw new Fail(2, `运行时目录不能是家目录或 ~/lemo-opuscar（${d}）`, '隔离运行时不碰家目录；用默认的 out/runtime/');
+  const home = os.homedir(), casesDir = path.join(ROOT, 'cases');
+  if (pathsOverlap(d, casesDir)) throw new Fail(2, `运行时目录不能与 cases/ 重叠（${rel(d)}）`, 'cases/ 是只读归档；用默认的 out/runtime/ 或别的空目录');
+  const vendorRoots = [];
+  if (typeof vendor === 'string' && vendor) vendorRoots.push(vendor);
+  else if (vendor && typeof vendor === 'object') vendorRoots.push(vendor.dir, vendor.realDir);
+  if (pkg && typeof pkg === 'object') vendorRoots.push(pkg.dir, pkg.realDir);
+  for (const vr of vendorRoots.filter(Boolean)) {
+    if (pathsOverlap(d, vr)) throw new Fail(2, `运行时目录不能与源码包挂载目录重叠（${d}）`, '挂载目录只读；用默认的 out/runtime/ 或别的空目录');
+  }
+  const dReal = realPathWithAncestor(d);
+  const homeReal = realPathWithAncestor(home);
+  if (dReal === homeReal || pathsOverlap(d, path.join(home, 'lemo-opuscar'))) throw new Fail(2, `运行时目录不能是家目录或 ~/lemo-opuscar（${d}）`, '隔离运行时不碰家目录；用默认的 out/runtime/');
   return d;
 }
 
 function readRuntime(dir) {
   const f = path.join(dir, 'runtime.json');
-  if (!fs.existsSync(f)) return null;
+  let st;
+  try { st = fs.lstatSync(f); } catch { return null; }
+  if (st.isSymbolicLink() || !st.isFile()) return null;
   try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; }
+}
+
+/**
+ * 校验隔离运行时目录内的 node_modules 边界：
+ * - 顶层 rtDir/node_modules 仅允许缺失，或为指向本仓库可信 <ROOT>/node_modules 的符号链接；
+ * - 拒绝实体 node_modules 目录、指向仓库外路径的符号链接，以及 rtDir 内部任意深度的夹带 node_modules。
+ */
+export function verifyRuntimeNodeModules(rtDir, repoRoot = ROOT) {
+  const rtAbs = path.resolve(rtDir);
+  const repoNm = path.join(path.resolve(repoRoot), 'node_modules');
+  const topNm = path.join(rtAbs, 'node_modules');
+  let topLst = null;
+  try { topLst = fs.lstatSync(topNm); } catch { /* 缺失允许 */ }
+  if (topLst) {
+    if (!topLst.isSymbolicLink()) {
+      throw new Fail(4, `隔离运行时不允许自带实体 node_modules（${rel(topNm)}）`, '删除运行时目录并用 node tools/c-runtime.mjs setup --force 重建');
+    }
+    if (!fs.existsSync(repoNm) || !sameFsTarget(topNm, repoNm)) {
+      throw new Fail(4, `隔离运行时的 node_modules 符号链接指向本仓库 node_modules 之外（${rel(topNm)}）`, '仅允许指向本仓库 node_modules；用 node tools/c-runtime.mjs setup --force 重建');
+    }
+  }
+  const walk = d => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (d === rtAbs && e.name === 'node_modules') continue;   // 顶层已在上方校验
+      if (e.name === 'node_modules') {
+        throw new Fail(4, `隔离运行时内部禁止夹带 node_modules（${rel(p)}）`, '删除运行时目录并用 node tools/c-runtime.mjs setup --force 重建');
+      }
+      if (e.isDirectory() && !e.isSymbolicLink()) walk(p);
+    }
+  };
+  walk(rtAbs);
+}
+
+/** 执行前全量复核 Lemo 隔离运行时：runtime.json、提交与清单摘要、全部锁文件 SHA256 与 node_modules 边界。 */
+export function verifyLemoRuntimeDir(rtDir, lemo, { repoRoot = ROOT } = {}) {
+  const rtJson = path.join(rtDir, 'runtime.json');
+  let rtLst = null;
+  try { rtLst = fs.lstatSync(rtJson); } catch { /* 不存在 */ }
+  if (!rtLst) throw new Fail(3, `隔离运行时不存在：${rel(rtDir)}`, '先运行 node tools/c-runtime.mjs setup');
+  if (rtLst.isSymbolicLink() || !rtLst.isFile()) {
+    throw new Fail(4, `隔离运行时的 runtime.json 非法（不得为符号链接或非文件）：${rel(rtJson)}`, '运行 node tools/c-runtime.mjs setup --force 重建');
+  }
+  let rt;
+  try { rt = JSON.parse(fs.readFileSync(rtJson, 'utf8')); } catch (e) {
+    throw new Fail(4, `隔离运行时的 runtime.json 不是合法 JSON：${e.message}`, '运行 node tools/c-runtime.mjs setup --force 重建');
+  }
+  const wantManifest = manifestOf(lemo.files);
+  if (rt.commit !== lemo.commit || rt.manifest !== wantManifest) {
+    throw new Fail(4, `隔离运行时的提交或文件清单与仓内可信锁 lock.json 不一致（${rel(rtDir)}）`, '运行 node tools/c-runtime.mjs setup --force 按当前快照重建');
+  }
+  const bad = verifyVendor(lemo, { dir: rtDir, hash: true });
+  if (bad.length) {
+    throw new Fail(
+      4,
+      `隔离运行时文件与可信锁 lock.json 不一致（${bad.length} 处）：${bad.slice(0, 8).map(b => `${b.path}（${b.problem}）`).join('；')}${bad.length > 8 ? '……' : ''}`,
+      '运行 node tools/c-runtime.mjs setup --force 按当前快照重建',
+    );
+  }
+  verifyRuntimeNodeModules(rtDir, repoRoot);
+  if (rt.python?.executable && rt.python?.venv !== true && pathsOverlap(rt.python.executable, rtDir)) {
+    throw new Fail(4, `非 --venv 运行时的 Python 解释器不得指向运行时目录内部（${rt.python.executable}）`, '运行 node tools/c-runtime.mjs setup --force 重新绑定可信解释器');
+  }
+  return rt;
 }
 
 function lockDir(dir) {
@@ -122,8 +186,8 @@ function lockDir(dir) {
 }
 
 // Node 依赖：上游锁定版本与仓库根已装版本对照
-function nodeModulesPlan(lemo) {
-  const upLock = path.join(ROOT, VENDOR.lemo, 'package-lock.json');
+function nodeModulesPlan(lemo, lemoDir = path.join(ROOT, VENDOR.lemo)) {
+  const upLock = path.join(lemoDir, 'package-lock.json');
   const want = {};
   const pk = JSON.parse(fs.readFileSync(upLock, 'utf8')).packages || {};
   for (const [k, v] of Object.entries(pk)) if (k.startsWith('node_modules/') && !k.slice(13).includes('node_modules/')) want[k.slice(13)] = v.version;
@@ -185,14 +249,17 @@ function linkDir(target, at) {
 // ———————————————————————————— setup / status ————————————————————————————
 // 每个子命令：(o 解析后的选项, env { warnings, outputs, data, runJson, onCleanup }) → 退出码；结果写进 env，run(ctx) 统一交给信封
 async function setup(o, env) {
-  const { lemo } = readLock();
-  const dir = runtimeDir(lemo, o.out);
+  const { lemo, vendor } = readLock({ vendorRoot: o.vendorRoot, env: env.processEnv });
+  const lemoPkg = resolveVendorPackage(vendor, lemo, { root: ROOT });
+  const dir = runtimeDir(lemo, o.out, vendor, lemoPkg);
   const manifest = manifestOf(lemo.files);
-  log(`▶ 1/5 核对快照 ${VENDOR.lemo}（${lemo.files.length} 个文件，lemo-opuscar@${lemo.commit.slice(0, 7)}）`);
-  const bad = verifyVendor(lemo);
+  const srcLabel = lemoPkg.relToRepo || posix(lemoPkg.dir);
+  log(`▶ 1/5 核对快照 ${srcLabel}（${lemo.files.length} 个文件，lemo-opuscar@${lemo.commit.slice(0, 7)}，来源 ${vendor.source}）`);
+  const bad = verifyVendor(lemo, { dir: lemoPkg.dir });
   if (bad.length) throw new Fail(4, `快照与 lock.json 不一致（${bad.length} 处）：${bad.slice(0, 8).map(b => `${b.path}（${b.problem}）`).join('；')}${bad.length > 8 ? '……' : ''}`,
-    'cases/vendor 是只读快照：用 git checkout -- cases/vendor 恢复，再跑 python3 tools/casebook.py check');
-  const nm = nodeModulesPlan(lemo);
+    vendor.isExternal ? `检查外部挂载快照（${VENDOR_ENV} / --vendor-root）是否与 cases/vendor/lock.json 一致，或取消外部挂载回落到仓内 cases/vendor`
+      : 'cases/vendor 是只读快照：用 git checkout -- cases/vendor 恢复，再跑 python3 tools/casebook.py check');
+  const nm = nodeModulesPlan(lemo, lemoPkg.dir);
   if (nm.problems.length) throw new Fail(3, `Node 依赖与上游锁定的版本不一致：${nm.problems.join('；')}`, '在仓库根运行 npm ci（或 npm run setup）装好依赖；版本确实不同就等仓库升级后再复刻');
   const py = o.venv ? null : await findPython(o.python, env.processEnv);
   if (py) {
@@ -201,7 +268,11 @@ async function setup(o, env) {
       `在仓库根运行 npm run setup（按锁文件装好仓库 .venv），或换一个装好这些包的解释器（--python），或加 --venv 在运行时目录里建虚拟环境并按上游 requirements 安装（要联网）`);
     if (miss.recommended.length) env.warnings.push({ code: 'env.python-recommended', message: `Python 缺少建议的包 ${miss.recommended.join('、')}：用到它们的历史脚本会失败（${miss.recommended.includes('numba') ? '拨弦乐器 pluck.py 要 numba；' : ''}字体子集化要 fontTools）`, hint: '需要时 setup --music 一并检查，或换解释器' });
   }
-  const plan = { runtime: rel(dir), commit: lemo.commit, files: lemo.files.length, manifest, node: nm.have, python: py ? { executable: py.info.executable, version: py.info.version, source: py.source } : { venv: true } };
+  const plan = {
+    runtime: rel(dir), commit: lemo.commit, files: lemo.files.length, manifest,
+    vendor: { source: vendor.source, external: vendor.isExternal, path: srcLabel },
+    node: nm.have, python: py ? { executable: py.info.executable, version: py.info.version, source: py.source } : { venv: true },
+  };
   env.data = plan;
   if (o.dryRun) { log('（--dry-run：只核对，不写文件）'); return 0; }
 
@@ -212,21 +283,15 @@ async function setup(o, env) {
   const unlock = lockDir(dir);
   try {
     const cur = readRuntime(dir);
-    const same = cur && cur.commit === lemo.commit && cur.manifest === manifest && !o.force && lemo.files.every(f => {
-      try { return fs.statSync(path.join(dir, f.path)).size === f.size; } catch { return false; }
-    });
+    const same = cur && cur.commit === lemo.commit && cur.manifest === manifest && !o.force
+      && verifyVendor(lemo, { dir, hash: true }).length === 0;
     if (same) log(`▶ 2/5 ${rel(dir)} 已是这个提交的完整副本，跳过复制`);
     else {
       log(`▶ 2/5 复制到 ${rel(dir)}`);
-      const tmp = `${dir}.tmp-${process.pid}`;
+      const tmp = `${dir}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
       fs.rmSync(tmp, { recursive: true, force: true });
       try {
-        for (const f of lemo.files) {
-          const src = path.join(ROOT, VENDOR.lemo, f.path), dst = path.join(tmp, f.path);
-          fs.mkdirSync(path.dirname(dst), { recursive: true });
-          fs.copyFileSync(src, dst);
-          if (f.mode === '100755') fs.chmodSync(dst, 0o755);
-        }
+        copyLockedFiles(lemoPkg.dir, tmp, lemo.files);
         // 已下载的大素材包（sha256 校验过的数据，不是代码）搬进新副本，--force 也不用重下
         for (const keep of KEEP_ON_REBUILD) {
           const from = path.join(dir, keep), to = path.join(tmp, keep);
@@ -255,7 +320,7 @@ async function setup(o, env) {
     writeShim(dir, pyExe);
     const record = {
       schemaVersion: 1, kind: 'lemo-opuscar', createdBy: 'tools/c-runtime.mjs',
-      repository: lemo.repository, commit: lemo.commit, source: VENDOR.lemo, files: lemo.files.length, manifest,
+      repository: lemo.repository, commit: lemo.commit, source: srcLabel, vendorSource: vendor.source, files: lemo.files.length, manifest,
       node: { modules: posix(nm.rootNm), versions: nm.have },
       python: { executable: posix(pyExe), version: pyInfo.version, modules: pyInfo.modules, venv: Boolean(o.venv) },
       env: { LEMO_OPUSCAR_HOME: posix(dir) },
@@ -269,8 +334,8 @@ async function setup(o, env) {
 }
 
 function status(o, env) {
-  const { lemo } = readLock();
-  const dir = runtimeDir(lemo, o.out), rt = readRuntime(dir);
+  const { lemo, vendor } = readLock({ vendorRoot: o.vendorRoot, env: env.processEnv });
+  const dir = runtimeDir(lemo, o.out, vendor), rt = readRuntime(dir);
   const res = { runtime: rel(dir), exists: Boolean(rt), commit: rt?.commit || null, problems: [] };
   env.data = res;
   if (!rt) throw new Fail(3, `运行时不存在：${rel(dir)}`, '先运行 node tools/c-runtime.mjs setup');
@@ -279,9 +344,10 @@ function status(o, env) {
   const missing = lemo.files.filter(f => { try { return fs.statSync(path.join(dir, f.path)).size !== f.size; } catch { return true; } });
   if (missing.length) res.problems.push(`${missing.length} 个文件缺失或大小不对（如 ${missing[0].path}）`);
   if (o.verify) {
-    const bad = lemo.files.filter(f => { try { return sha256File(path.join(dir, f.path)) !== f.sha256; } catch { return true; } });
-    if (bad.length) res.problems.push(`${bad.length} 个文件的 sha256 与锁不符（如 ${bad[0].path}）`);
+    const bad = verifyVendor(lemo, { dir, hash: true });
+    if (bad.length) res.problems.push(`${bad.length} 个文件的 sha256 或边界与锁不符（如 ${bad[0].path}：${bad[0].problem}）`);
   }
+  try { verifyRuntimeNodeModules(dir); } catch (e) { res.problems.push(e.message); }
   if (!fs.existsSync(path.join(dir, 'node_modules', 'playwright-core', 'package.json'))) res.problems.push('node_modules 链接失效');
   const py = probePython(rt.python.executable);
   res.python = py ? { executable: py.executable, version: py.version, missing: missingModules(py, false) } : null;
@@ -373,9 +439,9 @@ export function samplerNeeds(caseDir, rtDir) {
 }
 
 async function assets(o, env) {
-  const { lemo } = readLock();
-  const rtDir = runtimeDir(lemo, o.out);
-  if (!readRuntime(rtDir)) throw new Fail(3, `隔离运行时不存在：${rel(rtDir)}`, '先运行 node tools/c-runtime.mjs setup');
+  const { lemo, vendor } = readLock({ vendorRoot: o.vendorRoot, env: env.processEnv });
+  const rtDir = runtimeDir(lemo, o.out, vendor);
+  verifyLemoRuntimeDir(rtDir, lemo);
   const packs = assetPacks(rtDir);
   if (!o.packs.length) throw new Fail(2, `assets 要给包名（可选：${Object.keys(packs).join('、')}）`);
   const bad = o.packs.filter(p => !packs[p]);
@@ -421,6 +487,34 @@ export function rewriteBuild(text, runtime) {
   return { text: out, notes };
 }
 
+// 核对还原出的案例 JS/MJS 静态或动态 import：若指向外部 Lemo 路径但不在当前已校验的隔离运行时内，拒绝执行。
+export function checkRestoredImports(caseDir, rtDir) {
+  const rtReal = realPathWithAncestor(rtDir);
+  const caseReal = realPathWithAncestor(caseDir);
+  const bad = [];
+  const IMPORT_RE = /(?:from\s+|import\s*\(\s*|import\s+)['"]([^'"\n]+)['"]/g;
+  const walk = d => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      if (e.name === 'out' || e.name === 'node_modules' || e.name.startsWith('.')) continue;
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (/\.(mjs|js|cjs)$/.test(e.name)) {
+        const src = fs.readFileSync(p, 'utf8');
+        for (const m of src.matchAll(IMPORT_RE)) {
+          const spec = m[1];
+          if (!spec.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(spec) && !spec.startsWith('file://')) continue;
+          const target = spec.startsWith('file://') ? fileURLToPath(spec) : spec;
+          const real = realPathWithAncestor(target);
+          if (insideDir(real, rtReal) || insideDir(real, caseReal)) continue;
+          bad.push({ file: posix(path.relative(caseDir, p)), spec });
+        }
+      }
+    }
+  };
+  walk(caseDir);
+  return bad;
+}
+
 async function build(o, env) {
   if (!o.target) throw new Fail(2, 'build 要给还原目录', '先 node tools/env/py.mjs tools/casebook.py restore <案例> --download --lemo out/runtime/lemo-bebbbe1a，再把打印出的目录传给 build');
   const dir = path.resolve(o.target);
@@ -430,10 +524,17 @@ async function build(o, env) {
   const report = JSON.parse(fs.readFileSync(reportF, 'utf8'));
   if (report.sourceOnly) throw new Fail(4, `${report.case} 是 --source-only 还原的：缺图片、字体等二进制素材，不能出片`, `换个目录用 --download 重新还原：node tools/env/py.mjs tools/casebook.py restore ${report.case} --download --lemo out/runtime/lemo-bebbbe1a --out <新目录>`);
   if (report.unreplacedTokens?.length) throw new Fail(4, `还原时有标记没替换：${report.unreplacedTokens.map(u => `${u.file}（${u.tokens.join('、')}）`).join('；')}`, '这类作品依赖仓库外的机器或服务，按 ARCHIVE-RESTORED.json 的说明准备');
-  const { lemo } = readLock();
-  const rtDir = runtimeDir(lemo, o.out), rt = readRuntime(rtDir);
-  if (!rt) throw new Fail(3, `隔离运行时不存在：${rel(rtDir)}`, '先运行 node tools/c-runtime.mjs setup');
-  if (rt.commit !== lemo.commit) throw new Fail(4, `运行时的提交 ${rt.commit.slice(0, 7)} 与 lock.json 的 ${lemo.commit.slice(0, 7)} 不同`, '运行 node tools/c-runtime.mjs setup --force 按当前快照重建');
+  const { lemo, vendor } = readLock({ vendorRoot: o.vendorRoot, env: env.processEnv });
+  const rtDir = runtimeDir(lemo, o.out, vendor);
+  const rt = verifyLemoRuntimeDir(rtDir, lemo);
+  const badImports = checkRestoredImports(dir, rtDir);
+  if (badImports.length) {
+    throw new Fail(
+      4,
+      `还原目录的脚本静态引用了隔离运行时之外的路径：${badImports.slice(0, 4).map(b => `${b.file} → ${b.spec}`).join('；')}`,
+      `重新用已校验隔离运行时还原：node tools/env/py.mjs tools/casebook.py restore ${report.case} --download --lemo ${rel(rtDir)} --out <新目录>`,
+    );
+  }
   const catalog = JSON.parse(fs.readFileSync(path.join(ROOT, 'cases/catalog.json'), 'utf8'));
   const c = catalog.cases.find(x => x.id === report.case);
   const master = c?.artifacts?.find(a => a.role === 'master' && a.video);
@@ -488,8 +589,9 @@ async function build(o, env) {
 }
 
 // ———————————————————————————— sy：适配页 ————————————————————————————
-export function syAdapter(html, dir) {
-  const base = `<base href="/${VENDOR.sy}/styles/${dir}/">`;
+export function syAdapter(html, dir, baseHrefPrefix = `/${VENDOR.sy}`) {
+  const prefix = String(baseHrefPrefix || `/${VENDOR.sy}`).replace(/\/+$/, '');
+  const base = `<base href="${prefix}/styles/${dir}/">`;
   const force = `<script>/* 北冥适配：SY 的 Reel.scene 只在 ?render=1 时进入逐帧模式（否则按墙钟循环播放），这里在它加载前补上 */`
     + `if(!/[?&]render=/.test(location.search))history.replaceState(null,'',location.origin+location.pathname+'?render=1&rs=1');</script>`;
   const shim = `<script>/* 北冥适配：__duration / __fps / __seek → window.DUR / FPS / render，第 0 秒画好后置 READY（engine/render/page.mjs 的页面约定） */`
@@ -503,24 +605,164 @@ export function syAdapter(html, dir) {
   return out;
 }
 
+// 从可信锁清单枚举允许的 SY 风格目录名（绝不直接 readdir 挂载源，杜绝未锁 HTML 入口被执行）。
+export function lockedSyDirs(syLock) {
+  return [...new Set(
+    (syLock.files || [])
+      .map(f => /^styles\/([^/]+)\/index\.html$/.exec(f.path)?.[1])
+      .filter(Boolean),
+  )].sort();
+}
+
+// 沿路径向上逐段检查（止于仓库根）：拒绝仓库根下方出现符号链接或非目录路径段。
+function assertNoSymlinkUnderRoot(targetPath) {
+  const rootStat = fs.statSync(ROOT, { bigint: true });
+  let cur = path.resolve(targetPath);
+  while (true) {
+    let st = null;
+    try { st = fs.statSync(cur, { bigint: true }); } catch { /* 尚不存在 */ }
+    if (st && sameFsStat(st, rootStat)) return;
+    let lst = null;
+    try { lst = fs.lstatSync(cur); } catch { /* 尚不存在 */ }
+    if (lst) {
+      if (lst.isSymbolicLink()) {
+        throw new Fail(2, `输出路径包含不允许的符号链接：${rel(cur)}`, '不要把 --out 或其子目录指向符号链接；用仓库内独立真实目录');
+      }
+      if (!lst.isDirectory()) {
+        throw new Fail(2, `输出路径段不是目录：${rel(cur)}`, '换一个干净的 --out 目录');
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return;
+    cur = parent;
+  }
+}
+
+// 拒绝覆写已有符号链接文件，并以同目录独占临时文件（wx）+ renameSync 原子替换终产物。
+function atomicWriteNoSymlink(filePath, content) {
+  let lst = null;
+  try { lst = fs.lstatSync(filePath); } catch { /* 尚不存在 */ }
+  if (lst) {
+    if (lst.isSymbolicLink()) {
+      throw new Fail(2, `拒绝覆写符号链接目标文件：${rel(filePath)}`, '删除该符号链接或换一个干净的 --out 目录后重试');
+    }
+    if (!lst.isFile()) {
+      throw new Fail(2, `目标路径不是普通文件：${rel(filePath)}`, '换一个干净的 --out 目录');
+    }
+  }
+  const dir = path.dirname(filePath);
+  const tmp = path.join(dir, `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  try {
+    fs.writeFileSync(tmp, content, { flag: 'wx' });
+    fs.renameSync(tmp, filePath);
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* 忽略 */ }
+    throw e;
+  }
+}
+
+// 始终按仓内可信锁逐文件校验，并按清单摘要原子发布不可变暂存副本到 <out>/_vendor/sy-<manifest16>/；
+// 复用前校验暂存目录本身不为符号链接且全部锁文件 SHA256 一致，发布时先写入独立临时目录再原子 rename，避免等长篡改复用与并发空窗。
+function stageVerifiedSy(syPkg, lock, base) {
+  const manifest = manifestOf(lock.files);
+  const bad = verifyVendorPackage(syPkg.dir, lock, { hash: true });
+  if (bad.length) {
+    throw new Fail(4, `sy-style-100 与可信锁 lock.json 不一致（${bad.length} 处）：${bad.slice(0, 8).map(b => `${b.path}（${b.problem}）`).join('；')}${bad.length > 8 ? '……' : ''}`,
+      `同步源码包到 lock.json 锁定的提交 ${lock.commit.slice(0, 7)}，或取消 ${VENDOR_ENV} 回落到仓内 cases/vendor`);
+  }
+  const vendorOut = path.join(base, '_vendor');
+  let vendorOutLst = null;
+  try { vendorOutLst = fs.lstatSync(vendorOut); } catch { /* 尚不存在 */ }
+  if (vendorOutLst && (vendorOutLst.isSymbolicLink() || !vendorOutLst.isDirectory())) {
+    throw new Fail(4, `暂存根路径非法（不得为符号链接或非目录）：${rel(vendorOut)}`, '删除异常的 _vendor 路径或换一个干净的 --out 目录');
+  }
+  const staged = path.join(vendorOut, `sy-${manifest.slice(0, 16)}`);
+  let stagedLst = null;
+  try { stagedLst = fs.lstatSync(staged); } catch { /* 尚不存在 */ }
+  if (stagedLst) {
+    if (stagedLst.isSymbolicLink() || !stagedLst.isDirectory()) {
+      throw new Fail(4, `已有不可变暂存目录非法（不得为符号链接或非目录）：${rel(staged)}`, '删除异常的暂存路径后重试，或换一个干净的 --out 目录');
+    }
+    const stagedBad = verifyVendorPackage(staged, lock, { hash: true });
+    if (stagedBad.length === 0) return staged;
+    throw new Fail(4, `已有不可变暂存副本校验失败（${rel(staged)}，${stagedBad.length} 处）：${stagedBad.slice(0, 4).map(b => `${b.path}（${b.problem}）`).join('；')}`,
+      '删除损坏的暂存目录后重试，或换一个干净的 --out 目录');
+  }
+  fs.mkdirSync(vendorOut, { recursive: true });
+  const tmp = path.join(vendorOut, `tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  fs.rmSync(tmp, { recursive: true, force: true });
+  try {
+    copyLockedFiles(syPkg.dir, tmp, lock.files);
+    const checkTmp = verifyVendorPackage(tmp, lock, { hash: true });
+    if (checkTmp.length) {
+      throw new Fail(4, `暂存副本自检失败（${checkTmp.length} 处）：${checkTmp[0].path}（${checkTmp[0].problem}）`, '重试或检查磁盘状态');
+    }
+    try {
+      fs.renameSync(tmp, staged);
+    } catch (e) {
+      let racedLst = null;
+      try { racedLst = fs.lstatSync(staged); } catch { /* 忽略 */ }
+      if (racedLst && !racedLst.isSymbolicLink() && racedLst.isDirectory() && verifyVendorPackage(staged, lock, { hash: true }).length === 0) {
+        fs.rmSync(tmp, { recursive: true, force: true });
+        return staged;
+      }
+      throw e;
+    }
+  } catch (e) {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    throw e;
+  }
+  return staged;
+}
+
 async function sy(o, env) {
   if (!o.target) throw new Fail(2, 'sy 要给风格编号或目录名，例如 18 或 18-ink');
-  const { sy: lock } = readLock();
-  const stylesDir = path.join(ROOT, VENDOR.sy, 'styles');
-  const dirs = fs.readdirSync(stylesDir).filter(d => fs.existsSync(path.join(stylesDir, d, 'index.html')));
+  const { sy: lock, vendor } = readLock({ vendorRoot: o.vendorRoot, env: env.processEnv });
+  const syPkg = resolveVendorPackage(vendor, lock, { root: ROOT });
+  const dirs = lockedSyDirs(lock);
   const key = o.target.replace(/^sy[/-]/i, '');
   const dir = dirs.find(d => d === key) || dirs.find(d => d.split('-')[0] === key.padStart(2, '0'));
-  if (!dir) throw new Fail(2, `SY 里没有 ${o.target}`, `可选：${dirs.join('、')}`);
+  if (!dir) throw new Fail(2, `可信锁里的 SY 风格没有 ${o.target}`, `可选：${dirs.join('、')}`);
   const base = path.resolve(o.out || path.join(ROOT, 'out', 'runtime', `sy-${lock.commit.slice(0, 8)}`));
   const page = path.join(base, dir);
-  const r = posix(path.relative(ROOT, page));
-  if (r.startsWith('..') || path.isAbsolute(r) || r.startsWith('cases/')) throw new Fail(2, `适配页要放在仓库内、cases/ 以外（收到 ${page}）`, 'engine/render 只服务仓库根；用默认的 out/runtime/');
-  const html = fs.readFileSync(path.join(stylesDir, dir, 'index.html'), 'utf8');
+  const vendorOut = path.join(base, '_vendor');
+  const rootReal = realPathWithAncestor(ROOT);
+  const baseReal = realPathWithAncestor(base);
+  const pageReal = realPathWithAncestor(page);
+  const vendorOutReal = realPathWithAncestor(vendorOut);
+  const forbidden = [
+    [path.join(ROOT, 'cases'), 'cases/ 只读归档'],
+    [vendor.dir, '源码包挂载根目录'],
+    [vendor.realDir, '源码包挂载根目录'],
+    [syPkg.dir, 'sy-style-100 挂载源'],
+    [syPkg.realDir, 'sy-style-100 挂载源'],
+  ];
+  for (const [fPath, label] of forbidden) {
+    if (pathsOverlap(base, fPath) || pathsOverlap(page, fPath) || pathsOverlap(vendorOut, fPath)) {
+      throw new Fail(2, `适配页或暂存目录不得与${label}重叠（收到 ${base}）`, '挂载源只读；用默认的 out/runtime/ 或仓库内独立空目录');
+    }
+  }
+  if (!insideDir(baseReal, rootReal) || !insideDir(pageReal, rootReal) || !insideDir(vendorOutReal, rootReal)) {
+    throw new Fail(2, `适配页输出目录必须位于仓库根内（收到 ${page}）`, 'engine/render 只服务仓库根；用默认的 out/runtime/');
+  }
+  assertNoSymlinkUnderRoot(base);
+  assertNoSymlinkUnderRoot(page);
+  assertNoSymlinkUnderRoot(vendorOut);
+  const stagedDir = stageVerifiedSy(syPkg, lock, base);
+  const baseHrefPrefix = `/${rel(stagedDir)}`;
+  const entryRel = `styles/${dir}/index.html`;
+  const entryLock = (lock.files || []).find(f => f.path === entryRel);
+  const html = readVerifiedVendorFile(stagedDir, entryRel, entryLock?.sha256);
   fs.mkdirSync(page, { recursive: true });
-  fs.writeFileSync(path.join(page, 'index.html'), syAdapter(html, dir));
-  fs.writeFileSync(path.join(page, 'ADAPTER.md'), `# SY ${dir} 的适配页（生成物）\n\n由 \`node tools/c-runtime.mjs sy ${dir}\` 生成：页面原样取自只读快照 \`${VENDOR.sy}/styles/${dir}/\`（sy-style-100@${lock.commit.slice(0, 7)}，MIT，肖雄 XIAOXIONG），只加了 \`<base>\`、强制 \`?render=1\` 和把 \`__seek\` 挂成 \`render(t)\` 的两段脚本。不要提交；方法与署名见 routes/c-style/STYLES.md。\n`);
+  assertNoSymlinkUnderRoot(page);
+  atomicWriteNoSymlink(path.join(page, 'index.html'), syAdapter(html, dir, baseHrefPrefix));
+  const srcLabel = syPkg.relToRepo || posix(syPkg.dir);
+  atomicWriteNoSymlink(path.join(page, 'ADAPTER.md'), `# SY ${dir} 的适配页（生成物）\n\n由 \`node tools/c-runtime.mjs sy ${dir}\` 生成：页面原样取自只读快照 \`${srcLabel}/styles/${dir}/\`（sy-style-100@${lock.commit.slice(0, 7)}，MIT，肖雄 XIAOXIONG），经可信锁校验并暂存至 \`${rel(stagedDir)}/\`，只加了 \`<base>\`、强制 \`?render=1\` 和把 \`__seek\` 挂成 \`render(t)\` 的两段脚本。不要提交；方法与署名见 routes/c-style/STYLES.md。\n`);
   env.outputs.push({ path: rel(path.join(page, 'index.html')), sha256: sha256File(path.join(page, 'index.html')), kind: 'adapter-page' });
-  const res = { style: `sy/${dir}`, page: rel(page), source: `sy-style-100@${lock.commit.slice(0, 7)}`, license: 'MIT' };
+  const res = {
+    style: `sy/${dir}`, page: rel(page), source: `sy-style-100@${lock.commit.slice(0, 7)}`, license: 'MIT',
+    vendor: { source: vendor.source, external: vendor.isExternal, staged: true, stagedDir: rel(stagedDir), baseHref: `${baseHrefPrefix}/styles/${dir}/` },
+  };
   env.data = res;
   env.warnings.push({ code: 'contract.sy-fonts', message: 'SY 页面用本机字体名（Noto CJK、Inter 等），不随库分发：换机器字形会变；也未经北冥的确定性核对', hint: '只取方法，或在作品里换成带许可的网页字体' });
   log(`适配页：${rel(page)}/index.html`);
@@ -544,11 +786,11 @@ async function sy(o, env) {
 // ———————————————————————————— 命令行（docs/CLI.md，tools/lib/cli.mjs） ————————————————————————————
 // 每个子命令认哪些选项；写给别的子命令的选项按用法错误（退出 2）处理，不悄悄忽略
 const ALLOW = {
-  setup: ['python', 'venv', 'music', 'force', 'dry-run', 'out'],
-  status: ['out', 'verify'],
-  assets: ['out', 'timeout'],
-  build: ['timeout', 'dry-run', 'out'],
-  sy: ['still', 'video', 'out', 'timeout'],
+  setup: ['python', 'venv', 'music', 'force', 'dry-run', 'out', 'vendor-root'],
+  status: ['out', 'verify', 'vendor-root'],
+  assets: ['out', 'timeout', 'vendor-root'],
+  build: ['timeout', 'dry-run', 'out', 'vendor-root'],
+  sy: ['still', 'video', 'out', 'timeout', 'vendor-root'],
 };
 const SUBS = Object.keys(ALLOW);
 
@@ -556,11 +798,11 @@ export const command = defineCommand({
   name: 'c-runtime',
   summary: 'C 路线历史复刻：按固定快照建隔离运行时、装大素材包、重跑还原出的作品、给 SY 风格生成适配页',
   usage: [
-    'node tools/c-runtime.mjs setup [--python <解释器>] [--venv] [--music] [--force] [--dry-run] [--out <运行时目录>]',
-    'node tools/c-runtime.mjs status [--out <运行时目录>] [--verify]',
-    'node tools/c-runtime.mjs assets <包…> [--out <运行时目录>] [--timeout 秒]',
-    'node tools/c-runtime.mjs build <还原目录> [--timeout 秒] [--dry-run] [--out <运行时目录>]',
-    'node tools/c-runtime.mjs sy <编号|目录名> [--still 0.5,2] [--video] [--out <目录>] [--timeout 秒]',
+    'node tools/c-runtime.mjs setup [--python <解释器>] [--venv] [--music] [--force] [--dry-run] [--out <运行时目录>] [--vendor-root <目录>]',
+    'node tools/c-runtime.mjs status [--out <运行时目录>] [--verify] [--vendor-root <目录>]',
+    'node tools/c-runtime.mjs assets <包…> [--out <运行时目录>] [--timeout 秒] [--vendor-root <目录>]',
+    'node tools/c-runtime.mjs build <还原目录> [--timeout 秒] [--dry-run] [--out <运行时目录>] [--vendor-root <目录>]',
+    'node tools/c-runtime.mjs sy <编号|目录名> [--still 0.5,2] [--video] [--out <目录>] [--timeout 秒] [--vendor-root <目录>]',
   ],
   description: [
     'setup   在 out/runtime/lemo-<提交前 8 位>/ 建 Lemo 运行时（核对快照 → 复制锁里的文件 → 链接根 node_modules → 选 Python → 写 runtime.json）',
@@ -568,6 +810,7 @@ export const command = defineCommand({
     'assets  按快照里锁好的 sha256 下载采样乐器等大素材包（例：assets instruments-vcsl instruments-vsco2ce）',
     'build   重跑 casebook 还原出的作品（改写成 build.c-runtime.sh 再运行），按案例目录核对成片规格，运行记录写 out/c-runtime-run.json',
     'sy      SY 风格（__seek 契约）生成能交给 engine/render 的适配页，可顺带渲静帧或整片',
+    '外部源码包挂载：支持 --vendor-root <目录> 或 BEIMING_VENDOR_ROOT 环境变量，默认优雅回落到仓内 cases/vendor；挂载目录仍按 cases/vendor/lock.json 逐文件校验。',
     '不联网拉代码、不改 cases/vendor 与 cases/source、不读写家目录；不要运行 vendor 自带的 setup.sh。完整步骤见 routes/c-style/REPLICATE.md',
   ],
   positionals: [
@@ -581,6 +824,7 @@ export const command = defineCommand({
     force: { type: 'boolean', describe: 'setup：清单一致也重建（已下载的素材包保留）' },
     'dry-run': { type: 'boolean', describe: 'setup / build：只核对与预览，不写文件、不运行' },
     out: { type: 'string', arg: '<目录>', describe: '运行时目录（默认 out/runtime/lemo-<提交>/；sy 是适配页的上级目录）' },
+    'vendor-root': { type: 'string', arg: '<目录>', describe: `外部源码包根目录（覆盖 ${VENDOR_ENV}；默认回落到仓内 cases/vendor）` },
     verify: { type: 'boolean', describe: 'status：逐文件重算 sha256' },
     timeout: { type: 'integer', arg: '<秒>', min: 0, example: 3600, describe: 'assets / build / sy：子进程上限（默认 3600，0 不限），超时整组结束、退出 124' },
     still: { type: 'string', arg: '<秒,秒…>', describe: 'sy：渲这几个时刻的静帧' },
@@ -616,6 +860,7 @@ function toOptions({ opts, args }) {
   return {
     cmd: sub, target: sub === 'build' || sub === 'sy' ? rest[0] ?? null : null, packs: sub === 'assets' ? rest : [],
     python: opts.python, venv: opts.venv, music: opts.music, force: opts.force, dryRun: opts['dry-run'], out: opts.out,
+    vendorRoot: opts['vendor-root'] ?? null,
     verify: opts.verify, timeout: opts.timeout ?? 3600, still, video: opts.video, json: opts.json,
   };
 }

@@ -5,7 +5,7 @@
 这是历史创作档案。归档不把其中的代码、文本与素材统一改为 MIT，各部分的权利如下：
 
 1. 本项目原创的代码：按 MIT 许可（LICENSES/MIT.txt），版权人同仓库根目录的 LICENSE。
-2. 使用、复制或改写自 LemoLab lemo-opuscar 的代码：按 LemoLab 的 MIT 许可（cases/licenses/LemoLab-MIT.txt），
+2. 使用、复制或改写自 LemoLab lemo-opuscar 的代码：按 LemoLab 的 MIT 许可（docs/rights/third-party-notices/LemoLab-MIT.txt），
    保留其版权声明。cases/catalog.json 的 upstream 字段给出能逐字核对的固定提交与路径；没有该字段不等于证明原创。
 3. 嵌入的第三方库、字体、采样与媒体：按各工程原有的 LICENSE、CREDITS 与来源标注，不被本仓库的根许可覆盖。
 4. 剧本、旁白与对白、PPT 原画与文本、品牌标识、配音、生成音乐、影片与素材包：保留原权利范围，

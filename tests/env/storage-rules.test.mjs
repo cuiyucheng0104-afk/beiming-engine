@@ -193,7 +193,7 @@ test('.gitattributes：cases/ 以外每个文本文件的检出换行都被固�
     const [i, , ...rest] = rec.slice(0, tab).trim().split(/\s+/);
     const attr = rest.join(' ');
     const p = rec.slice(tab + 1);
-    if (/^cases\/(source|vendor|licenses)\//.test(p) || i === 'i/-text' || i === 'i/none') continue;
+    if (/^cases\/(source|vendor)\//.test(p) || i === 'i/-text' || i === 'i/none') continue;
     if (!/eol=(lf|crlf)/.test(attr) && !/-text/.test(attr)) loose.push(`${p}（${attr}）`);
   }
   assert.deepEqual(loose.slice(0, 10), []);

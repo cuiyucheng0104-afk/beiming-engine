@@ -263,6 +263,7 @@ doctor 的 `env.vars` 一项会列出当前生效的变量，并提示 `BEIMING_
 | `PLAYWRIGHT_CHROME` | C 路线历史复刻 | 风格库甲渲染核心的浏览器可执行文件，作用同 `BEIMING_CHROME` | 该库默认 |
 | `RENDER_SLOTS` | C 路线历史复刻 | 整机渲染并发名额：`engine/render`（`--slots` 的默认值）与风格库甲的渲染核心都认 | 不设不限（风格库甲按该库默认） |
 | `HWGPU` | C 路线历史复刻 | 风格库乙（`cases/vendor/sy-style-100`）的 `render.js` 设 1 才用显卡，等同 `--hwgpu` | 不设时软件渲染 |
+| `BEIMING_VENDOR_ROOT` | C 路线历史复刻 | 外部第三方风格库快照挂载根目录（包含 `lemo-opuscar/` 与 `sy-style-100/`）；显式 `--vendor-root` 优先，未设时默认回落到仓内 `cases/vendor`；挂载目录仍按 `cases/vendor/lock.json` 逐文件校验 | 仓内 `cases/vendor` |
 | `PLAYWRIGHT_BROWSERS_PATH` | 安装与镜像（playwright） | 浏览器安装目录；设成仓库内 `.cache/ms-playwright` 可避免与别的项目共用全局缓存 | macOS `~/Library/Caches/ms-playwright`；Linux `~/.cache/ms-playwright`；Windows `%LOCALAPPDATA%\ms-playwright` |
 | `PLAYWRIGHT_DOWNLOAD_HOST` | 安装与镜像（playwright） | 浏览器下载镜像 | cdn.playwright.dev |
 | `UV_DEFAULT_INDEX` | 安装与镜像（uv） | uv 的 PyPI 镜像地址（旧名 `UV_INDEX_URL` 也认） | https://pypi.org/simple |
@@ -359,7 +360,7 @@ npm run setup
 
 ## 换行与编码
 
-- [`.gitattributes`](../.gitattributes) 让文本一律按 LF 检出，`*.ps1`、`*.bat`、`*.cmd` 用 CRLF，图片、音视频、字体、`*.npz`、`*.glb` 等标成二进制；`cases/source/`、`cases/vendor/`、`cases/licenses/` 按原字节保存，那里有些文件本来就是 CRLF，案例库按字节校验哈希。
+- [`.gitattributes`](../.gitattributes) 让文本一律按 LF 检出，`*.ps1`、`*.bat`、`*.cmd` 用 CRLF，图片、音视频、字体、`*.npz`、`*.glb` 等标成二进制；`cases/source/`、`cases/vendor/` 按原字节保存，那里有些文件本来就是 CRLF，案例库按字节校验哈希。
 - 旧检出里已经有 CRLF 的，doctor 的 `git.eol` 一项会给出重新检出的命令。
 - Windows 上 `git config core.quotepath off`，`git status` 才会显示中文文件名，而不是 `"docs/RTX\345…"` 这样的转义。
 - Python 输出编码见上文「安装：Windows」。

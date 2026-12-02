@@ -34,6 +34,7 @@ from cli import ArgumentParser, CliError, run  # noqa: E402  命令约定库（d
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE = ROOT / 'cases'
+VENDOR_ENV = 'BEIMING_VENDOR_ROOT'
 PACK_ORIGIN = 'https://github.com/cuiyucheng0104-afk/beiming-engine/releases/download/'
 CHUNK = 1 << 20
 VERIFIED = '.casebook-verified.json'        # pack folder: (size, mtime) of packs already hashed
@@ -772,27 +773,273 @@ def check_modes(modes, summary, problems):
     summary['fileModes'] = 'checked'
 
 
-def check_vendor(lock, crlf, summary, problems):
+def _is_external_vendor(vendor_root=None):
+    return vendor_root is not None or bool(os.environ.get(VENDOR_ENV, '').strip())
+
+
+def resolve_vendor_root(vendor_root=None):
+    """Resolve external vendor mount root: --vendor-root > BEIMING_VENDOR_ROOT > cases/vendor."""
+    env_val = os.environ.get(VENDOR_ENV, '').strip()
+    if vendor_root is not None:
+        raw, source = Path(vendor_root), '--vendor-root'
+    elif env_val:
+        raw, source = Path(env_val), VENDOR_ENV
+    else:
+        return ARCHIVE / 'vendor'
+    resolved = raw.expanduser().resolve()
+    if not resolved.is_dir():
+        raise CliError(
+            'env.vendor-missing',
+            f'外部源码包根目录不存在或不是目录：{resolved}（来源：{source}）',
+            hint=f'确认挂载目录已就绪，或取消 --vendor-root / {VENDOR_ENV} 以回落到仓内 cases/vendor',
+        )
+    return resolved
+
+
+def _assert_safe_rel_path(rel_path, label='lock.json'):
+    if not isinstance(rel_path, str) or not rel_path or '\x00' in rel_path or '\\' in rel_path or ':' in rel_path or rel_path.startswith('/'):
+        raise CliError('contract.vendor-lock-mismatch', f'{label} 包含非法路径：{rel_path!r}',
+                       hint='锁文件只允许正斜杠相对路径，不得含绝对路径、反斜杠、冒号或空字节')
+    parts = rel_path.split('/')
+    if any(seg in ('', '.', '..') for seg in parts):
+        raise CliError('contract.vendor-lock-mismatch', f'{label} 包含越界路径段：{rel_path!r}',
+                       hint='锁文件不得包含 .、.. 或空路径段')
+    return parts
+
+
+def _parse_vendor_lock(lock_path, label='cases/vendor/lock.json', *, require_commits=False):
+    try:
+        data = json.loads(lock_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise CliError('contract.vendor-lock-mismatch', f'源码包锁文件不可读或不是合法 JSON（{label}）：{error}',
+                       hint='恢复仓内 cases/vendor/lock.json')
+    if not isinstance(data, dict) or not isinstance(data.get('repositories'), list):
+        raise CliError('contract.vendor-lock-mismatch', f'源码包锁文件结构非法（{label}）：缺少 repositories 列表',
+                       hint='恢复仓内 cases/vendor/lock.json')
+    repos = []
+    seen_names = set()
+    for idx, repo in enumerate(data['repositories']):
+        if not isinstance(repo, dict):
+            raise CliError('contract.vendor-lock-mismatch', f'{label} 的 repositories[{idx}] 不是合法对象',
+                           hint='恢复仓内 cases/vendor/lock.json')
+        name = repo.get('name')
+        if not isinstance(name, str) or not name.strip() or name in seen_names:
+            raise CliError('contract.vendor-lock-mismatch', f'{label} 的 repositories[{idx}] name 非法或重复',
+                           hint='恢复仓内 cases/vendor/lock.json')
+        seen_names.add(name)
+        commit = repo.get('commit')
+        if require_commits or 'commit' in repo:
+            if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-fA-F]{40}', commit):
+                raise CliError('contract.vendor-lock-mismatch', f'{label} 的 {name} 提交哈希非法：{commit!r}',
+                               hint='恢复仓内 cases/vendor/lock.json')
+        rpath = repo.get('path')
+        _assert_safe_rel_path(rpath, f'{label} ({name}.path)')
+        files = repo.get('files')
+        if not isinstance(files, list) or not files:
+            raise CliError('contract.vendor-lock-mismatch', f'{label} 的 {name} 缺少非空 files 列表',
+                           hint='恢复仓内 cases/vendor/lock.json')
+        seen_files = set()
+        for fidx, item in enumerate(files):
+            if not isinstance(item, dict):
+                raise CliError('contract.vendor-lock-mismatch', f'{label} 的 {name}.files[{fidx}] 不是合法对象',
+                               hint='恢复仓内 cases/vendor/lock.json')
+            fpath = item.get('path')
+            _assert_safe_rel_path(fpath, f'{label} ({name}.files[{fidx}].path)')
+            if fpath in seen_files:
+                raise CliError('contract.vendor-lock-mismatch', f'{label} 的 {name} 存在重复路径：{fpath}',
+                               hint='恢复仓内 cases/vendor/lock.json')
+            seen_files.add(fpath)
+            if not isinstance(item.get('size'), int) or isinstance(item.get('size'), bool) or item['size'] < 0:
+                raise CliError('contract.vendor-lock-mismatch', f'{label} 的 {name}/{fpath} size 非法',
+                               hint='恢复仓内 cases/vendor/lock.json')
+            sha = item.get('sha256')
+            if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-fA-F]{64}', sha):
+                raise CliError('contract.vendor-lock-mismatch', f'{label} 的 {name}/{fpath} sha256 非法',
+                               hint='恢复仓内 cases/vendor/lock.json')
+        repos.append(repo)
+    return {'repositories': repos}
+
+
+def _repo_manifest_digest(repo):
+    lines = sorted(f'{f["path"]}\t{f["sha256"]}\t{f["size"]}\n' for f in repo['files'])
+    return hashlib.sha256(''.join(lines).encode('utf-8')).hexdigest()
+
+
+def load_trusted_vendor_lock(vendor_root, *, require=False):
+    """Anchor on in-repo cases/vendor/lock.json (never fall back to trusting external lock.json as primary).
+    If an external vendor_root also contains lock.json, validate its structure, commits and file manifests match."""
+    repo_lock = ARCHIVE / 'vendor/lock.json'
+    if not repo_lock.exists():
+        if require:
+            raise CliError(
+                'env.vendor-lock-missing',
+                f'缺少仓内可信源码包锁文件：{shown_path(repo_lock)}',
+                hint='在完整检出的仓库根目录运行（不接受在缺仓内锁时信任外部挂载目录自带的 lock.json）',
+            )
+        return None
+    trusted = _parse_vendor_lock(repo_lock, shown_path(repo_lock))
+    ext_lock = vendor_root / 'lock.json'
+    if ext_lock.exists() and not os.path.samefile(ext_lock, repo_lock):
+        ext = _parse_vendor_lock(ext_lock, str(ext_lock), require_commits=all('commit' in r for r in trusted['repositories']))
+        ext_by_name = {r['name']: r for r in ext['repositories']}
+        for repo in trusted['repositories']:
+            other = ext_by_name.get(repo['name'])
+            if other is None or other.get('commit') != repo.get('commit') or _repo_manifest_digest(other) != _repo_manifest_digest(repo):
+                raise CliError(
+                    'contract.vendor-lock-mismatch',
+                    f'外部挂载目录的 lock.json（{repo["name"]}）与仓内可信锁 {shown_path(repo_lock)} 提交或清单不一致',
+                    hint=f'同步外部挂载包到仓内锁文件记录的提交，或取消 {VENDOR_ENV} 回落到仓内 cases/vendor',
+                )
+    return trusted
+
+
+def _safe_no_symlink_file(pkg_root, rel_path):
+    parts = _assert_safe_rel_path(rel_path, 'vendor file')
+    root_real = pkg_root.resolve()
+    cur = root_real
+    for idx, seg in enumerate(parts):
+        cur = cur / seg
+        if cur.is_symlink():
+            raise CliError('contract.vendor-mismatch', f'源码包内存在不允许的符号链接：{rel_path}',
+                           hint='只读快照内不允许符号链接；请使用与 cases/vendor/lock.json 一致的原始文件')
+        if idx < len(parts) - 1 and not cur.is_dir():
+            raise CliError('contract.vendor-mismatch', f'源码包路径段不是目录：{rel_path}')
+    if not cur.is_file() or not cur.resolve().is_relative_to(root_real):
+        raise CliError('contract.vendor-mismatch', f'源码包文件缺失或真实路径越界：{rel_path}')
+    return cur
+
+
+def _verify_runtime_node_modules(target):
+    """Reject real node_modules dirs, symlinks outside repo <ROOT>/node_modules, or any nested node_modules inside rtDir."""
+    repo_nm = ARCHIVE.parent / 'node_modules'
+    top_nm = target / 'node_modules'
+    if top_nm.is_symlink():
+        try:
+            same = repo_nm.exists() and os.path.samefile(top_nm, repo_nm)
+        except OSError:
+            same = False
+        if not same:
+            raise CliError(
+                'contract.vendor-mismatch',
+                f'--lemo 隔离运行时的 node_modules 符号链接指向本仓库 node_modules 之外：{top_nm}',
+                hint='仅允许指向本仓库 node_modules；运行 node tools/c-runtime.mjs setup --force 重建隔离运行时',
+            )
+    elif top_nm.exists():
+        raise CliError(
+            'contract.vendor-mismatch',
+            f'--lemo 隔离运行时不允许自带实体 node_modules：{top_nm}',
+            hint='删除运行时目录并用 node tools/c-runtime.mjs setup --force 重建隔离运行时',
+        )
+    for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+        here = Path(dirpath)
+        if 'node_modules' in dirnames:
+            if here == target and (here / 'node_modules').is_symlink():
+                dirnames.remove('node_modules')
+            else:
+                raise CliError(
+                    'contract.vendor-mismatch',
+                    f'--lemo 隔离运行时内部禁止夹带 node_modules：{here / "node_modules"}',
+                    hint='删除运行时目录并用 node tools/c-runtime.mjs setup --force 重建隔离运行时',
+                )
+        if 'node_modules' in filenames:
+            if not (here == target and (here / 'node_modules').is_symlink()):
+                raise CliError(
+                    'contract.vendor-mismatch',
+                    f'--lemo 隔离运行时内部禁止夹带 node_modules：{here / "node_modules"}',
+                    hint='删除运行时目录并用 node tools/c-runtime.mjs setup --force 重建隔离运行时',
+                )
+
+
+def verify_lemo_runtime_dir(lemo_dir, trusted_lock):
+    """Verify an isolated --lemo runtime directory against trusted lemo-opuscar lock before embedding in restore."""
+    target = Path(lemo_dir).expanduser().resolve()
+    if not target.is_dir():
+        raise CliError('env.vendor-missing', f'--lemo 指定的隔离运行时目录不存在：{target}',
+                       hint='先运行 node tools/c-runtime.mjs setup 生成隔离运行时')
+    lemo_repo = next((r for r in trusted_lock['repositories'] if r['name'] == 'lemo-opuscar'), None)
+    if lemo_repo is None:
+        raise CliError('contract.vendor-lock-mismatch', '仓内可信锁缺少 lemo-opuscar 条目')
+    rt_json = target / 'runtime.json'
+    if not rt_json.is_file() or rt_json.is_symlink():
+        raise CliError(
+            'contract.lemo-runtime-required',
+            f'外部挂载还原要求 --lemo 指向经 c-runtime setup 生成的已校验隔离运行时（缺少 runtime.json：{target}）',
+            hint='先运行 node tools/c-runtime.mjs setup --vendor-root <目录>，再把生成的 out/runtime/lemo-<提交> 传给 --lemo',
+        )
+    try:
+        rt = json.loads(rt_json.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise CliError('contract.vendor-mismatch', f'runtime.json 不是合法 JSON：{error}')
+    want_manifest = _repo_manifest_digest(lemo_repo)
+    if rt.get('commit') != lemo_repo.get('commit') or rt.get('manifest') != want_manifest:
+        raise CliError(
+            'contract.vendor-mismatch',
+            f'--lemo 运行时的提交或清单与仓内可信锁不一致（{target}）',
+            hint='运行 node tools/c-runtime.mjs setup --force --vendor-root <目录> 重建隔离运行时',
+        )
+    for item in lemo_repo['files']:
+        p = _safe_no_symlink_file(target, item['path'])
+        raw = p.read_bytes()
+        if len(raw) != item['size'] or digest(raw) != item['sha256']:
+            raise CliError(
+                'contract.vendor-mismatch',
+                f'--lemo 隔离运行时文件校验不通过：{item["path"]}',
+                hint='运行 node tools/c-runtime.mjs setup --force --vendor-root <目录> 重建隔离运行时',
+            )
+    _verify_runtime_node_modules(target)
+    return target
+
+
+def resolve_archive_source(rel, vendor_root=None):
+    """Resolve an archive-relative source path; vendor/* redirects to vendor_root when mounted externally.
+    Allows top-level package directories (e.g. lemo-opuscar, sy-style-100) under vendor_root to be symlinks
+    while strictly rejecting any symlinks or traversal inside the package."""
+    if rel.startswith('vendor/') and vendor_root is not None and vendor_root != ARCHIVE / 'vendor':
+        sub = rel[len('vendor/'):]
+        parts = _assert_safe_rel_path(sub, f'archive source ({rel})')
+        pkg_root = (vendor_root / parts[0]).resolve()
+        if len(parts) == 1:
+            return pkg_root
+        return _safe_no_symlink_file(pkg_root, '/'.join(parts[1:]))
+    return safe_path(ARCHIVE, rel)
+
+
+def check_vendor(lock_data, crlf, summary, problems, vendor_root=None):
     modes, files, repos = [], 0, 0
-    for repo in json.loads(lock.read_text(encoding='utf-8'))['repositories']:
+    for repo in lock_data['repositories']:
         repos += 1
         try:
-            folder = safe_path(ARCHIVE, repo['path'])
+            folder = resolve_archive_source(repo['path'], vendor_root)
         except ValueError as error:
             problems.append(f'vendor/lock.json {repo.get("name")}: {error}')
             continue
+        if not folder.is_dir():
+            raise CliError(
+                'env.vendor-missing',
+                f'源码包 {repo["name"]} 目录不存在：{folder}',
+                hint=f'确认挂载目录下包含 {repo["name"]}/，或取消 --vendor-root / {VENDOR_ENV} 回落到仓内 cases/vendor',
+            )
         expected = {f['path'] for f in repo['files']}
         keep_dirs = {str(p) for f in expected for p in PurePosixPath(f).parents}
-        ignore = GitIgnore(ARCHIVE.parent)
+        folder_root = folder.resolve()
+        repo_root = ARCHIVE.parent.resolve()
+        ignore = GitIgnore(repo_root if folder_root.is_relative_to(repo_root) else folder_root)
         actual, extra = set(), []
-        for dirpath, dirnames, filenames in os.walk(folder):
+        for dirpath, dirnames, filenames in os.walk(folder_root):
             here = Path(dirpath)
-            rel_dir = here.relative_to(folder).as_posix()
+            rel_dir = here.relative_to(folder_root).as_posix()
             rel = (lambda n: n if rel_dir == '.' else f'{rel_dir}/{n}')
+            for d in list(dirnames):
+                if (here / d).is_symlink():
+                    problems.append(f'Vendor snapshot contains disallowed symlink: {repo["name"]}/{rel(d)}')
+                    dirnames.remove(d)
             dirnames[:] = [d for d in dirnames if rel(d) in keep_dirs or not (
                 d in LOCAL_DIRS or ignore.ignored(here / d, True))]
             for name in filenames:
                 path = rel(name)
+                if (here / name).is_symlink():
+                    problems.append(f'Vendor snapshot contains disallowed symlink: {repo["name"]}/{path}')
+                    continue
                 actual.add(path)
                 if path not in expected and name not in JUNK_FILES and not name.startswith('._') \
                         and not ignore.ignored(here / name):
@@ -806,7 +1053,7 @@ def check_vendor(lock, crlf, summary, problems):
             if item['path'] in missing:
                 continue
             files += 1
-            p = safe_path(folder, item['path'])
+            p = _safe_no_symlink_file(folder_root, item['path'])
             raw = p.read_bytes()
             data = archived_bytes(raw, item)
             if data is None:
@@ -1177,13 +1424,25 @@ def check_rights(manifest, summary, problems):
                                   f'{"、".join(mixed)}；新打的包要分 audience=public / internal。')
 
 
-def check(manifest, summary=None, rights=False):
+def check(manifest, summary=None, rights=False, vendor_root=None):
     """Verify catalog and archive, collecting every problem before failing (CheckFailed lists them all).
     `summary`, when given, receives 'notices' (worth reading although the check passed), 'fileModes'
     (checked, skipped, unsupported or absent), 'vendorFiles' and 'vendorRepos'. `rights` also compares the
     rights fields with docs/rights/register.json and audits the packs. Returns (records, sources)."""
     summary = {} if summary is None else summary
     summary.setdefault('notices', [])
+    vroot = resolve_vendor_root(vendor_root)
+    external_vendor = _is_external_vendor(vendor_root)
+    lock_data = load_trusted_vendor_lock(vroot, require=external_vendor or (ARCHIVE / 'vendor').is_dir())
+    if lock_data is not None:
+        for repo in lock_data['repositories']:
+            folder = resolve_archive_source(repo['path'], vroot)
+            if not folder.is_dir():
+                raise CliError(
+                    'env.vendor-missing',
+                    f'源码包 {repo["name"]} 目录不存在：{folder}',
+                    hint=f'确认挂载目录下包含 {repo["name"]}/，或取消 --vendor-root / {VENDOR_ENV} 回落到仓内 cases/vendor',
+                )
     problems = []
     layout = Layout(manifest)
     check_layout(manifest, layout, problems)
@@ -1216,7 +1475,7 @@ def check(manifest, summary=None, rights=False):
             paths.add(key)
             if 'source' in item:
                 try:
-                    p = safe_path(ARCHIVE, item['source'])
+                    p = resolve_archive_source(item['source'], vroot)
                 except ValueError as error:
                     problems.append(f'{label}: source {error}')
                     continue
@@ -1255,9 +1514,8 @@ def check(manifest, summary=None, rights=False):
         if any(p not in names for p in case.get('entrypoints', ())):
             problems.append(f'Missing entry point: {cid}')
     check_stray_sources(set(verified), problems)
-    lock = ARCHIVE / 'vendor/lock.json'
-    if lock.exists():
-        check_vendor(lock, crlf, summary, problems)
+    if lock_data is not None:
+        check_vendor(lock_data, crlf, summary, problems, vendor_root=vroot)
     if crlf:
         problems.append(f'Checksum mismatch（换行被改成 CRLF）：{len(crlf)} 个文件{listing(crlf, 10)}\n{CRLF_HINT}')
     check_cards(manifest, summary, problems)
@@ -1328,9 +1586,9 @@ def plan_restore(manifest, case_id, output, pack_dir, source_only=False, include
 
 LICENSE_TEXTS = {   # restore 复制进 ARCHIVE-LICENSES/ 的许可文本：键 → (源文件, 什么时候需要)
     'LicenseRef-Casebook-Archive.txt': (ROOT / 'LICENSES' / 'LicenseRef-Casebook-Archive.txt', '归档源码与文本的权利说明（每个案例都带）'),
-    'OFL-1.1.txt': (ARCHIVE / 'licenses' / 'OFL-1.1.txt', '案例里有字体文件（OFL 第 2 条：随字体分发许可全文；子集也是修改版）'),
-    'LemoLab-MIT.txt': (ARCHIVE / 'licenses' / 'LemoLab-MIT.txt', '用到或改写了 LemoLab lemo-opuscar 的代码'),
-    'three-MIT.txt': (ARCHIVE / 'licenses' / 'three-MIT.txt', '打包了 three.js'),
+    'OFL-1.1.txt': (ROOT / 'LICENSES' / 'OFL-1.1.txt', '案例里有字体文件（OFL 第 2 条：随字体分发许可全文；子集也是修改版）'),
+    'LemoLab-MIT.txt': (ROOT / 'docs' / 'rights' / 'third-party-notices' / 'LemoLab-MIT.txt', '用到或改写了 LemoLab lemo-opuscar 的代码'),
+    'three-MIT.txt': (ROOT / 'docs' / 'rights' / 'third-party-notices' / 'three-MIT.txt', '打包了 three.js'),
     'CC-BY-4.0.txt': (ROOT / 'LICENSES' / 'CC-BY-4.0.txt', '用了 CC BY 4.0 的素材（署名见 RIGHTS.json）'),
 }
 
@@ -1370,7 +1628,10 @@ def rights_record(manifest, case, written, withheld, include_internal, register=
 
 def restore(manifest, case_id, output, pack_dir, download=False, source_only=False, lemo=None, rog=None,
             reverify=False, *, include_internal=False, strict=False, mirror=None, retries=3, progress=None,
-            log=None, sleep=time.sleep):
+            log=None, sleep=time.sleep, vendor_root=None):
+    external_vendor = _is_external_vendor(vendor_root)
+    vroot = resolve_vendor_root(vendor_root)
+    trusted_lock = load_trusted_vendor_lock(vroot, require=external_vendor) if external_vendor else None
     plan = plan_restore(manifest, case_id, output, pack_dir, source_only, include_internal)
     case, target = plan['case'], plan['target']
     if target.exists():
@@ -1393,7 +1654,7 @@ def restore(manifest, case_id, output, pack_dir, download=False, source_only=Fal
     for item in case['files']:
         if 'source' not in item:
             continue
-        raw = safe_path(ARCHIVE, item['source']).read_bytes()
+        raw = resolve_archive_source(item['source'], vroot).read_bytes()
         data = archived_bytes(raw, item)
         if data is None:
             raise ChecksumError(f'Checksum mismatch: {case_id}/{item["path"]} (source {item["source"]})',
@@ -1420,6 +1681,15 @@ def restore(manifest, case_id, output, pack_dir, download=False, source_only=Fal
                 report['relatedCases'].append(cid)
         used |= set(TOKEN_RE.findall(text)) & values.keys()
         prepared[item['path']] = text
+    if external_vendor and '@@LEMO_ROOT@@' in used:
+        if lemo is None:
+            raise CliError(
+                'contract.lemo-runtime-required',
+                f'外部源码包挂载下还原 {case_id} 需要用 --lemo 指定已校验的隔离运行时，不得直接写入未校验的外部挂载路径',
+                hint='先运行 node tools/c-runtime.mjs setup --vendor-root <目录>，再把生成的 out/runtime/lemo-<提交> 传给 --lemo',
+            )
+        verified_lemo = verify_lemo_runtime_dir(lemo, trusted_lock)
+        values['@@LEMO_ROOT@@'] = verified_lemo.as_posix()
     for token in sorted(used):
         check_value(token, values[token])
         report['tokens'][token] = values[token]
@@ -1929,7 +2199,7 @@ OPTION_COMMANDS = {
     'lemo': {'restore'}, 'rog_host': {'restore'}, 'reverify': {'restore'}, 'mirror': {'restore'},
     'retries': {'restore'}, 'if_exists': {'restore'}, 'include_internal': {'restore'}, 'strict': {'restore'},
     'dry_run': {'restore', 'rehash', 'index'}, 'patch': {'rehash'}, 'mark': {'rehash'},
-    'rights': {'check'}, 'write': {'rights'}, 'verify': {'rights', 'index'},
+    'rights': {'check'}, 'vendor_root': {'check', 'restore'}, 'write': {'rights'}, 'verify': {'rights', 'index'},
 }
 EPILOG = '''示例：
   node tools/env/py.mjs tools/casebook.py list --group ppt-stories
@@ -1991,6 +2261,8 @@ def build_parser():
     p.add_argument('case', nargs='?', metavar='案例编号', help='restore 要还原的案例（list 第一列）')
     g = p.add_argument_group('check')
     g.add_argument('--rights', action='store_true', help='另核对 rights 字段与授权登记册一致、公开素材包不含内部素材')
+    g.add_argument('--vendor-root', type=Path, metavar='<目录>',
+                   help=f'check / restore：外部源码包根目录（覆盖 {VENDOR_ENV}；默认回落到仓内 cases/vendor）')
     g = p.add_argument_group('list')
     g.add_argument('--group', metavar='<分组>', help='只列这一组：styles、ppt-stories、ppt-keynote、beiming-labs、local-films')
     g = p.add_argument_group('restore')
@@ -2118,7 +2390,7 @@ def cmd_list(args, ctx, manifest):
 def cmd_check(args, ctx, manifest):
     summary = {}
     try:
-        records, sources = check(manifest, summary, rights=args.rights)
+        records, sources = check(manifest, summary, rights=args.rights, vendor_root=args.vendor_root)
     except CheckFailed as failed:
         for problem in failed.problems:
             err_print(ctx, f'问题：{problem}')
@@ -2201,7 +2473,7 @@ def cmd_restore(args, ctx, manifest):
                        hint='加 --download 下载（可先加 --dry-run 看要多少磁盘），或用 --packs 指向已下载的目录；只看代码加 --source-only')
     target = restore(manifest, args.case, args.out, args.packs, args.download, args.source_only, args.lemo, args.rog_host,
                      args.reverify, include_internal=args.include_internal, strict=args.strict, mirror=args.mirror,
-                     retries=args.retries, progress=Progress(ctx), log=ctx.log)
+                     retries=args.retries, progress=Progress(ctx), log=ctx.log, vendor_root=args.vendor_root)
     report_path = target / 'ARCHIVE-RESTORED.json'
     report = json.loads(report_path.read_text(encoding='utf-8'))
     ctx.out(shown_path(target))

@@ -9,12 +9,12 @@
 //
 // 来源：edt2d()（及一维扫描 edt1d）的两趟写法改写自 LemoLab 的 lemo-opuscar（cases/vendor/lemo-opuscar/styles/woodcut/demo/engine/hatch.js
 // 的 edt1 / edt，固定提交 bebbbe1；算法本身是公开的 Felzenszwalb–Huttenlocher），按其 MIT 许可使用并保留版权声明，许可全文见
-// cases/licenses/LemoLab-MIT.txt；sdfFromImage、blur5、shapeInside 为北冥引擎原创。
+// docs/rights/third-party-notices/LemoLab-MIT.txt；sdfFromImage、blur5、shapeInside 为北冥引擎原创。
 // @provenance lemo-opuscar@bebbbe1:styles/woodcut/demo/engine/hatch.js
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
 // SPDX-FileCopyrightText: 2026 LemoLab
-// LemoLab 部分的许可原文（作品站按文件分发这些模块，许可声明随文件走；与 cases/licenses/LemoLab-MIT.txt 相同）：
+// LemoLab 部分的许可原文（作品站按文件分发这些模块，许可声明随文件走；与 docs/rights/third-party-notices/LemoLab-MIT.txt 相同）：
 //   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
 //   documentation files (the "Software"), to deal in the Software without restriction, including without limitation
 //   the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and

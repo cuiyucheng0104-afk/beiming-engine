@@ -91,4 +91,3 @@ Dockerfile       text eol=lf
 # 5) 归档按原字节：放在最后，覆盖上面所有换行规则（不影响 binary 标记）
 cases/source/**    -text
 cases/vendor/**    -text
-cases/licenses/**  -text

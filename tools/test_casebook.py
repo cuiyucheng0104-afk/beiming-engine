@@ -1230,6 +1230,121 @@ class RealArchiveTests(unittest.TestCase):
         self.assertEqual(json.loads((target/'ARCHIVE-RESTORED.json').read_text(encoding='utf-8'))['relatedCases'],
                          ['keynote-shared'])
 
+    def test_consolidated_licenses_and_external_vendor_mount_security(self):
+        # 1) 许可文本路径：标准 SPDX/LicenseRef 在 LICENSES/，第三方带署名 MIT 原文在 docs/rights/third-party-notices/
+        for name, (src, _) in cb.LICENSE_TEXTS.items():
+            self.assertTrue(src.is_file(), f'LICENSE_TEXTS[{name}] 指向的文件缺失：{src}')
+            rel = src.relative_to(cb.ROOT).as_posix()
+            if name in ('LemoLab-MIT.txt', 'three-MIT.txt'):
+                self.assertTrue(rel.startswith('docs/rights/third-party-notices/'), rel)
+            else:
+                self.assertTrue(rel.startswith('LICENSES/'), rel)
+        self.assertFalse((cb.ROOT / 'cases/licenses').exists())
+        self.assertFalse((cb.ROOT / 'LICENSES/third-party').exists())
+
+        # 2) 缺失外部挂载目录统一退出码 3（env.vendor-missing）
+        missing = Path(tempfile.gettempdir()) / f'casebook-no-such-vendor-{os.getpid()}'
+        with self.assertRaises(cb.CliError) as cm:
+            cb.resolve_vendor_root(missing)
+        self.assertEqual(cm.exception.code, 'env.vendor-missing')
+        old = os.environ.get('BEIMING_VENDOR_ROOT')
+        try:
+            os.environ['BEIMING_VENDOR_ROOT'] = str(missing)
+            with self.assertRaises(cb.CliError) as cm2:
+                cb.resolve_vendor_root(None)
+            self.assertEqual(cm2.exception.code, 'env.vendor-missing')
+        finally:
+            if old is None:
+                os.environ.pop('BEIMING_VENDOR_ROOT', None)
+            else:
+                os.environ['BEIMING_VENDOR_ROOT'] = old
+
+        # 3) 负对照（阻断 #2）：外部挂载下还原含 @@LEMO_ROOT@@ 的案例，省略 --lemo 或传未校验 --lemo 必须拒绝（exit 4）
+        with tempfile.TemporaryDirectory(prefix='cb-ext-restore-') as td:
+            td_path = Path(td)
+            ext_mount = td_path / 'ext-vendor'
+            ext_mount.mkdir()
+            (ext_mount / 'lemo-opuscar').symlink_to(cb.ROOT / 'cases/vendor/lemo-opuscar')
+            (ext_mount / 'sy-style-100').symlink_to(cb.ROOT / 'cases/vendor/sy-style-100')
+            manifest = cb.read_manifest()
+            with self.assertRaises(cb.CliError) as cm_no_lemo:
+                cb.restore(manifest, 'style-76-circuit-board', td_path / 'out1', td_path / 'packs',
+                           source_only=True, vendor_root=ext_mount)
+            self.assertEqual(cm_no_lemo.exception.code, 'contract.lemo-runtime-required')
+
+            unverified_lemo = td_path / 'fake-lemo'
+            unverified_lemo.mkdir()
+            with self.assertRaises(cb.CliError) as cm_bad_lemo:
+                cb.restore(manifest, 'style-76-circuit-board', td_path / 'out2', td_path / 'packs',
+                           source_only=True, lemo=unverified_lemo, vendor_root=ext_mount)
+            self.assertEqual(cm_bad_lemo.exception.code, 'contract.lemo-runtime-required')
+
+            # 4) 负对照（阻断 #3 + 加固 #1）：坏锁（repositories 含 null / ../ 路径）与外部 lock.json 提交不符均报 contract.vendor-lock-mismatch（exit 4）
+            bad_lock = td_path / 'bad-lock.json'
+            bad_lock.write_text(json.dumps({'repositories': [None]}), encoding='utf-8')
+            with self.assertRaises(cb.CliError) as cm_null:
+                cb._parse_vendor_lock(bad_lock)
+            self.assertEqual(cm_null.exception.code, 'contract.vendor-lock-mismatch')
+
+            lock_obj = json.loads((cb.ROOT / 'cases/vendor/lock.json').read_text(encoding='utf-8'))
+            lock_obj['repositories'][0]['commit'] = '0' * 40
+            (ext_mount / 'lock.json').write_text(json.dumps(lock_obj), encoding='utf-8')
+            with self.assertRaises(cb.CliError) as cm_mismatch:
+                cb.load_trusted_vendor_lock(ext_mount, require=True)
+            self.assertEqual(cm_mismatch.exception.code, 'contract.vendor-lock-mismatch')
+
+            # 5) 挂载根存在但缺 lemo-opuscar 子包时，check 须先核验必需子包并稳定报 env.vendor-missing（exit 3）
+            partial_mount = td_path / 'partial-vendor'
+            partial_mount.mkdir()
+            (partial_mount / 'sy-style-100').symlink_to(cb.ROOT / 'cases/vendor/sy-style-100')
+            with self.assertRaises(cb.CliError) as cm_partial:
+                cb.check(manifest, vendor_root=partial_mount)
+            self.assertEqual(cm_partial.exception.code, 'env.vendor-missing')
+
+            # 6) verify_lemo_runtime_dir 拒绝实体 node_modules、指向仓库外的 node_modules 符号链接以及嵌套 node_modules（exit 4）
+            synth_rt = td_path / 'synth-rt'
+            (synth_rt / 'core').mkdir(parents=True)
+            sample_bytes = b'export const ok = true;\n'
+            (synth_rt / 'core' / 'page.mjs').write_bytes(sample_bytes)
+            synth_repo = {
+                'name': 'lemo-opuscar',
+                'commit': 'b' * 40,
+                'path': 'vendor/lemo-opuscar',
+                'files': [{'path': 'core/page.mjs', 'size': len(sample_bytes), 'sha256': cb.digest(sample_bytes)}],
+            }
+            synth_lock = {'repositories': [synth_repo]}
+            (synth_rt / 'runtime.json').write_text(json.dumps({
+                'commit': synth_repo['commit'],
+                'manifest': cb._repo_manifest_digest(synth_repo),
+            }), encoding='utf-8')
+            # 无 node_modules 时通过
+            self.assertEqual(cb.verify_lemo_runtime_dir(synth_rt, synth_lock), synth_rt.resolve())
+            # 指向本仓库 node_modules 的符号链接通过
+            repo_nm = cb.ROOT / 'node_modules'
+            if repo_nm.exists():
+                (synth_rt / 'node_modules').symlink_to(repo_nm)
+                self.assertEqual(cb.verify_lemo_runtime_dir(synth_rt, synth_lock), synth_rt.resolve())
+                (synth_rt / 'node_modules').unlink()
+            # 实体 node_modules 拒收
+            (synth_rt / 'node_modules').mkdir()
+            with self.assertRaises(cb.CliError) as cm_real_nm:
+                cb.verify_lemo_runtime_dir(synth_rt, synth_lock)
+            self.assertEqual(cm_real_nm.exception.code, 'contract.vendor-mismatch')
+            (synth_rt / 'node_modules').rmdir()
+            # 指向仓库外的符号链接 node_modules 拒收
+            foreign_nm = td_path / 'foreign-nm'
+            foreign_nm.mkdir()
+            (synth_rt / 'node_modules').symlink_to(foreign_nm)
+            with self.assertRaises(cb.CliError) as cm_ext_nm:
+                cb.verify_lemo_runtime_dir(synth_rt, synth_lock)
+            self.assertEqual(cm_ext_nm.exception.code, 'contract.vendor-mismatch')
+            (synth_rt / 'node_modules').unlink()
+            # 嵌套 node_modules 拒收
+            (synth_rt / 'core' / 'node_modules').mkdir()
+            with self.assertRaises(cb.CliError) as cm_nested_nm:
+                cb.verify_lemo_runtime_dir(synth_rt, synth_lock)
+            self.assertEqual(cm_nested_nm.exception.code, 'contract.vendor-mismatch')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -4,7 +4,7 @@
 
 ## 三条原则
 
-1. **只用固定快照。** 上游风格库按 `cases/vendor/lock.json` 锁定的提交（lemo-opuscar@bebbbe1、sy-style-100@e41dee3）运行，不联网拉代码。大素材（采样乐器等）也按快照里锁好的 sha256 下载，校验不过就不用。
+1. **只用固定快照。** 上游风格库按 `cases/vendor/lock.json` 锁定的提交（lemo-opuscar@bebbbe1、sy-style-100@e41dee3）运行，不联网拉代码。默认从仓内 `cases/vendor/` 读取，也支持通过 `--vendor-root <目录>` 或 `BEIMING_VENDOR_ROOT` 挂载外部只读源码包目录（用法与校验见 [cases/vendor/README.md](../../cases/vendor/README.md)）。大素材（采样乐器等）也按快照里锁好的 sha256 下载，校验不过就不用。
 2. **不改归档，不碰家目录。** `cases/vendor/`、`cases/source/` 只读；运行环境建在 `out/runtime/` 下；`~/lemo-opuscar` 不读不写。
 3. **不要运行 vendor 自带的 `setup.sh`**（`cases/vendor/lemo-opuscar/plugin/skills/lemo-opuscar/scripts/setup.sh`）。它会去找或克隆 `~/lemo-opuscar`，对自己管理的克隆执行 `fetch origin main` 和 `reset --hard`，拿到的是上游最新代码而不是固定快照。上游 `tools/fetch.sh` 出错时也会提示你跑它——别跑，按下面的表处理。
 
@@ -37,7 +37,7 @@ node tools/env/py.mjs tools/casebook.py restore style-76-circuit-board --downloa
 #   → out/casebook/style-test-66/76-circuit-board/；素材包每个约 0.6 GB，一部要 1–3 个，下到 out/casebook-packs/（--packs 可改）
 ```
 
-`--lemo` 不写时 build.sh 里的 `LIB` 会指向 `cases/vendor/lemo-opuscar`；`c-runtime build` 反正会把它改指运行时，但写上更清楚。
+`--lemo` 应始终指向第 1 步生成的隔离运行时（如 `out/runtime/lemo-bebbbe1a`）：含绝对静态导入（例如 `tools/framescan.mjs` 引用 `@@LEMO_ROOT@@/core/...`）的案例必须用实际隔离运行时路径还原，否则 `c-runtime build` 会拒绝执行（退出 4）；使用外部源码包挂载（`--vendor-root` / `BEIMING_VENDOR_ROOT`）还原含 `@@LEMO_ROOT@@` 的案例时，`casebook.py restore` 也会强制要求传入经校验的 `--lemo` 隔离运行时。
 
 **3. 装采样乐器**（多数作品的配乐用到）。先空跑一遍，它会按作品的声音脚本查出要哪几个采样库：
 
