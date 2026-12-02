@@ -5,7 +5,7 @@
   "backend": "Metal",
   "driver": ""
  },
- "kernel": "ded34ae0f744a392",
+ "kernel": "79f9130638d69ee9",
  "upstreamCommit": "c946cc96bdb08979224e851a7fc67a066b1b456b",
  "level2": {
   "白炉 GGX 0.05": 0.9999891940979738,
@@ -30,8 +30,8 @@
   "白炉 MULTI_GGX 0.80": 0.9998940077547258,
   "白炉 MULTI_GGX 0.90": 0.9998022655617733,
   "白炉 MULTI_GGX 1.00": 0.9998897472993566,
-  "面光 正对": 0.36325406694595586,
-  "面光 斜向": 0.19375951517940848
+  "面光 正对": 0.3632540742546553,
+  "面光 斜向": 0.19375952277550823
  },
  "upstream": {
   "sw": {
@@ -109,7 +109,7 @@
     "light/many-shadowed": "pass eefd5a103471be2f10e467ff69bbf4a6c6bc1df2a7102c7f572ac353e94195d8",
     "light/point-inverse-square": "pass 385654cf1706ea995cc880a0b6d9d3f7fbcb8016f37d58bc0fe87381d0c753dc",
     "light/rect-card-luminance": "pass 194df8b5ba067b3a615cdea5f22fdfde00cdfcdfa795cfe1be48c469dbe81c5c",
-    "light/rect-irradiance": "pass 1e480d3679e9bf03336051d4165b734531defc09c29d157bbcafa15a1d46d5cd",
+    "light/rect-irradiance": "pass 9e36374c73ee63f0e7f90bf5c229e1c1d49817c13d87b786d1dd1cc58f4d7450",
     "light/shown-in-place-live": "unsupported",
     "light/spot-cone": "pass f041e52b62b893ae3523dbaa8a16f3e86f7b5d2f0c7e6245545a96f4b2616b64",
     "light/sun-point-live": "unsupported",
@@ -336,10 +336,10 @@
     "geometry/model-added-live": "unsupported",
     "geometry/vertex-colors-live": "unsupported",
     "glass/internal-reflection": "pass 52576811986de610f84f34c5fbb82aeaa4a35106349f714223ca98be294b50a3",
-    "glass/rough-enter-compensated": "pass 894733672041bf787e102020e59c49dcc8c8bc62c7965ee533a3bd403c62415e",
-    "glass/rough-enter": "pass b59ac221358ebdee2dddcb9d752da54308bc87e8256cf190da0d043e8262fb8d",
-    "glass/rough-lamp-wide": "pass 5a04706d9f0ee77bb19a38d2a4807ced382a61175855ff43c003d92428d9e7f5",
-    "glass/rough-lamp": "pass 7de525e7c0a0035e1a1fd08813e6072aa44c90df5daa8a00a64c70e4cedc9ac9",
+    "glass/rough-enter-compensated": "pass ea006afa0d842ce39fd10f6e83f56c11bf323187ab1679ed051e467d7bfb33d2",
+    "glass/rough-enter": "pass b16775ca9bef854176159f36852996dc99dd1563212c67f292cd8dbbd3ed4a1d",
+    "glass/rough-lamp-wide": "pass 84817557baa73b2045f40a3f494b3f701aceea7cc0689cf9c6b9fd61b3dd4faf",
+    "glass/rough-lamp": "pass 4e966d87e6be1ab07eee6935151537a906be6850f077117cb0f5aece41c0ceee",
     "glass/rough-leave-compensated-live": "unsupported",
     "glass/rough-leave-compensated": "pass 52ec07ebd37964679018657f8123f4b538f36d8e14108b2c900573fd5eab1c1d",
     "glass/rough-leave-low": "pass dc5815c867f9ef553c3c56115acd81b99eb7813ecb83f32a2da4dce3e78c6e76",
@@ -361,7 +361,7 @@
     "light/many-shadowed": "pass 62a90419952408ea248b7892cc8efecb6cde7754f627acd71e4678613025b4e8",
     "light/point-inverse-square": "pass ec8d7409da21a2c638a6e1eb05e91c342dc5e35d3bddea6d3bc28acc4b1a16e3",
     "light/rect-card-luminance": "pass 194df8b5ba067b3a615cdea5f22fdfde00cdfcdfa795cfe1be48c469dbe81c5c",
-    "light/rect-irradiance": "pass 53cb9870258d172032cf677244cfd502d42b08932a830b6ae051ae50a9a3c1a1",
+    "light/rect-irradiance": "pass 9170211a223d67bebe6aee45a79890bcbefd36e65338b897bac5ceacff109e59",
     "light/shown-in-place-live": "unsupported",
     "light/spot-cone": "pass 6a8b7b6ad2b601ffc7da6b8117fa02df1fd10a6b548df0aef94a5f7029647c1f",
     "light/sun-point-live": "unsupported",
@@ -524,7 +524,7 @@
     "water/absorption-live": "unsupported",
     "water/absorption": "pass 8f203b93ca460341d21511b69b54c12d6992d5a184351fb9961825940572e8e3",
     "water/fresnel-live": "unsupported",
-    "water/fresnel": "pass 54429b0abb1bfbc2ddabb01f0014ec92993396debdd10359a6fff5dfe8509db8",
+    "water/fresnel": "pass 580b4f2c63fd552797cca68371ad039450fe89b141a0d56bab27e8c2b5c00a1a",
     "water/furnace": "pass 35172ecfe9e781442eac9a8a6b7e3008afebb84e9fdb477964eb49bfdffe276f",
     "water/scatter-live": "unsupported",
     "water/scatter": "pass b6bc09079125d21a4d153c86e35f312acbe618f6648f2392c8c0e3d59374238b",
@@ -534,7 +534,7 @@
   }
  },
  "cargo": {
-  "passed": 169,
+  "passed": 177,
   "failed": 0,
   "ignored": 1,
   "failures": []
@@ -544,18 +544,18 @@
   "width": 1920,
   "height": 1080,
   "spp": 256,
-  "firstFrameMs": 3634.8,
-  "steadyS": 2.0404,
+  "firstFrameMs": 3291.6,
+  "steadyS": 2.3589,
   "samples": {
    "firstFrameMs": [
-    3874.1,
-    3634.8,
-    3177.4
+    3291.6,
+    3246.8,
+    3848.4
    ],
    "steadyS": [
-    2.0404,
-    2.2638000000000003,
-    2.0137
+    2.3589,
+    2.3586,
+    2.3596
    ]
   }
  }

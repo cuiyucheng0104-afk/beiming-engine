@@ -7,22 +7,12 @@
 //       runMain(command, fn, { json }) 统一收尾：--json 时 stdout 只输出一个对象，人读日志走 stderr。
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
-import { parseArgs } from 'node:util';
-import { describeNodeParseArgsError } from '../../lib/cli.mjs';
+import { EXIT as BASE_EXIT, commandEnvelope, describeNodeParseArgsError, parseNodeArgs } from '../../lib/cli.mjs';
 
 export { wantsLiteralHelp as wantsHelp } from '../../lib/cli.mjs';
 
-export const EXIT = Object.freeze({
-  OK: 0,          // 成功
-  FAIL: 1,        // 运行失败（工具自身出错）
-  USAGE: 2,       // 用法错误
-  ENV: 3,         // 环境或依赖缺失（不在 git 仓库、读不到必需文件）
-  CONTRACT: 4,    // 检查不通过（有阻断级发现、生成物过期）
-  BUSY: 5,
-  TIMEOUT: 124,
-  SIGINT: 130,
-  SIGTERM: 143,
-});
+const { FAILURE, ENVIRONMENT, ...COMMON_EXIT } = BASE_EXIT;
+export const EXIT = Object.freeze({ ...COMMON_EXIT, FAIL: FAILURE, ENV: ENVIRONMENT });
 
 class CliError extends Error {
   constructor(message, { code, hint = '', exitCode }) {
@@ -46,7 +36,7 @@ export class FailError extends CliError {
 export function parseCli(argv, spec) {
   let parsed;
   try {
-    parsed = parseArgs({ args: argv, options: spec.options, allowPositionals: !!spec.allowPositionals, strict: true });
+    parsed = parseNodeArgs(argv, { options: spec.options, allowPositionals: !!spec.allowPositionals, strict: true });
   } catch (e) {
     const known = Object.keys(spec.options).map(k => `--${k}`).join(' ');
     const hint = `可用参数：${known}；加 --help 查看用法`;
@@ -61,17 +51,16 @@ export function parseCli(argv, spec) {
 }
 
 export function envelope({ command, exitCode = EXIT.OK, error = null, outputs = [], warnings = [], result = null }) {
-  return {
-    schemaVersion: 1,
-    ok: exitCode === EXIT.OK,
-    exitCode,
+  return commandEnvelope({
     command,
+    exitCode,
+    ok: exitCode === EXIT.OK,
     error: error ? { code: error.code || 'fail', message: error.message, hint: error.hint || '' } : null,
     outputs,
     runJson: null,
     warnings,
     result,
-  };
+  });
 }
 
 // fn 返回 { exitCode, result, outputs, warnings, text }；text 是人读报告（非 --json 时写到 stdout）。

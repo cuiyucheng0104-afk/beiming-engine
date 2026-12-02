@@ -23,8 +23,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { EXIT, EvalError, runCli, usageError } from './lib/cli.mjs';
+import { EXIT, EvalError, isMain, runCli, usageError } from './lib/cli.mjs';
 import { RESUMABLE, driveRun } from './lib/drive.mjs';
 import { killAll } from './lib/exec.mjs';
 import { appendJsonl, listEntries, readJsonIfExists, readJsonl, removeTree, sha256File, walk, writeJson } from './lib/files.mjs';
@@ -523,7 +522,6 @@ const subcommands = {
 
 export { subcommands };
 
-const invokedDirectly = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-if (invokedDirectly) runCli({ command: 'tools/eval/run.mjs', subcommands, summary: '北冥 agent 验收 · 评测运行（建干净检出 → 无头驱动 → 收尾判定）' });
+if (isMain(import.meta.url)) runCli({ command: 'tools/eval/run.mjs', subcommands, summary: '北冥 agent 验收 · 评测运行（建干净检出 → 无头驱动 → 收尾判定）' });
 
 export { collectSessionFiles };

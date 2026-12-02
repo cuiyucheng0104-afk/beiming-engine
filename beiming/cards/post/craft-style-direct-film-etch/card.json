@@ -1,0 +1,65 @@
+{
+  "format": "card/0.1",
+  "id": "post.craft-style-direct-film-etch",
+  "version": "1.0.0",
+  "kind": "post",
+  "title": "胶片直刻定幅崩边笔刷与乳剂光晕",
+  "intent": "查阅屏幕像素定幅针刻崩边笔刷与双层乳剂光晕片门微抖合成的工艺出处",
+  "visibleToAgent": false,
+  "livesIn": [
+    "data"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/post/craft-style-direct-film-etch/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/c14-craft.test.mjs"
+    }
+  ],
+  "params": {},
+  "ports": {
+    "in": [],
+    "out": [
+      {
+        "name": "reference",
+        "type": "tracks.craftReference"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": []
+  },
+  "conditions": {
+    "appliesWhen": [
+      "查阅工艺手册中的技术说明"
+    ],
+    "notWhen": [
+      "需要执行该技术时"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "核对只读状态、注册表可见性与数据回读",
+    "predicates": []
+  },
+  "provenance": {
+    "cases": [],
+    "note": "0a68363fb33bb73f826be925edb6fc96c3e539e9 routes/directing/craft/styles/cartoon-and-film.md:99"
+  },
+  "status": [
+    {
+      "level": "read",
+      "host": "node",
+      "source": "craft-manual",
+      "gpu": "none",
+      "date": "2026-12-02"
+    }
+  ],
+  "exams": [
+    "cal:post.craft-style-direct-film-etch"
+  ]
+}

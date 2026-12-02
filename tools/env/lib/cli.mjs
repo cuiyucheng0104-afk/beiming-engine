@@ -17,12 +17,12 @@
 //       message 换掉中断的错误说明；它自己负责限时。之后 run 再返回的结果不再输出
 //
 // 还没对齐的：各命令自己的错误码（如 env-check-failed）仍是扁平写法，C2 要求点分前缀，改造时一并换。
-import fs from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
-import { describeNodeParseArgsError, wantsLiteralHelp } from '../../lib/cli.mjs';
+import { EXIT as BASE_EXIT, commandEnvelope, describeNodeParseArgsError, isMain, parseNodeArgs, wantsLiteralHelp } from '../../lib/cli.mjs';
 
-export const EXIT = Object.freeze({ OK: 0, FAIL: 1, USAGE: 2, ENV: 3, CONTRACT: 4, BUSY: 5, TIMEOUT: 124, SIGINT: 130, SIGTERM: 143 });
+export { isMain };
+
+const { FAILURE, ENVIRONMENT, ...COMMON_EXIT } = BASE_EXIT;
+export const EXIT = Object.freeze({ ...COMMON_EXIT, FAIL: FAILURE, ENV: ENVIRONMENT });
 
 export class CliError extends Error {
   constructor(exitCode, code, message, hint = null) {
@@ -36,7 +36,7 @@ export class CliError extends Error {
 export const usageError = (message, hint = '加 --help 查看用法', code = 'usage.bad-value') => new CliError(EXIT.USAGE, code, message, hint);
 
 export function envelope({ command, exitCode, error = null, outputs = [], runJson = null, warnings = [], ...extra }) {
-  return { schemaVersion: 1, ok: exitCode === 0, exitCode, command, error, outputs, runJson, warnings, ...extra };
+  return commandEnvelope({ command, exitCode, error, outputs, runJson, warnings, ...extra });
 }
 
 function parseError(e) {
@@ -74,13 +74,6 @@ export function writeAndExit(text, code, after = null) {
 
 export const log = (...a) => process.stderr.write(a.join(' ') + '\n');
 
-// 本模块是否被直接运行（比较真实路径：经 /tmp 这类符号链接或 Windows 目录联接调用时也成立）
-export function isMain(metaUrl) {
-  const a = process.argv[1];
-  if (!a) return false;
-  try { return fs.realpathSync(fileURLToPath(metaUrl)) === fs.realpathSync(a); } catch { return false; }
-}
-
 function errorObject(e) {
   if (e instanceof CliError) return { code: e.code, message: e.message, hint: e.hint };
   return { code: 'internal', message: e?.message ?? String(e), hint: '这是工具自身的错误：带上完整输出与平台信息报告给维护者' };
@@ -113,7 +106,7 @@ export async function runCli({ command, argv = process.argv.slice(2), help, opti
 
   let parsed;
   try {
-    parsed = parseArgs({ args: argv, options: { json: { type: 'boolean' }, ...options }, allowPositionals: true, strict: true });
+    parsed = parseNodeArgs(argv, { options: { json: { type: 'boolean' }, ...options }, allowPositionals: true, strict: true });
     if (parsed.positionals.length > maxPositionals) {
       throw usageError(maxPositionals ? `多余的参数：${parsed.positionals.slice(maxPositionals).join(' ')}` : `不接受位置参数：${parsed.positionals.join(' ')}`, '见 --help', 'usage.extra-argument');
     }

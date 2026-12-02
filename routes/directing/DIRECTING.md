@@ -6,7 +6,7 @@
 
 ## 0. 读前须知
 
-**标注**：【仓库实证】后附 `文件:行号` 或命令输出；【通用工艺】是行业通行做法，不声称仓库已实现；【推断】是由证据推出、没有实测的判断；【未实现】是仓库里没有的能力。凡括号里给出 `文件:行号` 或命令的说法，都属【仓库实证】，正文不再逐条加标签；没有路径的判断，要么标【通用工艺】或【推断】，要么是对前后实证的归纳。本文不使用仓库外的测量。
+**标注**：【仓库实证】后附 `文件:行号` 或命令输出；【通用工艺】是行业通行做法，不声称仓库已实现；【推断】是由证据推出、没有实测的判断；【待实现】是仓库尚未接入的能力（对应能力均附只读占位卡）。凡括号里给出 `文件:行号` 或命令的说法，都属【仓库实证】，正文不再逐条加标签；没有路径的判断，要么标【通用工艺】或【推断】，要么是对前后实证的归纳。本文不使用仓库外的测量。
 
 **方法来源**：十步的前五步，以及步骤 2、3、5、6、8、10 的多数判定条目，改编自 `$甲/DIRECTOR.md`（MIT），在出现处标 `$甲/DIRECTOR.md §n`；本仓库作品用来补证据、补数字和提供反例。被引的 `style-*` 案例是按 `$甲` 方法做的，它们技法的来源见 [SOURCES.md §3](SOURCES.md)。
 
@@ -46,7 +46,7 @@
 
 开工前对照需求。需求里出现"未有"一列的项，在 ⛔1 之前告诉用户，并给出替代方案；不要在阐述里许诺做不到的镜头。
 
-| 路线 | 已有 | 未有【未实现】 |
+| 路线 | 已有 | 尚未接入（待实现） |
 |---|---|---|
 | A 北冥风格路线 · WebGL 三渲二 | 三维非人生物与器物的三渲二（三档分档、换色相的阴影、两种边缘光、ID 墨线、Kuwahara 笔触、纸纹颗粒，见 [craft/toon.md](craft/toon.md)）；2.5D 底板、穹顶与抠像面片（[craft/two-five-d.md](craft/two-five-d.md)）；Canvas 2D 画的人物，靠矩阵层级和点形变做有限表演（`src/girl.js`；[craft/animation.md §4.4](craft/animation.md)）；不经后期的显示层文字 | 三维人物与人脸着色（[craft/toon.md](craft/toon.md) 判据 4 末尾）；通用骨骼表演、口型、换手型（`docs/routes/beiming-style.md:42,201`）；完整人物表演（`docs/TRACKS.md:15`，T03–T08）；群体角色；点光源卡通着色（卡通材质只取第一盏平行光的方向，`engine/shade/toon.js:107-112`）；运动模糊、景深；节拍网格与事件表模块 |
 | B 北冥原生路线 · BNE | 独立 10 秒实验、资产转换与回读验证（`docs/TRACKS.md:27`） | 人物表演；原版 ID 墨线与 Kuwahara 的等价实现（`docs/TRACKS.md:29`）；GLB 不带屏幕墨线和后期（`AGENTS.md:39`） |
@@ -168,7 +168,7 @@
 | `style-76-circuit-board` | 触点弹跳三下（`TREATMENT.md:15,70`） | 四次（`src/timeline.js:10`） |
 | `style-16-swiss-motion` | 灰线 `#D3D2CD / #C4C3BE / #E1E0DB`（`TREATMENT.md:34`） | `grid #DDDCD7`、`gridPage #CFCEC9`、`ghost #C4C3BE`（`film.js:4`）：三种里两种对不上 |
 
-规则：规格头的时长、镜头时间、拍点表由时间轴导出，或者用脚本核对"阐述里的数字＝时间轴"【未实现】，见 PRODUCTION-SPEC §11。
+规则：规格头的时长、镜头时间、拍点表由时间轴导出，或者用脚本核对"阐述里的数字＝时间轴"（占位卡：[阐述规格与时间轴一致性校验](../../beiming/cards/delivery/craft-treatment-timeline-check/card.json)，只读过，尚未接入渲染），见 PRODUCTION-SPEC §11。
 
 **仓库范例**：`keynote-C-kaitou/TREATMENT.md`（全套：决定日志、候选、对标学／不学、带"为什么"的镜头表、写明量化规则的 cue map、声音表、版式网格、IP 自查、全数字自检、两轮返修）；`style-16-swiss-motion/TREATMENT.md`（设计系统写成 token、自检节完整；token 逐项来自 `$甲/styles/swiss-motion/STYLE.md`，且灰线已漂移，见上表）；`style-23-dataviz/TREATMENT.md`（事实、推算、示意三分，返修带"复查实测"列）。
 
@@ -222,7 +222,7 @@
 
 **仓库范例**：`style-41-paper-popup/TREATMENT.md:29`（位置／目标／视场／光圈／焦点五元组关键帧，换一组就是硬切）；`style-43-lowpoly-island/TREATMENT.md:28-39`（正交视锥高、俯角、方位全写成数）；`style-72-transit-map/TREATMENT.md:50-56`（倾角、每格像素、光圈）；`style-10-paper-lantern/TREATMENT.md:31-43`（一镜到底按"段"拆）；`ppt-jianlong/jianlong/ARCH.md:122-125`（段落交接帧完全一致，并排两张静帧自检）。
 
-**路线差异**：A 的"海面段广角"在 10 秒样片里没有对应镜头【未实现】。B 的例片镜头表是 `examples/raea/film.board`（时间｜画面｜摄影｜声音｜目的），没有帧区间。
+**路线差异**：A 的"海面段广角"在 10 秒样片里没有对应镜头（规划缺口，暂缺对应样片镜头）。B 的例片镜头表是 `examples/raea/film.board`（时间｜画面｜摄影｜声音｜目的），没有帧区间。
 
 ### 步骤 7 · 节奏与拍点网格
 
@@ -260,7 +260,7 @@
 node engine/render/video.mjs . --size 960x520 --query previs=1 --out <输出目录>/previs.mp4
 ```
 
-`--size` 必须是不小于 16 的偶数（`engine/render/page.mjs:55-63`）；`--query` 原样传给页面（`engine/render/video.mjs:14`）。预演开关要在作品里自写，一键预演工具仓库没有【未实现】。B 路线用原生运行时的低质量档出片，同样配临时声。
+`--size` 必须是不小于 16 的偶数（`engine/render/page.mjs:55-63`）；`--query` 原样传给页面（`engine/render/video.mjs:14`）。预演开关要在作品里自写，一键预演工具仓库暂未提供（占位卡：[一键低成本动态预演开关](../../beiming/cards/mechanism/craft-previs-toggle/card.json)，只读过，尚未接入渲染）。B 路线用原生运行时的低质量档出片，同样配临时声。
 
 **判定标准**
 
@@ -316,7 +316,7 @@ node engine/render/video.mjs . --size 960x520 --query previs=1 --out <输出目�
 
 **判定标准**
 
-- **代理审片（agent 做）**：每 1–2 秒一张联系表，至少看两遍；关键动作做 0.2 秒步长的帧条和 24 fps 连续帧条；切点和分段边界前后至少各 3 帧（`docs/routes/validation-and-rtx.md:321-322`），建议 6 帧；逐帧变化曲线，用来找卡帧、频闪和跳拍（命令见下）；声画对齐图（波形或声谱叠上事件帧号，画图脚本【未实现】）；读字与安全区检查（A 路线检查器：占位卡 [核对文字可读时长](../../beiming/cards/delivery/craft-text-duration/card.json)、[检查文字安全区](../../beiming/cards/delivery/craft-text-safe-area/card.json)，均只读过，尚未接入渲染）。结论只能写"代理检查通过"。这一层的帧条与联系表做法改编自 `$甲/TECHNIQUE.md §8`。
+- **代理审片（agent 做）**：每 1–2 秒一张联系表，至少看两遍；关键动作做 0.2 秒步长的帧条和 24 fps 连续帧条；切点和分段边界前后至少各 3 帧（`docs/routes/validation-and-rtx.md:321-322`），建议 6 帧；逐帧变化曲线，用来找卡帧、频闪和跳拍（命令见下）；声画对齐图（波形或声谱叠上事件帧号，占位卡：[声画对齐波形叠帧图](../../beiming/cards/audio/craft-sync-waveform-plot/card.json)，只读过，尚未接入渲染）；读字与安全区检查（A 路线检查器：占位卡 [核对文字可读时长](../../beiming/cards/delivery/craft-text-duration/card.json)、[检查文字安全区](../../beiming/cards/delivery/craft-text-safe-area/card.json)，均只读过，尚未接入渲染）。结论只能写"代理检查通过"。这一层的帧条与联系表做法改编自 `$甲/TECHNIQUE.md §8`。
 - **人工观看（人做）**：全速、带声、从头到尾，由用户或指定审片人完成，记下原话（`AGENTS.md:38`；`docs/routes/validation-and-rtx.md:324`）。音色与混音好坏同样只能由人判断；agent 只提供响度、频谱、静默电平这些数据。agent 不得替人勾选这一项。
 - 技术检查有工具、有数字、有证据路径：帧数、时间戳、尺寸、色彩标签、黑场、代理静帧、切点对照镜头表、响度、哈希（[craft/video.md §6](craft/video.md)）。
 - 返修表六列：意见原话｜根因｜改法｜是否动拍点｜改了哪个文件｜复测数字。返修后回改阐述里所有受影响的表。

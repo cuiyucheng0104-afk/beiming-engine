@@ -23,6 +23,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs as nodeParseArgs } from 'node:util';
 
 export const OUTPUTS_MANIFEST_ENV = 'BEIMING_OUTPUTS_MANIFEST';
 
@@ -115,9 +116,23 @@ export function defineCommand(spec) {
 
 // ───────────────────────── 解析 ─────────────────────────
 
+// 扫描 argv 中是否出现指定标志；默认在独立 `--` 处停止。
+export function hasFlagBeforeDelimiter(argv, flags, { stopAtDelimiter = true } = {}) {
+  for (const arg of argv) {
+    if (stopAtDelimiter && arg === '--') break;
+    if (flags.includes(arg)) return true;
+  }
+  return false;
+}
+
 // 原样帮助标志优先于严格解析。调用者决定传入全部 argv 还是仅本地参数。
-export function wantsLiteralHelp(argv) {
-  return argv.includes('--help') || argv.includes('-h');
+export function wantsLiteralHelp(argv, { stopAtDelimiter = false } = {}) {
+  return hasFlagBeforeDelimiter(argv, ['--help', '-h'], { stopAtDelimiter });
+}
+
+// 统一封装 Node 原生 parseArgs，供需要 Node 严格参数语义的命令外壳复用。
+export function parseNodeArgs(argv, { options = {}, allowPositionals = false, strict = true } = {}) {
+  return nodeParseArgs({ args: argv, options, allowPositionals, strict });
 }
 
 // Node parseArgs 的共同错误码和消息；提示与错误类由调用者决定。
@@ -358,13 +373,15 @@ export function repoRel(root, p) {
   return (outside ? absPath : r).split(sep).join('/');
 }
 
-/** 本文件是不是被 node 直接执行（而不是被 import）。按真实路径比较：经符号链接或 /tmp 这类别名路径调用也认得出。 */
+/** 本文件是不是被 node 直接执行（而不是被 import）。按真实路径比较：经符号链接、/tmp 别名或 Windows 目录联接调用也认得出。 */
 export function isMain(metaUrl) {
   if (!process.argv[1]) return false;
   try {
     const self = fileURLToPath(metaUrl);
-    const real = p => { try { return realpathSync(p); } catch { return resolve(p); } };
-    return real(resolve(process.argv[1])) === real(self);
+    const real = p => { try { return (realpathSync.native ?? realpathSync)(p); } catch { return resolve(p); } };
+    const a = real(resolve(process.argv[1]));
+    const b = real(self);
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
   } catch { return false; }
 }
 

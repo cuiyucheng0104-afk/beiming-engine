@@ -1,0 +1,65 @@
+{
+  "format": "card/0.1",
+  "id": "post.craft-style-vector-flow-chart",
+  "version": "1.0.0",
+  "kind": "post",
+  "title": "世界锚定分级流线与印刷晕渲底图",
+  "intent": "查阅世界锚定多级固定步长流线引擎与印刷晕渲底图着色器的工艺出处",
+  "visibleToAgent": false,
+  "livesIn": [
+    "data"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/post/craft-style-vector-flow-chart/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/c14-craft.test.mjs"
+    }
+  ],
+  "params": {},
+  "ports": {
+    "in": [],
+    "out": [
+      {
+        "name": "reference",
+        "type": "tracks.craftReference"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": []
+  },
+  "conditions": {
+    "appliesWhen": [
+      "查阅工艺手册中的技术说明"
+    ],
+    "notWhen": [
+      "需要执行该技术时"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "核对只读状态、注册表可见性与数据回读",
+    "predicates": []
+  },
+  "provenance": {
+    "cases": [],
+    "note": "0a68363fb33bb73f826be925edb6fc96c3e539e9 routes/directing/craft/styles/screen-and-luminous.md:133"
+  },
+  "status": [
+    {
+      "level": "read",
+      "host": "node",
+      "source": "craft-manual",
+      "gpu": "none",
+      "date": "2026-12-02"
+    }
+  ],
+  "exams": [
+    "cal:post.craft-style-vector-flow-chart"
+  ]
+}

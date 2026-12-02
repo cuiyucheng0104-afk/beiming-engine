@@ -15,6 +15,7 @@
 // --help：只打印用法，不读文件、不起进程。阈值与豁免的写法见 docs/quality/QA-GATE.md。
 import fs from 'node:fs';
 import path from 'node:path';
+import { hasFlagBeforeDelimiter } from '../lib/cli.mjs';
 import { EXIT, QaError, usageError, parseArgs, envelope, log, installSignalHandlers, runCleanups } from './lib/cli-kit.mjs';
 import { loadProfiles, resolveProfile, REPO_ROOT } from './lib/profiles.mjs';
 import { findFilm, loadFilm, loadEvents, runDirOf, repoRootOf } from './lib/film.mjs';
@@ -326,14 +327,6 @@ function printHuman(report) {
   if (report.skipped.length) lines.push(`  未执行：${report.skipped.map(s => `${s.group}（${s.reason}）`).join('；')}`);
   for (const w of report.warnings) lines.push(`  提示：${w}`);
   process.stdout.write(lines.join('\n') + '\n');
-}
-
-function hasFlagBeforeDelimiter(args, flags) {
-  for (const a of args) {
-    if (a === '--') break;
-    if (flags.includes(a)) return true;
-  }
-  return false;
 }
 
 async function main(argv) {

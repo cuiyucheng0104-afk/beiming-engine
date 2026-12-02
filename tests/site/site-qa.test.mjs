@@ -625,3 +625,35 @@ if (process.argv.includes('http.server')) {
     }
   }
 });
+
+test('参数校验与防误删：裸 --、空 --out=、--out 指向仓库根与 --bogus --help 一律退出 2 且不碰磁盘产物', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-site-qa-args-'));
+  try {
+    const outDir = path.join(base, 'existing-out');
+    fs.mkdirSync(outDir, { recursive: true });
+    const sentinelReport = path.join(outDir, 'report.json');
+    const sentinelShot = path.join(outDir, 'desk-01.jpg');
+    fs.writeFileSync(sentinelReport, '{"sentinel":true}\n');
+    fs.writeFileSync(sentinelShot, 'keep-me');
+
+    const cases = [
+      ['--out', outDir, '--'],
+      ['--out', outDir, '--', '--help'],
+      ['--out='],
+      ['--out', ''],
+      ['--out', '.'],
+      ['--dir=', '--out', outDir],
+      ['--dir=out/review-no-such-build', '--out', outDir],
+      ['--out', outDir, '--bogus', '--help'],
+      ['first', '--help'],
+    ];
+    for (const args of cases) {
+      const r = spawnSync(process.execPath, [SITE_QA, ...args], { cwd: ROOT, encoding: 'utf8', timeout: 15_000 });
+      assert.equal(r.status, 2, `site-qa ${args.join(' ')} 应退出 2，实际 ${r.status}\nstdout:${r.stdout}\nstderr:${r.stderr}`);
+      assert.equal(fs.readFileSync(sentinelReport, 'utf8'), '{"sentinel":true}\n', `site-qa ${args.join(' ')} 不得删除或改写已有 report.json`);
+      assert.equal(fs.readFileSync(sentinelShot, 'utf8'), 'keep-me', `site-qa ${args.join(' ')} 不得删除已有截图`);
+    }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

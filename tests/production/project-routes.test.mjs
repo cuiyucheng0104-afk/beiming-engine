@@ -38,7 +38,11 @@ test('内置三条与注册表 routes/routes.json 一致（退路不会和注册
     assert.equal(r.slug, b.slug, `${r.id}.slug`);
     assert.equal(r.brand, b.brand, `${r.id}.brand`);
     assert.equal(r.legacyId ?? null, b.legacyId ?? null, `${r.id}.legacyId`);
+    assert.equal(r.backend, b.backend, `${r.id}.backend`);
     assert.deepEqual(r.backends, b.backends, `${r.id}.backends`);
+    assert.equal(r.defaultRenderer, b.defaultRenderer, `${r.id}.defaultRenderer`);
+    assert.equal(r.defaultRenderer, b.renderer, `${r.id}.renderer`);
+    assert.deepEqual(r.renderers, b.renderers, `${r.id}.renderers`);
     assert.equal(r.manual, b.manual, `${r.id}.manual`);
     // 注册表里写的每个别名都能解析到这条路线
     for (const a of r.aliases ?? []) assert.equal(resolveRoute(a).id, r.id, `别名 ${a}`);

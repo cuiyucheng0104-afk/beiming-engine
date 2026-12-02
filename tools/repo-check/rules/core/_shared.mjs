@@ -20,13 +20,16 @@ export const isDecisionDoc = rel => rel.startsWith('docs/decisions/');
 
 export const registryOf = ctx => ctx.registry.registry;
 
-/** 全部路线 id 与别名。 */
+/** 全部路线 id 与别名（直接消费 tools/lib/routes.mjs 的 Registry，不再重复拼装别名表）。 */
 export function routeTokens(ctx) {
   const reg = registryOf(ctx);
   if (!reg) return { ids: new Set(), aliases: new Map() };
+  const ids = new Set(reg.ids);
   const aliases = new Map();
-  for (const r of reg.routes) for (const a of r.aliases ?? []) aliases.set(a, r.id);
-  return { ids: new Set(reg.ids), aliases };
+  for (const [token, id] of reg.aliases.entries()) {
+    if (!ids.has(token)) aliases.set(token, id);
+  }
+  return { ids, aliases };
 }
 
 /** 一段正文（已遮掉代码）里按行找正则，返回 [{ line, excerpt }]。 */
