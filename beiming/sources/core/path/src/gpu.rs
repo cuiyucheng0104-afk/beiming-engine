@@ -2979,9 +2979,16 @@ mod tests {
             // 一趟合流不得读 bs.eval 的字段（否则 surface_shader_bsdf_sample_closure 内的 e.diffuse/e.glossy/e.sum 存活改变融合导致颜色 1-4 ULP 漂移）
             let on_code = without_comments(&on);
             assert!(!on_code.contains("bs.eval."), "light_passes 变体读了 bs.eval 字段：会破坏三家显卡颜色逐位相同");
+            assert!(on_code.contains("lp_picked_closure_eval"), "light_passes 变体缺少首弹选中瓣独立求值辅助函数");
+            assert!(!off.contains("lp_picked_closure_eval"), "没请求光路通道的内核里不应有 lp_picked_closure_eval");
             // 单趟合流下 film_write_sample 必须仍写出颜色缓冲
             let write_sample = on_code.split("fn film_write_sample(").nth(1).expect("film_write_sample");
             assert!(!write_sample.trim_start().starts_with("r: SampleResult) { return; }"), "film_write_sample 在 light_passes 下提前 return，退回两趟");
+            // film_clamp_contribution 舍入屏障必须按 sobol_index_mask == 0u 保值，不得用会改写 FLT_MAX/0.0 最低位的阈值条件
+            let clamped_code = without_comments(&kernel_wgsl(&template, &KernelVariant { sample_clamp: true, ..plain }));
+            let clamp_fn = clamped_code.split("fn film_clamp_contribution(").nth(1).expect("film_clamp_contribution").split("fn ").next().unwrap();
+            assert!(clamp_fn.contains("P.integrator.sobol_index_mask == 0u"), "film_clamp_contribution 应使用保值运行期掩码");
+            assert!(!clamp_fn.contains("3.0e38"), "film_clamp_contribution 不得使用会翻转 FLT_MAX 最低位的阈值");
         }
     }
 
@@ -3336,6 +3343,66 @@ mod tests {
         for group in &with.lightgroups {
             assert_eq!(group.len(), n);
             assert!(bits(group).iter().all(|b| *b == 0), "还没有贡献写进灯组，应当全是 0");
+        }
+        // 单边夹取（仅直接夹取 / 仅间接夹取）：开光路通道与不开光路通道的颜色、反照率、法线、方差及提交/同步次数均逐位一致
+        for (cd, ci) in [(4.0f32, 0.0f32), (0.0f32, 2.0f32)] {
+            let mut p_plain = prep.params;
+            p_plain.integrator.sample_clamp_direct = cd;
+            p_plain.integrator.sample_clamp_indirect = ci;
+            let p_lp = Params { film: KernelFilm::with_light_paths(2), ..p_plain };
+            let mut t1 = vec![];
+            let f1 = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, p_plain, 4, false, &mut t1).unwrap();
+            let mut t2 = vec![];
+            let f2 = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, p_lp, 4, false, &mut t2).unwrap();
+            let stat = |t: &[(String, f64)], k: &str| t.iter().rev().find(|(n, _)| n == k).map(|(_, v)| *v as u64).unwrap_or(0);
+            assert_eq!((stat(&t2, "submits"), stat(&t2, "syncs")), (stat(&t1, "submits"), stat(&t1, "syncs")), "单边夹取 ({cd},{ci}) 多跑了 GPU 派发");
+            assert_eq!(bits(&f1.color), bits(&f2.color), "单边夹取 ({cd},{ci}) 颜色不一致");
+            assert_eq!(bits(&f1.albedo), bits(&f2.albedo), "单边夹取 ({cd},{ci}) 反照率不一致");
+            assert_eq!(bits(&f1.normal), bits(&f2.normal), "单边夹取 ({cd},{ci}) 法线不一致");
+            assert_eq!(f1.variance.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), f2.variance.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "单边夹取 ({cd},{ci}) 方差不一致");
+        }
+        // 验证 film_clamp_contribution 舍入屏障在 GPU 上对 FLT_MAX、0.0、-0.0 逐位保值（不翻最低位）
+        {
+            let probe = r#"
+struct In { sobol_mask: u32, _p0: u32, _p1: u32, _p2: u32, v: vec4<f32> };
+@group(0) @binding(0) var<uniform> inp: In;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(1) fn main() {
+    let r = inp.v.xyz;
+    let mask = select(0u, 1u, inp.sobol_mask == 0u);
+    let pinned = bitcast<vec3<f32>>(bitcast<vec3<u32>>(r) ^ vec3<u32>(mask));
+    let u = bitcast<vec3<u32>>(pinned);
+    out[0] = u.x; out[1] = u.y; out[2] = u.z;
+}
+"#;
+            let module = g.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("clamp-barrier-probe"), source: wgpu::ShaderSource::Wgsl(probe.into()) });
+            let pipe = g.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
+            let in_words: [u32; 8] = [0xffff_ffffu32, 0, 0, 0, f32::MAX.to_bits(), 0.0f32.to_bits(), (-0.0f32).to_bits(), 0];
+            let b_in = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&in_words), usage: wgpu::BufferUsages::UNIFORM });
+            let b_out = g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 12, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+            let b_rb = g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 12, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let bg = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None, layout: &pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: b_in.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: b_out.as_entire_binding() },
+                ],
+            });
+            let mut enc = g.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipe);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(&b_out, 0, &b_rb, 0, 12);
+            g.queue.submit([enc.finish()]);
+            let slice = b_rb.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let got: &[u32] = bytemuck::cast_slice(&mapped);
+            assert_eq!(got, &[f32::MAX.to_bits(), 0.0f32.to_bits(), (-0.0f32).to_bits()], "舍入屏障改写了 FLT_MAX 或 ±0.0 的位模式");
         }
         // 请求得太多：开渲前报错，并说最多能要几组。
         let limits = g.device.limits();

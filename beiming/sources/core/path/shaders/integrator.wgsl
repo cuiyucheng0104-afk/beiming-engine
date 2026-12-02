@@ -222,6 +222,20 @@ fn aux_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ------------------------------------------------------------------------------------------------
 
+// 北冥：光路通道首弹复算被选中闭包的贡献（只传单个闭包，避免按值再套一层大结构 ShadingPoint）：
+// 照 closure.wgsl surface_shader_bsdf_sample_closure 的规则，以 is_eval = false 乘凹凸阴影项（仅非透射时），
+// 避免通用 surface_shader_bsdf_eval（is_eval = true）在带倒角/法线贴图的粗糙电介质上误拒有效高光瓣、把高光错归漫反射。
+@if(light_passes)
+fn lp_picked_closure_eval(c: Closure, Ns: vec3<f32>, wi: vec3<f32>, wo: vec3<f32>, label: i32) -> vec3<f32> {
+    let ce = bsdf_eval(c, wi, wo);
+    if (ce.pdf == 0.0) { return vec3<f32>(0.0); }
+    var v = ce.eval;
+    if (label != LABEL_NONE && (label & LABEL_TRANSMIT) == 0) {
+        v *= bump_shadowing_term(Ns, c.N, wo, false, c.kind == CLOSURE_BSDF_DIFFUSE);
+    }
+    return v * c.weight;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = P.size.x;
@@ -557,17 +571,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if ((!through && pdf <= 0.0) || all(wgt <= vec3<f32>(0.0))) { break; }
         // 北冥：光路通道：第一次散射在表面，份额照 Cycles 取这次采样的求值（漫反射、光泽各占和的多少）。
         // 不读 bs.eval，让 surface_shader_bsdf_sample_closure 在带与不带 light_passes 两种变体里保留完全相同的死代码消除与乘加融合，
-        // 保证各家显卡上颜色层逐位相同；多闭包非奇异散射仅在 depth == 0u 单独按方向 l 调 surface_shader_bsdf_eval 取份额。
+        // 保证各家显卡上颜色层逐位相同；多闭包非奇异散射仅在 depth == 0u 独立复算份额：选中闭包照采样路径以 is_eval = false
+        // 乘凹凸阴影项（lp_picked_closure_eval），其余闭包按 surface_shader_bsdf_eval_mis 合并，全零时回退采样标签。
         // 上游顶替的闭包没有分开的求值：透射的一瓣（标签带 LABEL_TRANSMIT）全算透射，别的照上游的高光份额 split_frac 分光泽，其余算漫反射
         @if(light_passes) if (depth == 0u) {
             if (sd.closure[0].kind != CLOSURE_LEGACY) {
                 let d_fb = select(vec3<f32>(0.0), vec3<f32>(1.0), (bs.label & LABEL_DIFFUSE) != 0);
                 let g_fb = select(vec3<f32>(0.0), vec3<f32>(1.0), (bs.label & (LABEL_DIFFUSE | LABEL_TRANSMIT)) == 0);
                 if (sd.num_closure > 1u && (bs.label & LABEL_SINGULAR) == 0) {
-                    let lp_e = surface_shader_bsdf_eval(sd, l, 0u);
-                    let nz = lp_e.sum != vec3<f32>(0.0);
-                    let safe_sum = select(vec3<f32>(1.0), lp_e.sum, nz);
-                    film_lp_scatter(LIGHT_PATH_SURFACE, select(d_fb, lp_e.diffuse / safe_sum, nz), select(g_fb, lp_e.glossy / safe_sum, nz));
+                    var lp_c: Closure;
+                    switch (pick.closure) {
+                        case 0u: { lp_c = sd.closure[0]; }
+                        case 1u: { lp_c = sd.closure[1]; }
+                        case 2u: { lp_c = sd.closure[2]; }
+                        default: { lp_c = sd.closure[3]; }
+                    }
+                    var lp_e = BsdfEval();
+                    let picked = lp_picked_closure_eval(lp_c, sd.N, sd.wi, l, bs.label);
+                    if (any(picked > vec3<f32>(0.0))) {
+                        bsdf_eval_accum(&lp_e, lp_c.kind, picked);
+                    }
+                    _ = surface_shader_bsdf_eval_mis(sd, l, pick.closure, &lp_e, 0.0, 0.0);
+                    if (all(lp_e.sum <= vec3<f32>(0.0))) {
+                        film_lp_scatter(LIGHT_PATH_SURFACE, d_fb, g_fb);
+                    } else {
+                        let nz = lp_e.sum > vec3<f32>(0.0);
+                        let safe_sum = select(vec3<f32>(1.0), lp_e.sum, nz);
+                        film_lp_scatter(LIGHT_PATH_SURFACE, select(d_fb, lp_e.diffuse / safe_sum, nz), select(g_fb, lp_e.glossy / safe_sum, nz));
+                    }
                 } else {
                     film_lp_scatter(LIGHT_PATH_SURFACE, d_fb, g_fb);
                 }

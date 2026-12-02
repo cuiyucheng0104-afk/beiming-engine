@@ -155,14 +155,15 @@ fn film_add_light(L: vec3<f32>, bounce: u32, lightgroup: u32) {
 // 减 1（相机射线是 -1）；所以相机看到的、第一次弹射之后打到的发光都算直接光。两个上限是 Cycles 内核的口径（用户值乘 3，
 // render-pack 照命令行写），是 0 的那一个不夹（Cycles 在那里写 FLT_MAX）。只在编译开关 sample_clamp 的变体里调（两个上限
 // 有一个不是 0 时 src/gpu.rs 打开它）；没有它时只有调用处上游的亮度夹取 P.misc.x。
-// 返回前固定舍入边界（同 svm.wgsl 的 pin_rounding）：避免无 light_passes 时编译器把 L * (limit / sum) 与随后
-// film_add_light 的加法合成 FMA，而开 light_passes 时因同一值再传给 film_lp_* 失去单次使用不再融合导致末位差 1 ULP。
+// 返回前加保值运行期舍入屏障：Gpu::render_shutter 开渲前已拒绝 sobol_index_mask == 0，掩码恒为 0u、对 0.0 与 FLT_MAX 等
+// 全部有限值逐位保值，但对着色器编译器不透明，防止无 light_passes 时把 L * (limit / sum) 与随后 film_add_light 合成 FMA，
+// 而开 light_passes 时因同一值再传给 film_lp_* 失去单次使用不再融合导致末位差 1 ULP。
 fn film_clamp_contribution(L: vec3<f32>, bounce: i32) -> vec3<f32> {
     let direct = P.integrator.sample_clamp_direct;
     let indirect = P.integrator.sample_clamp_indirect;
     let r = film_clamp_light(L, bounce, select(direct, 3.4028235e38, direct == 0.0), select(indirect, 3.4028235e38, indirect == 0.0));
-    let z = select(0u, 1u, abs(r.x) > 3.0e38);
-    return bitcast<vec3<f32>>(bitcast<vec3<u32>>(r) ^ vec3<u32>(z));
+    let mask = select(0u, 1u, P.integrator.sobol_index_mask == 0u);
+    return bitcast<vec3<f32>>(bitcast<vec3<u32>>(r) ^ vec3<u32>(mask));
 }
 
 // 北冥：像素滤波表的第 i 个数（../../shaders/imaging.wgsl 的 filter_table_read 调它）：表在全局参数的 filter_table 一块
