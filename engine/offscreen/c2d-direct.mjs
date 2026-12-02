@@ -59,20 +59,43 @@ async function explicitFaces(fonts, { baseDir, base, glyphs }) {
   return faces;
 }
 
-async function woff2Coverage(faces) {
+async function woff2Coverage(faces, cache = null) {
   const coverage = new Map();
   for (const face of faces) {
-    let font;
-    try { font = parseFont(await readFile(face.src)); }
-    catch (cause) { throw new CliError('contract.font-missing', `无法核对字族「${face.family}」的字体文件 cmap`, { hint: fontHint, cause }); }
-    if (font.format !== 'woff2') continue;
+    const rangeKey = `${face.src}|${face.unicodeRange ?? ''}`;
+    let faceCps = cache?.ranges.get(rangeKey);
+    if (!faceCps) {
+      let font = cache?.fonts.get(face.src);
+      if (!font) {
+        try { font = parseFont(await readFile(face.src)); }
+        catch (cause) { throw new CliError('contract.font-missing', `无法核对字族「${face.family}」的字体文件 cmap`, { hint: fontHint, cause }); }
+        cache?.fonts.set(face.src, font);
+      }
+      faceCps = new Set();
+      if (font.format === 'woff2') {
+        const ranges = parseUnicodeRange(face.unicodeRange);
+        for (const cp of font.cps) if (inRanges(cp, ranges)) faceCps.add(cp);
+      }
+      cache?.ranges.set(rangeKey, faceCps);
+    }
+    if (!faceCps.size) continue;
     const key = familyKey(face.family);
     const set = coverage.get(key) ?? new Set();
-    const ranges = parseUnicodeRange(face.unicodeRange);
-    for (const cp of font.cps) if (inRanges(cp, ranges)) set.add(cp);
+    for (const cp of faceCps) set.add(cp);
     coverage.set(key, set);
   }
   return coverage;
+}
+
+function mergeCoverage(target, source) {
+  for (const [key, cps] of source) {
+    let set = target.get(key);
+    if (!set) {
+      set = new Set();
+      target.set(key, set);
+    }
+    for (const cp of cps) set.add(cp);
+  }
 }
 
 // Canvas font 简写里先取字号后的首选字族。通用字族或系统字体不能替代作品的 WOFF2。
@@ -89,10 +112,25 @@ async function loadGuardedCanvas() {
     for (const method of ['fillText', 'strokeText']) {
       const original = proto[method];
       proto[method] = function (text, ...args) {
-        const coverage = fontScope.getStore();
-        if (coverage && this.globalAlpha > 0) {
-          const set = coverage.get(primaryFamily(this.font));
-          assertGlyphCoverage(String(text), set ? [set] : []);
+        const scope = fontScope.getStore();
+        if (scope && this.globalAlpha > 0) {
+          const family = primaryFamily(this.font);
+          if (scope.mode === 'capture') {
+            const filmSet = scope.coverage.get(family);
+            // 立即快照绘制时刻的字体覆盖，防止先画字再注册 WOFF2 的时序绕过。
+            const registered = listRegisteredFonts()
+              .filter(face => familyKey(face.family) === family)
+              .map(face => ({ ...face, src: face.file }));
+            scope.draws.push({
+              text: String(text),
+              family,
+              coverage: filmSet ? new Set(filmSet) : null,
+              registered,
+            });
+          } else {
+            const set = scope.get(family);
+            assertGlyphCoverage(String(text), set ? [set] : []);
+          }
         }
         return original.call(this, text, ...args);
       };
@@ -100,6 +138,33 @@ async function loadGuardedCanvas() {
     textGuardInstalled = true;
   }
   return canvas;
+}
+
+export async function verifyConstructionDraws(draws = []) {
+  if (!draws.length) return;
+  const cache = { fonts: new Map(), ranges: new Map() };
+  for (const draw of draws) {
+    const sets = [];
+    if (draw.coverage?.size) sets.push(draw.coverage);
+    if (draw.registered?.length) {
+      const registeredCoverage = await woff2Coverage(draw.registered, cache);
+      const regSet = registeredCoverage.get(draw.family);
+      if (regSet?.size) sets.push(regSet);
+    }
+    assertGlyphCoverage(draw.text, sets);
+  }
+}
+
+export async function withStrictFontConstruction(strictFonts, fn) {
+  await loadGuardedCanvas();
+  if (!strictFonts) return fontScope.run(null, fn);
+  const parent = fontScope.getStore();
+  const coverage = new Map();
+  if (parent?.mode === 'capture') mergeCoverage(coverage, parent.coverage);
+  const scope = { mode: 'capture', draws: [], coverage };
+  const result = await fontScope.run(scope, fn);
+  await verifyConstructionDraws(scope.draws);
+  return result;
 }
 
 export async function createDirectCanvasFilm({
@@ -113,6 +178,8 @@ export async function createDirectCanvasFilm({
   const faces = (subset?.list.fonts ?? []).map(face => ({ ...face, src: resolve(dir, face.file) }));
   if (fonts?.length) faces.push(...await explicitFaces(fonts, { baseDir, base, glyphs }));
   const coverage = await woff2Coverage(faces);
+  const scope = fontScope.getStore();
+  if (strictFonts && scope?.mode === 'capture') mergeCoverage(scope.coverage, coverage);
   const glyphSets = [...coverage.values()];
 
   const canvas = createCanvas(W, H), ctx = canvas.getContext('2d');

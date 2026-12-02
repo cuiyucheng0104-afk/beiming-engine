@@ -13,6 +13,7 @@ import { FFMPEG, FFPROBE } from '../../engine/render/lib/ffmpeg.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const cli = join(root, 'tools/c2d-direct-render.mjs');
 const host = new URL('../../engine/offscreen/c2d-direct.mjs', import.meta.url).href;
+const io = new URL('../../engine/offscreen/io.mjs', import.meta.url).href;
 const font = new URL('../../films/chendu/fonts/bm-title-400.woff2', import.meta.url).href;
 const run = (bin, args, cwd = root) => spawnSync(bin, args, { cwd, encoding: 'utf8', timeout: 30000 });
 const runCli = (args, cwd) => run(process.execPath, [cli, ...args, '--json'], cwd);
@@ -171,4 +172,175 @@ test('带 post 回调的作品被明确拒绝', { skip: depsMissing }, t => {
   assert.equal(json.error.code, 'contract.c2d-direct-no-post');
   assert.match(json.error.hint, /WebGPU/);
   assert.equal(existsSync(file), false);
+});
+
+function workModule(t, source) {
+  const dir = mkdtempSync(join(tmpdir(), '北冥 Canvas 直通 '));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const work = join(dir, '作品.mjs');
+  writeFileSync(work, source);
+  return { dir, work };
+}
+
+function cachedBuildFixture(t, {
+  text = '晨渡',
+  family = 'Direct Test',
+  register = 'none', // 'none' | 'before' | 'after'
+  op = 'fillText',
+  topLevel = false,
+  disposeMarker = null,
+} = {}) {
+  const registerStmt = `await registerCanvasFontsIso([{ family: 'Direct Test', src: new URL(${JSON.stringify(font)}) }]);`;
+  const drawLines = `
+    const aux = document.createElement('canvas');
+    aux.width = 96;
+    aux.height = 64;
+    const auxCtx = aux.getContext('2d');
+    auxCtx.fillStyle = '#153249';
+    auxCtx.fillRect(0, 0, aux.width, aux.height);
+    auxCtx.fillStyle = '#ffffff';
+    auxCtx.strokeStyle = '#ffffff';
+    auxCtx.font = ${JSON.stringify(`16px "${family}"`)};
+    auxCtx.${op}(${JSON.stringify(text)}, 6, 24);
+  `;
+  return workModule(t, `
+    import { writeFileSync } from 'node:fs';
+    import { registerCanvasFontsIso } from ${JSON.stringify(io)};
+    ${topLevel ? drawLines : ''}
+    export async function build({ width, height, fps }) {
+      ${!topLevel && register === 'before' ? registerStmt : ''}
+      ${!topLevel ? drawLines : ''}
+      ${!topLevel && register === 'after' ? registerStmt : ''}
+      const frame = document.createElement('canvas');
+      frame.width = width;
+      frame.height = height;
+      const frameCtx = frame.getContext('2d');
+      return {
+        dur: 2 / fps,
+        render() {
+          frameCtx.clearRect(0, 0, width, height);
+          frameCtx.drawImage(aux, 0, 0);
+          const { buffer, byteOffset, byteLength } = frameCtx.getImageData(0, 0, width, height).data;
+          return new Uint8Array(buffer, byteOffset, byteLength);
+        },
+        dispose() {
+          ${disposeMarker ? `writeFileSync(${JSON.stringify(disposeMarker)}, 'disposed');` : ''}
+        },
+      };
+    }
+  `);
+}
+
+test('build 构造期预渲染辅助画布在帧期仅 drawImage 时仍受严格字体门禁约束', { skip: depsMissing }, t => {
+  const markerDir = mkdtempSync(join(tmpdir(), '北冥 dispose '));
+  t.after(() => rmSync(markerDir, { recursive: true, force: true }));
+  const marker = join(markerDir, 'disposed.txt');
+
+  // 1) 未注册字族且不声明 texts → 默认门禁拒绝，调用 dispose 且不产出 MP4
+  const unregistered = cachedBuildFixture(t, { text: '晨', family: 'sans-serif', register: 'none', disposeMarker: marker });
+  const denied = encode(unregistered, '构造未注册.mp4');
+  assert.equal(denied.r.status, 4, denied.r.stderr);
+  assert.equal(denied.json.error.code, 'contract.font-missing');
+  assert.match(denied.json.error.message, /「晨」U\+6668/);
+  assert.equal(existsSync(denied.file), false);
+  assert.equal(existsSync(marker), true, '构造期门禁失败时应清理已返回的 work');
+  assert.deepEqual(readdirSync(unregistered.dir), ['作品.mjs']);
+
+  // 2) 显式 --no-strict-fonts 允许跳过构造期门禁正常出片
+  const skipped = encode(unregistered, '关闭门禁.mp4', ['--no-strict-fonts']);
+  assert.equal(skipped.r.status, 0, skipped.r.stderr);
+  assert.equal(skipped.json.data.frames, 2);
+  assert.equal(existsSync(skipped.file), true);
+
+  // 3) 构造期先注册有效 WOFF2 再预渲染缺失字形 → 拒绝
+  const missingGlyph = cachedBuildFixture(t, { text: '晨𠀀', family: 'Direct Test', register: 'before', op: 'strokeText' });
+  const deniedGlyph = encode(missingGlyph, '构造缺字.mp4');
+  assert.equal(deniedGlyph.r.status, 4, deniedGlyph.r.stderr);
+  assert.equal(deniedGlyph.json.error.code, 'contract.font-missing');
+  assert.match(deniedGlyph.json.error.message, /「𠀀」U\+20000/);
+  assert.equal(existsSync(deniedGlyph.file), false);
+
+  // 4) 构造期先注册有效 WOFF2 再预渲染已覆盖字形 → 默认门禁正常通过并出片
+  const covered = cachedBuildFixture(t, { text: '晨渡', family: 'Direct Test', register: 'before' });
+  const passed = encode(covered, '构造合法.mp4');
+  assert.equal(passed.r.status, 0, passed.r.stderr);
+  assert.equal(passed.json.data.frames, 2);
+  assert.equal(existsSync(passed.file), true);
+
+  // 5) 时序绕过：先在辅助画布画字、之后才注册 WOFF2 → 必须仍以 contract.font-missing 拒绝
+  const afterMarker = join(markerDir, 'disposed-after.txt');
+  const drawBeforeRegister = cachedBuildFixture(t, { text: '晨', family: 'Direct Test', register: 'after', disposeMarker: afterMarker });
+  const deniedOrder = encode(drawBeforeRegister, '先画后注册.mp4');
+  assert.equal(deniedOrder.r.status, 4, deniedOrder.r.stderr);
+  assert.equal(deniedOrder.json.error.code, 'contract.font-missing');
+  assert.match(deniedOrder.json.error.message, /「晨」U\+6668/);
+  assert.equal(existsSync(deniedOrder.file), false);
+  assert.equal(existsSync(afterMarker), true, '时序绕过被拒时也应清理已返回的 work');
+
+  // 6) 模块顶层加载期预渲染到辅助画布 → 同样在默认门禁下被拒绝
+  const topLevelWork = cachedBuildFixture(t, { text: '晨', family: 'sans-serif', topLevel: true });
+  const deniedTop = encode(topLevelWork, '顶层未注册.mp4');
+  assert.equal(deniedTop.r.status, 4, deniedTop.r.stderr);
+  assert.equal(deniedTop.json.error.code, 'contract.font-missing');
+  assert.match(deniedTop.json.error.message, /「晨」U\+6668/);
+  assert.equal(existsSync(deniedTop.file), false);
+});
+
+function cachedBuildDirectFixture(t, { text = '晨渡', drawBeforeFilm = false } = {}) {
+  const drawLines = `
+    const aux = document.createElement('canvas');
+    aux.width = width;
+    aux.height = height;
+    const auxCtx = aux.getContext('2d');
+    auxCtx.fillStyle = '#153249';
+    auxCtx.fillRect(0, 0, width, height);
+    auxCtx.fillStyle = '#ffffff';
+    auxCtx.font = '16px "Direct Test"';
+    auxCtx.fillText(${JSON.stringify(text)}, 6, 24);
+  `;
+  const createFilmStmt = `
+    const film = await createDirectCanvasFilm({
+      width, height,
+      fonts: [{ family: 'Direct Test', src: new URL(${JSON.stringify(font)}), unicodeRange: 'U+0000-10FFFF' }],
+    });
+  `;
+  return workModule(t, `
+    export async function buildDirect({ width, height, fps, createDirectCanvasFilm }) {
+      ${drawBeforeFilm ? drawLines : createFilmStmt}
+      ${drawBeforeFilm ? createFilmStmt : drawLines}
+      return film.work({
+        dur: 2 / fps,
+        fps,
+        draw(ctx) {
+          ctx.drawImage(aux, 0, 0);
+        },
+      });
+    }
+  `);
+}
+
+test('buildDirect 构造期预渲染辅助画布在帧期仅 drawImage 时校验子集字形与注册时序', { skip: depsMissing }, t => {
+  // 1) 加载子集 WOFF2 后在辅助画布画缺失字形 → 拒绝且不产出 MP4
+  const missing = cachedBuildDirectFixture(t, { text: '晨𠀀' });
+  const denied = encode(missing, '直通构造缺字.mp4');
+  assert.equal(denied.r.status, 4, denied.r.stderr);
+  assert.equal(denied.json.error.code, 'contract.font-missing');
+  assert.match(denied.json.error.message, /「𠀀」U\+20000/);
+  assert.equal(existsSync(denied.file), false);
+  assert.deepEqual(readdirSync(missing.dir), ['作品.mjs']);
+
+  // 2) 加载子集 WOFF2 后在辅助画布画子集覆盖字形 → 正常通过并出片
+  const covered = cachedBuildDirectFixture(t, { text: '晨渡' });
+  const passed = encode(covered, '直通构造合法.mp4');
+  assert.equal(passed.r.status, 0, passed.r.stderr);
+  assert.equal(passed.json.data.frames, 2);
+  assert.equal(existsSync(passed.file), true);
+
+  // 3) 先在辅助画布画字、之后才调 createDirectCanvasFilm 注册字体 → 拒绝
+  const late = cachedBuildDirectFixture(t, { text: '晨', drawBeforeFilm: true });
+  const deniedLate = encode(late, '直通先画后注册.mp4');
+  assert.equal(deniedLate.r.status, 4, deniedLate.r.stderr);
+  assert.equal(deniedLate.json.error.code, 'contract.font-missing');
+  assert.match(deniedLate.json.error.message, /「晨」U\+6668/);
+  assert.equal(existsSync(deniedLate.file), false);
 });

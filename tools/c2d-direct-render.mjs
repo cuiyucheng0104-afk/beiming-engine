@@ -5,7 +5,7 @@ import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseFrameRange, parseSize } from '../engine/offscreen/args.mjs';
 import { loadCanvas } from '../engine/offscreen/canvas.mjs';
-import { createDirectCanvasFilm, renderCanvasDirect } from '../engine/offscreen/c2d-direct.mjs';
+import { createDirectCanvasFilm, renderCanvasDirect, withStrictFontConstruction } from '../engine/offscreen/c2d-direct.mjs';
 import { CliError, defineCommand, isMain, runCli, usageError } from './lib/cli.mjs';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
@@ -49,19 +49,21 @@ export const command = defineCommand({
     const cancel = new AbortController();
     let work;
     const render = async () => {
-      const { GlobalFonts } = await loadCanvas();
-      // 独立 CLI 进程在加载作品前清空 Skia 自动载入的系统字体。
-      if (strictFonts && isMain(import.meta.url)) GlobalFonts.removeAll();
-      const mod = await import(pathToFileURL(file).href);
-      const query = new URLSearchParams();
-      if (typeof mod.buildDirect === 'function') {
-        const createFilm = config => createDirectCanvasFilm({ width, height, base: pathToFileURL(file), ...config, strictFonts });
-        work = await mod.buildDirect({ width, height, fps, query, createDirectCanvasFilm: createFilm });
-      } else if (typeof mod.build === 'function') {
-        work = await mod.build({ width, height, fps, query });
-      } else {
-        throw new CliError('contract.c2d-direct-work', '作品模块须导出 buildDirect 或 build 函数');
-      }
+      await withStrictFontConstruction(strictFonts, async () => {
+        const { GlobalFonts } = await loadCanvas();
+        // 独立 CLI 进程在加载作品前清空 Skia 自动载入的系统字体。
+        if (strictFonts && isMain(import.meta.url)) GlobalFonts.removeAll();
+        const mod = await import(pathToFileURL(file).href);
+        const query = new URLSearchParams();
+        if (typeof mod.buildDirect === 'function') {
+          const createFilm = config => createDirectCanvasFilm({ width, height, base: pathToFileURL(file), ...config, strictFonts });
+          work = await mod.buildDirect({ width, height, fps, query, createDirectCanvasFilm: createFilm });
+        } else if (typeof mod.build === 'function') {
+          work = await mod.build({ width, height, fps, query });
+        } else {
+          throw new CliError('contract.c2d-direct-work', '作品模块须导出 buildDirect 或 build 函数');
+        }
+      });
       const [from, to] = frames ?? [0, Math.round(work?.dur * fps)];
       if (!frames && !(to > 0)) throw new CliError('contract.c2d-direct-work', '整片渲染需要作品提供有效的 dur', '也可以用 --frames a:b 指定帧区间');
       return renderCanvasDirect({ work, from, to, width, height, fps, out, crf, preset, timescale, gop, signal: cancel.signal, strictFonts });
