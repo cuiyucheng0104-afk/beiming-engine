@@ -227,6 +227,9 @@ fn assign(output: &str, expr: &str) -> String {
         "ior" => format!("o.ior = max({expr}, 1e-5);"),
         "transmissionWeight" => format!("o.transmission_weight = min(max({expr}, 0.0), 1.0);"),
         "specularTint" => format!("o.specular_tint = max({expr}, vec3f(0.0));"),
+        "subsurfaceWeight" => format!("o.subsurface_weight = min(max({expr}, 0.0), 1.0);"),
+        "subsurfaceIor" => format!("o.subsurface_ior = max({expr}, 1e-5);"),
+        "subsurfaceAnisotropy" => format!("o.subsurface_anisotropy = min(max({expr}, -1.0), 1.0);"),
         "color" => format!("o.base_color = max({expr}, vec3f(0.0));"),
         other => panic!("能力表里登记为支持的输出 {other} 没有写法"),
     }
@@ -481,12 +484,17 @@ fn limit(caps: &Value, name: &str) -> usize {
 /// 把一张节点图编成函数体（若干行 WGSL，每行以换行结尾）：读 `sd`（着色点的指针），改 `o`（材质输入值）。
 /// `material` 是材质名，只进报错的说明；`at` 是这张图在包里的路径。
 pub fn compile(graph: &Graph, material: &str, at: &str) -> R<String> {
+    compile_with_sss(graph, material, at, [1.0, 0.2, 0.1], 0.005)
+}
+
+/// 同 `compile`，额外提供材质静态的 `(subsurface_radius, subsurface_scale)` 以便节点图仅接其中一项时仍按 Cycles 口径相乘。
+pub fn compile_with_sss(graph: &Graph, material: &str, at: &str, static_radius: [f64; 3], static_scale: f64) -> R<String> {
     let caps: Value = serde_json::from_str(CAPS).expect("node-caps.json 是合法的 JSON");
-    compile_with(&caps, graph, material, at)
+    compile_with(&caps, graph, material, at, static_radius, static_scale)
 }
 
 /// 同 `compile`，能力表由调用方给（测试用来改能力表里的一项）。
-fn compile_with(caps: &Value, graph: &Graph, material: &str, at: &str) -> R<String> {
+fn compile_with(caps: &Value, graph: &Graph, material: &str, at: &str, static_radius: [f64; 3], static_scale: f64) -> R<String> {
     let max_nodes = limit(&caps, "nodes");
     if graph.nodes.len() > max_nodes {
         return Err(fail(UNSUPPORTED, &format!("{at}.nodes"), format!("材质 {material} 的节点图有 {} 个节点，核心只收不超过 {max_nodes} 个", graph.nodes.len())));
@@ -505,6 +513,8 @@ fn compile_with(caps: &Value, graph: &Graph, material: &str, at: &str) -> R<Stri
     }
     c.analyse(limit(&caps, "depth"))?;
     let mut assigns = vec![];
+    let mut sss_radius_expr: Option<String> = None;
+    let mut sss_scale_expr: Option<String> = None;
     for (name, v) in &graph.outputs {
         let oat = format!("{at}.outputs.{name}");
         let spec = caps["outputs"].get(name).ok_or_else(|| fail(UNKNOWN_KEY, &oat, format!("材质 {material} 的节点图接了没登记的输出 {name}")))?;
@@ -514,7 +524,17 @@ fn compile_with(caps: &Value, graph: &Graph, material: &str, at: &str) -> R<Stri
         let Input::Link { node, output } = v else { unreachable!("parse 只收连线") };
         let (i, from) = c.target(node, output, &oat)?;
         let var = c.eval(i, output, &oat)?;
-        assigns.push(assign(name, &convert(var, from, ty(&spec["type"]))));
+        let expr = convert(var, from, ty(&spec["type"]));
+        match name.as_str() {
+            "subsurfaceRadius" => sss_radius_expr = Some(expr),
+            "subsurfaceScale" => sss_scale_expr = Some(expr),
+            _ => assigns.push(assign(name, &expr)),
+        }
+    }
+    if sss_radius_expr.is_some() || sss_scale_expr.is_some() {
+        let r_expr = sss_radius_expr.unwrap_or_else(|| format!("vec3f({}, {}, {})", lit(static_radius[0]), lit(static_radius[1]), lit(static_radius[2])));
+        let s_expr = sss_scale_expr.unwrap_or_else(|| lit(static_scale));
+        assigns.push(format!("o.subsurface_radius = max(({r_expr}) * ({s_expr}), vec3f(0.0));"));
     }
     let body: String = c.lines.iter().chain(&assigns).map(|l| format!("{l}\n")).collect();
     let max_bytes = limit(&caps, "wgslBytes");
@@ -786,7 +806,7 @@ o.roughness = min(max(v7, 0.0), 1.0);
         caps["nodes"]["wave_texture"]["inputs"]["detail"].as_object_mut().unwrap().remove("legacyBelowMin");
         let mut low = g.clone();
         low["nodes"][3]["inputs"]["detail"] = json!(-1.0);
-        let e = compile_with(&caps, &Graph::parse(&low, "g").unwrap(), "paint", "g").unwrap_err();
+        let e = compile_with(&caps, &Graph::parse(&low, "g").unwrap(), "paint", "g", [1.0, 0.2, 0.1], 0.005).unwrap_err();
         assert_eq!(e.code, BAD_VALUE);
         assert!(e.message.contains("detail = -1 低于下限 0"), "{}", e.message);
         assert_eq!(edit(&|g| g["nodes"][2]["inputs"]["normal"] = json!(0.5)).0, BAD_VALUE);
@@ -891,10 +911,13 @@ o.roughness = min(max(v7, 0.0), 1.0);
         }
         for (name, o) in caps["outputs"].as_object().unwrap() {
             ty(&o["type"]);
-            if o["status"] == "supported" {
+            if o["status"] == "supported" && !matches!(name.as_str(), "subsurfaceRadius" | "subsurfaceScale") {
                 assign(name, "x");
             }
         }
+        // subsurfaceRadius / subsurfaceScale 合写为 o.subsurface_radius = max((r) * (s), vec3f(0.0))
+        assert_eq!(caps["outputs"]["subsurfaceRadius"]["status"], "supported");
+        assert_eq!(caps["outputs"]["subsurfaceScale"]["status"], "supported");
     }
 
     /// 实际工程里的颗粒凹凸：物体坐标 → Mapping → 噪声当高度，相机距离经范围映射淡出强度。
@@ -1154,13 +1177,54 @@ o.T = v5;
         assert!(got.contains("o.ior = max(v1, 1e-5);\n"), "{got}");
         assert!(got.contains("o.specular_tint = max(v2, vec3f(0.0));\n"), "{got}");
         assert!(got.contains("o.transmission_weight = min(max(v3, 0.0), 1.0);\n"), "{got}");
-        // mix_closure / glass_bsdf / refraction_bsdf 置于节点图内部时报 UNSUPPORTED
-        for bad in ["mix_closure", "glass_bsdf", "refraction_bsdf"] {
+        // mix_closure / glass_bsdf / refraction_bsdf / subsurface_scattering / translucent_bsdf 置于节点图内部时报 UNSUPPORTED
+        for bad in ["mix_closure", "glass_bsdf", "refraction_bsdf", "subsurface_scattering", "translucent_bsdf"] {
             let (code, msg) = code_of(json!({
                 "nodes": [{ "id": "bad", "type": bad, "inputs": {} }],
                 "outputs": { "ior": { "node": "bad", "output": "value" } }
             }));
             assert_eq!(code, UNSUPPORTED, "{bad}: {msg}");
         }
+    }
+
+    #[test]
+    fn n2b_subsurface_outputs_compile_and_multiply_radius_scale() {
+        let g = json!({
+            "nodes": [
+                { "id": "w", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 0.4, "b": 0.4, "c": 0.0 } },
+                { "id": "s", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 0.01, "b": 0.01, "c": 0.0 } },
+                { "id": "r", "type": "combine_xyz", "inputs": { "x": 1.0, "y": 0.25, "z": 0.1 } },
+                { "id": "ior", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 1.3, "b": 0.1, "c": 0.0 } },
+                { "id": "g", "type": "math", "operation": "subtract", "clamp": false, "inputs": { "a": 0.2, "b": 0.5, "c": 0.0 } }
+            ],
+            "outputs": {
+                "subsurfaceWeight": { "node": "w", "output": "value" },
+                "subsurfaceRadius": { "node": "r", "output": "vector" },
+                "subsurfaceScale": { "node": "s", "output": "value" },
+                "subsurfaceIor": { "node": "ior", "output": "value" },
+                "subsurfaceAnisotropy": { "node": "g", "output": "value" }
+            }
+        });
+        let got = build(&g).unwrap();
+        assert!(got.contains("o.subsurface_anisotropy = min(max(v0, -1.0), 1.0);\n"), "{got}");
+        assert!(got.contains("o.subsurface_ior = max(v1, 1e-5);\n"), "{got}");
+        assert!(got.contains("o.subsurface_weight = min(max(v4, 0.0), 1.0);\n"), "{got}");
+        assert!(got.contains("o.subsurface_radius = max((v2) * (v3), vec3f(0.0));\n"), "{got}");
+
+        // 仅接 subsurfaceScale 时乘以静态 radius
+        let scale_only = Graph::parse(&json!({
+            "nodes": [{ "id": "s", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 0.02, "b": 0.0, "c": 0.0 } }],
+            "outputs": { "subsurfaceScale": { "node": "s", "output": "value" } }
+        }), "g").unwrap();
+        let got_scale = compile_with_sss(&scale_only, "skin", "g", [0.8, 0.3, 0.1], 0.005).unwrap();
+        assert!(got_scale.contains("o.subsurface_radius = max((vec3f(0.8, 0.3, 0.1)) * (v0), vec3f(0.0));\n"), "{got_scale}");
+
+        // 仅接 subsurfaceRadius 时乘以静态 scale
+        let rad_only = Graph::parse(&json!({
+            "nodes": [{ "id": "r", "type": "combine_xyz", "inputs": { "x": 1.0, "y": 0.5, "z": 0.25 } }],
+            "outputs": { "subsurfaceRadius": { "node": "r", "output": "vector" } }
+        }), "g").unwrap();
+        let got_rad = compile_with_sss(&rad_only, "skin", "g", [1.0, 0.2, 0.1], 0.02).unwrap();
+        assert!(got_rad.contains("o.subsurface_radius = max((v0) * (0.02), vec3f(0.0));\n"), "{got_rad}");
     }
 }

@@ -70,6 +70,7 @@
 @if(hwrt) const TRACE_QUERY_OPAQUE: u32 = 0u;
 @if(hwrt) const TRACE_QUERY_SKIP_SELF: u32 = 1u;
 @if(hwrt) const TRACE_QUERY_LOCAL: u32 = 2u;
+@if(hwrt && n2_subsurface) const TRACE_QUERY_LOCAL_CLOSEST: u32 = 3u;
 
 @if(hwrt) var<private> local_query_obj: u32 = 0xffffffffu;
 @if(hwrt) var<private> local_query_max: u32 = 0u;
@@ -131,25 +132,38 @@
                         rayQueryConfirmIntersection(&rq);
                         if (any) { rayQueryTerminate(&rq); }
                     }
-                } else if (!hit_self(ti, inst) && c.t > t0 && c.t < tmax_in && hit_object(Hit(c.t, ti, 0.0, 0.0, inst)) == local_query_obj) {
-                    if (local_query_max == 0u) {
-                        local_query_res.num_hits = 1u;
-                        rayQueryTerminate(&rq);
-                    } else {
-                        var lh = LocalHit();
-                        lh.t = c.t;
-                        lh.tri = ti;
-                        lh.u = c.barycentrics.x;
-                        lh.v = c.barycentrics.y;
-                        lh.inst = inst;
-                        var lres = local_query_res;
-                        local_record(&lres, lh, local_query_max);
-                        local_query_res = lres;
+                } else {
+                    @if(n2_subsurface) {
+                        if (mode == TRACE_QUERY_LOCAL_CLOSEST) {
+                            if (!hit_self(ti, inst) && c.t > t0 && c.t < tmax_in && hit_object(Hit(c.t, ti, 0.0, 0.0, inst)) == local_query_obj) {
+                                rayQueryConfirmIntersection(&rq);
+                            }
+                            continue;
+                        }
+                    }
+                    if (!hit_self(ti, inst) && c.t > t0 && c.t < tmax_in && hit_object(Hit(c.t, ti, 0.0, 0.0, inst)) == local_query_obj) {
+                        if (local_query_max == 0u) {
+                            local_query_res.num_hits = 1u;
+                            rayQueryTerminate(&rq);
+                        } else {
+                            var lh = LocalHit();
+                            lh.t = c.t;
+                            lh.tri = ti;
+                            lh.u = c.barycentrics.x;
+                            lh.v = c.barycentrics.y;
+                            lh.inst = inst;
+                            var lres = local_query_res;
+                            local_record(&lres, lh, local_query_max);
+                            local_query_res = lres;
+                        }
                     }
                 }
                 continue;
             }
             if (!has(F_PROC) || mode == TRACE_QUERY_LOCAL || c.kind != RAY_QUERY_INTERSECTION_AABB) { continue; }
+            @if(n2_subsurface) {
+                if (mode == TRACE_QUERY_LOCAL_CLOSEST && instance_at(c.instance_custom_data).info.y != local_query_obj) { continue; }
+            }
             // 北冥：下界是这次查询的起始距离 t0，不是 0；候选循环内不调用 rayQueryGetCommittedIntersection
             // 与 rayQueryGenerateIntersection，直接以局部变量（tmax、pg、pprim、pinst）维护最近过程命中，
             // 避免 naga SPIR-V 后端在循环中恒返 NONE 及对 AABB 候选误查 CANDIDATE 距离的缺陷；循环结束后再与已提交三角形择近

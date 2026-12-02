@@ -757,3 +757,186 @@ test('端到端：粗糙纯折射（refraction）从背面越过宏观临界角�
     }
   }
 });
+
+test('端到端：N2b 次表面散射（Random Walk / Skin / Burley）、薄壁半透（Principled Thin-Wall / Translucent）与镜面反射入 SSS 单趟出光路，0-bit 一致且各通道归属准确', { timeout: 600_000 }, async (t) => {
+  if (!E2E && !built()) { t.skip('没有编好的渲染程序（设 BEIMING_CHASSIS_E2E=1 现编）'); return; }
+  const bin = buildRenderer().bin;
+  const deviceHwrt = probeDeviceHwrt(bin);
+  const root = tmp(t, 'lightpaths-n2b-sss-');
+
+  // 闭合薄板（厚 0.08m，z ∈ [-0.04, 0.04]）、薄壁叶片（z = 0）与斜置镜面
+  const boxMesh = (name, hx, hy, hz) => {
+    const faces = [
+      [[0, 0, 1], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]],
+      [[0, 0, -1], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]],
+      [[1, 0, 0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]],
+      [[-1, 0, 0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]],
+      [[0, 1, 0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]],
+      [[0, -1, 0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]],
+    ];
+    const positions = [], normals = [], indices = [];
+    for (const [n, vs] of faces) {
+      const b = positions.length / 3;
+      for (const v of vs) { positions.push(...v); normals.push(...n); }
+      indices.push(b, b + 1, b + 2, b, b + 2, b + 3);
+    }
+    return { name, positions, normals, indices };
+  };
+  const quadMesh = (name, h) => ({
+    name,
+    positions: [-h, -h, 0, h, -h, 0, h, h, 0, -h, h, 0],
+    normals: Array(4).fill([0, 0, 1]).flat(),
+    indices: [0, 1, 2, 0, 2, 3],
+  });
+  const floorMesh = () => ({
+    name: 'floor',
+    positions: [-2.5, -0.55, -2.5, 2.5, -0.55, -2.5, 2.5, -0.55, 2.5, -2.5, -0.55, 2.5],
+    normals: Array(4).fill([0, 1, 0]).flat(),
+    indices: [0, 2, 1, 0, 3, 2],
+  });
+  const angledMirrorMesh = () => {
+    // 中心 (-0.50, 0, 0.20)，法线 N=(0.85, 0, 0.5267827)，切线 T=(0.5267827, 0, -0.85) 使 (p1-p0)×(p2-p1) 朝 +N，把相机 (-Z) 光线反射到右侧 (+0.35, 0, -0.05) 的 SSS 薄板正面
+    const cx = -0.50, cz = 0.20, hw = 0.38, hh = 0.55;
+    const nx = 0.85, nz = Math.sqrt(1 - nx * nx);
+    const tx = nz, tz = -nx;
+    const p0 = [cx - hw * tx, -hh, cz - hw * tz];
+    const p1 = [cx + hw * tx, -hh, cz + hw * tz];
+    const p2 = [cx + hw * tx, hh, cz + hw * tz];
+    const p3 = [cx - hw * tx, hh, cz - hw * tz];
+    return { name: 'mirror', positions: [...p0, ...p1, ...p2, ...p3], normals: Array(4).fill([nx, 0, nz]).flat(), indices: [0, 1, 2, 0, 2, 3] };
+  };
+
+  const makeMultiScene = (name, { meshes, materials, rows, instMats, lights, expect }) => {
+    const dir = path.join(root, `pack-${name}`);
+    writePack(dir, {
+      manifest: {
+        format: 'scene-pack/0.1', id: `pack:chassis-lp-${name}@1`, units: { meter: 1, up: 'Y', hand: 'right' },
+        geometry: { file: 'geometry.glb', meshes: meshes.map((m) => ({ name: m.name, tris: m.indices.length / 3, attrs: ['position', 'cornerNormal'] })) },
+        instances: { file: 'instances.u32', shape: [rows.length, 4], names: rows.map((_, i) => `obj${i}`), class: rows.map(() => 'part') },
+        materials,
+        lights: [
+          { name: 'back', type: 'point', watts: 350, color: [1, 1, 1], visibleToCamera: false },
+          { name: 'front', type: 'point', watts: 60, color: [1, 1, 1], visibleToCamera: false },
+        ],
+        world: { color: [0.08, 0.08, 0.08], visibleToCamera: true },
+        camera: { type: 'persp', near: 0.05, far: 50 },
+        frames: {
+          count: 1,
+          instances: { file: 'frames/instances.f32', shape: [1, rows.length, 16], fields: ['mat16'] },
+          camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+          lights: { file: 'frames/lights.f32', shape: [1, 2, 16], fields: ['mat16'] },
+        },
+        source: { exporter: 'chassis/lightpaths-n2b@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+      },
+      meshes,
+      rows,
+      tables: { instances: instMats, camera: [...translate(0, 0, 2.4), 0.5], lights },
+    });
+    return { name, dir, expect };
+  };
+
+  const floorMat = { name: 'floor', closure: 'surface', params: { baseColor: [0.75, 0.75, 0.7], metallic: 0, roughness: 0.9, specularIorLevel: 0 } };
+  const makeScene = (name, mesh, mat, expect) => makeMultiScene(name, {
+    meshes: [mesh, floorMesh()],
+    materials: [mat, floorMat],
+    rows: [[0, 0, 1, 0], [1, 1, 2, 0]],
+    instMats: [...IDENTITY, ...IDENTITY],
+    lights: [...translate(0, 0, -1.2), ...translate(1.2, 1.0, 2.0)],
+    expect,
+  });
+
+  const scenes = [
+    makeScene('sss-rw', boxMesh('slab', 0.9, 0.5, 0.04), {
+      name: 'rw', closure: 'surface',
+      params: { baseColor: [0.85, 0.45, 0.3], metallic: 0, roughness: 0.35, subsurfaceWeight: 1.0, subsurfaceRadius: [1.0, 0.25, 0.1], subsurfaceScale: 0.12, subsurfaceIor: 1.4, subsurfaceAnisotropy: 0.2, subsurfaceMethod: 'random_walk' },
+    }, { glossy: 'pos' }),
+    makeScene('sss-skin', boxMesh('slab', 0.9, 0.5, 0.04), {
+      name: 'skin', closure: 'surface',
+      params: { baseColor: [0.88, 0.55, 0.4], metallic: 0, roughness: 0.4, subsurfaceWeight: 1.0, subsurfaceRadius: [1.0, 0.35, 0.18], subsurfaceScale: 0.1, subsurfaceIor: 1.38, subsurfaceAnisotropy: 0.45, subsurfaceMethod: 'random_walk_skin' },
+    }, { glossy: 'pos' }),
+    makeScene('sss-burley', boxMesh('slab', 0.9, 0.5, 0.04), {
+      name: 'burley', closure: 'subsurface_scattering',
+      params: { color: [0.85, 0.5, 0.35], subsurfaceRadius: [1.0, 0.3, 0.15], subsurfaceScale: 0.12, subsurfaceIor: 1.4, subsurfaceAnisotropy: 0.0, roughness: 0.5, subsurfaceMethod: 'burley' },
+    }, { glossy: 'zero' }),
+    makeScene('principled-thinwall', quadMesh('leaf', 0.5), {
+      name: 'thinwall', closure: 'surface',
+      params: { baseColor: [0.3, 0.85, 0.25], metallic: 0, roughness: 0.3, subsurfaceWeight: 0.85, subsurfaceAnisotropy: 0.35, thinWall: true },
+    }, { glossy: 'pos' }),
+    makeScene('translucent', quadMesh('leaf', 0.5), {
+      name: 'leaf', closure: 'translucent',
+      params: { color: [0.25, 0.85, 0.2] },
+    }, { glossy: 'zero' }),
+    makeMultiScene('mirror-to-sss', {
+      meshes: [angledMirrorMesh(), boxMesh('slab', 0.35, 0.55, 0.04), floorMesh()],
+      materials: [
+        { name: 'mirror', closure: 'surface', params: { baseColor: [0.95, 0.95, 0.95], metallic: 1.0, roughness: 0.0 } },
+        { name: 'rw_pure', closure: 'subsurface_scattering', params: { color: [0.9, 0.4, 0.25], subsurfaceRadius: [1.0, 0.25, 0.1], subsurfaceScale: 0.12, subsurfaceIor: 1.4, subsurfaceAnisotropy: 0.2, roughness: 0.4, subsurfaceMethod: 'random_walk' } },
+        floorMat,
+      ],
+      rows: [[0, 0, 1, 0], [1, 1, 2, 0], [2, 2, 3, 0]],
+      instMats: [...IDENTITY, ...translate(0.35, 0, -0.05), ...IDENTITY],
+      lights: [...translate(0.35, 0, -1.2), ...translate(1.2, 1.0, 2.0)],
+      expect: { glossy: 'pos', mirrorIndirect: true },
+    }),
+  ];
+
+  const sumVec3 = (arr) => {
+    let s = 0;
+    for (let i = 0; i < arr.length; i++) s += arr[i];
+    return s;
+  };
+
+  for (const mode of ['default', 'swrt']) {
+    const env = { ...process.env, BEIMING_CORE_BATCH: '64' };
+    if (mode === 'swrt') env.THREERT_HWRT = '0';
+    else delete env.THREERT_HWRT;
+    const wantHwrt = mode === 'swrt' ? false : deviceHwrt;
+    const child = spawn(bin, ['serve', '--presets', PRESETS], { stdio: ['pipe', 'pipe', 'inherit'], env });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    let id = 1;
+    try {
+      await lines.next();
+      const run = async (packDir, tag, extra = {}) => {
+        const dir = path.join(root, `${mode}-${tag}`);
+        fs.mkdirSync(dir, { recursive: true });
+        child.stdin.write(`${JSON.stringify({ id: id++, op: 'render-pack', pack: packDir, frame: 0, width: 32, height: 24, spp: 32, seed: 7, denoise: false, out: path.join(dir, 'o.png'), passes: dir, ...extra })}\n`);
+        const res = JSON.parse((await lines.next()).value);
+        if (!res.ok) throw new Error(JSON.stringify(res));
+        assert.equal(res.stats.hwrt, wantHwrt, `${mode}/${tag}：期望 hwrt=${wantHwrt}，实际=${res.stats.hwrt}`);
+        return { dir, timings: res.stats.timings_ms };
+      };
+      for (const s of scenes) {
+        const aux = await run(s.dir, `${s.name}-aux`, { lightPaths: false });
+        const lp = await run(s.dir, `${s.name}-lp`, { lightPaths: true });
+        assert.deepEqual([lp.timings.submits, lp.timings.syncs], [aux.timings.submits, aux.timings.syncs], `${mode}/${s.name}：N2b 开光路多跑了 GPU 派发`);
+        assert.equal(Buffer.compare(fs.readFileSync(path.join(lp.dir, 'color.f32')), fs.readFileSync(path.join(aux.dir, 'color.f32'))), 0, `${mode}/${s.name}：N2b 开/关 lightPaths 颜色有位差`);
+        for (const f of fs.readdirSync(aux.dir).filter((x) => x.endsWith('.f32') || x.endsWith('.u32'))) {
+          assert.equal(Buffer.compare(fs.readFileSync(path.join(lp.dir, f)), fs.readFileSync(path.join(aux.dir, f))), 0, `${mode}/${s.name}：公共层 ${f} 有位差`);
+        }
+        const { layers, comp, maxErr } = readLightPathLayers(lp.dir, 32, 24, `${mode}/${s.name}`);
+        const diffDir = sumVec3(layers.diffuseDirect);
+        const diffInd = sumVec3(layers.diffuseIndirect);
+        const diffCol = sumVec3(layers.diffuseColor);
+        const glossyDir = sumVec3(layers.glossyDirect);
+        const glossyInd = sumVec3(layers.glossyIndirect);
+        const transSum = sumVec3(layers.transmissionDirect) + sumVec3(layers.transmissionIndirect);
+        t.diagnostic(`${mode}/${s.name}: submits=${lp.timings.submits}/${lp.timings.syncs} compRel=${comp.rel.toExponential(2)} maxErr=${maxErr.toExponential(2)} diffDir=${diffDir.toFixed(2)} diffInd=${diffInd.toFixed(2)} diffCol=${diffCol.toFixed(2)} glossyDir=${glossyDir.toFixed(2)} glossyInd=${glossyInd.toFixed(2)} trans=${transSum.toFixed(2)}`);
+        assert.ok(diffDir > 5, `${mode}/${s.name}：diffuseDirect 应显著大于 0（实得 ${diffDir}）`);
+        assert.ok(diffInd > 0.5, `${mode}/${s.name}：diffuseIndirect 应显著大于 0（实得 ${diffInd}）`);
+        assert.ok(diffCol > 50, `${mode}/${s.name}：diffuseColor 应显著大于 0（实得 ${diffCol}）`);
+        assert.equal(transSum, 0, `${mode}/${s.name}：SSS/Translucent 不得落入 transmission* 层（实得 ${transSum}）`);
+        if (s.expect.glossy === 'zero') {
+          assert.equal(glossyDir + glossyInd, 0, `${mode}/${s.name}：纯 SSS/Translucent 不得落入 glossy* 层（实得 ${glossyDir + glossyInd}）`);
+        } else {
+          assert.ok(glossyDir + glossyInd > 0.5, `${mode}/${s.name}：Principled/镜面应有非零 glossy* 贡献（实得 ${glossyDir + glossyInd}）`);
+        }
+        if (s.expect.mirrorIndirect) {
+          assert.ok(glossyInd > 5, `${mode}/${s.name}：经镜面反射进入 SSS 应有显著 glossyIndirect 贡献（实得 ${glossyInd}）`);
+        }
+      }
+    } finally {
+      child.stdin.end();
+      await new Promise((ok) => child.on('close', ok));
+    }
+  }
+});

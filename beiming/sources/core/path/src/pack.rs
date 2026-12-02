@@ -133,6 +133,10 @@ fn unit(v: &Value, at: &str) -> R<f64> {
     let x = number(v, at)?;
     if (0.0..=1.0).contains(&x) { Ok(x) } else { Err(bad(at, format!("必须在 [0, 1] 里，现在是 {x}"))) }
 }
+fn signed_unit(v: &Value, at: &str) -> R<f64> {
+    let x = number(v, at)?;
+    if (-1.0..=1.0).contains(&x) { Ok(x) } else { Err(bad(at, format!("必须在 [-1, 1] 里，现在是 {x}"))) }
+}
 /// 整数（JSON 里写成 `3.0` 也算），不小于 `min`，不超过 2^53。
 fn integer(v: &Value, at: &str, min: u64) -> R<u64> {
     let x = v.as_f64().filter(|x| x.fract() == 0.0 && *x >= 0.0 && *x <= 9007199254740992.0).ok_or_else(|| bad(at, "必须是不小于 0 的整数"))? as u64;
@@ -238,6 +242,8 @@ pub enum Closure {
     Surface,
     Glass,
     Refraction,
+    SubsurfaceScattering,
+    Translucent,
 }
 
 /// 材质参数（参数登记表）；`mix` 的 `set` 只列其中几个（底色、金属度、粗糙度及两项自发光）。
@@ -257,6 +263,12 @@ pub struct Params {
     pub specular_tint: Option<[f64; 3]>,
     pub color: Option<[f64; 3]>,
     pub distribution: Option<String>,
+    pub subsurface_weight: Option<f64>,
+    pub subsurface_radius: Option<[f64; 3]>,
+    pub subsurface_scale: Option<f64>,
+    pub subsurface_ior: Option<f64>,
+    pub subsurface_anisotropy: Option<f64>,
+    pub subsurface_method: Option<String>,
 }
 
 /// 这个材质会不会各向异性：参数 `anisotropic` 大于 0，或节点图接了 `anisotropic`（场景包契约 3.5：这时节点图必须接 `tangent`）。
@@ -264,8 +276,16 @@ pub fn anisotropic(m: &Material) -> bool {
     m.closure == Closure::Surface && (m.params.anisotropic.is_some_and(|a| a > 0.0) || m.graph.as_ref().is_some_and(|g| g.outputs.contains_key("anisotropic")))
 }
 
+fn sss_method_code(method: Option<&str>) -> u32 {
+    match method {
+        Some("burley") => scene::MATERIAL_SSS_BURLEY,
+        Some("random_walk_skin") => scene::MATERIAL_SSS_RANDOM_WALK_SKIN,
+        _ => scene::MATERIAL_SSS_RANDOM_WALK,
+    }
+}
+
 /// 场景包材质的参数里材质记录另写的几格（`world_at` 经场景描述建出的记录上再写）：高光等级、各向异性、旋转、IOR、
-/// Cycles 透射权重、薄壁标志、边缘染色及独立 `glass`/`refraction` 闭包大类。
+/// Cycles 透射权重、次表面散射槽位 21–22、薄壁标志、边缘染色及独立 `glass`/`refraction`/`subsurface_scattering`/`translucent` 闭包大类。
 /// 绝不写 `layer[0]`（`layer[0]` 专属 ThreeRT 旧玻璃，与 Cycles 透射 100% 物理隔离）；不写新参数时记录逐位不变。
 pub fn material_record(g: &mut scene::GpuMaterial, m: &Material) {
     match m.closure {
@@ -298,6 +318,26 @@ pub fn material_record(g: &mut scene::GpuMaterial, m: &Material) {
                     g.flags |= scene::MATERIAL_FLAG_THIN_WALLED;
                 }
             }
+            let has_sss = m.params.subsurface_weight.is_some_and(|w| w > 0.0) || m.graph.as_ref().is_some_and(|gr| gr.outputs.contains_key("subsurfaceWeight"));
+            if has_sss {
+                let rad = m.params.subsurface_radius.unwrap_or([1.0, 0.2, 0.1]);
+                let scale = m.params.subsurface_scale.unwrap_or(0.005).max(0.0);
+                g.subsurface_radius = [
+                    (rad[0] * scale).max(0.0) as f32,
+                    (rad[1] * scale).max(0.0) as f32,
+                    (rad[2] * scale).max(0.0) as f32,
+                ];
+                g.subsurface_weight = m.params.subsurface_weight.unwrap_or(0.0) as f32;
+                g.subsurface_ior = (m.params.subsurface_ior.unwrap_or(1.4) as f32).max(1e-5);
+                g.subsurface_anisotropy = m.params.subsurface_anisotropy.unwrap_or(0.0).clamp(-1.0, 1.0) as f32;
+                let method = sss_method_code(m.params.subsurface_method.as_deref());
+                g.flags = (g.flags & !scene::MATERIAL_FLAG_SSS_METHOD_MASK)
+                    | (method << scene::MATERIAL_FLAG_SSS_METHOD_SHIFT)
+                    | scene::MATERIAL_FLAG_SUBSURFACE;
+                if m.params.thin_wall == Some(true) {
+                    g.flags |= scene::MATERIAL_FLAG_THIN_WALLED;
+                }
+            }
         }
         Closure::Glass => {
             g.layer[1] = (m.params.ior.unwrap_or(1.5) as f32).max(1e-5);
@@ -309,6 +349,29 @@ pub fn material_record(g: &mut scene::GpuMaterial, m: &Material) {
         Closure::Refraction => {
             g.layer[1] = (m.params.ior.unwrap_or(1.45) as f32).max(1e-5);
             g.flags = (g.flags & !scene::MATERIAL_FLAG_CLASS_MASK) | (scene::MATERIAL_CLASS_REFRACTION << scene::MATERIAL_FLAG_CLASS_SHIFT);
+        }
+        Closure::SubsurfaceScattering => {
+            let rad = m.params.subsurface_radius.unwrap_or([1.0, 0.2, 0.1]);
+            let scale = m.params.subsurface_scale.unwrap_or(0.005).max(0.0);
+            g.subsurface_radius = [
+                (rad[0] * scale).max(0.0) as f32,
+                (rad[1] * scale).max(0.0) as f32,
+                (rad[2] * scale).max(0.0) as f32,
+            ];
+            g.subsurface_weight = 1.0;
+            g.subsurface_ior = (m.params.subsurface_ior.unwrap_or(1.4) as f32).max(1e-5);
+            g.subsurface_anisotropy = m.params.subsurface_anisotropy.unwrap_or(0.0).clamp(-1.0, 1.0) as f32;
+            let method = sss_method_code(m.params.subsurface_method.as_deref());
+            g.flags = (g.flags & !(scene::MATERIAL_FLAG_CLASS_MASK | scene::MATERIAL_FLAG_SSS_METHOD_MASK | scene::MATERIAL_FLAG_THIN_WALLED))
+                | (scene::MATERIAL_CLASS_SUBSURFACE << scene::MATERIAL_FLAG_CLASS_SHIFT)
+                | (method << scene::MATERIAL_FLAG_SSS_METHOD_SHIFT)
+                | scene::MATERIAL_FLAG_SUBSURFACE;
+        }
+        Closure::Translucent => {
+            g.flags = (g.flags & !scene::MATERIAL_FLAG_CLASS_MASK)
+                | (scene::MATERIAL_CLASS_SUBSURFACE << scene::MATERIAL_FLAG_CLASS_SHIFT)
+                | scene::MATERIAL_FLAG_SUBSURFACE
+                | scene::MATERIAL_FLAG_THIN_WALLED;
         }
     }
 }
@@ -785,13 +848,18 @@ fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
         "baseColor", "metallic", "roughness", "emissionColor", "emissionStrength",
         "specularIorLevel", "anisotropic", "anisotropicRotation",
         "ior", "transmissionWeight", "thinWall", "specularTint", "color", "distribution",
+        "subsurfaceWeight", "subsurfaceRadius", "subsurfaceScale", "subsurfaceIor", "subsurfaceAnisotropy", "subsurfaceMethod",
     ])?;
     if min_one && o.is_empty() {
         return Err(bad(at, "至少要有 1 个参数"));
     }
     // `mix` 的 set（min_one）：图案节点只混底色、金属度、粗糙度（与两项自发光），其余参数混不了，不丢、报不支持
     if min_one {
-        if let Some(k) = ["specularIorLevel", "anisotropic", "anisotropicRotation", "ior", "transmissionWeight", "thinWall", "specularTint", "color", "distribution"].into_iter().find(|k| o.contains_key(*k)) {
+        if let Some(k) = [
+            "specularIorLevel", "anisotropic", "anisotropicRotation",
+            "ior", "transmissionWeight", "thinWall", "specularTint", "color", "distribution",
+            "subsurfaceWeight", "subsurfaceRadius", "subsurfaceScale", "subsurfaceIor", "subsurfaceAnisotropy", "subsurfaceMethod",
+        ].into_iter().find(|k| o.contains_key(*k)) {
             return Err(fail(UNSUPPORTED, &join(at, k), format!("图案节点 mix 混不了 {k}，内核不求值这一项")));
         }
     }
@@ -803,6 +871,19 @@ fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
                 "multi_ggx" | "ggx" => Some(s.to_string()),
                 "beckmann" => return Err(fail(UNSUPPORTED, &join(at, "distribution"), "微表面分布 beckmann 核心不支持（仅支持 multi_ggx 与 ggx）")),
                 _ => return Err(bad(&join(at, "distribution"), format!("{s:?} 不是 multi_ggx 或 ggx"))),
+            }
+        }
+    };
+    let subsurface_method = match o.get("subsurfaceMethod") {
+        None => None,
+        Some(v) => {
+            let s = string(v, &join(at, "subsurfaceMethod"))?;
+            match s {
+                "random_walk" | "burley" | "random_walk_skin" => Some(s.to_string()),
+                "random_walk_legacy" | "random_walk_fixed_radius" | "cubic" | "gaussian" => {
+                    return Err(fail(UNSUPPORTED, &join(at, "subsurfaceMethod"), format!("次表面散射模式 {s} 核心不支持（仅支持 random_walk、burley 与 random_walk_skin）")))
+                }
+                _ => return Err(bad(&join(at, "subsurfaceMethod"), format!("{s:?} 不是 random_walk、burley 或 random_walk_skin"))),
             }
         }
     };
@@ -821,6 +902,12 @@ fn params(v: &Value, at: &str, min_one: bool) -> R<Params> {
         specular_tint: o.get("specularTint").map(|c| rgb(c, &join(at, "specularTint"), false)).transpose()?,
         color: o.get("color").map(|c| rgb(c, &join(at, "color"), false)).transpose()?,
         distribution,
+        subsurface_weight: o.get("subsurfaceWeight").map(|x| unit(x, &join(at, "subsurfaceWeight"))).transpose()?,
+        subsurface_radius: o.get("subsurfaceRadius").map(|c| rgb(c, &join(at, "subsurfaceRadius"), false)).transpose()?,
+        subsurface_scale: o.get("subsurfaceScale").map(|x| non_negative(x, &join(at, "subsurfaceScale"))).transpose()?,
+        subsurface_ior: o.get("subsurfaceIor").map(|x| ior_val(x, &join(at, "subsurfaceIor"))).transpose()?,
+        subsurface_anisotropy: o.get("subsurfaceAnisotropy").map(|x| signed_unit(x, &join(at, "subsurfaceAnisotropy"))).transpose()?,
+        subsurface_method,
     })
 }
 
@@ -837,8 +924,8 @@ fn material(v: &Value, at: &str) -> R<Material> {
     only(o, at, &["name", "closure", "params", "pattern", "graph"])?;
     let name = nonempty(need(o, at, "name")?, &join(at, "name"))?.to_string();
     let closure_str = string(need(o, at, "closure")?, &join(at, "closure"))?;
-    if !["surface", "toon", "emission", "transparent", "glass", "refraction"].contains(&closure_str) {
-        return Err(bad(&join(at, "closure"), format!("{closure_str:?} 不是 surface、toon、emission、transparent、glass、refraction")));
+    if !["surface", "toon", "emission", "transparent", "glass", "refraction", "subsurface_scattering", "translucent"].contains(&closure_str) {
+        return Err(bad(&join(at, "closure"), format!("{closure_str:?} 不是 surface、toon、emission、transparent、glass、refraction、subsurface_scattering、translucent")));
     }
     let p = params(need(o, at, "params")?, &join(at, "params"), false)?;
     let pat_at = join(at, "params");
@@ -870,9 +957,50 @@ fn material(v: &Value, at: &str) -> R<Material> {
                 ("specularIorLevel", p.specular_ior_level.is_some()), ("anisotropic", p.anisotropic.is_some()),
                 ("anisotropicRotation", p.anisotropic_rotation.is_some()), ("transmissionWeight", p.transmission_weight.is_some()),
                 ("thinWall", p.thin_wall.is_some()), ("specularTint", p.specular_tint.is_some()),
+                ("subsurfaceWeight", p.subsurface_weight.is_some()), ("subsurfaceRadius", p.subsurface_radius.is_some()),
+                ("subsurfaceScale", p.subsurface_scale.is_some()), ("subsurfaceIor", p.subsurface_ior.is_some()),
+                ("subsurfaceAnisotropy", p.subsurface_anisotropy.is_some()), ("subsurfaceMethod", p.subsurface_method.is_some()),
             ] {
                 if has {
                     return Err(fail(UNSUPPORTED, &join(&pat_at, k), format!("材质 {name} 是 {closure_str} 闭包，不收 {k} 参数")));
+                }
+            }
+        }
+        "subsurface_scattering" => {
+            if p.color.is_none() {
+                return Err(bad(&join(&pat_at, "color"), "缺必填字段（subsurface_scattering 闭包 color 必填）"));
+            }
+            for (k, has) in [
+                ("baseColor", p.base_color.is_some()), ("metallic", p.metallic.is_some()),
+                ("emissionColor", p.emission_color.is_some()), ("emissionStrength", p.emission_strength.is_some()),
+                ("specularIorLevel", p.specular_ior_level.is_some()), ("anisotropic", p.anisotropic.is_some()),
+                ("anisotropicRotation", p.anisotropic_rotation.is_some()), ("ior", p.ior.is_some()),
+                ("transmissionWeight", p.transmission_weight.is_some()), ("thinWall", p.thin_wall.is_some()),
+                ("specularTint", p.specular_tint.is_some()), ("distribution", p.distribution.is_some()),
+                ("subsurfaceWeight", p.subsurface_weight.is_some()),
+            ] {
+                if has {
+                    return Err(fail(UNSUPPORTED, &join(&pat_at, k), format!("材质 {name} 是 subsurface_scattering 闭包，不收 {k} 参数")));
+                }
+            }
+        }
+        "translucent" => {
+            if p.color.is_none() {
+                return Err(bad(&join(&pat_at, "color"), "缺必填字段（translucent 闭包 color 必填）"));
+            }
+            for (k, has) in [
+                ("baseColor", p.base_color.is_some()), ("metallic", p.metallic.is_some()), ("roughness", p.roughness.is_some()),
+                ("emissionColor", p.emission_color.is_some()), ("emissionStrength", p.emission_strength.is_some()),
+                ("specularIorLevel", p.specular_ior_level.is_some()), ("anisotropic", p.anisotropic.is_some()),
+                ("anisotropicRotation", p.anisotropic_rotation.is_some()), ("ior", p.ior.is_some()),
+                ("transmissionWeight", p.transmission_weight.is_some()), ("thinWall", p.thin_wall.is_some()),
+                ("specularTint", p.specular_tint.is_some()), ("distribution", p.distribution.is_some()),
+                ("subsurfaceWeight", p.subsurface_weight.is_some()), ("subsurfaceRadius", p.subsurface_radius.is_some()),
+                ("subsurfaceScale", p.subsurface_scale.is_some()), ("subsurfaceIor", p.subsurface_ior.is_some()),
+                ("subsurfaceAnisotropy", p.subsurface_anisotropy.is_some()), ("subsurfaceMethod", p.subsurface_method.is_some()),
+            ] {
+                if has {
+                    return Err(fail(UNSUPPORTED, &join(&pat_at, k), format!("材质 {name} 是 translucent 闭包，不收 {k} 参数")));
                 }
             }
         }
@@ -918,6 +1046,8 @@ fn material(v: &Value, at: &str) -> R<Material> {
         "surface" => Closure::Surface,
         "glass" => Closure::Glass,
         "refraction" => Closure::Refraction,
+        "subsurface_scattering" => Closure::SubsurfaceScattering,
+        "translucent" => Closure::Translucent,
         _ => return Err(fail(UNSUPPORTED, &join(at, "closure"), format!("材质 {name} 的闭包 {closure_str}：契约还没登记它的参数，这个读入器不收"))),
     };
     if closure != Closure::Surface && !pattern.is_empty() {
@@ -939,6 +1069,20 @@ fn material(v: &Value, at: &str) -> R<Material> {
                 for k in g.outputs.keys() {
                     if !matches!(k.as_str(), "color" | "roughness" | "ior" | "normal") {
                         return Err(fail(UNSUPPORTED, &join(&join(at, "graph"), &format!("outputs.{k}")), format!("材质 {name} 是 {closure_str} 闭包，不支持节点图输出 {k}")));
+                    }
+                }
+            }
+            Closure::SubsurfaceScattering => {
+                for k in g.outputs.keys() {
+                    if !matches!(k.as_str(), "color" | "subsurfaceRadius" | "subsurfaceScale" | "subsurfaceIor" | "subsurfaceAnisotropy" | "roughness" | "normal") {
+                        return Err(fail(UNSUPPORTED, &join(&join(at, "graph"), &format!("outputs.{k}")), format!("材质 {name} 是 subsurface_scattering 闭包，不支持节点图输出 {k}")));
+                    }
+                }
+            }
+            Closure::Translucent => {
+                for k in g.outputs.keys() {
+                    if !matches!(k.as_str(), "color" | "normal") {
+                        return Err(fail(UNSUPPORTED, &join(&join(at, "graph"), &format!("outputs.{k}")), format!("材质 {name} 是 translucent 闭包，不支持节点图输出 {k}")));
                     }
                 }
             }
@@ -1648,6 +1792,20 @@ pub fn world_at(p: &Pack, k: usize, size: (u32, u32)) -> Result<world::World> {
                 [1.0; 3],
                 0.0,
             ),
+            Closure::SubsurfaceScattering => (
+                m.params.color.unwrap_or([0.8; 3]).map(|x| x as f32),
+                0.0,
+                m.params.roughness.unwrap_or(1.0) as f32,
+                [1.0; 3],
+                0.0,
+            ),
+            Closure::Translucent => (
+                m.params.color.unwrap_or([0.8; 3]).map(|x| x as f32),
+                0.0,
+                1.0,
+                [1.0; 3],
+                0.0,
+            ),
         };
         w.set_material(1 + i as u32, desc::Material {
             name: m.name.clone(),
@@ -1755,7 +1913,9 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
     for (i, m) in p.materials.iter().enumerate() {
         let Some(g) = &m.graph else { continue };
         let at = format!("materials[{i}].graph");
-        let body = crate::nodegraph::compile(g, &m.name, &at)?;
+        let sss_r = m.params.subsurface_radius.unwrap_or([1.0, 0.2, 0.1]);
+        let sss_s = m.params.subsurface_scale.unwrap_or(0.005);
+        let body = crate::nodegraph::compile_with_sss(g, &m.name, &at, sss_r, sss_s)?;
         if let Some(&slot) = sc.retained.materials.get(&(1 + i as u32)) {
             sc.graphs.push((slot, body));
         }
@@ -3723,6 +3883,252 @@ mod tests {
             for c in 0..3 {
                 assert!((got[c] - pt_thin_only[c]).abs() < 1e-3, "{tag} 误挡 CLOSURE_LEGACY 地板点光：got={got:?} want={pt_thin_only:?}");
             }
+        }
+    }
+
+    #[test]
+    fn n2b_subsurface_and_translucent_manifest_and_rejections() {
+        // 1. Principled 次表面（random_walk / burley / random_walk_skin + thinWall）：写入 Slots 21-22 与标志位，layer[0] 恒 0
+        for (method, want_bits, thin) in [
+            ("random_walk", scene::MATERIAL_SSS_RANDOM_WALK, false),
+            ("burley", scene::MATERIAL_SSS_BURLEY, false),
+            ("random_walk_skin", scene::MATERIAL_SSS_RANDOM_WALK_SKIN, false),
+            ("random_walk", scene::MATERIAL_SSS_RANDOM_WALK, true),
+        ] {
+            let mut v = manifest();
+            v["materials"][0]["params"]["subsurfaceWeight"] = json!(0.85);
+            v["materials"][0]["params"]["subsurfaceRadius"] = json!([1.0, 0.25, 0.1]);
+            v["materials"][0]["params"]["subsurfaceScale"] = json!(0.05);
+            v["materials"][0]["params"]["subsurfaceIor"] = json!(1.38);
+            v["materials"][0]["params"]["subsurfaceAnisotropy"] = json!(0.35);
+            v["materials"][0]["params"]["subsurfaceMethod"] = json!(method);
+            if thin {
+                v["materials"][0]["params"]["thinWall"] = json!(true);
+            }
+            let parsed = parse_manifest(&v).unwrap();
+            let mut p = pack(0, false);
+            p.materials[0] = parsed.materials[0].clone();
+            let built = build(&p, 0, (32, 32), None, &presets(), None).unwrap();
+            let gm = built.scene.materials[built.scene.retained.materials[&1] as usize];
+            assert_eq!(gm.layer[0], 0.0, "SSS 绝不污染 layer[0]");
+            assert!((gm.subsurface_weight - 0.85).abs() < 1e-6);
+            assert!((gm.subsurface_radius[0] - 0.05).abs() < 1e-6);
+            assert!((gm.subsurface_radius[1] - 0.0125).abs() < 1e-6);
+            assert!((gm.subsurface_radius[2] - 0.005).abs() < 1e-6);
+            assert!((gm.subsurface_ior - 1.38).abs() < 1e-6);
+            assert!((gm.subsurface_anisotropy - 0.35).abs() < 1e-6);
+            assert_ne!(gm.flags & scene::MATERIAL_FLAG_SUBSURFACE, 0);
+            assert_eq!((gm.flags & scene::MATERIAL_FLAG_SSS_METHOD_MASK) >> scene::MATERIAL_FLAG_SSS_METHOD_SHIFT, want_bits);
+            assert_eq!((gm.flags & scene::MATERIAL_FLAG_THIN_WALLED) != 0, thin);
+            let feats = crate::gpu::features_of(&built.scene.materials, 0, false, false, [0; crate::GROUPS], 0);
+            assert_ne!(feats & crate::gpu::F_SUBSURFACE, 0);
+            assert_eq!(feats & crate::gpu::F_GLASS, 0);
+        }
+
+        // 2. 独立 subsurface_scattering 与 translucent 闭包
+        for (closure, params, want_thin, want_method) in [
+            ("subsurface_scattering", json!({ "color": [0.9, 0.4, 0.2], "subsurfaceRadius": [1.0, 0.2, 0.1], "subsurfaceScale": 0.04, "subsurfaceIor": 1.4, "subsurfaceAnisotropy": 0.2, "roughness": 0.6, "subsurfaceMethod": "random_walk_skin" }), false, scene::MATERIAL_SSS_RANDOM_WALK_SKIN),
+            ("translucent", json!({ "color": [0.3, 0.85, 0.2] }), true, 0),
+        ] {
+            let mut v = manifest();
+            v["materials"][0] = json!({ "name": "s", "closure": closure, "params": params });
+            let parsed = parse_manifest(&v).unwrap();
+            let mut p = pack(0, false);
+            p.materials[0] = parsed.materials[0].clone();
+            let built = build(&p, 0, (32, 32), None, &presets(), None).unwrap();
+            let gm = built.scene.materials[built.scene.retained.materials[&1] as usize];
+            assert_eq!((gm.flags & scene::MATERIAL_FLAG_CLASS_MASK) >> scene::MATERIAL_FLAG_CLASS_SHIFT, scene::MATERIAL_CLASS_SUBSURFACE);
+            assert_eq!((gm.flags & scene::MATERIAL_FLAG_THIN_WALLED) != 0, want_thin);
+            if !want_thin {
+                assert_eq!((gm.flags & scene::MATERIAL_FLAG_SSS_METHOD_MASK) >> scene::MATERIAL_FLAG_SSS_METHOD_SHIFT, want_method);
+            }
+            let feats = crate::gpu::features_of(&built.scene.materials, 0, false, false, [0; crate::GROUPS], 0);
+            assert_ne!(feats & crate::gpu::F_SUBSURFACE, 0);
+        }
+
+        // 3. 节点图驱动 subsurfaceScale + 静态 radius 乘积，以及非 N2 材质 Slots 21-22 全零
+        let plain = build(&pack(0, false), 0, (32, 32), None, &presets(), None).unwrap();
+        let plain_m = plain.scene.materials[plain.scene.retained.materials[&1] as usize];
+        assert_eq!(plain_m.subsurface_weight, 0.0);
+        assert_eq!(plain_m.subsurface_radius, [0.0; 3]);
+        assert_eq!(plain_m.flags & scene::MATERIAL_FLAG_SUBSURFACE, 0);
+        assert_eq!(crate::gpu::features_of(&plain.scene.materials, 0, false, false, [0; crate::GROUPS], 0) & crate::gpu::F_SUBSURFACE, 0);
+
+        // 4. 显式拒收：不支持模式（random_walk_legacy / random_walk_fixed_radius / cubic / gaussian）与非法参数/跨闭包参数
+        for (edit, want_code) in [
+            (Box::new(|v: &mut Value| { v["materials"][0]["params"]["subsurfaceMethod"] = json!("random_walk_legacy"); }) as Box<dyn Fn(&mut Value)>, UNSUPPORTED),
+            (Box::new(|v: &mut Value| { v["materials"][0]["params"]["subsurfaceMethod"] = json!("random_walk_fixed_radius"); }), UNSUPPORTED),
+            (Box::new(|v: &mut Value| { v["materials"][0]["params"]["subsurfaceMethod"] = json!("cubic"); }), UNSUPPORTED),
+            (Box::new(|v: &mut Value| { v["materials"][0]["params"]["subsurfaceMethod"] = json!("gaussian"); }), UNSUPPORTED),
+            (Box::new(|v: &mut Value| { v["materials"][0]["params"]["subsurfaceWeight"] = json!(1.2); }), BAD_VALUE),
+            (Box::new(|v: &mut Value| { v["materials"][0]["params"]["subsurfaceRadius"] = json!([1.0, -0.1, 0.1]); }), BAD_VALUE),
+            (Box::new(|v: &mut Value| { v["materials"][0]["params"]["subsurfaceIor"] = json!(0.0); }), BAD_VALUE),
+            (Box::new(|v: &mut Value| { v["materials"][0]["params"]["subsurfaceAnisotropy"] = json!(1.1); }), BAD_VALUE),
+            (Box::new(|v: &mut Value| { v["materials"][0] = json!({ "name": "t", "closure": "translucent", "params": { "color": [1, 1, 1], "subsurfaceMethod": "burley" } }); }), UNSUPPORTED),
+            (Box::new(|v: &mut Value| { v["materials"][0] = json!({ "name": "t", "closure": "translucent", "params": { "color": [1, 1, 1], "thinWall": true } }); }), UNSUPPORTED),
+            (Box::new(|v: &mut Value| { v["materials"][0] = json!({ "name": "s", "closure": "subsurface_scattering", "params": { "color": [1, 1, 1], "subsurfaceWeight": 0.5 } }); }), UNSUPPORTED),
+            (Box::new(|v: &mut Value| { v["materials"][0] = json!({ "name": "s", "closure": "subsurface_scattering", "params": { "color": [1, 1, 1], "metallic": 0.5 } }); }), UNSUPPORTED),
+        ] {
+            let mut v = manifest();
+            edit(&mut v);
+            let e = parse_manifest(&v).unwrap_err();
+            assert_eq!(e.code, want_code, "{}", e.message);
+        }
+    }
+
+    /// 端到端真 GPU 渲染：薄板背光次表面透光（Random Walk / Skin / Burley / 独立 SSS）红通道强于蓝通道且显著高于全黑漫反射；
+    /// 薄壁次表面（Principled thinWall=true）与独立 Translucent 叶片背光均透出绿光，且 HWRT 与 SWRT 结果一致。
+    #[test]
+    fn n2b_subsurface_and_translucent_render_end_to_end() {
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+        };
+
+        // 闭合薄板：宽 2m × 高 2m × 厚 0.08m（z ∈ [-0.04, +0.04]），法线全部朝外
+        let box_geom = |hx: f32, hy: f32, hz: f32| {
+            let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+                ([0.0, 0.0, 1.0], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]),
+                ([0.0, 0.0, -1.0], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]),
+                ([1.0, 0.0, 0.0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]),
+                ([-1.0, 0.0, 0.0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]),
+                ([0.0, 1.0, 0.0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]),
+                ([0.0, -1.0, 0.0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]),
+            ];
+            let (mut pos, mut nor, mut uv, mut idx) = (vec![], vec![], vec![], vec![]);
+            for (n, verts) in faces {
+                let base = (pos.len() / 3) as u32;
+                for v in verts {
+                    pos.extend_from_slice(&v);
+                    nor.extend_from_slice(&n);
+                }
+                uv.extend_from_slice(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+                idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+            world::Geometry { positions: pos, normals: nor, uvs: uv, indices: idx, groups: vec![], colors: vec![] }
+        };
+        let quad_geom = |h: f32| world::Geometry {
+            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+            normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            groups: vec![],
+            colors: vec![],
+        };
+
+        let render_case = |g: &crate::gpu::Gpu, geom: world::Geometry, mat_color: [f32; 3], setup_mat: &dyn Fn(&mut scene::GpuMaterial)| -> [f32; 3] {
+            let mut w = world::World::default();
+            w.set_geometry(1, geom).unwrap();
+            w.set_material(1, desc::Material {
+                name: "sss_obj".into(),
+                color: mat_color,
+                opacity: 1.0,
+                metalness: 0.0,
+                roughness: 0.5,
+                emissive: [0.0; 3],
+                emissive_intensity: 0.0,
+                map: None,
+                normal_map: None,
+                normal_scale: None,
+                roughness_map: None,
+                metalness_map: None,
+                ao_map: None,
+                emissive_map: None,
+                specular_intensity: None,
+                clearcoat: None,
+                clearcoat_roughness: None,
+                transmission: None,
+                transmission_map: None,
+                ior: Some(1.4),
+                double_sided: true,
+                alpha_test: None,
+                transparent: false,
+                shader: None,
+                unlit: false,
+                vertex_colors: false,
+            });
+            w.set_object(1, "slab".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(1, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            // 仅在物体正后方 z = -1.2 放一盏强点光；相机在 z = +2.5 看向正面（无正面光源、黑背景）
+            w.set_object(2, "back_pt".into(), None, world::Kind::Light(desc::Light::Point { color: [1.0, 1.0, 1.0], cast_shadow: true, intensity: 400.0, radius: 0.05, range: 0.0, volumetric_scattering: 1.0, specular_scale: 1.0 }), true, false).unwrap();
+            w.set_transform(2, Vec3::new(0.0, 0.0, -1.2), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            let cam_m = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 2.5), Vec3::ZERO, Vec3::Y).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(3, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 25.0, near: 0.1, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(3, t, r, s).unwrap();
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: [0.0; 3], intensity: 0.0, sky_light_intensity: 0.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings {
+                name: "n2b-backlit".into(),
+                preset: "cinematic".into(),
+                overrides: Some(json!({ "native": { "maxBounces": 4, "fireflyClamp": 1e6, "energyCompensation": 1 } })),
+                width: 24,
+                height: 24,
+                time: 0.0,
+                camera: Some(3),
+            });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            let slot = sc.retained.materials[&1] as usize;
+            setup_mat(&mut sc.materials[slot]);
+            let prep = crate::prepare(g, &mut sc, &mut vec![]);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 32, false, &mut vec![]).unwrap();
+            let mut sum = [0.0f64; 3];
+            let mut n = 0usize;
+            for y in 8..16 {
+                for x in 8..16 {
+                    let p = f.color[y * 24 + x];
+                    for c in 0..3 {
+                        assert!(p[c].is_finite(), "输出非有限：{p:?}");
+                        sum[c] += p[c] as f64;
+                    }
+                    n += 1;
+                }
+            }
+            [0, 1, 2].map(|c| (sum[c] / n as f64) as f32)
+        };
+
+        // 1. 不透明对照：背光完全被薄板挡住（正面亮度和应为 0）
+        let opaque = render_case(&g, box_geom(1.0, 1.0, 0.04), [0.85, 0.85, 0.85], &|_| {});
+        assert!(opaque[0] < 1e-5 && opaque[1] < 1e-5 && opaque[2] < 1e-5, "不透明薄板不应漏背光：{opaque:?}");
+
+        // 2. Random Walk / Random Walk Skin / Burley / 独立 SSS：红半径 0.25m > 绿 0.06m > 蓝 0.02m -> 正面背光透红光
+        for (tag, method, standalone) in [
+            ("Principled RW", scene::MATERIAL_SSS_RANDOM_WALK, false),
+            ("Principled Skin", scene::MATERIAL_SSS_RANDOM_WALK_SKIN, false),
+            ("Principled Burley", scene::MATERIAL_SSS_BURLEY, false),
+            ("Standalone SSS", scene::MATERIAL_SSS_RANDOM_WALK, true),
+        ] {
+            let setup = |gm: &mut scene::GpuMaterial| {
+                gm.subsurface_weight = 1.0;
+                gm.subsurface_radius = [0.40, 0.16, 0.08];
+                gm.subsurface_ior = 1.4;
+                gm.subsurface_anisotropy = 0.25;
+                gm.flags |= scene::MATERIAL_FLAG_SUBSURFACE | scene::MATERIAL_FLAG_MULTISCATTER | (method << scene::MATERIAL_FLAG_SSS_METHOD_SHIFT);
+                if standalone {
+                    gm.flags = (gm.flags & !scene::MATERIAL_FLAG_CLASS_MASK) | (scene::MATERIAL_CLASS_SUBSURFACE << scene::MATERIAL_FLAG_CLASS_SHIFT);
+                }
+            };
+            let got = render_case(&g, box_geom(1.0, 1.0, 0.04), [0.9, 0.85, 0.8], &setup);
+            eprintln!("{tag} backlit slab RGB = {got:?}");
+            assert!(got[0] > 0.2, "{tag} 背光透射过暗：{got:?}");
+            assert!(got[0] > got[1] && got[1] > got[2] && got[0] > got[2] * 1.2, "{tag} 红>绿>蓝半径透射色散不对：{got:?}");
+        }
+
+        // 3. 薄壁次表面（Principled thinWall=true）与独立 Translucent 叶片：背光透出绿色
+        for (tag, standalone) in [("Principled ThinWall SSS", false), ("Standalone Translucent", true)] {
+            let setup = |gm: &mut scene::GpuMaterial| {
+                gm.subsurface_weight = 1.0;
+                gm.subsurface_anisotropy = 0.5;
+                gm.flags |= scene::MATERIAL_FLAG_SUBSURFACE | scene::MATERIAL_FLAG_THIN_WALLED | scene::MATERIAL_FLAG_MULTISCATTER;
+                if standalone {
+                    gm.flags = (gm.flags & !scene::MATERIAL_FLAG_CLASS_MASK) | (scene::MATERIAL_CLASS_SUBSURFACE << scene::MATERIAL_FLAG_CLASS_SHIFT);
+                }
+            };
+            let got = render_case(&g, quad_geom(1.0), [0.2, 0.85, 0.15], &setup);
+            eprintln!("{tag} backlit leaf RGB = {got:?}");
+            assert!(got[1] > 1.0 && got[1] > got[0] * 3.0 && got[1] > got[2] * 4.0, "{tag} 叶片背光绿通道不对：{got:?}");
         }
     }
 

@@ -58,6 +58,17 @@ pub fn hash_hp(mut i: u32) -> u32 {
     i ^ 0xe6fe3beb
 }
 
+/// sample.wgsl 的 `hash_hp_seeded_uint`（Cycles `util/hash.h:526-534`）。
+pub fn hash_hp_seeded_uint(i: u32, mut seed: u32) -> u32 {
+    seed ^= seed << 19;
+    hash_hp(i ^ seed)
+}
+
+/// sample.wgsl 的 `rng_scramble_offset`（Cycles `path_state_rng_scramble`，掩码 `0x7ffffffc` 保最高位 0 与 4 对齐）。
+pub fn rng_scramble_offset(offset: u32, seed: u32) -> u32 {
+    hash_hp_seeded_uint(offset, seed) & 0x7fff_fffc
+}
+
 pub fn sobol_owen(rev_index: u32, dim: usize, seed: u32) -> f32 {
     let mut r = 0;
     if dim == 0 {
@@ -224,6 +235,7 @@ var<private> P: Params;
     out[o + 12u] = state.rng_pixel;
     out[o + 13u] = rng_legacy(1u + i % 14u);
     out[o + 14u] = s;
+    out[o + 15u] = rng_scramble_offset(state.rng_offset, 0xdeadbeefu);
 }
 ";
         let src = format!("{}\n{}\nconst MASK: u32 = {}u;\nconst SEEDS = array<u32, 3>({}u, {}u, {}u);\n{stub}", include_str!("../shaders/sample.wgsl"), include_str!("../shaders/hash.wgsl"), crate::gpu::SOBOL_INDEX_MASK, seeds[0], seeds[1], seeds[2]);
@@ -251,7 +263,8 @@ var<private> P: Params;
             let pixel = rng_pixel(i * 13, i / 3, seeds[(i % 3) as usize]);
             let legacy = rng_legacy(offset, 1 + i % 14);
             let sub = rng_sub(rng_legacy(offset, 6) ^ 0x4000_0000, i);
-            assert_eq!((w[12], w[13], w[14]), (pixel, legacy, sub), "index {i}: the pixel seed, rng_legacy, rng_sub");
+            let scrambled = rng_scramble_offset(offset, 0xdeadbeef);
+            assert_eq!((w[12], w[13], w[14], w[15]), (pixel, legacy, sub, scrambled), "index {i}: the pixel seed, rng_legacy, rng_sub, rng_scramble_offset");
             // (path_rng_*: the offset plus Cycles' enumeration; the branched one: index * branches + branch, the points'
             // scramble seeded by the dimension alone.)
             let mut want = rng4(pixel, i, legacy).to_vec();
@@ -433,7 +446,28 @@ var<private> P: Params;
             v.extend((1..=TRACK_STEPS).flat_map(|stp| (0..MEDIA).map(move |k| rng_sub(rng_sub(rd, stp), k))));
             distinct(v, "D_MEDIA", bounce);
         }
-        eprintln!("编号 {} 个，阴影射线 {} 条，介质跟踪 {} 次", all.len(), ids.rays.len(), tracks.len());
+        // 三、次表面游走（subsurface_random_walk）经 `rng_scramble_offset(offset, 0xdeadbeef)` 派生：
+        // 最高位恒为 0（< 2^31，按构造不撞 rng_legacy 与 rng_sub），4 字节对齐，且弹射 0..64 内每步 256 步 × 5 维
+        // 既不撞主路径 Cycles 编号，也互不相撞。
+        let mut sss_all: Vec<(u32, &'static str, u32)> = ids.all.iter().filter(|(d, _, _)| *d < (1 << 31)).copied().collect();
+        for bounce in 0..BOUNCES {
+            let entry_offset = PRNG_BOUNCE_NUM * (bounce + 2);
+            let mut rw_offset = rng_scramble_offset(entry_offset, 0xdead_beef);
+            assert_eq!(rw_offset & 0x8000_0003, 0, "bounce {bounce}: rng_scramble_offset 破坏最高位 0 或 4 对齐: {rw_offset:#x}");
+            for _step in 0..256u32 {
+                rw_offset = rw_offset.wrapping_add(PRNG_BOUNCE_NUM) & 0x7fff_fffc;
+                for dim in 0..5u32 {
+                    let d = rw_offset.wrapping_add(dim) & 0x7fff_ffff;
+                    assert!(d < (1 << 31), "次表面维度编号 {d:#x} 越过 2^31");
+                    sss_all.push((d, "次表面游走(rng_scramble)", bounce));
+                }
+            }
+        }
+        sss_all.sort();
+        for w in sss_all.windows(2) {
+            assert!(w[0].0 != w[1].0, "次表面编号 {:#x} 撞了：第 {} 次弹射的 {} 与第 {} 次弹射的 {}", w[0].0, w[0].2, w[0].1, w[1].2, w[1].1);
+        }
+        eprintln!("编号 {} 个（含次表面 {} 个），阴影射线 {} 条，介质跟踪 {} 次", all.len(), sss_all.len(), ids.rays.len(), tracks.len());
     }
 
     /// Different dimension ids and seeds give different (uncorrelated) sequences.

@@ -1,7 +1,7 @@
 {
   "schema": "beiming.core.freeze/1",
   "name": "核心帧源路径追踪内核的四样内部结构",
-  "version": "1.2.12",
+  "version": "1.2.13",
   "frozen": "2026-12-02",
   "structures": [
     "材质记录",
@@ -25,6 +25,7 @@
     "FRESNEL_",
     "MATERIAL_FLAG_",
     "MATERIAL_CLASS_",
+    "MATERIAL_SSS_",
     "PATH_RAY_",
     "PRNG_",
     "D_",
@@ -38,12 +39,13 @@
     "F_MANY_LOCAL",
     "F_ANISOTROPIC",
     "F_TRANSMISSION",
+    "F_SUBSURFACE",
     "PATTERN_"
   ],
   "pinned": {
     "shaders/pathtrace.wgsl": {
       "structs": {
-        "Material": "ef0fa7408e35d454d0257e0ef3fa0c8b0d52f8908826e8a8103718021ce04e62",
+        "Material": "05da6c567b001e64d66ac78b49982d85ae23f78ac9af65eaea9db399ba4087e8",
         "KernelIntegrator": "2367e5f3cf51884191a931ed744238213fffc32e88235836bbb0c08fb95165fd",
         "KernelFilm": "809a1aac9bc0884be662ee7f1e7a61b423f4ffdb4f73b0b1d9d683d13d88f721",
         "KernelFilterTable": "42be0a2c684596eafd6ff4ef733c94b59d184d95276d670b54b003cb4b2b1487",
@@ -81,7 +83,15 @@
         "MATERIAL_FLAG_CYCLES_TRANSMISSION": "u32 = 1u << 3u",
         "MATERIAL_FLAG_THIN_WALLED": "u32 = 1u << 4u",
         "MATERIAL_CLASS_GLASS": "u32 = 4u",
-        "MATERIAL_CLASS_REFRACTION": "u32 = 5u"
+        "MATERIAL_CLASS_REFRACTION": "u32 = 5u",
+        "F_SUBSURFACE": "u32 = 4u",
+        "MATERIAL_FLAG_SUBSURFACE": "u32 = 1u << 5u",
+        "MATERIAL_FLAG_SSS_METHOD_SHIFT": "u32 = 12u",
+        "MATERIAL_FLAG_SSS_METHOD_MASK": "u32 = 0x3u << 12u",
+        "MATERIAL_SSS_RANDOM_WALK": "u32 = 0u",
+        "MATERIAL_SSS_BURLEY": "u32 = 1u",
+        "MATERIAL_SSS_RANDOM_WALK_SKIN": "u32 = 2u",
+        "MATERIAL_CLASS_SUBSURFACE": "u32 = 6u"
       },
       "functions": {
         "object_ext_at": "(object: u32) -> ObjectExt"
@@ -91,7 +101,7 @@
       "structs": {
         "Closure": "3dc086b2310c003ccc131f3685b8c5827851ca4b2890d7a97e562f0a5087f082",
         "ShadingPoint": "39c54b44697574647dfd7e908efdf020cf593bf6b4a30b9e29189dffae9b6089",
-        "ShaderInputs": "553d35d123e523cdcf028fe7f387fdf47acaf96d368c5995b8ba191d80d2860b"
+        "ShaderInputs": "72279c7f553352ff9563514a3009f5027a09bc9d49685b5598a088c9e9334862"
       },
       "constants": {
         "CLOSURE_NONE": "u32 = 0u",
@@ -108,7 +118,11 @@
         "SD_BACKFACING": "u32 = 1u",
         "CLOSURE_BSDF_MICROFACET_GGX_GLASS": "u32 = 5u",
         "CLOSURE_BSDF_MICROFACET_GGX_REFRACTION": "u32 = 6u",
-        "CLOSURE_BSDF_THIN_GLASS_TRANSMISSION": "u32 = 7u"
+        "CLOSURE_BSDF_THIN_GLASS_TRANSMISSION": "u32 = 7u",
+        "CLOSURE_BSDF_TRANSLUCENT": "u32 = 8u",
+        "CLOSURE_BSSRDF_BURLEY": "u32 = 9u",
+        "CLOSURE_BSSRDF_RANDOM_WALK": "u32 = 10u",
+        "CLOSURE_BSSRDF_RANDOM_WALK_SKIN": "u32 = 11u"
       },
       "functions": {
         "shader_setup_from_hit": "(sd: ptr<function, ShadingPoint>, o: vec3<f32>, d: vec3<f32>, h: Hit)",
@@ -220,7 +234,14 @@
         "PRNG_LIGHT_TERMINATE": "u32 = 2u",
         "PRNG_SURFACE_BSDF": "u32 = 3u",
         "PRNG_SURFACE_AO": "u32 = 4u",
-        "PRNG_SURFACE_BEVEL": "u32 = 5u"
+        "PRNG_SURFACE_BEVEL": "u32 = 5u",
+        "PRNG_SUBSURFACE_BSDF": "u32 = 0u",
+        "PRNG_SUBSURFACE_COLOR_CHANNEL": "u32 = 1u",
+        "PRNG_SUBSURFACE_SCATTER_DISTANCE": "u32 = 2u",
+        "PRNG_SUBSURFACE_GUIDE_STRATEGY": "u32 = 3u",
+        "PRNG_SUBSURFACE_GUIDE_DIRECTION": "u32 = 4u",
+        "PRNG_SUBSURFACE_DISK": "u32 = 0u",
+        "PRNG_SUBSURFACE_DISK_RESAMPLE": "u32 = 1u"
       },
       "functions": {
         "rng_legacy": "(slot: u32) -> u32",

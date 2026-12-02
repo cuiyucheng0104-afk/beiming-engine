@@ -454,6 +454,17 @@ const NEW = [
   'bsdf_microfacet_eval_ggx_constant', 'bsdf_microfacet_ggx_eval_constant', 'bsdf_microfacet_sample_ggx_constant', 'bsdf_microfacet_ggx_sample_constant',
   'bsdf_thin_glass_fresnel', 'bsdf_thin_glass_transmission_roughness',
   'bsdf_thin_glass_transmission_eval', 'bsdf_thin_glass_transmission_sample', 'bsdf_thin_glass_transmission_sample_singular',
+  // 次表面散射（Random Walk / Random Walk Skin / Christensen-Burley）与半透漫射（N2b）
+  'volume_color_transmittance', 'volume_sample_channel_pdf', 'volume_sample_channel',
+  'phase_henyey_greenstein', 'phase_henyey_greenstein_sample',
+  'bssrdf_dipole_compute_Rd', 'bssrdf_dipole_compute_alpha_prime',
+  'bssrdf_setup_radius_random_walk', 'bssrdf_setup_radius_burley', 'bssrdf_setup_radius_skin',
+  'bssrdf_burley_fitting', 'bssrdf_burley_eval', 'bssrdf_burley_pdf', 'bssrdf_burley_root_find', 'bssrdf_burley_sample',
+  'bssrdf_num_channels', 'bssrdf_sample', 'bssrdf_eval', 'bssrdf_pdf', 'subsurface_disk_eval',
+  'subsurface_random_walk_remap_chiang', 'subsurface_random_walk_remap_vdh',
+  'subsurface_random_walk_coefficients_vdh', 'subsurface_random_walk_coefficients_chiang',
+  'eval_phase_dwivedi', 'sample_phase_dwivedi', 'diffusion_length_dwivedi', 'direction_from_cosine',
+  'subsurface_random_walk_pdf', 'bsdf_translucent_eval', 'bsdf_translucent_sample',
 ];
 
 // 成像一路：像素滤波的滤波函数与建表（宿主一侧），查表与夹取（内核）
@@ -502,7 +513,7 @@ test('端到端：每个登记的函数 100 万组随机输入，WGSL 与 Cycles
   assert.equal(b.ok, a.ok);
 });
 
-test('端到端：故意把一个 WGSL 函数改错一项，报出是哪个函数、哪组输入、差多少', { timeout: 600_000 }, async t => {
+test('端到端：故意把一个 WGSL 函数改错一项，报出是哪个函数、哪组输入、差多少', { timeout: 900_000 }, async t => {
   const file = 'shaders/microfacet.wgsl';
   const src = await readFile(`${CORE}/${file}`, 'utf8');
   // 本项改的是 microfacet.wgsl 与 util.wgsl，只跑这两个文件登记的函数（不含 svm/area_light/imaging/宿主侧）
@@ -1736,4 +1747,280 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
       assert.equal(rp, 0, `${label}: refraction pdf 应为 0，实得 ${rp}`);
     }
   });
+});
+
+// ------------------------------------------------------------------------------------------------ 次表面散射与半透漫射（N2b）
+
+test('端到端：N2b 次表面散射/半透漫射的 WGSL 函数逐一故意改错一项，报出是哪个函数', { timeout: 900_000 }, async t => {
+  const sssFile = 'shaders/sss.wgsl', ssrc = await readFile(`${CORE}/${sssFile}`, 'utf8');
+  const N2B_SSS = FUNCTIONS.filter(f => f.file === sssFile).map(f => f.name);
+  assert.equal(N2B_SSS.length, 31);
+  for (const [from, to, expect, nIn, nOut] of [
+    ['return select(exp(-sigma * t), vec3f(1.0), sigma == vec3f(0.0));', 'return select(exp(-sigma * t * 1.05), vec3f(1.0), sigma == vec3f(0.0));',
+      ['volume_color_transmittance', 'subsurface_random_walk_pdf'], 4, 3],
+    ['return weights / sum_weights;', 'return vec3f(1.0 / 3.0);',
+      ['volume_sample_channel_pdf', 'volume_sample_channel'], 6, 3],
+    ['return (1.0 - sqr(g)) / (M_4PI_F * fac * safe_sqrtf(fac));', 'return (1.0 - sqr(g)) / (M_4PI_F * fac * safe_sqrtf(fac)) * 1.05;',
+      ['phase_henyey_greenstein', 'phase_henyey_greenstein_sample'], 2, 1],
+    ['return 0.5 * alpha_prime * (1.0 + exp(-fourthirdA * s)) * exp(-s);', 'return 0.52 * alpha_prime * (1.0 + exp(-fourthirdA * s)) * exp(-s);',
+      ['bssrdf_dipole_compute_Rd', 'bssrdf_dipole_compute_alpha_prime', 'bssrdf_setup_radius_skin'], 2, 1],
+    ['return radius * (0.25 * M_1_PI_F);', 'return radius;',
+      ['bssrdf_setup_radius_burley'], 7, 3],
+    ['return 1.9 - A + 3.5 * (A - 0.8) * (A - 0.8);', 'return 1.8 - A + 3.5 * (A - 0.8) * (A - 0.8);',
+      ['bssrdf_burley_fitting'], 1, 1],
+    ['return (exp_r_d + exp_r_3_d) / (4.0 * d);', 'return (exp_r_d + exp_r_3_d) / (4.1 * d);',
+      ['bssrdf_burley_eval', 'bssrdf_burley_pdf', 'bssrdf_eval', 'bssrdf_pdf'], 2, 1],
+    ['let f = 1.0 - 0.25 * exp_r - 0.75 * exp_r_3 - xi;', 'let f = 1.0 - 0.30 * exp_r - 0.70 * exp_r_3 - xi;',
+      ['bssrdf_burley_root_find', 'bssrdf_burley_sample', 'bssrdf_sample'], 1, 1],
+    ['let sigma_t = sigma_t_prime / (1.0 - g);', 'let sigma_t = sigma_t_prime;',
+      ['subsurface_random_walk_remap_chiang', 'subsurface_random_walk_coefficients_chiang'], 3, 2],
+    ['let s = 4.20863 * color - root + 4.09712;', 'let s = 4.25 * color - root + 4.09712;',
+      ['subsurface_random_walk_remap_vdh', 'subsurface_random_walk_coefficients_vdh'], 7, 6],
+    ['return 1.0 / ((v - cos_theta) * phase_log);', 'return 1.0 / ((v + cos_theta) * phase_log);',
+      ['eval_phase_dwivedi'], 3, 1],
+    ['return v - (v + 1.0) * exp(-rand * phase_log);', 'return v - (v + 1.0) * exp(-rand * phase_log * 0.95);',
+      ['sample_phase_dwivedi'], 3, 1],
+    ['return 1.0 / sqrt(max(1.0 - p, 0.0));', 'return 1.05 / sqrt(max(1.0 - p, 0.0));',
+      ['diffusion_length_dwivedi'], 1, 1],
+    ['let cosNO = max(-dot(N, wo), 0.0) * M_1_PI_F;', 'let cosNO = max(-dot(N, wo), 0.0) * M_1_PI_F * 1.05;',
+      ['bsdf_translucent_eval'], 6, 4],
+    ['let s = sample_cos_hemisphere(-N, rand);', 'let s = sample_cos_hemisphere(N, rand);',
+      ['bsdf_translucent_sample'], 8, 8],
+  ]) {
+    await breakOne(t, sssFile, ssrc, from, to, expect, nIn, nOut, N2B_SSS);
+  }
+});
+
+const SSS_CHI2_HELPERS = `
+fn chi2_hg_sample(u: vec3f, g: f32) -> vec4f {
+  let D = vec3f(0.0, 0.0, 1.0);
+  let s = phase_henyey_greenstein_sample(D, g, u.xy);
+  return vec4f(s.wo, 1.0);
+}
+fn chi2_hg_pdf(wo: vec3f, g: f32) -> f32 {
+  return phase_henyey_greenstein(wo.z, g);
+}
+fn chi2_translucent_sample(u: vec3f) -> vec4f {
+  let N = vec3f(0.0, 0.0, 1.0);
+  let s = bsdf_translucent_sample(N, N, u.xy);
+  return vec4f(s.wo, f32(s.pdf > 0.0));
+}
+fn chi2_translucent_pdf(wo: vec3f) -> f32 {
+  return bsdf_translucent_eval(vec3f(0.0, 0.0, 1.0), wo).pdf;
+}
+fn chi2_translucent_tilt_sample(u: vec3f) -> vec4f {
+  let N = normalize(vec3f(0.35, 0.0, 0.9367497));
+  let Ng = vec3f(0.0, 0.0, 1.0);
+  let s = bsdf_translucent_sample(N, Ng, u.xy);
+  return vec4f(s.wo, f32(s.pdf > 0.0));
+}
+fn chi2_translucent_tilt_pdf(wo: vec3f) -> f32 {
+  let N = normalize(vec3f(0.35, 0.0, 0.9367497));
+  let Ng = vec3f(0.0, 0.0, 1.0);
+  if (dot(Ng, wo) >= 0.0) { return 0.0; }
+  return bsdf_translucent_eval(N, wo).pdf;
+}
+fn chi2_translucent_tilt_pdf_noclip(wo: vec3f) -> f32 {
+  let N = normalize(vec3f(0.35, 0.0, 0.9367497));
+  return bsdf_translucent_eval(N, wo).pdf;
+}
+`;
+
+test('端到端统计检验（N2b）：HG 全 4π 球面 χ²、Translucent 下半球与 N!=Ng χ² 及白炉反照率 = 1、生产边界端点、Dwivedi/Burley 1D 分布与入口散射几何不变量', { timeout: 600_000 }, async t => {
+  // 1. 全 4π 球面 HG χ² + Translucent 下半球（N=Ng 与 N!=Ng）χ²（含故意错参数反例）
+  const hgCases = [0.0, 0.6, -0.5, 0.9, -0.9];
+  const pairs = hgCases.length + 2;
+  const level = 1 - (1 - 0.01) ** (1 / pairs);
+  const dirCases = [
+    ...hgCases.flatMap(g => [
+      { name: `HG g=${g}`, sample: `chi2_hg_sample(u, ${g})`, pdf: `chi2_hg_pdf(wo, ${g})` },
+      { name: `反例（错 g）HG g=${g}`, bad: true, sample: `chi2_hg_sample(u, ${g})`, pdf: `chi2_hg_pdf(wo, ${g > 0 ? g - 0.15 : g + 0.15})` },
+    ]),
+    { name: 'Translucent 下半球 (N=Ng)', sample: 'chi2_translucent_sample(u)', pdf: 'chi2_translucent_pdf(wo)' },
+    { name: '反例（错用正半球）Translucent', bad: true, sample: 'chi2_translucent_sample(u)', pdf: 'bsdf_diffuse_eval(vec3f(0.0, 0.0, 1.0), wo).pdf' },
+    { name: 'Translucent 倾斜法线 (N!=Ng)', sample: 'chi2_translucent_tilt_sample(u)', pdf: 'chi2_translucent_tilt_pdf(wo)' },
+    { name: '反例（漏几何法线裁剪）Translucent N!=Ng', bad: true, sample: 'chi2_translucent_tilt_sample(u)', pdf: 'chi2_translucent_tilt_pdf_noclip(wo)' },
+  ];
+  const dr = await gpuOnly(t, () => directionChi2({ source: shaderSource() + SSS_CHI2_HELPERS, cases: dirCases, n: 1_000_000, seed: 1 }));
+  if (!dr) return;
+  for (const c of dr) {
+    t.diagnostic(`${c.name}: χ²=${c.chi2.toFixed(1)} dof=${c.dof} p=${c.p.toExponential(3)} invalid=${c.invalid} lost=${c.lost.observed}/${c.lost.expected.toFixed(1)}`);
+    assert.equal(c.invalid, 0, `${c.name} 出现非法方向样本：invalid=${c.invalid}`);
+    if (c.bad) assert.ok(c.p < level, `${c.name} 应当不过，p=${c.p}`);
+    else assert.ok(c.p >= level, `${c.name} 不过：p=${c.p} < ${level}`);
+  }
+  const tiltCase = dr.find(c => c.name === 'Translucent 倾斜法线 (N!=Ng)');
+  assert.ok(tiltCase.lost.observed > 1000, `Translucent N!=Ng 应实际触发几何法线半空间拒绝：lost=${tiltCase.lost.observed}`);
+
+  // 2. Translucent 白炉反照率积分 = 1；Burley root_find 反演残差 <= 2e-6；Dwivedi & Burley 1D χ²（分箱前显式拒绝非有限/越界）；subsurface_entry_bounce_dir 几何不变量 + 生产边界端点
+  const N1D = 200_000;
+  const statsWgsl = `${shaderSource()}
+${LUT_PRELUDE}
+@group(0) @binding(0) var<storage, read> fin: array<f32>;
+@group(0) @binding(1) var<storage, read_write> fout: array<f32>;
+@compute @workgroup_size(64)
+fn fncheck_main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+  let k = gid.y * nwg.x * 64u + gid.x;
+  let n = arrayLength(&fin) / 2u;
+  if (k >= n) { return; }
+  let u0 = fin[k * 2u];
+  let u1 = fin[k * 2u + 1u];
+  // 0: Burley root_find 反演残差 |CDF(root(xi)) - xi|
+  let xi = u0 * BURLEY_TRUNCATE_CDF;
+  let root = bssrdf_burley_root_find(xi);
+  let e3 = exp(-root / 3.0);
+  let cdf_val = 1.0 - 0.25 * (e3 * e3 * e3) - 0.75 * e3;
+  // 1: Burley 采样 r（d = 0.5）
+  let bs = bssrdf_burley_sample(0.5, u0);
+  // 2: Dwivedi 采样 cos_theta（alpha = 0.85）
+  let v = diffusion_length_dwivedi(0.85);
+  let pl = log((v + 1.0) / (v - 1.0));
+  let dw_cos = sample_phase_dwivedi(v, pl, u0);
+  // 3..6: subsurface_entry_bounce_dir（普通 Random Walk 与 Skin：单位长、dot(N,wo)<0、Skin 50/50 漫射入口统计）
+  let N = vec3f(0.0, 0.0, 1.0);
+  let wi = normalize(vec3f(0.6, 0.0, 0.8));
+  let rw_e = subsurface_entry_bounce_dir(N, wi, 0.25, 1.4, false, vec2f(u0, u1));
+  let sk_e = subsurface_entry_bounce_dir(N, wi, 1.0, 1.4, true, vec2f(u0, u1));
+  // 8: Translucent 白炉反照率（下半球均匀采样 2π * eval，与重要采样 eval/pdf 一致）
+  let wo_unif = spherical_cos_to_direction(-u0, M_2PI_F * u1);
+  let tr_ev = bsdf_translucent_eval(N, wo_unif);
+  let tr_sm = bsdf_translucent_sample(N, N, vec2f(u0, u1));
+  let o = k * 10u;
+  fout[o] = abs(cdf_val - xi);
+  fout[o + 1u] = bs.r;
+  fout[o + 2u] = dw_cos;
+  fout[o + 3u] = length(rw_e.xyz);
+  fout[o + 4u] = dot(N, rw_e.xyz);
+  fout[o + 5u] = length(sk_e.xyz);
+  fout[o + 6u] = dot(N, sk_e.xyz);
+  fout[o + 7u] = sk_e.x;
+  fout[o + 8u] = M_2PI_F * tr_ev.eval.x;
+  fout[o + 9u] = select(-1.0, tr_sm.eval.x / tr_sm.pdf, tr_sm.pdf > 0.0 && dot(N, tr_sm.wo) < 0.0);
+}`;
+  // 生产边界端点核验：擦边（cos_NI=1e-4 / 背面）、零半径、零反照率、各向异性端点（g=±0.99 / ±0.9）
+  const edgeWgsl = `${shaderSource()}
+${LUT_PRELUDE}
+@group(0) @binding(0) var<storage, read> fin: array<f32>;
+@group(0) @binding(1) var<storage, read_write> fout: array<f32>;
+@compute @workgroup_size(64)
+fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
+  let k = gid.x;
+  let n = arrayLength(&fin) / 2u;
+  if (k >= n) { return; }
+  let u0 = fin[k * 2u];
+  let u1 = fin[k * 2u + 1u];
+  let N = vec3f(0.0, 0.0, 1.0);
+  // 0..3: 擦边入射（cos_NI = 1e-4）与背面入射（cos_NI = -0.2）
+  let wi_graze = normalize(vec3f(sqrt(1.0 - 1e-8), 0.0, 1e-4));
+  let g_rw = subsurface_entry_bounce_dir(N, wi_graze, 0.25, 1.4, false, vec2f(u0, u1));
+  let g_sk = subsurface_entry_bounce_dir(N, wi_graze, 1.0, 1.4, true, vec2f(u0, u1));
+  let back_rw = subsurface_entry_bounce_dir(N, vec3f(0.0, 0.0, -0.2), 0.25, 1.4, false, vec2f(u0, u1));
+  // 4..7: 零半径与零反照率（Burley / Dipole / VdH / Chiang / Channel PDF）
+  let b_zero = bssrdf_burley_sample(0.0, u0);
+  let b_pdf0 = bssrdf_burley_pdf(0.0, 0.1);
+  let r_zero = bssrdf_setup_radius(vec3f(0.0), vec3f(0.0), 1.4, 2u);
+  let c_vdh0 = subsurface_random_walk_coefficients(vec3f(0.0), vec3f(0.0), 0.99, true, vec3f(1.0));
+  let c_chi0 = subsurface_random_walk_coefficients(vec3f(0.0), vec3f(0.0), 0.9, false, vec3f(1.0));
+  let ch_pdf0 = volume_sample_channel_pdf(vec3f(0.0), vec3f(1.0));
+  // 8..11: 各向异性端点（HG g=±0.99，VdH g=-0.99/+0.99，Chiang g=0.0/+0.9）
+  let hg_pos = phase_henyey_greenstein_sample(N, 0.99, vec2f(u0, u1));
+  let hg_neg = phase_henyey_greenstein_sample(N, -0.99, vec2f(u0, u1));
+  let vdh_neg = subsurface_random_walk_coefficients(vec3f(0.7, 0.4, 0.2), vec3f(0.1), -0.99, true, vec3f(1.0));
+  let chi_hi = subsurface_random_walk_coefficients(vec3f(0.7, 0.4, 0.2), vec3f(0.1), 0.9, false, vec3f(1.0));
+  let o = k * 14u;
+  fout[o] = g_rw.w;
+  fout[o + 1u] = length(g_rw.xyz);
+  fout[o + 2u] = g_sk.w;
+  fout[o + 3u] = back_rw.w;
+  fout[o + 4u] = b_zero.r + b_zero.h + b_pdf0 + r_zero.x + r_zero.y + r_zero.z;
+  fout[o + 5u] = c_vdh0.throughput.x + c_chi0.throughput.x;
+  fout[o + 6u] = c_vdh0.sigma_t.x + c_chi0.sigma_t.x;
+  fout[o + 7u] = ch_pdf0.x + ch_pdf0.y + ch_pdf0.z;
+  fout[o + 8u] = length(hg_pos.wo);
+  fout[o + 9u] = hg_pos.pdf;
+  fout[o + 10u] = length(hg_neg.wo);
+  fout[o + 11u] = hg_neg.pdf;
+  fout[o + 12u] = vdh_neg.alpha.x + vdh_neg.sigma_t.x;
+  fout[o + 13u] = chi_hi.alpha.x + chi_hi.sigma_t.x;
+}`;
+  // 确定性伪随机 [0,1)^2
+  const inp = new Float32Array(N1D * 2);
+  let st = 0x12345678;
+  const rnd = () => { st = (Math.imul(st, 1664525) + 1013904223) >>> 0; return (st + 0.5) / 4294967296; };
+  for (let i = 0; i < N1D * 2; i++) inp[i] = rnd();
+  const NEDGE = 4096;
+  const edgeInp = inp.subarray(0, NEDGE * 2);
+  const sr = await gpuOnly(t, () => runGpu([
+    { name: 'n2b_stats', code: statsWgsl, input: inp, n: N1D, nOut: 10 },
+    { name: 'n2b_edges', code: edgeWgsl, input: edgeInp, n: NEDGE, nOut: 14 },
+  ]));
+  if (!sr) return;
+  const out = sr.outputs[0];
+  let maxCdfRes = 0, skinNegX = 0, rwLenErr = 0, skLenErr = 0, trFurnaceSum = 0, trRatioErr = 0;
+  const BINS = 40;
+  const burleyObs = new Float64Array(BINS), burleyExp = new Float64Array(BINS);
+  const dwObs = new Float64Array(BINS), dwExp = new Float64Array(BINS);
+  const d = 0.5, rMax = 16 * d;
+  const burleyCdf = r => (1 - 0.25 * Math.exp(-r / d) - 0.75 * Math.exp(-r / (3 * d))) / 0.9963790093708328;
+  const v = 1 / Math.sqrt(1 - 0.85 ** (2.44294 - 0.0215813 * 0.85 + 0.578637 / 0.85));
+  const pl = Math.log((v + 1) / (v - 1));
+  const dwCdf = c => Math.log((v + 1) / (v - c)) / pl;
+  for (let b = 0; b < BINS; b++) {
+    burleyExp[b] = N1D * (burleyCdf((b + 1) * rMax / BINS) - burleyCdf(b * rMax / BINS));
+    const c0 = -1 + 2 * b / BINS, c1 = -1 + 2 * (b + 1) / BINS;
+    dwExp[b] = N1D * (dwCdf(c1) - dwCdf(c0));
+  }
+  for (let k = 0; k < N1D; k++) {
+    const base = k * 10;
+    for (let j = 0; j < 10; j++) {
+      assert.ok(Number.isFinite(out[base + j]), `n2b_stats 样本 ${k} 第 ${j} 项非有限：${out[base + j]}`);
+    }
+    const res = out[base], r = out[base + 1], dwc = out[base + 2];
+    const rwL = out[base + 3], rwZ = out[base + 4], skL = out[base + 5], skZ = out[base + 6], skX = out[base + 7];
+    const trF = out[base + 8], trR = out[base + 9];
+    assert.ok(r >= 0 && r <= rMax, `Burley 采样 r 越界 [0, ${rMax}]：r=${r}`);
+    assert.ok(dwc >= -1 && dwc <= 1, `Dwivedi 采样 cos_theta 越界 [-1, 1]：dwc=${dwc}`);
+    if (res > maxCdfRes) maxCdfRes = res;
+    rwLenErr = Math.max(rwLenErr, Math.abs(rwL - 1));
+    skLenErr = Math.max(skLenErr, Math.abs(skL - 1));
+    assert.ok(rwZ < 0 && skZ < 0, `入口散射方向必须指向介质内部：rwZ=${rwZ} skZ=${skZ}`);
+    if (skX < 0) skinNegX++;
+    trFurnaceSum += trF;
+    trRatioErr = Math.max(trRatioErr, Math.abs(trR - 1));
+    const bb = r === rMax ? BINS - 1 : Math.floor((r / rMax) * BINS);
+    burleyObs[bb]++;
+    const db = dwc === 1 ? BINS - 1 : Math.floor(((dwc + 1) * 0.5) * BINS);
+    dwObs[db]++;
+  }
+  const edgeOut = sr.outputs[1];
+  for (let k = 0; k < NEDGE; k++) {
+    const b = k * 14;
+    for (let j = 0; j < 14; j++) {
+      assert.ok(Number.isFinite(edgeOut[b + j]), `n2b_edges 样本 ${k} 第 ${j} 项非有限：${edgeOut[b + j]}`);
+    }
+    assert.equal(edgeOut[b], 1, `擦边 RW 入口应有效：w=${edgeOut[b]}`);
+    assert.ok(Math.abs(edgeOut[b + 1] - 1) < 1e-4, `擦边 RW 入口未归一化：len=${edgeOut[b + 1]}`);
+    assert.equal(edgeOut[b + 2], 1, `擦边 Skin 入口应有效：w=${edgeOut[b + 2]}`);
+    assert.equal(edgeOut[b + 3], 0, `背面 RW 入口应安全返回 w=0：w=${edgeOut[b + 3]}`);
+    assert.equal(edgeOut[b + 4], 0, `零半径 Burley/Dipole 应全为 0：${edgeOut[b + 4]}`);
+    assert.equal(edgeOut[b + 5], 0, `零反照率 VdH/Chiang throughput 应为 0：${edgeOut[b + 5]}`);
+    assert.ok(edgeOut[b + 6] > 0, `零半径 sigma_t 应有限且为正：${edgeOut[b + 6]}`);
+    assert.ok(Math.abs(edgeOut[b + 7] - 1) < 1e-5, `零反照率通道 PDF 应均匀归一：sum=${edgeOut[b + 7]}`);
+    assert.ok(Math.abs(edgeOut[b + 8] - 1) < 1e-4 && edgeOut[b + 9] > 0, `HG g=+0.99 异常：len=${edgeOut[b + 8]} pdf=${edgeOut[b + 9]}`);
+    assert.ok(Math.abs(edgeOut[b + 10] - 1) < 1e-4 && edgeOut[b + 11] > 0, `HG g=-0.99 异常：len=${edgeOut[b + 10]} pdf=${edgeOut[b + 11]}`);
+    assert.ok(edgeOut[b + 12] > 0 && edgeOut[b + 13] > 0, `各向异性端点系数异常：vdh=${edgeOut[b + 12]} chi=${edgeOut[b + 13]}`);
+  }
+  const bChi = chi2Test(burleyObs, burleyExp);
+  const dChi = chi2Test(dwObs, dwExp);
+  const skinNegFrac = skinNegX / N1D;
+  const trAlbedo = trFurnaceSum / N1D;
+  t.diagnostic(`Translucent 白炉反照率=${trAlbedo.toFixed(5)} ratioMaxErr=${trRatioErr.toExponential(2)} | Burley root_find maxRes=${maxCdfRes.toExponential(2)} | Burley 1D χ² p=${bChi.p.toExponential(2)} | Dwivedi 1D χ² p=${dChi.p.toExponential(2)} | rwLenErr=${rwLenErr.toExponential(2)} skLenErr=${skLenErr.toExponential(2)} skinNegX=${skinNegFrac.toFixed(4)} | edges=${NEDGE} OK`);
+  assert.ok(Math.abs(trAlbedo - 1) < 5e-3, `Translucent 白炉反照率偏离 1：${trAlbedo}`);
+  assert.ok(trRatioErr < 1e-5, `Translucent 重要采样 eval/pdf 偏离 1：${trRatioErr}`);
+  assert.ok(maxCdfRes < 2e-6, `Burley root_find 反演残差超 2e-6：${maxCdfRes}`);
+  assert.ok(bChi.p >= 1e-3, `Burley 1D χ² 不过：p=${bChi.p}`);
+  assert.ok(dChi.p >= 1e-3, `Dwivedi 1D χ² 不过：p=${dChi.p}`);
+  assert.ok(rwLenErr < 1e-5 && skLenErr < 1e-5, `入口散射方向未归一化：rw=${rwLenErr} sk=${skLenErr}`);
+  // Random Walk Skin 有 50% 漫射入口（对称，skX<0 占 50%）+ 50% 折射入口（wi.x=+0.6 -> 折射偏向 -X），总计 skX<0 显著高于 0.5 且低于 0.95
+  assert.ok(skinNegFrac > 0.65 && skinNegFrac < 0.95, `Skin 50/50 漫射+折射入口分布异常：skinNegX=${skinNegFrac}`);
 });

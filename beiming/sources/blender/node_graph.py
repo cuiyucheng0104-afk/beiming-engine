@@ -13,12 +13,18 @@ CAPS_PATH = Path(__file__).resolve().parent.parent / 'core' / 'node-caps.json'
 # Principled 的输入 → 契约里节点图能接的参数
 PRINCIPLED = {'Base Color': 'baseColor', 'Metallic': 'metallic', 'Roughness': 'roughness', 'Normal': 'normal',
               'IOR': 'ior', 'Transmission Weight': 'transmissionWeight', 'Specular Tint': 'specularTint',
+              'Subsurface Weight': 'subsurfaceWeight', 'Subsurface Radius': 'subsurfaceRadius',
+              'Subsurface Scale': 'subsurfaceScale', 'Subsurface IOR': 'subsurfaceIor',
+              'Subsurface Anisotropy': 'subsurfaceAnisotropy',
               'Specular IOR Level': 'specularIorLevel', 'Anisotropic': 'anisotropic',
               'Anisotropic Rotation': 'anisotropicRotation', 'Tangent': 'tangent',
               'Emission Color': 'emissionColor', 'Emission Strength': 'emissionStrength'}
-# 独立 Glass / Refraction BSDF 的输入 → 契约里节点图能接的参数
+# 独立 Glass / Refraction / Subsurface Scattering / Translucent 闭包的输入 → 契约里节点图能接的参数
 GLASS = {'Color': 'color', 'Roughness': 'roughness', 'IOR': 'ior', 'Normal': 'normal'}
 REFRACTION = {'Color': 'color', 'Roughness': 'roughness', 'IOR': 'ior', 'Normal': 'normal'}
+SUBSURFACE = {'Color': 'color', 'Radius': 'subsurfaceRadius', 'Scale': 'subsurfaceScale', 'IOR': 'subsurfaceIor',
+              'Roughness': 'roughness', 'Anisotropy': 'subsurfaceAnisotropy', 'Normal': 'normal'}
+TRANSLUCENT = {'Color': 'color', 'Normal': 'normal'}
 # Cycles PrincipledBsdfNode::has_nonzero_weight（scene/shader_nodes.cpp:2798、kernel/svm/types.h:576 CLOSURE_WEIGHT_CUTOFF）：
 # 各向异性常数 >= float32(1e-5) 或接了线才起作用；严格小于它时 Cycles 断开 Anisotropic、Anisotropic Rotation、Tangent
 ANISOTROPIC_CUTOFF = struct.unpack('<f', struct.pack('<f', 1e-5))[0]
@@ -436,9 +442,13 @@ def build_graph(material, shader, caps, scales=(1.0,), texspaces=(((0.0, 0.0, 0.
     graph_outputs, params = {}, {}
     enabled_sockets = {s.identifier: s for s in shader.inputs if getattr(s, 'enabled', True)}
 
-    if closure in ('glass', 'refraction'):
-        sock_map = GLASS if closure == 'glass' else REFRACTION
-        label_prefix = 'Glass' if closure == 'glass' else 'Refraction'
+    if closure in ('glass', 'refraction', 'subsurface_scattering', 'translucent'):
+        sock_map, label_prefix = {
+            'glass': (GLASS, 'Glass'),
+            'refraction': (REFRACTION, 'Refraction'),
+            'subsurface_scattering': (SUBSURFACE, 'Subsurface Scattering'),
+            'translucent': (TRANSLUCENT, 'Translucent'),
+        }[closure]
         for socket in shader.inputs:
             if not getattr(socket, 'enabled', True):
                 continue
@@ -487,23 +497,49 @@ def build_graph(material, shader, caps, scales=(1.0,), texspaces=(((0.0, 0.0, 0.
             if val >= ANISOTROPIC_CUTOFF:
                 aniso_active, aniso_source = True, ('const', val, 'float')
 
+    # 次表面散射是否起作用：Subsurface Weight 接线（且非折叠成 <= 0）或常数 > 0
+    sss_sock = enabled_sockets.get('Subsurface Weight')
+    sss_active, sss_source = False, None
+    if sss_sock is not None:
+        if sss_sock.is_linked:
+            got = source(sss_sock, (), keep=True)
+            if got is DANGLING:
+                val = float(_constant(sss_sock))
+                if val > 0.0:
+                    sss_active, sss_source = True, ('const', val, 'float')
+            else:
+                got = at(got, caps['outputs']['subsurfaceWeight']['type'])
+                refuse_core(got)
+                if got[0] == 'link' or got[1] > 0.0:
+                    sss_active, sss_source = True, got
+        else:
+            val = float(_constant(sss_sock))
+            if val > 0.0:
+                sss_active, sss_source = True, ('const', val, 'float')
+
+    def _same_float(val, default):
+        return val == default or val == _f32(default)
+
+    def _same_vec3(val, default):
+        return all(_same_float(a, b) for a, b in zip(val, default))
+
     def resolve_optional_float(socket, key, default):
         if socket.is_linked:
             got = source(socket, (), keep=True)
             if got is DANGLING:
                 val = float(_constant(socket))
-                if val != default:
+                if not _same_float(val, default):
                     params[key] = val
                 return
             got = at(got, caps['outputs'][key]['type'])
             refuse_core(got)
             if got[0] == 'link':
                 graph_outputs[key] = got[1]
-            elif got[1] != default:
+            elif not _same_float(got[1], default):
                 params[key] = got[1]
         else:
             val = float(_constant(socket))
-            if val != default:
+            if not _same_float(val, default):
                 params[key] = val
 
     def resolve_optional_rgb(socket, key, default):
@@ -511,18 +547,18 @@ def build_graph(material, shader, caps, scales=(1.0,), texspaces=(((0.0, 0.0, 0.
             got = source(socket, (), keep=True)
             if got is DANGLING:
                 val = _constant(socket)[:3]
-                if val != default:
+                if not _same_vec3(val, default):
                     params[key] = val
                 return
             got = at(got, caps['outputs'][key]['type'])
             refuse_core(got)
             if got[0] == 'link':
                 graph_outputs[key] = got[1]
-            elif got[1][:3] != default:
+            elif not _same_vec3(got[1][:3], default):
                 params[key] = got[1][:3]
         else:
             val = _constant(socket)[:3]
-            if val != default:
+            if not _same_vec3(val, default):
                 params[key] = val
 
     def default_tangent():
@@ -564,6 +600,23 @@ def build_graph(material, shader, caps, scales=(1.0,), texspaces=(((0.0, 0.0, 0.
             continue
         if ident == 'Specular Tint':
             resolve_optional_rgb(socket, 'specularTint', [1.0, 1.0, 1.0])
+            continue
+        if ident in ('Subsurface Weight', 'Subsurface Radius', 'Subsurface Scale', 'Subsurface IOR', 'Subsurface Anisotropy'):
+            if not sss_active:
+                continue
+            if ident == 'Subsurface Weight':
+                if sss_source[0] == 'link':
+                    graph_outputs['subsurfaceWeight'] = sss_source[1]
+                else:
+                    params['subsurfaceWeight'] = sss_source[1]
+            elif ident == 'Subsurface Radius':
+                resolve_optional_rgb(socket, 'subsurfaceRadius', [1.0, 0.2, 0.1])
+            elif ident == 'Subsurface Scale':
+                resolve_optional_float(socket, 'subsurfaceScale', 0.005)
+            elif ident == 'Subsurface IOR':
+                resolve_optional_float(socket, 'subsurfaceIor', 1.4)
+            else:
+                resolve_optional_float(socket, 'subsurfaceAnisotropy', 0.0)
             continue
         if ident == 'Thin Wall':
             continue
