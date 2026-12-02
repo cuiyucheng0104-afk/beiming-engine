@@ -270,6 +270,9 @@ export function validateStudioOptions({ only = 'all', frames = 25, size = [640, 
   if (!Array.isArray(converged) || converged.length !== 2) throw usage('--converged 写法为 <总采样>,<份数>');
   checkIntRange('--converged 总采样', converged[0], STUDIO_LIMITS.convergedSamples);
   checkIntRange('--converged 份数', converged[1], STUDIO_LIMITS.convergedParts);
+  if (converged[0] < converged[1]) {
+    throw usage(`--converged 总采样（${converged[0]}）不能小于份数（${converged[1]}）`);
+  }
   return { only, frames, size: [size[0], size[1]], samples, seeds, converged: [converged[0], converged[1]], force };
 }
 
@@ -302,7 +305,7 @@ export function studioL5Jobs({ size = [640, 360], samples = 1024, seeds = 16, co
   };
 }
 
-/** 写出场景包与第 5 级作业表到 root，返回各包目录与内容摘要；先校验全部参数与目标占用，暂存完整后再替换 */
+/** 写出场景包与第 5 级作业表到 root，返回各包目录与内容摘要；先校验全部参数、加目录发布锁并暂存完整后再替换 */
 export function writeStudioPacks(root, options = {}) {
   if (typeof root !== 'string' || !root.trim()) throw usage('缺有效输出目录');
   const { only, frames, size, samples, seeds, converged, force } = validateStudioOptions(options);
@@ -317,8 +320,7 @@ export function writeStudioPacks(root, options = {}) {
   const packsRoot = path.join(root, 'scene-packs');
   const rootExisted = existsPath(root);
   if (rootExisted && !fs.statSync(root).isDirectory()) throw new Error(`输出路径不是目录：${root}`);
-  const packsExisted = existsPath(packsRoot);
-  if (packsExisted && !fs.statSync(packsRoot).isDirectory()) throw new Error(`场景包父路径不是目录：${packsRoot}`);
+  if (existsPath(packsRoot) && !fs.statSync(packsRoot).isDirectory()) throw new Error(`场景包父路径不是目录：${packsRoot}`);
 
   const stillDir = path.join(packsRoot, 'studio-still');
   const motionDir = path.join(packsRoot, 'studio-motion');
@@ -327,16 +329,38 @@ export function writeStudioPacks(root, options = {}) {
     ...(wantStill ? [stillDir, jobsFile] : []),
     ...(wantMotion ? [motionDir] : []),
   ];
-  const existing = targets.filter(existsPath);
-  if (!force && existing.length) {
-    throw Object.assign(new Error(`目标已存在，拒绝覆盖（如需覆盖请传 --force）：${existing.join('、')}`), { code: 'EEXIST' });
+  const preExisting = targets.filter(existsPath);
+  if (!force && preExisting.length) {
+    throw Object.assign(new Error(`目标已存在，拒绝覆盖（如需覆盖请传 --force）：${preExisting.join('、')}`), { code: 'EEXIST' });
   }
 
   if (!rootExisted) fs.mkdirSync(root, { recursive: true });
-  const stageDir = fs.mkdtempSync(path.join(root, '.refpack-studio-stage-'));
-  const backupDir = path.join(stageDir, '.backup');
+  const lockPath = path.join(root, '.refpack-studio.lock');
+  let lockFd = null;
+  let stageDir = null;
+  let backupDir = null;
+  let preserveBackup = false;
+  let packsExisted = false;
   let committed = false;
   try {
+    try {
+      lockFd = fs.openSync(lockPath, 'wx');
+    } catch (e) {
+      if (e.code === 'EEXIST') {
+        throw Object.assign(new Error(`输出目录正在被其他进程写入或存在未释放锁文件：${lockPath}`), { code: 'EEXIST', lockPath });
+      }
+      throw e;
+    }
+
+    // 持锁后再次核对父路径与目标占用，串行化检查与提交
+    packsExisted = existsPath(packsRoot);
+    if (packsExisted && !fs.statSync(packsRoot).isDirectory()) throw new Error(`场景包父路径不是目录：${packsRoot}`);
+    const existing = targets.filter(existsPath);
+    if (!force && existing.length) {
+      throw Object.assign(new Error(`目标已存在，拒绝覆盖（如需覆盖请传 --force）：${existing.join('、')}`), { code: 'EEXIST' });
+    }
+
+    stageDir = fs.mkdtempSync(path.join(root, '.refpack-studio-stage-'));
     const out = {};
     const plan = [];
     if (wantStill) {
@@ -346,23 +370,34 @@ export function writeStudioPacks(root, options = {}) {
       fs.writeFileSync(stagedJobs, jobsText);
       out.still = { dir: stillDir, id: 'pack:studio-still@1', contentSha256: packDigest(stagedStill) };
       out.jobsFile = jobsFile;
-      plan.push({ staged: stagedStill, target: stillDir, backupName: 'studio-still' });
-      plan.push({ staged: stagedJobs, target: jobsFile, backupName: 'l5-jobs.json' });
+      plan.push({ staged: stagedStill, target: stillDir, backupName: 'studio-still', kind: 'dir' });
+      plan.push({ staged: stagedJobs, target: jobsFile, backupName: 'l5-jobs.json', kind: 'file', text: jobsText });
     }
     if (wantMotion) {
       const stagedMotion = path.join(stageDir, 'studio-motion');
       writePack(stagedMotion, motionSpec);
       out.motion = { dir: motionDir, id: 'pack:studio-motion@1', contentSha256: packDigest(stagedMotion) };
-      plan.push({ staged: stagedMotion, target: motionDir, backupName: 'studio-motion' });
+      plan.push({ staged: stagedMotion, target: motionDir, backupName: 'studio-motion', kind: 'dir' });
     }
 
     if (!packsExisted) fs.mkdirSync(packsRoot, { recursive: true });
     const moved = [];
     try {
       for (const item of plan) {
+        if (!force) {
+          if (existsPath(item.target)) {
+            throw Object.assign(new Error(`目标已存在，拒绝覆盖（如需覆盖请传 --force）：${item.target}`), { code: 'EEXIST' });
+          }
+          const entry = { target: item.target, backup: null, placed: false };
+          moved.push(entry);
+          if (item.kind === 'file') fs.writeFileSync(item.target, item.text, { flag: 'wx' });
+          else fs.renameSync(item.staged, item.target);
+          entry.placed = true;
+          continue;
+        }
         let backup = null;
         if (existsPath(item.target)) {
-          fs.mkdirSync(backupDir, { recursive: true });
+          if (!backupDir) backupDir = fs.mkdtempSync(path.join(root, '.refpack-studio-backup-'));
           backup = path.join(backupDir, item.backupName);
           fs.renameSync(item.target, backup);
         }
@@ -374,16 +409,41 @@ export function writeStudioPacks(root, options = {}) {
       committed = true;
       return out;
     } catch (err) {
+      const rollbackFailures = [];
       for (const entry of moved.reverse()) {
-        try {
-          if (entry.placed) fs.rmSync(entry.target, { recursive: true, force: true });
-          if (entry.backup && existsPath(entry.backup)) fs.renameSync(entry.backup, entry.target);
-        } catch { /* 尽量回滚已有目标 */ }
+        if (entry.placed) {
+          try {
+            fs.rmSync(entry.target, { recursive: true, force: true });
+          } catch (rbErr) {
+            rollbackFailures.push(`清理新目标 ${entry.target} 失败：${rbErr.message}`);
+            if (entry.backup && existsPath(entry.backup)) preserveBackup = true;
+            continue;
+          }
+        }
+        if (entry.backup && existsPath(entry.backup)) {
+          try {
+            fs.renameSync(entry.backup, entry.target);
+          } catch (rbErr) {
+            preserveBackup = true;
+            rollbackFailures.push(`恢复旧目标 ${entry.target} 失败（备份保留于 ${entry.backup}）：${rbErr.message}`);
+          }
+        }
+      }
+      if (rollbackFailures.length) {
+        const wrapped = new Error(`替换目标失败（${err.message}），回滚未完成，旧目标备份已保留于 ${backupDir}：${rollbackFailures.join('；')}`);
+        wrapped.cause = err;
+        wrapped.backupDir = backupDir;
+        throw wrapped;
       }
       throw err;
     }
   } finally {
-    fs.rmSync(stageDir, { recursive: true, force: true });
+    if (stageDir) { try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch { /* 忽略暂存清理错误 */ } }
+    if (backupDir && !preserveBackup) { try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch { /* 忽略备份清理错误 */ } }
+    if (lockFd !== null) {
+      try { fs.closeSync(lockFd); } catch { /* 忽略关闭错误 */ }
+      try { fs.rmSync(lockPath, { force: true }); } catch { /* 忽略删锁错误 */ }
+    }
     if (!committed) {
       try { if (!packsExisted && existsPath(packsRoot) && !fs.readdirSync(packsRoot).length) fs.rmdirSync(packsRoot); } catch { /* 忽略清理错误 */ }
       try { if (!rootExisted && existsPath(root) && !fs.readdirSync(root).length) fs.rmdirSync(root); } catch { /* 忽略清理错误 */ }

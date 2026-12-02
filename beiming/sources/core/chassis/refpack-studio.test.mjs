@@ -142,7 +142,7 @@ test('覆盖保护：默认拒绝覆盖已有目标，传 --force 暂存替换�
   assert.equal(fs.existsSync(marker), false);
   assert.equal(packDigest(rForce.still.dir), STILL_DIGEST);
   assert.equal(packDigest(rForce.motion.dir), MOTION_DIGEST);
-  assert.deepEqual(fs.readdirSync(dir).filter((n) => n.startsWith('.refpack-studio-stage-')), []);
+  assert.deepEqual(fs.readdirSync(dir).filter((n) => n.startsWith('.refpack-studio')), []);
 });
 
 test('越界数值、非安全整数与非法选项在触盘前全部被拒', (t) => {
@@ -160,6 +160,7 @@ test('越界数值、非安全整数与非法选项在触盘前全部被拒', (t
     ['--samples', String(STUDIO_LIMITS.samples[1] + 1)],
     ['--seeds', String(STUDIO_LIMITS.seeds[1] + 1)],
     ['--converged', '16384'],
+    ['--converged', '1,16'],
     ['--converged', `${STUDIO_LIMITS.convergedSamples[1] + 1},16`],
     ['--converged', `16384,${STUDIO_LIMITS.convergedParts[1] + 1}`],
     ['--converged', '9007199254740993,16'],
@@ -172,6 +173,82 @@ test('越界数值、非安全整数与非法选项在触盘前全部被拒', (t
   assert.throws(() => studioMotionPack(STUDIO_LIMITS.frames[1] + 1), (e) => e.exit === 2);
   assert.throws(() => studioMotionPack(Number.MAX_SAFE_INTEGER + 1), (e) => e.exit === 2);
   assert.throws(() => studioL5Jobs({ size: [Number.MAX_SAFE_INTEGER + 1, 360] }), (e) => e.exit === 2);
+  assert.throws(() => studioL5Jobs({ converged: [1, 16] }), (e) => e.exit === 2);
   assert.throws(() => writeStudioPacks(path.join(base, 'bad-api'), { samples: 0 }), (e) => e.exit === 2);
+  assert.throws(() => writeStudioPacks(path.join(base, 'bad-conv'), { converged: [1, 16] }), (e) => e.exit === 2);
   assert.equal(fs.existsSync(path.join(base, 'bad-api')), false);
+  assert.equal(fs.existsSync(path.join(base, 'bad-conv')), false);
+});
+
+test('发布失败回滚与回滚失败保备份：正常回滚清干净，回滚失败必保留备份目录并在错误中报告路径', (t) => {
+  const dir = tmp(t);
+  const r0 = writeStudioPacks(dir, { only: 'still' });
+  const keepFile = path.join(r0.still.dir, 'keep-old.txt');
+  fs.writeFileSync(keepFile, 'precious-old-data');
+  const jobsBefore = fs.readFileSync(r0.jobsFile);
+
+  // 场景 1：第二项（l5-jobs.json）移入失败但回滚成功 → 旧 studio-still 与 l5-jobs.json 均完整恢复，不留暂存/备份/锁
+  const origRename = fs.renameSync;
+  t.after(() => { fs.renameSync = origRename; });
+  fs.renameSync = (from, to) => {
+    if (to === r0.jobsFile && String(from).includes('.refpack-studio-stage-')) {
+      throw Object.assign(new Error('模拟写入作业表失败'), { code: 'EACCES' });
+    }
+    return origRename.call(fs, from, to);
+  };
+  assert.throws(() => writeStudioPacks(dir, { only: 'still', force: true }), /模拟写入作业表失败/);
+  fs.renameSync = origRename;
+  assert.equal(fs.readFileSync(keepFile, 'utf8'), 'precious-old-data');
+  assert.equal(Buffer.compare(fs.readFileSync(r0.jobsFile), jobsBefore), 0);
+  assert.deepEqual(fs.readdirSync(dir).filter((n) => n.startsWith('.refpack-studio-')), []);
+
+  // 场景 2：旧 studio-still 已移入备份，随后移入新包与恢复旧包均失败 → 严禁删除备份目录，错误中必须附带备份路径
+  fs.renameSync = (from, to) => {
+    if (to === r0.still.dir) {
+      throw Object.assign(new Error('模拟禁止移入 scene-packs'), { code: 'EACCES' });
+    }
+    return origRename.call(fs, from, to);
+  };
+  let caught = null;
+  try {
+    writeStudioPacks(dir, { only: 'still', force: true });
+  } catch (e) {
+    caught = e;
+  } finally {
+    fs.renameSync = origRename;
+  }
+  assert.ok(caught, '替换与回滚双失败必须抛错');
+  assert.ok(caught.backupDir && fs.existsSync(caught.backupDir), '回滚失败时必须保留备份目录');
+  assert.ok(caught.message.includes(caught.backupDir), '错误消息须报告备份目录路径');
+  assert.equal(fs.readFileSync(path.join(caught.backupDir, 'studio-still', 'keep-old.txt'), 'utf8'), 'precious-old-data');
+  assert.equal(Buffer.compare(fs.readFileSync(r0.jobsFile), jobsBefore), 0);
+  assert.deepEqual(fs.readdirSync(dir).filter((n) => n.startsWith('.refpack-studio-stage-') || n === '.refpack-studio.lock'), []);
+});
+
+test('并发与锁保护：已有锁文件直接拒写且不删锁；无 --force 提交阶段遇新目标拒覆盖并回滚', (t) => {
+  const dir = tmp(t);
+  const lockPath = path.join(dir, '.refpack-studio.lock');
+  fs.writeFileSync(lockPath, 'held-by-peer');
+  assert.throws(() => writeStudioPacks(dir, { only: 'still' }), (e) => e.code === 'EEXIST');
+  assert.throws(() => writeStudioPacks(dir, { only: 'still', force: true }), (e) => e.code === 'EEXIST');
+  assert.equal(fs.readFileSync(lockPath, 'utf8'), 'held-by-peer', '非持锁者严禁删除已有锁文件');
+  fs.rmSync(lockPath);
+
+  // 模拟无 --force 提交阶段中途出现外部写入的 l5-jobs.json：必须报 EEXIST、回滚已放置的 studio-still，且绝不覆盖该文件
+  const dir2 = tmp(t);
+  const jobsPath = path.join(dir2, 'l5-jobs.json');
+  const stillPath = path.join(dir2, 'scene-packs', 'studio-still');
+  const peerJobs = Buffer.from('{"samples":999,"owner":"peer"}\n');
+  const origRename = fs.renameSync;
+  t.after(() => { fs.renameSync = origRename; });
+  fs.renameSync = (from, to) => {
+    const res = origRename.call(fs, from, to);
+    if (to === stillPath) fs.writeFileSync(jobsPath, peerJobs);
+    return res;
+  };
+  assert.throws(() => writeStudioPacks(dir2, { only: 'still' }), (e) => e.code === 'EEXIST');
+  fs.renameSync = origRename;
+  assert.equal(Buffer.compare(fs.readFileSync(jobsPath), peerJobs), 0, '提交阶段后出现的目标严禁被无 --force 覆盖');
+  assert.equal(fs.existsSync(stillPath), false, '冲突后已放置的同批产物应完整回滚');
+  assert.deepEqual(fs.readdirSync(dir2).filter((n) => n.startsWith('.refpack-studio')), []);
 });
