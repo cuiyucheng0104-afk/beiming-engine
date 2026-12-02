@@ -371,8 +371,8 @@ fn bm_rect_hits(o: vec3<f32>, d: vec3<f32>, t_hit: f32, pdf_b: f32) {
         if (!h.hit) { continue; }
         let e = area_light_eval_from_intersection(o, d, h.t, li.pos.xyz, r.u, r.len_u, r.v, r.len_v, li.dir.xyz, r.invarea);
         if (!(e.pdf > 0.0)) { continue; }
-        let w = select(power_heuristic(pdf_b, e.pdf), 1.0, (state.flag & PATH_RAY_MIS_SKIP) != 0u);
-        film_add_forward(bm_rect_le(li, r) * e.eval_fac * w, light_lightgroup(li));
+        let mis_w = select(power_heuristic(pdf_b, e.pdf), 1.0, (state.flag & PATH_RAY_MIS_SKIP) != 0u);
+        film_add_forward(bm_rect_le(li, r) * e.eval_fac * mis_w, light_lightgroup(li));
     }
 }
 
