@@ -153,17 +153,19 @@ test('repo-check QA 规则：qa.known-issues 与 qa.waivers 均拦下中文禁�
 });
 
 test('仓库现有豁免文件判定结果保持一致', async () => {
-  // 1. docs/quality/waivers/beiming-10s.json：4 条均为待批准草稿，未采纳、4 条提示
+  // 1. docs/quality/waivers/beiming-10s.json：4 条已获负责人批准生效，全部采纳、0 条待批准草稿告警
   const beimingFile = 'docs/quality/waivers/beiming-10s.json';
   const beimingDoc = JSON.parse(fs.readFileSync(path.join(ROOT, beimingFile), 'utf8'));
   assert.equal(beimingDoc.waivers.length, 4);
   for (const w of beimingDoc.waivers) {
-    assert.equal(w.status, 'proposed');
-    assert.deepEqual(validateWaiver(w), ['缺 approvedBy', '缺 quote']);
+    assert.equal(w.status, undefined);
+    assert.equal(w.approvedBy, 'project-owner');
+    assert.equal(w.approvedAt, '2026-12-03');
+    assert.deepEqual(validateWaiver(w), []);
   }
   const beimingCollected = collectWaivers({ files: [beimingFile], root: ROOT });
-  assert.equal(beimingCollected.waivers.length, 0);
-  assert.equal(beimingCollected.warnings.length, 4);
+  assert.equal(beimingCollected.waivers.length, 4);
+  assert.deepEqual(beimingCollected.warnings, []);
 
   // 2. tests/qa/fixtures/waivers.sample.json：1 条用户批准生效，1 条 agent 自批被拒
   const sampleFile = 'tests/qa/fixtures/waivers.sample.json';
@@ -179,15 +181,24 @@ test('仓库现有豁免文件判定结果保持一致', async () => {
   assert.equal(sampleCollected.warnings.length, 1);
   assert.match(sampleCollected.warnings[0], /agent 自己/);
 
-  // 3. 仓库 repo-check QA 规则全量基线不变
+  // 3. 仓库 repo-check QA 规则：零开放草稿告警，4 条生效豁免与已知问题台账全部通过
   const res = Object.fromEntries((await runAll({ root: ROOT })).map(r => [r.id, r]));
   assert.equal(res['qa.waivers'].ok, true);
   assert.deepEqual(res['qa.waivers'].findings, [
-    { level: 'warn', message: '有 4 条待用户批准的豁免草稿（不生效）' },
-    { level: 'ok', message: '0 条生效的豁免都合格' },
+    { level: 'ok', message: '4 条生效的豁免都合格' },
   ]);
   assert.equal(res['qa.known-issues'].ok, true);
   assert.deepEqual(res['qa.known-issues'].findings, [
     { level: 'ok', message: '10 条台账结构合格' },
   ]);
+  const knownIssues = JSON.parse(fs.readFileSync(path.join(ROOT, 'docs/quality/known-issues.json'), 'utf8'));
+  const qaA003 = knownIssues.issues.find(x => x.id === 'QA-A-003');
+  assert.ok(qaA003, '应存在 QA-A-003');
+  assert.equal(qaA003.status, 'waived', 'QA-A-003 应为 waived');
+  assert.equal(qaA003.release?.approvedBy, 'project-owner', 'QA-A-003 应有负责人批准记录');
+  assert.equal(qaA003.release?.date, '2026-12-03', 'QA-A-003 应有审批日期');
+  const qaA001 = knownIssues.issues.find(x => x.id === 'QA-A-001');
+  assert.ok(qaA001, '应存在 QA-A-001');
+  assert.equal(qaA001.status, 'open', 'QA-A-001 未获单独放行原话，应保持 open');
+  assert.equal(qaA001.release, undefined, 'QA-A-001 不应含未授权 release');
 });
