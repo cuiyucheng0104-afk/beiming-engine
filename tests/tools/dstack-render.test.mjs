@@ -192,6 +192,24 @@ test('派发前门禁通过时正常派发，且按 guards[host] 区分目标节
   assert.equal(JSON.parse(rMissing.stdout).error.code, 'env.guard-not-found');
 });
 
+function isTerminated(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if (error.code === 'ESRCH') return true;
+    throw error;
+  }
+  if (process.platform !== 'linux') return false;
+
+  // Linux 容器的 PID 1 可能尚未回收已退出的孤儿进程。
+  try {
+    return /^State:\s*[ZX]/m.test(fs.readFileSync(`/proc/${pid}/status`, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return true;
+    throw error;
+  }
+}
+
 test('字符串门禁超时会终止后代进程', async t => {
   const sb = makeSandbox(t, { host: 'mock-gpu', server: 'mock-control', guardTimeoutMs: 1500 });
   fs.writeFileSync(path.join(sb.repo, 'descendant.cjs'), `
@@ -210,7 +228,7 @@ test('字符串门禁超时会终止后代进程', async t => {
   const descendantPid = Number(fs.readFileSync(path.join(sb.repo, 'descendant.pid'), 'utf8'));
   assert.ok(Number.isInteger(descendantPid) && descendantPid > 0);
   try {
-    assert.throws(() => process.kill(descendantPid, 0), { code: 'ESRCH' });
+    assert.ok(isTerminated(descendantPid), `超时后代进程 ${descendantPid} 仍在运行`);
   } finally {
     await delay(1400);
     assert.equal(fs.existsSync(path.join(sb.repo, 'late-marker')), false, '超时后代进程仍写入了标记文件');
