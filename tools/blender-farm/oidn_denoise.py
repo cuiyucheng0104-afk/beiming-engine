@@ -8,7 +8,7 @@
 
 做什么：
   1. 逐帧读工作节点送回的 16-bit ZIP 多层 EXR（Combined + Denoising Albedo + Denoising Normal），用 Blender 5.2 的合成器节点组
-     （scene.compositing_node_group）搭 Image → Denoise（HDR、Accurate 预过滤、compositor_device = 'GPU'）→ Group Output，
+     （scene.compositing_node_group）搭 Image → Denoise（5.2：HDR / Prefilter / Quality 是输入插口；compositor_device = 'GPU'）→ Group Output，
      写出降噪后的线性 EXR（16-bit ZIP）和带视图变换的 PNG 预览。工作节点自己不做任何降噪。
   2. 按 --seam-report 找出帧号相邻、却分属不同 backend / nodeId 的交界，对 PNG 预览算 meanAbs、p999、ge15_pct、le2_pct、
      邻域中位基准与 seam_ratio：seam_ratio > 2.5 且 ge15_delta > 0.5 个百分点判闪跳（阈值可用 --max-seam-ratio / --max-ge15-delta 改）。
@@ -209,6 +209,58 @@ def find_socket(sockets, candidates, what):
     raise RuntimeError(f"合成器节点上找不到 {what} 插口（试过 {candidates}）；现有插口：{[s.name for s in sockets]}")
 
 
+# Denoise 节点的三个选项：Blender 5.2 起从节点属性改成了输入插口，菜单值也改成首字母大写；旧版仍是全大写的属性。
+# 每项记 (名字, 插口名, 属性名, 插口候选值, 属性候选值)，哪个在就用哪个。
+DENOISE_OPTIONS = (
+    ("hdr", "HDR", ("hdr",), (True,), (True,)),
+    ("quality", "Quality", ("quality",), ("Follow Scene", "HIGH"), ("HIGH", "High")),
+    ("prefilter", "Prefilter", ("prefilter",), ("Accurate", "ACCURATE"), ("ACCURATE", "Accurate")),
+)
+
+
+def set_input(node, name, values):
+    """给节点的输入插口逐个试候选值，读回来一致才算设上（菜单插口的标识符随版本变）。没有这个插口返回 False。"""
+    inputs = getattr(node, "inputs", None)
+    if inputs is None or name not in inputs:
+        return False
+    sock = inputs[name]
+    for v in values:
+        try:
+            sock.default_value = v
+        except (TypeError, ValueError, RuntimeError):
+            continue
+        if sock.default_value == v:
+            return True
+    return False
+
+
+def set_property(node, names, values):
+    """旧版写法：给属性逐个试候选值，读回来一致才算设上。没有这些属性返回 False。"""
+    for attr in names:
+        if not hasattr(node, attr):
+            continue
+        for v in values:
+            try:
+                setattr(node, attr, v)
+            except (TypeError, ValueError, RuntimeError):
+                continue
+            if getattr(node, attr) == v:
+                return True
+    return False
+
+
+def set_denoise_options(den):
+    """HDR 开、Prefilter 用 Accurate、Quality 跟随场景（场景里定成 HIGH）。
+
+    返回 { 选项: "input" | "property" | None }，写进报告，真机上能看到走的哪条路。
+    """
+    applied = {}
+    for key, socket, attrs, socket_values, attr_values in DENOISE_OPTIONS:
+        applied[key] = "input" if set_input(den, socket, socket_values) else "property" if set_property(den, attrs, attr_values) else None
+    set_property(den, ("denoiser",), ("OPENIMAGEDENOISE",))
+    return applied
+
+
 def setup_compositor(bpy):
     """空场景（1 个相机、Cycles CPU 1 采样）只为触发合成器；合成器在 GPU 上跑 OIDN。"""
     scene = bpy.context.scene
@@ -216,7 +268,9 @@ def setup_compositor(bpy):
     r.engine = "CYCLES"
     r.resolution_percentage = 100
     r.use_compositing = True
-    r.compositor_device = "GPU"
+    set_property(r, ("compositor_device",), ("GPU",))
+    set_property(r, ("compositor_denoise_device",), ("GPU",))           # 5.2 的合成器降噪设备，旧版没有
+    set_property(r, ("compositor_denoise_final_quality",), ("HIGH", "High"))   # Denoise 的 Quality 设 Follow Scene 时由它定
     scene.cycles.device = "CPU"
     scene.cycles.samples = 1
     scene.cycles.use_adaptive_sampling = False
@@ -237,14 +291,17 @@ def setup_compositor(bpy):
     den.location = (0, 0)
     out = tree.nodes.new("NodeGroupOutput")
     out.location = (300, 0)
-    den.hdr = True
-    den.prefilter = "ACCURATE"
-    for attr, value in (("quality", "HIGH"), ("denoiser", "OPENIMAGEDENOISE")):
-        if hasattr(den, attr):
-            setattr(den, attr, value)
+    options = set_denoise_options(den)
     links = tree.links
     links.new(find_socket(den.outputs, ["Image"], "Denoise 输出"), out.inputs[0])
-    return scene, tree, img_node, den
+    return scene, tree, img_node, den, options
+
+
+def single_image(r):
+    """Blender 5.x 的输出先分 media_type（IMAGE / MULTI_LAYER_IMAGE / VIDEO）：写单层 EXR 与 PNG 前先切回 IMAGE；旧版没有这个属性。"""
+    s = r.image_settings
+    if hasattr(s, "media_type"):
+        s.media_type = "IMAGE"
 
 
 def composite(bpy, scene, out_stem):
@@ -252,6 +309,7 @@ def composite(bpy, scene, out_stem):
     r = scene.render
     r.filepath = out_stem
     r.use_file_extension = True
+    single_image(r)
     r.image_settings.file_format = "OPEN_EXR"
     r.image_settings.color_mode = "RGB"
     r.image_settings.color_depth = "16"
@@ -271,6 +329,7 @@ def write_preview(bpy, scene, exr_path, png_path, args):
         print(f"警告：视图变换 {args.view_transform} 没有 look {args.look}，改用 None", file=sys.stderr)
     vs.exposure = args.exposure
     r = scene.render
+    single_image(r)
     r.image_settings.file_format = "PNG"
     r.image_settings.color_mode = "RGB"
     r.image_settings.color_depth = "8"
@@ -345,7 +404,8 @@ def run_in_blender(args):
     jobs = [("frame", f) for f in manifest["frames"]] + [("overlap", r | {"frame": o["frame"]}) for o in manifest["overlap"] for r in o["renders"]]
     previews = {}
     if not args.skip_denoise:
-        scene, tree, img_node, den = setup_compositor(bpy)
+        scene, tree, img_node, den, options = setup_compositor(bpy)
+        report["denoiseOptions"] = options
         for kind, item in jobs:
             stem = os.path.splitext(os.path.basename(item["file"]))[0]
             sub = "denoised" if kind == "frame" else os.path.join("denoised", "overlap", str(item.get("nodeId", "node")))

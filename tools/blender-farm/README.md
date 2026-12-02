@@ -1,6 +1,6 @@
 # tools/blender-farm · 路径 D 跨机异构 Blender 5.2.3 Cycles 联渲编排器
 
-> 读者｜要让 Linux OptiX 机器与 Windows AMD HIP-RT 机器（或 macOS）一起渲同一段 Cycles 动画、且跨端接缝不闪跳的人与 agent　状态｜生效；纯 Node 的规划、契约校验、接缝核验（读 PNG 预览）与命令生成有沙盒测试，Blender 5.2.3 统一降噪那一段只做过语法与参数约定核对，还没有在装了 Blender 与 NVIDIA GPU 的机器上端到端跑过　依据｜工单 #405 的 E4 实测与[决定书 D15](../../docs/decisions/2026-11-30-blender-version-lock.md)；退出码与 `--json` 信封遵守 [docs/CLI.md](../../docs/CLI.md)
+> 读者｜要让 Linux OptiX 机器与 Windows AMD HIP-RT 机器（或 macOS）一起渲同一段 Cycles 动画、且跨端接缝不闪跳的人与 agent　状态｜生效；纯 Node 的规划、契约校验、接缝核验（读 PNG 预览）与命令生成有沙盒测试；Blender 5.2.3 统一降噪那一段已在 devbox 真机（RTX 4070）用 E4 的多层 EXR 跑到合成器，抓出并按真机确认修掉了 5.2 把 HDR / Prefilter / Quality 改成输入插口的改动，修后整套真机验收待重跑　依据｜工单 #405 的 E4 实测与[决定书 D15](../../docs/decisions/2026-11-30-blender-version-lock.md)；退出码与 `--json` 信封遵守 [docs/CLI.md](../../docs/CLI.md)
 
 工作节点只出 **16-bit ZIP 多层 EXR**（不做降噪、不开自适应采样），回收到一台 NVIDIA GPU 机器上用 Blender 5.2.3 合成器的 Denoise 节点（HDR、Accurate 预过滤、GPU）统一 OIDN 降噪，再核验跨端接缝有没有闪跳。E4 实测：Linux RTX 4070（OptiX）与 Windows AMD RX 7650 GRE（HIP-RT）联渲，关自适应采样 + 固定动画种子 + 统一 GPU OIDN 后，跨端同帧 PSNR 62 dB、`<= 2` 占 99.95%、跨端接缝跳变比 0.992（零闪跳）。
 
@@ -180,7 +180,7 @@ blender -b --factory-startup --python-exit-code 1 --python tools/blender-farm/oi
   --manifest <清单.json> --out-dir <目录> --seam-report <json> [--view-transform AgX] [--look None] [--exposure 0.0] [--max-seam-ratio 2.5] [--max-ge15-delta 0.5] [--skip-denoise] [--skip-seams]
 ```
 
-在 Blender 5.2 里新建 `CompositorNodeTree` 挂到 `scene.compositing_node_group`，`CompositorNodeImage`（Combined → Image、Denoising Albedo → Albedo、Denoising Normal → Normal）→ `CompositorNodeDenoise`（`hdr = True`、`prefilter = 'ACCURATE'`）→ Group Output，`compositor_device = 'GPU'`；逐帧写 16-bit ZIP 单层 EXR 与带视图变换的 PNG 预览。单帧失败记进 `errors` 继续，最后整体按失败退出。不在 Blender 里直接用 `python3` 跑时退出 3 并提示改用纯 Node 的 `check-seams`。
+在 Blender 5.2 里新建 `CompositorNodeTree` 挂到 `scene.compositing_node_group`，`CompositorNodeImage`（Combined → Image、Denoising Albedo → Albedo、Denoising Normal → Normal）→ `CompositorNodeDenoise` → Group Output。Denoise 节点的 HDR / Prefilter / Quality 在 5.2 里是**输入插口**而不是节点属性（菜单值首字母大写）：`den.inputs["HDR"].default_value = True`、`den.inputs["Prefilter"].default_value = "Accurate"`、`den.inputs["Quality"].default_value = "Follow Scene"`，再由 `scene.render.compositor_denoise_final_quality = "HIGH"` 定质量、`compositor_denoise_device = "GPU"` 与 `compositor_device = "GPU"` 定设备；旧版的属性写法（`den.hdr`、`den.prefilter = "ACCURATE"`）仍兼容。写单层 EXR / PNG 前先把 `image_settings.media_type` 切回 `"IMAGE"`（5.x 的输出先分 media_type）。实际走了哪条路写进报告的 `denoiseOptions`（`input` / `property`）。逐帧写 16-bit ZIP 单层 EXR 与带视图变换的 PNG 预览。单帧失败记进 `errors` 继续，最后整体按失败退出。不在 Blender 里直接用 `python3` 跑时退出 3 并提示改用纯 Node 的 `check-seams`。
 
 ## 退出码与错误码
 
@@ -206,5 +206,5 @@ blender -b --factory-startup --python-exit-code 1 --python tools/blender-farm/oi
 - **Windows 用 `-EncodedCommand`**：命令里没有 `-NonInteractive`，脚本是 UTF-16LE；要改脚本内容时改 `buildRemoteBlenderCommand` 的 `script` 再重新编码，不要手拼 Base64。
 - **门禁在控制机本地跑**：它不自己 ssh 到节点，要查远端 GPU 就把 ssh 调用封进仓库外的脚本里，清单只写脚本路径；`nvidia-smi` 自己在 GPU 忙时也退出 0，阈值判断要在脚本里做。
 - **降噪只认多层 EXR 的三个通道**：Combined、Denoising Albedo、Denoising Normal 缺一个就报错并点名缺哪个插口；回收时不要在工作节点上转格式。
-- 这一段 Blender 代码路径还没有在 NVIDIA GPU 机器上端到端实测（本仓库当前只有沙盒桩测试与 numpy 口径对测）；第一次上真机时先用 3–5 帧的清单试跑 `check-seams --blender`，确认 `oidnDevices` 与 `denoised[]` 都对再上整片。
+- Blender 5.2 把合成器节点的选项改成输入插口是 silent 的坑：`den.hdr`、`den.prefilter` 这类旧写法直接 `AttributeError`；本仓库的 `set_denoise_options` 两种都认，并把走的路写进报告的 `denoiseOptions`。整套真机验收（真实 E4 EXR 降噪 + 接缝核验）在修掉这一处后待重跑；本仓库的沙盒测试用假的 `bpy` 覆盖了插口路径、旧版属性路径与 `media_type` 切换，第一次上别的 Blender 版本时先看报告里的 `denoiseOptions` 与 `blender` 版本号。
 - 与路线 D 的关系：这里是 [routes/d-pathtrace/README.md](../../routes/d-pathtrace/README.md) 的跨机生产编排，不改路线 D 的渲染与画面口径。

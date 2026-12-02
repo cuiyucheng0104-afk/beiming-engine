@@ -785,3 +785,163 @@ print(json.dumps({"ab": base64.b64encode(np.stack([A, B]).tobytes()).decode(), "
   assert.deepEqual(seamBoundaries([{ frame: 0, nodeId: 'a' }, { frame: 1, nodeId: 'b' }]).map(pick), out.unnamed.map(pick));
   assert.equal(fs.existsSync(path.join(ROOT, 'tools/blender-farm/__pycache__')), false, '不留字节码缓存');
 });
+
+// Blender 5.2 把 Denoise 节点的 HDR / Prefilter / Quality 从节点属性改成了输入插口（devbox 真机抓出的 AttributeError）；
+// 这里用一个假的 bpy 把插口路径、旧版属性路径与 media_type 切换都走一遍，不用装 Blender
+test('oidn_denoise.py：Denoise 的 HDR / Prefilter / Quality 走 Blender 5.2 的输入插口（菜单值首字母大写），兼容旧版属性；写单层 EXR / PNG 前先切 media_type', { skip: PY_SKIP }, () => {
+  const code = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("oidn", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+
+class Sock:
+    def __init__(self, name, value=None, items=None):
+        self.name, self._v, self.items, self.links = name, value, items, []
+    @property
+    def default_value(self):
+        return self._v
+    @default_value.setter
+    def default_value(self, v):
+        if self.items is not None and v not in self.items:
+            raise TypeError(f"{self.name}: {v!r} 不在菜单里")
+        self._v = v
+
+class Socks(list):
+    def __contains__(self, name):
+        return any(s.name == name for s in self)
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            for s in self:
+                if s.name == key:
+                    return s
+            raise KeyError(key)
+        return super().__getitem__(key)
+
+class Node:
+    def __init__(self, typ):
+        self.typ, self.location, self.image = typ, (0, 0), None
+        self.inputs, self.outputs = Socks(), Socks()
+        if typ == "CompositorNodeDenoise":      # Blender 5.2：选项是输入插口，菜单值首字母大写
+            self.inputs = Socks([Sock("Image"), Sock("Normal"), Sock("Albedo"), Sock("HDR", value=False),
+                                 Sock("Quality", value="High", items=["Fast", "Balanced", "High", "Follow Scene"]),
+                                 Sock("Prefilter", value="Fast", items=["Fast", "Accurate"])])
+            self.outputs = Socks([Sock("Image")])
+        elif typ == "CompositorNodeImage":
+            self.outputs = Socks([Sock("Image"), Sock("Alpha"), Sock("Denoising Albedo"), Sock("Denoising Normal")])
+        elif typ == "NodeGroupOutput":
+            self.inputs = Socks([Sock("Image")])
+
+def menu(name, items):
+    def get(self): return getattr(self, "_" + name)
+    def set_(self, v):
+        if v not in items: raise TypeError(f"{name}: {v!r} 不在菜单里")
+        setattr(self, "_" + name, v)
+    return property(get, set_)
+
+class LegacyDenoise(Node):                       # 旧版：节点属性，枚举值全大写，没有 HDR / Quality / Prefilter 插口
+    def __init__(self):
+        super().__init__("CompositorNodeDenoise")
+        self.inputs = Socks([Sock("Image"), Sock("Normal"), Sock("Albedo")])
+        self.hdr, self.denoiser, self._quality, self._prefilter = False, "OPTIX", "BALANCED", "FAST"
+        self.outputs = Socks([Sock("Image")])
+    quality = menu("quality", ["FAST", "BALANCED", "HIGH"])
+    prefilter = menu("prefilter", ["FAST", "ACCURATE"])
+
+class Bag: pass
+
+class Image(Bag):
+    def __init__(self, p):
+        self.filepath, self.size, self.saved = p, (16, 9), None
+    def save_render(self, p, scene=None):
+        self.saved = p
+
+class ImageSettings:
+    def __init__(self):
+        self.media_type = "MULTI_LAYER_IMAGE"    # 先卡在多层：单层格式要先切回 IMAGE 才设得进去
+        self._fmt, self.color_mode, self.color_depth, self.exr_codec, self.compression = "OPEN_EXR_MULTILAYER", None, None, None, None
+    @property
+    def file_format(self): return self._fmt
+    @file_format.setter
+    def file_format(self, v):
+        if self.media_type != "IMAGE" and v in ("OPEN_EXR", "PNG"): raise TypeError("media_type 不是 IMAGE 时不能设单层格式")
+        self._fmt = v
+
+class Links(list):
+    def new(self, a, b):
+        l = (a, b); self.append(l); b.links.append(l); return l
+    def remove(self, l):
+        super().remove(l)
+
+class Nodes(list):
+    pass
+
+class Tree:
+    def __init__(self):
+        self.nodes, self.links = Nodes(), Links()
+        self.nodes.new = self.new_node
+        self.interface = Bag(); self.interface.outputs = []
+        self.interface.new_socket = lambda **kw: self.interface.outputs.append(kw)
+    def new_node(self, typ):
+        n = Node(typ); self.nodes.append(n); return n
+
+def make_bpy():
+    calls = []
+    bpy, scene, r, tree = Bag(), Bag(), Bag(), Tree()
+    scene.name = "Scene"
+    r.engine = r.resolution_percentage = r.use_compositing = r.filepath = r.use_file_extension = None
+    r.resolution_x = r.resolution_y = 0
+    r.compositor_device, r.compositor_denoise_device, r.compositor_denoise_final_quality = "CPU", "CPU", "BALANCED"
+    r.image_settings = ImageSettings()
+    scene.render = r
+    scene.cycles = Bag(); scene.cycles.denoising_use_gpu = False
+    scene.view_settings = Bag(); scene.view_settings.look = "None"
+    scene.collection = Bag(); scene.collection.objects = Bag(); scene.collection.objects.link = lambda ob: None
+    scene.compositing_node_group = None
+    bpy.data = Bag()
+    bpy.data.images = Bag(); bpy.data.images.load = lambda p, check_existing=False: Image(p)
+    bpy.data.images.remove = lambda img: None
+    bpy.data.cameras = Bag(); bpy.data.cameras.new = lambda name: Bag()
+    bpy.data.objects = Bag(); bpy.data.objects.new = lambda name, data: Bag()
+    bpy.data.node_groups = Bag(); bpy.data.node_groups.new = lambda name, typ: tree
+    bpy.context = Bag(); bpy.context.scene = scene
+    bpy.ops = Bag(); bpy.ops.render = Bag(); bpy.ops.render.render = lambda **kw: calls.append(kw)
+    bpy.app = Bag(); bpy.app.version_string = "5.2.3"
+    return bpy, scene, tree, calls
+
+ARGS = Bag(); ARGS.view_transform, ARGS.look, ARGS.exposure = "AgX", "None", 0.0
+bpy, scene, tree, calls = make_bpy()
+scene, tree, img_node, den, applied = m.setup_compositor(bpy)
+values = (den.inputs["HDR"].default_value, den.inputs["Prefilter"].default_value, den.inputs["Quality"].default_value)
+scene_settings = (scene.render.compositor_device, scene.render.compositor_denoise_device, scene.render.compositor_denoise_final_quality,
+                  scene.cycles.denoising_use_gpu, scene.cycles.use_denoising, scene.compositing_node_group is tree)
+group_wiring = sorted((a.name, b.name) for a, b in tree.links)
+res = m.denoise_one(bpy, scene, tree, img_node, den, "/raw/f0009.exr", "/out/denoised/f0009", ARGS)
+den_wiring = sorted((a.name, sock.name) for sock in den.inputs for a, _ in sock.links)
+s = scene.render.image_settings
+output = (s.media_type, s.file_format, s.color_depth, scene.render.filepath, calls)
+old = LegacyDenoise()
+legacy = (m.set_denoise_options(old), old.hdr, old.prefilter, old.quality, old.denoiser)
+up = Node("CompositorNodeDenoise"); up.inputs["Prefilter"].items, up.inputs["Quality"].items = ["FAST", "ACCURATE"], ["FOLLOW SCENE", "HIGH"]
+uppercase = (m.set_denoise_options(up), up.inputs["Prefilter"].default_value, up.inputs["Quality"].default_value)
+bare = m.set_denoise_options(Node("X"))
+bpy2, scene2, _, _ = make_bpy()
+del scene2.render.compositor_device, scene2.render.compositor_denoise_device, scene2.render.compositor_denoise_final_quality
+m.setup_compositor(bpy2)
+print(json.dumps({"applied": applied, "values": values, "scene": scene_settings, "group": group_wiring, "res": res, "den": den_wiring,
+                  "output": output, "legacy": legacy, "upper": uppercase, "bare": bare,
+                  "oldScene": (scene2.render.compositor_device if hasattr(scene2.render, "compositor_device") else None)}))
+`;
+  const r = runPy(['-c', code, path.join(ROOT, 'tools/blender-farm/oidn_denoise.py')]);
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout.trim().split('\n').at(-1));
+  assert.deepEqual(out.applied, { hdr: 'input', quality: 'input', prefilter: 'input' }, '5.2：三个选项都走输入插口');
+  assert.deepEqual(out.values, [true, 'Accurate', 'Follow Scene'], 'HDR 开、Prefilter 首字母大写的 Accurate、Quality 跟随场景');
+  assert.deepEqual(out.scene, ['GPU', 'GPU', 'HIGH', true, false, true], '合成器与降噪设备 GPU、最终质量 HIGH、合成器节点组挂上、Cycles 自己不降噪');
+  assert.deepEqual(out.group, [['Image', 'Image']], 'Denoise.Image → Group Output');
+  assert.deepEqual(out.den, [['Denoising Albedo', 'Albedo'], ['Denoising Normal', 'Normal'], ['Image', 'Image']], '每帧把 Combined / Albedo / Normal 接进 Denoise');
+  assert.deepEqual(out.res, { exr: '/out/denoised/f0009.exr', png: '/out/denoised/f0009.png', width: 16, height: 9 });
+  assert.deepEqual(out.output, ['IMAGE', 'PNG', '8', '/out/denoised/f0009', [{ write_still: true, scene: 'Scene' }]], '写单层 EXR / PNG 前先把 media_type 切回 IMAGE');
+  assert.deepEqual(out.legacy, [{ hdr: 'property', quality: 'property', prefilter: 'property' }, true, 'ACCURATE', 'HIGH', 'OPENIMAGEDENOISE'], '旧版节点属性写法仍兼容');
+  assert.deepEqual(out.upper, [{ hdr: 'input', quality: 'input', prefilter: 'input' }, 'ACCURATE', 'HIGH'], '菜单值是全大写标识符时退回旧值');
+  assert.deepEqual(out.bare, { hdr: null, quality: null, prefilter: null }, '两者都没有时不报错，报告里记 null');
+  assert.equal(out.oldScene, null, '旧版没有 compositor_denoise_* 属性也不报错');
+});
