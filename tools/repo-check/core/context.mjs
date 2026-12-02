@@ -26,6 +26,8 @@ export function isSkipped(rel) {
   if (segs.some(s => SKIP_NAMES.has(s))) return true;
   if (rel === '.claude/worktrees' || rel.startsWith('.claude/worktrees/')) return true;
   if (segs[0] === 'tests' && segs.includes('fixtures')) return true;
+  // 跳过 new-film.mjs 原子暂存目录、CI 冒烟/路径临时作品与 tests/film 并发测试临时目录（避免并发读写竞态）
+  if (segs[0] === 'films' && segs[1] && /^(?:\.new-|ci-smoke-|ci-win-|p06t-)/.test(segs[1])) return true;
   return false;
 }
 

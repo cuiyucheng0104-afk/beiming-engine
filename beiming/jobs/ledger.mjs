@@ -207,11 +207,11 @@ export function readJobLedger(ledgerPath, options) {
 
 const lockRaceCodes = new Set(['ENOENT', 'EEXIST', 'EPERM', 'EACCES', 'EBUSY']);
 const lockGraceMs = 15;
-const lockMaxBackoffMs = 16;
+const lockMaxBackoffMs = 20;
 const staleRecheckMs = 250;
-const rapidReacquireWindowMs = 20;
+const rapidReacquireWindowMs = 40;
 const rapidReacquireStreakLimit = 1;
-const rapidReacquireYieldMs = 10;
+const rapidReacquireYieldMs = 20;
 // 本进程已经退出临界区、却没能删掉的锁的 UUID 凭据。进程还活着，按进程号的陈旧锁清理不会碰它，靠这份登记认出来回收。
 const abandonedLocks = new Set();
 // 记录本进程最近一次释放各把锁的时间与连续获取次数，防止单进程紧循环反复抢锁饿死其他等待进程。
@@ -348,17 +348,20 @@ export function withFileLock(file, run, timeoutMs = 10_000, label = '账本') {
   const enterNow = performance.now();
   if (previous && enterNow >= previous.at && enterNow - previous.at < rapidReacquireWindowMs) {
     consecutive = previous.streak + 1;
-    // 本进程紧循环连抢同一把锁且锁当前空闲时短暂让出一次窗口，避免把其他退避中的进程饿死。
-    if (consecutive >= rapidReacquireStreakLimit && !fs.existsSync(lock) && deadline - enterNow > rapidReacquireYieldMs * 4) {
-      Atomics.wait(sleeper, 0, 0, rapidReacquireYieldMs);
-      consecutive = 0;
+    // 本进程紧循环连抢同一把锁且锁当前空闲时让出完整唤醒窗口（Windows 15.6ms 时钟滴答以上），避免饿死其他退避中的进程。
+    const yieldMs = previous.contended ? Math.min(32, rapidReacquireYieldMs + consecutive * 4) : rapidReacquireYieldMs;
+    if (consecutive >= rapidReacquireStreakLimit && !fs.existsSync(lock) && deadline - enterNow > yieldMs * 4) {
+      Atomics.wait(sleeper, 0, 0, yieldMs);
     }
   }
 
+  const staleGraceMs = Math.min(120, Math.max(lockGraceMs, Math.floor(timeoutMs / 4)));
   let observedKey = null;
-  let nextStaleCheckAt = performance.now() + lockGraceMs;
+  let nextStaleCheckAt = performance.now() + staleGraceMs;
   let firstWait = true;
-  for (let waitMs = lockGraceMs; ; ) {
+  let waited = false;
+  let waitStart = enterNow;
+  for (;;) {
     if (!fs.existsSync(lock)) {
       try {
         held = publishLock(lock, payload);
@@ -380,22 +383,27 @@ export function withFileLock(file, run, timeoutMs = 10_000, label = '账本') {
       }
     }
     const now = performance.now();
+    if (firstWait) {
+      waitStart = now;
+      waited = true;
+    }
     const remaining = deadline - now;
     if (remaining <= 0) throw Object.assign(new Error(`等待${label}锁 ${lock} 超时：另一个进程正持有它，或锁所在目录不可写。`), { code: 'ETIMEDOUT' });
     const key = lockIdentity(lock);
     if (key !== observedKey) {
       observedKey = key;
-      nextStaleCheckAt = now + lockGraceMs;
-      if (!firstWait) waitMs = Math.min(waitMs, lockGraceMs);
+      nextStaleCheckAt = now + staleGraceMs;
     }
+    // 等锁时间越久轮询越密（老等锁者优先抢回），短等锁者保持较长退避把窗口让给更早到达的进程。
+    const waitedMs = now - waitStart;
+    const capMs = waitedMs >= 250 ? 4 : waitedMs >= 100 ? 8 : lockMaxBackoffMs;
     const stepMs = firstWait
       ? Math.min(lockGraceMs, remaining)
-      : Math.min(Math.max(2, Math.round(waitMs * (0.5 + Math.random() * 0.5))), remaining);
+      : Math.min(Math.max(2, Math.round(capMs * (0.5 + Math.random() * 0.5))), remaining);
     Atomics.wait(sleeper, 0, 0, stepMs);
     firstWait = false;
-    waitMs = Math.min(waitMs + 4, lockMaxBackoffMs);
     const afterWait = performance.now();
-    // 短临界区先留给持锁者释放，不急着读 PID 或抢 .break；同一把已确认存活的锁按 staleRecheckMs 节流复核，减少 Windows 句柄争用。
+    // 慢刷盘临界区先留足时间给持锁者释放，不急着读 PID 或抢 .break；同一把已确认存活的锁按 staleRecheckMs 节流复核，减少 Windows 句柄争用。
     if (afterWait >= nextStaleCheckAt && deadline - afterWait >= 0 && fs.existsSync(lock)) {
       const afterKey = lockIdentity(lock);
       if (afterKey && afterKey === observedKey) {
@@ -403,11 +411,11 @@ export function withFileLock(file, run, timeoutMs = 10_000, label = '账本') {
         if (probe === 'alive') nextStaleCheckAt = performance.now() + staleRecheckMs;
         else if (probe === 'cleared') {
           observedKey = null;
-          nextStaleCheckAt = performance.now() + lockGraceMs;
+          nextStaleCheckAt = performance.now() + staleGraceMs;
         }
       } else {
         observedKey = afterKey;
-        nextStaleCheckAt = afterWait + lockGraceMs;
+        nextStaleCheckAt = afterWait + staleGraceMs;
       }
     }
   }
@@ -431,7 +439,7 @@ export function withFileLock(file, run, timeoutMs = 10_000, label = '账本') {
   }
   release();
   if (recentReleases.size > 64) recentReleases.clear();
-  recentReleases.set(lock, { at: performance.now(), streak: consecutive });
+  recentReleases.set(lock, { at: performance.now(), streak: waited ? 0 : Math.min(consecutive, 4), contended: waited });
   return result;
 }
 
