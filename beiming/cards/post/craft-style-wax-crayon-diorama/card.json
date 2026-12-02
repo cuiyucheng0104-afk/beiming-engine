@@ -1,0 +1,65 @@
+{
+  "format": "card/0.1",
+  "id": "post.craft-style-wax-crayon-diorama",
+  "version": "1.0.0",
+  "kind": "post",
+  "title": "区域编号轮廓追踪与蜡笔压感纸齿",
+  "intent": "查阅半分辨率区域编号轮廓追踪器与对象锚定蜡笔压感纸齿合成器的工艺出处",
+  "visibleToAgent": false,
+  "livesIn": [
+    "data"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/post/craft-style-wax-crayon-diorama/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/c14-craft.test.mjs"
+    }
+  ],
+  "params": {},
+  "ports": {
+    "in": [],
+    "out": [
+      {
+        "name": "reference",
+        "type": "tracks.craftReference"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": []
+  },
+  "conditions": {
+    "appliesWhen": [
+      "查阅工艺手册中的技术说明"
+    ],
+    "notWhen": [
+      "需要执行该技术时"
+    ]
+  },
+  "calibration": "probe-gray-chart",
+  "verify": {
+    "selftest": "核对只读状态、注册表可见性与数据回读",
+    "predicates": []
+  },
+  "provenance": {
+    "cases": [],
+    "note": "0a68363fb33bb73f826be925edb6fc96c3e539e9 routes/directing/craft/styles/spatial-and-instruments.md:33"
+  },
+  "status": [
+    {
+      "level": "read",
+      "host": "node",
+      "source": "craft-manual",
+      "gpu": "none",
+      "date": "2026-12-02"
+    }
+  ],
+  "exams": [
+    "cal:post.craft-style-wax-crayon-diorama"
+  ]
+}

@@ -3,7 +3,7 @@
 > **解决什么**：画风要能交接、能复核、能延续。仓库目前只有两种"锁法"，都失败过：九分钟版锁源文件哈希（锁死数值，色彩脚本整段丢失），纸上江山 E 组导出一组常量（没有版本、没有允许范围）——两件都被用户否定（`cases/source/local-beiming-film-9min/docs/style-lock.json:2-12`；`cases/source/lab-2026-11-05-e-paper-15s/src/style.js:1-8`）。仓库手册的原则是**锁规则，不要求每镜数值相同**；允许调整的字段、范围和理由写进版本记录；换色板、光照公式或后期顺序要建新版本（`docs/routes/beiming-style.md:175`）。[style-lock.json](style-lock.json) 是按这条原则写的结构草案。
 > **怎么用**：新作品先复制 `style-lock.json`，改 `styleId`、`version`、`derivedFrom`，只改有理由的字段，并在 `allowedOverrides` 写清范围和理由。阐述 §9 只引用它（`id@version`）并列本片的覆盖项。风格帧要给用户确认（[../DIRECTING.md](../DIRECTING.md) 关口 2），确认结果写进 `status`。
 > 凡括号里给出 `文件:行号` 或命令的说法，都属【仓库实证】，正文不再逐条加标签；没有路径的判断，要么标【通用工艺】或【推断】，要么是对前后实证的归纳。
-> **状态**：设计草案【未实现】——渲染器不读取它；A 路线的风格版本数据结构是计划任务 T06（`docs/routes/work-plan.json`）。示例值取自《北冥》10 秒样片，源提交 `3b97946`。
+> **状态**：规划草案（占位卡：[画风锁定交付前自动核验](../../../beiming/cards/delivery/craft-style-lock-preflight/card.json)，只读过，尚未接入渲染）——渲染器暂不读取它；A 路线的风格版本数据结构是计划任务 T06（`docs/routes/work-plan.json`）。示例值取自《北冥》10 秒样片，源提交 `3b97946`。
 
 ## 1. 和现有契约怎么接
 
@@ -84,7 +84,7 @@
 | `form` | 造型语言：主体比例、剪影要点、近中远各允许多少细节、比例对照表的文件 |
 | `valueStructure` | 明度结构：主体与紧邻背景的最小明度差（OKLab ΔL），差不够时由哪几项承担分离（墨线、边缘光、色相、彩度） |
 | `soundPalette` | 声音调色板：发声器家族、哪些声音只属于哪一层、静默规则 |
-| `metrics` | 给"同帧对照"配的辅助数字：调色后像素到最近色板色的 OKLab 距离分布、每百万像素的墨线长度、Kuwahara 有效半径。只作对照，不作通过门槛；计算脚本【未实现】 |
+| `metrics` | 给"同帧对照"配的辅助数字：调色后像素到最近色板色的 OKLab 距离分布、每百万像素的墨线长度、Kuwahara 有效半径。只作对照，不作通过门槛；计算脚本（占位卡：[画风锁定同帧对照指标计算](../../../beiming/cards/delivery/craft-style-lock-metrics/card.json)，只读过，尚未接入渲染） |
 
 ### 允许范围、新版本条件、禁用、证据
 
@@ -103,7 +103,9 @@
 3. 改 `newVersionWhen` 里的任何一项：升大版本（`v1` → `v2`），重做跨镜头对照（远、中、近景同时刻），并重新走用户确认（`docs/routes/beiming-style.md:169,175`）。
 4. 九张不同景别、不同照明的素材，不能各挑一组互不相关的参数就称"统一风格"；先选有代表性的几类场景验证同一个版本，再允许有记录的镜头级调整（`docs/routes/beiming-style.md:169`）。
 
-## 4. 交付前检查（建议，【未实现】）
+## 4. 交付前检查（建议，待实现）
+
+> 对应只读占位卡：[画风锁定交付前自动核验](../../../beiming/cards/delivery/craft-style-lock-preflight/card.json)（只读过，尚未接入渲染）。
 
 | 检查 | 做法 |
 |---|---|

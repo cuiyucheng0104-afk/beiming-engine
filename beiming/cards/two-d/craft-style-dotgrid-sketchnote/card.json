@@ -1,0 +1,65 @@
+{
+  "format": "card/0.1",
+  "id": "two-d.craft-style-dotgrid-sketchnote",
+  "version": "1.0.0",
+  "kind": "two-d",
+  "title": "视觉笔记倾角排笔积墨填充",
+  "intent": "查阅倾斜笔排与边缘积墨叠乘马克笔程序化填充模块的工艺出处",
+  "visibleToAgent": false,
+  "livesIn": [
+    "data"
+  ],
+  "impl": [
+    {
+      "livesIn": "data",
+      "entry": "cards/two-d/craft-style-dotgrid-sketchnote/evaluate.mjs",
+      "shape": "evaluate",
+      "hosts": [],
+      "selftest": "cards/c14-craft.test.mjs"
+    }
+  ],
+  "params": {},
+  "ports": {
+    "in": [],
+    "out": [
+      {
+        "name": "reference",
+        "type": "tracks.craftReference"
+      }
+    ],
+    "order": {
+      "before": [],
+      "after": []
+    },
+    "requires": []
+  },
+  "conditions": {
+    "appliesWhen": [
+      "查阅工艺手册中的技术说明"
+    ],
+    "notWhen": [
+      "需要执行该技术时"
+    ]
+  },
+  "calibration": "probe-moving-cube",
+  "verify": {
+    "selftest": "核对只读状态、注册表可见性与数据回读",
+    "predicates": []
+  },
+  "provenance": {
+    "cases": [],
+    "note": "0a68363fb33bb73f826be925edb6fc96c3e539e9 routes/directing/craft/styles/sketch-and-illustration.md:80"
+  },
+  "status": [
+    {
+      "level": "read",
+      "host": "node",
+      "source": "craft-manual",
+      "gpu": "none",
+      "date": "2026-12-02"
+    }
+  ],
+  "exams": [
+    "cal:two-d.craft-style-dotgrid-sketchnote"
+  ]
+}
