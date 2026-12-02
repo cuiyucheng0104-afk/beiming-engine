@@ -786,13 +786,9 @@ print(json.dumps({"ab": base64.b64encode(np.stack([A, B]).tobytes()).decode(), "
   assert.equal(fs.existsSync(path.join(ROOT, 'tools/blender-farm/__pycache__')), false, '不留字节码缓存');
 });
 
-// Blender 5.2 把 Denoise 节点的 HDR / Prefilter / Quality 从节点属性改成了输入插口（devbox 真机抓出的 AttributeError）；
-// 这里用一个假的 bpy 把插口路径、旧版属性路径与 media_type 切换都走一遍，不用装 Blender
-test('oidn_denoise.py：Denoise 的 HDR / Prefilter / Quality 走 Blender 5.2 的输入插口（菜单值首字母大写），兼容旧版属性；写单层 EXR / PNG 前先切 media_type', { skip: PY_SKIP }, () => {
-  const code = `
-import importlib.util, json, sys
-spec = importlib.util.spec_from_file_location("oidn", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-
+// 假的 bpy：只实现 setup_compositor / denoise_one / composite / write_preview 用到的那几个对象，按 Blender 5.2 的形态
+// （Denoise 的选项是输入插口；多层 EXR 懒加载时 ima.size 是 (0, 0)）。下面两条 Python 测试共用，不用装 Blender
+const FAKE_BPY_PY = `
 class Sock:
     def __init__(self, name, value=None, items=None):
         self.name, self._v, self.items, self.links = name, value, items, []
@@ -849,8 +845,9 @@ class LegacyDenoise(Node):                       # 旧版：节点属性，枚�
 class Bag: pass
 
 class Image(Bag):
+    SIZE = (16, 9)
     def __init__(self, p):
-        self.filepath, self.size, self.saved = p, (16, 9), None
+        self.filepath, self.size, self.saved = p, Image.SIZE, None
     def save_render(self, p, scene=None):
         self.saved = p
 
@@ -870,6 +867,7 @@ class Links(list):
         l = (a, b); self.append(l); b.links.append(l); return l
     def remove(self, l):
         super().remove(l)
+        l[1].links.remove(l)                           # socket.links 跟节点树的连线一起变，同一棵树连第二帧才不会拆到旧线
 
 class Nodes(list):
     pass
@@ -883,7 +881,7 @@ class Tree:
     def new_node(self, typ):
         n = Node(typ); self.nodes.append(n); return n
 
-def make_bpy():
+def make_bpy(image_size=(16, 9)):
     calls = []
     bpy, scene, r, tree = Bag(), Bag(), Bag(), Tree()
     scene.name = "Scene"
@@ -897,6 +895,7 @@ def make_bpy():
     scene.collection = Bag(); scene.collection.objects = Bag(); scene.collection.objects.link = lambda ob: None
     scene.compositing_node_group = None
     bpy.data = Bag()
+    Image.SIZE = image_size                       # 模拟 ima.size：Blender 5.2 懒加载多层 EXR 时是 (0, 0)
     bpy.data.images = Bag(); bpy.data.images.load = lambda p, check_existing=False: Image(p)
     bpy.data.images.remove = lambda img: None
     bpy.data.cameras = Bag(); bpy.data.cameras.new = lambda name: Bag()
@@ -908,6 +907,15 @@ def make_bpy():
     return bpy, scene, tree, calls
 
 ARGS = Bag(); ARGS.view_transform, ARGS.look, ARGS.exposure = "AgX", "None", 0.0
+`;
+
+// Blender 5.2 把 Denoise 节点的 HDR / Prefilter / Quality 从节点属性改成了输入插口（devbox 真机抓出的 AttributeError）；
+// 这里用一个假的 bpy 把插口路径、旧版属性路径与 media_type 切换都走一遍，不用装 Blender
+test('oidn_denoise.py：Denoise 的 HDR / Prefilter / Quality 走 Blender 5.2 的输入插口（菜单值首字母大写），兼容旧版属性；写单层 EXR / PNG 前先切 media_type', { skip: PY_SKIP }, () => {
+  const code = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("oidn", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+${FAKE_BPY_PY}
 bpy, scene, tree, calls = make_bpy()
 scene, tree, img_node, den, applied = m.setup_compositor(bpy)
 values = (den.inputs["HDR"].default_value, den.inputs["Prefilter"].default_value, den.inputs["Quality"].default_value)
@@ -944,4 +952,89 @@ print(json.dumps({"applied": applied, "values": values, "scene": scene_settings,
   assert.deepEqual(out.upper, [{ hdr: 'input', quality: 'input', prefilter: 'input' }, 'ACCURATE', 'HIGH'], '菜单值是全大写标识符时退回旧值');
   assert.deepEqual(out.bare, { hdr: null, quality: null, prefilter: null }, '两者都没有时不报错，报告里记 null');
   assert.equal(out.oldScene, null, '旧版没有 compositor_denoise_* 属性也不报错');
+});
+
+// Blender 5.2 懒加载多层 EXR：bpy.data.images.load 之后 ima.size 还是 (0, 0)，直接拿去定 resolution 会被静默钳成 4×4
+// （devbox 真机报告里 8 帧全是 width 0 / height 0、ge15Pct 81.25 = 13/16 像素）。这里手写最小的 OpenEXR 头验证改读文件头的路径
+test('oidn_denoise.py：ima.size 为 0 时从 OpenEXR 头的 dataWindow 读画幅（1920×1080）写进 resolution 与报告；头坏了必抛错，绝不把 0 交给 resolution', { skip: PY_SKIP }, () => {
+  const code = `
+import importlib.util, json, os, shutil, struct, sys, tempfile
+spec = importlib.util.spec_from_file_location("oidn", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+${FAKE_BPY_PY}
+MAGIC = b"\\x76\\x2f\\x31\\x01"
+assert m.EXR_MAGIC == MAGIC
+def attr(name, typ, data):
+    return name + b"\\0" + typ + b"\\0" + struct.pack("<i", len(data)) + data
+def exr(w, h, magic=MAGIC, version=0x1402, channels=True, window=None, tail=True):
+    head = magic + struct.pack("<i", version)                      # 0x1402 = 版本 2 + 长名 0x400 + 多部件 0x1000，与真机 f0011.exr 一致
+    if channels:                                                   # dataWindow 前面先放一个 channels 属性，验证会按长度跳过
+        head += attr(b"channels", b"chlist", b"R\\0" + struct.pack("<i", 1) + b"\\0\\0\\0\\0" + struct.pack("<ii", 1, 1) + b"\\0")
+    dw = struct.pack("<iiii", 0, 0, w - 1, h - 1) if window is None else window
+    head += attr(b"dataWindow", b"box2i", dw)
+    if tail:                                                       # 真实文件后面还有 displayWindow 等，这里放两个占位再加头结束符
+        head += attr(b"displayWindow", b"box2i", struct.pack("<iiii", 0, 0, w - 1, h - 1)) + attr(b"lineOrder", b"lineOrder", b"\\0")
+    return head + b"\\0" + b"\\0" * 64                             # 空属性名 = 头结束；后面的偏移表与像素不读
+def write(name, data):
+    p = os.path.join(d, name)
+    with open(p, "wb") as fh: fh.write(data)
+    return p
+def raises(path):
+    try:
+        m.read_exr_size(path); return None
+    except RuntimeError as e:
+        return str(e)
+d = tempfile.mkdtemp(prefix="bf-exr-")
+try:
+    good = write("f0011.exr", exr(1920, 1080))
+    first = write("first.exr", exr(320, 180, version=2, channels=False, tail=False))               # dataWindow 是唯一属性、不带标志位
+    offset = write("offset.exr", exr(640, 360, window=struct.pack("<iiii", 100, 200, 739, 559)))   # dataWindow 不从 0 起
+    bad = {"magic": write("bad.exr", b"\\x01\\x31\\x2f\\x76" + struct.pack("<i", 2) + b"\\0"),
+           "empty": write("empty.exr", b""),
+           "header": write("short.exr", MAGIC + b"\\x02\\x00"),                                    # 版本号都没读完
+           "noWindow": write("nodw.exr", MAGIC + struct.pack("<i", 2) + attr(b"lineOrder", b"lineOrder", b"\\0") + b"\\0"),
+           "type": write("wrongtype.exr", exr(1920, 1080, window=struct.pack("<iii", 0, 0, 10))),    # 长度 12 不是 box2i 的 16
+           "rect": write("rect.exr", exr(1920, 1080, window=struct.pack("<iiii", 10, 0, 9, 1079)))}  # xMax < xMin
+    errors = {k: raises(p) for k, p in bad.items()}
+    # ima.size = (0, 0)：改读文件头，1920×1080 写进 scene.render 与报告
+    bpy, scene, tree, calls = make_bpy(image_size=(0, 0))
+    scene, tree, img_node, den, _ = m.setup_compositor(bpy)
+    res = m.denoise_one(bpy, scene, tree, img_node, den, good, os.path.join(d, "out", "f0011"), ARGS)
+    lazy = (res["width"], res["height"], scene.render.resolution_x, scene.render.resolution_y)
+    off = m.denoise_one(bpy, scene, tree, img_node, den, offset, os.path.join(d, "out", "f0003"), ARGS)
+    # 损坏头：抛 RuntimeError，resolution 保持上一次的值（不写 0，否则 Blender 静默钳成 4×4）
+    err = None
+    try:
+        m.denoise_one(bpy, scene, tree, img_node, den, bad["type"], os.path.join(d, "out", "bad"), ARGS)
+    except RuntimeError as e:
+        err = str(e)
+    kept = (scene.render.resolution_x, scene.render.resolution_y)
+    # ima.size 正常时直接用，不碰文件（src 不存在也行）
+    bpy3, scene3, tree3, _ = make_bpy(image_size=(640, 360))
+    scene3, tree3, img3, den3, _ = m.setup_compositor(bpy3)
+    res3 = m.denoise_one(bpy3, scene3, tree3, img3, den3, os.path.join(d, "missing.exr"), os.path.join(d, "out", "f0009"), ARGS)
+    out = {"good": m.read_exr_size(good), "first": m.read_exr_size(first), "offset": m.read_exr_size(offset), "errors": errors,
+           "lazy": lazy, "off": (off["width"], off["height"]), "err": err, "kept": kept,
+           "direct": (res3["width"], res3["height"], scene3.render.resolution_x, scene3.render.resolution_y)}
+finally:
+    shutil.rmtree(d, ignore_errors=True)
+out["cleaned"] = not os.path.isdir(d)
+print(json.dumps(out))
+`;
+  const r = runPy(['-c', code, path.join(ROOT, 'tools/blender-farm/oidn_denoise.py')]);
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout.trim().split('\n').at(-1));
+  assert.deepEqual(out.good, [1920, 1080], '真机同款版本位（0x1402）、dataWindow 前有 channels 属性：读到 1920×1080');
+  assert.deepEqual(out.first, [320, 180], 'dataWindow 是唯一属性、不带标志位也行');
+  assert.deepEqual(out.offset, [640, 360], 'dataWindow 不从 0 起按 xMax − xMin + 1 算');
+  assert.ok(out.errors.magic.includes('魔数') && out.errors.empty.includes('魔数'), '魔数不符 / 空文件：抛错');
+  assert.ok(out.errors.header.includes('截断'), '版本号都没读完：抛错');
+  assert.ok(out.errors.noWindow.includes('没有 dataWindow'), '没有 dataWindow：抛错');
+  assert.ok(out.errors.type.includes('长度 12'), 'dataWindow 长度不对：抛错');
+  assert.ok(out.errors.rect.includes('不是合法矩形'), 'xMax < xMin：抛错');
+  assert.deepEqual(out.lazy, [1920, 1080, 1920, 1080], 'ima.size 为 (0, 0) 时改读 EXR 头：1920×1080 写进 resolution 与报告');
+  assert.deepEqual(out.off, [640, 360], '报告里的画幅跟文件头走');
+  assert.ok(out.err && out.err.includes('长度 12'), '损坏头：denoise_one 抛 RuntimeError，不静默成功');
+  assert.deepEqual(out.kept, [640, 360], '抛错时 resolution 保持上一次的值，绝不写 0（会被 Blender 钳成 4×4）');
+  assert.deepEqual(out.direct, [640, 360, 640, 360], 'ima.size 正常时直接用，不读文件');
+  assert.equal(out.cleaned, true, '临时目录清掉');
 });

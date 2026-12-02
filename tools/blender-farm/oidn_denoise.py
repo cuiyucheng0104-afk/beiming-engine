@@ -28,6 +28,7 @@
 import argparse
 import json
 import os
+import struct
 import sys
 
 import numpy as np
@@ -192,6 +193,56 @@ def judge_seam(metrics, thresholds):
     metrics["status"] = status
     metrics["ratioOnly"] = ratio_only
     return metrics
+
+
+# ───────────────────────── OpenEXR 文件头（纯 Python，不依赖 Blender） ─────────────────────────
+
+EXR_MAGIC = b"\x76\x2f\x31\x01"
+
+
+def _read_cstring(fh, what):
+    out = bytearray()
+    while True:
+        c = fh.read(1)
+        if not c:
+            raise RuntimeError(f"OpenEXR 头意外结束（读 {what} 时）")
+        if c == b"\0":
+            return bytes(out)
+        out += c
+
+
+def read_exr_size(path):
+    """从 OpenEXR 第一个部件的头里读画幅 (宽, 高)：dataWindow 属性（box2i：xMin yMin xMax yMax，小端 int32）。
+
+    Blender 5.2 懒加载多层 EXR：bpy.data.images.load 之后 ima.size 还是 [0, 0]，拿它定 resolution 会被静默钳成 4×4。
+    这里只读文件头（魔数、版本号、一串「名字\\0 类型\\0 长度 数据」属性，空名字结束），不用 OpenEXR 库。
+    头坏了、没有 dataWindow 或画幅不是正数都抛 RuntimeError。
+    """
+    with open(path, "rb") as fh:
+        if fh.read(4) != EXR_MAGIC:
+            raise RuntimeError(f"不是 OpenEXR 文件（魔数不符）：{os.path.basename(path)}")
+        if len(fh.read(4)) != 4:                                 # 版本号 + 标志位（多部件 0x1000、长名 0x400 等），这里不用
+            raise RuntimeError(f"OpenEXR 头被截断：{os.path.basename(path)}")
+        while True:
+            name = _read_cstring(fh, "属性名")
+            if not name:                                         # 空属性名 = 这一个部件的头结束
+                break
+            typ = _read_cstring(fh, "属性类型")
+            raw = fh.read(4)
+            if len(raw) != 4:
+                raise RuntimeError(f"OpenEXR 头被截断（{name.decode('latin-1')} 的长度）：{os.path.basename(path)}")
+            (size,) = struct.unpack("<i", raw)
+            data = fh.read(size)
+            if size < 0 or len(data) != size:
+                raise RuntimeError(f"OpenEXR 头被截断（{name.decode('latin-1')} 的数据）：{os.path.basename(path)}")
+            if name == b"dataWindow":
+                if typ != b"box2i" or size != 16:
+                    raise RuntimeError(f"dataWindow 的类型 {typ.decode('latin-1')} / 长度 {size} 不认识：{os.path.basename(path)}")
+                x0, y0, x1, y1 = struct.unpack("<iiii", data)
+                if x1 < x0 or y1 < y0:
+                    raise RuntimeError(f"dataWindow 不是合法矩形（{x0}, {y0}）–（{x1}, {y1}）：{os.path.basename(path)}")
+                return x1 - x0 + 1, y1 - y0 + 1
+    raise RuntimeError(f"OpenEXR 头里没有 dataWindow：{os.path.basename(path)}")
 
 
 # ───────────────────────── Blender 5.2 合成器降噪 ─────────────────────────
@@ -368,10 +419,15 @@ def denoise_one(bpy, scene, tree, img_node, den, src, out_stem, args):
                 links.remove(l)
             links.new(out_sock, in_sock)
         r = scene.render
-        r.resolution_x, r.resolution_y = int(ima.size[0]), int(ima.size[1])
+        w, h = int(ima.size[0]), int(ima.size[1])
+        if w <= 0 or h <= 0:                                     # Blender 5.2 懒加载多层 EXR 时 ima.size 是 [0, 0]：改读文件头
+            w, h = read_exr_size(src)
+        if w <= 0 or h <= 0:                                     # 绝不把 0 交给 resolution_x / y（Blender 会静默钳成 4×4）
+            raise RuntimeError(f"无法从 EXR 读取有效画幅：{os.path.basename(src)}")
+        r.resolution_x, r.resolution_y = w, h
         exr_path = composite(bpy, scene, out_stem)
         png_path = write_preview(bpy, scene, exr_path, out_stem + ".png", args)
-        return {"exr": exr_path, "png": png_path, "width": int(ima.size[0]), "height": int(ima.size[1])}
+        return {"exr": exr_path, "png": png_path, "width": w, "height": h}
     finally:
         img_node.image = None
         bpy.data.images.remove(ima)
