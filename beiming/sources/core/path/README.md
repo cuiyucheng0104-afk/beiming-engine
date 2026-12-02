@@ -75,7 +75,7 @@ node beiming/sources/core/chassis/limits.mjs [--bin core-render]   # 写 chassis
 BEIMING_CORE_TEST_PACKS=<包目录>[:<包目录>…] node beiming/sources/core/chassis/rerender.mjs [--bin core-render] [--frame k] [--spp 256] [--width 1280 --height 720] [--seed 0]
 ```
 
-同一个场景包、同一帧、同一个内核种子（`THREERT_SEED`），两个独立的 `render-pack` 进程各渲一遍，比每个产物的 sha256：`--passes` 的每个通道文件（`color.f32` 是未降噪的颜色；带 `--light-paths`，八个光路通道与三层表面颜色一起出）、`--hdr` 的线性颜色（降噪之后）、PNG；两遍的文件名取并集，只有一遍写了的文件也算不同。软件求交（`THREERT_HWRT=0`）与硬件求交（开得起来时）各两遍；每种求交第一遍的出层各转一次多层 EXR（`passes-exr.mjs`）读回逐位比。结果写 `chassis/rerender/<显卡加后端>.json`，随提交入库（记录格式 `core-rerender/0.2`：EXR 往返记在每种求交名下；RTX 5090 那份已在 2026-12-01 按 `0.2` 重量：两个包、两种求交各两遍逐位相同，EXR 往返逐位相同；苹果 M5 Pro 那份还是 `0.1` 时量的，没有光路通道、EXR 往返只做了软件求交那一遍，没重量）。`--hdr` 的降噪器跟着程序走，默认的构建档是小波；要量带 OIDN 的那一档，用 `--bin` 指向带 OIDN 的程序。场景包不进仓库，记录里只有包的 id 与内容摘要（包里全部文件按相对路径排序，路径加内容一起算 sha256），不写目录；`--frame` 不给时取包帧数的一半向下取整。两遍有不同或 EXR 往返不同退出 4（记录照写），没给场景包或拿不到显卡退出 3。
+同一个场景包、同一帧、同一个内核种子（`THREERT_SEED`），两个独立的 `render-pack` 进程各渲一遍，比每个产物的 sha256：`--passes` 的每个通道文件（`color.f32` 是未降噪的颜色；带 `--light-paths`，八个光路通道与三层表面颜色一起出）、`--hdr` 的线性颜色（降噪之后）、PNG；两遍的文件名取并集，只有一遍写了的文件也算不同。软件求交（`THREERT_HWRT=0`）与硬件求交（开得起来时）各两遍；每种求交第一遍的出层各转一次多层 EXR（`passes-exr.mjs`）读回逐位比。结果写 `chassis/rerender/<显卡加后端>.json`，随提交入库（记录格式 `core-rerender/0.2`：EXR 往返记在每种求交名下；RTX 5090（Vulkan）与苹果 M5 Pro（Metal）两份记录均已按内核源码摘要 `79f9130638d69ee9` 与 `0.2` 格式重登，场景包由 `../chassis/refpack-studio.mjs` 程序化生成且不含任何外部私有素材：`pack:studio-still@1` 第 0 帧 `contentSha256` `f78c428a…` 与 `pack:studio-motion@1` 第 12 帧 `contentSha256` `e4db85f4…`，1280×720、256 采样、种子 0，两台机器上两个包、两种求交各两遍均逐位相同，单趟包含 8 个光路通道与 4 个分灯组，双模式 54 通道 EXR 往返均逐位相同；RTX 5090 独占 `trace_ms` 为软件求交 1648.6 / 1607.8 ms、1782.7 / 1715.4 ms 与硬件求交 1008.1 / 1018.7 ms、830.8 / 871.4 ms，苹果 M5 Pro 为软件求交 7298.6 / 7314.5 ms、7373.8 / 8418.9 ms 与硬件求交 8527.9 / 8543.8 ms、10416.1 / 11964.7 ms）。`--hdr` 的降噪器跟着程序走，默认的构建档是小波；要量带 OIDN 的那一档，用 `--bin` 指向带 OIDN 的程序。场景包不进仓库，记录里只有包的 id 与内容摘要（包里全部文件按相对路径排序，路径加内容一起算 sha256），不写目录；`--frame` 不给时取包帧数的一半向下取整。两遍有不同或 EXR 往返不同退出 4（记录照写），没给场景包或拿不到显卡退出 3。
 
 ## 采样批次与读回
 
@@ -130,7 +130,7 @@ core-render render-pack <包目录> -o out.png [--frame k] [--spp N] [--width W 
 - 一行实例这一帧画不画：左上 3×3 的九个数全为 0 的不建（契约 5.4）；九个数不全为 0 但行列式为 0 的（压扁成一个面、一条线），内核建场景时也不画（按 32 位浮点算，行列式的绝对值不超过 1e-30 就算 0），即行列式为 0 的那一帧这个实例不画。`pack-info` 的 `drawn` 与 `triangles` 都不算它。相机与灯（平行光那一行不读，除外）的矩阵不一样：左上 3×3 行列式为 0 时拆不出朝向，报 `contract.unsupported-input`（`at` 是 `frames.camera.file`、`frames.lights.file`）。开着快门时相邻两行各自合法、插值出的相机矩阵却压扁的（比如前后两帧镜像相反），同样报 `contract.unsupported-input`（`at` 是 `frames.camera`）。实例表可以是 0 行，建出来什么都不画。
 - 镜像要取反，画面上量得出来：镜像件共用没换绕序的网格，变换后叉乘出的几何法线朝里，不取反就被当成背面（03B 全机第 0 帧平均亮度低约 8%）。守它的有两道：左右对称的小包在显卡上左右两半对得上、去掉内核的取反后分得开；核对记录的 SP7 与它的负对照（读入器不照内核对调顶点时 SP7 必须不过）。做法与 Cycles 的对应见 [STRUCTURES.md](STRUCTURES.md)「与 Cycles、与上游不一样的地方」第 56 条。
 - `--passes 目录`：照输出通道契约（`beiming/kernel/contracts/passes/`）出层，每个通道一个文件，没有文件头、行主序（行从上到下，像素从左到右，一个像素里各分量挨着）、每个数 4 字节小端，文件名「通道名.类型」：`color.f32`（R、G、B、A；RGB 是样本均值、已经预乘 A）、`depth.f32`（Z，平面深度，米；什么都没打到 1e10）、`objectId.u32`（id，实体编号；0 是没打到任何实体）、`objectId.coverage.f32`（coverage：objectId 的两个分量类型不同，另放一个形状相同的文件）、`normal.f32`（X、Y、Z，相机空间：看 -Z、Y 向上）、`motion.f32`（X、Y，像素每帧，见下）、`denoiseAlbedo.f32`（R、G、B）、`denoiseNormal.f32`（X、Y、Z，Cycles 降噪特征的相机空间：看 +Z、Y 向上）；分灯组每组一个 `lightgroup-<名>.f32`（R、G、B；组名按场景包灯清单里第一次出现的次序，没写 `group` 的灯组名就是灯名；文件名里的冒号换成连字符）；外加通道声明 `passes.json`（`passes/0.1`，列这七个固定通道与 `lightgroup:<名>`）。stdout 统计多一段 `passes`：每个通道的文件、形状 `[高, 宽, 分量数]`、分量名与类型。depth、objectId、normal 取辅助样本（每个像素一条，过像素中心、针孔，不取随机数），不做平均；coverage 是首次命中的实体编号等于它的颜色样本所占的比例。背景对相机不可见（`world.visibleToCamera` 是 false）时，相机射线什么都没打到的样本 A 与 RGB 记 0；相机直接看到的可见矩形灯这时不进任何输出（只算几何，与 Cycles 不同，见 [STRUCTURES.md](STRUCTURES.md)「与 Cycles、与上游不一样的地方」第 67 条）。motion 照输出通道契约 5.6（0.2.0-draft，快门角为 0）：辅助样本的命中点在第 F + 1 帧的屏幕位置减它在第 F 帧的（原点左上、y 向下），最后一帧向后差分（第 F 帧减第 F − 1 帧；有没有第 F + 1 帧按场景包的帧数判，不看镜头的 out），只有一帧的包全 0，没打到、某一帧落到相机平面上或背后、命中的实例在另一帧里被隐藏（左上 3×3 九个数全 0）的像素 0；另一帧的位置按两帧的实例矩阵求（M_G × M_F⁻¹ × X），两帧各用自己那一行相机投影。内核只写命中点与物体号（输出缓冲第 8 格），另一帧的位置与投影在宿主一侧用双精度算（`src/motion.rs`），见 [STRUCTURES.md](STRUCTURES.md)「输出通道」。动态网格按命中三角形的重心坐标取点的那一支（`motion::dynamic_point`）只有库测试，端到端没接，差两样：场景包契约的动态网格文件写法还没定（读入器不收带 `dynamic` 的包）；内核的辅助样本现在只写命中点与物体号，还要把命中的三角形号和重心坐标写进输出缓冲第 9 格（现在预留），这是改内核的输出缓冲，冻结标记要升版本。要辅助层不改颜色：同一个包加不加 `--passes`，颜色逐位相同。要辅助层时用内核的另一个变体（编译开关 `aux`：多一个入口 `aux_sample` 跑辅助样本，颜色样本数覆盖率）；不加 `--passes` 时编出来的颜色内核里没有这两样，不为辅助层多花时间。计时在 stdout 统计的 `timings_ms.aux_ms`。
-- `--light-paths`（要同时给 `--passes`）：另出输出通道契约 3.1 的八个光路通道（5.11），每个一个 `<通道名>.f32`（R、G、B）：`diffuseDirect`、`diffuseIndirect`、`glossyDirect`、`glossyIndirect`、`transmissionDirect`、`transmissionIndirect`、`emission`、`environment`，通道声明里跟着列出。口径照 Cycles 的同名渲染层：直接光是相机第一次命中处阴影射线照到的灯加材质采样第 1 次弹射打中的发光与背景，间接光是更深的，按第一次命中处的闭包份额分三类，导出值是光的累加和除以同类表面颜色的累加和（Cycles 读出时的除法，不乘表面颜色）；相机直接看到的发光、背景各进 `emission`、`environment`。三类表面颜色（样本均值）另写 `diffuseColor.f32`、`glossyColor.f32`、`transmissionColor.f32`，不是登记的通道，文件名记在 `passes.json` 的 `ext."core.surfaceColors"` 里，照 Cycles 合成颜色时用：color ≈ Σ 三类（直接 + 间接）× 表面颜色 + emission + environment。只在给了这个参数时内核才多写缓冲：颜色那一趟与不给时是同一个内核，颜色逐位相同；同样的样本再用带编译开关 `light_passes` 的内核跑一趟，只写光路通道，所以路径追踪的时间多一倍（原因见 [STRUCTURES.md](STRUCTURES.md)「输出通道」的「光路通道」）。场景包材质的自发光（`emissionColor` × `emissionStrength`）只在射线打中时计入、不做直接光采样（Cycles 材质的 `emission_sampling = NONE`）。做法与和 Cycles 不一样的地方见 [STRUCTURES.md](STRUCTURES.md)「输出通道」的「光路通道」与第 62 到 64 条。和标准答案机对拍用 `node beiming/sources/core/chassis/lightpaths.mjs --root <参考包根目录>`（测试 `../chassis/lightpaths.test.mjs`）。
+- `--light-paths`（要同时给 `--passes`）：另出输出通道契约 3.1 的八个光路通道（5.11），每个一个 `<通道名>.f32`（R、G、B）：`diffuseDirect`、`diffuseIndirect`、`glossyDirect`、`glossyIndirect`、`transmissionDirect`、`transmissionIndirect`、`emission`、`environment`，通道声明里跟着列出。口径照 Cycles 的同名渲染层：直接光是相机第一次命中处阴影射线照到的灯加材质采样第 1 次弹射打中的发光与背景，间接光是更深的，按第一次命中处的闭包份额分三类，导出值是光的累加和除以同类表面颜色的累加和（Cycles 读出时的除法，不乘表面颜色）；相机直接看到的发光、背景各进 `emission`、`environment`。三类表面颜色（样本均值）另写 `diffuseColor.f32`、`glossyColor.f32`、`transmissionColor.f32`，不是登记的通道，文件名记在 `passes.json` 的 `ext."core.surfaceColors"` 里，照 Cycles 合成颜色时用：color ≈ Σ 三类（直接 + 间接）× 表面颜色 + emission + environment。只在给了这个参数时内核才启用编译开关 `light_passes` 并扩展输出缓冲：颜色、分灯组、降噪特征与光路通道在同一趟 `main` 调度里合流写出，不再另跑第二趟；同批大小下 GPU 提交与同步次数与不给 `--light-paths` 完全一致，且带与不带 `--light-paths` 的颜色与全部辅助层逐位相同（原因与实现见 [STRUCTURES.md](STRUCTURES.md)「输出通道」的「光路通道」；RTX 5090 独占实测 `pack:studio-still@1` 640×360、1024 采样：默认自动批 `trace_ms` 820.3 → 1104.3 ms 即 1.35 倍且 `submits` 20 / `syncs` 19 相同，固定批 `BEIMING_CORE_BATCH=16` 为 863.3 → 1043.5 ms 即 1.21 倍且 `submits` 67 / `syncs` 66 相同，`color.f32` 逐位相同）。场景包材质的自发光（`emissionColor` × `emissionStrength`）只在射线打中时计入、不做直接光采样（Cycles 材质的 `emission_sampling = NONE`）。做法与和 Cycles 不一样的地方见 [STRUCTURES.md](STRUCTURES.md)「输出通道」的「光路通道」与第 62 到 64 条。和标准答案机对拍用 `node beiming/sources/core/chassis/lightpaths.mjs --root <参考包根目录>`（测试 `../chassis/lightpaths.test.mjs`）。
 - 测试在 `../chassis/scenepack.test.mjs`（写出器是同目录的 `scenepack.mjs`，自己拼 GLB）：`BEIMING_CHASSIS_E2E=1` 时现编渲染程序。从 Blender 导出的场景包不进仓库，用环境变量 `BEIMING_CORE_TEST_PACKS` 列出它们的目录（按系统的路径分隔符隔开，每个目录旁边放「目录名.blender-stats.json」），不设就跳过。出层的测试在 `../chassis/passes.test.mjs`：两块前后错开的板（`scenepack.mjs` 的 `platesPack`），测试照内核的取数在 JS 里重算每个颜色样本落在像素里的哪一点、照场景规格自己求交，逐像素对编号、深度、法线与覆盖率，写通道核对记录交给 `passes/check.mjs` 判，并以「辅助层换成颜色样本的平均」做负对照；同一个文件还查透明度、加辅助层不改颜色、只有一帧的包 motion 全 0、两份从 Blender 导出的包每个通道的文件。motion 的解析对拍在 `../chassis/motion.test.mjs`：`scenepack.mjs` 的 `movingPack` 写三帧的包（板平移、板旋转、相机移动并转动），测试照场景规格自己求交、照两帧的矩阵在双精度里投影，第 0、1 帧往后差分、最后一帧往前差分，物体内部（离板边 2 厘米以上）的像素每个分量差不超过 1e-4 像素，软件求交与默认求交各一遍，方向取反的负对照必须对不上。
 - 和 Cycles 的 Vector 通道交叉核对（一次，不当门）：Cycles 的 `primitive_motion_vector`（`kernel/geom/primitive.h`，读的是 Blender v5.2.3 的源码）返回 `(上一帧 − 本帧, 本帧 − 下一帧)` 的光栅位置差；光栅坐标 y 向上、关掉运动模糊时上一帧与下一帧取整帧的 F − 1 与 F + 1，这两样是从下面的读数推出来的（宿主一侧同步相机与物体运动的源码本机没有，没核）。所以换成输出通道契约 5.6 的口径是 `(−Z, +W)`：后两个分量取负得到「下一帧减本帧」，再把 y 翻成向下（−W 取负）。核法：苹果 M5 Pro 上的 Blender 5.2.0（Cycles，CPU），把 03B 零件 L-1 的场景包第 11、12、13 帧的实例矩阵与相机打成关键帧、关运动模糊、开 Vector 与物体编号，渲第 12 帧 320×180、每像素 1 个样本、高斯像素滤波宽 0.01（样本贴着像素中心）；核心同一帧同尺寸出 motion。比编号层 3×3 邻域都是同一个实体、两边编号也相同的 51281 个像素（核心 motion 的长度中位 0.571、最大 1.410 像素）：`(−Z, +W)` 和核心的差，中位 1.59e-4、99% 分位 2.08e-4、最大 2.51e-4 像素；`(−Z, −W)`（不翻 y）最大差 2.08 像素；`(−X, +Y)`（向后差分）中位 0.0116、最大 0.507 像素；`(Z, W)` 中位 1.0。差的那 1e-4 像素多半来自关键帧按位置、旋转、缩放拆回矩阵的舍入与像素滤波的抖动，没有往下查。核对用的 Blender 脚本与比对脚本没进仓库（读的场景包不在仓库里）。
 - 读回一致性：调试开关 `BEIMING_CORE_FILM_DUMP=<文件>` 让 `core-render` 把读回的输出缓冲原样写进这个文件（小端 f32，每个像素 `film_stride` 个 vec4），全局参数原样写进「文件.params」。`../chassis/readback.test.mjs` 照读回的写法（`src/gpu.rs` 的 `Gpu::render`、`src/main.rs` 的 `write_passes`）在 JS 里从原值重算每个通道，和落盘的通道文件逐位比（七个文件全部逐位相同）；motion 不是着色器写的，拿缓冲第 8 格的命中点在双精度里重算，差不超过 1e-6 像素。负对照：每个文件改一位都被查出，换另一帧的缓冲去对，颜色、深度、覆盖率都对不上。
@@ -199,6 +199,19 @@ node beiming/sources/core/chassis/oidn-parity.mjs [--device cpu|cuda|metal] [--p
 前八行是 OIDN 2.5 档；后四行是 OIDN 2.3 档（`--build oidn23`，链接 Blender 4.5.16 自带的 OIDN 2.3.3，参考也由它渲），记录是 `linux-x64-oidn23-*.json`。Blender 4.5 存的多层 EXR 是单部件，读法同样支持。Mac 上没有 Blender 4.5，2.3 档只在 Linux 上编过、对拍过。
 
 同一份带噪输入，降噪前后最大绝对差约 8.7（`ACCURATE`），所以这一帧的降噪确实动了画面。5090 上 `render-pack` 同包同帧（`part_03B` 第 12 帧）默认档与 OIDN 档的出层逐位相同，stats 的 `denoise` 分别是 `atrous` 与 `oidn`。CPU 上留下的那点差（两台机器都约是判据的 0.5%）没再追：Metal 与 CUDA 都逐位相同，说明参数与输入的取法一致；CPU 一侧的差可能来自 Cycles 读渲染缓冲时乘 1/采样数与 EXR 里存的均值在末位上的不同，没有验证。
+
+### 对拍阶梯第 3、4 级重登（`79f9130638d69ee9`）
+
+在合并面光立体角与近距求交修正、单趟光路合流及硬件求交过程几何择近修复后的当前内核（源码摘要 `79f9130638d69ee9`）上，于 RTX 5090（Linux，Vulkan）重跑第 3 级（`level3.mjs`）与第 4 级（`level4.mjs`）【实测】：
+
+- **第 3 级（`level3.mjs`）**：6 组程序化材质球参考包全部通过，退出 0（含首次负对照另编，总墙钟 359.9 秒），全部 HDR-FLIP 低于 1.25× 地板且 Welch 显著比例为 0、p 值直方图平：`l3-furnace-rough-m0` 2.801e-4 / 3.481e-4、`l3-furnace-rough-m1` 4.089e-4 / 5.128e-4、`l3-furnace-base` 7.406e-4 / 8.991e-4、`l3-area-rough-m0` 7.552e-3 / 9.338e-3、`l3-area-rough-m1` 1.758e-2 / 2.160e-2、`l3-area-base` 1.114e-2 / 1.320e-2；两条负对照（关闭多重散射 GGX 能量补偿、常量世界强行开回环境光源采样）均判出。
+- **第 4 级（`level4.mjs`）**：
+  - `l4/b`：`l4-point`（`color` 8.573e-3 / 1.062e-2，Welch 5.1e-4 平，能量比 0.9999）、`l4-sun`（`color` 3.544e-3 / 4.008e-3，Welch 0 平，能量比 1.0000）全过。
+  - `l4/c`：构造灯光链接自检通过（`keyMax = 0`、`colorMax = 0`）；参考包链接比值 3.964e-3 对 Cycles 收敛图 3.960e-3。
+  - `l4/d`：`l4-bevel`（`color` 5.373e-4 / 6.388e-4，高光 IoU 0.9974、圆角剖面 RMS 0.0985 度、高光带宽相对差 0.0055；降噪前 5.373e-4 / 5.099e-4、降噪后 6.164e-3 / 9.058e-4）与 `l4-ao`（`color` 2.308e-3 / 3.017e-3，勾线 IoU 0.9675；降噪前 2.308e-3 / 2.411e-3、降噪后 4.030e-3 / 2.071e-3）全过。
+  - `l4/e`：`l4-mirror`（`color` 1.082e-2 / 1.357e-2，高光 IoU 0.9971；降噪前 1.082e-2 / 1.085e-2、降噪后 1.336e-2 / 9.641e-3）全过。
+  - `l4/a`：27 个高光取值点中 `r013` 与 `r022` 共 18/18 全过；`r006` 9/9 的 HDR-FLIP、能量比（0.9999–1.0000）与零自检均过，保留既有已知 6 帧（`k1#0/#1`、`k4#1`、`k10#0/#1/#2`）参考包单精度 `asin` 相消导致的 Welch `flat = false`（见 [STRUCTURES.md](STRUCTURES.md) 第 50 条与 `beiming/verify/signoffs.json`）。
+  - 5 条负对照（关灯光链接、矩形灯去 MIS、去阴影终止偏移、倒角退回着色法线、遮蔽恒 1）全部判出。
 
 ### 对拍阶梯第 5 级
 
@@ -275,6 +288,27 @@ node beiming/sources/core/chassis/level5.mjs --root <参考包根目录> [--only
 
 **旧包为什么不过**【实测】：不是轮廓或折边的着色。旧场景包里眼线两块饰板的正面是自相交的面：轮廓的窄处只有 1.7 毫米宽，0.5 毫米的倒角把两侧的边挤到交叉，三角化之后有重合、朝向相反的三角形（每块 385.6 mm²）。光线打到重合的哪一片由求交器在等距离时的取舍决定，没有定义：打到朝外的一片正常着色，打到朝里的一片被 Cycles 当成背面、连每角法线一起翻面，全黑。Cycles 自己两种设备在这里就对不上，核心与显卡版一致：同一个像素处理器版参考 0.0001、显卡版（OptiX，16 个种子）0.2857、核心 0.2851。`color` 上核心与参考显著不同的像素 1634 个，按几何算出的「重合反向三角形可见」的 1533 个像素盖住其中 1505 个。只剔这块区域（外扩 12 像素），旧包生产参考种子 0 的 `color` 从 1.34 倍降到 0.85、`diffuseDirect` 从 1.33 降到 0.83；这块区域亮度梯度大，所以早先按「边」统计时显得是边上的偏差。修法在模型一侧：倒角收到不再自相交为止，新场景包里反向三角形只剩 0.01 mm²，别的网格、相机、灯与旧包逐字节相同。导出器从此拒绝这样的面（[../../blender/README.md](../../blender/README.md)「导出场景包」）。
 
+**公开程序化棚拍参考包重登（`79f9130638d69ee9`）**【实测】：为不依赖任何外部私有素材即可复现第 5 级全通道与负对照，新增程序化场景包生成器 `../chassis/refpack-studio.mjs`（独立单测 `../chassis/refpack-studio.test.mjs`），确定性产出 `pack:studio-still@1`（`contentSha256` `f78c428a…`，8,908 个三角形、12 个实体：镜面金属地面、哑光棚拍背景、4 颗金属与电介质多粗糙度材质球、倒角陶瓷块、`ao` + `smoothstep` + `mix` 缝隙双块、不对称楔块与其镜像实例、自发光灯条，以及分属 `key`、`fill`、`rim`、`top` 四个分灯组的矩形柔光灯）。参考包按 640 × 360、每种子 1024 采样、16 个种子、收敛图 16384 采样由 Blender 5.2.3 Cycles（CPU，`gpuPeakMiB = 0`，重跑逐位相同）产出两套参考（物理 `sha256:264e7c56…`，生产 `sha256:02eff75f…`；二进制参考包留存在测试机，不入仓库）。内核源码摘要 `79f9130638d69ee9`，RTX 5090（Linux，Vulkan），单趟 `--light-paths`：
+
+| 通道 | 物理：能量比 | 物理：旧判法倍数 | 物理：新判法倍数 | 生产：能量比 | 生产：旧判法倍数 | 生产：新判法倍数 | 判（新判法） |
+|---|---|---|---|---|---|---|---|
+| `color` | 1.0000 | 0.99 | 0.99 | 1.0002 | 0.94 | 0.94 | 过 |
+| `diffuseDirect` | 1.0000 | 0.98 | 0.98 | 1.0000 | 0.98 | 0.98 | 过 |
+| `diffuseIndirect` | 1.0005 | 1.02 | 1.02 | 1.0000 | 0.91 | 0.91 | 过 |
+| `glossyDirect` | 1.0000 | 1.03 | 1.02 | 1.0000 | 1.03 | 1.02 | 过 |
+| `glossyIndirect` | 0.9999 | 0.99 | 0.99 | 1.0011 | 0.91 | 0.91 | 过 |
+| `emission` | 1.0000 | 1.06 | 1.03 | 1.0000 | 1.06 | 1.03 | 过 |
+| `environment` | 1.0000 | 0.94 | 0.96 | 1.0000 | 0.94 | 0.96 | 过 |
+| `lightgroup:fill` | 1.0000 | 0.96 | 0.97 | 1.0000 | 0.83 | 0.81 | 过 |
+| `lightgroup:key` | 0.9999 | 0.97 | 0.98 | 0.9999 | 0.85 | 0.84 | 过 |
+| `lightgroup:rim` | 1.0000 | 0.97 | 0.97 | 1.0008 | 0.86 | 0.84 | 过 |
+| `lightgroup:top` | 0.9999 | 0.96 | 0.98 | 1.0000 | 0.85 | 0.83 | 过 |
+
+透射两层两套均两边逐位全黑，判过。亮度分位（核心对参考的相对差）：物理参考第 1、50、99 分位 +0.01%、−0.01%、0.00%，生产参考 0.00%、+0.01%、0.00%。16 次渲染独占计时墙钟（含逐进程冷启编译与读包）：物理 187.7 秒、生产 188.6 秒。退出 0，两套全部通过且新旧判法均在 1.25× 门内。两条负对照均判出：
+
+- 生产参考不夹取、不滤光泽：7 个通道 HDR-FLIP 判不过（`color` 3.88 倍、`diffuseIndirect` 4.72 倍且能量比 1.228、`glossyIndirect` 4.26 倍且能量比 1.105、`lightgroup:fill` 3.38 倍且能量比 1.078、`lightgroup:key` 4.45 倍、`lightgroup:rim` 3.17 倍、`lightgroup:top` 7.35 倍）。
+- 每盏灯功率乘 1.05：全部 4 个分灯组在新判法（`fill` 0.81 → 2.09 倍、`key` 0.84 → 2.38 倍、`rim` 0.84 → 1.96 倍、`top` 0.83 → 2.41 倍）与旧判法（0.83–0.86 → 1.53–2.02 倍）下均单靠 HDR-FLIP 即从过翻为不过，其中 `fill`（1.05004）与 `rim`（1.05079）能量比亦出门。
+
 ### 对拍阶梯第 6 级
 
 ```sh
@@ -289,6 +323,11 @@ node beiming/sources/core/chassis/level6.mjs [--only denoise,features,color,isol
 - 负对照（`isolation`，判，色彩一半）：帧源出片链（`../source.mjs`）调 `render-pack --passes --no-denoise`，层直接从内核读回的输出缓冲写，不经降噪、不经 `src/post.rs` 的调色（曝光、泛光、局部曝光、色调映射、sRGB 编码只给 `-o` 的 PNG）。负对照在 `out/` 下的源码副本里把 `post::finish` 的曝光乘 0.25 另编，同一个场景包经帧源出一帧：color 层必须逐字节不变，预览 PNG 必须变。`level6.test.mjs` 另有一条不要显卡的检查：帧源的调用带 `--no-denoise` 与 `--passes`、不带 `--hdr`，层文件都是 `.f32`、`.u32`。
 - 帧源出片链里降噪后的颜色不进出层（输出通道契约第 1 节），要降噪后的线性颜色从 `--hdr` 出，见上面「降噪的口径」。
 - 采样图案不照搬 Cycles 的表式 Sobol 与蓝噪声，理由见 [STRUCTURES.md](STRUCTURES.md)「随机维度」。
+- **重登读数（`79f9130638d69ee9`，Blender 5.2.3 LTS / OIDN 2.5.0 / OCIO 2.5.0）**【实测】：两台机器均整套退出 0。
+  - 降噪一半（`denoise`，预过滤 `ACCURATE`，门 1e-3）：RTX 5090（Linux，OIDN 构建档 `62372efecc1ae9f6`）CPU 最大绝对差 1.488e-4、最大相对差 6.286e-6（比值 0.0046，过），CUDA 0 / 0 逐位相同（过）；苹果 M5 Pro（macOS，OIDN 构建档 `1a897f91f8e13589`）CPU 最大绝对差 1.488e-4、最大相对差 5.367e-6（比值 0.0052，过），Metal 0 / 0 逐位相同（过）；带噪输入对 `Combined` 最大绝对差 8.65–8.76。
+  - 特征层（`features`，RTX 5090，64 采样，只记不判）：程序化取值点代表读数与 [STRUCTURES.md](STRUCTURES.md)「降噪特征的规则」一致（例如 `l3-area-rough-m0` 反照率均值差 7.191e-3 / 法线 1.464e-4，`l4-bevel` 2.888e-2 / 1.597e-4，`l4-ao` 5.887e-2 / 6.058e-5，`l4-mirror` 2.555e-1 / 4.342e-1）。
+  - 色彩一半（`color`，AgX Medium High Contrast，sRGB，门 1e-4 / 1 级）：交付链 `gray` 1.746e-5、`saturated` 1.824e-5（Linux）/ 1.848e-5（macOS）、`knee` 1.740e-5，8 位最大级差均为 0；线性 1.0 以上 24 级高光逐级上升（最小步长 4.981e-3）；两张三维表对调次序负对照均判出（`gray` 6.087e-2 / 15 级、`saturated` 7.136e-1 / 182 级、`knee` 5.809e-1 / 148 级）；OCIO 直算对 16 位 PNG 差 3.034e-5。
+  - 负对照（`isolation`，`post::finish` 曝光乘 0.25）：两机均 `color.f32` 逐字节不变、预览 PNG 变化，过。
 
 ### 光路通道对拍
 
@@ -327,6 +366,7 @@ node beiming/sources/core/chassis/lightpaths.mjs --root <参考包根目录> [--
 
 - 负对照两条两台都判得出：「直接光与间接光对调」「光泽并进漫反射」在五包上都判不过；在两道门全过的 `l4-mirror` 上，两条都让漫反射、光泽的直接与间接四层不过，`l4-bevel` 上前一条四层都不过、后一条两层直接光不过，所以判得出不靠原本就不过的那几层。
 - 口径差（只记）：核心一侧 Σ 三类（直接 + 间接）× 表面颜色 + `emission` + `environment` 对 color 的整帧相对差在 2.5e-10 到 7.4e-6 之间（`l4-mirror` 最大）；参考包的收敛图没有 `diffuseColor`、`glossyColor`、`transmissionColor` 三层，记 null。
+- **单趟合流后重登（`79f9130638d69ee9`，RTX 5090 Vulkan）**【实测】：同一套光路小套五个场景包（含两条负对照，独占计时整轮 1674.9 秒，`missing` 为空）经单趟 `--light-paths` 重跑后，上表全部非零通道的 HDR-FLIP、Welch 显著比例、能量比与全黑层判定均与旧两趟版（`66f43b7aec8d1467`）到所列位数完全一致（口径差 3.84e-9 到 7.40e-6；两条负对照均判出），单趟合流无画质退化。
 
 **没覆盖到的**：
 
