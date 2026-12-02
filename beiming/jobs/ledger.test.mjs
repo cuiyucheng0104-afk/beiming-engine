@@ -1034,3 +1034,251 @@ test('A15-24 慢刷盘下 4 进程并发追加不因单进程连抢或重复刷�
   assert.deepEqual(rows.map(row => row.seq), Array.from({ length: 60 }, (_, index) => index + 1));
   assert.equal(new Set(rows.map(row => row.jobId)).size, 60);
 });
+
+test('进程审计安全落地：严防符号链接越权写审计文件、严禁放进沙箱工作区', (t) => {
+  const base = tempDir(t, 'proc-audit-sec');
+  const wsDir = join(base, 'ws');
+  const outsideDir = join(base, 'outside');
+  const hostAuditDir = join(base, 'host-audit');
+  mkdirSync(wsDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  mkdirSync(hostAuditDir, { recursive: true });
+
+  const sampleRecord = {
+    jobId: 'job-sec-1',
+    attempt: 1,
+    processes: [{ pid: 1234, file: 'core-render', args: ['--host', 'offscreen'], in: 0, out: 2 }],
+  };
+
+  // 1. 审计目录落在沙箱工作区内或与工作区重叠：一律拒收
+  assert.throws(
+    () => jobs.appendProcessAudit(join(wsDir, 'audit'), sampleRecord, { workspaceDir: wsDir }),
+    (err) => err?.code === 'contract.bad-path',
+  );
+  assert.throws(
+    () => jobs.appendProcessAudit(wsDir, sampleRecord, { workspaceDir: wsDir }),
+    (err) => err?.code === 'contract.bad-path',
+  );
+  assert.throws(
+    () => jobs.appendProcessAudit(base, sampleRecord, { workspaceDir: wsDir }),
+    (err) => err?.code === 'contract.bad-path',
+  );
+
+  // 2. 符号链接防线：审计目录本身是软链、父目录含软链、目标审计文件是软链全部拒收，绝不写穿到外部目录
+  if (process.platform !== 'win32') {
+    const linkDir = join(base, 'link-audit');
+    symlinkSync(outsideDir, linkDir);
+    assert.throws(
+      () => jobs.appendProcessAudit(linkDir, sampleRecord, { workspaceDir: wsDir }),
+      (err) => err?.code === 'contract.bad-path',
+    );
+    assert.throws(
+      () => jobs.appendProcessAudit(join(linkDir, 'nested'), sampleRecord, { workspaceDir: wsDir }),
+      (err) => err?.code === 'contract.bad-path',
+    );
+
+    const targetOutside = join(outsideDir, 'stolen.jsonl');
+    writeFileSync(targetOutside, 'ORIGINAL\n');
+    symlinkSync(targetOutside, join(hostAuditDir, 'job-sec-1.process-audit.jsonl'));
+    assert.throws(
+      () => jobs.appendProcessAudit(hostAuditDir, sampleRecord, { workspaceDir: wsDir }),
+      (err) => err?.code === 'contract.bad-path',
+    );
+    assert.equal(readFileSync(targetOutside, 'utf8'), 'ORIGINAL\n', '软链指向的外部文件绝不能被追加');
+    assert.throws(
+      () => jobs.readProcessAudit(hostAuditDir, { jobId: 'job-sec-1', attempt: 1, workspaceDir: wsDir }),
+      (err) => err?.code === 'contract.bad-path',
+    );
+  }
+
+  // 3. 合法宿主独占目录写入并按 (jobId, attempt) 严格读回
+  const cleanDir = join(base, 'clean-host-audit');
+  jobs.appendProcessAudit(cleanDir, sampleRecord, { workspaceDir: wsDir });
+  const loaded = jobs.readProcessAudit(cleanDir, { jobId: 'job-sec-1', attempt: 1, workspaceDir: wsDir });
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0].jobId, 'job-sec-1');
+  assert.equal(loaded[0].attempt, 1);
+  assert.equal(loaded[0].file, 'core-render');
+});
+
+test('进程审计多步汇总不占成本账本、成本零丢失、跨 attempt 严禁借用与 ENOSPC 可重试补盘', async (t) => {
+  const base = tempDir(t, 'proc-audit-queue');
+  const hostAuditDir = join(base, 'host-audit');
+  const ws = jobs.openWorkspace(join(base, 'ws'));
+  const film = {
+    format: 'film/3.0', id: 'demo', output: { size: [16, 16], fps: '24', frames: 4 },
+    shots: [{ id: 's01', in: 0, out: 4, source: 'core', host: 'offscreen', mode: 'build-script', entry: 'shots/s01.mjs', colorRef: 'scene' }],
+    style: { view: { scene: 'linear', display: 'srgb' } }, predicates: { base: [] }, delivery: { master: 'test' },
+  };
+  writeFileSync(ws.resolve('film.json'), JSON.stringify(film));
+  writeFileSync(ws.resolve('shots/s01.mjs'), 'export const ok = true;\n');
+  ws.commitRevision(0);
+
+  let runCount = 0;
+  const queue = jobs.loadQueue(ws.root, {
+    processAuditDir: hostAuditDir,
+    handlers: {
+      draft: async ({ step, recordProcessAudit }) => {
+        runCount += 1;
+        // 同一轮次两个独立渲染步骤，均须汇总保留、不互相覆盖，且绝不提前占坑成本账本
+        await step('render:core-a', () => {
+          recordProcessAudit({ pid: 3100 + runCount, command: ['node', '/app/beiming/sources/core/render.mjs'], renderer: 'core', step: 'render:core-a', in: 0, out: 2 });
+        });
+        await step('render:core-b', () => {
+          recordProcessAudit({ pid: 3200 + runCount, command: ['node', '/app/beiming/sources/core/render.mjs'], renderer: 'core', step: 'render:core-b', in: 2, out: 4 });
+        });
+        return {
+          ok: true,
+          cost: {
+            gpuSeconds: 12.5 * runCount,
+            tokensByTier: { opus: 5000 * runCount },
+            renderedFrames: 4,
+            deliveredFrames: 4,
+          },
+        };
+      },
+    },
+  });
+
+  // 队列不允许把 processAuditDir 设在工作区内部
+  assert.throws(
+    () => jobs.loadQueue(ws.root, { processAuditDir: join(ws.root, 'jobs', 'audit') }),
+    (err) => err?.code === 'contract.bad-path',
+  );
+
+  // 第 1 轮：多步审计 + 真实成本结算
+  const job = queue.enqueue({ id: 'multi-step', kind: 'draft', rev: 0 });
+  const done1 = await queue.runJob(job.id);
+  assert.equal(done1.status, 'succeeded');
+
+  const ledgerRows = queue.reconcileLedger();
+  assert.equal(ledgerRows.length, 1);
+  assert.equal(ledgerRows[0].gpuSeconds, 12.5, '多步进程审计绝不能提前写零成本行占坑');
+  assert.equal(ledgerRows[0].totalTokens, 5000);
+  assert.equal(ledgerRows[0].renderedFrames, 4);
+
+  const audit1 = queue.readJobProcessAudit(job.id, 1);
+  assert.equal(audit1.length, 2, '同一轮次两步进程审计必须全部保留，不得丢第二步');
+  assert.deepEqual(audit1.map((p) => p.step), ['render:core-a', 'render:core-b']);
+  assert.ok(audit1.every((p) => p.jobId === job.id && p.attempt === 1));
+
+  // 省略 attempt 必须报错；查询未跑的第 2 轮必须为空（绝不借用第 1 轮）
+  assert.throws(() => jobs.readProcessAudit(hostAuditDir, { jobId: job.id, workspaceDir: ws.root }), (err) => err?.code === 'usage.bad-argument');
+  assert.deepEqual(queue.readJobProcessAudit(job.id, 2), []);
+
+  // 第 2 轮（重放）期间模拟 ENOSPC 写盘失败：作业与成本结算照常完成，待盘恢复后 reconcileProcessAudit 补盘成功
+  const origOpenSync = fs.openSync;
+  let failEnospc = true;
+  t.mock.method(fs, 'openSync', (target, ...rest) => {
+    if (failEnospc && typeof target === 'string' && target.endsWith('.process-audit.jsonl')) {
+      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    }
+    return origOpenSync(target, ...rest);
+  });
+
+  const done2 = await queue.replay(job.id);
+  assert.equal(done2.status, 'succeeded');
+  const end2 = done2.events.find((e) => e.attempt === 2 && e.type === 'succeeded');
+  assert.equal(end2.processAuditPending, true);
+  assert.match(end2.processAuditError ?? '', /no space left/);
+
+  const summaryAfterEnospc = queue.summarizeLedger();
+  assert.equal(summaryAfterEnospc.count, 2);
+  assert.equal(summaryAfterEnospc.gpuSeconds, 37.5, '审计 ENOSPC 绝不影响队列成本结算');
+
+  // 恢复磁盘后补盘，第 2 轮两步记录完整可读且与第 1 轮互不混淆
+  failEnospc = false;
+  const rec = queue.reconcileProcessAudit();
+  assert.equal(rec.flushed, 1);
+  assert.equal(rec.pending, 0);
+  const audit2 = queue.readJobProcessAudit(job.id, 2);
+  assert.equal(audit2.length, 2);
+  assert.ok(audit2.every((p) => p.attempt === 2 && p.pid >= 3102));
+});
+
+test('进程审计边界加固：大小写未建子目录重叠拒收、预检 EIO 可重试、异源 (jobId, attempt, instance) 拒收不静默覆盖', async (t) => {
+  const base = tempDir(t, 'proc-audit-harden');
+  const wsDir = join(base, 'CaseWorktree');
+  const hostAuditDir = join(base, 'host-audit');
+  mkdirSync(join(wsDir, 'sub'), { recursive: true });
+  mkdirSync(hostAuditDir, { recursive: true });
+
+  const baseRecord = {
+    jobId: 'current',
+    attempt: 2,
+    instance: '1-a1b2c3d4',
+    processes: [{ pid: 4100, file: 'core-render', args: ['--host', 'offscreen'], in: 0, out: 2, status: 'succeeded', code: 0 }],
+  };
+
+  // 1. 大小写不敏感平台（darwin/win32）下，未创建子目录的大小写变体路径不得绕过工作区重叠校验，且不得先建目录
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    const upperSub = join(base, 'CASEWORKTREE', 'sub', 'new-audit-subdir');
+    assert.throws(
+      () => jobs.resolveHostAuditPath(upperSub, 'current', { workspaceDir: wsDir, createDir: true }),
+      (err) => err?.code === 'contract.bad-path',
+    );
+    assert.equal(existsSync(join(wsDir, 'sub', 'new-audit-subdir')), false, '重叠路径被拒前不得提前创建子目录');
+  }
+
+  // 2. tryAppendProcessAudit 路径预检阶段 lstatSync 报 EIO 时返回可重试状态，而非直接抛出
+  const origLstat = fs.lstatSync;
+  let injectedEio = false;
+  const lstatMock = t.mock.method(fs, 'lstatSync', (target, ...rest) => {
+    if (!injectedEio && typeof target === 'string' && target.endsWith('current.process-audit.jsonl')) {
+      injectedEio = true;
+      throw Object.assign(new Error('input/output error'), { code: 'EIO' });
+    }
+    return origLstat(target, ...rest);
+  });
+  const eioRes = jobs.tryAppendProcessAudit(hostAuditDir, baseRecord, { workspaceDir: wsDir });
+  lstatMock.mock.restore();
+  assert.equal(injectedEio, true);
+  assert.equal(eioRes.ok, false);
+  assert.equal(eioRes.retryable, true);
+  assert.equal(eioRes.code, 'EIO');
+  assert.equal(eioRes.pendingRecord?.jobId, 'current');
+  assert.equal(eioRes.pendingRecord?.attempt, 2);
+
+  // 安全违例 contract.bad-path 仍必须直接抛出
+  assert.throws(
+    () => jobs.tryAppendProcessAudit(join(wsDir, 'sub'), baseRecord, { workspaceDir: wsDir }),
+    (err) => err?.code === 'contract.bad-path',
+  );
+
+  // 3. prepareProcessAuditRecord 拒绝异源 jobId / attempt / instance，绝不静默改写
+  assert.throws(
+    () => jobs.prepareProcessAuditRecord({ ...baseRecord, processes: [{ pid: 4101, file: 'core-render', jobId: 'other-job' }] }),
+    (err) => err?.code === 'contract.bad-value',
+  );
+  assert.throws(
+    () => jobs.prepareProcessAuditRecord({ ...baseRecord, processes: [{ pid: 4101, file: 'core-render', attempt: 1 }] }),
+    (err) => err?.code === 'contract.bad-value',
+  );
+  assert.throws(
+    () => jobs.prepareProcessAuditRecord({ ...baseRecord, processes: [{ pid: 4101, file: 'core-render', instance: '2-deadbeef' }] }),
+    (err) => err?.code === 'contract.bad-value',
+  );
+
+  // 4. 队列 recordProcessAudit 同样拒绝异源 jobId / attempt
+  const ws = jobs.openWorkspace(join(base, 'q-ws'));
+  writeFileSync(ws.resolve('film.json'), JSON.stringify({
+    format: 'film/3.0', id: 'demo', output: { size: [16, 16], fps: '24', frames: 1 },
+    shots: [{ id: 's01', in: 0, out: 1, source: 'core', host: 'offscreen', mode: 'build-script', entry: 'shots/s01.mjs', colorRef: 'scene' }],
+    style: { view: { scene: 'linear', display: 'srgb' } }, predicates: { base: [] }, delivery: { master: 'test' },
+  }));
+  writeFileSync(ws.resolve('shots/s01.mjs'), 'export const ok = true;\n');
+  ws.commitRevision(0);
+  const queue = jobs.loadQueue(ws.root, {
+    processAuditDir: hostAuditDir,
+    handlers: {
+      draft: ({ recordProcessAudit }) => {
+        recordProcessAudit({ pid: 4102, file: 'core-render', jobId: 'wrong-job', attempt: 1 });
+        return { ok: true };
+      },
+    },
+  });
+  const queued = queue.enqueue({ id: 'right-job', kind: 'draft', rev: 0 });
+  const failed = await queue.runJob(queued.id);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.error ?? '', /不符/);
+});

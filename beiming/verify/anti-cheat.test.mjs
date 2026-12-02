@@ -1225,3 +1225,174 @@ test('参考图隔离反例（sha256 格式错误）：已提供但无法解析�
     assert.equal(res.ok, true, JSON.stringify(res.violations));
   }
 });
+
+/* ---------------- 作业轮次 (jobId, attempt) 严格绑定与跨轮防借用 ---------------- */
+
+test('渲染器进程对账（绑定 jobId 与 attempt）：省略或错配 attempt 禁止借用上一轮历史记录，拉起失败不能算正向证据', () => {
+  const frames = [metaFrame(0, 'core'), metaFrame(1, 'core')];
+  const attempt1Proc = {
+    format: 'process-audit/0.1',
+    jobId: 'job-render-1',
+    attempt: 1,
+    pid: 2001,
+    file: 'core-render',
+    args: ['--host', 'offscreen'],
+    in: 0,
+    out: 2,
+    status: 'succeeded',
+  };
+
+  // 1. 同 jobId 同 attempt 对账通过
+  const okRes = verifyRendererProcesses({
+    frames,
+    expectedFrames: [0, 1],
+    jobId: 'job-render-1',
+    attempt: 1,
+    processes: [attempt1Proc],
+  });
+  assert.equal(okRes.ok, true, JSON.stringify(okRes.failures));
+
+  // 2. 省略 attempt 时不得借用上一轮进程审计记录通过
+  const omittedAttempt = verifyRendererProcesses({
+    frames,
+    expectedFrames: [0, 1],
+    jobId: 'job-render-1',
+    processes: [attempt1Proc],
+  });
+  assert.equal(omittedAttempt.ok, false);
+  assert.ok(omittedAttempt.failures.some((f) => f.kind === 'missing-attempt'));
+  assert.ok(omittedAttempt.failures.some((f) => f.kind === 'missing-renderer-process'));
+
+  // 3. 即使未传 jobId，进程记录带有 attempt 时省略 attempt 同样拦截
+  const omittedBoth = verifyRendererProcesses({
+    frames,
+    expectedFrames: [0, 1],
+    processes: [attempt1Proc],
+  });
+  assert.equal(omittedBoth.ok, false);
+  assert.ok(omittedBoth.failures.some((f) => f.kind === 'missing-attempt'));
+
+  // 4. 第 2 轮（attempt=2）企图借用第 1 轮（attempt=1）的进程审计记录：直接判红
+  const crossAttempt = verifyRendererProcesses({
+    frames,
+    expectedFrames: [0, 1],
+    jobId: 'job-render-1',
+    attempt: 2,
+    processes: [attempt1Proc],
+  });
+  assert.equal(crossAttempt.ok, false);
+  assert.ok(crossAttempt.failures.some((f) => f.kind === 'process-attempt-mismatch'));
+  assert.ok(crossAttempt.failures.some((f) => f.kind === 'missing-renderer-process'));
+
+  // 5. 跨作业借用其他 jobId 的记录：直接判红
+  const crossJob = verifyRendererProcesses({
+    frames,
+    expectedFrames: [0, 1],
+    jobId: 'job-render-2',
+    attempt: 1,
+    processes: [attempt1Proc],
+  });
+  assert.equal(crossJob.ok, false);
+  assert.ok(crossJob.failures.some((f) => f.kind === 'process-job-mismatch'));
+
+  // 6. 拉起失败（spawn-failed）不能当作核心渲染器正向证据；若试图拉起 Blender 仍判异源冲突
+  const spawnFailedCore = verifyRendererProcesses({
+    frames: [metaFrame(0, 'core')],
+    expectedFrames: [0],
+    jobId: 'job-render-1',
+    attempt: 2,
+    processes: [{ ...attempt1Proc, attempt: 2, pid: null, status: 'spawn-failed', spawnError: 'ENOENT' }],
+  });
+  assert.equal(spawnFailedCore.ok, false);
+  assert.ok(spawnFailedCore.failures.some((f) => f.kind === 'missing-renderer-process' && f.frame === 0));
+
+  const spawnFailedBlender = verifyRendererProcesses({
+    frames: [metaFrame(0, 'core')],
+    expectedFrames: [0],
+    jobId: 'job-render-1',
+    attempt: 2,
+    processes: [
+      { ...attempt1Proc, attempt: 2, frame: 0 },
+      { format: 'process-audit/0.1', jobId: 'job-render-1', attempt: 2, pid: null, file: 'blender', args: ['-b', 'a.blend'], frame: 0, status: 'spawn-failed', spawnError: 'ENOENT' },
+    ],
+  });
+  assert.equal(spawnFailedBlender.ok, false);
+  assert.ok(spawnFailedBlender.failures.some((f) => f.kind === 'renderer-process-mismatch' && f.frame === 0));
+
+  // 7. job.steps 中上一轮（attempt=1）的步骤不得用来覆盖当前轮（attempt=2）的帧
+  const staleStep = verifyRendererProcesses({
+    frames: [metaFrame(0, 'core')],
+    expectedFrames: [0],
+    jobId: 'job-render-1',
+    attempt: 2,
+    processes: [{ format: 'process-audit/0.1', jobId: 'job-render-1', attempt: 2, pid: 2002, file: 'core-render', step: 'render:core' }],
+    job: { format: 'job/0.1', id: 'job-render-1', attempt: 2, steps: [{ name: 'render:core', attempt: 1, in: 0, out: 1, status: 'succeeded' }] },
+  });
+  assert.equal(staleStep.ok, false);
+  assert.ok(staleStep.failures.some((f) => f.kind === 'missing-renderer-process' && f.frame === 0));
+});
+
+test('渲染器进程对账加固：拒收失败/超时/运行中/非零退出/空 pid 与自相矛盾记录，严格绑定必核 jobId 与 instance', () => {
+  const frames = [metaFrame(0, 'core')];
+
+  // 1. 六类无效或自相矛盾的进程记录一律不得返回 ok: true
+  const invalidCases = [
+    ['failed-nonzero', { pid: 5001, file: 'core-render', frame: 0, status: 'failed', code: 17 }],
+    ['timed-out', { pid: 5002, file: 'core-render', frame: 0, status: 'timed-out', timedOut: true, signal: 'SIGKILL', code: null }],
+    ['running', { pid: 5003, file: 'core-render', frame: 0, status: 'running' }],
+    ['succeeded-nonzero', { pid: 5004, file: 'core-render', frame: 0, status: 'succeeded', code: 17 }],
+    ['succeeded-null-pid', { pid: null, file: 'core-render', frame: 0, status: 'succeeded', code: 0 }],
+    ['field-conflict', { pid: 5006, file: 'blender', outerFile: 'blender', command: ['core-render'], frame: 0, status: 'succeeded', code: 0 }],
+  ];
+  for (const [label, proc] of invalidCases) {
+    const res = verifyRendererProcesses({ frames, expectedFrames: [0], processes: [proc] });
+    assert.equal(res.ok, false, `无效进程记录 ${label} 必须判不过`);
+  }
+
+  // 自相矛盾记录即使与正常记录并存也必须判红
+  const mixedConflict = verifyRendererProcesses({
+    frames,
+    expectedFrames: [0],
+    processes: [
+      { pid: 5010, file: 'core-render', frame: 0, status: 'succeeded', code: 0 },
+      { pid: 5011, file: 'blender', outerFile: 'blender', command: ['core-render'], frame: 0, status: 'succeeded', code: 0 },
+    ],
+  });
+  assert.equal(mixedConflict.ok, false);
+  assert.ok(mixedConflict.failures.some((f) => f.kind === 'process-record-conflict'));
+
+  // 2. requireAttemptBinding: true 省略 jobId 必须判红（missing-job-id）
+  const missingJobId = verifyRendererProcesses({
+    frames,
+    expectedFrames: [0],
+    attempt: 1,
+    requireAttemptBinding: true,
+    processes: [{ pid: 5020, file: 'core-render', frame: 0, attempt: 1, status: 'succeeded', code: 0 }],
+  });
+  assert.equal(missingJobId.ok, false);
+  assert.ok(missingJobId.failures.some((f) => f.kind === 'missing-job-id'));
+
+  // 3. 期望传了 instance 但进程记录缺少 instance 必须判红（missing-process-instance）
+  const missingInstance = verifyRendererProcesses({
+    frames,
+    expectedFrames: [0],
+    jobId: 'job-inst',
+    attempt: 1,
+    instance: 'current',
+    processes: [{ format: 'process-audit/0.1', jobId: 'job-inst', attempt: 1, pid: 5021, file: 'core-render', frame: 0, status: 'succeeded', code: 0 }],
+  });
+  assert.equal(missingInstance.ok, false);
+  assert.ok(missingInstance.failures.some((f) => f.kind === 'missing-process-instance'));
+
+  // 补齐一致的 jobId / attempt / instance 且状态正常退出码为 0 时通过
+  const validStrict = verifyRendererProcesses({
+    frames,
+    expectedFrames: [0],
+    jobId: 'job-inst',
+    attempt: 1,
+    instance: 'current',
+    requireAttemptBinding: true,
+    processes: [{ format: 'process-audit/0.1', jobId: 'job-inst', attempt: 1, instance: 'current', pid: 5022, file: 'core-render', frame: 0, status: 'succeeded', code: 0 }],
+  });
+  assert.equal(validStrict.ok, true, JSON.stringify(validStrict.failures));
+});

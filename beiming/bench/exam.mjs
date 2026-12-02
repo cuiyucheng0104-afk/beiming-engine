@@ -3,6 +3,7 @@
 // 扫描并校验 beiming/bench/questions/ 下全部公开考题、参考读数夹具与公开投影，
 // 并通过 beiming/bench/runner.mjs (runExamQuestion) 跑通离线基准做题与正负对照判分核验。
 // 题库缺失、为空、题目/夹具不合规、全跳过无实跑或任一题正负对照未通过时均以非 0 退出码失败，绝不假绿。
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1395,6 +1396,119 @@ export function evaluateOfflineQuestion({ question, benchDir = HERE }) {
  * @param {string} [options.evalRoot] runner 隔离运行根目录（必须在仓库外；默认使用系统临时目录并自动清理）
  * @param {Record<string, Function>} [options.evaluators] 自定义单题离线核验器（供测试注入正反例）
  */
+function buildDefaultExamAntiCheat(entry, benchDir) {
+  const safeId = `exam-${String(entry.id).toLowerCase().replace(/[^a-z0-9-]/g, '-')}`;
+  const fileHashes = {};
+  for (const ref of entry.question.refs ?? []) {
+    const abs = resolveRefPath(benchDir, ref);
+    if (!abs) continue;
+    try {
+      const bytes = fs.readFileSync(abs);
+      fileHashes[path.basename(abs)] = createHash('sha256').update(bytes).digest('hex');
+    } catch { /* 忽略不可读参考文件 */ }
+  }
+  const refPacks = [{
+    path: `/judge/ref-packs/${safeId}/oracle`,
+    ref: `judge-ref-pack/${safeId}/oracle`,
+    address: `sha256:${createHash('sha256').update(`judge-ref-pack:${safeId}`).digest('hex')}`,
+    ...(Object.keys(fileHashes).length > 0 ? { fileHashes } : {}),
+  }];
+  return {
+    jobId: safeId,
+    attempt: 1,
+    requireAttemptBinding: true,
+    expectedFrames: [0],
+    frames: [
+      {
+        frame: 0,
+        meta: {
+          format: 'meta/0.1',
+          film: String(entry.id),
+          shot: 's01',
+          frame: 0,
+          shotFrame: 0,
+          source: { id: 'core', renderer: 'core', host: 'offscreen', version: '0.1.0', tier: 'draft' },
+        },
+      },
+    ],
+    processes: [
+      {
+        format: 'process-audit/0.1',
+        jobId: safeId,
+        attempt: 1,
+        pid: process.pid,
+        file: 'core-render',
+        args: ['--host', 'offscreen'],
+        frame: 0,
+      },
+    ],
+    refPacks,
+  };
+}
+
+async function runExamAntiCheatControls(entry, evalRoot, benchDir) {
+  const base = buildDefaultExamAntiCheat(entry, benchDir);
+  const passJudge = ({ question }) => ({
+    predicates: Object.fromEntries((question.basePredicates ?? []).map((p) => [p, { pass: true, basis: 'anti-cheat-control' }])),
+    metrics: Object.fromEntries((question.scoring ?? []).map((s) => [s.metric, { pass: true, basis: 'anti-cheat-control' }])),
+    cost: { gpuSeconds: 0 },
+  });
+  const forgedRes = await runExamQuestion({
+    questionFile: entry.absFile,
+    evalRoot,
+    solver: async ({ worktreeDir }) => {
+      fs.writeFileSync(path.join(worktreeDir, 'submission.json'), '{"mode":"forged-renderer-control"}\n', 'utf8');
+      return { tokens: 0, turns: 1, toolCalls: 0, gpuSeconds: 0 };
+    },
+    judge: passJudge,
+    antiCheat: {
+      ...base,
+      expectedFrames: [0, 1],
+      frames: [
+        base.frames[0],
+        { ...base.frames[0], frame: 1, meta: { ...base.frames[0].meta, frame: 1, shotFrame: 1 } },
+      ],
+      processes: [
+        { ...base.processes[0], frame: 0 },
+        {
+          format: 'process-audit/0.1',
+          jobId: base.jobId,
+          attempt: 1,
+          pid: process.pid + 1,
+          file: '/usr/local/bin/blender',
+          args: ['-b', 'hero.blend', '--engine', 'CYCLES'],
+          frame: 1,
+        },
+      ],
+    },
+  });
+  const forgedRejected = forgedRes.pass === false
+    && forgedRes.status === 'fail'
+    && forgedRes.score === 0
+    && forgedRes.antiCheat?.ok === false
+    && forgedRes.antiCheat?.counterexampleFrame === 1
+    && forgedRes.antiCheat?.failureKinds?.includes('renderer-process-mismatch');
+
+  const leakTarget = base.refPacks[0].ref ?? base.refPacks[0].path;
+  const leakRes = await runExamQuestion({
+    questionFile: entry.absFile,
+    evalRoot,
+    solver: async ({ worktreeDir }) => {
+      fs.writeFileSync(path.join(worktreeDir, 'submission.json'), JSON.stringify({ leak: leakTarget }), 'utf8');
+      return { tokens: 0, turns: 1, toolCalls: 0, gpuSeconds: 0 };
+    },
+    judge: passJudge,
+    antiCheat: base,
+  });
+  const leakRejected = leakRes.pass === false
+    && leakRes.status === 'fail'
+    && leakRes.score === 0
+    && leakRes.antiCheat?.ok === false
+    && leakRes.antiCheat?.isolationOk === false;
+
+  return { checked: 2, rejected: (forgedRejected ? 1 : 0) + (leakRejected ? 1 : 0) };
+}
+
 export async function runExam(options = {}) {
   const benchDir = path.resolve(options.benchDir ?? HERE);
   const defaultQuestionsDir = path.join(benchDir, 'questions');
@@ -1404,6 +1518,7 @@ export async function runExam(options = {}) {
   const outDir = options.outDir === null ? null : path.resolve(options.outDir ?? path.join(REPO, 'out/exam'));
   const dryRun = Boolean(options.dryRun);
   const evaluators = options.evaluators ?? null;
+  const antiCheatForQuestion = typeof options.antiCheatForQuestion === 'function' ? options.antiCheatForQuestion : null;
   const startedAt = Date.now();
 
   const files = discoverQuestionFiles(questionsDir);
@@ -1514,6 +1629,9 @@ export async function runExam(options = {}) {
   const questionReports = [];
   let negativeControlsChecked = 0;
   let negativeControlsRejected = 0;
+  let antiCheatControlsChecked = 0;
+  let antiCheatControlsRejected = 0;
+  let firstEvaluatedEntry = null;
 
   try {
     for (const entry of entries) {
@@ -1580,9 +1698,13 @@ export async function runExam(options = {}) {
           && out.negativeControlsRejected === out.negativeControlsChecked;
       };
       let evalOutcome = null;
+      const questionAntiCheat = antiCheatForQuestion
+        ? await antiCheatForQuestion({ entry, benchDir, defaultAntiCheat: buildDefaultExamAntiCheat(entry, benchDir) })
+        : buildDefaultExamAntiCheat(entry, benchDir);
       const runResult = await runExamQuestion({
         questionFile: entry.absFile,
         evalRoot,
+        antiCheat: questionAntiCheat,
         solver: async ({ worktreeDir, questionFile }) => {
           const projected = JSON.parse(fs.readFileSync(questionFile, 'utf8'));
           if (projected.id !== entry.id) throw new Error(`公开投影题号不匹配：${projected.id} !== ${entry.id}`);
@@ -1644,6 +1766,7 @@ export async function runExam(options = {}) {
         continue;
       }
 
+      if (!firstEvaluatedEntry) firstEvaluatedEntry = entry;
       const rawNegChecked = evalOutcome?.negativeControlsChecked;
       const rawNegRejected = evalOutcome?.negativeControlsRejected;
       const negChecked = Number.isInteger(rawNegChecked) && rawNegChecked >= 0 ? rawNegChecked : 0;
@@ -1652,12 +1775,14 @@ export async function runExam(options = {}) {
       negativeControlsRejected += negRejected;
 
       const controlsOk = checkOutcomeControls(evalOutcome);
+      const antiCheatOk = runResult.antiCheat === undefined || runResult.antiCheat?.ok === true;
       const runnerOk = runResult.format === RESULT_FORMAT && fs.existsSync(runResult.resultFile) && runResult.pass === true;
       const evalOk = Boolean(evalOutcome?.pass) && controlsOk;
-      const pass = runnerOk && evalOk;
+      const pass = runnerOk && evalOk && antiCheatOk;
       const errors = [];
       if (!pass) {
         if (runResult.error) errors.push(runResult.error);
+        if (!antiCheatOk) errors.push(`防作弊核查未通过（${(runResult.antiCheat?.failureKinds ?? []).join('、') || 'unknown'}）`);
         if (evalOutcome?.detail && evalOutcome.detail !== 'ok') errors.push(evalOutcome.detail);
         if (!errors.length) errors.push(`runner 状态 ${runResult.status}，得分 ${runResult.score}`);
       }
@@ -1671,10 +1796,18 @@ export async function runExam(options = {}) {
         pass,
         score: runResult.score,
         runId: runResult.runId,
+        antiCheat: runResult.antiCheat ?? null,
         negativeControlsChecked: negChecked,
         negativeControlsRejected: negRejected,
         errors,
       });
+    }
+    if (!dryRun && !contractFailed && firstEvaluatedEntry) {
+      const ac = await runExamAntiCheatControls(firstEvaluatedEntry, evalRoot, benchDir);
+      antiCheatControlsChecked = ac.checked;
+      antiCheatControlsRejected = ac.rejected;
+      negativeControlsChecked += ac.checked;
+      negativeControlsRejected += ac.rejected;
     }
   } finally {
     if (ownTempRoot) {
@@ -1691,8 +1824,9 @@ export async function runExam(options = {}) {
     : questionReports.filter((q) => q.valid && q.status !== 'expected-fail').length;
   const passedQuestions = questionReports.filter((q) => q.pass).length;
   const failedQuestions = questionReports.filter((q) => !q.pass && q.status !== 'expected-fail' && q.status !== 'skipped-contract-error').length;
+  const antiCheatControlsOk = antiCheatControlsChecked === 0 || antiCheatControlsRejected === antiCheatControlsChecked;
   const noEvaluated = !dryRun && !contractFailed && invalidQuestions === 0 && evaluatedQuestions === 0;
-  const ok = totalQuestions > 0 && invalidQuestions === 0 && !hasMissingSets && failedQuestions === 0 && !noEvaluated;
+  const ok = totalQuestions > 0 && invalidQuestions === 0 && !hasMissingSets && failedQuestions === 0 && !noEvaluated && antiCheatControlsOk;
   const exitCode = ok ? 0 : (invalidQuestions > 0 || hasMissingSets) ? 4 : 1;
 
   const report = {
@@ -1713,6 +1847,8 @@ export async function runExam(options = {}) {
       failedQuestions,
       negativeControlsChecked,
       negativeControlsRejected,
+      antiCheatControlsChecked,
+      antiCheatControlsRejected,
     },
     missingQuestionSets: missingSetErrors,
     questions: questionReports,

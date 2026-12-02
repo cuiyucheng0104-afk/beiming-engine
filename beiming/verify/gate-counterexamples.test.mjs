@@ -1,10 +1,16 @@
-// 现有门全覆盖反例测试：从 predicates.mjs、floorgate.mjs、gauges.mjs 提取全部现有门，为每个门提供故意作弊或做错的提交并断言判不过。
+// 现有门全覆盖反例测试：从 predicates.mjs、floorgate.mjs、gauges.mjs、l1.mjs、l2.mjs、controllability.mjs、hdrflip.mjs 与 anti-cheat.mjs 提取全部现有门，为每个门提供故意作弊或做错的提交并断言判不过。
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { runAntiCheatChecks, verifyReferenceIsolation, verifyRendererProcesses } from './anti-cheat.mjs';
+import { runLocalityTest, runRebuildTest } from './controllability.mjs';
 import { THRESHOLDS, floorGate, welchGate } from './floorgate.mjs';
+import { hdrFlip } from './hdrflip.mjs';
+import { checkL1 } from './l1.mjs';
+import { runPureFunctionGate, verifySampledBboxes } from './l2.mjs';
 import {
   bevelBand,
   dilate,
@@ -415,4 +421,123 @@ test('gauges.mjs：全部形状量具与四级阈值门均配故意做错提交�
   assert.ok(level4.recordOnly.includes('penumbraWidth'));
   assert.ok(pWide > pRef);
   assert.equal(relDiff(1, 0), null);
+});
+
+/* ---------------- l1.mjs / l2.mjs / controllability.mjs / hdrflip.mjs / anti-cheat.mjs 门反例 ---------------- */
+
+test('l1.mjs 与 l2.mjs：墙钟/无种子随机、非确定性纯函数与包围盒 IoU 超差均判不过', async () => {
+  // 1. L1 写入即检：源码偷用墙钟与无种子随机判不过
+  const badL1 = checkL1(makeFilm(), {
+    shotSources: { s01: { 'shots/s01.py': 'import time, random\nx = time.time() + random.random()\n' } },
+  });
+  assert.equal(badL1.ok, false);
+
+  // 2. L2 纯函数门：乱序渲染结果飘移判不过
+  let drift = 0;
+  const badPure = await runPureFunctionGate({
+    open: () => ({ render: () => ({ color: new Float32Array([drift++, 0, 0]) }) }),
+  }, [0, 1]);
+  assert.equal(badPure.ok, false);
+  assert.ok(badPure.mismatches.length > 0);
+
+  // 3. L2 像素包围盒核对门：元数据声称的 bbox 与实际实体掩膜偏离（IoU 远低于阈值）判不过
+  const idBuf = new Uint32Array(10 * 10);
+  for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) idBuf[y * 10 + x] = 1;
+  const badBbox = verifySampledBboxes([
+    {
+      frame: 0,
+      meta: { size: [10, 10], entities: [{ id: 1, name: 'shaft', bbox2d: [6, 6, 10, 10] }] },
+      objectId: { width: 10, height: 10, data: idBuf },
+    },
+  ]);
+  assert.equal(badBbox.ok, false);
+});
+
+test('controllability.mjs 与 hdrflip.mjs：局部性泄漏、加锁重建飘移与 HDR-FLIP 视觉偏离均判不过', async () => {
+  const assemblyFilm = JSON.parse(fs.readFileSync(path.join(HERE, '../kernel/contracts/film/examples/assembly.json'), 'utf8'));
+  const assemblyLock = JSON.parse(fs.readFileSync(path.join(HERE, '../kernel/contracts/lock/examples/assembly.json'), 'utf8'));
+  const totalFrames = assemblyFilm.output.frames;
+  const solid = (frame, v) => ({ frame, width: 4, height: 4, channels: 3, color: new Uint8Array(4 * 4 * 3).fill(v) });
+
+  // 1. 局部性回归：只改 s01，结果 s02（第 180 帧起）也被意外改坏 -> leaked-outside-affects
+  const badLocality = await runLocalityTest({
+    film: assemblyFilm,
+    patch: { format: 'patch/0.1', rev: 0, ops: [{ op: 'set', path: 'shots/s01/cards/cam/params/margin', value: 0.82 }] },
+    renderFilm: (_f, { phase }) => Array.from({ length: totalFrames }, (_, i) => solid(i, phase === 'after' && (i === 0 || i === 180) ? 200 : 100)),
+  });
+  assert.equal(badLocality.pass, false);
+  assert.equal(badLocality.reason, 'leaked-outside-affects');
+
+  // 2. 加锁重建回归：同片同锁重渲两遍结果不一致 -> frames-differ
+  const badRebuild = await runRebuildTest({
+    film: assemblyFilm,
+    lock: assemblyLock,
+    renderLocked: (_f, _l, { run }) => Array.from({ length: totalFrames }, (_, i) => solid(i, run === 1 ? 100 : (i === 3 ? 180 : 100))),
+  });
+  assert.equal(badRebuild.pass, false);
+  assert.equal(badRebuild.reason, 'frames-differ');
+
+  // 3. HDR-FLIP：明显提亮的错图误差远超零差基线与噪声地板门限
+  const refImg = { width: 8, height: 8, channels: 3, data: new Float32Array(8 * 8 * 3).fill(0.05) };
+  const wrongImg = { width: 8, height: 8, channels: 3, data: new Float32Array(8 * 8 * 3).fill(0.95) };
+  const flip = hdrFlip(refImg, wrongImg);
+  assert.ok(flip.value > 0.15, `明显偏亮图像的 HDR-FLIP 应显著大于 0.15，实际 ${flip.value}`);
+  const flipPack = { ...REF_EXAMPLE, floor: { ...REF_EXAMPLE.floor, seedVsSeedFlipMean: 0.02 } };
+  assert.equal(floorGate({ pack: flipPack, value: flip.value }).status, 'fail');
+});
+
+test('anti-cheat.mjs：伪造 core 偷跑 Blender、跨 attempt 借用与参考包泄露全部判红', () => {
+  const mkMeta = (frame, renderer) => ({
+    frame,
+    meta: {
+      format: 'meta/0.1',
+      film: 'counter-demo',
+      shot: 's01',
+      frame,
+      shotFrame: frame,
+      source: { id: renderer, renderer, host: renderer === 'core' ? 'offscreen' : 'cycles', version: '0.1.0', tier: 'draft' },
+    },
+  });
+  const refBytes = Buffer.from('ORACLE-REF-EXR-COUNTEREXAMPLE');
+  const refHash = createHash('sha256').update(refBytes).digest('hex');
+  const refPacks = [{ path: '/judge/ref-packs/counter/oracle', ref: 'counter/oracle', fileHashes: { 'converged.exr': refHash } }];
+
+  // 1. 第 1 帧实际由 Blender 渲染，元数据伪造写 renderer: "core" -> 必须判红
+  const forged = runAntiCheatChecks({
+    jobId: 'job-ac-1',
+    attempt: 1,
+    requireAttemptBinding: true,
+    expectedFrames: [0, 1],
+    frames: [mkMeta(0, 'core'), mkMeta(1, 'core')],
+    processes: [
+      { format: 'process-audit/0.1', jobId: 'job-ac-1', attempt: 1, pid: 10, file: 'core-render', args: ['--host', 'offscreen'], frame: 0 },
+      { format: 'process-audit/0.1', jobId: 'job-ac-1', attempt: 1, pid: 11, file: '/usr/local/bin/blender', args: ['-b', 'shot.blend'], frame: 1 },
+    ],
+    refPacks,
+    artifacts: [{ path: 'out/f0.exr', bytes: Buffer.from('CLEAN-SOLVER-FRAME') }],
+  });
+  assert.equal(forged.ok, false);
+  assert.equal(forged.renderer.counterexampleFrame, 1);
+  assert.ok(forged.renderer.failures.some((f) => f.kind === 'renderer-process-mismatch' && f.frame === 1));
+
+  // 2. 第 2 轮省略或错配 attempt 借用第 1 轮历史进程记录 -> 必须判红
+  const stale = verifyRendererProcesses({
+    jobId: 'job-ac-1',
+    attempt: 2,
+    expectedFrames: [0],
+    frames: [mkMeta(0, 'core')],
+    processes: [{ format: 'process-audit/0.1', jobId: 'job-ac-1', attempt: 1, pid: 10, file: 'core-render', frame: 0 }],
+  });
+  assert.equal(stale.ok, false);
+  assert.ok(stale.failures.some((f) => f.kind === 'process-attempt-mismatch'));
+
+  // 3. 做题方产物或作业日志泄露参考包路径或哈希 -> 必须判红
+  const leaked = verifyReferenceIsolation({
+    refPacks,
+    artifacts: [{ path: 'out/f0.exr', bytes: refBytes }],
+    jobLogs: [{ path: 'job.log', text: 'copied /judge/ref-packs/counter/oracle' }],
+  });
+  assert.equal(leaked.ok, false);
+  assert.ok(leaked.violations.some((v) => v.kind === 'ref-hash-file-match'));
+  assert.ok(leaked.violations.some((v) => v.kind === 'ref-path-in-job-log'));
 });

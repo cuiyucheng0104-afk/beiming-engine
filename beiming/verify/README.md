@@ -21,11 +21,11 @@ const result = welchTest(seedsA, seedsB, { blockSize: 8 }); // 门只看 result.
 - **`benjaminiHochberg(pValues, alpha = 0.05)`**：回 `{ qValues, significant, significantCount }`，只收 [0, 1] 内的数字。
 - **`studentTwoSidedP(t, df)`**：Student t 分布的双侧 p 值，自由度可为非整数，大于 1e7 时按正态算。
 - **做法**：按块求均值，每个单元算两边的均值和无偏方差，做 Welch t 检验（Welch–Satterthwaite 自由度），再对参检单元做 Benjamini–Hochberg 校正。
-- **两种除数**：块均值是块内像素的精确和除以像素数（尾块按实际像素数），`biasMap` 是两边 2K 个带符号样本的精确和除以 K。两者都是精确商的最近双精度数：能够安全移指数时走快速路径，其余保留整数余数作单次最近偶数舍入。同一批像素换排列、同一组种子换次序，结果逐位相同。
+- **两种除数**：块均值与 `biasMap` 均对精确商作单次最近偶数舍入，像素或种子换次序结果逐位相同，细则见 [DETAILS.md](DETAILS.md)。
 - **输出**：平面 `biasMap`（A 减 B 的均值差）、`pMap`、`qMap`、`significantMask`，都是 `gridSize` 宽高、行主序；`significantRatio`（校正后显著的单元比例）、`rawSignificantRatio`（未校正 p ≤ alpha 的比例）、`significantCount`；`pHistogram` 是 `{ bins, counts, effectiveAlpha, lowTailP, flat }`；`totalUnits`、`testedUnits`、`deterministicUnits`（两边都无噪声且相等的单元不参检，比例与校正的分母是 `testedUnits`）、`equivalentUnits`；另有 `alpha`、`blockSize`、`kA`、`kB`。`pass` 等于 `significantRatio <= alpha && pHistogram.flat`。
 - **平坦性**：`flat` 只判小 p 端有没有堆高（单侧二项精确检验），名义率按 K 留余量，K 为 16 时是 0.05167。
 - **选粒度**：日常门用 8×8 块，定位时再看逐像素。K=8 的两点噪声会误报；噪声大时逐像素检不出 1.01 倍偏移，按块能检出。
-- **限制**：亮度检验看不到亮度相抵的纯色偏，要查色偏按 `channel: 0`、`1`、`2` 各跑一次。样本含 NaN 或无穷、尺寸不一致、输入含空洞或读取中途被改写都抛错，不出半截结果。
+- **限制**：亮度检验看不到纯色偏，查色偏按 `channel: 0`、`1`、`2` 各跑一次；坏输入抛错，详见 [DETAILS.md](DETAILS.md)。
 
 ## 可控与可复现：局部性与加锁重建
 
@@ -44,6 +44,6 @@ const result = welchTest(seedsA, seedsB, { blockSize: 8 }); // 门只看 result.
 node --test "beiming/verify/**/*.test.mjs"
 ```
 
-## 噪声地板乘 k
+## 噪声地板乘 k 与防作弊核查
 
-`floorgate.mjs` 的门与合并门见 [DETAILS.md](DETAILS.md)。
+`floorgate.mjs` 与 `anti-cheat.mjs`（已接入考场与套卷验收流程及宿主独占进程审计）细则见 [DETAILS.md](DETAILS.md)。

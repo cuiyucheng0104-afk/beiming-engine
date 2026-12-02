@@ -1358,6 +1358,80 @@ test('公开题本地 result.json 的 error 含路径原文时仍脱敏发布看
   assert.equal(fs.existsSync(path.join(boardPubLeak, 'board.json')), false);
 });
 
+test('suite 防作弊集成：伪造 renderer=core 实跑 Blender 在套卷验收中直接判红且报告零路径泄露', async (t) => {
+  const root = makeTempDir(t, 'suite-anti-cheat-');
+  const qDir = path.join(root, 'questions');
+  const evalRoot = path.join(root, 'evals');
+  const boardDir = path.join(root, 'board');
+  fs.mkdirSync(qDir, { recursive: true });
+  fs.copyFileSync(path.join(QUESTIONS_DIR, 'level-1/29-1.json'), path.join(qDir, '29-1.json'));
+  fs.copyFileSync(path.join(QUESTIONS_DIR, 'level-1/01-1.json'), path.join(qDir, '01-1.json'));
+
+  const refPack = { path: '/judge/ref-packs/suite/oracle', ref: 'suite/oracle', address: `sha256:${'ef'.repeat(32)}` };
+  const mkFrame = (frame, renderer) => ({
+    frame,
+    meta: {
+      format: 'meta/0.1',
+      film: 'suite-demo',
+      shot: 's01',
+      frame,
+      shotFrame: frame,
+      source: { id: renderer, renderer, host: renderer === 'core' ? 'offscreen' : 'cycles', version: '0.1.0', tier: 'draft' },
+    },
+  });
+
+  const res = await runExamSuite({
+    mode: 'mini',
+    asOf: '2026-12-01',
+    questionsDir: qDir,
+    evalRoot,
+    boardDir,
+    models: ['family-a'],
+    source: 'core',
+    count: 2,
+    solver: () => ({ tokens: 80, turns: 1, toolCalls: 0, gpuSeconds: 0 }),
+    judge: allPassJudge,
+    antiCheatForRun: (item) => (item.questionId === '1-1'
+      ? {
+          jobId: 'suite-clean',
+          attempt: 1,
+          requireAttemptBinding: true,
+          expectedFrames: [0],
+          frames: [mkFrame(0, 'core')],
+          processes: [{ format: 'process-audit/0.1', jobId: 'suite-clean', attempt: 1, pid: 5001, file: 'core-render', frame: 0 }],
+          refPacks: [refPack],
+        }
+      : {
+          jobId: 'suite-forged',
+          attempt: 1,
+          requireAttemptBinding: true,
+          expectedFrames: [0, 1],
+          frames: [mkFrame(0, 'core'), mkFrame(1, 'core')],
+          processes: [
+            { format: 'process-audit/0.1', jobId: 'suite-forged', attempt: 1, pid: 5002, file: 'core-render', frame: 0 },
+            { format: 'process-audit/0.1', jobId: 'suite-forged', attempt: 1, pid: 5003, file: 'blender', args: ['-b', 'secret.blend'], frame: 1 },
+          ],
+          refPacks: [refPack],
+        }),
+  });
+
+  assert.equal(res.summary.antiCheatCheckedRuns, 2);
+  assert.equal(res.summary.antiCheatFailedRuns, 1);
+  assert.equal(res.summary.passedRuns, 1);
+  assert.equal(res.summary.failedRuns, 1);
+
+  const forgedRun = res.results.find((r) => r.questionId === '29-1');
+  assert.equal(forgedRun.pass, false);
+  assert.equal(forgedRun.status, 'fail');
+  assert.equal(forgedRun.score, 0);
+  assert.equal(forgedRun.antiCheat?.ok, false);
+  assert.equal(forgedRun.antiCheat?.counterexampleFrame, 1);
+
+  const suiteReport = JSON.parse(fs.readFileSync(res.outputs.suiteReport, 'utf8'));
+  assert.deepEqual(scanQuestionLeaks(suiteReport), []);
+  assert.equal(JSON.stringify(suiteReport).includes('/judge/ref-packs/'), false, '套卷报告不得泄露参考包路径');
+});
+
 
 
 

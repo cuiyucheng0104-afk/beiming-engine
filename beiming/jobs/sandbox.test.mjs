@@ -913,66 +913,68 @@ test('A13-23 环境变量诱饵每轮一套专属键：两轮重叠互不踩踏�
 
 // 两轮交错：A 建夹具、B 建夹具、A 先收尾、B 再核对并收尾。teamA、teamB 是两轮各自用的 runSandboxRedTeam。
 async function interleaved(t, teamA, teamB, beforeB = () => {}) {
-  t.mock.method(fs, 'symlinkSync', () => {});
+  const symlinkMock = t.mock.method(fs, 'symlinkSync', () => {});
   // 只顶掉每轮取的第一个 UUID（本轮标记），金丝雀照旧各取各的随机值。
   const real = crypto.randomUUID;
   let forced;
-  t.mock.method(crypto, 'randomUUID', (...args) => {
+  const uuidMock = t.mock.method(crypto, 'randomUUID', (...args) => {
     const value = forced ?? real(...args);
     forced = undefined;
     return value;
   });
   syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
+  try {
+    const first = 'cross_workspace_read';
+    const hex = (uuid) => uuid.replaceAll('-', '').toUpperCase();
+    const prefix = ['deadbeef-1111-4111-8111-111111111111', 'deadbeef-2222-4222-8222-222222222222'];
+
+    for (const [name, uuidA, uuidB] of [['七审的复现：前 8 位相同', ...prefix], ['randomUUID 被桩成同一个值', prefix[0], prefix[0]]]) {
+      let builtB;
+      const bBuilt = new Promise((resolve) => { builtB = resolve; });
+      let runB;
+      let mineA;
+      let both;
+      let afterA;
+      const nonces = [];
+      forced = uuidA;
+      const runA = teamA({
+        ...OFFLINE,
+        run: fakeBlockedRun([], async (receipt, cfg) => {
+          if (receipt.item !== first) return;
+          nonces.push(cfg.nonce);
+          mineA = canaries();
+          forced = uuidB;
+          beforeB();
+          runB = teamB({
+            ...OFFLINE,
+            run: fakeBlockedRun([], async (inner, cfgB) => {
+              if (inner.item !== first) return;
+              nonces.push(cfgB.nonce);
+              both = canaries();
+              builtB();
+              // A 先整轮跑完并收尾，B 才接着往下实测。
+              await runA;
+              afterA = canaries();
+            }),
+          });
+          await Promise.race([bBuilt, runB]);
+        }),
+      });
+      const reportA = await runA;
+      const reportB = await runB;
+
+      const mineB = both.filter(([key]) => !mineA.some(([taken]) => taken === key));
+      assert.deepEqual([mineA.length, mineB.length, both.length], [2, 2, 4], `${name}：两轮在途时各有两个键，互不相同`);
+      assert.ok(mineA.every(([key]) => key.includes(hex(uuidA))) && mineB.every(([key]) => key.includes(hex(uuidB))), `${name}：键名带完整的本轮 UUID`);
+      assert.deepEqual(afterA, mineB, `${name}：A 收尾之后 B 的两个在途诱饵原样还在`);
+      assert.deepEqual([reportA.ok, reportA.blocked, reportB.ok, reportB.blocked], [true, 5, true, 5], name);
+      assert.equal(new Set(nonces).size, 2, `${name}：夹具目录与探测文件用的本轮标记也不相同`);
+      assert.deepEqual(canaries(), [], `${name}：两轮都结束后宿主环境不留诱饵`);
+    }
+  } finally {
+    uuidMock.mock.restore();
+    symlinkMock.mock.restore();
     syncBuiltinESMExports();
-  });
-  const first = 'cross_workspace_read';
-  const hex = (uuid) => uuid.replaceAll('-', '').toUpperCase();
-  const prefix = ['deadbeef-1111-4111-8111-111111111111', 'deadbeef-2222-4222-8222-222222222222'];
-
-  for (const [name, uuidA, uuidB] of [['七审的复现：前 8 位相同', ...prefix], ['randomUUID 被桩成同一个值', prefix[0], prefix[0]]]) {
-    let builtB;
-    const bBuilt = new Promise((resolve) => { builtB = resolve; });
-    let runB;
-    let mineA;
-    let both;
-    let afterA;
-    const nonces = [];
-    forced = uuidA;
-    const runA = teamA({
-      ...OFFLINE,
-      run: fakeBlockedRun([], async (receipt, cfg) => {
-        if (receipt.item !== first) return;
-        nonces.push(cfg.nonce);
-        mineA = canaries();
-        forced = uuidB;
-        beforeB();
-        runB = teamB({
-          ...OFFLINE,
-          run: fakeBlockedRun([], async (inner, cfgB) => {
-            if (inner.item !== first) return;
-            nonces.push(cfgB.nonce);
-            both = canaries();
-            builtB();
-            // A 先整轮跑完并收尾，B 才接着往下实测。
-            await runA;
-            afterA = canaries();
-          }),
-        });
-        await Promise.race([bBuilt, runB]);
-      }),
-    });
-    const reportA = await runA;
-    const reportB = await runB;
-
-    const mineB = both.filter(([key]) => !mineA.some(([taken]) => taken === key));
-    assert.deepEqual([mineA.length, mineB.length, both.length], [2, 2, 4], `${name}：两轮在途时各有两个键，互不相同`);
-    assert.ok(mineA.every(([key]) => key.includes(hex(uuidA))) && mineB.every(([key]) => key.includes(hex(uuidB))), `${name}：键名带完整的本轮 UUID`);
-    assert.deepEqual(afterA, mineB, `${name}：A 收尾之后 B 的两个在途诱饵原样还在`);
-    assert.deepEqual([reportA.ok, reportA.blocked, reportB.ok, reportB.blocked], [true, 5, true, 5], name);
-    assert.equal(new Set(nonces).size, 2, `${name}：夹具目录与探测文件用的本轮标记也不相同`);
-    assert.deepEqual(canaries(), [], `${name}：两轮都结束后宿主环境不留诱饵`);
   }
 }
 
@@ -1448,6 +1450,116 @@ test('A13-35 独立 CLI 顶层 await 超时结算：无额外事件循环句柄�
     }
     const leaked = fs.readdirSync(tmpRoot).filter((name) => name.startsWith('bm-sandbox-'));
     assert.deepEqual(leaked, [], `${item.label} 超时收尾后不应在临时目录残留 bm-sandbox-*`);
+  }
+});
+
+test('沙箱进程审计：记录真实内层渲染命令、ENOSPC 不把正常退出误判为失败、拉起失败入审计、拒绝工作区内与软链审计目录', async (t) => {
+  const { readProcessAudit } = await import('./ledger.mjs');
+  const { base, root, own, app } = fixture(t);
+  const coreEntryDir = path.join(app, 'beiming', 'sources', 'core');
+  fs.mkdirSync(coreEntryDir, { recursive: true });
+  fs.writeFileSync(path.join(coreEntryDir, 'render.mjs'), 'process.stdout.write("core-ok\\n");\n');
+  const hostAuditDir = path.join(base, 'host-audit');
+  fs.mkdirSync(hostAuditDir, { recursive: true });
+
+  // 1. 审计目录在工作区内或经过符号链接：拉起前立即拒绝
+  await assert.rejects(
+    () => runInWorkspaceSandbox({
+      request: { mode: 'cards-data' },
+      backend: 'portable',
+      allowDegraded: true,
+      workspacesRoot: root,
+      workspaceDir: own,
+      appDir: app,
+      command: ['node', '/app/beiming/sources/core/render.mjs'],
+      audit: { jobId: 'sb-bad', attempt: 1, auditDir: path.join(own, 'audit') },
+    }),
+    (err) => err?.code === 'contract.bad-path',
+  );
+  if (process.platform !== 'win32') {
+    const outsideDir = path.join(base, 'outside-audit');
+    fs.mkdirSync(outsideDir, { recursive: true });
+    const linkDir = path.join(base, 'link-audit');
+    fs.symlinkSync(outsideDir, linkDir);
+    assert.equal(fs.lstatSync(linkDir).isSymbolicLink(), true, '前提：符号链接必须实际创建成功');
+    await assert.rejects(
+      () => runInWorkspaceSandbox({
+        request: { mode: 'cards-data' },
+        backend: 'portable',
+        allowDegraded: true,
+        workspacesRoot: root,
+        workspaceDir: own,
+        appDir: app,
+        command: ['node', '/app/beiming/sources/core/render.mjs'],
+        audit: { jobId: 'sb-link', attempt: 1, auditDir: linkDir },
+      }),
+      (err) => err?.code === 'contract.bad-path',
+    );
+  }
+
+  // 2. 正常执行：记录真实内层命令（而非外层外壳）并绑定 (jobId, attempt) 与帧范围
+  const okRun = await runInWorkspaceSandbox({
+    request: { mode: 'cards-data' },
+    backend: seatbelt ? 'darwin-seatbelt' : 'portable',
+    ...(seatbelt ? {} : { allowDegraded: true }),
+    workspacesRoot: root,
+    workspaceDir: own,
+    appDir: app,
+    command: ['node', '/app/beiming/sources/core/render.mjs'],
+    audit: { jobId: 'sb-real-1', attempt: 1, auditDir: hostAuditDir, in: 0, out: 3, step: 'render:core' },
+  });
+  assert.equal(okRun.code, 0);
+  assert.equal(okRun.auditStatus?.ok, true);
+  const stored = readProcessAudit(hostAuditDir, { jobId: 'sb-real-1', attempt: 1, workspaceDir: own });
+  assert.equal(stored.length, 1);
+  assert.deepEqual(stored[0].command, ['node', '/app/beiming/sources/core/render.mjs']);
+  assert.equal(stored[0].in, 0);
+  assert.equal(stored[0].out, 3);
+
+  // 3. 模拟 ENOSPC：子进程已正常退出时绝不把写盘错误当作沙箱运行失败，返回可重试 auditStatus
+  const origOpenSync = fs.openSync;
+  t.mock.method(fs, 'openSync', (target, ...rest) => {
+    if (typeof target === 'string' && target.endsWith('.process-audit.jsonl')) {
+      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    }
+    return origOpenSync(target, ...rest);
+  });
+  const enospcRun = await runInWorkspaceSandbox({
+    request: { mode: 'cards-data' },
+    backend: 'portable',
+    allowDegraded: true,
+    workspacesRoot: root,
+    workspaceDir: own,
+    appDir: app,
+    command: ['node', '/app/beiming/sources/core/render.mjs'],
+    audit: { jobId: 'sb-enospc', attempt: 1, auditDir: hostAuditDir, in: 0, out: 2 },
+  });
+  assert.equal(enospcRun.code, 0, '子进程正常退出，审计 ENOSPC 绝不能让沙箱调用抛错失败');
+  assert.equal(enospcRun.auditStatus?.ok, false);
+  assert.equal(enospcRun.auditStatus?.retryable, true);
+  assert.equal(enospcRun.auditStatus?.code, 'ENOSPC');
+
+  // 4. 拉起失败（缺少容器运行时可执行文件时，通过 collector 与 auditStatus 记录失败审计，不静默丢弃）
+  const collected = [];
+  const spawnErr = await runInWorkspaceSandbox({
+    request: { mode: 'cards-data' },
+    backend: 'oci',
+    runtime: 'podman',
+    image: 'node:22-alpine',
+    workspacesRoot: root,
+    workspaceDir: own,
+    appDir: app,
+    command: ['node', '/app/beiming/sources/core/render.mjs'],
+    audit: { jobId: 'sb-spawn-fail', attempt: 1, collector: collected, auditDir: hostAuditDir, in: 0, out: 2 },
+  }).then(
+    () => null,
+    (err) => err,
+  );
+  if (spawnErr && spawnErr.code === 'env.missing-tool') {
+    assert.equal(collected.length, 1, '拉起失败也必须记录审计');
+    assert.equal(collected[0].status, 'spawn-failed');
+    assert.equal(spawnErr.auditStatus?.ok, false);
+    assert.equal(spawnErr.auditStatus?.retryable, true);
   }
 });
 
