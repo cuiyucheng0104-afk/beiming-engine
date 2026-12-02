@@ -398,23 +398,47 @@ export function openShotCache(cacheDir) {
   return Object.freeze({ root, get, put, prune, invalidateShot, getShotVerification, putShotVerification });
 }
 
-function meanAbsDiff(a, b) {
+function tailDiffStats(a, b) {
   need((ArrayBuffer.isView(a) || Array.isArray(a)) && a.length > 0 && a.constructor === b?.constructor && a.length === b.length,
     '接缝检查的每一帧都要带同样类型、同样长度的 colorFloats。');
-  const scale = a instanceof Uint8Array || a instanceof Uint8ClampedArray ? 1 / 255 : 1;
+  const bytes = a instanceof Uint8Array || a instanceof Uint8ClampedArray;
+  const histogram = new Uint32Array(256);
   let sum = 0;
-  for (let index = 0; index < a.length; index += 1) sum += Math.abs(a[index] - b[index]);
-  return sum * scale / a.length;
+  let ge15 = 0;
+  let maxDelta = 0;
+  for (let index = 0; index < a.length; index += 1) {
+    const diff = Math.abs(a[index] - b[index]);
+    if (!Number.isFinite(diff)) return { meanAbs: diff, p999: null, ge15Ratio: null, maxDelta: null };
+    sum += diff;
+    const scaled = bytes ? diff : diff * 255;
+    const delta = Math.min(255, Math.round(scaled));
+    histogram[delta] += 1;
+    if (scaled >= 15) ge15 += 1;
+    maxDelta = Math.max(maxDelta, delta);
+  }
+  const rank = Math.ceil(a.length * 0.999);
+  let p999 = 0;
+  let count = histogram[0];
+  while (count < rank) count += histogram[++p999];
+  return { meanAbs: sum * (bytes ? 1 / 255 : 1) / a.length, p999, ge15Ratio: ge15 / a.length, maxDelta };
+}
+
+function median(values) {
+  values.sort((a, b) => a - b);
+  return values.length ? (values[(values.length - 1) >> 1] + values[values.length >> 1]) / 2 : 0;
 }
 
 // 有轮次记录时，出自不同轮次的相邻帧就是交界；旧调用方只比较本次命中标记。
-export function checkCacheSeams(frames, { determinism, seamFactor = 3, minSpikeFloor = 0.015 } = {}) {
+export function checkCacheSeams(frames, { determinism, seamFactor = 3, minSpikeFloor = 0.015, maxP999 = null, maxGe15Ratio = null, tailFactor = 3 } = {}) {
   need(DETERMINISM.includes(determinism), `determinism 只能是 ${DETERMINISM.join(' 或 ')}。`);
   need(Array.isArray(frames) && frames.every(isPlainObject), '接缝检查需要镜头帧列表。');
   const hasRuns = frames.some(frame => frame.runId !== undefined);
   need(frames.every(frame => hasRuns ? typeof frame.runId === 'string' && frame.runId.length : typeof frame.fromCache === 'boolean'),
     '每帧必须都有 runId，或全部使用旧接口的 fromCache。');
   need(Number.isFinite(seamFactor) && seamFactor > 0 && Number.isFinite(minSpikeFloor) && minSpikeFloor >= 0, '接缝阈值无效。');
+  need(Number.isFinite(tailFactor) && tailFactor > 0
+    && (maxP999 === null || (Number.isFinite(maxP999) && maxP999 >= 0 && maxP999 <= 255))
+    && (maxGe15Ratio === null || (Number.isFinite(maxGe15Ratio) && maxGe15Ratio >= 0 && maxGe15Ratio <= 1)), '接缝尾部阈值无效。');
   const seams = new Set();
   const source = hasRuns ? 'runId' : 'fromCache';
   for (let frame = 1; frame < frames.length; frame += 1) {
@@ -425,13 +449,23 @@ export function checkCacheSeams(frames, { determinism, seamFactor = 3, minSpikeF
     return { ok: false, checked: false, spikes: [], reason: '接缝特征缺失或长度不一致' };
   }
 
-  const diffs = frames.map((frame, index) => (index ? meanAbsDiff(frames[index - 1].colorFloats, frame.colorFloats) : 0));
-  // shortcut: 全镜非交界中位数不能描述每段运动速度；需要局部判别时换用邻域基准。
-  const calm = diffs.filter((_, frame) => frame > 0 && !seams.has(frame)).sort((a, b) => a - b);
-  const baseline = calm.length ? (calm[(calm.length - 1) >> 1] + calm[calm.length >> 1]) / 2 : 0;
+  const diffs = frames.slice(1).map((frame, index) => tailDiffStats(frames[index].colorFloats, frame.colorFloats));
+  // 非交界帧的中位数给运动中的均值差和尾部占比提供基准。
+  const calm = diffs.filter((_, index) => !seams.has(index + 1));
+  const baseline = median(calm.map(stats => stats.meanAbs));
   const threshold = Math.max(minSpikeFloor, seamFactor * baseline);
-  // 写成「不小于等于」：算不出来的帧差（NaN）也按尖峰处理
-  const spikes = [...seams].filter(frame => !(diffs[frame] <= threshold)).map(frame => ({ frame, diff: diffs[frame], baseline, threshold }));
+  const tailThreshold = Math.max(0.002, tailFactor * median(calm.map(stats => stats.ge15Ratio).filter(ratio => ratio !== null)));
+  const useAbsoluteTail = maxP999 !== null || maxGe15Ratio !== null;
+  const spikes = [];
+  for (const frame of seams) {
+    const { meanAbs: diff, p999, ge15Ratio, maxDelta } = diffs[frame - 1];
+    const tailSpike = useAbsoluteTail
+      ? (maxP999 !== null && p999 > maxP999) || (maxGe15Ratio !== null && ge15Ratio > maxGe15Ratio)
+      : p999 >= 15 && ge15Ratio > tailThreshold;
+    // 无法计算的均值差也视为尖峰。
+    const meanSpike = !(diff <= threshold);
+    if (meanSpike || tailSpike) spikes.push({ frame, diff, baseline, threshold, p999, ge15Ratio, maxDelta, kind: meanSpike ? 'mean' : 'tail' });
+  }
   return { ok: spikes.length === 0, checked: true, spikes };
 }
 

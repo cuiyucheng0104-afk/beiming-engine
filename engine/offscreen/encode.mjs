@@ -17,15 +17,18 @@
 //   probeNvencAsync(bin) / resolveEncodeAsync(options)   Fast 的异步探测与解析；并发探测共用 Promise，可与宿主初始化、作品加载重叠
 //   resolveEncoder(requested = 'auto', { width, height, probe, mode }) → { encoder, reason }
 //     兼容旧调用：默认 mode=pro，所以 auto 不再选 NVENC
-//   encoderArgs({ width, height, fps, out, crf = 14, preset = 'medium', encoder = 'x264', cq = MASTER_CQ, pixFmt = 'rgba', gop = null, timescale = null }) → string[]
-//     FFmpeg 参数（不含 -y、-loglevel）；x264 与 nvenc 都带 -profile:v high
-//     gop / timescale 只在切片分发（tools/offscreen/farm.mjs）统一各片编码时显式给出（-g 关键帧间隔、-video_track_timescale
-//     视频轨时间基），缺省 null 时一个参数都不加，与合入前的码流逐字节相同
+//   selectStitchableH264Level({ width, height, fps, level }) → string
+//     按 ITU-T H.264 Table A-1（含 ref=4 DPB）选择最低合规 Level（4.1 起）或校验显式指定的 level；超限或非法抛 usage.bad-value。
+//   encoderArgs({ width, height, fps, out, crf, preset, encoder, cq, pixFmt, gop, timescale, stitchable, level, nvencLossless }) → string[]
+//     gop / timescale 给切片分发统一关键帧间隔与 MP4 视频轨时间基。
+//     stitchable 锁定 x264 High 的封闭 GOP 参数，缺省时间基 12288。nvencLossless 选 NVENC 无损档。
+//     NVENC 两档都写入限范围 BT.709 VUI。
 //   startEncoder(同上) → { write(pixels) → Promise<void>, finish() → Promise<void>, abort() → Promise<void> }
 //     write：写一帧（Uint8Array 或 Buffer）；管道满时等它腾出来（背压）
 //     finish：关上输入、等 FFmpeg 编完；abort：杀掉 FFmpeg、删掉输出
 //     找不到 FFmpeg（没装、FFMPEG 指错）时抛 CliError('env.ffmpeg')（退出码 3）；启动后中途退出抛 CliError('failure.ffmpeg')（退出码 1，消息里带 FFmpeg 最后一行报错），并删掉输出，不挂住
 import fs from 'node:fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Buffer } from 'node:buffer';
 import { spawn, spawnSync } from 'node:child_process';
 import { COLOR, TAGS, x264Args, FFMPEG } from '../render/lib/ffmpeg.mjs';
@@ -44,6 +47,21 @@ export const NVENC_MIN_WIDTH = 145;
 export const NVENC_MIN_HEIGHT = 49;
 export const NVENC_MAXRATE = '240M';
 export const NVENC_BUFSIZE = '240M';
+export const H264_BT709_METADATA_BSF = 'h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0';
+export const STITCHABLE_TIMESCALE = 12288;
+const STITCHABLE_REF_FRAMES = 4;
+const STITCHABLE_X264_PARAMS = `ref=${STITCHABLE_REF_FRAMES}:bframes=3:b-pyramid=strict:open-gop=0:sps-id=0:stitchable=1:aud=1:repeat-headers=1:sar=1/1:colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off`;
+// ITU-T H.264 Annex A / Table A-1：从 4.1 起选，保持 1080p24/30 → 4.1、4K24/30 → 5.1，同时校验单轴宏块上限 floor(sqrt(8*MaxFS))、MaxFS / MaxMBPS 与 ref=4 对应 MaxDpbMbs。
+const STITCHABLE_H264_LEVELS = [
+  { level: '4.1', maxFS: 8192, maxMBPS: 245760, maxDpbMbs: 32768 },
+  { level: '4.2', maxFS: 8704, maxMBPS: 522240, maxDpbMbs: 34816 },
+  { level: '5.0', maxFS: 22080, maxMBPS: 589824, maxDpbMbs: 110400 },
+  { level: '5.1', maxFS: 36864, maxMBPS: 983040, maxDpbMbs: 184320 },
+  { level: '5.2', maxFS: 36864, maxMBPS: 2073600, maxDpbMbs: 184320 },
+  { level: '6.0', maxFS: 139264, maxMBPS: 4177920, maxDpbMbs: 696320 },
+  { level: '6.1', maxFS: 139264, maxMBPS: 8355840, maxDpbMbs: 696320 },
+  { level: '6.2', maxFS: 139264, maxMBPS: 16711680, maxDpbMbs: 696320 },
+];
 const YUV_SETPARAMS = 'setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709';
 
 const NVENC_PROBE_ARGS = [
@@ -156,6 +174,57 @@ export function nvencArgs({ cq = MASTER_CQ } = {}) {
     '-profile:v', H264_PROFILE, '-maxrate', NVENC_MAXRATE, '-bufsize', NVENC_BUFSIZE];
 }
 
+export function nvencLosslessArgs({ preset = 'p5' } = {}) {
+  return ['-c:v', 'h264_nvenc', '-preset', preset, '-tune', 'lossless', '-rc', 'constqp', '-qp', '0'];
+}
+
+/** 按 ITU-T H.264 Table A-1（含 ref=4 DPB）为 stitchable x264 选出最低合规 Level，或校验显式指定的 level。 */
+export function selectStitchableH264Level({ width, height, fps, level = null } = {}) {
+  for (const [name, value] of [['width', width], ['height', height], ['fps', fps]]) {
+    if (!(typeof value === 'number' && Number.isFinite(value) && value > 0)) {
+      throw new CliError('usage.bad-value', `--${name} 要是有限正数，收到「${value}」`, {
+        hint: '请给出正数画幅与帧率（如 1920×1080 @ 24fps）',
+      });
+    }
+  }
+  let explicit = null;
+  if (level != null) {
+    const requested = String(level);
+    explicit = STITCHABLE_H264_LEVELS.find(entry => entry.level === requested);
+    if (!explicit) {
+      throw new CliError('usage.bad-value', `--level 只能是 ${STITCHABLE_H264_LEVELS.map(entry => entry.level).join('、')}，收到「${level}」`, {
+        hint: '省略 --level 会按画幅与帧率自动选择合规的 H.264 Level',
+      });
+    }
+  }
+  const widthMbs = Math.ceil(width / 16);
+  const heightMbs = Math.ceil(height / 16);
+  const frameMbs = widthMbs * heightMbs;
+  const mbps = frameMbs * fps;
+  const dpbMbs = frameMbs * STITCHABLE_REF_FRAMES;
+  const maxDimMbsOf = entry => Math.floor(Math.sqrt(8 * entry.maxFS));
+  const fits = entry => {
+    const maxDimMbs = maxDimMbsOf(entry);
+    return widthMbs <= maxDimMbs && heightMbs <= maxDimMbs && frameMbs <= entry.maxFS && mbps <= entry.maxMBPS && dpbMbs <= entry.maxDpbMbs;
+  };
+  const required = STITCHABLE_H264_LEVELS.find(fits);
+  if (!required) {
+    const max = STITCHABLE_H264_LEVELS.at(-1);
+    throw new CliError('usage.bad-value', `${width}×${height}@${fps}fps 超出 H.264 Level ${max.level} 上限（需 ${widthMbs}×${heightMbs} MB、单轴上限 ${maxDimMbsOf(max)} MB，${frameMbs} MB/帧、${mbps} MB/s、DPB ${dpbMbs} MB；上限 ${max.maxFS} / ${max.maxMBPS} / ${max.maxDpbMbs}）`, {
+      hint: '请降低分辨率或帧率以符合 H.264 Level 6.2（含单轴与 ref=4 DPB）上限',
+    });
+  }
+  if (explicit) {
+    if (!fits(explicit)) {
+      throw new CliError('usage.bad-value', `指定的 H.264 Level ${explicit.level} 不足以承载 ${width}×${height}@${fps}fps（需 ${widthMbs}×${heightMbs} MB、单轴上限 ${maxDimMbsOf(explicit)} MB，${frameMbs} MB/帧、${mbps} MB/s、DPB ${dpbMbs} MB；上限 ${explicit.maxFS} / ${explicit.maxMBPS} / ${explicit.maxDpbMbs}）`, {
+        hint: `改用不低于 ${required.level} 的 --level，或省略 --level 由编码器自动选择`,
+      });
+    }
+    return explicit.level;
+  }
+  return required.level;
+}
+
 // nvenc（Fast / 显式 --encoder nvenc）：恒定质量（-rc vbr -cq N -b:v 0），preset p5。
 //   cq 默认 MASTER_CQ=7（三部作品画质均不低于 x264 crf14；纯随机噪声在 cq 6 时 NVENC 出过解码报错的码流，真实画面没出现，见 7.18–7.19）。
 //   必须显式给 -maxrate：不给时 NVENC 按分辨率自动选 Level（1080p24 是 4.0），再按这个 Level 的最大码率封顶（约 25 Mbps），
@@ -164,13 +233,24 @@ export function nvencArgs({ cq = MASTER_CQ } = {}) {
 //   Fast 母版因此是 H.264 High@5.1：web-1080p24（maxLevel 4.1）的 qa delivery.codec 给软告警（warn，不阻断）；
 //   master-1080p24（maxLevel 5.1）不告警。web.mp4 另经 encodeWeb 重编为 High@4.1。Pro（默认 x264 High）不走这条。
 // pixFmt：rgba（走 COLOR.png 的 swscale；Pro 默认）或 yuv420p（GPU 已转好有限范围 BT.709，只过零拷贝 setparams 打标记；Fast 默认）
-export function encoderArgs({ width, height, fps, out, crf = 14, preset = 'medium', encoder = 'x264', cq = MASTER_CQ, pixFmt = PRO_PIX_FMT, gop = null, timescale = null } = {}) {
+export function encoderArgs({ width, height, fps, out, crf = 14, preset = 'medium', encoder = 'x264', cq = MASTER_CQ, pixFmt = PRO_PIX_FMT, gop = null, timescale = null, stitchable = false, level = null, nvencLossless = false } = {}) {
   if (!ENCODERS.includes(encoder)) throw new CliError('usage.bad-value', `--encoder 只能是 ${ENCODERS.join(' 或 ')}，收到「${encoder}」`, { hint: `可选 x264 或 nvenc（命令行默认 --mode pro → x264 High）` });
   if (!PIX_FMTS.includes(pixFmt)) throw new CliError('usage.bad-value', `--pix-fmt 只能是 ${PIX_FMTS.join(' 或 ')}，收到「${pixFmt}」`, { hint: 'rgba 走 FFmpeg swscale；yuv420p 由 GPU 直接输出 BT.709 限范围平面字节' });
   if (gop != null && !(Number.isInteger(gop) && gop >= 1)) throw new CliError('usage.bad-value', `--gop 要是 ≥ 1 的整数，收到「${gop}」`, { hint: '切片拼接时各段统一的关键帧间隔（-g），见 tools/offscreen/farm.mjs' });
   if (timescale != null && !(Number.isInteger(timescale) && timescale >= 1)) throw new CliError('usage.bad-value', `--timescale 要是 ≥ 1 的整数，收到「${timescale}」`, { hint: '切片拼接时各段统一的 MP4 视频轨时间基（-video_track_timescale），见 tools/offscreen/farm.mjs' });
-  const video = encoder === 'nvenc' ? nvencArgs({ cq }) : [...x264Args({ crf, preset }), '-profile:v', H264_PROFILE];
-  if (gop != null) video.push('-g', String(gop));
+  const nvenc = encoder === 'nvenc';
+  const video = nvenc
+    ? [...(nvencLossless ? nvencLosslessArgs() : nvencArgs({ cq })), '-bsf:v', H264_BT709_METADATA_BSF]
+    : [...x264Args({ crf, preset }), '-profile:v', H264_PROFILE];
+  if (stitchable && !nvenc) {
+    const keyint = String(gop ?? 240);
+    const lockedLevel = selectStitchableH264Level({ width, height, fps, level });
+    video.push('-level:v', lockedLevel, '-g', keyint, '-keyint_min', keyint,
+      '-sc_threshold', '0', '-bf', '3', '-x264-params', STITCHABLE_X264_PARAMS);
+    timescale ??= STITCHABLE_TIMESCALE;
+  } else if (gop != null) {
+    video.push('-g', String(gop));
+  }
   const mux = timescale != null ? ['-video_track_timescale', String(timescale)] : [];
   if (pixFmt === 'yuv420p') {
     return ['-f', 'rawvideo', '-pix_fmt', 'yuv420p', ...TAGS, '-s', `${width}x${height}`, '-framerate', String(fps), '-i', '-',
@@ -187,12 +267,21 @@ const noFfmpeg = (bin, error) => new CliError('env.ffmpeg', `FFmpeg 没能启动
   cause: error,
 });
 
+const shardEncoding = new AsyncLocalStorage();
+
+/** 给本进程的切片任务启用锁定协议，复用既有离屏 CLI 和任务字段。 */
+export function withStitchableEncoding(render) {
+  return shardEncoding.run(true, render);
+}
+
 export function startEncoder(opts) {
   const { out } = opts;
   const bin = FFMPEG();
+  const stitchable = opts.stitchable ?? shardEncoding.getStore();
+  const args = ['-y', '-loglevel', 'error', ...encoderArgs({ ...opts, stitchable })];
   let ff;
   try {
-    ff = spawn(bin, ['-y', '-loglevel', 'error', ...encoderArgs(opts)], { stdio: ['pipe', 'ignore', 'pipe'] });
+    ff = spawn(bin, args, { stdio: ['pipe', 'ignore', 'pipe'] });
   } catch (e) { throw noFfmpeg(bin, e); }
   let tail = '';
   ff.stderr.setEncoding('utf8');

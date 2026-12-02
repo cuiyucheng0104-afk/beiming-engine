@@ -421,7 +421,10 @@ function writeAtomic(file, text) {
  * 拼接结果先写成目标目录里的 .<名>.partial-<pid>.mp4 再改名：--web、镜头缓存的 --out 可以在另一个卷上（另一个盘符、tmpfs），
  * 跨卷改名会 EXDEV。life（lib/command.mjs 的 Lifecycle）在时把半成品登记进收尾，收到信号也不留。
  */
-export async function concatChunks(list, out, { expectFrames, signal, live, workDir, metadata = [], life }) {
+export async function concatChunks(list, out, { expectFrames, signal, live, workDir, metadata = [], life, normalizePts = false, timescale = null, fps = null }) {
+  if (normalizePts && !(Number.isInteger(timescale) && timescale > 0 && Number.isInteger(fps) && fps > 0 && timescale % fps === 0)) {
+    throw new RenderError('usage.bad-value', '锁定拼接时间轴需要可被帧率整除的正整数时间基', { hint: '例如 12288 / 24 = 512' });
+  }
   if (!list.length) throw new RenderError('contract.concat-empty', `没有可拼接的片段：${out}`, { hint: '帧区间是空的：检查 --frames / --shot' });
   const sig = await Promise.all(list.map(f => streamSignature(f, { signal })));
   for (let i = 1; i < sig.length; i++) {
@@ -432,6 +435,9 @@ export async function concatChunks(list, out, { expectFrames, signal, live, work
       });
     }
   }
+  if (normalizePts && sig[0].timeBase !== `1/${timescale}`) {
+    throw new RenderError('contract.concat-mismatch', `切片时间基 ${sig[0].timeBase} 与要求的 1/${timescale} 不同`, { hint: '用统一的 MP4 视频轨时间基重编各切片' });
+  }
   const listFile = path.join(workDir, `concat-${process.pid}-${path.basename(out)}.txt`);
   fs.writeFileSync(listFile, list.map(f => `file '${path.relative(workDir, f).split(path.sep).join('/').replace(/'/g, "'\\''")}'`).join('\n') + '\n');
   fs.mkdirSync(path.dirname(out), { recursive: true });
@@ -439,10 +445,13 @@ export async function concatChunks(list, out, { expectFrames, signal, live, work
   const undo = life?.defer(() => fs.rmSync(partial, { force: true }));
   const [tbN, tbD] = String(sig[0]?.timeBase || '1/12288').split('/').map(Number);
   const [frN, frD] = String(sig[0]?.rate || sig[0]?.rFrameRate || '24/1').split('/').map(Number);
-  const step = tbN > 0 && tbD > 0 && frN > 0 && frD > 0 ? Math.round((tbD * frD) / (tbN * frN)) : 0;
+  // 默认按既有流签名推导步长，锁定协议使用调用方约定的整数时间轴。
+  const step = normalizePts ? timescale / fps
+    : tbN > 0 && tbD > 0 && frN > 0 && frD > 0 ? Math.round((tbD * frD) / (tbN * frN)) : 0;
   const bsf = step > 0 ? ['-bsf:v', `setts=pts=round(PTS/${step})*${step}:dts=round(DTS/${step})*${step}:duration=${step}`] : [];
+  const mux = normalizePts ? ['-video_track_timescale', String(timescale)] : [];
   try {
-    await must(FFMPEG(), ['-y', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', ...bsf, ...metadata, partial], '拼接', { cwd: workDir, signal, live });
+    await must(FFMPEG(), ['-y', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', ...bsf, ...mux, ...metadata, partial], '拼接', { cwd: workDir, signal, live });
     const p = await probe(partial, { signal });
     if (p.video?.frames !== expectFrames) throw new RenderError('contract.frame-count', `拼接后是 ${p.video?.frames} 帧，应为 ${expectFrames} 帧`, { hint: '块文件不完整或参数不一致：去掉 --resume 重渲' });
     fs.renameSync(partial, out);

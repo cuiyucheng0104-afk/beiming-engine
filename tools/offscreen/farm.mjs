@@ -20,11 +20,12 @@ import { fileURLToPath } from 'node:url';
 import { defineCommand, isMain, runCli, usageError, CliError } from '../lib/cli.mjs';
 import { tryReadFilmDocument } from '../lib/film-json.mjs';
 import { resolveWork, parseSize } from '../../engine/offscreen/cli.mjs';
-import { MASTER_CQ, MODES, ENCODER_CHOICES } from '../../engine/offscreen/encode.mjs';
+import { MASTER_CQ, MODES, ENCODER_CHOICES, STITCHABLE_TIMESCALE, selectStitchableH264Level, withStitchableEncoding } from '../../engine/offscreen/encode.mjs';
 import { concatChunks } from '../../engine/render/lib/chunks.mjs';
 import { FFMPEG, FFPROBE, probe, streamSignature, frameMd5, run } from '../../engine/render/lib/ffmpeg.mjs';
 
 const ROOT = fs.realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'));
+const STITCHABLE_SHARD = '--render-stitchable-shard';
 const OFFSCREEN_CLI = path.join(ROOT, 'engine', 'offscreen', 'cli.mjs');
 const OWNER_MARK = '.offscreen-farm-owner';
 const pad = n => String(n).padStart(6, '0');
@@ -148,7 +149,7 @@ export function signatureMismatch(sig, { width, height, fps, timescale = null })
  * 然后核验总帧数、PTS 严格单调无空洞（步长按时间基与帧率换算）、四项 BT.709 色彩标记、合并前后 framemd5 逐帧连续。
  * 返回 { verify: { frames, pts, color, colorOk, md5Continuous }, probe, shardMd5 }。
  */
-export async function mergeAndVerify({ files, out, from, to, fps, width, height, timescale = null, workDir }) {
+export async function mergeAndVerify({ files, out, from, to, fps, width, height, stitchable = false, normalizePts = stitchable, timescale = (stitchable || normalizePts) ? STITCHABLE_TIMESCALE : null, workDir }) {
   const expect = to - from;
   const want = { width, height, fps, timescale };
   for (const f of files) {
@@ -156,7 +157,7 @@ export async function mergeAndVerify({ files, out, from, to, fps, width, height,
     if (bad.length) throw new CliError('contract.shard-mismatch', `切片 ${path.basename(f)} 与本次请求不符：${bad.join('、')}`, { hint: '切片目录里混进了别的任务的产物：重跑（每次运行用独占子目录）' });
   }
   fs.mkdirSync(workDir, { recursive: true });
-  await concatChunks(files, out, { expectFrames: expect, workDir });     // 内部已核对段签名一致与合并后帧数
+  await concatChunks(files, out, { expectFrames: expect, workDir, normalizePts, timescale, fps });     // 内部已核对段签名一致与合并后帧数
   const p = await probe(out);
   const v = p.video;
   if (!v) throw new CliError('contract.probe', `合并成片没有视频流：${out}`, null);
@@ -213,11 +214,12 @@ export const command = defineCommand({
   usage: [
     'node tools/offscreen/farm.mjs render <作品.mjs> --out <成片.mp4> --frames a:b [--slots 2] [--shards <n>] [--seams <帧,…>] [--block 240]',
     '                                   [--size WxH] [--fps 24] [--inflight 3] [--mode pro|fast] [--encoder auto|x264|nvenc] [--pix-fmt rgba|yuv420p]',
-    '                                   [--crf 14] [--preset medium] [--cq 7] [--query k=v&…] [--retries 1] [--transport local] [--work-dir <目录>] [--keep] [--json]',
+    '                                   [--crf 14] [--preset medium] [--cq 7] [--query k=v&…] [--retries 1] [--transport local] [--stitchable] [--normalize-pts] [--work-dir <目录>] [--keep] [--json]',
   ],
   description: [
     '  切片规则：优先对齐镜头切点（--seams 显式给出，缺省读作品旁的 film.json 镜头表）；单镜超过 --block（默认 240 帧）按块长均分',
     '  编码对齐：各片同分辨率/帧率/编码参数/像素格式，-g 与 -video_track_timescale 全段统一，首帧 IDR，本地 ffmpeg concat -c copy 无损合并',
+    '  跨系统切片：--stitchable 锁定 x264 High、封闭 GOP 与 MP4 时间基 12288，并启用 --normalize-pts',
     '  核验：总帧数 = to-from、PTS 严格单调无空洞、BT.709 色彩标记完整、合并前后 framemd5 连续、逐段 sha256 留痕（data.shards）',
     '  容错：单块失败只重试该块（--retries），已完成的切片不重跑；失败时保留本次的切片子目录（--keep 成功后也保留）',
     '  工作目录：--work-dir 只当父目录，每次运行在其下建独占子目录，切片与本次请求的画幅/帧率/编码对不上就拒绝拼接',
@@ -236,6 +238,8 @@ export const command = defineCommand({
     seams: { type: 'string', arg: '<帧,…>', describe: '镜头切点（逗号分隔帧号）；缺省读作品目录下 film.json 的镜头表' },
     block: { type: 'integer', default: 240, min: 1, arg: '<n>', describe: '单段最大帧数（默认 240；也是 -g 关键帧间隔）' },
     transport: { type: 'string', default: 'local', choices: ['local'], arg: '<名>', describe: '分发通道：local（本机多进程模拟多节点）。多机经 tools/remote，接入条件见 docs/offscreen/spec-perf-first-principles.md §5.4' },
+    stitchable: { type: 'boolean', describe: '使用跨系统 x264 MP4 切片协议（帧率必须整除 12288）' },
+    'normalize-pts': { type: 'boolean', describe: '合片使用锁定时间基 12288 取整 PTS、DTS 与帧时长' },
     retries: { type: 'integer', default: 1, min: 0, arg: '<n>', describe: '单块失败后的重试次数（默认 1；只重试该块）' },
     size: { type: 'string', default: '1920x1080', arg: '<WxH>', describe: '画幅（默认 1920x1080，与 offscreen render 相同）' },
     fps: { type: 'integer', default: 24, min: 1, arg: '<n>', describe: '帧率（默认 24）' },
@@ -268,6 +272,13 @@ export const command = defineCommand({
     const fps = o.fps, inflight = o.inflight;
     const slots = o.slots, block = o.block, retries = o.retries, target = o.shards ?? slots;
     const out = path.resolve(o.out);
+    const stitchable = o.stitchable === true;
+    const normalizePts = stitchable || o['normalize-pts'] === true;
+    const timescale = normalizePts ? STITCHABLE_TIMESCALE : fps * 512;
+    if (normalizePts && timescale % fps !== 0) throw usageError('bad-value', `帧率 ${fps} 必须整除切片时间基 ${timescale}`, '例如 --fps 24');
+    if (stitchable && o.encoder === 'nvenc') throw usageError('bad-value', '--stitchable 使用 x264 编码器', '例如 --encoder x264');
+    if (stitchable) selectStitchableH264Level({ width, height, fps });
+    const encoder = stitchable ? 'x264' : o.encoder;
 
     let seams;
     if (o.seams != null) {
@@ -289,11 +300,12 @@ export const command = defineCommand({
     const live = new Set();
     ctx.onCleanup(() => { for (const c of live) { try { c.kill('SIGKILL'); } catch { /* 已退出 */ } } });
 
-    const gop = block, timescale = fps * 512;
+    const gop = block;
+    const entry = stitchable ? [fileURLToPath(import.meta.url), STITCHABLE_SHARD] : [OFFSCREEN_CLI];
     const shardFile = (a, b) => path.join(workDir, `shard-${pad(a)}-${pad(b)}.mp4`);
-    const argvFor = (a, b) => [OFFSCREEN_CLI, 'render', repoRel(file), '--out', shardFile(a, b), '--frames', `${a}:${b}`,
+    const argvFor = (a, b) => [...entry, 'render', repoRel(file), '--out', shardFile(a, b), '--frames', `${a}:${b}`,
       '--size', `${width}x${height}`, '--fps', String(fps), '--inflight', String(inflight),
-      '--mode', o.mode, '--encoder', o.encoder, ...(o['pix-fmt'] ? ['--pix-fmt', o['pix-fmt']] : []),
+      '--mode', o.mode, '--encoder', encoder, ...(stitchable ? ['--daemon', 'off'] : []), ...(o['pix-fmt'] ? ['--pix-fmt', o['pix-fmt']] : []),
       '--crf', String(o.crf), '--cq', String(o.cq), '--preset', o.preset, ...(o.query ? ['--query', o.query] : []),
       '--gop', String(gop), '--timescale', String(timescale), '--frame-hashes', 'on', '--json'];
     const t0 = process.hrtime.bigint();
@@ -335,7 +347,7 @@ export const command = defineCommand({
     }
 
     const files = results.map(r => r.file);
-    const merged = await mergeAndVerify({ files, out, from, to, fps, width, height, timescale, workDir });
+    const merged = await mergeAndVerify({ files, out, from, to, fps, width, height, timescale, normalizePts, workDir });
     const seconds = Number(process.hrtime.bigint() - t0) / 1e9;
     const ffLine = ffmpegVersionLine();
     if (!o.keep) removeOwnedDir(workDir, owner);
@@ -343,7 +355,7 @@ export const command = defineCommand({
     ctx.out(`核验：帧数精确 ✓  PTS 严格单调无空洞（步长 ${merged.verify.step}）✓  BT.709 标记完整 ✓  合并前后 framemd5 连续 ✓`);
     return {
       data: {
-        work: repoRel(file), from, to, width, height, fps, slots, gop, timescale, seconds: +seconds.toFixed(2),
+        work: repoRel(file), from, to, width, height, fps, slots, gop, timescale, ...(normalizePts && { stitchable, normalizePts }), seconds: +seconds.toFixed(2),
         workDir: o.keep ? repoRel(workDir) : null,
         shards: results.map(({ frameHashes, file: shardPath, ...r }) => ({ ...r, file: path.basename(shardPath) })),
         frameHashes: results.flatMap(r => r.frameHashes ?? []),
@@ -367,4 +379,11 @@ function ffmpegVersionLine() {
   try { return String(spawnSync(FFMPEG(), ['-hide_banner', '-version'], { encoding: 'utf8', timeout: 15000 }).stdout || '').split('\n')[0] || null; } catch { return null; }
 }
 
-if (isMain(import.meta.url)) runCli(command);
+if (isMain(import.meta.url)) {
+  if (process.argv[2] === STITCHABLE_SHARD) {
+    const { command: offscreenCommand } = await import('../../engine/offscreen/cli.mjs');
+    withStitchableEncoding(() => runCli(offscreenCommand, process.argv.slice(3)));
+  } else {
+    runCli(command);
+  }
+}
