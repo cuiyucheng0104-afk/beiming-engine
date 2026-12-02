@@ -82,45 +82,22 @@
     return bitcast<f32>(max(min(bitcast<u32>(x) + 1u, 0x7f800000u), 0x00800000u));
 }
 
-// 北冥：检查平移起点 `o + d * lo` 的单精度舍入误差是否超过 `lo` 自身 2 ULP（大坐标下 `o + d * lo` 可能跨过半个 ULP 跳到下一个坐标格，
-// 使以平移起点实现 tmin 的硬件光线查询直接越过薄挡板或薄层）。当 `o + d * lo == o` 时起点未动，若重复命中自身由常规分支兜底
-@if(hwrt) fn tmin_shift_overshoots(o: vec3<f32>, d: vec3<f32>, lo: f32) -> bool {
-    let p = o + d * lo;
-    if (all(p == o)) { return false; }
-    let ulp = next_f32_pos(lo) - lo;
-    if (!(ulp >= 0.0) || bitcast<u32>(ulp) >= 0x7f800000u) { return true; }
-    let err = abs((p - o) - d * lo);
-    return !all(err <= abs(d) * (ulp * 2.0));
-}
-
-// 北冥：同 trace_opaque，从起始距离 `tmin_in` 查起（`intersect.wgsl` 硬件求交的 `trace_local` 从固定起点按距离步进时传上一个
-// 命中之后的下一个 f32）。查询语句仍只有 trace_query 里那一处。
-// 命中自己的图元之后先照常规从下一个 f32 走不透明快路径；若某些硬件光线查询以平移起点 `o + d * lo` 实现 `tmin`，在 `lo` 小于
-// 坐标单精度舍入步长时仍会再次命中自身图元，或在 `o + d * lo` 向上舍入超过 2 ULP(lo) 时可能越过薄挡板（或自身图元恰在 tmax 上），
-// 此时退回原射线区间 [t0, tmax_in] 上的候选过滤查询（RAY_FLAG_FORCE_NO_OPAQUE），按 (tri, inst) 精确跳过自身图元，绝不跨过薄挡板。
+// 北冥：同 trace_opaque，从起始距离 `tmin_in` 查起（查询语句仍只有 trace_query 里那一处）。
+// 仅在自身命中恰在 t = 0 且最小规格化步进 `lo = 2^-126` 使 `o + d * lo == o`（起点未动，平移起点后端不可能向前越过任何薄挡板）
+// 时先走不透明快路径；一旦 `ts > 0`、`o + d * lo != o`、快路径仍命中自身或 `lo > tmax_in`，立即退回原射线区间 `[t0, tmax_in]`
+// 上的候选过滤查询（RAY_FLAG_FORCE_NO_OPAQUE），按 `(tri, inst)` 精确跳过自身图元，不留任何前越过窗口。
 @if(hwrt) fn trace_opaque_from(o: vec3<f32>, d: vec3<f32>, tmin_in: f32, tmax_in: f32, mask: u32, any: bool) -> Hit {
     let t0 = select(tmin_in, 0.0, tmin_in == 0.0);
     if (!(t0 >= 0.0 && t0 <= tmax_in)) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST); }
     let h0 = trace_query(o, d, t0, tmax_in, mask, any, TRACE_QUERY_OPAQUE);
     if (trace_self.x == TRACE_SELF_NONE.x || h0.tri == 0xffffffffu || !hit_self(h0.tri, h0.inst)) { return h0; }
     let ts = h0.t;
-    var need_skip = false;
-    // any: the stretch before the own triangle
-    if (any && ts > t0) {
-        let hi = bitcast<f32>(bitcast<u32>(ts) - 1u);
-        if (t0 <= hi) {
-            let hb = trace_query(o, d, t0, hi, mask, true, TRACE_QUERY_OPAQUE);
-            if (hb.tri != 0xffffffffu) {
-                if (!hit_self(hb.tri, hb.inst)) { return hb; }
-                need_skip = true;
-            }
+    if (ts == 0.0) {
+        let lo = next_f32_pos(0.0);
+        if (lo <= tmax_in && all(o + d * lo == o)) {
+            let ha = trace_query(o, d, lo, tmax_in, mask, any, TRACE_QUERY_OPAQUE);
+            if (ha.tri == 0xffffffffu || !hit_self(ha.tri, ha.inst)) { return ha; }
         }
-    }
-    // the stretch after the own triangle (fast opaque query first when origin shift stays accurate)
-    let lo = next_f32_pos(ts);
-    if (!need_skip && lo <= tmax_in && !tmin_shift_overshoots(o, d, lo)) {
-        let ha = trace_query(o, d, lo, tmax_in, mask, any, TRACE_QUERY_OPAQUE);
-        if (ha.tri == 0xffffffffu || !hit_self(ha.tri, ha.inst)) { return ha; }
     }
     return trace_query(o, d, t0, tmax_in, mask, any, TRACE_QUERY_SKIP_SELF);
 }

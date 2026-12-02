@@ -84,6 +84,13 @@ fn area_light_rect_sample(P: vec3f, light_p: vec3f, axis_u: vec3f, len_u: f32, a
   let nz2 = nz * nz;
   if (S < 1e-5 || min(min(nz2.x, nz2.y), min(nz2.z, nz2.w)) > 0.99999) {
     // 立体角太小、float32 算不准，或者掠射（#98930），退回平面采样的概率密度；阈值 1e-5 是 Cycles 实测定的（area.h:89-97）
+    // 同步按 2 的整数次幂共同尺度归一（同 rect_solid_angle_pdf_S），防止大尺度远场（如宽高 2^44、距离 512 倍宽）下三次量溢出成 +Inf
+    let scale = max(max(abs(dir.x), max(abs(dir.y), abs(dir.z))), max(abs(z0), max(len_u, len_v)));
+    if (scale > 0.0 && bitcast<u32>(scale) < 0x7f800000u) {
+      let neg_e = -clamp(i32((bitcast<u32>(scale) >> 23u) & 0xffu) - 127, -126, 126);
+      let t = len_ccl(ldexp(dir, vec3<i32>(neg_e)));
+      return RectSample(safe_divide(-t * t * t, ldexp(z0, neg_e) * ldexp(len_u, neg_e) * ldexp(len_v, neg_e)), out_p);
+    }
     let t = len_ccl(dir);
     return RectSample(safe_divide(-t * t * t, (z0 * len_u * len_v)), out_p);
   }

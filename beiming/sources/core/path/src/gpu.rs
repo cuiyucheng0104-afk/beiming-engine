@@ -3584,14 +3584,16 @@ mod tests {
             }
             // 硬件求交。镂空面片步进到射线终点之外：照没打到算，不把负的最大距离交给查询
             assert!(k.contains("if (t0 > tmax_in) {"));
-            // 跳过自己的图元、局部求交的逐次步进：统一通过 next_f32_pos 归一化 ±0/负数、夹到最小规格化正数（0x00800000 = 8388608u）
-            // 到 +Inf（0x7f800000 = 2139095040u），查询入口无条件检查有效区间 t0 >= 0 && t0 <= tmax_in
+            // 跳过自己的图元与局部多命中：统一通过 next_f32_pos 归一化 ±0/负数、夹到最小规格化正数（0x00800000 = 8388608u）
+            // 到 +Inf（0x7f800000 = 2139095040u），查询入口无条件检查有效区间 t0 >= 0 && t0 <= tmax_in；
+            // 仅在 ts == 0 且 o + d * lo == o（起点零移动）时走不透明快路径，其余一律退回原射线候选过滤/枚举查询
             assert!(!k.contains("bitcast<f32>(bitcast<u32>(ts) + 1u)") && !k.contains("bitcast<f32>(bitcast<u32>(h.t) + 1u)"));
             assert!(k.contains("let x = select(t, 0.0, t <= 0.0);"));
             assert!(k.contains("return bitcast<f32>(max(min(bitcast<u32>(x) + 1u, 2139095040u), 8388608u));"));
-            assert!(k.contains("let lo = next_f32_pos(ts);") && k.contains("lo = next_f32_pos(h.t);"));
+            assert!(k.contains("let lo = next_f32_pos(0.0);"));
             assert!(k.contains("if (!(t0 >= 0.0 && t0 <= tmax_in)) {"));
-            assert!(k.contains("if (!need_skip && lo <= tmax_in && !tmin_shift_overshoots(o, d, lo)) {") && k.contains("if (lo >= ray.tmax) {"));
+            assert!(k.contains("if (lo <= tmax_in && all(o + d * lo == o)) {"));
+            assert!(k.contains("TRACE_QUERY_SKIP_SELF") && k.contains("TRACE_QUERY_LOCAL"));
             // 过程几何的候选按这次查询自己的起始距离 t0 收：起始距离之前的不生成命中，也不覆写已经记下的那一个
             assert!(k.contains("c.world_to_object * vec4<f32>(d, 0.0), t0, tmax);") && !k.contains("c.world_to_object * vec4<f32>(d, 0.0), 0.0, tmax);"));
         }
@@ -3860,6 +3862,7 @@ mod tests {
             (2.0_f32.powi(126), 2.0_f32.powi(-4), false),
             (2.0_f32.powi(126), 2.0_f32.powi(126), false),
             (2.0_f32.powi(-120), 2.0_f32.powi(-120), false),
+            (2.0_f32.powi(-4), 2.0_f32.powi(120), false), // normal extreme ratio 2^-124 (not subnormal: must not flush to 0)
         ];
         let n_fixed = atan_cases.len();
         let n_sweep = 65536usize;
@@ -3899,11 +3902,13 @@ mod tests {
             let err = ulp_diff(atan_out[i], (y as f64).atan2(x as f64)).abs();
             assert!(err <= 2.0, "tan(pi/8) case {i} ({y}, {x}): got={}, err={err:.3} ULP", atan_out[i]);
         }
-        // Extreme ratios: finite, no overflow in unselected branch
-        assert!(atan_out[12].is_finite() && (atan_out[12] as f64 - 2.0_f64.powi(-130)).abs() <= 1e-38, "extreme (2^-4, 2^126)={}", atan_out[12]);
+        // Extreme ratios: finite, no overflow in unselected branch (plus normal extreme ratio 2^-124 verifying non-zero relative accuracy)
+        assert!(atan_out[12].is_finite() && atan_out[12] >= 0.0 && atan_out[12] <= 2.0_f32.powi(-128), "extreme (2^-4, 2^126)={}", atan_out[12]);
         assert!(atan_out[13].is_finite() && (atan_out[13] - std::f32::consts::FRAC_PI_2).abs() <= 1e-6, "extreme (2^126, 2^-4)={}", atan_out[13]);
         assert!(atan_out[14].is_finite() && (atan_out[14] - std::f32::consts::FRAC_PI_4).abs() <= 1e-6, "extreme (2^126, 2^126)={}", atan_out[14]);
         assert!(atan_out[15].is_finite() && (atan_out[15] - std::f32::consts::FRAC_PI_4).abs() <= 1e-6, "extreme (2^-120, 2^-120)={}", atan_out[15]);
+        let want16 = 2.0_f64.powi(-124);
+        assert!(atan_out[16].is_finite() && ((atan_out[16] as f64) - want16).abs() / want16 <= 1e-5, "extreme normal (2^-4, 2^120)={}", atan_out[16]);
         // Accuracy sweep across [1e-4, 100]
         let bands = [(1e-4_f64, 1e-2_f64), (1e-2, 0.5), (0.5, 2.0), (2.0, 100.01)];
         let mut band_sum = [0.0_f64; 4];
@@ -3973,7 +3978,47 @@ mod tests {
         assert_eq!(rect_out[3], 1e-6_f32, "small S fallback");
         assert_eq!(rect_out[4], 0.8_f32, "obtuse corner fallback");
 
-        // 3) Sun disk half-angle recovery (2 * safe_asinf(sqrt(0.5 * one_minus_cosangle))) & inside/outside boundary
+        // 2b) Full area_light_rect_sample entry: standard & far-field planar fallback at scale 2^44, distance 512x width (previously t^3 & z0*len_u*len_v overflowed to +Inf -> NaN)
+        let s44 = 2.0_f32.powi(44);
+        let sample_cases: Vec<[f32; 8]> = vec![
+            // [len_u, len_v, dist, rand_x, rand_y, sample_coord, 0, 0]
+            [1.0, 1.0, 512.0, 0.25, 0.75, 0.0, 0.0, 0.0],          // far-field planar fallback scale 1
+            [s44, s44, 512.0 * s44, 0.25, 0.75, 0.0, 0.0, 0.0],    // far-field planar fallback scale 2^44
+            [s44, s44, 512.0 * s44, 0.25, 0.75, 1.0, 0.0, 0.0],    // far-field planar fallback scale 2^44 with sample_coord=true
+            [1.0, 1.0, 1.0, 0.25, 0.75, 1.0, 0.0, 0.0],            // standard VOS solid angle scale 1
+            [s44, s44, s44, 0.25, 0.75, 1.0, 0.0, 0.0],            // standard VOS solid angle scale 2^44
+        ];
+        let sample_in: Vec<f32> = sample_cases.iter().flat_map(|c| *c).collect();
+        let (sample_out, sample_ms) = run_compute(
+            "@group(0) @binding(0) var<storage, read> inp: array<f32>;\n\
+             @group(0) @binding(1) var<storage, read_write> outp: array<f32>;\n\
+             @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid: vec3u) {\n\
+               let i = gid.x;\n\
+               if (i >= arrayLength(&outp) / 4u) { return; }\n\
+               let b = i * 8u;\n\
+               let lu = inp[b]; let lv = inp[b+1u]; let dist = inp[b+2u];\n\
+               let r = area_light_rect_sample(vec3f(0.0), vec3f(0.0, 0.0, -dist), vec3f(1.0, 0.0, 0.0), lu, vec3f(0.0, 1.0, 0.0), lv, vec2f(inp[b+3u], inp[b+4u]), inp[b+5u] > 0.5);\n\
+               outp[i * 4u] = r.pdf;\n\
+               outp[i * 4u + 1u] = r.P.x;\n\
+               outp[i * 4u + 2u] = r.P.y;\n\
+               outp[i * 4u + 3u] = r.P.z;\n\
+             }\n",
+            &sample_in,
+            sample_cases.len() * 4,
+        );
+        eprintln!("integrator_math [{} / {:?}] area_light_rect_sample far/2^44: pdfs={:?}, gpu_ms={sample_ms:.2}", info.name, info.backend, (0..5).map(|i| sample_out[i * 4]).collect::<Vec<_>>());
+        for i in 0..5 {
+            for k in 0..4 {
+                assert!(sample_out[i * 4 + k].is_finite(), "area_light_rect_sample[{i}][{k}] non-finite: {}", sample_out[i * 4 + k]);
+            }
+        }
+        assert!((sample_out[0] - 262144.0).abs() <= 1e-2, "far-field pdf scale 1: {}", sample_out[0]);
+        assert_eq!(sample_out[0].to_bits(), sample_out[4].to_bits(), "far-field pdf scale 2^44 should match scale 1 bit-for-bit");
+        assert_eq!(sample_out[0].to_bits(), sample_out[8].to_bits(), "far-field pdf scale 2^44 sample_coord=true should match bit-for-bit");
+        assert!((sample_out[8 + 3] + 512.0 * s44).abs() <= 1e-6 * 512.0 * s44, "far-field sampled z out of plane: {}", sample_out[8 + 3]);
+        assert_eq!(sample_out[12].to_bits(), sample_out[16].to_bits(), "VOS pdf scale 2^44 should match scale 1 bit-for-bit");
+
+        // 3) Sun disk half-angle recovery (2 * safe_asinf(sqrt(0.5 * one_minus_cosangle))) & inside/exact/outside boundary
         let half_degs = [0.05_f64, 0.265, 2.5, 15.0];
         let mut sun_in: Vec<f32> = Vec::new();
         for &deg in &half_degs {
@@ -3981,8 +4026,8 @@ mod tests {
             let omc = (2.0 * (0.5 * half).sin().powi(2)) as f32;
             let inside = half * (1.0 - 5e-4);
             let outside = half * (1.0 + 5e-4);
-            // Pack (omc, inside_theta, outside_theta, 0)
-            sun_in.extend_from_slice(&[omc, inside as f32, outside as f32, 0.0]);
+            // Pack (omc, inside_theta, exact_theta, outside_theta)
+            sun_in.extend_from_slice(&[omc, inside as f32, half as f32, outside as f32]);
         }
         let (sun_out, sun_ms) = run_compute(
             "@group(0) @binding(0) var<storage, read> inp: array<f32>;\n\
@@ -3995,13 +4040,16 @@ mod tests {
                let angle = 2.0 * safe_asinf(sqrt(0.5 * omc));\n\
                let co = vec3f(0.0, 0.0, -1.0);\n\
                let ti = inp[b + 1u];\n\
-               let to = inp[b + 2u];\n\
-               let ei = sun_light_eval_from_intersection(co, angle, 1.0, M_1_2PI_F / omc, vec3f(sin(ti), 0.0, cos(ti)));\n\
-               let eo = sun_light_eval_from_intersection(co, angle, 1.0, M_1_2PI_F / omc, vec3f(sin(to), 0.0, cos(to)));\n\
+               let te = inp[b + 2u];\n\
+               let to = inp[b + 3u];\n\
+               let pdf0 = M_1_2PI_F / omc;\n\
+               let ei = sun_light_eval_from_intersection(co, angle, 1.0, pdf0, vec3f(sin(ti), 0.0, cos(ti)));\n\
+               let ee = sun_light_eval_from_intersection(co, angle, 1.0, pdf0, vec3f(sin(te), 0.0, cos(te)));\n\
+               let eo = sun_light_eval_from_intersection(co, angle, 1.0, pdf0, vec3f(sin(to), 0.0, cos(to)));\n\
                outp[b] = angle;\n\
                outp[b + 1u] = ei.eval_fac;\n\
                outp[b + 2u] = eo.eval_fac;\n\
-               outp[b + 3u] = ei.pdf;\n\
+               outp[b + 3u] = ee.eval_fac;\n\
              }\n",
             &sun_in,
             half_degs.len() * 4,
@@ -4012,12 +4060,231 @@ mod tests {
             let err_ulp = ulp_diff(got, want).abs();
             let ei = sun_out[i * 4 + 1];
             let eo = sun_out[i * 4 + 2];
-            let pdf = sun_out[i * 4 + 3];
-            eprintln!("integrator_math [{} / {:?}] sun half={deg}deg: angle_ulp={err_ulp:.2}, inside={ei}, outside={eo}, pdf={pdf:.4}, gpu_ms={sun_ms:.2}", info.name, info.backend);
+            let ee = sun_out[i * 4 + 3];
+            eprintln!("integrator_math [{} / {:?}] sun half={deg}deg: angle_ulp={err_ulp:.2}, inside={ei}, exact={ee}, outside={eo}, gpu_ms={sun_ms:.2}", info.name, info.backend);
             assert!(err_ulp <= 4.0, "sun half={deg}deg: angle={got} vs {want} ({err_ulp:.2} ULP)");
             assert_eq!(ei, 1.0, "sun half={deg}deg: ray inside disk missed");
             assert_eq!(eo, 0.0, "sun half={deg}deg: ray outside disk hit");
-            assert!(pdf.is_finite() && pdf > 0.0, "sun half={deg}deg: bad pdf={pdf}");
+            assert!(ee == 0.0 || ee == 1.0, "sun half={deg}deg: exact boundary non-binary eval_fac={ee}");
         }
+    }
+
+    /// 北冥：直接在硬件光追设备上运行真实内核的 `next_f32_pos`、`trace_opaque_from`、`trace_local`：
+    /// 1) 精确复现并验证大坐标 2 ULP（u = 2^-16）薄层反例：`o = (1024, -0.5, 0), d = (-1, 0, 0), tmax = 256`，
+    ///    同物体两张不透明三角形分别落在 `t1 = 128 + 5u` 与 `t2 = 128 + 7u`：
+    ///    - `trace_opaque_from(any=false/true, trace_self=0)` 跳过 0 号三角形后必须命中 1 号三角形（不跨过 2u 薄层）；
+    ///    - `trace_local` 必须完整收齐两张三角形（`num_hits == 2`，含 0 号与 1 号）。
+    /// 2) 边界查询：`next_f32_pos(-0.0 / -1.0 / +0.0 / FLT_MAX)`、`tmin = -0.0`、`tmin == tmax`、
+    ///    自身命中贴近上界 `tmax`、反序区间 `tmin > tmax`、以及共面公共边同距去重。
+    /// 没有显卡或设备不支持硬件光追时跳过。
+    #[test]
+    fn hwrt_exact_2u_and_boundary_queries_on_gpu() {
+        let g = match super::Gpu::new_with(super::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        if !g.hwrt {
+            return eprintln!("skipped: adapter {} does not support hwrt", g.adapter_info.name);
+        }
+        let d = &g.device;
+        let u = 2.0_f32.powi(-16);
+        let x_hi = 896.0 - 4.0 * u;
+        let x_lo = 896.0 - 8.0 * u;
+        // Tri 0: at (-0.5, 0), x = 896 - 5u => t1 = 128 + 5u from o=(1024, -0.5, 0), d=(-1, 0, 0)
+        // Tri 1: at (-0.5, 0), x = 896 - 7u => t2 = 128 + 7u from o=(1024, -0.5, 0), d=(-1, 0, 0)
+        // Tri 2 & 3: coplanar shared edge along (x=896, y=0, z in [9, 11])
+        let verts: [[f32; 3]; 12] = [
+            [x_hi, -1.0, -2.0], [x_hi, -1.0, 2.0], [x_lo, 1.0, 0.0],
+            [x_hi, -2.0, -2.0], [x_hi, -2.0, 2.0], [x_lo, 0.0, 0.0],
+            [896.0, 0.0, 9.0], [896.0, 0.0, 11.0], [896.0, 1.0, 10.0],
+            [896.0, 0.0, 9.0], [896.0, 0.0, 11.0], [896.0, -1.0, 10.0],
+        ];
+        let vbuf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("hwrt-probe-verts"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::BLAS_INPUT,
+        });
+        let size = wgpu::BlasTriangleGeometrySizeDescriptor {
+            vertex_format: wgpu::VertexFormat::Float32x3,
+            vertex_count: 12,
+            index_format: None,
+            index_count: None,
+            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+        };
+        let blas = d.create_blas(
+            &wgpu::CreateBlasDescriptor {
+                label: Some("hwrt-probe-blas"),
+                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+            },
+            wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size.clone()] },
+        );
+        let mut tlas = d.create_tlas(&wgpu::CreateTlasDescriptor {
+            label: Some("hwrt-probe-tlas"),
+            max_instances: 1,
+            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        });
+        tlas[0] = Some(wgpu::TlasInstance::new(&blas, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0, 0xff));
+        let entry = wgpu::BlasBuildEntry {
+            blas: &blas,
+            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
+                size: &size,
+                vertex_buffer: &vbuf,
+                first_vertex: 0,
+                vertex_stride: 12,
+                index_buffer: None,
+                first_index: None,
+                transform_buffer: None,
+                transform_buffer_offset: None,
+            }]),
+        };
+        let mut enc = d.create_command_encoder(&Default::default());
+        enc.build_acceleration_structures([&entry], [&tlas]);
+        g.queue.submit([enc.finish()]);
+        d.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+
+        let base_wgsl = kernel_wgsl(&kernel_template(), &KernelVariant { whole_tables: true, ..KernelVariant::new(true, KernelSwitches::default(), 0) });
+        let probe = format!(
+            "{base_wgsl}\n\
+            @compute @workgroup_size(1) fn hwrt_boundary_probe() {{\n\
+              let neg_zero = bitcast<f32>(0x80000000u);\n\
+              let flt_max = bitcast<f32>(0x7f7fffffu);\n\
+              film[0] = vec4<f32>(bitcast<f32>(bitcast<u32>(next_f32_pos(neg_zero))), bitcast<f32>(bitcast<u32>(next_f32_pos(-1.0))), bitcast<f32>(bitcast<u32>(next_f32_pos(0.0))), bitcast<f32>(bitcast<u32>(next_f32_pos(flt_max))));\n\
+              let o = vec3<f32>(1024.0, -0.5, 0.0);\n\
+              let dir = vec3<f32>(-1.0, 0.0, 0.0);\n\
+              trace_self = vec2<u32>(0u, NO_INST);\n\
+              let h_closest = trace_opaque_from(o, dir, neg_zero, 256.0, 0xffu, false);\n\
+              let h_any = trace_opaque_from(o, dir, neg_zero, 256.0, 0xffu, true);\n\
+              let h_eq = trace_opaque_from(o, dir, 128.0, 128.0, 0xffu, false);\n\
+              let h_near_max = trace_opaque_from(o, dir, 0.0, 128.0 + 6.0 * {u}f, 0xffu, false);\n\
+              let h_inv = trace_opaque_from(o, dir, 256.0, 128.0, 0xffu, false);\n\
+              film[1] = vec4<f32>(bitcast<f32>(h_closest.tri), h_closest.t, bitcast<f32>(h_any.tri), h_any.t);\n\
+              film[2] = vec4<f32>(bitcast<f32>(h_eq.tri), bitcast<f32>(h_near_max.tri), bitcast<f32>(h_inv.tri), 0.0);\n\
+              trace_self = TRACE_SELF_NONE;\n\
+              var ray = Ray();\n\
+              ray.P = o; ray.D = dir; ray.tmin = neg_zero; ray.tmax = 256.0;\n\
+              let loc = trace_local(ray, 0u, 1u, 4u);\n\
+              var mask2u = 0u;\n\
+              for (var k = 0u; k < min(loc.num_hits, 4u); k++) {{ mask2u |= 1u << loc.hits[k].tri; }}\n\
+              var eray = Ray();\n\
+              eray.P = vec3<f32>(1024.0, 0.0, 10.0); eray.D = dir; eray.tmin = 0.0; eray.tmax = 256.0;\n\
+              let eloc = trace_local(eray, 0u, 1u, 4u);\n\
+              var lray_eq = Ray();\n\
+              lray_eq.P = o; lray_eq.D = dir; lray_eq.tmin = 128.0; lray_eq.tmax = 128.0;\n\
+              let loc_eq = trace_local(lray_eq, 0u, 1u, 4u);\n\
+              film[3] = vec4<f32>(bitcast<f32>(loc.num_hits), bitcast<f32>(mask2u), bitcast<f32>(eloc.num_hits), bitcast<f32>(loc_eq.num_hits));\n\
+            }}\n"
+        );
+        let scope = d.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hwrt-boundary-probe"),
+            source: wgpu::ShaderSource::Wgsl(probe.into()),
+        });
+        let params_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::bytes_of(&Params::default()),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let attrs_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: &vec![0u8; 4 * 96],
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let tables_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: &[0u8; 16 * 64],
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let words_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: &[0u8; 64],
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let film_buf = d.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let read_buf = d.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bgl = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 11, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 19, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::AccelerationStructure { vertex_return: false }, count: None },
+            ],
+        });
+        let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+        let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("hwrt-boundary-pipe"),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some("hwrt_boundary_probe"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: attrs_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: tables_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: words_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 11, resource: film_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 19, resource: tlas.as_binding() },
+            ],
+        });
+        let mut enc = d.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        enc.copy_buffer_to_buffer(&film_buf, 0, &read_buf, 0, 64);
+        g.queue.submit([enc.finish()]);
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            panic!("validation error in hwrt boundary probe: {err}");
+        }
+        read_buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        d.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let w: Vec<u32> = bytemuck::cast_slice(&read_buf.slice(..).get_mapped_range().unwrap()).to_vec();
+        let t_closest = f32::from_bits(w[5]);
+        let t_any = f32::from_bits(w[7]);
+        eprintln!(
+            "hwrt_probe [{} / {:?}] next_f32_pos={:#x?}, skip_self_2u=(closest tri={} t={t_closest}, any tri={} t={t_any}), bounds=(eq={:#x}, near_max={:#x}, inv={:#x}), local_2u=(num={} mask={:#b}, shared_edge={}, eq={})",
+            g.adapter_info.name, g.adapter_info.backend, &w[0..4], w[4], w[6], w[8], w[9], w[10], w[12], w[13], w[14], w[15]
+        );
+        // 1) next_f32_pos boundary bits
+        assert_eq!(w[0], 0x0080_0000, "next_f32_pos(-0.0)");
+        assert_eq!(w[1], 0x0080_0000, "next_f32_pos(-1.0)");
+        assert_eq!(w[2], 0x0080_0000, "next_f32_pos(0.0)");
+        assert_eq!(w[3], 0x7f80_0000, "next_f32_pos(FLT_MAX)");
+        // 2) Exact 2u thin-layer skip-self (closest & any) MUST hit Tri 1, never skip it!
+        assert_eq!(w[4], 1, "trace_opaque_from(closest) skipped 2u thin layer: tri={}", w[4]);
+        assert!((t_closest - (128.0 + 7.0 * u)).abs() <= 2.0 * u, "unexpected closest t={t_closest}");
+        assert_eq!(w[6], 1, "trace_opaque_from(any) skipped 2u thin layer: tri={}", w[6]);
+        assert!((t_any - (128.0 + 7.0 * u)).abs() <= 2.0 * u, "unexpected any t={t_any}");
+        // 3) Query interval boundaries
+        assert_eq!(w[8], 0xffff_ffff, "tmin == tmax == 128 should miss triangles at 128+5u");
+        assert_eq!(w[9], 0xffff_ffff, "own hit near tmax (128+6u) should return miss");
+        assert_eq!(w[10], 0xffff_ffff, "inverted interval tmin > tmax should return miss");
+        // 4) Exact 2u thin-layer trace_local MUST find BOTH Tri 0 and Tri 1!
+        assert_eq!(w[12], 2, "trace_local missed 2u thin layer: num_hits={}", w[12]);
+        assert_eq!(w[13], 0b11, "trace_local hit mask should be 0b11, got {:#b}", w[13]);
+        // 5) Shared coplanar edge dedup & empty equal-endpoint interval
+        assert!(w[14] <= 1, "trace_local duplicated same-t shared edge: num_hits={}", w[14]);
+        assert_eq!(w[15], 0, "trace_local with tmin == tmax should return 0 hits");
     }
 }
