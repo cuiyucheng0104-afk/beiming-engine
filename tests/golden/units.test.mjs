@@ -158,15 +158,18 @@ test('集合哈希的算法不能改：固定定义的哈希钉死；冻结的�
   assert.equal(setHash(fixed, 's'), '9ea6fc6461652e92c8e850483d8523652e90e386cfcd6baab6ee623de0dc1a01');
   const sets = loadSets(`${ROOT}tools/baseline/sets.json`);
   assert.equal(sets.pages.film.dir, 'films/beiming-10s', '样片入口应已切换至 films/beiming-10s');
+  assert.equal(expandSet(sets, 'beiming-core')[0].page.dir, 'films/beiming-10s', '回归集合 beiming-core 应使用 films/beiming-10s');
+  assert.equal(expandSet(sets, 'beiming-original-v1')[0].page.dir, '.', '冻结参照集合 beiming-original-v1 运行时应保持冻结页面目录 .');
   const refs = listReferences(ROOT).map(x => readManifest(x.file));
   assert.ok(refs.length >= 1, '至少有 beiming-original@v1');
-  // beiming-original@v1 冻结于源码迁移前（pages.film 曾指向仓库根 .）；核对其除 pages.film 迁址外的全部集合定义仍逐位冻结
-  const preRelocSets = structuredClone(sets);
-  preRelocSets.pages.film = { dir: '.', fps: 24, 说明: '《北冥》10 秒样片正片（src/main.js）' };
-  for (const m of refs) {
-    const targetSets = m.referenceId === 'beiming-original@v1' ? preRelocSets : sets;
-    assert.equal(m.setHash, setHash(targetSets, m.set), `认可参照 ${m.referenceId}（${m.platformKey}）的集合定义冻结，不能改`);
-  }
+  for (const m of refs) assert.equal(m.setHash, setHash(sets, m.set), `认可参照 ${m.referenceId}（${m.platformKey}）的集合定义冻结，不能改`);
+
+  const badFrozen = structuredClone(sets);
+  badFrozen.annotations.film.frozenFor['no-such-set'] = { dir: '.' };
+  badFrozen.annotations.film.frozenFor['beiming-original-v1'] = { dir: '.', template: 'x' };
+  const errs = validateSets(badFrozen).join('\n');
+  assert.match(errs, /不存在的集合 no-such-set/);
+  assert.match(errs, /dir 与 template/);
 });
 
 test('页面目录解析：优先使用当前 dir，历史快照缺少新目录时回落到 annotations.legacyDir', () => {

@@ -19,21 +19,34 @@ const fail = (msg, hint = '') => new CliError('contract.bad-sets', `sets.json：
 const isNum = v => typeof v === 'number' && Number.isFinite(v);
 const isSize = s => Array.isArray(s) && s.length === 2 && s.every(v => Number.isInteger(v) && v >= 16 && v % 2 === 0);
 
+function validatePage(errs, label, p) {
+  if (!p || typeof p !== 'object' || Array.isArray(p)) { errs.push(`${label} 要是对象`); return; }
+  if (!!p.dir === !!p.template) errs.push(`${label} 要在 dir 与 template 里二选一`);
+  if (p.query != null && typeof p.query !== 'string') errs.push(`${label} 的 query 要是字符串`);
+  if (p.fps != null && !(Number.isInteger(p.fps) && p.fps > 0)) errs.push(`${label} 的 fps 要是正整数`);
+  if (p.template && p.vars && !Object.values(p.vars).every(v => typeof v === 'string')) errs.push(`${label} 的 vars 只能是字符串`);
+}
+
 export function validateSets(j) {
   const errs = [];
   if (!j || j.schema !== 'beiming-golden-sets/v1') errs.push('schema 应为 "beiming-golden-sets/v1"');
   const pages = j?.pages || {}, sets = j?.sets || {};
   for (const [id, p] of Object.entries(pages)) {
     if (!/^[a-z0-9][a-z0-9:_-]*$/.test(id)) errs.push(`页面名 ${id} 只能用小写字母、数字、: _ -`);
-    if (!!p.dir === !!p.template) errs.push(`页面 ${id} 要在 dir 与 template 里二选一`);
-    if (p.query != null && typeof p.query !== 'string') errs.push(`页面 ${id} 的 query 要是字符串`);
-    if (p.fps != null && !(Number.isInteger(p.fps) && p.fps > 0)) errs.push(`页面 ${id} 的 fps 要是正整数`);
-    if (p.template && p.vars && !Object.values(p.vars).every(v => typeof v === 'string')) errs.push(`页面 ${id} 的 vars 只能是字符串`);
+    validatePage(errs, `页面 ${id}`, p);
   }
   for (const [pid, a] of Object.entries(j?.annotations || {})) {
     if (!pages[pid]) errs.push(`annotations 里的页面 ${pid} 不存在`);
     const sh = a?.shots;
     if (sh != null && !(Array.isArray(sh) && sh.every((x, i) => Array.isArray(x) && x.length === 2 && typeof x[0] === 'string' && isNum(x[1]) && (i === 0 || x[1] > sh[i - 1][1])))) errs.push(`annotations.${pid}.shots 要写成 [[镜头名, 起点秒], …]，起点升序`);
+    if (a?.legacyDir != null && (typeof a.legacyDir !== 'string' || !a.legacyDir.trim())) errs.push(`annotations.${pid}.legacyDir 要是非空字符串`);
+    if (a?.frozenFor != null) {
+      if (typeof a.frozenFor !== 'object' || Array.isArray(a.frozenFor)) errs.push(`annotations.${pid}.frozenFor 要是对象 { <集合名>: <页面定义> }`);
+      else for (const [sname, fp] of Object.entries(a.frozenFor)) {
+        if (!sets[sname]) errs.push(`annotations.${pid}.frozenFor 引用了不存在的集合 ${sname}`);
+        validatePage(errs, `annotations.${pid}.frozenFor.${sname}`, fp);
+      }
+    }
   }
   for (const [name, s] of Object.entries(sets)) {
     if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) errs.push(`集合名 ${name} 只能用小写字母、数字和 -`);
@@ -71,12 +84,17 @@ function flattenKeys(o, acc = {}) {
   else if (o && typeof o === 'object') for (const [k, v] of Object.entries(o)) { acc[k] = 1; flattenKeys(v, acc); }
   return acc;
 }
+// 冻结集合（如 beiming-original-v1）在 annotations.<页面>.frozenFor.<集合> 保留原页面定义，
+// 使运行时 setHash、expandSet 与跨平台补登记都沿用冻结页面，不受现行页面迁址影响。
+export function pageForSet(sets, setName, pageId) {
+  return sets?.annotations?.[pageId]?.frozenFor?.[setName] || sets?.pages?.[pageId];
+}
 // 集合哈希 = 集合定义（去掉集合自己的 description / 说明）+ 它引用的页面定义（整条，含页面的说明）。
 // 已登记的回归基线与冻结的认可参照都按这个算法记了哈希，算法不能改：改了它，所有清单都会被判成「集合定义已变」。
-// 顶层 annotations（镜头表等标注）不在集合与页面里，改它不影响哈希。
+// 顶层 annotations（镜头表等标注）本身不进哈希（仅冻结集合通过 frozenFor 选用其冻结页面定义）。
 export function setHash(sets, name) {
   const s = sets.sets[name];
-  const pages = Object.fromEntries([...new Set(s.shots.map(g => g.page))].sort().map(p => [p, sets.pages[p]]));
+  const pages = Object.fromEntries([...new Set(s.shots.map(g => g.page))].sort().map(p => [p, pageForSet(sets, name, p)]));
   const { description, 说明, ...rest } = s;
   return crypto.createHash('sha256').update(canon({ set: rest, pages })).digest('hex');
 }
@@ -94,7 +112,7 @@ export function expandSet(sets, name) {
   const s = sets.sets[name];
   if (!s) throw new CliError('usage.unknown-set', `没有集合 ${name}`, { hint: `可用集合：${Object.keys(sets.sets).join('、')}`, exitCode: EXIT.USAGE });
   return s.shots.map((g, i) => {
-    const page = sets.pages[g.page];
+    const page = pageForSet(sets, name, g.page);
     const query = [page.query, g.query].filter(Boolean).join('&');
     return { groupId: `${name}#${i + 1}`, pageId: g.page, page, size: g.size, query, clip: g.clip || null, times: g.times, fps: page.fps || 24 };
   });

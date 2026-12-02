@@ -192,11 +192,13 @@ test('仓库现有豁免文件判定结果保持一致', async () => {
     { level: 'ok', message: '10 条台账结构合格' },
   ]);
   const knownIssues = JSON.parse(fs.readFileSync(path.join(ROOT, 'docs/quality/known-issues.json'), 'utf8'));
-  for (const id of ['QA-A-001', 'QA-A-003']) {
-    const it = knownIssues.issues.find(x => x.id === id);
-    assert.ok(it, `应存在 ${id}`);
-    assert.equal(it.status, 'waived', `${id} 应为 waived`);
-    assert.equal(it.release?.approvedBy, 'project-owner', `${id} 应有负责人批准记录`);
-    assert.equal(it.release?.date, '2026-12-03', `${id} 应有审批日期`);
-  }
+  const qaA003 = knownIssues.issues.find(x => x.id === 'QA-A-003');
+  assert.ok(qaA003, '应存在 QA-A-003');
+  assert.equal(qaA003.status, 'waived', 'QA-A-003 应为 waived');
+  assert.equal(qaA003.release?.approvedBy, 'project-owner', 'QA-A-003 应有负责人批准记录');
+  assert.equal(qaA003.release?.date, '2026-12-03', 'QA-A-003 应有审批日期');
+  const qaA001 = knownIssues.issues.find(x => x.id === 'QA-A-001');
+  assert.ok(qaA001, '应存在 QA-A-001');
+  assert.equal(qaA001.status, 'open', 'QA-A-001 未获单独放行原话，应保持 open');
+  assert.equal(qaA001.release, undefined, 'QA-A-001 不应含未授权 release');
 });
