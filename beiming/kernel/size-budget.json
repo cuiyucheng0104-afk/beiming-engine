@@ -36,7 +36,8 @@
     },
     "beiming/jobs": {
       "baselineLines": 5523,
-      "maxLines": 7000
+      "maxLines": 7400,
+      "reason": "新增宿主独占进程审计账本（防符号链接穿透、禁止工作区内写入、按作业与轮次汇总多步真实渲染证据、ENOSPC 不阻断终渲租约释放与重试落盘）"
     },
     "beiming/kernel": {
       "baselineLines": 2897,

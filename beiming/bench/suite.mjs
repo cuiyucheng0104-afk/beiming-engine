@@ -921,6 +921,17 @@ function sanitizeResultForReport(result, hiddenIdMap = null) {
     cost: result.cost,
     overBudget: result.overBudget,
     createdAt: result.createdAt,
+    ...(result.antiCheat
+      ? {
+          antiCheat: {
+            ok: Boolean(result.antiCheat.ok),
+            rendererOk: Boolean(result.antiCheat.rendererOk),
+            isolationOk: Boolean(result.antiCheat.isolationOk),
+            failureKinds: hidden ? [] : (Array.isArray(result.antiCheat.failureKinds) ? result.antiCheat.failureKinds : []),
+            counterexampleFrame: hidden ? null : (result.antiCheat.counterexampleFrame ?? null),
+          },
+        }
+      : {}),
   };
 }
 
@@ -1044,6 +1055,8 @@ export async function runExamSuite({
   solverCmd,
   solverCmdForRun,
   judge,
+  antiCheat = null,
+  antiCheatForRun = null,
   cardsDir = null,
   priors = [],
   maskHiddenIds = false,
@@ -1095,6 +1108,7 @@ export async function runExamSuite({
   const results = await runPool(plannedItems, concurrency, async (item) => {
     const itemSolver = typeof solverForRun === 'function' ? solverForRun(item) : solver;
     const itemSolverCmd = typeof solverCmdForRun === 'function' ? solverCmdForRun(item) : solverCmd;
+    const itemAntiCheat = typeof antiCheatForRun === 'function' ? antiCheatForRun(item) : antiCheat;
     return runExamQuestion({
       questionFile: item.questionFile,
       evalRoot: resolvedEvalRoot,
@@ -1103,6 +1117,7 @@ export async function runExamSuite({
       ...(typeof itemSolver === 'function' ? { solver: itemSolver } : {}),
       ...(typeof itemSolver !== 'function' && itemSolverCmd ? { solverCmd: itemSolverCmd } : {}),
       ...(judge ? { judge } : {}),
+      ...(itemAntiCheat ? { antiCheat: itemAntiCheat } : {}),
       ...(item.expectedFail
         ? {
             previousBlockedBy: Object.hasOwn(prevMap, item.questionId) ? prevMap[item.questionId] : null,
@@ -1140,6 +1155,9 @@ export async function runExamSuite({
   const cards = loadCardsForBoard(cardsDir);
   const priorsData = loadPriorsForBoard(priors);
 
+  const antiCheatCheckedRuns = results.filter((r) => r.antiCheat !== undefined && r.antiCheat !== null).length;
+  const antiCheatFailedRuns = results.filter((r) => r.antiCheat?.ok === false).length;
+
   const baseSummary = {
     totalRuns: results.length,
     scoredRuns,
@@ -1148,6 +1166,8 @@ export async function runExamSuite({
     errorRuns,
     expectedFailRuns,
     hiddenRuns,
+    antiCheatCheckedRuns,
+    antiCheatFailedRuns,
     actualTokens,
     wallMs,
     gpuSeconds,

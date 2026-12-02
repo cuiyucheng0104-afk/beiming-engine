@@ -6,7 +6,8 @@ import process from 'node:process';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { clearTimeout, setTimeout } from 'node:timers';
-import { safePath } from './workspace.mjs';
+import { resolveHostAuditPath, tryAppendProcessAudit } from './ledger.mjs';
+import { checkJobId, safePath } from './workspace.mjs';
 
 export const AUTHOR_MODE = 'cards-data';
 
@@ -706,7 +707,7 @@ function collect(plan, timeoutMs, { marker = null, stopContainer = null, onSpawn
       clearTimeout(drainTimer);
       wakeExitWaiter();
       destroyStreams();
-      resolve({ code: exitCode, signal: exitSignal ?? (timedOut ? 'SIGKILL' : null), timedOut, ...out });
+      resolve({ pid: Number.isInteger(child.pid) ? child.pid : null, code: exitCode, signal: exitSignal ?? (timedOut ? 'SIGKILL' : null), timedOut, ...out });
     };
 
     const waitForExit = () => (exited ? Promise.resolve() : new Promise((done) => {
@@ -810,13 +811,68 @@ function collect(plan, timeoutMs, { marker = null, stopContainer = null, onSpawn
   });
 }
 
+function prepareSandboxAudit(audit, workspaceDir) {
+  if (audit == null) return null;
+  if (!isPlain(audit)) throw codedError('usage.bad-argument', 'audit 必须是普通对象。');
+  const jobId = checkJobId(audit.jobId);
+  if (!Number.isSafeInteger(audit.attempt) || audit.attempt < 1) {
+    throw codedError('usage.bad-argument', 'audit.attempt 必须是正安全整数。');
+  }
+  if (audit.collector !== undefined && typeof audit.collector !== 'function' && !Array.isArray(audit.collector)) {
+    throw codedError('usage.bad-argument', 'audit.collector 必须是函数或数组。');
+  }
+  if (audit.auditDir !== undefined) {
+    resolveHostAuditPath(audit.auditDir, jobId, { workspaceDir, createDir: false });
+  }
+  return { ...audit, jobId };
+}
+
+function flushSandboxAudit(auditCfg, spec, plan, fields) {
+  const realCmd = Array.isArray(auditCfg.command) && auditCfg.command.length > 0 ? [...auditCfg.command] : [...spec.command];
+  const entry = {
+    jobId: auditCfg.jobId,
+    attempt: auditCfg.attempt,
+    ...(auditCfg.instance !== undefined && { instance: auditCfg.instance }),
+    pid: fields.pid ?? null,
+    file: realCmd[0],
+    args: realCmd.slice(1),
+    command: realCmd,
+    outerFile: plan.file,
+    backend: plan.backend,
+    ...(auditCfg.renderer !== undefined && { renderer: auditCfg.renderer }),
+    ...(auditCfg.step !== undefined && { step: auditCfg.step }),
+    ...(auditCfg.frame !== undefined && { frame: auditCfg.frame }),
+    ...(auditCfg.frames !== undefined && { frames: auditCfg.frames }),
+    ...(auditCfg.in !== undefined && auditCfg.out !== undefined && { in: auditCfg.in, out: auditCfg.out }),
+    ...(auditCfg.shot !== undefined && { shot: auditCfg.shot }),
+    ...fields,
+    recordedAt: new Date().toISOString(),
+  };
+  if (typeof auditCfg.collector === 'function') auditCfg.collector(entry);
+  else if (Array.isArray(auditCfg.collector)) auditCfg.collector.push(entry);
+  if (auditCfg.auditDir === undefined) {
+    return { auditRecord: entry, auditStatus: { ok: true, retryable: false, deferred: true, record: entry } };
+  }
+  const status = tryAppendProcessAudit(
+    auditCfg.auditDir,
+    {
+      jobId: auditCfg.jobId,
+      attempt: auditCfg.attempt,
+      ...(auditCfg.instance !== undefined && { instance: auditCfg.instance }),
+      processes: [entry],
+    },
+    { workspaceDir: spec.mounts[0].source },
+  );
+  return { auditRecord: entry, auditStatus: status };
+}
+
 /**
  * 在一次性沙箱里跑一个工作区的作业：先过 U8 守卫，再认后端，生成并校验隔离规格，然后按后端执行。
  * 后端名不在三个之列立即报错。没有内核级隔离的 portable 后端默认拒跑；自有的 allowDegraded: true 只给本机调试用，
  * 结果的 isolation 是 needs-oci-runtime。
  */
 export async function runInWorkspaceSandbox(options = {}) {
-  const { request, backend, runtime, timeoutMs = 600_000, ...specOptions } = options;
+  const { request, backend, runtime, timeoutMs = 600_000, audit = null, ...specOptions } = options;
   enforceAuthorMode(request);
   if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) throw codedError('usage.bad-argument', 'timeoutMs 必须是正整数毫秒。');
   const allowDegraded = ownTrue(options, 'allowDegraded');
@@ -825,6 +881,7 @@ export async function runInWorkspaceSandbox(options = {}) {
   const spec = buildContainerSpec(specOptions);
   // 文件清单对着真实工作区再查一遍：不得经过工作区里的符号链接。
   enforceAuthorMode(request, spec.mounts[0].source);
+  const auditCfg = prepareSandboxAudit(audit, spec.mounts[0].source);
   const tmpPrefix = `bm-sandbox-${randomUUID().replaceAll('-', '').slice(0, 12)}-`;
   const tmpDir = chosen.backend === 'oci' ? undefined : fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), tmpPrefix)));
   let plan;
@@ -842,15 +899,44 @@ export async function runInWorkspaceSandbox(options = {}) {
     plan = planSandboxExec(spec, { ...chosen, tmpDir, allowDegraded });
     const marker = tmpDir ? path.basename(tmpDir) : null;
     needsContainerCleanup = plan.backend === 'oci';
-    const result = await collect(plan, timeoutMs, {
-      marker,
-      stopContainer,
-      onSpawnError: () => {
-        needsContainerCleanup = false;
-      },
-    });
+    let result;
+    try {
+      result = await collect(plan, timeoutMs, {
+        marker,
+        stopContainer,
+        onSpawnError: () => {
+          needsContainerCleanup = false;
+        },
+      });
+    } catch (error) {
+      if (auditCfg) {
+        try {
+          Object.assign(error, flushSandboxAudit(auditCfg, spec, plan, {
+            pid: null,
+            status: 'spawn-failed',
+            code: null,
+            signal: null,
+            timedOut: false,
+            spawnError: error?.code ?? error?.message ?? 'spawn-failed',
+          }));
+        } catch (auditErr) {
+          error.auditStatus = { ok: false, retryable: true, code: auditErr?.code ?? 'EIO', error: auditErr?.message || String(auditErr) };
+        }
+      }
+      throw error;
+    }
     if (!result.timedOut && result.code !== null) needsContainerCleanup = false;
-    return { backend: plan.backend, isolation: plan.isolation, workspaceId: spec.workspaceId, containerName: spec.containerName, ...result };
+    const auditExtra = auditCfg
+      ? flushSandboxAudit(auditCfg, spec, plan, {
+          pid: result.pid,
+          status: result.timedOut ? 'timed-out' : result.code === 0 ? 'succeeded' : 'failed',
+          code: result.code,
+          signal: result.signal,
+          timedOut: result.timedOut,
+        })
+      : {};
+    const { pid: _pid, ...publicResult } = result;
+    return { backend: plan.backend, isolation: plan.isolation, workspaceId: spec.workspaceId, containerName: spec.containerName, ...publicResult, ...auditExtra };
   } finally {
     if (needsContainerCleanup) stopContainer();
     if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3 });

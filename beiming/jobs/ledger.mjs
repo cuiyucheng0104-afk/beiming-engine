@@ -3,12 +3,14 @@
 // 写入与读回过同一套校验：坏入参不落盘，坏行带物理行号报错，账本不静默丢行、也不静默改数。
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import process from 'node:process';
 import { checkJobId, instancePattern, locateOwned, processIsAlive, retrySharing } from './workspace.mjs';
 
 const FORMAT = 'job-ledger/0.1';
+export const PROCESS_AUDIT_FORMAT = 'process-audit/0.1';
 const TIERS = ['fable', 'opus', 'sonnet', 'haiku', 'other'];
 const STATUSES = ['succeeded', 'failed', 'stopped', 'canceled'];
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
@@ -556,4 +558,213 @@ export function quoteFromDraft({ draftFrames, draftGpuSeconds, draftWallMs, draf
     estimatedGpuSeconds: finite(draftGpuSeconds * scale, 'estimatedGpuSeconds'),
     estimatedWallMs: finite(positive(draftWallMs, 'draftWallMs') * scale, 'estimatedWallMs'),
   };
+}
+
+/* ---------------- 宿主独占进程审计账本（独立于成本账本，防符号链接穿透） ---------------- */
+
+const AUDIT_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW ?? 0);
+const AUDIT_READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+const AUDIT_STATUSES = new Set(['succeeded', 'failed', 'timed-out', 'spawn-failed', 'running']);
+const auditError = (code, message, Base = Error) => Object.assign(new Base(message), { code });
+const insidePath = (parent, child) => {
+  const rel = path.relative(parent, child);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+};
+const tryRealNative = (target) => { try { return fs.realpathSync.native(target); } catch { return target; } };
+
+function assertNoSymlinkSegments(absDir, createDir) {
+  let startDir = path.parse(absDir).root;
+  if (process.platform === 'darwin') {
+    const tmpRaw = path.resolve(os.tmpdir());
+    const hit = [...new Set([tmpRaw, tryRealNative(tmpRaw), '/tmp', '/private/tmp'])].sort((a, b) => b.length - a.length)
+      .find((prefix) => absDir !== prefix && insidePath(prefix, absDir));
+    if (hit) startDir = hit;
+  }
+  const rel = path.relative(startDir, absDir);
+  let cur = startDir;
+  for (const segment of rel.split(path.sep).filter(Boolean)) {
+    cur = path.join(cur, segment);
+    const st = fs.lstatSync(cur, { throwIfNoEntry: false });
+    if (st) {
+      if (st.isSymbolicLink()) throw auditError('contract.bad-path', '进程审计目录路径不得经过符号链接。');
+      if (!st.isDirectory()) throw auditError('contract.bad-path', '进程审计目录路径包含非目录节点。');
+    } else if (createDir) {
+      fs.mkdirSync(cur, { mode: 0o700 });
+      const created = fs.lstatSync(cur, { throwIfNoEntry: false });
+      if (!created || created.isSymbolicLink() || !created.isDirectory()) throw auditError('contract.bad-path', '进程审计目录创建后校验失败。');
+    }
+  }
+  return fs.lstatSync(absDir, { throwIfNoEntry: false }) ? fs.realpathSync.native(absDir) : path.join(tryRealNative(startDir), rel);
+}
+
+/** 校验并解析宿主独占进程审计目录及作业审计文件路径：逐级防符号链接、拒绝与沙箱工作区重叠。 */
+export function resolveHostAuditPath(auditDir, jobId, { workspaceDir = null, createDir = false } = {}) {
+  if (typeof auditDir !== 'string' || !auditDir.trim() || auditDir.includes('\0')) throw auditError('usage.bad-argument', '进程审计目录必须是非空字符串路径。', TypeError);
+  if (auditDir.split(/[\\/]/).includes('..')) throw auditError('contract.bad-path', '进程审计目录路径不得包含 .. 段。');
+  const absDir = path.resolve(auditDir);
+  if (path.parse(absDir).root === absDir) throw auditError('contract.bad-path', '进程审计目录不得是文件系统根目录。');
+  const safeId = jobId === null ? null : checkJobId(jobId);
+  const realDir = assertNoSymlinkSegments(absDir, createDir);
+  for (const ws of (Array.isArray(workspaceDir) ? workspaceDir : [workspaceDir]).filter((w) => typeof w === 'string' && w.trim())) {
+    const wsAbs = path.resolve(ws), wsReal = tryRealNative(wsAbs);
+    if (insidePath(wsAbs, absDir) || insidePath(absDir, wsAbs) || insidePath(wsReal, realDir) || insidePath(realDir, wsReal)) {
+      throw auditError('contract.bad-path', '进程审计目录必须位于沙箱工作区之外的宿主独占目录。');
+    }
+  }
+  if (safeId === null) return { dir: realDir, file: null };
+  const file = path.join(realDir, `${safeId}.process-audit.jsonl`);
+  const fst = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (fst && (fst.isSymbolicLink() || !fst.isFile())) throw auditError('contract.bad-path', '进程审计文件必须是普通文件，不得是符号链接。');
+  return { dir: realDir, file };
+}
+
+function normalizeAuditProcess(proc, { jobId, attempt, instance }) {
+  plain(proc, '进程审计条目');
+  const command = Array.isArray(proc.command) && proc.command.length > 0 && proc.command.every((a) => typeof a === 'string')
+    ? [...proc.command]
+    : (typeof proc.file === 'string' && proc.file.trim()
+        ? [proc.file, ...(Array.isArray(proc.args) ? proc.args.map(String) : [])]
+        : null);
+  if (!command) throw auditError('usage.bad-argument', '进程审计条目必须提供真实可执行命令（command 或 file）。', TypeError);
+  const status = proc.status ?? 'succeeded';
+  if (!AUDIT_STATUSES.has(status)) throw auditError('usage.bad-argument', `进程审计状态无效：${String(status)}`, RangeError);
+  const entry = {
+    jobId,
+    attempt,
+    ...(instance !== undefined && { instance }),
+    pid: Number.isSafeInteger(proc.pid) && proc.pid >= 1 ? proc.pid : null,
+    file: command[0],
+    args: command.slice(1),
+    command,
+    status,
+    ...(typeof proc.outerFile === 'string' && proc.outerFile ? { outerFile: proc.outerFile } : {}),
+    ...(typeof proc.backend === 'string' && proc.backend ? { backend: proc.backend } : {}),
+    ...(typeof proc.renderer === 'string' && proc.renderer ? { renderer: proc.renderer } : {}),
+    ...(typeof proc.step === 'string' && proc.step.trim() ? { step: proc.step.trim() } : {}),
+    ...(Number.isSafeInteger(proc.frame) && proc.frame >= 0 ? { frame: proc.frame } : {}),
+    ...(Array.isArray(proc.frames) ? { frames: proc.frames.filter((f) => Number.isSafeInteger(f) && f >= 0) } : {}),
+    ...(Number.isSafeInteger(proc.in) && proc.in >= 0 && Number.isSafeInteger(proc.out) && proc.out > proc.in ? { in: proc.in, out: proc.out } : {}),
+    ...(typeof proc.shot === 'string' && proc.shot ? { shot: proc.shot } : {}),
+    ...(proc.code !== undefined ? { code: proc.code } : {}),
+    ...(proc.signal !== undefined ? { signal: proc.signal } : {}),
+    ...(typeof proc.timedOut === 'boolean' ? { timedOut: proc.timedOut } : {}),
+    ...(typeof proc.spawnError === 'string' && proc.spawnError ? { spawnError: proc.spawnError } : {}),
+    recordedAt: typeof proc.recordedAt === 'string' && proc.recordedAt ? proc.recordedAt : new Date().toISOString(),
+  };
+  return entry;
+}
+
+export function prepareProcessAuditRecord(record) {
+  plain(record, '进程审计记录');
+  const jobId = checkJobId(record.jobId);
+  if (!Number.isSafeInteger(record.attempt) || record.attempt < 1) {
+    throw auditError('usage.bad-argument', '进程审计必须显式绑定正整数 attempt。', RangeError);
+  }
+  const attempt = record.attempt;
+  const instance = record.instance === undefined ? undefined : record.instance;
+  if (instance !== undefined && (typeof instance !== 'string' || !instancePattern.test(instance))) {
+    throw auditError('usage.bad-argument', '进程审计的 instance 必须是有效作业实例标识。', TypeError);
+  }
+  if (!Array.isArray(record.processes) || record.processes.length === 0) {
+    throw auditError('usage.bad-argument', '进程审计记录必须包含至少一条进程条目。', RangeError);
+  }
+  return {
+    format: PROCESS_AUDIT_FORMAT,
+    ...(instance !== undefined && { instance }),
+    jobId,
+    attempt,
+    processes: record.processes.map((proc) => normalizeAuditProcess(proc, { jobId, attempt, instance })),
+    recordedAt: typeof record.recordedAt === 'string' && record.recordedAt ? record.recordedAt : new Date().toISOString(),
+  };
+}
+
+/** 追加一条进程审计记录到宿主独占目录（绝不写入作业成本账本，使用 O_NOFOLLOW 拒绝符号链接）。 */
+export function appendProcessAudit(auditDir, record, { workspaceDir = null, lockTimeoutMs } = {}) {
+  const row = prepareProcessAuditRecord(record);
+  const { file } = resolveHostAuditPath(auditDir, row.jobId, { workspaceDir, createDir: true });
+  return withFileLock(file, (locked) => {
+    const target = locked();
+    const fst = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (fst && (fst.isSymbolicLink() || !fst.isFile())) {
+      throw auditError('contract.bad-path', '进程审计文件必须是普通文件，不得是符号链接。');
+    }
+    let fd;
+    try {
+      fd = fs.openSync(target, AUDIT_WRITE_FLAGS, 0o600);
+      if (!fs.fstatSync(fd).isFile()) {
+        throw auditError('contract.bad-path', '进程审计目标必须是普通文件。');
+      }
+      fs.writeSync(fd, `${JSON.stringify(row)}\n`, null, 'utf8');
+      fs.fsyncSync(fd);
+    } catch (error) {
+      if (error?.code === 'ELOOP') throw auditError('contract.bad-path', '进程审计拒绝跟随符号链接写入。');
+      throw error;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+    return { path: target, record: row };
+  }, lockTimeoutMs, '进程审计');
+}
+
+/** 安全写盘封装：安全/入参违规仍抛出，磁盘写满（ENOSPC）等 I/O 故障返回可重试状态而不拖垮租约释放或子进程结果。 */
+export function tryAppendProcessAudit(auditDir, record, options = {}) {
+  const row = prepareProcessAuditRecord(record);
+  resolveHostAuditPath(auditDir, row.jobId, { workspaceDir: options.workspaceDir ?? null, createDir: false });
+  try {
+    const { path: target } = appendProcessAudit(auditDir, row, options);
+    return { ok: true, retryable: false, path: target, record: row };
+  } catch (error) {
+    const code = typeof error?.code === 'string' ? error.code : '';
+    if (code.startsWith('contract.') || code.startsWith('usage.') || error instanceof TypeError || error instanceof RangeError) {
+      throw error;
+    }
+    return { ok: false, retryable: true, code: code || 'EIO', error: error?.message || String(error), pendingRecord: row };
+  }
+}
+
+/** 按 (jobId, attempt) 严格读取宿主独占进程审计记录；省略或非法 attempt 一律拒收，合并同轮全部步骤不丢记录。 */
+export function readProcessAudit(auditDir, { jobId, attempt, instance, workspaceDir = null } = {}) {
+  const safeId = checkJobId(jobId);
+  if (!Number.isSafeInteger(attempt) || attempt < 1) {
+    throw auditError('usage.bad-argument', '读取进程审计必须显式指定正整数 attempt，禁止省略轮次。', RangeError);
+  }
+  const { file } = resolveHostAuditPath(auditDir, safeId, { workspaceDir, createDir: false });
+  let fd;
+  let content;
+  try {
+    fd = fs.openSync(file, AUDIT_READ_FLAGS);
+    if (!fs.fstatSync(fd).isFile()) throw auditError('contract.bad-path', '进程审计文件必须是普通文件。');
+    content = fs.readFileSync(fd, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    if (error?.code === 'ELOOP') throw auditError('contract.bad-path', '进程审计拒绝跟随符号链接读取。');
+    throw error;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+  const matched = [];
+  content.split('\n').forEach((line, index) => {
+    if (!line.trim()) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch (error) {
+      throw new Error(`进程审计第 ${index + 1} 行损坏：${error.message}`, { cause: error });
+    }
+    if (!isPlainObject(parsed) || parsed.format !== PROCESS_AUDIT_FORMAT || !Array.isArray(parsed.processes)) {
+      throw new Error(`进程审计第 ${index + 1} 行格式无效。`);
+    }
+    if (parsed.jobId !== safeId || parsed.attempt !== attempt) return;
+    if (instance !== undefined && parsed.instance !== instance) return;
+    for (const proc of parsed.processes) {
+      matched.push({
+        ...proc,
+        format: PROCESS_AUDIT_FORMAT,
+        jobId: parsed.jobId,
+        attempt: parsed.attempt,
+        ...(parsed.instance !== undefined ? { instance: parsed.instance } : {}),
+      });
+    }
+  });
+  return matched;
 }

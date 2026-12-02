@@ -14,6 +14,7 @@ export {
   computeBilledTokens,
   computeRawTokens,
   defaultJudge,
+  evaluateRunAntiCheat,
   hasBlockedByChanged,
   runExamQuestion,
 } from './runner.mjs';

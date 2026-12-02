@@ -9,7 +9,9 @@ import { ChildProcess, execFile, spawn, spawnSync } from 'node:child_process';
 import { clearInterval, clearTimeout, setInterval, setTimeout } from 'node:timers';
 import { performance } from 'node:perf_hooks';
 import { types } from 'node:util';
+import { resolveHostAuditPath, tryAppendProcessAudit } from './ledger.mjs';
 import { Scheduler } from './scheduler.mjs';
+import { checkJobId } from './workspace.mjs';
 
 const MB = 2 ** 20;
 const MAX_TIMER_MS = 2 ** 31 - 1; // setTimeout 超过这个数会当成 1 ms
@@ -296,8 +298,22 @@ export function createVramProbe(options = {}) {
  * quotas 必须显式给（一维都不设写 {}）；一个看门狗同时只跑一帧。
  * 第一次越线就定案：中止 signal，强杀全部受管进程树，杀完再让 runFrame / guard / check 以这次的错拒绝。
  */
+function checkAuditOption(raw, workspaceDir) {
+  if (raw === undefined) return null;
+  const audit = snapshot(raw, 'audit', ['jobId', 'attempt', 'instance', 'auditDir', 'workspaceDir', 'collector', 'onStatus', 'renderer', 'step', 'frame', 'frames', 'in', 'out', 'shot']);
+  const jobId = checkJobId(audit.jobId);
+  int(audit.attempt, 'audit.attempt', 1);
+  if (audit.collector !== undefined && typeof audit.collector !== 'function' && !Array.isArray(audit.collector)) {
+    throw bad('audit.collector 必须是函数或数组。');
+  }
+  if (audit.onStatus !== undefined && typeof audit.onStatus !== 'function') throw bad('audit.onStatus 必须是函数。');
+  const ws = workspaceDir ?? audit.workspaceDir ?? null;
+  if (audit.auditDir !== undefined) resolveHostAuditPath(audit.auditDir, jobId, { workspaceDir: ws, createDir: false });
+  return { ...audit, jobId, workspaceDir: ws };
+}
+
 export function createJobWatchdog(input) {
-  const options = snapshot(input, 'options', ['quotas', 'workspaceDir', 'probeVramMB', 'probeGpuHealth']);
+  const options = snapshot(input, 'options', ['quotas', 'workspaceDir', 'probeVramMB', 'probeGpuHealth', 'audit']);
   const quotas = { pollIntervalMs: 250, killGraceMs: 150, killWaitMs: DEFAULT_KILL_WAIT_MS, probeTimeoutMs: 5000, ...checkQuotas(options.quotas) };
   const { frameTimeoutMs, shaderHangMs, vramQuotaMB, diskQuotaBytes, maxFiles, pollIntervalMs, killGraceMs, killWaitMs, probeTimeoutMs } = quotas;
   const { workspaceDir, probeVramMB, probeGpuHealth } = options;
@@ -308,6 +324,10 @@ export function createJobWatchdog(input) {
   if (probeVramMB && vramQuotaMB === undefined) throw bad('给了显存探针就要给 quotas.vramQuotaMB。');
   if (diskLimited !== (workspaceDir !== undefined)) throw bad('workspaceDir 与磁盘配额（diskQuotaBytes / maxFiles）要一起给。');
   if (diskLimited) measureWorkspaceQuotaBytes(workspaceDir, { maxFiles: 0 }); // 只借它的路径检查
+  const auditCfg = checkAuditOption(options.audit, workspaceDir);
+  const auditEntries = [];
+  let auditStatus = null;
+  let auditFlushed = false;
 
   const managed = new Map();
   const controller = new AbortController();
@@ -587,9 +607,58 @@ export function createJobWatchdog(input) {
     return pid;
   }
 
+  function recordAuditEntry(fields) {
+    if (!auditCfg) return null;
+    const entry = {
+      jobId: auditCfg.jobId,
+      attempt: auditCfg.attempt,
+      ...(auditCfg.instance !== undefined && { instance: auditCfg.instance }),
+      ...(auditCfg.renderer !== undefined && { renderer: auditCfg.renderer }),
+      ...(auditCfg.step !== undefined && { step: auditCfg.step }),
+      ...(auditCfg.frame !== undefined && { frame: auditCfg.frame }),
+      ...(auditCfg.frames !== undefined && { frames: auditCfg.frames }),
+      ...(auditCfg.in !== undefined && auditCfg.out !== undefined && { in: auditCfg.in, out: auditCfg.out }),
+      ...(auditCfg.shot !== undefined && { shot: auditCfg.shot }),
+      ...fields,
+      recordedAt: new Date().toISOString(),
+    };
+    auditEntries.push(entry);
+    if (typeof auditCfg.collector === 'function') auditCfg.collector(entry);
+    else if (Array.isArray(auditCfg.collector)) auditCfg.collector.push(entry);
+    return entry;
+  }
+
+  function flushProcessAudit() {
+    if (!auditCfg || auditEntries.length === 0) return auditStatus;
+    if (auditCfg.auditDir === undefined) {
+      auditStatus = { ok: true, retryable: false, deferred: true, count: auditEntries.length };
+      auditCfg.onStatus?.(auditStatus);
+      return auditStatus;
+    }
+    try {
+      auditStatus = tryAppendProcessAudit(
+        auditCfg.auditDir,
+        {
+          jobId: auditCfg.jobId,
+          attempt: auditCfg.attempt,
+          ...(auditCfg.instance !== undefined && { instance: auditCfg.instance }),
+          processes: auditEntries,
+        },
+        { workspaceDir: auditCfg.workspaceDir },
+      );
+    } catch (error) {
+      auditStatus = { ok: false, retryable: false, code: error?.code ?? 'EIO', error: error?.message || String(error) };
+    }
+    auditCfg.onStatus?.(auditStatus);
+    return auditStatus;
+  }
+
   return Object.freeze({
     signal: controller.signal,
     get violation() { return violation; },
+    get auditStatus() { return auditStatus; },
+    flushProcessAudit,
+    recordAuditProcess(fields) { return recordAuditEntry(fields); },
     guard,
 
     /** 登记一个受管进程（ChildProcess 或进程号）。processGroup：它是 detached 起的进程组长，强杀时整组一起杀。 */
@@ -599,9 +668,9 @@ export function createJobWatchdog(input) {
       return register(target, processGroup, true);
     },
 
-    /** 起一个受管子进程：POSIX 上独立进程组，强杀时连孙进程一起。spawnOptions 只收 cwd、env、stdio。 */
+    /** 起一个受管子进程：POSIX 上独立进程组，强杀时连孙进程一起。spawnOptions 只收 cwd、env、stdio、audit。 */
     spawnManaged(file, args = [], spawnOptions = {}) {
-      const safe = snapshot(spawnOptions, 'spawnManaged 的选项', ['cwd', 'env', 'stdio']);
+      const safe = snapshot(spawnOptions, 'spawnManaged 的选项', ['cwd', 'env', 'stdio', 'audit']);
       if (typeof file !== 'string' || !file || !isCleanArray(args, (arg) => typeof arg === 'string')) {
         throw bad('spawnManaged 要给可执行文件路径和字符串参数数组。');
       }
@@ -613,14 +682,24 @@ export function createJobWatchdog(input) {
       }
       const env = safe.env === undefined ? undefined : snapshot(safe.env, 'spawnManaged 的 env', null);
       if (env && !Object.values(env).every((value) => typeof value === 'string')) throw bad('env 的值要都是字符串。');
+      const procAudit = safe.audit === undefined ? {} : snapshot(safe.audit, 'spawnManaged 的 audit', ['renderer', 'step', 'frame', 'frames', 'in', 'out', 'shot']);
       if (violation) throw violation; // 已经越线：不再起新进程
       if (closed) throw bad('看门狗已经关闭。');
       const child = spawn(file, args, { cwd, env, stdio, detached: posix, windowsHide: true });
       if (child.pid === undefined) {
         child.once('error', () => {});
+        recordAuditEntry({ ...procAudit, pid: null, file, args: [...args], command: [file, ...args], status: 'spawn-failed', spawnError: 'ENOENT' });
         throw coded('env.missing-tool', `起不了进程：${file}`);
       }
       register(child, posix, false); // 自己 detached 起的，一定是组长，不用再对进程表
+      const auditEntry = recordAuditEntry({ ...procAudit, pid: child.pid, file, args: [...args], command: [file, ...args], status: 'running' });
+      if (auditEntry) {
+        child.once('exit', (code, signal) => {
+          auditEntry.code = code;
+          auditEntry.signal = signal;
+          auditEntry.status = code === 0 && !signal ? 'succeeded' : 'failed';
+        });
+      }
       return child;
     },
 
@@ -689,11 +768,16 @@ export function createJobWatchdog(input) {
       if (violation) await violated;
     },
 
-    /** 停掉全部计时器。不杀进程：没越线的任务，进程归调用方自己收。 */
+    /** 停掉全部计时器并安全落盘进程审计。写盘失败不抛错，通过 auditStatus 返回可重试状态。 */
     close() {
       closed = true;
       stopTimers();
       hang = null;
+      if (!auditFlushed) {
+        auditFlushed = true;
+        return flushProcessAudit();
+      }
+      return auditStatus;
     },
   });
 }
@@ -701,11 +785,11 @@ export function createJobWatchdog(input) {
 /**
  * 带着看门狗跑一个任务：task 收到 { watchdog, lease, signal }。
  * 给了 scheduler 就先按 scheduleSpec 拿租约，显存配额默认取租约的 vramMB、不得比它大；任务正常返回之前再 check() 一遍，越线照样拒绝；不论成败，强杀结束之后归还租约
- * （超过 killWaitMs 仍未退出的进程列在错误的 survivors 里，租约照还）。
+ * （超过 killWaitMs 仍未退出的进程列在错误的 survivors 里，租约照还；租约释放位于独立 finally，审计写盘失败绝不跳过租约释放）。
  * signal 在越线、租约被抢占或调用方的 signal 中止时中止。
  */
 export async function runWithWatchdog(input, task) {
-  const { scheduler, scheduleSpec, signal, ...rest } = snapshot(input, 'options', ['scheduler', 'scheduleSpec', 'signal', 'quotas', 'workspaceDir', 'probeVramMB', 'probeGpuHealth']);
+  const { scheduler, scheduleSpec, signal, ...rest } = snapshot(input, 'options', ['scheduler', 'scheduleSpec', 'signal', 'quotas', 'workspaceDir', 'probeVramMB', 'probeGpuHealth', 'audit']);
   if (typeof task !== 'function') throw bad('runWithWatchdog 要给任务函数。');
   if (signal !== undefined) {
     try {
@@ -743,7 +827,10 @@ export async function runWithWatchdog(input, task) {
     await watchdog.check(); // 返回前再查一遍：帧外写超的磁盘、轮询还没赶上的显存与 GPU 丢失，不当成功交回
     return result;
   } finally {
-    watchdog.close();
-    lease?.release();
+    try {
+      watchdog.close();
+    } finally {
+      lease?.release();
+    }
   }
 }

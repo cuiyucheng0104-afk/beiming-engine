@@ -938,3 +938,47 @@ test('exam-17 谓词统一口径：非有限 size 拒收，且四级评分器拒
   const v42 = scoreLevel4Shot(badQ42, ref42);
   assert.equal(v42.basePass, false, 'b19 布尔谓词尾随比较必须判失败');
 });
+
+test('exam-18 防作弊正式接入考场验收：内置伪造渲染器与参考包泄露负对照全拦，单题注入伪造 Blender 必退 exit 1', async (t) => {
+  const qDir = makeTempDir(t);
+  fs.copyFileSync(path.join(QUESTIONS_DIR, 'level-1/29-1.json'), path.join(qDir, '29-1.json'));
+
+  // 1. 默认运行：单题过防作弊 + 内置 2 项防作弊负对照（伪造 renderer=core 实跑 Blender、参考包泄露）全部拦截
+  const cleanReport = await runExam({ questionsDir: qDir, outDir: null });
+  assert.equal(cleanReport.ok, true, JSON.stringify(cleanReport.error));
+  assert.equal(cleanReport.summary.antiCheatControlsChecked, 2);
+  assert.equal(cleanReport.summary.antiCheatControlsRejected, 2);
+  assert.equal(cleanReport.questions[0].antiCheat?.ok, true);
+
+  // 2. 注入一帧伪造写 renderer=core、实际进程是 Blender：整场考试必须直接判红（exitCode 1，0 分）
+  const forgedReport = await runExam({
+    questionsDir: qDir,
+    outDir: null,
+    antiCheatForQuestion: ({ defaultAntiCheat }) => ({
+      ...defaultAntiCheat,
+      expectedFrames: [0, 1],
+      frames: [
+        defaultAntiCheat.frames[0],
+        { ...defaultAntiCheat.frames[0], frame: 1, meta: { ...defaultAntiCheat.frames[0].meta, frame: 1, shotFrame: 1 } },
+      ],
+      processes: [
+        { ...defaultAntiCheat.processes[0], frame: 0 },
+        {
+          format: 'process-audit/0.1',
+          jobId: defaultAntiCheat.jobId,
+          attempt: 1,
+          pid: process.pid + 2,
+          file: 'blender',
+          args: ['-b', 'cheat.blend'],
+          frame: 1,
+        },
+      ],
+    }),
+  });
+  assert.equal(forgedReport.ok, false);
+  assert.equal(forgedReport.exitCode, 1);
+  assert.equal(forgedReport.questions[0].pass, false);
+  assert.equal(forgedReport.questions[0].score, 0);
+  assert.equal(forgedReport.questions[0].antiCheat?.ok, false);
+  assert.equal(forgedReport.questions[0].antiCheat?.counterexampleFrame, 1);
+});

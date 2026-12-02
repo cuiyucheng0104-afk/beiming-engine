@@ -1188,3 +1188,98 @@ test('A14-8b 负对照：片元着色器编译不过（或读回全零）时拿�
   // 同一个页面上，原样的着色器拿得到回执。
   assertHangShaderPrimed(await evil.page.evaluate(primeHangShader, HANG_FRAGMENT));
 });
+
+test('看门狗进程审计：ENOSPC 写盘失败绝不卡死终渲租约、保留原作业结果且可重试，拉起失败同样入审计', async (t) => {
+  const { base, dir } = workspace(t);
+  const hostAuditDir = path.join(base, 'host-audit');
+  fs.mkdirSync(hostAuditDir, { recursive: true });
+  const scheduler = new Scheduler({ totalMB: 1000, previewReserveMB: 200, budgetsMB: { final: 800, draft: 600, preview: 200, verify: 100 } });
+
+  // 1. 审计目录落在工作区内时入口即拒绝
+  await assert.rejects(
+    () => runWithWatchdog({
+      scheduler,
+      scheduleSpec: { kind: 'final' },
+      quotas: { diskQuotaBytes: 64 * MB },
+      workspaceDir: dir,
+      audit: { jobId: 'final-bad', attempt: 1, auditDir: path.join(dir, 'jobs', 'audit') },
+    }, async () => 'never'),
+    (err) => err?.code === 'contract.bad-path',
+  );
+
+  // 2. 模拟审计写盘 ENOSPC：租约必须在独立 finally 中释放，下一单终渲立即拿到租约，且原任务返回值保留
+  const origOpenSync = fs.openSync;
+  let failEnospc = true;
+  t.mock.method(fs, 'openSync', (target, ...rest) => {
+    if (failEnospc && typeof target === 'string' && target.endsWith('.process-audit.jsonl')) {
+      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    }
+    return origOpenSync(target, ...rest);
+  });
+
+  const statuses = [];
+  let savedWatchdog = null;
+  const taskResult = await runWithWatchdog({
+    scheduler,
+    scheduleSpec: { kind: 'final' },
+    quotas: { diskQuotaBytes: 64 * MB },
+    workspaceDir: dir,
+    audit: {
+      jobId: 'final-enospc',
+      attempt: 1,
+      auditDir: hostAuditDir,
+      onStatus: (s) => statuses.push(s),
+    },
+  }, async ({ watchdog }) => {
+    savedWatchdog = watchdog;
+    const child = watchdog.spawnManaged(node, ['-e', 'process.exit(0)'], {
+      stdio: 'ignore',
+      audit: { renderer: 'core', in: 0, out: 2, step: 'render:core' },
+    });
+    await new Promise((resolve) => child.once('exit', resolve));
+    return { rendered: 2, ok: true };
+  });
+
+  assert.deepEqual(taskResult, { rendered: 2, ok: true }, '审计写盘 ENOSPC 不得把正常完成的任务误判成失败');
+  assert.equal(statuses.length, 1);
+  assert.equal(statuses[0].ok, false);
+  assert.equal(statuses[0].retryable, true);
+  assert.equal(statuses[0].code, 'ENOSPC');
+
+  // 关键防线：紧接着下一单终渲必须立刻拿到租约（证明 lease.release() 未被跳过）
+  const nextFinal = await Promise.race([
+    runWithWatchdog({ scheduler, scheduleSpec: { kind: 'final' }, quotas: {} }, async () => 'second-final-ok'),
+    delay(2000).then(() => 'DEADLOCKED'),
+  ]);
+  assert.equal(nextFinal, 'second-final-ok', '前单审计写盘 ENOSPC 后，下一单终渲必须能立即拿到租约');
+
+  // 恢复磁盘后可重试落盘并按 (jobId, attempt) 读回
+  failEnospc = false;
+  const retried = savedWatchdog.flushProcessAudit();
+  assert.equal(retried.ok, true);
+  const records = jobs.readProcessAudit(hostAuditDir, { jobId: 'final-enospc', attempt: 1, workspaceDir: dir });
+  assert.equal(records.length, 1);
+  assert.equal(records[0].step, 'render:core');
+  assert.equal(records[0].in, 0);
+  assert.equal(records[0].out, 2);
+
+  // 3. spawnManaged 拉起不存在的二进制时，失败记录同样写入进程审计（不静默丢弃）
+  const spawnStatuses = [];
+  await assert.rejects(
+    () => runWithWatchdog({
+      scheduler,
+      scheduleSpec: { kind: 'final' },
+      quotas: { diskQuotaBytes: 64 * MB },
+      workspaceDir: dir,
+      audit: { jobId: 'final-spawn-fail', attempt: 1, auditDir: hostAuditDir, onStatus: (s) => spawnStatuses.push(s) },
+    }, async ({ watchdog }) => {
+      watchdog.spawnManaged(path.join(base, 'no-such-binary-xyz'), ['--version'], { audit: { in: 0, out: 1 } });
+    }),
+    (err) => err?.code === 'env.missing-tool',
+  );
+  assert.equal(spawnStatuses.at(-1)?.ok, true);
+  const failedAudit = jobs.readProcessAudit(hostAuditDir, { jobId: 'final-spawn-fail', attempt: 1, workspaceDir: dir });
+  assert.equal(failedAudit.length, 1);
+  assert.equal(failedAudit[0].status, 'spawn-failed');
+  assert.equal(failedAudit[0].pid, null);
+});

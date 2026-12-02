@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { atomicWrite, checkJobId, checkKeep, instancePattern, locateOwned, openWorkspace, processRecordAlive, processStartMark, readText, removeInside, retrySharing, safePath } from './workspace.mjs';
-import { appendSettlement, isPlainObject, measureDiskBytes, mergeUsage, prepareSettlement, quoteFromDraft, readJobLedger, summarizeJobLedger, withFileLock } from './ledger.mjs';
+import { appendSettlement, isPlainObject, measureDiskBytes, mergeUsage, prepareSettlement, PROCESS_AUDIT_FORMAT, quoteFromDraft, readJobLedger, readProcessAudit, resolveHostAuditPath, summarizeJobLedger, tryAppendProcessAudit, withFileLock } from './ledger.mjs';
 import { defaultScheduler } from './scheduler.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'canceled', 'stopped']);
@@ -104,11 +104,12 @@ function message(error) {
 
 // dir 是工作区根目录，队列描述存放在 jobs/<id>/job.json。
 // 一个执行进程管理设备租约，交接时由新进程读盘或显式重放。
-export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, clock = () => performance.now(), settleGraceMs = SETTLE_GRACE_MS } = {}) {
+export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, clock = () => performance.now(), settleGraceMs = SETTLE_GRACE_MS, processAuditDir = null } = {}) {
   if (!Number.isSafeInteger(settleGraceMs) || settleGraceMs < 1 || settleGraceMs > 2147483647) {
     throw new RangeError('settleGraceMs 必须是正整数毫秒。');
   }
   const workspace = openWorkspace(dir);
+  if (processAuditDir !== null) resolveHostAuditPath(processAuditDir, null, { workspaceDir: workspace.root, createDir: false });
   const jobFile = id => workspace.resolve(`jobs/${checkJobId(id)}/job.json`);
   const ledgerFile = () => workspace.resolve('jobs/ledger.jsonl');
   const ownerFileIn = (jobDir, attempt, generation) => path.join(jobDir, `attempt-${attempt}.owner-${generation}`);
@@ -538,12 +539,36 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
     appendSettlement(ledgerFile(), settlement);
   }
 
-  function finishLocked(job, status, details, report, locked, { startedAt } = {}) {
+  function flushEventProcessAudit(event) {
+    if (processAuditDir === null || !event.processAudit) return true;
+    const res = tryAppendProcessAudit(processAuditDir, event.processAudit, { workspaceDir: workspace.root });
+    if (res.ok) {
+      delete event.processAuditPending;
+      delete event.processAuditError;
+      event.processAuditFlushed = true;
+      return true;
+    }
+    event.processAuditPending = true;
+    event.processAuditError = res.error;
+    return false;
+  }
+
+  function finishLocked(job, status, details, report, locked, { startedAt, auditProcesses } = {}) {
     const measured = measureAttempt(job, startedAt);
     workspace.cleanupIntermediate(job.id, { keep: job.keep, status, attempt: job.attempt, instance: job.instance });
     transition(job, status, details);
     const event = job.events.at(-1);
     const { settlement } = applyReport(job, event, report, { measured });
+    if (Array.isArray(auditProcesses) && auditProcesses.length > 0) {
+      event.processAudit = {
+        format: PROCESS_AUDIT_FORMAT,
+        ...(job.instance !== undefined && { instance: job.instance }),
+        jobId: job.id,
+        attempt: event.attempt,
+        processes: auditProcesses,
+      };
+      flushEventProcessAudit(event);
+    }
     if (event.pendingSettlement) event.lateVersion = 1;
     // 终态首次可见后仍可能回写追加失败的诊断。重放领取前须等这一轮写完。
     // 持锁期间作业目录被轮换的话，两次回写都落在锁所在的那一代目录里。
@@ -750,7 +775,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         const marks = inProcess || unconfirmed ? { executorRunning: true, ...(unconfirmed && { executorUnconfirmed: true }) } : {};
         const target = { id: job.id, gen: currentGen };
         const stop = (status, details) => {
-          finish(job, status, { ...details, ...marks }, lateReport(outcome), currentGen, { startedAt });
+          finish(job, status, { ...details, ...marks }, lateReport(outcome), currentGen, { startedAt, auditProcesses: outcome.auditProcesses });
           const key = settleKey(job, attempt);
           // 进了待补账之后，执行器后来的登记直接并进待补账；收尾前就到了的登记现在补上
           handle.state.route = recover => settleWithRetry(target, attempt, key, { costPending: { recover } });
@@ -830,6 +855,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
 
   async function runAttempt(job, handler, signal, gen, state) {
     const pending = new Set();
+    const auditProcesses = [];
     let acceptingSteps = true;
     async function measure(name, run) {
       if (!acceptingSteps || state.detached) throw new Error('作业执行器已经返回。');
@@ -910,7 +936,13 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         event.processes = [...(event.processes ?? []), { pid, group, startMark: processStartMark(pid) }];
         saveGen(job, gen);
       };
+      const recordProcessAudit = entry => {
+        if (!isPlainObject(entry)) throw new TypeError('进程审计条目必须是普通对象。');
+        auditProcesses.push(jsonValue({ ...entry, jobId: job.id, attempt, ...(job.instance !== undefined && { instance: job.instance }) }));
+      };
+      const withAudit = out => (auditProcesses.length ? { ...out, auditProcesses } : out);
       const result = await handler({ job: structuredClone(job), signal, step, snapshot, registerRecovery, registerProcess,
+        recordProcessAudit, processAuditCollector: recordProcessAudit,
         inputPath: relative => {
           safePath(snapshot.dir, relative);
           return workspace.resolve(`${path.relative(workspace.root, snapshot.dir).split(path.sep).join('/')}/${relative}`);
@@ -918,7 +950,7 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         intermediateDir });
       if (isPlainObject(result) && Object.hasOwn(result, 'costPending')) {
         const { cost, costPending, lateCost, ...rest } = result;
-        return { status: 'succeeded', result: jsonValue(rest), costPending: isPlainObject(costPending) ? costPending : {}, lateCost };
+        return withAudit({ status: 'succeeded', result: jsonValue(rest), costPending: isPlainObject(costPending) ? costPending : {}, lateCost });
       }
       if (isPlainObject(result) && Object.hasOwn(result, 'cost')) {
         const { cost, ...rest } = result;
@@ -926,17 +958,18 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
         try {
           if (cost !== undefined) saved.cost = jsonValue(cost);
         } catch (error) {
-          return { status: 'succeeded', result: saved, ledgerError: `执行器回报的 cost 无效：${message(error)}` };
+          return withAudit({ status: 'succeeded', result: saved, ledgerError: `执行器回报的 cost 无效：${message(error)}` });
         }
-        return { status: 'succeeded', result: saved, cost: saved.cost };
+        return withAudit({ status: 'succeeded', result: saved, cost: saved.cost });
       }
-      return { status: 'succeeded', ...(result !== undefined && { result: jsonValue(result) }) };
+      return withAudit({ status: 'succeeded', ...(result !== undefined && { result: jsonValue(result) }) });
     } catch (error) {
       const cleanup = typeof error?.cleanup === 'string' ? { cleanup: error.cleanup } : {};
+      const auditTail = auditProcesses.length ? { auditProcesses } : {};
       if (isPlainObject(error?.costPending)) {
-        return { status: 'failed', error: message(error), costPending: error.costPending, lateCost: error.lateCost, ...cleanup };
+        return { status: 'failed', error: message(error), costPending: error.costPending, lateCost: error.lateCost, ...cleanup, ...auditTail };
       }
-      return { status: 'failed', error: message(error), cost: error?.cost, ...cleanup };
+      return { status: 'failed', error: message(error), cost: error?.cost, ...cleanup, ...auditTail };
     } finally {
       acceptingSteps = false;
       await Promise.allSettled(pending);
@@ -1127,8 +1160,32 @@ export function loadQueue(dir, { handlers = {}, scheduler = defaultScheduler, cl
     return quoteFromDraft({ ...draft, draftFrames: row.renderedFrames, draftGpuSeconds: row.gpuSeconds, draftWallMs: row.wallMs });
   }
 
+  function reconcileProcessAudit() {
+    if (processAuditDir === null) return { flushed: 0, pending: 0 };
+    let flushed = 0, pending = 0;
+    for (const { job, file } of scanAll()) {
+      if (!job.events.some(event => event.processAuditPending && event.processAudit)) continue;
+      withFileLock(file, locked => {
+        const current = readLockedJob(job.id, locked);
+        let changed = false;
+        for (const event of current.events) {
+          if (!event.processAuditPending || !event.processAudit) continue;
+          if (flushEventProcessAudit(event)) { flushed += 1; changed = true; }
+          else pending += 1;
+        }
+        if (changed) saveUnderLock(current, locked);
+      });
+    }
+    return { flushed, pending };
+  }
+
+  function readJobProcessAudit(id, attempt, instance) {
+    if (processAuditDir === null) throw new Error('当前队列未配置宿主进程审计目录（processAuditDir）。');
+    return readProcessAudit(processAuditDir, { jobId: id, attempt, instance, workspaceDir: workspace.root });
+  }
+
   return Object.freeze({ close, enqueue, runJob, getJob: id => readJob(id), listJobs, jobFile, waitForJob, cancelJob, replay,
-    ledgerFile, reconcileLedger, readLedger: reconcileLedger, summarizeLedger, quoteJobFromDraft });
+    ledgerFile, reconcileLedger, readLedger: reconcileLedger, summarizeLedger, quoteJobFromDraft, reconcileProcessAudit, readJobProcessAudit });
 }
 
 export function replayJob(jobFile, handlers, options) {
