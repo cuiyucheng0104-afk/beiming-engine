@@ -1,6 +1,6 @@
 # 核心帧源 · 内核的四样内部结构
 
-读者｜要改内核、或要在内核里移植闭包、灯、图案节点、降噪、输出通道的人与 agent　冻结标记｜[FREEZE.json](FREEZE.json)（版本 1.2.12，2026-12-02）　来源与历史｜[PROVENANCE.md](PROVENANCE.md)
+读者｜要改内核、或要在内核里移植闭包、灯、图案节点、降噪、输出通道的人与 agent　冻结标记｜[FREEZE.json](FREEZE.json)（版本 1.2.14，2026-12-03）　来源与历史｜[PROVENANCE.md](PROVENANCE.md)
 
 这份条文定死路径追踪内核内部四样东西的形状：**材质记录、光线负载、随机维度、输出通道**。定下来是为了让后面几类移植能分给不同的人同时做：各改各的函数，不改这四样的形状。
 
@@ -92,7 +92,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | 19 | `diffuse_roughness` | f32 | 漫反射粗糙度，0 是朗伯 | 已落地（只用来判「漫反射粗糙度 0」；不为 0 的材质走上游顶替） |
 | 19 | `flags` | u32 | 按位的标志，见登记表 | 第 0 位已落地，其余已定义 |
 | 19 | `pattern_first`、`pattern_count` | u32 | 这个材质的图案节点在节点表里的起点与个数（以节点计） | 已落地（1.2.6：场景包读入器填，`F_PATTERN` 的内核读） |
-| 20 | `anisotropic`、`anisotropic_rotation`、`cycles_transmission`、`volume_index` | f32、f32、f32、u32 | 各向异性（0 到 1，默认 0）、各向异性的旋转（圈数，默认 0）；Cycles 透射权重（与上游 `layer.x` 物理隔离，1.2.12）；体积槽位索引（默认 `0xffffffffu` 表示无，预留给 N2c） | 前三项已落地（1.2.11、1.2.12）；`volume_index` 已定义 |
+| 20 | `anisotropic`、`anisotropic_rotation`、`cycles_transmission`、`volume_index` | f32、f32、f32、u32 | 各向异性（0 到 1，默认 0）、各向异性的旋转（圈数，默认 0）；Cycles 透射权重（与上游 `layer.x` 物理隔离，1.2.12）；均质体积表 `Table::CyclesVolumes` 槽位索引（`VOLUME_NONE = 0xffffffffu` 表示无体积，1.2.14） | 已落地（1.2.11、1.2.12、1.2.14） |
 | 21 | `subsurface_radius`、`subsurface_weight` | vec3 f32、f32 | 次表面散射三通道半径（已乘 `subsurfaceScale`，米，≥ 0）与次表面权重（0 到 1） | 已落地（1.2.13） |
 | 22 | `subsurface_ior`、`subsurface_anisotropy`、`reserved22` | f32、f32、vec2 f32 | 次表面折射率（默认 1.4）与相位各向异性（[-1, 1]），`zw` 留空 2 float | 已落地（1.2.13） |
 | 23 到 25 | `reserved` | 3 个 vec4 f32 | 预留，全 0（连同 `reserved22` 共 14 float 空闲）。给清漆、绒面、薄膜的参数；用到的人在这里起名 | 预留 |
@@ -269,6 +269,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | `bounce` | u32 | 总弹射数，也就是当前着色点是路径上第几个顶点 | 主循环每轮开头 | 已落地 |
 | `diffuse_bounce`、`glossy_bounce`、`transmission_bounce` | u32 | 分类计数：照采样标签累加，数到 `integrator` 块里各自的上限置 `PATH_RAY_TERMINATE_AFTER_TRANSPARENT` | `path_state_next` | 已落地 |
 | `transparent_bounce` | u32 | 透明的计数 | 没人写 | 已定义 |
+| `volume_bounce`、`volume_bounds_bounce`、`volume_stack` | u32、u32、`VolumeStack` | 仅编入 `n2_vol_homo` 变体（1.2.14）：体积散射计数（按 `Params.n2.max_volume_bounce` 置 `PATH_RAY_TERMINATE_AFTER_TRANSPARENT`）、纯体积边界穿透计数（上限 `VOLUME_BOUNDS_MAX = 1024u`）与闭合体均质体积堆栈（容量 `VOLUME_STACK_SIZE = 8u`，全部下标访问经常量 `switch` 并由 `volume_stack_is_indexed_by_constants` 静态守卫） | `main` 开头、`path_state_next`、主循环 | 已落地（1.2.14） |
 | `rng_pixel` | u32 | 随机数的像素种子 | `rng_start` | 已落地 |
 | `rng_offset` | u32 | 当前弹射的随机维度偏移，初值 `PRNG_BOUNCE_NUM`，每弹射一次加一个 | `main` 开头、`path_state_next` | 已落地 |
 | `flag` | u32 | 路径标志位 `PATH_RAY_*` | 主循环 | `PATH_RAY_MIS_SKIP` 已落地，其余已定义 |
@@ -756,8 +757,9 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | 3 | `MATERIAL_FLAG_CYCLES_TRANSMISSION` | 已落地（1.2.12） | 原理化 BSDF 启用 Cycles 透射（读 slot 20.z `cycles_transmission`，与 ThreeRT `layer.x`/`F_GLASS` 隔离） |
 | 4 | `MATERIAL_FLAG_THIN_WALLED` | 已落地（1.2.12、1.2.13） | 薄壁开关（OpenPBR Thin Glass 双瓣、薄壁次表面与独立 Translucent 闭包） |
 | 5 | `MATERIAL_FLAG_SUBSURFACE` | 已落地（1.2.13） | 原理化 BSDF 或独立闭包启用次表面散射（读 slot 21–22，触发 `F_SUBSURFACE`） |
-| 6 到 7 | | 空闲（预留给 N2c `VOLUME_ONLY` / `HAS_VOLUME`） | |
-| 8 到 11 | `MATERIAL_FLAG_CLASS_SHIFT`、`MATERIAL_FLAG_CLASS_MASK` | 已落地（1.2.12、1.2.13） | 闭包大类：`MATERIAL_CLASS_SURFACE`（0）、`MATERIAL_CLASS_EMISSION`（1）、`MATERIAL_CLASS_TRANSPARENT`（2）、`MATERIAL_CLASS_TOON`（3）、`MATERIAL_CLASS_GLASS`（4，1.2.12）、`MATERIAL_CLASS_REFRACTION`（5，1.2.12）、`MATERIAL_CLASS_SUBSURFACE`（6，1.2.13，配合 `MATERIAL_FLAG_THIN_WALLED` 区分独立 `subsurface_scattering` 与 `translucent`）；7 到 15 空闲 |
+| 6 | `MATERIAL_FLAG_VOLUME_ONLY` | 已落地（1.2.14） | 纯体积材质（无表面着色，命中后仅更新体积堆栈并穿透边界） |
+| 7 | `MATERIAL_FLAG_HAS_VOLUME` | 已落地（1.2.14） | 材质挂有均质体积槽位（读 slot 20.w `volume_index`，触发 `F_VOL_HOMO`） |
+| 8 到 11 | `MATERIAL_FLAG_CLASS_SHIFT`、`MATERIAL_FLAG_CLASS_MASK` | 已落地（1.2.12、1.2.13、1.2.14） | 闭包大类：`MATERIAL_CLASS_SURFACE`（0）、`MATERIAL_CLASS_EMISSION`（1）、`MATERIAL_CLASS_TRANSPARENT`（2）、`MATERIAL_CLASS_TOON`（3）、`MATERIAL_CLASS_GLASS`（4，1.2.12）、`MATERIAL_CLASS_REFRACTION`（5，1.2.12）、`MATERIAL_CLASS_SUBSURFACE`（6，1.2.13，配合 `MATERIAL_FLAG_THIN_WALLED` 区分独立 `subsurface_scattering` 与 `translucent`）、`MATERIAL_CLASS_VOLUME_ONLY`（7，1.2.14，纯体积材质）；8 到 15 空闲 |
 | 12 到 13 | `MATERIAL_FLAG_SSS_METHOD_SHIFT`、`MATERIAL_FLAG_SSS_METHOD_MASK` | 已落地（1.2.13） | 次表面散射方法：`MATERIAL_SSS_RANDOM_WALK`（0）、`MATERIAL_SSS_BURLEY`（1）、`MATERIAL_SSS_RANDOM_WALK_SKIN`（2） |
 | 14 到 31 | | 空闲 | |
 
@@ -778,7 +780,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | 10、11 | | 不许用 | 同第 6 个 |
 | 12 到 15 | | 空闲，取用须登记 | |
 
-Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么是表面要么是体积）；移植体积的人照 Cycles 的 `PRNG_VOLUME_*` 取，不另占位置。次表面不占这里。
+Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么是表面要么是体积）；1.2.14 照 Cycles 登记 `PRNG_VOLUME_PHASE`（3）、`PRNG_VOLUME_RESERVOIR` / `PRNG_VOLUME_COLOR_CHANNEL`（4）、`PRNG_VOLUME_SCATTER_DISTANCE`（5）、`PRNG_VOLUME_EXPANSION_ORDER` / `PRNG_VOLUME_OFFSET`（6）、`PRNG_VOLUME_SHADE_OFFSET`（7）、`PRNG_VOLUME_PHASE_GUIDING_DISTANCE`（8）、`PRNG_VOLUME_PHASE_GUIDING_EQUIANGULAR`（9），不另占槽位；次表面不占这里（独立维度 `PRNG_SUBSURFACE_*`）。
 
 相机的两个（不加偏移）：0 `PRNG_FILTER`，1 `PRNG_LENS_TIME`。
 
@@ -810,7 +812,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `film` | 1 个 vec4 | 核心帧源 | 没有空位（1.2.8 起 `reserved` 一格起名 `film_lightpath_first`） |
 | `table_first_ext` | 2 个 vec4 | 核心帧源 | 见下一张表 |
 | `filter_table` | 257 个 vec4（1.2.0 加） | 核心帧源（成像） | `reserved0`、`reserved1`、`reserved2` 三格 |
-| `n2`（`KernelN2Ext`） | 2 个 vec4（1.2.12 加） | 核心帧源（N2） | 首格 `has_thin_shadow` 已落地，`max_volume_bounce`、`world_volume`（默认 `0xffffffffu`）、`has_object_volumes` 预留给 N2c；次格 `reserved0..3` 空着 |
+| `n2`（`KernelN2Ext`） | 2 个 vec4（1.2.12 加） | 核心帧源 | 首格四项全部落地：`has_thin_shadow`（1.2.12）、`max_volume_bounce`、`world_volume`（无世界体积为 `VOLUME_NONE = 0xffffffffu`）、`has_object_volumes`（1.2.14）；次格 `cam_near_bits`（1.2.14，均质体积相机近裁面距离位表示），余 `reserved0`、`reserved2..3` 空着 |
 
 再要加东西：在末尾追加自己命名的一整块，在这里登记块名与主人。上游的 `size.w` 是停用后的预留格。
 
@@ -822,7 +824,8 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `[0].y` | 图案节点表 | 已落地（1.2.6，见「材质记录」） |
 | `[0].z`、`[0].w` | 广义 Schlick 的两张反照率表（`table_ggx_gen_schlick_ior_s`、`table_ggx_gen_schlick_s`） | 已落地（`lookup_table_read_3D` 读） |
 | `[1].x` | Cycles GGX 玻璃多散射能量补偿 4 表合并（`Table::GgxGlassTables`，8704 float：`table_ggx_glass_E`、`table_ggx_glass_Eavg`、`table_ggx_glass_inv_E`、`table_ggx_glass_inv_Eavg`） | 已落地（1.2.12） |
-| `[1].y` 到 `[1].w` | | 空闲 |
+| `[1].y` | 均质体积表（`Table::CyclesVolumes`，每项 `CYCLES_VOLUME_VEC4 = 3u` 个 `vec4`：`sigma_t_g`、`sigma_s_f`、`emission_p`；配合常数 `VOLUME_NONE`、`VOLUME_STACK_SIZE`、`VOLUME_BOUNDS_MAX`、`VOLUME_THROUGHPUT_EPSILON`、`VOLUME_SAMPLE_PDF_CUTOFF`） | 已落地（1.2.14） |
+| `[1].z` 到 `[1].w` | | 空闲 |
 
 ### 输出缓冲的各格（`film` 每个像素的固定部分）
 
@@ -852,7 +855,8 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `pixel_filter` | 开关 | 已落地（1.2.0 加） | 成像：这次渲染查像素滤波表。开了相机射线的像素内偏移经 `filter_table_read` 查全局参数的 `filter_table`；关着时偏移就是像素滤波的两个随机数本身（盒式宽 1），内核与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `filter_table.use_filter_table` 决定 |
 | `light_passes` | 开关 | 已落地（1.2.8 加；1.2.11 起恢复一趟合流） | 输出通道：这次渲染请求了光路通道。开了与颜色、灯组、降噪特征在同一趟里把每次贡献按光路分进光路通道那一块，相机首次命中处写三类表面颜色；第 0 次弹射份额不读 `bs.eval` 以保持三家显卡颜色逐位相同。关着时内核里没有这几样，与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `film.film_lightpath_first` 不是 0 决定，见「输出通道」的「光路通道」；库测试 `the_light_passes_switch_is_only_the_light_paths` 守着 |
 | `sample_clamp` | 开关 | 已落地（1.2.0 加） | 成像：这次渲染照 Cycles 的口径夹取。开了每次贡献经 `film_clamp_contribution`；关着时只有上游的亮度夹取，内核与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `integrator` 的两个夹取上限有没有一个不是 0 决定 |
-| `n2_closures` | 开关 | 已落地（1.2.12 加；1.2.13 扩展至次表面） | N2 闭包扩容与按指针传递：仅 `FEAT & (F_TRANSMISSION | F_SUBSURFACE) != 0` 时打开，把 `MAX_CLOSURE` 从 `4u` 升到 `6u` 并启用按 `ptr<function, ShadingPoint>` 传递的分发与直接光入口、薄壁透明穿透及次表面散射，关着时非 N2 场景着色器源码逐字不变 |
+| `n2_closures` | 开关 | 已落地（1.2.12 加；1.2.13 扩展至次表面） | 闭包扩容与按指针传递：仅 `FEAT & (F_TRANSMISSION | F_SUBSURFACE) != 0` 时打开，把 `MAX_CLOSURE` 从 `4u` 升到 `6u` 并启用按 `ptr<function, ShadingPoint>` 传递的分发与直接光入口、薄壁透明穿透及次表面散射，关着时非此类场景着色器源码逐字不变 |
+| `n2_vol_homo` | 开关 | 已落地（1.2.14 加） | 均质体积独立变体：仅 `FEAT & F_VOL_HOMO != 0` 时打开，启用 `CyclesVolume` 表读法、`PathState` 体积堆栈与计数、均质体积解析自发光/直接光 MIS/相函数散射及分段 RGB Beer-Lambert 阴影透射；关着时非均质体积场景着色器源码逐字不变、零额外寄存器与分支开销 |
 | `main` | 入口 | 已落地（上游） | 颜色样本，每个变体都有 |
 | `aux_sample` | 入口 | 已落地（1.1.0 加），只在 `aux` 的变体里 | 输出通道：辅助样本 |
 
@@ -860,7 +864,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 
 ### 场景特性位
 
-内核按场景用到的功能编出不同的变体（上游的办法，`FEAT` 的各位）。北冥加的七位：`F_TRANSMISSION`（第 1 位，1.2.12，进 `F_SOURCE` 开启 `n2_closures`）：场景存在 Cycles 透射 / 玻璃 / 折射 / 薄壁材质时打开，与 ThreeRT `F_GLASS` 物理隔离，非 N2 场景编译期完全剔除；`F_SUBSURFACE`（第 2 位，1.2.13，进 `F_SOURCE` 开启 `n2_closures`）：场景存在 Cycles 次表面散射（Random Walk / Random Walk Skin / Burley / 薄壁次表面 / 独立 `subsurface_scattering` / `translucent`）时打开，非 N2 场景编译期完全剔除；`F_SPECULAR_TINT`（第 28 位），见「材质记录」；`F_MANY_LOCAL`（第 26 位，1.2.10）：本地灯（非平行光）多于 `RIS_EXACT` 盏时打开，`direct_light` 在移植的闭包上均匀抽一盏本地灯，别的场景里抽灯那一段编译期去掉；`F_RECT_CAMERA`（第 30 位，1.2.9）：有对相机可见的矩形纯光（灯记录 `cy.w` 不带 `SHADER_EXCLUDE_CAMERA`，只有场景包里 `visibleToCamera` 的矩形灯）时打开，相机射线逐盏看本地灯（`bm_rect_camera`），别的场景里那一段编译期去掉；`F_PATTERN`（第 29 位，1.2.6）：有材质带图案节点（`pattern_count` 不为 0）时打开，材质求值走图案节点的解释器，别的场景里那一段编译期去掉；`F_ANISOTROPIC`（第 31 位，1.2.11）：有材质带 `MATERIAL_FLAG_ANISOTROPIC` 时打开，材质求值读各向异性与切线、金属与电介质高光走各向异性的 GGX，别的场景里那几段编译期去掉。两侧同名，库测试 `feature_bits_are_distinct` 查各位互不相同、两侧同值。
+内核按场景用到的功能编出不同的变体（上游的办法，`FEAT` 的各位）。北冥加的八位：`F_TRANSMISSION`（第 1 位，1.2.12，进 `F_SOURCE` 开启 `n2_closures`）：场景存在 Cycles 透射 / 玻璃 / 折射 / 薄壁材质时打开，与 ThreeRT `F_GLASS` 物理隔离，普通场景编译期完全剔除；`F_SUBSURFACE`（第 2 位，1.2.13，进 `F_SOURCE` 开启 `n2_closures`）：场景存在 Cycles 次表面散射（Random Walk / Random Walk Skin / Burley / 薄壁次表面 / 独立 `subsurface_scattering` / `translucent`）时打开，普通场景编译期完全剔除；`F_VOL_HOMO`（第 3 位，1.2.14，进 `F_SOURCE` 开启 `n2_vol_homo`）：场景存在物体均质体积或世界均质体积时打开，与上游 `F_MEDIA` 物理隔离，无均质体积场景编译期完全剔除；`F_SPECULAR_TINT`（第 28 位），见「材质记录」；`F_MANY_LOCAL`（第 26 位，1.2.10）：本地灯（非平行光）多于 `RIS_EXACT` 盏时打开，`direct_light` 在移植的闭包上均匀抽一盏本地灯，别的场景里抽灯那一段编译期去掉；`F_RECT_CAMERA`（第 30 位，1.2.9）：有对相机可见的矩形纯光（灯记录 `cy.w` 不带 `SHADER_EXCLUDE_CAMERA`，只有场景包里 `visibleToCamera` 的矩形灯）时打开，相机射线逐盏看本地灯（`bm_rect_camera`），别的场景里那一段编译期去掉；`F_PATTERN`（第 29 位，1.2.6）：有材质带图案节点（`pattern_count` 不为 0）时打开，材质求值走图案节点的解释器，别的场景里那一段编译期去掉；`F_ANISOTROPIC`（第 31 位，1.2.11）：有材质带 `MATERIAL_FLAG_ANISOTROPIC` 时打开，材质求值读各向异性与切线、金属与电介质高光走各向异性的 GGX，别的场景里那几段编译期去掉。两侧同名，库测试 `feature_bits_are_distinct` 查各位互不相同、两侧同值。
 
 ### 不靠机器、靠人复核的
 
@@ -886,6 +890,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `the_bounce_stride_is_the_kernels` | `src/merged.rs` | `PRNG_BOUNCE_NUM` 两侧同值 |
 | `call_structs_are_not_built_by_position` | `src/merged.rs` | 只活在一次调用里的结构没有位置式构造（先去掉注释再查；名字与括号之间有空白、换行、注释都认）。名单在测试里，新加这类结构要补 |
 | `closures_are_indexed_by_constants` | `src/merged.rs` | 着色点的闭包数组没有按变量下标的读写（先去掉注释再查；`.closure[` 后面不是纯数字就算） |
+| `volume_stack_is_indexed_by_constants` | `src/merged.rs` | 均质体积堆栈与对象去重集合的数组 `.entries[` 没有按变量下标的读写（防 Metal / SPIR-V 局部栈溢出） |
 | `every_kernel_variant_generates_spirv_and_msl` | `src/gpu.rs` | 内核的 120 个变体都过 SPIR-V 与 MSL 两个后端的代码生成（每个入口都生成）。120 个是：8 组编译开关（默认、六个取值各单开一个、全开）乘缓冲布局（软件求交 9 种、硬件求交 6 种，其中要辅助层的 `aux` 软件求交 3 种、硬件求交 2 种；成像的 `pixel_filter`、`sample_clamp` 与 `aux` 一起开的一种，软件、硬件各一）。**不是开关的全部组合** |
 | `the_aux_switch_is_only_the_aux_layers` | `src/gpu.rs` | 编译开关 `aux` 管的东西：开了入口是 `aux_sample` 与 `main` 两个，关着只有 `main`；关着的变体里没有辅助样本、首次命中物体的写入、读辅助那一格；两种变体都不读 `pass_kind` |
 | `path_state_is_written` | `src/gpu.rs` | `PathState`、`Ray` 的字段名单；路径状态里「已写未读」各项的写入语句都在，先去掉注释再按出现次数查（同一句有两处的，删掉一处也红；注释掉不算在） |

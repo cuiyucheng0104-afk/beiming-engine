@@ -65,14 +65,17 @@ pub enum Table {
     /// 北冥：Cycles 的 4 张玻璃能量补偿表（`E[4096] + Eavg[256] + inv_E[4096] + inv_Eavg[256]` = 8704 个 f32，
     /// lib.rs `ggx_glass_tables`），首地址在 `table_first_ext[1].x`（见 `EXT_SLOTS`）。
     GgxGlassTables,
+    /// 北冥：均质体积表（`scene::GpuCyclesVolume`，每项 3 个 vec4），首地址在 `table_first_ext[1].y`（见 `EXT_SLOTS`）。
+    CyclesVolumes,
 }
 
 /// 北冥加的表（`Table` 第 12 张起）各占 `Params::table_first_ext` 的哪一格（0 到 7，`[k / 4][k % 4]`），照 STRUCTURES.md
-/// 的登记表：物体扩展表 `[0].x`，广义 Schlick 的两张表 `[0].z`、`[0].w`，图案节点表 `[0].y`，玻璃能量补偿 4 表 `[1].x`。
-pub const EXT_SLOTS: [usize; 5] = [0, 2, 3, 1, 4];
+/// 的登记表：物体扩展表 `[0].x`，广义 Schlick 的两张表 `[0].z`、`[0].w`，图案节点表 `[0].y`，玻璃能量补偿 4 表 `[1].x`，
+/// 均质体积表 `[1].y`。
+pub const EXT_SLOTS: [usize; 6] = [0, 2, 3, 1, 4, 5];
 
 impl Section for Table {
-    const COUNT: usize = 17;
+    const COUNT: usize = 18;
     const UNIT: u64 = 16;
     const LABEL: &'static str = "tables";
     fn index(self) -> usize {

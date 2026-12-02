@@ -24,6 +24,7 @@
 #include "kernel/light/sun.h"
 #include "kernel/bvh/util.h"
 #include "kernel/integrator/shade_surface.h"
+#include "kernel/integrator/shade_volume.h"
 #include "kernel/sample/mapping.h"
 #include "util/projection.h"
 #include "util/math_intersect.h"
@@ -1276,6 +1277,47 @@ static const Entry table[] = {
        float pdf = 0.0f;
        const int label = bsdf_translucent_sample(&sc, get3(i + 3), make_float3(0.0f, 0.0f, 1.0f), get2(i + 6), &eval, &wo, &pdf);
        sample_out(o, label, eval, wo, pdf);
+     }},
+    // 均质体积：有界指数分布采样/PDF、等角采样/PDF、解析自发光积分、面光有效射线区间
+    {"sample_exponential_distribution", 4, 1, [](const float *i, float *o) {
+       o[0] = sample_exponential_distribution(i[0], i[1], Interval<float>{i[2], i[3]});
+     }},
+    {"pdf_exponential_distribution", 6, 3, [](const float *i, float *o) {
+       put3(o, pdf_exponential_distribution(i[0], get3(i + 1), Interval<float>{i[4], i[5]}));
+     }},
+    {"volume_equiangular_sample", 12, 2, [](const float *i, float *o) {
+       Ray ray = {};
+       ray.P = get3(i);
+       ray.D = get3(i + 3);
+       EquiangularCoefficients coeffs = {};
+       coeffs.P = get3(i + 6);
+       coeffs.t_range = {i[9], i[10]};
+       float pdf = 0.0f;
+       o[0] = volume_equiangular_sample(&ray, coeffs, i[11], &pdf);
+       o[1] = pdf;
+     }},
+    {"volume_equiangular_pdf", 12, 1, [](const float *i, float *o) {
+       Ray ray = {};
+       ray.P = get3(i);
+       ray.D = get3(i + 3);
+       EquiangularCoefficients coeffs = {};
+       coeffs.P = get3(i + 6);
+       coeffs.t_range = {i[9], i[10]};
+       o[0] = volume_equiangular_pdf(&ray, coeffs, i[11]);
+     }},
+    {"volume_emission_integrate", 7, 3, [](const float *i, float *o) {
+       VolumeShaderCoefficients coeff = {};
+       coeff.emission = get3(i);
+       coeff.sigma_t = get3(i + 3);
+       const int flag = (i[3] > 0.0f || i[4] > 0.0f || i[5] > 0.0f) ? SD_EXTINCTION : 0;
+       put3(o, volume_emission_integrate(&coeff, flag, i[6]));
+     }},
+    {"ray_plane_valid_segment", 11, 3, [](const float *i, float *o) {
+       Interval<float> tr = {i[9], i[10]};
+       const bool ok = ray_plane_intersect(get3(i), get3(i + 3), get3(i + 6), &tr);
+       o[0] = tr.min;
+       o[1] = tr.max;
+       o[2] = ok ? 1.0f : 0.0f;
      }},
 };
 

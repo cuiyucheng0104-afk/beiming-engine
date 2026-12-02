@@ -203,6 +203,16 @@ const PRNG_LIGHT_TERMINATE: u32 = 2u;   // 灯的贡献太小时的轮盘，1 �
 const PRNG_SURFACE_BSDF: u32 = 3u;      // 表面散射，3 维：前两个定方向，第三个选闭包并复用
 const PRNG_SURFACE_AO: u32 = 4u;        // 环境光遮蔽节点，2 维，分支版。已定义
 const PRNG_SURFACE_BEVEL: u32 = 5u;     // 倒角节点，2 维，分支版。已定义
+// 均质体积散射随机维度（与表面复用 3..9 段，数值照 Cycles PathTraceDimension，kernel/types.h:91-100）
+const PRNG_VOLUME_PHASE: u32 = 3u;
+const PRNG_VOLUME_RESERVOIR: u32 = 4u;
+const PRNG_VOLUME_SCATTER_DISTANCE: u32 = 5u;
+const PRNG_VOLUME_EXPANSION_ORDER: u32 = 6u;
+const PRNG_VOLUME_SHADE_OFFSET: u32 = 7u;
+const PRNG_VOLUME_PHASE_GUIDING_DISTANCE: u32 = 8u;
+const PRNG_VOLUME_PHASE_GUIDING_EQUIANGULAR: u32 = 9u;
+const PRNG_VOLUME_COLOR_CHANNEL: u32 = 4u;
+const PRNG_VOLUME_OFFSET: u32 = 6u;
 // 次表面散射随机维度（独立于表面弹射，数值照 Cycles PathTraceDimension，kernel/types.h:103-111）
 const PRNG_SUBSURFACE_BSDF: u32 = 0u;
 const PRNG_SUBSURFACE_COLOR_CHANNEL: u32 = 1u;

@@ -129,10 +129,11 @@
 | 字段 | 类型 | 单位 | 必填 | 值域 | 说明 |
 |---|---|---|---|---|---|
 | `name` | 字符串 | 无 | 是 | 不空 | 材质名 |
-| `closure` | 字符串 | 无 | 是 | `surface`、`toon`、`emission`、`transparent`、`glass`、`refraction`、`subsurface_scattering`、`translucent` | 闭包 |
-| `params` | 对象 | 无 | 是 | 键只能是下面参数登记表里的名字 | 材质参数 |
-| `pattern` | 数组 | 无 | 否 | 至少 1 项；`out` 在同一个材质里不重复 | 图案节点，按数组次序求值，每项见下面的节点登记表 |
-| `graph` | 对象 | 无 | 否 | 见下面「节点图」；不得与 `pattern` 同时出现 | 材质节点图：照 Blender 材质的节点连法写，算出参数登记表里的参数和法线 |
+| `closure` | 字符串 | 无 | 是 | `surface`、`toon`、`emission`、`transparent`、`glass`、`refraction`、`subsurface_scattering`、`translucent`、`volume_only` | 闭包 |
+| `params` | 对象 | 无 | 是 | 键只能是下面参数登记表里的名字；`volume_only` 必须为空对象 `{}` | 材质参数 |
+| `pattern` | 数组 | 无 | 否 | 至少 1 项；`out` 在同一个材质里不重复；`volume_only` 不得出现 | 图案节点，按数组次序求值，每项见下面的节点登记表 |
+| `graph` | 对象 | 无 | 否 | 见下面「节点图」；不得与 `pattern` 同时出现；`volume_only` 不得出现 | 材质节点图：照 Blender 材质的节点连法写，算出参数登记表里的参数和法线 |
+| `volume` | 对象 | 无 | `closure` 为 `volume_only` 时必填，其余可选 | 见下面「均质体积」 | 物体内部均质体积介质（与表面闭包配对时形成「表面 + 内部均质体积」材质） |
 
 参数登记表。名字照 Principled 着色器的输入，改成小驼峰：
 
@@ -159,7 +160,22 @@
 | `subsurfaceAnisotropy` | 双精度 | 无 | `[-1, 1]` | 次表面散射相位各向异性（实体随机游走按方法夹到 `[-0.99, 0.99]` / `[-0.99, 0.9]`，薄壁模式分配前/背向比例）。可选，不写时是 `0` |
 | `subsurfaceMethod` | 字符串 | 无 | `random_walk`、`burley`、`random_walk_skin` | 次表面散射方法（`surface` 与 `subsurface_scattering` 可选，不写时是 `random_walk`）；不支持 `random_walk_legacy` 等模式 |
 
-`closure` 是 `surface` 时 `baseColor`、`metallic`、`roughness` 都必填。`emissionColor`、`emissionStrength` 是可选的：表面自己发出的辐亮度 = `emissionColor` × `emissionStrength`，逐个分量乘，口径同 `world.color`（3.6）。`specularIorLevel`、`anisotropic`、`anisotropicRotation`、`ior`、`transmissionWeight`、`thinWall`、`specularTint`、`subsurfaceWeight`、`subsurfaceRadius`、`subsurfaceScale`、`subsurfaceIor`、`subsurfaceAnisotropy`、`subsurfaceMethod` 是可选的，含义同 Principled 着色器的同名输入（5.12）；各向异性要切线：`anisotropic` 不是 0 或节点图接了 `anisotropic` 时，节点图必须接 `tangent`，否则读入方报 `contract.unsupported-input`。`closure` 是 `glass` 或 `refraction` 时 `color`、`roughness`、`ior` 必填，`distribution` 可选（`glass` 取 `multi_ggx` 或 `ggx`，`refraction` 仅取 `ggx`）。`closure` 是 `subsurface_scattering` 时 `color` 必填，`subsurfaceRadius`、`subsurfaceScale`、`subsurfaceIor`、`subsurfaceAnisotropy`、`subsurfaceMethod`、`roughness` 可选（`roughness` 不写时 `1.0`）。`closure` 是 `translucent` 时仅 `color` 必填。实体次表面散射（`subsurface_scattering` 闭包，或 `surface` 上 `thinWall` 为 `false` 且 `subsurfaceWeight > 0` 或节点图接了 `subsurfaceWeight`）的同物体局部追踪按 `instances[]` 的单条实例对象编号匹配；Blender 导出器在遇到使用超过 1 个材质槽且任一槽含实体次表面散射的网格物体时（即使各槽绑同一材质），因按材质槽拆成多条实例会丢失跨槽出射，必须显式报 `contract.unsupported-input` 拒收（多槽非 SSS 与 `thinWall: true` 网格不受此限）。其余三种闭包（`toon`、`emission`、`transparent`）各用哪些参数：`待定：材质参数登记`；`emission` 闭包仍在这一项里，不因为有了自发光参数而定下来。
+`closure` 是 `surface` 时 `baseColor`、`metallic`、`roughness` 都必填。`emissionColor`、`emissionStrength` 是可选的：表面自己发出的辐亮度 = `emissionColor` × `emissionStrength`，逐个分量乘，口径同 `world.color`（3.6）。`specularIorLevel`、`anisotropic`、`anisotropicRotation`、`ior`、`transmissionWeight`、`thinWall`、`specularTint`、`subsurfaceWeight`、`subsurfaceRadius`、`subsurfaceScale`、`subsurfaceIor`、`subsurfaceAnisotropy`、`subsurfaceMethod` 是可选的，含义同 Principled 着色器的同名输入（5.12）；各向异性要切线：`anisotropic` 不是 0 或节点图接了 `anisotropic` 时，节点图必须接 `tangent`，否则读入方报 `contract.unsupported-input`。`closure` 是 `glass` 或 `refraction` 时 `color`、`roughness`、`ior` 必填，`distribution` 可选（`glass` 取 `multi_ggx` 或 `ggx`，`refraction` 仅取 `ggx`）。`closure` 是 `subsurface_scattering` 时 `color` 必填，`subsurfaceRadius`、`subsurfaceScale`、`subsurfaceIor`、`subsurfaceAnisotropy`、`subsurfaceMethod`、`roughness` 可选（`roughness` 不写时 `1.0`）。`closure` 是 `translucent` 时仅 `color` 必填。`closure` 是 `volume_only` 时 `params` 必须为空对象 `{}`、`volume` 必填、且不得带 `pattern` 或 `graph`（表示无表面着色、仅作为均质体积边界的纯体积材质）。实体次表面散射（`subsurface_scattering` 闭包，或 `surface` 上 `thinWall` 为 `false` 且 `subsurfaceWeight > 0` 或节点图接了 `subsurfaceWeight`）的同物体局部追踪按 `instances[]` 的单条实例对象编号匹配；Blender 导出器在遇到使用超过 1 个材质槽且任一槽含实体次表面散射的网格物体时（即使各槽绑同一材质），因按材质槽拆成多条实例会丢失跨槽出射，必须显式报 `contract.unsupported-input` 拒收（多槽非 SSS 与 `thinWall: true` 网格不受此限）。同样，凡挂载物体均质体积（`materials[].volume`）的网格必须为单一材质槽的闭合流形（每条无向边恰好属于 2 个非退化三角形），否则导出器显式报 `contract.unsupported-input` 拒收以防体积堆栈泄漏。其余三种闭包（`toon`、`emission`、`transparent`）各用哪些参数：`待定：材质参数登记`；`emission` 闭包仍在这一项里，不因为有了自发光参数而定下来。
+
+均质体积 `volume`（可用于 `materials[].volume` 与 `world.volume`）：
+
+| 字段 | 类型 | 单位 | 必填 | 值域 | 说明 |
+|---|---|---|---|---|---|
+| `homogeneous` | 布尔 | 无 | 是 | 必须为 `true` | 声明均质常数体积；不支持非均匀场、OpenVDB 与节点图驱动的体积输入 |
+| `kind` | 字符串 | 无 | 是 | `absorption`、`scatter`、`principled` | 对应 Cycles 的 Volume Absorption、Volume Scatter（Henyey-Greenstein）与 Principled Volume 均质子集 |
+| `color` | 数组 | 无 | 是 | `[r, g, b]`，每个 ≥ 0 | 体积颜色；场景线性，Rec.709 原色 |
+| `density` | 双精度 | 1/米 | 是 | ≥ 0 | 体积密度系数 |
+| `anisotropy` | 双精度 | 无 | 否（仅 `scatter`、`principled`） | `[-1, 1]` | Henyey-Greenstein 相位各向异性因子（不写时 0，内核夹取至 `[-0.999, 0.999]`） |
+| `absorptionColor` | 数组 | 无 | 否（仅 `principled`） | `[r, g, b]`，每个 ≥ 0 | 吸收颜色（不写时 `[0, 0, 0]`）；系数按 Cycles `svm_node_principled_volume` 展开 |
+| `emissionStrength` | 双精度 | 无 | 否（仅 `principled`） | ≥ 0 | 体积自发光强度（不写时 0） |
+| `emissionColor` | 数组 | 无 | 否（仅 `principled`） | `[r, g, b]`，每个 ≥ 0 | 体积自发光颜色（不写时 `[1, 1, 1]`） |
+
+非均匀体积（纹理或节点图接入体积输入）、Blender `VOLUME`/OpenVDB 物体、黑体辐射（`Blackbody Intensity > 0`）、非 Henyey-Greenstein 相位函数以及 Volume 输出端使用 `Mix/Add Shader` 均显式报 `contract.unsupported-input` 拒收。
 
 节点登记表。每个节点是一个对象，`node` 是节点名，其余字段见表，不得有别的字段。词汇照 Cycles 的节点：
 
@@ -240,6 +256,7 @@
 |---|---|---|---|---|---|
 | `color` | 数组 | 辐亮度，和 Cycles 世界色乘强度之后的数同一个口径 | 是 | `[r, g, b]`，每个 ≥ 0 | 背景朝场景里发的光；场景线性，Rec.709 原色 |
 | `visibleToCamera` | 布尔 | 无 | 是 | | 相机能不能直接看见背景色 |
+| `volume` | 对象 | 无 | 否 | 见 3.5「均质体积」 | 世界空间的均质背景体积介质 |
 
 ### 3.7 `camera`
 

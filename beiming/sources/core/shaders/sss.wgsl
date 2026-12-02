@@ -3,13 +3,18 @@
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 //
-// 次表面散射（Random Walk / Random Walk Skin / Christensen-Burley）与半透漫射（Translucent BSDF）核心数学，
+// 次表面散射（Random Walk / Random Walk Skin / Christensen-Burley）、半透漫射（Translucent BSDF）
+// 与均质体积（吸收、散射、原理化体积、指数/等角采样、自发光解析积分）核心数学，
 // 照 Cycles（Blender v5.2.3，路径相对 intern/cycles/）逐行移植：
 //   Apache-2.0（许可全文见仓库根的 LICENSES/Apache-2.0.txt）：
 //     - util/math_base.h（M_1_4PI_F、M_4PI_F）、util/math_float3.h（reduce_min）、util/projection.h（spherical_cos_to_direction）
+//     - util/math_intersect.h（ray_plane_intersect -> ray_plane_valid_segment）
 //     - kernel/closure/volume.h（VOLUME_THROUGHPUT_EPSILON、volume_color_transmittance、volume_channel_get、
 //       volume_sample_channel_pdf、volume_sample_channel）
 //     - kernel/closure/volume_util.h（phase_sample_direction、phase_henyey_greenstein、phase_henyey_greenstein_sample）
+//     - kernel/svm/closure.h（Principled Volume 均质系数 -> principled_volume_coeffs）
+//     - kernel/integrator/shade_volume.h（VOLUME_SAMPLE_PDF_CUTOFF、volume_equiangular_sample、
+//       volume_equiangular_pdf、volume_emission_integrate）
 //     - kernel/closure/bssrdf.h（BURLEY_TRUNCATE、BURLEY_TRUNCATE_CDF、bssrdf_dipole_compute_Rd、
 //       bssrdf_dipole_compute_alpha_prime、bssrdf_setup_radius、bssrdf_burley_fitting、bssrdf_burley_compatible_mfp、
 //       bssrdf_burley_eval、bssrdf_burley_pdf、bssrdf_burley_root_find、bssrdf_burley_sample、
@@ -21,10 +26,12 @@
 //     - kernel/integrator/subsurface_disk.h（subsurface_disk_eval）
 //   BSD-3-Clause（许可全文见仓库根的 LICENSES/BSD-3-Clause.txt）：
 //     - kernel/closure/bsdf_diffuse.h（bsdf_translucent_eval、bsdf_translucent_sample）
+//     - kernel/sample/mapping.h（sample_exponential_distribution、pdf_exponential_distribution）
 //
 // 依赖同目录的 util.wgsl、microfacet.wgsl、area_light.wgsl（M_PI_F、M_1_PI_F、M_2PI_F、M_1_2PI_F、
-// sqr、safe_sqrtf、sincosf、make_orthonormals、to_global、average、reduce_max、safe_divide_color、
-// sample_cos_hemisphere、microfacet_ggx_sample_vndf、MicrofacetEval、MicrofacetSample、LABEL_*）。
+// sqr、safe_sqrtf、safe_divide、sincosf、atan2_pos、len_ccl、make_orthonormals、to_global、average、
+// reduce_max、safe_divide_color、sample_cos_hemisphere、microfacet_ggx_sample_vndf、MicrofacetEval、
+// MicrofacetSample、LABEL_*）。
 
 // util/math_base.h: M_1_4PI_F、M_4PI_F
 const M_1_4PI_F: f32 = 0.07957747154594767;
@@ -467,4 +474,173 @@ fn bsdf_translucent_sample(N: vec3f, Ng: vec3f, rand: vec2f) -> MicrofacetSample
     return MicrofacetSample(LABEL_TRANSMIT | LABEL_DIFFUSE, vec3f(s.pdf), s.wo, s.pdf);
   }
   return MicrofacetSample(LABEL_TRANSMIT | LABEL_DIFFUSE, vec3f(0.0), s.wo, 0.0);
+}
+
+// ------------------------------------------------------------------------------------------------
+// 均质体积：有界指数分布采样/PDF、等角采样/PDF、解析自发光积分、原理化体积系数与面光有效区间
+
+// kernel/integrator/shade_volume.h:717: VOLUME_SAMPLE_PDF_CUTOFF
+const VOLUME_SAMPLE_PDF_CUTOFF: f32 = 1e-8;
+
+// kernel/sample/mapping.h:239-245: sample_exponential_distribution（有界/无界统一，低光学厚度回退均匀采样防 0/0）
+fn sample_exponential_distribution(rand: f32, lambda: f32, t_min: f32, t_max: f32) -> f32 {
+  let span = t_max - t_min;
+  if (!(span > 0.0)) {
+    return t_min;
+  }
+  if (!(lambda > 0.0)) {
+    return mix(t_min, t_max, rand);
+  }
+  let attenuation = 1.0 - exp(-lambda * span);
+  if (!(attenuation > 0.0)) {
+    return mix(t_min, t_max, rand);
+  }
+  let arg = max(1.0 - rand * attenuation, 1e-30);
+  return clamp(t_min - log(arg) / lambda, t_min, t_max);
+}
+
+// kernel/sample/mapping.h:247-253: pdf_exponential_distribution（提取 exp(-lambda * t_min) 防大 t_min 下溢）
+fn pdf_exponential_distribution(x: f32, lambda: vec3f, t_min: f32, t_max: f32) -> vec3f {
+  let span = t_max - t_min;
+  if (!(span > 0.0)) {
+    return vec3f(0.0);
+  }
+  let xc = clamp(x, t_min, t_max);
+  let dx = max(xc - t_min, 0.0);
+  let pos = lambda > vec3f(0.0);
+  let att = vec3f(1.0) - volume_color_transmittance(lambda, span);
+  let num = lambda * volume_color_transmittance(lambda, dx);
+  let thin_pdf = select(0.0, 1.0 / span, span < 1.0e30);
+  let safe_att = select(vec3f(1.0), att, att > vec3f(0.0));
+  let normal_pdf = select(vec3f(thin_pdf), num / safe_att, att > vec3f(0.0));
+  return select(vec3f(0.0), normal_pdf, pos);
+}
+
+// x > 0 时的有符号无偏 atan2(y, x)，复用 util.wgsl atan2_pos 消除跨卡驱动偏差
+fn volume_atan2_pos_x(y: f32, x: f32) -> f32 {
+  if (y >= 0.0) {
+    return atan2_pos(y, x);
+  }
+  return -atan2_pos(-y, x);
+}
+
+// kernel/integrator/shade_volume.h:719-746: volume_equiangular_sample，返回 vec2f(sample_t, pdf)
+fn volume_equiangular_sample(
+  ray_P: vec3f,
+  ray_D: vec3f,
+  light_P: vec3f,
+  t_min: f32,
+  t_max: f32,
+  xi: f32,
+) -> vec2f {
+  let delta = dot(light_P - ray_P, ray_D);
+  let D = len_ccl(light_P - ray_P - ray_D * delta);
+  if (!(D > 0.0)) {
+    return vec2f(0.0, 0.0);
+  }
+  let theta_a = volume_atan2_pos_x(t_min - delta, D);
+  let theta_b = volume_atan2_pos_x(t_max - delta, D);
+  let theta_d = theta_b - theta_a;
+  if (theta_d < 1e-6) {
+    return vec2f(mix(t_min, t_max, xi), safe_divide(1.0, t_max - t_min));
+  }
+  let theta = xi * theta_b + (1.0 - xi) * theta_a;
+  let sc = sincosf(theta);
+  if (abs(sc.y) < 1e-7) {
+    return vec2f(clamp(delta, t_min, t_max), 0.0);
+  }
+  let t_ = D * (sc.x / sc.y);
+  let sample_t = clamp(delta + t_, t_min, t_max);
+  if (abs(t_) > 1e18) {
+    return vec2f(sample_t, 0.0);
+  }
+  let pdf = D / (theta_d * (D * D + t_ * t_));
+  return vec2f(sample_t, pdf);
+}
+
+// kernel/integrator/shade_volume.h:748-772: volume_equiangular_pdf
+fn volume_equiangular_pdf(
+  ray_P: vec3f,
+  ray_D: vec3f,
+  light_P: vec3f,
+  t_min: f32,
+  t_max: f32,
+  sample_t: f32,
+) -> f32 {
+  let delta = dot(light_P - ray_P, ray_D);
+  let D = len_ccl(light_P - ray_P - ray_D * delta);
+  if (!(D > 0.0)) {
+    return 0.0;
+  }
+  let theta_a = volume_atan2_pos_x(t_min - delta, D);
+  let theta_b = volume_atan2_pos_x(t_max - delta, D);
+  let theta_d = theta_b - theta_a;
+  if (theta_d < 1e-6) {
+    return safe_divide(1.0, t_max - t_min);
+  }
+  let t_ = sample_t - delta;
+  if (abs(t_) > 1e18) {
+    return 0.0;
+  }
+  return D / (theta_d * (D * D + t_ * t_));
+}
+
+// kernel/integrator/shade_volume.h:800-820: volume_emission_integrate
+// 小光学厚度（<= 1e-2）用三阶泰勒展开（t*(1 - od/2 + od^2/6 - od^3/24)），截断误差 <= 8e-11 且彻底消除 f32 下 1-exp(-od) 在 1e-5..1e-2 的灾难性抵消
+fn volume_emission_integrate(emission: vec3f, sigma_t: vec3f, t: f32) -> vec3f {
+  let nz = sigma_t > vec3f(0.0);
+  let safe_st = select(vec3f(1.0), sigma_t, nz);
+  let optical_depth = select(vec3f(0.0), sigma_t * t, nz);
+  let exact = (vec3f(1.0) - volume_color_transmittance(sigma_t, t)) / safe_st;
+  let taylor = vec3f(t) * (vec3f(1.0) - optical_depth * (vec3f(0.5) - optical_depth * (vec3f(1.0 / 6.0) - optical_depth * vec3f(1.0 / 24.0))));
+  let factor = select(vec3f(t), select(taylor, exact, optical_depth > vec3f(1e-2)), nz);
+  return emission * factor;
+}
+
+struct PrincipledVolumeCoeffs {
+  sigma_t: vec3f,
+  sigma_s: vec3f,
+  emission: vec3f,
+}
+
+// kernel/svm/closure.h:1330-1384: Principled Volume 均质系数
+fn principled_volume_coeffs(
+  color: vec3f,
+  density_in: f32,
+  absorption_color: vec3f,
+  emission_strength_in: f32,
+  emission_color: vec3f,
+) -> PrincipledVolumeCoeffs {
+  let density = max(density_in, 0.0);
+  let col = max(color, vec3f(0.0));
+  let sigma_s = col * density;
+  let abs_col = max(sqrt(max(absorption_color, vec3f(0.0))), vec3f(0.0));
+  let sigma_a = max(vec3f(1.0) - col, vec3f(0.0)) * max(vec3f(1.0) - abs_col, vec3f(0.0)) * density;
+  let sigma_t = sigma_s + sigma_a;
+  let emission = max(emission_strength_in, 0.0) * max(emission_color, vec3f(0.0));
+  return PrincipledVolumeCoeffs(sigma_t, sigma_s, emission);
+}
+
+// util/math_intersect.h:342-361: ray_plane_intersect（限定在平面法线 N 正侧的有效射线区间，返回 (tmin, tmax, valid)）
+fn ray_plane_valid_segment(
+  plane_n: vec3f,
+  ray_P_rel: vec3f,
+  ray_D: vec3f,
+  t_min_in: f32,
+  t_max_in: f32,
+) -> vec3f {
+  let dn = dot(ray_D, plane_n);
+  let pn = dot(ray_P_rel, plane_n);
+  var t_min = t_min_in;
+  var t_max = t_max_in;
+  if (abs(dn) < 1e-12) {
+    return vec3f(t_min, t_max, select(0.0, 1.0, pn > 0.0 && t_min < t_max));
+  }
+  let t = -pn / dn;
+  if (dn > 0.0) {
+    t_min = max(t_min, t);
+  } else {
+    t_max = min(t_max, t);
+  }
+  return vec3f(t_min, t_max, select(0.0, 1.0, t_min < t_max));
 }

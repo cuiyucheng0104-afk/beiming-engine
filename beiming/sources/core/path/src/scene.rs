@@ -471,6 +471,10 @@ pub const MATERIAL_FLAG_CYCLES_TRANSMISSION: u32 = 1 << 3;
 pub const MATERIAL_FLAG_THIN_WALLED: u32 = 1 << 4;
 /// 北冥：Cycles 次表面散射（读 `subsurface_*`，开启 `gpu::F_SUBSURFACE`）。
 pub const MATERIAL_FLAG_SUBSURFACE: u32 = 1 << 5;
+/// 北冥：纯体积边界材质（无表面闭包，只作为均质体积边界入出堆栈，对应 Cycles `SD_HAS_ONLY_VOLUME`）。
+pub const MATERIAL_FLAG_VOLUME_ONLY: u32 = 1 << 6;
+/// 北冥：材质带有均质体积（`volume_index != VOLUME_NONE`，对应 Cycles `SD_HAS_VOLUME`）。
+pub const MATERIAL_FLAG_HAS_VOLUME: u32 = 1 << 7;
 pub const MATERIAL_FLAG_CLASS_SHIFT: u32 = 8;
 pub const MATERIAL_FLAG_CLASS_MASK: u32 = 0xf << 8;
 /// 北冥：次表面散射算法（第 12 到 13 位：0 = RANDOM_WALK, 1 = BURLEY, 2 = RANDOM_WALK_SKIN）。
@@ -489,6 +493,20 @@ pub const MATERIAL_CLASS_GLASS: u32 = 4;
 pub const MATERIAL_CLASS_REFRACTION: u32 = 5;
 /// 北冥：独立 Subsurface Scattering（薄壁位关闭）或 Translucent BSDF（薄壁位开启）。
 pub const MATERIAL_CLASS_SUBSURFACE: u32 = 6;
+/// 北冥：纯体积材质大类（无表面闭包，只有 `volume_index` 指向 `Table::CyclesVolumes`）。
+pub const MATERIAL_CLASS_VOLUME_ONLY: u32 = 7;
+/// 北冥：无均质体积哨兵值（与 `pathtrace.wgsl` `VOLUME_NONE` 相同）。
+pub const VOLUME_NONE: u32 = u32::MAX;
+
+/// 北冥：均质体积表项（`heap::Table::CyclesVolumes`，3 × vec4 = 48 B，对齐 `pathtrace.wgsl` `CyclesVolume`）。
+/// `sigma_t_g` = `(sigma_t.rgb, g)`；`sigma_s_f` = `(sigma_s.rgb, flags_bits)`；`emission_p` = `(emission.rgb, 0)`。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuCyclesVolume {
+    pub sigma_t_g: [f32; 4],
+    pub sigma_s_f: [f32; 4],
+    pub emission_p: [f32; 4],
+}
 
 /// 上传用的材质表：每个材质的能量补偿位（`MATERIAL_FLAG_MULTISCATTER`）按全局开关写，别的原样。
 /// 独立 `MATERIAL_CLASS_GLASS` 按自身 `distribution`（`multi_ggx` / `ggx`）决定开不开能量补偿，全局开时不强行覆写；
@@ -564,6 +582,7 @@ pub struct CameraData {
     pub up: Vec3,
     pub right: Vec3,
     pub tan_half_fov: f32,
+    pub near: f32,
     pub exposure: desc::Exposure,
     pub dof: Option<desc::Dof>,
 }
@@ -691,6 +710,10 @@ pub struct Scene {
     /// section of the words' heap (heap.rs `Stream::Procs`), the records follow the model instances' in `instances`.
     pub proc_layout: Option<ProcLayout>,
     pub proc_records: Vec<GpuInstance>,
+    /// 北冥：均质体积表（`heap::Table::CyclesVolumes`）、世界体积下标（`VOLUME_NONE` 为无）及场景中是否存在物体体积。
+    pub cycles_volumes: Vec<GpuCyclesVolume>,
+    pub world_volume: u32,
+    pub has_object_volumes: bool,
 }
 
 impl Scene {
@@ -2033,6 +2056,9 @@ pub fn build(w: &World, assets: &Path, presets_dir: &Path, overrides: Option<&se
         meshes,
         instances,
         gpu_instances: vec![],
+        cycles_volumes: vec![],
+        world_volume: VOLUME_NONE,
+        has_object_volumes: false,
     })
 }
 
@@ -2048,6 +2074,7 @@ pub fn camera_data(m: Mat4, c: &desc::Camera) -> CameraData {
         up: right.cross(fwd),
         right,
         tan_half_fov: (c.fov.to_radians() * 0.5).tan(),
+        near: if c.near.is_finite() && c.near > 0.0 { c.near } else { 0.0 },
         exposure: c.exposure.clone(),
         dof: c.dof.clone(),
     }

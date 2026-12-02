@@ -331,15 +331,17 @@ pub struct KernelN2Ext {
     pub world_volume: u32,
     /// 预留给 N2c 是否有物体体积。
     pub has_object_volumes: u32,
+    /// 预留给后续透明阴影扩展。
     pub reserved0: u32,
-    pub reserved1: u32,
+    /// 均质体积场景相机近裁面距离（`f32::to_bits`，与 Cycles `camera_sample_perspective` 近平面起点对齐；无均质体积时为 0）。
+    pub cam_near_bits: u32,
     pub reserved2: u32,
     pub reserved3: u32,
 }
 
 impl Default for KernelN2Ext {
     fn default() -> Self {
-        Self { has_thin_shadow: 0, max_volume_bounce: 0, world_volume: u32::MAX, has_object_volumes: 0, reserved0: 0, reserved1: 0, reserved2: 0, reserved3: 0 }
+        Self { has_thin_shadow: 0, max_volume_bounce: 0, world_volume: u32::MAX, has_object_volumes: 0, reserved0: 0, cam_near_bits: 0, reserved2: 0, reserved3: 0 }
     }
 }
 
@@ -723,8 +725,8 @@ const KERNEL_FILES: [&str; 17] = [
     include_str!("../../shaders/imaging.wgsl"),
 ];
 
-/// 北冥：照 Cycles 移植的次表面散射与半透漫射数学（N2b），仅在 `n2_subsurface`（`F_SUBSURFACE`）变体拼入，
-/// 避免非 SSS 变体（含纯 N2a 玻璃场景）在 Metal/SPIR-V 编译期解析与优化无用函数。
+/// 北冥：照 Cycles 移植的次表面散射、半透漫射与均质体积核心数学，仅在 `n2_subsurface`（`F_SUBSURFACE`）或
+/// `n2_vol_homo`（`F_VOL_HOMO`）变体拼入，避免非对应变体在 Metal/SPIR-V 编译期解析与优化无用函数。
 const SSS: &str = include_str!("../../shaders/sss.wgsl");
 
 /// 北冥：照 Cycles 移植的材质节点数学。不在 `KERNEL_FILES` 里：只拼进带节点图的内核（`Kernel::graph_functions`）。
@@ -845,7 +847,7 @@ impl KernelVariant {
     }
 
     /// The flags of the kernel's conditional translation (pathtrace.wgsl's head).
-    pub fn flags(&self) -> [(&'static str, bool); 17] {
+    pub fn flags(&self) -> [(&'static str, bool); 18] {
         let k = &self.switches;
         [
             ("hwrt", self.hwrt),
@@ -865,6 +867,7 @@ impl KernelVariant {
             ("light_passes", self.light_passes),
             ("n2_closures", (self.features & (F_TRANSMISSION | F_SUBSURFACE)) != 0),
             ("n2_subsurface", (self.features & F_SUBSURFACE) != 0),
+            ("n2_vol_homo", (self.features & F_VOL_HOMO) != 0),
         ]
     }
 
@@ -896,7 +899,7 @@ pub fn kernel_wgsl(src: &str, v: &KernelVariant) -> String {
 pub fn try_kernel_wgsl(src: &str, v: &KernelVariant) -> Result<String, String> {
     assert!(!(v.merged && v.uniform_tables), "the uniform tables are never in the merged layout");
     assert!(!(v.whole_tables && v.uniform_tables), "the uniform tables are copies of views the kernel reading the tables whole does not have");
-    let mut out = if (v.features & F_SUBSURFACE) != 0 {
+    let mut out = if (v.features & (F_SUBSURFACE | F_VOL_HOMO)) != 0 {
         let with_sss = format!("{src}\n{SSS}");
         try_wesl_wgsl(&with_sss, &v.flags(), &v.constants())?
     } else {
@@ -1481,6 +1484,9 @@ pub const F_MASKED: u32 = 1;
 pub const F_TRANSMISSION: u32 = 1 << 1;
 /// 北冥：Cycles 次表面散射 / 半透漫射（N2b）。与 `F_TRANSMISSION` 共同进 `F_SOURCE` 开启 WESL `n2_closures` 变体位。
 pub const F_SUBSURFACE: u32 = 1 << 2;
+/// 北冥：均质体积（世界体积与物体均质体积、体积堆栈、分段 Beer-Lambert 阴影、等角/距离 MIS）。
+/// 与旧 `F_MEDIA` 物理隔离；进入 `F_SOURCE` 开启 WESL `n2_vol_homo` 变体位，非均质体积场景源码逐字不变。
+pub const F_VOL_HOMO: u32 = 1 << 3;
 pub const F_FOG: u32 = 64;
 pub const F_VOLUME: u32 = 128;
 pub const F_TEX: u32 = 256;
@@ -1553,7 +1559,7 @@ fn light_tiles_of(var: Option<&str>, android: bool) -> bool {
 /// Local lights the kernel sums exactly (pathtrace.wgsl `RIS_EXACT`; the test below holds the two together).
 pub const RIS_EXACT: usize = 8;
 /// The features that change the kernel's source (an `@if` flag) rather than switch code in it (`FEAT`).
-pub const F_SOURCE: u32 = F_TRANSMISSION | F_SUBSURFACE;
+pub const F_SOURCE: u32 = F_TRANSMISSION | F_SUBSURFACE | F_VOL_HOMO;
 /// The sky's aerial perspective (SkyAtmosphere `aerialPerspective`; pathtrace.wgsl `aerial_tr`) on every path segment
 /// that ends on a surface: compiled out where no scene has it. (Bit 23 is left to INSTANCE_BIT below.)
 pub const F_AERIAL: u32 = 1 << 24;
@@ -1586,6 +1592,7 @@ impl Params {
         self.integrator.max_diffuse_bounce = native.max_diffuse_bounces;
         self.integrator.max_glossy_bounce = native.max_glossy_bounces;
         self.integrator.max_transmission_bounce = native.max_transmission_bounces;
+        self.n2.max_volume_bounce = native.max_volume_bounces;
         self.counts[3] = native.russian_roulette_depth;
         self.misc[0] = native.firefly_clamp(exposure);
         self.misc[2] = native.energy_compensation;
@@ -1612,10 +1619,11 @@ pub fn instance_features(scene: &Scene) -> u32 {
     let grid = !scene.grids.is_empty() || (!scene.media.is_empty() && scene.volume_fns.iter().any(|(_, code, helpers)| code.contains("vgrid(") || helpers.contains("vgrid(")));
     let media = if scene.media.is_empty() { 0 } else { F_MEDIA } | if scene.media.iter().any(|m| m.a[2] != 0) { F_HMEDIA } else { 0 } | if grid { F_GRID } else { 0 };
     let particles = if scene.procs.is_empty() { 0 } else { F_PROC } | if scene.tinted { F_TINT } else { 0 } | if scene.gpu_vcolors.is_empty() { 0 } else { F_VCOLOR } | if scene.lights.iter().any(|l| l.pos[3] == 3.0 && l.cy[3] & crate::scene::SHADER_EXCLUDE_CAMERA == 0) { F_RECT_CAMERA } else { 0 } | if scene.lights.iter().filter(|l| l.pos[3] != 0.0).count() > RIS_EXACT { F_MANY_LOCAL } else { 0 } | if light_tiles_on() && scene.lights.iter().filter(|l| l.pos[3] != 0.0 && l.ext[3] >= 0.5).count() > RIS_EXACT { F_LISTS } else { 0 };
+    let vol_homo = if scene.world_volume != crate::scene::VOLUME_NONE || scene.has_object_volumes || !scene.cycles_volumes.is_empty() { F_VOL_HOMO } else { 0 };
     if scene.gpu_instances.is_empty() {
-        return media | particles;
+        return media | particles | vol_homo;
     }
-    media | particles | F_INST | if scene.meshes.iter().any(|m| m.opaque < m.count) { F_MASKED } else { 0 }
+    media | particles | vol_homo | F_INST | if scene.meshes.iter().any(|m| m.opaque < m.count) { F_MASKED } else { 0 }
 }
 
 /// `features` from the parts parameter edits change (the materials; `environment`: `environment_features`), and the
@@ -1662,6 +1670,14 @@ pub fn features_of(ms: &[crate::scene::GpuMaterial], environment: u32, textures:
         (m.flags & crate::scene::MATERIAL_FLAG_SUBSURFACE) != 0 || class == crate::scene::MATERIAL_CLASS_SUBSURFACE
     }) {
         f |= F_SUBSURFACE;
+    }
+    if ms.iter().any(|m| {
+        let class = (m.flags & crate::scene::MATERIAL_FLAG_CLASS_MASK) >> crate::scene::MATERIAL_FLAG_CLASS_SHIFT;
+        (m.flags & (crate::scene::MATERIAL_FLAG_HAS_VOLUME | crate::scene::MATERIAL_FLAG_VOLUME_ONLY)) != 0
+            || class == crate::scene::MATERIAL_CLASS_VOLUME_ONLY
+            || m.volume_index != crate::scene::VOLUME_NONE
+    }) {
+        f |= F_VOL_HOMO;
     }
     if huge(groups, instanced) {
         f |= F_HUGE;
@@ -2113,6 +2129,7 @@ impl Gpu {
             (Table::GgxGenSchlickS, bytemuck::cast_slice(&crate::ggx_gen_schlick_tables()[crate::GGX_GEN_SCHLICK_LEN..]), 0),
             (Table::Patterns, bytemuck::cast_slice(&scene.patterns), 0),
             (Table::GgxGlassTables, bytemuck::cast_slice(crate::ggx_glass_tables()), 0),
+            (Table::CyclesVolumes, bytemuck::cast_slice(&scene.cycles_volumes), 0),
         ];
         assert!(parts.iter().enumerate().all(|(k, p)| p.0.index() == k), "the tables in `Table`'s order");
         storage_fits("各张表", Heap::<Table>::size_for(&parts.map(|p| (p.1.len() + p.2) as u64)), limit)?;
@@ -2883,7 +2900,7 @@ impl Gpu {
             for (g, group) in frame.lightgroups.iter_mut().enumerate() {
                 group.push(rgb(base.film.film_lightgroup_first + g as u32));
             }
-            frame.alpha.push(at(FILM_DENOISE_ALBEDO, 3) / c);
+            frame.alpha.push((at(FILM_DENOISE_ALBEDO, 3) / c).clamp(0.0, 1.0));
             if let Some(lp) = &mut light_paths {
                 let sum = |slot: u32| [at(lp_first + slot, 0), at(lp_first + slot, 1), at(lp_first + slot, 2)];
                 let colors = [FILM_LP_DIFFUSE_COLOR, FILM_LP_GLOSSY_COLOR, FILM_LP_TRANSMISSION_COLOR].map(sum);
@@ -3030,7 +3047,7 @@ mod tests {
     #[test]
     fn feature_bits_are_distinct() {
         let all = [
-            ("F_MASKED", F_MASKED), ("F_TRANSMISSION", F_TRANSMISSION), ("F_SUBSURFACE", F_SUBSURFACE), ("F_FOG", F_FOG), ("F_VOLUME", F_VOLUME), ("F_TEX", F_TEX), ("F_FUNC", F_FUNC),
+            ("F_MASKED", F_MASKED), ("F_TRANSMISSION", F_TRANSMISSION), ("F_SUBSURFACE", F_SUBSURFACE), ("F_VOL_HOMO", F_VOL_HOMO), ("F_FOG", F_FOG), ("F_VOLUME", F_VOLUME), ("F_TEX", F_TEX), ("F_FUNC", F_FUNC),
             ("F_GLASS", F_GLASS), ("F_COAT", F_COAT), ("F_HUGE", F_HUGE), ("F_INST", F_INST), ("F_MEDIA", F_MEDIA), ("F_PEMIT", F_PEMIT),
             ("F_HMEDIA", F_HMEDIA), ("F_PROC", F_PROC), ("F_TINT", F_TINT), ("F_UNLIT", F_UNLIT), ("F_BACKGROUND", F_BACKGROUND),
             ("F_VCOLOR", F_VCOLOR), ("F_AERIAL", F_AERIAL), ("F_GRID", F_GRID), ("F_LISTS", F_LISTS),
@@ -3157,7 +3174,7 @@ mod tests {
         }
         let template = kernel_template();
         for hwrt in [false, true] {
-            for features in [0u32, F_TRANSMISSION, F_SUBSURFACE] {
+            for features in [0u32, F_TRANSMISSION, F_SUBSURFACE, F_TRANSMISSION | F_SUBSURFACE, F_VOL_HOMO, F_SOURCE] {
                 let plain = KernelVariant::new(hwrt, KernelSwitches::default(), features);
                 let (off, on) = (kernel_wgsl(&template, &plain), kernel_wgsl(&template, &KernelVariant { light_passes: true, ..plain }));
                 for gone in ["film_lp", "FILM_LP_", "LIGHT_PATH_", "P.film.film_lightpath_first", "surface_shader_glossy", "lamp_spec"] {
@@ -3294,6 +3311,7 @@ mod tests {
             println!("source kernel hwrt={hwrt} {}", sha(&kernel_wgsl(&template, &KernelVariant::new(hwrt, KernelSwitches::default(), 0))));
             for &k in &switches {
                 naga_valid(&kernel_wgsl(&template, &KernelVariant::new(hwrt, k, 0)));
+                naga_valid(&kernel_wgsl(&template, &KernelVariant::new(hwrt, k, F_VOL_HOMO)));
                 let all_features = KernelVariant::new(hwrt, k, F_SOURCE);
                 naga_valid(&kernel_wgsl(&template, &KernelVariant { uniform_tables: true, ..all_features }));
                 naga_valid(&kernel_wgsl(&template, &KernelVariant { whole_tables: true, ..all_features }));
@@ -3328,9 +3346,10 @@ mod tests {
         for hwrt in [false, true] {
             for &k in &switches {
                 let plain = KernelVariant::new(hwrt, k, 0);
+                let vol_only = KernelVariant::new(hwrt, k, F_VOL_HOMO);
                 let all_features = KernelVariant::new(hwrt, k, F_SOURCE);
                 // （北冥：要辅助层的变体多一个入口 AUX_ENTRY，两个后端把每个入口都生成一遍。）
-                for v in [plain, KernelVariant { uniform_tables: true, ..all_features }, KernelVariant { whole_tables: true, ..all_features }, KernelVariant { guard: Some(1 << 16), ..all_features }, KernelVariant { merged: true, ..plain }, KernelVariant { merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, ..plain }, KernelVariant { aux: true, merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, pixel_filter: true, sample_clamp: true, ..all_features }, KernelVariant { aux: true, light_passes: true, ..plain }, KernelVariant { aux: true, light_passes: true, pixel_filter: true, sample_clamp: true, ..all_features }] {
+                for v in [plain, vol_only, KernelVariant { uniform_tables: true, ..all_features }, KernelVariant { whole_tables: true, ..all_features }, KernelVariant { guard: Some(1 << 16), ..all_features }, KernelVariant { merged: true, ..plain }, KernelVariant { merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, ..plain }, KernelVariant { aux: true, merged: true, guard: Some(1 << 16), ..all_features }, KernelVariant { aux: true, pixel_filter: true, sample_clamp: true, ..all_features }, KernelVariant { aux: true, light_passes: true, ..plain }, KernelVariant { aux: true, light_passes: true, pixel_filter: true, sample_clamp: true, ..all_features }] {
                     // （合并布局是浏览器的，那里没有硬件求交。）
                     if v.merged && v.hwrt {
                         continue;
@@ -3341,8 +3360,8 @@ mod tests {
             }
         }
         // （北冥：成像一路的两个开关 pixel_filter、sample_clamp 与 aux 一起开的一种，软件、硬件求交各一；光路通道 light_passes 与 aux
-        // 一起开的两种，软件、硬件求交各一。）
-        assert_eq!(n, 8 * 11 + 8 * 8);
+        // 一起开的两种，软件、硬件求交各一；另含纯均质体积单变体。）
+        assert_eq!(n, 8 * 12 + 8 * 9);
         let bad = "struct S { a: vec3<f32>, b: f32 };\nfn half(p: ptr<function, vec3<f32>>) { *p = *p * 0.5; }\n@group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;\n@compute @workgroup_size(1) fn main() {\n    var s = S();\n    s.a = vec3<f32>(1.0);\n    half(&s.a);\n    out[0] = vec4<f32>(s.a, s.b);\n}\n";
         naga_valid(bad);
         let crash = std::panic::catch_unwind(|| codegen_valid(bad)).expect_err("成员指针当实参：SPIR-V 后端现在生成得出来了");
@@ -3385,7 +3404,7 @@ mod tests {
             KernelSwitches { last_sun: true, ..Default::default() },
             KernelSwitches { strict: true, cutout_lite: 2, last_direct: true, last_sun: false, light_pick: true },
         ];
-        for feat in [F_TRANSMISSION, F_SUBSURFACE, F_TRANSMISSION | F_SUBSURFACE, F_SOURCE] {
+        for feat in [F_TRANSMISSION, F_SUBSURFACE, F_TRANSMISSION | F_SUBSURFACE, F_TRANSMISSION | F_VOL_HOMO, F_SUBSURFACE | F_VOL_HOMO, F_SOURCE] {
             for hwrt in [false, true] {
                 for &k in &switches {
                     let base = KernelVariant::new(hwrt, k, feat);
@@ -3776,17 +3795,17 @@ mod tests {
     #[test]
     fn bounce_limits_by_class_come_from_the_preset() {
         let ev = crate::desc::Exposure::Manual { ev100: 0.0 };
-        let read = |extra: &str| -> KernelIntegrator {
+        let read = |extra: &str| -> (KernelIntegrator, KernelN2Ext) {
             let native: crate::desc::NativePreset = serde_json::from_str(&format!(r#"{{"spp":1,"maxBounces":9,"denoise":false,"clampIndirect":1,"russianRouletteDepth":3{extra}}}"#)).unwrap();
             let mut p = Params::default();
             p.set_preset(&native, &ev);
             assert_eq!(p.counts[2], 9);
-            p.integrator
+            (p.integrator, p.n2)
         };
-        let none = read("");
-        assert_eq!((none.max_diffuse_bounce, none.max_glossy_bounce, none.max_transmission_bounce), (u32::MAX, u32::MAX, u32::MAX));
-        let set = read(r#","maxDiffuseBounces":5,"maxGlossyBounces":5,"maxTransmissionBounces":9"#);
-        assert_eq!((set.max_diffuse_bounce, set.max_glossy_bounce, set.max_transmission_bounce), (5, 5, 9));
+        let (none, none_n2) = read("");
+        assert_eq!((none.max_diffuse_bounce, none.max_glossy_bounce, none.max_transmission_bounce, none_n2.max_volume_bounce), (u32::MAX, u32::MAX, u32::MAX, 1));
+        let (set, set_n2) = read(r#","maxDiffuseBounces":5,"maxGlossyBounces":5,"maxTransmissionBounces":9,"maxVolumeBounces":5"#);
+        assert_eq!((set.max_diffuse_bounce, set.max_glossy_bounce, set.max_transmission_bounce, set_n2.max_volume_bounce), (5, 5, 9, 5));
     }
 
     /// 北冥：着色点、闭包、材质输入值（shaders/shader.wgsl）的字段名单，与「已写未读」的几项写入，做法同上一条。
