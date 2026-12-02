@@ -11,9 +11,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { killAll, run } from './env/lib/proc.mjs';
 import { defineCommand, isMain, runCli, CliError } from './lib/cli.mjs';
 import { readFilmDocument } from './lib/film-json.mjs';
 
@@ -49,7 +48,60 @@ function resolveGuard(cliGuard, userCfg, host) {
   return null;
 }
 
-async function runPreDispatchGuard(guardSpec, { host, server, gpuSpec, filmRel, timeoutMs }) {
+function runGuardProcess(cmd, args, { env, shell, timeoutMs, onCleanup }) {
+  return new Promise(resolve => {
+    const isWindows = process.platform === 'win32';
+    let child;
+    try {
+      child = spawn(cmd, args, { env, shell, windowsHide: true, detached: !isWindows, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      resolve({ error });
+      return;
+    }
+
+    let settled = false;
+    let stdout = '';
+    let stderr = '';
+    const done = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unregisterCleanup();
+      resolve({ stdout, stderr, ...result });
+    };
+    const terminateTree = () => {
+      if (settled) return;
+      try {
+        if (child.pid && !isWindows) {
+          // 父进程可先于仍持有管道的组内后代退出。
+          process.kill(-child.pid, 'SIGKILL');
+        } else if (child.pid && child.exitCode === null && child.signalCode === null) {
+          // 已退出的 Windows 根 PID 可能被复用。
+          const result = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+          if (result.status !== 0) child.kill('SIGKILL');
+        }
+      } catch {
+        try { child.kill('SIGKILL'); } catch { /* 已退出或无法终止 */ }
+      }
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    const timer = setTimeout(() => {
+      terminateTree();
+      done({ timedOut: true });
+    }, timeoutMs);
+    const unregisterCleanup = onCleanup(() => {
+      terminateTree();
+      done({ signal: 'SIGKILL' });
+    });
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout = (stdout + chunk).slice(-(32 << 20)); });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-(32 << 20)); });
+    child.once('error', error => done({ error }));
+    child.once('close', (code, signal) => done({ code, signal }));
+  });
+}
+
+async function runPreDispatchGuard(guardSpec, { host, server, gpuSpec, filmRel, timeoutMs, onCleanup }) {
   const env = {
     ...process.env,
     BEIMING_DSTACK_HOST: String(host),
@@ -59,7 +111,7 @@ async function runPreDispatchGuard(guardSpec, { host, server, gpuSpec, filmRel, 
   };
   const [cmd, ...args] = Array.isArray(guardSpec) ? guardSpec : [guardSpec];
   const shell = !Array.isArray(guardSpec) && (/\s/.test(cmd) || (!path.isAbsolute(cmd) && !cmd.startsWith('.')));
-  const r = await run(cmd, args, { env, timeout: timeoutMs, group: true, shell });
+  const r = await runGuardProcess(cmd, args, { env, shell, timeoutMs, onCleanup });
   const detail = [r.stdout, r.stderr].filter(Boolean).join('\n').trim().split('\n').slice(-4).join(' | ');
   if (r.timedOut || r.signal === 'SIGTERM' || r.signal === 'SIGKILL') {
     throw new CliError('timeout.remote-guard', `节点 ${host} 派发前门禁超时（>${Math.round(timeoutMs / 1000)}s）${detail ? `：${detail}` : ''}`, '检查门禁脚本与目标节点 SSH 连通性后重试');
@@ -148,13 +200,10 @@ export const command = defineCommand({
       const guardTimeoutMs = Number.isInteger(configuredTimeout) && configuredTimeout > 0 && configuredTimeout <= 2 ** 31 - 1
         ? configuredTimeout
         : 30_000;
-      const unregisterCleanup = ctx.onCleanup(killAll);
-      try {
-        const guardOut = await runPreDispatchGuard(guardSpec, { host, server, gpuSpec, filmRel, timeoutMs: guardTimeoutMs });
-        ctx.log.info(`0/4 派发前门禁通过（${host}）${guardOut ? `：${guardOut}` : ''}`);
-      } finally {
-        unregisterCleanup();
-      }
+      const guardOut = await runPreDispatchGuard(guardSpec, {
+        host, server, gpuSpec, filmRel, timeoutMs: guardTimeoutMs, onCleanup: ctx.onCleanup,
+      });
+      ctx.log.info(`0/4 派发前门禁通过（${host}）${guardOut ? `：${guardOut}` : ''}`);
     }
     const runSlug = Date.now().toString(36).slice(-5);
     const taskName = `bm-${filmName.replace(/[^a-z0-9-]/gi, '-').toLowerCase().slice(0, 12)}-${runSlug}`;

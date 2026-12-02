@@ -30,7 +30,6 @@ function makeSandbox(t, userCfg = {}) {
 
   fs.copyFileSync(path.join(ROOT, 'tools/dstack-render.mjs'), path.join(repo, 'tools/dstack-render.mjs'));
   fs.cpSync(path.join(ROOT, 'tools/lib'), path.join(repo, 'tools/lib'), { recursive: true });
-  fs.cpSync(path.join(ROOT, 'tools/env/lib'), path.join(repo, 'tools/env/lib'), { recursive: true });
   fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(repo, 'package.json'));
   fs.writeFileSync(path.join(repo, 'films/demo/index.html'), '<!doctype html><title>demo</title>\n');
   fs.writeFileSync(path.join(repo, 'films/demo/film.json'), JSON.stringify({ output: { frameCount: 48, fps: 24 } }));
@@ -210,27 +209,68 @@ function isTerminated(pid) {
   }
 }
 
-test('字符串门禁超时会终止后代进程', async t => {
-  const sb = makeSandbox(t, { host: 'mock-gpu', server: 'mock-control', guardTimeoutMs: 1500 });
+function writeDelayedGuardDescendant(sb) {
   fs.writeFileSync(path.join(sb.repo, 'descendant.cjs'), `
     const fs = require('node:fs');
     fs.writeFileSync('descendant.pid.tmp', String(process.pid));
     fs.renameSync('descendant.pid.tmp', 'descendant.pid');
     setTimeout(() => fs.writeFileSync('late-marker', ''), 2600);
   `);
+}
 
-  const r = runDstack(sb, [
-    'films/demo', '--guard', `"${process.execPath}" descendant.cjs && echo guard-complete`, '--json',
-  ]);
+function assertGuardTimeout(sb, r) {
   assert.ifError(r.error);
   assert.equal(r.status, 124, `${r.stderr}\n${r.stdout}`);
   assert.equal(JSON.parse(r.stdout).error.code, 'timeout.remote-guard');
-  const descendantPid = Number(fs.readFileSync(path.join(sb.repo, 'descendant.pid'), 'utf8'));
-  assert.ok(Number.isInteger(descendantPid) && descendantPid > 0);
+  assert.equal(fs.existsSync(path.join(sb.repo, 'late-marker')), false, '门禁返回前后代已写入标记文件');
+}
+
+function readDescendantPid(sb) {
+  const pid = Number(fs.readFileSync(path.join(sb.repo, 'descendant.pid'), 'utf8'));
+  assert.ok(Number.isInteger(pid) && pid > 0);
+  return pid;
+}
+
+async function assertGuardDescendantTerminated(sb, descendantPid) {
   try {
     assert.ok(isTerminated(descendantPid), `超时后代进程 ${descendantPid} 仍在运行`);
   } finally {
     await delay(1400);
     assert.equal(fs.existsSync(path.join(sb.repo, 'late-marker')), false, '超时后代进程仍写入了标记文件');
   }
+}
+
+test('字符串门禁超时会终止后代进程', async t => {
+  const sb = makeSandbox(t, { host: 'mock-gpu', server: 'mock-control', guardTimeoutMs: 1500 });
+  writeDelayedGuardDescendant(sb);
+  const r = runDstack(sb, [
+    'films/demo', '--guard', `"${process.execPath}" descendant.cjs && echo guard-complete`, '--json',
+  ]);
+  assertGuardTimeout(sb, r);
+  await assertGuardDescendantTerminated(sb, readDescendantPid(sb));
+});
+
+test('数组门禁父进程先退出时仍会按期限返回超时', async t => {
+  const sb = makeSandbox(t, {
+    host: 'mock-gpu', server: 'mock-control', guardTimeoutMs: 1500,
+    guards: { 'mock-gpu': [process.execPath, 'parent.cjs'] },
+  });
+  writeDelayedGuardDescendant(sb);
+  fs.writeFileSync(path.join(sb.repo, 'parent.cjs'), `
+    const { spawn } = require('node:child_process');
+    spawn(process.execPath, ['descendant.cjs'], { stdio: 'inherit' });
+    process.exit(0);
+  `);
+
+  const r = runDstack(sb, ['films/demo', '--json']);
+  const descendantPid = readDescendantPid(sb);
+  if (IS_WIN) {
+    t.after(() => {
+      try { process.kill(descendantPid, 'SIGKILL'); } catch (error) {
+        if (error.code !== 'ESRCH') throw error;
+      }
+    });
+  }
+  assertGuardTimeout(sb, r);
+  if (!IS_WIN) await assertGuardDescendantTerminated(sb, descendantPid);
 });
