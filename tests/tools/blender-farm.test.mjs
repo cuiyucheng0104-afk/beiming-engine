@@ -1,0 +1,787 @@
+// tools/blender-farm 的测试（工单 #405，路径 D 跨机异构 Blender 5.2.3 Cycles 联渲编排器）：
+//   ① 权重分片覆盖率：无漏帧、无重叠、动态摘除忙节点后重排；② Cycles 硬契约校验，违约抛退出码 4；
+//   ③ Windows PowerShell UTF-16LE EncodedCommand 生成解码自验 + Linux nice / ionice 命令生成；
+//   ④ 沙盒里跑 cli.mjs plan --check-guards --json：忙节点被跳过并重排，全部忙时退出 5（busy.fleet-empty）；
+//   外加 check-seams 的纯 Node 路径（PNG 预览）与 --blender 桩、oidn_denoise.py 的语法与 numpy 指标和 Node 同口径（没有 Python / numpy 时跳过）。
+// 节点清单、门禁与桩都造在临时沙盒里；仓库内不出现任何真实主机名、账号与个人路径。
+//   node --test tests/tools/blender-farm.test.mjs
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { exitCodeFor } from '../../tools/lib/cli.mjs';
+import { encodePng } from '../../tools/lib/png.mjs';
+import { pythonEnv, resolvePython } from '../../tools/env/py.mjs';
+import { resolveBlender } from '../../tools/blender-farm/cli.mjs';
+import {
+  allocateFrames, buildRemoteBlenderCommand, estimatePlan, evaluateSeamReport, fleetFile, judgeSeam, missingFrames, neighborBaseline,
+  planWeightedShards, runNodeGuard, seamBoundaries, seamMetrics, sortFrames, validateCyclesContract,
+} from '../../tools/blender-farm/plan.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const IS_WIN = process.platform === 'win32';
+const STUB_SKIP = IS_WIN ? 'Windows 上 PATH 里的桩脚本要靠 shebang，只在 POSIX 跑' : false;
+
+// E4 实测的两台机器：Linux RTX 4070（OptiX，4.55 s/帧）与 Win11 AMD RX 7650 GRE（HIP-RT，8.57 s/帧）
+const E4_NODES = [
+  { id: 'node-a', os: 'linux', backend: 'OPTIX', spf: 4.55, blender: 'blender' },
+  { id: 'node-b', os: 'windows', backend: 'HIP-RT', spf: 8.57, blender: 'blender.exe' },
+];
+const CONTRACT_OK = { adaptiveSampling: false, localDenoise: false, exrFormat: 'OPEN_EXR_MULTILAYER', colorDepth: 16, exrCodec: 'ZIP', denoisingPasses: true, seed: 42, useAnimatedSeed: true };
+
+/** 覆盖保证：首尾相接、去掉 overlap 之后无空洞无重叠、核心帧数之和等于区间长度。 */
+function assertCoverage(shards, from, to) {
+  assert.ok(shards.length, '至少一片');
+  assert.equal(shards[0].from, from, '首片从 from 开始');
+  assert.equal(shards.at(-1).to, to, '末片到 to 结束（不含）');
+  for (let i = 1; i < shards.length; i++) {
+    const prev = shards[i - 1], cur = shards[i];
+    assert.equal(cur.from, prev.to - prev.overlap, `第 ${i} 片要紧接前一片的核心末尾：${JSON.stringify([prev, cur])}`);
+    assert.ok(cur.from < cur.to, '每片非空');
+  }
+  assert.equal(shards.reduce((n, s) => n + s.frames - s.overlap, 0), to - from, '核心帧数之和等于区间长度');
+  for (const s of shards) assert.equal(s.frames, s.to - s.from, 'frames = to - from');
+}
+
+// ───────────────────────── ① 权重分片 ─────────────────────────
+
+test('allocateFrames：最大余数法份额之和恰为总数，帧够时每个节点至少 1 帧', () => {
+  assert.deepEqual(allocateFrames(240, [1 / 4.55, 1 / 8.57]), [157, 83]);
+  assert.deepEqual(allocateFrames(10, [1, 1, 1]), [4, 3, 3]);
+  assert.deepEqual(allocateFrames(3, [1, 1, 1]), [1, 1, 1]);
+  assert.deepEqual(allocateFrames(2, [1, 1, 1]), [1, 1, 0], '帧不够时靠后的节点分不到');
+  assert.deepEqual(allocateFrames(5, [0.2, 0.2, 0.2, 0.2, 0.2]), [1, 1, 1, 1, 1]);
+  assert.deepEqual(allocateFrames(7, [100, 1]), [6, 1]);
+  for (const [total, w] of [[0, [1, 2]], [1, [3]], [97, [2, 3, 5, 7]], [240, [0.22, 0.12, 0.2]]]) {
+    const c = allocateFrames(total, w);
+    assert.equal(c.reduce((a, b) => a + b, 0), total);
+    if (total >= w.length) assert.ok(c.every(x => x >= 1), '帧够时每节点至少 1 帧');
+  }
+});
+
+test('planWeightedShards：按权重切 [from, to)，覆盖全区间无漏帧无错序，enabled === false 的节点不参与', () => {
+  const shards = planWeightedShards({ from: 0, to: 240, nodes: E4_NODES });
+  assert.deepEqual(shards, [
+    { nodeId: 'node-a', backend: 'OPTIX', from: 0, to: 157, frames: 157, overlap: 0 },
+    { nodeId: 'node-b', backend: 'HIP-RT', from: 157, to: 240, frames: 83, overlap: 0 },
+  ]);
+  assertCoverage(shards, 0, 240);
+  assert.ok(Math.abs(shards[0].frames / 240 - (1 / 4.55) / (1 / 4.55 + 1 / 8.57)) < 1 / 240, '份额按实测速度分');
+
+  const nodes = [...E4_NODES, { id: 'node-c', os: 'linux', backend: 'OPTIX', weight: 2 }, { id: 'node-off', enabled: false, weight: 50 }];
+  for (const [from, to] of [[0, 240], [100, 101], [7, 9], [0, 1000], [5, 6]]) {
+    const s = planWeightedShards({ from, to, nodes });
+    assertCoverage(s, from, to);
+    assert.ok(!s.some(x => x.nodeId === 'node-off'), '停用的节点不出现');
+    assert.deepEqual(s.map(x => x.nodeId), ['node-a', 'node-b', 'node-c'].filter(id => s.some(x => x.nodeId === id)), '按清单次序排列，分不到帧的节点省略');
+  }
+  // 节点数多于帧数：只有前几片有帧，区间仍然完整覆盖
+  const few = planWeightedShards({ from: 0, to: 2, nodes: [{ id: 'node-a' }, { id: 'node-b' }, { id: 'node-c' }] });
+  assert.deepEqual(few.map(s => [s.nodeId, s.from, s.to]), [['node-a', 0, 1], ['node-b', 1, 2]]);
+  assertCoverage(few, 0, 2);
+});
+
+test('planWeightedShards：overlap > 0 时每个交界多渲染 overlap 帧（前一片向后延伸），核心区间仍首尾相接', () => {
+  const shards = planWeightedShards({ from: 0, to: 240, nodes: E4_NODES, overlap: 3 });
+  assert.deepEqual(shards, [
+    { nodeId: 'node-a', backend: 'OPTIX', from: 0, to: 160, frames: 160, overlap: 3 },
+    { nodeId: 'node-b', backend: 'HIP-RT', from: 157, to: 240, frames: 83, overlap: 0 },
+  ]);
+  assertCoverage(shards, 0, 240);
+  // overlap 不能伸过下一片的核心末尾
+  const tiny = planWeightedShards({ from: 0, to: 4, nodes: [{ id: 'a' }, { id: 'b' }, { id: 'c' }], overlap: 10 });
+  assert.deepEqual(tiny.map(s => [s.nodeId, s.from, s.to, s.overlap]), [['a', 0, 3, 1], ['b', 2, 4, 1], ['c', 3, 4, 0]]);
+  assertCoverage(tiny, 0, 4);
+});
+
+test('planWeightedShards：摘掉门禁拦截的忙节点后用剩余节点重排，区间仍完整覆盖', () => {
+  const nodes = [{ id: 'fast', weight: 3 }, { id: 'mid', weight: 2 }, { id: 'slow', weight: 1 }];
+  const before = planWeightedShards({ from: 0, to: 120, nodes });
+  assert.deepEqual(before.map(s => [s.nodeId, s.frames]), [['fast', 60], ['mid', 40], ['slow', 20]]);
+
+  const busy = new Set(['mid']);
+  const after = planWeightedShards({ from: 0, to: 120, nodes: nodes.filter(n => !busy.has(n.id)) });
+  assert.deepEqual(after.map(s => [s.nodeId, s.from, s.to]), [['fast', 0, 90], ['slow', 90, 120]]);
+  assertCoverage(after, 0, 120);
+  assert.ok(!after.some(s => busy.has(s.nodeId)), '忙节点不出现');
+  // 再摘一台：只剩一个节点时整段交给它
+  const last = planWeightedShards({ from: 0, to: 120, nodes: nodes.filter(n => n.id === 'slow') });
+  assert.deepEqual(last.map(s => [s.nodeId, s.from, s.to]), [['slow', 0, 120]]);
+  // 重排后两台同时收工：按实测秒/帧算，两台的秒数只差取整的一帧
+  const est = estimatePlan(after, nodes.filter(n => !busy.has(n.id)).map(n => ({ ...n, spf: 10 / n.weight })));
+  assert.ok(Math.abs(est.perNode[0].seconds - est.perNode[1].seconds) <= 10, JSON.stringify(est.perNode));
+});
+
+test('planWeightedShards / estimatePlan：用法错误抛 usage.*（退出 2），没有可用节点抛 usage.no-nodes；负载与墙钟预估', () => {
+  const throws = (fn, code) => assert.throws(fn, e => e.code === code && e.exitCode === 2, `应抛 ${code}`);
+  throws(() => planWeightedShards({ from: 10, to: 10, nodes: E4_NODES }), 'usage.bad-frames');
+  throws(() => planWeightedShards({ from: 0, to: 10, nodes: E4_NODES, overlap: -1 }), 'usage.bad-overlap');
+  throws(() => planWeightedShards({ from: 0, to: 10, nodes: [] }), 'usage.no-nodes');
+  throws(() => planWeightedShards({ from: 0, to: 10, nodes: [{ id: 'a', enabled: false }] }), 'usage.no-nodes');
+  throws(() => planWeightedShards({ from: 0, to: 10, nodes: [{ id: 'a', spf: 0 }] }), 'usage.bad-weight');
+  throws(() => planWeightedShards({ from: 0, to: 10, nodes: [{ id: 'a' }, { id: 'a' }] }), 'usage.bad-node');
+
+  const est = estimatePlan(planWeightedShards({ from: 0, to: 240, nodes: E4_NODES }), E4_NODES);
+  assert.deepEqual(est, {
+    perNode: [
+      { nodeId: 'node-a', backend: 'OPTIX', frames: 157, coreFrames: 157, overlapFrames: 0, seconds: 714.35 },
+      { nodeId: 'node-b', backend: 'HIP-RT', frames: 83, coreFrames: 83, overlapFrames: 0, seconds: 711.31 },
+    ],
+    idle: [], wallClockSeconds: 714.35, bottleneckNodeId: 'node-a',
+  });
+  const unknown = estimatePlan(planWeightedShards({ from: 0, to: 10, nodes: [{ id: 'a' }, { id: 'b' }] }), [{ id: 'a' }, { id: 'b' }]);
+  assert.equal(unknown.wallClockSeconds, null, '没写实测值时估不出墙钟');
+  assert.equal(unknown.bottleneckNodeId, null);
+  const idle = estimatePlan(planWeightedShards({ from: 0, to: 1, nodes: [{ id: 'a', fps: 1 }, { id: 'b' }] }), [{ id: 'a', fps: 1 }, { id: 'b' }]);
+  assert.deepEqual(idle.idle.map(n => n.nodeId), ['b'], '没分到帧的节点列为空闲');
+  assert.equal(idle.perNode[0].seconds, 1, 'fps 换算成秒/帧');
+  assert.equal(fleetFile({ XDG_CONFIG_HOME: '/xdg' }), path.join('/xdg', 'beiming', 'blender-farm.json'));
+  assert.equal(fleetFile({}), path.join(os.homedir(), '.config', 'beiming', 'blender-farm.json'));
+});
+
+// ───────────────────────── ② Cycles 硬契约 ─────────────────────────
+
+test('validateCyclesContract：六项硬契约通过时返回归一化契约', () => {
+  const r = validateCyclesContract(CONTRACT_OK);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.contract, CONTRACT_OK);
+  const bare = validateCyclesContract({ adaptiveSampling: false, localDenoise: false, exrFormat: 'OPEN_EXR_MULTILAYER', colorDepth: 16, exrCodec: 'ZIP', denoisingPasses: true });
+  assert.deepEqual(Object.keys(bare.contract).sort(), ['adaptiveSampling', 'colorDepth', 'denoisingPasses', 'exrCodec', 'exrFormat', 'localDenoise']);
+});
+
+test('validateCyclesContract：开自适应采样 / 开本地降噪 / 非多层 16-bit ZIP EXR / 不存降噪辅助层，每项违约都抛 contract.cycles-heterogeneous（退出 4）', () => {
+  assert.equal(exitCodeFor('contract.cycles-heterogeneous'), 4);
+  const cases = [
+    ['adaptiveSampling', true], ['localDenoise', true], ['exrFormat', 'OPEN_EXR'], ['colorDepth', 32], ['exrCodec', 'PIZ'], ['denoisingPasses', false],
+  ];
+  for (const [field, value] of cases) {
+    assert.throws(() => validateCyclesContract({ ...CONTRACT_OK, [field]: value }), e => {
+      assert.equal(e.code, 'contract.cycles-heterogeneous');
+      assert.equal(e.exitCode, 4);
+      assert.deepEqual(e.data.violations.map(v => v.field), [field], `只报 ${field}`);
+      assert.equal(e.data.violations[0].received, value);
+      assert.ok(e.data.violations[0].why.length > 10, '违约项带原因');
+      assert.ok(e.message.includes(field) && e.message.includes('1 项'), e.message);
+      assert.ok(e.hint.includes('README'), '提示指向 README');
+      return true;
+    }, `${field}=${value} 应违约`);
+  }
+  // 缺省也算违约；一次报全
+  assert.throws(() => validateCyclesContract({}), e => e.code === 'contract.cycles-heterogeneous' && e.data.violations.length === 6 && e.data.violations.every(v => v.received === undefined));
+  assert.throws(() => validateCyclesContract({ ...CONTRACT_OK, adaptiveSampling: true, localDenoise: true }), e => e.data.violations.length === 2);
+  assert.throws(() => validateCyclesContract(null), e => e.code === 'contract.cycles-heterogeneous' && e.exitCode === 4);
+  assert.throws(() => validateCyclesContract([]), e => e.code === 'contract.cycles-heterogeneous' && e.exitCode === 4);
+  // 种子两项只在写了时核对
+  assert.throws(() => validateCyclesContract({ ...CONTRACT_OK, seed: -1 }), e => e.data.violations.map(v => v.field).join() === 'seed');
+  assert.throws(() => validateCyclesContract({ ...CONTRACT_OK, seed: 1.5 }), e => e.data.violations.map(v => v.field).join() === 'seed');
+  assert.throws(() => validateCyclesContract({ ...CONTRACT_OK, useAnimatedSeed: false }), e => e.data.violations.map(v => v.field).join() === 'useAnimatedSeed');
+});
+
+// ───────────────────────── ③ 远端执行命令与门禁 ─────────────────────────
+
+test('buildRemoteBlenderCommand：Windows 生成 powershell -NoProfile -EncodedCommand，UTF-16LE Base64 解码后与原脚本一致', () => {
+  const w = buildRemoteBlenderCommand({ node: E4_NODES[1], sceneScript: 'render\\场景.py', startFrame: 157, endFrame: 240, outDir: 'farm out', extraArgs: ['--samples', '256'] });
+  assert.equal(w.os, 'windows');
+  assert.equal(w.shell, 'powershell');
+  assert.deepEqual(w.argv, ['powershell', '-NoProfile', '-EncodedCommand', w.encoded]);
+  assert.equal(w.command, `powershell -NoProfile -EncodedCommand ${w.encoded}`);
+  // 自验：Base64 → UTF-16LE 字节 → 脚本，再编回去必须得到同一个 Base64
+  const decoded = Buffer.from(w.encoded, 'base64');
+  assert.equal(decoded.length % 2, 0, 'UTF-16LE 每字符两字节');
+  assert.equal(decoded.readUInt16LE(0), 0x24, "第一个字符是 '$'（没有 BOM）");
+  assert.equal(decoded.toString('utf16le'), w.script);
+  assert.equal(Buffer.from(w.script, 'utf16le').toString('base64'), w.encoded, '重新编码必须一致');
+  assert.equal(w.encoded.slice(0, 8), 'JABFAHIA', "UTF-16LE 的 '$Err' 开头");
+  assert.equal(w.encoded.length % 4, 0);
+  assert.ok(w.script.startsWith("$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; & "), w.script);
+  assert.ok(w.script.endsWith('; exit $LASTEXITCODE'), w.script);
+  assert.ok(w.script.includes("& 'blender.exe' '--factory-startup' '-b' '--python-exit-code' '1' '--python' 'render\\场景.py' '--' '--start' '157' '--end' '240' '--out' 'farm out' '--samples' '256'"), w.script);
+  assert.equal(w.script.includes('场景'), true, '中文路径原样保留（不走 SSH → cmd → PowerShell 三层引号）');
+  // 路径里的单引号按 PowerShell 规则写成两个
+  const quoted = buildRemoteBlenderCommand({ node: E4_NODES[1], sceneScript: "it's.py", startFrame: 1, endFrame: 2, outDir: 'o' });
+  assert.ok(quoted.script.includes("& 'blender.exe' '--factory-startup' '-b' '--python-exit-code' '1' '--python' 'it''s.py' '--'"), quoted.script);
+  assert.equal(quoted.priority, undefined);
+});
+
+test('buildRemoteBlenderCommand：Linux 生成 nice -n 15 ionice -c 3，macOS 默认不加 ionice，.blend 用 -b 打开', () => {
+  const l = buildRemoteBlenderCommand({ node: E4_NODES[0], sceneScript: '/srv/scene.py', startFrame: 0, endFrame: 160, outDir: '/srv/out dir' });
+  assert.equal(l.os, 'linux');
+  assert.equal(l.shell, 'posix');
+  assert.equal(l.command, 'nice -n 15 ionice -c 3 blender --factory-startup -b --python-exit-code 1 --python /srv/scene.py -- --start 0 --end 160 --out \'/srv/out dir\'');
+  assert.deepEqual(l.argv, ['nice', '-n', '15', 'ionice', '-c', '3', 'blender', '--factory-startup', '-b', '--python-exit-code', '1', '--python', '/srv/scene.py', '--', '--start', '0', '--end', '160', '--out', '/srv/out dir']);
+  assert.deepEqual(l.priority, { nice: 15, ioniceClass: 3 });
+
+  const blend = buildRemoteBlenderCommand({ node: { id: 'm', os: 'macos', blender: '/Applications/Blender.app/Contents/MacOS/Blender', niceLevel: 10 }, sceneScript: '/tmp/a.blend', startFrame: 1, endFrame: 2, outDir: 'o' });
+  assert.equal(blend.command, 'nice -n 10 /Applications/Blender.app/Contents/MacOS/Blender --factory-startup -b /tmp/a.blend -- --start 1 --end 2 --out o');
+  assert.deepEqual(blend.priority, { nice: 10, ioniceClass: null }, 'macOS 没有 ionice');
+  const forced = buildRemoteBlenderCommand({ node: { id: 'm', os: 'macos', ionice: true, ioniceClass: 2 }, sceneScript: 's.py', startFrame: 1, endFrame: 2, outDir: 'o' });
+  assert.ok(forced.command.startsWith('nice -n 15 ionice -c 2 '), 'node.ionice 可显式开');
+  const plain = buildRemoteBlenderCommand({ node: { id: 'l', os: 'linux', nice: false }, sceneScript: 's.py', startFrame: 1, endFrame: 2, outDir: 'o' });
+  assert.ok(plain.command.startsWith('ionice -c 3 blender '), 'node.nice === false 去掉 nice');
+  assert.deepEqual(plain.priority, { nice: null, ioniceClass: 3 });
+  assert.equal(buildRemoteBlenderCommand({ node: { id: 'w', os: 'win32' }, sceneScript: 's.py', startFrame: 1, endFrame: 2, outDir: 'o' }).os, 'windows', 'os 别名 win32 归一为 windows');
+  assert.throws(() => buildRemoteBlenderCommand({ node: { id: 'x', os: 'solaris' }, sceneScript: 's.py', startFrame: 1, endFrame: 2, outDir: 'o' }), e => e.code === 'usage.bad-node');
+  assert.throws(() => buildRemoteBlenderCommand({ node: E4_NODES[0], sceneScript: ' ', startFrame: 1, endFrame: 2, outDir: 'o' }), e => e.code === 'usage.bad-scene-script');
+  assert.throws(() => buildRemoteBlenderCommand({ node: E4_NODES[0], sceneScript: 's.py', startFrame: 2, endFrame: 2, outDir: 'o' }), e => e.code === 'usage.bad-frames');
+  assert.throws(() => buildRemoteBlenderCommand({ node: E4_NODES[0], sceneScript: 's.py', startFrame: 1, endFrame: 2, outDir: '' }), e => e.code === 'usage.bad-out-dir');
+  assert.throws(() => buildRemoteBlenderCommand({ node: E4_NODES[0], sceneScript: 's.py', startFrame: 1, endFrame: 2, outDir: 'o', extraArgs: [1] }), e => e.code === 'usage.bad-extra-args');
+});
+
+test('runNodeGuard：退出码 0 判 idle，非零判 busy，超时判忙并杀掉，起不来判 error；没配 guard 直接 idle', async () => {
+  const node = (guard, extra = {}) => ({ id: 'n', guard, ...extra });
+  assert.deepEqual(await runNodeGuard(node(undefined)), { nodeId: 'n', status: 'idle', ok: true, exitCode: null, reason: 'no-guard', ms: 0 });
+  const idle = await runNodeGuard(node([process.execPath, '-e', 'process.exit(0)']));
+  assert.equal(idle.status, 'idle');
+  assert.equal(idle.reason, 'guard-pass');
+  assert.equal(idle.ok, true);
+  assert.equal(idle.exitCode, 0);
+  const busy = await runNodeGuard(node({ cmd: process.execPath, args: ['-e', 'process.exit(3)'] }));
+  assert.equal(busy.status, 'busy');
+  assert.equal(busy.reason, 'guard-exit');
+  assert.equal(busy.exitCode, 3);
+  const slow = await runNodeGuard(node([process.execPath, '-e', 'setTimeout(() => {}, 5000)']), { timeoutMs: 300 });
+  assert.equal(slow.status, 'busy');
+  assert.equal(slow.reason, 'guard-timeout');
+  assert.ok(slow.ms < 4000, '超时后杀掉，不等子进程自然结束');
+  const err = await runNodeGuard(node([path.join(os.tmpdir(), 'beiming-no-such-guard'), '--x']));
+  assert.equal(err.status, 'error');
+  assert.equal(err.reason, 'guard-error');
+  assert.equal(err.error, 'ENOENT');
+  const out = await runNodeGuard(node([process.execPath, '-e', 'console.log("gpu 97%"); console.error("warn"); process.exit(1)']));
+  assert.equal(out.stdout, 'gpu 97%');
+  assert.equal(out.stderr, 'warn');
+  assert.throws(() => runNodeGuard(node({ nope: 1 })), e => e.code === 'usage.bad-guard');
+  assert.throws(() => runNodeGuard(node(['x']), { timeoutMs: -1 }), e => e.code === 'usage.bad-guard-timeout');
+});
+
+// ───────────────────────── 沙盒：cli.mjs ─────────────────────────
+
+function makeSandbox(t) {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-blender-farm-test-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const repo = path.join(base, 'repo');
+  const xdgDir = path.join(base, 'xdg');
+  for (const rel of ['tools/lib/cli.mjs', 'tools/lib/png.mjs', 'tools/env/lib/proc.mjs', 'tools/env/lib/cli.mjs', 'tools/remote/lib/shell.mjs', 'tools/blender-farm/cli.mjs', 'tools/blender-farm/plan.mjs']) {
+    fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, rel), path.join(repo, rel));
+  }
+  fs.mkdirSync(path.join(xdgDir, 'beiming'), { recursive: true });
+  return { base, repo, xdgDir };
+}
+
+const guard = code => [process.execPath, '-e', `process.exit(${code})`];
+const GUARD_BUSY = guard(1);
+const GUARD_IDLE = guard(0);
+
+function writeFleet(sb, nodes, { file = path.join(sb.xdgDir, 'beiming', 'blender-farm.json'), defaults } = {}) {
+  fs.writeFileSync(file, JSON.stringify({ defaults: { os: 'linux', ...defaults }, nodes }, null, 2));
+  return file;
+}
+
+function runCli(sb, args, { env = {} } = {}) {
+  return spawnSync(process.execPath, [path.join(sb.repo, 'tools/blender-farm/cli.mjs'), ...args], {
+    cwd: sb.repo, encoding: 'utf8', timeout: 60_000,
+    env: { ...process.env, XDG_CONFIG_HOME: sb.xdgDir, BEIMING_BLENDER: '', ...env },
+  });
+}
+
+/** --json 信封：stdout 只有一个 JSON 对象，信封里的 exitCode 与进程退出码一致。 */
+function envelopeOf(r) {
+  assert.match(r.stdout, /^\{\n[\s\S]*\n\}\n?$/, 'stdout 只有一个 JSON 对象');
+  const env = JSON.parse(r.stdout);
+  assert.equal(env.schemaVersion, 1);
+  assert.equal(env.exitCode, r.status, `信封 exitCode 要与进程退出码一致\n${r.stdout}\n${r.stderr}`);
+  assert.equal(env.ok, r.status === 0);
+  return env;
+}
+
+test('沙盒 plan --check-guards --json：门禁非零的忙节点被跳过并用剩余节点重排；输出只有仓库相对路径、不带清单里的主机信息', t => {
+  const sb = makeSandbox(t);
+  writeFleet(sb, [
+    { id: 'node-a', backend: 'OPTIX', spf: 4.55, guard: GUARD_IDLE, host: 'controller-only.example.org', user: 'operator' },
+    { id: 'node-b', backend: 'HIP-RT', spf: 8.57, guard: GUARD_IDLE },
+    { id: 'node-c', backend: 'OPTIX', spf: 1.0, guard: GUARD_BUSY },
+    { id: 'node-off', backend: 'OPTIX', enabled: false },
+  ]);
+  const r = runCli(sb, ['plan', '--from', '0', '--to', '240', '--check-guards', '--json']);
+  assert.equal(r.status, 0, `${r.stderr}\n${r.stdout}`);
+  const env = envelopeOf(r);
+  assert.equal(env.command, 'blender-farm plan');
+  assert.equal(env.data.fleetFile, 'blender-farm.json', '仓库外的清单（$XDG_CONFIG_HOME 下）只写文件名');
+  assert.equal(env.data.checkGuards, true);
+  assert.deepEqual(env.data.nodes.enabled, ['node-a', 'node-b', 'node-c']);
+  assert.deepEqual(env.data.nodes.disabled, ['node-off']);
+  assert.deepEqual(env.data.nodes.skipped.map(s => [s.nodeId, s.status, s.reason, s.exitCode]), [['node-c', 'busy', 'guard-exit', 1]]);
+  assert.deepEqual(env.data.shards, [
+    { nodeId: 'node-a', backend: 'OPTIX', from: 0, to: 157, frames: 157, overlap: 0 },
+    { nodeId: 'node-b', backend: 'HIP-RT', from: 157, to: 240, frames: 83, overlap: 0 },
+  ], '忙节点 node-c（最快）摘掉后，剩下的两台按权重重排');
+  assertCoverage(env.data.shards, 0, 240);
+  assert.equal(env.data.estimate.wallClockSeconds, 714.35);
+  assert.equal(env.data.estimate.bottleneckNodeId, 'node-a');
+  assert.deepEqual(env.data.guards.map(g => [g.nodeId, g.status]), [['node-a', 'idle'], ['node-b', 'idle'], ['node-c', 'busy']]);
+  assert.deepEqual(env.warnings.map(w => w.code), ['busy.node']);
+  assert.ok(env.warnings[0].message.includes('node-c'));
+  assert.match(r.stderr, /警告\[busy\.node\]：节点 node-c 判忙（门禁退出码 1），不派发，用剩余节点重排/);
+  // 安全红线：主机名、账号、沙盒绝对路径都不进输出
+  for (const text of [r.stdout, r.stderr]) {
+    assert.ok(!text.includes(sb.base), '输出不含沙盒绝对路径');
+    assert.ok(!text.includes('controller-only'), '输出不含清单里的 host');
+    assert.ok(!text.includes('operator'), '输出不含清单里的 user');
+    assert.doesNotMatch(text, /"host"|"user"|"guard"|"password"/, '输出不含清单里的连接字段');
+  }
+});
+
+test('沙盒 plan：不跑门禁时全部启用节点参与；--overlap 与 --scene-script 给每片附上节点上的执行命令', t => {
+  const sb = makeSandbox(t);
+  const fleet = writeFleet(sb, [
+    { id: 'node-a', backend: 'OPTIX', spf: 4.55, guard: GUARD_BUSY },
+    { id: 'node-b', os: 'windows', backend: 'HIP-RT', spf: 8.57, blender: 'blender.exe' },
+  ]);
+  const r = runCli(sb, ['plan', '--from', '10', '--to', '34', '--fleet', fleet, '--overlap', '2', '--scene-script', '/srv/scene.py', '--out-dir', '/srv/out', '--json']);
+  assert.equal(r.status, 0, `${r.stderr}\n${r.stdout}`);
+  const { data } = envelopeOf(r);
+  assert.equal(data.fleetFile, 'blender-farm.json');
+  assert.equal(data.checkGuards, false);
+  assert.deepEqual(data.guards, []);
+  assert.deepEqual(data.nodes.skipped, []);
+  assert.deepEqual(data.shards.map(s => [s.nodeId, s.from, s.to, s.overlap]), [['node-a', 10, 28, 2], ['node-b', 26, 34, 0]]);
+  assertCoverage(data.shards, 10, 34);
+  assert.equal(data.shards[0].os, 'linux');
+  assert.match(data.shards[0].command, /^nice -n 15 ionice -c 3 blender --factory-startup -b --python-exit-code 1 --python \/srv\/scene\.py -- --start 10 --end 28 --out \/srv\/out$/);
+  assert.deepEqual(data.shards[0].priority, { nice: 15, ioniceClass: 3 });
+  assert.equal(data.shards[1].os, 'windows');
+  assert.ok(data.shards[1].command.startsWith('powershell -NoProfile -EncodedCommand '));
+  assert.equal(data.shards[1].priority, null);
+  const script = Buffer.from(data.shards[1].command.split(' ')[3], 'base64').toString('utf16le');
+  assert.ok(script.includes("& 'blender.exe' '--factory-startup' '-b' '--python-exit-code' '1' '--python' '/srv/scene.py' '--' '--start' '26' '--end' '34' '--out' '/srv/out'"), script);
+  assert.equal(data.estimate.perNode[0].overlapFrames, 2);
+  assert.equal(data.estimate.perNode[0].coreFrames, 16);
+  // 人读模式不打 JSON，退出 0
+  const h = runCli(sb, ['plan', '--from', '10', '--to', '34', '--fleet', fleet]);
+  assert.equal(h.status, 0, h.stderr);
+  assert.match(h.stdout, /节点清单 blender-farm\.json：2 个节点，启用 2\n/);
+  assert.match(h.stdout, /node-a\s+OPTIX\s+\[\s*10, 26\s*\)\s+16 帧/);
+  assert.match(h.stdout, /墙钟预估 72\.80 s（瓶颈 node-a；/);
+  assert.doesNotMatch(h.stdout, /^\{/);
+  assert.equal(h.stderr, '');
+  // --scene-script 没给输出目录、清单里也没写 → usage.bad-out-dir（退出 2）
+  const noOut = runCli(sb, ['plan', '--from', '0', '--to', '2', '--fleet', fleet, '--scene-script', '/srv/scene.py', '--json']);
+  assert.equal(noOut.status, 2);
+  assert.equal(envelopeOf(noOut).error.code, 'usage.bad-out-dir');
+  // 清单 defaults.outDir 可以统一给；--extra-arg 追加到 `--` 之后（以 - 开头的写成 --extra-arg=--samples）
+  const withDefault = writeFleet(sb, [{ id: 'node-a' }, { id: 'node-b', os: 'windows' }], { file: path.join(sb.base, 'out.json'), defaults: { outDir: '/srv/farm', blender: 'b' } });
+  const d = runCli(sb, ['plan', '--from', '0', '--to', '2', '--fleet', withDefault, '--scene-script', 's.py', '--extra-arg=--samples', '--extra-arg', '256', '--json']);
+  assert.equal(d.status, 0, d.stderr);
+  assert.equal(envelopeOf(d).data.shards[0].command, 'nice -n 15 ionice -c 3 b --factory-startup -b --python-exit-code 1 --python s.py -- --start 0 --end 1 --out /srv/farm --samples 256');
+});
+
+test('沙盒 plan --check-guards：全部节点忙时退出 5（busy.fleet-empty），门禁超时、起不来都按忙处理', t => {
+  const sb = makeSandbox(t);
+  writeFleet(sb, [
+    { id: 'node-a', backend: 'OPTIX', guard: GUARD_BUSY },
+    { id: 'node-b', backend: 'HIP-RT', guard: { cmd: process.execPath, args: ['-e', 'setTimeout(() => {}, 5000)'] } },
+    { id: 'node-c', backend: 'OPTIX', guard: [path.join(sb.base, 'no-such-guard')] },
+  ]);
+  const r = runCli(sb, ['plan', '--from', '0', '--to', '24', '--check-guards', '--guard-timeout', '500', '--json']);
+  assert.equal(r.status, 5, r.stderr);
+  const env = envelopeOf(r);
+  assert.equal(env.error.code, 'busy.fleet-empty');
+  assert.equal(exitCodeFor(env.error.code), 5);
+  assert.match(env.error.message, /全部 3 个启用节点都在忙/);
+  assert.deepEqual(env.data.guards.map(g => [g.nodeId, g.status, g.reason]), [['node-a', 'busy', 'guard-exit'], ['node-b', 'busy', 'guard-timeout'], ['node-c', 'error', 'guard-error']]);
+  assert.deepEqual(env.warnings.map(w => w.code), ['busy.node', 'busy.node', 'env.guard']);
+  assert.equal(env.data.shards, undefined);
+  assert.match(r.stderr, /错误\[busy\.fleet-empty\]：/);
+  // 不带 --check-guards 时门禁不跑，照常规划
+  const ok = runCli(sb, ['plan', '--from', '0', '--to', '24', '--json']);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(envelopeOf(ok).data.shards.length, 3);
+});
+
+test('沙盒 plan / validate-contract / check-seams：用法错误退出 2，错误里只写文件名', t => {
+  const sb = makeSandbox(t);
+  const code = r => { assert.equal(r.status, 2, r.stderr); return envelopeOf(r).error.code; };
+  const fleetAt = (name, nodes, defaults) => writeFleet(sb, nodes, { file: path.join(sb.base, name), defaults });
+  writeFleet(sb, [{ id: 'node-a', enabled: false }]);
+  assert.equal(code(runCli(sb, ['plan', '--from', '0', '--to', '24', '--json'])), 'usage.no-nodes');
+  assert.equal(code(runCli(sb, ['plan', '--from', '0', '--to', '24', '--fleet', fleetAt('empty.json', []), '--json'])), 'usage.bad-fleet');
+  assert.equal(code(runCli(sb, ['plan', '--from', '0', '--to', '24', '--fleet', fleetAt('dup.json', [{ id: 'a' }, { id: 'a' }]), '--json'])), 'usage.bad-fleet');
+  assert.equal(code(runCli(sb, ['plan', '--from', '0', '--to', '24', '--fleet', fleetAt('noid.json', [{ backend: 'OPTIX' }]), '--json'])), 'usage.bad-fleet');
+  assert.equal(code(runCli(sb, ['plan', '--from', '0', '--to', '24', '--fleet', fleetAt('os.json', [{ id: 'a', os: 'solaris' }]), '--json'])), 'usage.bad-fleet');
+  assert.equal(code(runCli(sb, ['plan', '--from', '24', '--to', '12', '--fleet', fleetAt('one.json', [{ id: 'a' }]), '--json'])), 'usage.bad-frames');
+  assert.equal(code(runCli(sb, ['plan', '--from', '0', '--fleet', fleetAt('one.json', [{ id: 'a' }]), '--json'])), 'usage.missing-value');
+  assert.equal(code(runCli(sb, ['plan', '--from', '0', '--to', '24', '--fleet', fleetAt('one.json', [{ id: 'a' }]), '--bogus', '--json'])), 'usage.unknown-option');
+  assert.equal(code(runCli(sb, ['plan', '--from', '0', '--to', '24', '--fleet', fleetAt('one.json', [{ id: 'a' }]), '--scene-script', 's.py', '--extra-arg', '--samples', '--json'])), 'usage.missing-value', '以 - 开头的值要写成 --extra-arg=--samples');
+  assert.equal(code(runCli(sb, ['plan', '--from', '-1', '--to', '24', '--fleet', fleetAt('one.json', [{ id: 'a' }]), '--json'])), 'usage.bad-value');
+  assert.equal(code(runCli(sb, ['plan', '--from', '0.5', '--to', '24', '--fleet', fleetAt('one.json', [{ id: 'a' }]), '--json'])), 'usage.bad-value');
+  const noFile = runCli(sb, ['plan', '--from', '0', '--to', '24', '--fleet', path.join(sb.base, 'nope.json'), '--json']);
+  assert.equal(code(noFile), 'usage.bad-fleet');
+  assert.match(noFile.stderr, /读不了节点清单 nope\.json：ENOENT/);
+  assert.equal(code(runCli(sb, ['validate-contract', '--json'])), 'usage.missing-value');
+  assert.equal(code(runCli(sb, ['check-seams', '--frames-dir', 'out', '--json'])), 'usage.missing-value');
+  assert.equal(code(runCli(sb, ['check-seams', '--evaluate', '--json'])), 'usage.missing-value');
+});
+
+test('沙盒 validate-contract --config：合格退出 0；开自适应采样 / 本地降噪 / 单层 32-bit PIZ EXR 时退出 4 并列出全部违约项', t => {
+  const sb = makeSandbox(t);
+  const good = path.join(sb.repo, 'contract-ok.json');
+  fs.writeFileSync(good, JSON.stringify({ contract: CONTRACT_OK }));
+  const g = runCli(sb, ['validate-contract', '--config', 'contract-ok.json', '--json']);
+  assert.equal(g.status, 0, g.stderr);
+  const ge = envelopeOf(g);
+  assert.equal(ge.data.config, 'contract-ok.json', '仓库内文件写仓库相对路径');
+  assert.deepEqual(ge.data.contract, CONTRACT_OK);
+  const bad = path.join(sb.base, 'contract-bad.json');
+  fs.writeFileSync(bad, JSON.stringify({ ...CONTRACT_OK, adaptiveSampling: true, localDenoise: true, exrFormat: 'OPEN_EXR', colorDepth: 32, exrCodec: 'PIZ', denoisingPasses: false }));
+  const b = runCli(sb, ['validate-contract', '--config', bad, '--json']);
+  assert.equal(b.status, 4, b.stderr);
+  const be = envelopeOf(b);
+  assert.equal(be.error.code, 'contract.cycles-heterogeneous');
+  assert.deepEqual(be.data.violations.map(v => v.field), ['adaptiveSampling', 'localDenoise', 'exrFormat', 'colorDepth', 'exrCodec', 'denoisingPasses']);
+  assert.ok(!b.stdout.includes(sb.base) && !b.stderr.includes(sb.base), '仓库外的配置文件不写绝对路径');
+  const human = runCli(sb, ['validate-contract', '--config', bad]);
+  assert.equal(human.status, 4);
+  assert.match(human.stderr, /错误\[contract\.cycles-heterogeneous\]：Cycles 异构联渲硬契约不通过（6 项）：adaptiveSampling 应为 false，收到 true；/);
+  const humanOk = runCli(sb, ['validate-contract', '--config', 'contract-ok.json']);
+  assert.equal(humanOk.status, 0);
+  assert.match(humanOk.stdout, /Cycles 异构联渲硬契约通过：.*seed=42，useAnimatedSeed=true/);
+});
+
+// ───────────────────────── check-seams ─────────────────────────
+
+/** 造 n 帧 8 位 PNG 预览：逐像素 ±2 的采样噪声；seamAt 起（另一节点渲的）整体抬 jump 级 → 可控的接缝跳变。 */
+function writePreviews(dir, { frames, seamAt, jump = 0, width = 48, height = 32, seed = 7 }) {
+  fs.mkdirSync(dir, { recursive: true });
+  const rnd = () => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+  const manifest = { schemaVersion: 1, frames: [], overlap: [] };
+  for (let f = 0; f < frames; f++) {
+    const other = seamAt !== undefined && f >= seamAt;
+    const lift = other ? jump : 0;
+    const data = new Uint8Array(width * height * 4);
+    for (let i = 0; i < width * height; i++) {
+      const n = Math.round((rnd() - 0.5) * 4);
+      data[i * 4] = 96 + n + lift; data[i * 4 + 1] = 128 + n + lift; data[i * 4 + 2] = 160 + n + lift; data[i * 4 + 3] = 255;
+    }
+    const name = `f${String(f).padStart(4, '0')}.png`;
+    fs.writeFileSync(path.join(dir, name), encodePng({ width, height, data, channels: 4 }));
+    manifest.frames.push({ frame: f, nodeId: other ? 'node-b' : 'node-a', backend: other ? 'HIP-RT' : 'OPTIX', file: `raw/f${String(f).padStart(4, '0')}.exr`, preview: `preview/${name}` });
+  }
+  return manifest;
+}
+
+test('seamBoundaries / seamMetrics / neighborBaseline / judgeSeam / evaluateSeamReport：接缝位置、指标、邻域基准与判定', () => {
+  const img = (v, w = 2, h = 2) => ({ width: w, height: h, channels: 4, data: Uint8Array.from(Array.from({ length: w * h }, () => [v, v, v, 255]).flat()) });
+  const frames = Array.from({ length: 8 }, (_, f) => ({ frame: f, nodeId: f < 4 ? 'a' : 'b', backend: f < 4 ? 'OPTIX' : 'HIP-RT' }));
+  assert.deepEqual(seamBoundaries(frames), [{ frame: 3, next: 4, left: { nodeId: 'a', backend: 'OPTIX' }, right: { nodeId: 'b', backend: 'HIP-RT' } }]);
+  assert.deepEqual(seamBoundaries(frames.map(f => ({ ...f, nodeId: 'a' }))), [{ frame: 3, next: 4, left: { nodeId: 'a', backend: 'OPTIX' }, right: { nodeId: 'a', backend: 'HIP-RT' } }], '同节点不同后端也算接缝');
+  assert.deepEqual(seamBoundaries(frames.map(f => ({ ...f, nodeId: 'a', backend: 'OPTIX' }))), [], '同一节点同一后端没有接缝');
+  assert.deepEqual(seamBoundaries([frames[3], { ...frames[4], frame: 9 }]), [], '断帧处不算接缝');
+  assert.deepEqual(seamBoundaries([{ frame: 0 }, { frame: 1, nodeId: 'b' }]), [{ frame: 0, next: 1, left: { nodeId: '', backend: 'UNKNOWN' }, right: { nodeId: 'b', backend: 'UNKNOWN' } }], '没登记的字段归一为空串 / UNKNOWN');
+  assert.deepEqual(missingFrames([{ ...frames[0] }, { ...frames[1], frame: 5 }, { ...frames[2], frame: 6 }]), [[1, 4]]);
+  assert.deepEqual(missingFrames(frames), []);
+  assert.throws(() => seamBoundaries([frames[0], frames[0]]), e => e.code === 'usage.bad-manifest');
+  assert.throws(() => sortFrames([]), e => e.code === 'usage.bad-manifest');
+  assert.throws(() => sortFrames([{ frame: 'x' }]), e => e.code === 'usage.bad-manifest');
+
+  const m = seamMetrics(img(100, 4, 4), img(110, 4, 4));
+  assert.deepEqual(m, { meanAbs: 10, p999: 10, ge15Pct: 0, le2Pct: 0, mse: 100, psnrDb: 28.131 });
+  const same = seamMetrics(img(100), img(100));
+  assert.equal(same.meanAbs, 0);
+  assert.equal(same.le2Pct, 100);
+  assert.equal(same.psnrDb, null, '完全相同时 PSNR 无定义');
+  assert.throws(() => seamMetrics(img(100, 2, 2), img(100, 3, 3)), e => e.code === 'failure.seam-size');
+  // 每像素取三通道差的平均；≥ 15 与 ≤ 2 都按这个平均数计
+  const tri = (r, g, b) => ({ width: 1, height: 1, channels: 4, data: Uint8Array.from([r, g, b, 255]) });
+  assert.equal(seamMetrics(tri(0, 0, 0), tri(30, 15, 0)).meanAbs, 15);
+  assert.equal(seamMetrics(tri(0, 0, 0), tri(30, 15, 0)).ge15Pct, 100);
+  const two = seamMetrics({ width: 2, height: 1, channels: 4, data: Uint8Array.from([0, 0, 0, 255, 0, 0, 0, 255]) }, { width: 2, height: 1, channels: 4, data: Uint8Array.from([3, 3, 3, 255, 45, 45, 45, 255]) });
+  assert.deepEqual([two.meanAbs, two.p999, two.ge15Pct, two.le2Pct, two.mse, two.psnrDb], [24, 45, 50, 0, 1017, 18.058], 'p999 取第 floor(0.999 · n) 个次序统计量');
+
+  const seam = seamBoundaries(frames)[0];
+  const metricsOf = () => ({ meanAbs: 1, ge15Pct: 0 });
+  assert.deepEqual(neighborBaseline(frames, seam, metricsOf), { neighborPairs: 6, neighborMedian: 1, ge15Baseline: 0 }, '两侧各 3 对同节点相邻帧');
+  assert.deepEqual(neighborBaseline([frames[3], frames[4]], seam, metricsOf), { neighborPairs: 0, neighborMedian: null, ge15Baseline: null }, '旁边没有同节点相邻帧');
+  assert.deepEqual(neighborBaseline(frames.slice(0, 6), seam, metricsOf), { neighborPairs: 4, neighborMedian: 1, ge15Baseline: 0 }, '右侧只有 2 对时取到 2 对');
+
+  assert.deepEqual(judgeSeam({ meanAbs: 0.992, ge15Pct: 0, neighborMedian: 1, ge15Baseline: 0 }), { seamRatio: 0.992, ge15Delta: 0, status: 'pass', ratioOnly: false });
+  assert.deepEqual(judgeSeam({ meanAbs: 9, ge15Pct: 12, neighborMedian: 1.36, ge15Baseline: 0 }), { seamRatio: 6.6176, ge15Delta: 12, status: 'fail', ratioOnly: false });
+  assert.deepEqual(judgeSeam({ meanAbs: 10, ge15Pct: 0, neighborMedian: 1, ge15Baseline: 0 }), { seamRatio: 10, ge15Delta: 0, status: 'pass', ratioOnly: true }, '只超跳变比、ge15 没超：整幅亮度偏移一类，不判闪跳');
+  assert.deepEqual(judgeSeam({ meanAbs: 2, ge15Pct: 20, neighborMedian: 1, ge15Baseline: 0 }), { seamRatio: 2, ge15Delta: 20, status: 'pass', ratioOnly: false }, '只超 ge15、跳变比没超');
+  assert.deepEqual(judgeSeam({ meanAbs: 3, ge15Pct: 20, neighborMedian: 0, ge15Baseline: 0 }), { seamRatio: null, ge15Delta: 20, status: 'inconclusive', ratioOnly: false }, '基准为 0 算不出跳变比');
+  assert.equal(judgeSeam({ meanAbs: 3, ge15Pct: 20, neighborMedian: null, ge15Baseline: null }).status, 'inconclusive');
+  assert.equal(judgeSeam({ meanAbs: 2.5, ge15Pct: 0.5, neighborMedian: 1, ge15Baseline: 0 }).status, 'pass', '等于阈值不算超');
+  assert.equal(judgeSeam({ meanAbs: 3, ge15Pct: 20, neighborMedian: 1, ge15Baseline: 0 }, { maxSeamRatio: 2, maxGe15Delta: 0.5 }).status, 'fail', '阈值可调');
+
+  const rep = { seams: [{ status: 'pass' }, { status: 'fail' }, { meanAbs: 9, ge15Pct: 12, neighborMedian: 1.36, ge15Baseline: 0 }, { status: 'inconclusive' }] };
+  const v = evaluateSeamReport(rep);
+  assert.deepEqual([v.ok, v.checked, v.failures.length, v.inconclusive.length, v.thresholds], [false, 4, 2, 1, { maxSeamRatio: 2.5, maxGe15Delta: 0.5 }], '没写 status 的按指标现算');
+  assert.equal(evaluateSeamReport({ seams: [] }).ok, true, '整段同一节点没有接缝也算通过');
+  const raw = { thresholds: { maxSeamRatio: 1, maxGe15Delta: 1 }, seams: [{ meanAbs: 9, ge15Pct: 12, neighborMedian: 1.36, ge15Baseline: 0 }] };
+  assert.equal(evaluateSeamReport(raw).ok, false, '阈值优先用报告里记的');
+  assert.equal(evaluateSeamReport(raw, { maxSeamRatio: 100, maxGe15Delta: 100 }).ok, true, '参数给的阈值优先');
+  assert.throws(() => evaluateSeamReport({}), e => e.code === 'usage.bad-seam-report');
+});
+
+test('沙盒 check-seams（纯 Node）：读 PNG 预览核验接缝，报告写仓库相对路径；闪跳退出 4、缺帧退出 4、缺预览退出 3', t => {
+  const sb = makeSandbox(t);
+  const farm = path.join(sb.repo, 'films', 'demo', 'out', 'farm');
+  const clean = writePreviews(path.join(farm, 'preview'), { frames: 24, seamAt: 16 });
+  fs.writeFileSync(path.join(farm, 'manifest.json'), JSON.stringify(clean));
+  const r = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/farm', '--manifest', 'films/demo/out/farm/manifest.json', '--json']);
+  assert.equal(r.status, 0, `${r.stderr}\n${r.stdout}`);
+  const env = envelopeOf(r);
+  assert.equal(env.data.ok, true);
+  assert.equal(env.data.source, 'node');
+  assert.equal(env.outputs[0].path, 'films/demo/out/farm/seam-report.json', '产物写仓库相对路径');
+  assert.equal(env.outputs[0].kind, 'seam-report');
+  assert.equal(env.data.report, 'films/demo/out/farm/seam-report.json');
+  assert.equal(env.data.seams.length, 1);
+  const s = env.data.seams[0];
+  assert.deepEqual([s.frame, s.next, s.left.nodeId, s.right.backend], [15, 16, 'node-a', 'HIP-RT']);
+  assert.equal(s.status, 'pass');
+  assert.ok(Math.abs(s.seamRatio - 1) < 0.1, `同级噪声的接缝跳变比应接近 1，收到 ${s.seamRatio}`);
+  assert.equal(s.ge15Delta, 0);
+  assert.equal(s.neighborPairs, 8);
+  assert.deepEqual(env.data.summary, { frames: 24, seams: 1, seamsFailed: 0, seamsInconclusive: 0, missingFrames: 0, errors: 0 });
+  assert.equal(env.warnings.length, 0);
+  assert.ok(!r.stdout.includes(sb.base) && !r.stderr.includes(sb.base), '不写本机绝对路径');
+  const report = JSON.parse(fs.readFileSync(path.join(farm, 'seam-report.json'), 'utf8'));
+  assert.equal(report.ok, true);
+  assert.deepEqual(report.thresholds, { maxSeamRatio: 2.5, maxGe15Delta: 0.5 });
+
+  // 闪跳：第二台机器渲的帧整体亮 24 级
+  const flicker = path.join(sb.repo, 'films', 'demo', 'out', 'flicker');
+  fs.writeFileSync(path.join(flicker, 'manifest.json'), JSON.stringify(writePreviews(path.join(flicker, 'preview'), { frames: 24, seamAt: 16, jump: 24 })));
+  const f = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/flicker', '--manifest', 'films/demo/out/flicker/manifest.json', '--json']);
+  assert.equal(f.status, 4, f.stderr);
+  const fe = envelopeOf(f);
+  assert.equal(fe.error.code, 'contract.seam-flicker');
+  assert.equal(fe.data.ok, false);
+  assert.equal(fe.data.seams[0].status, 'fail');
+  assert.ok(fe.data.seams[0].seamRatio > 2.5 && fe.data.seams[0].ge15Delta > 0.5);
+  assert.match(fe.error.message, /跨端接缝闪跳 1 处：f15→f16（node-a\/OPTIX → node-b\/HIP-RT，跳变比 [\d.]+）/);
+  assert.equal(fe.outputs[0].path, 'films/demo/out/flicker/seam-report.json', '不通过时报告照写，便于人看');
+  assert.match(f.stderr, /错误\[contract\.seam-flicker\]：/);
+  // 阈值放宽到 100 / 100 就通过（报告另存，不覆盖默认那份）
+  const lenient = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/flicker', '--manifest', 'films/demo/out/flicker/manifest.json', '--report', 'films/demo/out/flicker/lenient.json', '--max-seam-ratio', '100', '--max-ge15-delta', '100', '--json']);
+  assert.equal(lenient.status, 0, lenient.stderr);
+  const le = envelopeOf(lenient);
+  assert.equal(le.data.seams[0].status, 'pass');
+  assert.equal(le.outputs[0].path, 'films/demo/out/flicker/lenient.json');
+
+  // 缺帧：清单少了第 5 帧
+  const gap = path.join(sb.repo, 'films', 'demo', 'out', 'gap');
+  const gm = writePreviews(path.join(gap, 'preview'), { frames: 12, seamAt: 16 });
+  gm.frames = gm.frames.filter(x => x.frame !== 5);
+  fs.writeFileSync(path.join(gap, 'manifest.json'), JSON.stringify(gm));
+  const g = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/gap', '--manifest', 'films/demo/out/gap/manifest.json', '--json']);
+  assert.equal(g.status, 4);
+  const gev = envelopeOf(g);
+  assert.equal(gev.error.code, 'contract.frames-missing');
+  assert.deepEqual(gev.data.missingFrames, [[5, 5]]);
+  assert.match(gev.error.message, /缺帧 f5/);
+
+  // 缺预览：纯 Node 路径报 env.preview-missing（退出 3），提示改用 --blender，不写报告
+  const rawDir = path.join(sb.repo, 'films', 'demo', 'out', 'raw');
+  fs.mkdirSync(rawDir, { recursive: true });
+  fs.writeFileSync(path.join(rawDir, 'manifest.json'), JSON.stringify({ frames: [{ frame: 0, nodeId: 'a', file: 'a.exr' }, { frame: 1, nodeId: 'b', file: 'b.exr' }] }));
+  const np = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/raw', '--manifest', 'films/demo/out/raw/manifest.json', '--json']);
+  assert.equal(np.status, 3);
+  const npe = envelopeOf(np);
+  assert.equal(npe.error.code, 'env.preview-missing');
+  assert.ok(npe.error.hint.includes('--blender'));
+  assert.equal(fs.existsSync(path.join(rawDir, 'seam-report.json')), false, '失败时不写报告');
+  const repeated = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/raw', '--manifest', 'films/demo/out/raw/manifest.json', '--frames-dir', 'x', '--json']);
+  assert.equal(repeated.status, 2);
+  assert.equal(envelopeOf(repeated).error.code, 'usage.repeated-option');
+
+  // --evaluate：只评判已有报告
+  const ev = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/flicker', '--report', 'films/demo/out/flicker/seam-report.json', '--evaluate', '--json']);
+  assert.equal(ev.status, 4);
+  const eve = envelopeOf(ev);
+  assert.equal(eve.error.code, 'contract.seam-flicker');
+  assert.equal(eve.data.source, 'evaluated');
+  const evOk = runCli(sb, ['check-seams', '--frames-dir', 'films/demo/out/farm', '--evaluate']);
+  assert.equal(evOk.status, 0, evOk.stderr);
+  assert.match(evOk.stdout, /跨端接缝核验（评判已有报告）：24 帧，接缝 1 处，闪跳 0 处/);
+});
+
+test('沙盒 check-seams --blender <桩>：按 Blender 的参数约定起 oidn_denoise.py，成功后报告换名落盘；桩挂掉时不拿旧报告充数', { skip: STUB_SKIP }, t => {
+  const sb = makeSandbox(t);
+  const farm = path.join(sb.repo, 'films', 'demo', 'out', 'farm');
+  fs.mkdirSync(farm, { recursive: true });
+  fs.writeFileSync(path.join(farm, 'manifest.json'), JSON.stringify({ schemaVersion: 1, frames: [{ frame: 0, nodeId: 'a', backend: 'OPTIX', file: 'raw/f0000.exr' }, { frame: 1, nodeId: 'b', backend: 'HIP-RT', file: 'raw/f0001.exr' }] }));
+  // 桩 Blender：核对参数约定（-b --factory-startup --python-exit-code 1 --python oidn_denoise.py -- …），按 --seam-report 写报告，退出码由 STUB_EXIT 决定
+  const stub = path.join(sb.base, 'blender-stub');
+  fs.writeFileSync(stub, `#!${process.execPath}
+const fs = require('node:fs');
+const argv = process.argv.slice(2);
+const i = argv.indexOf('--');
+const after = argv.slice(i + 1);
+const opt = k => after[after.indexOf(k) + 1];
+const python = argv[argv.indexOf('--python') + 1];
+const ok = argv[0] === '-b' && argv[1] === '--factory-startup' && argv[2] === '--python-exit-code' && argv[3] === '1' && python.endsWith('oidn_denoise.py') && i === 6;
+fs.writeFileSync(process.env.STUB_CAPTURE, JSON.stringify({ ok, after, python }));
+if (process.env.STUB_SLEEP_MS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.STUB_SLEEP_MS));
+if (process.env.STUB_EXIT !== '0') { process.stderr.write('stub blender: boom\\n'); process.exit(Number(process.env.STUB_EXIT)); }
+const report = { schemaVersion: 1, ok: true, thresholds: { maxSeamRatio: Number(opt('--max-seam-ratio')), maxGe15Delta: Number(opt('--max-ge15-delta')) },
+  summary: { frames: 2, denoised: 2, seams: 1, seamsFailed: 0, errors: 0 }, errors: [], denoised: [{ frame: 0, exr: 'denoised/f0000.exr', png: 'denoised/f0000.png' }, { frame: 1, exr: 'denoised/f0001.exr', png: 'denoised/f0001.png' }],
+  seams: [{ frame: 0, next: 1, left: { nodeId: 'a', backend: 'OPTIX' }, right: { nodeId: 'b', backend: 'HIP-RT' }, meanAbs: 0.15, p999: 1, ge15Pct: 0, le2Pct: 99.95, psnrDb: 62.1, neighborMedian: 0.15, ge15Baseline: 0, seamRatio: 0.992, ge15Delta: 0, status: 'pass' }], overlap: [] };
+fs.writeFileSync(opt('--seam-report'), JSON.stringify(report, null, 2) + '\\n');
+process.stdout.write(JSON.stringify(report) + '\\n');
+process.exit(0);
+`, { mode: 0o755 });
+  const args = ['check-seams', '--frames-dir', 'films/demo/out/farm', '--manifest', 'films/demo/out/farm/manifest.json', '--blender', stub];
+  const capture = path.join(sb.base, 'capture.json');
+  const r = runCli(sb, [...args, '--exposure', '-0.5', '--max-seam-ratio', '3', '--json'], { env: { STUB_EXIT: '0', STUB_CAPTURE: capture } });
+  assert.equal(r.status, 0, `${r.stderr}\n${r.stdout}`);
+  const env = envelopeOf(r);
+  assert.equal(env.data.source, 'blender');
+  assert.equal(env.data.blenderExitCode, 0);
+  assert.equal(env.data.summary.denoised, 2);
+  assert.equal(env.outputs[0].path, 'films/demo/out/farm/seam-report.json');
+  assert.equal(env.data.thresholds.maxSeamRatio, 3);
+  const cap = JSON.parse(fs.readFileSync(capture, 'utf8'));
+  assert.equal(cap.ok, true, `传给 Blender 的参数约定不对：${JSON.stringify(cap)}`);
+  assert.ok(cap.python.endsWith(path.join('tools', 'blender-farm', 'oidn_denoise.py')));
+  assert.deepEqual(cap.after.filter(a => a.startsWith('--')), ['--manifest', '--out-dir', '--seam-report', '--view-transform', '--look', '--exposure', '--max-seam-ratio', '--max-ge15-delta']);
+  assert.equal(cap.after[cap.after.indexOf('--out-dir') + 1], farm, '--out-dir 是回收目录');
+  assert.equal(cap.after[cap.after.indexOf('--manifest') + 1], path.join(farm, 'manifest.json'));
+  assert.equal(cap.after[cap.after.indexOf('--view-transform') + 1], 'AgX');
+  assert.equal(cap.after[cap.after.indexOf('--exposure') + 1], '-0.5');
+  assert.ok(cap.after[cap.after.indexOf('--seam-report') + 1].endsWith('.tmp'), '先写临时文件');
+  assert.equal(fs.readdirSync(farm).some(f => f.endsWith('.tmp')), false, '成功后临时报告换名，不留 .tmp');
+  const onDisk = JSON.parse(fs.readFileSync(path.join(farm, 'seam-report.json'), 'utf8'));
+  assert.equal(onDisk.source, 'blender');
+  assert.equal(onDisk.ok, true);
+
+  // 桩以 1 退出、没写报告：退出 1（failure.denoise），上一次的报告原样保留、不被当成这次的结果
+  const stale = fs.readFileSync(path.join(farm, 'seam-report.json'), 'utf8');
+  const crash = runCli(sb, [...args, '--json'], { env: { STUB_EXIT: '1', STUB_CAPTURE: capture } });
+  assert.equal(crash.status, 1, crash.stderr);
+  const ce = envelopeOf(crash);
+  assert.equal(ce.error.code, 'failure.denoise');
+  assert.equal(ce.data.exitCode, 1);
+  assert.equal(ce.outputs.length, 0);
+  assert.equal(fs.readFileSync(path.join(farm, 'seam-report.json'), 'utf8'), stale, '旧报告不动');
+  assert.equal(fs.readdirSync(farm).some(f => f.endsWith('.tmp')), false);
+  // 脚本判定缺输入（退出 3）→ env.blender-input（退出 3）
+  const input = runCli(sb, [...args, '--json'], { env: { STUB_EXIT: '3', STUB_CAPTURE: capture } });
+  assert.equal(input.status, 3);
+  assert.equal(envelopeOf(input).error.code, 'env.blender-input');
+  // 超时 → timeout.denoise（退出 124）
+  const slow = runCli(sb, [...args, '--timeout', '300', '--json'], { env: { STUB_EXIT: '0', STUB_CAPTURE: capture, STUB_SLEEP_MS: '20000' } });
+  assert.equal(slow.status, 124, slow.stderr);
+  assert.equal(envelopeOf(slow).error.code, 'timeout.denoise');
+  assert.equal(fs.readdirSync(farm).some(f => f.endsWith('.tmp')), false, '超时的临时报告清掉');
+  // 找不到 Blender：退出 3（env.blender-missing）；BEIMING_BLENDER 也能指定
+  const noBlender = args.slice(0, -2);
+  const missing = runCli(sb, [...noBlender, '--blender', path.join(sb.base, 'no-blender'), '--json']);
+  assert.equal(missing.status, 3);
+  assert.equal(envelopeOf(missing).error.code, 'env.blender-missing');
+  const viaEnv = runCli(sb, [...noBlender, '--json'], { env: { BEIMING_BLENDER: stub, STUB_EXIT: '0', STUB_CAPTURE: capture } });
+  assert.equal(viaEnv.status, 0, viaEnv.stderr);
+  assert.equal(envelopeOf(viaEnv).data.source, 'blender');
+  assert.equal(resolveBlender('/explicit/blender', {}), path.resolve('/explicit/blender'));
+  assert.equal(resolveBlender(null, { BEIMING_BLENDER: '/env/blender' }), '/env/blender');
+  assert.equal(resolveBlender('no-such-blender', { PATH: '' }), 'no-such-blender', 'PATH 里找不到时原样返回，交给起进程那一步报错');
+});
+
+test('沙盒 cli.mjs：--help 无副作用退出 0；子命令拼错给出建议；选项写在子命令前面给出正确写法', t => {
+  const sb = makeSandbox(t);
+  const h = runCli(sb, ['--help']);
+  assert.equal(h.status, 0, h.stderr);
+  assert.match(h.stdout, /^blender-farm：路径 D 跨机异构 Blender 5\.2\.3 Cycles 联渲编排器/);
+  assert.match(h.stdout, /plan --from <起> --to <止> --fleet <fleet\.json>/);
+  assert.match(h.stdout, /validate-contract --config <contract\.json>/);
+  assert.match(h.stdout, /check-seams --frames-dir <目录> --manifest <清单\.json>/);
+  assert.match(h.stdout, /5 全部节点都在忙（busy\.fleet-empty）/);
+  const ph = runCli(sb, ['plan', '--help']);
+  assert.equal(ph.status, 0);
+  assert.match(ph.stdout, /--check-guards/);
+  assert.match(ph.stdout, /--extra-arg/);
+  assert.equal(fs.existsSync(path.join(sb.xdgDir, 'beiming', 'blender-farm.json')), false, '--help 不写任何文件');
+  const typo = runCli(sb, ['plann', '--from', '0']);
+  assert.equal(typo.status, 2);
+  assert.match(typo.stderr, /不认识的子命令「plann」/);
+  assert.match(typo.stderr, /是不是想写 plan/);
+  const bare = runCli(sb, ['--json']);
+  assert.equal(bare.status, 2);
+  assert.equal(envelopeOf(bare).error.code, 'usage.missing-argument');
+  const before = runCli(sb, ['--json', 'plan']);
+  assert.equal(before.status, 2);
+  assert.match(before.stderr, /选项要写在子命令之后/);
+  assert.equal(envelopeOf(before).error.code, 'usage.options-before-subcommand');
+});
+
+// ───────────────────────── oidn_denoise.py ─────────────────────────
+
+const py = await resolvePython({});
+const PY_SKIP = py.ok ? false : `没有可用的 Python：${py.error}`;
+// -B：不往仓库里写 __pycache__
+const runPy = args => spawnSync(py.cmd, [...py.args, '-B', ...args], { cwd: ROOT, env: pythonEnv(process.env), encoding: 'utf8', timeout: 120_000 });
+
+test('oidn_denoise.py：语法通过（compile），不在 Blender 里运行时退出 3 并提示改用 check-seams', { skip: PY_SKIP }, () => {
+  const r = runPy(['-c', 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec"); print("syntax ok")', 'tools/blender-farm/oidn_denoise.py']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /syntax ok/);
+  const direct = runPy(['tools/blender-farm/oidn_denoise.py', '--manifest', 'tools/blender-farm/README.md', '--out-dir', 'out']);
+  assert.equal(direct.status, 3, `${direct.stdout}\n${direct.stderr}`);
+  assert.match(direct.stderr, /要在 Blender 里运行/);
+  assert.match(direct.stderr, /cli\.mjs check-seams/);
+  assert.equal(fs.existsSync(path.join(ROOT, 'tools/blender-farm/__pycache__')), false, '不留字节码缓存');
+});
+
+test('oidn_denoise.py：numpy 指标、接缝位置、邻域基准与判定和 plan.mjs 同一口径', { skip: PY_SKIP }, t => {
+  // 同一组数据两边各算一遍：Python 用固定种子的 numpy 生成 A 与 B = clip(A + U(−30, 30))，以 base64 交给 Node，
+  // 各档差值都有样本，六项指标逐一比对
+  const H = 12, W = 20;
+  const frames = [0, 1, 3, 4, 5, 6, 7, 8, 12].map(f => ({ frame: f, nodeId: f < 4 ? 'a' : 'b', backend: f < 4 ? 'OPTIX' : 'HIP-RT' }));
+  const cases = [[0.992, 0, 1, 0], [9, 12, 1.36, 0], [10, 0, 1, 0], [3, 20, null, null]];
+  const code = `
+import base64, importlib.util, json, sys
+import numpy as np
+spec = importlib.util.spec_from_file_location("oidn", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+rng = np.random.default_rng(20261203)
+A = rng.integers(0, 256, size=(${H}, ${W}, 3), dtype=np.uint8)
+B = np.clip(A.astype(np.int16) + rng.integers(-30, 31, size=A.shape), 0, 255).astype(np.uint8)
+frames = json.loads(sys.argv[2])
+seams = m.seam_boundaries(frames)
+cases = [{"meanAbs": a, "ge15Pct": g, "neighborMedian": n, "ge15Baseline": b} for a, g, n, b in json.loads(sys.argv[3])]
+print(json.dumps({"ab": base64.b64encode(np.stack([A, B]).tobytes()).decode(), "metrics": m.seam_metrics(A, B), "same": m.seam_metrics(A, A),
+  "seams": seams, "missing": m.missing_frames(frames),
+  "base": m.neighbor_baseline(frames, seams[0], lambda p, q: {"meanAbs": 2.0, "ge15Pct": 1.0}),
+  "judge": [m.judge_seam(dict(v), {"maxSeamRatio": 2.5, "maxGe15Delta": 0.5}) for v in cases],
+  "unnamed": m.seam_boundaries([{"frame": 0, "nodeId": "a"}, {"frame": 1, "nodeId": "b"}])}))
+`;
+  const r = runPy(['-c', code, path.join(ROOT, 'tools/blender-farm/oidn_denoise.py'), JSON.stringify(frames), JSON.stringify(cases)]);
+  if (r.status !== 0 && /No module named ['"]numpy['"]/.test(r.stderr)) { t.skip('这个 Python 没装 numpy'); return; }
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout.trim().split('\n').at(-1));
+  const n = H * W * 3, bytes = Buffer.from(out.ab, 'base64');
+  const A = new Uint8Array(bytes.buffer, bytes.byteOffset, n), B = new Uint8Array(bytes.buffer, bytes.byteOffset + n, n);
+  const js = seamMetrics({ width: W, height: H, channels: 3, data: A }, { width: W, height: H, channels: 3, data: B });
+  for (const k of ['meanAbs', 'p999', 'ge15Pct', 'le2Pct', 'mse', 'psnrDb']) assert.ok(Math.abs(js[k] - out.metrics[k]) < 1e-3, `${k}: Node ${js[k]} vs Python ${out.metrics[k]}`);
+  assert.ok(js.meanAbs > 0.5 && js.ge15Pct > 0 && js.ge15Pct < 100 && js.le2Pct > 0, `这组数据各档都有样本：${JSON.stringify(js)}`);
+  assert.equal(out.same.psnrDb, null);
+  assert.equal(out.same.le2Pct, 100);
+  assert.equal(out.same.meanAbs, 0);
+  const pick = s => [s.frame, s.next, s.left.nodeId, s.left.backend, s.right.nodeId, s.right.backend];
+  assert.deepEqual(out.seams.map(pick), [[3, 4, 'a', 'OPTIX', 'b', 'HIP-RT']]);
+  assert.deepEqual(seamBoundaries(frames).map(pick), out.seams.map(pick));
+  assert.deepEqual(out.missing, [[2, 2], [9, 11]]);
+  assert.deepEqual(missingFrames(frames), [[2, 2], [9, 11]]);
+  assert.deepEqual(out.base, { neighborPairs: 4, neighborMedian: 2.0, ge15Baseline: 1.0 });
+  assert.deepEqual(neighborBaseline(sortFrames(frames), seamBoundaries(frames)[0], () => ({ meanAbs: 2, ge15Pct: 1 })), { neighborPairs: 4, neighborMedian: 2, ge15Baseline: 1 });
+  const verdict = s => [s.seamRatio, s.ge15Delta, s.status, s.ratioOnly];
+  assert.deepEqual(out.judge.map(verdict), [[0.992, 0, 'pass', false], [6.6176, 12, 'fail', false], [10, 0, 'pass', true], [null, null, 'inconclusive', false]]);
+  const [meanAbs, ge15Pct, neighborMedian, ge15Baseline] = cases[1];
+  assert.deepEqual(judgeSeam({ meanAbs, ge15Pct, neighborMedian, ge15Baseline }), { seamRatio: out.judge[1].seamRatio, ge15Delta: 12, status: 'fail', ratioOnly: false });
+  assert.deepEqual(out.unnamed.map(pick), [[0, 1, 'a', 'UNKNOWN', 'b', 'UNKNOWN']]);
+  assert.deepEqual(seamBoundaries([{ frame: 0, nodeId: 'a' }, { frame: 1, nodeId: 'b' }]).map(pick), out.unnamed.map(pick));
+  assert.equal(fs.existsSync(path.join(ROOT, 'tools/blender-farm/__pycache__')), false, '不留字节码缓存');
+});
