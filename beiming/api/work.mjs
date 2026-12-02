@@ -11,6 +11,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeF
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { loadQueue, openShotCache } from '../jobs/index.mjs';
+import { DEFAULT_STOP_TIMEOUT_MS } from '../host/page/host.mjs';
 import { renderingOf } from '../kernel/eval/index.mjs';
 import { NOT_YET, WALL_MAX, admitBudget } from '../sources/core/source.mjs';
 import { audioLoudness, blackFreezeDup, buildContactSheet, buildCutStrips, cutScene, cutYdif, deliverSpec, pngSize, query, videoAliasEdge, videoNoiseResidual } from '../observe/index.mjs';
@@ -186,13 +187,28 @@ export async function pickView(lock, shots, { chain, lut: lutOf }) {
 
 /**
  * 建这台服务器的重动词。store 是数据目录，library 是卡库，reviewer 是审片适配器（可以是 null），scheduler 不给就用 jobs 的默认调度器。
- * 交回 { submit, view, wait, cancel, cancelAll, observeQuery, observeSheet, observeMetrics, review }。
+ * 交回 { submit, submitDelegate, view, wait, cancel, cancelAll, usageSummary, observeQuery, observeSheet, observeMetrics, review }。
  */
-export function createWork({ store, library, reviewer, scheduler }) {
+export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS }) {
   const queues = new Map();
   const running = new Map();
   const progress = new Map();
   const waiters = new Set();
+  const activeReviews = new Set();
+  const sessionUsage = [];
+  const stopLimit = Number.isFinite(stopTimeoutMs) && stopTimeoutMs > 0 ? stopTimeoutMs : DEFAULT_STOP_TIMEOUT_MS;
+  let shutdownDeadline = null;
+  let shutdownIncomplete = false;
+  let shutdownGap = null;
+  const effectiveStopMs = () => (shutdownDeadline !== null
+    ? Math.max(1, Math.min(stopLimit, shutdownDeadline - monotonicMs()))
+    : stopLimit);
+  const writeOutcomeAtomic = (dir, outcome) => {
+    const target = join(dir, 'outcome.json');
+    const tmp = `${target}.${process.pid}-${randomUUID().slice(0, 8)}.tmp`;
+    writeFileSync(tmp, jsonText(outcome));
+    renameSync(tmp, target);
+  };
   // 产物引用每次从合同里 artifacts 那一行的路径模板推出：改合同路径，签发的引用跟着变。
   const url = (id, rel) => artifactUrl(ROUTES, id, rel);
   const deliverDir = (id) => join(store.filmDir(id), 'deliver');
@@ -380,10 +396,17 @@ export function createWork({ store, library, reviewer, scheduler }) {
     rmSync(dir, { recursive: true, force: true });
     mkdirSync(dir, { recursive: true });
     // frames 只数真调了帧源的帧，cachedFrames 数缓存命中的帧
-    const acc = { gpuSeconds: 0, frames: 0, cachedFrames: 0, tokens: 0, start: monotonicMs() };
+    const acc = { gpuSeconds: 0, frames: 0, cachedFrames: 0, tokens: 0, start: monotonicMs(), costGap: null };
     progress.set(job.id, acc);
-    const pool = sourcePool({ library: typeof library === 'function' ? library() : library, workspace: snapshot.dir, blenderBin: blenderInfo()?.bin, budget: job.payload.budget });
-    let outcome, crash;
+    const pool = sourcePool({
+      library: typeof library === 'function' ? library() : library,
+      workspace: snapshot.dir,
+      blenderBin: blenderInfo()?.bin,
+      budget: job.payload.budget,
+      signal,
+      stopTimeoutMs: stopLimit,
+    });
+    let outcome, crash, cleanup;
     try {
       const film = JSON.parse(readFileSync(join(snapshot.dir, 'film.json'), 'utf8'));
       const lockFile = join(snapshot.dir, 'film.lock');
@@ -437,19 +460,61 @@ export function createWork({ store, library, reviewer, scheduler }) {
         next,
       };
     } finally {
-      await pool.stop();
+      cleanup = await pool.stop({ timeoutMs: effectiveStopMs() });
+      if (!cleanup.complete) {
+        acc.costGap ??= cleanup.timedOut ? 'cleanup-timeout' : 'cleanup-failed';
+      }
     }
     const wallMs = Math.round(monotonicMs() - acc.start);
-    if (signal.aborted) outcome = { ok: true, data: { canceled: true } };
-    outcome.cost = { tokens: acc.tokens, gpuSeconds: r3(acc.gpuSeconds), wallMs };
+    const gpuSeconds = r3(acc.gpuSeconds);
+    const usageComplete = Boolean(cleanup.complete && !acc.costGap);
+    const costGap = acc.costGap;
+    const status = signal.aborted ? (signal.reason === 'preempted' ? 'stopped' : 'canceled') : crash ? 'failed' : 'succeeded';
+    if (signal.aborted) {
+      outcome = { ok: true, data: { canceled: true, ...(!usageComplete ? { usageComplete: false, costGap } : {}) } };
+    } else if (!usageComplete) {
+      outcome.data = { ...(outcome.data ?? {}), usageComplete: false, costGap };
+    }
+    outcome.cost = { tokens: acc.tokens, gpuSeconds, wallMs };
+    if (!usageComplete) {
+      outcome.usageComplete = false;
+      outcome.costGap = costGap;
+    }
     outcome.frames = acc.frames;
     outcome.cachedFrames = acc.cachedFrames;
     outcome.sourceRenders = pool.renders;
-    writeFileSync(join(dir, 'outcome.json'), jsonText(outcome));
-    store.ledger(id, { step: `job.${name}`, job: job.id, rev, status: signal.aborted ? (signal.reason === 'preempted' ? 'stopped' : 'canceled') : crash ? 'failed' : 'succeeded', ok: !signal.aborted && outcome.ok, wallMs, gpuSeconds: r3(acc.gpuSeconds), tokens: 0, modelTokens: acc.tokens, frames: acc.frames, renderedFrames: acc.frames, cachedFrames: acc.cachedFrames, sourceRenders: pool.renders });
+    writeOutcomeAtomic(dir, outcome);
+    store.ledger(id, {
+      step: `job.${name}`, job: job.id, rev, status, ok: !signal.aborted && outcome.ok, wallMs, gpuSeconds,
+      tokens: 0, modelTokens: acc.tokens, frames: acc.frames, renderedFrames: acc.frames, cachedFrames: acc.cachedFrames, sourceRenders: pool.renders,
+      ...(!usageComplete ? { usageComplete: false, costGap } : {}),
+    });
+    sessionUsage.push({
+      film: id,
+      job: job.id,
+      step: `job.${name}`,
+      status: usageComplete ? 'final' : 'gap',
+      ...(usageComplete
+        ? { gpuSeconds, renderedFrames: acc.frames }
+        : { gap: costGap, verified: { gpuSeconds, renderedFrames: acc.frames } }),
+    });
     progress.delete(job.id);
-    if (crash && !signal.aborted) throw new Error(outcome.message);
-    return { ok: outcome.ok };
+    if (!usageComplete) {
+      const costPending = {
+        recover: { reason: costGap, job: job.id, step: `job.${name}` },
+        received: { gpuSeconds, renderedFrames: acc.frames },
+      };
+      if (crash || signal.aborted) {
+        throw Object.assign(
+          new Error(crash && !signal.aborted ? outcome.message : `清理未完成（${costGap}）`),
+          { costPending, cleanup: 'incomplete' },
+        );
+      }
+      return { ok: outcome.ok, costPending };
+    }
+    const settledCost = { gpuSeconds, renderedFrames: acc.frames };
+    if (crash && !signal.aborted) throw Object.assign(new Error(outcome.message), { cost: settledCost });
+    return { ok: outcome.ok, cost: settledCost };
   };
 
   const shotsOf = (film, plan) => plan.map((p) => ({ shot: film.shots.find((s) => s.id === p.shot), frames: p.frames }));
@@ -460,6 +525,10 @@ export function createWork({ store, library, reviewer, scheduler }) {
     const { records, gpuSeconds, versions, ...cache } = await renderPlan({ film, lock, filmDir: snapshot.dir, tier, plan: shotsOf(film, plan), outDir: join(dir, sub), pool, signal, lutPath, viewChain,
       cache: shotCache(id),
       onFrame(seconds) { acc.gpuSeconds += seconds; acc.frames++; },
+      onInFlightGpu(seconds, info) {
+        if (info?.unmetered) acc.costGap ??= info.unmetered;
+        else acc.gpuSeconds += seconds;
+      },
     });
     acc.cachedFrames += cache.cachedFrames;
     mergeFrames(id, tier, rev, records);
@@ -508,7 +577,12 @@ export function createWork({ store, library, reviewer, scheduler }) {
       const gateShots = film.shots.filter((s) => !shots?.length || shots.includes(s.id));
       const l2 = await step('l2', async () => {
         // 只给 cache：每个镜头都真跑、不读也不记过门记录；没过的镜头（纯函数门或包围盒）把缓存里终渲档和这一档这一版的帧和记录作废
-        const res = await layerL2({ film, lock, filmDir: snapshot.dir, shots: gateShots, records, pool, scratch: join(intermediateDir, 'l2'), signal, onGpu(seconds) { acc.gpuSeconds += seconds; }, cache: shotCache(id), tier });
+        const res = await layerL2({
+          film, lock, filmDir: snapshot.dir, shots: gateShots, records, pool, scratch: join(intermediateDir, 'l2'), signal,
+          onGpu(seconds) { acc.gpuSeconds += seconds; },
+          onInFlightGpu(_seconds, info) { if (info?.unmetered) acc.costGap ??= info.unmetered; },
+          cache: shotCache(id), tier,
+        });
         return res;
       });
       const done = delivered(id);
@@ -554,8 +628,12 @@ export function createWork({ store, library, reviewer, scheduler }) {
       const l1 = layerL1(film, snapshot.dir, rev, meta.question);
       // 这一轮全部命中、这一版又过过门的镜头照缓存里的记录用，不起帧源；单独的核验作业（上面的 verify）每次真跑
       const l2 = await step('l2', async () => {
-        const res = await layerL2({ film, lock, filmDir: snapshot.dir, shots: film.shots, records, pool, scratch: join(intermediateDir, 'l2'), signal, onGpu(seconds) { acc.gpuSeconds += seconds; },
-          cache: shotCache(id), versions });
+        const res = await layerL2({
+          film, lock, filmDir: snapshot.dir, shots: film.shots, records, pool, scratch: join(intermediateDir, 'l2'), signal,
+          onGpu(seconds) { acc.gpuSeconds += seconds; },
+          onInFlightGpu(_seconds, info) { if (info?.unmetered) acc.costGap ??= info.unmetered; },
+          cache: shotCache(id), versions,
+        });
         return res;
       });
       const l3 = await step('l3', async () => layerL3({
@@ -835,10 +913,128 @@ export function createWork({ store, library, reviewer, scheduler }) {
     return q.getJob(jobId).status;
   }
 
-  /** 关服务时：放掉所有在等的长轮询，取消还在跑的作业 */
-  async function cancelAll() {
+  /** 关服务时：放掉所有在等的长轮询，按单调时钟上限取消还在跑的作业与审片补渲，并关闭队列轮询器 */
+  async function cancelAll({ timeoutMs = stopLimit } = {}) {
     for (const stop of [...waiters]) stop();
-    await Promise.all([...running.keys()].map((jobId) => cancel(store.filmOfJob(jobId), jobId)));
+    const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : stopLimit;
+    const deadline = monotonicMs() + limit;
+    shutdownDeadline = shutdownDeadline === null ? deadline : Math.min(shutdownDeadline, deadline);
+    for (const r of activeReviews) {
+      try { r.controller.abort('canceled'); } catch {}
+    }
+    const tasks = [
+      ...[...running.keys()].map((jobId) => cancel(store.filmOfJob(jobId), jobId).catch(() => undefined)),
+      ...[...activeReviews].map((r) => Promise.resolve(r.promise).catch(() => undefined)),
+    ];
+    let timedOut = false;
+    if (tasks.length > 0) {
+      let timer;
+      const doneAll = Promise.allSettled(tasks).then(() => false);
+      const expired = new Promise((resolve) => {
+        const arm = () => {
+          const left = deadline - monotonicMs();
+          if (left <= 0) return resolve(true);
+          timer = setTimeout(arm, Math.max(1, Math.ceil(left)));
+        };
+        arm();
+      });
+      try {
+        timedOut = await Promise.race([doneAll, expired]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    for (const q of queues.values()) {
+      try { q.close(); } catch {}
+    }
+    const stillActive = running.size > 0 || activeReviews.size > 0;
+    const complete = !timedOut && !stillActive;
+    const costGap = timedOut ? 'shutdown-timeout' : stillActive ? 'jobs-still-running' : null;
+    if (!complete) {
+      shutdownIncomplete = true;
+      shutdownGap ??= costGap;
+    }
+    return { ok: complete, complete, timedOut, costGap };
+  }
+
+  /** 本进程自启动以来已核实/待补账的显卡秒汇总：任一作业或审片清理未确认、仍在途或数值溢出时一律省略 cost 并报 costGap */
+  function usageSummary({ complete: callerComplete = true, costGap: callerGap = null } = {}) {
+    let totalMs = 0;
+    let totalFrames = 0;
+    let verifiedCount = 0;
+    let firstGap = null;
+    const records = [];
+    const addVerified = (gpuSeconds, renderedFrames) => {
+      if (!(typeof gpuSeconds === 'number' && Number.isFinite(gpuSeconds) && gpuSeconds >= 0 && Number.isSafeInteger(renderedFrames) && renderedFrames >= 0)) {
+        return false;
+      }
+      const addMs = Math.round(gpuSeconds * 1000);
+      const nextMs = totalMs + addMs;
+      const nextFrames = totalFrames + renderedFrames;
+      if (!Number.isSafeInteger(addMs) || !Number.isSafeInteger(nextMs) || !Number.isSafeInteger(nextFrames)) {
+        firstGap ??= 'usage-overflow';
+        return false;
+      }
+      totalMs = nextMs;
+      totalFrames = nextFrames;
+      verifiedCount += 1;
+      return true;
+    };
+    for (const row of sessionUsage) {
+      records.push(row);
+      if (row.status === 'final') {
+        addVerified(row.gpuSeconds, row.renderedFrames);
+      } else {
+        firstGap ??= row.gap || 'cleanup-failed';
+        if (row.verified) addVerified(row.verified.gpuSeconds, row.verified.renderedFrames);
+      }
+    }
+    for (const jobId of running.keys()) {
+      if (delegates.has(jobId)) continue;
+      firstGap ??= 'jobs-still-running';
+      const live = progress.get(jobId);
+      const verified = live ? { gpuSeconds: r3(live.gpuSeconds), renderedFrames: live.frames } : null;
+      if (verified && (verified.gpuSeconds > 0 || verified.renderedFrames > 0)) addVerified(verified.gpuSeconds, verified.renderedFrames);
+      records.push({
+        film: store.filmOfJob(jobId) ?? null,
+        job: jobId,
+        step: 'job.running',
+        status: 'gap',
+        gap: 'jobs-still-running',
+        ...(verified && { verified }),
+      });
+    }
+    if (activeReviews.size > 0) {
+      firstGap ??= 'jobs-still-running';
+      for (const r of activeReviews) {
+        const verified = typeof r.getLiveCost === 'function' ? r.getLiveCost() : null;
+        if (verified && (verified.gpuSeconds > 0 || verified.renderedFrames > 0)) addVerified(verified.gpuSeconds, verified.renderedFrames);
+        records.push({
+          film: r.film,
+          step: 'review',
+          status: 'gap',
+          gap: 'jobs-still-running',
+          ...(verified && (verified.gpuSeconds > 0 || verified.renderedFrames > 0) ? { verified } : {}),
+        });
+      }
+    }
+    if (shutdownIncomplete) firstGap ??= shutdownGap ?? 'shutdown-timeout';
+    if (!callerComplete) firstGap ??= callerGap ?? 'cleanup-failed';
+    if (callerGap) firstGap ??= callerGap;
+    const gpuSeconds = +(totalMs / 1000).toFixed(3);
+    if (!Number.isFinite(gpuSeconds) || gpuSeconds < 0 || !Number.isSafeInteger(totalFrames)) {
+      return { complete: false, cost: null, costGap: 'usage-overflow', partialCost: null, usageRecords: records };
+    }
+    if (!firstGap) {
+      return { complete: true, cost: { gpuSeconds, renderedFrames: totalFrames }, costGap: null, partialCost: null, usageRecords: records };
+    }
+    return {
+      complete: false,
+      cost: null,
+      costGap: firstGap,
+      partialCost: verifiedCount > 0 ? { gpuSeconds, renderedFrames: totalFrames } : null,
+      usageRecords: records,
+    };
   }
 
   /* ---------------- 观测 ---------------- */
@@ -971,9 +1167,17 @@ export function createWork({ store, library, reviewer, scheduler }) {
     }
     let renderedFrames = 0;
     let gpuSeconds = 0;
+    let costGap = null;
+    const controller = new AbortController();
+    const reviewEntry = {
+      film: id,
+      controller,
+      promise: null,
+      getLiveCost: () => ({ gpuSeconds: r3(gpuSeconds), renderedFrames }),
+    };
     const task = (async () => {
       const targetFrames = reviewKeyframeNumbers(film);
-      if (!targetFrames.length) return { images: [], frames: 0, gpuSeconds: 0 };
+      if (!targetFrames.length) return { images: [], frames: 0, gpuSeconds: 0, usageComplete: true, costGap: null };
       const targetSize = film?.output?.size;
       const keyframeByFrame = new Map();
       const finalIdx = framesOf(id, 'final');
@@ -1024,7 +1228,13 @@ export function createWork({ store, library, reviewer, scheduler }) {
               cpSync(snapshot.dir, snapCopyDir, { recursive: true });
               inputDir = snapCopyDir;
             }
-            pool = sourcePool({ library: typeof library === 'function' ? library() : library, workspace: inputDir, blenderBin: blenderInfo()?.bin });
+            pool = sourcePool({
+              library: typeof library === 'function' ? library() : library,
+              workspace: inputDir,
+              blenderBin: blenderInfo()?.bin,
+              signal: controller.signal,
+              stopTimeoutMs: stopLimit,
+            });
             const { records } = await renderPlan({
               film: reviewFilm,
               lock,
@@ -1033,6 +1243,7 @@ export function createWork({ store, library, reviewer, scheduler }) {
               plan,
               outDir: kfDir,
               pool,
+              signal: controller.signal,
               lutPath,
               viewChain,
               cache: shotCache(id),
@@ -1040,12 +1251,19 @@ export function createWork({ store, library, reviewer, scheduler }) {
                 renderedFrames++;
                 gpuSeconds += seconds;
               },
+              onInFlightGpu(seconds, info) {
+                if (info?.unmetered) costGap ??= info.unmetered;
+                else gpuSeconds += seconds;
+              },
             });
             for (const r of records) {
               if (hasFullSizePng(r, targetSize)) keyframeByFrame.set(r.frame, r.png);
             }
           } finally {
-            await pool?.stop();
+            const cleanup = pool ? await pool.stop({ timeoutMs: effectiveStopMs() }) : { complete: true };
+            if (!cleanup.complete) {
+              costGap ??= cleanup.timedOut ? 'cleanup-timeout' : 'cleanup-failed';
+            }
             if (snapCopyDir) rmSync(snapCopyDir, { recursive: true, force: true });
           }
         }
@@ -1055,13 +1273,28 @@ export function createWork({ store, library, reviewer, scheduler }) {
         throw new ApiError('contract.delivery-mismatch', '审片原尺寸关键帧补渲缺失', { data: { missingFrames: stillMissing } });
       }
       const images = targetFrames.map((f) => ({ name: `keyframe-f${f}`, path: keyframeByFrame.get(f) }));
-      return { images, frames: renderedFrames, gpuSeconds: r3(gpuSeconds) };
+      return { images, frames: renderedFrames, gpuSeconds: r3(gpuSeconds), usageComplete: !costGap, costGap };
     })();
+    reviewEntry.promise = task;
+    activeReviews.add(reviewEntry);
     pendingReviewKeyframes.set(key, task);
     try {
       return await task;
     } finally {
-      onCost?.({ frames: renderedFrames, gpuSeconds: r3(gpuSeconds) });
+      activeReviews.delete(reviewEntry);
+      const roundedGpu = r3(gpuSeconds);
+      const usageComplete = !costGap;
+      if (renderedFrames > 0 || roundedGpu > 0 || !usageComplete) {
+        sessionUsage.push({
+          film: id,
+          step: 'review',
+          status: usageComplete ? 'final' : 'gap',
+          ...(usageComplete
+            ? { gpuSeconds: roundedGpu, renderedFrames }
+            : { gap: costGap, verified: { gpuSeconds: roundedGpu, renderedFrames } }),
+        });
+      }
+      onCost?.({ frames: renderedFrames, gpuSeconds: roundedGpu, usageComplete, costGap });
       if (pendingReviewKeyframes.get(key) === task) pendingReviewKeyframes.delete(key);
     }
   }
@@ -1076,7 +1309,7 @@ export function createWork({ store, library, reviewer, scheduler }) {
     const outDir = join(deliverDir(id), relDir);
     mkdirSync(outDir, { recursive: true });
     let images = [], loudness = null, material = 'none';
-    let kfFrames = 0, kfGpuSeconds = 0;
+    let kfFrames = 0, kfGpuSeconds = 0, kfUsageComplete = true, kfCostGap = null;
     if (reviewer) {
       const done = delivered(id);
       if (done?.rev === rev) {
@@ -1098,18 +1331,26 @@ export function createWork({ store, library, reviewer, scheduler }) {
             onCost(cost) {
               kfFrames = cost.frames;
               kfGpuSeconds = cost.gpuSeconds;
+              if (cost.usageComplete === false) {
+                kfUsageComplete = false;
+                kfCostGap = cost.costGap ?? 'cleanup-failed';
+              }
             },
           });
           kfFrames = kf.frames;
           kfGpuSeconds = kf.gpuSeconds;
+          if (kf.usageComplete === false) {
+            kfUsageComplete = false;
+            kfCostGap = kf.costGap ?? 'cleanup-failed';
+          }
           images = [...sheetImages, ...kf.images];
         } catch (err) {
-          if (kfFrames > 0 || kfGpuSeconds > 0) {
+          if (kfFrames > 0 || kfGpuSeconds > 0 || !kfUsageComplete) {
             if (deferRelease && err && typeof err === 'object' && Object.isExtensible(err)) {
-              err.ledgerCost = { frames: kfFrames, gpuSeconds: kfGpuSeconds, tokens: 0 };
+              err.ledgerCost = { frames: kfFrames, gpuSeconds: kfGpuSeconds, tokens: 0, ...(!kfUsageComplete ? { usageComplete: false, costGap: kfCostGap } : {}) };
             } else {
               try {
-                store.ledger(id, { step: 'review', ok: false, wallMs: 0, gpuSeconds: kfGpuSeconds, tokens: 0, modelTokens: 0, frames: kfFrames });
+                store.ledger(id, { step: 'review', ok: false, wallMs: 0, gpuSeconds: kfGpuSeconds, tokens: 0, modelTokens: 0, frames: kfFrames, ...(!kfUsageComplete ? { usageComplete: false, costGap: kfCostGap } : {}) });
               } catch { /* 落账失败时不掩盖原异常 */ }
             }
           }
@@ -1143,12 +1384,12 @@ export function createWork({ store, library, reviewer, scheduler }) {
       renameSync(reviewTmp, join(outDir, 'review.json'));
       reviewOutput = output(id, 'review', `${relDir}/review.json`);
     } catch (err) {
-      if (lease.settled > 0 || kfFrames > 0 || kfGpuSeconds > 0) {
+      if (lease.settled > 0 || kfFrames > 0 || kfGpuSeconds > 0 || !kfUsageComplete) {
         if (deferRelease && err && typeof err === 'object' && Object.isExtensible(err)) {
-          err.ledgerCost = { frames: kfFrames, gpuSeconds: kfGpuSeconds, tokens: lease.settled };
+          err.ledgerCost = { frames: kfFrames, gpuSeconds: kfGpuSeconds, tokens: lease.settled, ...(!kfUsageComplete ? { usageComplete: false, costGap: kfCostGap } : {}) };
         } else {
           try {
-            store.ledger(id, { step: 'review', ok: false, wallMs: 0, gpuSeconds: kfGpuSeconds, tokens: 0, modelTokens: lease.settled, frames: kfFrames });
+            store.ledger(id, { step: 'review', ok: false, wallMs: 0, gpuSeconds: kfGpuSeconds, tokens: 0, modelTokens: lease.settled, frames: kfFrames, ...(!kfUsageComplete ? { usageComplete: false, costGap: kfCostGap } : {}) });
           } catch { /* 落账失败时不掩盖原异常 */ }
         }
       }
@@ -1162,16 +1403,18 @@ export function createWork({ store, library, reviewer, scheduler }) {
         status: l5.status, ...(l5.reason ? { reason: l5.reason } : {}), ...(l5.stoppedReason ? { stoppedReason: l5.stoppedReason } : {}), ...(l5.model ? { model: l5.model } : {}), ...(l5.grade ? { grade: l5.grade } : {}), rev, material, overridesHardGates: false,
         expectedCount: opinions.length, actualCount: opinions.length, items: opinions, suggestedPredicates: l5.suggestedPredicates ?? [],
         ...(l5.invalidBallots?.length ? { invalidBallots: l5.invalidBallots } : {}),
+        ...(!kfUsageComplete ? { usageComplete: false, costGap: kfCostGap } : {}),
       },
       outputs: [reviewOutput],
       tokens: l5.usage?.totalTokens ?? 0,
       frames: kfFrames,
       gpuSeconds: kfGpuSeconds,
+      ...(!kfUsageComplete ? { usageComplete: false, costGap: kfCostGap } : {}),
       ...(kfGpuSeconds > 0 ? { cost: { gpuSeconds: kfGpuSeconds } } : {}),
       diagnostics: l5.status === 'failed' ? [diagnostic({ code: 'env.missing-tool', layer: 'L5', severity: 'warning', message: `审片模型没调通：${l5.reason}` }, { layer: 'L5', severity: 'warning' })] : [],
       ...(deferRelease ? { releaseBudgetLease: release } : {}),
     };
   }
 
-  return { submit, submitDelegate, view, wait, cancel, cancelAll, observeQuery, observeSheet, observeMetrics, review };
+  return { submit, submitDelegate, view, wait, cancel, cancelAll, usageSummary, observeQuery, observeSheet, observeMetrics, review };
 }

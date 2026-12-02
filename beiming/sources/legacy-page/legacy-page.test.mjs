@@ -966,3 +966,65 @@ test('S15-R3 静态环境不符时零开页，实测 GPU 不符时渲一帧即�
     }
   });
 });
+
+test('S15-R4 pageDriver 启动浏览器关闭 Playwright 信号接管，子进程收到 SIGINT 时完整执行收尾回调', { skip: process.platform === 'win32' && '需要 POSIX 信号', timeout: 60000 }, async (t) => {
+  const { spawn } = await import('node:child_process');
+  await withTmp(async (ws) => {
+    const markerFile = path.join(ws, 'sigint-marker.json');
+    const script = `
+      import fs from 'node:fs';
+      const lp = await import(${JSON.stringify(INDEX_URL)});
+      let session;
+      try {
+        session = await lp.open({
+          film: 'sig-probe',
+          output: { size: [160, 90], fps: '24/1' },
+          shot: { id: 's01', in: 0, out: 4, source: 'legacy-page', host: 'page', mode: 'native-code', entry: 'index.html', colorRef: 'display', seed: 1 },
+        }, { lock: null, tier: 'final', workspace: ${JSON.stringify(ws)}, filmDir: ${JSON.stringify(path.join(REPO, 'tests/golden/fixtures/pure'))} });
+      } catch (e) {
+        if (e?.code === 'env.browser-launch') {
+          process.stdout.write('SKIP\\n');
+          process.exit(0);
+        }
+        throw e;
+      }
+      let stopping = false;
+      process.on('SIGINT', async () => {
+        if (stopping) return;
+        stopping = true;
+        await session.close();
+        await new Promise((r) => setTimeout(r, 300));
+        fs.writeFileSync(${JSON.stringify(markerFile)}, JSON.stringify({ cleaned: true }) + '\\n');
+        process.exit(130);
+      });
+      process.stdout.write('READY\\n');
+      await new Promise(() => {});
+    `;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: REPO,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    child.stderr.on('data', (d) => { err += d; });
+    const state = await new Promise((resolve, reject) => {
+      child.on('error', reject);
+      child.once('exit', (code, sig) => reject(new Error(`提前退出 code=${code} sig=${sig} err=${err}`)));
+      child.stdout.on('data', (d) => {
+        out += d;
+        if (out.includes('SKIP')) resolve('skip');
+        else if (out.includes('READY')) resolve('ready');
+      });
+    });
+    if (state === 'skip') {
+      await new Promise((resolve) => child.once('exit', resolve));
+      return t.skip('本机起不了浏览器');
+    }
+    const done = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+    process.kill(child.pid, 'SIGINT');
+    const res = await done;
+    assert.equal(res.signal, null, err);
+    assert.equal(res.code, 130, err);
+    assert.deepEqual(JSON.parse(fs.readFileSync(markerFile, 'utf8')), { cleaned: true });
+  });
+});

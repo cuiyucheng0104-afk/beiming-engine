@@ -121,3 +121,11 @@ node beiming/api/cli.mjs render --id f_001 --wait 30 --json '{"tier":"draft"}'
   - `verifyDeliveryBundle(dir)` 强制校验 `checksOk && report.ok === (checksOk && report.verification?.ok !== false)`：纯 `comp` 交付包仍须 `checksOk && report.ok === true`，硬门未过的交付包须 `report.ok === false` 才过完整性复验，错配（如 `ok: true` 配 `verification.ok: false`）或 `checks` 失败一律拒收。
   - 改动后运行 `BEIMING_BLENDER=/nonexistent/blender node --test beiming/api/m1b-visual-review.test.mjs` 与 `node --test beiming/comp/comp.test.mjs`。
 
+## 信号收尾、浏览器防抢退与用量保全
+
+- **关闭浏览器启动器信号接管**：`beiming/host/page/host.mjs` 统一经同目录 `gpu.mjs` 的 `launchBrowser({ angle, handleSignals: false, extraArgs: ['--mute-audio'] })` 启动无头浏览器，显式设置 `handleSIGINT: false`、`handleSIGTERM: false`、`handleSIGHUP: false`，防止 Playwright 在中断时抢先 `process.exit(130/143)` 跳过上层收尾与落账。`startSource`、`open`、`render` 均支持传入 `AbortSignal`；在启动浏览器途中中止时会等待并按单调时钟上限（`stopTimeoutMs`，默认 10 秒）关闭已拉起的浏览器及本地静态服务；`stop({ timeoutMs })` 超时则强杀浏览器进程树、强制关闭含空闲/活跃长连接的静态服务并抛出带 `cleanupIncomplete: true, timedOut: true` 的 `timeout.browser-close`。`beiming/sources/legacy-page` 同样默认关闭信号接管并受中止与单调时限约束。
+- **服务端信号守卫与单调时钟上限（`shutdown.mjs`、`cli.mjs`、`server.mjs`、`work.mjs`、`pipeline.mjs`）**：
+  - `node beiming/api/cli.mjs serve` 支持 `--stop-timeout <ms>`（正整数 1..2147483647，默认 30000；非法值退出码 2），并在 `startServer` 前即安装 `installServerShutdown`。收到 `SIGINT`（退出码 130）、`SIGTERM`/`SIGHUP` 或父进程 IPC `{ type: 'stop' }`（退出码 143）时屏蔽外部抢先 `process.exit`，同步启动主线程单调时钟截止定时器与独立 ESM Worker 看门狗（主线程同步死锁时先清后代进程树再强杀宿主进程），再按剩余时限调用 `api.close({ timeoutMs })` 取消全部在途作业与审片补渲、关闭帧源池与队列、断开 HTTP 长连接。收尾期间再次收到信号会立即写入缺口回执、清理后代进程树并强制退出。
+  - 每次作业与审片补渲结束或中断时先原子写出 `outcome.json`、片级账本（`meta/<film>.ledger.jsonl`）与队列结算记录，并在配置了 `BEIMING_USAGE_RECEIPT` 时原子写出独立定长计量回执（启动先落 `final: false` 占位，拒绝覆盖源码/媒体/未核验文件）。只要任一帧源清理超时或失败、存在未计量在途帧或收尾超时，一律诚实标不完整（写入 `usageComplete: false`、`costGap` 与队列 `pendingSettlement`，回执省略完整 `cost` 并保留已核实的 `partialCost` 与 `usageRecords`），绝不报假完整。
+  - 改动后运行 `node --test beiming/host/page/signal-shutdown.test.mjs beiming/api/signal-shutdown.test.mjs`。
+

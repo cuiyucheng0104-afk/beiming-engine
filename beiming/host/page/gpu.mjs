@@ -79,12 +79,17 @@ export function resolveGpuPolicy(value, { env = process.env } = {}) {
  * 启动浏览器。Playwright 默认不接管信号（handleSignals=false）：调用方自己清理；库调用方可以传 true。
  * 浏览器启动失败（没装 headless shell、BEIMING_CHROME 指错）→ env.browser-launch（退出码 3）。
  */
-export async function launchBrowser({ angle, handleSignals = false, executablePath = chromeExecutable() } = {}) {
+export async function launchBrowser({
+  angle, handleSignals = false, executablePath = chromeExecutable(), headless = true, extraArgs = [],
+} = {}) {
   const { angle: resolvedAngle } = resolveAngle(angle);
   const chromium = await chromiumLib();
+  const extra = Array.isArray(extraArgs) ? extraArgs : [];
   try {
     return await chromium.launch({
-      executablePath, args: chromeArgs(resolvedAngle),
+      headless,
+      executablePath,
+      args: [...chromeArgs(resolvedAngle), ...extra],
       handleSIGINT: handleSignals, handleSIGTERM: handleSignals, handleSIGHUP: handleSignals,
     });
   } catch (e) {

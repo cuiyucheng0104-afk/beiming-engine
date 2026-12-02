@@ -1,10 +1,12 @@
 import { parseArgs } from 'node:util';
 import { defaultUrl } from './client.mjs';
 import { runApiCli } from './cli-shell.mjs';
+import { installServerShutdown, STOP_DEADLINE_MS } from './shutdown.mjs';
 
 const ADMIN = {
   'data-dir': { type: 'string', default: '.beiming-api' }, port: { type: 'string', default: '8080' },
   host: { type: 'string', default: '127.0.0.1' }, name: { type: 'string' }, 'local-trusted': { type: 'boolean' },
+  'stop-timeout': { type: 'string' },
 };
 const SHELL = { url: { type: 'string' }, token: { type: 'string' } };
 const argv = process.argv.slice(2);
@@ -18,11 +20,33 @@ if (sub === 'issue-token' || sub === 'serve') {
   if (positionals.length === 1 && positionals[0] === 'issue-token') {
     console.log(issueAccountToken(dataDir, { name: values.name }));
   } else if (positionals.length === 1 && positionals[0] === 'serve') {
-    const api = await startServer({ dataDir, host: values.host, port: Number(values.port), localTrusted: values['local-trusted'] });
-    console.log(api.url);
-    const stop = () => { process.off('SIGINT', stop); process.off('SIGTERM', stop); void api.close(); };
-    process.once('SIGINT', stop);
-    process.once('SIGTERM', stop);
+    let stopDeadlineMs = STOP_DEADLINE_MS;
+    if (values['stop-timeout'] !== undefined) {
+      const raw = values['stop-timeout'].trim();
+      const parsed = Number(raw);
+      if (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(parsed) || parsed > 2147483647) {
+        console.error('--stop-timeout 必须是正整数毫秒（1..2147483647）');
+        process.exitCode = 2;
+      } else {
+        stopDeadlineMs = parsed;
+      }
+    }
+    if (process.exitCode !== 2) {
+      const shutdown = installServerShutdown({ stopDeadlineMs });
+      try {
+        const api = await startServer({
+          dataDir,
+          host: values.host,
+          port: Number(values.port),
+          localTrusted: values['local-trusted'],
+          stopTimeoutMs: stopDeadlineMs,
+        });
+        shutdown.setApi(api);
+        if (!shutdown.isSignalled()) console.log(api.url);
+      } catch (e) {
+        if (!shutdown.abortStartup('startup-failed')) throw e;
+      }
+    }
   } else {
     console.error('用法：node beiming/api/cli.mjs issue-token|serve [--data-dir 目录]');
     process.exitCode = 2;
@@ -35,6 +59,14 @@ if (sub === 'issue-token' || sub === 'serve') {
   } catch { /* 选项写错：落到下面的用法 */ }
   if (values) {
     const { serveMcpStdio } = await import('./mcp.mjs');
+    const stop = (code) => { process.exit(code); };
+    process.once('SIGINT', () => stop(130));
+    process.once('SIGTERM', () => stop(143));
+    process.once('SIGHUP', () => stop(143));
+    if (process.send) {
+      process.on('message', (m) => { if (m?.type === 'stop') stop(143); });
+      process.channel?.unref?.();
+    }
     await serveMcpStdio({ baseUrl: values.url ?? defaultUrl(), token: values.token ?? process.env.BEIMING_API_TOKEN });
   } else {
     // 启动参数写错不进 stdio 循环：不然配置里的拼写错误看起来像在正常等输入。

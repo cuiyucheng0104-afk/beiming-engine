@@ -58,13 +58,13 @@ export const browserSessions = () => activeBrowserSessions;
 
 /** 默认驱动：无头浏览器开页面约定 v1 的页面。只在真要出帧时才引入浏览器那一套 */
 export const pageDriver = {
-  async open({ dir, size: [w, h], fps, frameCount }) {
+  async open({ dir, size: [w, h], fps, frameCount, handleSignals = false, signal }) {
     const { openFilm, renderFrame, closeServer } = await import('./browser/page.mjs');
     const { decodePNG } = await import('./baseline-png.mjs');
     activeBrowserSessions++;
     const release = async () => { if (--activeBrowserSessions === 0) await closeServer().catch(() => {}); };
     let film;
-    try { film = await openFilm(dir, { w, h, render: { fps, frameCount } }); } catch (e) { await release(); throw e; }
+    try { film = await openFilm(dir, { w, h, handleSignals, signal, render: { fps, frameCount } }); } catch (e) { await release(); throw e; }
     let closed = false;
     return {
       gpu: film.gpu,

@@ -107,7 +107,6 @@ export const readyTimeoutMs = () => {
   const s = Number(process.env.BEIMING_READY_TIMEOUT);
   return Number.isFinite(s) && s > 0 ? s * 1000 : 180000;
 };
-const sleep = ms => new Promise(r => setTimeout(r, ms).unref());
 const abortion = signal => new Promise((_, reject) => {
   if (signal.aborted) reject(signal.reason);
   else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
@@ -152,7 +151,7 @@ const stderrLog = { info: m => console.error(m), warn: m => console.error(`[提�
  *   requests  Map<仓库相对路径, HTTP 状态>：页面从本地服务器加载过的文件（镜头缓存据此算依赖）
  */
 export async function openFilm(dir, {
-  w = 1920, h = 1040, query = '', handleSignals = true, signal, render = null,
+  w = 1920, h = 1040, query = '', handleSignals = false, signal, render = null,
   gpu, angle, allowNetwork = false, lenientAssets = false, allowGlErrors = false,
   contract = true, pageQa = false, readyTimeoutMs: readyMs = readyTimeoutMs(), hintAfterMs = 15000, log = quiet, life = null,
 } = {}) {
@@ -163,9 +162,62 @@ export async function openFilm(dir, {
   const srv = await serve();
   srv.allowRoot(path.resolve(dir));
   const origin = `http://127.0.0.1:${srv.port}`;
-  const browser = await launchBrowser({ angle: ANGLE, handleSignals });
+  if (signal?.aborted) throw signal.reason;
+  const closeBounded = async (b, limitMs = 10000) => {
+    if (!b) return;
+    const deadline = performance.now() + limitMs;
+    let timer;
+    const p = Promise.resolve().then(() => b.close()).catch(() => {});
+    const t = new Promise((resolve) => {
+      const arm = () => {
+        const left = deadline - performance.now();
+        if (left <= 0) {
+          try { b.process?.()?.kill?.('SIGKILL'); } catch {}
+          return resolve();
+        }
+        timer = setTimeout(arm, Math.ceil(left));
+      };
+      arm();
+    });
+    try { await Promise.race([p, t]); } finally { clearTimeout(timer); }
+  };
+  const launchPromise = launchBrowser({ angle: ANGLE, handleSignals });
+  let browser;
+  if (signal) {
+    let onAbort;
+    const aborted = new Promise((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      browser = await Promise.race([launchPromise, aborted]);
+    } catch (e) {
+      if (signal.aborted) {
+        const deadline = performance.now() + 10000;
+        let timer;
+        const settled = await Promise.race([
+          launchPromise.then(b => ({ ok: true, b }), () => ({ ok: false })),
+          new Promise((resolve) => {
+            const arm = () => {
+              const left = deadline - performance.now();
+              if (left <= 0) return resolve({ timedOut: true });
+              timer = setTimeout(arm, Math.ceil(left));
+            };
+            arm();
+          }),
+        ]).finally(() => clearTimeout(timer));
+        if (settled.ok && settled.b) await closeBounded(settled.b, Math.max(1, deadline - performance.now()));
+        else if (settled.timedOut) launchPromise.then(b => closeBounded(b, 10000), () => {});
+      }
+      throw e;
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+  } else {
+    browser = await launchPromise;
+  }
   let closing = null, unregister = () => {};
-  const close = () => (closing ??= (unregister(), Promise.race([browser.close().catch(() => {}), sleep(10000)])));
+  const close = () => (closing ??= (unregister(), closeBounded(browser, 10000)));
   if (life) unregister = life.closer(close);
   let fatal = null, rejectFailed;
   const failed = new Promise((_, reject) => { rejectFailed = reject; });

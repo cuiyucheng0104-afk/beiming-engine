@@ -19,6 +19,7 @@ import { matchRoute, ROUTES } from './contract.mjs';
 import { ApiError, estimateTokens, fail, fitEnvelope, httpStatusOf, isRegistered, ok } from './envelope.mjs';
 import { candidate, fixesIntoOps, hasStoredPath, scaffold, unknownKeyFixes, wholeFilmPatch } from './films.mjs';
 import { guideData } from './guide.mjs';
+import { DEFAULT_STOP_TIMEOUT_MS } from '../host/page/host.mjs';
 import { layerL1 } from './pipeline.mjs';
 import { ensureLut, ensureViewChain, loadCardLibrary, monotonicMs } from './runtime.mjs';
 import { createStore } from './store.mjs';
@@ -82,7 +83,7 @@ function jobResult(work, id, job) {
 }
 
 /** 启动一个使用独立数据目录的 HTTP 服务。port 为 0 时由系统分配。 */
-export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1', port = 0, localTrusted = false, reviewer, scheduler, delegate = {} } = {}) {
+export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1', port = 0, localTrusted = false, reviewer, scheduler, delegate = {}, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS } = {}) {
   const env = process.env;
   const model = {
     endpoint: delegate.endpoint ?? env.BEIMING_AGENT_ENDPOINT, apiKey: delegate.apiKey ?? env.BEIMING_AGENT_API_KEY,
@@ -96,7 +97,8 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
   const registry = createCardRegistry(Object.values(cards), { allowReproduced: true });
   const frozen = await loadContracts();
   let url;
-  const work = createWork({ store, library: loadCardLibrary, scheduler, reviewer: reviewer === undefined ? reviewerFromEnv({ ledgerPath: join(dataDir, 'external-ledger.jsonl') }) : reviewer });
+  const stopLimit = Number.isFinite(stopTimeoutMs) && stopTimeoutMs > 0 ? stopTimeoutMs : DEFAULT_STOP_TIMEOUT_MS;
+  const work = createWork({ store, library: loadCardLibrary, scheduler, stopTimeoutMs: stopLimit, reviewer: reviewer === undefined ? reviewerFromEnv({ ledgerPath: join(dataDir, 'external-ledger.jsonl') }) : reviewer });
 
   async function commit(id, film, rev, files = {}) {
     return store.commit(id, film, rev, { files, library: loadCardLibrary(), lut: await ensureLut(dataDir), chain: hasSceneShots(film.shots) ? await ensureViewChain(dataDir) : null });
@@ -421,17 +423,31 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
         if (route.id === 'films-create') id = result.data.film;
         if (result.ok === false) status = httpStatusOf(result.code);
       } catch (e) {
-        if (res.headersSent || res.destroyed) return;
-        const code = isRegistered(e.code) ? e.code : 'usage.bad-argument';
-        status = e.status ?? (isRegistered(e.code) || e instanceof TypeError ? httpStatusOf(code) : 500);
         const frames = Number.isFinite(e?.ledgerCost?.frames) ? e.ledgerCost.frames : 0;
         const gpuSeconds = Number.isFinite(e?.ledgerCost?.gpuSeconds) ? e.ledgerCost.gpuSeconds : 0;
         const tokens = Number.isFinite(e?.ledgerCost?.tokens) ? e.ledgerCost.tokens : 0;
+        const usageIncomplete = e?.ledgerCost?.usageComplete === false;
+        const costGap = typeof e?.ledgerCost?.costGap === 'string' ? e.ledgerCost.costGap : null;
+        if (res.headersSent || res.destroyed) {
+          if (id && (frames > 0 || gpuSeconds > 0 || tokens > 0 || usageIncomplete)) {
+            const wallMs = Math.round(monotonicMs() - start);
+            try {
+              store.ledger(id, {
+                step: route.id, ok: false, wallMs, gpuSeconds, tokens: 0, modelTokens: tokens, frames,
+                ...(usageIncomplete ? { usageComplete: false, ...(costGap ? { costGap } : {}) } : {}),
+              });
+            } catch { /* 落账失败时不抛出未处理异常 */ }
+          }
+          return;
+        }
+        const code = isRegistered(e.code) ? e.code : 'usage.bad-argument';
+        status = e.status ?? (isRegistered(e.code) || e instanceof TypeError ? httpStatusOf(code) : 500);
         result = {
           ok: false, code, message: status === 500 ? '服务端处理失败' : e.message, hint: e.hint, data: e.data, diagnostics: e.diagnostics,
           ...(frames > 0 ? { frames } : {}),
           ...(gpuSeconds > 0 ? { gpuSeconds, cost: { gpuSeconds } } : {}),
           ...(tokens > 0 ? { tokens } : {}),
+          ...(usageIncomplete ? { usageComplete: false, ...(costGap ? { costGap } : {}) } : {}),
         };
       }
       const wallMs = Math.round(monotonicMs() - start);
@@ -460,7 +476,12 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
       }
       env.cost.tokens = estimateTokens(env);
       env.cost.tokens = estimateTokens(env);
-      if (id) store.ledger(id, { step: route.id, ok: env.ok, wallMs, gpuSeconds: result.gpuSeconds ?? 0, tokens: env.cost.tokens, modelTokens: result.tokens ?? 0, frames: result.frames ?? 0 });
+      if (id) {
+        store.ledger(id, {
+          step: route.id, ok: env.ok, wallMs, gpuSeconds: result.gpuSeconds ?? 0, tokens: env.cost.tokens, modelTokens: result.tokens ?? 0, frames: result.frames ?? 0,
+          ...(result.usageComplete === false ? { usageComplete: false, ...(result.costGap ? { costGap: result.costGap } : {}) } : {}),
+        });
+      }
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'private, no-store' });
       res.end(JSON.stringify(env));
     } finally {
@@ -470,10 +491,45 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
   await new Promise((done, reject) => { server.once('error', reject); server.listen(port, host, done); });
   const address = server.address();
   url = `http://${address.family === 'IPv6' ? `[${address.address}]` : address.address}:${address.port}`;
-  async function close() {
-    const closed = new Promise((done, reject) => server.close(err => err ? reject(err) : done()));
-    await work.cancelAll();
-    await closed;
+  let closing = null;
+  function close({ timeoutMs = stopLimit } = {}) {
+    if (closing) return closing;
+    closing = (async () => {
+      const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : stopLimit;
+      const deadline = monotonicMs() + limit;
+      const closed = new Promise((done) => {
+        if (!server.listening) return done({ ok: true });
+        server.close((err) => done(err ? { ok: false, error: err } : { ok: true }));
+      });
+      // 先停收新连接并释放空闲 keep-alive 连接，防止长连接拖死关停
+      server.closeIdleConnections?.();
+      const cancelRes = await work.cancelAll({ timeoutMs: Math.max(1, deadline - monotonicMs()) });
+      // 在途作业与审片均已收尾或到点后断开全部残留连接
+      server.closeAllConnections?.();
+      let timer;
+      const serverRes = await Promise.race([
+        closed.then((r) => ({ ...r, timedOut: false })),
+        new Promise((resolve) => {
+          const arm = () => {
+            const left = deadline - monotonicMs();
+            if (left <= 0) return resolve({ ok: false, timedOut: true });
+            timer = setTimeout(arm, Math.max(1, Math.ceil(left)));
+          };
+          arm();
+        }),
+      ]).finally(() => clearTimeout(timer));
+      const complete = Boolean(cancelRes.complete && serverRes.ok && !serverRes.timedOut);
+      const timedOut = Boolean(cancelRes.timedOut || serverRes.timedOut);
+      const costGap = cancelRes.costGap ?? (serverRes.timedOut ? 'server-close-timeout' : !serverRes.ok ? 'server-close-failed' : null);
+      return {
+        ok: complete,
+        complete,
+        timedOut,
+        costGap,
+        usage: work.usageSummary({ complete, costGap }),
+      };
+    })();
+    return closing;
   }
-  return { server, url, port: address.port, close };
+  return { server, url, port: address.port, close, usageSummary: (opts) => work.usageSummary(opts) };
 }
