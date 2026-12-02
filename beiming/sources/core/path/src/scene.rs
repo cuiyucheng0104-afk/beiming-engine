@@ -419,8 +419,15 @@ pub struct GpuMaterial {
     pub anisotropic_rotation: f32,
     pub cycles_transmission: f32,
     pub volume_index: u32,
-    /// 第 21 到 25 格，预留，全 0。
-    pub reserved: [[f32; 4]; 5],
+    /// 第 21 格。次表面散射半径（已乘 scale，米，各通道 ≥ 0）与次表面权重（0 到 1）。
+    pub subsurface_radius: [f32; 3],
+    pub subsurface_weight: f32,
+    /// 第 22 格。次表面折射率（默认 1.4）与次表面各向异性，zw 预留全 0。
+    pub subsurface_ior: f32,
+    pub subsurface_anisotropy: f32,
+    pub reserved22: [f32; 2],
+    /// 第 23 到 25 格，预留，全 0。
+    pub reserved: [[f32; 4]; 3],
 }
 
 impl Default for GpuMaterial {
@@ -460,10 +467,18 @@ pub const MATERIAL_FLAG_NO_LEGACY_FUNCTION: u32 = 1 << 1;
 pub const MATERIAL_FLAG_ANISOTROPIC: u32 = 1 << 2;
 /// 北冥：Cycles 原理化透射（读 `cycles_transmission` 与 `layer[1]`，与 ThreeRT `F_GLASS`/`layer[0]` 物理隔离）。
 pub const MATERIAL_FLAG_CYCLES_TRANSMISSION: u32 = 1 << 3;
-/// 北冥：OpenPBR 薄壁电介质（Thin Wall），仅对 Cycles 原理化透射生效。
+/// 北冥：OpenPBR 薄壁电介质（Thin Wall），对 Cycles 原理化透射、薄壁次表面及独立半透生效。
 pub const MATERIAL_FLAG_THIN_WALLED: u32 = 1 << 4;
+/// 北冥：Cycles 次表面散射（读 `subsurface_*`，开启 `gpu::F_SUBSURFACE`）。
+pub const MATERIAL_FLAG_SUBSURFACE: u32 = 1 << 5;
 pub const MATERIAL_FLAG_CLASS_SHIFT: u32 = 8;
 pub const MATERIAL_FLAG_CLASS_MASK: u32 = 0xf << 8;
+/// 北冥：次表面散射算法（第 12 到 13 位：0 = RANDOM_WALK, 1 = BURLEY, 2 = RANDOM_WALK_SKIN）。
+pub const MATERIAL_FLAG_SSS_METHOD_SHIFT: u32 = 12;
+pub const MATERIAL_FLAG_SSS_METHOD_MASK: u32 = 0x3 << 12;
+pub const MATERIAL_SSS_RANDOM_WALK: u32 = 0;
+pub const MATERIAL_SSS_BURLEY: u32 = 1;
+pub const MATERIAL_SSS_RANDOM_WALK_SKIN: u32 = 2;
 pub const MATERIAL_CLASS_SURFACE: u32 = 0;
 pub const MATERIAL_CLASS_EMISSION: u32 = 1;
 pub const MATERIAL_CLASS_TRANSPARENT: u32 = 2;
@@ -472,6 +487,8 @@ pub const MATERIAL_CLASS_TOON: u32 = 3;
 pub const MATERIAL_CLASS_GLASS: u32 = 4;
 /// 北冥：独立 Refraction BSDF（Cycles `ShaderNodeBsdfRefraction`）。
 pub const MATERIAL_CLASS_REFRACTION: u32 = 5;
+/// 北冥：独立 Subsurface Scattering（薄壁位关闭）或 Translucent BSDF（薄壁位开启）。
+pub const MATERIAL_CLASS_SUBSURFACE: u32 = 6;
 
 /// 上传用的材质表：每个材质的能量补偿位（`MATERIAL_FLAG_MULTISCATTER`）按全局开关写，别的原样。
 /// 独立 `MATERIAL_CLASS_GLASS` 按自身 `distribution`（`multi_ggx` / `ggx`）决定开不开能量补偿，全局开时不强行覆写；

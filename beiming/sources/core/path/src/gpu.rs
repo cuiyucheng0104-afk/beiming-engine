@@ -723,6 +723,10 @@ const KERNEL_FILES: [&str; 17] = [
     include_str!("../../shaders/imaging.wgsl"),
 ];
 
+/// 北冥：照 Cycles 移植的次表面散射与半透漫射数学（N2b），仅在 `n2_subsurface`（`F_SUBSURFACE`）变体拼入，
+/// 避免非 SSS 变体（含纯 N2a 玻璃场景）在 Metal/SPIR-V 编译期解析与优化无用函数。
+const SSS: &str = include_str!("../../shaders/sss.wgsl");
+
 /// 北冥：照 Cycles 移植的材质节点数学。不在 `KERNEL_FILES` 里：只拼进带节点图的内核（`Kernel::graph_functions`）。
 const SVM: &str = include_str!("../../shaders/svm.wgsl");
 
@@ -841,7 +845,7 @@ impl KernelVariant {
     }
 
     /// The flags of the kernel's conditional translation (pathtrace.wgsl's head).
-    pub fn flags(&self) -> [(&'static str, bool); 16] {
+    pub fn flags(&self) -> [(&'static str, bool); 17] {
         let k = &self.switches;
         [
             ("hwrt", self.hwrt),
@@ -859,7 +863,8 @@ impl KernelVariant {
             ("pixel_filter", self.pixel_filter),
             ("sample_clamp", self.sample_clamp),
             ("light_passes", self.light_passes),
-            ("n2_closures", (self.features & F_TRANSMISSION) != 0),
+            ("n2_closures", (self.features & (F_TRANSMISSION | F_SUBSURFACE)) != 0),
+            ("n2_subsurface", (self.features & F_SUBSURFACE) != 0),
         ]
     }
 
@@ -891,7 +896,12 @@ pub fn kernel_wgsl(src: &str, v: &KernelVariant) -> String {
 pub fn try_kernel_wgsl(src: &str, v: &KernelVariant) -> Result<String, String> {
     assert!(!(v.merged && v.uniform_tables), "the uniform tables are never in the merged layout");
     assert!(!(v.whole_tables && v.uniform_tables), "the uniform tables are copies of views the kernel reading the tables whole does not have");
-    let mut out = try_wesl_wgsl(src, &v.flags(), &v.constants())?;
+    let mut out = if (v.features & F_SUBSURFACE) != 0 {
+        let with_sss = format!("{src}\n{SSS}");
+        try_wesl_wgsl(&with_sss, &v.flags(), &v.constants())?
+    } else {
+        try_wesl_wgsl(src, &v.flags(), &v.constants())?
+    };
     if v.guard.is_some() {
         guard_loops(&mut out);
     }
@@ -1469,6 +1479,8 @@ pub const F_MASKED: u32 = 1;
 /// 北冥：Cycles 透射 / 玻璃 / 折射 / 薄壁（N2a）。同时进 `F_SOURCE` 开启 WESL `n2_closures` 变体位（`MAX_CLOSURE = 6u`）。
 /// 非 N2 场景不置此位，着色器源码与非 N2 基线逐字一致。
 pub const F_TRANSMISSION: u32 = 1 << 1;
+/// 北冥：Cycles 次表面散射 / 半透漫射（N2b）。与 `F_TRANSMISSION` 共同进 `F_SOURCE` 开启 WESL `n2_closures` 变体位。
+pub const F_SUBSURFACE: u32 = 1 << 2;
 pub const F_FOG: u32 = 64;
 pub const F_VOLUME: u32 = 128;
 pub const F_TEX: u32 = 256;
@@ -1541,7 +1553,7 @@ fn light_tiles_of(var: Option<&str>, android: bool) -> bool {
 /// Local lights the kernel sums exactly (pathtrace.wgsl `RIS_EXACT`; the test below holds the two together).
 pub const RIS_EXACT: usize = 8;
 /// The features that change the kernel's source (an `@if` flag) rather than switch code in it (`FEAT`).
-pub const F_SOURCE: u32 = F_TRANSMISSION;
+pub const F_SOURCE: u32 = F_TRANSMISSION | F_SUBSURFACE;
 /// The sky's aerial perspective (SkyAtmosphere `aerialPerspective`; pathtrace.wgsl `aerial_tr`) on every path segment
 /// that ends on a surface: compiled out where no scene has it. (Bit 23 is left to INSTANCE_BIT below.)
 pub const F_AERIAL: u32 = 1 << 24;
@@ -1644,6 +1656,12 @@ pub fn features_of(ms: &[crate::scene::GpuMaterial], environment: u32, textures:
         (m.flags & crate::scene::MATERIAL_FLAG_CYCLES_TRANSMISSION) != 0 || class == crate::scene::MATERIAL_CLASS_GLASS || class == crate::scene::MATERIAL_CLASS_REFRACTION
     }) {
         f |= F_TRANSMISSION;
+    }
+    if ms.iter().any(|m| {
+        let class = (m.flags & crate::scene::MATERIAL_FLAG_CLASS_MASK) >> crate::scene::MATERIAL_FLAG_CLASS_SHIFT;
+        (m.flags & crate::scene::MATERIAL_FLAG_SUBSURFACE) != 0 || class == crate::scene::MATERIAL_CLASS_SUBSURFACE
+    }) {
+        f |= F_SUBSURFACE;
     }
     if huge(groups, instanced) {
         f |= F_HUGE;
@@ -2886,7 +2904,7 @@ mod tests {
     #[test]
     fn feature_bits_are_distinct() {
         let all = [
-            ("F_MASKED", F_MASKED), ("F_TRANSMISSION", F_TRANSMISSION), ("F_FOG", F_FOG), ("F_VOLUME", F_VOLUME), ("F_TEX", F_TEX), ("F_FUNC", F_FUNC),
+            ("F_MASKED", F_MASKED), ("F_TRANSMISSION", F_TRANSMISSION), ("F_SUBSURFACE", F_SUBSURFACE), ("F_FOG", F_FOG), ("F_VOLUME", F_VOLUME), ("F_TEX", F_TEX), ("F_FUNC", F_FUNC),
             ("F_GLASS", F_GLASS), ("F_COAT", F_COAT), ("F_HUGE", F_HUGE), ("F_INST", F_INST), ("F_MEDIA", F_MEDIA), ("F_PEMIT", F_PEMIT),
             ("F_HMEDIA", F_HMEDIA), ("F_PROC", F_PROC), ("F_TINT", F_TINT), ("F_UNLIT", F_UNLIT), ("F_BACKGROUND", F_BACKGROUND),
             ("F_VCOLOR", F_VCOLOR), ("F_AERIAL", F_AERIAL), ("F_GRID", F_GRID), ("F_LISTS", F_LISTS),
@@ -3013,7 +3031,7 @@ mod tests {
         }
         let template = kernel_template();
         for hwrt in [false, true] {
-            for features in [0u32, F_TRANSMISSION] {
+            for features in [0u32, F_TRANSMISSION, F_SUBSURFACE] {
                 let plain = KernelVariant::new(hwrt, KernelSwitches::default(), features);
                 let (off, on) = (kernel_wgsl(&template, &plain), kernel_wgsl(&template, &KernelVariant { light_passes: true, ..plain }));
                 for gone in ["film_lp", "FILM_LP_", "LIGHT_PATH_", "P.film.film_lightpath_first", "surface_shader_glossy", "lamp_spec"] {
@@ -3027,7 +3045,7 @@ mod tests {
                 assert!(!off.contains("lp_picked_closure_eval"), "没请求光路通道的内核里不应有 lp_picked_closure_eval (features={features:#x})");
                 assert!(on_code.contains("lp_picked_singular_eval"), "light_passes 变体缺少首弹奇异选中瓣独立重采辅助函数 (features={features:#x})");
                 assert!(!off.contains("lp_picked_singular_eval"), "没请求光路通道的内核里不应有 lp_picked_singular_eval (features={features:#x})");
-                if (features & F_TRANSMISSION) != 0 {
+                if (features & (F_TRANSMISSION | F_SUBSURFACE)) != 0 {
                     assert!(on_code.contains("bsdf_eval_accum_c(&lp_e, lp_c, l, picked)"), "n2_closures+light_passes 首弹复算必须走 bsdf_eval_accum_c");
                     assert!(on_code.contains("surface_shader_bsdf_eval_mis_p(&sd, l, pick.closure, &lp_e"), "n2_closures+light_passes 首弹复算必须走 surface_shader_bsdf_eval_mis_p");
                     assert!(on_code.contains("lp_c = sd.closure[5];"), "n2_closures+light_passes switch 必须覆盖 6 个闭包槽");
@@ -3666,7 +3684,7 @@ mod tests {
         };
         assert_eq!(members("ShadingPoint"), ["P", "N", "Ng", "wi", "object", "prim", "u", "v", "ray_length", "flag", "object_flag", "time", "lcg_state", "inst", "emission", "num_closure", "closure", "legacy"]);
         assert_eq!(members("Closure"), ["kind", "weight", "sample_weight", "N", "alpha_x", "alpha_y", "ior", "energy_scale", "fresnel_type", "f0", "f90_or_b", "exponent", "reflection_tint", "transmission_tint", "T"]);
-        assert_eq!(members("ShaderInputs"), ["base_color", "metallic", "roughness", "ior", "specular_ior_level", "specular_tint", "emission", "alpha", "diffuse_roughness", "flags", "coat_weight", "transmission_weight", "N", "anisotropic", "anisotropic_rotation", "T"]);
+        assert_eq!(members("ShaderInputs"), ["base_color", "metallic", "roughness", "ior", "specular_ior_level", "specular_tint", "emission", "alpha", "diffuse_roughness", "flags", "coat_weight", "transmission_weight", "N", "anisotropic", "anisotropic_rotation", "T", "subsurface_weight", "subsurface_radius", "subsurface_ior", "subsurface_anisotropy"]);
         for (write, count) in [
             // 着色点（shader_setup_from_hit）
             ("(*sd).prim = h.tri;", 1),

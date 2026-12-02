@@ -137,7 +137,7 @@ mod tests {
     #[test]
     fn the_material_record_is_the_kernels() {
         use crate::scene::{self, GpuMaterial};
-        let want = fields!(GpuMaterial; base_color, emissive, params, tex0, tex1, uv, uv2, layer, mp, mt, specular_tint, specular_ior_level, diffuse_roughness, flags, pattern_first, pattern_count, anisotropic, anisotropic_rotation, cycles_transmission, volume_index, reserved);
+        let want = fields!(GpuMaterial; base_color, emissive, params, tex0, tex1, uv, uv2, layer, mp, mt, specular_tint, specular_ior_level, diffuse_roughness, flags, pattern_first, pattern_count, anisotropic, anisotropic_rotation, cycles_transmission, volume_index, subsurface_radius, subsurface_weight, subsurface_ior, subsurface_anisotropy, reserved22, reserved);
         for merged in [false, true] {
             let (m, _) = parse(&variant(0, merged));
             assert_eq!(members(&m, "Material"), (want.clone(), std::mem::size_of::<GpuMaterial>()), "merged {merged}");
@@ -147,20 +147,27 @@ mod tests {
                 ("MATERIAL_FLAG_ANISOTROPIC", scene::MATERIAL_FLAG_ANISOTROPIC),
                 ("MATERIAL_FLAG_CYCLES_TRANSMISSION", scene::MATERIAL_FLAG_CYCLES_TRANSMISSION),
                 ("MATERIAL_FLAG_THIN_WALLED", scene::MATERIAL_FLAG_THIN_WALLED),
+                ("MATERIAL_FLAG_SUBSURFACE", scene::MATERIAL_FLAG_SUBSURFACE),
                 ("MATERIAL_FLAG_CLASS_SHIFT", scene::MATERIAL_FLAG_CLASS_SHIFT),
                 ("MATERIAL_FLAG_CLASS_MASK", scene::MATERIAL_FLAG_CLASS_MASK),
+                ("MATERIAL_FLAG_SSS_METHOD_SHIFT", scene::MATERIAL_FLAG_SSS_METHOD_SHIFT),
+                ("MATERIAL_FLAG_SSS_METHOD_MASK", scene::MATERIAL_FLAG_SSS_METHOD_MASK),
+                ("MATERIAL_SSS_RANDOM_WALK", scene::MATERIAL_SSS_RANDOM_WALK),
+                ("MATERIAL_SSS_BURLEY", scene::MATERIAL_SSS_BURLEY),
+                ("MATERIAL_SSS_RANDOM_WALK_SKIN", scene::MATERIAL_SSS_RANDOM_WALK_SKIN),
                 ("MATERIAL_CLASS_SURFACE", scene::MATERIAL_CLASS_SURFACE),
                 ("MATERIAL_CLASS_EMISSION", scene::MATERIAL_CLASS_EMISSION),
                 ("MATERIAL_CLASS_TRANSPARENT", scene::MATERIAL_CLASS_TRANSPARENT),
                 ("MATERIAL_CLASS_TOON", scene::MATERIAL_CLASS_TOON),
                 ("MATERIAL_CLASS_GLASS", scene::MATERIAL_CLASS_GLASS),
                 ("MATERIAL_CLASS_REFRACTION", scene::MATERIAL_CLASS_REFRACTION),
+                ("MATERIAL_CLASS_SUBSURFACE", scene::MATERIAL_CLASS_SUBSURFACE),
             ] {
                 assert_eq!(constant(&m, name), value, "{name}");
             }
         }
         assert_eq!(std::mem::size_of::<GpuMaterial>(), 26 * 16);
-        assert_eq!((scene::MATERIAL_FLAG_MULTISCATTER, scene::MATERIAL_FLAG_NO_LEGACY_FUNCTION, scene::MATERIAL_FLAG_ANISOTROPIC, scene::MATERIAL_FLAG_CYCLES_TRANSMISSION, scene::MATERIAL_FLAG_THIN_WALLED, scene::MATERIAL_FLAG_CLASS_MASK), (1, 2, 4, 8, 16, 0xf00));
+        assert_eq!((scene::MATERIAL_FLAG_MULTISCATTER, scene::MATERIAL_FLAG_NO_LEGACY_FUNCTION, scene::MATERIAL_FLAG_ANISOTROPIC, scene::MATERIAL_FLAG_CYCLES_TRANSMISSION, scene::MATERIAL_FLAG_THIN_WALLED, scene::MATERIAL_FLAG_SUBSURFACE, scene::MATERIAL_FLAG_CLASS_MASK, scene::MATERIAL_FLAG_SSS_METHOD_MASK), (1, 2, 4, 8, 16, 32, 0xf00, 0x3000));
         // 默认值：边缘色白、高光等级 0.5、volume_index 为 0xffffffffu，其余每个字节都是 0。
         let d = GpuMaterial::default();
         assert_eq!((d.specular_tint, d.specular_ior_level, d.volume_index), ([1.0; 3], 0.5, u32::MAX));
@@ -300,7 +307,7 @@ mod tests {
     /// 而这里没有的种类，这条测试会红。
     #[test]
     fn the_closure_kinds_keep_their_numbers() {
-        const KINDS: [(&str, u32); 8] = [
+        const KINDS: [(&str, u32); 12] = [
             ("CLOSURE_NONE", 0),
             ("CLOSURE_LEGACY", 1),
             ("CLOSURE_BSDF_MICROFACET_GGX", 2),
@@ -309,6 +316,10 @@ mod tests {
             ("CLOSURE_BSDF_MICROFACET_GGX_GLASS", 5),
             ("CLOSURE_BSDF_MICROFACET_GGX_REFRACTION", 6),
             ("CLOSURE_BSDF_THIN_GLASS_TRANSMISSION", 7),
+            ("CLOSURE_BSDF_TRANSLUCENT", 8),
+            ("CLOSURE_BSSRDF_BURLEY", 9),
+            ("CLOSURE_BSSRDF_RANDOM_WALK", 10),
+            ("CLOSURE_BSSRDF_RANDOM_WALK_SKIN", 11),
         ];
         let (m, _) = parse(&variant(0, false));
         for (name, value) in KINDS {

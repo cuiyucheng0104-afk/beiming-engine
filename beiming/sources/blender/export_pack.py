@@ -119,7 +119,9 @@ OFF_AT_OR_BELOW = {'Thin Film Thickness': float(np.float32(0.1))}
 # 节点图与 material_entry 直接处理的 Principled 输入（其余两个核心认的输入是仅收常数的自发光）
 GRAPH_INPUTS = ('Base Color', 'Metallic', 'Roughness', 'Normal',
                 'IOR', 'Transmission Weight', 'Specular Tint', 'Thin Wall',
+                'Subsurface Weight', 'Subsurface Radius', 'Subsurface Scale', 'Subsurface IOR', 'Subsurface Anisotropy',
                 'Specular IOR Level', 'Anisotropic', 'Anisotropic Rotation', 'Tangent')
+SSS_METHODS = {'RANDOM_WALK': 'random_walk', 'BURLEY': 'burley', 'RANDOM_WALK_SKIN': 'random_walk_skin'}
 DEFAULT_TEXSPACES = (((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),)
 # Cycles 只读 RGB 的颜色输入（kernel/svm/node_types.h 的 SVMNodePrincipledBsdfData 里是 SVMInputFloat3），比默认值时不看第 4 个分量
 RGB_ONLY = {'Specular Tint', 'Coat Tint', 'Sheen Tint'}
@@ -249,6 +251,84 @@ def _refraction_entry(material, shader, scales, texspaces):
     return entry, {}
 
 
+def _validate_sss_params(material_name, params):
+    if 'color' in params:
+        if any(not math.isfinite(x) or x < 0 for x in params['color']):
+            raise ValueError(f'{material_name} 的 color 分量必须有限且不小于 0')
+    if 'subsurfaceWeight' in params:
+        w = params['subsurfaceWeight']
+        if not math.isfinite(w) or not 0 <= w <= 1:
+            raise ValueError(f'{material_name} 的 subsurfaceWeight 必须在 [0, 1] 内')
+    if 'subsurfaceRadius' in params:
+        if any(not math.isfinite(x) or x < 0 for x in params['subsurfaceRadius']):
+            raise ValueError(f'{material_name} 的 subsurfaceRadius 分量必须有限且不小于 0')
+    if 'subsurfaceScale' in params:
+        sc = params['subsurfaceScale']
+        if not math.isfinite(sc) or sc < 0:
+            raise ValueError(f'{material_name} 的 subsurfaceScale 必须有限且不小于 0')
+    if 'subsurfaceIor' in params:
+        sior = params['subsurfaceIor']
+        if not math.isfinite(sior) or not 0 < sior <= 1000:
+            raise ValueError(f'{material_name} 的 subsurfaceIor 必须在 (0, 1000] 内')
+    if 'subsurfaceAnisotropy' in params:
+        sa = params['subsurfaceAnisotropy']
+        if not math.isfinite(sa) or not -1 <= sa <= 1:
+            raise ValueError(f'{material_name} 的 subsurfaceAnisotropy 必须在 [-1, 1] 内')
+    if 'roughness' in params:
+        r = params['roughness']
+        if not math.isfinite(r) or not 0 <= r <= 1:
+            raise ValueError(f'{material_name} 的 roughness 必须在 [0, 1] 内')
+
+
+def _subsurface_entry(material, shader, scales, texspaces):
+    falloff = getattr(shader, 'falloff', 'RANDOM_WALK')
+    method = SSS_METHODS.get(falloff)
+    if method is None:
+        raise GraphError('contract.unsupported-input', f'材质 {material.name}：Subsurface Scattering 的 falloff={falloff} 核心不支持，仅支持 RANDOM_WALK、BURLEY 与 RANDOM_WALK_SKIN')
+    for sock in shader.inputs:
+        if not getattr(sock, 'enabled', True) or sock.identifier in NODE_GRAPH.SUBSURFACE:
+            continue
+        if sock.is_linked:
+            raise GraphError('contract.unsupported-input', f'材质 {material.name}：Subsurface Scattering 的 {sock.identifier} 不支持连线')
+    graph, folded, _uses_object = NODE_GRAPH.build_graph(material.name, shader, CAPS, scales, texspaces, closure='subsurface_scattering')
+    color = folded.get('color', constant_value(shader.inputs['Color']))[:3]
+    radius = folded.get('subsurfaceRadius', constant_value(shader.inputs['Radius']))[:3]
+    scale = float(folded.get('subsurfaceScale', constant_value(shader.inputs['Scale'])))
+    sior = float(folded.get('subsurfaceIor', constant_value(shader.inputs['IOR']) if 'IOR' in shader.inputs else 1.4))
+    rough = float(folded.get('roughness', constant_value(shader.inputs['Roughness']) if 'Roughness' in shader.inputs else 1.0))
+    aniso = float(folded.get('subsurfaceAnisotropy', constant_value(shader.inputs['Anisotropy']) if 'Anisotropy' in shader.inputs else 0.0))
+    params = dict(
+        color=color,
+        subsurfaceRadius=radius,
+        subsurfaceScale=scale,
+        subsurfaceIor=sior,
+        subsurfaceAnisotropy=aniso,
+        subsurfaceMethod=method,
+        roughness=rough,
+    )
+    _validate_sss_params(material.name, params)
+    entry = dict(name=material.name, closure='subsurface_scattering', params=params)
+    if graph:
+        entry['graph'] = graph
+    return entry, {}
+
+
+def _translucent_entry(material, shader, scales, texspaces):
+    for sock in shader.inputs:
+        if not getattr(sock, 'enabled', True) or sock.identifier in NODE_GRAPH.TRANSLUCENT:
+            continue
+        if sock.is_linked:
+            raise GraphError('contract.unsupported-input', f'材质 {material.name}：Translucent BSDF 的 {sock.identifier} 不支持连线')
+    graph, folded, _uses_object = NODE_GRAPH.build_graph(material.name, shader, CAPS, scales, texspaces, closure='translucent')
+    color = folded.get('color', constant_value(shader.inputs['Color']))[:3]
+    params = dict(color=color)
+    _validate_sss_params(material.name, params)
+    entry = dict(name=material.name, closure='translucent', params=params)
+    if graph:
+        entry['graph'] = graph
+    return entry, {}
+
+
 def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACES):
     """scales：用这个材质的网格预乘进顶点的缩放（static_geometry），物体坐标的补偿要用；
     texspaces：用这个材质的网格的纹理空间 ((location, size), ...) 或不支持原因字符串，切线生成坐标要用"""
@@ -266,10 +346,14 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
         return _glass_entry(material, shader, scales, texspaces)
     if shader.type == 'BSDF_REFRACTION':
         return _refraction_entry(material, shader, scales, texspaces)
+    if shader.type == 'SUBSURFACE_SCATTERING':
+        return _subsurface_entry(material, shader, scales, texspaces)
+    if shader.type == 'BSDF_TRANSLUCENT':
+        return _translucent_entry(material, shader, scales, texspaces)
     if shader.type in ('MIX_SHADER', 'ADD_SHADER'):
         raise GraphError('contract.unsupported-input', f'材质 {material.name} 的 Surface 连接了闭包混合节点 {shader.bl_idname}（{shader.name}），核心不支持 Mix/Add Shader 任意闭包组合')
     if shader.type != 'BSDF_PRINCIPLED':
-        raise GraphError('contract.unsupported-input', f'材质 {material.name} 的 Surface 必须直接连接 Principled / Glass / Refraction BSDF（当前是 {shader.bl_idname}）')
+        raise GraphError('contract.unsupported-input', f'材质 {material.name} 的 Surface 必须直接连接 Principled / Glass / Refraction / Subsurface Scattering / Translucent 着色器（当前是 {shader.bl_idname}）')
     dist = getattr(shader, 'distribution', 'MULTI_GGX')
     if dist != 'MULTI_GGX':
         raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 distribution={dist} 核心不支持，仅支持 MULTI_GGX')
@@ -278,6 +362,9 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
     aniso_maybe_on = aniso_sock.is_linked or constant_value(aniso_sock) >= NODE_GRAPH.ANISOTROPIC_CUTOFF
     spec_linked = shader.inputs['Specular IOR Level'].is_linked
     n2a_linked = any(shader.inputs[n].is_linked for n in ('IOR', 'Transmission Weight', 'Specular Tint') if n in shader.inputs)
+    sss_sock = shader.inputs.get('Subsurface Weight')
+    sss_maybe_on = sss_sock is not None and (sss_sock.is_linked or constant_value(sss_sock) > 0.0)
+    n2b_linked = sss_maybe_on and any(shader.inputs[n].is_linked for n in ('Subsurface Weight', 'Subsurface Radius', 'Subsurface Scale', 'Subsurface IOR', 'Subsurface Anisotropy') if n in shader.inputs)
     thin_sock = shader.inputs.get('Thin Wall')
     if thin_sock is not None and thin_sock.is_linked and not gated_off(shader, 'Thin Wall'):
         raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 Thin Wall 不支持连线')
@@ -288,8 +375,19 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
         if thin_sock is None or thin_sock.is_linked:
             return
         trans_on = (g is not None and 'transmissionWeight' in g['outputs']) or p.get('transmissionWeight', 0.0) > 0.0
-        if trans_on and bool(constant_value(thin_sock)):
+        sss_on = (g is not None and 'subsurfaceWeight' in g['outputs']) or p.get('subsurfaceWeight', 0.0) > 0.0
+        if (trans_on or sss_on) and bool(constant_value(thin_sock)):
             p['thinWall'] = True
+
+    def apply_sss_method(p, g):
+        sss_on = (g is not None and 'subsurfaceWeight' in g['outputs']) or p.get('subsurfaceWeight', 0.0) > 0.0
+        if not sss_on:
+            return
+        raw_method = getattr(shader, 'subsurface_method', 'RANDOM_WALK')
+        method = SSS_METHODS.get(raw_method)
+        if method is None:
+            raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 subsurface_method={raw_method} 核心不支持，仅支持 RANDOM_WALK、BURLEY 与 RANDOM_WALK_SKIN')
+        p['subsurfaceMethod'] = method
 
     def as_graph():
         g, folded, obj = NODE_GRAPH.build_graph(material.name, shader, CAPS, scales, texspaces)
@@ -298,13 +396,15 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
         for name, key in [('Base Color', 'baseColor'), ('Metallic', 'metallic'), ('Roughness', 'roughness')]:
             value = folded.get(key, constant_value(shader.inputs[name]))
             p[key] = value[:3] if key == 'baseColor' else value
-        for key in ('specularIorLevel', 'anisotropic', 'anisotropicRotation', 'ior', 'transmissionWeight', 'specularTint'):
+        for key in ('specularIorLevel', 'anisotropic', 'anisotropicRotation', 'ior', 'transmissionWeight', 'specularTint',
+                    'subsurfaceWeight', 'subsurfaceRadius', 'subsurfaceScale', 'subsurfaceIor', 'subsurfaceAnisotropy'):
             if key in folded:
                 p[key] = folded[key]
         apply_thin_wall(p, g)
+        apply_sss_method(p, g)
         return g, p, obj
 
-    if spec_linked or aniso_maybe_on or n2a_linked:
+    if spec_linked or aniso_maybe_on or n2a_linked or n2b_linked:
         # 新输入接了线或各向异性可能起作用（起作用时必须写 graph.outputs.tangent，不与 pattern 共存）：整棵树进节点图
         graph, params, uses_object = as_graph()
         pattern, mix = [], {}
@@ -326,7 +426,28 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
                 st_val = constant_value(shader.inputs['Specular Tint'])[:3]
                 if st_val != defaults['Specular Tint'][:3]:
                     params['specularTint'] = st_val
+            if sss_maybe_on:
+                sw_val = float(constant_value(sss_sock))
+                if sw_val != defaults.get('Subsurface Weight', 0.0):
+                    params['subsurfaceWeight'] = sw_val
+                if 'Subsurface Radius' in shader.inputs:
+                    sr_val = constant_value(shader.inputs['Subsurface Radius'])[:3]
+                    if sr_val != defaults.get('Subsurface Radius', sr_val)[:3]:
+                        params['subsurfaceRadius'] = sr_val
+                if 'Subsurface Scale' in shader.inputs:
+                    sc_val = float(constant_value(shader.inputs['Subsurface Scale']))
+                    if sc_val != defaults.get('Subsurface Scale', sc_val):
+                        params['subsurfaceScale'] = sc_val
+                if 'Subsurface IOR' in shader.inputs:
+                    sior_val = float(constant_value(shader.inputs['Subsurface IOR']))
+                    if sior_val != defaults.get('Subsurface IOR', sior_val):
+                        params['subsurfaceIor'] = sior_val
+                if 'Subsurface Anisotropy' in shader.inputs:
+                    sa_val = float(constant_value(shader.inputs['Subsurface Anisotropy']))
+                    if sa_val != defaults.get('Subsurface Anisotropy', sa_val):
+                        params['subsurfaceAnisotropy'] = sa_val
             apply_thin_wall(params, None)
+            apply_sss_method(params, None)
         except ValueError:
             if not linked:
                 raise
@@ -360,15 +481,24 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
             if key == 'specularIorLevel':
                 if not math.isfinite(value) or not 0 <= value <= 1e38:
                     raise ValueError(f'{material.name} 的高光等级必须在 [0, 1e38] 内')
-            elif key == 'ior':
+            elif key in ('ior', 'subsurfaceIor'):
                 if not math.isfinite(value) or not 0 < value <= 1000:
-                    raise ValueError(f'{material.name} 的折射率 IOR 必须在 (0, 1000] 内')
+                    raise ValueError(f'{material.name} 的 {key} 必须在 (0, 1000] 内')
             elif key == 'thinWall':
                 if not isinstance(value, bool):
                     raise ValueError(f'{material.name} 的 thinWall 必须是布尔')
-            elif key == 'specularTint':
+            elif key == 'subsurfaceMethod':
+                if value not in ('random_walk', 'burley', 'random_walk_skin'):
+                    raise ValueError(f'{material.name} 的 subsurfaceMethod 非法：{value}')
+            elif key in ('specularTint', 'subsurfaceRadius'):
                 if any(not math.isfinite(x) or x < 0 for x in value):
-                    raise ValueError(f'{material.name} 的 specularTint 分量必须有限且不小于 0')
+                    raise ValueError(f'{material.name} 的 {key} 分量必须有限且不小于 0')
+            elif key == 'subsurfaceScale':
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError(f'{material.name} 的 subsurfaceScale 必须有限且不小于 0')
+            elif key == 'subsurfaceAnisotropy':
+                if not math.isfinite(value) or not -1 <= value <= 1:
+                    raise ValueError(f'{material.name} 的 subsurfaceAnisotropy 必须在 [-1, 1] 内')
             elif any(not 0 <= x <= 1 for x in (value if isinstance(value, list) else [value])):
                 raise ValueError(f'{material.name} 的材质参数超出 [0, 1]')
     # 场景包契约 3.5：自发光 = emissionColor × emissionStrength；取缺省值（强度 0、颜色 [1, 1, 1]）的不写。

@@ -37,7 +37,7 @@
 //                         film_clamp_contribution。没有它时只有上游的亮度夹取
 //   light_passes          北冥：光路通道那一趟（gpu.rs `KernelVariant::light_passes`；请求了光路通道时颜色那一趟之后再跑）：
 //                         每次贡献另按光路分进 film 里光路通道那一块（film.wgsl），颜色、灯组等其余各格不写。没有它时内核里没有这几样
-//   n2_closures           北冥：场景含 Cycles 透射/玻璃/折射/薄壁（`FEAT & F_TRANSMISSION != 0`）：将 `MAX_CLOSURE` 扩至 6 并按指针传着色点，
+//   n2_closures           北冥：场景含 Cycles 透射/玻璃/折射/薄壁或次表面散射（`FEAT & (F_TRANSMISSION | F_SUBSURFACE) != 0`）：将 `MAX_CLOSURE` 扩至 6 并按指针传着色点，
 //                         非 N2 场景关闭保持 `MAX_CLOSURE = 4` 与逐字不变的着色器源码
 // The numbers a variant is compiled for are WESL constants (`import constants::`, gpu.rs `KernelVariant::constants`): the
 // uniform tables' lengths, the loop guard's limit.
@@ -109,6 +109,7 @@ fn approx(a: u32) -> bool { return (APPROX & a) != 0u; }
 override FEAT: u32 = 0xffffffffu;
 const F_MASKED: u32 = 1u;
 const F_TRANSMISSION: u32 = 2u; // 北冥：Cycles 透射 / 玻璃 / 折射 / 薄壁（N2a，同步开启 WESL n2_closures 变体位）
+const F_SUBSURFACE: u32 = 4u;   // 北冥：Cycles 次表面散射 / 半透漫射（N2b，与 F_TRANSMISSION 共同开启 WESL n2_closures 变体位）
 const F_FOG: u32 = 64u;
 const F_VOLUME: u32 = 128u;
 const F_TEX: u32 = 256u;
@@ -265,7 +266,12 @@ struct Material {
     anisotropic_rotation: f32,      // 各向异性的旋转（圈数），默认 0。已落地（同上）
     cycles_transmission: f32,       // Cycles 原理化透射权重（0 到 1，与 ThreeRT layer.x 物理隔离）。已落地（F_TRANSMISSION 的内核读）
     volume_index: u32,              // 物体体积表下标（0xffffffff 表示无体积，预留给 N2c）
-    reserved: array<vec4<f32>, 5>,  // 第 21 到 25 格，预留，全 0（清漆、绒面、薄膜、次表面的参数用到时在这里起名）
+    subsurface_radius: vec3<f32>,   // 第 21 格。次表面散射半径（已乘 scale，米，各通道 ≥ 0）。已落地（F_SUBSURFACE 的内核读）
+    subsurface_weight: f32,         // 次表面散射权重（0 到 1）。已落地（F_SUBSURFACE 的内核读）
+    subsurface_ior: f32,            // 第 22 格。次表面折射率（默认 1.4，供 Random Walk Skin 与独立 SSS 使用）。已落地
+    subsurface_anisotropy: f32,     // 次表面各向异性（Random Walk [-0.99, 0.99]，Skin/Burley [-0.99, 0.9]）。已落地
+    reserved22: vec2<f32>,          // 第 22 格 zw 预留，全 0
+    reserved: array<vec4<f32>, 3>,  // 第 23 到 25 格，预留，全 0（清漆、绒面、薄膜用到时在这里起名）
 };
 // 材质记录 flags 的位（Rust 一侧同名：scene::MATERIAL_FLAG_*，库测试逐个比数值）。空闲的位取用前要登记。
 const MATERIAL_FLAG_MULTISCATTER: u32 = 1u << 0u;        // 微表面做多重散射的能量补偿（Cycles 的 distribution 选多重散射 GGX）。
@@ -274,15 +280,22 @@ const MATERIAL_FLAG_NO_LEGACY_FUNCTION: u32 = 1u << 1u;  // 不走上游的材�
 const MATERIAL_FLAG_ANISOTROPIC: u32 = 1u << 2u;         // 北冥：可能各向异性（参数大于 0 或节点图接了 anisotropic），节点图带切线。
                                                          // 宿主按它定 F_ANISOTROPIC，着色器不读
 const MATERIAL_FLAG_CYCLES_TRANSMISSION: u32 = 1u << 3u; // 北冥：Cycles 原理化透射（读 cycles_transmission，与 ThreeRT layer.x 隔离）
-const MATERIAL_FLAG_THIN_WALLED: u32 = 1u << 4u;         // 北冥：OpenPBR 薄壁电介质（Thin Wall，仅对 Cycles 原理化透射生效）
+const MATERIAL_FLAG_THIN_WALLED: u32 = 1u << 4u;         // 北冥：OpenPBR 薄壁电介质（Thin Wall，对 Cycles 原理化透射、薄壁次表面及独立半透生效）
+const MATERIAL_FLAG_SUBSURFACE: u32 = 1u << 5u;          // 北冥：Cycles 次表面散射（读 subsurface_*，与 F_SUBSURFACE 联动）
 const MATERIAL_FLAG_CLASS_SHIFT: u32 = 8u;               // 第 8 到 11 位：闭包大类（MATERIAL_CLASS_*）。
 const MATERIAL_FLAG_CLASS_MASK: u32 = 0xfu << 8u;
+const MATERIAL_FLAG_SSS_METHOD_SHIFT: u32 = 12u;         // 第 12 到 13 位：次表面算法（0 = RANDOM_WALK, 1 = BURLEY, 2 = RANDOM_WALK_SKIN）
+const MATERIAL_FLAG_SSS_METHOD_MASK: u32 = 0x3u << 12u;
+const MATERIAL_SSS_RANDOM_WALK: u32 = 0u;
+const MATERIAL_SSS_BURLEY: u32 = 1u;
+const MATERIAL_SSS_RANDOM_WALK_SKIN: u32 = 2u;
 const MATERIAL_CLASS_SURFACE: u32 = 0u;
 const MATERIAL_CLASS_EMISSION: u32 = 1u;
 const MATERIAL_CLASS_TRANSPARENT: u32 = 2u;
 const MATERIAL_CLASS_TOON: u32 = 3u;
 const MATERIAL_CLASS_GLASS: u32 = 4u;                    // 北冥：独立 Glass BSDF
 const MATERIAL_CLASS_REFRACTION: u32 = 5u;               // 北冥：独立 Refraction BSDF
+const MATERIAL_CLASS_SUBSURFACE: u32 = 6u;               // 北冥：独立 Subsurface Scattering（薄壁位关闭）或 Translucent BSDF（薄壁位开启）
 // See scene::GpuLight (x = volumetric scattering scale, specular scale, rect barn-door cosine, -).
 // 北冥：cy 是照 Cycles 的 KernelLight 加的一格（src/scene.rs GpuLight 的 cy）：eval_fac 与 one_minus_cosangle 的位、灯光链接的
 // 成员掩码、灯组槽位与 SHADER_USE_MIS。存成整数：浮点格里放小整数的位会被驱动冲成 0
@@ -411,12 +424,15 @@ fn emitter_tri_at(i: u32) -> EmitterTri {
         let st = table_f(b + 18u);
         let fl = tables[b + 19u];
         let an = tables[b + 20u];
+        let ss0 = table_f(b + 21u);
+        let ss1 = table_f(b + 22u);
         return Material(table_f(b), table_f(b + 1u), table_f(b + 2u), table_i(b + 3u), table_i(b + 4u), table_f(b + 5u), table_f(b + 6u), table_f(b + 7u),
             array<vec4<f32>, 8>(table_f(b + 8u), table_f(b + 9u), table_f(b + 10u), table_f(b + 11u), table_f(b + 12u), table_f(b + 13u), table_f(b + 14u), table_f(b + 15u)),
             array<i32, 8>(t0.x, t0.y, t0.z, t0.w, t1.x, t1.y, t1.z, t1.w),
             st.xyz, st.w, bitcast<f32>(fl.x), fl.y, fl.z, fl.w,
             bitcast<f32>(an.x), bitcast<f32>(an.y), bitcast<f32>(an.z), an.w,
-            array<vec4<f32>, 5>(table_f(b + 21u), table_f(b + 22u), table_f(b + 23u), table_f(b + 24u), table_f(b + 25u)));
+            ss0.xyz, ss0.w, ss1.x, ss1.y, ss1.zw,
+            array<vec4<f32>, 3>(table_f(b + 23u), table_f(b + 24u), table_f(b + 25u)));
     }
     fn light_at(i: u32) -> Light {
         let b = P.table_first[0].z + i * LIGHT_VEC4;

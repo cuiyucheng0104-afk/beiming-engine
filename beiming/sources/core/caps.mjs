@@ -6,8 +6,8 @@
 export const LIGHT_PATHS = ['diffuseDirect', 'diffuseIndirect', 'glossyDirect', 'glossyIndirect', 'transmissionDirect', 'transmissionIndirect', 'emission', 'environment'];
 const SPLIT = '按相机射线第一次命中处的闭包权重分类，不乘表面颜色：逐像素的累加和除以同类表面颜色的累加和（Cycles 读出时的除法）';
 const LIGHT_PATH_NOTE = {
-  diffuseDirect: `第一次命中处阴影射线照到的灯，加材质采样第 1 次弹射打中的自发光与背景；${SPLIT}`,
-  diffuseIndirect: `更深的弹射；${SPLIT}`,
+  diffuseDirect: `第一次命中处阴影射线照到的灯（含次表面出口与 Translucent 背面直接光），加材质采样第 1 次弹射打中的自发光与背景；${SPLIT}`,
+  diffuseIndirect: `更深的漫反射、次表面与 Translucent 弹射；${SPLIT}`,
   glossyDirect: `同 diffuseDirect，光泽一类；${SPLIT}`,
   glossyIndirect: `同 diffuseIndirect，光泽一类；${SPLIT}`,
   transmissionDirect: `透射一类，份额是 1 减漫反射减光泽（含 Principled 透射、薄壁玻璃、Glass 与 Refraction BSDF）；${SPLIT}`,

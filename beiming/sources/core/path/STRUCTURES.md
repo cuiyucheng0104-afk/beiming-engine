@@ -93,7 +93,9 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | 19 | `flags` | u32 | 按位的标志，见登记表 | 第 0 位已落地，其余已定义 |
 | 19 | `pattern_first`、`pattern_count` | u32 | 这个材质的图案节点在节点表里的起点与个数（以节点计） | 已落地（1.2.6：场景包读入器填，`F_PATTERN` 的内核读） |
 | 20 | `anisotropic`、`anisotropic_rotation`、`cycles_transmission`、`volume_index` | f32、f32、f32、u32 | 各向异性（0 到 1，默认 0）、各向异性的旋转（圈数，默认 0）；Cycles 透射权重（与上游 `layer.x` 物理隔离，1.2.12）；体积槽位索引（默认 `0xffffffffu` 表示无，预留给 N2c） | 前三项已落地（1.2.11、1.2.12）；`volume_index` 已定义 |
-| 21 到 25 | `reserved` | 5 个 vec4 f32 | 预留，全 0。给清漆、绒面、透射、薄膜、次表面的参数；用到的人在这里起名 | 预留 |
+| 21 | `subsurface_radius`、`subsurface_weight` | vec3 f32、f32 | 次表面散射三通道半径（已乘 `subsurfaceScale`，米，≥ 0）与次表面权重（0 到 1） | 已落地（1.2.13） |
+| 22 | `subsurface_ior`、`subsurface_anisotropy`、`reserved22` | f32、f32、vec2 f32 | 次表面折射率（默认 1.4）与相位各向异性（[-1, 1]），`zw` 留空 2 float | 已落地（1.2.13） |
+| 23 到 25 | `reserved` | 3 个 vec4 f32 | 预留，全 0（连同 `reserved22` 共 14 float 空闲）。给清漆、绒面、薄膜的参数；用到的人在这里起名 | 预留 |
 
 几条说明：
 
@@ -319,7 +321,9 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 
 以后要的新问法各加一个新函数，不改已有的。现在定了签名的一个：
 
-`trace_local(ray, object, lcg_state, max_hits) → LocalIntersection { num_hits, hits, lcg_state }`：只查同一个物体（`tmin < t < tmax`），至多留 `LOCAL_MAX_HITS`（4）个命中，照 Cycles 的 `scene_intersect_local` 与它在处理器上的收命中规则（`kernel/device/cpu/bvh.h` 的 `kernel_embree_filter_occluded_local_func_impl`）：与已留下的命中距离相同的不算；`num_hits` 是找到的命中总数（照 Cycles，可以大于 `max_hits`），`hits` 里前 `min(num_hits, max_hits)` 个有效（`LocalHit { t, tri, u, v, inst }`，1.2.6 加 `inst`），满了之后按蓄水池抽样随机替换；`max_hits` 为 0 只问有没有命中（找到第一个就返回，`num_hits` 记 1）。用过之后的小随机数状态在返回值里带回（这门语言没法把成员的指针传进函数）。要跳过的图元同 `trace`，读 `trace_self`（遮蔽节点设它）。**已落地（1.2.6）**：倒角节点（`max_hits` 4）与 `onlyLocal` 的遮蔽节点（`max_hits` 0）调。
+`trace_local(ray, object, lcg_state, max_hits) → LocalIntersection { num_hits, hits, lcg_state }`：只查同一个物体（`tmin < t < tmax`），至多留 `LOCAL_MAX_HITS`（4）个命中，照 Cycles 的 `scene_intersect_local` 与它在处理器上的收命中规则（`kernel/device/cpu/bvh.h` 的 `kernel_embree_filter_occluded_local_func_impl`）：与已留下的命中距离相同的不算；`num_hits` 是找到的命中总数（照 Cycles，可以大于 `max_hits`），`hits` 里前 `min(num_hits, max_hits)` 个有效（`LocalHit { t, tri, u, v, inst }`，1.2.6 加 `inst`），满了之后按蓄水池抽样随机替换；`max_hits` 为 0 只问有没有命中（找到第一个就返回，`num_hits` 记 1）。用过之后的小随机数状态在返回值里带回（这门语言没法把成员的指针传进函数）。要跳过的图元同 `trace`，读 `trace_self`（遮蔽节点设它）。**已落地（1.2.6）**：倒角节点（`max_hits` 4）、`onlyLocal` 的遮蔽节点（`max_hits` 0）与 Christensen-Burley 次表面磁盘投影（1.2.13）调。
+
+`trace_local_closest(ray, object) → Hit`（1.2.13，仅编入 `n2_closures` 变体）：只查同一个物体（`tmin < t < tmax`）的最近命中（跳过 `trace_self`，含过程几何 `F_PROC` 与模型实例 `F_INST`），对应 Cycles Random Walk SSS 的 `scene_intersect_local<true>`（`max_hits = 1`）。软件求交做一遍近远序 BVH 裁剪遍历并叠加局部过程几何遍历；硬件求交先走不透明快路径 `TRACE_QUERY_OPAQUE`，若未命中同物体或被自身/异物体挡住则回退至唯一 `trace_query` 语句内的 `TRACE_QUERY_LOCAL_CLOSEST` 候选过滤循环（`RAY_FLAG_FORCE_NO_OPAQUE` + `rayQueryConfirmIntersection` + 局部过程几何 `(tmax, pg, pprim, pinst)` 择近），无 64 步截断、无厂商分支；原 `trace_local` 保持冻结。
 
 两条求交路做法不同。软件求交：一遍 BVH 遍历，叶子里按物体号过滤，收齐区间里的全部命中。硬件求交：不新增光线查询的源码位置，在 `trace_hw.wgsl` 的 `trace_opaque_from`（`trace_opaque` 加一个起始距离，查询语句仍是 `trace_query` 里那一处）上按距离步进：起点固定在 `ray.P`，每步从上一个命中的距离之后的下一个 f32 查起，按物体号过滤，最多 `LOCAL_STEPS`（16）步；不用候选循环（上游记录过候选循环在苹果显卡上丢命中），不经镂空的透明度测试。1.2.6 的第一版每步从上一个命中处出发、只跳过刚命中的三角形，射线正打在公共边上时会在两侧两个三角形之间来回打、把步数用完。步进拼出来的多命中可靠到什么程度，用 `../chassis/localhits.mjs` 量（同一个场景包、同一个种子、每像素 1 个样本，硬件与软件求交各渲一遍，降噪法线在倒角带状区里夹角超过 0.05° 的像素份额；两遍的随机数完全相同，这个份额是步进漏命中或多出命中的上界，蓄水池的次序不同也算在里面）：【实测】苹果显卡（M5 Pro），内核源码摘要 233a9a7cfe936caf，8 个种子：`l4-bevel` 带状区 0/10787、带状区外 0/202820（最大夹角 0.004°、0.001°）；`part_03B`（1.2 万三角的零件）带状区 19/1927（0.99%）、带状区外 0/948453。`part_03B` 带状区里超过 0.05° 的 19 个像素夹角在 0.050° 到 0.132° 之间，不是漏掉或多出一个命中（那样差的是度的量级），是两条求交路的舍入差；把 `LOCAL_MAX_HITS` 临时加到 16（不再随机留子集）、`LOCAL_STEPS` 加到 128 各量一次，仍是 19/1927，所以也不来自蓄水池的子集与步数上限。第一版（每步从命中处出发）同样是 18/1927。镜像件共用网格合入之后（内核源码摘要 25e5d63441f57be7）苹果显卡同一量法：`l4-bevel` 带状区 0/10787、带状区外 0/202820（最大夹角 0.004°、0.001°）；`part_03B` 带状区 30/1927（1.56%，最大夹角 0.298°）、带状区外 0/948453（最大夹角 0.009°）：仍在 1° 以下，不是漏掉或多出一个命中的量级，但比合入之前多了 11 个像素、最大夹角由 0.132° 变成 0.298°，是哪一处带来的没有查。【实测】英伟达显卡（RTX 5090，Vulkan），内核源码摘要 72b9ca3a7047ac4a（镜像件共用网格合入之前的源码），8 个种子：`l4-bevel` 带状区 0/10787、带状区外 0/202820（最大夹角 0.005°、0.001°）；`part_03B` 带状区 38/1927（1.97%），最大夹角 174.0°，带状区外 0/948453（最大夹角 0.014°）。174° 不是舍入（舍入差在 0.1° 的量级，苹果显卡最大 0.132°）：英伟达硬件求交下的局部多命中在真包上有不一致，当时原因未查。【实测，后来查清】不是局部求交：在内核里把每个倒角样本的命中个数、命中距离之和与相机命中的几何法线写进反照率层，两台机器同种子各量 8 个种子（英伟达 52 个、苹果 30 个不一致像素），每个样本的命中个数两条路全部相同，只有 174° 那一个像素例外，而那个像素是相机射线正打在轮廓棱上（两条路的命中点只差 1e-6）：硬件求交打中背面一侧的三角形、软件求交打中正面一侧，几何法线差 135°，倒角的取盘轴随之不同、最后又按背面把法线取反，才差到 174°。其余不一致像素的命中个数相同、距离只差舍入，其中英伟达 19 个、苹果 13 个是相机射线打中了相邻的另一个三角形（几何法线差 1e-4 以上），夹角都在 0.3° 以下。所以 `localhits.mjs` 改成同种子再各渲一遍「倒角不起作用」的程序，那里法线就已不一致的像素（相机射线打中的三角形不同）记作 `camera`、不算进带状区：英伟达 `camera` 1 个，带状区 51/1926（2.65%，最大夹角 0.218°），苹果 `camera` 0 个，带状区 30/1927（1.56%，最大夹角 0.298°），带状区外两台都是 0。带状区里余下的不一致是两条路求交舍入经倒角放大（倒角半径 3.5 毫米，命中点差 1e-6 米、掠射时距离差更大），不是漏掉或多出命中；硬件求交的步进不用改。阴影类的问法只许判断挡没挡住，不许读返回的三角号。硬件求交下按物体过滤可见类同样是已知限制，之前只在软件求交上保证。
 
@@ -425,6 +429,11 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | | `PRNG_SURFACE_BSDF` | 3 | 3：前两个定方向，第三个选闭包并复用 | 已落地（移植的闭包用前两个定方向、第三个选闭包；上游顶替不用它） |
 | | `PRNG_SURFACE_AO` | 4 | 2，分支版 | 已落地（遮蔽节点） |
 | | `PRNG_SURFACE_BEVEL` | 5 | 2，分支版 | 已落地（倒角节点；局部求交取子集的小随机数状态照 Cycles 由 `lcg_state_init` 从像素种子、偏移、样本号与常数 0x64c6a40e 起） |
+| 次表面随机游走 / 磁盘 | `PRNG_SUBSURFACE_BSDF`、`PRNG_SUBSURFACE_DISK` | 0 | 2 | 已落地（1.2.13，入口散射方向 / Burley 磁盘轴与半径；在 `rng_offset` 步进并经 `rng_scramble_offset` 掩码 `& 0x7ffffffcu` 留在 `0x` 名字空间后取用） |
+| | `PRNG_SUBSURFACE_COLOR_CHANNEL`、`PRNG_SUBSURFACE_DISK_RESAMPLE` | 1 | 1 | 已落地（1.2.13，随机游走通道选择 / Burley 命中重采样） |
+| | `PRNG_SUBSURFACE_SCATTER_DISTANCE` | 2 | 1 | 已落地（1.2.13，自由程距离采样） |
+| | `PRNG_SUBSURFACE_GUIDE_STRATEGY` | 3 | 1 | 已落地（1.2.13，Dwivedi 前/后向引导策略选择） |
+| | `PRNG_SUBSURFACE_GUIDE_DIRECTION` | 4 | 2 | 已落地（1.2.13，HG / Dwivedi 散射方向采样） |
 
 每次弹射 16 个位置里其余的去向见登记表。
 
@@ -448,7 +457,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 - **新写的代码不许用 `rng_legacy`。** 哪个决定照 Cycles 移植完了，就把它的槽位删掉、改用 `PRNG_*`。
 - 上游对父编号异或 `0x40000000`、`0x80000000` 派生兄弟流的写法原样保留（它们只当 `rng_sub` 的输入）。
 - 介质跟踪用的白噪声（`rng_hash`）的编号都从 `rng_sub` 来，种子与样本号读路径状态。
-- 以后移植次表面时要重新核一次：Cycles 的次表面把整个偏移哈希成一个 32 位的数，要确认它不落进后两个名字空间。
+- 次表面随机游走（1.2.13）通过 `rng_scramble_offset(offset, seed) = hash_hp_seeded_uint(offset, seed) & 0x7ffffffcu` 打乱偏移，最高位恒为 0（保证留在 `0x` 名字空间、绝不撞入 `rng_legacy` 与 `rng_sub`）且低两位清零，65 次弹射 × 256 步随机游走的全部次表面维度均已纳入 `sample.rs::the_dimension_ids_are_distinct` 碰撞单测。
 
 上游槽位现在的占用见登记表。
 
@@ -729,7 +738,11 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | 5 | `CLOSURE_BSDF_MICROFACET_GGX_GLASS` | 已落地（1.2.12，Cycles 实体 GGX 玻璃反射+折射+多散射能量补偿） | 移植闭包 |
 | 6 | `CLOSURE_BSDF_MICROFACET_GGX_REFRACTION` | 已落地（1.2.12，Cycles GGX 纯折射） | 移植闭包 |
 | 7 | `CLOSURE_BSDF_THIN_GLASS_TRANSMISSION` | 已落地（1.2.12，OpenPBR 薄壁玻璃透射瓣） | 移植闭包 |
-| 8 起 | | 空闲 | |
+| 8 | `CLOSURE_BSDF_TRANSLUCENT` | 已落地（1.2.13，背面余弦透射漫反射，供薄壁次表面与独立 Translucent BSDF） | 移植闭包 |
+| 9 | `CLOSURE_BSSRDF_BURLEY` | 已落地（1.2.13，Christensen-Burley 三轴 MIS 磁盘次表面散射） | 移植闭包 |
+| 10 | `CLOSURE_BSSRDF_RANDOM_WALK` | 已落地（1.2.13，Van de Hulst 映射 + Dwivedi 双向引导随机游走次表面散射） | 移植闭包 |
+| 11 | `CLOSURE_BSSRDF_RANDOM_WALK_SKIN` | 已落地（1.2.13，Chiang 映射 + 独立 IOR 随机游走皮肤次表面散射） | 移植闭包 |
+| 12 起 | | 空闲 | |
 
 ### 材质 `flags` 的位（`Material.flags`）
 
@@ -741,12 +754,14 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | 1 | `MATERIAL_FLAG_NO_LEGACY_FUNCTION` | 已定义 | 不走上游的材质函数（图案节点、节点图编译器） |
 | 2 | `MATERIAL_FLAG_ANISOTROPIC` | 已落地（1.2.11） | 可能各向异性（`anisotropic` 大于 0 或节点图接了它），节点图带切线；宿主按它定 `F_ANISOTROPIC`，着色器不读 |
 | 3 | `MATERIAL_FLAG_CYCLES_TRANSMISSION` | 已落地（1.2.12） | 原理化 BSDF 启用 Cycles 透射（读 slot 20.z `cycles_transmission`，与 ThreeRT `layer.x`/`F_GLASS` 隔离） |
-| 4 | `MATERIAL_FLAG_THIN_WALLED` | 已落地（1.2.12） | 薄壁开关（OpenPBR Thin Glass 双瓣与光滑薄壁透明阴影） |
-| 5 到 7 | | 空闲 | |
-| 8 到 11 | `MATERIAL_FLAG_CLASS_SHIFT`、`MATERIAL_FLAG_CLASS_MASK` | 已落地（1.2.12） | 闭包大类：`MATERIAL_CLASS_SURFACE`（0）、`MATERIAL_CLASS_EMISSION`（1）、`MATERIAL_CLASS_TRANSPARENT`（2）、`MATERIAL_CLASS_TOON`（3）、`MATERIAL_CLASS_GLASS`（4，1.2.12）、`MATERIAL_CLASS_REFRACTION`（5，1.2.12）；6 到 15 空闲 |
-| 12 到 31 | | 空闲 | |
+| 4 | `MATERIAL_FLAG_THIN_WALLED` | 已落地（1.2.12、1.2.13） | 薄壁开关（OpenPBR Thin Glass 双瓣、薄壁次表面与独立 Translucent 闭包） |
+| 5 | `MATERIAL_FLAG_SUBSURFACE` | 已落地（1.2.13） | 原理化 BSDF 或独立闭包启用次表面散射（读 slot 21–22，触发 `F_SUBSURFACE`） |
+| 6 到 7 | | 空闲（预留给 N2c `VOLUME_ONLY` / `HAS_VOLUME`） | |
+| 8 到 11 | `MATERIAL_FLAG_CLASS_SHIFT`、`MATERIAL_FLAG_CLASS_MASK` | 已落地（1.2.12、1.2.13） | 闭包大类：`MATERIAL_CLASS_SURFACE`（0）、`MATERIAL_CLASS_EMISSION`（1）、`MATERIAL_CLASS_TRANSPARENT`（2）、`MATERIAL_CLASS_TOON`（3）、`MATERIAL_CLASS_GLASS`（4，1.2.12）、`MATERIAL_CLASS_REFRACTION`（5，1.2.12）、`MATERIAL_CLASS_SUBSURFACE`（6，1.2.13，配合 `MATERIAL_FLAG_THIN_WALLED` 区分独立 `subsurface_scattering` 与 `translucent`）；7 到 15 空闲 |
+| 12 到 13 | `MATERIAL_FLAG_SSS_METHOD_SHIFT`、`MATERIAL_FLAG_SSS_METHOD_MASK` | 已落地（1.2.13） | 次表面散射方法：`MATERIAL_SSS_RANDOM_WALK`（0）、`MATERIAL_SSS_BURLEY`（1）、`MATERIAL_SSS_RANDOM_WALK_SKIN`（2） |
+| 14 到 31 | | 空闲 | |
 
-材质记录的预留格：第 21 到 25 格（`reserved`，共 5 个 vec4）空着。
+材质记录的预留格：第 22 格 `zw`（`reserved22`，2 float）与第 23 到 25 格（`reserved`，3 个 vec4 = 12 float），合计 14 float 空着。
 
 ### 每次弹射的随机维度（`state.rng_offset` 加这个数）
 
@@ -837,7 +852,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `pixel_filter` | 开关 | 已落地（1.2.0 加） | 成像：这次渲染查像素滤波表。开了相机射线的像素内偏移经 `filter_table_read` 查全局参数的 `filter_table`；关着时偏移就是像素滤波的两个随机数本身（盒式宽 1），内核与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `filter_table.use_filter_table` 决定 |
 | `light_passes` | 开关 | 已落地（1.2.8 加；1.2.11 起恢复一趟合流） | 输出通道：这次渲染请求了光路通道。开了与颜色、灯组、降噪特征在同一趟里把每次贡献按光路分进光路通道那一块，相机首次命中处写三类表面颜色；第 0 次弹射份额不读 `bs.eval` 以保持三家显卡颜色逐位相同。关着时内核里没有这几样，与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `film.film_lightpath_first` 不是 0 决定，见「输出通道」的「光路通道」；库测试 `the_light_passes_switch_is_only_the_light_paths` 守着 |
 | `sample_clamp` | 开关 | 已落地（1.2.0 加） | 成像：这次渲染照 Cycles 的口径夹取。开了每次贡献经 `film_clamp_contribution`；关着时只有上游的亮度夹取，内核与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `integrator` 的两个夹取上限有没有一个不是 0 决定 |
-| `n2_closures` | 开关 | 已落地（1.2.12 加） | N2 闭包扩容与按指针传递：仅 `FEAT & F_TRANSMISSION != 0` 时打开，把 `MAX_CLOSURE` 从 `4u` 升到 `6u` 并启用按 `ptr<function, ShadingPoint>` 传递的分发与直接光入口及薄壁透明穿透，关着时非 N2 场景着色器源码逐字不变 |
+| `n2_closures` | 开关 | 已落地（1.2.12 加；1.2.13 扩展至次表面） | N2 闭包扩容与按指针传递：仅 `FEAT & (F_TRANSMISSION | F_SUBSURFACE) != 0` 时打开，把 `MAX_CLOSURE` 从 `4u` 升到 `6u` 并启用按 `ptr<function, ShadingPoint>` 传递的分发与直接光入口、薄壁透明穿透及次表面散射，关着时非 N2 场景着色器源码逐字不变 |
 | `main` | 入口 | 已落地（上游） | 颜色样本，每个变体都有 |
 | `aux_sample` | 入口 | 已落地（1.1.0 加），只在 `aux` 的变体里 | 输出通道：辅助样本 |
 
@@ -845,7 +860,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 
 ### 场景特性位
 
-内核按场景用到的功能编出不同的变体（上游的办法，`FEAT` 的各位）。北冥加的六位：`F_TRANSMISSION`（第 1 位，1.2.12，同时进 `F_SOURCE` 开启 `n2_closures`）：场景存在 Cycles 透射 / 玻璃 / 折射 / 薄壁材质时打开，与 ThreeRT `F_GLASS` 物理隔离，非 N2 场景编译期完全剔除；`F_SPECULAR_TINT`（第 28 位），见「材质记录」；`F_MANY_LOCAL`（第 26 位，1.2.10）：本地灯（非平行光）多于 `RIS_EXACT` 盏时打开，`direct_light` 在移植的闭包上均匀抽一盏本地灯，别的场景里抽灯那一段编译期去掉；`F_RECT_CAMERA`（第 30 位，1.2.9）：有对相机可见的矩形纯光（灯记录 `cy.w` 不带 `SHADER_EXCLUDE_CAMERA`，只有场景包里 `visibleToCamera` 的矩形灯）时打开，相机射线逐盏看本地灯（`bm_rect_camera`），别的场景里那一段编译期去掉；`F_PATTERN`（第 29 位，1.2.6）：有材质带图案节点（`pattern_count` 不为 0）时打开，材质求值走图案节点的解释器，别的场景里那一段编译期去掉；`F_ANISOTROPIC`（第 31 位，1.2.11）：有材质带 `MATERIAL_FLAG_ANISOTROPIC` 时打开，材质求值读各向异性与切线、金属与电介质高光走各向异性的 GGX，别的场景里那几段编译期去掉。两侧同名，库测试 `feature_bits_are_distinct` 查各位互不相同、两侧同值。
+内核按场景用到的功能编出不同的变体（上游的办法，`FEAT` 的各位）。北冥加的七位：`F_TRANSMISSION`（第 1 位，1.2.12，进 `F_SOURCE` 开启 `n2_closures`）：场景存在 Cycles 透射 / 玻璃 / 折射 / 薄壁材质时打开，与 ThreeRT `F_GLASS` 物理隔离，非 N2 场景编译期完全剔除；`F_SUBSURFACE`（第 2 位，1.2.13，进 `F_SOURCE` 开启 `n2_closures`）：场景存在 Cycles 次表面散射（Random Walk / Random Walk Skin / Burley / 薄壁次表面 / 独立 `subsurface_scattering` / `translucent`）时打开，非 N2 场景编译期完全剔除；`F_SPECULAR_TINT`（第 28 位），见「材质记录」；`F_MANY_LOCAL`（第 26 位，1.2.10）：本地灯（非平行光）多于 `RIS_EXACT` 盏时打开，`direct_light` 在移植的闭包上均匀抽一盏本地灯，别的场景里抽灯那一段编译期去掉；`F_RECT_CAMERA`（第 30 位，1.2.9）：有对相机可见的矩形纯光（灯记录 `cy.w` 不带 `SHADER_EXCLUDE_CAMERA`，只有场景包里 `visibleToCamera` 的矩形灯）时打开，相机射线逐盏看本地灯（`bm_rect_camera`），别的场景里那一段编译期去掉；`F_PATTERN`（第 29 位，1.2.6）：有材质带图案节点（`pattern_count` 不为 0）时打开，材质求值走图案节点的解释器，别的场景里那一段编译期去掉；`F_ANISOTROPIC`（第 31 位，1.2.11）：有材质带 `MATERIAL_FLAG_ANISOTROPIC` 时打开，材质求值读各向异性与切线、金属与电介质高光走各向异性的 GGX，别的场景里那几段编译期去掉。两侧同名，库测试 `feature_bits_are_distinct` 查各位互不相同、两侧同值。
 
 ### 不靠机器、靠人复核的
 

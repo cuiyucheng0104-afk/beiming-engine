@@ -180,6 +180,11 @@ fn bsdf_eval(c: Closure, wi: vec3<f32>, wo: vec3<f32>) -> ClosureEval {
             r.eval = e.eval;
             r.pdf = e.pdf;
         }
+        @if(n2_subsurface) if (c.kind == CLOSURE_BSDF_TRANSLUCENT) {
+            let e = bsdf_translucent_eval(c.N, wo);
+            r.eval = e.eval;
+            r.pdf = e.pdf;
+        }
     }
     return r;
 }
@@ -197,6 +202,9 @@ fn bsdf_sample(c: Closure, Ng: vec3<f32>, wi: vec3<f32>, rand: vec3<f32>) -> Mic
         }
         if (c.kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION) {
             return bsdf_thin_glass_transmission_sample(c.N, Ng, wi, c.alpha_x, c.energy_scale, rand.xy);
+        }
+        @if(n2_subsurface) if (c.kind == CLOSURE_BSDF_TRANSLUCENT) {
+            return bsdf_translucent_sample(c.N, Ng, rand.xy);
         }
         if (c.kind == CLOSURE_BSDF_TRANSPARENT) {
             return MicrofacetSample(LABEL_TRANSMIT | LABEL_TRANSPARENT, vec3<f32>(1e6), -wi, 1e6);
@@ -228,7 +236,7 @@ fn bsdf_eval_accum(e: ptr<function, BsdfEval>, kind: u32, value: vec3<f32>) {
 }
 
 @if(n2_closures) fn bsdf_eval_accum_c(e: ptr<function, BsdfEval>, c: Closure, wo: vec3<f32>, value: vec3<f32>) {
-    if (c.kind == CLOSURE_BSDF_DIFFUSE) {
+    if (c.kind == CLOSURE_BSDF_DIFFUSE || c.kind == CLOSURE_BSDF_TRANSLUCENT) {
         (*e).diffuse += value;
     } else if (c.kind == CLOSURE_BSDF_MICROFACET_GGX) {
         (*e).glossy += value;
@@ -292,15 +300,27 @@ fn bsdf_eval_mis_bump_one(c: Closure, Ns: vec3<f32>, wi: vec3<f32>, wo: vec3<f32
     return r;
 }
 
-// 北冥：N2a 透射/玻璃/折射/薄壁闭包求值与 MIS 入口按几何法线 Ng 严格核对反射（dot(Ng, wo) > 0）
+// 北冥：N2a/N2b 透射/玻璃/折射/薄壁/半透闭包求值与 MIS 入口按几何法线 Ng 严格核对反射（dot(Ng, wo) > 0）
 // 与透射（dot(Ng, wo) < 0）侧，与采样端 bsdf_sample 判据保持一致，防止 N != Ng 时混入错侧直接光。
+@if(n2_closures) fn closure_is_bssrdf(kind: u32) -> bool {
+    return kind == CLOSURE_BSSRDF_BURLEY || kind == CLOSURE_BSSRDF_RANDOM_WALK || kind == CLOSURE_BSSRDF_RANDOM_WALK_SKIN;
+}
+
+@if(n2_closures) fn closure_is_diffuse_like(kind: u32) -> bool {
+    return kind == CLOSURE_BSDF_DIFFUSE || kind == CLOSURE_BSDF_TRANSLUCENT;
+}
+
+@if(n2_closures) fn closure_is_diffuse_albedo_kind(kind: u32) -> bool {
+    return kind == CLOSURE_BSDF_DIFFUSE || kind == CLOSURE_BSDF_TRANSLUCENT || closure_is_bssrdf(kind);
+}
+
 @if(n2_closures) fn closure_ng_side_ok(c: Closure, Ng: vec3<f32>, wo: vec3<f32>) -> bool {
     let cos_NgO = dot(Ng, wo);
     if (c.kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS) {
         let cos_NO = dot(c.N, wo);
         return (cos_NO > 0.0 && cos_NgO > 0.0) || (cos_NO < 0.0 && cos_NgO < 0.0);
     }
-    if (c.kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION || c.kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION) {
+    if (c.kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION || c.kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION || c.kind == CLOSURE_BSDF_TRANSLUCENT) {
         return cos_NgO < 0.0;
     }
     if (c.kind == CLOSURE_BSDF_MICROFACET_GGX && c.fresnel_type == FRESNEL_NONE) {
@@ -311,8 +331,10 @@ fn bsdf_eval_mis_bump_one(c: Closure, Ns: vec3<f32>, wi: vec3<f32>, wo: vec3<f32
 
 @if(n2_closures) fn bsdf_eval_mis_bump_one_n2(c: Closure, Ns: vec3<f32>, Ng: vec3<f32>, wi: vec3<f32>, wo: vec3<f32>, e: ptr<function, BsdfEval>) -> vec2<f32> {
     var r = vec2<f32>(0.0, c.sample_weight);
+    // Cycles _surface_shader_bsdf_eval_mis: BSSRDF 不做 BSDF 直接光求值，但计入 sum_sample_weight 保持多闭包 MIS 无偏
+    if (closure_is_bssrdf(c.kind)) { return r; }
     if (!closure_ng_side_ok(c, Ng, wo)) { return r; }
-    let bump_shadowing = bump_shadowing_term(Ns, c.N, wo, true, c.kind == CLOSURE_BSDF_DIFFUSE);
+    let bump_shadowing = bump_shadowing_term(Ns, c.N, wo, true, closure_is_diffuse_like(c.kind));
     if (bump_shadowing == 0.0) { return r; }
     let ce = bsdf_eval(c, wi, wo);
     if (ce.pdf != 0.0) {
@@ -627,14 +649,57 @@ fn surface_shader_denoising_normal(sd: ShadingPoint, n: vec3<f32>) -> vec3<f32> 
         return kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS || kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION || kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION;
     }
 
+    fn closure_has_backside_eval(kind: u32) -> bool {
+        return closure_is_transmission_kind(kind) || kind == CLOSURE_BSDF_TRANSLUCENT;
+    }
+
     fn surface_shader_has_transmission_p(sd: ptr<function, ShadingPoint>) -> bool {
         let nc = (*sd).num_closure;
-        return (nc > 0u && closure_is_transmission_kind((*sd).closure[0].kind))
-            || (nc > 1u && closure_is_transmission_kind((*sd).closure[1].kind))
-            || (nc > 2u && closure_is_transmission_kind((*sd).closure[2].kind))
-            || (nc > 3u && closure_is_transmission_kind((*sd).closure[3].kind))
-            || (nc > 4u && closure_is_transmission_kind((*sd).closure[4].kind))
-            || (nc > 5u && closure_is_transmission_kind((*sd).closure[5].kind));
+        return (nc > 0u && closure_has_backside_eval((*sd).closure[0].kind))
+            || (nc > 1u && closure_has_backside_eval((*sd).closure[1].kind))
+            || (nc > 2u && closure_has_backside_eval((*sd).closure[2].kind))
+            || (nc > 3u && closure_has_backside_eval((*sd).closure[3].kind))
+            || (nc > 4u && closure_has_backside_eval((*sd).closure[4].kind))
+            || (nc > 5u && closure_has_backside_eval((*sd).closure[5].kind));
+    }
+
+    fn closure_is_bssrdf_at_p(sd: ptr<function, ShadingPoint>, k: u32) -> bool {
+        var kind = CLOSURE_NONE;
+        switch (k) {
+            case 0u: { kind = (*sd).closure[0].kind; }
+            case 1u: { kind = (*sd).closure[1].kind; }
+            case 2u: { kind = (*sd).closure[2].kind; }
+            case 3u: { kind = (*sd).closure[3].kind; }
+            case 4u: { kind = (*sd).closure[4].kind; }
+            default: { kind = (*sd).closure[5].kind; }
+        }
+        return closure_is_bssrdf(kind);
+    }
+
+    // Cycles kernel/integrator/surface_shader.h:475-498: surface_shader_bssrdf_sample_weight
+    fn surface_shader_bssrdf_sample_weight_p(sd: ptr<function, ShadingPoint>, k: u32) -> vec3<f32> {
+        var c: Closure;
+        switch (k) {
+            case 0u: { c = (*sd).closure[0]; }
+            case 1u: { c = (*sd).closure[1]; }
+            case 2u: { c = (*sd).closure[2]; }
+            case 3u: { c = (*sd).closure[3]; }
+            case 4u: { c = (*sd).closure[4]; }
+            default: { c = (*sd).closure[5]; }
+        }
+        var weight = c.weight;
+        let nc = (*sd).num_closure;
+        if (nc > 1u && c.sample_weight > 0.0) {
+            let sw0 = (*sd).closure[0].sample_weight;
+            let sw1 = select(0.0, (*sd).closure[1].sample_weight, nc > 1u);
+            let sw2 = select(0.0, (*sd).closure[2].sample_weight, nc > 2u);
+            let sw3 = select(0.0, (*sd).closure[3].sample_weight, nc > 3u);
+            let sw4 = select(0.0, (*sd).closure[4].sample_weight, nc > 4u);
+            let sw5 = select(0.0, (*sd).closure[5].sample_weight, nc > 5u);
+            let sum = (((sw0 + sw1) + sw2) + sw3) + (sw4 + sw5);
+            weight *= sum / c.sample_weight;
+        }
+        return weight;
     }
 
     fn surface_shader_bsdf_eval_mis_p(sd: ptr<function, ShadingPoint>, wo: vec3<f32>, skip: u32, e: ptr<function, BsdfEval>, sum_pdf_in: f32, sum_sample_weight_in: f32) -> f32 {
@@ -738,7 +803,7 @@ fn surface_shader_denoising_normal(sd: ShadingPoint, n: vec3<f32>) -> vec3<f32> 
         var bs = BsdfSample();
         var m = bsdf_sample(c, (*sd).Ng, (*sd).wi, rand);
         if (m.label != LABEL_NONE && (m.label & LABEL_TRANSMIT) == 0) {
-            m.eval *= bump_shadowing_term((*sd).N, c.N, m.wo, false, c.kind == CLOSURE_BSDF_DIFFUSE);
+            m.eval *= bump_shadowing_term((*sd).N, c.N, m.wo, false, closure_is_diffuse_like(c.kind));
         }
         bs.wo = m.wo;
         bs.label = m.label;
@@ -753,10 +818,10 @@ fn surface_shader_denoising_normal(sd: ShadingPoint, n: vec3<f32>) -> vec3<f32> 
             bs.eval = e;
             bs.pdf = pdf;
             bs.weight = e.sum / pdf;
-            bs.sampled_roughness = select(sqrt(vec2<f32>(c.alpha_x, c.alpha_y)), vec2<f32>(1.0), c.kind == CLOSURE_BSDF_DIFFUSE);
+            bs.sampled_roughness = select(sqrt(vec2<f32>(c.alpha_x, c.alpha_y)), vec2<f32>(1.0), closure_is_diffuse_like(c.kind));
             bs.eta = select(1.0, c.ior, (m.label & LABEL_TRANSMIT) != 0);
         }
-        state.legacy.split_frac = select(vec3<f32>(1.0), vec3<f32>(0.0), c.kind == CLOSURE_BSDF_DIFFUSE);
+        state.legacy.split_frac = select(vec3<f32>(1.0), vec3<f32>(0.0), closure_is_diffuse_like(c.kind));
         return bs;
     }
 
@@ -782,12 +847,12 @@ fn surface_shader_denoising_normal(sd: ShadingPoint, n: vec3<f32>) -> vec3<f32> 
         let nc = (*sd).num_closure;
         let wi = (*sd).wi;
         var albedo = vec3<f32>(0.0);
-        if (nc > 0u && (*sd).closure[0].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo_rt((*sd).closure[0], wi, true, true); }
-        if (nc > 1u && (*sd).closure[1].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo_rt((*sd).closure[1], wi, true, true); }
-        if (nc > 2u && (*sd).closure[2].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo_rt((*sd).closure[2], wi, true, true); }
-        if (nc > 3u && (*sd).closure[3].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo_rt((*sd).closure[3], wi, true, true); }
-        if (nc > 4u && (*sd).closure[4].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo_rt((*sd).closure[4], wi, true, true); }
-        if (nc > 5u && (*sd).closure[5].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo_rt((*sd).closure[5], wi, true, true); }
+        if (nc > 0u && closure_is_diffuse_albedo_kind((*sd).closure[0].kind)) { albedo += closure_albedo_rt((*sd).closure[0], wi, true, true); }
+        if (nc > 1u && closure_is_diffuse_albedo_kind((*sd).closure[1].kind)) { albedo += closure_albedo_rt((*sd).closure[1], wi, true, true); }
+        if (nc > 2u && closure_is_diffuse_albedo_kind((*sd).closure[2].kind)) { albedo += closure_albedo_rt((*sd).closure[2], wi, true, true); }
+        if (nc > 3u && closure_is_diffuse_albedo_kind((*sd).closure[3].kind)) { albedo += closure_albedo_rt((*sd).closure[3], wi, true, true); }
+        if (nc > 4u && closure_is_diffuse_albedo_kind((*sd).closure[4].kind)) { albedo += closure_albedo_rt((*sd).closure[4], wi, true, true); }
+        if (nc > 5u && closure_is_diffuse_albedo_kind((*sd).closure[5].kind)) { albedo += closure_albedo_rt((*sd).closure[5], wi, true, true); }
         return albedo;
     }
 

@@ -926,7 +926,7 @@ fn shadow_ray(t: ShadowTri, P: vec3<f32>, N: vec3<f32>, Ng: vec3<f32>, L: vec3<f
 // 实体玻璃返回 0（不透明阻挡）；光滑薄壁玻璃按 bsdf_thin_glass_fresnel 彩色衰减后继续步进，受 transparent_max_bounce（默认 8）封顶。
 // 调用前可已设 trace_self（跳过出发三角形）；返回前统一清回 TRACE_SELF_NONE。
 @if(n2_closures) fn tr3_cycles(v: vec3<f32>) -> vec3<f32> {
-    if (has(F_TRANSMISSION)) { return v; }
+    if (has(F_TRANSMISSION) || has(F_SUBSURFACE)) { return v; }
     return tr3(v);
 }
 
@@ -1313,7 +1313,7 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
     }
 
     fn light_origin_p(sd: ptr<function, ShadingPoint>, o: vec3<f32>, l: vec3<f32>) -> vec3<f32> {
-        if ((has(F_GLASS) || has(F_TRANSMISSION)) && dot(l, (*sd).Ng) < 0.0) { return offset_origin((*sd).P, -(*sd).Ng); }
+        if ((has(F_GLASS) || has(F_TRANSMISSION) || has(F_SUBSURFACE)) && dot(l, (*sd).Ng) < 0.0) { return offset_origin((*sd).P, -(*sd).Ng); }
         return o;
     }
 

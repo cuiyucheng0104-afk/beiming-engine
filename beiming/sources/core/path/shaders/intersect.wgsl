@@ -129,6 +129,133 @@ fn hit_object(h: Hit) -> u32 {
     _ = trace_query(ray.P, ray.D, ray.tmin, ray.tmax, 0xffu, false, TRACE_QUERY_LOCAL);
     return local_query_res;
 }
+
+// 北冥：只查同一个物体的最近命中（Random Walk SSS 专用，对应 Cycles scene_intersect_local<true> max_hits=1）。
+// 仅收 (ray.tmin, ray.tmax) 内且不等于 trace_self、归属 `object` 的最近命中（含过程几何），无步数截断、无厂商分支；
+// 仅在 n2_subsurface 变体编入，非 SSS 变体零改动。
+@if(!hwrt && n2_subsurface) fn trace_local_closest(ray: Ray, object: u32) -> Hit {
+    let t0 = select(ray.tmin, 0.0, ray.tmin == 0.0);
+    var hit = Hit(ray.tmax, 0xffffffffu, 0.0, 0.0, NO_INST);
+    if (state.legacy.rays_off || !(t0 >= 0.0 && t0 < ray.tmax)) { return hit; }
+    let o = ray.P;
+    let d = ray.D;
+    let inv_d = 1.0 / select(d, vec3<f32>(1e-20), abs(d) < vec3<f32>(1e-20));
+    var stack: array<u32, 48>;
+    var sp = 0u;
+    var node = 0u;
+    loop {
+        let n = nodes[node];
+        if (n.count > 0u) {
+            for (var k = 0u; k < n.count; k++) {
+                let ti = n.left_or_first + k;
+                if (hit_self(ti, NO_INST) || object_of(attrs[ti]) != object) { continue; }
+                let x = intersect_tri(o, d, ti, hit.t);
+                if (x.x > t0 && x.x < hit.t) {
+                    hit = Hit(x.x, ti, x.y, x.z, NO_INST);
+                }
+            }
+            if (sp == 0u) { break; }
+            sp--;
+            node = stack[sp];
+            continue;
+        }
+        let l = n.left_or_first;
+        let r = l + 1u;
+        let nl = nodes[l];
+        let nr = nodes[r];
+        var tl = ray_aabb(o, inv_d, nl.bmin, nl.bmax, hit.t);
+        var tr = ray_aabb(o, inv_d, nr.bmin, nr.bmax, hit.t);
+        if (tl == INF && tr == INF) {
+            if (sp == 0u) { break; }
+            sp--;
+            node = stack[sp];
+            continue;
+        }
+        var near = l;
+        var far = r;
+        if (tr < tl) {
+            near = r;
+            far = l;
+            let tmp = tl; tl = tr; tr = tmp;
+        }
+        node = near;
+        if (tr != INF && sp < 48u) {
+            stack[sp] = far;
+            sp++;
+        }
+    }
+    if (has(F_PROC)) {
+        let first = P.procs.z;
+        for (var k = 0u; k < P.procs.y; k++) {
+            let rec = first + k;
+            let r = instance_at(rec);
+            if (r.info.y != object) { continue; }
+            let lo = proc_point(r, o);
+            let ld = proc_dir(r, d);
+            let inv = 1.0 / select(ld, vec3<f32>(1e-20), abs(ld) < vec3<f32>(1e-20));
+            let h = r.info.x;
+            if (ray_aabb(lo, inv, proc_vec(h + 4u), proc_vec(h + 8u), hit.t) == INF) { continue; }
+            let bw = pword(h + 1u);
+            let nb = pword(h + 12u);
+            let ob = pword(h + 13u);
+            var pstack: array<u32, 48>;
+            var psp = 0u;
+            var pnode = 0u;
+            loop {
+                let w = nb + pnode * 8u;
+                let first_or_left = pword(w + 3u);
+                let count = pword(w + 7u);
+                if (count > 0u) {
+                    for (var q = 0u; q < count; q++) {
+                        let p = pword(ob + first_or_left + q);
+                        if (ray_aabb(lo, inv, proc_vec(bw + p * 6u), proc_vec(bw + p * 6u + 3u), hit.t) == INF) { continue; }
+                        let g = proc_box(rec, p, lo, ld, t0, hit.t);
+                        if (g.t >= 0.0) {
+                            hit = proc_hit(g.t, g, p, rec);
+                        }
+                    }
+                    if (psp == 0u) { break; }
+                    psp--;
+                    pnode = pstack[psp];
+                    continue;
+                }
+                let wl = nb + first_or_left * 8u;
+                let wr = wl + 8u;
+                var ptl = ray_aabb(lo, inv, vec3<f32>(pwordf(wl), pwordf(wl + 1u), pwordf(wl + 2u)), vec3<f32>(pwordf(wl + 4u), pwordf(wl + 5u), pwordf(wl + 6u)), hit.t);
+                var ptr = ray_aabb(lo, inv, vec3<f32>(pwordf(wr), pwordf(wr + 1u), pwordf(wr + 2u)), vec3<f32>(pwordf(wr + 4u), pwordf(wr + 5u), pwordf(wr + 6u)), hit.t);
+                if (ptl == INF && ptr == INF) {
+                    if (psp == 0u) { break; }
+                    psp--;
+                    pnode = pstack[psp];
+                    continue;
+                }
+                var pnear = first_or_left;
+                var pfar = first_or_left + 1u;
+                if (ptr < ptl) {
+                    pnear = pfar;
+                    pfar = first_or_left;
+                    let tmp = ptl; ptl = ptr; ptr = tmp;
+                }
+                pnode = pnear;
+                if (ptr != INF && psp < 48u) {
+                    pstack[psp] = pfar;
+                    psp++;
+                }
+            }
+        }
+    }
+    return hit;
+}
+
+@if(hwrt && n2_subsurface) fn trace_local_closest(ray: Ray, object: u32) -> Hit {
+    let t0 = select(ray.tmin, 0.0, ray.tmin == 0.0);
+    if (state.legacy.rays_off || !(t0 >= 0.0 && t0 < ray.tmax)) { return Hit(ray.tmax, 0xffffffffu, 0.0, 0.0, NO_INST); }
+    let h0 = trace_query(ray.P, ray.D, t0, ray.tmax, 0xffu, false, TRACE_QUERY_OPAQUE);
+    if (h0.tri == 0xffffffffu) { return Hit(ray.tmax, 0xffffffffu, 0.0, 0.0, NO_INST); }
+    if (!hit_self(h0.tri, h0.inst) && h0.t > t0 && h0.t < ray.tmax && hit_object(h0) == object) { return h0; }
+    local_query_obj = object;
+    return trace_query(ray.P, ray.D, t0, ray.tmax, 0xffu, false, TRACE_QUERY_LOCAL_CLOSEST);
+}
 const NO_INST: u32 = 0xffffffffu;
 
 // ------------------------------------------------------------------------------------------------

@@ -47,6 +47,10 @@ const CLOSURE_BSDF_TRANSPARENT: u32 = 4u;      // 透明闭包（bsdf_transparen
 const CLOSURE_BSDF_MICROFACET_GGX_GLASS: u32 = 5u;       // GGX 玻璃（反射 + 折射，广义 Schlick，4 表能量补偿）
 const CLOSURE_BSDF_MICROFACET_GGX_REFRACTION: u32 = 6u;  // GGX 纯折射（FRESNEL_NONE，不做多散射）
 const CLOSURE_BSDF_THIN_GLASS_TRANSMISSION: u32 = 7u;    // OpenPBR 薄壁玻璃透射叶（镜像 GGX 反射，FRESNEL_NONE）
+const CLOSURE_BSDF_TRANSLUCENT: u32 = 8u;                // 半透漫射（bsdf_translucent，独立半透或薄壁次表面透射叶）
+const CLOSURE_BSSRDF_BURLEY: u32 = 9u;                   // Christensen-Burley 圆盘次表面散射
+const CLOSURE_BSSRDF_RANDOM_WALK: u32 = 10u;             // Random Walk 次表面散射（Van de Hulst 映射）
+const CLOSURE_BSSRDF_RANDOM_WALK_SKIN: u32 = 11u;        // Random Walk Skin 次表面散射（偶极子半径 + 50% 漫射入口）
 
 // 菲涅耳种类，数值照 Cycles 的 MicrofacetFresnel。F82_TINT、GENERALIZED_SCHLICK 已落地，其余已定义。
 // （CONDUCTOR 要一个复数折射率，Closure 里还没有放它的字段：种类号先占着，用到时加两个字段。）
@@ -131,6 +135,10 @@ struct ShaderInputs {
     anisotropic: f32,               // 各向异性，0 到 1；没编 F_ANISOTROPIC 的内核里恒 0
     anisotropic_rotation: f32,      // 各向异性的旋转（圈数）；同上
     T: vec3<f32>,                   // 各向异性的切线（世界空间，节点图写）；同上
+    subsurface_weight: f32,         // 次表面权重，0 到 1；没编 F_SUBSURFACE 的内核里恒 0
+    subsurface_radius: vec3<f32>,   // 次表面半径（已乘 scale，米，各通道 ≥ 0）；同上
+    subsurface_ior: f32,            // 次表面折射率（默认 1.4）；同上
+    subsurface_anisotropy: f32,     // 次表面各向异性（[-1, 1]）；同上
 };
 
 // 第一步：填着色点的几何量。不读材质。`sd` 要是刚取的零值（`var sd = ShadingPoint();`）。
@@ -470,6 +478,74 @@ fn closure_store(sd: ptr<function, ShadingPoint>, n: u32, c: Closure) {
     }
 }
 
+// 北冥：照 Cycles kernel/closure/bssrdf.h:270-353 bssrdf_alloc + bssrdf_setup 建立 BSSRDF 闭包与极小半径漫反射回退
+@if(n2_subsurface) fn bssrdf_setup_closures(
+    sd: ptr<function, ShadingPoint>,
+    n: ptr<function, u32>,
+    N: vec3<f32>,
+    weight: vec3<f32>,
+    albedo: vec3<f32>,
+    radius: vec3<f32>,
+    alpha: f32,
+    ior: f32,
+    anisotropy: f32,
+    method: u32,
+) {
+    let sw = closure_sample_weight(weight);
+    if (sw <= 0.0) { return; }
+    var kind = CLOSURE_BSSRDF_RANDOM_WALK;
+    if (method == MATERIAL_SSS_BURLEY) {
+        kind = CLOSURE_BSSRDF_BURLEY;
+    } else if (method == MATERIAL_SSS_RANDOM_WALK_SKIN) {
+        kind = CLOSURE_BSSRDF_RANDOM_WALK_SKIN;
+    }
+    let b_aniso = clamp(anisotropy, -0.99, select(0.9, 0.99, kind == CLOSURE_BSSRDF_RANDOM_WALK));
+    let b_ior = clamp(ior, 1.01, 3.8);
+    let b_alpha = select(alpha, 1.0, kind == CLOSURE_BSSRDF_RANDOM_WALK_SKIN);
+
+    var b_weight = max(weight, vec3<f32>(0.0));
+    var b_radius = max(radius, vec3<f32>(0.0));
+    var diff_weight = vec3<f32>(0.0);
+    var bssrdf_channels = 3u;
+    if (kind == CLOSURE_BSSRDF_BURLEY && (state.flag & PATH_RAY_DIFFUSE_ANCESTOR) != 0u) {
+        bssrdf_channels = 0u;
+        diff_weight = b_weight;
+        b_weight = vec3<f32>(0.0);
+        b_radius = vec3<f32>(0.0);
+    } else {
+        if (b_radius.x < BSSRDF_MIN_RADIUS) { diff_weight.x = b_weight.x; b_weight.x = 0.0; b_radius.x = 0.0; bssrdf_channels -= 1u; }
+        if (b_radius.y < BSSRDF_MIN_RADIUS) { diff_weight.y = b_weight.y; b_weight.y = 0.0; b_radius.y = 0.0; bssrdf_channels -= 1u; }
+        if (b_radius.z < BSSRDF_MIN_RADIUS) { diff_weight.z = b_weight.z; b_weight.z = 0.0; b_radius.z = 0.0; bssrdf_channels -= 1u; }
+    }
+    if (bssrdf_channels < 3u) {
+        let dsw = closure_sample_weight(diff_weight);
+        if (dsw > 0.0 && (*n) < MAX_CLOSURE) {
+            var dc = Closure();
+            dc.kind = CLOSURE_BSDF_DIFFUSE;
+            dc.weight = diff_weight;
+            dc.sample_weight = dsw;
+            dc.N = N;
+            closure_store(sd, *n, dc);
+            *n += 1u;
+        }
+    }
+    if (bssrdf_channels > 0u && (*n) < MAX_CLOSURE) {
+        var bc = Closure();
+        bc.kind = kind;
+        bc.weight = b_weight;
+        bc.sample_weight = abs(average(b_weight)) * f32(bssrdf_channels);
+        bc.N = N;
+        bc.f0 = bssrdf_setup_radius(b_radius, albedo, b_ior, method);
+        bc.f90_or_b = albedo;
+        bc.exponent = b_aniso;
+        bc.alpha_x = b_alpha;
+        bc.alpha_y = b_alpha;
+        bc.ior = b_ior;
+        closure_store(sd, *n, bc);
+        *n += 1u;
+    }
+}
+
 fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) {
     (*sd).emission = inputs.emission;
     (*sd).num_closure = 0u;
@@ -534,6 +610,32 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
                 c.energy_scale = 1.0;
                 closure_store(sd, 0u, c);
                 (*sd).num_closure = 1u;
+            }
+            return;
+        }
+        @if(n2_subsurface) if (mat_class == MATERIAL_CLASS_SUBSURFACE) {
+            let wi = (*sd).wi;
+            let valid_reflection_N = maybe_ensure_valid_specular_reflection((*sd).Ng, wi, inputs.N);
+            let col = max(inputs.base_color, vec3<f32>(0.0));
+            if ((inputs.flags & MATERIAL_FLAG_THIN_WALLED) != 0u) {
+                // 独立 Translucent BSDF（Cycles kernel/svm/closure.h:543-554）
+                let sw = closure_sample_weight(col);
+                if (sw > 0.0) {
+                    c = Closure();
+                    c.kind = CLOSURE_BSDF_TRANSLUCENT;
+                    c.weight = col;
+                    c.sample_weight = sw;
+                    c.N = valid_reflection_N;
+                    c.ior = 1.0;
+                    closure_store(sd, 0u, c);
+                    (*sd).num_closure = 1u;
+                }
+            } else {
+                // 独立 Subsurface Scattering（Cycles kernel/svm/closure.h:1109-1138）
+                let method = (inputs.flags & MATERIAL_FLAG_SSS_METHOD_MASK) >> MATERIAL_FLAG_SSS_METHOD_SHIFT;
+                var n_ss = 0u;
+                bssrdf_setup_closures(sd, &n_ss, valid_reflection_N, col, col, inputs.subsurface_radius, saturate(inputs.roughness), inputs.subsurface_ior, inputs.subsurface_anisotropy, method);
+                (*sd).num_closure = n_ss;
             }
             return;
         }
@@ -741,15 +843,55 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
             weight = closure_layering_weight(closure_albedo(c, wi), weight);
         }
     }
-    // 3. 漫反射（次表面份额是 0：底色乘 (1 − 0) 就是底色）
-    c = Closure();
-    c.weight = inputs.base_color * weight;
-    c.sample_weight = closure_sample_weight(c.weight);
-    if (c.sample_weight > 0.0) {
-        c.kind = CLOSURE_BSDF_DIFFUSE;
-        c.N = N;
-        closure_store(sd, n, c);
-        n += 1u;
+    // 3. 漫反射与次表面散射（Cycles kernel/svm/closure.h:477-524）
+    @if(!n2_subsurface) {
+        c = Closure();
+        c.weight = inputs.base_color * weight;
+        c.sample_weight = closure_sample_weight(c.weight);
+        if (c.sample_weight > 0.0) {
+            c.kind = CLOSURE_BSDF_DIFFUSE;
+            c.N = N;
+            closure_store(sd, n, c);
+            n += 1u;
+        }
+    }
+    @if(n2_subsurface) {
+        var diffuse_weight = inputs.base_color * weight;
+        if (has(F_SUBSURFACE) && (inputs.flags & MATERIAL_FLAG_SUBSURFACE) != 0u && inputs.subsurface_weight > 1e-5) {
+            let clamped_base_color = clamp(inputs.base_color, vec3<f32>(0.0), vec3<f32>(1.0));
+            let sss_weight = clamped_base_color * inputs.subsurface_weight * weight;
+            if ((inputs.flags & MATERIAL_FLAG_THIN_WALLED) != 0u) {
+                // OpenPBR 薄壁次表面（Cycles kernel/closure/bsdf_oren_nayar.h:169-184 bsdf_thin_subsurface_setup）
+                let refl_w = saturate(0.5 * (1.0 - inputs.subsurface_anisotropy)) * sss_weight;
+                let trans_w = saturate(0.5 * (1.0 + inputs.subsurface_anisotropy)) * sss_weight;
+                diffuse_weight = inputs.base_color * (1.0 - inputs.subsurface_weight) * weight + refl_w;
+                let tsw = closure_sample_weight(trans_w);
+                if (tsw > 0.0 && n < MAX_CLOSURE) {
+                    c = Closure();
+                    c.kind = CLOSURE_BSDF_TRANSLUCENT;
+                    c.weight = trans_w;
+                    c.sample_weight = tsw;
+                    c.N = N;
+                    c.ior = 1.0;
+                    closure_store(sd, n, c);
+                    n += 1u;
+                }
+            } else {
+                let method = (inputs.flags & MATERIAL_FLAG_SSS_METHOD_MASK) >> MATERIAL_FLAG_SSS_METHOD_SHIFT;
+                let b_ior = select(fe.y, inputs.subsurface_ior, method == MATERIAL_SSS_RANDOM_WALK_SKIN);
+                bssrdf_setup_closures(sd, &n, valid_reflection_N, sss_weight, clamped_base_color, inputs.subsurface_radius, alpha, b_ior, inputs.subsurface_anisotropy, method);
+                diffuse_weight = inputs.base_color * (1.0 - inputs.subsurface_weight) * weight;
+            }
+        }
+        c = Closure();
+        c.weight = diffuse_weight;
+        c.sample_weight = closure_sample_weight(c.weight);
+        if (c.sample_weight > 0.0 && n < MAX_CLOSURE) {
+            c.kind = CLOSURE_BSDF_DIFFUSE;
+            c.N = N;
+            closure_store(sd, n, c);
+            n += 1u;
+        }
     }
     (*sd).num_closure = n;
 }
@@ -1029,6 +1171,12 @@ fn legacy_shader_inputs(m: Material, emissive: vec3<f32>, base: vec3<f32>, rough
     if (has(F_ANISOTROPIC)) {
         inp.anisotropic = clamp(m.anisotropic, 0.0, 1.0);
         inp.anisotropic_rotation = m.anisotropic_rotation;
+    }
+    @if(n2_subsurface) if (has(F_SUBSURFACE)) {
+        inp.subsurface_weight = clamp(m.subsurface_weight, 0.0, 1.0);
+        inp.subsurface_radius = max(m.subsurface_radius, vec3<f32>(0.0));
+        inp.subsurface_ior = select(1.4, max(m.subsurface_ior, 1e-5), m.subsurface_ior > 0.0);
+        inp.subsurface_anisotropy = clamp(m.subsurface_anisotropy, -1.0, 1.0);
     }
     return inp;
 }

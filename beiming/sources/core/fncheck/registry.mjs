@@ -27,8 +27,8 @@
 // 一个函数过没过照 run.mjs 的 functionOk：逐组全合格、实测差值在 abs 的一半以内、abs 不兜底处相对误差不超过 1e-4、分段平均偏差不超门槛。
 // 内核的 path/shaders/hash.wgsl 只为 svm.wgsl 的噪声要的 hash_uint3 拼进来，没有登记的函数。
 import { ulpOf } from './compare.mjs';
-export const SHADERS = ['shaders/microfacet.wgsl', 'shaders/util.wgsl', 'shaders/ggx_tables.wgsl', 'shaders/area_light.wgsl', 'shaders/imaging.wgsl', 'shaders/svm.wgsl', 'path/shaders/hash.wgsl'];
-const BSD = SHADERS[0], APACHE = SHADERS[1], LIGHT = SHADERS[3];
+export const SHADERS = ['shaders/microfacet.wgsl', 'shaders/util.wgsl', 'shaders/ggx_tables.wgsl', 'shaders/area_light.wgsl', 'shaders/imaging.wgsl', 'shaders/svm.wgsl', 'path/shaders/hash.wgsl', 'shaders/sss.wgsl'];
+const BSD = SHADERS[0], APACHE = SHADERS[1], LIGHT = SHADERS[3], SSS = SHADERS[7];
 const entry = (name, inputs, out, abs = 0, more = {}) => ({ name, file: BSD, wgsl: name, ref: name, inputs, out, rel: 1e-4, abs, ...more });
 /** 按输出字段给 abs：out 是 { 字段名: 分量数 }，per 是 { 字段名: abs }，没提到的字段是 0。返回每个输出分量各一个数的数组 */
 const absFor = (out, per) => Object.entries(out).flatMap(([k, n]) => Array(n).fill(per[k] ?? 0));
@@ -1665,5 +1665,238 @@ FUNCTIONS.push(
   entry('bsdf_thin_glass_transmission_sample_singular', [['N_neg', 'dir'], ['Ng', 'dir'], ['wi', 'dir'], ['alpha', 'f32'], ['energy_scale', 'f32'], ['rand', 'vec2f']], SAMPLE_OUT, 8 * ULP1, {
     wgsl: 'bsdf_thin_glass_transmission_sample', ref: 'bsdf_thin_glass_transmission_sample',
     gen: next => ({ N_neg: dirIn(next, [-1, -1]), Ng: dirIn(next, NDIR), wi: dirIn(next, [0.05, 1]), alpha: logU(next, ALPHA_SINGULAR), energy_scale: linU(next, [1, 2]), rand: [linU(next, UNIT), linU(next, UNIT)] }),
+  }),
+);
+
+// ------------------------------------------------------------------------------------------------
+// N2b 次表面散射（Random Walk / Random Walk Skin / Christensen-Burley）与半透漫射（Translucent BSDF）
+const sss = (name, inputs, out, abs = 0, more = {}) => entry(name, inputs, out, abs, { file: SSS, ...more });
+const dipoleRdJs = (a, fourthirdA) => {
+  const s = Math.sqrt(3 * (1 - a));
+  return 0.5 * a * (1 + Math.exp(-fourthirdA * s)) * Math.exp(-s);
+};
+// 避开 12 步二分法的跳变点（|Rd(xmid) − rd| < 1e-5）：在该极窄邻域内 CPU/GPU exp 的 1 ULP 差会把二分推向相邻格
+const dipoleNearTie = (rd, fourthirdA) => {
+  if (rd < 1e-4 || rd >= 0.995) return false;
+  let x0 = 0, x1 = 1;
+  for (let k = 0; k < 12; k++) {
+    const xm = 0.5 * (x0 + x1);
+    const fm = dipoleRdJs(xm, fourthirdA);
+    if (Math.abs(fm - rd) < 1e-5) return true;
+    if (fm < rd) x0 = xm; else x1 = xm;
+  }
+  return false;
+};
+const dipoleSafeRd = (next, fourthirdA) => {
+  for (;;) {
+    const u = next();
+    const rd = u < 0.05 ? linU(next, [0, 9e-5]) : u < 0.1 ? linU(next, [0.9955, 1]) : linU(next, [2e-4, 0.994]);
+    if (!dipoleNearTie(rd, fourthirdA)) return rd;
+  }
+};
+const sssRadiusVec = next => {
+  const mask = 1 + Math.floor(next() * 7); // 1..7：至少一个正通道，覆盖 1/2/3 活跃通道
+  return [0, 1, 2].map(c => ((mask >> c) & 1 ? logU(next, [1e-3, 1]) : 0));
+};
+const dwivediV = a => 1 / Math.sqrt(1 - a ** (2.44294 - 0.0215813 * a + 0.578637 / a));
+const dwivediGen = (next, extra = {}) => {
+  const alpha = linU(next, [0.2, 0.999]);
+  const v = dwivediV(alpha);
+  const phase_log = Math.log((v + 1) / (v - 1));
+  return { v, phase_log, ...extra };
+};
+const TRANSLUCENT_SAMPLE_ZERO = woZeroed('bsdf_translucent_sample', 'N: vec3f, Ng: vec3f, rand: vec2f', 'N, Ng, rand');
+const NG_HORIZON_TR = (ref, test, i) => Math.abs(i[3] * ref[4] + i[4] * ref[5] + i[5] * ref[6]) < 1e-4;
+
+FUNCTIONS.push(
+  sss('volume_color_transmittance', [['sigma', 'vec3f'], ['t', 'f32']], 3, 0, {
+    gen: next => ({
+      sigma: [0, 1, 2].map(() => (next() < 0.1 ? 0 : linU(next, [0, 6]))),
+      t: linU(next, [0, 4]),
+    }),
+    branch: i => (i[0] === 0 || i[1] === 0 || i[2] === 0 ? '含零截面' : '全正截面'),
+  }),
+  sss('volume_sample_channel_pdf', [['albedo', 'vec3f'], ['throughput', 'vec3f']], 3, 0, {
+    gen: next => (next() < 0.05
+      ? { albedo: [0, 0, 0], throughput: v3(next, 0, 1) }
+      : { albedo: v3(next, 0, 1), throughput: v3(next, 0.01, 2) }),
+    branch: i => (i[0] === 0 && i[1] === 0 && i[2] === 0 ? '全零回退 1/3' : '正权重归一化'),
+  }),
+  sss('volume_sample_channel', [['albedo', 'vec3f'], ['throughput', 'vec3f'], ['rand_in', 'f32']], { channel: 1, rand: 1, pdf: 3 }, absFor({ channel: 1, rand: 1, pdf: 3 }, { rand: 2e-5 }), {
+    gen: next => {
+      const zero = next() < 0.05;
+      const albedo = zero ? [0, 0, 0] : v3(next, 0.1, 1);
+      const throughput = v3(next, 0.1, 1);
+      const w = [0, 1, 2].map(c => Math.abs(albedo[c] * throughput[c]));
+      const sw = w[0] + w[1] + w[2];
+      const p0 = sw > 0 ? w[0] / sw : 1 / 3;
+      const p01 = sw > 0 ? (w[0] + w[1]) / sw : 2 / 3;
+      let rand_in;
+      do { rand_in = linU(next, [0, 0.9999]); } while (Math.abs(rand_in - p0) < 1e-4 || Math.abs(rand_in - p01) < 1e-4);
+      return { albedo, throughput, rand_in };
+    },
+    branch: i => (i[0] === 0 && i[1] === 0 && i[2] === 0 ? '全零回退' : '通道采样'),
+  }),
+  sss('phase_henyey_greenstein', [['cos_theta', 'f32'], ['g', 'f32']], 1, 0, {
+    gen: next => ({
+      cos_theta: linU(next, [-1, 1]),
+      g: next() < 0.1 ? linU(next, [-9e-4, 9e-4]) : (next() < 0.5 ? -1 : 1) * logU(next, [2e-3, 0.95]),
+    }),
+    branch: i => (Math.abs(i[1]) < 1e-3 ? '各向同性' : i[1] > 0 ? '前向' : '后向'),
+  }),
+  // |g| 取 [0.05, 0.85] 与各向同性支 |g| < 1e-3：|g| -> 1 时 pdf 对 cos_theta 的对数导数达 3g/(1-g)^2 > 10^3，
+  // |g| -> 0 时 (1+g^2-k^2)/(2g) 放大 O(1) 抵消误差；全范围 [2e-3, 0.95] 的相位求值由上一项 abs=0 覆盖，分布由 4π χ² 覆盖
+  sss('phase_henyey_greenstein_sample', [['D', 'dir'], ['g', 'f32'], ['rand', 'vec2f']], { wo: 3, pdf: 1 }, absFor({ wo: 3, pdf: 1 }, { wo: 2e-5 }), {
+    gen: next => ({
+      D: dirIn(next, [-1, 1]),
+      g: next() < 0.1 ? linU(next, [-9e-4, 9e-4]) : (next() < 0.5 ? -1 : 1) * logU(next, [0.05, 0.85]),
+      rand: [linU(next, RAND), linU(next, RAND)],
+    }),
+    branch: i => (Math.abs(i[3]) < 1e-3 ? '各向同性' : i[3] > 0 ? '前向' : '后向'),
+  }),
+  sss('bssrdf_dipole_compute_Rd', [['alpha_prime', 'f32', [0, 0.999]], ['fourthirdA', 'f32', [1.33, 50]]], 1, 0),
+  sss('bssrdf_dipole_compute_alpha_prime', [['rd', 'f32'], ['fourthirdA', 'f32']], 1, 0, {
+    gen: next => {
+      const fourthirdA = linU(next, [1.33, 50]);
+      return { rd: dipoleSafeRd(next, fourthirdA), fourthirdA };
+    },
+    branch: i => (i[0] < 1e-4 ? '低界 0' : i[0] >= 0.995 ? '高界 0.999999' : '12步二分'),
+  }),
+  sss('bssrdf_setup_radius_random_walk', [['radius', 'vec3f', [1e-4, 2, 'log']], ['albedo', 'vec3f', UNIT], ['ior', 'f32', [1.01, 3.8]]], 3, 0, {
+    wgsl: 'bssrdf_setup_radius', call: a => `bssrdf_setup_radius(${a.join(', ')}, 0u)`,
+  }),
+  sss('bssrdf_setup_radius_burley', [['radius', 'vec3f', [1e-4, 2, 'log']], ['albedo', 'vec3f', UNIT], ['ior', 'f32', [1.01, 3.8]]], 3, 0, {
+    wgsl: 'bssrdf_setup_radius', call: a => `bssrdf_setup_radius(${a.join(', ')}, 1u)`,
+  }),
+  sss('bssrdf_setup_radius_skin', [['radius', 'vec3f'], ['albedo', 'vec3f'], ['ior', 'f32']], 3, 0, {
+    wgsl: 'bssrdf_setup_radius', call: a => `bssrdf_setup_radius(${a.join(', ')}, 2u)`,
+    gen: next => {
+      const ior = linU(next, [1.01, 3.8]);
+      const inv = 1 / ior;
+      const fdr = inv * (-1.44 * inv + 0.71) + 0.668 + 0.0636 * ior;
+      const fourthirdA = (4 / 3) * (1 + fdr) / (1 - fdr);
+      return {
+        radius: [0, 1, 2].map(() => logU(next, [1e-4, 2])),
+        albedo: [0, 1, 2].map(() => dipoleSafeRd(next, fourthirdA)),
+        ior,
+      };
+    },
+  }),
+  sss('bssrdf_burley_fitting', [['A', 'f32', UNIT]], 1, 0),
+  sss('bssrdf_burley_eval', [['d', 'f32'], ['r', 'f32']], 1, 0, {
+    gen: next => {
+      const d = logU(next, [1e-4, 2]);
+      const r = next() < 0.2 ? linU(next, [16.1 * d, 20 * d]) : linU(next, [0, 15.9 * d]);
+      return { d, r };
+    },
+    branch: i => (i[1] >= 16 * i[0] ? '截断归零' : '有效扩散'),
+  }),
+  sss('bssrdf_burley_pdf', [['d', 'f32'], ['r', 'f32']], 1, 0, {
+    gen: next => {
+      const d = logU(next, [1e-4, 2]);
+      const u = next();
+      const r = u < 0.05 ? 0 : u < 0.25 ? linU(next, [16.1 * d, 20 * d]) : linU(next, [1e-5 * d, 15.9 * d]);
+      return { d, r };
+    },
+    branch: i => (i[1] === 0 ? 'r==0 归零' : i[1] >= 16 * i[0] ? '截断归零' : '有效 PDF'),
+  }),
+  sss('bssrdf_burley_root_find', [['xi', 'f32']], 1, 1e-5, {
+    gen: next => ({ xi: next() < 0.15 ? linU(next, [0.901, 0.996]) : linU(next, [1e-3, 0.899]) }),
+    branch: i => (i[0] <= 0.9 ? 'xi<=0.9 拟合初值' : 'xi>0.9 尾部初值'),
+  }),
+  // xi 取到 0.99（r <= 13*d，h >= 9.3*d）：再贴近截断边界时 Newton 1e-6 停机门槛差一步会被 dh/dr = -r/h 放大；尾部由 root_find 与 Burley χ² 覆盖
+  sss('bssrdf_burley_sample', [['d', 'f32'], ['xi', 'f32']], { r: 1, h: 1 }, 1e-5, {
+    gen: next => ({ d: logU(next, [1e-4, 2]), xi: linU(next, [1e-3, 0.99]) }),
+  }),
+  sss('bssrdf_num_channels', [['radius', 'vec3f']], 1, 0, {
+    gen: next => ({ radius: [0, 1, 2].map(() => (next() < 0.35 ? 0 : logU(next, [1e-4, 2]))) }),
+  }),
+  sss('bssrdf_sample', [['radius', 'vec3f'], ['xi_in', 'f32']], { r: 1, h: 1 }, 1e-5, {
+    gen: next => {
+      const radius = sssRadiusVec(next);
+      const nc = radius.filter(x => x > 0).length;
+      let xi_in, frac;
+      do {
+        xi_in = linU(next, [0, 1]);
+        frac = (xi_in * nc) % 1;
+      } while (frac < 2e-3 || frac > 0.99);
+      return { radius, xi_in };
+    },
+    branch: i => `${[i[0], i[1], i[2]].filter(x => x > 0).length} 活跃通道`,
+  }),
+  sss('bssrdf_eval', [['radius', 'vec3f'], ['r', 'f32']], 3, 0, {
+    gen: next => {
+      const radius = sssRadiusVec(next);
+      const rmax = Math.max(...radius);
+      let r;
+      do { r = linU(next, [1e-4 * rmax, 18 * rmax]); } while (radius.some(d => d > 0 && Math.abs(r - 16 * d) < 1e-3 * d));
+      return { radius, r };
+    },
+  }),
+  sss('bssrdf_pdf', [['radius', 'vec3f'], ['r', 'f32']], 1, 0, {
+    gen: next => {
+      const radius = sssRadiusVec(next);
+      const rmax = Math.max(...radius);
+      let r;
+      do { r = linU(next, [1e-4 * rmax, 18 * rmax]); } while (radius.some(d => d > 0 && Math.abs(r - 16 * d) < 1e-3 * d));
+      return { radius, r };
+    },
+  }),
+  sss('subsurface_disk_eval', [['radius', 'vec3f'], ['disk_r', 'f32'], ['r', 'f32']], 3, 0, {
+    gen: next => {
+      const radius = sssRadiusVec(next);
+      const rmax = Math.max(...radius);
+      let disk_r, r;
+      do { disk_r = linU(next, [1e-3 * rmax, 15 * rmax]); } while (radius.some(d => d > 0 && Math.abs(disk_r - 16 * d) < 1e-3 * d));
+      do { r = linU(next, [disk_r, 18 * rmax]); } while (radius.some(d => d > 0 && Math.abs(r - 16 * d) < 1e-3 * d));
+      return { radius, disk_r, r };
+    },
+  }),
+  // Chiang 7 阶指数多项式系数达 7116，g > 0.8 且极低反照率处 FMA 舍入差逼近 1e-4；取 albedo ∈ [0.01, 1], g ∈ [0, 0.8]
+  sss('subsurface_random_walk_remap_chiang', [['albedo', 'f32', [0.01, 1]], ['d', 'f32', [1e-4, 2, 'log']], ['g', 'f32', [0, 0.8]]], 2, 0),
+  // Van de Hulst 在 color -> 0 时 1 - s^2 相消到 5e-6，再除 1 - g*s^2 放大；取 color ∈ [0.01, 1], g ∈ [-0.95, 0.95] 覆盖高低反照率与正负各向异性
+  sss('subsurface_random_walk_remap_vdh', [['color', 'vec3f', [0.01, 1]], ['radius', 'vec3f', [1e-4, 2, 'log']], ['g', 'f32', [-0.95, 0.95]]], { sigma_t: 3, alpha: 3 }, 0),
+  sss('subsurface_random_walk_coefficients_vdh', [['albedo', 'vec3f'], ['radius', 'vec3f'], ['anisotropy', 'f32'], ['throughput_in', 'vec3f']], { sigma_t: 3, alpha: 3, throughput: 3 }, 0, {
+    wgsl: 'subsurface_random_walk_coefficients',
+    call: ([a, r, g, tp]) => `subsurface_random_walk_coefficients(${a}, ${r}, ${g}, true, ${tp})`,
+    gen: next => ({
+      albedo: [0, 1, 2].map(() => (next() < 0.2 ? linU(next, [0.01, 0.08]) : linU(next, [0.08, 1]))),
+      radius: [0, 1, 2].map(() => logU(next, [1e-4, 2])),
+      anisotropy: linU(next, [-0.95, 0.95]),
+      throughput_in: v3(next, 0.05, 1),
+    }),
+  }),
+  sss('subsurface_random_walk_coefficients_chiang', [['albedo', 'vec3f'], ['radius', 'vec3f'], ['anisotropy', 'f32'], ['throughput_in', 'vec3f']], { sigma_t: 3, alpha: 3, throughput: 3 }, 0, {
+    wgsl: 'subsurface_random_walk_coefficients',
+    call: ([a, r, g, tp]) => `subsurface_random_walk_coefficients(${a}, ${r}, ${g}, false, ${tp})`,
+    gen: next => ({
+      albedo: [0, 1, 2].map(() => (next() < 0.2 ? linU(next, [0.01, 0.08]) : linU(next, [0.08, 1]))),
+      radius: [0, 1, 2].map(() => logU(next, [1e-4, 2])),
+      anisotropy: linU(next, [0, 0.8]),
+      throughput_in: v3(next, 0.05, 1),
+    }),
+  }),
+  sss('eval_phase_dwivedi', [['v', 'f32'], ['phase_log', 'f32'], ['cos_theta', 'f32']], 1, 0, {
+    gen: next => dwivediGen(next, { cos_theta: linU(next, [-1, 1]) }),
+  }),
+  sss('sample_phase_dwivedi', [['v', 'f32'], ['phase_log', 'f32'], ['rand', 'f32']], 1, 128 * ULP1, {
+    gen: next => dwivediGen(next, { rand: linU(next, UNIT) }),
+  }),
+  sss('diffusion_length_dwivedi', [['alpha', 'f32', [0.2, 0.999]]], 1, 0),
+  sss('direction_from_cosine', [['D', 'dir', [-1, 1]], ['cos_theta', 'f32', [-0.999, 0.999]], ['randv', 'f32', UNIT]], 3, 8 * ULP1),
+  sss('subsurface_random_walk_pdf', [['sigma_t', 'vec3f'], ['t', 'f32'], ['hit_f', 'f32']], { pdf: 3, transmittance: 3 }, 0, {
+    call: ([st, t, hf]) => `subsurface_random_walk_pdf(${st}, ${t}, ${hf} > 0.5)`,
+    gen: next => ({
+      sigma_t: [0, 1, 2].map(() => (next() < 0.1 ? 0 : linU(next, [0.01, 6]))),
+      t: linU(next, [0, 4]),
+      hit_f: next() < 0.5 ? 0 : 1,
+    }),
+    branch: i => (i[4] > 0.5 ? '命中表面' : '体散射'),
+  }),
+  sss('bsdf_translucent_eval', [['N', 'dir', NZ], ['wo', 'dir', [-1, 0.2]]], EVAL_OUT, 0, {
+    branch: i => (i[5] < 0 ? '背面透射' : '正面归零'),
+  }),
+  sss('bsdf_translucent_sample', [['N', 'dir', NZ], ['Ng', 'dir', NDIR], ['rand', 'vec2f', RAND]], SAMPLE_OUT, SAMPLE_ABS, {
+    skip: NG_HORIZON_TR, skipMax: 5e-3, negatives: [TRANSLUCENT_SAMPLE_ZERO], diagAbs: sampleAbs(),
   }),
 );

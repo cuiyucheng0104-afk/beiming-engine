@@ -757,3 +757,126 @@ test('端到端：粗糙纯折射（refraction）从背面越过宏观临界角�
     }
   }
 });
+
+test('端到端：N2b 次表面散射（Random Walk / Burley）与薄壁半透（Thin-Wall / Translucent）单趟出光路，与 --light-paths 关颜色 0-bit 一致且全入 diffuse* 层', { timeout: 600_000 }, async (t) => {
+  if (!E2E && !built()) { t.skip('没有编好的渲染程序（设 BEIMING_CHASSIS_E2E=1 现编）'); return; }
+  const bin = buildRenderer().bin;
+  const deviceHwrt = probeDeviceHwrt(bin);
+  const root = tmp(t, 'lightpaths-n2b-sss-');
+
+  // 闭合薄板（厚 0.08m，z ∈ [-0.04, 0.04]）与薄壁叶片（z = 0）
+  const boxMesh = (name, hx, hy, hz) => {
+    const faces = [
+      [[0, 0, 1], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]],
+      [[0, 0, -1], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]],
+      [[1, 0, 0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]],
+      [[-1, 0, 0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]],
+      [[0, 1, 0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]],
+      [[0, -1, 0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]],
+    ];
+    const positions = [], normals = [], indices = [];
+    for (const [n, vs] of faces) {
+      const b = positions.length / 3;
+      for (const v of vs) { positions.push(...v); normals.push(...n); }
+      indices.push(b, b + 1, b + 2, b, b + 2, b + 3);
+    }
+    return { name, positions, normals, indices };
+  };
+  const quadMesh = (name, h) => ({
+    name,
+    positions: [-h, -h, 0, h, -h, 0, h, h, 0, -h, h, 0],
+    normals: Array(4).fill([0, 0, 1]).flat(),
+    indices: [0, 1, 2, 0, 2, 3],
+  });
+
+  const makeScene = (name, mesh, mat) => {
+    const dir = path.join(root, `pack-${name}`);
+    writePack(dir, {
+      manifest: {
+        format: 'scene-pack/0.1', id: `pack:chassis-lp-${name}@1`, units: { meter: 1, up: 'Y', hand: 'right' },
+        geometry: { file: 'geometry.glb', meshes: [{ name: mesh.name, tris: mesh.indices.length / 3, attrs: ['position', 'cornerNormal'] }] },
+        instances: { file: 'instances.u32', shape: [1, 4], names: ['obj'], class: ['part'] },
+        materials: [mat],
+        lights: [
+          { name: 'back', type: 'point', watts: 350, color: [1, 1, 1], visibleToCamera: false },
+          { name: 'front', type: 'point', watts: 40, color: [1, 1, 1], visibleToCamera: false },
+        ],
+        world: { color: [0.05, 0.05, 0.05], visibleToCamera: true },
+        camera: { type: 'persp', near: 0.05, far: 50 },
+        frames: {
+          count: 1,
+          instances: { file: 'frames/instances.f32', shape: [1, 1, 16], fields: ['mat16'] },
+          camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+          lights: { file: 'frames/lights.f32', shape: [1, 2, 16], fields: ['mat16'] },
+        },
+        source: { exporter: 'chassis/lightpaths-n2b@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+      },
+      meshes: [mesh],
+      rows: [[0, 0, 1, 0]],
+      tables: { instances: [...IDENTITY], camera: [...translate(0, 0, 2.4), 0.5], lights: [...translate(0, 0, -1.2), ...translate(1.2, 1.0, 2.0)] },
+    });
+    return { name, dir };
+  };
+
+  const scenes = [
+    makeScene('sss-rw', boxMesh('slab', 0.9, 0.9, 0.04), {
+      name: 'rw', closure: 'surface',
+      params: { baseColor: [0.85, 0.45, 0.3], metallic: 0, roughness: 0.35, subsurfaceWeight: 1.0, subsurfaceRadius: [1.0, 0.25, 0.1], subsurfaceScale: 0.12, subsurfaceIor: 1.4, subsurfaceAnisotropy: 0.2, subsurfaceMethod: 'random_walk' },
+    }),
+    makeScene('sss-burley', boxMesh('slab', 0.9, 0.9, 0.04), {
+      name: 'burley', closure: 'subsurface_scattering',
+      params: { color: [0.85, 0.5, 0.35], subsurfaceRadius: [1.0, 0.3, 0.15], subsurfaceScale: 0.12, subsurfaceIor: 1.4, subsurfaceAnisotropy: 0.0, roughness: 0.5, subsurfaceMethod: 'burley' },
+    }),
+    makeScene('translucent', quadMesh('leaf', 0.9), {
+      name: 'leaf', closure: 'translucent',
+      params: { color: [0.25, 0.85, 0.2] },
+    }),
+  ];
+
+  for (const mode of ['default', 'swrt']) {
+    const env = { ...process.env, BEIMING_CORE_BATCH: '64' };
+    if (mode === 'swrt') env.THREERT_HWRT = '0';
+    else delete env.THREERT_HWRT;
+    const wantHwrt = mode === 'swrt' ? false : deviceHwrt;
+    const child = spawn(bin, ['serve', '--presets', PRESETS], { stdio: ['pipe', 'pipe', 'inherit'], env });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    let id = 1;
+    try {
+      await lines.next();
+      const run = async (packDir, tag, extra = {}) => {
+        const dir = path.join(root, `${mode}-${tag}`);
+        fs.mkdirSync(dir, { recursive: true });
+        child.stdin.write(`${JSON.stringify({ id: id++, op: 'render-pack', pack: packDir, frame: 0, width: 32, height: 24, spp: 32, seed: 7, denoise: false, out: path.join(dir, 'o.png'), passes: dir, ...extra })}\n`);
+        const res = JSON.parse((await lines.next()).value);
+        if (!res.ok) throw new Error(JSON.stringify(res));
+        assert.equal(res.stats.hwrt, wantHwrt, `${mode}/${tag}：期望 hwrt=${wantHwrt}，实际=${res.stats.hwrt}`);
+        return { dir, timings: res.stats.timings_ms };
+      };
+      for (const s of scenes) {
+        const aux = await run(s.dir, `${s.name}-aux`, { lightPaths: false });
+        const lp = await run(s.dir, `${s.name}-lp`, { lightPaths: true });
+        assert.deepEqual([lp.timings.submits, lp.timings.syncs], [aux.timings.submits, aux.timings.syncs], `${mode}/${s.name}：N2b 开光路多跑了 GPU 派发`);
+        assert.equal(Buffer.compare(fs.readFileSync(path.join(lp.dir, 'color.f32')), fs.readFileSync(path.join(aux.dir, 'color.f32'))), 0, `${mode}/${s.name}：N2b 开/关 lightPaths 颜色有位差`);
+        for (const f of fs.readdirSync(aux.dir).filter((x) => x.endsWith('.f32') || x.endsWith('.u32'))) {
+          assert.equal(Buffer.compare(fs.readFileSync(path.join(lp.dir, f)), fs.readFileSync(path.join(aux.dir, f))), 0, `${mode}/${s.name}：公共层 ${f} 有位差`);
+        }
+        const { layers, comp, maxErr } = readLightPathLayers(lp.dir, 32, 24, `${mode}/${s.name}`);
+        let diffSum = 0, transSum = 0, glossySum = 0;
+        for (let i = 0; i < layers.diffuseDirect.length; i++) {
+          diffSum += layers.diffuseDirect[i] + layers.diffuseIndirect[i];
+          glossySum += layers.glossyDirect[i] + layers.glossyIndirect[i];
+          transSum += layers.transmissionDirect[i] + layers.transmissionIndirect[i];
+        }
+        t.diagnostic(`${mode}/${s.name}: submits=${lp.timings.submits}/${lp.timings.syncs} compRel=${comp.rel.toExponential(2)} maxErr=${maxErr.toExponential(2)} diff=${diffSum.toFixed(2)} glossy=${glossySum.toFixed(2)} trans=${transSum.toFixed(2)}`);
+        assert.ok(diffSum > 10, `${mode}/${s.name}：SSS/Translucent 贡献应落入 diffuse* 层（实得 ${diffSum}）`);
+        assert.equal(transSum, 0, `${mode}/${s.name}：SSS/Translucent 不得落入 transmission* 层（实得 ${transSum}）`);
+        if (s.name !== 'sss-rw') {
+          assert.equal(glossySum, 0, `${mode}/${s.name}：纯 SSS/Translucent 不得落入 glossy* 层（实得 ${glossySum}）`);
+        }
+      }
+    } finally {
+      child.stdin.end();
+      await new Promise((ok) => child.on('close', ok));
+    }
+  }
+});

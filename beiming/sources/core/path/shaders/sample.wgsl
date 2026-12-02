@@ -203,11 +203,30 @@ const PRNG_LIGHT_TERMINATE: u32 = 2u;   // 灯的贡献太小时的轮盘，1 �
 const PRNG_SURFACE_BSDF: u32 = 3u;      // 表面散射，3 维：前两个定方向，第三个选闭包并复用
 const PRNG_SURFACE_AO: u32 = 4u;        // 环境光遮蔽节点，2 维，分支版。已定义
 const PRNG_SURFACE_BEVEL: u32 = 5u;     // 倒角节点，2 维，分支版。已定义
+// 次表面散射随机维度（独立于表面弹射，数值照 Cycles PathTraceDimension，kernel/types.h:103-111）
+const PRNG_SUBSURFACE_BSDF: u32 = 0u;
+const PRNG_SUBSURFACE_COLOR_CHANNEL: u32 = 1u;
+const PRNG_SUBSURFACE_SCATTER_DISTANCE: u32 = 2u;
+const PRNG_SUBSURFACE_GUIDE_STRATEGY: u32 = 3u;
+const PRNG_SUBSURFACE_GUIDE_DIRECTION: u32 = 4u;
+const PRNG_SUBSURFACE_DISK: u32 = 0u;
+const PRNG_SUBSURFACE_DISK_RESAMPLE: u32 = 1u;
 // 6、10、11：Cycles 给了路径引导，这里不做，也不许另作他用。3 到 9：Cycles 的体积散射与表面复用同一段（同一次弹射
 // 要么是表面要么是体积），移植体积的人照 Cycles 的 PRNG_VOLUME_* 取。7、8、9（表面一侧）、12 到 15：空闲，取用须登记。
 fn path_rng_1D(dimension: u32) -> f32 { return rng1(state.rng_offset + dimension); }
 fn path_rng_2D(dimension: u32) -> vec2<f32> { return rng2(state.rng_offset + dimension); }
 fn path_rng_3D(dimension: u32) -> vec3<f32> { return rng3(state.rng_offset + dimension); }
+
+// 北冥：照 Cycles util/hash.h:526-534 hash_hp_seeded_uint 与 kernel/integrator/path_state.h:356 path_state_rng_scramble：
+// 掩码取 0x7ffffffcu（保留 4 字节对齐并钉死最高位为 0），保证次表面游走的随机维度始终留在 Cycles 名字空间（< 2^31），
+// 绝不闯入 rng_legacy（最高两位 10）或 rng_sub（最高两位 11）。
+fn hash_hp_seeded_uint(i: u32, seed_in: u32) -> u32 {
+    let seed = seed_in ^ (seed_in << 19u);
+    return hash_hp(i ^ seed);
+}
+fn rng_scramble_offset(offset: u32, seed: u32) -> u32 {
+    return hash_hp_seeded_uint(offset, seed) & 0x7ffffffcu;
+}
 // 分支版：同一个决定在一个样本里取 `num_branches` 个点（遮蔽与倒角节点一次发多条射线），第 `branch` 个。样本号换成
 // state.sample * num_branches + branch。索引只留 16 位，所以有效样本数是 65536 除以分支数，超过之后重复同一批点（不偏，
 // 但噪声不再降）；换掩码算法的人一并处理。
