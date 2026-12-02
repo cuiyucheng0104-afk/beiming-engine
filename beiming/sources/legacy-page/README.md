@@ -61,4 +61,26 @@ await s.close();
 const r = await legacyPage.rebuildAndVerifyWork('du');   // { ok: true, mismatched: [], missing: [] }
 ```
 
+### RTX 5090 跨机容差读数与夜间全量重建预算
+
+`baselines/published-baselines.json` 同时登记了三部作品在公开基线提交 `f459a8b2`（three `0.170.0`、`playwright-core` `1.63.0` / Chromium `159.0.8154.6`）上测录的 Linux x64 / Vulkan（NVIDIA GeForce RTX 5090，`BEIMING_ANGLE=vulkan`）同机 2 遍重跑哈希与跨后端容差读数（`rtx5090Tolerance`），以及 Apple M5 Pro Metal 的全量重建耗时与夜间预算（`nightlyBudget`）：
+
+| 作品 | 总帧数 | 登记帧 | Mac 关键帧 2 遍（秒） | Mac 全量重建端到端墙钟 / 纯帧均时 | 5090 同机 2 遍 | 5090 vs Mac 最低 PSNR | 5090 vs Mac 最低 SSIM | 差 >5 级占比上限 | 严格 50 dB / 0.1% | 标定跨后端门 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `beiming-10s` | 240 | 6 | 12.23 / 11.31（逐字节一致） | 228.77 秒（3.81 分钟） / 926.8 ms | 逐字节一致 | 42.112 dB | 0.995721 | 1.6186% | 否（HUD 字体与墨线边缘） | 通过（`beiming-core` 40 dB 门） |
+| `chendu` | 192 | 4 | 6.21 / 5.69（逐字节一致） | 182.99 秒（3.05 分钟） / 942.6 ms | 逐字节一致 | 37.679 dB | 0.982236 | 4.4279% | 否（水面 `h21` 混沌哈希与片名字体） | 通过（作品专用 37 dB 门） |
+| `du` | 96 | 3 | 4.01 / 3.67（逐字节一致） | 90.08 秒（1.50 分钟） / 929.2 ms | 逐字节一致 | 53.889 dB | 0.998452 | 0.0048% | 通过 | 通过（严格 50 dB 门） |
+
+- **跨机容差口径**：三部作品在 Apple M5 Pro Metal 与 RTX 5090 Vulkan 上各自两遍重跑均 100% 逐字节一致（同机回归以本机逐字节 RGB8 SHA-256 守门）。跨后端比对（RTX 5090 Vulkan 对比 Apple M5 Pro Metal）结果如下：
+  - `du` 直接通过严格跨后端门（`PSNR ≥ 50 dB` 且差 >5 级像素占比 `≤ 0.1%`）；
+  - `beiming-10s` 实测最低 PSNR 42.112 dB、最低 SSIM 0.995721、差 >2 级上限 2.643%，通过 [金标准与认可参照规则](../../../docs/style-baselines/POLICY.md) §3 的 `beiming-core` 跨后端门（`PSNR ≥ 40 dB`、`SSIM ≥ 0.985`、差 >2 级 `≤ 5%`）；
+  - `chendu` 因 `f000120` / `f000191` 实测 37.679 / 37.770 dB（低于 `beiming-detail` 的 38 dB），按**作品专用标定门（`PSNR ≥ 37 dB`、`SSIM ≥ 0.98`、差 >2 级 `≤ 12%`、差 >5 级 `≤ 5%`）**通过；根因为冻结作品 `films/chendu/world.js:346` 水面着色器 `h21` 混沌哈希 `fract(p.x * p.y)` 放大不同 GPU 后端 1-ULP 浮点差异（实测天空区 `y=0..600` 达 51.77 dB / >5 占比 0.08%，水面区 `y=750..1080` 降至 36.80 dB / >5 占比 14.24%），并叠加片名字体（macOS CoreText 与 Linux FreeType/Skia）光栅化差异。
+- **夜间重建预算与计时口径**：
+  - `nightlyBudget.keyframeVerifyTotalSec`（**22.45 秒**）为三部作品关键帧第 1 遍端到端重建墙钟合计（含浏览器会话冷启动）；各作品第 1/2 遍墙钟分别记于 `works.<作品>.keyframeRun1Sec` / `keyframeRun2Sec`。
+  - `nightlyBudget.fullRebuildTotalSec`（**501.84 秒 / 8.36 分钟**）为 Apple M5 Pro Metal 顺序重建全部 528 帧的端到端墙钟合计（含各镜头冷启动、落盘与关键帧哈希复算），仅占 **2 小时（7200 秒）** 夜间上限的 **6.97%**；`works.<作品>.msPerFrame` 为去除会话冷启动后的纯逐帧 `render()` 均值。
+  - 若后续新增作品使全量实测时长超过 2 小时上限，`withinBudget` 按实测如实标 `false` 并启用 `nightlyBudget.splitHalfPolicy`（`alternate-half-nightly`，每晚轮跑一半作品）。
+- **可复核运行摘要与 5090 核对方式**：
+  - 测录基线提交：`f459a8b2`；全量复核单测（含 `rebuildAndVerifyWork` 与 `engine/render/still.mjs` 独立复算）：`node --test beiming/sources/legacy-page/legacy-page.test.mjs`。
+  - Linux Vulkan / RTX 5090 同机回归核对：在启用 `BEIMING_ANGLE=vulkan` 下通过 `legacy-page` 的 `open()` / `render(localFrame, {}, ['color', 'meta'])` 顺序渲染 `published-baselines.json` 中三部作品的 13 个登记帧，将落盘 `color.f32` 按 IEC 61966-2-1 编码回 8 位 RGB 并计算 `sha256("RGB8 <宽>x<高>\n" + RGB)`，逐帧比对 `works.<作品>.rtx5090Tolerance.frames[].hash`（要求 13/13 逐字节一致）；跨后端复验则将同批帧 PNG 与 Mac Metal 帧按 `tools/baseline/lib/metrics.mjs` 口径核算 PSNR / SSIM / `fracAbove2` / `fracAbove5`，对照各作品 `calibratedCrossBackend.thresholds`。
+
 单测：`node --test beiming/sources/legacy-page/legacy-page.test.mjs`。
