@@ -258,6 +258,19 @@ test('真实仓库架构守卫通过', () => {
     strict.problems.filter((p) => p.rule === 'no-legacy-import' || p.file.startsWith('beiming/sources/core/')),
     [],
   );
+  assert.deepEqual(
+    strict.problems.map((p) => [p.file, p.rule]).sort((a, b) => a[0].localeCompare(b[0])),
+    [
+      'beiming/cards/assembly/explode/selftest.test.mjs',
+      'beiming/cards/assembly/schedule/selftest.test.mjs',
+      'beiming/cards/camera/fit/blender_selftest.test.mjs',
+      'beiming/cards/camera/shake/selftest.test.mjs',
+      'beiming/cards/mechanism/page-det2d/selftest.test.mjs',
+      'beiming/cards/motion/snap/selftest.test.mjs',
+      'beiming/cards/post/bloom/selftest.test.mjs',
+      'beiming/cards/post/volumetric/selftest.test.mjs',
+    ].map((file) => [file, 'locked-card-test-import']),
+  );
 });
 
 // 复核独立夹具：每组单独建最小归属表和源码，经命令行比对规则名与归责文件。
