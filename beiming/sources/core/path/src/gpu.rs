@@ -2559,10 +2559,15 @@ impl Gpu {
     pub fn render_shutter(&self, scene: &Scene, tri_verts: &[[f32; 4]], groups: [usize; GROUPS], nodes: &[u8], emitters: &[[f32; 4]], emitter_tris: &[crate::GpuEmitterTri], light_tree: &[[f32; 4]], env: &EnvMap, env_cdf: &[f32], energy: &[[f32; 4]], base: Params, spp: u32, aux: bool, timings: &mut Vec<(String, f64)>, shutter: Option<&mut dyn FnMut() -> Result<Option<ShutterStep>>>) -> Result<Frame> {
         let d = &self.device;
         let (w, h) = (scene.width, scene.height);
-        // 北冥：掩码为 0 时每个样本取的是同一个点，画面不收敛而不报错，所以开渲前拦住。
-        if base.integrator.sobol_index_mask == 0 {
-            return Err(anyhow!("全局参数的 integrator.sobol_index_mask 是 0：每个样本会取同一个点。用 KernelIntegrator::new 填"));
-        }
+        // 北冥：掩码为 0 时每个样本取的是同一个点，画面不收敛而不报错，且 sample_clamp 保值舍入屏障依赖其非零，
+        // 所以开渲前及快门每一步上传前均拦住。
+        let check_sobol_mask = |p: &Params, who: &str| -> Result<()> {
+            if p.integrator.sobol_index_mask == 0 {
+                return Err(anyhow!("{who}的 integrator.sobol_index_mask 是 0：每个样本会取同一个点。用 KernelIntegrator::new 填"));
+            }
+            Ok(())
+        };
+        check_sobol_mask(&base, "全局参数")?;
         const MAX_BATCH: u32 = 64;
         let fixed_batch = match std::env::var_os("BEIMING_CORE_BATCH") {
             None => None,
@@ -2652,6 +2657,7 @@ impl Gpu {
             Some(next) => {
                 let mut end = 0u32;
                 while let Some(step) = next()? {
+                    check_sobol_mask(&step.params, "快门步全局参数")?;
                     let moment = self.upload(&step.scene, b_film, &step.prep.tri_verts, step.prep.groups, bytemuck::cast_slice(&step.prep.nodes), &step.prep.emitters, &step.prep.gpu_emitter_tris, crate::ltree::nodes_of(step.prep.light_tree.as_ref()), &step.prep.env, &step.prep.env_cdf, &step.prep.energy, &mut vec![])?;
                     let mut enc = d.create_command_encoder(&Default::default());
                     self.sync_tables(&moment, &mut enc);
@@ -2981,6 +2987,8 @@ mod tests {
             assert!(!on_code.contains("bs.eval."), "light_passes 变体读了 bs.eval 字段：会破坏三家显卡颜色逐位相同");
             assert!(on_code.contains("lp_picked_closure_eval"), "light_passes 变体缺少首弹选中瓣独立求值辅助函数");
             assert!(!off.contains("lp_picked_closure_eval"), "没请求光路通道的内核里不应有 lp_picked_closure_eval");
+            assert!(on_code.contains("lp_picked_singular_eval"), "light_passes 变体缺少首弹奇异选中瓣独立重采辅助函数");
+            assert!(!off.contains("lp_picked_singular_eval"), "没请求光路通道的内核里不应有 lp_picked_singular_eval");
             // 单趟合流下 film_write_sample 必须仍写出颜色缓冲
             let write_sample = on_code.split("fn film_write_sample(").nth(1).expect("film_write_sample");
             assert!(!write_sample.trim_start().starts_with("r: SampleResult) { return; }"), "film_write_sample 在 light_passes 下提前 return，退回两趟");
@@ -3361,24 +3369,34 @@ mod tests {
             assert_eq!(bits(&f1.normal), bits(&f2.normal), "单边夹取 ({cd},{ci}) 法线不一致");
             assert_eq!(f1.variance.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), f2.variance.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "单边夹取 ({cd},{ci}) 方差不一致");
         }
-        // 验证 film_clamp_contribution 舍入屏障在 GPU 上对 FLT_MAX、0.0、-0.0 逐位保值（不翻最低位）
+        // 验证生产内核的 film_clamp_contribution 在 GPU 上对 FLT_MAX、0.0、-0.0 逐位保值，并照常执行超限夹取
         {
-            let probe = r#"
-struct In { sobol_mask: u32, _p0: u32, _p1: u32, _p2: u32, v: vec4<f32> };
-@group(0) @binding(0) var<uniform> inp: In;
-@group(0) @binding(1) var<storage, read_write> out: array<u32>;
-@compute @workgroup_size(1) fn main() {
-    let r = inp.v.xyz;
-    let mask = select(0u, 1u, inp.sobol_mask == 0u);
-    let pinned = bitcast<vec3<f32>>(bitcast<vec3<u32>>(r) ^ vec3<u32>(mask));
-    let u = bitcast<vec3<u32>>(pinned);
-    out[0] = u.x; out[1] = u.y; out[2] = u.z;
-}
-"#;
+            let clamped_code = without_comments(&kernel_wgsl(&kernel_template(), &KernelVariant { sample_clamp: true, ..KernelVariant::new(false, KernelSwitches::default(), 0) }));
+            let start = clamped_code.find("fn film_clamp_contribution(").expect("film_clamp_contribution");
+            let rest = &clamped_code[start..];
+            let end = rest[1..].find("\nfn ").map(|i| i + 1).expect("film_clamp_contribution end");
+            let prod_clamp_fn = &rest[..end];
+            let probe = format!(
+                concat!(
+                    "struct ProbeIntegrator {{ sample_clamp_direct: f32, sample_clamp_indirect: f32, sobol_index_mask: u32, bounce: i32 }};\n",
+                    "struct ProbeParams {{ integrator: ProbeIntegrator, v: vec4<f32> }};\n",
+                    "@group(0) @binding(0) var<uniform> P: ProbeParams;\n",
+                    "@group(0) @binding(1) var<storage, read_write> out: array<u32>;\n",
+                    "fn filter_table_value(i: i32) -> f32 {{ return 0.0; }}\n",
+                    "{imaging}\n",
+                    "{clamp_fn}\n",
+                    "@compute @workgroup_size(1) fn main() {{\n",
+                    "    let res = film_clamp_contribution(P.v.xyz, P.integrator.bounce);\n",
+                    "    let u = bitcast<vec3<u32>>(res);\n",
+                    "    out[0] = u.x; out[1] = u.y; out[2] = u.z;\n",
+                    "}}\n",
+                ),
+                imaging = include_str!("../../shaders/imaging.wgsl"),
+                clamp_fn = prod_clamp_fn,
+            );
             let module = g.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("clamp-barrier-probe"), source: wgpu::ShaderSource::Wgsl(probe.into()) });
             let pipe = g.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
-            let in_words: [u32; 8] = [0xffff_ffffu32, 0, 0, 0, f32::MAX.to_bits(), 0.0f32.to_bits(), (-0.0f32).to_bits(), 0];
-            let b_in = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&in_words), usage: wgpu::BufferUsages::UNIFORM });
+            let b_in = g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
             let b_out = g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 12, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
             let b_rb = g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 12, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
             let bg = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3388,21 +3406,47 @@ struct In { sobol_mask: u32, _p0: u32, _p1: u32, _p2: u32, v: vec4<f32> };
                     wgpu::BindGroupEntry { binding: 1, resource: b_out.as_entire_binding() },
                 ],
             });
-            let mut enc = g.device.create_command_encoder(&Default::default());
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&pipe);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(1, 1, 1);
+            for (label, cd, ci, bounce, input, want) in [
+                ("单边间接夹取放行直接光", 0.0f32, 2.0f32, 0i32, [f32::MAX, 0.0, -0.0], [f32::MAX.to_bits(), 0.0f32.to_bits(), (-0.0f32).to_bits()]),
+                ("单边直接夹取放行间接光", 4.0f32, 0.0f32, 1i32, [f32::MAX, 0.0, -0.0], [f32::MAX.to_bits(), 0.0f32.to_bits(), (-0.0f32).to_bits()]),
+                ("未超限双边保值", 4.0f32, 2.0f32, 0i32, [0.5, 0.0, -0.0], [0.5f32.to_bits(), 0.0f32.to_bits(), (-0.0f32).to_bits()]),
+                ("超限间接夹取生效", 0.0f32, 2.0f32, 1i32, [10.0, 0.0, 0.0], [2.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits()]),
+            ] {
+                let in_words: [u32; 8] = [cd.to_bits(), ci.to_bits(), SOBOL_INDEX_MASK, bounce as u32, input[0].to_bits(), input[1].to_bits(), input[2].to_bits(), 0];
+                g.queue.write_buffer(&b_in, 0, bytemuck::cast_slice(&in_words));
+                let mut enc = g.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+                }
+                enc.copy_buffer_to_buffer(&b_out, 0, &b_rb, 0, 12);
+                g.queue.submit([enc.finish()]);
+                let slice = b_rb.slice(..);
+                slice.map_async(wgpu::MapMode::Read, |_| {});
+                g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                {
+                    let mapped = slice.get_mapped_range().unwrap();
+                    let got: &[u32] = bytemuck::cast_slice(&mapped);
+                    assert_eq!(got, &want, "生产 film_clamp_contribution 在「{label}」下位模式不符");
+                }
+                b_rb.unmap();
             }
-            enc.copy_buffer_to_buffer(&b_out, 0, &b_rb, 0, 12);
-            g.queue.submit([enc.finish()]);
-            let slice = b_rb.slice(..);
-            slice.map_async(wgpu::MapMode::Read, |_| {});
-            g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            let mapped = slice.get_mapped_range().unwrap();
-            let got: &[u32] = bytemuck::cast_slice(&mapped);
-            assert_eq!(got, &[f32::MAX.to_bits(), 0.0f32.to_bits(), (-0.0f32).to_bits()], "舍入屏障改写了 FLT_MAX 或 ±0.0 的位模式");
+        }
+        // 快门路径每一步上传前也必须拒绝 sobol_index_mask == 0
+        {
+            let mut sc2 = crate::scene::build(&host.world.borrow(), root, &root.join("presets"), None).unwrap();
+            let prep2 = crate::prepare(&g, &mut sc2, &mut vec![]);
+            let mut bad_step_params = prep2.params;
+            bad_step_params.integrator.sobol_index_mask = 0;
+            let mut step = Some(ShutterStep { scene: sc2, prep: prep2, params: bad_step_params, samples: 2 });
+            let err = g
+                .render_shutter(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 2, false, &mut vec![], Some(&mut || Ok(step.take())))
+                .err()
+                .expect("快门步 sobol_index_mask 为 0 应当报错")
+                .to_string();
+            assert!(err.contains("sobol_index_mask"), "{err}");
         }
         // 请求得太多：开渲前报错，并说最多能要几组。
         let limits = g.device.limits();
