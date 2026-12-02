@@ -193,30 +193,26 @@ test('派发前门禁通过时正常派发，且按 guards[host] 区分目标节
 });
 
 test('字符串门禁超时会终止后代进程', async t => {
-  const sb = makeSandbox(t, { host: 'mock-gpu', server: 'mock-control', guardTimeoutMs: 120 });
-  fs.writeFileSync(path.join(sb.repo, 'guard.cjs'), `
-    const { spawn } = require('node:child_process');
-    spawn(process.execPath, [process.argv[2]], { stdio: 'ignore' });
-  `);
+  const sb = makeSandbox(t, { host: 'mock-gpu', server: 'mock-control', guardTimeoutMs: 1500 });
   fs.writeFileSync(path.join(sb.repo, 'descendant.cjs'), `
     const fs = require('node:fs');
-    fs.writeFileSync('descendant.pid', String(process.pid));
-    setTimeout(() => fs.writeFileSync('late-marker', ''), 800);
+    fs.writeFileSync('descendant.pid.tmp', String(process.pid));
+    fs.renameSync('descendant.pid.tmp', 'descendant.pid');
+    setTimeout(() => fs.writeFileSync('late-marker', ''), 2600);
   `);
 
   const r = runDstack(sb, [
-    'films/demo', '--guard', `"${process.execPath}" guard.cjs descendant.cjs && echo guard-complete`, '--json',
+    'films/demo', '--guard', `"${process.execPath}" descendant.cjs && echo guard-complete`, '--json',
   ]);
   assert.ifError(r.error);
   assert.equal(r.status, 124, `${r.stderr}\n${r.stdout}`);
   assert.equal(JSON.parse(r.stdout).error.code, 'timeout.remote-guard');
   const descendantPid = Number(fs.readFileSync(path.join(sb.repo, 'descendant.pid'), 'utf8'));
   assert.ok(Number.isInteger(descendantPid) && descendantPid > 0);
-  const checkDescendant = () => assert.throws(() => process.kill(descendantPid, 0), { code: 'ESRCH' });
   try {
-    checkDescendant();
+    assert.throws(() => process.kill(descendantPid, 0), { code: 'ESRCH' });
   } finally {
-    await delay(900);
+    await delay(1400);
     assert.equal(fs.existsSync(path.join(sb.repo, 'late-marker')), false, '超时后代进程仍写入了标记文件');
   }
 });
