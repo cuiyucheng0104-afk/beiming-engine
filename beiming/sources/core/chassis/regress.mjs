@@ -25,7 +25,7 @@ import { analytic, furnace, lineServer } from './level2.mjs';
 const WORK = path.join(OUT, 'regress');
 export const BASELINES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'regress-baseline');
 // 计时用的固定场景：上游的 light/many-shadowed（24 盏带阴影的点光照漫反射平面，每个着色点都要过一遍灯光求值）
-export const PERF = { scene: 'light-many-shadowed', width: 1920, height: 1080, spp: 256, trials: 3, warn: 0.1 };
+export const PERF = { scene: 'light-many-shadowed', width: 1920, height: 1080, spp: 256, warmupSpp: 8, trials: 3, warn: 0.1 };
 // 驱动和系统会把编过的着色器存起来（苹果的系统缓存关不掉），同一份着色器第二次起就量不到编译。所以给计时场景的材质
 // 挂一个什么也不改的材质函数，里面比较用的那个数每次都不同（平面的 uv 不超过 1，条件永不成立）：每次都是没编过的着色器
 const perfScene = nonce => `import { MaterialFunction } from "@threert/scene";
@@ -109,7 +109,8 @@ export function cargoSummary({ status, signal, stdout, stderr }) {
   return { passed: total(1), failed: total(2), ignored: total(3), failures: [...stdout.matchAll(/^test (\S+) \.\.\. FAILED$/gm)].map(m => m[1]) };
 }
 
-/** 一个新的渲染进程、一份没编过的着色器：先渲 16×16、1 采样（整段耗时几乎全是初始化与编译），再渲 256 采样取采样那一段的耗时 */
+/** 一个新的渲染进程、一份没编过的着色器：先渲 16×16、1 采样（整段耗时几乎全是初始化与编译），
+ *  再以目标画幅跑一次轻量升频 warmup 并丢弃，最后渲 256 采样取稳态 CPU 与硬件 GPU 追踪耗时 */
 async function perfTrial(bin, nonce) {
   const src = path.join(WORK, 'perf.scene.js'), game = path.join(WORK, 'perf.js');
   fs.writeFileSync(src, perfScene(nonce));
@@ -125,11 +126,32 @@ async function perfTrial(bin, nonce) {
   try {
     if ((await lines.next()).done) throw missing('core-render serve 没起来（拿不到显卡？）');
     const first = await render({ id: 1, spp: 1, width: 16, height: 16 });
-    const steady = await render({ id: 2, spp: PERF.spp, width: PERF.width, height: PERF.height });
-    return { firstFrameMs: first.total_ms, steadyS: steady.trace_ms / 1000 };
+    await render({ id: 2, spp: PERF.warmupSpp, width: PERF.width, height: PERF.height });
+    const steady = await render({ id: 3, spp: PERF.spp, width: PERF.width, height: PERF.height });
+    const gpuSteadyMs = Number.isFinite(steady.gpu_trace_ms) && steady.gpu_trace_ms >= 0 ? steady.gpu_trace_ms : null;
+    return { firstFrameMs: first.total_ms, steadyS: steady.trace_ms / 1000, gpuSteadyMs };
   } finally {
     await close();
   }
+}
+
+/** 聚合多轮性能样本：保持 firstFrameMs / steadyS / samples 兼容，并增量给出硬件 GPU 稳态中位数（无支持时为 null） */
+export function summarizePerf(trials) {
+  const firstFrameMs = trials.map(t => t.firstFrameMs);
+  const steadyS = trials.map(t => t.steadyS);
+  const gpuSteadyMs = trials.map(t => (Number.isFinite(t.gpuSteadyMs) && t.gpuSteadyMs >= 0 ? t.gpuSteadyMs : null));
+  const gpuValues = gpuSteadyMs.filter(v => v !== null);
+  const samples = { firstFrameMs, steadyS, gpuSteadyMs };
+  return {
+    scene: PERF.scene,
+    width: PERF.width,
+    height: PERF.height,
+    spp: PERF.spp,
+    firstFrameMs: median(firstFrameMs),
+    steadyS: median(steadyS),
+    gpuSteadyMs: gpuValues.length ? median(gpuValues) : null,
+    samples,
+  };
 }
 
 /**
@@ -163,8 +185,7 @@ export async function measure({ passes = 1, known = () => ({}), log = () => {} }
   m.perf = await stage('perf', `计时：${PERF.scene} ${PERF.width}×${PERF.height}、${PERF.spp} 采样，${PERF.trials} 次`, async () => {
     const trials = [], nonce = Math.floor(Date.now() / 1000) % 4e6 * 4 + 1; // 每秒、每次都不同，小于 2^24（单精度里是整数）
     for (let k = 0; k < PERF.trials; k++) trials.push(await perfTrial(bin, nonce + k));
-    const samples = { firstFrameMs: trials.map(t => t.firstFrameMs), steadyS: trials.map(t => t.steadyS) };
-    return { scene: PERF.scene, width: PERF.width, height: PERF.height, spp: PERF.spp, firstFrameMs: median(samples.firstFrameMs), steadyS: median(samples.steadyS), samples };
+    return summarizePerf(trials);
   });
   seconds.total = Math.round((Date.now() - t0) / 100) / 10;
   log(`[${seconds.total.toFixed(0)} s] 完成`);
@@ -201,6 +222,7 @@ export function compare(base, now) {
   const pct = (a, b) => `${b >= a ? '+' : ''}${((b / a - 1) * 100).toFixed(1)}%`;
   const [p, q] = [base.perf, now.perf];
   if (q.steadyS > p.steadyS * (1 + PERF.warn)) warnings.push(`稳态变慢：${p.steadyS.toFixed(3)} s → ${q.steadyS.toFixed(3)} s（${pct(p.steadyS, q.steadyS)}，超过 ${PERF.warn * 100}%）`);
+  if (Number.isFinite(p.gpuSteadyMs) && p.gpuSteadyMs > 0 && Number.isFinite(q.gpuSteadyMs) && q.gpuSteadyMs > p.gpuSteadyMs * (1 + PERF.warn)) warnings.push(`GPU 稳态变慢：${p.gpuSteadyMs.toFixed(1)} ms → ${q.gpuSteadyMs.toFixed(1)} ms（${pct(p.gpuSteadyMs, q.gpuSteadyMs)}，超过 ${PERF.warn * 100}%）`);
   if (q.firstFrameMs > p.firstFrameMs * (1 + PERF.warn)) warnings.push(`第一帧变慢：${p.firstFrameMs.toFixed(0)} ms → ${q.firstFrameMs.toFixed(0)} ms（${pct(p.firstFrameMs, q.firstFrameMs)}）`);
   if (base.gpu.driver !== now.gpu.driver) warnings.push(`驱动与记基线时不同：${base.gpu.driver || '（空）'} → ${now.gpu.driver || '（空）'}`);
   return { diffs, warnings };
@@ -237,7 +259,8 @@ export const command = defineCommand({
     };
     const summary = (m, seconds) => {
       for (const [mode, t] of Object.entries(tally(m))) ctx.out(`上游场景（${MODES[mode]}）：${JSON.stringify(t)}${m.upstream[mode].unstable.length ? `；不稳定：${m.upstream[mode].unstable.join('、')}` : ''}`);
-      ctx.out(`cargo test：${m.cargo.passed} 过、${m.cargo.failed} 失败、${m.cargo.ignored} 忽略；第一帧 ${m.perf.firstFrameMs.toFixed(0)} ms，稳态 ${m.perf.steadyS.toFixed(3)} s（各 ${PERF.trials} 次：${JSON.stringify(m.perf.samples)}）`);
+      const gpuText = Number.isFinite(m.perf.gpuSteadyMs) ? `，GPU 稳态 ${m.perf.gpuSteadyMs.toFixed(1)} ms` : '';
+      ctx.out(`cargo test：${m.cargo.passed} 过、${m.cargo.failed} 失败、${m.cargo.ignored} 忽略；第一帧 ${m.perf.firstFrameMs.toFixed(0)} ms，稳态 ${m.perf.steadyS.toFixed(3)} s${gpuText}（各 ${PERF.trials} 次：${JSON.stringify(m.perf.samples)}）`);
       ctx.out(`各段秒数：${JSON.stringify(seconds)}`);
     };
     if (ctx.opts.record) {

@@ -751,9 +751,9 @@ pub fn kernel_template() -> String {
     KERNEL_FILES.join("\n")
 }
 
-/// 北冥：去掉着色器源码里的注释（`//` 到行尾，`/* */` 可以嵌套），换行留着。按源码文本查写法的几条测试先过这一道：
+/// 北冥：去掉着色器源码里的注释（`//` 到行尾，`/* */` 可以嵌套），换行留着。按源码文本查写法的几条测试与 `check_wgsl` 先过这一道：
 /// 被注释掉的语句不算在，夹在名字与括号之间的注释也挡不住匹配。
-#[cfg(test)]
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn without_comments(src: &str) -> String {
     let (mut out, mut depth, mut line) = (String::with_capacity(src.len()), 0usize, false);
     let mut it = src.chars().peekable();
@@ -1923,6 +1923,54 @@ impl Gpu {
         })
     }
 
+    /// 北冥：只读校验内核与可选材质函数的 WESL 翻译及真实 GPU/Naga 着色器编译，
+    /// 不污染常驻模块或管线缓存、不 panic、不毒化锁；成功返回校验耗时（毫秒）。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn check_wgsl(&self, material_functions: Option<&str>, switches: KernelSwitches, hwrt: bool) -> Result<f64> {
+        if hwrt && !self.hwrt {
+            return Err(anyhow!("当前设备未开启硬件光追（hwrt），无法校验 hwrt=true 内核"));
+        }
+        let t0 = Instant::now();
+        let src = match material_functions.map(str::trim).filter(|s| !s.is_empty()) {
+            None => self.source.clone(),
+            Some(code) => {
+                let stripped = without_comments(code);
+                let mut block = String::from(code);
+                block.push('\n');
+                for (name, stub) in [
+                    ("material_function", "fn material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }\n"),
+                    ("alpha_material_function", "fn alpha_material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }\n"),
+                    ("emissive_material_function", "fn emissive_material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut { return base; }\n"),
+                ] {
+                    if !defines_wgsl_fn(&stripped, name) {
+                        block.push_str(stub);
+                    }
+                }
+                splice(&self.source, "material-functions", &block)
+            }
+        };
+        let v = KernelVariant {
+            merged: self.merged,
+            uniform_tables: self.uniform_tables,
+            whole_tables: self.whole_tables,
+            guard: loop_guard_of(false),
+            ..KernelVariant::new(hwrt, switches, 0)
+        };
+        let wgsl = try_kernel_wgsl(&src, &v).map_err(|e| anyhow!("{e}"))?;
+        let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("check-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+        let val_err = pollster::block_on(validation.pop());
+        let int_err = pollster::block_on(internal.pop());
+        if let Some(err) = val_err.or(int_err) {
+            return Err(anyhow!("WGSL 校验失败：{err}"));
+        }
+        Ok(t0.elapsed().as_secs_f64() * 1000.0)
+    }
+
     /// A view's buffer of the trace's samples (`Uploaded::film`; film.wgsl `film`): `film.film_stride` vec4s a pixel
     /// (北冥：开渲前先按显卡的上限算大小，`film_bytes`), the largest buffer a view holds
     /// (`view_fits`).
@@ -2645,8 +2693,8 @@ impl Gpu {
         self.sync_tables(&up, &mut enc);
         self.queue.submit([enc.finish()]);
         let (mut submits, mut syncs) = (1u64, 0u64);
-        let dispatch = |enc: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, bg: &wgpu::BindGroup| {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+        let dispatch = |enc: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, bg: &wgpu::BindGroup, timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>| {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bg, &[]);
             pass.set_bind_group(1, &self.no_vis, &[]);
@@ -2660,7 +2708,7 @@ impl Gpu {
             p.integrator.pass_kind = PASS_KIND_AUX;
             self.queue.write_buffer(b_params, 0, bytemuck::bytes_of(&p));
             let mut enc = d.create_command_encoder(&Default::default());
-            dispatch(&mut enc, aux_pipeline, bg);
+            dispatch(&mut enc, aux_pipeline, bg, None);
             self.queue.submit([enc.finish()]);
             submits += 1;
             self.device.poll(wgpu::PollType::wait_indefinitely())?;
@@ -2675,6 +2723,30 @@ impl Gpu {
             label: Some("sample params"), size: param_size * u64::from(capacity),
             usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
+        // 北冥：设备支持 TIMESTAMP_QUERY 时为每批颜色 pass 按 2*count 槽一次性 resolve 硬件时间戳，零额外 submit/sync。
+        let gpu_timer = d.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| {
+            let slots = capacity * 2;
+            let bytes = u64::from(slots) * std::mem::size_of::<u64>() as u64;
+            let query_set = d.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("trace timestamps"),
+                ty: wgpu::QueryType::Timestamp,
+                count: slots,
+            });
+            let resolve = d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("trace timestamps resolve"),
+                size: bytes,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let read = d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("trace timestamps read"),
+                size: bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            (query_set, resolve, read)
+        });
+        let mut gpu_trace_ticks: u128 = 0;
         let mut batch = fixed_batch.unwrap_or(4);
         // 北冥：一段颜色样本，样本号从 `start` 到 `end`，在 `up` 这份场景上、用全局参数 `p` 一趟渲出颜色与请求的分层
         let mut run = |up: &Uploaded, pipeline: &wgpu::ComputePipeline, p: Params, start: u32, end: u32, submits: &mut u64, syncs: &mut u64| -> Result<()> {
@@ -2691,12 +2763,34 @@ impl Gpu {
                 let mut enc = d.create_command_encoder(&Default::default());
                 for k in 0..count {
                     enc.copy_buffer_to_buffer(&staging, u64::from(k) * param_size, &up.params, 0, param_size);
-                    dispatch(&mut enc, pipeline, &up.bg);
+                    let timestamp_writes = gpu_timer.as_ref().map(|(query_set, _, _)| wgpu::ComputePassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(k * 2),
+                        end_of_pass_write_index: Some(k * 2 + 1),
+                    });
+                    dispatch(&mut enc, pipeline, &up.bg, timestamp_writes);
+                }
+                let ts_bytes = u64::from(count) * 2 * std::mem::size_of::<u64>() as u64;
+                if let Some((query_set, resolve, read)) = &gpu_timer {
+                    enc.resolve_query_set(query_set, 0..count * 2, resolve, 0);
+                    enc.copy_buffer_to_buffer(resolve, 0, read, 0, ts_bytes);
                 }
                 self.queue.submit([enc.finish()]);
                 *submits += 1;
+                if let Some((_, _, read)) = &gpu_timer {
+                    read.slice(..ts_bytes).map_async(wgpu::MapMode::Read, |_| {});
+                }
                 self.device.poll(wgpu::PollType::wait_indefinitely())?;
                 *syncs += 1;
+                if let Some((_, _, read)) = &gpu_timer {
+                    let mapped = read.slice(..ts_bytes).get_mapped_range()?;
+                    let stamps: &[u64] = bytemuck::cast_slice(&mapped);
+                    for pair in stamps.chunks_exact(2) {
+                        gpu_trace_ticks += u128::from(pair[1].saturating_sub(pair[0]));
+                    }
+                    drop(mapped);
+                    read.unmap();
+                }
                 s += count;
                 if fixed_batch.is_none() {
                     // 按刚完成的批次估算半秒能跑几个样本，避免长命令触发 Windows 驱动超时。
@@ -2729,6 +2823,12 @@ impl Gpu {
             }
         }
         timings.push(("trace_ms".into(), t1.elapsed().as_secs_f64() * 1000.0));
+        if gpu_timer.is_some() {
+            let period_ns = f64::from(self.queue.get_timestamp_period());
+            if period_ns.is_finite() && period_ns > 0.0 {
+                timings.push(("gpu_trace_ms".into(), (gpu_trace_ticks as f64) * period_ns / 1e6));
+            }
+        }
         // The loop guard, if the kernel has it: a render in which it stopped a loop has wrong pixels, and is an error.
         if let (Some(before), Some(now)) = (stopped_before, self.guard_trips(&self.no_vis_bufs)?) {
             if now != before {
@@ -2814,6 +2914,32 @@ impl Gpu {
         timings.push(("syncs".into(), syncs as f64));
         Ok(frame)
     }
+}
+
+/// 北冥：检查去注释后的 WGSL 源码里是否已声明同名函数 `fn <name>(`（用于 `check_wgsl` 决定是否补默认分发桩）。
+#[cfg(not(target_arch = "wasm32"))]
+fn defines_wgsl_fn(code: &str, name: &str) -> bool {
+    let bytes = code.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for (pos, _) in code.match_indices(name) {
+        if bytes.get(pos + name.len()).is_some_and(|&b| ident(b)) {
+            continue;
+        }
+        let mut i = pos;
+        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        if i >= 2 && &bytes[i - 2..i] == b"fn" && (i == 2 || !ident(bytes[i - 3])) {
+            let mut j = pos + name.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'(') {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// `Gpu::as_sizes` 在一种后端上：设备与缓冲不是这种后端的（`as_hal` 拿不到）时 None。
@@ -4553,5 +4679,66 @@ mod tests {
         // 5) Shared coplanar edge dedup & empty equal-endpoint interval
         assert!(w[14] <= 1, "trace_local duplicated same-t shared edge: num_hits={}", w[14]);
         assert_eq!(w[15], 0, "trace_local with tmin == tmax should return 0 hits");
+    }
+
+    /// 北冥：`check_wgsl` 对默认内核与合法材质函数返回 Ok、对非法 WGSL 语法或类型错误返回 Err，
+    /// 且不 panic、不污染常驻缓存、不毒化锁，出错后可继续校验。
+    #[test]
+    fn check_wgsl_validates_valid_and_rejects_invalid_shaders() {
+        let g = match Gpu::new_with(GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let mods_before = g.modules.lock().unwrap().len();
+        let pipes_before = g.pipelines.lock().unwrap().len();
+
+        let default_ms = g.check_wgsl(None, g.switches, g.hwrt).expect("default kernel should validate");
+        assert!(default_ms.is_finite() && default_ms >= 0.0, "default_ms={default_ms}");
+        let sw_ms = g.check_wgsl(None, g.switches, false).expect("sw kernel should validate");
+        assert!(sw_ms.is_finite() && sw_ms >= 0.0, "sw_ms={sw_ms}");
+
+        let ok_fn = "fn mf_valid_test(i: MatIn, m: Material, base: MatOut) -> MatOut { var o = base; o.roughness = clamp(base.roughness * 0.5, 0.05, 1.0); return o; }";
+        let fn_ms = g.check_wgsl(Some(ok_fn), g.switches, false).expect("valid material function should validate");
+        assert!(fn_ms.is_finite() && fn_ms >= 0.0, "fn_ms={fn_ms}");
+
+        let ok_dispatch = format!("{ok_fn}\nfn material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut {{ if (f == 0) {{ return mf_valid_test(i, m, base); }} return base; }}");
+        g.check_wgsl(Some(&ok_dispatch), g.switches, false).expect("valid material_function dispatch should validate");
+
+        let syntax_err = g.check_wgsl(Some("fn mf_broken(i: MatIn -> {"), g.switches, false).expect_err("syntax error must fail");
+        assert!(!syntax_err.to_string().is_empty());
+
+        let type_err = g.check_wgsl(Some("fn mf_type_bad(i: MatIn, m: Material, base: MatOut) -> MatOut { var o = base; o.base = 123.0; return o; }"), g.switches, false).expect_err("type error must fail");
+        assert!(type_err.to_string().contains("WGSL"), "unexpected type error: {type_err}");
+
+        // 错误后设备仍健康可继续服务，且不污染常驻缓存
+        g.check_wgsl(None, g.switches, g.hwrt).expect("device must stay healthy after invalid WGSL");
+        assert_eq!(g.modules.lock().unwrap().len(), mods_before, "check_wgsl must not pollute modules cache");
+        assert_eq!(g.pipelines.lock().unwrap().len(), pipes_before, "check_wgsl must not pollute pipelines cache");
+        eprintln!("check_wgsl [{} / {:?}] default={default_ms:.2}ms sw={sw_ms:.2}ms custom={fn_ms:.2}ms", g.adapter_info.name, g.adapter_info.backend);
+    }
+
+    /// 北冥：支持 TIMESTAMP_QUERY 的真机 GPU 上，颜色追踪输出有限且 > 0 的硬件 `gpu_trace_ms`，同时保留 `trace_ms`。
+    #[test]
+    fn gpu_trace_ms_reports_positive_hardware_timestamp_on_gpu() {
+        let g = match Gpu::new_with(GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        if !g.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return eprintln!("skipped: adapter {} does not support TIMESTAMP_QUERY", g.adapter_info.name);
+        }
+        let host = crate::script::ScriptHost::new(LIGHTGROUPS_GAME).unwrap();
+        host.setup("room", None).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut sc = crate::scene::build(&host.world.borrow(), root, &root.join("presets"), None).unwrap();
+        let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+        let mut timings = vec![];
+        // spp=8 跨两个默认批次（4+4），同时验证多批累计与读回缓冲复用
+        let _frame = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 8, false, &mut timings).unwrap();
+        let trace_ms = timings.iter().find(|(k, _)| k == "trace_ms").map(|(_, v)| *v).expect("trace_ms missing");
+        let gpu_trace_ms = timings.iter().find(|(k, _)| k == "gpu_trace_ms").map(|(_, v)| *v).expect("gpu_trace_ms missing");
+        eprintln!("gpu_trace_ms [{} / {:?}] trace_ms={trace_ms:.3}ms gpu_trace_ms={gpu_trace_ms:.3}ms", g.adapter_info.name, g.adapter_info.backend);
+        assert!(trace_ms.is_finite() && trace_ms > 0.0, "trace_ms={trace_ms}");
+        assert!(gpu_trace_ms.is_finite() && gpu_trace_ms > 0.0, "gpu_trace_ms={gpu_trace_ms}");
     }
 }
