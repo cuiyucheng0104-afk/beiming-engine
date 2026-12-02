@@ -1,21 +1,34 @@
 # 引擎工程手册
 
-> 读者：改引擎、加共享能力、分派工程任务的人｜状态：工程手册入口｜依据：[决定书](../decisions/2026-11-10-industrial-baseline.md) D01、D06、D12、D13。早期工程计划见 [work-plan.json](work-plan.json) 档案。
+> 读者：改引擎、加共享能力、分派工程任务的人｜状态：工程手册入口｜依据：[基线决定书](../decisions/2026-11-10-industrial-baseline.md)（D01、D06、D12、D13）与[2026-12-03 架构与边界决定书](../decisions/2026-12-03-architecture-and-boundaries.md)（D16–D20）。早期工程计划见 [work-plan.json](work-plan.json) 冻结归档。
 
-做作品不从这里开始：新片按[四条路线总指引](../../routes/README.md)在 A、B、C、D 里选一条，用 `npm run new` 建作品，进度由作品的 `film.json` 与 `films/<名>/review/` 记录（D06）。本手册给要改 `engine/`、加共享能力或领取工程任务的人：A（北冥风格路线 · WebGL 三渲二）、B（北冥原生 · BNE）与 D（北冥光追 · 物理路径追踪）各自的工程细节、共用的契约、验收与工作站，以及任务怎么领。C（北冥代码动画风格 · 86 式）与 A 共用页面渲染器 `engine/render`（D01，新片也可走离屏渲染器 `engine/offscreen`，见 [离屏出片](../offscreen/README.md)，D12）。
+做作品不从这里开始：新片按[四条路线总指引](../../routes/README.md)在 A、B、C、D 里选一条，用 `npm run new` 建作品，进度由作品的 `film.json` 与 `films/<名>/review/` 记录（D06）。本手册给要改 `engine/`、加共享能力或查阅各路线工程手册的人，同时明晰本目录内文档按路线与新旧架构的归属边界。
+
+- **页面主干与离屏宿主（D16、D18）**：C（北冥代码动画风格 · 86 式）与 A（北冥风格路线 · WebGL 三渲二）共用页面渲染器 `engine/render`（过渡期沿用 WebGL + GLSL，D01、D16）；离屏宿主 `engine/offscreen`（Node + Dawn / WebGPU）定位为核心光栅路线与页面作品通用离屏宿主，由主仓库全权维护（见[离屏出片](../offscreen/README.md)，D12、D18）。
+- **B 路线归档说明（D18）**：B（北冥原生 · BNE，基于上游 RAEA 运行时）已调整定位为后续迁出的独立外部插件壳，本目录中 B 路线专用工程手册与项目模板已归档至 `archive/`；迁出前的现行操作入口仍见 [B 路线手册](../../routes/b-native/README.md)。
+
+## 文档归属与拆分导航
+
+| 归属分类 | 文档 / 模板 | 状态与说明 |
+|---|---|---|
+| **A 路线（北冥风格路线 · WebGL 三渲二）** | [beiming-style.md](beiming-style.md) | 原地保留：A 路线画风、造型、三色分档、ID 墨线、Kuwahara 与后期工程手册 |
+| **D 路线（北冥光追 · 物理路径追踪）** | [pathtrace.md](pathtrace.md) | 原地保留（活跃维护）：`engine/pathtrace/` 与无损直通光追管线工程手册 |
+| **旧链共享契约（`engine/production`）** | [contracts.md](contracts.md) + `templates/{asset,film,project-beiming,render-result,review,run,shot}.json` | 原地保留：旧生产链 `engine/production/` 与 `film.json` v2 契约；**注意与新引擎契约 [`beiming/kernel/contracts/`](../../beiming/kernel/contracts/CONVENTIONS.md) 严格区分** |
+| **共享运维与验收** | [validation-and-rtx.md](validation-and-rtx.md) | 原地保留：交付验收与 RTX 5090 共享工作站执行手册 |
+| **冻结历史归档** | [work-breakdown.md](work-breakdown.md) + [work-plan.json](work-plan.json) | 冻结只读归档：早期 T / H 工程计划，由 `tools/work-plan.mjs` 只读校验，不再改动 |
+| **B 路线专用归档（D18）** | [archive/raea-native.md](archive/raea-native.md)、[archive/project-raea.json](archive/project-raea.json) | 已归档：B 路线专用原生工程手册与 ProjectSpec 模板；原路径 [raea-native.md](raea-native.md) 留作归档指向页，[templates/project-raea.json](templates/project-raea.json) 暂留作生产层契约测试兼容镜像 |
 
 ## 按要做的事阅读
 
 | 你要做什么 | 先读 | 接着 |
 |---|---|---|
-| 延续或扩展北冥画风的引擎能力（造型、着色、墨线、笔触、底板） | [北冥风格路线工程手册](beiming-style.md) | 找到真实参数与层级，在固定场景里做单变量实验 |
-| A、C 路线的 WebGPU + TSL 同源离屏渲染（Node + Dawn，D12） | [离屏出片](../offscreen/README.md) | 从 `engine/offscreen/` 与 `tests/offscreen/` 的对拍套件开始 |
-| 原生场景、外部模型、骨骼与材质（B） | [原生路线工程手册](raea-native.md) | 从 `engine/native/` 与 `engine/render/native.mjs` 的现有入口开始 |
+| 延续或扩展北冥画风的引擎能力（造型、着色、墨线、笔触、底板，A） | [北冥风格路线工程手册](beiming-style.md) | 找到真实参数与层级，在固定场景里做单变量实验 |
+| 核心光栅路线与页面作品的通用离屏宿主（Node + Dawn / WebGPU，D12 / D18） | [离屏出片](../offscreen/README.md) | 从 `engine/offscreen/` 与 `tests/offscreen/` 的对拍套件开始 |
 | 硬件光追、WGSL 程序材质、三维晶圆 HUD 与帧级缓存（D） | [北冥光追路线工程手册](pathtrace.md) | 从 `engine/pathtrace/` 与 `tools/film/lib/pathtrace-steps.mjs` 开始 |
-| 各执行线共用的数据与接口 | [模块契约](contracts.md) | 作品描述以 `film.json` v2 为准，校验器 `engine/production/film.js` 统一核对 |
+| 旧生产链（`engine/production`）共用的数据与接口 | [模块契约](contracts.md) | 作品描述以 `film.json` v2 为准，校验器 `engine/production/film.js` 统一核对；新引擎契约见 [beiming/kernel/contracts/CONVENTIONS.md](../../beiming/kernel/contracts/CONVENTIONS.md) |
 | 在 5090 出片、比较质量与速度 | [验收与 RTX](validation-and-rtx.md) | 运行环境、画面、动作、技术输出与性能分开检查 |
-| 分派多代理、领取工程任务 | [工作分解](work-breakdown.md) | 由集成负责人按当轮任务书划分写入范围 |
-| 追问某项原生能力的实际源码 | [固定版本源码对照](../raea/architecture.md) | 沿函数、调用者与条件分支核对 |
+| 查阅已冻结的历史工程任务与分工 | [工作分解（历史归档）](work-breakdown.md) | 当前任务拆解与写入范围以当轮任务书为准 |
+| 查阅 B 路线已归档原生工程资料与源码对照 | [原生路线工程手册（已归档）](archive/raea-native.md)、[固定版本源码对照](../raea/architecture.md) | 现行操作入口与 FSL 边界见 [B 路线手册](../../routes/b-native/README.md) |
 
 ## 三种状态分开写
 
@@ -44,14 +57,15 @@ node tools/work-plan.mjs --verify-diff <任务>   # 改动是否都在该任务�
 
 工具是只读的 [tools/work-plan.mjs](../../tools/work-plan.mjs)。归档保留当时的 T/H 编号和状态，`plan:next` 显示的是历史任务，当前认领以当轮任务书为准。档案和生成任务卡的对应关系由 `node --test tools/work-plan.test.mjs` 核对。
 
-## 记录模板
+## 记录模板（旧链 `engine/production`）
 
-- [北冥风格路线项目](templates/project-beiming.json) / [原生路线项目](templates/project-raea.json)
+- [北冥风格路线项目](templates/project-beiming.json) / [原生路线项目（已归档）](archive/project-raea.json)（[templates/project-raea.json](templates/project-raea.json) 暂留作生产层测试兼容镜像）
 - [镜头和事件](templates/shot.json)
 - [资产](templates/asset.json)
 - [渲染结果与双重验收](templates/render-result.json)
+- 其余旧链记录样例：`templates/film.json`、`templates/review.json`、`templates/run.json`
 
-这些是 ProjectSpec v1（T01，`engine/production/project.js`）的记录格式，渲染器不自动读取；新作品的描述写 `film.json` v2（附录 C6），由 `npm run new` 生成。不把模板里的目标 GPU、画幅或响度当作实测结果。
+这些是旧生产链 ProjectSpec v1（`engine/production/project.js`）的记录格式，渲染器不自动读取；新作品的描述写 `film.json` v2（由 `npm run new` 生成），新架构核心契约见 [beiming/kernel/contracts/CONVENTIONS.md](../../beiming/kernel/contracts/CONVENTIONS.md)。不把模板里的目标 GPU、画幅或响度当作实测结果。
 
 ## 代理交付格式
 

@@ -1,6 +1,6 @@
 # 四条路线的执行面：技术分档与代码入口
 
-> 读者：要知道画面在哪里执行、做到哪一步的人｜状态：技术分档说明｜依据：2026-11-18，按决定 D01、D03、D04、D06、D12、D13 修订
+> 读者：要知道画面在哪里执行、做到哪一步的人｜状态：技术分档说明｜依据：2026-11-18，2026-12-03 按决定 D01、D03、D04、D06、D12、D13 及[架构与边界决定书](decisions/2026-12-03-architecture-and-boundaries.md)（D16–D20）修订
 
 本页只讲每条路线的**执行面**：画面在哪里算、代码入口、已实现与未完成、怎么验收。选路线见 [routes/README.md](../routes/README.md)；做作品的步骤在四份路线手册里；T / H 编号的历史分工与证据见[归档计划](routes/work-breakdown.md)。四条路线新建作品都用 `npm run new`，出片都用 `npm run film -- build films/<名字>`。
 
@@ -8,7 +8,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 执行面 | 默认页面渲染器 `engine/render`：无头 Chrome（playwright-core 锁定的 headless shell）+ WebGL（ANGLE；Windows 默认 Vulkan、macOS Metal）+ Canvas 2D；新作品可选离屏渲染器 `engine/offscreen`（Node + Dawn + three.js r187 WebGPURenderer + TSL，D12，详见 [offscreen/README.md](offscreen/README.md)）；FFmpeg 编码 |
+| 执行面 | 默认页面渲染器 `engine/render`：无头 Chrome（playwright-core 锁定的 headless shell）+ WebGL / GLSL（ANGLE；Windows 默认 Vulkan、macOS Metal，过渡期主干 D16）+ Canvas 2D；新作品可选离屏渲染器 `engine/offscreen`（Node + Dawn / WebGPU 通用离屏宿主，D12 / D18，由主仓库全权维护，详见 [offscreen/README.md](offscreen/README.md)）；FFmpeg 编码 |
 | 画面语言 | 三色分档卡通着色、屏幕空间 ID 墨线、Kuwahara 笔触、AI 生成后整理的绘画底板视差、Canvas 2D 人物、显示层独立合成 |
 | 代码入口 | `engine/`（九层 + `offscreen/`）、`routes/a-webgl/template/`（作品模版）、`src/`（《北冥》样片，只读基准）、`lab/`（模块自测与 `lab/offscreen/` WebGPU 工作台） |
 | 页面与离屏约定 | 页面：`window.DUR / render(t) / READY`，可选 `TEXTS`（见 [engine/render/README.md](../engine/render/README.md)）；离屏：`offscreen.mjs` 同源模块（Chrome WebGPU 预览与 Node + Dawn 出片共跑同一份代码）；渲染路径不用 `Date.now` 与无种子随机 |
@@ -27,7 +27,7 @@
 | 已实现 | 模版与例片出片；资产转换与回读验证；运行时版本锁与源码对照 |
 | 验收 | 实际设备、图形后端、编码路径分别记录；不能用 WebGL 的 Vulkan 记录代替原生 GPU 证据 |
 | 未完成 | A 路线墨线、Kuwahara、卡通材质的原生等价；人物表演；Windows / 5090 上用新入口重跑（工程待办 T08、T10–T12） |
-| 许可 | RAEA 以 FSL-1.1-ALv2 发布，只作内部制作层：交付成片，不对外提供产品、SDK 或渲染服务，见 [fsl-boundary.md](rights/fsl-boundary.md) 与 [THIRD-PARTY](../THIRD-PARTY.md)。目录 `examples/raea/`、`docs/raea/` 与命令 `raea:*` 沿用上游项目名（内部目录沿用），不是对外名称 |
+| 许可 | RAEA 以 FSL-1.1-ALv2 发布；依据 D18（[2026-12-03 决定书](decisions/2026-12-03-architecture-and-boundaries.md)），B 路线定位已调整为后续迁出的独立外部插件壳，不再作为主干内建长期主线；迁出前仍仅作内部制作层，交付成片，不对外提供产品、SDK 或渲染服务，见 [fsl-boundary.md](rights/fsl-boundary.md) 与 [THIRD-PARTY](../THIRD-PARTY.md)。目录 `examples/raea/`、`docs/raea/` 与命令 `raea:*` 沿用上游项目名（内部目录沿用），不是对外名称 |
 
 ## C · 北冥代码动画风格 · 86 式
 
