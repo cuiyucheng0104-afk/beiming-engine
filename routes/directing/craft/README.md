@@ -31,7 +31,7 @@ B 北冥原生路线 · BNE 的材质、场景与运行在 `docs/routes/raea-nat
 | 【仓库实证·文档】／【仓库实证·代码】 | 依据是仓库文档的记录／代码本身，没有另行实跑 |
 | 【通用工艺】 | 行业通行做法，**不声称仓库已实现**；`·估算`、`·建议` 表示按通行做法估的数或给的写法 |
 | 【推断】 | 由代码或算术推出，没有实测 |
-| 【未实现】 | 仓库里没有这项能力；正文里不加括号的"未实现"同义 |
+| 【待实现】 | 仓库尚未接入这项能力；正文中对应能力已链接至只读占位卡或标“待实现”，均表示尚未接入渲染 |
 
 案例状态：`cases/catalog.json` 的 `historical-render` 只表示出过片，不等于用户认可；`rejected`（豹变四版、北冥九分钟、纸上江山 E 组 15 秒）只作反例，不作任何正面依据（`AGENTS.md:58`；`docs/TRACKS.md:57`）。C 路线 `style-*` 案例的技法多来自风格库甲，引用时注明来源（[../SOURCES.md §3](../SOURCES.md)）。
 
@@ -158,9 +158,9 @@ C 路线的风格（木刻、水彩、像素、皮影……）落到 A 路线执
 | 运动模糊 | — | A 路线（[占位卡：只读过，尚未接入渲染](../../../beiming/cards/mechanism/craft-motion-blur/card.json)）；做法参照 two-five-d §3.3 |
 | 矢量或 SVG 管线、二维骨架、精灵表 | — | 占位卡：[矢量或 SVG 管线](../../../beiming/cards/two-d/craft-vector-svg/card.json)、[通用二维骨架](../../../beiming/cards/two-d/craft-skeleton/card.json)、[精灵表](../../../beiming/cards/two-d/craft-sprite-sheet/card.json)（均只读过，尚未接入渲染） |
 
-## 7. 未实现能力去哪查
+## 7. 待实现能力与占位卡去哪查
 
-toon §8、two-five-d §5–§6 各行"未实现或建议"、animation §8、video §10、threejs §11。凡出现在这些清单里的能力，不能写进交付报告当作已有。
+toon §8、two-five-d §5–§6 各行"待实现或建议"、animation §8、video §10、threejs §11、sound §8、styles 六篇分册，以及 [技术卡目录](../../../beiming/cards/README.md) 下对应的只读占位卡。凡出现在这些清单里或仅登记为只读占位卡的能力，不能写进交付报告当作已有。
 
 ## 8. 出处与许可
 

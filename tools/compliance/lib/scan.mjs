@@ -24,6 +24,7 @@ import { rightsReport } from './rights.mjs';
 import { docClaims, platesProvenance } from './aigc.mjs';
 import { publicCardLeakCodes } from './card-private.mjs';
 import { UsageError, EnvError } from './cli.mjs';
+import { tryParseFilmDocument } from '../../lib/film-json.mjs';
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 export const DEFAULT_ALLOWLIST = 'tools/compliance/allowlist.json';
@@ -239,8 +240,10 @@ export function scanRepository({ root = REPO_ROOT, staged = false, only = null, 
             hint: '派生图用 C2PA 工具写入引用原图的新清单，或在该底板条目下写「来源」字段（工具、模型、日期、提示词位置、原图 sha256、人工修改）；见 docs/rights/aigc.md「来源链」' });
         }
         if (/^films\/[^/]+\/film\.json$/.test(rel) || /^routes\/[^/]+\/template\/film\.json$/.test(rel)) {
-          let film;
-          try { film = JSON.parse(read(rel).text || ''); } catch { continue; }   // 结构问题归 film.json 的校验器
+          let parsedFilm;
+          try { parsedFilm = tryParseFilmDocument(read(rel).text || ''); } catch { continue; }   // 读取或结构问题归 film.json 的校验器
+          if (!parsedFilm) continue;
+          const film = parsedFilm.value;
           const a = film && film.aigc;
           if (!a || typeof a.contains !== 'boolean') add(AIGC, { file: rel, line: 1, level: 'warn', message: 'film.json 没有声明 aigc.contains（D11：是否含 AI 生成内容）',
             hint: '写 "aigc": { "contains": true, "note": "绘画底板为 AI 生成后人工整理" }（不含就写 false）；字段定义见 film.json v2' });

@@ -1,7 +1,7 @@
 {
   "schema": "beiming.core.freeze/1",
   "name": "核心帧源路径追踪内核的四样内部结构",
-  "version": "1.2.11",
+  "version": "1.2.12",
   "frozen": "2026-12-02",
   "structures": [
     "材质记录",
@@ -37,16 +37,18 @@
     "F_RECT_CAMERA",
     "F_MANY_LOCAL",
     "F_ANISOTROPIC",
+    "F_TRANSMISSION",
     "PATTERN_"
   ],
   "pinned": {
     "shaders/pathtrace.wgsl": {
       "structs": {
-        "Material": "91d8fcd4626e146e2079d0365031c0c60e22355be2e7840d0a6fdab5e562a52c",
+        "Material": "ef0fa7408e35d454d0257e0ef3fa0c8b0d52f8908826e8a8103718021ce04e62",
         "KernelIntegrator": "2367e5f3cf51884191a931ed744238213fffc32e88235836bbb0c08fb95165fd",
         "KernelFilm": "809a1aac9bc0884be662ee7f1e7a61b423f4ffdb4f73b0b1d9d683d13d88f721",
         "KernelFilterTable": "42be0a2c684596eafd6ff4ef733c94b59d184d95276d670b54b003cb4b2b1487",
-        "Params": "b07d43ae873039cd127746445d6746c813b509adee95e79b7baab616358cf72e",
+        "KernelN2Ext": "afb11dcc9c28fd401bd45e513ef0143d61b6a7e133b3d3ab8c5386135fd2d748",
+        "Params": "8a8ba766a658ef3aff88a564ebc487ef63633d724d6bd276767c4e1c975616fd",
         "ObjectExt": "2ed64bfa6c339ec884681b9b659b81845449e45512e4cfc0c4be4a56714ce026"
       },
       "constants": {
@@ -74,7 +76,12 @@
         "F_RECT_CAMERA": "u32 = 1073741824u",
         "F_MANY_LOCAL": "u32 = 67108864u",
         "F_ANISOTROPIC": "u32 = 2147483648u",
-        "MATERIAL_FLAG_ANISOTROPIC": "u32 = 1u << 2u"
+        "MATERIAL_FLAG_ANISOTROPIC": "u32 = 1u << 2u",
+        "F_TRANSMISSION": "u32 = 2u",
+        "MATERIAL_FLAG_CYCLES_TRANSMISSION": "u32 = 1u << 3u",
+        "MATERIAL_FLAG_THIN_WALLED": "u32 = 1u << 4u",
+        "MATERIAL_CLASS_GLASS": "u32 = 4u",
+        "MATERIAL_CLASS_REFRACTION": "u32 = 5u"
       },
       "functions": {
         "object_ext_at": "(object: u32) -> ObjectExt"
@@ -98,7 +105,10 @@
         "FRESNEL_CONDUCTOR": "u32 = 3u",
         "FRESNEL_GENERALIZED_SCHLICK": "u32 = 4u",
         "FRESNEL_F82_TINT": "u32 = 5u",
-        "SD_BACKFACING": "u32 = 1u"
+        "SD_BACKFACING": "u32 = 1u",
+        "CLOSURE_BSDF_MICROFACET_GGX_GLASS": "u32 = 5u",
+        "CLOSURE_BSDF_MICROFACET_GGX_REFRACTION": "u32 = 6u",
+        "CLOSURE_BSDF_THIN_GLASS_TRANSMISSION": "u32 = 7u"
       },
       "functions": {
         "shader_setup_from_hit": "(sd: ptr<function, ShadingPoint>, o: vec3<f32>, d: vec3<f32>, h: Hit)",
@@ -116,9 +126,7 @@
         "BsdfPick": "309702975eebe698bd93d1a986eafef06547f076f91b7cc859d42c7cb4a1534b",
         "ClosureEval": "e7298d98859c3a0261baea31f5e835437c637e6c853e8be1bfc5eeef75466735"
       },
-      "constants": {
-        "LABEL_TRANSMIT": "i32 = 1"
-      },
+      "constants": {},
       "functions": {
         "surface_shader_prepare_closures": "(sd: ptr<function, ShadingPoint>)",
         "bsdf_eval": "(c: Closure, wi: vec3<f32>, wo: vec3<f32>) -> ClosureEval",
@@ -267,7 +275,9 @@
         "LABEL_REFLECT": "i32 = 2",
         "LABEL_GLOSSY": "i32 = 8",
         "LABEL_SINGULAR": "i32 = 16",
-        "LABEL_DIFFUSE": "i32 = 4"
+        "LABEL_DIFFUSE": "i32 = 4",
+        "LABEL_TRANSMIT": "i32 = 1",
+        "LABEL_TRANSPARENT": "i32 = 32"
       }
     }
   }

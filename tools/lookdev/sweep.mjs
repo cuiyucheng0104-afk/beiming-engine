@@ -22,6 +22,7 @@ import crypto from 'node:crypto';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { CliError, defineCommand, isMain, runCli } from '../lib/cli.mjs';
+import { tryReadFilmDocument } from '../lib/film-json.mjs';
 import { ffmpegBins } from '../env/lib/ffmpeg.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -119,8 +120,7 @@ export const command = defineCommand({
     const dir = path.resolve(ctx.args.film);
     const hasIndex = fs.existsSync(path.join(dir, 'index.html'));
     const hasOffscreen = fs.existsSync(path.join(dir, 'offscreen.mjs'));
-    let filmJson;
-    try { filmJson = JSON.parse(fs.readFileSync(path.join(dir, 'film.json'), 'utf8')); } catch { filmJson = null; }
+    const filmJson = tryReadFilmDocument(path.join(dir, 'film.json'))?.value ?? null;
     if (!hasIndex && !hasOffscreen) throw new CliError('usage.not-a-film', `${rel(dir)} 下没有 index.html（也没有 offscreen.mjs）`, '给作品目录（films/<名>）或仓库根（. ，配合 --q test=<自测页>）');
     if (opts.renderer === 'page' && !hasIndex) throw new CliError('usage.not-a-film', `${rel(dir)} 下没有 index.html`, '去掉 --renderer page 或改用 --renderer offscreen');
     if (opts.renderer === 'offscreen' && !hasOffscreen) throw new CliError('usage.not-a-film', `${rel(dir)} 下没有 offscreen.mjs`, '去掉 --renderer offscreen 或补齐 offscreen.mjs');

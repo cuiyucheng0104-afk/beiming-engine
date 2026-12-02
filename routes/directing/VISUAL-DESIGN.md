@@ -2,7 +2,7 @@
 
 > **解决什么**：把"画风"写成能执行、能验收的规则，防四类失败——画风漂移（每镜各调各的、色板被冲淡）、主体读不出（剪影、明度、尺度、文化符号出错）、镜头之间不连贯（轴线、视线、光向跳）、IP 与事实出错；并给出"好不好看"的可执行复核办法，不把技术通过当成审美通过。
 > **按什么顺序用**：§1 画风锁定 → §2 色彩脚本 → §3 风格帧与明度、剪影 → §4 构图、镜头语法与连续性 → §5 分层时钟 → §6 显示层与字幕 → §7 IP、品牌与地图 → §8 画面与审美 QA 清单。§1 的字段按 [templates/STYLE-LOCK.md](templates/STYLE-LOCK.md) 填进 `style-lock.json`；导演流程里它对应 [DIRECTING.md](DIRECTING.md) 第 5、6、9 步；实现细节在 [craft/](craft/README.md)。
-> **标注**：【仓库实证】【通用工艺】【推断】【未实现】，含义同 [craft/README.md §2](craft/README.md)。凡括号里给出 `文件:行号` 或命令的说法，都属【仓库实证】，正文不再逐条加标签；没有路径的判断，要么标【通用工艺】或【推断】，要么是对前后实证的归纳。`$甲`、`$乙` 的展开见文末「出处与许可」。案例状态口径同 DIRECTING §0：historical-render 不等于认可，rejected 只作反例、不作任何正面依据。C 路线范例的技法多来自 `$甲` 的风格说明，来源见 [SOURCES.md §3](SOURCES.md)。路径简写同 DIRECTING §0：`style-NN-…/`、`ppt-…/`、`keynote-…/` 开头的路径在 `cases/source/` 下，`<案例 id>:行` 指其 `TREATMENT.md`。
+> **标注**：【仓库实证】【通用工艺】【推断】【待实现】，含义同 [craft/README.md §2](craft/README.md)。凡括号里给出 `文件:行号` 或命令的说法，都属【仓库实证】，正文不再逐条加标签；没有路径的判断，要么标【通用工艺】或【推断】，要么是对前后实证的归纳。`$甲`、`$乙` 的展开见文末「出处与许可」。案例状态口径同 DIRECTING §0：historical-render 不等于认可，rejected 只作反例、不作任何正面依据。C 路线范例的技法多来自 `$甲` 的风格说明，来源见 [SOURCES.md §3](SOURCES.md)。路径简写同 DIRECTING §0：`style-NN-…/`、`ppt-…/`、`keynote-…/` 开头的路径在 `cases/source/` 下，`<案例 id>:行` 指其 `TREATMENT.md`。
 
 ## 1. 画风锁定：锁规则，不锁每镜的数值
 
@@ -40,7 +40,7 @@
 
 **写进阐述的色值要注明来源**：`style-17-spy-titles` 的四个色值与示例文件逐字相同（`$甲/styles/spy-titles/demo/paper.js:5-6`），"写进了阐述"不等于"是本片的设计"。
 
-**实现状态**：A 路线没有风格版本数据结构（T06 planned）；`docs/routes/templates/project-beiming.json` 只有 `style{id, version, baseline}`，渲染器不读【未实现】。本规范的 `templates/style-lock.json` 是草案；其中 `metrics`（调色后像素到最近色板色的 OKLab 距离分布、每百万像素的墨线长度、Kuwahara 有效半径）是给"同帧对照"配的辅助数字，计算脚本【未实现】。
+**实现状态**：A 路线没有风格版本数据结构（T06 planned）；`docs/routes/templates/project-beiming.json` 只有 `style{id, version, baseline}`，渲染器暂不读取（占位卡：[画风锁定交付前自动核验](../../beiming/cards/delivery/craft-style-lock-preflight/card.json)，只读过，尚未接入渲染）。本规范的 `templates/style-lock.json` 是草案；其中 `metrics`（调色后像素到最近色板色的 OKLab 距离分布、每百万像素的墨线长度、Kuwahara 有效半径）是给"同帧对照"配的辅助数字，计算脚本（占位卡：[画风锁定同帧对照指标计算](../../beiming/cards/delivery/craft-style-lock-metrics/card.json)，只读过，尚未接入渲染）。
 
 ## 2. 色彩脚本
 
@@ -117,7 +117,7 @@
 
 ### 4.4 镜头间连续性
 
-【通用工艺】多镜头短片里最显外行的，是切点两侧对不上。每场在镜头表里写清下面六项；做法属通行剪辑规则，仓库没有检查工具，校验脚本【未实现】。
+【通用工艺】多镜头短片里最显外行的，是切点两侧对不上。每场在镜头表里写清下面六项；做法属通行剪辑规则，仓库没有检查工具，校验脚本（占位卡：[切点跨镜连续性六项校验](../../beiming/cards/delivery/craft-cut-continuity-check/card.json)，只读过，尚未接入渲染）。
 
 1. **轴线与屏幕方向**：每场写谁在画左、往哪走；越轴要有过渡镜头（中性方向的镜头、可见的越轴运镜），或写明理由。
 2. **视线匹配**：看与被看的两镜，视线方向相反、高度一致。
@@ -234,7 +234,7 @@ C 路线的分对象节拍可以借：浪片 12 fps、人偶与镜头 24 fps（`
 
 ## 8. 画面 QA 清单
 
-每项写"通过／失败／未复核"、复核帧和原因（`docs/routes/validation-and-rtx.md` 第 8 节）。"现有工具"一列没有的，就是【未实现】，要人工做。
+每项写"通过／失败／未复核"、复核帧和原因（`docs/routes/validation-and-rtx.md` 第 8 节）。"现有工具"一列没有的，即暂未提供自动工具（待实现），要人工做。
 
 | 类 | 检查 | 怎么查 | 现有工具 |
 |---|---|---|---|
@@ -267,7 +267,7 @@ C 路线的分对象节拍可以借：浪片 12 fps、人偶与镜头 24 fps（`
 | 眯眼缩略图 | agent 出图，人判断 | 关键帧缩到 240 px 宽、模糊 σ≈2 | 主体仍是第一落点；最高对比和强调色在主体上 |
 | 水平翻转 | agent 出图，人判断 | `ffmpeg -i <帧>.png -vf hflip <翻转>.png` | 翻转后构图不失衡、视线不被引出画外 |
 | 5 秒复述 | 人 | 给不知情的人看 5 秒，请他说出看到了什么 | 说出的是本镜要讲的东西 |
-| 与基准帧并排 | agent 出图并给数字，人判断 | 同时刻同构图并排；比色板占比、线密度、笔触尺度（style-lock 的 `metrics`，脚本【未实现】） | 差异都能在版本记录里找到理由 |
+| 与基准帧并排 | agent 出图并给数字，人判断 | 同时刻同构图并排；比色板占比、线密度、笔触尺度（style-lock 的 `metrics`，占位卡：[画风锁定同帧对照指标计算](../../beiming/cards/delivery/craft-style-lock-metrics/card.json)，只读过，尚未接入渲染） | 差异都能在版本记录里找到理由 |
 
 三渲二常见的审美失败（CG 味、画面平、焦点乱、色彩脏、太满、滤镜感）的成因与修法见 [craft/toon.md §6.2](craft/toon.md)。
 

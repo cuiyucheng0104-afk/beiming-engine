@@ -402,3 +402,22 @@ test('scanRepository：同进程当天重新暂存、提交或修改允许清单
     assert.deepEqual(w2.findings.map(f => f.file), ['src/a.js'], '修改工作区已跟踪文件后不能返回旧报告');
   } finally { rm(dir); }
 });
+
+test('scan --only aigc：已跟踪的 film.json 在工作区被目录替代或不可读时跳过而不中止扫描', { skip: !hasGit }, () => {
+  const dir = mkRepo({
+    'films/bad/film.json': '{"aigc":{"contains":false}}\n',
+    'films/good/film.json': '{"title":"missing-aigc"}\n',
+  });
+  try {
+    // 用同名目录替换已跟踪的 film.json，模拟读取抛 EISDIR
+    const badPath = path.join(dir, 'films/bad/film.json');
+    fs.unlinkSync(badPath);
+    fs.mkdirSync(badPath);
+
+    const res = scanRepository({ root: dir, only: ['comp.aigc'], allowlistPath: null });
+    assert.ok(
+      res.findings.some(f => f.file === 'films/good/film.json' && /aigc\.contains/.test(f.message)),
+      '应跳过不可读的 films/bad/film.json 并继续扫描其余作品',
+    );
+  } finally { rm(dir); }
+});

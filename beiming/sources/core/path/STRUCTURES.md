@@ -1,6 +1,6 @@
 # 核心帧源 · 内核的四样内部结构
 
-读者｜要改内核、或要在内核里移植闭包、灯、图案节点、降噪、输出通道的人与 agent　冻结标记｜[FREEZE.json](FREEZE.json)（版本 1.2.10，2026-12-01）　来源与历史｜[PROVENANCE.md](PROVENANCE.md)
+读者｜要改内核、或要在内核里移植闭包、灯、图案节点、降噪、输出通道的人与 agent　冻结标记｜[FREEZE.json](FREEZE.json)（版本 1.2.12，2026-12-02）　来源与历史｜[PROVENANCE.md](PROVENANCE.md)
 
 这份条文定死路径追踪内核内部四样东西的形状：**材质记录、光线负载、随机维度、输出通道**。定下来是为了让后面几类移植能分给不同的人同时做：各改各的函数，不改这四样的形状。
 
@@ -92,7 +92,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | 19 | `diffuse_roughness` | f32 | 漫反射粗糙度，0 是朗伯 | 已落地（只用来判「漫反射粗糙度 0」；不为 0 的材质走上游顶替） |
 | 19 | `flags` | u32 | 按位的标志，见登记表 | 第 0 位已落地，其余已定义 |
 | 19 | `pattern_first`、`pattern_count` | u32 | 这个材质的图案节点在节点表里的起点与个数（以节点计） | 已落地（1.2.6：场景包读入器填，`F_PATTERN` 的内核读） |
-| 20 | `anisotropic`、`anisotropic_rotation`、`reserved20` | f32、f32、vec2 f32 | 各向异性（0 到 1，默认 0）、各向异性的旋转（圈数，默认 0）；z、w 预留，全 0 | 已落地（1.2.11：场景包读入器填，`F_ANISOTROPIC` 的内核读） |
+| 20 | `anisotropic`、`anisotropic_rotation`、`cycles_transmission`、`volume_index` | f32、f32、f32、u32 | 各向异性（0 到 1，默认 0）、各向异性的旋转（圈数，默认 0）；Cycles 透射权重（与上游 `layer.x` 物理隔离，1.2.12）；体积槽位索引（默认 `0xffffffffu` 表示无，预留给 N2c） | 前三项已落地（1.2.11、1.2.12）；`volume_index` 已定义 |
 | 21 到 25 | `reserved` | 5 个 vec4 f32 | 预留，全 0。给清漆、绒面、透射、薄膜、次表面的参数；用到的人在这里起名 | 预留 |
 
 几条说明：
@@ -246,7 +246,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | `BsdfPick` | `closure`（u32）选中的下标；`rand`（vec3）重新拉伸后的随机数 | 已落地 |
 | `ClosureEval` | `eval`（vec3）、`pdf`（f32） | 已落地 |
 
-采样标签：`LABEL_NONE`（0）、`LABEL_TRANSMIT`（1）、`LABEL_REFLECT`（2）、`LABEL_DIFFUSE`（4）、`LABEL_GLOSSY`（8）、`LABEL_SINGULAR`（16）、`LABEL_VOLUME_SCATTER`（64），数值照 Cycles。它们分在三个文件里：`LABEL_NONE`、`LABEL_REFLECT`、`LABEL_DIFFUSE`、`LABEL_GLOSSY`、`LABEL_SINGULAR` 在共用目录的 `../shaders/util.wgsl`（移植的闭包用到的五个；`LABEL_DIFFUSE` 在 1.2.0 从 `shaders/closure.wgsl` 挪过来，漫反射闭包要它），`LABEL_TRANSMIT` 在 `shaders/closure.wgsl`，`LABEL_VOLUME_SCATTER` 在 `shaders/integrator.wgsl`。七个都进了冻结标记。
+采样标签：`LABEL_NONE`（0）、`LABEL_TRANSMIT`（1）、`LABEL_REFLECT`（2）、`LABEL_DIFFUSE`（4）、`LABEL_GLOSSY`（8）、`LABEL_SINGULAR`（16）、`LABEL_TRANSPARENT`（32）、`LABEL_VOLUME_SCATTER`（64），数值照 Cycles。它们分在两个文件里：`LABEL_NONE`、`LABEL_TRANSMIT`、`LABEL_REFLECT`、`LABEL_DIFFUSE`、`LABEL_GLOSSY`、`LABEL_SINGULAR`、`LABEL_TRANSPARENT` 在共用目录的 `../shaders/util.wgsl`（`LABEL_TRANSMIT` 于 1.2.12 从 `shaders/closure.wgsl` 迁入并补 `LABEL_TRANSPARENT`），`LABEL_VOLUME_SCATTER` 在 `shaders/integrator.wgsl`。八个都进了冻结标记。
 
 上游顶替专用、灯移植完后删的两个：`surface_shader_bsdf_eval_legacy(sd, wo, k) → { eval, spec_frac }`（上游的灯光函数专用的求值，`k` 是上游每盏灯的高光倍率，只对上游顶替有效）与 `surface_shader_bsdf_sample_legacy(sd)`。
 
@@ -723,10 +723,13 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 |---|---|---|---|
 | 0 | `CLOSURE_NONE` | 已落地 | |
 | 1 | `CLOSURE_LEGACY` | 已落地 | 上游顶替，闭包移植完后删（号不回收） |
-| 2 | `CLOSURE_BSDF_MICROFACET_GGX` | 已落地（只接了 F82 菲涅耳、各向同性） | 移植闭包 |
-| 3 | `CLOSURE_BSDF_DIFFUSE` | 已定义 | 移植闭包 |
-| 4 | `CLOSURE_BSDF_TRANSPARENT` | 已定义 | 移植闭包 |
-| 5 起 | | 空闲 | |
+| 2 | `CLOSURE_BSDF_MICROFACET_GGX` | 已落地（F82 / 广义 Schlick / 常量菲涅耳，各向同性与各向异性） | 移植闭包 |
+| 3 | `CLOSURE_BSDF_DIFFUSE` | 已落地 | 移植闭包 |
+| 4 | `CLOSURE_BSDF_TRANSPARENT` | 已落地（1.2.12，光滑薄壁玻璃非相机射线透明穿透与阴影透传） | 移植闭包 |
+| 5 | `CLOSURE_BSDF_MICROFACET_GGX_GLASS` | 已落地（1.2.12，Cycles 实体 GGX 玻璃反射+折射+多散射能量补偿） | 移植闭包 |
+| 6 | `CLOSURE_BSDF_MICROFACET_GGX_REFRACTION` | 已落地（1.2.12，Cycles GGX 纯折射） | 移植闭包 |
+| 7 | `CLOSURE_BSDF_THIN_GLASS_TRANSMISSION` | 已落地（1.2.12，OpenPBR 薄壁玻璃透射瓣） | 移植闭包 |
+| 8 起 | | 空闲 | |
 
 ### 材质 `flags` 的位（`Material.flags`）
 
@@ -737,11 +740,13 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 | 0 | `MATERIAL_FLAG_MULTISCATTER` | 已落地 | 微表面做多重散射的能量补偿 |
 | 1 | `MATERIAL_FLAG_NO_LEGACY_FUNCTION` | 已定义 | 不走上游的材质函数（图案节点、节点图编译器） |
 | 2 | `MATERIAL_FLAG_ANISOTROPIC` | 已落地（1.2.11） | 可能各向异性（`anisotropic` 大于 0 或节点图接了它），节点图带切线；宿主按它定 `F_ANISOTROPIC`，着色器不读 |
-| 3 到 7 | | 空闲 | |
-| 8 到 11 | `MATERIAL_FLAG_CLASS_SHIFT`、`MATERIAL_FLAG_CLASS_MASK` | 已定义，恒 0 | 闭包大类：`MATERIAL_CLASS_SURFACE`（0）、`MATERIAL_CLASS_EMISSION`（1）、`MATERIAL_CLASS_TRANSPARENT`（2）、`MATERIAL_CLASS_TOON`（3）；4 到 15 空闲 |
+| 3 | `MATERIAL_FLAG_CYCLES_TRANSMISSION` | 已落地（1.2.12） | 原理化 BSDF 启用 Cycles 透射（读 slot 20.z `cycles_transmission`，与 ThreeRT `layer.x`/`F_GLASS` 隔离） |
+| 4 | `MATERIAL_FLAG_THIN_WALLED` | 已落地（1.2.12） | 薄壁开关（OpenPBR Thin Glass 双瓣与光滑薄壁透明阴影） |
+| 5 到 7 | | 空闲 | |
+| 8 到 11 | `MATERIAL_FLAG_CLASS_SHIFT`、`MATERIAL_FLAG_CLASS_MASK` | 已落地（1.2.12） | 闭包大类：`MATERIAL_CLASS_SURFACE`（0）、`MATERIAL_CLASS_EMISSION`（1）、`MATERIAL_CLASS_TRANSPARENT`（2）、`MATERIAL_CLASS_TOON`（3）、`MATERIAL_CLASS_GLASS`（4，1.2.12）、`MATERIAL_CLASS_REFRACTION`（5，1.2.12）；6 到 15 空闲 |
 | 12 到 31 | | 空闲 | |
 
-材质记录的预留格：第 20 格的 z、w（`reserved20`）与第 21 到 25 格（`reserved`，共 5 个 vec4）空着。
+材质记录的预留格：第 21 到 25 格（`reserved`，共 5 个 vec4）空着。
 
 ### 每次弹射的随机维度（`state.rng_offset` 加这个数）
 
@@ -790,6 +795,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `film` | 1 个 vec4 | 核心帧源 | 没有空位（1.2.8 起 `reserved` 一格起名 `film_lightpath_first`） |
 | `table_first_ext` | 2 个 vec4 | 核心帧源 | 见下一张表 |
 | `filter_table` | 257 个 vec4（1.2.0 加） | 核心帧源（成像） | `reserved0`、`reserved1`、`reserved2` 三格 |
+| `n2`（`KernelN2Ext`） | 2 个 vec4（1.2.12 加） | 核心帧源（N2） | 首格 `has_thin_shadow` 已落地，`max_volume_bounce`、`world_volume`（默认 `0xffffffffu`）、`has_object_volumes` 预留给 N2c；次格 `reserved0..3` 空着 |
 
 再要加东西：在末尾追加自己命名的一整块，在这里登记块名与主人。上游的 `size.w` 是停用后的预留格。
 
@@ -800,7 +806,8 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `[0].x` | 物体扩展表 | 已落地（表全 0） |
 | `[0].y` | 图案节点表 | 已落地（1.2.6，见「材质记录」） |
 | `[0].z`、`[0].w` | 广义 Schlick 的两张反照率表（`table_ggx_gen_schlick_ior_s`、`table_ggx_gen_schlick_s`） | 已落地（`lookup_table_read_3D` 读） |
-| `[1].x` 到 `[1].w` | | 空闲 |
+| `[1].x` | Cycles GGX 玻璃多散射能量补偿 4 表合并（`Table::GgxGlassTables`，8704 float：`table_ggx_glass_E`、`table_ggx_glass_Eavg`、`table_ggx_glass_inv_E`、`table_ggx_glass_inv_Eavg`） | 已落地（1.2.12） |
+| `[1].y` 到 `[1].w` | | 空闲 |
 
 ### 输出缓冲的各格（`film` 每个像素的固定部分）
 
@@ -830,6 +837,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `pixel_filter` | 开关 | 已落地（1.2.0 加） | 成像：这次渲染查像素滤波表。开了相机射线的像素内偏移经 `filter_table_read` 查全局参数的 `filter_table`；关着时偏移就是像素滤波的两个随机数本身（盒式宽 1），内核与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `filter_table.use_filter_table` 决定 |
 | `light_passes` | 开关 | 已落地（1.2.8 加；1.2.11 起恢复一趟合流） | 输出通道：这次渲染请求了光路通道。开了与颜色、灯组、降噪特征在同一趟里把每次贡献按光路分进光路通道那一块，相机首次命中处写三类表面颜色；第 0 次弹射份额不读 `bs.eval` 以保持三家显卡颜色逐位相同。关着时内核里没有这几样，与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `film.film_lightpath_first` 不是 0 决定，见「输出通道」的「光路通道」；库测试 `the_light_passes_switch_is_only_the_light_paths` 守着 |
 | `sample_clamp` | 开关 | 已落地（1.2.0 加） | 成像：这次渲染照 Cycles 的口径夹取。开了每次贡献经 `film_clamp_contribution`；关着时只有上游的亮度夹取，内核与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `integrator` 的两个夹取上限有没有一个不是 0 决定 |
+| `n2_closures` | 开关 | 已落地（1.2.12 加） | N2 闭包扩容与按指针传递：仅 `FEAT & F_TRANSMISSION != 0` 时打开，把 `MAX_CLOSURE` 从 `4u` 升到 `6u` 并启用按 `ptr<function, ShadingPoint>` 传递的分发与直接光入口及薄壁透明穿透，关着时非 N2 场景着色器源码逐字不变 |
 | `main` | 入口 | 已落地（上游） | 颜色样本，每个变体都有 |
 | `aux_sample` | 入口 | 已落地（1.1.0 加），只在 `aux` 的变体里 | 输出通道：辅助样本 |
 
@@ -837,7 +845,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 
 ### 场景特性位
 
-内核按场景用到的功能编出不同的变体（上游的办法，`FEAT` 的各位）。北冥加的五位：`F_SPECULAR_TINT`（第 28 位），见「材质记录」；`F_MANY_LOCAL`（第 26 位，1.2.10）：本地灯（非平行光）多于 `RIS_EXACT` 盏时打开，`direct_light` 在移植的闭包上均匀抽一盏本地灯，别的场景里抽灯那一段编译期去掉；`F_RECT_CAMERA`（第 30 位，1.2.9）：有对相机可见的矩形纯光（灯记录 `cy.w` 不带 `SHADER_EXCLUDE_CAMERA`，只有场景包里 `visibleToCamera` 的矩形灯）时打开，相机射线逐盏看本地灯（`bm_rect_camera`），别的场景里那一段编译期去掉；`F_PATTERN`（第 29 位，1.2.6）：有材质带图案节点（`pattern_count` 不为 0）时打开，材质求值走图案节点的解释器，别的场景里那一段编译期去掉；`F_ANISOTROPIC`（第 31 位，1.2.11）：有材质带 `MATERIAL_FLAG_ANISOTROPIC` 时打开，材质求值读各向异性与切线、金属与电介质高光走各向异性的 GGX，别的场景里那几段编译期去掉。两侧同名，库测试 `feature_bits_are_distinct` 查各位互不相同、两侧同值。
+内核按场景用到的功能编出不同的变体（上游的办法，`FEAT` 的各位）。北冥加的六位：`F_TRANSMISSION`（第 1 位，1.2.12，同时进 `F_SOURCE` 开启 `n2_closures`）：场景存在 Cycles 透射 / 玻璃 / 折射 / 薄壁材质时打开，与 ThreeRT `F_GLASS` 物理隔离，非 N2 场景编译期完全剔除；`F_SPECULAR_TINT`（第 28 位），见「材质记录」；`F_MANY_LOCAL`（第 26 位，1.2.10）：本地灯（非平行光）多于 `RIS_EXACT` 盏时打开，`direct_light` 在移植的闭包上均匀抽一盏本地灯，别的场景里抽灯那一段编译期去掉；`F_RECT_CAMERA`（第 30 位，1.2.9）：有对相机可见的矩形纯光（灯记录 `cy.w` 不带 `SHADER_EXCLUDE_CAMERA`，只有场景包里 `visibleToCamera` 的矩形灯）时打开，相机射线逐盏看本地灯（`bm_rect_camera`），别的场景里那一段编译期去掉；`F_PATTERN`（第 29 位，1.2.6）：有材质带图案节点（`pattern_count` 不为 0）时打开，材质求值走图案节点的解释器，别的场景里那一段编译期去掉；`F_ANISOTROPIC`（第 31 位，1.2.11）：有材质带 `MATERIAL_FLAG_ANISOTROPIC` 时打开，材质求值读各向异性与切线、金属与电介质高光走各向异性的 GGX，别的场景里那几段编译期去掉。两侧同名，库测试 `feature_bits_are_distinct` 查各位互不相同、两侧同值。
 
 ### 不靠机器、靠人复核的
 

@@ -3,7 +3,7 @@
 > 适用：**A 北冥风格路线 · WebGL 三渲二** 的执行层——渲染器、色彩、材质补丁、实例化、阴影、后期、资源与调试。路线身份由美术与制作体系决定，three 只是 A 路线当前的执行依赖（见[路线总指引](../../README.md)）。
 > 解决什么：在锁定的 three 0.170.0 上安全地扩展材质、保住色板、让形变在彩色/投影/墨线三处一致，并知道升级时会坏在哪里。着色美学见 [toon.md](toon.md)，2.5D 摆位见 [two-five-d.md](two-five-d.md)，出片与色彩交付见 [video.md](video.md)。
 > 怎么用：先读"要点速查"十二条；改材质读 §3；改后期读 §6；升级 three 按 §1.5；排查查 §9。
-> 标注与术语统一见 [README](README.md)：【仓库实证】（含·复算／·渲染／·实测／·文档／·代码）、【通用工艺】、【推断】、【未实现】（正文里不加括号的"未实现"同义）。`$甲`、`$乙`、`<研究工作区>` 三个路径缩写的展开见本章「出处与许可」与 README。基线 `origin/main 3b97946`，只读检出。
+> 标注与术语统一见 [README](README.md)：【仓库实证】（含·复算／·渲染／·实测／·文档／·代码）、【通用工艺】、【推断】、【待实现】（正文中对应能力已链接至只读占位卡，均尚未接入渲染）。`$甲`、`$乙`、`<研究工作区>` 三个路径缩写的展开见本章「出处与许可」与 README。基线 `origin/main 3b97946`，只读检出。
 > 本章没有启动 GPU 渲染。唯一执行的命令是一次 Node 下的锚点干跑（§1.4），不写入仓库。本章里 `node_modules/three/...` 指 lockfile 锁定的 three 0.170.0 安装（`package-lock.json:28-32`；§1.4 输出 `REVISION 170`），不进 git。
 
 ## 0. 路径缩写与适用范围
@@ -499,7 +499,7 @@ r170 的投影行为【仓库实证】：
 - playwright-core 1.63.0，Apache-2.0（package-lock.json:16-20），即渲染脚本驱动无头 Chrome 用的库（page.mjs:15）。
 - 仓库代码注释里注明的算法来源：广义 Kuwahara（Papari 2007，kuwahara.js:1）、PCG 整数哈希（Jarzynski & Olano 2020，glsl.js:2）、无切线凹凸（Mikkelsen 2010，util.glsl.js:10）。
 
-## 11. 未实现清单
+## 11. 待实现清单（只读占位卡）
 
 - 自动对照帧与无损比对工具：`tools/qa/` 不存在，见验收手册 V02（validation-and-rtx.md:214、384）。still.mjs 只输出 JPEG（still.mjs:24）。
 - `runtime.three` 与已安装版本、`THREE.REVISION` 的一致性检查（project.js:213 只检查字段是否存在）。

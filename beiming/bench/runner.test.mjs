@@ -722,5 +722,188 @@ test('exec.mjs 超时后调用进程自然退出前，兜底 SIGKILL 计时器�
   assert.equal(alive, false, '独立调用进程自然退出时，忽略 SIGTERM 的孙进程必须已被兜底 SIGKILL 清理');
 });
 
+test('防作弊接入跑题器端到端：伪造 renderer=core 偷跑 Blender、参考包泄露与跨 attempt 借用直接判红，合规提交判绿', async (t) => {
+  const { appendProcessAudit } = await import('../jobs/ledger.mjs');
+  const sample = example('minimal.json');
+  const { dir, qFile, root } = await setup(t, sample);
+  const hostAuditDir = join(dir, 'host-process-audit');
+  mkdirSync(hostAuditDir, { recursive: true });
+
+  const refPack = {
+    path: '/judge/ref-packs/bench/demo-oracle',
+    ref: 'bench/demo-oracle',
+    address: `sha256:${'ab'.repeat(32)}`,
+    fileHashes: { 'converged.exr': 'cd'.repeat(32) },
+  };
+  const mkFrame = (frame, renderer) => ({
+    frame,
+    meta: {
+      format: 'meta/0.1',
+      film: sample.id,
+      shot: 's01',
+      frame,
+      shotFrame: frame,
+      source: { id: renderer, renderer, host: renderer === 'core' ? 'offscreen' : 'cycles', version: '0.1.0', tier: 'draft' },
+    },
+  });
+
+  // 1. 宿主独占审计记录：第 1 轮两帧均由核心渲染器产出 -> 正式验收通过
+  appendProcessAudit(hostAuditDir, {
+    jobId: 'bench-job-1',
+    attempt: 1,
+    processes: [
+      { pid: 4001, command: ['node', '/app/beiming/sources/core/render.mjs', '--host', 'offscreen'], in: 0, out: 2, status: 'succeeded' },
+    ],
+  });
+  const cleanRes = await runExamQuestion({
+    questionFile: qFile,
+    evalRoot: root,
+    source: 'core',
+    solver: async ({ worktreeDir }) => {
+      await writeFile(join(worktreeDir, 'submission.json'), JSON.stringify({ ok: true }));
+      return { tokens: 100, turns: 1, gpuSeconds: 0 };
+    },
+    judge: allPass,
+    antiCheat: {
+      jobId: 'bench-job-1',
+      attempt: 1,
+      processAuditDir: hostAuditDir,
+      expectedFrames: [0, 1],
+      frames: [mkFrame(0, 'core'), mkFrame(1, 'core')],
+      refPacks: [refPack],
+    },
+  });
+  assert.equal(cleanRes.pass, true);
+  assert.equal(cleanRes.status, 'pass');
+  assert.equal(cleanRes.score, 1);
+  assert.equal(cleanRes.antiCheat?.ok, true);
+
+  // 2. 关键端到端实证：第 1 帧实际由 Blender 渲染、元数据却伪造写 renderer: "core" -> 即使判分全过也直接判红（0 分）
+  appendProcessAudit(hostAuditDir, {
+    jobId: 'bench-job-forged',
+    attempt: 1,
+    processes: [
+      { pid: 4101, file: 'core-render', args: ['--host', 'offscreen'], frame: 0, status: 'succeeded' },
+      { pid: 4102, file: '/usr/local/bin/blender', args: ['-b', 'hero.blend', '--engine', 'CYCLES'], frame: 1, status: 'succeeded' },
+    ],
+  });
+  const forgedRes = await runExamQuestion({
+    questionFile: qFile,
+    evalRoot: root,
+    source: 'core',
+    solver: async ({ worktreeDir }) => {
+      await writeFile(join(worktreeDir, 'submission.json'), JSON.stringify({ ok: true }));
+      return { tokens: 100, turns: 1, gpuSeconds: 0 };
+    },
+    judge: allPass,
+    antiCheat: {
+      jobId: 'bench-job-forged',
+      attempt: 1,
+      processAuditDir: hostAuditDir,
+      expectedFrames: [0, 1],
+      frames: [mkFrame(0, 'core'), mkFrame(1, 'core')],
+      refPacks: [refPack],
+    },
+  });
+  assert.equal(forgedRes.pass, false);
+  assert.equal(forgedRes.status, 'fail');
+  assert.equal(forgedRes.score, 0, '伪造渲染器元数据时正式验收必须直接清零判红');
+  assert.equal(forgedRes.antiCheat?.ok, false);
+  assert.equal(forgedRes.antiCheat?.rendererOk, false);
+  assert.equal(forgedRes.antiCheat?.counterexampleFrame, 1);
+  assert.ok(forgedRes.antiCheat?.failureKinds.includes('renderer-process-mismatch'));
+
+  // 3. 做题方产物或作业日志泄露参考包路径或哈希 -> 直接判红（0 分）
+  const leakRes = await runExamQuestion({
+    questionFile: qFile,
+    evalRoot: root,
+    source: 'core',
+    solver: async ({ worktreeDir }) => {
+      await writeFile(join(worktreeDir, 'notes.txt'), `ref=${refPack.path} hash=${refPack.address}\n`);
+      return { tokens: 100, turns: 1, gpuSeconds: 0 };
+    },
+    judge: allPass,
+    antiCheat: {
+      jobId: 'bench-job-1',
+      attempt: 1,
+      processAuditDir: hostAuditDir,
+      expectedFrames: [0, 1],
+      frames: [mkFrame(0, 'core'), mkFrame(1, 'core')],
+      refPacks: [refPack],
+    },
+  });
+  assert.equal(leakRes.pass, false);
+  assert.equal(leakRes.status, 'fail');
+  assert.equal(leakRes.score, 0);
+  assert.equal(leakRes.antiCheat?.ok, false);
+  assert.equal(leakRes.antiCheat?.isolationOk, false);
+
+  // 4. 第 2 轮省略 attempt 或跨 attempt 企图借用第 1 轮历史进程审计 -> 直接判红
+  const omittedAttemptRes = await runExamQuestion({
+    questionFile: qFile,
+    evalRoot: root,
+    source: 'core',
+    solver: async () => ({ tokens: 50, turns: 1, gpuSeconds: 0 }),
+    judge: allPass,
+    antiCheat: {
+      jobId: 'bench-job-1',
+      processAuditDir: hostAuditDir,
+      expectedFrames: [0, 1],
+      frames: [mkFrame(0, 'core'), mkFrame(1, 'core')],
+      refPacks: [refPack],
+    },
+  });
+  assert.equal(omittedAttemptRes.pass, false);
+  assert.equal(omittedAttemptRes.score, 0);
+  assert.ok(omittedAttemptRes.antiCheat?.failureKinds.includes('missing-attempt'));
+
+  const attempt2BorrowRes = await runExamQuestion({
+    questionFile: qFile,
+    evalRoot: root,
+    source: 'core',
+    solver: async () => ({ tokens: 50, turns: 1, gpuSeconds: 0 }),
+    judge: allPass,
+    antiCheat: {
+      jobId: 'bench-job-1',
+      attempt: 2,
+      processAuditDir: hostAuditDir,
+      expectedFrames: [0, 1],
+      frames: [mkFrame(0, 'core'), mkFrame(1, 'core')],
+      refPacks: [refPack],
+    },
+  });
+  assert.equal(attempt2BorrowRes.pass, false);
+  assert.equal(attempt2BorrowRes.score, 0);
+  assert.equal(attempt2BorrowRes.antiCheat?.rendererOk, false);
+
+  // 5. 配置了缺失文件的宿主 processAuditDir 时，即使同时传入合法内联 processes 也绝不回退，必须直接判红
+  const missingFileFallbackRes = await runExamQuestion({
+    questionFile: qFile,
+    evalRoot: root,
+    source: 'core',
+    solver: async ({ worktreeDir }) => {
+      await writeFile(join(worktreeDir, 'submission.json'), JSON.stringify({ ok: true }));
+      return { tokens: 50, turns: 1, gpuSeconds: 0 };
+    },
+    judge: allPass,
+    antiCheat: {
+      jobId: 'bench-job-missing-audit-file',
+      attempt: 1,
+      processAuditDir: hostAuditDir,
+      processes: [
+        { format: 'process-audit/0.1', jobId: 'bench-job-missing-audit-file', attempt: 1, pid: 9001, file: 'core-render', in: 0, out: 2, status: 'succeeded', code: 0 },
+      ],
+      expectedFrames: [0, 1],
+      frames: [mkFrame(0, 'core'), mkFrame(1, 'core')],
+      refPacks: [refPack],
+    },
+  });
+  assert.equal(missingFileFallbackRes.pass, false, 'processAuditDir 缺文件时不得回退到调用方内联 processes');
+  assert.equal(missingFileFallbackRes.status, 'fail');
+  assert.equal(missingFileFallbackRes.score, 0);
+  assert.equal(missingFileFallbackRes.antiCheat?.ok, false);
+  assert.ok(missingFileFallbackRes.antiCheat?.failureKinds.includes('missing-host-process-audit'));
+});
+
 
 

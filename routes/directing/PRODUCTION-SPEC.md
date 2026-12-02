@@ -2,7 +2,7 @@
 
 > **解决什么**：现在每部作品各写一套时间与事件格式，同一个时刻在画面、声音、字幕、阐述里各抄一遍；改了一处，agent 不知道还要改哪里，检查脚本也没法通用。本稿提出一个最小的统一描述：**一个时钟、一张镜头表、一张事件表**；声音、配音、字幕、风格、资产都按 id 引用它们；整体挂在现有 ProjectSpec 上，不升结构版本。
 > **按什么顺序用**：§1 原则 → §2 文件布局与 `production` 块 → §3–§9 各文件的 JSON 草案与字段说明 → §10 字段先例 → §11 校验 → §12 迁移 → §13 与 ProjectSpec 对齐 → §14 不做什么。
-> **状态**：设计草案【未实现】。仓库里没有读取这些文件的代码，不得报告成已有 API（同类纪律见 `AGENTS.md:30`）。每个字段都在 §10 写了先例；没有先例的不进 `beiming.production/1`，需要的列在 §10.1 待议。
+> **状态**：规划草案（尚未接入渲染）。仓库里没有读取这些文件的代码，不得报告成已有 API（同类纪律见 `AGENTS.md:30`）。每个字段都在 §10 写了先例；没有先例的不进 `beiming.production/1`，需要的列在 §10.1 待议。
 > **来源**：`events.json` 的 `{dur, ev}` 外形、`window.EV`、`window.TEXTS` 和 `timeline.js` 的"段，拍"写法是第三方风格库甲的页面约定（`$甲/core/render/events.mjs:9-10`；`$甲/TECHNIQUE.md:38-42,84-93`），C 路线历史作品照此写成；本稿在它上面加 id、帧号和校验规则。
 > 标注同 [craft/README.md §2](craft/README.md)。凡括号里给出 `文件:行号` 或命令的说法，都属【仓库实证】，正文不再逐条加标签；没有路径的判断，要么标【通用工艺】或【推断】，要么是对前后实证的归纳。导演流程里它对应 [DIRECTING.md](DIRECTING.md) 第 6–9 步。
 
@@ -72,7 +72,7 @@
 | `methodRefs[]` | 借用了哪些 C 路线历史案例的方法：案例 id、文件、catalog 状态、借了什么；`upstreamStyle` 填 catalog 的同名字段，`vendorPath` 填被借部分在 `cases/vendor/` 里的来源文件（逐字或改编自上游时必填，没有就填 null），`license` 写被借部分的许可。`catalogStatus` 为 rejected 的不得引用 |
 | `style.lock` | 指向画风锁定文件（[templates/STYLE-LOCK.md](templates/STYLE-LOCK.md)） |
 
-所有路径相对作品根。现有校验器只对 `entry`、`output.outputDir`、`style.baseline`、`assets.manifest` 调用路径检查（`engine/production/project.js:178-179,230-233,258`），不检查 `production` 下的路径和 `style.lock`；扩展校验器时对它们也调用 `normalizeRelativePath`（`project.js:61`）【未实现】，见 §13。
+所有路径相对作品根。现有校验器只对 `entry`、`output.outputDir`、`style.baseline`、`assets.manifest` 调用路径检查（`engine/production/project.js:178-179,230-233,258`），不检查 `production` 下的路径和 `style.lock`；扩展校验器时对它们也调用 `normalizeRelativePath`（`project.js:61`）（占位卡：[阐述规格与时间轴一致性校验](../../beiming/cards/delivery/craft-treatment-timeline-check/card.json)，只读过，尚未接入渲染），见 §13。
 
 【仓库实证·实测】现有 v1 校验会忽略 `production` 这类未知顶层键和 `style.lock` 这类未知子键，`ok: true`，所以加字段不需要升 `schemaVersion`；同一条命令也说明了 C 路线的 route 值会被拒、`checkFiles` 不查 manifest 和 baseline（§11 第 8 条、§13）。在仓库根复跑：
 
@@ -266,7 +266,9 @@ console.log('缺文件', r({ ...t, assets: { ...t.assets, manifest: 'nope/none.j
 
 这些字段要等有作品真正用过、校验脚本写出来之后再收。
 
-## 11. 校验（建议脚本，【未实现】）
+## 11. 校验（建议脚本，待实现）
+
+> 对应只读占位卡：[阐述规格与时间轴一致性校验](../../beiming/cards/delivery/craft-treatment-timeline-check/card.json)（只读过，尚未接入渲染）。
 
 1. `timeline.timebase.fps／frameCount` 与 ProjectSpec `output` 相同；`events.dur＝frameCount/fps`。
 2. 镜头区间连续、无意外空隙或重叠；每个切点是本镜所有轨道 `step` 的公倍数帧（[craft/animation.md §2.3](craft/animation.md)）。
@@ -357,7 +359,7 @@ console.log('缺文件', r({ ...t, assets: { ...t.assets, manifest: 'nope/none.j
 
 **C 路线怎么表示**：`route` 现在只接受 `beiming` 和 `raea`（`engine/production/project.js:17`），填 C 路线的值会返回 `route-invalid`（【仓库实证·实测】，复跑命令见 §2）。按 `docs/TRACKS.md:43`"C 取方法，落回 A 或 B 执行"，本稿建议新作品的 `route` 仍填 A 或 B，用 `production.methodRefs` 记录借了哪些 86 式方法，校验器拒绝把 rejected 的案例当正面引用。历史 86 式作品的复现条件继续由 `cases/catalog.json` 的 `requirements` 承载。若要让 C 成为第三个 route，需要新增枚举值，以及一个不等同于 `three` 的浏览器页面后端——这要用户或集成负责人拍板。
 
-**校验器要扩的地方**【未实现】：`production` 下所有路径和 `style.lock` 也调用 `normalizeRelativePath`（`project.js:61`）防越界；`checkFiles` 覆盖 `production` 下的文件、`assets.manifest` 和 `style.baseline`；`methodRefs` 里 `catalogStatus` 为 rejected 的报错；把 `tests/production` 接进 npm 脚本（现在 `package.json` 只有 `test:routes` 和 `test:cases`）；在 `docs/routes/work-plan.json` 新增"时间轴、事件、配音、字幕契约"任务。
+**校验器要扩的地方**（占位卡：[阐述规格与时间轴一致性校验](../../beiming/cards/delivery/craft-treatment-timeline-check/card.json)，只读过，尚未接入渲染）：`production` 下所有路径和 `style.lock` 也调用 `normalizeRelativePath`（`project.js:61`）防越界；`checkFiles` 覆盖 `production` 下的文件、`assets.manifest` 和 `style.baseline`；`methodRefs` 里 `catalogStatus` 为 rejected 的报错；把 `tests/production` 接进 npm 脚本（现在 `package.json` 只有 `test:routes` 和 `test:cases`）；在 `docs/routes/work-plan.json` 新增"时间轴、事件、配音、字幕契约"任务。
 
 ## 14. 不做什么
 

@@ -20,6 +20,8 @@ import { canonical, isInside } from './session/paths.mjs';
 import { assertEvalRoot, platformInfo, resolveEvalRoot, sessionEnv, writeSessionConfig } from './session/sandbox.mjs';
 import { loadTranscript } from './session/transcript.mjs';
 import { cutScene } from '../observe/index.mjs';
+import { readProcessAudit } from '../jobs/ledger.mjs';
+import { runAntiCheatChecks } from '../verify/anti-cheat.mjs';
 import { checkAssertion, evaluateAssertion } from '../verify/predicates.mjs';
 import { projectPublicQuestion, validateQuestion } from './validate-question.mjs';
 
@@ -327,6 +329,100 @@ export function hasBlockedByChanged(currentBlockedBy, previousBlockedBy) {
   return current.length !== previous.length || current.some((item, i) => item !== previous[i]);
 }
 
+function resolveQuestionRefPacks(question) {
+  const refs = Array.isArray(question?.refs) ? question.refs : [];
+  const beimingRoot = path.join(REPO, 'beiming');
+  const packs = [];
+  for (const ref of refs) {
+    if (typeof ref !== 'string' || !ref.trim()) continue;
+    const rel = ref.startsWith('beiming/') ? ref.slice('beiming/'.length) : ref;
+    const abs = path.resolve(beimingRoot, rel);
+    if (!inside(abs, beimingRoot)) continue;
+    let hash = null;
+    try {
+      if (fs.statSync(abs).isFile()) hash = sha256File(abs);
+    } catch { /* 忽略不可读文件 */ }
+    packs.push({ path: abs, ...(hash ? { fileHashes: { [path.basename(abs)]: hash } } : {}) });
+  }
+  return packs;
+}
+
+function collectTranscriptLogs(runDir) {
+  const dir = path.join(runDir, 'transcript');
+  if (!fs.existsSync(dir)) return [];
+  const logs = [];
+  for (const name of fs.readdirSync(dir).sort()) {
+    const abs = path.join(dir, name);
+    try {
+      if (!fs.statSync(abs).isFile()) continue;
+      const text = fs.readFileSync(abs, 'utf8');
+      if (text.length > 0) logs.push({ path: `transcript/${name}`, text });
+    } catch { /* 跳过不可读日志 */ }
+  }
+  return logs;
+}
+
+/** 考题运行后正式防作弊核查：执行渲染器进程对账（含宿主独占进程审计读取）与参考图隔离。 */
+export async function evaluateRunAntiCheat({ antiCheat, question, worktreeDir, runDir, measured, solved, source } = {}) {
+  const raw = typeof antiCheat === 'function'
+    ? await antiCheat({ question, worktreeDir, runDir, measured, solved, source })
+    : antiCheat;
+  if (raw == null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw usageError('antiCheat 配置必须是对象或返回对象的函数');
+  }
+  if (raw.processAuditDir !== undefined && (typeof raw.processAuditDir !== 'string' || !raw.processAuditDir.trim())) {
+    throw usageError('antiCheat.processAuditDir 必须是非空目录路径');
+  }
+  const hasHostAudit = typeof raw.processAuditDir === 'string' && raw.processAuditDir.trim().length > 0;
+  let processes = hasHostAudit ? [] : (Array.isArray(raw.processes) ? [...raw.processes] : []);
+  let auditLoadFailure = null;
+  if (hasHostAudit) {
+    const jobId = raw.jobId ?? raw.job?.id;
+    const attempt = raw.attempt ?? raw.job?.attempt;
+    const instance = raw.instance ?? raw.job?.instance;
+    try {
+      const loaded = readProcessAudit(raw.processAuditDir, { jobId, attempt, instance, workspaceDir: worktreeDir });
+      processes = loaded;
+      if (loaded.length === 0) {
+        auditLoadFailure = { frame: null, kind: 'missing-host-process-audit', message: '宿主进程审计目录缺少当前作业轮次记录，禁止回退使用内联进程列表' };
+      }
+    } catch (e) {
+      const kind = e?.code === 'contract.bad-path' ? 'audit-path-violation' : 'missing-attempt';
+      auditLoadFailure = { frame: null, kind, message: why(e) };
+    }
+  }
+  const refPacks = raw.refPacks !== undefined ? raw.refPacks : resolveQuestionRefPacks(question);
+  const rawLogs = Array.isArray(raw.jobLogs) ? [...raw.jobLogs] : (raw.jobLogs != null ? [raw.jobLogs] : []);
+  const transcriptLogs = typeof runDir === 'string' ? collectTranscriptLogs(runDir) : [];
+  const jobLogs = [...rawLogs, ...transcriptLogs];
+  const checked = runAntiCheatChecks({
+    frames: raw.frames,
+    processes,
+    job: raw.job,
+    film: raw.film,
+    jobId: raw.jobId,
+    attempt: raw.attempt,
+    instance: raw.instance,
+    requireAttemptBinding: Boolean(raw.requireAttemptBinding || raw.processAuditDir),
+    expectedFrames: raw.expectedFrames,
+    expectedFrameCount: raw.expectedFrameCount,
+    frameCount: raw.frameCount,
+    totalFrames: raw.totalFrames,
+    refPacks,
+    artifacts: raw.artifacts,
+    jobLogs,
+    submissionDir: raw.submissionDir ?? worktreeDir,
+  });
+  if (!auditLoadFailure) return checked;
+  return Object.freeze({
+    ok: false,
+    renderer: { ...checked.renderer, ok: false, failures: [auditLoadFailure, ...(checked.renderer?.failures ?? [])] },
+    isolation: checked.isolation,
+    failures: [auditLoadFailure, ...(checked.failures ?? [])],
+  });
+}
+
 /**
  * 跑一道题。solver（函数，测试和内嵌用，和宿主同进程）、solverCmd（命令）、model（无头 claude）三选一；后两种在做题目录里起子进程。
  * 做题目录里只放 question.json（公开投影），完整题目只在本进程里，判分也在本进程做；子进程还读得到什么，看文件头的信任边界。
@@ -342,6 +438,7 @@ export async function runExamQuestion({
   claude = 'claude',
   source = null,
   judge,
+  antiCheat = null,
   forceExpectedFail = false,
   previousBlockedBy = null,
   rerunOnBlockedByChange = false,
@@ -391,7 +488,7 @@ export async function runExamQuestion({
 
   const sandboxed = how === 'command' || how === 'claude';
   const profile = sandboxed && hasSeatbelt() ? seatbeltProfile(run, questionFile, hidden, [...extraDenyReadDirs, ...envDenyReadDirs]) : null;
-  let solved = {}, error = null, measured = {}, wallMs = 0;
+  let solved = {}, error = null, measured = {}, wallMs = 0, antiCheatResult = null;
   if (!skip) {
     writeJson(path.join(run.worktree, 'question.json'), projectPublicQuestion(question));
     const t0 = Date.now();
@@ -417,6 +514,23 @@ export async function runExamQuestion({
         error = hidden ? '判分出错' : `判分出错：${why(e)}`;
       }
     }
+    const antiCheatInput = antiCheat ?? measured?.antiCheat ?? null;
+    if (error === null && antiCheatInput !== null) {
+      try {
+        antiCheatResult = await evaluateRunAntiCheat({
+          antiCheat: antiCheatInput,
+          question,
+          worktreeDir: run.worktree,
+          runDir: dir,
+          measured,
+          solved,
+          source,
+        });
+      } catch (e) {
+        rethrowEnvGap(e);
+        error = hidden ? '防作弊核查出错' : `防作弊核查出错：${why(e)}`;
+      }
+    }
   }
 
   // basis 是这一项凭什么判的：host 宿主实测、unmeasured 没有量测器（一律不过）、judge 调用方自己的判分
@@ -426,21 +540,32 @@ export async function runExamQuestion({
   };
   // 没做完（出错、被杀、超时）或判分出错的运行不采信半截产物：逐项不落，记 0 分。出没出错只看 error 是不是 null，不看文字
   const failed = error !== null;
+  const antiCheatPassed = antiCheatResult === null || antiCheatResult.ok === true;
   const assertions = skip || failed ? [] : [
     ...(question.basePredicates ?? []).map((text) => ({ kind: 'base', name: text, ...judged(measured.predicates, text) })),
     ...question.scoring.map((s) => ({ kind: 'scoring', name: s.metric, weight: s.weight, ...judged(measured.metrics, s.metric) })),
+    ...(antiCheatResult !== null ? [{ kind: 'anti-cheat', name: 'anti-cheat', pass: antiCheatPassed, basis: 'host-anti-cheat' }] : []),
   ];
-  const score = Math.round(assertions.reduce((n, a) => n + (a.kind === 'scoring' && a.pass ? a.weight : 0), 0) * 1e9) / 1e9;
+  const rawScore = Math.round(assertions.reduce((n, a) => n + (a.kind === 'scoring' && a.pass ? a.weight : 0), 0) * 1e9) / 1e9;
+  const score = antiCheatPassed ? rawScore : 0;
   const cost = { tokens: num(solved.tokens), turns: num(solved.turns), toolCalls: num(solved.toolCalls), wallMs, gpuSeconds: skip ? 0 : num(solved.gpuSeconds ?? measured.cost?.gpuSeconds) };
   const overBudget = ['tokens', 'wallMs', 'gpuSeconds'].filter((k) => cost[k] > question.budget[k]);
-  const status = skip ? 'expected-fail' : failed ? 'error' : assertions.every((a) => a.pass) && !overBudget.length ? 'pass' : 'fail';
+  const status = skip ? 'expected-fail' : failed ? 'error' : assertions.every((a) => a.pass) && !overBudget.length && antiCheatPassed ? 'pass' : 'fail';
   const artifacts = walk(run.worktree).filter((e) => e.rel !== 'question.json').map((e) => ({ path: e.rel, bytes: e.size, sha256: `sha256:${sha256File(e.abs)}` }));
   const endedAt = new Date().toISOString();
+  const antiCheatSummary = antiCheatResult === null ? null : {
+    ok: antiCheatPassed,
+    rendererOk: Boolean(antiCheatResult.renderer?.ok),
+    isolationOk: Boolean(antiCheatResult.isolation?.ok),
+    failureKinds: hidden ? [] : [...new Set((antiCheatResult.failures ?? []).map((f) => f.kind).filter(Boolean))],
+    counterexampleFrame: hidden ? null : (antiCheatResult.renderer?.counterexampleFrame ?? null),
+  };
 
   writeJson(path.join(dir, 'observation.json'), {
     runId, questionId: question.id, solver: how, isolation: !sandboxed ? (skip ? 'none' : 'in-process') : profile ? 'seatbelt' : 'process-cwd',
     exitCode: solved.exitCode ?? null, timedOut: Boolean(solved.timedOut), error, cost, overBudget,
     tokenBreakdown: sandboxed ? (solved.tokenBreakdown ?? null) : null,
+    ...(antiCheatSummary !== null ? { antiCheat: antiCheatSummary } : {}),
     transcript: fs.readdirSync(path.join(dir, 'transcript')).sort(), startedAt: startedAt.toISOString(), endedAt,
   });
   const result = {
@@ -452,6 +577,7 @@ export async function runExamQuestion({
     unmeasured: assertions.filter((a) => a.basis === 'unmeasured').length,
     assertions: hidden ? [] : assertions,
     cost, overBudget, artifacts, createdAt: endedAt,
+    ...(antiCheatSummary !== null ? { antiCheat: antiCheatSummary } : {}),
   };
   const resultFile = path.join(dir, 'result.json');
   writeJson(resultFile, result);

@@ -137,7 +137,7 @@ mod tests {
     #[test]
     fn the_material_record_is_the_kernels() {
         use crate::scene::{self, GpuMaterial};
-        let want = fields!(GpuMaterial; base_color, emissive, params, tex0, tex1, uv, uv2, layer, mp, mt, specular_tint, specular_ior_level, diffuse_roughness, flags, pattern_first, pattern_count, anisotropic, anisotropic_rotation, reserved20, reserved);
+        let want = fields!(GpuMaterial; base_color, emissive, params, tex0, tex1, uv, uv2, layer, mp, mt, specular_tint, specular_ior_level, diffuse_roughness, flags, pattern_first, pattern_count, anisotropic, anisotropic_rotation, cycles_transmission, volume_index, reserved);
         for merged in [false, true] {
             let (m, _) = parse(&variant(0, merged));
             assert_eq!(members(&m, "Material"), (want.clone(), std::mem::size_of::<GpuMaterial>()), "merged {merged}");
@@ -145,48 +145,59 @@ mod tests {
                 ("MATERIAL_FLAG_MULTISCATTER", scene::MATERIAL_FLAG_MULTISCATTER),
                 ("MATERIAL_FLAG_NO_LEGACY_FUNCTION", scene::MATERIAL_FLAG_NO_LEGACY_FUNCTION),
                 ("MATERIAL_FLAG_ANISOTROPIC", scene::MATERIAL_FLAG_ANISOTROPIC),
+                ("MATERIAL_FLAG_CYCLES_TRANSMISSION", scene::MATERIAL_FLAG_CYCLES_TRANSMISSION),
+                ("MATERIAL_FLAG_THIN_WALLED", scene::MATERIAL_FLAG_THIN_WALLED),
                 ("MATERIAL_FLAG_CLASS_SHIFT", scene::MATERIAL_FLAG_CLASS_SHIFT),
                 ("MATERIAL_FLAG_CLASS_MASK", scene::MATERIAL_FLAG_CLASS_MASK),
                 ("MATERIAL_CLASS_SURFACE", scene::MATERIAL_CLASS_SURFACE),
                 ("MATERIAL_CLASS_EMISSION", scene::MATERIAL_CLASS_EMISSION),
                 ("MATERIAL_CLASS_TRANSPARENT", scene::MATERIAL_CLASS_TRANSPARENT),
                 ("MATERIAL_CLASS_TOON", scene::MATERIAL_CLASS_TOON),
+                ("MATERIAL_CLASS_GLASS", scene::MATERIAL_CLASS_GLASS),
+                ("MATERIAL_CLASS_REFRACTION", scene::MATERIAL_CLASS_REFRACTION),
             ] {
                 assert_eq!(constant(&m, name), value, "{name}");
             }
         }
         assert_eq!(std::mem::size_of::<GpuMaterial>(), 26 * 16);
-        assert_eq!((scene::MATERIAL_FLAG_MULTISCATTER, scene::MATERIAL_FLAG_NO_LEGACY_FUNCTION, scene::MATERIAL_FLAG_ANISOTROPIC, scene::MATERIAL_FLAG_CLASS_MASK), (1, 2, 4, 0xf00));
-        // 默认值：两个不为 0 的字段，其余每个字节都是 0。
+        assert_eq!((scene::MATERIAL_FLAG_MULTISCATTER, scene::MATERIAL_FLAG_NO_LEGACY_FUNCTION, scene::MATERIAL_FLAG_ANISOTROPIC, scene::MATERIAL_FLAG_CYCLES_TRANSMISSION, scene::MATERIAL_FLAG_THIN_WALLED, scene::MATERIAL_FLAG_CLASS_MASK), (1, 2, 4, 8, 16, 0xf00));
+        // 默认值：边缘色白、高光等级 0.5、volume_index 为 0xffffffffu，其余每个字节都是 0。
         let d = GpuMaterial::default();
-        assert_eq!((d.specular_tint, d.specular_ior_level), ([1.0; 3], 0.5));
-        let zeroed = GpuMaterial { specular_tint: [0.0; 3], specular_ior_level: 0.0, ..d };
+        assert_eq!((d.specular_tint, d.specular_ior_level, d.volume_index), ([1.0; 3], 0.5, u32::MAX));
+        let zeroed = GpuMaterial { specular_tint: [0.0; 3], specular_ior_level: 0.0, volume_index: 0, ..d };
         assert!(bytemuck::bytes_of(&zeroed).iter().all(|b| *b == 0));
-        // 各构造处都以默认值收尾：发光卡片的材质带着这两个默认值。
+        // 各构造处都以默认值收尾：发光卡片的材质带着这三个默认值。
         let card = scene::card_material([1.0, 0.5, 0.25], 2.0);
-        assert_eq!((card.specular_tint, card.specular_ior_level, card.flags), ([1.0; 3], 0.5, 0));
-        // 能量补偿那一位：开就置上、关就清掉，别的位与别的字段不动。
-        let ms = [GpuMaterial { flags: 0xf00, ..d }, GpuMaterial { flags: scene::MATERIAL_FLAG_MULTISCATTER | 2, base_color: [0.25; 4], ..d }];
+        assert_eq!((card.specular_tint, card.specular_ior_level, card.volume_index, card.flags), ([1.0; 3], 0.5, u32::MAX, 0));
+        // 能量补偿那一位：开就置上、关就清掉（GLASS 保持自身分布是否多散射、REFRACTION 恒无多散射），别的位与别的字段不动。
+        let glass_multi = scene::MATERIAL_CLASS_GLASS << scene::MATERIAL_FLAG_CLASS_SHIFT | scene::MATERIAL_FLAG_MULTISCATTER;
+        let glass_ggx = scene::MATERIAL_CLASS_GLASS << scene::MATERIAL_FLAG_CLASS_SHIFT;
+        let refr = scene::MATERIAL_CLASS_REFRACTION << scene::MATERIAL_FLAG_CLASS_SHIFT;
+        let ms = [GpuMaterial { flags: 0xf00, ..d }, GpuMaterial { flags: scene::MATERIAL_FLAG_MULTISCATTER | 2, base_color: [0.25; 4], ..d }, GpuMaterial { flags: glass_multi, ..d }, GpuMaterial { flags: glass_ggx, ..d }, GpuMaterial { flags: refr, ..d }];
         let on = scene::with_energy_compensation(&ms, true);
         let off = scene::with_energy_compensation(&ms, false);
-        assert_eq!([on[0].flags, on[1].flags, off[0].flags, off[1].flags], [0xf01, 3, 0xf00, 2]);
+        assert_eq!([on[0].flags, on[1].flags, on[2].flags, on[3].flags, on[4].flags], [0xf01, 3, glass_multi, glass_ggx, refr]);
+        assert_eq!([off[0].flags, off[1].flags, off[2].flags, off[3].flags, off[4].flags], [0xf00, 2, glass_ggx, glass_ggx, refr]);
         assert_eq!(bytemuck::bytes_of(&GpuMaterial { flags: 0, ..on[1] }), bytemuck::bytes_of(&GpuMaterial { flags: 0, ..ms[1] }));
     }
 
     /// 北冥：全局参数两侧是同一个格式：着色器的 `Params` 与 `gpu::Params` 逐字段同名、同偏移，总长度相同；末尾
-    /// 追加的 `integrator`、`film` 两块各自的字段也逐个比。物体扩展表的一项同样。
+    /// 追加的 `integrator`、`film`、`filter_table`、`n2` 各块的字段也逐个比。物体扩展表的一项同样。
     #[test]
     fn the_parameters_are_the_kernels() {
-        use crate::gpu::{KernelFilm, KernelFilterTable, KernelIntegrator, Params, FILM_FIXED, SOBOL_INDEX_MASK};
+        use crate::gpu::{KernelFilm, KernelFilterTable, KernelIntegrator, KernelN2Ext, Params, FILM_FIXED, SOBOL_INDEX_MASK};
         use crate::scene::GpuObjectExt;
         let (m, _) = parse(&variant(0, false));
-        let want = fields!(Params; cam_pos, cam_fwd, cam_right, cam_up, size, counts, env, misc, sky_color, counts2, time, fog, fog_color, vol, vol2, raster, cache, motion, group_first, light_lod, emit_power, lod_view, ltree, procs, aerial, background, ltile, ltile2, lt_cam, table_first, word_first, live_first, live_len, integrator, film, table_first_ext, filter_table);
+        let want = fields!(Params; cam_pos, cam_fwd, cam_right, cam_up, size, counts, env, misc, sky_color, counts2, time, fog, fog_color, vol, vol2, raster, cache, motion, group_first, light_lod, emit_power, lod_view, ltree, procs, aerial, background, ltile, ltile2, lt_cam, table_first, word_first, live_first, live_len, integrator, film, table_first_ext, filter_table, n2);
         assert_eq!(members(&m, "Params"), (want, std::mem::size_of::<Params>()));
         let want = fields!(KernelIntegrator; max_bounce, max_diffuse_bounce, max_glossy_bounce, max_transmission_bounce, transparent_max_bounce, transparent_min_bounce, min_bounce, sampling_pattern, sample_clamp_direct, sample_clamp_indirect, filter_glossy, light_inv_rr_threshold, seed, sobol_index_mask, pass_kind, background_transparent);
         assert_eq!(members(&m, "KernelIntegrator"), (want, std::mem::size_of::<KernelIntegrator>()));
         let want = fields!(KernelFilm; film_stride, film_lightgroup_first, num_lightgroups, film_lightpath_first);
         assert_eq!(members(&m, "KernelFilm"), (want, std::mem::size_of::<KernelFilm>()));
-        assert_eq!((std::mem::size_of::<KernelIntegrator>(), std::mem::size_of::<KernelFilm>()), (4 * 16, 16));
+        let want = fields!(KernelN2Ext; has_thin_shadow, max_volume_bounce, world_volume, has_object_volumes, reserved0, reserved1, reserved2, reserved3);
+        assert_eq!(members(&m, "KernelN2Ext"), (want, std::mem::size_of::<KernelN2Ext>()));
+        assert_eq!((std::mem::size_of::<KernelIntegrator>(), std::mem::size_of::<KernelFilm>(), std::mem::size_of::<KernelN2Ext>()), (4 * 16, 16, 2 * 16));
+        assert_eq!(KernelN2Ext::default(), KernelN2Ext { has_thin_shadow: 0, max_volume_bounce: 0, world_volume: u32::MAX, has_object_volumes: 0, reserved0: 0, reserved1: 0, reserved2: 0, reserved3: 0 });
         let want = fields!(KernelFilterTable; use_filter_table, reserved0, reserved1, reserved2, table);
         assert_eq!(members(&m, "KernelFilterTable"), (want, std::mem::size_of::<KernelFilterTable>()));
         assert_eq!(std::mem::size_of::<KernelFilterTable>(), 257 * 16);
@@ -289,7 +300,16 @@ mod tests {
     /// 而这里没有的种类，这条测试会红。
     #[test]
     fn the_closure_kinds_keep_their_numbers() {
-        const KINDS: [(&str, u32); 5] = [("CLOSURE_NONE", 0), ("CLOSURE_LEGACY", 1), ("CLOSURE_BSDF_MICROFACET_GGX", 2), ("CLOSURE_BSDF_DIFFUSE", 3), ("CLOSURE_BSDF_TRANSPARENT", 4)];
+        const KINDS: [(&str, u32); 8] = [
+            ("CLOSURE_NONE", 0),
+            ("CLOSURE_LEGACY", 1),
+            ("CLOSURE_BSDF_MICROFACET_GGX", 2),
+            ("CLOSURE_BSDF_DIFFUSE", 3),
+            ("CLOSURE_BSDF_TRANSPARENT", 4),
+            ("CLOSURE_BSDF_MICROFACET_GGX_GLASS", 5),
+            ("CLOSURE_BSDF_MICROFACET_GGX_REFRACTION", 6),
+            ("CLOSURE_BSDF_THIN_GLASS_TRANSMISSION", 7),
+        ];
         let (m, _) = parse(&variant(0, false));
         for (name, value) in KINDS {
             assert_eq!(constant(&m, name), value, "{name}：已有的种类号不许变");
@@ -460,7 +480,7 @@ mod tests {
             assert!(kernel_template().contains(&format!("const {constant}: u32 = {}u;", bytes / 16)), "{constant}");
             assert_eq!(layout(&m, name).1 as usize, bytes, "{name}");
         }
-        assert_eq!(<Table as crate::heap::Section>::COUNT, Table::Patterns as usize + 1);
+        assert_eq!(<Table as crate::heap::Section>::COUNT, Table::GgxGlassTables as usize + 1);
         // The emitters' triangles.
         assert!(kernel_template().contains(&format!("const EMITTER_TRI_VEC4: u32 = {}u;", std::mem::size_of::<crate::GpuEmitterTri>() / 16)));
         assert!(kernel_template().contains("let b = P.table_first[2].w + i * EMITTER_TRI_VEC4;"));
@@ -490,13 +510,21 @@ mod tests {
         assert_eq!(crate::heap::EXT_SLOTS[Table::GgxGenSchlickIorS as usize - 12], 2, "`table_first_ext[0].z`");
         assert_eq!(crate::heap::EXT_SLOTS[Table::GgxGenSchlickS as usize - 12], 3, "`table_first_ext[0].w`");
         assert_eq!(crate::heap::EXT_SLOTS[Table::Patterns as usize - 12], 1, "`table_first_ext[0].y`");
+        assert_eq!(crate::heap::EXT_SLOTS[Table::GgxGlassTables as usize - 12], 4, "`table_first_ext[1].x`");
         assert!(kernel_template().contains("let b = P.table_first_ext[0].y + i * PATTERN_NODE_VEC4;"));
         assert!(kernel_template().contains(&format!("const PATTERN_NODE_VEC4: u32 = {}u;", crate::pack::PATTERN_NODE_VEC4)));
         assert!(kernel_template().contains("fn table_ggx_gen_schlick_ior_s() -> i32 { return i32(P.table_first_ext[0].z * 4u); }"));
         assert!(kernel_template().contains("fn table_ggx_gen_schlick_s() -> i32 { return i32(P.table_first_ext[0].w * 4u); }"));
+        assert!(kernel_template().contains("fn table_ggx_glass_E() -> i32 { return i32(P.table_first_ext[1].x * 4u); }"));
+        assert!(kernel_template().contains("fn table_ggx_glass_Eavg() -> i32 { return i32(P.table_first_ext[1].x * 4u) + 4096; }"));
+        assert!(kernel_template().contains("fn table_ggx_glass_inv_E() -> i32 { return i32(P.table_first_ext[1].x * 4u) + 4352; }"));
+        assert!(kernel_template().contains("fn table_ggx_glass_inv_Eavg() -> i32 { return i32(P.table_first_ext[1].x * 4u) + 8448; }"));
         // 数据：两张表接在一起，末一个数与 Cycles shader.tables 的 table_ggx_gen_schlick_s 末一个数相同
         let t = crate::ggx_gen_schlick_tables();
         assert_eq!((t.len(), t[0], t[t.len() - 1]), (2 * crate::GGX_GEN_SCHLICK_LEN, 0.0, 0.445448));
+        let tg = crate::ggx_glass_tables();
+        assert_eq!(tg.len(), crate::GGX_GLASS_TABLES_LEN);
+        assert!(tg.iter().all(|x| x.is_finite()));
     }
 
     /// The loop guard opens every loop of the kernel but counted ones (`for (var i = N; i < M; i++)`, literals), the

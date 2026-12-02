@@ -15,7 +15,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { scanFilmDir, scanText } from './claims.mjs';
-import { readJsonIfExists, walk } from './files.mjs';
+import { walk } from './files.mjs';
+import { tryReadFilmDocument } from '../../lib/film-json.mjs';
 import { filmRenderRuns, loadSnapshots } from './rundir.mjs';
 
 const IMAGE_EXT = /\.(png|jpe?g|webp)$/i;
@@ -95,7 +96,7 @@ function reviewNotes(ctx) {
 }
 
 function credits(ctx) {
-  const film = ctx.film.dir ? readJsonIfExists(path.join(ctx.film.dir, 'film.json')) : null;
+  const film = ctx.film.dir ? (tryReadFilmDocument(path.join(ctx.film.dir, 'film.json'), { stripBom: true })?.value ?? null) : null;
   if (!film) return null;
   const list = Array.isArray(film.credits) ? film.credits : [];
   const text = JSON.stringify(list);
@@ -118,7 +119,7 @@ function deliverables(ctx, delivery) {
 }
 
 function beats(ctx) {
-  const film = ctx.film.dir ? readJsonIfExists(path.join(ctx.film.dir, 'film.json')) : null;
+  const film = ctx.film.dir ? (tryReadFilmDocument(path.join(ctx.film.dir, 'film.json'), { stripBom: true })?.value ?? null) : null;
   if (!film || !Array.isArray(film.events)) return null;
   const synced = film.events.filter(e => e && e.audio && e.visual);
   return { events: film.events.length, audioVisual: synced.length, onBeat: film.events.filter(e => e && (e.beat !== undefined || e.onBeat === true)).length };

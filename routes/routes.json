@@ -45,7 +45,8 @@
       "legacyId": "beiming",
       "backend": "three",
       "backends": ["three", "webgpu"],
-      "renderer": ["page", "offscreen"],
+      "defaultRenderer": "page",
+      "renderers": ["page", "offscreen"],
       "upstream": [],
       "manual": "routes/a-webgl/README.md",
       "template": "routes/a-webgl/template",
@@ -81,7 +82,8 @@
       "legacyId": "raea",
       "backend": "native",
       "backends": ["native"],
-      "renderer": ["native", "page"],
+      "defaultRenderer": "native",
+      "renderers": ["native", "page"],
       "upstream": [
         {
           "name": "RAEA",
@@ -148,7 +150,8 @@
       "legacyId": null,
       "backend": "canvas",
       "backends": ["canvas", "svg", "dom", "three", "webgl", "webgpu"],
-      "renderer": ["page", "offscreen"],
+      "defaultRenderer": "page",
+      "renderers": ["page", "offscreen"],
       "upstream": [
         {
           "name": "sy-style-100",
@@ -199,7 +202,8 @@
       "legacyId": null,
       "backend": "pathtrace",
       "backends": ["pathtrace"],
-      "renderer": ["pathtrace"],
+      "defaultRenderer": "pathtrace",
+      "renderers": ["pathtrace"],
       "upstream": [
         {
           "name": "ThreeRT",

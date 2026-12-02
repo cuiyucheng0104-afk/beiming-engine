@@ -10,7 +10,7 @@ const LIGHT_PATH_NOTE = {
   diffuseIndirect: `更深的弹射；${SPLIT}`,
   glossyDirect: `同 diffuseDirect，光泽一类；${SPLIT}`,
   glossyIndirect: `同 diffuseIndirect，光泽一类；${SPLIT}`,
-  transmissionDirect: `透射一类，份额是 1 减漫反射减光泽；移植的闭包都不透射，只有上游顶替的闭包会有；${SPLIT}`,
+  transmissionDirect: `透射一类，份额是 1 减漫反射减光泽（含 Principled 透射、薄壁玻璃、Glass 与 Refraction BSDF）；${SPLIT}`,
   transmissionIndirect: `同 transmissionDirect，更深的弹射；${SPLIT}`,
   emission: '相机射线直接看到的自发光（材质 emissionColor × emissionStrength），样本均值；发光面只在射线打中时计入，不做发光网格的直接光采样',
   environment: '相机射线直接看到的背景，样本均值；背景对相机不可见时是 0',

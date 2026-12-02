@@ -20,21 +20,25 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BACKEND_ALIASES, BUILTIN_ROUTES, loadRouteRegistry, resolveRoute } from './routes.js';
+import { BACKEND_ALIASES, builtinRegistry, loadRouteRegistry, resolveRoute } from './routes.js';
 import { ContractError, SCHEMA_VERSION, diagnostic, isNonEmptyString, isPlainObject, isPositiveInteger, normalizeRelativePath, registryFor, relativeInside, resolveProjectPath, statOrNull } from './project-contract.js';
 
 export { ContractError, SCHEMA_VERSION, normalizeRelativePath, resolveProjectPath } from './project-contract.js';
 export { CREATIVE_STATUSES, RESULT_STATUSES, TECHNICAL_STATUSES, validateCreativeAcceptance, validateRenderResult } from './render-result.js';
 
-/** 内置注册表的路线 id（规范值）；别名见 LEGACY_ROUTES 与 routes.js。 */
-export const ROUTES = Object.freeze(BUILTIN_ROUTES.map(r => r.id));
+function initialRoutes() {
+  try { return loadRouteRegistry().routes; } catch { return builtinRegistry().routes; }
+}
+const INITIAL_ROUTES = initialRoutes();
+/** 路线注册表的路线 id（规范值）；别名见 LEGACY_ROUTES 与 routes.js。 */
+export const ROUTES = Object.freeze(INITIAL_ROUTES.map(r => r.id));
 /** ProjectSpec v1 的旧路线名 → 注册表 id。 */
-export const LEGACY_ROUTES = Object.freeze(Object.fromEntries(BUILTIN_ROUTES.filter(r => r.legacyId).map(r => [r.legacyId, r.id])));
-/** 内置注册表里出现的全部后端，加上旧写法 raea（= native）。 */
-export const BACKENDS = Object.freeze([...new Set([...BUILTIN_ROUTES.flatMap(r => r.backends), ...Object.keys(BACKEND_ALIASES)])]);
+export const LEGACY_ROUTES = Object.freeze(Object.fromEntries(INITIAL_ROUTES.filter(r => r.legacyId).map(r => [r.legacyId, r.id])));
+/** 路线注册表里出现的全部后端，加上旧写法 raea（= native）。 */
+export const BACKENDS = Object.freeze([...new Set([...INITIAL_ROUTES.flatMap(r => r.backends ?? []), ...Object.keys(BACKEND_ALIASES)])]);
 export const STYLE_MIGRATION_STATES = Object.freeze(['design-only', 'partial', 'verified']);
-/** 各路线的默认后端（与 film.js 的 DEFAULT_BACKEND 同口径）。 */
-export const DEFAULT_BACKEND = Object.freeze({ a: 'three', b: 'native', c: 'canvas', d: 'pathtrace' });
+/** 各路线的默认后端（来自路线注册表，与 film.js 同口径）。 */
+export const DEFAULT_BACKEND = Object.freeze(Object.fromEntries(INITIAL_ROUTES.filter(r => r.backend).map(r => [r.id, r.backend])));
 /** 本模块所在仓库的根（engine/production/ 往上两级）：loadProjectSpec 的默认根。 */
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 

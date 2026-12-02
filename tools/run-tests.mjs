@@ -38,7 +38,9 @@
 //
 // 本文件同时导出一组命令约定的小工具（参数解析、退出码、--json 信封、带超时与进程树清理的子进程），供 tools/check-all.mjs
 // 与 tests/ci/ 下的脚本复用。P02 的 tools/lib/cli.mjs 合入后，这些工具改为从那里导入，行为保持附录 C1/C2 不变。
-import { CliError as BaseCliError, EXIT as BASE_EXIT, commandEnvelope, scanArgv } from './lib/cli.mjs';
+import { CliError as BaseCliError, EXIT as BASE_EXIT, commandEnvelope, isMain, scanArgv } from './lib/cli.mjs';
+
+export { isMain };
 import { candidates as envPythonCandidates, pythonEnv as envPythonEnv } from './env/lib/python.mjs';
 import { headlessShell } from './env/lib/browser.mjs';
 import { ffmpegBins, parseVersion as parseFfmpegVersion } from './env/lib/ffmpeg.mjs';
@@ -119,14 +121,6 @@ export function writeReport(file, obj) {
     fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
     fs.writeFileSync(path.resolve(file), JSON.stringify(obj, null, 2) + '\n');
   } catch (e) { process.stderr.write(`[提示] 写报告 ${file} 失败：${e.message}\n`); }
-}
-
-// 判断本文件是不是被直接运行的入口：比较真实路径，经符号链接 / Windows 目录联接调用时也成立
-export function isMain(metaUrl) {
-  if (!process.argv[1]) return false;
-  const real = p => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
-  const a = real(process.argv[1]), b = real(fileURLToPath(metaUrl));
-  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 // 终端显示宽度（中日韩全角字符按 2 格），用于对齐汇总表

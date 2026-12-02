@@ -40,9 +40,15 @@ test('注册表合格，四条路线按 D01 / D04 / D12 / D13 登记', () => {
   assert.equal(d.upstream[0].license, 'MIT');
   assert.equal(d.upstream[0].distributed, false);
   assert.match(reg.get('c').summary, /不是第三个 GPU 后端/);
-  assert.deepEqual(reg.get('a').renderer, ['page', 'offscreen'], 'A 支持页面与离屏两种渲染器（D12）');
-  assert.deepEqual(reg.get('c').renderer, ['page', 'offscreen'], 'C 与 A 共用页面与离屏渲染器（D01、D12）');
-  assert.deepEqual(reg.get('d').renderer, ['pathtrace'], 'D 走路径追踪渲染器（D13）');
+  assert.equal(reg.get('a').defaultRenderer, 'page', 'A 默认渲染器为 page');
+  assert.equal(reg.get('a').renderer, 'page', 'A 单数 renderer 与 defaultRenderer 一致');
+  assert.deepEqual(reg.get('a').renderers, ['page', 'offscreen'], 'A 支持页面与离屏两种渲染器（D12）');
+  assert.equal(reg.get('b').defaultRenderer, 'native', 'B 默认渲染器为 native');
+  assert.deepEqual(reg.get('b').renderers, ['native', 'page'], 'B 支持原生与页面渲染器');
+  assert.equal(reg.get('c').defaultRenderer, 'page', 'C 默认渲染器为 page');
+  assert.deepEqual(reg.get('c').renderers, ['page', 'offscreen'], 'C 与 A 共用页面与离屏渲染器（D01、D12）');
+  assert.equal(reg.get('d').defaultRenderer, 'pathtrace', 'D 默认渲染器为 pathtrace（D13）');
+  assert.deepEqual(reg.get('d').renderers, ['pathtrace'], 'D 走路径追踪渲染器（D13）');
   assert.ok(reg.renderers.offscreen, 'renderers 表登记 offscreen（D12）');
   assert.ok(reg.renderers.pathtrace, 'renderers 表登记 pathtrace（D13）');
   assert.doesNotMatch(JSON.stringify(reg.renderers.offscreen), /原生/, '离屏出片不叫「原生」（D04、D12）');
@@ -70,7 +76,7 @@ test('注册表校验能抓出常见错误', () => {
   bad.routes[1].id = 'a';
   bad.routes[0].aliases.push('c');
   bad.routes[2].brand = '北冥原生 · BNE · RTX 工具链';
-  bad.routes[2].renderer = ['gpu3'];
+  bad.routes[2].renderers = ['gpu3'];
   bad.routes[0].next[0].run = 'node x.mjs';
   bad.routes[0].next[1].run = ['node', '{nope}'];
   bad.routes[1].backend = 'raea';

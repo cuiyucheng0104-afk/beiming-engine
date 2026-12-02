@@ -43,8 +43,7 @@ struct BsdfSample {
 // 选闭包的结果：选中的下标，与第三维重新拉伸回 0 到 1 之后的随机数（留给选中的闭包复用）
 struct BsdfPick { closure: u32, rand: vec3<f32> };
 
-// 采样标签里移植的着色器（../../shaders/util.wgsl）还没用到的一位，数值照 Cycles
-const LABEL_TRANSMIT: i32 = 1;
+// 采样标签（LABEL_TRANSMIT、LABEL_TRANSPARENT 等）已在 ../../shaders/util.wgsl 定义，数值照 Cycles
 
 // 闭包填好之后、算直接光与采样之前的事后处理。
 // 上游顶替：上游的 Lobes（依赖视线的分层权重）在这里算，位置与上游原来一样（发光算完、确定要往下走之后）。
@@ -64,6 +63,10 @@ fn surface_shader_prepare_closures(sd: ptr<function, ShadingPoint>) {
         (*sd).closure[1] = bsdf_blur(&(*sd), 1u, blur_roughness);
         (*sd).closure[2] = bsdf_blur(&(*sd), 2u, blur_roughness);
         (*sd).closure[3] = bsdf_blur(&(*sd), 3u, blur_roughness);
+        @if(n2_closures) {
+            (*sd).closure[4] = bsdf_blur(&(*sd), 4u, blur_roughness);
+            (*sd).closure[5] = bsdf_blur(&(*sd), 5u, blur_roughness);
+        }
     }
 }
 
@@ -71,13 +74,28 @@ fn surface_shader_prepare_closures(sd: ptr<function, ShadingPoint>) {
 // k 不小于闭包个数时原样返回。取第 k 个用 switch 写成常数下标（理由见 surface_shader_bsdf_sample_closure）
 fn bsdf_blur(sd: ptr<function, ShadingPoint>, k: u32, roughness: f32) -> Closure {
     var c: Closure;
-    switch (k) {
-        case 0u: { c = (*sd).closure[0]; }
-        case 1u: { c = (*sd).closure[1]; }
-        case 2u: { c = (*sd).closure[2]; }
-        default: { c = (*sd).closure[3]; }
+    @if(!n2_closures) {
+        switch (k) {
+            case 0u: { c = (*sd).closure[0]; }
+            case 1u: { c = (*sd).closure[1]; }
+            case 2u: { c = (*sd).closure[2]; }
+            default: { c = (*sd).closure[3]; }
+        }
     }
-    if (k < (*sd).num_closure && c.kind == CLOSURE_BSDF_MICROFACET_GGX) {
+    @if(n2_closures) {
+        switch (k) {
+            case 0u: { c = (*sd).closure[0]; }
+            case 1u: { c = (*sd).closure[1]; }
+            case 2u: { c = (*sd).closure[2]; }
+            case 3u: { c = (*sd).closure[3]; }
+            case 4u: { c = (*sd).closure[4]; }
+            default: { c = (*sd).closure[5]; }
+        }
+    }
+    @if(!n2_closures) let is_mf = c.kind == CLOSURE_BSDF_MICROFACET_GGX;
+    @if(n2_closures) let is_mf = c.kind == CLOSURE_BSDF_MICROFACET_GGX
+        || c.kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS || c.kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION || c.kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION;
+    if (k < (*sd).num_closure && is_mf) {
         let a = bsdf_microfacet_blur(c.alpha_x, c.alpha_y, roughness);
         c.alpha_x = a.x;
         c.alpha_y = a.y;
@@ -101,27 +119,67 @@ struct ClosureEval { eval: vec3<f32>, pdf: f32 };
 
 fn bsdf_eval(c: Closure, wi: vec3<f32>, wo: vec3<f32>) -> ClosureEval {
     var r = ClosureEval();
-    if (c.kind == CLOSURE_BSDF_MICROFACET_GGX) {
-        var e: MicrofacetEval;
-        if (has(F_ANISOTROPIC)) {
-            if (c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
-                e = bsdf_microfacet_ggx_eval_generalized_schlick_aniso(c.N, c.T, wi, wo, c.alpha_x, c.alpha_y, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, c.energy_scale);
+    @if(!n2_closures) {
+        if (c.kind == CLOSURE_BSDF_MICROFACET_GGX) {
+            var e: MicrofacetEval;
+            if (has(F_ANISOTROPIC)) {
+                if (c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
+                    e = bsdf_microfacet_ggx_eval_generalized_schlick_aniso(c.N, c.T, wi, wo, c.alpha_x, c.alpha_y, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, c.energy_scale);
+                } else {
+                    e = bsdf_microfacet_ggx_eval_aniso(c.N, c.T, wi, wo, c.alpha_x, c.alpha_y, c.f0, c.f90_or_b, c.energy_scale);
+                }
             } else {
-                e = bsdf_microfacet_ggx_eval_aniso(c.N, c.T, wi, wo, c.alpha_x, c.alpha_y, c.f0, c.f90_or_b, c.energy_scale);
+                if (c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
+                    e = bsdf_microfacet_ggx_eval_generalized_schlick(c.N, wi, wo, c.alpha_x, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, c.energy_scale);
+                } else {
+                    e = bsdf_microfacet_ggx_eval(c.N, wi, wo, c.alpha_x, c.f0, c.f90_or_b, c.energy_scale);
+                }
             }
-        } else {
-            if (c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
-                e = bsdf_microfacet_ggx_eval_generalized_schlick(c.N, wi, wo, c.alpha_x, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, c.energy_scale);
-            } else {
-                e = bsdf_microfacet_ggx_eval(c.N, wi, wo, c.alpha_x, c.f0, c.f90_or_b, c.energy_scale);
-            }
+            r.eval = e.eval;
+            r.pdf = e.pdf;
+        } else if (c.kind == CLOSURE_BSDF_DIFFUSE) {
+            let e = bsdf_diffuse_eval(c.N, wo);
+            r.eval = e.eval;
+            r.pdf = e.pdf;
         }
-        r.eval = e.eval;
-        r.pdf = e.pdf;
-    } else if (c.kind == CLOSURE_BSDF_DIFFUSE) {
-        let e = bsdf_diffuse_eval(c.N, wo);
-        r.eval = e.eval;
-        r.pdf = e.pdf;
+    }
+    @if(n2_closures) {
+        if (c.kind == CLOSURE_BSDF_MICROFACET_GGX) {
+            var e: MicrofacetEval;
+            if (c.fresnel_type == FRESNEL_NONE) {
+                e = bsdf_microfacet_ggx_eval_constant(c.N, wi, wo, c.alpha_x, c.energy_scale);
+            } else if (has(F_ANISOTROPIC)) {
+                if (c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
+                    e = bsdf_microfacet_ggx_eval_generalized_schlick_aniso(c.N, c.T, wi, wo, c.alpha_x, c.alpha_y, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, c.energy_scale);
+                } else {
+                    e = bsdf_microfacet_ggx_eval_aniso(c.N, c.T, wi, wo, c.alpha_x, c.alpha_y, c.f0, c.f90_or_b, c.energy_scale);
+                }
+            } else {
+                if (c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
+                    e = bsdf_microfacet_ggx_eval_generalized_schlick(c.N, wi, wo, c.alpha_x, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, c.energy_scale);
+                } else {
+                    e = bsdf_microfacet_ggx_eval(c.N, wi, wo, c.alpha_x, c.f0, c.f90_or_b, c.energy_scale);
+                }
+            }
+            r.eval = e.eval;
+            r.pdf = e.pdf;
+        } else if (c.kind == CLOSURE_BSDF_DIFFUSE) {
+            let e = bsdf_diffuse_eval(c.N, wo);
+            r.eval = e.eval;
+            r.pdf = e.pdf;
+        } else if (c.kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS) {
+            let e = bsdf_microfacet_ggx_eval_glass(c.N, wi, wo, c.alpha_x, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, c.energy_scale);
+            r.eval = e.eval;
+            r.pdf = e.pdf;
+        } else if (c.kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION) {
+            let e = bsdf_microfacet_eval_ggx_refraction(c.N, wi, wo, c.alpha_x, c.ior);
+            r.eval = e.eval;
+            r.pdf = e.pdf;
+        } else if (c.kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION) {
+            let e = bsdf_thin_glass_transmission_eval(c.N, wi, wo, c.alpha_x, c.energy_scale);
+            r.eval = e.eval;
+            r.pdf = e.pdf;
+        }
     }
     return r;
 }
@@ -130,6 +188,23 @@ fn bsdf_eval(c: Closure, wi: vec3<f32>, wo: vec3<f32>) -> ClosureEval {
 // 闭包的法线，这里没有曲线）。返回移植函数的 MicrofacetSample：label 为 LABEL_NONE、或 pdf 为 0 表示没采到
 fn bsdf_sample(c: Closure, Ng: vec3<f32>, wi: vec3<f32>, rand: vec3<f32>) -> MicrofacetSample {
     if (c.kind == CLOSURE_BSDF_DIFFUSE) { return bsdf_diffuse_sample(c.N, Ng, rand.xy); }
+    @if(n2_closures) {
+        if (c.kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS) {
+            return bsdf_microfacet_ggx_sample_glass(c.N, Ng, wi, c.alpha_x, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, c.energy_scale, rand);
+        }
+        if (c.kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION) {
+            return bsdf_microfacet_sample_ggx_refraction(c.N, Ng, wi, c.alpha_x, c.ior, rand.xy);
+        }
+        if (c.kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION) {
+            return bsdf_thin_glass_transmission_sample(c.N, Ng, wi, c.alpha_x, c.energy_scale, rand.xy);
+        }
+        if (c.kind == CLOSURE_BSDF_TRANSPARENT) {
+            return MicrofacetSample(LABEL_TRANSMIT | LABEL_TRANSPARENT, vec3<f32>(1e6), -wi, 1e6);
+        }
+        if (c.kind == CLOSURE_BSDF_MICROFACET_GGX && c.fresnel_type == FRESNEL_NONE) {
+            return bsdf_microfacet_ggx_sample_constant(c.N, Ng, wi, c.alpha_x, c.energy_scale, rand.xy);
+        }
+    }
     if (c.kind == CLOSURE_BSDF_MICROFACET_GGX && c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
         if (has(F_ANISOTROPIC)) {
             return bsdf_microfacet_ggx_sample_generalized_schlick_aniso(c.N, c.T, Ng, wi, c.alpha_x, c.alpha_y, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, c.energy_scale, rand.xy);
@@ -145,9 +220,21 @@ fn bsdf_sample(c: Closure, Ng: vec3<f32>, wi: vec3<f32>, rand: vec3<f32>) -> Mic
     return MicrofacetSample(LABEL_NONE, vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
 }
 
-// 求值累加进漫反射或光泽那一份（film/light_passes.h bsdf_eval_accum；没有玻璃闭包，玻璃那一支不移），sum 照加
+// 求值累加进漫反射或光泽那一份（film/light_passes.h bsdf_eval_accum），sum 照加。
+// 保留旧签名供冻结检查兼容；按闭包与出射方向分账（玻璃反射进光泽、玻璃透射/折射/薄壁透射/透明不进漫反射与光泽）由 bsdf_eval_accum_c 完成。
 fn bsdf_eval_accum(e: ptr<function, BsdfEval>, kind: u32, value: vec3<f32>) {
     if (kind == CLOSURE_BSDF_DIFFUSE) { (*e).diffuse += value; } else { (*e).glossy += value; }
+    (*e).sum += value;
+}
+
+@if(n2_closures) fn bsdf_eval_accum_c(e: ptr<function, BsdfEval>, c: Closure, wo: vec3<f32>, value: vec3<f32>) {
+    if (c.kind == CLOSURE_BSDF_DIFFUSE) {
+        (*e).diffuse += value;
+    } else if (c.kind == CLOSURE_BSDF_MICROFACET_GGX) {
+        (*e).glossy += value;
+    } else if (has(F_TRANSMISSION) && c.kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS) {
+        if (dot(c.N, wo) > 0.0) { (*e).glossy += value; }
+    }
     (*e).sum += value;
 }
 
@@ -159,10 +246,20 @@ fn bsdf_eval_accum(e: ptr<function, BsdfEval>, kind: u32, value: vec3<f32>) {
 // 稳态慢一倍上下（实测）。次序与 Cycles 的循环相同（第 0 个起）。
 fn surface_shader_bsdf_eval_mis(sd: ShadingPoint, wo: vec3<f32>, skip: u32, e: ptr<function, BsdfEval>, sum_pdf_in: f32, sum_sample_weight_in: f32) -> f32 {
     var sum = vec2<f32>(sum_pdf_in, sum_sample_weight_in);
-    if (skip != 0u && 0u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[0], sd.N, sd.wi, wo, e); }
-    if (skip != 1u && 1u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[1], sd.N, sd.wi, wo, e); }
-    if (skip != 2u && 2u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[2], sd.N, sd.wi, wo, e); }
-    if (skip != 3u && 3u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[3], sd.N, sd.wi, wo, e); }
+    @if(!n2_closures) {
+        if (skip != 0u && 0u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[0], sd.N, sd.wi, wo, e); }
+        if (skip != 1u && 1u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[1], sd.N, sd.wi, wo, e); }
+        if (skip != 2u && 2u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[2], sd.N, sd.wi, wo, e); }
+        if (skip != 3u && 3u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[3], sd.N, sd.wi, wo, e); }
+    }
+    @if(n2_closures) {
+        if (skip != 0u && 0u < sd.num_closure) { sum += bsdf_eval_mis_bump_one_n2(sd.closure[0], sd.N, sd.Ng, sd.wi, wo, e); }
+        if (skip != 1u && 1u < sd.num_closure) { sum += bsdf_eval_mis_bump_one_n2(sd.closure[1], sd.N, sd.Ng, sd.wi, wo, e); }
+        if (skip != 2u && 2u < sd.num_closure) { sum += bsdf_eval_mis_bump_one_n2(sd.closure[2], sd.N, sd.Ng, sd.wi, wo, e); }
+        if (skip != 3u && 3u < sd.num_closure) { sum += bsdf_eval_mis_bump_one_n2(sd.closure[3], sd.N, sd.Ng, sd.wi, wo, e); }
+        if (skip != 4u && 4u < sd.num_closure) { sum += bsdf_eval_mis_bump_one_n2(sd.closure[4], sd.N, sd.Ng, sd.wi, wo, e); }
+        if (skip != 5u && 5u < sd.num_closure) { sum += bsdf_eval_mis_bump_one_n2(sd.closure[5], sd.N, sd.Ng, sd.wi, wo, e); }
+    }
     return select(0.0, sum.x / sum.y, sum.y > 0.0);
 }
 
@@ -188,7 +285,38 @@ fn bsdf_eval_mis_bump_one(c: Closure, Ns: vec3<f32>, wi: vec3<f32>, wo: vec3<f32
     if (bump_shadowing == 0.0) { return r; }
     let ce = bsdf_eval(c, wi, wo);
     if (ce.pdf != 0.0) {
-        bsdf_eval_accum(e, c.kind, ce.eval * bump_shadowing * c.weight);
+        @if(!n2_closures) bsdf_eval_accum(e, c.kind, ce.eval * bump_shadowing * c.weight);
+        @if(n2_closures) bsdf_eval_accum_c(e, c, wo, ce.eval * bump_shadowing * c.weight);
+        r.x = ce.pdf * c.sample_weight;
+    }
+    return r;
+}
+
+// 北冥：N2a 透射/玻璃/折射/薄壁闭包求值与 MIS 入口按几何法线 Ng 严格核对反射（dot(Ng, wo) > 0）
+// 与透射（dot(Ng, wo) < 0）侧，与采样端 bsdf_sample 判据保持一致，防止 N != Ng 时混入错侧直接光。
+@if(n2_closures) fn closure_ng_side_ok(c: Closure, Ng: vec3<f32>, wo: vec3<f32>) -> bool {
+    let cos_NgO = dot(Ng, wo);
+    if (c.kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS) {
+        let cos_NO = dot(c.N, wo);
+        return (cos_NO > 0.0 && cos_NgO > 0.0) || (cos_NO < 0.0 && cos_NgO < 0.0);
+    }
+    if (c.kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION || c.kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION) {
+        return cos_NgO < 0.0;
+    }
+    if (c.kind == CLOSURE_BSDF_MICROFACET_GGX && c.fresnel_type == FRESNEL_NONE) {
+        return cos_NgO > 0.0;
+    }
+    return true;
+}
+
+@if(n2_closures) fn bsdf_eval_mis_bump_one_n2(c: Closure, Ns: vec3<f32>, Ng: vec3<f32>, wi: vec3<f32>, wo: vec3<f32>, e: ptr<function, BsdfEval>) -> vec2<f32> {
+    var r = vec2<f32>(0.0, c.sample_weight);
+    if (!closure_ng_side_ok(c, Ng, wo)) { return r; }
+    let bump_shadowing = bump_shadowing_term(Ns, c.N, wo, true, c.kind == CLOSURE_BSDF_DIFFUSE);
+    if (bump_shadowing == 0.0) { return r; }
+    let ce = bsdf_eval(c, wi, wo);
+    if (ce.pdf != 0.0) {
+        bsdf_eval_accum_c(e, c, wo, ce.eval * bump_shadowing * c.weight);
         r.x = ce.pdf * c.sample_weight;
     }
     return r;
@@ -221,38 +349,66 @@ fn surface_shader_bsdf_bssrdf_pick(sd: ShadingPoint, rand: vec3<f32>) -> BsdfPic
     r.rand = rand;
     if (sd.num_closure > 1u) {
         // （下标写成常数，理由同 surface_shader_bsdf_eval_mis；没建的闭包取样权重按 0 算，求和不变）
-        let sw = vec4<f32>(sd.closure[0].sample_weight, select(0.0, sd.closure[1].sample_weight, sd.num_closure > 1u),
-                           select(0.0, sd.closure[2].sample_weight, sd.num_closure > 2u), select(0.0, sd.closure[3].sample_weight, sd.num_closure > 3u));
-        let sum = ((sw.x + sw.y) + sw.z) + sw.w;
-        let rr = rand.z * sum;
-        var partial_sum = 0.0;
-        for (var i = 0u; i < sd.num_closure; i++) {
-            let next_sum = partial_sum + sw[i];
-            if (rr < next_sum) {
-                r.closure = i;
-                r.rand.z = (rr - partial_sum) / sw[i];
-                break;
+        @if(!n2_closures) {
+            let sw = vec4<f32>(sd.closure[0].sample_weight, select(0.0, sd.closure[1].sample_weight, sd.num_closure > 1u),
+                               select(0.0, sd.closure[2].sample_weight, sd.num_closure > 2u), select(0.0, sd.closure[3].sample_weight, sd.num_closure > 3u));
+            let sum = ((sw.x + sw.y) + sw.z) + sw.w;
+            let rr = rand.z * sum;
+            var partial_sum = 0.0;
+            for (var i = 0u; i < sd.num_closure; i++) {
+                let next_sum = partial_sum + sw[i];
+                if (rr < next_sum) {
+                    r.closure = i;
+                    r.rand.z = (rr - partial_sum) / sw[i];
+                    break;
+                }
+                partial_sum = next_sum;
             }
-            partial_sum = next_sum;
+        }
+        @if(n2_closures) {
+            let sw0 = sd.closure[0].sample_weight;
+            let sw1 = select(0.0, sd.closure[1].sample_weight, sd.num_closure > 1u);
+            let sw2 = select(0.0, sd.closure[2].sample_weight, sd.num_closure > 2u);
+            let sw3 = select(0.0, sd.closure[3].sample_weight, sd.num_closure > 3u);
+            let sw4 = select(0.0, sd.closure[4].sample_weight, sd.num_closure > 4u);
+            let sw5 = select(0.0, sd.closure[5].sample_weight, sd.num_closure > 5u);
+            let sum = (((sw0 + sw1) + sw2) + sw3) + (sw4 + sw5);
+            let rr = rand.z * sum;
+            let s0 = sw0;
+            let s1 = s0 + sw1;
+            let s2 = s1 + sw2;
+            let s3 = s2 + sw3;
+            let s4 = s3 + sw4;
+            if (rr < s0) { r.closure = 0u; r.rand.z = rr / sw0; }
+            else if (rr < s1) { r.closure = 1u; r.rand.z = (rr - s0) / sw1; }
+            else if (rr < s2) { r.closure = 2u; r.rand.z = (rr - s1) / sw2; }
+            else if (rr < s3) { r.closure = 3u; r.rand.z = (rr - s2) / sw3; }
+            else if (rr < s4) { r.closure = 4u; r.rand.z = (rr - s3) / sw4; }
+            else { r.closure = 5u; r.rand.z = (rr - s4) / max(sw5, 1e-30); }
         }
     }
     return r;
 }
 
-// 在第 `k` 个闭包上采样方向，再把其余闭包在这个方向上的求值与概率密度并进来：照 Cycles 的
-// surface_shader_bsdf_sample_closure（无路径引导）。用 `rand` 的前两个定方向。通量的权重照 Cycles 的
-// integrate_surface_bsdf_bssrdf_bounce：求值之和除以合起来的概率密度。奇异的一瓣（纯镜面）求值与密度都乘了 1e6，
-// 照样并进来。上游顶替不用 `rand`：它自己从上游的随机数里取（sample_bsdf）。要先调过 surface_shader_prepare_closures。
-// 取第 k 个闭包用 switch 写成常数下标，不写 sd.closure[k]：着色点是按值传进来的，按变量下标取它的闭包数组时 SPIR-V 后端
-// 先把整个数组（4 × 128 字节）拷进函数内的临时变量再取，英伟达显卡上这份拷贝落在本地内存里（每个线程的本地内存
-// 336 → 1200 字节），计时场景稳态慢 12% 上下；苹果显卡上慢三成。改成 switch 之后两块显卡上的结果逐位不变。
 fn surface_shader_bsdf_sample_closure(sd: ShadingPoint, k: u32, rand: vec3<f32>) -> BsdfSample {
     var c: Closure;
-    switch (k) {
-        case 0u: { c = sd.closure[0]; }
-        case 1u: { c = sd.closure[1]; }
-        case 2u: { c = sd.closure[2]; }
-        default: { c = sd.closure[3]; }
+    @if(!n2_closures) {
+        switch (k) {
+            case 0u: { c = sd.closure[0]; }
+            case 1u: { c = sd.closure[1]; }
+            case 2u: { c = sd.closure[2]; }
+            default: { c = sd.closure[3]; }
+        }
+    }
+    @if(n2_closures) {
+        switch (k) {
+            case 0u: { c = sd.closure[0]; }
+            case 1u: { c = sd.closure[1]; }
+            case 2u: { c = sd.closure[2]; }
+            case 3u: { c = sd.closure[3]; }
+            case 4u: { c = sd.closure[4]; }
+            default: { c = sd.closure[5]; }
+        }
     }
     if (c.kind == CLOSURE_LEGACY) { return surface_shader_bsdf_sample_legacy(sd); }
     var bs = BsdfSample();
@@ -266,7 +422,8 @@ fn surface_shader_bsdf_sample_closure(sd: ShadingPoint, k: u32, rand: vec3<f32>)
     bs.label = m.label;
     if (m.pdf != 0.0) {
         var e = BsdfEval();
-        bsdf_eval_accum(&e, c.kind, m.eval * c.weight);
+        @if(!n2_closures) bsdf_eval_accum(&e, c.kind, m.eval * c.weight);
+        @if(n2_closures) bsdf_eval_accum_c(&e, c, m.wo, m.eval * c.weight);
         var pdf = m.pdf;
         if (sd.num_closure > 1u) {
             pdf = surface_shader_bsdf_eval_mis(sd, m.wo, k, &e, m.pdf * c.sample_weight, c.sample_weight);
@@ -277,7 +434,8 @@ fn surface_shader_bsdf_sample_closure(sd: ShadingPoint, k: u32, rand: vec3<f32>)
         bs.weight = e.sum / pdf;
         // （这里的口径是粗糙度，即 alpha 的平方根：积分器拿它算光线锥与「镜面路径」。Cycles 的同名量是 alpha，漫反射是 1。）
         bs.sampled_roughness = select(sqrt(vec2<f32>(c.alpha_x, c.alpha_y)), vec2<f32>(1.0), c.kind == CLOSURE_BSDF_DIFFUSE);
-        bs.eta = 1.0;
+        @if(!n2_closures) bs.eta = 1.0;
+        @if(n2_closures) bs.eta = select(1.0, c.ior, (m.label & LABEL_TRANSMIT) != 0);
     }
     // （上游的私有量：这次采样里高光占的份额，积分器在相机命中处读它。）
     state.legacy.split_frac = select(vec3<f32>(1.0), vec3<f32>(0.0), c.kind == CLOSURE_BSDF_DIFFUSE);
@@ -291,100 +449,410 @@ fn surface_shader_emission(sd: ShadingPoint) -> vec3<f32> {
     return emissive_simple_eval(sd.Ng, sd.wi) * sd.emission;
 }
 
-// 阴影射线穿过这个点时放过多少光（透明闭包的权重之和）。现在没有透明闭包，恒为 0。
-// 归移植闭包的人（透明闭包）填。还没有调用者。
 fn surface_shader_transparency(sd: ShadingPoint) -> vec3<f32> {
-    return vec3<f32>(0.0);
+    @if(!n2_closures) { return vec3<f32>(0.0); }
+    @if(n2_closures) {
+        var tr = vec3<f32>(0.0);
+        if (sd.num_closure > 0u && sd.closure[0].kind == CLOSURE_BSDF_TRANSPARENT) { tr += sd.closure[0].weight; }
+        if (sd.num_closure > 1u && sd.closure[1].kind == CLOSURE_BSDF_TRANSPARENT) { tr += sd.closure[1].weight; }
+        if (sd.num_closure > 2u && sd.closure[2].kind == CLOSURE_BSDF_TRANSPARENT) { tr += sd.closure[2].weight; }
+        if (sd.num_closure > 3u && sd.closure[3].kind == CLOSURE_BSDF_TRANSPARENT) { tr += sd.closure[3].weight; }
+        if (sd.num_closure > 4u && sd.closure[4].kind == CLOSURE_BSDF_TRANSPARENT) { tr += sd.closure[4].weight; }
+        if (sd.num_closure > 5u && sd.closure[5].kind == CLOSURE_BSDF_TRANSPARENT) { tr += sd.closure[5].weight; }
+        return tr;
+    }
 }
 
-// 一个移植的闭包的反照率：照 Cycles 的 closure/bsdf.h `bsdf_albedo`：闭包权重，微表面的再乘按菲涅耳估出来的反照率
-// （bsdf_microfacet_estimate_albedo，反射与透射都算；这里的闭包只有反射，透射那一份是 0）。漫反射就是权重。
-fn closure_albedo(c: Closure, wi: vec3<f32>) -> vec3<f32> {
+// 一个移植的闭包的反照率（分反射/透射两开关）：照 Cycles 的 closure/bsdf.h `bsdf_albedo`
+@if(n2_closures) fn closure_albedo_rt(c: Closure, wi: vec3<f32>, eval_refl: bool, eval_trans: bool) -> vec3<f32> {
     var albedo = c.weight;
     if (c.kind == CLOSURE_BSDF_MICROFACET_GGX) {
+        if (c.fresnel_type == FRESNEL_NONE) {
+            return select(vec3<f32>(0.0), albedo, eval_refl);
+        }
         if (has(F_ANISOTROPIC)) {
             if (c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
-                albedo *= bsdf_microfacet_estimate_albedo_generalized_schlick_aniso(c.N, wi, c.alpha_x, c.alpha_y, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, true, true);
+                albedo *= bsdf_microfacet_estimate_albedo_generalized_schlick_aniso(c.N, wi, c.alpha_x, c.alpha_y, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, eval_refl, eval_trans);
             } else {
-                albedo *= bsdf_microfacet_estimate_albedo_f82_tint_aniso(c.N, wi, c.alpha_x, c.alpha_y, c.f0, true);
+                albedo *= bsdf_microfacet_estimate_albedo_f82_tint_aniso(c.N, wi, c.alpha_x, c.alpha_y, c.f0, eval_refl);
             }
         } else {
             if (c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
-                albedo *= bsdf_microfacet_estimate_albedo_generalized_schlick(c.N, wi, c.alpha_x, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, true, true);
+                albedo *= bsdf_microfacet_estimate_albedo_generalized_schlick(c.N, wi, c.alpha_x, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, eval_refl, eval_trans);
             } else {
-                albedo *= bsdf_microfacet_estimate_albedo_f82_tint(c.N, wi, c.alpha_x, c.f0, true);
+                albedo *= bsdf_microfacet_estimate_albedo_f82_tint(c.N, wi, c.alpha_x, c.f0, eval_refl);
             }
         }
+    } else if (c.kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS) {
+        albedo *= bsdf_microfacet_estimate_albedo_generalized_schlick(c.N, wi, c.alpha_x, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, eval_refl, eval_trans);
+    } else if (c.kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION) {
+        // 粗糙纯折射在宏观临界角外仍有倾斜微表面可透射；若按平滑宏观法线全反射归零会令光路通道除零丢光，
+        // 故仅奇异镜面沿用平滑菲涅耳判全反射，粗糙折射保留基础颜色作通道归一化因子（前向与亚临界像素值同 Cycles）。
+        if (roughness_is_almost_specular(c.alpha_x, c.alpha_y)) {
+            albedo *= bsdf_microfacet_estimate_albedo_refraction(c.N, wi, c.ior, eval_trans);
+        } else {
+            return select(vec3<f32>(0.0), albedo, eval_trans);
+        }
+    } else if (c.kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION) {
+        return select(vec3<f32>(0.0), albedo, eval_trans);
+    } else if (c.kind == CLOSURE_BSDF_TRANSPARENT) {
+        return vec3<f32>(0.0);
     }
     return albedo;
+}
+
+// 一个移植的闭包的反照率：照 Cycles 的 closure/bsdf.h `bsdf_albedo`（反射与透射都算）
+fn closure_albedo(c: Closure, wi: vec3<f32>) -> vec3<f32> {
+    @if(n2_closures) { return closure_albedo_rt(c, wi, true, true); }
+    @if(!n2_closures) {
+        var albedo = c.weight;
+        if (c.kind == CLOSURE_BSDF_MICROFACET_GGX) {
+            if (has(F_ANISOTROPIC)) {
+                if (c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
+                    albedo *= bsdf_microfacet_estimate_albedo_generalized_schlick_aniso(c.N, wi, c.alpha_x, c.alpha_y, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, true, true);
+                } else {
+                    albedo *= bsdf_microfacet_estimate_albedo_f82_tint_aniso(c.N, wi, c.alpha_x, c.alpha_y, c.f0, true);
+                }
+            } else {
+                if (c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
+                    albedo *= bsdf_microfacet_estimate_albedo_generalized_schlick(c.N, wi, c.alpha_x, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, true, true);
+                } else {
+                    albedo *= bsdf_microfacet_estimate_albedo_f82_tint(c.N, wi, c.alpha_x, c.f0, true);
+                }
+            }
+        }
+        return albedo;
+    }
 }
 
 // 第 `k` 个闭包的反照率（降噪特征与层间衰减用），口径照 Cycles（closure_albedo）。上游顶替返回上游的底色。
 // 现在没有调用者。取第 k 个用 switch 写成常数下标（理由见 surface_shader_bsdf_sample_closure）
 fn bsdf_albedo(sd: ShadingPoint, k: u32) -> vec3<f32> {
     var c: Closure;
-    switch (k) {
-        case 0u: { c = sd.closure[0]; }
-        case 1u: { c = sd.closure[1]; }
-        case 2u: { c = sd.closure[2]; }
-        default: { c = sd.closure[3]; }
+    @if(!n2_closures) {
+        switch (k) {
+            case 0u: { c = sd.closure[0]; }
+            case 1u: { c = sd.closure[1]; }
+            case 2u: { c = sd.closure[2]; }
+            default: { c = sd.closure[3]; }
+        }
+    }
+    @if(n2_closures) {
+        switch (k) {
+            case 0u: { c = sd.closure[0]; }
+            case 1u: { c = sd.closure[1]; }
+            case 2u: { c = sd.closure[2]; }
+            case 3u: { c = sd.closure[3]; }
+            case 4u: { c = sd.closure[4]; }
+            default: { c = sd.closure[5]; }
+        }
     }
     if (c.kind == CLOSURE_LEGACY) { return sd.legacy.surface.base; }
     return closure_albedo(c, sd.wi);
 }
 
-// 降噪用的反照率，照 Cycles 的 film/denoising_passes.h film_write_denoising_features_surface 在「首次命中、不跟反射
-// （DENOISING_PASS_FOLLOW_REFLECTIONS 关）、不按粗糙度加权（DENOISING_PASS_USE_ALBEDO_ROUGHNESS_WEIGHTING 关）」时
-// 写的值：漫反射类闭包的 bsdf_albedo 之和，光泽闭包不算。Cycles 开着跟反射时光泽那一份推迟到下一个顶点写，这里没有。
-// 上游顶替照旧取上游的底色。
 fn surface_shader_denoising_albedo(sd: ShadingPoint) -> vec3<f32> {
     if (sd.closure[0].kind == CLOSURE_LEGACY) { return sd.legacy.surface.base; }
-    // （下标写成常数，理由同 surface_shader_bsdf_eval_mis。移植的闭包里漫反射至多一个、排在最后，求和的次序无所谓）
     var albedo = vec3<f32>(0.0);
     if (sd.closure[0].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo(sd.closure[0], sd.wi); }
     if (sd.num_closure > 1u && sd.closure[1].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo(sd.closure[1], sd.wi); }
     if (sd.num_closure > 2u && sd.closure[2].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo(sd.closure[2], sd.wi); }
     if (sd.num_closure > 3u && sd.closure[3].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo(sd.closure[3], sd.wi); }
+    @if(n2_closures) {
+        if (sd.num_closure > 4u && sd.closure[4].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo(sd.closure[4], sd.wi); }
+        if (sd.num_closure > 5u && sd.closure[5].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo(sd.closure[5], sd.wi); }
+    }
     return albedo;
 }
 
-// 降噪用的法线，照 Cycles 的 film/denoising_passes.h film_write_denoising_features_surface（不跟反射）：每个闭包的法线按它的
-// bsdf_albedo 的平均加权求和、除以权重之和，不再归一化。金属与电介质高光的闭包法线是拧过的 valid_reflection_N（着色法线让镜面
-// 反射落到几何面以下时往几何法线拉回来），漫反射是原来的 N，所以接了法线输入、法线背离视线时这里与着色法线不同。
-// 零权重得到零法线：权重和是 0（没有闭包、反照率全 0）时 Cycles 的 normal 留着 0，不跟反射时照样写进去；上游顶替照旧取着色法线 n。
 fn surface_shader_denoising_normal(sd: ShadingPoint, n: vec3<f32>) -> vec3<f32> {
     if (sd.closure[0].kind == CLOSURE_LEGACY) { return n; }
-    // （下标写成常数，理由同 surface_shader_bsdf_eval_mis）
     var acc = vec3<f32>(0.0);
     var sum = 0.0;
     if (sd.num_closure > 0u) { let w = average(closure_albedo(sd.closure[0], sd.wi)); acc += sd.closure[0].N * w; sum += w; }
     if (sd.num_closure > 1u) { let w = average(closure_albedo(sd.closure[1], sd.wi)); acc += sd.closure[1].N * w; sum += w; }
     if (sd.num_closure > 2u) { let w = average(closure_albedo(sd.closure[2], sd.wi)); acc += sd.closure[2].N * w; sum += w; }
     if (sd.num_closure > 3u) { let w = average(closure_albedo(sd.closure[3], sd.wi)); acc += sd.closure[3].N * w; sum += w; }
+    @if(n2_closures) {
+        if (sd.num_closure > 4u) { let w = average(closure_albedo(sd.closure[4], sd.wi)); acc += sd.closure[4].N * w; sum += w; }
+        if (sd.num_closure > 5u) { let w = average(closure_albedo(sd.closure[5], sd.wi)); acc += sd.closure[5].N * w; sum += w; }
+    }
     if (!(sum > 0.0)) { return vec3<f32>(0.0); }
     return acc / sum;
 }
 
-// 北冥：光路通道的三类表面颜色（film.wgsl 的 film_lp_colors），照 Cycles 的 integrator/surface_shader.h：漫反射类闭包、光泽类闭包、
-// 透射类闭包各自的 bsdf_albedo 之和（光泽只算反射，透射只算透射）。只在编译开关 light_passes 的变体里。
-// 漫反射与降噪用的反照率是同一个和（surface_shader_denoising_albedo，上游顶替取上游的底色）；移植的闭包里微表面只有反射，
-// 透射是 0。上游顶替的闭包分不出光泽、透射的反照率，两样都取 1：光路通道里这两类就是乘了反照率的光（见 STRUCTURES.md 第 63 条）
 @if(light_passes) {
     fn surface_shader_diffuse(sd: ShadingPoint) -> vec3<f32> { return surface_shader_denoising_albedo(sd); }
 
     fn surface_shader_glossy(sd: ShadingPoint) -> vec3<f32> {
         if (sd.closure[0].kind == CLOSURE_LEGACY) { return vec3<f32>(1.0); }
-        // （下标写成常数，理由同 surface_shader_bsdf_eval_mis）
         var albedo = vec3<f32>(0.0);
-        if (sd.num_closure > 0u && sd.closure[0].kind == CLOSURE_BSDF_MICROFACET_GGX) { albedo += closure_albedo(sd.closure[0], sd.wi); }
-        if (sd.num_closure > 1u && sd.closure[1].kind == CLOSURE_BSDF_MICROFACET_GGX) { albedo += closure_albedo(sd.closure[1], sd.wi); }
-        if (sd.num_closure > 2u && sd.closure[2].kind == CLOSURE_BSDF_MICROFACET_GGX) { albedo += closure_albedo(sd.closure[2], sd.wi); }
-        if (sd.num_closure > 3u && sd.closure[3].kind == CLOSURE_BSDF_MICROFACET_GGX) { albedo += closure_albedo(sd.closure[3], sd.wi); }
+        @if(!n2_closures) {
+            if (sd.num_closure > 0u && sd.closure[0].kind == CLOSURE_BSDF_MICROFACET_GGX) { albedo += closure_albedo(sd.closure[0], sd.wi); }
+            if (sd.num_closure > 1u && sd.closure[1].kind == CLOSURE_BSDF_MICROFACET_GGX) { albedo += closure_albedo(sd.closure[1], sd.wi); }
+            if (sd.num_closure > 2u && sd.closure[2].kind == CLOSURE_BSDF_MICROFACET_GGX) { albedo += closure_albedo(sd.closure[2], sd.wi); }
+            if (sd.num_closure > 3u && sd.closure[3].kind == CLOSURE_BSDF_MICROFACET_GGX) { albedo += closure_albedo(sd.closure[3], sd.wi); }
+        }
+        @if(n2_closures) {
+            if (sd.num_closure > 0u && (sd.closure[0].kind == CLOSURE_BSDF_MICROFACET_GGX || sd.closure[0].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS)) { albedo += closure_albedo_rt(sd.closure[0], sd.wi, true, false); }
+            if (sd.num_closure > 1u && (sd.closure[1].kind == CLOSURE_BSDF_MICROFACET_GGX || sd.closure[1].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS)) { albedo += closure_albedo_rt(sd.closure[1], sd.wi, true, false); }
+            if (sd.num_closure > 2u && (sd.closure[2].kind == CLOSURE_BSDF_MICROFACET_GGX || sd.closure[2].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS)) { albedo += closure_albedo_rt(sd.closure[2], sd.wi, true, false); }
+            if (sd.num_closure > 3u && (sd.closure[3].kind == CLOSURE_BSDF_MICROFACET_GGX || sd.closure[3].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS)) { albedo += closure_albedo_rt(sd.closure[3], sd.wi, true, false); }
+            if (sd.num_closure > 4u && (sd.closure[4].kind == CLOSURE_BSDF_MICROFACET_GGX || sd.closure[4].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS)) { albedo += closure_albedo_rt(sd.closure[4], sd.wi, true, false); }
+            if (sd.num_closure > 5u && (sd.closure[5].kind == CLOSURE_BSDF_MICROFACET_GGX || sd.closure[5].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS)) { albedo += closure_albedo_rt(sd.closure[5], sd.wi, true, false); }
+        }
         return albedo;
     }
 
     fn surface_shader_transmission(sd: ShadingPoint) -> vec3<f32> {
-        return select(vec3<f32>(0.0), vec3<f32>(1.0), sd.closure[0].kind == CLOSURE_LEGACY);
+        if (sd.closure[0].kind == CLOSURE_LEGACY) { return vec3<f32>(1.0); }
+        @if(!n2_closures) { return vec3<f32>(0.0); }
+        @if(n2_closures) {
+            var albedo = vec3<f32>(0.0);
+            if (sd.num_closure > 0u && (sd.closure[0].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS || sd.closure[0].kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION || sd.closure[0].kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION)) { albedo += closure_albedo_rt(sd.closure[0], sd.wi, false, true); }
+            if (sd.num_closure > 1u && (sd.closure[1].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS || sd.closure[1].kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION || sd.closure[1].kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION)) { albedo += closure_albedo_rt(sd.closure[1], sd.wi, false, true); }
+            if (sd.num_closure > 2u && (sd.closure[2].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS || sd.closure[2].kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION || sd.closure[2].kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION)) { albedo += closure_albedo_rt(sd.closure[2], sd.wi, false, true); }
+            if (sd.num_closure > 3u && (sd.closure[3].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS || sd.closure[3].kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION || sd.closure[3].kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION)) { albedo += closure_albedo_rt(sd.closure[3], sd.wi, false, true); }
+            if (sd.num_closure > 4u && (sd.closure[4].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS || sd.closure[4].kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION || sd.closure[4].kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION)) { albedo += closure_albedo_rt(sd.closure[4], sd.wi, false, true); }
+            if (sd.num_closure > 5u && (sd.closure[5].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS || sd.closure[5].kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION || sd.closure[5].kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION)) { albedo += closure_albedo_rt(sd.closure[5], sd.wi, false, true); }
+            return albedo;
+        }
+    }
+}
+
+// 北冥：n2_closures 变体（MAX_CLOSURE = 6，ShadingPoint 约 1.1 KB）专用按指针入口，
+// 防止 Apple Metal 按值传 >1 KB 结构体丢样本与 SPIR-V 局部内存溢出；非 N2 变体编译期完全剔除。
+@if(n2_closures) {
+    fn closure_is_transmission_kind(kind: u32) -> bool {
+        return kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS || kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION || kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION;
+    }
+
+    fn surface_shader_has_transmission_p(sd: ptr<function, ShadingPoint>) -> bool {
+        let nc = (*sd).num_closure;
+        return (nc > 0u && closure_is_transmission_kind((*sd).closure[0].kind))
+            || (nc > 1u && closure_is_transmission_kind((*sd).closure[1].kind))
+            || (nc > 2u && closure_is_transmission_kind((*sd).closure[2].kind))
+            || (nc > 3u && closure_is_transmission_kind((*sd).closure[3].kind))
+            || (nc > 4u && closure_is_transmission_kind((*sd).closure[4].kind))
+            || (nc > 5u && closure_is_transmission_kind((*sd).closure[5].kind));
+    }
+
+    fn surface_shader_bsdf_eval_mis_p(sd: ptr<function, ShadingPoint>, wo: vec3<f32>, skip: u32, e: ptr<function, BsdfEval>, sum_pdf_in: f32, sum_sample_weight_in: f32) -> f32 {
+        let nc = (*sd).num_closure;
+        let Ns = (*sd).N;
+        let Ng = (*sd).Ng;
+        let wi = (*sd).wi;
+        var sum = vec2<f32>(sum_pdf_in, sum_sample_weight_in);
+        if (skip != 0u && 0u < nc) { sum += bsdf_eval_mis_bump_one_n2((*sd).closure[0], Ns, Ng, wi, wo, e); }
+        if (skip != 1u && 1u < nc) { sum += bsdf_eval_mis_bump_one_n2((*sd).closure[1], Ns, Ng, wi, wo, e); }
+        if (skip != 2u && 2u < nc) { sum += bsdf_eval_mis_bump_one_n2((*sd).closure[2], Ns, Ng, wi, wo, e); }
+        if (skip != 3u && 3u < nc) { sum += bsdf_eval_mis_bump_one_n2((*sd).closure[3], Ns, Ng, wi, wo, e); }
+        if (skip != 4u && 4u < nc) { sum += bsdf_eval_mis_bump_one_n2((*sd).closure[4], Ns, Ng, wi, wo, e); }
+        if (skip != 5u && 5u < nc) { sum += bsdf_eval_mis_bump_one_n2((*sd).closure[5], Ns, Ng, wi, wo, e); }
+        return select(0.0, sum.x / sum.y, sum.y > 0.0);
+    }
+
+    fn surface_shader_bsdf_eval_p(sd: ptr<function, ShadingPoint>, wo: vec3<f32>, light_shader_flags: u32) -> BsdfEval {
+        var r = BsdfEval();
+        if ((*sd).num_closure == 0u) { return r; }
+        if ((*sd).closure[0].kind == CLOSURE_LEGACY) {
+            r.pdf = pdf_bsdf((*sd).legacy.surface, (*sd).legacy.lobes, (*sd).wi, wo);
+            r.sum = eval_bsdf((*sd).legacy.surface, (*sd).legacy.lobes, (*sd).wi, wo);
+        } else {
+            r.pdf = surface_shader_bsdf_eval_mis_p(sd, wo, MAX_CLOSURE, &r, 0.0, 0.0);
+        }
+        if ((light_shader_flags & SHADER_USE_MIS) == 0u) { r.pdf = 0.0; }
+        return r;
+    }
+
+    fn surface_shader_bsdf_bssrdf_pick_p(sd: ptr<function, ShadingPoint>, rand: vec3<f32>) -> BsdfPick {
+        var r = BsdfPick();
+        r.closure = 0u;
+        r.rand = rand;
+        let nc = (*sd).num_closure;
+        if (nc > 1u) {
+            let sw0 = (*sd).closure[0].sample_weight;
+            let sw1 = select(0.0, (*sd).closure[1].sample_weight, nc > 1u);
+            let sw2 = select(0.0, (*sd).closure[2].sample_weight, nc > 2u);
+            let sw3 = select(0.0, (*sd).closure[3].sample_weight, nc > 3u);
+            let sw4 = select(0.0, (*sd).closure[4].sample_weight, nc > 4u);
+            let sw5 = select(0.0, (*sd).closure[5].sample_weight, nc > 5u);
+            let sum = (((sw0 + sw1) + sw2) + sw3) + (sw4 + sw5);
+            let rr = rand.z * sum;
+            let s0 = sw0;
+            let s1 = s0 + sw1;
+            let s2 = s1 + sw2;
+            let s3 = s2 + sw3;
+            let s4 = s3 + sw4;
+            if (rr < s0) { r.closure = 0u; r.rand.z = rr / sw0; }
+            else if (rr < s1) { r.closure = 1u; r.rand.z = (rr - s0) / sw1; }
+            else if (rr < s2) { r.closure = 2u; r.rand.z = (rr - s1) / sw2; }
+            else if (rr < s3) { r.closure = 3u; r.rand.z = (rr - s2) / sw3; }
+            else if (rr < s4) { r.closure = 4u; r.rand.z = (rr - s3) / sw4; }
+            else { r.closure = 5u; r.rand.z = (rr - s4) / max(sw5, 1e-30); }
+        }
+        return r;
+    }
+
+    fn surface_shader_bsdf_sample_legacy_p(sd: ptr<function, ShadingPoint>) -> BsdfSample {
+        var bs = BsdfSample();
+        let s = (*sd).legacy.surface;
+        let lb = (*sd).legacy.lobes;
+        let l = sample_bsdf(s, lb, (*sd).wi);
+        let through = has(F_GLASS) && state.legacy.sampled_trans && !lb.rough_t;
+        bs.wo = l;
+        var pdf = 0.0;
+        var wgt = lb.tint / max(lb.p_trans, 1e-6);
+        if (through) {
+            state.legacy.split_frac = vec3<f32>(1.0);
+            bs.label = LABEL_TRANSMIT | LABEL_SINGULAR;
+        } else {
+            pdf = pdf_bsdf(s, lb, (*sd).wi, l);
+            wgt = eval_bsdf(s, lb, (*sd).wi, l) / max(pdf, 1e-20);
+            if (state.legacy.sampled_trans) {
+                bs.label = LABEL_TRANSMIT | LABEL_GLOSSY;
+            } else if (state.legacy.sampled_spec) {
+                bs.label = LABEL_REFLECT | LABEL_GLOSSY;
+            } else {
+                bs.label = LABEL_REFLECT | LABEL_DIFFUSE;
+            }
+        }
+        bs.pdf = pdf;
+        bs.weight = wgt;
+        bs.sampled_roughness = vec2<f32>(s.roughness);
+        bs.eta = 1.0;
+        return bs;
+    }
+
+    fn surface_shader_bsdf_sample_closure_p(sd: ptr<function, ShadingPoint>, k: u32, rand: vec3<f32>) -> BsdfSample {
+        var c: Closure;
+        switch (k) {
+            case 0u: { c = (*sd).closure[0]; }
+            case 1u: { c = (*sd).closure[1]; }
+            case 2u: { c = (*sd).closure[2]; }
+            case 3u: { c = (*sd).closure[3]; }
+            case 4u: { c = (*sd).closure[4]; }
+            default: { c = (*sd).closure[5]; }
+        }
+        if (c.kind == CLOSURE_LEGACY) { return surface_shader_bsdf_sample_legacy_p(sd); }
+        var bs = BsdfSample();
+        var m = bsdf_sample(c, (*sd).Ng, (*sd).wi, rand);
+        if (m.label != LABEL_NONE && (m.label & LABEL_TRANSMIT) == 0) {
+            m.eval *= bump_shadowing_term((*sd).N, c.N, m.wo, false, c.kind == CLOSURE_BSDF_DIFFUSE);
+        }
+        bs.wo = m.wo;
+        bs.label = m.label;
+        if (m.pdf != 0.0) {
+            var e = BsdfEval();
+            bsdf_eval_accum_c(&e, c, m.wo, m.eval * c.weight);
+            var pdf = m.pdf;
+            if ((*sd).num_closure > 1u) {
+                pdf = surface_shader_bsdf_eval_mis_p(sd, m.wo, k, &e, m.pdf * c.sample_weight, c.sample_weight);
+            }
+            e.pdf = pdf;
+            bs.eval = e;
+            bs.pdf = pdf;
+            bs.weight = e.sum / pdf;
+            bs.sampled_roughness = select(sqrt(vec2<f32>(c.alpha_x, c.alpha_y)), vec2<f32>(1.0), c.kind == CLOSURE_BSDF_DIFFUSE);
+            bs.eta = select(1.0, c.ior, (m.label & LABEL_TRANSMIT) != 0);
+        }
+        state.legacy.split_frac = select(vec3<f32>(1.0), vec3<f32>(0.0), c.kind == CLOSURE_BSDF_DIFFUSE);
+        return bs;
+    }
+
+    fn surface_shader_emission_p(sd: ptr<function, ShadingPoint>) -> vec3<f32> {
+        if ((*sd).legacy.surface.card && ((*sd).flag & SD_BACKFACING) != 0u) { return vec3<f32>(0.0); }
+        return emissive_simple_eval((*sd).Ng, (*sd).wi) * (*sd).emission;
+    }
+
+    fn surface_shader_transparency_p(sd: ptr<function, ShadingPoint>) -> vec3<f32> {
+        let nc = (*sd).num_closure;
+        var sum = vec3<f32>(0.0);
+        if (nc > 0u && (*sd).closure[0].kind == CLOSURE_BSDF_TRANSPARENT) { sum += (*sd).closure[0].weight; }
+        if (nc > 1u && (*sd).closure[1].kind == CLOSURE_BSDF_TRANSPARENT) { sum += (*sd).closure[1].weight; }
+        if (nc > 2u && (*sd).closure[2].kind == CLOSURE_BSDF_TRANSPARENT) { sum += (*sd).closure[2].weight; }
+        if (nc > 3u && (*sd).closure[3].kind == CLOSURE_BSDF_TRANSPARENT) { sum += (*sd).closure[3].weight; }
+        if (nc > 4u && (*sd).closure[4].kind == CLOSURE_BSDF_TRANSPARENT) { sum += (*sd).closure[4].weight; }
+        if (nc > 5u && (*sd).closure[5].kind == CLOSURE_BSDF_TRANSPARENT) { sum += (*sd).closure[5].weight; }
+        return sum;
+    }
+
+    fn surface_shader_denoising_albedo_p(sd: ptr<function, ShadingPoint>) -> vec3<f32> {
+        if ((*sd).closure[0].kind == CLOSURE_LEGACY) { return (*sd).legacy.surface.base; }
+        let nc = (*sd).num_closure;
+        let wi = (*sd).wi;
+        var albedo = vec3<f32>(0.0);
+        if (nc > 0u && (*sd).closure[0].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo_rt((*sd).closure[0], wi, true, true); }
+        if (nc > 1u && (*sd).closure[1].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo_rt((*sd).closure[1], wi, true, true); }
+        if (nc > 2u && (*sd).closure[2].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo_rt((*sd).closure[2], wi, true, true); }
+        if (nc > 3u && (*sd).closure[3].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo_rt((*sd).closure[3], wi, true, true); }
+        if (nc > 4u && (*sd).closure[4].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo_rt((*sd).closure[4], wi, true, true); }
+        if (nc > 5u && (*sd).closure[5].kind == CLOSURE_BSDF_DIFFUSE) { albedo += closure_albedo_rt((*sd).closure[5], wi, true, true); }
+        return albedo;
+    }
+
+    fn surface_shader_denoising_normal_p(sd: ptr<function, ShadingPoint>, n: vec3<f32>) -> vec3<f32> {
+        if ((*sd).closure[0].kind == CLOSURE_LEGACY) { return n; }
+        let nc = (*sd).num_closure;
+        let wi = (*sd).wi;
+        var acc = vec3<f32>(0.0);
+        var sum = 0.0;
+        if (nc > 0u) { let w = average(closure_albedo_rt((*sd).closure[0], wi, true, true)); acc += (*sd).closure[0].N * w; sum += w; }
+        if (nc > 1u) { let w = average(closure_albedo_rt((*sd).closure[1], wi, true, true)); acc += (*sd).closure[1].N * w; sum += w; }
+        if (nc > 2u) { let w = average(closure_albedo_rt((*sd).closure[2], wi, true, true)); acc += (*sd).closure[2].N * w; sum += w; }
+        if (nc > 3u) { let w = average(closure_albedo_rt((*sd).closure[3], wi, true, true)); acc += (*sd).closure[3].N * w; sum += w; }
+        if (nc > 4u) { let w = average(closure_albedo_rt((*sd).closure[4], wi, true, true)); acc += (*sd).closure[4].N * w; sum += w; }
+        if (nc > 5u) { let w = average(closure_albedo_rt((*sd).closure[5], wi, true, true)); acc += (*sd).closure[5].N * w; sum += w; }
+        if (!(sum > 0.0)) { return vec3<f32>(0.0); }
+        return acc / sum;
+    }
+
+    fn surface_shader_bsdf_eval_legacy_p(sd: ptr<function, ShadingPoint>, wo: vec3<f32>, k: f32) -> BsdfEvalLegacy {
+        var r = BsdfEvalLegacy();
+        if ((*sd).closure[0].kind != CLOSURE_LEGACY) {
+            if (dot((*sd).Ng, wo) > 0.0 || surface_shader_has_transmission_p(sd)) {
+                let e = surface_shader_bsdf_eval_p(sd, wo, 0u);
+                r.eval = e.sum;
+                state.legacy.split_frac = e.glossy / max(e.sum, vec3<f32>(1e-12));
+            }
+            r.spec_frac = state.legacy.split_frac;
+            return r;
+        }
+        r.eval = eval_bsdf_k((*sd).legacy.surface, (*sd).legacy.lobes, (*sd).wi, wo, k);
+        r.spec_frac = state.legacy.split_frac;
+        return r;
+    }
+}
+
+@if(n2_closures && light_passes) {
+    fn surface_shader_diffuse_p(sd: ptr<function, ShadingPoint>) -> vec3<f32> { return surface_shader_denoising_albedo_p(sd); }
+
+    fn surface_shader_glossy_p(sd: ptr<function, ShadingPoint>) -> vec3<f32> {
+        if ((*sd).closure[0].kind == CLOSURE_LEGACY) { return vec3<f32>(1.0); }
+        let nc = (*sd).num_closure;
+        let wi = (*sd).wi;
+        var albedo = vec3<f32>(0.0);
+        if (nc > 0u && ((*sd).closure[0].kind == CLOSURE_BSDF_MICROFACET_GGX || (*sd).closure[0].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS)) { albedo += closure_albedo_rt((*sd).closure[0], wi, true, false); }
+        if (nc > 1u && ((*sd).closure[1].kind == CLOSURE_BSDF_MICROFACET_GGX || (*sd).closure[1].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS)) { albedo += closure_albedo_rt((*sd).closure[1], wi, true, false); }
+        if (nc > 2u && ((*sd).closure[2].kind == CLOSURE_BSDF_MICROFACET_GGX || (*sd).closure[2].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS)) { albedo += closure_albedo_rt((*sd).closure[2], wi, true, false); }
+        if (nc > 3u && ((*sd).closure[3].kind == CLOSURE_BSDF_MICROFACET_GGX || (*sd).closure[3].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS)) { albedo += closure_albedo_rt((*sd).closure[3], wi, true, false); }
+        if (nc > 4u && ((*sd).closure[4].kind == CLOSURE_BSDF_MICROFACET_GGX || (*sd).closure[4].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS)) { albedo += closure_albedo_rt((*sd).closure[4], wi, true, false); }
+        if (nc > 5u && ((*sd).closure[5].kind == CLOSURE_BSDF_MICROFACET_GGX || (*sd).closure[5].kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS)) { albedo += closure_albedo_rt((*sd).closure[5], wi, true, false); }
+        return albedo;
+    }
+
+    fn surface_shader_transmission_p(sd: ptr<function, ShadingPoint>) -> vec3<f32> {
+        if ((*sd).closure[0].kind == CLOSURE_LEGACY) { return vec3<f32>(1.0); }
+        let nc = (*sd).num_closure;
+        let wi = (*sd).wi;
+        var albedo = vec3<f32>(0.0);
+        if (nc > 0u && closure_is_transmission_kind((*sd).closure[0].kind)) { albedo += closure_albedo_rt((*sd).closure[0], wi, false, true); }
+        if (nc > 1u && closure_is_transmission_kind((*sd).closure[1].kind)) { albedo += closure_albedo_rt((*sd).closure[1], wi, false, true); }
+        if (nc > 2u && closure_is_transmission_kind((*sd).closure[2].kind)) { albedo += closure_albedo_rt((*sd).closure[2], wi, false, true); }
+        if (nc > 3u && closure_is_transmission_kind((*sd).closure[3].kind)) { albedo += closure_albedo_rt((*sd).closure[3], wi, false, true); }
+        if (nc > 4u && closure_is_transmission_kind((*sd).closure[4].kind)) { albedo += closure_albedo_rt((*sd).closure[4], wi, false, true); }
+        if (nc > 5u && closure_is_transmission_kind((*sd).closure[5].kind)) { albedo += closure_albedo_rt((*sd).closure[5], wi, false, true); }
+        return albedo;
     }
 }
 

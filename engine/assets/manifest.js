@@ -30,6 +30,7 @@ import { dirname, join, posix, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { CliError, defineCommand, isMain, runCli, suggest } from '../../tools/lib/cli.mjs';
+import { readFilmDocument } from '../../tools/lib/film-json.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(HERE, '../..');
@@ -275,7 +276,7 @@ const checkCmd = defineCommand({
       filmDir = resolve(ctx.opts.film);
       const f = join(filmDir, 'film.json');
       if (!existsSync(f)) throw new CliError('usage.not-found', `找不到作品描述：${ctx.opts.film.replace(/\\/g, '/').replace(/\/+$/, '')}/film.json`, '给作品目录（films/<名>）');
-      const raw = readJson(f);
+      const raw = readFilmDocument(f, { stripBom: true }).value;
       refs = Array.isArray(raw.assets) ? raw.assets : [];
       if (raw.mirror?.paths === 'repo') filmDir = REPO_ROOT;
     } else if (!refs.length) refs = [...loadRegistry().assets.keys()];

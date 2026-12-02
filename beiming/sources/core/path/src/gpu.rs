@@ -319,6 +319,30 @@ impl KernelFilterTable {
     }
 }
 
+/// 北冥：N2 一次性末尾追加扩展块（pathtrace.wgsl `KernelN2Ext`，2 个 vec4 = 32B，后续 N2b/N2c 复用本块不再改 `Params` 长度）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct KernelN2Ext {
+    /// 场景里是否有可产生透明阴影衰减的光滑薄壁玻璃（非 0 时阴影射线走透明穿透，0 时实体玻璃走快路径阻挡）。
+    pub has_thin_shadow: u32,
+    /// 预留给 N2c 体积散射弹射上限。
+    pub max_volume_bounce: u32,
+    /// 预留给 N2c 世界体积槽位（`0xffffffff` 表示无）。
+    pub world_volume: u32,
+    /// 预留给 N2c 是否有物体体积。
+    pub has_object_volumes: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+    pub reserved2: u32,
+    pub reserved3: u32,
+}
+
+impl Default for KernelN2Ext {
+    fn default() -> Self {
+        Self { has_thin_shadow: 0, max_volume_bounce: 0, world_volume: u32::MAX, has_object_volumes: 0, reserved0: 0, reserved1: 0, reserved2: 0, reserved3: 0 }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
 pub struct Params {
@@ -387,6 +411,8 @@ pub struct Params {
     pub table_first_ext: [[u32; 4]; 2],
     /// 北冥：像素滤波的表（`KernelFilterTable`），归成像一路。
     pub filter_table: KernelFilterTable,
+    /// 北冥：N2 扩展块（`KernelN2Ext`），归 N2 节点图线（N2a 薄壁阴影 + N2c 体积预留）。
+    pub n2: KernelN2Ext,
 }
 
 /// Room the live view's in-place geometry edits grow into (live/edits.rs `edit_geometry`), past the scene's own data:
@@ -815,7 +841,7 @@ impl KernelVariant {
     }
 
     /// The flags of the kernel's conditional translation (pathtrace.wgsl's head).
-    pub fn flags(&self) -> [(&'static str, bool); 15] {
+    pub fn flags(&self) -> [(&'static str, bool); 16] {
         let k = &self.switches;
         [
             ("hwrt", self.hwrt),
@@ -833,6 +859,7 @@ impl KernelVariant {
             ("pixel_filter", self.pixel_filter),
             ("sample_clamp", self.sample_clamp),
             ("light_passes", self.light_passes),
+            ("n2_closures", (self.features & F_TRANSMISSION) != 0),
         ]
     }
 
@@ -1439,6 +1466,9 @@ impl Kernel {
 
 // Kernel features (`override FEAT` in pathtrace.wgsl).
 pub const F_MASKED: u32 = 1;
+/// 北冥：Cycles 透射 / 玻璃 / 折射 / 薄壁（N2a）。同时进 `F_SOURCE` 开启 WESL `n2_closures` 变体位（`MAX_CLOSURE = 6u`）。
+/// 非 N2 场景不置此位，着色器源码与非 N2 基线逐字一致。
+pub const F_TRANSMISSION: u32 = 1 << 1;
 pub const F_FOG: u32 = 64;
 pub const F_VOLUME: u32 = 128;
 pub const F_TEX: u32 = 256;
@@ -1510,8 +1540,8 @@ fn light_tiles_of(var: Option<&str>, android: bool) -> bool {
 }
 /// Local lights the kernel sums exactly (pathtrace.wgsl `RIS_EXACT`; the test below holds the two together).
 pub const RIS_EXACT: usize = 8;
-/// The features that change the kernel's source (an `@if` flag) rather than switch code in it (`FEAT`): none.
-pub const F_SOURCE: u32 = 0;
+/// The features that change the kernel's source (an `@if` flag) rather than switch code in it (`FEAT`).
+pub const F_SOURCE: u32 = F_TRANSMISSION;
 /// The sky's aerial perspective (SkyAtmosphere `aerialPerspective`; pathtrace.wgsl `aerial_tr`) on every path segment
 /// that ends on a surface: compiled out where no scene has it. (Bit 23 is left to INSTANCE_BIT below.)
 pub const F_AERIAL: u32 = 1 << 24;
@@ -1608,6 +1638,12 @@ pub fn features_of(ms: &[crate::scene::GpuMaterial], environment: u32, textures:
     }
     if ms.iter().any(|m| m.flags & crate::scene::MATERIAL_FLAG_ANISOTROPIC != 0) {
         f |= F_ANISOTROPIC;
+    }
+    if ms.iter().any(|m| {
+        let class = (m.flags & crate::scene::MATERIAL_FLAG_CLASS_MASK) >> crate::scene::MATERIAL_FLAG_CLASS_SHIFT;
+        (m.flags & crate::scene::MATERIAL_FLAG_CYCLES_TRANSMISSION) != 0 || class == crate::scene::MATERIAL_CLASS_GLASS || class == crate::scene::MATERIAL_CLASS_REFRACTION
+    }) {
+        f |= F_TRANSMISSION;
     }
     if huge(groups, instanced) {
         f |= F_HUGE;
@@ -2010,6 +2046,7 @@ impl Gpu {
             (Table::GgxGenSchlickIorS, bytemuck::cast_slice(&crate::ggx_gen_schlick_tables()[..crate::GGX_GEN_SCHLICK_LEN]), 0),
             (Table::GgxGenSchlickS, bytemuck::cast_slice(&crate::ggx_gen_schlick_tables()[crate::GGX_GEN_SCHLICK_LEN..]), 0),
             (Table::Patterns, bytemuck::cast_slice(&scene.patterns), 0),
+            (Table::GgxGlassTables, bytemuck::cast_slice(crate::ggx_glass_tables()), 0),
         ];
         assert!(parts.iter().enumerate().all(|(k, p)| p.0.index() == k), "the tables in `Table`'s order");
         storage_fits("各张表", Heap::<Table>::size_for(&parts.map(|p| (p.1.len() + p.2) as u64)), limit)?;
@@ -2849,7 +2886,7 @@ mod tests {
     #[test]
     fn feature_bits_are_distinct() {
         let all = [
-            ("F_MASKED", F_MASKED), ("F_FOG", F_FOG), ("F_VOLUME", F_VOLUME), ("F_TEX", F_TEX), ("F_FUNC", F_FUNC),
+            ("F_MASKED", F_MASKED), ("F_TRANSMISSION", F_TRANSMISSION), ("F_FOG", F_FOG), ("F_VOLUME", F_VOLUME), ("F_TEX", F_TEX), ("F_FUNC", F_FUNC),
             ("F_GLASS", F_GLASS), ("F_COAT", F_COAT), ("F_HUGE", F_HUGE), ("F_INST", F_INST), ("F_MEDIA", F_MEDIA), ("F_PEMIT", F_PEMIT),
             ("F_HMEDIA", F_HMEDIA), ("F_PROC", F_PROC), ("F_TINT", F_TINT), ("F_UNLIT", F_UNLIT), ("F_BACKGROUND", F_BACKGROUND),
             ("F_VCOLOR", F_VCOLOR), ("F_AERIAL", F_AERIAL), ("F_GRID", F_GRID), ("F_LISTS", F_LISTS),
@@ -2976,27 +3013,34 @@ mod tests {
         }
         let template = kernel_template();
         for hwrt in [false, true] {
-            let plain = KernelVariant::new(hwrt, KernelSwitches::default(), 0);
-            let (off, on) = (kernel_wgsl(&template, &plain), kernel_wgsl(&template, &KernelVariant { light_passes: true, ..plain }));
-            for gone in ["film_lp", "FILM_LP_", "LIGHT_PATH_", "P.film.film_lightpath_first", "surface_shader_glossy", "lamp_spec"] {
-                assert!(!off.contains(gone), "没请求光路通道的内核里有 {gone}");
-                assert!(on.contains(gone), "请求了光路通道的内核里没有 {gone}");
+            for features in [0u32, F_TRANSMISSION] {
+                let plain = KernelVariant::new(hwrt, KernelSwitches::default(), features);
+                let (off, on) = (kernel_wgsl(&template, &plain), kernel_wgsl(&template, &KernelVariant { light_passes: true, ..plain }));
+                for gone in ["film_lp", "FILM_LP_", "LIGHT_PATH_", "P.film.film_lightpath_first", "surface_shader_glossy", "lamp_spec"] {
+                    assert!(!off.contains(gone), "没请求光路通道的内核里有 {gone} (features={features:#x})");
+                    assert!(on.contains(gone), "请求了光路通道的内核里没有 {gone} (features={features:#x})");
+                }
+                // 一趟合流不得读 bs.eval 的字段（否则 surface_shader_bsdf_sample_closure 内的 e.diffuse/e.glossy/e.sum 存活改变融合导致颜色 1-4 ULP 漂移）
+                let on_code = without_comments(&on);
+                assert!(!on_code.contains("bs.eval."), "light_passes 变体读了 bs.eval 字段：会破坏三家显卡颜色逐位相同 (features={features:#x})");
+                assert!(on_code.contains("lp_picked_closure_eval"), "light_passes 变体缺少首弹选中瓣独立求值辅助函数 (features={features:#x})");
+                assert!(!off.contains("lp_picked_closure_eval"), "没请求光路通道的内核里不应有 lp_picked_closure_eval (features={features:#x})");
+                assert!(on_code.contains("lp_picked_singular_eval"), "light_passes 变体缺少首弹奇异选中瓣独立重采辅助函数 (features={features:#x})");
+                assert!(!off.contains("lp_picked_singular_eval"), "没请求光路通道的内核里不应有 lp_picked_singular_eval (features={features:#x})");
+                if (features & F_TRANSMISSION) != 0 {
+                    assert!(on_code.contains("bsdf_eval_accum_c(&lp_e, lp_c, l, picked)"), "n2_closures+light_passes 首弹复算必须走 bsdf_eval_accum_c");
+                    assert!(on_code.contains("surface_shader_bsdf_eval_mis_p(&sd, l, pick.closure, &lp_e"), "n2_closures+light_passes 首弹复算必须走 surface_shader_bsdf_eval_mis_p");
+                    assert!(on_code.contains("lp_c = sd.closure[5];"), "n2_closures+light_passes switch 必须覆盖 6 个闭包槽");
+                }
+                // 单趟合流下 film_write_sample 必须仍写出颜色缓冲
+                let write_sample = on_code.split("fn film_write_sample(").nth(1).expect("film_write_sample");
+                assert!(!write_sample.trim_start().starts_with("r: SampleResult) { return; }"), "film_write_sample 在 light_passes 下提前 return，退回两趟");
+                // film_clamp_contribution 舍入屏障必须按 sobol_index_mask == 0u 保值，不得用会改写 FLT_MAX/0.0 最低位的阈值条件
+                let clamped_code = without_comments(&kernel_wgsl(&template, &KernelVariant { sample_clamp: true, ..plain }));
+                let clamp_fn = clamped_code.split("fn film_clamp_contribution(").nth(1).expect("film_clamp_contribution").split("fn ").next().unwrap();
+                assert!(clamp_fn.contains("P.integrator.sobol_index_mask == 0u"), "film_clamp_contribution 应使用保值运行期掩码");
+                assert!(!clamp_fn.contains("3.0e38"), "film_clamp_contribution 不得使用会翻转 FLT_MAX 最低位的阈值");
             }
-            // 一趟合流不得读 bs.eval 的字段（否则 surface_shader_bsdf_sample_closure 内的 e.diffuse/e.glossy/e.sum 存活改变融合导致颜色 1-4 ULP 漂移）
-            let on_code = without_comments(&on);
-            assert!(!on_code.contains("bs.eval."), "light_passes 变体读了 bs.eval 字段：会破坏三家显卡颜色逐位相同");
-            assert!(on_code.contains("lp_picked_closure_eval"), "light_passes 变体缺少首弹选中瓣独立求值辅助函数");
-            assert!(!off.contains("lp_picked_closure_eval"), "没请求光路通道的内核里不应有 lp_picked_closure_eval");
-            assert!(on_code.contains("lp_picked_singular_eval"), "light_passes 变体缺少首弹奇异选中瓣独立重采辅助函数");
-            assert!(!off.contains("lp_picked_singular_eval"), "没请求光路通道的内核里不应有 lp_picked_singular_eval");
-            // 单趟合流下 film_write_sample 必须仍写出颜色缓冲
-            let write_sample = on_code.split("fn film_write_sample(").nth(1).expect("film_write_sample");
-            assert!(!write_sample.trim_start().starts_with("r: SampleResult) { return; }"), "film_write_sample 在 light_passes 下提前 return，退回两趟");
-            // film_clamp_contribution 舍入屏障必须按 sobol_index_mask == 0u 保值，不得用会改写 FLT_MAX/0.0 最低位的阈值条件
-            let clamped_code = without_comments(&kernel_wgsl(&template, &KernelVariant { sample_clamp: true, ..plain }));
-            let clamp_fn = clamped_code.split("fn film_clamp_contribution(").nth(1).expect("film_clamp_contribution").split("fn ").next().unwrap();
-            assert!(clamp_fn.contains("P.integrator.sobol_index_mask == 0u"), "film_clamp_contribution 应使用保值运行期掩码");
-            assert!(!clamp_fn.contains("3.0e38"), "film_clamp_contribution 不得使用会翻转 FLT_MAX 最低位的阈值");
         }
     }
 
@@ -3160,6 +3204,84 @@ mod tests {
         let crash = std::panic::catch_unwind(|| codegen_valid(bad)).expect_err("成员指针当实参：SPIR-V 后端现在生成得出来了");
         let said = crash.downcast_ref::<String>().cloned().unwrap_or_default();
         assert!(said.contains("is not cached"), "崩的不是预期的那一处：{said}");
+    }
+
+    /// 北冥：n2_closures 变体（MAX_CLOSURE = 6，ShadingPoint 约 1.1 KB）下，从全部入口点可达的函数均不得按值接收 ShadingPoint，
+    /// 防止 Apple Metal 按值拷贝 >1 KB 结构丢样本与 SPIR-V 局部内存溢出。
+    #[test]
+    fn n2_closures_never_passes_shading_point_by_value() {
+        use naga::Statement;
+        use std::collections::{HashSet, VecDeque};
+        fn collect_calls(block: &naga::Block, out: &mut Vec<naga::Handle<naga::Function>>) {
+            for s in block {
+                match s {
+                    Statement::Call { function, .. } => out.push(*function),
+                    Statement::Block(b) => collect_calls(b, out),
+                    Statement::If { accept, reject, .. } => {
+                        collect_calls(accept, out);
+                        collect_calls(reject, out);
+                    }
+                    Statement::Switch { cases, .. } => {
+                        for c in cases {
+                            collect_calls(&c.body, out);
+                        }
+                    }
+                    Statement::Loop { body, continuing, .. } => {
+                        collect_calls(body, out);
+                        collect_calls(continuing, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let template = kernel_template();
+        let switches = [
+            KernelSwitches::default(),
+            KernelSwitches { last_direct: true, ..Default::default() },
+            KernelSwitches { last_sun: true, ..Default::default() },
+            KernelSwitches { strict: true, cutout_lite: 2, last_direct: true, last_sun: false, light_pick: true },
+        ];
+        for hwrt in [false, true] {
+            for &k in &switches {
+                let base = KernelVariant::new(hwrt, k, F_SOURCE);
+                let mut variants = vec![
+                    base,
+                    KernelVariant { aux: true, light_passes: true, ..base },
+                ];
+                if !hwrt {
+                    variants.push(KernelVariant { merged: true, ..base });
+                    variants.push(KernelVariant { merged: true, aux: true, ..base });
+                }
+                for v in variants {
+                    let src = kernel_wgsl(&template, &v);
+                    let m = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+                    let sd_ty = m.types.iter().find(|(_, t)| t.name.as_deref() == Some("ShadingPoint")).map(|(h, _)| h).expect("ShadingPoint type");
+                    let mut seen = HashSet::new();
+                    let mut q = VecDeque::new();
+                    let mut calls = Vec::new();
+                    for ep in &m.entry_points {
+                        collect_calls(&ep.function.body, &mut calls);
+                    }
+                    for f in calls.drain(..) {
+                        if seen.insert(f) {
+                            q.push_back(f);
+                        }
+                    }
+                    while let Some(fh) = q.pop_front() {
+                        let f = &m.functions[fh];
+                        for arg in &f.arguments {
+                            assert_ne!(arg.ty, sd_ty, "n2_closures 可达函数 {:?} 仍按值接收 ShadingPoint (hwrt={hwrt}, merged={}, aux={}, lp={}, switches={k:?})", f.name, v.merged, v.aux, v.light_passes);
+                        }
+                        collect_calls(&f.body, &mut calls);
+                        for next in calls.drain(..) {
+                            if seen.insert(next) {
+                                q.push_back(next);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// 北冥：请求灯组的那条路是通的。同一个场景渲两遍，一遍不请求灯组、一遍请求 2 个（现在还没有任何贡献写进
@@ -3900,7 +4022,7 @@ mod tests {
         };
         let d = &g.device;
         let info = g.adapter.get_info();
-        let prelude = "fn lookup_table_fetch(i: i32) -> f32 { return 0.0; }\nfn table_ggx_gen_schlick_ior_s() -> i32 { return 0; }\nfn table_ggx_gen_schlick_s() -> i32 { return 0; }\n";
+        let prelude = "fn lookup_table_fetch(i: i32) -> f32 { return 0.0; }\nfn table_ggx_gen_schlick_ior_s() -> i32 { return 0; }\nfn table_ggx_gen_schlick_s() -> i32 { return 0; }\nfn table_ggx_glass_E() -> i32 { return 0; }\nfn table_ggx_glass_Eavg() -> i32 { return 0; }\nfn table_ggx_glass_inv_E() -> i32 { return 0; }\nfn table_ggx_glass_inv_Eavg() -> i32 { return 0; }\n";
         let shared = format!(
             "{prelude}\n{}\n{}\n{}\n{}\n",
             include_str!("../../shaders/microfacet.wgsl"),

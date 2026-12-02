@@ -216,9 +216,9 @@ test('S19 内建：跨帧换轴、镜像共享、求值修改器、分材质与�
     } });
 });
 
-test('S19 忽略输入：Principled 的 IOR 改离默认值时报 contract.unsupported-input', { skip: SKIP }, async (t) => {
+test('S19 忽略输入：Principled 的 Coat Weight 改离默认值时报 contract.unsupported-input', { skip: SKIP }, async (t) => {
   const filmDir = await temporary(t);
-  await writeFile(join(filmDir, 'ior.py'), `
+  await writeFile(join(filmDir, 'coat.py'), `
 import bpy
 
 
@@ -231,18 +231,18 @@ def build(ctx):
     paint = bpy.data.materials.new('paint')
     paint.use_nodes = True
     bsdf = next(n for n in paint.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
-    bsdf.inputs['IOR'].default_value = 1.8
+    bsdf.inputs['Coat Weight'].default_value = 0.5
     cube.data.materials.append(paint)
     return {'entities': [{'name': 'cube', 'class': 'part', 'objects': [cube]}]}
 `);
   const src = await startSource({ blenderBin: BLENDER, device: 'cpu', limitMs: 60000 });
   try {
-    const shot = { id: 'ior', in: 0, out: 1, source: 'blender', host: 'cycles', mode: 'build-script', entry: 'ior.py', colorRef: 'scene', seed: 7 };
+    const shot = { id: 'coat', in: 0, out: 1, source: 'blender', host: 'cycles', mode: 'build-script', entry: 'coat.py', colorRef: 'scene', seed: 7 };
     const session = await src.open({ film: 's19', output: { size: [160, 90], fps: '24/1' }, shot },
       { lock: null, tier: 'final', filmDir, workspace: filmDir });
     await assert.rejects(
-      session.exportScenePack({ frames: [0], packId: 'pack:ior@1', label: 'ior', outDir: join(filmDir, 'out') }),
-      (e) => e.code === 'contract.unsupported-input' && /paint/.test(e.message) && /IOR/.test(e.message),
+      session.exportScenePack({ frames: [0], packId: 'pack:coat@1', label: 'coat', outDir: join(filmDir, 'out') }),
+      (e) => e.code === 'contract.unsupported-input' && /paint/.test(e.message) && /Coat Weight/.test(e.message),
     );
     await session.close();
   } finally {

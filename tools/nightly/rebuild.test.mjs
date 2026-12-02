@@ -372,3 +372,39 @@ test('rebuild-8 命令行输出约定：未传 --json 时不向标准输出打�
   assert.equal(noJsonFail.stdout.trim(), '', '未传 --json 且失败时不应向 stdout 输出 JSON 报告');
   assert.match(noJsonFail.stderr, /夜间重建未通过/);
 });
+
+test('rebuild-9 参数错误不得覆写已有报告：--frames=0、--frames 0、--frames=9999、--out= 与裸 -- 均退出 2 且保留原 report.json', (t) => {
+  const outDir = makeTempDir(t);
+  const reportFile = path.join(outDir, 'report.json');
+  const sentinel = `${JSON.stringify({ ok: true, sentinel: 'keep-previous-report' }, null, 2)}\n`;
+  fs.writeFileSync(reportFile, sentinel, 'utf8');
+
+  const cases = [
+    ['--out', outDir, '--frames=0'],
+    ['--out', outDir, '--frames', '0'],
+    ['--out', outDir, '--frames=9999'],
+    ['--out', outDir, '--frames', '9999'],
+    ['--out', outDir, '--'],
+    ['--out='],
+    ['--out', '.'],
+    ['--out=.'],
+  ];
+  for (const args of cases) {
+    const r = spawnSync(process.execPath, [REBUILD_CLI, ...args, '--json'], { cwd: REPO, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(r.status, 2, `rebuild ${args.join(' ')} 应退出 2，实际 ${r.status}\nstdout:${r.stdout}\nstderr:${r.stderr}`);
+    assert.equal(fs.readFileSync(reportFile, 'utf8'), sentinel, `rebuild ${args.join(' ')} 不得覆写已有 report.json`);
+  }
+
+  // 允许带前导零的正整数 --frames 0006
+  assert.equal(parseRebuildArgs(['--frames', '0006']).frames, 6);
+  assert.equal(parseRebuildArgs(['--frames=0006']).frames, 6);
+
+  // 冻结 --json 用法错误信封带 schemaVersion: 1
+  const badJson = spawnSync(process.execPath, [REBUILD_CLI, '--frames=0', '--json'], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(badJson.status, 2);
+  const env = JSON.parse(badJson.stdout);
+  assert.equal(env.schemaVersion, 1);
+  assert.equal(env.ok, false);
+  assert.equal(env.exitCode, 2);
+  assert.equal(env.error?.code, 'usage.invalid-frames');
+});

@@ -19,6 +19,7 @@ import * as md from './markdown.mjs';
 import { readRegistry, validateRegistry, Registry } from '../../lib/routes.mjs';
 
 const SKIP_NAMES = new Set(['node_modules', '.git', 'out', '__pycache__', '.venv', '.cache', '_site', '_previews']);
+const TRANSIENT_TEST_FILM = /^(?:p06t-[a-z]+-\d+-\d+|c-e2e(?:-v)?-\d+)$/;
 const toPosix = p => p.split(path.sep).join('/');
 
 export function isSkipped(rel) {
@@ -26,6 +27,8 @@ export function isSkipped(rel) {
   if (segs.some(s => SKIP_NAMES.has(s))) return true;
   if (rel === '.claude/worktrees' || rel.startsWith('.claude/worktrees/')) return true;
   if (segs[0] === 'tests' && segs.includes('fixtures')) return true;
+  // 跳过 .gitignore 已排除的 new-film.mjs 原子暂存目录与 CI 冒烟/路径临时作品目录
+  if (segs[0] === 'films' && segs[1] && /^(?:\.new-|ci-smoke-|ci-win-)/.test(segs[1])) return true;
   return false;
 }
 
@@ -39,6 +42,15 @@ export function createContext({ root, staged = null, strict = false }) {
   const read = r => memo(`read:${r}`, () => fs.readFileSync(abs(r), 'utf8'));
   const readJson = r => memo(`json:${r}`, () => JSON.parse(read(r)));
 
+  function isUntrackedTransientTestFilm(rel) {
+    const segs = rel.split('/');
+    if (segs[0] !== 'films' || segs.length !== 2 || !TRANSIENT_TEST_FILM.test(segs[1])) return false;
+    return memo(`transient-film:${segs[1]}`, () => {
+      const r = git(['ls-files', '--', rel]);
+      return r.ok && !r.stdout.trim();
+    });
+  }
+
   function walk(start = '.', { dirs = false, files = true } = {}) {
     return memo(`walk:${start}:${dirs}:${files}`, () => {
       const out = [];
@@ -47,7 +59,7 @@ export function createContext({ root, staged = null, strict = false }) {
         try { ents = fs.readdirSync(abs(r), { withFileTypes: true }); } catch { return; }
         for (const e of ents) {
           const child = r === '.' ? e.name : `${r}/${e.name}`;
-          if (isSkipped(child)) continue;
+          if (isSkipped(child) || isUntrackedTransientTestFilm(child)) continue;
           if (e.isSymbolicLink()) continue;
           if (e.isDirectory()) { if (dirs) out.push(child); go(child); } else if (e.isFile() && files) out.push(child);
         }

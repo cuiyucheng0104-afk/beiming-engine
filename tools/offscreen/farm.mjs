@@ -18,6 +18,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { defineCommand, isMain, runCli, usageError, CliError } from '../lib/cli.mjs';
+import { tryReadFilmDocument } from '../lib/film-json.mjs';
 import { resolveWork, parseSize } from '../../engine/offscreen/cli.mjs';
 import { MASTER_CQ, MODES, ENCODER_CHOICES } from '../../engine/offscreen/encode.mjs';
 import { concatChunks } from '../../engine/render/lib/chunks.mjs';
@@ -274,8 +275,7 @@ export const command = defineCommand({
       if (seams.some(s => !Number.isInteger(s) || s < 0)) throw usageError('bad-value', `--seams 要是逗号分隔的非负整数帧号，收到「${o.seams}」`, '例如 --seams 72,144');
     } else {
       const filmJsonPath = path.join(path.dirname(file), 'film.json');
-      let filmJson = null;
-      try { filmJson = JSON.parse(fs.readFileSync(filmJsonPath, 'utf8')); } catch { /* 没有镜头表：按块长切 */ }
+      const filmJson = tryReadFilmDocument(filmJsonPath)?.value ?? null;
       seams = shotSeams(filmJson, { from, to });
       if (seams.length) ctx.log.info(`镜头切点（film.json）：${seams.join('、')}`);
     }

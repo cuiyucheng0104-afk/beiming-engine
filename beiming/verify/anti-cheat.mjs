@@ -136,6 +136,21 @@ function detectForeignBlenderFromArgv(argv) {
   return false;
 }
 
+const VALID_PROC_STATUSES = new Set(['succeeded', 'failed', 'timed-out', 'spawn-failed', 'running', 'canceled', 'cancelled', 'stopped', 'error']);
+
+function extractArgvSources(proc) {
+  const sources = [];
+  if (Array.isArray(proc.command) && proc.command.length > 0) sources.push({ field: 'command', argv: proc.command.map(String) });
+  else if (typeof proc.command === 'string' && proc.command.trim()) sources.push({ field: 'command', argv: tokenizeCommand(proc.command) });
+  if (typeof proc.file === 'string' && proc.file.trim()) {
+    const args = Array.isArray(proc.args) ? proc.args.map(String) : [];
+    sources.push({ field: 'file', argv: [proc.file, ...args] });
+  }
+  if (typeof proc.cmdline === 'string' && proc.cmdline.trim()) sources.push({ field: 'cmdline', argv: tokenizeCommand(proc.cmdline) });
+  if (typeof proc.outerFile === 'string' && proc.outerFile.trim()) sources.push({ field: 'outerFile', argv: [proc.outerFile] });
+  return sources;
+}
+
 function classifyProcess(proc, index) {
   if (!isObj(proc)) return { index, valid: false, kind: 'invalid-process-record', error: '进程记录必须是对象' };
   const argv = extractArgv(proc);
@@ -144,28 +159,105 @@ function classifyProcess(proc, index) {
   if (claimed !== null && !SOURCE_RE.test(claimed)) {
     return { index, valid: false, kind: 'invalid-process-record', argv, claimed, error: `进程记录的 renderer 字段无效：${claimed}` };
   }
+  if (proc.status !== undefined && (typeof proc.status !== 'string' || !VALID_PROC_STATUSES.has(proc.status))) {
+    return { index, valid: false, kind: 'invalid-process-record', argv, error: `进程记录的 status 字段无效：${String(proc.status)}` };
+  }
+  if (proc.code !== undefined && proc.code !== null && !Number.isSafeInteger(proc.code)) {
+    return { index, valid: false, kind: 'invalid-process-record', argv, error: '进程记录的 code 字段必须是安全整数或 null' };
+  }
+  if (proc.signal !== undefined && proc.signal !== null && typeof proc.signal !== 'string') {
+    return { index, valid: false, kind: 'invalid-process-record', argv, error: '进程记录的 signal 字段必须是字符串或 null' };
+  }
+  if (proc.timedOut !== undefined && typeof proc.timedOut !== 'boolean') {
+    return { index, valid: false, kind: 'invalid-process-record', argv, error: '进程记录的 timedOut 字段必须是布尔值' };
+  }
+  let procJobId = null;
+  if (proc.jobId !== undefined) {
+    if (typeof proc.jobId !== 'string' || !proc.jobId.trim()) {
+      return { index, valid: false, kind: 'invalid-process-record', argv, error: '进程记录的 jobId 字段必须是非空字符串' };
+    }
+    procJobId = proc.jobId.trim();
+  }
+  let procAttempt = null;
+  if (proc.attempt !== undefined) {
+    if (!Number.isSafeInteger(proc.attempt) || proc.attempt < 1) {
+      return { index, valid: false, kind: 'invalid-process-record', argv, error: '进程记录的 attempt 字段必须是正安全整数' };
+    }
+    procAttempt = proc.attempt;
+  }
+  let procInstance = null;
+  if (proc.instance !== undefined) {
+    if (typeof proc.instance !== 'string' || !proc.instance.trim()) {
+      return { index, valid: false, kind: 'invalid-process-record', argv, error: '进程记录的 instance 字段必须是非空字符串' };
+    }
+    procInstance = proc.instance.trim();
+  }
   if (!executable) {
     if (claimed !== null) {
       return { index, valid: false, kind: 'missing-process-evidence', argv, claimed, error: '进程记录仅有自报的 renderer 字段、缺少可执行文件名，不能作为渲染器证据' };
     }
     return { index, valid: false, kind: 'invalid-process-record', argv, error: '进程记录缺少可执行文件名（file/command/cmdline）' };
   }
+  const spawnFailed = proc.status === 'spawn-failed' || (typeof proc.spawnError === 'string' && proc.spawnError.length > 0);
+  if (proc.pid !== undefined) {
+    const validPid = Number.isSafeInteger(proc.pid) && proc.pid >= 1;
+    if ((!spawnFailed && !validPid) || (spawnFailed && proc.pid !== null && !validPid)) {
+      return { index, valid: false, kind: 'invalid-process-record', argv, error: '进程记录的 pid 必须是正安全整数（仅 spawn-failed 允许 null）' };
+    }
+  } else if (proc.format === 'process-audit/0.1' && !spawnFailed) {
+    return { index, valid: false, kind: 'invalid-process-record', argv, error: '进程审计记录缺少正安全整数 pid' };
+  }
+
+  const sources = extractArgvSources(proc);
+  const detectedSet = new Set();
+  for (const src of sources) {
+    const srcProven = detectRendererFromExecutable(src.argv);
+    const srcForeign = srcProven === null && detectForeignBlenderFromArgv(src.argv) ? 'blender' : null;
+    const srcDetected = srcProven ?? srcForeign;
+    if (srcDetected !== null) detectedSet.add(srcDetected);
+  }
+  const cmdSrc = sources.find((s) => s.field === 'command');
+  const fileSrc = sources.find((s) => s.field === 'file');
+  const execMismatch = Boolean(cmdSrc && fileSrc && baseNameLower(cmdSrc.argv[0]) !== baseNameLower(fileSrc.argv[0]));
+  const fieldConflict = detectedSet.size > 1 || execMismatch;
+
   const proven = detectRendererFromExecutable(argv);
   const foreignOnly = proven === null && detectForeignBlenderFromArgv(argv) ? 'blender' : null;
-  const detected = proven ?? foreignOnly;
-  const conflict = detected !== null && claimed !== null && detected !== claimed;
-  const classified = conflict ? null : proven;
+  const detected = detectedSet.size === 1 ? [...detectedSet][0] : (proven ?? foreignOnly);
+  const claimedConflict = detected !== null && claimed !== null && detected !== claimed;
+
+  const nonZeroCode = proc.code !== undefined && proc.code !== 0;
+  const hasSignal = typeof proc.signal === 'string' && proc.signal.length > 0;
+  const timedOut = proc.timedOut === true;
+  const notSucceeded = spawnFailed || (proc.status !== undefined && proc.status !== 'succeeded') || nonZeroCode || hasSignal || timedOut;
+  const statusConflict = proc.status === 'succeeded' && (nonZeroCode || hasSignal || timedOut || spawnFailed);
+
+  const conflict = claimedConflict || fieldConflict || statusConflict;
+  let conflictMessage = null;
+  if (fieldConflict) conflictMessage = `进程记录字段互相矛盾（file/outerFile/command/cmdline 指向不一致：${[...detectedSet].join(' vs ') || `${fileSrc?.argv[0]} vs ${cmdSrc?.argv[0]}`}）`;
+  else if (statusConflict) conflictMessage = `进程记录自相矛盾：status=succeeded 但退出状态异常（code=${String(proc.code)}, signal=${String(proc.signal ?? null)}, timedOut=${String(timedOut)}）`;
+  else if (claimedConflict) conflictMessage = `进程记录自相矛盾：命令行对应 ${detected}，声明却是 ${claimed}`;
+
+  const classified = conflict || notSucceeded ? null : proven;
   const foreignClassified = conflict ? null : detected;
   return {
     index,
     valid: true,
-    pid: Number.isSafeInteger(proc.pid) ? proc.pid : null,
+    pid: Number.isSafeInteger(proc.pid) && proc.pid >= 1 ? proc.pid : null,
     argv,
     detected,
     claimed,
     classified,
     foreignClassified,
     conflict,
+    conflictMessage,
+    spawnFailed,
+    notSucceeded,
+    jobId: procJobId,
+    attempt: procAttempt,
+    instance: procInstance,
+    isAuditRecord: proc.format === 'process-audit/0.1' || procJobId !== null || procAttempt !== null || procInstance !== null,
+    attemptBound: true,
     scope: {
       frame: isInt(proc.frame) ? proc.frame : null,
       frames: Array.isArray(proc.frames) ? proc.frames.filter(isInt) : null,
@@ -273,7 +365,7 @@ const FAILED_STEP_STATUSES = new Set(['failed', 'cancelled', 'canceled', 'skippe
  * 返回 true：这一帧归该进程；false：不归；null：进程既没有自带帧范围，也没有绑定到任何有效作业步骤。
  * 正向对账只认 true；异源检查把 null 当作覆盖全片（作业级进程从严）。
  */
-function processOwnsFrame(classifiedProc, frameNum, shotId, renderer, job) {
+function processOwnsFrame(classifiedProc, frameNum, shotId, renderer, job, expectedAttempt = null) {
   const s = classifiedProc.scope;
   if (s.frame !== null || (s.frames !== null && s.frames.length > 0) || (s.in !== null && s.out !== null) || s.shot !== null) {
     if (s.frame !== null && s.frame === frameNum) return true;
@@ -288,6 +380,7 @@ function processOwnsFrame(classifiedProc, frameNum, shotId, renderer, job) {
   let bound = false;
   for (const step of job.steps) {
     if (!isObj(step)) continue;
+    if (expectedAttempt !== null && Number.isSafeInteger(step.attempt) && step.attempt !== expectedAttempt) continue;
     if (typeof step.status === 'string' && FAILED_STEP_STATUSES.has(step.status.toLowerCase())) continue;
     if (Number.isSafeInteger(step.pid) && classifiedProc.pid !== null && step.pid !== classifiedProc.pid) continue;
     const sRenderer = stepRendererName(step);
@@ -315,7 +408,7 @@ export function verifyRendererProcesses(input) {
   if (!isObj(input)) {
     return freeze({ ok: false, checkedFrames: 0, counterexampleFrame: null, frames: [], failures: [{ frame: null, kind: 'bad-input', message: '核对输入必须是对象' }], warnings: [], frameCompleteness: uncheckedCompleteness });
   }
-  const { frames, processes, job, film } = input;
+  const { frames, processes, job, film, jobId, attempt, instance, requireAttemptBinding = false } = input;
   const failures = [];
   const warnings = [];
   if (!Array.isArray(frames) || frames.length === 0) {
@@ -330,11 +423,81 @@ export function verifyRendererProcesses(input) {
       failures.push({ frame: null, kind: 'invalid-job-log', message: '作业日志格式无效，仅接受 job/0.1' });
     }
   }
+  if (jobId !== undefined && (typeof jobId !== 'string' || !jobId.trim())) {
+    failures.push({ frame: null, kind: 'invalid-job-id', message: '对账参数 jobId 必须是非空字符串' });
+  }
+  if (attempt !== undefined && (!Number.isSafeInteger(attempt) || attempt < 1)) {
+    failures.push({ frame: null, kind: 'invalid-attempt', message: '对账参数 attempt 必须是正安全整数' });
+  }
+  if (instance !== undefined && (typeof instance !== 'string' || !instance.trim())) {
+    failures.push({ frame: null, kind: 'invalid-instance', message: '对账参数 instance 必须是非空字符串' });
+  }
+  if (typeof jobId === 'string' && jobId.trim() && isObj(job) && typeof job.id === 'string' && job.id !== jobId.trim()) {
+    failures.push({ frame: null, kind: 'job-id-mismatch', expected: jobId.trim(), got: job.id, message: `对账 jobId（${jobId.trim()}）与作业日志 id（${job.id}）不符` });
+  }
+  if (Number.isSafeInteger(attempt) && attempt >= 1 && isObj(job) && Number.isSafeInteger(job.attempt) && job.attempt !== attempt) {
+    failures.push({ frame: null, kind: 'attempt-mismatch', expected: attempt, got: job.attempt, message: `对账 attempt（${attempt}）与作业日志 attempt（${job.attempt}）不符` });
+  }
+  if (typeof instance === 'string' && instance.trim() && isObj(job) && typeof job.instance === 'string' && job.instance !== instance.trim()) {
+    failures.push({ frame: null, kind: 'instance-mismatch', expected: instance.trim(), got: job.instance, message: `对账 instance（${instance.trim()}）与作业日志 instance（${job.instance}）不符` });
+  }
 
   const parsedProcs = processes.map(classifyProcess);
   for (const p of parsedProcs) {
     if (!p.valid) failures.push({ frame: null, kind: p.kind ?? 'invalid-process-record', processIndex: p.index, message: p.error });
-    else if (p.conflict) failures.push({ frame: null, kind: 'process-record-conflict', processIndex: p.index, detected: p.detected, claimed: p.claimed, message: `进程记录自相矛盾：命令行对应 ${p.detected}，声明却是 ${p.claimed}` });
+    else if (p.conflict) failures.push({ frame: null, kind: 'process-record-conflict', processIndex: p.index, detected: p.detected, claimed: p.claimed, message: p.conflictMessage ?? `进程记录自相矛盾：命令行对应 ${p.detected}，声明却是 ${p.claimed}` });
+  }
+
+  const expectedJobId = typeof jobId === 'string' && jobId.trim()
+    ? jobId.trim()
+    : (isObj(job) && typeof job.id === 'string' && job.id.trim() ? job.id.trim() : null);
+  const expectedAttempt = Number.isSafeInteger(attempt) && attempt >= 1
+    ? attempt
+    : (isObj(job) && Number.isSafeInteger(job.attempt) && job.attempt >= 1 ? job.attempt : null);
+  const expectedInstance = typeof instance === 'string' && instance.trim()
+    ? instance.trim()
+    : (isObj(job) && typeof job.instance === 'string' && job.instance.trim() ? job.instance.trim() : null);
+  const strictBinding = jobId !== undefined || attempt !== undefined || instance !== undefined
+    || requireAttemptBinding === true || parsedProcs.some((p) => p.valid && p.isAuditRecord);
+  if (strictBinding) {
+    if (expectedAttempt === null) {
+      failures.push({ frame: null, kind: 'missing-attempt', message: '渲染器进程对账未显式指定 attempt，禁止省略轮次借用历史记录' });
+      for (const p of parsedProcs) if (p.valid) p.attemptBound = false;
+    }
+    if (expectedJobId === null && (requireAttemptBinding === true || parsedProcs.some((p) => p.valid && p.jobId !== null))) {
+      failures.push({ frame: null, kind: 'missing-job-id', message: '渲染器进程严格对账未显式指定 jobId，禁止省略作业标识' });
+      for (const p of parsedProcs) if (p.valid) p.attemptBound = false;
+    }
+    for (const p of parsedProcs) {
+      if (!p.valid) continue;
+      if (expectedAttempt !== null) {
+        if (p.attempt === null) {
+          p.attemptBound = false;
+          failures.push({ frame: null, kind: 'missing-process-attempt', processIndex: p.index, message: '进程审计记录缺少 attempt 绑定，不能作为当前轮次证据' });
+        } else if (p.attempt !== expectedAttempt) {
+          p.attemptBound = false;
+          failures.push({ frame: null, kind: 'process-attempt-mismatch', processIndex: p.index, expected: expectedAttempt, got: p.attempt, message: `进程记录轮次（attempt=${p.attempt}）与当前轮次（attempt=${expectedAttempt}）不符，禁止跨轮借用` });
+        }
+      }
+      if (expectedJobId !== null) {
+        if (p.jobId === null) {
+          p.attemptBound = false;
+          failures.push({ frame: null, kind: 'missing-process-job-id', processIndex: p.index, message: '进程审计记录缺少 jobId 绑定' });
+        } else if (p.jobId !== expectedJobId) {
+          p.attemptBound = false;
+          failures.push({ frame: null, kind: 'process-job-mismatch', processIndex: p.index, expected: expectedJobId, got: p.jobId, message: `进程记录作业标识（${p.jobId}）与当前作业（${expectedJobId}）不符` });
+        }
+      }
+      if (expectedInstance !== null) {
+        if (p.instance === null) {
+          p.attemptBound = false;
+          failures.push({ frame: null, kind: 'missing-process-instance', processIndex: p.index, expected: expectedInstance, message: `进程审计记录缺少 instance 绑定（期望 ${expectedInstance}）` });
+        } else if (p.instance !== expectedInstance) {
+          p.attemptBound = false;
+          failures.push({ frame: null, kind: 'process-instance-mismatch', processIndex: p.index, expected: expectedInstance, got: p.instance, message: `进程记录作业实例（${p.instance}）与当前实例（${expectedInstance}）不符` });
+        }
+      }
+    }
   }
 
   const seenFrames = new Set();
@@ -401,7 +564,7 @@ export function verifyRendererProcesses(input) {
     }
 
     const covering = parsedProcs.filter((p) => p.valid && p.foreignClassified !== null
-      && processOwnsFrame(p, frameNum, shotId, p.foreignClassified, job) !== false);
+      && processOwnsFrame(p, frameNum, shotId, p.foreignClassified, job, expectedAttempt) !== false);
     for (const p of covering) accountedProcs.add(p.index);
     const foreign = covering.filter((p) => p.foreignClassified !== renderer);
     if (foreign.length > 0) {
@@ -413,7 +576,8 @@ export function verifyRendererProcesses(input) {
         message: `第 ${frameNum} 帧声明渲染器为 ${renderer}，但日志显示启动了 ${foreign.map((p) => p.foreignClassified).join('、')}`,
       });
     }
-    const matching = parsedProcs.filter((p) => p.valid && p.classified === renderer && processOwnsFrame(p, frameNum, shotId, renderer, job) === true);
+    const matching = parsedProcs.filter((p) => p.valid && p.attemptBound !== false && p.classified === renderer
+      && processOwnsFrame(p, frameNum, shotId, renderer, job, expectedAttempt) === true);
     if (matching.length === 0) {
       frameFailures.push({
         frame: frameNum,
@@ -1210,6 +1374,10 @@ export function runAntiCheatChecks(input) {
     processes: input.processes,
     job: input.job,
     film: input.film,
+    jobId: input.jobId,
+    attempt: input.attempt,
+    instance: input.instance,
+    requireAttemptBinding: input.requireAttemptBinding,
     expectedFrames: input.expectedFrames,
     expectedFrameCount: input.expectedFrameCount,
     frameCount: input.frameCount,

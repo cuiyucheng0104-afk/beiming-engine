@@ -11,20 +11,29 @@ import { chromeArgs, chromeExecutable } from '../../../../engine/render/lib/gpu.
 import { missing } from './cycles/build.mjs';
 import { FILTER_TABLES, FILTER_TABLE_SIZE, size } from './registry.mjs';
 
-/** 广义 Schlick 的两张表（各 4096 个数，接在一起）：内核放在表缓冲里，这里照样绑成存储缓冲 lut（第 2 个绑定）。
- *  数据与内核读的是同一份文件（../shaders/ggx_gen_schlick.tables；内核一侧 path/src/lib.rs 的 ggx_gen_schlick_tables） */
-export const LUT = Float32Array.from(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'shaders', 'ggx_gen_schlick.tables'), 'utf8')
-  .split('\n').filter(l => !l.trimStart().startsWith('//')).flatMap(l => l.split(',')).map(s => s.trim()).filter(Boolean).map(s => Number(s.replace(/f$/, ''))));
-if (LUT.length !== 8192 || LUT.some(Number.isNaN)) throw new Error('ggx_gen_schlick.tables 应有 8192 个数');
+/** 广义 Schlick 的两张表（各 4096 个数，接在一起）与玻璃的四张能量补偿表（E 4096 + Eavg 256 + inv_E 4096 + inv_Eavg 256 = 8704 个数）：
+ *  内核放在表缓冲里，这里照样绑成存储缓冲 lut（第 2 个绑定）。数据与内核读的是同一份文件（../shaders/ggx_gen_schlick.tables、
+ *  ../shaders/ggx_glass.tables；内核一侧 path/src/lib.rs 的 ggx_gen_schlick_tables、ggx_glass_tables） */
+const loadTables = (name, want) => {
+  const a = Float32Array.from(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'shaders', name), 'utf8')
+    .split('\n').filter(l => !l.trimStart().startsWith('//')).flatMap(l => l.split(',')).map(s => s.trim()).filter(Boolean).map(s => Number(s.replace(/f$/, ''))));
+  if (a.length !== want || a.some(Number.isNaN)) throw new Error(`${name} 应有 ${want} 个数`);
+  return a;
+};
+export const LUT = Float32Array.from([...loadTables('ggx_gen_schlick.tables', 8192), ...loadTables('ggx_glass.tables', 8704)]);
 
-/** 移植的查表函数要的三个函数（../shaders/util.wgsl 的 lookup_table_read_buf 上面的说明），与内核 path/shaders/pathtrace.wgsl
- *  的同名函数对应：内核从整个表缓冲里取数、偏移是表的首地址，这里 lut 先放这两张表。
- *  imaging.wgsl 要的 filter_table_value(i) 也从 lut 读，像素滤波表接在这两张后面（runGpu 的 filterTables）；内核一侧在
+/** 移植的查表函数要的偏移函数（../shaders/util.wgsl 的 lookup_table_read_buf 上面的说明），与内核 path/shaders/pathtrace.wgsl
+ *  的同名函数对应：内核从整个表缓冲里取数、偏移是表的首地址，这里 lut 先放广义 Schlick 两张表再放玻璃四张表。
+ *  imaging.wgsl 要的 filter_table_value(i) 也从 lut 读，像素滤波表接在后面（runGpu 的 filterTables）；内核一侧在
  *  path/shaders/film.wgsl。不写成常数数组：几千个数的常数数组按运行时下标取，英伟达上编译与运行都慢到卡住（STRUCTURES.md 第 49 行的规矩） */
 export const LUT_PRELUDE = `@group(0) @binding(2) var<storage, read> lut: array<f32>;
 fn lookup_table_fetch(i: i32) -> f32 { return lut[i]; }
 fn table_ggx_gen_schlick_ior_s() -> i32 { return 0; }
 fn table_ggx_gen_schlick_s() -> i32 { return 4096; }
+fn table_ggx_glass_E() -> i32 { return 8192; }
+fn table_ggx_glass_Eavg() -> i32 { return 12288; }
+fn table_ggx_glass_inv_E() -> i32 { return 12544; }
+fn table_ggx_glass_inv_Eavg() -> i32 { return 16640; }
 fn filter_table_value(i: i32) -> f32 { return lut[${LUT.length} + i]; }`;
 
 /** 生成计算着色器：每个线程算一组，输入按 f32 紧凑排列（不用 vec3 存储，免得按 16 字节对齐）。source 是拼好的 WGSL 模块 */

@@ -235,6 +235,6 @@ test('照 Cycles 取值的常数：与 Cycles 头文件里的同名枚举逐个�
   const names = ours.map(o => `${o[0]} ${o[1]}`);
   for (const n of ['shaders/integrator.wgsl PATH_RAY_MIS_SKIP', 'shaders/integrator.wgsl PATH_RAY_VISIBILITY_CAMERA', 'shaders/integrator.wgsl PRNG_BOUNCE_NUM', 'src/sample.rs PRNG_BOUNCE_NUM',
     'shaders/sample.wgsl PRNG_FILTER', 'shaders/sample.wgsl PRNG_SURFACE_BSDF', 'shaders/shader.wgsl FRESNEL_F82_TINT', 'shaders/shader.wgsl SD_BACKFACING', 'shaders/pathtrace.wgsl SD_OBJECT_NEGATIVE_SCALE',
-    'shaders/closure.wgsl LABEL_TRANSMIT', '../shaders/util.wgsl LABEL_DIFFUSE', '../shaders/util.wgsl LABEL_SINGULAR']) assert.ok(names.includes(n), n);
+    '../shaders/util.wgsl LABEL_TRANSMIT', '../shaders/util.wgsl LABEL_TRANSPARENT', '../shaders/util.wgsl LABEL_DIFFUSE', '../shaders/util.wgsl LABEL_SINGULAR']) assert.ok(names.includes(n), n);
   t.diagnostic(`比了 ${ours.length} 个常数`);
 });

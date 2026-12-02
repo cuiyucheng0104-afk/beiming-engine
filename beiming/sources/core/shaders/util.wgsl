@@ -690,3 +690,12 @@ fn principled_anisotropy(roughness: f32, anisotropic: f32, anisotropic_rotation:
   }
   return PrincipledAniso(saturate(alpha_x), saturate(alpha_y), tangent);
 }
+
+// kernel/types.h（ClosureLabel）：透射与透明采样标签（LABEL_TRANSMIT 原在 path/shaders/closure.wgsl，挪来这里供微表面透射与薄壁闭包共用）
+const LABEL_TRANSMIT: i32 = 1;
+const LABEL_TRANSPARENT: i32 = 32;
+
+// util/math_float3.h:639-642: power(float3, float)。WGSL 的 pow(0, e) 在部分驱动上未定义，v <= 0 分量置 0（与 Cycles 实参 e >= 1 时一致）
+fn power_vec3(v: vec3f, e: f32) -> vec3f {
+  return select(vec3f(0.0), pow(max(v, vec3f(1e-30)), vec3f(e)), v > vec3f(0.0));
+}

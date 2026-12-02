@@ -160,3 +160,10 @@ const w = welchGate(coreSeeds, cyclesSeeds);                                // �
 - 同一个 PR 改 `tools/check-all.mjs` 或 CI 配置，可以把这一步摘掉或换掉，这里拦不住，靠评审。
 - 强推到 main 之后，推之前的提交可能取不到，这一步判退出码 3。
 - 回归集里的项要显卡，托管 CI 上跑不了：合并门只管「只许涨」，各项本身在两台机器上跑。
+
+## 防作弊核查与宿主独占进程审计
+
+- **渲染器进程对账（`verifyRendererProcesses`）**：逐帧核对元数据 `source.renderer` 与实际启动过的渲染器可执行文件或入口脚本，不采信自报字段或命令行标志；当输入或进程记录携带 `jobId` / `attempt` 或开启 `requireAttemptBinding` 时，强制要求显式正整数 `attempt` 并逐条比对 `(jobId, attempt)`，禁止省略轮次或跨轮借用上一轮历史记录；拉起失败（`spawn-failed`）记录不计作正向渲染证据，但若试图拉起异源渲染器仍直接判红。
+- **参考图隔离（`verifyReferenceIsolation`）**：扫描提交目录、产物、逐帧元数据与作业日志，拦截参考包路径、标识、内容 SHA-256 及指向提交根目录外的符号链接。
+- **正式验收接入**：`beiming/bench/runner.mjs` 的 `runExamQuestion`（及 `evaluateRunAntiCheat`）、`beiming/bench/exam.mjs` 与 `beiming/bench/suite.mjs` 在判分流程中直接执行 `runAntiCheatChecks`；凡防作弊未通过（如单帧实际由 Blender 渲染而元数据伪造声明 `core`，或产物/日志泄露参考包路径或哈希），直接判 `status: 'fail'`、`pass: false`、`score: 0`，并在结果与报告中仅保留脱敏摘要。
+- **宿主独占进程审计（`beiming/jobs/`）**：进程审计账本（`process-audit/0.1`）独立于队列成本账本，落在沙箱工作区之外的宿主独占目录，逐级检查符号链接并配合 `O_NOFOLLOW` 拒绝软链穿透；同一 `(jobId, attempt)` 下多步沙箱/看门狗进程证据由执行器统一汇总并随终态落盘，绝不提前写入零成本行占坑；看门狗与沙箱在 `ENOSPC` 等写盘故障时于独立 `finally` 释放租约并保留原结果，返回可重试的审计写入状态，拉起失败同样入账。

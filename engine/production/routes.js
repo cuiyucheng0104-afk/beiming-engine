@@ -1,23 +1,45 @@
-// 北冥引擎 · 路线注册表的读取（film.js 与 project.js 共用）。
+// 北冥引擎 · 路线注册表的消费适配层（film.js 与 project.js 共用）。
 // 规范值是注册表 id：a（北冥风格路线 · WebGL 三渲二）、b（北冥原生 · BNE）、c（北冥代码动画风格 · 86 式）、d（北冥光追 · 物理路径追踪），见决策 D01、D04、D13。
-// routes/routes.json（P02 维护）存在时以它为准；不存在时用下面的内置四条。旧值 beiming / raea 与目录名 a-webgl / b-native / c-style / d-pathtrace / pathtrace 都是别名。
+// 纯 JSON 读取、renderer 字段归一化与别名映射统一收口在 tools/lib/routes.mjs；仅当注册表文件不存在时退回内置四条。
 //
-//   BUILTIN_ROUTES                       内置注册表（与 D01、D04、D13 一致）
-//   loadRouteRegistry(root?)             → { routes: [{ id, slug, brand, legacyId, backends, manual, renderer }], source, aliases: Map }
-//   builtinRegistry()                    只用内置四条（注册表文件坏了时的退路，或测试用）
+//   BUILTIN_ROUTES                       内置退路表（与 D01、D04、D13 一致）
+//   loadRouteRegistry(root?)             → { routes: [{ id, slug, brand, legacyId, backend, backends, manual, defaultRenderer, renderer, renderers }], source, aliases: Map }
+//   builtinRegistry()                    只用内置四条（注册表文件缺失或损坏时的退路，或测试用）
 //   resolveRoute(value, registry?)       任意写法 → { id, alias: 是否写成了别名, route } | null（大小写不敏感）
 //   routeIds(registry?)                  ['a', 'b', 'c', 'd']
 //   BACKEND_ALIASES                      后端别名：raea → native（ProjectSpec v1 的旧写法）
 // 注册表文件读不出或结构不对时抛 RouteRegistryError（exitCode 1：仓库自带的文件坏了，不是用户输入的问题）。
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { REPO_ROOT, readJsonFile } from './io.js';
+import { REPO_ROOT } from './io.js';
+
+const SHARED_ROUTES_URL = new URL('../../tools/lib/routes.mjs', import.meta.url);
+const sharedRoutes = existsSync(SHARED_ROUTES_URL) ? await import(SHARED_ROUTES_URL.href) : null;
 
 export const BUILTIN_ROUTES = Object.freeze([
-  Object.freeze({ id: 'a', slug: 'a-webgl', brand: '北冥风格路线 · WebGL 三渲二', legacyId: 'beiming', backends: Object.freeze(['three', 'webgpu']), manual: 'routes/a-webgl/README.md', renderer: 'page' }),
-  Object.freeze({ id: 'b', slug: 'b-native', brand: '北冥原生 · BNE', legacyId: 'raea', backends: Object.freeze(['native']), manual: 'routes/b-native/README.md', renderer: 'native' }),
-  Object.freeze({ id: 'c', slug: 'c-style', brand: '北冥代码动画风格 · 86 式', legacyId: null, backends: Object.freeze(['canvas', 'svg', 'dom', 'three', 'webgl', 'webgpu']), manual: 'routes/c-style/README.md', renderer: 'page' }),
-  Object.freeze({ id: 'd', slug: 'd-pathtrace', brand: '北冥光追 · 物理路径追踪', legacyId: null, backends: Object.freeze(['pathtrace']), manual: 'routes/d-pathtrace/README.md', renderer: 'pathtrace', aliases: Object.freeze(['d-pathtrace', 'pathtrace']) }),
+  Object.freeze({
+    id: 'a', slug: 'a-webgl', brand: '北冥风格路线 · WebGL 三渲二', legacyId: 'beiming',
+    backend: 'three', backends: Object.freeze(['three', 'webgpu']),
+    defaultRenderer: 'page', renderer: 'page', renderers: Object.freeze(['page', 'offscreen']),
+    manual: 'routes/a-webgl/README.md', aliases: Object.freeze(['a-webgl', 'beiming']),
+  }),
+  Object.freeze({
+    id: 'b', slug: 'b-native', brand: '北冥原生 · BNE', legacyId: 'raea',
+    backend: 'native', backends: Object.freeze(['native']),
+    defaultRenderer: 'native', renderer: 'native', renderers: Object.freeze(['native', 'page']),
+    manual: 'routes/b-native/README.md', aliases: Object.freeze(['b-native', 'raea']),
+  }),
+  Object.freeze({
+    id: 'c', slug: 'c-style', brand: '北冥代码动画风格 · 86 式', legacyId: null,
+    backend: 'canvas', backends: Object.freeze(['canvas', 'svg', 'dom', 'three', 'webgl', 'webgpu']),
+    defaultRenderer: 'page', renderer: 'page', renderers: Object.freeze(['page', 'offscreen']),
+    manual: 'routes/c-style/README.md', aliases: Object.freeze(['c-style']),
+  }),
+  Object.freeze({
+    id: 'd', slug: 'd-pathtrace', brand: '北冥光追 · 物理路径追踪', legacyId: null,
+    backend: 'pathtrace', backends: Object.freeze(['pathtrace']),
+    defaultRenderer: 'pathtrace', renderer: 'pathtrace', renderers: Object.freeze(['pathtrace']),
+    manual: 'routes/d-pathtrace/README.md', aliases: Object.freeze(['d-pathtrace', 'pathtrace']),
+  }),
 ]);
 
 /** 后端的旧写法：ProjectSpec v1 把原生执行写成 raea。 */
@@ -29,41 +51,56 @@ export class RouteRegistryError extends Error {
     this.name = 'RouteRegistryError';
     this.code = 'routes-invalid';
     this.exitCode = 1;
-    this.hint = 'routes/routes.json 由治理骨架维护：从版本库恢复，或按 { "routes": [{ "id": "a", … }] } 修好';
+    this.hint = '路线注册表由治理骨架维护：从版本库恢复，或按 { "routes": [{ "id": "a", … }] } 修好';
   }
 }
 
 const isStr = v => typeof v === 'string' && v.trim().length > 0;
 
-function withAliases(routes, source) {
+function fallbackAliases(routes) {
   const aliases = new Map();
-  // 注册表的 aliases 数组（P02：a-webgl / beiming、b-native / raea……）与 id、目录名、旧路线名都认
-  for (const r of routes) for (const a of [r.id, r.slug, r.legacyId, ...(Array.isArray(r.aliases) ? r.aliases : [])].filter(isStr)) aliases.set(String(a).toLowerCase(), r.id);
+  for (const r of routes) {
+    for (const a of [r.id, r.slug, r.legacyId, ...(Array.isArray(r.aliases) ? r.aliases : [])].filter(isStr)) {
+      aliases.set(String(a).toLowerCase(), r.id);
+    }
+  }
+  return aliases;
+}
+
+function buildRegistryView(routes, source) {
+  const aliases = sharedRoutes ? sharedRoutes.buildRouteAliases(routes) : fallbackAliases(routes);
   return { routes, source, aliases };
 }
 
 export function builtinRegistry() {
-  return withAliases(BUILTIN_ROUTES.map(r => ({ ...r, backends: [...r.backends] })), 'builtin');
+  const routes = BUILTIN_ROUTES.map(r => (sharedRoutes
+    ? sharedRoutes.normalizeRouteEntry(r)
+    : { ...r, backends: [...r.backends], renderers: [...r.renderers], aliases: [...r.aliases] }));
+  return buildRegistryView(routes, 'builtin');
 }
 
 export function loadRouteRegistry(root = REPO_ROOT) {
-  const file = join(root, 'routes', 'routes.json');
-  if (!existsSync(file)) return builtinRegistry();
-  const r = readJsonFile(file);
-  const list = r.ok ? (Array.isArray(r.value) ? r.value : r.value?.routes) : null;
+  if (!sharedRoutes) return builtinRegistry();
+  const res = sharedRoutes.readRegistry(root);
+  if (res.code === 'not-found') return builtinRegistry();
+  if (res.error) throw new RouteRegistryError(`路线注册表不合格：${res.error}`);
+  const list = Array.isArray(res.raw) ? res.raw : res.raw?.routes;
   if (!Array.isArray(list) || !list.length || !list.every(x => isStr(x?.id))) {
-    throw new RouteRegistryError(`路线注册表 routes/routes.json 不合格：${r.ok ? '需要 routes 数组，每项有 id' : r.message}`);
+    throw new RouteRegistryError('路线注册表不合格：需要 routes 数组，每项有 id');
   }
   const routes = list.map(x => {
-    const b = BUILTIN_ROUTES.find(y => y.id === x.id);
-    // 注册表没写 backends 时沿用内置值；renderer 以内置为准（注册表里 renderer 是数组，含义不同）
-    return { ...(b ?? {}), ...x, backends: Array.isArray(x.backends) ? [...x.backends] : (b ? [...b.backends] : null), renderer: b?.renderer ?? null };
+    const fallback = BUILTIN_ROUTES.find(y => y.id === x.id) ?? null;
+    return sharedRoutes.normalizeRouteEntry(x, fallback);
   });
-  return withAliases(routes, 'routes/routes.json');
+  return buildRegistryView(routes, sharedRoutes.REGISTRY_PATH);
 }
 
 export function resolveRoute(value, registry = loadRouteRegistry()) {
   if (typeof value !== 'string') return null;
+  if (sharedRoutes) {
+    const hit = sharedRoutes.resolveRouteToken(value, registry.routes, registry.aliases);
+    return hit ? { id: hit.id, alias: hit.alias, route: hit.route } : null;
+  }
   const id = registry.aliases.get(value.trim().toLowerCase());
   return id ? { id, alias: id !== value, route: registry.routes.find(r => r.id === id) } : null;
 }
