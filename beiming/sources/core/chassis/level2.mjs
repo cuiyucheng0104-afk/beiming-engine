@@ -15,7 +15,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { createInterface } from 'node:readline';
 import { URL } from 'node:url';
-import { CliError, defineCommand, isMain, runCli } from '../../../../tools/lib/cli.mjs';
+import { CliError, defineCommand, isMain, runCli } from '../../../kernel/cli.mjs';
 import { polygonIrradiance } from '../fncheck/checks.mjs';
 import { COMMIT, OUT, PRESETS, UPSTREAM, buildRenderer, ensureNodeModules, ensureUpstream, missing, upstreamNodeArgs } from './build.mjs';
 
