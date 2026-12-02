@@ -1065,24 +1065,30 @@ test('S15-R4 pageDriver 启动浏览器关闭 Playwright 信号接管，子进�
 });
 
 test('S15-R5 legacy-page 公开 open() 转发 signal，页面初始化等待 READY 期间中止即关闭浏览器与静态服务', { timeout: 60000 }, async (t) => {
+  const http = await import('node:http');
+  const net = await import('node:net');
+  const isPortOpen = (port) => new Promise((resolve) => {
+    const sock = net.connect(port, '127.0.0.1', () => { sock.destroy(); resolve(true); });
+    sock.on('error', () => resolve(false));
+  });
   await withTmp(async (ws) => {
-    // 造一个永远不置 window.READY 的测试页，在仓库内临时挂载或用 driver 注入验证公开入口转发 signal
+    // 1) 事件驱动：等 fakeDriver.open 确认进入后再立即中止（不依赖固定定时器）
     let capturedSignal = null;
+    const ac1 = new AbortController();
     const fakeDriver = {
       async open({ signal }) {
         capturedSignal = signal;
+        queueMicrotask(() => ac1.abort(Object.assign(new Error('aborted-open'), { code: 'signal.sigterm' })));
         return new Promise((_, reject) => {
           signal.addEventListener('abort', () => reject(signal.reason), { once: true });
         });
       },
     };
-    const ac1 = new AbortController();
     const p1 = legacyPage.open(shotInput(), { lock: null, tier: 'final', workspace: ws, filmDir: path.join(REPO, 'tests/golden/fixtures/pure') }, { driver: fakeDriver, signal: ac1.signal });
-    setTimeout(() => ac1.abort(Object.assign(new Error('aborted-open'), { code: 'signal.sigterm' })), 40);
     await assert.rejects(() => p1, (e) => e?.code === 'signal.sigterm');
     assert.equal(capturedSignal, ac1.signal, '公开 open() 必须把 signal 转发给 driver.open');
 
-    // 真实浏览器路径：打开卡在 window.READY 之前的临时页面（放在 tests/golden/fixtures 下？不污染仓库，改用预先中止与正常启动中止）
+    // 2) 预先中止路径：绝不泄漏活跃会话
     const ac2 = new AbortController();
     ac2.abort(Object.assign(new Error('pre-aborted'), { code: 'signal.sigint' }));
     await assert.rejects(
@@ -1091,12 +1097,31 @@ test('S15-R5 legacy-page 公开 open() 转发 signal，页面初始化等待 REA
     );
     assert.equal(legacyPage.browserSessions(), 0, '中止后不得泄漏活跃浏览器会话计数');
 
-    // 真实浏览器页面初始化（goto / READY / GPU probe）途中触发中止：通过 intercept browser.newPage 延迟并触发 signal
+    // 3) 真实浏览器页面初始化（goto / READY / GPU probe）途中触发中止：分别记录静态 HTTP 服务端口、WS 端口与真实浏览器 PID
     const { chromium } = await import('playwright-core');
+    const origListen = http.Server.prototype.listen;
     const origConnect = chromium.connect;
+    const origLaunchServer = chromium.launchServer;
+    const listeningServers = [];
+    const serverPorts = new Map();
     let realPid = null;
+    let realWsPort = null;
     let connectCalled = false;
     const ac3 = new AbortController();
+    http.Server.prototype.listen = function spiedListen(...args) {
+      listeningServers.push(this);
+      this.once('listening', () => {
+        const addr = this.address?.();
+        if (addr && typeof addr === 'object' && addr.port) serverPorts.set(this, addr.port);
+      });
+      return origListen.apply(this, args);
+    };
+    chromium.launchServer = async (...args) => {
+      const s = await origLaunchServer.apply(chromium, args);
+      realPid = s.process()?.pid ?? null;
+      realWsPort = Number(new URL(s.wsEndpoint()).port);
+      return s;
+    };
     chromium.connect = async (...args) => {
       connectCalled = true;
       const b = await origConnect.apply(chromium, args);
@@ -1112,15 +1137,13 @@ test('S15-R5 legacy-page 公开 open() 转发 signal，页面初始化等待 REA
       };
       return b;
     };
-    const origLaunchServer = chromium.launchServer;
-    chromium.launchServer = async (...args) => {
-      const s = await origLaunchServer.apply(chromium, args);
-      realPid = s.process()?.pid ?? null;
-      return s;
-    };
     t.after(() => {
+      http.Server.prototype.listen = origListen;
       chromium.connect = origConnect;
       chromium.launchServer = origLaunchServer;
+      for (const s of listeningServers) {
+        if (s?.listening) { s.close(); s.closeAllConnections?.(); }
+      }
     });
     try {
       await legacyPage.open(
@@ -1135,13 +1158,20 @@ test('S15-R5 legacy-page 公开 open() 转发 signal，页面初始化等待 REA
     }
     assert.equal(connectCalled, true);
     assert.equal(legacyPage.browserSessions(), 0, '页面初始化中止后必须清零活跃会话并关闭静态服务');
-    if (realPid) {
-      const until = performance.now() + 5000;
-      while (performance.now() < until) {
-        try { process.kill(realPid, 0); } catch (e) { if (e?.code !== 'EPERM') break; }
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      assert.throws(() => process.kill(realPid, 0), /ESRCH/, `初始化中止后不得残留浏览器进程 (${realPid})`);
+    assert.ok(Number.isSafeInteger(realPid) && realPid > 1, '必须记录真实浏览器 PID');
+    assert.ok(Number.isSafeInteger(realWsPort) && realWsPort > 0, '必须记录 Playwright WS 端口');
+    const staticServer = listeningServers.find((s) => serverPorts.has(s) && serverPorts.get(s) !== realWsPort);
+    assert.ok(staticServer, '必须捕获独立于 Playwright WS 的本地静态服务');
+    const staticPort = serverPorts.get(staticServer);
+    assert.notEqual(staticPort, realWsPort, '本地静态服务端口必须区别于 Playwright WS 端口');
+    assert.equal(staticServer.listening, false, '初始化中止后本地静态服务必须关闭');
+    assert.equal(await isPortOpen(staticPort), false, `初始化中止后本地静态服务端口必须关闭 (${staticPort})`);
+    assert.equal(await isPortOpen(realWsPort), false, `初始化中止后 WS 端口必须关闭 (${realWsPort})`);
+    const until = performance.now() + 5000;
+    while (performance.now() < until) {
+      try { process.kill(realPid, 0); } catch (e) { if (e?.code !== 'EPERM') break; }
+      await new Promise((r) => setTimeout(r, 25));
     }
+    assert.throws(() => process.kill(realPid, 0), /ESRCH/, `初始化中止后不得残留浏览器进程 (${realPid})`);
   });
 });

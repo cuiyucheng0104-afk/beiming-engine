@@ -209,23 +209,35 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
       try { onUsageCheckpoint(usageSummary()); } catch {}
     }
   };
-  const recordLedgerWriteGap = (id, { step = 'review', frames = 0, gpuSeconds = 0 } = {}) => {
+  const recordLedgerWriteGap = (id, { step = 'review', reviewId = null, frames = 0, gpuSeconds = 0 } = {}) => {
     const roundedGpu = r3(gpuSeconds) ?? 0;
     const verifiedFrames = Number.isSafeInteger(frames) && frames >= 0 ? frames : 0;
-    // 若刚才为同片审片已推过 final 记录，将其降级为 gap；否则补记一条 gap，绝不丢失已测用量或误报完整
-    const prev = [...sessionUsage].reverse().find((r) => r.film === id && r.step === step && r.status === 'final' && r.renderedFrames === verifiedFrames && r.gpuSeconds === roundedGpu);
+    // 优先按审片请求标识定位原记录（同时覆盖 final 与已存在的 gap 记录），保留帧源与落盘错误且共用一份已核实用量，绝不重复计入 partialCost
+    const prev = reviewId
+      ? [...sessionUsage].reverse().find((r) => r.reviewId === reviewId)
+      : [...sessionUsage].reverse().find((r) => r.film === id && r.step === step && (
+        (r.status === 'final' && r.renderedFrames === verifiedFrames && r.gpuSeconds === roundedGpu)
+        || (r.status === 'gap' && r.verified?.renderedFrames === verifiedFrames && r.verified?.gpuSeconds === roundedGpu)
+      ));
     if (prev) {
+      const priorGaps = Array.isArray(prev.gaps)
+        ? [...prev.gaps]
+        : (prev.gap ? [prev.gap] : []);
+      if (!priorGaps.includes('ledger-write-failed')) priorGaps.push('ledger-write-failed');
       prev.status = 'gap';
       delete prev.gpuSeconds;
       delete prev.renderedFrames;
-      prev.gap = 'ledger-write-failed';
-      prev.verified = { gpuSeconds: roundedGpu, renderedFrames: verifiedFrames };
+      prev.gaps = priorGaps;
+      prev.gap = priorGaps.join('+');
+      prev.verified = prev.verified ?? { gpuSeconds: roundedGpu, renderedFrames: verifiedFrames };
     } else {
       sessionUsage.push({
+        ...(reviewId ? { reviewId } : {}),
         film: id,
         step,
         status: 'gap',
         gap: 'ledger-write-failed',
+        gaps: ['ledger-write-failed'],
         verified: { gpuSeconds: roundedGpu, renderedFrames: verifiedFrames },
       });
     }
@@ -584,10 +596,11 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
     const { film, lock, snapshot, dir, pool, signal, lutPath, viewChain, acc, id, rev } = cx;
     const { records, gpuSeconds, versions, ...cache } = await renderPlan({ film, lock, filmDir: snapshot.dir, tier, plan: shotsOf(film, plan), outDir: join(dir, sub), pool, signal, lutPath, viewChain,
       cache: shotCache(id),
-      onFrame(seconds) { acc.gpuSeconds += seconds; acc.frames++; },
+      onFrame(seconds) { acc.gpuSeconds += seconds; acc.frames++; emitCheckpoint(); },
       onInFlightGpu(seconds, info) {
         if (Number.isFinite(seconds) && seconds > 0) acc.gpuSeconds += seconds;
         if (info?.unmetered) acc.costGap ??= info.unmetered;
+        emitCheckpoint();
       },
     });
     acc.cachedFrames += cache.cachedFrames;
@@ -639,10 +652,11 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
         // 只给 cache：每个镜头都真跑、不读也不记过门记录；没过的镜头（纯函数门或包围盒）把缓存里终渲档和这一档这一版的帧和记录作废
         const res = await layerL2({
           film, lock, filmDir: snapshot.dir, shots: gateShots, records, pool, scratch: join(intermediateDir, 'l2'), signal,
-          onGpu(seconds) { acc.gpuSeconds += seconds; },
+          onGpu(seconds) { acc.gpuSeconds += seconds; emitCheckpoint(); },
           onInFlightGpu(seconds, info) {
             if (Number.isFinite(seconds) && seconds > 0) acc.gpuSeconds += seconds;
             if (info?.unmetered) acc.costGap ??= info.unmetered;
+            emitCheckpoint();
           },
           cache: shotCache(id), tier,
         });
@@ -693,10 +707,11 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
       const l2 = await step('l2', async () => {
         const res = await layerL2({
           film, lock, filmDir: snapshot.dir, shots: film.shots, records, pool, scratch: join(intermediateDir, 'l2'), signal,
-          onGpu(seconds) { acc.gpuSeconds += seconds; },
+          onGpu(seconds) { acc.gpuSeconds += seconds; emitCheckpoint(); },
           onInFlightGpu(seconds, info) {
             if (Number.isFinite(seconds) && seconds > 0) acc.gpuSeconds += seconds;
             if (info?.unmetered) acc.costGap ??= info.unmetered;
+            emitCheckpoint();
           },
           cache: shotCache(id), versions,
         });
@@ -1239,7 +1254,7 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
     if (inflight) {
       try {
         const shared = await inflight;
-        return { images: shared.images, frames: 0, gpuSeconds: 0, usageComplete: true, costGap: null };
+        return { reviewId: null, images: shared.images, frames: 0, gpuSeconds: 0, usageComplete: true, costGap: null };
       } catch (e) {
         // 搭便车方返回私有错误副本，绝不与发起方共享错误实例或 err.ledgerCost（防止并发审片重复计费）
         throw e instanceof ApiError
@@ -1251,6 +1266,7 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
       }
     }
     assertNotClosing();
+    const reviewId = randomUUID();
     let renderedFrames = 0;
     let gpuSeconds = 0;
     let costGap = null;
@@ -1263,7 +1279,7 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
     };
     const task = (async () => {
       const targetFrames = reviewKeyframeNumbers(film);
-      if (!targetFrames.length) return { images: [], frames: 0, gpuSeconds: 0, usageComplete: true, costGap: null };
+      if (!targetFrames.length) return { reviewId: null, images: [], frames: 0, gpuSeconds: 0, usageComplete: true, costGap: null };
       const targetSize = film?.output?.size;
       const keyframeByFrame = new Map();
       const finalIdx = framesOf(id, 'final');
@@ -1336,10 +1352,12 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
               onFrame(seconds) {
                 renderedFrames++;
                 gpuSeconds += seconds;
+                emitCheckpoint();
               },
               onInFlightGpu(seconds, info) {
                 if (Number.isFinite(seconds) && seconds > 0) gpuSeconds += seconds;
                 if (info?.unmetered) costGap ??= info.unmetered;
+                emitCheckpoint();
               },
             });
             for (const r of records) {
@@ -1359,7 +1377,7 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
         throw new ApiError('contract.delivery-mismatch', '审片原尺寸关键帧补渲缺失', { data: { missingFrames: stillMissing } });
       }
       const images = targetFrames.map((f) => ({ name: `keyframe-f${f}`, path: keyframeByFrame.get(f) }));
-      return { images, frames: renderedFrames, gpuSeconds: r3(gpuSeconds), usageComplete: !costGap, costGap };
+      return { reviewId, images, frames: renderedFrames, gpuSeconds: r3(gpuSeconds), usageComplete: !costGap, costGap };
     })();
     reviewEntry.promise = task;
     activeReviews.add(reviewEntry);
@@ -1372,16 +1390,17 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
       const usageComplete = !costGap;
       if (renderedFrames > 0 || roundedGpu > 0 || !usageComplete) {
         sessionUsage.push({
+          reviewId,
           film: id,
           step: 'review',
           status: usageComplete ? 'final' : 'gap',
           ...(usageComplete
             ? { gpuSeconds: roundedGpu, renderedFrames }
-            : { gap: costGap, verified: { gpuSeconds: roundedGpu, renderedFrames } }),
+            : { gap: costGap, gaps: [costGap], verified: { gpuSeconds: roundedGpu, renderedFrames } }),
         });
         emitCheckpoint();
       }
-      onCost?.({ frames: renderedFrames, gpuSeconds: roundedGpu, usageComplete, costGap });
+      onCost?.({ reviewId, frames: renderedFrames, gpuSeconds: roundedGpu, usageComplete, costGap });
       if (pendingReviewKeyframes.get(key) === task) pendingReviewKeyframes.delete(key);
     }
   }
@@ -1397,7 +1416,37 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
     const outDir = join(deliverDir(id), relDir);
     mkdirSync(outDir, { recursive: true });
     let images = [], loudness = null, material = 'none';
-    let kfFrames = 0, kfGpuSeconds = 0, kfUsageComplete = true, kfCostGap = null;
+    let kfReviewId = null, kfFrames = 0, kfGpuSeconds = 0, kfUsageComplete = true, kfCostGap = null;
+    const settleReviewFailure = (err, tokens = 0) => {
+      if (!(tokens > 0 || kfFrames > 0 || kfGpuSeconds > 0 || !kfUsageComplete)) return err;
+      // 使用请求私有的错误对象携带 ledgerCost，绝不向可能共享的异常对象挂账，同时覆盖关停跳过 L5 模型调用的路径
+      const ownErr = err instanceof ApiError
+        ? new ApiError(err.code, err.message, { status: err.status, hint: err.hint, data: err.data, diagnostics: err.diagnostics })
+        : Object.assign(new Error(err?.message ?? '审片关键帧补渲失败'), {
+          ...(err?.code ? { code: err.code } : {}),
+          ...(err?.status !== undefined ? { status: err.status } : {}),
+          cause: err,
+        });
+      if (deferRelease) {
+        ownErr.ledgerCost = {
+          ...(kfReviewId ? { reviewId: kfReviewId } : {}),
+          frames: kfFrames,
+          gpuSeconds: kfGpuSeconds,
+          tokens,
+          ...(!kfUsageComplete ? { usageComplete: false, costGap: kfCostGap } : {}),
+        };
+        return ownErr;
+      }
+      try {
+        store.ledger(id, {
+          step: 'review', ok: false, wallMs: 0, gpuSeconds: kfGpuSeconds, tokens: 0, modelTokens: tokens, frames: kfFrames,
+          ...(!kfUsageComplete ? { usageComplete: false, costGap: kfCostGap } : {}),
+        });
+      } catch {
+        recordLedgerWriteGap(id, { step: 'review', reviewId: kfReviewId, frames: kfFrames, gpuSeconds: kfGpuSeconds });
+      }
+      return err;
+    };
     if (reviewer) {
       const done = delivered(id);
       if (done?.rev === rev) {
@@ -1417,6 +1466,7 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
             rev,
             outDir,
             onCost(cost) {
+              if (cost.reviewId) kfReviewId = cost.reviewId;
               kfFrames = cost.frames;
               kfGpuSeconds = cost.gpuSeconds;
               if (cost.usageComplete === false) {
@@ -1425,6 +1475,7 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
               }
             },
           });
+          if (kf.reviewId) kfReviewId = kf.reviewId;
           kfFrames = kf.frames;
           kfGpuSeconds = kf.gpuSeconds;
           if (kf.usageComplete === false) {
@@ -1433,31 +1484,17 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
           }
           images = [...sheetImages, ...kf.images];
         } catch (err) {
-          if (kfFrames > 0 || kfGpuSeconds > 0 || !kfUsageComplete) {
-            // 使用请求私有的错误对象携带 ledgerCost，绝不向可能共享的异常对象挂账
-            const ownErr = err instanceof ApiError
-              ? new ApiError(err.code, err.message, { status: err.status, hint: err.hint, data: err.data, diagnostics: err.diagnostics })
-              : Object.assign(new Error(err?.message ?? '审片关键帧补渲失败'), {
-                ...(err?.code ? { code: err.code } : {}),
-                ...(err?.status !== undefined ? { status: err.status } : {}),
-                cause: err,
-              });
-            if (deferRelease) {
-              ownErr.ledgerCost = { frames: kfFrames, gpuSeconds: kfGpuSeconds, tokens: 0, ...(!kfUsageComplete ? { usageComplete: false, costGap: kfCostGap } : {}) };
-              throw ownErr;
-            }
-            try {
-              store.ledger(id, { step: 'review', ok: false, wallMs: 0, gpuSeconds: kfGpuSeconds, tokens: 0, modelTokens: 0, frames: kfFrames, ...(!kfUsageComplete ? { usageComplete: false, costGap: kfCostGap } : {}) });
-            } catch {
-              recordLedgerWriteGap(id, { step: 'review', frames: kfFrames, gpuSeconds: kfGpuSeconds });
-            }
-          }
-          throw err;
+          throw settleReviewFailure(err, 0);
         }
         material = 'frames';
       }
     }
-    assertNotClosing();
+    try {
+      assertNotClosing();
+    } catch (err) {
+      // 关停发生在补渲已完成、进入 L5 之前：跳过模型调用的同时独立结算已完成补渲的帧数与显卡秒
+      throw settleReviewFailure(err, 0);
+    }
     const lease = openBudgetLease(id);
     let released = false;
     const release = () => {
@@ -1483,19 +1520,9 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
       renameSync(reviewTmp, join(outDir, 'review.json'));
       reviewOutput = output(id, 'review', `${relDir}/review.json`);
     } catch (err) {
-      if (lease.settled > 0 || kfFrames > 0 || kfGpuSeconds > 0 || !kfUsageComplete) {
-        if (deferRelease && err && typeof err === 'object' && Object.isExtensible(err)) {
-          err.ledgerCost = { frames: kfFrames, gpuSeconds: kfGpuSeconds, tokens: lease.settled, ...(!kfUsageComplete ? { usageComplete: false, costGap: kfCostGap } : {}) };
-        } else {
-          try {
-            store.ledger(id, { step: 'review', ok: false, wallMs: 0, gpuSeconds: kfGpuSeconds, tokens: 0, modelTokens: lease.settled, frames: kfFrames, ...(!kfUsageComplete ? { usageComplete: false, costGap: kfCostGap } : {}) });
-          } catch {
-            recordLedgerWriteGap(id, { step: 'review', frames: kfFrames, gpuSeconds: kfGpuSeconds });
-          }
-        }
-      }
+      const settledTokens = lease.settled;
       release();
-      throw err;
+      throw settleReviewFailure(err, settledTokens);
     }
     if (!deferRelease) release();
     const opinions = l5.opinions ?? [];
@@ -1510,6 +1537,7 @@ export function createWork({ store, library, reviewer, scheduler, stopTimeoutMs 
       tokens: l5.usage?.totalTokens ?? 0,
       frames: kfFrames,
       gpuSeconds: kfGpuSeconds,
+      ...(kfReviewId ? { reviewId: kfReviewId } : {}),
       ...(!kfUsageComplete ? { usageComplete: false, costGap: kfCostGap } : {}),
       ...(kfGpuSeconds > 0 ? { cost: { gpuSeconds: kfGpuSeconds } } : {}),
       diagnostics: l5.status === 'failed' ? [diagnostic({ code: 'env.missing-tool', layer: 'L5', severity: 'warning', message: `审片模型没调通：${l5.reason}` }, { layer: 'L5', severity: 'warning' })] : [],

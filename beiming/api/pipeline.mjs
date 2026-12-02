@@ -156,8 +156,14 @@ export function sourcePool({ library, blenderBin, workspace, budget, signal, sto
     if (source === 'three') {
       if (page) return page;
       if (!pagePromise) {
+        const onCleanupStatus = (info) => {
+          if (!info?.incomplete) return;
+          launchCleanupIncomplete = true;
+          if (info.timedOut) launchCleanupTimedOut = true;
+          launchErrors.push(String(info.error ?? 'launch-cleanup-incomplete'));
+        };
         pagePromise = trackLaunch(
-          startPage({ cards: threeCardDirs(lib), handleSignals: false, signal, stopTimeoutMs: stopLimit }),
+          startPage({ cards: threeCardDirs(lib), handleSignals: false, signal, stopTimeoutMs: stopLimit, onCleanupStatus }),
         ).then(
           (src) => { page = src; return src; },
           (e) => {
@@ -292,7 +298,7 @@ function runFfmpegAsync(bin, args, { what = bin, timeoutMs = 600000, signal } = 
       spilled.cleanup();
       return reject(CompError.toolUnavailable(String(bin), e, what));
     }
-    if (child.pid) registerManagedPid(child.pid);
+    if (child.pid) registerManagedPid(child.pid, { detached: false });
     const errChunks = [];
     let errBytes = 0;
     child.stderr?.on('data', (chunk) => {

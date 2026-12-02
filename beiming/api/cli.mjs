@@ -2,7 +2,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { defaultUrl } from './client.mjs';
 import { runApiCli } from './cli-shell.mjs';
-import { installServerShutdown, STOP_DEADLINE_MS, superviseServerProcess } from './shutdown.mjs';
+import { compactUsageRecords, installServerShutdown, STOP_DEADLINE_MS, superviseServerProcess } from './shutdown.mjs';
 
 const ADMIN = {
   'data-dir': { type: 'string', default: '.beiming-api' }, port: { type: 'string', default: '8080' },
@@ -41,10 +41,28 @@ if (sub === 'issue-token' || sub === 'serve') {
         });
       } else {
         // 管理命令才加载服务端；动词薄壳只经 HTTP，不带制作管线启动。
-        const { startServer } = await import('./index.mjs');
+        const [{ startServer }, { listManagedEntries, onManagedPidChange }] = await Promise.all([
+          import('./index.mjs'),
+          import('../host/page/gpu.mjs'),
+        ]);
         const shutdown = installServerShutdown({ stopDeadlineMs, isSupervisedWorker: true });
+        const sendManagedPids = process.send
+          ? (entries) => { try { if (process.connected) process.send({ type: 'managed-pids', entries }); } catch {} }
+          : null;
+        if (sendManagedPids) {
+          onManagedPidChange(sendManagedPids);
+          sendManagedPids(listManagedEntries());
+        }
         const onUsageCheckpoint = process.send
-          ? (summary) => { try { if (process.connected) process.send({ type: 'usage', summary }); } catch {} }
+          ? (summary) => {
+            try {
+              if (!process.connected || !summary) return;
+              const compact = Array.isArray(summary.usageRecords) && summary.usageRecords.length > 128
+                ? { ...summary, usageRecords: compactUsageRecords(summary.usageRecords) }
+                : summary;
+              process.send({ type: 'usage', summary: compact });
+            } catch {}
+          }
           : undefined;
         try {
           const api = await startServer({

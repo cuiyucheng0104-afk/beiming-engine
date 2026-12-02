@@ -2,7 +2,7 @@ export const BEIMING_TEST_SERIAL = '断言单调收尾截止时间上界与真�
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -211,14 +211,14 @@ test('真实 Playwright 浏览器 browser.close 卡死时 startSource.stop 按�
   const origLS = chromium.launchServer;
   const origConnect = chromium.connect;
   const origListen = http.Server.prototype.listen;
-  let capturedHttpServer = null;
+  const listeningServers = [];
   let realBrowserPid = null;
   let realWsEndpoint = null;
   let realServerRef = null;
   let realBrowserClose = null;
 
   http.Server.prototype.listen = function spiedListen(...args) {
-    capturedHttpServer = this;
+    listeningServers.push(this);
     return origListen.apply(this, args);
   };
   chromium.launchServer = async (...args) => {
@@ -241,12 +241,20 @@ test('真实 Playwright 浏览器 browser.close 卡死时 startSource.stop 按�
     http.Server.prototype.listen = origListen;
     try { await realBrowserClose?.(); } catch {}
     try { await realServerRef?.kill?.(); } catch {}
-    if (capturedHttpServer?.listening) { capturedHttpServer.close(); capturedHttpServer.closeAllConnections?.(); }
+    for (const s of listeningServers) {
+      if (s?.listening) { s.close(); s.closeAllConnections?.(); }
+    }
   });
 
   const source = await startSource({ stopTimeoutMs: 220 });
-  assert.ok(capturedHttpServer?.listening);
   assert.ok(Number.isSafeInteger(realBrowserPid) && realBrowserPid > 1, '必须由真实 launchServer 持有真实浏览器 PID');
+  assert.match(realWsEndpoint, /^ws:\/\/127\.0\.0\.1:\d+\//);
+  const wsPort = Number(new URL(realWsEndpoint).port);
+  // 单独识别本地静态 HTTP 服务，避免被随后监听的 Playwright WS 服务覆盖造成假阳性
+  const staticHttpServer = listeningServers.find((s) => s.listening && s.address()?.port && s.address().port !== wsPort);
+  assert.ok(staticHttpServer, `应捕获独立的本地静态 HTTP 服务（非 WS 端口 ${wsPort}）`);
+  const staticPort = staticHttpServer.address().port;
+  assert.notEqual(staticPort, wsPort, '本地静态服务端口必须区别于 Playwright WS 端口');
   assert.equal(isPidAlive(realBrowserPid), true, '关闭前真实浏览器进程应存活');
   const treePids = [realBrowserPid, ...listDescendantPids(realBrowserPid)];
 
@@ -254,7 +262,7 @@ test('真实 Playwright 浏览器 browser.close 卡死时 startSource.stop 按�
   const agent = new http.Agent({ keepAlive: true });
   t.after(() => agent.destroy());
   await new Promise((resolve, reject) => {
-    const req = http.get({ host: '127.0.0.1', port: capturedHttpServer.address().port, path: '/', agent }, (res) => { res.resume(); res.on('end', resolve); });
+    const req = http.get({ host: '127.0.0.1', port: staticPort, path: '/', agent }, (res) => { res.resume(); res.on('end', resolve); });
     req.on('error', reject);
   });
 
@@ -268,7 +276,8 @@ test('真实 Playwright 浏览器 browser.close 卡死时 startSource.stop 按�
   assert.ok(elapsed < 4000, `超时强杀应在合理上界内返回：${elapsed.toFixed(1)}ms`);
   assert.equal(await waitPidsExit(treePids, 3000), true, `超时强杀后真实浏览器进程树必须彻底退出 (${treePids.join(',')})`);
   assert.equal(await isTcpPortOpen(realWsEndpoint), false, `超时强杀后 launchServer WS 端口必须关闭 (${realWsEndpoint})`);
-  assert.equal(capturedHttpServer.listening, false, '浏览器关闭超时时仍必须强制关闭本地静态服务');
+  assert.equal(staticHttpServer.listening, false, '浏览器关闭超时时仍必须强制关闭本地静态服务');
+  assert.equal(await isTcpPortOpen(`http://127.0.0.1:${staticPort}/`), false, `本地静态服务端口必须已关闭 (${staticPort})`);
 });
 
 test('session.render 进行中收到 signal 中止时立即退出不等待卡住的页面帧', { skip: browserSkip(), timeout: 60000 }, async (t) => {
@@ -302,4 +311,58 @@ test('session.render 进行中收到 signal 中止时立即退出不等待卡住
     await session.close().catch(() => {});
   }
   await source.stop();
+});
+
+test('launchServer 握手未完成前收到原始字符串 canceled 中止时按标签强杀已拉起子进程，卡死时经结构化错误与回调上报清理未完成', { skip: !POSIX ? '需要 POSIX 脚本' : false, timeout: 60000 }, async (t) => {
+  // 1) 真实 launchServer 启动永不完成 DevTools 握手的伪浏览器可执行文件：进程已产生、launchServer 尚未兑现句柄时以原始字符串 'canceled' 中止
+  const dir = await mkdtemp(join(tmpdir(), 'beiming-host-prehandshake-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pidFile = join(dir, 'fake-chrome.pid');
+  const fakeChrome = join(dir, 'fake-chrome.sh');
+  await writeFile(fakeChrome, `#!/bin/sh\necho $$ > ${JSON.stringify(pidFile)}\nexec sleep 60\n`, 'utf8');
+  await chmod(fakeChrome, 0o755);
+
+  const ac1 = new AbortController();
+  const launchP = launchBrowser({ executablePath: fakeChrome, signal: ac1.signal, stopTimeoutMs: 2500 });
+  let fakePid = null;
+  const waitUntil = performance.now() + 8000;
+  while (performance.now() < waitUntil) {
+    try {
+      const txt = (await readFile(pidFile, 'utf8')).trim();
+      if (/^\d+$/.test(txt)) { fakePid = Number(txt); break; }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(Number.isSafeInteger(fakePid) && fakePid > 1, '伪浏览器进程应在握手完成前已被 launchServer 拉起');
+  t.after(() => { try { process.kill(fakePid, 'SIGKILL'); } catch {} });
+  assert.equal(isPidAlive(fakePid), true, '中止前伪浏览器进程应存活');
+
+  const t0 = performance.now();
+  ac1.abort('canceled');
+  await assert.rejects(() => launchP, (e) => e === 'canceled' || e?.cause === 'canceled');
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 4000, `握手前中止不应拖到 Playwright 默认 30s 超时：${elapsed.toFixed(1)}ms`);
+  assert.equal(isPidAlive(fakePid), false, `握手未完成即中止返回前，已拉起的浏览器子进程 (${fakePid}) 必须已被强杀`);
+
+  // 2) 显式注入 launcher 模拟永不兑现的 launchServer + 原始字符串 'canceled' 中止：结构化传递 cleanupIncomplete/timedOut 与 onCleanupStatus
+  const reports = [];
+  const ac2 = new AbortController();
+  const stuckLauncher = {
+    launchServer: () => new Promise(() => {}),
+    connect: async () => { throw new Error('unexpected connect'); },
+  };
+  const stuckP = launchBrowser({
+    launcher: stuckLauncher,
+    signal: ac2.signal,
+    stopTimeoutMs: 120,
+    onCleanupStatus: (info) => reports.push(info),
+  });
+  ac2.abort('canceled');
+  await assert.rejects(
+    () => stuckP,
+    (e) => e instanceof RenderError && e.code === 'timeout.browser-close' && e.cleanupIncomplete === true && e.timedOut === true && e.cause === 'canceled',
+  );
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].incomplete, true);
+  assert.equal(reports[0].timedOut, true);
 });

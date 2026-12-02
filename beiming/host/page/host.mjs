@@ -114,17 +114,18 @@ export async function loadCards(dirs) {
 }
 
 export const DEFAULT_STOP_TIMEOUT_MS = 10_000;
+const monoMs = () => Number(process.hrtime.bigint()) / 1e6;
 const positiveMs = (v, fallback) => (Number.isFinite(v) && v > 0 ? v : fallback);
 const combineSignals = (...signals) => { const a = signals.filter(Boolean); return a.length < 2 ? (a[0] ?? null) : AbortSignal.any(a); };
 const closePageBounded = (page, timeoutMs = 5_000) => (
-  page ? raceDeadline(Promise.resolve().then(() => page.close()).catch(() => {}), performance.now() + positiveMs(timeoutMs, 5_000), () => {}) : Promise.resolve()
+  page ? raceDeadline(Promise.resolve().then(() => page.close()).catch(() => {}), monoMs() + positiveMs(timeoutMs, 5_000), () => {}) : Promise.resolve()
 );
 
 /**
  * 起一个 three 帧源：一个浏览器进程。交回 { caps, open, stop }：caps 和 open 是帧源接口，stop 关掉这个进程（起、停进程不属于帧源接口）。
  * cards 是提供给这个帧源的卡目录（见 loadCards）；默认关闭 Playwright 信号接管（handleSignals=false），支持 signal 中止与单调时钟收尾上限。
  */
-export async function startSource({ cards = [], handleSignals = false, signal, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS } = {}) {
+export async function startSource({ cards = [], handleSignals = false, signal, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS, onCleanupStatus } = {}) {
   const { angle } = resolveAngle();
   const stopLimit = positiveMs(stopTimeoutMs, DEFAULT_STOP_TIMEOUT_MS);
   signal?.throwIfAborted();
@@ -136,9 +137,12 @@ export async function startSource({ cards = [], handleSignals = false, signal, s
   // 统一经 gpu.mjs 启动浏览器（launchServer + connect 持有受管进程句柄，默认关闭信号接管）
   let browser;
   try {
-    browser = await launchBrowser({ angle, handleSignals, extraArgs: ['--mute-audio'], signal, stopTimeoutMs: stopLimit });
+    browser = await launchBrowser({ angle, handleSignals, extraArgs: ['--mute-audio'], signal, stopTimeoutMs: stopLimit, onCleanupStatus });
   } catch (e) {
-    await server.close().catch(() => { if (e && typeof e === 'object') e.cleanupIncomplete = true; });
+    await server.close().catch(() => {
+      onCleanupStatus?.({ incomplete: true, timedOut: false, error: 'static-server-close-failed' });
+      if (e && typeof e === 'object' && Object.isExtensible(e)) e.cleanupIncomplete = true;
+    });
     throw e;
   }
   if (signal?.aborted) { await closeBrowserBounded(browser, stopLimit).catch(() => {}); await server.close().catch(() => {}); throw signal.reason; }
@@ -263,27 +267,12 @@ export async function startSource({ cards = [], handleSignals = false, signal, s
   return {
     caps: () => withProbeCaps(caps(library)),
     open,
-    stop: ({ timeoutMs = stopLimit } = {}) => {
-      if (stopPromise) return stopPromise;
-      stopPromise = (async () => {
-        if (!sourceController.signal.aborted) {
-          sourceController.abort(new RenderError('signal.sigterm', '页面宿主正在停止'));
-        }
-        let firstErr;
-        try {
-          await closeBrowserBounded(browser, timeoutMs);
-        } catch (e) {
-          firstErr = e;
-        } finally {
-          try {
-            await server.close();
-          } catch (e) {
-            firstErr ??= e;
-          }
-        }
-        if (firstErr !== undefined) throw firstErr;
-      })();
-      return stopPromise;
-    },
+    stop: ({ timeoutMs = stopLimit } = {}) => (stopPromise ??= (async () => {
+      if (!sourceController.signal.aborted) sourceController.abort(new RenderError('signal.sigterm', '页面宿主正在停止'));
+      let firstErr;
+      try { await closeBrowserBounded(browser, timeoutMs); } catch (e) { firstErr = e; }
+      finally { try { await server.close(); } catch (e) { firstErr ??= e; } }
+      if (firstErr !== undefined) throw firstErr;
+    })()),
   };
 }

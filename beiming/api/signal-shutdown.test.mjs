@@ -2,7 +2,7 @@ export const BEIMING_TEST_SERIAL = '断言单调收尾截止时间上界、主�
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -13,6 +13,8 @@ import { chromium } from 'playwright-core';
 import { tools as mediaTools } from '../comp/index.mjs';
 import { loadQueue } from '../jobs/index.mjs';
 import { issueAccountToken } from './auth.mjs';
+import { sourcePool } from './pipeline.mjs';
+import { loadCardLibrary } from './runtime.mjs';
 import { startServer } from './server.mjs';
 import { checkUsageTargetSafety, killManagedProcessTrees, writeUsageReceipt } from './shutdown.mjs';
 
@@ -20,6 +22,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, '../..');
 const CLI = join(HERE, 'cli.mjs');
 const SHUTDOWN_URL = pathToFileURL(join(HERE, 'shutdown.mjs')).href;
+const GPU_URL = pathToFileURL(join(HERE, '../host/page/gpu.mjs')).href;
 const POSIX = process.platform !== 'win32';
 
 function mediaSkip() {
@@ -31,19 +34,29 @@ function mediaSkip() {
   return spawnSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: REPO, stdio: 'ignore', timeout: 30000 }).status !== 0 && '无头浏览器不可执行';
 }
 
-function listDescendantPids(rootPid) {
+function listDescendantRows(rootPid) {
   if (!POSIX || !Number.isSafeInteger(rootPid) || rootPid <= 1) return [];
   try {
     const kids = new Map();
-    for (const line of execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', timeout: 5000 }).split('\n')) {
-      const p = line.trim().split(/\s+/).map(Number);
-      if (p.length === 2 && p.every(Number.isFinite)) (kids.get(p[1]) ?? kids.set(p[1], []).get(p[1])).push(p[0]);
+    for (const line of execFileSync('ps', ['-A', '-o', 'pid=,ppid=,args='], { encoding: 'utf8', timeout: 5000 }).split('\n')) {
+      const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+      if (!m) continue;
+      const row = { pid: Number(m[1]), ppid: Number(m[2]), args: m[3] };
+      (kids.get(row.ppid) ?? kids.set(row.ppid, []).get(row.ppid)).push(row);
     }
-    const found = new Set(), queue = [rootPid];
-    while (queue.length) for (const c of kids.get(queue.shift()) ?? []) if (!found.has(c)) { found.add(c); queue.push(c); }
-    return [...found];
+    const found = new Map(), queue = [rootPid];
+    while (queue.length) {
+      for (const c of kids.get(queue.shift()) ?? []) {
+        if (!found.has(c.pid)) { found.set(c.pid, c); queue.push(c.pid); }
+      }
+    }
+    return [...found.values()];
   } catch { return []; }
 }
+
+const listDescendantPids = (rootPid) => listDescendantRows(rootPid).map((r) => r.pid);
+const isBrowserCmd = (args) => /chrome|chromium|headless[_-]shell|--beiming-launch=/i.test(String(args ?? ''));
+const listDescendantBrowserPids = (rootPid) => listDescendantRows(rootPid).filter((r) => isBrowserCmd(r.args)).map((r) => r.pid);
 
 const isPidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } };
 async function waitPidsExit(pids, timeoutMs = 5000) {
@@ -216,17 +229,20 @@ test('2) api cli serve 检测到浏览器子进程拉起瞬间收到 SIGINT 时�
   const submitted = await httpJson(srv.url, 'POST', `/v1/films/${film}/render`, token, { tier: 'final' });
   assert.equal(submitted.status, 200);
 
-  // 轮询直到观测到浏览器新子进程产生再发 SIGINT（消除固定延时竞态，确保 PID 集合非空）
-  const tracked = new Set();
+  // 仅当观测到真实 Chromium/headless-shell 浏览器子进程产生后再发 SIGINT，杜绝非浏览器辅助进程造成假阳性
+  const trackedBrowsers = new Set();
+  const trackedAll = new Set();
   const waitUntil = performance.now() + 15000;
   while (performance.now() < waitUntil) {
-    for (const p of listDescendantPids(srv.child.pid)) if (!baselinePids.has(p)) tracked.add(p);
-    if (tracked.size > 0) break;
+    for (const p of listDescendantBrowserPids(srv.child.pid)) if (!baselinePids.has(p)) trackedBrowsers.add(p);
+    for (const p of listDescendantPids(srv.child.pid)) if (!baselinePids.has(p)) trackedAll.add(p);
+    if (trackedBrowsers.size > 0) break;
     await new Promise((r) => setTimeout(r, 15));
   }
-  assert.ok(tracked.size > 0, '必须实际观测到新拉起的浏览器子进程后再发送中断信号');
+  assert.ok(trackedBrowsers.size > 0, '必须实际观测到新拉起的真实 Chromium 浏览器子进程后再发送中断信号');
   const poller = setInterval(() => {
-    for (const p of listDescendantPids(srv.child.pid)) if (!baselinePids.has(p)) tracked.add(p);
+    for (const p of listDescendantBrowserPids(srv.child.pid)) if (!baselinePids.has(p)) trackedBrowsers.add(p);
+    for (const p of listDescendantPids(srv.child.pid)) if (!baselinePids.has(p)) trackedAll.add(p);
   }, 15);
   t.after(() => clearInterval(poller));
 
@@ -240,7 +256,7 @@ test('2) api cli serve 检测到浏览器子进程拉起瞬间收到 SIGINT 时�
   const receipt = JSON.parse(readFileSync(receiptFile, 'utf8'));
   assert.equal(receipt.final, true, JSON.stringify(receipt));
   assert.ok(receipt.cost || receipt.costGap, JSON.stringify(receipt));
-  assert.equal(await waitPidsExit([...tracked], 5000), true, `启动中中断后不得残留子进程 (${[...tracked].join(',')})`);
+  assert.equal(await waitPidsExit([...trackedBrowsers, ...trackedAll], 5000), true, `启动中中断后不得残留浏览器子进程 (${[...trackedBrowsers].join(',')})`);
 });
 
 test('3) 真实浏览器 browser.close 卡死时 work/server 按单调时限强杀真实进程树、关 WS 端口、诚实标不完整进待补账', { skip: mediaSkip(), timeout: 120000 }, async (t) => {
@@ -900,6 +916,9 @@ test('10) 回执路径守卫异常隔离（/dev/null/usage.json）、拒绝末�
     const deadParentLink = join(dir, 'dead-parent-link');
     symlinkSync(join(dir, 'missing-dir'), deadParentLink);
     assert.equal(writeUsageReceipt({ final: true, cost: { gpuSeconds: 0.2, renderedFrames: 1 } }, { file: join(deadParentLink, 'x.receipt.json') }), false);
+    // 更上层的悬空祖先链接（如 悬空链接/subdir/x.receipt.json）也必须被拒绝
+    assert.equal(checkUsageTargetSafety(join(deadParentLink, 'subdir', 'nested', 'x.receipt.json')).ok, false);
+    assert.equal(writeUsageReceipt({ final: true, cost: { gpuSeconds: 0.2, renderedFrames: 1 } }, { file: join(deadParentLink, 'subdir', 'nested', 'x.receipt.json') }), false);
 
     // 6) 二次 SIGINT 立即强退并写入 interrupted-force-exit 缺口回执（保留 partialCost）
     const receiptDouble = join(dir, 'double-sig.receipt.json');
@@ -938,4 +957,405 @@ test('10) 回执路径守卫异常隔离（/dev/null/usage.json）、拒绝末�
     assert.equal(rcDbl.costGap, 'interrupted-force-exit');
     assert.deepEqual(rcDbl.partialCost, { gpuSeconds: 0.75, renderedFrames: 2 });
   }
+});
+
+test('11) 真实作业逐帧实时检查点：首个作业完成 1 帧后主线程同步阻塞，80ms 硬截止强退回执如实保留已完成帧与显卡秒（零手工伪造 IPC）', { skip: !POSIX ? '需要 POSIX 信号' : mediaSkip(), timeout: 120000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-api-live-ckpt-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dataDir = join(dir, 'data');
+  const receiptFile = join(dir, 'live-ckpt.receipt.json');
+  const account = issueAccountToken(dataDir, { name: 'acct-live-ckpt' });
+
+  // 仅在 --internal-worker 内于第 2 帧渲染前同步阻塞 700ms（模拟第 1 帧完成后 EXR 写入/组包阻塞主线程），不伪造任何 IPC 用量消息
+  const preloadFile = join(dir, 'block-after-frame1.mjs');
+  const pwUrl = import.meta.resolve('playwright-core');
+  writeFileSync(preloadFile, `
+    import { chromium } from ${JSON.stringify(pwUrl)};
+    if (process.argv.includes('--internal-worker')) {
+      const origConnect = chromium.connect;
+      let frameCalls = 0;
+      chromium.connect = async (...args) => {
+        const b = await origConnect.apply(chromium, args);
+        const origNewPage = b.newPage.bind(b);
+        b.newPage = async (...pArgs) => {
+          const p = await origNewPage(...pArgs);
+          const origEval = p.evaluate.bind(p);
+          p.evaluate = async (fn, arg) => {
+            if (Array.isArray(arg) && arg.length === 4 && Array.isArray(arg[2])) {
+              frameCalls += 1;
+              if (frameCalls === 2) {
+                process.stdout.write('SYNC_BLOCK_AFTER_FRAME\\n');
+                const until = performance.now() + 700;
+                while (performance.now() < until) {}
+              }
+            }
+            return origEval(fn, arg);
+          };
+          return p;
+        };
+        return b;
+      };
+    }
+  `);
+
+  const env = {
+    ...process.env,
+    BEIMING_USAGE_RECEIPT: receiptFile,
+    NODE_OPTIONS: `${process.env.NODE_OPTIONS ? `${process.env.NODE_OPTIONS} ` : ''}--import=${pathToFileURL(preloadFile).href}`,
+  };
+  const child = spawn(process.execPath, [CLI, 'serve', '--data-dir', dataDir, '--port', '0', '--stop-timeout', '80'], {
+    cwd: REPO,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) { try { child.kill('SIGKILL'); } catch {} } });
+
+  let stdout = '', stderr = '';
+  let resolveUrl, resolveBlock, rejectEarly;
+  const urlP = new Promise((res, rej) => { resolveUrl = res; rejectEarly = rej; });
+  const blockP = new Promise((res) => { resolveBlock = res; });
+  child.stderr.on('data', (c) => { stderr += c; });
+  child.once('exit', (code, sig) => rejectEarly?.(new Error(`serve 提前退出 code=${code} sig=${sig} stderr=${stderr}`)));
+  child.stdout.on('data', (c) => {
+    stdout += c;
+    const line = stdout.split('\n').map((s) => s.trim()).find((s) => /^http:\/\/127\.0\.0\.1:\d+$/.test(s));
+    if (line && resolveUrl) { const fn = resolveUrl; resolveUrl = null; fn(line); }
+    if (stdout.includes('SYNC_BLOCK_AFTER_FRAME') && resolveBlock) { const fn = resolveBlock; resolveBlock = null; fn(); }
+  });
+
+  const url = await urlP;
+  const created = await httpJson(url, 'POST', '/v1/films', account, {
+    template: 'title',
+    output: { size: [160, 90], fps: '24/1', frames: 3 },
+  });
+  const { film, token } = created.env.data;
+  const sub = await httpJson(url, 'POST', `/v1/films/${film}/render`, token, { tier: 'final' });
+  assert.equal(sub.status, 200);
+
+  await blockP;
+  rejectEarly = null;
+  const browserPids = listDescendantBrowserPids(child.pid);
+  assert.ok(browserPids.length > 0, '阻塞瞬间应存在真实浏览器子进程');
+
+  const t0 = performance.now();
+  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+  process.kill(child.pid, 'SIGTERM');
+  const exitRes = await exited;
+  const elapsed = performance.now() - t0;
+
+  assert.equal(exitRes.signal, null, stderr);
+  assert.equal(exitRes.code, 143, stderr);
+  assert.ok(elapsed < 450, `80ms 硬截止必须在 700ms 主线程阻塞结束前强退，实测 ${elapsed.toFixed(1)}ms`);
+  assert.equal(await waitPidsExit(browserPids, 3000), true, `强退后真实浏览器进程必须退出 (${browserPids.join(',')})`);
+
+  const receipt = JSON.parse(readFileSync(receiptFile, 'utf8'));
+  assert.equal(receipt.final, false, JSON.stringify(receipt));
+  assert.equal(receipt.cost, undefined, JSON.stringify(receipt));
+  assert.equal(receipt.costGap, 'shutdown-timeout', JSON.stringify(receipt));
+  assert.ok(receipt.partialCost, `首个作业完成 1 帧后硬退不得缺少 partialCost：${JSON.stringify(receipt)}`);
+  assert.equal(receipt.partialCost.renderedFrames, 1, JSON.stringify(receipt));
+  assert.ok(receipt.partialCost.gpuSeconds > 0, JSON.stringify(receipt));
+});
+
+test('12) 硬截止路径零同步 ps：注入 220ms 慢速 ps 时 80ms 监督硬截止仍按时退出并强杀工作进程与已登记受管子进程', { skip: !POSIX ? '需要 POSIX ps' : false, timeout: 30000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-api-slow-ps-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 注入每次耗时 220ms 的慢速 ps 到 PATH 最前
+  const realPs = existsSync('/bin/ps') ? '/bin/ps' : '/usr/bin/ps';
+  const fakeBin = join(dir, 'bin');
+  mkdirSync(fakeBin, { recursive: true });
+  const fakePs = join(fakeBin, 'ps');
+  writeFileSync(fakePs, `#!/bin/sh\nsleep 0.22\nexec ${realPs} "$@"\n`, 'utf8');
+  chmodSync(fakePs, 0o755);
+
+  const sleeperPidFile = join(dir, 'managed-sleeper.pid');
+  const workerFile = join(dir, 'slow-ps-worker.mjs');
+  writeFileSync(workerFile, `
+    import { spawn } from 'node:child_process';
+    import { writeFileSync } from 'node:fs';
+    import { listManagedEntries, onManagedPidChange, registerManagedPid } from ${JSON.stringify(GPU_URL)};
+    import { installServerShutdown } from ${JSON.stringify(SHUTDOWN_URL)};
+    const sendManaged = (entries) => { try { if (process.connected) process.send({ type: 'managed-pids', entries }); } catch {} };
+    onManagedPidChange(sendManaged);
+    installServerShutdown({ api: { close: () => new Promise(() => {}), usageSummary: () => ({ complete: false }) }, stopDeadlineMs: 80, isSupervisedWorker: true });
+    const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+    sleeper.unref();
+    registerManagedPid(sleeper.pid, { detached: true });
+    sendManaged(listManagedEntries());
+    writeFileSync(${JSON.stringify(sleeperPidFile)}, String(sleeper.pid));
+    setTimeout(() => {
+      process.stdout.write('BLOCKING_NOW\\n');
+      const until = performance.now() + 700;
+      while (performance.now() < until) {}
+    }, 30);
+    setInterval(() => {}, 60_000);
+  `);
+  const supScript = `
+    import { superviseServerProcess } from ${JSON.stringify(SHUTDOWN_URL)};
+    await superviseServerProcess({ args: [${JSON.stringify(workerFile)}], stopDeadlineMs: 80 });
+  `;
+  const sup = spawn(process.execPath, ['--input-type=module', '-e', supScript], {
+    env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ''}` },
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+  });
+  t.after(() => { if (sup.exitCode === null) { try { sup.kill('SIGKILL'); } catch {} } });
+  await new Promise((resolve, reject) => {
+    let out = '', err = '';
+    sup.stderr.on('data', (d) => { err += d; });
+    sup.on('error', reject);
+    sup.once('exit', (c, s) => reject(new Error(`提前退出 code=${c} sig=${s} err=${err}`)));
+    sup.stdout.on('data', (d) => { out += d; if (out.includes('BLOCKING_NOW')) resolve(); });
+  });
+  const sleeperPid = Number(readFileSync(sleeperPidFile, 'utf8').trim());
+  t.after(() => { try { process.kill(-sleeperPid, 'SIGKILL'); } catch {} });
+  assert.equal(isPidAlive(sleeperPid), true);
+
+  const t0 = performance.now();
+  const exited = new Promise((resolve) => sup.once('exit', (code, signal) => resolve({ code, signal })));
+  sup.send({ type: 'stop' });
+  const res = await exited;
+  const elapsed = performance.now() - t0;
+
+  assert.equal(res.signal, null);
+  assert.equal(res.code, 143);
+  assert.ok(elapsed >= 60, `不应早于 80ms 截止点：${elapsed.toFixed(1)}ms`);
+  assert.ok(elapsed < 260, `注入 220ms 慢速 ps 时，硬截止路径绝不得同步等待 ps，实测 ${elapsed.toFixed(1)}ms`);
+  assert.equal(await waitPidsExit([sleeperPid], 3000), true, `硬截止强杀后受管子进程必须退出 (${sleeperPid})`);
+});
+
+test('13) 按 PID 强杀监督进程（模拟 Windows child.kill）时工作进程感知 IPC 断开立即退出并释放 HTTP 端口可立即复用', { skip: !POSIX ? '需要 POSIX SIGKILL' : false, timeout: 45000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-api-sup-kill-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dataDir = join(dir, 'data');
+  const srv = await spawnServe({ dataDir, extraArgs: ['--stop-timeout', '2000'], t });
+  const port = Number(new URL(srv.url).port);
+  const workerPids = listDescendantPids(srv.child.pid);
+  assert.ok(workerPids.length > 0, '应存在托管的 HTTP 工作进程');
+
+  // SIGKILL 直接终止监督进程（等价于 Windows TerminateProcess），监督进程无机会发 IPC stop
+  const supExited = new Promise((resolve) => srv.child.once('exit', (code, signal) => resolve({ code, signal })));
+  process.kill(srv.child.pid, 'SIGKILL');
+  await supExited;
+
+  assert.equal(await waitPidsExit(workerPids, 4000), true, `监督进程被按 PID 强杀后工作进程必须感知断开并退出 (${workerPids.join(',')})`);
+
+  // 立即在同一端口重绑新 HTTP 服务，绝不得报 EADDRINUSE
+  const probeServer = http.createServer((_req, res) => res.end('ok'));
+  t.after(() => { try { probeServer.close(); } catch {} });
+  await new Promise((resolve, reject) => {
+    probeServer.once('error', reject);
+    probeServer.listen(port, '127.0.0.1', resolve);
+  });
+  assert.equal(probeServer.address().port, port, '按 PID 停服务后必须能立即复用原端口');
+  await new Promise((resolve) => probeServer.close(resolve));
+});
+
+test('14) 上游关闭 stdout/stderr 管道后监督进程不因 EPIPE 提前崩溃，持续监督并能干净停机无孤儿', { skip: !POSIX ? '需要 POSIX 管道与信号' : false, timeout: 30000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-api-epipe-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const workerPidFile = join(dir, 'epipe-worker.pid');
+  const workerFile = join(dir, 'epipe-worker.mjs');
+  writeFileSync(workerFile, `
+    import { writeFileSync } from 'node:fs';
+    import { installServerShutdown } from ${JSON.stringify(SHUTDOWN_URL)};
+    writeFileSync(${JSON.stringify(workerPidFile)}, String(process.pid));
+    installServerShutdown({ api: { close: async () => ({ complete: true }), usageSummary: () => ({ complete: true, cost: { gpuSeconds: 0, renderedFrames: 0 } }) }, stopDeadlineMs: 2000, isSupervisedWorker: true });
+    process.stdout.write('READY\\n');
+    setInterval(() => {
+      process.stdout.write('tick-out ' + 'x'.repeat(256) + '\\n');
+      process.stderr.write('tick-err ' + 'y'.repeat(256) + '\\n');
+    }, 15);
+  `);
+  const supScript = `
+    import { superviseServerProcess } from ${JSON.stringify(SHUTDOWN_URL)};
+    await superviseServerProcess({ args: [${JSON.stringify(workerFile)}], stopDeadlineMs: 2000 });
+  `;
+  const sup = spawn(process.execPath, ['--input-type=module', '-e', supScript], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  t.after(() => { if (sup.exitCode === null) { try { sup.kill('SIGKILL'); } catch {} } });
+  await new Promise((resolve, reject) => {
+    let out = '';
+    sup.on('error', reject);
+    sup.once('exit', (c, s) => reject(new Error(`READY 前提前退出 code=${c} sig=${s}`)));
+    sup.stdout.on('data', (d) => { out += d; if (out.includes('READY')) resolve(); });
+  });
+  const workerPid = Number(readFileSync(workerPidFile, 'utf8').trim());
+  t.after(() => { try { process.kill(workerPid, 'SIGKILL'); } catch {} });
+
+  // 上游主动关闭两个输出管道的读端，制造真实 EPIPE
+  sup.stdout.destroy();
+  sup.stderr.destroy();
+  await new Promise((r) => setTimeout(r, 180));
+  assert.equal(sup.exitCode, null, '输出管道断开后监督进程绝不得因 EPIPE 提前崩溃');
+  assert.equal(isPidAlive(workerPid), true, '管道断开期间工作进程应持续受监督运行');
+
+  const exited = new Promise((resolve) => sup.once('exit', (code, signal) => resolve({ code, signal })));
+  sup.send({ type: 'stop' });
+  const res = await exited;
+  assert.equal(res.signal, null);
+  assert.equal(res.code, 143);
+  assert.equal(await waitPidsExit([workerPid], 3000), true, '停机后工作进程必须退出无残留');
+});
+
+test('15) sourcePool 启动浏览器握手卡住时以原始字符串 canceled 中止，pool.stop 如实返回不完整与超时状态', { timeout: 30000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-api-pool-abort-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ac = new AbortController();
+  let enteredLaunchServer = false;
+  const origLS = chromium.launchServer;
+  chromium.launchServer = () => {
+    enteredLaunchServer = true;
+    queueMicrotask(() => ac.abort('canceled'));
+    return new Promise(() => {});
+  };
+  t.after(() => { chromium.launchServer = origLS; });
+
+  const pool = sourcePool({ library: loadCardLibrary(), workspace: dir, signal: ac.signal, stopTimeoutMs: 120 });
+  const getP = pool.get('three');
+  await assert.rejects(() => getP);
+  assert.equal(enteredLaunchServer, true, '必须在实际进入 launchServer 后才触发中止');
+  const stopRes = await pool.stop({ timeoutMs: 250 });
+  assert.equal(stopRes.ok, false, JSON.stringify(stopRes));
+  assert.equal(stopRes.complete, false, JSON.stringify(stopRes));
+  assert.equal(stopRes.timedOut, true, JSON.stringify(stopRes));
+  assert.ok(stopRes.errors.length > 0, JSON.stringify(stopRes));
+});
+
+test('16) 关停发生在审片补渲完成、进入 L5 准入检查前：跳过模型调用返回 503 且片级账本如实记下已完成补渲帧与显卡秒', { skip: mediaSkip(), timeout: 120000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-api-rev-pre-l5-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dataDir = join(dir, 'data');
+  const account = issueAccountToken(dataDir, { name: 'acct-pre-l5' });
+  let reviewerCalls = 0;
+  const fakeReviewer = {
+    review: async () => { reviewerCalls += 1; return { model: 'fake', grade: '好', opinions: [], suggestedPredicates: [] }; },
+  };
+  const api = await startServer({ dataDir, port: 0, reviewer: fakeReviewer });
+  t.after(() => api.close().catch(() => {}));
+
+  const created = await httpJson(api.url, 'POST', '/v1/films', account, {
+    template: 'title',
+    output: { size: [160, 90], fps: '24/1', frames: 6 },
+  });
+  const { film, token } = created.env.data;
+  const draft = await httpJson(api.url, 'POST', `/v1/films/${film}/render`, token, { tier: 'draft', wait: 30 });
+  let draftView = draft.env.data;
+  while (['queued', 'running'].includes(draftView.status)) {
+    draftView = (await httpJson(api.url, 'GET', `/v1/jobs/${draftView.job}?wait=30`, token)).env.data;
+  }
+  assert.equal(draftView.status, 'succeeded');
+
+  // 补渲渲染与预览转换完成后、帧源池关闭浏览器时触发 api.close()：补渲正常返回，随后进入 L5 前的 assertNotClosing() 抛 503
+  const origConnect = chromium.connect;
+  let closeTriggered = false;
+  let closePromise = null;
+  chromium.connect = async (...args) => {
+    const b = await origConnect.apply(chromium, args);
+    const origClose = b.close.bind(b);
+    b.close = async () => {
+      if (!closeTriggered) {
+        closeTriggered = true;
+        closePromise = api.close();
+      }
+      return origClose();
+    };
+    return b;
+  };
+  t.after(() => { chromium.connect = origConnect; });
+
+  const revRes = await httpJson(api.url, 'POST', `/v1/films/${film}/review`, token, {});
+  const closeReport = await (closePromise ?? api.close());
+
+  assert.equal(closeTriggered, true, '应在审片补渲清理浏览器阶段触发关停');
+  assert.equal(reviewerCalls, 0, '关停期间绝不得调用 L5 审片模型');
+  assert.equal(revRes.status, 503, JSON.stringify(revRes));
+  assert.equal(revRes.env?.error?.code, 'busy.rev-conflict', JSON.stringify(revRes.env));
+
+  const ledgerRows = readFileSync(join(dataDir, 'meta', `${film}.ledger.jsonl`), 'utf8').trim().split('\n').map(JSON.parse);
+  const reviewRows = ledgerRows.filter((r) => r.step === 'review');
+  assert.equal(reviewRows.length, 1, JSON.stringify(reviewRows));
+  assert.equal(reviewRows[0].frames, 1, `跳过 L5 的 503 审片绝不得漏记已完成补渲帧：${JSON.stringify(reviewRows[0])}`);
+  assert.ok(reviewRows[0].gpuSeconds > 0, `跳过 L5 的 503 审片绝不得漏记已完成补渲显卡秒：${JSON.stringify(reviewRows[0])}`);
+  assert.ok(closeReport.usage.cost?.renderedFrames >= 1 || closeReport.usage.partialCost?.renderedFrames >= 1, JSON.stringify(closeReport.usage));
+});
+
+test('17) 审片补渲失败叠加片级账本写失败时按请求标识原地合并缺口记录，绝不把同一份已核实用量汇总两次', { skip: mediaSkip(), timeout: 120000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-api-rev-double-fail-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dataDir = join(dir, 'data');
+  const account = issueAccountToken(dataDir, { name: 'acct-dbl-fail' });
+  const fakeReviewer = {
+    review: async () => ({ model: 'fake', grade: '好', opinions: [], suggestedPredicates: [] }),
+  };
+  const api = await startServer({ dataDir, port: 0, reviewer: fakeReviewer });
+  t.after(() => api.close().catch(() => {}));
+
+  const created = await httpJson(api.url, 'POST', '/v1/films', account, {
+    template: 'title',
+    output: { size: [160, 90], fps: '24/1', frames: 12 },
+  });
+  const { film, token } = created.env.data;
+  const cur = (await httpJson(api.url, 'GET', `/v1/films/${film}/film`, token)).env.data;
+  const s0 = cur.film.shots[0];
+  const putRes = await httpJson(api.url, 'PUT', `/v1/films/${film}/film`, token, {
+    ...cur.film,
+    format: 'film/3.0',
+    rev: cur.rev,
+    shots: [
+      { ...s0, id: 's01', in: 0, out: 6 },
+      { ...s0, id: 's02', in: 6, out: 12 },
+    ],
+  });
+  assert.equal(putRes.status, 200);
+
+  const draft = await httpJson(api.url, 'POST', `/v1/films/${film}/render`, token, { tier: 'draft', wait: 30 });
+  let draftView = draft.env.data;
+  while (['queued', 'running'].includes(draftView.status)) {
+    draftView = (await httpJson(api.url, 'GET', `/v1/jobs/${draftView.job}?wait=30`, token)).env.data;
+  }
+  assert.equal(draftView.status, 'succeeded');
+  const draftRenderedFrames = draftView.cost.frames;
+
+  // 第 1 帧补渲成功，第 2 帧把片级账本替换成同名目录（令随后 store.ledger 必抛 EISDIR）并抛出帧源错误
+  const ledgerPath = join(dataDir, 'meta', `${film}.ledger.jsonl`);
+  const origConnect = chromium.connect;
+  let calls = 0;
+  chromium.connect = async (...args) => {
+    const b = await origConnect.apply(chromium, args);
+    const origNewPage = b.newPage.bind(b);
+    b.newPage = async (...pArgs) => {
+      const p = await origNewPage(...pArgs);
+      const origEval = p.evaluate.bind(p);
+      p.evaluate = async (fn, arg) => {
+        if (Array.isArray(arg) && arg.length === 4 && Array.isArray(arg[2])) {
+          calls += 1;
+          if (calls === 2) {
+            rmSync(ledgerPath, { recursive: true, force: true });
+            mkdirSync(ledgerPath, { recursive: true });
+            await new Promise((r) => setTimeout(r, 80));
+            throw new Error('simulated ENOSPC on second review keyframe');
+          }
+        }
+        return origEval(fn, arg);
+      };
+      return p;
+    };
+    return b;
+  };
+  t.after(() => { chromium.connect = origConnect; });
+
+  const revRes = await httpJson(api.url, 'POST', `/v1/films/${film}/review`, token, {});
+  assert.notEqual(revRes.status, 200);
+
+  const closeRes = await api.close();
+  assert.equal(closeRes.usage.complete, false, JSON.stringify(closeRes.usage));
+  assert.equal(closeRes.usage.cost, null, JSON.stringify(closeRes.usage));
+  const reviewRecords = closeRes.usage.usageRecords.filter((r) => r.step === 'review');
+  assert.equal(reviewRecords.length, 1, `双失败不得追加第二条审片记录：${JSON.stringify(reviewRecords)}`);
+  assert.equal(reviewRecords[0].verified.renderedFrames, 1, JSON.stringify(reviewRecords[0]));
+  assert.ok(reviewRecords[0].verified.gpuSeconds > 0, JSON.stringify(reviewRecords[0]));
+  assert.ok(reviewRecords[0].gaps.includes('source-error-inflight'), JSON.stringify(reviewRecords[0]));
+  assert.ok(reviewRecords[0].gaps.includes('ledger-write-failed'), JSON.stringify(reviewRecords[0]));
+  // 总 partialCost 严格等于 draft 帧数 + 1 帧补渲（绝不是 +2 帧）
+  assert.equal(closeRes.usage.partialCost.renderedFrames, draftRenderedFrames + 1, JSON.stringify(closeRes.usage));
 });

@@ -1,22 +1,19 @@
 // 北冥 API 服务进程收尾守卫：
-// 1. 监督进程（superviseServerProcess）：在主线程之外独立接收 SIGINT / SIGTERM / SIGHUP / IPC { type: 'stop' }，
-//    即使服务工作进程主线程正处于同步阻塞，也能严格按单调时钟上限强杀整棵受管进程树并保全最新核实证据。
-// 2. 服务进程内守卫（installServerShutdown）：收尾期间屏蔽外部抢先 process.exit，预热共享内存单调看门狗，
-//    跨平台（POSIX 受管后代树 + Windows taskkill /T /F）清理子进程树，绝不误伤共享进程组的旁观进程，
-//    并将已核实或标明缺口的独立计量回执原子写入 BEIMING_USAGE_RECEIPT（拒绝覆盖源码/媒体/未核验文件/末级符号链接）。
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+// 1. superviseServerProcess：在独立监督进程中托管工作进程，即时响应 SIGINT/SIGTERM/SIGHUP/IPC stop，
+//    硬截止路径零同步 ps/PowerShell（POSIX 直接按组/受管 PID 强杀，Windows 并发 taskkill 并限幅），隔离 stdout/stderr EPIPE。
+// 2. installServerShutdown：收尾期屏蔽抢先 process.exit，预热共享内存看门狗（直读受管 PID 与监督存活），
+//    监听监督 IPC 断开防 Windows 按 PID 停服务留孤儿，并原子写出定长计量回执（BEIMING_USAGE_RECEIPT）。
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { killProcessTreePid, listManagedPids } from '../host/page/gpu.mjs';
+import { listManagedEntries, listManagedPids, onManagedPidChange } from '../host/page/gpu.mjs';
 
 export const STOP_DEADLINE_MS = 30_000;
 export const USAGE_RECEIPT_ENV = 'BEIMING_USAGE_RECEIPT';
 
-const EXIT_SIGINT = 130;
-const EXIT_SIGTERM = 143;
-const EXISTING_USAGE_MAX_BYTES = 2 << 20;
+const EXIT_SIGINT = 130, EXIT_SIGTERM = 143, EXISTING_USAGE_MAX_BYTES = 2 << 20, WATCHDOG_MAX_PIDS = 64;
 const DISALLOWED_USAGE_EXTS = new Set([
   '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.rs', '.wgsl', '.wesl', '.glsl',
   '.sh', '.bash', '.zsh', '.ps1', '.bat', '.cmd', '.html', '.htm', '.css', '.md', '.txt',
@@ -54,48 +51,38 @@ function resolveCanonicalPath(p, depth = 0) {
 function isVerifiedUsageRecord(j) {
   if (!j || typeof j !== 'object' || Array.isArray(j)) return false;
   if (j.schemaVersion !== 1 || typeof j.command !== 'string' || !j.command.trim()) return false;
-  if (j.usage && typeof j.usage === 'object' && !Array.isArray(j.usage) && typeof j.usage.final === 'boolean') return true;
-  if (j.metered === true && typeof j.final === 'boolean') return true;
-  return false;
+  return Boolean((j.usage && typeof j.usage === 'object' && !Array.isArray(j.usage) && typeof j.usage.final === 'boolean')
+    || (j.metered === true && typeof j.final === 'boolean'));
 }
 
-/**
- * 守卫独立回执目标路径：
- * - 全部文件系统探测均在 try/catch 内隔离（如 /dev/null/usage.json 抛 ENOTDIR 时安全返回 ok: false）；
- * - 显式拒绝末级符号链接（含普通链接与悬空链接）及悬空父目录链接；
- * - 拒绝源码/媒体扩展名，仅允许新建或覆盖已核验的计量 JSON 文件。
- */
+/** 守卫独立回执目标路径：隔离全部 FS 探测，拒末级与任意现存祖先悬空符号链接、非目录、源码/媒体扩展名与未核验文件 */
 export function checkUsageTargetSafety(file) {
   try {
     if (typeof file !== 'string' || !file.trim()) return { ok: false, reason: '回执路径为空' };
     const abs = path.resolve(file.trim());
     const rawExt = path.extname(abs).toLowerCase();
-    if (DISALLOWED_USAGE_EXTS.has(rawExt)) {
-      return { ok: false, reason: `禁止向源码或媒体文件扩展名写入计量记录（${rawExt}）` };
+    if (DISALLOWED_USAGE_EXTS.has(rawExt)) return { ok: false, reason: `禁止向源码或媒体文件扩展名写入计量记录（${rawExt}）` };
+    if (fs.lstatSync(abs, { throwIfNoEntry: false })?.isSymbolicLink()) return { ok: false, reason: '目标路径是符号链接，拒绝写入或替换' };
+    for (let cur = path.dirname(abs), prev = ''; cur !== prev; prev = cur, cur = path.dirname(cur)) {
+      let lst;
+      try { lst = fs.lstatSync(cur, { throwIfNoEntry: false }); } catch (e) { return { ok: false, reason: `目标祖先路径不可访问（${e?.code ?? 'error'}）` }; }
+      if (!lst) continue;
+      if (lst.isSymbolicLink()) {
+        let st = null;
+        try { st = fs.statSync(cur, { throwIfNoEntry: false }); } catch { st = null; }
+        if (!st) return { ok: false, reason: '目标祖先目录包含悬空符号链接，拒绝写入' };
+        if (!st.isDirectory()) return { ok: false, reason: '目标祖先符号链接未指向目录，拒绝写入' };
+      } else if (!lst.isDirectory()) {
+        return { ok: false, reason: '目标祖先路径已存在且不是目录' };
+      }
     }
-    const rawLstat = fs.lstatSync(abs, { throwIfNoEntry: false });
-    if (rawLstat?.isSymbolicLink()) {
-      return { ok: false, reason: '目标路径是符号链接，拒绝写入或替换' };
-    }
-    const rawParent = path.dirname(abs);
-    const parentLstat = fs.lstatSync(rawParent, { throwIfNoEntry: false });
-    if (parentLstat?.isSymbolicLink() && !fs.existsSync(rawParent)) {
-      return { ok: false, reason: '目标父目录是悬空符号链接，拒绝写入' };
-    }
-    const canonParent = resolveCanonicalPath(rawParent);
+    const canonParent = resolveCanonicalPath(path.dirname(abs));
     const parentStat = fs.statSync(canonParent, { throwIfNoEntry: false });
-    if (parentStat && !parentStat.isDirectory()) {
-      return { ok: false, reason: '目标父路径已存在且不是目录' };
-    }
+    if (parentStat && !parentStat.isDirectory()) return { ok: false, reason: '目标父路径已存在且不是目录' };
     const resolvedTarget = path.join(canonParent, path.basename(abs));
     const targetExt = path.extname(resolvedTarget).toLowerCase();
-    if (DISALLOWED_USAGE_EXTS.has(targetExt)) {
-      return { ok: false, reason: `禁止向源码或媒体文件扩展名写入计量记录（${targetExt}）` };
-    }
-    const targetLstat = fs.lstatSync(resolvedTarget, { throwIfNoEntry: false });
-    if (targetLstat?.isSymbolicLink()) {
-      return { ok: false, reason: '解析后的目标路径是符号链接，拒绝写入或替换' };
-    }
+    if (DISALLOWED_USAGE_EXTS.has(targetExt)) return { ok: false, reason: `禁止向源码或媒体文件扩展名写入计量记录（${targetExt}）` };
+    if (fs.lstatSync(resolvedTarget, { throwIfNoEntry: false })?.isSymbolicLink()) return { ok: false, reason: '解析后的目标路径是符号链接，拒绝写入或替换' };
     const st = fs.statSync(resolvedTarget, { throwIfNoEntry: false });
     if (st) {
       if (!st.isFile()) return { ok: false, reason: '目标路径已存在且不是常规文件' };
@@ -110,21 +97,17 @@ export function checkUsageTargetSafety(file) {
   }
 }
 
-function compactUsageRecords(records, limit = 128) {
+export function compactUsageRecords(records, limit = 128) {
   if (!Array.isArray(records) || records.length === 0) return [];
   if (records.length <= limit) return records;
-  const head = Math.floor((limit - 1) / 2);
-  const tail = limit - 1 - head;
-  const mid = records.slice(head, records.length - tail);
+  const head = Math.floor((limit - 1) / 2), tail = limit - 1 - head, mid = records.slice(head, records.length - tail);
   let omittedFinal = 0, omittedGap = 0, omittedMs = 0, omittedFrames = 0;
   for (const r of mid) {
     if (r?.status === 'final') {
       omittedFinal += 1;
       if (Number.isFinite(r.gpuSeconds)) omittedMs += Math.round(r.gpuSeconds * 1000);
       if (Number.isSafeInteger(r.renderedFrames)) omittedFrames += r.renderedFrames;
-    } else {
-      omittedGap += 1;
-    }
+    } else omittedGap += 1;
   }
   return [
     ...records.slice(0, head),
@@ -133,7 +116,7 @@ function compactUsageRecords(records, limit = 128) {
   ];
 }
 
-/** 原子写出独立定长计量回执（BEIMING_USAGE_RECEIPT）；全程异常隔离，绝不抛错阻断信号注册或进程树清理 */
+/** 原子写出独立定长计量回执（BEIMING_USAGE_RECEIPT）；全程异常隔离 */
 export function writeUsageReceipt(body, { file = process.env[USAGE_RECEIPT_ENV] } = {}) {
   let tmp = null, fd = null;
   try {
@@ -172,102 +155,55 @@ export function writeUsageReceipt(body, { file = process.env[USAGE_RECEIPT_ENV] 
 function listWindowsDirectChildren(parentPid, execFileSyncImpl = execFileSync) {
   if (!Number.isSafeInteger(parentPid) || parentPid <= 1) return [];
   try {
-    const out = execFileSyncImpl(
-      'powershell',
-      ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter 'ParentProcessId=${parentPid}').ProcessId`],
-      { encoding: 'utf8', windowsHide: true, timeout: 5000 },
-    );
+    const out = execFileSyncImpl('powershell', ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter 'ParentProcessId=${parentPid}').ProcessId`], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
     return out.split(/\s+/).map(Number).filter((p) => Number.isSafeInteger(p) && p > 4 && p !== parentPid);
-  } catch {
-    return [];
-  }
+  } catch { return []; }
 }
 
-/**
- * 跨平台同步清理受管子进程树（主线程强退、看门狗与监督进程共用同一套所有权规则）：
- * - Windows：合并已登记受管 PID 与当前父进程的直接子进程，逐根执行 taskkill /PID <pid> /T /F（不提前杀父进程自身）；
- * - POSIX：仅沿父子关系收集受管/后代进程，仅对后代自建进程组（pgid === pid 且非受保护组）按组强杀，绝不误杀共享进程组的旁观进程。
- */
-export function killManagedProcessTrees({
-  parentPid = process.pid,
-  managedPids = listManagedPids(),
-  includeChildrenOfParent = true,
-  platform = process.platform,
-  execFileSyncImpl = execFileSync,
-  spawnSyncImpl = spawnSync,
-  killImpl = process.kill.bind(process),
-} = {}) {
-  const roots = new Set();
-  for (const p of managedPids ?? []) {
-    if (Number.isSafeInteger(p) && p > 1 && p !== process.pid && p !== parentPid) roots.add(p);
-  }
-  if (platform === 'win32') {
-    if (includeChildrenOfParent) {
-      for (const ch of listWindowsDirectChildren(parentPid, execFileSyncImpl)) roots.add(ch);
-    }
-    let count = 0;
-    for (const pid of roots) {
-      try {
-        spawnSyncImpl('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5000 });
-        count += 1;
-      } catch {}
-    }
-    return count;
-  }
-  let out;
-  try {
-    out = execFileSyncImpl('ps', ['-A', '-o', 'pid=,ppid=,pgid='], { encoding: 'utf8', timeout: 5000 });
-  } catch {
-    for (const pid of roots) { try { killImpl(pid, 'SIGKILL'); } catch {} }
-    return roots.size;
-  }
+function parsePosixDescendants(psOutput, parentPid, extraRoots = [], { includeChildrenOfParent = true, ownPid = process.pid } = {}) {
   const rows = [], byPid = new Map(), kids = new Map();
-  for (const line of out.split('\n')) {
-    const parts = line.trim().split(/\s+/).map(Number);
-    if (parts.length !== 3 || !parts.every(Number.isFinite)) continue;
-    const row = { pid: parts[0], ppid: parts[1], pgid: parts[2] };
-    rows.push(row);
-    byPid.set(row.pid, row);
-    (kids.get(row.ppid) ?? kids.set(row.ppid, []).get(row.ppid)).push(row);
+  for (const line of String(psOutput ?? '').split('\n')) {
+    const p = line.trim().split(/\s+/).map(Number);
+    if (p.length !== 3 || !p.every(Number.isFinite)) continue;
+    const row = { pid: p[0], ppid: p[1], pgid: p[2] };
+    rows.push(row); byPid.set(row.pid, row); (kids.get(row.ppid) ?? kids.set(row.ppid, []).get(row.ppid)).push(row);
   }
-  const own = byPid.get(parentPid) ?? byPid.get(process.pid);
-  const protectedPids = new Set([1, parentPid, process.pid]);
-  const protectedGroups = new Set([0, 1]);
+  const own = byPid.get(parentPid) ?? byPid.get(ownPid), selfRow = byPid.get(ownPid);
+  const protectedPids = new Set([1, parentPid, ownPid]), protectedGroups = new Set([0, 1]);
   if (own?.pgid > 1) protectedGroups.add(own.pgid);
-  const selfRow = byPid.get(process.pid);
   if (selfRow?.pgid > 1) protectedGroups.add(selfRow.pgid);
-  for (let cur = own?.ppid, depth = 0; cur > 1 && depth < 64; depth += 1) {
+  for (let cur = own?.ppid, d = 0; cur > 1 && d < 64; d += 1) {
     protectedPids.add(cur);
     const anc = byPid.get(cur);
     if (anc?.pgid > 1) protectedGroups.add(anc.pgid);
     cur = anc?.ppid ?? 0;
   }
-  const descendants = new Map();
-  const queue = [];
-  if (includeChildrenOfParent) queue.push(parentPid);
-  for (const pid of roots) {
-    if (!protectedPids.has(pid)) {
-      descendants.set(pid, byPid.get(pid) ?? { pid, ppid: 0, pgid: 0 });
-      queue.push(pid);
-    }
-  }
-  while (queue.length) {
-    for (const child of kids.get(queue.shift()) ?? []) {
-      if (protectedPids.has(child.pid) || descendants.has(child.pid)) continue;
-      descendants.set(child.pid, child);
-      queue.push(child.pid);
-    }
-  }
-  // 仅认由本进程后代自建的进程组（pgid === pid），绝不把共享外部进程组的旁观进程纳入强杀
+  const descendants = new Map(), queue = includeChildrenOfParent ? [parentPid] : [];
+  for (const pid of extraRoots) if (!protectedPids.has(pid)) { descendants.set(pid, byPid.get(pid) ?? { pid, ppid: 0, pgid: 0 }); queue.push(pid); }
+  while (queue.length) for (const ch of kids.get(queue.shift()) ?? []) if (!protectedPids.has(ch.pid) && !descendants.has(ch.pid)) { descendants.set(ch.pid, ch); queue.push(ch.pid); }
   const ownedGroups = new Set();
-  for (const d of descendants.values()) {
-    if (d.pgid === d.pid && d.pgid > 1 && !protectedGroups.has(d.pgid)) ownedGroups.add(d.pgid);
+  for (const d of descendants.values()) if (d.pgid === d.pid && d.pgid > 1 && !protectedGroups.has(d.pgid)) ownedGroups.add(d.pgid);
+  for (const r of rows) if (ownedGroups.has(r.pgid) && !protectedPids.has(r.pid) && !descendants.has(r.pid)) descendants.set(r.pid, r);
+  return { descendants, ownedGroups };
+}
+
+/** 跨平台同步清理受管子进程树：Windows taskkill /T /F；POSIX 仅按父子关系与自建进程组强杀，绝不误伤共享组旁观进程 */
+export function killManagedProcessTrees({
+  parentPid = process.pid, managedPids = listManagedPids(), includeChildrenOfParent = true,
+  platform = process.platform, psTimeoutMs = 5000, execFileSyncImpl = execFileSync, spawnSyncImpl = spawnSync, killImpl = process.kill.bind(process),
+} = {}) {
+  const roots = new Set();
+  for (const p of managedPids ?? []) if (Number.isSafeInteger(p) && p > 1 && p !== process.pid && p !== parentPid) roots.add(p);
+  if (platform === 'win32') {
+    if (includeChildrenOfParent) for (const ch of listWindowsDirectChildren(parentPid, execFileSyncImpl)) roots.add(ch);
+    let count = 0;
+    for (const pid of roots) { try { spawnSyncImpl('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 3000 }); count += 1; } catch {} }
+    return count;
   }
-  for (const row of rows) {
-    if (ownedGroups.has(row.pgid) && !protectedPids.has(row.pid) && !descendants.has(row.pid)) {
-      descendants.set(row.pid, row);
-    }
-  }
+  let out;
+  try { out = execFileSyncImpl('ps', ['-A', '-o', 'pid=,ppid=,pgid='], { encoding: 'utf8', timeout: psTimeoutMs }); }
+  catch { for (const pid of roots) { try { killImpl(pid, 'SIGKILL'); } catch {} } return roots.size; }
+  const { descendants, ownedGroups } = parsePosixDescendants(out, parentPid, [...roots], { includeChildrenOfParent });
   for (const g of ownedGroups) { try { killImpl(-g, 'SIGKILL'); } catch {} }
   for (const pid of descendants.keys()) { try { killImpl(pid, 'SIGKILL'); } catch {} }
   return descendants.size;
@@ -275,120 +211,113 @@ export function killManagedProcessTrees({
 
 export const killDescendantTrees = (parentPid = process.pid) => killManagedProcessTrees({ parentPid });
 
-function createPrewarmedWatchdog(parentPid = process.pid) {
+function killEntriesFastPosix(entries, protectedPids = new Set([1, process.pid])) {
+  for (const entry of entries) {
+    const pid = entry?.pid;
+    if (!Number.isSafeInteger(pid) || pid <= 1 || protectedPids.has(pid)) continue;
+    if (entry.detached) { try { process.kill(-pid, 'SIGKILL'); } catch {} }
+    try { process.kill(pid, 'SIGKILL'); } catch {}
+  }
+}
+
+function createPrewarmedWatchdog(parentPid = process.pid, { supervisorPid = null, workerDetached = false, supervisorGraceMs = 1500 } = {}) {
   try {
-    const sab = new SharedArrayBuffer(16);
-    const ctrl = new Int32Array(sab, 0, 2); // [0]: 0=idle, 1=armed, 2=stop
-    const deadlineView = new BigInt64Array(sab, 8, 1);
-    const script = `
-import { execFileSync, spawnSync } from 'node:child_process';
+    const sab = new SharedArrayBuffer(16 + WATCHDOG_MAX_PIDS * 8);
+    const ctrl = new Int32Array(sab, 0, 2), deadlineView = new BigInt64Array(sab, 8, 1), pidSlots = new Int32Array(sab, 16, WATCHDOG_MAX_PIDS * 2);
+    const script = `import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { workerData } from 'node:worker_threads';
-const { sab, parentPid } = workerData;
-const ctrl = new Int32Array(sab, 0, 2);
-const deadlineView = new BigInt64Array(sab, 8, 1);
-function killTrees() {
+const { sab, parentPid, supervisorPid, workerDetached, supervisorGraceMs, maxPids } = workerData;
+const ctrl = new Int32Array(sab, 0, 2), dl = new BigInt64Array(sab, 8, 1), slots = new Int32Array(sab, 16, maxPids * 2);
+const readManaged = () => {
+  const n = Math.min(maxPids, Math.max(0, Atomics.load(ctrl, 1))), out = [];
+  for (let i = 0; i < n; i++) { const pid = Atomics.load(slots, i * 2), f = Atomics.load(slots, i * 2 + 1); if (pid > 1 && pid !== parentPid) out.push({ pid, detached: (f & 1) === 1 }); }
+  return out;
+};
+const supAlive = () => { if (!(supervisorPid > 1)) return true; try { process.kill(supervisorPid, 0); return true; } catch (e) { return e && e.code === 'EPERM'; } };
+const killTrees = () => {
+  const managed = readManaged();
   if (process.platform === 'win32') {
-    try {
-      const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', "(Get-CimInstance Win32_Process -Filter 'ParentProcessId=" + parentPid + "').ProcessId"], { encoding: 'utf8', windowsHide: true, timeout: 4000 });
-      for (const pid of out.split(/\\s+/).map(Number)) {
-        if (Number.isSafeInteger(pid) && pid > 4 && pid !== parentPid) {
-          try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 4000 }); } catch {}
-        }
-      }
-    } catch {}
-    try { spawnSync('taskkill', ['/PID', String(parentPid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5000 }); } catch {}
+    for (const m of managed) { try { spawn('taskkill', ['/PID', String(m.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).unref(); } catch {} }
+    try { spawnSync('taskkill', ['/PID', String(parentPid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 250 }); } catch {}
+    try { process.kill(parentPid, 'SIGKILL'); } catch {}
     return;
   }
+  for (const m of managed) { if (m.detached) { try { process.kill(-m.pid, 'SIGKILL'); } catch {} } try { process.kill(m.pid, 'SIGKILL'); } catch {} }
+  if (workerDetached) { try { process.kill(-parentPid, 'SIGKILL'); } catch {} try { process.kill(parentPid, 'SIGKILL'); } catch {} return; }
   try {
-    const out = execFileSync('ps', ['-A', '-o', 'pid=,ppid=,pgid='], { encoding: 'utf8', timeout: 5000 });
     const rows = [], byPid = new Map(), kids = new Map();
-    for (const line of out.split('\\n')) {
-      const p = line.trim().split(/\\s+/).map(Number);
-      if (p.length !== 3 || !p.every(Number.isFinite)) continue;
-      const r = { pid: p[0], ppid: p[1], pgid: p[2] };
-      rows.push(r); byPid.set(r.pid, r);
-      if (!kids.has(r.ppid)) kids.set(r.ppid, []);
-      kids.get(r.ppid).push(r);
+    for (const l of execFileSync('ps', ['-A', '-o', 'pid=,ppid=,pgid='], { encoding: 'utf8', timeout: 200 }).split('\\n')) {
+      const p = l.trim().split(/\\s+/).map(Number); if (p.length !== 3 || !p.every(Number.isFinite)) continue;
+      const r = { pid: p[0], ppid: p[1], pgid: p[2] }; rows.push(r); byPid.set(r.pid, r);
+      if (!kids.has(r.ppid)) kids.set(r.ppid, []); kids.get(r.ppid).push(r);
     }
-    const own = byPid.get(parentPid);
-    const protPids = new Set([1, parentPid]);
-    const protGroups = new Set([0, 1]);
-    if (own && own.pgid > 1) protGroups.add(own.pgid);
-    for (let cur = own ? own.ppid : 0, d = 0; cur > 1 && d < 64; d += 1) {
-      protPids.add(cur);
-      const a = byPid.get(cur);
-      if (a && a.pgid > 1) protGroups.add(a.pgid);
-      cur = a ? a.ppid : 0;
-    }
+    const own = byPid.get(parentPid), pPids = new Set([1, parentPid]), pGrps = new Set([0, 1]);
+    if (own && own.pgid > 1) pGrps.add(own.pgid);
+    for (let cur = own ? own.ppid : 0, d = 0; cur > 1 && d < 64; d++) { pPids.add(cur); const a = byPid.get(cur); if (a && a.pgid > 1) pGrps.add(a.pgid); cur = a ? a.ppid : 0; }
     const desc = new Map(), q = [parentPid];
-    while (q.length) {
-      for (const ch of kids.get(q.shift()) || []) {
-        if (protPids.has(ch.pid) || desc.has(ch.pid)) continue;
-        desc.set(ch.pid, ch);
-        q.push(ch.pid);
-      }
-    }
-    const ownedGroups = new Set();
-    for (const d of desc.values()) if (d.pgid === d.pid && d.pgid > 1 && !protGroups.has(d.pgid)) ownedGroups.add(d.pgid);
-    for (const r of rows) if (ownedGroups.has(r.pgid) && !protPids.has(r.pid) && !desc.has(r.pid)) desc.set(r.pid, r);
-    for (const g of ownedGroups) { try { process.kill(-g, 'SIGKILL'); } catch {} }
+    while (q.length) for (const c of kids.get(q.shift()) || []) if (!pPids.has(c.pid) && !desc.has(c.pid)) { desc.set(c.pid, c); q.push(c.pid); }
+    const oGrps = new Set();
+    for (const d of desc.values()) if (d.pgid === d.pid && d.pgid > 1 && !pGrps.has(d.pgid)) oGrps.add(d.pgid);
+    for (const r of rows) if (oGrps.has(r.pgid) && !pPids.has(r.pid) && !desc.has(r.pid)) desc.set(r.pid, r);
+    for (const g of oGrps) { try { process.kill(-g, 'SIGKILL'); } catch {} }
     for (const pid of desc.keys()) { try { process.kill(pid, 'SIGKILL'); } catch {} }
   } catch {}
   try { process.kill(parentPid, 'SIGKILL'); } catch {}
-}
+};
+let orphanDl = null;
 for (;;) {
   const st = Atomics.load(ctrl, 0);
   if (st === 2) break;
   if (st === 0) {
-    Atomics.wait(ctrl, 0, 0);
+    if (supervisorPid > 1) {
+      if (!supAlive()) {
+        if (orphanDl === null) orphanDl = process.hrtime.bigint() + BigInt(supervisorGraceMs) * 1_000_000n;
+        const left = Number(orphanDl - process.hrtime.bigint()) / 1e6;
+        if (left <= 0) { killTrees(); break; }
+        Atomics.wait(ctrl, 0, 0, Math.max(1, Math.min(100, Math.ceil(left))));
+      } else Atomics.wait(ctrl, 0, 0, 100);
+    } else Atomics.wait(ctrl, 0, 0);
     continue;
   }
-  const deadline = Atomics.load(deadlineView, 0);
-  const leftMs = Number(deadline - process.hrtime.bigint()) / 1e6;
-  if (leftMs <= 0) {
-    killTrees();
-    break;
-  }
+  const leftMs = Number(Atomics.load(dl, 0) - process.hrtime.bigint()) / 1e6;
+  if (leftMs <= 0) { killTrees(); break; }
   Atomics.wait(ctrl, 0, 1, Math.max(1, Math.min(250, Math.ceil(leftMs))));
-}
-`;
-    const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(script)}`), { workerData: { sab, parentPid } });
+}`;
+    const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(script)}`), {
+      workerData: {
+        sab, parentPid,
+        supervisorPid: Number.isSafeInteger(supervisorPid) && supervisorPid > 1 ? supervisorPid : 0,
+        workerDetached: Boolean(workerDetached), supervisorGraceMs: Math.max(200, Math.round(supervisorGraceMs)), maxPids: WATCHDOG_MAX_PIDS,
+      },
+    });
     worker.on('error', () => {});
     worker.unref();
     return {
-      arm(deadlineNs) {
-        Atomics.store(deadlineView, 0, deadlineNs);
-        Atomics.store(ctrl, 0, 1);
-        Atomics.notify(ctrl, 0, 1);
+      setManaged(entries) {
+        const list = Array.isArray(entries) ? entries.slice(0, WATCHDOG_MAX_PIDS) : [];
+        let n = 0;
+        for (const e of list) {
+          const pid = Number(e?.pid);
+          if (!Number.isSafeInteger(pid) || pid <= 1 || pid === parentPid) continue;
+          Atomics.store(pidSlots, n * 2, pid);
+          Atomics.store(pidSlots, n * 2 + 1, e?.detached ? 1 : 0);
+          n += 1;
+        }
+        Atomics.store(ctrl, 1, n);
       },
-      stop() {
-        Atomics.store(ctrl, 0, 2);
-        Atomics.notify(ctrl, 0, 1);
-        worker.terminate().catch(() => {});
-      },
+      arm(deadlineNs) { Atomics.store(deadlineView, 0, deadlineNs); Atomics.store(ctrl, 0, 1); Atomics.notify(ctrl, 0, 1); },
+      stop() { Atomics.store(ctrl, 0, 2); Atomics.notify(ctrl, 0, 1); worker.terminate().catch(() => {}); },
     };
-  } catch {
-    return { arm() {}, stop() {} };
-  }
+  } catch { return { setManaged() {}, arm() {}, stop() {} }; }
 }
 
-function receiptBodyFromSummary(command, summary, fallbackGap, { final = true } = {}) {
+function receiptBodyFromSummary(command, summary, fallbackGap, { final = true, overrideInflightGap = false } = {}) {
   if (final && summary?.complete === true && summary.cost && !summary.costGap) {
-    return {
-      command,
-      final: true,
-      cost: summary.cost,
-      ...(Array.isArray(summary.usageRecords) && summary.usageRecords.length > 0 && { usageRecords: summary.usageRecords }),
-    };
+    return { command, final: true, cost: summary.cost, ...(Array.isArray(summary.usageRecords) && summary.usageRecords.length > 0 && { usageRecords: summary.usageRecords }) };
   }
-  const partial = summary?.partialCost ?? summary?.cost ?? null;
-  return {
-    command,
-    final,
-    costGap: summary?.costGap || fallbackGap || 'cleanup-failed',
-    ...(partial && { partialCost: partial }),
-    ...(Array.isArray(summary?.usageRecords) && summary.usageRecords.length > 0 && { usageRecords: summary.usageRecords }),
-  };
+  const partial = summary?.partialCost ?? summary?.cost ?? null, rawGap = summary?.costGap;
+  const costGap = (overrideInflightGap && (!rawGap || rawGap === 'jobs-still-running')) ? (fallbackGap || rawGap || 'cleanup-failed') : (rawGap || fallbackGap || 'cleanup-failed');
+  return { command, final, costGap, ...(partial && { partialCost: partial }), ...(Array.isArray(summary?.usageRecords) && summary.usageRecords.length > 0 && { usageRecords: summary.usageRecords }) };
 }
 
 function isReceiptFinalized(file) {
@@ -396,345 +325,263 @@ function isReceiptFinalized(file) {
     if (!file) return false;
     const safety = checkUsageTargetSafety(file);
     if (!safety.ok) return false;
-    const raw = fs.readFileSync(safety.target, 'utf8');
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(fs.readFileSync(safety.target, 'utf8'));
     return parsed?.metered === true && parsed?.final === true;
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
-/**
- * 在独立监督进程中托管服务工作进程：
- * 监督进程不执行任何阻塞操作，可即时响应 SIGINT / SIGTERM / SIGHUP / IPC { type: 'stop' } 并严格按单调时钟上限
- * 强杀已阻塞的工作进程及其整棵子进程树，绝不因工作进程主线程预阻塞而推迟硬截止。
- */
+function attachStdioGuard() {
+  let outClosed = !process.stdout.writable || process.stdout.destroyed;
+  let errClosed = !process.stderr.writable || process.stderr.destroyed;
+  const onOut = () => { outClosed = true; }, onErr = () => { errClosed = true; };
+  process.stdout.on('error', onOut); process.stdout.on('close', onOut);
+  process.stderr.on('error', onErr); process.stderr.on('close', onErr);
+  return {
+    writeOut(chunk) { if (!outClosed && !process.stdout.destroyed && process.stdout.writable) { try { process.stdout.write(chunk, () => {}); } catch { outClosed = true; } } },
+    writeErr(chunk) { if (!errClosed && !process.stderr.destroyed && process.stderr.writable) { try { process.stderr.write(chunk, () => {}); } catch { errClosed = true; } } },
+    flushAndExit(realExit, code, capMs = 150) {
+      let exited = false;
+      const bye = () => { if (!exited) { exited = true; realExit(code); } };
+      const canOut = !outClosed && !process.stdout.destroyed && process.stdout.writable;
+      const canErr = !errClosed && !process.stderr.destroyed && process.stderr.writable;
+      if (!canOut && !canErr) { bye(); return; }
+      const t = setTimeout(bye, Math.max(10, capMs)); t.unref?.();
+      const flushErr = () => { if (!canErr) { bye(); return; } try { process.stderr.write('', bye); } catch { bye(); } };
+      if (!canOut) { flushErr(); return; }
+      try { process.stdout.write('', flushErr); } catch { flushErr(); }
+    },
+    dispose() {
+      process.stdout.removeListener('error', onOut); process.stdout.removeListener('close', onOut);
+      process.stderr.removeListener('error', onErr); process.stderr.removeListener('close', onErr);
+    },
+  };
+}
+
+/** 独立监督进程：即时接管停止信号，硬截止路径零同步 ps/串行 PowerShell，显式处理 stdout/stderr EPIPE */
 export function superviseServerProcess({
-  execPath = process.execPath,
-  args,
-  env = process.env,
-  stopDeadlineMs = STOP_DEADLINE_MS,
-  receiptFile = env[USAGE_RECEIPT_ENV] || null,
-  command = 'beiming/api/cli.mjs serve',
+  execPath = process.execPath, args, env = process.env, stopDeadlineMs = STOP_DEADLINE_MS,
+  receiptFile = env[USAGE_RECEIPT_ENV] || null, command = 'beiming/api/cli.mjs serve',
 } = {}) {
   const limitMs = Number.isFinite(stopDeadlineMs) && stopDeadlineMs > 0 ? Math.round(stopDeadlineMs) : STOP_DEADLINE_MS;
-  const realExit = process.exit.bind(process);
-  if (receiptFile) {
-    writeUsageReceipt({ command, final: false }, { file: receiptFile });
-  }
-  const child = spawn(execPath, args, {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-  });
-  child.stdout?.on('data', (chunk) => { try { process.stdout.write(chunk); } catch {} });
-  child.stderr?.on('data', (chunk) => { try { process.stderr.write(chunk); } catch {} });
+  const realExit = process.exit.bind(process), stdio = attachStdioGuard();
+  if (receiptFile) writeUsageReceipt({ command, final: false }, { file: receiptFile });
+  const workerDetached = process.platform !== 'win32';
+  const child = spawn(execPath, args, { env, detached: workerDetached, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  child.stdout?.on('data', (c) => stdio.writeOut(c));
+  child.stderr?.on('data', (c) => stdio.writeErr(c));
 
-  let signalled = false;
-  let shuttingCode = null;
-  let finished = false;
-  let deadlineTimer = null;
-  let lastSummary = null;
+  let signalled = false, shuttingCode = null, finished = false, deadlineTimer = null, lastSummary = null, activeProbe = null;
+  const workerManagedPids = new Map(), preScannedTargets = new Map();
 
   child.on('message', (msg) => {
-    if (msg?.type === 'usage' && msg.summary && typeof msg.summary === 'object') {
-      lastSummary = msg.summary;
+    if (msg?.type === 'usage' && msg.summary && typeof msg.summary === 'object') lastSummary = msg.summary;
+    else if (msg?.type === 'managed-pids' && Array.isArray(msg.entries)) {
+      workerManagedPids.clear();
+      for (const e of msg.entries) {
+        const pid = Number(e?.pid);
+        if (Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid && pid !== child.pid) workerManagedPids.set(pid, { pid, detached: Boolean(e?.detached) });
+      }
     }
   });
 
-  const killWorkerTree = () => {
-    if (child.pid) {
-      killManagedProcessTrees({ parentPid: child.pid, managedPids: [child.pid], includeChildrenOfParent: true });
-      killProcessTreePid(child.pid);
-    }
-    try { child.kill('SIGKILL'); } catch {}
-  };
-
-  const finishWithExit = (code) => {
-    if (finished) return;
-    finished = true;
-    clearTimeout(deadlineTimer);
-    cleanupListeners();
-    let exited = false;
-    const bye = () => {
-      if (exited) return;
-      exited = true;
-      realExit(code);
-    };
-    const flushTimer = setTimeout(bye, 300);
-    flushTimer.unref?.();
+  const cancelProbe = () => { if (activeProbe) { try { activeProbe.kill('SIGKILL'); } catch {} activeProbe = null; } };
+  const kickOffAsyncPreScan = () => {
+    if (!child.pid || activeProbe) return;
+    const timeout = Math.max(50, Math.min(limitMs, 2000));
     try {
-      process.stdout.write('', () => {
-        try { process.stderr.write('', bye); } catch { bye(); }
-      });
-    } catch {
-      bye();
-    }
+      const p = process.platform === 'win32'
+        ? execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter 'ParentProcessId=${child.pid}').ProcessId`], { encoding: 'utf8', windowsHide: true, timeout }, (err, out) => {
+          if (activeProbe === p) activeProbe = null;
+          if (!err && out) for (const pid of out.split(/\s+/).map(Number)) if (Number.isSafeInteger(pid) && pid > 4 && pid !== process.pid && pid !== child.pid) preScannedTargets.set(pid, { pid, detached: true });
+        })
+        : execFile('ps', ['-A', '-o', 'pid=,ppid=,pgid='], { encoding: 'utf8', timeout }, (err, out) => {
+          if (activeProbe === p) activeProbe = null;
+          if (!err && out) {
+            const { descendants, ownedGroups } = parsePosixDescendants(out, child.pid, [...workerManagedPids.keys()], { includeChildrenOfParent: true });
+            for (const pid of descendants.keys()) preScannedTargets.set(pid, { pid, detached: ownedGroups.has(pid) });
+          }
+        });
+      p.unref?.();
+      activeProbe = p;
+    } catch {}
   };
 
+  const finishWithExit = (code, flushCapMs = 150) => {
+    if (finished) return;
+    finished = true; clearTimeout(deadlineTimer); cancelProbe(); cleanupListeners();
+    stdio.flushAndExit(realExit, code, flushCapMs);
+  };
+  const writeHardReceipt = (gap) => {
+    try { if (receiptFile && !isReceiptFinalized(receiptFile)) writeUsageReceipt(receiptBodyFromSummary(command, lastSummary, gap, { final: false, overrideInflightGap: true }), { file: receiptFile }); } catch {}
+  };
   const forceTerminate = (code, gap) => {
     if (finished) return;
-    killWorkerTree();
-    try {
-      if (receiptFile && !isReceiptFinalized(receiptFile)) {
-        writeUsageReceipt(receiptBodyFromSummary(command, lastSummary, gap, { final: false }), { file: receiptFile });
+    clearTimeout(deadlineTimer); cancelProbe();
+    const combined = new Map([...preScannedTargets, ...workerManagedPids]);
+    if (process.platform === 'win32') {
+      const roots = new Set([...(child.pid ? [child.pid] : []), ...combined.keys()]), killers = [];
+      for (const pid of roots) {
+        try { const k = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); k.unref?.(); killers.push(new Promise((r) => { k.once('exit', r); k.once('error', r); })); } catch {}
       }
-    } catch {}
-    finishWithExit(code);
+      try { child.kill('SIGKILL'); } catch {}
+      writeHardReceipt(gap);
+      if (!killers.length) { finishWithExit(code, 25); return; }
+      let settled = false;
+      const done = () => { if (!settled) { settled = true; finishWithExit(code, 25); } };
+      const cap = setTimeout(done, 120); cap.unref?.();
+      Promise.allSettled(killers).then(() => { clearTimeout(cap); done(); });
+      return;
+    }
+    killEntriesFastPosix(combined.values(), new Set([1, process.pid, child.pid].filter(Boolean)));
+    if (child.pid) {
+      if (workerDetached) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }
+      try { process.kill(child.pid, 'SIGKILL'); } catch {}
+    }
+    try { child.kill('SIGKILL'); } catch {}
+    writeHardReceipt(gap);
+    finishWithExit(code, 25);
   };
 
   const onStop = (sig, explicitCode) => {
     const code = explicitCode ?? (sig === 'SIGINT' ? EXIT_SIGINT : EXIT_SIGTERM);
     if (finished) return;
-    if (signalled) {
-      forceTerminate(code, 'interrupted-force-exit');
-      return;
-    }
-    signalled = true;
-    shuttingCode = code;
+    if (signalled) { forceTerminate(code, 'interrupted-force-exit'); return; }
+    signalled = true; shuttingCode = code;
+    kickOffAsyncPreScan();
     const deadlineNs = process.hrtime.bigint() + BigInt(limitMs) * 1_000_000n;
     const arm = () => {
       const leftMs = Number(deadlineNs - process.hrtime.bigint()) / 1e6;
-      if (leftMs <= 0) {
-        forceTerminate(code, 'shutdown-timeout');
-        return;
-      }
+      if (leftMs <= 0) { forceTerminate(code, 'shutdown-timeout'); return; }
       deadlineTimer = setTimeout(arm, Math.max(1, Math.ceil(leftMs)));
     };
     arm();
     try {
       if (child.connected) child.send({ type: 'stop', code, signal: sig, force: false });
       else if (process.platform !== 'win32' && child.pid) process.kill(child.pid, sig === 'SIGINT' ? 'SIGINT' : 'SIGTERM');
-    } catch {
-      try { if (process.platform !== 'win32' && child.pid) process.kill(child.pid, 'SIGTERM'); } catch {}
-    }
+    } catch { try { if (process.platform !== 'win32' && child.pid) process.kill(child.pid, 'SIGTERM'); } catch {} }
   };
 
-  const sigHandlers = [
-    ['SIGINT', () => onStop('SIGINT', EXIT_SIGINT)],
-    ['SIGTERM', () => onStop('SIGTERM', EXIT_SIGTERM)],
-    ['SIGHUP', () => onStop('SIGHUP', EXIT_SIGTERM)],
-  ];
+  const sigHandlers = [['SIGINT', () => onStop('SIGINT', EXIT_SIGINT)], ['SIGTERM', () => onStop('SIGTERM', EXIT_SIGTERM)], ['SIGHUP', () => onStop('SIGHUP', EXIT_SIGTERM)]];
   for (const [sig, fn] of sigHandlers) process.on(sig, fn);
   let onParentIpc = null;
-  if (process.send) {
-    onParentIpc = (m) => { if (m?.type === 'stop') onStop('SIGTERM', EXIT_SIGTERM); };
-    process.on('message', onParentIpc);
-    process.channel?.unref?.();
-  }
-  const cleanupListeners = () => {
-    for (const [sig, fn] of sigHandlers) process.removeListener(sig, fn);
-    if (onParentIpc) process.removeListener('message', onParentIpc);
-  };
+  if (process.send) { onParentIpc = (m) => { if (m?.type === 'stop') onStop('SIGTERM', EXIT_SIGTERM); }; process.on('message', onParentIpc); process.channel?.unref?.(); }
+  const cleanupListeners = () => { for (const [sig, fn] of sigHandlers) process.removeListener(sig, fn); if (onParentIpc) process.removeListener('message', onParentIpc); };
 
   return new Promise((resolve) => {
-    child.once('error', () => {
-      forceTerminate(signalled ? shuttingCode : 1, 'worker-spawn-failed');
-      resolve();
-    });
+    child.once('error', () => { forceTerminate(signalled ? shuttingCode : 1, 'worker-spawn-failed'); resolve(); });
     child.once('exit', (code, signal) => {
       if (finished) return resolve();
-      const exitCode = signalled
-        ? (code === EXIT_SIGINT || code === EXIT_SIGTERM ? code : shuttingCode)
-        : (code ?? (signal ? 1 : 0));
-      finishWithExit(exitCode);
+      finishWithExit(signalled ? (code === EXIT_SIGINT || code === EXIT_SIGTERM ? code : shuttingCode) : (code ?? (signal ? 1 : 0)));
       resolve();
     });
   });
 }
 
-/**
- * 为 API 服务进程安装信号与 IPC 停止收尾处理。
- * 支持在 startServer 完成前先安装（经 setApi 绑定实例），预热共享内存看门狗并在收尾期屏蔽外部抢先 process.exit。
- */
+/** 为 API 服务进程安装信号、IPC 停止及监督断开收尾守卫 */
 export function installServerShutdown({
-  api = null,
-  stopDeadlineMs = STOP_DEADLINE_MS,
-  receiptFile = process.env[USAGE_RECEIPT_ENV] || null,
-  command = 'beiming/api/cli.mjs serve',
-  isSupervisedWorker = false,
+  api = null, stopDeadlineMs = STOP_DEADLINE_MS, receiptFile = process.env[USAGE_RECEIPT_ENV] || null,
+  command = 'beiming/api/cli.mjs serve', isSupervisedWorker = false,
 } = {}) {
   const limitMs = Number.isFinite(stopDeadlineMs) && stopDeadlineMs > 0 ? Math.round(stopDeadlineMs) : STOP_DEADLINE_MS;
-  const realExit = process.exit.bind(process);
-  let boundApi = api;
-  let signalled = false;
-  let closeStarted = false;
-  let finalized = false;
-  let pendingCode = null;
-  let activeDeadlineNs = null;
-  let disposed = false;
-  let mainTimer = null;
-  const watchdog = createPrewarmedWatchdog(process.pid);
+  const realExit = process.exit.bind(process), stdio = attachStdioGuard();
+  const hasSupIpc = Boolean(isSupervisedWorker && process.send);
+  let boundApi = api, signalled = false, closeStarted = false, finalized = false, pendingCode = null, activeDeadlineNs = null, disposed = false, mainTimer = null;
+  const watchdog = createPrewarmedWatchdog(process.pid, {
+    supervisorPid: hasSupIpc ? process.ppid : null,
+    workerDetached: hasSupIpc && process.platform !== 'win32',
+    supervisorGraceMs: Math.min(limitMs + 200, 3000),
+  });
+  watchdog.setManaged(listManagedEntries());
+  const unsubscribePids = onManagedPidChange((entries) => watchdog.setManaged(entries));
+  if (receiptFile) writeUsageReceipt({ command, final: false }, { file: receiptFile });
 
-  if (receiptFile) {
-    writeUsageReceipt({ command, final: false }, { file: receiptFile });
-  }
-
-  const readSummary = (opts) => {
-    try {
-      return typeof boundApi?.usageSummary === 'function' ? boundApi.usageSummary(opts) : null;
-    } catch {
-      return null;
-    }
+  const readSummary = (opts) => { try { return typeof boundApi?.usageSummary === 'function' ? boundApi.usageSummary(opts) : null; } catch { return null; } };
+  const exitFlushed = (code, capMs = 150) => { clearTimeout(mainTimer); watchdog.stop(); stdio.flushAndExit(realExit, code, capMs); };
+  const killOwnChildrenFast = () => {
+    if (process.platform !== 'win32') killEntriesFastPosix(listManagedEntries(), new Set([1, process.pid]));
+    try { killManagedProcessTrees({ parentPid: process.pid, psTimeoutMs: 250 }); } catch {}
   };
-
-  const exitFlushed = (code) => {
-    clearTimeout(mainTimer);
-    watchdog.stop();
-    let exited = false;
-    const bye = () => {
-      if (exited) return;
-      exited = true;
-      realExit(code);
-    };
-    const flushTimer = setTimeout(bye, 500);
-    flushTimer.unref?.();
-    try {
-      process.stdout.write('', () => {
-        try { process.stderr.write('', bye); } catch { bye(); }
-      });
-    } catch {
-      bye();
-    }
-  };
-
   const forceExitWithGap = (code, gap) => {
     if (finalized) return;
     finalized = true;
-    try {
-      if (receiptFile) {
-        const summary = readSummary({ complete: false, costGap: gap });
-        writeUsageReceipt(receiptBodyFromSummary(command, summary, gap), { file: receiptFile });
-      }
-    } catch {}
-    try { killManagedProcessTrees({ parentPid: process.pid }); } catch {}
-    clearTimeout(mainTimer);
-    watchdog.stop();
-    realExit(code);
+    try { if (receiptFile) writeUsageReceipt(receiptBodyFromSummary(command, readSummary({ complete: false, costGap: gap }), gap, { final: true, overrideInflightGap: true }), { file: receiptFile }); } catch {}
+    killOwnChildrenFast(); clearTimeout(mainTimer); watchdog.stop(); realExit(code);
   };
-
   const finalizeClose = (code, closeRes) => {
     if (finalized) return;
-    if (activeDeadlineNs !== null && process.hrtime.bigint() >= activeDeadlineNs) {
-      forceExitWithGap(code, 'shutdown-timeout');
-      return;
-    }
+    if (activeDeadlineNs !== null && process.hrtime.bigint() >= activeDeadlineNs) { forceExitWithGap(code, 'shutdown-timeout'); return; }
     finalized = true;
-    const complete = Boolean(closeRes?.complete);
-    const costGap = closeRes?.costGap ?? (complete ? null : 'cleanup-failed');
+    const complete = Boolean(closeRes?.complete), costGap = closeRes?.costGap ?? (complete ? null : 'cleanup-failed');
     const summary = closeRes?.usage ?? readSummary({ complete, costGap });
     const trulyComplete = Boolean(complete && summary?.complete !== false && !summary?.costGap);
-    if (!trulyComplete) {
-      try { killManagedProcessTrees({ parentPid: process.pid }); } catch {}
-    }
+    if (!trulyComplete) killOwnChildrenFast();
     try {
       if (receiptFile) {
-        if (trulyComplete) {
-          const finalSummary = summary ?? { complete: true, cost: { gpuSeconds: 0, renderedFrames: 0 }, costGap: null, usageRecords: [] };
-          writeUsageReceipt(receiptBodyFromSummary(command, finalSummary, null), { file: receiptFile });
-        } else {
-          writeUsageReceipt(receiptBodyFromSummary(command, summary, costGap || 'cleanup-failed'), { file: receiptFile });
-        }
+        const body = trulyComplete
+          ? receiptBodyFromSummary(command, summary ?? { complete: true, cost: { gpuSeconds: 0, renderedFrames: 0 }, costGap: null, usageRecords: [] }, null)
+          : receiptBodyFromSummary(command, summary, costGap || 'cleanup-failed');
+        writeUsageReceipt(body, { file: receiptFile });
       }
     } catch {}
-    if (activeDeadlineNs !== null && process.hrtime.bigint() >= activeDeadlineNs) {
-      try { killManagedProcessTrees({ parentPid: process.pid }); } catch {}
-      clearTimeout(mainTimer);
-      watchdog.stop();
-      realExit(code);
-      return;
-    }
+    if (activeDeadlineNs !== null && process.hrtime.bigint() >= activeDeadlineNs) { killOwnChildrenFast(); clearTimeout(mainTimer); watchdog.stop(); realExit(code); return; }
     exitFlushed(code);
   };
-
   const closeBoundApi = (code) => {
     if (!boundApi || finalized || closeStarted) return;
     closeStarted = true;
-    const leftMs = activeDeadlineNs !== null
-      ? Math.max(1, Math.floor(Number(activeDeadlineNs - process.hrtime.bigint()) / 1e6))
-      : limitMs;
-    Promise.resolve()
-      .then(() => boundApi.close({ timeoutMs: leftMs }))
-      .then(
-        (res) => finalizeClose(code, res ?? { complete: true }),
-        () => finalizeClose(code, { complete: false, costGap: 'cleanup-failed' }),
-      );
+    const leftMs = activeDeadlineNs !== null ? Math.max(1, Math.floor(Number(activeDeadlineNs - process.hrtime.bigint()) / 1e6)) : limitMs;
+    Promise.resolve().then(() => boundApi.close({ timeoutMs: leftMs })).then(
+      (res) => finalizeClose(code, res ?? { complete: true }),
+      () => finalizeClose(code, { complete: false, costGap: 'cleanup-failed' }),
+    );
   };
-
   const runShutdown = (code) => {
     activeDeadlineNs = process.hrtime.bigint() + BigInt(limitMs) * 1_000_000n;
-    // 停止期间挡住任何外部代码（含浏览器启动器）抢先 process.exit
     process.exit = () => {};
-
-    const armMainDeadline = () => {
+    const arm = () => {
       const leftMs = Number(activeDeadlineNs - process.hrtime.bigint()) / 1e6;
-      if (leftMs <= 0) {
-        forceExitWithGap(code, 'shutdown-timeout');
-        return;
-      }
-      mainTimer = setTimeout(armMainDeadline, Math.max(1, Math.ceil(leftMs)));
+      if (leftMs <= 0) { forceExitWithGap(code, 'shutdown-timeout'); return; }
+      mainTimer = setTimeout(arm, Math.max(1, Math.ceil(leftMs)));
     };
-    armMainDeadline();
-    // 预热看门狗滞后 200ms：优先让主线程写完 shutdown-timeout 回执；主线程同步死锁时立刻兜底强杀整棵受管进程树
+    arm();
     watchdog.arm(activeDeadlineNs + 200_000_000n);
-
     closeBoundApi(code);
   };
-
-  const onSignal = (sig, explicitCode, { fromSupervisor = false, force = false } = {}) => {
+  const onSignal = (sig, explicitCode, { force = false } = {}) => {
     if (disposed) return;
     const code = explicitCode ?? (sig === 'SIGINT' ? EXIT_SIGINT : EXIT_SIGTERM);
     if (signalled) {
-      // 终端进程组同时向监督进程与工作进程投递首个 SIGINT 时，忽略监督进程随后转发的 force: false 重复停机通知，防止单次 Ctrl-C 触发强退
       if (isSupervisedWorker && !force) return;
       forceExitWithGap(code, 'interrupted-force-exit');
       return;
     }
-    signalled = true;
-    pendingCode = code;
-    void fromSupervisor;
-    runShutdown(code);
+    signalled = true; pendingCode = code; runShutdown(code);
   };
 
-  const handlers = [
-    ['SIGINT', () => onSignal('SIGINT', EXIT_SIGINT)],
-    ['SIGTERM', () => onSignal('SIGTERM', EXIT_SIGTERM)],
-    ['SIGHUP', () => onSignal('SIGHUP', EXIT_SIGTERM)],
-  ];
+  const handlers = [['SIGINT', () => onSignal('SIGINT', EXIT_SIGINT)], ['SIGTERM', () => onSignal('SIGTERM', EXIT_SIGTERM)], ['SIGHUP', () => onSignal('SIGHUP', EXIT_SIGTERM)]];
   for (const [sig, fn] of handlers) process.on(sig, fn);
-
-  let onIpc = null;
+  let onIpc = null, onIpcDisconnect = null;
   if (process.send) {
-    onIpc = (m) => {
-      if (m?.type === 'stop') {
-        const code = m.code === EXIT_SIGINT ? EXIT_SIGINT : EXIT_SIGTERM;
-        onSignal(code === EXIT_SIGINT ? 'SIGINT' : 'SIGTERM', code, { fromSupervisor: true, force: m.force === true });
-      }
-    };
+    onIpc = (m) => { if (m?.type === 'stop') { const c = m.code === EXIT_SIGINT ? EXIT_SIGINT : EXIT_SIGTERM; onSignal(c === EXIT_SIGINT ? 'SIGINT' : 'SIGTERM', c, { force: m.force === true }); } };
     process.on('message', onIpc);
+    if (isSupervisedWorker) {
+      onIpcDisconnect = () => onSignal('SIGTERM', EXIT_SIGTERM, { force: false });
+      process.on('disconnect', onIpcDisconnect);
+    }
     process.channel?.unref?.();
   }
 
   return {
     isSignalled: () => signalled,
-    setApi(nextApi) {
-      boundApi = nextApi;
-      if (signalled && pendingCode !== null) closeBoundApi(pendingCode);
-    },
-    abortStartup(gap = 'startup-failed') {
-      if (signalled && pendingCode !== null) {
-        forceExitWithGap(pendingCode, gap);
-        return true;
-      }
-      this.dispose();
-      return false;
-    },
+    setApi(nextApi) { boundApi = nextApi; if (signalled && pendingCode !== null) closeBoundApi(pendingCode); },
+    abortStartup(gap = 'startup-failed') { if (signalled && pendingCode !== null) { forceExitWithGap(pendingCode, gap); return true; } this.dispose(); return false; },
     dispose() {
       if (disposed) return;
-      disposed = true;
+      disposed = true; unsubscribePids();
       for (const [sig, fn] of handlers) process.removeListener(sig, fn);
       if (onIpc) process.removeListener('message', onIpc);
-      clearTimeout(mainTimer);
-      watchdog.stop();
+      if (onIpcDisconnect) process.removeListener('disconnect', onIpcDisconnect);
+      clearTimeout(mainTimer); watchdog.stop(); stdio.dispose();
       if (!finalized) process.exit = realExit;
     },
   };

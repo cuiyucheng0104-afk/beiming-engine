@@ -388,7 +388,7 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
 
   const server = createServer(async (req, res) => {
     const start = monotonicMs();
-    let route, id, result, releaseBudgetLease, status = 200;
+    let route, id, result, releaseBudgetLease, reviewId = null, status = 200;
     try {
       try {
         const target = new URL(req.url, 'http://localhost');
@@ -430,9 +430,15 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
           const { releaseBudgetLease: _drop, ...clean } = result;
           result = clean;
         }
+        if (typeof result?.reviewId === 'string') {
+          reviewId = result.reviewId;
+          const { reviewId: _dropId, ...clean } = result;
+          result = clean;
+        }
         if (route.id === 'films-create') id = result.data.film;
         if (result.ok === false) status = httpStatusOf(result.code);
       } catch (e) {
+        if (typeof e?.ledgerCost?.reviewId === 'string') reviewId = e.ledgerCost.reviewId;
         const frames = Number.isFinite(e?.ledgerCost?.frames) ? e.ledgerCost.frames : 0;
         const gpuSeconds = Number.isFinite(e?.ledgerCost?.gpuSeconds) ? e.ledgerCost.gpuSeconds : 0;
         const tokens = Number.isFinite(e?.ledgerCost?.tokens) ? e.ledgerCost.tokens : 0;
@@ -447,7 +453,7 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
                 ...(usageIncomplete ? { usageComplete: false, ...(costGap ? { costGap } : {}) } : {}),
               });
             } catch {
-              if (route.id === 'review') work.recordLedgerWriteGap(id, { step: route.id, frames, gpuSeconds });
+              if (route.id === 'review') work.recordLedgerWriteGap(id, { step: route.id, reviewId, frames, gpuSeconds });
             }
           }
           return;
@@ -495,8 +501,8 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
             ...(result.usageComplete === false ? { usageComplete: false, ...(result.costGap ? { costGap: result.costGap } : {}) } : {}),
           });
         } catch {
-          if (route.id === 'review' && ((result.frames ?? 0) > 0 || (result.gpuSeconds ?? 0) > 0)) {
-            work.recordLedgerWriteGap(id, { step: route.id, frames: result.frames ?? 0, gpuSeconds: result.gpuSeconds ?? 0 });
+          if (route.id === 'review' && ((result.frames ?? 0) > 0 || (result.gpuSeconds ?? 0) > 0 || result.usageComplete === false)) {
+            work.recordLedgerWriteGap(id, { step: route.id, reviewId, frames: result.frames ?? 0, gpuSeconds: result.gpuSeconds ?? 0 });
           }
         }
       }
