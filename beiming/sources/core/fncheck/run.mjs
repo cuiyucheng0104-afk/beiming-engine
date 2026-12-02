@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { CliError, defineCommand, isMain, runCli, usageError } from '../../../../tools/lib/cli.mjs';
+import { CliError, defineCommand, isMain, runCli, usageError } from '../../../kernel/cli.mjs';
 import { buildRenderer } from '../chassis/build.mjs';
 import { COMMIT, OUT, TAG, buildRef, runRef, runStdin } from './cycles/build.mjs';
 import { compare, ulpBias } from './compare.mjs';

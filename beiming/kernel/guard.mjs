@@ -11,21 +11,6 @@ const newRoot = 'beiming';
 const legacyRoots = ['engine', 'tools', 'routes', 'films', 'site', 'cases'];
 const archives = new Set(['cases/vendor', 'cases/source']);
 const extensions = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx', '.py']);
-// 核心线当前冻结。仅保留现有工具的精确“调用文件 → 导入拼写”；拆仓检查忽略这张表。
-const pendingCoreImports = new Map([
-  ['beiming/sources/core/chassis/freeze.mjs', '../../../../tools/lib/cli.mjs'],
-  ['beiming/sources/core/chassis/imaging.mjs', '../../../../tools/lib/cli.mjs'],
-  ['beiming/sources/core/chassis/level2.mjs', '../../../../tools/lib/cli.mjs'],
-  ['beiming/sources/core/chassis/level3.mjs', '../../../../tools/lib/cli.mjs'],
-  ['beiming/sources/core/chassis/level4.mjs', '../../../../tools/lib/cli.mjs'],
-  ['beiming/sources/core/chassis/level5.mjs', '../../../../tools/lib/cli.mjs'],
-  ['beiming/sources/core/chassis/level6.mjs', '../../../../tools/lib/cli.mjs'],
-  ['beiming/sources/core/chassis/lightpaths.mjs', '../../../../tools/lib/cli.mjs'],
-  ['beiming/sources/core/chassis/localhits.mjs', '../../../../tools/lib/cli.mjs'],
-  ['beiming/sources/core/chassis/regress.mjs', '../../../../tools/lib/cli.mjs'],
-  ['beiming/sources/core/fncheck/run.mjs', '../../../../tools/lib/cli.mjs'],
-  ['beiming/sources/core/fncheck/gpu.mjs', '../../../../engine/render/lib/gpu.mjs'],
-]);
 // 发行片单的卡指纹覆盖自测源码，保留已核验的原始字节；拆仓时重新验证这些卡。
 const lockedCardTests = new Map([
   ['beiming/cards/assembly/explode/selftest.test.mjs', '../../../../tools/env/py.mjs'],
@@ -1126,7 +1111,7 @@ export function checkArchitecture(repoRoot, options = {}) {
       }
       if (directory === newRoot && target !== undefined && !isWithin(target, newRoot)) {
         const lockedTest = lockedCardTests.get(file) === specifier;
-        if (options?.standalone || (!lockedTest && pendingCoreImports.get(file) !== specifier)) {
+        if (options?.standalone || !lockedTest) {
           addProblem(lockedTest ? 'locked-card-test-import' : 'no-legacy-import', file, `新目录引用了目录外的仓库模块（${target || '.'}）`);
         }
       }
