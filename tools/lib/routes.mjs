@@ -1,13 +1,17 @@
-// 北冥仓库 · 路线注册表的唯一读取口：读 routes/routes.json、校验结构、按 id 或别名找路线、把「下一步」命令展开成可执行的形式。
-// new-film、repo-check 与以后的 film 命令都用它，不各自硬编码 a / b / c。
+// 北冥仓库 · 路线注册表的唯一读取口：读 routes/routes.json、校验结构、归一化渲染器字段、按 id 或别名找路线、把「下一步」命令展开成可执行的形式。
+// new-film、repo-check、work-plan 与 engine/production/routes.js 全部共用它，不各自重复读 JSON 或硬编码 a / b / c / d。
 //
-//   readRegistry(root)               → { raw, error }               只读不抛错（给 repo-check 报告用）
-//   validateRegistry(raw, { root })  → [{ path, message, hint }]    结构与路径诊断，空数组 = 合格
-//   loadRegistry(root)               → Registry                     不合格时抛 CliError(contract.registry)
-//   registry.resolve('beiming')      → { route, via: 'alias' }      id 或别名；找不到返回 null
-//   expandSteps(steps, vars)         → [{ stage, title, argv, env, requires, output }]   把 {dir} {name} {size} … 换成实际值
-//   validateSteps(steps, where)      → [{ path, message, hint }]    步骤格式诊断（注册表与模版 film.json 的 next 共用）
-//   formatStep(step, { platform })   → { command, notes }           给人看的一行命令（POSIX sh 或 PowerShell 写法）
+//   readRegistry(root)                  → { raw, error, code }         只读不抛错（给 repo-check 与 engine/production 共用）
+//   normalizeRouteRenderers(route)      → { defaultRenderer, renderer, renderers } 统一默认渲染器（单数）与支持列表（数组）
+//   normalizeRouteEntry(route, fallback?) → 归一化路线条目（保留向后兼容读取，不静默覆写 routes.json 的渲染器字段）
+//   buildRouteAliases(routes)           → Map<tokenLower, id>          唯一别名映射构造器
+//   resolveRouteToken(value, routes, aliases?) → { id, alias, via, route } | null
+//   validateRegistry(raw, { root })     → [{ path, message, hint }]    结构与路径诊断，空数组 = 合格
+//   loadRegistry(root)                  → Registry                     不合格时抛 CliError(contract.registry)
+//   registry.resolve('beiming')         → { route, via: 'alias' }      id 或别名；找不到返回 null
+//   expandSteps(steps, vars)            → [{ stage, title, argv, env, requires, output }]   把 {dir} {name} {size} … 换成实际值
+//   validateSteps(steps, where)         → [{ path, message, hint }]    步骤格式诊断（注册表与模版 film.json 的 next 共用）
+//   formatStep(step, { platform })      → { command, notes }           给人看的一行命令（POSIX sh 或 PowerShell 写法）
 //   filmVars({ dir, name, dur, fps, width, height }) → 命令模版可用的全部变量
 // 字段含义见 docs/CLI.md「路线注册表」。
 import { existsSync, readFileSync, statSync } from 'node:fs';
@@ -32,9 +36,82 @@ export function isRepoPath(p) {
 
 export function readRegistry(root) {
   const file = join(root, REGISTRY_PATH);
-  if (!existsSync(file)) return { raw: null, error: `${REGISTRY_PATH} 不存在` };
-  try { return { raw: JSON.parse(readFileSync(file, 'utf8')), error: null }; }
-  catch (e) { return { raw: null, error: `${REGISTRY_PATH} 不是合法 JSON（${e.message}）` }; }
+  if (!existsSync(file)) return { raw: null, error: `${REGISTRY_PATH} 不存在`, code: 'not-found' };
+  let text;
+  try { text = readFileSync(file, 'utf8'); }
+  catch (e) { return { raw: null, error: `${REGISTRY_PATH} 读取失败（${e.code ?? e.message}）`, code: 'unreadable' }; }
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  try { return { raw: JSON.parse(text), error: null, code: null }; }
+  catch (e) { return { raw: null, error: `${REGISTRY_PATH} 不是合法 JSON（${e.message}）`, code: 'json-invalid' }; }
+}
+
+/**
+ * 统一单条路线的渲染器字段语义：
+ * - 规范写法：defaultRenderer（单数字符串）+ renderers（非空字符串数组）
+ * - 向后兼容旧写法：renderer 为字符串数组时视为 renderers（默认取首项）；renderer 为单数字符串时视为 defaultRenderer。
+ * 归一化后同时给出 defaultRenderer、renderer（与 defaultRenderer 同值，单数）与 renderers（支持列表数组）。
+ */
+export function normalizeRouteRenderers(route) {
+  const rawList = Array.isArray(route?.renderers)
+    ? route.renderers
+    : (Array.isArray(route?.renderer) ? route.renderer : null);
+  const renderers = rawList
+    ? rawList.filter(isStr)
+    : (isStr(route?.defaultRenderer)
+      ? [route.defaultRenderer]
+      : (isStr(route?.renderer) ? [route.renderer] : []));
+  const defaultRenderer = isStr(route?.defaultRenderer)
+    ? route.defaultRenderer
+    : (isStr(route?.renderer) ? route.renderer : (renderers[0] ?? null));
+  return {
+    defaultRenderer,
+    renderer: defaultRenderer,
+    renderers: [...renderers],
+  };
+}
+
+/** 归一化路线条目：仅在路线未声明字段时回退到 fallback，绝不静默覆写 routes.json 写明的渲染器或后端。 */
+export function normalizeRouteEntry(route, fallback = null) {
+  const hasOwnRenderer = route?.defaultRenderer !== undefined || route?.renderers !== undefined || route?.renderer !== undefined;
+  const rendererInfo = hasOwnRenderer
+    ? normalizeRouteRenderers(route)
+    : normalizeRouteRenderers(fallback);
+  const backends = Array.isArray(route?.backends)
+    ? [...route.backends]
+    : (Array.isArray(fallback?.backends) ? [...fallback.backends] : null);
+  const aliases = Array.isArray(route?.aliases)
+    ? [...route.aliases]
+    : (Array.isArray(fallback?.aliases) ? [...fallback.aliases] : []);
+  return {
+    ...(fallback ?? {}),
+    ...route,
+    backends,
+    aliases,
+    defaultRenderer: rendererInfo.defaultRenderer,
+    renderer: rendererInfo.renderer,
+    renderers: rendererInfo.renderers,
+  };
+}
+
+/** 构造路线别名映射：id、目录名 slug、旧路线名 legacyId 与 aliases 数组统一映射到规范 id（小写）。 */
+export function buildRouteAliases(routes) {
+  const aliases = new Map();
+  for (const r of routes) {
+    const tokens = [r.id, r.slug, r.legacyId, ...(Array.isArray(r.aliases) ? r.aliases : [])].filter(isStr);
+    for (const a of tokens) aliases.set(String(a).toLowerCase(), r.id);
+  }
+  return aliases;
+}
+
+/** 按 id 或别名解析路线（大小写不敏感）。 */
+export function resolveRouteToken(value, routes, aliases = buildRouteAliases(routes)) {
+  if (typeof value !== 'string') return null;
+  const lower = value.trim().toLowerCase();
+  const id = aliases.get(lower);
+  if (!id) return null;
+  const route = routes.find(r => r.id === id) ?? null;
+  if (!route) return null;
+  return { id, alias: id !== value, via: id === lower ? 'id' : 'alias', route };
 }
 
 /** 校验一组步骤（注册表与模版 film.json 的 next 共用这份格式）。 */
@@ -109,8 +186,30 @@ export function validateRegistry(raw, { root } = {}) {
     else if (r.legacyId !== null && !(typeof r.legacyId === 'string' && Array.isArray(r.aliases) && r.aliases.includes(r.legacyId))) out.push({ path: `${p}.legacyId`, message: `legacyId ${JSON.stringify(r.legacyId)} 要么是 null，要么同时列在 aliases 里` });
     if (!Array.isArray(r.backends) || !r.backends.length || !r.backends.every(x => typeof x === 'string' && SLUG_RE.test(x))) out.push({ path: `${p}.backends`, message: '要写成非空数组：film.json 的 backend 允许的取值（与 engine/production/film.js 一致）' });
     else if (isStr(r.backend) && !r.backends.includes(r.backend)) out.push({ path: `${p}.backend`, message: `默认 backend ${JSON.stringify(r.backend)} 不在 backends 里` });
-    if (!Array.isArray(r.renderer) || !r.renderer.length) out.push({ path: `${p}.renderer`, message: '要写成非空数组，取 renderers 里的 id' });
-    else for (const x of r.renderer) if (!(x in renderers)) out.push({ path: `${p}.renderer`, message: `渲染器 ${x} 不在 renderers 表里` });
+    if (!Array.isArray(r.renderers) || !r.renderers.length || !r.renderers.every(isStr)) {
+      out.push({ path: `${p}.renderers`, message: '要写成非空字符串数组，取 renderers 里的 id' });
+    } else {
+      for (const x of r.renderers) if (!(x in renderers)) out.push({ path: `${p}.renderers`, message: `渲染器 ${x} 不在 renderers 表里` });
+    }
+    if (!isStr(r.defaultRenderer)) {
+      out.push({ path: `${p}.defaultRenderer`, message: '要写默认渲染器 id（单数，取本路线 renderers 里的 id）' });
+    } else if (!(r.defaultRenderer in renderers)) {
+      out.push({ path: `${p}.defaultRenderer`, message: `默认渲染器 ${r.defaultRenderer} 不在 renderers 表里` });
+    } else if (Array.isArray(r.renderers) && !r.renderers.includes(r.defaultRenderer)) {
+      out.push({ path: `${p}.defaultRenderer`, message: `默认渲染器 ${JSON.stringify(r.defaultRenderer)} 不在 renderers 里` });
+    }
+    if (r.renderer !== undefined) {
+      if (Array.isArray(r.renderer)) {
+        out.push({ path: `${p}.renderer`, message: 'renderer 不再写成数组：请统一使用 defaultRenderer（单数）与 renderers（数组）' });
+        for (const x of r.renderer) if (!isStr(x) || !(x in renderers)) out.push({ path: `${p}.renderer`, message: `渲染器 ${x} 不在 renderers 表里` });
+      } else if (!isStr(r.renderer)) {
+        out.push({ path: `${p}.renderer`, message: 'renderer 必须是与 defaultRenderer 一致的渲染器 id' });
+      } else if (!(r.renderer in renderers)) {
+        out.push({ path: `${p}.renderer`, message: `渲染器 ${r.renderer} 不在 renderers 表里` });
+      } else if (isStr(r.defaultRenderer) && r.renderer !== r.defaultRenderer) {
+        out.push({ path: `${p}.renderer`, message: `renderer ${JSON.stringify(r.renderer)} 与 defaultRenderer ${JSON.stringify(r.defaultRenderer)} 不一致` });
+      }
+    }
     if (!Array.isArray(r.upstream)) out.push({ path: `${p}.upstream`, message: '要写成数组（没有上游写 []）' });
     else r.upstream.forEach((u, j) => {
       if (!isObj(u) || !isStr(u.name) || !isStr(u.repository) || !isStr(u.license)) out.push({ path: `${p}.upstream[${j}]`, message: '要有 name、repository、license' });
@@ -141,19 +240,18 @@ export function validateRegistry(raw, { root } = {}) {
 export class Registry {
   constructor(raw) {
     this.raw = raw;
-    this.routes = raw.routes;
+    this.routes = raw.routes.map(r => normalizeRouteEntry(r));
     this.renderers = raw.renderers;
     this.defaultProfile = raw.defaultProfile;
-    this.ids = raw.routes.map(r => r.id);
+    this.ids = this.routes.map(r => r.id);
+    this.aliases = buildRouteAliases(this.routes);
   }
   get(id) { return this.routes.find(r => r.id === id) ?? null; }
   /** 按 id 或别名（大小写不敏感）找路线。 */
   resolve(token) {
-    const t = String(token ?? '').trim().toLowerCase();
-    const byId = this.routes.find(r => r.id === t);
-    if (byId) return { route: byId, via: 'id' };
-    const byAlias = this.routes.find(r => (r.aliases ?? []).includes(t));
-    return byAlias ? { route: byAlias, via: 'alias' } : null;
+    if (token === null || token === undefined) return null;
+    const hit = resolveRouteToken(String(token), this.routes, this.aliases);
+    return hit ? { route: hit.route, via: hit.via } : null;
   }
   /** 「a（北冥风格路线 · WebGL 三渲二）、b（…）」这样的一句，给报错与帮助用。 */
   describeIds() { return this.routes.map(r => `${r.id}（${r.brand}）`).join('、'); }

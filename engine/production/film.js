@@ -28,7 +28,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import process from 'node:process';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { canonicalRoute, normalizeRelativePath, validateProjectSpec } from './project.js';
+import { DEFAULT_BACKEND, canonicalRoute, normalizeRelativePath, validateProjectSpec } from './project.js';
 import { BUILTIN_ROUTES, loadRouteRegistry, resolveRoute } from './routes.js';
 import { checkAssets, loadRegistry as loadAssetRegistry, resolveAsset } from '../assets/manifest.js';
 import { REPO_ROOT, formatJson, readJsonFile, sha256Text, writeJsonAtomic } from './io.js';
@@ -277,8 +277,6 @@ export function ffprobeExpect(profileOrId, profiles = loadProfiles()) {
 export { BUILTIN_ROUTES, loadRouteRegistry, resolveRoute };
 
 // ───────────────────────── v1 → v2 ─────────────────────────
-
-const DEFAULT_BACKEND = { a: 'three', b: 'native', c: 'canvas', d: 'pathtrace' };
 
 /**
  * v1 记录 { route, title, dur, fps, size, native?, poster?, cuecheck? } 升级成 v2。纯函数：has(相对路径) 告诉它作品目录里有哪些文件。
