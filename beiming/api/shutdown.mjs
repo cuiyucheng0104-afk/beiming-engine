@@ -357,6 +357,55 @@ function attachStdioGuard() {
   };
 }
 
+function startAsyncChildPreScan(targetPid, { timeoutMs = 2000, getExtraRoots = () => [], onFound } = {}) {
+  if (!Number.isSafeInteger(targetPid) || targetPid <= 1) return { cancel() {} };
+  const timeout = Math.max(50, Math.min(timeoutMs, 2000));
+  let proc = null;
+  try {
+    proc = process.platform === 'win32'
+      ? execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter 'ParentProcessId=${targetPid}').ProcessId`], { encoding: 'utf8', windowsHide: true, timeout }, (err, out) => {
+        proc = null;
+        const entries = [];
+        if (!err && out) {
+          for (const pid of out.split(/\s+/).map(Number)) {
+            if (Number.isSafeInteger(pid) && pid > 4 && pid !== process.pid && pid !== targetPid) entries.push({ pid, detached: true });
+          }
+        }
+        onFound?.(entries);
+      })
+      : execFile('ps', ['-A', '-o', 'pid=,ppid=,pgid='], { encoding: 'utf8', timeout }, (err, out) => {
+        proc = null;
+        const entries = [];
+        if (!err && out) {
+          const { descendants, ownedGroups } = parsePosixDescendants(out, targetPid, getExtraRoots(), { includeChildrenOfParent: true });
+          for (const pid of descendants.keys()) entries.push({ pid, detached: ownedGroups.has(pid) });
+        }
+        onFound?.(entries);
+      });
+    proc.unref?.();
+  } catch {}
+  return { cancel() { if (proc) { try { proc.kill('SIGKILL'); } catch {} proc = null; } } };
+}
+
+function killWindowsRootsConcurrent(roots, onDone, capMs = 120) {
+  const list = [...roots].filter((pid) => Number.isSafeInteger(pid) && pid > 4 && pid !== process.pid);
+  if (!list.length) { onDone(); return; }
+  const killers = [];
+  for (const pid of list) {
+    try {
+      const k = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      k.unref?.();
+      killers.push(new Promise((r) => { k.once('exit', r); k.once('error', r); }));
+    } catch {}
+  }
+  if (!killers.length) { onDone(); return; }
+  let settled = false;
+  const done = () => { if (!settled) { settled = true; onDone(); } };
+  const cap = setTimeout(done, capMs);
+  cap.unref?.();
+  Promise.allSettled(killers).then(() => { clearTimeout(cap); done(); });
+}
+
 /** 独立监督进程：即时接管停止信号，硬截止路径零同步 ps/串行 PowerShell，显式处理 stdout/stderr EPIPE */
 export function superviseServerProcess({
   execPath = process.execPath, args, env = process.env, stopDeadlineMs = STOP_DEADLINE_MS,
@@ -384,26 +433,14 @@ export function superviseServerProcess({
     }
   });
 
-  const cancelProbe = () => { if (activeProbe) { try { activeProbe.kill('SIGKILL'); } catch {} activeProbe = null; } };
+  const cancelProbe = () => { activeProbe?.cancel(); activeProbe = null; };
   const kickOffAsyncPreScan = () => {
     if (!child.pid || activeProbe) return;
-    const timeout = Math.max(50, Math.min(limitMs, 2000));
-    try {
-      const p = process.platform === 'win32'
-        ? execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter 'ParentProcessId=${child.pid}').ProcessId`], { encoding: 'utf8', windowsHide: true, timeout }, (err, out) => {
-          if (activeProbe === p) activeProbe = null;
-          if (!err && out) for (const pid of out.split(/\s+/).map(Number)) if (Number.isSafeInteger(pid) && pid > 4 && pid !== process.pid && pid !== child.pid) preScannedTargets.set(pid, { pid, detached: true });
-        })
-        : execFile('ps', ['-A', '-o', 'pid=,ppid=,pgid='], { encoding: 'utf8', timeout }, (err, out) => {
-          if (activeProbe === p) activeProbe = null;
-          if (!err && out) {
-            const { descendants, ownedGroups } = parsePosixDescendants(out, child.pid, [...workerManagedPids.keys()], { includeChildrenOfParent: true });
-            for (const pid of descendants.keys()) preScannedTargets.set(pid, { pid, detached: ownedGroups.has(pid) });
-          }
-        });
-      p.unref?.();
-      activeProbe = p;
-    } catch {}
+    activeProbe = startAsyncChildPreScan(child.pid, {
+      timeoutMs: limitMs,
+      getExtraRoots: () => [...workerManagedPids.keys()],
+      onFound: (entries) => { activeProbe = null; for (const e of entries) preScannedTargets.set(e.pid, e); },
+    });
   };
 
   const finishWithExit = (code, flushCapMs = 150) => {
@@ -419,17 +456,10 @@ export function superviseServerProcess({
     clearTimeout(deadlineTimer); cancelProbe();
     const combined = new Map([...preScannedTargets, ...workerManagedPids]);
     if (process.platform === 'win32') {
-      const roots = new Set([...(child.pid ? [child.pid] : []), ...combined.keys()]), killers = [];
-      for (const pid of roots) {
-        try { const k = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); k.unref?.(); killers.push(new Promise((r) => { k.once('exit', r); k.once('error', r); })); } catch {}
-      }
-      try { child.kill('SIGKILL'); } catch {}
+      const roots = new Set([...(child.pid ? [child.pid] : []), ...combined.keys()]);
       writeHardReceipt(gap);
-      if (!killers.length) { finishWithExit(code, 25); return; }
-      let settled = false;
-      const done = () => { if (!settled) { settled = true; finishWithExit(code, 25); } };
-      const cap = setTimeout(done, 120); cap.unref?.();
-      Promise.allSettled(killers).then(() => { clearTimeout(cap); done(); });
+      // 先并发 taskkill /T /F 再兜底 child.kill，避免父进程先退出导致 /T 无法沿父子链清理后代
+      killWindowsRootsConcurrent(roots, () => { try { child.kill('SIGKILL'); } catch {} finishWithExit(code, 25); }, 250);
       return;
     }
     killEntriesFastPosix(combined.values(), new Set([1, process.pid, child.pid].filter(Boolean)));
@@ -486,6 +516,8 @@ export function installServerShutdown({
   const realExit = process.exit.bind(process), stdio = attachStdioGuard();
   const hasSupIpc = Boolean(isSupervisedWorker && process.send);
   let boundApi = api, signalled = false, closeStarted = false, finalized = false, pendingCode = null, activeDeadlineNs = null, disposed = false, mainTimer = null;
+  let activePreScan = null, preScanDone = false;
+  const preScannedTargets = new Map();
   const watchdog = createPrewarmedWatchdog(process.pid, {
     supervisorPid: hasSupIpc ? process.ppid : null,
     workerDetached: hasSupIpc && process.platform !== 'win32',
@@ -496,25 +528,41 @@ export function installServerShutdown({
   if (receiptFile) writeUsageReceipt({ command, final: false }, { file: receiptFile });
 
   const readSummary = (opts) => { try { return typeof boundApi?.usageSummary === 'function' ? boundApi.usageSummary(opts) : null; } catch { return null; } };
-  const exitFlushed = (code, capMs = 150) => { clearTimeout(mainTimer); watchdog.stop(); stdio.flushAndExit(realExit, code, capMs); };
-  const killOwnChildrenFast = () => {
-    if (process.platform !== 'win32') killEntriesFastPosix(listManagedEntries(), new Set([1, process.pid]));
-    try { killManagedProcessTrees({ parentPid: process.pid, psTimeoutMs: 250 }); } catch {}
+  const cancelPreScan = () => { activePreScan?.cancel(); activePreScan = null; };
+  const exitFlushed = (code, capMs = 150) => { clearTimeout(mainTimer); cancelPreScan(); watchdog.stop(); stdio.flushAndExit(realExit, code, capMs); };
+  // 硬截止/收尾清理绝不调用同步 PowerShell（避免卡死主线程被看门狗以退出码 1 抢杀）；Windows 仅对受管与异步预扫目标并发 taskkill，空集零外部进程
+  const killOwnChildrenFast = (onDone, { allowPosixFallback = false } = {}) => {
+    cancelPreScan();
+    const combined = new Map();
+    for (const e of preScannedTargets.values()) if (e?.pid > 1 && e.pid !== process.pid) combined.set(e.pid, e);
+    for (const e of listManagedEntries()) if (e?.pid > 1 && e.pid !== process.pid) combined.set(e.pid, e);
+    if (process.platform === 'win32') {
+      killWindowsRootsConcurrent(combined.keys(), onDone, 120);
+      return;
+    }
+    killEntriesFastPosix(combined.values(), new Set([1, process.pid]));
+    if (allowPosixFallback && combined.size === 0 && !preScanDone) {
+      try { killManagedProcessTrees({ parentPid: process.pid, psTimeoutMs: 120 }); } catch {}
+    }
+    onDone();
   };
   const forceExitWithGap = (code, gap) => {
     if (finalized) return;
     finalized = true;
+    clearTimeout(mainTimer);
     try { if (receiptFile) writeUsageReceipt(receiptBodyFromSummary(command, readSummary({ complete: false, costGap: gap }), gap, { final: true, overrideInflightGap: true }), { file: receiptFile }); } catch {}
-    killOwnChildrenFast(); clearTimeout(mainTimer); watchdog.stop(); realExit(code);
+    // 主线程已进入有界终结收尾，先停看门狗防止看门狗与 realExit(code) 竞态以退出码 1 抢杀
+    watchdog.stop();
+    killOwnChildrenFast(() => realExit(code), { allowPosixFallback: gap === 'interrupted-force-exit' });
   };
   const finalizeClose = (code, closeRes) => {
     if (finalized) return;
     if (activeDeadlineNs !== null && process.hrtime.bigint() >= activeDeadlineNs) { forceExitWithGap(code, 'shutdown-timeout'); return; }
     finalized = true;
+    clearTimeout(mainTimer);
     const complete = Boolean(closeRes?.complete), costGap = closeRes?.costGap ?? (complete ? null : 'cleanup-failed');
     const summary = closeRes?.usage ?? readSummary({ complete, costGap });
     const trulyComplete = Boolean(complete && summary?.complete !== false && !summary?.costGap);
-    if (!trulyComplete) killOwnChildrenFast();
     try {
       if (receiptFile) {
         const body = trulyComplete
@@ -523,7 +571,12 @@ export function installServerShutdown({
         writeUsageReceipt(body, { file: receiptFile });
       }
     } catch {}
-    if (activeDeadlineNs !== null && process.hrtime.bigint() >= activeDeadlineNs) { killOwnChildrenFast(); clearTimeout(mainTimer); watchdog.stop(); realExit(code); return; }
+    watchdog.stop();
+    const expired = activeDeadlineNs !== null && process.hrtime.bigint() >= activeDeadlineNs;
+    if (!trulyComplete || expired) {
+      killOwnChildrenFast(() => (expired ? realExit(code) : exitFlushed(code)));
+      return;
+    }
     exitFlushed(code);
   };
   const closeBoundApi = (code) => {
@@ -538,6 +591,13 @@ export function installServerShutdown({
   const runShutdown = (code) => {
     activeDeadlineNs = process.hrtime.bigint() + BigInt(limitMs) * 1_000_000n;
     process.exit = () => {};
+    if (!activePreScan) {
+      activePreScan = startAsyncChildPreScan(process.pid, {
+        timeoutMs: limitMs,
+        getExtraRoots: listManagedPids,
+        onFound: (entries) => { activePreScan = null; preScanDone = true; for (const e of entries) preScannedTargets.set(e.pid, e); },
+      });
+    }
     const arm = () => {
       const leftMs = Number(activeDeadlineNs - process.hrtime.bigint()) / 1e6;
       if (leftMs <= 0) { forceExitWithGap(code, 'shutdown-timeout'); return; }
@@ -577,7 +637,7 @@ export function installServerShutdown({
     abortStartup(gap = 'startup-failed') { if (signalled && pendingCode !== null) { forceExitWithGap(pendingCode, gap); return true; } this.dispose(); return false; },
     dispose() {
       if (disposed) return;
-      disposed = true; unsubscribePids();
+      disposed = true; unsubscribePids(); cancelPreScan();
       for (const [sig, fn] of handlers) process.removeListener(sig, fn);
       if (onIpc) process.removeListener('message', onIpc);
       if (onIpcDisconnect) process.removeListener('disconnect', onIpcDisconnect);

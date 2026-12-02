@@ -213,7 +213,8 @@ export function sourcePool({ library, blenderBin, workspace, budget, signal, sto
 
         const results = await Promise.all(targets.map(async (src) => {
           const left = Math.max(1, deadline - monotonicMs());
-          const p = stopOne(src, left);
+          const grace = left > 120 ? Math.max(50, Math.floor(left * 0.6)) : left;
+          const p = stopOne(src, grace);
           const res = await raceMonotonic(p, deadline);
           if (res.timedOut) {
             p.catch(() => {});

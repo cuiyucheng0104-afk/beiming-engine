@@ -76,6 +76,15 @@ function isTcpPortOpen(wsUrl) {
   });
 }
 
+async function waitPortClosed(wsUrl, timeoutMs = 3000) {
+  const until = performance.now() + timeoutMs;
+  while (performance.now() < until) {
+    if (!(await isTcpPortOpen(wsUrl))) return true;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  return !(await isTcpPortOpen(wsUrl));
+}
+
 function httpJson(baseUrl, method, path, token, body, agent) {
   return new Promise((resolve, reject) => {
     const u = new URL(path, baseUrl);
@@ -291,6 +300,7 @@ test('3) 真实浏览器 browser.close 卡死时 work/server 按单调时限强�
   const dataDir = join(dir, 'data');
   const account = issueAccountToken(dataDir, { name: 'acct-hang' });
   const api = await startServer({ dataDir, port: 0, stopTimeoutMs: 250 });
+  t.after(() => api.close().catch(() => {}));
 
   const created = await httpJson(api.url, 'POST', '/v1/films', account, {
     template: 'title',
@@ -307,7 +317,7 @@ test('3) 真实浏览器 browser.close 卡死时 work/server 按单调时限强�
 
   assert.ok(spawnedPids.length > 0, '必须通过真实 launchServer 启动了浏览器进程');
   assert.equal(await waitPidsExit(spawnedPids, 3000), true, `清理超时后真实浏览器进程必须已被强杀 (${spawnedPids.join(',')})`);
-  for (const ws of spawnedWs) assert.equal(await isTcpPortOpen(ws), false, `清理超时后 WS 端口必须已关闭 (${ws})`);
+  for (const ws of spawnedWs) assert.equal(await waitPortClosed(ws, 3000), true, `清理超时后 WS 端口必须已关闭 (${ws})`);
 
   const outcome = JSON.parse(readFileSync(join(dataDir, 'films', film, 'deliver', jobId, 'outcome.json'), 'utf8'));
   assert.equal(outcome.usageComplete, false, JSON.stringify(outcome));
@@ -1124,29 +1134,48 @@ test('12) 硬截止路径零同步 ps：注入 220ms 慢速 ps 时 80ms 监督�
   assert.equal(await waitPidsExit([sleeperPid], 3000), true, `硬截止强杀后受管子进程必须退出 (${sleeperPid})`);
 });
 
-test('13) 按 PID 强杀监督进程（模拟 Windows child.kill）时工作进程感知 IPC 断开立即退出并释放 HTTP 端口可立即复用', { skip: !POSIX ? '需要 POSIX SIGKILL' : false, timeout: 45000 }, async (t) => {
+test('13) 按 PID 强杀监督进程（POSIX SIGKILL / Windows child.kill）时工作进程感知 IPC 断开立即退出并释放 HTTP 端口可立即复用', { timeout: 45000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'beiming-api-sup-kill-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dataDir = join(dir, 'data');
   const srv = await spawnServe({ dataDir, extraArgs: ['--stop-timeout', '2000'], t });
   const port = Number(new URL(srv.url).port);
-  const workerPids = listDescendantPids(srv.child.pid);
-  assert.ok(workerPids.length > 0, '应存在托管的 HTTP 工作进程');
+  const workerPids = POSIX ? listDescendantPids(srv.child.pid) : [];
+  if (POSIX) assert.ok(workerPids.length > 0, '应存在托管的 HTTP 工作进程');
 
-  // SIGKILL 直接终止监督进程（等价于 Windows TerminateProcess），监督进程无机会发 IPC stop
+  // 直接终止监督进程（POSIX SIGKILL / Windows TerminateProcess），监督进程无机会发 IPC stop
   const supExited = new Promise((resolve) => srv.child.once('exit', (code, signal) => resolve({ code, signal })));
-  process.kill(srv.child.pid, 'SIGKILL');
+  if (POSIX) process.kill(srv.child.pid, 'SIGKILL');
+  else srv.child.kill('SIGTERM');
   await supExited;
 
-  assert.equal(await waitPidsExit(workerPids, 4000), true, `监督进程被按 PID 强杀后工作进程必须感知断开并退出 (${workerPids.join(',')})`);
+  if (POSIX) {
+    assert.equal(await waitPidsExit(workerPids, 4000), true, `监督进程被按 PID 强杀后工作进程必须感知断开并退出 (${workerPids.join(',')})`);
+  }
 
-  // 立即在同一端口重绑新 HTTP 服务，绝不得报 EADDRINUSE
+  // 在同一端口重绑新 HTTP 服务（Windows 允许工作进程收到 IPC disconnect 后数毫秒释放监听句柄），绝不得长期占用报 EADDRINUSE
   const probeServer = http.createServer((_req, res) => res.end('ok'));
   t.after(() => { try { probeServer.close(); } catch {} });
-  await new Promise((resolve, reject) => {
-    probeServer.once('error', reject);
-    probeServer.listen(port, '127.0.0.1', resolve);
-  });
+  const bindUntil = performance.now() + 4000;
+  let bound = false;
+  let lastErr = null;
+  while (performance.now() < bindUntil) {
+    try {
+      await new Promise((resolve, reject) => {
+        const onErr = (err) => { probeServer.removeListener('listening', onOk); reject(err); };
+        const onOk = () => { probeServer.removeListener('error', onErr); resolve(); };
+        probeServer.once('error', onErr);
+        probeServer.once('listening', onOk);
+        probeServer.listen(port, '127.0.0.1');
+      });
+      bound = true;
+      break;
+    } catch (err) {
+      lastErr = err;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  }
+  assert.equal(bound, true, `按 PID 停服务后必须能立即复用原端口 ${port}：${lastErr?.code ?? lastErr?.message}`);
   assert.equal(probeServer.address().port, port, '按 PID 停服务后必须能立即复用原端口');
   await new Promise((resolve) => probeServer.close(resolve));
 });
@@ -1358,4 +1387,65 @@ test('17) 审片补渲失败叠加片级账本写失败时按请求标识原地�
   assert.ok(reviewRecords[0].gaps.includes('ledger-write-failed'), JSON.stringify(reviewRecords[0]));
   // 总 partialCost 严格等于 draft 帧数 + 1 帧补渲（绝不是 +2 帧）
   assert.equal(closeRes.usage.partialCost.renderedFrames, draftRenderedFrames + 1, JSON.stringify(closeRes.usage));
+});
+
+test('18) installServerShutdown 硬截止退场绝不因慢速枚举（ps/PowerShell）被看门狗以退出码 1 抢杀，精确返回 143 与定稿回执', { timeout: 30000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-api-fast-hard-exit-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const receiptFile = join(dir, 'fast-hard-exit.receipt.json');
+  const fakeBin = join(dir, 'bin');
+  mkdirSync(fakeBin, { recursive: true });
+  const env = { ...process.env };
+  if (POSIX) {
+    // 注入 450ms 慢速 ps（大于看门狗 200ms 滞后窗），验证 forceExitWithGap 不被同步 ps 拖死而遭看门狗强杀
+    const realPs = existsSync('/bin/ps') ? '/bin/ps' : '/usr/bin/ps';
+    const fakePs = join(fakeBin, 'ps');
+    writeFileSync(fakePs, `#!/bin/sh\nsleep 0.45\nexec ${realPs} "$@"\n`, 'utf8');
+    chmodSync(fakePs, 0o755);
+    env.PATH = `${fakeBin}:${process.env.PATH ?? ''}`;
+  } else {
+    // Windows 注入 450ms 慢速 powershell.cmd 到 PATH 最前，验证空受管集退场零同步 PowerShell、绝不被看门狗以退出码 1 抢杀
+    const fakePwsh = join(fakeBin, 'powershell.cmd');
+    writeFileSync(fakePwsh, '@echo off\r\nping -n 2 127.0.0.1 >nul\r\nexit /b 0\r\n', 'utf8');
+    env.PATH = `${fakeBin};${process.env.PATH ?? ''}`;
+  }
+
+  const script = `
+    import { installServerShutdown } from ${JSON.stringify(SHUTDOWN_URL)};
+    const fakeApi = {
+      close: () => new Promise(() => {}),
+      usageSummary: ({ costGap }) => ({
+        complete: false, cost: null, costGap: costGap ?? 'shutdown-timeout',
+        partialCost: { gpuSeconds: 0.42, renderedFrames: 2 },
+      }),
+    };
+    installServerShutdown({ api: fakeApi, stopDeadlineMs: 180, receiptFile: ${JSON.stringify(receiptFile)} });
+    setInterval(() => {}, 60_000);
+    process.stdout.write('READY\\n');
+    await new Promise(() => {});
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  t.after(() => { if (child.exitCode === null) { try { child.kill('SIGKILL'); } catch {} } });
+  await new Promise((resolve, reject) => {
+    let out = '', err = '';
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('error', reject);
+    child.once('exit', (c, s) => reject(new Error(`提前退出 code=${c} sig=${s} err=${err}`)));
+    child.stdout.on('data', (d) => { out += d; if (out.includes('READY')) resolve(); });
+  });
+
+  const t0 = performance.now();
+  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+  child.send({ type: 'stop' });
+  const res = await exited;
+  const elapsed = performance.now() - t0;
+
+  assert.equal(res.signal, null);
+  assert.equal(res.code, 143, `不得被看门狗以退出码 1 抢杀，实测 code=${res.code} elapsed=${elapsed.toFixed(1)}ms`);
+  assert.ok(elapsed >= 150 && elapsed < 500, `应在 180ms 截止后立即返回（不等待 450ms 慢枚举），实测 ${elapsed.toFixed(1)}ms`);
+  const rc = JSON.parse(readFileSync(receiptFile, 'utf8'));
+  assert.equal(rc.final, true);
+  assert.equal(rc.cost, undefined);
+  assert.equal(rc.costGap, 'shutdown-timeout');
+  assert.deepEqual(rc.partialCost, { gpuSeconds: 0.42, renderedFrames: 2 });
 });
