@@ -1207,6 +1207,8 @@ fn bsdf_microfacet_estimate_albedo_refraction(N: vec3f, wi: vec3f, ior: f32, eva
 }
 
 // kernel/closure/bsdf_microfacet.h:687-776: bsdf_microfacet_eval<GGX>，玻璃（反射 + 折射、广义 Schlick、各向同性）
+// 注：Cycles v5.2.3 在 bsdf_microfacet.h:722-724 留有两条 TODO（|ior - 1| 趋近 0 与折射几何合法性校验）；
+// 这里与采样端统一：|ior - 1| < 1e-4 的透射为奇异直穿（连续求值为 0），其余透射检查折射半向量落在法线上半球且入射/出射分居微表面两侧。
 fn bsdf_microfacet_eval_ggx_glass(N: vec3f, wi: vec3f, wo: vec3f, alpha: f32, ior: f32, f0: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f) -> MicrofacetEval {
   let zero = MicrofacetEval(vec3f(0.0), 0.0);
   let cos_NI = dot(N, wi);
@@ -1217,12 +1219,23 @@ fn bsdf_microfacet_eval_ggx_glass(N: vec3f, wi: vec3f, wo: vec3f, alpha: f32, io
   if ((cos_NI <= 0.0) || roughness_is_almost_specular(alpha, alpha)) {
     return zero;
   }
+  if (is_transmission && abs(ior - 1.0) < 1e-4) {
+    return zero;
+  }
 
   var H = select(wi + wo, -(ior * wo + wi), is_transmission);
   let inv_len_H = inverse_len(H);
   H *= inv_len_H;
 
   let cos_HI = dot(H, wi);
+  let cos_NH = dot(N, H);
+  if (is_transmission) {
+    let sgn = select(-1.0, 1.0, ior > 1.0);
+    if (!(inv_len_H > 0.0) || !(cos_NH * sgn > 0.0) || !(cos_HI * dot(H, wo) < 0.0)) {
+      return zero;
+    }
+  }
+
   let fr = generalized_schlick_fresnel(ior, cos_HI, f0, f90, exponent, reflection_tint, transmission_tint);
   let reflectance = fr.reflectance;
   let transmittance = fr.transmittance;
@@ -1231,7 +1244,6 @@ fn bsdf_microfacet_eval_ggx_glass(N: vec3f, wi: vec3f, wo: vec3f, alpha: f32, io
     return zero;
   }
 
-  let cos_NH = dot(N, H);
   let alpha2 = alpha * alpha;
   let D = bsdf_D_ggx(alpha2, cos_NH);
   let lambdaI = bsdf_lambda_ggx(alpha2, cos_NI);
@@ -1336,6 +1348,7 @@ fn bsdf_microfacet_ggx_sample_glass(N: vec3f, Ng: vec3f, wi: vec3f, alpha: f32, 
 }
 
 // kernel/closure/bsdf_microfacet.h:687-776: bsdf_microfacet_eval<GGX>，纯折射（CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID，FRESNEL_NONE）
+// 同 bsdf_microfacet_eval_ggx_glass：补齐 |ior - 1| < 1e-4 与折射半向量合法锥检查，与采样端统一。
 fn bsdf_microfacet_eval_ggx_refraction(N: vec3f, wi: vec3f, wo: vec3f, alpha: f32, ior: f32) -> MicrofacetEval {
   let zero = MicrofacetEval(vec3f(0.0), 0.0);
   let cos_NI = dot(N, wi);
@@ -1343,7 +1356,7 @@ fn bsdf_microfacet_eval_ggx_refraction(N: vec3f, wi: vec3f, wo: vec3f, alpha: f3
 
   let is_transmission = (cos_NO < 0.0);
 
-  if ((cos_NI <= 0.0) || roughness_is_almost_specular(alpha, alpha) || !is_transmission) {
+  if ((cos_NI <= 0.0) || roughness_is_almost_specular(alpha, alpha) || !is_transmission || abs(ior - 1.0) < 1e-4) {
     return zero;
   }
 
@@ -1352,11 +1365,16 @@ fn bsdf_microfacet_eval_ggx_refraction(N: vec3f, wi: vec3f, wo: vec3f, alpha: f3
   H *= inv_len_H;
 
   let cos_HI = dot(H, wi);
+  let cos_NH = dot(N, H);
+  let sgn = select(-1.0, 1.0, ior > 1.0);
+  if (!(inv_len_H > 0.0) || !(cos_NH * sgn > 0.0) || !(cos_HI * dot(H, wo) < 0.0)) {
+    return zero;
+  }
+
   if (fresnel_dielectric_ccl(cos_HI, ior) == 1.0) {
     return zero;
   }
 
-  let cos_NH = dot(N, H);
   let alpha2 = alpha * alpha;
   let D = bsdf_D_ggx(alpha2, cos_NH);
   let lambdaI = bsdf_lambda_ggx(alpha2, cos_NI);

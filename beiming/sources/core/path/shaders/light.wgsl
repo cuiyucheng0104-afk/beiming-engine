@@ -930,51 +930,89 @@ fn shadow_ray(t: ShadowTri, P: vec3<f32>, N: vec3<f32>, Ng: vec3<f32>, L: vec3<f
     return tr3(v);
 }
 
-@if(n2_closures) fn shadow_tr_cycles(o_in: vec3<f32>, d: vec3<f32>, tmax_in: f32, shadows: bool, rd: u32) -> vec3<f32> {
+// mode: 0u = 解析灯（shadow_ray_vis，保留 ThreeRT 旧玻璃染色衰减与 castShadow=false 穿透）
+//       1u = 天空光（shadow_ray_sky，额外保留 ThreeRT 旧玻璃奇数层阻挡）
+//       2u = 发光三角形（对标 emitter_tr，ThreeRT 旧玻璃 / TRI_NO_SHADOW 不透明阻挡，仅 N2a 光滑薄壁透传）
+@if(n2_closures) fn shadow_tr_cycles(o_in: vec3<f32>, d: vec3<f32>, tmax_in: f32, shadows: bool, mode: u32, rd: u32) -> vec3<f32> {
+    state.legacy.shadow_hole = false;
     if (!shadows) {
         trace_self = TRACE_SELF_NONE;
         return vec3<f32>(1.0);
     }
     let max_tr = select(P.integrator.transparent_max_bounce, 8u, P.integrator.transparent_max_bounce == 0u);
     var att = vec3<f32>(1.0);
+    var glass_odd = false;
+    var glass_steps = 0u;
+    var tr_steps = 0u;
+    var t0 = 0.0;
     var o = o_in;
     var left = tmax_in;
-    for (var step = 0u; step <= max_tr; step++) {
+    for (var step = 0u; step <= max_tr + 16u; step++) {
         if (left <= 0.0) {
             trace_self = TRACE_SELF_NONE;
+            if (mode == 1u && glass_odd) { return vec3<f32>(0.0); }
             return att * media_shadow(o_in, d, tmax_in, rd);
         }
         let h = trace(o, d, left, TRACE_CLOSEST);
         if (h.tri == 0xffffffffu) {
             trace_self = TRACE_SELF_NONE;
+            if (mode == 1u && glass_odd) { return vec3<f32>(0.0); }
             return att * media_shadow(o_in, d, tmax_in, rd);
         }
         let on_tri = !(has(F_PROC) && (h.tri & PROC_BIT) != 0u);
         if (on_tri && (bitcast<u32>(tri_verts[h.tri * 3u].w) & TRI_NO_SHADOW) != 0u) {
-            if (step == max_tr) {
+            if (mode == 2u) {
                 trace_self = TRACE_SELF_NONE;
                 return vec3<f32>(0.0);
+            }
+            t0 += h.t;
+            if (!approx(A_GLASS_SHADOWS) && has(F_GLASS) && glass_steps < 8u) {
+                let g = glass_hit(h, d, t0);
+                if (g.share > 0.0) {
+                    att *= g.share * g.tint;
+                    glass_odd = !glass_odd;
+                    glass_steps += 1u;
+                    if (all(att <= vec3<f32>(0.0))) {
+                        trace_self = TRACE_SELF_NONE;
+                        return vec3<f32>(0.0);
+                    }
+                }
             }
             trace_self = vec2<u32>(h.tri, h.inst);
             o = o + d * h.t;
             if (left < INF) { left = max(left - h.t, 0.0); }
             continue;
         }
+        if (!on_tri && mode != 2u && instance_at(h.inst).info.w == 0u) {
+            t0 += h.t + 1e-4;
+            trace_self = TRACE_SELF_NONE;
+            o = o + d * (h.t + 1e-4);
+            if (left < INF) { left = max(left - (h.t + 1e-4), 0.0); }
+            continue;
+        }
         var hit_ng = vec3<f32>(0.0);
         let tr = shader_eval_thin_shadow(h, o, d, &hit_ng);
-        if (!any(tr > vec3<f32>(0.0)) || step == max_tr) {
+        if (!any(tr > vec3<f32>(0.0)) || tr_steps >= max_tr) {
             trace_self = TRACE_SELF_NONE;
             return vec3<f32>(0.0);
         }
+        tr_steps += 1u;
         att *= tr;
+        if (all(att <= vec3<f32>(0.0))) {
+            trace_self = TRACE_SELF_NONE;
+            return vec3<f32>(0.0);
+        }
         let hit_p = o + d * h.t;
         if (on_tri) {
             trace_self = vec2<u32>(h.tri, h.inst);
             let next_o = ray_offset(hit_p, -hit_ng);
-            if (left < INF) { left = left - dot(next_o - o, d); }
+            let step_t = dot(next_o - o, d);
+            t0 += max(step_t, 0.0);
+            if (left < INF) { left = left - step_t; }
             o = next_o;
         } else {
             trace_self = TRACE_SELF_NONE;
+            t0 += h.t + 1e-4;
             o = hit_p + d * 1e-4;
             if (left < INF) { left = left - (h.t + 1e-4); }
         }
@@ -987,7 +1025,7 @@ fn shadow_ray(t: ShadowTri, P: vec3<f32>, N: vec3<f32>, Ng: vec3<f32>, L: vec3<f
 fn shadow_ray_vis(t: ShadowTri, r: ShadowRay, shadows: bool, rd: u32) -> vec3<f32> {
     if (r.skip_self) { trace_self = vec2<u32>(t.prim, t.inst); }
     @if(n2_closures) if (P.n2.has_thin_shadow != 0u) {
-        return shadow_tr_cycles(r.P, r.D, r.tmax, shadows, rd);
+        return shadow_tr_cycles(r.P, r.D, r.tmax, shadows, 0u, rd);
     }
     let vis = light_vis(shadows, r.P, r.D, r.tmax, rd);
     trace_self = TRACE_SELF_NONE;
@@ -998,7 +1036,7 @@ fn shadow_ray_vis(t: ShadowTri, r: ShadowRay, shadows: bool, rd: u32) -> vec3<f3
 fn shadow_ray_sky(t: ShadowTri, r: ShadowRay, rd: u32) -> vec3<f32> {
     if (r.skip_self) { trace_self = vec2<u32>(t.prim, t.inst); }
     @if(n2_closures) if (P.n2.has_thin_shadow != 0u) {
-        return shadow_tr_cycles(r.P, r.D, INF, true, rd);
+        return shadow_tr_cycles(r.P, r.D, INF, true, 1u, rd);
     }
     let vis = sky_tr(r.P, r.D, rd);
     trace_self = TRACE_SELF_NONE;
@@ -1319,6 +1357,125 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
         return r;
     }
 
+    fn local_lights_p(sd: ptr<function, ShadingPoint>, o: vec3<f32>, x: vec3<f32>, vol: bool, d: vec3<f32>, rd: u32) -> vec3<f32> {
+        let nd = P.counts2.x;
+        let nl = P.counts.x - nd;
+        if (nl == 0u) { return vec3<f32>(0.0); }
+        var sum = vec3<f32>(0.0);
+        var first = nd;
+        var count = nl;
+        if (!vol && (seen_directly() || nl <= RIS_EXACT)) {
+            let ns = P.counts2.w;
+            let n_sh = P.counts.x - ns;
+            let end = select(ns, P.counts.x, n_sh <= RIS_EXACT || nl <= RIS_EXACT);
+            var i = nd;
+            loop {
+                if (i >= end) { break; }
+                let gs = light_group_at((i - nd) / LIGHT_GROUP);
+                let gend = min(i + LIGHT_GROUP, end);
+                if (distance(x, gs.xyz) > gs.w) {
+                    i = gend;
+                    continue;
+                }
+                for (; i < gend; i++) {
+                    let li = light_at(i);
+                    if (all(li.color.rgb <= vec3<f32>(0.0))) { continue; }
+                    let dc = li.pos.xyz - x;
+                    let reach = li.color.w + select(li.dir.w, length(li.ext.xyz) + li.dir.w, u32(li.pos.w) == 3u);
+                    if (li.color.w > 0.0 && dot(dc, dc) > reach * reach) { continue; }
+                    if (u32(li.pos.w) != 3u && dot(dc, (*sd).Ng) < -li.dir.w && !two_sided((*sd).legacy.lobes)) { continue; }
+                    let ls = local_light(li, x, rng2(rng_sub(rd, i)));
+                    if (all(ls.c <= vec3<f32>(0.0))) { continue; }
+                    let e = surface_shader_bsdf_eval_legacy_p(sd, ls.l, li.x.y);
+                    let f = e.eval;
+                    if (any(f > vec3<f32>(0.0))) {
+                        let vis = light_vis(li.ext.w >= 0.5, light_origin_p(sd, o, ls.l), ls.sl, ls.dist * 0.999, rng_sub(rd ^ 0x40000000u, i));
+                        if (any(vis > vec3<f32>(0.0))) {
+                            var c = ls.c;
+                            if (ls.pdf > 0.0) { c *= power_heuristic(ls.pdf, surface_shader_bsdf_eval_p(sd, ls.l, SHADER_USE_MIS).pdf); }
+                            sum += c * f * tr3(vis);
+                            state.legacy.dl_spec += c * f * tr3(vis) * e.spec_frac;
+                        }
+                    }
+                }
+            }
+            if (end == P.counts.x) { return sum; }
+            first = ns;
+            count = n_sh;
+        }
+        let m_cand = select(3u, RIS_M, seen_directly());
+        var nt = 0u;
+        if (has(F_LISTS) && !vol && lt_list_n > 0u) { nt = min(select(P.ltile.w / 2u, P.ltile.w, seen_directly()), lt_list_n); }
+        let step = f32(lt_list_n) / f32(max(nt, 1u));
+        let listed = step * f32(m_cand) / f32(count);
+        var at = 0.0;
+        if (nt > 0u) { at = rng1(rng_sub(rd ^ 0x80000000u, 0x2000u)); }
+        var wsum = 0.0;
+        var pick = 0u;
+        var pick_ph = 0.0;
+        var pick_ls: LS;
+        for (var k = 0u; k < m_cand + nt; k++) {
+            var r4: vec4<f32>;
+            var idx: u32;
+            var stands = 1.0;
+            if (k < m_cand) {
+                r4 = rng4(rng_sub(rd ^ 0x80000000u, k));
+                idx = first + min(u32(r4.x * f32(count)), count - 1u);
+            } else {
+                r4 = rng4(rng_sub(rd ^ 0x80000000u, 0x1000u + k));
+                idx = u32(list_load(lt_list + min(u32((f32(k - m_cand) + at) * step), lt_list_n - 1u)).x);
+                if (idx < first || idx >= first + count) { continue; }
+                stands = listed;
+            }
+            let ls = local_light(light_at(idx), x, r4.yz);
+            var ph = luminance(ls.c);
+            if (vol) { ph *= light_at(idx).x.x; } else if (two_sided((*sd).legacy.lobes)) { ph *= abs(dot((*sd).legacy.surface.n, ls.l)); } else { ph *= max(dot((*sd).legacy.surface.n, ls.l), 0.0) + 0.05 * max(dot((*sd).Ng, ls.l), 0.0); }
+            if (ph <= 0.0) { continue; }
+            if (nt > 0u && k < m_cand && lt_in_list(idx)) { continue; }
+            let w = ph * stands;
+            wsum += w;
+            if (r4.w * wsum < w) {
+                pick = idx;
+                pick_ph = ph;
+                pick_ls = ls;
+            }
+        }
+        if (pick_ph > 0.0) {
+            var c: vec3<f32>;
+            var frac = vec3<f32>(0.0);
+            let lk = light_at(pick).x;
+            if (vol) { c = pick_ls.c * hg_phase(P.vol.y, dot(pick_ls.l, d)) * lk.x; } else {
+                let e = surface_shader_bsdf_eval_legacy_p(sd, pick_ls.l, lk.y);
+                c = pick_ls.c * e.eval;
+                frac = e.spec_frac;
+            }
+            if (any(c > vec3<f32>(0.0))) {
+                let vis = light_vis(light_at(pick).ext.w >= 0.5, light_origin_p(sd, o, pick_ls.l), pick_ls.sl, pick_ls.dist * 0.999, rng_sub(rd, 0xffffffffu));
+                if (!vol && pick_ls.pdf > 0.0) { c *= power_heuristic(pick_ls.pdf, surface_shader_bsdf_eval_p(sd, pick_ls.l, SHADER_USE_MIS).pdf); }
+                if (any(vis > vec3<f32>(0.0))) {
+                    let r = c * tr3(vis) * (wsum * f32(count) / (f32(m_cand) * pick_ph));
+                    sum += r;
+                    if (!vol) { state.legacy.dl_spec += r * frac; }
+                    if (has(F_LISTS) && !vol && state.bounce == 0u) { lt_fb = pick; }
+                }
+            }
+        }
+        return sum;
+    }
+
+    fn env_light_legacy_p(sd: ptr<function, ShadingPoint>, o: vec3<f32>) -> vec3<f32> {
+        let l = sample_env(rng_legacy(D_ENV));
+        let f = surface_shader_bsdf_eval_legacy_p(sd, l, 1.0).eval;
+        if (any(f > vec3<f32>(0.0))) {
+            let pdf_e = env_pdf(l);
+            if (pdf_e > 0.0) {
+                let vis = sky_tr(light_origin_p(sd, o, l), l, rng_legacy(D_ENV_VIS));
+                if (any(vis > vec3<f32>(0.0))) { return env_radiance(l) * f * power_heuristic(pdf_e, surface_shader_bsdf_eval_p(sd, l, SHADER_USE_MIS).pdf) / pdf_e * tr3(vis); }
+            }
+        }
+        return vec3<f32>(0.0);
+    }
+
     fn env_light_direct_p(sd: ptr<function, ShadingPoint>, tri: ShadowTri, scale: f32) -> vec3<f32> {
         let l = sample_env(rng_legacy(D_ENV));
         let e = surface_shader_bsdf_eval_p(sd, l, SHADER_USE_MIS);
@@ -1451,8 +1608,8 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
             state.legacy.dl_spec += c * kept * state.legacy.split_frac;
             @if(light_passes) { lamp_spec += c * kept * state.legacy.split_frac; }
         }
-        @if(!light_pick) if (!ported) { sum += local_lights(*sd, o, (*sd).P, false, vec3<f32>(0.0), rng_legacy(D_LOCAL)); }
-        @if(light_pick) if (take_local && !ported) { sum += local_lights(*sd, o, (*sd).P, false, vec3<f32>(0.0), rng_legacy(D_LOCAL)); }
+        @if(!light_pick) if (!ported) { sum += local_lights_p(sd, o, (*sd).P, false, vec3<f32>(0.0), rng_legacy(D_LOCAL)); }
+        @if(light_pick) if (take_local && !ported) { sum += local_lights_p(sd, o, (*sd).P, false, vec3<f32>(0.0), rng_legacy(D_LOCAL)); }
         var ne = (*sd).legacy.surface.n;
         if (two_sided((*sd).legacy.lobes) || (ported && surface_shader_has_transmission_p(sd))) { ne = vec3<f32>(0.0); }
         state.legacy.mis_n = ne;
@@ -1467,7 +1624,9 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
                     if (any(e.sum > vec3<f32>(0.0))) {
                         var vis_rgb = vec3<f32>(0.0);
                         if (P.n2.has_thin_shadow != 0u) {
-                            vis_rgb = shadow_ray_vis(tri, shadow_ray(tri, (*sd).P, (*sd).N, (*sd).Ng, es.l, (*sd).P + es.l * (es.dist * 0.999), false), true, rng_legacy(D_EMIT_VIS));
+                            let sr_em = shadow_ray(tri, (*sd).P, (*sd).N, (*sd).Ng, es.l, (*sd).P + es.l * (es.dist * 0.999), false);
+                            if (sr_em.skip_self) { trace_self = vec2<u32>(tri.prim, tri.inst); }
+                            vis_rgb = shadow_tr_cycles(sr_em.P, sr_em.D, sr_em.tmax, true, 2u, rng_legacy(D_EMIT_VIS));
                         } else {
                             let vis = emitter_tr(light_origin_p(sd, o, es.l), es.l, es.dist * 0.999, rng_legacy(D_EMIT_VIS));
                             vis_rgb = vec3<f32>(tr1(vis));
@@ -1509,7 +1668,7 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
                 state.legacy.dl_spec += env_spec;
                 @if(light_passes) { lamp_spec += env_spec; }
             } else {
-                let e = env_light(*sd, o);
+                let e = env_light_legacy_p(sd, o);
                 sum += e;
                 state.legacy.dl_spec += e * state.legacy.split_frac;
             }
@@ -1538,10 +1697,16 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
         let l = basis(to_light) * vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t);
         let f = surface_shader_bsdf_eval_legacy_p(sd, l, li.x.y).eval;
         if (any(f > vec3<f32>(0.0))) {
-            let vis = light_vis(li.ext.w >= 0.5, light_origin_p(sd, o, l), l, INF, rng_sub(rng_legacy(D_SUN_VIS), i));
+            var vis: vec3<f32>;
+            if (P.n2.has_thin_shadow != 0u) {
+                trace_self = TRACE_SELF_NONE;
+                vis = shadow_tr_cycles(light_origin_p(sd, o, l), l, INF, li.ext.w >= 0.5, 0u, rng_sub(rng_legacy(D_SUN_VIS), i));
+            } else {
+                vis = light_vis(li.ext.w >= 0.5, light_origin_p(sd, o, l), l, INF, rng_sub(rng_legacy(D_SUN_VIS), i));
+            }
             if (any(vis > vec3<f32>(0.0))) {
                 let pdf_l = 1.0 / (2.0 * PI * (1.0 - cos_max));
-                sum += li.color.rgb * f * power_heuristic(pdf_l, surface_shader_bsdf_eval_p(sd, l, SHADER_USE_MIS).pdf) * tr3(vis);
+                sum += li.color.rgb * f * power_heuristic(pdf_l, surface_shader_bsdf_eval_p(sd, l, SHADER_USE_MIS).pdf) * tr3_cycles(vis);
             }
         }
     }

@@ -109,14 +109,24 @@ test('场景包 N2a 材质参数与独立玻璃/折射闭包：正例通过、�
     pack.materials[0] = { name: 'g', closure, params, graph: { nodes: pack.materials[0].graph.nodes, outputs: { color: { node: 'r', output: 'value' } } } };
     assert.deepEqual(loaded.validate(pack).schemaErrors, [], closure);
   }
-  // 反例：ior <= 0 或 > 1000、transmissionWeight > 1、glass 缺 ior、refraction 写 multi_ggx 或 beckmann
+  // 反例：ior <= 0 或 > 1000、transmissionWeight > 1、glass 缺 ior、refraction 写 multi_ggx 或 beckmann、
+  // 以及按闭包约束的非法 params / pattern / graph.outputs（Schema 与 Rust 读入器口径一致）
   for (const mutate of [
     (p) => { p.materials[0].params.ior = 0; },
     (p) => { p.materials[0].params.ior = 1001; },
     (p) => { p.materials[0].params.transmissionWeight = 1.2; },
+    (p) => { p.materials[0].params.color = [1, 1, 1]; },
+    (p) => { p.materials[0].params.distribution = 'multi_ggx'; },
+    (p) => { p.materials[0].graph.outputs.color = { node: 'r', output: 'value' }; },
     (p) => { p.materials[0] = { name: 'g', closure: 'glass', params: { color: [1, 1, 1], roughness: 0 } }; },
     (p) => { p.materials[0] = { name: 'g', closure: 'glass', params: { color: [1, 1, 1], roughness: 0, ior: 1.5, distribution: 'beckmann' } }; },
+    (p) => { p.materials[0] = { name: 'g', closure: 'glass', params: { color: [1, 1, 1], roughness: 0, ior: 1.5, thinWall: true } }; },
+    (p) => { p.materials[0] = { name: 'g', closure: 'glass', params: { color: [1, 1, 1], roughness: 0, ior: 1.5 }, pattern: [{ node: 'bevel', radius: 0.01, samples: 4, out: 'normal' }] }; },
+    (p) => { p.materials[0] = { name: 'g', closure: 'glass', params: { color: [1, 1, 1], roughness: 0, ior: 1.5 }, graph: { nodes: p.materials[0].graph.nodes, outputs: { baseColor: { node: 'r', output: 'value' } } } }; },
     (p) => { p.materials[0] = { name: 'g', closure: 'refraction', params: { color: [1, 1, 1], roughness: 0, ior: 1.45, distribution: 'multi_ggx' } }; },
+    (p) => { p.materials[0] = { name: 'g', closure: 'refraction', params: { color: [1, 1, 1], roughness: 0, ior: 1.45, thinWall: true } }; },
+    (p) => { p.materials[0] = { name: 'g', closure: 'refraction', params: { color: [1, 1, 1], roughness: 0, ior: 1.45 }, pattern: [{ node: 'bevel', radius: 0.01, samples: 4, out: 'normal' }] }; },
+    (p) => { p.materials[0] = { name: 'g', closure: 'refraction', params: { color: [1, 1, 1], roughness: 0, ior: 1.45 }, graph: { nodes: p.materials[0].graph.nodes, outputs: { transmissionWeight: { node: 'r', output: 'value' } } } }; },
   ]) {
     const pack = JSON.parse(text);
     mutate(pack);

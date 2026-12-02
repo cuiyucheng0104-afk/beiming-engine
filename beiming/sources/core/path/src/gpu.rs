@@ -3206,6 +3206,74 @@ mod tests {
         assert!(said.contains("is not cached"), "崩的不是预期的那一处：{said}");
     }
 
+    /// 北冥：n2_closures 变体（MAX_CLOSURE = 6，ShadingPoint 约 1.1 KB）下，从全部入口点可达的函数均不得按值接收 ShadingPoint，
+    /// 防止 Apple Metal 按值拷贝 >1 KB 结构丢样本与 SPIR-V 局部内存溢出。
+    #[test]
+    fn n2_closures_never_passes_shading_point_by_value() {
+        use naga::Statement;
+        use std::collections::{HashSet, VecDeque};
+        fn collect_calls(block: &naga::Block, out: &mut Vec<naga::Handle<naga::Function>>) {
+            for s in block {
+                match s {
+                    Statement::Call { function, .. } => out.push(*function),
+                    Statement::Block(b) => collect_calls(b, out),
+                    Statement::If { accept, reject, .. } => {
+                        collect_calls(accept, out);
+                        collect_calls(reject, out);
+                    }
+                    Statement::Switch { cases, .. } => {
+                        for c in cases {
+                            collect_calls(&c.body, out);
+                        }
+                    }
+                    Statement::Loop { body, continuing, .. } => {
+                        collect_calls(body, out);
+                        collect_calls(continuing, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let template = kernel_template();
+        let switches = [
+            KernelSwitches::default(),
+            KernelSwitches { last_direct: true, ..Default::default() },
+            KernelSwitches { last_sun: true, ..Default::default() },
+            KernelSwitches { strict: true, cutout_lite: 2, last_direct: true, last_sun: false, light_pick: true },
+        ];
+        for hwrt in [false, true] {
+            for &k in &switches {
+                let v = KernelVariant { aux: true, light_passes: true, ..KernelVariant::new(hwrt, k, F_SOURCE) };
+                let src = kernel_wgsl(&template, &v);
+                let m = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+                let sd_ty = m.types.iter().find(|(_, t)| t.name.as_deref() == Some("ShadingPoint")).map(|(h, _)| h).expect("ShadingPoint type");
+                let mut seen = HashSet::new();
+                let mut q = VecDeque::new();
+                let mut calls = Vec::new();
+                for ep in &m.entry_points {
+                    collect_calls(&ep.function.body, &mut calls);
+                }
+                for f in calls.drain(..) {
+                    if seen.insert(f) {
+                        q.push_back(f);
+                    }
+                }
+                while let Some(fh) = q.pop_front() {
+                    let f = &m.functions[fh];
+                    for arg in &f.arguments {
+                        assert_ne!(arg.ty, sd_ty, "n2_closures 可达函数 {:?} 仍按值接收 ShadingPoint (hwrt={hwrt}, switches={k:?})", f.name);
+                    }
+                    collect_calls(&f.body, &mut calls);
+                    for next in calls.drain(..) {
+                        if seen.insert(next) {
+                            q.push_back(next);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// 北冥：请求灯组的那条路是通的。同一个场景渲两遍，一遍不请求灯组、一遍请求 2 个（现在还没有任何贡献写进
     /// 灯组）：颜色、反照率、法线、方差逐位相同；读回的灯组是 2 层、每层一个像素一项、全是 0；不请求时没有灯组层。
     /// 请求得太多（缓冲超过这块显卡的上限）在开渲前报错。要辅助层（`aux`）的一遍同样逐位相同，辅助层每个像素一项，

@@ -3050,6 +3050,267 @@ mod tests {
     }
 
     #[test]
+    fn n2a_thin_wall_continues_under_last_direct_and_last_sun() {
+        let quad = |size: f32| {
+            let h = size * 0.5;
+            world::Geometry {
+                positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+                normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+                uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                groups: vec![],
+                colors: vec![],
+            }
+        };
+        let base_mat = |name: &str, color: [f32; 3], metallic: f32, roughness: f32, emissive: [f32; 3], emissive_intensity: f32| desc::Material {
+            name: name.into(),
+            color,
+            opacity: 1.0,
+            metalness: metallic,
+            roughness,
+            emissive,
+            emissive_intensity,
+            map: None,
+            normal_map: None,
+            normal_scale: None,
+            roughness_map: None,
+            metalness_map: None,
+            ao_map: None,
+            emissive_map: None,
+            specular_intensity: None,
+            clearcoat: None,
+            clearcoat_roughness: None,
+            transmission: None,
+            transmission_map: None,
+            ior: None,
+            double_sided: true,
+            alpha_test: None,
+            transparent: false,
+            shader: None,
+            unlit: false,
+            vertex_colors: false,
+        };
+        let build_scene = || {
+            let mut w = world::World::default();
+            w.set_geometry(1, quad(4.0)).unwrap();
+            w.set_geometry(2, quad(6.0)).unwrap();
+            w.set_material(1, base_mat("mirror", [1.0, 1.0, 1.0], 1.0, 0.0, [0.0; 3], 0.0));
+            w.set_material(2, base_mat("thin", [0.5, 0.9, 0.6], 0.0, 0.0, [0.0; 3], 0.0));
+            w.set_material(3, base_mat("emit", [0.0, 0.0, 0.0], 0.0, 1.0, [10.0, 10.0, 10.0], 1.0));
+            // 相机 (-2, 0, 2) 朝 (0, 0, 0) 射向镜面，反射沿 (+1, 0, +1) 经 (1, 0, 1) 光滑薄壁打到 (2, 0, 2) 发光板
+            w.set_object(1, "mirror".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(1, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            let face_back = glam::Quat::from_rotation_y(-std::f32::consts::FRAC_PI_4 * 3.0);
+            w.set_object(2, "thin".into(), None, world::Kind::Mesh { geometry: 1, material: 2, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(2, Vec3::new(1.0, 0.0, 1.0), face_back, Vec3::ONE).unwrap();
+            w.set_object(3, "emit".into(), None, world::Kind::Mesh { geometry: 2, material: 3, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(3, Vec3::new(2.0, 0.0, 2.0), face_back, Vec3::ONE).unwrap();
+            // 放一盏不照亮镜面/发光板的平行光以实际走通 last_sun 分支
+            w.set_object(4, "sun".into(), None, world::Kind::Light(desc::Light::Directional { color: [0.0, 0.0, 0.0], cast_shadow: false, intensity: 0.0, angular_diameter: 0.5, volumetric_scattering: 1.0, specular_scale: 1.0 }), true, false).unwrap();
+            w.set_transform(4, Vec3::new(0.0, 5.0, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            let cam_m = Mat4::look_at_rh(Vec3::new(-2.0, 0.0, 2.0), Vec3::ZERO, Vec3::Y).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(5, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 30.0, near: 0.1, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(5, t, r, s).unwrap();
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: [0.0; 3], intensity: 0.0, sky_light_intensity: 0.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings {
+                name: "n2a-b3".into(),
+                preset: "cinematic".into(),
+                overrides: Some(json!({ "native": { "maxBounces": 1, "fireflyClamp": 1e6, "energyCompensation": 1 } })),
+                width: 32,
+                height: 32,
+                time: 0.0,
+                camera: Some(5),
+            });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            let slot = sc.retained.materials[&2] as usize;
+            let gm = &mut sc.materials[slot];
+            gm.layer[0] = 0.0;
+            gm.layer[1] = 1.5;
+            gm.cycles_transmission = 1.0;
+            gm.flags |= scene::MATERIAL_FLAG_CYCLES_TRANSMISSION | scene::MATERIAL_FLAG_THIN_WALLED | scene::MATERIAL_FLAG_MULTISCATTER;
+            sc
+        };
+        let render_mode = |switches: crate::gpu::KernelSwitches, light_paths: bool| -> Option<([f32; 3], Option<[f32; 3]>)> {
+            let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions { kernel: switches, ..Default::default() }) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("skipped: {e}");
+                    return None;
+                }
+            };
+            let mut sc = build_scene();
+            let mut prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            assert_eq!(prep.params.counts[2], 1, "弹射上限须为 1");
+            assert_eq!(prep.params.n2.has_thin_shadow, 1, "光滑薄壁须置 has_thin_shadow");
+            if light_paths {
+                prep.params.film = crate::gpu::KernelFilm::with_light_paths(0);
+            }
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 8, false, &mut vec![]).unwrap();
+            let mut sum = [0.0f64; 3];
+            let mut n = 0usize;
+            for y in 12..20 {
+                for x in 12..20 {
+                    let p = f.color[y * 32 + x];
+                    for c in 0..3 { sum[c] += p[c] as f64; }
+                    n += 1;
+                }
+            }
+            let col = [0, 1, 2].map(|c| (sum[c] / n as f64) as f32);
+            let lp_gi = f.light_paths.as_ref().map(|lp| {
+                let mut gs = [0.0f64; 3];
+                for y in 12..20 {
+                    for x in 12..20 {
+                        let idx = y * 32 + x;
+                        for c in 0..3 {
+                            gs[c] += (lp.layers[2][idx][c] + lp.layers[3][idx][c]) as f64 * lp.colors[1][idx][c] as f64;
+                        }
+                    }
+                }
+                [0, 1, 2].map(|c| (gs[c] / n as f64) as f32)
+            });
+            Some((col, lp_gi))
+        };
+        let Some((base, _)) = render_mode(crate::gpu::KernelSwitches::default(), false) else { return; };
+        assert!(base[1] > 4.0 && base[0] > 2.0 && base[1] > base[0] * 1.4, "默认变体应经镜面+薄壁看到绿色发光面：{base:?}");
+        for (name, sw) in [
+            ("last_direct", crate::gpu::KernelSwitches { last_direct: true, ..Default::default() }),
+            ("last_sun", crate::gpu::KernelSwitches { last_sun: true, ..Default::default() }),
+        ] {
+            let (col, lp_g) = render_mode(sw, true).unwrap();
+            let lp_g = lp_g.unwrap();
+            for c in 0..3 {
+                assert!((col[c] - base[c]).abs() < 1e-3, "{name} 截断了光滑薄壁透明续行：got={col:?} want={base:?}");
+                assert!((lp_g[c] - col[c]).abs() < 1e-2, "{name} 光路通道丢失了薄壁后发光贡献：lp={lp_g:?} col={col:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn n2a_unrelated_thin_wall_preserves_legacy_glass_shadow_tint_and_sky_parity() {
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let horiz_quad = |size: f32| {
+            let h = size * 0.5;
+            world::Geometry {
+                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h],
+                normals: vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+                uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                groups: vec![],
+                colors: vec![],
+            }
+        };
+        let make_mat = |name: &str, color: [f32; 3], roughness: f32, transmission: Option<f32>, ior: Option<f32>| desc::Material {
+            name: name.into(),
+            color,
+            opacity: 1.0,
+            metalness: 0.0,
+            roughness,
+            emissive: [0.0; 3],
+            emissive_intensity: 0.0,
+            map: None,
+            normal_map: None,
+            normal_scale: None,
+            roughness_map: None,
+            metalness_map: None,
+            ao_map: None,
+            emissive_map: None,
+            specular_intensity: None,
+            clearcoat: None,
+            clearcoat_roughness: None,
+            transmission,
+            transmission_map: None,
+            ior,
+            double_sided: true,
+            alpha_test: None,
+            transparent: false,
+            shader: None,
+            unlit: false,
+            vertex_colors: false,
+        };
+        let render_floor = |sky_mode: bool, add_unrelated_thin: bool, add_blocking_thin: bool| -> [f32; 3] {
+            let mut w = world::World::default();
+            w.set_geometry(1, horiz_quad(8.0)).unwrap();
+            w.set_geometry(2, horiz_quad(if sky_mode { 400.0 } else { 8.0 })).unwrap();
+            w.set_geometry(3, horiz_quad(8.0)).unwrap();
+            w.set_material(1, make_mat("floor", [0.8, 0.8, 0.8], 1.0, None, None));
+            // ThreeRT 旧玻璃（带 layer[0] = 1.0 与 TRI_NO_SHADOW）
+            w.set_material(2, make_mat("legacy_glass", [0.1, 0.9, 0.2], 0.02, Some(1.0), Some(1.5)));
+            w.set_material(3, make_mat("n2a_thin", if add_blocking_thin { [0.9, 0.9, 0.15] } else { [1.0, 1.0, 1.0] }, 0.0, None, None));
+            w.set_object(1, "floor".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(1, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            w.set_object(2, "legacy_glass".into(), None, world::Kind::Mesh { geometry: 2, material: 2, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(2, Vec3::new(0.0, 1.5, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            if add_unrelated_thin || add_blocking_thin {
+                w.set_object(3, "n2a_thin".into(), None, world::Kind::Mesh { geometry: 3, material: 3, own_blas: false, materials: vec![] }, true, false).unwrap();
+                let pos = if add_blocking_thin { Vec3::new(0.0, 0.9, 0.0) } else { Vec3::new(50.0, 50.0, 0.0) };
+                w.set_transform(3, pos, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            }
+            if !sky_mode {
+                w.set_object(4, "pt".into(), None, world::Kind::Light(desc::Light::Point { color: [1.0, 1.0, 1.0], cast_shadow: true, intensity: 40.0, radius: 0.0, range: 0.0, volumetric_scattering: 1.0, specular_scale: 1.0 }), true, false).unwrap();
+                w.set_transform(4, Vec3::new(0.0, 3.0, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            }
+            let cam_m = Mat4::look_at_rh(Vec3::new(0.0, 0.7, 2.5), Vec3::ZERO, Vec3::Y).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(5, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 30.0, near: 0.1, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(5, t, r, s).unwrap();
+            let sky_col = if sky_mode { [2.0, 2.0, 2.0] } else { [0.0, 0.0, 0.0] };
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: sky_col, intensity: 1.0, sky_light_intensity: 1.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings {
+                name: "n2a-b4".into(),
+                preset: "cinematic".into(),
+                overrides: Some(json!({ "native": { "maxBounces": 1, "fireflyClamp": 1e6, "energyCompensation": 1 } })),
+                width: 32,
+                height: 32,
+                time: 0.0,
+                camera: Some(5),
+            });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            if add_unrelated_thin || add_blocking_thin {
+                let slot = sc.retained.materials[&3] as usize;
+                let gm = &mut sc.materials[slot];
+                gm.layer[0] = 0.0;
+                gm.layer[1] = 1.5;
+                gm.cycles_transmission = 1.0;
+                gm.flags |= scene::MATERIAL_FLAG_CYCLES_TRANSMISSION | scene::MATERIAL_FLAG_THIN_WALLED | scene::MATERIAL_FLAG_MULTISCATTER;
+            }
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            assert_eq!(prep.params.n2.has_thin_shadow, u32::from(add_unrelated_thin || add_blocking_thin));
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, false, &mut vec![]).unwrap();
+            let mut sum = [0.0f64; 3];
+            let mut n = 0usize;
+            for y in 16..24 {
+                for x in 12..20 {
+                    let p = f.color[y * 32 + x];
+                    for c in 0..3 { sum[c] += p[c] as f64; }
+                    n += 1;
+                }
+            }
+            [0, 1, 2].map(|c| (sum[c] / n as f64) as f32)
+        };
+        // 1. 点光经有色 ThreeRT 旧玻璃投射到地面：加入无关 N2a 薄壁后染色与衰减必须保持一致
+        let pt_base = render_floor(false, false, false);
+        let pt_mixed = render_floor(false, true, false);
+        assert!(pt_base[1] > 0.1 && pt_base[1] > pt_base[0] * 5.0, "基准旧玻璃阴影应明显呈绿色：{pt_base:?}");
+        for c in 0..3 {
+            assert!((pt_mixed[c] - pt_base[c]).abs() < 1e-3, "无关 N2a 薄壁破坏了旧玻璃阴影染色：mixed={pt_mixed:?} base={pt_base:?}");
+        }
+        // 2. 天空光经单层 ThreeRT 旧玻璃（奇数层）：加入无关 N2a 薄壁后仍必须保持奇偶阻挡
+        let sky_base = render_floor(true, false, false);
+        let sky_mixed = render_floor(true, true, false);
+        assert!(sky_base[1] < 0.02, "基准奇数层旧玻璃应阻挡天空光：{sky_base:?}");
+        for c in 0..3 {
+            assert!((sky_mixed[c] - sky_base[c]).abs() < 1e-3, "无关 N2a 薄壁破坏了旧玻璃天空光奇偶阻挡：mixed={sky_mixed:?} base={sky_base:?}");
+        }
+        // 3. 同一阴影射线先后穿过旧玻璃 [0.1,0.9,0.2] 与 N2a 薄壁 [0.9,0.9,0.15]：二者衰减相乘
+        let pt_both = render_floor(false, false, true);
+        assert!(pt_both[1] > 0.05 && pt_both[1] > pt_both[0] * 5.0 && pt_both[1] > pt_both[2] * 15.0, "双层混合透射阴影应保留两层叠加衰减：{pt_both:?}");
+    }
+
+    #[test]
     fn name_rules() {
         assert!(entity_name_ok("kit.arm_L.bolt2") && !entity_name_ok("kit-arm") && !entity_name_ok("kit..a") && !entity_name_ok(""));
         assert!(link_ok("kit.*") && link_ok("kit.a") && !link_ok("kit*") && !link_ok("*"));

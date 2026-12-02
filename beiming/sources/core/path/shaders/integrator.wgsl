@@ -167,6 +167,21 @@ fn surface_ray_P(P: vec3<f32>, Ng: vec3<f32>, D: vec3<f32>, prim: u32, inst: u32
     (*r).self_inst = select(NO_INST, (*sd).inst, on_tri);
 }
 
+// 北冥：N2a 透明续行（在弹射上限与分类上限终止处由三套末跳变体共用，不消耗弹射深度且保留 MIS 状态）
+@if(n2_closures) fn try_continue_transparent(r: ptr<function, Ray>, sd: ptr<function, ShadingPoint>, width: f32) -> bool {
+    let tr = surface_shader_transparency_p(sd);
+    let max_tr = select(P.integrator.transparent_max_bounce, 8u, P.integrator.transparent_max_bounce == 0u);
+    if (any(tr > vec3<f32>(0.0)) && state.transparent_bounce < max_tr) {
+        state.throughput *= tr;
+        state.transparent_bounce += 1u;
+        state.flag |= PATH_RAY_TRANSPARENT;
+        state.rng_offset += PRNG_BOUNCE_NUM;
+        ray_advance_transparent(r, sd, (*r).D, width);
+        return true;
+    }
+    return false;
+}
+
 // 弹射之后更新路径状态。照 Cycles 的 path_state_next：下一段光线的可见类、随机维度的偏移，表面散射的分类计数与各类上限。
 // 总弹射上限照旧是主循环的 `depth == P.counts.z`；其余路径标志位归移植闭包的人照 Cycles 补；PATH_RAY_MIS_SKIP 还按上游的
 // 规矩在主循环里设（上游的「镜面弹射」与 Cycles 的「奇异的一瓣」不是同一个判法）。`label`：这次采样的标签（LABEL_*）。
@@ -549,35 +564,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // 某一类散射数到了上限（path_state_next）：照 Cycles 这个顶点闭包不参与（surface_shader.h:1262-1266 的 max_closures 取 0；
         // 这里闭包已经建了，不用）、不做直接光，只收上面已经加的、射线路上打到的灯，在所有编译开关的变体里都一样
         if ((state.flag & PATH_RAY_TERMINATE_AFTER_TRANSPARENT) != 0u) {
-            @if(n2_closures) {
-                let tr = surface_shader_transparency_p(&sd);
-                let max_tr = select(P.integrator.transparent_max_bounce, 8u, P.integrator.transparent_max_bounce == 0u);
-                if (any(tr > vec3<f32>(0.0)) && state.transparent_bounce < max_tr) {
-                    state.throughput *= tr;
-                    state.transparent_bounce += 1u;
-                    state.flag |= PATH_RAY_TRANSPARENT;
-                    state.rng_offset += PRNG_BOUNCE_NUM;
-                    ray_advance_transparent(&ray, &sd, ray.D, width);
-                    depth -= 1u;
-                    continue;
-                }
-            }
+            @if(n2_closures) if (try_continue_transparent(&ray, &sd, width)) { depth -= 1u; continue; }
             break;
         }
         @if(!last_direct && !last_sun) if (depth == P.counts.z) {
-            @if(n2_closures) {
-                let tr = surface_shader_transparency_p(&sd);
-                let max_tr = select(P.integrator.transparent_max_bounce, 8u, P.integrator.transparent_max_bounce == 0u);
-                if (any(tr > vec3<f32>(0.0)) && state.transparent_bounce < max_tr) {
-                    state.throughput *= tr;
-                    state.transparent_bounce += 1u;
-                    state.flag |= PATH_RAY_TRANSPARENT;
-                    state.rng_offset += PRNG_BOUNCE_NUM;
-                    ray_advance_transparent(&ray, &sd, ray.D, width);
-                    depth -= 1u;
-                    continue;
-                }
-            }
+            @if(n2_closures) if (try_continue_transparent(&ray, &sd, width)) { depth -= 1u; continue; }
             break;
         }
         @if(last_sun && !last_direct) if (depth == P.counts.z) {
@@ -592,6 +583,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 film_add_light(dz, depth, LIGHTGROUP_NONE);
                 @if(light_passes) film_lp_shadow(dz, vec3<f32>(0.0), vec3<f32>(0.0));
             }
+            @if(n2_closures) if (try_continue_transparent(&ray, &sd, width)) { depth -= 1u; continue; }
             break;
         }
         @if(last_direct) if (depth == P.counts.z) {
@@ -606,6 +598,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 film_add_light(dz, depth, LIGHTGROUP_NONE);
                 @if(light_passes) film_lp_shadow(dz, vec3<f32>(0.0), vec3<f32>(0.0));
             }
+            @if(n2_closures) if (try_continue_transparent(&ray, &sd, width)) { depth -= 1u; continue; }
             break;
         }
         surface_shader_prepare_closures(&sd);

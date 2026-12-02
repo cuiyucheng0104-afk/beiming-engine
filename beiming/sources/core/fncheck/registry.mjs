@@ -1462,23 +1462,61 @@ const tirG2FromPair = (wi, wo, ior, isT) => {
   return ior * ior - (1 - c * c);
 };
 const tirFromPair = (wi, wo, ior, isT, eps) => ior < 1 && Math.abs(tirG2FromPair(wi, wo, ior, isT)) < eps;
+// 物理合法折射锥判定（双精度，带边界余量避免 CPU/GPU 末位翻转与微表面掠射 cos_HI/cos_HO 抵消放大）：
+// Cycles v5.2.3 的 bsdf_microfacet.h:722-724 尚有两条未实现的 TODO（|ior - 1| < 1e-4 与折射合法锥检查），
+// 生产 WGSL 已补齐与采样端一致的合法锥裁剪；对拍 Cycles 参考函数时，透射支仅在合法折射锥内部采样，锥外与 |ior - 1| < 1e-4 由 fncheck.test.mjs 端到端单测覆盖。
+const validRefractCone = (N, wi, wo, ior, margin = 1e-2) => {
+  const hx = -(ior * wo[0] + wi[0]), hy = -(ior * wo[1] + wi[1]), hz = -(ior * wo[2] + wi[2]);
+  const hl = Math.hypot(hx, hy, hz);
+  if (!(hl > 1e-6)) return false;
+  const inv = 1 / hl, sgn = ior > 1 ? 1 : -1;
+  const cosNH = (N[0] * hx + N[1] * hy + N[2] * hz) * inv * sgn;
+  const cosHI = (wi[0] * hx + wi[1] * hy + wi[2] * hz) * inv * sgn;
+  const cosHO = (wo[0] * hx + wo[1] * hy + wo[2] * hz) * inv * sgn;
+  return cosNH > margin && cosHI > margin && cosHO < -margin;
+};
+const sampleValidTransWo = (next, N, wi, ior, avoidTirBand) => {
+  const cosMax = Math.min(ior, 1 / ior);
+  const negWi = mul(wi, -1);
+  for (;;) {
+    const wo = turn(next, negWi, Math.acos(linU(next, [cosMax, 1])));
+    if (wo[2] > -0.05 || !validRefractCone(N, wi, wo, ior)) continue;
+    if (avoidTirBand && ior < 1) {
+      const g2 = tirG2FromPair(wi, wo, ior, true);
+      if (g2 > -5e-4 && g2 < 2.5e-3) continue;
+    }
+    return wo;
+  }
+};
 // 玻璃求值的输入域（同 ALPHA_CLOSURE / wo.z ∈ [0.05, 1]）：当 ior < 1 时避开全反射临界角薄带（g² ∈ (-5e-4, 2.5e-3)，
 // 该薄带内 ∂ln(1−F)/∂cos_HI 可达数千，Cycles 本机在 float32 下 1 ULP 舍入本身即偏离双精度真值 > 1e-4）；
 // 临界角内外的全反射与折射两支均保留，叶子的临界角邻域由 fresnel_dielectric_ccl_cos_t_inside 单独覆盖
 const glassEvalGen = (next, extra = {}) => {
+  const N = dirIn(next, NZ);
   const wi = dirIn(next, [0.05, 1]);
   const gs = glassGs(next, 0, true);
-  let wo = glassEvalWo(next);
-  while (gs.ior < 1) {
-    const g2 = tirG2FromPair(wi, wo, gs.ior, wo[2] < 0);
-    if (!(g2 > -5e-4 && g2 < 2.5e-3)) break;
-    wo = glassEvalWo(next);
+  let wo;
+  if (next() < 0.5) {
+    wo = sampleValidTransWo(next, N, wi, gs.ior, true);
+  } else {
+    wo = dirIn(next, [0.05, 1]);
+    while (gs.ior < 1) {
+      const g2 = tirG2FromPair(wi, wo, gs.ior, false);
+      if (!(g2 > -5e-4 && g2 < 2.5e-3)) break;
+      wo = dirIn(next, [0.05, 1]);
+    }
   }
-  return { N: dirIn(next, NZ), wi, wo, alpha: logU(next, ALPHA_CLOSURE), ...gs, ...extra };
+  return { N, wi, wo, alpha: logU(next, ALPHA_CLOSURE), ...gs, ...extra };
+};
+const refractEvalGen = next => {
+  const N = dirIn(next, NZ);
+  const wi = dirIn(next, [0.05, 1]);
+  const ior = glassIor(next);
+  const wo = next() < 0.5 ? sampleValidTransWo(next, N, wi, ior, true) : dirIn(next, [0.05, 1]);
+  return { N, wi, wo, alpha: logU(next, ALPHA_CLOSURE), ior };
 };
 // 几何法线地平线排除：只看标准答案与输入几何法线 Ng（i[3..5]），不看被测输出；dot(Ng, wo) 贴近 0 时两边 1 ULP 之差会翻过采样接收门槛
 const NG_HORIZON = (ref, i) => ref[0] !== 0 && Math.abs(i[3] * ref[4] + i[4] * ref[5] + i[5] * ref[6]) < 1e-4;
-const EVAL_TIR_REFRACT = (ref, test, i) => tirFromPair([i[3], i[4], i[5]], [i[6], i[7], i[8]], i[10], i[8] < 0, 5e-5);
 // 出射全反射临界带：反射支（仅 Fresnel 根号奇点）排 |g²| < 2e-3；透射支（d(ln|cos_HO|)/d(cos_HI) ∝ 1/g²，且出射折射方向放大 1/(ior·√g²)）排 |g²| < 8e-3
 const SAMPLE_TIR_GLASS = (ref, test, i) => GRAZING_BOTH(ref) || NG_HORIZON(ref, i) || (ref[0] !== 0 && tirFromPair([i[6], i[7], i[8]], [ref[4], ref[5], ref[6]], i[10], (ref[0] & 1) !== 0, (ref[0] & 1) !== 0 ? 8e-3 : 2e-3));
 const GLASS_SAMPLE_ZERO = woZeroed('bsdf_microfacet_sample_ggx_glass', 'N: vec3f, Ng: vec3f, wi: vec3f, alpha: f32, ior: f32, f0: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f, rand: vec3f', 'N, Ng, wi, alpha, ior, f0, f90, exponent, reflection_tint, transmission_tint, rand');
@@ -1488,7 +1526,6 @@ const THIN_SAMPLE_ZERO = woZeroed('bsdf_thin_glass_transmission_sample', 'N_neg:
 const TIR_EDGE = (cosI, eta) => Math.abs(eta * eta - (1 - cosI * cosI)) < 5e-4;
 const TIR_NEG_FRESNEL = { from: 'if (eta_cos_theta_t_sq <= 0.0) {\n    return FresnelDielectricCosT(1.0, 0.0);', to: 'if (eta_cos_theta_t_sq <= 0.1) {\n    return FresnelDielectricCosT(1.0, 0.0);', why: '全反射门槛错成 0.1' };
 const TIR_NEG_ALBEDO = { from: 'if (fresnel_dielectric_ccl(cos_NI, ior) == 1.0) {', to: 'if (fresnel_dielectric_ccl(cos_NI, ior) > 0.5) {', why: '折射反照率全反射门槛错成 0.5' };
-const REFRACT_EVAL_NEG = { from: 'let common_ = D / cos_NI * sqr(ior * inv_len_H) * abs(cos_HI * dot(H, wo));', to: 'let common_ = D / cos_NI * sqr(ior * inv_len_H) * abs(cos_HI * dot(H, wo)) * 1.05;', why: '折射求值系数放大 5%' };
 
 FUNCTIONS.push(
   // inv_eta 取到 4，相减项量级可达 8（4·ULP(8) = 32·ULP1）；【实测】NVIDIA 所需 abs 5.79e-7，远低于一半（1.91e-6）
@@ -1572,9 +1609,8 @@ FUNCTIONS.push(
   }),
   // 纯折射求值与采样
   entry('bsdf_microfacet_eval_ggx_refraction', REFRACT_EVAL_IN, EVAL_OUT, 4 * ULP1, {
-    gen: next => ({ N: dirIn(next, NZ), wi: dirIn(next, [0.05, 1]), wo: glassEvalWo(next), alpha: logU(next, ALPHA_CLOSURE), ior: glassIor(next) }),
+    gen: refractEvalGen,
     branch: i => `${i[8] < 0 ? '透射' : '反射(拒)'}·${i[10] < 1 ? '出射' : '入射'}`,
-    skip: EVAL_TIR_REFRACT, skipMax: 5e-3, negatives: [REFRACT_EVAL_NEG],
   }),
   entry('bsdf_microfacet_eval_ggx_refraction_singular', REFRACT_EVAL_IN, EVAL_OUT, 0, {
     wgsl: 'bsdf_microfacet_eval_ggx_refraction', ref: 'bsdf_microfacet_eval_ggx_refraction',

@@ -66,19 +66,51 @@
         "allOf": [
           {
             "if": { "properties": { "closure": { "const": "surface" } } },
-            "then": { "properties": { "params": { "required": ["baseColor", "metallic", "roughness"] } } }
+            "then": {
+              "properties": {
+                "params": {
+                  "required": ["baseColor", "metallic", "roughness"],
+                  "propertyNames": { "not": { "enum": ["color", "distribution"] } }
+                },
+                "graph": {
+                  "properties": {
+                    "outputs": { "propertyNames": { "not": { "const": "color" } } }
+                  }
+                }
+              }
+            }
           },
           {
             "if": { "properties": { "closure": { "const": "glass" } } },
-            "then": { "properties": { "params": { "required": ["color", "roughness", "ior"] } } }
+            "then": {
+              "not": { "required": ["pattern"] },
+              "properties": {
+                "params": {
+                  "required": ["color", "roughness", "ior"],
+                  "propertyNames": { "enum": ["color", "roughness", "ior", "distribution"] }
+                },
+                "graph": {
+                  "properties": {
+                    "outputs": { "propertyNames": { "enum": ["color", "roughness", "ior", "normal"] } }
+                  }
+                }
+              }
+            }
           },
           {
             "if": { "properties": { "closure": { "const": "refraction" } } },
             "then": {
+              "not": { "required": ["pattern"] },
               "properties": {
                 "params": {
                   "required": ["color", "roughness", "ior"],
+                  "propertyNames": { "enum": ["color", "roughness", "ior", "distribution"] },
                   "properties": { "distribution": { "const": "ggx" } }
+                },
+                "graph": {
+                  "properties": {
+                    "outputs": { "propertyNames": { "enum": ["color", "roughness", "ior", "normal"] } }
+                  }
                 }
               }
             }

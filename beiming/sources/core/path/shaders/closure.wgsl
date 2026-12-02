@@ -450,7 +450,13 @@ fn surface_shader_transparency(sd: ShadingPoint) -> vec3<f32> {
     } else if (c.kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS) {
         albedo *= bsdf_microfacet_estimate_albedo_generalized_schlick(c.N, wi, c.alpha_x, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, eval_refl, eval_trans);
     } else if (c.kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION) {
-        albedo *= bsdf_microfacet_estimate_albedo_refraction(c.N, wi, c.ior, eval_trans);
+        // 粗糙纯折射在宏观临界角外仍有倾斜微表面可透射；若按平滑宏观法线全反射归零会令光路通道除零丢光，
+        // 故仅奇异镜面沿用平滑菲涅耳判全反射，粗糙折射保留基础颜色作通道归一化因子（前向与亚临界像素值同 Cycles）。
+        if (roughness_is_almost_specular(c.alpha_x, c.alpha_y)) {
+            albedo *= bsdf_microfacet_estimate_albedo_refraction(c.N, wi, c.ior, eval_trans);
+        } else {
+            return select(vec3<f32>(0.0), albedo, eval_trans);
+        }
     } else if (c.kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION) {
         return select(vec3<f32>(0.0), albedo, eval_trans);
     } else if (c.kind == CLOSURE_BSDF_TRANSPARENT) {
@@ -651,6 +657,36 @@ fn surface_shader_denoising_normal(sd: ShadingPoint, n: vec3<f32>) -> vec3<f32> 
         return r;
     }
 
+    fn surface_shader_bsdf_sample_legacy_p(sd: ptr<function, ShadingPoint>) -> BsdfSample {
+        var bs = BsdfSample();
+        let s = (*sd).legacy.surface;
+        let lb = (*sd).legacy.lobes;
+        let l = sample_bsdf(s, lb, (*sd).wi);
+        let through = has(F_GLASS) && state.legacy.sampled_trans && !lb.rough_t;
+        bs.wo = l;
+        var pdf = 0.0;
+        var wgt = lb.tint / max(lb.p_trans, 1e-6);
+        if (through) {
+            state.legacy.split_frac = vec3<f32>(1.0);
+            bs.label = LABEL_TRANSMIT | LABEL_SINGULAR;
+        } else {
+            pdf = pdf_bsdf(s, lb, (*sd).wi, l);
+            wgt = eval_bsdf(s, lb, (*sd).wi, l) / max(pdf, 1e-20);
+            if (state.legacy.sampled_trans) {
+                bs.label = LABEL_TRANSMIT | LABEL_GLOSSY;
+            } else if (state.legacy.sampled_spec) {
+                bs.label = LABEL_REFLECT | LABEL_GLOSSY;
+            } else {
+                bs.label = LABEL_REFLECT | LABEL_DIFFUSE;
+            }
+        }
+        bs.pdf = pdf;
+        bs.weight = wgt;
+        bs.sampled_roughness = vec2<f32>(s.roughness);
+        bs.eta = 1.0;
+        return bs;
+    }
+
     fn surface_shader_bsdf_sample_closure_p(sd: ptr<function, ShadingPoint>, k: u32, rand: vec3<f32>) -> BsdfSample {
         var c: Closure;
         switch (k) {
@@ -661,7 +697,7 @@ fn surface_shader_denoising_normal(sd: ShadingPoint, n: vec3<f32>) -> vec3<f32> 
             case 4u: { c = (*sd).closure[4]; }
             default: { c = (*sd).closure[5]; }
         }
-        if (c.kind == CLOSURE_LEGACY) { return surface_shader_bsdf_sample_legacy(*sd); }
+        if (c.kind == CLOSURE_LEGACY) { return surface_shader_bsdf_sample_legacy_p(sd); }
         var bs = BsdfSample();
         var m = bsdf_sample(c, (*sd).Ng, (*sd).wi, rand);
         if (m.label != LABEL_NONE && (m.label & LABEL_TRANSMIT) == 0) {

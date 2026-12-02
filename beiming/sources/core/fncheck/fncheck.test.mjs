@@ -1511,19 +1511,10 @@ test('端到端：N2a 透射/玻璃/折射/薄壁玻璃的 WGSL 函数逐一故�
   }
 });
 
-// N2a 双半球 χ²：Cycles bsdf_microfacet_eval 对透射不滤非物理折射锥（上游 TODO），而 sample 仅在合法折射锥内采样；
-// 因此 PDF 包装按物理折射锥（cos_NH·sgn(ior−1) > 0 且 cos_HI·cos_HO < 0）置零锥外，若 sample 逸出合法锥 χ² 会立即报 zeroBin (p=0)。
+// N2a 双半球 χ²：直接调用生产求值入口（无包装层屏蔽锥外方向），要求 eval 与 sample 严格共享同一合法折射锥与 |ior−1|<1e-4 判据。
 const GLASS_CHI2_HELPERS = `
 fn chi2_glass_wi(cos_i: f32) -> vec3f {
   return vec3f(sqrt(max(1.0 - cos_i * cos_i, 0.0)), 0.0, cos_i);
-}
-fn chi2_valid_refract_cone(N: vec3f, wi: vec3f, wo: vec3f, ior: f32) -> bool {
-  let H = -(ior * wo + wi);
-  let inv = inverse_len(H);
-  if (inv == 0.0) { return false; }
-  let hn = H * inv;
-  let sgn = select(-1.0, 1.0, ior > 1.0);
-  return (dot(N, hn) * sgn > 0.0) && (dot(hn, wi) * dot(hn, wo) < 0.0);
 }
 fn chi2_glass_sample(u: vec3f, alpha: f32, cos_i: f32, ior: f32) -> vec4f {
   let N = vec3f(0.0, 0.0, 1.0);
@@ -1534,7 +1525,6 @@ fn chi2_glass_sample(u: vec3f, alpha: f32, cos_i: f32, ior: f32) -> vec4f {
 fn chi2_glass_pdf(wo: vec3f, alpha: f32, cos_i: f32, ior: f32) -> f32 {
   let N = vec3f(0.0, 0.0, 1.0);
   let wi = chi2_glass_wi(cos_i);
-  if (wo.z < 0.0 && !chi2_valid_refract_cone(N, wi, wo, ior)) { return 0.0; }
   let f0 = vec3f(F0_from_ior(ior));
   return bsdf_microfacet_ggx_eval_glass(N, wi, wo, alpha, ior, f0, vec3f(1.0), -ior, vec3f(1.0), vec3f(0.85), 1.0).pdf;
 }
@@ -1546,7 +1536,6 @@ fn chi2_refract_sample(u: vec3f, alpha: f32, cos_i: f32, ior: f32) -> vec4f {
 fn chi2_refract_pdf(wo: vec3f, alpha: f32, cos_i: f32, ior: f32) -> f32 {
   let N = vec3f(0.0, 0.0, 1.0);
   let wi = chi2_glass_wi(cos_i);
-  if (wo.z >= 0.0 || !chi2_valid_refract_cone(N, wi, wo, ior)) { return 0.0; }
   return bsdf_microfacet_eval_ggx_refraction(N, wi, wo, alpha, ior).pdf;
 }
 fn chi2_thin_sample(u: vec3f, alpha: f32, cos_i: f32) -> vec4f {
@@ -1679,4 +1668,67 @@ test('端到端透射互易（带 η²）：GGX 玻璃透射与纯折射满足 e
     else { assert.ok(c.maxRel <= 1e-4, `${c.name} 相对差 ${c.maxRel}`); assert.ok(c.counted > 100_000, `${c.name} 样本过少：${c.counted}`); }
     assert.equal(c.nonFinite, 0, `${c.name} 有 ${c.nonFinite} 组出了非有限数`);
   }
+});
+
+test('端到端透射合法锥与 |ior−1|<1e-4：粗糙玻璃与纯折射求值对折射锥外及近 1 折射率归零，锥内保持正值', { timeout: 300_000 }, async t => {
+  const deg = d => (d * Math.PI) / 180;
+  const dir = (degPolar, signX = 1, signZ = -1) => [signX * Math.sin(deg(degPolar)), 0, signZ * Math.cos(deg(degPolar))];
+  // 每项：[名称, wi, wo, alpha, ior, 期望是否非零]
+  const cases = [
+    ['IOR=1 背面 60° 须归零', [0, 0, 1], dir(60), 0.25, 1.0, false],
+    ['IOR=1+5e-5 背面 20° 须归零', [0, 0, 1], dir(20), 0.25, 1.0 + 5e-5, false],
+    ['IOR=1-5e-5 背面 20° 须归零', [0, 0, 1], dir(20), 0.25, 1.0 - 5e-5, false],
+    ['IOR=1.5 背面 60°（超 41.81° 折射锥）须归零', [0, 0, 1], dir(60), 0.25, 1.5, false],
+    ['IOR=1.5 背面 20°（锥内）须为正', [0, 0, 1], dir(20), 0.25, 1.5, true],
+    ['IOR=1/1.5 同侧 70°（锥外）须归零', dir(20, 1, 1), dir(70, 1, -1), 0.25, 1 / 1.5, false],
+    ['IOR=1/1.5 异侧 35°（锥内）须为正', dir(20, 1, 1), dir(35, -1, -1), 0.25, 1 / 1.5, true],
+    ['IOR=1 上半球反射仍合法', [0, 0, 1], dir(30, 1, 1), 0.25, 1.0, true],
+  ];
+  const inp = new Float32Array(cases.length * 8);
+  cases.forEach(([, wi, wo, alpha, ior], k) => {
+    inp.set([...wi, ...wo, alpha, ior], k * 8);
+  });
+  const wgsl = `${shaderSource()}
+${LUT_PRELUDE}
+@group(0) @binding(0) var<storage, read> fin: array<f32>;
+@group(0) @binding(1) var<storage, read_write> fout: array<f32>;
+@compute @workgroup_size(64)
+fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
+  let k = gid.x;
+  if (k >= ${cases.length}u) { return; }
+  let b = k * 8u;
+  let N = vec3f(0.0, 0.0, 1.0);
+  let wi = vec3f(fin[b], fin[b + 1u], fin[b + 2u]);
+  let wo = vec3f(fin[b + 3u], fin[b + 4u], fin[b + 5u]);
+  let alpha = fin[b + 6u];
+  let ior = fin[b + 7u];
+  let eg = bsdf_microfacet_eval_ggx_glass(N, wi, wo, alpha, ior, vec3f(F0_from_ior(ior)), vec3f(1.0), -ior, vec3f(1.0), vec3f(1.0));
+  let er = bsdf_microfacet_eval_ggx_refraction(N, wi, wo, alpha, ior);
+  let o = k * 4u;
+  fout[o] = eg.eval.x;
+  fout[o + 1u] = eg.pdf;
+  fout[o + 2u] = er.eval.x;
+  fout[o + 3u] = er.pdf;
+}`;
+  const r = await gpuOnly(t, () => runGpu([{ name: 'refract_cone', code: wgsl, input: inp, n: cases.length, nOut: 4 }]));
+  if (!r) return;
+  const out = r.outputs[0];
+  cases.forEach(([label, , wo, , , wantPos], k) => {
+    const [ge, gp, re, rp] = out.subarray(k * 4, k * 4 + 4);
+    t.diagnostic(`${label}: glass=(${ge.toExponential(3)}, ${gp.toExponential(3)}) refract=(${re.toExponential(3)}, ${rp.toExponential(3)})`);
+    if (wo[2] < 0) {
+      if (wantPos) {
+        assert.ok(ge > 0 && gp > 0, `${label}: glass 期望正值，实得 (${ge}, ${gp})`);
+        assert.ok(re > 0 && rp > 0, `${label}: refraction 期望正值，实得 (${re}, ${rp})`);
+      } else {
+        assert.equal(ge, 0, `${label}: glass eval 应为 0，实得 ${ge}`);
+        assert.equal(gp, 0, `${label}: glass pdf 应为 0，实得 ${gp}`);
+        assert.equal(re, 0, `${label}: refraction eval 应为 0，实得 ${re}`);
+        assert.equal(rp, 0, `${label}: refraction pdf 应为 0，实得 ${rp}`);
+      }
+    } else {
+      assert.equal(re, 0, `${label}: refraction 反射半球应为 0`);
+      assert.equal(rp, 0, `${label}: refraction 反射半球 pdf 应为 0`);
+    }
+  });
 });

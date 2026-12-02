@@ -634,3 +634,99 @@ test('端到端：N2a 透射/玻璃/薄壁玻璃单趟光路派发一致、开/�
     }
   }
 });
+
+test('端到端：粗糙纯折射（refraction）从背面越过宏观临界角（60°）观察仍完整保留透射光路层、可无损重组回 Combined 且单趟 0-bit 一致', { timeout: 300_000 }, async (t) => {
+  if (!E2E && !built()) { t.skip('没有编好的渲染程序（设 BEIMING_CHASSIS_E2E=1 现编）'); return; }
+  const bin = buildRenderer().bin;
+  const deviceHwrt = probeDeviceHwrt(bin);
+  const root = tmp(t, 'lightpaths-refract-backface-tir-');
+  // 白色粗糙纯折射平面置于 z = 0，法线指向 -Z；相机置于 +Z 侧偏 60° 俯视平面背面（SD_BACKFACING，相对 IOR = 1/1.5 = 0.667，
+  // 宏观临界角 41.81° < 60°，宏观法线全反射但倾斜 GGX 微表面仍有效透射），透射侧（z = -1.5）放明亮发光板。
+  const deg = (d) => (d * Math.PI) / 180;
+  const c60 = Math.cos(deg(60)), s60 = Math.sin(deg(60));
+  // 相机位于 (2*sin60°, 0, 2*cos60°) 朝向原点：right = (-cos60°, 0, sin60°), up = (0, 1, 0), back = (sin60°, 0, cos60°)
+  const camMat = [
+    -c60, 0, s60, 0,
+    0, 1, 0, 0,
+    s60, 0, c60, 0,
+    2 * s60, 0, 2 * c60, 1,
+  ];
+  const pane = {
+    name: 'pane',
+    positions: [-4, -4, 0, 4, -4, 0, 4, 4, 0, -4, 4, 0],
+    normals: Array(4).fill([0, 0, -1]).flat(),
+    indices: [0, 2, 1, 0, 3, 2],
+  };
+  const emitter = {
+    name: 'emitter',
+    positions: [-8, -8, -1.5, 8, -8, -1.5, 8, 8, -1.5, -8, 8, -1.5],
+    normals: Array(4).fill([0, 0, 1]).flat(),
+    indices: [0, 1, 2, 0, 2, 3],
+  };
+  const packDir = path.join(root, 'pack-refract-tir');
+  writePack(packDir, {
+    manifest: {
+      format: 'scene-pack/0.1', id: 'pack:chassis-lp-refract-tir@1', units: { meter: 1, up: 'Y', hand: 'right' },
+      geometry: { file: 'geometry.glb', meshes: [{ name: 'pane', tris: 2, attrs: ['position', 'cornerNormal'] }, { name: 'emitter', tris: 2, attrs: ['position', 'cornerNormal'] }] },
+      instances: { file: 'instances.u32', shape: [2, 4], names: ['pane', 'emitter'], class: ['part', 'part'] },
+      materials: [
+        { name: 'rough-refract', closure: 'refraction', params: { color: [1, 1, 1], roughness: 0.5, ior: 1.5, distribution: 'ggx' } },
+        { name: 'emit', closure: 'surface', params: { baseColor: [0, 0, 0], metallic: 0, roughness: 1, emissionColor: [1, 0.9, 0.8], emissionStrength: 10 } },
+      ],
+      lights: [{ name: 'off', type: 'point', watts: 0, color: [1, 1, 1], visibleToCamera: false }],
+      world: { color: [0, 0, 0], visibleToCamera: true },
+      camera: { type: 'persp', near: 0.05, far: 50 },
+      frames: {
+        count: 1,
+        instances: { file: 'frames/instances.f32', shape: [1, 2, 16], fields: ['mat16'] },
+        camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+        lights: { file: 'frames/lights.f32', shape: [1, 1, 16], fields: ['mat16'] },
+      },
+      source: { exporter: 'chassis/lightpaths-n2a@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+    },
+    meshes: [pane, emitter],
+    rows: [[0, 0, 1, 0], [1, 1, 2, 0]],
+    tables: { instances: [...IDENTITY, ...IDENTITY], camera: [...camMat, 0.2], lights: translate(0, 5, 5) },
+  });
+
+  for (const mode of ['default', 'swrt']) {
+    const env = { ...process.env, BEIMING_CORE_BATCH: '64' };
+    if (mode === 'swrt') env.THREERT_HWRT = '0';
+    else delete env.THREERT_HWRT;
+    const wantHwrt = mode === 'swrt' ? false : deviceHwrt;
+    const child = spawn(bin, ['serve', '--presets', PRESETS], { stdio: ['pipe', 'pipe', 'inherit'], env });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    let id = 1;
+    try {
+      await lines.next();
+      const run = async (tag, extra = {}) => {
+        const dir = path.join(root, `${mode}-${tag}`);
+        fs.mkdirSync(dir, { recursive: true });
+        child.stdin.write(`${JSON.stringify({ id: id++, op: 'render-pack', pack: packDir, frame: 0, width: 32, height: 32, spp: 64, seed: 7, denoise: false, out: path.join(dir, 'o.png'), passes: dir, ...extra })}\n`);
+        const res = JSON.parse((await lines.next()).value);
+        if (!res.ok) throw new Error(JSON.stringify(res));
+        assert.equal(res.stats.hwrt, wantHwrt, `${mode}/${tag}：期望 hwrt=${wantHwrt}，实际=${res.stats.hwrt}`);
+        return { dir, timings: res.stats.timings_ms };
+      };
+      const aux = await run('aux', { lightPaths: false });
+      const lp = await run('lp', { lightPaths: true });
+      assert.deepEqual([lp.timings.submits, lp.timings.syncs], [aux.timings.submits, aux.timings.syncs], `${mode}：背面临界角粗糙折射多跑了派发`);
+      assert.equal(Buffer.compare(fs.readFileSync(path.join(lp.dir, 'color.f32')), fs.readFileSync(path.join(aux.dir, 'color.f32'))), 0, `${mode}：背面临界角粗糙折射颜色有位差`);
+      const { layers, comp, maxErr } = readLightPathLayers(lp.dir, 32, 32, `${mode}/refract-backface-tir`);
+      let colorSum = 0, tcSum = 0, transSum = 0;
+      for (let i = 0; i < layers.color.length; i++) {
+        colorSum += layers.color[i];
+        tcSum += layers.transmissionColor[i];
+        transSum += layers.transmissionDirect[i] + layers.transmissionIndirect[i];
+      }
+      const n = layers.color.length;
+      t.diagnostic(`${mode} backface-tir rough refraction: colorMean=${(colorSum / n).toFixed(4)} tcMean=${(tcSum / n).toFixed(4)} transMean=${(transSum / n).toFixed(4)} compRel=${comp.rel.toExponential(2)} maxErr=${maxErr.toExponential(2)}`);
+      assert.ok(colorSum / n > 0.05, `${mode}：倾斜微表面应透射出可见亮度（实得 ${colorSum / n}）`);
+      assert.ok(tcSum / n > 0.5, `${mode}：粗糙纯折射越过宏观临界角时 transmissionColor 不得归零（实得 ${tcSum / n}）`);
+      assert.ok(transSum / n > 0.05, `${mode}：透射光路层丢失了 Combined 已有的贡献（实得 ${transSum / n}）`);
+    } finally {
+      child.stdin.end();
+      await new Promise((ok) => child.on('close', ok));
+    }
+  }
+});
