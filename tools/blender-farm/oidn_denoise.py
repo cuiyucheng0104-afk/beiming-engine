@@ -26,6 +26,7 @@
 接缝指标与判定和 tools/blender-farm/plan.mjs 的 seamMetrics / judgeSeam 同一口径（纯 Node 的 check-seams 直接读 PNG 预览）。
 """
 import argparse
+from collections import OrderedDict
 import json
 import os
 import re
@@ -35,6 +36,7 @@ import sys
 import numpy as np
 
 OVERLAP_WINDOW = 4          # 接缝基准：两侧各取这么多对同节点相邻帧
+PREVIEW_CACHE_LIMIT = 16    # 接缝/重叠比对阶段解码预览的 LRU 缓存上限（与 cli.mjs 对齐）
 MAX_ERROR_LEN = 300
 
 
@@ -517,17 +519,42 @@ def run_in_blender(args):
             report["denoised"].append({"frame": item["frame"], "nodeId": item.get("nodeId"), "backend": item.get("backend"), "kind": kind,
                                        "exr": rel(res["exr"], out_dir), "png": rel(res["png"], out_dir), "width": res["width"], "height": res["height"]})
     elif not args.skip_seams:
+        validated = set()
+
+        def validate_preview(p, label):
+            if not p:
+                raise InputError(f"{label}没有 PNG 预览（--skip-denoise 模式下清单里每帧都要写 preview）")
+            if p in validated:
+                return
+            try:
+                read_png_rgb(bpy, p)
+            except Exception as e:  # noqa: BLE001
+                raise InputError(f"读不了{label}的 PNG 预览 {os.path.basename(p)}：{e}") from e
+            validated.add(p)
+
         for f in manifest["frames"]:
-            if f["preview_abs"]:
-                previews[("frame", f["frame"], f.get("nodeId"))] = f["preview_abs"]
+            p = f.get("preview_abs")
+            validate_preview(p, f"第 {f['frame']} 帧（{f.get('nodeId')}）")
+            previews[("frame", f["frame"], f.get("nodeId"))] = p
         for o in manifest["overlap"]:
             for r in o["renders"]:
-                if r.get("preview_abs"):
-                    previews[("overlap", o["frame"], r.get("nodeId"))] = r["preview_abs"]
+                p = r.get("preview_abs")
+                validate_preview(p, f"重叠校准帧 f{o['frame']}（{r.get('nodeId')}）")
+                previews[("overlap", o["frame"], r.get("nodeId"))] = p
 
     if not args.skip_seams:
         frames = manifest["frames"]
-        cache = {}
+        cache = OrderedDict()
+
+        def load_preview(key):
+            if key in cache:
+                cache.move_to_end(key)
+                return cache[key]
+            arr = read_png_rgb(bpy, previews[key])
+            cache[key] = arr
+            if len(cache) > PREVIEW_CACHE_LIMIT:
+                cache.popitem(last=False)
+            return arr
 
         def png_of(f):
             key = ("frame", f["frame"], f.get("nodeId"))
@@ -535,9 +562,7 @@ def run_in_blender(args):
                 if key in failed_keys:
                     raise _DenoiseMissingError(f"第 {f['frame']} 帧（{f.get('nodeId')}）降噪失败，缺少 PNG 预览")
                 raise InputError(f"第 {f['frame']} 帧没有 PNG 预览可供核验接缝（先降噪，或在清单里写 preview）")
-            if key not in cache:
-                cache[key] = read_png_rgb(bpy, previews[key])
-            return cache[key]
+            return load_preview(key)
 
         def metrics_of(a, b):
             try:
@@ -563,9 +588,7 @@ def run_in_blender(args):
             for r in o["renders"]:
                 key = ("overlap", o["frame"], r.get("nodeId"))
                 if key in previews:
-                    if key not in cache:
-                        cache[key] = read_png_rgb(bpy, previews[key])
-                    items.append((r, cache[key]))
+                    items.append((r, load_preview(key)))
             entry = {"frame": o["frame"], "pairs": []}
             for (ra, aa), (rb, ab) in zip(items, items[1:]):
                 m = seam_metrics(aa, ab)

@@ -1261,11 +1261,58 @@ try:
     code8 = m.main(["--manifest", m8_path, "--out-dir", d8, "--seam-report", rep8_path, "--skip-denoise"])
     rep8 = json.loads(open(rep8_path, "r", encoding="utf-8").read())
 
+    # 9) --skip-denoise 下单节点两帧指向不存在或损坏 PNG 时必须返回退出码 3
+    d9 = os.path.join(d, "skip-invalid")
+    os.makedirs(os.path.join(d9, "prev"), exist_ok=True)
+    write_fake_png(os.path.join(d9, "prev", "f0.png"), 100)
+    with open(os.path.join(d9, "prev", "corrupt.png"), "w", encoding="utf-8") as fh:
+        fh.write("not-json-png")
+    m9_missing = os.path.join(d9, "missing.json")
+    with open(m9_missing, "w", encoding="utf-8") as fh:
+        json.dump({"schemaVersion": 1, "frames": [
+            {"frame": 0, "nodeId": "node-a", "backend": "OPTIX", "file": "raw/f0.exr", "preview": "prev/f0.png"},
+            {"frame": 1, "nodeId": "node-a", "backend": "OPTIX", "file": "raw/f1.exr", "preview": "prev/does-not-exist.png"},
+        ]}, fh)
+    code9_missing = m.main(["--manifest", m9_missing, "--out-dir", d9, "--skip-denoise"])
+    m9_corrupt = os.path.join(d9, "corrupt.json")
+    with open(m9_corrupt, "w", encoding="utf-8") as fh:
+        json.dump({"schemaVersion": 1, "frames": [
+            {"frame": 0, "nodeId": "node-a", "backend": "OPTIX", "file": "raw/f0.exr", "preview": "prev/f0.png"},
+            {"frame": 1, "nodeId": "node-a", "backend": "OPTIX", "file": "raw/f1.exr", "preview": "prev/corrupt.png"},
+        ]}, fh)
+    code9_corrupt = m.main(["--manifest", m9_corrupt, "--out-dir", d9, "--skip-denoise"])
+
+    # 10) PREVIEW_CACHE_LIMIT == 16 且比对超过 16 张预览时缓存峰值不超过 PREVIEW_CACHE_LIMIT
+    d10 = os.path.join(d, "cache-bound")
+    os.makedirs(os.path.join(d10, "prev"), exist_ok=True)
+    frames10 = []
+    for i in range(24):
+        p = os.path.join(d10, "prev", f"f{i:04d}.png")
+        write_fake_png(p, 100 + (i % 2))
+        frames10.append({"frame": i, "nodeId": "node-a" if i % 2 == 0 else "node-b", "backend": "OPTIX" if i % 2 == 0 else "HIP-RT", "file": f"raw/f{i:04d}.exr", "preview": f"prev/f{i:04d}.png"})
+    m10_path = os.path.join(d10, "manifest.json")
+    with open(m10_path, "w", encoding="utf-8") as fh:
+        json.dump({"schemaVersion": 1, "frames": frames10}, fh)
+    orig_od = m.OrderedDict
+    peak = [0]
+    class TrackedOD(orig_od):
+        def __setitem__(self, k, v):
+            super().__setitem__(k, v)
+            if len(self) > peak[0]:
+                peak[0] = len(self)
+    m.OrderedDict = TrackedOD
+    try:
+        m.main(["--manifest", m10_path, "--out-dir", d10, "--skip-denoise"])
+    finally:
+        m.OrderedDict = orig_od
+
     print(json.dumps({
         "picked": picked.name,
         "code2": code2, "denoised2": [(x["exr"], x["png"]) for x in rep2["denoised"]], "seam2MeanAbs": rep2["seams"][0]["meanAbs"],
         "code6": code6, "rep6Exists": os.path.exists(rep6_path), "rep6Errors": len(rep6["errors"]), "rep6SeamStatus": rep6["seams"][0]["status"],
         "code8": code8, "rep8OverlapPairs": rep8["summary"]["overlapPairs"], "rep8PairMeanAbs": rep8["overlap"][0]["pairs"][0]["meanAbs"],
+        "code9Missing": code9_missing, "code9Corrupt": code9_corrupt,
+        "cacheLimit": m.PREVIEW_CACHE_LIMIT, "cachePeak": peak[0],
     }))
 finally:
     sys.modules.pop("bpy", None)
@@ -1286,4 +1333,8 @@ finally:
   assert.equal(out.code8, 0, '--skip-denoise 无接缝且 overlap 正常时退出 0');
   assert.equal(out.rep8OverlapPairs, 1, '--skip-denoise 加载并比对 overlap 预览');
   assert.equal(out.rep8PairMeanAbs, 2, 'overlap 预览像素差 102 - 100 = 2');
+  assert.equal(out.code9Missing, 3, '--skip-denoise 单节点缺预览文件必须退出 3');
+  assert.equal(out.code9Corrupt, 3, '--skip-denoise 单节点损坏预览必须退出 3');
+  assert.equal(out.cacheLimit, 16, 'oidn_denoise.py 暴露 PREVIEW_CACHE_LIMIT == 16');
+  assert.ok(out.cachePeak <= out.cacheLimit + 1 && out.cachePeak > 0, `LRU 缓存峰值受 PREVIEW_CACHE_LIMIT 约束（插入后立刻驱逐），收到 ${out.cachePeak}`);
 });
