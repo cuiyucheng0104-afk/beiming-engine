@@ -83,7 +83,7 @@ function jobResult(work, id, job) {
 }
 
 /** 启动一个使用独立数据目录的 HTTP 服务。port 为 0 时由系统分配。 */
-export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1', port = 0, localTrusted = false, reviewer, scheduler, delegate = {}, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS } = {}) {
+export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1', port = 0, localTrusted = false, reviewer, scheduler, delegate = {}, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS, onUsageCheckpoint } = {}) {
   const env = process.env;
   const model = {
     endpoint: delegate.endpoint ?? env.BEIMING_AGENT_ENDPOINT, apiKey: delegate.apiKey ?? env.BEIMING_AGENT_API_KEY,
@@ -97,8 +97,16 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
   const registry = createCardRegistry(Object.values(cards), { allowReproduced: true });
   const frozen = await loadContracts();
   let url;
+  let shuttingDown = false;
+  const JOB_ADMISSION_ROUTES = new Set(['render', 'verify', 'deliver', 'review']);
+  const rejectIfShuttingDown = (routeId, body = null) => {
+    if (!shuttingDown) return;
+    if (JOB_ADMISSION_ROUTES.has(routeId) || (routeId === 'films-create' && body?.mode === 'delegate')) {
+      throw new ApiError('busy.rev-conflict', '服务端正在关停，不再接受新作业', { status: 503 });
+    }
+  };
   const stopLimit = Number.isFinite(stopTimeoutMs) && stopTimeoutMs > 0 ? stopTimeoutMs : DEFAULT_STOP_TIMEOUT_MS;
-  const work = createWork({ store, library: loadCardLibrary, scheduler, stopTimeoutMs: stopLimit, reviewer: reviewer === undefined ? reviewerFromEnv({ ledgerPath: join(dataDir, 'external-ledger.jsonl') }) : reviewer });
+  const work = createWork({ store, library: loadCardLibrary, scheduler, stopTimeoutMs: stopLimit, onUsageCheckpoint, reviewer: reviewer === undefined ? reviewerFromEnv({ ledgerPath: join(dataDir, 'external-ledger.jsonl') }) : reviewer });
 
   async function commit(id, film, rev, files = {}) {
     return store.commit(id, film, rev, { files, library: loadCardLibrary(), lut: await ensureLut(dataDir), chain: hasSceneShots(film.shots) ? await ensureViewChain(dataDir) : null });
@@ -413,7 +421,9 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
           await pipeline(createReadStream(file), res);
           return;
         }
+        rejectIfShuttingDown(route.id);
         const body = await readBody(req, route);
+        rejectIfShuttingDown(route.id, body);
         result = await dispatch(route, match.params, target.searchParams, body, who, id, /^Bearer\s+(\S+)$/.exec(req.headers.authorization?.trim() ?? '')?.[1]);
         if (typeof result?.releaseBudgetLease === 'function') {
           releaseBudgetLease = result.releaseBudgetLease;
@@ -436,7 +446,9 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
                 step: route.id, ok: false, wallMs, gpuSeconds, tokens: 0, modelTokens: tokens, frames,
                 ...(usageIncomplete ? { usageComplete: false, ...(costGap ? { costGap } : {}) } : {}),
               });
-            } catch { /* 落账失败时不抛出未处理异常 */ }
+            } catch {
+              if (route.id === 'review') work.recordLedgerWriteGap(id, { step: route.id, frames, gpuSeconds });
+            }
           }
           return;
         }
@@ -477,11 +489,18 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
       env.cost.tokens = estimateTokens(env);
       env.cost.tokens = estimateTokens(env);
       if (id) {
-        store.ledger(id, {
-          step: route.id, ok: env.ok, wallMs, gpuSeconds: result.gpuSeconds ?? 0, tokens: env.cost.tokens, modelTokens: result.tokens ?? 0, frames: result.frames ?? 0,
-          ...(result.usageComplete === false ? { usageComplete: false, ...(result.costGap ? { costGap: result.costGap } : {}) } : {}),
-        });
+        try {
+          store.ledger(id, {
+            step: route.id, ok: env.ok, wallMs, gpuSeconds: result.gpuSeconds ?? 0, tokens: env.cost.tokens, modelTokens: result.tokens ?? 0, frames: result.frames ?? 0,
+            ...(result.usageComplete === false ? { usageComplete: false, ...(result.costGap ? { costGap: result.costGap } : {}) } : {}),
+          });
+        } catch {
+          if (route.id === 'review' && ((result.frames ?? 0) > 0 || (result.gpuSeconds ?? 0) > 0)) {
+            work.recordLedgerWriteGap(id, { step: route.id, frames: result.frames ?? 0, gpuSeconds: result.gpuSeconds ?? 0 });
+          }
+        }
       }
+      if (shuttingDown && !res.headersSent) res.setHeader('connection', 'close');
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'private, no-store' });
       res.end(JSON.stringify(env));
     } finally {
@@ -494,6 +513,9 @@ export async function startServer({ dataDir = '.beiming-api', host = '127.0.0.1'
   let closing = null;
   function close({ timeoutMs = stopLimit } = {}) {
     if (closing) return closing;
+    // 在停止监听前同步关闭新作业准入，杜绝已接收请求体在等待期送达时偷渡入队
+    shuttingDown = true;
+    work.beginClosing();
     closing = (async () => {
       const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : stopLimit;
       const deadline = monotonicMs() + limit;

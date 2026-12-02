@@ -9,16 +9,18 @@
 //   <镜头>/png/f<全片帧号>.png                             过显示变换的预览（联系表的输入）
 // 给了镜头帧缓存（jobs/cache.mjs，A16）时每帧先按六项键查缓存：命中的帧把层文件还原到 <镜头>/layers/cache-f####/，不调帧源；
 // 一个镜头全部命中就不为它起帧源会话；交付的 L2 纯函数门对这样的镜头照缓存里这一版过门的记录用。
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { release } from 'node:os';
 import { basename, join, relative, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { chromium } from 'playwright-core';
-import { chromeArgs, chromeExecutable } from '../host/page/gpu.mjs';
+import { chromeArgs, chromeExecutable, killProcessTreePid, registerManagedPid, unregisterManagedPid } from '../host/page/gpu.mjs';
 import { aggregateL5Votes, filterL5SuggestedPredicates, reviewFailure, validateReview } from './agents.mjs';
 import { assetPaths } from './assets.mjs';
 import { branchFilter, deliver as compDeliver, parseFps, runTool, tools as compTools, verifyDeliveryBundle } from '../comp/index.mjs';
+import { CompError, spillFilter } from '../comp/tool.mjs';
 import { parseCardRef, OVERLAY_CARD } from '../cards/runtime.mjs';
 import { DEFAULT_STOP_TIMEOUT_MS, startSource as startPage } from '../host/page/host.mjs';
 import { canonicalJson, checkCacheSeams, computeFrameCacheKey, seamSignature } from '../jobs/cache.mjs';
@@ -279,13 +281,69 @@ function auxChannels(rec, names, n) {
   return out;
 }
 
+function runFfmpegAsync(bin, args, { what = bin, timeoutMs = 600000, signal } = {}) {
+  signal?.throwIfAborted();
+  const spilled = spillFilter(args);
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(bin, spilled.args, { shell: false, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    } catch (e) {
+      spilled.cleanup();
+      return reject(CompError.toolUnavailable(String(bin), e, what));
+    }
+    if (child.pid) registerManagedPid(child.pid);
+    const errChunks = [];
+    let errBytes = 0;
+    child.stderr?.on('data', (chunk) => {
+      if (errBytes < 65536) { errChunks.push(chunk); errBytes += chunk.length; }
+    });
+    let settled = false, timedOut = false, aborted = false;
+    const deadline = monotonicMs() + Math.max(1, timeoutMs);
+    let timer;
+    const killChild = () => {
+      if (child.pid) killProcessTreePid(child.pid);
+      try { child.kill('SIGKILL'); } catch {}
+    };
+    const arm = () => {
+      const left = deadline - monotonicMs();
+      if (left <= 0) { timedOut = true; killChild(); return; }
+      timer = setTimeout(arm, Math.max(1, Math.ceil(left)));
+    };
+    arm();
+    const onAbort = () => { aborted = true; killChild(); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const done = (fn) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      if (child.pid) unregisterManagedPid(child.pid);
+      spilled.cleanup();
+      fn();
+    };
+    child.once('error', (e) => done(() => reject(CompError.toolUnavailable(bin, e, what))));
+    child.once('close', (code, sig) => done(() => {
+      if (aborted || signal?.aborted) return reject(signal?.reason ?? coded('signal.sigterm', `${what} 已中止`));
+      if (timedOut) return reject(CompError.toolTimeout(what, timeoutMs));
+      if (code !== 0) {
+        const stderr = Buffer.concat(errChunks).toString('utf8');
+        return reject(new CompError('failure.ffmpeg', `${what}：${bin} 退出码 ${code ?? sig}：${stderr.trim().split('\n').slice(-3).join(' | ')}`));
+      }
+      resolve();
+    }));
+  });
+}
+
 /**
  * 一个镜头渲好的帧：颜色转 EXR（场景线性，comp 的输入）和 PNG（过 comp 同一条显示变换，给联系表）。
  * EXR 由 verify/exr 的写入器写（ZIPS，32 位），verify/exr 的读取器读得回来（FFmpeg 的 EXR 编码器不写 pixelAspectRatio，那边读不了）；
  * 通道是 R、G、B、A，加上 embed（delivery.layers 点名的辅助层）的 <层>.<分量>，comp 和预览只读颜色。
+ * 异步执行 FFmpeg 并响应 signal 中止，避免同步阻塞服务主线程导致停机超时失守。
  */
-function convertShot(records, shot, { dir, fps, lutPath, viewChain, paperLinear, embed = [] }) {
+async function convertShot(records, shot, { dir, fps, lutPath, viewChain, paperLinear, embed = [], signal }) {
   if (!records.length) return;
+  signal?.throwIfAborted();
   const { ffmpeg } = compTools();
   const [h, w] = records[0].shape;
   const seq = join(dir, 'seq');
@@ -294,13 +352,14 @@ function convertShot(records, shot, { dir, fps, lutPath, viewChain, paperLinear,
   mkdirSync(join(dir, 'exr'), { recursive: true });
   mkdirSync(join(dir, 'png'), { recursive: true });
   for (const [i, r] of records.entries()) {
+    signal?.throwIfAborted();
     const p = planar(readFileSync(r.color), w, h, paperLinear), n = w * h;
     const [G, B, R, A] = [0, 1, 2, 3].map((at) => new Float32Array(p.buffer, p.byteOffset + at * n * 4, n));
     writeFileSync(join(seq, `${pad(i)}.exr`), writeExr({ width: w, height: h, compression: 2, channels: { R, G, B, A, ...auxChannels(r, embed, n) } }));
   }
   const filter = branchFilter({ id: shot.id, colorRef: shot.colorRef, count: records.length, transfer: 'linear' }, { size: [w, h], fps: parseFps(fps), view: { lutPath, shaper: VIEW_SHAPER, ...(viewChain ? { chain: viewChain } : {}) } });
-  runTool(ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-f', 'image2', '-framerate', fps, '-start_number', '0', '-i', join(seq, '%04d.exr'),
-    '-filter_complex', `[0:v]${filter},format=rgb24[o]`, '-map', '[o]', '-start_number', '0', join(seq, '%04d.png')], { what: '预览 PNG', timeoutMs: ffmpegTimeoutMs(records.length, [w, h]) });
+  await runFfmpegAsync(ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-f', 'image2', '-framerate', fps, '-start_number', '0', '-i', join(seq, '%04d.exr'),
+    '-filter_complex', `[0:v]${filter},format=rgb24[o]`, '-map', '[o]', '-start_number', '0', join(seq, '%04d.png')], { what: '预览 PNG', timeoutMs: ffmpegTimeoutMs(records.length, [w, h]), signal });
   records.forEach((r, i) => {
     r.exr = join(dir, 'exr', `l${pad(r.frame - shot.in)}.exr`);
     r.png = join(dir, 'png', `f${pad(r.frame)}.png`);
@@ -619,13 +678,24 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
       try {
         r = await session.render(frame - shot.in, {}, [...want, 'meta'], ...threeSig);
       } catch (e) {
+        const elapsed = Math.max(0, monotonicMs() - t0);
         if (signal?.aborted) {
-          const elapsed = Math.max(0, monotonicMs() - t0);
           if (source === 'three') {
             gpuMs += elapsed;
             onInFlightGpu?.(elapsed / 1000, { source });
           } else {
             onInFlightGpu?.(0, { source, unmetered: 'inflight-unmetered' });
+          }
+        } else {
+          // 帧源中途抛错：非参数预检拒绝的错误一律保留已耗显卡秒并传递缺口，防止漏计失败帧或误报完整
+          const preflightReject = e?.code === 'usage.bad-argument' || e?.code === 'contract.unsupported-output' || e?.code === 'contract.unsupported-option' || e?.code === 'contract.shutter-conflict';
+          if (!preflightReject) {
+            if (source === 'three') {
+              gpuMs += elapsed;
+              onInFlightGpu?.(elapsed / 1000, { source, unmetered: 'source-error-inflight' });
+            } else {
+              onInFlightGpu?.(0, { source, unmetered: 'source-error-inflight' });
+            }
           }
         }
         throw e;
@@ -715,7 +785,7 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
     }
     signal?.throwIfAborted();
     const paperLinear = source === 'three' && shot.colorRef === 'display' ? parseHexLinear(film.style?.tokens?.paper) : null;
-    convertShot(mine, shot, { dir, fps: film.output.fps, lutPath, viewChain, paperLinear, embed });
+    await convertShot(mine, shot, { dir, fps: film.output.fps, lutPath, viewChain, paperLinear, embed, signal });
     records.push(...mine);
     if (keyed && frames.length) versions[shot.id] = { entry: entryOf(frames[0]), hit: live.size === 0 };
     shots.push({ shot: shot.id, renderedFrames: live.size, cachedFrames: mine.length - live.size, ...(seam ? { seam } : {}) });
@@ -916,13 +986,23 @@ export async function layerL2({ film, lock, filmDir, shots, records, pool, scrat
             try {
               r = await s.render(frame - shot.in, {}, ['color'], ...threeSig);
             } catch (e) {
+              const elapsed = Math.max(0, monotonicMs() - t0);
               if (signal?.aborted) {
                 if (shotSource === 'three') {
-                  const elapsed = Math.max(0, monotonicMs() - t0);
                   gpuMs += elapsed;
                   onGpu?.(elapsed / 1000);
                 } else {
                   onInFlightGpu?.(0, { source: shotSource, unmetered: 'inflight-unmetered' });
+                }
+              } else {
+                const preflightReject = e?.code === 'usage.bad-argument' || e?.code === 'contract.unsupported-output' || e?.code === 'contract.unsupported-option' || e?.code === 'contract.shutter-conflict';
+                if (!preflightReject) {
+                  if (shotSource === 'three') {
+                    gpuMs += elapsed;
+                    onInFlightGpu?.(elapsed / 1000, { source: shotSource, unmetered: 'source-error-inflight' });
+                  } else {
+                    onInFlightGpu?.(0, { source: shotSource, unmetered: 'source-error-inflight' });
+                  }
                 }
               }
               throw e;

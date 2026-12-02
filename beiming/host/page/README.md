@@ -38,6 +38,6 @@ node 和页面之间：`open`、`render`、`query` 进页面前先落成纯数�
 
 只配 three 的渲染器；不接资产，`ctx.assets.load`、`ctx.anchor` 一调就报错（锚点来自镜头的 `meta(f)` 和所装的卡的 `meta(f)`；落在相机平面上、透视除法除数 `w = 0` 的，元数据那一帧报错，`anchor` 查询只要世界坐标、照答，见 `DETAILS.md`）；叠加层展开要用的那张卡还没有，带叠加层的镜头装不了；带入口文件的镜头没有数据轨道（`ctx.tracks.apply` 是空操作）；数据卡产出的轨道除了相机都没有地方写，带着这种卡的镜头装不了；带入口文件的镜头里后期类的卡没有地方放（后期链只有固定装载脚本接）；镜头与卡交的文字框 `bbox2d` 由宿主按 `facts.size / ctx.size` 换算到本帧实际输出尺寸；片子描述所在的目录必须在静态服务放行的目录里。
 
-浏览器统一经同目录 `gpu.mjs` 的 `launchBrowser({ angle, handleSignals: false, extraArgs: ['--mute-audio'] })` 启动（默认关闭 Playwright 对 `SIGINT`/`SIGTERM`/`SIGHUP` 的接管）。静态服务只绑本机地址，关闭时主动释放空闲与残留连接，只放行 `beiming/`、three 的构建目录，以及 `fonts/` 与 `routes/c-style/fonts/` 下锁定的字体文件（woff2 与 `fonts.json`）。
+浏览器统一经同目录 `gpu.mjs` 的 `launchBrowser({ angle, handleSignals: false, extraArgs: ['--mute-audio'] })` 启动（默认经 `chromium.launchServer` + `connect` 持有真实受管子进程与监听端口，并关闭 Playwright 对 `SIGINT`/`SIGTERM`/`SIGHUP` 的接管；超时强杀受管进程树并关闭监听端口）。静态服务只绑本机地址，关闭时主动释放空闲与残留连接，只放行 `beiming/`、three 的构建目录，以及 `fonts/` 与 `routes/c-style/fonts/` 下锁定的字体文件（woff2 与 `fonts.json`）。
 
 测试：`node --test 'beiming/host/page/*.test.mjs'`；卡和固定装载的实渲核对在 `beiming/cards/m1a-cards.test.mjs`。

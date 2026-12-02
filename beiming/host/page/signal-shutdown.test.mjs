@@ -1,7 +1,10 @@
+export const BEIMING_TEST_SERIAL = '断言单调收尾截止时间上界与真实浏览器受管进程树强杀时序';
+
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import http from 'node:http';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -39,46 +42,76 @@ async function waitPidsExit(pids, timeoutMs = 5000) {
   const until = performance.now() + timeoutMs;
   while (performance.now() < until) {
     if (pids.every((p) => !isPidAlive(p))) return true;
-    await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 40));
   }
   return pids.every((p) => !isPidAlive(p));
 }
 
-function spawnUntil(script, token) {
+function isTcpPortOpen(wsUrl) {
+  return new Promise((resolve) => {
+    const u = new URL(wsUrl);
+    const sock = net.connect(Number(u.port), u.hostname, () => { sock.destroy(); resolve(true); });
+    sock.on('error', () => resolve(false));
+  });
+}
+
+function spawnUntil(script, token, t) {
   const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) { try { child.kill('SIGKILL'); } catch {} } });
   let stdout = '', stderr = '';
   child.stderr.on('data', (c) => { stderr += c; });
   const ready = new Promise((resolve, reject) => {
     child.on('error', reject);
     child.once('exit', (code, signal) => reject(new Error(`子进程在 ${token} 前退出: code=${code} signal=${signal} stderr=${stderr}`)));
-    child.stdout.on('data', (c) => { stdout += c; if (stdout.includes(token)) resolve(); });
+    child.stdout.on('data', (c) => { stdout += c; if (stdout.includes(token)) resolve(stdout); });
   });
-  return { child, ready, getStderr: () => stderr };
+  return { child, ready, getStdout: () => stdout, getStderr: () => stderr };
 }
 
-test('startSource 启动浏览器时显式关闭 Playwright 信号接管并保留静音与无头选项', async (t) => {
+test('startSource 与 launchBrowser 默认走 launchServer 关闭 Playwright 信号接管、持有真实进程句柄并兼容覆写 chromium.launch', { skip: browserSkip(), timeout: 60000 }, async (t) => {
+  // 1) 真实 launchServer 路径：校验参数与真实 process().pid / wsEndpoint()
+  const origLaunchServer = chromium.launchServer;
+  const serverCalls = [];
+  chromium.launchServer = async (opts) => {
+    serverCalls.push(opts);
+    return origLaunchServer.call(chromium, opts);
+  };
+  t.after(() => { chromium.launchServer = origLaunchServer; });
+
+  const b = await launchBrowser({ extraArgs: ['--mute-audio'] });
+  try {
+    assert.equal(serverCalls.length, 1);
+    assert.equal(serverCalls[0].host, '127.0.0.1');
+    assert.equal(serverCalls[0].headless, true);
+    assert.equal(serverCalls[0].handleSIGINT, false);
+    assert.equal(serverCalls[0].handleSIGTERM, false);
+    assert.equal(serverCalls[0].handleSIGHUP, false);
+    assert.ok(serverCalls[0].args.includes('--mute-audio'));
+    const realPid = b.process()?.pid;
+    assert.ok(Number.isSafeInteger(realPid) && realPid > 1, `应持有真实浏览器进程 PID，收到 ${realPid}`);
+    assert.equal(isPidAlive(realPid), true);
+    const ws = b.wsEndpoint();
+    assert.match(ws, /^ws:\/\/127\.0\.0\.1:\d+\//);
+    await b.close();
+    assert.equal(await waitPidsExit([realPid], 5000), true, '正常关闭后真实浏览器进程应退出');
+    assert.equal(await isTcpPortOpen(ws), false, '正常关闭后 launchServer 监听端口应关闭');
+  } finally {
+    await b.close().catch(() => {});
+  }
+
+  // 2) 覆写 chromium.launch 的单元测试兼容路径
   const origLaunch = chromium.launch;
   const captured = [];
   chromium.launch = async (opts) => { captured.push(opts); return { async close() {} }; };
   t.after(() => { chromium.launch = origLaunch; });
-
   const source = await startSource();
   await source.stop();
   assert.equal(captured.length, 1);
   assert.equal(captured[0].headless, true);
-  assert.equal(captured[0].handleSIGINT, false, '必须关闭 Playwright SIGINT 接管');
-  assert.equal(captured[0].handleSIGTERM, false, '必须关闭 Playwright SIGTERM 接管');
-  assert.equal(captured[0].handleSIGHUP, false, '必须关闭 Playwright SIGHUP 接管');
-  assert.ok(Array.isArray(captured[0].args) && captured[0].args.includes('--mute-audio'), '必须保留 --mute-audio');
-
-  captured.length = 0;
-  const b = await launchBrowser({ extraArgs: ['--mute-audio'] });
-  await b.close();
-  assert.equal(captured.length, 1);
   assert.equal(captured[0].handleSIGINT, false);
   assert.equal(captured[0].handleSIGTERM, false);
   assert.equal(captured[0].handleSIGHUP, false);
-  assert.ok(captured[0].args.includes('--mute-audio'));
+  assert.ok(Array.isArray(captured[0].args) && captured[0].args.includes('--mute-audio'));
 });
 
 test('真实子进程运行 startSource 收到 SIGINT 与 SIGTERM 时不被 Playwright 抢先退出，完整执行收尾回调且无孤儿浏览器进程', { skip: !POSIX ? '需要 POSIX 信号' : browserSkip(), timeout: 60000 }, async (t) => {
@@ -96,16 +129,17 @@ test('真实子进程运行 startSource 收到 SIGINT 与 SIGTERM 时不被 Play
         if (stopping) return;
         stopping = true;
         await source.stop();
-        await new Promise((r) => setTimeout(r, 350));
+        await new Promise((r) => setTimeout(r, 300));
         writeFileSync(${JSON.stringify(markerFile)}, JSON.stringify({ signal, cleaned: true }) + '\\n');
         process.exit(signal === 'SIGINT' ? 130 : 143);
       };
       process.on('SIGINT', () => { void handle('SIGINT'); });
       process.on('SIGTERM', () => { void handle('SIGTERM'); });
+      setInterval(() => {}, 60_000);
       process.stdout.write('READY\\n');
       await new Promise(() => {});
     `;
-    const { child, ready, getStderr } = spawnUntil(script, 'READY');
+    const { child, ready, getStderr } = spawnUntil(script, 'READY', t);
     await ready;
     const browserPids = listDescendantPids(child.pid);
     assert.ok(browserPids.length > 0, `${sig}: 应观察到已启动的浏览器子进程`);
@@ -119,62 +153,108 @@ test('真实子进程运行 startSource 收到 SIGINT 与 SIGTERM 时不被 Play
   }
 });
 
-test('真实子进程在 startSource 启动浏览器途中收到 SIGINT 时可靠中止清理且无孤儿进程', { skip: !POSIX ? '需要 POSIX 信号' : browserSkip(), timeout: 60000 }, async (t) => {
+test('真实子进程在 startSource 启动浏览器握手点收到 SIGINT 时可靠中止、强杀真实浏览器并关闭监听端口', { skip: !POSIX ? '需要 POSIX 信号' : browserSkip(), timeout: 60000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'beiming-host-launch-sig-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const markerFile = join(dir, 'launch-abort.json');
+  // 通过包装 chromium.connect 做确定性握手：真实 BrowserServer 已拉起浏览器进程并打开监听端口、即将 connect 时通知父进程发 SIGINT
   const script = `
     import { writeFileSync } from 'node:fs';
+    import { chromium } from 'playwright-core';
     import { startSource } from ${JSON.stringify(HOST_URL)};
+    const origLS = chromium.launchServer;
+    const origConn = chromium.connect;
+    let info = { pid: null, ws: null };
+    chromium.launchServer = async (...args) => {
+      const srv = await origLS.apply(chromium, args);
+      info = { pid: srv.process()?.pid ?? null, ws: srv.wsEndpoint() };
+      return srv;
+    };
+    chromium.connect = async (...args) => {
+      process.stdout.write('BROWSER_SPAWNED:' + JSON.stringify(info) + '\\n');
+      await new Promise((r) => setTimeout(r, 4000));
+      return origConn.apply(chromium, args);
+    };
     const ac = new AbortController();
     let handled = false;
     process.on('SIGINT', () => { if (!handled) { handled = true; ac.abort(Object.assign(new Error('received SIGINT'), { code: 'signal.sigint' })); } });
-    process.stdout.write('LAUNCHING\\n');
     try {
-      const src = await startSource({ signal: ac.signal });
-      await src.stop();
-      writeFileSync(${JSON.stringify(markerFile)}, JSON.stringify({ phase: 'started-then-stopped', aborted: ac.signal.aborted }) + '\\n');
+      await startSource({ signal: ac.signal, stopTimeoutMs: 3000 });
+      writeFileSync(${JSON.stringify(markerFile)}, JSON.stringify({ phase: 'unexpected-success' }) + '\\n');
     } catch (e) {
-      await new Promise((r) => setTimeout(r, 150));
+      await new Promise((r) => setTimeout(r, 120));
       writeFileSync(${JSON.stringify(markerFile)}, JSON.stringify({ phase: 'aborted-in-launch', code: e?.code ?? null, aborted: ac.signal.aborted }) + '\\n');
     }
     process.exit(130);
   `;
-  const { child, ready, getStderr } = spawnUntil(script, 'LAUNCHING');
-  await ready;
-  await new Promise((r) => setTimeout(r, 40));
-  const trackedPids = new Set(listDescendantPids(child.pid));
+  const { child, ready, getStderr } = spawnUntil(script, 'BROWSER_SPAWNED:', t);
+  const out = await ready;
+  const m = /BROWSER_SPAWNED:(\{.*\})/.exec(out);
+  assert.ok(m, out);
+  const spawned = JSON.parse(m[1]);
+  assert.ok(Number.isSafeInteger(spawned.pid) && spawned.pid > 1, `握手阶段必须已产生真实浏览器 PID: ${m[1]}`);
+  const trackedPids = new Set([spawned.pid, ...listDescendantPids(child.pid)]);
+  assert.ok(trackedPids.size > 0);
+
+  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
   process.kill(child.pid, 'SIGINT');
-  const poller = setInterval(() => { for (const p of listDescendantPids(child.pid)) trackedPids.add(p); }, 20);
-  const res = await new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
-  clearInterval(poller);
+  const res = await exited;
   assert.equal(res.signal, null, `stderr=${getStderr()}`);
   assert.equal(res.code, 130, `stderr=${getStderr()}`);
   const marker = JSON.parse(await readFile(markerFile, 'utf8'));
-  assert.equal(marker.aborted, true, JSON.stringify(marker));
-  assert.ok(['aborted-in-launch', 'started-then-stopped'].includes(marker.phase), JSON.stringify(marker));
-  if (trackedPids.size > 0) {
-    assert.equal(await waitPidsExit([...trackedPids], 5000), true, `启动中中断后不得残留浏览器子进程 (${[...trackedPids].join(',')})`);
-  }
+  assert.deepEqual(marker, { phase: 'aborted-in-launch', code: 'signal.sigint', aborted: true });
+  assert.equal(await waitPidsExit([...trackedPids], 5000), true, `启动中中断后不得残留真实浏览器进程 (${[...trackedPids].join(',')})`);
+  assert.equal(await isTcpPortOpen(spawned.ws), false, `启动中中断后 launchServer 监听端口必须关闭 (${spawned.ws})`);
 });
 
-test('browser.close 卡住时 startSource.stop 按单调时钟上限超时退出、仍关闭带长连接的静态服务并标 cleanupIncomplete', { timeout: 15000 }, async (t) => {
-  const origLaunch = chromium.launch, origListen = http.Server.prototype.listen;
-  let capturedServer = null, killed = false;
-  http.Server.prototype.listen = function spiedListen(...args) { capturedServer = this; return origListen.apply(this, args); };
-  chromium.launch = async () => ({ close: () => new Promise(() => {}), process: () => ({ kill(sig) { if (sig === 'SIGKILL') killed = true; } }) });
-  t.after(() => {
-    chromium.launch = origLaunch;
+test('真实 Playwright 浏览器 browser.close 卡死时 startSource.stop 按单调时钟上限强杀真实进程树、关闭 WS 端口与带长连接的静态服务', { skip: browserSkip(), timeout: 60000 }, async (t) => {
+  const origLS = chromium.launchServer;
+  const origConnect = chromium.connect;
+  const origListen = http.Server.prototype.listen;
+  let capturedHttpServer = null;
+  let realBrowserPid = null;
+  let realWsEndpoint = null;
+  let realServerRef = null;
+  let realBrowserClose = null;
+
+  http.Server.prototype.listen = function spiedListen(...args) {
+    capturedHttpServer = this;
+    return origListen.apply(this, args);
+  };
+  chromium.launchServer = async (...args) => {
+    const s = await origLS.apply(chromium, args);
+    realServerRef = s;
+    realBrowserPid = s.process()?.pid ?? null;
+    realWsEndpoint = s.wsEndpoint();
+    return s;
+  };
+  chromium.connect = async (...args) => {
+    const b = await origConnect.apply(chromium, args);
+    realBrowserClose = b.close.bind(b);
+    // 仅挂死真实连接上的 browser.close，不注入任何假方法
+    b.close = () => new Promise(() => {});
+    return b;
+  };
+  t.after(async () => {
+    chromium.launchServer = origLS;
+    chromium.connect = origConnect;
     http.Server.prototype.listen = origListen;
-    if (capturedServer?.listening) { capturedServer.close(); capturedServer.closeAllConnections?.(); }
+    try { await realBrowserClose?.(); } catch {}
+    try { await realServerRef?.kill?.(); } catch {}
+    if (capturedHttpServer?.listening) { capturedHttpServer.close(); capturedHttpServer.closeAllConnections?.(); }
   });
 
-  const source = await startSource({ stopTimeoutMs: 180 });
-  assert.ok(capturedServer?.listening);
+  const source = await startSource({ stopTimeoutMs: 220 });
+  assert.ok(capturedHttpServer?.listening);
+  assert.ok(Number.isSafeInteger(realBrowserPid) && realBrowserPid > 1, '必须由真实 launchServer 持有真实浏览器 PID');
+  assert.equal(isPidAlive(realBrowserPid), true, '关闭前真实浏览器进程应存活');
+  const treePids = [realBrowserPid, ...listDescendantPids(realBrowserPid)];
+
+  // 建立空闲 keep-alive 连接，确认静态服务不会被长连接拖死
   const agent = new http.Agent({ keepAlive: true });
   t.after(() => agent.destroy());
   await new Promise((resolve, reject) => {
-    const req = http.get({ host: '127.0.0.1', port: capturedServer.address().port, path: '/', agent }, (res) => { res.resume(); res.on('end', resolve); });
+    const req = http.get({ host: '127.0.0.1', port: capturedHttpServer.address().port, path: '/', agent }, (res) => { res.resume(); res.on('end', resolve); });
     req.on('error', reject);
   });
 
@@ -184,9 +264,11 @@ test('browser.close 卡住时 startSource.stop 按单调时钟上限超时退出
     (e) => e instanceof RenderError && e.code === 'timeout.browser-close' && e.cleanupIncomplete === true && e.timedOut === true,
   );
   const elapsed = performance.now() - t0;
-  assert.ok(elapsed >= 140, `不应在单调时限前提前超时：${elapsed.toFixed(1)}ms`);
-  assert.equal(killed, true, '浏览器关闭超时时应尝试强杀底层进程');
-  assert.equal(capturedServer.listening, false, '浏览器关闭超时时仍必须强制关闭本地静态服务');
+  assert.ok(elapsed >= 180, `不应在单调时限前提前超时：${elapsed.toFixed(1)}ms`);
+  assert.ok(elapsed < 4000, `超时强杀应在合理上界内返回：${elapsed.toFixed(1)}ms`);
+  assert.equal(await waitPidsExit(treePids, 3000), true, `超时强杀后真实浏览器进程树必须彻底退出 (${treePids.join(',')})`);
+  assert.equal(await isTcpPortOpen(realWsEndpoint), false, `超时强杀后 launchServer WS 端口必须关闭 (${realWsEndpoint})`);
+  assert.equal(capturedHttpServer.listening, false, '浏览器关闭超时时仍必须强制关闭本地静态服务');
 });
 
 test('session.render 进行中收到 signal 中止时立即退出不等待卡住的页面帧', { skip: browserSkip(), timeout: 60000 }, async (t) => {

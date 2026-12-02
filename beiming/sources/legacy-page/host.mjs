@@ -58,19 +58,31 @@ export const browserSessions = () => activeBrowserSessions;
 
 /** 默认驱动：无头浏览器开页面约定 v1 的页面。只在真要出帧时才引入浏览器那一套 */
 export const pageDriver = {
-  async open({ dir, size: [w, h], fps, frameCount, handleSignals = false, signal }) {
+  async open({ dir, size: [w, h], fps, frameCount, handleSignals = false, signal, stopTimeoutMs = 10_000 }) {
     const { openFilm, renderFrame, closeServer } = await import('./browser/page.mjs');
     const { decodePNG } = await import('./baseline-png.mjs');
+    const limit = Number.isFinite(stopTimeoutMs) && stopTimeoutMs > 0 ? stopTimeoutMs : 10_000;
+    signal?.throwIfAborted();
     activeBrowserSessions++;
-    const release = async () => { if (--activeBrowserSessions === 0) await closeServer().catch(() => {}); };
+    const release = async (deadlineMs) => {
+      if (--activeBrowserSessions === 0) {
+        const left = deadlineMs ? Math.max(1, deadlineMs - performance.now()) : limit;
+        await closeServer({ timeoutMs: left }).catch(() => {});
+      }
+    };
     let film;
-    try { film = await openFilm(dir, { w, h, handleSignals, signal, render: { fps, frameCount } }); } catch (e) { await release(); throw e; }
+    try {
+      film = await openFilm(dir, { w, h, handleSignals, signal, stopTimeoutMs: limit, render: { fps, frameCount } });
+    } catch (e) {
+      await release(performance.now() + limit);
+      throw e;
+    }
     let closed = false;
     return {
       gpu: film.gpu,
       frames: Math.round(film.contract.dur * fps),
-      async render(t) {
-        await renderFrame(film, t);
+      async render(t, renderOpts = {}) {
+        await renderFrame(film, t, { signal: renderOpts.signal ?? signal });
         const img = decodePNG(await film.capture('png'));
         if (img.width !== w || img.height !== h) throw new SourceError('failure.render', `截图是 ${img.width}x${img.height}，要的是 ${w}x${h}`);
         const rgba = new Uint8Array(w * h * 4);
@@ -78,10 +90,16 @@ export const pageDriver = {
         return rgba;
       },
       texts: (t) => film.page.evaluate((tt) => (typeof globalThis.TEXTS === 'function' ? globalThis.TEXTS(tt) : []), t),
-      async close() {
+      async close({ timeoutMs = limit } = {}) {
         if (closed) return;
         closed = true;
-        try { await film.close(); } finally { await release(); }
+        const closeLimit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : limit;
+        const deadline = performance.now() + closeLimit;
+        try {
+          await film.close({ timeoutMs: closeLimit });
+        } finally {
+          await release(deadline);
+        }
       },
     };
   },
@@ -182,7 +200,8 @@ function statsOf(color) {
   return { luma: { p1: at(0.01), p50: at(0.5), p99: at(0.99) }, clipHigh: high / n, clipLow: low / n, noise: null, tris: null };
 }
 
-export async function open(input, env, { driver = pageDriver } = {}) {
+export async function open(input, env, { driver = pageDriver, signal, stopTimeoutMs = 10_000 } = {}) {
+  signal?.throwIfAborted();
   if (!input || typeof input !== 'object' || !input.shot || !input.output) throw bad('镜头输入必须有 film、output、shot');
   if (!env || typeof env !== 'object') throw bad('env 必须是对象');
   const missing = ['lock', 'tier', 'workspace', 'filmDir'].filter((k) => !(k in env));
@@ -225,9 +244,13 @@ export async function open(input, env, { driver = pageDriver } = {}) {
   const filmJson = readFilmJson(path.resolve(env.filmDir));
   const total = input.events?.frames ?? filmJson?.output?.frameCount ?? filmJson?.output?.frames ?? shot.out;
   if (!Number.isInteger(total) || shot.out > total) throw bad(`镜头 ${shot.id} 的出点 ${shot.out} 超出全片帧数 ${total}`);
-  const page = await driver.open({ dir: pageDirOf(env.filmDir, entry), size, fps, frameCount: total });
+  const page = await driver.open({ dir: pageDirOf(env.filmDir, entry), size, fps, frameCount: total, signal, stopTimeoutMs });
+  if (signal?.aborted) {
+    await page.close({ timeoutMs: stopTimeoutMs }).catch(() => {});
+    throw signal.reason;
+  }
   if (Number.isInteger(page.frames) && shot.out > page.frames) {
-    await page.close();
+    await page.close({ timeoutMs: stopTimeoutMs });
     throw bad(`镜头 ${shot.id} 的出点 ${shot.out} 超出页面自己的 DUR × fps = ${page.frames} 帧`);
   }
   const manifest = { frames: shot.out - shot.in, entities: [] };

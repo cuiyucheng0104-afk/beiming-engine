@@ -1,12 +1,13 @@
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { defaultUrl } from './client.mjs';
 import { runApiCli } from './cli-shell.mjs';
-import { installServerShutdown, STOP_DEADLINE_MS } from './shutdown.mjs';
+import { installServerShutdown, STOP_DEADLINE_MS, superviseServerProcess } from './shutdown.mjs';
 
 const ADMIN = {
   'data-dir': { type: 'string', default: '.beiming-api' }, port: { type: 'string', default: '8080' },
   host: { type: 'string', default: '127.0.0.1' }, name: { type: 'string' }, 'local-trusted': { type: 'boolean' },
-  'stop-timeout': { type: 'string' },
+  'stop-timeout': { type: 'string' }, 'internal-worker': { type: 'boolean' },
 };
 const SHELL = { url: { type: 'string' }, token: { type: 'string' } };
 const argv = process.argv.slice(2);
@@ -14,10 +15,9 @@ const argv = process.argv.slice(2);
 const sub = parseArgs({ args: argv, strict: false, allowPositionals: true, options: { ...ADMIN, ...SHELL } }).positionals[0];
 if (sub === 'issue-token' || sub === 'serve') {
   const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: ADMIN });
-  // 管理命令才加载服务端；动词薄壳只经 HTTP，不带制作管线启动。
-  const { issueAccountToken, startServer } = await import('./index.mjs');
   const dataDir = values['data-dir'];
   if (positionals.length === 1 && positionals[0] === 'issue-token') {
+    const { issueAccountToken } = await import('./index.mjs');
     console.log(issueAccountToken(dataDir, { name: values.name }));
   } else if (positionals.length === 1 && positionals[0] === 'serve') {
     let stopDeadlineMs = STOP_DEADLINE_MS;
@@ -32,19 +32,34 @@ if (sub === 'issue-token' || sub === 'serve') {
       }
     }
     if (process.exitCode !== 2) {
-      const shutdown = installServerShutdown({ stopDeadlineMs });
-      try {
-        const api = await startServer({
-          dataDir,
-          host: values.host,
-          port: Number(values.port),
-          localTrusted: values['local-trusted'],
-          stopTimeoutMs: stopDeadlineMs,
+      if (!values['internal-worker']) {
+        // 监督进程在主线程之外接管 SIGINT / SIGTERM / SIGHUP / IPC stop，即使工作进程主线程预阻塞也能按时硬截止
+        const cliFile = fileURLToPath(import.meta.url);
+        await superviseServerProcess({
+          args: [cliFile, ...argv, '--internal-worker'],
+          stopDeadlineMs,
         });
-        shutdown.setApi(api);
-        if (!shutdown.isSignalled()) console.log(api.url);
-      } catch (e) {
-        if (!shutdown.abortStartup('startup-failed')) throw e;
+      } else {
+        // 管理命令才加载服务端；动词薄壳只经 HTTP，不带制作管线启动。
+        const { startServer } = await import('./index.mjs');
+        const shutdown = installServerShutdown({ stopDeadlineMs, isSupervisedWorker: true });
+        const onUsageCheckpoint = process.send
+          ? (summary) => { try { if (process.connected) process.send({ type: 'usage', summary }); } catch {} }
+          : undefined;
+        try {
+          const api = await startServer({
+            dataDir,
+            host: values.host,
+            port: Number(values.port),
+            localTrusted: values['local-trusted'],
+            stopTimeoutMs: stopDeadlineMs,
+            onUsageCheckpoint,
+          });
+          shutdown.setApi(api);
+          if (!shutdown.isSignalled()) console.log(api.url);
+        } catch (e) {
+          if (!shutdown.abortStartup('startup-failed')) throw e;
+        }
       }
     }
   } else {

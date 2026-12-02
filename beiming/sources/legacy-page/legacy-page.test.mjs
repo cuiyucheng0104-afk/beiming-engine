@@ -967,8 +967,20 @@ test('S15-R3 静态环境不符时零开页，实测 GPU 不符时渲一帧即�
   });
 });
 
-test('S15-R4 pageDriver 启动浏览器关闭 Playwright 信号接管，子进程收到 SIGINT 时完整执行收尾回调', { skip: process.platform === 'win32' && '需要 POSIX 信号', timeout: 60000 }, async (t) => {
-  const { spawn } = await import('node:child_process');
+test('S15-R4 pageDriver 启动浏览器关闭 Playwright 信号接管，子进程收到 SIGINT 时完整执行收尾回调并无残留进程', { skip: process.platform === 'win32' && '需要 POSIX 信号', timeout: 60000 }, async (t) => {
+  const { execFileSync, spawn } = await import('node:child_process');
+  const listKids = (rootPid) => {
+    try {
+      const kids = new Map();
+      for (const line of execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', timeout: 5000 }).split('\n')) {
+        const p = line.trim().split(/\s+/).map(Number);
+        if (p.length === 2 && p.every(Number.isFinite)) (kids.get(p[1]) ?? kids.set(p[1], []).get(p[1])).push(p[0]);
+      }
+      const found = new Set(), q = [rootPid];
+      while (q.length) for (const c of kids.get(q.shift()) ?? []) if (!found.has(c)) { found.add(c); q.push(c); }
+      return [...found];
+    } catch { return []; }
+  };
   await withTmp(async (ws) => {
     const markerFile = path.join(ws, 'sigint-marker.json');
     const script = `
@@ -979,7 +991,17 @@ test('S15-R4 pageDriver 启动浏览器关闭 Playwright 信号接管，子进�
         session = await lp.open({
           film: 'sig-probe',
           output: { size: [160, 90], fps: '24/1' },
-          shot: { id: 's01', in: 0, out: 4, source: 'legacy-page', host: 'page', mode: 'native-code', entry: 'index.html', colorRef: 'display', seed: 1 },
+          shot: {
+            id: 's01',
+            in: 0,
+            out: 4,
+            source: 'legacy-page',
+            host: 'page',
+            mode: 'native-code',
+            entry: 'index.html',
+            colorRef: 'display',
+            seed: 1,
+          },
         }, { lock: null, tier: 'final', workspace: ${JSON.stringify(ws)}, filmDir: ${JSON.stringify(path.join(REPO, 'tests/golden/fixtures/pure'))} });
       } catch (e) {
         if (e?.code === 'env.browser-launch') {
@@ -993,10 +1015,11 @@ test('S15-R4 pageDriver 启动浏览器关闭 Playwright 信号接管，子进�
         if (stopping) return;
         stopping = true;
         await session.close();
-        await new Promise((r) => setTimeout(r, 300));
+        await new Promise((r) => setTimeout(r, 250));
         fs.writeFileSync(${JSON.stringify(markerFile)}, JSON.stringify({ cleaned: true }) + '\\n');
         process.exit(130);
       });
+      setInterval(() => {}, 60_000);
       process.stdout.write('READY\\n');
       await new Promise(() => {});
     `;
@@ -1004,6 +1027,7 @@ test('S15-R4 pageDriver 启动浏览器关闭 Playwright 信号接管，子进�
       cwd: REPO,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    t.after(() => { if (child.exitCode === null && child.signalCode === null) { try { child.kill('SIGKILL'); } catch {} } });
     let out = '';
     let err = '';
     child.stderr.on('data', (d) => { err += d; });
@@ -1020,11 +1044,104 @@ test('S15-R4 pageDriver 启动浏览器关闭 Playwright 信号接管，子进�
       await new Promise((resolve) => child.once('exit', resolve));
       return t.skip('本机起不了浏览器');
     }
+    assert.equal(state, 'ready');
+    const kids = listKids(child.pid);
+    assert.ok(kids.length > 0, 'READY 时应存在真实的浏览器子进程');
     const done = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
     process.kill(child.pid, 'SIGINT');
     const res = await done;
     assert.equal(res.signal, null, err);
     assert.equal(res.code, 130, err);
     assert.deepEqual(JSON.parse(fs.readFileSync(markerFile, 'utf8')), { cleaned: true });
+    const until = performance.now() + 5000;
+    while (performance.now() < until) {
+      if (kids.every((pid) => { try { process.kill(pid, 0); return false; } catch (e) { return e?.code !== 'EPERM'; } })) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    for (const pid of kids) {
+      assert.throws(() => process.kill(pid, 0), /ESRCH/, `退出后不得残留浏览器子进程 (${pid})`);
+    }
+  });
+});
+
+test('S15-R5 legacy-page 公开 open() 转发 signal，页面初始化等待 READY 期间中止即关闭浏览器与静态服务', { timeout: 60000 }, async (t) => {
+  await withTmp(async (ws) => {
+    // 造一个永远不置 window.READY 的测试页，在仓库内临时挂载或用 driver 注入验证公开入口转发 signal
+    let capturedSignal = null;
+    const fakeDriver = {
+      async open({ signal }) {
+        capturedSignal = signal;
+        return new Promise((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      },
+    };
+    const ac1 = new AbortController();
+    const p1 = legacyPage.open(shotInput(), { lock: null, tier: 'final', workspace: ws, filmDir: path.join(REPO, 'tests/golden/fixtures/pure') }, { driver: fakeDriver, signal: ac1.signal });
+    setTimeout(() => ac1.abort(Object.assign(new Error('aborted-open'), { code: 'signal.sigterm' })), 40);
+    await assert.rejects(() => p1, (e) => e?.code === 'signal.sigterm');
+    assert.equal(capturedSignal, ac1.signal, '公开 open() 必须把 signal 转发给 driver.open');
+
+    // 真实浏览器路径：打开卡在 window.READY 之前的临时页面（放在 tests/golden/fixtures 下？不污染仓库，改用预先中止与正常启动中止）
+    const ac2 = new AbortController();
+    ac2.abort(Object.assign(new Error('pre-aborted'), { code: 'signal.sigint' }));
+    await assert.rejects(
+      () => legacyPage.open(shotInput(), { lock: null, tier: 'final', workspace: ws, filmDir: path.join(REPO, 'tests/golden/fixtures/pure') }, { signal: ac2.signal }),
+      (e) => e?.code === 'signal.sigint',
+    );
+    assert.equal(legacyPage.browserSessions(), 0, '中止后不得泄漏活跃浏览器会话计数');
+
+    // 真实浏览器页面初始化（goto / READY / GPU probe）途中触发中止：通过 intercept browser.newPage 延迟并触发 signal
+    const { chromium } = await import('playwright-core');
+    const origConnect = chromium.connect;
+    let realPid = null;
+    let connectCalled = false;
+    const ac3 = new AbortController();
+    chromium.connect = async (...args) => {
+      connectCalled = true;
+      const b = await origConnect.apply(chromium, args);
+      const origNewPage = b.newPage.bind(b);
+      b.newPage = async (...pArgs) => {
+        const page = await origNewPage(...pArgs);
+        const origGoto = page.goto.bind(page);
+        page.goto = async (...gArgs) => {
+          ac3.abort(Object.assign(new Error('abort-during-init'), { code: 'signal.sigterm' }));
+          return origGoto(...gArgs);
+        };
+        return page;
+      };
+      return b;
+    };
+    const origLaunchServer = chromium.launchServer;
+    chromium.launchServer = async (...args) => {
+      const s = await origLaunchServer.apply(chromium, args);
+      realPid = s.process()?.pid ?? null;
+      return s;
+    };
+    t.after(() => {
+      chromium.connect = origConnect;
+      chromium.launchServer = origLaunchServer;
+    });
+    try {
+      await legacyPage.open(
+        shotInput(),
+        { lock: null, tier: 'final', workspace: ws, filmDir: path.join(REPO, 'tests/golden/fixtures/pure') },
+        { signal: ac3.signal, stopTimeoutMs: 5000 },
+      );
+      assert.fail('页面初始化途中中止应拒绝');
+    } catch (e) {
+      if (e?.code === 'env.browser-launch') return t.skip('本机起不了浏览器');
+      assert.equal(e?.code, 'signal.sigterm', String(e));
+    }
+    assert.equal(connectCalled, true);
+    assert.equal(legacyPage.browserSessions(), 0, '页面初始化中止后必须清零活跃会话并关闭静态服务');
+    if (realPid) {
+      const until = performance.now() + 5000;
+      while (performance.now() < until) {
+        try { process.kill(realPid, 0); } catch (e) { if (e?.code !== 'EPERM') break; }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.throws(() => process.kill(realPid, 0), /ESRCH/, `初始化中止后不得残留浏览器进程 (${realPid})`);
+    }
   });
 });

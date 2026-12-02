@@ -1,6 +1,5 @@
 // 页面宿主（node 一侧）：three 帧源对上层的接口就在这里。起本机静态服务和无头、静音的浏览器；
 // open 开一个新页面装载镜头，render 让页面出一帧、把读回的各层写成层文件、交回元数据和层引用。页面一侧在 runtime.js。
-import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
@@ -8,7 +7,7 @@ import { createServer } from 'node:http';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RenderError } from './errors.mjs';
-import { launchBrowser, resolveAngle } from './gpu.mjs';
+import { closeBrowserBounded, launchBrowser, raceAbort, raceDeadline, resolveAngle } from './gpu.mjs';
 import { hashCardContents, validateCard } from '../../cards/index.mjs';
 import { caps } from '../../sources/three/caps.mjs';
 import { planFrame, planOpen, planQuery, planRender, SourceError } from '../../sources/three/plan.mjs';
@@ -117,68 +116,6 @@ export async function loadCards(dirs) {
 export const DEFAULT_STOP_TIMEOUT_MS = 10_000;
 const positiveMs = (v, fallback) => (Number.isFinite(v) && v > 0 ? v : fallback);
 const combineSignals = (...signals) => { const a = signals.filter(Boolean); return a.length < 2 ? (a[0] ?? null) : AbortSignal.any(a); };
-
-async function raceAbort(promise, signal) {
-  if (!signal) return promise;
-  if (signal.aborted) { Promise.resolve(promise).catch(() => {}); throw signal.reason; }
-  let onAbort;
-  const aborted = new Promise((_, reject) => { onAbort = () => reject(signal.reason); signal.addEventListener('abort', onAbort, { once: true }); });
-  try {
-    return await Promise.race([promise, aborted]);
-  } catch (e) {
-    if (signal.aborted) Promise.resolve(promise).catch(() => {});
-    throw e;
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-  }
-}
-
-function raceDeadline(promise, deadlineMs, onTimeout) {
-  let timer;
-  const timeout = new Promise((resolve, reject) => {
-    const arm = () => {
-      const left = deadlineMs - performance.now();
-      if (left <= 0) { try { resolve(onTimeout()); } catch (e) { reject(e); } return; }
-      timer = setTimeout(arm, Math.max(1, Math.ceil(left)));
-    };
-    arm();
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
-
-function forceKillBrowserProcess(browser) {
-  const proc = browser?.process?.();
-  if (!proc) return;
-  const pid = proc.pid;
-  if (Number.isSafeInteger(pid) && pid > 1) {
-    if (process.platform === 'win32') {
-      try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 3000 }); } catch {}
-    } else {
-      try {
-        const pgid = Number(execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000 }).trim());
-        const own = Number(execFileSync('ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8', timeout: 2000 }).trim());
-        if (Number.isSafeInteger(pgid) && pgid > 1 && pgid !== own) process.kill(-pgid, 'SIGKILL');
-      } catch {}
-    }
-  }
-  try { proc.kill?.('SIGKILL'); } catch {}
-}
-
-async function closeBrowserBounded(browser, timeoutMs = DEFAULT_STOP_TIMEOUT_MS) {
-  if (!browser) return;
-  const limit = positiveMs(timeoutMs, DEFAULT_STOP_TIMEOUT_MS);
-  const closing = Promise.resolve().then(() => browser.close());
-  try {
-    await raceDeadline(closing, performance.now() + limit, () => {
-      forceKillBrowserProcess(browser);
-      throw Object.assign(new RenderError('timeout.browser-close', `关闭无头浏览器超过 ${Math.round(limit)}ms 未完成`), { cleanupIncomplete: true, timedOut: true });
-    });
-  } catch (e) {
-    if (e?.timedOut) closing.catch(() => {});
-    throw e;
-  }
-}
-
 const closePageBounded = (page, timeoutMs = 5_000) => (
   page ? raceDeadline(Promise.resolve().then(() => page.close()).catch(() => {}), performance.now() + positiveMs(timeoutMs, 5_000), () => {}) : Promise.resolve()
 );
@@ -196,33 +133,12 @@ export async function startSource({ cards = [], handleSignals = false, signal, s
   const CAPS = caps(library);
   const server = await startServer();
   if (signal?.aborted) { await server.close(); throw signal.reason; }
-  // 统一经 gpu.mjs 启动浏览器（默认关闭 Playwright 信号接管）；启动失败或启动途中被中止时可靠关闭浏览器与本地服务
-  const launchPromise = launchBrowser({ angle, handleSignals, extraArgs: ['--mute-audio'] });
+  // 统一经 gpu.mjs 启动浏览器（launchServer + connect 持有受管进程句柄，默认关闭信号接管）
   let browser;
   try {
-    browser = await raceAbort(launchPromise, signal);
+    browser = await launchBrowser({ angle, handleSignals, extraArgs: ['--mute-audio'], signal, stopTimeoutMs: stopLimit });
   } catch (e) {
-    if (signal?.aborted) {
-      const deadline = performance.now() + stopLimit;
-      let cleanupIncomplete = false, timedOut = false;
-      try {
-        const settled = await raceDeadline(launchPromise.then((b) => ({ ok: true, browser: b }), () => ({ ok: false, browser: null })), deadline, () => ({ timedOut: true }));
-        if (settled.timedOut) {
-          cleanupIncomplete = timedOut = true;
-          launchPromise.then((b) => closeBrowserBounded(b, stopLimit).catch(() => {}), () => {});
-        } else if (settled.ok && settled.browser) {
-          await closeBrowserBounded(settled.browser, Math.max(1, deadline - performance.now())).catch((ce) => { cleanupIncomplete = true; if (ce?.timedOut) timedOut = true; });
-        }
-      } finally {
-        await server.close().catch(() => { cleanupIncomplete = true; });
-      }
-      if (cleanupIncomplete) {
-        if (e && typeof e === 'object') { e.cleanupIncomplete = true; if (timedOut) e.timedOut = true; }
-        else throw Object.assign(new RenderError('signal.sigterm', String(e ?? '启动已中止')), { cause: e, cleanupIncomplete: true, ...(timedOut ? { timedOut: true } : {}) });
-      }
-      throw e;
-    }
-    await server.close();
+    await server.close().catch(() => { if (e && typeof e === 'object') e.cleanupIncomplete = true; });
     throw e;
   }
   if (signal?.aborted) { await closeBrowserBounded(browser, stopLimit).catch(() => {}); await server.close().catch(() => {}); throw signal.reason; }
