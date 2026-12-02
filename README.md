@@ -28,11 +28,11 @@
 
 ---
 
-## 最新纯原生 3D 样片：《挑衅 · 九千转》（60 秒 · 原生 4K）
+## 最新纯原生 3D 样片：《挑衅 · 九千转》（PROVOKE: 9,000 RPM · 60 秒 · 原生 4K）
 
-<a href="https://github.com/cuiyucheng0104-afk/beiming-engine/releases/tag/gt3rs-v6-2026.12"><img src="site/data/posters/gt3rs-provoke-v6.jpg" width="100%" alt="《挑衅 · 九千转》v6 纯原生 3D 样片终章画面：雨夜高架上重刹减速穿过原生渲染的 BEIMING-ENGINE 钢桁架门架。点击打开 GitHub Release 观看与下载"></a>
+<a href="https://github.com/cuiyucheng0104-afk/beiming-engine/releases/tag/gt3rs-v6-2026.12"><img src="site/data/posters/gt3rs-provoke-v6.jpg" width="100%" alt="《挑衅 · 九千转》（PROVOKE: 9,000 RPM）v6 纯原生 3D 样片终章画面：雨夜高架上重刹减速穿过原生渲染的 BEIMING-ENGINE 钢桁架门架。点击打开 GitHub Release 观看与下载"></a>
 
-- **100% 纯原生 WebGL2 3D（1,440/1,440 帧，零视频生成片段）**：基于北冥风格路线 · WebGL 三渲二构建，融合 `MaterialID (0-9)` 四层独立解耦、Darkroom 2.0 菲涅尔清漆与湿地双层粗糙度、Blender 5.2.3 实拍级机械臂与 A 柱穿窗运镜、全局 `>= 4x` 至 `24x` 离线物理亚帧动态模糊，以及 48 kHz 实车声浪混音。
+- **100% 纯原生 WebGL2 3D（1,440/1,440 帧，零视频生成片段）**：基于北冥风格路线 · WebGL 三渲二构建，融合 `MaterialID (0-9)` 4 层独立解耦、Darkroom 2.0 菲涅尔清漆与湿地双层粗糙度、Blender 5.2.3 实拍级机械臂与 A 柱穿窗运镜、全局 `>= 4x` 至 `24x` 离线物理亚帧动态模糊，以及 48 kHz 实车声浪混音。
 - **在线观看与下载**：[作品站在线播放](https://cuiyucheng0104-afk.github.io/beiming-engine/#works-webgl-3d) · [GitHub Release（1080p 预览与原生 4K 10-bit 发行版）](https://github.com/cuiyucheng0104-afk/beiming-engine/releases/tag/gt3rs-v6-2026.12) · [案例实录与规格](docs/cases/gt3rs-provoke-v6/README.md) · [0 到 1 全流程操作手册](docs/cases/gt3rs-provoke-v6/WORKFLOW.md)
 
 ## 仓库里有什么
@@ -45,7 +45,7 @@
 
 | 内容 | 数量 | 说明 |
 |---|---:|---|
-| 作品站展示 | 98 部 | 北冥风格三渲二短片 1 部（《挑衅 · 九千转》60 秒原生 4K 样片）、北冥代码动画风格 66 部、PPT 故事介绍片 7 部、发布会动画 24 部（WONDER 项目案例，只发布成片），都有观看预览 |
+| 作品站展示 | 98 部 | 北冥风格三渲二短片 1 部（《挑衅 · 九千转》PROVOKE: 9,000 RPM，60 秒原生 4K 样片）、北冥代码动画风格 66 部、PPT 故事介绍片 7 部、发布会动画 24 部（WONDER 项目案例，只发布成片），都有观看预览 |
 | 仓库归档 | 96 条 | 95 个创作与实验工程，加 1 组共用资源；含画风实验与技术预演，不是 96 部正式作品。作品站上的前两类共 73 部都在归档里 |
 
 《北冥》登记的图像素材只有 13 张底板：天空、云、城市天际线、江面、低雾与纸纹，正片实际加载其中 12 张。12 张彩色绘画底板由 AI 生成（Midjourney V8 / GPT Image 2.5）后人工整理，来源链与处理见 [assets/plates/plates.json](assets/plates/plates.json)；纸纹的来历没有记录，写「待补」。配乐用代码编排 CC0 采样乐器，见 [audio/CREDITS](audio/CREDITS)。鲲、渡船、人物、墨线、光影、显示层和全部音效都由代码生成。
