@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { EXIT, FilmError } from './exit.mjs';
+import { tryReadFilmDocument } from '../../lib/film-json.mjs';
 import { ROOT } from './repo.mjs';
 import { linkOrCopy } from './cache.mjs';
 import { addUsageRecord } from './session.mjs';
@@ -85,7 +86,8 @@ export async function ensurePathtraceRuntime(ctx, opts = {}) {
 
 function effectiveFilmJson(ctx) {
   if (ctx.filmEffective?.path && fs.existsSync(ctx.filmEffective.path)) {
-    try { return JSON.parse(fs.readFileSync(ctx.filmEffective.path, 'utf8')); } catch { /* 退回原始 film.json */ }
+    const eff = tryReadFilmDocument(ctx.filmEffective.path);
+    if (eff) return eff.value;
   }
   return ctx.film.raw;
 }

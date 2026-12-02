@@ -21,6 +21,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { CliError, EXIT_MEANING, defineCommand, isMain, runCli, sha256 } from '../../tools/lib/cli.mjs';
+import { readFilmDocument } from '../../tools/lib/film-json.mjs';
 import { legacyEvents, legacyTimeline, timingOf } from '../production/timeline.js';
 import { resolvePathtrace } from './runtime.mjs';
 
@@ -511,7 +512,7 @@ export async function bundlePathtraceFilm(options = {}) {
       throw new CliError('contract.film-missing', '作品目录缺少 film.json', '先运行 npm run new -- d <名字> 生成作品模版');
     }
     try {
-      rawFilm = JSON.parse(fs.readFileSync(filmJsonPath, 'utf8'));
+      rawFilm = readFilmDocument(filmJsonPath).value;
     } catch (cause) {
       throw new CliError('contract.film-json', `film.json 解析失败：${cause.message}`, null, { cause });
     }

@@ -11,7 +11,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { runTool } from './exec.mjs';
-import { readJsonIfExists, walk, writeJson } from './files.mjs';
+import { walk, writeJson } from './files.mjs';
+import { tryReadFilmDocument } from '../../lib/film-json.mjs';
 import { extractFrames, probeVideo, readFrameRGB, readImageRGB } from './media.mjs';
 import { grainEnergy, lineCoverage, median, paletteDeltaE, round, seamDeltaE } from './metrics.mjs';
 import { toPosix } from './paths.mjs';
@@ -100,7 +101,7 @@ export async function buildMaterials(run, report, { toolsRoot, log = () => {} })
   if (probe.error) return { materials: null, metrics: { note: `无法读成片（${probe.error}），不生成评审素材` } };
   fs.mkdirSync(path.join(reviewDir, 'frames'), { recursive: true });
   const filmId = report.run?.filmId;
-  const film = filmId ? readJsonIfExists(path.join(run.worktree, 'films', filmId, 'film.json')) : null;
+  const film = filmId ? (tryReadFilmDocument(path.join(run.worktree, 'films', filmId, 'film.json'), { stripBom: true })?.value ?? null) : null;
   const frames = probe.frames ?? Math.round((probe.duration ?? 0) * (probe.fps ?? 24));
   const plan = framePlan(film, frames);
   const materials = { video: toPosix(path.relative(run.dir, file)), probe: { width: probe.width, height: probe.height, fps: probe.fps, frames: probe.frames, audio: probe.audio }, contact: null, contactFrames: [], frames: [], cuts: plan.cuts, events: plan.events };

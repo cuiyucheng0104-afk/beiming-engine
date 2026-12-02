@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EvalError, EXIT } from './cli.mjs';
 import { readJson, readJsonIfExists, readJsonl, walk, writeJson } from './files.mjs';
+import { tryReadFilmDocument } from '../../lib/film-json.mjs';
 import { relInside } from './paths.mjs';
 import { validate } from './schema.mjs';
 import { loadSchema } from './task.mjs';
@@ -122,7 +123,7 @@ export function snapshotFilm(run, turn, now = new Date()) {
     snap.truncated = all.length > 5000;
     snap.files = all.slice(0, 5000).map(e => ({ rel: e.rel, size: e.size, mtimeMs: Math.round(e.mtimeMs) }));
     snap.images = all.filter(e => IMAGE_RE.test(e.rel)).length;
-    snap.film = readJsonIfExists(path.join(film.dir, 'film.json'));
+    snap.film = tryReadFilmDocument(path.join(film.dir, 'film.json'), { stripBom: true })?.value ?? null;
   }
   const file = path.join(run.dir, 'snapshots', `turn-${String(turn).padStart(2, '0')}.json`);
   writeJson(file, snap);

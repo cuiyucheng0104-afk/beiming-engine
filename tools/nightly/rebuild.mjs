@@ -9,6 +9,8 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { commandEnvelope, isMain, scanArgv } from '../lib/cli.mjs';
+import { readFilmDocument } from '../lib/film-json.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '../..');
@@ -75,7 +77,7 @@ function loadRawProbeFixtures({ film: baseFilm, lock: baseLock } = {}) {
   let rawFilm;
   let rawLock;
   try {
-    rawFilm = baseFilm ?? JSON.parse(fs.readFileSync(path.join(fixturesDir, 'film.json'), 'utf8'));
+    rawFilm = baseFilm ?? readFilmDocument(path.join(fixturesDir, 'film.json')).value;
     rawLock = baseLock ?? JSON.parse(fs.readFileSync(path.join(fixturesDir, 'lock.json'), 'utf8'));
   } catch (e) {
     throw Object.assign(new Error(`无法读取或解析探针样片与锁文件：${e.message}`), {
@@ -389,7 +391,7 @@ export async function runNightlyRebuild(options = {}) {
       createdAt: new Date().toISOString(),
     };
     delete report.hint;
-    report.outputs = writeOut(report);
+    if (exitCode !== 2) report.outputs = writeOut(report);
     return report;
   };
 
@@ -580,27 +582,54 @@ export function parseRebuildArgs(argv) {
     json: false,
     help: false,
   };
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--help' || arg === '-h') {
-      opts.help = true;
-    } else if (arg === '--json') {
-      opts.json = true;
-    } else if (arg === '--out') {
-      const val = argv[++i];
-      if (!val || val.startsWith('-')) {
-        throw Object.assign(new Error('--out 需要指定目录路径'), { exitCode: 2, code: 'usage.missing-out' });
+  const positionals = scanArgv(argv, {
+    isOption: arg => arg.startsWith('-'),
+    delimiterAsValue: false,
+    apply({ arg, flag, inline, value }) {
+      if (flag === '--help' || flag === '-h') {
+        if (inline !== undefined) throw Object.assign(new Error(`未知参数：${arg}`), { exitCode: 2, code: 'usage.unknown-option' });
+        opts.help = true;
+        return;
       }
-      opts.outDir = path.resolve(val);
-    } else if (arg === '--frames') {
-      const val = argv[++i];
-      if (!val || !/^\d+$/.test(val)) {
-        throw Object.assign(new Error('--frames 需要指定正整数'), { exitCode: 2, code: 'usage.invalid-frames' });
+      if (flag === '--json') {
+        if (inline !== undefined) throw Object.assign(new Error(`未知参数：${arg}`), { exitCode: 2, code: 'usage.unknown-option' });
+        opts.json = true;
+        return;
       }
-      opts.frames = Number.parseInt(val, 10);
-    } else {
+      if (flag === '--out') {
+        const val = value(() => Object.assign(new Error('--out 需要指定目录路径'), { exitCode: 2, code: 'usage.missing-out' }));
+        if (!val || !val.trim() || val.startsWith('-')) {
+          throw Object.assign(new Error('--out 需要指定目录路径'), { exitCode: 2, code: 'usage.missing-out' });
+        }
+        const resolvedOut = path.resolve(val);
+        const norm = p => {
+          let r;
+          try { r = (fs.realpathSync.native ?? fs.realpathSync)(p); } catch { r = path.resolve(p); }
+          return process.platform === 'win32' ? r.toLowerCase() : r;
+        };
+        if (norm(resolvedOut) === norm(REPO)) {
+          throw Object.assign(new Error('--out 不能指向仓库根目录'), { exitCode: 2, code: 'usage.invalid-out' });
+        }
+        opts.outDir = resolvedOut;
+        return;
+      }
+      if (flag === '--frames') {
+        const val = value(() => Object.assign(new Error('--frames 需要指定正整数'), { exitCode: 2, code: 'usage.invalid-frames' }));
+        const parsedFrames = val && /^\d+$/.test(val) ? Number.parseInt(val, 10) : NaN;
+        if (!Number.isSafeInteger(parsedFrames) || parsedFrames < 1) {
+          throw Object.assign(new Error('--frames 需要指定正整数'), { exitCode: 2, code: 'usage.invalid-frames' });
+        }
+        opts.frames = parsedFrames;
+        return;
+      }
       throw Object.assign(new Error(`未知参数：${arg}`), { exitCode: 2, code: 'usage.unknown-option' });
-    }
+    },
+  });
+  if (argv.includes('--')) {
+    throw Object.assign(new Error('未知参数：--'), { exitCode: 2, code: 'usage.unknown-option' });
+  }
+  if (positionals.length) {
+    throw Object.assign(new Error(`未知参数：${positionals[0]}`), { exitCode: 2, code: 'usage.unknown-option' });
   }
   return opts;
 }
@@ -613,14 +642,13 @@ export async function main(argv = process.argv.slice(2)) {
   } catch (e) {
     const code = e.exitCode ?? 2;
     if (wantJson) {
-      const errObj = {
-        format: NIGHTLY_REBUILD_FORMAT,
-        ok: false,
-        pass: false,
-        exitCode: code,
+      const errObj = commandEnvelope({
         command: 'tools/nightly/rebuild.mjs',
+        exitCode: code,
         error: { code: e.code ?? 'usage.bad-args', message: e.message, hint: '运行 node tools/nightly/rebuild.mjs --help 查看用法' },
-      };
+        format: NIGHTLY_REBUILD_FORMAT,
+        pass: false,
+      });
       process.stdout.write(`${JSON.stringify(errObj, null, 2)}\n`);
     }
     process.stderr.write(`${e.message}\n`);
@@ -648,15 +676,7 @@ export async function main(argv = process.argv.slice(2)) {
   return report.exitCode;
 }
 
-const isMain = () => {
-  try {
-    return Boolean(process.argv[1]) && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-};
-
-if (isMain()) {
+if (isMain(import.meta.url)) {
   const code = await main();
   process.exit(code);
 }

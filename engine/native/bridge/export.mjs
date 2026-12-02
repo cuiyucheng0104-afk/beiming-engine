@@ -37,6 +37,7 @@ import { dirname, resolve, relative, extname, sep, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { CliError, EXIT, bind, exitWith, fail, log, onCleanup, offCleanup } from '../cli.mjs';
 import { defineCommand, isMain, runCli } from '../../../tools/lib/cli.mjs';
+import { readFilmDocumentAsync } from '../../../tools/lib/film-json.mjs';
 import { validateGLB } from './validate.mjs';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -197,7 +198,7 @@ export const command = defineCommand({
     if (!ctx.args.film) throw fail(EXIT.USAGE, 'missing-argument', '要给一个作品目录，或用 --module 临时导出', '例：node engine/native/bridge/export.mjs films/my-film');
     const dir = resolve(ctx.args.film);
     let film;
-    try { film = JSON.parse(await readFile(resolve(dir, 'film.json'), 'utf8')); } catch { throw fail(EXIT.USAGE, 'no-film', `${dir} 下没有可读的 film.json`, '参数要给作品目录（例如 films/<名字>）'); }
+    try { film = (await readFilmDocumentAsync(resolve(dir, 'film.json'))).value; } catch { throw fail(EXIT.USAGE, 'no-film', `${dir} 下没有可读的 film.json`, '参数要给作品目录（例如 films/<名字>）'); }
     const only = a.only.length ? a.only : null;
     const models = (film.native?.models || []).filter(isGenerated).filter(x => !only || only.includes(x.to));
     if (!models.length) throw fail(EXIT.USAGE, 'nothing-to-do', 'film.json 里没有要由代码生成的模型（native.models 中带 module / recipe 的条目）', only ? `--only 给的是 ${only.join('、')}，核对产物名` : null);

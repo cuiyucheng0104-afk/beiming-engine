@@ -14,3 +14,27 @@ export function readFilmDocument(file, { stripBom = false } = {}) {
 export async function readFilmDocumentAsync(file, { stripBom = false } = {}) {
   return parseFilmDocument(await readFile(file, 'utf8'), { stripBom });
 }
+
+export function tryParseFilmDocument(text, { stripBom = false } = {}) {
+  try {
+    return parseFilmDocument(text, { stripBom });
+  } catch {
+    return null;
+  }
+}
+
+export function tryReadFilmDocument(file, { stripBom = false } = {}) {
+  try {
+    return readFilmDocument(file, { stripBom });
+  } catch {
+    return null;
+  }
+}
+
+export async function tryReadFilmDocumentAsync(file, { stripBom = false } = {}) {
+  try {
+    return await readFilmDocumentAsync(file, { stripBom });
+  } catch {
+    return null;
+  }
+}

@@ -25,7 +25,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { EXIT, EvalError, runCli } from './lib/cli.mjs';
+import { EXIT, EvalError, isMain, runCli } from './lib/cli.mjs';
 import { scanFilmDir, scanText } from './lib/claims.mjs';
 import { killAll, parseEnvelope, runNode, runTool } from './lib/exec.mjs';
 import { listEntries, readJsonIfExists, sha256File, walk, writeJson } from './lib/files.mjs';
@@ -830,5 +830,4 @@ async function main(parsed, ctx) {
   };
 }
 
-const invokedDirectly = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-if (invokedDirectly) runCli({ command: 'tools/eval/gates.mjs', spec: SPEC, handler: main });
+if (isMain(import.meta.url)) runCli({ command: 'tools/eval/gates.mjs', spec: SPEC, handler: main });

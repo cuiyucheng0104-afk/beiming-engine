@@ -16,7 +16,9 @@
 // P02 的命令约定库（tools/lib）合入后，本文件改为对它的薄封装，对外行为不变。
 // 还没对齐的：各命令自己的错误码（run-missing、env-missing 等）仍是扁平写法，C2 要求按退出码加 usage. / env. 前缀，改造时一并换。
 
-import { EXIT as BASE_EXIT, commandEnvelope, scanArgv } from '../../lib/cli.mjs';
+import { EXIT as BASE_EXIT, commandEnvelope, isMain, scanArgv, wantsLiteralHelp } from '../../lib/cli.mjs';
+
+export { isMain };
 
 const { FAILURE, ENVIRONMENT, ...COMMON_EXIT } = BASE_EXIT;
 export const EXIT = Object.freeze({ ...COMMON_EXIT, RUN: FAILURE, ENV: ENVIRONMENT });
@@ -159,7 +161,7 @@ export async function runCli({ command, spec, handler, subcommands, summary, arg
     if (subcommands) {
       // 子命令必须写在最前面：避免把某个参数的值误认成子命令
       const first = argv[0] !== undefined && !argv[0].startsWith('-') ? argv[0] : null;
-      const wantsHelp = argv.includes('--help') || argv.includes('-h');
+      const wantsHelp = wantsLiteralHelp(argv);
       if (!first) {
         if (argv.some(a => !a.startsWith('-'))) throw usageError(`子命令要写在最前面：node ${command} <${Object.keys(subcommands).join('|')}> [参数]`, '加 --help 查看用法', 'usage.missing-argument');
         if (wantsHelp) {

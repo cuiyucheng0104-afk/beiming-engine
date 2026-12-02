@@ -14,8 +14,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { EXIT, EvalError, runCli, usageError } from './lib/cli.mjs';
+import { EXIT, EvalError, isMain, runCli, usageError } from './lib/cli.mjs';
 import { readJsonIfExists, sha256File, writeJson } from './lib/files.mjs';
 import { homeDir, toPosix } from './lib/paths.mjs';
 import { RUN_KIND, loadRun } from './lib/rundir.mjs';
@@ -310,8 +309,7 @@ const subcommands = {
   },
 };
 
-const invokedDirectly = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-if (invokedDirectly) {
+if (isMain(import.meta.url)) {
   const argv = process.argv.slice(2);
   if (argv[0] === '--self-test') argv[0] = 'self-test';
   runCli({ command: 'tools/eval/score.mjs', subcommands, summary: '北冥 agent 验收 · 计分与汇总（计划书 7.3）', argv });
