@@ -20,7 +20,6 @@ import {
 import { exec, killAll } from '../../tools/film/lib/proc.mjs';
 import { pathtraceFrameMs, renderPathtraceFrames, createPathtraceStep } from '../../tools/film/lib/pathtrace-steps.mjs';
 import { nativeSteps, nativeStills } from '../../tools/film/lib/native-steps.mjs';
-import { createDaemonServer } from '../../engine/offscreen/daemon.mjs';
 import { preflight as envPreflight } from '../../tools/env/preflight.mjs';
 import { browserOk } from '../ci/browser.mjs';
 import { ROOT, CLI, runCli, makeWork, cleanupTestRoot, hasTool, removeLink } from './helpers.mjs';
@@ -667,33 +666,36 @@ test('端到端 film stills / film render 帧段（页面路线）：正常多�
 
 test('端到端 film stills / film build（--renderer offscreen）：正常报 cost、缓存命中报 0、守护进程模式标 costGap', { skip: skipOffFrames, timeout: 240000 }, async () => {
   // offscreen/args.mjs 按真实路径校对作品须在仓库内：在系统临时目录搭隔离仓库沙盒（同 audio-pipeline.test.mjs），不往真实仓库 films/ 写临时文件
-  const sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-film-offsandbox-')));
   const sandboxLinks = ['node_modules', 'assets', 'media', 'fonts', '.venv'];
-  fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(sandbox, 'package.json'));
-  for (const rel of ['routes', 'engine', 'tools']) {
-    fs.cpSync(path.join(ROOT, rel), path.join(sandbox, rel), { recursive: true, filter: src => !src.includes('__pycache__') });
-  }
-  for (const rel of sandboxLinks) {
-    const src = rel === '.venv' ? repoVenvDir(ROOT)?.dir : path.join(ROOT, rel);
-    if (src && fs.existsSync(src)) fs.symlinkSync(src, path.join(sandbox, rel), IS_WIN ? 'junction' : 'dir');
-  }
-  fs.mkdirSync(path.join(sandbox, 'films'), { recursive: true });
-  const sandboxCli = path.join(sandbox, 'tools/film/cli.mjs');
-  const runSandboxCli = args => {
-    const r = spawnSync(process.execPath, [sandboxCli, ...args], { cwd: sandbox, encoding: 'utf8', timeout: 600000, maxBuffer: 64 << 20 });
-    let json = null;
-    try { json = JSON.parse(r.stdout); } catch { /* 不是 JSON */ }
-    return { code: r.status, stdout: r.stdout || '', stderr: r.stderr || '', json };
-  };
-  const name = `p06t-offu-${process.pid}-${Date.now()}`;
-  const relDir = `films/${name}`;
-  const realDir = path.join(sandbox, relDir);
-  const mk = spawnSync(process.execPath, [path.join(sandbox, 'tools/new-film.mjs'), 'c', name, '--backend', 'webgpu', '--title', '离屏计量'], { cwd: sandbox, encoding: 'utf8' });
-  assert.equal(mk.status, 0, mk.stderr || mk.stdout);
-  const w = { rel: relDir, dir: realDir };
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-film-off-'));
-  const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-film-offsock-'));
+  let sandbox = null;
+  let tmpDir = null;
+  let sockDir = null;
   try {
+    sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-film-offsandbox-')));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-film-off-'));
+    sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-film-offsock-'));
+    fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(sandbox, 'package.json'));
+    for (const rel of ['routes', 'engine', 'tools']) {
+      fs.cpSync(path.join(ROOT, rel), path.join(sandbox, rel), { recursive: true, filter: src => !src.includes('__pycache__') });
+    }
+    for (const rel of sandboxLinks) {
+      const src = rel === '.venv' ? repoVenvDir(ROOT)?.dir : path.join(ROOT, rel);
+      if (src && fs.existsSync(src)) fs.symlinkSync(src, path.join(sandbox, rel), IS_WIN ? 'junction' : 'dir');
+    }
+    fs.mkdirSync(path.join(sandbox, 'films'), { recursive: true });
+    const sandboxCli = path.join(sandbox, 'tools/film/cli.mjs');
+    const runSandboxCli = args => {
+      const r = spawnSync(process.execPath, [sandboxCli, ...args], { cwd: sandbox, encoding: 'utf8', timeout: 600000, maxBuffer: 64 << 20 });
+      let json = null;
+      try { json = JSON.parse(r.stdout); } catch { /* 不是 JSON */ }
+      return { code: r.status, stdout: r.stdout || '', stderr: r.stderr || '', json };
+    };
+    const name = `p06t-offu-${process.pid}-${Date.now()}`;
+    const relDir = `films/${name}`;
+    const realDir = path.join(sandbox, relDir);
+    const mk = spawnSync(process.execPath, [path.join(sandbox, 'tools/new-film.mjs'), 'c', name, '--backend', 'webgpu', '--title', '离屏计量'], { cwd: sandbox, encoding: 'utf8' });
+    assert.equal(mk.status, 0, mk.stderr || mk.stdout);
+    const w = { rel: relDir, dir: realDir };
     // 1) film stills --renderer offscreen 首轮
     const r1 = runSandboxCli(['stills', w.rel, '--frames', '0,4,8', '--size', '64x64', '--out-root', tmpDir, '--json']);
     assert.equal(r1.code, 0, r1.stderr.slice(-1500));
@@ -741,14 +743,15 @@ test('端到端 film stills / film build（--renderer offscreen）：正常报 c
       fs.writeFileSync(slowOff, origOff);
     }
 
-    // 4) 离屏接入常驻守护进程（BEIMING_OFFSCREEN_DAEMON）：退出码 0 但省略 cost 并标 costGap='offscreen-daemon'
+    // 4) 离屏接入常驻守护进程（BEIMING_OFFSCREEN_DAEMON）：从沙盒内导入 daemon.mjs 与 sandboxCli 共用沙盒根，退出码 0 但省略 cost 并标 costGap='offscreen-daemon'
+    const { createDaemonServer: createSandboxDaemonServer } = await import(pathToFileURL(path.join(sandbox, 'engine/offscreen/daemon.mjs')).href);
     const raw64 = Buffer.alloc((64 * 3 + 1) * 64);
     const crc = buf => { let c = 0xffffffff; for (let i = 0; i < buf.length; i++) { c ^= buf[i]; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)); } return (c ^ 0xffffffff) >>> 0; };
     const ch = (t, d) => { const l = Buffer.alloc(4); l.writeUInt32BE(d.length, 0); const tb = Buffer.from(t, 'ascii'); const cb = Buffer.alloc(4); cb.writeUInt32BE(crc(Buffer.concat([tb, d])), 0); return Buffer.concat([l, tb, d, cb]); };
     const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(64, 0); ihdr.writeUInt32BE(64, 4); ihdr[8] = 8; ihdr[9] = 2;
     const png64 = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), ch('IHDR', ihdr), ch('IDAT', zlib.deflateSync(raw64)), ch('IEND', Buffer.alloc(0))]);
     const sock = IS_WIN ? `\\\\.\\pipe\\beiming-film-off64-${process.pid}-${Date.now()}` : path.join(sockDir, 'd64.sock');
-    const srv = await createDaemonServer({
+    const srv = await createSandboxDaemonServer({
       socketPath: sock, idleTimeoutSec: 0, maxCachedWorks: 2,
       loadGpuFn: async () => ({ THREE: {}, TSL: {} }),
       requestDeviceFn: async () => ({ lost: new Promise(() => {}), adapterInfo: { vendor: 'mock', architecture: null, description: 'mock' }, addEventListener() {}, removeEventListener() {}, destroy() {} }),
@@ -775,10 +778,12 @@ test('端到端 film stills / film build（--renderer offscreen）：正常报 c
       assert.equal(envDm.data?.costGap, 'offscreen-daemon');
     } finally { await srv.close(); }
   } finally {
-    for (const rel of sandboxLinks) removeLink(path.join(sandbox, rel));
-    fs.rmSync(sandbox, { recursive: true, force: true });
+    if (sandbox) {
+      for (const rel of sandboxLinks) removeLink(path.join(sandbox, rel));
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
     cleanupTestRoot();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-    fs.rmSync(sockDir, { recursive: true, force: true });
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (sockDir) fs.rmSync(sockDir, { recursive: true, force: true });
   }
 });

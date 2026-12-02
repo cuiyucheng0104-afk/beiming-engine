@@ -211,7 +211,8 @@ const lockMaxBackoffMs = 20;
 const staleRecheckMs = 250;
 const rapidReacquireWindowMs = 40;
 const rapidReacquireStreakLimit = 1;
-const rapidReacquireYieldMs = 20;
+const rapidReacquireYieldMs = 10;
+const contendedReacquireYieldMs = 20;
 // 本进程已经退出临界区、却没能删掉的锁的 UUID 凭据。进程还活着，按进程号的陈旧锁清理不会碰它，靠这份登记认出来回收。
 const abandonedLocks = new Set();
 // 记录本进程最近一次释放各把锁的时间与连续获取次数，防止单进程紧循环反复抢锁饿死其他等待进程。
@@ -348,8 +349,8 @@ export function withFileLock(file, run, timeoutMs = 10_000, label = '账本') {
   const enterNow = performance.now();
   if (previous && enterNow >= previous.at && enterNow - previous.at < rapidReacquireWindowMs) {
     consecutive = previous.streak + 1;
-    // 本进程紧循环连抢同一把锁且锁当前空闲时让出完整唤醒窗口（Windows 15.6ms 时钟滴答以上），避免饿死其他退避中的进程。
-    const yieldMs = previous.contended ? Math.min(32, rapidReacquireYieldMs + consecutive * 4) : rapidReacquireYieldMs;
+    // 无竞争保持 10ms；观察到并发竞争时按连续次数拉长至 20–32ms（高于 Windows 15.6ms 滴答），避免单进程连抢饿死等待者。
+    const yieldMs = previous.contended ? Math.min(32, contendedReacquireYieldMs + consecutive * 4) : rapidReacquireYieldMs;
     if (consecutive >= rapidReacquireStreakLimit && !fs.existsSync(lock) && deadline - enterNow > yieldMs * 4) {
       Atomics.wait(sleeper, 0, 0, yieldMs);
     }
@@ -357,7 +358,8 @@ export function withFileLock(file, run, timeoutMs = 10_000, label = '账本') {
 
   const staleGraceMs = Math.min(120, Math.max(lockGraceMs, Math.floor(timeoutMs / 4)));
   let observedKey = null;
-  let nextStaleCheckAt = performance.now() + staleGraceMs;
+  let observedAt = enterNow;
+  let nextStaleCheckAt = enterNow + staleGraceMs;
   let firstWait = true;
   let waited = false;
   let waitStart = enterNow;
@@ -392,6 +394,7 @@ export function withFileLock(file, run, timeoutMs = 10_000, label = '账本') {
     const key = lockIdentity(lock);
     if (key !== observedKey) {
       observedKey = key;
+      observedAt = now;
       nextStaleCheckAt = now + staleGraceMs;
     }
     // 等锁时间越久轮询越密（老等锁者优先抢回），短等锁者保持较长退避把窗口让给更早到达的进程。
@@ -408,13 +411,17 @@ export function withFileLock(file, run, timeoutMs = 10_000, label = '账本') {
       const afterKey = lockIdentity(lock);
       if (afterKey && afterKey === observedKey) {
         const probe = clearStaleLock(lock);
-        if (probe === 'alive') nextStaleCheckAt = performance.now() + staleRecheckMs;
-        else if (probe === 'cleared') {
+        const probeNow = performance.now();
+        if (probe === 'alive') {
+          nextStaleCheckAt = Math.max(probeNow + lockGraceMs, (probeNow < observedAt + staleRecheckMs ? observedAt : probeNow) + staleRecheckMs);
+        } else if (probe === 'cleared') {
           observedKey = null;
-          nextStaleCheckAt = performance.now() + staleGraceMs;
+          observedAt = probeNow;
+          nextStaleCheckAt = probeNow + staleGraceMs;
         }
       } else {
         observedKey = afterKey;
+        observedAt = afterWait;
         nextStaleCheckAt = afterWait + staleGraceMs;
       }
     }
