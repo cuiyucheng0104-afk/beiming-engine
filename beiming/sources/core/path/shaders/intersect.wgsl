@@ -120,30 +120,14 @@ fn hit_object(h: Hit) -> u32 {
 @if(hwrt) fn trace_local(ray: Ray, object: u32, lcg_state: u32, max_hits: u32) -> LocalIntersection {
     var r = LocalIntersection();
     r.lcg_state = lcg_state;
-    if (state.legacy.rays_off) { return r; }
-    // 起点固定在 ray.P，每步从上一个命中的距离之后的下一个 f32 再查：距离只增不减，同一距离上的第二个三角形（公共边）
-    // 不再收，与 local_record 的「距离相同不算」一致；不会在公共边两侧的两个三角形之间来回打
-    var lo = ray.tmin;
-    for (var k = 0u; k < LOCAL_STEPS; k++) {
-        let h = trace_opaque_from(ray.P, ray.D, lo, ray.tmax, 0xffu, false);
-        if (h.tri == 0xffffffffu || h.t >= ray.tmax) { break; }
-        if (!is_proc(h) && h.t > ray.tmin && hit_object(h) == object) {
-            if (max_hits == 0u) {
-                r.num_hits = 1u;
-                break;
-            }
-            var lh = LocalHit();
-            lh.t = h.t;
-            lh.tri = h.tri;
-            lh.u = h.u;
-            lh.v = h.v;
-            lh.inst = h.inst;
-            local_record(&r, lh, max_hits);
-        }
-        // （至少是最小的规格化数：同 trace_hw.wgsl 的 trace_opaque_from）
-        lo = bitcast<f32>(max(bitcast<u32>(h.t) + 1u, 0x00800000u));
-    }
-    return r;
+    if (state.legacy.rays_off || !(ray.tmin < ray.tmax)) { return r; }
+    // 直接在原射线区间 (ray.tmin, ray.tmax) 上走候选枚举（TRACE_QUERY_LOCAL，共用 trace_query 唯一查询语句），
+    // 不沿 tmin 步进、不依赖平移起点舍入、无步数预算截断，经 local_record 同距去重与蓄水池抽样与软件 BVH 逐项一致
+    local_query_obj = object;
+    local_query_max = max_hits;
+    local_query_res = r;
+    _ = trace_query(ray.P, ray.D, ray.tmin, ray.tmax, 0xffu, false, TRACE_QUERY_LOCAL);
+    return local_query_res;
 }
 const NO_INST: u32 = 0xffffffffu;
 

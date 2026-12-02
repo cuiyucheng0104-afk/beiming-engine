@@ -11,7 +11,7 @@
 // Cycles 里灯的参数放在 KernelLight（kernel/types.h:1492-1527）里，这里一律改成显式参数：co（灯心）、axis_u、len_u、
 // axis_v、len_v、dir（灯面法向，灯朝这一侧发光）、invarea（面积的倒数，大于 0 表示矩形）。不定义灯的内存布局。
 // Cycles 的 LightSample（kernel/light/common.h:17-31）只取这条路会写的字段作返回值。
-// 用到 util.wgsl 的 safe_asinf、copysignf、safe_divide、len_ccl、normalize_ccl、safe_sqrtf、make_orthonormals、vector_angle、
+// 用到 util.wgsl 的 safe_asinf、atan2_pos、copysignf、safe_divide、len_ccl、normalize_ccl、safe_sqrtf、make_orthonormals、vector_angle、
 // ray_quad_intersect、ray_triangle_intersect_self、ray_offset 与 microfacet.wgsl 的 sqr、M_1_PI_F、sample_uniform_disk。
 
 // area.h:19-102 的两个输出：立体角测度的概率密度；sample_coord 为真时是灯上的采样点，否则原样是传入的 light_p
@@ -84,6 +84,13 @@ fn area_light_rect_sample(P: vec3f, light_p: vec3f, axis_u: vec3f, len_u: f32, a
   let nz2 = nz * nz;
   if (S < 1e-5 || min(min(nz2.x, nz2.y), min(nz2.z, nz2.w)) > 0.99999) {
     // 立体角太小、float32 算不准，或者掠射（#98930），退回平面采样的概率密度；阈值 1e-5 是 Cycles 实测定的（area.h:89-97）
+    // 同步按 2 的整数次幂共同尺度归一（同 rect_solid_angle_pdf_S），防止大尺度远场（如宽高 2^44、距离 512 倍宽）下三次量溢出成 +Inf
+    let scale = max(max(abs(dir.x), max(abs(dir.y), abs(dir.z))), max(abs(z0), max(len_u, len_v)));
+    if (scale > 0.0 && bitcast<u32>(scale) < 0x7f800000u) {
+      let neg_e = -clamp(i32((bitcast<u32>(scale) >> 23u) & 0xffu) - 127, -126, 126);
+      let t = len_ccl(ldexp(dir, vec3<i32>(neg_e)));
+      return RectSample(safe_divide(-t * t * t, ldexp(z0, neg_e) * ldexp(len_u, neg_e) * ldexp(len_v, neg_e)), out_p);
+    }
     let t = len_ccl(dir);
     return RectSample(safe_divide(-t * t * t, (z0 * len_u * len_v)), out_p);
   }
@@ -104,10 +111,16 @@ fn area_light_rect_sample(P: vec3f, light_p: vec3f, axis_u: vec3f, len_u: f32, a
 const RECT_VOS_MIN_S: f32 = 5e-5;
 fn rect_solid_angle_pdf_S(S: f32, x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, len_u: f32, len_v: f32) -> f32 {
   if (S < RECT_VOS_MIN_S) { return S; }
-  let a = vec3f(x0, y0, z0);
-  let b = vec3f(x1, y0, z0);
-  let c = vec3f(x1, y1, z0);
-  let d = vec3f(x0, y1, z0);
+  // 立体角与尺度无关：先用 ldexp 按四角坐标与边长最大值的 2 的整数次幂归一（只改指数不改尾数，常规尺度下零舍入变化，
+  // 且不会被驱动的快数学乘法结合律反推回未缩放的乘积，避免大尺度如 2^44 溢出成 +Inf 或极小尺度如 2^-44 下溢成 0）
+  let scale = max(max(max(abs(x0), abs(x1)), max(abs(y0), abs(y1))), max(abs(z0), max(len_u, len_v)));
+  if (!(scale > 0.0) || bitcast<u32>(scale) >= 0x7f800000u) { return S; }
+  let neg_e = -clamp(i32((bitcast<u32>(scale) >> 23u) & 0xffu) - 127, -126, 126);
+  let neg_e3 = vec3<i32>(neg_e);
+  let a = ldexp(vec3f(x0, y0, z0), neg_e3);
+  let b = ldexp(vec3f(x1, y0, z0), neg_e3);
+  let c = ldexp(vec3f(x1, y1, z0), neg_e3);
+  let d = ldexp(vec3f(x0, y1, z0), neg_e3);
   let ab = dot(a, b);
   let ac = dot(a, c);
   let bc = dot(b, c);
@@ -118,13 +131,14 @@ fn rect_solid_angle_pdf_S(S: f32, x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, l
   let rb = len_ccl(b);
   let rc = len_ccl(c);
   let rd = len_ccl(d);
-  let n = abs(z0) * len_u * len_v;
+  let n = ldexp(abs(z0), neg_e) * ldexp(len_u, neg_e) * ldexp(len_v, neg_e);
   let m1 = ra * rb * rc + ab * rc + ac * rb + bc * ra;
   let m2 = ra * rc * rd + ac * rd + ad * rc + cd * ra;
   // 上面的点积判断成立时这一句恒真（m1、m2 是正数之和：长度为正，点积都大于 0），现在不会走到；留着防以后改了点积判断
   // （放宽到允许钝角时，近场大立体角的分母就是几项相消出来的，会出 0 或负数）
   if (!(m1 > 0.0 && m2 > 0.0)) { return S; }
-  return 2.0 * (atan2(n, m1) + atan2(n, m2));
+  // 用 util.wgsl 的 atan2_pos，不用内建 atan2：内建在部分驱动上有约 −2e-5 的同号偏差（见 util.wgsl）
+  return 2.0 * (atan2_pos(n, m1) + atan2_pos(n, m2));
 }
 
 // area.h:249-326 与 328-372 的输出，即 LightSample 里这条路会写的字段。ok 为假时其余字段为 0

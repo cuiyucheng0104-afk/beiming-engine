@@ -234,7 +234,7 @@ fn sun_disks(d: vec3<f32>, pdf: f32) {
         let li = light_at(i);
         if ((li.cy.w & SHADER_USE_MIS) == 0u || !light_linked(li, receiver)) { continue; }
         let one_minus_cosangle = bitcast<f32>(li.cy.y);
-        let angle = 2.0 * asin(sqrt(0.5 * one_minus_cosangle));
+        let angle = 2.0 * safe_asinf(sqrt(0.5 * one_minus_cosangle));
         let e = sun_light_eval_from_intersection(li.dir.xyz, angle, bitcast<f32>(li.cy.x), M_1_2PI_F / one_minus_cosangle, d);
         if (e.eval_fac == 0.0) { continue; }
         let c = li.color.rgb * e.eval_fac;

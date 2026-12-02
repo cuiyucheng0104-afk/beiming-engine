@@ -67,73 +67,103 @@
 @if(hwrt) fn trace_opaque(o: vec3<f32>, d: vec3<f32>, tmax_in: f32, mask: u32, any: bool) -> Hit {
     return trace_opaque_from(o, d, 0.0, tmax_in, mask, any);
 }
-// 北冥：同 trace_opaque，从起始距离 `tmin_in` 查起（`intersect.wgsl` 硬件求交的 `trace_local` 从固定起点按距离步进时传上一个
-// 命中之后的下一个 f32）。查询语句仍只有 trace_query 里那一处。
-@if(hwrt) fn trace_opaque_from(o: vec3<f32>, d: vec3<f32>, tmin_in: f32, tmax_in: f32, mask: u32, any: bool) -> Hit {
-    if (trace_self.x == TRACE_SELF_NONE.x) { return trace_query(o, d, tmin_in, tmax_in, mask, any); }
-    var lo = tmin_in;
-    var hi = tmax_in;
-    var ts = 0.0;
-    var before = false;
-    for (var k = 0u; k < 3u; k++) {
-        let h = trace_query(o, d, lo, hi, mask, any);
-        let own = h.tri != 0xffffffffu && hit_self(h.tri, h.inst);
-        if (h.tri != 0xffffffffu && !own) { return h; }
-        if (k == 0u) {
-            if (!own) { break; }
-            ts = h.t;
-            // any: the stretch before the own triangle
-            if (any && ts > 0.0) {
-                before = true;
-                hi = bitcast<f32>(bitcast<u32>(ts) - 1u);
-                continue;
-            }
-        } else if (!before) {
-            break;
-        }
-        // the stretch after the own triangle
-        before = false;
-        // 北冥：起点至少是最小的规格化数（位 0x00800000）：自己的图元在距离 0 上时，往上一位是非规格化数，硬件会把它冲回 0，
-        // 又打到自己。自己的图元正好在终点上时起点越过了终点，没有后一段（区间反着交给查询是未定义的）
-        lo = bitcast<f32>(max(bitcast<u32>(ts) + 1u, 0x00800000u));
-        hi = tmax_in;
-        if (lo > hi) { break; }
-    }
-    return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST);
+@if(hwrt) const TRACE_QUERY_OPAQUE: u32 = 0u;
+@if(hwrt) const TRACE_QUERY_SKIP_SELF: u32 = 1u;
+@if(hwrt) const TRACE_QUERY_LOCAL: u32 = 2u;
+
+@if(hwrt) var<private> local_query_obj: u32 = 0xffffffffu;
+@if(hwrt) var<private> local_query_max: u32 = 0u;
+@if(hwrt) var<private> local_query_res: LocalIntersection;
+
+// 北冥：下一个严格大于 t 的规格化正 f32。先将 -0.0 或负数统一为 +0.0，避免 bitcast<u32>(-0.0) + 1u 落成负次正规数；
+// 下界至少是最小规格化正数（0x00800000），避免非规格化数被硬件冲回 0；上界封到 +Inf（0x7f800000），由调用处区间检查拦住
+@if(hwrt) fn next_f32_pos(t: f32) -> f32 {
+    let x = select(t, 0.0, t <= 0.0);
+    return bitcast<f32>(max(min(bitcast<u32>(x) + 1u, 0x7f800000u), 0x00800000u));
 }
 
-// One ray query from `tmin` to `tmax_in` (trace_opaque).
-@if(hwrt) fn trace_query(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax_in: f32, mask: u32, any: bool) -> Hit {
+// 北冥：同 trace_opaque，从起始距离 `tmin_in` 查起（查询语句仍只有 trace_query 里那一处）。
+// 仅在自身命中恰在 t = 0 且最小规格化步进 `lo = 2^-126` 使 `o + d * lo == o`（起点未动，平移起点后端不可能向前越过任何薄挡板）
+// 时先走不透明快路径；一旦 `ts > 0`、`o + d * lo != o`、快路径仍命中自身或 `lo > tmax_in`，立即退回原射线区间 `[t0, tmax_in]`
+// 上的候选过滤查询（RAY_FLAG_FORCE_NO_OPAQUE），按 `(tri, inst)` 精确跳过自身图元，不留任何前越过窗口。
+@if(hwrt) fn trace_opaque_from(o: vec3<f32>, d: vec3<f32>, tmin_in: f32, tmax_in: f32, mask: u32, any: bool) -> Hit {
+    let t0 = select(tmin_in, 0.0, tmin_in == 0.0);
+    if (!(t0 >= 0.0 && t0 <= tmax_in)) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST); }
+    let h0 = trace_query(o, d, t0, tmax_in, mask, any, TRACE_QUERY_OPAQUE);
+    if (trace_self.x == TRACE_SELF_NONE.x || h0.tri == 0xffffffffu || !hit_self(h0.tri, h0.inst)) { return h0; }
+    let ts = h0.t;
+    if (ts == 0.0) {
+        let lo = next_f32_pos(0.0);
+        if (lo <= tmax_in && all(o + d * lo == o)) {
+            let ha = trace_query(o, d, lo, tmax_in, mask, any, TRACE_QUERY_OPAQUE);
+            if (ha.tri == 0xffffffffu || !hit_self(ha.tri, ha.inst)) { return ha; }
+        }
+    }
+    return trace_query(o, d, t0, tmax_in, mask, any, TRACE_QUERY_SKIP_SELF);
+}
+
+// One ray query from `tmin` to `tmax_in` (`trace_opaque_from` 与 `trace_local` 共用，全内核仍只有这一处 rayQueryInitialize).
+@if(hwrt) fn trace_query(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax_in: f32, mask: u32, any: bool, mode: u32) -> Hit {
     @if(strict) if (ray_bad(o, d, tmax_in)) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST); }
+    let t0 = select(tmin, 0.0, tmin == 0.0);
+    if (!(t0 >= 0.0 && t0 <= tmax_in)) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST); }
     var rq: ray_query;
-    let flags = select(RAY_FLAG_FORCE_OPAQUE, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, any);
-    rayQueryInitialize(&rq, acc, RayDesc(flags, mask, tmin, tmax_in, o, d));
+    let opaque = mode == TRACE_QUERY_OPAQUE;
+    let flags = select(RAY_FLAG_FORCE_NO_OPAQUE, RAY_FLAG_FORCE_OPAQUE, opaque) | select(0u, RAY_FLAG_TERMINATE_ON_FIRST_HIT, any);
+    rayQueryInitialize(&rq, acc, RayDesc(flags, mask, t0, tmax_in, o, d));
     var pg = GOut(-1.0, vec3<f32>(0.0, 1.0, 0.0), 0u, vec2<f32>(0.0));
     var pprim = 0u;
-    if (!has(F_PROC)) {
+    if (opaque && !has(F_PROC)) {
         rayQueryProceed(&rq);
     } else {
         // Procedural boxes come up as candidates although the query forces opacity (that applies to triangles; checked
-        // on Metal: one AABB candidate loop is deterministic run to run, unlike cutout-triangle candidates). Each one's
-        // geometry function answers up to the closest hit so far; the last hit generated is the committed one unless a
-        // triangle committed after it.
+        // on Metal: one AABB candidate loop is deterministic run to run, unlike cutout-triangle candidates).
+        // Non-opaque triangle candidate filtering runs only in the fallback modes (TRACE_QUERY_SKIP_SELF / TRACE_QUERY_LOCAL).
         while (rayQueryProceed(&rq)) {
             let c = rayQueryGetCandidateIntersection(&rq);
-            if (c.kind != RAY_QUERY_INTERSECTION_AABB) { continue; }
+            if (!opaque && c.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
+                let ti = hit_tri(c.instance_custom_data, c.geometry_index, c.primitive_index);
+                let inst = hit_inst(c.instance_custom_data);
+                if (mode == TRACE_QUERY_SKIP_SELF) {
+                    if (!hit_self(ti, inst)) {
+                        rayQueryConfirmIntersection(&rq);
+                        if (any) { rayQueryTerminate(&rq); }
+                    }
+                } else if (!hit_self(ti, inst) && c.t > t0 && c.t < tmax_in && hit_object(Hit(c.t, ti, 0.0, 0.0, inst)) == local_query_obj) {
+                    if (local_query_max == 0u) {
+                        local_query_res.num_hits = 1u;
+                        rayQueryTerminate(&rq);
+                    } else {
+                        var lh = LocalHit();
+                        lh.t = c.t;
+                        lh.tri = ti;
+                        lh.u = c.barycentrics.x;
+                        lh.v = c.barycentrics.y;
+                        lh.inst = inst;
+                        var lres = local_query_res;
+                        local_record(&lres, lh, local_query_max);
+                        local_query_res = lres;
+                    }
+                }
+                continue;
+            }
+            if (!has(F_PROC) || mode == TRACE_QUERY_LOCAL || c.kind != RAY_QUERY_INTERSECTION_AABB) { continue; }
             let cur = rayQueryGetCommittedIntersection(&rq);
             let tmax = select(tmax_in, cur.t, cur.kind != RAY_QUERY_INTERSECTION_NONE);
-            // 北冥：下界是这次查询的起始距离 tmin，不是 0：起始距离之前的候选 proc_box 就拒掉（返回 -1），不拿去生成命中
+            // 北冥：下界是这次查询的起始距离 t0，不是 0：起始距离之前的候选 proc_box 就拒掉（返回 -1），不拿去生成命中
             // （那是区间外的距离），也不覆写前面已经记下的 pg、pprim
-            let g = proc_box(c.instance_custom_data, c.primitive_index, c.world_to_object * vec4<f32>(o, 1.0), c.world_to_object * vec4<f32>(d, 0.0), tmin, tmax);
+            let g = proc_box(c.instance_custom_data, c.primitive_index, c.world_to_object * vec4<f32>(o, 1.0), c.world_to_object * vec4<f32>(d, 0.0), t0, tmax);
             // (naga: the hit distance as its own value, not `g.t`, which it scopes wrongly for the ray-query statement.)
             let gt = g.t;
             if (gt >= 0.0) {
                 pg = g;
                 pprim = c.primitive_index;
                 rayQueryGenerateIntersection(&rq, gt);
+                if (any) { rayQueryTerminate(&rq); }
             }
         }
     }
+    if (mode == TRACE_QUERY_LOCAL) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST); }
     let it = rayQueryGetCommittedIntersection(&rq);
     if (it.kind == RAY_QUERY_INTERSECTION_NONE) {
         return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST);

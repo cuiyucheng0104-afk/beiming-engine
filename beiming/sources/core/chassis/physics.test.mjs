@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { PRESETS, ensureUpstream } from './build.mjs';
 import { render, renderer } from './glow.mjs';
 import { measure } from './physics.mjs';
-import { symmetricPack, writePack } from './scenepack.mjs';
+import { IDENTITY, symmetricPack, translate, writePack } from './scenepack.mjs';
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-physics-'));
 process.on('exit', () => fs.rmSync(TMP, { recursive: true, force: true }));
@@ -270,3 +270,327 @@ for (const sw of [false, true]) {
     for (const g of [a, b]) for (let c = 0; c < 3; c++) assert.ok(near(g.rebuilt[c], g.color[c], 1e-4 * g.color[c]), `重组 ${g.rebuilt[c]}，颜色 ${g.color[c]}`);
   });
 }
+
+// 硬件求交跳过自身图元（trace_opaque_from 的任意命中与最近命中分支）：
+// 1) 标准遮挡与无挡板正对照：移除挡板必须照亮（正对照），放上不透明挡板后软件与默认求交都全黑；
+// 2) 远原点薄挡板与薄墙反例（o = (1024, 0, 1)，薄层厚 2^-13）：
+//    - 镜面最近命中：z=1 镜面朝 +z 反射进 z=1+2^-13 黑墙（背后白天空），无墙正对照接近 1，有墙必须全黑（修前几何步长会越过薄墙漏出白天空）；
+//    - 阴影遮挡：同一网格与独立网格两种放置的薄不透明挡板在 z=1+2^-13 全挡住平行光，无挡板正对照必须照亮，有挡板必须全黑。
+function probeGpuInfo(bin) {
+  const env = { ...process.env };
+  delete env.THREERT_HWRT;
+  const r = spawnSync(bin, ['info'], { encoding: 'utf8', env });
+  return r.status === 0 ? JSON.parse(r.stdout.trim()) : null;
+}
+
+function renderPassStats(t, bin, spec, name, { width = 32, height = 32, spp = 32, seed = 1, sw = false } = {}) {
+  const dir = path.join(TMP, name);
+  fs.mkdirSync(dir, { recursive: true });
+  writePack(path.join(dir, 'pack'), spec);
+  const env = { ...process.env, THREERT_SEED: String(seed) };
+  delete env.THREERT_HWRT;
+  if (sw) env.THREERT_HWRT = '0';
+  const r = spawnSync(bin, ['render-pack', path.join(dir, 'pack'), '--frame', '0', '-o', path.join(dir, 'o.png'), '--spp', String(spp), '--width', String(width), '--height', String(height), '--no-denoise', '--passes', dir, '--presets', PRESETS], { encoding: 'utf8', env });
+  if (r.status !== 0) {
+    if (process.env.BEIMING_CHASSIS_E2E !== '1') { t.skip(`渲不出来（多半是没有显卡）：${r.stderr.trim().split('\n').at(-1)}`); return null; }
+    assert.fail(r.stderr);
+  }
+  const read = f => { const b = fs.readFileSync(path.join(dir, f)); return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4); };
+  const stats = JSON.parse(r.stdout.trim());
+  return { stats, color: read('color.f32'), normal: read('denoiseNormal.f32'), width, height };
+}
+
+function rgbStats(color, expectedPixels) {
+  assert.equal(color.length, expectedPixels * 4, `color 缓冲长度 ${color.length} 应为 ${expectedPixels * 4}`);
+  const sum = [0, 0, 0], max = [0, 0, 0];
+  for (let i = 0; i < color.length; i += 4) {
+    for (let c = 0; c < 4; c++) assert.ok(Number.isFinite(color[i + c]), `像素 ${i / 4} 分量 ${c} 非有限：${color[i + c]}`);
+    for (let c = 0; c < 3; c++) {
+      sum[c] += color[i + c];
+      if (color[i + c] > max[c]) max[c] = color[i + c];
+    }
+  }
+  return { mean: sum.map(v => v / expectedPixels), max };
+}
+
+function assertHwrtMode(stats, sw, label) {
+  assert.equal(stats.hwrt, !sw, `${label}：期望 hwrt=${!sw}，实际为 ${stats.hwrt}`);
+}
+
+for (const sw of [false, true]) {
+  test(`不透明挡板完全遮挡面光时，阴影射线跳过自身图元后不漏光（含无挡板正对照，${sw ? '软件' : '硬件'}求交）`, { timeout: 300_000 }, (t) => {
+    const bin = renderer(t);
+    if (!bin) return;
+    const gpuInfo = probeGpuInfo(bin);
+    if (!sw && !gpuInfo?.hwrt) { t.skip('当前设备不支持硬件光追，跳过硬件求交专项'); return; }
+    const quad = (name, z, half) => ({
+      name,
+      positions: [-half, -half, z, half, -half, z, half, half, z, -half, half, z],
+      normals: Array(4).fill([0, 0, 1]).flat(),
+      indices: [0, 1, 2, 0, 2, 3],
+    });
+    const makeSpec = (withBlocker) => {
+      const meshes = withBlocker ? [quad('recv', 0, 4), quad('blocker', 1, 5)] : [quad('recv', 0, 4)];
+      const rows = withBlocker ? [[0, 0, 1, 0], [1, 1, 2, 0]] : [[0, 0, 1, 0]];
+      const mats = withBlocker
+        ? [{ name: 'recv', closure: 'surface', params: { baseColor: [0.8, 0.8, 0.8], metallic: 0, roughness: 1 } }, { name: 'blocker', closure: 'surface', params: { baseColor: [0, 0, 0], metallic: 0, roughness: 1 } }]
+        : [{ name: 'recv', closure: 'surface', params: { baseColor: [0.8, 0.8, 0.8], metallic: 0, roughness: 1 } }];
+      return {
+        manifest: {
+          format: 'scene-pack/0.1', id: 'pack:chassis-shadow-block@1', units: { meter: 1, up: 'Y', hand: 'right' },
+          geometry: { file: 'geometry.glb', meshes: meshes.map(m => ({ name: m.name, tris: 2, attrs: ['position', 'cornerNormal'] })) },
+          instances: { file: 'instances.u32', shape: [rows.length, 4], names: meshes.map(m => m.name), class: rows.map(() => 'part') },
+          materials: mats,
+          lights: [{ name: 'key', type: 'area-rect', size: [1, 1], watts: 200, color: [1, 1, 1], visibleToCamera: false }],
+          world: { color: [0, 0, 0], visibleToCamera: true },
+          camera: { type: 'persp', near: 0.05, far: 50 },
+          frames: {
+            count: 1,
+            instances: { file: 'frames/instances.f32', shape: [1, rows.length, 16], fields: ['mat16'] },
+            camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+            lights: { file: 'frames/lights.f32', shape: [1, 1, 16], fields: ['mat16'] },
+          },
+          source: { exporter: 'chassis/physics@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+        },
+        meshes,
+        rows,
+        tables: { instances: withBlocker ? [...IDENTITY, ...IDENTITY] : [...IDENTITY], camera: [...translate(0, 0, 0.5), 0.6], lights: translate(0, 0, 2) },
+      };
+    };
+    const open = renderPassStats(t, bin, makeSpec(false), `shadow-open-${sw}`, { width: 32, height: 32, spp: 32, sw });
+    if (!open) return;
+    const blocked = renderPassStats(t, bin, makeSpec(true), `shadow-block-${sw}`, { width: 32, height: 32, spp: 64, sw });
+    assertHwrtMode(open.stats, sw, 'shadow-open');
+    assertHwrtMode(blocked.stats, sw, 'shadow-block');
+    const os = rgbStats(open.color, 32 * 32);
+    const bs = rgbStats(blocked.color, 32 * 32);
+    t.diagnostic(`hwrt=${blocked.stats.hwrt}，无挡板正对照均值 ${os.mean[0].toFixed(4)}，有挡板最大 ${bs.max[0].toExponential(3)}`);
+    assert.ok(os.mean[0] > 0.5, `无挡板正对照应明亮（实得 ${os.mean[0]}），否则遮挡测试无效`);
+    for (let c = 0; c < 3; c++) assert.equal(bs.max[c], 0, `遮挡后第 ${c} 分量漏光：max=${bs.max[c]}`);
+  });
+}
+
+for (const sw of [false, true]) {
+  test(`远原点薄挡板与薄墙反例（o=(1024,0,1)，厚 2^-13）：跳过自身图元不越过薄层（${sw ? '软件' : '硬件'}求交）`, { timeout: 300_000 }, (t) => {
+    const bin = renderer(t);
+    if (!bin) return;
+    const gpuInfo = probeGpuInfo(bin);
+    if (!sw && !gpuInfo?.hwrt) { t.skip('当前设备不支持硬件光追，跳过硬件求交专项'); return; }
+    const gap = 2 ** -13;
+    const quad = (name, half, z, n) => ({
+      name,
+      positions: [-half, -half, z, half, -half, z, half, half, z, -half, half, z],
+      normals: Array(4).fill(n).flat(),
+      indices: [0, 1, 2, 0, 2, 3],
+    });
+    const buildPack = (id, meshes, rows, instances, materials, lights, world) => ({
+      manifest: {
+        format: 'scene-pack/0.1', id, units: { meter: 1, up: 'Y', hand: 'right' },
+        geometry: { file: 'geometry.glb', meshes: meshes.map(m => ({ name: m.name, tris: m.indices.length / 3, attrs: ['position', 'cornerNormal'] })) },
+        instances: { file: 'instances.u32', shape: [rows.length, 4], names: meshes.map(m => m.name), class: rows.map(() => 'part') },
+        materials,
+        lights,
+        world: { color: world, visibleToCamera: true },
+        camera: { type: 'persp', near: 1e-6, far: 100 },
+        frames: {
+          count: 1,
+          instances: { file: 'frames/instances.f32', shape: [1, rows.length, 16], fields: ['mat16'] },
+          camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+          lights: { file: 'frames/lights.f32', shape: [1, lights.length, 16], fields: ['mat16'] },
+        },
+        source: { exporter: 'chassis/physics@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+      },
+      meshes,
+      rows,
+      tables: { instances, camera: [...translate(1024, 0, 1 + 2 ** -14), 0.3], lights: lights.flatMap(() => IDENTITY) },
+    });
+
+    // 1) 最近命中薄墙：z=1 镜面朝 +z 反射进 z=1+2^-13 黑墙，背后是白色天空 [1,1,1]
+    const mirrorPack = (withWall) => buildPack(
+      'pack:chassis-thin-mirror@1',
+      withWall ? [quad('mirror', 4, 0, [0, 0, 1]), quad('wall', 4, gap, [0, 0, -1])] : [quad('mirror', 4, 0, [0, 0, 1])],
+      withWall ? [[0, 0, 1, 0], [1, 1, 2, 0]] : [[0, 0, 1, 0]],
+      withWall ? [...translate(1024, 0, 1), ...translate(1024, 0, 1)] : [...translate(1024, 0, 1)],
+      withWall
+        ? [{ name: 'mirror', closure: 'surface', params: { baseColor: [1, 1, 1], metallic: 1, roughness: 0 } }, { name: 'wall', closure: 'surface', params: { baseColor: [0, 0, 0], metallic: 0, roughness: 1 } }]
+        : [{ name: 'mirror', closure: 'surface', params: { baseColor: [1, 1, 1], metallic: 1, roughness: 0 } }],
+      [],
+      [1, 1, 1],
+    );
+    const mirOpen = renderPassStats(t, bin, mirrorPack(false), `thin-mir-open-${sw}`, { width: 16, height: 16, spp: 16, sw });
+    if (!mirOpen) return;
+    const mirWall = renderPassStats(t, bin, mirrorPack(true), `thin-mir-wall-${sw}`, { width: 16, height: 16, spp: 16, sw });
+    assertHwrtMode(mirOpen.stats, sw, 'thin-mir-open');
+    assertHwrtMode(mirWall.stats, sw, 'thin-mir-wall');
+    const mo = rgbStats(mirOpen.color, 16 * 16), mw = rgbStats(mirWall.color, 16 * 16);
+    assert.ok(mo.mean[0] > 0.9, `薄墙正对照（无墙）镜面应看到白天空（实得 ${mo.mean[0]}）`);
+    for (let c = 0; c < 3; c++) assert.equal(mw.max[c], 0, `最近命中跳过薄黑墙漏出白天空：分量 ${c} max=${mw.max[c]}`);
+
+    // 2) 阴影薄挡板：同一网格（同 BVH 叶内接收面在前、薄挡板在后）挡住朝 +z 的平行光
+    const combinedShadowMesh = {
+      name: 'recv_and_blk',
+      positions: [
+        -4, -4, 0, 4, -4, 0, 4, 4, 0, -4, 4, 0,
+        -5, -5, gap, 5, -5, gap, 5, 5, gap, -5, 5, gap,
+      ],
+      normals: Array(8).fill([0, 0, 1]).flat(),
+      indices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+    };
+    const sun = [{ name: 'sun', type: 'sun', irradiance: 4, dir: [0, 0, 1], color: [1, 1, 1], visibleToCamera: false }];
+    const recvMat = [{ name: 'recv', closure: 'surface', params: { baseColor: [0.8, 0.8, 0.8], metallic: 0, roughness: 1 } }];
+    const shOpen = renderPassStats(t, bin, buildPack('pack:chassis-thin-sh-open@1', [quad('recv', 4, 0, [0, 0, 1])], [[0, 0, 1, 0]], translate(1024, 0, 1), recvMat, sun, [0, 0, 0]), `thin-sh-open-${sw}`, { width: 16, height: 16, spp: 16, sw });
+    const shBlk = renderPassStats(t, bin, buildPack('pack:chassis-thin-sh-blk@1', [combinedShadowMesh], [[0, 0, 1, 0]], translate(1024, 0, 1), recvMat, sun, [0, 0, 0]), `thin-sh-blk-${sw}`, { width: 16, height: 16, spp: 32, sw });
+    assertHwrtMode(shOpen.stats, sw, 'thin-sh-open');
+    assertHwrtMode(shBlk.stats, sw, 'thin-sh-blk');
+    const so = rgbStats(shOpen.color, 16 * 16), sb = rgbStats(shBlk.color, 16 * 16);
+    t.diagnostic(`hwrt=${mirWall.stats.hwrt}，薄墙镜面 无墙=${mo.mean[0].toFixed(4)} / 有墙max=${mw.max[0].toExponential(2)}；薄阴影 无挡=${so.mean[0].toFixed(4)} / 有挡max=${sb.max[0].toExponential(2)}`);
+    assert.ok(so.mean[0] > 0.5, `薄阴影正对照（无挡板）应明亮（实得 ${so.mean[0]}）`);
+    for (let c = 0; c < 3; c++) assert.equal(sb.max[c], 0, `阴影射线越过薄挡板漏光：分量 ${c} max=${sb.max[c]}`);
+  });
+}
+
+// 硬件求交的局部多命中（intersect.wgsl 的 trace_local）：比较硬件与软件降噪法线，强制核对 hw.stats.hwrt === true、
+// sw.stats.hwrt === false、缓冲长度、有限性、逐像素前景掩码一致与有效比较像素数
+function assertBevelHwMatchesSw(t, bin, spec, tag, { width, height, spp, minCompared, maxFgDiff = 0, maxOver05 = 0, maxMeanDiff = null }) {
+  const hw = renderPassStats(t, bin, spec, `${tag}-hw`, { width, height, spp, sw: false });
+  if (!hw) return;
+  const sw = renderPassStats(t, bin, spec, `${tag}-sw`, { width, height, spp, sw: true });
+  assertHwrtMode(hw.stats, false, `${tag}-hw`);
+  assertHwrtMode(sw.stats, true, `${tag}-sw`);
+  const nPixels = width * height;
+  assert.equal(hw.normal.length, nPixels * 3, `${tag} 硬件法线缓冲长度 ${hw.normal.length} 应为 ${nPixels * 3}`);
+  assert.equal(sw.normal.length, nPixels * 3, `${tag} 软件法线缓冲长度 ${sw.normal.length} 应为 ${nPixels * 3}`);
+  let fgHw = 0, fgSw = 0, maskMismatch = 0, compared = 0, over = 0, maxDeg = 0;
+  const meanHw = [0, 0, 0], meanSw = [0, 0, 0];
+  for (let i = 0; i < nPixels; i++) {
+    const [ax, ay, az] = [hw.normal[3 * i], hw.normal[3 * i + 1], hw.normal[3 * i + 2]];
+    const [bx, by, bz] = [sw.normal[3 * i], sw.normal[3 * i + 1], sw.normal[3 * i + 2]];
+    assert.ok([ax, ay, az, bx, by, bz].every(Number.isFinite), `${tag} 像素 ${i} 出现非有限法线`);
+    const la = Math.hypot(ax, ay, az), lb = Math.hypot(bx, by, bz);
+    const inHw = la >= 0.1, inSw = lb >= 0.1;
+    if (inHw) fgHw++;
+    if (inSw) fgSw++;
+    if (inHw !== inSw) maskMismatch++;
+    if (!inHw || !inSw) continue;
+    compared++;
+    meanHw[0] += ax; meanHw[1] += ay; meanHw[2] += az;
+    meanSw[0] += bx; meanSw[1] += by; meanSw[2] += bz;
+    const deg = Math.acos(Math.min(1, Math.max(-1, (ax * bx + ay * by + az * bz) / (la * lb)))) * 180 / Math.PI;
+    if (deg > 0.5) over++;
+    if (deg > maxDeg) maxDeg = deg;
+  }
+  const meanDiff = Math.max(...[0, 1, 2].map(c => Math.abs(meanHw[c] - meanSw[c]) / Math.max(compared, 1)));
+  t.diagnostic(`${tag}（adapter=${hw.stats.adapter}，hwrt=${hw.stats.hwrt}）：前景 hw=${fgHw} / sw=${fgSw}（逐像素掩码差 ${maskMismatch}），比较像素 ${compared}，超过 0.5° 的像素 ${over}，最大夹角 ${maxDeg.toFixed(4)}°，均值最大分量差 ${meanDiff.toFixed(5)}`);
+  assert.ok(maskMismatch <= maxFgDiff, `${tag} 逐像素前景掩码不一致：${maskMismatch} 像素（hw=${fgHw}，sw=${fgSw}，上限 ${maxFgDiff}）`);
+  assert.ok(compared >= minCompared, `${tag} 有效比较像素数 ${compared} 低于下限 ${minCompared}`);
+  assert.ok(over <= maxOver05, `${tag} 硬件与软件求交倒角法线不一致：${over} 个像素超过 0.5°（上限 ${maxOver05}，最大 ${maxDeg.toFixed(3)}°）`);
+  if (maxMeanDiff !== null) assert.ok(meanDiff <= maxMeanDiff, `${tag} 硬件与软件法线均值差 ${meanDiff.toFixed(5)} 超过 ${maxMeanDiff}`);
+}
+
+// 1) 离原点较远（x = 10）的折角倒角；2) 远原点薄层双面倒角（(1024,0,1)，层距 2^-13）；
+// 3) 沿主移动轴大坐标倾斜薄层双面倒角（(0,0,1024)，层距 2^-13）；
+// 4) 大坐标 2 ULP（u = 2^-16，o ≈ (1024,0,0), d = (-1,0,0), t1 = 128+5u, t2 = 128+7u）及 4 ULP 双面倒角回归
+test('硬件求交的局部多命中（倒角）在离原点较远与薄层双面下与软件求交法线一致', { timeout: 300_000 }, (t) => {
+  const bin = renderer(t);
+  if (!bin) return;
+  const gpuInfo = probeGpuInfo(bin);
+  if (!gpuInfo?.hwrt) { t.skip('当前设备不支持硬件光追，跳过硬件局部多命中专项'); return; }
+  const h = 0.5;
+  const bent = {
+    name: 'bent',
+    positions: [0, -h, 0, h, -h, 0, h, h, 0, 0, h, 0, 0, -h, h, 0, -h, 0, 0, h, 0, 0, h, h],
+    normals: [...Array(4).fill([0, 0, 1]).flat(), ...Array(4).fill([1, 0, 0]).flat()],
+    indices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+  };
+  const s = Math.SQRT1_2;
+  const makeBevelPack = (id, mesh, radius, samples, instMat, camMat, lightMat, far = 50) => ({
+    manifest: {
+      format: 'scene-pack/0.1', id, units: { meter: 1, up: 'Y', hand: 'right' },
+      geometry: { file: 'geometry.glb', meshes: [{ name: mesh.name, tris: mesh.indices.length / 3, attrs: ['position', 'cornerNormal'] }] },
+      instances: { file: 'instances.u32', shape: [1, 4], names: [mesh.name], class: ['part'] },
+      materials: [{
+        name: 'mat', closure: 'surface', params: { baseColor: [0.5, 0.5, 0.5], metallic: 0, roughness: 0.5 },
+        pattern: [{ node: 'bevel', radius, samples, out: 'normal' }],
+      }],
+      lights: [{ name: 'key', type: 'point', watts: 100, color: [1, 1, 1], visibleToCamera: false }],
+      world: { color: [0.2, 0.2, 0.2], visibleToCamera: true },
+      camera: { type: 'persp', near: 0.05, far },
+      frames: {
+        count: 1,
+        instances: { file: 'frames/instances.f32', shape: [1, 1, 16], fields: ['mat16'] },
+        camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+        lights: { file: 'frames/lights.f32', shape: [1, 1, 16], fields: ['mat16'] },
+      },
+      source: { exporter: 'chassis/physics@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+    },
+    meshes: [mesh],
+    rows: [[0, 0, 1, 0]],
+    tables: { instances: instMat, camera: camMat, lights: lightMat },
+  });
+
+  // 1) x = 10 折角倒角
+  assertBevelHwMatchesSw(
+    t, bin,
+    makeBevelPack('pack:chassis-bevel-far@1', bent, 0.08, 4, translate(10, 0, 0), [s, 0, -s, 0, 0, 1, 0, 0, s, 0, s, 0, 10.8, 0, 0.8, 1, 0.6], translate(11, 1, 1)),
+    'bevel-far',
+    { width: 64, height: 64, spp: 4, minCompared: 500, maxFgDiff: 4 },
+  );
+
+  // 2) (1024, 0, 1) 薄层双面倒角（两片间距 2^-13，法线正交 [0,0,1] 与 [1,0,0]）
+  const g13 = 2 ** -13;
+  const thinLayers = {
+    name: 'thin_layers',
+    positions: [-2, -2, 0, 2, -2, 0, 2, 2, 0, -2, 2, 0, -2, -2, -g13, 2, -2, -g13, 2, 2, -g13, -2, 2, -g13],
+    normals: [...Array(4).fill([0, 0, 1]).flat(), ...Array(4).fill([1, 0, 0]).flat()],
+    indices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+  };
+  assertBevelHwMatchesSw(
+    t, bin,
+    makeBevelPack('pack:chassis-bevel-thin@1', thinLayers, 0.25, 8, translate(1024, 0, 1), [...translate(1024, 0, 2), 0.6], translate(1024, 1, 3)),
+    'bevel-thin-x1024',
+    { width: 32, height: 32, spp: 8, minCompared: 1024, maxFgDiff: 0 },
+  );
+
+  // 3) (0, 0, 1024) 沿主移动轴大坐标的倾斜薄层双面倒角（层距 2^-13 = 1 ULP(1024)，斜面扫过全部亚 ULP 舍入边界）
+  const dz = 2 ** -9;
+  const tiltedLayers = {
+    name: 'tilted_layers',
+    positions: [-2, -2, -dz, 2, -2, dz, 2, 2, dz, -2, 2, -dz, -2, -2, -dz - g13, 2, -2, dz - g13, 2, 2, dz - g13, -2, 2, -dz - g13],
+    normals: [...Array(4).fill([0, 0, 1]).flat(), ...Array(4).fill([1, 0, 0]).flat()],
+    indices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+  };
+  assertBevelHwMatchesSw(
+    t, bin,
+    makeBevelPack('pack:chassis-bevel-tilted@1', tiltedLayers, 0.25, 8, translate(0, 0, 1024), [...translate(0, 0, 1025), 0.6], translate(0, 1, 1026)),
+    'bevel-tilted-z1024',
+    { width: 32, height: 32, spp: 8, minCompared: 1024, maxFgDiff: 0 },
+  );
+
+  // 4) 大坐标沿 -X 方向 4 ULP 与恰好 2 ULP（u = 2^-16，o ≈ 1024，t1 ≈ 128+5u，t2 ≈ 128+7u）薄层双面倒角
+  //    修前 2u 容差放行平移越界，2u 场景 894–1024/1024 像素超 0.5°、均值偏移 0.02–0.06；改直接原射线枚举后 4u 逐像素 0 超差，
+  //    2u（仅半个 ULP(896) 坐标步长）整幅法线均值与软件求交差 < 0.005（精确单射线 2u 命中由 gpu.rs hwrt_exact_2u 测试零误差锁定）
+  const u16 = 2 ** -16;
+  const xH = 896 + 396 * u16, xL = 896 - 804 * u16;
+  const camNegX = [0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 900, 0.5, 0, 1, 0.6];
+  const make2uTriMesh = (name, gapShift) => ({
+    name,
+    positions: [
+      xH, -200, -400, xH, -200, 800, xL, 400, -400,
+      xH, -200 - gapShift, -400, xH, -200 - gapShift, 800, xL, 400 - gapShift, -400,
+    ],
+    normals: [...Array(3).fill([1, 0, 0]).flat(), ...Array(3).fill([0, 1, 0]).flat()],
+    indices: [0, 1, 2, 3, 4, 5],
+  });
+  assertBevelHwMatchesSw(
+    t, bin,
+    makeBevelPack('pack:chassis-bevel-4u-x1024@1', make2uTriMesh('tri_4u', 2), 140, 16, IDENTITY, camNegX, translate(920, 1, 0), 1000),
+    'bevel-4u-x1024',
+    { width: 32, height: 32, spp: 8, minCompared: 1024, maxFgDiff: 0, maxOver05: 0, maxMeanDiff: 1e-4 },
+  );
+  assertBevelHwMatchesSw(
+    t, bin,
+    makeBevelPack('pack:chassis-bevel-2u-x1024@1', make2uTriMesh('tri_2u', 1), 140, 16, IDENTITY, camNegX, translate(920, 1, 0), 1000),
+    'bevel-2u-x1024',
+    { width: 32, height: 32, spp: 8, minCompared: 1024, maxFgDiff: 0, maxOver05: 100, maxMeanDiff: 5e-3 },
+  );
+});
