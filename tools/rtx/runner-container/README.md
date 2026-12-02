@@ -53,5 +53,6 @@ bash tools/rtx/runner-container/run.sh stop
 ## 升级、切换与回滚要点
 
 1. **停机切换**：切换前通过 `gh api repos/<owner>/<repo>/actions/runners` 确认当前运行器 `busy=false` 且无正在执行的 `conformance-5090` 作业；停用旧宿主机 systemd 服务并保留原目录作为回滚备份，再执行步骤 3–4 注册并启动容器化运行器。
-2. **版本升级**：因已启用 `--disableupdate`，升级运行器或基础依赖时请先更新 `Dockerfile` 的版本与校验值，执行 `run.sh build` 与 `run.sh verify`，在确认无在跑作业后执行 `run.sh start` 优雅停机并切换至新镜像（复用原有 `--state-dir` 无需重新注册）。
-3. **回滚**：执行 `run.sh stop` 停止容器，重新启用旧宿主机 systemd 服务即可恢复。
+2. **重新注册前必须先停旧容器**：对已有 `--state-dir` 执行重新注册（包括从早期未启用 `--disableupdate` 的旧状态切换为禁用自动更新）前，**必须先执行 `run.sh stop` 停止正在使用该状态目录的容器**，否则可能与运行中实例冲突。`run.sh register` 会在调用 Docker 前校验无运行中容器挂载同一状态目录，容器入口亦通过 `.runner.lock`（`flock` 独占锁）双层拦截并发写凭据。
+3. **版本升级**：因已启用 `--disableupdate`，升级运行器或基础依赖时请先更新 `Dockerfile` 的版本与校验值，执行 `run.sh build` 与 `run.sh verify`，在确认无在跑作业后执行 `run.sh start` 优雅停机并切换至新镜像（复用原有 `--state-dir` 无需重新注册）。
+4. **回滚**：执行 `run.sh stop` 停止容器，重新启用旧宿主机 systemd 服务即可恢复。

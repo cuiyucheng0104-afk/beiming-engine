@@ -35,6 +35,7 @@ Commands:
   register --url <repo-url> [--name <name>] [--labels <labels>]
                          Register the runner into --state-dir via a no-echo PTY prompt (token read from stdin)
                          with --disableupdate enabled for immutable container operation.
+                         Stop any running container sharing --state-dir before re-registering.
   start                  Start the persistent containerized runner (--restart=unless-stopped).
   stop                   Gracefully stop and remove the runner container (preserves state/work dirs).
   status                 Print container status and security settings.
@@ -46,14 +47,14 @@ require_opt_val() {
   local opt="$1"
   local count="$2"
   local val="${3:-}"
-  if [ "$count" -lt 2 ] || [ -z "$val" ]; then
-    echo "ERROR: option ${opt} requires a non-empty value." >&2
+  if [ "$count" -lt 2 ] || [ -z "$val" ] || [[ "$val" == -* ]]; then
+    echo "ERROR: option ${opt} requires a non-empty value not starting with '-'." >&2
     exit 2
   fi
 }
 
 validate_common() {
-  if [[ ! "${image_name}" =~ ^[A-Za-z0-9._:/@-]+$ ]]; then
+  if [[ ! "${image_name}" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]]; then
     echo "ERROR: invalid --image value: ${image_name}" >&2
     exit 2
   fi
@@ -68,10 +69,20 @@ validate_common() {
 }
 
 require_image_present() {
-  if ! docker image inspect "${image_name}" >/dev/null 2>&1; then
+  local err rc
+  set +e
+  err="$(docker image inspect -- "${image_name}" 2>&1 >/dev/null)"
+  rc=$?
+  set -e
+  if [ "${rc}" -eq 0 ]; then
+    return 0
+  fi
+  if printf '%s' "${err}" | grep -qiE 'no such (image|object)'; then
     echo "ERROR: Docker image not found: ${image_name}. Run 'run.sh build' first." >&2
     exit 2
   fi
+  echo "ERROR: docker image inspect failed (exit ${rc}): ${err}" >&2
+  exit 1
 }
 
 ensure_abs_dir() {
@@ -99,7 +110,50 @@ require_existing_abs_dir() {
 }
 
 container_exists() {
-  docker container inspect "${container_name}" >/dev/null 2>&1
+  local err rc
+  set +e
+  err="$(docker container inspect -- "${container_name}" 2>&1 >/dev/null)"
+  rc=$?
+  set -e
+  if [ "${rc}" -eq 0 ]; then
+    return 0
+  fi
+  if printf '%s' "${err}" | grep -qiE 'no such (container|object)'; then
+    return 1
+  fi
+  echo "ERROR: docker container inspect failed (exit ${rc}): ${err}" >&2
+  exit 1
+}
+
+check_state_dir_not_in_use() {
+  local target_state="$1"
+  if container_exists; then
+    local running
+    running="$(docker container inspect --format '{{.State.Running}}' -- "${container_name}")"
+    if [ "${running}" = "true" ]; then
+      echo "ERROR: container '${container_name}' is currently running; run 'run.sh stop' before re-registering." >&2
+      exit 1
+    fi
+  fi
+  local running_ids cid mounts src cname
+  running_ids="$(docker ps -q)"
+  if [ -n "${running_ids}" ]; then
+    while IFS= read -r cid; do
+      [ -n "${cid}" ] || continue
+      mounts="$(docker container inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' -- "${cid}")"
+      while IFS= read -r src; do
+        [ -n "${src}" ] || continue
+        if [ -d "${src}" ] && [ -x "${src}" ]; then
+          src="$(cd "${src}" 2>/dev/null && pwd -P || printf '%s' "${src}")"
+        fi
+        if [ "${src}" = "${target_state}" ]; then
+          cname="$(docker container inspect --format '{{.Name}}' -- "${cid}")"
+          echo "ERROR: state directory '${target_state}' is currently mounted by running container '${cname#/}' (${cid}); run 'run.sh stop' first." >&2
+          exit 1
+        fi
+      done <<< "${mounts}"
+    done <<< "${running_ids}"
+  fi
 }
 
 stop_and_remove_existing_container() {
@@ -107,11 +161,11 @@ stop_and_remove_existing_container() {
     return 0
   fi
   local running
-  running="$(docker container inspect --format '{{.State.Running}}' "${container_name}")"
+  running="$(docker container inspect --format '{{.State.Running}}' -- "${container_name}")"
   if [ "${running}" = "true" ]; then
-    docker stop --time 30 "${container_name}" >/dev/null
+    docker stop --time 30 -- "${container_name}" >/dev/null
   fi
-  docker rm "${container_name}" >/dev/null
+  docker rm -- "${container_name}" >/dev/null
 }
 
 parse_common_flags() {
@@ -151,7 +205,7 @@ cmd_build() {
     -t "${image_name}" \
     "${SCRIPT_DIR}"
   echo "Built image: ${image_name}"
-  docker image inspect --format 'Image ID: {{.Id}}' "${image_name}"
+  docker image inspect --format 'Image ID: {{.Id}}' -- "${image_name}"
 }
 
 cmd_verify() {
@@ -172,7 +226,7 @@ cmd_verify() {
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     --shm-size="${shm_size}" \
-    "${image_name}" \
+    -- "${image_name}" \
     bash -euo pipefail -c '
       echo "--- identity & security ---"
       id
@@ -191,14 +245,14 @@ cmd_verify() {
   docker run --rm --gpus all \
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
-    "${image_name}" \
+    -- "${image_name}" \
     --check-no-blender
 
-  echo "=== [3/5] PTY secret hygiene & --disableupdate self-test ==="
+  echo "=== [3/5] PTY secret hygiene, --disableupdate, and state lock self-test ==="
   docker run --rm -i --gpus all \
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
-    "${image_name}" \
+    -- "${image_name}" \
     bash -euo pipefail -s <<'VERIFY_PTY'
 tmp="$(mktemp -d)"
 trap 'rm -rf "${tmp}"' EXIT
@@ -249,7 +303,24 @@ test "$(cat "${mock_home}/captured.token")" = "${secret}"
 test "$(stat -c %a "${mock_state}")" = "700"
 test "$(stat -c %a "${mock_state}/.credentials")" = "600"
 test "$(stat -c %a "${mock_state}/.credentials_rsaparams")" = "600"
-echo "pty_token_hygiene_and_disableupdate=ok"
+# Verify flock rejects concurrent registration when state dir is locked
+(
+  exec 8>"${mock_state}/.runner.lock"
+  flock -n 8
+  set +e
+  lock_out="$(printf "%s\n" "${secret}" | /usr/local/bin/runner-entrypoint.sh --register \
+    --runner-home "${mock_home}" \
+    --state-dir "${mock_state}" \
+    --work-dir "${mock_work}" \
+    --url "https://github.com/example/repo" \
+    --name "mock-runner" \
+    --labels "self-hosted,linux,x64,rtx5090" 2>&1)"
+  lock_rc=$?
+  set -e
+  test "${lock_rc}" -ne 0
+  printf "%s" "${lock_out}" | grep -qi "locked"
+)
+echo "pty_token_hygiene_disableupdate_and_lock=ok"
 VERIFY_PTY
 
   echo "=== [4/5] Isolation test (--network=none + read-only mount) ==="
@@ -262,7 +333,7 @@ VERIFY_PTY
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     -v "${ro_dir}:/mnt/ro:ro" \
-    "${image_name}" \
+    -- "${image_name}" \
     bash -euo pipefail -c '
       test "$(cat /mnt/ro/probe.txt)" = "readonly-probe"
       if touch /mnt/ro/should-fail 2>/dev/null; then
@@ -287,7 +358,7 @@ VERIFY_PTY
       --shm-size="${shm_size}" \
       -v "${abs_repo}:/workspace:ro" \
       -w /workspace \
-      "${image_name}" \
+      -- "${image_name}" \
       bash -euo pipefail -c '
         node --input-type=module -e "const { browserOk } = await import(\"./tests/ci/browser.mjs\"); if (!browserOk) process.exit(3); console.log(\"browserOk=true\");"
         node tools/rtx/gpucheck.mjs --backends vulkan --angle vulkan --bench-frames 5 --json
@@ -310,6 +381,7 @@ cmd_register() {
       --state-dir) require_opt_val "$1" "$#" "${2:-}"; state_dir="$2"; shift 2 ;;
       --work-dir) require_opt_val "$1" "$#" "${2:-}"; work_dir="$2"; shift 2 ;;
       --image) require_opt_val "$1" "$#" "${2:-}"; image_name="$2"; shift 2 ;;
+      --container) require_opt_val "$1" "$#" "${2:-}"; container_name="$2"; shift 2 ;;
       *) echo "Unknown option for register: $1" >&2; exit 2 ;;
     esac
   done
@@ -322,13 +394,14 @@ cmd_register() {
 
   local abs_state abs_work
   abs_state="$(ensure_abs_dir "${state_dir}" 700)"
+  check_state_dir_not_in_use "${abs_state}"
   abs_work="$(ensure_abs_dir "${work_dir}")"
   docker run --rm -i --gpus all \
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     -v "${abs_state}:/runner-state" \
     -v "${abs_work}:/runner-work" \
-    "${image_name}" \
+    -- "${image_name}" \
     --register \
     --url "${repo_url}" \
     --name "${name}" \
@@ -359,7 +432,8 @@ cmd_start() {
 
   stop_and_remove_existing_container
 
-  docker run -d \
+  local cid running
+  cid="$(docker run -d \
     --name "${container_name}" \
     --hostname "${container_name}" \
     --restart=unless-stopped \
@@ -372,8 +446,18 @@ cmd_start() {
     -e "RUNNER_TOOL_CACHE=/opt/hostedtoolcache" \
     -v "${abs_state}:/runner-state" \
     -v "${abs_work}:/runner-work" \
-    "${image_name}"
-  echo "Started container: ${container_name}"
+    -- "${image_name}")"
+  if [[ ! "${cid}" =~ ^[0-9a-f]{12,64}$ ]]; then
+    echo "ERROR: docker run did not return a valid container ID: ${cid}" >&2
+    exit 1
+  fi
+  running="$(docker container inspect --format '{{.State.Running}}' -- "${cid}")"
+  if [ "${running}" != "true" ]; then
+    echo "ERROR: container ${container_name} (${cid}) is not running (State.Running=${running})." >&2
+    docker logs --tail 30 -- "${cid}" >&2 || true
+    exit 1
+  fi
+  echo "Started container: ${container_name} (${cid})"
 }
 
 cmd_stop() {
@@ -402,13 +486,13 @@ cmd_status() {
   validate_common
   docker ps -a --filter "name=^/${container_name}$"
   if container_exists; then
-    docker inspect --format 'Image={{.Config.Image}} Privileged={{.HostConfig.Privileged}} SecurityOpt={{.HostConfig.SecurityOpt}} CapDrop={{.HostConfig.CapDrop}} Restart={{.HostConfig.RestartPolicy.Name}} ShmSize={{.HostConfig.ShmSize}}' "${container_name}"
+    docker container inspect --format 'Image={{.Config.Image}} Privileged={{.HostConfig.Privileged}} SecurityOpt={{.HostConfig.SecurityOpt}} CapDrop={{.HostConfig.CapDrop}} Restart={{.HostConfig.RestartPolicy.Name}} ShmSize={{.HostConfig.ShmSize}}' -- "${container_name}"
   fi
 }
 
 cmd_logs() {
   validate_common
-  docker logs "$@" "${container_name}"
+  docker logs "$@" -- "${container_name}"
 }
 
 parse_common_flags "$@"

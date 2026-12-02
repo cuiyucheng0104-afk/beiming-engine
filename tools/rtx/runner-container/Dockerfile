@@ -110,7 +110,13 @@ RUN bash -euo pipefail -c ' \
       echo "ERROR: blender executable found in PATH: $resolved" >&2; exit 3; \
     fi; \
   done; \
+  set +e; \
   out="$(find / -xdev -maxdepth 4 \( -name "blender" -o -name "blender-launcher" -o -name "blender-softwaregl" \) \( -type f -o -type l \))"; \
+  find_rc=$?; \
+  set -e; \
+  if [ "$find_rc" -ne 0 ]; then \
+    echo "ERROR: failed scanning image filesystem for blender (exit ${find_rc})" >&2; exit 3; \
+  fi; \
   while IFS= read -r p; do \
     if [ -n "$p" ] && [ -f "$p" ] && [ -x "$p" ]; then \
       echo "ERROR: blender executable found in image: $p" >&2; exit 3; \

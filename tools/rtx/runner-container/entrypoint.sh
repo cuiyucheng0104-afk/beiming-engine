@@ -16,9 +16,23 @@ require_opt_val() {
   local opt="$1"
   local count="$2"
   local val="${3:-}"
-  if [ "$count" -lt 2 ] || [ -z "$val" ]; then
-    echo "ERROR: option ${opt} requires a non-empty value." >&2
+  if [ "$count" -lt 2 ] || [ -z "$val" ] || [[ "$val" == -* ]]; then
+    echo "ERROR: option ${opt} requires a non-empty value not starting with '-'." >&2
     exit 2
+  fi
+}
+
+acquire_state_lock() {
+  local old_umask
+  old_umask="$(umask)"
+  umask 077
+  mkdir -p "${STATE_DIR}"
+  chmod 700 "${STATE_DIR}"
+  exec 9>"${STATE_DIR}/.runner.lock"
+  umask "${old_umask}"
+  if ! flock -n 9; then
+    echo "ERROR: state directory ${STATE_DIR} is currently locked by another running container or process; run 'run.sh stop' first." >&2
+    exit 1
   fi
 }
 
@@ -298,14 +312,10 @@ register_runner() {
     exit 2
   fi
 
-  (
-    umask 077
-    mkdir -p "${STATE_DIR}"
-    chmod 700 "${STATE_DIR}"
-  )
+  acquire_state_lock
   mkdir -p "${WORK_DIR}"
 
-  run_config_with_pty "${repo_url}" "${name}" "${labels}" "${WORK_DIR}"
+  run_config_with_pty "${repo_url}" "${name}" "${labels}" "${WORK_DIR}" 9>&-
   write_runner_env
   save_state
   echo "Runner registered cleanly: name=${name} labels=${labels} disableupdate=true"
@@ -330,6 +340,7 @@ if [ "$#" -gt 0 ]; then
 fi
 
 check_no_blender
+acquire_state_lock
 
 if [ ! -f "${STATE_DIR}/.runner" ] || [ ! -f "${STATE_DIR}/.credentials" ]; then
   echo "ERROR: runner state not found in ${STATE_DIR}. Run registration first." >&2
@@ -352,7 +363,7 @@ on_signal() {
 }
 trap on_signal TERM INT
 
-./bin/Runner.Listener run &
+./bin/Runner.Listener run 9>&- &
 child_pid=$!
 set +e
 wait "${child_pid}"
