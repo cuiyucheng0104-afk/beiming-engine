@@ -8,6 +8,7 @@
 //   git diff -z --name-only --no-renames <base>...<head> | node tests/ci/ci-filter.mjs --null >> "$GITHUB_OUTPUT"
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT_PURE_DOCS = new Set([
@@ -58,14 +59,15 @@ const SITE_STATIC_SAFE_EXT_RE =
 const DOC_OR_META_SAFE_EXT_RE =
   /\.(?:md|txt|json|ya?ml|svg|png|jpe?g|webp|gif|pdf)$/i;
 
-// Windows 保留设备名（不区分大小写，取首 '.' 前词干）与非法路径字符/段末空格或点
-const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+// Windows / Git for Windows 保留设备名（不区分大小写，取首 '.' 前词干；含 CONIN$/CONOUT$、COM0/LPT0 与上标数字 ¹²³）与非法路径字符/段末空格或点
+const WINDOWS_RESERVED_NAME_RE =
+  /^(?:CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3])$/i;
 const WINDOWS_INVALID_CHAR_RE = /[<>:"|?*]/;
 const WINDOWS_TRAILING_SPACE_OR_DOT_RE = /[ .]$/;
 
-// 任意目录下均不得跳过 Windows CI 的构建、依赖与换行配置文件名（大小写不敏感）
+// 任意目录下均不得跳过 CI 的构建、依赖与换行配置文件名（大小写不敏感）
 const BUILD_OR_DEP_BASENAME_RE =
-  /^(?:package(?:-lock)?\.json|cargo\.(?:toml|lock)|pyproject\.toml|requirements[^/]*\.txt|dockerfile(?:\.[^/]+)?|\.gitattributes)$/i;
+  /^(?:package(?:-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.ya?ml|yarn\.lock|tsconfig[^/]*\.json|jsconfig[^/]*\.json|cargo\.(?:toml|lock)|pyproject\.toml|requirements[^/]*\.txt|cmake(?:user)?presets\.json|cmakelists\.txt|dockerfile(?:\.[^/]+)?|\.gitattributes)$/i;
 
 export function hasWindowsIncompatibleSegment(segs) {
   for (const seg of segs) {
@@ -80,7 +82,7 @@ export function hasWindowsIncompatibleSegment(segs) {
   return false;
 }
 
-function normalizeRepoPath(raw, { gitNull = false } = {}) {
+function cleanPosixPath(raw, { gitNull = false } = {}) {
   if (typeof raw !== 'string' || !raw.length) return null;
   if (/[\0\r\n]/.test(raw)) return null;
   if (gitNull && raw.includes('\\')) return null;
@@ -88,8 +90,88 @@ function normalizeRepoPath(raw, { gitNull = false } = {}) {
   if (!p || p.startsWith('/') || p.endsWith('/') || p.includes('//')) return null;
   const segs = p.split('/');
   if (segs.some(s => !s || s === '.' || s === '..')) return null;
-  if (hasWindowsIncompatibleSegment(segs)) return null;
-  return p;
+  return { p, segs };
+}
+
+function normalizeRepoPath(raw, { gitNull = false } = {}) {
+  const parsed = cleanPosixPath(raw, { gitNull });
+  if (!parsed) return null;
+  if (hasWindowsIncompatibleSegment(parsed.segs)) return null;
+  return parsed.p;
+}
+
+export function findCaseCollisions(changedPaths, treePaths = null, { gitNull = false } = {}) {
+  const filesByLower = new Map();
+  const dirsByLower = new Map();
+  const addToIndex = (raw, opts) => {
+    const parsed = cleanPosixPath(raw, opts);
+    if (!parsed) return null;
+    const { p, segs } = parsed;
+    const lp = p.toLowerCase();
+    if (!filesByLower.has(lp)) filesByLower.set(lp, new Set());
+    filesByLower.get(lp).add(p);
+    for (let i = 1; i < segs.length; i++) {
+      const dir = segs.slice(0, i).join('/');
+      const ld = dir.toLowerCase();
+      if (!dirsByLower.has(ld)) dirsByLower.set(ld, new Set());
+      dirsByLower.get(ld).add(dir);
+    }
+    return parsed;
+  };
+
+  if (Array.isArray(treePaths)) {
+    for (const raw of treePaths) addToIndex(raw, { gitNull });
+  }
+  const parsedChanged = [];
+  for (const raw of changedPaths) {
+    const parsed = cleanPosixPath(raw, { gitNull });
+    if (parsed) parsedChanged.push({ raw, ...parsed });
+  }
+  if (!Array.isArray(treePaths)) {
+    for (const item of parsedChanged) addToIndex(item.p, { gitNull: true });
+  }
+
+  const collisions = [];
+  const seen = new Set();
+  const record = (changed, detail) => {
+    const key = `${changed}\0${detail}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    collisions.push({ path: changed, detail });
+  };
+
+  for (const { raw, p, segs } of parsedChanged) {
+    const lp = p.toLowerCase();
+    const sameFiles = filesByLower.get(lp);
+    if (sameFiles) {
+      for (const other of sameFiles) {
+        if (other !== p) record(raw, `${p} 与 ${other} 大小写折叠后重名`);
+      }
+    }
+    const sameDirs = dirsByLower.get(lp);
+    if (sameDirs) {
+      for (const dir of sameDirs) {
+        record(raw, `文件 ${p} 与目录 ${dir}/ 大小写折叠冲突`);
+      }
+    }
+    for (let i = 1; i < segs.length; i++) {
+      const dir = segs.slice(0, i).join('/');
+      const ld = dir.toLowerCase();
+      const hitFiles = filesByLower.get(ld);
+      if (hitFiles) {
+        for (const f of hitFiles) {
+          record(raw, `父目录 ${dir}/ 与文件 ${f} 大小写折叠冲突`);
+        }
+      }
+      const hitDirs = dirsByLower.get(ld);
+      if (hitDirs) {
+        for (const otherDir of hitDirs) {
+          if (otherDir !== dir) record(raw, `父目录 ${dir}/ 与目录 ${otherDir}/ 大小写不一致`);
+        }
+      }
+    }
+  }
+  return collisions;
 }
 
 export function isPureDocOrSitePath(raw, { gitNull = false } = {}) {
@@ -138,7 +220,7 @@ export function isWindowsSkippablePath(raw, { gitNull = false } = {}) {
   return false;
 }
 
-export function classifyCiPaths(paths, { gitNull = false } = {}) {
+export function classifyCiPaths(paths, { gitNull = false, treePaths = null, treeError = false } = {}) {
   const cleaned = [];
   for (const raw of paths) {
     const s = String(raw);
@@ -152,21 +234,51 @@ export function classifyCiPaths(paths, { gitNull = false } = {}) {
       run_windows: true,
       blocking: [],
       windows_blocking: [],
+      case_collisions: [],
       total: 0,
     };
   }
-  const blocking = cleaned.filter(p => !isPureDocOrSitePath(p, { gitNull }));
-  const windowsBlocking = cleaned.filter(p => !isWindowsSkippablePath(p, { gitNull }));
-  const docsOnly = blocking.length === 0;
-  const runWindows = windowsBlocking.length > 0;
+  if (treeError) {
+    return {
+      docs_or_site_only: false,
+      run_render: true,
+      run_windows: true,
+      blocking: [...cleaned],
+      windows_blocking: [...cleaned],
+      case_collisions: [],
+      tree_error: true,
+      total: cleaned.length,
+    };
+  }
+  const caseCollisions = findCaseCollisions(cleaned, treePaths, { gitNull });
+  const collisionPaths = new Set(caseCollisions.map(c => c.path));
+  const blocking = cleaned.filter(p => collisionPaths.has(p) || !isPureDocOrSitePath(p, { gitNull }));
+  const windowsBlocking = cleaned.filter(p => collisionPaths.has(p) || !isWindowsSkippablePath(p, { gitNull }));
+  const docsOnly = blocking.length === 0 && caseCollisions.length === 0;
+  const runWindows = windowsBlocking.length > 0 || caseCollisions.length > 0;
   return {
     docs_or_site_only: docsOnly,
     run_render: !docsOnly,
     run_windows: runWindows,
     blocking,
     windows_blocking: windowsBlocking,
+    case_collisions: caseCollisions,
     total: cleaned.length,
   };
+}
+
+function loadGitTreePaths(treeRef) {
+  if (!treeRef || treeRef.startsWith('-')) return { ok: false, error: `非法 --tree-ref 参数：${treeRef}` };
+  const res = spawnSync('git', ['ls-tree', '-r', '-z', '--name-only', treeRef], {
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (res.error || res.status !== 0) {
+    return { ok: false, error: (res.stderr || res.error?.message || `git ls-tree 退出 ${res.status}`).trim() };
+  }
+  const paths = res.stdout.split('\0').filter(Boolean);
+  if (!paths.length) return { ok: false, error: `git ls-tree ${treeRef} 返回空树` };
+  return { ok: true, paths };
 }
 
 function isEntry() {
@@ -177,13 +289,29 @@ function isEntry() {
 }
 
 if (isEntry()) {
-  const gitNull = process.argv.includes('--null');
+  const args = process.argv.slice(2);
+  const gitNull = args.includes('--null');
+  let treePaths = null;
+  let treeError = false;
+  let treeErrMsg = '';
+  const treeIdx = args.indexOf('--tree-ref');
+  if (treeIdx !== -1) {
+    const ref = args[treeIdx + 1] ?? '';
+    const loaded = loadGitTreePaths(ref);
+    if (loaded.ok) treePaths = loaded.paths;
+    else { treeError = true; treeErrMsg = loaded.error; }
+  }
   const raw = fs.readFileSync(0, 'utf8');
   const items = gitNull ? raw.split('\0') : raw.split(/\r?\n/);
-  const r = classifyCiPaths(items, { gitNull });
+  const r = classifyCiPaths(items, { gitNull, treePaths, treeError });
   if (!r.total) {
     process.stderr.write('未收到变更路径（fail-closed）：执行全套 CI（含 Windows 矩阵）\n');
+  } else if (treeError) {
+    process.stderr.write(`无法读取目标树清单（fail-closed，${treeErrMsg}）：执行全套 CI（含 Windows 矩阵）\n`);
   } else {
+    for (const c of r.case_collisions.slice(0, 20)) {
+      process.stderr.write(`检测到大小写不敏感路径冲突（强制全量 CI）：${c.detail}\n`);
+    }
     if (r.docs_or_site_only) {
       process.stderr.write(`纯文档/作品站 PR（共 ${r.total} 个路径）：跳过 unit-node24 / render / env-smoke-matrix，保留 check 与 unit\n`);
     } else {

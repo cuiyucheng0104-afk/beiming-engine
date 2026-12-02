@@ -101,7 +101,7 @@ jobs:
             echo "run_windows=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null >> "$GITHUB_OUTPUT"
+          git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null --tree-ref HEAD >> "$GITHUB_OUTPUT"
 
   unit:
     name: unit (Node ${{ matrix.node }})

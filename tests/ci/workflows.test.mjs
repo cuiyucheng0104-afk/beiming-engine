@@ -147,7 +147,7 @@ test('ci.yml：十个 job 都在（含路径过滤 filter、轻量纯单测 unit
   assert.match(jobs.filter, /HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
   assert.match(jobs.filter, /set -euo pipefail/);
   assert.match(jobs.filter, /echo "run_windows=true" >> "\$GITHUB_OUTPUT"/);
-  assert.match(jobs.filter, /git diff -z --name-only --no-renames "\$BASE_SHA\.\.\.\$HEAD_SHA" \| node tests\/ci\/ci-filter\.mjs --null >> "\$GITHUB_OUTPUT"/);
+  assert.match(jobs.filter, /git diff -z --name-only --no-renames "\$BASE_SHA\.\.\.\$HEAD_SHA" \| node tests\/ci\/ci-filter\.mjs --null --tree-ref HEAD >> "\$GITHUB_OUTPUT"/);
   assert.match(text, /\n {6}from_call:\n(?: {8}.*\n)*? {8}type: boolean\n(?: {8}.*\n)*? {8}default: true\n/, 'ci.yml 的 workflow_call 要有布尔哨兵 from_call，默认 true');
   for (const k of ['unit-node24', 'render', 'env-smoke-matrix']) {
     assert.match(jobs[k], /needs: filter\b/, `${k} 要依赖 filter`);
