@@ -17,6 +17,8 @@
 //   probeNvencAsync(bin) / resolveEncodeAsync(options)   Fast 的异步探测与解析；并发探测共用 Promise，可与宿主初始化、作品加载重叠
 //   resolveEncoder(requested = 'auto', { width, height, probe, mode }) → { encoder, reason }
 //     兼容旧调用：默认 mode=pro，所以 auto 不再选 NVENC
+//   selectStitchableH264Level({ width, height, fps, level }) → string
+//     按 ITU-T H.264 Table A-1（含 ref=4 DPB）选择最低合规 Level（4.1 起）或校验显式指定的 level；超限或非法抛 usage.bad-value。
 //   encoderArgs({ width, height, fps, out, crf, preset, encoder, cq, pixFmt, gop, timescale, stitchable, level, nvencLossless }) → string[]
 //     gop / timescale 给切片分发统一关键帧间隔与 MP4 视频轨时间基。
 //     stitchable 锁定 x264 High 的封闭 GOP 参数，缺省时间基 12288。nvencLossless 选 NVENC 无损档。
@@ -47,7 +49,19 @@ export const NVENC_MAXRATE = '240M';
 export const NVENC_BUFSIZE = '240M';
 export const H264_BT709_METADATA_BSF = 'h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0';
 export const STITCHABLE_TIMESCALE = 12288;
-const STITCHABLE_X264_PARAMS = 'ref=4:bframes=3:b-pyramid=strict:open-gop=0:sps-id=0:stitchable=1:aud=1:repeat-headers=1:sar=1/1:colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off';
+const STITCHABLE_REF_FRAMES = 4;
+const STITCHABLE_X264_PARAMS = `ref=${STITCHABLE_REF_FRAMES}:bframes=3:b-pyramid=strict:open-gop=0:sps-id=0:stitchable=1:aud=1:repeat-headers=1:sar=1/1:colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off`;
+// ITU-T H.264 Table A-1：从 4.1 起选，保持 1080p24/30 → 4.1、4K24/30 → 5.1，同时校验 MaxFS / MaxMBPS 与 ref=4 对应 MaxDpbMbs。
+const STITCHABLE_H264_LEVELS = [
+  { level: '4.1', maxFS: 8192, maxMBPS: 245760, maxDpbMbs: 32768 },
+  { level: '4.2', maxFS: 8704, maxMBPS: 522240, maxDpbMbs: 34816 },
+  { level: '5.0', maxFS: 22080, maxMBPS: 589824, maxDpbMbs: 110400 },
+  { level: '5.1', maxFS: 36864, maxMBPS: 983040, maxDpbMbs: 184320 },
+  { level: '5.2', maxFS: 36864, maxMBPS: 2073600, maxDpbMbs: 184320 },
+  { level: '6.0', maxFS: 139264, maxMBPS: 4177920, maxDpbMbs: 696320 },
+  { level: '6.1', maxFS: 139264, maxMBPS: 8355840, maxDpbMbs: 696320 },
+  { level: '6.2', maxFS: 139264, maxMBPS: 16711680, maxDpbMbs: 696320 },
+];
 const YUV_SETPARAMS = 'setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709';
 
 const NVENC_PROBE_ARGS = [
@@ -164,6 +178,47 @@ export function nvencLosslessArgs({ preset = 'p5' } = {}) {
   return ['-c:v', 'h264_nvenc', '-preset', preset, '-tune', 'lossless', '-rc', 'constqp', '-qp', '0'];
 }
 
+/** 按 ITU-T H.264 Table A-1（含 ref=4 DPB）为 stitchable x264 选出最低合规 Level，或校验显式指定的 level。 */
+export function selectStitchableH264Level({ width, height, fps, level = null } = {}) {
+  for (const [name, value] of [['width', width], ['height', height], ['fps', fps]]) {
+    if (!(typeof value === 'number' && Number.isFinite(value) && value > 0)) {
+      throw new CliError('usage.bad-value', `--${name} 要是有限正数，收到「${value}」`, {
+        hint: '请给出正数画幅与帧率（如 1920×1080 @ 24fps）',
+      });
+    }
+  }
+  let explicit = null;
+  if (level != null) {
+    const requested = String(level);
+    explicit = STITCHABLE_H264_LEVELS.find(entry => entry.level === requested);
+    if (!explicit) {
+      throw new CliError('usage.bad-value', `--level 只能是 ${STITCHABLE_H264_LEVELS.map(entry => entry.level).join('、')}，收到「${level}」`, {
+        hint: '省略 --level 会按画幅与帧率自动选择合规的 H.264 Level',
+      });
+    }
+  }
+  const frameMbs = Math.ceil(width / 16) * Math.ceil(height / 16);
+  const mbps = frameMbs * fps;
+  const dpbMbs = frameMbs * STITCHABLE_REF_FRAMES;
+  const fits = entry => frameMbs <= entry.maxFS && mbps <= entry.maxMBPS && dpbMbs <= entry.maxDpbMbs;
+  const required = STITCHABLE_H264_LEVELS.find(fits);
+  if (!required) {
+    const max = STITCHABLE_H264_LEVELS.at(-1);
+    throw new CliError('usage.bad-value', `${width}×${height}@${fps}fps 超出 H.264 Level ${max.level} 上限（需 ${frameMbs} MB/帧、${mbps} MB/s、DPB ${dpbMbs} MB；上限 ${max.maxFS} / ${max.maxMBPS} / ${max.maxDpbMbs}）`, {
+      hint: '请降低分辨率或帧率以符合 H.264 Level 6.2（含 ref=4 DPB）上限',
+    });
+  }
+  if (explicit) {
+    if (!fits(explicit)) {
+      throw new CliError('usage.bad-value', `指定的 H.264 Level ${explicit.level} 不足以承载 ${width}×${height}@${fps}fps（需 ${frameMbs} MB/帧、${mbps} MB/s、DPB ${dpbMbs} MB；上限 ${explicit.maxFS} / ${explicit.maxMBPS} / ${explicit.maxDpbMbs}）`, {
+        hint: `改用不低于 ${required.level} 的 --level，或省略 --level 由编码器自动选择`,
+      });
+    }
+    return explicit.level;
+  }
+  return required.level;
+}
+
 // nvenc（Fast / 显式 --encoder nvenc）：恒定质量（-rc vbr -cq N -b:v 0），preset p5。
 //   cq 默认 MASTER_CQ=7（三部作品画质均不低于 x264 crf14；纯随机噪声在 cq 6 时 NVENC 出过解码报错的码流，真实画面没出现，见 7.18–7.19）。
 //   必须显式给 -maxrate：不给时 NVENC 按分辨率自动选 Level（1080p24 是 4.0），再按这个 Level 的最大码率封顶（约 25 Mbps），
@@ -183,8 +238,8 @@ export function encoderArgs({ width, height, fps, out, crf = 14, preset = 'mediu
     : [...x264Args({ crf, preset }), '-profile:v', H264_PROFILE];
   if (stitchable && !nvenc) {
     const keyint = String(gop ?? 240);
-    const defaultLevel = Math.max(width, height) > 1920 || Math.min(width, height) > 1080 ? '5.1' : '4.1';
-    video.push('-level:v', String(level ?? defaultLevel), '-g', keyint, '-keyint_min', keyint,
+    const lockedLevel = selectStitchableH264Level({ width, height, fps, level });
+    video.push('-level:v', lockedLevel, '-g', keyint, '-keyint_min', keyint,
       '-sc_threshold', '0', '-bf', '3', '-x264-params', STITCHABLE_X264_PARAMS);
     timescale ??= STITCHABLE_TIMESCALE;
   } else if (gop != null) {
@@ -216,10 +271,11 @@ export function withStitchableEncoding(render) {
 export function startEncoder(opts) {
   const { out } = opts;
   const bin = FFMPEG();
+  const stitchable = opts.stitchable ?? shardEncoding.getStore();
+  const args = ['-y', '-loglevel', 'error', ...encoderArgs({ ...opts, stitchable })];
   let ff;
   try {
-    const stitchable = opts.stitchable ?? shardEncoding.getStore();
-    ff = spawn(bin, ['-y', '-loglevel', 'error', ...encoderArgs({ ...opts, stitchable })], { stdio: ['pipe', 'ignore', 'pipe'] });
+    ff = spawn(bin, args, { stdio: ['pipe', 'ignore', 'pipe'] });
   } catch (e) { throw noFfmpeg(bin, e); }
   let tail = '';
   ff.stderr.setEncoding('utf8');

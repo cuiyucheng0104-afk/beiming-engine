@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { defineCommand, isMain, runCli, usageError, CliError } from '../lib/cli.mjs';
 import { tryReadFilmDocument } from '../lib/film-json.mjs';
 import { resolveWork, parseSize } from '../../engine/offscreen/cli.mjs';
-import { MASTER_CQ, MODES, ENCODER_CHOICES, STITCHABLE_TIMESCALE, withStitchableEncoding } from '../../engine/offscreen/encode.mjs';
+import { MASTER_CQ, MODES, ENCODER_CHOICES, STITCHABLE_TIMESCALE, selectStitchableH264Level, withStitchableEncoding } from '../../engine/offscreen/encode.mjs';
 import { concatChunks } from '../../engine/render/lib/chunks.mjs';
 import { FFMPEG, FFPROBE, probe, streamSignature, frameMd5, run } from '../../engine/render/lib/ffmpeg.mjs';
 
@@ -277,6 +277,7 @@ export const command = defineCommand({
     const timescale = normalizePts ? STITCHABLE_TIMESCALE : fps * 512;
     if (normalizePts && timescale % fps !== 0) throw usageError('bad-value', `帧率 ${fps} 必须整除切片时间基 ${timescale}`, '例如 --fps 24');
     if (stitchable && o.encoder === 'nvenc') throw usageError('bad-value', '--stitchable 使用 x264 编码器', '例如 --encoder x264');
+    if (stitchable) selectStitchableH264Level({ width, height, fps });
     const encoder = stitchable ? 'x264' : o.encoder;
 
     let seams;
