@@ -159,23 +159,67 @@ test('回归：作业的取消、超时收尾、进程树清理、归档后同�
   assert.equal(fs.readFileSync(path.join(otherJobDir, 'keep.bin'), 'utf8'), 'keep', '别的作业的中间产物不得被删');
 });
 
-// 造僵尸：外层 sh 换成不收尸的 sleep；它起的 L 用 perl 自立一个进程组，L 再起一个子进程后换成同样不收尸的 sleep。
+// 造僵尸：直接由 perl 派生三层进程（外层 → 自立进程组的组长 L → 子进程），全程不经 sh、不 exec 切换、不调用 waitpid，
+// 消除原 sh 在打印 $! 与 exec sleep 之间收到 SIGCHLD 顺手收尸的时序竞态；
+// 外层阻塞监控 stdin 控制管道，测试端断开或超时退出时立即整组强杀 L 及后代，不留孤儿进程。
 // 杀掉 L 的子进程，它成了 L 名下的僵尸；整组杀掉，L 成了外层名下的僵尸，组里只剩僵尸。
 function zombieFamily(t) {
-  const outer = spawn('sh', ['-c', 'perl -e \'setpgrp(0,0); exec q(sh), q(-c), q(sleep 60 & echo $! >&2; exec sleep 600)\' & echo $!; exec sleep 900'], { stdio: ['ignore', 'pipe', 'pipe'] });
-  t.after(() => {
-    for (const target of [-family.leader, family.child]) { try { process.kill(target, 'SIGKILL'); } catch {} }
-    outer.kill('SIGKILL'); // 外层一走，僵尸改认收尸的进程
-  });
+  const script = [
+    'use Errno qw(EINTR);',
+    "$SIG{CHLD} = 'DEFAULT';",
+    '$| = 1;',
+    'my $leader = fork(); die $! unless defined $leader;',
+    'if ($leader == 0) {',
+    '  open STDIN, "<", "/dev/null";',
+    '  setpgrp(0, 0) or die $!;',
+    '  my $child = fork(); die $! unless defined $child;',
+    '  if ($child == 0) { open STDOUT, ">", "/dev/null"; open STDERR, ">", "/dev/null"; sleep 60 while 1; }',
+    '  print "$$ $child\\n";',
+    '  open STDOUT, ">", "/dev/null"; open STDERR, ">", "/dev/null";',
+    '  sleep 60 while 1;',
+    '}',
+    'open STDOUT, ">", "/dev/null"; open STDERR, ">", "/dev/null";',
+    'while (1) {',
+    '  my $n = sysread(STDIN, my $buf, 1);',
+    '  next if !defined($n) && $!{EINTR};',
+    '  last if !defined($n) || $n == 0;',
+    '}',
+    "kill 'KILL', -$leader;",
+    "kill 'KILL', $leader;",
+    'exit 0;',
+  ].join('\n');
+  const outer = spawn('perl', ['-e', script], { stdio: ['pipe', 'pipe', 'pipe'] });
   const family = { outer };
-  const firstLine = stream => new Promise(resolve => {
-    let text = '';
-    stream.on('data', chunk => {
+  t.after(() => {
+    try { outer.stdin.end(); } catch {}
+    for (const target of [family.leader ? -family.leader : null, family.child]) {
+      if (target) { try { process.kill(target, 'SIGKILL'); } catch {} }
+    }
+    try { outer.kill('SIGKILL'); } catch {} // 外层一走，僵尸改认收尸的进程
+  });
+  return new Promise((resolve, reject) => {
+    let text = '', err = '', settled = false;
+    outer.stderr.on('data', chunk => { err += chunk; });
+    outer.stdout.on('data', chunk => {
       text += chunk;
-      if (text.includes('\n')) resolve(Number(text.split('\n')[0]));
+      if (!settled && text.includes('\n')) {
+        const [leader, child] = text.split('\n')[0].trim().split(/\s+/).map(Number);
+        if (Number.isSafeInteger(leader) && leader > 1 && Number.isSafeInteger(child) && child > 1) {
+          settled = true;
+          resolve(Object.assign(family, { leader, child }));
+        }
+      }
+    });
+    outer.stdout.once('end', () => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(`造僵尸进程树未输出有效进程号：stdout=${JSON.stringify(text)} stderr=${JSON.stringify(err)}`));
+      }
+    });
+    outer.once('error', error => {
+      if (!settled) { settled = true; reject(error); }
     });
   });
-  return Promise.all([firstLine(outer.stdout), firstLine(outer.stderr)]).then(([leader, child]) => Object.assign(family, { leader, child }));
 }
 
 const rawProbe = target => {

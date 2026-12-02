@@ -20,7 +20,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXIT, CliError, runCli, isMain, log, usageError, onCleanup, choice } from '../env/lib/cli.mjs';
 import { resolveMachine, loadMachines, machinesFile } from './lib/profiles.mjs';
-import { makeTransport, killTransports, STOP_REPORT_MS } from './lib/transport.mjs';
+import { makeTransport, killTransports, retrySharing, STOP_REPORT_MS } from './lib/transport.mjs';
 import { encodeToken } from './lib/shell.mjs';
 import { compareRuns } from './lib/compare.mjs';
 
@@ -57,7 +57,7 @@ const HELP = `北冥仓库 · 控制机 ↔ 工作站
 Python 环境按锁文件哈希在远端共享。产物逐个核对 sha256 后才算取回；运行记录（机器指纹、提交、命令、耗时、哈希）写到 out/remote/<机器>/<run-id>.json。
 退出码：远端命令的退出码原样返回；2 用法错误；3 连不上或远端缺工具；5 远端槽位被占；1 传输或核对失败；130/143 中断（远端随即停止并清理）。`;
 
-const sha256File = p => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+const sha256File = p => createHash('sha256').update(retrySharing(() => fs.readFileSync(p))).digest('hex');
 // 输出里的路径：仓库内写相对仓库根的路径（/ 分隔），仓库外写绝对路径，不写成 ../../ 这种难读的形式
 const shown = p => { const r = path.relative(ROOT, p); return (r.startsWith('..') || path.isAbsolute(r) ? path.resolve(p) : r).split(path.sep).join('/'); };
 function git(args, opts = {}) {
@@ -136,10 +136,10 @@ function writeJsonAtomic(file, value) {
     fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n');
     fs.closeSync(fd);
     fd = null;
-    fs.renameSync(tmp, file);
+    retrySharing(() => fs.renameSync(tmp, file));
   } catch (e) {
     if (fd !== null) { try { fs.closeSync(fd); } catch { /* 已关 */ } }
-    fs.rmSync(tmp, { force: true });
+    try { retrySharing(() => fs.rmSync(tmp, { force: true })); } catch { /* 尽力 */ }
     throw e;
   }
 }
@@ -151,8 +151,10 @@ function writeRecord(m, t, manifest, { fetched = [], bad = [], t0, destRoot = nu
   return file;
 }
 
-// 取回一个产物：先在目标目录里独占建一个本次专用的临时文件（随机后缀，wx 打开：已有文件绝不占用、不删除），下到这里、核对 sha256 通过才改名成正式文件名；
-// 不通过或中途断了，只删这个本次建的临时文件，目录里原有的文件（哪怕叫 <名>.part）一概不碰，正式文件名上也不会出现半个文件
+// 取回一个产物：先在目标目录里独占建一个本次专用的临时文件（随机后缀，wx 打开：已有文件绝不占用、不删除），下到这里、核对 sha256 通过后
+// 用同目录硬链接（linkSync）非覆盖原子发布；若目标在并发间已被另一进程落盘（EEXIST），现场重算目标磁盘哈希：内容一致则复用，内容不同返回冲突标记绝不覆盖。
+// 不论成功、冲突或中途断了，本次临时文件都在 finally 里删掉，目录里原有的文件（哪怕叫 <名>.part）一概不碰。
+const FETCH_CONFLICT = Symbol('fetch-conflict');
 let partInFlight = null;
 async function getVerified(t, remote, local, sha, { shouldStop = () => false } = {}) {
   let part = null;
@@ -168,11 +170,15 @@ async function getVerified(t, remote, local, sha, { shouldStop = () => false } =
     if (shouldStop()) return null;
     const got = sha256File(created);
     if (got !== sha) return got;
-    fs.renameSync(created, local);
-    part = null;
+    try {
+      retrySharing(() => fs.linkSync(created, local));
+    } catch (e) {
+      if (e?.code !== 'EEXIST') throw e;
+      return sha256File(local) === sha ? sha : FETCH_CONFLICT;
+    }
     return got;
   } finally {
-    if (part) fs.rmSync(part, { force: true });
+    if (part) { try { retrySharing(() => fs.rmSync(part, { force: true })); } catch { /* 尽力 */ } }
     if (partInFlight === created) partInFlight = null;
   }
 }
@@ -221,16 +227,18 @@ async function fetchOutputs(t, runDir, files, destRoot, { fetched = [], bad = []
       continue;
     }
     if (shouldStop() && got === null) break;
+    if (got === FETCH_CONFLICT) { bad.push(`${f.path}：本地已有同名但内容不同的文件，没有覆盖`); continue; }
     if (got !== f.sha256) { bad.push(`${f.path}：sha256 不一致（远端 ${f.sha256.slice(0, 12)}，取回 ${got.slice(0, 12)}）`); continue; }
     fetched.push(outputEntry(local, f));
   }
   return { fetched, bad };
 }
-// 是否全部取回：按目标根目录下的完整相对路径逐项核对，确保每项都在本次核验清单里且实际在盘上（同内容、同文件名但在别的子目录里的不算）；
+// 是否全部取回：按目标根目录下的完整相对路径逐项核对，确保每项都在本次核验清单里且清理前磁盘当前 sha256 仍与预期一致（防止并发或外部改写后误删远端原件）；
 // 若远端产物清单因 stdout 截断不可核验（outputsUnverifiable），一律判 false，绝不把空清单当成已取回并删掉远端工作树
 const allFetched = (files, fetched, bad, destRoot, { outputsUnverifiable = false } = {}) => !outputsUnverifiable && bad.length === 0 && files.every(f => {
   const local = localOf(destRoot, f.path);
-  return local !== null && fetched.some(x => x.path === shown(local) && x.sha256 === f.sha256) && fs.existsSync(local);
+  if (local === null || !fetched.some(x => x.path === shown(local) && x.sha256 === f.sha256) || !fs.existsSync(local)) return false;
+  try { return sha256File(local) === f.sha256; } catch { return false; }
 });
 
 // 「未启动」回执：远端命令确定没开跑（槽位被占、setup 失败、开跑前或传代码包时被中断）。回执绑定本轮的运行编号与调用方给的作业实例，
@@ -428,7 +436,7 @@ if (isMain(import.meta.url)) {
         if (!o.run || !/^[0-9A-Za-z][0-9A-Za-z._-]{5,80}$/.test(o.run)) throw usageError('fetch 要用 --run 写运行编号');
         const file = recordFile(m, o.run);
         let local = null;
-        try { local = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* 本机没有 */ }
+        try { local = JSON.parse(retrySharing(() => fs.readFileSync(file, 'utf8'))); } catch { /* 本机没有 */ }
         if (local?.runId !== o.run) local = null;
         const defaultDest = path.join(ROOT, 'out', 'remote', m.name, o.run);
         const destOf = rec => path.resolve(ROOT, typeof rec?.fetchedTo === 'string' ? rec.fetchedTo : shown(defaultDest));
@@ -508,4 +516,4 @@ if (isMain(import.meta.url)) {
   });
 }
 
-export { resolveCommit, makeBundle };
+export { resolveCommit, makeBundle, fetchOutputs, allFetched };
