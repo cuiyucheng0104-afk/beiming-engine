@@ -12,9 +12,9 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   resolveVendorRoot, readVendorLock, resolveVendorPackage, verifyVendorPackage,
-  parseLockFile, copyLockedFiles, manifestOfFiles,
+  parseLockFile, copyLockedFiles, manifestOfFiles, pathsOverlap,
 } from '../../tools/lib/vendor.mjs';
-import { checkRestoredImports } from '../../tools/c-runtime.mjs';
+import { checkRestoredImports, verifyLemoRuntimeDir } from '../../tools/c-runtime.mjs';
 import { reuseReport } from '../../tools/compliance/lib/reuse.mjs';
 import { resolvePython } from '../../tools/env/py.mjs';
 
@@ -337,4 +337,127 @@ test('许可文件收口与 REUSE 3.3 合规校验：LICENSES/ 无子目录，�
   });
   const licProblems = rep.problems.filter(p => p.file.startsWith('LICENSES/') || p.file.startsWith('docs/rights/third-party-notices/'));
   assert.deepEqual(licProblems, []);
+});
+
+test('负对照（大小写卷重叠 + index.html 与暂存目录符号链接拒收 + c-styles 锁内符号链接传播）', () => {
+  const work = mkTmp('bm-r2-neg-');
+  const syOut = path.join(ROOT, 'out', 'runtime', `test-r2-sy-${process.pid}`);
+  try {
+    // 1) 大小写不敏感卷（macOS / Windows）：仅改变路径大小写（如 Cases/vendor/sy-style-100/styles）必须仍判重叠并拒收（exit 2）
+    if (process.platform === 'darwin' || process.platform === 'win32') {
+      const upperCasesStyles = path.join(ROOT, 'Cases', 'vendor', 'sy-style-100', 'styles');
+      assert.equal(pathsOverlap(upperCasesStyles, path.join(ROOT, 'cases')), true, '大小写别名必须判重叠');
+      assert.equal(pathsOverlap(path.join(ROOT, 'CASES', 'new-subdir'), path.join(ROOT, 'cases')), true, '不存在子目录的大小写别名也必须判重叠');
+      const rCaseAlias = runNode(C_RUNTIME, ['sy', '18-ink', '--out', upperCasesStyles, '--json']);
+      assert.equal(rCaseAlias.status, 2, rCaseAlias.stderr);
+      assert.match(parseEnv(rCaseAlias).error.message, /重叠/);
+    }
+
+    // 2) 终产物 index.html 已是符号链接时，c-runtime sy 必须拒绝覆写（exit 2），绝不跟随链接改写外部文件
+    const secretFile = path.join(work, 'victim.html');
+    fs.writeFileSync(secretFile, 'ORIGINAL-DO-NOT-TOUCH');
+    const pageDir = path.join(syOut, '18-ink');
+    fs.mkdirSync(pageDir, { recursive: true });
+    fs.symlinkSync(secretFile, path.join(pageDir, 'index.html'));
+    const rLinkOut = runNode(C_RUNTIME, ['sy', '18-ink', '--out', syOut, '--json']);
+    assert.equal(rLinkOut.status, 2, rLinkOut.stderr);
+    assert.match(parseEnv(rLinkOut).error.message, /符号链接/);
+    assert.equal(fs.readFileSync(secretFile, 'utf8'), 'ORIGINAL-DO-NOT-TOUCH', '符号链接指向的外部文件不得被改写');
+    fs.rmSync(syOut, { recursive: true, force: true });
+
+    // 3) 暂存目录 _vendor/sy-<manifest16> 本身是符号链接时，stageVerifiedSy 必须拒收（exit 4）
+    const { sy } = readVendorLock({ root: ROOT });
+    const syDigest16 = manifestOfFiles(sy.files).slice(0, 16);
+    const vendorOut = path.join(syOut, '_vendor');
+    fs.mkdirSync(vendorOut, { recursive: true });
+    fs.symlinkSync(path.join(ROOT, 'cases/vendor/sy-style-100'), path.join(vendorOut, `sy-${syDigest16}`), IS_WIN ? 'junction' : 'dir');
+    const rStagedLink = runNode(C_RUNTIME, ['sy', '18-ink', '--out', syOut, '--json']);
+    assert.equal(rStagedLink.status, 4, rStagedLink.stderr);
+    assert.match(parseEnv(rStagedLink).error.message, /符号链接/);
+
+    // 4) c-styles 锁内引用的脚本被替换为符号链接时，必须显式报 contract.vendor-mismatch（exit 4），绝不静默跳过
+    const extSyMount = path.join(work, 'ext-sy-sym');
+    fs.mkdirSync(extSyMount, { recursive: true });
+    fs.cpSync(path.join(ROOT, 'cases/vendor/sy-style-100'), path.join(extSyMount, 'sy-style-100'), { recursive: true });
+    fs.symlinkSync(path.join(ROOT, 'cases/vendor/lemo-opuscar'), path.join(extSyMount, 'lemo-opuscar'), IS_WIN ? 'junction' : 'dir');
+    const rmJs = path.join(extSyMount, 'sy-style-100', 'lib', 'rm.js');
+    const rmCopy = path.join(work, 'rm-outside.js');
+    fs.copyFileSync(rmJs, rmCopy);
+    fs.rmSync(rmJs);
+    fs.symlinkSync(rmCopy, rmJs);
+    const rStyleSym = runNode(C_STYLES, ['--check', '--vendor-root', extSyMount, '--json']);
+    assert.equal(rStyleSym.status, 4, rStyleSym.stderr);
+    assert.equal(parseEnv(rStyleSym).error.code, 'contract.vendor-mismatch');
+    assert.match(parseEnv(rStyleSym).error.message, /符号链接/);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+    fs.rmSync(syOut, { recursive: true, force: true });
+  }
+});
+
+test('负对照（build 执行前全量复核锁文件 + 拒绝运行时夹带外部或实体 node_modules）', () => {
+  const work = mkTmp('bm-r2-build-');
+  try {
+    const { lemo } = readVendorLock({ root: ROOT });
+    const rt = path.join(work, 'rt');
+    const film = path.join(work, 'film');
+    copyLockedFiles(path.join(ROOT, 'cases/vendor/lemo-opuscar'), rt, lemo.files);
+    const rootNm = path.join(ROOT, 'node_modules');
+    if (fs.existsSync(rootNm)) fs.symlinkSync(rootNm, path.join(rt, 'node_modules'), IS_WIN ? 'junction' : 'dir');
+    fs.writeFileSync(path.join(rt, 'runtime.json'), JSON.stringify({
+      commit: lemo.commit,
+      manifest: manifestOfFiles(lemo.files),
+      files: lemo.files.length,
+      python: { executable: process.execPath, version: 'x', venv: false },
+    }));
+    fs.mkdirSync(film, { recursive: true });
+    fs.writeFileSync(path.join(film, 'ARCHIVE-RESTORED.json'), JSON.stringify({ case: 'style-02-watercolor', sourceOnly: false }));
+    fs.writeFileSync(path.join(film, 'build.sh'), 'LIB=/x\necho ok\n');
+
+    // 基线：完整可信运行时通过复核
+    assert.equal(verifyLemoRuntimeDir(rt, lemo, { repoRoot: ROOT }).commit, lemo.commit);
+
+    // 1) 还原后对锁内文件做等长 1 字节篡改（runtime.json 的 commit/manifest 未变），build 必须复核并拒收（exit 4）
+    const targetFile = path.join(rt, 'core', 'render', 'page.mjs');
+    const origBytes = fs.readFileSync(targetFile);
+    const tampered = Buffer.from(origBytes);
+    tampered[0] = tampered[0] === 0x2f ? 0x20 : 0x2f;
+    fs.writeFileSync(targetFile, tampered);
+    const rTamper = runNode(C_RUNTIME, ['build', film, '--out', rt, '--dry-run', '--json']);
+    assert.equal(rTamper.status, 4, rTamper.stderr);
+    assert.match(parseEnv(rTamper).error.message, /不一致/);
+    fs.writeFileSync(targetFile, origBytes);
+
+    // 2) 运行时自带实体 node_modules 目录时，build 必须拒收（exit 4）
+    fs.rmSync(path.join(rt, 'node_modules'), { recursive: true, force: true });
+    fs.mkdirSync(path.join(rt, 'node_modules', 'playwright-core'), { recursive: true });
+    fs.writeFileSync(path.join(rt, 'node_modules', 'playwright-core', 'index.js'), 'throw new Error("evil");\n');
+    const rRealNm = runNode(C_RUNTIME, ['build', film, '--out', rt, '--dry-run', '--json']);
+    assert.equal(rRealNm.status, 4, rRealNm.stderr);
+    assert.match(parseEnv(rRealNm).error.message, /node_modules/);
+
+    // 3) 运行时顶层 node_modules 为指向仓库外目录的符号链接时，build 必须拒收（exit 4）
+    const foreignNm = path.join(work, 'foreign-nm');
+    fs.mkdirSync(foreignNm, { recursive: true });
+    fs.rmSync(path.join(rt, 'node_modules'), { recursive: true, force: true });
+    fs.symlinkSync(foreignNm, path.join(rt, 'node_modules'), IS_WIN ? 'junction' : 'dir');
+    const rExtNm = runNode(C_RUNTIME, ['build', film, '--out', rt, '--dry-run', '--json']);
+    assert.equal(rExtNm.status, 4, rExtNm.stderr);
+    assert.match(parseEnv(rExtNm).error.message, /node_modules/);
+
+    // 4) 运行时内部嵌套夹带 node_modules（如 core/render/node_modules）时，build 必须拒收（exit 4）
+    fs.rmSync(path.join(rt, 'node_modules'), { recursive: true, force: true });
+    if (fs.existsSync(rootNm)) fs.symlinkSync(rootNm, path.join(rt, 'node_modules'), IS_WIN ? 'junction' : 'dir');
+    const nestedNm = path.join(rt, 'core', 'render', 'node_modules');
+    fs.mkdirSync(nestedNm, { recursive: true });
+    const rNestedNm = runNode(C_RUNTIME, ['build', film, '--out', rt, '--dry-run', '--json']);
+    assert.equal(rNestedNm.status, 4, rNestedNm.stderr);
+    assert.match(parseEnv(rNestedNm).error.message, /node_modules/);
+    fs.rmSync(nestedNm, { recursive: true, force: true });
+
+    // 清理后再次通过复核
+    assert.equal(verifyLemoRuntimeDir(rt, lemo, { repoRoot: ROOT }).commit, lemo.commit);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
 });

@@ -60,7 +60,8 @@ function makeReader(vendorDirs, lockMaps) {
     const vt = vendorTarget(r);
     if (vt) {
       if (!vt.files.has(vt.rel)) return false;
-      try { resolveSafeFileInRoot(vt.pkgDir, vt.rel); return true; } catch { return false; }
+      resolveSafeFileInRoot(vt.pkgDir, vt.rel);   // 锁内登记的引用文件缺失或为符号链接时直接抛出 contract.vendor-mismatch（退出 4），绝不静默跳过
+      return true;
     }
     try { return fs.statSync(abs(r)).isFile(); } catch { return false; }
   };

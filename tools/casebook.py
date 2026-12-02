@@ -807,7 +807,7 @@ def _assert_safe_rel_path(rel_path, label='lock.json'):
     return parts
 
 
-def _parse_vendor_lock(lock_path, label='cases/vendor/lock.json'):
+def _parse_vendor_lock(lock_path, label='cases/vendor/lock.json', *, require_commits=False):
     try:
         data = json.loads(lock_path.read_text(encoding='utf-8'))
     except (OSError, ValueError) as error:
@@ -827,11 +827,16 @@ def _parse_vendor_lock(lock_path, label='cases/vendor/lock.json'):
             raise CliError('contract.vendor-lock-mismatch', f'{label} 的 repositories[{idx}] name 非法或重复',
                            hint='恢复仓内 cases/vendor/lock.json')
         seen_names.add(name)
+        commit = repo.get('commit')
+        if require_commits or 'commit' in repo:
+            if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-fA-F]{40}', commit):
+                raise CliError('contract.vendor-lock-mismatch', f'{label} 的 {name} 提交哈希非法：{commit!r}',
+                               hint='恢复仓内 cases/vendor/lock.json')
         rpath = repo.get('path')
         _assert_safe_rel_path(rpath, f'{label} ({name}.path)')
         files = repo.get('files')
-        if not isinstance(files, list):
-            raise CliError('contract.vendor-lock-mismatch', f'{label} 的 {name} 缺少 files 列表',
+        if not isinstance(files, list) or not files:
+            raise CliError('contract.vendor-lock-mismatch', f'{label} 的 {name} 缺少非空 files 列表',
                            hint='恢复仓内 cases/vendor/lock.json')
         seen_files = set()
         for fidx, item in enumerate(files):
@@ -874,8 +879,8 @@ def load_trusted_vendor_lock(vendor_root, *, require=False):
         return None
     trusted = _parse_vendor_lock(repo_lock, shown_path(repo_lock))
     ext_lock = vendor_root / 'lock.json'
-    if ext_lock.exists() and ext_lock.resolve() != repo_lock.resolve():
-        ext = _parse_vendor_lock(ext_lock, str(ext_lock))
+    if ext_lock.exists() and not os.path.samefile(ext_lock, repo_lock):
+        ext = _parse_vendor_lock(ext_lock, str(ext_lock), require_commits=all('commit' in r for r in trusted['repositories']))
         ext_by_name = {r['name']: r for r in ext['repositories']}
         for repo in trusted['repositories']:
             other = ext_by_name.get(repo['name'])
@@ -902,6 +907,47 @@ def _safe_no_symlink_file(pkg_root, rel_path):
     if not cur.is_file() or not cur.resolve().is_relative_to(root_real):
         raise CliError('contract.vendor-mismatch', f'源码包文件缺失或真实路径越界：{rel_path}')
     return cur
+
+
+def _verify_runtime_node_modules(target):
+    """Reject real node_modules dirs, symlinks outside repo <ROOT>/node_modules, or any nested node_modules inside rtDir."""
+    repo_nm = ARCHIVE.parent / 'node_modules'
+    top_nm = target / 'node_modules'
+    if top_nm.is_symlink():
+        try:
+            same = repo_nm.exists() and os.path.samefile(top_nm, repo_nm)
+        except OSError:
+            same = False
+        if not same:
+            raise CliError(
+                'contract.vendor-mismatch',
+                f'--lemo 隔离运行时的 node_modules 符号链接指向本仓库 node_modules 之外：{top_nm}',
+                hint='仅允许指向本仓库 node_modules；运行 node tools/c-runtime.mjs setup --force 重建隔离运行时',
+            )
+    elif top_nm.exists():
+        raise CliError(
+            'contract.vendor-mismatch',
+            f'--lemo 隔离运行时不允许自带实体 node_modules：{top_nm}',
+            hint='删除运行时目录并用 node tools/c-runtime.mjs setup --force 重建隔离运行时',
+        )
+    for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+        here = Path(dirpath)
+        if 'node_modules' in dirnames:
+            if here == target and (here / 'node_modules').is_symlink():
+                dirnames.remove('node_modules')
+            else:
+                raise CliError(
+                    'contract.vendor-mismatch',
+                    f'--lemo 隔离运行时内部禁止夹带 node_modules：{here / "node_modules"}',
+                    hint='删除运行时目录并用 node tools/c-runtime.mjs setup --force 重建隔离运行时',
+                )
+        if 'node_modules' in filenames:
+            if not (here == target and (here / 'node_modules').is_symlink()):
+                raise CliError(
+                    'contract.vendor-mismatch',
+                    f'--lemo 隔离运行时内部禁止夹带 node_modules：{here / "node_modules"}',
+                    hint='删除运行时目录并用 node tools/c-runtime.mjs setup --force 重建隔离运行时',
+                )
 
 
 def verify_lemo_runtime_dir(lemo_dir, trusted_lock):
@@ -940,6 +986,7 @@ def verify_lemo_runtime_dir(lemo_dir, trusted_lock):
                 f'--lemo 隔离运行时文件校验不通过：{item["path"]}',
                 hint='运行 node tools/c-runtime.mjs setup --force --vendor-root <目录> 重建隔离运行时',
             )
+    _verify_runtime_node_modules(target)
     return target
 
 
@@ -1385,6 +1432,17 @@ def check(manifest, summary=None, rights=False, vendor_root=None):
     summary = {} if summary is None else summary
     summary.setdefault('notices', [])
     vroot = resolve_vendor_root(vendor_root)
+    external_vendor = _is_external_vendor(vendor_root)
+    lock_data = load_trusted_vendor_lock(vroot, require=external_vendor or (ARCHIVE / 'vendor').is_dir())
+    if lock_data is not None:
+        for repo in lock_data['repositories']:
+            folder = resolve_archive_source(repo['path'], vroot)
+            if not folder.is_dir():
+                raise CliError(
+                    'env.vendor-missing',
+                    f'源码包 {repo["name"]} 目录不存在：{folder}',
+                    hint=f'确认挂载目录下包含 {repo["name"]}/，或取消 --vendor-root / {VENDOR_ENV} 回落到仓内 cases/vendor',
+                )
     problems = []
     layout = Layout(manifest)
     check_layout(manifest, layout, problems)
@@ -1456,8 +1514,6 @@ def check(manifest, summary=None, rights=False, vendor_root=None):
         if any(p not in names for p in case.get('entrypoints', ())):
             problems.append(f'Missing entry point: {cid}')
     check_stray_sources(set(verified), problems)
-    external_vendor = _is_external_vendor(vendor_root)
-    lock_data = load_trusted_vendor_lock(vroot, require=external_vendor or (ARCHIVE / 'vendor').is_dir())
     if lock_data is not None:
         check_vendor(lock_data, crlf, summary, problems, vendor_root=vroot)
     if crlf:

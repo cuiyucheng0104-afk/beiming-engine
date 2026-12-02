@@ -24,14 +24,39 @@ export const REQUIRED_REPOS = ['lemo-opuscar', 'sy-style-100'];
 
 const COMMIT_RE = /^[0-9a-f]{40}$/i;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
+const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
 const posix = p => p.split(path.sep).join('/');
 const isPlainObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+const realpathNative = p => (fs.realpathSync.native ? fs.realpathSync.native(p) : fs.realpathSync(p));
+const normFs = p => (CASE_INSENSITIVE_FS ? path.normalize(p).toLowerCase() : path.normalize(p));
 const realOrResolve = p => {
   const abs = path.resolve(p);
-  try { return fs.realpathSync(abs); } catch { return abs; }
+  try { return realpathNative(abs); } catch { return abs; }
 };
+const statBigInt = p => {
+  try { return fs.statSync(p, { bigint: true }); } catch { return null; }
+};
+export const sameFsStat = (a, b) => Boolean(a && b && a.dev === b.dev && a.ino === b.ino && a.ino !== 0n);
+export const sameFsTarget = (a, b) => {
+  const sa = statBigInt(a);
+  const sb = statBigInt(b);
+  if (!sa || !sb) return false;
+  if (sameFsStat(sa, sb)) return true;
+  try { return normFs(realpathNative(a)) === normFs(realpathNative(b)); } catch { return false; }
+};
+function hasAncestorIdentity(childPath, targetStat) {
+  if (!targetStat) return false;
+  let cur = path.resolve(childPath);
+  while (true) {
+    const st = statBigInt(cur);
+    if (sameFsStat(st, targetStat)) return true;
+    const parent = path.dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+}
 export const insideDir = (target, base) => {
-  const rel = path.relative(base, target);
+  const rel = path.relative(normFs(path.resolve(base)), normFs(path.resolve(target)));
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 };
 export const sha256Buf = buf => crypto.createHash('sha256').update(buf).digest('hex');
@@ -40,13 +65,13 @@ export const manifestOfFiles = files => sha256Buf(Buffer.from(
   'utf8',
 ));
 
-/** 解析目标路径的真实路径：若目标尚不存在，解析其最近已存在祖先的 realpath 再拼回剩余子段。 */
+/** 解析目标路径的真实路径：若目标尚不存在，用 realpathSync.native 解析最近已存在祖先的磁盘规范路径再拼回剩余子段。 */
 export function realPathWithAncestor(targetPath) {
   let cur = path.resolve(targetPath);
   const tail = [];
   while (true) {
     try {
-      const real = fs.realpathSync(cur);
+      const real = realpathNative(cur);
       return tail.length ? path.join(real, ...tail.reverse()) : real;
     } catch {
       const parent = path.dirname(cur);
@@ -57,11 +82,16 @@ export function realPathWithAncestor(targetPath) {
   }
 }
 
-/** 判定两个路径（经真实祖先解析）是否重叠（相等、前者包含后者、或后者包含前者）。 */
+/** 判定两个路径（经真实祖先解析、大小写卷规范化及 dev/ino 身份兜底）是否重叠（相等、前者包含后者、或后者包含前者）。 */
 export function pathsOverlap(a, b) {
   const ra = realPathWithAncestor(a);
   const rb = realPathWithAncestor(b);
-  return insideDir(ra, rb) || insideDir(rb, ra);
+  if (insideDir(ra, rb) || insideDir(rb, ra)) return true;
+  const stA = statBigInt(a);
+  const stB = statBigInt(b);
+  if (sameFsStat(stA, stB)) return true;
+  if (hasAncestorIdentity(a, stB) || hasAncestorIdentity(b, stA)) return true;
+  return false;
 }
 
 /** 严格校验锁文件或快照内的相对路径：拒绝绝对路径、..、.、空段、反斜杠、冒号、NUL 字节。 */
@@ -100,7 +130,7 @@ export function resolveVendorRoot({ vendorRoot = null, env = process.env, root =
   const realDir = realOrResolve(dir);
   const isDefault = source === 'default';
   const isInsideRepo = insideDir(dir, repoRoot) && insideDir(realDir, realRoot);
-  const isExternal = !isDefault || realDir !== realDefault;
+  const isExternal = !isDefault || normFs(realDir) !== normFs(realDefault);
   return {
     dir,
     realDir,
@@ -225,7 +255,7 @@ export function readVendorLock({ vendorRoot = null, env = process.env, root = RO
   }
   const parsed = parseLockFile(repoLockPath, LOCK_REL);
   const extLockPath = path.join(vendor.dir, 'lock.json');
-  if (fs.existsSync(extLockPath) && realOrResolve(repoLockPath) !== realOrResolve(extLockPath)) {
+  if (fs.existsSync(extLockPath) && !sameFsTarget(repoLockPath, extLockPath)) {
     const ext = parseLockFile(extLockPath, extLockPath);
     for (const name of REQUIRED_REPOS) {
       const a = name === 'lemo-opuscar' ? parsed.lemo : parsed.sy;
@@ -282,7 +312,7 @@ export function resolveVendorPackage(vendor, repoEntry, { root = ROOT } = {}) {
  */
 export function resolveSafeFileInRoot(pkgDir, relPath) {
   const parts = assertSafeRelPath(relPath, 'vendor file');
-  const pkgReal = fs.realpathSync(pkgDir);
+  const pkgReal = realpathNative(pkgDir);
   let cur = pkgReal;
   for (let i = 0; i < parts.length; i++) {
     cur = path.join(cur, parts[i]);
@@ -299,7 +329,7 @@ export function resolveSafeFileInRoot(pkgDir, relPath) {
       throw new CliError('contract.vendor-mismatch', `快照条目不是普通文件：${relPath}`);
     }
   }
-  const real = fs.realpathSync(cur);
+  const real = realpathNative(cur);
   if (!insideDir(real, pkgReal)) {
     throw new CliError('contract.vendor-mismatch', `快照文件真实路径越出包根目录：${relPath}`, '确认快照内无符号链接或越界挂载');
   }
@@ -310,7 +340,7 @@ export function resolveSafeFileInRoot(pkgDir, relPath) {
 export function verifyVendorPackage(pkgDir, repoEntry, { hash = true } = {}) {
   const bad = [];
   let pkgReal;
-  try { pkgReal = fs.realpathSync(pkgDir); } catch { return [{ path: '.', problem: '目录不存在' }]; }
+  try { pkgReal = realpathNative(pkgDir); } catch { return [{ path: '.', problem: '目录不存在' }]; }
   for (const f of repoEntry.files || []) {
     try {
       const { real, stat } = resolveSafeFileInRoot(pkgReal, f.path);
@@ -329,9 +359,9 @@ export function verifyVendorPackage(pkgDir, repoEntry, { hash = true } = {}) {
  * - 对目标目录每层父目录与目标文件均确认不越出 dstDir 且不跟随符号链接（wx 独占写入），消除 TOCTOU 与目录穿越。
  */
 export function copyLockedFiles(srcDir, dstDir, files) {
-  const srcReal = fs.realpathSync(srcDir);
+  const srcReal = realpathNative(srcDir);
   fs.mkdirSync(dstDir, { recursive: true });
-  const dstReal = fs.realpathSync(dstDir);
+  const dstReal = realpathNative(dstDir);
   for (const f of files) {
     const parts = assertSafeRelPath(f.path, 'copyLockedFiles');
     const { real } = resolveSafeFileInRoot(srcReal, f.path);
@@ -354,7 +384,7 @@ export function copyLockedFiles(srcDir, dstDir, files) {
       } else {
         fs.mkdirSync(cur);
       }
-      if (!insideDir(fs.realpathSync(cur), dstReal)) {
+      if (!insideDir(realpathNative(cur), dstReal)) {
         throw new CliError('contract.vendor-mismatch', `目标目录越出暂存根：${f.path}`);
       }
     }

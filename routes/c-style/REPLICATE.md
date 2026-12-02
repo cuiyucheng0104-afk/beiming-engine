@@ -37,7 +37,7 @@ node tools/env/py.mjs tools/casebook.py restore style-76-circuit-board --downloa
 #   → out/casebook/style-test-66/76-circuit-board/；素材包每个约 0.6 GB，一部要 1–3 个，下到 out/casebook-packs/（--packs 可改）
 ```
 
-`--lemo` 不写时 build.sh 里的 `LIB` 会指向 `cases/vendor/lemo-opuscar`；`c-runtime build` 反正会把它改指运行时，但写上更清楚。
+`--lemo` 应始终指向第 1 步生成的隔离运行时（如 `out/runtime/lemo-bebbbe1a`）：含绝对静态导入（例如 `tools/framescan.mjs` 引用 `@@LEMO_ROOT@@/core/...`）的案例必须用实际隔离运行时路径还原，否则 `c-runtime build` 会拒绝执行（退出 4）；使用外部源码包挂载（`--vendor-root` / `BEIMING_VENDOR_ROOT`）还原含 `@@LEMO_ROOT@@` 的案例时，`casebook.py restore` 也会强制要求传入经校验的 `--lemo` 隔离运行时。
 
 **3. 装采样乐器**（多数作品的配乐用到）。先空跑一遍，它会按作品的声音脚本查出要哪几个采样库：
 
