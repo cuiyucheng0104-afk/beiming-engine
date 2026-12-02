@@ -108,7 +108,7 @@ node beiming/sources/blender/kit.mjs <清单.json>… [--json] [--tol <米>]
 
 ## 场景包导出：Principled BSDF 输入清单
 
-导出场景包（`export_pack.py`、`node_graph.py`）时，核心帧源只认 Principled BSDF 的 6 个输入，其余 26 个输入在核心里都不起作用。下表按 Blender 5.2.3 LTS 的 `ShaderNodeBsdfPrincipled.inputs` 顺序列出全部 32 个输入，逐项对照三处依据：导出器写出的字段、`beiming/sources/core/node-caps.json` 的 `outputs` 表、以及核心读场景包的代码（`beiming/sources/core/path/src/pack.rs`、`nodegraph.rs`、`scene.rs` 与 `shaders/shader.wgsl`）。
+导出场景包（`export_pack.py`、`node_graph.py`）时，核心帧源认 Principled BSDF 的 10 个输入，其余 22 个输入在核心里都不起作用。下表按 Blender 5.2.3 LTS 的 `ShaderNodeBsdfPrincipled.inputs` 顺序列出全部 32 个输入，逐项对照三处依据：导出器写出的字段、`beiming/sources/core/node-caps.json` 的 `outputs` 表、以及核心读场景包的代码（`beiming/sources/core/path/src/pack.rs`、`nodegraph.rs`、`scene.rs` 与 `shaders/shader.wgsl`）。
 
 | 输入名（`identifier`） | 类型 | 核心状态 | 导出器写出字段 | `node-caps.json`（`outputs`） | 核心读入与着色依据 |
 | --- | --- | --- | --- | --- | --- |
@@ -126,11 +126,11 @@ node beiming/sources/blender/kit.mjs <清单.json>… [--json] [--tol <米>]
 | `Subsurface Scale` | `VALUE` | 忽略 | 不写出 | 未登记 | 同 `Subsurface Weight` |
 | `Subsurface IOR` | `VALUE` | 忽略（仅 `RANDOM_WALK_SKIN` 启用） | 不写出 | 未登记 | 默认 `subsurface_method = RANDOM_WALK` 时 `enabled = False`，切到 `RANDOM_WALK_SKIN` 时启用；内核无次表面字段 |
 | `Subsurface Anisotropy` | `VALUE` | 忽略 | 不写出 | 未登记 | 同 `Subsurface Weight` |
-| `Specular IOR Level` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 不收；`world_at()` 固定传 `specular_intensity: None`，`scene.rs` 固定折成 `0.5` |
+| `Specular IOR Level` | `VALUE` | 认 | 非默认（≠ `0.5`，精确比较）常数写 `params.specularIorLevel`（≥ 0）；连线写 `graph.outputs.specularIorLevel` | `specularIorLevel`: `supported` | `pack.rs` `params()` 读入，`world_at()` 写入材质高光等级；`nodegraph.rs` 写入 `o.specular_ior_level`，调电介质高光 F0 与等效折射率 |
 | `Specular Tint` | `RGBA` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 与 `desc::Material` 均不传递高光染色，`scene.rs` 固定默认 `[1, 1, 1]` |
-| `Anisotropic` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 与 `desc::Material` 均无各向异性字段 |
-| `Anisotropic Rotation` | `VALUE` | 忽略 | 不写出 | 未登记 | 同 `Anisotropic` |
-| `Tangent` | `VECTOR` | 忽略 | 不写出 | 未登记（`tangent` 节点也登记为 `unsupported`） | 核心闭包未接切线输入 |
+| `Anisotropic` | `VALUE` | 认 | 起作用（连线或常数 ≥ 单精度 `1e-5`）时，常数写 `params.anisotropic`（`[0, 1]`），连线写 `graph.outputs.anisotropic`；不起作用时不写且断开旋转与切线 | `anisotropic`: `supported` | `pack.rs` `params()` 读入；`nodegraph.rs` 写入 `o.anisotropic`；起作用时要求 `graph.outputs.tangent` 存在 |
+| `Anisotropic Rotation` | `VALUE` | 认 | 仅在 `Anisotropic` 起作用时导出：非零常数写 `params.anisotropicRotation`（`[0, 1]`），连线写 `graph.outputs.anisotropicRotation` | `anisotropicRotation`: `supported` | `pack.rs` `params()` 读入；`nodegraph.rs` 写入 `o.anisotropic_rotation`，绕法线旋转切线 |
+| `Tangent` | `VECTOR` | 认（仅各向异性起作用时写 `graph`） | 各向异性起作用时写 `graph.outputs.tangent`（未接线时补径向 Z 默认切线 `Default Tangent#tangent`，生成坐标由纹理空间 Mapping 补）；不起作用时不写、不报错 | `tangent`: `supported`（`tangent` 节点支持 `radial`，`uv_map` 登记 `unsupported`） | `nodegraph.rs` 写入 `o.T`（北冥世界坐标），各向异性微表面闭包读它定切线基 |
 | `Transmission Weight` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 不收；`world_at()` 固定传 `transmission: None`，`scene.rs` 折成 `0` |
 | `Coat Weight` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 不收；`world_at()` 固定传 `clearcoat: None`，`scene.rs` 折成 `0` |
 | `Coat Roughness` | `VALUE` | 忽略 | 不写出 | 未登记 | `pack.rs` `params()` 不收；`world_at()` 固定传 `clearcoat_roughness: None`，`scene.rs` 折成 `0` |
@@ -149,20 +149,20 @@ node beiming/sources/blender/kit.mjs <清单.json>… [--json] [--tol <米>]
 
 - **默认值直接取自 Blender 节点**：`export_pack.py` 的 `principled_defaults()` 每次导出时新建临时 Principled BSDF 节点读取各插口的真实 `default_value`（用完立即清理），不手抄常数表。
 - **只报真会改变 Cycles 画面的输入**：启用状态（`enabled == True`）的被忽略输入连了线、或常数值和 Blender 节点默认值不同（容差见下）时，导出器抛出带错误码 `contract.unsupported-input` 的 `GraphError`（与不支持节点走同一错误通道与退出行为），无论材质走纯常数、固定链（`pattern`）还是节点图（`graph`）；一次列出这个材质全部有问题的输入名。例外是下表的从属输入：控制它的权重全部没连线且不大于 0 时，Cycles 整层跳过，这个输入取什么值、连没连线都不影响画面，不报。权重连了线的，按可能不为零处理，从属输入照常检查。`Emission Color` 与 `Emission Strength` 仅收常数：强度连线、或强度不为零时颜色连线，报 `contract.unsupported-input`；强度为 0 时不发光，颜色的常数值照旧只记进 `ext["blender.unexported"]`、颜色连线也不报。
-- **和默认值比较的容差**：只用在一处，判断核心不支持的输入是否等于默认值。核心认的输入（底色、金属度、粗糙度、法线、自发光强度与颜色）原值写进场景包，精确比较，不用容差，导出结果与加入这项检查之前逐字节相同。核心不支持的浮点输入（`VALUE`，以及 `RGBA`、`VECTOR` 的每个分量）按 `|a − b| ≤ 4 × 2⁻²³ × max(|a|, |b|, 1)` 判为相等。插口值以单精度存储，单精度机器精度是 2⁻²³（约 1.19 × 10⁻⁷），脚本里几步单精度运算（例如 0.1 × 0.3 当作清漆粗糙度）的舍入累积不超过几个步长，4 个步长把这类误差都算作没改；量级取 `max(|a|, |b|, 1)`，让接近 0 的相消残差按约 4.8 × 10⁻⁷ 的绝对误差处理。这个量级远小于任何会被看出来的改动。布尔、整数与枚举精确比较。`Specular Tint`、`Coat Tint`、`Sheen Tint` 在 Cycles 里只读 RGB（`kernel/svm/node_types.h` 的 `SVMNodePrincipledBsdfData` 中是 `SVMInputFloat3`），只比前三个分量；`Subsurface Radius` 等 `VECTOR` 输入本来就是三个分量。默认值仍由 `principled_defaults()` 从新建节点读，不手抄。
+- **和默认值比较的容差**：只用在一处，判断核心不支持的输入是否等于默认值。核心认的输入（底色、金属度、粗糙度、法线、高光等级、各向异性、各向异性旋转、切线、自发光强度与颜色）原值写进场景包，精确比较，不用容差，导出结果与加入这项检查之前逐字节相同。核心不支持的浮点输入（`VALUE`，以及 `RGBA`、`VECTOR` 的每个分量）按 `|a − b| ≤ 4 × 2⁻²³ × max(|a|, |b|, 1)` 判为相等。插口值以单精度存储，单精度机器精度是 2⁻²³（约 1.19 × 10⁻⁷），脚本里几步单精度运算（例如 0.1 × 0.3 当作清漆粗糙度）的舍入累积不超过几个步长，4 个步长把这类误差都算作没改；量级取 `max(|a|, |b|, 1)`，让接近 0 的相消残差按约 4.8 × 10⁻⁷ 的绝对误差处理。这个量级远小于任何会被看出来的改动。布尔、整数与枚举精确比较。`Specular Tint`、`Coat Tint`、`Sheen Tint` 在 Cycles 里只读 RGB（`kernel/svm/node_types.h` 的 `SVMNodePrincipledBsdfData` 中是 `SVMInputFloat3`），只比前三个分量；`Subsurface Radius` 等 `VECTOR` 输入本来就是三个分量。默认值仍由 `principled_defaults()` 从新建节点读，不手抄。
 
-从属输入与控制它的权重（除薄膜厚度外，「关闭」指精确的不大于 0，不带容差；依据 Blender 5.2.3 自带的 Cycles 内核 `intern/cycles/kernel/svm/closure.h` 中 `principled_bsdf_emission()` 与 `svm_node_closure_bsdf()` 的 Principled 分支；代码里是 `export_pack.py` 的 `PRINCIPLED_GATES`）：
+从属输入与控制它的权重（除薄膜厚度与各向异性外，「关闭」指精确的不大于 0，不带容差；依据 Blender 5.2.3 自带的 Cycles 内核 `intern/cycles/scene/shader_nodes.cpp` `PrincipledBsdfNode::simplify_settings` / `has_nonzero_weight` 与 `intern/cycles/kernel/svm/closure.h` 的 Principled 分支；代码里是 `export_pack.py` 的 `PRINCIPLED_GATES`）：
 
 | 控制权重 | 从属输入 | Cycles 里的跳过条件 |
 | --- | --- | --- |
 | `Subsurface Weight` | `Subsurface Radius`、`Subsurface Scale`、`Subsurface IOR`、`Subsurface Anisotropy` | `subsurface_weight > CLOSURE_WEIGHT_CUTOFF` 才建次表面闭包、读这几个输入 |
 | `Transmission Weight` 与 `Subsurface Weight`（两者都为零） | `Thin Wall` | `thin_wall` 只在透射分支和次表面分支里读 |
-| `Anisotropic` | `Anisotropic Rotation`、`Tangent` | `anisotropic > 0` 才读切线和旋转 |
+| `Anisotropic`（严格小于单精度 `1e-5` 即关闭） | `Anisotropic Rotation`、`Tangent` | `PrincipledBsdfNode::has_nonzero_weight("Anisotropic")` 要求连线或常数 `≥ CLOSURE_WEIGHT_CUTOFF`（单精度 `1e-5`）；不满足时 Cycles 断开 `Anisotropic`、`Anisotropic Rotation`、`Tangent`，导出器也不导出、不报错 |
 | `Coat Weight` | `Coat Roughness`、`Coat IOR`、`Coat Tint`、`Coat Normal` | `coat_weight > CLOSURE_WEIGHT_CUTOFF` 才建清漆层；光泽层用的 `mix(N, coat_normal, coat_weight)` 在权重为零时就是 `N` |
 | `Sheen Weight` | `Sheen Roughness`、`Sheen Tint` | `sheen_weight > CLOSURE_WEIGHT_CUTOFF` 才建光泽层 |
 | `Emission Strength` | `Emission Color` | 发光量是颜色乘强度，为零时 `is_zero(emission)` 跳过 |
 | `Thin Film Thickness`（不大于单精度 0.1 纳米即关闭） | `Thin Film IOR` | 厚度不超过 `THINFILM_THICKNESS_CUTOFF`（0.1）时薄膜折射率取 0，`kernel/closure/bsdf_microfacet.h` 里的薄膜项也全部跳过；厚度本身在这个范围内（含负值）同样不影响画面，不报 |
 
-其余被忽略输入（`IOR`、`Alpha`、`Diffuse Roughness`、`Specular IOR Level`、`Specular Tint`，以及上表里的各个权重本身）在默认材质上就参与着色，没有控制它们的权重，改值或连线照常报。旧版本 Blender 存下、带着历史默认值的材质（例如 4.5 的节点保留 `Subsurface Scale = 0.05`，5.2.3 新节点默认 0.005）在次表面权重为零时因此不报。
-- **停用插口与节点枚举选项**：Blender 里 `enabled == False` 的插口（例如 `Weight`、以及默认 `subsurface_method = RANDOM_WALK` 下的 `Subsurface IOR`）在 Cycles 同步时本就不参与着色，导出器同样跳过；若切换到 `RANDOM_WALK_SKIN` 使 `Subsurface IOR` 启用，在次表面权重不为零（或连了线）时改值或连线照常报错。节点上的 `distribution`（`MULTI_GGX` / `GGX`）与 `subsurface_method` 不是输入插口，场景包不传输这两项。
+其余被忽略输入（`IOR`、`Alpha`、`Diffuse Roughness`、`Specular Tint`，以及上表里的各个不支持权重本身）在默认材质上就参与着色，没有控制它们的权重，改值或连线照常报。旧版本 Blender 存下、带着历史默认值的材质（例如 4.5 的节点保留 `Subsurface Scale = 0.05`，5.2.3 新节点默认 0.005）在次表面权重为零时因此不报。
+- **停用插口与节点枚举选项**：Blender 里 `enabled == False` 的插口（例如 `Weight`、以及默认 `subsurface_method = RANDOM_WALK` 下的 `Subsurface IOR`）在 Cycles 同步时本就不参与着色，导出器同样跳过；若切换到 `RANDOM_WALK_SKIN` 使 `Subsurface IOR` 启用，在次表面权重不为零（或连了线）时改值或连线照常报错。核心场景包固定开启多重散射能量补偿（`MULTI_GGX`），Principled BSDF 的 `distribution` 若改离默认 `MULTI_GGX`（如单次散射 `GGX`），导出器直接报 `contract.unsupported-input`，不静默切换分布；`subsurface_method` 仅在次表面权重开启时有意义（而 `Subsurface Weight` 本身已受不支持检查拦截）。
 - **全默认材质逐字节不变**：被忽略输入均保持默认值且未连线（或只有权重为零的从属输入不同）时，`pack.json`（含 `ext["blender.unexported"]`）及全部二进制表与加入该检查前逐字节一致；`source.sha256` 记的是场景源文件本身的哈希，源文件不同它自然不同。

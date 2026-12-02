@@ -360,6 +360,40 @@ static float ref_layer_weight(const float *i, const NodeBlendWeightType type)
   return stack[3];
 }
 
+/* 切线节点（径向）：调真的 svm_node_tangent<float3>。物体 0 的 itfm 三列取 n0、n1、n2（即逆转置矩阵的三行，
+ * transform_direction_transposed(&itfm, t) 的第 k 分量就是 dot(n_k, t)）；属性表留空哨兵，让 svm_node_tangent 落到
+ * shading_position(sd) = sd->P，于是把 generated 放进 sd->P；着色法线放进 sd->N */
+static KernelObject tangent_object;
+static AttributeMap tangent_attr_map = {};
+static float3 ref_tangent_radial(const float *i, const NodeTangentAxis axis)
+{
+  ThreadKernelGlobalsCPU *g = reinterpret_cast<ThreadKernelGlobalsCPU *>(kg_storage);
+  const float3 n0 = get3(i + 3), n1 = get3(i + 6), n2 = get3(i + 9);
+  tangent_object = {};
+  tangent_object.itfm = make_transform(
+      n0.x, n1.x, n2.x, 0.0f,
+      n0.y, n1.y, n2.y, 0.0f,
+      n0.z, n1.z, n2.z, 0.0f);
+  tangent_object.attribute_map_offset = 0;
+  g->objects.data = &tangent_object;
+  g->objects.width = 1;
+  g->attributes_map.data = &tangent_attr_map;
+  g->attributes_map.width = 1;
+  ShaderData sd = {};
+  sd.object = 0;
+  sd.prim = 0;
+  sd.P = get3(i);
+  sd.N = get3(i + 12);
+  float stack[SVM_STACK_SIZE] = {};
+  SVMNodeTangent node = {};
+  node.direction_type = NODE_TANGENT_RADIAL;
+  node.axis = axis;
+  node.attr = ATTR_STD_GENERATED;
+  node.tangent_offset = 0;
+  svm_node_tangent<float3>(kg, &sd, stack, node);
+  return stack_load_float3(stack, 0);
+}
+
 static const Entry svm_table[] = {
     {"svm_math_add", 3, 1, [](const float *i, float *o) { o[0] = svm_math(NODE_MATH_ADD, i[0], i[1], i[2]); }},
     {"svm_math_subtract", 3, 1, [](const float *i, float *o) { o[0] = svm_math(NODE_MATH_SUBTRACT, i[0], i[1], i[2]); }},
@@ -439,4 +473,7 @@ static const Entry svm_table[] = {
     {"svm_camera_view_distance", 9, 1, [](const float *i, float *o) { o[0] = ref_camera_distance(i); }},
     {"svm_node_set_bump", 13, 3, [](const float *i, float *o) { put3(o, ref_bump(i, false)); }},
     {"svm_node_set_bump_inverted", 13, 3, [](const float *i, float *o) { put3(o, ref_bump(i, true)); }},
+    {"svm_node_tangent_radial_x", 15, 3, [](const float *i, float *o) { put3(o, ref_tangent_radial(i, NODE_TANGENT_AXIS_X)); }},
+    {"svm_node_tangent_radial_y", 15, 3, [](const float *i, float *o) { put3(o, ref_tangent_radial(i, NODE_TANGENT_AXIS_Y)); }},
+    {"svm_node_tangent_radial_z", 15, 3, [](const float *i, float *o) { put3(o, ref_tangent_radial(i, NODE_TANGENT_AXIS_Z)); }},
 };

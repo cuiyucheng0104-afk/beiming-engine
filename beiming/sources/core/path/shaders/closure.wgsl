@@ -103,10 +103,18 @@ fn bsdf_eval(c: Closure, wi: vec3<f32>, wo: vec3<f32>) -> ClosureEval {
     var r = ClosureEval();
     if (c.kind == CLOSURE_BSDF_MICROFACET_GGX) {
         var e: MicrofacetEval;
-        if (c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
-            e = bsdf_microfacet_ggx_eval_generalized_schlick(c.N, wi, wo, c.alpha_x, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, c.energy_scale);
+        if (has(F_ANISOTROPIC)) {
+            if (c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
+                e = bsdf_microfacet_ggx_eval_generalized_schlick_aniso(c.N, c.T, wi, wo, c.alpha_x, c.alpha_y, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, c.energy_scale);
+            } else {
+                e = bsdf_microfacet_ggx_eval_aniso(c.N, c.T, wi, wo, c.alpha_x, c.alpha_y, c.f0, c.f90_or_b, c.energy_scale);
+            }
         } else {
-            e = bsdf_microfacet_ggx_eval(c.N, wi, wo, c.alpha_x, c.f0, c.f90_or_b, c.energy_scale);
+            if (c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
+                e = bsdf_microfacet_ggx_eval_generalized_schlick(c.N, wi, wo, c.alpha_x, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, c.energy_scale);
+            } else {
+                e = bsdf_microfacet_ggx_eval(c.N, wi, wo, c.alpha_x, c.f0, c.f90_or_b, c.energy_scale);
+            }
         }
         r.eval = e.eval;
         r.pdf = e.pdf;
@@ -123,9 +131,15 @@ fn bsdf_eval(c: Closure, wi: vec3<f32>, wo: vec3<f32>) -> ClosureEval {
 fn bsdf_sample(c: Closure, Ng: vec3<f32>, wi: vec3<f32>, rand: vec3<f32>) -> MicrofacetSample {
     if (c.kind == CLOSURE_BSDF_DIFFUSE) { return bsdf_diffuse_sample(c.N, Ng, rand.xy); }
     if (c.kind == CLOSURE_BSDF_MICROFACET_GGX && c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
+        if (has(F_ANISOTROPIC)) {
+            return bsdf_microfacet_ggx_sample_generalized_schlick_aniso(c.N, c.T, Ng, wi, c.alpha_x, c.alpha_y, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, c.energy_scale, rand.xy);
+        }
         return bsdf_microfacet_ggx_sample_generalized_schlick(c.N, Ng, wi, c.alpha_x, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, c.energy_scale, rand.xy);
     }
     if (c.kind == CLOSURE_BSDF_MICROFACET_GGX) {
+        if (has(F_ANISOTROPIC)) {
+            return bsdf_microfacet_ggx_sample_aniso(c.N, c.T, Ng, wi, c.alpha_x, c.alpha_y, c.f0, c.f90_or_b, c.energy_scale, rand.xy);
+        }
         return bsdf_microfacet_ggx_sample(c.N, Ng, wi, c.alpha_x, c.f0, c.f90_or_b, c.energy_scale, rand.xy);
     }
     return MicrofacetSample(LABEL_NONE, vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
@@ -288,10 +302,18 @@ fn surface_shader_transparency(sd: ShadingPoint) -> vec3<f32> {
 fn closure_albedo(c: Closure, wi: vec3<f32>) -> vec3<f32> {
     var albedo = c.weight;
     if (c.kind == CLOSURE_BSDF_MICROFACET_GGX) {
-        if (c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
-            albedo *= bsdf_microfacet_estimate_albedo_generalized_schlick(c.N, wi, c.alpha_x, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, true, true);
+        if (has(F_ANISOTROPIC)) {
+            if (c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
+                albedo *= bsdf_microfacet_estimate_albedo_generalized_schlick_aniso(c.N, wi, c.alpha_x, c.alpha_y, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, true, true);
+            } else {
+                albedo *= bsdf_microfacet_estimate_albedo_f82_tint_aniso(c.N, wi, c.alpha_x, c.alpha_y, c.f0, true);
+            }
         } else {
-            albedo *= bsdf_microfacet_estimate_albedo_f82_tint(c.N, wi, c.alpha_x, c.f0, true);
+            if (c.fresnel_type == FRESNEL_GENERALIZED_SCHLICK) {
+                albedo *= bsdf_microfacet_estimate_albedo_generalized_schlick(c.N, wi, c.alpha_x, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, true, true);
+            } else {
+                albedo *= bsdf_microfacet_estimate_albedo_f82_tint(c.N, wi, c.alpha_x, c.f0, true);
+            }
         }
     }
     return albedo;

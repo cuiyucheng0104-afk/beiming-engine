@@ -362,7 +362,7 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 
 - `shaders/light.wgsl` 的 `env_pdf`：前一格的下标先夹再读，两份内核都夹。上游只在 `strict` 的那一份里夹，桌面上留着第 0 行、第 0 列时那一次读到缓冲外面的访问（读回来的数不用）。
 - `shaders/trace_hw.wgsl`：`trace` 的镂空步进越过射线终点时照没打到算，不把负的最大距离交给查询；`trace_opaque_from` 跳过自己的图元之后的那一段，起点至少是最小的规格化数（0 往上一位是非规格化数，硬件会冲回 0），起点越过终点就不再查；`trace_query` 把这次查询的起始距离传给 `proc_box`，起始距离之前的过程几何候选不生成命中、不覆写已经记下的那一个。`shaders/intersect.wgsl` 硬件求交的 `trace_local` 的步进起点同样处理。
-- `shaders/shader.wgsl` 的 `shader_setup_from_hit`、`surface`：退化三角形（两条边叉乘是 0）的几何法线退到朝着射线来的方向。`../shaders/util.wgsl` 的五个查表函数与 `../shaders/imaging.wgsl` 的 `filter_table_read`：下标两头都夹（Cycles 只夹上头；输入是非数值时转出来的下标可以是负的）。
+- `shaders/shader.wgsl` 的 `shader_setup_from_hit`、`surface`：退化三角形（两条边叉乘是 0）的几何法线退到朝着射线来的方向。`../shaders/util.wgsl` 的五个查表函数与 `../shaders/imaging.wgsl` 的 `filter_table_read`：下标两头都夹（Cycles 只夹上头；输入是非数值时转出来的下标可以是负的）；`../shaders/util.wgsl` 的 `make_orthonormals_tangent` 与 `../shaders/svm.wgsl` 的 `svm_node_tangent_radial`：先按最大绝对分量做尺度无关单位化与整数位有限性检查（极短/极大正交切线保持方向），并在 `svm_node_tangent_radial` 中用缩放伴随矩阵把法线拉回对象空间判共线（消除非等比实例缩放对 16 位法线量化偏角的放大，如 `x=0` 的 YZ 平面加 X 缩放 10 倍），零长、近共线或非有限输入回退到确定性正交基 `make_orthonormals(N)`（常规非退化输入逐位同 Cycles）。
 - `shaders/integrator.wgsl`：轮盘赌的存活概率是 0 时结束路径，不拿通量除以它（表面、介质两处）。
 - 还没做的一处：`shaders/film.wgsl` 的 `film_add_light` 应当在入口丢掉非有限的贡献（现在只有灯组不收，颜色等样本结束时整个样本清零，颜色与各灯组之和会对不上）。加这一句会让苹果显卡上 6 个上游场景的原始输出各有 1 到 488 个像素差一个末位（相对差不超过 2.4e-7），要和下一次重记回归基线一起做；`src/gpu.rs` 的 `a_non_finite_contribution_is_dropped_before_the_colour` 标着预期失败等它。
 - `src/pack.rs`：`Pack::light_links` 的集合不再记成 64 位的位图，写了链接的灯可以多于 64 盏；实例表 0 行的包建得出来；相机与灯（平行光除外）的矩阵左上 3×3 行列式是 0 时报 `contract.unsupported-input`。
@@ -383,7 +383,9 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 把材质的节点图编成 WGSL 拼进内核。只有带节点图的场景会多出这段代码；别的场景的内核文本不变。
 
 - `src/nodegraph.rs`（北冥新写，MIT）：节点图的表示、校验、编译（`compile`）与拼进内核的两段代码（`kernel_code`）。节点怎么编写在 `../node-caps.json`。
-- `../shaders/svm.wgsl`（Apache-2.0）：节点的数学，照 Cycles 的 `kernel/svm/math_util.h`（`svm_math`）、`map_range.h`、`clamp.h`、`color_util.h`（`svm_mix_blend`）、`mix.h`（`svm_node_mix_color`、`svm_node_mix_float`、`svm_node_mix_vector`）、`sepcomb_vector.h`、`wave.h`、`voronoi.h`（三维 F1 与分形那一段）、`fresnel.h`（`svm_node_layer_weight`）、`geometry.h`、`closure/bsdf_util.h`（`fresnel_dielectric_cos`）、`util/hash.h`（`hash_pcg3d_i`）、`convert.h` 与 `util/math_base.h` 移植；Math 与 Map Range 勾了夹取时多过的 Clamp 节点照 `scene/shader_nodes.cpp` 的 `MathNode::expand`、`MapRangeNode::expand`。
+- `../shaders/svm.wgsl`（Apache-2.0）：节点的数学，照 Cycles 的 `kernel/svm/math_util.h`（`svm_math`）、`map_range.h`、`clamp.h`、`color_util.h`（`svm_mix_blend`）、`mix.h`（`svm_node_mix_color`、`svm_node_mix_float`、`svm_node_mix_vector`）、`sepcomb_vector.h`、`wave.h`、`voronoi.h`（三维 F1 与分形那一段）、`fresnel.h`（`svm_node_layer_weight`）、`geometry.h`、`tex_coord.h`（`svm_node_tangent` 径向一支）、`closure/bsdf_util.h`（`fresnel_dielectric_cos`）、`util/hash.h`（`hash_pcg3d_i`）、`convert.h` 与 `util/math_base.h` 移植；Math 与 Map Range 勾了夹取时多过的 Clamp 节点照 `scene/shader_nodes.cpp` 的 `MathNode::expand`、`MapRangeNode::expand`。
+- `../shaders/microfacet.wgsl`（BSD-3-Clause）与 `../shaders/util.wgsl`（Apache-2.0）：各向异性 GGX 金属（F82-tint）与电介质高光（广义 Schlick）的建立、反照率估计、能量补偿、求值与采样（`kernel/closure/bsdf_microfacet.h`、`kernel/sample/mapping.h` `make_orthonormals_tangent`、`util/math_float3.h` `rotate_around_axis`、`kernel/svm/closure.h` 原理化各向异性展开），与原有各向同性函数并存。
+- `shaders/pathtrace.wgsl`、`shaders/shader.wgsl`、`shaders/closure.wgsl`、`src/scene.rs`、`src/gpu.rs`、`src/pack.rs`：材质记录第 20 格前两项启用为 `anisotropic`、`anisotropic_rotation`，加标志位 `MATERIAL_FLAG_ANISOTROPIC` 与场景特性位 `F_ANISOTROPIC`（第 31 位）；没有各向异性材质的场景不编入各向异性分支，画面逐位不变；高光等级（`specularIorLevel`）与各向异性（`anisotropic`、`anisotropicRotation`、`tangent`）从场景包参数与节点图贯通至原理化 BSDF 闭包。
 - `shaders/shader.wgsl`：`shader_eval_inputs` 前后各加一对只有注释的拼接标记（`node-graph-functions`、`node-graph-dispatch`）。
 - `src/gpu.rs`：`Kernel` 多两段节点图代码（进内核的哈希），`kernel_source` 把它们与上游的三种函数一起拼进模板；`svm.wgsl` 不在内核的文件列表里，只随节点图拼进去。`src/scene.rs`：`Scene::graphs`。`src/pack.rs`：`Material::graph`，`build` 时编译。
 

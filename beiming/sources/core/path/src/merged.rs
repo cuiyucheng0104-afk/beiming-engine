@@ -137,13 +137,14 @@ mod tests {
     #[test]
     fn the_material_record_is_the_kernels() {
         use crate::scene::{self, GpuMaterial};
-        let want = fields!(GpuMaterial; base_color, emissive, params, tex0, tex1, uv, uv2, layer, mp, mt, specular_tint, specular_ior_level, diffuse_roughness, flags, pattern_first, pattern_count, reserved);
+        let want = fields!(GpuMaterial; base_color, emissive, params, tex0, tex1, uv, uv2, layer, mp, mt, specular_tint, specular_ior_level, diffuse_roughness, flags, pattern_first, pattern_count, anisotropic, anisotropic_rotation, reserved20, reserved);
         for merged in [false, true] {
             let (m, _) = parse(&variant(0, merged));
             assert_eq!(members(&m, "Material"), (want.clone(), std::mem::size_of::<GpuMaterial>()), "merged {merged}");
             for (name, value) in [
                 ("MATERIAL_FLAG_MULTISCATTER", scene::MATERIAL_FLAG_MULTISCATTER),
                 ("MATERIAL_FLAG_NO_LEGACY_FUNCTION", scene::MATERIAL_FLAG_NO_LEGACY_FUNCTION),
+                ("MATERIAL_FLAG_ANISOTROPIC", scene::MATERIAL_FLAG_ANISOTROPIC),
                 ("MATERIAL_FLAG_CLASS_SHIFT", scene::MATERIAL_FLAG_CLASS_SHIFT),
                 ("MATERIAL_FLAG_CLASS_MASK", scene::MATERIAL_FLAG_CLASS_MASK),
                 ("MATERIAL_CLASS_SURFACE", scene::MATERIAL_CLASS_SURFACE),
@@ -155,7 +156,7 @@ mod tests {
             }
         }
         assert_eq!(std::mem::size_of::<GpuMaterial>(), 26 * 16);
-        assert_eq!((scene::MATERIAL_FLAG_MULTISCATTER, scene::MATERIAL_FLAG_NO_LEGACY_FUNCTION, scene::MATERIAL_FLAG_CLASS_MASK), (1, 2, 0xf00));
+        assert_eq!((scene::MATERIAL_FLAG_MULTISCATTER, scene::MATERIAL_FLAG_NO_LEGACY_FUNCTION, scene::MATERIAL_FLAG_ANISOTROPIC, scene::MATERIAL_FLAG_CLASS_MASK), (1, 2, 4, 0xf00));
         // 默认值：两个不为 0 的字段，其余每个字节都是 0。
         let d = GpuMaterial::default();
         assert_eq!((d.specular_tint, d.specular_ior_level), ([1.0; 3], 0.5));

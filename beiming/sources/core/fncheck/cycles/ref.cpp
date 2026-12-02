@@ -98,6 +98,26 @@ struct Metal {
     bsdf->fresnel = &fresnel;
     bsdf->energy_scale = energy_scale;
   }
+  Metal(const float3 N, const float3 T, const float alpha_x, const float alpha_y)
+  {
+    bsdf->N = N;
+    bsdf->T = T;
+    bsdf->weight = one_spectrum();
+    bsdf->sample_weight = 1.0f;
+    bsdf->alpha_x = alpha_x;
+    bsdf->alpha_y = alpha_y;
+    bsdf->ior = 1.0f;
+    bsdf_microfacet_ggx_setup(bsdf);
+  }
+  Metal(const float3 N, const float3 T, const float alpha_x, const float alpha_y, const float3 f0, const float3 b, const float energy_scale)
+      : Metal(N, T, alpha_x, alpha_y)
+  {
+    fresnel.f0 = f0;
+    fresnel.b = b;
+    bsdf->fresnel_type = MicrofacetFresnel::F82_TINT;
+    bsdf->fresnel = &fresnel;
+    bsdf->energy_scale = energy_scale;
+  }
 };
 
 /* 电介质高光：照原理化 BSDF 的高光分支（kernel/svm/closure.h）那样，先 bsdf_microfacet_ggx_setup（只有反射），
@@ -108,11 +128,17 @@ struct Dielectric {
   MicrofacetBsdf *bsdf = (MicrofacetBsdf *)&sc;
 
   Dielectric(const float3 N, const float alpha, const float *i, const float energy_scale = 1.0f)
+      : Dielectric(N, zero_float3(), alpha, alpha, i, energy_scale)
+  {
+  }
+  Dielectric(const float3 N, const float3 T, const float alpha_x, const float alpha_y, const float *i, const float energy_scale = 1.0f)
   {
     bsdf->N = N;
+    bsdf->T = T;
     bsdf->weight = one_spectrum();
     bsdf->sample_weight = 1.0f;
-    bsdf->alpha_x = bsdf->alpha_y = alpha;
+    bsdf->alpha_x = alpha_x;
+    bsdf->alpha_y = alpha_y;
     bsdf->ior = i[0];
     bsdf_microfacet_ggx_setup(bsdf);
     fresnel.f0 = get3(i + 1);
@@ -706,6 +732,142 @@ static const Entry table[] = {
        const bool h1 = ray_triangle_intersect(get3(i), get3(i + 3), i[6], i[7], get3(i + 8), get3(i + 11), get3(i + 14), &u, &v, &t);
        const bool h2 = ray_triangle_intersect(get3(i), get3(i + 3), i[6], i[7], get3(i + 14), get3(i + 11), get3(i + 17), &u, &v, &t);
        o[0] = float(h1 || h2);
+     }},
+    /* 各向异性工具与原理化各向异性参数 */
+    {"make_orthonormals_tangent", 6, 6, [](const float *i, float *o) {
+       float3 a, b;
+       make_orthonormals_tangent(get3(i), get3(i + 3), &a, &b);
+       put3(o, a);
+       put3(o + 3, b);
+     }},
+    {"rotate_around_axis", 7, 3, [](const float *i, float *o) {
+       put3(o, rotate_around_axis(get3(i), get3(i + 3), i[6]));
+     }},
+    {"principled_anisotropy", 9, 5, [](const float *i, float *o) {
+       /* kernel/svm/closure.h:306-319 内联段 + bsdf_microfacet_ggx_setup 末尾对 alpha_x/alpha_y 的 saturate */
+       const float roughness = i[0], anisotropic = i[1], anisotropic_rotation = i[2];
+       const float3 T_in = get3(i + 3), N = get3(i + 6);
+       float alpha_x = sqr(roughness);
+       float alpha_y = sqr(roughness);
+       float3 T = zero_float3();
+       if (anisotropic > 0.0f) {
+         T = T_in;
+         const float aspect = sqrtf(1.0f - anisotropic * 0.9f);
+         alpha_x /= aspect;
+         alpha_y *= aspect;
+         if (anisotropic_rotation != 0.0f) {
+           T = rotate_around_axis(T, N, anisotropic_rotation * M_2PI_F);
+         }
+       }
+       Metal m(N, T, alpha_x, alpha_y);
+       o[0] = m.bsdf->alpha_x;
+       o[1] = m.bsdf->alpha_y;
+       put3(o + 2, m.bsdf->T);
+     }},
+    /* 各向异性 GGX 闭包（F82-tint 与广义 Schlick，无薄膜、纯反射） */
+    {"microfacet_ggx_preserve_energy_aniso", 11, 4, [](const float *i, float *o) {
+       Metal m(get3(i), zero_float3(), i[6], i[7]);
+       microfacet_ggx_preserve_energy(kg, m.bsdf, get3(i + 3), get3(i + 8));
+       o[0] = m.bsdf->energy_scale;
+       put3(o + 1, m.bsdf->weight);
+     }},
+    {"bsdf_microfacet_setup_fresnel_f82_tint_aniso", 14, 7, [](const float *i, float *o) {
+       Metal m(get3(i), zero_float3(), i[6], i[7]);
+       m.fresnel.f0 = get3(i + 8);
+       bsdf_microfacet_setup_fresnel_f82_tint(kg, m.bsdf, get3(i + 3), &m.fresnel, get3(i + 11), true);
+       put3(o, m.fresnel.b);
+       o[3] = m.bsdf->energy_scale;
+       put3(o + 4, m.bsdf->weight);
+     }},
+    {"bsdf_microfacet_setup_fresnel_f82_tint_aniso_plain", 14, 7, [](const float *i, float *o) {
+       Metal m(get3(i), zero_float3(), i[6], i[7]);
+       m.fresnel.f0 = get3(i + 8);
+       bsdf_microfacet_setup_fresnel_f82_tint(kg, m.bsdf, get3(i + 3), &m.fresnel, get3(i + 11), false);
+       put3(o, m.fresnel.b);
+       o[3] = m.bsdf->energy_scale;
+       put3(o + 4, m.bsdf->weight);
+     }},
+    {"bsdf_microfacet_estimate_albedo_f82_tint_aniso", 11, 3, [](const float *i, float *o) {
+       Metal m(get3(i), zero_float3(), i[6], i[7], get3(i + 8), zero_float3(), 1.0f);
+       put3(o, bsdf_microfacet_estimate_albedo(kg, get3(i + 3), m.bsdf, true, true));
+     }},
+    {"bsdf_microfacet_eval_ggx_aniso", 20, 4, [](const float *i, float *o) {
+       Metal m(get3(i), get3(i + 3), i[12], i[13], get3(i + 14), get3(i + 17), 1.0f);
+       float pdf = 0.0f;
+       const Spectrum e = bsdf_microfacet_eval<MicrofacetType::GGX>(kg, &m.sc, get3(i + 6), get3(i + 9), &pdf);
+       eval_out(o, e, pdf);
+     }},
+    {"bsdf_microfacet_ggx_eval_aniso", 21, 4, [](const float *i, float *o) {
+       Metal m(get3(i), get3(i + 3), i[12], i[13], get3(i + 14), get3(i + 17), i[20]);
+       float pdf = 0.0f;
+       const Spectrum e = bsdf_microfacet_ggx_eval(kg, &m.sc, get3(i + 6), get3(i + 9), &pdf);
+       eval_out(o, e, pdf);
+     }},
+    {"bsdf_microfacet_sample_ggx_aniso", 22, 8, [](const float *i, float *o) {
+       Metal m(get3(i), get3(i + 3), i[12], i[13], get3(i + 14), get3(i + 17), 1.0f);
+       Spectrum eval = zero_spectrum();
+       float3 wo = zero_float3();
+       float pdf = 0.0f, eta;
+       float2 rough;
+       const int label = bsdf_microfacet_sample<MicrofacetType::GGX>(kg, &m.sc, get3(i + 6), get3(i + 9), make_float3(i[20], i[21], 0.0f), &eval, &wo, &pdf, &rough, &eta);
+       sample_out(o, label, eval, wo, pdf);
+     }},
+    {"bsdf_microfacet_ggx_sample_aniso", 23, 8, [](const float *i, float *o) {
+       Metal m(get3(i), get3(i + 3), i[12], i[13], get3(i + 14), get3(i + 17), i[20]);
+       Spectrum eval = zero_spectrum();
+       float3 wo = zero_float3();
+       float pdf = 0.0f, eta;
+       float2 rough;
+       const int label = bsdf_microfacet_ggx_sample(kg, &m.sc, get3(i + 6), get3(i + 9), make_float3(i[21], i[22], 0.0f), &eval, &wo, &pdf, &rough, &eta);
+       sample_out(o, label, eval, wo, pdf);
+     }},
+    {"bsdf_microfacet_estimate_albedo_generalized_schlick_aniso", 22, 3, [](const float *i, float *o) {
+       Dielectric d(get3(i), zero_float3(), i[6], i[7], i + 8);
+       put3(o, bsdf_microfacet_estimate_albedo(kg, get3(i + 3), d.bsdf, true, true));
+     }},
+    {"bsdf_microfacet_setup_fresnel_generalized_schlick_aniso", 22, 7, [](const float *i, float *o) {
+       Dielectric d(get3(i), zero_float3(), i[6], i[7], i + 8);
+       bsdf_microfacet_setup_fresnel_generalized_schlick(kg, d.bsdf, get3(i + 3), &d.fresnel, true);
+       put3(o, d.fresnel.f0);
+       o[3] = d.bsdf->energy_scale;
+       put3(o + 4, d.bsdf->weight);
+     }},
+    {"bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_plain", 22, 7, [](const float *i, float *o) {
+       Dielectric d(get3(i), zero_float3(), i[6], i[7], i + 8);
+       bsdf_microfacet_setup_fresnel_generalized_schlick(kg, d.bsdf, get3(i + 3), &d.fresnel, false);
+       put3(o, d.fresnel.f0);
+       o[3] = d.bsdf->energy_scale;
+       put3(o + 4, d.bsdf->weight);
+     }},
+    {"bsdf_microfacet_eval_ggx_generalized_schlick_aniso", 28, 4, [](const float *i, float *o) {
+       Dielectric d(get3(i), get3(i + 3), i[12], i[13], i + 14);
+       float pdf = 0.0f;
+       const Spectrum e = bsdf_microfacet_eval<MicrofacetType::GGX>(kg, &d.sc, get3(i + 6), get3(i + 9), &pdf);
+       eval_out(o, e, pdf);
+     }},
+    {"bsdf_microfacet_ggx_eval_generalized_schlick_aniso", 29, 4, [](const float *i, float *o) {
+       Dielectric d(get3(i), get3(i + 3), i[12], i[13], i + 14, i[28]);
+       float pdf = 0.0f;
+       const Spectrum e = bsdf_microfacet_ggx_eval(kg, &d.sc, get3(i + 6), get3(i + 9), &pdf);
+       eval_out(o, e, pdf);
+     }},
+    {"bsdf_microfacet_sample_ggx_generalized_schlick_aniso", 30, 8, [](const float *i, float *o) {
+       Dielectric d(get3(i), get3(i + 3), i[12], i[13], i + 14);
+       Spectrum eval = zero_spectrum();
+       float3 wo = zero_float3();
+       float pdf = 0.0f, eta;
+       float2 rough;
+       const int label = bsdf_microfacet_sample<MicrofacetType::GGX>(kg, &d.sc, get3(i + 6), get3(i + 9), make_float3(i[28], i[29], 0.0f), &eval, &wo, &pdf, &rough, &eta);
+       sample_out(o, label, eval, wo, pdf);
+     }},
+    {"bsdf_microfacet_ggx_sample_generalized_schlick_aniso", 31, 8, [](const float *i, float *o) {
+       Dielectric d(get3(i), get3(i + 3), i[12], i[13], i + 14, i[28]);
+       Spectrum eval = zero_spectrum();
+       float3 wo = zero_float3();
+       float pdf = 0.0f, eta;
+       float2 rough;
+       const int label = bsdf_microfacet_ggx_sample(kg, &d.sc, get3(i + 6), get3(i + 9), make_float3(i[29], i[30], 0.0f), &eval, &wo, &pdf, &rough, &eta);
+       sample_out(o, label, eval, wo, pdf);
      }},
 };
 

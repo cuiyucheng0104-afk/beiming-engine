@@ -552,3 +552,105 @@ fn fast_atan2f(y: f32, x: f32) -> f32 {
 fn vector_angle(a: vec3f, b: vec3f) -> f32 {
   return 2.0 * fast_atan2f(len_ccl(a - b), len_ccl(a + b));
 }
+
+// util/math_base.h:63: M_2PI_F
+const M_2PI_F: f32 = 6.2831853071795864;
+
+// 按整数位逐分量判断是否有限（不用浮点比较，避免快速数学折掉 NaN 比较；口径同 imaging.wgsl 的 isfinite_safe）
+fn vec3_finite(v: vec3f) -> bool {
+  return all((bitcast<vec3u>(v) & vec3u(0x7fffffffu)) < vec3u(0x7f800000u));
+}
+
+// 尺度无关的单位化：先按最大绝对分量缩放到 [-1, 1]，极短（如 1e-25）或极大（如 1e25）向量都能安全求方向而不下溢或溢出；
+// 零向量、非规格化极小量或非有限输入返回 vec3f(0.0)
+fn safe_unit_vec3(v: vec3f) -> vec3f {
+  if (!vec3_finite(v)) {
+    return vec3f(0.0);
+  }
+  let m = max(abs(v.x), max(abs(v.y), abs(v.z)));
+  if (m < 1.17549435e-38) {
+    return vec3f(0.0);
+  }
+  let s = v / m;
+  let l2 = dot(s, s);
+  if ((bitcast<u32>(l2) & 0x7fffffffu) >= 0x7f800000u || l2 <= 0.0) {
+    return vec3f(0.0);
+  }
+  let u = s / sqrt(l2);
+  let u2 = dot(u, u);
+  if (!vec3_finite(u) || u2 < 0.99 || u2 > 1.01) {
+    return vec3f(0.0);
+  }
+  return u;
+}
+
+// kernel/sample/mapping.h:46-68: make_orthonormals_tangent / make_orthonormals_safe_tangent(N, T, &a, &b)。
+// 常规非退化输入逐位同 Cycles make_orthonormals_tangent；先用尺度无关单位化判共线与有限性，使极短/极大正交切线保持方向，
+// 零长、与 N 近共线（含 16 位法线量化误差量级）或非有限输入则照 make_orthonormals_safe_tangent 回退到 make_orthonormals(N)
+fn make_orthonormals_tangent(N: vec3f, T: vec3f) -> Orthonormals {
+  let t = safe_unit_vec3(T);
+  if (dot(t, t) > 0.5 && vec3_finite(N)) {
+    let cu = cross(N, t);
+    if (dot(cu, cu) > 1e-8) {
+      let c = cross(N, T);
+      let l2 = dot(c, c);
+      var b: vec3f;
+      if (vec3_finite(c) && (bitcast<u32>(l2) & 0x7fffffffu) < 0x7f800000u && l2 > 1e-30) {
+        b = c / sqrt(l2);
+      } else {
+        b = safe_unit_vec3(cu);
+      }
+      let b2 = dot(b, b);
+      if (vec3_finite(b) && b2 >= 0.99 && b2 <= 1.01) {
+        return Orthonormals(cross(b, N), b);
+      }
+    }
+  }
+  return make_orthonormals(N);
+}
+
+// util/math_float3.h:763-781: rotate_around_axis
+fn rotate_around_axis(p: vec3f, axis: vec3f, angle: f32) -> vec3f {
+  let costheta = cos(angle);
+  let sintheta = sin(angle);
+
+  let rx = ((costheta + (1.0 - costheta) * axis.x * axis.x) * p.x) +
+           (((1.0 - costheta) * axis.x * axis.y - axis.z * sintheta) * p.y) +
+           (((1.0 - costheta) * axis.x * axis.z + axis.y * sintheta) * p.z);
+
+  let ry = (((1.0 - costheta) * axis.x * axis.y + axis.z * sintheta) * p.x) +
+           ((costheta + (1.0 - costheta) * axis.y * axis.y) * p.y) +
+           (((1.0 - costheta) * axis.y * axis.z - axis.x * sintheta) * p.z);
+
+  let rz = (((1.0 - costheta) * axis.x * axis.z - axis.y * sintheta) * p.x) +
+           (((1.0 - costheta) * axis.y * axis.z + axis.x * sintheta) * p.y) +
+           ((costheta + (1.0 - costheta) * axis.z * axis.z) * p.z);
+
+  return vec3f(rx, ry, rz);
+}
+
+// kernel/svm/closure.h:306-319 原理化 BSDF 按各向异性与旋转算出的 (alpha_x, alpha_y, T)
+struct PrincipledAniso {
+  alpha_x: f32,
+  alpha_y: f32,
+  T: vec3f,
+}
+
+// kernel/svm/closure.h:306-319 与 kernel/closure/bsdf_microfacet.h:1064-1065（bsdf_microfacet_ggx_setup）：
+// roughness、anisotropic 由调用方先 saturate；anisotropic > 0 时才拉伸并旋转切线，否则 T 给零向量、alpha_x == alpha_y。
+// 末尾照 bsdf_microfacet_ggx_setup 把 alpha_x、alpha_y saturate
+fn principled_anisotropy(roughness: f32, anisotropic: f32, anisotropic_rotation: f32, T: vec3f, N: vec3f) -> PrincipledAniso {
+  var alpha_x = sqr(roughness);
+  var alpha_y = sqr(roughness);
+  var tangent = vec3f(0.0);
+  if (anisotropic > 0.0) {
+    tangent = T;
+    let aspect = sqrt(1.0 - anisotropic * 0.9);
+    alpha_x /= aspect;
+    alpha_y *= aspect;
+    if (anisotropic_rotation != 0.0) {
+      tangent = rotate_around_axis(tangent, N, anisotropic_rotation * M_2PI_F);
+    }
+  }
+  return PrincipledAniso(saturate(alpha_x), saturate(alpha_y), tangent);
+}
