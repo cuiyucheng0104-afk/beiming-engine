@@ -1754,10 +1754,10 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
 test('端到端：N2b 次表面散射/半透漫射的 WGSL 函数逐一故意改错一项，报出是哪个函数', { timeout: 900_000 }, async t => {
   const sssFile = 'shaders/sss.wgsl', ssrc = await readFile(`${CORE}/${sssFile}`, 'utf8');
   const N2B_SSS = FUNCTIONS.filter(f => f.file === sssFile).map(f => f.name);
-  assert.equal(N2B_SSS.length, 31);
+  assert.equal(N2B_SSS.length, 38);
   for (const [from, to, expect, nIn, nOut] of [
     ['return select(exp(-sigma * t), vec3f(1.0), sigma == vec3f(0.0));', 'return select(exp(-sigma * t * 1.05), vec3f(1.0), sigma == vec3f(0.0));',
-      ['volume_color_transmittance', 'subsurface_random_walk_pdf'], 4, 3],
+      ['volume_color_transmittance', 'subsurface_random_walk_pdf', 'pdf_exponential_distribution', 'volume_emission_integrate'], 4, 3],
     ['return weights / sum_weights;', 'return vec3f(1.0 / 3.0);',
       ['volume_sample_channel_pdf', 'volume_sample_channel'], 6, 3],
     ['return (1.0 - sqr(g)) / (M_4PI_F * fac * safe_sqrtf(fac));', 'return (1.0 - sqr(g)) / (M_4PI_F * fac * safe_sqrtf(fac)) * 1.05;',
@@ -1786,6 +1786,20 @@ test('端到端：N2b 次表面散射/半透漫射的 WGSL 函数逐一故意改
       ['bsdf_translucent_eval'], 6, 4],
     ['let s = sample_cos_hemisphere(-N, rand);', 'let s = sample_cos_hemisphere(N, rand);',
       ['bsdf_translucent_sample'], 8, 8],
+    ['return clamp(t_min - log(arg) / lambda, t_min, t_max);', 'return clamp(t_min - log(arg) / (lambda * 1.05), t_min, t_max);',
+      ['sample_exponential_distribution'], 4, 1],
+    ['let normal_pdf = select(vec3f(thin_pdf), num / safe_att, att > vec3f(0.0));', 'let normal_pdf = select(vec3f(thin_pdf), num / safe_att * 1.05, att > vec3f(0.0));',
+      ['pdf_exponential_distribution'], 6, 3],
+    ['let t_ = D * (sc.x / sc.y);', 'let t_ = D * (sc.x / sc.y) * 1.05;',
+      ['volume_equiangular_sample'], 12, 2],
+    ['let t_ = sample_t - delta;', 'let t_ = (sample_t - delta) * 1.05;',
+      ['volume_equiangular_pdf'], 12, 1],
+    ['let factor = select(vec3f(t), select(taylor, exact, optical_depth > vec3f(1e-2)), nz);', 'let factor = select(vec3f(t), select(taylor, exact, optical_depth > vec3f(1e-2)), nz) * 1.05;',
+      ['volume_emission_integrate'], 7, 3],
+    ['let abs_col = max(sqrt(max(absorption_color, vec3f(0.0))), vec3f(0.0));', 'let abs_col = max(absorption_color, vec3f(0.0));',
+      ['principled_volume_coeffs'], 11, 9],
+    ['let t = -pn / dn;', 'let t = -pn / dn * 1.05;',
+      ['ray_plane_valid_segment'], 11, 3],
   ]) {
     await breakOne(t, sssFile, ssrc, from, to, expect, nIn, nOut, N2B_SSS);
   }
@@ -1927,7 +1941,7 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
   let hg_neg = phase_henyey_greenstein_sample(N, -0.99, vec2f(u0, u1));
   let vdh_neg = subsurface_random_walk_coefficients(vec3f(0.7, 0.4, 0.2), vec3f(0.1), -0.99, true, vec3f(1.0));
   let chi_hi = subsurface_random_walk_coefficients(vec3f(0.7, 0.4, 0.2), vec3f(0.1), 0.9, false, vec3f(1.0));
-  let o = k * 14u;
+  let o = k * 16u;
   fout[o] = g_rw.w;
   fout[o + 1u] = length(g_rw.xyz);
   fout[o + 2u] = g_sk.w;
@@ -1935,13 +1949,15 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
   fout[o + 4u] = b_zero.r + b_zero.h + b_pdf0 + r_zero.x + r_zero.y + r_zero.z;
   fout[o + 5u] = c_vdh0.throughput.x + c_chi0.throughput.x;
   fout[o + 6u] = c_vdh0.sigma_t.x + c_chi0.sigma_t.x;
-  fout[o + 7u] = ch_pdf0.x + ch_pdf0.y + ch_pdf0.z;
-  fout[o + 8u] = length(hg_pos.wo);
-  fout[o + 9u] = hg_pos.pdf;
-  fout[o + 10u] = length(hg_neg.wo);
-  fout[o + 11u] = hg_neg.pdf;
-  fout[o + 12u] = vdh_neg.alpha.x + vdh_neg.sigma_t.x;
-  fout[o + 13u] = chi_hi.alpha.x + chi_hi.sigma_t.x;
+  fout[o + 7u] = ch_pdf0.x;
+  fout[o + 8u] = ch_pdf0.y;
+  fout[o + 9u] = ch_pdf0.z;
+  fout[o + 10u] = length(hg_pos.wo);
+  fout[o + 11u] = hg_pos.pdf;
+  fout[o + 12u] = length(hg_neg.wo);
+  fout[o + 13u] = hg_neg.pdf;
+  fout[o + 14u] = vdh_neg.alpha.x + vdh_neg.sigma_t.x;
+  fout[o + 15u] = chi_hi.alpha.x + chi_hi.sigma_t.x;
 }`;
   // 确定性伪随机 [0,1)^2
   const inp = new Float32Array(N1D * 2);
@@ -1952,7 +1968,7 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
   const edgeInp = inp.subarray(0, NEDGE * 2);
   const sr = await gpuOnly(t, () => runGpu([
     { name: 'n2b_stats', code: statsWgsl, input: inp, n: N1D, nOut: 10 },
-    { name: 'n2b_edges', code: edgeWgsl, input: edgeInp, n: NEDGE, nOut: 14 },
+    { name: 'n2b_edges', code: edgeWgsl, input: edgeInp, n: NEDGE, nOut: 16 },
   ]));
   if (!sr) return;
   const out = sr.outputs[0];
@@ -1994,8 +2010,8 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
   }
   const edgeOut = sr.outputs[1];
   for (let k = 0; k < NEDGE; k++) {
-    const b = k * 14;
-    for (let j = 0; j < 14; j++) {
+    const b = k * 16;
+    for (let j = 0; j < 16; j++) {
       assert.ok(Number.isFinite(edgeOut[b + j]), `n2b_edges 样本 ${k} 第 ${j} 项非有限：${edgeOut[b + j]}`);
     }
     assert.equal(edgeOut[b], 1, `擦边 RW 入口应有效：w=${edgeOut[b]}`);
@@ -2005,10 +2021,12 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
     assert.equal(edgeOut[b + 4], 0, `零半径 Burley/Dipole 应全为 0：${edgeOut[b + 4]}`);
     assert.equal(edgeOut[b + 5], 0, `零反照率 VdH/Chiang throughput 应为 0：${edgeOut[b + 5]}`);
     assert.ok(edgeOut[b + 6] > 0, `零半径 sigma_t 应有限且为正：${edgeOut[b + 6]}`);
-    assert.ok(Math.abs(edgeOut[b + 7] - 1) < 1e-5, `零反照率通道 PDF 应均匀归一：sum=${edgeOut[b + 7]}`);
-    assert.ok(Math.abs(edgeOut[b + 8] - 1) < 1e-4 && edgeOut[b + 9] > 0, `HG g=+0.99 异常：len=${edgeOut[b + 8]} pdf=${edgeOut[b + 9]}`);
-    assert.ok(Math.abs(edgeOut[b + 10] - 1) < 1e-4 && edgeOut[b + 11] > 0, `HG g=-0.99 异常：len=${edgeOut[b + 10]} pdf=${edgeOut[b + 11]}`);
-    assert.ok(edgeOut[b + 12] > 0 && edgeOut[b + 13] > 0, `各向异性端点系数异常：vdh=${edgeOut[b + 12]} chi=${edgeOut[b + 13]}`);
+    for (let c = 0; c < 3; c++) {
+      assert.ok(Math.abs(edgeOut[b + 7 + c] - 1 / 3) < 1e-5, `零反照率通道 ${c} PDF 应接近 1/3：${edgeOut[b + 7 + c]}`);
+    }
+    assert.ok(Math.abs(edgeOut[b + 10] - 1) < 1e-4 && edgeOut[b + 11] > 0, `HG g=+0.99 异常：len=${edgeOut[b + 10]} pdf=${edgeOut[b + 11]}`);
+    assert.ok(Math.abs(edgeOut[b + 12] - 1) < 1e-4 && edgeOut[b + 13] > 0, `HG g=-0.99 异常：len=${edgeOut[b + 12]} pdf=${edgeOut[b + 13]}`);
+    assert.ok(edgeOut[b + 14] > 0 && edgeOut[b + 15] > 0, `各向异性端点系数异常：vdh=${edgeOut[b + 14]} chi=${edgeOut[b + 15]}`);
   }
   const bChi = chi2Test(burleyObs, burleyExp);
   const dChi = chi2Test(dwObs, dwExp);
@@ -2023,4 +2041,190 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
   assert.ok(rwLenErr < 1e-5 && skLenErr < 1e-5, `入口散射方向未归一化：rw=${rwLenErr} sk=${skLenErr}`);
   // Random Walk Skin 有 50% 漫射入口（对称，skX<0 占 50%）+ 50% 折射入口（wi.x=+0.6 -> 折射偏向 -X），总计 skX<0 显著高于 0.5 且低于 0.95
   assert.ok(skinNegFrac > 0.65 && skinNegFrac < 0.95, `Skin 50/50 漫射+折射入口分布异常：skinNegX=${skinNegFrac}`);
+});
+
+test('端到端：均质体积统计与边界验证（指数/等角 1D χ²、距离+等角 MIS 无偏积分、小光学厚度泰勒展开、零/极高密度边界与等角负对照）', { timeout: 600_000 }, async t => {
+  const N = 200_000;
+  const volStatsWgsl = `${shaderSource()}
+${LUT_PRELUDE}
+@group(0) @binding(0) var<storage, read> fin: array<f32>;
+@group(0) @binding(1) var<storage, read_write> fout: array<f32>;
+fn vol_power_h(a: f32, b: f32) -> f32 {
+  let a2 = a * a;
+  let b2 = b * b;
+  return a2 / (a2 + b2);
+}
+@compute @workgroup_size(64)
+fn fncheck_main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+  let k = gid.y * nwg.x * 64u + gid.x;
+  let n = arrayLength(&fin) / 2u;
+  if (k >= n) { return; }
+  let u0 = fin[k * 2u];
+  let u1 = fin[k * 2u + 1u];
+  let ray_P = vec3f(0.0, 0.0, 0.0);
+  let ray_D = vec3f(0.0, 0.0, 1.0);
+  let light_P = vec3f(0.6, 0.0, 1.5);
+  let t_min = 0.25;
+  let t_max = 3.25;
+  let sigma = 0.8;
+  // 0: 有界指数采样 t；1: 有界指数 PDF 与等角 PDF 自洽
+  let t_exp = sample_exponential_distribution(u0, sigma, t_min, t_max);
+  // 1..2: 等角采样 t 与 pdf、以及 volume_equiangular_pdf 复算残差
+  let eq = volume_equiangular_sample(ray_P, ray_D, light_P, t_min, t_max, u0);
+  let eq_pdf_check = volume_equiangular_pdf(ray_P, ray_D, light_P, t_min, t_max, eq.x);
+  // 3: 50/50 距离 + 等角幂启发 MIS 无偏积分估算 int_{t_min}^{t_max} exp(-sigma*t) / |P(t) - light_P|^2 dt
+  var mis_est = 0.0;
+  if (u1 < 0.5) {
+    let xi = u1 * 2.0;
+    let dt = sample_exponential_distribution(xi, sigma, t_min, t_max);
+    let pd = pdf_exponential_distribution(dt, vec3f(sigma), t_min, t_max).x;
+    let pe = volume_equiangular_pdf(ray_P, ray_D, light_P, t_min, t_max, dt);
+    let dvec = ray_P + ray_D * dt - light_P;
+    mis_est = exp(-sigma * dt) / dot(dvec, dvec) * (2.0 * vol_power_h(pd, pe) / pd);
+  } else {
+    let xi = (u1 - 0.5) * 2.0;
+    let es = volume_equiangular_sample(ray_P, ray_D, light_P, t_min, t_max, xi);
+    let dt = es.x;
+    let pe = es.y;
+    let pd = pdf_exponential_distribution(dt, vec3f(sigma), t_min, t_max).x;
+    let dvec = ray_P + ray_D * dt - light_P;
+    mis_est = exp(-sigma * dt) / dot(dvec, dvec) * (2.0 * vol_power_h(pe, pd) / pe);
+  }
+  // 4: 负对照样本（故意丢掉 delta 偏移：用 light_P = (0.6, 0, 0) 采出的点去检 [0.25, 3.25] 原目标等角分布必被 χ² 抓出）
+  let eq_bad = volume_equiangular_sample(ray_P, ray_D, vec3f(0.6, 0.0, 0.0), t_min, t_max, u0);
+  let o = k * 5u;
+  fout[o] = t_exp;
+  fout[o + 1u] = eq.x;
+  fout[o + 2u] = abs(eq.y - eq_pdf_check) / max(eq.y, 1e-12);
+  fout[o + 3u] = mis_est;
+  fout[o + 4u] = eq_bad.x;
+}`;
+  const volEdgeWgsl = `${shaderSource()}
+${LUT_PRELUDE}
+@group(0) @binding(0) var<storage, read> fin: array<f32>;
+@group(0) @binding(1) var<storage, read_write> fout: array<f32>;
+@compute @workgroup_size(64)
+fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
+  let k = gid.x;
+  let n = arrayLength(&fin) / 2u;
+  if (k >= n) { return; }
+  let u0 = fin[k * 2u];
+  let u1 = fin[k * 2u + 1u];
+  // 0..2: 零密度 + INF 边界（无 0 * INF = NaN）
+  let tr_zero_inf = volume_color_transmittance(vec3f(0.0, 1.5, 0.0), 1.0e30);
+  let exp_zero = sample_exponential_distribution(u0, 0.0, 1.0, 5.0);
+  let pdf_zero = pdf_exponential_distribution(2.5, vec3f(0.0, 2.0, 1.0e4), 1.0, 5.0);
+  // 3..4: 极高密度（sigma_t = 1e4）采样与透射不产生 NaN/Inf
+  let exp_hi = sample_exponential_distribution(u0, 1.0e4, 0.5, 2.5);
+  let tr_hi = volume_color_transmittance(vec3f(1.0e4, 1.0e4, 1.0e4), 2.0);
+  // 7..10: 小光学厚度三阶泰勒展开（sigma_t * t = 1e-7, 5e-6, 0）及过渡段 (1e-5, 1e-2] 对双精度真值
+  let em_tiny = volume_emission_integrate(vec3f(2.0), vec3f(1.0e-7, 5.0e-6, 0.0), 1.0);
+  let od_mid = 1.0e-5 * pow(1000.0, u0); // [1e-5, 1e-2]
+  let em_mid = volume_emission_integrate(vec3f(1.0), vec3f(od_mid, od_mid, od_mid), 1.0).x;
+  // 11..12: 等角采样退化情况（D = 0、t_max = 1e30）
+  let eq_collinear = volume_equiangular_sample(vec3f(0.0), vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, 2.0), 0.0, 4.0, u0);
+  let eq_inf = volume_equiangular_sample(vec3f(0.0), vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 2.0), 0.0, 1.0e30, u1);
+  // 13..14: 平行于面光平面的有效区间（dn = 0）正/背两支
+  let seg_pos = ray_plane_valid_segment(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, 0.5), vec3f(1.0, 0.0, 0.0), 0.0, 5.0);
+  let seg_neg = ray_plane_valid_segment(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, -0.5), vec3f(1.0, 0.0, 0.0), 0.0, 5.0);
+  let o = k * 15u;
+  fout[o] = tr_zero_inf.x;
+  fout[o + 1u] = tr_zero_inf.y;
+  fout[o + 2u] = exp_zero;
+  fout[o + 3u] = pdf_zero.x;
+  fout[o + 4u] = pdf_zero.z;
+  fout[o + 5u] = exp_hi;
+  fout[o + 6u] = tr_hi.x;
+  fout[o + 7u] = em_tiny.x;
+  fout[o + 8u] = em_tiny.y;
+  fout[o + 9u] = em_tiny.z;
+  fout[o + 10u] = em_mid;
+  fout[o + 11u] = eq_collinear.y;
+  fout[o + 12u] = eq_inf.y;
+  fout[o + 13u] = seg_pos.z;
+  fout[o + 14u] = seg_neg.z;
+}`;
+  const inp = new Float32Array(N * 2);
+  let st = 0x2468ace1;
+  const rnd = () => { st = (Math.imul(st, 1664525) + 1013904223) >>> 0; return (st + 0.5) / 4294967296; };
+  for (let i = 0; i < N * 2; i++) inp[i] = rnd();
+  const NEDGE = 4096;
+  const sr = await gpuOnly(t, () => runGpu([
+    { name: 'vol_homo_stats', code: volStatsWgsl, input: inp, n: N, nOut: 5 },
+    { name: 'vol_homo_edges', code: volEdgeWgsl, input: inp.subarray(0, NEDGE * 2), n: NEDGE, nOut: 15 },
+  ]));
+  if (!sr) return;
+  const out = sr.outputs[0];
+  const BINS = 40;
+  const tMin = 0.25, tMax = 3.25, sigma = 0.8, delta = 1.5, D = 0.6;
+  const expObs = new Float64Array(BINS), expExp = new Float64Array(BINS);
+  const eqObs = new Float64Array(BINS), eqBadObs = new Float64Array(BINS), eqExp = new Float64Array(BINS);
+  const expAtt = 1 - Math.exp(-sigma * (tMax - tMin));
+  const expCdf = x => (1 - Math.exp(-sigma * (x - tMin))) / expAtt;
+  const thA = Math.atan2(tMin - delta, D), thB = Math.atan2(tMax - delta, D), thD = thB - thA;
+  const eqCdf = x => (Math.atan2(x - delta, D) - thA) / thD;
+  for (let b = 0; b < BINS; b++) {
+    const x0 = tMin + (tMax - tMin) * b / BINS;
+    const x1 = tMin + (tMax - tMin) * (b + 1) / BINS;
+    expExp[b] = N * (expCdf(x1) - expCdf(x0));
+    eqExp[b] = N * (eqCdf(x1) - eqCdf(x0));
+  }
+  // 高精度梯形数值真值 int_{tMin}^{tMax} exp(-sigma*t) / (D^2 + (t-delta)^2) dt
+  let refInt = 0;
+  const STEPS = 100_000, dtRef = (tMax - tMin) / STEPS;
+  for (let s = 0; s < STEPS; s++) {
+    const tm = tMin + (s + 0.5) * dtRef;
+    refInt += Math.exp(-sigma * tm) / (D * D + (tm - delta) * (tm - delta)) * dtRef;
+  }
+  let maxPdfRelErr = 0, misSum = 0, misSq = 0;
+  for (let k = 0; k < N; k++) {
+    const b = k * 5;
+    for (let j = 0; j < 5; j++) assert.ok(Number.isFinite(out[b + j]), `vol_homo_stats[${k}][${j}] 非有限：${out[b + j]}`);
+    const te = out[b], tq = out[b + 1], rel = out[b + 2], est = out[b + 3], tqBad = out[b + 4];
+    assert.ok(te >= tMin - 1e-6 && te <= tMax + 1e-6, `指数采样越界：${te}`);
+    assert.ok(tq >= tMin - 1e-6 && tq <= tMax + 1e-6, `等角采样越界：${tq}`);
+    if (rel > maxPdfRelErr) maxPdfRelErr = rel;
+    misSum += est;
+    misSq += est * est;
+    const be = Math.min(BINS - 1, Math.max(0, Math.floor(((te - tMin) / (tMax - tMin)) * BINS)));
+    const bq = Math.min(BINS - 1, Math.max(0, Math.floor(((tq - tMin) / (tMax - tMin)) * BINS)));
+    const bqBad = Math.min(BINS - 1, Math.max(0, Math.floor(((tqBad - tMin) / (tMax - tMin)) * BINS)));
+    expObs[be]++;
+    eqObs[bq]++;
+    eqBadObs[bqBad]++;
+  }
+  const expChi = chi2Test(expObs, expExp);
+  const eqChi = chi2Test(eqObs, eqExp);
+  const eqBadChi = chi2Test(eqBadObs, eqExp);
+  const misMean = misSum / N;
+  const misSe = Math.sqrt(Math.max(misSq / N - misMean * misMean, 0) / N);
+  const misZ = Math.abs(misMean - refInt) / misSe;
+  const edgeOut = sr.outputs[1];
+  for (let k = 0; k < NEDGE; k++) {
+    const b = k * 15;
+    for (let j = 0; j < 15; j++) assert.ok(Number.isFinite(edgeOut[b + j]), `vol_homo_edges[${k}][${j}] 非有限：${edgeOut[b + j]}`);
+    assert.equal(edgeOut[b], 1, `sigma_t=0 且 t=INF 透射应为 1：${edgeOut[b]}`);
+    assert.equal(edgeOut[b + 1], 0, `sigma_t=1.5 且 t=INF 透射应为 0：${edgeOut[b + 1]}`);
+    assert.ok(edgeOut[b + 2] >= 1 && edgeOut[b + 2] <= 5, `lambda=0 回退均匀采样越界：${edgeOut[b + 2]}`);
+    assert.equal(edgeOut[b + 3], 0, `lambda=0 通道 PDF 应为 0：${edgeOut[b + 3]}`);
+    assert.ok(edgeOut[b + 4] >= 0, `高密度 PDF 应非负有限：${edgeOut[b + 4]}`);
+    assert.ok(edgeOut[b + 5] >= 0.5 && edgeOut[b + 5] <= 2.5, `高密度采样越界：${edgeOut[b + 5]}`);
+    assert.equal(edgeOut[b + 6], 0, `高密度透射应下溢为 0：${edgeOut[b + 6]}`);
+    assert.ok(Math.abs(edgeOut[b + 7] - 2.0 * (1 - 0.5e-7)) < 1e-6, `极小光学厚度 1e-7 自发光积分误差超限：${edgeOut[b + 7]}`);
+    assert.ok(Math.abs(edgeOut[b + 8] - 2.0 * (1 - 2.5e-6)) < 1e-5, `小光学厚度 5e-6 自发光积分误差超限：${edgeOut[b + 8]}`);
+    assert.equal(edgeOut[b + 9], 2.0, `零消光自发光积分应等于 E*t=2：${edgeOut[b + 9]}`);
+    const odMid = 1e-5 * Math.pow(1000, inp[k * 2]);
+    const refMid = -Math.expm1(-odMid) / odMid;
+    assert.ok(Math.abs(edgeOut[b + 10] - refMid) / refMid < 1e-6, `过渡段光学厚度 ${odMid} 自发光积分偏离双精度真值：got=${edgeOut[b + 10]} ref=${refMid}`);
+    assert.equal(edgeOut[b + 11], 0, `共线退化 D=0 等角采样 PDF 应安全返回 0：${edgeOut[b + 11]}`);
+    assert.ok(edgeOut[b + 12] >= 0, `t_max=INF 等角采样 PDF 应有限非负：${edgeOut[b + 12]}`);
+    assert.equal(edgeOut[b + 13], 1, `平行平面正侧应有效：${edgeOut[b + 13]}`);
+    assert.equal(edgeOut[b + 14], 0, `平行平面背侧应无效：${edgeOut[b + 14]}`);
+  }
+  t.diagnostic(`均质体积 1D χ²: exp p=${expChi.p.toExponential(2)} equi p=${eqChi.p.toExponential(2)} badEqui p=${eqBadChi.p.toExponential(2)} | equiPdfRel=${maxPdfRelErr.toExponential(2)} | MIS=${misMean.toFixed(6)} ref=${refInt.toFixed(6)} z=${misZ.toFixed(2)} | edges=${NEDGE} OK`);
+  assert.ok(expChi.p >= 1e-3, `有界指数 1D χ² 不过：p=${expChi.p}`);
+  assert.ok(eqChi.p >= 1e-3, `等角采样 1D χ² 不过：p=${eqChi.p}`);
+  assert.ok(eqBadChi.p < 1e-12, `等角采样负对照应被 χ² 明确抓出：p=${eqBadChi.p}`);
+  assert.ok(maxPdfRelErr < 1e-5, `等角采样与 PDF 复算相对残差超限：${maxPdfRelErr}`);
+  assert.ok(misZ < 4.0, `距离+等角 50/50 幂启发 MIS 积分有偏：mean=${misMean} ref=${refInt} z=${misZ}`);
 });

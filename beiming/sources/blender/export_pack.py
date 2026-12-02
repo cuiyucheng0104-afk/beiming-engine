@@ -70,12 +70,20 @@ def js_compact(value):
 
 
 def source_node(socket):
-    if not socket.is_linked:
-        return None
-    link, = socket.links
-    if link.is_muted or not link.is_valid or link.from_node.mute:
-        raise ValueError(f'{socket.name} 有无效或静音连线')
-    return link.from_node, link.from_socket.identifier
+    seen = set()
+    while socket.is_linked:
+        link, = socket.links
+        if link.is_muted or not link.is_valid or link.from_node.mute:
+            raise ValueError(f'{socket.name} 有无效或静音连线')
+        node = link.from_node
+        if node.type == 'REROUTE':
+            if node in seen:
+                raise ValueError(f'{socket.name} 的转接点成环')
+            seen.add(node)
+            socket = node.inputs[0]
+            continue
+        return node, link.from_socket.identifier
+    return None
 
 
 def constant(socket):
@@ -282,8 +290,10 @@ def _validate_sss_params(material_name, params):
 
 def _enabled_socket(shader, name):
     """返回同名且启用的输入插口；停用插口保留旧默认值，按契约必须忽略。"""
-    for sock in shader.inputs:
-        if (sock.identifier == name or sock.name == name) and getattr(sock, 'enabled', True):
+    inputs = shader.inputs
+    seq = inputs.values() if isinstance(inputs, dict) else inputs
+    for sock in seq:
+        if (getattr(sock, 'identifier', None) == name or getattr(sock, 'name', None) == name) and getattr(sock, 'enabled', True):
             return sock
     return None
 
@@ -355,6 +365,119 @@ def _translucent_entry(material, shader, scales, texspaces):
     return entry, {}
 
 
+def _read_volume_rgb(owner, shader, name, default):
+    sock = _enabled_socket(shader, name)
+    val = list(default) if sock is None else list(constant_value(sock))[:3]
+    if len(val) != 3 or any(not math.isfinite(x) or x < 0 for x in val):
+        raise GraphError('contract.unsupported-input', f'{owner}：体积节点 {shader.name} 的 {name} 分量必须有限且不小于 0')
+    return [float(x) for x in val]
+
+
+def _read_volume_float(owner, shader, name, default):
+    sock = _enabled_socket(shader, name)
+    val = float(default if sock is None else constant_value(sock))
+    if not math.isfinite(val):
+        raise GraphError('contract.unsupported-input', f'{owner}：体积节点 {shader.name} 的 {name} 必须有限')
+    return val
+
+
+def _volume_entry(owner, shader):
+    """提取均质体积节点（Volume Absorption / Volume Scatter / Principled Volume 均质子集）。"""
+    if shader.type in ('MIX_SHADER', 'ADD_SHADER'):
+        raise GraphError('contract.unsupported-input', f'{owner} 的 Volume 连接了闭包混合节点 {shader.bl_idname}（{shader.name}），核心不支持 Volume 端 Mix/Add Shader 组合')
+    if shader.type not in ('VOLUME_ABSORPTION', 'VOLUME_SCATTER', 'PRINCIPLED_VOLUME'):
+        raise GraphError('contract.unsupported-input', f'{owner} 的 Volume 仅支持 Volume Absorption / Volume Scatter / Principled Volume 均质节点（当前是 {shader.bl_idname}）')
+    for sock in shader.inputs:
+        if not getattr(sock, 'enabled', True):
+            continue
+        if sock.is_linked:
+            raise GraphError('contract.unsupported-input', f'{owner}：体积节点 {shader.name} 的 {sock.identifier} 接入了连线，非均匀/节点图驱动体积显式拒收')
+    if shader.type == 'VOLUME_ABSORPTION':
+        color = _read_volume_rgb(owner, shader, 'Color', [0.8, 0.8, 0.8])
+        density = _read_volume_float(owner, shader, 'Density', 1.0)
+        if density < 0:
+            raise GraphError('contract.unsupported-input', f'{owner}：Volume Absorption 的 Density 必须不小于 0')
+        return dict(homogeneous=True, kind='absorption', color=color, density=density)
+    if shader.type == 'VOLUME_SCATTER':
+        phase = getattr(shader, 'phase', 'HENYEY_GREENSTEIN')
+        if phase != 'HENYEY_GREENSTEIN':
+            raise GraphError('contract.unsupported-input', f'{owner}：Volume Scatter 的 phase={phase} 不支持，仅支持 HENYEY_GREENSTEIN')
+        color = _read_volume_rgb(owner, shader, 'Color', [0.8, 0.8, 0.8])
+        density = _read_volume_float(owner, shader, 'Density', 1.0)
+        aniso = _read_volume_float(owner, shader, 'Anisotropy', 0.0)
+        if density < 0:
+            raise GraphError('contract.unsupported-input', f'{owner}：Volume Scatter 的 Density 必须不小于 0')
+        if not -1.0 <= aniso <= 1.0:
+            raise GraphError('contract.unsupported-input', f'{owner}：Volume Scatter 的 Anisotropy 必须在 [-1, 1] 内')
+        return dict(homogeneous=True, kind='scatter', color=color, density=density, anisotropy=aniso)
+    # VOLUME_PRINCIPLED 均质子集
+    bb_intensity = _read_volume_float(owner, shader, 'Blackbody Intensity', 0.0)
+    if bb_intensity != 0.0:
+        raise GraphError('contract.unsupported-input', f'{owner}：Principled Volume 的 Blackbody Intensity={bb_intensity} 不支持黑体辐射，仅支持为 0')
+    color_attr = _enabled_socket(shader, 'Color Attribute')
+    if color_attr is not None and str(constant_value(color_attr)).strip():
+        raise GraphError('contract.unsupported-input', f'{owner}：Principled Volume 指定了 Color Attribute（非均匀体积属性），显式拒收')
+    density_attr = _enabled_socket(shader, 'Density Attribute')
+    if density_attr is not None:
+        da = str(constant_value(density_attr)).strip()
+        if da and da != 'density':
+            raise GraphError('contract.unsupported-input', f'{owner}：Principled Volume 指定了自定义 Density Attribute={da!r}（非均匀体积属性），显式拒收')
+    temp_attr = _enabled_socket(shader, 'Temperature Attribute')
+    if temp_attr is not None:
+        ta = str(constant_value(temp_attr)).strip()
+        if ta and ta != 'temperature':
+            raise GraphError('contract.unsupported-input', f'{owner}：Principled Volume 指定了自定义 Temperature Attribute={ta!r}，显式拒收')
+    color = _read_volume_rgb(owner, shader, 'Color', [0.5, 0.5, 0.5])
+    density = _read_volume_float(owner, shader, 'Density', 1.0)
+    aniso = _read_volume_float(owner, shader, 'Anisotropy', 0.0)
+    abs_color = _read_volume_rgb(owner, shader, 'Absorption Color', [0.0, 0.0, 0.0])
+    em_strength = _read_volume_float(owner, shader, 'Emission Strength', 0.0)
+    em_color = _read_volume_rgb(owner, shader, 'Emission Color', [1.0, 1.0, 1.0])
+    if density < 0:
+        raise GraphError('contract.unsupported-input', f'{owner}：Principled Volume 的 Density 必须不小于 0')
+    if not -1.0 <= aniso <= 1.0:
+        raise GraphError('contract.unsupported-input', f'{owner}：Principled Volume 的 Anisotropy 必须在 [-1, 1] 内')
+    if em_strength < 0:
+        raise GraphError('contract.unsupported-input', f'{owner}：Principled Volume 的 Emission Strength 必须不小于 0')
+    return dict(
+        homogeneous=True,
+        kind='principled',
+        color=color,
+        density=density,
+        anisotropy=aniso,
+        absorptionColor=abs_color,
+        emissionStrength=em_strength,
+        emissionColor=em_color,
+    )
+
+
+def _check_closed_manifold(obj, mesh, material_names):
+    """检查挂载物体体积的三角化网格是否为闭合流形：至少有三角形、无退化三角形且每条无向边恰好属于 2 个三角形。"""
+    mesh.calc_loop_triangles()
+    n_tris = len(mesh.loop_triangles)
+    if n_tris == 0:
+        raise GraphError('contract.unsupported-input', f'物体 {obj.name} 挂载了体积材质（{", ".join(material_names)}），但网格没有三角形，不是闭合流形')
+    tri_loops = mesh_field(mesh.loop_triangles, 'loops', 3, np.int32).reshape(-1, 3)
+    loop_verts = mesh_field(mesh.loops, 'vertex_index', 1, np.int32)
+    tri_verts = loop_verts[tri_loops]
+    if np.any((tri_verts[:, 0] == tri_verts[:, 1]) | (tri_verts[:, 1] == tri_verts[:, 2]) | (tri_verts[:, 2] == tri_verts[:, 0])):
+        raise GraphError('contract.unsupported-input', f'物体 {obj.name} 挂载了体积材质（{", ".join(material_names)}），但网格包含退化三角形，无法保证闭合体积堆栈')
+    e0 = np.sort(tri_verts[:, [0, 1]], axis=1)
+    e1 = np.sort(tri_verts[:, [1, 2]], axis=1)
+    e2 = np.sort(tri_verts[:, [2, 0]], axis=1)
+    edges = np.concatenate([e0, e1, e2], axis=0)
+    n_verts = max(len(mesh.vertices), 1)
+    keys = edges[:, 0].astype(np.int64) * np.int64(n_verts) + edges[:, 1].astype(np.int64)
+    _, counts = np.unique(keys, return_counts=True)
+    open_edges = int(np.sum(counts == 1))
+    non_manifold = int(np.sum(counts > 2))
+    if open_edges > 0 or non_manifold > 0:
+        raise GraphError(
+            'contract.unsupported-input',
+            f'物体 {obj.name} 挂载了体积材质（{", ".join(material_names)}），但网格不是闭合流形'
+            f'（边界开放边 {open_edges} 条、非流形边 {non_manifold} 条）：未闭合网格会导致体积堆栈泄漏，显式拒收。')
+
+
 def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACES):
     """scales：用这个材质的网格预乘进顶点的缩放（static_geometry），物体坐标的补偿要用；
     texspaces：用这个材质的网格的纹理空间 ((location, size), ...) 或不支持原因字符串，切线生成坐标要用"""
@@ -362,20 +485,32 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
     if not tree or not material.use_nodes:
         raise ValueError(f'{material.name} 没有 Principled BSDF 节点树')
     output = active_output(tree, 'OUTPUT_MATERIAL')
-    if any(s.is_linked for s in output.inputs if s.name != 'Surface'):
-        raise GraphError('contract.unsupported-input', f'{material.name} 有表面以外的输出连线')
+    if any(s.is_linked for s in output.inputs if s.name not in ('Surface', 'Volume')):
+        raise GraphError('contract.unsupported-input', f'{material.name} 有表面与体积以外的输出连线')
+    vol_sock = _enabled_socket(output, 'Volume')
+    vol_link = source_node(vol_sock) if vol_sock is not None else None
+    volume = _volume_entry(f'材质 {material.name}', vol_link[0]) if vol_link else None
     surface = source_node(output.inputs['Surface'])
     if not surface:
-        raise GraphError('contract.unsupported-input', f'{material.name} 的 Surface 没有连接着色器节点')
+        if volume is not None:
+            return dict(name=material.name, closure='volume_only', params={}, volume=volume), {}
+        raise GraphError('contract.unsupported-input', f'{material.name} 的 Surface 与 Volume 均未连接着色器节点')
+
+    def with_volume(res):
+        entry, extra = res
+        if volume is not None:
+            entry['volume'] = volume
+        return entry, extra
+
     shader = surface[0]
     if shader.type == 'BSDF_GLASS':
-        return _glass_entry(material, shader, scales, texspaces)
+        return with_volume(_glass_entry(material, shader, scales, texspaces))
     if shader.type == 'BSDF_REFRACTION':
-        return _refraction_entry(material, shader, scales, texspaces)
+        return with_volume(_refraction_entry(material, shader, scales, texspaces))
     if shader.type == 'SUBSURFACE_SCATTERING':
-        return _subsurface_entry(material, shader, scales, texspaces)
+        return with_volume(_subsurface_entry(material, shader, scales, texspaces))
     if shader.type == 'BSDF_TRANSLUCENT':
-        return _translucent_entry(material, shader, scales, texspaces)
+        return with_volume(_translucent_entry(material, shader, scales, texspaces))
     if shader.type in ('MIX_SHADER', 'ADD_SHADER'):
         raise GraphError('contract.unsupported-input', f'材质 {material.name} 的 Surface 连接了闭包混合节点 {shader.bl_idname}（{shader.name}），核心不支持 Mix/Add Shader 任意闭包组合')
     if shader.type != 'BSDF_PRINCIPLED':
@@ -549,6 +684,8 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
         entry['pattern'] = pattern
     if graph:
         entry['graph'] = graph
+    if volume is not None:
+        entry['volume'] = volume
     return entry, unexported
 
 
@@ -717,38 +854,60 @@ def world_entry(scene):
     world = scene.world
     if world is None:
         return dict(color=[0, 0, 0], visibleToCamera=False)
+    volume = None
     if world.use_nodes and world.node_tree:
         output = active_output(world.node_tree, 'OUTPUT_WORLD')
+        vol_sock = _enabled_socket(output, 'Volume')
+        vol_link = source_node(vol_sock) if vol_sock is not None else None
+        if vol_link:
+            volume = _volume_entry('世界', vol_link[0])
         source = source_node(output.inputs['Surface'])
-        if not source or source[0].type != 'BACKGROUND' or output.inputs['Volume'].is_linked:
-            raise ValueError('世界光必须是常数 Background')
-        power = constant(source[0].inputs['Strength'])
-        if not math.isfinite(power) or power < 0:
-            raise ValueError('世界光强度必须是非负有限数')
-        base = constant(source[0].inputs['Color'])[:3]
-        if any(not math.isfinite(c) or c < 0 for c in base):
-            raise ValueError('世界光颜色必须是非负有限数')
-        color = [power * c for c in base]
+        if not source:
+            if volume is None:
+                raise ValueError('世界光必须是常数 Background')
+            color = [0.0, 0.0, 0.0]
+        else:
+            if source[0].type != 'BACKGROUND':
+                raise ValueError('世界光必须是常数 Background')
+            power = constant(source[0].inputs['Strength'])
+            if not math.isfinite(power) or power < 0:
+                raise ValueError('世界光强度必须是非负有限数')
+            base = constant(source[0].inputs['Color'])[:3]
+            if any(not math.isfinite(c) or c < 0 for c in base):
+                raise ValueError('世界光颜色必须是非负有限数')
+            color = [power * c for c in base]
     else:
         color = list(world.color)
     if any(not math.isfinite(c) or c < 0 for c in color):
         raise ValueError('世界光颜色必须是非负有限数')
-    return dict(color=color, visibleToCamera=bool(world.cycles_visibility.camera))
+    entry = dict(color=color, visibleToCamera=bool(world.cycles_visibility.camera))
+    if volume is not None:
+        entry['volume'] = volume
+    return entry
 
 
 def light_entry(obj, evaluated, owners):
     data = evaluated.data
     if data.type == 'POINT':
-        light = dict(name=obj.name, type='point')
+        light = dict(name=obj.name, type='point', watts=data.energy)
     elif data.type == 'AREA' and data.shape in ('SQUARE', 'RECTANGLE'):
         size = [data.size, data.size if data.shape == 'SQUARE' else data.size_y]
         if any(not math.isfinite(s) or s <= 0 for s in size):
             raise ValueError(f'灯 {obj.name} 的尺寸必须大于 0')
-        light = dict(name=obj.name, type='area-rect', size=size)
+        light = dict(name=obj.name, type='area-rect', size=size, watts=data.energy)
+    elif data.type == 'SUN':
+        mat = AXIS @ np.array(evaluated.matrix_world)
+        vec = mat[:3, 2].astype(np.float64)
+        norm = float(np.linalg.norm(vec))
+        if not math.isfinite(norm) or norm == 0:
+            raise ValueError(f'平行光 {obj.name} 的方向退化')
+        light = dict(name=obj.name, type='sun', dir=(vec / norm).tolist(), irradiance=float(data.energy))
+        if not math.isfinite(light['irradiance']) or light['irradiance'] < 0:
+            raise ValueError(f'灯 {obj.name} 的辐照度必须是非负有限数')
     else:
         raise ValueError(f'灯 {obj.name} 的类型 {data.type}/{getattr(data, "shape", "")} 不受支持')
-    light.update(watts=data.energy, color=list(data.color), visibleToCamera=bool(evaluated.visible_camera))
-    if not math.isfinite(light['watts']) or light['watts'] < 0:
+    light.update(color=list(data.color), visibleToCamera=bool(evaluated.visible_camera))
+    if 'watts' in light and (not math.isfinite(light['watts']) or light['watts'] < 0):
         raise ValueError(f'灯 {obj.name} 的瓦数必须是非负有限数')
     if any(not math.isfinite(c) or c < 0 for c in light['color']):
         raise ValueError(f'灯 {obj.name} 的颜色必须是非负有限数')
@@ -821,7 +980,11 @@ def slot_material(evaluated, slot):
 def static_geometry(scene, dg, entities, repaired):
     owners = {obj: entity for entity in entities for obj in entity['_roots']}
     for obj in scene.objects:
-        if not obj.hide_render and (obj.is_instancer or obj.type in ('CURVE', 'SURFACE', 'META', 'FONT', 'CURVES', 'POINTCLOUD', 'VOLUME')):
+        if obj.hide_render:
+            continue
+        if obj.type == 'VOLUME':
+            raise GraphError('contract.unsupported-input', f'{obj.name} 是 Blender VOLUME/OpenVDB 体积对象，核心仅支持均质网格与世界体积，显式拒收')
+        if obj.is_instancer or obj.type in ('CURVE', 'SURFACE', 'META', 'FONT', 'CURVES', 'POINTCLOUD'):
             raise ValueError(f'{obj.name} 不是可直接导出的网格对象，不能省略其几何')
     objects = [o for o in scene.objects if o.type == 'MESH' and not o.hide_render]
     for obj in objects:
@@ -929,9 +1092,25 @@ def collect(scene, entities, job, pose):
                     f'物体 {obj.name} 在网格上使用了 {len(mnames)} 个材质槽（含实体次表面散射材质 {", ".join(sss_names)}）：'
                     '核心按材质槽拆分为独立实例对象，实体次表面散射（Random Walk / Skin / Burley）无法跨材质槽追踪同一物体的其余表面；'
                     '请将该物体合并为单一材质槽，或改用 Thin Wall 薄壁次表面。')
+            vol_names = sorted({m for m in mnames if 'volume' in entries_by_name[m]})
+            if vol_names:
+                if len(mnames) > 1:
+                    raise GraphError(
+                        'contract.unsupported-input',
+                        f'物体 {obj.name} 在网格上使用了 {len(mnames)} 个材质槽（含物体体积材质 {", ".join(vol_names)}）：'
+                        '核心按材质槽拆分为独立实例对象，多槽物体体积会导致体积堆栈入出不配对；请合并为单一材质槽的闭合流形网格。')
+                evaluated = obj.evaluated_get(dg)
+                if any(entries_by_name[m]['volume']['kind'] == 'principled' for m in vol_names):
+                    if 'density' in getattr(evaluated.data, 'attributes', ()):
+                        raise GraphError('contract.unsupported-input', f'物体 {obj.name} 带有网格属性 density 且使用 Principled Volume（非均匀体积属性），显式拒收')
+                mesh = evaluated.to_mesh()
+                try:
+                    _check_closed_manifold(obj, mesh, vol_names)
+                finally:
+                    evaluated.to_mesh_clear()
         lights = sorted((o for o in scene.objects if o.type == 'LIGHT' and not o.hide_render), key=lambda o: o.name)
         light_defs = [light_entry(o, o.evaluated_get(dg), owners) for o in lights]
-        stats.update(lights=len(lights), lightWatts={o.name: o.evaluated_get(dg).data.energy for o in lights}, frames=frames)
+        stats.update(lights=len(lights), lightWatts={o.name: o.evaluated_get(dg).data.energy for o in lights if o.evaluated_get(dg).data.type != 'SUN'}, frames=frames)
         world = world_entry(scene)
         guarded = {obj: geometry_signature(obj.evaluated_get(dg).data) for obj in (scene.objects[n] for n in owners)
                    if len(frames) > 1 and (obj.modifiers or obj.data.shape_keys or obj.data.animation_data)}
@@ -991,7 +1170,8 @@ def collect(scene, entities, job, pose):
                     raise ValueError(f'灯 {obj.name} 带缩放')
                 if evaluated.data.type == 'AREA' and np.linalg.det(matrix[:3, :3]) < 0:
                     raise ValueError(f'面灯 {obj.name} 带镜像')
-                if k and light_entry(obj, evaluated, owners) != {**light_defs[i], 'watts': evaluated.data.energy}:
+                expected_light = light_defs[i] if evaluated.data.type == 'SUN' else {**light_defs[i], 'watts': evaluated.data.energy}
+                if k and light_entry(obj, evaluated, owners) != expected_light:
                     raise ValueError(f'灯 {obj.name} 第 {frame} 帧改变了不可逐帧表示的属性')
                 if not math.isfinite(evaluated.data.energy) or evaluated.data.energy < 0:
                     raise ValueError(f'灯 {obj.name} 第 {frame} 帧瓦数为负或非有限')

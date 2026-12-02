@@ -1,8 +1,8 @@
 {
   "schema": "beiming.core.freeze/1",
   "name": "核心帧源路径追踪内核的四样内部结构",
-  "version": "1.2.13",
-  "frozen": "2026-12-02",
+  "version": "1.2.14",
+  "frozen": "2026-12-03",
   "structures": [
     "材质记录",
     "光线负载",
@@ -40,6 +40,9 @@
     "F_ANISOTROPIC",
     "F_TRANSMISSION",
     "F_SUBSURFACE",
+    "F_VOL_HOMO",
+    "VOLUME_",
+    "CYCLES_VOLUME_",
     "PATTERN_"
   ],
   "pinned": {
@@ -49,7 +52,7 @@
         "KernelIntegrator": "2367e5f3cf51884191a931ed744238213fffc32e88235836bbb0c08fb95165fd",
         "KernelFilm": "809a1aac9bc0884be662ee7f1e7a61b423f4ffdb4f73b0b1d9d683d13d88f721",
         "KernelFilterTable": "42be0a2c684596eafd6ff4ef733c94b59d184d95276d670b54b003cb4b2b1487",
-        "KernelN2Ext": "afb11dcc9c28fd401bd45e513ef0143d61b6a7e133b3d3ab8c5386135fd2d748",
+        "KernelN2Ext": "6646f19b8542f1ff701a300590cd0a131de404cf070111a4849380bcd3f36f7d",
         "Params": "8a8ba766a658ef3aff88a564ebc487ef63633d724d6bd276767c4e1c975616fd",
         "ObjectExt": "2ed64bfa6c339ec884681b9b659b81845449e45512e4cfc0c4be4a56714ce026"
       },
@@ -91,7 +94,15 @@
         "MATERIAL_SSS_RANDOM_WALK": "u32 = 0u",
         "MATERIAL_SSS_BURLEY": "u32 = 1u",
         "MATERIAL_SSS_RANDOM_WALK_SKIN": "u32 = 2u",
-        "MATERIAL_CLASS_SUBSURFACE": "u32 = 6u"
+        "MATERIAL_CLASS_SUBSURFACE": "u32 = 6u",
+        "F_VOL_HOMO": "u32 = 8u",
+        "MATERIAL_FLAG_VOLUME_ONLY": "u32 = 1u << 6u",
+        "MATERIAL_FLAG_HAS_VOLUME": "u32 = 1u << 7u",
+        "MATERIAL_CLASS_VOLUME_ONLY": "u32 = 7u",
+        "VOLUME_NONE": "u32 = 0xffffffffu",
+        "VOLUME_STACK_SIZE": "u32 = 8u",
+        "VOLUME_BOUNDS_MAX": "u32 = 1024u",
+        "CYCLES_VOLUME_VEC4": "u32 = 3u"
       },
       "functions": {
         "object_ext_at": "(object: u32) -> ObjectExt"
@@ -163,7 +174,7 @@
     },
     "shaders/integrator.wgsl": {
       "structs": {
-        "PathState": "556202a566de8d58a9c1555e067f4d49dedecb0bc72b8008f86cfbdedae476b8",
+        "PathState": "eea0c872aded7473701a9171965cd2202356dc0d3430dfe7c6f8106e1d949769",
         "Ray": "0d57c0913119782062dfa250602427676f06765bd1e12f496591aa7f54d3a6fe"
       },
       "constants": {
@@ -241,7 +252,16 @@
         "PRNG_SUBSURFACE_GUIDE_STRATEGY": "u32 = 3u",
         "PRNG_SUBSURFACE_GUIDE_DIRECTION": "u32 = 4u",
         "PRNG_SUBSURFACE_DISK": "u32 = 0u",
-        "PRNG_SUBSURFACE_DISK_RESAMPLE": "u32 = 1u"
+        "PRNG_SUBSURFACE_DISK_RESAMPLE": "u32 = 1u",
+        "PRNG_VOLUME_PHASE": "u32 = 3u",
+        "PRNG_VOLUME_RESERVOIR": "u32 = 4u",
+        "PRNG_VOLUME_SCATTER_DISTANCE": "u32 = 5u",
+        "PRNG_VOLUME_EXPANSION_ORDER": "u32 = 6u",
+        "PRNG_VOLUME_SHADE_OFFSET": "u32 = 7u",
+        "PRNG_VOLUME_PHASE_GUIDING_DISTANCE": "u32 = 8u",
+        "PRNG_VOLUME_PHASE_GUIDING_EQUIANGULAR": "u32 = 9u",
+        "PRNG_VOLUME_COLOR_CHANNEL": "u32 = 4u",
+        "PRNG_VOLUME_OFFSET": "u32 = 6u"
       },
       "functions": {
         "rng_legacy": "(slot: u32) -> u32",
@@ -299,6 +319,12 @@
         "LABEL_DIFFUSE": "i32 = 4",
         "LABEL_TRANSMIT": "i32 = 1",
         "LABEL_TRANSPARENT": "i32 = 32"
+      }
+    },
+    "../shaders/sss.wgsl": {
+      "constants": {
+        "VOLUME_THROUGHPUT_EPSILON": "f32 = 1e-6",
+        "VOLUME_SAMPLE_PDF_CUTOFF": "f32 = 1e-8"
       }
     }
   }

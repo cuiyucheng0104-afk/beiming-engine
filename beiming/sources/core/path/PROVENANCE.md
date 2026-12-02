@@ -11,7 +11,7 @@
 | 项目 | ThreeRT，<https://github.com/meshy-dev/ThreeRT> |
 | 固定提交 | `c946cc96bdb08979224e851a7fc67a066b1b456b` |
 | 许可 | MIT，版权人 Meshy LLC（2026）。许可全文原样放在 [LICENSE-upstream.txt](LICENSE-upstream.txt) |
-| 本目录的许可 | 默认 MIT：上游的部分版权归 Meshy LLC，北冥改写与新增的部分版权归北冥引擎，逐路径登记在仓库根的 `REUSE.toml`。有十六个文件带着照 Blender Cycles 取的东西，版权与许可写在各自的文件头（文件头优先于 `REUSE.toml`），见下面「照 Cycles 取的部分」 |
+| 本目录的许可 | 默认 MIT：上游的部分版权归 Meshy LLC，北冥改写与新增的部分版权归北冥引擎，逐路径登记在仓库根的 `REUSE.toml`。有十七个文件带着照 Blender Cycles 取的东西，版权与许可写在各自的文件头（文件头优先于 `REUSE.toml`），见下面「照 Cycles 取的部分」 |
 
 每个源自上游的 `.rs` 与 `.wgsl` 文件第一行都写了它对应上游的哪个路径。
 
@@ -30,6 +30,7 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 | `shaders/intersect.wgsl` | MIT 与 Apache-2.0 | `LOCAL_MAX_HITS` 的名字与数值、`LocalIntersection` 的字段名；`trace_local` 这个问法；收局部命中的规则（同距离不重复收、满了按蓄水池抽样替换、`max_hits` 为 0 只问有没有命中），照原式重写 | `kernel/types.h`、`kernel/bvh/bvh.h`、`kernel/device/cpu/bvh.h`（都是 Apache-2.0） |
 | `shaders/film.wgsl` | MIT 与 Apache-2.0 | 光路通道那一块（编译开关 `light_passes`）：贡献按路径第一次散射时定下的分类写进直接光、间接光、发光、背景各格的分类骨架（`film_write_direct_light`、`film_write_emission_or_background_pass` 的分支结构：还没散射的进发光或背景，第一次散射在表面之后第 1 次弹射打中的是直接光、更深的是间接光，第一次散射在介质里的不进），第一次散射的漫反射、光泽份额 `pass_diffuse_weight`、`pass_glossy_weight` 的取法（透射是 1 减另两份），相机第一次命中处的三类表面颜色；分类的两个标志对应 `PATH_RAY_SURFACE_PASS`、`PATH_RAY_VOLUME_PASS`，照原式重写 | `kernel/film/light_passes.h`、`kernel/integrator/shade_surface.h`、`kernel/film/data_passes.h`、`kernel/integrator/path_state.h`（都是 Apache-2.0） |
 | `shaders/light.wgsl` | MIT 与 Apache-2.0 | 直接光逐盏的灯这一次求值的漫反射、光泽份额（阴影射线的贡献在第一次命中处按它分），对应 `film_write_direct_light` 在第 0 次弹射取这一次 `bsdf_eval` 的份额；只加写入光路通道的几句，原有语句是上游的 | `kernel/film/light_passes.h`（Apache-2.0） |
+| `shaders/volume.wgsl` | MIT 与 Apache-2.0 | 编译开关 `n2_vol_homo` 下的均质体积堆栈（`volume_stack_{init,enter_exit,clean,update_for_subsurface}`）、解析自发光积分、等角/距离多重重要性采样直接光与 Henyey-Greenstein 相函数多重散射 | `kernel/integrator/volume_stack.h`、`kernel/integrator/intersect_volume_stack.h`、`kernel/integrator/shade_volume.h`（都是 Apache-2.0） |
 | `src/gpu.rs` | MIT 与 Apache-2.0 | 积分器参数块 `KernelIntegrator` 的字段名（着色器里那一份在 CPU 上的镜像）；光路通道读出时的除法 `light_path_divide`，是 `safe_divide_even_color` 的逐行移植（分支结构与取值相同），读出取「光的累加和除以表面颜色的累加和」的口径 | `kernel/data_template.h`、`util/color.h`、`kernel/film/read.h`（都是 Apache-2.0） |
 | `src/sample.rs` | MIT 与 Apache-2.0 | `PRNG_BOUNCE_NUM` 的名字与数值；像素种子的式子 `rng_pixel` | `kernel/types.h`、`kernel/sample/pattern.h`（都是 Apache-2.0） |
 | `src/pixel_filter.rs` | Apache-2.0 | 像素滤波的三个滤波函数与建重要性采样表（`filter_func_box`、`filter_func_gaussian`、`filter_func_blackman_harris`、`filter_table`），与它用的累积分布求值、反函数（对称的一支），逐行移植 | `scene/film.cpp`、`util/math_cdf.h`、`util/math_cdf.cpp`（都是 Apache-2.0） |
@@ -37,7 +38,7 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 | `src/scene.rs` | MIT 与 Apache-2.0 | 物体扩展表 `GpuObjectExt` 的四个字段名与物体标志的位（着色器里那一份在 CPU 上的镜像） | `kernel/types.h`（Apache-2.0） |
 | `src/cycles_transform.rs` | Apache-2.0 | 运动模糊里两个关键帧之间的变换：把矩阵拆成旋转（四元数）、平移、缩放与切变，旋转球面插值、其余线性插值，再合成矩阵（`transform_to_quat`、`transform_decompose` 生效的那一支、`transform_motion_decompose`、`transform_negative_scale`、`quat_interpolate` 的 CPU 那一支、`transform_compose`、`transform_motion_array_interpolate`），逐行移植 | `util/transform.cpp:23-195`、`util/transform.h:438-445`、`:467-490`、`:586-660`（都是 Apache-2.0） |
 
-许可全文在仓库根的 `LICENSES/`（`MIT.txt`、`Apache-2.0.txt`、`BSD-3-Clause.txt`）。其余文件（`shaders/` 下的 `volume`、`records`、`trace_hw` 与 `src/` 下表里没列的那些）没有照 Cycles 定义什么，是 MIT。这张表按「在哪个文件里定义」算：结构的字段、常数、式子写在哪个文件，哪个文件就标；别的文件只是用到这些名字的（比如 `src/merged.rs` 与 `src/gpu.rs` 的库测试里按名字核对两侧的字段表与编号、`src/lib.rs` 填积分器参数），不另标。
+许可全文在仓库根的 `LICENSES/`（`MIT.txt`、`Apache-2.0.txt`、`BSD-3-Clause.txt`）。其余文件（`shaders/` 下的 `records`、`trace_hw` 与 `src/` 下表里没列的那些）没有照 Cycles 定义什么，是 MIT。这张表按「在哪个文件里定义」算：结构的字段、常数、式子写在哪个文件，哪个文件就标；别的文件只是用到这些名字的（比如 `src/merged.rs` 与 `src/gpu.rs` 的库测试里按名字核对两侧的字段表与编号、`src/lib.rs` 填积分器参数），不另标。
 
 ### 选底盘时的探针读数
 
@@ -408,6 +409,13 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 - `../shaders/sss.wgsl`（新文件，Apache-2.0 与 BSD-3-Clause）：公共光谱透过率 `volume_color_transmittance`、通道重要性采样 `volume_sample_channel[_pdf]`、Henyey-Greenstein 相位函数与采样（`kernel/closure/volume_henyey_greenstein.h`、`kernel/integrator/volume_stack.h`）、Christensen-Burley 拟合/求根/磁盘采样与求值（`kernel/closure/bssrdf.h`、`kernel/integrator/subsurface_disk.h`）、Random Walk Van de Hulst 与 Chiang 半径/反照率映射及 Dwivedi 双向引导相位/扩散长度/9 估计器 MIS 概率密度（`kernel/integrator/subsurface_random_walk.h`）、`bsdf_translucent_{eval,sample}`（`kernel/closure/bsdf_diffuse.h`）；挂入 `src/gpu.rs` `KERNEL_FILES` 与 `../chassis/build.mjs` `SHADERS`。
 - `shaders/intersect.wgsl`、`shaders/trace_hw.wgsl`：在 `@if(n2_closures)` 新增 `trace_local_closest`（软件 BVH 近远序裁剪 + 局部过程几何；硬件光追不透明快路径 + 唯一 `trace_query` 语句内 `TRACE_QUERY_LOCAL_CLOSEST` 候选过滤回退，保留 I4 局部过程几何择近，无 64 步截断、无厂商分支；原 `trace_local` 保持冻结）。
 - `shaders/pathtrace.wgsl`、`shaders/sample.wgsl`、`shaders/shader.wgsl`、`shaders/closure.wgsl`、`shaders/light.wgsl`、`shaders/integrator.wgsl`、`src/{scene,gpu,merged,sample,pack,nodegraph}.rs`：启用 `Material` slot 21（`subsurface_radius`, `subsurface_weight`）与 slot 22（`subsurface_ior`, `subsurface_anisotropy`, `reserved22`）、`MATERIAL_FLAG_SUBSURFACE`、`MATERIAL_FLAG_SSS_METHOD_*`、`MATERIAL_SSS_*`、`MATERIAL_CLASS_SUBSURFACE`、`F_SUBSURFACE`（与 `F_TRANSMISSION` 同入 `F_SOURCE` 开启 `n2_closures`）、闭包号 `8..11`、`PRNG_SUBSURFACE_*` 与 `rng_scramble_offset`（掩码 `& 0x7ffffffcu` 留在 `0x` 名字空间并纳入 `sample.rs` 维度碰撞单测）；全部 SSS 游走与磁盘投影在 `integrator.wgsl` 局部变量 `subsurface_bounce_and_scatter` 内完成（256 步封顶、`SIMILARITY_LEVEL = 9`、`throughput < 1e-6` 早退、不膨胀 `PathState`），光路严格归入 `diffuseDirect`/`diffuseIndirect`（不触碰 `film.wgsl` 与 `FilmSwitches`，且 `--light-paths` 开关 0-bit 一致）。
+
+### 均质体积、体积堆栈与 Beer-Lambert 阴影（1.2.14）
+
+照 Cycles v5.2.3（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee`）移植均质体积（吸收、Henyey-Greenstein 散射、原理化均质体积子集与世界体积）、闭合体堆栈管理、分段 RGB Beer-Lambert 阴影透射以及 50/50 距离+等角幂启发式多重重要性采样：
+
+- `../shaders/sss.wgsl`（Apache-2.0 与 BSD-3-Clause）：补充 `VOLUME_SAMPLE_PDF_CUTOFF`、`sample_exponential_distribution`、`pdf_exponential_distribution`（`kernel/sample/mapping.h`）、`volume_equiangular_sample`、`volume_equiangular_pdf`、`volume_emission_integrate`（小光学厚度 `<= 1e-2` 采用三阶泰勒展开消除单精度 `1 - exp(-od)` 相消，`kernel/integrator/shade_volume.h`）、`principled_volume_coeffs`（`kernel/svm/closure.h`）与 `ray_plane_valid_segment`（`util/math_intersect.h`）。
+- `shaders/pathtrace.wgsl`、`shaders/sample.wgsl`、`shaders/intersect.wgsl`、`shaders/shader.wgsl`、`shaders/volume.wgsl`、`shaders/light.wgsl`、`shaders/integrator.wgsl`、`src/{heap,scene,desc,lib,gpu,pack,merged,sample}.rs`：启用 `Material` slot 20.w `volume_index`（默认 `0xffffffffu`）、`MATERIAL_FLAG_VOLUME_ONLY`（bit 6）、`MATERIAL_FLAG_HAS_VOLUME`（bit 7）、`MATERIAL_CLASS_VOLUME_ONLY`（7）、独立场景特性位 `F_VOL_HOMO`（bit 3，进 `F_SOURCE` 开启独立 WESL 变体开关 `n2_vol_homo`，与上游 `F_MEDIA` 物理隔离，非均质体积场景着色器源码逐字不变）、`Table::CyclesVolumes`（每项 3×`vec4`，首地址在 `table_first_ext[1].y`）、`Params.n2` 的 `max_volume_bounce` / `world_volume` / `has_object_volumes`、`PRNG_VOLUME_*`（3..9）与 `PathState` 在 `@if(n2_vol_homo)` 下的 `volume_bounce`、`volume_bounds_bounce`、`volume_stack`（容量 `VOLUME_STACK_SIZE = 8u`，全部下标访问经常量 `switch` 并由 `merged.rs::volume_stack_is_indexed_by_constants` 静态守卫）；主循环与阴影射线实现闭合流形边界穿透/出栈/清栈/SSS 出射同步与薄壁不入栈保护（`VOLUME_BOUNDS_MAX = 1024u`），单趟 `--light-paths` 开关 0-bit 一致。
 
 ## 沿用上游名字的地方
 

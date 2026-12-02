@@ -550,6 +550,7 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
     (*sd).emission = inputs.emission;
     (*sd).num_closure = 0u;
     if ((*sd).legacy.surface.card) { return; }
+    @if(n2_vol_homo) if (((inputs.flags & MATERIAL_FLAG_CLASS_MASK) >> MATERIAL_FLAG_CLASS_SHIFT) == MATERIAL_CLASS_VOLUME_ONLY) { return; }
     var c = Closure();
     c.weight = vec3<f32>(1.0);
     c.sample_weight = 1.0;

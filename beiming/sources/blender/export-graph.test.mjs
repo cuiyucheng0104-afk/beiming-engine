@@ -1667,3 +1667,167 @@ print('N2BJSON' + json.dumps(out, ensure_ascii=False))
     assert.equal(d[k][1], 'contract.unsupported-input', `${k}: ${JSON.stringify(d[k])}`);
   }
 });
+
+test('均质体积导出：volume_absorption/volume_scatter/principled_volume/volume_only/world.volume 正确导出，非均质/开放网格/黑体/非HG相位/混合体积/VDB/多槽体积显式拒收', { skip: SKIP, timeout: 60000 }, () => {
+  const code = `
+import json, sys
+from contextlib import contextmanager
+sys.path.insert(0, ${JSON.stringify(HERE)})
+import bpy, export_pack
+
+defaults = export_pack.principled_defaults()
+out = {}
+
+def new_vol_mat(name, surf_type=None, vol_type=None):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    t = m.node_tree
+    t.nodes.clear()
+    mo = t.nodes.new('ShaderNodeOutputMaterial')
+    sn = None
+    if surf_type is not None:
+        sn = t.nodes.new(surf_type)
+        t.links.new(sn.outputs[0], mo.inputs['Surface'])
+    vn = None
+    if vol_type is not None:
+        vn = t.nodes.new(vol_type)
+        t.links.new(vn.outputs[0], mo.inputs['Volume'])
+    return m, t, mo, sn, vn
+
+def try_entry(m):
+    try:
+        return ['ok', export_pack.material_entry(m, defaults)[0]]
+    except export_pack.GraphError as e:
+        return ['err', e.code, str(e)]
+
+# 1. 吸收玻璃（Glass + Volume Absorption）
+m, t, mo, sn, vn = new_vol_mat('glassAbs', 'ShaderNodeBsdfGlass', 'ShaderNodeVolumeAbsorption')
+vn.inputs['Color'].default_value = (0.2, 0.85, 0.65, 1.0)
+vn.inputs['Density'].default_value = 2.5
+out['glassAbs'] = try_entry(m)
+
+# 2. 纯体散射（仅连 Volume，Surface 悬空 -> closure='volume_only'）
+m, t, mo, sn, vn = new_vol_mat('volSc', None, 'ShaderNodeVolumeScatter')
+vn.inputs['Color'].default_value = (0.8, 0.7, 0.6, 1.0)
+vn.inputs['Density'].default_value = 1.5
+vn.inputs['Anisotropy'].default_value = 0.45
+out['volSc'] = try_entry(m)
+
+# 3. 原理化均质体积（含自发光，blackbody=0）
+m, t, mo, sn, vn = new_vol_mat('volPrinc', None, 'ShaderNodeVolumePrincipled')
+vn.inputs['Color'].default_value = (0.6, 0.7, 0.8, 1.0)
+vn.inputs['Density'].default_value = 1.2
+vn.inputs['Anisotropy'].default_value = -0.3
+vn.inputs['Absorption Color'].default_value = (0.1, 0.3, 0.5, 1.0)
+vn.inputs['Emission Strength'].default_value = 2.0
+vn.inputs['Emission Color'].default_value = (1.0, 0.5, 0.1, 1.0)
+vn.inputs['Blackbody Intensity'].default_value = 0.0
+out['volPrinc'] = try_entry(m)
+
+# 4. 拒收：非均质（噪声连入 Density）
+m, t, mo, sn, vn = new_vol_mat('volHetero', None, 'ShaderNodeVolumeScatter')
+nz = t.nodes.new('ShaderNodeTexNoise')
+t.links.new(nz.outputs['Fac'], vn.inputs['Density'])
+out['volHetero'] = try_entry(m)
+
+# 5. 拒收：Principled Volume 黑体辐射（Blackbody Intensity > 0）
+m, t, mo, sn, vn = new_vol_mat('volBlackbody', None, 'ShaderNodeVolumePrincipled')
+vn.inputs['Blackbody Intensity'].default_value = 0.5
+out['volBlackbody'] = try_entry(m)
+
+# 6. 拒收：Volume Scatter 非 HG 相位函数
+m, t, mo, sn, vn = new_vol_mat('volNonHg', None, 'ShaderNodeVolumeScatter')
+if hasattr(vn, 'phase'):
+    vn.phase = 'RAYLEIGH'
+    out['volNonHg'] = try_entry(m)
+else:
+    out['volNonHg'] = ['err', 'contract.unsupported-input', 'no phase attr']
+
+# 7. 拒收：Volume Mix Shader
+m, t, mo, sn, vn = new_vol_mat('volMix', None, None)
+mx = t.nodes.new('ShaderNodeMixShader')
+va = t.nodes.new('ShaderNodeVolumeAbsorption')
+vs = t.nodes.new('ShaderNodeVolumeScatter')
+t.links.new(va.outputs[0], mx.inputs[1])
+t.links.new(vs.outputs[0], mx.inputs[2])
+t.links.new(mx.outputs[0], mo.inputs['Volume'])
+out['volMix'] = try_entry(m)
+
+# 8. collect 级别校验：闭合立方体体积放行 + world.volume 导出 + 开放网格/多槽体积/VDB 显式拒收
+@contextmanager
+def _noop_pose(_frame):
+    yield
+
+def _collect_mesh(tag, verts, faces, mats, world_vol=False):
+    scene = bpy.data.scenes.new(f'sc_vol_{tag}')
+    w = bpy.data.worlds.new(f'w_vol_{tag}')
+    w.use_nodes = True
+    if world_vol:
+        wt = w.node_tree
+        wo = next(n for n in wt.nodes if n.type == 'OUTPUT_WORLD')
+        ws = wt.nodes.new('ShaderNodeVolumeScatter')
+        ws.inputs['Color'].default_value = (0.7, 0.8, 0.9, 1.0)
+        ws.inputs['Density'].default_value = 0.08
+        ws.inputs['Anisotropy'].default_value = 0.2
+        wt.links.new(ws.outputs[0], wo.inputs['Volume'])
+    scene.world = w
+    bpy.context.window.scene = scene
+    cam_data = bpy.data.cameras.new(f'cam_{tag}')
+    cam = bpy.data.objects.new(f'cam_{tag}', cam_data)
+    scene.collection.objects.link(cam)
+    cam.location = (0, -4, 0)
+    scene.camera = cam
+    mesh = bpy.data.meshes.new(f'mesh_{tag}')
+    mesh.from_pydata(verts, [], faces)
+    for mat in mats:
+        mesh.materials.append(mat)
+    if len(mats) > 1 and len(mesh.polygons) > 1:
+        mesh.polygons[0].material_index = 0
+        mesh.polygons[1].material_index = 1
+    obj = bpy.data.objects.new(f'obj_{tag}', mesh)
+    scene.collection.objects.link(obj)
+    entities = [{'name': obj.name, 'class': 'part', 'id': 1, '_roots': [obj.name]}]
+    job = {'frames': [1], 'packId': f'pack:vol-{tag}@1', 'sourceSha256': '0'*64, 'label': tag}
+    try:
+        c = export_pack.collect(scene, entities, job, _noop_pose)
+        return ['ok', c[0]['world']]
+    except export_pack.GraphError as e:
+        return ['err', e.code, str(e)]
+
+cube_v = [(-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),(-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1)]
+cube_f = [(0,3,2,1),(4,5,6,7),(0,1,5,4),(2,3,7,6),(1,2,6,5),(3,0,4,7)]
+plane_v = [(-1,-1,0),(1,-1,0),(1,1,0),(-1,1,0)]
+plane_f = [(0,1,2,3)]
+mat_plain = bpy.data.materials.new('volPlain')
+mat_plain.use_nodes = True
+
+out['closedVolAndWorld'] = _collect_mesh('closed', cube_v, cube_f, [bpy.data.materials['volSc']], world_vol=True)
+out['openVolMesh'] = _collect_mesh('open', plane_v, plane_f, [bpy.data.materials['volSc']])
+out['multiSlotVol'] = _collect_mesh('multislot', cube_v, cube_f, [mat_plain, bpy.data.materials['volSc']])
+
+print('VOLJSON' + json.dumps(out, ensure_ascii=False))
+`;
+  const r = spawnSync(BLENDER, ['-b', '-noaudio', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const d = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('VOLJSON')).slice(7));
+  assert.equal(d.glassAbs[0], 'ok', JSON.stringify(d.glassAbs));
+  assert.equal(d.glassAbs[1].closure, 'glass');
+  assert.equal(d.glassAbs[1].volume.kind, 'absorption');
+  assert.equal(d.glassAbs[1].volume.homogeneous, true);
+  assert.ok(Math.abs(d.glassAbs[1].volume.density - 2.5) < 1e-5);
+  assert.equal(d.volSc[0], 'ok', JSON.stringify(d.volSc));
+  assert.equal(d.volSc[1].closure, 'volume_only');
+  assert.equal(d.volSc[1].volume.kind, 'scatter');
+  assert.ok(Math.abs(d.volSc[1].volume.anisotropy - 0.45) < 1e-5);
+  assert.equal(d.volPrinc[0], 'ok', JSON.stringify(d.volPrinc));
+  assert.equal(d.volPrinc[1].closure, 'volume_only');
+  assert.equal(d.volPrinc[1].volume.kind, 'principled');
+  assert.ok(Math.abs(d.volPrinc[1].volume.emissionStrength - 2.0) < 1e-5);
+  assert.equal(d.closedVolAndWorld[0], 'ok', JSON.stringify(d.closedVolAndWorld));
+  assert.equal(d.closedVolAndWorld[1].volume.kind, 'scatter');
+  assert.ok(Math.abs(d.closedVolAndWorld[1].volume.density - 0.08) < 1e-5);
+  for (const k of ['volHetero', 'volBlackbody', 'volNonHg', 'volMix', 'openVolMesh', 'multiSlotVol']) {
+    assert.equal(d[k][0], 'err', `${k} 必须被显式拒收`);
+    assert.equal(d[k][1], 'contract.unsupported-input', `${k}: ${JSON.stringify(d[k])}`);
+  }
+});

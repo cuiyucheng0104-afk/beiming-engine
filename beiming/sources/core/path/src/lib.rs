@@ -706,20 +706,31 @@ pub fn prepare_with_seed(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(S
         table_first_ext: [[0; 4]; 2],
         // （北冥：不查滤波表，像素内均匀抖动。要像素滤波的调用方换成 `KernelFilterTable::new`。）
         filter_table: gpu::KernelFilterTable::default(),
-        n2: gpu::KernelN2Ext {
-            has_thin_shadow: u32::from(sc.materials.iter().enumerate().any(|(idx, m)| {
-                if (m.flags & scene::MATERIAL_FLAG_THIN_WALLED) == 0 || (m.flags & scene::MATERIAL_FLAG_CYCLES_TRANSMISSION) == 0 {
-                    return false;
-                }
-                if m.pattern_count > 0 || sc.graphs.iter().any(|(g_idx, _)| *g_idx as usize == idx) {
-                    return true;
-                }
-                let alpha = m.params[1].clamp(0.0, 1.0).powi(2);
-                let eta = m.layer[1].max(1e-5);
-                let tr = (alpha * (3.4 * (eta - 1.0) * (eta - 0.5).powi(2) / (eta * eta * eta)).max(0.0).sqrt()).clamp(0.0, 1.0);
-                tr * tr <= 2e-10
-            })),
-            ..Default::default()
+        n2: {
+            let has_obj_vol = sc.has_object_volumes || sc.materials.iter().any(|m| {
+                (m.flags & scene::MATERIAL_FLAG_HAS_VOLUME) != 0
+                    && (m.flags & scene::MATERIAL_FLAG_THIN_WALLED) == 0
+                    && m.volume_index != scene::VOLUME_NONE
+            });
+            let has_homo_vol = sc.world_volume != scene::VOLUME_NONE || has_obj_vol;
+            gpu::KernelN2Ext {
+                has_thin_shadow: u32::from(sc.materials.iter().enumerate().any(|(idx, m)| {
+                    if (m.flags & scene::MATERIAL_FLAG_THIN_WALLED) == 0 || (m.flags & scene::MATERIAL_FLAG_CYCLES_TRANSMISSION) == 0 {
+                        return false;
+                    }
+                    if m.pattern_count > 0 || sc.graphs.iter().any(|(g_idx, _)| *g_idx as usize == idx) {
+                        return true;
+                    }
+                    let alpha = m.params[1].clamp(0.0, 1.0).powi(2);
+                    let eta = m.layer[1].max(1e-5);
+                    let tr = (alpha * (3.4 * (eta - 1.0) * (eta - 0.5).powi(2) / (eta * eta * eta)).max(0.0).sqrt()).clamp(0.0, 1.0);
+                    tr * tr <= 2e-10
+                })),
+                world_volume: sc.world_volume,
+                has_object_volumes: u32::from(has_obj_vol),
+                cam_near_bits: if has_homo_vol && cam.near.is_finite() && cam.near > 0.0 { cam.near.to_bits() } else { 0 },
+                ..Default::default()
+            }
         },
     };
     let mut params = params;

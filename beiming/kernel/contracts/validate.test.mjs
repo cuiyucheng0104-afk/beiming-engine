@@ -187,6 +187,54 @@ test('场景包 N2b 次表面散射参数与独立 subsurface_scattering/translu
   }
 });
 
+test('场景包均质体积材质与世界体积：正例通过、非法取值与非均质标记被拒', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const text = await readFile(new URL('./scene-pack/examples/graph.json', import.meta.url), 'utf8');
+  for (const mutate of [
+    (p) => {
+      p.materials[0] = { name: 'vol_abs', closure: 'volume_only', params: {}, volume: { homogeneous: true, kind: 'absorption', color: [0.2, 0.8, 0.4], density: 1.5 } };
+    },
+    (p) => {
+      p.materials[0] = { name: 'vol_scat', closure: 'volume_only', params: {}, volume: { homogeneous: true, kind: 'scatter', color: [0.85, 0.85, 0.9], density: 0.6, anisotropy: 0.5 } };
+    },
+    (p) => {
+      p.materials[0] = {
+        name: 'vol_prin', closure: 'volume_only', params: {},
+        volume: { homogeneous: true, kind: 'principled', color: [0.7, 0.75, 0.8], density: 1.2, anisotropy: 0.3, absorptionColor: [0.1, 0.3, 0.6], emissionStrength: 0.5, emissionColor: [1, 0.6, 0.2] },
+      };
+    },
+    (p) => {
+      p.materials[0] = {
+        name: 'glass_abs', closure: 'glass', params: { color: [1, 1, 1], roughness: 0, ior: 1.5, distribution: 'multi_ggx' },
+        volume: { homogeneous: true, kind: 'absorption', color: [0.15, 0.85, 0.4], density: 2.0 },
+      };
+    },
+    (p) => {
+      p.world.volume = { homogeneous: true, kind: 'scatter', color: [0.8, 0.85, 0.95], density: 0.14, anisotropy: 0.45 };
+    },
+  ]) {
+    const pack = JSON.parse(text);
+    mutate(pack);
+    assert.deepEqual(loaded.validate(pack).schemaErrors, [], String(mutate));
+  }
+  for (const mutate of [
+    (p) => { p.materials[0] = { name: 'v', closure: 'volume_only', params: {} }; },
+    (p) => { p.materials[0] = { name: 'v', closure: 'volume_only', params: { roughness: 0.5 }, volume: { homogeneous: true, kind: 'absorption', color: [0.5, 0.5, 0.5], density: 1 } }; },
+    (p) => { p.materials[0] = { name: 'v', closure: 'volume_only', params: {}, volume: { homogeneous: false, kind: 'absorption', color: [0.5, 0.5, 0.5], density: 1 } }; },
+    (p) => { p.materials[0] = { name: 'v', closure: 'volume_only', params: {}, volume: { homogeneous: true, kind: 'absorption', color: [0.5, 0.5, 0.5], density: -0.1 } }; },
+    (p) => { p.materials[0] = { name: 'v', closure: 'volume_only', params: {}, volume: { homogeneous: true, kind: 'absorption', color: [0.5, 0.5, 0.5], density: 1, anisotropy: 0.2 } }; },
+    (p) => { p.materials[0] = { name: 'v', closure: 'volume_only', params: {}, volume: { homogeneous: true, kind: 'scatter', color: [0.5, 0.5, 0.5], density: 1, anisotropy: 1.2 } }; },
+    (p) => { p.materials[0] = { name: 'v', closure: 'volume_only', params: {}, volume: { homogeneous: true, kind: 'scatter', color: [0.5, 0.5, 0.5], density: 1, emissionStrength: 1 } }; },
+    (p) => { p.materials[0] = { name: 'v', closure: 'volume_only', params: {}, volume: { homogeneous: true, kind: 'principled', color: [0.5, 0.5, 0.5], density: 1, blackbodyIntensity: 1 } }; },
+    (p) => { p.materials[0] = { name: 'v', closure: 'volume_only', params: {}, volume: { homogeneous: true, kind: 'absorption', color: [0.5, 0.5, 0.5], density: 1 }, graph: p.materials[0].graph }; },
+    (p) => { p.world.volume = { homogeneous: false, kind: 'scatter', color: [0.8, 0.8, 0.8], density: 0.2 }; },
+  ]) {
+    const pack = JSON.parse(text);
+    mutate(pack);
+    assert.notDeepEqual(loaded.validate(pack).schemaErrors, [], String(mutate));
+  }
+});
+
 test('锁文件的算子链：空数组是结构非法', async () => {
   const { readFile } = await import('node:fs/promises');
   const lock = JSON.parse(await readFile(new URL('./lock/examples/view-chain.json', import.meta.url), 'utf8'));

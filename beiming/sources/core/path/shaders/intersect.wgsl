@@ -533,7 +533,8 @@ fn shadow_tr(o: vec3<f32>, d: vec3<f32>, tmax: f32, sky: bool, rd: u32) -> vec3<
 // is 0 or 1, and `tr3` / `tr1` make it a constant 1 past the caller's test for 0, which the compiler folds away: such
 // scenes' code is as it was with a decision (Bistro's trace is 2 % slower with the products left in, and 1 % with
 // the callers' two tests side by side instead of nested).
-fn shadow_weighted() -> bool { return (!approx(A_GLASS_SHADOWS) && has(F_GLASS)) || has(F_MEDIA) || has(F_HMEDIA); }
+@if(!n2_vol_homo) fn shadow_weighted() -> bool { return (!approx(A_GLASS_SHADOWS) && has(F_GLASS)) || has(F_MEDIA) || has(F_HMEDIA); }
+@if(n2_vol_homo) fn shadow_weighted() -> bool { return (!approx(A_GLASS_SHADOWS) && has(F_GLASS)) || has(F_MEDIA) || has(F_HMEDIA) || has(F_VOL_HOMO); }
 fn tr3(v: vec3<f32>) -> vec3<f32> {
     if (shadow_weighted()) { return v; }
     return vec3<f32>(1.0);

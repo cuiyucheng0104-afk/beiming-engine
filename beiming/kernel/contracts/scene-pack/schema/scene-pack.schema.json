@@ -57,10 +57,11 @@
         "additionalProperties": false,
         "properties": {
           "name": { "type": "string", "minLength": 1 },
-          "closure": { "enum": ["surface", "toon", "emission", "transparent", "glass", "refraction", "subsurface_scattering", "translucent"] },
+          "closure": { "enum": ["surface", "toon", "emission", "transparent", "glass", "refraction", "subsurface_scattering", "translucent", "volume_only"] },
           "params": { "$ref": "#/$defs/params" },
           "pattern": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/node" } },
-          "graph": { "$ref": "#/$defs/graph" }
+          "graph": { "$ref": "#/$defs/graph" },
+          "volume": { "$ref": "#/$defs/volume" }
         },
         "not": { "description": "节点图与图案节点不得同时出现。", "required": ["pattern", "graph"] },
         "allOf": [
@@ -150,6 +151,16 @@
             }
           },
           {
+            "if": { "properties": { "closure": { "const": "volume_only" } } },
+            "then": {
+              "required": ["volume"],
+              "not": { "anyOf": [{ "required": ["pattern"] }, { "required": ["graph"] }] },
+              "properties": {
+                "params": { "maxProperties": 0 }
+              }
+            }
+          },
+          {
             "description": "启用各向异性（params.anisotropic > 0 或 graph.outputs 含 anisotropic）时，必须通过 graph.outputs.tangent 提供切线。",
             "if": {
               "anyOf": [
@@ -206,7 +217,11 @@
       "type": "object",
       "required": ["color", "visibleToCamera"],
       "additionalProperties": false,
-      "properties": { "color": { "$ref": "#/$defs/rgb" }, "visibleToCamera": { "type": "boolean" } }
+      "properties": {
+        "color": { "$ref": "#/$defs/rgb" },
+        "visibleToCamera": { "type": "boolean" },
+        "volume": { "$ref": "#/$defs/volume" }
+      }
     },
     "camera": {
       "type": "object",
@@ -301,6 +316,32 @@
         "subsurfaceAnisotropy": { "type": "number", "minimum": -1, "maximum": 1 },
         "subsurfaceMethod": { "enum": ["random_walk", "burley", "random_walk_skin"] }
       }
+    },
+    "volume": {
+      "description": "均质体积介质（物体体积或世界体积）：仅接受常量均质参数，不支持非均匀场、黑体辐射与非 Henyey-Greenstein 相位函数。",
+      "type": "object",
+      "required": ["homogeneous", "kind", "color", "density"],
+      "additionalProperties": false,
+      "properties": {
+        "homogeneous": { "const": true },
+        "kind": { "enum": ["absorption", "scatter", "principled"] },
+        "color": { "$ref": "#/$defs/rgb" },
+        "density": { "type": "number", "minimum": 0 },
+        "anisotropy": { "type": "number", "minimum": -1, "maximum": 1 },
+        "absorptionColor": { "$ref": "#/$defs/rgb" },
+        "emissionStrength": { "type": "number", "minimum": 0 },
+        "emissionColor": { "$ref": "#/$defs/rgb" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "absorption" } } },
+          "then": { "propertyNames": { "enum": ["homogeneous", "kind", "color", "density"] } }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "scatter" } } },
+          "then": { "propertyNames": { "enum": ["homogeneous", "kind", "color", "density", "anisotropy"] } }
+        }
+      ]
     },
     "mixParams": {
       "type": "object",

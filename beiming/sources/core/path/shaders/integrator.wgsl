@@ -101,6 +101,9 @@ struct PathState {
     glossy_bounce: u32,
     transmission_bounce: u32,
     transparent_bounce: u32,
+    @if(n2_vol_homo) volume_bounce: u32,
+    @if(n2_vol_homo) volume_bounds_bounce: u32,
+    @if(n2_vol_homo) volume_stack: VolumeStack,
     rng_pixel: u32,                 // 随机数的像素种子（上游的 RNG_SEED）。已落地
     rng_offset: u32,                // 当前弹射的随机维度偏移：初值 PRNG_BOUNCE_NUM，每弹射一次加一个（sample.wgsl 的
                                     // path_rng_* 与 rng_legacy 都按它编号）。已落地
@@ -167,6 +170,16 @@ fn surface_ray_P(P: vec3<f32>, Ng: vec3<f32>, D: vec3<f32>, prim: u32, inst: u32
     (*r).self_inst = select(NO_INST, (*sd).inst, on_tri);
 }
 
+// 北冥：纯均质体积边界（volume_only）穿透后的光线推进，保留 MIS 状态与射线方向
+@if(n2_vol_homo) fn ray_advance_vol_bound(r: ptr<function, Ray>, p: vec3<f32>, ng: vec3<f32>, object: u32, prim: u32, inst: u32, width: f32) {
+    (*r).cone_w = width;
+    (*r).P = surface_ray_P(p, ng, (*r).D, prim, inst);
+    let on_tri = !(has(F_PROC) && (prim & PROC_BIT) != 0u);
+    (*r).self_object = select(OBJECT_NONE, object, on_tri);
+    (*r).self_prim = select(OBJECT_NONE, prim, on_tri);
+    (*r).self_inst = select(NO_INST, inst, on_tri);
+}
+
 // 北冥：N2a 透明续行（在弹射上限与分类上限终止处由三套末跳变体共用，不消耗弹射深度且保留 MIS 状态含光树法线）
 @if(n2_closures) fn try_continue_transparent(r: ptr<function, Ray>, sd: ptr<function, ShadingPoint>, width: f32, prev_mis_n: vec3<f32>) -> bool {
     let tr = surface_shader_transparency_p(sd);
@@ -190,6 +203,10 @@ fn path_state_next(label: i32) {
     var visibility = PATH_RAY_VISIBILITY_NONE;
     if ((label & LABEL_VOLUME_SCATTER) != 0) {
         visibility |= PATH_RAY_VISIBILITY_VOLUME_SCATTER;
+        @if(n2_vol_homo) if (has(F_VOL_HOMO)) {
+            state.volume_bounce += 1u;
+            if (state.volume_bounce >= P.n2.max_volume_bounce) { state.flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT; }
+        }
     } else {
         if ((label & LABEL_TRANSMIT) != 0) { visibility |= PATH_RAY_VISIBILITY_TRANSMIT; }
         if ((label & LABEL_DIFFUSE) != 0) {
@@ -710,6 +727,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     state.legacy.mirror_path = false;
     state.legacy.bm_surf = false;
+    @if(n2_vol_homo) if (has(F_VOL_HOMO)) {
+        // 对齐 Cycles kernel/camera/camera.h:165-168：透视相机射线从近裁面出发，避免相机位于均质体积内时多积分近裁面前 [0, near/cosθ] 一段光学厚度
+        let cam_near = bitcast<f32>(P.n2.cam_near_bits);
+        if (cam_near > 0.0) {
+            let z_cos = dot(normalize(dc), P.cam_fwd.xyz);
+            if (z_cos > 1e-6) {
+                let near_t = cam_near / z_cos;
+                ray.P += near_t * ray.D;
+                ray.cone_w += near_t * ray.cone_a;
+            }
+        }
+        state.volume_bounce = 0u;
+        state.volume_bounds_bounce = 0u;
+        state.volume_stack = volume_stack_init(ray.P);
+    }
     @if(n2_subsurface) var sss_exit = false;
     @if(n2_subsurface) var sss_exit_hit = Hit(INF, 0xffffffffu, 0.0, 0.0, NO_INST);
     @if(n2_subsurface) var sss_exit_width = 0.0;
@@ -802,7 +834,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     state.mis_ray_object = OBJECT_NONE;
                     state.mis_origin_P = x;
                     path_state_next(LABEL_VOLUME_SCATTER);
-                    @if(n2_closures) state.flag &= ~PATH_RAY_TRANSPARENT;
+                    @if(n2_closures || n2_vol_homo) state.flag &= ~PATH_RAY_TRANSPARENT;
                     state.legacy.bm_surf = false;
                     state.flag &= ~PATH_RAY_MIS_SKIP;
                     state.legacy.behind_glass = false;
@@ -826,24 +858,46 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     continue;
                 }
             }
+            @if(n2_vol_homo) var vol_seg_sigma_t = vec3<f32>(0.0);
+            @if(n2_vol_homo) if (has(F_VOL_HOMO)) {
+                if (hit.tri == 0xffffffffu) {
+                    state.volume_stack = vol_stack_clean_val(state.volume_stack);
+                }
+                vol_seg_sigma_t = volume_stack_eval_sigma_t(state.volume_stack);
+            }
             // 北冥：相机射线直接看到的矩形纯光（bm_rect_camera，已夹取），同一份进颜色、灯组、光路通道与发光信号 e0。
             // 背景对相机不可见时一路都不进：输出通道契约 5.2 透明底「只算几何」，只打到灯的样本颜色与不透明度都是 0（交付的预乘
             // 图可以安全地转直通透明度）。这一处与 Cycles 不同（Cycles 记不透明度 0、颜色是灯面的辐亮度），见 ../STRUCTURES.md
             // 「与 Cycles、与上游不一样的地方」第 67 条。灯对相机射线照旧透明，灯后面的几何照常算；灯的照明、反射里看到的灯不受影响
             // 只在有这种灯的场景里（场景特性位 F_RECT_CAMERA）：别的场景编译期去掉，相机射线不逐盏读本地灯
             if (has(F_RECT_CAMERA) && !LIVE && depth == 0u && P.integrator.background_transparent == 0u) {
-                e0 += bm_rect_camera(ray.P, ray.D, select(hit.t, INF, hit.tri == 0xffffffffu));
+                @if(!n2_vol_homo) e0 += bm_rect_camera(ray.P, ray.D, select(hit.t, INF, hit.tri == 0xffffffffu));
+                @if(n2_vol_homo) if (has(F_VOL_HOMO)) {
+                    e0 += bm_rect_camera_vol(ray.P, ray.D, select(hit.t, INF, hit.tri == 0xffffffffu), vol_seg_sigma_t);
+                } else {
+                    e0 += bm_rect_camera(ray.P, ray.D, select(hit.t, INF, hit.tri == 0xffffffffu));
+                }
             }
             if (!LIVE && state.legacy.bm_surf) {
                 // （遮挡距离 hit.t 是从挪开的起点 ray.P 量的，灯距从着色点本身 mis_origin_P 量。光源采样一侧的阴影射线从挪开的
                 // 起点打到灯上那一点为止；这里换成同一条判法：遮挡物离着色点本身的距离是 hit.t 加上两个起点之差在方向上的分量。
                 // 直接拿 hit.t 比的话，灯紧贴背后的面时这一侧会把灯判成被挡住，两侧权重加不到 1。逐盏写进颜色与灯组，见 bm_rect_hits）
-                @if(!n2_closures) bm_rect_hits(state.mis_origin_P, ray.D, select(hit.t + dot(ray.P - state.mis_origin_P, ray.D), INF, hit.tri == 0xffffffffu), state.mis_ray_pdf);
-                @if(n2_closures) {
+                @if(!n2_closures && !n2_vol_homo) bm_rect_hits(state.mis_origin_P, ray.D, select(hit.t + dot(ray.P - state.mis_origin_P, ray.D), INF, hit.tri == 0xffffffffu), state.mis_ray_pdf);
+                @if(n2_closures && !n2_vol_homo) {
                     let d_orig = dot(ray.P - state.mis_origin_P, ray.D);
                     let t_min_r = select(0.0, max(d_orig, 0.0), (state.flag & PATH_RAY_TRANSPARENT) != 0u);
                     bm_rect_hits_range(state.mis_origin_P, ray.D, t_min_r, select(hit.t + d_orig, INF, hit.tri == 0xffffffffu), state.mis_ray_pdf);
                 }
+                @if(n2_vol_homo) {
+                    let d_orig = dot(ray.P - state.mis_origin_P, ray.D);
+                    let t_min_r = select(0.0, max(d_orig, 0.0), (state.flag & PATH_RAY_TRANSPARENT) != 0u);
+                    bm_rect_hits_range_vol(state.mis_origin_P, ray.D, t_min_r, select(hit.t + d_orig, INF, hit.tri == 0xffffffffu), state.mis_ray_pdf, vol_seg_sigma_t, d_orig);
+                }
+            }
+            @if(n2_vol_homo) if (has(F_VOL_HOMO)) {
+                let vol_ev = volume_integrate_homogeneous(&ray, hit.t, hit.tri == 0xffffffffu, depth, &first_t, &albedo, &normal, &e0);
+                if (vol_ev == VOL_EVENT_SCATTERED) { continue; }
+                if (vol_ev == VOL_EVENT_TERMINATED) { break; }
             }
         }
         if (hit.tri == 0xffffffffu) {
@@ -867,6 +921,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             film_add_light(c, depth, LIGHTGROUP_NONE);
             @if(light_passes) film_lp_forward(c, true);
             break;
+        }
+        @if(n2_vol_homo) if (!skip_seg && has(F_VOL_HOMO)) {
+            let vc = hit_vol_crossing(hit, ray.P, ray.D);
+            if (hit_is_volume_only(vc)) {
+                if (depth == 0u) {
+                    @if(aux) if (state.first_hit_object == OBJECT_NONE) {
+                        state.first_hit_object = vc.object;
+                    }
+                }
+                if (state.volume_bounds_bounce >= VOLUME_BOUNDS_MAX) { break; }
+                state.volume_bounds_bounce += 1u;
+                if (hit_has_solid_volume(vc)) {
+                    state.volume_stack = vol_stack_enter_exit_val(state.volume_stack, vc.object, vc.volume_index, vc.backfacing);
+                }
+                state.flag |= PATH_RAY_TRANSPARENT;
+                state.rng_offset += PRNG_BOUNCE_NUM;
+                ray_advance_vol_bound(&ray, vc.P, vc.ng, vc.object, hit.tri, hit.inst, ray.cone_w + ray.cone_a * hit.t);
+                depth -= 1u;
+                continue;
+            }
         }
         @if(!n2_subsurface) let width = ray.cone_w + ray.cone_a * hit.t;
         @if(n2_subsurface) let width = select(ray.cone_w + ray.cone_a * hit.t, sss_exit_width, sss_on_exit);
@@ -896,7 +970,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         if (depth == 0u && !skip_seg) {
-            @if(aux) state.first_hit_object = sd.object;
+            @if(aux && !n2_vol_homo) state.first_hit_object = sd.object;
+            @if(aux && n2_vol_homo) if (state.first_hit_object == OBJECT_NONE) { state.first_hit_object = sd.object; }
             first_t = hit.t;
             if (has(F_LISTS)) { lt_list_start(sd.P + mv.xyz); }
             // （降噪用的反照率：只发光的面取归一化的发光色，别的照 Cycles 取漫反射类闭包的反照率之和（closure.wgsl 的
@@ -916,8 +991,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var wgt = 1.0;
             // Behind glass an emitter counts in full: shadow rays toward emitters stop at glass (emitter_tr).
             if (depth > 0u && (state.flag & PATH_RAY_MIS_SKIP) == 0u && !state.legacy.behind_glass) {
-                @if(!n2_closures) wgt = emit_mis(hit, ray.D, state.mis_ray_pdf);
-                @if(n2_closures) {
+                @if(!n2_closures && !n2_vol_homo) wgt = emit_mis(hit, ray.D, state.mis_ray_pdf);
+                @if(n2_closures || n2_vol_homo) {
                     var h_mis = hit;
                     if ((state.flag & PATH_RAY_TRANSPARENT) != 0u) {
                         h_mis.t = hit.t + max(dot(ray.P - state.mis_origin_P, ray.D), 0.0);
@@ -1010,6 +1085,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var sss_exit_P = vec3<f32>(0.0);
             var sss_exit_D = vec3<f32>(0.0, 1.0, 0.0);
             if (!subsurface_trace_exit(&sd, pick.closure, &sss_exit_hit, &sss_exit_P, &sss_exit_D)) { break; }
+            @if(n2_vol_homo) if (has(F_VOL_HOMO)) {
+                state.volume_stack = volume_stack_update_for_subsurface(state.volume_stack, sd.P, sss_exit_P, sd.object);
+            }
             sss_exit = true;
             sss_exit_width = width;
             ray.P = sss_exit_P + sss_exit_D * sss_exit_hit.t;
@@ -1158,7 +1236,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         state.legacy.straight = state.legacy.straight && through;
         state.mis_ray_object = sd.object;
         path_state_next(bs.label);
-        @if(n2_closures) state.flag &= ~PATH_RAY_TRANSPARENT;
+        @if(n2_closures || n2_vol_homo) state.flag &= ~PATH_RAY_TRANSPARENT;
         state.legacy.bm_surf = !through;
         ray.cone_w = width;
         ray.cone_a += 2.0 * bs.sampled_roughness.x * bs.sampled_roughness.x;
@@ -1168,6 +1246,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             state.continuation_probability = min(max(state.throughput.x, max(state.throughput.y, state.throughput.z)), 0.95);
             if (state.continuation_probability <= 0.0 || path_rng_1D(PRNG_TERMINATE) > state.continuation_probability) { break; }
             state.throughput /= state.continuation_probability;
+        }
+        @if(n2_vol_homo) if (has(F_VOL_HOMO) && (bs.label & LABEL_TRANSMIT) != 0 && dot(l, sd.Ng) < 0.0) {
+            state.volume_stack = volume_stack_update_on_surface(state.volume_stack, sd.object, sd.prim, sd.inst, sd.flag);
         }
         state.mis_origin_P = sd.P;
         ray.P = surface_ray_P(sd.P, sd.Ng, l, sd.prim, sd.inst);

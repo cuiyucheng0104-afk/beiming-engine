@@ -878,6 +878,18 @@ test('端到端：N2b 次表面散射（Random Walk / Skin / Burley）、薄壁�
       lights: [...translate(0.35, 0, -1.2), ...translate(1.2, 1.0, 2.0)],
       expect: { glossy: 'pos', mirrorIndirect: true },
     }),
+    makeMultiScene('mirror-to-black', {
+      meshes: [angledMirrorMesh(), boxMesh('slab', 0.35, 0.55, 0.04), floorMesh()],
+      materials: [
+        { name: 'mirror', closure: 'surface', params: { baseColor: [0.95, 0.95, 0.95], metallic: 1.0, roughness: 0.0 } },
+        { name: 'black', closure: 'surface', params: { baseColor: [0.0, 0.0, 0.0], metallic: 0.0, roughness: 1.0, specularIorLevel: 0.0 } },
+        floorMat,
+      ],
+      rows: [[0, 0, 1, 0], [1, 1, 2, 0], [2, 2, 3, 0]],
+      instMats: [...IDENTITY, ...translate(0.35, 0, -0.05), ...IDENTITY],
+      lights: [...translate(0.35, 0, -1.2), ...translate(1.2, 1.0, 2.0)],
+      expect: { glossy: 'pos', mirrorBlackControl: true },
+    }),
   ];
 
   const sumVec3 = (arr) => {
@@ -905,6 +917,7 @@ test('端到端：N2b 次表面散射（Random Walk / Skin / Burley）、薄壁�
         assert.equal(res.stats.hwrt, wantHwrt, `${mode}/${tag}：期望 hwrt=${wantHwrt}，实际=${res.stats.hwrt}`);
         return { dir, timings: res.stats.timings_ms };
       };
+      const mirrorGlossyInd = {};
       for (const s of scenes) {
         const aux = await run(s.dir, `${s.name}-aux`, { lightPaths: false });
         const lp = await run(s.dir, `${s.name}-lp`, { lightPaths: true });
@@ -932,6 +945,230 @@ test('端到端：N2b 次表面散射（Random Walk / Skin / Burley）、薄壁�
         }
         if (s.expect.mirrorIndirect) {
           assert.ok(glossyInd > 5, `${mode}/${s.name}：经镜面反射进入 SSS 应有显著 glossyIndirect 贡献（实得 ${glossyInd}）`);
+          mirrorGlossyInd.sss = glossyInd;
+        }
+        if (s.expect.mirrorBlackControl) {
+          mirrorGlossyInd.black = glossyInd;
+        }
+      }
+      assert.ok(mirrorGlossyInd.sss > mirrorGlossyInd.black + 5, `${mode}：mirror-to-sss 相比关闭 SSS 对照（mirror-to-black）应产生显著增量 glossyIndirect（sss=${mirrorGlossyInd.sss}, black=${mirrorGlossyInd.black}）`);
+    } finally {
+      child.stdin.end();
+      await new Promise((ok) => child.on('close', ok));
+    }
+  }
+});
+
+test('端到端：均质体积（吸收玻璃、纯体散射、纯体自发光、SSS 穿插与镜面反射入体散射）单趟出光路，0-bit 一致且各通道归属准确', { timeout: 600_000 }, async (t) => {
+  if (!E2E && !built()) { t.skip('没有编好的渲染程序（设 BEIMING_CHASSIS_E2E=1 现编）'); return; }
+  const bin = buildRenderer().bin;
+  const deviceHwrt = probeDeviceHwrt(bin);
+  const root = tmp(t, 'lightpaths-vol-homo-');
+
+  const boxMesh = (name, hx, hy, hz) => {
+    const faces = [
+      [[0, 0, 1], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]],
+      [[0, 0, -1], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]],
+      [[1, 0, 0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]],
+      [[-1, 0, 0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]],
+      [[0, 1, 0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]],
+      [[0, -1, 0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]],
+    ];
+    const positions = [], normals = [], indices = [];
+    for (const [n, vs] of faces) {
+      const b = positions.length / 3;
+      for (const v of vs) { positions.push(...v); normals.push(...n); }
+      indices.push(b, b + 1, b + 2, b, b + 2, b + 3);
+    }
+    return { name, positions, normals, indices };
+  };
+  const floorMesh = () => ({
+    name: 'floor',
+    positions: [-2.5, -0.6, -2.5, 2.5, -0.6, -2.5, 2.5, -0.6, 2.5, -2.5, -0.6, 2.5],
+    normals: Array(4).fill([0, 1, 0]).flat(),
+    indices: [0, 2, 1, 0, 3, 2],
+  });
+  const angledMirrorMesh = () => {
+    const cx = -0.55, cz = 0.25, hw = 0.42, hh = 0.55;
+    const nx = 0.85, nz = Math.sqrt(1 - nx * nx);
+    const tx = nz, tz = -nx;
+    const p0 = [cx - hw * tx, -hh, cz - hw * tz];
+    const p1 = [cx + hw * tx, -hh, cz + hw * tz];
+    const p2 = [cx + hw * tx, hh, cz + hw * tz];
+    const p3 = [cx - hw * tx, hh, cz - hw * tz];
+    return { name: 'mirror', positions: [...p0, ...p1, ...p2, ...p3], normals: Array(4).fill([nx, 0, nz]).flat(), indices: [0, 1, 2, 0, 2, 3] };
+  };
+  const floorMat = { name: 'floor', closure: 'surface', params: { baseColor: [0.7, 0.7, 0.65], metallic: 0, roughness: 0.9, specularIorLevel: 0 } };
+
+  const makeVolScene = (name, { meshes, materials, rows, instMats, world = { color: [0.06, 0.06, 0.06], visibleToCamera: true }, expect }) => {
+    const dir = path.join(root, `pack-${name}`);
+    writePack(dir, {
+      manifest: {
+        format: 'scene-pack/0.1', id: `pack:chassis-lp-vol-${name}@1`, units: { meter: 1, up: 'Y', hand: 'right' },
+        geometry: { file: 'geometry.glb', meshes: meshes.map((m) => ({ name: m.name, tris: m.indices.length / 3, attrs: ['position', 'cornerNormal'] })) },
+        instances: { file: 'instances.u32', shape: [rows.length, 4], names: rows.map((_, i) => `obj${i}`), class: rows.map(() => 'part') },
+        materials,
+        lights: [
+          { name: 'key', type: 'point', watts: 280, color: [1, 0.96, 0.9], visibleToCamera: false },
+          { name: 'back', type: 'point', watts: 180, color: [0.9, 0.95, 1], visibleToCamera: false },
+        ],
+        world,
+        camera: { type: 'persp', near: 0.05, far: 50 },
+        frames: {
+          count: 1,
+          instances: { file: 'frames/instances.f32', shape: [1, rows.length, 16], fields: ['mat16'] },
+          camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+          lights: { file: 'frames/lights.f32', shape: [1, 2, 16], fields: ['mat16'] },
+        },
+        source: { exporter: 'chassis/lightpaths-vol@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+      },
+      meshes,
+      rows,
+      tables: { instances: instMats, camera: [...translate(0, 0, 2.6), 0.55], lights: [...translate(1.2, 1.3, 1.8), ...translate(-0.8, 0.6, -1.6)] },
+    });
+    return { name, dir, expect };
+  };
+
+  const scenes = [
+    makeVolScene('absorption-glass', {
+      meshes: [boxMesh('glass', 0.45, 0.45, 0.35), floorMesh()],
+      materials: [
+        {
+          name: 'glass_abs', closure: 'glass',
+          params: { color: [1, 1, 1], roughness: 0.05, ior: 1.45 },
+          volume: { kind: 'absorption', homogeneous: true, color: [0.3, 0.85, 0.7], density: 2.0 },
+        },
+        floorMat,
+      ],
+      rows: [[0, 0, 1, 0], [1, 1, 2, 0]],
+      instMats: [...IDENTITY, ...IDENTITY],
+      expect: { fullRecon: true, transPos: true },
+    }),
+    makeVolScene('volume-only-emissive', {
+      meshes: [boxMesh('glow', 0.45, 0.45, 0.35), floorMesh()],
+      materials: [
+        {
+          name: 'vol_em', closure: 'volume_only', params: {},
+          volume: { kind: 'principled', homogeneous: true, color: [0, 0, 0], density: 0.4, absorptionColor: [0.2, 0.2, 0.2], emissionStrength: 3.0, emissionColor: [1.0, 0.45, 0.15] },
+        },
+        floorMat,
+      ],
+      rows: [[0, 0, 1, 0], [1, 1, 2, 0]],
+      instMats: [...IDENTITY, ...IDENTITY],
+      expect: { fullRecon: true, emitPos: true },
+    }),
+    makeVolScene('volume-only-scatter', {
+      meshes: [boxMesh('cloud', 0.55, 0.55, 0.45)],
+      materials: [
+        {
+          name: 'vol_sc', closure: 'volume_only', params: {},
+          volume: { kind: 'scatter', homogeneous: true, color: [0.85, 0.75, 0.65], density: 1.5, anisotropy: 0.45 },
+        },
+      ],
+      rows: [[0, 0, 1, 0]],
+      instMats: [...IDENTITY],
+      world: { color: [0, 0, 0], visibleToCamera: true },
+      expect: { fullRecon: false, primaryVolumeClean: true },
+    }),
+    makeVolScene('vol-sss-intersect', {
+      meshes: [boxMesh('outer_vol', 0.7, 0.6, 0.55), boxMesh('inner_sss', 0.35, 0.35, 0.15), floorMesh()],
+      materials: [
+        {
+          name: 'outer', closure: 'volume_only', params: {},
+          volume: { kind: 'scatter', homogeneous: true, color: [0.8, 0.85, 0.9], density: 0.6, anisotropy: 0.2 },
+        },
+        {
+          name: 'inner', closure: 'subsurface_scattering',
+          params: { color: [0.9, 0.45, 0.3], subsurfaceRadius: [0.8, 0.25, 0.1], subsurfaceScale: 0.1, subsurfaceIor: 1.4, subsurfaceAnisotropy: 0.1, roughness: 0.4, subsurfaceMethod: 'random_walk' },
+        },
+        floorMat,
+      ],
+      rows: [[0, 0, 1, 0], [1, 1, 2, 0], [2, 2, 3, 0]],
+      instMats: [...IDENTITY, ...IDENTITY, ...IDENTITY],
+      expect: { fullRecon: false, diffPos: true },
+    }),
+    makeVolScene('mirror-to-vol-scatter', {
+      meshes: [angledMirrorMesh(), boxMesh('cloud', 0.42, 0.5, 0.35), floorMesh()],
+      materials: [
+        { name: 'mirror', closure: 'surface', params: { baseColor: [0.95, 0.95, 0.95], metallic: 1.0, roughness: 0.0 } },
+        {
+          name: 'vol_sc', closure: 'volume_only', params: {},
+          volume: { kind: 'scatter', homogeneous: true, color: [0.9, 0.65, 0.35], density: 2.2, anisotropy: 0.3 },
+        },
+        floorMat,
+      ],
+      rows: [[0, 0, 1, 0], [1, 1, 2, 0], [2, 2, 3, 0]],
+      instMats: [...IDENTITY, ...translate(0.45, 0, -0.05), ...IDENTITY],
+      expect: { fullRecon: false, mirrorVolIndirect: true },
+    }),
+  ];
+
+  const sumVec3 = (arr) => {
+    let s = 0;
+    for (let i = 0; i < arr.length; i++) s += arr[i];
+    return s;
+  };
+  const readRawRgb = (file, w, h) => {
+    const raw = fs.readFileSync(file);
+    const buf = file.endsWith('color.f32') ? rgbaToRgb(raw) : raw;
+    const arr = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+    assert.equal(arr.length, 3 * w * h);
+    for (let i = 0; i < arr.length; i++) assert.ok(Number.isFinite(arr[i]), `${file}[${i}] 非有限：${arr[i]}`);
+    return arr;
+  };
+
+  for (const mode of ['default', 'swrt']) {
+    const env = { ...process.env, BEIMING_CORE_BATCH: '64' };
+    if (mode === 'swrt') env.THREERT_HWRT = '0';
+    else delete env.THREERT_HWRT;
+    const wantHwrt = mode === 'swrt' ? false : deviceHwrt;
+    const child = spawn(bin, ['serve', '--presets', PRESETS], { stdio: ['pipe', 'pipe', 'inherit'], env });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    let id = 1;
+    try {
+      await lines.next();
+      const run = async (packDir, tag, extra = {}) => {
+        const dir = path.join(root, `${mode}-${tag}`);
+        fs.mkdirSync(dir, { recursive: true });
+        child.stdin.write(`${JSON.stringify({ id: id++, op: 'render-pack', pack: packDir, frame: 0, width: 32, height: 24, spp: 32, seed: 7, denoise: false, out: path.join(dir, 'o.png'), passes: dir, ...extra })}\n`);
+        const res = JSON.parse((await lines.next()).value);
+        if (!res.ok) throw new Error(JSON.stringify(res));
+        assert.equal(res.stats.hwrt, wantHwrt, `${mode}/${tag}：期望 hwrt=${wantHwrt}，实际=${res.stats.hwrt}`);
+        return { dir, timings: res.stats.timings_ms };
+      };
+      for (const s of scenes) {
+        const aux = await run(s.dir, `${s.name}-aux`, { lightPaths: false });
+        const lp = await run(s.dir, `${s.name}-lp`, { lightPaths: true });
+        assert.deepEqual([lp.timings.submits, lp.timings.syncs], [aux.timings.submits, aux.timings.syncs], `${mode}/${s.name}：均质体积开光路多跑了 GPU 派发`);
+        assert.equal(Buffer.compare(fs.readFileSync(path.join(lp.dir, 'color.f32')), fs.readFileSync(path.join(aux.dir, 'color.f32'))), 0, `${mode}/${s.name}：均质体积开/关 lightPaths 颜色有位差`);
+        for (const f of fs.readdirSync(aux.dir).filter((x) => x.endsWith('.f32') || x.endsWith('.u32'))) {
+          assert.equal(Buffer.compare(fs.readFileSync(path.join(lp.dir, f)), fs.readFileSync(path.join(aux.dir, f))), 0, `${mode}/${s.name}：公共层 ${f} 有位差`);
+        }
+        if (s.expect.fullRecon) {
+          const { layers, comp, maxErr } = readLightPathLayers(lp.dir, 32, 24, `${mode}/${s.name}`);
+          t.diagnostic(`${mode}/${s.name}: submits=${lp.timings.submits}/${lp.timings.syncs} compRel=${comp.rel.toExponential(2)} maxErr=${maxErr.toExponential(2)}`);
+          if (s.expect.transPos) {
+            assert.ok(sumVec3(layers.transmissionDirect) + sumVec3(layers.transmissionIndirect) > 5, `${mode}/${s.name}：吸收玻璃应有显著透射光路贡献`);
+          }
+          if (s.expect.emitPos) {
+            assert.ok(sumVec3(layers.emission) > 5, `${mode}/${s.name}：纯体自发光应落入 emission 层`);
+          }
+        } else {
+          const colorSum = sumVec3(readRawRgb(path.join(lp.dir, 'color.f32'), 32, 24));
+          const diffSum = sumVec3(readRawRgb(path.join(lp.dir, 'diffuseDirect.f32'), 32, 24)) + sumVec3(readRawRgb(path.join(lp.dir, 'diffuseIndirect.f32'), 32, 24));
+          const glossyInd = sumVec3(readRawRgb(path.join(lp.dir, 'glossyIndirect.f32'), 32, 24));
+          const transSum = sumVec3(readRawRgb(path.join(lp.dir, 'transmissionDirect.f32'), 32, 24)) + sumVec3(readRawRgb(path.join(lp.dir, 'transmissionIndirect.f32'), 32, 24));
+          t.diagnostic(`${mode}/${s.name}: submits=${lp.timings.submits}/${lp.timings.syncs} color=${colorSum.toFixed(2)} diff=${diffSum.toFixed(2)} glossyInd=${glossyInd.toFixed(2)} trans=${transSum.toFixed(2)}`);
+          assert.ok(colorSum > 5, `${mode}/${s.name}：体积场景颜色应显著大于 0（实得 ${colorSum}）`);
+          if (s.expect.primaryVolumeClean) {
+            assert.equal(diffSum + glossyInd + transSum, 0, `${mode}/${s.name}：纯体散射不应污染表面光路层`);
+          }
+          if (s.expect.diffPos) {
+            assert.ok(diffSum > 5, `${mode}/${s.name}：体-SSS 穿插场景表面与 SSS 应正常落入 diffuse* 层`);
+          }
+          if (s.expect.mirrorVolIndirect) {
+            assert.ok(glossyInd > 5, `${mode}/${s.name}：经镜面反射进入体散射应有显著 glossyIndirect 贡献`);
+          }
         }
       }
     } finally {

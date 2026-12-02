@@ -244,6 +244,63 @@ pub enum Closure {
     Refraction,
     SubsurfaceScattering,
     Translucent,
+    VolumeOnly,
+}
+
+/// 均质体积种类（对应 Cycles Volume Absorption / Volume Scatter / Principled Volume 均质子集）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeKind {
+    Absorption,
+    Scatter,
+    Principled,
+}
+
+/// 场景包均质体积参数（`materials[].volume` 或 `world.volume`）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Volume {
+    pub kind: VolumeKind,
+    pub color: [f64; 3],
+    pub density: f64,
+    pub anisotropy: f64,
+    pub absorption_color: [f64; 3],
+    pub emission_strength: f64,
+    pub emission_color: [f64; 3],
+}
+
+/// 均质体积转 GPU 表项（照 Cycles `kernel/svm/closure.h:1219-1384` 与 `kernel/closure/volume_henyey_greenstein.h:27`）。
+pub fn gpu_cycles_volume(v: &Volume) -> scene::GpuCyclesVolume {
+    let density = (v.density as f32).max(0.0);
+    let color = v.color.map(|c| (c as f32).max(0.0));
+    let (sigma_t, sigma_s, emission, g) = match v.kind {
+        VolumeKind::Absorption => {
+            let st = color.map(|c| (1.0 - c).max(0.0) * density);
+            (st, [0.0; 3], [0.0; 3], 0.0)
+        }
+        VolumeKind::Scatter => {
+            let ss = color.map(|c| c * density);
+            let g = (v.anisotropy as f32).clamp(-0.999, 0.999);
+            (ss, ss, [0.0; 3], g)
+        }
+        VolumeKind::Principled => {
+            let ss = color.map(|c| c * density);
+            let abs_sqrt = v.absorption_color.map(|c| (c as f32).max(0.0).sqrt().max(0.0));
+            let sa = [
+                (1.0 - color[0]).max(0.0) * (1.0 - abs_sqrt[0]).max(0.0) * density,
+                (1.0 - color[1]).max(0.0) * (1.0 - abs_sqrt[1]).max(0.0) * density,
+                (1.0 - color[2]).max(0.0) * (1.0 - abs_sqrt[2]).max(0.0) * density,
+            ];
+            let st = [ss[0] + sa[0], ss[1] + sa[1], ss[2] + sa[2]];
+            let em_s = (v.emission_strength as f32).max(0.0);
+            let em = v.emission_color.map(|c| (c as f32).max(0.0) * em_s);
+            let g = (v.anisotropy as f32).clamp(-0.999, 0.999);
+            (st, ss, em, g)
+        }
+    };
+    scene::GpuCyclesVolume {
+        sigma_t_g: [sigma_t[0], sigma_t[1], sigma_t[2], g],
+        sigma_s_f: [sigma_s[0], sigma_s[1], sigma_s[2], 0.0],
+        emission_p: [emission[0], emission[1], emission[2], 0.0],
+    }
 }
 
 /// 材质参数（参数登记表）；`mix` 的 `set` 只列其中几个（底色、金属度、粗糙度及两项自发光）。
@@ -373,6 +430,15 @@ pub fn material_record(g: &mut scene::GpuMaterial, m: &Material) {
                 | scene::MATERIAL_FLAG_SUBSURFACE
                 | scene::MATERIAL_FLAG_THIN_WALLED;
         }
+        Closure::VolumeOnly => {
+            g.flags = (g.flags & !scene::MATERIAL_FLAG_CLASS_MASK)
+                | (scene::MATERIAL_CLASS_VOLUME_ONLY << scene::MATERIAL_FLAG_CLASS_SHIFT)
+                | scene::MATERIAL_FLAG_VOLUME_ONLY
+                | scene::MATERIAL_FLAG_HAS_VOLUME;
+        }
+    }
+    if m.volume.is_some() {
+        g.flags |= scene::MATERIAL_FLAG_HAS_VOLUME;
     }
 }
 
@@ -449,6 +515,8 @@ pub struct Material {
     pub pattern: Vec<Node>,
     /// 节点图（场景包契约 3.5「节点图」；表示与编译见 nodegraph.rs）。与 `pattern` 不同时出现。
     pub graph: Option<crate::nodegraph::Graph>,
+    /// 物体均质体积介质（`materials[].volume`）。
+    pub volume: Option<Volume>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -545,6 +613,7 @@ pub struct Pack {
     pub lights: Vec<Light>,
     pub world_color: [f64; 3],
     pub world_visible: bool,
+    pub world_volume: Option<Volume>,
     pub near: f64,
     pub far: f64,
     pub sensor_height: Option<f64>,
@@ -678,9 +747,10 @@ pub fn parse_manifest(v: &Value) -> R<Pack> {
 
     // world
     let w = object(&top["world"], "world")?;
-    only(w, "world", &["color", "visibleToCamera"])?;
+    only(w, "world", &["color", "visibleToCamera", "volume"])?;
     let world_color = rgb(need(w, "world", "color")?, "world.color", false)?;
     let world_visible = boolean(need(w, "world", "visibleToCamera")?, "world.visibleToCamera")?;
+    let world_volume = w.get("volume").map(|v| parse_volume(v, "world.volume")).transpose()?;
 
     // camera
     let c = object(&top["camera"], "camera")?;
@@ -810,6 +880,7 @@ pub fn parse_manifest(v: &Value) -> R<Pack> {
         lights,
         world_color,
         world_visible,
+        world_volume,
         near,
         far,
         sensor_height,
@@ -919,17 +990,89 @@ fn value_name(v: &Value, at: &str) -> R<String> {
     Ok(s.to_string())
 }
 
+fn parse_volume(v: &Value, at: &str) -> R<Volume> {
+    let o = object(v, at)?;
+    only(o, at, &["homogeneous", "kind", "color", "density", "anisotropy", "absorptionColor", "emissionStrength", "emissionColor"])?;
+    let homo = boolean(need(o, at, "homogeneous")?, &join(at, "homogeneous"))?;
+    if !homo {
+        return Err(fail(UNSUPPORTED, &join(at, "homogeneous"), "仅支持均质体积（homogeneous 必须为 true）"));
+    }
+    let kind_s = string(need(o, at, "kind")?, &join(at, "kind"))?;
+    let kind = match kind_s {
+        "absorption" => VolumeKind::Absorption,
+        "scatter" => VolumeKind::Scatter,
+        "principled" => VolumeKind::Principled,
+        _ => return Err(fail(UNSUPPORTED, &join(at, "kind"), format!("体积种类 {kind_s:?} 不受支持，仅支持 absorption、scatter、principled"))),
+    };
+    let color = rgb(need(o, at, "color")?, &join(at, "color"), false)?;
+    let density = number(need(o, at, "density")?, &join(at, "density"))?;
+    if density < 0.0 {
+        return Err(bad(&join(at, "density"), format!("必须在 [0, ∞) 里，现在是 {density}")));
+    }
+    if kind == VolumeKind::Absorption {
+        for k in ["anisotropy", "absorptionColor", "emissionStrength", "emissionColor"] {
+            if o.contains_key(k) {
+                return Err(fail(UNSUPPORTED, &join(at, k), format!("absorption 体积不收 {k} 参数")));
+            }
+        }
+    } else if kind == VolumeKind::Scatter {
+        for k in ["absorptionColor", "emissionStrength", "emissionColor"] {
+            if o.contains_key(k) {
+                return Err(fail(UNSUPPORTED, &join(at, k), format!("scatter 体积不收 {k} 参数")));
+            }
+        }
+    }
+    let anisotropy = match o.get("anisotropy") {
+        Some(x) => {
+            let g = number(x, &join(at, "anisotropy"))?;
+            if !(-1.0..=1.0).contains(&g) {
+                return Err(bad(&join(at, "anisotropy"), format!("必须在 [-1, 1] 里，现在是 {g}")));
+            }
+            g
+        }
+        None => 0.0,
+    };
+    let absorption_color = match o.get("absorptionColor") {
+        Some(x) => rgb(x, &join(at, "absorptionColor"), false)?,
+        None => [0.0; 3],
+    };
+    let emission_strength = match o.get("emissionStrength") {
+        Some(x) => {
+            let s = number(x, &join(at, "emissionStrength"))?;
+            if s < 0.0 {
+                return Err(bad(&join(at, "emissionStrength"), format!("必须在 [0, ∞) 里，现在是 {s}")));
+            }
+            s
+        }
+        None => 0.0,
+    };
+    let emission_color = match o.get("emissionColor") {
+        Some(x) => rgb(x, &join(at, "emissionColor"), false)?,
+        None => [1.0; 3],
+    };
+    Ok(Volume { kind, color, density, anisotropy, absorption_color, emission_strength, emission_color })
+}
+
 fn material(v: &Value, at: &str) -> R<Material> {
     let o = object(v, at)?;
-    only(o, at, &["name", "closure", "params", "pattern", "graph"])?;
+    only(o, at, &["name", "closure", "params", "pattern", "graph", "volume"])?;
     let name = nonempty(need(o, at, "name")?, &join(at, "name"))?.to_string();
     let closure_str = string(need(o, at, "closure")?, &join(at, "closure"))?;
-    if !["surface", "toon", "emission", "transparent", "glass", "refraction", "subsurface_scattering", "translucent"].contains(&closure_str) {
-        return Err(bad(&join(at, "closure"), format!("{closure_str:?} 不是 surface、toon、emission、transparent、glass、refraction、subsurface_scattering、translucent")));
+    if !["surface", "toon", "emission", "transparent", "glass", "refraction", "subsurface_scattering", "translucent", "volume_only"].contains(&closure_str) {
+        return Err(bad(&join(at, "closure"), format!("{closure_str:?} 不是 surface、toon、emission、transparent、glass、refraction、subsurface_scattering、translucent、volume_only")));
     }
     let p = params(need(o, at, "params")?, &join(at, "params"), false)?;
     let pat_at = join(at, "params");
+    let volume = o.get("volume").map(|vv| parse_volume(vv, &join(at, "volume"))).transpose()?;
     match closure_str {
+        "volume_only" => {
+            if volume.is_none() {
+                return Err(bad(&join(at, "volume"), "volume_only 闭包必须提供 volume"));
+            }
+            if p != Params::default() {
+                return Err(bad(&pat_at, "volume_only 闭包的 params 必须为空对象 {}"));
+            }
+        }
         "surface" => {
             for (k, has) in [("baseColor", p.base_color.is_some()), ("metallic", p.metallic.is_some()), ("roughness", p.roughness.is_some())] {
                 if !has {
@@ -1048,12 +1191,14 @@ fn material(v: &Value, at: &str) -> R<Material> {
         "refraction" => Closure::Refraction,
         "subsurface_scattering" => Closure::SubsurfaceScattering,
         "translucent" => Closure::Translucent,
+        "volume_only" => Closure::VolumeOnly,
         _ => return Err(fail(UNSUPPORTED, &join(at, "closure"), format!("材质 {name} 的闭包 {closure_str}：契约还没登记它的参数，这个读入器不收"))),
     };
     if closure != Closure::Surface && !pattern.is_empty() {
         return Err(fail(UNSUPPORTED, &join(at, "pattern"), format!("材质 {name} 是 {closure_str} 闭包，不支持图案节点 pattern（请用 graph）")));
     }
     let graph = match o.get("graph") {
+        Some(_) if closure == Closure::VolumeOnly => return Err(fail(UNSUPPORTED, &join(at, "graph"), format!("材质 {name} 是 volume_only 闭包，不支持节点图 graph"))),
         Some(_) if !pattern.is_empty() => return Err(fail(UNSUPPORTED, &join(at, "graph"), format!("材质 {name} 同时带图案节点与节点图，内核只求值其中一样"))),
         Some(g) => Some(crate::nodegraph::Graph::parse(g, &join(at, "graph"))?),
         None => None,
@@ -1086,9 +1231,10 @@ fn material(v: &Value, at: &str) -> R<Material> {
                     }
                 }
             }
+            Closure::VolumeOnly => {}
         }
     }
-    let m = Material { name, closure, params: p, pattern, graph };
+    let m = Material { name, closure, params: p, pattern, graph, volume };
     // 各向异性要切线（契约 3.5）：Cycles 的原理化 BSDF 在各向异性不为 0 时总有切线（没接线时自动接几何节点的切线），
     // 场景包写不出那个缺省的切线，由导出器补成节点图；没接 tangent 就读不出 Cycles 的样子，报不支持，不退回各向同性
     if anisotropic(&m) && !m.graph.as_ref().is_some_and(|g| g.outputs.contains_key("tangent")) {
@@ -1806,6 +1952,13 @@ pub fn world_at(p: &Pack, k: usize, size: (u32, u32)) -> Result<world::World> {
                 [1.0; 3],
                 0.0,
             ),
+            Closure::VolumeOnly => (
+                [0.0; 3],
+                0.0,
+                1.0,
+                [1.0; 3],
+                0.0,
+            ),
         };
         w.set_material(1 + i as u32, desc::Material {
             name: m.name.clone(),
@@ -1903,11 +2056,23 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
             sc.patterns.extend(t);
         }
     }
-    // 高光等级、各向异性、旋转（场景描述里没有这几项，建好记录之后另写）
+    // 高光等级、各向异性、旋转、透射/次表面与均质体积（场景描述里没有这几项，建好记录之后另写）
     for (i, m) in p.materials.iter().enumerate() {
         if let Some(&slot) = sc.retained.materials.get(&(1 + i as u32)) {
             material_record(&mut sc.materials[slot as usize], m);
+            if let Some(vol) = &m.volume {
+                let vol_idx = sc.cycles_volumes.len() as u32;
+                sc.cycles_volumes.push(gpu_cycles_volume(vol));
+                sc.materials[slot as usize].volume_index = vol_idx;
+                sc.materials[slot as usize].flags |= scene::MATERIAL_FLAG_HAS_VOLUME;
+                sc.has_object_volumes = true;
+            }
         }
+    }
+    if let Some(wvol) = &p.world_volume {
+        let vol_idx = sc.cycles_volumes.len() as u32;
+        sc.cycles_volumes.push(gpu_cycles_volume(wvol));
+        sc.world_volume = vol_idx;
     }
     // 节点图：每个带节点图的材质编成一段函数体，连同材质记录的下标交给内核（gpu.rs `Kernel::new`）
     for (i, m) in p.materials.iter().enumerate() {
@@ -4130,6 +4295,237 @@ mod tests {
             eprintln!("{tag} backlit leaf RGB = {got:?}");
             assert!(got[1] > 1.0 && got[1] > got[0] * 3.0 && got[1] > got[2] * 4.0, "{tag} 叶片背光绿通道不对：{got:?}");
         }
+    }
+
+    /// 均质体积契约解析、特性位隔离、体积表打包与非法输入显式拒收。
+    #[test]
+    fn homogeneous_volume_manifest_and_rejections() {
+        // 1. 普通场景：不触发 F_VOL_HOMO，无体积表，Params.n2.world_volume == VOLUME_NONE
+        let plain_pack = pack(0, false);
+        let plain = build(&plain_pack, 0, (64, 32), None, &presets(), None).unwrap();
+        assert!(plain.scene.cycles_volumes.is_empty());
+        assert_eq!(plain.scene.world_volume, scene::VOLUME_NONE);
+        assert_eq!(crate::gpu::features_of(&plain.scene.materials, 0, false, false, [0; crate::GROUPS], 0) & crate::gpu::F_VOL_HOMO, 0);
+
+        // 2. 四种均质体积（吸收 + 散射 + 原理化 + 世界体积）正确打包并点亮 F_VOL_HOMO
+        let mut v = manifest();
+        v["materials"] = json!([
+            {
+                "name": "glass_abs", "closure": "glass",
+                "params": { "color": [1, 1, 1], "roughness": 0.05, "ior": 1.5 },
+                "volume": { "kind": "absorption", "homogeneous": true, "color": [0.2, 0.8, 0.6], "density": 2.0 }
+            },
+            {
+                "name": "cloud_only", "closure": "volume_only", "params": {},
+                "volume": { "kind": "scatter", "homogeneous": true, "color": [0.9, 0.8, 0.7], "density": 1.5, "anisotropy": 0.4 }
+            },
+            {
+                "name": "princ_vol", "closure": "volume_only", "params": {},
+                "volume": { "kind": "principled", "homogeneous": true, "color": [0.6, 0.7, 0.8], "density": 2.0, "anisotropy": -0.2, "absorptionColor": [0.25, 0.0, 1.0], "emissionStrength": 1.5, "emissionColor": [1.0, 0.5, 0.2] }
+            }
+        ]);
+        v["world"]["volume"] = json!({ "kind": "scatter", "homogeneous": true, "color": [0.8, 0.85, 0.9], "density": 0.1, "anisotropy": 0.25 });
+        let mut p = parse_manifest(&v).unwrap();
+        let base = pack(0, false);
+        p.geometry = base.geometry.clone();
+        p.rows = base.rows.clone();
+        p.frames_instances.data = base.frames_instances.data.clone();
+        p.frames_camera.data = base.frames_camera.data.clone();
+        p.frames_lights.data = base.frames_lights.data.clone();
+        let mut b = build(&p, 0, (64, 32), None, &presets(), None).unwrap();
+        assert_eq!(b.scene.cycles_volumes.len(), 4);
+        assert_eq!(b.scene.world_volume, 3);
+        let m0 = b.scene.materials[0];
+        let m1 = b.scene.materials[1];
+        let m2 = b.scene.materials[2];
+        assert_eq!(m0.volume_index, 0);
+        assert_ne!(m0.flags & scene::MATERIAL_FLAG_HAS_VOLUME, 0);
+        assert_eq!(m0.flags & scene::MATERIAL_FLAG_VOLUME_ONLY, 0);
+        assert_eq!(m1.volume_index, 1);
+        assert_ne!(m1.flags & scene::MATERIAL_FLAG_VOLUME_ONLY, 0);
+        assert_eq!((m1.flags & scene::MATERIAL_FLAG_CLASS_MASK) >> scene::MATERIAL_FLAG_CLASS_SHIFT, scene::MATERIAL_CLASS_VOLUME_ONLY);
+        assert_eq!(m2.volume_index, 2);
+        // 吸收系数：sigma_t = (1 - color) * density
+        let v0 = b.scene.cycles_volumes[0];
+        assert!((v0.sigma_t_g[0] - 1.6).abs() < 1e-5 && (v0.sigma_t_g[1] - 0.4).abs() < 1e-5 && v0.sigma_s_f[0] == 0.0);
+        // 散射系数：sigma_t = sigma_s = color * density
+        let v1 = b.scene.cycles_volumes[1];
+        assert!((v1.sigma_t_g[0] - 1.35).abs() < 1e-5 && (v1.sigma_s_f[0] - 1.35).abs() < 1e-5 && (v1.sigma_t_g[3] - 0.4).abs() < 1e-5);
+        // 原理化系数：sigma_s = color * d, sigma_a = (1 - color) * (1 - sqrt(abs_col)) * d, emission = strength * em_color
+        let v2 = b.scene.cycles_volumes[2];
+        assert!((v2.sigma_s_f[0] - 1.2).abs() < 1e-5);
+        assert!((v2.sigma_t_g[0] - (1.2 + 0.4 * 0.5 * 2.0)).abs() < 1e-5);
+        assert!((v2.sigma_t_g[1] - (1.4 + 0.3 * 1.0 * 2.0)).abs() < 1e-5);
+        assert!((v2.sigma_t_g[2] - 1.6).abs() < 1e-5);
+        assert!((v2.emission_p[0] - 1.5).abs() < 1e-5 && (v2.emission_p[1] - 0.75).abs() < 1e-5 && (v2.emission_p[2] - 0.3).abs() < 1e-5);
+        let prep = crate::prepare_as(false, &mut b.scene, &mut vec![]);
+        assert_eq!(prep.params.n2.world_volume, 3);
+        assert_eq!(prep.params.n2.has_object_volumes, 1);
+        assert_ne!(crate::gpu::features_of(&b.scene.materials, 0, false, false, [0; crate::GROUPS], b.scene.world_volume) & crate::gpu::F_VOL_HOMO, 0);
+
+        // 3. 显式拒收：非均质（homogeneous=false）、volume_only 缺 volume、不支持类型、非法数值
+        for (edit, want_code) in [
+            (Box::new(|v: &mut Value| { v["materials"][0]["volume"] = json!({ "kind": "scatter", "homogeneous": false, "color": [1, 1, 1], "density": 1.0 }); }) as Box<dyn Fn(&mut Value)>, UNSUPPORTED),
+            (Box::new(|v: &mut Value| { v["materials"][0] = json!({ "name": "empty_vol", "closure": "volume_only", "params": {} }); }), BAD_VALUE),
+            (Box::new(|v: &mut Value| { v["materials"][0]["volume"] = json!({ "kind": "vdb", "homogeneous": true, "color": [1, 1, 1], "density": 1.0 }); }), UNSUPPORTED),
+            (Box::new(|v: &mut Value| { v["materials"][0]["volume"] = json!({ "kind": "scatter", "homogeneous": true, "color": [1, 1, 1], "density": -0.5 }); }), BAD_VALUE),
+            (Box::new(|v: &mut Value| { v["materials"][0]["volume"] = json!({ "kind": "scatter", "homogeneous": true, "color": [1, 1, 1], "density": 1.0, "anisotropy": 1.2 }); }), BAD_VALUE),
+            (Box::new(|v: &mut Value| { v["world"]["volume"] = json!({ "kind": "absorption", "homogeneous": false, "color": [1, 1, 1], "density": 1.0 }); }), UNSUPPORTED),
+        ] {
+            let mut v = manifest();
+            edit(&mut v);
+            let e = parse_manifest(&v).unwrap_err();
+            assert_eq!(e.code, want_code, "{}", e.message);
+        }
+    }
+
+    /// 端到端真 GPU 渲染：均质吸收玻璃产生光谱衰减、纯体散射与纯体自发光在黑背景下非零成像、世界雾相机在介质内衰减生效、薄壁表面不向背景泄漏体积栈。
+    #[test]
+    fn homogeneous_volume_render_end_to_end() {
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+        };
+        let box_geom = |hx: f32, hy: f32, hz: f32| {
+            let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+                ([0.0, 0.0, 1.0], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]),
+                ([0.0, 0.0, -1.0], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]),
+                ([1.0, 0.0, 0.0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]),
+                ([-1.0, 0.0, 0.0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]),
+                ([0.0, 1.0, 0.0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]),
+                ([0.0, -1.0, 0.0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]),
+            ];
+            let (mut pos, mut nor, mut uv, mut idx) = (vec![], vec![], vec![], vec![]);
+            for (n, verts) in faces {
+                let base = (pos.len() / 3) as u32;
+                for v in verts {
+                    pos.extend_from_slice(&v);
+                    nor.extend_from_slice(&n);
+                }
+                uv.extend_from_slice(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+                idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+            world::Geometry { positions: pos, normals: nor, uvs: uv, indices: idx, groups: vec![], colors: vec![] }
+        };
+        let quad_geom = |h: f32| world::Geometry {
+            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+            normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            groups: vec![],
+            colors: vec![],
+        };
+        let render_vol = |geom: world::Geometry, sky: [f32; 3], setup: &dyn Fn(&mut scene::Scene)| -> [f32; 3] {
+            let mut w = world::World::default();
+            w.set_geometry(1, geom).unwrap();
+            w.set_material(1, desc::Material {
+                name: "vol_obj".into(),
+                color: [1.0, 1.0, 1.0],
+                opacity: 1.0,
+                metalness: 0.0,
+                roughness: 0.05,
+                emissive: [0.0; 3],
+                emissive_intensity: 0.0,
+                map: None, normal_map: None, normal_scale: None, roughness_map: None, metalness_map: None, ao_map: None, emissive_map: None,
+                specular_intensity: None, clearcoat: None, clearcoat_roughness: None, transmission: None, transmission_map: None,
+                ior: Some(1.45), double_sided: true, alpha_test: None, transparent: false, shader: None, unlit: false, vertex_colors: false,
+            });
+            w.set_object(1, "obj".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(1, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            w.set_object(2, "pt".into(), None, world::Kind::Light(desc::Light::Point { color: [1.0, 1.0, 1.0], cast_shadow: true, intensity: 300.0, radius: 0.0, range: 0.0, volumetric_scattering: 1.0, specular_scale: 1.0 }), true, false).unwrap();
+            w.set_transform(2, Vec3::new(0.8, 1.0, 1.6), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            let cam_m = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 2.5), Vec3::ZERO, Vec3::Y).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(3, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 30.0, near: 0.1, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(3, t, r, s).unwrap();
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: sky, intensity: 1.0, sky_light_intensity: 0.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings {
+                name: "vol-homo-e2e".into(),
+                preset: "cinematic".into(),
+                overrides: Some(json!({ "native": { "maxBounces": 6, "maxVolumeBounces": 2, "fireflyClamp": 1e6, "energyCompensation": 1 } })),
+                width: 24,
+                height: 24,
+                time: 0.0,
+                camera: Some(3),
+            });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            setup(&mut sc);
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 32, false, &mut vec![]).unwrap();
+            let mut sum = [0.0f64; 3];
+            let mut n = 0usize;
+            for y in 8..16 {
+                for x in 8..16 {
+                    let p = f.color[y * 24 + x];
+                    for c in 0..3 {
+                        assert!(p[c].is_finite(), "输出非有限：{p:?}");
+                        sum[c] += p[c] as f64;
+                    }
+                    n += 1;
+                }
+            }
+            [0, 1, 2].map(|c| (sum[c] / n as f64) as f32)
+        };
+
+        // 1. 纯体散射立方体在黑背景下被点光照亮
+        let scatter_rgb = render_vol(box_geom(0.55, 0.55, 0.45), [0.0; 3], &|sc| {
+            sc.cycles_volumes.push(scene::GpuCyclesVolume { sigma_t_g: [1.8, 1.2, 0.6, 0.3], sigma_s_f: [1.8, 1.2, 0.6, 0.0], emission_p: [0.0; 4] });
+            let gm = &mut sc.materials[sc.retained.materials[&1] as usize];
+            gm.volume_index = 0;
+            gm.flags = (gm.flags & !scene::MATERIAL_FLAG_CLASS_MASK)
+                | (scene::MATERIAL_CLASS_VOLUME_ONLY << scene::MATERIAL_FLAG_CLASS_SHIFT)
+                | scene::MATERIAL_FLAG_VOLUME_ONLY
+                | scene::MATERIAL_FLAG_HAS_VOLUME;
+        });
+        assert!(scatter_rgb[0] > 0.3 && scatter_rgb[0] > scatter_rgb[2] * 1.4, "纯体散射亮度或光谱异常：{scatter_rgb:?}");
+
+        // 2. 纯体自发光立方体解析积分
+        let emit_rgb = render_vol(box_geom(0.55, 0.55, 0.45), [0.0; 3], &|sc| {
+            sc.cycles_volumes.push(scene::GpuCyclesVolume { sigma_t_g: [0.5, 0.5, 0.5, 0.0], sigma_s_f: [0.0; 4], emission_p: [2.0, 0.8, 0.2, 0.0] });
+            let gm = &mut sc.materials[sc.retained.materials[&1] as usize];
+            gm.volume_index = 0;
+            gm.flags = (gm.flags & !scene::MATERIAL_FLAG_CLASS_MASK)
+                | (scene::MATERIAL_CLASS_VOLUME_ONLY << scene::MATERIAL_FLAG_CLASS_SHIFT)
+                | scene::MATERIAL_FLAG_VOLUME_ONLY
+                | scene::MATERIAL_FLAG_HAS_VOLUME;
+        });
+        assert!(emit_rgb[0] > 1.0 && emit_rgb[0] > emit_rgb[1] * 2.0 && emit_rgb[1] > emit_rgb[2] * 3.0, "纯体自发光积分异常：{emit_rgb:?}");
+
+        // 3. 吸收玻璃 vs 透明玻璃：红通道强吸收、蓝通道弱吸收 -> 透射后 B >> R
+        let abs_glass = render_vol(box_geom(0.55, 0.55, 0.5), [1.0, 1.0, 1.0], &|sc| {
+            sc.cycles_volumes.push(scene::GpuCyclesVolume { sigma_t_g: [4.0, 1.2, 0.1, 0.0], sigma_s_f: [0.0; 4], emission_p: [0.0; 4] });
+            let gm = &mut sc.materials[sc.retained.materials[&1] as usize];
+            gm.volume_index = 0;
+            gm.flags = (gm.flags & !scene::MATERIAL_FLAG_CLASS_MASK)
+                | (scene::MATERIAL_CLASS_GLASS << scene::MATERIAL_FLAG_CLASS_SHIFT)
+                | scene::MATERIAL_FLAG_CYCLES_TRANSMISSION
+                | scene::MATERIAL_FLAG_HAS_VOLUME
+                | scene::MATERIAL_FLAG_MULTISCATTER;
+        });
+        assert!(abs_glass[2] > 0.7 && abs_glass[2] > abs_glass[0] * 3.0, "吸收玻璃 Beer-Lambert 光谱衰减不对：{abs_glass:?}");
+
+        // 4. 薄壁表面带体积参数时（thinWall=true）严禁入栈污染背景天空
+        let thin_noleak = render_vol(quad_geom(1.0), [1.0, 1.0, 1.0], &|sc| {
+            sc.cycles_volumes.push(scene::GpuCyclesVolume { sigma_t_g: [10.0, 10.0, 10.0, 0.0], sigma_s_f: [0.0; 4], emission_p: [0.0; 4] });
+            let gm = &mut sc.materials[sc.retained.materials[&1] as usize];
+            gm.cycles_transmission = 1.0;
+            gm.volume_index = 0;
+            gm.flags |= scene::MATERIAL_FLAG_CYCLES_TRANSMISSION
+                | scene::MATERIAL_FLAG_THIN_WALLED
+                | scene::MATERIAL_FLAG_HAS_VOLUME
+                | scene::MATERIAL_FLAG_MULTISCATTER;
+        });
+        assert!(thin_noleak[0] > 0.85 && thin_noleak[1] > 0.85 && thin_noleak[2] > 0.85, "薄壁表面不应将体积压入栈导致背景全黑：{thin_noleak:?}");
+
+        // 5. 世界体积雾：相机直接处于世界介质内，白背景被无穷衰减、点光前向散射照亮画面
+        let world_fog = render_vol(box_geom(0.01, 0.01, 0.01), [1.0, 1.0, 1.0], &|sc| {
+            sc.cycles_volumes.push(scene::GpuCyclesVolume { sigma_t_g: [0.5, 0.5, 0.5, 0.2], sigma_s_f: [0.45, 0.45, 0.45, 0.0], emission_p: [0.0; 4] });
+            sc.world_volume = 0;
+        });
+        assert!(world_fog[0] > 0.1 && world_fog[0] < 50.0, "世界体积雾亮度异常：{world_fog:?}");
     }
 
     #[test]

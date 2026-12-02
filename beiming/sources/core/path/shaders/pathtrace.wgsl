@@ -38,7 +38,9 @@
 //   light_passes          北冥：光路通道那一趟（gpu.rs `KernelVariant::light_passes`；请求了光路通道时颜色那一趟之后再跑）：
 //                         每次贡献另按光路分进 film 里光路通道那一块（film.wgsl），颜色、灯组等其余各格不写。没有它时内核里没有这几样
 //   n2_closures           北冥：场景含 Cycles 透射/玻璃/折射/薄壁或次表面散射（`FEAT & (F_TRANSMISSION | F_SUBSURFACE) != 0`）：将 `MAX_CLOSURE` 扩至 6 并按指针传着色点，
-//                         非 N2 场景关闭保持 `MAX_CLOSURE = 4` 与逐字不变的着色器源码
+//                         非此类场景关闭保持 `MAX_CLOSURE = 4` 与逐字不变的着色器源码
+//   n2_vol_homo           北冥：场景含 Cycles 均质体积（`FEAT & F_VOL_HOMO != 0`）：启均质体积表、体积堆栈、Beer-Lambert 阴影与等角/距离 MIS，
+//                         与上游 ThreeRT 的 `F_MEDIA` 物理隔离，无均质体积场景逐字不变
 // The numbers a variant is compiled for are WESL constants (`import constants::`, gpu.rs `KernelVariant::constants`): the
 // uniform tables' lengths, the loop guard's limit.
 //
@@ -108,8 +110,9 @@ fn approx(a: u32) -> bool { return (APPROX & a) != 0u; }
 // Features the scene uses (gpu::F_*): the rest is compiled out, so plain scenes pay nothing for them.
 override FEAT: u32 = 0xffffffffu;
 const F_MASKED: u32 = 1u;
-const F_TRANSMISSION: u32 = 2u; // 北冥：Cycles 透射 / 玻璃 / 折射 / 薄壁（N2a，同步开启 WESL n2_closures 变体位）
-const F_SUBSURFACE: u32 = 4u;   // 北冥：Cycles 次表面散射 / 半透漫射（N2b，与 F_TRANSMISSION 共同开启 WESL n2_closures 变体位）
+const F_TRANSMISSION: u32 = 2u; // 北冥：Cycles 透射 / 玻璃 / 折射 / 薄壁（同步开启 WESL n2_closures 变体位）
+const F_SUBSURFACE: u32 = 4u;   // 北冥：Cycles 次表面散射 / 半透漫射（与 F_TRANSMISSION 共同开启 WESL n2_closures 变体位）
+const F_VOL_HOMO: u32 = 8u;     // 北冥：Cycles 均质体积（同步开启 WESL n2_vol_homo 变体位，与上游 F_MEDIA 物理隔离）
 const F_FOG: u32 = 64u;
 const F_VOLUME: u32 = 128u;
 const F_TEX: u32 = 256u;
@@ -190,7 +193,7 @@ struct KernelN2Ext {
     world_volume: u32,
     has_object_volumes: u32,
     reserved0: u32,
-    reserved1: u32,
+    cam_near_bits: u32,
     reserved2: u32,
     reserved3: u32,
 };
@@ -233,12 +236,13 @@ struct Params {
     integrator: KernelIntegrator, // 北冥：积分器的参数
     film: KernelFilm,             // 北冥：输出缓冲的形状
     // 北冥：新表在 `tables` 里的首地址（heap.rs `Table` 里排在上游 12 张之后的）。上游的 table_first 已经占满，新表
-    // 只许用这里的 8 格，取用前要登记。现在登记的四个去向：
+    // 只许用这里的 8 格，取用前要登记。现在登记的六个去向：
     //   [0].x 物体扩展表（object_ext_at，已落地，全 0）   [0].y 图案节点表（pattern_node_at，已落地）
-    //   [0].z、[0].w 广义 Schlick 的两张能量表（已落地）   [1].x 玻璃能量补偿 4 表（N2a，已落地）   [1].yzw 空闲
+    //   [0].z、[0].w 广义 Schlick 的两张能量表（已落地）   [1].x 玻璃能量补偿 4 表（已落地）
+    //   [1].y 均质体积表（cycles_volume_at，已落地）       [1].zw 空闲
     table_first_ext: array<vec4<u32>, 2>,
     filter_table: KernelFilterTable, // 北冥：像素滤波的表（成像一路）
-    n2: KernelN2Ext,                 // 北冥：N2 扩展块（N2a 薄壁阴影 + N2c 体积预留）
+    n2: KernelN2Ext,                 // 北冥：扩展参数块（薄壁阴影 + 均质体积弹射与世界/物体体积标记）
 };
 
 // (`TriAttr`, a triangle's attributes: records.wgsl.)
@@ -265,7 +269,7 @@ struct Material {
     anisotropic: f32,               // 第 20 格。各向异性，0 到 1，默认 0。已落地（F_ANISOTROPIC 的内核读）
     anisotropic_rotation: f32,      // 各向异性的旋转（圈数），默认 0。已落地（同上）
     cycles_transmission: f32,       // Cycles 原理化透射权重（0 到 1，与 ThreeRT layer.x 物理隔离）。已落地（F_TRANSMISSION 的内核读）
-    volume_index: u32,              // 物体体积表下标（0xffffffff 表示无体积，预留给 N2c）
+    volume_index: u32,              // 物体均质体积表下标（0xffffffff 表示无体积）。已落地（F_VOL_HOMO 的内核读）
     subsurface_radius: vec3<f32>,   // 第 21 格。次表面散射半径（已乘 scale，米，各通道 ≥ 0）。已落地（F_SUBSURFACE 的内核读）
     subsurface_weight: f32,         // 次表面散射权重（0 到 1）。已落地（F_SUBSURFACE 的内核读）
     subsurface_ior: f32,            // 第 22 格。次表面折射率（默认 1.4，供 Random Walk Skin 与独立 SSS 使用）。已落地
@@ -282,6 +286,8 @@ const MATERIAL_FLAG_ANISOTROPIC: u32 = 1u << 2u;         // 北冥：可能各�
 const MATERIAL_FLAG_CYCLES_TRANSMISSION: u32 = 1u << 3u; // 北冥：Cycles 原理化透射（读 cycles_transmission，与 ThreeRT layer.x 隔离）
 const MATERIAL_FLAG_THIN_WALLED: u32 = 1u << 4u;         // 北冥：OpenPBR 薄壁电介质（Thin Wall，对 Cycles 原理化透射、薄壁次表面及独立半透生效）
 const MATERIAL_FLAG_SUBSURFACE: u32 = 1u << 5u;          // 北冥：Cycles 次表面散射（读 subsurface_*，与 F_SUBSURFACE 联动）
+const MATERIAL_FLAG_VOLUME_ONLY: u32 = 1u << 6u;         // 北冥：纯体积边界（无表面 BSDF，穿越时更新体积堆栈）
+const MATERIAL_FLAG_HAS_VOLUME: u32 = 1u << 7u;          // 北冥：材质携带物体均质体积（与 volume_index 配套）
 const MATERIAL_FLAG_CLASS_SHIFT: u32 = 8u;               // 第 8 到 11 位：闭包大类（MATERIAL_CLASS_*）。
 const MATERIAL_FLAG_CLASS_MASK: u32 = 0xfu << 8u;
 const MATERIAL_FLAG_SSS_METHOD_SHIFT: u32 = 12u;         // 第 12 到 13 位：次表面算法（0 = RANDOM_WALK, 1 = BURLEY, 2 = RANDOM_WALK_SKIN）
@@ -296,6 +302,10 @@ const MATERIAL_CLASS_TOON: u32 = 3u;
 const MATERIAL_CLASS_GLASS: u32 = 4u;                    // 北冥：独立 Glass BSDF
 const MATERIAL_CLASS_REFRACTION: u32 = 5u;               // 北冥：独立 Refraction BSDF
 const MATERIAL_CLASS_SUBSURFACE: u32 = 6u;               // 北冥：独立 Subsurface Scattering（薄壁位关闭）或 Translucent BSDF（薄壁位开启）
+const MATERIAL_CLASS_VOLUME_ONLY: u32 = 7u;              // 北冥：纯均质体积边界（无表面着色）
+const VOLUME_NONE: u32 = 0xffffffffu;                    // 无均质体积槽位
+const VOLUME_STACK_SIZE: u32 = 8u;                       // 体积堆栈深度（含末尾哨兵槽）
+const VOLUME_BOUNDS_MAX: u32 = 1024u;                    // 纯体积边界穿透次数硬上限（防异常几何死循环）
 // See scene::GpuLight (x = volumetric scattering scale, specular scale, rect barn-door cosine, -).
 // 北冥：cy 是照 Cycles 的 KernelLight 加的一格（src/scene.rs GpuLight 的 cy）：eval_fac 与 one_minus_cosangle 的位、灯光链接的
 // 成员掩码、灯组槽位与 SHADER_USE_MIS。存成整数：浮点格里放小整数的位会被驱动冲成 0
@@ -391,6 +401,20 @@ fn object_ext_at(object: u32) -> ObjectExt {
     let r0 = tables[b];
     let r1 = tables[b + 1u];
     return ObjectExt(bitcast<f32>(r0.x), r0.y, r0.z, r0.w, bitcast<f32>(r1.x), bitcast<f32>(r1.y), bitcast<f32>(r1.z), bitcast<f32>(r1.w));
+}
+// 北冥：Cycles 均质体积表（每项 3 个 vec4 = 48 字节，首地址在 P.table_first_ext[1].y）。
+// Rust 一侧镜像为 scene::GpuCyclesVolume（sigma_t_g = [sigma_t.rgb, g], sigma_s_f = [sigma_s.rgb, flags_bits], emission_p = [emission.rgb, 0]）。
+@if(n2_vol_homo) {
+    struct CyclesVolume {
+        sigma_t_g: vec4<f32>,
+        sigma_s_f: vec4<f32>,
+        emission_p: vec4<f32>,
+    };
+    const CYCLES_VOLUME_VEC4: u32 = 3u;
+    fn cycles_volume_at(i: u32) -> CyclesVolume {
+        let b = P.table_first_ext[1].y + i * CYCLES_VOLUME_VEC4;
+        return CyclesVolume(table_f(b), table_f(b + 1u), table_f(b + 2u));
+    }
 }
 // An emitter's triangle (lib.rs `GpuEmitterTri`): in world space, the light list's own copy, so a light sample reads
 // no placement (what moves it is copied again: emitter_fill.wgsl); `tri`: its triangle in the triangles' table

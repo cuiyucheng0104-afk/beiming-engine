@@ -5,6 +5,7 @@
 
 #include "kernel/svm/camera.h"
 #include "kernel/svm/clamp.h"
+#include "kernel/svm/closure.h"
 #include "kernel/svm/color_util.h"
 #include "kernel/svm/displace.h"
 #include "kernel/svm/fresnel.h"
@@ -476,4 +477,39 @@ static const Entry svm_table[] = {
     {"svm_node_tangent_radial_x", 15, 3, [](const float *i, float *o) { put3(o, ref_tangent_radial(i, NODE_TANGENT_AXIS_X)); }},
     {"svm_node_tangent_radial_y", 15, 3, [](const float *i, float *o) { put3(o, ref_tangent_radial(i, NODE_TANGENT_AXIS_Y)); }},
     {"svm_node_tangent_radial_z", 15, 3, [](const float *i, float *o) { put3(o, ref_tangent_radial(i, NODE_TANGENT_AXIS_Z)); }},
+    {"principled_volume_coeffs", 11, 9, [](const float *i, float *o) {
+       ShaderData sd = {};
+       sd.object = OBJECT_NONE;
+       sd.flag = SD_IS_VOLUME_SHADER_EVAL;
+       sd.num_closure_left = MAX_CLOSURE;
+       float stack[SVM_STACK_SIZE] = {};
+       SVMNodePrincipledVolume node = {};
+       node.absorption_color = {svm_const(i[4]), svm_const(i[5]), svm_const(i[6])};
+       node.emission_color = {svm_const(i[8]), svm_const(i[9]), svm_const(i[10])};
+       node.blackbody_tint = {svm_const(1.0f), svm_const(1.0f), svm_const(1.0f)};
+       node.density = svm_const(i[3]);
+       node.anisotropy = svm_const(0.0f);
+       node.emission = svm_const(i[7]);
+       node.blackbody = svm_const(0.0f);
+       node.temperature = svm_const(1000.0f);
+       node.attr_density = ATTR_STD_NONE;
+       node.attr_color = ATTR_STD_NONE;
+       node.attr_temperature = ATTR_STD_NONE;
+       node.mix_weight_offset = SVM_STACK_INVALID;
+       svm_node_principled_volume<SHADER_TYPE_VOLUME>(
+           kg, &sd, stack, max(get3(i), zero_float3()), node, PATH_RAY_VISIBILITY_CAMERA);
+       const Spectrum sigma_t = (sd.flag & SD_EXTINCTION) ? sd.closure_transparent_extinction : zero_spectrum();
+       Spectrum sigma_s = zero_spectrum();
+       for (int c = 0; c < sd.num_closure; c++) {
+         HenyeyGreensteinVolume hg = {};
+         memcpy(&hg, &sd.closure[c], sizeof(hg));
+         if (CLOSURE_IS_VOLUME(hg.type)) {
+           sigma_s += hg.weight;
+         }
+       }
+       const Spectrum emission = (sd.flag & SD_EMISSION) ? sd.closure_emission_background : zero_spectrum();
+       put3(o, sigma_t);
+       put3(o + 3, sigma_s);
+       put3(o + 6, emission);
+     }},
 };

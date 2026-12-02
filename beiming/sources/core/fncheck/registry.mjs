@@ -1899,4 +1899,112 @@ FUNCTIONS.push(
   sss('bsdf_translucent_sample', [['N', 'dir', NZ], ['Ng', 'dir', NDIR], ['rand', 'vec2f', RAND]], SAMPLE_OUT, SAMPLE_ABS, {
     skip: NG_HORIZON_TR, skipMax: 5e-3, negatives: [TRANSLUCENT_SAMPLE_ZERO], diagAbs: sampleAbs(),
   }),
+  // 均质体积：有界指数分布采样/PDF、等角采样/PDF、解析自发光积分、原理化体积系数与面光有效射线区间
+  sss('sample_exponential_distribution', [['rand', 'f32'], ['lambda', 'f32'], ['t_min', 'f32'], ['t_max', 'f32']], 1, 0, {
+    gen: next => {
+      const lambda = logU(next, [0.05, 16]);
+      const t_min = linU(next, [0, 3]);
+      const span = logU(next, [0.1, 15]);
+      return { rand: linU(next, [1e-3, 1 - 1e-3]), lambda, t_min, t_max: t_min + span };
+    },
+    branch: i => (i[1] * (i[3] - i[2]) < 0.2 ? '低光学厚度' : '中高光学厚度'),
+  }),
+  sss('pdf_exponential_distribution', [['x', 'f32'], ['lambda', 'vec3f'], ['t_min', 'f32'], ['t_max', 'f32']], 3, 0, {
+    gen: next => {
+      const t_min = linU(next, [0, 2]);
+      const span = logU(next, [0.1, 8]);
+      const t_max = t_min + span;
+      const lambda = [0, 1, 2].map(() => (next() < 0.1 ? 0 : logU(next, [0.05, 8])));
+      return { x: linU(next, [t_min, t_max]), lambda, t_min, t_max };
+    },
+    branch: i => (i[1] === 0 || i[2] === 0 || i[3] === 0 ? '含零消光通道' : '全正消光'),
+  }),
+  sss('volume_equiangular_sample', [['ray_P', 'vec3f'], ['ray_D', 'dir'], ['light_P', 'vec3f'], ['t_min', 'f32'], ['t_max', 'f32'], ['xi', 'f32']], { x: 1, y: 1 }, absFor({ x: 1, y: 1 }, { x: 4e-5 }), {
+    gen: next => {
+      const ray_P = v3(next, -3, 3);
+      const ray_D = dirIn(next, [-1, 1]);
+      const ref = Math.abs(ray_D[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+      const u0 = crs(ray_D, ref);
+      const u = mul(u0, 1 / Math.hypot(...u0));
+      const v = crs(ray_D, u);
+      const phi = next() * 2 * Math.PI;
+      const perp = add(mul(u, Math.cos(phi)), v, Math.sin(phi));
+      const D = logU(next, [0.1, 4]);
+      const t_min = linU(next, [0, 2]);
+      const t_max = t_min + logU(next, [0.2, 6]);
+      const delta = linU(next, [t_min - 2 * D, t_max + 2 * D]);
+      const light_P = add(add(ray_P, ray_D, delta), perp, D);
+      return { ray_P, ray_D, light_P, t_min, t_max, xi: linU(next, RAND) };
+    },
+  }),
+  sss('volume_equiangular_pdf', [['ray_P', 'vec3f'], ['ray_D', 'dir'], ['light_P', 'vec3f'], ['t_min', 'f32'], ['t_max', 'f32'], ['sample_t', 'f32']], 1, 0, {
+    gen: next => {
+      const ray_P = v3(next, -3, 3);
+      const ray_D = dirIn(next, [-1, 1]);
+      const ref = Math.abs(ray_D[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+      const u0 = crs(ray_D, ref);
+      const u = mul(u0, 1 / Math.hypot(...u0));
+      const v = crs(ray_D, u);
+      const phi = next() * 2 * Math.PI;
+      const perp = add(mul(u, Math.cos(phi)), v, Math.sin(phi));
+      const D = logU(next, [0.1, 4]);
+      const t_min = linU(next, [0, 2]);
+      const t_max = t_min + logU(next, [0.2, 6]);
+      const delta = linU(next, [t_min - 2 * D, t_max + 2 * D]);
+      const light_P = add(add(ray_P, ray_D, delta), perp, D);
+      return { ray_P, ray_D, light_P, t_min, t_max, sample_t: linU(next, [t_min, t_max]) };
+    },
+  }),
+  // Cycles 在 optical_depth ∈ (1e-5, 5e-3) 仍用单精度 (1 - expf(-od))/sigma_t，CPU 端 1-expf 相消误差可达 0.12%；
+  // 被测侧在 od <= 1e-2 改用三阶泰勒（精度 < 1e-7），此处对拍覆盖 Cycles 无相消的零消光、od <= 1e-5 与 od >= 5e-3 三段，
+  // 过渡段 (1e-5, 1e-2] 由 fncheck.test.mjs 直接对双精度解析真值核验（相对误差 < 1e-6）
+  sss('volume_emission_integrate', [['emission', 'vec3f'], ['sigma_t', 'vec3f'], ['t', 'f32']], 3, 0, {
+    gen: next => {
+      const u = next();
+      const t = logU(next, [1e-3, 10]);
+      const sigma_t = u < 0.1
+        ? [0, 0, 0]
+        : u < 0.35
+          ? [0, 1, 2].map(() => logU(next, [1e-9, 9e-6]) / t)
+          : [0, 1, 2].map(() => (next() < 0.15 ? 0 : logU(next, [5e-3, 20]) / t));
+      return { emission: v3(next, 0, 5), sigma_t, t };
+    },
+    branch: i => {
+      const od = Math.max(i[3], i[4], i[5]) * i[6];
+      return od === 0 ? '零消光极限' : od <= 1e-5 ? '小光学厚度泰勒展开' : '精确解析积分';
+    },
+  }),
+  sss('principled_volume_coeffs', [['color', 'vec3f'], ['density', 'f32'], ['absorption_color', 'vec3f'], ['emission_strength', 'f32'], ['emission_color', 'vec3f']], { sigma_t: 3, sigma_s: 3, emission: 3 }, 0, {
+    gen: next => ({
+      color: v3(next, 0, 1),
+      density: next() < 0.1 ? 0 : logU(next, [1e-3, 20]),
+      absorption_color: v3(next, 0, 1),
+      emission_strength: next() < 0.25 ? 0 : logU(next, [1e-2, 10]),
+      emission_color: v3(next, 0, 1),
+    }),
+    branch: i => (i[3] === 0 ? '零密度纯自发光' : i[7] > 0 ? '散射吸收加自发光' : '散射吸收无自发光'),
+  }),
+  sss('ray_plane_valid_segment', [['plane_n', 'dir'], ['ray_P_rel', 'vec3f'], ['ray_D', 'dir'], ['t_min', 'f32'], ['t_max', 'f32']], { x: 1, y: 1, z: 1 }, absFor({ x: 1, y: 1, z: 1 }, { x: 2e-5, y: 2e-5 }), {
+    gen: next => {
+      for (;;) {
+        const plane_n = dirIn(next, [-1, 1]);
+        const ray_D = dirIn(next, [-1, 1]);
+        const dn = dot3(ray_D, plane_n);
+        if (Math.abs(dn) < 0.05) continue;
+        const ray_P_rel = v3(next, -4, 4);
+        const t_min = linU(next, [0, 2]);
+        const t_max = t_min + linU(next, [0.2, 6]);
+        const t = -dot3(ray_P_rel, plane_n) / dn;
+        if (Math.abs(t - t_min) < 1e-3 || Math.abs(t - t_max) < 1e-3) continue;
+        return { plane_n, ray_P_rel, ray_D, t_min, t_max };
+      }
+    },
+    branch: i => {
+      const dn = dot3(at(i, 6), at(i, 0));
+      const t = -dot3(at(i, 3), at(i, 0)) / dn;
+      const lo = dn > 0 ? Math.max(i[9], t) : i[9];
+      const hi = dn > 0 ? i[10] : Math.min(i[10], t);
+      return lo < hi ? '正半空间有效' : '全段位于背面';
+    },
+  }),
 );

@@ -405,7 +405,7 @@ var<private> P: Params;
             ids.draw(slot[12], "D_MEDIA");
             tracks.push((slot[12], bounce));
             ids.draw(slot[13], "D_PHASE"); // volume.wgsl sample_hg
-            // volume.wgsl phase_direct(rd)
+            // volume.wgsl phase_direct(rd)（上游介质）与 volume_direct_light(rd)（Cycles 均质体积）
             let rd = slot[14];
             ids.draw(rd, "D_VOL_LIGHT");
             for i in 0..DIR_LIGHTS {
@@ -420,6 +420,23 @@ var<private> P: Params;
             ids.ray(ids.sub(rd, 0x401), "D_VOL_LIGHT");
             ids.draw(ids.sub(rd, 0x500), "D_VOL_LIGHT");
             ids.ray(ids.sub(rd, 0x501), "D_VOL_LIGHT");
+            // volume.wgsl volume_direct_light(rd)（Cycles 均质体积直接光与等角/距离 MIS 子流）
+            ids.draw(ids.sub(rd, 0x1000), "D_VOL_LIGHT(homo_pick)");
+            for i in 0..DIR_LIGHTS {
+                ids.draw(ids.sub(rd, 0x2000 + i), "D_VOL_LIGHT(homo_sun)");
+                ids.ray(ids.sub(rd, 0x2100 + i), "D_VOL_LIGHT(homo_sun_vis)");
+            }
+            for j in 0..LOCAL_LIGHTS {
+                ids.draw(ids.sub(rd, 0x3000 + j), "D_VOL_LIGHT(homo_local)");
+                ids.draw(ids.sub(rd, 0x3100 + j), "D_VOL_LIGHT(homo_local_ref)");
+                ids.ray(ids.sub(rd, 0x3200 + j), "D_VOL_LIGHT(homo_local_vis)");
+            }
+            ids.draw(ids.sub(rd, 0x4000), "D_VOL_LIGHT(homo_emit_t)");
+            ids.emitter(ids.sub(rd, 0x4001), "D_VOL_LIGHT(homo_emit)");
+            ids.ray(ids.sub(rd, 0x4002), "D_VOL_LIGHT(homo_emit_vis)");
+            ids.draw(ids.sub(rd, 0x5000), "D_VOL_LIGHT(homo_env_t)");
+            ids.draw(ids.sub(rd, 0x5001), "D_VOL_LIGHT(homo_env)");
+            ids.ray(ids.sub(rd, 0x5002), "D_VOL_LIGHT(homo_env_vis)");
         }
 
         // 一、取 Sobol 的每个决定的编号，加上每条阴影射线、每次介质跟踪拿到的编号：全部弹射放在一起互不相同。

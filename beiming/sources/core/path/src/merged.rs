@@ -148,6 +148,8 @@ mod tests {
                 ("MATERIAL_FLAG_CYCLES_TRANSMISSION", scene::MATERIAL_FLAG_CYCLES_TRANSMISSION),
                 ("MATERIAL_FLAG_THIN_WALLED", scene::MATERIAL_FLAG_THIN_WALLED),
                 ("MATERIAL_FLAG_SUBSURFACE", scene::MATERIAL_FLAG_SUBSURFACE),
+                ("MATERIAL_FLAG_VOLUME_ONLY", scene::MATERIAL_FLAG_VOLUME_ONLY),
+                ("MATERIAL_FLAG_HAS_VOLUME", scene::MATERIAL_FLAG_HAS_VOLUME),
                 ("MATERIAL_FLAG_CLASS_SHIFT", scene::MATERIAL_FLAG_CLASS_SHIFT),
                 ("MATERIAL_FLAG_CLASS_MASK", scene::MATERIAL_FLAG_CLASS_MASK),
                 ("MATERIAL_FLAG_SSS_METHOD_SHIFT", scene::MATERIAL_FLAG_SSS_METHOD_SHIFT),
@@ -162,12 +164,13 @@ mod tests {
                 ("MATERIAL_CLASS_GLASS", scene::MATERIAL_CLASS_GLASS),
                 ("MATERIAL_CLASS_REFRACTION", scene::MATERIAL_CLASS_REFRACTION),
                 ("MATERIAL_CLASS_SUBSURFACE", scene::MATERIAL_CLASS_SUBSURFACE),
+                ("MATERIAL_CLASS_VOLUME_ONLY", scene::MATERIAL_CLASS_VOLUME_ONLY),
             ] {
                 assert_eq!(constant(&m, name), value, "{name}");
             }
         }
         assert_eq!(std::mem::size_of::<GpuMaterial>(), 26 * 16);
-        assert_eq!((scene::MATERIAL_FLAG_MULTISCATTER, scene::MATERIAL_FLAG_NO_LEGACY_FUNCTION, scene::MATERIAL_FLAG_ANISOTROPIC, scene::MATERIAL_FLAG_CYCLES_TRANSMISSION, scene::MATERIAL_FLAG_THIN_WALLED, scene::MATERIAL_FLAG_SUBSURFACE, scene::MATERIAL_FLAG_CLASS_MASK, scene::MATERIAL_FLAG_SSS_METHOD_MASK), (1, 2, 4, 8, 16, 32, 0xf00, 0x3000));
+        assert_eq!((scene::MATERIAL_FLAG_MULTISCATTER, scene::MATERIAL_FLAG_NO_LEGACY_FUNCTION, scene::MATERIAL_FLAG_ANISOTROPIC, scene::MATERIAL_FLAG_CYCLES_TRANSMISSION, scene::MATERIAL_FLAG_THIN_WALLED, scene::MATERIAL_FLAG_SUBSURFACE, scene::MATERIAL_FLAG_VOLUME_ONLY, scene::MATERIAL_FLAG_HAS_VOLUME, scene::MATERIAL_FLAG_CLASS_MASK, scene::MATERIAL_FLAG_SSS_METHOD_MASK), (1, 2, 4, 8, 16, 32, 64, 128, 0xf00, 0x3000));
         // 默认值：边缘色白、高光等级 0.5、volume_index 为 0xffffffffu，其余每个字节都是 0。
         let d = GpuMaterial::default();
         assert_eq!((d.specular_tint, d.specular_ior_level, d.volume_index), ([1.0; 3], 0.5, u32::MAX));
@@ -201,10 +204,10 @@ mod tests {
         assert_eq!(members(&m, "KernelIntegrator"), (want, std::mem::size_of::<KernelIntegrator>()));
         let want = fields!(KernelFilm; film_stride, film_lightgroup_first, num_lightgroups, film_lightpath_first);
         assert_eq!(members(&m, "KernelFilm"), (want, std::mem::size_of::<KernelFilm>()));
-        let want = fields!(KernelN2Ext; has_thin_shadow, max_volume_bounce, world_volume, has_object_volumes, reserved0, reserved1, reserved2, reserved3);
+        let want = fields!(KernelN2Ext; has_thin_shadow, max_volume_bounce, world_volume, has_object_volumes, reserved0, cam_near_bits, reserved2, reserved3);
         assert_eq!(members(&m, "KernelN2Ext"), (want, std::mem::size_of::<KernelN2Ext>()));
         assert_eq!((std::mem::size_of::<KernelIntegrator>(), std::mem::size_of::<KernelFilm>(), std::mem::size_of::<KernelN2Ext>()), (4 * 16, 16, 2 * 16));
-        assert_eq!(KernelN2Ext::default(), KernelN2Ext { has_thin_shadow: 0, max_volume_bounce: 0, world_volume: u32::MAX, has_object_volumes: 0, reserved0: 0, reserved1: 0, reserved2: 0, reserved3: 0 });
+        assert_eq!(KernelN2Ext::default(), KernelN2Ext { has_thin_shadow: 0, max_volume_bounce: 0, world_volume: u32::MAX, has_object_volumes: 0, reserved0: 0, cam_near_bits: 0, reserved2: 0, reserved3: 0 });
         let want = fields!(KernelFilterTable; use_filter_table, reserved0, reserved1, reserved2, table);
         assert_eq!(members(&m, "KernelFilterTable"), (want, std::mem::size_of::<KernelFilterTable>()));
         assert_eq!(std::mem::size_of::<KernelFilterTable>(), 257 * 16);
@@ -404,6 +407,24 @@ mod tests {
         assert!(variable("c = sd.closure[3]; d = (*sd).closure[0].kind;").is_none());
     }
 
+    /// 北冥：体积堆栈的数组 `.entries[...]`（`VolumeStack`）只允许常数下标读写（经 `switch` 分发到 `0..7`），
+    /// 严禁动态变量索引，避免 Apple Metal / SPIR-V 局部变量数组栈溢出。
+    #[test]
+    fn volume_stack_is_indexed_by_constants() {
+        let variable = |code: &str| -> Option<String> {
+            code.match_indices(".entries[").map(|(i, m)| &code[i + m.len()..]).find(|rest| {
+                let n = rest.find(']').unwrap_or(0);
+                n == 0 || !rest[..n].bytes().all(|b| b.is_ascii_digit())
+            }).map(|rest| rest.chars().take(24).collect::<String>())
+        };
+        let code = without_comments(&kernel_template());
+        assert!(code.contains(".entries[0]"), "内核里没有按下标读体积堆栈数组的地方：改了字段名的话这条检查要跟着改");
+        assert_eq!(variable(&code), None, "按变量下标读写了体积堆栈数组（必须改成 switch 分到常数下标）");
+        assert!(variable("let e = st.entries[i];").is_some());
+        assert!(variable("(*st).entries[i + 1u] = e;").is_some());
+        assert!(variable("e = st.entries[7]; d = (*st).entries[0].volume_index;").is_none());
+    }
+
     /// Kernel variants in the merged layout: valid WGSL, no entry point with more than eight storage buffers, none
     /// declared beyond them (a pipeline layout counts what is declared), no length of a view's buffer in the source,
     /// and `MergedLive`'s members where the renderer puts their sections.
@@ -491,7 +512,7 @@ mod tests {
             assert!(kernel_template().contains(&format!("const {constant}: u32 = {}u;", bytes / 16)), "{constant}");
             assert_eq!(layout(&m, name).1 as usize, bytes, "{name}");
         }
-        assert_eq!(<Table as crate::heap::Section>::COUNT, Table::GgxGlassTables as usize + 1);
+        assert_eq!(<Table as crate::heap::Section>::COUNT, Table::CyclesVolumes as usize + 1);
         // The emitters' triangles.
         assert!(kernel_template().contains(&format!("const EMITTER_TRI_VEC4: u32 = {}u;", std::mem::size_of::<crate::GpuEmitterTri>() / 16)));
         assert!(kernel_template().contains("let b = P.table_first[2].w + i * EMITTER_TRI_VEC4;"));
@@ -522,6 +543,12 @@ mod tests {
         assert_eq!(crate::heap::EXT_SLOTS[Table::GgxGenSchlickS as usize - 12], 3, "`table_first_ext[0].w`");
         assert_eq!(crate::heap::EXT_SLOTS[Table::Patterns as usize - 12], 1, "`table_first_ext[0].y`");
         assert_eq!(crate::heap::EXT_SLOTS[Table::GgxGlassTables as usize - 12], 4, "`table_first_ext[1].x`");
+        assert_eq!(crate::heap::EXT_SLOTS[Table::CyclesVolumes as usize - 12], 5, "`table_first_ext[1].y`");
+        assert!(kernel_template().contains("let b = P.table_first_ext[1].y + i * CYCLES_VOLUME_VEC4;"));
+        assert!(kernel_template().contains(&format!("const CYCLES_VOLUME_VEC4: u32 = {}u;", std::mem::size_of::<crate::scene::GpuCyclesVolume>() / 16)));
+        assert_eq!(std::mem::size_of::<crate::scene::GpuCyclesVolume>(), 3 * 16);
+        let (mv, _) = parse(&variant(crate::gpu::F_VOL_HOMO, true));
+        assert_eq!(layout(&mv, "CyclesVolume").1 as usize, std::mem::size_of::<crate::scene::GpuCyclesVolume>());
         assert!(kernel_template().contains("let b = P.table_first_ext[0].y + i * PATTERN_NODE_VEC4;"));
         assert!(kernel_template().contains(&format!("const PATTERN_NODE_VEC4: u32 = {}u;", crate::pack::PATTERN_NODE_VEC4)));
         assert!(kernel_template().contains("fn table_ggx_gen_schlick_ior_s() -> i32 { return i32(P.table_first_ext[0].z * 4u); }"));
