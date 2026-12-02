@@ -822,6 +822,14 @@ test('S15-11c published-baselines.json：三部作品都有实测基线（env �
 test('S15-11e published-baselines.json：三部作品的 RTX 5090 容差读数与夜间重建预算完整、自洽且全部通过标定门', () => {
   const file = path.join(REPO, 'beiming/sources/legacy-page/baselines/published-baselines.json');
   const doc = readJson(file);
+  const setsDoc = readJson(path.join(REPO, 'tools/baseline/sets.json'));
+  const coreCross = setsDoc.sets['beiming-core'].tolerance.crossPlatform;
+  const detailCross = setsDoc.sets['beiming-detail'].tolerance.crossPlatform;
+  const independentFloors = {
+    'beiming-10s': { ssimMin: coreCross.ssimMin, psnrMin: coreCross.psnrMin, maxFracAbove2: coreCross.maxFracAbove2, maxFracAbove5: 0.02 },
+    chendu: { ssimMin: detailCross.ssimMin, psnrMin: 37, maxFracAbove2: detailCross.maxFracAbove2, maxFracAbove5: 0.05 },
+    du: { ssimMin: 0.995, psnrMin: 50, maxFracAbove2: 0.001, maxFracAbove5: 0.001 },
+  };
   const workIds = [...legacyPage.PUBLISHED_WORKS].sort();
   assert.deepEqual(Object.keys(doc.works).sort(), workIds);
 
@@ -829,6 +837,7 @@ test('S15-11e published-baselines.json：三部作品的 RTX 5090 容差读数�
     const w = doc.works[workId];
     const tol = w.rtx5090Tolerance;
     assert.ok(tol && typeof tol === 'object', `${workId} 缺少 rtx5090Tolerance`);
+    assert.match(tol.measuredCommit ?? '', /^[0-9a-f]{7,40}$/, `${workId}.rtx5090Tolerance.measuredCommit`);
     assert.equal(tol.env?.platform, 'linux', `${workId}.rtx5090Tolerance.env.platform`);
     assert.equal(tol.env?.arch, 'x64', `${workId}.rtx5090Tolerance.env.arch`);
     assert.equal(tol.env?.three, '0.170.0', `${workId}.rtx5090Tolerance.env.three`);
@@ -844,9 +853,16 @@ test('S15-11e published-baselines.json：三部作品的 RTX 5090 容差读数�
     assert.ok(typeof cal?.basis === 'string' && cal.basis.trim(), `${workId} 缺标定依据`);
     assert.equal(cal.pass, true, `${workId} 必须通过标定跨后端容差门`);
     const calTh = cal.thresholds;
+    const floor = independentFloors[workId];
     for (const k of ['ssimMin', 'psnrMin', 'maxFracAbove2', 'maxFracAbove5']) {
       assert.ok(typeof calTh?.[k] === 'number' && Number.isFinite(calTh[k]), `${workId}.calibratedCrossBackend.thresholds.${k}`);
     }
+    // 独立判据下界防篡改：禁止把标定门槛改松到无意义值（如 0 dB 或 100% 差占比）
+    assert.ok(calTh.ssimMin >= floor.ssimMin && calTh.ssimMin <= 1, `${workId} ssimMin 不得低于 ${floor.ssimMin}`);
+    assert.ok(calTh.psnrMin >= floor.psnrMin, `${workId} psnrMin 不得低于 ${floor.psnrMin} dB`);
+    assert.ok(calTh.maxFracAbove2 >= 0 && calTh.maxFracAbove2 <= floor.maxFracAbove2, `${workId} maxFracAbove2 不得松于 ${floor.maxFracAbove2}`);
+    assert.ok(calTh.maxFracAbove5 >= 0 && calTh.maxFracAbove5 <= floor.maxFracAbove5, `${workId} maxFracAbove5 不得松于 ${floor.maxFracAbove5}`);
+    assert.ok(calTh.maxFracAbove5 <= calTh.maxFracAbove2, `${workId} maxFracAbove5 不得宽于 maxFracAbove2`);
 
     for (let i = 0; i < w.frames.length; i++) {
       const fBase = w.frames[i];
@@ -859,6 +875,18 @@ test('S15-11e published-baselines.json：三部作品的 RTX 5090 容差读数�
       assert.ok(typeof f.fracAbove2 === 'number' && f.fracAbove2 >= 0 && f.fracAbove2 <= 1);
       assert.ok(typeof f.fracAbove5 === 'number' && f.fracAbove5 >= 0 && f.fracAbove5 <= f.fracAbove2);
       assert.ok(Number.isInteger(f.maxDiff) && f.maxDiff >= 0 && f.maxDiff <= 255);
+
+      // 禁止把哈希不同的帧伪标为 psnr: null 绕过容差门
+      if (f.psnr === null) {
+        assert.equal(f.hash, fBase.hash, `${workId}/${f.id} psnr 为 null 时两端像素哈希必须一致`);
+        assert.equal(f.maxDiff, 0, `${workId}/${f.id} psnr 为 null 时 maxDiff 必须为 0`);
+        assert.equal(f.fracAbove2, 0, `${workId}/${f.id} psnr 为 null 时 fracAbove2 必须为 0`);
+        assert.equal(f.fracAbove5, 0, `${workId}/${f.id} psnr 为 null 时 fracAbove5 必须为 0`);
+        assert.equal(f.ssim, 1, `${workId}/${f.id} psnr 为 null 时 ssim 必须为 1`);
+      } else {
+        assert.notEqual(f.hash, fBase.hash, `${workId}/${f.id} 有限 psnr 对应两端哈希应不同`);
+        assert.ok(f.maxDiff > 0, `${workId}/${f.id} 有限 psnr 时 maxDiff 必须大于 0`);
+      }
 
       const expectedStrict = (f.psnr === null || f.psnr >= strictTh.psnrMin) && f.fracAbove5 <= strictTh.maxFracAbove5;
       assert.equal(f.strict50dBPass, expectedStrict, `${workId}/${f.id} strict50dBPass 必须与实测值自洽`);
@@ -888,6 +916,7 @@ test('S15-11e published-baselines.json：三部作品的 RTX 5090 容差读数�
 
   const budget = doc.nightlyBudget;
   assert.ok(budget && typeof budget === 'object', '缺少顶层 nightlyBudget');
+  assert.match(budget.measuredCommit ?? '', /^[0-9a-f]{7,40}$/, 'nightlyBudget.measuredCommit');
   for (const k of ['platform', 'arch', 'os', 'renderer']) {
     assert.ok(typeof budget.env?.[k] === 'string' && budget.env[k].trim(), `nightlyBudget.env.${k}`);
   }
@@ -897,10 +926,13 @@ test('S15-11e published-baselines.json：三部作品的 RTX 5090 容差读数�
   assert.equal(budget.splitHalfPolicy?.triggerAboveSec, 7200);
   assert.equal(budget.splitHalfPolicy?.mode, 'alternate-half-nightly');
   assert.ok(typeof budget.splitHalfPolicy?.description === 'string' && budget.splitHalfPolicy.description.trim());
+  for (const k of ['keyframeVerifyTotalSec', 'fullRebuildTotalSec', 'msPerFrame']) {
+    assert.ok(typeof budget.timingScope?.[k] === 'string' && budget.timingScope[k].trim(), `nightlyBudget.timingScope.${k}`);
+  }
   assert.equal(budget.sameMachineExact2x, true);
   assert.equal(budget.fullRebuildMeasured, true);
+  // 按实测总时长与上限动态校验，允许未来超预算诚实登记并触发 splitHalfPolicy
   assert.equal(budget.withinBudget, budget.fullRebuildTotalSec <= budget.maxWallSec);
-  assert.equal(budget.withinBudget, true);
   assert.deepEqual(Object.keys(budget.works ?? {}).sort(), workIds);
 
   let sumFrames = 0;
@@ -915,6 +947,7 @@ test('S15-11e published-baselines.json：三部作品的 RTX 5090 容差读数�
     for (const k of ['keyframeRun1Sec', 'keyframeRun2Sec', 'fullRebuildSec', 'fullRebuildMin', 'msPerFrame']) {
       assert.ok(typeof bw[k] === 'number' && Number.isFinite(bw[k]) && bw[k] > 0, `nightlyBudget.works.${workId}.${k}`);
     }
+    assert.ok(bw.msPerFrame * bw.frames <= bw.fullRebuildSec * 1000 + 50, `${workId} 纯渲染耗时不应大于端到端全量墙钟`);
     assert.equal(bw.sameMachineExact2x, true);
     assert.equal(bw.fullRebuildBaselineOk, true);
     sumFrames += bw.frames;

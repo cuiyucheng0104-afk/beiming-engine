@@ -42,6 +42,7 @@
         }
       ],
       "rtx5090Tolerance": {
+        "measuredCommit": "f459a8b2",
         "env": {
           "platform": "linux",
           "arch": "x64",
@@ -67,7 +68,7 @@
             "maxFracAbove5": 0.001
           },
           "pass": false,
-          "reason": "跨后端差异集中在 HUD 文字光栅化（macOS CoreText 与 Linux FreeType/Skia）及墨线/噪点边缘，落在 docs/style-baselines/POLICY.md §3 标定的 Mac 对 RTX 区间（43–51 dB，差 >2 级 0.5–3.6%）内；RTX 5090 同机回归以本机逐字节哈希守门。"
+          "reason": "跨后端差异集中在 HUD 文字光栅化（macOS CoreText 与 Linux FreeType/Skia）及墨线/噪点边缘，实测最低 PSNR 42.112 dB、最低 SSIM 0.995721、差 >2 级上限 2.643%，通过 docs/style-baselines/POLICY.md §3 的 beiming-core 跨后端门（PSNR >= 40 dB、SSIM >= 0.985、差 >2 级 <= 5%）；RTX 5090 同机回归以本机逐字节哈希守门。"
         },
         "calibratedCrossBackend": {
           "basis": "docs/style-baselines/POLICY.md §3（beiming-core 跨后端容差）",
@@ -186,6 +187,7 @@
         }
       ],
       "rtx5090Tolerance": {
+        "measuredCommit": "f459a8b2",
         "env": {
           "platform": "linux",
           "arch": "x64",
@@ -214,7 +216,7 @@
           "reason": "冻结作品 films/chendu/world.js:346 水面着色器 h21 混沌哈希 fract(p.x * p.y) 放大 Apple Metal 与 NVIDIA Vulkan SPIR-V 的 1-ULP 浮点差异（实测天空区 y=0..600 PSNR 51.77 dB、>5 占比 0.08%，水面区 y=750..1080 PSNR 36.80 dB、>5 占比 14.24%），并叠加 f000120/f000191 片名字体 CoreText 与 FreeType 光栅化差异；RTX 5090 同机回归以本机逐字节哈希守门。"
         },
         "calibratedCrossBackend": {
-          "basis": "docs/style-baselines/POLICY.md §3（beiming-detail 跨后端容差）与 films/chendu/world.js WATER_FS 混沌哈希实测标定",
+          "basis": "作品专用标定跨后端门（PSNR >= 37 dB、SSIM >= 0.98、差 >2 级 <= 12%、差 >5 级 <= 5%）：因 f000120/f000191 实测 37.679/37.770 dB 低于 beiming-detail 的 38 dB，结合冻结作品 films/chendu/world.js:346 水面 h21 混沌哈希（天空区实测 51.77 dB / >5 占比 0.08%）与片名字体光栅化差异单独标定",
           "thresholds": {
             "ssimMin": 0.98,
             "psnrMin": 37,
@@ -301,6 +303,7 @@
         }
       ],
       "rtx5090Tolerance": {
+        "measuredCommit": "f459a8b2",
         "env": {
           "platform": "linux",
           "arch": "x64",
@@ -379,6 +382,7 @@
     }
   },
   "nightlyBudget": {
+    "measuredCommit": "f459a8b2",
     "env": {
       "platform": "darwin",
       "arch": "arm64",
@@ -392,6 +396,11 @@
       "triggerAboveSec": 7200,
       "mode": "alternate-half-nightly",
       "description": "当已发布作品全量重建实测总时长超过 2 小时（7200 秒）上限时，按每晚轮跑一半作品的策略分批执行，确保单晚重建窗口严格控制在 2 小时以内。"
+    },
+    "timingScope": {
+      "keyframeVerifyTotalSec": "三部作品关键帧第 1 遍端到端重建墙钟合计（含浏览器会话冷启动、渲染与复算）；各作品第 1/2 遍墙钟分别记于 works.<作品>.keyframeRun1Sec / keyframeRun2Sec。",
+      "fullRebuildTotalSec": "三部作品 528 帧全量顺序重建端到端墙钟合计（含各镜头浏览器会话冷启动、逐帧渲染写盘与关键帧哈希复算）。",
+      "msPerFrame": "各作品去除会话冷启动后的纯逐帧 render() 平均耗时（毫秒/帧），口径区别于含冷启动的端到端墙钟 fullRebuildSec。"
     },
     "sameMachineExact2x": true,
     "keyframeVerifyTotalSec": 22.45,
