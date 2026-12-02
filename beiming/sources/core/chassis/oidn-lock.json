@@ -1,6 +1,6 @@
 {
  "format": "core-oidn-lock/0.1",
- "about": "带 OIDN 的构建档链接的、运行时装载的 OIDN 与 TBB 动态库：Blender 安装里自带的那一份（lib 目录下全部 libOpenImageDenoise* 与 libtbb*，链接也照它指向的内容算）。build.mjs 构建前、oidn-parity.mjs 运行前逐个核对 sha256，目录里多一个、少一个或对不上都拒绝。库不进仓库。",
+ "about": "带 OIDN 的构建档链接的、运行时装载的 OIDN 与 TBB 动态库：Blender 安装里自带的那一份（POSIX 的 lib 目录下全部 libOpenImageDenoise* 与 libtbb*，Windows 位于 blender.shared/ 目录下无 lib 前缀的全部 OpenImageDenoise*.dll 与 tbb*.dll，链接也照它指向的内容算）。build.mjs 构建前、oidn-parity.mjs 运行前逐个核对 sha256，目录里多一个、少一个或对不上都拒绝。库不进仓库。",
  "crate": "oidn 2.5.1",
  "platforms": {
   "darwin-arm64": {
@@ -37,6 +37,21 @@
     "libtbbmalloc_proxy.so": "162ebd71b3859d52cf22596d05b4c2718e3de936360896e256b11be6f35f3965",
     "libtbbmalloc_proxy.so.2": "162ebd71b3859d52cf22596d05b4c2718e3de936360896e256b11be6f35f3965",
     "libtbbmalloc_proxy.so.2.17": "162ebd71b3859d52cf22596d05b4c2718e3de936360896e256b11be6f35f3965"
+   }
+  },
+  "win32-x64": {
+   "blender": "5.2.3",
+   "oidn": "2.5.0",
+   "files": {
+    "OpenImageDenoise.dll": "e200ac479e04cf89d80b7422b524a6d05fcdcaeb9bf391a16dbc07d2c0838075",
+    "OpenImageDenoise_core.dll": "0f465efb065a29dfc31b9f326a61753e0ef801fd99eea21e7b2a79c5a26da884",
+    "OpenImageDenoise_device_cpu.dll": "ce5518d38733f23acd2ae2fa486262df70afb818cc9a748f90940cda0925c061",
+    "OpenImageDenoise_device_cuda.dll": "3cc0d1b8bfc9d3f1de83e97eb0f5ca1c304699c81d9da83420410a98f8a96452",
+    "OpenImageDenoise_device_hip.dll": "672039b850015c80bcad014603369f0aac83dc3318688785abe65ae6ec6a15e2",
+    "OpenImageDenoise_device_sycl.dll": "8cdb89e697cca3a99cbbdee044148da20cce07b08f869e13899f05d2d9d67888",
+    "tbb12.dll": "12d8622ecede4409961b449e77d3ab368dee8d15f6a0b1c8352a657f5848dbb0",
+    "tbbmalloc.dll": "75ad835e22cd7ef2feca7f2669cd4ca312ca5cbf8498c7842ec63e06018dc169",
+    "tbbmalloc_proxy.dll": "95aef4b51c706917e5ab181e9e66996831d1cbda43148dd513f0ebf72d176e2e"
    }
   }
  },
