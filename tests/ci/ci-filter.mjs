@@ -58,6 +58,28 @@ const SITE_STATIC_SAFE_EXT_RE =
 const DOC_OR_META_SAFE_EXT_RE =
   /\.(?:md|txt|json|ya?ml|svg|png|jpe?g|webp|gif|pdf)$/i;
 
+// Windows 保留设备名（不区分大小写，取首 '.' 前词干）与非法路径字符/段末空格或点
+const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+const WINDOWS_INVALID_CHAR_RE = /[<>:"|?*]/;
+const WINDOWS_TRAILING_SPACE_OR_DOT_RE = /[ .]$/;
+
+// 任意目录下均不得跳过 Windows CI 的构建、依赖与换行配置文件名（大小写不敏感）
+const BUILD_OR_DEP_BASENAME_RE =
+  /^(?:package(?:-lock)?\.json|cargo\.(?:toml|lock)|pyproject\.toml|requirements[^/]*\.txt|dockerfile(?:\.[^/]+)?|\.gitattributes)$/i;
+
+export function hasWindowsIncompatibleSegment(segs) {
+  for (const seg of segs) {
+    if (WINDOWS_INVALID_CHAR_RE.test(seg)) return true;
+    if (WINDOWS_TRAILING_SPACE_OR_DOT_RE.test(seg)) return true;
+    for (let i = 0; i < seg.length; i++) {
+      if (seg.charCodeAt(i) <= 0x1f) return true;
+    }
+    const stem = seg.split('.')[0].trimEnd();
+    if (WINDOWS_RESERVED_NAME_RE.test(stem)) return true;
+  }
+  return false;
+}
+
 function normalizeRepoPath(raw, { gitNull = false } = {}) {
   if (typeof raw !== 'string' || !raw.length) return null;
   if (/[\0\r\n]/.test(raw)) return null;
@@ -66,12 +88,15 @@ function normalizeRepoPath(raw, { gitNull = false } = {}) {
   if (!p || p.startsWith('/') || p.endsWith('/') || p.includes('//')) return null;
   const segs = p.split('/');
   if (segs.some(s => !s || s === '.' || s === '..')) return null;
+  if (hasWindowsIncompatibleSegment(segs)) return null;
   return p;
 }
 
 export function isPureDocOrSitePath(raw, { gitNull = false } = {}) {
   const p = normalizeRepoPath(raw, { gitNull });
   if (!p) return false;
+  const base = p.slice(p.lastIndexOf('/') + 1);
+  if (BUILD_OR_DEP_BASENAME_RE.test(base)) return false;
 
   if (ROOT_PURE_DOCS.has(p)) return true;
   if (CHANGELOG_FRAGMENT_RE.test(p)) return true;
@@ -89,6 +114,9 @@ export function isWindowsSkippablePath(raw, { gitNull = false } = {}) {
   const p = normalizeRepoPath(raw, { gitNull });
   if (!p) return false;
   if (DISCOVERED_TEST_RE.test(p)) return false;
+
+  const base = p.slice(p.lastIndexOf('/') + 1);
+  if (BUILD_OR_DEP_BASENAME_RE.test(base)) return false;
 
   if (ROOT_WINDOWS_SKIPPABLE.has(p)) return true;
   if (CHANGELOG_FRAGMENT_RE.test(p)) return true;

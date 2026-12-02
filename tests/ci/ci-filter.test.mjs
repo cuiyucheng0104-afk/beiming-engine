@@ -219,6 +219,81 @@ test('Windows CI 必跑场景（fail-closed）：跨平台代码、脚本、构�
   }
 });
 
+test('Windows 保留设备名、非法路径字符、段末空格/点前置拦截：同时强制 run_windows=true 且 run_render=true', () => {
+  const winIncompatible = [
+    'docs/CON.md',
+    'docs/con.tar.gz',
+    'docs/CON/readme.md',
+    'docs/aux.txt',
+    'docs/PRN.md',
+    'site/nul.css',
+    'site/lpt1.png',
+    'docs/com9.json',
+    'routes/directing/COM1.md',
+    'docs/CON .md',
+    'docs/a:b.md',
+    'docs/what?.md',
+    'site/a*b.css',
+    'docs/a<b.md',
+    'docs/a>b.md',
+    'docs/a"b.md',
+    'docs/a|b.md',
+    'docs/a\tb.md',
+    'docs/readme.md ',
+    'docs/readme.',
+    'docs/sub /readme.md',
+    'docs/sub./readme.md',
+    'site/index.html ',
+  ];
+  for (const p of winIncompatible) {
+    assert.equal(isPureDocOrSitePath(p, { gitNull: true }), false, `Windows 不兼容路径不得跳过渲染 CI：${p}`);
+    assert.equal(isWindowsSkippablePath(p, { gitNull: true }), false, `Windows 不兼容路径不得跳过 Windows CI：${p}`);
+    const r = classifyCiPaths(['README.md', p], { gitNull: true });
+    assert.equal(r.docs_or_site_only, false, `混入 ${p} 时 docs_or_site_only 必为 false`);
+    assert.equal(r.run_render, true, `混入 ${p} 时必触发 run_render=true`);
+    assert.equal(r.run_windows, true, `混入 ${p} 时必触发 run_windows=true`);
+  }
+  // 正对照：普通前缀相近名称与合法隐藏目录不得误拦
+  const compatible = [
+    'docs/CONSOLE.md',
+    'docs/context.md',
+    'docs/commit.md',
+    'site/assets/nullish.png',
+    '.github/ISSUE_TEMPLATE/bug.yml',
+  ];
+  for (const p of compatible) {
+    assert.equal(isPureDocOrSitePath(p, { gitNull: true }), true, `合法路径应允许跳过渲染 CI：${p}`);
+    assert.equal(isWindowsSkippablePath(p, { gitNull: true }), true, `合法路径应允许跳过 Windows CI：${p}`);
+  }
+});
+
+test('任意目录下的构建与依赖配置文件按文件名优先拦截：强制 run_windows=true', () => {
+  const buildOrDepInAnyDir = [
+    'docs/package.json',
+    'docs/package-lock.json',
+    'site/package.json',
+    'site/package-lock.json',
+    'routes/directing/package.json',
+    'docs/Cargo.toml',
+    'site/Cargo.lock',
+    'docs/pyproject.toml',
+    'docs/requirements.txt',
+    'docs/requirements-lint.txt',
+    'site/requirements-dev.txt',
+    'docs/Dockerfile',
+    'site/Dockerfile.prod',
+    'docs/.gitattributes',
+    'site/.gitattributes',
+  ];
+  for (const p of buildOrDepInAnyDir) {
+    assert.equal(isWindowsSkippablePath(p, { gitNull: true }), false, `构建/依赖文件不得跳过 Windows CI：${p}`);
+    assert.equal(isPureDocOrSitePath(p, { gitNull: true }), false, `构建/依赖文件不得跳过渲染 CI：${p}`);
+    const r = classifyCiPaths(['README.md', p], { gitNull: true });
+    assert.equal(r.run_windows, true, `混入 ${p} 时必触发 run_windows=true`);
+    assert.equal(r.run_render, true, `混入 ${p} 时必触发 run_render=true`);
+  }
+});
+
 test('空变更列表 fail-closed：输出 run_render=true 与 run_windows=true，绝不因空输入跳过 CI', () => {
   const r = classifyCiPaths([], { gitNull: true });
   assert.equal(r.docs_or_site_only, false);
