@@ -819,6 +819,115 @@ test('S15-11c published-baselines.json：三部作品都有实测基线（env �
   }
 });
 
+test('S15-11e published-baselines.json：三部作品的 RTX 5090 容差读数与夜间重建预算完整、自洽且全部通过标定门', () => {
+  const file = path.join(REPO, 'beiming/sources/legacy-page/baselines/published-baselines.json');
+  const doc = readJson(file);
+  const workIds = [...legacyPage.PUBLISHED_WORKS].sort();
+  assert.deepEqual(Object.keys(doc.works).sort(), workIds);
+
+  for (const workId of workIds) {
+    const w = doc.works[workId];
+    const tol = w.rtx5090Tolerance;
+    assert.ok(tol && typeof tol === 'object', `${workId} 缺少 rtx5090Tolerance`);
+    assert.equal(tol.env?.platform, 'linux', `${workId}.rtx5090Tolerance.env.platform`);
+    assert.equal(tol.env?.arch, 'x64', `${workId}.rtx5090Tolerance.env.arch`);
+    assert.equal(tol.env?.three, '0.170.0', `${workId}.rtx5090Tolerance.env.three`);
+    assert.equal(tol.env?.angle, 'vulkan', `${workId}.rtx5090Tolerance.env.angle`);
+    assert.match(tol.env?.renderer ?? '', /RTX 5090/i, `${workId}.rtx5090Tolerance.env.renderer`);
+    assert.equal(tol.sameMachineExact2x, true, `${workId} 5090 同机两遍重跑必须逐字节一致`);
+    assert.equal(tol.sameMachineGuard, 'rtx5090-rgb8-sha256');
+
+    assert.equal(tol.frames.length, w.frames.length, `${workId} 5090 帧数必须与基线一致`);
+    const strictTh = tol.strict50dB?.thresholds;
+    assert.deepEqual(strictTh, { psnrMin: 50, maxFracAbove5: 0.001 });
+    const cal = tol.calibratedCrossBackend;
+    assert.ok(typeof cal?.basis === 'string' && cal.basis.trim(), `${workId} 缺标定依据`);
+    assert.equal(cal.pass, true, `${workId} 必须通过标定跨后端容差门`);
+    const calTh = cal.thresholds;
+    for (const k of ['ssimMin', 'psnrMin', 'maxFracAbove2', 'maxFracAbove5']) {
+      assert.ok(typeof calTh?.[k] === 'number' && Number.isFinite(calTh[k]), `${workId}.calibratedCrossBackend.thresholds.${k}`);
+    }
+
+    for (let i = 0; i < w.frames.length; i++) {
+      const fBase = w.frames[i];
+      const f = tol.frames[i];
+      assert.equal(f.id, fBase.id);
+      assert.equal(f.frame, fBase.frame);
+      assert.match(f.hash, SHA, `${workId}/${f.id} 5090 哈希格式不合法`);
+      assert.ok(f.psnr === null || (typeof f.psnr === 'number' && Number.isFinite(f.psnr) && f.psnr > 0));
+      assert.ok(typeof f.ssim === 'number' && f.ssim > 0 && f.ssim <= 1);
+      assert.ok(typeof f.fracAbove2 === 'number' && f.fracAbove2 >= 0 && f.fracAbove2 <= 1);
+      assert.ok(typeof f.fracAbove5 === 'number' && f.fracAbove5 >= 0 && f.fracAbove5 <= f.fracAbove2);
+      assert.ok(Number.isInteger(f.maxDiff) && f.maxDiff >= 0 && f.maxDiff <= 255);
+
+      const expectedStrict = (f.psnr === null || f.psnr >= strictTh.psnrMin) && f.fracAbove5 <= strictTh.maxFracAbove5;
+      assert.equal(f.strict50dBPass, expectedStrict, `${workId}/${f.id} strict50dBPass 必须与实测值自洽`);
+      const expectedCal = f.ssim >= calTh.ssimMin
+        && (f.psnr === null || f.psnr >= calTh.psnrMin)
+        && f.fracAbove2 <= calTh.maxFracAbove2
+        && f.fracAbove5 <= calTh.maxFracAbove5;
+      assert.equal(f.calibratedPass, true, `${workId}/${f.id} 必须通过标定跨后端门`);
+      assert.equal(f.calibratedPass, expectedCal, `${workId}/${f.id} calibratedPass 必须与实测值自洽`);
+    }
+
+    const expectedStrictWork = tol.frames.every((f) => f.strict50dBPass);
+    assert.equal(tol.strict50dB.pass, expectedStrictWork, `${workId}.strict50dB.pass 必须与逐帧一致`);
+    if (!tol.strict50dB.pass) {
+      assert.ok(typeof tol.strict50dB.reason === 'string' && tol.strict50dB.reason.trim().length > 10, `${workId} 未过严格 50 dB 门须注明根因`);
+    }
+
+    const finitePsnrs = tol.frames.map((f) => f.psnr).filter((p) => p !== null);
+    assert.equal(tol.summary.totalFrames, tol.frames.length);
+    assert.equal(tol.summary.exactMatches, tol.frames.filter((f) => f.psnr === null).length);
+    assert.equal(tol.summary.minPsnr, finitePsnrs.length ? Math.min(...finitePsnrs) : null);
+    assert.equal(tol.summary.minSsim, Math.min(...tol.frames.map((f) => f.ssim)));
+    assert.equal(tol.summary.maxFracAbove2, Math.max(...tol.frames.map((f) => f.fracAbove2)));
+    assert.equal(tol.summary.maxFracAbove5, Math.max(...tol.frames.map((f) => f.fracAbove5)));
+    assert.equal(tol.summary.maxDiff, Math.max(...tol.frames.map((f) => f.maxDiff)));
+  }
+
+  const budget = doc.nightlyBudget;
+  assert.ok(budget && typeof budget === 'object', '缺少顶层 nightlyBudget');
+  for (const k of ['platform', 'arch', 'os', 'renderer']) {
+    assert.ok(typeof budget.env?.[k] === 'string' && budget.env[k].trim(), `nightlyBudget.env.${k}`);
+  }
+  assert.equal(budget.env.three, '0.170.0');
+  assert.equal(budget.maxWallSec, 7200);
+  assert.equal(budget.maxWallHours, 2);
+  assert.equal(budget.splitHalfPolicy?.triggerAboveSec, 7200);
+  assert.equal(budget.splitHalfPolicy?.mode, 'alternate-half-nightly');
+  assert.ok(typeof budget.splitHalfPolicy?.description === 'string' && budget.splitHalfPolicy.description.trim());
+  assert.equal(budget.sameMachineExact2x, true);
+  assert.equal(budget.fullRebuildMeasured, true);
+  assert.equal(budget.withinBudget, budget.fullRebuildTotalSec <= budget.maxWallSec);
+  assert.equal(budget.withinBudget, true);
+  assert.deepEqual(Object.keys(budget.works ?? {}).sort(), workIds);
+
+  let sumFrames = 0;
+  let sumFullSec = 0;
+  let sumKfSec = 0;
+  for (const workId of workIds) {
+    const bw = budget.works[workId];
+    const film = readJson(path.join(REPO, 'films', workId, 'film.json'));
+    assert.equal(bw.frames, film.output.frameCount);
+    assert.equal(bw.shots, film.shots.length);
+    assert.equal(bw.keyframeCount, doc.works[workId].frames.length);
+    for (const k of ['keyframeRun1Sec', 'keyframeRun2Sec', 'fullRebuildSec', 'fullRebuildMin', 'msPerFrame']) {
+      assert.ok(typeof bw[k] === 'number' && Number.isFinite(bw[k]) && bw[k] > 0, `nightlyBudget.works.${workId}.${k}`);
+    }
+    assert.equal(bw.sameMachineExact2x, true);
+    assert.equal(bw.fullRebuildBaselineOk, true);
+    sumFrames += bw.frames;
+    sumFullSec += bw.fullRebuildSec;
+    sumKfSec += bw.keyframeRun1Sec;
+  }
+  assert.equal(budget.fullRebuildTotalFrames, sumFrames);
+  assert.ok(Math.abs(budget.fullRebuildTotalSec - sumFullSec) < 0.05);
+  assert.ok(Math.abs(budget.fullRebuildTotalMin - budget.fullRebuildTotalSec / 60) < 0.05);
+  assert.ok(Math.abs(budget.keyframeVerifyTotalSec - sumKfSec) < 0.05);
+  assert.ok(Math.abs(budget.utilizationRatio - budget.fullRebuildTotalSec / budget.maxWallSec) < 0.001);
+});
+
 test('S15-12a rebuildAndVerifyWork（假页面）：按基线帧表逐镜头开会话、按 shot.in + f 取时刻、对账并关净会话', async () => {
   await withTmp(async (root) => {
     const fill = (t) => [Math.round(t * 10) % 256, 40, 200];

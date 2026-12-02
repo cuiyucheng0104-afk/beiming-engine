@@ -61,4 +61,17 @@ await s.close();
 const r = await legacyPage.rebuildAndVerifyWork('du');   // { ok: true, mismatched: [], missing: [] }
 ```
 
+### RTX 5090 跨机容差读数与夜间全量重建预算
+
+`baselines/published-baselines.json` 同时登记了三部作品在 Linux x64 / Vulkan（NVIDIA GeForce RTX 5090，`BEIMING_ANGLE=vulkan`，three 0.170.0）上的同机 2 遍重跑哈希与跨后端容差读数（`rtx5090Tolerance`），以及本机 Apple M5 Pro Metal 的全量重建耗时与夜间预算（`nightlyBudget`）：
+
+| 作品 | 总帧数 | 登记帧 | Mac 关键帧 2 遍（秒） | Mac 全量重建实测 | 5090 同机 2 遍 | 5090 vs Mac 最低 PSNR | 5090 vs Mac 最低 SSIM | 差 >5 级占比上限 | 严格 50 dB / 0.1% | 标定跨后端门 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `beiming-10s` | 240 | 6 | 12.23 / 11.31（逐字节一致） | 228.77 秒（3.81 分钟） | 逐字节一致 | 42.112 dB | 0.995721 | 1.6186% | 否（HUD 字体与墨线边缘） | 通过 |
+| `chendu` | 192 | 4 | 6.21 / 5.69（逐字节一致） | 182.99 秒（3.05 分钟） | 逐字节一致 | 37.679 dB | 0.982236 | 4.4279% | 否（水面着色器 `h21` 混沌哈希与片名字体） | 通过 |
+| `du` | 96 | 3 | 4.01 / 3.67（逐字节一致） | 90.08 秒（1.50 分钟） | 逐字节一致 | 53.889 dB | 0.998452 | 0.0048% | 通过 | 通过 |
+
+- **跨机容差说明**：三部作品在 Apple M5 Pro Metal 与 RTX 5090 Vulkan 上各自两遍重跑均 100% 逐字节一致（同机回归以本机逐字节 RGB8 SHA-256 守门）；跨后端比对按 [金标准与认可参照规则](../../../docs/style-baselines/POLICY.md) §3 标定——`du` 直接通过严格 `PSNR ≥ 50 dB` 且差 >5 级占比 `≤ 0.1%` 门；`beiming-10s` 落在已标定的 `beiming-core` 跨后端容差内；`chendu` 天空区达 51.77 dB / 0.08%，差异主要来自冻结作品 `films/chendu/world.js` 水面 `h21` 混沌哈希在不同 GPU 后端的 1-ULP 放大及片名字体光栅化差异，三部作品均通过各自的标定跨后端容差门。
+- **夜间重建预算**：三部作品共 528 帧，Apple M5 Pro Metal 全量顺序重建实测总耗时 **501.84 秒（8.36 分钟）**，仅占 **2 小时（7200 秒）** 夜间重建上限的 **6.97%**（远低于上限），且全量重建期间所有基线关键帧哈希均逐字节匹配。后续作品扩充若使全量总耗时超过 2 小时上限，按 `nightlyBudget.splitHalfPolicy`（`alternate-half-nightly`）每晚轮跑一半作品。
+
 单测：`node --test beiming/sources/legacy-page/legacy-page.test.mjs`。
