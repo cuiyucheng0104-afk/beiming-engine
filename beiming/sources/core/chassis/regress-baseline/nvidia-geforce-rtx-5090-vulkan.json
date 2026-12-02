@@ -5,7 +5,7 @@
   "backend": "Vulkan",
   "driver": "NVIDIA"
  },
- "kernel": "ded34ae0f744a392",
+ "kernel": "79f9130638d69ee9",
  "upstreamCommit": "c946cc96bdb08979224e851a7fc67a066b1b456b",
  "level2": {
   "白炉 GGX 0.05": 0.9999891725921789,
@@ -30,8 +30,8 @@
   "白炉 MULTI_GGX 0.80": 0.99989380641495,
   "白炉 MULTI_GGX 0.90": 0.9998021489059481,
   "白炉 MULTI_GGX 1.00": 0.9998895363416802,
-  "面光 正对": 0.36325408737684484,
-  "面光 斜向": 0.19375956294607022
+  "面光 正对": 0.36325408727498143,
+  "面光 斜向": 0.1937595627950941
  },
  "upstream": {
   "sw": {
@@ -109,7 +109,7 @@
     "light/many-shadowed": "pass 8c734952cb4129e341c65a10ac19c4f41f3e7a538d95df1c36cfc7991f3d6507",
     "light/point-inverse-square": "pass 14bf83910f121f37a4bbd7e7898e1d92cfac5f4947637b908072178058050be0",
     "light/rect-card-luminance": "pass 194df8b5ba067b3a615cdea5f22fdfde00cdfcdfa795cfe1be48c469dbe81c5c",
-    "light/rect-irradiance": "pass e2f9b6d4ce4d0848d3e8a38329b1ecdcd666f2782ef8b1db9a976604bd6195bb",
+    "light/rect-irradiance": "pass 14cf18888555be11ad59756f7f7614970104da446690f91d0401780fa51f2932",
     "light/shown-in-place-live": "unsupported",
     "light/spot-cone": "pass b5d850cd23043b1f9089ea9a1f21c9c266b7b155917d21ea6816982137df56cb",
     "light/sun-point-live": "unsupported",
@@ -355,7 +355,7 @@
     "light/many-shadowed": "pass 2c0545fbc1545b5bb35ad57aa5ee5d5b7f335e4db6ad9612aa9c0b5775e5fb78",
     "light/point-inverse-square": "pass 6ed82d8e21187d0e575cbfbcc6f1f9397ee5b2946b2b199cc3e6d51f421115c5",
     "light/rect-card-luminance": "pass 194df8b5ba067b3a615cdea5f22fdfde00cdfcdfa795cfe1be48c469dbe81c5c",
-    "light/rect-irradiance": "pass 5f40ddeaa8547ce2d3a5d4925cc2a80fa2b489da7236b6e40e81098c5fbc8613",
+    "light/rect-irradiance": "pass 6dce741447aa6c6d2133448463036d44c5630892340531606174534442f41f27",
     "light/shown-in-place-live": "unsupported",
     "light/spot-cone": "pass 96f1fae3657c85bca0de90625e3c02e85a2bec28fdece7cd9e3d377e9d49ac49",
     "light/sun-point-live": "unsupported",
@@ -497,8 +497,8 @@
     "volume/overlap-emission": "pass 13bac9fce365b8d6bc82ed5475ba845a0686f37f3d80b9b7a084dc637d6219a1",
     "volume/shown-in-place-live": "unsupported",
     "voxel/body-gone": "unsupported",
-    "voxel/checker": "pass a914a0d71fe4cc603a96d6eecd293af0ec9196a98d5581f2fecc35c8631d812b",
-    "voxel/cube-mesh": "fail a155d26fc346571b313fdd108827e119a8d80d73266a072a81d90503d7266da6",
+    "voxel/checker": "pass 44adb9801b762fbf9608b1b44c7384e35ed11a543a942a3ef55fd2971de7bc09",
+    "voxel/cube-mesh": "pass 6b3f6186f895f21569237f5e6c05b00895da52270600ef88b3bedaee017e29d5",
     "voxel/cut-body-live": "unsupported",
     "voxel/cut-body-push": "unsupported",
     "voxel/cut-body-top": "fail",
@@ -508,8 +508,8 @@
     "voxel/cut-falls": "fail",
     "voxel/cut-holds": "fail",
     "voxel/fire-light": "pass 8cf3eeb8a1e2d6620dd7a1d5fcb9b4b45f16425858db08acb6f16e11ec050e83",
-    "voxel/granularity-object": "fail 756f61af2880ae9384f2f34bfd4069c3b06904079d0abac6de3226d3c6a3c6bf",
-    "voxel/granularity-region": "fail edfa04bd2a731103d555a4cfb50ce3bbc5ad70633ce3c693eb09b10fdd38e7a9",
+    "voxel/granularity-object": "pass 23d7ba4e696f209bf878f1db3c586a152224d355358974f7248b59db8694725c",
+    "voxel/granularity-region": "pass 23d7ba4e696f209bf878f1db3c586a152224d355358974f7248b59db8694725c",
     "voxel/joint-moved-body": "unsupported",
     "voxel/joint-moved": "unsupported",
     "voxel/palette": "pass 13a4ac132e1c7f5721dd2ccda93dd9a3a4cc6878f60985648dcc4ee8729134be",
@@ -528,7 +528,7 @@
   }
  },
  "cargo": {
-  "passed": 169,
+  "passed": 177,
   "failed": 0,
   "ignored": 1,
   "failures": []
@@ -538,18 +538,18 @@
   "width": 1920,
   "height": 1080,
   "spp": 256,
-  "firstFrameMs": 7278.3,
-  "steadyS": 0.3525,
+  "firstFrameMs": 9548.1,
+  "steadyS": 0.16119999999999998,
   "samples": {
    "firstFrameMs": [
-    7504.6,
-    7065.4,
-    7278.3
+    8510.7,
+    9548.1,
+    12491
    ],
    "steadyS": [
-    0.2846,
-    0.3554,
-    0.3525
+    0.153,
+    0.16119999999999998,
+    0.26330000000000003
    ]
   }
  }

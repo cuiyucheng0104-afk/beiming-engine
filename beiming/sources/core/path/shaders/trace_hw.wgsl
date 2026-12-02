@@ -112,7 +112,9 @@
     let flags = select(RAY_FLAG_FORCE_NO_OPAQUE, RAY_FLAG_FORCE_OPAQUE, opaque) | select(0u, RAY_FLAG_TERMINATE_ON_FIRST_HIT, any);
     rayQueryInitialize(&rq, acc, RayDesc(flags, mask, t0, tmax_in, o, d));
     var pg = GOut(-1.0, vec3<f32>(0.0, 1.0, 0.0), 0u, vec2<f32>(0.0));
-    var pprim = 0u;
+    var pprim = 0xffffffffu;
+    var pinst = 0u;
+    var tmax = tmax_in;
     if (opaque && !has(F_PROC)) {
         rayQueryProceed(&rq);
     } else {
@@ -148,27 +150,27 @@
                 continue;
             }
             if (!has(F_PROC) || mode == TRACE_QUERY_LOCAL || c.kind != RAY_QUERY_INTERSECTION_AABB) { continue; }
-            let cur = rayQueryGetCommittedIntersection(&rq);
-            let tmax = select(tmax_in, cur.t, cur.kind != RAY_QUERY_INTERSECTION_NONE);
-            // 北冥：下界是这次查询的起始距离 t0，不是 0：起始距离之前的候选 proc_box 就拒掉（返回 -1），不拿去生成命中
-            // （那是区间外的距离），也不覆写前面已经记下的 pg、pprim
+            // 北冥：下界是这次查询的起始距离 t0，不是 0；候选循环内不调用 rayQueryGetCommittedIntersection
+            // 与 rayQueryGenerateIntersection，直接以局部变量（tmax、pg、pprim、pinst）维护最近过程命中，
+            // 避免 naga SPIR-V 后端在循环中恒返 NONE 及对 AABB 候选误查 CANDIDATE 距离的缺陷；循环结束后再与已提交三角形择近
             let g = proc_box(c.instance_custom_data, c.primitive_index, c.world_to_object * vec4<f32>(o, 1.0), c.world_to_object * vec4<f32>(d, 0.0), t0, tmax);
-            // (naga: the hit distance as its own value, not `g.t`, which it scopes wrongly for the ray-query statement.)
-            let gt = g.t;
-            if (gt >= 0.0) {
+            if (g.t >= 0.0) {
+                tmax = g.t;
                 pg = g;
                 pprim = c.primitive_index;
-                rayQueryGenerateIntersection(&rq, gt);
+                pinst = c.instance_custom_data;
                 if (any) { rayQueryTerminate(&rq); }
             }
         }
     }
     if (mode == TRACE_QUERY_LOCAL) { return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST); }
     let it = rayQueryGetCommittedIntersection(&rq);
-    if (it.kind == RAY_QUERY_INTERSECTION_NONE) {
+    if (has(F_PROC) && pprim != 0xffffffffu && (it.kind != RAY_QUERY_INTERSECTION_TRIANGLE || tmax < it.t)) {
+        return proc_hit(tmax, pg, pprim, pinst);
+    }
+    if (it.kind != RAY_QUERY_INTERSECTION_TRIANGLE) {
         return Hit(tmax_in, 0xffffffffu, 0.0, 0.0, NO_INST);
     }
-    if (has(F_PROC) && it.kind == RAY_QUERY_INTERSECTION_GENERATED) { return proc_hit(it.t, pg, pprim, it.instance_custom_data); }
     let ti = hit_tri(it.instance_custom_data, it.geometry_index, it.primitive_index);
     // Model instance (F_INST, custom data bit 23 | record): ti is its model-space pool triangle.
     return Hit(it.t, ti, it.barycentrics.x, it.barycentrics.y, hit_inst(it.instance_custom_data));
