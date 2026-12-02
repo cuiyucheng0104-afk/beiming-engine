@@ -59,13 +59,11 @@ node tools/work-plan.mjs --verify-diff <任务>   # 改动是否都在该任务�
 
 ## 记录模板（旧链 `engine/production`）
 
-- [北冥风格路线项目](templates/project-beiming.json) / [原生路线项目（已归档）](archive/project-raea.json)（[templates/project-raea.json](templates/project-raea.json) 暂留作生产层测试兼容镜像）
-- [镜头和事件](templates/shot.json)
-- [资产](templates/asset.json)
-- [渲染结果与双重验收](templates/render-result.json)
-- 其余旧链记录样例：`templates/film.json`、`templates/review.json`、`templates/run.json`
+- **ProjectSpec v1 项目模板**（`engine/production/project.js` 记录格式，渲染器不自动读取）：[北冥风格路线项目](templates/project-beiming.json) / [原生路线项目（已归档）](archive/project-raea.json)（[templates/project-raea.json](templates/project-raea.json) 暂留作生产层测试兼容镜像）
+- **旧链镜头、资产与结果记录模板**：[镜头和事件](templates/shot.json)、[资产](templates/asset.json)、[渲染结果与双重验收](templates/render-result.json)
+- **`film.json` v2 及审片、运行记录样例**：[templates/film.json](templates/film.json)（由 `npm run new` 生成的现行旧链作品描述）、[templates/review.json](templates/review.json)、[templates/run.json](templates/run.json)
 
-这些是旧生产链 ProjectSpec v1（`engine/production/project.js`）的记录格式，渲染器不自动读取；新作品的描述写 `film.json` v2（由 `npm run new` 生成），新架构核心契约见 [beiming/kernel/contracts/CONVENTIONS.md](../../beiming/kernel/contracts/CONVENTIONS.md)。不把模板里的目标 GPU、画幅或响度当作实测结果。
+新架构核心契约见 [beiming/kernel/contracts/CONVENTIONS.md](../../beiming/kernel/contracts/CONVENTIONS.md)。不把模板里的目标 GPU、画幅或响度当作实测结果。
 
 ## 代理交付格式
 
