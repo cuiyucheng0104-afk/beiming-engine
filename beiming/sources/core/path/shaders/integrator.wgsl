@@ -167,11 +167,12 @@ fn surface_ray_P(P: vec3<f32>, Ng: vec3<f32>, D: vec3<f32>, prim: u32, inst: u32
     (*r).self_inst = select(NO_INST, (*sd).inst, on_tri);
 }
 
-// 北冥：N2a 透明续行（在弹射上限与分类上限终止处由三套末跳变体共用，不消耗弹射深度且保留 MIS 状态）
-@if(n2_closures) fn try_continue_transparent(r: ptr<function, Ray>, sd: ptr<function, ShadingPoint>, width: f32) -> bool {
+// 北冥：N2a 透明续行（在弹射上限与分类上限终止处由三套末跳变体共用，不消耗弹射深度且保留 MIS 状态含光树法线）
+@if(n2_closures) fn try_continue_transparent(r: ptr<function, Ray>, sd: ptr<function, ShadingPoint>, width: f32, prev_mis_n: vec3<f32>) -> bool {
     let tr = surface_shader_transparency_p(sd);
     let max_tr = select(P.integrator.transparent_max_bounce, 8u, P.integrator.transparent_max_bounce == 0u);
     if (any(tr > vec3<f32>(0.0)) && state.transparent_bounce < max_tr) {
+        state.legacy.mis_n = prev_mis_n;
         state.throughput *= tr;
         state.transparent_bounce += 1u;
         state.flag |= PATH_RAY_TRANSPARENT;
@@ -561,14 +562,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         // （没有闭包的面只发光、不散射：上游的发光卡片。）
         if (sd.num_closure == 0u) { break; }
+        // 北冥：保存上一真实散射点的光树法线，透明续行前恢复（防 last_direct 或常规弹射里的 direct_light_p 覆写后失配 emit_mis）
+        @if(n2_closures) let prev_mis_n = state.legacy.mis_n;
         // 某一类散射数到了上限（path_state_next）：照 Cycles 这个顶点闭包不参与（surface_shader.h:1262-1266 的 max_closures 取 0；
         // 这里闭包已经建了，不用）、不做直接光，只收上面已经加的、射线路上打到的灯，在所有编译开关的变体里都一样
         if ((state.flag & PATH_RAY_TERMINATE_AFTER_TRANSPARENT) != 0u) {
-            @if(n2_closures) if (try_continue_transparent(&ray, &sd, width)) { depth -= 1u; continue; }
+            @if(n2_closures) if (try_continue_transparent(&ray, &sd, width, prev_mis_n)) { depth -= 1u; continue; }
             break;
         }
         @if(!last_direct && !last_sun) if (depth == P.counts.z) {
-            @if(n2_closures) if (try_continue_transparent(&ray, &sd, width)) { depth -= 1u; continue; }
+            @if(n2_closures) if (try_continue_transparent(&ray, &sd, width, prev_mis_n)) { depth -= 1u; continue; }
             break;
         }
         @if(last_sun && !last_direct) if (depth == P.counts.z) {
@@ -583,7 +586,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 film_add_light(dz, depth, LIGHTGROUP_NONE);
                 @if(light_passes) film_lp_shadow(dz, vec3<f32>(0.0), vec3<f32>(0.0));
             }
-            @if(n2_closures) if (try_continue_transparent(&ray, &sd, width)) { depth -= 1u; continue; }
+            @if(n2_closures) if (try_continue_transparent(&ray, &sd, width, prev_mis_n)) { depth -= 1u; continue; }
             break;
         }
         @if(last_direct) if (depth == P.counts.z) {
@@ -598,7 +601,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 film_add_light(dz, depth, LIGHTGROUP_NONE);
                 @if(light_passes) film_lp_shadow(dz, vec3<f32>(0.0), vec3<f32>(0.0));
             }
-            @if(n2_closures) if (try_continue_transparent(&ray, &sd, width)) { depth -= 1u; continue; }
+            @if(n2_closures) if (try_continue_transparent(&ray, &sd, width, prev_mis_n)) { depth -= 1u; continue; }
             break;
         }
         surface_shader_prepare_closures(&sd);
@@ -723,6 +726,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         @if(n2_closures) if ((bs.label & LABEL_TRANSPARENT) != 0) {
             let max_tr = select(P.integrator.transparent_max_bounce, 8u, P.integrator.transparent_max_bounce == 0u);
             if (state.transparent_bounce >= max_tr) { break; }
+            state.legacy.mis_n = prev_mis_n;
             state.transparent_bounce += 1u;
             state.flag |= PATH_RAY_TRANSPARENT;
             state.rng_offset += PRNG_BOUNCE_NUM;

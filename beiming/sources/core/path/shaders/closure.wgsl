@@ -246,13 +246,19 @@ fn bsdf_eval_accum(e: ptr<function, BsdfEval>, kind: u32, value: vec3<f32>) {
 // 稳态慢一倍上下（实测）。次序与 Cycles 的循环相同（第 0 个起）。
 fn surface_shader_bsdf_eval_mis(sd: ShadingPoint, wo: vec3<f32>, skip: u32, e: ptr<function, BsdfEval>, sum_pdf_in: f32, sum_sample_weight_in: f32) -> f32 {
     var sum = vec2<f32>(sum_pdf_in, sum_sample_weight_in);
-    if (skip != 0u && 0u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[0], sd.N, sd.wi, wo, e); }
-    if (skip != 1u && 1u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[1], sd.N, sd.wi, wo, e); }
-    if (skip != 2u && 2u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[2], sd.N, sd.wi, wo, e); }
-    if (skip != 3u && 3u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[3], sd.N, sd.wi, wo, e); }
+    @if(!n2_closures) {
+        if (skip != 0u && 0u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[0], sd.N, sd.wi, wo, e); }
+        if (skip != 1u && 1u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[1], sd.N, sd.wi, wo, e); }
+        if (skip != 2u && 2u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[2], sd.N, sd.wi, wo, e); }
+        if (skip != 3u && 3u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[3], sd.N, sd.wi, wo, e); }
+    }
     @if(n2_closures) {
-        if (skip != 4u && 4u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[4], sd.N, sd.wi, wo, e); }
-        if (skip != 5u && 5u < sd.num_closure) { sum += bsdf_eval_mis_bump_one(sd.closure[5], sd.N, sd.wi, wo, e); }
+        if (skip != 0u && 0u < sd.num_closure) { sum += bsdf_eval_mis_bump_one_n2(sd.closure[0], sd.N, sd.Ng, sd.wi, wo, e); }
+        if (skip != 1u && 1u < sd.num_closure) { sum += bsdf_eval_mis_bump_one_n2(sd.closure[1], sd.N, sd.Ng, sd.wi, wo, e); }
+        if (skip != 2u && 2u < sd.num_closure) { sum += bsdf_eval_mis_bump_one_n2(sd.closure[2], sd.N, sd.Ng, sd.wi, wo, e); }
+        if (skip != 3u && 3u < sd.num_closure) { sum += bsdf_eval_mis_bump_one_n2(sd.closure[3], sd.N, sd.Ng, sd.wi, wo, e); }
+        if (skip != 4u && 4u < sd.num_closure) { sum += bsdf_eval_mis_bump_one_n2(sd.closure[4], sd.N, sd.Ng, sd.wi, wo, e); }
+        if (skip != 5u && 5u < sd.num_closure) { sum += bsdf_eval_mis_bump_one_n2(sd.closure[5], sd.N, sd.Ng, sd.wi, wo, e); }
     }
     return select(0.0, sum.x / sum.y, sum.y > 0.0);
 }
@@ -281,6 +287,36 @@ fn bsdf_eval_mis_bump_one(c: Closure, Ns: vec3<f32>, wi: vec3<f32>, wo: vec3<f32
     if (ce.pdf != 0.0) {
         @if(!n2_closures) bsdf_eval_accum(e, c.kind, ce.eval * bump_shadowing * c.weight);
         @if(n2_closures) bsdf_eval_accum_c(e, c, wo, ce.eval * bump_shadowing * c.weight);
+        r.x = ce.pdf * c.sample_weight;
+    }
+    return r;
+}
+
+// 北冥：N2a 透射/玻璃/折射/薄壁闭包求值与 MIS 入口按几何法线 Ng 严格核对反射（dot(Ng, wo) > 0）
+// 与透射（dot(Ng, wo) < 0）侧，与采样端 bsdf_sample 判据保持一致，防止 N != Ng 时混入错侧直接光。
+@if(n2_closures) fn closure_ng_side_ok(c: Closure, Ng: vec3<f32>, wo: vec3<f32>) -> bool {
+    let cos_NgO = dot(Ng, wo);
+    if (c.kind == CLOSURE_BSDF_MICROFACET_GGX_GLASS) {
+        let cos_NO = dot(c.N, wo);
+        return (cos_NO > 0.0 && cos_NgO > 0.0) || (cos_NO < 0.0 && cos_NgO < 0.0);
+    }
+    if (c.kind == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION || c.kind == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION) {
+        return cos_NgO < 0.0;
+    }
+    if (c.kind == CLOSURE_BSDF_MICROFACET_GGX && c.fresnel_type == FRESNEL_NONE) {
+        return cos_NgO > 0.0;
+    }
+    return true;
+}
+
+@if(n2_closures) fn bsdf_eval_mis_bump_one_n2(c: Closure, Ns: vec3<f32>, Ng: vec3<f32>, wi: vec3<f32>, wo: vec3<f32>, e: ptr<function, BsdfEval>) -> vec2<f32> {
+    var r = vec2<f32>(0.0, c.sample_weight);
+    if (!closure_ng_side_ok(c, Ng, wo)) { return r; }
+    let bump_shadowing = bump_shadowing_term(Ns, c.N, wo, true, c.kind == CLOSURE_BSDF_DIFFUSE);
+    if (bump_shadowing == 0.0) { return r; }
+    let ce = bsdf_eval(c, wi, wo);
+    if (ce.pdf != 0.0) {
+        bsdf_eval_accum_c(e, c, wo, ce.eval * bump_shadowing * c.weight);
         r.x = ce.pdf * c.sample_weight;
     }
     return r;
@@ -604,14 +640,15 @@ fn surface_shader_denoising_normal(sd: ShadingPoint, n: vec3<f32>) -> vec3<f32> 
     fn surface_shader_bsdf_eval_mis_p(sd: ptr<function, ShadingPoint>, wo: vec3<f32>, skip: u32, e: ptr<function, BsdfEval>, sum_pdf_in: f32, sum_sample_weight_in: f32) -> f32 {
         let nc = (*sd).num_closure;
         let Ns = (*sd).N;
+        let Ng = (*sd).Ng;
         let wi = (*sd).wi;
         var sum = vec2<f32>(sum_pdf_in, sum_sample_weight_in);
-        if (skip != 0u && 0u < nc) { sum += bsdf_eval_mis_bump_one((*sd).closure[0], Ns, wi, wo, e); }
-        if (skip != 1u && 1u < nc) { sum += bsdf_eval_mis_bump_one((*sd).closure[1], Ns, wi, wo, e); }
-        if (skip != 2u && 2u < nc) { sum += bsdf_eval_mis_bump_one((*sd).closure[2], Ns, wi, wo, e); }
-        if (skip != 3u && 3u < nc) { sum += bsdf_eval_mis_bump_one((*sd).closure[3], Ns, wi, wo, e); }
-        if (skip != 4u && 4u < nc) { sum += bsdf_eval_mis_bump_one((*sd).closure[4], Ns, wi, wo, e); }
-        if (skip != 5u && 5u < nc) { sum += bsdf_eval_mis_bump_one((*sd).closure[5], Ns, wi, wo, e); }
+        if (skip != 0u && 0u < nc) { sum += bsdf_eval_mis_bump_one_n2((*sd).closure[0], Ns, Ng, wi, wo, e); }
+        if (skip != 1u && 1u < nc) { sum += bsdf_eval_mis_bump_one_n2((*sd).closure[1], Ns, Ng, wi, wo, e); }
+        if (skip != 2u && 2u < nc) { sum += bsdf_eval_mis_bump_one_n2((*sd).closure[2], Ns, Ng, wi, wo, e); }
+        if (skip != 3u && 3u < nc) { sum += bsdf_eval_mis_bump_one_n2((*sd).closure[3], Ns, Ng, wi, wo, e); }
+        if (skip != 4u && 4u < nc) { sum += bsdf_eval_mis_bump_one_n2((*sd).closure[4], Ns, Ng, wi, wo, e); }
+        if (skip != 5u && 5u < nc) { sum += bsdf_eval_mis_bump_one_n2((*sd).closure[5], Ns, Ng, wi, wo, e); }
         return select(0.0, sum.x / sum.y, sum.y > 0.0);
     }
 

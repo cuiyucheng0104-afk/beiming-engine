@@ -202,7 +202,7 @@ const rgbaToRgb = (buf) => {
   return out;
 };
 
-const readLightPathLayers = (dir, width, height, tag) => {
+const readLightPathLayers = (dir, width, height, tag, { allowBlack = false } = {}) => {
   const expectedRgb = 3 * width * height;
   const layers = {};
   for (const k of ['color', ...LIGHT_PATHS, ...COLORS]) {
@@ -219,7 +219,11 @@ const readLightPathLayers = (dir, width, height, tag) => {
     layers[k] = arr;
   }
   const comp = composition(layers);
-  assert.ok(comp !== null && comp.rel !== null && Number.isFinite(comp.rel) && comp.rel < 1e-5, `${tag}：光路能量守恒超限 ${JSON.stringify(comp)}`);
+  if (!allowBlack) {
+    assert.ok(comp !== null && comp.rel !== null && Number.isFinite(comp.rel) && comp.rel < 1e-5, `${tag}：光路能量守恒超限 ${JSON.stringify(comp)}`);
+  } else {
+    assert.ok(comp !== null && (comp.rel === null || (Number.isFinite(comp.rel) && comp.rel < 1e-5)), `${tag}：光路能量守恒超限 ${JSON.stringify(comp)}`);
+  }
   let maxErr = 0;
   for (let i = 0; i < expectedRgb; i++) {
     const recon =
@@ -663,31 +667,36 @@ test('端到端：粗糙纯折射（refraction）从背面越过宏观临界角�
     normals: Array(4).fill([0, 0, 1]).flat(),
     indices: [0, 1, 2, 0, 2, 3],
   };
-  const packDir = path.join(root, 'pack-refract-tir');
-  writePack(packDir, {
-    manifest: {
-      format: 'scene-pack/0.1', id: 'pack:chassis-lp-refract-tir@1', units: { meter: 1, up: 'Y', hand: 'right' },
-      geometry: { file: 'geometry.glb', meshes: [{ name: 'pane', tris: 2, attrs: ['position', 'cornerNormal'] }, { name: 'emitter', tris: 2, attrs: ['position', 'cornerNormal'] }] },
-      instances: { file: 'instances.u32', shape: [2, 4], names: ['pane', 'emitter'], class: ['part', 'part'] },
-      materials: [
-        { name: 'rough-refract', closure: 'refraction', params: { color: [1, 1, 1], roughness: 0.5, ior: 1.5, distribution: 'ggx' } },
-        { name: 'emit', closure: 'surface', params: { baseColor: [0, 0, 0], metallic: 0, roughness: 1, emissionColor: [1, 0.9, 0.8], emissionStrength: 10 } },
-      ],
-      lights: [{ name: 'off', type: 'point', watts: 0, color: [1, 1, 1], visibleToCamera: false }],
-      world: { color: [0, 0, 0], visibleToCamera: true },
-      camera: { type: 'persp', near: 0.05, far: 50 },
-      frames: {
-        count: 1,
-        instances: { file: 'frames/instances.f32', shape: [1, 2, 16], fields: ['mat16'] },
-        camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
-        lights: { file: 'frames/lights.f32', shape: [1, 1, 16], fields: ['mat16'] },
+  const makePack = (dirName, id, roughness) => {
+    const packDir = path.join(root, dirName);
+    writePack(packDir, {
+      manifest: {
+        format: 'scene-pack/0.1', id, units: { meter: 1, up: 'Y', hand: 'right' },
+        geometry: { file: 'geometry.glb', meshes: [{ name: 'pane', tris: 2, attrs: ['position', 'cornerNormal'] }, { name: 'emitter', tris: 2, attrs: ['position', 'cornerNormal'] }] },
+        instances: { file: 'instances.u32', shape: [2, 4], names: ['pane', 'emitter'], class: ['part', 'part'] },
+        materials: [
+          { name: 'refract-mat', closure: 'refraction', params: { color: [1, 1, 1], roughness, ior: 1.5, distribution: 'ggx' } },
+          { name: 'emit', closure: 'surface', params: { baseColor: [0, 0, 0], metallic: 0, roughness: 1, emissionColor: [1, 0.9, 0.8], emissionStrength: 10 } },
+        ],
+        lights: [{ name: 'off', type: 'point', watts: 0, color: [1, 1, 1], visibleToCamera: false }],
+        world: { color: [0, 0, 0], visibleToCamera: true },
+        camera: { type: 'persp', near: 0.05, far: 50 },
+        frames: {
+          count: 1,
+          instances: { file: 'frames/instances.f32', shape: [1, 2, 16], fields: ['mat16'] },
+          camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+          lights: { file: 'frames/lights.f32', shape: [1, 1, 16], fields: ['mat16'] },
+        },
+        source: { exporter: 'chassis/lightpaths-n2a@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
       },
-      source: { exporter: 'chassis/lightpaths-n2a@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
-    },
-    meshes: [pane, emitter],
-    rows: [[0, 0, 1, 0], [1, 1, 2, 0]],
-    tables: { instances: [...IDENTITY, ...IDENTITY], camera: [...camMat, 0.2], lights: translate(0, 5, 5) },
-  });
+      meshes: [pane, emitter],
+      rows: [[0, 0, 1, 0], [1, 1, 2, 0]],
+      tables: { instances: [...IDENTITY, ...IDENTITY], camera: [...camMat, 0.2], lights: translate(0, 5, 5) },
+    });
+    return packDir;
+  };
+  const roughPack = makePack('pack-refract-tir', 'pack:chassis-lp-refract-tir@1', 0.5);
+  const smoothPack = makePack('pack-refract-smooth-tir', 'pack:chassis-lp-refract-smooth-tir@1', 0.0);
 
   for (const mode of ['default', 'swrt']) {
     const env = { ...process.env, BEIMING_CORE_BATCH: '64' };
@@ -699,7 +708,7 @@ test('端到端：粗糙纯折射（refraction）从背面越过宏观临界角�
     let id = 1;
     try {
       await lines.next();
-      const run = async (tag, extra = {}) => {
+      const run = async (packDir, tag, extra = {}) => {
         const dir = path.join(root, `${mode}-${tag}`);
         fs.mkdirSync(dir, { recursive: true });
         child.stdin.write(`${JSON.stringify({ id: id++, op: 'render-pack', pack: packDir, frame: 0, width: 32, height: 32, spp: 64, seed: 7, denoise: false, out: path.join(dir, 'o.png'), passes: dir, ...extra })}\n`);
@@ -708,8 +717,9 @@ test('端到端：粗糙纯折射（refraction）从背面越过宏观临界角�
         assert.equal(res.stats.hwrt, wantHwrt, `${mode}/${tag}：期望 hwrt=${wantHwrt}，实际=${res.stats.hwrt}`);
         return { dir, timings: res.stats.timings_ms };
       };
-      const aux = await run('aux', { lightPaths: false });
-      const lp = await run('lp', { lightPaths: true });
+      // 1. 粗糙纯折射（roughness=0.5）：超临界角背面倾斜微表面透射保留透射层且无损重组
+      const aux = await run(roughPack, 'rough-aux', { lightPaths: false });
+      const lp = await run(roughPack, 'rough-lp', { lightPaths: true });
       assert.deepEqual([lp.timings.submits, lp.timings.syncs], [aux.timings.submits, aux.timings.syncs], `${mode}：背面临界角粗糙折射多跑了派发`);
       assert.equal(Buffer.compare(fs.readFileSync(path.join(lp.dir, 'color.f32')), fs.readFileSync(path.join(aux.dir, 'color.f32'))), 0, `${mode}：背面临界角粗糙折射颜色有位差`);
       const { layers, comp, maxErr } = readLightPathLayers(lp.dir, 32, 32, `${mode}/refract-backface-tir`);
@@ -724,6 +734,23 @@ test('端到端：粗糙纯折射（refraction）从背面越过宏观临界角�
       assert.ok(colorSum / n > 0.05, `${mode}：倾斜微表面应透射出可见亮度（实得 ${colorSum / n}）`);
       assert.ok(tcSum / n > 0.5, `${mode}：粗糙纯折射越过宏观临界角时 transmissionColor 不得归零（实得 ${tcSum / n}）`);
       assert.ok(transSum / n > 0.05, `${mode}：透射光路层丢失了 Combined 已有的贡献（实得 ${transSum / n}）`);
+
+      // 2. 光滑纯折射对照（roughness=0）：超临界角完全全内反射，颜色与透射光路层均须归零
+      const sAux = await run(smoothPack, 'smooth-aux', { lightPaths: false });
+      const sLp = await run(smoothPack, 'smooth-lp', { lightPaths: true });
+      assert.deepEqual([sLp.timings.submits, sLp.timings.syncs], [sAux.timings.submits, sAux.timings.syncs], `${mode}：光滑对照多跑了派发`);
+      assert.equal(Buffer.compare(fs.readFileSync(path.join(sLp.dir, 'color.f32')), fs.readFileSync(path.join(sAux.dir, 'color.f32'))), 0, `${mode}：光滑对照颜色有位差`);
+      const smooth = readLightPathLayers(sLp.dir, 32, 32, `${mode}/refract-smooth-backface-tir`, { allowBlack: true });
+      let sColor = 0, sTc = 0, sTrans = 0;
+      for (let i = 0; i < smooth.layers.color.length; i++) {
+        sColor += smooth.layers.color[i];
+        sTc += smooth.layers.transmissionColor[i];
+        sTrans += smooth.layers.transmissionDirect[i] + smooth.layers.transmissionIndirect[i];
+      }
+      t.diagnostic(`${mode} backface-tir smooth refraction: colorMean=${(sColor / n).toExponential(2)} tcMean=${(sTc / n).toExponential(2)} transMean=${(sTrans / n).toExponential(2)}`);
+      assert.equal(sColor, 0, `${mode}：光滑纯折射超临界角颜色应为 0（实得 ${sColor}）`);
+      assert.equal(sTc, 0, `${mode}：光滑纯折射超临界角 transmissionColor 应为 0（实得 ${sTc}）`);
+      assert.equal(sTrans, 0, `${mode}：光滑纯折射超临界角透射光路层应为 0（实得 ${sTrans}）`);
     } finally {
       child.stdin.end();
       await new Promise((ok) => child.on('close', ok));

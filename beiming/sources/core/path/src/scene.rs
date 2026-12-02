@@ -124,13 +124,14 @@ pub struct GpuInstance {
 
 impl Instance {
     /// Kernel record with its mesh's first triangle at `first` in the GPU order; `opaque` = where its cutout
-    /// geometry starts.
+    /// geometry starts. `n[0][3]` carries `!cast_shadow` (bits 0 = casts shadow, 1 = no shadow) so multi-step
+    /// closest-hit shadow rays (`shadow_tr_cycles`) honor per-instance `cast_shadow = false` on HWRT.
     pub fn gpu(&self, first: u32, opaque: u32) -> GpuInstance {
         let w = self.world;
         let nm = glam::Mat3::from_mat4(w).inverse().transpose();
         let row = |r: usize| [w.x_axis[r], w.y_axis[r], w.z_axis[r], w.w_axis[r]];
         let nrow = |r: usize, w: f32| [nm.x_axis[r], nm.y_axis[r], nm.z_axis[r], w];
-        GpuInstance { m: [row(0), row(1), row(2)], n: [nrow(0, 0.0), nrow(1, 0.0), nrow(2, f32::from_bits(self.first_emitter))], info: [first, self.object, lod_offset(w).to_bits(), opaque], p: [row(0), row(1), row(2)] }
+        GpuInstance { m: [row(0), row(1), row(2)], n: [nrow(0, f32::from_bits(u32::from(!self.cast_shadow))), nrow(1, 0.0), nrow(2, f32::from_bits(self.first_emitter))], info: [first, self.object, lod_offset(w).to_bits(), opaque], p: [row(0), row(1), row(2)] }
     }
     /// Model-space triangle `t` of its mesh in world space (the same transform the flattening path applies).
     pub fn tri(&self, t: &[Vec3A; 3]) -> [Vec3A; 3] {

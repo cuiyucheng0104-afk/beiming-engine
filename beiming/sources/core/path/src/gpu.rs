@@ -3243,30 +3243,40 @@ mod tests {
         ];
         for hwrt in [false, true] {
             for &k in &switches {
-                let v = KernelVariant { aux: true, light_passes: true, ..KernelVariant::new(hwrt, k, F_SOURCE) };
-                let src = kernel_wgsl(&template, &v);
-                let m = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
-                let sd_ty = m.types.iter().find(|(_, t)| t.name.as_deref() == Some("ShadingPoint")).map(|(h, _)| h).expect("ShadingPoint type");
-                let mut seen = HashSet::new();
-                let mut q = VecDeque::new();
-                let mut calls = Vec::new();
-                for ep in &m.entry_points {
-                    collect_calls(&ep.function.body, &mut calls);
+                let base = KernelVariant::new(hwrt, k, F_SOURCE);
+                let mut variants = vec![
+                    base,
+                    KernelVariant { aux: true, light_passes: true, ..base },
+                ];
+                if !hwrt {
+                    variants.push(KernelVariant { merged: true, ..base });
+                    variants.push(KernelVariant { merged: true, aux: true, ..base });
                 }
-                for f in calls.drain(..) {
-                    if seen.insert(f) {
-                        q.push_back(f);
+                for v in variants {
+                    let src = kernel_wgsl(&template, &v);
+                    let m = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+                    let sd_ty = m.types.iter().find(|(_, t)| t.name.as_deref() == Some("ShadingPoint")).map(|(h, _)| h).expect("ShadingPoint type");
+                    let mut seen = HashSet::new();
+                    let mut q = VecDeque::new();
+                    let mut calls = Vec::new();
+                    for ep in &m.entry_points {
+                        collect_calls(&ep.function.body, &mut calls);
                     }
-                }
-                while let Some(fh) = q.pop_front() {
-                    let f = &m.functions[fh];
-                    for arg in &f.arguments {
-                        assert_ne!(arg.ty, sd_ty, "n2_closures 可达函数 {:?} 仍按值接收 ShadingPoint (hwrt={hwrt}, switches={k:?})", f.name);
+                    for f in calls.drain(..) {
+                        if seen.insert(f) {
+                            q.push_back(f);
+                        }
                     }
-                    collect_calls(&f.body, &mut calls);
-                    for next in calls.drain(..) {
-                        if seen.insert(next) {
-                            q.push_back(next);
+                    while let Some(fh) = q.pop_front() {
+                        let f = &m.functions[fh];
+                        for arg in &f.arguments {
+                            assert_ne!(arg.ty, sd_ty, "n2_closures 可达函数 {:?} 仍按值接收 ShadingPoint (hwrt={hwrt}, merged={}, aux={}, lp={}, switches={k:?})", f.name, v.merged, v.aux, v.light_passes);
+                        }
+                        collect_calls(&f.body, &mut calls);
+                        for next in calls.drain(..) {
+                            if seen.insert(next) {
+                                q.push_back(next);
+                            }
                         }
                     }
                 }

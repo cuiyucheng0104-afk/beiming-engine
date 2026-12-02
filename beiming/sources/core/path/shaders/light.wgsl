@@ -960,7 +960,8 @@ fn shadow_ray(t: ShadowTri, P: vec3<f32>, N: vec3<f32>, Ng: vec3<f32>, L: vec3<f
             return att * media_shadow(o_in, d, tmax_in, rd);
         }
         let on_tri = !(has(F_PROC) && (h.tri & PROC_BIT) != 0u);
-        if (on_tri && (bitcast<u32>(tri_verts[h.tri * 3u].w) & TRI_NO_SHADOW) != 0u) {
+        let no_shadow_tri = on_tri && (((bitcast<u32>(tri_verts[h.tri * 3u].w) & TRI_NO_SHADOW) != 0u) || (has(F_INST) && h.inst != NO_INST && bitcast<u32>(instance_at(h.inst).n0.w) != 0u));
+        if (no_shadow_tri) {
             if (mode == 2u) {
                 trace_self = TRACE_SELF_NONE;
                 return vec3<f32>(0.0);
@@ -1287,6 +1288,30 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
 // 北冥：n2_closures 变体（MAX_CLOSURE = 6）专用按指针直接光入口，避免按值拷贝 ~1.1 KB ShadingPoint；
 // 同时将移植闭包的环境光与发光三角直接光改走 film_add_direct（不改 film.wgsl 即解决透射直接光光路通道分账）。
 @if(n2_closures) {
+    fn legacy_light_vis(shadows: bool, o: vec3<f32>, d: vec3<f32>, tmax: f32, rd: u32) -> vec3<f32> {
+        if (P.n2.has_thin_shadow != 0u) {
+            trace_self = TRACE_SELF_NONE;
+            return shadow_tr_cycles(o, d, tmax, shadows, 0u, rd);
+        }
+        return light_vis(shadows, o, d, tmax, rd);
+    }
+
+    fn legacy_sky_tr(o: vec3<f32>, d: vec3<f32>, rd: u32) -> vec3<f32> {
+        if (P.n2.has_thin_shadow != 0u) {
+            trace_self = TRACE_SELF_NONE;
+            return shadow_tr_cycles(o, d, INF, true, 1u, rd);
+        }
+        return sky_tr(o, d, rd);
+    }
+
+    fn legacy_emitter_tr(o: vec3<f32>, d: vec3<f32>, tmax: f32, rd: u32) -> vec3<f32> {
+        if (P.n2.has_thin_shadow != 0u) {
+            trace_self = TRACE_SELF_NONE;
+            return shadow_tr_cycles(o, d, tmax, true, 2u, rd);
+        }
+        return vec3<f32>(tr1(emitter_tr(o, d, tmax, rd)));
+    }
+
     fn light_origin_p(sd: ptr<function, ShadingPoint>, o: vec3<f32>, l: vec3<f32>) -> vec3<f32> {
         if ((has(F_GLASS) || has(F_TRANSMISSION)) && dot(l, (*sd).Ng) < 0.0) { return offset_origin((*sd).P, -(*sd).Ng); }
         return o;
@@ -1389,12 +1414,13 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
                     let e = surface_shader_bsdf_eval_legacy_p(sd, ls.l, li.x.y);
                     let f = e.eval;
                     if (any(f > vec3<f32>(0.0))) {
-                        let vis = light_vis(li.ext.w >= 0.5, light_origin_p(sd, o, ls.l), ls.sl, ls.dist * 0.999, rng_sub(rd ^ 0x40000000u, i));
+                        let vis = legacy_light_vis(li.ext.w >= 0.5, light_origin_p(sd, o, ls.l), ls.sl, ls.dist * 0.999, rng_sub(rd ^ 0x40000000u, i));
                         if (any(vis > vec3<f32>(0.0))) {
                             var c = ls.c;
                             if (ls.pdf > 0.0) { c *= power_heuristic(ls.pdf, surface_shader_bsdf_eval_p(sd, ls.l, SHADER_USE_MIS).pdf); }
-                            sum += c * f * tr3(vis);
-                            state.legacy.dl_spec += c * f * tr3(vis) * e.spec_frac;
+                            let att = tr3_cycles(vis);
+                            sum += c * f * att;
+                            state.legacy.dl_spec += c * f * att * e.spec_frac;
                         }
                     }
                 }
@@ -1450,10 +1476,10 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
                 frac = e.spec_frac;
             }
             if (any(c > vec3<f32>(0.0))) {
-                let vis = light_vis(light_at(pick).ext.w >= 0.5, light_origin_p(sd, o, pick_ls.l), pick_ls.sl, pick_ls.dist * 0.999, rng_sub(rd, 0xffffffffu));
+                let vis = legacy_light_vis(light_at(pick).ext.w >= 0.5, light_origin_p(sd, o, pick_ls.l), pick_ls.sl, pick_ls.dist * 0.999, rng_sub(rd, 0xffffffffu));
                 if (!vol && pick_ls.pdf > 0.0) { c *= power_heuristic(pick_ls.pdf, surface_shader_bsdf_eval_p(sd, pick_ls.l, SHADER_USE_MIS).pdf); }
                 if (any(vis > vec3<f32>(0.0))) {
-                    let r = c * tr3(vis) * (wsum * f32(count) / (f32(m_cand) * pick_ph));
+                    let r = c * tr3_cycles(vis) * (wsum * f32(count) / (f32(m_cand) * pick_ph));
                     sum += r;
                     if (!vol) { state.legacy.dl_spec += r * frac; }
                     if (has(F_LISTS) && !vol && state.bounce == 0u) { lt_fb = pick; }
@@ -1469,8 +1495,8 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
         if (any(f > vec3<f32>(0.0))) {
             let pdf_e = env_pdf(l);
             if (pdf_e > 0.0) {
-                let vis = sky_tr(light_origin_p(sd, o, l), l, rng_legacy(D_ENV_VIS));
-                if (any(vis > vec3<f32>(0.0))) { return env_radiance(l) * f * power_heuristic(pdf_e, surface_shader_bsdf_eval_p(sd, l, SHADER_USE_MIS).pdf) / pdf_e * tr3(vis); }
+                let vis = legacy_sky_tr(light_origin_p(sd, o, l), l, rng_legacy(D_ENV_VIS));
+                if (any(vis > vec3<f32>(0.0))) { return env_radiance(l) * f * power_heuristic(pdf_e, surface_shader_bsdf_eval_p(sd, l, SHADER_USE_MIS).pdf) / pdf_e * tr3_cycles(vis); }
             }
         }
         return vec3<f32>(0.0);
@@ -1516,13 +1542,14 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
             let e = surface_shader_bsdf_eval_legacy_p(sd, l, li.x.y);
             let f = e.eval;
             if (any(f > vec3<f32>(0.0))) {
-                let vis = light_vis(li.ext.w >= 0.5, light_origin_p(sd, o, l), l, INF, rng_sub(rng_legacy(D_SUN_VIS), i));
+                let vis = legacy_light_vis(li.ext.w >= 0.5, light_origin_p(sd, o, l), l, INF, rng_sub(rng_legacy(D_SUN_VIS), i));
                 if (any(vis > vec3<f32>(0.0))) {
                     let pdf_l = 1.0 / (2.0 * PI * (1.0 - cos_max));
                     let frac = e.spec_frac;
                     let wgt = power_heuristic(pdf_l, surface_shader_bsdf_eval_p(sd, l, SHADER_USE_MIS).pdf);
-                    sum += li.color.rgb * f * wgt * tr3(vis);
-                    state.legacy.dl_spec += li.color.rgb * f * wgt * tr3(vis) * frac;
+                    let att = tr3_cycles(vis);
+                    sum += li.color.rgb * f * wgt * att;
+                    state.legacy.dl_spec += li.color.rgb * f * wgt * att * frac;
                 }
             }
         }
@@ -1649,12 +1676,13 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
                     let e = surface_shader_bsdf_eval_legacy_p(sd, es.l, 1.0);
                     let f = e.eval;
                     if (any(f > vec3<f32>(0.0))) {
-                        let vis = emitter_tr(light_origin_p(sd, o, es.l), es.l, es.dist * 0.999, rng_legacy(D_EMIT_VIS));
-                        if (vis > 0.0) {
+                        let vis = legacy_emitter_tr(light_origin_p(sd, o, es.l), es.l, es.dist * 0.999, rng_legacy(D_EMIT_VIS));
+                        if (any(vis > vec3<f32>(0.0))) {
                             let frac = e.spec_frac;
-                            let wgt = power_heuristic(es.pdf_w, surface_shader_bsdf_eval_p(sd, es.l, SHADER_USE_MIS).pdf) * tr1(vis);
-                            sum += es.le * f * wgt * es.w;
-                            state.legacy.dl_spec += es.le * f * wgt * es.w * frac;
+                            let wgt = power_heuristic(es.pdf_w, surface_shader_bsdf_eval_p(sd, es.l, SHADER_USE_MIS).pdf) * es.w;
+                            let contrib = es.le * f * wgt * tr3_cycles(vis);
+                            sum += contrib;
+                            state.legacy.dl_spec += contrib * frac;
                         }
                     }
                 }
@@ -1697,13 +1725,7 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
         let l = basis(to_light) * vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t);
         let f = surface_shader_bsdf_eval_legacy_p(sd, l, li.x.y).eval;
         if (any(f > vec3<f32>(0.0))) {
-            var vis: vec3<f32>;
-            if (P.n2.has_thin_shadow != 0u) {
-                trace_self = TRACE_SELF_NONE;
-                vis = shadow_tr_cycles(light_origin_p(sd, o, l), l, INF, li.ext.w >= 0.5, 0u, rng_sub(rng_legacy(D_SUN_VIS), i));
-            } else {
-                vis = light_vis(li.ext.w >= 0.5, light_origin_p(sd, o, l), l, INF, rng_sub(rng_legacy(D_SUN_VIS), i));
-            }
+            let vis = legacy_light_vis(li.ext.w >= 0.5, light_origin_p(sd, o, l), l, INF, rng_sub(rng_legacy(D_SUN_VIS), i));
             if (any(vis > vec3<f32>(0.0))) {
                 let pdf_l = 1.0 / (2.0 * PI * (1.0 - cos_max));
                 sum += li.color.rgb * f * power_heuristic(pdf_l, surface_shader_bsdf_eval_p(sd, l, SHADER_USE_MIS).pdf) * tr3_cycles(vis);

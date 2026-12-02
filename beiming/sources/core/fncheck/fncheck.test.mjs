@@ -1673,16 +1673,21 @@ test('端到端透射互易（带 η²）：GGX 玻璃透射与纯折射满足 e
 test('端到端透射合法锥与 |ior−1|<1e-4：粗糙玻璃与纯折射求值对折射锥外及近 1 折射率归零，锥内保持正值', { timeout: 300_000 }, async t => {
   const deg = d => (d * Math.PI) / 180;
   const dir = (degPolar, signX = 1, signZ = -1) => [signX * Math.sin(deg(degPolar)), 0, signZ * Math.cos(deg(degPolar))];
-  // 每项：[名称, wi, wo, alpha, ior, 期望是否非零]
+  // 每项：[名称, wi, wo, alpha, ior, 玻璃期望('pos'|'zero'|'tiny'), 纯折射期望('pos'|'zero')]
+  // 近 1 阈值专门用 wo = -wi（恒在任意 ior!=1 的折射锥内）独立卡住 |ior-1| < 1e-4 阈值内外。
   const cases = [
-    ['IOR=1 背面 60° 须归零', [0, 0, 1], dir(60), 0.25, 1.0, false],
-    ['IOR=1+5e-5 背面 20° 须归零', [0, 0, 1], dir(20), 0.25, 1.0 + 5e-5, false],
-    ['IOR=1-5e-5 背面 20° 须归零', [0, 0, 1], dir(20), 0.25, 1.0 - 5e-5, false],
-    ['IOR=1.5 背面 60°（超 41.81° 折射锥）须归零', [0, 0, 1], dir(60), 0.25, 1.5, false],
-    ['IOR=1.5 背面 20°（锥内）须为正', [0, 0, 1], dir(20), 0.25, 1.5, true],
-    ['IOR=1/1.5 同侧 70°（锥外）须归零', dir(20, 1, 1), dir(70, 1, -1), 0.25, 1 / 1.5, false],
-    ['IOR=1/1.5 异侧 35°（锥内）须为正', dir(20, 1, 1), dir(35, -1, -1), 0.25, 1 / 1.5, true],
-    ['IOR=1 上半球反射仍合法', [0, 0, 1], dir(30, 1, 1), 0.25, 1.0, true],
+    ['IOR=1 直穿须归零', [0, 0, 1], [0, 0, -1], 0.25, 1.0, 'zero', 'zero'],
+    ['IOR=1+5e-5 直穿（|ior−1|<1e-4 阈值内）须归零', [0, 0, 1], [0, 0, -1], 0.25, 1.0 + 5e-5, 'zero', 'zero'],
+    ['IOR=1-5e-5 直穿（|ior−1|<1e-4 阈值内）须归零', [0, 0, 1], [0, 0, -1], 0.25, 1.0 - 5e-5, 'zero', 'zero'],
+    ['IOR=1+2e-4 直穿（|ior−1|>1e-4 阈值外）须为正', [0, 0, 1], [0, 0, -1], 0.25, 1.0 + 2e-4, 'pos', 'pos'],
+    ['IOR=1-2e-4 直穿（|ior−1|>1e-4 阈值外）须为正', [0, 0, 1], [0, 0, -1], 0.25, 1.0 - 2e-4, 'pos', 'pos'],
+    ['IOR=1 背面 60° 须归零', [0, 0, 1], dir(60), 0.25, 1.0, 'zero', 'zero'],
+    ['IOR=1.5 背面 60°（超 41.81° 折射锥）须归零', [0, 0, 1], dir(60), 0.25, 1.5, 'zero', 'zero'],
+    ['IOR=1.5 背面 20°（锥内）须为正', [0, 0, 1], dir(20), 0.25, 1.5, 'pos', 'pos'],
+    ['IOR=1/1.5 同侧 70°（锥外）须归零', dir(20, 1, 1), dir(70, 1, -1), 0.25, 1 / 1.5, 'zero', 'zero'],
+    ['IOR=1/1.5 异侧 35°（锥内）须为正', dir(20, 1, 1), dir(35, -1, -1), 0.25, 1 / 1.5, 'pos', 'pos'],
+    ['IOR=1 上半球反射：玻璃近似 0（f32 菲涅耳舍入）、纯折射归零', [0, 0, 1], dir(30, 1, 1), 0.25, 1.0, 'tiny', 'zero'],
+    ['IOR=1.5 上半球反射：玻璃为正、纯折射归零', [0, 0, 1], dir(30, 1, 1), 0.25, 1.5, 'pos', 'zero'],
   ];
   const inp = new Float32Array(cases.length * 8);
   cases.forEach(([, wi, wo, alpha, ior], k) => {
@@ -1713,22 +1718,22 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
   const r = await gpuOnly(t, () => runGpu([{ name: 'refract_cone', code: wgsl, input: inp, n: cases.length, nOut: 4 }]));
   if (!r) return;
   const out = r.outputs[0];
-  cases.forEach(([label, , wo, , , wantPos], k) => {
+  cases.forEach(([label, , , , , wantGlass, wantRefract], k) => {
     const [ge, gp, re, rp] = out.subarray(k * 4, k * 4 + 4);
     t.diagnostic(`${label}: glass=(${ge.toExponential(3)}, ${gp.toExponential(3)}) refract=(${re.toExponential(3)}, ${rp.toExponential(3)})`);
-    if (wo[2] < 0) {
-      if (wantPos) {
-        assert.ok(ge > 0 && gp > 0, `${label}: glass 期望正值，实得 (${ge}, ${gp})`);
-        assert.ok(re > 0 && rp > 0, `${label}: refraction 期望正值，实得 (${re}, ${rp})`);
-      } else {
-        assert.equal(ge, 0, `${label}: glass eval 应为 0，实得 ${ge}`);
-        assert.equal(gp, 0, `${label}: glass pdf 应为 0，实得 ${gp}`);
-        assert.equal(re, 0, `${label}: refraction eval 应为 0，实得 ${re}`);
-        assert.equal(rp, 0, `${label}: refraction pdf 应为 0，实得 ${rp}`);
-      }
+    if (wantGlass === 'pos') {
+      assert.ok(ge > 0 && gp > 0, `${label}: glass 期望正值，实得 (${ge}, ${gp})`);
+    } else if (wantGlass === 'tiny') {
+      assert.ok(ge >= 0 && ge < 1e-12 && gp >= 0 && gp < 1e-12, `${label}: glass 期望近似 0，实得 (${ge}, ${gp})`);
     } else {
-      assert.equal(re, 0, `${label}: refraction 反射半球应为 0`);
-      assert.equal(rp, 0, `${label}: refraction 反射半球 pdf 应为 0`);
+      assert.equal(ge, 0, `${label}: glass eval 应为 0，实得 ${ge}`);
+      assert.equal(gp, 0, `${label}: glass pdf 应为 0，实得 ${gp}`);
+    }
+    if (wantRefract === 'pos') {
+      assert.ok(re > 0 && rp > 0, `${label}: refraction 期望正值，实得 (${re}, ${rp})`);
+    } else {
+      assert.equal(re, 0, `${label}: refraction eval 应为 0，实得 ${re}`);
+      assert.equal(rp, 0, `${label}: refraction pdf 应为 0，实得 ${rp}`);
     }
   });
 });
