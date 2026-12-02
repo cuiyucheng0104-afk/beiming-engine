@@ -91,17 +91,39 @@ function groupAlive(pgid) {
 }
 // 槽位持有者还在：代理进程活着，或它留下的、确认归属的进程组还有成员
 const holderAlive = h => alive(h.pid) || (h.pgid ? groupAlive(h.pgid) === true : false);
+const SHARING_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+function retrySharing(fn, retries = 20) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return fn();
+    } catch (e) {
+      if (!SHARING_CODES.has(e?.code) || attempt >= retries) throw e;
+      Atomics.wait(sleepBuf, 0, 0, Math.min(40, 5 + attempt * 3));
+    }
+  }
+}
+const rmForce = p => retrySharing(() => fs.rmSync(p, { force: true }));
+
 const held = new Set();
-function tryLock(p, info) {
+function tryLock(p, info, staleRetry = true) {
   try { fs.writeFileSync(p, JSON.stringify(info), { flag: 'wx' }); held.add(p); return true; } catch (e) {
+    if (process.platform === 'win32' && SHARING_CODES.has(e?.code)) {
+      // Windows NTFS 下刚被删掉且尚有读句柄的锁文件处于 delete-pending 状态，独占创建会短暂报 EACCES/EPERM/EBUSY；
+      // 确认父目录仍可写后按锁竞争退避重试，父目录不可写时照常抛错
+      try { fs.accessSync(path.dirname(p), fs.constants.W_OK); return false; } catch { throw e; }
+    }
     if (e.code !== 'EEXIST') throw e;
     let cur = null;
-    try { cur = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { /* 写到一半 */ }
-    if (cur && cur.host === os.hostname() && !holderAlive(cur)) { fs.rmSync(p, { force: true }); return tryLock(p, info); }
+    try { cur = JSON.parse(retrySharing(() => fs.readFileSync(p, 'utf8'), 6)); } catch { /* 写到一半 */ }
+    if (staleRetry && cur && cur.host === os.hostname() && !holderAlive(cur)) {
+      try { rmForce(p); } catch { return false; }
+      return tryLock(p, info, false);
+    }
     return false;
   }
 }
-function releaseAll() { for (const p of held) fs.rmSync(p, { force: true }); held.clear(); }
+function releaseAll() { for (const p of held) { try { rmForce(p); } catch { /* 尽力 */ } } held.clear(); }
 process.on('exit', releaseAll);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function acquire(names, waitSec, info) {
@@ -258,10 +280,10 @@ function writeJsonAtomicExclusive(file, value) {
     fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n');
     fs.closeSync(fd);
     fd = null;
-    fs.renameSync(tmp, file);
+    retrySharing(() => fs.renameSync(tmp, file));
   } catch (e) {
     if (fd !== null) { try { fs.closeSync(fd); } catch { /* 已关 */ } }
-    try { fs.rmSync(tmp, { force: true }); } catch { /* 尽力 */ }
+    try { rmForce(tmp); } catch { /* 尽力 */ }
     throw e;
   }
 }
@@ -280,7 +302,7 @@ async function withRecordLock(runId, fn, waitMs = 5000) {
   try {
     return await fn(locked);
   } finally {
-    if (locked) { fs.rmSync(lockPath, { force: true }); held.delete(lockPath); }
+    if (locked) { try { rmForce(lockPath); } finally { held.delete(lockPath); } }
   }
 }
 function collectOutput(c, state) {
@@ -837,7 +859,7 @@ async function main() {
     const treeEmptyPath = path.join(D.runs, `${req.runId}.tree-empty`);
     const readRecord = () => {
       let rec = null;
-      try { rec = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { die(1, 'record-missing', `工作站上没有运行记录 ${req.runId}`); }
+      try { rec = JSON.parse(retrySharing(() => fs.readFileSync(file, 'utf8'))); } catch { die(1, 'record-missing', `工作站上没有运行记录 ${req.runId}`); }
       if (rec?.runId !== req.runId) die(1, 'record-missing', `工作站上的运行记录编号不符：${req.runId}`);
       return rec;
     };
@@ -849,7 +871,7 @@ async function main() {
         const latest = readRecord();
         if (!locked) return latest;
         if (latest.cleanup !== 'tree-alive' || latest.usage === 'complete') {
-          if (latest.cleanup === 'complete') fs.rmSync(treeEmptyPath, { force: true });
+          if (latest.cleanup === 'complete') rmForce(treeEmptyPath);
           return latest;
         }
         if (!fs.existsSync(treeEmptyPath)) return latest;
@@ -857,7 +879,7 @@ async function main() {
         const { cost, costGap } = recordUsageForUpgrade(latest);
         const upgraded = { ...latest, cleanup: run.cleanup, treeEmptied: true, ...usageVerdict({ aborted: latest.error === 'interrupted', run, cost, costGap }) };
         writeJsonAtomicExclusive(file, upgraded);
-        fs.rmSync(treeEmptyPath, { force: true });
+        rmForce(treeEmptyPath);
         return upgraded;
       }, req.lockWaitMs);
     }

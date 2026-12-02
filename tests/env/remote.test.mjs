@@ -1356,7 +1356,7 @@ process.exit(1);
       c.stderr.on('data', d => { err += d; });
       c.on('close', code => resolve({ code, out, err }));
     })));
-    for (const r of conc) assert.equal(r.code, 0, r.err);
+    for (const r of conc) assert.equal(r.code, 0, r.err || r.out);
     const afterConc = JSON.parse(fs.readFileSync(remoteRecPath, 'utf8'));
     assert.equal(afterConc.cleanup, 'complete');
     assert.equal(afterConc.usage, 'complete');

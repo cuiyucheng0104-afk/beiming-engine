@@ -10,9 +10,58 @@
 //   describe() → 给人看的一行描述
 // }
 import { spawn } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { remoteCommand } from './shell.mjs';
+
+const SHARING_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+export function retrySharing(fn, retries = 20) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return fn();
+    } catch (e) {
+      if (!SHARING_CODES.has(e?.code) || attempt >= retries) throw e;
+      Atomics.wait(sleepBuf, 0, 0, Math.min(40, 5 + attempt * 3));
+    }
+  }
+}
+
+function sameFileContent(a, b) {
+  try {
+    const sa = fs.statSync(a), sb = fs.statSync(b);
+    if (!sa.isFile() || !sb.isFile() || sa.size !== sb.size) return false;
+    const ha = createHash('sha256').update(retrySharing(() => fs.readFileSync(a))).digest('hex');
+    const hb = createHash('sha256').update(retrySharing(() => fs.readFileSync(b))).digest('hex');
+    return ha === hb;
+  } catch {
+    return false;
+  }
+}
+
+function copyAtomic(src, dest) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  if (sameFileContent(src, dest)) return;
+  let tmp = null;
+  for (let i = 0; i < 16; i += 1) {
+    const cand = `${dest}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+    try {
+      retrySharing(() => fs.copyFileSync(src, cand, fs.constants.COPYFILE_EXCL));
+      tmp = cand;
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
+  }
+  if (!tmp) throw new Error(`无法在目录内独占创建临时文件：${path.dirname(dest)}`);
+  try {
+    retrySharing(() => fs.renameSync(tmp, dest));
+  } catch (e) {
+    try { retrySharing(() => fs.rmSync(tmp, { force: true })); } catch { /* 尽力 */ }
+    throw e;
+  }
+}
 
 const live = new Map();
 // 中断时：带 keepStdin 的（远端 agent run）先关 stdin，让它中断远端命令、写运行记录、删工作树、释放锁再退出，graceMs 内没退出再强杀该子进程；
@@ -70,8 +119,8 @@ export function makeTransport(m) {
       remotePath: (...seg) => path.join(...seg),
       describe: () => `本机目录 ${m.root}`,
       exec: (argv, opts = {}) => spawnCollect(argv[0] === 'node' ? process.execPath : argv[0], argv.slice(1), opts),
-      put: async (l, r) => { fs.mkdirSync(path.dirname(r), { recursive: true }); fs.copyFileSync(l, r); },
-      get: async (r, l) => { fs.mkdirSync(path.dirname(l), { recursive: true }); await fs.promises.copyFile(r, l); },
+      put: async (l, r) => { copyAtomic(l, r); },
+      get: async (r, l) => { fs.mkdirSync(path.dirname(l), { recursive: true }); retrySharing(() => fs.copyFileSync(r, l)); },
     };
   }
   const base = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=30', ...m.sshOptions];

@@ -20,7 +20,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXIT, CliError, runCli, isMain, log, usageError, onCleanup, choice } from '../env/lib/cli.mjs';
 import { resolveMachine, loadMachines, machinesFile } from './lib/profiles.mjs';
-import { makeTransport, killTransports, STOP_REPORT_MS } from './lib/transport.mjs';
+import { makeTransport, killTransports, retrySharing, STOP_REPORT_MS } from './lib/transport.mjs';
 import { encodeToken } from './lib/shell.mjs';
 import { compareRuns } from './lib/compare.mjs';
 
@@ -57,7 +57,7 @@ const HELP = `北冥仓库 · 控制机 ↔ 工作站
 Python 环境按锁文件哈希在远端共享。产物逐个核对 sha256 后才算取回；运行记录（机器指纹、提交、命令、耗时、哈希）写到 out/remote/<机器>/<run-id>.json。
 退出码：远端命令的退出码原样返回；2 用法错误；3 连不上或远端缺工具；5 远端槽位被占；1 传输或核对失败；130/143 中断（远端随即停止并清理）。`;
 
-const sha256File = p => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+const sha256File = p => createHash('sha256').update(retrySharing(() => fs.readFileSync(p))).digest('hex');
 // 输出里的路径：仓库内写相对仓库根的路径（/ 分隔），仓库外写绝对路径，不写成 ../../ 这种难读的形式
 const shown = p => { const r = path.relative(ROOT, p); return (r.startsWith('..') || path.isAbsolute(r) ? path.resolve(p) : r).split(path.sep).join('/'); };
 function git(args, opts = {}) {
@@ -136,10 +136,10 @@ function writeJsonAtomic(file, value) {
     fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n');
     fs.closeSync(fd);
     fd = null;
-    fs.renameSync(tmp, file);
+    retrySharing(() => fs.renameSync(tmp, file));
   } catch (e) {
     if (fd !== null) { try { fs.closeSync(fd); } catch { /* 已关 */ } }
-    fs.rmSync(tmp, { force: true });
+    try { retrySharing(() => fs.rmSync(tmp, { force: true })); } catch { /* 尽力 */ }
     throw e;
   }
 }
@@ -168,11 +168,11 @@ async function getVerified(t, remote, local, sha, { shouldStop = () => false } =
     if (shouldStop()) return null;
     const got = sha256File(created);
     if (got !== sha) return got;
-    fs.renameSync(created, local);
+    retrySharing(() => fs.renameSync(created, local));
     part = null;
     return got;
   } finally {
-    if (part) fs.rmSync(part, { force: true });
+    if (part) { try { retrySharing(() => fs.rmSync(part, { force: true })); } catch { /* 尽力 */ } }
     if (partInFlight === created) partInFlight = null;
   }
 }
@@ -428,7 +428,7 @@ if (isMain(import.meta.url)) {
         if (!o.run || !/^[0-9A-Za-z][0-9A-Za-z._-]{5,80}$/.test(o.run)) throw usageError('fetch 要用 --run 写运行编号');
         const file = recordFile(m, o.run);
         let local = null;
-        try { local = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* 本机没有 */ }
+        try { local = JSON.parse(retrySharing(() => fs.readFileSync(file, 'utf8'))); } catch { /* 本机没有 */ }
         if (local?.runId !== o.run) local = null;
         const defaultDest = path.join(ROOT, 'out', 'remote', m.name, o.run);
         const destOf = rec => path.resolve(ROOT, typeof rec?.fetchedTo === 'string' ? rec.fetchedTo : shown(defaultDest));
