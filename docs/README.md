@@ -13,6 +13,7 @@
 | [样片下载](https://github.com/cuiyucheng0104-afk/beiming-engine/releases/tag/v1.0) | 有声完整版，1080p 与 4K |
 | [案例目录](../cases/INDEX.md) | 归档的全部 96 条记录、状态与时长，含没上站的实验和预演 |
 | [PPT 怎样变成代码动画](cases/ppt-animation.md) | 7 部故事介绍片与 6 个发布会工程的做法 |
+| [《PROVOKE: 9,000 RPM》v6 跑车片实战与操作手册](cases/gt3rs-provoke-v6/README.md) | 60 秒纯原生 3D 4K 跑车样片实测、校验清单与 [0 到 1 渲染操作手册](cases/gt3rs-provoke-v6/WORKFLOW.md) |
 | [成片与素材包](https://github.com/cuiyucheng0104-afk/beiming-engine/releases/tag/casebook-2026.11) | 原始画质成片、观看版与素材包，105 个文件 |
 
 ## 想做一部片（四条路线）

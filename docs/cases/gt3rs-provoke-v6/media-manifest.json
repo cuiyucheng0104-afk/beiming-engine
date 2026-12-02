@@ -1,0 +1,73 @@
+{
+  "schemaVersion": "1.0.0",
+  "caseId": "gt3rs-provoke-v6",
+  "title": "PROVOKE: 9,000 RPM (GT3 RS v6 · 60s Pure Native 3D)",
+  "route": "a-webgl",
+  "storagePolicy": "D10 (internal binary archive only; zero >5 MiB binaries in Git; no public video redistribution)",
+  "distribution": "internal-archive-only",
+  "createdAt": "2026-12-03",
+  "verification": {
+    "durationSeconds": 60.0,
+    "frameRate": "24/1",
+    "frameCount": 1440,
+    "shotCount": 30,
+    "aigcFrameCount": 0,
+    "decodeErrors": 0,
+    "integratedLoudnessLufs": -13.3,
+    "truePeakDbfs": -1.0,
+    "measuredHost": "Linux GPU workstation (NVIDIA GeForce RTX 5090 32 GB, 4 Vulkan workers)"
+  },
+  "rights": {
+    "clearance": "internal",
+    "docsLicense": "MIT",
+    "stillsLicense": "LicenseRef-AllRightsReserved",
+    "thirdPartyNote": "3D vehicle base geometry and reference music stems are internal study/showcase materials; rendered video binaries remain in internal storage and are not publicly redistributed."
+  },
+  "artifacts": [
+    {
+      "name": "gt3rs_60s_4k_v6_release.mp4",
+      "role": "4k-release",
+      "hosting": "internal-archive",
+      "bytes": 855609362,
+      "sha256": "606da76536af0ddefb547b490f7a95a1d6bb9bc2ccdb6593c2c1e2e24e3165b6",
+      "video": {
+        "codec": "hevc",
+        "tag": "hvc1",
+        "profile": "Main 10",
+        "pixFmt": "yuv420p10le",
+        "width": 3840,
+        "height": 2160,
+        "fps": "24/1",
+        "bitrateKbps": 113758
+      },
+      "audio": {
+        "codec": "aac",
+        "sampleRateHz": 48000,
+        "channels": 2,
+        "bitrateKbps": 316
+      }
+    },
+    {
+      "name": "gt3rs_60s_1080p_v6_web.mp4",
+      "role": "1080p-web-preview",
+      "hosting": "internal-archive",
+      "bytes": 25977514,
+      "sha256": "4f52d64ec62d1ae6f4ca6e514b58f965eaca5e4338c991b6754f2080b28bbd16",
+      "video": {
+        "codec": "h264",
+        "profile": "High",
+        "pixFmt": "yuv420p",
+        "width": 1920,
+        "height": 1080,
+        "fps": "24/1",
+        "bitrateKbps": 3800
+      },
+      "audio": {
+        "codec": "aac",
+        "sampleRateHz": 48000,
+        "channels": 2,
+        "bitrateKbps": 192
+      }
+    }
+  ]
+}

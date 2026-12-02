@@ -39,6 +39,13 @@ precedence = "closest"
 SPDX-FileCopyrightText = ["2026 北冥引擎 Beiming Engine", "各案例素材的原权利人（见 docs/rights/register.md）"]
 SPDX-License-Identifier = "LicenseRef-AllRightsReserved"
 
+# 跑车样片案例文档配图与实机抽帧（渲染画面保留权利，原三维车型素材归原权利人）
+[[annotations]]
+path = "docs/cases/gt3rs-provoke-v6/images/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["2026 北冥引擎 Beiming Engine", "原三维车型素材权利人（见 docs/cases/gt3rs-provoke-v6/media-manifest.json）"]
+SPDX-License-Identifier = "LicenseRef-AllRightsReserved"
+
 # ── 字体子集：SIL OFL 1.1（版权行读自字体 name 表，见 fonts/LICENSE.md）──
 [[annotations]]
 path = "fonts/NotoSansSC-*.woff2"

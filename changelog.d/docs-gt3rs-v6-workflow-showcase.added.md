@@ -1,0 +1,1 @@
+- 新增 60 秒纯原生 3D 4K 跑车样片案例实录与操作手册（`docs/cases/gt3rs-provoke-v6/`），含 D10 规范成片清单（`media-manifest.json`）、工程拆解图集及《北冥引擎 0 到 1 风格化 4K 跑车片全流程操作手册》（`WORKFLOW.md`），并在 `docs/README.md` 补充入口索引；对《北冥》既有画面与混音无影响。
