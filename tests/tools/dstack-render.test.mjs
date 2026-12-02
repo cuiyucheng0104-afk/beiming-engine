@@ -40,6 +40,10 @@ function makeSandbox(t, userCfg = {}) {
       fs.writeFileSync(p, `#!${process.execPath}\n${body}\n`, { mode: 0o755 });
     };
     writeStub('ssh', `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const cap = process.env.DSTACK_CAPTURE_DIR;
+      if (cap) fs.appendFileSync(path.join(cap, 'calls.log'), 'ssh\\n');
       const args = process.argv.slice(2);
       const cmd = args.at(-1) || '';
       if (cmd.includes('dstack ps -a')) {
@@ -52,10 +56,11 @@ function makeSandbox(t, userCfg = {}) {
     writeStub('scp', `
       const fs = require('node:fs');
       const path = require('node:path');
+      const cap = process.env.DSTACK_CAPTURE_DIR;
+      if (cap) fs.appendFileSync(path.join(cap, 'calls.log'), 'scp\\n');
       const args = process.argv.slice(2).filter(a => !a.startsWith('-'));
       const src = args[0];
       const dst = args[1] || '';
-      const cap = process.env.DSTACK_CAPTURE_DIR;
       if (src && fs.existsSync(src)) {
         const outName = dst.endsWith('.dstack.yml') ? 'task.dstack.yml' : path.basename(src);
         fs.copyFileSync(src, path.join(cap, outName));
@@ -65,6 +70,8 @@ function makeSandbox(t, userCfg = {}) {
     writeStub('rsync', `
       const fs = require('node:fs');
       const path = require('node:path');
+      const cap = process.env.DSTACK_CAPTURE_DIR;
+      if (cap) fs.appendFileSync(path.join(cap, 'calls.log'), 'rsync\\n');
       const args = process.argv.slice(2).filter(a => !a.startsWith('-'));
       const src = args[0] || '';
       const dst = args[1] || '';
@@ -93,10 +100,11 @@ function runDstack(sb, args) {
   });
 }
 
-test('选项声明：未传 --backends 与 --crf 时解析为 null，不遮蔽用户配置', () => {
+test('选项声明：未传 --backends、--crf 与 --guard 时解析为 null，不遮蔽用户配置', () => {
   const { opts } = parseArgs(command, []);
   assert.equal(opts.backends, null, '未传 --backends 时应为 null，才能回落到用户配置');
   assert.equal(opts.crf, null, '未传 --crf 时应为 null');
+  assert.equal(opts.guard, null, '未传 --guard 时应为 null，才能回落到用户配置');
 });
 
 test('未传 --crf 不生成 --crf null、--backends 读取用户配置且 --json 不泄漏本机绝对路径', { skip: IS_WIN ? 'Windows 不支持 PATH 中的 POSIX 桩脚本' : false }, t => {
@@ -133,4 +141,51 @@ test('显式传 --crf 0 与缺省 backends 回退 ssh 均正确生效', { skip: 
   const env = JSON.parse(r.stdout);
   assert.equal(env.data.out, 'out/custom/clip.mp4');
   assert.equal(env.outputs[0].path, 'out/custom/clip.mp4');
+});
+
+test('派发前门禁返回非零时立即以退出码 5 拦截，不触发任何 ssh/rsync/scp', { skip: IS_WIN ? 'Windows 不支持 PATH 中的 POSIX 桩脚本' : false }, t => {
+  const sb = makeSandbox(t, { host: 'shared-gpu', server: 'ctrl-node' });
+  const guardPath = path.join(sb.binDir, 'mock-guard-busy.mjs');
+  fs.writeFileSync(guardPath, `#!${process.execPath}\nconsole.log('BUSY gpu_util=42% host=' + process.env.BEIMING_DSTACK_HOST);\nprocess.exit(1);\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(sb.xdgDir, 'beiming/dstack.json'), JSON.stringify({
+    host: 'shared-gpu',
+    server: 'ctrl-node',
+    guards: { 'shared-gpu': guardPath },
+  }));
+
+  const r = runDstack(sb, ['films/demo', '--json']);
+  assert.equal(r.status, 5, `门禁拒绝应退出码 5 (EXIT.BUSY)，收到 ${r.status}：\n${r.stderr}\n${r.stdout}`);
+  const env = JSON.parse(r.stdout);
+  assert.equal(env.ok, false);
+  assert.equal(env.error.code, 'busy.remote-guard');
+  assert.match(env.error.message, /BUSY gpu_util=42% host=shared-gpu/);
+  assert.equal(fs.existsSync(path.join(sb.captureDir, 'calls.log')), false, '门禁拒绝后不得调用任何 ssh/rsync/scp');
+});
+
+test('派发前门禁通过时正常派发，且按 guards[host] 区分目标节点并允许 --guard 覆盖', { skip: IS_WIN ? 'Windows 不支持 PATH 中的 POSIX 桩脚本' : false }, t => {
+  const sb = makeSandbox(t, { host: 'shared-gpu', server: 'ctrl-node' });
+  const okGuard = path.join(sb.binDir, 'mock-guard-ok.mjs');
+  const busyGuard = path.join(sb.binDir, 'mock-guard-busy.mjs');
+  fs.writeFileSync(okGuard, `#!${process.execPath}\nimport fs from 'node:fs';\nimport path from 'node:path';\nfs.writeFileSync(path.join(process.env.DSTACK_CAPTURE_DIR, 'guard_env.json'), JSON.stringify({ host: process.env.BEIMING_DSTACK_HOST, gpu: process.env.BEIMING_DSTACK_GPU, film: process.env.BEIMING_DSTACK_FILM }));\nconsole.log('IDLE_OK');\nprocess.exit(0);\n`, { mode: 0o755 });
+  fs.writeFileSync(busyGuard, `#!${process.execPath}\nconsole.log('BUSY');\nprocess.exit(1);\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(sb.xdgDir, 'beiming/dstack.json'), JSON.stringify({
+    host: 'shared-gpu',
+    server: 'ctrl-node',
+    guards: { 'shared-gpu': okGuard },
+  }));
+
+  const rOk = runDstack(sb, ['films/demo', '--json']);
+  assert.equal(rOk.status, 0, `${rOk.stderr}\n${rOk.stdout}`);
+  const guardEnv = JSON.parse(fs.readFileSync(path.join(sb.captureDir, 'guard_env.json'), 'utf8'));
+  assert.deepEqual(guardEnv, { host: 'shared-gpu', gpu: 'RTX5090:1', film: 'films/demo' });
+
+  const rOther = runDstack(sb, ['films/demo', '--host', 'other-node', '--json']);
+  assert.equal(rOther.status, 0, 'guards 仅绑定 shared-gpu 时，派发到 other-node 不应被误拦');
+
+  const rOverride = runDstack(sb, ['films/demo', '--guard', busyGuard, '--json']);
+  assert.equal(rOverride.status, 5, '--guard 应覆盖 dstack.json 里的门禁');
+
+  const rMissing = runDstack(sb, ['films/demo', '--guard', path.join(sb.binDir, 'does-not-exist.sh'), '--json']);
+  assert.equal(rMissing.status, 3, '不存在的门禁脚本应返回 EXIT.ENVIRONMENT (3)');
+  assert.equal(JSON.parse(rMissing.stdout).error.code, 'env.guard-not-found');
 });
