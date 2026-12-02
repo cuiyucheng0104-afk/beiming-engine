@@ -1,0 +1,1 @@
+- 将 `beiming/sources/core/chassis/`（10 个入口）与 `beiming/sources/core/fncheck/`（`run.mjs`、`gpu.mjs`）共 12 处跨目录旧导入切换为 `beiming/kernel/cli.mjs` 与 `beiming/host/page/gpu.mjs`，清空 `beiming/kernel/guard.mjs` 的 `pendingCoreImports` 暂缓白名单并补齐正反向防回归测试（仅保留 8 条锁定卡自测例外），对作品画面与混音无影响。
