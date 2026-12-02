@@ -452,7 +452,7 @@ def _volume_entry(owner, shader):
 
 
 def _check_closed_manifold(obj, mesh, material_names):
-    """检查挂载物体体积的三角化网格是否为闭合流形：至少有三角形、无退化三角形且每条无向边恰好属于 2 个三角形。"""
+    """检查挂载物体体积的三角化网格是否为可定向闭合流形：至少有三角形、无零面积/退化三角形、每条无向边恰好属于 2 个三角形且共享边绕序相反。"""
     mesh.calc_loop_triangles()
     n_tris = len(mesh.loop_triangles)
     if n_tris == 0:
@@ -462,13 +462,25 @@ def _check_closed_manifold(obj, mesh, material_names):
     tri_verts = loop_verts[tri_loops]
     if np.any((tri_verts[:, 0] == tri_verts[:, 1]) | (tri_verts[:, 1] == tri_verts[:, 2]) | (tri_verts[:, 2] == tri_verts[:, 0])):
         raise GraphError('contract.unsupported-input', f'物体 {obj.name} 挂载了体积材质（{", ".join(material_names)}），但网格包含退化三角形，无法保证闭合体积堆栈')
-    e0 = np.sort(tri_verts[:, [0, 1]], axis=1)
-    e1 = np.sort(tri_verts[:, [1, 2]], axis=1)
-    e2 = np.sort(tri_verts[:, [2, 0]], axis=1)
-    edges = np.concatenate([e0, e1, e2], axis=0)
+    verts_co = mesh_field(mesh.vertices, 'co', 3, np.float32).reshape(-1, 3).astype(np.float64)
+    v0 = verts_co[tri_verts[:, 0]]
+    v1 = verts_co[tri_verts[:, 1]]
+    v2 = verts_co[tri_verts[:, 2]]
+    cross = np.cross(v1 - v0, v2 - v0)
+    cross_norm_sq = np.einsum('ij,ij->i', cross, cross)
+    zero_area = int(np.sum((~np.isfinite(cross_norm_sq)) | (cross_norm_sq <= 1e-24)))
+    if zero_area > 0:
+        raise GraphError(
+            'contract.unsupported-input',
+            f'物体 {obj.name} 挂载了体积材质（{", ".join(material_names)}），但网格包含 {zero_area} 个零面积或共线退化三角形，无法保证闭合体积法线与堆栈一致，显式拒收。')
+    d0 = tri_verts[:, [0, 1]]
+    d1 = tri_verts[:, [1, 2]]
+    d2 = tri_verts[:, [2, 0]]
+    dir_edges = np.concatenate([d0, d1, d2], axis=0)
+    undir_edges = np.sort(dir_edges, axis=1)
     n_verts = max(len(mesh.vertices), 1)
-    keys = edges[:, 0].astype(np.int64) * np.int64(n_verts) + edges[:, 1].astype(np.int64)
-    _, counts = np.unique(keys, return_counts=True)
+    undir_keys = undir_edges[:, 0].astype(np.int64) * np.int64(n_verts) + undir_edges[:, 1].astype(np.int64)
+    _, counts = np.unique(undir_keys, return_counts=True)
     open_edges = int(np.sum(counts == 1))
     non_manifold = int(np.sum(counts > 2))
     if open_edges > 0 or non_manifold > 0:
@@ -476,6 +488,14 @@ def _check_closed_manifold(obj, mesh, material_names):
             'contract.unsupported-input',
             f'物体 {obj.name} 挂载了体积材质（{", ".join(material_names)}），但网格不是闭合流形'
             f'（边界开放边 {open_edges} 条、非流形边 {non_manifold} 条）：未闭合网格会导致体积堆栈泄漏，显式拒收。')
+    dir_keys = dir_edges[:, 0].astype(np.int64) * np.int64(n_verts) + dir_edges[:, 1].astype(np.int64)
+    _, dir_counts = np.unique(dir_keys, return_counts=True)
+    winding_conflicts = int(np.sum(dir_counts > 1))
+    if winding_conflicts > 0:
+        raise GraphError(
+            'contract.unsupported-input',
+            f'物体 {obj.name} 挂载了体积材质（{", ".join(material_names)}），但网格存在 {winding_conflicts} 条共享边绕序冲突（相邻面法线翻转/不可定向）：'
+            '会导致体积堆栈入出反转，请统一网格法线朝向后重试。')
 
 
 def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACES):
@@ -977,13 +997,23 @@ def slot_material(evaluated, slot):
     return material.original if material else None
 
 
-def static_geometry(scene, dg, entities, repaired):
-    owners = {obj: entity for entity in entities for obj in entity['_roots']}
+def _reject_visible_volumes(scene, frame=None):
     for obj in scene.objects:
         if obj.hide_render:
             continue
         if obj.type == 'VOLUME':
-            raise GraphError('contract.unsupported-input', f'{obj.name} 是 Blender VOLUME/OpenVDB 体积对象，核心仅支持均质网格与世界体积，显式拒收')
+            prefix = f'第 {frame} 帧：' if frame is not None else ''
+            raise GraphError(
+                'contract.unsupported-input',
+                f'{prefix}{obj.name} 是 Blender VOLUME/OpenVDB 体积对象，核心仅支持均质网格与世界体积，显式拒收')
+
+
+def static_geometry(scene, dg, entities, repaired, frame=None):
+    owners = {obj: entity for entity in entities for obj in entity['_roots']}
+    _reject_visible_volumes(scene, frame=frame)
+    for obj in scene.objects:
+        if obj.hide_render:
+            continue
         if obj.is_instancer or obj.type in ('CURVE', 'SURFACE', 'META', 'FONT', 'CURVES', 'POINTCLOUD'):
             raise ValueError(f'{obj.name} 不是可直接导出的网格对象，不能省略其几何')
     objects = [o for o in scene.objects if o.type == 'MESH' and not o.hide_render]
@@ -1064,7 +1094,7 @@ def collect(scene, entities, job, pose):
     repaired = dict(face=0, fallbackZ=0)
     with pose(frames[0]):
         dg = bpy.context.evaluated_depsgraph_get()
-        meshes, rows, owners, materials, stats, row_slots = static_geometry(scene, dg, entities, repaired)
+        meshes, rows, owners, materials, stats, row_slots = static_geometry(scene, dg, entities, repaired, frame=frames[0])
         defaults = principled_defaults()
         # 每个材质落在哪些预乘进顶点的缩放与网格纹理空间上：物体坐标与切线生成坐标的补偿要用（node_graph 的 build_graph）
         scales = {}
@@ -1126,6 +1156,7 @@ def collect(scene, entities, job, pose):
         with pose(frame):
             dg = bpy.context.evaluated_depsgraph_get()
             if k:
+                _reject_visible_volumes(scene, frame=frame)
                 if {o.name for o in scene.objects if o.type == 'MESH' and not o.hide_render} != owners.keys():
                     raise ValueError(f'第 {frame} 帧可见网格集合变化，静态实例表无法表示')
                 if any(geometry_signature(o.evaluated_get(dg).data) != signature for o, signature in guarded.items()):

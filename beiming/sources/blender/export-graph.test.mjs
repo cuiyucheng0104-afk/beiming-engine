@@ -1796,6 +1796,9 @@ def _collect_mesh(tag, verts, faces, mats, world_vol=False):
 
 cube_v = [(-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),(-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1)]
 cube_f = [(0,3,2,1),(4,5,6,7),(0,1,5,4),(2,3,7,6),(1,2,6,5),(3,0,4,7)]
+cube_flipped_f = [(0,1,2,3),(4,5,6,7),(0,1,5,4),(2,3,7,6),(1,2,6,5),(3,0,4,7)]
+zero_area_v = [(0,0,0),(1,0,0),(0,1,0),(0,0,0)]
+zero_area_f = [(0,2,1),(0,1,3),(1,2,3),(2,0,3)]
 plane_v = [(-1,-1,0),(1,-1,0),(1,1,0),(-1,1,0)]
 plane_f = [(0,1,2,3)]
 mat_plain = bpy.data.materials.new('volPlain')
@@ -1803,7 +1806,47 @@ mat_plain.use_nodes = True
 
 out['closedVolAndWorld'] = _collect_mesh('closed', cube_v, cube_f, [bpy.data.materials['volSc']], world_vol=True)
 out['openVolMesh'] = _collect_mesh('open', plane_v, plane_f, [bpy.data.materials['volSc']])
+out['flippedVolMesh'] = _collect_mesh('flipped', cube_v, cube_flipped_f, [bpy.data.materials['volSc']])
+out['zeroAreaVolMesh'] = _collect_mesh('zeroarea', zero_area_v, zero_area_f, [bpy.data.materials['volSc']])
 out['multiSlotVol'] = _collect_mesh('multislot', cube_v, cube_f, [mat_plain, bpy.data.materials['volSc']])
+
+# 9. Blender VOLUME 对象拒收：首帧可见 + 两帧动画首帧隐藏次帧显现
+def _collect_with_vdb(tag, frames, hide_by_frame):
+    scene = bpy.data.scenes.new(f'sc_vdb_{tag}')
+    w = bpy.data.worlds.new(f'w_vdb_{tag}')
+    w.use_nodes = True
+    scene.world = w
+    bpy.context.window.scene = scene
+    cam_data = bpy.data.cameras.new(f'cam_vdb_{tag}')
+    cam = bpy.data.objects.new(f'cam_vdb_{tag}', cam_data)
+    scene.collection.objects.link(cam)
+    cam.location = (0, -4, 0)
+    scene.camera = cam
+    mesh = bpy.data.meshes.new(f'mesh_vdb_{tag}')
+    mesh.from_pydata(cube_v, [], cube_f)
+    mesh.materials.append(mat_plain)
+    obj = bpy.data.objects.new(f'obj_vdb_{tag}', mesh)
+    scene.collection.objects.link(obj)
+    vol_data = bpy.data.volumes.new(f'vdb_data_{tag}')
+    vol_obj = bpy.data.objects.new(f'vdb_obj_{tag}', vol_data)
+    scene.collection.objects.link(vol_obj)
+    for fr, hidden in hide_by_frame.items():
+        vol_obj.hide_render = hidden
+        vol_obj.keyframe_insert('hide_render', frame=fr)
+    @contextmanager
+    def _frame_pose(frame):
+        scene.frame_set(frame)
+        yield
+    entities = [{'name': obj.name, 'class': 'part', 'id': 1, '_roots': [obj.name]}]
+    job = {'frames': frames, 'packId': f'pack:vdb-{tag}@1', 'sourceSha256': '0'*64, 'label': tag}
+    try:
+        export_pack.collect(scene, entities, job, _frame_pose)
+        return ['ok']
+    except export_pack.GraphError as e:
+        return ['err', e.code, str(e)]
+
+out['frame0Vdb'] = _collect_with_vdb('f0', [1], {1: False})
+out['lateVdb'] = _collect_with_vdb('late', [1, 2], {1: True, 2: False})
 
 print('VOLJSON' + json.dumps(out, ensure_ascii=False))
 `;
@@ -1826,8 +1869,11 @@ print('VOLJSON' + json.dumps(out, ensure_ascii=False))
   assert.equal(d.closedVolAndWorld[0], 'ok', JSON.stringify(d.closedVolAndWorld));
   assert.equal(d.closedVolAndWorld[1].volume.kind, 'scatter');
   assert.ok(Math.abs(d.closedVolAndWorld[1].volume.density - 0.08) < 1e-5);
-  for (const k of ['volHetero', 'volBlackbody', 'volNonHg', 'volMix', 'openVolMesh', 'multiSlotVol']) {
+  for (const k of ['volHetero', 'volBlackbody', 'volNonHg', 'volMix', 'openVolMesh', 'flippedVolMesh', 'zeroAreaVolMesh', 'multiSlotVol', 'frame0Vdb', 'lateVdb']) {
     assert.equal(d[k][0], 'err', `${k} 必须被显式拒收`);
     assert.equal(d[k][1], 'contract.unsupported-input', `${k}: ${JSON.stringify(d[k])}`);
   }
+  assert.match(d.lateVdb[2], /第 2 帧/, `次帧显现 VDB 报错应带帧号：${d.lateVdb[2]}`);
+  assert.match(d.flippedVolMesh[2], /绕序/, `翻面立方体应报绕序冲突：${d.flippedVolMesh[2]}`);
+  assert.match(d.zeroAreaVolMesh[2], /零面积/, `零面积网格应报零面积退化：${d.zeroAreaVolMesh[2]}`);
 });

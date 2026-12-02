@@ -2800,7 +2800,7 @@ impl Gpu {
             for (g, group) in frame.lightgroups.iter_mut().enumerate() {
                 group.push(rgb(base.film.film_lightgroup_first + g as u32));
             }
-            frame.alpha.push(at(FILM_DENOISE_ALBEDO, 3) / c);
+            frame.alpha.push((at(FILM_DENOISE_ALBEDO, 3) / c).clamp(0.0, 1.0));
             if let Some(lp) = &mut light_paths {
                 let sum = |slot: u32| [at(lp_first + slot, 0), at(lp_first + slot, 1), at(lp_first + slot, 2)];
                 let colors = [FILM_LP_DIFFUSE_COLOR, FILM_LP_GLOSSY_COLOR, FILM_LP_TRANSMISSION_COLOR].map(sum);

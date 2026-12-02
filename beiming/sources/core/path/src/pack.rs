@@ -4528,6 +4528,302 @@ mod tests {
         assert!(world_fog[0] > 0.1 && world_fog[0] < 50.0, "世界体积雾亮度异常：{world_fog:?}");
     }
 
+    /// 均质体积专项回归：
+    /// 1) 透明底 + 自发光吸收纯体积保留前景辐射并按透过率计算不透明度（RGB = A = emission = 1 - exp(-1) ≈ 0.6321，environment = 0）；
+    /// 2) 辅助通道与颜色通道统一使用近裁面偏移，裁掉近裁面前几何并保持相机原点平面深度；
+    /// 3) 矩形面光照明有限均质体散射生产路径（volume_direct_light + bm_rect_hits_range_vol）单散射 MIS 总能量与确定性三维积分闭合。
+    #[test]
+    fn homogeneous_volume_transparent_aux_and_rect_mis() {
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+        };
+        let box_geom = |hx: f32, hy: f32, hz: f32| {
+            let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+                ([0.0, 0.0, 1.0], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]),
+                ([0.0, 0.0, -1.0], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]),
+                ([1.0, 0.0, 0.0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]),
+                ([-1.0, 0.0, 0.0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]),
+                ([0.0, 1.0, 0.0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]),
+                ([0.0, -1.0, 0.0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]),
+            ];
+            let (mut pos, mut nor, mut uv, mut idx) = (vec![], vec![], vec![], vec![]);
+            for (n, verts) in faces {
+                let base = (pos.len() / 3) as u32;
+                for v in verts {
+                    pos.extend_from_slice(&v);
+                    nor.extend_from_slice(&n);
+                }
+                uv.extend_from_slice(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+                idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+            world::Geometry { positions: pos, normals: nor, uvs: uv, indices: idx, groups: vec![], colors: vec![] }
+        };
+        let quad_geom = |h: f32| world::Geometry {
+            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+            normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            groups: vec![],
+            colors: vec![],
+        };
+
+        // 1. 透明底自发光吸收纯体积（sigma_t = 1, emission = 1, 厚度 = 1 -> RGB = A = emission = 1 - e^-1 ≈ 0.63212）
+        {
+            let mut w = world::World::default();
+            w.set_geometry(1, box_geom(0.45, 0.45, 0.5)).unwrap();
+            w.set_material(1, desc::Material {
+                name: "vol_em_tr".into(),
+                color: [1.0, 1.0, 1.0],
+                opacity: 1.0,
+                metalness: 0.0,
+                roughness: 0.5,
+                emissive: [0.0; 3],
+                emissive_intensity: 0.0,
+                map: None, normal_map: None, normal_scale: None, roughness_map: None, metalness_map: None, ao_map: None, emissive_map: None,
+                specular_intensity: None, clearcoat: None, clearcoat_roughness: None, transmission: None, transmission_map: None,
+                ior: Some(1.45), double_sided: true, alpha_test: None, transparent: false, shader: None, unlit: false, vertex_colors: false,
+            });
+            w.set_object(1, "box".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(1, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            let cam_m = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 2.5), Vec3::ZERO, Vec3::Y).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(2, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 30.0, near: 0.05, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(2, t, r, s).unwrap();
+            // 故意使用高亮度天空 [5, 5, 5]，确保透明底确实屏蔽了背景辐射而只保留前景体积自发光
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: [5.0, 5.0, 5.0], intensity: 1.0, sky_light_intensity: 0.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings {
+                name: "vol-transparent-bg".into(),
+                preset: "cinematic".into(),
+                overrides: Some(json!({ "native": { "maxBounces": 4, "maxVolumeBounces": 2, "fireflyClamp": 1e6, "energyCompensation": 1 } })),
+                width: 24,
+                height: 24,
+                time: 0.0,
+                camera: Some(2),
+            });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            sc.cycles_volumes.push(scene::GpuCyclesVolume { sigma_t_g: [1.0, 1.0, 1.0, 0.0], sigma_s_f: [0.0; 4], emission_p: [1.0, 1.0, 1.0, 0.0] });
+            let gm = &mut sc.materials[sc.retained.materials[&1] as usize];
+            gm.volume_index = 0;
+            gm.flags = (gm.flags & !scene::MATERIAL_FLAG_CLASS_MASK)
+                | (scene::MATERIAL_CLASS_VOLUME_ONLY << scene::MATERIAL_FLAG_CLASS_SHIFT)
+                | scene::MATERIAL_FLAG_VOLUME_ONLY
+                | scene::MATERIAL_FLAG_HAS_VOLUME;
+            let mut prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            prep.params.integrator.background_transparent = 1;
+            prep.params.film = crate::gpu::KernelFilm::with_light_paths(0);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, true, &mut vec![]).unwrap();
+            let lp = f.light_paths.as_ref().expect("光路层应存在");
+            let want = 1.0f32 - (-1.0f32).exp();
+            let center = 12 * 24 + 12;
+            let c_center = f.color[center];
+            let a_center = f.alpha[center];
+            let em_center = lp.layers[crate::gpu::FILM_LP_EMISSION as usize][center];
+            let env_center = lp.layers[crate::gpu::FILM_LP_ENVIRONMENT as usize][center];
+            for ch in 0..3 {
+                assert!((c_center[ch] - want).abs() < 3e-3, "透明底自发光体积颜色[{ch}] 应≈{want}，实得 {c_center:?}");
+                assert!((em_center[ch] - want).abs() < 3e-3, "透明底自发光体积 emission[{ch}] 应≈{want}，实得 {em_center:?}");
+                assert!((c_center[ch] - em_center[ch]).abs() < 1e-5, "color 与 emission 应一致：color={c_center:?} em={em_center:?}");
+                assert_eq!(env_center[ch], 0.0, "透明底 environment 应为 0：{env_center:?}");
+            }
+            assert!((a_center - want).abs() < 3e-3, "透明底自发光体积 alpha 应≈{want}，实得 {a_center}");
+            // 角落空天空像素应为全零 RGBA 与零 emission
+            assert_eq!(f.color[0], [0.0; 3], "空天空颜色应为 0：{:?}", f.color[0]);
+            assert_eq!(f.alpha[0], 0.0, "空天空 alpha 应为 0：{}", f.alpha[0]);
+            assert_eq!(lp.layers[crate::gpu::FILM_LP_EMISSION as usize][0], [0.0; 3]);
+        }
+
+        // 2. 辅助层与颜色层统一使用近裁面（near = 0.6）：裁掉 z=2.2（距相机 0.3）的红色挡片，命中 z=0.0（距相机 2.5）的绿色目标片
+        {
+            let mut w = world::World::default();
+            w.set_geometry(1, quad_geom(2.0)).unwrap();
+            let mat_em = |name: &str, em: [f32; 3]| desc::Material {
+                name: name.into(),
+                color: [0.0; 3],
+                opacity: 1.0,
+                metalness: 0.0,
+                roughness: 0.8,
+                emissive: em,
+                emissive_intensity: 1.0,
+                map: None, normal_map: None, normal_scale: None, roughness_map: None, metalness_map: None, ao_map: None, emissive_map: None,
+                specular_intensity: Some(0.0), clearcoat: None, clearcoat_roughness: None, transmission: None, transmission_map: None,
+                ior: Some(1.5), double_sided: true, alpha_test: None, transparent: false, shader: None, unlit: false, vertex_colors: false,
+            };
+            w.set_material(1, mat_em("near_blocker", [2.0, 0.0, 0.0]));
+            w.set_material(2, mat_em("far_target", [0.0, 2.0, 0.0]));
+            w.set_object(1, "blocker".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(1, Vec3::new(0.0, 0.0, 2.2), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            w.set_object(2, "target".into(), None, world::Kind::Mesh { geometry: 1, material: 2, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(2, Vec3::new(0.0, 0.0, 0.0), glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            let cam_m = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 2.5), Vec3::ZERO, Vec3::Y).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(3, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 30.0, near: 0.6, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(3, t, r, s).unwrap();
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: [0.0; 3], intensity: 1.0, sky_light_intensity: 0.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings {
+                name: "vol-aux-near-clip".into(),
+                preset: "cinematic".into(),
+                overrides: Some(json!({ "native": { "maxBounces": 2, "maxVolumeBounces": 1, "fireflyClamp": 1e6, "energyCompensation": 1 } })),
+                width: 16,
+                height: 16,
+                time: 0.0,
+                camera: Some(3),
+            });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            sc.cycles_volumes.push(scene::GpuCyclesVolume { sigma_t_g: [0.02, 0.02, 0.02, 0.0], sigma_s_f: [0.0; 4], emission_p: [0.0; 4] });
+            sc.world_volume = 0;
+            let obj_of = |name: &str| {
+                let &(_, start, _) = sc.tri_nodes.iter().find(|n| n.0 == name).unwrap();
+                sc.attrs[start as usize].x[1].to_bits() as usize
+            };
+            let o_blocker = obj_of("blocker");
+            let o_target = obj_of("target");
+            sc.object_ext = vec![scene::GpuObjectExt::default(); sc.objects.len() / sc.object_stride()];
+            sc.object_ext[o_blocker].entity_id = 11.0;
+            sc.object_ext[o_target].entity_id = 22.0;
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 8, true, &mut vec![]).unwrap();
+            let aux = f.aux.as_ref().expect("辅助层应存在");
+            let center = 8 * 16 + 8;
+            assert_eq!(aux.id[center], 22, "近裁面前挡片(11)应被辅助层裁掉，期望命中目标(22)，实得 {}", aux.id[center]);
+            assert!((aux.depth[center] - 2.5).abs() < 1e-3, "辅助层深度应为相机原点平面深度 2.5，实得 {}", aux.depth[center]);
+            assert!((aux.coverage[center] - 1.0).abs() < 1e-4, "颜色与辅助层首次命中实体应一致，coverage={}", aux.coverage[center]);
+            assert!(aux.normal[center][2] > 0.99, "目标片相机空间法线应朝向相机：{:?}", aux.normal[center]);
+            let col = f.color[center];
+            assert!(col[1] > 1.5 && col[0] < 1e-4, "颜色层同样应跳过近裁面前红片命中远端绿片：{col:?}");
+        }
+
+        // 3. 生产路径矩形面光 + 有限均质体散射（maxVolumeBounces=1）MIS 总能量与确定性三维单散射积分闭合
+        {
+            let (hx, hy, hz) = (0.6f64, 0.6f64, 0.5f64);
+            let (lx, ly, lz) = (1.4f64, 1.0f64, -0.85f64);
+            let watts = 250.0f64;
+            let le = watts / (std::f64::consts::PI * lx * ly);
+            let sigma_t = [1.5f64, 1.5, 1.5];
+            let sigma_s = [1.35f64, 0.90, 0.45];
+            let g_aniso = 0.45f64;
+            // 确定性三维中点积分（同时验证 NEE 与相函数前向两路均分担显著份额）
+            let (ns, nu, nv) = (32usize, 24usize, 24usize);
+            let (ds, du, dv) = ((2.0 * hz) / ns as f64, lx / nu as f64, ly / nv as f64);
+            let mut ref_rgb = [0.0f64; 3];
+            let mut nee_share = 0.0f64;
+            let mut phase_share = 0.0f64;
+            for is in 0..ns {
+                let s = (is as f64 + 0.5) * ds;
+                let pz = hz - s;
+                for iu in 0..nu {
+                    let u = -0.5 * lx + (iu as f64 + 0.5) * du;
+                    for iv in 0..nv {
+                        let v = -0.5 * ly + (iv as f64 + 0.5) * dv;
+                        let dx = u;
+                        let dy = v;
+                        let dz = lz - pz;
+                        let dist2 = dx * dx + dy * dy + dz * dz;
+                        let dist = dist2.sqrt();
+                        let dir_x = dx / dist;
+                        let dir_y = dy / dist;
+                        let dir_z = dz / dist;
+                        let cos_l = -dir_z; // 灯法线 +Z，来向 -dir
+                        let cos_t = -dir_z; // 相机射线 (0,0,-1) 与散射方向 dir 的点积
+                        let denom = 1.0 + g_aniso * g_aniso - 2.0 * g_aniso * cos_t;
+                        let hg = (1.0 - g_aniso * g_aniso) / (4.0 * std::f64::consts::PI * denom * denom.sqrt());
+                        let tx = if dir_x.abs() > 1e-12 { hx / dir_x.abs() } else { f64::INFINITY };
+                        let ty = if dir_y.abs() > 1e-12 { hy / dir_y.abs() } else { f64::INFINITY };
+                        let tz = (pz + hz) / (-dir_z);
+                        let d_in = dist.min(tx.min(ty.min(tz)));
+                        let geom = le * (cos_l / dist2) * ds * du * dv;
+                        // 近似估算两条 MIS 路径各自权重（验证两路均有显著能量）
+                        let pdf_l = dist2 / (cos_l * lx * ly);
+                        let w_nee = (pdf_l * pdf_l) / (pdf_l * pdf_l + hg * hg);
+                        let w_ph = 1.0 - w_nee;
+                        let base_r = (-sigma_t[0] * (s + d_in)).exp() * sigma_s[0] * hg * geom;
+                        nee_share += base_r * w_nee;
+                        phase_share += base_r * w_ph;
+                        for ch in 0..3 {
+                            ref_rgb[ch] += (-sigma_t[ch] * (s + d_in)).exp() * sigma_s[ch] * hg * geom;
+                        }
+                    }
+                }
+            }
+            assert!(nee_share / ref_rgb[0] > 0.25 && phase_share / ref_rgb[0] > 0.25,
+                "矩形面光单散射测试应确保 NEE 与相函数前向两路均分担显著能量（nee={:.3}, phase={:.3}）",
+                nee_share / ref_rgb[0], phase_share / ref_rgb[0]);
+
+            let mut w = world::World::default();
+            w.set_geometry(1, box_geom(hx as f32, hy as f32, hz as f32)).unwrap();
+            w.set_material(1, desc::Material {
+                name: "vol_rect_mis".into(),
+                color: [1.0, 1.0, 1.0],
+                opacity: 1.0,
+                metalness: 0.0,
+                roughness: 0.5,
+                emissive: [0.0; 3],
+                emissive_intensity: 0.0,
+                map: None, normal_map: None, normal_scale: None, roughness_map: None, metalness_map: None, ao_map: None, emissive_map: None,
+                specular_intensity: None, clearcoat: None, clearcoat_roughness: None, transmission: None, transmission_map: None,
+                ior: Some(1.45), double_sided: true, alpha_test: None, transparent: false, shader: None, unlit: false, vertex_colors: false,
+            });
+            w.set_object(1, "cloud".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            w.set_transform(1, Vec3::ZERO, glam::Quat::IDENTITY, Vec3::ONE).unwrap();
+            w.set_object(2, "rect".into(), None, world::Kind::Light(desc::Light::Rect {
+                color: [1.0, 1.0, 1.0],
+                cast_shadow: true,
+                intensity: le as f32,
+                width: lx as f32,
+                height: ly as f32,
+                range: 0.0,
+                barn_door_angle: 90.0,
+                volumetric_scattering: 1.0,
+                specular_scale: 1.0,
+                visible: false,
+            }), true, false).unwrap();
+            w.set_transform(2, Vec3::new(0.0, 0.0, lz as f32), glam::Quat::from_rotation_y(std::f32::consts::PI), Vec3::ONE).unwrap();
+            let cam_m = Mat4::look_at_rh(Vec3::new(0.0, 0.0, 2.5), Vec3::ZERO, Vec3::Y).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(3, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 2.0, near: 0.05, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(3, t, r, s).unwrap();
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: [0.0; 3], intensity: 1.0, sky_light_intensity: 0.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings {
+                name: "vol-rect-mis-closure".into(),
+                preset: "cinematic".into(),
+                overrides: Some(json!({ "native": { "maxBounces": 4, "maxVolumeBounces": 1, "fireflyClamp": 1e6, "energyCompensation": 1 } })),
+                width: 16,
+                height: 16,
+                time: 0.0,
+                camera: Some(3),
+            });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            sc.cycles_volumes.push(scene::GpuCyclesVolume {
+                sigma_t_g: [sigma_t[0] as f32, sigma_t[1] as f32, sigma_t[2] as f32, g_aniso as f32],
+                sigma_s_f: [sigma_s[0] as f32, sigma_s[1] as f32, sigma_s[2] as f32, 0.0],
+                emission_p: [0.0; 4],
+            });
+            let gm = &mut sc.materials[sc.retained.materials[&1] as usize];
+            gm.volume_index = 0;
+            gm.flags = (gm.flags & !scene::MATERIAL_FLAG_CLASS_MASK)
+                | (scene::MATERIAL_CLASS_VOLUME_ONLY << scene::MATERIAL_FLAG_CLASS_SHIFT)
+                | scene::MATERIAL_FLAG_VOLUME_ONLY
+                | scene::MATERIAL_FLAG_HAS_VOLUME;
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 64, false, &mut vec![]).unwrap();
+            let mut avg = [0.0f64; 3];
+            for p in &f.color {
+                for ch in 0..3 {
+                    assert!(p[ch].is_finite());
+                    avg[ch] += p[ch] as f64;
+                }
+            }
+            for ch in 0..3 {
+                avg[ch] /= f.color.len() as f64;
+                let rel = (avg[ch] - ref_rgb[ch]).abs() / ref_rgb[ch];
+                assert!(rel < 0.03, "矩形面光均质体积单散射 MIS 闭合失败[{ch}]：实测={:.5} 理论={:.5} 相对误差={:.2}%", avg[ch], ref_rgb[ch], rel * 100.0);
+            }
+        }
+    }
+
     #[test]
     fn name_rules() {
         assert!(entity_name_ok("kit.arm_L.bolt2") && !entity_name_ok("kit-arm") && !entity_name_ok("kit..a") && !entity_name_ok(""));

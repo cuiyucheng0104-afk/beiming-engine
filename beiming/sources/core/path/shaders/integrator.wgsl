@@ -254,13 +254,28 @@ fn aux_sample(@builtin(global_invocation_id) gid: vec3<u32>) {
     state.bounce = 0u;
     let ndc = vec2<f32>((f32(gid.x) + 0.5) / f32(w) * 2.0 - 1.0, 1.0 - (f32(gid.y) + 0.5) / f32(h) * 2.0);
     let d = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (ndc.x * P.cam_pos.w * P.cam_fwd.w) + P.cam_up.xyz * (ndc.y * P.cam_pos.w));
-    let hit = trace(P.cam_pos.xyz, d, INF, TRACE_CLOSEST);
+    @if(!n2_vol_homo) let ray_o = P.cam_pos.xyz;
+    @if(n2_vol_homo) var ray_o = P.cam_pos.xyz;
+    @if(n2_vol_homo) var near_t = 0.0;
+    @if(n2_vol_homo) if (has(F_VOL_HOMO)) {
+        // 与 main 保持一致：均质体积变体从透视相机近裁面出发，防止辅助层记录颜色层已裁掉的近裁面前几何
+        let cam_near = bitcast<f32>(P.n2.cam_near_bits);
+        if (cam_near > 0.0) {
+            let z_cos = dot(d, P.cam_fwd.xyz);
+            if (z_cos > 1e-6) {
+                near_t = cam_near / z_cos;
+                ray_o += near_t * d;
+            }
+        }
+    }
+    let hit = trace(ray_o, d, INF, TRACE_CLOSEST);
     var aux = AuxSample();
     aux.depth = 1e10;
     if (hit.tri != 0xffffffffu) {
         var sd = ShadingPoint();
-        shader_setup_from_hit(&sd, P.cam_pos.xyz, d, hit);
-        aux.depth = hit.t * dot(d, P.cam_fwd.xyz);
+        shader_setup_from_hit(&sd, ray_o, d, hit);
+        @if(!n2_vol_homo) aux.depth = hit.t * dot(d, P.cam_fwd.xyz);
+        @if(n2_vol_homo) aux.depth = (hit.t + near_t) * dot(d, P.cam_fwd.xyz);
         aux.object_id = u32(object_ext_at(sd.object).entity_id);
         aux.normal = vec3<f32>(dot(sd.N, P.cam_right.xyz), dot(sd.N, P.cam_up.xyz), -dot(sd.N, P.cam_fwd.xyz));
         // 北冥：命中点与物体号交给宿主求 motion（输出通道契约 5.6：相邻一帧的位置在宿主一侧按场景包的状态表求）
@@ -904,6 +919,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // 北冥：背景对相机不可见（P.integrator.background_transparent）时，相机射线什么都没打到的样本不透明度与颜色都记 0
             // （输出通道契约 5.2）：路上已经加进来的雾也不算（相机直视的矩形灯这时本来就没加进来，见上）
             if (depth == 0u && P.integrator.background_transparent != 0u) {
+                @if(n2_vol_homo) if (has(F_VOL_HOMO)) {
+                    // 对齐 Cycles kernel/integrator/shade_background.h:103-114：相机射线穿过均质体积边界后逃逸背景时，
+                    // 保留沿途已累加的前景体积发光与散射贡献，不透明度按剩余透过率通道均值计算 alpha = 1 - avg(throughput)。
+                    let tr_avg = (state.throughput.x + state.throughput.y + state.throughput.z) / 3.0;
+                    film_sample.alpha = select(1.0 - tr_avg, 0.0, non_finite(state.throughput));
+                    break;
+                }
                 film_sample.alpha = 0.0;
                 film_sample.L = vec3<f32>(0.0);
                 break;

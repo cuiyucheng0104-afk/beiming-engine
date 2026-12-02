@@ -1000,7 +1000,21 @@ test('端到端：均质体积（吸收玻璃、纯体散射、纯体自发光�
   };
   const floorMat = { name: 'floor', closure: 'surface', params: { baseColor: [0.7, 0.7, 0.65], metallic: 0, roughness: 0.9, specularIorLevel: 0 } };
 
-  const makeVolScene = (name, { meshes, materials, rows, instMats, world = { color: [0.06, 0.06, 0.06], visibleToCamera: true }, expect }) => {
+  const makeVolScene = (name, {
+    meshes,
+    materials,
+    rows,
+    instMats,
+    world = { color: [0.06, 0.06, 0.06], visibleToCamera: true },
+    lights = [
+      { name: 'key', type: 'point', watts: 280, color: [1, 0.96, 0.9], visibleToCamera: false },
+      { name: 'back', type: 'point', watts: 180, color: [0.9, 0.95, 1], visibleToCamera: false },
+    ],
+    lightMats = [...translate(1.2, 1.3, 1.8), ...translate(-0.8, 0.6, -1.6)],
+    cameraMat = translate(0, 0, 2.6),
+    fovY = 0.55,
+    expect,
+  }) => {
     const dir = path.join(root, `pack-${name}`);
     writePack(dir, {
       manifest: {
@@ -1008,23 +1022,20 @@ test('端到端：均质体积（吸收玻璃、纯体散射、纯体自发光�
         geometry: { file: 'geometry.glb', meshes: meshes.map((m) => ({ name: m.name, tris: m.indices.length / 3, attrs: ['position', 'cornerNormal'] })) },
         instances: { file: 'instances.u32', shape: [rows.length, 4], names: rows.map((_, i) => `obj${i}`), class: rows.map(() => 'part') },
         materials,
-        lights: [
-          { name: 'key', type: 'point', watts: 280, color: [1, 0.96, 0.9], visibleToCamera: false },
-          { name: 'back', type: 'point', watts: 180, color: [0.9, 0.95, 1], visibleToCamera: false },
-        ],
+        lights,
         world,
         camera: { type: 'persp', near: 0.05, far: 50 },
         frames: {
           count: 1,
           instances: { file: 'frames/instances.f32', shape: [1, rows.length, 16], fields: ['mat16'] },
           camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
-          lights: { file: 'frames/lights.f32', shape: [1, 2, 16], fields: ['mat16'] },
+          lights: { file: 'frames/lights.f32', shape: [1, lights.length, 16], fields: ['mat16'] },
         },
         source: { exporter: 'chassis/lightpaths-vol@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
       },
       meshes,
       rows,
-      tables: { instances: instMats, camera: [...translate(0, 0, 2.6), 0.55], lights: [...translate(1.2, 1.3, 1.8), ...translate(-0.8, 0.6, -1.6)] },
+      tables: { instances: instMats, camera: [...cameraMat, fovY], lights: lightMats },
     });
     return { name, dir, expect };
   };
@@ -1101,6 +1112,36 @@ test('端到端：均质体积（吸收玻璃、纯体散射、纯体自发光�
       instMats: [...IDENTITY, ...translate(0.45, 0, -0.05), ...IDENTITY],
       expect: { fullRecon: false, mirrorVolIndirect: true },
     }),
+    makeVolScene('volume-only-emissive-transparent', {
+      meshes: [boxMesh('glow', 0.45, 0.45, 0.5)],
+      materials: [
+        {
+          name: 'vol_em_tr', closure: 'volume_only', params: {},
+          volume: { kind: 'principled', homogeneous: true, color: [0, 0, 0], density: 1.0, absorptionColor: [0, 0, 0], emissionStrength: 1.0, emissionColor: [1, 1, 1] },
+        },
+      ],
+      rows: [[0, 0, 1, 0]],
+      instMats: [...IDENTITY],
+      world: { color: [5, 5, 5], visibleToCamera: false },
+      expect: { fullRecon: true, emitPos: true, transparentEmissiveUnit: true },
+    }),
+    makeVolScene('area-rect-vol-scatter-mis', {
+      meshes: [boxMesh('cloud', 0.6, 0.6, 0.5)],
+      materials: [
+        {
+          name: 'vol_rect_sc', closure: 'volume_only', params: {},
+          volume: { kind: 'scatter', homogeneous: true, color: [0.9, 0.6, 0.3], density: 1.5, anisotropy: 0.45 },
+        },
+      ],
+      rows: [[0, 0, 1, 0]],
+      instMats: [...IDENTITY],
+      lights: [
+        { name: 'rect', type: 'area-rect', size: [1.4, 1.0], watts: 250, color: [1, 1, 1], visibleToCamera: false },
+      ],
+      lightMats: [-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, 0, -0.85, 1],
+      world: { color: [0, 0, 0], visibleToCamera: true },
+      expect: { fullRecon: false, primaryVolumeClean: true, rectScatterClosure: true, spp: 128 },
+    }),
   ];
 
   const sumVec3 = (arr) => {
@@ -1137,8 +1178,9 @@ test('端到端：均质体积（吸收玻璃、纯体散射、纯体自发光�
         return { dir, timings: res.stats.timings_ms };
       };
       for (const s of scenes) {
-        const aux = await run(s.dir, `${s.name}-aux`, { lightPaths: false });
-        const lp = await run(s.dir, `${s.name}-lp`, { lightPaths: true });
+        const extra = s.expect.spp ? { spp: s.expect.spp } : {};
+        const aux = await run(s.dir, `${s.name}-aux`, { lightPaths: false, ...extra });
+        const lp = await run(s.dir, `${s.name}-lp`, { lightPaths: true, ...extra });
         assert.deepEqual([lp.timings.submits, lp.timings.syncs], [aux.timings.submits, aux.timings.syncs], `${mode}/${s.name}：均质体积开光路多跑了 GPU 派发`);
         assert.equal(Buffer.compare(fs.readFileSync(path.join(lp.dir, 'color.f32')), fs.readFileSync(path.join(aux.dir, 'color.f32'))), 0, `${mode}/${s.name}：均质体积开/关 lightPaths 颜色有位差`);
         for (const f of fs.readdirSync(aux.dir).filter((x) => x.endsWith('.f32') || x.endsWith('.u32'))) {
@@ -1153,6 +1195,20 @@ test('端到端：均质体积（吸收玻璃、纯体散射、纯体自发光�
           if (s.expect.emitPos) {
             assert.ok(sumVec3(layers.emission) > 5, `${mode}/${s.name}：纯体自发光应落入 emission 层`);
           }
+          if (s.expect.transparentEmissiveUnit) {
+            const want = 1 - Math.exp(-1);
+            const rawRgba = fs.readFileSync(path.join(lp.dir, 'color.f32'));
+            const rgba = new Float32Array(rawRgba.buffer, rawRgba.byteOffset, rawRgba.byteLength / 4);
+            const cIdx = (12 * 32 + 16) * 4;
+            const eIdx = (12 * 32 + 16) * 3;
+            for (let ch = 0; ch < 3; ch++) {
+              assert.ok(Math.abs(rgba[cIdx + ch] - want) < 5e-3, `${mode}/${s.name}：透明底体积中心 color[${ch}] 应≈${want.toFixed(4)}，实得 ${rgba[cIdx + ch]}`);
+              assert.ok(Math.abs(layers.emission[eIdx + ch] - want) < 5e-3, `${mode}/${s.name}：透明底体积中心 emission[${ch}] 应≈${want.toFixed(4)}，实得 ${layers.emission[eIdx + ch]}`);
+            }
+            assert.ok(Math.abs(rgba[cIdx + 3] - want) < 5e-3, `${mode}/${s.name}：透明底体积中心 alpha 应≈${want.toFixed(4)}，实得 ${rgba[cIdx + 3]}`);
+            assert.equal(sumVec3(layers.environment), 0, `${mode}/${s.name}：透明底 environment 应全为 0`);
+            assert.deepEqual([rgba[0], rgba[1], rgba[2], rgba[3]], [0, 0, 0, 0], `${mode}/${s.name}：透明底空天空角像素应为全零 RGBA`);
+          }
         } else {
           const colorSum = sumVec3(readRawRgb(path.join(lp.dir, 'color.f32'), 32, 24));
           const diffSum = sumVec3(readRawRgb(path.join(lp.dir, 'diffuseDirect.f32'), 32, 24)) + sumVec3(readRawRgb(path.join(lp.dir, 'diffuseIndirect.f32'), 32, 24));
@@ -1162,6 +1218,45 @@ test('端到端：均质体积（吸收玻璃、纯体散射、纯体自发光�
           assert.ok(colorSum > 5, `${mode}/${s.name}：体积场景颜色应显著大于 0（实得 ${colorSum}）`);
           if (s.expect.primaryVolumeClean) {
             assert.equal(diffSum + glossyInd + transSum, 0, `${mode}/${s.name}：纯体散射不应污染表面光路层`);
+          }
+          if (s.expect.rectScatterClosure) {
+            // 确定性三维中点积分校验矩形面光 + 有限体散射单散射 MIS 总能量（覆盖 volume_direct_light 与 bm_rect_hits_range_vol 双路径）
+            const hx = 0.6, hy = 0.6, hz = 0.5, lx = 1.4, ly = 1.0, lz = -0.85, g = 0.45;
+            const le = 250 / (Math.PI * lx * ly);
+            const st = [1.35, 0.90, 0.45], ss = [1.35, 0.90, 0.45];
+            const ns = 24, nu = 20, nv = 20, ds = (2 * hz) / ns, du = lx / nu, dv = ly / nv;
+            const ref = [0, 0, 0];
+            for (let is = 0; is < ns; is++) {
+              const sv = (is + 0.5) * ds, pz = hz - sv;
+              for (let iu = 0; iu < nu; iu++) {
+                const u = -0.5 * lx + (iu + 0.5) * du;
+                for (let iv = 0; iv < nv; iv++) {
+                  const v = -0.5 * ly + (iv + 0.5) * dv;
+                  const dx = u, dy = v, dz = lz - pz, d2 = dx * dx + dy * dy + dz * dz, dist = Math.sqrt(d2);
+                  const dirX = dx / dist, dirY = dy / dist, dirZ = dz / dist, cosL = -dirZ, cosT = -dirZ;
+                  const den = 1 + g * g - 2 * g * cosT;
+                  const hg = (1 - g * g) / (4 * Math.PI * den * Math.sqrt(den));
+                  const tx = Math.abs(dirX) > 1e-12 ? hx / Math.abs(dirX) : Infinity;
+                  const ty = Math.abs(dirY) > 1e-12 ? hy / Math.abs(dirY) : Infinity;
+                  const tz = (pz + hz) / (-dirZ);
+                  const dIn = Math.min(dist, tx, ty, tz);
+                  const geom = le * (cosL / d2) * ds * du * dv;
+                  for (let ch = 0; ch < 3; ch++) ref[ch] += Math.exp(-st[ch] * (sv + dIn)) * ss[ch] * hg * geom;
+                }
+              }
+            }
+            const rgb = readRawRgb(path.join(lp.dir, 'color.f32'), 32, 24);
+            const avg = [0, 0, 0];
+            for (const py of [11, 12]) {
+              for (const px of [15, 16]) {
+                const idx = (py * 32 + px) * 3;
+                for (let ch = 0; ch < 3; ch++) avg[ch] += rgb[idx + ch] / 4;
+              }
+            }
+            for (let ch = 0; ch < 3; ch++) {
+              const rel = Math.abs(avg[ch] - ref[ch]) / ref[ch];
+              assert.ok(rel < 0.05, `${mode}/${s.name}：矩形面光体散射 MIS 能量闭合失败[${ch}]（实测=${avg[ch].toFixed(4)} 理论=${ref[ch].toFixed(4)} 相对差=${(rel * 100).toFixed(2)}%）`);
+            }
           }
           if (s.expect.diffPos) {
             assert.ok(diffSum > 5, `${mode}/${s.name}：体-SSS 穿插场景表面与 SSS 应正常落入 diffuse* 层`);
