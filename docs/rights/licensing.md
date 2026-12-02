@@ -49,7 +49,7 @@
 <!-- REUSE-IgnoreStart -->
 ```js
 // 来源：clamp、lerp、seg、ss、ei、eo、eio 与 monotone 改写自 LemoLab lemo-opuscar 的 core/lib.js，
-// 按其 MIT 许可使用并保留版权声明（许可全文 LICENSES/third-party/LemoLab-MIT.txt）；其余部分为本项目原创。
+// 按其 MIT 许可使用并保留版权声明（许可全文 docs/rights/third-party-notices/LemoLab-MIT.txt）；其余部分为本项目原创。
 // @provenance lemo-opuscar@bebbbe1:core/lib.js
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
@@ -57,7 +57,7 @@
 ```
 <!-- REUSE-IgnoreEnd -->
 
-上游是肖雄的 sy-style-100 时，标记写 `@provenance sy-style-100@e41dee31:<路径>`，版权行写 `2026 肖雄 XIAOXIONG`，许可全文 `LICENSES/third-party/XIAOXIONG-MIT.txt`。
+上游是肖雄的 sy-style-100 时，标记写 `@provenance sy-style-100@e41dee31:<路径>`，版权行写 `2026 肖雄 XIAOXIONG`，许可全文 `docs/rights/third-party-notices/XIAOXIONG-MIT.txt`。
 
 **只借思路、没有搬代码**（读了上游的做法，自己从头写）：不用版权行，但建议在说明里写一句「做法参考 lemo-opuscar 的 <路径>」，方便后人核对。
 

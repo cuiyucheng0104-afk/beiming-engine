@@ -495,7 +495,7 @@ r170 的投影行为【仓库实证】：
 
 - **路径缩写**：`$甲` = `cases/vendor/lemo-opuscar`（风格库甲，固定提交 `bebbbe1a`，MIT，LemoLab）；`$乙` = `cases/vendor/sy-style-100`（风格库乙，固定提交 `e41dee31`，MIT，肖雄 XIAOXIONG）；`<研究工作区>` = 研究期的临时目录，未入库（说明见 [README](README.md) §8）。快照只读，许可与署名不得删改（`AGENTS.md:51,56`；`THIRD-PARTY.md:32-38`）。
 
-- three 0.170.0，MIT（node_modules/three/LICENSE；LICENSES/third-party/three-MIT.txt；THIRD-PARTY.md:21；package-lock.json:28-32）。本章引用其源码行号只为核对行为，没有复制源码。
+- three 0.170.0，MIT（node_modules/three/LICENSE；docs/rights/third-party-notices/three-MIT.txt；THIRD-PARTY.md:21；package-lock.json:28-32）。本章引用其源码行号只为核对行为，没有复制源码。
 - playwright-core 1.63.0，Apache-2.0（package-lock.json:16-20），即渲染脚本驱动无头 Chrome 用的库（page.mjs:15）。
 - 仓库代码注释里注明的算法来源：广义 Kuwahara（Papari 2007，kuwahara.js:1）、PCG 整数哈希（Jarzynski & Olano 2020，glsl.js:2）、无切线凹凸（Mikkelsen 2010，util.glsl.js:10）。
 

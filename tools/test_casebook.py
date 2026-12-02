@@ -1230,10 +1230,19 @@ class RealArchiveTests(unittest.TestCase):
         self.assertEqual(json.loads((target/'ARCHIVE-RESTORED.json').read_text(encoding='utf-8'))['relatedCases'],
                          ['keynote-shared'])
 
-    def test_consolidated_licenses_and_external_vendor_mount_errors(self):
+    def test_consolidated_licenses_and_external_vendor_mount_security(self):
+        # 1) 许可文本路径：标准 SPDX/LicenseRef 在 LICENSES/，第三方带署名 MIT 原文在 docs/rights/third-party-notices/
         for name, (src, _) in cb.LICENSE_TEXTS.items():
             self.assertTrue(src.is_file(), f'LICENSE_TEXTS[{name}] 指向的文件缺失：{src}')
-            self.assertEqual(src.relative_to(cb.ROOT).parts[0], 'LICENSES')
+            rel = src.relative_to(cb.ROOT).as_posix()
+            if name in ('LemoLab-MIT.txt', 'three-MIT.txt'):
+                self.assertTrue(rel.startswith('docs/rights/third-party-notices/'), rel)
+            else:
+                self.assertTrue(rel.startswith('LICENSES/'), rel)
+        self.assertFalse((cb.ROOT / 'cases/licenses').exists())
+        self.assertFalse((cb.ROOT / 'LICENSES/third-party').exists())
+
+        # 2) 缺失外部挂载目录统一退出码 3（env.vendor-missing）
         missing = Path(tempfile.gettempdir()) / f'casebook-no-such-vendor-{os.getpid()}'
         with self.assertRaises(cb.CliError) as cm:
             cb.resolve_vendor_root(missing)
@@ -1249,6 +1258,40 @@ class RealArchiveTests(unittest.TestCase):
                 os.environ.pop('BEIMING_VENDOR_ROOT', None)
             else:
                 os.environ['BEIMING_VENDOR_ROOT'] = old
+
+        # 3) 负对照（阻断 #2）：外部挂载下还原含 @@LEMO_ROOT@@ 的案例，省略 --lemo 或传未校验 --lemo 必须拒绝（exit 4）
+        with tempfile.TemporaryDirectory(prefix='cb-ext-restore-') as td:
+            td_path = Path(td)
+            ext_mount = td_path / 'ext-vendor'
+            ext_mount.mkdir()
+            (ext_mount / 'lemo-opuscar').symlink_to(cb.ROOT / 'cases/vendor/lemo-opuscar')
+            (ext_mount / 'sy-style-100').symlink_to(cb.ROOT / 'cases/vendor/sy-style-100')
+            manifest = cb.read_manifest()
+            with self.assertRaises(cb.CliError) as cm_no_lemo:
+                cb.restore(manifest, 'style-76-circuit-board', td_path / 'out1', td_path / 'packs',
+                           source_only=True, vendor_root=ext_mount)
+            self.assertEqual(cm_no_lemo.exception.code, 'contract.lemo-runtime-required')
+
+            unverified_lemo = td_path / 'fake-lemo'
+            unverified_lemo.mkdir()
+            with self.assertRaises(cb.CliError) as cm_bad_lemo:
+                cb.restore(manifest, 'style-76-circuit-board', td_path / 'out2', td_path / 'packs',
+                           source_only=True, lemo=unverified_lemo, vendor_root=ext_mount)
+            self.assertEqual(cm_bad_lemo.exception.code, 'contract.lemo-runtime-required')
+
+            # 4) 负对照（阻断 #3 + 加固 #1）：坏锁（repositories 含 null / ../ 路径）与外部 lock.json 提交不符均报 contract.vendor-lock-mismatch（exit 4）
+            bad_lock = td_path / 'bad-lock.json'
+            bad_lock.write_text(json.dumps({'repositories': [None]}), encoding='utf-8')
+            with self.assertRaises(cb.CliError) as cm_null:
+                cb._parse_vendor_lock(bad_lock)
+            self.assertEqual(cm_null.exception.code, 'contract.vendor-lock-mismatch')
+
+            lock_obj = json.loads((cb.ROOT / 'cases/vendor/lock.json').read_text(encoding='utf-8'))
+            lock_obj['repositories'][0]['commit'] = '0' * 40
+            (ext_mount / 'lock.json').write_text(json.dumps(lock_obj), encoding='utf-8')
+            with self.assertRaises(cb.CliError) as cm_mismatch:
+                cb.load_trusted_vendor_lock(ext_mount, require=True)
+            self.assertEqual(cm_mismatch.exception.code, 'contract.vendor-lock-mismatch')
 
 
 if __name__ == '__main__':

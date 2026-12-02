@@ -23,7 +23,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CliError, defineCommand, isMain, runCli, sha256 } from './lib/cli.mjs';
-import { readVendorLock, resolveVendorPackage, VENDOR_ENV } from './lib/vendor.mjs';
+import {
+  readVendorLock, resolveVendorPackage, resolveSafeFileInRoot, readVerifiedVendorFile, VENDOR_ENV,
+} from './lib/vendor.mjs';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const OUT_MD = 'routes/c-style/STYLES.md';
@@ -35,24 +37,47 @@ const missing = (message, hint) => new CliError('env.missing-source', message, h
 
 // ———————————————————————————— 读数据 ————————————————————————————
 const posix = p => p.split(path.sep).join('/');
-function makeReader(vendorDirs = null) {
+function makeReader(vendorDirs, lockMaps) {
+  const cache = new Map();
+  const vendorTarget = r => {
+    if (r.startsWith(`${LEMO_DIR}/`)) return { pkgDir: vendorDirs.lemo, rel: r.slice(LEMO_DIR.length + 1), files: lockMaps.lemo };
+    if (r.startsWith(`${SY_DIR}/`)) return { pkgDir: vendorDirs.sy, rel: r.slice(SY_DIR.length + 1), files: lockMaps.sy };
+    return null;
+  };
   const abs = r => {
-    if (vendorDirs) {
-      if (r === LEMO_DIR || r.startsWith(`${LEMO_DIR}/`)) return path.join(vendorDirs.lemo, r.slice(LEMO_DIR.length));
-      if (r === SY_DIR || r.startsWith(`${SY_DIR}/`)) return path.join(vendorDirs.sy, r.slice(SY_DIR.length));
-    }
+    if (r === LEMO_DIR || r.startsWith(`${LEMO_DIR}/`)) return path.join(vendorDirs.lemo, r.slice(LEMO_DIR.length));
+    if (r === SY_DIR || r.startsWith(`${SY_DIR}/`)) return path.join(vendorDirs.sy, r.slice(SY_DIR.length));
     return path.join(ROOT, r);
   };
-  const read = r => fs.readFileSync(abs(r), 'utf8');
-  const isFile = r => { try { return fs.statSync(abs(r)).isFile(); } catch { return false; } };
+  const read = r => {
+    if (cache.has(r)) return cache.get(r);
+    const vt = vendorTarget(r);
+    const txt = vt ? readVerifiedVendorFile(vt.pkgDir, vt.rel, vt.files.get(vt.rel)) : fs.readFileSync(abs(r), 'utf8');
+    cache.set(r, txt);
+    return txt;
+  };
+  const isFile = r => {
+    const vt = vendorTarget(r);
+    if (vt) {
+      if (!vt.files.has(vt.rel)) return false;
+      try { resolveSafeFileInRoot(vt.pkgDir, vt.rel); return true; } catch { return false; }
+    }
+    try { return fs.statSync(abs(r)).isFile(); } catch { return false; }
+  };
   const json = r => JSON.parse(read(r));
   const need = r => {
+    const vt = vendorTarget(r);
+    if (vt) {
+      if (!vt.files.has(vt.rel)) throw new CliError('contract.vendor-mismatch', `数据源 ${r} 不在可信锁清单中`, '核对 cases/vendor/lock.json');
+      read(r);
+      return;
+    }
     if (!fs.existsSync(abs(r))) throw missing(`缺少数据源 ${r}`, `这份索引从风格库快照与案例目录生成：确认在完整检出的仓库根目录运行，且挂载源（--vendor-root / ${VENDOR_ENV} 或仓内 cases/vendor）与 cases/catalog.json 完整`);
   };
   return { abs, read, isFile, json, need };
 }
 
-// 执行面检测：顺着引用读页面用到的脚本
+// 执行面检测：顺着引用读页面用到的脚本（仅追踪同一 libRoot 内且在可信锁清单里的文件）
 const PATTERNS = [
   ['three.js', /from\s*['"]three['"]|\/node_modules\/three\/|three\.module\.js|\/core\/three\/|THREE\.WebGLRenderer/],
   ['WebGL', /getContext\(\s*['"](webgl2?|experimental-webgl)['"]/],
@@ -62,20 +87,22 @@ const PATTERNS = [
 ];
 function surfaces(entry, libRoot, io) {
   const seen = new Set(), found = new Set(), queue = [entry];
+  const prefix = `${libRoot}/`;
   while (queue.length) {
     const f = queue.shift();
-    if (seen.has(f) || !io.isFile(f)) continue;
+    if (!f.startsWith(prefix) || seen.has(f) || !io.isFile(f)) continue;
     seen.add(f);
     const src = io.read(f);
     for (const [name, re] of PATTERNS) if (re.test(src)) found.add(name);
     const refs = [...src.matchAll(/<script[^>]*\ssrc=["']([^"']+)["']/g), ...src.matchAll(/['"]((?:\.{1,2})?\/[^'"\s]+\.m?js)['"]/g)].map(m => m[1]);
     for (const r of refs) {
       if (/^https?:/.test(r)) continue;
-      queue.push(posix(path.normalize(r.startsWith('/') ? path.join(libRoot, r) : path.join(path.dirname(f), r))));
+      const next = posix(path.posix.normalize(r.startsWith('/') ? `${libRoot}${r}` : path.posix.join(path.posix.dirname(f), r)));
+      if (next.startsWith(prefix)) queue.push(next);
     }
   }
   if (found.has('three.js')) found.add('WebGL');
-  if (!found.size && io.isFile(posix(path.join(path.dirname(entry), 'tools/render.py')))) found.add('Python 合成');
+  if (!found.size && io.isFile(posix(path.posix.join(path.posix.dirname(entry), 'tools/render.py')))) found.add('Python 合成');
   const order = ['WebGL', 'three.js', 'Canvas2D', 'SVG', 'DOM/CSS', 'Python 合成'];
   const list = order.filter(k => found.has(k));
   const text = list.filter(k => k !== 'three.js').map(k => (k === 'WebGL' && found.has('three.js') ? 'WebGL（three.js）' : k)).join(' + ') || '未检出';
@@ -137,12 +164,12 @@ function section(md, n) {
 
 export function collect({ vendorRoot = null, env = process.env } = {}) {
   const lock = lockInfo({ vendorRoot, env });
-  const io = makeReader(lock.vendorDirs);
-  for (const r of ['cases/catalog.json', 'cases/references.json', `${SY_DIR}/comp/meta.js`, `${SY_DIR}/docs/STYLES.md`, `${LEMO_DIR}/styles`]) io.need(r);
+  const lemo = lock['lemo-opuscar'], sy = lock['sy-style-100'];
+  const io = makeReader(lock.vendorDirs, { lemo: lemo.files, sy: sy.files });
+  for (const r of ['cases/catalog.json', 'cases/references.json', `${SY_DIR}/comp/meta.js`, `${SY_DIR}/docs/STYLES.md`]) io.need(r);
   const problems = [];
   const catalog = io.json('cases/catalog.json'), refs = io.json('cases/references.json');
   const caseById = new Map(catalog.cases.map(c => [c.id, c]));
-  const lemo = lock['lemo-opuscar'], sy = lock['sy-style-100'];
   const inLock = (lib, rel, what) => { if (!lib.files.has(rel)) problems.push(`${what}：${rel} 不在 cases/vendor/lock.json 的文件清单里（快照与锁不一致）`); };
   const libs = [
     { id: 'lemo', name: 'lemo-opuscar', repository: lemo.repository, commit: lemo.commit, license: 'MIT', author: 'LemoLab', path: LEMO_DIR,
@@ -157,9 +184,13 @@ export function collect({ vendorRoot = null, env = process.env } = {}) {
 
   // —— Lemo 66 种 ——
   const exBySlug = new Map(refs.examples.filter(e => e.repository === 'lemo').map(e => [e.id, e]));
-  // 按库内编号排（L-01、L-02…），类别按第一次出现的顺序成节
-  const slugs = fs.readdirSync(io.abs(`${LEMO_DIR}/styles`)).filter(d => !d.startsWith('_') && io.isFile(`${LEMO_DIR}/styles/${d}/style.json`))
-    .map(d => [io.json(`${LEMO_DIR}/styles/${d}/style.json`).num, d]).sort((a, b) => String(a[0]).localeCompare(String(b[0])) || a[1].localeCompare(b[1])).map(x => x[1]);
+  // 仅从可信锁清单枚举风格目录，按库内编号排（L-01、L-02…），类别按第一次出现的顺序成节
+  const slugs = [...lemo.files.keys()]
+    .map(p => /^styles\/([^/_][^/]*)\/style\.json$/.exec(p)?.[1])
+    .filter(Boolean)
+    .map(d => [io.json(`${LEMO_DIR}/styles/${d}/style.json`).num, d])
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0])) || a[1].localeCompare(b[1]))
+    .map(x => x[1]);
   const styles = [];
   for (const slug of slugs) {
     const dir = `${LEMO_DIR}/styles/${slug}`, sj = io.json(`${dir}/style.json`), styleMd = `${dir}/STYLE.md`, demo = `${dir}/demo/index.html`;
@@ -178,7 +209,7 @@ export function collect({ vendorRoot = null, env = process.env } = {}) {
       }
     }
     const pit = section(md, 9).split('\n').filter(l => l.startsWith('- ')).map(l => l.slice(2).trim());
-    const selfContained = ours ? ours.selfContained : !surfacesUseCore(demo, io);
+    const selfContained = ours ? ours.selfContained : !surfacesUseCore(demo, lemo.files, io);
     styles.push({
       id: `lemo/${slug}`, code: `L-${sj.num}`, library: 'lemo', upstreamPath: `styles/${slug}`,
       name: { zh: sj.cn, en: sj.en }, category: { zh: sj.category_cn || '', en: sj.category_en || '' },
@@ -241,11 +272,13 @@ export function collect({ vendorRoot = null, env = process.env } = {}) {
   return { libs, styles, problems, counts: { lemo: lemoRows.length, sy: styles.length - lemoRows.length, made: madeCases.size }, vendor: { source: lock.vendor.source, external: lock.vendor.isExternal } };
 }
 
-function surfacesUseCore(demo, io) {
-  // 没有本机案例时（现在没有这种情况）退回看上游示例页本身
+function surfacesUseCore(demo, lemoFiles, io) {
+  // 没有本机案例时（现在没有这种情况）退回看上游示例页本身（仅限可信锁清单内的同目录文件）
   if (!io.isFile(demo)) return false;
-  const dir = path.dirname(demo);
-  return fs.readdirSync(io.abs(dir)).filter(f => /\.(html|js|mjs)$/.test(f)).some(f => CORE_ABS.test(io.read(`${dir}/${f}`)));
+  const relDir = `${path.posix.dirname(demo.slice(LEMO_DIR.length + 1))}/`;
+  return [...lemoFiles.keys()]
+    .filter(p => p.startsWith(relDir) && !p.slice(relDir.length).includes('/') && /\.(html|js|mjs)$/.test(p))
+    .some(p => CORE_ABS.test(io.read(`${LEMO_DIR}/${p}`)));
 }
 
 // ———————————————————————————— 写表 ————————————————————————————

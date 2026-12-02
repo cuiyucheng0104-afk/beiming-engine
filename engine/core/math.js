@@ -6,13 +6,13 @@
 //
 // 来源：clamp、lerp、seg、ss、ei、eo、eio 与 monotone（Fritsch–Carlson 单调样条）改写自 LemoLab 的 lemo-opuscar
 // （cases/vendor/lemo-opuscar/core/lib.js，固定提交 bebbbe1），按其 MIT 许可使用并保留版权声明，许可全文见
-// LICENSES/third-party/LemoLab-MIT.txt；mulberry 为公开的 mulberry32 算法；hashi 的乘法与移位常数是公开流传的整数哈希写法
+// docs/rights/third-party-notices/LemoLab-MIT.txt；mulberry 为公开的 mulberry32 算法；hashi 的乘法与移位常数是公开流传的整数哈希写法
 // （同库 styles/hd-2d/demo/px.js 的 h2 用的是同一组）；其余部分为北冥引擎原创。
 // @provenance lemo-opuscar@bebbbe1:core/lib.js
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
 // SPDX-FileCopyrightText: 2026 LemoLab
-// LemoLab 部分的许可原文（作品站按文件分发这些模块，许可声明随文件走；与 LICENSES/third-party/LemoLab-MIT.txt 相同）：
+// LemoLab 部分的许可原文（作品站按文件分发这些模块，许可声明随文件走；与 docs/rights/third-party-notices/LemoLab-MIT.txt 相同）：
 //   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
 //   documentation files (the "Software"), to deal in the Software without restriction, including without limitation
 //   the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and

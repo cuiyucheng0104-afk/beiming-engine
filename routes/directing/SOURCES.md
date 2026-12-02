@@ -11,16 +11,16 @@
 4. **画面**：没有嵌入第三方示例影片或剧照。风格库甲的示例影片与剧照是 CC BY 4.0，日后引用要署名 LemoLab、附该仓库链接与许可链接，并注明改动（`$甲/README.md:387`）。
 5. **命名**：第三方风格库名、作者名只出现在各文件的「出处与许可」段落和本文；正文用 `$甲`、`$乙`。对外名称遵守 `AGENTS.md:3`：北冥风格路线 · WebGL 三渲二、北冥原生路线 · BNE、北冥代码动画风格 · 86 式；`raea` 是上游项目名（内部目录沿用），`cases/vendor` 是第三方快照目录，都只用于定位文件。作品站生成器把这些名字与第三方库名列为页面禁用词（`tools/build-showcase.py:88`）。入库前用 `python3 tools/check_directing_docs.py <规范目录>`（随本规范提交，见 [README](README.md)）检查命名与路径。
 6. **快照只读**：不就地修改 `cases/vendor/`；不删改 `LICENSE`、`LICENSES/` 与 vendor 目录内的许可文件和署名（`AGENTS.md:51,56`；`THIRD-PARTY.md:32-38`）。
-7. **随仓库分发**：本规范包含对 MIT 文档的改编。随本仓库分发时，`LICENSES/third-party/LemoLab-MIT.txt` 与 `cases/vendor/lemo-opuscar/LICENSE` 已在仓库里；把本规范单独拿出去发布时，必须附上该 MIT 许可全文和 LemoLab 的版权行。
+7. **随仓库分发**：本规范包含对 MIT 文档的改编。随本仓库分发时，`docs/rights/third-party-notices/LemoLab-MIT.txt` 与 `cases/vendor/lemo-opuscar/LICENSE` 已在仓库里；把本规范单独拿出去发布时，必须附上该 MIT 许可全文和 LemoLab 的版权行。
 
 ## 1. 第三方来源一览
 
 | 缩写 | 位置 | 上游与固定提交 | 许可 | 许可文件 | 义务 |
 |---|---|---|---|---|---|
-| `$甲` 风格库甲 | `cases/vendor/lemo-opuscar` | lemomo-ai/lemo-opuscar `bebbbe1aa92a3cb4bb6f83500e61b23a17d1aa00` | 代码与文档 MIT，Copyright (c) 2026 LemoLab；示例影片与剧照 CC BY 4.0；示例里的第三方素材各自保留许可；三条配音轨不在 CC BY 4.0 范围内（`$甲/README.md:382-392`） | `cases/vendor/lemo-opuscar/LICENSE`；`LICENSES/third-party/LemoLab-MIT.txt` | 保留许可与署名；改编文档、移植代码都保留派生说明；引用示例画面署名 LemoLab、附仓库链接与许可链接并注明改动；用户用它做的片子不带库方署名与水印（`$甲/AGENTS.md:16`） |
+| `$甲` 风格库甲 | `cases/vendor/lemo-opuscar` | lemomo-ai/lemo-opuscar `bebbbe1aa92a3cb4bb6f83500e61b23a17d1aa00` | 代码与文档 MIT，Copyright (c) 2026 LemoLab；示例影片与剧照 CC BY 4.0；示例里的第三方素材各自保留许可；三条配音轨不在 CC BY 4.0 范围内（`$甲/README.md:382-392`） | `cases/vendor/lemo-opuscar/LICENSE`；`docs/rights/third-party-notices/LemoLab-MIT.txt` | 保留许可与署名；改编文档、移植代码都保留派生说明；引用示例画面署名 LemoLab、附仓库链接与许可链接并注明改动；用户用它做的片子不带库方署名与水印（`$甲/AGENTS.md:16`） |
 | `$甲-v2` 风格库甲（2.0+ 考察参考，不入快照） | 不入仓（仅离线考察） | lemomo-ai/lemo-opuscar `439b98af08b04400f8fd8a8dd19cd773c0c96532` | 混合许可（版权人 SecondFirst Pty Ltd, trading as LemoLab；其中 `crayon-world` 贡献作者 `2nd1st`）：文档与提示词 CC BY-NC 4.0、代码 MIT、示例影片与静帧 CC BY 4.0 | 见上游该提交 `LICENSE` 与 `REUSE.toml` | 因上游文档转为 CC BY-NC 4.0，不复制、不翻译、不引入其文档原文、提示词、源码、字体或任何素材；仅独立撰写北冥原生工艺方法论（`craft/styles/`）并如实登记考察参考 |
-| `$乙` 风格库乙 | `cases/vendor/sy-style-100` | xiaoxiong20xx-code/sy-style-100 `e41dee31a5c05dffa12b2f241378e648d2a22df6` | MIT，Copyright (c) 2026 肖雄 XIAOXIONG | `cases/vendor/sy-style-100/LICENSE`（`vol2/LICENSE` 相同）；`LICENSES/third-party/XIAOXIONG-MIT.txt` | 保留版权与许可声明；作者另外请求转载或二次分发时保留作者署名（`$乙/README.md:23`）；示例画面里带作者署名，`make.js brand` 命令可替换，但不覆盖 `industry/` 下的 6 个文件 |
-| three.js | `node_modules/three`（不进 git） | 0.170.0（`package.json:26`；`package-lock.json:28-32`） | MIT | `LICENSES/third-party/three-MIT.txt`；`THIRD-PARTY.md:21` | 保留声明 |
+| `$乙` 风格库乙 | `cases/vendor/sy-style-100` | xiaoxiong20xx-code/sy-style-100 `e41dee31a5c05dffa12b2f241378e648d2a22df6` | MIT，Copyright (c) 2026 肖雄 XIAOXIONG | `cases/vendor/sy-style-100/LICENSE`（`vol2/LICENSE` 相同）；`docs/rights/third-party-notices/XIAOXIONG-MIT.txt` | 保留版权与许可声明；作者另外请求转载或二次分发时保留作者署名（`$乙/README.md:23`）；示例画面里带作者署名，`make.js brand` 命令可替换，但不覆盖 `industry/` 下的 6 个文件 |
+| three.js | `node_modules/three`（不进 git） | 0.170.0（`package.json:26`；`package-lock.json:28-32`） | MIT | `docs/rights/third-party-notices/three-MIT.txt`；`THIRD-PARTY.md:21` | 保留声明 |
 | playwright-core | `node_modules` | 1.63.0（`package-lock.json:16-20`） | Apache-2.0 | 随包 | 渲染脚本驱动无头浏览器用 |
 | 原生运行时 | 不在仓库 | 固定版本 `0.1.4`（`engine/render/native.mjs:46`、`engine/native/runtime.lock.json`），源码快照见 `docs/raea/architecture.md` | FSL-1.1-ALv2（`THIRD-PARTY.md:11`） | — | 不在本仓库分发，单独取得；**含 Competing Use 限制**（不得用于与许可方竞争的用途），两年后转为 Apache-2.0；B 路线做商用交付前先核对条款 |
 | 字体（A 路线） | `fonts/` | Barlow、Noto Sans SC、Ma Shan Zheng 的子集（`src/hud.js:32-42`） | SIL OFL 1.1 | `fonts/LICENSE.md`（含 OFL 1.1 全文与各字体版权行） | 按用字子集化、本地托管；不单独出售字体 |

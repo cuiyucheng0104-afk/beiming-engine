@@ -1,4 +1,4 @@
-// 外部源码包挂载（BEIMING_VENDOR_ROOT / --vendor-root）与许可收口（LICENSES/）专项自动化测试。
+// 外部源码包挂载（BEIMING_VENDOR_ROOT / --vendor-root）、安全边界负对照与 REUSE 3.3 许可收口专项自动化测试。
 // 全程使用临时外部目录与符号链接隔离测试，绝不改动仓内 cases/vendor/ 已有快照。
 // 运行：node --test tests/c-style/vendor-mount.test.mjs
 // SPDX-License-Identifier: MIT
@@ -10,7 +10,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { resolveVendorRoot, readVendorLock, resolveVendorPackage, verifyVendorPackage } from '../../tools/lib/vendor.mjs';
+import {
+  resolveVendorRoot, readVendorLock, resolveVendorPackage, verifyVendorPackage,
+  parseLockFile, copyLockedFiles, manifestOfFiles,
+} from '../../tools/lib/vendor.mjs';
+import { checkRestoredImports } from '../../tools/c-runtime.mjs';
 import { reuseReport } from '../../tools/compliance/lib/reuse.mjs';
 import { resolvePython } from '../../tools/env/py.mjs';
 
@@ -78,7 +82,6 @@ test('缺目录与缺包报错：挂载根目录不存在、缺少子包均退�
     assert.equal(e.error.code, 'env.vendor-missing');
   }
 
-  // 根目录存在但缺 lemo-opuscar / sy-style-100 子包
   const emptyMount = makeExternalVendorMount({ withLemo: false, withSy: false, withLock: false });
   try {
     const rLemo = runNode(C_RUNTIME, ['setup', '--dry-run', '--vendor-root', emptyMount, '--json']);
@@ -95,11 +98,131 @@ test('缺目录与缺包报错：挂载根目录不存在、缺少子包均退�
   }
 });
 
-test('外部挂载锁文件提交不一致或文件损坏时退出码 4（contract.*）', () => {
-  const badLockMount = makeExternalVendorMount({ withLemo: true, withSy: true, withLock: true });
-  const tamperedMount = mkTmp('bm-tampered-sy-');
+test('负对照（阻断 #3 + 加固 #1）：缺仓内可信锁退出 3（绝不回落信任外部锁）；坏锁结构、../ 路径穿越与越界符号链接均拒收（退出 4）', () => {
+  // 1) 仓内缺少 cases/vendor/lock.json 时，即使外部挂载自带完整 lock.json 也必须报 env.vendor-lock-missing（exit 3）
+  const fakeRepo = mkTmp('bm-no-repolock-');
+  const extMount = makeExternalVendorMount({ withLemo: true, withSy: true, withLock: true });
   try {
-    // 1) 外部 lock.json 提交号与仓内锁不一致
+    assert.throws(
+      () => readVendorLock({ vendorRoot: extMount, root: fakeRepo }),
+      e => e.code === 'env.vendor-lock-missing' && e.exitCode === 3,
+    );
+  } finally {
+    fs.rmSync(fakeRepo, { recursive: true, force: true });
+    fs.rmSync(extMount, { recursive: true, force: true });
+  }
+
+  // 2) 坏锁结构：repositories 含 null、../ 路径穿越、反斜杠、空字节、非 64 位 sha256 均报 contract.vendor-lock-mismatch（exit 4）
+  const lockDir = mkTmp('bm-bad-lock-');
+  try {
+    const validCommit = 'a'.repeat(40);
+    const validSha = 'b'.repeat(64);
+    const badPayloads = [
+      { repositories: [null] },
+      { repositories: [{ name: 'lemo-opuscar', commit: validCommit, path: 'vendor/lemo-opuscar', files: [{ path: '../escape.txt', size: 1, sha256: validSha }] }] },
+      { repositories: [{ name: 'lemo-opuscar', commit: validCommit, path: 'vendor/lemo-opuscar', files: [{ path: 'a\\b.txt', size: 1, sha256: validSha }] }] },
+      { repositories: [{ name: 'lemo-opuscar', commit: validCommit, path: 'vendor/lemo-opuscar', files: [{ path: '/etc/passwd', size: 1, sha256: validSha }] }] },
+      { repositories: [{ name: 'lemo-opuscar', commit: validCommit, path: 'vendor/lemo-opuscar', files: [{ path: 'ok.txt', size: 1, sha256: 'not-a-sha' }] }] },
+    ];
+    for (const [idx, payload] of badPayloads.entries()) {
+      const f = path.join(lockDir, `bad-${idx}.json`);
+      fs.writeFileSync(f, JSON.stringify(payload));
+      assert.throws(() => parseLockFile(f), e => e.code === 'contract.vendor-lock-mismatch' && e.exitCode === 4, `bad-${idx}`);
+    }
+
+    // 3) copyLockedFiles 拒绝 ../ 路径穿越写入暂存目录外，且拒绝包内指向包外的符号链接
+    const src = path.join(lockDir, 'src'), dst = path.join(lockDir, 'dst'), secret = path.join(lockDir, 'outside.txt');
+    fs.mkdirSync(src, { recursive: true });
+    fs.writeFileSync(secret, 'secret-data');
+    fs.symlinkSync(secret, path.join(src, 'evil.txt'));
+    const evilSha = '8d49392784874b445303f2730b7a41f14e4d6c53ef59f47b74f6308f60a53864';
+    const badSym = verifyVendorPackage(src, { files: [{ path: 'evil.txt', size: 11, sha256: evilSha }] });
+    assert.equal(badSym.length, 1);
+    assert.match(badSym[0].problem, /符号链接/);
+    assert.throws(
+      () => copyLockedFiles(src, dst, [{ path: '../pwned.txt', size: 11, sha256: evilSha }]),
+      e => e.exitCode === 4,
+    );
+    assert.equal(fs.existsSync(path.join(lockDir, 'pwned.txt')), false);
+    assert.throws(
+      () => copyLockedFiles(src, dst, [{ path: 'evil.txt', size: 11, sha256: evilSha }]),
+      e => e.code === 'contract.vendor-mismatch' && e.exitCode === 4,
+    );
+  } finally {
+    fs.rmSync(lockDir, { recursive: true, force: true });
+  }
+});
+
+test('负对照（阻断 #1、#2、#4 + 加固 #2、#3）：锁外 SY HTML 入口被拒、--out 重叠挂载源被拒、等长篡改被拒、c-styles 篡改被拒、build 外部静态 import 被拒', () => {
+  const work = mkTmp('bm-sec-neg-');
+  const syOut = path.join(ROOT, 'out', 'runtime', `test-sec-sy-${process.pid}`);
+  const outSymlink = path.join(ROOT, 'out', 'runtime', `test-overlap-link-${process.pid}`);
+  try {
+    // 拷贝一份独立 sy-style-100 到外部临时目录做负对照实验（绝不碰仓内 cases/vendor）
+    const extSyMount = path.join(work, 'ext-sy');
+    fs.mkdirSync(extSyMount, { recursive: true });
+    fs.cpSync(path.join(ROOT, 'cases/vendor/sy-style-100'), path.join(extSyMount, 'sy-style-100'), { recursive: true });
+    fs.symlinkSync(path.join(ROOT, 'cases/vendor/lemo-opuscar'), path.join(extSyMount, 'lemo-opuscar'), IS_WIN ? 'junction' : 'dir');
+
+    // 1) 阻断 #1：往挂载包注入锁外风格入口 styles/99-injected/index.html，c-runtime sy 必须拒收（退出码 2）
+    const injectedDir = path.join(extSyMount, 'sy-style-100', 'styles', '99-injected');
+    fs.mkdirSync(injectedDir, { recursive: true });
+    fs.writeFileSync(path.join(injectedDir, 'index.html'), '<html><body>injected</body></html>');
+    const rInject = runNode(C_RUNTIME, ['sy', '99-injected', '--out', syOut, '--vendor-root', extSyMount, '--json']);
+    assert.equal(rInject.status, 2, rInject.stderr);
+    assert.match(parseEnv(rInject).error.message, /可信锁/);
+    fs.rmSync(injectedDir, { recursive: true, force: true });
+
+    // 2) 阻断 #4：仓库内符号链接指向外部挂载源的 styles/，作为 --out 传给 c-runtime sy 必须拒绝且不得覆写挂载源文件
+    fs.mkdirSync(path.dirname(outSymlink), { recursive: true });
+    fs.symlinkSync(path.join(extSyMount, 'sy-style-100', 'styles'), outSymlink, IS_WIN ? 'junction' : 'dir');
+    const origHtml = fs.readFileSync(path.join(extSyMount, 'sy-style-100', 'styles', '18-ink', 'index.html'), 'utf8');
+    const rOverlap = runNode(C_RUNTIME, ['sy', '18-ink', '--out', outSymlink, '--vendor-root', extSyMount, '--json']);
+    assert.equal(rOverlap.status, 2, rOverlap.stderr);
+    assert.match(parseEnv(rOverlap).error.message, /重叠/);
+    assert.equal(fs.readFileSync(path.join(extSyMount, 'sy-style-100', 'styles', '18-ink', 'index.html'), 'utf8'), origHtml, '挂载源不得被覆盖');
+
+    // 3) 加固 #3：先正常暂存生成一次，然后对不可变暂存副本里的文件做「等长篡改」，二次调用必须检出 SHA256 不符（退出码 4）
+    const rOk = runNode(C_RUNTIME, ['sy', '18-ink', '--out', syOut, '--vendor-root', extSyMount, '--json']);
+    assert.equal(rOk.status, 0, rOk.stderr);
+    const stagedRel = parseEnv(rOk).data.vendor.stagedDir;
+    const stagedReadme = path.join(ROOT, stagedRel, 'README.md');
+    const raw = fs.readFileSync(stagedReadme);
+    const mutated = Buffer.from(raw);
+    mutated[0] = mutated[0] === 0x23 ? 0x21 : 0x23;   // 严格等长 1 字节翻转
+    fs.writeFileSync(stagedReadme, mutated);
+    const rEqualLenTamper = runNode(C_RUNTIME, ['sy', '18-ink', '--out', syOut, '--vendor-root', extSyMount, '--json']);
+    assert.equal(rEqualLenTamper.status, 4, rEqualLenTamper.stderr);
+    assert.match(parseEnv(rEqualLenTamper).error.message, /校验失败/);
+
+    // 4) 加固 #2：等长篡改外部挂载源里的 comp/meta.js，tools/c-styles.mjs 必须报 SHA256 不一致（退出码 4）
+    const metaFile = path.join(extSyMount, 'sy-style-100', 'comp', 'meta.js');
+    const metaRaw = fs.readFileSync(metaFile);
+    const metaMut = Buffer.from(metaRaw);
+    metaMut[0] = metaMut[0] === 0x2f ? 0x20 : 0x2f;
+    fs.writeFileSync(metaFile, metaMut);
+    const rStyleTamper = runNode(C_STYLES, ['--check', '--vendor-root', extSyMount, '--json']);
+    assert.equal(rStyleTamper.status, 4, rStyleTamper.stderr);
+    assert.equal(parseEnv(rStyleTamper).error.code, 'contract.vendor-mismatch');
+
+    // 5) 阻断 #2：checkRestoredImports 拦住还原目录中指向隔离运行时之外的静态 import
+    const fakeCase = path.join(work, 'case'), fakeRt = path.join(work, 'rt');
+    fs.mkdirSync(path.join(fakeCase, 'tools'), { recursive: true });
+    fs.mkdirSync(fakeRt, { recursive: true });
+    fs.writeFileSync(path.join(fakeCase, 'tools', 'framescan.mjs'), `import { x } from '${path.join(work, 'unverified-mount', 'core', 'lib.js').replace(/\\/g, '/')}';\n`);
+    const badImp = checkRestoredImports(fakeCase, fakeRt);
+    assert.equal(badImp.length, 1);
+    assert.equal(badImp[0].file, 'tools/framescan.mjs');
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+    fs.rmSync(syOut, { recursive: true, force: true });
+    fs.rmSync(outSymlink, { recursive: true, force: true });
+  }
+});
+
+test('外部挂载锁文件提交不一致时退出码 4（contract.vendor-lock-mismatch）', () => {
+  const badLockMount = makeExternalVendorMount({ withLemo: true, withSy: true, withLock: true });
+  try {
     const lockPath = path.join(badLockMount, 'lock.json');
     const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
     lock.repositories[0].commit = '0000000000000000000000000000000000000000';
@@ -107,21 +230,8 @@ test('外部挂载锁文件提交不一致或文件损坏时退出码 4（contra
     const r1 = runNode(C_RUNTIME, ['setup', '--dry-run', '--vendor-root', badLockMount, '--json']);
     assert.equal(r1.status, 4);
     assert.equal(parseEnv(r1).error.code, 'contract.vendor-lock-mismatch');
-
-    // 2) 外部 sy-style-100 文件被篡改：c-runtime sy 暂存校验拒绝（退出码 4）
-    const syOut = path.join(ROOT, 'out', 'runtime', `test-tampered-${process.pid}`);
-    try {
-      fs.cpSync(path.join(ROOT, 'cases/vendor/sy-style-100'), path.join(tamperedMount, 'sy-style-100'), { recursive: true });
-      fs.appendFileSync(path.join(tamperedMount, 'sy-style-100', 'README.md'), '\ntampered\n');
-      const r2 = runNode(C_RUNTIME, ['sy', '18-ink', '--out', syOut, '--vendor-root', tamperedMount, '--json']);
-      assert.equal(r2.status, 4, r2.stderr);
-      assert.match(parseEnv(r2).error.code, /^contract\./);
-    } finally {
-      fs.rmSync(syOut, { recursive: true, force: true });
-    }
   } finally {
     fs.rmSync(badLockMount, { recursive: true, force: true });
-    fs.rmSync(tamperedMount, { recursive: true, force: true });
   }
 });
 
@@ -159,7 +269,8 @@ test('外部挂载链路：c-styles 与 c-runtime 跑通全部 86 式索引及�
     assert.deepEqual(verifyVendorPackage(lemoPkg.dir, lemo, { hash: false }), []);
     assert.deepEqual(verifyVendorPackage(syPkg.dir, sy, { hash: false }), []);
 
-    // 3) 通过外部挂载目录跑通全部 20 式 SY 适配页生成，确认原子暂存到仓库内 _vendor 且无越根路径
+    // 3) 通过外部挂载目录跑通全部 20 式 SY 适配页生成，确认按清单摘要原子暂存至仓库内不可变副本
+    const syDigest16 = manifestOfFiles(sy.files).slice(0, 16);
     for (const s of syRender) {
       const slug = s.id.replace(/^sy\//, '');
       const rSy = runNode(C_RUNTIME, ['sy', slug, '--out', syOut, '--vendor-root', mount, '--json']);
@@ -169,10 +280,10 @@ test('外部挂载链路：c-styles 与 c-runtime 跑通全部 86 式索引及�
       assert.equal(env.data.vendor.external, true);
       assert.equal(env.data.vendor.staged, true);
       const html = fs.readFileSync(path.join(syOut, slug, 'index.html'), 'utf8');
-      assert.ok(html.includes(`<base href="/out/runtime/test-ext-sy-${process.pid}/_vendor/sy-style-100/styles/${slug}/">`), s.id);
+      assert.ok(html.includes(`<base href="/out/runtime/test-ext-sy-${process.pid}/_vendor/sy-${syDigest16}/styles/${slug}/">`), s.id);
     }
 
-    // 4) 若当前环境具备带 numpy/scipy/soundfile 的 Python，进一步验证 c-runtime setup --dry-run 命中外部挂载
+    // 4) 若当前环境具备带 numpy/scipy/soundfile 的 Python，验证 c-runtime setup --dry-run 命中外部挂载
     const py = await resolvePython({ env: process.env });
     const pyReady = py.ok && spawnSync(py.cmd, [...py.args, '-c', 'import numpy, scipy, soundfile'], { stdio: 'ignore' }).status === 0;
     if (pyReady) {
@@ -193,13 +304,17 @@ test('外部挂载链路：c-styles 与 c-runtime 跑通全部 86 式索引及�
   }
 });
 
-test('许可文件收口校验：cases/licenses 已迁入根 LICENSES/（OFL 去重、第三方带署名原文保留且 REUSE 合规）', () => {
+test('许可文件收口与 REUSE 3.3 合规校验：LICENSES/ 无子目录，第三方带署名原文在 docs/rights/third-party-notices/', () => {
   assert.equal(fs.existsSync(path.join(ROOT, 'cases/licenses')), false, 'cases/licenses 应已收口移除');
+  assert.equal(fs.existsSync(path.join(ROOT, 'LICENSES/third-party')), false, 'LICENSES/ 下不得存在子目录（REUSE 3.3）');
+  const licEntries = fs.readdirSync(path.join(ROOT, 'LICENSES'), { withFileTypes: true }).filter(e => !e.name.startsWith('.'));
+  assert.ok(licEntries.every(e => e.isFile() && /\.(txt|md)$/i.test(e.name)), 'LICENSES/ 仅允许顶层 SPDX/LicenseRef 文件');
   assert.ok(fs.existsSync(path.join(ROOT, 'LICENSES/OFL-1.1.txt')), '根 LICENSES/OFL-1.1.txt 应保留');
+
   const expectedNotices = [
-    ['LICENSES/third-party/LemoLab-MIT.txt', /Copyright \(c\) 2026 LemoLab/],
-    ['LICENSES/third-party/XIAOXIONG-MIT.txt', /Copyright \(c\) 2026 肖雄 XIAOXIONG/],
-    ['LICENSES/third-party/three-MIT.txt', /Copyright © 2010-2024 three\.js authors/],
+    ['docs/rights/third-party-notices/LemoLab-MIT.txt', /Copyright \(c\) 2026 LemoLab/],
+    ['docs/rights/third-party-notices/XIAOXIONG-MIT.txt', /Copyright \(c\) 2026 肖雄 XIAOXIONG/],
+    ['docs/rights/third-party-notices/three-MIT.txt', /Copyright © 2010-2024 three\.js authors/],
   ];
   for (const [rel, re] of expectedNotices) {
     const abs = path.join(ROOT, rel);
@@ -211,10 +326,7 @@ test('许可文件收口校验：cases/licenses 已迁入根 LICENSES/（OFL 去
   const reuse = fs.readFileSync(path.join(ROOT, 'REUSE.toml'), 'utf8');
   for (const [rel] of expectedNotices) assert.ok(reuse.includes(rel), `REUSE.toml 应标注 ${rel}`);
 
-  // 确认 REUSE 离线复核在真实仓库里对 LICENSES/third-party/ 0 错误
   const tracked = spawnSync('git', ['ls-files', '-z'], { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 << 20 }).stdout.split('\0').filter(Boolean);
-  const licTracked = tracked.filter(f => f.startsWith('LICENSES/') || f === 'REUSE.toml');
-  assert.ok(licTracked.includes('LICENSES/third-party/LemoLab-MIT.txt'));
   const rep = reuseReport({
     root: ROOT,
     files: tracked,
@@ -223,6 +335,6 @@ test('许可文件收口校验：cases/licenses 已迁入根 LICENSES/（OFL 去
       try { return { text: fs.readFileSync(p, 'utf8') }; } catch { return { text: null }; }
     },
   });
-  const licProblems = rep.problems.filter(p => p.file.startsWith('LICENSES/'));
+  const licProblems = rep.problems.filter(p => p.file.startsWith('LICENSES/') || p.file.startsWith('docs/rights/third-party-notices/'));
   assert.deepEqual(licProblems, []);
 });

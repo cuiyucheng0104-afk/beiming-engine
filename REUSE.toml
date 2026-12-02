@@ -72,21 +72,21 @@ precedence = "closest"
 SPDX-FileCopyrightText = ["2026 北冥引擎 Beiming Engine", "各工程原权利人（见 cases/NOTICES.md 与 docs/rights/register.md）"]
 SPDX-License-Identifier = "LicenseRef-Casebook-Archive"
 
-# 仓库统一收口的第三方带署名许可原文（原 cases/licenses/ 已并入根目录 LICENSES/）
+# 仓库统一收口的第三方带署名许可原文（原 cases/licenses/ 已并入根目录 LICENSES/ 与 docs/rights/third-party-notices/）
 [[annotations]]
-path = "LICENSES/third-party/LemoLab-MIT.txt"
+path = "docs/rights/third-party-notices/LemoLab-MIT.txt"
 precedence = "closest"
 SPDX-FileCopyrightText = "2026 LemoLab"
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]
-path = "LICENSES/third-party/XIAOXIONG-MIT.txt"
+path = "docs/rights/third-party-notices/XIAOXIONG-MIT.txt"
 precedence = "closest"
 SPDX-FileCopyrightText = "2026 肖雄 XIAOXIONG"
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]
-path = "LICENSES/third-party/three-MIT.txt"
+path = "docs/rights/third-party-notices/three-MIT.txt"
 precedence = "closest"
 SPDX-FileCopyrightText = "2010-2024 three.js authors"
 SPDX-License-Identifier = "MIT"

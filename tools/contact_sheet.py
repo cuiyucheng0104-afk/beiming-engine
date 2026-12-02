@@ -18,7 +18,7 @@
 """
 # 来源：旧用法（out.jpg a.jpg b.jpg …）的命令行参数解析方式（--cols、--w 与默认值 4、480）与格子排法改写自 LemoLab 的
 # lemo-opuscar（cases/vendor/lemo-opuscar/core/render/sheet.py，固定提交 bebbbe1），按其 MIT 许可使用；清单用法、字体挑选、
-# 时间码与切点标注为本仓库新写。许可全文见 LICENSES/third-party/LemoLab-MIT.txt。
+# 时间码与切点标注为本仓库新写。许可全文见 docs/rights/third-party-notices/LemoLab-MIT.txt。
 # @provenance lemo-opuscar@bebbbe1:core/render/sheet.py
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 LemoLab（旧用法的参数与排法）；2026 北冥引擎 Beiming Engine（其余部分）

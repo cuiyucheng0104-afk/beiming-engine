@@ -358,6 +358,6 @@ ffmpeg -hide_banner -nostats -i <成片>.mp4 -an -vf "scale=240:-2,gblur=sigma=2
 ## 6. 出处与许可
 
 - 本文十步的前五步（接需求、找对标、故事成形、写阐述、证明画风），以及步骤 2、3、5、6、8、10 的判定条目，改编自 `$甲/DIRECTOR.md`（MIT）第 1–8、10–13 节；能力边界速查、步骤 7.5 动态预演、镜头间连续性、代理审片与人工观看的划分、按规模选路径是本规范新增。本仓库 75 份自有阐述（`cases/source/*/TREATMENT.md`）与发布会、PPT 片工程文档用来补证据和反例；其中 66 个 `style-*` 案例本身是按 `$甲` 的方法、在它的固定提交运行时上做的（`THIRD-PARTY.md:10`）。全部为转述，没有复制原文。
-- `$甲` = `cases/vendor/lemo-opuscar`（风格库甲，MIT，LemoLab，固定提交 `bebbbe1a`）。本文改编或转述了它的 `DIRECTOR.md` 第 1–8、10–13 节，`TECHNIQUE.md` 第 3、8 节，`MY-STYLES.md` 第 2–4 节，`AGENTS.md:16,34`，`core/README.md:44` 的读字检查规则，`styles/silent-film/DEMO.md:26` 的一条制作记录，`styles/shadow-puppet/STYLE.md:87-91` 的原生手段名，以及 `styles/swiss-motion/STYLE.md` 的设计系统写法（经 `style-16` 间接引用）。随仓库分发时保留 `LICENSES/third-party/LemoLab-MIT.txt`；单独发布本文须附该许可全文。
+- `$甲` = `cases/vendor/lemo-opuscar`（风格库甲，MIT，LemoLab，固定提交 `bebbbe1a`）。本文改编或转述了它的 `DIRECTOR.md` 第 1–8、10–13 节，`TECHNIQUE.md` 第 3、8 节，`MY-STYLES.md` 第 2–4 节，`AGENTS.md:16,34`，`core/README.md:44` 的读字检查规则，`styles/silent-film/DEMO.md:26` 的一条制作记录，`styles/shadow-puppet/STYLE.md:87-91` 的原生手段名，以及 `styles/swiss-motion/STYLE.md` 的设计系统写法（经 `style-16` 间接引用）。随仓库分发时保留 `docs/rights/third-party-notices/LemoLab-MIT.txt`；单独发布本文须附该许可全文。
 - `$乙` = `cases/vendor/sy-style-100`（风格库乙，MIT，肖雄 XIAOXIONG，固定提交 `e41dee31`）。本文转述了 `styles/SKILL.md:73-82` 的 10 秒片节奏模板，以及 `industry/README.md:3`"同一风格的几条片子镜头、动效、叙事各不相同"的做法。
 - 详细出处、许可与义务见 [SOURCES.md](SOURCES.md)。快照只读，许可证与署名不得删改（`AGENTS.md:51,56`；`THIRD-PARTY.md:32-38`）。

@@ -69,7 +69,7 @@ node tools/env/py.mjs tools/casebook.py restore style-62-archive-lighttable --pa
 - `catalog.json`：96 条记录、2554 个代码与文本文件位置（2243 个唯一源文件）、6656 个唯一二进制素材、97 个原始视频版本及还原映射，以及每个案例的技术状态、用户认可与权利。这些计数和独立影片数不是一回事。
 - `entries/`、`INDEX.md`、`index.html`：案例卡、目录与离线画廊，由 `casebook.py index` 从 catalog 生成，不要手改。
 - `references.json`：sy-style-100 的 100 个示例与 lemo-opuscar 66 种风格的固定版本源码链接，另有本机案例映射。
-- 许可文本已统一收口至仓库根目录 [`LICENSES/`](../LICENSES/)（字体的 `OFL-1.1.txt` 与 [`LICENSES/third-party/`](../LICENSES/third-party/) 下的 LemoLab、肖雄 XIAOXIONG、three.js MIT 声明）。
+- 许可文本已统一收口：SPDX 标准许可在仓库根目录 [`LICENSES/`](../LICENSES/)（如字体的 `OFL-1.1.txt`），第三方带原作者版权行的 MIT 声明在 [`docs/rights/third-party-notices/`](../docs/rights/third-party-notices/)（LemoLab、肖雄 XIAOXIONG、three.js）。
 - Release：输入素材、完整实验图、原始影片和压缩观看版；源码仓库不放视频缓存帧或虚拟环境。
 
 素材与代码精确去重，避免了约 **764 MB** 重复保存；另有 137 处与 lemo-opuscar 逐字一致的代码直接引用 vendor 快照。不同参数、不同剪辑和不同分辨率按版本保留，不误删成“重复作品”。归档排除了安装依赖、缓存帧、原始 LiDAR 下载分块和预演参考的原电影片段，不是整块磁盘镜像。

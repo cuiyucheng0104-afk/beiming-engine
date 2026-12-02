@@ -63,12 +63,14 @@ node tools/env/py.mjs tools/casebook.py check --vendor-root "<外部源码包目
 
 ### 锁文件校验与错误码
 
-- **可信锁优先**：默认以仓库内 `cases/vendor/lock.json` 为准逐文件校验挂载快照（存在、大小、SHA256）；仅在仓内锁文件缺失时回落读取 `<vendor-root>/lock.json`。若仓内与外部挂载目录同时存在 `lock.json`，工具会先核对两处锁定的提交完全一致。
-- **SY 外部挂载适配**：`engine/render` 静态服务禁止越出仓库根与符号链接逃逸；当 `c-runtime sy` 从仓库外部挂载目录读取 `sy-style-100` 时，会先按 `lock.json` 逐文件校验，再原子暂存到 `<out>/_vendor/sy-style-100` 供适配页通过 `<base href>` 加载，外部挂载源保持只读。
+- **可信锁锚定**：权威锁始终锚定仓库内 `cases/vendor/lock.json`，逐文件核对挂载快照的相对路径、禁止包内符号链接、文件大小与 SHA256；仓内锁文件缺失时直接报退出码 **3**，不回落信任外部挂载目录自带的 `lock.json`。若外部挂载目录同时存在 `lock.json`，工具会先核对其结构、提交与完整清单与仓内可信锁完全一致。
+- **SY 适配与隔离暂存**：`c-runtime sy` 仅从可信锁清单枚举允许的 SY 风格入口（拒绝锁外新增 HTML），始终按锁全量校验并按清单摘要原子发布不可变副本至 `<out>/_vendor/sy-<摘要>/` 后再生成适配页；同时解析输出目录真实祖先路径，拒绝任何与挂载源重叠的 `--out`。
+- **外部挂载还原隔离**：在外部挂载下使用 `casebook.py restore` 还原依赖 `@@LEMO_ROOT@@` 的案例时，必须先经 `c-runtime setup` 生成隔离运行时并通过 `--lemo` 传入（经锁清单逐文件校验），避免把未校验的外部挂载路径写入还原后的可执行脚本。
 - **退出码与错误码**：
+  - 退出码 **2**（`usage.*`）：`--out` 位于仓库根外、或真实路径与 `cases/` 及挂载源发生重叠。
   - 退出码 **3**（`env.vendor-missing`）：`--vendor-root` 或 `BEIMING_VENDOR_ROOT` 指向的目录不存在、不是目录，或缺少 `lemo-opuscar/`、`sy-style-100/` 子目录。
-  - 退出码 **3**（`env.vendor-lock-missing`）：仓内 `cases/vendor/lock.json` 与挂载目录 `lock.json` 均不存在。
-  - 退出码 **4**（`contract.vendor-lock-mismatch` / `contract.c-runtime`）：外部 `lock.json` 提交与仓内锁不一致、锁文件损坏，或挂载快照的文件清单/大小/SHA256 与锁文件不符。
+  - 退出码 **3**（`env.vendor-lock-missing`）：仓内可信锁文件 `cases/vendor/lock.json` 不存在。
+  - 退出码 **4**（`contract.vendor-lock-mismatch` / `contract.vendor-mismatch` / `contract.lemo-runtime-required` / `contract.c-runtime`）：锁文件结构非法或含越界路径、外部 `lock.json` 与仓内锁不一致、快照含符号链接/越界路径/SHA256 不符，或外部挂载还原缺少已校验的 `--lemo` 隔离运行时。
 
 ## 上游指令与本仓库做法对照
 

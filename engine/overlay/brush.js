@@ -16,14 +16,14 @@
 //
 // 来源：chamfer() 的两趟倒角距离写法改写自 LemoLab 的 lemo-opuscar（cases/vendor/lemo-opuscar/styles/chalkboard/demo/js/chalk.js，
 // 固定提交 bebbbe1），「字形当蒙版、按笔画中线给每个像素定揭开顺序」的做法也取自该文件的 bakeOutline；hash1 / vnoise 与同库
-// core/lib.js 的 hash / vnoise 相同；按其 MIT 许可使用并保留版权声明，许可全文见 LICENSES/third-party/LemoLab-MIT.txt；骨架、笔画归属、
+// core/lib.js 的 hash / vnoise 相同；按其 MIT 许可使用并保留版权声明，许可全文见 docs/rights/third-party-notices/LemoLab-MIT.txt；骨架、笔画归属、
 // 飞白、时间分配与绘制为北冥引擎原创。
 // @provenance lemo-opuscar@bebbbe1:styles/chalkboard/demo/js/chalk.js
 // @provenance lemo-opuscar@bebbbe1:core/lib.js
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 北冥引擎 Beiming Engine
 // SPDX-FileCopyrightText: 2026 LemoLab
-// LemoLab 部分的许可原文（作品站按文件分发这些模块，许可声明随文件走；与 LICENSES/third-party/LemoLab-MIT.txt 相同）：
+// LemoLab 部分的许可原文（作品站按文件分发这些模块，许可声明随文件走；与 docs/rights/third-party-notices/LemoLab-MIT.txt 相同）：
 //   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
 //   documentation files (the "Software"), to deal in the Software without restriction, including without limitation
 //   the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
