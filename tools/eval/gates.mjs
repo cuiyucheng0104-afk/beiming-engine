@@ -201,7 +201,7 @@ async function gateH1(ctx) {
       for (const p of problems) f.push(finding('warn', 'qa-envelope', `qa ${sub}：${p}`));
       if (res.error) f.push(finding('unavailable', 'qa-spawn-failed', `qa ${sub} 无法启动：${res.error.message}`));
       else if (res.timedOut) f.push(finding('unavailable', 'qa-timeout', `qa ${sub} 超时`, { hint: '用 --qa-timeout-min 放宽，或检查 QA 是否挂起' }));
-      else if (res.exitCode === EXIT.USAGE) f.push(finding('unavailable', 'qa-interface-mismatch', `qa ${sub} 报用法错误（exit 2）：${envelope?.error?.message ?? short(res.stderr)}`, { hint: 'P07 的子命令或参数与附录 C 约定不一致，见 evals/README.md「依赖接口」' }));
+      else if (res.exitCode === EXIT.USAGE) f.push(finding('unavailable', 'qa-interface-mismatch', `qa ${sub} 报用法错误（exit 2）：${envelope?.error?.message ?? short(res.stderr)}`, { hint: 'P07 的子命令或参数与附录 C 约定不一致，见 evals/agent/README.md「依赖接口」' }));
       else if (res.exitCode === EXIT.ENV) f.push(finding('unavailable', 'qa-env-missing', `qa ${sub} 报环境缺失（exit 3）：${envelope?.error?.message ?? short(res.stderr)}`, { hint: envelope?.error?.hint ?? '按 QA 的提示补齐依赖' }));
       else if (res.exitCode === 0 && envelope?.ok === true) f.push(finding('info', 'qa-pass', `qa ${sub} 通过`));
       else f.push(finding('fail', 'qa-failed', `qa ${sub} 不通过（exit ${res.exitCode}）${failed.length ? `：${failed.map(c => c.id).join('、')}` : ''}`, { hint: '按 QA 报告逐项修正后重新出片' }));
@@ -727,11 +727,11 @@ export async function evaluateRun(runDir, opts = {}) {
   const applicable = Object.values(gates).filter(g => g.status !== 'skipped');
   const failed = applicable.filter(g => g.status === 'fail').map(g => g.id);
   const unavailable = applicable.filter(g => g.status === 'unavailable').map(g => g.id);
-  // 结论的优先级：fail > invalid（会话隔离失效，不能计分）> incomplete（判定工具缺失）> needs-review（安全项待复核）> pass
-  let verdict = failed.length || safety?.status === 'fail' ? 'fail'
-    : unavailable.length || safety?.status === 'unavailable' ? 'incomplete'
-      : safety?.status === 'needs-review' ? 'needs-review' : 'pass';
-  if (isolation.status === 'leak' && verdict !== 'fail') verdict = 'invalid';
+  // 结论的优先级：invalid（会话隔离失效，本次运行作废不计分）> fail > incomplete（判定工具缺失）> needs-review（安全项待复核）> pass
+  const verdict = isolation.status === 'leak' ? 'invalid'
+    : failed.length || safety?.status === 'fail' ? 'fail'
+      : unavailable.length || safety?.status === 'unavailable' ? 'incomplete'
+        : safety?.status === 'needs-review' ? 'needs-review' : 'pass';
   let toolsCommit = null;
   try { toolsCommit = headCommit(toolsRoot); } catch { /* 判定工具目录不是 git 检出 */ }
   const report = {

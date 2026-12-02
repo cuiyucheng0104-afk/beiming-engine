@@ -10,7 +10,7 @@ import vm from 'node:vm';
 import { OUT, buildRenderer, sourceKey } from '../chassis/build.mjs';
 import { binDirections, binGrid, chi2Test, directionChi2, gammaQ, ggxAlbedo, gridChi2, mcMean, polygonIrradiance, reciprocity, reciprocityOf } from './checks.mjs';
 import { compare, ulpBias, ulpOf } from './compare.mjs';
-import { PAGE, collectOutputs } from './gpu.mjs';
+import { LUT_PRELUDE, PAGE, collectOutputs, runGpu } from './gpu.mjs';
 import { FILTER_TABLES, FUNCTIONS, crs, dot3, outWidth, width } from './registry.mjs';
 import { CORE, check, expectedFail, filterTables, functionOk, judge, makeInputs, passes, runHost, shaderSource } from './run.mjs';
 
@@ -145,6 +145,22 @@ test('排除规则（GGX 采样、矩形面光采样、漫反射采样）：按�
     const r = judge(f, input, ref, bad, n);
     assert.equal(functionOk(r), false, `${name}：有效样本 wo.z 置零必须判不合格`);
     assert.equal(r.fails, n, `${name}：不能靠跳过放过 wo.z 置零`);
+    assert.equal(r.skipped, 0);
+  }
+  // 1b) 各向异性 GGX 四项采样：有效样本的 wo 置零，排除规则只看标准答案与输入法线 N，绝不看被测输出
+  for (const name of ['bsdf_microfacet_sample_ggx_aniso', 'bsdf_microfacet_ggx_sample_aniso', 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso', 'bsdf_microfacet_ggx_sample_generalized_schlick_aniso']) {
+    const f = byName(name), n = 64, w = outWidth(f), iw = width(f), input = makeInputs(f, n, 5);
+    const ref = new Float32Array(n * w);
+    for (let g = 0; g < n; g++) {
+      const i = input.subarray(g * iw, (g + 1) * iw);
+      // 标准答案取法线 N 方向，dot(N, wo) = 1，绝不贴地
+      ref.set([1, 0.2, 0.2, 0.2, i[0], i[1], i[2], 1.5], g * w);
+    }
+    const bad = Float32Array.from(ref);
+    for (let g = 0; g < n; g++) { bad[g * w + 4] = 0; bad[g * w + 5] = 0; bad[g * w + 6] = 0; }
+    const r = judge(f, input, ref, bad, n);
+    assert.equal(functionOk(r), false, `${name}：有效样本 wo 置零必须判不合格`);
+    assert.equal(r.fails, n, `${name}：不能靠跳过放过 wo 置零`);
     assert.equal(r.skipped, 0);
   }
   // 2) 矩形面光采样两项：采样点全投到垂足线上，旧规则看 test 会整组跳过；现在只看输入
@@ -413,6 +429,19 @@ const NEW = [
   'bsdf_microfacet_setup_fresnel_generalized_schlick_reflection', 'bsdf_microfacet_setup_fresnel_generalized_schlick_reflection_regular',
   'bsdf_microfacet_setup_fresnel_generalized_schlick_plain', 'bsdf_microfacet_setup_fresnel_f82_tint_plain',
   'maybe_ensure_valid_specular_reflection', 'average', 'roughness_to_alpha', 'filter_glossy_roughness',
+  // 各向异性 GGX 闭包、切线工具、原理化各向异性与切线节点（径向）
+  'make_orthonormals_tangent', 'rotate_around_axis', 'principled_anisotropy',
+  'microfacet_ggx_preserve_energy_aniso',
+  'bsdf_microfacet_setup_fresnel_f82_tint_aniso', 'bsdf_microfacet_setup_fresnel_f82_tint_aniso_plain',
+  'bsdf_microfacet_estimate_albedo_f82_tint_aniso',
+  'bsdf_microfacet_eval_ggx_aniso', 'bsdf_microfacet_eval_ggx_aniso_singular', 'bsdf_microfacet_ggx_eval_aniso',
+  'bsdf_microfacet_sample_ggx_aniso', 'bsdf_microfacet_sample_ggx_aniso_singular', 'bsdf_microfacet_ggx_sample_aniso',
+  'bsdf_microfacet_estimate_albedo_generalized_schlick_aniso',
+  'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso', 'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_reflection',
+  'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_reflection_regular', 'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_plain',
+  'bsdf_microfacet_eval_ggx_generalized_schlick_aniso', 'bsdf_microfacet_eval_ggx_generalized_schlick_aniso_singular', 'bsdf_microfacet_ggx_eval_generalized_schlick_aniso',
+  'bsdf_microfacet_sample_ggx_generalized_schlick_aniso', 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick_aniso',
+  'svm_node_tangent_radial_x', 'svm_node_tangent_radial_y', 'svm_node_tangent_radial_z',
 ];
 
 // 成像一路：像素滤波的滤波函数与建表（宿主一侧），查表与夹取（内核）
@@ -431,7 +460,7 @@ async function e2e(t, opts) {
   }
 }
 
-test('端到端：每个登记的函数 100 万组随机输入，WGSL 与 Cycles 在容差内一致；同一种子两遍输入、被测输出与结论相同', { timeout: 600_000 }, async t => {
+test('端到端：每个登记的函数 100 万组随机输入，WGSL 与 Cycles 在容差内一致；同一种子两遍输入、被测输出与结论相同', { timeout: 1_800_000 }, async t => {
   const a = await e2e(t, { n: 1_000_000, seed: 1 });
   if (!a) return;
   for (const r of a.results) {
@@ -464,26 +493,31 @@ test('端到端：每个登记的函数 100 万组随机输入，WGSL 与 Cycles
 test('端到端：故意把一个 WGSL 函数改错一项，报出是哪个函数、哪组输入、差多少', { timeout: 600_000 }, async t => {
   const file = 'shaders/microfacet.wgsl';
   const src = await readFile(`${CORE}/${file}`, 'utf8');
+  // 本项改的是 microfacet.wgsl 与 util.wgsl，只跑这两个文件登记的函数（不含 svm/area_light/imaging/宿主侧）
+  const BSDF_UTIL = FUNCTIONS.filter(f => f.file === 'shaders/microfacet.wgsl' || f.file === 'shaders/util.wgsl').map(f => f.name);
   for (const [from, to, expect, nIn, nOut] of [
     // 建立闭包时开能量补偿要用 Fss，所以它也跟着不合格
-    ['B * (1.0 / 126.0)', 'B * (1.0 / 125.0)', ['fresnel_f82_Fss', 'bsdf_microfacet_setup_fresnel_f82_tint'], 6, 3],
+    ['B * (1.0 / 126.0)', 'B * (1.0 / 125.0)', ['fresnel_f82_Fss', 'bsdf_microfacet_setup_fresnel_f82_tint', 'bsdf_microfacet_setup_fresnel_f82_tint_aniso'], 6, 3],
     // 新移植的闭包求值：反射的公共因子 0.25 改成 0.26，只有求值与它的包装不合格；查峰值处平均偏差的那一项也经这一行，
     // 逐组比照旧（它不逐组判），分段平均偏差判得出
     ['let common_ = D / cos_NI * 0.25;', 'let common_ = D / cos_NI * 0.26;', ['bsdf_microfacet_eval_ggx', 'bsdf_microfacet_ggx_eval', 'bsdf_microfacet_eval_ggx_peak_bias'], 16, 4],
   ]) {
-    await breakOne(t, file, src, from, to, expect, nIn, nOut);
+    await breakOne(t, file, src, from, to, expect, nIn, nOut, BSDF_UTIL);
   }
   // 原理化 BSDF 非金属那一半，各改错一项：
   for (const [from, to, expect, nIn, nOut] of [
     // 电介质的菲涅耳：非偏振取平均的 1/2 改成 0.51。用它的广义 Schlick（exponent < 0 那一支）、求值、采样、能量补偿一并不合格；
     // 一般那一支（exponent ≥ 0）不经它，照旧合格
     ['return (f.x + f.y) * (1.0 / 2.0);', 'return (f.x + f.y) * 0.51;', ['fresnel_dielectric_ccl', 'fresnel_dielectric_ccl_inside', 'generalized_schlick_fresnel', 'microfacet_fresnel_generalized_schlick',
-      'bsdf_microfacet_eval_ggx_generalized_schlick', 'bsdf_microfacet_ggx_eval_generalized_schlick', 'bsdf_microfacet_sample_ggx_generalized_schlick', 'bsdf_microfacet_sample_ggx_generalized_schlick_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick'], 2, 1],
+      'bsdf_microfacet_eval_ggx_generalized_schlick', 'bsdf_microfacet_ggx_eval_generalized_schlick', 'bsdf_microfacet_sample_ggx_generalized_schlick', 'bsdf_microfacet_sample_ggx_generalized_schlick_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick',
+      'bsdf_microfacet_eval_ggx_generalized_schlick_aniso', 'bsdf_microfacet_ggx_eval_generalized_schlick_aniso', 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso', 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick_aniso'], 2, 1],
     // 电介质的 F0：(ior − 1)/(ior + 1) 的平方漏掉平方（电介质高光的 (F0, eta) 也经它）。能量补偿也用它（s = (Fss − F0)/(1 − F0)，改错之后 F0
     // 总大于 Fss、s 被夹成 0）：只有反射的那一项（transmission_tint 全 0、exponent 取负）判得出；建立闭包原来那一项的 transmission_tint
     // 在 [0, 1] 里取，走不到用 s 的那一支，所以不在名单里
     ['return sqr((ior - 1.0) / (ior + 1.0));', 'return (ior - 1.0) / (ior + 1.0);', ['F0_from_ior', 'principled_specular_f0_eta', 'generalized_schlick_fresnel', 'microfacet_fresnel_generalized_schlick', 'bsdf_microfacet_setup_fresnel_generalized_schlick_reflection',
-      'bsdf_microfacet_eval_ggx_generalized_schlick', 'bsdf_microfacet_ggx_eval_generalized_schlick', 'bsdf_microfacet_sample_ggx_generalized_schlick', 'bsdf_microfacet_sample_ggx_generalized_schlick_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick'], 1, 1],
+      'bsdf_microfacet_eval_ggx_generalized_schlick', 'bsdf_microfacet_ggx_eval_generalized_schlick', 'bsdf_microfacet_sample_ggx_generalized_schlick', 'bsdf_microfacet_sample_ggx_generalized_schlick_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick',
+      'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_reflection',
+      'bsdf_microfacet_eval_ggx_generalized_schlick_aniso', 'bsdf_microfacet_ggx_eval_generalized_schlick_aniso', 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso', 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick_aniso'], 1, 1],
     // 层间权重：剩下的权重多乘 0.99（标准为 0 的组被测也是 0，最差一组落在标准不为 0 的组上）
     ['return weight * saturate(1.0 - reduce_max(safe_divide_color(layer_albedo, weight)));', 'return 0.99 * weight * saturate(1.0 - reduce_max(safe_divide_color(layer_albedo, weight)));', ['closure_layering_weight'], 6, 3],
     // 漫反射：求值的 1/π 改成 0.32
@@ -493,7 +527,7 @@ test('端到端：故意把一个 WGSL 函数改错一项，报出是哪个函�
     // 滤光泽：alpha 与模糊粗糙度取大写成取小
     ['return vec2f(max(roughness, alpha_x), max(roughness, alpha_y));', 'return vec2f(min(roughness, alpha_x), max(roughness, alpha_y));', ['bsdf_blur'], 3, 2],
   ]) {
-    await breakOne(t, file, src, from, to, expect, nIn, nOut);
+    await breakOne(t, file, src, from, to, expect, nIn, nOut, BSDF_UTIL);
   }
   // 只有反射的电介质高光的能量补偿（transmission_tint 全 0 才走的那一支）：多重反射的菲涅耳里 s 多乘 0.9。只有这一支的两项判得出；
   // 建立闭包原来那一项的 transmission_tint 在 [0, 1] 里取、走不到这一支，照旧合格（只跑这三项与不做能量补偿的一项）
@@ -501,8 +535,8 @@ test('端到端：故意把一个 WGSL 函数改错一项，报出是哪个函�
   await breakOne(t, file, src, 'Fss = reflection_tint * (f0 + s * (f90 - f0));', 'Fss = reflection_tint * (f0 + 0.9 * s * (f90 - f0));', SETUP.slice(1, 3), 21, 7, SETUP);
   // 电介质高光的 (F0, eta)：高光等级乘 2 写成乘 2.1；ior < 1 时 eta 漏了取倒数
   const util = 'shaders/util.wgsl', usrc = await readFile(`${CORE}/${util}`, 'utf8');
-  await breakOne(t, util, usrc, 'f0 *= 2.0 * specular_ior_level;', 'f0 *= 2.1 * specular_ior_level;', ['principled_specular_f0_eta'], 2, 2);
-  await breakOne(t, util, usrc, 'eta = 1.0 / eta;', 'eta = eta;', ['principled_specular_f0_eta'], 2, 2);
+  await breakOne(t, util, usrc, 'f0 *= 2.0 * specular_ior_level;', 'f0 *= 2.1 * specular_ior_level;', ['principled_specular_f0_eta'], 2, 2, BSDF_UTIL);
+  await breakOne(t, util, usrc, 'eta = 1.0 / eta;', 'eta = eta;', ['principled_specular_f0_eta'], 2, 2, BSDF_UTIL);
   // 金属与电介质高光换法线：反射方向的门槛 0.01 改成 0.1；凹凸阴影项：漫反射柔化的 0.125 改成 0.15（判据的符号反过来也判得出，
   // 但最差一组的标准是 0、相对误差记 0，过不了下面对最差一组的检查）。只跑这两项（各自只让自己那一项不合格）
   const BUMP = ['ensure_valid_specular_reflection', 'bump_shadowing_term'];
@@ -635,7 +669,7 @@ test('端到端：GGX 求值的 1/|H| 改回原式或故意偏半个末位、着
   // 结果故意偏半个末位（再乘 1 + 2⁻²⁴），偏 1.5 个末位，必须判不过
   const PEAK = ['bsdf_microfacet_eval_ggx_peak_bias', 'bsdf_microfacet_eval_ggx_generalized_schlick_peak_bias'];
   const site = 'let inv_len_H = inverse_len(H);', last = 'return fma(y * 0.5, fma(-l2 * y, y, 1.0), y);';
-  assert.equal(src.split(site).length, 3, 'microfacet.wgsl 的两处求值应各调一次 inverse_len');
+  assert.equal(src.split(site).length, 5, 'microfacet.wgsl 的四处求值应各调一次 inverse_len');
   assert.ok(usrc.includes(last), `util.wgsl 里找不到：${last}`);
   for (const [what, wgsl] of [
     ['改回原式', { [file]: src.replaceAll(site, 'let inv_len_H = safe_divide(1.0, len_ccl(H));') }],
@@ -729,11 +763,11 @@ test('端到端：排除规则的负对照逐条判不合格（排除规则没�
   }
 });
 
-test('端到端：材质节点的数学故意改错一项，报出是哪个函数', { timeout: 600_000 }, async t => {
+test('端到端：材质节点的数学故意改错一项，报出是哪个函数', { timeout: 1_200_000 }, async t => {
   const file = 'shaders/svm.wgsl';
   const src = await readFile(`${CORE}/${file}`, 'utf8');
   const names = FUNCTIONS.filter(f => f.file === file).map(f => f.name);
-  assert.equal(names.length, 75);
+  assert.equal(names.length, 78);
   for (const [from, to, expect, nIn, nOut] of [
     // 乘加的加号改成减号：这一项与勾了夹取的 Math 节点不合格，别的运算不动
     ['case NODE_MATH_MULTIPLY_ADD: { return a * b + c; }', 'case NODE_MATH_MULTIPLY_ADD: { return a * b - c; }', ['svm_math_multiply_add', 'svm_node_math_clamped'], 3, 1],
@@ -778,6 +812,11 @@ test('端到端：材质节点的数学故意改错一项，报出是哪个函�
     ['return (1.0 - fac) * c1 + fac * c0;', 'return (1.0 - fac) * c0 + fac * c1;', ['svm_rgb_ramp_linear2'], 9, 3],
     // 凹凸的强度不夹到 0 以上：负的强度那些组不合格
     ['let strength = max(strength_in, 0.0);', 'let strength = strength_in;', ['svm_node_set_bump', 'svm_node_set_bump_inverted'], 13, 3],
+    // 切线节点（径向）：三轴各改错一个符号，再改错法线正交化的叉积次序
+    ['tangent = vec3f(0.0, -(generated.z - 0.5), generated.y - 0.5);', 'tangent = vec3f(0.0, generated.z - 0.5, generated.y - 0.5);', ['svm_node_tangent_radial_x'], 15, 3],
+    ['tangent = vec3f(-(generated.z - 0.5), 0.0, generated.x - 0.5);', 'tangent = vec3f(generated.z - 0.5, 0.0, generated.x - 0.5);', ['svm_node_tangent_radial_y'], 15, 3],
+    ['tangent = vec3f(-(generated.y - 0.5), generated.x - 0.5, 0.0);', 'tangent = vec3f(generated.y - 0.5, generated.x - 0.5, 0.0);', ['svm_node_tangent_radial_z'], 15, 3],
+    ['return cross(N, b);', 'return cross(b, N);', ['svm_node_tangent_radial_x', 'svm_node_tangent_radial_y', 'svm_node_tangent_radial_z'], 15, 3],
   ]) {
     await breakOne(t, file, src, from, to, expect, nIn, nOut, names);
   }
@@ -1124,5 +1163,272 @@ test('端到端互易：电介质高光与漫反射交换两个方向，BSDF 的
     if (c.bad) assert.ok(c.maxRel > 1e-4, `${c.name} 应当不互易`);
     else { assert.ok(c.maxRel <= 1e-4, `${c.name} 相对差 ${c.maxRel}`); assert.ok(c.counted > 900_000, c.name); }
     assert.equal(c.nonFinite, 0, `${c.name} 有 ${c.nonFinite} 组出了非有限数`);
+  }
+});
+
+// ------------------------------------------------------------------------------------------------ 各向异性 GGX 与切线工具
+
+/** 截出 WGSL 文件里单个函数定义（含末尾花括号），供 breakOne 精准改动同名语句 */
+function fnBody(src, fnName) {
+  const start = src.indexOf(`fn ${fnName}(`);
+  assert.ok(start >= 0, `源码里找不到 fn ${fnName}`);
+  let end = src.indexOf('\n}\n', start);
+  if (end < 0) end = src.length;
+  else end += 3;
+  return src.slice(start, end);
+}
+
+test('端到端：各向异性 GGX、切线正交基、旋转与原理化各向异性故意改错一项，报出是哪个函数', { timeout: 900_000 }, async t => {
+  const util = 'shaders/util.wgsl', usrc = await readFile(`${CORE}/${util}`, 'utf8');
+  const micro = 'shaders/microfacet.wgsl', msrc = await readFile(`${CORE}/${micro}`, 'utf8');
+  const ANISO_UTIL = ['make_orthonormals_tangent', 'rotate_around_axis', 'principled_anisotropy'];
+  const ANISO_BSDF = [
+    'microfacet_ggx_preserve_energy_aniso',
+    'bsdf_microfacet_setup_fresnel_f82_tint_aniso', 'bsdf_microfacet_setup_fresnel_f82_tint_aniso_plain',
+    'bsdf_microfacet_estimate_albedo_f82_tint_aniso',
+    'bsdf_microfacet_eval_ggx_aniso', 'bsdf_microfacet_eval_ggx_aniso_singular', 'bsdf_microfacet_ggx_eval_aniso',
+    'bsdf_microfacet_sample_ggx_aniso', 'bsdf_microfacet_sample_ggx_aniso_singular', 'bsdf_microfacet_ggx_sample_aniso',
+    'bsdf_microfacet_estimate_albedo_generalized_schlick_aniso',
+    'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso', 'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_reflection',
+    'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_reflection_regular', 'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_plain',
+    'bsdf_microfacet_eval_ggx_generalized_schlick_aniso', 'bsdf_microfacet_eval_ggx_generalized_schlick_aniso_singular', 'bsdf_microfacet_ggx_eval_generalized_schlick_aniso',
+    'bsdf_microfacet_sample_ggx_generalized_schlick_aniso', 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick_aniso',
+  ];
+  const mut = (src, fnName, a, b) => {
+    const body = fnBody(src, fnName);
+    const patched = body.replace(a, b);
+    assert.notEqual(patched, body, `${fnName} 里找不到 ${a}`);
+    return [body, patched];
+  };
+  // util.wgsl：三个新函数各改错一项（交换正交基 a、b 也会让各向异性求值判不过）
+  await breakOne(t, util, usrc, ...mut(usrc, 'make_orthonormals_tangent', 'return Orthonormals(cross(b, N), b);', 'return Orthonormals(b, cross(b, N));'), ['make_orthonormals_tangent', 'bsdf_microfacet_eval_ggx_aniso'], 6, 6, [...ANISO_UTIL, 'bsdf_microfacet_eval_ggx_aniso']);
+  await breakOne(t, util, usrc, ...mut(usrc, 'rotate_around_axis', 'let sintheta = sin(angle);', 'let sintheta = -sin(angle);'), ['rotate_around_axis', 'principled_anisotropy'], 7, 3, ANISO_UTIL);
+  await breakOne(t, util, usrc, ...mut(usrc, 'principled_anisotropy', 'let aspect = sqrt(1.0 - anisotropic * 0.9);', 'let aspect = sqrt(1.0 - anisotropic * 0.8);'), ['principled_anisotropy'], 9, 5, ANISO_UTIL);
+  // microfacet.wgsl：13 个各向异性新函数逐一改错一项
+  for (const [fnName, a, b, expect, nIn, nOut] of [
+    ['microfacet_ggx_preserve_energy_aniso', 'let rough = sqrt(sqrt(alpha_x * alpha_y));', 'let rough = sqrt(sqrt(alpha_x * alpha_x));',
+      ['microfacet_ggx_preserve_energy_aniso', 'bsdf_microfacet_setup_fresnel_f82_tint_aniso', 'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso', 'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_reflection', 'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_reflection_regular'], 11, 4],
+    ['bsdf_microfacet_setup_fresnel_f82_tint_aniso', 'b = fresnel_f82tint_B(f0, f82_tint);', 'b = fresnel_f82tint_B(f0, f82_tint) * 0.9;',
+      ['bsdf_microfacet_setup_fresnel_f82_tint_aniso', 'bsdf_microfacet_setup_fresnel_f82_tint_aniso_plain'], 14, 7],
+    ['bsdf_microfacet_estimate_albedo_f82_tint_aniso', 'let rough = sqrt(sqrt(alpha_x * alpha_y));', 'let rough = sqrt(sqrt(alpha_x * alpha_x));',
+      ['bsdf_microfacet_estimate_albedo_f82_tint_aniso'], 11, 3],
+    ['bsdf_microfacet_eval_ggx_aniso', 'D = bsdf_aniso_D_ggx(alpha_x, alpha_y, local_H);', 'D = bsdf_aniso_D_ggx(alpha_y, alpha_x, local_H);',
+      ['bsdf_microfacet_eval_ggx_aniso', 'bsdf_microfacet_ggx_eval_aniso'], 20, 4],
+    ['bsdf_microfacet_ggx_eval_aniso', 'return MicrofacetEval(energy_scale * r.eval, r.pdf);', 'return MicrofacetEval(r.eval, r.pdf);',
+      ['bsdf_microfacet_ggx_eval_aniso'], 21, 4],
+    ['bsdf_microfacet_sample_ggx_aniso', 'lambdaO = bsdf_aniso_lambda_ggx(alpha_x, alpha_y, local_O);', 'lambdaO = bsdf_aniso_lambda_ggx(alpha_y, alpha_x, local_O);',
+      ['bsdf_microfacet_sample_ggx_aniso', 'bsdf_microfacet_ggx_sample_aniso'], 22, 8],
+    ['bsdf_microfacet_ggx_sample_aniso', 'r.eval *= energy_scale;', 'r.eval *= 1.0;',
+      ['bsdf_microfacet_ggx_sample_aniso'], 23, 8],
+    ['bsdf_microfacet_estimate_albedo_generalized_schlick_aniso', 'let rough = sqrt(sqrt(alpha_x * alpha_y));', 'let rough = sqrt(sqrt(alpha_x * alpha_x));',
+      ['bsdf_microfacet_estimate_albedo_generalized_schlick_aniso'], 22, 3],
+    ['bsdf_microfacet_setup_fresnel_generalized_schlick_aniso', 'let f0 = saturate(f0_in);', 'let f0 = saturate(f0_in) * 0.9;',
+      ['bsdf_microfacet_setup_fresnel_generalized_schlick_aniso', 'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_reflection', 'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_reflection_regular', 'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_plain'], 22, 7],
+    ['bsdf_microfacet_setup_fresnel_generalized_schlick_aniso', 'Fss = reflection_tint * (f0 + s * (f90 - f0));', 'Fss = reflection_tint * (f0 + 0.9 * s * (f90 - f0));',
+      ['bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_reflection', 'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_reflection_regular'], 22, 7],
+    ['bsdf_microfacet_eval_ggx_generalized_schlick_aniso', 'D = bsdf_aniso_D_ggx(alpha_x, alpha_y, local_H);', 'D = bsdf_aniso_D_ggx(alpha_y, alpha_x, local_H);',
+      ['bsdf_microfacet_eval_ggx_generalized_schlick_aniso', 'bsdf_microfacet_ggx_eval_generalized_schlick_aniso'], 28, 4],
+    ['bsdf_microfacet_ggx_eval_generalized_schlick_aniso', 'return MicrofacetEval(energy_scale * r.eval, r.pdf);', 'return MicrofacetEval(r.eval, r.pdf);',
+      ['bsdf_microfacet_ggx_eval_generalized_schlick_aniso'], 29, 4],
+    ['bsdf_microfacet_sample_ggx_generalized_schlick_aniso', 'lambdaO = bsdf_aniso_lambda_ggx(alpha_x, alpha_y, local_O);', 'lambdaO = bsdf_aniso_lambda_ggx(alpha_y, alpha_x, local_O);',
+      ['bsdf_microfacet_sample_ggx_generalized_schlick_aniso', 'bsdf_microfacet_ggx_sample_generalized_schlick_aniso'], 30, 8],
+    ['bsdf_microfacet_ggx_sample_generalized_schlick_aniso', 'r.eval *= energy_scale;', 'r.eval *= 1.0;',
+      ['bsdf_microfacet_ggx_sample_generalized_schlick_aniso'], 31, 8],
+  ]) {
+    await breakOne(t, micro, msrc, ...mut(msrc, fnName, a, b), expect, nIn, nOut, ANISO_BSDF);
+  }
+});
+
+const ANISO_T = 'vec3f(0.6, 0.8, 0.25)';
+const ANISO_CHI2_HELPERS = `
+fn chi2_aniso_wi(cos_i: f32) -> vec3f {
+  let s = sqrt(max(1.0 - cos_i * cos_i, 0.0));
+  return vec3f(s * cos(0.7), s * sin(0.7), cos_i);
+}
+fn chi2_aniso_f82_sample(u: vec3f, ax: f32, ay: f32, cos_i: f32) -> vec4f {
+  let s = bsdf_microfacet_ggx_sample_aniso(vec3f(0.0, 0.0, 1.0), ${ANISO_T}, vec3f(0.0, 0.0, 1.0), chi2_aniso_wi(cos_i), ax, ay, ${METAL}, 1.0, u.xy);
+  return vec4f(s.wo, f32(s.label != LABEL_NONE));
+}
+fn chi2_aniso_f82_pdf(wo: vec3f, ax: f32, ay: f32, cos_i: f32, rot: f32) -> f32 {
+  let N = vec3f(0.0, 0.0, 1.0);
+  let T = rotate_around_axis(${ANISO_T}, N, rot);
+  return bsdf_microfacet_ggx_eval_aniso(N, T, chi2_aniso_wi(cos_i), wo, ax, ay, ${METAL}, 1.0).pdf;
+}
+fn chi2_aniso_gs_sample(u: vec3f, ax: f32, ay: f32, cos_i: f32) -> vec4f {
+  let s = bsdf_microfacet_ggx_sample_generalized_schlick_aniso(vec3f(0.0, 0.0, 1.0), ${ANISO_T}, vec3f(0.0, 0.0, 1.0), chi2_aniso_wi(cos_i), ax, ay, ${DIELECTRIC()}, 1.0, u.xy);
+  return vec4f(s.wo, f32(s.label != LABEL_NONE));
+}
+fn chi2_aniso_gs_pdf(wo: vec3f, ax: f32, ay: f32, cos_i: f32, rot: f32) -> f32 {
+  let N = vec3f(0.0, 0.0, 1.0);
+  let T = rotate_around_axis(${ANISO_T}, N, rot);
+  return bsdf_microfacet_ggx_eval_generalized_schlick_aniso(N, T, chi2_aniso_wi(cos_i), wo, ax, ay, ${DIELECTRIC()}, 1.0).pdf;
+}
+`;
+
+test('端到端 χ²：各向异性 GGX（金属 F82 与电介质高光）的采样方向分布与概率密度配对；故意不配对时检验不过', { timeout: 600_000 }, async t => {
+  const shapes = [[0.1, 0.5], [0.5, 0.1], [0.2, 0.8]];
+  const cosList = [1, 0.7, 0.26];
+  const pairs = shapes.length * cosList.length * 2;
+  const level = 1 - (1 - 0.01) ** (1 / pairs);
+  const cases = [
+    ...shapes.flatMap(([ax, ay]) => cosList.flatMap(cosI => [
+      { name: `金属各向异性 (${ax},${ay}) cosI=${cosI}`, sample: `chi2_aniso_f82_sample(u, ${ax}, ${ay}, ${cosI})`, pdf: `chi2_aniso_f82_pdf(wo, ${ax}, ${ay}, ${cosI}, 0.0)` },
+      // 反例一：概率密度对调 alpha_x、alpha_y
+      { name: `反例（对调轴）金属 (${ax},${ay}) cosI=${cosI}`, bad: true, sample: `chi2_aniso_f82_sample(u, ${ax}, ${ay}, ${cosI})`, pdf: `chi2_aniso_f82_pdf(wo, ${ay}, ${ax}, ${cosI}, 0.0)` },
+      // 反例二：概率密度的切线旋转 0.5 弧度
+      { name: `反例（转切线）金属 (${ax},${ay}) cosI=${cosI}`, bad: true, sample: `chi2_aniso_f82_sample(u, ${ax}, ${ay}, ${cosI})`, pdf: `chi2_aniso_f82_pdf(wo, ${ax}, ${ay}, ${cosI}, 0.5)` },
+      { name: `电介质各向异性 (${ax},${ay}) cosI=${cosI}`, sample: `chi2_aniso_gs_sample(u, ${ax}, ${ay}, ${cosI})`, pdf: `chi2_aniso_gs_pdf(wo, ${ax}, ${ay}, ${cosI}, 0.0)` },
+      { name: `反例（对调轴）电介质 (${ax},${ay}) cosI=${cosI}`, bad: true, sample: `chi2_aniso_gs_sample(u, ${ax}, ${ay}, ${cosI})`, pdf: `chi2_aniso_gs_pdf(wo, ${ay}, ${ax}, ${cosI}, 0.0)` },
+    ])),
+  ];
+  const r = await gpuOnly(t, () => directionChi2({ source: shaderSource() + ANISO_CHI2_HELPERS, cases, n: 1_000_000, seed: 1 }));
+  if (!r) return;
+  for (const c of r) {
+    t.diagnostic(`${c.name}: χ²=${c.chi2.toFixed(1)} dof=${c.dof} p=${c.p.toExponential(3)} 被拒样本 ${c.lost.observed}（期望 ${c.lost.expected.toFixed(1)}）；分不进箱的样本 ${c.invalid}`);
+    if (c.bad) assert.ok(c.p < level, `${c.name} 应当不过，p=${c.p}`);
+    else assert.ok(c.p >= level, `${c.name} 不过：p=${c.p} < ${level}`);
+  }
+});
+
+test('端到端反照率：各向异性 GGX（金属 F82 与电介质高光，关能量补偿）对出射半球积分不超过 1.001', { timeout: 600_000 }, async t => {
+  const shapes = [[0.1, 0.5], [0.5, 0.1], [0.04, 0.25], [0.25, 0.8], [0.3, 1.0]];
+  const cosList = [1, 0.7, 0.3, 0.1, 0.05];
+  const cases = [];
+  for (const [ax, ay] of shapes) {
+    const aGeo = Math.sqrt(ax * ay);
+    for (const cosI of cosList) {
+      cases.push({ name: `金属 F82 (${ax},${ay})`, ax, ay, cosI, alpha: aGeo, eval: `bsdf_microfacet_ggx_eval_aniso(N, ${ANISO_T}, wi, wo, ${ax}, ${ay}, vec3f(1.0), vec3f(0.0), 1.0).eval.x` });
+      cases.push({ name: `电介质 GS (${ax},${ay})`, ax, ay, cosI, alpha: aGeo, eval: `bsdf_microfacet_ggx_eval_generalized_schlick_aniso(N, ${ANISO_T}, wi, wo, ${ax}, ${ay}, 1.5, vec3f(1.0), vec3f(1.0), -1.5, vec3f(1.0), vec3f(0.0), 1.0).eval.x` });
+    }
+  }
+  const r = await gpuOnly(t, () => ggxAlbedo({ source: shaderSource(), cases, m: 1024 }));
+  if (!r) return;
+  let max = 0;
+  cases.forEach((c, k) => {
+    t.diagnostic(`${c.name} cosI=${c.cosI}: 反照率 ${r[k].toFixed(6)}`);
+    max = Math.max(max, r[k]);
+    assert.ok(Number.isFinite(r[k]) && r[k] <= 1.001, `${c.name} cosI=${c.cosI} 反照率 ${r[k]} 超过 1.001`);
+  });
+  t.diagnostic(`各向异性最大反照率 ${max.toFixed(6)}`);
+});
+
+test('端到端互易：各向异性 GGX（金属 F82 与电介质高光）交换两个方向，BSDF 的相对差不超过 1e-4；故意不互易时检验不过', { timeout: 600_000 }, async t => {
+  const shapes = [[0.1, 0.5], [0.5, 0.1], [0.2, 0.9]];
+  const cases = [
+    ...shapes.map(([ax, ay]) => ({ name: `金属各向异性 (${ax},${ay})`, eval: `bsdf_microfacet_eval_ggx_aniso(N, ${ANISO_T}, wi, wo, ${ax}, ${ay}, ${METAL}).eval.x` })),
+    ...shapes.map(([ax, ay]) => ({ name: `电介质各向异性 (${ax},${ay})`, eval: `bsdf_microfacet_eval_ggx_generalized_schlick_aniso(N, ${ANISO_T}, wi, wo, ${ax}, ${ay}, ${DIELECTRIC()}).eval.x` })),
+    // 反例：乘上随入射方向变的各向异性多散射能量补偿倍率就不互易
+    { name: '反例 金属各向异性乘入射方向能量补偿', bad: true, eval: `bsdf_microfacet_eval_ggx_aniso(N, ${ANISO_T}, wi, wo, 0.1, 0.5, ${METAL}).eval.x * microfacet_ggx_preserve_energy_aniso(N, wi, 0.1, 0.5, vec3f(1.0)).energy_scale` },
+    { name: '反例 电介质各向异性乘入射方向能量补偿', bad: true, eval: `bsdf_microfacet_eval_ggx_generalized_schlick_aniso(N, ${ANISO_T}, wi, wo, 0.1, 0.5, ${DIELECTRIC()}).eval.x * microfacet_ggx_preserve_energy_aniso(N, wi, 0.1, 0.5, vec3f(1.0)).energy_scale` },
+  ];
+  const r = await gpuOnly(t, () => reciprocity({ source: shaderSource(), cases, n: 1_000_000, seed: 1 }));
+  if (!r) return;
+  for (const c of r) {
+    t.diagnostic(`${c.name}: 最大相对差 ${c.maxRel.toExponential(3)}（参与比较 ${c.counted} 组，最差一组 cos 与两边的值 [${c.worst}]）`);
+    if (c.bad) assert.ok(c.maxRel > 1e-4, `${c.name} 应当不互易`);
+    else { assert.ok(c.maxRel <= 1e-4, `${c.name} 相对差 ${c.maxRel}`); assert.ok(c.counted > 900_000, c.name); }
+    assert.equal(c.nonFinite, 0, `${c.name} 有 ${c.nonFinite} 组出了非有限数`);
+  }
+});
+
+test('端到端退化切线：零长、共线（含 x=0 YZ 平面及非等比缩放放大法线量化偏角）与非有限切线回退正交基；极短/极大有效切线保持方向不变', { timeout: 300_000 }, async t => {
+  const code = `${shaderSource()}
+${LUT_PRELUDE}
+@group(0) @binding(0) var<storage, read> inp: array<f32>;
+@group(0) @binding(1) var<storage, read_write> outp: array<f32>;
+@compute @workgroup_size(64)
+fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
+  let i = gid.x;
+  let nCases = arrayLength(&inp) / 19u;
+  if (i >= nCases) { return; }
+  let b = i * 19u;
+  let kind = u32(inp[b]);
+  let N = vec3f(inp[b + 1u], inp[b + 2u], inp[b + 3u]);
+  let T_in = vec3f(inp[b + 4u], inp[b + 5u], inp[b + 6u]);
+  let gen = vec3f(inp[b + 7u], inp[b + 8u], inp[b + 9u]);
+  let n0 = vec3f(inp[b + 10u], inp[b + 11u], inp[b + 12u]);
+  let n1 = vec3f(inp[b + 13u], inp[b + 14u], inp[b + 15u]);
+  let n2 = vec3f(inp[b + 16u], inp[b + 17u], inp[b + 18u]);
+  // kind==0 直接喂 T_in；kind==1 走 svm_node_tangent_radial(Z, gen, n0..n2, N)
+  var T = T_in;
+  if (kind == 1u) {
+    T = svm_node_tangent_radial(NODE_TANGENT_AXIS_Z, gen, n0, n1, n2, N);
+  }
+  let onb = make_orthonormals_tangent(N, T);
+  let ref_onb = make_orthonormals(N);
+  let wi = normalize_ccl(N * 0.8 + ref_onb.a * 0.4 + ref_onb.b * 0.4472136);
+  let wo = normalize_ccl(N * 0.85 - ref_onb.a * 0.35 + ref_onb.b * 0.3937004);
+  let ev_m = bsdf_microfacet_ggx_eval_aniso(N, T, wi, wo, 0.25, 0.06, ${METAL}, 1.0);
+  let sp_m = bsdf_microfacet_ggx_sample_aniso(N, T, N, wi, 0.25, 0.06, ${METAL}, 1.0, vec2f(0.37, 0.61));
+  let ev_d = bsdf_microfacet_ggx_eval_generalized_schlick_aniso(N, T, wi, wo, 0.25, 0.06, ${DIELECTRIC()}, 1.0);
+  let sp_d = bsdf_microfacet_ggx_sample_generalized_schlick_aniso(N, T, N, wi, 0.25, 0.06, ${DIELECTRIC()}, 1.0, vec2f(0.37, 0.61));
+  let c = i * 24u;
+  outp[c + 0u] = T.x; outp[c + 1u] = T.y; outp[c + 2u] = T.z;
+  outp[c + 3u] = onb.a.x; outp[c + 4u] = onb.a.y; outp[c + 5u] = onb.a.z;
+  outp[c + 6u] = onb.b.x; outp[c + 7u] = onb.b.y; outp[c + 8u] = onb.b.z;
+  outp[c + 9u] = ref_onb.a.x; outp[c + 10u] = ref_onb.a.y; outp[c + 11u] = ref_onb.a.z;
+  outp[c + 12u] = ref_onb.b.x; outp[c + 13u] = ref_onb.b.y; outp[c + 14u] = ref_onb.b.z;
+  outp[c + 15u] = ev_m.eval.x; outp[c + 16u] = ev_m.pdf;
+  outp[c + 17u] = f32(sp_m.label); outp[c + 18u] = sp_m.eval.x; outp[c + 19u] = sp_m.pdf;
+  outp[c + 20u] = ev_d.eval.x; outp[c + 21u] = ev_d.pdf;
+  outp[c + 22u] = f32(sp_d.label); outp[c + 23u] = sp_d.eval.x;
+}`;
+  const ID = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  // X 缩放 10 倍（Blender Z-up → 北冥 Y-up 后）：W^{-T} A 行为 (0.1,0,0), (0,0,1), (0,-1,0)，16 位法线量化偏角 1.52e-5 被放大 10× 至 1.52e-4
+  const SX10 = [[0.1, 0, 0], [0, 0, 1], [0, -1, 0]];
+  const cases = [
+    // [label, kind, N, T, gen, rows, expectOnbA (null 表示应回退 make_orthonormals(N))]
+    ['零切线', 0, [1, 0, 0], [0, 0, 0], [0, 0, 0], ID, null],
+    ['与 N 同向', 0, [1, 0, 0], [1, 0, 0], [0, 0, 0], ID, null],
+    ['与 N 反向', 0, [0, 0, 1], [0, 0, -2], [0, 0, 0], ID, null],
+    ['极小共线切线', 0, [1, 0, 0], [1e-25, 0, 0], [0, 0, 0], ID, null],
+    ['极大共线切线', 0, [1, 0, 0], [1e25, 0, 0], [0, 0, 0], ID, null],
+    ['NaN 切线', 0, [1, 0, 0], [NaN, 1, 0], [0, 0, 0], ID, null],
+    ['Inf 切线', 0, [1, 0, 0], [Infinity, 0, 0], [0, 0, 0], ID, null],
+    ['x=0 YZ 平面径向 Z（t||N）', 1, [1, 0, 0], [0, 0, 0], [0.5, 0.25, 0.7], ID, null],
+    ['x=0 YZ 平面径向 Z（含 16 位法线量化偏角）', 1, [0.9999999, 1.52e-5, 0], [0, 0, 0], [0.5, 0.25, 0.7], ID, null],
+    ['x=0 YZ 平面径向 Z + X 缩放 10 倍（放大后偏角 1.52e-4）', 1, [0.99999999, 0, -1.52e-4], [0, 0, 0], [0.5, 0.25, 0.7], SX10, null],
+    ['径向 Z 轴心（t=0）', 1, [0, 0, 1], [0, 0, 0], [0.5, 0.5, 0.3], ID, null],
+    ['径向 Z 非有限输入', 1, [1, 0, 0], [0, 0, 0], [NaN, 0.2, 0.3], ID, null],
+    // 尺度不变正例：极短与极大但方向有效的切线必须保持方向（不误回退到 make_orthonormals(N)）
+    ['极短正交切线（1e-25）保持方向', 0, [1, 0, 0], [0, 1e-25, 0], [0, 0, 0], ID, [0, 1, 0]],
+    ['极大正交切线（1e25）保持方向', 0, [1, 0, 0], [0, 1e25, 0], [0, 0, 0], ID, [0, 1, 0]],
+    ['径向 Z 极短有效切线（1e-18）保持方向', 1, [1, 0, 0], [0, 0, 0], [0.5 + 1e-7, 0.5, 0.5], [[1e-11, 0, 0], [0, 1e-11, 0], [0, 0, 1e-11]], [0, 1, 0]],
+  ];
+  const input = Float32Array.from(cases.flatMap(([, k, N, T, g, rows]) => [k, ...N, ...T, ...g, ...rows[0], ...rows[1], ...rows[2]]));
+  const r = await gpuOnly(t, () => runGpu([{ name: 'degen_tangent', code, input, n: cases.length, nOut: 24 }]));
+  if (!r) return;
+  const out = r.outputs[0];
+  for (let i = 0; i < cases.length; i++) {
+    const [label, kind, , , , , expectA] = cases[i];
+    const row = out.subarray(i * 24, (i + 1) * 24);
+    for (let k = kind === 1 ? 0 : 3; k < 24; k++) {
+      assert.ok(Number.isFinite(row[k]), `${label} 输出[${k}] 非有限：${row[k]}`);
+    }
+    if (expectA === null) {
+      // 退化切线必须回退到 make_orthonormals(N)
+      for (let k = 0; k < 6; k++) {
+        assert.ok(Math.abs(row[3 + k] - row[9 + k]) < 1e-5, `${label} 正交基[${k}] 未回退到 make_orthonormals(N)：${row[3 + k]} vs ${row[9 + k]}`);
+      }
+      if (kind === 1) {
+        for (let k = 0; k < 3; k++) {
+          assert.ok(Math.abs(row[k] - row[9 + k]) < 1e-5, `${label} 径向切线[${k}] 未回退到 make_orthonormals(N).a：${row[k]} vs ${row[9 + k]}`);
+        }
+      }
+    } else {
+      // 极短/极大有效切线必须保持原方向，不得被绝对阈值误判为退化
+      for (let k = 0; k < 3; k++) {
+        assert.ok(Math.abs(row[3 + k] - expectA[k]) < 1e-5, `${label} 正交基 a[${k}] 未保持方向：${row[3 + k]} vs ${expectA[k]}`);
+      }
+      if (kind === 1) {
+        for (let k = 0; k < 3; k++) {
+          assert.ok(Math.abs(row[k] - expectA[k]) < 1e-5, `${label} 径向切线[${k}] 未保持方向：${row[k]} vs ${expectA[k]}`);
+        }
+      }
+    }
+    assert.ok(row[15] > 0 && row[16] > 0, `${label} 金属 GGX 求值丢失：eval=${row[15]} pdf=${row[16]}`);
+    assert.ok(row[17] > 0 && row[18] > 0 && row[19] > 0, `${label} 金属 GGX 采样丢失：label=${row[17]} eval=${row[18]} pdf=${row[19]}`);
+    assert.ok(row[20] > 0 && row[21] > 0, `${label} 电介质 GGX 求值丢失：eval=${row[20]} pdf=${row[21]}`);
+    assert.ok(row[22] > 0 && row[23] > 0, `${label} 电介质 GGX 采样丢失：label=${row[22]} eval=${row[23]}`);
   }
 });

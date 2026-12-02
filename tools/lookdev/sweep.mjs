@@ -112,7 +112,7 @@ export const command = defineCommand({
     out: { type: 'string', arg: '<目录>', describe: '产物目录（默认 <作品目录>/out/lookdev/<名字>）' },
   },
   examples: ['node tools/lookdev/sweep.mjs films/my-film --t 1.5,6.5 --look kuwahara.radius=2,3,4 --look grade.warmth=0.12,0.2 --query notext=1', 'node tools/lookdev/sweep.mjs . --t 1.5 --q test=look --q kr=3,5,7'],
-  exitCodes: { 0: '成功', 1: '页面报错或渲染失败', 2: '用法错误', 3: '缺 ffmpeg 或浏览器', 130: '被 Ctrl+C 中断，已关浏览器' },
+  exitCodes: { 0: '成功', 1: '页面报错或渲染失败', 2: '用法错误', 3: '缺 ffmpeg 或浏览器', 124: '超时，已终止子进程并清理', 130: '被 Ctrl+C 中断，已清理', 143: '被终止，已清理' },
   async run(ctx) {
     const opts = ctx.opts, out = (file, kind) => outputs.push({ path: rel(file), sha256: sha256(fs.readFileSync(file)), kind }), log = m => ctx.log.info(m);
     const outputs = [];
@@ -137,15 +137,23 @@ export const command = defineCommand({
     const [w, h] = [+m[1], +m[2]];
     const thumb = opts.thumb ?? 480;
     if (!(Number.isInteger(thumb) && thumb >= 64 && thumb % 2 === 0)) throw new CliError('usage.bad-thumb', `--thumb 要是 ≥64 的偶数，收到 ${opts.thumb}`, null);
+    const spec = { film: rel(dir), times, axes: axes.map(({ kind, key, vals }) => ({ kind, key, vals })), size: [w, h], query: opts.query || '' };
+    const name = opts.name || `sweep-${sha256(JSON.stringify(spec)).slice(0, 10)}`;
+    if (!/^[\w.-]+$/.test(name) || name === '.' || name === '..') {
+      throw new CliError('usage.bad-name', `--name ${name} 只能用字母、数字、点、连字符、下划线，且不能是 . 或 ..`, null);
+    }
+    const lookdevRoot = path.resolve(dir, 'out', 'lookdev');
+    const defaultOutDir = path.resolve(lookdevRoot, name);
+    const relToLookdev = path.relative(lookdevRoot, defaultOutDir);
+    if (!relToLookdev || relToLookdev === '..' || relToLookdev.startsWith(`..${path.sep}`) || path.isAbsolute(relToLookdev)) {
+      throw new CliError('usage.bad-name', `--name ${name} 不能跳出 ${rel(lookdevRoot)}`, null);
+    }
     const FF = ffmpegBins(ctx.env).ffmpeg;
     const frameMs = (Number(ctx.env.BEIMING_FRAME_TIMEOUT) > 0 ? Number(ctx.env.BEIMING_FRAME_TIMEOUT) : 300) * 1e3;
     const ff = runFF(FF, ['-version'], 30e3, '-version ');
     if (ff.error || ff.status !== 0) throw new CliError('env.no-ffmpeg', `找不到 ffmpeg（拼网格要用；试的是 ${FF}）`, '装 FFmpeg ≥ 7 并放进 PATH，或设 FFMPEG 为完整路径（npm run env:doctor 会检查）');
 
-    const spec = { film: rel(dir), times, axes: axes.map(({ kind, key, vals }) => ({ kind, key, vals })), size: [w, h], query: opts.query || '' };
-    const name = opts.name || `sweep-${sha256(JSON.stringify(spec)).slice(0, 10)}`;
-    if (!/^[\w.-]+$/.test(name)) throw new CliError('usage.bad-name', `--name ${name} 只能用字母、数字、点、连字符、下划线`, null);
-    const outDir = path.resolve(opts.out || path.join(dir, 'out', 'lookdev', name));
+    const outDir = opts.out ? path.resolve(opts.out) : defaultOutDir;
     fs.mkdirSync(outDir, { recursive: true });
     for (const f of fs.readdirSync(outDir)) if (/^cell-\d+-t[\d.]+\.png$/.test(f)) fs.rmSync(path.join(outDir, f));   // 只清本工具的旧产物
 

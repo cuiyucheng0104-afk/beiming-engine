@@ -14,7 +14,7 @@ import { compareFrames, summaryLine, worstStats } from './lib/compare.mjs';
 import { headCommit, resolveCommit, commitExists, pixelTreeDigest, dirtyPixelPaths, withSnapshot, runId, isGitRepo, PIXEL_PATHS } from './lib/git.mjs';
 import {
   platformRel, readPlatform, writePlatform, emptyPlatform, referencePath, toBaseline, validateManifest, diffFrames,
-  appendApproval, readManifest, listManifests, listReferences, APPROVALS, PK_RE, REFERENCE_DIR,
+  appendApproval, appendApprovals, readManifest, listManifests, listReferences, APPROVALS, PK_RE, REFERENCE_DIR,
 } from './lib/manifest.mjs';
 import { decodePNG, encodePNG } from './lib/png.mjs';
 import { contactSheet, downscale } from './lib/metrics.mjs';
@@ -435,18 +435,21 @@ async function cmdUpdate(opts, sets, { reference = false } = {}) {
     log(`${s} → ${rel(target)}${reference ? '' : ` 的 ${s}`}：${before ? `新增 ${d.added.length}、删除 ${d.removed.length}、像素变化 ${d.changed.length}` : `首次建立（${baseline.frames.length} 帧）`}${same ? '（与现有基线逐帧相同）' : ''}`);
     result.push({ set: s, manifest: rel(target), platformKey: m.platformKey, device: m.device, frames: baseline.frames.length, before: before?.framesDigest ?? null, after: baseline.framesDigest, ...d, dryRun: !!opts.dryRun, ...(reference ? { referenceId: opts.id } : {}) });
     if (opts.dryRun) continue;
-    if (reference) {
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, JSON.stringify(baseline, null, 1) + '\n');
-    } else {
-      docs[m.platformKey].sets[s] = baseline;
-      writePlatform(ROOT, m.platformKey, docs[m.platformKey]);
-    }
-    appendApproval(ROOT, {
+    const persisted = appendApproval(ROOT, {
       at: approval.at, kind: reference ? 'style-reference' : 'golden-baseline', ...(reference ? { referenceId: opts.id } : {}),
       set: s, platformKey: m.platformKey, device: m.device, by: approval.by, reason: approval.reason, commit: sha,
       ...(opts.ref ? { ref: opts.ref } : {}), before: before?.framesDigest ?? null, after: baseline.framesDigest, setHash: baseline.setHash, ...d,
     });
+    if (persisted?.at) baseline.approval.at = persisted.at;
+    if (reference) {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      const tmp = `${target}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(baseline, null, 1) + '\n');
+      try { fs.renameSync(tmp, target); } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
+    } else {
+      docs[m.platformKey].sets[s] = baseline;
+      writePlatform(ROOT, m.platformKey, docs[m.platformKey]);
+    }
     if (!outputs.some(o => o.file === target)) outputs.push({ file: target, kind: reference ? 'style-reference' : 'golden-manifest' });
   }
   const outs = outputs.map(o => out(o.file, o.kind));
@@ -465,7 +468,7 @@ async function cmdApprove(opts, sets) {
   const pk = opts.platform;
   const doc = readPlatformSafe(pk);
   if (!doc) throw new CliError('contract.no-candidate', `没有 ${platformRel(pk)}`, { hint: `先在 ${pk} 上 capture --platform ${pk}（CI 的 smoke-render 首次运行会采集并上传工件 golden-capture，在仓库根目录解开）`, exitCode: EXIT.CONTRACT });
-  const at = new Date().toISOString(), result = [];
+  const at = new Date().toISOString(), result = [], pending = [];
   const commit = opts.commit ? resolveCommit(ROOT, opts.commit) : null;
   for (const s of names) {
     const c = doc.sets[s];
@@ -482,19 +485,24 @@ async function cmdApprove(opts, sets) {
       });
     }
     const approval = { by: opts.by.trim(), reason: opts.reason.trim(), commit: sha, at, ...(opts.ref ? { ref: opts.ref } : {}) };
-    const { status, ...rest } = c;
+    const { status: _status, ...rest } = c;
     const baseline = { ...rest, source: { ...c.source, commit: sha, ...(sha !== c.source.commit ? { capturedAt: c.source.commit } : {}) }, approval };
-    result.push({ set: s, platformKey: pk, commit: sha, capturedAt: c.source.commit, frames: c.frameCount, after: c.framesDigest, dryRun: !!opts.dryRun });
-    log(`${s}（${pk}）：候选 ${c.frameCount} 帧转正，登记提交 ${sha.slice(0, 12)}${sha !== c.source.commit ? `（采集于 ${c.source.commit.slice(0, 12)}，像素路径摘要一致）` : ''}`);
-    if (opts.dryRun) continue;
-    doc.sets[s] = baseline;
-    appendApproval(ROOT, {
+    const rec = {
       at, kind: 'golden-baseline', set: s, platformKey: pk, device: c.device, by: approval.by, reason: approval.reason, commit: sha,
       ...(opts.ref ? { ref: opts.ref } : {}), capturedAt: c.source.commit, before: null, after: c.framesDigest, setHash: c.setHash,
-      added: c.frames.length, removed: 0, changed: 0,
-    });
+      ...diffFrames(null, c.frames),
+    };
+    pending.push({ set: s, baseline, rec, frameCount: c.frameCount, sha, capturedAt: c.source.commit });
+    result.push({ set: s, platformKey: pk, commit: sha, capturedAt: c.source.commit, frames: c.frameCount, after: c.framesDigest, dryRun: !!opts.dryRun });
+  }
+  for (const p of pending) {
+    log(`${p.set}（${pk}）：候选 ${p.frameCount} 帧转正，登记提交 ${p.sha.slice(0, 12)}${p.sha !== p.capturedAt ? `（采集于 ${p.capturedAt.slice(0, 12)}，像素路径摘要一致）` : ''}`);
   }
   if (opts.dryRun) return { data: result };
+  const persisted = appendApprovals(ROOT, pending.map(p => p.rec));
+  pending.forEach((p, i) => {
+    doc.sets[p.set] = { ...p.baseline, approval: { ...p.baseline.approval, at: persisted[i].at } };
+  });
   const f = writePlatform(ROOT, pk, doc);
   return { outputs: [out(f, 'golden-manifest'), out(path.join(ROOT, APPROVALS), 'approval-log')], data: result };
 }
@@ -658,7 +666,7 @@ export const command = defineCommand({
     'node tools/baseline/golden.mjs compare --set beiming-core,lab,templates --strict',
     'node tools/baseline/golden.mjs compare --set lab --perturb lw=2            # 灵敏度自检：应当 exit 4',
     'node tools/baseline/golden.mjs compare --set beiming-core --against HEAD~3   # 二分是哪个提交改了像素',
-    'BEIMING_ANGLE=swiftshader node tools/baseline/golden.mjs compare --set beiming-core --set lab --platform linux-swiftshader --json   # CI 冒烟同款',
+    'BEIMING_ANGLE=swiftshader node tools/baseline/golden.mjs compare --set ci --platform linux-swiftshader --json   # CI 冒烟同款',
     'node tools/baseline/golden.mjs update --set lab --by 集成负责人 --reason "PR #12 有意改墨线" --commit HEAD --ref <PR 链接>',
   ],
   exitCodes: {

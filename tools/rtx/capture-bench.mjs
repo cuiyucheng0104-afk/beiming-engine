@@ -17,7 +17,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { parseArgs } from 'node:util';
-import { openFilm, renderFrame } from '../../engine/render/page.mjs';
+import { openFilm, renderFrame, closeServer } from '../../engine/render/page.mjs';
 import { COLOR, x264Args, TAGS, FFMPEG } from '../../engine/render/lib/ffmpeg.mjs';
 
 const require = createRequire(import.meta.url);
@@ -126,26 +126,40 @@ async function lane(name, f, a, b, file, settle) {
   const p = spawn(ff, ['-y', '-loglevel', 'error', ...m.input, '-vf', m.vf, ...m.enc, ...TAGS, file], { stdio: ['pipe', 'ignore', 'inherit'] });
   const exited = new Promise(r => { p.once('close', r); p.once('error', () => r(-1)); });
   p.stdin.on('error', () => {});
-  let wss = null, grabMs = 0;
-  if (m.ws) {
-    wss = new WSS({ host: '127.0.0.1', port: 0, perMessageDeflate: false, maxPayload: 64 << 20 });
-    await new Promise(r => wss.once('listening', r));
-    // 一帧写进 FFmpeg（管道满了等 drain）之后才回执，页面收到回执才渲下一帧
-    wss.on('connection', sock => sock.on('message', data => { const ack = () => sock.send('k'); if (p.stdin.write(data)) ack(); else p.stdin.once('drain', ack); }));
-    await f.page.evaluate(url => window.__cap.open(url), `ws://127.0.0.1:${wss.address().port}`);
+  let wss = null, grabMs = 0, wsOpened = false, finished = false;
+  try {
+    if (m.ws) {
+      wss = new WSS({ host: '127.0.0.1', port: 0, perMessageDeflate: false, maxPayload: 64 << 20 });
+      await new Promise((res, rej) => { wss.once('listening', res); wss.once('error', rej); });
+      // 一帧写进 FFmpeg（管道满了等 drain）之后才回执，页面收到回执才渲下一帧
+      wss.on('connection', sock => sock.on('message', data => { const ack = () => sock.send('k'); if (p.stdin.write(data)) ack(); else p.stdin.once('drain', ack); }));
+      await f.page.evaluate(url => window.__cap.open(url), `ws://127.0.0.1:${wss.address().port}`);
+      wsOpened = true;
+    }
+    for (let i = a; i < b; i++) {
+      const s = now(), t = i / FPS;
+      if (m.ws) await f.page.evaluate(async ({ t, mode }) => { await window.render(t); await window.__cap.send(mode); }, { t, mode: m.ws });
+      else { const img = await m.grab(f, t, settle); if (!p.stdin.write(img)) await Promise.race([new Promise(r => p.stdin.once('drain', r)), exited]); }
+      grabMs += now() - s;
+    }
+    if (wsOpened) {
+      await f.page.evaluate(() => window.__cap.shut());
+      wsOpened = false;
+    }
+    p.stdin.end();
+    const code = await exited;
+    finished = true;
+    if (code !== 0) throw new Error(`${name}：FFmpeg 退出码 ${code}`);
+    return { grabMs, bytes: fs.statSync(file).size };
+  } finally {
+    if (wsOpened) await f.page.evaluate(() => window.__cap.shut()).catch(() => {});
+    if (wss) { try { wss.close(); } catch { /* 忽略清理异常 */ } }
+    if (!finished) {
+      try { p.stdin.destroy(); } catch { /* 忽略 */ }
+      try { if (p.exitCode === null && !p.killed) p.kill('SIGKILL'); } catch { /* 忽略 */ }
+      await Promise.race([exited, new Promise(r => setTimeout(r, 3000))]);
+    }
   }
-  for (let i = a; i < b; i++) {
-    const s = now(), t = i / FPS;
-    if (m.ws) await f.page.evaluate(async ({ t, mode }) => { await window.render(t); await window.__cap.send(mode); }, { t, mode: m.ws });
-    else { const img = await m.grab(f, t, settle); if (!p.stdin.write(img)) await Promise.race([new Promise(r => p.stdin.once('drain', r)), exited]); }
-    grabMs += now() - s;
-  }
-  if (m.ws) await f.page.evaluate(() => window.__cap.shut());
-  p.stdin.end();
-  const code = await exited;
-  wss?.close();
-  if (code !== 0) throw new Error(`${name}：FFmpeg 退出码 ${code}`);
-  return { grabMs, bytes: fs.statSync(file).size };
 }
 
 async function runMethod(name, films, lanesN, settle) {
@@ -176,53 +190,61 @@ const load = () => ({ loadavg1: +os.loadavg()[0].toFixed(2), cpus: os.cpus().len
 
 // ── 起浏览器、装页内读回、预热 ──
 const info = { loadBefore: load(), node: process.version, platform: process.platform, frames: TOTAL, reps: REPS, lanes: LANE_LIST, size: [W, H] };
-let t = now();
-const first = await openFilm(dir, { handleSignals: false });
-info.setupFirstSeconds = +((now() - t) / 1000).toFixed(2);
-t = now();
-const rest = await Promise.all(Array.from({ length: LANES - 1 }, () => openFilm(dir, { handleSignals: false })));
-info.setupOtherLanesSeconds = +((now() - t) / 1000).toFixed(2);
-const films = [first, ...rest];
-info.gpu = first.gpu; info.angle = first.info.angle;
-const settle = first.info.angle === 'vulkan' ? 'raf2' : 'none';   // 与出片链路的 --settle auto 相同
-info.settleForScreenshots = settle;
-// 页面的请求拦截会让 WebSocket 之外的本地连接判成外网：实验里整个摘掉
-for (const f of films) { await f.page.unroute('**/*'); info.page = await f.page.evaluate(install); }
-t = now();
-await Promise.all(films.map(async f => { for (let i = 0; i < TOTAL; i += 8) { await renderFrame(f, i / FPS, { settle }); await f.capture('png'); } }));
-info.warmPassSeconds = +((now() - t) / 1000).toFixed(2);
-say(`开始时负载 ${info.loadBefore.loadavg1}（${info.loadBefore.cpus} 核），显卡占用 ${info.loadBefore.gpu ?? '未知'}`);
-say(`显卡：${info.gpu}（${info.angle}）；首个浏览器 ${info.setupFirstSeconds} 秒，其余 ${LANES - 1} 路 ${info.setupOtherLanesSeconds} 秒，预热 ${info.warmPassSeconds} 秒`);
-
-// ── 画面一致性：同一次渲染下「截图」对「读画布」；同一帧渲两遍是否一致 ──
 const fidelity = [];
-for (const fr of [30, 120, 200].filter(x => x < TOTAL)) {
-  await renderFrame(first, fr / FPS, { settle });
-  const png = await first.capture('png');
-  const refRgba = run(['-loglevel', 'error', '-f', 'image2pipe', '-c:v', 'png', '-i', '-', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-'], png).stdout;
-  const refNv12 = run(['-loglevel', 'error', '-f', 'image2pipe', '-c:v', 'png', '-i', '-', '-vf', COLOR.png, '-f', 'rawvideo', '-pix_fmt', 'nv12', '-'], png).stdout;
-  const rgba = await grabNoRender('rgba')(first), nv12 = await grabNoRender('nv12')(first);
-  const again = await grabB64('rgba')(first, fr / FPS);
-  fidelity.push({ frame: fr, rgb: diff(refRgba, rgba, { skipAlpha: true }), y: diff(refNv12.subarray(0, W * H), nv12.subarray(0, W * H)),
-    uv: diff(refNv12.subarray(W * H), nv12.subarray(W * H)), rerender: diff(rgba, again, { skipAlpha: true }) });
-}
-// 页内纯读回耗时（不含把像素传出浏览器），24 帧取中位数
 const inPage = {};
-for (const mode of ['rgba', 'nv12']) {
-  const xs = [];
-  for (let i = 0; i < 24; i++) xs.push(await first.page.evaluate(async ({ t, mode }) => { await window.render(t); return window.__cap.time(mode); }, { t: Math.min(2, (TOTAL - 1) / FPS) + i / FPS / 24, mode }));
-  xs.sort((a, b) => a - b); inPage[mode] = +xs[12].toFixed(2);
-}
-
-// ── 计时 ──
-const hasNvenc = /h264_nvenc/.test(run(['-hide_banner', '-encoders']).stdout?.toString() ?? '');
-const usable = name => METHODS[name] && (hasNvenc || !/nvenc/.test(name));
-const SINGLE = (opt.single?.split(',') ?? Object.keys(METHODS)).filter(usable), MULTI = opt.multi.split(',').filter(usable);
-if (!SINGLE.includes('png')) SINGLE.unshift('png');   // 成片对比的参照
 const results = [];
-for (const name of SINGLE) results.push(await runMethod(name, films, 1, settle));
-for (const n of LANE_LIST.filter(n => n > 1)) for (const name of MULTI) results.push(await runMethod(name, films, n, settle));
-await Promise.all(films.map(f => f.close()));
+const films = [];
+try {
+  let t = now();
+  const first = await openFilm(dir, { handleSignals: false });
+  films.push(first);
+  info.setupFirstSeconds = +((now() - t) / 1000).toFixed(2);
+  t = now();
+  const restSettled = await Promise.allSettled(Array.from({ length: LANES - 1 }, () => openFilm(dir, { handleSignals: false })));
+  for (const r of restSettled) if (r.status === 'fulfilled') films.push(r.value);
+  const failedOpen = restSettled.find(r => r.status === 'rejected');
+  if (failedOpen) throw failedOpen.reason;
+  info.setupOtherLanesSeconds = +((now() - t) / 1000).toFixed(2);
+  info.gpu = first.gpu; info.angle = first.info.angle;
+  const settle = first.info.angle === 'vulkan' ? 'raf2' : 'none';   // 与出片链路的 --settle auto 相同
+  info.settleForScreenshots = settle;
+  // 页面的请求拦截会让 WebSocket 之外的本地连接判成外网：实验里整个摘掉
+  for (const f of films) { await f.page.unroute('**/*'); info.page = await f.page.evaluate(install); }
+  t = now();
+  await Promise.all(films.map(async f => { for (let i = 0; i < TOTAL; i += 8) { await renderFrame(f, i / FPS, { settle }); await f.capture('png'); } }));
+  info.warmPassSeconds = +((now() - t) / 1000).toFixed(2);
+  say(`开始时负载 ${info.loadBefore.loadavg1}（${info.loadBefore.cpus} 核），显卡占用 ${info.loadBefore.gpu ?? '未知'}`);
+  say(`显卡：${info.gpu}（${info.angle}）；首个浏览器 ${info.setupFirstSeconds} 秒，其余 ${LANES - 1} 路 ${info.setupOtherLanesSeconds} 秒，预热 ${info.warmPassSeconds} 秒`);
+
+  // ── 画面一致性：同一次渲染下「截图」对「读画布」；同一帧渲两遍是否一致 ──
+  for (const fr of [30, 120, 200].filter(x => x < TOTAL)) {
+    await renderFrame(first, fr / FPS, { settle });
+    const png = await first.capture('png');
+    const refRgba = run(['-loglevel', 'error', '-f', 'image2pipe', '-c:v', 'png', '-i', '-', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-'], png).stdout;
+    const refNv12 = run(['-loglevel', 'error', '-f', 'image2pipe', '-c:v', 'png', '-i', '-', '-vf', COLOR.png, '-f', 'rawvideo', '-pix_fmt', 'nv12', '-'], png).stdout;
+    const rgba = await grabNoRender('rgba')(first), nv12 = await grabNoRender('nv12')(first);
+    const again = await grabB64('rgba')(first, fr / FPS);
+    fidelity.push({ frame: fr, rgb: diff(refRgba, rgba, { skipAlpha: true }), y: diff(refNv12.subarray(0, W * H), nv12.subarray(0, W * H)),
+      uv: diff(refNv12.subarray(W * H), nv12.subarray(W * H)), rerender: diff(rgba, again, { skipAlpha: true }) });
+  }
+  // 页内纯读回耗时（不含把像素传出浏览器），24 帧取中位数
+  for (const mode of ['rgba', 'nv12']) {
+    const xs = [];
+    for (let i = 0; i < 24; i++) xs.push(await first.page.evaluate(async ({ t, mode }) => { await window.render(t); return window.__cap.time(mode); }, { t: Math.min(2, (TOTAL - 1) / FPS) + i / FPS / 24, mode }));
+    xs.sort((a, b) => a - b); inPage[mode] = +xs[12].toFixed(2);
+  }
+
+  // ── 计时 ──
+  const hasNvenc = /h264_nvenc/.test(run(['-hide_banner', '-encoders']).stdout?.toString() ?? '');
+  const usable = name => METHODS[name] && (hasNvenc || !/nvenc/.test(name));
+  const SINGLE = (opt.single?.split(',') ?? Object.keys(METHODS)).filter(usable), MULTI = opt.multi.split(',').filter(usable);
+  if (!SINGLE.includes('png')) SINGLE.unshift('png');   // 成片对比的参照
+  for (const name of SINGLE) results.push(await runMethod(name, films, 1, settle));
+  for (const n of LANE_LIST.filter(n => n > 1)) for (const name of MULTI) results.push(await runMethod(name, films, n, settle));
+} finally {
+  await Promise.allSettled(films.map(f => f.close()));
+  await closeServer();
+}
 info.loadAfter = load();
 
 // ── 成片对比：各方法的单路成片逐帧对 PNG 路径的成片 ──

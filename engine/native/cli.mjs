@@ -48,15 +48,36 @@ export const onCleanup = fn => { cleanups.push(fn); return fn; };
 export const offCleanup = fn => { const i = cleanups.indexOf(fn); if (i >= 0) cleanups.splice(i, 1); };
 
 function killTree(child, signal = 'SIGTERM') {
-  if (!child.pid || child.exitCode !== null) return;
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
   try {
     if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { timeout: 10000, windowsHide: true });
     else process.kill(-child.pid, signal);
   } catch { try { child.kill(signal); } catch { /* 已退出 */ } }
 }
+function waitChildExit(child, ms = 3000) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise(resolve => {
+    let settled = false;
+    const done = ok => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.off('close', onDone);
+      resolve(ok);
+    };
+    const onDone = () => done(true);
+    const timer = setTimeout(() => done(child.exitCode !== null || child.signalCode !== null), ms);
+    timer.unref?.();
+    child.once('close', onDone);
+  });
+}
 export async function cleanupAll() {
-  for (const c of [...children]) killTree(c, 'SIGKILL');
-  for (const fn of cleanups.splice(0).reverse()) { try { await fn(); } catch { /* 清理尽力而为 */ } }
+  const list = [...children];
+  for (const c of list) killTree(c, 'SIGKILL');
+  const exited = await Promise.all(list.map(c => waitChildExit(c, 3000)));
+  const allExited = exited.every(Boolean) && [...children].every(c => c.exitCode !== null || c.signalCode !== null);
+  for (const fn of cleanups.splice(0).reverse()) { try { await fn({ allExited }); } catch { /* 清理尽力而为 */ } }
+  return { allExited };
 }
 
 export function bind(ctx) {

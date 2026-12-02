@@ -1,7 +1,7 @@
 // blender.cycles 的自测。本机有 Blender 时实跑，没有时跳过（只跑单元测试的 CI、Windows 机器）。
 // 一、在后台 Blender 里直接调 create：渲染器是 Cycles（不是 EEVEE）、快门从帧起点打开、降噪器是 OIDN 并放在显卡上、
 //     反弹次数和间接光钳制照参数写；别的东西把渲染器改成 EEVEE 之后 apply 报错，不照常出帧。
-// 二、经 Blender 帧源出例子片子 film-min 的 s01：草稿档低采样加降噪，降噪跑在显卡后端上（元数据 source.denoise 是 oidn-gpu）；
+// 二、经 Blender 帧源出例子片子 film-min 的 s01：草稿档低采样加降噪，按显卡 OIDN 能力写 oidn-gpu 或回退 oidn-cpu；
 //     终稿档的每像素采样数是镜头 tiers.final.samples，同样开启 OIDN 降噪。渲染产物在系统临时目录里，跑完删掉。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -67,7 +67,7 @@ describe('blender.cycles 实跑', { concurrency: false }, () => {
     });
   });
 
-  test('经帧源出帧：草稿档与终稿档降噪均跑在显卡上，终稿档取 tiers.final.samples', { skip: !BLENDER && '本机没有 Blender', timeout: 600000 }, async (t) => {
+  test('经帧源出帧：草稿档与终稿档降噪按显卡 OIDN 能力选择设备，终稿档取 tiers.final.samples', { skip: !BLENDER && '本机没有 Blender', timeout: 600000 }, async (t) => {
     const film = JSON.parse(await readFile(join(BEIMING, 'kernel/contracts/examples/film-min/film.json'), 'utf8'));
     const shot = film.shots.find((s) => s.id === 's01');
     const lib = await loadCards(DIRS), assets = await loadAssets();
@@ -87,12 +87,13 @@ describe('blender.cycles 实跑', { concurrency: false }, () => {
       };
       const draft = await render('draft', 0.25);
       assert.equal(draft.source.samples, shot.tiers.draft.samples);
-      if (src.device.backend === 'CPU') { t.skip('本机 Blender 没有可用的显卡后端，验不了降噪跑在显卡上'); return; }
-      t.diagnostic(`后端 ${src.device.backend}（${src.device.gpu}），草稿档降噪 ${draft.source.denoise}`);
-      assert.deepEqual([draft.source.backend, draft.source.denoise], [src.device.backend, 'oidn-gpu']);
+      if (src.device.backend === 'CPU') { t.skip('本机 Blender 没有可用的显卡后端，验不了显卡渲染与降噪设备选择'); return; }
+      const expectedDenoise = src.device.oidnGpu ? 'oidn-gpu' : 'oidn-cpu';
+      t.diagnostic(`后端 ${src.device.backend}（${src.device.gpu}），oidnGpu=${src.device.oidnGpu}，草稿档降噪 ${draft.source.denoise}`);
+      assert.deepEqual([draft.source.backend, draft.source.denoise], [src.device.backend, expectedDenoise]);
       const final = await render('final', 0.125);
       assert.equal(final.source.samples, shot.tiers.final.samples);
-      assert.deepEqual([final.source.backend, final.source.denoise], [src.device.backend, 'oidn-gpu']);
+      assert.deepEqual([final.source.backend, final.source.denoise], [src.device.backend, expectedDenoise]);
     } finally {
       await src.stop();
       await rm(root, { recursive: true, force: true });

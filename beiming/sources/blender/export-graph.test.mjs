@@ -270,19 +270,56 @@ test('实渲对照：Cycles 与核心对同一棵节点树渲出的漫反射颜�
   // 法线：平面上两边几乎相同（约 0.001）；凹凸与常数法线上 Cycles 会把背离视线的法线拉回来、核心的凹凸偏导用光线锥估，
   // 两样都在核心一侧，量得 0.02 到 0.04；轴换错或凹凸方向反了差 0.5 以上
   const NORMAL = { c: 0.04, c0: 0.04, g: 0.05 };
+  // 光泽通道（高光等级、各向异性、切线）：glossyColor 实测 0.00013–0.00032，glossyDirect 实测 0.0016–0.0027；
+  // 负对照（高光等级改回 0.5 使 glossyColor 差 0.028–0.045；关各向异性/去旋转/切线轴 X→Z 使 glossyDirect 差 0.076–0.166）
+  const GLOSSY_COLOR = 0.005;
+  const GLOSSY_DIRECT = 0.015;
+  const NEG_SPEC = { n1_spec_hi: 'spec05', n1_spec_lo: 'spec05', n1_spec_link: 'spec05' };
+  const NEG_DIR = { n1_aniso_metal: ['iso'], n1_aniso_diel: ['rot0', 'iso'], n1_tan_x: ['axisZ'], n1_tan_degen_yz: ['rot25', 'iso'], n1_tan_degen_yz_sx10: ['rot25', 'iso'] };
   for (const row of results) {
-    t.diagnostic(`${row.case}：${JSON.stringify(row.export ?? { color: row.color, normal: row.normal })}`);
+    const isDegen = row.case === 'n1_tan_degen_yz' || row.case === 'n1_tan_degen_yz_sx10';
+    t.diagnostic(`${row.case}：${JSON.stringify(row.export ?? { color: row.color, normal: row.normal, ...(row.case.startsWith('n1_') ? { glossyColor: row.glossyColor, glossyDirect: row.glossyDirect, negatives: row.negatives, ...(isDegen ? { coreGlossyDirectFinite: row.coreGlossyDirectFinite, coreGlossyDirectZeroFrac: row.coreGlossyDirectZeroFrac, ...(row.zeroTangent ? { zeroTangent: row.zeroTangent } : {}) } : {}) } : {}) })}`);
     if (row.case === 'f') {
       assert.equal(row.export?.code, 'contract.unsupported-input', 'f：悬空的转接点接噪声的向量必须报不支持');
       assert.ok(Math.max(...row.cyclesColorStd) > 0.01, 'f：Cycles 用生成坐标，表面上的颜色有变化');
+      continue;
+    }
+    if (row.case === 'n1_tan_uv') {
+      assert.equal(row.export?.code, 'contract.unsupported-input', 'n1_tan_uv：UV_MAP 切线节点必须报不支持');
+      assert.match(row.export?.message ?? '', /directionType uv_map/);
       continue;
     }
     assert.equal(row.export, undefined, `${row.case} 应能导出：${row.export?.message}`);
     assert.ok(row.pixels > 300, `${row.case} 的取样像素太少`);
     assert.ok(row.color.meanAbs < COLOR, `${row.case} 的颜色差 ${row.color.meanAbs}`);
     assert.ok(row.normal.meanAbs < (NORMAL[row.case] ?? 0.01), `${row.case} 的法线差 ${row.normal.meanAbs}`);
+    if (row.case.startsWith('n1_')) {
+      assert.ok(row.glossyColor.meanAbs < GLOSSY_COLOR, `${row.case} 的光泽颜色差 ${row.glossyColor.meanAbs}`);
+      assert.ok(row.glossyDirect.meanAbs < GLOSSY_DIRECT, `${row.case} 的光泽直接光差 ${row.glossyDirect.meanAbs}`);
+      if (isDegen) {
+        assert.equal(row.coreGlossyDirectFinite, true, `${row.case} 核心光泽直接光不得含 NaN/Inf`);
+        assert.equal(row.coreGlossyDirectZeroFrac, 0, `${row.case} 不得出现置黑像素：zeroFrac=${row.coreGlossyDirectZeroFrac}`);
+      }
+      if (row.zeroTangent) {
+        assert.equal(row.zeroTangent.finite, true, 'n1_tan_degen_yz 零切线不得含 NaN/Inf');
+        assert.equal(row.zeroTangent.zeroFrac, 0, `n1_tan_degen_yz 零切线不得置黑：zeroFrac=${row.zeroTangent.zeroFrac}`);
+        assert.ok(row.zeroTangent.glossyColor.meanAbs < GLOSSY_COLOR, `n1_tan_degen_yz 零切线光泽颜色差 ${row.zeroTangent.glossyColor.meanAbs}`);
+        assert.ok(row.zeroTangent.glossyDirect.meanAbs < GLOSSY_DIRECT, `n1_tan_degen_yz 零切线光泽直接光差 ${row.zeroTangent.glossyDirect.meanAbs}`);
+      }
+      if (row.case in NEG_SPEC) {
+        const neg = row.negatives[NEG_SPEC[row.case]];
+        assert.ok(neg.glossyColor.meanAbs > 0.02, `${row.case} 负对照应使光泽颜色显著偏离：${neg.glossyColor.meanAbs}`);
+      }
+      for (const nk of NEG_DIR[row.case] ?? []) {
+        const neg = row.negatives[nk];
+        assert.ok(neg.glossyDirect.meanAbs > 0.05, `${row.case} 负对照 ${nk} 应使光泽直接光显著偏离：${neg.glossyDirect.meanAbs}`);
+      }
+    }
   }
-  assert.deepEqual(results.map((x) => x.case).sort(), ['a1', 'a2', 'b', 'b0', 'c', 'c0', 'cal', 'd1', 'd2', 'd3', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm']);
+  assert.deepEqual(results.map((x) => x.case).sort(), [
+    'a1', 'a2', 'b', 'b0', 'c', 'c0', 'cal', 'd1', 'd2', 'd3', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',
+    'n1_aniso_diel', 'n1_aniso_metal', 'n1_spec_hi', 'n1_spec_link', 'n1_spec_lo', 'n1_tan_degen_yz', 'n1_tan_degen_yz_sx10', 'n1_tan_uv', 'n1_tan_x',
+  ]);
 });
 
 const DEFAULT_PRINCIPLED_ENTRY = `import bpy
@@ -337,10 +374,10 @@ def build(ctx):
     scene.camera = bpy.context.object
     bpy.ops.mesh.primitive_cube_add(location=(0, 0, 1))
     cube = bpy.context.object
-    m = bpy.data.materials.new('gloss_bad')
+    m = bpy.data.materials.new('ior_bad')
     m.use_nodes = True
     bsdf = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
-    bsdf.inputs['Specular IOR Level'].default_value = 0.8
+    bsdf.inputs['IOR'].default_value = 1.8
     cube.data.materials.append(m)
     return {'entities': [{'name': 'cube', 'class': 'part', 'objects': [cube]}]}
 `;
@@ -462,7 +499,7 @@ test('Principled BSDF 材质输入：全默认导出与改前逐字节相同，�
     const badVal = await open('badval', 'ignored-value.py');
     await assert.rejects(
       badVal.exportScenePack({ frames: [0], packId: 'pack:badval@1', label: 'badval', outDir: join(root, 'badval') }),
-      (e) => e.code === 'contract.unsupported-input' && /gloss_bad/.test(e.message) && /Specular IOR Level/.test(e.message),
+      (e) => e.code === 'contract.unsupported-input' && /ior_bad/.test(e.message) && /IOR/.test(e.message),
     );
     await badVal.close();
 
@@ -499,7 +536,7 @@ fresh_defaults = {s.identifier: export_pack.constant(s) for s in probe_bsdf.inpu
 assert defaults == fresh_defaults, 'principled_defaults 必须与新建 Principled BSDF 节点的默认值一致'
 
 recognized = set(export_pack.NODE_GRAPH.PRINCIPLED)
-assert recognized == {'Base Color', 'Metallic', 'Roughness', 'Normal', 'Emission Color', 'Emission Strength'}
+assert recognized == {'Base Color', 'Metallic', 'Roughness', 'Normal', 'Specular IOR Level', 'Anisotropic', 'Anisotropic Rotation', 'Tangent', 'Emission Color', 'Emission Strength'}
 assert set(export_pack.NODE_GRAPH.PRINCIPLED.values()) == set(export_pack.CAPS['outputs'])
 
 def mutate(socket):
@@ -597,7 +634,7 @@ print('PRINCIPLEDJSON' + json.dumps({
   assert.equal(r.status, 0, r.stderr + r.stdout);
   const data = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('PRINCIPLEDJSON')).slice(14));
   const entries = Object.entries(data.checkedValues);
-  assert.ok(entries.length >= 24, `应覆盖全部启用的忽略输入，实际 ${entries.length}`);
+  assert.ok(entries.length >= 21, `应覆盖全部启用的忽略输入，实际 ${entries.length}`);
   for (const [inputName, [matName, err]] of entries) {
     assert.ok(Array.isArray(err), `修改 ${inputName} 必须报错，实际通过了`);
     assert.equal(err[0], 'contract.unsupported-input', inputName);
@@ -643,7 +680,7 @@ out = {}
 # 差一个单精度步长：不受权重控制的输入（标量与颜色分量）
 m, b = fresh('ulp')
 b.inputs['IOR'].default_value = ulp_up(b.inputs['IOR'].default_value)
-b.inputs['Specular IOR Level'].default_value = ulp_up(b.inputs['Specular IOR Level'].default_value)
+b.inputs['Diffuse Roughness'].default_value = ulp_up(b.inputs['Diffuse Roughness'].default_value)
 tint = list(b.inputs['Specular Tint'].default_value)
 tint[1] = float(np.nextafter(np.float32(tint[1]), np.float32(0)))
 b.inputs['Specular Tint'].default_value = tint
@@ -820,5 +857,460 @@ print('TFJSON' + json.dumps({
   for (const [key, input, listed] of [['coatAlpha', 'Coat Tint', false], ['coatGreen', 'Coat Tint', true], ['sheenAlpha', 'Sheen Tint', false], ['sheenBlue', 'Sheen Tint', true]]) {
     assert.equal(data[key]?.[0], 'contract.unsupported-input', key);
     assert.equal(data[key][1].includes(input), listed, `${key}: ${data[key][1]}`);
+  }
+});
+
+const SPEC_ANISO_TAN_ENTRY = `import bpy, numpy as np
+
+
+def build(ctx):
+    scene = bpy.context.scene
+    bpy.ops.object.camera_add(location=(0, -8, 2))
+    scene.camera = bpy.context.object
+    bpy.ops.object.light_add(type='POINT', location=(2, -4, 4))
+    bpy.context.object.data.energy = 200.0
+    entities = []
+
+    def add_cube(name, loc, mat, scale=(1, 1, 1), asym=False):
+        bpy.ops.mesh.primitive_cube_add(location=loc)
+        obj = bpy.context.object
+        obj.name = name
+        obj.scale = scale
+        if asym:
+            for v in obj.data.vertices:
+                v.co = (v.co.x * 1.5 + 0.3, v.co.y * 0.5 - 0.2, v.co.z * 2.0 + 0.4)
+            obj.data.update()
+        obj.data.materials.append(mat)
+        entities.append({'name': name, 'class': 'part', 'objects': [obj]})
+        return obj
+
+    def new_mat(name):
+        m = bpy.data.materials.new(name)
+        m.use_nodes = True
+        return m, m.node_tree, next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+
+    m1, _, b1 = new_mat('spec_over')
+    b1.inputs['Specular IOR Level'].default_value = 1.25
+    add_cube('c1', (-6, 0, 1), m1)
+
+    m2, _, b2 = new_mat('spec_zero')
+    b2.inputs['Specular IOR Level'].default_value = 0.0
+    add_cube('c2', (-4, 0, 1), m2)
+
+    m3, t3, b3 = new_mat('spec_linked')
+    co3 = t3.nodes.new('ShaderNodeTexCoord')
+    nz3 = t3.nodes.new('ShaderNodeTexNoise')
+    t3.links.new(co3.outputs['Object'], nz3.inputs['Vector'])
+    t3.links.new(nz3.outputs['Fac'], b3.inputs['Specular IOR Level'])
+    add_cube('c3', (-2, 0, 1), m3)
+
+    m4, _, b4 = new_mat('aniso_default')
+    b4.inputs['Metallic'].default_value = 1.0
+    b4.inputs['Anisotropic'].default_value = 0.8
+    b4.inputs['Anisotropic Rotation'].default_value = 0.25
+    add_cube('c4', (0, 0, 1), m4, scale=(1.6, 0.8, 1.2), asym=True)
+
+    m5, t5, b5 = new_mat('aniso_tanx')
+    co5 = t5.nodes.new('ShaderNodeTexCoord')
+    nz5 = t5.nodes.new('ShaderNodeTexNoise')
+    tn5 = t5.nodes.new('ShaderNodeTangent')
+    tn5.direction_type = 'RADIAL'
+    tn5.axis = 'X'
+    t5.links.new(co5.outputs['Object'], nz5.inputs['Vector'])
+    t5.links.new(nz5.outputs['Fac'], b5.inputs['Anisotropic'])
+    t5.links.new(tn5.outputs['Tangent'], b5.inputs['Tangent'])
+    b5.inputs['Anisotropic Rotation'].default_value = 0.25
+    add_cube('c5', (2, 0, 1), m5)
+
+    m6, t6, b6 = new_mat('bevel_aniso')
+    bv6 = t6.nodes.new('ShaderNodeBevel')
+    t6.links.new(bv6.outputs['Normal'], b6.inputs['Normal'])
+    b6.inputs['Anisotropic'].default_value = 0.6
+    add_cube('c6', (4, 0, 1), m6)
+
+    m7, t7, b7 = new_mat('aniso_off')
+    b7.inputs['Anisotropic'].default_value = float(np.nextafter(np.float32(1e-5), np.float32(0)))
+    b7.inputs['Anisotropic Rotation'].default_value = 0.7
+    uv7 = t7.nodes.new('ShaderNodeTangent')
+    uv7.direction_type = 'UV_MAP'
+    t7.links.new(uv7.outputs['Tangent'], b7.inputs['Tangent'])
+    add_cube('c7', (6, 0, 1), m7)
+
+    return {'entities': entities}
+`;
+
+test('高光等级、各向异性与切线：真 Blender 导出、契约校验与核心 pack-info 读入', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'beiming-pack-aniso-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, 'scene.py'), SPEC_ANISO_TAN_ENTRY);
+  const src = await startSource({ blenderBin: BLENDER, device: 'cpu', limitMs: 60000 });
+  let pack, outDir;
+  try {
+    const shot = { id: 'aniso', in: 0, out: 1, source: 'blender', host: 'cycles', mode: 'build-script', entry: 'scene.py', colorRef: 'scene', seed: 1 };
+    const session = await src.open({ film: 'aniso', output: { size: [160, 90], fps: '24/1' }, shot }, { lock: null, tier: 'final', filmDir: root, workspace: root });
+    const opts = { frames: [0], packId: 'pack:aniso@1', label: 'aniso' };
+    const a = await session.exportScenePack({ ...opts, outDir: join(root, 'pass1') });
+    const b = await session.exportScenePack({ ...opts, outDir: join(root, 'pass2') });
+    ({ pack } = await verifyScenePackDir(a.outDir, { blenderStats: a.stats, secondPassDir: b.outDir }));
+    outDir = a.outDir;
+    await session.close();
+  } finally {
+    await src.stop();
+  }
+
+  assert.deepEqual(pack.ext['blender.unexported'], {});
+  const byName = Object.fromEntries(pack.materials.map((m) => [m.name, m]));
+  assert.equal(byName.spec_over.params.specularIorLevel, 1.25);
+  assert.equal(byName.spec_over.graph, undefined);
+  assert.equal(byName.spec_zero.params.specularIorLevel, 0);
+  assert.equal(byName.spec_zero.graph, undefined);
+  assert.equal(byName.spec_linked.params.specularIorLevel, undefined);
+  assert.ok(byName.spec_linked.graph.outputs.specularIorLevel);
+
+  assert.equal(Math.fround(byName.aniso_default.params.anisotropic), Math.fround(0.8));
+  assert.equal(byName.aniso_default.params.anisotropicRotation, 0.25);
+  assert.deepEqual(byName.aniso_default.graph.outputs, { tangent: { node: 'Default Tangent#tangent', output: 'tangent' } });
+  const adNodes = Object.fromEntries(byName.aniso_default.graph.nodes.map((n) => [n.id, n]));
+  assert.equal(adNodes['Default Tangent#tangent'].axis, 'z');
+  const s3 = Math.cbrt(1.6 * 0.8 * 1.2);
+  assert.ok(Math.abs(adNodes['Generated#blender-axes'].inputs.scale[0] - 1 / s3) < 1e-6);
+  // 网格顶点经 (x*1.5+0.3, y*0.5-0.2, z*2+0.4) 存入单精度后，自动纹理空间按单精度包围盒中点与半尺寸算
+  const f32 = Math.fround;
+  const bounds = [[-1.2, 1.8], [-0.7, 0.3], [-1.6, 2.4]].map(([lo, hi]) => [f32(0.5 * f32(f32(lo) + f32(hi))), f32(0.5 * f32(f32(hi) - f32(lo)))]);
+  const wantScale = bounds.map(([, sz]) => f32(0.5 / sz));
+  const wantLoc = bounds.map(([loc], i) => f32(-f32(f32(loc * wantScale[i]) - 0.5)));
+  assert.deepEqual(adNodes['Generated#texspace'].inputs.scale, wantScale);
+  assert.deepEqual(adNodes['Generated#texspace'].inputs.location, wantLoc);
+
+  assert.equal(byName.aniso_tanx.params.anisotropic, undefined);
+  assert.equal(byName.aniso_tanx.params.anisotropicRotation, 0.25);
+  assert.deepEqual(Object.keys(byName.aniso_tanx.graph.outputs).sort(), ['anisotropic', 'tangent']);
+  assert.equal(byName.aniso_tanx.graph.nodes.find((n) => n.type === 'tangent').axis, 'x');
+
+  assert.equal(byName.bevel_aniso.pattern, undefined, '固定链配各向异性改写成 graph，不与 pattern 并存');
+  assert.deepEqual(Object.keys(byName.bevel_aniso.graph.outputs).sort(), ['normal', 'tangent']);
+
+  assert.equal(byName.aniso_off.graph, undefined);
+  assert.equal(byName.aniso_off.params.anisotropic, undefined);
+  assert.equal(byName.aniso_off.params.anisotropicRotation, undefined);
+
+  const bin = coreRenderer();
+  if (bin.skip) {
+    t.diagnostic(`核心读入没跑：${bin.skip}`);
+    return;
+  }
+  const info = spawnSync(bin, ['pack-info', outDir, '--width', '160', '--height', '90', '--presets', PRESETS], { encoding: 'utf8' });
+  assert.equal(info.status, 0, info.stderr);
+  // 负对照：去掉各向异性材质的 tangent 输出，核心必须拒收
+  const tampered = join(root, 'tampered-no-tan');
+  await cp(outDir, tampered, { recursive: true });
+  const json = JSON.parse(await readFile(join(tampered, 'pack.json'), 'utf8'));
+  delete json.materials.find((m) => m.name === 'aniso_default').graph;
+  await writeFile(join(tampered, 'pack.json'), `${JSON.stringify(json, null, 1)}\n`);
+  const rejected = spawnSync(bin, ['pack-info', tampered, '--width', '160', '--height', '90', '--presets', PRESETS], { encoding: 'utf8' });
+  assert.notEqual(rejected.status, 0);
+  assert.equal(JSON.parse(rejected.stderr.trim().split('\n').at(-1)).error.code, 'contract.unsupported-input');
+});
+
+test('高光等级、各向异性与切线：真 Blender 不支持情形（UV_MAP、纹理空间不同、修改器、形状键、texco_mesh、发光+各向异性、越界）均明确拒收', { skip: SKIP, timeout: 60000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'beiming-pack-aniso-bad-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const code = `
+import contextlib, json, sys
+sys.path.insert(0, ${JSON.stringify(HERE)})
+import bpy, export_pack
+
+@contextlib.contextmanager
+def pose(_f):
+    yield
+
+def run_scene(tag, setup):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    cam = bpy.data.objects.new('cam', bpy.data.cameras.new('cam'))
+    scene.collection.objects.link(cam)
+    cam.location = (0, -6, 0)
+    cam.rotation_euler = (1.5707963, 0, 0)
+    scene.camera = cam
+    entities = setup(scene)
+    job = {'outDir': ${JSON.stringify(root)} + '/' + tag, 'frames': [0], 'packId': 'pack:bad@1', 'label': tag, 'sourceSha256': '0' * 64}
+    try:
+        export_pack.export_scene_pack(scene, entities, job, pose)
+        return None
+    except export_pack.GraphError as e:
+        return ['graph', e.code, str(e)]
+    except ValueError as e:
+        return ['value', str(e)]
+
+def add_box(scene, name, mat, shift=(0, 0, 0)):
+    mesh = bpy.data.meshes.new(name)
+    v = [(x + shift[0], y + shift[1], z + shift[2]) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+    faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    mesh.from_pydata(v, [], faces)
+    mesh.materials.append(mat)
+    obj = bpy.data.objects.new(name, mesh)
+    scene.collection.objects.link(obj)
+    return obj
+
+def mat(name, aniso=0.8):
+    m = bpy.data.materials.new(name); m.use_nodes = True
+    b = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    b.inputs['Anisotropic'].default_value = aniso
+    return m, m.node_tree, b
+
+def s_uv(scene):
+    m, t, b = mat('uv')
+    tn = t.nodes.new('ShaderNodeTangent'); tn.direction_type = 'UV_MAP'
+    t.links.new(tn.outputs['Tangent'], b.inputs['Tangent'])
+    o = add_box(scene, 'a', m)
+    return [{'name': 'a', 'id': 1, 'class': 'part', '_roots': [o.name]}]
+
+def s_diff_texspace(scene, aniso=0.8):
+    m, _, _ = mat('shared', aniso=aniso)
+    a = add_box(scene, 'a', m, (0, 0, 0))
+    b = add_box(scene, 'b', m, (3, 0, 0))
+    return [{'name': 'a', 'id': 1, 'class': 'part', '_roots': [a.name]}, {'name': 'b', 'id': 2, 'class': 'part', '_roots': [b.name]}]
+
+def s_modifier(scene, aniso=0.8):
+    m, _, _ = mat('mod', aniso=aniso)
+    o = add_box(scene, 'a', m)
+    o.modifiers.new('solid', 'SOLIDIFY')
+    return [{'name': 'a', 'id': 1, 'class': 'part', '_roots': [o.name]}]
+
+def s_shapekey(scene, aniso=0.8):
+    m, _, _ = mat('sk', aniso=aniso)
+    o = add_box(scene, 'a', m)
+    o.shape_key_add(name='Basis')
+    return [{'name': 'a', 'id': 1, 'class': 'part', '_roots': [o.name]}]
+
+def s_texco_mesh(scene, aniso=0.8):
+    m, _, _ = mat('tc', aniso=aniso)
+    o = add_box(scene, 'a', m)
+    ref = bpy.data.meshes.new('ref')
+    o.data.texco_mesh = ref
+    return [{'name': 'a', 'id': 1, 'class': 'part', '_roots': [o.name]}]
+
+def s_emissive(scene):
+    m, _, b = mat('em', aniso=0.8)
+    b.inputs['Emission Strength'].default_value = 2.0
+    o = add_box(scene, 'a', m)
+    return [{'name': 'a', 'id': 1, 'class': 'part', '_roots': [o.name]}]
+
+def s_neg_spec(scene):
+    m, _, b = mat('ns', aniso=0.0)
+    b.inputs['Specular IOR Level'].default_value = -0.1
+    o = add_box(scene, 'a', m)
+    return [{'name': 'a', 'id': 1, 'class': 'part', '_roots': [o.name]}]
+
+def s_aniso_hi(scene):
+    m, _, _ = mat('ah', aniso=1.5)
+    o = add_box(scene, 'a', m)
+    return [{'name': 'a', 'id': 1, 'class': 'part', '_roots': [o.name]}]
+
+def s_rot_hi(scene):
+    m, _, b = mat('rh', aniso=0.8)
+    b.inputs['Anisotropic Rotation'].default_value = 1.5
+    o = add_box(scene, 'a', m)
+    return [{'name': 'a', 'id': 1, 'class': 'part', '_roots': [o.name]}]
+
+print('ANISOBAD' + json.dumps({
+    'uv': run_scene('uv', s_uv),
+    'diffTex': run_scene('diffTex', lambda s: s_diff_texspace(s, 0.8)),
+    'diffTexPlainOk': run_scene('diffTexOk', lambda s: s_diff_texspace(s, 0.0)),
+    'modifier': run_scene('mod', lambda s: s_modifier(s, 0.8)),
+    'modifierPlainOk': run_scene('modOk', lambda s: s_modifier(s, 0.0)),
+    'shapekey': run_scene('sk', lambda s: s_shapekey(s, 0.8)),
+    'shapekeyPlainOk': run_scene('skOk', lambda s: s_shapekey(s, 0.0)),
+    'texcoMesh': run_scene('tc', lambda s: s_texco_mesh(s, 0.8)),
+    'texcoMeshPlainOk': run_scene('tcOk', lambda s: s_texco_mesh(s, 0.0)),
+    'emissive': run_scene('em', s_emissive),
+    'negSpec': run_scene('ns', s_neg_spec),
+    'anisoHi': run_scene('ah', s_aniso_hi),
+    'rotHi': run_scene('rh', s_rot_hi),
+}, ensure_ascii=False))
+`;
+  const r = spawnSync(BLENDER, ['-b', '-noaudio', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const data = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('ANISOBAD')).slice(8));
+  for (const ok of ['diffTexPlainOk', 'modifierPlainOk', 'shapekeyPlainOk', 'texcoMeshPlainOk']) {
+    assert.equal(data[ok], null, `${ok} 不用各向异性时应照常导出：${JSON.stringify(data[ok])}`);
+  }
+  for (const [key, pattern] of [
+    ['uv', /directionType uv_map 登记为不支持/],
+    ['diffTex', /纹理空间不同的网格/],
+    ['modifier', /带修改器或形状键/],
+    ['shapekey', /带修改器或形状键/],
+    ['texcoMesh', /texco_mesh/],
+    ['emissive', /自发光材质，节点图又用了物体坐标/],
+  ]) {
+    assert.equal(data[key]?.[0], 'graph', `${key}: ${JSON.stringify(data[key])}`);
+    assert.equal(data[key]?.[1], 'contract.unsupported-input', key);
+    assert.match(data[key]?.[2], pattern, key);
+  }
+  assert.equal(data.negSpec?.[0], 'value');
+  assert.equal(data.anisoHi?.[0], 'value');
+  assert.equal(data.rotHi?.[0], 'value');
+});
+
+test('逐帧纹理空间变化与单次散射 GGX 分布：均在导出时明确拒收，不静默沿用首帧或改分布', { skip: SKIP, timeout: 60000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'beiming-pack-texspace-ggx-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const code = `
+import contextlib, json, sys
+sys.path.insert(0, ${JSON.stringify(HERE)})
+import bpy, export_pack
+
+def setup_box(aniso=0.8, dist='MULTI_GGX'):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    cam = bpy.data.objects.new('cam', bpy.data.cameras.new('cam'))
+    scene.collection.objects.link(cam)
+    cam.location = (0, -6, 0)
+    cam.rotation_euler = (1.5707963, 0, 0)
+    scene.camera = cam
+    m = bpy.data.materials.new('mat')
+    m.use_nodes = True
+    b = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    b.distribution = dist
+    b.inputs['Anisotropic'].default_value = aniso
+    mesh = bpy.data.meshes.new('box')
+    v = [(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+    faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    mesh.from_pydata(v, [], faces)
+    mesh.materials.append(m)
+    mesh.use_auto_texspace = False
+    mesh.texspace_location = (0.0, 0.0, 0.0)
+    mesh.texspace_size = (1.0, 1.0, 1.0)
+    obj = bpy.data.objects.new('box', mesh)
+    scene.collection.objects.link(obj)
+    return scene, obj, [{'name': 'box', 'id': 1, 'class': 'part', '_roots': [obj.name]}]
+
+def run_multi(tag, aniso, on_frame, dist='MULTI_GGX', frames=(0, 1)):
+    scene, obj, entities = setup_box(aniso=aniso, dist=dist)
+    @contextlib.contextmanager
+    def pose(f):
+        on_frame(obj, f)
+        scene.frame_set(f)
+        yield
+    job = {'outDir': ${JSON.stringify(root)} + '/' + tag, 'frames': list(frames), 'packId': 'pack:ts@1', 'label': tag, 'sourceSha256': '0' * 64}
+    try:
+        export_pack.export_scene_pack(scene, entities, job, pose)
+        return None
+    except export_pack.GraphError as e:
+        return ['graph', e.code, str(e)]
+    except ValueError as e:
+        return ['value', str(e)]
+
+def chg_loc(obj, f):
+    obj.data.texspace_location = (0.25 if f else 0.0, 0.0, 0.0)
+    obj.data.update()
+
+def chg_size(obj, f):
+    obj.data.texspace_size = (2.0 if f else 1.0, 1.0, 1.0)
+    obj.data.update()
+
+def chg_ref(obj, f):
+    if f and obj.data.texco_mesh is None:
+        obj.data.texco_mesh = bpy.data.meshes.new('ref_f1')
+    elif not f:
+        obj.data.texco_mesh = None
+    obj.data.update()
+
+def noop(obj, f):
+    pass
+
+def swap_datablock_aniso():
+    scene, obj, entities = setup_box(aniso=0.0)
+    mesh0 = obj.data
+    m_aniso = bpy.data.materials.new('brushed')
+    m_aniso.use_nodes = True
+    b_aniso = next(n for n in m_aniso.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    b_aniso.inputs['Anisotropic'].default_value = 0.8
+    mesh1 = mesh0.copy()
+    mesh1.materials[0] = m_aniso
+    mesh1.use_auto_texspace = False
+    mesh1.texspace_location = (0.25, 0.0, 0.0)
+    @contextlib.contextmanager
+    def pose(f):
+        obj.data = mesh1 if f else mesh0
+        scene.frame_set(f)
+        yield
+    job = {'outDir': ${JSON.stringify(root)} + '/swap_db', 'frames': [0, 1], 'packId': 'pack:ts@1', 'label': 'swap_db', 'sourceSha256': '0' * 64}
+    try:
+        export_pack.export_scene_pack(scene, entities, job, pose)
+        return None
+    except export_pack.GraphError as e:
+        return ['graph', e.code, str(e)]
+    except ValueError as e:
+        return ['value', str(e)]
+
+def swap_slot_mat():
+    scene, obj, entities = setup_box(aniso=0.0)
+    mat0 = obj.data.materials[0]
+    mat1 = bpy.data.materials.new('mat1')
+    mat1.use_nodes = True
+    b1 = next(n for n in mat1.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    b1.inputs['Anisotropic'].default_value = 0.8
+    @contextlib.contextmanager
+    def pose(f):
+        obj.material_slots[0].material = mat1 if f else mat0
+        scene.frame_set(f)
+        yield
+    job = {'outDir': ${JSON.stringify(root)} + '/swap_slot', 'frames': [0, 1], 'packId': 'pack:ts@1', 'label': 'swap_slot', 'sourceSha256': '0' * 64}
+    try:
+        export_pack.export_scene_pack(scene, entities, job, pose)
+        return None
+    except export_pack.GraphError as e:
+        return ['graph', e.code, str(e)]
+    except ValueError as e:
+        return ['value', str(e)]
+
+def spec_2e38():
+    scene, obj, entities = setup_box(aniso=0.0)
+    b = next(n for n in obj.data.materials[0].node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    b.inputs['Specular IOR Level'].default_value = 2e38
+    @contextlib.contextmanager
+    def pose(f):
+        yield
+    job = {'outDir': ${JSON.stringify(root)} + '/spec_2e38', 'frames': [0], 'packId': 'pack:ts@1', 'label': 'spec_2e38', 'sourceSha256': '0' * 64}
+    try:
+        export_pack.export_scene_pack(scene, entities, job, pose)
+        return None
+    except ValueError as e:
+        return ['value', str(e)]
+
+print('TSGGX' + json.dumps({
+    'locChangeAniso': run_multi('loc_aniso', 0.8, chg_loc),
+    'sizeChangeAniso': run_multi('size_aniso', 0.8, chg_size),
+    'refChangeAniso': run_multi('ref_aniso', 0.8, chg_ref),
+    'swapDatablockAniso': swap_datablock_aniso(),
+    'swapSlotMat': swap_slot_mat(),
+    'spec2e38': spec_2e38(),
+    'staticAnisoOk': run_multi('static_aniso', 0.8, noop),
+    'locChangePlainOk': run_multi('loc_plain', 0.0, chg_loc),
+    'ggxIso': run_multi('ggx_iso', 0.0, noop, dist='GGX', frames=(0,)),
+    'ggxAniso': run_multi('ggx_aniso', 0.8, noop, dist='GGX', frames=(0,)),
+}, ensure_ascii=False))
+`;
+  const r = spawnSync(BLENDER, ['-b', '-noaudio', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const data = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('TSGGX')).slice(5));
+  assert.equal(data.staticAnisoOk, null, `静止纹理空间多帧各向异性应通过：${JSON.stringify(data.staticAnisoOk)}`);
+  assert.equal(data.locChangePlainOk, null, `无各向异性材质不受纹理空间变化影响：${JSON.stringify(data.locChangePlainOk)}`);
+  assert.equal(data.locChangeAniso?.[0], 'value', `逐帧改 texspace_location 应报错：${JSON.stringify(data.locChangeAniso)}`);
+  assert.match(data.locChangeAniso[1], /第 1 帧材质变化/);
+  assert.equal(data.sizeChangeAniso?.[0], 'value', `逐帧改 texspace_size 应报错：${JSON.stringify(data.sizeChangeAniso)}`);
+  assert.match(data.sizeChangeAniso[1], /第 1 帧材质变化/);
+  assert.equal(data.refChangeAniso?.[0], 'graph', `第 1 帧设 texco_mesh 应报不支持：${JSON.stringify(data.refChangeAniso)}`);
+  assert.equal(data.refChangeAniso[1], 'contract.unsupported-input');
+  assert.equal(data.swapDatablockAniso?.[0], 'value', `逐帧替换网格数据块换材质应报错：${JSON.stringify(data.swapDatablockAniso)}`);
+  assert.match(data.swapDatablockAniso[1], /第 1 帧材质绑定变化/);
+  assert.equal(data.swapSlotMat?.[0], 'value', `逐帧改材质槽位应报错：${JSON.stringify(data.swapSlotMat)}`);
+  assert.match(data.swapSlotMat[1], /第 1 帧材质绑定变化/);
+  assert.equal(data.spec2e38?.[0], 'value', `高光等级 2e38 应报错：${JSON.stringify(data.spec2e38)}`);
+  for (const k of ['ggxIso', 'ggxAniso']) {
+    assert.equal(data[k]?.[0], 'graph', `${k} 单次散射 GGX 应报不支持：${JSON.stringify(data[k])}`);
+    assert.equal(data[k][1], 'contract.unsupported-input', k);
+    assert.match(data[k][2], /distribution.*GGX/, k);
   }
 });

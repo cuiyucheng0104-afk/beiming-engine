@@ -90,7 +90,10 @@ export function initWorks(root, options = {}) {
 
   const frames = Array.from(box.querySelectorAll('.wk-frame'));
   const sheet = box.querySelector('[data-sheet]');
+  const gridSheets = Array.from(box.querySelectorAll('[data-sheet], .wk-group--films .wk-sheet'));
   const sheetFrames = sheet ? Array.from(sheet.querySelectorAll('.wk-frame')) : [];
+  const gridSheetOf = (frame) => gridSheets.find((el) => el.contains(frame)) || null;
+  const isGridFrame = (frame) => Boolean(gridSheetOf(frame));
   const linkOf = (frame) => frame.querySelector('.wk-link');
   const saveData = Boolean(navigator.connection && navigator.connection.saveData);
   const hoverMQ = window.matchMedia('(hover: hover) and (pointer: fine)');
@@ -115,18 +118,18 @@ export function initWorks(root, options = {}) {
 
   // ───────────── 相纸：印样变高变矮时跟着格子一起伸缩 ─────────────
   // 返回此刻看到的相纸高度（上一段伸缩可能还没走完）
-  function paperState() {
-    if (!sheet) return 0;
-    const s = Number.parseFloat(sheet.style.getPropertyValue('--wk-paper-s')) || 1;
-    return sheet.offsetHeight * s;
+  function paperState(target = sheet) {
+    if (!target) return 0;
+    const s = Number.parseFloat(target.style.getPropertyValue('--wk-paper-s')) || 1;
+    return target.offsetHeight * s;
   }
-  function paperFrom(h0, duration, ease) {
-    if (!sheet || !motion || !h0) return;
-    const h1 = sheet.offsetHeight;
+  function paperFrom(h0, duration, ease, target = sheet) {
+    if (!target || !motion || !h0) return;
+    const h1 = target.offsetHeight;
     if (!h1 || Math.abs(h1 - h0) < 2) return;
-    gsap.fromTo(sheet, { '--wk-paper-s': h0 / h1 }, {
+    gsap.fromTo(target, { '--wk-paper-s': h0 / h1 }, {
       '--wk-paper-s': 1, duration, ease, overwrite: 'auto',
-      onComplete: () => sheet.style.removeProperty('--wk-paper-s'),
+      onComplete: () => target.style.removeProperty('--wk-paper-s'),
     });
   }
 
@@ -142,9 +145,17 @@ export function initWorks(root, options = {}) {
   const titleEl = $('.wk-screen-title');
   const closeBtn = $('.wk-screen-close');
   const foot = $('.wk-screen-foot');
-  const sheetHost = document.createElement('li');
-  sheetHost.className = 'wk-screen-row';
+  const gridHosts = new Map();
+  const hostGrid = new Map();
+  for (const el of gridSheets) {
+    const host = document.createElement('li');
+    host.className = 'wk-screen-row';
+    gridHosts.set(el, host);
+    hostGrid.set(host, el);
+  }
+  const sheetHost = sheet ? gridHosts.get(sheet) : null;
   const stripHosts = new Map();
+  const isGridHost = (host) => hostGrid.has(host);
 
   let current = null;          // 正在放映的那一格
   let currentHost = null;
@@ -158,31 +169,62 @@ export function initWorks(root, options = {}) {
   };
 
   function hostFor(frame) {
-    if (sheet && sheet.contains(frame)) return sheetHost;
+    const grid = gridSheetOf(frame);
+    if (grid) return gridHosts.get(grid);
     const group = frame.closest('.wk-group');
     let host = stripHosts.get(group);
     if (!host) {
-      host = document.createElement(group.classList.contains('wk-group--films') ? 'li' : 'div');
-      host.className = 'wk-screen-row' + (group.classList.contains('wk-group--films') ? '' : ' wk-screen-row--strip');
+      host = document.createElement('div');
+      host.className = 'wk-screen-row wk-screen-row--strip';
       stripHosts.set(group, host);
     }
     return host;
   }
 
-  // 同一行最后一格（跳过筛掉的格子与放映台本身）
-  function rowEnd(frame) {
-    const top = frame.offsetTop;
-    let end = frame;
-    for (let n = frame.nextElementSibling; n; n = n.nextElementSibling) {
-      if (n.classList.contains('wk-screen-row') || n.hidden) continue;
-      if (n.offsetTop !== top) break;
-      end = n;
+  // 当前网格一行的列数：优先读 CSS Grid 解析后的列轨道数，无样式引擎时按可见卡片各行最大格数兜底
+  function gridCols(grid, visible) {
+    if (typeof getComputedStyle === 'function') {
+      const tpl = getComputedStyle(grid)?.gridTemplateColumns;
+      if (typeof tpl === 'string') {
+        const trimmed = tpl.replace(/\[[^\]]*\]/g, '').trim();
+        if (trimmed && trimmed !== 'none' && !/\b(?:repeat|minmax)\s*\(/.test(trimmed)) {
+          const tracks = trimmed.split(/\s+/).filter(Boolean);
+          if (tracks.length) return tracks.length;
+        }
+      }
     }
-    return end;
+    let cols = 0;
+    let run = 0;
+    let lastTop = null;
+    for (const el of visible) {
+      const top = el.offsetTop;
+      if (top === lastTop) {
+        run += 1;
+      } else {
+        lastTop = top;
+        run = 1;
+      }
+      if (run > cols) cols = run;
+    }
+    return cols || 1;
+  }
+
+  // 同一行最后一格（按可见卡片顺序与当前列数重算，避免已展开的放映台占满旧行挤走后续卡片）
+  function rowEnd(frame) {
+    const grid = gridSheetOf(frame);
+    if (!grid) return frame;
+    const visible = Array.from(grid.children).filter(
+      (n) => !n.classList.contains('wk-screen-row') && !n.hidden,
+    );
+    const idx = visible.indexOf(frame);
+    if (idx < 0) return frame;
+    const cols = gridCols(grid, visible);
+    const endIdx = Math.min(visible.length - 1, Math.floor(idx / cols) * cols + cols - 1);
+    return visible[endIdx];
   }
 
   function placeHost(frame, host) {
-    if (host === sheetHost || frame.closest('.wk-group--films')) {
+    if (isGridHost(host)) {
       const end = rowEnd(frame);
       if (end.nextElementSibling !== host) end.after(host);
     } else {
@@ -195,10 +237,10 @@ export function initWorks(root, options = {}) {
   // 放映台出现/消失时会被推开的东西：同组里这一行之后的格子，以及后面的分组与注
   function followers(frame) {
     const list = [];
-    if (sheet && sheet.contains(frame)) {
+    if (isGridFrame(frame)) {
       const end = rowEnd(frame);
       for (let n = end.nextElementSibling; n; n = n.nextElementSibling) {
-        if (n !== sheetHost && !n.hidden) list.push(n);
+        if (!isGridHost(n) && !n.hidden) list.push(n);
       }
     }
     const group = frame.closest('.wk-group');
@@ -308,8 +350,9 @@ export function initWorks(root, options = {}) {
     revealFrames(frames, true);
 
     const host = hostFor(frame);
+    const targetEnd = isGridHost(host) ? rowEnd(frame) : null;
     const sameSpot = Boolean(current) && host === currentHost &&
-      (host !== sheetHost || rowEnd(frame) === rowEnd(current));
+      (!isGridHost(host) || (targetEnd === rowEnd(current) && targetEnd.nextElementSibling === host));
     if (current && !sameSpot) closeNow();
     if (current) {
       current.classList.remove('is-current');
@@ -324,7 +367,8 @@ export function initWorks(root, options = {}) {
       if (img) img.dataset.flipId = 'wk-poster';
       state = Flip.getState(img ? [img, ...moving] : moving);
     }
-    const h0 = host === sheetHost && !sameSpot ? paperState() : 0;
+    const targetSheet = hostGrid.get(host) || null;
+    const h0 = targetSheet && !sameSpot ? paperState(targetSheet) : 0;
 
     video.pause();
     fill(frame);
@@ -348,7 +392,7 @@ export function initWorks(root, options = {}) {
           gsap.set(video, { clearProps: 'transform,zIndex' });
         },
       });
-      paperFrom(h0, 0.72, 'expo.out');
+      paperFrom(h0, 0.72, 'expo.out', targetSheet);
       gsap.fromTo([meta, closeBtn, foot], { opacity: 0, y: 16 }, { opacity: 1, y: 0, duration: 0.6, delay: 0.12, stagger: 0.04, ease: 'power4.out', clearProps: 'opacity,transform' });
     } else if (motion && sameSpot) {
       gsap.fromTo(screen, { opacity: 0.35 }, { opacity: 1, duration: 0.32, ease: 'power4.out', clearProps: 'opacity' });
@@ -396,13 +440,14 @@ export function initWorks(root, options = {}) {
       pendingClose = null;
       const moving = canFlip ? followers(frame) : [];
       const state = moving.length ? Flip.getState(moving) : null;
-      const h0 = currentHost === sheetHost ? paperState() : 0;
+      const targetSheet = hostGrid.get(currentHost) || null;
+      const h0 = targetSheet ? paperState(targetSheet) : 0;
       detach();
       currentHost = null;
       if (gsap) gsap.set(screen, { clearProps: 'opacity' });
       if (state) {
         Flip.from(state, { duration: 0.5, ease: 'power4.out', scale: true });
-        paperFrom(h0, 0.5, 'power4.out');
+        paperFrom(h0, 0.5, 'power4.out', targetSheet);
       }
       refreshTriggers(scrolling ? SETTLE : 120);
     };
@@ -454,10 +499,12 @@ export function initWorks(root, options = {}) {
   if (screenIO) screenIO.observe(screen);
 
   // 窗口变宽变窄时，一行的格数会变：把放映台挪到新的行尾
-  const sheetRO = sheet && 'ResizeObserver' in window ? new ResizeObserver(() => {
-    if (current && currentHost === sheetHost) placeHost(current, sheetHost);
+  const sheetRO = gridSheets.length && 'ResizeObserver' in window ? new ResizeObserver(() => {
+    if (current && isGridHost(currentHost)) placeHost(current, currentHost);
   }) : null;
-  if (sheetRO) sheetRO.observe(sheet);
+  if (sheetRO) {
+    for (const el of gridSheets) sheetRO.observe(el);
+  }
 
   // ───────────── 悬停预览 ─────────────
   let hoverTimer = 0;
@@ -549,7 +596,7 @@ export function initWorks(root, options = {}) {
     stopHover();
     revealFrames(frames, true);
     // 印样后面的分组与注也交给 Flip：和格子一起滑到新位置，不先跳过去
-    const after = canFlip ? Array.from(box.querySelectorAll('.wk-group--strip, .wk-note')) : [];
+    const after = canFlip ? Array.from(box.querySelectorAll('.wk-group--strip, .wk-group--films, .wk-note')) : [];
     const state = canFlip && !instant ? Flip.getState([...sheetFrames, ...after]) : null;
     const h0 = instant ? 0 : paperState();
     let shown = 0;
@@ -682,7 +729,7 @@ export function initWorks(root, options = {}) {
     if (markRO) markRO.disconnect();
     for (const ro of stripROs) ro.disconnect();
     if (gsap) gsap.set(frames, { clearProps: 'opacity,transform' });
-    if (sheet) sheet.style.removeProperty('--wk-paper-s');
+    for (const el of gridSheets) el.style.removeProperty('--wk-paper-s');
     for (const frame of sheetFrames) frame.hidden = false;
     for (const c of chips) c.setAttribute('aria-pressed', String(c.dataset.family === 'all'));
     if (filter) filter.hidden = true;

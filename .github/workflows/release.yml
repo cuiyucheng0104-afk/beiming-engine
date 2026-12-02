@@ -82,6 +82,9 @@ jobs:
   ci:
     name: ci
     needs: notes
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ inputs.tag || github.ref }}

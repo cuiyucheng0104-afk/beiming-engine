@@ -73,12 +73,13 @@ test('支持的节点：每个输出有类型与 emit，emit 里的占位都是�
     for (const [k, v] of Object.entries(n.inputs)) {
       assert.ok(['float', 'vector', 'color'].includes(typeOf(v)), `${name}.inputs.${k}`);
       // 其余的键是说明：constantOnly（只收常数的原因，可再带 max：常数的上限；min：常数的下限，导出器照它拒，
-      // legacyBelowMin：核心读旧场景包时不拒低于下限的值、照旧版算的理由）或 worldNormal（世界坐标里的法线：没接线时取着色法线）
-      const shapes = [['constantOnly', 'type'], ['constantOnly', 'max', 'type'], ['constantOnly', 'legacyBelowMin', 'max', 'min', 'type'], ['type', 'worldNormal']];
-      if (typeof v !== 'string') assert.ok(shapes.some(keys => JSON.stringify(Object.keys(v).sort()) === JSON.stringify(keys)) && (v.constantOnly || v.worldNormal), `${name}.inputs.${k}`);
+      // legacyBelowMin：核心读旧场景包时不拒低于下限的值、照旧版算的理由）、worldNormal（世界坐标里的法线：没接线时取着色法线）
+      // 或 generated（Blender 节点上没有、由导出器补的生成坐标：Blender 的切线节点从网格属性取）
+      const shapes = [['constantOnly', 'type'], ['constantOnly', 'max', 'type'], ['constantOnly', 'legacyBelowMin', 'max', 'min', 'type'], ['type', 'worldNormal'], ['generated', 'type']];
+      if (typeof v !== 'string') assert.ok(shapes.some(keys => JSON.stringify(Object.keys(v).sort()) === JSON.stringify(keys)) && (v.constantOnly || v.worldNormal || v.generated), `${name}.inputs.${k}`);
       if (typeof v !== 'string' && 'max' in v) assert.ok(Number.isFinite(v.max) && v.type === 'float', `${name}.inputs.${k}.max`);
       if (typeof v !== 'string' && 'min' in v) assert.ok(Number.isFinite(v.min) && v.min <= v.max && typeof v.legacyBelowMin === 'string' && v.legacyBelowMin, `${name}.inputs.${k}.min`);
-      if (typeof v !== 'string' && v.worldNormal) assert.equal(v.type, 'vector', `${name}.inputs.${k}`);
+      if (typeof v !== 'string' && (v.worldNormal || v.generated)) assert.equal(v.type, 'vector', `${name}.inputs.${k}`);
     }
     if (n.bump) for (const k of [n.bump.height, n.bump.filterWidth]) assert.equal(typeOf(n.inputs[k]), 'float', `${name}.bump 指的 ${k} 要是浮点输入`);
     if (n.bump) assert.ok(n.inputs[n.bump.filterWidth].constantOnly, `${name}：滤波宽度只收常数，要在输入的定义里写 constantOnly`);
@@ -95,4 +96,5 @@ test('支持的节点：每个输出有类型与 emit，emit 里的占位都是�
   for (const [op, code] of Object.entries(caps.nodes.math.options.operation.enum)) assert.equal(constant(`NODE_MATH_${op.toUpperCase()}`), code, op);
   for (const [kind, code] of Object.entries(caps.nodes.map_range.options.interpolation.enum)) assert.equal(constant(`NODE_MAP_RANGE_${kind.toUpperCase()}`), code, kind);
   for (const [op, code] of Object.entries(caps.nodes.vector_math.options.operation.enum)) assert.equal(constant(`NODE_VECTOR_MATH_${op.toUpperCase()}`), code, op);
+  for (const [axis, code] of Object.entries(caps.nodes.tangent.options.axis.enum)) assert.equal(constant(`NODE_TANGENT_AXIS_${axis.toUpperCase()}`), code, axis);
 });

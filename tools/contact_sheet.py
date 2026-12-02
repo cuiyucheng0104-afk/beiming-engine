@@ -96,9 +96,10 @@ class Fonts:
 
     def covers(self, path, font, text):
         """缺字时字体画的是同一个占位框：与必然缺字的私用区码位比较，相同即缺字。"""
-        if path not in self.missing:
+        mk = (path, getattr(font, 'size', None))
+        if mk not in self.missing:
             try:
-                self.missing[path] = self._raster(font, '\U000F0000')
+                self.missing[mk] = self._raster(font, '\U000F0000')
             except Exception:
                 return False
         for ch in set(text):
@@ -107,7 +108,7 @@ class Fonts:
             k = (path, ch)
             if k not in self.glyph:
                 try:
-                    self.glyph[k] = self._raster(font, ch) != self.missing[path]
+                    self.glyph[k] = self._raster(font, ch) != self.missing[mk]
                 except Exception:
                     self.glyph[k] = False
             if not self.glyph[k]:

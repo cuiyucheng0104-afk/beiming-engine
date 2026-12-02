@@ -43,10 +43,10 @@ E.utf8_stdio()
 E.exit_on_sigterm()
 
 
-def _usage_exit(e):
-    """用法错误：说明打到 stderr；带了 --json 时 stdout 照样只有一个信封（附录 C2）"""
+def _json_exit(e, *, want_json=None):
+    """早期错误退出：说明打到 stderr；带了 --json 时 stdout 照样只有一个信封（附录 C2）"""
     print(f'错误[{e.code}]：{e.message}' + (f'\n提示：{e.hint}' if e.hint else ''), file=sys.stderr)
-    if '--json' in sys.argv[1:]:
+    if ('--json' in sys.argv[1:]) if want_json is None else want_json:
         print(json.dumps(_cli.envelope('audio:check', e.exit_code, e), ensure_ascii=False, indent=2))
     sys.exit(e.exit_code)
 
@@ -59,25 +59,30 @@ _P.add_argument('--report', help='门禁报告写到哪里（默认 audio/check/
 try:
     ARGS = _P.parse_args()
 except _cli.CliError as _e:
-    _usage_exit(_e)
+    _json_exit(_e)
 GATE = ARGS.strict or bool(ARGS.report)
 if ARGS.json and not GATE:
-    _usage_exit(_cli.CliError('usage.json-needs-strict', '--json 只在门禁模式下可用：旧口径会把整份报告打到 stdout，不是附录 C2 的信封',
-                              hint='加 --strict（或 --report <文件>）'))
+    _json_exit(_cli.CliError('usage.json-needs-strict', '--json 只在门禁模式下可用：旧口径会把整份报告打到 stdout，不是附录 C2 的信封',
+                             hint='加 --strict（或 --report <文件>）'), want_json=True)
 
-OUT = os.path.join(ROOT, 'out', 'mix.wav')
+_ENV_OUT = os.environ.get('BEIMING_AUDIO_OUT', '').strip()
+_ENV_STEMS = os.environ.get('BEIMING_AUDIO_STEMS', '').strip()
+OUT = os.path.abspath(_ENV_OUT) if _ENV_OUT else os.path.join(ROOT, 'out', 'mix.wav')
+STEMS_DIR = os.path.abspath(_ENV_STEMS) if _ENV_STEMS else (os.path.join(os.path.dirname(OUT), 'stems') if _ENV_OUT else os.path.join(HERE, 'stems'))
 MUX = os.path.join(ROOT, 'engine', 'render', 'mux.sh')
 MUX_MJS = next((p for p in (os.path.join(ROOT, 'engine', 'render', 'lib', 'mux.mjs'), os.path.join(ROOT, 'engine', 'render', 'mux.mjs'))
                 if os.path.exists(p)), None)        # P04 的 Node 版封装（同样的位置参数与退出码）；有它就优先用，不需要 sh
-CK = os.path.join(HERE, 'check')
+CK = os.path.join(os.path.dirname(OUT), 'check') if _ENV_OUT else os.path.join(HERE, 'check')
 QA_REPORT = os.path.abspath(ARGS.report) if ARGS.report else os.path.join(CK, 'qa.json')
 os.makedirs(CK, exist_ok=True)
 for _old in (os.path.join(CK, 'report.json'), QA_REPORT if GATE else None):
     if _old and os.path.exists(_old):
         os.remove(_old)                              # 中途出错时不留上一次的报告冒充这一次
 if not os.path.exists(OUT):
+    if GATE:
+        _json_exit(_cli.CliError('env.mix-missing', '没有 out/mix.wav', hint='先跑 python audio/mix.py（或 sh audio/build.sh）'), want_json=ARGS.json)
     print('[check] 没有 out/mix.wav：先跑 python audio/mix.py（或 sh audio/build.sh）', file=sys.stderr)
-    sys.exit(3 if GATE else 1)
+    sys.exit(1)
 CUES = json.load(open(os.path.join(HERE, 'cues.json'), encoding='utf-8'))
 RENDER = json.load(open(os.path.join(CK, 'render.json'), encoding='utf-8')) if os.path.exists(os.path.join(CK, 'render.json')) else {}
 DUR = float(CUES['dur'])
@@ -114,9 +119,8 @@ try:
 except (OSError, RuntimeError) as _e:      # OSError：PATH 里没有 ffmpeg；RuntimeError：ffmpeg 跑了但测不出
     if not GATE:
         raise
-    print(f'[check] ffmpeg 测不了响度（{type(_e).__name__}）：{_e}\n[check] 下一步：装 FFmpeg ≥ 7（带 ebur128、loudnorm）并放进 PATH',
-          file=sys.stderr)
-    sys.exit(3)
+    _json_exit(_cli.CliError('env.ffmpeg', f'ffmpeg 测不了响度（{type(_e).__name__}）：{_e}',
+                             hint='装 FFmpeg ≥ 7（带 ebur128、loudnorm）并放进 PATH'), want_json=ARGS.json)
 
 # ———— 3. 成片响度：用真的 engine/render/mux.sh 把 mix.wav 和一段同长的黑画面封装一遍，再测成片 ————
 #   mux.sh 怎么归一化（两遍 loudnorm、按 ebur128 算增益……）都以它自己为准，这里只看结果是不是落在目标上。
@@ -225,11 +229,11 @@ REP['stereo'] = {'lr_correlation': round(corr, 3),
 # ———— 5b. 分轨：峰值与环境声空洞 ————
 STEM = {}
 for k in ['amb', 'fx', 'kun', 'ui', 'music']:
-    pth = os.path.join(HERE, 'stems', f'{k}.wav')
+    pth = os.path.join(STEMS_DIR, f'{k}.wav')
     if os.path.exists(pth):
         STEM[k] = sf.read(pth, dtype='float64', always_2d=True)[0]
 if STEM:
-    sub = {k: sf.info(os.path.join(HERE, 'stems', f'{k}.wav')).subtype for k in STEM}
+    sub = {k: sf.info(os.path.join(STEMS_DIR, f'{k}.wav')).subtype for k in STEM}
     pk = {k: round(float(db(np.abs(v).max())), 2) for k, v in STEM.items()}
     REP['stems'] = {'subtype': sub, 'peak_dbfs': pk}
     for k, v in pk.items():
@@ -301,7 +305,7 @@ try:
     }
     refs = {'horn_tone1_A3': 220.0, 'horn_tone2_D3': 146.83, 'kun_hold_A2': 110.0, 'kun_end_D2': 73.42}
     REP['pitch'] = {kk: {'hz': None if v is None else round(v, 2), 'cents_off': cents(v, refs[kk])} for kk, v in pit.items()}
-    mus, _ = sf.read(os.path.join(HERE, 'stems', 'music.wav'), dtype='float64', always_2d=True)
+    mus, _ = sf.read(os.path.join(STEMS_DIR, 'music.wav'), dtype='float64', always_2d=True)
     mm = mus.mean(1)
     names = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
     ch = librosa.feature.chroma_cqt(y=mm, sr=SR, hop_length=512)
@@ -340,10 +344,12 @@ def figure(path, t0, t1, title, fmax=20000, fmin=30, lanes=True, extra=None):
         cols = {'amb': (120, 200, 140), 'fx': (230, 150, 90), 'kun': (180, 140, 255), 'ui': (120, 230, 255), 'music': (255, 120, 170)}
         ser = {}
         for k, cc in cols.items():
-            st, _ = sf.read(os.path.join(HERE, 'stems', f'{k}.wav'), dtype='float64', always_2d=True)
-            tcc, LL = loudness_curve(st, 0.4, 0.02)
+            if k not in STEM:
+                continue
+            tcc, LL = loudness_curve(STEM[k], 0.4, 0.02)
             ser[k] = (tcc, LL, cc, 3)
-        panels.append(('五条总线的瞬时响度：绿 amb · 橙 fx · 紫 kun · 青 ui · 粉 music', curves(ser, t0, t1, W - M, 300, -60, -5, refs=(-14, -23))))
+        if ser:
+            panels.append(('五条总线的瞬时响度：绿 amb · 橙 fx · 紫 kun · 青 ui · 粉 music', curves(ser, t0, t1, W - M, 300, -60, -5, refs=(-14, -23))))
     # 声场宽度：侧信号/中信号能量比（dB，0.2 s 窗）。单声道 → 很低；左右完全不相关 → 0 dB
     tw, wdb = side_mid(x, 0.2, 0.02)
     panels.append(('声场宽度：S/M 能量比 dB（越高越宽；参考线 −10 / −20）',
@@ -491,7 +497,7 @@ if not GATE:
         sys.exit(1)
 else:
     _rc = 0 if QA['ok'] else 4
-    _rel = os.path.relpath(QA_REPORT, ROOT).replace(os.sep, '/') if not os.path.relpath(QA_REPORT, ROOT).startswith('..') else QA_REPORT
+    _rel = _cli.rel(QA_REPORT)
     if ARGS.json:
         _err = None if QA['ok'] else {'code': 'contract.audio-check', 'message': '声音门禁有硬项不达标：' + '、'.join(QA['summary']['hardFailures']),
                                      'hint': '逐项原因见 ' + _rel}

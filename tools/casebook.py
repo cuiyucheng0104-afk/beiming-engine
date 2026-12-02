@@ -1827,8 +1827,15 @@ def render_gallery(manifest, site, template):
     head, sep, rest = template.partition('const DATA=')
     if not sep:
         raise CasebookError('cases/index.html 里找不到 const DATA=，模板被改坏了', hint='git checkout -- cases/index.html')
-    end = rest.find('];')
-    return head + sep + json.dumps(data, ensure_ascii=False) + rest[end + 1:]
+    lws = len(rest) - len(rest.lstrip(' \t'))
+    try:
+        existing, end = json.JSONDecoder().raw_decode(rest, lws)
+    except ValueError:
+        existing, end = None, -1
+    if not isinstance(existing, list) or not rest[end:].startswith(';'):
+        raise CasebookError('cases/index.html 里的 const DATA=[…]; 结尾标记缺失或格式被改坏了', hint='git checkout -- cases/index.html')
+    payload = json.dumps(data, ensure_ascii=False).replace('</', '<\\/')
+    return head + sep + payload + rest[end:]
 
 
 def render_notices(manifest, current):
@@ -2015,7 +2022,9 @@ def build_parser():
     return p
 
 
-DEFAULTS = {action.dest: action.default for action in build_parser()._actions}
+_PARSER_ACTIONS = build_parser()._actions
+DEFAULTS = {action.dest: action.default for action in _PARSER_ACTIONS}
+OPTION_FLAGS = {action.dest: action.option_strings[-1] for action in _PARSER_ACTIONS if action.option_strings}
 
 
 def usage_error(code, message, hint=None):
@@ -2025,7 +2034,7 @@ def usage_error(code, message, hint=None):
 def validate_options(args):
     for dest, commands in OPTION_COMMANDS.items():
         if getattr(args, dest) != DEFAULTS.get(dest) and args.command not in commands:
-            flag = '--' + dest.replace('_', '-')
+            flag = OPTION_FLAGS.get(dest, '--' + dest.replace('_', '-'))
             raise usage_error('option-not-applicable', f'{flag} 只用于 {"、".join(sorted(commands))}，不用于 {args.command}',
                               '全部选项与适用的命令见 --help')
     if args.case and args.command != 'restore':

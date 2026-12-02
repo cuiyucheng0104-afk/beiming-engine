@@ -76,7 +76,7 @@ jobs:
     if: >-
       !cancelled() && vars.BEIMING_5090_RUNNER == 'true' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (
-      (((github.event_name == 'pull_request' && !inputs.from_call) || (inputs.from_call && inputs.mode == 'pr')) && needs.filter.outputs.frame_sources_changed == 'true') ||
+      (((github.event_name == 'pull_request' && !inputs.from_call) || (inputs.from_call && inputs.mode == 'pr')) && needs.filter.result == 'success' && needs.filter.outputs.frame_sources_changed == 'true') ||
       (!((github.event_name == 'pull_request' && !inputs.from_call) || (inputs.from_call && inputs.mode == 'pr')) && needs.exam.result == 'success'))
     runs-on: [self-hosted, linux, x64, rtx5090]
     timeout-minutes: 10

@@ -11,6 +11,7 @@ import importlib.util
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -356,6 +357,213 @@ def case_m(scene):
     cube(scene, m, rotation=(0.4, 0.3, 0.9), unit=True)
 
 
+def glossy_stage(scene):
+    """高光与各向异性对拍场景：纯黑环境 + 点光 + 近距相机，直接光泽通道只含点光直接反射（无环境采样方差）"""
+    next(n for n in scene.world.node_tree.nodes if n.type == 'BACKGROUND').inputs['Strength'].default_value = 0.0
+    scene.camera.location = (0, -4.5, 0)
+    lamp = scene.objects['lamp']
+    lamp.location = (1.5, -3.5, 2.0)
+    lamp.data.energy = 200.0
+
+
+def sphere(scene, m, rotation=(0, 0, 0), scale=(1, 1, 1), shift=(0, 0, 0), name='body'):
+    """平滑着色的 UV 球：曲率覆盖完整法线与径向切线方向；shift 用于验证非对称网格的自动纹理空间"""
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24, radius=1.2)
+    obj = bpy.context.object
+    obj.name = name
+    if shift != (0, 0, 0):
+        for v in obj.data.vertices:
+            v.co = (v.co.x + shift[0], v.co.y + shift[1], v.co.z + shift[2])
+        obj.data.update()
+    bpy.ops.object.shade_smooth()
+    obj.rotation_euler, obj.scale = rotation, scale
+    obj.pass_index = 1
+    obj.data.materials.append(m)
+    return obj
+
+
+def case_n1_spec_hi(scene):
+    """高光等级常数 1.0（电介质 F0 加倍）：比 glossyColor 与 glossyDirect"""
+    glossy_stage(scene)
+    m, _, b = material('n1_spec_hi')
+    b.inputs['Base Color'].default_value = (0.3, 0.4, 0.5, 1)
+    b.inputs['Roughness'].default_value = 0.25
+    b.inputs['Specular IOR Level'].default_value = 1.0
+    sphere(scene, m)
+
+
+def case_n1_spec_lo(scene):
+    """高光等级常数 0.1（电介质 F0 压低）：比 glossyColor 与 glossyDirect"""
+    glossy_stage(scene)
+    m, _, b = material('n1_spec_lo')
+    b.inputs['Base Color'].default_value = (0.3, 0.4, 0.5, 1)
+    b.inputs['Roughness'].default_value = 0.25
+    b.inputs['Specular IOR Level'].default_value = 0.1
+    sphere(scene, m)
+
+
+def case_n1_spec_link(scene):
+    """高光等级接线（物体坐标 X 映射到 [0.05, 1.5]，覆盖小于与大于 1）：比 glossyColor 与 glossyDirect"""
+    glossy_stage(scene)
+    m, t, b = material('n1_spec_link')
+    b.inputs['Base Color'].default_value = (0.3, 0.4, 0.5, 1)
+    b.inputs['Roughness'].default_value = 0.25
+    sep = t.nodes.new('ShaderNodeSeparateXYZ')
+    mr = t.nodes.new('ShaderNodeMapRange')
+    mr.inputs['From Min'].default_value, mr.inputs['From Max'].default_value = -1.2, 1.2
+    mr.inputs['To Min'].default_value, mr.inputs['To Max'].default_value = 0.05, 1.5
+    mr.clamp = True
+    t.links.new(object_coords(t), sep.inputs['Vector'])
+    t.links.new(sep.outputs['X'], mr.inputs['Value'])
+    t.links.new(mr.outputs['Result'], b.inputs['Specular IOR Level'])
+    sphere(scene, m)
+
+
+def case_n1_aniso_metal(scene):
+    """各向异性金属（常数 0.8 + 默认径向 Z 切线 + 非均匀缩放、旋转与偏移顶点）：一并验纹理空间映射与法线变换"""
+    glossy_stage(scene)
+    m, _, b = material('n1_aniso_metal')
+    b.inputs['Base Color'].default_value = (0.85, 0.72, 0.55, 1)
+    b.inputs['Metallic'].default_value = 1.0
+    b.inputs['Roughness'].default_value = 0.35
+    b.inputs['Anisotropic'].default_value = 0.8
+    sphere(scene, m, rotation=(0.25, 0.15, 0.4), scale=(1.15, 0.85, 1.05), shift=(0.2, -0.15, 0.3))
+
+
+def case_n1_aniso_diel(scene):
+    """各向异性电介质（Anisotropic 接线 + 旋转 0.25 + 高光等级 0.8 + 默认径向 Z 切线）：比 glossyDirect 与 glossyColor"""
+    glossy_stage(scene)
+    m, t, b = material('n1_aniso_diel')
+    b.inputs['Base Color'].default_value = (0.2, 0.25, 0.3, 1)
+    b.inputs['Metallic'].default_value = 0.0
+    b.inputs['Roughness'].default_value = 0.35
+    b.inputs['Specular IOR Level'].default_value = 0.8
+    b.inputs['Anisotropic Rotation'].default_value = 0.25
+    sep = t.nodes.new('ShaderNodeSeparateXYZ')
+    mr = t.nodes.new('ShaderNodeMapRange')
+    mr.inputs['From Min'].default_value, mr.inputs['From Max'].default_value = -1.2, 1.2
+    mr.inputs['To Min'].default_value, mr.inputs['To Max'].default_value = 0.4, 0.95
+    mr.clamp = True
+    t.links.new(object_coords(t), sep.inputs['Vector'])
+    t.links.new(sep.outputs['Z'], mr.inputs['Value'])
+    t.links.new(mr.outputs['Result'], b.inputs['Anisotropic'])
+    sphere(scene, m)
+
+
+def case_n1_tan_x(scene):
+    """切线节点径向 X（金属、各向异性 0.8）：比 glossyDirect"""
+    glossy_stage(scene)
+    m, t, b = material('n1_tan_x')
+    b.inputs['Base Color'].default_value = (0.8, 0.8, 0.8, 1)
+    b.inputs['Metallic'].default_value = 1.0
+    b.inputs['Roughness'].default_value = 0.35
+    b.inputs['Anisotropic'].default_value = 0.8
+    tn = t.nodes.new('ShaderNodeTangent')
+    tn.direction_type = 'RADIAL'
+    tn.axis = 'X'
+    t.links.new(tn.outputs['Tangent'], b.inputs['Tangent'])
+    sphere(scene, m)
+
+
+def case_n1_tan_uv(scene):
+    """切线节点 UV_MAP：场景包没有 UV，期望导出报 contract.unsupported-input"""
+    glossy_stage(scene)
+    m, t, b = material('n1_tan_uv')
+    b.inputs['Metallic'].default_value = 1.0
+    b.inputs['Roughness'].default_value = 0.35
+    b.inputs['Anisotropic'].default_value = 0.8
+    tn = t.nodes.new('ShaderNodeTangent')
+    tn.direction_type = 'UV_MAP'
+    t.links.new(tn.outputs['Tangent'], b.inputs['Tangent'])
+    sphere(scene, m)
+
+
+def case_n1_tan_degen_yz(scene, scale=(1.0, 1.0, 1.0), name='n1_tan_degen_yz'):
+    """退化切线回归（Blender x=0 的 YZ 平面、金属、各向异性 0.8、切线留空走默认径向 Z）：
+    该平面上径向切线与法线 (+1,0,0) 共线，不得因 0/0 出 NaN 或实例缩放放大法线量化偏角把高光轴拉偏"""
+    scene.world.node_tree.nodes['Background'].inputs[0].default_value = (0, 0, 0, 1)
+    scene.world.node_tree.nodes['Background'].inputs[1].default_value = 0.0
+    cam = scene.camera
+    cam.location = (3.2, 0.0, 0.0)
+    cam.rotation_euler = (math.pi / 2, 0.0, math.pi / 2)
+    for o in list(scene.objects):
+        if o.type == 'LIGHT':
+            bpy.data.objects.remove(o, do_unlink=True)
+    lamp_d = bpy.data.lights.new('area', 'AREA')
+    lamp_d.shape = 'RECTANGLE'
+    lamp_d.size, lamp_d.size_y = 1.6, 1.0
+    lamp_d.energy = 10.0
+    lamp = bpy.data.objects.new('area', lamp_d)
+    scene.collection.objects.link(lamp)
+    lamp.location = (2.2, 0.8, 0.9)
+    lamp.rotation_euler = (1.15, 0.0, 1.95)
+    m, _t, b = material(name)
+    b.inputs['Base Color'].default_value = (0.85, 0.72, 0.55, 1)
+    b.inputs['Metallic'].default_value = 1.0
+    b.inputs['Roughness'].default_value = 0.35
+    b.inputs['Anisotropic'].default_value = 0.8
+    mesh = bpy.data.meshes.new('yz_plane')
+    mesh.from_pydata([(0.0, -1.0, -1.0), (0.0, 1.0, -1.0), (0.0, 1.0, 1.0), (0.0, -1.0, 1.0)], [], [(0, 1, 2, 3)])
+    mesh.materials.append(m)
+    obj = bpy.data.objects.new('yz_plane', mesh)
+    scene.collection.objects.link(obj)
+    obj.scale = scale
+    obj.pass_index = 1
+
+
+def case_n1_tan_degen_yz_sx10(scene):
+    """同 n1_tan_degen_yz，但实例 X 缩放 10 倍：16 位法线量化偏角在世界空间会被放大 10×，必须在对象空间拦住退化"""
+    case_n1_tan_degen_yz(scene, scale=(10.0, 1.0, 1.0), name='n1_tan_degen_yz_sx10')
+
+
+def _neg_spec_default(pack):
+    mat = pack['materials'][0]
+    mat['params'].pop('specularIorLevel', None)
+    if 'graph' in mat:
+        mat['graph']['outputs'].pop('specularIorLevel', None)
+        if not mat['graph']['outputs']:
+            mat.pop('graph')
+
+
+def _neg_drop_aniso(pack):
+    mat = pack['materials'][0]
+    mat['params'].pop('anisotropic', None)
+    mat['params'].pop('anisotropicRotation', None)
+    if 'graph' in mat:
+        mat['graph']['outputs'].pop('anisotropic', None)
+        mat['graph']['outputs'].pop('anisotropicRotation', None)
+        mat['graph']['outputs'].pop('tangent', None)
+        if not mat['graph']['outputs']:
+            mat.pop('graph')
+
+
+def _neg_drop_rot(pack):
+    pack['materials'][0]['params'].pop('anisotropicRotation', None)
+
+
+def _neg_tan_x_to_z(pack):
+    for node in pack['materials'][0]['graph']['nodes']:
+        if node.get('type') == 'tangent':
+            node['axis'] = 'z'
+
+
+def _neg_rot25(pack):
+    pack['materials'][0]['params']['anisotropicRotation'] = 0.25
+
+
+# 负对照：把导出的场景包故意改错后再让核心重渲，断言误差显著超过正对照阈值
+NEGATIVES = {
+    'n1_spec_hi': {'spec05': _neg_spec_default},
+    'n1_spec_lo': {'spec05': _neg_spec_default},
+    'n1_spec_link': {'spec05': _neg_spec_default},
+    'n1_aniso_metal': {'iso': _neg_drop_aniso},
+    'n1_aniso_diel': {'rot0': _neg_drop_rot, 'iso': _neg_drop_aniso},
+    'n1_tan_x': {'axisZ': _neg_tan_x_to_z},
+    'n1_tan_degen_yz': {'rot25': _neg_rot25, 'iso': _neg_drop_aniso},
+    'n1_tan_degen_yz_sx10': {'rot25': _neg_rot25, 'iso': _neg_drop_aniso},
+}
+
+
 CASES = {k[5:]: v for k, v in globals().items() if k.startswith('case_')}
 
 
@@ -363,6 +571,7 @@ def cycles(scene, path):
     import OpenImageIO as oiio
     layer = scene.view_layers[0]
     layer.use_pass_diffuse_color = layer.use_pass_object_index = True
+    layer.use_pass_glossy_color = layer.use_pass_glossy_direct = True
     layer.cycles.denoising_store_passes = True
     settings = scene.render.image_settings
     if hasattr(settings, 'media_type'):
@@ -386,7 +595,13 @@ def cycles(scene, path):
     def pick(*names):
         return np.stack([next(v for k, v in channels.items() if k.endswith(n)) for n in names], axis=-1)
     index = next(v for k, v in channels.items() if k.endswith(('IndexOB.X', 'Object Index.X')))
-    return pick(('DiffCol.R', 'Diffuse Color.R'), ('DiffCol.G', 'Diffuse Color.G'), ('DiffCol.B', 'Diffuse Color.B')), pick('Denoising Normal.X', 'Denoising Normal.Y', 'Denoising Normal.Z'), np.rint(index).astype(np.int64)
+    return (
+        pick(('DiffCol.R', 'Diffuse Color.R'), ('DiffCol.G', 'Diffuse Color.G'), ('DiffCol.B', 'Diffuse Color.B')),
+        pick('Denoising Normal.X', 'Denoising Normal.Y', 'Denoising Normal.Z'),
+        pick(('GlossCol.R', 'Glossy Color.R'), ('GlossCol.G', 'Glossy Color.G'), ('GlossCol.B', 'Glossy Color.B')),
+        pick(('GlossDir.R', 'Glossy Direct.R'), ('GlossDir.G', 'Glossy Direct.G'), ('GlossDir.B', 'Glossy Direct.B')),
+        np.rint(index).astype(np.int64),
+    )
 
 
 def core(config, pack, out):
@@ -399,7 +614,13 @@ def core(config, pack, out):
         raise RuntimeError(f'core-render 退出 {run.returncode}：{run.stderr[-2000:]}')
     read = lambda name, k, dtype='<f4': np.fromfile(passes / name, dtype=dtype).reshape(SIZE, SIZE, k)
     # 法线比降噪用的那一份：两边都是着色法线（含凹凸与节点图接的法线）换到相机空间，照 Cycles 的降噪特征
-    return read('diffuseColor.f32', 3), read('denoiseNormal.f32', 3), read('objectId.u32', 1, '<u4')[..., 0].astype(np.int64)
+    return (
+        read('diffuseColor.f32', 3),
+        read('denoiseNormal.f32', 3),
+        read('glossyColor.f32', 3),
+        read('glossyDirect.f32', 3),
+        read('objectId.u32', 1, '<u4')[..., 0].astype(np.int64),
+    )
 
 
 def inner(mask):
@@ -426,22 +647,74 @@ def run_case(name, config):
     out.mkdir(parents=True, exist_ok=True)
     scene = fresh()
     CASES[name](scene)
-    c_color, c_normal, c_id = cycles(scene, out / 'cycles')
     meshes = [o for o in scene.objects if o.type == 'MESH']
     entities = [{'name': o.name, 'id': 1, 'class': 'part', '_roots': [o.name]} for o in meshes[:1]]
     job = {'outDir': str(out / 'pack'), 'frames': [0], 'packId': 'pack:parity@1', 'label': name, 'sourceSha256': '0' * 64}
-    result = {'case': name, 'pixels': int(inner(c_id == 1).sum()), 'cyclesStd': None}
-    mask = inner(c_id == 1)
-    result['cyclesColorStd'] = c_color[mask].std(axis=0).round(4).tolist()
+    export_err = None
     try:
         EXPORT.export_scene_pack(scene, entities, job, pose)
     except EXPORT.GraphError as e:
-        result['export'] = {'code': e.code, 'message': str(e)}
+        export_err = {'code': e.code, 'message': str(e)}
+    if name in ('n1_tan_degen_yz', 'n1_tan_degen_yz_sx10'):
+        # Blender 5.2.3 Cycles 对退化径向切线自身也会做 normalize(0) 出 NaN；对照回退确定性正交基
+        # make_orthonormals(vec3(1,0,0)).a = (0, 1/√2, -1/√2)（换回 Blender Z-up 为 (0, 1/√2, 1/√2)）
+        mat = meshes[0].data.materials[0]
+        nt = mat.node_tree
+        bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+        cxyz = nt.nodes.new('ShaderNodeCombineXYZ')
+        s = math.sqrt(0.5)
+        cxyz.inputs['X'].default_value, cxyz.inputs['Y'].default_value, cxyz.inputs['Z'].default_value = 0.0, s, s
+        nt.links.new(cxyz.outputs['Vector'], bsdf.inputs['Tangent'])
+    c_color, c_normal, c_gcol, c_gdir, c_id = cycles(scene, out / 'cycles')
+    result = {'case': name, 'pixels': int(inner(c_id == 1).sum()), 'cyclesStd': None}
+    mask = inner(c_id == 1)
+    result['cyclesColorStd'] = c_color[mask].std(axis=0).round(4).tolist()
+    if export_err is not None:
+        result['export'] = export_err
         return result
-    k_color, k_normal, k_id = core(config, out / 'pack', out)
+    k_color, k_normal, k_gcol, k_gdir, k_id = core(config, out / 'pack', out)
     mask = inner(c_id == 1) & inner(k_id == 1)
-    np.savez(out / 'layers.npz', cycles_color=c_color, cycles_normal=c_normal, core_color=k_color, core_normal=k_normal, mask=mask)
-    result.update(pixels=int(mask.sum()), color=compare(c_color, k_color, mask), normal=compare(c_normal, k_normal, mask))
+    np.savez(out / 'layers.npz', cycles_color=c_color, cycles_normal=c_normal, cycles_gcol=c_gcol, cycles_gdir=c_gdir,
+             core_color=k_color, core_normal=k_normal, core_gcol=k_gcol, core_gdir=k_gdir, mask=mask)
+    result.update(pixels=int(mask.sum()), color=compare(c_color, k_color, mask), normal=compare(c_normal, k_normal, mask),
+                  glossyColor=compare(c_gcol, k_gcol, mask), glossyDirect=compare(c_gdir, k_gdir, mask))
+    if name in ('n1_tan_degen_yz', 'n1_tan_degen_yz_sx10'):
+        result['coreGlossyDirectFinite'] = bool(np.isfinite(k_gdir[mask]).all())
+        result['coreGlossyDirectZeroFrac'] = round(float((k_gdir[mask].max(axis=-1) <= 1e-6).mean()), 5)
+    if name == 'n1_tan_degen_yz':
+        # 另验零切线直连 Tangent：不走径向节点，直接走 make_orthonormals_tangent 的零切线回退，同样与回退正交基一致
+        zero_pack = out / 'pack-zero-tan'
+        shutil.copytree(out / 'pack', zero_pack)
+        zdoc = json.loads((zero_pack / 'pack.json').read_text(encoding='utf-8'))
+        zdoc['materials'][0]['graph'] = {
+            'nodes': [{'id': 'z', 'type': 'combine_xyz', 'inputs': {'x': 0, 'y': 0, 'z': 0}}],
+            'outputs': {'tangent': {'node': 'z', 'output': 'vector'}},
+        }
+        (zero_pack / 'pack.json').write_text(json.dumps(zdoc, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+        zout = out / 'zero-tan'
+        zout.mkdir(parents=True, exist_ok=True)
+        _, _, zk_gcol, zk_gdir, zk_id = core(config, zero_pack, zout)
+        zmask = inner(c_id == 1) & inner(zk_id == 1)
+        result['zeroTangent'] = {
+            'glossyColor': compare(c_gcol, zk_gcol, zmask),
+            'glossyDirect': compare(c_gdir, zk_gdir, zmask),
+            'finite': bool(np.isfinite(zk_gdir[zmask]).all()),
+            'zeroFrac': round(float((zk_gdir[zmask].max(axis=-1) <= 1e-6).mean()), 5),
+        }
+    if name in NEGATIVES:
+        negatives = {}
+        for neg_name, mutate in NEGATIVES[name].items():
+            neg_pack = out / f'pack-neg-{neg_name}'
+            shutil.copytree(out / 'pack', neg_pack)
+            doc = json.loads((neg_pack / 'pack.json').read_text(encoding='utf-8'))
+            mutate(doc)
+            (neg_pack / 'pack.json').write_text(json.dumps(doc, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+            neg_out = out / f'neg-{neg_name}'
+            neg_out.mkdir(parents=True, exist_ok=True)
+            _, _, nk_gcol, nk_gdir, nk_id = core(config, neg_pack, neg_out)
+            nmask = inner(c_id == 1) & inner(nk_id == 1)
+            negatives[neg_name] = {'glossyColor': compare(c_gcol, nk_gcol, nmask), 'glossyDirect': compare(c_gdir, nk_gdir, nmask)}
+        result['negatives'] = negatives
     return result
 
 

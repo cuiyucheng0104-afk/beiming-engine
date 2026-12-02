@@ -10,6 +10,8 @@
 // 每张先写 <名>.partial 再改名；页面报错、着色器错误、上下文丢失时这一张不保留，以约定的非零码退出。输出目录旁写运行记录。
 // --texts：每张截完图再读一次 window.TEXTS(t)（页面约定 v1 推荐的文字报告），连同形状核对写进运行记录；
 //   默认不读——TEXTS 若有副作用，会改变后面几张的画面。
+// 显卡秒（口径见 README「显卡秒的口径」）：每张从定位到这一时刻起、到像素读回止，记进运行记录的 usage（收到停止先写快照，
+//   浏览器关掉后写定稿 final: true）；成功时信封的 data.cost 是同一个数。--daemon 时量不到，定稿标 unmetered、信封不带 cost。
 import fs from 'node:fs';
 import path from 'node:path';
 import { isMain, runCli } from '../../tools/lib/cli.mjs';
@@ -25,6 +27,8 @@ import { checkTexts } from './lib/contract.mjs';
 import { resolveOutputSpec, decideFps } from './video.mjs';
 import { captureGpuFrame, shotLock } from './lib/yuv.mjs';
 import { defaultStateFile, ensureDaemon, requestDaemon } from './daemon.mjs';
+import { createGpuMeter, writeUsageReceipt } from './lib/usage.mjs';
+import { meterPatchChecks } from './lib/patch-check.mjs';
 
 export const command = renderCommand({
   name: 'engine/render/still.mjs',
@@ -57,7 +61,7 @@ export const command = renderCommand({
   ],
 }, main);
 
-async function main({ opts, args, log, life, signal, setRunJson }) {
+async function main({ opts, args, ctx, log, life, signal, setRunJson }) {
   life.defer(closeServer);
   const { dir, times } = args;
   locateFilm(dir);
@@ -105,19 +109,41 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
   const t0 = Date.now();
   const outputs = [];
   let finished = false;
+  // 这一轮实际花的显卡秒（口径见 lib/usage.mjs）：一张图一帧、只有一路；成功、失败、被中断都写进运行记录的 usage，
+  // 写定稿记录时 usage.final 为 true（浏览器已关），读用量的一方只认定稿。--daemon 时画面在常驻守护进程里渲，
+  // 本进程量不到也确认不了它停没停：定稿标 unmetered、不带显卡秒（出片编排据此报不完整）
+  const gpuMeter = createGpuMeter();
+  const usageNow = (o = {}) => (opts.daemon ? { gpuSeconds: null, renderedFrames: null, final: Boolean(o.final), unmetered: 'render-daemon' } : gpuMeter.usage(o));
+  const usageFields = u => (opts.daemon ? { costGap: 'render-daemon' } : { cost: { gpuSeconds: u.gpuSeconds, renderedFrames: u.renderedFrames } });
   const finish = async (status, extra = {}) => {
     finished = true;
-    Object.assign(record, extra, { status, finishedAt: new Date().toISOString(), warnings: log.warnings });
+    gpuMeter.stop();
+    Object.assign(record, extra, { status, finishedAt: new Date().toISOString(), warnings: log.warnings, usage: usageNow({ final: true }) });
     record.timing.totalSeconds = +((Date.now() - t0) / 1000).toFixed(2);
     record.outputs = outputs;
     record.selfCheck = await selfCheck(ROOT, record);
     writeRecord(runJsonPath, record);
+    writeUsageReceipt({ command: 'engine/render/still.mjs', final: true, ...usageFields(record.usage) });
   };
+  record.usage = usageNow();
+  writeRecord(runJsonPath, record);                       // 先占位：旧的运行记录不会被误当成这次的结果
+  writeUsageReceipt({ command: 'engine/render/still.mjs', final: false });
+  // 一收到停止就把计量停在这一刻（正在渲的那一张算到此刻），并同步写一份快照（usage.final 为 false，只供事后核对）；收尾做完再写定稿
+  signal.addEventListener('abort', () => {
+    gpuMeter.stop();
+    if (!finished) { try { writeRecord(runJsonPath, { ...record, status: 'failed', stage: 'stopping', usage: usageNow() }); } catch { /* 写不了就靠收尾的定稿 */ } }
+  }, { once: true });
+  // 收尾（逆序执行，在关浏览器之后）：写失败定稿，并在错误/信号信封里带出定稿用量（或 --daemon 的 costGap）
   life.defer(async () => {
     if (finished) return;
     const e = signal.reason;
     record.stage = 'failed';
     await finish('failed', { error: { code: e?.code ?? 'failure.internal', message: String(e?.message ?? e ?? '未知错误'), hint: e?.hint ?? null, exitCode: e?.exitCode ?? 1 } }).catch(() => {});
+    if (record.usage?.final === true) {
+      const extra = usageFields(record.usage);
+      ctx?.setSignalData?.(extra);
+      if (e && typeof e === 'object') e.data = { ...(e.data && typeof e.data === 'object' ? e.data : {}), ...extra };
+    }
   });
 
   const openOptions = {
@@ -188,7 +214,7 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
     if (texts) record.texts = texts;
     record.stage = 'rendered';
     await finish('running');
-    return { outputs: outputs.map(({ path: p, sha256: s, kind }) => ({ path: p, sha256: s, kind })), data: { count: outputs.length, dir: repoPath(ROOT, outDir), daemon: true, texts: texts ? texts.map(x => ({ name: x.name, entries: x.entries?.length ?? 0, problems: x.problems })) : null } };
+    return { outputs: outputs.map(({ path: p, sha256: s, kind }) => ({ path: p, sha256: s, kind })), data: { count: outputs.length, dir: repoPath(ROOT, outDir), daemon: true, texts: texts ? texts.map(x => ({ name: x.name, entries: x.entries?.length ?? 0, problems: x.problems })) : null, costGap: 'render-daemon' } };
   }
 
   const f = await openFilm(dir, openOptions);
@@ -202,42 +228,55 @@ async function main({ opts, args, log, life, signal, setRunJson }) {
     render: { fps, width: w, height: h, samples, shutter: samples > 1 ? shutter : null, settle } });
   record.tools.browser = f.info.browserVersion;
   const texts = opts.texts ? [] : null;
-  for (const [i, p] of plan.entries()) {
-    if (p.frame !== null && p.frame >= total) throw new RenderError('usage.frames-out-of-range', `第 ${p.frame} 帧超出片长（${total} 帧，帧号 0–${total - 1}）`, { hint: '帧号从 0 开始；最后一帧是 round(DUR × fps) − 1' });
-    const t = p.frame !== null ? p.frame / fps : p.t;
-    const s0 = Date.now();
-    const where = p.frame !== null ? `第 ${p.frame} 帧（t=${t.toFixed(4)}s）` : `t=${p.label}s`;
-    let img;
-    if (samples > 1) {
-      img = await captureGpuFrame(f, t, {
-        w, h, format: p.format, quality: opts.quality, samples, shutter, fps: motionFps, dur: f.contract.dur,
-        lock: shotLock({ frame: p.frame, start: t, fps: motionFps, pageFps: f.contract.pageFps }),
-        timeoutMs: frameTimeoutMs, settle, where, signal,
-      });
-    } else {
-      await renderFrame(f, t, { settle, signal, where, timeoutMs: frameTimeoutMs });
-      img = await f.capture(p.format, opts.quality);
-      f.check();
+  // 计量边界：页面上补丁守卫读记录的耗时从显卡秒里扣掉（守卫照常判补丁失败），与 video.mjs 的各路相同
+  meterPatchChecks(f.page, { pause: () => gpuMeter.pause(0), resume: () => gpuMeter.resume(0) });
+  const onReadback = () => gpuMeter.end(0);   // 像素读回主机内存那一刻停表（之后的页面检查、写盘、哈希、TEXTS 都不算）
+  try {
+    for (const [i, p] of plan.entries()) {
+      if (p.frame !== null && p.frame >= total) throw new RenderError('usage.frames-out-of-range', `第 ${p.frame} 帧超出片长（${total} 帧，帧号 0–${total - 1}）`, { hint: '帧号从 0 开始；最后一帧是 round(DUR × fps) − 1' });
+      const t = p.frame !== null ? p.frame / fps : p.t;
+      const s0 = Date.now();
+      const where = p.frame !== null ? `第 ${p.frame} 帧（t=${t.toFixed(4)}s）` : `t=${p.label}s`;
+      let img;
+      gpuMeter.begin(0);                            // 出帧计时从定位到这一时刻开始……
+      if (samples > 1) {
+        img = await captureGpuFrame(f, t, {
+          w, h, format: p.format, quality: opts.quality, samples, shutter, fps: motionFps, dur: f.contract.dur,
+          lock: shotLock({ frame: p.frame, start: t, fps: motionFps, pageFps: f.contract.pageFps }),
+          timeoutMs: frameTimeoutMs, settle, where, signal, onReadback,
+        });
+      } else {
+        await renderFrame(f, t, { settle, signal, where, timeoutMs: frameTimeoutMs });
+        img = await f.capture(p.format, opts.quality, onReadback);
+        f.check();
+      }
+      const file = path.join(outDir, p.name), tmp = `${file}.partial`;
+      fs.writeFileSync(tmp, img);
+      fs.renameSync(tmp, file);
+      outputs.push({ path: repoPath(ROOT, file), sha256: sha256(img), kind: 'still', t, frame: p.frame });
+      if (texts) {
+        const r = await f.page.evaluate(async x => {
+          if (typeof window.TEXTS !== 'function') return { missing: true };
+          try { let v = window.TEXTS(x); if (v && typeof v.then === 'function') v = await v; return { value: JSON.parse(JSON.stringify(v ?? null)) }; } catch (e) { return { error: String(e?.message ?? e) }; }
+        }, t);
+        const c = checkTexts(r, { w, h });
+        texts.push({ name: p.name, t, frame: p.frame, ...c });
+        for (const m of c.problems) log.warn(`${p.name}：${m}`, 'texts-shape', '文字报告的条目写成 { text, box: [x, y, w, h], alpha, font }（页面约定 v1，README「页面约定」）');
+      }
+      log.progress({ stage: 'still', done: i + 1, total: plan.length, file: repoPath(ROOT, file) }, `${repoPath(ROOT, file)}  ${Date.now() - s0}ms`);
     }
-    const file = path.join(outDir, p.name), tmp = `${file}.partial`;
-    fs.writeFileSync(tmp, img);
-    fs.renameSync(tmp, file);
-    outputs.push({ path: repoPath(ROOT, file), sha256: sha256(img), kind: 'still', t, frame: p.frame });
-    if (texts) {
-      const r = await f.page.evaluate(async x => {
-        if (typeof window.TEXTS !== 'function') return { missing: true };
-        try { let v = window.TEXTS(x); if (v && typeof v.then === 'function') v = await v; return { value: JSON.parse(JSON.stringify(v ?? null)) }; } catch (e) { return { error: String(e?.message ?? e) }; }
-      }, t);
-      const c = checkTexts(r, { w, h });
-      texts.push({ name: p.name, t, frame: p.frame, ...c });
-      for (const m of c.problems) log.warn(`${p.name}：${m}`, 'texts-shape', '文字报告的条目写成 { text, box: [x, y, w, h], alpha, font }（页面约定 v1，README「页面约定」）');
-    }
-    log.progress({ stage: 'still', done: i + 1, total: plan.length, file: repoPath(ROOT, file) }, `${repoPath(ROOT, file)}  ${Date.now() - s0}ms`);
+  } catch (e) {
+    gpuMeter.stop();   // 单帧超时、渲染失败：先冻结计量（正在渲的那一张算到此刻），再去收尾
+    throw e;
+  } finally {
+    meterPatchChecks(f.page, null);
   }
   if (texts) record.texts = texts;
   record.stage = 'rendered';
+  await f.close();   // 定稿在浏览器关掉之后写：收尾做完才是这一轮的最终用量
   await finish('running');
-  return { outputs: outputs.map(({ path: p, sha256: s, kind }) => ({ path: p, sha256: s, kind })), data: { count: outputs.length, dir: repoPath(ROOT, outDir), texts: texts ? texts.map(x => ({ name: x.name, entries: x.entries?.length ?? 0, problems: x.problems })) : null } };
+  const usage = record.usage;
+  return { outputs: outputs.map(({ path: p, sha256: s, kind }) => ({ path: p, sha256: s, kind })), data: { count: outputs.length, dir: repoPath(ROOT, outDir), texts: texts ? texts.map(x => ({ name: x.name, entries: x.entries?.length ?? 0, problems: x.problems })) : null, cost: { gpuSeconds: usage.gpuSeconds, renderedFrames: usage.renderedFrames } } };
 }
 
 if (isMain(import.meta.url)) await runCli(command);

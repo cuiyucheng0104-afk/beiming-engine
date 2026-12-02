@@ -592,12 +592,21 @@ function validateRefs(question, benchDir) {
 
 /* ---------------- 离线基准合成与真实量测 ---------------- */
 
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+const packRgbaWord = ([r, g, b, a = 255]) => (LITTLE_ENDIAN
+  ? ((a << 24) | (b << 16) | (g << 8) | r)
+  : ((r << 24) | (g << 16) | (b << 8) | a)) >>> 0;
+
 function paintRgba(width, height, bg, rects = []) {
-  const rgba = new Uint8Array(width * height * 4).fill(255);
-  for (const [x0, y0, x1, y1, color] of [[0, 0, width, height, bg], ...rects]) {
-    for (let y = y0; y < y1; y++) {
-      for (let x = x0; x < x1; x++) rgba.set(color, (y * width + x) * 4);
-    }
+  const rgba = new Uint8Array(width * height * 4);
+  const u32 = new Uint32Array(rgba.buffer);
+  u32.fill(packRgbaWord(bg));
+  for (const [x0, y0, x1, y1, color] of rects) {
+    const cx0 = Math.max(0, Math.min(width, x0)), cx1 = Math.max(0, Math.min(width, x1));
+    const cy0 = Math.max(0, Math.min(height, y0)), cy1 = Math.max(0, Math.min(height, y1));
+    if (cx0 >= cx1 || cy0 >= cy1) continue;
+    const word = packRgbaWord(color);
+    for (let y = cy0; y < cy1; y++) u32.fill(word, y * width + cx0, y * width + cx1);
   }
   return { width, height, rgba };
 }

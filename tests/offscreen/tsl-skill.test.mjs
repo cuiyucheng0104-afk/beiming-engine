@@ -4,10 +4,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { scanModules, renderIndex } from '../../tools/tsl-skill-index.mjs';
+import { parseModule, scanModules, renderIndex } from '../../tools/tsl-skill-index.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKILL = path.join(ROOT, 'skills/beiming-tsl');
@@ -32,6 +33,38 @@ test('library-index.md 与 engine/offscreen/tsl/*.js 零漂移', () => {
 test('tsl-skill-index --check 退出码 0', () => {
   const r = spawnSync(process.execPath, [path.join(ROOT, 'tools/tsl-skill-index.mjs'), '--check'], { encoding: 'utf8' });
   assert.equal(r.status, 0, `--check 失败：${r.stdout}${r.stderr}`);
+});
+
+test('parseModule 能识别 import * as X 与默认加命名空间导入', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsl-parse-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sample = path.join(dir, 'sample.js');
+  fs.writeFileSync(sample, [
+    '// 北冥引擎 · 离屏出片 · 样例模块',
+    "import * as NS from './alpha.js';",
+    "import Def, * as Utils from '../shared/beta.mjs';",
+    "import { named } from './gamma.js';",
+    'export function sample() { return [NS, Def, Utils, named]; }',
+  ].join('\n'), 'utf8');
+  const mod = parseModule(sample);
+  assert.deepEqual(mod.deps.map(d => path.posix.basename(d)), ['alpha.js', 'beta.mjs', 'gamma.js']);
+});
+
+test('tsl-skill-index --check 在索引文件缺失时退出 4 并返回 contract.stale', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsl-missing-index-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, 'tools/lib'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'engine/offscreen/tsl'), { recursive: true });
+  fs.copyFileSync(path.join(ROOT, 'tools/tsl-skill-index.mjs'), path.join(dir, 'tools/tsl-skill-index.mjs'));
+  fs.copyFileSync(path.join(ROOT, 'tools/lib/cli.mjs'), path.join(dir, 'tools/lib/cli.mjs'));
+  fs.writeFileSync(path.join(dir, 'engine/offscreen/tsl/sample.js'), '// 北冥引擎 · 离屏出片 · 样例\nexport const x = 1;\n', 'utf8');
+
+  const r = spawnSync(process.execPath, [path.join(dir, 'tools/tsl-skill-index.mjs'), '--check', '--json'], { encoding: 'utf8' });
+  assert.equal(r.status, 4, `缺索引文件应退出 4，实际 ${r.status}: ${r.stdout}${r.stderr}`);
+  const env = JSON.parse(r.stdout);
+  assert.equal(env.ok, false);
+  assert.equal(env.exitCode, 4);
+  assert.equal(env.error?.code, 'contract.stale');
 });
 
 // ── 2. 文档引用的仓内路径存在 ─────────────────────────────────

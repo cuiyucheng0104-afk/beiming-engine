@@ -18,8 +18,10 @@ import { pathToFileURL } from 'node:url';
 import { EXIT, FilmError } from './exit.mjs';
 import { ROOT } from './repo.mjs';
 import { linkOrCopy } from './cache.mjs';
+import { addUsageRecord } from './session.mjs';
 import { mix, cuecheck, mux, preview } from '../../../engine/render/build.mjs';
 import { COLOR, TAGS } from '../../../engine/render/lib/ffmpeg.mjs';
+import { writeUsageFile } from '../../../engine/render/lib/usage.mjs';
 
 const SOFTWARE_RE = /swiftshader|llvmpipe|lavapipe|softpipe|software|basic render|\bwarp\b/i;
 const pad6 = n => String(n).padStart(6, '0');
@@ -174,29 +176,132 @@ function pickContrastFrames(textsPath) {
   return [...picked].sort((a, b) => a - b);
 }
 
-async function runServeJobs(ctx, rt, presetsDir, jobs, label) {
+// 从 threert-render serve 单帧应答提取显卡时间（毫秒，口径见 engine/render/README.md「显卡秒的口径」）：
+// 只计 GPU 追踪（trace_ms）+ 像素读回（readback_ms，如有）+ 辅助层（aux_ms，如有），
+// 排除 gpu_init_ms、script_ms、load_ms、bvh_ms、denoise_ms、post_ms、encode_ms。缺 trace_ms 或字段异常一律返回 null（不凑数）。
+export function pathtraceFrameMs(msg) {
+  const t = msg?.stats?.timings_ms;
+  if (!t || typeof t !== 'object') return null;
+  const trace = t.trace_ms;
+  if (!(typeof trace === 'number' && Number.isFinite(trace) && trace >= 0)) return null;
+  const readback = t.readback_ms;
+  if (readback !== undefined && !(typeof readback === 'number' && Number.isFinite(readback) && readback >= 0)) return null;
+  const aux = t.aux_ms;
+  if (aux !== undefined && !(typeof aux === 'number' && Number.isFinite(aux) && aux >= 0)) return null;
+  const sum = trace + (readback ?? 0) + (aux ?? 0);
+  if (!Number.isFinite(sum) || sum < 0) return null;
+  return sum;
+}
+
+async function runServeJobs(ctx, rt, presetsDir, jobs, label, { usageFile = null, meteredIds = null } = {}) {
   if (!jobs.length) return { adapter: ctx.nativeDevice?.device || null, traceMs: 0, jobs: 0 };
   const input = jobs.map(j => JSON.stringify(j)).join('\n') + '\n';
   const timeoutSec = ctx.opts?.timeout || Math.max(300, jobs.length * 45);
-  const r = await ctx.exec(rt.exe, ['serve', '--presets', presetsDir], {
-    label, input, quiet: true, timeoutSec, stallSec: ctx.opts?.stall || 600,
-  });
-  const lines = String(r.stdout || '').split('\n').map(l => l.trim()).filter(Boolean);
-  let adapter = null, traceMs = 0;
+  // 仅成片帧计入账本；机器 QA 对照帧（state.hideTexts = true）通过 meteredIds 排除，遵守 engine/render/README.md 排除机器 QA 口径
+  const meterIds = meteredIds ? new Set(meteredIds) : new Set(jobs.map(j => j.id));
+  const seenMeterIds = new Set();
   const results = new Map();
-  for (const line of lines) {
-    let msg;
-    try { msg = JSON.parse(line); } catch { continue; }
-    if (msg.ready && msg.adapter) adapter = msg.adapter;
-    if (msg.id !== undefined) {
-      if (msg.ok === false) {
-        ctx.fail(EXIT.RUN, 'pathtrace-job-failed', `threert-render 第 ${msg.id} 号任务失败：${msg.error || line.slice(0, 200)}`,
-          ctx.currentStep ? `完整输出见 ${ctx.relLog(ctx.currentStep)}` : null);
-      }
-      results.set(msg.id, msg);
-      traceMs += Number(msg.stats?.timings_ms?.trace_ms || 0);
+  let adapter = null, traceMs = 0, completedGpuMs = 0, completedFrames = 0;
+  let readySeen = false, timingInvalid = false, overflowed = false, frozen = false, finalized = false, firstJobError = null;
+  const writeUsage = usage => {
+    if (!usageFile) return;
+    try { writeUsageFile(usageFile, { schemaVersion: 1, command: 'pathtrace serve', usage }); } catch { /* 写不了按不完整处理 */ }
+  };
+  const verifiedSubtotal = () => {
+    if (overflowed) return null;
+    const sec = +(completedGpuMs / 1000).toFixed(3);
+    if (!Number.isFinite(sec) || sec < 0 || !Number.isSafeInteger(completedFrames) || completedFrames < 0) return null;
+    return { gpuSeconds: sec, renderedFrames: completedFrames };
+  };
+  // 绝不把无分段计时的墙钟直接入账：在途帧或某帧缺 timings_ms 时只保全其余已核验帧小计并将本轮标缺口进待补账
+  const buildUsage = final => {
+    if (overflowed) return { gpuSeconds: null, renderedFrames: null, final, unmetered: 'usage-overflow' };
+    const sub = verifiedSubtotal();
+    if (!sub) return { gpuSeconds: null, renderedFrames: null, final, unmetered: 'usage-overflow' };
+    if (timingInvalid) {
+      return { gpuSeconds: null, renderedFrames: null, final, unmetered: 'pathtrace-timings-missing', ...(sub.renderedFrames > 0 && { verified: sub }) };
     }
+    if (completedFrames === meterIds.size) return { gpuSeconds: sub.gpuSeconds, renderedFrames: sub.renderedFrames, final };
+    if (!readySeen && completedFrames === 0) return { gpuSeconds: 0, renderedFrames: 0, final };
+    return { gpuSeconds: null, renderedFrames: null, final, unmetered: 'pathtrace-inflight-unmetered', verified: sub };
+  };
+  const freeze = () => {
+    if (frozen) return;
+    frozen = true;
+    writeUsage(buildUsage(false));
+  };
+  const finalize = exited => {
+    if (finalized) return;
+    freeze();
+    if (!exited) return;   // 子进程未确认退出：留 final:false 快照，由 session 标 exit-unconfirmed
+    finalized = true;
+    writeUsage(buildUsage(true));
+  };
+  if (usageFile) {
+    writeUsage({ gpuSeconds: 0, renderedFrames: 0, final: false });
+    addUsageRecord(ctx, usageFile);
   }
+  const onStdoutLine = (raw, stopNow) => {
+    const line = String(raw || '').trim();
+    if (!line) return;
+    let msg;
+    try { msg = JSON.parse(line); } catch { return; }
+    if (msg.ready && msg.adapter) adapter = msg.adapter;
+    if (msg.ready && !frozen && !readySeen) readySeen = true;
+    if (msg.id === undefined) return;
+    results.set(msg.id, msg);
+    if (frozen) return;   // 停止/失败后清理期间晚到的应答一律不记
+    if (msg.ok === false) {
+      firstJobError ??= { msg, line };
+      freeze();
+      stopNow?.();
+      return;
+    }
+    readySeen = true;
+    if (meterIds.has(msg.id) && !seenMeterIds.has(msg.id)) {
+      seenMeterIds.add(msg.id);
+      const ms = pathtraceFrameMs(msg);
+      if (ms === null) timingInvalid = true;
+      else {
+        const nextMs = completedGpuMs + ms;
+        const nextFrames = completedFrames + 1;
+        if (!Number.isFinite(nextMs) || !Number.isSafeInteger(nextFrames)) overflowed = true;
+        else {
+          completedGpuMs = nextMs;
+          completedFrames = nextFrames;
+          traceMs += Number(msg.stats?.timings_ms?.trace_ms || 0);
+        }
+      }
+    }
+  };
+
+  let r;
+  try {
+    r = await ctx.exec(rt.exe, ['serve', '--presets', presetsDir], {
+      label, input, quiet: true, timeoutSec, stallSec: ctx.opts?.stall || 600,
+      onStdoutLine,
+      onStop: () => freeze(),
+      onStopped: res => finalize(Boolean(res?.exited)),
+    });
+  } catch (e) {
+    finalize(e?.details?.exited !== false);
+    if (firstJobError) {
+      ctx.fail(EXIT.RUN, 'pathtrace-job-failed', `threert-render 第 ${firstJobError.msg.id} 号任务失败：${firstJobError.msg.error || firstJobError.line.slice(0, 200)}`,
+        ctx.currentStep ? `完整输出见 ${ctx.relLog(ctx.currentStep)}` : null);
+    }
+    throw e;
+  }
+  // 兜底：测试若注入不转发 onStdoutLine 的自定义 ctx.exec，按 r.stdout 逐行补解析
+  if (!readySeen && seenMeterIds.size === 0 && r?.stdout) {
+    for (const line of String(r.stdout).split(/\r?\n/)) onStdoutLine(line);
+  }
+  if (firstJobError) {
+    finalize(r?.exited !== false);
+    ctx.fail(EXIT.RUN, 'pathtrace-job-failed', `threert-render 第 ${firstJobError.msg.id} 号任务失败：${firstJobError.msg.error || firstJobError.line.slice(0, 200)}`,
+      ctx.currentStep ? `完整输出见 ${ctx.relLog(ctx.currentStep)}` : null);
+  }
+  if (completedFrames !== meterIds.size) timingInvalid = true;
+  finalize(r?.exited !== false);
   for (const j of jobs) {
     if (!fs.existsSync(j.out)) {
       ctx.fail(EXIT.RUN, 'pathtrace-frame-missing', `threert-render 没有写出帧图 ${path.basename(j.out)}`,
@@ -381,7 +486,10 @@ export function createPathtraceStep(opts = {}) {
       let serveStats = { adapter: null, traceMs: 0 };
       if (wireJobs.length) {
         ctx.log(`  路径追踪：新渲 ${jobs.length} 帧${contrastJobs.length ? `（另含文字对照 ${contrastJobs.length} 帧）` : ''}，复用 ${reused} 帧 · preset=${cfg.preset}`);
-        serveStats = await runServeJobs(ctx, rt, presetsDir, wireJobs, `路径追踪渲染（threert-render serve，${wireJobs.length} 张）`);
+        serveStats = await runServeJobs(ctx, rt, presetsDir, wireJobs, `路径追踪渲染（threert-render serve，${wireJobs.length} 张）`, {
+          usageFile: path.join(ctx.run.work, 'pathtrace.usage.json'),
+          meteredIds: new Set(jobs.map(j => j.id)),
+        });
         if (serveStats.adapter && ctx.nativeDevice) ctx.nativeDevice.device = serveStats.adapter;
         for (const j of jobs) {
           linkOrCopy(j.out, path.join(cacheDir, ptFrameName(j._frame)));
@@ -510,7 +618,7 @@ export async function renderPathtraceFrames(ctx, frames, destDir, opts = {}) {
   try {
     if (jobs.length) {
       const wire = jobs.map(({ _frame, ...clean }) => clean);
-      const stats = await runServeJobs(ctx, rt, presetsDir, wire, `光追静帧（threert-render serve，${wire.length} 张）`);
+      const stats = await runServeJobs(ctx, rt, presetsDir, wire, `光追静帧（threert-render serve，${wire.length} 张）`, { usageFile: path.join(ctx.run.work, 'pathtrace-stills.usage.json') });
       if (stats.adapter && ctx.nativeDevice) ctx.nativeDevice.device = stats.adapter;
       for (const j of jobs) {
         linkOrCopy(j.out, path.join(cacheDir, ptFrameName(j._frame)));

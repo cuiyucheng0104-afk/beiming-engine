@@ -212,13 +212,18 @@ fn convert(expr: String, from: Ty, to: Ty) -> String {
 }
 
 /// 材质输入值的哪个字段、怎么夹：照 Cycles 的原理化 BSDF 读输入时的做法（kernel/svm/closure.h 的 svm_node_closure_bsdf：
-/// 金属度与粗糙度 saturatef，法线 safe_normalize_fallback 到着色法线；底色不小于 0 是 `ShaderInputs` 的约定）。
+/// 金属度、粗糙度与各向异性 saturatef，高光等级不小于 0（427 行），旋转不夹（315 行），法线 safe_normalize_fallback 到着色法线，
+/// 切线原样（310-311 行 stack_load_float3，不单位化：闭包求值时与法线叉乘取正交基）；底色不小于 0 是 `ShaderInputs` 的约定）。
 fn assign(output: &str, expr: &str) -> String {
     match output {
         "baseColor" => format!("o.base_color = max({expr}, vec3f(0.0));"),
         "metallic" => format!("o.metallic = min(max({expr}, 0.0), 1.0);"),
         "roughness" => format!("o.roughness = min(max({expr}, 0.0), 1.0);"),
         "normal" => format!("o.N = safe_normalize_fallback({expr}, (*sd).N);"),
+        "specularIorLevel" => format!("o.specular_ior_level = max({expr}, 0.0);"),
+        "anisotropic" => format!("o.anisotropic = min(max({expr}, 0.0), 1.0);"),
+        "anisotropicRotation" => format!("o.anisotropic_rotation = {expr};"),
+        "tangent" => format!("o.T = {expr};"),
         other => panic!("能力表里登记为支持的输出 {other} 没有写法"),
     }
 }
@@ -536,6 +541,23 @@ fn node_graph_texco_object(sd: ptr<function, ShadingPoint>, width: f32, bump_off
         dy = proc_dir(r, dy);
     }
     return svm_texco_bump_offset(p, dx, dy, bump_offset, bump_filter_width);
+}
+// 北冥：tangent 节点的 RADIAL 一支（kernel/svm/tex_coord.h svm_node_tangent）。`generated` 是导出器补的生成坐标，在 Blender
+// 物体的轴上；Cycles 把径向切线经物体的逆转置换到世界空间（kernel/geom/object.h object_normal_transform）。北冥的网格顶点是
+// s·A·p（A 把 Blender 的轴换成 Y 朝上，s 是导出器预乘的缩放），放置三角形的实例的逆转置三行 n0..n2 作用在北冥的轴上：
+// W⁻ᵀ·(A·t) = (W⁻ᵀ·A)·t，A 只是换轴带一个负号，乘进每一行是逐位精确的（行 (x, y, z) 变成 (x, −z, y)）；s 的倍数被单位化
+// 消掉。没经实例的三角形按单位阵算：场景包读入器只在矩阵是单位阵时让它走到这里（pack.rs build、check_traversal）。
+fn node_graph_tangent_radial(sd: ptr<function, ShadingPoint>, axis: u32, generated: vec3f) -> vec3f {
+    var n0 = vec3f(1.0, 0.0, 0.0);
+    var n1 = vec3f(0.0, 1.0, 0.0);
+    var n2 = vec3f(0.0, 0.0, 1.0);
+    if ((*sd).inst != NO_INST) {
+        let r = instance_at((*sd).inst);
+        n0 = r.n0.xyz;
+        n1 = r.n1.xyz;
+        n2 = r.n2.xyz;
+    }
+    return svm_node_tangent_radial(axis, generated, vec3f(n0.x, -n0.z, n0.y), vec3f(n1.x, -n1.z, n1.y), vec3f(n2.x, -n2.z, n2.y), (*sd).N);
 }
 ";
 
@@ -1048,5 +1070,62 @@ o.roughness = min(max(v12, 0.0), 1.0);
         assert!(functions.strip_prefix(KERNEL_HELPERS).unwrap().starts_with("fn node_graph_0(sd: ptr<function, ShadingPoint>, base: ShaderInputs, width: f32) -> ShaderInputs {\n    var o = base;\n    o.roughness = 0.5;\n    return o;\n}\n"), "{functions}");
         assert!(dispatch.contains("case 2u: { return node_graph_0(sd, r.inputs, width); }\n") && dispatch.contains("case 4u, 7u: { return node_graph_1(sd, r.inputs, width); }\n"), "{dispatch}");
         assert_eq!(kernel_code(&[(4, a.clone()), (7, a), (2, b)]), (functions, dispatch), "与给的次序无关");
+    }
+
+    /// 各向异性、高光等级与径向切线节点的一张图：物体坐标经纹理空间 Mapping 进切线节点，另接高光等级、各向异性与旋转。
+    pub(crate) fn anisotropic() -> Value {
+        json!({
+            "nodes": [
+                { "id": "co", "type": "texture_coordinate", "inputs": {} },
+                { "id": "gen", "type": "mapping", "vectorType": "point",
+                  "inputs": { "vector": { "node": "co", "output": "object" }, "location": [0.5, 0.5, 0.5], "rotation": [0.0, 0.0, 0.0], "scale": [0.5, 0.5, 0.5] } },
+                { "id": "tan", "type": "tangent", "directionType": "radial", "axis": "x",
+                  "inputs": { "generated": { "node": "gen", "output": "vector" } } },
+                { "id": "spec", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 0.8, "b": 0.2, "c": 0.0 } },
+                { "id": "aniso", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 0.5, "b": 0.3, "c": 0.0 } },
+                { "id": "rot", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 0.25, "b": 0.0, "c": 0.0 } }
+            ],
+            "outputs": {
+                "anisotropic": { "node": "aniso", "output": "value" },
+                "anisotropicRotation": { "node": "rot", "output": "value" },
+                "specularIorLevel": { "node": "spec", "output": "value" },
+                "tangent": { "node": "tan", "output": "tangent" }
+            }
+        })
+    }
+
+    /// 切线节点（径向三轴）、高光等级、各向异性与旋转编出的调用与夹取照 Cycles；UV_MAP 报不支持，非法轴向或坏输入报值非法。
+    #[test]
+    fn tangent_aniso_and_specular_ior_level_compile_to_these_calls() {
+        let got = build(&anisotropic()).unwrap();
+        let want = "\
+let v0 = svm_node_math(0u, false, 0.5, 0.3, 0.0);
+let v1 = svm_node_math(0u, false, 0.25, 0.0, 0.0);
+let v2 = svm_node_math(0u, false, 0.8, 0.2, 0.0);
+let v3 = node_graph_texco_object(sd, width, 0u, 0.0);
+let v4 = svm_mapping_point(v3, vec3f(0.5, 0.5, 0.5), vec3f(0.0, 0.0, 0.0), vec3f(0.5, 0.5, 0.5));
+let v5 = node_graph_tangent_radial(sd, 0u, v4);
+o.anisotropic = min(max(v0, 0.0), 1.0);
+o.anisotropic_rotation = v1;
+o.specular_ior_level = max(v2, 0.0);
+o.T = v5;
+";
+        assert_eq!(got, want);
+        for (axis, code) in [("y", "1u"), ("z", "2u")] {
+            let mut g = anisotropic();
+            g["nodes"][2]["axis"] = json!(axis);
+            assert!(build(&g).unwrap().contains(&format!("node_graph_tangent_radial(sd, {code}, v4)")));
+        }
+        let edit = |f: &dyn Fn(&mut Value)| {
+            let mut g = anisotropic();
+            f(&mut g);
+            code_of(g)
+        };
+        let (code, msg) = edit(&|g| g["nodes"][2]["directionType"] = json!("uv_map"));
+        assert_eq!(code, UNSUPPORTED, "{msg}");
+        assert!(msg.contains("uv_map"), "{msg}");
+        assert_eq!(edit(&|g| g["nodes"][2]["axis"] = json!("w")).0, BAD_VALUE);
+        assert_eq!(edit(&|g| g["nodes"][2]["inputs"]["generated"] = json!(0.5)).0, BAD_VALUE);
+        assert_eq!(edit(&|g| { g["nodes"][2]["inputs"].as_object_mut().unwrap().remove("generated"); }).0, BAD_VALUE);
     }
 }

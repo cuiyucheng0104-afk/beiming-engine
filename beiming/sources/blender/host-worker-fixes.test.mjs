@@ -191,7 +191,7 @@ spec.loader.exec_module(worker)
   const res = spawnSync(PYTHON, [runner], { input, encoding: 'utf8', env, timeout: 30000 });
   assert.equal(res.status, 0, res.stderr + res.stdout);
   const replies = res.stdout.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l));
-  assert.deepEqual(replies, [{ id: 1, ok: true, result: { version: '5.2.0', backend: 'CPU' } }]);
+  assert.deepEqual(replies, [{ id: 1, ok: true, result: { version: '5.2.0', backend: 'CPU', oidnGpu: false } }]);
 });
 
 test('实跑：带 hero 角色的小画幅 [12, 12] 渲染不触发 EXR 尺寸截断也不杀死进程', { skip: !BLENDER && '本机没有 Blender', timeout: 180000 }, async (t) => {
@@ -269,6 +269,151 @@ test('离线 caps().metaNull 不含 texts，与运行期声明一致', () => {
   const offline = caps('5.2.0');
   assert.ok(!offline.metaNull.includes('texts'));
   assert.deepEqual(offline.metaNull, ['stats.noise', 'lights']);
+});
+
+test('worker.pick_device 在非 macOS 平台依次探测 OPTIX、CUDA、HIP、ONEAPI，有 AMD/Intel 显卡时不回退 CPU', async (t) => {
+  const scratch = await mkdtemp(join(tmpdir(), 'beiming-worker-dev-'));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const pyScript = `${WORKER_STUB_SETUP}
+import importlib.util, json, sys
+sys.argv = ['blender', '--', ${JSON.stringify(scratch)}]
+class _Dev:
+    def __init__(self, t, name):
+        self.type = t
+        self.name = name
+        self.use = False
+prefs = bpy.context.preferences.addons['cycles'].preferences
+spec = importlib.util.spec_from_file_location('test_worker_hip', ${JSON.stringify(join(HERE, 'worker.py'))})
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+sys.platform = 'win32'
+prefs.devices = [_Dev('CPU', 'Stub CPU'), _Dev('HIP', 'Stub Radeon RX')]
+hip_res = worker.pick_device()
+hip_used = [(d.type, d.use) for d in prefs.devices]
+prefs.devices = [_Dev('CPU', 'Stub CPU'), _Dev('ONEAPI', 'Stub Arc')]
+oneapi_res = worker.pick_device()
+worker.IPC.write(json.dumps({'hip': hip_res, 'hipUsed': hip_used, 'oneapi': oneapi_res}) + '\\n')
+worker.IPC.flush()
+`;
+  const res = spawnSync(PYTHON, ['-c', pyScript], { input: '', encoding: 'utf8', timeout: 30000 });
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+  const out = JSON.parse(res.stdout.trim());
+  assert.deepEqual(out.hip, { backend: 'HIP', gpu: 'Stub Radeon RX' });
+  assert.deepEqual(out.hipUsed, [['CPU', false], ['HIP', true]]);
+  assert.deepEqual(out.oneapi, { backend: 'ONEAPI', gpu: 'Stub Arc' });
+});
+
+test('worker 支持 GPU 渲染配 CPU OIDN 降噪回退，且 op_hello 按真实 OIDN 能力暴露 oidnGpu', async (t) => {
+  const scratch = await mkdtemp(join(tmpdir(), 'beiming-worker-oidn-'));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const pyScript = `${WORKER_STUB_SETUP}
+import importlib.util, io, json, sys, types
+sys.argv = ['blender', '--', ${JSON.stringify(scratch)}]
+sys.stdin = io.StringIO('')
+
+class _Dev:
+    def __init__(self, t, name):
+        self.type = t
+        self.name = name
+        self.use = False
+
+prefs = bpy.context.preferences.addons['cycles'].preferences
+oidn_flag = {'gpu': False}
+prefs.has_oidn_gpu_devices = lambda: oidn_flag['gpu']
+
+spec = importlib.util.spec_from_file_location('test_worker_oidn', ${JSON.stringify(join(HERE, 'worker.py'))})
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+
+sys.platform = 'win32'
+prefs.devices = [_Dev('CPU', 'Stub CPU'), _Dev('HIP', 'Stub Radeon RX')]
+worker.reset()
+
+class _FakeArr:
+    def __init__(self, shape=(2, 2, 4)):
+        self.shape = shape
+    def __getitem__(self, _idx):
+        return self
+    def astype(self, _dt):
+        return self
+    def __matmul__(self, _other):
+        return self
+
+np_mod.maximum = lambda a, b: a
+np_mod.percentile = lambda _a, _q: [0.1, 0.5, 0.9]
+worker.measure = lambda _scene, _size: ({}, [], 1, None)
+worker.render_pass = lambda _scene, _name, _size, _passes: {'Combined.R': 0, 'Combined.G': 0, 'Combined.B': 0, 'Combined.A': 0}
+worker.pick = lambda _ch, *_names: _FakeArr()
+worker.write_layer = lambda _job, name, *_rest: {'file': name + '.f32'}
+
+cycles_ns = types.SimpleNamespace(device='CPU', samples=1, use_denoising=False, denoising_use_gpu=False)
+render_ns = types.SimpleNamespace(use_motion_blur=False, motion_blur_shutter=0.0)
+scene_ns = types.SimpleNamespace(
+    render=render_ns,
+    cycles=cycles_ns,
+    frame_set=lambda _f, subframe=0.0: None,
+)
+aux_ns = types.SimpleNamespace(frame_set=lambda _f, subframe=0.0: None)
+bpy.context.scene = scene_ns
+worker.STATE['aux'] = aux_ns
+worker.STATE['display'] = False
+worker.STATE['entities'] = []
+
+job = {
+    'f': 0,
+    'tracks': [],
+    'plan': {'size': [2, 2], 'samples': 8, 'denoise': True, 'angleDeg': 0.0, 'layers': ['color']},
+}
+
+oidn_flag['gpu'] = False
+hello_cpu_oidn = worker.op_hello({})
+res_cpu_oidn = worker.op_render(job)
+cfg_cpu_oidn = {
+    'cyclesDevice': cycles_ns.device,
+    'useDenoising': cycles_ns.use_denoising,
+    'denoisingUseGpu': cycles_ns.denoising_use_gpu,
+    'denoise': res_cpu_oidn.get('denoise'),
+    'backend': res_cpu_oidn['device']['backend'],
+}
+
+oidn_flag['gpu'] = True
+hello_gpu_oidn = worker.op_hello({})
+res_gpu_oidn = worker.op_render(job)
+cfg_gpu_oidn = {
+    'cyclesDevice': cycles_ns.device,
+    'useDenoising': cycles_ns.use_denoising,
+    'denoisingUseGpu': cycles_ns.denoising_use_gpu,
+    'denoise': res_gpu_oidn.get('denoise'),
+    'backend': res_gpu_oidn['device']['backend'],
+}
+
+worker.IPC.write(json.dumps({
+    'helloCpuOidn': hello_cpu_oidn,
+    'cfgCpuOidn': cfg_cpu_oidn,
+    'helloGpuOidn': hello_gpu_oidn,
+    'cfgGpuOidn': cfg_gpu_oidn,
+}) + '\\n')
+worker.IPC.flush()
+`;
+  const res = spawnSync(PYTHON, ['-c', pyScript], { input: '', encoding: 'utf8', timeout: 30000 });
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+  const out = JSON.parse(res.stdout.trim());
+  assert.deepEqual(out.helloCpuOidn, { version: '5.2.0', backend: 'HIP', gpu: 'Stub Radeon RX', oidnGpu: false });
+  assert.deepEqual(out.cfgCpuOidn, {
+    cyclesDevice: 'GPU',
+    useDenoising: true,
+    denoisingUseGpu: false,
+    denoise: 'oidn-cpu',
+    backend: 'HIP',
+  });
+  assert.deepEqual(out.helloGpuOidn, { version: '5.2.0', backend: 'HIP', gpu: 'Stub Radeon RX', oidnGpu: true });
+  assert.deepEqual(out.cfgGpuOidn, {
+    cyclesDevice: 'GPU',
+    useDenoising: true,
+    denoisingUseGpu: true,
+    denoise: 'oidn-gpu',
+    backend: 'HIP',
+  });
 });
 
 test('loader.merge_meta 支持文字框透传与前缀合并', () => {

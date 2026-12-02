@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { CliError, defineCommand, isMain, runCli, sha256 } from '../lib/cli.mjs';
-import { ROOT, rel, loadLock, cacheDir, fontById, findFontPython, licenseText, sha256File } from './lock.mjs';
+import { ROOT, rel, loadLock, cacheDir, cacheLabel, fontById, findFontPython, licenseText, sha256File } from './lock.mjs';
 import { fontInfo } from './sfnt.mjs';
 import { codepointsOf, unicodeRange } from '../../engine/style/fonts.js';
 
@@ -48,7 +48,7 @@ export function readFilm(dir) {
 
 /** 每个字族要收哪些码位、从哪款锁定字体、定什么字重。 */
 export function plan(lock, fam) {
-  return fam.map(f => {
+  const items = fam.map(f => {
     const src = fontById(lock, f.source);
     const cps = codepointsOf(f.texts.map(t => t.text).join('') + (f.extra || '')).sort((a, b) => a - b);
     let weight = f.weight ?? src.weight;
@@ -62,6 +62,19 @@ export function plan(lock, fam) {
     }
     return { family: f.family, src, weight, cps, chars: String.fromCodePoint(...cps), file: `${slug(f.family)}-${weight}.woff2`, texts: f.texts.map(t => t.id) };
   });
+  // 不同字族经 slug 归并后若落到同一文件名，按原字族名补短哈希区分；未撞名的 ASCII 字族文件名不变
+  const counts = new Map();
+  for (const it of items) counts.set(it.file, (counts.get(it.file) || 0) + 1);
+  const used = new Set(items.filter(it => counts.get(it.file) === 1).map(it => it.file));
+  for (const it of items) {
+    if (counts.get(it.file) === 1) continue;
+    const base = slug(it.family), h = sha256(it.family);
+    let len = 8, cand = `${base}-${h.slice(0, len)}-${it.weight}.woff2`;
+    while (used.has(cand) && len < h.length) { len += 4; cand = `${base}-${h.slice(0, len)}-${it.weight}.woff2`; }
+    it.file = cand;
+    used.add(cand);
+  }
+  return items;
 }
 
 /** --check：已有子集是否覆盖当前文字、文件是否被改、原始字体与字重是否变了 → 过期原因列表（空 = 有效）。 */
@@ -109,7 +122,7 @@ export const command = defineCommand({
   summary: '按作品 film.json 的文字，从锁定的完整 OFL 字体离线生成本片字体子集与覆盖率报告；缺字直接失败',
   usage: ['node tools/fonts/subset.mjs <作品目录> [--check] [--cache <目录>] [--python <解释器>] [--json]'],
   description: [
-    '产物写进 <作品目录>/fonts/：<字族>-<字重>.woff2、fonts.json（清单 + 每条文字的覆盖率报告）、OFL 许可全文。提交进作品源码。',
+    '产物写进 <作品目录>/fonts/：<字族>-<字重>.<内容哈希>.woff2、fonts.json（清单 + 每条文字的覆盖率报告）、OFL 许可全文。提交进作品源码。',
     'film.json 里这样写：',
     '  "fonts": [ { "family": "BM Title", "source": "ma-shan-zheng" },',
     '             { "family": "BM Text", "source": "noto-sans-sc", "weight": 400, "extra": "0123456789" } ],',
@@ -140,12 +153,13 @@ export const command = defineCommand({
     }
 
     // 1. 原始字体在缓存里、哈希对
-    const cdir = cacheDir(lock, ctx.opts.cache, ctx.env), srcInfo = new Map();
+    const cdir = cacheDir(lock, ctx.opts.cache, ctx.env), clabel = cacheLabel(cdir, { override: ctx.opts.cache, env: ctx.env }), srcInfo = new Map();
     for (const it of items) {
       if (srcInfo.has(it.src.id)) continue;
       const p = path.join(cdir, it.src.file);
-      if (!fs.existsSync(p)) throw new CliError('env.font-source-missing', `缓存里没有原始字体 ${it.src.file}（${cdir}）`, `先跑 node tools/fonts/fetch.mjs --only ${it.src.id}（要联网，一次即可）`);
-      if (sha256File(p) !== it.src.sha256) throw new CliError('contract.font-source-sha256', `${p} 的 sha256 与锁定不符`, `删掉它后重跑 node tools/fonts/fetch.mjs --only ${it.src.id}`);
+      const plabel = clabel === '.' ? it.src.file : `${clabel}/${it.src.file}`;
+      if (!fs.existsSync(p)) throw new CliError('env.font-source-missing', `缓存里没有原始字体 ${it.src.file}（${clabel}）`, `先跑 node tools/fonts/fetch.mjs --only ${it.src.id}（要联网，一次即可）`);
+      if (sha256File(p) !== it.src.sha256) throw new CliError('contract.font-source-sha256', `${plabel} 的 sha256 与锁定不符`, `删掉它后重跑 node tools/fonts/fetch.mjs --only ${it.src.id}`);
       srcInfo.set(it.src.id, { path: p, info: fontInfo(fs.readFileSync(p)) });
     }
     // 2. 逐字核对原始字体的覆盖：缺字立即失败，列出全部缺的字（不生成任何文件）
@@ -160,70 +174,120 @@ export const command = defineCommand({
         `缺字：${missing.map(m => `${m.family}（${m.source}）没有 ${m.chars.map(c => `「${c.char}」${c.codepoint}`).join('、')}`).join('；')}`,
         { hint: '改文案，或在 film.json 的 fonts 里给这个字族换一款覆盖更全的锁定字体（例如 noto-sans-sc）；页面绝不回退系统字体', data: { missing } });
     }
-    // 3. 子集化（Python fontTools，离线）；临时文件放在输出目录下，成功、失败、中断都删
+    // 3. 子集化（Python fontTools，离线）；全部产物先在临时目录生成并复核，全部通过后再统一原子改名落盘
     const py = await findFontPython({ python: ctx.opts.python, env: ctx.env });
+    const createdOutDir = !fs.existsSync(outDir);
     fs.mkdirSync(outDir, { recursive: true });
     const tmp = fs.mkdtempSync(path.join(outDir, '.subset-'));
-    const undoTmp = ctx.onCleanup(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    let committed = false;
+    const cleanupTmp = () => {
+      fs.rmSync(tmp, { recursive: true, force: true });
+      if (createdOutDir && !committed) try { fs.rmdirSync(outDir); } catch { /* 非空目录不删 */ }
+    };
+    const undoTmp = ctx.onCleanup(cleanupTmp);
     const outputs = [];
     try {
       const timeoutSec = ctx.opts.timeout ?? 300;
       const manifest = { schemaVersion: 1, generator: GEN, film: filmId, inputs: sha256(JSON.stringify(items.map(x => [x.family, x.src.id, x.src.sha256, x.weight, x.chars, GEN]))), fontTools: py.fontTools, fonts: [], licenses: [], coverage: [] };
       const licenses = new Map();
+      const stagedFonts = [];
+      const usedOutFiles = new Set();
       for (const it of items) {
         const src = srcInfo.get(it.src.id);
         let from = src.path;
+        const stem = it.file.replace(/\.woff2$/, '');
         const epoch = Math.floor(Date.parse(it.src.source?.committed || '2020-01-01T00:00:00Z') / 1000);
         if (it.src.variable) {   // 可变字体先定成静态实例：文件更小，页面里字重也唯一
-          from = path.join(tmp, `${slug(it.family)}-instance.ttf`);
+          from = path.join(tmp, `.in-${stem}-instance.ttf`);
           await runPy(py, ['-m', 'fontTools.varLib.instancer', src.path, `wght=${it.weight}`, '-o', from, '-q'], { what: `${it.src.id} 定字重 ${it.weight} `, epoch, timeoutSec, onCleanup: ctx.onCleanup });
         }
-        const txt = path.join(tmp, `${slug(it.family)}.txt`);
+        const txt = path.join(tmp, `.in-${stem}.txt`);
         fs.writeFileSync(txt, it.chars, 'utf8');
-        const dst = path.join(outDir, it.file), dstTmp = path.join(tmp, it.file);
+        const dstTmp = path.join(tmp, it.file);
         await runPy(py, ['-m', 'fontTools.subset', from, `--text-file=${txt}`, `--output-file=${dstTmp}`, '--flavor=woff2',
           '--layout-features=*', '--name-IDs=*', '--name-languages=*', '--name-legacy', '--notdef-outline', '--no-hinting', '--drop-tables+=DSIG'],
         { what: `${it.family} 子集化`, epoch, timeoutSec, onCleanup: ctx.onCleanup });
         // 4. 复核产物：子集真的覆盖了全部文字
         const got = fontInfo(fs.readFileSync(dstTmp)).cmap, lost = it.cps.filter(cp => !got.has(cp));
         if (lost.length) throw new CliError('failure.subset-lost-glyphs', `${it.family} 子集化后丢了 ${lost.map(cp => String.fromCodePoint(cp)).join('')}`, 'fontTools 版本或参数有变：用 requirements.lock 锁定的版本（npm run setup）');
-        fs.renameSync(dstTmp, dst);
         const lic = path.basename(it.src.licenseFile);
         licenses.set(lic, it.src);
-        const sha = sha256File(dst), bytes = fs.statSync(dst).size;
+        const sha = sha256File(dstTmp), bytes = fs.statSync(dstTmp).size;
+        // 带内容哈希的文件名确保新子集不覆写上一版可用文件；fonts.json 切换成功后再清理旧文件
+        let hashLen = 8;
+        let outFile = `${stem}.${sha.slice(0, hashLen)}.woff2`;
+        while (
+          usedOutFiles.has(outFile)
+          || (fs.existsSync(path.join(outDir, outFile)) && sha256File(path.join(outDir, outFile)) !== sha)
+        ) {
+          if (hashLen >= sha.length) break;
+          hashLen += 4;
+          outFile = `${stem}.${sha.slice(0, hashLen)}.woff2`;
+        }
+        usedOutFiles.add(outFile);
+        const dst = path.join(outDir, outFile);
+        const reuseExisting = fs.existsSync(dst) && sha256File(dst) === sha;
+        stagedFonts.push({ tmpPath: dstTmp, dst, reuseExisting, it, bytes });
         manifest.fonts.push({
-          family: it.family, file: it.file, weight: String(it.weight), style: 'normal',
+          family: it.family, file: outFile, weight: String(it.weight), style: 'normal',
           chars: it.chars, codepoints: it.cps.length, unicodeRange: unicodeRange(new Set(it.cps)),
           sha256: sha, bytes, texts: it.texts,
           source: { id: it.src.id, family: it.src.family, style: it.src.style, version: it.src.version, sha256: it.src.sha256, license: it.src.license, licenseFile: lic, copyright: it.src.copyright, reservedFontNames: it.src.reservedFontNames || [] },
         });
         outputs.push({ path: rel(dst), sha256: sha, kind: 'font-subset' });
-        ctx.log.info(`✓ ${it.family} ← ${it.src.family} ${it.src.version}：${it.cps.length} 个字 → ${rel(dst)}（${bytes} 字节）`);
       }
       // 覆盖率报告：每条文字逐字落在哪个子集里（缺字在第 2 步已经失败，这里全部是 100%）
       for (const it of items) for (const id of it.texts) {
         const t = fam.flatMap(f => f.texts).find(x => x.id === id);
         manifest.coverage.push({ text: id, font: it.family, chars: codepointsOf(t.text).length, covered: codepointsOf(t.text).length, missing: [], source: `${it.src.id}@${it.src.version}` });
       }
+      const stagedLicenses = [];
       for (const [lic, src] of licenses) {
-        const p = path.join(outDir, lic);
-        fs.writeFileSync(p, licenseText(src));
+        const dst = path.join(outDir, lic), tmpPath = path.join(tmp, lic);
+        fs.writeFileSync(tmpPath, licenseText(src));
         manifest.licenses.push(lic);
-        outputs.push({ path: rel(p), sha256: sha256File(p), kind: 'license' });
+        const sha = sha256File(tmpPath);
+        const reuseExisting = fs.existsSync(dst) && sha256File(dst) === sha;
+        stagedLicenses.push({ tmpPath, dst, reuseExisting });
+        outputs.push({ path: rel(dst), sha256: sha, kind: 'license' });
+      }
+      const mf = path.join(outDir, 'fonts.json'), mfTmp = path.join(tmp, 'fonts.json');
+      fs.writeFileSync(mfTmp, JSON.stringify(manifest, null, 2) + '\n');
+      const mfSha = sha256File(mfTmp);
+      let old = [];
+      try { old = JSON.parse(fs.readFileSync(mf, 'utf8')).fonts || []; } catch { old = []; }
+      // 所有子集、许可与清单均已就绪：先放不覆写旧文件名的新子集，再原子切换 fonts.json；若切换失败清理本次新文件
+      const placedFiles = [];
+      try {
+        for (const s of stagedFonts) {
+          if (!s.reuseExisting) {
+            fs.renameSync(s.tmpPath, s.dst);
+            placedFiles.push(s.dst);
+          }
+          ctx.log.info(`✓ ${s.it.family} ← ${s.it.src.family} ${s.it.src.version}：${s.it.cps.length} 个字 → ${rel(s.dst)}（${s.bytes} 字节）`);
+        }
+        for (const s of stagedLicenses) {
+          if (!s.reuseExisting) {
+            const existed = fs.existsSync(s.dst);
+            fs.renameSync(s.tmpPath, s.dst);
+            if (!existed) placedFiles.push(s.dst);
+          }
+        }
+        fs.renameSync(mfTmp, mf);
+        committed = true;
+      } catch (e) {
+        for (const p of placedFiles) fs.rmSync(p, { force: true });
+        throw e;
       }
       // 旧的、本片已不用的子集文件删掉（只删本工具生成的 *.woff2，别的文件不碰）
       const keep = new Set(manifest.fonts.map(f => f.file));
-      const mf = path.join(outDir, 'fonts.json');
-      let old = [];
-      try { old = JSON.parse(fs.readFileSync(mf, 'utf8')).fonts || []; } catch { old = []; }
       for (const f of old) if (f.file && !keep.has(f.file) && /^[\w.-]+\.woff2$/.test(f.file)) fs.rmSync(path.join(outDir, f.file), { force: true });
-      fs.writeFileSync(mf, JSON.stringify(manifest, null, 2) + '\n');
-      outputs.push({ path: rel(mf), sha256: sha256File(mf), kind: 'manifest' });
+      outputs.push({ path: rel(mf), sha256: mfSha, kind: 'manifest' });
       const rows = manifest.coverage.map(c => `${c.text}（${c.font}）${c.covered}/${c.chars}`);
       ctx.log.info(`覆盖率：${rows.join('；')} —— 缺字 0`);
       return { data: { film: filmId, dir: rel(outDir), fontTools: py.fontTools, python: py.source, fonts: manifest.fonts.map(f => ({ family: f.family, file: f.file, codepoints: f.codepoints, bytes: f.bytes, source: `${f.source.id}@${f.source.version}` })), coverage: manifest.coverage }, outputs };
     } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
+      cleanupTmp();
       undoTmp();
     }
   },

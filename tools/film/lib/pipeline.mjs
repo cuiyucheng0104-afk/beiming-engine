@@ -41,11 +41,12 @@ export async function runSteps(ctx, steps, { from = null, to = null, noCache = f
       // 自带缓存判定的步骤（产物不在运行目录里，例如 B 的 media/）用 cacheHit；其余走通用的运行目录产物缓存
       const hit = s.cacheHit ? s.cacheHit(ctx, key) : cache.lookup(ctx.outRoot, s.id, key);
       if (hit) {
-        const meta = s.cacheHit ? (hit.meta || {}) : cache.restore(hit, ctx.run.dir);
+        const meta = s.cacheHit ? { ...(hit.meta || {}) } : cache.restore(hit, ctx.run.dir);
         fillArt(ctx, s);
         ctx.meta[s.id] = meta;
         if (s.restored) await s.restored(ctx, meta);
         rec.status = 'cached'; rec.key = key; rec.from = hit.runId || null; rec.seconds = +((Date.now() - t0) / 1000).toFixed(2);
+        if (meta && Object.keys(meta).length) rec.meta = meta;
         ctx.log(`· ${s.title}：输入没变，复用 ${hit.runId || '上次'} 的结果`);
         continue;
       }
@@ -61,6 +62,7 @@ export async function runSteps(ctx, steps, { from = null, to = null, noCache = f
       ctx.meta[s.id] = meta || {};
       fillArt(ctx, s);
       rec.status = 'done';
+      if (meta && Object.keys(meta).length) rec.meta = meta;
       if (key && s.cacheStore) { s.cacheStore(ctx, key); rec.key = key; }
       else if (key && s.outputs) {
         const files = Object.values(s.outputs(ctx)).flat().filter(r => fs.existsSync(path.join(ctx.run.dir, r)));

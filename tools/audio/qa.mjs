@@ -36,6 +36,8 @@ export const command = pythonCommand({
     'no-report': flag('不写报告文件（只打印 / --json）'),
     'fail-on-warn': flag('告警也算不通过'),
     'loudness-at': { type: 'string', arg: '<mix|deliver>', choices: ['mix', 'deliver'], describe: '响度在哪一步定：mix 声音脚本自己母带（查响度、真峰值）；deliver 封装时线性增益（查峰值余量）。默认自动' },
+    'strict-masking': flag('启用收紧版 audio.masking（普通 −5/−12 dB、hero −1/−8 dB）以及 music_dominance / music_buried 双向乐效守卫；也可在 film.json 写 audio.strictMasking'),
+    'precise-window': flag('audio.masking 按事件的 end / dur / pre_s / anchor 取测量窗（默认固定起音前 15 ms 到后 220 ms；--strict-masking 自带此窗）；也可在 film.json 写 audio.preciseWindow'),
     kinematics: str('<遥测>', '可选 kinematics.json 路径或目录：启用纯 CPU 运动学对冲击音画同步检查（audio.sync）'),
     video: str('<视频>', '可选视频路径：无遥测时经 ffmpeg 退化帧差启用纯 CPU 音画同步检查（audio.sync）'),
     'sync-stem': str('<分轨>', '可选同步参考音频轨（默认优先 stems/sfx.wav 或 stems/fx.wav，否则退回待检混音）'),

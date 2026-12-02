@@ -199,3 +199,86 @@ test('单帧超时同步冻结计量：首次超时瞬间即停表，清理期�
     assert.ok(u.gpuSeconds >= 1.9 && u.gpuSeconds <= 4.2, `双路应在首次超时同步冻结（两路合计不超过 2×2s 上界）：${JSON.stringify(u)}`);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('still.mjs：正常出图与超采样扣除补丁检查耗时并回报 data.cost，单帧超时与中断冻结定稿，--daemon 标 unmetered 与 costGap', { skip, timeout: 180000 }, async () => {
+  const dir = tmp();
+  try {
+    // 1) 正常出图（3 张 × 100ms = 0.3s；每张补丁检查 400ms 应扣除，且 --texts 读回不计入）
+    const out1 = path.join(dir, 's1'), rj1 = path.join(dir, 's1.run.json');
+    const r1 = await run('engine/render/still.mjs', [`${FIX}/page`, '--frame', '0,2,4', '--size', '64x64', '--texts', '--query', 'dur=1&slow=100&check=400&texts=good', '--out', out1, '--run-json', rj1, '--json', '--progress', 'none'], { timeout: 90000 });
+    assert.equal(r1.code, 0, r1.log.slice(-1500));
+    const u1 = JSON.parse(fs.readFileSync(rj1, 'utf8')).usage;
+    assert.equal(u1.final, true);
+    assert.equal(u1.renderedFrames, 3);
+    assert.ok(u1.gpuSeconds >= 0.28 && u1.gpuSeconds < 1.3, `补丁检查耗时应扣除：${JSON.stringify(u1)}`);
+    assert.deepEqual(JSON.parse(r1.stdout).data.cost, { gpuSeconds: u1.gpuSeconds, renderedFrames: 3 });
+    assert.equal(JSON.parse(r1.stdout).data.costGap, undefined);
+
+    // 2) 超采样（--samples 2，2 张 × 2 样本 × 100ms = 0.4s，补丁检查 400ms 应扣除）
+    const out2 = path.join(dir, 's2'), rj2 = path.join(dir, 's2.run.json');
+    const r2 = await run('engine/render/still.mjs', [`${FIX}/page`, '--frame', '0,1', '--size', '64x64', '--samples', '2', '--query', 'dur=1&slow=100&check=400', '--out', out2, '--run-json', rj2, '--json', '--progress', 'none'], { timeout: 90000 });
+    assert.equal(r2.code, 0, r2.log.slice(-1500));
+    const u2 = JSON.parse(fs.readFileSync(rj2, 'utf8')).usage;
+    assert.equal(u2.final, true);
+    assert.equal(u2.renderedFrames, 2);
+    assert.ok(u2.gpuSeconds >= 0.38 && u2.gpuSeconds < 1.5, `超采样补丁检查耗时应扣除：${JSON.stringify(u2)}`);
+    assert.deepEqual(JSON.parse(r2.stdout).data.cost, { gpuSeconds: u2.gpuSeconds, renderedFrames: 2 });
+
+    // 3) 单帧超时：冻结计量写定稿，错误信封也带 data.cost
+    const outTo = path.join(dir, 'to'), rjTo = path.join(dir, 'to.run.json');
+    const rTo = await run('engine/render/still.mjs', [`${FIX}/page`, '--frame', '0,1', '--size', '64x64', '--frame-timeout', '1', '--query', 'dur=1&slow=4000', '--out', outTo, '--run-json', rjTo, '--json', '--progress', 'none'], { timeout: 90000 });
+    assert.equal(rTo.code, 124, rTo.log.slice(-1500));
+    const uTo = JSON.parse(fs.readFileSync(rjTo, 'utf8')).usage;
+    assert.equal(uTo.final, true);
+    assert.equal(uTo.renderedFrames, 0);
+    assert.ok(uTo.gpuSeconds >= 0.9 && uTo.gpuSeconds <= 4.5, JSON.stringify(uTo));
+    assert.deepEqual(JSON.parse(rTo.stdout).data?.cost, { gpuSeconds: uTo.gpuSeconds, renderedFrames: 0 }, '超时错误信封应带 data.cost');
+
+    // 4) 中断（SIGTERM）：第 1 张完成后第 2 张进行中发 SIGTERM，正在渲的帧计到停止那一刻，信号信封与独立回执同样带出已定稿 cost
+    if (posix) {
+      const outSig = path.join(dir, 'sig'), rjSig = path.join(dir, 'sig.run.json'), rcSig = path.join(dir, 'sig.receipt.json');
+      let sent = false;
+      const rSig = await run('engine/render/still.mjs', [`${FIX}/page`, '--frame', '0,1,2,3', '--size', '64x64', '--query', 'dur=1&slow=1500', '--out', outSig, '--run-json', rjSig, '--json', '--progress', 'ndjson'], {
+        timeout: 90000,
+        env: { BEIMING_USAGE_RECEIPT: rcSig },
+        onStart: p => {
+          let err = '';
+          p.stderr.on('data', d => {
+            err += d;
+            if (sent || !/"event":"progress"[^\n]*"done":1\b/.test(err)) return;
+            sent = true;
+            setTimeout(() => process.kill(p.pid, 'SIGTERM'), 700);
+          });
+        },
+      });
+      assert.ok(sent, rSig.log.slice(-1500));
+      assert.equal(rSig.code, 143, rSig.log.slice(-1500));
+      const uSig = JSON.parse(fs.readFileSync(rjSig, 'utf8')).usage;
+      assert.equal(uSig.final, true);
+      assert.ok(uSig.renderedFrames >= 1 && uSig.renderedFrames < 4, JSON.stringify(uSig));
+      const inFlight = uSig.gpuSeconds - uSig.renderedFrames * 1.5;
+      assert.ok(inFlight >= 0.35 && inFlight <= 1.6, `正在渲的静帧应计入约 0.7 秒：${JSON.stringify(uSig)}`);
+      const envSig = JSON.parse(rSig.stdout);
+      assert.deepEqual(envSig.data?.cost, { gpuSeconds: uSig.gpuSeconds, renderedFrames: uSig.renderedFrames }, `still SIGTERM 信封应带 cost：${rSig.stdout}`);
+      assert.deepEqual(JSON.parse(fs.readFileSync(rcSig, 'utf8')).cost, { gpuSeconds: uSig.gpuSeconds, renderedFrames: uSig.renderedFrames });
+    }
+
+    // 5) --daemon：常驻守护进程模式量不准，运行记录标 unmetered，信封省略 data.cost 并带 data.costGap
+    const outDm = path.join(dir, 'dm'), rjDm = path.join(dir, 'dm.run.json'), stateFile = path.join(dir, 'daemon.json');
+    try {
+      const rDm = await run('engine/render/still.mjs', [`${FIX}/page`, '--frame', '0', '--size', '64x64', '--daemon', '--daemon-state', stateFile, '--out', outDm, '--run-json', rjDm, '--json', '--progress', 'none'], { timeout: 90000 });
+      assert.equal(rDm.code, 0, rDm.log.slice(-1500));
+      const uDm = JSON.parse(fs.readFileSync(rjDm, 'utf8')).usage;
+      assert.equal(uDm.final, true);
+      assert.equal(uDm.unmetered, 'render-daemon');
+      assert.equal(uDm.gpuSeconds, null);
+      assert.equal(uDm.renderedFrames, null);
+      const envDm = JSON.parse(rDm.stdout);
+      assert.equal(envDm.data.cost, undefined, '--daemon 模式不得报 data.cost');
+      assert.equal(envDm.data.costGap, 'render-daemon', '--daemon 模式必须报 data.costGap');
+    } finally {
+      await run('engine/render/daemon.mjs', ['stop', '--state', stateFile], { timeout: 15000 }).catch(() => {});
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+

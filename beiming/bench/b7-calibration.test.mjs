@@ -257,7 +257,7 @@ test('B7-4 媒体实测代表题（严档 23-1/27-1 + 放宽档 15-2）重跑完
   if (!requireOrSkipMedia(t)) return;
   const workDir = mkdtempSync(join(tmpdir(), 'beiming-b7-test-'));
   try {
-    for (const id of ['23-1', '27-1', '15-2']) {
+    await Promise.all(['23-1', '27-1', '15-2'].map(async (id) => {
       const saved = loadCalibrationRecord(id);
       const fresh = await calibrateQuestion(id, {
         outDir: join(workDir, id),
@@ -278,7 +278,7 @@ test('B7-4 媒体实测代表题（严档 23-1/27-1 + 放宽档 15-2）重跑完
       assert.equal(fresh.step4Thresholds.allSeparated, true);
       assert.equal(fresh.step4Thresholds.noiseFloorSafe, true);
       assert.deepEqual(fresh.calibrationField, saved.calibrationField);
-    }
+    }));
   } finally {
     rmSync(workDir, { recursive: true, force: true });
     assert.equal(existsSync(workDir), false);

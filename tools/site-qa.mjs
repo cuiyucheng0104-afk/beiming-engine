@@ -2,7 +2,7 @@
 // 北冥作品站 · 集成验收（集成 QA 维护）
 //
 // 按 site/CONTRACT.md 第 6 节逐条跑 S1–S9 门禁，输出 <out>/report.json 与截图（JPG）：
-//   S1      在 Node 里静态核对构建产物：构建标记、所有本地 src / href / srcset / poster / data-preview、
+//   S1      在 Node 里静态核对构建产物：构建标记、所有本地 src / href / srcset / poster / data-preview / data-hover、
 //           CSS url()、importmap、JS import 图（静态、动态、new URL(…, import.meta.url)）都能解析到文件
 //   S2–S9   起本地服务，用 playwright-core + 本机 Chromium（Mac 加 --use-angle=metal --enable-gpu --ignore-gpu-blocklist）
 //           分六轮打开页面，每轮一个全新的浏览器上下文：
@@ -19,11 +19,11 @@
 //   npm run site:qa -- --dir out/site --port 8110 --out out/qa/r1
 //   node tools/site-qa.mjs --dir out/site --port 8110 --out out/qa/r1 [--only desktop,mobile] [--server python|range]
 //        [--build [--previews-dir <目录>]] [--chrome <可执行文件>]
-// 退出码：9 项门禁全部 PASS 为 0；有 FAIL / PARTIAL / NOT_RUN 为 1；脚本自身出错为 2。
+// 退出码：9 项门禁全部 PASS 为 0；有 FAIL / PARTIAL / NOT_RUN 为 1；脚本自身出错为 2；收到 SIGINT / SIGTERM 为 130 / 143。
 //
-// 服务：默认 python3 -m http.server（与 CONTRACT 第 5 节一致）。它不支持 Range：悬停预览会从片头播、放映台拖不了进度，
+// 服务：默认经 tools/env/py.mjs 选定的 Python 启动 http.server（与 CONTRACT 第 5 节一致）。它不支持 Range：悬停预览会从片头播、放映台拖不了进度，
 // 这是服务器的限制；--server range 换成脚本内置、支持 Range 的静态服务器（更接近 GitHub Pages）。
-// 只用 --port 指定的端口，端口被占用就退出，不动别人的服务；退出时关掉自己起的服务。
+// 只用 --port 指定的端口，端口被占用就退出，不动别人的服务；退出或收到中断信号时关掉自己起的服务。
 // 环境变量：BEIMING_ANGLE=metal|vulkan|gl|default（同 engine/render/page.mjs），BEIMING_CHROME 指定浏览器。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -33,6 +33,7 @@ import zlib from 'node:zlib';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import { resolvePython, pythonEnv } from './env/py.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -78,7 +79,7 @@ const USAGE = `用法：node tools/site-qa.mjs --dir <构建目录> --port <端�
   --port <端口>         本地服务端口（默认 8110，集成 QA 专用）
   --out <目录>          截图与 report.json 的输出目录（默认 out/qa/latest）
   --only <场景,…>       只跑这些场景：${SCENES.join(' ')}（S1 静态核对总会跑）
-  --server <类型>       python（默认，python3 -m http.server）或 range（内置，支持 Range 请求）
+  --server <类型>       python（默认，经 tools/env/py.mjs 启动 http.server）或 range（内置，支持 Range 请求）
   --build               先用 tools/build-showcase.py 构建到 --dir（配合 --previews-dir）
   --previews-dir <目录> 构建时的本地预览视频目录
   --chrome <路径>       指定 Chromium 可执行文件（默认 playwright-core 自带）`;
@@ -142,7 +143,7 @@ const stripComments = code => code.replace(JS_TOKEN, (m, str) => str || ' ');
 const STATIC_IMPORT = /(?<![\w$.])(?:import|export)\s*(?:[\w$*{}\s,]+?\s*from\s*)?(["'])([^"'\n]+)\1/g;
 const DYNAMIC_IMPORT = /(?<![\w$.])import\s*\(\s*(["'`])([^"'`]*)\1\s*[,)]/g;
 const URL_META = /new\s+URL\s*\(\s*(["'`])([^"'`]*)\1\s*,\s*import\.meta\.url\s*\)/g;
-const HTML_REF = /\s(src|href|poster|data-preview|data-poster|data-src)\s*=\s*"([^"]*)"/g;
+const HTML_REF = /\s(src|href|poster|data-preview|data-hover|data-poster|data-src)\s*=\s*"([^"]*)"/g;
 const CSS_URL = /url\(\s*(['"]?)([^'")]+)\1\s*\)/g;
 const ENT = s => s.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
 const EXTERNAL = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
@@ -234,7 +235,7 @@ function staticChecks(dir) {
       else if (!exists(r.file)) jsMissing.push(`${relp(js)}: "${spec}"`);
     }
   }
-  check('S1', '所有本地 src / href / srcset / poster / data-preview / CSS url() / importmap 都能解析到文件', missing.length === 0,
+  check('S1', '所有本地 src / href / srcset / poster / data-preview / data-hover / CSS url() / importmap 都能解析到文件', missing.length === 0,
     missing.length ? `缺 ${missing.length} 处：${missing.slice(0, 8).join('；')}` : `核对 ${nRefs} 处引用`);
   check('S1', 'JS import 图（静态、动态、new URL）里的模块与资源都在产物里', jsMissing.length === 0,
     jsMissing.length ? `缺 ${jsMissing.length} 处：${jsMissing.slice(0, 8).join('；')}` : `核对 ${nImports} 处 import${dynamic.length ? `；${dynamic.length} 处无法静态解析：${dynamic.join('；')}` : ''}`);
@@ -271,14 +272,128 @@ function probe(url) {
   });
 }
 
+const ACTIVE_CLEANUPS = new Set();
+const ACTIVE_CHILDREN = new Set();
+const ACTIVE_BROWSERS = new Set();
+let INTERRUPTED = false;
+
+function runActiveCleanups() {
+  for (const fn of [...ACTIVE_CLEANUPS]) {
+    ACTIVE_CLEANUPS.delete(fn);
+    try { fn(); } catch { /* 清理失败不影响其余资源释放 */ }
+  }
+}
+
+function forceKillActiveChildren() {
+  for (const entry of [...ACTIVE_CHILDREN]) {
+    if (entry.child.exitCode === null && entry.child.signalCode === null) {
+      try { entry.child.kill('SIGKILL'); } catch { /* 已退出 */ }
+    }
+  }
+}
+
+async function drainActiveChildren(timeoutMs = 1500) {
+  const pending = [...ACTIVE_CHILDREN].filter(e => e.child.exitCode === null && e.child.signalCode === null);
+  if (!pending.length) return;
+  let timer = null;
+  try {
+    await Promise.race([
+      Promise.all(pending.map(e => e.done)),
+      new Promise(resolve => { timer = setTimeout(resolve, timeoutMs); timer.unref?.(); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  const stubborn = [...ACTIVE_CHILDREN].filter(e => e.child.exitCode === null && e.child.signalCode === null);
+  if (!stubborn.length) return;
+  for (const entry of stubborn) {
+    try { entry.child.kill('SIGKILL'); } catch { /* 已退出 */ }
+  }
+  let killTimer = null;
+  try {
+    await Promise.race([
+      Promise.all(stubborn.map(e => e.done)),
+      new Promise(resolve => { killTimer = setTimeout(resolve, 300); killTimer.unref?.(); }),
+    ]);
+  } finally {
+    if (killTimer) clearTimeout(killTimer);
+  }
+}
+
+async function closeActiveBrowsers() {
+  for (const b of [...ACTIVE_BROWSERS]) {
+    ACTIVE_BROWSERS.delete(b);
+    const proc = typeof b.process === 'function' ? b.process() : null;
+    await Promise.race([b.close().catch(() => {}), sleep(1500)]);
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      try { proc.kill('SIGTERM'); } catch { /* 已退出 */ }
+    }
+  }
+}
+
+function installSignalHandlers() {
+  let handled = false;
+  const entries = [];
+  for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+    const handler = async () => {
+      if (handled) {
+        forceKillActiveChildren();
+        process.exit(code);
+        return;
+      }
+      handled = true;
+      INTERRUPTED = true;
+      runActiveCleanups();
+      await closeActiveBrowsers();
+      await drainActiveChildren();
+      process.exit(code);
+    };
+    process.on(sig, handler);
+    entries.push([sig, handler]);
+  }
+  return () => {
+    for (const [sig, handler] of entries) process.off(sig, handler);
+  };
+}
+
 async function startServer(dir, port, kind) {
   if (await portBusy(port)) throw new QAError(`端口 ${port} 已被占用：不动别人的服务，换一个 --port`);
   const url = `http://127.0.0.1:${port}/`;
   let close;
+  let spawnErr = null;
+  let exitInfo = null;
   if (kind === 'python') {
+    const py = await resolvePython({ root: ROOT });
+    if (!py.ok) throw new QAError(`${py.error}${py.hint ? `；${py.hint}` : ''}`);
     const log = fs.openSync(path.join(OUT, 'server.log'), 'w');
-    const child = spawn('python3', ['-m', 'http.server', String(port), '--bind', '127.0.0.1', '--directory', dir], { stdio: ['ignore', log, log] });
-    close = () => { try { child.kill('SIGTERM'); } catch { /* 已退出 */ } };
+    let child;
+    try {
+      child = spawn(
+        py.cmd,
+        [...py.args, '-m', 'http.server', String(port), '--bind', '127.0.0.1', '--directory', dir],
+        { stdio: ['ignore', log, log], env: pythonEnv(process.env, { root: ROOT }), windowsHide: true },
+      );
+    } finally {
+      try { fs.closeSync(log); } catch { /* 已关闭 */ }
+    }
+    let settleDone;
+    const done = new Promise(resolve => { settleDone = resolve; });
+    const entry = { child, done };
+    ACTIVE_CHILDREN.add(entry);
+    const finishChild = () => { ACTIVE_CHILDREN.delete(entry); settleDone(); };
+    child.on('error', err => { spawnErr = err; finishChild(); });
+    child.on('exit', (code, signal) => { exitInfo = { code, signal }; finishChild(); });
+    let closed = false;
+    close = () => {
+      if (closed) return;
+      closed = true;
+      ACTIVE_CLEANUPS.delete(close);
+      process.off('exit', close);
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGTERM'); } catch { /* 已退出 */ }
+      }
+    };
+    ACTIVE_CLEANUPS.add(close);
     process.on('exit', close);
   } else {
     const root = path.resolve(dir);
@@ -307,9 +422,34 @@ async function startServer(dir, port, kind) {
       s.pipe(res);
     });
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
-    close = () => server.close();
+    let closed = false;
+    close = () => {
+      if (closed) return;
+      closed = true;
+      ACTIVE_CLEANUPS.delete(close);
+      try { server.close(); } catch { /* 已关闭 */ }
+    };
+    ACTIVE_CLEANUPS.add(close);
   }
-  for (let i = 0; i < 100; i++) { if ((await probe(url)) === 200) return { url, close }; await sleep(100); }
+  const failIfStopped = () => {
+    if (INTERRUPTED) return true;
+    if (spawnErr) {
+      close();
+      throw new QAError(`无法启动本地服务：${spawnErr.message}`);
+    }
+    if (exitInfo) {
+      close();
+      const why = exitInfo.signal ? `信号 ${exitInfo.signal}` : `退出码 ${exitInfo.code}`;
+      throw new QAError(`本地服务启动后提前退出（${why}）`);
+    }
+    return false;
+  };
+  for (let i = 0; i < 100; i++) {
+    if (failIfStopped()) return { url, close };
+    if ((await probe(url)) === 200) return { url, close };
+    if (failIfStopped()) return { url, close };
+    await sleep(100);
+  }
   close();
   throw new QAError(`本地服务 ${url} 10 秒内没有响应`);
 }
@@ -322,7 +462,12 @@ function chromeArgs(extra = []) {
 }
 let CHROME = null;
 let SERVER_KIND = 'python';
-const launch = (extra = []) => chromium.launch({ executablePath: CHROME || undefined, args: chromeArgs(extra) });
+async function launch(extra = []) {
+  const b = await chromium.launch({ executablePath: CHROME || undefined, args: chromeArgs(extra) });
+  ACTIVE_BROWSERS.add(b);
+  b.once('disconnected', () => ACTIVE_BROWSERS.delete(b));
+  return b;
+}
 
 // 每个页面的报错收集
 function watch(page, scene) {
@@ -1554,23 +1699,29 @@ async function main() {
   console.log(`北冥作品站集成验收：${relp(opts.dir)} → 端口 ${opts.port}（${opts.server}），截图与报告写到 ${relp(OUT)}`);
 
   if (opts.build) {
+    const py = await resolvePython({ root: ROOT });
+    if (!py.ok) throw new QAError(`${py.error}${py.hint ? `；${py.hint}` : ''}`);
     const args = ['tools/build-showcase.py', '--out', opts.dir, ...(opts.previewsDir ? ['--previews-dir', opts.previewsDir] : [])];
-    console.log(`\n[构建] python3 ${args.join(' ')}`);
-    const r = spawnSync('python3', args, { cwd: ROOT, encoding: 'utf8' });
+    console.log(`\n[构建] ${[py.source || py.cmd, ...args].join(' ')}`);
+    const r = spawnSync(py.cmd, [...py.args, ...args], { cwd: ROOT, encoding: 'utf8', env: pythonEnv(process.env, { root: ROOT }), windowsHide: true });
     fs.mkdirSync(OUT, { recursive: true });          // --out 在构建目录里面时，构建器清空目录会把它一起删掉
-    fs.writeFileSync(path.join(OUT, 'build.log'), `${r.stdout || ''}${r.stderr || ''}`);
+    const errLine = r.error ? `${r.error.message}\n` : '';
+    fs.writeFileSync(path.join(OUT, 'build.log'), `${r.stdout || ''}${r.stderr || ''}${errLine}`);
     SCENE = 'build';
-    check('S1', '构建器退出码 0', r.status === 0, `退出码 ${r.status}；日志 ${relp(path.join(OUT, 'build.log'))}`);
+    check('S1', '构建器退出码 0', r.status === 0, `${r.error ? `启动失败：${r.error.message}；` : ''}退出码 ${r.status}；日志 ${relp(path.join(OUT, 'build.log'))}`);
   }
   console.log('\n[S1] 静态核对构建产物');
   if (!fs.existsSync(opts.dir)) throw new QAError(`构建目录 ${opts.dir} 不存在：先跑 npm run site:build`);
   staticChecks(opts.dir);
 
   const run = s => !opts.only || opts.only.includes(s);
-  const server = await startServer(opts.dir, opts.port, opts.server);
+  const removeSignals = installSignalHandlers();
+  let server = null;
   let browser = null;
   const meta = {};
   try {
+    server = await startServer(opts.dir, opts.port, opts.server);
+    if (INTERRUPTED) return 0;
     browser = await launch();
     meta.browser = browser.version();
     const actx = await browser.newContext();
@@ -1586,6 +1737,7 @@ async function main() {
       ['nowebgl', '禁用 WebGL（S5）', () => sceneNoWebGL(server.url), 'S5'],
     ];
     for (const [key, label, fn, gate] of scenes) {
+      if (INTERRUPTED) break;
       if (!run(key)) continue;
       SCENE = key;
       const ts = Date.now();
@@ -1595,8 +1747,12 @@ async function main() {
     }
   } finally {
     if (browser) await browser.close().catch(() => {});
-    server.close();
+    if (server) server.close();
+    runActiveCleanups();
+    await drainActiveChildren();
+    removeSignals();
   }
+  if (INTERRUPTED) return 0;
 
   const gates = GATES.map(([id, title]) => {
     const cs = CHECKS.filter(c => c.gate === id);
@@ -1628,7 +1784,8 @@ function isEntry() {
 }
 
 if (isEntry()) {
-  main().then(code => process.exit(code)).catch(e => {
+  main().then(code => { if (!INTERRUPTED) process.exit(code); }).catch(e => {
+    if (INTERRUPTED) return;
     console.error(e instanceof QAError ? `出错：${e.message}` : e);
     process.exit(2);
   });

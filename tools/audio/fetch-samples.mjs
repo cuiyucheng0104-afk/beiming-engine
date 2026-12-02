@@ -11,11 +11,11 @@ import { createWriteStream, existsSync, rmSync } from 'node:fs';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CliError, defineCommand, isMain, runCli } from '../lib/cli.mjs';
+import { CliError, defineCommand, isMain, repoRel, runCli } from '../lib/cli.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const MANIFEST = path.join(ROOT, 'engine', 'audio', 'samples.json');
-const relOut = p => { const r = path.relative(ROOT, p); return r && !r.startsWith('..') && !path.isAbsolute(r) ? r.split(path.sep).join('/') : p; };
+const relOut = p => repoRel(ROOT, p);
 
 const gitBlobSha1 = b => createHash('sha1').update(`blob ${b.length}\0`).update(b).digest('hex');
 const sha256 = b => createHash('sha256').update(b).digest('hex');
@@ -97,7 +97,7 @@ async function main(ctx) {
   const mirror = o.mirror || null;
   const tasks = plan(manifest, { dest, instruments, mirror });
   const total = tasks.reduce((s, t) => s + t.bytes, 0);
-  const data = { dest: relOut(dest), manifest: path.relative(ROOT, mfile).split(path.sep).join('/'), files: tasks.length, bytes: total, downloaded: 0, skipped: 0, recorded: 0, problems: [] };
+  const data = { dest: relOut(dest), manifest: relOut(mfile), files: tasks.length, bytes: total, downloaded: 0, skipped: 0, recorded: 0, problems: [] };
 
   if (o['dry-run']) {
     const by = {};
@@ -115,7 +115,11 @@ async function main(ctx) {
     if (!existsSync(t.dest)) { todo.push(t); continue; }
     const b = await readFile(t.dest);
     const bad = verifyBytes(b, t.entry);
-    if (bad) { data.problems.push(`${t.key}：已有文件${bad}`); if (!o['verify-only']) todo.push(t); continue; }
+    if (bad) {
+      if (o['verify-only']) data.problems.push(`${t.key}：已有文件${bad}`);
+      else { ctx.log.info(`${t.key}：已有文件${bad}，将重新下载`); todo.push(t); }
+      continue;
+    }
     shaOf.set(t, sha256(b));
     data.skipped++;
   }

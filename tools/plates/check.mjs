@@ -5,11 +5,11 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { CliError, defineCommand, isMain, runCli } from '../lib/cli.mjs';
+import { CliError, defineCommand, isMain, repoRel, runCli } from '../lib/cli.mjs';
 import { checkPlates, loadProfiles } from './lib.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const rel = p => { const r = path.relative(ROOT, path.resolve(p)); return r && !r.startsWith('..') && !path.isAbsolute(r) ? r.split(path.sep).join('/') : path.resolve(p); };
+const rel = p => repoRel(ROOT, p);
 
 export const command = defineCommand({
   name: 'plates:check',
@@ -21,7 +21,7 @@ export const command = defineCommand({
   ],
   positionals: [{ name: 'files', label: '<plates.json>', describe: '登记表路径，可写多个', required: false, variadic: true }],
   options: {
-    only: { type: 'list', split: ',', arg: '<名字,…>', describe: '只查这几张（按 name）' },
+    only: { type: 'list', split: ',', arg: '<名字,…>', describe: '只查这几张（按 name；名字不存在则退出 2）' },
     profile: { type: 'list', split: ',', arg: '<档位,…>', describe: '纹素密度按哪些交付档位算（默认全部；档位表 engine/production/profiles.json，缺省用 D07 的表）' },
     quick: { type: 'boolean', describe: '不逐像素读图（只核对字段、文件头与密度），给仓库规范检查用' },
   },
@@ -36,6 +36,23 @@ export const command = defineCommand({
       const bad = ctx.opts.profile.filter(p => !all[p]);
       if (bad.length) throw new CliError('usage.bad-profile', `不认识的交付档位：${bad.join('、')}`, `可用：${Object.keys(all).join('、')}`);
       profiles = Object.fromEntries(ctx.opts.profile.map(p => [p, all[p]]));
+    }
+    if (ctx.opts.only.length) {
+      const available = new Set();
+      let parsedAll = true;
+      for (const f of files) {
+        let doc;
+        try { doc = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { parsedAll = false; continue; }
+        if (!doc || !Array.isArray(doc.plates)) { parsedAll = false; continue; }
+        for (const e of doc.plates) if (typeof e?.name === 'string') available.add(e.name);
+      }
+      if (parsedAll) {
+        const missing = [...new Set(ctx.opts.only.filter(n => !available.has(n)))];
+        if (missing.length) {
+          const hint = available.size ? `可用：${[...available].join('、')}` : '登记表里没有底板条目';
+          throw new CliError('usage.unknown-plate', `找不到指定的底板：${missing.join('、')}`, hint);
+        }
+      }
     }
     const results = files.map(f => checkPlates(f, { decode: !ctx.opts.quick, profiles, only: ctx.opts.only.length ? ctx.opts.only : null }));
     let nErr = 0;

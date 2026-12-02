@@ -1505,6 +1505,10 @@ pub const F_RECT_CAMERA: u32 = 1 << 30;
 /// 北冥：本地灯（非平行光）多于 `RIS_EXACT` 盏：移植的闭包上每个着色点均匀抽一盏本地灯走逐盏的那一路（light.wgsl `direct_light`）。
 /// 别的场景里抽灯那一段编译期去掉（本地灯都逐盏算，用不到它）：编进去时 1 盏灯的计时场景稳态慢 0.7%（RTX 5090）。
 pub const F_MANY_LOCAL: u32 = 1 << 26;
+/// 北冥：有材质可能各向异性（`GpuMaterial::flags` 带 `scene::MATERIAL_FLAG_ANISOTROPIC`，场景包材质的 `anisotropic` 大于 0
+/// 或节点图接了它）：材质求值读各向异性与切线，金属与电介质高光走各向异性的 GGX（shader.wgsl `shader_setup_closures`、
+/// closure.wgsl）。别的场景里那几段编译期去掉，内核与加这一位之前逐字相同。
+pub const F_ANISOTROPIC: u32 = 1 << 31;
 /// Whether a scene with more such lights has the light tiles (`F_LISTS`): `THREERT_LIGHT_TILES=1|0`, else everywhere
 /// but Android. On Adreno 740 they took OpenStrikeRT's Foundry from 31 to 48 ms a frame (249 x 140, one bounce):
 /// there the lights are resampled as in a scene of fewer, unguided (docs/RUNTIME.md "Android").
@@ -1612,6 +1616,9 @@ pub fn features_of(ms: &[crate::scene::GpuMaterial], environment: u32, textures:
     }
     if ms.iter().any(|m| m.pattern_count > 0) {
         f |= F_PATTERN;
+    }
+    if ms.iter().any(|m| m.flags & crate::scene::MATERIAL_FLAG_ANISOTROPIC != 0) {
+        f |= F_ANISOTROPIC;
     }
     if huge(groups, instanced) {
         f |= F_HUGE;
@@ -2859,6 +2866,7 @@ mod tests {
             ("F_HMEDIA", F_HMEDIA), ("F_PROC", F_PROC), ("F_TINT", F_TINT), ("F_UNLIT", F_UNLIT), ("F_BACKGROUND", F_BACKGROUND),
             ("F_VCOLOR", F_VCOLOR), ("F_AERIAL", F_AERIAL), ("F_GRID", F_GRID), ("F_LISTS", F_LISTS),
             ("F_SPECULAR_TINT", F_SPECULAR_TINT), ("F_PATTERN", F_PATTERN), ("F_RECT_CAMERA", F_RECT_CAMERA), ("F_MANY_LOCAL", F_MANY_LOCAL),
+            ("F_ANISOTROPIC", F_ANISOTROPIC),
         ];
         let mut seen = 0u32;
         for (name, bit) in all {
@@ -2909,8 +2917,8 @@ mod tests {
             ],
             "outputs": { "baseColor": { "node": "c", "output": "color" }, "normal": { "node": "mul", "output": "vector" } }
         });
-        let (functions, dispatch) = kernel_code(&[(0, body(&inked)), (3, body(&math)), (5, body(&crate::nodegraph::tests::grainy())), (6, body(&ramp)), (7, body(&crate::nodegraph::tests::layered()))]);
-        let mut k = Kernel { features: 0, functions: String::new(), volume_functions: String::new(), geometry_functions: String::new(), graph_functions: String::new(), graph_dispatch: String::new(), hash: 0 };
+        let (functions, dispatch) = kernel_code(&[(0, body(&inked)), (3, body(&math)), (5, body(&crate::nodegraph::tests::grainy())), (6, body(&ramp)), (7, body(&crate::nodegraph::tests::layered())), (8, body(&crate::nodegraph::tests::anisotropic()))]);
+        let mut k = Kernel { features: F_ANISOTROPIC, functions: String::new(), volume_functions: String::new(), geometry_functions: String::new(), graph_functions: String::new(), graph_dispatch: String::new(), hash: 0 };
         let template = kernel_template();
         assert_eq!(kernel_source(&template, &k), template);
         k.graph_functions = format!("{SVM}\n{functions}");
@@ -3418,8 +3426,8 @@ mod tests {
             }
         };
         assert_eq!(members("ShadingPoint"), ["P", "N", "Ng", "wi", "object", "prim", "u", "v", "ray_length", "flag", "object_flag", "time", "lcg_state", "inst", "emission", "num_closure", "closure", "legacy"]);
-        assert_eq!(members("Closure"), ["kind", "weight", "sample_weight", "N", "alpha_x", "alpha_y", "ior", "energy_scale", "fresnel_type", "f0", "f90_or_b", "exponent", "reflection_tint", "transmission_tint"]);
-        assert_eq!(members("ShaderInputs"), ["base_color", "metallic", "roughness", "ior", "specular_ior_level", "specular_tint", "emission", "alpha", "diffuse_roughness", "flags", "coat_weight", "transmission_weight", "N"]);
+        assert_eq!(members("Closure"), ["kind", "weight", "sample_weight", "N", "alpha_x", "alpha_y", "ior", "energy_scale", "fresnel_type", "f0", "f90_or_b", "exponent", "reflection_tint", "transmission_tint", "T"]);
+        assert_eq!(members("ShaderInputs"), ["base_color", "metallic", "roughness", "ior", "specular_ior_level", "specular_tint", "emission", "alpha", "diffuse_roughness", "flags", "coat_weight", "transmission_weight", "N", "anisotropic", "anisotropic_rotation", "T"]);
         for (write, count) in [
             // 着色点（shader_setup_from_hit）
             ("(*sd).prim = h.tri;", 1),

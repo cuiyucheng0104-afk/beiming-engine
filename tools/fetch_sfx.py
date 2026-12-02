@@ -348,12 +348,19 @@ def download_many(items, out_dir: Path, token: str, workers=6, verify=True):
         if meta.get('license') != CC0:
             raise ValueError(f"{name}: Freesound {sid} 不是 CC0（{meta.get('license')}），拒绝下载")
         prev = meta.get('previews') or {}
-        url = prev.get('preview-hq-ogg') or prev.get('preview-hq-mp3')
-        ext = '.ogg' if (url and url.endswith('.ogg')) else '.mp3'
+        url = next((v.strip() for v in (prev.get('preview-hq-ogg'), prev.get('preview-hq-mp3'))
+                    if isinstance(v, str) and v.strip()), '')
+        if not url:
+            raise RuntimeError(f'{name}: Freesound {sid} 缺少可用的 HQ 预览 URL')
+        ext = '.ogg' if url.endswith('.ogg') else '.mp3'
         dest = out_dir / f'{sid}{ext}'
         tmp = out_dir / f'{sid}{ext}.part'
-        curl(url, out=tmp)
-        tmp.replace(dest)
+        try:
+            curl(url, out=tmp)
+            tmp.replace(dest)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         return f"ok   {name:12} {sid}  {meta.get('username', '?')}: {meta.get('name', '')}{_audit_suffix(name, m, dest)}"
 
     with ThreadPoolExecutor(workers) as ex:

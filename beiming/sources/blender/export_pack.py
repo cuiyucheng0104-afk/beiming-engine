@@ -113,8 +113,13 @@ PRINCIPLED_GATES = {
     'Thin Film IOR': ('Thin Film Thickness',),
 }
 # 关闭阈值，精确比较：权重不大于它就不起作用，其余权重是 0。薄膜厚度不大于 THINFILM_THICKNESS_CUTOFF
-# （单精度 0.1 纳米）时 Cycles 不启用薄膜（kernel/svm/closure.h、kernel/closure/bsdf_microfacet.h），厚度本身在这个范围内也不影响画面
+# （单精度 0.1 纳米）时 Cycles 不启用薄膜（kernel/svm/closure.h、kernel/closure/bsdf_microfacet.h），厚度本身在这个范围内也不影响画面；
+# 各向异性严格小于 CLOSURE_WEIGHT_CUTOFF（单精度 1e-5）时不起作用（scene/shader_nodes.cpp:2798）
 OFF_AT_OR_BELOW = {'Thin Film Thickness': float(np.float32(0.1))}
+# 节点图与 material_entry 直接处理的 Principled 输入（其余两个核心认的输入是仅收常数的自发光）
+GRAPH_INPUTS = ('Base Color', 'Metallic', 'Roughness', 'Normal',
+                'Specular IOR Level', 'Anisotropic', 'Anisotropic Rotation', 'Tangent')
+DEFAULT_TEXSPACES = (((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),)
 # Cycles 只读 RGB 的颜色输入（kernel/svm/node_types.h 的 SVMNodePrincipledBsdfData 里是 SVMInputFloat3），比默认值时不看第 4 个分量
 RGB_ONLY = {'Specular Tint', 'Coat Tint', 'Sheen Tint'}
 # 只用于判断核心不支持的输入是否等于默认值。插口值以单精度存储，机器精度 2^-23；脚本里几步单精度运算的舍入
@@ -140,13 +145,21 @@ def ignored_unchanged(identifier, default, value):
     return same_value(default, value)
 
 
+def _gate_off(socket):
+    if socket.is_linked:
+        return False
+    if socket.identifier == 'Anisotropic':
+        return socket.default_value < NODE_GRAPH.ANISOTROPIC_CUTOFF
+    return socket.default_value <= OFF_AT_OR_BELOW.get(socket.identifier, 0)
+
+
 def gated_off(shader, identifier):
-    """控制这个输入的权重全部没连线且不大于关闭阈值：Cycles 跳过这一层，这个输入不影响画面"""
+    """控制这个输入的权重全部没连线且处于关闭范围内：Cycles 跳过这一层，这个输入不影响画面"""
     gates = PRINCIPLED_GATES.get(identifier)
     if not gates:
         return False
     sockets = {s.identifier: s for s in shader.inputs}
-    return all(not sockets[g].is_linked and sockets[g].default_value <= OFF_AT_OR_BELOW.get(g, 0) for g in gates)
+    return all(_gate_off(sockets[g]) for g in gates)
 
 
 def principled_defaults():
@@ -159,8 +172,20 @@ def principled_defaults():
         bpy.data.materials.remove(material)
 
 
-def material_entry(material, defaults, scales=(1.0,)):
-    """scales：用这个材质的网格预乘进顶点的缩放（static_geometry），物体坐标的补偿要用"""
+def mesh_texspace(obj, evaluated):
+    """取网格用于 Cycles 生成坐标的纹理空间（blender/mesh.cpp:682-709）。
+    带修改器或形状键时 Blender 会生成未变形坐标 CD_ORCO，设了 texco_mesh 时另取参考网格的纹理空间，核心都写不出。"""
+    if obj.modifiers or obj.data.shape_keys:
+        return f'物体 {obj.name} 带修改器或形状键（CD_ORCO 取未变形坐标），生成坐标核心不支持'
+    if obj.data.texco_mesh is not None or evaluated.data.texco_mesh is not None:
+        return f'物体 {obj.name} 的网格设了纹理空间参考网格（texco_mesh），生成坐标核心不支持'
+    mesh = evaluated.data
+    return tuple(float(x) for x in mesh.texspace_location), tuple(float(x) for x in mesh.texspace_size)
+
+
+def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACES):
+    """scales：用这个材质的网格预乘进顶点的缩放（static_geometry），物体坐标的补偿要用；
+    texspaces：用这个材质的网格的纹理空间 ((location, size), ...) 或不支持原因字符串，切线生成坐标要用"""
     tree = material.node_tree
     if not tree or not material.use_nodes:
         raise ValueError(f'{material.name} 没有 Principled BSDF 节点树')
@@ -171,24 +196,47 @@ def material_entry(material, defaults, scales=(1.0,)):
     if any(s.is_linked for s in output.inputs if s.name != 'Surface'):
         raise ValueError(f'{material.name} 有表面以外的输出连线')
     shader = surface[0]
+    dist = getattr(shader, 'distribution', 'MULTI_GGX')
+    if dist != 'MULTI_GGX':
+        raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 distribution={dist} 核心不支持，仅支持 MULTI_GGX')
     unexported = {}
+    aniso_sock = shader.inputs['Anisotropic']
+    aniso_maybe_on = aniso_sock.is_linked or constant_value(aniso_sock) >= NODE_GRAPH.ANISOTROPIC_CUTOFF
+    spec_linked = shader.inputs['Specular IOR Level'].is_linked
     linked = any(shader.inputs[n].is_linked for n in ('Base Color', 'Metallic', 'Roughness', 'Normal'))
-    graph = None
-    try:
-        params, pattern, mix = fixed_chain(material, shader)
-    except ValueError:
-        if not linked:
-            raise
-        # 不是「倒角加勾线」那条固定链：整棵树改写成节点图（graph 与 pattern 不同时出现）
-        graph, folded, uses_object = NODE_GRAPH.build_graph(material.name, shader, CAPS, scales)
-        pattern, mix, params = [], {}, {}
+    graph, uses_object = None, False
+
+    def as_graph():
+        g, folded, obj = NODE_GRAPH.build_graph(material.name, shader, CAPS, scales, texspaces)
+        p = {}
         # 节点图接走的参数照样在 params 里写一个值（契约 3.5 的必填项），取插口上留着的常数
         for name, key in [('Base Color', 'baseColor'), ('Metallic', 'metallic'), ('Roughness', 'roughness')]:
             value = folded.get(key, constant_value(shader.inputs[name]))
-            params[key] = value[:3] if key == 'baseColor' else value
+            p[key] = value[:3] if key == 'baseColor' else value
+        for key in ('specularIorLevel', 'anisotropic', 'anisotropicRotation'):
+            if key in folded:
+                p[key] = folded[key]
+        return g, p, obj
+
+    if spec_linked or aniso_maybe_on:
+        # 新输入接了线或各向异性可能起作用（起作用时必须写 graph.outputs.tangent，不与 pattern 共存）：整棵树进节点图
+        graph, params, uses_object = as_graph()
+        pattern, mix = [], {}
+    else:
+        try:
+            params, pattern, mix = fixed_chain(material, shader)
+            spec = constant_value(shader.inputs['Specular IOR Level'])
+            if spec != defaults['Specular IOR Level']:
+                params['specularIorLevel'] = spec
+        except ValueError:
+            if not linked:
+                raise
+            # 不是「倒角加勾线」那条固定链：整棵树改写成节点图（graph 与 pattern 不同时出现）
+            graph, params, uses_object = as_graph()
+            pattern, mix = [], {}
     linked_bad, changed_bad = [], []
     for socket in shader.inputs:
-        if socket.identifier in ('Base Color', 'Metallic', 'Roughness', 'Normal') or not socket.enabled:
+        if socket.identifier in GRAPH_INPUTS or not socket.enabled:
             continue
         off = gated_off(shader, socket.identifier)
         if socket.is_linked:
@@ -209,8 +257,11 @@ def material_entry(material, defaults, scales=(1.0,)):
                  [(linked_bad, '不支持连线'), (changed_bad, '核心不支持，不能改离默认值')] if names]
         raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 ' + '；'.join(parts))
     for values in (params, mix):
-        for value in values.values():
-            if any(not 0 <= x <= 1 for x in (value if isinstance(value, list) else [value])):
+        for key, value in values.items():
+            if key == 'specularIorLevel':
+                if not math.isfinite(value) or not 0 <= value <= 1e38:
+                    raise ValueError(f'{material.name} 的高光等级必须在 [0, 1e38] 内')
+            elif any(not 0 <= x <= 1 for x in (value if isinstance(value, list) else [value])):
                 raise ValueError(f'{material.name} 的材质参数超出 [0, 1]')
     # 场景包契约 3.5：自发光 = emissionColor × emissionStrength；取缺省值（强度 0、颜色 [1, 1, 1]）的不写。
     # 强度是 0 时不发光，颜色照旧留在 unexported，没有自发光的场景导出结果（含 ext）和加这两项之前相同
@@ -496,6 +547,11 @@ def geometry_signature(mesh):
     return digest.digest()
 
 
+def slot_material(evaluated, slot):
+    material = evaluated.material_slots[slot].material if slot < len(evaluated.material_slots) else None
+    return material.original if material else None
+
+
 def static_geometry(scene, dg, entities, repaired):
     owners = {obj: entity for entity in entities for obj in entity['_roots']}
     for obj in scene.objects:
@@ -511,7 +567,7 @@ def static_geometry(scene, dg, entities, repaired):
     if any(not re.fullmatch(r'[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*', n) or
            any('.'.join(n.split('.')[:i]) in names for i in range(1, len(n.split('.')))) for n in names):
         raise ValueError('实例行必须属于合法的叶子实体名')
-    meshes, rows, cache, materials = [], [], {}, {}
+    meshes, rows, row_slots, cache, materials = [], [], [], {}, {}
     stats = dict(meshes=0, meshTris=[], instances=0, instanceTris=0)
     # 未分配材质的面用默认漫反射表面。名字单独分配，避免和用户材质相撞。
     default_name = 'default'
@@ -557,14 +613,21 @@ def static_geometry(scene, dg, entities, repaired):
                 '收小倒角或内插的宽度；手工建的面在编辑模式里沿交叉处切开，拆成几张不自相交的面。'
                 f'（判据：三角形法线与面法线反向；合计超过 {FOLDED_MAX_AREA * 1e6:g} mm² 才拦）')
         for slot, index in part_indices.items():
-            material = evaluated.material_slots[slot].material if slot < len(evaluated.material_slots) else None
-            material = material.original if material else None
+            material = slot_material(evaluated, slot)
             name = material.name if material else default_name
             materials[name] = material
             rows.append((obj, scale, index, name, entity))
+            row_slots.append((obj, slot, material))
     if not rows:
         raise ValueError('场景没有可导出的三角形')
-    return meshes, rows, owners, materials, stats
+    return meshes, rows, owners, materials, stats, row_slots
+
+
+def collect_texspaces(rows, dg):
+    texspaces = {}
+    for obj, _scale, _mesh, name, _entity in rows:
+        texspaces.setdefault(name, []).append(mesh_texspace(obj, obj.evaluated_get(dg)))
+    return {name: tuple(dict.fromkeys(vals)) for name, vals in texspaces.items()}
 
 
 def collect(scene, entities, job, pose):
@@ -572,18 +635,19 @@ def collect(scene, entities, job, pose):
     repaired = dict(face=0, fallbackZ=0)
     with pose(frames[0]):
         dg = bpy.context.evaluated_depsgraph_get()
-        meshes, rows, owners, materials, stats = static_geometry(scene, dg, entities, repaired)
+        meshes, rows, owners, materials, stats, row_slots = static_geometry(scene, dg, entities, repaired)
         defaults = principled_defaults()
-        # 每个材质落在哪些预乘进顶点的缩放上：物体坐标的补偿要把它除回去（node_graph 的 build_graph）
+        # 每个材质落在哪些预乘进顶点的缩放与网格纹理空间上：物体坐标与切线生成坐标的补偿要用（node_graph 的 build_graph）
         scales = {}
-        for _obj, scale, _mesh, name, _entity in rows:
+        for obj, scale, _mesh, name, _entity in rows:
             scales.setdefault(name, set()).add(scale)
+        texspaces = collect_texspaces(rows, dg)
         entries, unexported = [], {}
         for name, material in sorted(materials.items()):
             if material is None:
                 entries.append(dict(name=name, closure='surface', params=dict(baseColor=[0.8]*3, metallic=0, roughness=0.5)))
                 continue
-            entry, extra = material_entry(material.evaluated_get(dg), defaults, sorted(scales[name]))
+            entry, extra = material_entry(material.evaluated_get(dg), defaults, sorted(scales[name]), texspaces[name])
             entries.append(entry)
             if extra:
                 unexported[name] = extra
@@ -593,7 +657,8 @@ def collect(scene, entities, job, pose):
         world = world_entry(scene)
         guarded = {obj: geometry_signature(obj.evaluated_get(dg).data) for obj in (scene.objects[n] for n in owners)
                    if len(frames) > 1 and (obj.modifiers or obj.data.shape_keys or obj.data.animation_data)}
-        material_state = {(m, tuple(sorted(scales[e['name']]))): (e, unexported.get(e['name'], {}))
+        mesh_data0 = {obj: obj.data for obj in (scene.objects[n] for n in owners)} if len(frames) > 1 else {}
+        material_state = {(e['name'], m, tuple(sorted(scales[e['name']]))): (e, unexported.get(e['name'], {}))
                           for e in entries if (m := materials[e['name']]) is not None}
 
     signs = {}
@@ -608,7 +673,20 @@ def collect(scene, entities, job, pose):
                     raise ValueError(f'第 {frame} 帧可见网格集合变化，静态实例表无法表示')
                 if any(geometry_signature(o.evaluated_get(dg).data) != signature for o, signature in guarded.items()):
                     raise ValueError(f'第 {frame} 帧出现动态网格，静态 GLB 无法表示')
-                if any(material_entry(m.evaluated_get(dg), defaults, s) != value for (m, s), value in material_state.items()):
+                for o, d0 in mesh_data0.items():
+                    if o in guarded:
+                        continue
+                    try:
+                        swapped = o.data != d0 or bool(o.modifiers or o.data.shape_keys)
+                        changed = swapped and geometry_signature(o.evaluated_get(dg).data) != geometry_signature(d0)
+                    except ReferenceError:
+                        changed = True
+                    if changed:
+                        raise ValueError(f'第 {frame} 帧出现动态网格，静态 GLB 无法表示')
+                if any(slot_material(obj.evaluated_get(dg), slot) != expected for obj, slot, expected in row_slots):
+                    raise ValueError(f'第 {frame} 帧材质绑定变化，静态材质表无法表示')
+                frame_texspaces = collect_texspaces(rows, dg)
+                if any(material_entry(m.evaluated_get(dg), defaults, s, frame_texspaces[name]) != value for (name, m, s), value in material_state.items()):
                     raise ValueError(f'第 {frame} 帧材质变化，静态材质表无法表示')
                 if world_entry(scene) != world or {o for o in scene.objects if o.type == 'LIGHT' and not o.hide_render} != set(lights):
                     raise ValueError(f'第 {frame} 帧世界或可见灯集合变化')

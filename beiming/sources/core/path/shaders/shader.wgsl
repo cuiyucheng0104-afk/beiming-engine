@@ -74,6 +74,7 @@ struct Closure {
     exponent: f32,                  // 广义 Schlick 的指数；负数表示「按折射率算真菲涅耳再重映射」
     reflection_tint: vec3<f32>,     // 反射的染色。广义 Schlick 里 Cycles 把真正的染色乘进了 F0，这里只取 1 或 0，
     transmission_tint: vec3<f32>,   // 实际是「要不要反射焦散」的开关：照搬它的用法，别当颜色用。透射的染色
+    T: vec3<f32>,                   // 各向异性微表面闭包的切线（世界空间）；只在 F_ANISOTROPIC 的内核里读写
 };
 
 // 上游顶替读的东西：上游的 Surface（贴图与材质函数算完之后的材质值）与 Lobes（依赖视线的分层权重）。
@@ -123,6 +124,9 @@ struct ShaderInputs {
     coat_weight: f32,               // 清漆的份额，0 到 1（没编清漆功能的内核里恒为 0）
     transmission_weight: f32,       // 透射的份额，0 到 1（没编玻璃功能的内核里恒为 0）
     N: vec3<f32>,                   // 闭包用的法线：含法线贴图、材质函数（以后还有倒角）
+    anisotropic: f32,               // 各向异性，0 到 1；没编 F_ANISOTROPIC 的内核里恒 0
+    anisotropic_rotation: f32,      // 各向异性的旋转（圈数）；同上
+    T: vec3<f32>,                   // 各向异性的切线（世界空间，节点图写）；同上
 };
 
 // 第一步：填着色点的几何量。不读材质。`sd` 要是刚取的零值（`var sd = ShadingPoint();`）。
@@ -470,6 +474,15 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
     let valid_reflection_N = maybe_ensure_valid_specular_reflection((*sd).Ng, wi, N);
     let preserve = (inputs.flags & MATERIAL_FLAG_MULTISCATTER) != 0u;
     let alpha = saturate(roughness_to_alpha(inputs.roughness));
+    var alpha_x = alpha;
+    var alpha_y = alpha;
+    var T = vec3<f32>(0.0);
+    if (has(F_ANISOTROPIC)) {
+        let an = principled_anisotropy(inputs.roughness, inputs.anisotropic, inputs.anisotropic_rotation, inputs.T, N);
+        alpha_x = an.alpha_x;
+        alpha_y = an.alpha_y;
+        T = an.T;
+    }
     var weight = vec3<f32>(1.0);
     var n = 0u;
     // 1. 金属
@@ -480,18 +493,32 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
         if (c.sample_weight > 0.0) {
             c.kind = CLOSURE_BSDF_MICROFACET_GGX;
             c.N = valid_reflection_N;
-            c.alpha_x = alpha;
-            c.alpha_y = alpha;
             c.ior = 1.0;
             c.fresnel_type = FRESNEL_F82_TINT;
             c.f0 = min(inputs.base_color, vec3<f32>(1.0));
-            let f = bsdf_microfacet_setup_fresnel_f82_tint(valid_reflection_N, wi, alpha, c.f0, min(inputs.specular_tint, vec3<f32>(1.0)), preserve);
-            c.f90_or_b = f.b;
-            c.sample_weight *= average(bsdf_microfacet_estimate_albedo_f82_tint(valid_reflection_N, wi, alpha, c.f0, true));
-            c.energy_scale = f.energy_scale;
-            if (preserve) {
-                c.weight *= f.weight;
-                c.sample_weight *= average(f.weight);
+            if (has(F_ANISOTROPIC)) {
+                c.alpha_x = alpha_x;
+                c.alpha_y = alpha_y;
+                c.T = T;
+                let f = bsdf_microfacet_setup_fresnel_f82_tint_aniso(valid_reflection_N, wi, alpha_x, alpha_y, c.f0, min(inputs.specular_tint, vec3<f32>(1.0)), preserve);
+                c.f90_or_b = f.b;
+                c.sample_weight *= average(bsdf_microfacet_estimate_albedo_f82_tint_aniso(valid_reflection_N, wi, alpha_x, alpha_y, c.f0, true));
+                c.energy_scale = f.energy_scale;
+                if (preserve) {
+                    c.weight *= f.weight;
+                    c.sample_weight *= average(f.weight);
+                }
+            } else {
+                c.alpha_x = alpha;
+                c.alpha_y = alpha;
+                let f = bsdf_microfacet_setup_fresnel_f82_tint(valid_reflection_N, wi, alpha, c.f0, min(inputs.specular_tint, vec3<f32>(1.0)), preserve);
+                c.f90_or_b = f.b;
+                c.sample_weight *= average(bsdf_microfacet_estimate_albedo_f82_tint(valid_reflection_N, wi, alpha, c.f0, true));
+                c.energy_scale = f.energy_scale;
+                if (preserve) {
+                    c.weight *= f.weight;
+                    c.sample_weight *= average(f.weight);
+                }
             }
             closure_store(sd, n, c);
             n += 1u;
@@ -507,21 +534,36 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
         if (c.sample_weight > 0.0) {
             c.kind = CLOSURE_BSDF_MICROFACET_GGX;
             c.N = valid_reflection_N;
-            c.alpha_x = alpha;
-            c.alpha_y = alpha;
             c.ior = fe.y;
             c.fresnel_type = FRESNEL_GENERALIZED_SCHLICK;
             c.f90_or_b = vec3<f32>(1.0);
             c.exponent = -fe.y;
             c.reflection_tint = vec3<f32>(1.0);
             c.transmission_tint = vec3<f32>(0.0);
-            let g = bsdf_microfacet_setup_fresnel_generalized_schlick(valid_reflection_N, wi, alpha, c.ior, fe.x * inputs.specular_tint, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, preserve);
-            c.f0 = g.f0;
-            c.sample_weight *= average(bsdf_microfacet_estimate_albedo_generalized_schlick(valid_reflection_N, wi, alpha, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, true, true));
-            c.energy_scale = g.energy_scale;
-            if (preserve) {
-                c.weight *= g.weight;
-                c.sample_weight *= average(g.weight);
+            let spec_f0 = fe.x * inputs.specular_tint;
+            if (has(F_ANISOTROPIC)) {
+                c.alpha_x = alpha_x;
+                c.alpha_y = alpha_y;
+                c.T = T;
+                let g = bsdf_microfacet_setup_fresnel_generalized_schlick_aniso(valid_reflection_N, wi, alpha_x, alpha_y, c.ior, spec_f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, preserve);
+                c.f0 = g.f0;
+                c.sample_weight *= average(bsdf_microfacet_estimate_albedo_generalized_schlick_aniso(valid_reflection_N, wi, alpha_x, alpha_y, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, true, true));
+                c.energy_scale = g.energy_scale;
+                if (preserve) {
+                    c.weight *= g.weight;
+                    c.sample_weight *= average(g.weight);
+                }
+            } else {
+                c.alpha_x = alpha;
+                c.alpha_y = alpha;
+                let g = bsdf_microfacet_setup_fresnel_generalized_schlick(valid_reflection_N, wi, alpha, c.ior, spec_f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, preserve);
+                c.f0 = g.f0;
+                c.sample_weight *= average(bsdf_microfacet_estimate_albedo_generalized_schlick(valid_reflection_N, wi, alpha, c.ior, c.f0, c.f90_or_b, c.exponent, c.reflection_tint, c.transmission_tint, true, true));
+                c.energy_scale = g.energy_scale;
+                if (preserve) {
+                    c.weight *= g.weight;
+                    c.sample_weight *= average(g.weight);
+                }
             }
             closure_store(sd, n, c);
             n += 1u;
@@ -779,6 +821,13 @@ fn legacy_shader_inputs(m: Material, emissive: vec3<f32>, base: vec3<f32>, rough
     inp.coat_weight = coat;
     inp.transmission_weight = transmission;
     inp.N = n;
+    inp.anisotropic = 0.0;
+    inp.anisotropic_rotation = 0.0;
+    inp.T = vec3<f32>(0.0);
+    if (has(F_ANISOTROPIC)) {
+        inp.anisotropic = clamp(m.anisotropic, 0.0, 1.0);
+        inp.anisotropic_rotation = m.anisotropic_rotation;
+    }
     return inp;
 }
 

@@ -74,7 +74,9 @@ SPEC = {
                       dict(data_type='FLOAT', blend_type='MIX', clamp_factor=True, clamp_result=False, factor_mode='UNIFORM')),
     'ShaderNodeSeparateXYZ': (['Vector'], [('X', 'VALUE'), ('Y', 'VALUE'), ('Z', 'VALUE')], {}),
     'ShaderNodeCombineXYZ': ([('X', 'VALUE'), ('Y', 'VALUE'), ('Z', 'VALUE')], ['Vector'], {}),
-    'ShaderNodeBsdfPrincipled': (['Base Color', 'Metallic', 'Roughness', 'Normal', 'Emission Color', 'Alpha'], [], {}),
+    'ShaderNodeTangent': ([], [('Tangent', 'VECTOR')], dict(direction_type='RADIAL', axis='Z', uv_map='')),
+    'ShaderNodeBsdfPrincipled': (['Base Color', 'Metallic', 'Roughness', 'Normal', 'Specular IOR Level',
+                                  'Anisotropic', 'Anisotropic Rotation', 'Tangent', 'Emission Color', 'Alpha'], [], {}),
     'NodeReroute': (['Input'], ['Output'], {}),
     'NodeGroupInput': ([], [], {}),
     'NodeGroupOutput': ([], [], dict(is_active_output=True)),
@@ -82,7 +84,8 @@ SPEC = {
 }
 OUT_TYPES = {'Fac': 'VALUE', 'Value': 'VALUE', 'Result': 'VALUE', 'AO': 'VALUE', 'View Distance': 'VALUE', 'View Z Depth': 'VALUE',
              'Alpha': 'VALUE', 'Color': 'RGBA'}
-VECTORS = {'Vector', 'Location', 'Rotation', 'Normal', 'Vector_001', 'Vector_002', 'Color', 'Color1', 'Color2', 'Base Color', 'Emission Color'}
+VECTORS = {'Vector', 'Location', 'Rotation', 'Normal', 'Tangent', 'Vector_001', 'Vector_002', 'Color', 'Color1', 'Color2', 'Base Color', 'Emission Color'}
+PRINCIPLED_DEFAULTS = {'Specular IOR Level': 0.5, 'Anisotropic': 0.0, 'Anisotropic Rotation': 0.0}
 
 class Node:
     count = 0
@@ -95,7 +98,8 @@ class Node:
         ident = lambda i: i if isinstance(i, str) else i[0]
         typed = lambda i: rtype if kind == 'NodeReroute' else (None if isinstance(i, str) else i[1])
         value = lambda i, t: (0.5 if t in (None, 'VALUE') else [0.5, 0.5, 0.5, 1.0]) if not isinstance(i, str) or kind == 'NodeReroute' else \
-            (vec(i) if i in VECTORS and not (kind == 'ShaderNodeMapping' and i == 'Scale') else 0.5)
+            (PRINCIPLED_DEFAULTS[i] if kind == 'ShaderNodeBsdfPrincipled' and i in PRINCIPLED_DEFAULTS else
+             (vec(i) if i in VECTORS and not (kind == 'ShaderNodeMapping' and i == 'Scale') else 0.5))
         self.inputs = Sockets(Sock(self, ident(i), value(i, typed(i)), hide_value=(kind, i) == ('ShaderNodeTexNoise', 'Vector'), type=typed(i))
                               for i in (ins or spec_in))
         if kind == 'ShaderNodeMapping':
@@ -142,7 +146,9 @@ test('能力表里每种已支持的节点都有输入、输出、选项的映�
   const supported = Object.entries(CAPS.nodes).filter(([, e]) => e.status === 'supported');
   assert.deepEqual(Object.keys(tables).sort(), supported.map(([t]) => t).sort());
   for (const [type, entry] of supported) {
-    assert.deepEqual(tables[type][0], Object.keys(entry.inputs).sort(), type);
+    // 带 generated 标记的输入在 Blender 节点上没有对应插口，由导出器在 emit 时补接，不列进 INPUTS
+    const blenderInputs = Object.entries(entry.inputs).filter(([, v]) => !v?.generated).map(([k]) => k).sort();
+    assert.deepEqual(tables[type][0], blenderInputs, type);
     assert.deepEqual(tables[type][1], Object.keys(entry.outputs).sort(), type);
     assert.deepEqual(tables[type][2], Object.keys(entry.options ?? {}).sort(), type);
   }
@@ -185,14 +191,16 @@ test('一棵用到全部已支持节点的树：映射、常数输入、只写 R
     link(co4, 'Object', wv, 'Vector'), link(co4, 'Object', vo, 'Vector'), link(lw, 'Facing', m4, 'Value'), link(wv, 'Fac', m4, 'Value_001'),
     link(vo, 'Distance', m4, 'Value_002'), link(m4, 'Value', b4, 'Roughness'), link(vo, 'Color', b4, 'Base Color'), link(lw, 'Fresnel', b4, 'Metallic'),
     r4 := run('layered', b4),
-    {**r, 'bevel': r2, 'mixes': r3, 'layered': r4})[-1])()`);
+    b5 := bsdf(), setattr(b5.inputs['Anisotropic'], 'default_value', 0.8), tn := Node('ShaderNodeTangent', 'tan', axis='X'),
+    link(tn, 'Tangent', b5, 'Tangent'), r5 := run('brushed', b5),
+    {**r, 'bevel': r2, 'mixes': r3, 'layered': r4, 'brushed': r5})[-1])()`);
   const { graph } = r;
   assert.deepEqual(r.bevel.graph, { nodes: [{ id: 'bevel', type: 'bevel', samples: 4, inputs: { radius: 0.5 } }],
     outputs: { normal: { node: 'bevel', output: 'normal' } } });
   assert.ok(graph, JSON.stringify(r));
   const byId = Object.fromEntries(graph.nodes.map((n) => [n.id, n]));
   assert.deepEqual(Object.keys(byId).sort(), ['ao', 'bump', 'cam', 'co', 'co#blender-axes', 'len', 'map', 'mix', 'noise', 'r', 'ramp', 'step']);
-  assert.deepEqual(new Set([...graph.nodes.map((n) => n.type), 'bevel', ...r.mixes.graph.nodes.map((n) => n.type), ...r.layered.graph.nodes.map((n) => n.type)]), new Set(Object.entries(CAPS.nodes).filter(([, e]) => e.status === 'supported').map(([t]) => t)));
+  assert.deepEqual(new Set([...graph.nodes.map((n) => n.type), 'bevel', ...r.mixes.graph.nodes.map((n) => n.type), ...r.layered.graph.nodes.map((n) => n.type), ...r.brushed.graph.nodes.map((n) => n.type)]), new Set(Object.entries(CAPS.nodes).filter(([, e]) => e.status === 'supported').map(([t]) => t)));
   assert.deepEqual(graph.outputs, { baseColor: { node: 'mix', output: 'color' },
     roughness: { node: 'r', output: 'value' }, normal: { node: 'bump', output: 'normal' } });
   assert.equal(r.object, true);
@@ -531,6 +539,223 @@ test('不支持的情形导出时就报带错误码的错，写明材质与节�
     tooMany: [unsupported, /材质 m：节点图超过 2 个节点/],
     tooDeep: [unsupported, /材质 m：连线链超过 64 个节点/],
     groupOutsideInput: [unsupported, /节点组的输入出现在组外/],
+  };
+  assert.deepEqual(Object.keys(cases).sort(), Object.keys(expect).sort());
+  for (const [name, [code, message]] of Object.entries(expect)) {
+    assert.equal(cases[name].code, code, `${name}: ${JSON.stringify(cases[name])}`);
+    assert.match(cases[name].message, message, name);
+  }
+});
+
+test('高光等级：默认 0.5 不写进 params，非默认常数（含 0 与大于 1）进 params，接线写 graph.outputs，组常数与悬空直通照折叠', { skip: NO_PY }, () => {
+  const r = python(`{name: f() for name, f in CASES.items()}`, `
+def const_group(val):
+    gout = Node('NodeGroupOutput', 'out', ins=[('Socket_0', 'VALUE')])
+    gout.inputs['Socket_0'].default_value = val
+    return Node('ShaderNodeGroup', 'G', outs=[('Socket_0', 'VALUE')], node_tree=Tree([gout]))
+
+CASES = {
+    'default': lambda: run('s', bsdf()),
+    'zero': lambda: (b := bsdf(), setattr(b.inputs['Specular IOR Level'], 'default_value', 0.0), run('s', b))[-1],
+    'low': lambda: (b := bsdf(), setattr(b.inputs['Specular IOR Level'], 'default_value', 0.1), run('s', b))[-1],
+    'overOne': lambda: (b := bsdf(), setattr(b.inputs['Specular IOR Level'], 'default_value', 2.5), run('s', b))[-1],
+    'linked': lambda: (b := bsdf(), c := Node('ShaderNodeCameraData', 'cam'), link(c, 'View Distance', b, 'Specular IOR Level'), run('s', b))[-1],
+    'groupNonDef': lambda: (b := bsdf(), g := const_group(0.8), link(g, 'Socket_0', b, 'Specular IOR Level'), run('s', b))[-1],
+    'groupDef': lambda: (b := bsdf(), g := const_group(0.5), link(g, 'Socket_0', b, 'Specular IOR Level'), run('s', b))[-1],
+    'danglingNonDef': lambda: (b := bsdf(), setattr(b.inputs['Specular IOR Level'], 'default_value', 0.9),
+                               rr := Node('NodeReroute', 'rr'), link(rr, 'Output', b, 'Specular IOR Level'), run('s', b))[-1],
+    'danglingDef': lambda: (b := bsdf(), rr := Node('NodeReroute', 'rr'), link(rr, 'Output', b, 'Specular IOR Level'), run('s', b))[-1],
+}`);
+  assert.deepEqual(r.default, { graph: null, params: {}, object: false });
+  assert.deepEqual(r.zero, { graph: null, params: { specularIorLevel: 0 }, object: false });
+  assert.deepEqual(r.low, { graph: null, params: { specularIorLevel: 0.1 }, object: false });
+  assert.deepEqual(r.overOne, { graph: null, params: { specularIorLevel: 2.5 }, object: false });
+  assert.deepEqual(r.linked.graph.outputs, { specularIorLevel: { node: 'cam', output: 'viewDistance' } });
+  assert.deepEqual(r.linked.params, {});
+  assert.equal(r.linked.object, false);
+  assert.deepEqual(r.groupNonDef, { graph: null, params: { specularIorLevel: 0.8 }, object: false });
+  assert.deepEqual(r.groupDef, { graph: null, params: {}, object: false });
+  assert.deepEqual(r.danglingNonDef, { graph: null, params: { specularIorLevel: 0.9 }, object: false });
+  assert.deepEqual(r.danglingDef, { graph: null, params: {}, object: false });
+});
+
+test('各向异性与默认切线：常数 ≥ float32(1e-5) 或接线时补径向 Z 默认切线与纹理空间映射；旋转默认 0 不写，非零或接线照写', { skip: NO_PY }, () => {
+  const r = python(`{name: f() for name, f in CASES.items()}`, `
+import struct
+def f32(x): return struct.unpack('<f', struct.pack('<f', float(x)))[0]
+def run_ex(material, shader, scales=(1.0,), texspaces=(((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),)):
+    try:
+        graph, params, uses_object = ng.build_graph(material, shader, CAPS, scales, texspaces)
+        return {'graph': graph, 'params': params, 'object': uses_object}
+    except ng.GraphError as e:
+        return {'code': e.code, 'message': str(e)}
+
+def const_group(val):
+    gout = Node('NodeGroupOutput', 'out', ins=[('Socket_0', 'VALUE')])
+    gout.inputs['Socket_0'].default_value = val
+    return Node('ShaderNodeGroup', 'G', outs=[('Socket_0', 'VALUE')], node_tree=Tree([gout]))
+
+CASES = {
+    'constDefaultTan': lambda: (b := bsdf(), setattr(b.inputs['Anisotropic'], 'default_value', 0.8), run_ex('a', b))[-1],
+    'atCutoff': lambda: (b := bsdf(), setattr(b.inputs['Anisotropic'], 'default_value', f32(1e-5)), run_ex('a', b))[-1],
+    'constWithRot': lambda: (b := bsdf(), setattr(b.inputs['Anisotropic'], 'default_value', 0.8),
+                             setattr(b.inputs['Anisotropic Rotation'], 'default_value', 0.25), run_ex('a', b))[-1],
+    'linkedAnisoConstRot': lambda: (b := bsdf(), c := Node('ShaderNodeCameraData', 'cam'), link(c, 'View Distance', b, 'Anisotropic'),
+                                    setattr(b.inputs['Anisotropic Rotation'], 'default_value', 0.25), run_ex('a', b))[-1],
+    'linkedBoth': lambda: (b := bsdf(), c := Node('ShaderNodeCameraData', 'cam'), link(c, 'View Distance', b, 'Anisotropic'),
+                           link(c, 'View Distance', b, 'Anisotropic Rotation'), run_ex('a', b))[-1],
+    'groupAniso': lambda: (b := bsdf(), g := const_group(0.6), link(g, 'Socket_0', b, 'Anisotropic'), run_ex('a', b))[-1],
+    'danglingTan': lambda: (b := bsdf(), setattr(b.inputs['Anisotropic'], 'default_value', 0.8),
+                            rr := Node('NodeReroute', 'rr', rtype='VECTOR'), link(rr, 'Output', b, 'Tangent'), run_ex('a', b))[-1],
+    'customTexspace': lambda: (b := bsdf(), setattr(b.inputs['Anisotropic'], 'default_value', 0.8),
+                               run_ex('a', b, (2.0,), (((0.4, -0.2, 0.5), (1.3, 0.7, 0.0)),)))[-1],
+}`);
+  const byId = (g) => Object.fromEntries(g.nodes.map((n) => [n.id, n]));
+  assert.deepEqual(r.constDefaultTan.params, { anisotropic: 0.8 });
+  assert.equal(r.constDefaultTan.object, true);
+  assert.deepEqual(r.constDefaultTan.graph.outputs, { tangent: { node: 'Default Tangent#tangent', output: 'tangent' } });
+  const dt = byId(r.constDefaultTan.graph);
+  assert.deepEqual(Object.keys(dt).sort(), ['Default Tangent#tangent', 'Generated#blender-axes', 'Generated#texco', 'Generated#texspace']);
+  assert.deepEqual(dt['Default Tangent#tangent'], { id: 'Default Tangent#tangent', type: 'tangent', directionType: 'radial', axis: 'z',
+    inputs: { generated: { node: 'Generated#texspace', output: 'vector' } } });
+  assert.deepEqual(dt['Generated#texspace'], { id: 'Generated#texspace', type: 'mapping', vectorType: 'point',
+    inputs: { vector: { node: 'Generated#blender-axes', output: 'vector' }, location: [0.5, 0.5, 0.5], rotation: [0, 0, 0], scale: [0.5, 0.5, 0.5] } });
+  assert.ok(r.atCutoff.graph?.outputs.tangent, '恰好等于 float32(1e-5) 时起作用并补切线');
+  assert.equal(r.atCutoff.object, true);
+  assert.deepEqual(r.constWithRot.params, { anisotropic: 0.8, anisotropicRotation: 0.25 });
+  assert.deepEqual(r.linkedAnisoConstRot.graph.outputs, { anisotropic: { node: 'cam', output: 'viewDistance' }, tangent: { node: 'Default Tangent#tangent', output: 'tangent' } });
+  assert.deepEqual(r.linkedAnisoConstRot.params, { anisotropicRotation: 0.25 });
+  assert.deepEqual(r.linkedBoth.graph.outputs, { anisotropic: { node: 'cam', output: 'viewDistance' }, anisotropicRotation: { node: 'cam', output: 'viewDistance' }, tangent: { node: 'Default Tangent#tangent', output: 'tangent' } });
+  assert.deepEqual(r.linkedBoth.params, {});
+  assert.deepEqual(r.groupAniso.params, { anisotropic: 0.6 });
+  assert.deepEqual(r.groupAniso.graph.outputs, { tangent: { node: 'Default Tangent#tangent', output: 'tangent' } });
+  assert.deepEqual(r.danglingTan.graph.outputs, { tangent: { node: 'Default Tangent#tangent', output: 'tangent' } });
+  // 单精度 mesh_texture_space 算式：size = 0.5 / texspace_size（0 分量保持 0），loc = texspace_location * size - 0.5
+  const ct = byId(r.customTexspace.graph);
+  assert.deepEqual(ct['Generated#blender-axes'].inputs.scale, [0.5, 0.5, 0.5]);
+  assert.deepEqual(ct['Generated#blender-axes'].inputs.rotation, [Math.PI / 2, 0, 0]);
+  const f32 = Math.fround;
+  const wantScale = [f32(0.5 / f32(1.3)), f32(0.5 / f32(0.7)), 0];
+  const wantLoc = [f32(-(f32(f32(f32(0.4) * wantScale[0]) - 0.5))), f32(-(f32(f32(f32(-0.2) * wantScale[1]) - 0.5))), 0.5];
+  assert.deepEqual(ct['Generated#texspace'].inputs.scale, wantScale);
+  assert.deepEqual(ct['Generated#texspace'].inputs.location, wantLoc);
+  assert.deepEqual(ct['Generated#texspace'].inputs.rotation, [0, 0, 0]);
+});
+
+test('各向异性不起作用（常数严格小于 float32(1e-5)）：Anisotropic、旋转与切线的值和连线全忽略、不报错', { skip: NO_PY }, () => {
+  const r = python(`{name: f() for name, f in CASES.items()}`, `
+import struct
+BELOW_CUTOFF = struct.unpack('<f', struct.pack('<I', struct.unpack('<I', struct.pack('<f', 1e-5))[0] - 1))[0]
+
+def wire_bad_children(b):
+    b.inputs['Anisotropic Rotation'].default_value = 0.75
+    attr = Node('ShaderNodeAttribute', 'attr')
+    link(attr, 'Fac', b, 'Anisotropic Rotation')
+    uv = Node('ShaderNodeTangent', 'uvtan', direction_type='UV_MAP')
+    link(uv, 'Tangent', b, 'Tangent')
+    return b
+
+def const_group(val):
+    gout = Node('NodeGroupOutput', 'out', ins=[('Socket_0', 'VALUE')])
+    gout.inputs['Socket_0'].default_value = val
+    return Node('ShaderNodeGroup', 'G', outs=[('Socket_0', 'VALUE')], node_tree=Tree([gout]))
+
+CASES = {
+    'zero': lambda: run('off', wire_bad_children(bsdf())),
+    'belowCutoff': lambda: (b := wire_bad_children(bsdf()), setattr(b.inputs['Anisotropic'], 'default_value', BELOW_CUTOFF), run('off', b))[-1],
+    'groupZero': lambda: (b := wire_bad_children(bsdf()), g := const_group(0.0), link(g, 'Socket_0', b, 'Anisotropic'), run('off', b))[-1],
+    'groupBelow': lambda: (b := wire_bad_children(bsdf()), g := const_group(BELOW_CUTOFF), link(g, 'Socket_0', b, 'Anisotropic'), run('off', b))[-1],
+    'danglingZero': lambda: (b := wire_bad_children(bsdf()), rr := Node('NodeReroute', 'rr'), link(rr, 'Output', b, 'Anisotropic'), run('off', b))[-1],
+    'badTexspaceIgnored': lambda: ng.build_graph('off', wire_bad_children(bsdf()), CAPS, (1.0, 2.0), ('物体带修改器',))[0:3],
+}`);
+  for (const name of ['zero', 'belowCutoff', 'groupZero', 'groupBelow', 'danglingZero']) {
+    assert.deepEqual(r[name], { graph: null, params: {}, object: false }, name);
+  }
+  assert.deepEqual(r.badTexspaceIgnored, [null, {}, false]);
+});
+
+test('切线输入：ShaderNodeTangent 三轴直接接，Object 补换轴，常数补常数节点，倒角法线直接接', { skip: NO_PY }, () => {
+  const r = python(`{name: f() for name, f in CASES.items()}`, `
+def tan_axis(ax):
+    b = bsdf(); b.inputs['Anisotropic'].default_value = 0.8
+    tn = Node('ShaderNodeTangent', 'tan', direction_type='RADIAL', axis=ax)
+    link(tn, 'Tangent', b, 'Tangent')
+    return run('t', b)
+
+def const_vec(v):
+    gout = Node('NodeGroupOutput', 'out', ins=[('Socket_0', 'VECTOR')])
+    gout.inputs['Socket_0'].default_value = v
+    return Node('ShaderNodeGroup', 'G', outs=[('Socket_0', 'VECTOR')], node_tree=Tree([gout]))
+
+CASES = {
+    'x': lambda: tan_axis('X'),
+    'y': lambda: tan_axis('Y'),
+    'z': lambda: tan_axis('Z'),
+    'object': lambda: (b := bsdf(), setattr(b.inputs['Anisotropic'], 'default_value', 0.8),
+                       co := Node('ShaderNodeTexCoord', 'co'), link(co, 'Object', b, 'Tangent'), run('t', b))[-1],
+    'const': lambda: (b := bsdf(), setattr(b.inputs['Anisotropic'], 'default_value', 0.8),
+                      g := const_vec([0.0, 1.0, 0.0]), link(g, 'Socket_0', b, 'Tangent'), run('t', b))[-1],
+    'bevel': lambda: (b := bsdf(), setattr(b.inputs['Anisotropic'], 'default_value', 0.8),
+                      bv := Node('ShaderNodeBevel', 'bv'), link(bv, 'Normal', b, 'Tangent'), run('t', b))[-1],
+}`);
+  for (const ax of ['x', 'y', 'z']) {
+    assert.equal(r[ax].object, true, ax);
+    assert.deepEqual(r[ax].graph.outputs, { tangent: { node: 'tan', output: 'tangent' } }, ax);
+    const node = r[ax].graph.nodes.find((n) => n.id === 'tan');
+    assert.deepEqual(node, { id: 'tan', type: 'tangent', directionType: 'radial', axis: ax,
+      inputs: { generated: { node: 'Generated#texspace', output: 'vector' } } }, ax);
+  }
+  assert.deepEqual(r.object.graph.outputs, { tangent: { node: 'Principled Tangent#core-axes', output: 'vector' } });
+  assert.deepEqual(r.object.graph.nodes.find((n) => n.id === 'Principled Tangent#core-axes').inputs.rotation, [-Math.PI / 2, 0, 0]);
+  // Blender 的 (0, 1, 0) 换到北冥 Y 朝上：(x, z, -y) = (0, 0, -1)
+  assert.deepEqual(r.const.graph, { nodes: [{ id: 'Principled Tangent#constant', type: 'vector_math', operation: 'multiply',
+    inputs: { a: [0, 0, -1], b: [1, 1, 1] } }], outputs: { tangent: { node: 'Principled Tangent#constant', output: 'vector' } } });
+  assert.deepEqual(r.bevel.graph.outputs, { tangent: { node: 'bv', output: 'normal' } });
+});
+
+test('切线与新输入的不支持情形：UV_MAP、切线接非 Tangent、纹理空间/缩放不一致、修改器与 texco_mesh、核坐标系接浮点输入', { skip: NO_PY }, () => {
+  const cases = python(`{name: f() for name, f in CASES.items()}`, `
+def run_ex(material, shader, scales=(1.0,), texspaces=(((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),)):
+    try:
+        graph, params, uses_object = ng.build_graph(material, shader, CAPS, scales, texspaces)
+        return {'graph': graph, 'params': params, 'object': uses_object}
+    except ng.GraphError as e:
+        return {'code': e.code, 'message': str(e)}
+
+CASES = {
+    'uvMap': lambda: (b := bsdf(), setattr(b.inputs['Anisotropic'], 'default_value', 0.8),
+                      tn := Node('ShaderNodeTangent', 'tan', direction_type='UV_MAP'), link(tn, 'Tangent', b, 'Tangent'), run_ex('m', b))[-1],
+    'tanToBaseColor': lambda: (b := bsdf(), tn := Node('ShaderNodeTangent', 'tan'), link(tn, 'Tangent', b, 'Base Color'), run_ex('m', b))[-1],
+    'tanToNormal': lambda: (b := bsdf(), tn := Node('ShaderNodeTangent', 'tan'), link(tn, 'Tangent', b, 'Normal'), run_ex('m', b))[-1],
+    'tanToLayerWeight': lambda: (b := bsdf(), tn := Node('ShaderNodeTangent', 'tan'), lw := Node('ShaderNodeLayerWeight', 'lw'),
+                                 link(tn, 'Tangent', lw, 'Normal'), link(lw, 'Fresnel', b, 'Roughness'), run_ex('m', b))[-1],
+    'tanToVecMath': lambda: (b := bsdf(), tn := Node('ShaderNodeTangent', 'tan'), vm := Node('ShaderNodeVectorMath', 'len', operation='LENGTH'),
+                             link(tn, 'Tangent', vm, 'Vector'), link(vm, 'Value', b, 'Roughness'), run_ex('m', b))[-1],
+    'diffTexspaceDefault': lambda: (b := bsdf(), setattr(b.inputs['Anisotropic'], 'default_value', 0.8),
+                                    run_ex('m', b, (1.0,), (((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)), ((1.0, 0.0, 0.0), (1.0, 1.0, 1.0)))))[-1],
+    'diffTexspaceNode': lambda: (b := bsdf(), setattr(b.inputs['Anisotropic'], 'default_value', 0.8),
+                                 tn := Node('ShaderNodeTangent', 'tan'), link(tn, 'Tangent', b, 'Tangent'),
+                                 run_ex('m', b, (1.0,), (((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)), ((0.0, 0.0, 0.0), (2.0, 1.0, 1.0)))))[-1],
+    'diffScalesDefault': lambda: (b := bsdf(), setattr(b.inputs['Anisotropic'], 'default_value', 0.8),
+                                  run_ex('m', b, (1.0, 2.0)))[-1],
+    'deformedMesh': lambda: (b := bsdf(), setattr(b.inputs['Anisotropic'], 'default_value', 0.8),
+                             run_ex('m', b, (1.0,), ('物体 body 带修改器或形状键（CD_ORCO 取未变形坐标），生成坐标核心不支持',)))[-1],
+    'coreToSpec': lambda: (b := bsdf(), bp := Node('ShaderNodeBump', 'bump'), link(bp, 'Normal', b, 'Specular IOR Level'), run_ex('m', b))[-1],
+    'coreToAniso': lambda: (b := bsdf(), bp := Node('ShaderNodeBump', 'bump'), link(bp, 'Normal', b, 'Anisotropic'), run_ex('m', b))[-1],
+}`);
+  const unsupported = 'contract.unsupported-input';
+  const expect = {
+    uvMap: [unsupported, /节点 tan：directionType uv_map 登记为不支持/],
+    tanToBaseColor: [unsupported, /tan 算出的切线在核心的世界坐标里，只能接原理化 BSDF 的 Tangent/],
+    tanToNormal: [unsupported, /tan 算出的切线在核心的世界坐标里，只能接原理化 BSDF 的 Tangent/],
+    tanToLayerWeight: [unsupported, /节点 lw：tan 算出的切线在核心的世界坐标里，只能接原理化 BSDF 的 Tangent/],
+    tanToVecMath: [unsupported, /节点 len：tan 算出的切线在核心的世界坐标里，只能接原理化 BSDF 的 Tangent/],
+    diffTexspaceDefault: [unsupported, /材质用在纹理空间不同的网格上/],
+    diffTexspaceNode: [unsupported, /节点 tan：材质用在纹理空间不同的网格上/],
+    diffScalesDefault: [unsupported, /材质用在预乘缩放不同的网格上/],
+    deformedMesh: [unsupported, /物体 body 带修改器或形状键/],
+    coreToSpec: [unsupported, /bump 算出的法线在核心的世界坐标里/],
+    coreToAniso: [unsupported, /bump 算出的法线在核心的世界坐标里/],
   };
   assert.deepEqual(Object.keys(cases).sort(), Object.keys(expect).sort());
   for (const [name, [code, message]] of Object.entries(expect)) {

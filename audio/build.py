@@ -26,9 +26,11 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 from engine.audio import _cli, _env as E  # noqa: E402
 
-MIX_WAV = os.path.join(ROOT, 'out', 'mix.wav')
-REPORT = os.path.join(HERE, 'check', 'report.json')
-QA = os.path.join(HERE, 'check', 'qa.json')
+_ENV_OUT = os.environ.get('BEIMING_AUDIO_OUT', '').strip()
+MIX_WAV = os.path.abspath(_ENV_OUT) if _ENV_OUT else os.path.join(ROOT, 'out', 'mix.wav')
+_CK = os.path.join(os.path.dirname(MIX_WAV), 'check') if _ENV_OUT else os.path.join(HERE, 'check')
+REPORT = os.path.join(_CK, 'report.json')
+QA = os.path.join(_CK, 'qa.json')
 DEPS = ('numpy', 'scipy', 'soundfile', 'numba', 'soxr', 'PIL')
 
 
@@ -89,13 +91,14 @@ def main(args, ctx):
         rc, _ = _run(check_cmd, ctx)
     else:
         rc, _ = _run(check_cmd, ctx, capture=True)          # 旧口径会把整份报告打到 stdout：这里不转出
+    rel_mix, rel_report, rel_qa = _cli.rel(MIX_WAV), _cli.rel(REPORT), _cli.rel(QA)
     if not os.path.exists(REPORT):
-        return {'exitCode': rc or 1, 'error': {'code': 'env.check' if rc == 3 else 'failure.check', 'message': f'自检中途出错（退出码 {rc}），没有写出 audio/check/report.json',
+        return {'exitCode': rc or 1, 'error': {'code': 'env.check' if rc == 3 else 'failure.check', 'message': f'自检中途出错（退出码 {rc}），没有写出 {rel_report}',
                                                'hint': '原因见上面 [check] 的输出；缺 ffmpeg 时装 FFmpeg ≥ 7 或设 FFMPEG 为完整路径'}}
     with open(REPORT, encoding='utf-8') as f:
         r = json.load(f)
     e, d = r['ebur128'], r.get('deliverable', {})
-    lines = [f"out/mix.wav：{r['format']['seconds']:.3f} s / {r['format']['sr']} Hz / {r['format']['channels']} 声道",
+    lines = [f"{rel_mix}：{r['format']['seconds']:.3f} s / {r['format']['sr']} Hz / {r['format']['channels']} 声道",
              f"混音响度：I {e['I_LUFS']} LUFS · LRA {e['LRA_LU']} LU · 真峰值 {e['TP_dBTP']} dBTP"]
     if 'error' in d:
         lines.append(f"成片响度（经 mux.sh）：测不了：{d['error']}")
@@ -107,17 +110,17 @@ def main(args, ctx):
     lines += ['告警：' + w for w in r.get('warnings', [])] + ['没通过：' + p for p in r.get('problems', [])]
     g = r.get('gate', {})
     if strict and rc in (0, 4):
-        lines.append(f"门禁：{'通过' if g.get('ok') else '没通过（' + '、'.join(g.get('hardFailures', [])) + '）'}，逐项见 audio/check/qa.json")
+        lines.append(f"门禁：{'通过' if g.get('ok') else '没通过（' + '、'.join(g.get('hardFailures', [])) + '）'}，逐项见 {rel_qa}")
     for ln in lines:
         ctx.out(ln)
-    outputs = [{'path': 'out/mix.wav', 'sha256': _cli.sha256_file(MIX_WAV), 'kind': 'audio'}] if os.path.exists(MIX_WAV) else []
-    outputs.append({'path': 'audio/check/report.json', 'sha256': _cli.sha256_file(REPORT), 'kind': 'report'})
+    outputs = [{'path': rel_mix, 'sha256': _cli.sha256_file(MIX_WAV), 'kind': 'audio'}] if os.path.exists(MIX_WAV) else []
+    outputs.append({'path': rel_report, 'sha256': _cli.sha256_file(REPORT), 'kind': 'report'})
     if strict and os.path.exists(QA):
-        outputs.append({'path': 'audio/check/qa.json', 'sha256': _cli.sha256_file(QA), 'kind': 'qa-report'})
+        outputs.append({'path': rel_qa, 'sha256': _cli.sha256_file(QA), 'kind': 'qa-report'})
     data = {'mix': {'seconds': r['format']['seconds'], 'integratedLUFS': e['I_LUFS'], 'truePeakDbTP': e['TP_dBTP'], 'lraLU': e['LRA_LU']},
             'deliverable': {k: d.get(k) for k in ('I_internal', 'TP_dBTP', 'ok', 'error') if k in d},
             'gate': {'strict': strict, 'ok': g.get('ok') if strict else None, 'hardFailures': g.get('hardFailures', []) if strict else [],
-                     'report': 'audio/check/qa.json' if strict else None},
+                     'report': rel_qa if strict else None},
             'warnings': r.get('warnings', []), 'problems': r.get('problems', [])}
     if gate_env and gate_env.get('data'):
         data['gate']['summary'] = gate_env['data'].get('summary')
@@ -125,10 +128,10 @@ def main(args, ctx):
         return {'data': data, 'outputs': outputs}
     if strict and rc == 4:
         return {'data': data, 'outputs': outputs, 'error': {'code': 'contract.audio-gate', 'message': '声音门禁没通过：' + '、'.join(g.get('hardFailures', [])),
-                                                            'hint': '逐项原因与下一步见 audio/check/qa.json 的 checks[].message / hint'}}
+                                                            'hint': f'逐项原因与下一步见 {rel_qa} 的 checks[].message / hint'}}
     if not strict:
         return {'exitCode': rc, 'data': data, 'outputs': outputs,
-                'error': {'code': 'failure.check', 'message': '旧口径自检没通过：' + '；'.join(r.get('problems', [])[:3]), 'hint': '见 audio/check/report.json'}}
+                'error': {'code': 'failure.check', 'message': '旧口径自检没通过：' + '；'.join(r.get('problems', [])[:3]), 'hint': f'见 {rel_report}'}}
     return {'exitCode': rc, 'data': data, 'outputs': outputs,
             'error': {'code': 'env.check' if rc == 3 else 'failure.check', 'message': f'自检退出码 {rc}', 'hint': '原因见上面 [check] 的输出'}}
 

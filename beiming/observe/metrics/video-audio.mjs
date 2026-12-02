@@ -1,5 +1,6 @@
 import { resolve } from 'node:path';
 import { measureMedia, probeVideoStream, readSignalFrames, runMediaLines } from './media-io.mjs';
+import { runPlaneScan } from './plane-worker.mjs';
 
 // 视频帧号从 0 起，按解码显示次序编号，保留可变帧率素材的原帧序。
 function measure(name, unit, run) {
@@ -64,6 +65,9 @@ export const BLACK_FREEZE_DUP_DEFAULTS = Object.freeze({
 });
 
 // 指定 cutThreshold 时，复用全幅 yuv444p 的 YDIF，同时收集切点。
+// 直接流式解码 format=yuv444p 平面并用 SIMD128 计算黑像素占比与相邻帧 Y/U/V 平均绝对差，
+// 与 FFmpeg blackframe（严格小于 blackLevel 的像素占比整数下取整 >= blackPercent）及 signalstats（YDIF/UDIF/VDIF）同口径，
+// 避开 signalstats 每像素计算色相角 atan2 / 饱和度 sqrt 与直方图的巨大开销。
 export function blackFreezeDup(filePath, {
   blackLevel = BLACK_FREEZE_DUP_DEFAULTS.blackLevel,
   blackPercent = BLACK_FREEZE_DUP_DEFAULTS.blackPercent,
@@ -78,40 +82,38 @@ export function blackFreezeDup(filePath, {
   range(freezeFrames, 2, Infinity, 'freezeFrames', true);
   range(duplicateDiff, 0, 255, 'duplicateDiff');
   if (cutThreshold !== undefined) range(cutThreshold, 0, 255, 'threshold');
-  return measure('blackFreezeDup', 'frames', async () => {
-    const black = [], duplicates = [], freezes = [], cuts = [];
-    let start = 0, last = -1;
-    function close(end) {
-      if (end - start + 1 >= freezeFrames) freezes.push([start, end]);
-    }
-    await frames(filePath, `format=yuv444p,blackframe=amount=0:threshold=${blackLevel},signalstats`, (n, tags) => {
-      if (reading(tags, 'lavfi.blackframe.pblack') >= blackPercent) black.push(n);
-      const ydif = reading(tags, 'lavfi.signalstats.YDIF');
-      const diff = Math.max(ydif, reading(tags, 'lavfi.signalstats.UDIF'), reading(tags, 'lavfi.signalstats.VDIF'));
-      if (n > 0 && diff <= duplicateDiff) duplicates.push(n);
-      if (n > 0 && diff > freezeDiff) { close(n - 1); start = n; }
-      if (cutThreshold !== undefined && n > 0 && ydif > cutThreshold) cuts.push(n);
-      last = n;
-    });
-    close(last);
-    return { value: { blackFrames: black.length, freezeSegments: freezes.length, duplicateFrames: duplicates.length },
-      details: { black, freezes, duplicates, ...(cutThreshold === undefined ? {} : { cuts }) } };
-  });
+  return measure('blackFreezeDup', 'frames', () => runPlaneScan('blackFreezeDup', filePath, {
+    blackLevel,
+    blackPercent,
+    freezeDiff,
+    freezeFrames,
+    duplicateDiff,
+    cutThreshold,
+  }));
 }
 
-// YDIF 为相邻帧的亮度码值平均绝对差。裁剪窗口单位为像素。
-export function cutYdif(filePath, threshold = 24, crop) {
-  range(threshold, 0, 255, 'threshold');
+// 逐帧读取 8 位 yuv444p（可选裁剪）亮度平面的相邻帧平均绝对差（与 FFmpeg signalstats.YDIF 同口径，第 0 帧为 0）。
+export async function readYdifSeries(filePath, crop) {
   let filter = 'format=yuv444p';
   if (crop) {
     for (const key of ['x', 'y', 'width', 'height']) range(crop[key], ['x', 'y'].includes(key) ? 0 : 1, Infinity, key, true);
     filter += `,crop=${crop.width}:${crop.height}:${crop.x}:${crop.y}`;
   }
+  return runPlaneScan('ydifSeries', filePath, { filter });
+}
+
+// YDIF 为相邻帧的亮度码值平均绝对差。裁剪窗口单位为像素。
+export function cutYdif(filePath, threshold = 24, crop) {
+  range(threshold, 0, 255, 'threshold');
+  if (crop) {
+    for (const key of ['x', 'y', 'width', 'height']) range(crop[key], ['x', 'y'].includes(key) ? 0 : 1, Infinity, key, true);
+  }
   return measure('cutYdif', 'frames', async () => {
+    const series = await readYdifSeries(filePath, crop);
     const value = [];
-    await frames(filePath, `${filter},signalstats`, (n, tags) => {
-      if (n > 0 && reading(tags, 'lavfi.signalstats.YDIF') > threshold) value.push(n);
-    });
+    for (let n = 1; n < series.length; n++) {
+      if (series[n] > threshold) value.push(n);
+    }
     return { value, details: { threshold, crop: crop ?? null } };
   });
 }
