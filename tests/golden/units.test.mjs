@@ -16,7 +16,7 @@ import { backendOf, isSoftware, deviceSlug } from '../../tools/baseline/lib/plat
 import { framesDigest, toBaseline, validateManifest, validatePlatform, diffFrames, listReferences, readManifest } from '../../tools/baseline/lib/manifest.mjs';
 import { stripCode, scanFiles, listFiles, defaultTargets } from '../../tools/baseline/lib/scan.mjs';
 import { CliError, parseSize, codeFor, EXIT, displayPath } from '../../tools/baseline/lib/cli.mjs';
-import { materializeTemplate } from '../../tools/baseline/lib/capture.mjs';
+import { materializeTemplate, resolvePageDir } from '../../tools/baseline/lib/capture.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const img = (w, h, f) => { const rgb = Buffer.alloc(w * h * 3); for (let i = 0; i < w * h; i++) { const [r, g, b] = f(i % w, Math.floor(i / w)); rgb[i * 3] = r; rgb[i * 3 + 1] = g; rgb[i * 3 + 2] = b; } return { width: w, height: h, rgb }; };
@@ -157,9 +157,35 @@ test('集合哈希的算法不能改：固定定义的哈希钉死；冻结的�
   const fixed = { schema: 'beiming-golden-sets/v1', pages: { p: { dir: '.', 说明: '页面说明进哈希' } }, sets: { s: { description: '集合说明不进哈希', shots: [{ page: 'p', size: [16, 16], times: [0] }] } } };
   assert.equal(setHash(fixed, 's'), '9ea6fc6461652e92c8e850483d8523652e90e386cfcd6baab6ee623de0dc1a01');
   const sets = loadSets(`${ROOT}tools/baseline/sets.json`);
+  assert.equal(sets.pages.film.dir, 'films/beiming-10s', '样片入口应已切换至 films/beiming-10s');
+  assert.equal(expandSet(sets, 'beiming-core')[0].page.dir, 'films/beiming-10s', '回归集合 beiming-core 应使用 films/beiming-10s');
+  assert.equal(expandSet(sets, 'beiming-original-v1')[0].page.dir, '.', '冻结参照集合 beiming-original-v1 运行时应保持冻结页面目录 .');
   const refs = listReferences(ROOT).map(x => readManifest(x.file));
   assert.ok(refs.length >= 1, '至少有 beiming-original@v1');
   for (const m of refs) assert.equal(m.setHash, setHash(sets, m.set), `认可参照 ${m.referenceId}（${m.platformKey}）的集合定义冻结，不能改`);
+
+  const badFrozen = structuredClone(sets);
+  badFrozen.annotations.film.frozenFor['no-such-set'] = { dir: '.' };
+  badFrozen.annotations.film.frozenFor['beiming-original-v1'] = { dir: '.', template: 'x' };
+  const errs = validateSets(badFrozen).join('\n');
+  assert.match(errs, /不存在的集合 no-such-set/);
+  assert.match(errs, /dir 与 template/);
+});
+
+test('页面目录解析：优先使用当前 dir，历史快照缺少新目录时回落到 annotations.legacyDir', () => {
+  const sets = loadSets(`${ROOT}tools/baseline/sets.json`);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-pagedir-'));
+  try {
+    // 只有历史根目录 index.html（模拟迁移前提交 c49da14）
+    fs.writeFileSync(path.join(tmp, 'index.html'), '<!doctype html>');
+    assert.equal(resolvePageDir(tmp, sets, 'film', sets.pages.film), tmp);
+    // 迁移后存在 films/beiming-10s/index.html 时优先使用新目录
+    fs.mkdirSync(path.join(tmp, 'films/beiming-10s'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'films/beiming-10s/index.html'), '<!doctype html>');
+    assert.equal(resolvePageDir(tmp, sets, 'film', sets.pages.film), path.join(tmp, 'films/beiming-10s'));
+    // 未声明 legacyDir 且缺页面时返回 null
+    assert.equal(resolvePageDir(tmp, sets, 'fixture:pure', sets.pages['fixture:pure']), null);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
 test('帧编号与文件名：可读、可移植、不撞名', () => {

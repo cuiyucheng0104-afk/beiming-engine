@@ -16,7 +16,7 @@
 //              亮度映射到 0.85」那一档；子层大半像素是 0（背景、照不到的面），中位亮度是 0，被抬到单精度机器精度，终点退化到
 //              +24 档（color 层是 +5 档上下）。增益 2^24 之下 1e-7 的值就饱和，比的是暗部像素是不是恰好为 0。核心每个着色点每盏
 //              灯各采一次，Cycles 按灯光树挑一盏：两边期望相同，暗部一个是密集的微小值、一个是稀疏的亮点，这个差在画面看得见的
-//              任何曝光下都看不出来。门限（k、能量比、分位）一个都没有动
+//              任何曝光下都看不出来。门限（k、能量比、分位）一个都没有动；该判法变更（PR #356）与下述负对照倍率调整一并追溯登记在 beiming/verify/signoffs.json
 //     welch    只记不判（level5.recordOnly）：核心 16 个种子对参考包 16 个种子
 //   另判 color 的亮度（Rec.709）第 level5.percentiles 分位：核心 16 个种子的均值图对参考包收敛图，相对差 ≤ level5.percentileRel。
 //   每一套记核心 16 次渲染的墙钟秒数（含起进程、读场景包、建树），给对拍闸的轮次表。
@@ -49,8 +49,8 @@ export const PROFILES = ['physical', 'production'];
  *  出题脚本里留下的宽 0.01 不起作用。核心照宽 1 给，与不给像素滤波参数逐位相同 */
 export const REF_FILTER = ['--pixel-filter', 'box', '--filter-width', '1'];
 export const NEGATIVE_SEEDS = SEEDS.slice(0, 4);
-/** 分灯组的负对照：每盏灯的功率乘这个数 */
-export const LIGHT_NEGATIVE = 1.05;
+/** 分灯组的负对照：每盏灯的功率乘这个数（原 1.05 贴着能量比上限 1.05，4 种子随机抖动易擦边误报负对照失效；升至 1.10，floor-gate.json 中 level5.energy [0.95, 1.05] 门限不动） */
+export const LIGHT_NEGATIVE = 1.1;
 /** 每一套参考包都必须有的层：color 与八个光路通道（另要至少一个分灯组）；缺了记漏判，不由参考包自己说判哪几层 */
 export const REQUIRED = ['color', ...LIGHT_PATHS];
 
