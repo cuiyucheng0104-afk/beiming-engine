@@ -210,7 +210,7 @@ export function freshTarget(target, key, cwd = KERNEL) {
 }
 
 /** 带 OIDN 的构建档用的库：lib 目录（环境变量 BEIMING_OIDN_LIB；没设时从 Blender 找：BEIMING_BLENDER、macOS 的应用目录、PATH 里的
- *  blender，取它真实路径旁的库目录：macOS 是 Contents/Resources/lib，Linux 是可执行文件同级的 lib/）与 oidn-lock.json 里这个平台的一项 */
+ *  blender，取它真实路径旁的库目录：macOS 是 Contents/Resources/lib，Windows 是可执行文件同级的 blender.shared/，Linux 是可执行文件同级的 lib/）与 oidn-lock.json 里这个平台的一项 */
 export const OIDN_LOCK = path.join(HERE, 'oidn-lock.json');
 /**
  * 带 OIDN 的两档，按 cargo 特性名：oidn 链 Blender 5.2 自带的 OIDN 2.5（锁文件的顶层），oidn23 链 Blender 4.5 自带的 OIDN 2.3（锁文件的
@@ -235,34 +235,49 @@ function oidnBuild(build) {
 }
 const MAC_BLENDER = '/Applications/Blender.app/Contents/MacOS/Blender';
 
-/** Blender 的可执行文件：BEIMING_BLENDER 写了只认它，否则 macOS 的应用目录、PATH 里的 blender；找不到是 null */
-export function findBlender(env = process.env) {
-  const candidates = env.BEIMING_BLENDER ? [env.BEIMING_BLENDER] : [MAC_BLENDER, ...(env.PATH ?? '').split(path.delimiter).filter(Boolean).map(d => path.join(d, 'blender'))];
+/** Blender 的可执行文件：BEIMING_BLENDER 写了只认它，否则 macOS 的应用目录、PATH 里的 blender（Windows 查 blender.exe）；找不到是 null */
+export function findBlender(env = process.env, platform = process.platform) {
+  if (env.BEIMING_BLENDER) return fs.existsSync(env.BEIMING_BLENDER) ? env.BEIMING_BLENDER : null;
+  const isWin = platform === 'win32';
+  const binName = isWin ? 'blender.exe' : 'blender';
+  const pathVal = env.PATH ?? (isWin ? env.Path : undefined) ?? '';
+  const onPath = pathVal.split(isWin ? ';' : ':').filter(Boolean).map(d => path.join(d, binName));
+  const candidates = platform === 'darwin' ? [MAC_BLENDER, ...onPath] : onPath;
   return candidates.find(p => fs.existsSync(p)) ?? null;
 }
 
-function blenderLibDir(env = process.env) {
+export function blenderLibDir(env = process.env, platform = process.platform) {
   if (env.BEIMING_OIDN_LIB) return env.BEIMING_OIDN_LIB;
-  const bin = findBlender(env);
+  const bin = findBlender(env, platform);
   if (!bin) return null;
   const real = fs.realpathSync(bin);
-  return process.platform === 'darwin' ? path.join(path.dirname(real), '..', 'Resources', 'lib') : path.join(path.dirname(real), 'lib');
+  if (platform === 'darwin') return path.join(path.dirname(real), '..', 'Resources', 'lib');
+  if (platform === 'win32') return path.join(path.dirname(real), 'blender.shared');
+  return path.join(path.dirname(real), 'lib');
+}
+
+/** OIDN 与 TBB 动态库文件名匹配：win32 匹配无 lib 前缀的 *.dll，其余平台匹配 lib* */
+export function oidnFileFilter(platform = process.platform) {
+  const isWin = platform === 'win32' || String(platform).startsWith('win32-');
+  const pattern = isWin ? /^(OpenImageDenoise|tbb).*\.dll$/i : /^lib(OpenImageDenoise|tbb)/;
+  return file => pattern.test(file);
 }
 
 /**
- * 核对 OIDN 库：目录里全部 libOpenImageDenoise* 与 libtbb*（链接照它指向的内容）与锁文件这个平台的一项逐个比 sha256，多、少、
+ * 核对 OIDN 库：目录里全部 OIDN 与 TBB 动态库（POSIX 匹配 libOpenImageDenoise* 与 libtbb*，Windows 匹配 blender.shared/ 下无 lib 前缀的
+ * OpenImageDenoise*.dll 与 tbb*.dll，链接照它指向的内容）与锁文件这个平台的一项逐个比 sha256，多、少、
  * 对不上都抛 env 类的错（.missing，退出码 3）：缺库报 env.missing-tool；库都在、但有 sha256 对不上或多出锁文件里没有的库报
- * env.lib-mismatch（帧源接口契约 5.15：不得换一份库照常出帧）。返回 { dir, platform, entry }。构建前与运行带 OIDN 的程序前都要过这一道。
+ * env.lib-mismatch（帧源接口契约 5.15：不得换一份库照常出帧）。返回 { dir, platform, entry, build }。构建前与运行带 OIDN 的程序前都要过这一道。
  */
-export function verifyOidnLibs(env = process.env, build = 'oidn') {
+export function verifyOidnLibs(env = process.env, build = 'oidn', { platform = `${process.platform}-${process.arch}`, lockFile = OIDN_LOCK } = {}) {
   oidnBuild(build);
-  const platform = `${process.platform}-${process.arch}`;
-  const lock = JSON.parse(fs.readFileSync(OIDN_LOCK, 'utf8'));
+  const osPlatform = platform.split('-')[0];
+  const lock = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
   const entry = (build === 'oidn' ? lock : lock[build])?.platforms?.[platform];
   if (!entry) throw Object.assign(missing(`oidn-lock.json 里没有 ${platform} 这个平台的库（构建档 ${build}）`), { code: 'env.missing-tool' });
-  const dir = blenderLibDir(env);
-  if (!dir || !fs.existsSync(dir)) throw Object.assign(missing(`找不到 OIDN 的库目录（${dir ?? '没找到 Blender'}）：设 BEIMING_OIDN_LIB 指向 Blender 的 lib 目录，或 BEIMING_BLENDER 指向 Blender ${entry.blender}`), { code: 'env.missing-tool' });
-  const have = fs.readdirSync(dir).filter(f => /^lib(OpenImageDenoise|tbb)/.test(f)).sort();
+  const dir = blenderLibDir(env, osPlatform);
+  if (!dir || !fs.existsSync(dir)) throw Object.assign(missing(`找不到 OIDN 的库目录（${dir ?? '没找到 Blender'}）：设 BEIMING_OIDN_LIB 指向 Blender 的 ${osPlatform === 'win32' ? 'blender.shared' : 'lib'} 目录，或 BEIMING_BLENDER 指向 Blender ${entry.blender}`), { code: 'env.missing-tool' });
+  const have = fs.readdirSync(dir).filter(oidnFileFilter(osPlatform)).sort();
   const absent = Object.keys(entry.files).filter(f => !have.includes(f)).map(f => `缺 ${f}`);
   const problems = [
     ...absent,

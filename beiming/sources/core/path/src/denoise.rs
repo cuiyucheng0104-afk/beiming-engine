@@ -83,6 +83,7 @@ fn luminance(c: Vec3) -> f32 {
 pub enum OidnDevice {
     Cpu,
     Cuda,
+    Hip,
     Metal,
     /// 库自己挑（最快的一个）
     Default,
@@ -100,10 +101,13 @@ pub enum Prefilter {
 }
 
 impl OidnDevice {
+    pub const NAMES: &str = "cpu、cuda、hip、metal、default";
+
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "cpu" => Self::Cpu,
             "cuda" => Self::Cuda,
+            "hip" => Self::Hip,
             "metal" => Self::Metal,
             "default" => Self::Default,
             _ => return None,
@@ -180,6 +184,7 @@ mod api {
         match d {
             OidnDevice::Cpu => oidn::Device::cpu(),
             OidnDevice::Cuda => oidn::Device::cuda(),
+            OidnDevice::Hip => oidn::Device::hip(),
             OidnDevice::Metal => oidn::Device::metal(),
             OidnDevice::Default => oidn::Device::new(),
         }
@@ -196,7 +201,7 @@ mod api {
     }
 }
 
-/// crate 2.3.3 的安全接口：`Device::cpu()`、`new()` 直接返回设备（不查空句柄，所以建完先查一次错），`cuda()`、`metal()` 返回
+/// crate 2.3.3 的安全接口：`Device::cpu()`、`new()` 直接返回设备（不查空句柄，所以建完先查一次错），`cuda()`、`hip()`、`metal()` 返回
 /// `Option`；`create_buffer` 返回 `Option`，`read` 直接返回数据；`get_error` 的错是（错误码，库给的说明）
 #[cfg(feature = "oidn23")]
 mod api {
@@ -205,6 +210,7 @@ mod api {
         let dev = match d {
             OidnDevice::Cpu => Some(oidn::Device::cpu()),
             OidnDevice::Cuda => oidn::Device::cuda(),
+            OidnDevice::Hip => oidn::Device::hip(),
             OidnDevice::Metal => oidn::Device::metal(),
             OidnDevice::Default => Some(oidn::Device::new()),
         }
@@ -226,4 +232,22 @@ mod api {
 #[cfg(not(any(feature = "oidn", feature = "oidn23")))]
 pub fn oidn(_w: usize, _h: usize, _c: &[Vec3], _a: &[Vec3], _n: &[Vec3], _d: OidnDevice, _p: Prefilter) -> Result<Vec<Vec3>, String> {
     Err("这个程序没编进 OIDN（cargo 特性 oidn 或 oidn23）".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OidnDevice;
+
+    #[test]
+    fn oidn_device_parse_all_variants_and_rejects_invalid() {
+        assert_eq!(OidnDevice::parse("cpu"), Some(OidnDevice::Cpu));
+        assert_eq!(OidnDevice::parse("cuda"), Some(OidnDevice::Cuda));
+        assert_eq!(OidnDevice::parse("hip"), Some(OidnDevice::Hip));
+        assert_eq!(OidnDevice::parse("metal"), Some(OidnDevice::Metal));
+        assert_eq!(OidnDevice::parse("default"), Some(OidnDevice::Default));
+        for bad in ["", "HIP", "sycl", "gpu", "rocm"] {
+            assert_eq!(OidnDevice::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(OidnDevice::NAMES, "cpu、cuda、hip、metal、default");
+    }
 }

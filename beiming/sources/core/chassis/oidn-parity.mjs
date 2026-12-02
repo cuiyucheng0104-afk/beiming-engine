@@ -2,7 +2,7 @@
 // 北冥 · 核心编进的 OIDN 与 Blender（Cycles）自己的降噪对拍：Cycles 渲一帧，存带降噪特征层的多层 EXR（Noisy Image、
 // Denoising Albedo、Denoising Normal 与它自己降噪后的 Combined）；把带噪颜色与两个特征层喂给带 OIDN 的 core-render 的
 // `denoise` 子命令（render-pack 用的同一个 denoise::oidn()，同设备、质量 HIGH、同预过滤），和 Combined 逐像素比。
-//   node beiming/sources/core/chassis/oidn-parity.mjs [--device cpu|cuda|metal] [--prefilter accurate|fast|none] [--spp 16]
+//   node beiming/sources/core/chassis/oidn-parity.mjs [--device cpu|cuda|hip|metal] [--prefilter accurate|fast|none] [--spp 16]
 //       [--width 320 --height 240] [--exr 现成的.exr] [--bin core-render] [--rows cycles|exr] [--build oidn|oidn23] [--print]
 // 场景由下面的 SCENE 在 Blender 里现搭（不读任何文件），EXR 与场景不进仓库；记录写 oidn-parity/<平台>-<设备>-<预过滤>.json（--build oidn23
 // 写 <平台>-oidn23-<设备>-<预过滤>.json），随提交入库。
@@ -30,6 +30,7 @@ import { runMain, usage } from './passes-exr.mjs';
 
 export const RECORDS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'oidn-parity');
 export const TOLERANCE = THRESHOLDS.math.level6.denoise;
+export const DEVICES = ['cpu', 'cuda', 'hip', 'metal'];
 const sha256 = data => createHash('sha256').update(data).digest('hex');
 
 /** Blender 一侧：最小场景（地面、漫反射方块、带光泽的球、面光、弱环境光），Cycles 渲一帧存多层 EXR（32 位、不压缩） */
@@ -218,7 +219,7 @@ export function main(argv) {
  */
 export function runParity(o = {}) {
   const device = o.device ?? 'cpu', prefilter = o.prefilter ?? 'accurate', rows = o.rows ?? 'cycles', build = o.build ?? 'oidn';
-  if (!['cpu', 'cuda', 'metal'].includes(device) || !['accurate', 'fast', 'none'].includes(prefilter) || !['cycles', 'exr'].includes(rows) || !['oidn', 'oidn23'].includes(build)) throw usage('--device cpu|cuda|metal，--prefilter accurate|fast|none，--rows cycles|exr，--build oidn|oidn23');
+  if (!DEVICES.includes(device) || !['accurate', 'fast', 'none'].includes(prefilter) || !['cycles', 'exr'].includes(rows) || !['oidn', 'oidn23'].includes(build)) throw usage(`--device ${DEVICES.join('|')}，--prefilter accurate|fast|none，--rows cycles|exr，--build oidn|oidn23`);
   const [spp, width, height] = [['spp', 16], ['width', 320], ['height', 240]].map(([k, d]) => {
     const n = Number(o[k] ?? d);
     if (!Number.isInteger(n) || n <= 0) throw usage(`--${k} 要正整数`);
@@ -264,7 +265,7 @@ export function runParity(o = {}) {
     const record = {
       // 给了现成的 EXR 时 blender 记 null：它是哪个 Blender 渲的这里没有核对过，不拿锁文件的版本顶上
       format: 'core-oidn-parity/0.1', platform: lib.platform, build, blender, oidn: lib.entry.oidn,
-      oidnLibs: Object.fromEntries(Object.entries(lib.entry.files).filter(([f]) => f.startsWith('libOpenImageDenoise'))),
+      oidnLibs: Object.fromEntries(Object.entries(lib.entry.files).filter(([f]) => /^(?:lib)?OpenImageDenoise/.test(f))),
       kernel: built.key, device, prefilter, quality: 'high', rows, spp, width: w, height: h, exrSha256: sha256(bytes), sceneSha256: o.exr ? null : sha256(SCENE),
       tolerance: TOLERANCE, maxAbs: cmp.maxAbs, maxRel: cmp.maxRel, worst: cmp.worst, pass: cmp.pass, bitwiseEqual: cmp.maxAbs === 0,
       noisyVsCombined: { maxAbs: noisy.maxAbs, maxRel: noisy.maxRel }, denoiseMs: stats.denoise_ms,

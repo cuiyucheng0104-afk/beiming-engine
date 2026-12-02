@@ -1,13 +1,14 @@
 // 对拍脚本 oidn-parity.mjs 的纯逻辑：判据、行序翻转、读 Blender 多部件 EXR 时拒绝别的写法，与 OIDN 库的锁文件核对（两档）、OIDN 2.3 档的
 // 清单与 Cargo 锁。不要 Blender、不要显卡、不要真库。
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import process from 'node:process';
-import { CORE, OIDN_BUILDS, OIDN_LOCK, verifyOidnLibs } from './build.mjs';
-import { compare, flipRows, readBlenderExr, runParity } from './oidn-parity.mjs';
+import { CORE, OIDN_BUILDS, OIDN_LOCK, blenderLibDir, findBlender, oidnFileFilter, verifyOidnLibs } from './build.mjs';
+import { DEVICES, compare, flipRows, main as parityMain, readBlenderExr, runParity } from './oidn-parity.mjs';
 
 test('判据：暗处看绝对差 1e-3，亮处看相对差 1e-3；最大绝对差与相对差照实记', () => {
   assert.equal(compare(new Float32Array([0.5009, 0, 0]), new Float32Array([0.5, 0, 0]), 1).pass, true);
@@ -98,8 +99,9 @@ function lockCase(t, build) {
     const err = (() => { try { verifyOidnLibs({ BEIMING_OIDN_LIB: dir }, build); } catch (e) { return e; } })();
     assert.ok(err?.missing && err.code === 'env.lib-mismatch');
     assert.match(err.message, /sha256 对不上/);
-    fs.writeFileSync(path.join(dir, 'libOpenImageDenoise_device_extra.so'), 'x');
-    assert.throws(() => verifyOidnLibs({ BEIMING_OIDN_LIB: dir }, build), e => e.code === 'env.lib-mismatch' && /锁文件里没有 libOpenImageDenoise_device_extra\.so/.test(e.message));
+    const extra = process.platform === 'win32' ? 'OpenImageDenoise_device_extra.dll' : 'libOpenImageDenoise_device_extra.so';
+    fs.writeFileSync(path.join(dir, extra), 'x');
+    assert.throws(() => verifyOidnLibs({ BEIMING_OIDN_LIB: dir }, build), e => e.code === 'env.lib-mismatch' && new RegExp(`锁文件里没有 ${extra.replace(/\./g, '\\.')}`).test(e.message));
     fs.rmSync(path.join(dir, Object.keys(entry.files)[0]));
     assert.throws(() => verifyOidnLibs({ BEIMING_OIDN_LIB: dir }, build), e => e.missing && e.code === 'env.missing-tool' && new RegExp(`缺 ${Object.keys(entry.files)[0].replace(/\./g, '\\.')}`).test(e.message));
   } finally {
@@ -112,6 +114,108 @@ test('OIDN 库的锁文件（OIDN 2.5 档）：内容对不上、多一个报 en
 test('OIDN 库的锁文件（OIDN 2.3 档 oidn23）：同样的报码；没有的构建档直接拒绝', t => {
   assert.throws(() => verifyOidnLibs({}, 'oidn24'), /没有 oidn24 这个 OIDN 构建档/);
   lockCase(t, 'oidn23');
+});
+
+test('win32-x64 平台锁定与 blender.shared 校验：缺 DLL 报 env.missing-tool，哈希不符或多出报 env.lib-mismatch，9 文件匹配时通过', t => {
+  const lock = JSON.parse(fs.readFileSync(OIDN_LOCK, 'utf8'));
+  const entry = lock.platforms['win32-x64'];
+  assert.ok(entry, 'oidn-lock.json 应含 win32-x64 项');
+  assert.equal(entry.blender, '5.2.3');
+  assert.equal(entry.oidn, '2.5.0');
+  const names = Object.keys(entry.files);
+  assert.equal(names.length, 9);
+  assert.ok(names.includes('OpenImageDenoise_device_hip.dll'));
+  for (const [f, h] of Object.entries(entry.files)) {
+    assert.match(h, /^[0-9a-f]{64}$/, `${f} 的 sha256 格式不对`);
+  }
+
+  const winFilter = oidnFileFilter('win32');
+  const posixFilter = oidnFileFilter('linux');
+  assert.ok(names.every(winFilter));
+  assert.equal(winFilter('TBB12.DLL'), true);
+  assert.equal(winFilter('python311.dll'), false);
+  assert.equal(winFilter('libOpenImageDenoise.so'), false);
+  assert.equal(posixFilter('libOpenImageDenoise.so'), true);
+  assert.equal(posixFilter('OpenImageDenoise.dll'), false);
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-oidn-win32-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const blenderExe = path.join(root, 'blender.exe');
+  const sharedDir = path.join(root, 'blender.shared');
+  fs.writeFileSync(blenderExe, 'fake-blender');
+  fs.mkdirSync(sharedDir);
+
+  assert.equal(findBlender({ PATH: root }, 'win32'), blenderExe);
+  assert.equal(findBlender({ Path: root }, 'win32'), blenderExe);
+  assert.equal(findBlender({ BEIMING_BLENDER: blenderExe }, 'win32'), blenderExe);
+  assert.equal(blenderLibDir({ BEIMING_BLENDER: blenderExe }, 'win32'), fs.realpathSync(sharedDir));
+
+  // 无关 DLL 不参与校验，先写入 9 个模拟文件
+  fs.writeFileSync(path.join(sharedDir, 'python311.dll'), 'unrelated');
+  const mockHashes = {};
+  for (const f of names) {
+    const payload = Buffer.from(`mock:${f}`);
+    fs.writeFileSync(path.join(sharedDir, f), payload);
+    mockHashes[f] = createHash('sha256').update(payload).digest('hex');
+  }
+
+  // 对照真实 oidn-lock.json：9 文件内容不符 → env.lib-mismatch
+  assert.throws(
+    () => verifyOidnLibs({ BEIMING_BLENDER: blenderExe }, 'oidn', { platform: 'win32-x64' }),
+    e => e.missing && e.code === 'env.lib-mismatch' && /sha256 对不上/.test(e.message) && !e.message.includes('python311.dll'),
+  );
+
+  // 对照模拟锁文件：9 个 blender.shared 文件完全匹配 → 通过
+  const mockLockFile = path.join(root, 'oidn-lock-mock.json');
+  const mockLock = structuredClone(lock);
+  mockLock.platforms['win32-x64'].files = mockHashes;
+  fs.writeFileSync(mockLockFile, JSON.stringify(mockLock));
+
+  const ok = verifyOidnLibs({ BEIMING_BLENDER: blenderExe }, 'oidn', { platform: 'win32-x64', lockFile: mockLockFile });
+  assert.equal(ok.dir, fs.realpathSync(sharedDir));
+  assert.equal(ok.platform, 'win32-x64');
+  assert.equal(ok.build, 'oidn');
+  assert.equal(ok.entry.blender, '5.2.3');
+
+  // 多出未锁 DLL → env.lib-mismatch
+  const extraDll = path.join(sharedDir, 'OpenImageDenoise_device_extra.dll');
+  fs.writeFileSync(extraDll, 'extra');
+  assert.throws(
+    () => verifyOidnLibs({ BEIMING_BLENDER: blenderExe }, 'oidn', { platform: 'win32-x64', lockFile: mockLockFile }),
+    e => e.missing && e.code === 'env.lib-mismatch' && /锁文件里没有 OpenImageDenoise_device_extra\.dll/.test(e.message),
+  );
+  fs.rmSync(extraDll);
+
+  // 单文件哈希不符 → env.lib-mismatch
+  const hipDll = path.join(sharedDir, 'OpenImageDenoise_device_hip.dll');
+  fs.writeFileSync(hipDll, 'tampered');
+  assert.throws(
+    () => verifyOidnLibs({ BEIMING_BLENDER: blenderExe }, 'oidn', { platform: 'win32-x64', lockFile: mockLockFile }),
+    e => e.missing && e.code === 'env.lib-mismatch' && /OpenImageDenoise_device_hip\.dll 的 sha256 对不上/.test(e.message),
+  );
+
+  // 缺失 DLL → env.missing-tool
+  fs.rmSync(hipDll);
+  assert.throws(
+    () => verifyOidnLibs({ BEIMING_BLENDER: blenderExe }, 'oidn', { platform: 'win32-x64', lockFile: mockLockFile }),
+    e => e.missing && e.code === 'env.missing-tool' && /缺 OpenImageDenoise_device_hip\.dll/.test(e.message),
+  );
+});
+
+test('oidn-parity 参数解析接受 --device hip 并拒绝非法设备', () => {
+  assert.ok(DEVICES.includes('hip'));
+  assert.throws(() => runParity({ device: 'rocm' }), e => e.exit === 2 && /--device cpu\|cuda\|hip\|metal/.test(e.message));
+  assert.throws(() => parityMain(['--device', 'rocm']), e => e.exit === 2 && /--device cpu\|cuda\|hip\|metal/.test(e.message));
+  assert.throws(() => parityMain(['--device', 'hip', '--spp', '0']), e => e.exit === 2 && /--spp 要正整数/.test(e.message));
+
+  const prev = process.env.BEIMING_OIDN_LIB;
+  process.env.BEIMING_OIDN_LIB = path.join(os.tmpdir(), `beiming-oidn-absent-${process.pid}`);
+  try {
+    assert.throws(() => parityMain(['--device', 'hip']), e => e.exit === 3 && e.code === 'env.missing-tool');
+  } finally {
+    if (prev === undefined) delete process.env.BEIMING_OIDN_LIB;
+    else process.env.BEIMING_OIDN_LIB = prev;
+  }
 });
 
 test('OIDN 2.3 档的清单与 Cargo 锁：照 path/Cargo.toml 改出来的清单只换 oidn 的版本与特性名，Cargo-oidn23.lock 只差 oidn 一个包', () => {

@@ -13,7 +13,7 @@
 //!                         --upload N：从第 k 帧起 N 帧逐帧建场景并传上显卡，报每帧的分段秒数)
 //!   core-render render-pack <pack dir> -o out.png [--frame k] [--spp N] [--width W --height H] [--hdr out.raw]
 //!                         [--signals PREFIX] [--no-denoise] [--stats out.json] [--preset name] [--override JSON]
-//!                         [--denoise-device cpu|cuda|metal|default]
+//!                         [--denoise-device cpu|cuda|hip|metal|default]
 //!                         [--passes DIR] [--pixel-filter box|gaussian|blackman-harris] [--filter-width PX]
 //!                         [--clamp-direct X] [--clamp-indirect X] [--filter-glossy X] [--light-paths]
 //!                         [--shutter-angle DEG [--shutter-samples N]]
@@ -23,7 +23,7 @@
 //!                         像素滤波、夹取、滤光泽照 Cycles 的口径，见 CyclesFilm；上游的亮度夹取在这一路关掉；
 //!                         --shutter-angle：运动模糊的快门角（度，0 到 360，0 或不给就是不开），窗口从这一帧的起点打开，
 //!                         --shutter-samples：窗口里取几个时刻（不给就是每个颜色样本一个），见 Shutter)
-//!   core-render denoise --width W --height H --color c.f32 --albedo a.f32 --normal n.f32 -o out.f32 [--device cpu|cuda|metal|default]
+//!   core-render denoise --width W --height H --color c.f32 --albedo a.f32 --normal n.f32 -o out.f32 [--device cpu|cuda|hip|metal|default]
 //!                         [--prefilter accurate|fast|none]   # 北冥：现成的三张图走同一个 OIDN 降噪（编进了 oidn 或 oidn23 特性时），给对拍用
 //!   core-render fncheck-host <函数标识>   # 北冥：宿主一侧照 Cycles 移植的函数，给函数级比对外壳逐组算（stdin 进 f32，stdout 出 f32）
 //!   core-render serve [--presets DIR]      # JSON-lines jobs on stdin, keeps the GPU, its caches and game runtimes warm
@@ -495,7 +495,7 @@ impl PackOptions {
     /// OIDN 设备，以及是不是调用方指定的（指定时降噪失败就报错，见 Job::denoise_device）
     fn denoise_device(&self) -> Result<(denoise::OidnDevice, bool)> {
         let Some(v) = self.denoise_device.as_deref() else { return Ok((denoise::OidnDevice::Cpu, false)) };
-        Ok((denoise::OidnDevice::parse(v).ok_or_else(|| usage("--denoise-device", format!("{v:?} 不是 cpu、cuda、metal、default")))?, true))
+        Ok((denoise::OidnDevice::parse(v).ok_or_else(|| usage("--denoise-device", format!("{v:?} 不是 {}", denoise::OidnDevice::NAMES)))?, true))
     }
 
     /// 运动模糊：快门角（度）与窗口里取几个时刻；快门角是 0 或没给时 None。
@@ -782,7 +782,7 @@ fn denoise_files(flag: &dyn Fn(&str) -> Option<String>) -> Result<()> {
     let (w, h): (usize, usize) = (need("--width")?.parse()?, need("--height")?.parse()?);
     let device = flag("--device").unwrap_or_else(|| "cpu".into());
     let prefilter = flag("--prefilter").unwrap_or_else(|| "accurate".into());
-    let dev = denoise::OidnDevice::parse(&device).ok_or_else(|| anyhow!("--device 只认 cpu、cuda、metal、default"))?;
+    let dev = denoise::OidnDevice::parse(&device).ok_or_else(|| anyhow!("--device 只认 {}", denoise::OidnDevice::NAMES))?;
     let pre = denoise::Prefilter::parse(&prefilter).ok_or_else(|| anyhow!("--prefilter 只认 accurate、fast、none"))?;
     // （宽高是命令行给的任意数：相乘按溢出查，0 也不收）
     let want = w.checked_mul(h).and_then(|n| n.checked_mul(12)).filter(|n| *n > 0).ok_or_else(|| anyhow!("--width、--height 是 {w}×{h}：都要大于 0，三张图的字节数也不能超出寻址范围"))?;
