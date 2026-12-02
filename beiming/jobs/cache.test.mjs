@@ -2629,3 +2629,38 @@ test('A16-42 镜头这一版的核验记录：同版任一帧条目取得到，�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test('E3：均值低于原门限的异构接缝仍会因少数大差值失败', () => {
+  const before = new Uint8Array(10000);
+  const after = before.slice();
+  after.fill(65, 0, 69);
+  after[69] = 86;
+  const frames = [before, before, after, after].map((colorFloats, index) => ({ colorFloats, runId: index < 2 ? 'amd' : 'nvidia' }));
+  const opts = { determinism: 'tolerance' };
+  const { ok, spikes: [spike] } = jobs.checkCacheSeams(frames, opts);
+  assert.equal(ok, false);
+  assert.ok(Math.abs(spike.diff - 0.0018) < 0.00002);
+  assert.ok(spike.diff < spike.threshold);
+  assert.deepEqual({ frame: spike.frame, p999: spike.p999, ge15Ratio: spike.ge15Ratio, maxDelta: spike.maxDelta, kind: spike.kind },
+    { frame: 2, p999: 65, ge15Ratio: 0.007, maxDelta: 86, kind: 'tail' });
+  assert.equal(jobs.checkCacheSeams(frames, { ...opts, maxP999: 65, maxGe15Ratio: 0.007 }).ok, true);
+  assert.equal(jobs.checkCacheSeams(frames, { ...opts, maxP999: 64 }).ok, false);
+  assert.equal(jobs.checkCacheSeams(frames, { ...opts, maxGe15Ratio: 0.006 }).ok, false);
+
+  const moving = [before, after, before, after].map((colorFloats, index) => ({ colorFloats, fromCache: index < 2 }));
+  assert.equal(jobs.checkCacheSeams(moving, opts).ok, true, '交界差与非交界运动相同');
+});
+
+test('E4：p999 为 2 且无大差值的接缝通过默认门禁', () => {
+  const before = new Float32Array(10000);
+  const after = before.slice();
+  after.fill(2 / 255, 0, 70);
+  const frames = [before, before, after, after].map((colorFloats, index) => ({ colorFloats, fromCache: index < 2 }));
+  const opts = { determinism: 'tolerance' };
+  assert.deepEqual(jobs.checkCacheSeams(frames, opts), { ok: true, checked: true, spikes: [] });
+  assert.equal(jobs.checkCacheSeams(frames, { ...opts, maxP999: 2, maxGe15Ratio: 0 }).ok, true);
+  const { spikes: [spike] } = jobs.checkCacheSeams(frames, { ...opts, maxP999: 1 });
+  assert.equal(spike.p999, 2);
+  assert.equal(spike.ge15Ratio, 0);
+});
