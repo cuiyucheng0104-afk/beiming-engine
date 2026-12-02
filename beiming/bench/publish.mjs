@@ -14,6 +14,84 @@ export function hasPrivateMarker(value) {
   return scanQuestionLeaks(String(value)).some((leak) => leak.code !== 'local-path');
 }
 
+/** 严格仓库相对路径校验：禁止任意 `/` 开头（含 `/srv/` 等）、`..`、反斜杠、盘符、协议头、家目录与私有标记。 */
+export function isSafeRepoRelativePath(value) {
+  if (typeof value !== 'string' || !value || value.trim() !== value) return false;
+  const plain = value.normalize('NFKC').replace(/\p{Cf}/gu, '');
+  if (!plain || plain.startsWith('/') || plain.startsWith('\\') || plain.startsWith('~')) return false;
+  if (plain.includes('\\') || /^[a-z0-9+.-]+:/i.test(plain) || /^\/\//.test(plain)) return false;
+  if (/[\x00-\x1f\x7f]/.test(plain)) return false;
+  if (plain.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) return false;
+  if (hasLocalPath(plain) || hasPrivateMarker(plain)) return false;
+  return true;
+}
+
+const NIGHTLY_HASH_ENUM = new Set(['pass', 'fail', 'not-run']);
+const NIGHTLY_TOL_ENUM = new Set(['pass', 'fail', 'not-applicable', 'not-run']);
+const NIGHTLY_ALLOWED_KEYS = new Set([
+  'ok', 'date', 'recordedAt', 'reportPath', 'coverage', 'hashStatus', 'toleranceStatus',
+  'wallMs', 'budgetMaxWallSec', 'budgetUtilizationRatio', 'withinBudget',
+]);
+const NIGHTLY_COVERAGE_KEYS = new Set([
+  'totalWorks', 'coveredWorks', 'nextDayWorks', 'passedWorks', 'splitHalfActive', 'policyMode',
+]);
+
+/** 严格白名单清洗 nightlyRebuild 摘要（供看板与成片墙共用，不原样透传未校验字段或本机路径）。 */
+export function sanitizeNightlyRebuildDetail(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!Object.keys(raw).every((k) => NIGHTLY_ALLOWED_KEYS.has(k))) return null;
+  if (typeof raw.ok !== 'boolean') return null;
+  if (typeof raw.recordedAt !== 'string' || !raw.recordedAt || hasLocalPath(raw.recordedAt) || hasPrivateMarker(raw.recordedAt)) return null;
+  if (!isSafeRepoRelativePath(raw.reportPath)) return null;
+  if (!NIGHTLY_HASH_ENUM.has(raw.hashStatus) || !NIGHTLY_TOL_ENUM.has(raw.toleranceStatus)) return null;
+  if (typeof raw.wallMs !== 'number' || !Number.isFinite(raw.wallMs) || raw.wallMs < 0) return null;
+  if (typeof raw.budgetMaxWallSec !== 'number' || !Number.isFinite(raw.budgetMaxWallSec) || raw.budgetMaxWallSec <= 0) return null;
+  const expectedRatio = raw.wallMs / (raw.budgetMaxWallSec * 1000);
+  const budgetUtilizationRatio = raw.budgetUtilizationRatio === undefined ? Math.round(expectedRatio * 1e6) / 1e6 : raw.budgetUtilizationRatio;
+  if (typeof budgetUtilizationRatio !== 'number' || !Number.isFinite(budgetUtilizationRatio) || budgetUtilizationRatio < 0 || Math.abs(budgetUtilizationRatio - expectedRatio) > 1e-3) return null;
+  const expectedWithin = raw.wallMs <= raw.budgetMaxWallSec * 1000;
+  const withinBudget = raw.withinBudget === undefined ? expectedWithin : raw.withinBudget;
+  if (typeof withinBudget !== 'boolean' || withinBudget !== expectedWithin) return null;
+  const cov = raw.coverage;
+  if (!cov || typeof cov !== 'object' || Array.isArray(cov)) return null;
+  if (!Object.keys(cov).every((k) => NIGHTLY_COVERAGE_KEYS.has(k))) return null;
+  if (!Number.isSafeInteger(cov.totalWorks) || cov.totalWorks < 0) return null;
+  if (!Number.isSafeInteger(cov.passedWorks) || cov.passedWorks < 0) return null;
+  if (!Array.isArray(cov.coveredWorks) || !cov.coveredWorks.every((w) => typeof w === 'string' && w && !hasLocalPath(w) && !hasPrivateMarker(w))) return null;
+  const nextDayWorks = cov.nextDayWorks === undefined ? [] : cov.nextDayWorks;
+  if (!Array.isArray(nextDayWorks) || !nextDayWorks.every((w) => typeof w === 'string' && w && !hasLocalPath(w) && !hasPrivateMarker(w))) return null;
+  if (cov.passedWorks > cov.coveredWorks.length || cov.coveredWorks.length + nextDayWorks.length > cov.totalWorks) return null;
+  if (cov.coveredWorks.some((w) => nextDayWorks.includes(w))) return null;
+  const splitHalfActive = cov.splitHalfActive === undefined ? false : cov.splitHalfActive;
+  if (typeof splitHalfActive !== 'boolean') return null;
+  const policyMode = cov.policyMode === undefined ? 'alternate-half-nightly' : cov.policyMode;
+  if (typeof policyMode !== 'string' || !policyMode || hasLocalPath(policyMode) || hasPrivateMarker(policyMode)) return null;
+  if (raw.ok === true && (cov.totalWorks < 1 || cov.coveredWorks.length < 1 || cov.passedWorks < cov.coveredWorks.length || raw.hashStatus !== 'pass' || (raw.toleranceStatus !== 'pass' && raw.toleranceStatus !== 'not-applicable') || !withinBudget)) {
+    return null;
+  }
+  const out = {
+    ok: raw.ok,
+    ...(typeof raw.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.date) ? { date: raw.date } : {}),
+    recordedAt: raw.recordedAt,
+    reportPath: raw.reportPath,
+    coverage: {
+      totalWorks: cov.totalWorks,
+      coveredWorks: [...cov.coveredWorks],
+      nextDayWorks: [...nextDayWorks],
+      passedWorks: cov.passedWorks,
+      splitHalfActive,
+      policyMode,
+    },
+    hashStatus: raw.hashStatus,
+    toleranceStatus: raw.toleranceStatus,
+    wallMs: raw.wallMs,
+    budgetMaxWallSec: raw.budgetMaxWallSec,
+    budgetUtilizationRatio,
+    withinBudget,
+  };
+  return out;
+}
+
 export function hasDuplicateJsonKeys(raw) {
   const open = [];
   for (let i = 0; i < raw.length; i += 1) {

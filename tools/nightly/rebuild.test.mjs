@@ -572,13 +572,20 @@ test('rebuild-11 Linux Vulkan / RTX 5090 双重核验：同机 2 遍逐字节哈
   assert.equal(badCal.exitCode, 1);
   assert.equal(badCal.published.toleranceStatus, 'fail');
 
-  // 4. 实算参考帧模式（live-reference）：构造 16x16 参考图与当前图，验证超容差门必败、容差内必过
+  // 4. 实算参考帧模式（live-reference）：先核对参考图 Mac RGB8 SHA-256，再算 PSNR/SSIM/fracAbove5，防错放 5090 图自比满分
+  const { hashRgb8 } = await import(pathToFileURL(path.join(HERE, 'published.mjs')).href);
+  const { encodePNG } = await import(pathToFileURL(path.join(REPO, 'beiming', 'sources', 'legacy-page', 'baseline-png.mjs')).href);
   const makeSolidImg = (val) => {
     const rgb = Buffer.alloc(16 * 16 * 3, val);
     return { width: 16, height: 16, rgb };
   };
   const duIds = baselines.works.du.rtx5090Tolerance.frames.map((f) => f.id);
-  const refFramesOk = { du: Object.fromEntries(duIds.map((id) => [id, makeSolidImg(120)])) };
+  const macRefImg = makeSolidImg(120);
+  const macRefHash = hashRgb8(macRefImg);
+  const liveBaselines = structuredClone(baselines);
+  for (const fr of liveBaselines.works.du.frames) fr.hash = macRefHash;
+
+  const refFramesOk = { du: Object.fromEntries(duIds.map((id) => [id, macRefImg])) };
   const curFramesOk = { du: Object.fromEntries(duIds.map((id) => [id, makeSolidImg(120)])) };
   const curFramesBad = { du: Object.fromEntries(duIds.map((id) => [id, makeSolidImg(180)])) };
 
@@ -589,6 +596,7 @@ test('rebuild-11 Linux Vulkan / RTX 5090 双重核验：同机 2 遍逐字节哈
     date: '2026-12-02',
     backend: 'linux-vulkan-5090',
     works: ['du'],
+    baselines: liveBaselines,
     includePublished: true,
     referenceFrames: refFramesOk,
     renderLocked: makeSyntheticRenderer(),
@@ -605,6 +613,7 @@ test('rebuild-11 Linux Vulkan / RTX 5090 双重核验：同机 2 遍逐字节哈
     date: '2026-12-02',
     backend: 'linux-vulkan-5090',
     works: ['du'],
+    baselines: liveBaselines,
     includePublished: true,
     referenceFrames: refFramesOk,
     renderLocked: makeSyntheticRenderer(),
@@ -613,7 +622,132 @@ test('rebuild-11 Linux Vulkan / RTX 5090 双重核验：同机 2 遍逐字节哈
   assert.equal(liveFail.ok, false);
   assert.equal(liveFail.exitCode, 1);
   assert.equal(liveFail.published.works[0].toleranceGate.ok, false);
-  assert.ok(liveFail.published.works[0].toleranceGate.failedFrames.length === duIds.length);
+  assert.equal(liveFail.published.works[0].toleranceGate.failedFrames.length, duIds.length);
+
+  // 5. 负对照（阻断 #2）：--reference-dir 错放非 Mac 图（例如拿 5090 自己画面当参考图自比）与损坏 PNG 均必须结构化红灯
+  const fakeRefDir = makeTempDir(t);
+  fs.mkdirSync(path.join(fakeRefDir, 'du'), { recursive: true });
+  const fake5090SelfImg = makeSolidImg(180);
+  fs.writeFileSync(path.join(fakeRefDir, 'du', `${duIds[0]}.png`), encodePNG(fake5090SelfImg));
+  fs.writeFileSync(path.join(fakeRefDir, 'du', `${duIds[1]}.png`), Buffer.from('not-a-valid-png'));
+  // duIds[2] 故意缺失
+  const selfCompareFail = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'linux-vulkan-5090',
+    works: ['du'],
+    baselines: liveBaselines,
+    includePublished: true,
+    referenceDir: fakeRefDir,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: make5090Renderer({ rgbByWork: { du: Object.fromEntries(duIds.map((id) => [id, fake5090SelfImg])) } }),
+  });
+  assert.equal(selfCompareFail.ok, false);
+  assert.equal(selfCompareFail.exitCode, 1);
+  assert.equal(selfCompareFail.published.works[0].toleranceGate.ok, false);
+  assert.equal(selfCompareFail.published.works[0].toleranceGate.failedFrames.length, 3);
+  assert.match(selfCompareFail.published.works[0].toleranceGate.reasons.join(' '), /登记 Mac 基线/);
+  assert.match(selfCompareFail.published.works[0].toleranceGate.reasons.join(' '), /解码失败/);
+  assert.match(selfCompareFail.published.works[0].toleranceGate.reasons.join(' '), /缺少参考 PNG/);
+
+  // 6. 负对照（阻断 #1）：删作品、少录 5090 帧 + 空阈值、清空 5090 帧表、篡改极宽松阈值均必须红灯（禁止漏查/0 帧假绿）
+  const droppedWork = structuredClone(baselines);
+  delete droppedWork.works.chendu;
+  const droppedRes = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    baselines: droppedWork,
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: make5090Renderer(),
+  });
+  assert.equal(droppedRes.ok, false);
+  assert.equal(droppedRes.exitCode, 1);
+  assert.equal(droppedRes.error?.code, 'nightly.baseline-incomplete');
+
+  const partialFramesEmptyTh = structuredClone(baselines);
+  partialFramesEmptyTh.works.du.rtx5090Tolerance.frames = [partialFramesEmptyTh.works.du.rtx5090Tolerance.frames[0]];
+  partialFramesEmptyTh.works.du.rtx5090Tolerance.calibratedCrossBackend.thresholds = {};
+  const partialRes = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'linux-vulkan-5090',
+    works: ['du'],
+    baselines: partialFramesEmptyTh,
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: make5090Renderer(),
+  });
+  assert.equal(partialRes.ok, false);
+  assert.equal(partialRes.exitCode, 1);
+  assert.equal(partialRes.published.works[0].error?.code, 'nightly.invalid-5090-baseline');
+
+  const zeroFramesLive = structuredClone(liveBaselines);
+  zeroFramesLive.works.du.rtx5090Tolerance.frames = [];
+  const zeroRes = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'linux-vulkan-5090',
+    works: ['du'],
+    baselines: zeroFramesLive,
+    includePublished: true,
+    referenceFrames: refFramesOk,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: make5090Renderer({ rgbByWork: curFramesOk }),
+  });
+  assert.equal(zeroRes.ok, false);
+  assert.equal(zeroRes.exitCode, 1);
+
+  const looseTh = structuredClone(baselines);
+  looseTh.works.du.rtx5090Tolerance.calibratedCrossBackend.thresholds.psnrMin = 10;
+  const looseRes = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'linux-vulkan-5090',
+    works: ['du'],
+    baselines: looseTh,
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: make5090Renderer(),
+  });
+  assert.equal(looseRes.ok, false);
+  assert.equal(looseRes.exitCode, 1);
+
+  // 7. 负对照（建议 #3）：5090 同机 2 遍实际 renderer 发生变化时必须红灯
+  const swappedGpu = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'linux-vulkan-5090',
+    works: ['du'],
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: async ({ workBaseline, pass }) => {
+      const rtx = workBaseline.rtx5090Tolerance;
+      return {
+        hashes: Object.fromEntries(rtx.frames.map((f) => [f.id, f.hash])),
+        totalFramesRendered: rtx.frames.length,
+        env: pass === 1 ? { ...rtx.env } : { ...rtx.env, renderer: 'ANGLE (Google, Vulkan SwiftShader)' },
+      };
+    },
+  });
+  assert.equal(swappedGpu.ok, false);
+  assert.equal(swappedGpu.exitCode, 1);
+  assert.equal(swappedGpu.published.works[0].sameMachine2xOk, false);
+  assert.equal(swappedGpu.published.works[0].envCheck.ok, false);
+  assert.ok(swappedGpu.published.works[0].envCheck.actualPass2);
   assert.ok(t);
 });
 
@@ -695,7 +829,7 @@ test('rebuild-12 2 小时预算与 alternate-half-nightly 奇偶日确定性轮�
   assert.equal(overrun.ok, false);
   assert.equal(overrun.exitCode, 1);
   assert.equal(overrun.budget.withinBudget, false);
-  assert.ok(overrun.alerts.some((a) => a.code === 'nightly.budget-exceeded'));
+  assert.ok(overrun.alerts.some((a) => a.code === 'nightly.budget-exceeded' || a.code === 'nightly.budget-deadline-exceeded'));
 });
 
 test('rebuild-13 5 阶段串行流水线编排与阻断红灯告警：集成测试→小卷→终渲→作品重建→实验室状态汇总', async (t) => {
@@ -890,4 +1024,292 @@ test('rebuild-16 真实页面宿主已发布作品夜间重建：本机 Mac 环�
   assert.ok(fs.existsSync(path.join(boardDir, 'board.json')));
   const board = JSON.parse(fs.readFileSync(path.join(boardDir, 'board.json'), 'utf8'));
   assert.equal(board.fourIndicators.controllability.nightlyRebuild.ok, true);
+});
+
+test('rebuild-17 串行阶段硬门回归：禁外部覆盖 blocking、禁重复阶段 ID、完整模式拒缺项/跳过、旧入口标 legacy-probe、浏览器失败保留已完成阶段', async () => {
+  const okPublished = async ({ workBaseline }) => ({
+    hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+    totalFramesRendered: workBaseline.frames.length,
+    env: { ...workBaseline.env },
+  });
+
+  // 1. 外部 stageResults 企图把失败阶段改成 blocking: false -> 直接 exit 2 拒收
+  const overrideRes = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    works: ['du'],
+    includePublished: true,
+    stageResults: [
+      { id: 'integration-tests', ok: true, summary: 'ok' },
+      { id: 'mini-exam', ok: false, blocking: false, summary: '企图降级为非阻断' },
+    ],
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(overrideRes.ok, false);
+  assert.equal(overrideRes.exitCode, 2);
+  assert.equal(overrideRes.error?.code, 'usage.stage-blocking-override');
+
+  // 2. 重复阶段 ID（前 fail 后 pass） -> 直接 exit 2 拒收
+  const dupRes = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    works: ['du'],
+    includePublished: true,
+    stageResults: [
+      { id: 'integration-tests', ok: true },
+      { id: 'mini-exam', ok: false },
+      { id: 'mini-exam', ok: true },
+    ],
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(dupRes.ok, false);
+  assert.equal(dupRes.exitCode, 2);
+  assert.equal(dupRes.error?.code, 'usage.duplicate-stage-id');
+
+  // 3. 完整流水线模式下缺阶段或 skipped 阶段 -> 必红灯 exit 1
+  const missingStage = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    works: ['du'],
+    includePublished: true,
+    stageResults: [{ id: 'integration-tests', ok: true, summary: '通过' }],
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(missingStage.mode, 'full-pipeline');
+  assert.equal(missingStage.ok, false);
+  assert.equal(missingStage.exitCode, 1);
+  assert.ok(missingStage.pipeline.blockingFailedIds.includes('mini-exam'));
+
+  const skippedStage = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    works: ['du'],
+    includePublished: true,
+    stageResults: [
+      { id: 'integration-tests', ok: true },
+      { id: 'mini-exam', status: 'skipped', summary: '被跳过' },
+    ],
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(skippedStage.ok, false);
+  assert.equal(skippedStage.exitCode, 1);
+  assert.ok(skippedStage.pipeline.blockingFailedIds.includes('mini-exam'));
+
+  // 4. 非完整流水线入口明确标 mode: 'legacy-probe'
+  const legacyRun = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    works: ['du'],
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(legacyRun.ok, true);
+  assert.equal(legacyRun.mode, 'legacy-probe');
+
+  // 5. 建议 #2：浏览器启动失败退出 3 时保留已完成阶段的真实 pass 状态，仅标红出错阶段
+  const browserFailMid = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    works: ['du'],
+    includePublished: true,
+    runPipeline: true,
+    stageRunners: {
+      'integration-tests': async () => ({ ok: true, wallMs: 10, summary: '已通过' }),
+      'mini-exam': async () => ({ ok: true, wallMs: 10, summary: '已通过' }),
+    },
+    browserOk: true,
+    startSource: async () => {
+      throw new Error("browserType.launch: Executable doesn't exist");
+    },
+  });
+  assert.equal(browserFailMid.exitCode, 3);
+  const byId = Object.fromEntries(browserFailMid.pipeline.stages.map((s) => [s.id, s]));
+  assert.equal(byId['integration-tests'].status, 'pass');
+  assert.equal(byId['mini-exam'].status, 'pass');
+  assert.equal(byId['final-render'].status, 'error');
+});
+
+test('rebuild-18 真截止时间提前中止落盘红灯 + 次日调度读取上次实测超限自动切轮跑一半', async (t) => {
+  const outDir = makeTempDir(t);
+  const renderedWorks = [];
+  // 1. 设极短预算 0.08s，每部作品睡 50ms -> 在跑完第 1~2 部前触达 deadlineMs 立即中止并写出红灯报告
+  const aborted = await runNightlyRebuild({
+    outDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    maxWallSec: 0.08,
+    splitHalf: false,
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: async ({ workId, workBaseline }) => {
+      renderedWorks.push(workId);
+      await new Promise((r) => setTimeout(r, 55));
+      return {
+        hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+        totalFramesRendered: workBaseline.frames.length,
+        env: { ...workBaseline.env },
+      };
+    },
+  });
+  assert.equal(aborted.ok, false);
+  assert.equal(aborted.exitCode, 1);
+  assert.equal(aborted.budget.withinBudget, false);
+  assert.ok(renderedWorks.length < 3, `触达截止时间后应提前中止，实际跑了 ${renderedWorks.length} 部`);
+  assert.ok(fs.existsSync(path.join(outDir, 'report.json')));
+  assert.ok(fs.existsSync(path.join(outDir, 'report.md')));
+
+  // 2. 次日调度读取上次超限报告（--prev-report 或 outDir 既有 report.json），即使未传 --split-half 也自动切入 alternate-half-nightly
+  const prevOverrunFile = path.join(outDir, 'prev-overrun.json');
+  fs.writeFileSync(prevOverrunFile, JSON.stringify({
+    format: NIGHTLY_REBUILD_FORMAT,
+    ok: false,
+    wallMs: 7500_000,
+    budget: { maxWallSec: 7200, actualWallSec: 7500, withinBudget: false },
+  }, null, 2));
+
+  const nextDayWorks = [];
+  const nextDay = await runNightlyRebuild({
+    outDir: null,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-03',
+    prevReportFile: prevOverrunFile,
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: async ({ workId, workBaseline }) => {
+      nextDayWorks.push(workId);
+      return {
+        hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+        totalFramesRendered: workBaseline.frames.length,
+        env: { ...workBaseline.env },
+      };
+    },
+  });
+  assert.equal(nextDay.ok, true, JSON.stringify(nextDay.error));
+  assert.equal(nextDay.budget.splitHalfActive, true);
+  assert.equal(nextDay.budget.splitHalfReason, 'previous-run-over-budget');
+  assert.equal(nextDay.budget.previousActualWallSec, 7500);
+  assert.ok(nextDayWorks.length < 3 && nextDay.budget.nextDayWorks.length > 0);
+});
+
+test('rebuild-19 --board-out 无损合并同日完整看板并拒覆跨日完整看板 + 报告全量路径脱敏 + --out 保留空格', async (t) => {
+  const { buildBoard, renderBoardHtml } = await import(pathToFileURL(path.join(REPO, 'beiming', 'bench', 'board.mjs')).href);
+  const dir = makeTempDir(t);
+  const fullBoardDir = path.join(dir, 'full-board');
+  fs.mkdirSync(fullBoardDir, { recursive: true });
+
+  const fullBoard = buildBoard({
+    asOf: '2026-12-02',
+    questions: [{ id: '1-1', level: 1, title: '测试题', needs: [] }],
+    results: [{ format: 'bench-result/0.1', questionId: '1-1', level: 1, source: 'three', model: 'm', status: 'pass', score: 0.9 }],
+    cards: [{ id: 'c.test', category: 'time', livesIn: ['data'], status: 'verified', exams: ['1-1'] }],
+    history: [{ asOf: '2026-12-01', scoredCells: 1, overallMean: 0.8 }],
+  });
+  const origHistory = `${JSON.stringify(fullBoard.history, null, 2)}\n`;
+  fs.writeFileSync(path.join(fullBoardDir, 'board.json'), `${JSON.stringify(fullBoard, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(path.join(fullBoardDir, 'history.json'), origHistory, 'utf8');
+  fs.writeFileSync(path.join(fullBoardDir, 'index.html'), renderBoardHtml(fullBoard), 'utf8');
+
+  const okPublished = async ({ workBaseline }) => ({
+    hashes: Object.fromEntries(workBaseline.frames.map((f) => [f.id, f.hash])),
+    totalFramesRendered: workBaseline.frames.length,
+    env: { ...workBaseline.env },
+  });
+
+  // 1. 同日完整看板：无损原地合并，保留原有考题矩阵、卡与 history.json，同时写入 nightlyRebuild
+  const sameDay = await runNightlyRebuild({
+    outDir: path.join(dir, 'nightly-same'),
+    boardOutDir: fullBoardDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(sameDay.ok, true, JSON.stringify(sameDay.error));
+  assert.equal(sameDay.boardPublish.mode, 'in-place-merge');
+  const merged = JSON.parse(fs.readFileSync(path.join(fullBoardDir, 'board.json'), 'utf8'));
+  assert.equal(merged.matrix.rows.length, 1, '不得抹掉原看板考题矩阵');
+  assert.equal(merged.matrix.overallMean, 0.9, '不得抹掉原看板成绩');
+  assert.equal(merged.integrationProgress.cards.total, 1, '不得抹掉原看板卡数据');
+  assert.equal(merged.fourIndicators.controllability.nightlyRebuild.ok, true);
+  assert.equal(fs.readFileSync(path.join(fullBoardDir, 'history.json'), 'utf8'), origHistory, '同日合并不得覆写已有 history.json');
+
+  // 2. 跨日完整看板：明确拒绝覆盖并保持原看板完好
+  const beforeCrossBoard = fs.readFileSync(path.join(fullBoardDir, 'board.json'), 'utf8');
+  const crossDay = await runNightlyRebuild({
+    outDir: path.join(dir, 'nightly-cross'),
+    boardOutDir: fullBoardDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-03',
+    backend: 'mac-metal',
+    includePublished: true,
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(crossDay.ok, false);
+  assert.equal(crossDay.exitCode, 1);
+  assert.equal(crossDay.error?.code, 'nightly.board-overwrite-refused');
+  assert.equal(fs.readFileSync(path.join(fullBoardDir, 'board.json'), 'utf8'), beforeCrossBoard, '拒覆后原 board.json 必须原封不动');
+
+  // 3. 阻断 #7：上游阶段摘要中含 POSIX 绝对路径与 Windows 盘符路径，JSON 与 Markdown 报告必须全部脱敏
+  const redactDir = path.join(dir, 'nightly-redact');
+  const sampleSrvPath = ['', 'srv', 'runner', 'work', 'test.log'].join('/');
+  const sampleHomePath = ['', 'home', 'builder', 'a.txt'].join('/');
+  const sampleWinPath = ['C:', 'work', 'exam', 'case.json'].join('\\');
+  const redacted = await runNightlyRebuild({
+    outDir: redactDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-02',
+    backend: 'mac-metal',
+    includePublished: true,
+    stageResults: [
+      { id: 'integration-tests', ok: true, summary: `日志在 ${sampleSrvPath} 与 ${sampleHomePath}` },
+      { id: 'mini-exam', ok: false, summary: `失败于 ${sampleWinPath}` },
+    ],
+    renderLocked: makeSyntheticRenderer(),
+    renderPublishedWork: okPublished,
+  });
+  assert.equal(redacted.ok, false);
+  const rawReportJson = fs.readFileSync(path.join(redactDir, 'report.json'), 'utf8');
+  const rawReportMd = fs.readFileSync(path.join(redactDir, 'report.md'), 'utf8');
+  for (const leak of [sampleSrvPath, sampleHomePath, sampleWinPath, sampleWinPath.replace(/\\/g, '\\\\')]) {
+    assert.equal(rawReportJson.includes(leak), false, `report.json 不得泄露路径 ${leak}`);
+    assert.equal(rawReportMd.includes(leak), false, `report.md 不得泄露路径 ${leak}`);
+  }
+  assert.match(rawReportMd, /<路径已隐去>/);
+
+  // 4. 建议 #1：--out 保留首尾空格原字符串解析
+  const spaced = parseRebuildArgs(['--out', '  out-with-space  ']);
+  assert.equal(spaced.outDir, path.resolve('  out-with-space  '));
 });

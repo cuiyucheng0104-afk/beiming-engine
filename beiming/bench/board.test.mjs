@@ -1626,12 +1626,16 @@ test('可控与可复现栏接入每日夜间重建结果：纯函数、静态�
   assert.match(html, /夜间耗时与预算占比/);
   assert.match(html, /out\/nightly-rebuild\/report\.json/);
 
-  // 3. 篡改与自相矛盾门禁：ok=true 但哈希/容差/预算/覆盖未通过、本机路径、比率篡改、覆盖集重叠均拒收
+  // 3. 篡改与自相矛盾门禁：ok=true 但空覆盖/未跑/哈希/容差/预算/覆盖未通过、/srv 绝对路径、比率篡改、覆盖集重叠均拒收
   const badSamples = [
     { ...sampleNightly, ok: true, hashStatus: 'fail' },
+    { ...sampleNightly, ok: true, hashStatus: 'not-run' },
     { ...sampleNightly, ok: true, toleranceStatus: 'fail' },
+    { ...sampleNightly, ok: true, toleranceStatus: 'not-run' },
+    { ...sampleNightly, ok: true, coverage: { ...sampleNightly.coverage, coveredWorks: [], passedWorks: 0 }, hashStatus: 'not-run', toleranceStatus: 'not-run' },
     { ...sampleNightly, ok: true, coverage: { ...sampleNightly.coverage, passedWorks: 1 } },
     { ...sampleNightly, reportPath: '/private/var/out/report.json' },
+    { ...sampleNightly, reportPath: '/srv/ci/nightly/report.json' },
     { ...sampleNightly, reportPath: '../secret/report.json' },
     { ...sampleNightly, budgetUtilizationRatio: 0.9 },
     { ...sampleNightly, withinBudget: false },
@@ -1644,18 +1648,31 @@ test('可控与可复现栏接入每日夜间重建结果：纯函数、静态�
   tamperedSnapshot.fourIndicators.controllability.nightlyRebuild.hashStatus = 'fail';
   assert.throws(() => renderBoardHtml(tamperedSnapshot), isBadArgument);
 
-  // 4. CLI --nightly-report 支持 nightly-rebuild-report/0.1 与 board-controllability.json，且拒绝与 --extra.nightlyRebuild 冲突
+  // 4. CLI --nightly-report 支持 nightly-rebuild-report/0.1，核对顶层 ok/exitCode 与嵌入摘要一致，且拒绝与 --extra.nightlyRebuild 冲突
   const dir = mkdtempSync(join(tmpdir(), 'beiming-b9-nightly-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const reportJson = join(dir, 'nightly-report.json');
+  const mismatchReportJson = join(dir, 'nightly-mismatch.json');
   const extraJson = join(dir, 'extra.json');
   const outDir1 = join(dir, 'out-1');
   const outDir2 = join(dir, 'out-2');
+  const outDir3 = join(dir, 'out-3');
   writeFileSync(reportJson, JSON.stringify({
     format: 'nightly-rebuild-report/0.1',
     ok: true,
+    pass: true,
+    exitCode: 0,
     boardControllability: {
       rebuild: { exact: { passed: 3, total: 3 }, tolerance: { passed: 2, total: 2 }, nightlyLegacy: { passed: 2, total: 2 } },
+      nightlyRebuild: sampleNightly,
+    },
+  }, null, 2));
+  writeFileSync(mismatchReportJson, JSON.stringify({
+    format: 'nightly-rebuild-report/0.1',
+    ok: false,
+    pass: false,
+    exitCode: 1,
+    boardControllability: {
       nightlyRebuild: sampleNightly,
     },
   }, null, 2));
@@ -1670,6 +1687,9 @@ test('可控与可复现栏接入每日夜间重建结果：纯函数、静态�
 
   const conflictCli = run(['build', '--as-of', AS_OF, '--out-dir', outDir2, '--nightly-report', reportJson, '--extra', extraJson]);
   assert.equal(conflictCli.code, 2);
+
+  const mismatchCli = run(['build', '--as-of', AS_OF, '--out-dir', outDir3, '--nightly-report', mismatchReportJson]);
+  assert.equal(mismatchCli.code, 2, '顶层 ok=false 与嵌入 nightlyRebuild.ok=true 矛盾必须拒收');
 });
 
 

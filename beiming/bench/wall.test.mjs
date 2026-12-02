@@ -1348,3 +1348,55 @@ test('原话账本快照原子提交：任一目标为非普通文件时整组�
   });
 });
 
+test('成片墙可控栏恒显夜间重建总态（含仅超预算红灯），且按共享白名单拒收非公开路径与未校验字段', () => {
+  // 1. 逐片 3/3 (100%) 但整体超预算红灯 -> 必须显式展示「夜间重建 红灯（超预算）」且总值小于 1
+  const budgetRedBoard = {
+    fourIndicators: {
+      controllability: {
+        rebuild: {
+          exact: { passed: 4, total: 4, rate: 1 },
+          nightlyLegacy: { passed: 3, total: 3, rate: 1 },
+        },
+        nightlyRebuild: {
+          ok: false,
+          date: '2026-12-02',
+          recordedAt: '2026-12-02T03:00:00Z',
+          reportPath: 'out/nightly-rebuild/report.json',
+          coverage: {
+            totalWorks: 3,
+            coveredWorks: ['beiming-10s', 'chendu', 'du'],
+            nextDayWorks: [],
+            passedWorks: 3,
+            splitHalfActive: false,
+            policyMode: 'alternate-half-nightly',
+          },
+          hashStatus: 'pass',
+          toleranceStatus: 'not-applicable',
+          wallMs: 7500_000,
+          budgetMaxWallSec: 7200,
+          budgetUtilizationRatio: 1.041667,
+          withinBudget: false,
+        },
+      },
+    },
+  };
+  const wall = buildFilmWall({ date: '2026-12-02', films: [], scoreboard: budgetRedBoard });
+  assert.match(wall.fourIndicators.controllability.display, /夜间重建 红灯（超预算）/);
+  assert.ok(wall.fourIndicators.controllability.value < 1, '夜跑整体红灯时成片墙可控值不得显示 100%');
+
+  // 2. 拒收含 /srv 绝对路径或未知透传字段的 nightlyRebuild
+  for (const badNightly of [
+    { ...budgetRedBoard.fourIndicators.controllability.nightlyRebuild, reportPath: '/srv/runner/report.json' },
+    { ...budgetRedBoard.fourIndicators.controllability.nightlyRebuild, sneakyExtra: 'leak' },
+  ]) {
+    assert.throws(
+      () => buildFilmWall({
+        date: '2026-12-02',
+        films: [],
+        scoreboard: { fourIndicators: { controllability: { nightlyRebuild: badNightly } } },
+      }),
+      isBadArg,
+    );
+  }
+});
+

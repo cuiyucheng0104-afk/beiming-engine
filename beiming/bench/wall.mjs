@@ -14,7 +14,7 @@ import { isCalendarDate } from '../cards/status.mjs';
 import { isPlainObject, withFileLock } from '../jobs/ledger.mjs';
 import { checkExtra } from '../verify/predicates.mjs';
 import { escapeHtml } from './board.mjs';
-import { hasDuplicateJsonKeys, hasPrivateMarker, listRegularTargets, publishFilesAtomic } from './publish.mjs';
+import { hasDuplicateJsonKeys, hasPrivateMarker, listRegularTargets, publishFilesAtomic, sanitizeNightlyRebuildDetail } from './publish.mjs';
 import { scanQuestionLeaks } from './validate-question.mjs';
 
 export { hasDuplicateJsonKeys };
@@ -418,10 +418,18 @@ function normalizeIndicator(raw, kind) {
     const exact = isPlainObject(o.rebuild) ? extractTallyRate(o.rebuild.exact) : null;
     const tol = isPlainObject(o.rebuild) ? extractTallyRate(o.rebuild.tolerance) : null;
     const legacy = isPlainObject(o.rebuild) ? extractTallyRate(o.rebuild.nightlyLegacy) : null;
-    const nightly = isPlainObject(o.nightlyRebuild) && typeof o.nightlyRebuild.ok === 'boolean' ? o.nightlyRebuild : null;
+    let nightly = null;
+    if (o.nightlyRebuild !== undefined && o.nightlyRebuild !== null) {
+      nightly = sanitizeNightlyRebuildDetail(o.nightlyRebuild);
+      if (!nightly) bad('scoreboard.controllability.nightlyRebuild 结构非法、状态矛盾或含非公开路径');
+    }
+    const safeDetail = nightly !== null ? { ...o, nightlyRebuild: nightly } : o;
     const rates = [gate, loc, exact, tol, legacy].filter((r) => r !== null).map((r) => r.rate);
-    if (!rates.length && nightly === null) return { value: null, display: '暂无', detail: o };
-    const avg = rates.length ? rates.reduce((a, b) => a + b, 0) / rates.length : (nightly.ok ? 1 : 0);
+    if (nightly !== null && (!rates.length || nightly.ok === false)) {
+      rates.push(nightly.ok ? 1 : 0);
+    }
+    if (!rates.length) return { value: null, display: '暂无', detail: safeDetail };
+    const avg = rates.reduce((a, b) => a + b, 0) / rates.length;
     const parts = [];
     if (gate !== null) parts.push(`纯函数门 ${pct(gate.rate)}`);
     if (loc !== null) parts.push(`局部性 ${pct(loc.rate)}`);
@@ -434,8 +442,11 @@ function normalizeIndicator(raw, kind) {
       );
     }
     if (legacy !== null) parts.push(`旧作品夜间重建 ${pct(legacy.rate)}`);
-    else if (nightly !== null) parts.push(`夜间重建 ${nightly.ok ? '通过' : '红灯'}`);
-    return { value: avg, display: parts.join(' · '), detail: o };
+    if (nightly !== null) {
+      const nightlyBadge = nightly.ok ? '通过' : nightly.withinBudget === false ? '红灯（超预算）' : '红灯';
+      parts.push(`夜间重建 ${nightlyBadge}`);
+    }
+    return { value: avg, display: parts.join(' · '), detail: safeDetail };
   }
   return { value: null, display: '暂无', detail: null };
 }

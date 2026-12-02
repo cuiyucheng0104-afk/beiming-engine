@@ -16,6 +16,7 @@ import {
   hasLocalPath,
   hasPrivateMarker,
   inspectRawJsonLeaks,
+  isSafeRepoRelativePath,
   listRegularTargets,
   publishFilesAtomic,
 } from './publish.mjs';
@@ -572,8 +573,8 @@ function readNightlyRebuild(input, at = '/nightlyRebuild') {
   const recordedAt = text(n.recordedAt, `${at}/recordedAt`);
   resultTime(recordedAt, `${at}/recordedAt`);
   const reportPath = text(n.reportPath, `${at}/reportPath`);
-  if (hasLocalPath(reportPath) || /(?:^|\/)\.\.(?:\/|$)|\\/.test(reportPath)) {
-    bad(`${at}/reportPath 必须是公开安全的相对路径`);
+  if (!isSafeRepoRelativePath(reportPath)) {
+    bad(`${at}/reportPath 必须是公开安全的仓库相对路径`);
   }
   const cov = only(
     obj(n.coverage, `${at}/coverage`),
@@ -602,8 +603,18 @@ function readNightlyRebuild(input, at = '/nightlyRebuild') {
   const expectedWithin = wallMs <= budgetMaxWallSec * 1000;
   const withinBudget = n.withinBudget === undefined ? expectedWithin : (typeof n.withinBudget === 'boolean' ? n.withinBudget : bad(`${at}/withinBudget 必须是布尔值`));
   if (withinBudget !== expectedWithin) bad(`${at}/withinBudget 与耗时/预算上限不一致`, RangeError);
-  if (n.ok === true && (hashStatus === 'fail' || toleranceStatus === 'fail' || !withinBudget || passedWorks < coveredWorks.length)) {
-    bad(`${at}/ok 为 true 但哈希/容差/覆盖或预算状态未通过`, RangeError);
+  if (
+    n.ok === true
+    && (
+      totalWorks < 1
+      || coveredWorks.length < 1
+      || passedWorks < coveredWorks.length
+      || hashStatus !== 'pass'
+      || (toleranceStatus !== 'pass' && toleranceStatus !== 'not-applicable')
+      || !withinBudget
+    )
+  ) {
+    bad(`${at}/ok 为 true 但覆盖作品为空或哈希/容差/覆盖/预算状态未通过`, RangeError);
   }
   return {
     ok: n.ok,
@@ -1717,6 +1728,18 @@ function extractNightlyReportInput(data) {
   if (data.format === 'nightly-rebuild-report/0.1') {
     if (!isObj(data.boardControllability) || !isObj(data.boardControllability.nightlyRebuild)) {
       throw wrong('夜间重建报告缺少 boardControllability.nightlyRebuild 字段');
+    }
+    if (typeof data.ok !== 'boolean') {
+      throw wrong('夜间重建报告缺少布尔字段 ok');
+    }
+    if (data.pass !== undefined && data.pass !== data.ok) {
+      throw wrong('夜间重建报告顶层 pass 与 ok 不一致');
+    }
+    if (data.exitCode !== undefined && (data.exitCode === 0) !== data.ok) {
+      throw wrong('夜间重建报告顶层 exitCode 与 ok 不一致');
+    }
+    if (data.boardControllability.nightlyRebuild.ok !== data.ok) {
+      throw wrong('夜间重建报告顶层 ok 与 boardControllability.nightlyRebuild.ok 不一致');
     }
     return {
       nightlyRebuild: data.boardControllability.nightlyRebuild,
