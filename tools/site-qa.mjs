@@ -33,6 +33,7 @@ import zlib from 'node:zlib';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import { isMain, scanArgv, wantsLiteralHelp } from './lib/cli.mjs';
 import { resolvePython, pythonEnv } from './env/py.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -85,24 +86,34 @@ const USAGE = `用法：node tools/site-qa.mjs --dir <构建目录> --port <端�
   --chrome <路径>       指定 Chromium 可执行文件（默认 playwright-core 自带）`;
 
 function parseArgs(argv) {
+  if (wantsLiteralHelp(argv, { stopAtDelimiter: true })) {
+    console.log(USAGE);
+    process.exit(0);
+  }
   const o = { dir: 'out/site', port: 8110, out: 'out/qa/latest', only: null, server: 'python', build: false, previewsDir: null,
     chrome: process.env.BEIMING_CHROME || null };
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    const val = () => { const v = argv[++i]; if (v === undefined || v.startsWith('--')) throw new QAError(`${a} 需要一个值`); return v; };
-    switch (a) {
-      case '--dir': o.dir = val(); break;
-      case '--port': o.port = Number(val()); break;
-      case '--out': o.out = val(); break;
-      case '--only': o.only = val().split(',').map(s => s.trim()).filter(Boolean); break;
-      case '--server': o.server = val(); break;
-      case '--build': o.build = true; break;
-      case '--previews-dir': o.previewsDir = val(); break;
-      case '--chrome': o.chrome = val(); break;
-      case '-h': case '--help': console.log(USAGE); process.exit(0); break;
-      default: throw new QAError(`不认识的参数：${a}\n${USAGE}`);
-    }
-  }
+  const positionals = scanArgv(argv, {
+    isOption: arg => arg.startsWith('-'),
+    delimiterAsValue: false,
+    apply({ arg, flag, inline, value }) {
+      const val = () => value(() => new QAError(`${flag} 需要一个值`));
+      switch (flag) {
+        case '--dir': o.dir = val(); break;
+        case '--port': o.port = Number(val()); break;
+        case '--out': o.out = val(); break;
+        case '--only': o.only = val().split(',').map(s => s.trim()).filter(Boolean); break;
+        case '--server': o.server = val(); break;
+        case '--build':
+          if (inline !== undefined) throw new QAError(`不认识的参数：${arg}\n${USAGE}`);
+          o.build = true;
+          break;
+        case '--previews-dir': o.previewsDir = val(); break;
+        case '--chrome': o.chrome = val(); break;
+        default: throw new QAError(`不认识的参数：${arg}\n${USAGE}`);
+      }
+    },
+  });
+  if (positionals.length) throw new QAError(`不认识的参数：${positionals[0]}\n${USAGE}`);
   if (!Number.isInteger(o.port) || o.port < 1024 || o.port > 65535) throw new QAError('--port 要是 1024–65535 之间的整数');
   if (!['python', 'range'].includes(o.server)) throw new QAError('--server 只能是 python 或 range');
   for (const s of o.only || []) if (!SCENES.includes(s)) throw new QAError(`--only 里的「${s}」不是场景名（可选：${SCENES.join(' ')}）`);
@@ -1776,14 +1787,7 @@ async function main() {
   return gates.every(g => g.status === 'PASS') ? 0 : 1;
 }
 
-function isEntry() {
-  if (!process.argv[1]) return false;
-  const real = p => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
-  const a = real(process.argv[1]), b = real(fileURLToPath(import.meta.url));
-  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-
-if (isEntry()) {
+if (isMain(import.meta.url)) {
   main().then(code => { if (!INTERRUPTED) process.exit(code); }).catch(e => {
     if (INTERRUPTED) return;
     console.error(e instanceof QAError ? `出错：${e.message}` : e);

@@ -8,6 +8,7 @@ import { build } from 'vite';
 import { viteSingleFile } from 'vite-plugin-singlefile';
 
 import { CliError, defineCommand, isMain, runCli } from '../lib/cli.mjs';
+import { readFilmDocumentAsync } from '../lib/film-json.mjs';
 import { loadLock } from '../fonts/lock.mjs';
 import { checkExisting, plan, readFilm } from '../fonts/subset.mjs';
 
@@ -67,7 +68,7 @@ async function pack(root) {
     const json=async file=>JSON.parse(await fs.readFile(file,'utf8'));
     const manifest=await json(path.join(root,'fonts/fonts.json'));
     const styles=path.resolve('engine/style');
-    const film=await json(path.join(root,'film.json'));
+    const film=(await readFilmDocumentAsync(path.join(root,'film.json'))).value;
     const cfg=film.standalone??{};
     const embedded={film,manifest,styles:{},licenses:[]};
     const registry=await json(path.join(styles,'registry.json'));

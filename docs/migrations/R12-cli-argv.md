@@ -19,3 +19,15 @@ P3 的 [remote](../../tools/remote/cli.mjs) 在第一个 `--` 切分本地与远
 实际入口回归见 [`tests/cli/r12-argv.test.mjs`](../../tests/cli/r12-argv.test.mjs)，远端传输、取回与清理由 [`tests/env/remote.test.mjs`](../../tests/env/remote.test.mjs) 覆盖。
 
 macOS arm64 上，Node 24.13.1 与 25.6.0 分别在基线实现及改动后运行 `node --test tests/cli/r12-argv.test.mjs`，两边各通过 4 项（18 次真实命令调用及 1 项错误类型断言）。Linux 与 Windows 的实机结果由各平台的 CI 验证。
+
+## 单一底座收口记录（`film.json` 读取器与 CLI 底座各为 1）
+
+在以上参数解析兼容矩阵的基础上，全仓工具侧进一步完成两项底座收口，并通过 [`tests/cli/single-base-guard.test.mjs`](../../tests/cli/single-base-guard.test.mjs) 做静态与单元测试锁死：
+
+1. **`film.json` 原始读取器计数 = 1（[`tools/lib/film-json.mjs`](../../tools/lib/film-json.mjs)）**
+   - 新增容错读取辅助 `tryParseFilmDocument`、`tryReadFilmDocument`、`tryReadFilmDocumentAsync`（保留 BOM 剥离开关与 `null` JSON 区分能力，不改变各入口既有报错码与退出码）。
+   - 收口其余 16 处散读点：`engine/native/bridge/export.mjs`、`engine/pathtrace/bundle.mjs`、`engine/assets/manifest.js`、`engine/production/cli.js`、`engine/render/lib/preview.mjs`、`tools/compliance/lib/scan.mjs`、`tools/dstack-render.mjs`、`tools/eval/lib/{materials,observe,rundir}.mjs`、`tools/film/lib/pathtrace-steps.mjs`（含 `film.effective.json`）、`tools/lookdev/sweep.mjs`、`tools/nightly/rebuild.mjs`、`tools/offscreen/farm.mjs`、`tools/standalone/build.mjs`、`tools/repo-check/rules/qa/index.mjs`。
+2. **工具侧 CLI 底座计数 = 1（[`tools/lib/cli.mjs`](../../tools/lib/cli.mjs)）**
+   - 在 `tools/lib/cli.mjs` 内集中封装 `parseNodeArgs`（唯一 `node:util` `parseArgs` 入口）、`hasFlagBeforeDelimiter` 与跨平台（含 Windows 大小写不敏感与目录联接）`isMain`。
+   - `tools/compliance/lib/cli.mjs`、`tools/env/lib/cli.mjs`、`tools/rtx/capture-bench.mjs` 全部改为经 `tools/lib/cli.mjs` 调用 `parseNodeArgs`、`commandEnvelope`、`EXIT` 与 `isMain`；`tools/site-qa.mjs`、`tools/nightly/rebuild.mjs`、`tools/repo-check/rules/qa/index.mjs` 改为经 `scanArgv`、`wantsLiteralHelp`、`commandEnvelope`、`isMain` 解析与输出；`tools/run-tests.mjs`、`tools/qa/cli.mjs`、`tools/eval/{lib/cli,gates,run,score}.mjs` 同步去除重复的 `isMain` 与前置标志扫描逻辑。
+   - 所有命令的 CLI 标志、退出码、JSON 信封格式与 stdout/stderr 行为维持 100% 兼容。

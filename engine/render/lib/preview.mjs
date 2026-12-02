@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveRequest } from './server.mjs';
+import { tryReadFilmDocument } from '../../../tools/lib/film-json.mjs';
 
 export const PREVIEW_SCRIPT_SRC = '/engine/render/lib/preview-client.mjs';
 export const PREVIEW_SCRIPT_TAG = `<script type="module" src="${PREVIEW_SCRIPT_SRC}"></script>`;
@@ -191,7 +192,7 @@ export function scanFilmState({ root, repoRoot, filmDir, relDir, allowed = [root
   const mirrorFilmFile = path.join(filmDir, 'films', 'beiming-10s', 'film.json');
   const hasOwnFilm = isFile(ownFilmFile);
   const filmFile = hasOwnFilm ? ownFilmFile : (isSampleRoot && isFile(mirrorFilmFile) ? mirrorFilmFile : null);
-  const rawFilm = filmFile ? readJsonSafe(filmFile) : null;
+  const rawFilm = filmFile ? (tryReadFilmDocument(filmFile, { stripBom: true })?.value ?? null) : null;
 
   const fps = posNum(rawFilm?.output?.fps) ?? posNum(rawFilm?.fps) ?? null;
   const frames = posInt(rawFilm?.output?.frameCount) ?? (posNum(rawFilm?.dur) && fps ? Math.round(rawFilm.dur * fps) : null);

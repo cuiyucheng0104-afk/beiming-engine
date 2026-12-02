@@ -16,13 +16,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { parseArgs } from 'node:util';
+import { parseNodeArgs } from '../lib/cli.mjs';
 import { openFilm, renderFrame, closeServer } from '../../engine/render/page.mjs';
 import { COLOR, x264Args, TAGS, FFMPEG } from '../../engine/render/lib/ffmpeg.mjs';
 
 const require = createRequire(import.meta.url);
 const { wsServer: WSS } = require(path.join(path.dirname(require.resolve('playwright-core/package.json')), 'lib/utilsBundle.js'));
-const { values: opt, positionals } = parseArgs({ allowPositionals: true, options: {
+const { values: opt, positionals } = parseNodeArgs(process.argv.slice(2), { allowPositionals: true, options: {
   out: { type: 'string', default: 'out/capture-bench' }, frames: { type: 'string', default: '240' }, reps: { type: 'string', default: '2' },
   lanes: { type: 'string', default: '1,4' }, single: { type: 'string' }, multi: { type: 'string', default: 'png,jpeg,rgba-ws,nv12-ws,nv12-ws-nvenc' },
 } });

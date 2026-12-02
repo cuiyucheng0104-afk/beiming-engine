@@ -13,6 +13,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { commandEnvelope, isMain, scanArgv, wantsLiteralHelp } from '../../../lib/cli.mjs';
+import { readFilmDocument } from '../../../lib/film-json.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = path.resolve(HERE, '../../../..');
@@ -88,12 +90,12 @@ export const rules = [
       const fd = path.join(root, 'films');
       if (fs.existsSync(fd)) for (const n of fs.readdirSync(fd)) {
         const f = path.join(fd, n, 'film.json');
-        if (fs.existsSync(f)) files.push({ f, pick: d => (d?.qa?.waivers) || [] });
+        if (fs.existsSync(f)) files.push({ f, read: p => readFilmDocument(p).value, pick: d => (d?.qa?.waivers) || [] });
       }
       let active = 0, proposed = 0;
-      for (const { f, pick } of files) {
+      for (const { f, read, pick } of files) {
         let list;
-        try { list = pick(readJson(f)); } catch (e) { out.push(E(`${rel(root, f)} 不是合法 JSON：${e.message}`, { file: rel(root, f) })); continue; }
+        try { list = pick((read ?? readJson)(f)); } catch (e) { out.push(E(`${rel(root, f)} 不是合法 JSON：${e.message}`, { file: rel(root, f) })); continue; }
         if (!Array.isArray(list)) { out.push(E(`${rel(root, f)} 的豁免要是数组`, { file: rel(root, f) })); continue; }
         for (const w of list) {
           if (w && w.status === 'proposed') { proposed++; continue; }
@@ -180,20 +182,29 @@ export async function runAll({ root = DEFAULT_ROOT } = {}) {
   return res;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   const args = process.argv.slice(2);
-  const bad = args.filter(a => !['--json', '--help', '-h'].includes(a));
-  if (args.includes('--help') || args.includes('-h')) {
+  if (wantsLiteralHelp(args)) {
     process.stdout.write('用法：node tools/repo-check/rules/qa/index.mjs [--json]\n只读检查 QA 域的仓库规范：' + rules.map(r => r.id).join('、') + '。有 error 时退出码 4。\n');
     process.exit(0);
   }
+  const bad = [];
+  let wantJson = false;
+  const positionals = scanArgv(args, {
+    isOption: arg => arg.startsWith('-'),
+    apply({ arg, flag, inline }) {
+      if (flag === '--json' && inline === undefined) { wantJson = true; return; }
+      bad.push(arg);
+    },
+  });
+  bad.push(...positionals);
   if (bad.length) { process.stderr.write(`未知参数 ${bad.join(' ')}\n下一步：node tools/repo-check/rules/qa/index.mjs --help\n`); process.exit(2); }
   const res = await runAll();
   const ok = res.every(r => r.ok);
   const code = ok ? 0 : 4;
-  if (args.includes('--json')) {
+  if (wantJson) {
     const errs = res.flatMap(r => r.findings.filter(f => f.level === 'error'));
-    process.stdout.write(JSON.stringify({ ok, exitCode: code, command: 'repo-check qa', error: ok ? null : { code: 'repo-check.qa', message: errs[0].message, hint: errs[0].hint ?? null }, outputs: [], runJson: null, warnings: res.flatMap(r => r.findings.filter(f => f.level === 'warn').map(f => f.message)), result: res }) + '\n');
+    process.stdout.write(JSON.stringify(commandEnvelope({ ok, exitCode: code, command: 'repo-check qa', error: ok ? null : { code: 'repo-check.qa', message: errs[0].message, hint: errs[0].hint ?? null }, outputs: [], runJson: null, warnings: res.flatMap(r => r.findings.filter(f => f.level === 'warn').map(f => f.message)), result: res })) + '\n');
   } else {
     for (const r of res) {
       process.stdout.write(`${r.ok ? '✔' : '✘'} ${r.id.padEnd(22)} ${r.title}\n`);
