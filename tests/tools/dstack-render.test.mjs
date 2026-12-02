@@ -252,7 +252,9 @@ test('字符串门禁超时会终止后代进程', async t => {
   await assertGuardDescendantTerminated(sb, readDescendantPid(sb, r));
 });
 
-test('数组门禁父进程先退出时仍会按期限返回超时', async t => {
+test('数组门禁父进程先退出时仍会按期限返回超时', {
+  skip: IS_WIN ? 'Windows 下 Node 子进程退出后 stdout/stderr 管道不会由孙进程继续保活，该场景为 POSIX 进程组/管道继承语义' : false,
+}, async t => {
   const sb = makeSandbox(t, {
     host: 'mock-gpu', server: 'mock-control', guardTimeoutMs: 2500,
     guards: { 'mock-gpu': [process.execPath, 'parent.cjs'] },
@@ -269,13 +271,5 @@ test('数组门禁父进程先退出时仍会按期限返回超时', async t => 
 
   const r = runDstack(sb, ['films/demo', '--json']);
   assertGuardTimeout(sb, r);
-  const descendantPid = readDescendantPid(sb, r);
-  if (IS_WIN) {
-    t.after(() => {
-      try { process.kill(descendantPid, 'SIGKILL'); } catch (error) {
-        if (error.code !== 'ESRCH') throw error;
-      }
-    });
-  }
-  if (!IS_WIN) await assertGuardDescendantTerminated(sb, descendantPid);
+  await assertGuardDescendantTerminated(sb, readDescendantPid(sb, r));
 });
