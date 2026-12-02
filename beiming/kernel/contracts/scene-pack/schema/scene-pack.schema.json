@@ -63,8 +63,25 @@
           "graph": { "$ref": "#/$defs/graph" }
         },
         "not": { "description": "节点图与图案节点不得同时出现。", "required": ["pattern", "graph"] },
-        "if": { "properties": { "closure": { "const": "surface" } } },
-        "then": { "properties": { "params": { "required": ["baseColor", "metallic", "roughness"] } } }
+        "allOf": [
+          {
+            "if": { "properties": { "closure": { "const": "surface" } } },
+            "then": { "properties": { "params": { "required": ["baseColor", "metallic", "roughness"] } } }
+          },
+          {
+            "description": "启用各向异性（params.anisotropic > 0 或 graph.outputs 含 anisotropic）时，必须通过 graph.outputs.tangent 提供切线。",
+            "if": {
+              "anyOf": [
+                { "required": ["params"], "properties": { "params": { "required": ["anisotropic"], "properties": { "anisotropic": { "exclusiveMinimum": 0 } } } } },
+                { "required": ["graph"], "properties": { "graph": { "required": ["outputs"], "properties": { "outputs": { "required": ["anisotropic"] } } } } }
+              ]
+            },
+            "then": {
+              "required": ["graph"],
+              "properties": { "graph": { "properties": { "outputs": { "required": ["tangent"] } } } }
+            }
+          }
+        ]
       }
     },
     "lights": {
@@ -192,6 +209,18 @@
         "anisotropicRotation": { "type": "number", "minimum": 0, "maximum": 1 }
       }
     },
+    "mixParams": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "baseColor": { "$ref": "#/$defs/unitRgb" },
+        "metallic": { "type": "number", "minimum": 0, "maximum": 1 },
+        "roughness": { "type": "number", "minimum": 0, "maximum": 1 },
+        "emissionColor": { "$ref": "#/$defs/rgb" },
+        "emissionStrength": { "type": "number", "minimum": 0 }
+      }
+    },
     "table": {
       "type": "object",
       "required": ["file", "shape", "fields"],
@@ -293,7 +322,7 @@
             "properties": {
               "node": true,
               "by": { "$ref": "#/$defs/valueName" },
-              "set": { "$ref": "#/$defs/params", "minProperties": 1 }
+              "set": { "$ref": "#/$defs/mixParams" }
             }
           }
         }

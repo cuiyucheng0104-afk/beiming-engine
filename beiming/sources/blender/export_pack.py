@@ -196,6 +196,9 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
     if any(s.is_linked for s in output.inputs if s.name != 'Surface'):
         raise ValueError(f'{material.name} 有表面以外的输出连线')
     shader = surface[0]
+    dist = getattr(shader, 'distribution', 'MULTI_GGX')
+    if dist != 'MULTI_GGX':
+        raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 distribution={dist} 核心不支持，仅支持 MULTI_GGX')
     unexported = {}
     aniso_sock = shader.inputs['Anisotropic']
     aniso_maybe_on = aniso_sock.is_linked or constant_value(aniso_sock) >= NODE_GRAPH.ANISOTROPIC_CUTOFF
@@ -256,8 +259,8 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
     for values in (params, mix):
         for key, value in values.items():
             if key == 'specularIorLevel':
-                if not math.isfinite(value) or value < 0:
-                    raise ValueError(f'{material.name} 的高光等级必须是大于等于 0 的有限数')
+                if not math.isfinite(value) or value < 0 or not math.isfinite(float(np.float32(value))):
+                    raise ValueError(f'{material.name} 的高光等级必须是单精度范围内的非负有限数')
             elif any(not 0 <= x <= 1 for x in (value if isinstance(value, list) else [value])):
                 raise ValueError(f'{material.name} 的材质参数超出 [0, 1]')
     # 场景包契约 3.5：自发光 = emissionColor × emissionStrength；取缺省值（强度 0、颜色 [1, 1, 1]）的不写。
@@ -615,6 +618,13 @@ def static_geometry(scene, dg, entities, repaired):
     return meshes, rows, owners, materials, stats
 
 
+def collect_texspaces(rows, dg):
+    texspaces = {}
+    for obj, _scale, _mesh, name, _entity in rows:
+        texspaces.setdefault(name, []).append(mesh_texspace(obj, obj.evaluated_get(dg)))
+    return {name: tuple(dict.fromkeys(vals)) for name, vals in texspaces.items()}
+
+
 def collect(scene, entities, job, pose):
     frames = job['frames']
     repaired = dict(face=0, fallbackZ=0)
@@ -623,11 +633,10 @@ def collect(scene, entities, job, pose):
         meshes, rows, owners, materials, stats = static_geometry(scene, dg, entities, repaired)
         defaults = principled_defaults()
         # 每个材质落在哪些预乘进顶点的缩放与网格纹理空间上：物体坐标与切线生成坐标的补偿要用（node_graph 的 build_graph）
-        scales, texspaces = {}, {}
+        scales = {}
         for obj, scale, _mesh, name, _entity in rows:
             scales.setdefault(name, set()).add(scale)
-            texspaces.setdefault(name, []).append(mesh_texspace(obj, obj.evaluated_get(dg)))
-        texspaces = {name: tuple(dict.fromkeys(vals)) for name, vals in texspaces.items()}
+        texspaces = collect_texspaces(rows, dg)
         entries, unexported = [], {}
         for name, material in sorted(materials.items()):
             if material is None:
@@ -643,7 +652,7 @@ def collect(scene, entities, job, pose):
         world = world_entry(scene)
         guarded = {obj: geometry_signature(obj.evaluated_get(dg).data) for obj in (scene.objects[n] for n in owners)
                    if len(frames) > 1 and (obj.modifiers or obj.data.shape_keys or obj.data.animation_data)}
-        material_state = {(m, tuple(sorted(scales[e['name']])), texspaces[e['name']]): (e, unexported.get(e['name'], {}))
+        material_state = {(e['name'], m, tuple(sorted(scales[e['name']]))): (e, unexported.get(e['name'], {}))
                           for e in entries if (m := materials[e['name']]) is not None}
 
     signs = {}
@@ -658,7 +667,8 @@ def collect(scene, entities, job, pose):
                     raise ValueError(f'第 {frame} 帧可见网格集合变化，静态实例表无法表示')
                 if any(geometry_signature(o.evaluated_get(dg).data) != signature for o, signature in guarded.items()):
                     raise ValueError(f'第 {frame} 帧出现动态网格，静态 GLB 无法表示')
-                if any(material_entry(m.evaluated_get(dg), defaults, s, ts) != value for (m, s, ts), value in material_state.items()):
+                frame_texspaces = collect_texspaces(rows, dg)
+                if any(material_entry(m.evaluated_get(dg), defaults, s, frame_texspaces[name]) != value for (name, m, s), value in material_state.items()):
                     raise ValueError(f'第 {frame} 帧材质变化，静态材质表无法表示')
                 if world_entry(scene) != world or {o for o in scene.objects if o.type == 'LIGHT' and not o.hide_render} != set(lights):
                     raise ValueError(f'第 {frame} 帧世界或可见灯集合变化')

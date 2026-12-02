@@ -164,5 +164,5 @@ node beiming/sources/blender/kit.mjs <清单.json>… [--json] [--tol <米>]
 | `Thin Film Thickness`（不大于单精度 0.1 纳米即关闭） | `Thin Film IOR` | 厚度不超过 `THINFILM_THICKNESS_CUTOFF`（0.1）时薄膜折射率取 0，`kernel/closure/bsdf_microfacet.h` 里的薄膜项也全部跳过；厚度本身在这个范围内（含负值）同样不影响画面，不报 |
 
 其余被忽略输入（`IOR`、`Alpha`、`Diffuse Roughness`、`Specular Tint`，以及上表里的各个不支持权重本身）在默认材质上就参与着色，没有控制它们的权重，改值或连线照常报。旧版本 Blender 存下、带着历史默认值的材质（例如 4.5 的节点保留 `Subsurface Scale = 0.05`，5.2.3 新节点默认 0.005）在次表面权重为零时因此不报。
-- **停用插口与节点枚举选项**：Blender 里 `enabled == False` 的插口（例如 `Weight`、以及默认 `subsurface_method = RANDOM_WALK` 下的 `Subsurface IOR`）在 Cycles 同步时本就不参与着色，导出器同样跳过；若切换到 `RANDOM_WALK_SKIN` 使 `Subsurface IOR` 启用，在次表面权重不为零（或连了线）时改值或连线照常报错。节点上的 `distribution`（`MULTI_GGX` / `GGX`）与 `subsurface_method` 不是输入插口，场景包不传输这两项。
+- **停用插口与节点枚举选项**：Blender 里 `enabled == False` 的插口（例如 `Weight`、以及默认 `subsurface_method = RANDOM_WALK` 下的 `Subsurface IOR`）在 Cycles 同步时本就不参与着色，导出器同样跳过；若切换到 `RANDOM_WALK_SKIN` 使 `Subsurface IOR` 启用，在次表面权重不为零（或连了线）时改值或连线照常报错。核心场景包固定开启多重散射能量补偿（`MULTI_GGX`），Principled BSDF 的 `distribution` 若改离默认 `MULTI_GGX`（如单次散射 `GGX`），导出器直接报 `contract.unsupported-input`，不静默切换分布；`subsurface_method` 仅在次表面权重开启时有意义（而 `Subsurface Weight` 本身已受不支持检查拦截）。
 - **全默认材质逐字节不变**：被忽略输入均保持默认值且未连线（或只有权重为零的从属输入不同）时，`pack.json`（含 `ext["blender.unexported"]`）及全部二进制表与加入该检查前逐字节一致；`source.sha256` 记的是场景源文件本身的哈希，源文件不同它自然不同。

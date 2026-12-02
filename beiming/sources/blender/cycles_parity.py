@@ -478,6 +478,38 @@ def case_n1_tan_uv(scene):
     sphere(scene, m)
 
 
+def case_n1_tan_degen_yz(scene):
+    """退化切线回归（Blender x=0 的 YZ 平面、金属、各向异性 0.8、切线留空走默认径向 Z）：
+    该平面上径向切线与法线 (+1,0,0) 共线，不得因 0/0 出 NaN 把整块金属面置黑"""
+    scene.world.node_tree.nodes['Background'].inputs[0].default_value = (0, 0, 0, 1)
+    scene.world.node_tree.nodes['Background'].inputs[1].default_value = 0.0
+    cam = scene.camera
+    cam.location = (3.2, 0.0, 0.0)
+    cam.rotation_euler = (math.pi / 2, 0.0, math.pi / 2)
+    for o in list(scene.objects):
+        if o.type == 'LIGHT':
+            bpy.data.objects.remove(o, do_unlink=True)
+    lamp_d = bpy.data.lights.new('area', 'AREA')
+    lamp_d.shape = 'RECTANGLE'
+    lamp_d.size, lamp_d.size_y = 1.6, 1.0
+    lamp_d.energy = 10.0
+    lamp = bpy.data.objects.new('area', lamp_d)
+    scene.collection.objects.link(lamp)
+    lamp.location = (2.2, 0.8, 0.9)
+    lamp.rotation_euler = (1.15, 0.0, 1.95)
+    m, _t, b = material('n1_tan_degen_yz')
+    b.inputs['Base Color'].default_value = (0.85, 0.72, 0.55, 1)
+    b.inputs['Metallic'].default_value = 1.0
+    b.inputs['Roughness'].default_value = 0.35
+    b.inputs['Anisotropic'].default_value = 0.8
+    mesh = bpy.data.meshes.new('yz_plane')
+    mesh.from_pydata([(0.0, -1.0, -1.0), (0.0, 1.0, -1.0), (0.0, 1.0, 1.0), (0.0, -1.0, 1.0)], [], [(0, 1, 2, 3)])
+    mesh.materials.append(m)
+    obj = bpy.data.objects.new('yz_plane', mesh)
+    scene.collection.objects.link(obj)
+    obj.pass_index = 1
+
+
 def _neg_spec_default(pack):
     mat = pack['materials'][0]
     mat['params'].pop('specularIorLevel', None)
@@ -509,6 +541,10 @@ def _neg_tan_x_to_z(pack):
             node['axis'] = 'z'
 
 
+def _neg_rot25(pack):
+    pack['materials'][0]['params']['anisotropicRotation'] = 0.25
+
+
 # 负对照：把导出的场景包故意改错后再让核心重渲，断言误差显著超过正对照阈值
 NEGATIVES = {
     'n1_spec_hi': {'spec05': _neg_spec_default},
@@ -517,6 +553,7 @@ NEGATIVES = {
     'n1_aniso_metal': {'iso': _neg_drop_aniso},
     'n1_aniso_diel': {'rot0': _neg_drop_rot, 'iso': _neg_drop_aniso},
     'n1_tan_x': {'axisZ': _neg_tan_x_to_z},
+    'n1_tan_degen_yz': {'rot25': _neg_rot25, 'iso': _neg_drop_aniso},
 }
 
 
@@ -603,17 +640,30 @@ def run_case(name, config):
     out.mkdir(parents=True, exist_ok=True)
     scene = fresh()
     CASES[name](scene)
-    c_color, c_normal, c_gcol, c_gdir, c_id = cycles(scene, out / 'cycles')
     meshes = [o for o in scene.objects if o.type == 'MESH']
     entities = [{'name': o.name, 'id': 1, 'class': 'part', '_roots': [o.name]} for o in meshes[:1]]
     job = {'outDir': str(out / 'pack'), 'frames': [0], 'packId': 'pack:parity@1', 'label': name, 'sourceSha256': '0' * 64}
-    result = {'case': name, 'pixels': int(inner(c_id == 1).sum()), 'cyclesStd': None}
-    mask = inner(c_id == 1)
-    result['cyclesColorStd'] = c_color[mask].std(axis=0).round(4).tolist()
+    export_err = None
     try:
         EXPORT.export_scene_pack(scene, entities, job, pose)
     except EXPORT.GraphError as e:
-        result['export'] = {'code': e.code, 'message': str(e)}
+        export_err = {'code': e.code, 'message': str(e)}
+    if name == 'n1_tan_degen_yz':
+        # Blender 5.2.3 Cycles 对退化径向切线自身也会做 normalize(0) 出 NaN；对照回退确定性正交基
+        # make_orthonormals(vec3(1,0,0)).a = (0, 1/√2, -1/√2)（换回 Blender Z-up 为 (0, 1/√2, 1/√2)）
+        mat = meshes[0].data.materials[0]
+        nt = mat.node_tree
+        bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+        cxyz = nt.nodes.new('ShaderNodeCombineXYZ')
+        s = math.sqrt(0.5)
+        cxyz.inputs['X'].default_value, cxyz.inputs['Y'].default_value, cxyz.inputs['Z'].default_value = 0.0, s, s
+        nt.links.new(cxyz.outputs['Vector'], bsdf.inputs['Tangent'])
+    c_color, c_normal, c_gcol, c_gdir, c_id = cycles(scene, out / 'cycles')
+    result = {'case': name, 'pixels': int(inner(c_id == 1).sum()), 'cyclesStd': None}
+    mask = inner(c_id == 1)
+    result['cyclesColorStd'] = c_color[mask].std(axis=0).round(4).tolist()
+    if export_err is not None:
+        result['export'] = export_err
         return result
     k_color, k_normal, k_gcol, k_gdir, k_id = core(config, out / 'pack', out)
     mask = inner(c_id == 1) & inner(k_id == 1)
@@ -621,6 +671,28 @@ def run_case(name, config):
              core_color=k_color, core_normal=k_normal, core_gcol=k_gcol, core_gdir=k_gdir, mask=mask)
     result.update(pixels=int(mask.sum()), color=compare(c_color, k_color, mask), normal=compare(c_normal, k_normal, mask),
                   glossyColor=compare(c_gcol, k_gcol, mask), glossyDirect=compare(c_gdir, k_gdir, mask))
+    if name == 'n1_tan_degen_yz':
+        result['coreGlossyDirectFinite'] = bool(np.isfinite(k_gdir[mask]).all())
+        result['coreGlossyDirectZeroFrac'] = round(float((k_gdir[mask].max(axis=-1) <= 1e-6).mean()), 5)
+        # 另验零切线直连 Tangent：不走径向节点，直接走 make_orthonormals_tangent 的零切线回退，同样与回退正交基一致
+        zero_pack = out / 'pack-zero-tan'
+        shutil.copytree(out / 'pack', zero_pack)
+        zdoc = json.loads((zero_pack / 'pack.json').read_text(encoding='utf-8'))
+        zdoc['materials'][0]['graph'] = {
+            'nodes': [{'id': 'z', 'type': 'combine_xyz', 'inputs': {'x': 0, 'y': 0, 'z': 0}}],
+            'outputs': {'tangent': {'node': 'z', 'output': 'vector'}},
+        }
+        (zero_pack / 'pack.json').write_text(json.dumps(zdoc, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
+        zout = out / 'zero-tan'
+        zout.mkdir(parents=True, exist_ok=True)
+        _, _, zk_gcol, zk_gdir, zk_id = core(config, zero_pack, zout)
+        zmask = inner(c_id == 1) & inner(zk_id == 1)
+        result['zeroTangent'] = {
+            'glossyColor': compare(c_gcol, zk_gcol, zmask),
+            'glossyDirect': compare(c_gdir, zk_gdir, zmask),
+            'finite': bool(np.isfinite(zk_gdir[zmask]).all()),
+            'zeroFrac': round(float((zk_gdir[zmask].max(axis=-1) <= 1e-6).mean()), 5),
+        }
     if name in NEGATIVES:
         negatives = {}
         for neg_name, mutate in NEGATIVES[name].items():

@@ -52,10 +52,32 @@ test('场景包材质的节点图：与图案节点同时出现、输出接到�
     (m) => { m.graph.outputs.sheen = { node: 'r', output: 'value' }; },
     (m) => { m.graph.nodes[2].inputs.a.extra = 1; },
     (m) => { delete m.graph.nodes[0].inputs; },
+    (m) => { m.params.anisotropic = 0.8; },
+    (m) => { m.graph.outputs.anisotropic = { node: 'r', output: 'value' }; },
   ]) {
     const pack = JSON.parse(text);
     edit(pack.materials[0]);
     assert.notDeepEqual(loaded.validate(pack).schemaErrors, [], String(edit));
+  }
+  // 正例：anisotropic == 0 允许不带 tangent；带 graph.outputs.tangent 的各向异性材质通过校验
+  const okZero = JSON.parse(text);
+  delete okZero.materials[0].graph;
+  okZero.materials[0].params.anisotropic = 0;
+  assert.deepEqual(loaded.validate(okZero).schemaErrors, []);
+  const okTan = JSON.parse(text);
+  okTan.materials[0].params.anisotropic = 0.8;
+  okTan.materials[0].graph.outputs.tangent = { node: 'r', output: 'value' };
+  assert.deepEqual(loaded.validate(okTan).schemaErrors, []);
+});
+
+test('场景包图案节点 mix.set：不得出现高光等级与各向异性参数', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const text = await readFile(new URL('./scene-pack/examples/head.json', import.meta.url), 'utf8');
+  for (const [k, v] of [['specularIorLevel', 0.8], ['anisotropic', 0.5], ['anisotropicRotation', 0.25]]) {
+    const pack = JSON.parse(text);
+    const mat = pack.materials.find((m) => m.pattern?.some((n) => n.node === 'mix'));
+    mat.pattern.find((n) => n.node === 'mix').set[k] = v;
+    assert.notDeepEqual(loaded.validate(pack).schemaErrors, [], `mix.set.${k} 应被 schema 拒收`);
   }
 });
 

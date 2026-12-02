@@ -556,10 +556,21 @@ fn vector_angle(a: vec3f, b: vec3f) -> f32 {
 // util/math_base.h:63: M_2PI_F
 const M_2PI_F: f32 = 6.2831853071795864;
 
-// kernel/sample/mapping.h:46-53: make_orthonormals_tangent(N, T, &a, &b)
+// kernel/sample/mapping.h:46-68: make_orthonormals_tangent / make_orthonormals_safe_tangent(N, T, &a, &b)。
+// 非退化输入逐位同 Cycles make_orthonormals_tangent；零长、与 N 近共线（含 16 位法线量化误差量级）、溢出或非有限切线
+// 在 Cycles 原式里会做 0/0 出 NaN，这里照 make_orthonormals_safe_tangent 回退到确定性正交基 make_orthonormals(N)
 fn make_orthonormals_tangent(N: vec3f, T: vec3f) -> Orthonormals {
-  let b = normalize_ccl(cross(N, T));
-  return Orthonormals(cross(b, N), b);
+  let t2 = dot(T, T);
+  let c = cross(N, T);
+  let l2 = dot(c, c);
+  if (t2 > 0.0 && t2 <= 3.4028234e38 && l2 > 1e-8 * t2 && l2 <= 3.4028234e38) {
+    let b = c / sqrt(l2);
+    let b2 = dot(b, b);
+    if (b2 >= 0.99 && b2 <= 1.01) {
+      return Orthonormals(cross(b, N), b);
+    }
+  }
+  return make_orthonormals(N);
 }
 
 // util/math_float3.h:763-781: rotate_around_axis

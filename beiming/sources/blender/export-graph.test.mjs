@@ -275,9 +275,9 @@ test('实渲对照：Cycles 与核心对同一棵节点树渲出的漫反射颜�
   const GLOSSY_COLOR = 0.005;
   const GLOSSY_DIRECT = 0.015;
   const NEG_SPEC = { n1_spec_hi: 'spec05', n1_spec_lo: 'spec05', n1_spec_link: 'spec05' };
-  const NEG_DIR = { n1_aniso_metal: ['iso'], n1_aniso_diel: ['rot0', 'iso'], n1_tan_x: ['axisZ'] };
+  const NEG_DIR = { n1_aniso_metal: ['iso'], n1_aniso_diel: ['rot0', 'iso'], n1_tan_x: ['axisZ'], n1_tan_degen_yz: ['rot25', 'iso'] };
   for (const row of results) {
-    t.diagnostic(`${row.case}：${JSON.stringify(row.export ?? { color: row.color, normal: row.normal, ...(row.case.startsWith('n1_') ? { glossyColor: row.glossyColor, glossyDirect: row.glossyDirect, negatives: row.negatives } : {}) })}`);
+    t.diagnostic(`${row.case}：${JSON.stringify(row.export ?? { color: row.color, normal: row.normal, ...(row.case.startsWith('n1_') ? { glossyColor: row.glossyColor, glossyDirect: row.glossyDirect, negatives: row.negatives, ...(row.case === 'n1_tan_degen_yz' ? { coreGlossyDirectFinite: row.coreGlossyDirectFinite, coreGlossyDirectZeroFrac: row.coreGlossyDirectZeroFrac, zeroTangent: row.zeroTangent } : {}) } : {}) })}`);
     if (row.case === 'f') {
       assert.equal(row.export?.code, 'contract.unsupported-input', 'f：悬空的转接点接噪声的向量必须报不支持');
       assert.ok(Math.max(...row.cyclesColorStd) > 0.01, 'f：Cycles 用生成坐标，表面上的颜色有变化');
@@ -295,6 +295,14 @@ test('实渲对照：Cycles 与核心对同一棵节点树渲出的漫反射颜�
     if (row.case.startsWith('n1_')) {
       assert.ok(row.glossyColor.meanAbs < GLOSSY_COLOR, `${row.case} 的光泽颜色差 ${row.glossyColor.meanAbs}`);
       assert.ok(row.glossyDirect.meanAbs < GLOSSY_DIRECT, `${row.case} 的光泽直接光差 ${row.glossyDirect.meanAbs}`);
+      if (row.case === 'n1_tan_degen_yz') {
+        assert.equal(row.coreGlossyDirectFinite, true, 'n1_tan_degen_yz 核心光泽直接光不得含 NaN/Inf');
+        assert.equal(row.coreGlossyDirectZeroFrac, 0, `n1_tan_degen_yz 不得出现置黑像素：zeroFrac=${row.coreGlossyDirectZeroFrac}`);
+        assert.equal(row.zeroTangent.finite, true, 'n1_tan_degen_yz 零切线不得含 NaN/Inf');
+        assert.equal(row.zeroTangent.zeroFrac, 0, `n1_tan_degen_yz 零切线不得置黑：zeroFrac=${row.zeroTangent.zeroFrac}`);
+        assert.ok(row.zeroTangent.glossyColor.meanAbs < GLOSSY_COLOR, `n1_tan_degen_yz 零切线光泽颜色差 ${row.zeroTangent.glossyColor.meanAbs}`);
+        assert.ok(row.zeroTangent.glossyDirect.meanAbs < GLOSSY_DIRECT, `n1_tan_degen_yz 零切线光泽直接光差 ${row.zeroTangent.glossyDirect.meanAbs}`);
+      }
       if (row.case in NEG_SPEC) {
         const neg = row.negatives[NEG_SPEC[row.case]];
         assert.ok(neg.glossyColor.meanAbs > 0.02, `${row.case} 负对照应使光泽颜色显著偏离：${neg.glossyColor.meanAbs}`);
@@ -307,7 +315,7 @@ test('实渲对照：Cycles 与核心对同一棵节点树渲出的漫反射颜�
   }
   assert.deepEqual(results.map((x) => x.case).sort(), [
     'a1', 'a2', 'b', 'b0', 'c', 'c0', 'cal', 'd1', 'd2', 'd3', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',
-    'n1_aniso_diel', 'n1_aniso_metal', 'n1_spec_hi', 'n1_spec_link', 'n1_spec_lo', 'n1_tan_uv', 'n1_tan_x',
+    'n1_aniso_diel', 'n1_aniso_metal', 'n1_spec_hi', 'n1_spec_link', 'n1_spec_lo', 'n1_tan_degen_yz', 'n1_tan_uv', 'n1_tan_x',
   ]);
 });
 
@@ -1139,4 +1147,99 @@ print('ANISOBAD' + json.dumps({
   assert.equal(data.negSpec?.[0], 'value');
   assert.equal(data.anisoHi?.[0], 'value');
   assert.equal(data.rotHi?.[0], 'value');
+});
+
+test('逐帧纹理空间变化与单次散射 GGX 分布：均在导出时明确拒收，不静默沿用首帧或改分布', { skip: SKIP, timeout: 60000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'beiming-pack-texspace-ggx-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const code = `
+import contextlib, json, sys
+sys.path.insert(0, ${JSON.stringify(HERE)})
+import bpy, export_pack
+
+def setup_box(aniso=0.8, dist='MULTI_GGX'):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    cam = bpy.data.objects.new('cam', bpy.data.cameras.new('cam'))
+    scene.collection.objects.link(cam)
+    cam.location = (0, -6, 0)
+    cam.rotation_euler = (1.5707963, 0, 0)
+    scene.camera = cam
+    m = bpy.data.materials.new('mat')
+    m.use_nodes = True
+    b = next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    b.distribution = dist
+    b.inputs['Anisotropic'].default_value = aniso
+    mesh = bpy.data.meshes.new('box')
+    v = [(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+    faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    mesh.from_pydata(v, [], faces)
+    mesh.materials.append(m)
+    mesh.use_auto_texspace = False
+    mesh.texspace_location = (0.0, 0.0, 0.0)
+    mesh.texspace_size = (1.0, 1.0, 1.0)
+    obj = bpy.data.objects.new('box', mesh)
+    scene.collection.objects.link(obj)
+    return scene, obj, [{'name': 'box', 'id': 1, 'class': 'part', '_roots': [obj.name]}]
+
+def run_multi(tag, aniso, on_frame, dist='MULTI_GGX', frames=(0, 1)):
+    scene, obj, entities = setup_box(aniso=aniso, dist=dist)
+    @contextlib.contextmanager
+    def pose(f):
+        on_frame(obj, f)
+        scene.frame_set(f)
+        yield
+    job = {'outDir': ${JSON.stringify(root)} + '/' + tag, 'frames': list(frames), 'packId': 'pack:ts@1', 'label': tag, 'sourceSha256': '0' * 64}
+    try:
+        export_pack.export_scene_pack(scene, entities, job, pose)
+        return None
+    except export_pack.GraphError as e:
+        return ['graph', e.code, str(e)]
+    except ValueError as e:
+        return ['value', str(e)]
+
+def chg_loc(obj, f):
+    obj.data.texspace_location = (0.25 if f else 0.0, 0.0, 0.0)
+    obj.data.update()
+
+def chg_size(obj, f):
+    obj.data.texspace_size = (2.0 if f else 1.0, 1.0, 1.0)
+    obj.data.update()
+
+def chg_ref(obj, f):
+    if f and obj.data.texco_mesh is None:
+        obj.data.texco_mesh = bpy.data.meshes.new('ref_f1')
+    elif not f:
+        obj.data.texco_mesh = None
+    obj.data.update()
+
+def noop(obj, f):
+    pass
+
+print('TSGGX' + json.dumps({
+    'locChangeAniso': run_multi('loc_aniso', 0.8, chg_loc),
+    'sizeChangeAniso': run_multi('size_aniso', 0.8, chg_size),
+    'refChangeAniso': run_multi('ref_aniso', 0.8, chg_ref),
+    'staticAnisoOk': run_multi('static_aniso', 0.8, noop),
+    'locChangePlainOk': run_multi('loc_plain', 0.0, chg_loc),
+    'ggxIso': run_multi('ggx_iso', 0.0, noop, dist='GGX', frames=(0,)),
+    'ggxAniso': run_multi('ggx_aniso', 0.8, noop, dist='GGX', frames=(0,)),
+}, ensure_ascii=False))
+`;
+  const r = spawnSync(BLENDER, ['-b', '-noaudio', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const data = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('TSGGX')).slice(5));
+  assert.equal(data.staticAnisoOk, null, `静止纹理空间多帧各向异性应通过：${JSON.stringify(data.staticAnisoOk)}`);
+  assert.equal(data.locChangePlainOk, null, `无各向异性材质不受纹理空间变化影响：${JSON.stringify(data.locChangePlainOk)}`);
+  assert.equal(data.locChangeAniso?.[0], 'value', `逐帧改 texspace_location 应报错：${JSON.stringify(data.locChangeAniso)}`);
+  assert.match(data.locChangeAniso[1], /第 1 帧材质变化/);
+  assert.equal(data.sizeChangeAniso?.[0], 'value', `逐帧改 texspace_size 应报错：${JSON.stringify(data.sizeChangeAniso)}`);
+  assert.match(data.sizeChangeAniso[1], /第 1 帧材质变化/);
+  assert.equal(data.refChangeAniso?.[0], 'graph', `第 1 帧设 texco_mesh 应报不支持：${JSON.stringify(data.refChangeAniso)}`);
+  assert.equal(data.refChangeAniso[1], 'contract.unsupported-input');
+  for (const k of ['ggxIso', 'ggxAniso']) {
+    assert.equal(data[k]?.[0], 'graph', `${k} 单次散射 GGX 应报不支持：${JSON.stringify(data[k])}`);
+    assert.equal(data[k][1], 'contract.unsupported-input', k);
+    assert.match(data[k][2], /distribution.*GGX/, k);
+  }
 });

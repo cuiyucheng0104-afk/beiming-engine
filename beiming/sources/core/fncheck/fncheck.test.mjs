@@ -10,7 +10,7 @@ import vm from 'node:vm';
 import { OUT, buildRenderer, sourceKey } from '../chassis/build.mjs';
 import { binDirections, binGrid, chi2Test, directionChi2, gammaQ, ggxAlbedo, gridChi2, mcMean, polygonIrradiance, reciprocity, reciprocityOf } from './checks.mjs';
 import { compare, ulpBias, ulpOf } from './compare.mjs';
-import { PAGE, collectOutputs } from './gpu.mjs';
+import { LUT_PRELUDE, PAGE, collectOutputs, runGpu } from './gpu.mjs';
 import { FILTER_TABLES, FUNCTIONS, crs, dot3, outWidth, width } from './registry.mjs';
 import { CORE, check, expectedFail, filterTables, functionOk, judge, makeInputs, passes, runHost, shaderSource } from './run.mjs';
 
@@ -816,7 +816,7 @@ test('端到端：材质节点的数学故意改错一项，报出是哪个函�
     ['tangent = vec3f(0.0, -(generated.z - 0.5), generated.y - 0.5);', 'tangent = vec3f(0.0, generated.z - 0.5, generated.y - 0.5);', ['svm_node_tangent_radial_x'], 15, 3],
     ['tangent = vec3f(-(generated.z - 0.5), 0.0, generated.x - 0.5);', 'tangent = vec3f(generated.z - 0.5, 0.0, generated.x - 0.5);', ['svm_node_tangent_radial_y'], 15, 3],
     ['tangent = vec3f(-(generated.y - 0.5), generated.x - 0.5, 0.0);', 'tangent = vec3f(generated.y - 0.5, generated.x - 0.5, 0.0);', ['svm_node_tangent_radial_z'], 15, 3],
-    ['return cross(N, normalize_ccl(cross(tangent, N)));', 'return cross(normalize_ccl(cross(tangent, N)), N);', ['svm_node_tangent_radial_x', 'svm_node_tangent_radial_y', 'svm_node_tangent_radial_z'], 15, 3],
+    ['return cross(N, b);', 'return cross(b, N);', ['svm_node_tangent_radial_x', 'svm_node_tangent_radial_y', 'svm_node_tangent_radial_z'], 15, 3],
   ]) {
     await breakOne(t, file, src, from, to, expect, nIn, nOut, names);
   }
@@ -1328,5 +1328,83 @@ test('端到端互易：各向异性 GGX（金属 F82 与电介质高光）交�
     if (c.bad) assert.ok(c.maxRel > 1e-4, `${c.name} 应当不互易`);
     else { assert.ok(c.maxRel <= 1e-4, `${c.name} 相对差 ${c.maxRel}`); assert.ok(c.counted > 900_000, c.name); }
     assert.equal(c.nonFinite, 0, `${c.name} 有 ${c.nonFinite} 组出了非有限数`);
+  }
+});
+
+test('端到端退化切线：零长、共线（含 x=0 YZ 平面默认径向 Z）、极值与非有限切线不产生 NaN，回退确定性正交基并保持有效光泽反射', { timeout: 300_000 }, async t => {
+  const code = `${shaderSource()}
+${LUT_PRELUDE}
+@group(0) @binding(0) var<storage, read> inp: array<f32>;
+@group(0) @binding(1) var<storage, read_write> outp: array<f32>;
+@compute @workgroup_size(64)
+fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
+  let i = gid.x;
+  let nCases = arrayLength(&inp) / 10u;
+  if (i >= nCases) { return; }
+  let b = i * 10u;
+  let kind = u32(inp[b]);
+  let N = vec3f(inp[b + 1u], inp[b + 2u], inp[b + 3u]);
+  let T_in = vec3f(inp[b + 4u], inp[b + 5u], inp[b + 6u]);
+  let gen = vec3f(inp[b + 7u], inp[b + 8u], inp[b + 9u]);
+  // kind==0 直接喂 T_in；kind==1 走 svm_node_tangent_radial(Z, gen, I, N)
+  var T = T_in;
+  if (kind == 1u) {
+    T = svm_node_tangent_radial(NODE_TANGENT_AXIS_Z, gen, vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0), N);
+  }
+  let onb = make_orthonormals_tangent(N, T);
+  let ref_onb = make_orthonormals(N);
+  let wi = normalize_ccl(N * 0.8 + ref_onb.a * 0.4 + ref_onb.b * 0.4472136);
+  let wo = normalize_ccl(N * 0.85 - ref_onb.a * 0.35 + ref_onb.b * 0.3937004);
+  let ev_m = bsdf_microfacet_ggx_eval_aniso(N, T, wi, wo, 0.25, 0.06, ${METAL}, 1.0);
+  let sp_m = bsdf_microfacet_ggx_sample_aniso(N, T, N, wi, 0.25, 0.06, ${METAL}, 1.0, vec2f(0.37, 0.61));
+  let ev_d = bsdf_microfacet_ggx_eval_generalized_schlick_aniso(N, T, wi, wo, 0.25, 0.06, ${DIELECTRIC()}, 1.0);
+  let sp_d = bsdf_microfacet_ggx_sample_generalized_schlick_aniso(N, T, N, wi, 0.25, 0.06, ${DIELECTRIC()}, 1.0, vec2f(0.37, 0.61));
+  let c = i * 24u;
+  outp[c + 0u] = T.x; outp[c + 1u] = T.y; outp[c + 2u] = T.z;
+  outp[c + 3u] = onb.a.x; outp[c + 4u] = onb.a.y; outp[c + 5u] = onb.a.z;
+  outp[c + 6u] = onb.b.x; outp[c + 7u] = onb.b.y; outp[c + 8u] = onb.b.z;
+  outp[c + 9u] = ref_onb.a.x; outp[c + 10u] = ref_onb.a.y; outp[c + 11u] = ref_onb.a.z;
+  outp[c + 12u] = ref_onb.b.x; outp[c + 13u] = ref_onb.b.y; outp[c + 14u] = ref_onb.b.z;
+  outp[c + 15u] = ev_m.eval.x; outp[c + 16u] = ev_m.pdf;
+  outp[c + 17u] = f32(sp_m.label); outp[c + 18u] = sp_m.eval.x; outp[c + 19u] = sp_m.pdf;
+  outp[c + 20u] = ev_d.eval.x; outp[c + 21u] = ev_d.pdf;
+  outp[c + 22u] = f32(sp_d.label); outp[c + 23u] = sp_d.eval.x;
+}`;
+  const cases = [
+    ['零切线', 0, [1, 0, 0], [0, 0, 0], [0, 0, 0]],
+    ['与 N 同向', 0, [1, 0, 0], [1, 0, 0], [0, 0, 0]],
+    ['与 N 反向', 0, [0, 0, 1], [0, 0, -2], [0, 0, 0]],
+    ['极小下溢切线', 0, [1, 0, 0], [0, 1e-25, 0], [0, 0, 0]],
+    ['极大溢出切线', 0, [1, 0, 0], [0, 1e25, 0], [0, 0, 0]],
+    ['NaN 切线', 0, [1, 0, 0], [NaN, 1, 0], [0, 0, 0]],
+    ['Inf 切线', 0, [1, 0, 0], [Infinity, 0, 0], [0, 0, 0]],
+    ['x=0 YZ 平面径向 Z（t||N）', 1, [1, 0, 0], [0, 0, 0], [0.5, 0.25, 0.7]],
+    ['x=0 YZ 平面径向 Z（含 16 位法线量化偏角）', 1, [0.9999999, 1.52e-5, 0], [0, 0, 0], [0.5, 0.25, 0.7]],
+    ['径向 Z 轴心（t=0）', 1, [0, 0, 1], [0, 0, 0], [0.5, 0.5, 0.3]],
+    ['径向 Z 非有限输入', 1, [1, 0, 0], [0, 0, 0], [NaN, 0.2, 0.3]],
+  ];
+  const input = Float32Array.from(cases.flatMap(([, k, N, T, g]) => [k, ...N, ...T, ...g]));
+  const r = await gpuOnly(t, () => runGpu([{ name: 'degen_tangent', code, input, n: cases.length, nOut: 24 }]));
+  if (!r) return;
+  const out = r.outputs[0];
+  for (let i = 0; i < cases.length; i++) {
+    const [label, kind] = cases[i];
+    const row = out.subarray(i * 24, (i + 1) * 24);
+    for (let k = kind === 1 ? 0 : 3; k < 24; k++) {
+      assert.ok(Number.isFinite(row[k]), `${label} 输出[${k}] 非有限：${row[k]}`);
+    }
+    // 退化切线必须回退到 make_orthonormals(N)
+    for (let k = 0; k < 6; k++) {
+      assert.ok(Math.abs(row[3 + k] - row[9 + k]) < 1e-5, `${label} 正交基[${k}] 未回退到 make_orthonormals(N)：${row[3 + k]} vs ${row[9 + k]}`);
+    }
+    if (kind === 1) {
+      for (let k = 0; k < 3; k++) {
+        assert.ok(Math.abs(row[k] - row[9 + k]) < 1e-5, `${label} 径向切线[${k}] 未回退到 make_orthonormals(N).a：${row[k]} vs ${row[9 + k]}`);
+      }
+    }
+    assert.ok(row[15] > 0 && row[16] > 0, `${label} 金属 GGX 求值丢失：eval=${row[15]} pdf=${row[16]}`);
+    assert.ok(row[17] > 0 && row[18] > 0 && row[19] > 0, `${label} 金属 GGX 采样丢失：label=${row[17]} eval=${row[18]} pdf=${row[19]}`);
+    assert.ok(row[20] > 0 && row[21] > 0, `${label} 电介质 GGX 求值丢失：eval=${row[20]} pdf=${row[21]}`);
+    assert.ok(row[22] > 0 && row[23] > 0, `${label} 电介质 GGX 采样丢失：label=${row[22]} eval=${row[23]}`);
   }
 });

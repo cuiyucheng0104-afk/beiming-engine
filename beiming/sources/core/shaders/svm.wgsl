@@ -722,7 +722,8 @@ const NODE_TANGENT_AXIS_Z: u32 = 2u;
 
 // kernel/svm/tex_coord.h:345-417: svm_node_tangent 的 RADIAL 一支（kernel/geom/object.h:201-216 object_normal_transform）。
 // n0、n1、n2 是逆转置矩阵的三行，第 i 分量 dot(n_i, t) 对应 Cycles 的 transform_direction_transposed(&itfm, t)；
-// N 是着色法线（sd->N）。
+// N 是着色法线（sd->N）。非退化输入逐位同 Cycles；径向轴心零切线、与 N 近共线（例如 x=0 的 YZ 平面配径向 Z，含 16 位
+// 法线量化误差）或非有限输入在原式里会做 0/0 出 NaN 或放大噪声，这里回退到确定性正交基 make_orthonormals(N).a
 fn svm_node_tangent_radial(axis: u32, generated: vec3f, n0: vec3f, n1: vec3f, n2: vec3f, N: vec3f) -> vec3f {
   var tangent: vec3f;
   if (axis == NODE_TANGENT_AXIS_X) {
@@ -732,6 +733,19 @@ fn svm_node_tangent_radial(axis: u32, generated: vec3f, n0: vec3f, n1: vec3f, n2
   } else {
     tangent = vec3f(-(generated.y - 0.5), generated.x - 0.5, 0.0);
   }
-  tangent = normalize_ccl(vec3f(dot(n0, tangent), dot(n1, tangent), dot(n2, tangent)));
-  return cross(N, normalize_ccl(cross(tangent, N)));
+  let t_world = vec3f(dot(n0, tangent), dot(n1, tangent), dot(n2, tangent));
+  let t_l2 = dot(t_world, t_world);
+  if (t_l2 > 1e-12 && t_l2 <= 3.4028234e38) {
+    tangent = t_world / sqrt(t_l2);
+    let c = cross(tangent, N);
+    let c_l2 = dot(c, c);
+    if (c_l2 > 1e-8 && c_l2 <= 3.4028234e38) {
+      let b = c / sqrt(c_l2);
+      let b2 = dot(b, b);
+      if (b2 >= 0.99 && b2 <= 1.01) {
+        return cross(N, b);
+      }
+    }
+  }
+  return make_orthonormals(N).a;
 }
