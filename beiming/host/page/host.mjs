@@ -6,8 +6,8 @@ import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright-core';
-import { chromeArgs, chromeExecutable, resolveAngle } from './gpu.mjs';
+import { RenderError } from './errors.mjs';
+import { closeBrowserBounded, launchBrowser, raceAbort, raceDeadline, resolveAngle } from './gpu.mjs';
 import { hashCardContents, validateCard } from '../../cards/index.mjs';
 import { caps } from '../../sources/three/caps.mjs';
 import { planFrame, planOpen, planQuery, planRender, SourceError } from '../../sources/three/plan.mjs';
@@ -81,7 +81,16 @@ export async function startServer(repo = REPO) {
     res.writeHead(200, { 'content-type': MIME[extname(file)], 'cache-control': 'no-store' }).end(body);
   });
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
-  return { origin: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((ok) => server.close(ok)) };
+  let closing = null;
+  return {
+    origin: `http://127.0.0.1:${server.address().port}`,
+    close: () => (closing ??= new Promise((ok) => {
+      if (!server.listening) return ok();
+      server.close(ok);
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
+    })),
+  };
 }
 
 /**
@@ -104,21 +113,45 @@ export async function loadCards(dirs) {
   return library;
 }
 
+export const DEFAULT_STOP_TIMEOUT_MS = 10_000;
+const monoMs = () => Number(process.hrtime.bigint()) / 1e6;
+const positiveMs = (v, fallback) => (Number.isFinite(v) && v > 0 ? v : fallback);
+const combineSignals = (...signals) => { const a = signals.filter(Boolean); return a.length < 2 ? (a[0] ?? null) : AbortSignal.any(a); };
+const closePageBounded = (page, timeoutMs = 5_000) => (
+  page ? raceDeadline(Promise.resolve().then(() => page.close()).catch(() => {}), monoMs() + positiveMs(timeoutMs, 5_000), () => {}) : Promise.resolve()
+);
+
 /**
  * 起一个 three 帧源：一个浏览器进程。交回 { caps, open, stop }：caps 和 open 是帧源接口，stop 关掉这个进程（起、停进程不属于帧源接口）。
- * cards 是提供给这个帧源的卡目录（见 loadCards）；提供了卡，能力声明里才有「卡加数据」模式，镜头用的卡才装得了。
- * 浏览器起不来就抛错。open 得到的会话有 manifest、render、query、close；每个会话一个新页面，互不共用任何页面里的状态。
+ * cards 是提供给这个帧源的卡目录（见 loadCards）；默认关闭 Playwright 信号接管（handleSignals=false），支持 signal 中止与单调时钟收尾上限。
  */
-export async function startSource({ cards = [] } = {}) {
+export async function startSource({ cards = [], handleSignals = false, signal, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS, onCleanupStatus } = {}) {
   const { angle } = resolveAngle();
+  const stopLimit = positiveMs(stopTimeoutMs, DEFAULT_STOP_TIMEOUT_MS);
+  signal?.throwIfAborted();
   const library = await loadCards(cards);
+  signal?.throwIfAborted();
   const CAPS = caps(library);
   const server = await startServer();
-  // 浏览器起不来时要把刚起的本地服务关掉，不然进程退不出去
-  const browser = await chromium.launch({ headless: true, executablePath: chromeExecutable(), args: [...chromeArgs(angle), '--mute-audio'] })
-    .catch(async (e) => { await server.close(); throw e; });
+  if (signal?.aborted) { await server.close(); throw signal.reason; }
+  // 统一经 gpu.mjs 启动浏览器（launchServer + connect 持有受管进程句柄，默认关闭信号接管）
+  let browser;
+  try {
+    browser = await launchBrowser({ angle, handleSignals, extraArgs: ['--mute-audio'], signal, stopTimeoutMs: stopLimit, onCleanupStatus });
+  } catch (e) {
+    await server.close().catch(() => {
+      onCleanupStatus?.({ incomplete: true, timedOut: false, error: 'static-server-close-failed' });
+      if (e && typeof e === 'object' && Object.isExtensible(e)) e.cleanupIncomplete = true;
+    });
+    throw e;
+  }
+  if (signal?.aborted) { await closeBrowserBounded(browser, stopLimit).catch(() => {}); await server.close().catch(() => {}); throw signal.reason; }
 
-  async function open(liveInput, liveEnv) {
+  const sourceController = new AbortController();
+
+  async function open(liveInput, liveEnv, { signal: openSignal } = {}) {
+    const effOpenSignal = combineSignals(sourceController.signal, signal, openSignal);
+    effOpenSignal?.throwIfAborted();
     // lock 必须写出来，哪怕是 null：忘了传当场报错
     const missing = ENV_KEYS.filter((k) => liveEnv?.[k] === undefined);
     if (missing.length) throw new SourceError('usage.bad-argument', `env 缺 ${missing.join('、')}`);
@@ -129,21 +162,34 @@ export async function startSource({ cards = [] } = {}) {
     const filmDir = rel(resolve(env.filmDir));
     if (!SERVED.some((dir) => `${filmDir}/`.startsWith(dir))) throw new SourceError('usage.bad-argument', 'env.filmDir 不在页面宿主放行的目录里');
 
-    const page = await browser.newPage();
+    const pagePromise = browser.newPage();
+    let page;
+    try {
+      page = await raceAbort(pagePromise, effOpenSignal);
+    } catch (e) {
+      if (effOpenSignal?.aborted) pagePromise.then((p) => closePageBounded(p, Math.min(stopLimit, 5_000)), () => {});
+      throw e;
+    }
     let manifest, names, probes;
     try {
       const errors = [];
       page.on('pageerror', (e) => errors.push(e.message));
-      await page.goto(`${server.origin}/`);
-      await page.waitForFunction(() => window.__open, null, { timeout: 30000 }).catch(() => { throw new Error(`页面运行时没装起来：${errors.join('；') || '超时'}`); });
-      const opened = await page.evaluate((cfg) => window.__open(cfg), { input, env: { lock: env.lock, tier: env.tier }, filmBase: `${server.origin}/${filmDir}/`, cards: library });
+      await raceAbort(page.goto(`${server.origin}/`), effOpenSignal);
+      await raceAbort(
+        page.waitForFunction(() => window.__open, null, { timeout: 30000 }).catch(() => { throw new Error(`页面运行时没装起来：${errors.join('；') || '超时'}`); }),
+        effOpenSignal,
+      );
+      const opened = await raceAbort(
+        page.evaluate((cfg) => window.__open(cfg), { input, env: { lock: env.lock, tier: env.tier }, filmBase: `${server.origin}/${filmDir}/`, cards: library }),
+        effOpenSignal,
+      );
       // 固定装载脚本半路失败时，它到那时为止记的账跟着错一起交回（load）
       if (!opened.ok) throw Object.assign(new SourceError(opened.code, opened.message), opened.load ? { load: opened.load } : {});
       manifest = opened.manifest;
       names = manifest.entities.map((e) => e.name);
       probes = planProbes('three', input.shot.params?.sceneProbes, manifest.frames, names);
     } catch (e) {
-      await page.close();
+      await closePageBounded(page, Math.min(stopLimit, 5_000));
       throw e;
     }
 
@@ -152,11 +198,17 @@ export async function startSource({ cards = [] } = {}) {
       manifest: () => structuredClone(manifest),
 
       /** 渲一帧：各层写到 env.workspace 下面的 r<这个会话第几次成功的 render>-f<帧号>/<通道名>.<类型>，交回元数据和层引用 */
-      async render(f, opts, want) {
+      async render(f, opts, want, { signal: renderSignal } = {}) {
+        const effRenderSignal = combineSignals(sourceController.signal, signal, openSignal, renderSignal);
+        effRenderSignal?.throwIfAborted();
         // 进页面之前先在这边判一遍：Date、Map 这类实例过序列化会变成 {}，显式 null 也不能被吞成没写。
         // 进页面的是判过的那份纯数据快照，不是调用方的原对象：原型上的值、不可枚举的键过序列化会丢，两边要读到同一份
         const { renderOpts } = planRender(CAPS, input.shot, input.output.size, env.tier, opts, want, locked);
-        const res = await page.evaluate(([frame, o, w, p]) => window.__session.render(frame, o, w, p), [f, renderOpts, want, probes]);
+        const res = await raceAbort(
+          page.evaluate(([frame, o, w, p]) => window.__session.render(frame, o, w, p), [f, renderOpts, want, probes]),
+          effRenderSignal,
+        );
+        effRenderSignal?.throwIfAborted();
         if (!res.ok) throw new SourceError(res.code, res.message);
         const dir = `r${pad(renders++, 3)}-f${pad(f, 4)}`, layers = {}, channels = {};
         const save = async (file, bytes) => { await writeFile(join(env.workspace, file), bytes); return { file, hash: `sha256:${sha256(bytes)}` }; };
@@ -206,28 +258,21 @@ export async function startSource({ cards = [] } = {}) {
       async close() {
         if (closed) return;
         closed = true;
-        await page.close();
+        await closePageBounded(page, Math.min(stopLimit, 5_000));
       },
     };
   }
 
+  let stopPromise = null;
   return {
     caps: () => withProbeCaps(caps(library)),
     open,
-    stop: async () => {
+    stop: ({ timeoutMs = stopLimit } = {}) => (stopPromise ??= (async () => {
+      if (!sourceController.signal.aborted) sourceController.abort(new RenderError('signal.sigterm', '页面宿主正在停止'));
       let firstErr;
-      try {
-        await browser.close();
-      } catch (e) {
-        firstErr = e;
-      } finally {
-        try {
-          await server.close();
-        } catch (e) {
-          firstErr ??= e;
-        }
-      }
+      try { await closeBrowserBounded(browser, timeoutMs); } catch (e) { firstErr = e; }
+      finally { try { await server.close(); } catch (e) { firstErr ??= e; } }
       if (firstErr !== undefined) throw firstErr;
-    },
+    })()),
   };
 }

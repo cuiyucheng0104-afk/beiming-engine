@@ -13,7 +13,7 @@ node beiming/api/cli.mjs serve --data-dir .beiming-api --port 8080
 
 `render`、`verify`、`deliver` 接受 `wait`（0 至 30 秒）。响应里的 `data.job` 可接着 `GET /v1/jobs/{id}?wait=30`。渲染后用 `observe/query` 查帧、`observe/sheet` 取联系表，交付后用 `observe/metrics` 查成片。带同一令牌 GET `outputs[].url` 下载产物。交付目录有 master.mp4、web.mp4、contact.png、report.json、run.json、film.lock。未配置视觉模型时，报告的 L5 为 `not-run`。没改的镜头再渲、再交付走帧缓存，不调帧源，账本只数真渲的帧。
 
-程序入口 `index.mjs` 导出 `startServer({ dataDir, port: 0 })`、`issueAccountToken`、合同、信封及模型客户端。`startServer` 默认监听回环，返回 `{ server, url, port, close }`，关闭时 `await close()`。渲染需要 Blender、FFmpeg（含 ffprobe）及页面宿主用的 Playwright 无头浏览器。
+程序入口 `index.mjs` 导出 `startServer({ dataDir, port: 0 })`、`issueAccountToken`、合同、信封及模型客户端。`startServer` 默认监听回环，返回 `{ server, url, port, close }`，关闭时 `await close()`（信号收尾与回执见 [DETAILS.md](./DETAILS.md)）。渲染需要 Blender、FFmpeg（含 ffprobe）及页面宿主用的 Playwright 无头浏览器。
 
 `runHandsOnAgent` 只经 `http_request` 一个工具操作 API。用 `BEIMING_AGENT_ENDPOINT`、`BEIMING_AGENT_MODEL`、`BEIMING_AGENT_API_KEY` 配模型，用 `ledgerPath` 指定外部用量账本。视觉审片用 `BEIMING_REVIEW_*` 配置，服务端把用量写进数据目录的 `external-ledger.jsonl`。
 

@@ -9,18 +9,20 @@
 //   <镜头>/png/f<全片帧号>.png                             过显示变换的预览（联系表的输入）
 // 给了镜头帧缓存（jobs/cache.mjs，A16）时每帧先按六项键查缓存：命中的帧把层文件还原到 <镜头>/layers/cache-f####/，不调帧源；
 // 一个镜头全部命中就不为它起帧源会话；交付的 L2 纯函数门对这样的镜头照缓存里这一版过门的记录用。
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { release } from 'node:os';
 import { basename, join, relative, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { chromium } from 'playwright-core';
-import { chromeArgs, chromeExecutable } from '../host/page/gpu.mjs';
+import { chromeArgs, chromeExecutable, killProcessTreePid, registerManagedPid, unregisterManagedPid } from '../host/page/gpu.mjs';
 import { aggregateL5Votes, filterL5SuggestedPredicates, reviewFailure, validateReview } from './agents.mjs';
 import { assetPaths } from './assets.mjs';
 import { branchFilter, deliver as compDeliver, parseFps, runTool, tools as compTools, verifyDeliveryBundle } from '../comp/index.mjs';
+import { CompError, spillFilter } from '../comp/tool.mjs';
 import { parseCardRef, OVERLAY_CARD } from '../cards/runtime.mjs';
-import { startSource as startPage } from '../host/page/host.mjs';
+import { DEFAULT_STOP_TIMEOUT_MS, startSource as startPage } from '../host/page/host.mjs';
 import { canonicalJson, checkCacheSeams, computeFrameCacheKey, seamSignature } from '../jobs/cache.mjs';
 import { eventsTable, renderingOf, shotInput, shutterSubs } from '../kernel/eval/index.mjs';
 import { audioLoudness, blackFreezeDup, buildContactSheet, buildCutStrips, cutYdif, deliverSpec, videoAliasEdge, videoNoiseResidual } from '../observe/index.mjs';
@@ -46,18 +48,52 @@ const PAGE_FILM_DIR = join(BEIMING, 'api');
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 const coded = (code, message) => Object.assign(new Error(message), { code });
 
+async function raceMonotonic(promise, deadlineMs) {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    const arm = () => {
+      const left = deadlineMs - monotonicMs();
+      if (left <= 0) return resolve({ timedOut: true });
+      timer = setTimeout(arm, Math.max(1, Math.ceil(left)));
+    };
+    arm();
+  });
+  try {
+    return await Promise.race([
+      Promise.resolve(promise).then(
+        (value) => ({ timedOut: false, ok: true, value }),
+        (error) => ({ timedOut: false, ok: false, error }),
+      ),
+      timeout,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * 一个作业里用到的帧源：按需起，作业结束 stop。
  * renders 是 { 镜头: 次数 }：这个池开出的会话的 render 每调一次记一次（终渲、补渲、L2 的探针都算），一次没调的镜头不出现。
  * budget 是核心作业声明的预算（api/work.mjs 准入过的）：核心帧源照它的 maxWallMs 收 core-render 的进程，不给不限时。
+ * stop 受单调时钟上限约束，返回 { ok, complete, timedOut, errors }，便于上层如实标注不完整清理。
  */
-export function sourcePool({ library, blenderBin, workspace, budget }) {
+export function sourcePool({ library, blenderBin, workspace, budget, signal, stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS } = {}) {
   const blenders = new Map();
+  const blenderPromises = new Map();
   const renders = {};
-  let page = null, core = null;
+  const inFlight = new Set();
+  const stopLimit = Number.isFinite(stopTimeoutMs) && stopTimeoutMs > 0 ? stopTimeoutMs : DEFAULT_STOP_TIMEOUT_MS;
+  let page = null, pagePromise = null;
+  let core = null, corePromise = null;
+  let stopped = false;
+  let stopPromise = null;
+  let launchCleanupIncomplete = false;
+  let launchCleanupTimedOut = false;
+  const launchErrors = [];
+  const stopOne = (src, timeoutMs) => Promise.resolve().then(() => src.stop({ timeoutMs }));
   const counted = (src) => ({
-    async open(input, env) {
-      const session = await src.open(input, env);
+    async open(input, env, ...rest) {
+      const session = await src.open(input, env, ...rest);
       const render = session.render;
       session.render = function (...args) {
         renders[input.shot.id] = (renders[input.shot.id] ?? 0) + 1;
@@ -66,32 +102,146 @@ export function sourcePool({ library, blenderBin, workspace, budget }) {
       return session;
     },
   });
+  const trackLaunch = (promise, onLateStop) => {
+    const wrapped = promise.then(
+      async (src) => {
+        if (stopped || signal?.aborted) {
+          const deadline = monotonicMs() + stopLimit;
+          const p = stopOne(src, stopLimit);
+          const res = await raceMonotonic(p, deadline);
+          if (res.timedOut) {
+            p.catch(() => {});
+            launchCleanupIncomplete = true;
+            launchCleanupTimedOut = true;
+            launchErrors.push('late-source-stop-timeout');
+          } else if (!res.ok) {
+            launchCleanupIncomplete = true;
+            if (res.error?.timedOut || String(res.error?.code ?? '').startsWith('timeout.')) launchCleanupTimedOut = true;
+            launchErrors.push(String(res.error?.message ?? res.error ?? 'late-source-stop-failed'));
+          }
+          throw signal?.reason ?? coded('signal.sigterm', '帧源池已停止');
+        }
+        return src;
+      },
+      (err) => {
+        if (err?.cleanupIncomplete) {
+          launchCleanupIncomplete = true;
+          if (err?.timedOut || String(err?.code ?? '').startsWith('timeout.')) launchCleanupTimedOut = true;
+          launchErrors.push(String(err?.message ?? err ?? 'launch-cleanup-incomplete'));
+        }
+        throw err;
+      },
+    );
+    const settled = wrapped.then(() => {}, () => {});
+    inFlight.add(settled);
+    settled.finally(() => inFlight.delete(settled));
+    if (onLateStop) wrapped.catch(() => {});
+    return wrapped;
+  };
   async function start(source, device) {
+    if (stopped || signal?.aborted) throw signal?.reason ?? coded('signal.sigterm', '帧源池已停止');
     const lib = typeof library === 'function' ? library() : library;
     if (source === 'blender') {
       if (!blenderBin) throw coded('env.missing-tool', '这台服务器上没有 Blender：blender 镜头渲不了');
-      if (!blenders.has(device)) {
+      if (blenders.has(device)) return blenders.get(device);
+      if (!blenderPromises.has(device)) {
         const cards = Object.values(lib).filter(({ card }) => card.id === 'camera.spline' || card.livesIn.includes('source:blender')).map(c => c.dir);
-        blenders.set(device, await startBlender({ blenderBin, assets: assetPaths(workspace), cards, device }));
+        const p = trackLaunch(startBlender({ blenderBin, assets: assetPaths(workspace), cards, device }))
+          .then((src) => { blenders.set(device, src); return src; })
+          .finally(() => { blenderPromises.delete(device); });
+        blenderPromises.set(device, p);
       }
-      return blenders.get(device);
+      return await blenderPromises.get(device);
     }
     if (source === 'three') {
-      page ??= await startPage({ cards: threeCardDirs(lib) }).catch((e) => { throw coded('env.missing-tool', `起不了无头浏览器：${String(e.message).split('\n')[0]}`); });
-      return page;
+      if (page) return page;
+      if (!pagePromise) {
+        const onCleanupStatus = (info) => {
+          if (!info?.incomplete) return;
+          launchCleanupIncomplete = true;
+          if (info.timedOut) launchCleanupTimedOut = true;
+          launchErrors.push(String(info.error ?? 'launch-cleanup-incomplete'));
+        };
+        pagePromise = trackLaunch(
+          startPage({ cards: threeCardDirs(lib), handleSignals: false, signal, stopTimeoutMs: stopLimit, onCleanupStatus }),
+        ).then(
+          (src) => { page = src; return src; },
+          (e) => {
+            if (stopped || signal?.aborted) throw signal?.reason ?? e;
+            throw coded('env.missing-tool', `起不了无头浏览器：${String(e.message).split('\n')[0]}`);
+          },
+        ).finally(() => { pagePromise = null; });
+      }
+      return await pagePromise;
     }
     // 核心帧源只用编好的渲染程序（findRenderer），没有报 env.missing-tool，不在作业里现编；终渲档在 open 时由帧源拒
-    if (source === 'core') return (core ??= await startCore({ bin: findRenderer(), maxWallMs: budget?.maxWallMs }));
+    if (source === 'core') {
+      if (core) return core;
+      if (!corePromise) {
+        corePromise = trackLaunch(startCore({ bin: findRenderer(), maxWallMs: budget?.maxWallMs }))
+          .then((src) => { core = src; return src; })
+          .finally(() => { corePromise = null; });
+      }
+      return await corePromise;
+    }
     throw coded('contract.unsupported-mode', `帧源 ${source} 这台服务器没接`);
   }
   return {
     renders,
     get: async (source, device = 'auto') => counted(await start(source, device)),
-    async stop() {
-      await Promise.allSettled([...Array.from(blenders.values(), b => b.stop()), page?.stop(), core?.stop()]);
-      blenders.clear();
-      page = null;
-      core = null;
+    stop({ timeoutMs = stopLimit } = {}) {
+      if (stopPromise) return stopPromise;
+      stopped = true;
+      stopPromise = (async () => {
+        const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : stopLimit;
+        const deadline = monotonicMs() + limit;
+        const errors = [];
+        let timedOut = false;
+
+        if (inFlight.size > 0) {
+          const waited = await raceMonotonic(Promise.allSettled([...inFlight]), deadline);
+          if (waited.timedOut) {
+            timedOut = true;
+            errors.push('source-start-timeout');
+          }
+        }
+
+        const targets = [...blenders.values(), page, core].filter(Boolean);
+        blenders.clear();
+        page = null;
+        core = null;
+
+        const results = await Promise.all(targets.map(async (src) => {
+          const left = Math.max(1, deadline - monotonicMs());
+          const grace = left > 120 ? Math.max(50, Math.floor(left * 0.6)) : left;
+          const p = stopOne(src, grace);
+          const res = await raceMonotonic(p, deadline);
+          if (res.timedOut) {
+            p.catch(() => {});
+            return { ok: false, timedOut: true, error: 'source-stop-timeout' };
+          }
+          if (!res.ok) {
+            return {
+              ok: false,
+              timedOut: Boolean(res.error?.timedOut || String(res.error?.code ?? '').startsWith('timeout.')),
+              error: String(res.error?.message ?? res.error ?? 'source-stop-failed'),
+            };
+          }
+          return { ok: true, timedOut: false };
+        }));
+
+        for (const r of results) {
+          if (r.timedOut) timedOut = true;
+          if (!r.ok) errors.push(r.error);
+        }
+        if (launchCleanupIncomplete) {
+          if (launchCleanupTimedOut) timedOut = true;
+          errors.push(...launchErrors);
+        }
+        const ok = errors.length === 0 && !timedOut && !launchCleanupIncomplete;
+        return { ok, complete: ok, timedOut, errors };
+      })();
+      return stopPromise;
     },
   };
 }
@@ -138,13 +288,69 @@ function auxChannels(rec, names, n) {
   return out;
 }
 
+function runFfmpegAsync(bin, args, { what = bin, timeoutMs = 600000, signal } = {}) {
+  signal?.throwIfAborted();
+  const spilled = spillFilter(args);
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(bin, spilled.args, { shell: false, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    } catch (e) {
+      spilled.cleanup();
+      return reject(CompError.toolUnavailable(String(bin), e, what));
+    }
+    if (child.pid) registerManagedPid(child.pid, { detached: false });
+    const errChunks = [];
+    let errBytes = 0;
+    child.stderr?.on('data', (chunk) => {
+      if (errBytes < 65536) { errChunks.push(chunk); errBytes += chunk.length; }
+    });
+    let settled = false, timedOut = false, aborted = false;
+    const deadline = monotonicMs() + Math.max(1, timeoutMs);
+    let timer;
+    const killChild = () => {
+      if (child.pid) killProcessTreePid(child.pid);
+      try { child.kill('SIGKILL'); } catch {}
+    };
+    const arm = () => {
+      const left = deadline - monotonicMs();
+      if (left <= 0) { timedOut = true; killChild(); return; }
+      timer = setTimeout(arm, Math.max(1, Math.ceil(left)));
+    };
+    arm();
+    const onAbort = () => { aborted = true; killChild(); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const done = (fn) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      if (child.pid) unregisterManagedPid(child.pid);
+      spilled.cleanup();
+      fn();
+    };
+    child.once('error', (e) => done(() => reject(CompError.toolUnavailable(bin, e, what))));
+    child.once('close', (code, sig) => done(() => {
+      if (aborted || signal?.aborted) return reject(signal?.reason ?? coded('signal.sigterm', `${what} 已中止`));
+      if (timedOut) return reject(CompError.toolTimeout(what, timeoutMs));
+      if (code !== 0) {
+        const stderr = Buffer.concat(errChunks).toString('utf8');
+        return reject(new CompError('failure.ffmpeg', `${what}：${bin} 退出码 ${code ?? sig}：${stderr.trim().split('\n').slice(-3).join(' | ')}`));
+      }
+      resolve();
+    }));
+  });
+}
+
 /**
  * 一个镜头渲好的帧：颜色转 EXR（场景线性，comp 的输入）和 PNG（过 comp 同一条显示变换，给联系表）。
  * EXR 由 verify/exr 的写入器写（ZIPS，32 位），verify/exr 的读取器读得回来（FFmpeg 的 EXR 编码器不写 pixelAspectRatio，那边读不了）；
  * 通道是 R、G、B、A，加上 embed（delivery.layers 点名的辅助层）的 <层>.<分量>，comp 和预览只读颜色。
+ * 异步执行 FFmpeg 并响应 signal 中止，避免同步阻塞服务主线程导致停机超时失守。
  */
-function convertShot(records, shot, { dir, fps, lutPath, viewChain, paperLinear, embed = [] }) {
+async function convertShot(records, shot, { dir, fps, lutPath, viewChain, paperLinear, embed = [], signal }) {
   if (!records.length) return;
+  signal?.throwIfAborted();
   const { ffmpeg } = compTools();
   const [h, w] = records[0].shape;
   const seq = join(dir, 'seq');
@@ -153,13 +359,14 @@ function convertShot(records, shot, { dir, fps, lutPath, viewChain, paperLinear,
   mkdirSync(join(dir, 'exr'), { recursive: true });
   mkdirSync(join(dir, 'png'), { recursive: true });
   for (const [i, r] of records.entries()) {
+    signal?.throwIfAborted();
     const p = planar(readFileSync(r.color), w, h, paperLinear), n = w * h;
     const [G, B, R, A] = [0, 1, 2, 3].map((at) => new Float32Array(p.buffer, p.byteOffset + at * n * 4, n));
     writeFileSync(join(seq, `${pad(i)}.exr`), writeExr({ width: w, height: h, compression: 2, channels: { R, G, B, A, ...auxChannels(r, embed, n) } }));
   }
   const filter = branchFilter({ id: shot.id, colorRef: shot.colorRef, count: records.length, transfer: 'linear' }, { size: [w, h], fps: parseFps(fps), view: { lutPath, shaper: VIEW_SHAPER, ...(viewChain ? { chain: viewChain } : {}) } });
-  runTool(ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-f', 'image2', '-framerate', fps, '-start_number', '0', '-i', join(seq, '%04d.exr'),
-    '-filter_complex', `[0:v]${filter},format=rgb24[o]`, '-map', '[o]', '-start_number', '0', join(seq, '%04d.png')], { what: '预览 PNG', timeoutMs: ffmpegTimeoutMs(records.length, [w, h]) });
+  await runFfmpegAsync(ffmpeg, ['-hide_banner', '-nostdin', '-v', 'error', '-y', '-f', 'image2', '-framerate', fps, '-start_number', '0', '-i', join(seq, '%04d.exr'),
+    '-filter_complex', `[0:v]${filter},format=rgb24[o]`, '-map', '[o]', '-start_number', '0', join(seq, '%04d.png')], { what: '预览 PNG', timeoutMs: ffmpegTimeoutMs(records.length, [w, h]), signal });
   records.forEach((r, i) => {
     r.exr = join(dir, 'exr', `l${pad(r.frame - shot.in)}.exr`);
     r.png = join(dir, 'png', `f${pad(r.frame)}.png`);
@@ -399,7 +606,7 @@ const floatsOf = (buf) => new Float32Array(buf.buffer.slice(buf.byteOffset, buf.
  *   容差档帧源（determinism 是 tolerance）出的一段连续帧里混了几轮的帧时查接缝尖峰，有尖峰就让这个镜头这一版的缓存失效、把旧帧在这一轮重渲。
  * shortcut: 抽样帧（不连续）不查接缝，相邻帧差在抽样间隔上没有可比性；要查时改渲连续区间。
  */
-export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool, signal, lutPath, viewChain, onFrame, cache, engineRoot }) {
+export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool, signal, lutPath, viewChain, onFrame, onInFlightGpu, cache, engineRoot }) {
   const events = eventsTable(film);
   const records = [], shots = [], versions = {};
   const want = layersOf(film, tier), aux = want.filter((name) => name !== 'color');
@@ -470,10 +677,37 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
     };
     const render = async (frame) => {
       signal?.throwIfAborted();
-      session ??= await (await pool.get(source)).open(shotInput(film, shot.id, events), { lock, tier, workspace: join(dir, 'layers'), filmDir: filmDirOf(shot, filmDir) });
+      const threeSig = source === 'three' && signal ? [{ signal }] : [];
+      session ??= await (await pool.get(source)).open(shotInput(film, shot.id, events), { lock, tier, workspace: join(dir, 'layers'), filmDir: filmDirOf(shot, filmDir) }, ...threeSig);
+      signal?.throwIfAborted();
       const t0 = monotonicMs();
-      const r = await session.render(frame - shot.in, {}, [...want, 'meta']);
-      const elapsed = monotonicMs() - t0;
+      let r;
+      try {
+        r = await session.render(frame - shot.in, {}, [...want, 'meta'], ...threeSig);
+      } catch (e) {
+        const elapsed = Math.max(0, monotonicMs() - t0);
+        if (signal?.aborted) {
+          if (source === 'three') {
+            gpuMs += elapsed;
+            onInFlightGpu?.(elapsed / 1000, { source });
+          } else {
+            onInFlightGpu?.(0, { source, unmetered: 'inflight-unmetered' });
+          }
+        } else {
+          // 帧源中途抛错：非参数预检拒绝的错误一律保留已耗显卡秒并传递缺口，防止漏计失败帧或误报完整
+          const preflightReject = e?.code === 'usage.bad-argument' || e?.code === 'contract.unsupported-output' || e?.code === 'contract.unsupported-option' || e?.code === 'contract.shutter-conflict';
+          if (!preflightReject) {
+            if (source === 'three') {
+              gpuMs += elapsed;
+              onInFlightGpu?.(elapsed / 1000, { source, unmetered: 'source-error-inflight' });
+            } else {
+              onInFlightGpu?.(0, { source, unmetered: 'source-error-inflight' });
+            }
+          }
+        }
+        throw e;
+      }
+      const elapsed = Math.max(0, monotonicMs() - t0);
       gpuMs += elapsed;
       onFrame?.(elapsed / 1000);
       const metaPath = join(dir, `f${pad(frame)}.meta.json`);
@@ -552,10 +786,13 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
         } else if (check.checked) seam = 'ok';
       }
     } finally {
-      await session?.close();
+      try {
+        await session?.close();
+      } catch { /* 页面关闭失败不掩盖主异常或取消，交由 pool.stop() 统一清理浏览器 */ }
     }
+    signal?.throwIfAborted();
     const paperLinear = source === 'three' && shot.colorRef === 'display' ? parseHexLinear(film.style?.tokens?.paper) : null;
-    convertShot(mine, shot, { dir, fps: film.output.fps, lutPath, viewChain, paperLinear, embed });
+    await convertShot(mine, shot, { dir, fps: film.output.fps, lutPath, viewChain, paperLinear, embed, signal });
     records.push(...mine);
     if (keyed && frames.length) versions[shot.id] = { entry: entryOf(frames[0]), hit: live.size === 0 };
     shots.push({ shot: shot.id, renderedFrames: live.size, cachedFrames: mine.length - live.size, ...(seam ? { seam } : {}) });
@@ -635,7 +872,7 @@ export function layerL1(film, filmDir, rev, question) {
  * 单独的核验作业只给 cache、不给 versions：每个镜头都真跑，不读记录、过了也不记；没过同样作废终渲档这一版，再加 records 所在的那一档（tier，核验作业给）。
  * records 里有、shots 没点名的镜头不跑纯函数门，但它的帧包围盒没过时同样作废。两个都不给就只跑门。
  */
-export async function layerL2({ film, lock, filmDir, shots, records, pool, scratch, signal, onGpu, cache, versions, tier, engineRoot }) {
+export async function layerL2({ film, lock, filmDir, shots, records, pool, scratch, signal, onGpu, onInFlightGpu, cache, versions, tier, engineRoot }) {
   const diagnostics = [];
   const gates = [];
   const events = eventsTable(film);
@@ -740,24 +977,50 @@ export async function layerL2({ film, lock, filmDir, shots, records, pool, scrat
       continue;
     }
     if (version) cache.putShotVerification(version.entry, { l2: { shot: shot.id, ok: false, status: 'running' } });
-    const src = await pool.get(renderingOf(shot).source, 'cpu');
+    const shotSource = renderingOf(shot).source;
+    const src = await pool.get(shotSource, 'cpu');
+    const threeSig = shotSource === 'three' && signal ? [{ signal }] : [];
     let n = 0;
     const adapter = {
       open: async () => {
         const ws = join(scratch, `${shot.id}-gate-${n++}`);
-        const s = await src.open(shotInput(film, shot.id, events), { lock, tier: 'draft', workspace: ws, filmDir: filmDirOf(shot, filmDir) });
+        const s = await src.open(shotInput(film, shot.id, events), { lock, tier: 'draft', workspace: ws, filmDir: filmDirOf(shot, filmDir) }, ...threeSig);
         return {
           render: async (frame) => {
             signal?.throwIfAborted();
             const t0 = monotonicMs();
-            const r = await s.render(frame - shot.in, {}, ['color']);
-            const elapsed = monotonicMs() - t0;
+            let r;
+            try {
+              r = await s.render(frame - shot.in, {}, ['color'], ...threeSig);
+            } catch (e) {
+              const elapsed = Math.max(0, monotonicMs() - t0);
+              if (signal?.aborted) {
+                if (shotSource === 'three') {
+                  gpuMs += elapsed;
+                  onGpu?.(elapsed / 1000);
+                } else {
+                  onInFlightGpu?.(0, { source: shotSource, unmetered: 'inflight-unmetered' });
+                }
+              } else {
+                const preflightReject = e?.code === 'usage.bad-argument' || e?.code === 'contract.unsupported-output' || e?.code === 'contract.unsupported-option' || e?.code === 'contract.shutter-conflict';
+                if (!preflightReject) {
+                  if (shotSource === 'three') {
+                    gpuMs += elapsed;
+                    onInFlightGpu?.(elapsed / 1000, { source: shotSource, unmetered: 'source-error-inflight' });
+                  } else {
+                    onInFlightGpu?.(0, { source: shotSource, unmetered: 'source-error-inflight' });
+                  }
+                }
+              }
+              throw e;
+            }
+            const elapsed = Math.max(0, monotonicMs() - t0);
             gpuMs += elapsed;
             onGpu?.(elapsed / 1000);
             const b = readFileSync(join(ws, r.layers.color.file));
             return new Float32Array(b.buffer, b.byteOffset, b.length / 4);
           },
-          close: () => s.close(),
+          close: () => Promise.resolve().then(() => s.close()).catch(() => {}),
         };
       },
     };

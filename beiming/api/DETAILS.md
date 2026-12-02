@@ -121,3 +121,13 @@ node beiming/api/cli.mjs render --id f_001 --wait 30 --json '{"tier":"draft"}'
   - `verifyDeliveryBundle(dir)` 强制校验 `checksOk && report.ok === (checksOk && report.verification?.ok !== false)`：纯 `comp` 交付包仍须 `checksOk && report.ok === true`，硬门未过的交付包须 `report.ok === false` 才过完整性复验，错配（如 `ok: true` 配 `verification.ok: false`）或 `checks` 失败一律拒收。
   - 改动后运行 `BEIMING_BLENDER=/nonexistent/blender node --test beiming/api/m1b-visual-review.test.mjs` 与 `node --test beiming/comp/comp.test.mjs`。
 
+## 信号收尾、浏览器防抢退与用量保全
+
+- **关闭浏览器启动器信号接管与受管进程树**：`beiming/host/page/gpu.mjs` 默认经 `chromium.launchServer({ host: '127.0.0.1', ... })` + `chromium.connect` 启动无头浏览器并显式设置 `handleSIGINT/SIGTERM/SIGHUP: false`（支持显式 `launcher` 注入，并按原型比对兼容测试覆写 `chromium.launch`），全部单调计时采用 `process.hrtime.bigint()`。启动参数附加进程级唯一 `--beiming-launch=` 标签并记录启动前直接子进程基线，握手完成前收到原始字符串（如 `'canceled'`）中止时亦可立即强杀已拉起的浏览器子进程；启动超时或 `stop({ timeoutMs })` 超过单调时钟上限（默认 10 秒）时经 `onCleanupStatus` 与结构化 `RenderError`（`cleanupIncomplete: true, timedOut: true`）上报并强杀受管进程树、关闭 WS 监听端口与含长连接的静态服务。`beiming/sources/legacy-page` 公开 `open()` 同样透传 `signal` 与 `stopTimeoutMs` 至启动、页面初始化与 GPU 探测，并与静态服务共用单调清理期限。
+- **独立监督进程、零阻塞硬截止与监督生命周期绑定（`shutdown.mjs`、`cli.mjs`、`server.mjs`、`work.mjs`、`pipeline.mjs`）**：
+  - `node beiming/api/cli.mjs serve` 支持 `--stop-timeout <ms>`（正整数 1..2147483647，默认 30000；非法值退出码 2），由不执行阻塞操作的独立监督进程（`superviseServerProcess`）托管服务工作进程：POSIX 下工作进程独立成组（`detached: true`），运行期经 IPC 实时同步受管子进程清单（`managed-pids`）与逐帧轻量用量检查点（`usage`），并在收到停止信号瞬间启动非阻塞异步后代预扫；硬截止路径零同步 `ps` / 串行 PowerShell（POSIX 直接按受管组与工作进程组强杀，Windows 并发执行 `taskkill /PID <pid> /T /F` 并严格限幅等待），输出刷写设独立上限且显式捕获 `stdout`/`stderr` 的 `EPIPE` 避免管道断开拖垮监督进程。
+  - 托管工作进程内同步安装预热共享内存 Worker 看门狗（共享内存直读受管 PID 登记与父监督进程存活）并屏蔽收尾期抢先 `process.exit`，同时监听监督 IPC `disconnect`：当监督进程被按 PID 直接终止（含 Windows `child.kill('SIGTERM')`）时工作进程立即关停并释放 HTTP 监听端口。`pipeline.mjs` 预览转码改用异步可中止 `spawn` 执行 FFmpeg 并登记受管 PID。
+  - `api.close()` 在停止监听前同步关闭新作业与审片准入（读体前后与入队前均校验），关停期间已接收请求返回 HTTP 503（`busy.rev-conflict`）且不入队；若关停发生在审片原尺寸关键帧补渲完成之后、进入 L5 准入检查之前，跳过模型调用的同时独立结算已完成补渲帧数与显卡秒进片级账本。并发审片共享补渲失败时各请求使用私有错误对象不重复计费；审片补渲失败叠加片级账本写失败时按请求标识原地合并缺口记录，保留两类错误且绝不把同一份已核实用量汇总两次。
+  - 作业与审片逐帧确认/在途回调均实时推送检查点，先登记计量证据再落盘 `outcome.json`、片级账本与队列结算记录；`BEIMING_USAGE_RECEIPT` 路径校验全程 `try/catch` 隔离（如 `/dev/null/usage.json`）并拒绝覆盖源码/媒体/未核验文件、末级符号链接与任意层级现存祖先悬空符号链接。凡清理超时或失败、帧源中途抛错、在途未计量或落盘失败，均保留已核实帧数与耗时、传递 `usageComplete: false` / `costGap` / `pendingSettlement`，回执省略完整 `cost` 并保留 `partialCost` 与 `usageRecords`，绝不报假完整。
+  - 改动后运行 `node --test beiming/host/page/signal-shutdown.test.mjs beiming/api/signal-shutdown.test.mjs beiming/sources/legacy-page/legacy-page.test.mjs`。
+

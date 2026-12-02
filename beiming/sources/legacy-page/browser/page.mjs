@@ -37,7 +37,7 @@ import { faultWatch, renderInfo } from './lib/inject.mjs';
 import { patchMiss, patchCheck, watchPatchModules, PATCH_TAG } from './lib/patch-check.mjs';
 import {
   chromeArgs, chromeExecutable, defaultAngle, isSoftwareRenderer, SOFTWARE_RENDERER,
-  resolveAngle, resolveGpuPolicy, launchBrowser, probeGpu, enforceGpu,
+  resolveAngle, resolveGpuPolicy, launchBrowser, closeBrowserBounded, raceAbort, raceDeadline, probeGpu, enforceGpu,
 } from '../../../host/page/gpu.mjs';
 
 export { chromeArgs, chromeExecutable, defaultAngle, isSoftwareRenderer, SOFTWARE_RENDERER };
@@ -60,7 +60,13 @@ async function serve() {
   }
   return server;
 }
-export async function closeServer() { if (server) { const s = await server; server = null; await s.close(); } }
+export async function closeServer({ timeoutMs = 10_000 } = {}) {
+  if (!server) return;
+  const s = await server;
+  server = null;
+  const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10_000;
+  await raceDeadline(Promise.resolve().then(() => s.close()).catch(() => {}), performance.now() + limit, () => {});
+}
 
 // --size WxH（偶数，H.264 yuv420p 的要求）；写了多次以最后一次为准。兼容旧接口：出错直接退出码 2（events.mjs 在用）
 export function takeSize(args, def = [1920, 1040]) {
@@ -107,7 +113,6 @@ export const readyTimeoutMs = () => {
   const s = Number(process.env.BEIMING_READY_TIMEOUT);
   return Number.isFinite(s) && s > 0 ? s * 1000 : 180000;
 };
-const sleep = ms => new Promise(r => setTimeout(r, ms).unref());
 const abortion = signal => new Promise((_, reject) => {
   if (signal.aborted) reject(signal.reason);
   else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
@@ -152,20 +157,22 @@ const stderrLog = { info: m => console.error(m), warn: m => console.error(`[提�
  *   requests  Map<仓库相对路径, HTTP 状态>：页面从本地服务器加载过的文件（镜头缓存据此算依赖）
  */
 export async function openFilm(dir, {
-  w = 1920, h = 1040, query = '', handleSignals = true, signal, render = null,
+  w = 1920, h = 1040, query = '', handleSignals = false, signal, stopTimeoutMs = 10_000, render = null,
   gpu, angle, allowNetwork = false, lenientAssets = false, allowGlErrors = false,
   contract = true, pageQa = false, readyTimeoutMs: readyMs = readyTimeoutMs(), hintAfterMs = 15000, log = quiet, life = null,
 } = {}) {
   const { rel } = locateFilm(dir);
   const { angle: ANGLE, source: angleSource } = resolveAngle(angle);
   const policy = resolveGpuPolicy(gpu);
+  const stopLimit = Number.isFinite(stopTimeoutMs) && stopTimeoutMs > 0 ? stopTimeoutMs : 10_000;
   if (signal?.aborted) throw signal.reason;
-  const srv = await serve();
+  const srv = await raceAbort(serve(), signal);
   srv.allowRoot(path.resolve(dir));
   const origin = `http://127.0.0.1:${srv.port}`;
-  const browser = await launchBrowser({ angle: ANGLE, handleSignals });
+  if (signal?.aborted) throw signal.reason;
+  const browser = await launchBrowser({ angle: ANGLE, handleSignals, signal, stopTimeoutMs: stopLimit });
   let closing = null, unregister = () => {};
-  const close = () => (closing ??= (unregister(), Promise.race([browser.close().catch(() => {}), sleep(10000)])));
+  const close = ({ timeoutMs = stopLimit } = {}) => (closing ??= (unregister(), closeBrowserBounded(browser, timeoutMs)));
   if (life) unregister = life.closer(close);
   let fatal = null, rejectFailed;
   const failed = new Promise((_, reject) => { rejectFailed = reject; });
@@ -180,14 +187,14 @@ export async function openFilm(dir, {
   const localPath = url => { try { const u = new URL(url); return u.origin === origin ? decodeURIComponent(u.pathname).replace(/^\/+/, '') : null; } catch { return null; } };
   let phase = '打开页面';
   try {
-    const page = await browser.newPage({ viewport: { width: w, height: h }, deviceScaleFactor: 1 });
-    await page.addInitScript(faultWatch);
-    await watchPatchModules(page);
-    await page.addInitScript(renderInfo, {
+    const page = await raceAbort(browser.newPage({ viewport: { width: w, height: h }, deviceScaleFactor: 1 }), signal);
+    await raceAbort(page.addInitScript(faultWatch), signal);
+    await raceAbort(watchPatchModules(page), signal);
+    await raceAbort(page.addInitScript(renderInfo, {
       fps: render?.fps ?? null, width: w, height: h, profile: render?.profile ?? null,
       frameCount: render?.frameCount ?? null, contract: CONTRACT_VERSION,
-    });
-    await page.route('**/*', route => {
+    }), signal);
+    await raceAbort(page.route('**/*', route => {
       const url = route.request().url();
       if (url.startsWith(origin + '/') || url.startsWith('data:') || url.startsWith('blob:')) return route.continue();
       external.push(url);
@@ -197,10 +204,10 @@ export async function openFilm(dir, {
         hint: '渲染必须离线可复现：把这个文件下载进作品目录（或 assets/），改成相对路径；确实要联网就加 --allow-network（会记进 run.json）',
       }));
       return route.abort('blockedbyclient');
-    });
+    }), signal);
     if (pageQa) {
       const { installPageQa } = await import('./lib/page-qa.mjs');
-      await installPageQa(page, origin);
+      await raceAbort(installPageQa(page, origin), signal);
     }
     page.on('pageerror', e => {
       const where = String(e.stack ?? '').split('\n').slice(1, 3).map(s => s.trim()).join(' ← ');
@@ -282,9 +289,9 @@ export async function openFilm(dir, {
       throw e;
     } finally { clearTimeout(hint); }
     check();
-    await patchCheck(page, '页面就绪之前：');
+    await raceAbort(patchCheck(page, '页面就绪之前：'), signal);
     phase = '读 GPU';
-    const probe = await probeGpu(page);
+    const probe = await raceAbort(probeGpu(page), signal);
     const { software, warnings: gpuWarn } = enforceGpu(probe, policy, { angle: ANGLE });
     for (const m of gpuWarn) warn(m, 'software-gl-allowed');
     const info = {
@@ -292,7 +299,7 @@ export async function openFilm(dir, {
       browserVersion: browser.version(), executable: chromeExecutable() ?? 'chromium-headless-shell（Playwright 自带）', args: chromeArgs(ANGLE),
     };
     let pageContract = null;
-    if (contract) { phase = '核对页面约定'; pageContract = await readContract(page, dir); }
+    if (contract) { phase = '核对页面约定'; pageContract = await raceAbort(readContract(page, dir), signal); }
     check();
     let cdp = null;
     /** 截一帧：png（CDP，optimizeForSpeed，与 Playwright PNG 像素一致）或 jpeg（Playwright，quality 默认 95） */
@@ -308,7 +315,9 @@ export async function openFilm(dir, {
     };
     return { browser, page, gpu: probe.renderer, info, contract: pageContract, check, close, failed, warnings, requests, external, capture, origin };
   } catch (e) {
-    await close();
+    await close({ timeoutMs: stopLimit }).catch(() => {
+      if (e && typeof e === 'object') e.cleanupIncomplete = true;
+    });
     if (e?.name === 'TimeoutError') throw new RenderError('timeout.page', `${phase}超时：${dir}/index.html`, { hint: '页面打开太慢：先看上面的报错；重场景冷启动确实慢就调大 --ready-timeout' });
     throw e;
   }

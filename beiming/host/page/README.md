@@ -4,7 +4,7 @@ three 帧源这一对里的宿主：拥有设备（无头、静音的浏览器�
 
 | 文件 | 在哪跑 | 管什么 |
 |---|---|---|
-| `host.mjs` | node | `startSource({ cards })`：起本机静态服务和一个浏览器进程，交回 `{ caps, open, stop }`（`caps` 经 `withProbeCaps` 附带场景探针能力，会话额外提供 `probe(f, q)`）。`caps`、`open` 是帧源接口；`stop` 关掉这个进程，起、停进程不属于帧源接口。`cards` 是给帧源的卡目录（相对 `beiming/`），默认空。`loadCards(dirs)`：读卡文件、过校验、算内容哈希；`resolveServed`、`startServer`：静态服务路径白名单与实路径校验 |
+| `host.mjs` | node | `startSource({ cards, handleSignals = false, signal, stopTimeoutMs })`：起本机静态服务和一个浏览器进程，交回 `{ caps, open, stop }`（`caps` 经 `withProbeCaps` 附带场景探针能力，会话额外提供 `probe(f, q)`）。默认经 `gpu.mjs` 关闭 Playwright 信号接管，避免中断时抢先退出；支持通过 `signal` 中止启动与渲染，`stop({ timeoutMs })` 按单调时钟上限收尾，超时强杀浏览器进程树并强制关闭静态服务。`loadCards(dirs)`：读卡文件、过校验、算内容哈希；`resolveServed`、`startServer`：静态服务路径白名单与实路径校验 |
 | `runtime.js` | 页面 | 搭 `ctx`、调一次 `build`（「卡加数据」模式跑固定装载脚本）、`ctx.cards.use`、驱动 `state`、量元数据（将文字框按输出画幅比例缩放、并入卡交的文字框和读数）以及在 `render` 中附带场景探针读数 |
 | `measure.js` | 页面、node | 量元数据的算式：投影到屏幕、包围盒、屏占、平面深度范围、锚点、画面统计；场景查询的算式 `answerQuery` |
 | `clock.js` | 页面、node | 量耗时的单调时钟。全链路只有这一处读时钟，读数只进元数据的 `timing` |
@@ -38,6 +38,6 @@ node 和页面之间：`open`、`render`、`query` 进页面前先落成纯数�
 
 只配 three 的渲染器；不接资产，`ctx.assets.load`、`ctx.anchor` 一调就报错（锚点来自镜头的 `meta(f)` 和所装的卡的 `meta(f)`；落在相机平面上、透视除法除数 `w = 0` 的，元数据那一帧报错，`anchor` 查询只要世界坐标、照答，见 `DETAILS.md`）；叠加层展开要用的那张卡还没有，带叠加层的镜头装不了；带入口文件的镜头没有数据轨道（`ctx.tracks.apply` 是空操作）；数据卡产出的轨道除了相机都没有地方写，带着这种卡的镜头装不了；带入口文件的镜头里后期类的卡没有地方放（后期链只有固定装载脚本接）；镜头与卡交的文字框 `bbox2d` 由宿主按 `facts.size / ctx.size` 换算到本帧实际输出尺寸；片子描述所在的目录必须在静态服务放行的目录里。
 
-浏览器启动参数取自同目录 `gpu.mjs` 的 `chromeArgs()`，另加 `--mute-audio`。静态服务只绑本机地址，只放行 `beiming/`、three 的构建目录，以及 `fonts/` 与 `routes/c-style/fonts/` 下锁定的字体文件（woff2 与 `fonts.json`）。
+浏览器统一经同目录 `gpu.mjs` 的 `launchBrowser({ angle, handleSignals: false, extraArgs: ['--mute-audio'] })` 启动（默认经 `chromium.launchServer` + `connect` 持有真实受管子进程与监听端口，并关闭 Playwright 对 `SIGINT`/`SIGTERM`/`SIGHUP` 的接管；超时强杀受管进程树并关闭监听端口）。静态服务只绑本机地址，关闭时主动释放空闲与残留连接，只放行 `beiming/`、three 的构建目录，以及 `fonts/` 与 `routes/c-style/fonts/` 下锁定的字体文件（woff2 与 `fonts.json`）。
 
 测试：`node --test 'beiming/host/page/*.test.mjs'`；卡和固定装载的实渲核对在 `beiming/cards/m1a-cards.test.mjs`。
