@@ -14,7 +14,7 @@ import { isCalendarDate } from '../cards/status.mjs';
 import { isPlainObject, withFileLock } from '../jobs/ledger.mjs';
 import { checkExtra } from '../verify/predicates.mjs';
 import { escapeHtml } from './board.mjs';
-import { hasDuplicateJsonKeys, hasPrivateMarker, listRegularTargets, publishFilesAtomic } from './publish.mjs';
+import { hasDuplicateJsonKeys, hasPrivateMarker, listRegularTargets, publishFilesAtomic, sanitizeNightlyRebuildDetail } from './publish.mjs';
 import { scanQuestionLeaks } from './validate-question.mjs';
 
 export { hasDuplicateJsonKeys };
@@ -355,7 +355,28 @@ function normalizeIndicator(raw, kind) {
   const o = plainObj(raw, `fourIndicators.${kind}`);
   if (Object.hasOwn(o, 'value') && Object.hasOwn(o, 'display') && Object.keys(o).every((k) => ['value', 'display', 'detail'].includes(k))) {
     if (o.value !== null && (typeof o.value !== 'number' || !Number.isFinite(o.value))) bad(`fourIndicators.${kind}.value 非法`, RangeError);
-    return { value: o.value, display: nonEmptyText(o.display, `fourIndicators.${kind}.display`), detail: o.detail ?? null };
+    let display = nonEmptyText(o.display, `fourIndicators.${kind}.display`);
+    let value = o.value;
+    let detail = o.detail ?? null;
+    if (kind === 'controllability' && isPlainObject(detail) && detail.nightlyRebuild !== undefined && detail.nightlyRebuild !== null) {
+      const nightly = sanitizeNightlyRebuildDetail(detail.nightlyRebuild);
+      if (!nightly) bad('scoreboard.controllability.nightlyRebuild 结构非法、状态矛盾或含非公开路径');
+      detail = { ...detail, nightlyRebuild: nightly };
+      const nightlyBadge = nightly.ok
+        ? '夜间重建 通过'
+        : nightly.deadlineTriggered
+          ? '夜间重建 红灯（触发截止时间）'
+          : nightly.withinBudget === false
+            ? '夜间重建 红灯（超预算）'
+            : '夜间重建 红灯';
+      if (nightly.ok === false) {
+        value = value === null ? 0 : Math.min(value, 0);
+        display = `${nightlyBadge} · ${display}`;
+      } else if (!display.includes('夜间重建')) {
+        display = `${display} · ${nightlyBadge}`;
+      }
+    }
+    return { value, display, detail };
   }
   if (kind === 'ceiling') {
     let passed = 0, total = 0;
@@ -418,8 +439,17 @@ function normalizeIndicator(raw, kind) {
     const exact = isPlainObject(o.rebuild) ? extractTallyRate(o.rebuild.exact) : null;
     const tol = isPlainObject(o.rebuild) ? extractTallyRate(o.rebuild.tolerance) : null;
     const legacy = isPlainObject(o.rebuild) ? extractTallyRate(o.rebuild.nightlyLegacy) : null;
+    let nightly = null;
+    if (o.nightlyRebuild !== undefined && o.nightlyRebuild !== null) {
+      nightly = sanitizeNightlyRebuildDetail(o.nightlyRebuild);
+      if (!nightly) bad('scoreboard.controllability.nightlyRebuild 结构非法、状态矛盾或含非公开路径');
+    }
+    const safeDetail = nightly !== null ? { ...o, nightlyRebuild: nightly } : o;
     const rates = [gate, loc, exact, tol, legacy].filter((r) => r !== null).map((r) => r.rate);
-    if (!rates.length) return { value: null, display: '暂无', detail: o };
+    if (nightly !== null && (!rates.length || nightly.ok === false)) {
+      rates.push(nightly.ok ? 1 : 0);
+    }
+    if (!rates.length) return { value: null, display: '暂无', detail: safeDetail };
     const avg = rates.reduce((a, b) => a + b, 0) / rates.length;
     const parts = [];
     if (gate !== null) parts.push(`纯函数门 ${pct(gate.rate)}`);
@@ -433,7 +463,17 @@ function normalizeIndicator(raw, kind) {
       );
     }
     if (legacy !== null) parts.push(`旧作品夜间重建 ${pct(legacy.rate)}`);
-    return { value: avg, display: parts.join(' · '), detail: o };
+    if (nightly !== null) {
+      const nightlyBadge = nightly.ok
+        ? '通过'
+        : nightly.deadlineTriggered
+          ? '红灯（触发截止时间）'
+          : nightly.withinBudget === false
+            ? '红灯（超预算）'
+            : '红灯';
+      parts.push(`夜间重建 ${nightlyBadge}`);
+    }
+    return { value: avg, display: parts.join(' · '), detail: safeDetail };
   }
   return { value: null, display: '暂无', detail: null };
 }
