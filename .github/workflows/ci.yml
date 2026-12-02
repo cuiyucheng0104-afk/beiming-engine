@@ -1,6 +1,7 @@
 # 北冥仓库 · 持续集成：每个 PR、每次推 main 都跑；release.yml 打标签发布前整套复用（workflow_call）。
-#   filter         轻量路径分类（仅直接 pull_request 计算三点差异）：纯文档 / 作品站 PR 跳过重型 unit-node24 / render / env-smoke / windows-paths，
-#                  保留 check 与 unit (Node 22)；push main、workflow_dispatch、workflow_call（如 release.yml）一律跑全套。
+#   filter         轻量路径分类（仅直接 pull_request 计算三点差异）：纯文档 / 作品站 PR 跳过重型 unit-node24 / render / env-smoke-matrix（run_render=false），
+#                  仅触及非跨平台文档/许可/作品站静态资源/样式元数据/案例说明的 PR 跳过 windows-paths-matrix（run_windows=false），
+#                  始终保留 check 与 unit (Node 22)；push main、schedule、workflow_dispatch、workflow_call（如 release.yml）一律跑全套（含 Windows）。
 #   unit           Node 22、Python 3.12，不装浏览器与 FFmpeg：node tools/run-tests.mjs --parallel（= npm test）。
 #                  需要浏览器 / FFmpeg 的测试在这里自己跳过，到 render (tests-*) 里跑。
 #   unit-node24    Node 24、Python 3.12，轻量作业（不装浏览器、FFmpeg 与字体）：只跑不依赖浏览器与 FFmpeg 的纯单测域
@@ -17,9 +18,9 @@
 #   smoke-render   汇总 unit-node24 与 render 各路：都通过才绿。检查名与产物名（smoke-render，release.yml 取接触印与静帧）沿用拆分前，
 #                  分支保护只需要选它，不会漏掉任何一路。
 #   env-smoke      Linux、macOS、Windows 三平台：按锁文件一键装环境（tools/env/setup.mjs）并跑环境自检（tools/env/doctor.mjs）。
-#   windows-paths-matrix  Windows Server 2025 + PowerShell、去掉 Git Bash，四路并行（matrix.part）：测试按域分四片，
-#                  tests-rest 一路另跑检查与路径编码（目录联接、中文与空格路径、GBK 管道）。
-#   windows-paths  汇总 windows-paths-matrix 各路：都通过才绿；检查名沿用拆分前，分支保护只需要选它。
+#   windows-paths-matrix  Windows Server 2025 + PowerShell、去掉 Git Bash，四路并行（matrix.part）：由 filter.outputs.run_windows 门控，
+#                  测试按域分四片，tests-rest 一路另跑检查与路径编码（目录联接、中文与空格路径、GBK 管道）。
+#   windows-paths  汇总 windows-paths-matrix 各路：都通过才绿，按路径过滤跳过时清晰打印原因并退出 0；检查名沿用拆分前，分支保护只需要选它。
 # 测试一律加 --parallel：Python 组（多是单线程数值计算）与 Node 组两条流水线同时跑，吃满 4 核 runner。
 # 每个 job 在本机怎么复现、金标准首次采集后怎么提交清单、已知问题与隔离项：见 tests/ci/README.md。
 # 命令一律直接写 node <路径>，不经 npm 脚本（npm 脚本由集成负责人登记，名字变了也不影响 CI）。
@@ -77,6 +78,7 @@ jobs:
     outputs:
       docs_or_site_only: ${{ steps.classify.outputs.docs_or_site_only }}
       run_render: ${{ steps.classify.outputs.run_render }}
+      run_windows: ${{ steps.classify.outputs.run_windows }}
     steps:
       - name: 检出（仅直接 PR 触发时计算三点差异）
         if: github.event_name == 'pull_request' && !inputs.from_call
@@ -84,7 +86,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: 判定是否纯文档或作品站 PR（非直接 PR 一律跑全套）
+      - name: 判定路径分层触发条件（非直接 PR 一律跑全套）
         id: classify
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -96,6 +98,7 @@ jobs:
           if [ "$EVENT_NAME" != "pull_request" ] || [ "$FROM_CALL" = "true" ] || [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
             echo "docs_or_site_only=false" >> "$GITHUB_OUTPUT"
             echo "run_render=true" >> "$GITHUB_OUTPUT"
+            echo "run_windows=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null >> "$GITHUB_OUTPUT"
@@ -486,34 +489,75 @@ jobs:
                 if (!expected.length) { console.error("::error::EXPECTED_LEGS 不能为空"); process.exit(1); }
                 const prefix = process.env.GATE_PREFIX;
                 const matchLeg = (name, leg) => name === leg || name.endsWith(` / ${leg}`);
-                const problems = [];
+                const pendingStatuses = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
+                const hardProblems = [];
+                const pendingProblems = [];
+                const classifyJob = j => {
+                  if (j.status === "completed" && j.conclusion === "success") return;
+                  const msg = `${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`;
+                  const isPendingOnly = pendingStatuses.has(j.status) && (j.conclusion === null || j.conclusion === undefined);
+                  const target = isPendingOnly ? pendingProblems : hardProblems;
+                  if (!target.includes(msg)) target.push(msg);
+                };
                 for (const leg of expected) {
                   const hits = jobs.filter(j => matchLeg(j.name || "", leg));
-                  if (!hits.length) problems.push(`缺少矩阵一路：${leg}`);
-                  else for (const j of hits) {
-                    if (j.status !== "completed" || j.conclusion !== "success") {
-                      problems.push(`${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`);
-                    }
-                  }
+                  if (!hits.length) hardProblems.push(`缺少矩阵一路：${leg}`);
+                  else for (const j of hits) classifyJob(j);
                 }
                 const prefRe = new RegExp(`(?:^| / )${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`);
                 for (const j of jobs) {
                   if (!prefRe.test(j.name || "")) continue;
-                  if (j.status !== "completed" || j.conclusion !== "success") {
-                    const msg = `${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`;
-                    if (!problems.includes(msg)) problems.push(msg);
-                  }
+                  classifyJob(j);
                 }
-                if (problems.length) {
-                  for (const p of problems) console.error(`::error::${p}`);
+                if (hardProblems.length) {
+                  for (const p of [...hardProblems, ...pendingProblems]) console.error(`::error::${p}`);
+                  process.exit(1);
+                }
+                if (pendingProblems.length) {
+                  if (process.env.GATE_ALLOW_PENDING_RETRY === "1") {
+                    for (const p of pendingProblems) console.error(`等待 API 状态同步：${p}`);
+                    process.exit(75);
+                  }
+                  for (const p of pendingProblems) console.error(`::error::${p}`);
                   process.exit(1);
                 }
               '
             }
             if [ -n "${JOBS_JSON_FILE:-}" ]; then
-              check_legs < "$JOBS_JSON_FILE"
+              GATE_ALLOW_PENDING_RETRY=0 check_legs < "$JOBS_JSON_FILE"
             else
-              gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=100" | check_legs
+              max_retries="${GATE_POLL_MAX_RETRIES:-5}"
+              poll_interval="${GATE_POLL_INTERVAL_SEC:-5}"
+              attempt=0
+              tmp_jobs=""
+              trap '[ -n "${tmp_jobs:-}" ] && rm -f "$tmp_jobs"' EXIT
+              while true; do
+                allow_retry=0
+                if [ "$attempt" -lt "$max_retries" ]; then
+                  allow_retry=1
+                fi
+                tmp_jobs=$(mktemp)
+                if ! gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=100" > "$tmp_jobs"; then
+                  rm -f "$tmp_jobs"
+                  tmp_jobs=""
+                  echo "::error::查询 GitHub Actions 运行作业状态失败"
+                  exit 1
+                fi
+                rc=0
+                GATE_ALLOW_PENDING_RETRY="$allow_retry" check_legs < "$tmp_jobs" || rc=$?
+                rm -f "$tmp_jobs"
+                tmp_jobs=""
+                if [ "$rc" -eq 0 ]; then
+                  break
+                fi
+                if [ "$rc" -eq 75 ] && [ "$allow_retry" -eq 1 ]; then
+                  attempt=$((attempt + 1))
+                  echo "GitHub REST API 状态尚未完全同步，${poll_interval} 秒后进行第 ${attempt}/${max_retries} 次只读复查..." >&2
+                  sleep "$poll_interval"
+                  continue
+                fi
+                exit 1
+              done
             fi
           fi
 
@@ -656,41 +700,82 @@ jobs:
                 if (!expected.length) { console.error("::error::EXPECTED_LEGS 不能为空"); process.exit(1); }
                 const prefix = process.env.GATE_PREFIX;
                 const matchLeg = (name, leg) => name === leg || name.endsWith(` / ${leg}`);
-                const problems = [];
+                const pendingStatuses = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
+                const hardProblems = [];
+                const pendingProblems = [];
+                const classifyJob = j => {
+                  if (j.status === "completed" && j.conclusion === "success") return;
+                  const msg = `${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`;
+                  const isPendingOnly = pendingStatuses.has(j.status) && (j.conclusion === null || j.conclusion === undefined);
+                  const target = isPendingOnly ? pendingProblems : hardProblems;
+                  if (!target.includes(msg)) target.push(msg);
+                };
                 for (const leg of expected) {
                   const hits = jobs.filter(j => matchLeg(j.name || "", leg));
-                  if (!hits.length) problems.push(`缺少矩阵一路：${leg}`);
-                  else for (const j of hits) {
-                    if (j.status !== "completed" || j.conclusion !== "success") {
-                      problems.push(`${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`);
-                    }
-                  }
+                  if (!hits.length) hardProblems.push(`缺少矩阵一路：${leg}`);
+                  else for (const j of hits) classifyJob(j);
                 }
                 const prefRe = new RegExp(`(?:^| / )${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`);
                 for (const j of jobs) {
                   if (!prefRe.test(j.name || "")) continue;
-                  if (j.status !== "completed" || j.conclusion !== "success") {
-                    const msg = `${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`;
-                    if (!problems.includes(msg)) problems.push(msg);
-                  }
+                  classifyJob(j);
                 }
-                if (problems.length) {
-                  for (const p of problems) console.error(`::error::${p}`);
+                if (hardProblems.length) {
+                  for (const p of [...hardProblems, ...pendingProblems]) console.error(`::error::${p}`);
+                  process.exit(1);
+                }
+                if (pendingProblems.length) {
+                  if (process.env.GATE_ALLOW_PENDING_RETRY === "1") {
+                    for (const p of pendingProblems) console.error(`等待 API 状态同步：${p}`);
+                    process.exit(75);
+                  }
+                  for (const p of pendingProblems) console.error(`::error::${p}`);
                   process.exit(1);
                 }
               '
             }
             if [ -n "${JOBS_JSON_FILE:-}" ]; then
-              check_legs < "$JOBS_JSON_FILE"
+              GATE_ALLOW_PENDING_RETRY=0 check_legs < "$JOBS_JSON_FILE"
             else
-              gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=100" | check_legs
+              max_retries="${GATE_POLL_MAX_RETRIES:-5}"
+              poll_interval="${GATE_POLL_INTERVAL_SEC:-5}"
+              attempt=0
+              tmp_jobs=""
+              trap '[ -n "${tmp_jobs:-}" ] && rm -f "$tmp_jobs"' EXIT
+              while true; do
+                allow_retry=0
+                if [ "$attempt" -lt "$max_retries" ]; then
+                  allow_retry=1
+                fi
+                tmp_jobs=$(mktemp)
+                if ! gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=100" > "$tmp_jobs"; then
+                  rm -f "$tmp_jobs"
+                  tmp_jobs=""
+                  echo "::error::查询 GitHub Actions 运行作业状态失败"
+                  exit 1
+                fi
+                rc=0
+                GATE_ALLOW_PENDING_RETRY="$allow_retry" check_legs < "$tmp_jobs" || rc=$?
+                rm -f "$tmp_jobs"
+                tmp_jobs=""
+                if [ "$rc" -eq 0 ]; then
+                  break
+                fi
+                if [ "$rc" -eq 75 ] && [ "$allow_retry" -eq 1 ]; then
+                  attempt=$((attempt + 1))
+                  echo "GitHub REST API 状态尚未完全同步，${poll_interval} 秒后进行第 ${attempt}/${max_retries} 次只读复查..." >&2
+                  sleep "$poll_interval"
+                  continue
+                fi
+                exit 1
+              done
             fi
           fi
 
   windows-paths-matrix:
     name: windows-paths (${{ matrix.part }})
     needs: filter
-    if: needs.filter.outputs.run_render == 'true'
+    if: needs.filter.outputs.run_windows == 'true'
     runs-on: windows-2025
     timeout-minutes: 25
     strategy:
@@ -790,11 +875,11 @@ jobs:
         run: |
           echo "::error::工作流已取消，windows-paths 汇总门不得通过"
           exit 1
-      - name: windows-paths 各路都要通过（纯文档或作品站 PR 按路径过滤跳过时放行；任一路取消必拒）
+      - name: windows-paths 各路都要通过（非跨平台路径按 run_windows=false 跳过时放行；任一路取消必拒）
         if: always() && !cancelled()
         env:
           FILTER_RESULT: ${{ needs.filter.result }}
-          RUN_RENDER: ${{ needs.filter.outputs.run_render }}
+          RUN_WINDOWS: ${{ needs.filter.outputs.run_windows }}
           WINDOWS_RESULT: ${{ needs.windows-paths-matrix.result }}
           NEEDS_RESULTS: ${{ toJson(needs.*.result) }}
           GH_TOKEN: ${{ github.token }}
@@ -806,13 +891,13 @@ jobs:
             windows-paths (tests-rest)
         run: |
           set -euo pipefail
-          echo "filter: $FILTER_RESULT, run_render: $RUN_RENDER, windows-paths-matrix: $WINDOWS_RESULT"
+          echo "filter: $FILTER_RESULT, run_windows: $RUN_WINDOWS, windows-paths-matrix: $WINDOWS_RESULT"
           case "${NEEDS_RESULTS:-}" in
             *cancelled*|*failure*) echo "::error::上游依赖存在 cancelled 或 failure（$NEEDS_RESULTS）"; exit 1 ;;
           esac
           test "$FILTER_RESULT" = success
-          if [ "$RUN_RENDER" = false ] && [ "$WINDOWS_RESULT" = skipped ]; then
-            echo "纯文档或作品站 PR，已跳过 windows-paths"
+          if [ "$RUN_WINDOWS" = false ] && [ "$WINDOWS_RESULT" = skipped ]; then
+            echo "PR 仅触及纯文档/许可/作品站静态资源/样式元数据/案例说明等非跨平台路径（run_windows=false），已跳过 windows-paths-matrix 并放行必需汇总门"
             exit 0
           fi
           test "$WINDOWS_RESULT" = success
@@ -840,33 +925,74 @@ jobs:
                 if (!expected.length) { console.error("::error::EXPECTED_LEGS 不能为空"); process.exit(1); }
                 const prefix = process.env.GATE_PREFIX;
                 const matchLeg = (name, leg) => name === leg || name.endsWith(` / ${leg}`);
-                const problems = [];
+                const pendingStatuses = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
+                const hardProblems = [];
+                const pendingProblems = [];
+                const classifyJob = j => {
+                  if (j.status === "completed" && j.conclusion === "success") return;
+                  const msg = `${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`;
+                  const isPendingOnly = pendingStatuses.has(j.status) && (j.conclusion === null || j.conclusion === undefined);
+                  const target = isPendingOnly ? pendingProblems : hardProblems;
+                  if (!target.includes(msg)) target.push(msg);
+                };
                 for (const leg of expected) {
                   const hits = jobs.filter(j => matchLeg(j.name || "", leg));
-                  if (!hits.length) problems.push(`缺少矩阵一路：${leg}`);
-                  else for (const j of hits) {
-                    if (j.status !== "completed" || j.conclusion !== "success") {
-                      problems.push(`${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`);
-                    }
-                  }
+                  if (!hits.length) hardProblems.push(`缺少矩阵一路：${leg}`);
+                  else for (const j of hits) classifyJob(j);
                 }
                 const prefRe = new RegExp(`(?:^| / )${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`);
                 for (const j of jobs) {
                   if (!prefRe.test(j.name || "")) continue;
-                  if (j.status !== "completed" || j.conclusion !== "success") {
-                    const msg = `${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`;
-                    if (!problems.includes(msg)) problems.push(msg);
-                  }
+                  classifyJob(j);
                 }
-                if (problems.length) {
-                  for (const p of problems) console.error(`::error::${p}`);
+                if (hardProblems.length) {
+                  for (const p of [...hardProblems, ...pendingProblems]) console.error(`::error::${p}`);
+                  process.exit(1);
+                }
+                if (pendingProblems.length) {
+                  if (process.env.GATE_ALLOW_PENDING_RETRY === "1") {
+                    for (const p of pendingProblems) console.error(`等待 API 状态同步：${p}`);
+                    process.exit(75);
+                  }
+                  for (const p of pendingProblems) console.error(`::error::${p}`);
                   process.exit(1);
                 }
               '
             }
             if [ -n "${JOBS_JSON_FILE:-}" ]; then
-              check_legs < "$JOBS_JSON_FILE"
+              GATE_ALLOW_PENDING_RETRY=0 check_legs < "$JOBS_JSON_FILE"
             else
-              gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=100" | check_legs
+              max_retries="${GATE_POLL_MAX_RETRIES:-5}"
+              poll_interval="${GATE_POLL_INTERVAL_SEC:-5}"
+              attempt=0
+              tmp_jobs=""
+              trap '[ -n "${tmp_jobs:-}" ] && rm -f "$tmp_jobs"' EXIT
+              while true; do
+                allow_retry=0
+                if [ "$attempt" -lt "$max_retries" ]; then
+                  allow_retry=1
+                fi
+                tmp_jobs=$(mktemp)
+                if ! gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=100" > "$tmp_jobs"; then
+                  rm -f "$tmp_jobs"
+                  tmp_jobs=""
+                  echo "::error::查询 GitHub Actions 运行作业状态失败"
+                  exit 1
+                fi
+                rc=0
+                GATE_ALLOW_PENDING_RETRY="$allow_retry" check_legs < "$tmp_jobs" || rc=$?
+                rm -f "$tmp_jobs"
+                tmp_jobs=""
+                if [ "$rc" -eq 0 ]; then
+                  break
+                fi
+                if [ "$rc" -eq 75 ] && [ "$allow_retry" -eq 1 ]; then
+                  attempt=$((attempt + 1))
+                  echo "GitHub REST API 状态尚未完全同步，${poll_interval} 秒后进行第 ${attempt}/${max_retries} 次只读复查..." >&2
+                  sleep "$poll_interval"
+                  continue
+                fi
+                exit 1
+              done
             fi
           fi

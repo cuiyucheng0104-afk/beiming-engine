@@ -60,7 +60,12 @@
 
 ## CI 的 job，以及在本机怎么复现
 
-工作流在 `.github/workflows/ci.yml`：filter、unit、unit-node24、check、render（tests-beiming、tests-beiming-api、tests-beiming-bench、tests-engine、tests-rest、smoke 六路并行）、smoke-render（汇总 unit-node24 与 render 各路）、env-smoke-matrix（三平台自检）、env-smoke（汇总 env-smoke-matrix）、windows-paths-matrix（Windows 四路并行）、windows-paths（汇总 windows-paths-matrix）。直接由 `pull_request` 触发时，`filter` 用 `git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null` 判定变更是否仅限纯文档（根部 `README.md`/`CHANGELOG.md`/`CONTRIBUTING.md`/`CODE_OF_CONDUCT.md`/`SECURITY.md`、`changelog.d/*.md`、`.github/pull_request_template.md`、`.github/ISSUE_TEMPLATE/*.{md,yml,yaml}`、`docs/**/*.md` 大小写不敏感排除 `docs/style-baselines/` 与 `docs/rights/`）或作品站（`site/` 排除被 `run-tests.mjs` 发现的测试文件）；命中时保留 `check` 与 `unit (Node 22)`，跳过 `unit-node24`、`render`、`env-smoke-matrix` 与 `windows-paths-matrix`（非矩阵汇总门 `smoke-render`、`env-smoke` 与 `windows-paths` 在 `filter` 成功且对应上游跳过时绿灯放行，不卡分支保护）。推送 `main`、手动 `workflow_dispatch` 与 `release.yml` 复用（`workflow_call`）一律跑全套。下面每条命令都与 job 里的一致，在仓库根目录运行。每个 job 都检出完整历史（`fetch-depth: 0`）：金标准清单的源提交以及 `check-all` 的 `floorgate` 步骤计算 `merge-base` 都要在本仓库里找得到，浅克隆会报「找不到」或取不到基准。
+工作流在 `.github/workflows/ci.yml`：filter、unit、unit-node24、check、render（tests-beiming、tests-beiming-api、tests-beiming-bench、tests-engine、tests-rest、smoke 六路并行）、smoke-render（汇总 unit-node24 与 render 各路）、env-smoke-matrix（三平台自检）、env-smoke（汇总 env-smoke-matrix）、windows-paths-matrix（Windows 四路并行）、windows-paths（汇总 windows-paths-matrix）。直接由 `pull_request` 触发时，`filter` 用 `git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null` 计算两层路径过滤输出：
+
+- `docs_or_site_only` / `run_render`：仅当全部变更路径均落入纯文档（根部 `README.md`/`CHANGELOG.md`/`CONTRIBUTING.md`/`CODE_OF_CONDUCT.md`/`SECURITY.md`、`changelog.d/*.md`、`.github/pull_request_template.md`、`.github/ISSUE_TEMPLATE/*.{md,yml,yaml}`、`docs/**/*.md` 大小写不敏感排除 `docs/style-baselines/` 与 `docs/rights/`）或作品站（`site/` 排除被 `run-tests.mjs` 发现的测试文件）时输出 `run_render=false`，跳过 `unit-node24`、`render` 与 `env-smoke-matrix`；
+- `run_windows`：仅当全部变更路径均落入非跨平台纯文档、许可与合规元数据（`REUSE.toml`、`LICENSE`、`LICENSES/*.{txt,md}`、`cases/licenses/*.{txt,md}`、`THIRD-PARTY.md`、`README.en.md`）、案例说明（`cases/README.md`、`cases/NOTICES.md`、`cases/INDEX.md`）、导演规范与样式元数据（`routes/directing/**` 非代码文档与元数据）、`docs/**`（非代码文档/元数据/图片）、`changelog.d/*.md`、PR/Issue 模板或作品站静态前端资源（`site/**` 排除 `site/dev/**` 与代码/脚本/测试扩展名）时输出 `run_windows=false`，跳过 `windows-paths-matrix`；任何跨平台代码、脚本（`*.ps1`/`*.cmd`/`*.bat`/`*.py`/`*.rs`/`*.mjs`/`*.js`/`*.cjs`/`*.ts`）、构建/锁文件（`package*.json`/`Cargo.*`/`requirements*`/`.gitattributes`）、工作流、测试以及 `routes/`（`directing` 除外）或 `films/` 入口变更与空差异一律 fail-closed 输出 `run_windows=true`。
+
+跳过对应矩阵时始终保留 `check` 与 `unit (Node 22)`；非矩阵汇总门 `smoke-render`、`env-smoke` 与 `windows-paths` 仍正常执行，在 `filter` 成功且对应上游按路径过滤跳过时打印清晰跳过原因并退出 0（绝不以 `skipped` 阻塞 `main` 分支保护），若上游任一依赖 `failure` 或 `cancelled` 仍强制失败。推送 `main`、定时 `schedule`、手动 `workflow_dispatch` 与 `release.yml` 复用（`workflow_call`）一律跑全套（含 Windows）。三个汇总门在 `GITHUB_ACTIONS=true` 下调用 `gh api` 逐路核对矩阵真实结论时，仅当全部未通过项均为 `status` 未 `completed`（如 `in_progress`/`queued` 且 `conclusion` 为空）且无任何硬失败或缺失预期分片时，执行最多 5 次、每次间隔 5 秒（总上限 25 秒）的只读轮询复查以消除 GitHub REST API 2–10 秒最终一致性假红；一旦出现任意 `failure`/`cancelled`/`timed_out`/`action_required`、缺失预期分片或处于离线 `JOBS_JSON_FILE` 测试模式，立即退出 1、零重试。下面每条命令都与 job 里的一致，在仓库根目录运行。每个 job 都检出完整历史（`fetch-depth: 0`）：金标准清单的源提交以及 `check-all` 的 `floorgate` 步骤计算 `merge-base` 都要在本仓库里找得到，浅克隆会报「找不到」或取不到基准。
 
 ### unit（Node 22、Python 3.12）与 unit-node24（Node 24 纯单测域）
 
@@ -148,7 +153,7 @@ CI 里拆成四路并行（`windows-paths-matrix`），按 GitHub Windows 机器
 | `windows-paths (tests-bench)` | `--only beiming-bench,agent-layer` | 约 183 + 145 秒 |
 | `windows-paths (tests-rest)` | `--skip` 上面六个域（新增的域自动落进这一路），另跑检查与路径编码 | 约 230 秒，检查约 72 秒、路径编码约 42 秒 |
 
-非矩阵的 `windows-paths` 汇总各路：都通过才绿，纯文档或作品站 PR 按路径过滤跳过时放行，必需检查名不变。每一路各上传 `windows-paths-<一路>` 报告。分片同样由「分片不重不漏」守着。本机复现不必分片：
+非矩阵的 `windows-paths` 汇总各路：都通过才绿，PR 仅触及纯文档、许可文本、REUSE、作品站静态资源、导演规范或案例说明等非跨平台路径（`run_windows=false`）时按路径过滤跳过 `windows-paths-matrix`，并由 `windows-paths` 汇总门清晰打印跳过原因退出 0，必需检查名不变。按上述四路 `windows-2025` 分片实测耗时加上每路约 2 分钟环境准备（检出、`npm ci`、`pip` 与字体子集）估算，单次跳过可节省约 **34.5 分钟 Windows 机器时间**（按 GitHub Actions Windows 2× 计费倍率折合约 **69 分钟计费额度**，并缩短约 9–10 分钟 PR 等待耗时）。每一路各上传 `windows-paths-<一路>` 报告。分片同样由「分片不重不漏」守着。本机复现不必分片：
 
 ```powershell
 npm ci

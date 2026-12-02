@@ -1,7 +1,10 @@
 #!/usr/bin/env node
-// CI 路径分类器（I3）：判定 PR 变更是否仅触及纯文档或作品站（docs/*.md、site/、changelog.d/ 等）。
-// 仅在严格命中纯文档/作品站白名单时输出 docs_or_site_only=true、run_render=false，跳过重型 render / env-smoke-matrix / windows-paths；
-// 空变更、任意代码/契约/测试/工作流/基线/权利目录或非法路径一律 fail-closed（run_render=true）。
+// CI 路径分类器：判定 PR 变更的路径分层触发策略。
+// 1) docs_or_site_only / run_render：仅在严格命中纯文档/作品站白名单时输出 docs_or_site_only=true、run_render=false，
+//    跳过重型 unit-node24 / render / env-smoke-matrix；空变更或任意代码/契约/测试/工作流/基线/权利目录一律 fail-closed（run_render=true）。
+// 2) run_windows：当且仅当全部变更路径均落入非跨平台文档/许可/作品站静态资源/样式元数据/案例说明白名单，且不触及任何代码、
+//    脚本、构建、依赖、测试、工作流或跨平台敏感入口时输出 run_windows=false，跳过 4 路 Windows Server 2025 矩阵（必需汇总门
+//    windows-paths 仍正常执行并打印跳过原因退出 0）；其余任何路径或空变更一律 fail-closed（run_windows=true）。
 //   git diff -z --name-only --no-renames <base>...<head> | node tests/ci/ci-filter.mjs --null >> "$GITHUB_OUTPUT"
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,7 +18,23 @@ export const ROOT_PURE_DOCS = new Set([
   'SECURITY.md',
 ]);
 
-// docs/ 下被基线、授权合规或测试强依赖的目录：大小写不敏感排除，一律保守归入全量 CI
+// Windows CI 安全跳过白名单中的根目录纯文档、许可与 REUSE 元数据文件（不含 package*.json / Cargo.* / .gitattributes / 锁文件）
+export const ROOT_WINDOWS_SKIPPABLE = new Set([
+  ...ROOT_PURE_DOCS,
+  'README.en.md',
+  'THIRD-PARTY.md',
+  'LICENSE',
+  'REUSE.toml',
+]);
+
+// 案例库中仅含纯说明文字的文档（不触及 catalog.json / entries / source / vendor 等数据或脚本）
+export const CASES_WINDOWS_SKIPPABLE = new Set([
+  'cases/README.md',
+  'cases/NOTICES.md',
+  'cases/INDEX.md',
+]);
+
+// docs/ 下被基线、授权合规或测试强依赖的目录：大小写不敏感排除，一律保守归入全量渲染 CI
 export const DOCS_EXCLUDED_PREFIXES = [
   'docs/style-baselines/',
   'docs/rights/',
@@ -25,15 +44,34 @@ export const DOCS_EXCLUDED_PREFIXES = [
 const DISCOVERED_TEST_RE = /(?:^|\/)(?:[^/]*\.test\.(?:mjs|js|cjs)|test_[^/]*\.py)$/i;
 const CHANGELOG_FRAGMENT_RE = /^changelog\.d\/[^/]+\.md$/;
 const ISSUE_TEMPLATE_RE = /^\.github\/ISSUE_TEMPLATE\/[^/]+\.(?:md|ya?ml)$/;
+const LICENSE_TEXT_RE = /^(?:LICENSES|cases\/licenses)\/[^/]+\.(?:txt|md)$/;
+
+// 绝不允许跳过 Windows CI 的代码、脚本、构建与锁文件扩展名（大小写不敏感）
+const WINDOWS_CODE_OR_SCRIPT_EXT_RE =
+  /\.(?:ps1|psm1|psd1|cmd|bat|sh|bash|zsh|py|pyw|rs|mjs|js|cjs|ts|tsx|jsx|c|cc|cpp|h|hpp|wgsl|glsl|toml|lock)$/i;
+
+// 作品站静态前端资源安全扩展名（允许浏览器端 .js，拒绝 .mjs/.cjs/.ts/.py/.rs/.ps1/.cmd/.bat/.sh 及 site/dev/）
+const SITE_STATIC_SAFE_EXT_RE =
+  /\.(?:html?|css|js|json|md|txt|svg|png|jpe?g|webp|gif|ico|woff2?)$/i;
+
+// docs/** 与 routes/directing/** 下允许跳过 Windows CI 的纯文档、样式元数据与静态图扩展名
+const DOC_OR_META_SAFE_EXT_RE =
+  /\.(?:md|txt|json|ya?ml|svg|png|jpe?g|webp|gif|pdf)$/i;
+
+function normalizeRepoPath(raw, { gitNull = false } = {}) {
+  if (typeof raw !== 'string' || !raw.length) return null;
+  if (/[\0\r\n]/.test(raw)) return null;
+  if (gitNull && raw.includes('\\')) return null;
+  const p = (gitNull ? raw : raw.replace(/\\/g, '/')).replace(/^\.\//, '');
+  if (!p || p.startsWith('/') || p.endsWith('/') || p.includes('//')) return null;
+  const segs = p.split('/');
+  if (segs.some(s => !s || s === '.' || s === '..')) return null;
+  return p;
+}
 
 export function isPureDocOrSitePath(raw, { gitNull = false } = {}) {
-  if (typeof raw !== 'string' || !raw.length) return false;
-  if (/[\0\r\n]/.test(raw)) return false;
-  if (gitNull && raw.includes('\\')) return false;
-  const p = (gitNull ? raw : raw.replace(/\\/g, '/')).replace(/^\.\//, '');
-  if (!p || p.startsWith('/') || p.endsWith('/') || p.includes('//')) return false;
-  const segs = p.split('/');
-  if (segs.some(s => !s || s === '.' || s === '..')) return false;
+  const p = normalizeRepoPath(raw, { gitNull });
+  if (!p) return false;
 
   if (ROOT_PURE_DOCS.has(p)) return true;
   if (CHANGELOG_FRAGMENT_RE.test(p)) return true;
@@ -47,6 +85,31 @@ export function isPureDocOrSitePath(raw, { gitNull = false } = {}) {
   return false;
 }
 
+export function isWindowsSkippablePath(raw, { gitNull = false } = {}) {
+  const p = normalizeRepoPath(raw, { gitNull });
+  if (!p) return false;
+  if (DISCOVERED_TEST_RE.test(p)) return false;
+
+  if (ROOT_WINDOWS_SKIPPABLE.has(p)) return true;
+  if (CHANGELOG_FRAGMENT_RE.test(p)) return true;
+  if (p === '.github/pull_request_template.md') return true;
+  if (ISSUE_TEMPLATE_RE.test(p)) return true;
+  if (LICENSE_TEXT_RE.test(p)) return true;
+  if (CASES_WINDOWS_SKIPPABLE.has(p)) return true;
+
+  if (p.startsWith('site/')) {
+    if (p.toLowerCase().startsWith('site/dev/')) return false;
+    return SITE_STATIC_SAFE_EXT_RE.test(p);
+  }
+
+  if (WINDOWS_CODE_OR_SCRIPT_EXT_RE.test(p)) return false;
+
+  if (p.startsWith('docs/')) return DOC_OR_META_SAFE_EXT_RE.test(p);
+  if (p.startsWith('routes/directing/')) return DOC_OR_META_SAFE_EXT_RE.test(p);
+
+  return false;
+}
+
 export function classifyCiPaths(paths, { gitNull = false } = {}) {
   const cleaned = [];
   for (const raw of paths) {
@@ -55,11 +118,27 @@ export function classifyCiPaths(paths, { gitNull = false } = {}) {
     cleaned.push(s);
   }
   if (!cleaned.length) {
-    return { docs_or_site_only: false, run_render: true, blocking: [], total: 0 };
+    return {
+      docs_or_site_only: false,
+      run_render: true,
+      run_windows: true,
+      blocking: [],
+      windows_blocking: [],
+      total: 0,
+    };
   }
   const blocking = cleaned.filter(p => !isPureDocOrSitePath(p, { gitNull }));
+  const windowsBlocking = cleaned.filter(p => !isWindowsSkippablePath(p, { gitNull }));
   const docsOnly = blocking.length === 0;
-  return { docs_or_site_only: docsOnly, run_render: !docsOnly, blocking, total: cleaned.length };
+  const runWindows = windowsBlocking.length > 0;
+  return {
+    docs_or_site_only: docsOnly,
+    run_render: !docsOnly,
+    run_windows: runWindows,
+    blocking,
+    windows_blocking: windowsBlocking,
+    total: cleaned.length,
+  };
 }
 
 function isEntry() {
@@ -74,13 +153,21 @@ if (isEntry()) {
   const raw = fs.readFileSync(0, 'utf8');
   const items = gitNull ? raw.split('\0') : raw.split(/\r?\n/);
   const r = classifyCiPaths(items, { gitNull });
-  if (r.docs_or_site_only) {
-    process.stderr.write(`纯文档/作品站 PR（共 ${r.total} 个路径）：跳过 render / env-smoke-matrix / windows-paths，保留 check 与 unit\n`);
-  } else if (!r.total) {
-    process.stderr.write('未收到变更路径（fail-closed）：执行全套 CI\n');
+  if (!r.total) {
+    process.stderr.write('未收到变更路径（fail-closed）：执行全套 CI（含 Windows 矩阵）\n');
   } else {
-    for (const p of r.blocking.slice(0, 20)) process.stderr.write(`触发全套 CI：${p}\n`);
-    if (r.blocking.length > 20) process.stderr.write(`… 另有 ${r.blocking.length - 20} 个触发路径\n`);
+    if (r.docs_or_site_only) {
+      process.stderr.write(`纯文档/作品站 PR（共 ${r.total} 个路径）：跳过 unit-node24 / render / env-smoke-matrix，保留 check 与 unit\n`);
+    } else {
+      for (const p of r.blocking.slice(0, 20)) process.stderr.write(`触发渲染与全量检查：${p}\n`);
+      if (r.blocking.length > 20) process.stderr.write(`… 另有 ${r.blocking.length - 20} 个渲染触发路径\n`);
+    }
+    if (!r.run_windows) {
+      process.stderr.write(`未触及跨平台代码/路径/CI/测试（共 ${r.total} 个路径）：跳过 windows-paths-matrix，汇总门 windows-paths 按路径过滤放行\n`);
+    } else {
+      for (const p of r.windows_blocking.slice(0, 20)) process.stderr.write(`触发 Windows CI：${p}\n`);
+      if (r.windows_blocking.length > 20) process.stderr.write(`… 另有 ${r.windows_blocking.length - 20} 个 Windows 触发路径\n`);
+    }
   }
-  process.stdout.write(`docs_or_site_only=${r.docs_or_site_only}\nrun_render=${r.run_render}\n`);
+  process.stdout.write(`docs_or_site_only=${r.docs_or_site_only}\nrun_render=${r.run_render}\nrun_windows=${r.run_windows}\n`);
 }

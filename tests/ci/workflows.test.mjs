@@ -140,17 +140,21 @@ test('ci.yml：十个 job 都在（含路径过滤 filter、轻量纯单测 unit
   assert.match(jobs.filter, /if: github\.event_name == 'pull_request' && !inputs\.from_call\b/);
   assert.match(jobs.filter, /docs_or_site_only: \$\{\{ steps\.classify\.outputs\.docs_or_site_only \}\}/);
   assert.match(jobs.filter, /run_render: \$\{\{ steps\.classify\.outputs\.run_render \}\}/);
+  assert.match(jobs.filter, /run_windows: \$\{\{ steps\.classify\.outputs\.run_windows \}\}/);
   assert.match(jobs.filter, /- id: classify\b|id: classify\b/);
   assert.match(jobs.filter, /FROM_CALL: \$\{\{ inputs\.from_call \}\}/);
   assert.match(jobs.filter, /BASE_SHA: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
   assert.match(jobs.filter, /HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
   assert.match(jobs.filter, /set -euo pipefail/);
+  assert.match(jobs.filter, /echo "run_windows=true" >> "\$GITHUB_OUTPUT"/);
   assert.match(jobs.filter, /git diff -z --name-only --no-renames "\$BASE_SHA\.\.\.\$HEAD_SHA" \| node tests\/ci\/ci-filter\.mjs --null >> "\$GITHUB_OUTPUT"/);
   assert.match(text, /\n {6}from_call:\n(?: {8}.*\n)*? {8}type: boolean\n(?: {8}.*\n)*? {8}default: true\n/, 'ci.yml 的 workflow_call 要有布尔哨兵 from_call，默认 true');
-  for (const k of ['unit-node24', 'render', 'env-smoke-matrix', 'windows-paths-matrix']) {
+  for (const k of ['unit-node24', 'render', 'env-smoke-matrix']) {
     assert.match(jobs[k], /needs: filter\b/, `${k} 要依赖 filter`);
-    assert.match(jobs[k], /if: needs\.filter\.outputs\.run_render == 'true'/, `${k} 要按 filter 路径结果门控`);
+    assert.match(jobs[k], /if: needs\.filter\.outputs\.run_render == 'true'/, `${k} 要按 filter.outputs.run_render 门控`);
   }
+  assert.match(jobs['windows-paths-matrix'], /needs: filter\b/, 'windows-paths-matrix 要依赖 filter');
+  assert.match(jobs['windows-paths-matrix'], /if: needs\.filter\.outputs\.run_windows == 'true'/, 'windows-paths-matrix 要按 filter.outputs.run_windows 门控');
   // unit-node24 只跑不依赖浏览器/FFmpeg 的纯单测域，不得安装浏览器、FFmpeg、apt 依赖或字体
   assert.match(jobs['unit-node24'], /node-version: '24'/);
   assert.match(jobs['unit-node24'], /python-version: '3\.12'/);
@@ -163,21 +167,24 @@ test('ci.yml：十个 job 都在（含路径过滤 filter、轻量纯单测 unit
   assert.match(jobs['env-smoke'], /test "\$FILTER_RESULT" = success/);
   assert.match(jobs['env-smoke'], /test "\$ENV_RESULT" = success/);
   assert.match(jobs['env-smoke'], /if \[ "\$RUN_RENDER" = false \] && \[ "\$ENV_RESULT" = skipped \]/);
-  // 真实执行 smoke-render、env-smoke 与 windows-paths 汇总门脚本，核验状态组合与矩阵单路取消拦截
+  assert.match(jobs['windows-paths'], /RUN_WINDOWS: \$\{\{ needs\.filter\.outputs\.run_windows \}\}/);
+  assert.match(jobs['windows-paths'], /if \[ "\$RUN_WINDOWS" = false \] && \[ "\$WINDOWS_RESULT" = skipped \]/);
+  // 真实执行 smoke-render、env-smoke 与 windows-paths 汇总门脚本，核验状态组合、矩阵单路取消拦截与 REST API 最终一致性轮询
   const gateSpecs = [
-    ['smoke-render', 'RENDER_RESULT', 'render', [
+    ['smoke-render', 'RENDER_RESULT', 'RUN_RENDER', 'render', [
       'unit-node24',
       'render (tests-beiming)', 'render (tests-beiming-api)', 'render (tests-beiming-bench)',
       'render (tests-engine)', 'render (tests-rest)', 'render (smoke)',
     ], 'UNIT_NODE24_RESULT'],
-    ['env-smoke', 'ENV_RESULT', 'env-smoke', [
+    ['env-smoke', 'ENV_RESULT', 'RUN_RENDER', 'env-smoke', [
       'env-smoke (ubuntu-24.04)', 'env-smoke (macos-26)', 'env-smoke (windows-2025)',
     ], null],
-    ['windows-paths', 'WINDOWS_RESULT', 'windows-paths', [
+    ['windows-paths', 'WINDOWS_RESULT', 'RUN_WINDOWS', 'windows-paths', [
       'windows-paths (tests-audio)', 'windows-paths (tests-beiming)', 'windows-paths (tests-bench)', 'windows-paths (tests-rest)',
     ], null],
   ];
-  for (const [jobName, resultVar, prefix, expectedLegs, extraResultVar] of gateSpecs) {
+  let sharedCheckLegsTail = null;
+  for (const [jobName, resultVar, runFlagVar, prefix, expectedLegs, extraResultVar] of gateSpecs) {
     assert.match(jobs[jobName], /\n {4}permissions:\n {6}contents: read\n {6}actions: read\n/, `${jobName} 需要只读 actions: read 以核对矩阵各路实际结论`);
     assert.match(jobs[jobName], /\n {6}- name: 工作流被取消时强制失败\n {8}if: cancelled\(\)\n/, `${jobName} 必须包含 if: cancelled() 强制失败步骤`);
     assert.match(jobs[jobName], /\n {6}- name: [^\n]+\n {8}if: always\(\) && !cancelled\(\)\n/, `${jobName} 的主汇总校验步骤必须声明 if: always() && !cancelled()`);
@@ -197,6 +204,11 @@ test('ci.yml：十个 job 都在（含路径过滤 filter、轻量纯单测 unit
     const cancelScript = blocks[0]?.text;
     const script = blocks[1]?.text;
     assert.ok(cancelScript && script, `${jobName} 应有完整的取消兜底与主汇总校验脚本`);
+    const checkStart = script.indexOf('if [ -n "${JOBS_JSON_FILE:-}" ] || [ "${GITHUB_ACTIONS:-}" = true ]; then');
+    assert.ok(checkStart > 0, `${jobName} 缺少矩阵 API 结论核验段`);
+    const checkTail = script.slice(checkStart);
+    if (sharedCheckLegsTail === null) sharedCheckLegsTail = checkTail;
+    else assert.equal(checkTail, sharedCheckLegsTail, `${jobName} 的 check_legs 与只读轮询逻辑必须与其他汇总门保持逐字一致`);
     const okExtra = extraResultVar ? { [extraResultVar]: 'success' } : {};
     const skipExtra = extraResultVar ? { [extraResultVar]: 'skipped' } : {};
     const baseEnv = {
@@ -209,18 +221,19 @@ test('ci.yml：十个 job 都在（含路径过滤 filter、轻量纯单测 unit
       ...okExtra,
     };
     const cases = [
-      [{ FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'success', ...okExtra }, 0],
-      [{ FILTER_RESULT: 'success', RUN_RENDER: 'false', [resultVar]: 'skipped', ...skipExtra, NEEDS_RESULTS: extraResultVar ? '["success","skipped","skipped"]' : '["success","skipped"]' }, 0],
-      [{ FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'skipped', ...skipExtra, NEEDS_RESULTS: extraResultVar ? '["success","skipped","skipped"]' : '["success","skipped"]' }, 1],
-      [{ FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'failure', ...okExtra, NEEDS_RESULTS: extraResultVar ? '["success","success","failure"]' : '["success","failure"]' }, 1],
-      [{ FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'cancelled', ...okExtra, NEEDS_RESULTS: extraResultVar ? '["success","success","cancelled"]' : '["success","cancelled"]' }, 1],
-      [{ FILTER_RESULT: 'success', RUN_RENDER: 'false', [resultVar]: 'cancelled', ...skipExtra, NEEDS_RESULTS: extraResultVar ? '["success","skipped","cancelled"]' : '["success","cancelled"]' }, 1],
-      [{ FILTER_RESULT: 'cancelled', RUN_RENDER: 'false', [resultVar]: 'skipped', ...skipExtra, NEEDS_RESULTS: extraResultVar ? '["cancelled","skipped","skipped"]' : '["cancelled","skipped"]' }, 1],
-      [{ FILTER_RESULT: 'failure', RUN_RENDER: 'false', [resultVar]: 'skipped', ...skipExtra, NEEDS_RESULTS: extraResultVar ? '["failure","skipped","skipped"]' : '["failure","skipped"]' }, 1],
+      [{ FILTER_RESULT: 'success', [runFlagVar]: 'true', [resultVar]: 'success', ...okExtra }, 0],
+      [{ FILTER_RESULT: 'success', [runFlagVar]: 'false', [resultVar]: 'skipped', ...skipExtra, NEEDS_RESULTS: extraResultVar ? '["success","skipped","skipped"]' : '["success","skipped"]' }, 0],
+      [{ FILTER_RESULT: 'success', [runFlagVar]: 'true', [resultVar]: 'skipped', ...skipExtra, NEEDS_RESULTS: extraResultVar ? '["success","skipped","skipped"]' : '["success","skipped"]' }, 1],
+      [{ FILTER_RESULT: 'success', [runFlagVar]: '', [resultVar]: 'skipped', ...skipExtra, NEEDS_RESULTS: extraResultVar ? '["success","skipped","skipped"]' : '["success","skipped"]' }, 1],
+      [{ FILTER_RESULT: 'success', [runFlagVar]: 'true', [resultVar]: 'failure', ...okExtra, NEEDS_RESULTS: extraResultVar ? '["success","success","failure"]' : '["success","failure"]' }, 1],
+      [{ FILTER_RESULT: 'success', [runFlagVar]: 'true', [resultVar]: 'cancelled', ...okExtra, NEEDS_RESULTS: extraResultVar ? '["success","success","cancelled"]' : '["success","cancelled"]' }, 1],
+      [{ FILTER_RESULT: 'success', [runFlagVar]: 'false', [resultVar]: 'cancelled', ...skipExtra, NEEDS_RESULTS: extraResultVar ? '["success","skipped","cancelled"]' : '["success","cancelled"]' }, 1],
+      [{ FILTER_RESULT: 'cancelled', [runFlagVar]: 'false', [resultVar]: 'skipped', ...skipExtra, NEEDS_RESULTS: extraResultVar ? '["cancelled","skipped","skipped"]' : '["cancelled","skipped"]' }, 1],
+      [{ FILTER_RESULT: 'failure', [runFlagVar]: 'false', [resultVar]: 'skipped', ...skipExtra, NEEDS_RESULTS: extraResultVar ? '["failure","skipped","skipped"]' : '["failure","skipped"]' }, 1],
       ...(extraResultVar ? [
-        [{ FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'success', [extraResultVar]: 'failure', NEEDS_RESULTS: '["success","failure","success"]' }, 1],
-        [{ FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'success', [extraResultVar]: 'cancelled', NEEDS_RESULTS: '["success","cancelled","success"]' }, 1],
-        [{ FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'success', [extraResultVar]: 'skipped', NEEDS_RESULTS: '["success","skipped","success"]' }, 1],
+        [{ FILTER_RESULT: 'success', [runFlagVar]: 'true', [resultVar]: 'success', [extraResultVar]: 'failure', NEEDS_RESULTS: '["success","failure","success"]' }, 1],
+        [{ FILTER_RESULT: 'success', [runFlagVar]: 'true', [resultVar]: 'success', [extraResultVar]: 'cancelled', NEEDS_RESULTS: '["success","cancelled","success"]' }, 1],
+        [{ FILTER_RESULT: 'success', [runFlagVar]: 'true', [resultVar]: 'success', [extraResultVar]: 'skipped', NEEDS_RESULTS: '["success","skipped","success"]' }, 1],
       ] : []),
     ];
     if (process.platform !== 'win32') {
@@ -230,8 +243,13 @@ test('ci.yml：十个 job 都在（含路径过滤 filter、轻量纯单测 unit
       for (const [env, want] of cases) {
         const r = spawnSync('bash', ['-c', script], { env: { ...baseEnv, ...env }, encoding: 'utf8' });
         assert.equal(r.status, want, `${jobName} ${JSON.stringify(env)}：${r.stdout} ${r.stderr}`);
+        if (want === 0 && env[runFlagVar] === 'false') {
+          assert.match(r.stdout, /跳过/, `${jobName} 按路径过滤跳过放行时应清晰打印跳过原因`);
+        }
       }
-      // 矩阵各路真实 API 结论校验：即便 needs.<matrix>.result 报 success，只要任意一路为 cancelled / failure / skipped / 未完成 / 缺失，一律拦截
+      // 矩阵各路真实 API 结论校验：
+      // 1) 离线 JOBS_JSON_FILE 模式：零重试，即便 needs.<matrix>.result 报 success，只要任意一路为 cancelled / failure / skipped / 未完成 / 缺失，一律立即退出 1
+      // 2) 实时 GITHUB_ACTIONS=true 模式：仅当全部报错均为 status 非 completed（且 conclusion 为空）且无任何硬失败或缺失腿时，最多只读轮询重试 5 次（总计 6 次）；任一硬失败立即退出 1，零重试
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `bm-gate-${jobName}-`));
       try {
         const writeJobs = (name, payload) => {
@@ -284,8 +302,10 @@ test('ci.yml：十个 job 都在（含路径过滤 filter、轻量纯单测 unit
           ['矩阵任意一路 cancelled（即使上游汇总报 success）', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'cancelled' } : j)) }], 1, {}],
           ['workflow_call 矩阵一路 cancelled', [{ jobs: expectedLegs.map((name, idx) => ({ id: idx + 1, run_attempt: 1, name: `ci / ${name}`, status: 'completed', conclusion: idx === expectedLegs.length - 1 ? 'cancelled' : 'success' })) }], 1, {}],
           ['矩阵一路 failure', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'failure' } : j)) }], 1, {}],
+          ['矩阵一路 timed_out', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'timed_out' } : j)) }], 1, {}],
+          ['矩阵一路 action_required', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'action_required' } : j)) }], 1, {}],
           ['矩阵一路 skipped', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'skipped' } : j)) }], 1, {}],
-          ['矩阵一路仍在执行', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, status: 'in_progress', conclusion: null } : j)) }], 1, {}],
+          ['矩阵一路仍在执行（离线模式零重试直接拦截）', [{ jobs: allOk.map((j, idx) => (idx === 0 ? { ...j, status: 'in_progress', conclusion: null } : j)) }], 1, {}],
           ['缺少一路矩阵任务（未调度）', [{ jobs: allOk.slice(1) }], 1, {}],
           ['同前缀新增一路被取消', [{ jobs: [...allOk, { id: 500, run_attempt: 1, name: `${prefix} (extra-shard)`, status: 'completed', conclusion: 'cancelled' }] }], 1, {}],
           ['损坏 JSON（fail-closed）', '{bad-json', 1, {}],
@@ -293,11 +313,122 @@ test('ci.yml：十个 job 都在（含路径过滤 filter、轻量纯单测 unit
         for (const [label, payload, want, extraEnv] of legCases) {
           const f = writeJobs(label.replace(/[^a-z0-9]/gi, '_'), payload);
           const r = spawnSync('bash', ['-c', script], {
-            env: { ...baseEnv, FILTER_RESULT: 'success', RUN_RENDER: 'true', [resultVar]: 'success', JOBS_JSON_FILE: f, ...extraEnv },
+            env: { ...baseEnv, FILTER_RESULT: 'success', [runFlagVar]: 'true', [resultVar]: 'success', JOBS_JSON_FILE: f, ...extraEnv },
             encoding: 'utf8',
           });
           assert.equal(r.status, want, `${jobName} [${label}]：${r.stdout} ${r.stderr}`);
         }
+
+        // 实时 GITHUB_ACTIONS=true 轮询测试：注入模拟 gh CLI，精确断言返回码与实际轮询次数
+        const mockBin = path.join(tmpDir, 'mock-bin');
+        fs.mkdirSync(mockBin, { recursive: true });
+        fs.writeFileSync(path.join(mockBin, 'gh'), `#!/bin/sh
+set -eu
+count=0
+if [ -f "$MOCK_GH_COUNT_FILE" ]; then
+  count=$(cat "$MOCK_GH_COUNT_FILE")
+fi
+count=$((count + 1))
+printf '%s' "$count" > "$MOCK_GH_COUNT_FILE"
+if [ -n "\${MOCK_GH_FAIL_EXIT:-}" ]; then
+  echo "mock gh api error" >&2
+  exit "$MOCK_GH_FAIL_EXIT"
+fi
+if [ -f "$MOCK_GH_SEQ_DIR/$count.json" ]; then
+  cat "$MOCK_GH_SEQ_DIR/$count.json"
+else
+  cat "$MOCK_GH_SEQ_DIR/last.json"
+fi
+`, { mode: 0o755 });
+
+        const runLivePoll = (name, responses, extraEnv = {}) => {
+          const seqDir = path.join(tmpDir, `poll-${name}`);
+          fs.mkdirSync(seqDir, { recursive: true });
+          const countFile = path.join(seqDir, 'count.txt');
+          responses.forEach((payload, i) => {
+            const content = typeof payload === 'string' ? payload : JSON.stringify(payload);
+            fs.writeFileSync(path.join(seqDir, `${i + 1}.json`), content);
+          });
+          const lastPayload = responses[responses.length - 1];
+          fs.writeFileSync(path.join(seqDir, 'last.json'), typeof lastPayload === 'string' ? lastPayload : JSON.stringify(lastPayload));
+          const r = spawnSync('bash', ['-c', script], {
+            env: {
+              ...baseEnv,
+              PATH: `${mockBin}:${process.env.PATH || ''}`,
+              GITHUB_ACTIONS: 'true',
+              GITHUB_REPOSITORY: 'owner/repo',
+              GITHUB_RUN_ID: '123456',
+              GATE_POLL_INTERVAL_SEC: '0',
+              FILTER_RESULT: 'success',
+              [runFlagVar]: 'true',
+              [resultVar]: 'success',
+              JOBS_JSON_FILE: '',
+              MOCK_GH_COUNT_FILE: countFile,
+              MOCK_GH_SEQ_DIR: seqDir,
+              ...extraEnv,
+            },
+            encoding: 'utf8',
+          });
+          const calls = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8').trim()) : 0;
+          return { ...r, calls };
+        };
+
+        const oneInProgress = [{ jobs: [...allOk.map((j, idx) => (idx === 0 ? { ...j, status: 'in_progress', conclusion: null } : j)), selfRunning] }];
+        const oneQueued = [{ jobs: [...allOk.map((j, idx) => (idx === 0 ? { ...j, status: 'queued', conclusion: null } : j)), selfRunning] }];
+        const allDone = [{ jobs: [...allOk, selfRunning] }];
+        const oneCancelled = [{ jobs: [...allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'cancelled' } : j)), selfRunning] }];
+        const oneFailure = [{ jobs: [...allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'failure' } : j)), selfRunning] }];
+        const oneTimedOut = [{ jobs: [...allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'timed_out' } : j)), selfRunning] }];
+        const oneActionReq = [{ jobs: [...allOk.map((j, idx) => (idx === 0 ? { ...j, conclusion: 'action_required' } : j)), selfRunning] }];
+        const mixedPendingAndCancelled = [{
+          jobs: [
+            ...allOk.map((j, idx) => {
+              if (idx === 0) return { ...j, status: 'in_progress', conclusion: null };
+              if (idx === 1) return { ...j, status: 'completed', conclusion: 'cancelled' };
+              return j;
+            }),
+            selfRunning,
+          ],
+        }];
+        const missingOneLeg = [{ jobs: [...allOk.slice(1), selfRunning] }];
+
+        // ② 模拟 in_progress → completed/success 在第 2 次轮询通过
+        const rPoll2 = runLivePoll('in-progress-to-ok', [oneInProgress, allDone]);
+        assert.equal(rPoll2.status, 0, `${jobName} [in_progress → completed/success]：${rPoll2.stdout} ${rPoll2.stderr}`);
+        assert.equal(rPoll2.calls, 2, `${jobName} 应在 2 次轮询内通过`);
+        assert.doesNotMatch(rPoll2.stderr, /::error::/, `${jobName} 中间态轮询通过时不得输出误报 ::error::`);
+
+        // queued → in_progress → completed/success 在第 3 次轮询通过
+        const rPoll3 = runLivePoll('queued-to-ok', [oneQueued, oneInProgress, allDone]);
+        assert.equal(rPoll3.status, 0, `${jobName} [queued → in_progress → completed/success]：${rPoll3.stdout} ${rPoll3.stderr}`);
+        assert.equal(rPoll3.calls, 3, `${jobName} 应在 3 次轮询内通过`);
+
+        // ③ 模拟 completed/cancelled、completed/failure、completed/timed_out、completed/action_required、混合硬失败、缺腿均在第 1 次立即退出 1（零重试）
+        for (const [tag, payload] of [
+          ['completed-cancelled', oneCancelled],
+          ['completed-failure', oneFailure],
+          ['completed-timed-out', oneTimedOut],
+          ['completed-action-required', oneActionReq],
+          ['mixed-pending-cancelled', mixedPendingAndCancelled],
+          ['missing-leg', missingOneLeg],
+        ]) {
+          const rFail = runLivePoll(tag, [payload, allDone]);
+          assert.equal(rFail.status, 1, `${jobName} [${tag}] 必须立即退出 1：${rFail.stdout} ${rFail.stderr}`);
+          assert.equal(rFail.calls, 1, `${jobName} [${tag}] 禁止重试，应仅调用 1 次 API`);
+          assert.match(rFail.stderr, /::error::/, `${jobName} [${tag}] 应输出 ::error::`);
+        }
+
+        // 持续处于 in_progress 直到耗尽 5 次重试（共 6 次查询）→ 最终退出 1 并输出 ::error::
+        const rExhaust = runLivePoll('exhaust-pending', [oneInProgress]);
+        assert.equal(rExhaust.status, 1, `${jobName} [持续 in_progress 超限] 必须退出 1：${rExhaust.stdout} ${rExhaust.stderr}`);
+        assert.equal(rExhaust.calls, 6, `${jobName} 默认最多重试 5 次（共 6 次 API 查询）`);
+        assert.match(rExhaust.stderr, /::error::/, `${jobName} 耗尽重试后应输出 ::error::`);
+
+        // gh api 自身返回非零退出码 → 立即退出 1，零重试
+        const rGhErr = runLivePoll('gh-api-error', [allDone], { MOCK_GH_FAIL_EXIT: '1' });
+        assert.equal(rGhErr.status, 1, `${jobName} [gh api 报错] 必须退出 1`);
+        assert.equal(rGhErr.calls, 1, `${jobName} [gh api 报错] 禁止重试`);
+        assert.match(rGhErr.stdout + rGhErr.stderr, /::error::/, `${jobName} [gh api 报错] 应输出 ::error::`);
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
