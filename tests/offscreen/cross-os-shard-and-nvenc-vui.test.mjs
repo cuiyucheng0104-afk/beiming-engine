@@ -74,6 +74,8 @@ test('stitchable H.264 level 综合画幅、帧率与 ref=4 DPB 自动选择并�
     [{ width: 3840, height: 2160, fps: 30 }, '5.1'],
     [{ width: 3840, height: 2160, fps: 48 }, '5.2'],
     [{ width: 3840, height: 2160, fps: 60 }, '5.2'],
+    [{ width: 8192, height: 512, fps: 24 }, '5.1'],
+    [{ width: 512, height: 8192, fps: 24 }, '5.1'],
     [{ width: 7680, height: 4320, fps: 30 }, '6.0'],
     [{ width: 7680, height: 4320, fps: 60 }, '6.1'],
     [{ width: 7680, height: 4320, fps: 120 }, '6.2'],
@@ -84,10 +86,13 @@ test('stitchable H.264 level 综合画幅、帧率与 ref=4 DPB 自动选择并�
     assert.equal(valueOf(args, '-level:v'), expected);
   }
   const isBadValue = err => err?.code === 'usage.bad-value';
-  // 超出 Level 6.2 上限（MaxFS / MaxMBPS）与非法画幅/帧率均拒绝
+  // 超出 Level 6.2 上限（MaxFS / MaxMBPS / 单轴宏块上限 1055）与非法画幅/帧率均拒绝
   assert.throws(() => selectStitchableH264Level({ width: 8192, height: 4608, fps: 24 }), isBadValue);
   assert.throws(() => selectStitchableH264Level({ width: 7680, height: 4320, fps: 144 }), isBadValue);
+  assert.throws(() => selectStitchableH264Level({ width: 17000, height: 512, fps: 24 }), err => isBadValue(err) && /单轴上限 1055/.test(err.message));
+  assert.throws(() => selectStitchableH264Level({ width: 512, height: 17000, fps: 24 }), err => isBadValue(err) && /单轴上限 1055/.test(err.message));
   assert.throws(() => encoderArgs({ width: 8192, height: 4608, fps: 24, out: 'shard.mp4', stitchable: true }), isBadValue);
+  assert.throws(() => encoderArgs({ width: 17000, height: 512, fps: 24, out: 'shard.mp4', stitchable: true }), isBadValue);
   for (const invalid of [
     { width: 0, height: 1080, fps: 24 },
     { width: 1920, height: -1080, fps: 24 },
@@ -96,9 +101,12 @@ test('stitchable H.264 level 综合画幅、帧率与 ref=4 DPB 自动选择并�
   ]) {
     assert.throws(() => selectStitchableH264Level(invalid), isBadValue);
   }
-  // 显式指定过低或非法的 level 均拒绝，足够高的 level 允许通过
+  // 显式指定过低（含单轴超限）或非法的 level 均拒绝，足够高的 level 允许通过
   assert.throws(() => selectStitchableH264Level({ width: 1920, height: 1080, fps: 48, level: '4.1' }), isBadValue);
   assert.throws(() => encoderArgs({ width: 1920, height: 1080, fps: 48, out: 'shard.mp4', stitchable: true, level: '4.1' }), isBadValue);
+  assert.throws(() => selectStitchableH264Level({ width: 8192, height: 512, fps: 24, level: '5.0' }), err => isBadValue(err) && /单轴上限 420/.test(err.message));
+  assert.throws(() => encoderArgs({ width: 8192, height: 512, fps: 24, out: 'shard.mp4', stitchable: true, level: '5.0' }), isBadValue);
+  assert.throws(() => selectStitchableH264Level({ width: 512, height: 8192, fps: 24, level: '5.0' }), isBadValue);
   for (const badLevel of ['3.1', '4.0', '5', '9.9', 'invalid', '']) {
     assert.throws(() => selectStitchableH264Level({ width: 1920, height: 1080, fps: 24, level: badLevel }), isBadValue);
     assert.throws(() => encoderArgs({ width: 1920, height: 1080, fps: 24, out: 'shard.mp4', stitchable: true, level: badLevel }), isBadValue);

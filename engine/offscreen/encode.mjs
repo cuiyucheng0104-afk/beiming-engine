@@ -51,7 +51,7 @@ export const H264_BT709_METADATA_BSF = 'h264_metadata=colour_primaries=1:transfe
 export const STITCHABLE_TIMESCALE = 12288;
 const STITCHABLE_REF_FRAMES = 4;
 const STITCHABLE_X264_PARAMS = `ref=${STITCHABLE_REF_FRAMES}:bframes=3:b-pyramid=strict:open-gop=0:sps-id=0:stitchable=1:aud=1:repeat-headers=1:sar=1/1:colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off`;
-// ITU-T H.264 Table A-1：从 4.1 起选，保持 1080p24/30 → 4.1、4K24/30 → 5.1，同时校验 MaxFS / MaxMBPS 与 ref=4 对应 MaxDpbMbs。
+// ITU-T H.264 Annex A / Table A-1：从 4.1 起选，保持 1080p24/30 → 4.1、4K24/30 → 5.1，同时校验单轴宏块上限 floor(sqrt(8*MaxFS))、MaxFS / MaxMBPS 与 ref=4 对应 MaxDpbMbs。
 const STITCHABLE_H264_LEVELS = [
   { level: '4.1', maxFS: 8192, maxMBPS: 245760, maxDpbMbs: 32768 },
   { level: '4.2', maxFS: 8704, maxMBPS: 522240, maxDpbMbs: 34816 },
@@ -197,20 +197,26 @@ export function selectStitchableH264Level({ width, height, fps, level = null } =
       });
     }
   }
-  const frameMbs = Math.ceil(width / 16) * Math.ceil(height / 16);
+  const widthMbs = Math.ceil(width / 16);
+  const heightMbs = Math.ceil(height / 16);
+  const frameMbs = widthMbs * heightMbs;
   const mbps = frameMbs * fps;
   const dpbMbs = frameMbs * STITCHABLE_REF_FRAMES;
-  const fits = entry => frameMbs <= entry.maxFS && mbps <= entry.maxMBPS && dpbMbs <= entry.maxDpbMbs;
+  const maxDimMbsOf = entry => Math.floor(Math.sqrt(8 * entry.maxFS));
+  const fits = entry => {
+    const maxDimMbs = maxDimMbsOf(entry);
+    return widthMbs <= maxDimMbs && heightMbs <= maxDimMbs && frameMbs <= entry.maxFS && mbps <= entry.maxMBPS && dpbMbs <= entry.maxDpbMbs;
+  };
   const required = STITCHABLE_H264_LEVELS.find(fits);
   if (!required) {
     const max = STITCHABLE_H264_LEVELS.at(-1);
-    throw new CliError('usage.bad-value', `${width}×${height}@${fps}fps 超出 H.264 Level ${max.level} 上限（需 ${frameMbs} MB/帧、${mbps} MB/s、DPB ${dpbMbs} MB；上限 ${max.maxFS} / ${max.maxMBPS} / ${max.maxDpbMbs}）`, {
-      hint: '请降低分辨率或帧率以符合 H.264 Level 6.2（含 ref=4 DPB）上限',
+    throw new CliError('usage.bad-value', `${width}×${height}@${fps}fps 超出 H.264 Level ${max.level} 上限（需 ${widthMbs}×${heightMbs} MB、单轴上限 ${maxDimMbsOf(max)} MB，${frameMbs} MB/帧、${mbps} MB/s、DPB ${dpbMbs} MB；上限 ${max.maxFS} / ${max.maxMBPS} / ${max.maxDpbMbs}）`, {
+      hint: '请降低分辨率或帧率以符合 H.264 Level 6.2（含单轴与 ref=4 DPB）上限',
     });
   }
   if (explicit) {
     if (!fits(explicit)) {
-      throw new CliError('usage.bad-value', `指定的 H.264 Level ${explicit.level} 不足以承载 ${width}×${height}@${fps}fps（需 ${frameMbs} MB/帧、${mbps} MB/s、DPB ${dpbMbs} MB；上限 ${explicit.maxFS} / ${explicit.maxMBPS} / ${explicit.maxDpbMbs}）`, {
+      throw new CliError('usage.bad-value', `指定的 H.264 Level ${explicit.level} 不足以承载 ${width}×${height}@${fps}fps（需 ${widthMbs}×${heightMbs} MB、单轴上限 ${maxDimMbsOf(explicit)} MB，${frameMbs} MB/帧、${mbps} MB/s、DPB ${dpbMbs} MB；上限 ${explicit.maxFS} / ${explicit.maxMBPS} / ${explicit.maxDpbMbs}）`, {
         hint: `改用不低于 ${required.level} 的 --level，或省略 --level 由编码器自动选择`,
       });
     }
