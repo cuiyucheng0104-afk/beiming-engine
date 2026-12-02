@@ -20,7 +20,8 @@ export default {
       let j;
       try { j = ctx.readJson(f); } catch { continue; }   // JSON 坏了由 core.films 报
       if (ids.has(j?.route)) continue;
-      const alias = aliases.get(j?.route);
+      const resolved = reg.resolve(j?.route);
+      const alias = resolved?.via === 'alias' ? resolved.route.id : aliases.get(j?.route);
       out.push({ level: 'error', file: f, message: `route = ${JSON.stringify(j?.route)} 不是注册表 id（只能是 ${idList}）`, hint: alias ? `旧名 ${j.route} 对应路线 ${alias}：改成 "route": "${alias}"` : '路线怎么选见 routes/README.md', excerpt: String(j?.route) });
     }
     const known = v => ids.has(v) || aliases.has(v) || v === 'shared';
