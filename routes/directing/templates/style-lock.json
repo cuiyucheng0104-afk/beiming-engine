@@ -1,5 +1,5 @@
 {
-  "$comment": "设计草案 beiming.style-lock/1。渲染器不读取本文件（未实现）。字段说明见 STYLE-LOCK.md。示例值取自《北冥》10 秒样片（源提交 3b97946），每个值后都能在 sources 或字段里的 source 找到出处。新作品复制本文件后改 styleId、version、derivedFrom，只改有理由的字段。",
+  "$comment": "规划草案 beiming.style-lock/1。渲染器暂不读取本文件（仅有占位卡 delivery.craft-style-lock-preflight@1，beiming/cards/delivery/craft-style-lock-preflight/card.json，只读过，尚未接入渲染）。字段说明见 STYLE-LOCK.md。示例值取自《北冥》10 秒样片（源提交 3b97946），每个值后都能在 sources 或字段里的 source 找到出处。新作品复制本文件后改 styleId、version、derivedFrom，只改有理由的字段。",
   "schema": "beiming.style-lock/1",
   "styleId": "beiming-original",
   "version": "v1",
@@ -211,7 +211,7 @@
     "paletteDistance": null,
     "inkLengthPerMpx": null,
     "kuwaharaRadiusPx": null,
-    "$comment": "给同帧对照配的辅助数字：调色后像素到最近色板色的 OKLab 距离分布、每百万像素的墨线长度、Kuwahara 有效半径。只作对照，不作通过门槛；计算脚本未实现。"
+    "$comment": "给同帧对照配的辅助数字：调色后像素到最近色板色的 OKLab 距离分布、每百万像素的墨线长度、Kuwahara 有效半径。只作对照，不作通过门槛；计算脚本仅有占位卡 delivery.craft-style-lock-metrics@1（beiming/cards/delivery/craft-style-lock-metrics/card.json，只读过，尚未接入渲染）。"
   },
 
   "overlay": {

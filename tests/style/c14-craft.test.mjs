@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import manifest from '../../beiming/cards/c14-craft-manifest.json' with { type: 'json' };
 import { loadCardLibrary } from '../../beiming/api/runtime.mjs';
+import { createCardRegistry, validateCard } from '../../beiming/cards/index.mjs';
 
 const root = new URL('../../', import.meta.url);
 const read = path => readFileSync(new URL(path, root), 'utf8');
@@ -75,5 +78,99 @@ test('工作树仍含基线版本时，复核固定提交的章节索引', () =>
     assert.deepEqual(lines.flatMap((line, index) => line.includes('未实现') ? [index + 1] : []),
       snapshot.markedLines);
     for (const n of snapshot.citedLines) assert.ok(lines[n - 1]?.trim(), chapter + ':' + n);
+  }
+});
+
+function walkFiles(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkFiles(full));
+    else if (entry.isFile()) out.push(full);
+  }
+  return out;
+}
+
+test('导演与风格工艺补充只读占位卡全部通过契约校验并在总目双向登记', () => {
+  const registry = createCardRegistry(Object.values(library).map(({ card }) => card));
+  const { ids, entries } = manifest.directingSupplements;
+  assert.equal(ids.length, 46);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.deepEqual(entries.map(({ id }) => id), ids);
+
+  const supplementSection = guide.split('## 导演手册其他章节与模板补充卡')[1];
+  assert.ok(supplementSection, '总目缺少补充卡章节');
+  const actualRows = supplementSection
+    .split('\n')
+    .filter(line => line.startsWith('| ') && line.includes('/card.json)'));
+  assert.equal(actualRows.length, entries.length);
+
+  for (const { id, baseline, sources } of entries) {
+    assert.ok(library[id], `卡库缺少补充占位卡：${id}`);
+    const { card, dir } = library[id];
+    const validation = validateCard(card);
+    assert.ok(validation.ok, `${id} 未通过卡契约校验：${JSON.stringify(validation)}`);
+    assert.deepEqual(registry.getCard(id + '@1'), card);
+    assert.deepEqual(card.status.map(({ level }) => level), ['read']);
+    assert.equal(card.visibleToAgent, false);
+    assert.equal(card.provenance.note, `${baseline} ${sources.join(' · ')}`);
+    const expectedCell = '| ' + card.title + ' | [`' + id + '`](' + dir.slice('cards/'.length) + '/card.json) |';
+    assert.ok(
+      actualRows.some(row => row.startsWith(expectedCell)),
+      `总目缺少或格式不匹配补充卡行：${expectedCell}`,
+    );
+  }
+});
+
+test('导演手册目录与画风锁定文件清零旧版占位标记且全部卡片链接有效', () => {
+  const rootDir = fileURLToPath(root);
+  const directingDir = path.join(rootDir, 'routes/directing');
+  const legacyMarker = '\u672a\u5b9e\u73b0';
+  const cardLinkRe = /\((\.\.\/)+beiming\/cards\/([a-z0-9-]+)\/([a-z0-9-]+)\/card\.json\)/g;
+
+  const targets = [
+    ...walkFiles(directingDir),
+    path.join(rootDir, 'engine/style/beiming-original.v1.json'),
+  ];
+  const residual = [];
+  const brokenLinks = [];
+  let checkedCardLinks = 0;
+
+  for (const abs of targets) {
+    const rel = path.relative(rootDir, abs).replaceAll(path.sep, '/');
+    const text = readFileSync(abs, 'utf8');
+    if (text.includes(legacyMarker)) residual.push(rel);
+    if (abs.endsWith('.md')) {
+      for (const m of text.matchAll(cardLinkRe)) {
+        checkedCardLinks++;
+        const [, , kind, slug] = m;
+        const cardRel = `beiming/cards/${kind}/${slug}/card.json`;
+        const id = `${kind}.${slug}`;
+        const resolved = path.resolve(path.dirname(abs), m[0].slice(1, -1));
+        if (!existsSync(resolved)) {
+          brokenLinks.push(`${rel} -> ${cardRel}`);
+          continue;
+        }
+        const linkedCard = JSON.parse(readFileSync(resolved, 'utf8'));
+        if (!library[linkedCard.id]) {
+          brokenLinks.push(`${rel} -> ${cardRel} (${linkedCard.id})`);
+        }
+      }
+    }
+  }
+
+  assert.deepEqual(residual, [], `不应残留旧版能力占位标记：${residual.join(', ')}`);
+  assert.deepEqual(brokenLinks, [], `发现无效占位卡链接：${brokenLinks.join(', ')}`);
+  assert.ok(checkedCardLinks >= 150, `应核验足够数量的占位卡链接，实际：${checkedCardLinks}`);
+
+  // 确认 33 式风格分册全部链接到对应只读占位卡
+  const styleCatalog = JSON.parse(readFileSync(path.join(directingDir, 'craft/styles/catalog.json'), 'utf8'));
+  for (const style of styleCatalog.styles) {
+    const slug = style.id.slice('bm/'.length);
+    const docText = readFileSync(path.join(directingDir, 'craft/styles', style.doc), 'utf8');
+    assert.ok(
+      docText.includes(`/craft-style-${slug}/card.json)`),
+      `${style.doc} 缺少风格 ${style.id} 对应的只读占位卡链接`,
+    );
   }
 });

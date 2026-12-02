@@ -3,7 +3,7 @@
 > 范围：把“画面里的物理动作、图形标注与叙事重音”设计成可信、清脆、不扎耳、零违和底噪的声音层。覆盖 **A 北冥风格路线 · WebGL 三渲二**、**B 北冥原生 · BNE** 与 **C 北冥代码动画风格 · 86 式** 三条路线的拟音选材、分层合成、空间摆位与听审迭代。
 > 解决什么：导演意图与音效师（Sound Designer）思维如何结合；为什么纯 DSP 合成像假玩具、单条采样硬贴缺细节、微脉冲听不见、归一化会炸出单侧白噪；怎样跨工业微距、东方写意巨物、古风器物与动态图形做系统化音效创作。影视视听契约、物理建模与心理声学十二原则见 [SOUND-THEORY.md](../../../docs/audio/SOUND-THEORY.md)，声画同步容差归口在 [animation.md §5.7](animation.md)，交付响度与封装归口在 [video.md §5.8](video.md) 与 [../DIRECTING.md 步骤 8](../DIRECTING.md)。
 > 怎么用：先看 §2.0 五段工程管线总览，开工前按 §2.1–§2.2 列好“本体清单”与“声音词典”；做具体动作查 §3 配方库与 §4 跨路线表；遇到听感反馈查 §6 翻译表定位物理根因；交付前按 §7“审片十问”逐条过检。
-> 标注与术语统一见 [README.md](README.md)：【仓库实证】（含·复算／·实测／·文档／·代码）、【通用工艺】（含·建议）、【推断】、【未实现】。`$甲`、`$乙`、`<研究工作区>` 的展开见本章 §10 与 [README.md](README.md)。
+> 标注与术语统一见 [README.md](README.md)：【仓库实证】（含·复算／·实测／·文档／·代码）、【通用工艺】（含·建议）、【推断】、【待实现】（正文中对应工程增强已登记为只读占位卡，尚未接入渲染）。`$甲`、`$乙`、`<研究工作区>` 的展开见本章 §10 与 [README.md](README.md)。
 > 实跑基线：本章代码护栏与单元测试在 Linux x86_64（Python 3.12 / NumPy / SciPy / FFmpeg）上实跑通过；《按一下》（`style-60-teardown`，19.75 秒圆珠笔微距拆解片）v1→v6 六轮盲听迭代位于未入库的 `<研究工作区>/pilot-teardown-sfx/`，《追电车的夏天》（`style-27-cel-anime-80s`，19.50 秒赛璐璐海岸追车片）v1→v2 取证与重混位于未入库的 `<研究工作区>/pilot-cel-anime-sfx/`，《港口集市》（`style-31-hd-2d`，19.00 秒微缩港镇雨过天晴片）v1→v2 乐效融合与母带重混位于未入库的 `<研究工作区>/pilot-harbor-sfx/`，引用这三组实测数时均注明未入库口径。
 
 ---
@@ -336,7 +336,7 @@ CC0 检索之外，商用音效库（rog-5090 已购 63 G：BOOM Library / Sound
 
 ---
 
-## 8. 引擎能力地图与未实现项
+## 8. 引擎能力地图与待实现项
 
 ### 8.1 已固化的公共能力【仓库实证·代码】
 - **取证加载与 P-Center 同步**：`engine/audio/library.py` — `load_slice`（洁净增益 $G \le 20\text{ dB}$ 与输出底噪门禁）、`sync_anchor`（能量斜率重心）、`de_room_gate`、`slices(..., min_len=...)`。
@@ -346,10 +346,10 @@ CC0 检索之外，商用音效库（rog-5090 已购 63 G：BOOM Library / Sound
 - **智能时值剪辑、视觉遥测绑定、四干线人声融合、互补 EQ 与流式 SSL 母带工作台**：`engine/stage/telemetry.js`（`createAudioTelemetry`、`projectThreeActor`、`trackCanvasActor`）、`engine/audio/spotting.py`（`spot_from_kinematics`、`spot_from_video`）、`engine/audio/music_gen.py`（`plan_sections_from_film`、`build_guide_score`、`generate_cover`、`probe_endpoint`；CLI `npm run audio:music`）、`engine/audio/editorial.py`（`smart_edit_clip`、`schedule_action_series`、`couple_motion_trajectory`、`build_layered_ambience`、`FourStemWorkstation` / `ThreeStemWorkstation` 含 `set_dialogue` 与 `bind_actor`）、`engine/audio/director.py`（`volume_curve`、`sculpt_stem_eq`、`carve_dialogue_pocket`、`POA_PRESETS`、`SHOT_PAN_CAP`、`WORLD_PROFILES`、`screen_scale_to_distance`、`depth_gain_db`、`resolve_screen_ratio_curve`、`hitech_laser_trace`、`hitech_micro_beep`、`subtle_precision_cue`、`carve_negative_space`、`HDRMixer`）以及 `engine/audio/mixing.py` 与 `engine/audio/stream.py`（`bus_glue_compress`、`master_chain`，含 10 分钟 `< 1.0 GB` 跨块保状态流式母带）。
 - **质量门、前置快败、拍点核对与实时带声预览**：`engine/audio/qa.py`（含 `audio.loudness`、`audio.truepeak`、`audio.mono`、`audio.balance`、`audio.bands`、`audio.masking` 双向乐效平衡守卫 `music_dominance` / `music_buried`、对白清晰度硬门 `audio.dialogue`，并由 `engine/render/build.mjs` 在 `mix` 阶段自动跑前置快败拦截写出 `audio/qa.json`）、`engine/audio/cuecheck.py`、`engine/render/events.mjs`（`--telemetry` 逐帧运动与角色遥测采集）、`engine/render/serve.mjs`（`?preview=1` WebAudio 声卡相位锁定分轨 Mute/Solo 与一键重混调片栏）。
 
-### 8.2 尚未实现的工程增强【未实现】
-- **混音事件溯源台账（Cue Ledger）**【未实现】：目前定位“第 1.25 秒左声道是谁响”仍需在作品脚本里按分轨排查；后续可在 `foley.place_anchored` 与 `HDRMixer.add_cue` 中输出 `<run>/sound/ledger.json`（记录每个事件的起止毫秒、源文件名、切片区间、`raw_pk`、增益 $G$ 与 `pan`），实现按时间码一键反查。
-- **事件外高频底噪跳变门（`audio.floor_jump`）**【未实现】：`qa.py` 已实现逐窗左右差 `audio.balance`，但对居中放置（`pan = 0`）的低幅归一化底噪爆发，后续可结合 `events.json` 在非事件窗口增设 `>8 kHz` 底噪跳变检测。
-- **声画对齐波形叠帧图自动生成**【未实现】：见 [../DIRECTING.md 步骤 10](../DIRECTING.md)。
+### 8.2 规划中的工程增强（只读占位卡）
+- **混音事件溯源台账（Cue Ledger）**（占位卡：[混音事件溯源台账](../../../beiming/cards/audio/craft-cue-ledger/card.json)，只读过，尚未接入渲染）：目前定位“第 1.25 秒左声道是谁响”仍需在作品脚本里按分轨逐一核对；后续可在 `foley.place_anchored` 与 `HDRMixer.add_cue` 中输出 `<run>/sound/ledger.json`（记录每个事件的起止毫秒、源文件名、切片区间、`raw_pk`、增益 $G$ 与 `pan`），实现按时间码一键反查。
+- **事件外高频底噪跳变门（`audio.floor_jump`）**（占位卡：[事件外高频底噪跳变门](../../../beiming/cards/audio/craft-floor-jump-gate/card.json)，只读过，尚未接入渲染）：`qa.py` 已实现逐窗左右差 `audio.balance`，但对居中放置（`pan = 0`）的低幅归一化底噪爆发，后续可结合 `events.json` 在非事件窗口增设 `>8 kHz` 底噪跳变检测。
+- **声画对齐波形叠帧图自动生成**（占位卡：[声画对齐波形叠帧图](../../../beiming/cards/audio/craft-sync-waveform-plot/card.json)，只读过，尚未接入渲染）：见 [../DIRECTING.md 步骤 10](../DIRECTING.md)。
 
 ---
 

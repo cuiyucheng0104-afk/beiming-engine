@@ -43,15 +43,28 @@ test('每项占位工艺可按主版本读取，只有独立的参考资料输�
 
 test('导演手册补充卡与工艺卡同口径：只读、隐藏、出处带基线、读回不受污染', async () => {
   const { ids, entries } = manifest.directingSupplements;
+  assert.equal(new Set(ids).size, ids.length);
   assert.deepEqual(entries.map(({ id }) => id), ids);
   for (const { id, baseline } of entries) {
     assert.ok(library[id], id);
     const { card, files, dir } = library[id];
-    assert.ok(validateCard(card).ok, id);
+    assert.deepEqual(registry.getCard(card.id + '@1'), card);
+    const validation = validateCard(card);
+    assert.ok(validation.ok, id + ': ' + JSON.stringify(validation));
     assert.deepEqual(card.status.map(({ level }) => level), ['read']);
     assert.equal(card.visibleToAgent, false);
+    assert.deepEqual(registry.searchCards({ q: card.id, allowReproduced: true }), []);
+    assert.deepEqual(card.params, {});
+    assert.deepEqual(card.ports, {
+      in: [], out: [{ name: 'reference', type: 'tracks.craftReference' }],
+      order: { before: [], after: [] }, requires: [],
+    });
+    assert.deepEqual(card.livesIn, ['data']);
+    assert.deepEqual(card.impl, [{
+      livesIn: 'data', entry: dir + '/evaluate.mjs', shape: 'evaluate', hosts: [],
+      selftest: 'cards/c14-craft.test.mjs',
+    }]);
     assert.deepEqual(Object.keys(files).sort(), ['card.json', 'evaluate.mjs']);
-    assert.equal(card.impl[0].entry, dir + '/evaluate.mjs');
     assert.ok(card.provenance.note.startsWith(baseline + ' '), id);
     const { evaluate } = await import(new URL('../' + card.impl[0].entry, import.meta.url));
     const expected = { reference: { title: card.title, source: card.provenance.note } };
