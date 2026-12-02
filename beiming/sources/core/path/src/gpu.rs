@@ -806,16 +806,15 @@ pub struct KernelVariant {
     /// 北冥：这次渲染照 Cycles 的口径夹取（编译开关 `sample_clamp`，`KernelIntegrator` 的两个夹取上限有一个不是 0）。没有它时
     /// 内核里没有 Cycles 的夹取，与没有这一项时逐字相同。
     pub sample_clamp: bool,
-    /// 北冥：光路通道那一趟（编译开关 `light_passes`）：每次贡献另按光路分进光路通道那一块，颜色、灯组等其余各格一格都不写。
-    /// 请求了光路通道（`KernelFilm::film_lightpath_first` 不是 0）的渲染，颜色由不带这个开关的内核出（与不要光路通道时同一个
-    /// 管线，颜色层逐位相同），同样的样本再用带它的内核跑一趟出光路通道。没有它时内核里没有光路通道的几样，与没有这一项时逐字相同。
+    /// 北冥：这次渲染请求了光路通道（编译开关 `light_passes`，`KernelFilm::film_lightpath_first` 不是 0）：与颜色、灯组、降噪特征
+    /// 在同一趟里出图，每次贡献另按光路分进光路通道那一块，相机首次命中处写三类表面颜色。第一次散射份额不读 `bs.eval`（见
+    /// `integrator.wgsl`），保留 `surface_shader_bsdf_sample_closure` 与关闭开关时完全一致的死代码消除与乘加融合，颜色逐位相同。
+    /// 没有它时内核里没有光路通道的几样，与没有这一项时逐字相同。
     pub light_passes: bool,
 }
 
 /// 北冥：一次渲染按全局参数决定的四个编译开关（`KernelVariant` 的 `aux`、`pixel_filter`、`sample_clamp`、`light_passes`）。不是显卡的开关：
-/// 管线与着色器按它分开缓存。`light_passes` 只给光路通道那一趟（`light_pass`）：颜色那一趟一律不带它（`color_pass`）。光路通道的
-/// 几样编进颜色内核时，两份着色代码在不同显卡的编译器下被合并、重排得不一样，颜色末位跟着变（英伟达、AMD 上实测）；在颜色内核里
-/// 留着、按全局参数分支跳过时，不要光路通道的渲染在英伟达上稳态慢 5% 到 17%（实测）。
+/// 管线与着色器按它分开缓存。请求了光路通道时在同一个管线里一趟同时写出颜色与光路通道（不再跑第二趟）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FilmSwitches {
     pub aux: bool,
@@ -825,16 +824,6 @@ pub struct FilmSwitches {
 }
 
 impl FilmSwitches {
-    /// 颜色那一趟的开关：不带 `light_passes`
-    pub fn color_pass(self) -> FilmSwitches {
-        FilmSwitches { light_passes: false, ..self }
-    }
-
-    /// 光路通道那一趟的开关：这次渲染请求了光路通道时有（不带辅助层：辅助样本只在颜色那一趟之前跑一次）
-    pub fn light_pass(self) -> Option<FilmSwitches> {
-        self.light_passes.then_some(FilmSwitches { aux: false, ..self })
-    }
-
     /// 这次渲染的参数要哪几个开关；`aux`：要不要辅助层
     pub fn of(p: &Params, aux: bool) -> FilmSwitches {
         FilmSwitches { aux, pixel_filter: p.filter_table.use_filter_table != 0, sample_clamp: p.integrator.sample_clamp_direct != 0.0 || p.integrator.sample_clamp_indirect != 0.0, light_passes: p.film.film_lightpath_first != 0 }
@@ -2607,10 +2596,15 @@ impl Gpu {
     pub fn render_shutter(&self, scene: &Scene, tri_verts: &[[f32; 4]], groups: [usize; GROUPS], nodes: &[u8], emitters: &[[f32; 4]], emitter_tris: &[crate::GpuEmitterTri], light_tree: &[[f32; 4]], env: &EnvMap, env_cdf: &[f32], energy: &[[f32; 4]], base: Params, spp: u32, aux: bool, timings: &mut Vec<(String, f64)>, shutter: Option<&mut dyn FnMut() -> Result<Option<ShutterStep>>>) -> Result<Frame> {
         let d = &self.device;
         let (w, h) = (scene.width, scene.height);
-        // 北冥：掩码为 0 时每个样本取的是同一个点，画面不收敛而不报错，所以开渲前拦住。
-        if base.integrator.sobol_index_mask == 0 {
-            return Err(anyhow!("全局参数的 integrator.sobol_index_mask 是 0：每个样本会取同一个点。用 KernelIntegrator::new 填"));
-        }
+        // 北冥：掩码为 0 时每个样本取的是同一个点，画面不收敛而不报错，且 sample_clamp 保值舍入屏障依赖其非零，
+        // 所以开渲前及快门每一步上传前均拦住。
+        let check_sobol_mask = |p: &Params, who: &str| -> Result<()> {
+            if p.integrator.sobol_index_mask == 0 {
+                return Err(anyhow!("{who}的 integrator.sobol_index_mask 是 0：每个样本会取同一个点。用 KernelIntegrator::new 填"));
+            }
+            Ok(())
+        };
+        check_sobol_mask(&base, "全局参数")?;
         const MAX_BATCH: u32 = 64;
         let fixed_batch = match std::env::var_os("BEIMING_CORE_BATCH") {
             None => None,
@@ -2620,11 +2614,10 @@ impl Gpu {
             },
         };
         let up = self.upload(scene, &self.film_buffer(w, h, &base.film)?, tri_verts, groups, nodes, emitters, emitter_tris, light_tree, env, env_cdf, energy, timings)?;
-        // 北冥：颜色那一趟与光路通道那一趟（请求了光路通道时）分两个管线，见 `FilmSwitches`
+        // 北冥：颜色与光路通道（请求了光路通道时）合在同一个管线里一趟出图，见 `FilmSwitches`
         let film = FilmSwitches::of(&base, aux);
-        let pipeline = self.pipeline_of(&up.kernel, film.color_pass(), COLOR_ENTRY);
-        let light_pipeline = film.light_pass().map(|f| self.pipeline_of(&up.kernel, f, COLOR_ENTRY));
-        let aux_pipeline = aux.then(|| self.pipeline_of(&up.kernel, film.color_pass(), AUX_ENTRY));
+        let pipeline = self.pipeline_of(&up.kernel, film, COLOR_ENTRY);
+        let aux_pipeline = aux.then(|| self.pipeline_of(&up.kernel, film, AUX_ENTRY));
         let (b_film, b_params, bg) = (&up.film, &up.params, &up.bg);
         let film_size = b_film.size();
         let stopped_before = self.guard_trips(&self.no_vis_bufs)?;
@@ -2665,7 +2658,7 @@ impl Gpu {
             usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
         let mut batch = fixed_batch.unwrap_or(4);
-        // 北冥：一段颜色样本，样本号从 `start` 到 `end`，在 `up` 这份场景上、用全局参数 `p` 渲。光路通道那一趟用同一段样本号再跑一遍
+        // 北冥：一段颜色样本，样本号从 `start` 到 `end`，在 `up` 这份场景上、用全局参数 `p` 一趟渲出颜色与请求的分层
         let mut run = |up: &Uploaded, pipeline: &wgpu::ComputePipeline, p: Params, start: u32, end: u32, submits: &mut u64, syncs: &mut u64| -> Result<()> {
             let mut s = start;
             while s < end {
@@ -2697,13 +2690,11 @@ impl Gpu {
         match shutter {
             None => {
                 run(&up, &pipeline, p, 0, spp, &mut submits, &mut syncs)?;
-                if let Some(light_pipeline) = &light_pipeline {
-                    run(&up, light_pipeline, p, 0, spp, &mut submits, &mut syncs)?;
-                }
             }
             Some(next) => {
                 let mut end = 0u32;
                 while let Some(step) = next()? {
+                    check_sobol_mask(&step.params, "快门步全局参数")?;
                     let moment = self.upload(&step.scene, b_film, &step.prep.tri_verts, step.prep.groups, bytemuck::cast_slice(&step.prep.nodes), &step.prep.emitters, &step.prep.gpu_emitter_tris, crate::ltree::nodes_of(step.prep.light_tree.as_ref()), &step.prep.env, &step.prep.env_cdf, &step.prep.energy, &mut vec![])?;
                     let mut enc = d.create_command_encoder(&Default::default());
                     self.sync_tables(&moment, &mut enc);
@@ -2715,10 +2706,7 @@ impl Gpu {
                     p.integrator.pass_kind = PASS_KIND_COLOR;
                     let start = end;
                     end = end.saturating_add(step.samples).min(spp);
-                    run(&moment, &self.pipeline_of(&moment.kernel, film.color_pass(), COLOR_ENTRY), p, start, end, &mut submits, &mut syncs)?;
-                    if let Some(f) = film.light_pass() {
-                        run(&moment, &self.pipeline_of(&moment.kernel, f, COLOR_ENTRY), p, start, end, &mut submits, &mut syncs)?;
-                    }
+                    run(&moment, &self.pipeline_of(&moment.kernel, film, COLOR_ENTRY), p, start, end, &mut submits, &mut syncs)?;
                 }
             }
         }
@@ -3010,9 +2998,9 @@ mod tests {
         }
     }
 
-    /// 北冥：编译开关 `light_passes` 管的是什么：开了每次贡献另按光路写进光路通道那一块（film.wgsl 的 film_lp_*），关着时内核里
-    /// 一样都没有（没请求光路通道的渲染与加这个开关之前逐字相同）。它只给光路通道那一趟：请求了光路通道的渲染，颜色那一趟的开关与
-    /// 不要光路通道时相同（同一个管线，颜色层在任何显卡上逐位相同）。颜色那一趟带上它，英伟达上颜色末位就变（实测 2 个最小单位）。
+    /// 北冥：编译开关 `light_passes` 管的是什么：开了与颜色、灯组、降噪特征在同一趟里把每次贡献按光路分进光路通道那一块
+    /// （film.wgsl 的 film_lp_*），不读 `bs.eval` 以防改动 `surface_shader_bsdf_sample_closure` 的死代码消除与乘加融合导致颜色末位漂移；
+    /// 关着时内核里一样都没有（没请求光路通道的渲染与加这个开关之前逐字相同）。
     #[test]
     fn the_light_passes_switch_is_only_the_light_paths() {
         let mut with = Params::default();
@@ -3020,17 +3008,38 @@ mod tests {
         let without = Params { film: KernelFilm::new(2), ..with };
         for aux in [false, true] {
             let (w, wo) = (FilmSwitches::of(&with, aux), FilmSwitches::of(&without, aux));
-            assert_eq!(w.color_pass(), wo, "请求了光路通道，颜色那一趟的编译开关却变了：颜色末位会因显卡而变");
-            assert_eq!(w.light_pass(), Some(FilmSwitches { light_passes: true, aux: false, ..wo }));
-            assert_eq!(wo.light_pass(), None);
+            assert_eq!(w, FilmSwitches { light_passes: true, ..wo }, "请求了光路通道时只应打开 light_passes，与颜色合流同一趟");
+            assert!(!wo.light_passes);
         }
         let template = kernel_template();
         for hwrt in [false, true] {
-            let plain = KernelVariant::new(hwrt, KernelSwitches::default(), 0);
-            let (off, on) = (kernel_wgsl(&template, &plain), kernel_wgsl(&template, &KernelVariant { light_passes: true, ..plain }));
-            for gone in ["film_lp", "FILM_LP_", "LIGHT_PATH_", "P.film.film_lightpath_first", "surface_shader_glossy", "lamp_spec"] {
-                assert!(!off.contains(gone), "没请求光路通道的内核里有 {gone}");
-                assert!(on.contains(gone), "请求了光路通道的内核里没有 {gone}");
+            for features in [0u32, F_TRANSMISSION] {
+                let plain = KernelVariant::new(hwrt, KernelSwitches::default(), features);
+                let (off, on) = (kernel_wgsl(&template, &plain), kernel_wgsl(&template, &KernelVariant { light_passes: true, ..plain }));
+                for gone in ["film_lp", "FILM_LP_", "LIGHT_PATH_", "P.film.film_lightpath_first", "surface_shader_glossy", "lamp_spec"] {
+                    assert!(!off.contains(gone), "没请求光路通道的内核里有 {gone} (features={features:#x})");
+                    assert!(on.contains(gone), "请求了光路通道的内核里没有 {gone} (features={features:#x})");
+                }
+                // 一趟合流不得读 bs.eval 的字段（否则 surface_shader_bsdf_sample_closure 内的 e.diffuse/e.glossy/e.sum 存活改变融合导致颜色 1-4 ULP 漂移）
+                let on_code = without_comments(&on);
+                assert!(!on_code.contains("bs.eval."), "light_passes 变体读了 bs.eval 字段：会破坏三家显卡颜色逐位相同 (features={features:#x})");
+                assert!(on_code.contains("lp_picked_closure_eval"), "light_passes 变体缺少首弹选中瓣独立求值辅助函数 (features={features:#x})");
+                assert!(!off.contains("lp_picked_closure_eval"), "没请求光路通道的内核里不应有 lp_picked_closure_eval (features={features:#x})");
+                assert!(on_code.contains("lp_picked_singular_eval"), "light_passes 变体缺少首弹奇异选中瓣独立重采辅助函数 (features={features:#x})");
+                assert!(!off.contains("lp_picked_singular_eval"), "没请求光路通道的内核里不应有 lp_picked_singular_eval (features={features:#x})");
+                if (features & F_TRANSMISSION) != 0 {
+                    assert!(on_code.contains("bsdf_eval_accum_c(&lp_e, lp_c, l, picked)"), "n2_closures+light_passes 首弹复算必须走 bsdf_eval_accum_c");
+                    assert!(on_code.contains("surface_shader_bsdf_eval_mis_p(&sd, l, pick.closure, &lp_e"), "n2_closures+light_passes 首弹复算必须走 surface_shader_bsdf_eval_mis_p");
+                    assert!(on_code.contains("lp_c = sd.closure[5];"), "n2_closures+light_passes switch 必须覆盖 6 个闭包槽");
+                }
+                // 单趟合流下 film_write_sample 必须仍写出颜色缓冲
+                let write_sample = on_code.split("fn film_write_sample(").nth(1).expect("film_write_sample");
+                assert!(!write_sample.trim_start().starts_with("r: SampleResult) { return; }"), "film_write_sample 在 light_passes 下提前 return，退回两趟");
+                // film_clamp_contribution 舍入屏障必须按 sobol_index_mask == 0u 保值，不得用会改写 FLT_MAX/0.0 最低位的阈值条件
+                let clamped_code = without_comments(&kernel_wgsl(&template, &KernelVariant { sample_clamp: true, ..plain }));
+                let clamp_fn = clamped_code.split("fn film_clamp_contribution(").nth(1).expect("film_clamp_contribution").split("fn ").next().unwrap();
+                assert!(clamp_fn.contains("P.integrator.sobol_index_mask == 0u"), "film_clamp_contribution 应使用保值运行期掩码");
+                assert!(!clamp_fn.contains("3.0e38"), "film_clamp_contribution 不得使用会翻转 FLT_MAX 最低位的阈值");
             }
         }
     }
@@ -3334,17 +3343,25 @@ mod tests {
         let mut sc = crate::scene::build(&host.world.borrow(), root, &root.join("presets"), None).unwrap();
         let mut timings = vec![];
         let prep = crate::prepare(&g, &mut sc, &mut timings);
-        let mut render_with = |film: KernelFilm, aux: bool| {
+        let render_with = |film: KernelFilm, aux: bool| {
             let params = Params { film, ..prep.params };
-            g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, params, 4, aux, &mut timings)
+            let mut t = vec![];
+            let frame = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, params, 4, aux, &mut t)?;
+            let stat = |k: &str| t.iter().rev().find(|(n, _)| n == k).map(|(_, v)| *v as u64).unwrap_or(0);
+            Ok::<_, anyhow::Error>((frame, stat("submits"), stat("syncs")))
         };
-        let plain = render_with(prep.params.film, false).unwrap();
-        let with = render_with(KernelFilm::new(2), false).unwrap();
-        let light_paths = render_with(KernelFilm::with_light_paths(2), false).unwrap();
-        let aux = render_with(prep.params.film, true).unwrap();
-        let mut render = |film: KernelFilm| render_with(film, false);
+        let (plain, plain_submits, plain_syncs) = render_with(prep.params.film, false).unwrap();
+        let (with, with_submits, with_syncs) = render_with(KernelFilm::new(2), false).unwrap();
+        let (light_paths, lp_submits, lp_syncs) = render_with(KernelFilm::with_light_paths(2), false).unwrap();
+        let (aux, aux_submits, aux_syncs) = render_with(prep.params.film, true).unwrap();
+        let (aux_lp, aux_lp_submits, aux_lp_syncs) = render_with(KernelFilm::with_light_paths(2), true).unwrap();
+        let render = |film: KernelFilm| render_with(film, false);
         let n = (sc.width * sc.height) as usize;
         let bits = |v: &[[f32; 3]]| v.iter().flatten().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        // 单趟派发守卫：开光路通道与不开光路通道的 GPU 提交/同步次数必须完全一致（不得多跑第二趟）
+        assert_eq!((lp_submits, lp_syncs), (plain_submits, plain_syncs), "开光路通道多跑了一趟 GPU 派发");
+        assert_eq!((with_submits, with_syncs), (plain_submits, plain_syncs));
+        assert_eq!((aux_lp_submits, aux_lp_syncs), (aux_submits, aux_syncs), "辅助层+光路通道多跑了一趟 GPU 派发");
         assert_eq!((plain.color.len(), with.color.len()), (n, n));
         assert!(plain.color.iter().flatten().any(|x| *x > 0.0), "场景是黑的，比不出东西");
         assert_eq!(bits(&plain.color), bits(&with.color), "颜色");
@@ -3353,13 +3370,24 @@ mod tests {
         assert_eq!(plain.variance.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), with.variance.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "方差");
         assert_eq!(bits(&plain.color), bits(&aux.color), "要辅助层时的颜色");
         assert_eq!(bits(&plain.color), bits(&light_paths.color), "要光路通道时的颜色");
+        assert_eq!(bits(&plain.color), bits(&aux_lp.color), "要辅助层+光路通道时的颜色");
         assert_eq!(bits(&plain.albedo), bits(&light_paths.albedo), "要光路通道时的反照率");
+        assert_eq!(bits(&plain.albedo), bits(&aux_lp.albedo), "要辅助层+光路通道时的反照率");
         assert_eq!(bits(&plain.normal), bits(&light_paths.normal), "要光路通道时的法线");
+        assert_eq!(bits(&plain.normal), bits(&aux_lp.normal), "要辅助层+光路通道时的法线");
+        assert_eq!(plain.variance.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), light_paths.variance.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "要光路通道时的方差");
         assert_eq!(bits(&with.lightgroups[0]), bits(&light_paths.lightgroups[0]), "要光路通道时的灯组");
+        assert_eq!(bits(&with.lightgroups[0]), bits(&aux_lp.lightgroups[0]), "要辅助层+光路通道时的灯组");
         assert_eq!(bits(&plain.albedo), bits(&aux.albedo), "要辅助层时的反照率");
         assert_eq!(bits(&plain.normal), bits(&aux.normal), "要辅助层时的法线");
         assert!(plain.aux.is_none() && plain.alpha.iter().all(|a| *a == 1.0));
         let layers = aux.aux.as_ref().expect("要了辅助层");
+        let lp_aux = aux_lp.aux.as_ref().expect("要了辅助层+光路通道");
+        assert_eq!(layers.id, lp_aux.id, "要光路通道时的实体编号");
+        assert_eq!(layers.depth.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), lp_aux.depth.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "要光路通道时的深度");
+        assert_eq!(layers.coverage.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), lp_aux.coverage.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "要光路通道时的覆盖率");
+        assert_eq!(bits(&layers.normal), bits(&lp_aux.normal), "要光路通道时的辅助法线");
+        assert!(light_paths.light_paths.is_some() && aux_lp.light_paths.is_some());
         assert_eq!((layers.depth.len(), layers.id.len(), layers.normal.len(), layers.coverage.len()), (n, n, n, n));
         assert!(layers.depth.iter().any(|d| *d < 1e10) && layers.coverage.iter().all(|c| (0.0..=1.0).contains(c)));
         assert!(plain.lightgroups.is_empty());
@@ -3367,6 +3395,102 @@ mod tests {
         for group in &with.lightgroups {
             assert_eq!(group.len(), n);
             assert!(bits(group).iter().all(|b| *b == 0), "还没有贡献写进灯组，应当全是 0");
+        }
+        // 单边夹取（仅直接夹取 / 仅间接夹取）：开光路通道与不开光路通道的颜色、反照率、法线、方差及提交/同步次数均逐位一致
+        for (cd, ci) in [(4.0f32, 0.0f32), (0.0f32, 2.0f32)] {
+            let mut p_plain = prep.params;
+            p_plain.integrator.sample_clamp_direct = cd;
+            p_plain.integrator.sample_clamp_indirect = ci;
+            let p_lp = Params { film: KernelFilm::with_light_paths(2), ..p_plain };
+            let mut t1 = vec![];
+            let f1 = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, p_plain, 4, false, &mut t1).unwrap();
+            let mut t2 = vec![];
+            let f2 = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, p_lp, 4, false, &mut t2).unwrap();
+            let stat = |t: &[(String, f64)], k: &str| t.iter().rev().find(|(n, _)| n == k).map(|(_, v)| *v as u64).unwrap_or(0);
+            assert_eq!((stat(&t2, "submits"), stat(&t2, "syncs")), (stat(&t1, "submits"), stat(&t1, "syncs")), "单边夹取 ({cd},{ci}) 多跑了 GPU 派发");
+            assert_eq!(bits(&f1.color), bits(&f2.color), "单边夹取 ({cd},{ci}) 颜色不一致");
+            assert_eq!(bits(&f1.albedo), bits(&f2.albedo), "单边夹取 ({cd},{ci}) 反照率不一致");
+            assert_eq!(bits(&f1.normal), bits(&f2.normal), "单边夹取 ({cd},{ci}) 法线不一致");
+            assert_eq!(f1.variance.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), f2.variance.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "单边夹取 ({cd},{ci}) 方差不一致");
+        }
+        // 验证生产内核的 film_clamp_contribution 在 GPU 上对 FLT_MAX、0.0、-0.0 逐位保值，并照常执行超限夹取
+        {
+            let clamped_code = without_comments(&kernel_wgsl(&kernel_template(), &KernelVariant { sample_clamp: true, ..KernelVariant::new(false, KernelSwitches::default(), 0) }));
+            let start = clamped_code.find("fn film_clamp_contribution(").expect("film_clamp_contribution");
+            let rest = &clamped_code[start..];
+            let end = rest[1..].find("\nfn ").map(|i| i + 1).expect("film_clamp_contribution end");
+            let prod_clamp_fn = &rest[..end];
+            let probe = format!(
+                concat!(
+                    "struct ProbeIntegrator {{ sample_clamp_direct: f32, sample_clamp_indirect: f32, sobol_index_mask: u32, bounce: i32 }};\n",
+                    "struct ProbeParams {{ integrator: ProbeIntegrator, v: vec4<f32> }};\n",
+                    "@group(0) @binding(0) var<uniform> P: ProbeParams;\n",
+                    "@group(0) @binding(1) var<storage, read_write> out: array<u32>;\n",
+                    "fn filter_table_value(i: i32) -> f32 {{ return 0.0; }}\n",
+                    "{imaging}\n",
+                    "{clamp_fn}\n",
+                    "@compute @workgroup_size(1) fn main() {{\n",
+                    "    let res = film_clamp_contribution(P.v.xyz, P.integrator.bounce);\n",
+                    "    let u = bitcast<vec3<u32>>(res);\n",
+                    "    out[0] = u.x; out[1] = u.y; out[2] = u.z;\n",
+                    "}}\n",
+                ),
+                imaging = include_str!("../../shaders/imaging.wgsl"),
+                clamp_fn = prod_clamp_fn,
+            );
+            let module = g.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("clamp-barrier-probe"), source: wgpu::ShaderSource::Wgsl(probe.into()) });
+            let pipe = g.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
+            let b_in = g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let b_out = g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 12, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+            let b_rb = g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 12, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let bg = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None, layout: &pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: b_in.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: b_out.as_entire_binding() },
+                ],
+            });
+            for (label, cd, ci, bounce, input, want) in [
+                ("单边间接夹取放行直接光", 0.0f32, 2.0f32, 0i32, [f32::MAX, 0.0, -0.0], [f32::MAX.to_bits(), 0.0f32.to_bits(), (-0.0f32).to_bits()]),
+                ("单边直接夹取放行间接光", 4.0f32, 0.0f32, 1i32, [f32::MAX, 0.0, -0.0], [f32::MAX.to_bits(), 0.0f32.to_bits(), (-0.0f32).to_bits()]),
+                ("未超限双边保值", 4.0f32, 2.0f32, 0i32, [0.5, 0.0, -0.0], [0.5f32.to_bits(), 0.0f32.to_bits(), (-0.0f32).to_bits()]),
+                ("超限间接夹取生效", 0.0f32, 2.0f32, 1i32, [10.0, 0.0, 0.0], [2.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits()]),
+            ] {
+                let in_words: [u32; 8] = [cd.to_bits(), ci.to_bits(), SOBOL_INDEX_MASK, bounce as u32, input[0].to_bits(), input[1].to_bits(), input[2].to_bits(), 0];
+                g.queue.write_buffer(&b_in, 0, bytemuck::cast_slice(&in_words));
+                let mut enc = g.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+                }
+                enc.copy_buffer_to_buffer(&b_out, 0, &b_rb, 0, 12);
+                g.queue.submit([enc.finish()]);
+                let slice = b_rb.slice(..);
+                slice.map_async(wgpu::MapMode::Read, |_| {});
+                g.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                {
+                    let mapped = slice.get_mapped_range().unwrap();
+                    let got: &[u32] = bytemuck::cast_slice(&mapped);
+                    assert_eq!(got, &want, "生产 film_clamp_contribution 在「{label}」下位模式不符");
+                }
+                b_rb.unmap();
+            }
+        }
+        // 快门路径每一步上传前也必须拒绝 sobol_index_mask == 0
+        {
+            let mut sc2 = crate::scene::build(&host.world.borrow(), root, &root.join("presets"), None).unwrap();
+            let prep2 = crate::prepare(&g, &mut sc2, &mut vec![]);
+            let mut bad_step_params = prep2.params;
+            bad_step_params.integrator.sobol_index_mask = 0;
+            let mut step = Some(ShutterStep { scene: sc2, prep: prep2, params: bad_step_params, samples: 2 });
+            let err = g
+                .render_shutter(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 2, false, &mut vec![], Some(&mut || Ok(step.take())))
+                .err()
+                .expect("快门步 sobol_index_mask 为 0 应当报错")
+                .to_string();
+            assert!(err.contains("sobol_index_mask"), "{err}");
         }
         // 请求得太多：开渲前报错，并说最多能要几组。
         let limits = g.device.limits();

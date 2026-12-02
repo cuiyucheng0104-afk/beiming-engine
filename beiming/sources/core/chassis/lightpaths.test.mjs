@@ -2,19 +2,22 @@
 // 背板、一块带高光的板、一块自发光的板加一盏矩形面光，「参考包」由核心自己换一组种子出（不是标准答案机的，只验工具的读法、门与负对照）。
 // 没有编好的渲染程序又没设 BEIMING_CHASSIS_E2E=1 就跳过；负对照要另编两份渲染程序，只在 BEIMING_CHASSIS_E2E=1 时跑。
 import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { writeExr } from '../../../verify/exr/exr.mjs';
 import { hdrFlip } from '../../../verify/hdrflip.mjs';
 import { LIGHT_PATHS } from '../caps.mjs';
-import { OUT, buildRenderer, sourceKey } from './build.mjs';
+import { OUT, PRESETS, buildRenderer, sourceKey } from './build.mjs';
 import { SEEDS } from './level3.mjs';
 import { renderPasses } from './level4.mjs';
 import { COLORS, NEGATIVES, composition, lightPathGates, lightPathPoints, readLightPathRef, runLightPaths } from './lightpaths.mjs';
-import { IDENTITY, translate, writePack } from './scenepack.mjs';
+import { IDENTITY, movingPack, translate, writePack } from './scenepack.mjs';
 
 const E2E = process.env.BEIMING_CHASSIS_E2E === '1';
 const tmp = (t, name) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), name)); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
@@ -183,4 +186,451 @@ test('端到端：自己构造的参考目录，八个光路通道两道门都�
   assert.ok(row.composition.core.rel < 1e-5 && row.composition.oracle.rel < 1e-5, JSON.stringify(row.composition));
   for (const n of rep.negatives) assert.ok(n.caught, `负对照 ${n.name} 判不出`);
   if (E2E) assert.equal(rep.negatives.length, NEGATIVES.length);
+});
+
+const rgbaToRgb = (buf) => {
+  assert.equal(buf.byteLength % 16, 0, `RGBA 缓冲字节数非 16 的倍数：${buf.byteLength}`);
+  const f = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+  const n = f.length / 4;
+  const out = Buffer.allocUnsafe(n * 3 * 4);
+  const o = new Float32Array(out.buffer, out.byteOffset, n * 3);
+  for (let i = 0; i < n; i++) {
+    o[3 * i] = f[4 * i];
+    o[3 * i + 1] = f[4 * i + 1];
+    o[3 * i + 2] = f[4 * i + 2];
+  }
+  return out;
+};
+
+const readLightPathLayers = (dir, width, height, tag) => {
+  const expectedRgb = 3 * width * height;
+  const layers = {};
+  for (const k of ['color', ...LIGHT_PATHS, ...COLORS]) {
+    const raw = fs.readFileSync(path.join(dir, `${k}.f32`));
+    if (k === 'color') {
+      assert.equal(raw.byteLength, 4 * width * height * 4, `${tag}：color.f32 字节数不符`);
+      const rgba = new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4);
+      for (let i = 0; i < rgba.length; i++) assert.ok(Number.isFinite(rgba[i]), `${tag}：color.f32[${i}] 非有限值 ${rgba[i]}`);
+    }
+    const buf = k === 'color' ? rgbaToRgb(raw) : raw;
+    const arr = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+    assert.equal(arr.length, expectedRgb, `${tag}：层 ${k} 长度 ${arr.length} != ${expectedRgb}`);
+    for (let i = 0; i < arr.length; i++) assert.ok(Number.isFinite(arr[i]), `${tag}：层 ${k}[${i}] 非有限值 ${arr[i]}`);
+    layers[k] = arr;
+  }
+  const comp = composition(layers);
+  assert.ok(comp !== null && comp.rel !== null && Number.isFinite(comp.rel) && comp.rel < 1e-5, `${tag}：光路能量守恒超限 ${JSON.stringify(comp)}`);
+  let maxErr = 0;
+  for (let i = 0; i < expectedRgb; i++) {
+    const recon =
+      (layers.diffuseDirect[i] + layers.diffuseIndirect[i]) * layers.diffuseColor[i] +
+      (layers.glossyDirect[i] + layers.glossyIndirect[i]) * layers.glossyColor[i] +
+      (layers.transmissionDirect[i] + layers.transmissionIndirect[i]) * layers.transmissionColor[i] +
+      layers.emission[i] +
+      layers.environment[i];
+    const err = Math.abs(recon - layers.color[i]) / Math.max(1.0, Math.abs(layers.color[i]));
+    assert.ok(Number.isFinite(err), `${tag}：逐通道重组误差非有限 ${err}`);
+    if (err > maxErr) maxErr = err;
+  }
+  assert.ok(Number.isFinite(maxErr) && maxErr < 1e-5, `${tag}：逐像素逐通道光路重组差超限 ${maxErr}`);
+  return { layers, comp, maxErr };
+};
+
+const probeDeviceHwrt = (bin) => {
+  const env = { ...process.env };
+  delete env.THREERT_HWRT;
+  const infoRes = spawnSync(bin, ['info'], { encoding: 'utf8', env });
+  assert.equal(infoRes.status, 0, infoRes.stderr);
+  return JSON.parse(infoRes.stdout.trim()).hwrt;
+};
+
+test('端到端：一趟合流派发（固定批大小），带不带光路通道的颜色、辅助层与灯组逐位相同（含单/双边夹取、滤光泽、透明底与快门，硬件与软件求交）', { timeout: 600_000 }, async (t) => {
+  if (!E2E && !built()) { t.skip('没有编好的渲染程序（设 BEIMING_CHASSIS_E2E=1 现编）'); return; }
+  const bin = buildRenderer().bin;
+  const deviceHwrt = probeDeviceHwrt(bin);
+
+  const root = tmp(t, 'lightpaths-single-pass-');
+  const staticDir = path.join(root, 'pack-static');
+  const transparentDir = path.join(root, 'pack-transparent');
+  const movingDir = path.join(root, 'pack-moving');
+  writePack(staticDir, lightPathsScenePack());
+  const trPack = lightPathsScenePack();
+  trPack.manifest.world = { ...trPack.manifest.world, visibleToCamera: false };
+  writePack(transparentDir, trPack);
+  writePack(movingDir, movingPack({ count: 3, board: (k) => translate(k * 0.4, 0, 0), camera: () => translate(0, 0, 3) }));
+
+  const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+
+  // 固定 BEIMING_CORE_BATCH=64：静态 16 spp（1 批）plain=3/2、aux=4/3、lp=4/3；4 步快门 12 spp plain=10/5、aux=11/6、lp=11/6
+  const cases = [
+    { name: 'static', pack: staticDir, width: 64, height: 48, spp: 16, opts: {}, expectPlain: [3, 2], expectAux: [4, 3] },
+    { name: 'clamp-both-filter', pack: staticDir, width: 64, height: 48, spp: 16, opts: { clampDirect: 4.0, clampIndirect: 2.0, pixelFilter: 'blackman-harris', filterWidth: 1.5 }, expectPlain: [3, 2], expectAux: [4, 3] },
+    { name: 'clamp-direct-only', pack: staticDir, width: 64, height: 48, spp: 16, opts: { clampDirect: 4.0 }, expectPlain: [3, 2], expectAux: [4, 3] },
+    { name: 'clamp-indirect-only', pack: staticDir, width: 64, height: 48, spp: 16, opts: { clampIndirect: 2.0 }, expectPlain: [3, 2], expectAux: [4, 3] },
+    { name: 'filter-glossy', pack: staticDir, width: 64, height: 48, spp: 16, opts: { filterGlossy: 0.5 }, expectPlain: [3, 2], expectAux: [4, 3] },
+    { name: 'transparent-bg', pack: transparentDir, width: 64, height: 48, spp: 16, opts: {}, expectPlain: [3, 2], expectAux: [4, 3] },
+    { name: 'shutter', pack: movingDir, width: 64, height: 36, spp: 12, opts: { shutterAngle: 180, shutterSamples: 4 }, expectPlain: [10, 5], expectAux: [11, 6] },
+  ];
+
+  for (const mode of ['default', 'swrt']) {
+    const env = { ...process.env, BEIMING_CORE_BATCH: '64' };
+    if (mode === 'swrt') env.THREERT_HWRT = '0';
+    else delete env.THREERT_HWRT;
+    const wantHwrt = mode === 'swrt' ? false : deviceHwrt;
+    const child = spawn(bin, ['serve', '--presets', PRESETS], { stdio: ['pipe', 'pipe', 'inherit'], env });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    let id = 1;
+    let staticColorRaw = null;
+    try {
+      const ready = JSON.parse((await lines.next()).value);
+      assert.equal(ready.ready, true);
+      const runJob = async (body) => {
+        child.stdin.write(`${JSON.stringify({ id: id++, op: 'render-pack', frame: 0, seed: 7, denoise: false, ...body })}\n`);
+        const res = JSON.parse((await lines.next()).value);
+        if (!res.ok) throw new Error(JSON.stringify(res));
+        assert.equal(res.stats.hwrt, wantHwrt, `${mode}：期望 hwrt=${wantHwrt}，实际=${res.stats.hwrt}`);
+        return res.stats.timings_ms;
+      };
+      for (const c of cases) {
+        const dPlain = path.join(root, `${mode}-${c.name}-plain`);
+        const dAux = path.join(root, `${mode}-${c.name}-aux`);
+        const dLp = path.join(root, `${mode}-${c.name}-lp`);
+        for (const d of [dPlain, dAux, dLp]) fs.mkdirSync(d, { recursive: true });
+        const hdrPlain = path.join(dPlain, 'color.f32');
+        const tPlain = await runJob({ pack: c.pack, width: c.width, height: c.height, spp: c.spp, out: path.join(dPlain, 'o.png'), hdr: hdrPlain, ...c.opts });
+        const tAux = await runJob({ pack: c.pack, width: c.width, height: c.height, spp: c.spp, out: path.join(dAux, 'o.png'), passes: dAux, ...c.opts });
+        const tLp = await runJob({ pack: c.pack, width: c.width, height: c.height, spp: c.spp, out: path.join(dLp, 'o.png'), passes: dLp, lightPaths: true, ...c.opts });
+
+        assert.deepEqual([tPlain.submits, tPlain.syncs], c.expectPlain, `${mode}/${c.name}：plain 提交/同步次数异常`);
+        assert.deepEqual([tAux.submits, tAux.syncs], c.expectAux, `${mode}/${c.name}：aux 提交/同步次数异常`);
+        assert.deepEqual([tLp.submits, tLp.syncs], c.expectAux, `${mode}/${c.name}：开光路通道多跑了 GPU 派发`);
+
+        const cPlain = fs.readFileSync(hdrPlain);
+        const cAuxRaw = fs.readFileSync(path.join(dAux, 'color.f32'));
+        const cLpRaw = fs.readFileSync(path.join(dLp, 'color.f32'));
+        assert.equal(sha(rgbaToRgb(cAuxRaw)), sha(cPlain), `${mode}/${c.name}：aux 与 plain 颜色不一致`);
+        assert.equal(sha(rgbaToRgb(cLpRaw)), sha(cPlain), `${mode}/${c.name}：lightPaths 与 plain 颜色不一致`);
+        assert.equal(Buffer.compare(cLpRaw, cAuxRaw), 0, `${mode}/${c.name}：lightPaths 与 aux 的 color.f32 有字节差异`);
+
+        for (const f of fs.readdirSync(dAux).filter((x) => x.endsWith('.f32') || x.endsWith('.u32'))) {
+          assert.equal(Buffer.compare(fs.readFileSync(path.join(dLp, f)), fs.readFileSync(path.join(dAux, f))), 0, `${mode}/${c.name}：公共层 ${f} 有字节差异`);
+        }
+
+        readLightPathLayers(dLp, c.width, c.height, `${mode}/${c.name}`);
+
+        if (c.name === 'static') {
+          staticColorRaw = cLpRaw;
+        } else if (c.name === 'filter-glossy') {
+          assert.ok(staticColorRaw !== null && Buffer.compare(cLpRaw, staticColorRaw) !== 0, `${mode}：filterGlossy 未改变选定场景输出`);
+        } else if (c.name === 'transparent-bg') {
+          const rgba = new Float32Array(cLpRaw.buffer, cLpRaw.byteOffset, cLpRaw.byteLength / 4);
+          let zeroAlpha = 0, opaqueAlpha = 0;
+          for (let i = 0; i < c.width * c.height; i++) {
+            const a = rgba[4 * i + 3];
+            if (a === 0) zeroAlpha++;
+            else if (a > 0) opaqueAlpha++;
+          }
+          assert.ok(zeroAlpha > 0 && opaqueAlpha > 0, `${mode}：transparent-bg 应同时含零 alpha 与不透明像素（zero=${zeroAlpha}, opaque=${opaqueAlpha}）`);
+        }
+      }
+    } finally {
+      child.stdin.end();
+      await new Promise((ok) => child.on('close', ok));
+    }
+  }
+});
+
+test('端到端：带倒角粗糙电介质首弹有效高光不漏进 diffuseDirect（含 is_eval=true 负对照锁定检出能力）', { timeout: 600_000 }, async (t) => {
+  if (!E2E && !built()) { t.skip('没有编好的渲染程序（设 BEIMING_CHASSIS_E2E=1 现编）'); return; }
+  const bin = buildRenderer().bin;
+  const deviceHwrt = probeDeviceHwrt(bin);
+  const root = tmp(t, 'lightpaths-bevel-dielectric-');
+  const deg = (d) => (d * Math.PI) / 180;
+  const n38 = [Math.sin(deg(38)), 0, Math.cos(deg(38))];
+  const nSide = [Math.sin(deg(-82)), 0, Math.cos(deg(-82))];
+  const dx = -Math.cos(deg(82)) * 2.0;
+  const dz = -Math.sin(deg(82)) * 2.0;
+  const wedge = {
+    name: 'wedge',
+    positions: [0, -0.6, 0, 1.2, -0.6, 0, 1.2, 0.6, 0, 0, 0.6, 0, dx, -0.6, dz, 0, -0.6, 0, 0, 0.6, 0, dx, 0.6, dz],
+    normals: [...n38, ...n38, ...n38, ...n38, ...nSide, ...nSide, ...nSide, ...nSide],
+    indices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+  };
+  const emitter = {
+    name: 'emitter',
+    positions: [-2.6, -1.5, 0.4, -0.9, -1.5, 2.2, -0.9, 1.5, 2.2, -2.6, 1.5, 0.4],
+    normals: Array(4).fill([0.7, 0, -0.7]).flat(),
+    indices: [0, 2, 1, 0, 3, 2],
+  };
+  const makeBevelPack = (baseColor, specularIorLevel = 1.0) => ({
+    manifest: {
+      format: 'scene-pack/0.1', id: 'pack:chassis-bevel-diel@1', units: { meter: 1, up: 'Y', hand: 'right' },
+      geometry: { file: 'geometry.glb', meshes: [{ name: 'wedge', tris: 4, attrs: ['position', 'cornerNormal'] }, { name: 'emitter', tris: 2, attrs: ['position', 'cornerNormal'] }] },
+      instances: { file: 'instances.u32', shape: [2, 4], names: ['wedge', 'emitter'], class: ['part', 'part'] },
+      materials: [
+        { name: 'bevel-diel', closure: 'surface', params: { baseColor, metallic: 0, roughness: 0.35, specularIorLevel }, pattern: [{ node: 'bevel', radius: 0.9, samples: 8, out: 'normal' }] },
+        { name: 'emit', closure: 'surface', params: { baseColor: [0, 0, 0], metallic: 0, roughness: 1, emissionColor: [1, 0.8, 0.6], emissionStrength: 15 } },
+      ],
+      lights: [{ name: 'off', type: 'point', watts: 0, color: [1, 1, 1], visibleToCamera: false }],
+      world: { color: [0, 0, 0], visibleToCamera: true },
+      camera: { type: 'persp', near: 0.05, far: 50 },
+      frames: {
+        count: 1,
+        instances: { file: 'frames/instances.f32', shape: [1, 2, 16], fields: ['mat16'] },
+        camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+        lights: { file: 'frames/lights.f32', shape: [1, 1, 16], fields: ['mat16'] },
+      },
+      source: { exporter: 'chassis/lightpaths@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+    },
+    meshes: [wedge, emitter],
+    rows: [[0, 0, 1, 0], [1, 1, 2, 0]],
+    tables: { instances: [...IDENTITY, ...IDENTITY], camera: [...translate(0.35, 0, 2.2), 0.5], lights: translate(0, 3, 3) },
+  });
+
+  const pureGlossyDir = path.join(root, 'p-pure-glossy');
+  const tinyDiffDir = path.join(root, 'p-tiny-diff');
+  const pureDiffDir = path.join(root, 'p-pure-diff');
+  writePack(pureGlossyDir, makeBevelPack([0, 0, 0], 1.0));
+  writePack(tinyDiffDir, makeBevelPack([0.01, 0.01, 0.01], 1.0));
+  writePack(pureDiffDir, makeBevelPack([0.5, 0.5, 0.5], 0.0));
+
+  const readF32 = (dir, name) => {
+    const b = fs.readFileSync(path.join(dir, `${name}.f32`));
+    return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4);
+  };
+
+  const measureBevel = async (renderBin, mode, prefix) => {
+    const env = { ...process.env, BEIMING_CORE_BATCH: '64' };
+    if (mode === 'swrt') env.THREERT_HWRT = '0';
+    else delete env.THREERT_HWRT;
+    const wantHwrt = mode === 'swrt' ? false : deviceHwrt;
+    const child = spawn(renderBin, ['serve', '--presets', PRESETS], { stdio: ['pipe', 'pipe', 'inherit'], env });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    let id = 1;
+    try {
+      await lines.next();
+      const run = async (pack, tag, extra = {}) => {
+        const dir = path.join(root, `${prefix}-${mode}-${tag}`);
+        fs.mkdirSync(dir, { recursive: true });
+        child.stdin.write(`${JSON.stringify({ id: id++, op: 'render-pack', pack, frame: 0, width: 32, height: 32, spp: 128, seed: 7, denoise: false, out: path.join(dir, 'o.png'), passes: dir, ...extra })}\n`);
+        const res = JSON.parse((await lines.next()).value);
+        if (!res.ok) throw new Error(JSON.stringify(res));
+        assert.equal(res.stats.hwrt, wantHwrt, `${prefix}/${mode}：期望 hwrt=${wantHwrt}，实际=${res.stats.hwrt}`);
+        return { dir, timings: res.stats.timings_ms };
+      };
+      const pureG = await run(pureGlossyDir, 'pg', { lightPaths: true });
+      const tinyAux = await run(tinyDiffDir, 'td-aux', { lightPaths: false });
+      const tinyLp = await run(tinyDiffDir, 'td-lp', { lightPaths: true });
+      const pureD = await run(pureDiffDir, 'pd', { lightPaths: true });
+
+      assert.deepEqual([tinyLp.timings.submits, tinyLp.timings.syncs], [tinyAux.timings.submits, tinyAux.timings.syncs], `${prefix}/${mode}：倒角场景多跑了派发`);
+      assert.equal(Buffer.compare(fs.readFileSync(path.join(tinyLp.dir, 'color.f32')), fs.readFileSync(path.join(tinyAux.dir, 'color.f32'))), 0, `${prefix}/${mode}：倒角场景颜色有位差`);
+      readLightPathLayers(tinyLp.dir, 32, 32, `${prefix}/${mode}/tiny`);
+
+      const gdPure = readF32(pureG.dir, 'glossyDirect');
+      const gdTiny = readF32(tinyLp.dir, 'glossyDirect');
+      const ddTiny = readF32(tinyLp.dir, 'diffuseDirect');
+      const ddPure = readF32(pureD.dir, 'diffuseDirect');
+
+      let sumGdPure = 0, sumGdTiny = 0, sumDdTiny = 0, sumDdPure = 0, maxDdTiny = 0;
+      for (let y = 0; y < 32; y++) {
+        for (let x = 6; x <= 8; x++) {
+          const i = 3 * (y * 32 + x);
+          sumGdPure += gdPure[i];
+          sumGdTiny += gdTiny[i];
+          sumDdTiny += ddTiny[i];
+          sumDdPure += ddPure[i];
+          if (ddTiny[i] > maxDdTiny) maxDdTiny = ddTiny[i];
+        }
+      }
+      assert.ok(sumGdPure > 0 && sumDdPure > 0, `${prefix}/${mode}：倒角参考条带为空`);
+      return { gdRatio: sumGdTiny / sumGdPure, ddRatio: sumDdTiny / sumDdPure, maxDdTiny };
+    } finally {
+      child.stdin.end();
+      await new Promise((ok) => child.on('close', ok));
+    }
+  };
+
+  const bevelGateOk = (m) => m.gdRatio > 0.97 && m.gdRatio < 1.03 && m.ddRatio > 0.85 && m.ddRatio < 1.15 && m.maxDdTiny < 6.0;
+
+  for (const mode of ['default', 'swrt']) {
+    const m = await measureBevel(bin, mode, 'prod');
+    t.diagnostic(`${mode} bevel strip x=6..8: gdTiny/gdPure=${m.gdRatio.toFixed(4)} ddTiny/ddPure=${m.ddRatio.toFixed(4)} maxDdTiny=${m.maxDdTiny.toFixed(3)}`);
+    assert.ok(m.gdRatio > 0.97 && m.gdRatio < 1.03, `${mode}：倒角高光层丢失（gdTiny/gdPure=${m.gdRatio}）`);
+    assert.ok(m.ddRatio > 0.85 && m.ddRatio < 1.15, `${mode}：高光能量错漏进 diffuseDirect（ddTiny/ddPure=${m.ddRatio}）`);
+    assert.ok(m.maxDdTiny < 6.0, `${mode}：倒角边缘 diffuseDirect 异常尖峰 ${m.maxDdTiny}（发光面辐亮度仅 15）`);
+  }
+
+  if (E2E) {
+    const badBin = buildRenderer({
+      inject: [{
+        file: 'path/shaders/integrator.wgsl',
+        from: 'bump_shadowing_term(Ns, c.N, wo, false, c.kind == CLOSURE_BSDF_DIFFUSE)',
+        to: 'bump_shadowing_term(Ns, c.N, wo, true, c.kind == CLOSURE_BSDF_DIFFUSE)',
+      }],
+    }).bin;
+    const neg = await measureBevel(badBin, 'default', 'neg-iseval-true');
+    t.diagnostic(`neg-iseval-true bevel strip x=6..8: gdTiny/gdPure=${neg.gdRatio.toFixed(4)} ddTiny/ddPure=${neg.ddRatio.toFixed(4)} maxDdTiny=${neg.maxDdTiny.toFixed(3)}`);
+    assert.ok(!bevelGateOk(neg), `is_eval=true 负对照未被倒角门禁拦住：${JSON.stringify(neg)}`);
+  }
+});
+
+test('端到端：光滑电介质（roughness=0）首弹奇异镜面反射保留漫反射份额、单趟派发且颜色逐位相同', { timeout: 300_000 }, async (t) => {
+  if (!E2E && !built()) { t.skip('没有编好的渲染程序（设 BEIMING_CHASSIS_E2E=1 现编）'); return; }
+  const bin = buildRenderer().bin;
+  const deviceHwrt = probeDeviceHwrt(bin);
+  const root = tmp(t, 'lightpaths-smooth-dielectric-');
+  const quad = (name, x0, y0, x1, y1, z, nz) => ({ name, positions: [x0, y0, z, x1, y0, z, x1, y1, z, x0, y1, z], normals: Array(4).fill([0, 0, nz]).flat(), indices: [0, 1, 2, 0, 2, 3] });
+  const half = 0.025;
+  const packDir = path.join(root, 'pack-smooth-diel');
+  writePack(packDir, {
+    manifest: {
+      format: 'scene-pack/0.1', id: 'pack:chassis-smooth-diel@1', units: { meter: 1, up: 'Y', hand: 'right' },
+      geometry: { file: 'geometry.glb', meshes: [{ name: 'mirror', tris: 2, attrs: ['position', 'cornerNormal'] }, { name: 'emit', tris: 2, attrs: ['position', 'cornerNormal'] }] },
+      instances: { file: 'instances.u32', shape: [2, 4], names: ['mirror', 'emit'], class: ['part', 'part'] },
+      materials: [
+        { name: 'smooth-diel', closure: 'surface', params: { baseColor: [0.8, 0.6, 0.4], metallic: 0, roughness: 0, specularIorLevel: 0.5 } },
+        { name: 'emit', closure: 'surface', params: { baseColor: [0, 0, 0], metallic: 0, roughness: 1, emissionColor: [1, 1, 1], emissionStrength: 1e6 } },
+      ],
+      lights: [{ name: 'off', type: 'point', watts: 0, color: [1, 1, 1], visibleToCamera: false }],
+      world: { color: [0, 0, 0], visibleToCamera: true },
+      camera: { type: 'persp', near: 0.05, far: 50 },
+      frames: {
+        count: 1,
+        instances: { file: 'frames/instances.f32', shape: [1, 2, 16], fields: ['mat16'] },
+        camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+        lights: { file: 'frames/lights.f32', shape: [1, 1, 16], fields: ['mat16'] },
+      },
+      source: { exporter: 'chassis/lightpaths@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+    },
+    meshes: [quad('mirror', -2, -2, 2, 2, 0, 1), quad('emit', -half, -half, half, half, 2.5, -1)],
+    rows: [[0, 0, 1, 0], [1, 1, 2, 0]],
+    tables: { instances: [...IDENTITY, ...IDENTITY], camera: [...translate(0, 0, 2.0), 0.01], lights: translate(0, 3, 3) },
+  });
+
+  for (const mode of ['default', 'swrt']) {
+    const env = { ...process.env, BEIMING_CORE_BATCH: '64' };
+    if (mode === 'swrt') env.THREERT_HWRT = '0';
+    else delete env.THREERT_HWRT;
+    const wantHwrt = mode === 'swrt' ? false : deviceHwrt;
+    const child = spawn(bin, ['serve', '--presets', PRESETS], { stdio: ['pipe', 'pipe', 'inherit'], env });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    let id = 1;
+    try {
+      await lines.next();
+      const run = async (tag, extra = {}) => {
+        const dir = path.join(root, `${mode}-${tag}`);
+        fs.mkdirSync(dir, { recursive: true });
+        child.stdin.write(`${JSON.stringify({ id: id++, op: 'render-pack', pack: packDir, frame: 0, width: 16, height: 16, spp: 64, seed: 7, denoise: false, out: path.join(dir, 'o.png'), passes: dir, ...extra })}\n`);
+        const res = JSON.parse((await lines.next()).value);
+        if (!res.ok) throw new Error(JSON.stringify(res));
+        assert.equal(res.stats.hwrt, wantHwrt, `${mode}：期望 hwrt=${wantHwrt}，实际=${res.stats.hwrt}`);
+        return { dir, timings: res.stats.timings_ms };
+      };
+      const aux = await run('aux', { lightPaths: false });
+      const lp = await run('lp', { lightPaths: true });
+
+      assert.deepEqual([lp.timings.submits, lp.timings.syncs], [aux.timings.submits, aux.timings.syncs], `${mode}：光滑电介质多跑了派发`);
+      assert.equal(Buffer.compare(fs.readFileSync(path.join(lp.dir, 'color.f32')), fs.readFileSync(path.join(aux.dir, 'color.f32'))), 0, `${mode}：光滑电介质颜色有位差`);
+
+      const { layers } = readLightPathLayers(lp.dir, 16, 16, `${mode}/smooth-dielectric`);
+      const ddR = [], gdR = [];
+      for (let i = 0; i < layers.diffuseDirect.length; i += 3) {
+        ddR.push(layers.diffuseDirect[i]);
+        gdR.push(layers.glossyDirect[i]);
+      }
+      const nonZeroDD = ddR.filter((v) => v > 0).length;
+      const medDD = [...ddR].sort((a, b) => a - b)[ddR.length >> 1];
+      const medGD = [...gdR].sort((a, b) => a - b)[gdR.length >> 1];
+      t.diagnostic(`${mode} smooth dielectric: nonZeroDD=${nonZeroDD}/${ddR.length} medDD=${medDD.toFixed(6)} medGD=${medGD.toFixed(1)}`);
+      assert.ok(nonZeroDD >= Math.floor(ddR.length * 0.9), `${mode}：光滑电介质首弹奇异反射丢失漫反射份额（nonZeroDD=${nonZeroDD}/${ddR.length}）`);
+      assert.ok(medDD > 0.15 && medDD < 0.6, `${mode}：光滑电介质 diffuseDirect 中位数偏离 1/pi 预期（medDD=${medDD}）`);
+      assert.ok(medGD > 5e5, `${mode}：光滑电介质未命中反射发光面（medGD=${medGD}）`);
+    } finally {
+      child.stdin.end();
+      await new Promise((ok) => child.on('close', ok));
+    }
+  }
+});
+
+test('端到端：N2a 透射/玻璃/薄壁玻璃单趟光路派发一致、开/关 lightPaths 颜色与公共层逐位相同且能量守恒', { timeout: 600_000 }, async (t) => {
+  if (!E2E && !built()) { t.skip('没有编好的渲染程序（设 BEIMING_CHASSIS_E2E=1 现编）'); return; }
+  const bin = buildRenderer().bin;
+  const deviceHwrt = probeDeviceHwrt(bin);
+  const root = tmp(t, 'lightpaths-n2a-');
+  const quad = (name, x0, y0, x1, y1, z) => ({ name, positions: [x0, y0, z, x1, y0, z, x1, y1, z, x0, y1, z], normals: Array(4).fill([0, 0, 1]).flat(), indices: [0, 1, 2, 0, 2, 3] });
+  const makeN2aPack = (id, paneMat) => ({
+    manifest: {
+      format: 'scene-pack/0.1', id, units: { meter: 1, up: 'Y', hand: 'right' },
+      geometry: { file: 'geometry.glb', meshes: [{ name: 'back', tris: 2, attrs: ['position', 'cornerNormal'] }, { name: 'pane', tris: 2, attrs: ['position', 'cornerNormal'] }] },
+      instances: { file: 'instances.u32', shape: [2, 4], names: ['back', 'pane'], class: ['part', 'part'] },
+      materials: [
+        { name: 'matte', closure: 'surface', params: { baseColor: [0.7, 0.55, 0.4], metallic: 0, roughness: 1 } },
+        paneMat,
+      ],
+      lights: [{ name: 'key', type: 'area-rect', size: [1.4, 1.4], watts: 40, color: [1, 1, 1], visibleToCamera: false }],
+      world: { color: [0.2, 0.25, 0.3], visibleToCamera: true },
+      camera: { type: 'persp', near: 0.05, far: 50 },
+      frames: {
+        count: 1,
+        instances: { file: 'frames/instances.f32', shape: [1, 2, 16], fields: ['mat16'] },
+        camera: { file: 'frames/camera.f32', shape: [1, 17], fields: ['mat16', 'fovY'] },
+        lights: { file: 'frames/lights.f32', shape: [1, 1, 16], fields: ['mat16'] },
+      },
+      source: { exporter: 'chassis/lightpaths-n2a@0.1', blender: '5.2.3', sha256: '0'.repeat(64) },
+    },
+    meshes: [quad('back', -1.5, -1.2, 1.5, 1.2, -1.0), quad('pane', -0.7, -0.6, 0.7, 0.6, 0.0)],
+    rows: [[0, 0, 1, 0], [1, 1, 2, 0]],
+    tables: { instances: [...IDENTITY, ...IDENTITY], camera: [...translate(0, 0, 2.5), 0.6], lights: translate(0, 0, 2.0) },
+  });
+
+  const scenes = [
+    { name: 'glass-bsdf', mat: { name: 'glass', closure: 'glass', params: { color: [0.85, 0.95, 0.9], roughness: 0.15, ior: 1.5 } } },
+    { name: 'refraction-bsdf', mat: { name: 'refr', closure: 'refraction', params: { color: [0.8, 0.9, 0.95], roughness: 0.2, ior: 1.5 } } },
+    { name: 'principled-trans-mix', mat: { name: 'ptrans', closure: 'surface', params: { baseColor: [0.6, 0.8, 0.9], metallic: 0, roughness: 0.2, ior: 1.5, transmissionWeight: 0.6 } } },
+    { name: 'thinwall-smooth', mat: { name: 'thin', closure: 'surface', params: { baseColor: [0.35, 0.85, 0.45], metallic: 0, roughness: 0, ior: 1.5, transmissionWeight: 1, thinWall: true } } },
+  ];
+  for (const s of scenes) {
+    s.dir = path.join(root, `pack-${s.name}`);
+    writePack(s.dir, makeN2aPack(`pack:chassis-lp-${s.name}@1`, s.mat));
+  }
+
+  for (const mode of ['default', 'swrt']) {
+    const env = { ...process.env, BEIMING_CORE_BATCH: '64' };
+    if (mode === 'swrt') env.THREERT_HWRT = '0';
+    else delete env.THREERT_HWRT;
+    const wantHwrt = mode === 'swrt' ? false : deviceHwrt;
+    const child = spawn(bin, ['serve', '--presets', PRESETS], { stdio: ['pipe', 'pipe', 'inherit'], env });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    let id = 1;
+    try {
+      await lines.next();
+      const run = async (pack, tag, extra = {}) => {
+        const dir = path.join(root, `${mode}-${tag}`);
+        fs.mkdirSync(dir, { recursive: true });
+        child.stdin.write(`${JSON.stringify({ id: id++, op: 'render-pack', pack, frame: 0, width: 48, height: 36, spp: 32, seed: 7, denoise: false, out: path.join(dir, 'o.png'), passes: dir, ...extra })}\n`);
+        const res = JSON.parse((await lines.next()).value);
+        if (!res.ok) throw new Error(JSON.stringify(res));
+        assert.equal(res.stats.hwrt, wantHwrt, `${mode}/${tag}：期望 hwrt=${wantHwrt}，实际=${res.stats.hwrt}`);
+        return { dir, timings: res.stats.timings_ms };
+      };
+      for (const s of scenes) {
+        const aux = await run(s.dir, `${s.name}-aux`, { lightPaths: false });
+        const lp = await run(s.dir, `${s.name}-lp`, { lightPaths: true });
+        assert.deepEqual([lp.timings.submits, lp.timings.syncs], [aux.timings.submits, aux.timings.syncs], `${mode}/${s.name}：N2a 开光路多跑了 GPU 派发`);
+        assert.equal(Buffer.compare(fs.readFileSync(path.join(lp.dir, 'color.f32')), fs.readFileSync(path.join(aux.dir, 'color.f32'))), 0, `${mode}/${s.name}：N2a 开/关 lightPaths 颜色有位差`);
+        for (const f of fs.readdirSync(aux.dir).filter((x) => x.endsWith('.f32') || x.endsWith('.u32'))) {
+          assert.equal(Buffer.compare(fs.readFileSync(path.join(lp.dir, f)), fs.readFileSync(path.join(aux.dir, f))), 0, `${mode}/${s.name}：公共层 ${f} 有位差`);
+        }
+        const { layers, comp, maxErr } = readLightPathLayers(lp.dir, 48, 36, `${mode}/${s.name}`);
+        let transSum = 0;
+        for (let i = 0; i < layers.transmissionIndirect.length; i++) transSum += layers.transmissionDirect[i] + layers.transmissionIndirect[i];
+        t.diagnostic(`${mode}/${s.name}: submits=${lp.timings.submits}/${lp.timings.syncs} compRel=${comp.rel.toExponential(2)} maxErr=${maxErr.toExponential(2)} transSum=${transSum.toFixed(2)}`);
+        assert.ok(transSum > 0, `${mode}/${s.name}：透射光路层全零`);
+      }
+    } finally {
+      child.stdin.end();
+      await new Promise((ok) => child.on('close', ok));
+    }
+  }
 });
