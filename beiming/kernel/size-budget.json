@@ -70,8 +70,8 @@
     },
     "beiming/sources/core": {
       "baselineLines": 33586,
-      "maxLines": 46000,
-      "reason": "N2a 落地 Cycles v5.2.3 透射/玻璃/折射/薄壁 BSDF、n2_closures 变体、薄壁透明阴影、pack/nodegraph 支持与 fncheck 34 项函数级对拍"
+      "maxLines": 48500,
+      "reason": "N2a 透射/玻璃/折射/薄壁与 N2b 次表面散射（shaders/sss.wgsl、trace_local_closest 三卡回归、Random Walk/Skin/Burley/Translucent 积分与 fncheck 31 项函数级对拍），实测 46255 行，预留小幅裕量"
     },
     "beiming/sources/legacy-page": {
       "baselineLines": 2195,

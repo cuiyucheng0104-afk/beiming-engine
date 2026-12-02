@@ -57,7 +57,7 @@
         "additionalProperties": false,
         "properties": {
           "name": { "type": "string", "minLength": 1 },
-          "closure": { "enum": ["surface", "toon", "emission", "transparent", "glass", "refraction"] },
+          "closure": { "enum": ["surface", "toon", "emission", "transparent", "glass", "refraction", "subsurface_scattering", "translucent"] },
           "params": { "$ref": "#/$defs/params" },
           "pattern": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/node" } },
           "graph": { "$ref": "#/$defs/graph" }
@@ -110,6 +110,40 @@
                 "graph": {
                   "properties": {
                     "outputs": { "propertyNames": { "enum": ["color", "roughness", "ior", "normal"] } }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": { "properties": { "closure": { "const": "subsurface_scattering" } } },
+            "then": {
+              "not": { "required": ["pattern"] },
+              "properties": {
+                "params": {
+                  "required": ["color"],
+                  "propertyNames": { "enum": ["color", "subsurfaceRadius", "subsurfaceScale", "subsurfaceIor", "subsurfaceAnisotropy", "subsurfaceMethod", "roughness"] }
+                },
+                "graph": {
+                  "properties": {
+                    "outputs": { "propertyNames": { "enum": ["color", "subsurfaceRadius", "subsurfaceScale", "subsurfaceIor", "subsurfaceAnisotropy", "roughness", "normal"] } }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": { "properties": { "closure": { "const": "translucent" } } },
+            "then": {
+              "not": { "required": ["pattern"] },
+              "properties": {
+                "params": {
+                  "required": ["color"],
+                  "propertyNames": { "enum": ["color"] }
+                },
+                "graph": {
+                  "properties": {
+                    "outputs": { "propertyNames": { "enum": ["color", "normal"] } }
                   }
                 }
               }
@@ -259,7 +293,13 @@
         "thinWall": { "type": "boolean" },
         "specularTint": { "$ref": "#/$defs/rgb" },
         "color": { "$ref": "#/$defs/rgb" },
-        "distribution": { "enum": ["multi_ggx", "ggx"] }
+        "distribution": { "enum": ["multi_ggx", "ggx"] },
+        "subsurfaceWeight": { "type": "number", "minimum": 0, "maximum": 1 },
+        "subsurfaceRadius": { "$ref": "#/$defs/rgb" },
+        "subsurfaceScale": { "type": "number", "minimum": 0 },
+        "subsurfaceIor": { "type": "number", "exclusiveMinimum": 0, "maximum": 1000 },
+        "subsurfaceAnisotropy": { "type": "number", "minimum": -1, "maximum": 1 },
+        "subsurfaceMethod": { "enum": ["random_walk", "burley", "random_walk_skin"] }
       }
     },
     "mixParams": {
@@ -294,7 +334,7 @@
         "outputs": {
           "type": "object",
           "minProperties": 1,
-          "propertyNames": { "enum": ["baseColor", "metallic", "roughness", "emissionColor", "emissionStrength", "specularIorLevel", "anisotropic", "anisotropicRotation", "ior", "transmissionWeight", "specularTint", "color", "normal", "tangent"] },
+          "propertyNames": { "enum": ["baseColor", "metallic", "roughness", "emissionColor", "emissionStrength", "specularIorLevel", "anisotropic", "anisotropicRotation", "ior", "transmissionWeight", "specularTint", "subsurfaceWeight", "subsurfaceRadius", "subsurfaceScale", "subsurfaceIor", "subsurfaceAnisotropy", "color", "normal", "tangent"] },
           "additionalProperties": { "$ref": "#/$defs/graphLink" }
         }
       }

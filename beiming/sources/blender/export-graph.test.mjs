@@ -536,8 +536,8 @@ fresh_defaults = {s.identifier: export_pack.constant(s) for s in probe_bsdf.inpu
 assert defaults == fresh_defaults, 'principled_defaults 必须与新建 Principled BSDF 节点的默认值一致'
 
 recognized = set(export_pack.NODE_GRAPH.PRINCIPLED) | {'Thin Wall'}
-assert recognized == {'Base Color', 'Metallic', 'Roughness', 'Normal', 'IOR', 'Transmission Weight', 'Specular Tint', 'Thin Wall', 'Specular IOR Level', 'Anisotropic', 'Anisotropic Rotation', 'Tangent', 'Emission Color', 'Emission Strength'}
-assert (set(export_pack.NODE_GRAPH.PRINCIPLED.values()) | set(export_pack.NODE_GRAPH.GLASS.values()) | set(export_pack.NODE_GRAPH.REFRACTION.values())) == set(export_pack.CAPS['outputs'])
+assert recognized == {'Base Color', 'Metallic', 'Roughness', 'Normal', 'IOR', 'Transmission Weight', 'Specular Tint', 'Thin Wall', 'Subsurface Weight', 'Subsurface Radius', 'Subsurface Scale', 'Subsurface IOR', 'Subsurface Anisotropy', 'Specular IOR Level', 'Anisotropic', 'Anisotropic Rotation', 'Tangent', 'Emission Color', 'Emission Strength'}
+assert (set(export_pack.NODE_GRAPH.PRINCIPLED.values()) | set(export_pack.NODE_GRAPH.GLASS.values()) | set(export_pack.NODE_GRAPH.REFRACTION.values()) | set(export_pack.NODE_GRAPH.SUBSURFACE.values()) | set(export_pack.NODE_GRAPH.TRANSLUCENT.values())) == set(export_pack.CAPS['outputs'])
 
 def mutate(socket):
     v = export_pack.constant(socket)
@@ -575,7 +575,7 @@ for s in probe_bsdf.inputs:
         b.inputs[s.identifier].default_value = 500.0
     checked_values[s.identifier] = [m.name, try_entry(m)]
 
-# 切到 RANDOM_WALK_SKIN 后启用的 Subsurface IOR
+# 切到 RANDOM_WALK_SKIN 后启用的 Subsurface IOR 已由 N2b 支持，改值应正常导出（不报错）
 skin = bpy.data.materials.new('skin_ior')
 skin.use_nodes = True
 skin_bsdf = next(n for n in skin.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
@@ -584,7 +584,7 @@ assert skin_bsdf.inputs['Subsurface IOR'].enabled
 assert try_entry(skin) is None
 skin_bsdf.inputs['Subsurface Weight'].default_value = 0.5
 mutate(skin_bsdf.inputs['Subsurface IOR'])
-checked_values['Subsurface IOR'] = [skin.name, try_entry(skin)]
+assert try_entry(skin) is None, 'N2b 支持 Subsurface IOR，不应再报错'
 
 # 带节点图（graph）和带固定链（pattern）的材质改了被忽略的值也必须报不支持
 gmat, gbsdf = grain_material(bpy)
@@ -634,7 +634,7 @@ print('PRINCIPLEDJSON' + json.dumps({
   assert.equal(r.status, 0, r.stderr + r.stdout);
   const data = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('PRINCIPLEDJSON')).slice(14));
   const entries = Object.entries(data.checkedValues);
-  assert.ok(entries.length >= 17, `应覆盖全部启用的忽略输入，实际 ${entries.length}`);
+  assert.ok(entries.length >= 12, `应覆盖全部启用的忽略输入，实际 ${entries.length}`);
   for (const [inputName, [matName, err]] of entries) {
     assert.ok(Array.isArray(err), `修改 ${inputName} 必须报错，实际通过了`);
     assert.equal(err[0], 'contract.unsupported-input', inputName);
@@ -711,15 +711,19 @@ m, b = fresh('legacy_45')
 b.inputs['Subsurface Scale'].default_value = 0.05
 out['legacy'] = try_entry(m)
 
-# 同一个从属输入，权重非零时改值会报（错误里写出从属输入名）
+# 同一个从属输入，权重非零时改值会报（错误里写出从属输入名）；N2b 支持的次表面输入在权重非零时正常导出
 m, b = fresh('coat_on')
 b.inputs['Coat Weight'].default_value = 0.5
 b.inputs['Coat Roughness'].default_value = 0.2
 out['weightOn'] = try_entry(m)
+m, b = fresh('sheen_on')
+b.inputs['Sheen Weight'].default_value = 0.5
+b.inputs['Sheen Roughness'].default_value = 0.2
+out['sheenWeightOn'] = try_entry(m)
 m, b = fresh('sss_on')
 b.inputs['Subsurface Weight'].default_value = 0.5
 b.inputs['Subsurface Scale'].default_value = 0.05
-out['legacyWeightOn'] = try_entry(m)
+out['sssWeightOn'] = try_entry(m)
 
 # 权重连了线：按可能不为零处理，从属输入改值照报
 m, b = fresh('coat_linked')
@@ -746,10 +750,11 @@ print('GATEJSON' + json.dumps(out, ensure_ascii=False))
   // 自发光颜色是核心认的输入，强度为 0 时照旧只记进 unexported（与改前一致），不报错
   assert.deepEqual(Object.keys(data.gatedZeroUnexported), ['Emission Color']);
   assert.equal(data.legacy, null);
-  for (const [key, mat, input] of [['weightOn', 'coat_on', 'Coat Roughness'], ['legacyWeightOn', 'sss_on', 'Subsurface Scale'], ['weightLinked', 'coat_linked', 'Coat Roughness']]) {
+  for (const [key, mat, input] of [['weightOn', 'coat_on', 'Coat Roughness'], ['sheenWeightOn', 'sheen_on', 'Sheen Roughness'], ['weightLinked', 'coat_linked', 'Coat Roughness']]) {
     assert.equal(data[key]?.[0], 'contract.unsupported-input', key);
     assert.ok(data[key][1].includes(mat) && data[key][1].includes(input), `${key}: ${data[key][1]}`);
   }
+  assert.equal(data.sssWeightOn, null);
   assert.ok(data.weightLinked[1].includes('Coat Weight'));
   assert.equal(data.emissionOffLink, null);
 });
@@ -1437,5 +1442,228 @@ print('N2AJSON' + json.dumps(out, ensure_ascii=False))
   for (const k of ['glassBeckmann', 'glassFilm', 'refrDefault', 'mixShader', 'addShader']) {
     assert.equal(d[k][0], 'err', `${k} 应被拒收`);
     assert.equal(d[k][1], 'contract.unsupported-input', `${k}: ${d[k]}`);
+  }
+});
+
+test('N2b 导出与拒收边界：Principled 次表面/薄壁/3种模式/节点图、独立 Subsurface Scattering / Translucent BSDF 与显式拒收', { skip: SKIP, timeout: 60000 }, () => {
+  const code = `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(HERE)})
+import bpy, export_pack
+
+defaults = export_pack.principled_defaults()
+
+def try_entry(m):
+    try:
+        return ['ok', export_pack.material_entry(m, defaults)[0]]
+    except export_pack.GraphError as e:
+        return ['err', e.code, str(e)]
+
+def new_surf(name, node_cls):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    t = m.node_tree
+    out = next(n for n in t.nodes if n.type == 'OUTPUT_MATERIAL')
+    for n in list(t.nodes):
+        if n != out:
+            t.nodes.remove(n)
+    sh = t.nodes.new(node_cls)
+    t.links.new(sh.outputs[0], out.inputs['Surface'])
+    return m, t, sh
+
+out = {}
+# 1. Principled Random Walk / Skin / Burley（含停用 Subsurface IOR 保留旧值时的默认回落验证）
+for key, meth in (('pRw', 'RANDOM_WALK'), ('pSkin', 'RANDOM_WALK_SKIN'), ('pBurley', 'BURLEY')):
+    m, t, b = new_surf(key, 'ShaderNodeBsdfPrincipled')
+    # 先切到 RANDOM_WALK_SKIN 写入非默认 Subsurface IOR=1.66，再切回目标模式；RANDOM_WALK / BURLEY 下该插口被停用但保留旧值，导出器必须忽略
+    b.subsurface_method = 'RANDOM_WALK_SKIN'
+    b.inputs['Subsurface IOR'].default_value = 1.66
+    b.subsurface_method = meth
+    b.inputs['Subsurface Weight'].default_value = 0.75
+    b.inputs['Subsurface Radius'].default_value = (1.0, 0.3, 0.15)
+    b.inputs['Subsurface Scale'].default_value = 0.04
+    if meth == 'RANDOM_WALK_SKIN':
+        b.inputs['Subsurface IOR'].default_value = 1.38
+    b.inputs['Subsurface Anisotropy'].default_value = 0.25
+    out[key] = try_entry(m)
+
+# 2. Principled 薄壁次表面（Thin Wall = True 且 Subsurface Weight > 0）
+m, t, b = new_surf('pThinSss', 'ShaderNodeBsdfPrincipled')
+b.inputs['Subsurface Weight'].default_value = 0.9
+b.inputs['Subsurface Anisotropy'].default_value = 0.4
+b.inputs['Thin Wall'].default_value = True
+out['pThinSss'] = try_entry(m)
+
+# 3. Principled 次表面节点图驱动 Scale + Radius
+m, t, b = new_surf('pGraphSss', 'ShaderNodeBsdfPrincipled')
+b.inputs['Subsurface Weight'].default_value = 0.6
+cam = t.nodes.new('ShaderNodeCameraData')
+t.links.new(cam.outputs['View Distance'], b.inputs['Subsurface Scale'])
+out['pGraphSss'] = try_entry(m)
+
+# 4. 独立 Subsurface Scattering（RANDOM_WALK / RANDOM_WALK_SKIN / BURLEY）与不支持模式（RANDOM_WALK_LEGACY）
+# 先在 RANDOM_WALK 下写入非默认 IOR=1.42 / Roughness=0.6 / Anisotropy=0.3，再切到 SKIN / BURLEY，使停用插口保留旧值
+disabled_retained = {}
+for key, falloff in (('ssRw', 'RANDOM_WALK'), ('ssSkin', 'RANDOM_WALK_SKIN'), ('ssBurley', 'BURLEY'), ('ssLegacy', 'RANDOM_WALK_LEGACY')):
+    m, t, s = new_surf(key, 'ShaderNodeSubsurfaceScattering')
+    s.falloff = 'RANDOM_WALK'
+    s.inputs['Color'].default_value = (0.9, 0.4, 0.2, 1.0)
+    s.inputs['Scale'].default_value = 0.03
+    s.inputs['Radius'].default_value = (1.0, 0.25, 0.1)
+    s.inputs['IOR'].default_value = 1.42
+    s.inputs['Roughness'].default_value = 0.6
+    s.inputs['Anisotropy'].default_value = 0.3
+    s.falloff = falloff
+    disabled_retained[key] = {x.identifier: [bool(x.enabled), float(x.default_value)] for x in s.inputs if x.identifier in ('IOR', 'Roughness', 'Anisotropy')}
+    out[key] = try_entry(m)
+out['disabledRetained'] = disabled_retained
+
+# 4b. 假插口回归：模拟 'Roughness' in shader.inputs 为 True 但 enabled=False 保留旧值 0.6 的场景
+class _FakeSock:
+    def __init__(self, ident, val, enabled=True):
+        self.identifier = ident
+        self.name = ident
+        self.default_value = val
+        self.enabled = enabled
+        self.is_linked = False
+class _FakeInputs(dict):
+    def __iter__(self):
+        return iter(self.values())
+class _FakeShader:
+    def __init__(self, falloff, socks):
+        self.falloff = falloff
+        self.inputs = _FakeInputs((s.identifier, s) for s in socks)
+class _FakeMat:
+    name = 'fakeDisabledSss'
+fake_burley = _FakeShader('BURLEY', [
+    _FakeSock('Color', (0.8, 0.4, 0.2, 1.0), True),
+    _FakeSock('Radius', (1.0, 0.2, 0.1), True),
+    _FakeSock('Scale', 0.02, True),
+    _FakeSock('IOR', 1.77, False),
+    _FakeSock('Roughness', 0.6, False),
+    _FakeSock('Anisotropy', 0.45, False),
+])
+out['fakeBurleyDisabled'] = ['ok', export_pack._subsurface_entry(_FakeMat(), fake_burley, (1.0,), export_pack.DEFAULT_TEXSPACES)[0]]
+
+# 5. 独立 Translucent BSDF（含节点图驱动 Color）
+m, t, tr = new_surf('transl', 'ShaderNodeBsdfTranslucent')
+tr.inputs['Color'].default_value = (0.2, 0.85, 0.15, 1.0)
+out['transl'] = try_entry(m)
+
+m, t, tr = new_surf('translGraph', 'ShaderNodeBsdfTranslucent')
+ramp = t.nodes.new('ShaderNodeValToRGB')
+t.links.new(ramp.outputs['Color'], tr.inputs['Color'])
+out['translGraph'] = try_entry(m)
+
+# 6. Principled 不支持模式 RANDOM_WALK_LEGACY（当 Subsurface Weight > 0 时必须拒收）
+m, t, b = new_surf('pLegacy', 'ShaderNodeBsdfPrincipled')
+b.subsurface_method = 'RANDOM_WALK_LEGACY'
+b.inputs['Subsurface Weight'].default_value = 0.5
+out['pLegacy'] = try_entry(m)
+
+# 7. 多材质槽实体 SSS 跨槽边界校验（export_pack.collect）：单槽 SSS、多槽非 SSS、多槽薄壁 SSS 放行；多槽含实体 SSS（含双槽同材质）显式拒收
+from contextlib import contextmanager
+@contextmanager
+def _noop_pose(_frame):
+    yield
+
+def _try_collect(tag, slot_mats):
+    scene = bpy.data.scenes.new(f'sc_{tag}')
+    scene.world = bpy.data.worlds[0]
+    bpy.context.window.scene = scene
+    cam_data = bpy.data.cameras.new(f'cam_{tag}')
+    cam = bpy.data.objects.new(f'cam_{tag}', cam_data)
+    scene.collection.objects.link(cam)
+    cam.location = (0, -4, 0)
+    scene.camera = cam
+    mesh = bpy.data.meshes.new(f'mesh_{tag}')
+    verts = [(-1,-1,0), (1,-1,0), (1,1,0), (-1,1,0), (-1,-1,0.1), (1,-1,0.1), (1,1,0.1), (-1,1,0.1)]
+    faces = [(0,1,2,3), (4,5,6,7)]
+    mesh.from_pydata(verts, [], faces)
+    for mat in slot_mats:
+        mesh.materials.append(mat)
+    if len(slot_mats) > 1:
+        mesh.polygons[0].material_index = 0
+        mesh.polygons[1].material_index = 1
+    obj = bpy.data.objects.new(f'obj_{tag}', mesh)
+    scene.collection.objects.link(obj)
+    entities = [{'name': obj.name, 'class': 'part', 'id': 1, '_roots': [obj.name]}]
+    job = {'frames': [1], 'packId': f'pack:n2b-{tag}@1', 'sourceSha256': '0'*64, 'label': tag}
+    try:
+        export_pack.collect(scene, entities, job, _noop_pose)
+        return ['ok']
+    except export_pack.GraphError as e:
+        return ['err', e.code, str(e)]
+
+mat_diff = bpy.data.materials.new('slotDiff')
+mat_diff.use_nodes = True
+mat_sss_rw = bpy.data.materials['pRw']
+mat_sss_thin = bpy.data.materials['pThinSss']
+mat_sss_node = bpy.data.materials['ssRw']
+mat_sss_graph, t_g, b_g = new_surf('slotGraphSss', 'ShaderNodeBsdfPrincipled')
+cam_g = t_g.nodes.new('ShaderNodeCameraData')
+t_g.links.new(cam_g.outputs['View Distance'], b_g.inputs['Subsurface Weight'])
+
+out['slotSingleSss'] = _try_collect('single_sss', [mat_sss_rw])
+out['slotMultiDiff'] = _try_collect('multi_diff', [mat_diff, mat_diff])
+out['slotMultiThin'] = _try_collect('multi_thin', [mat_sss_thin, mat_diff])
+out['slotMultiSameSss'] = _try_collect('multi_same_sss', [mat_sss_rw, mat_sss_rw])
+out['slotMultiMixedSss'] = _try_collect('multi_mixed_sss', [mat_diff, mat_sss_node])
+out['slotMultiGraphSss'] = _try_collect('multi_graph_sss', [mat_diff, mat_sss_graph])
+
+print('N2BJSON' + json.dumps(out, ensure_ascii=False))
+`;
+  const r = spawnSync(BLENDER, ['-b', '-noaudio', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const d = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('N2BJSON')).slice(7));
+  for (const [k, wantMeth] of [['pRw', 'random_walk'], ['pSkin', 'random_walk_skin'], ['pBurley', 'burley']]) {
+    assert.equal(d[k][0], 'ok', `${k}: ${JSON.stringify(d[k])}`);
+    assert.equal(d[k][1].closure, 'surface');
+    assert.equal(d[k][1].params.subsurfaceMethod, wantMeth);
+    assert.ok(Math.abs(d[k][1].params.subsurfaceWeight - 0.75) < 1e-5);
+    assert.ok(Math.abs(d[k][1].params.subsurfaceScale - 0.04) < 1e-5);
+  }
+  assert.ok(Math.abs(d.pSkin[1].params.subsurfaceIor - 1.38) < 1e-5);
+  assert.equal(d.pRw[1].params.subsurfaceIor, undefined, 'RANDOM_WALK 停用的 Subsurface IOR 旧值 1.66 不得导出');
+  assert.equal(d.pBurley[1].params.subsurfaceIor, undefined, 'BURLEY 停用的 Subsurface IOR 旧值 1.66 不得导出');
+  assert.equal(d.pThinSss[0], 'ok');
+  assert.equal(d.pThinSss[1].params.thinWall, true);
+  assert.ok(Math.abs(d.pThinSss[1].params.subsurfaceWeight - 0.9) < 1e-5);
+  assert.equal(d.pGraphSss[0], 'ok');
+  assert.ok(d.pGraphSss[1].graph?.outputs?.subsurfaceScale);
+  // 确认真 Blender 5.2.3 下停用插口确实保留了旧值 0.6/1.42/0.3，而导出器严格回落契约默认值
+  assert.equal(d.disabledRetained.ssSkin.Roughness[0], false);
+  assert.ok(Math.abs(d.disabledRetained.ssSkin.Roughness[1] - 0.6) < 1e-5);
+  assert.equal(d.disabledRetained.ssBurley.IOR[0], false);
+  assert.equal(d.disabledRetained.ssBurley.Roughness[0], false);
+  assert.equal(d.disabledRetained.ssBurley.Anisotropy[0], false);
+  for (const [k, wantMeth, wantIor, wantRough, wantAniso] of [
+    ['ssRw', 'random_walk', 1.42, 0.6, 0.3],
+    ['ssSkin', 'random_walk_skin', 1.42, 1.0, 0.3],
+    ['ssBurley', 'burley', 1.4, 1.0, 0.0],
+    ['fakeBurleyDisabled', 'burley', 1.4, 1.0, 0.0],
+  ]) {
+    assert.equal(d[k][0], 'ok', `${k}: ${JSON.stringify(d[k])}`);
+    assert.equal(d[k][1].closure, 'subsurface_scattering');
+    assert.equal(d[k][1].params.subsurfaceMethod, wantMeth);
+    assert.ok(Math.abs(d[k][1].params.subsurfaceIor - wantIor) < 1e-5, `${k} ior=${d[k][1].params.subsurfaceIor} want=${wantIor}`);
+    assert.ok(Math.abs(d[k][1].params.roughness - wantRough) < 1e-5, `${k} rough=${d[k][1].params.roughness} want=${wantRough}`);
+    assert.ok(Math.abs(d[k][1].params.subsurfaceAnisotropy - wantAniso) < 1e-5, `${k} aniso=${d[k][1].params.subsurfaceAnisotropy} want=${wantAniso}`);
+  }
+  assert.equal(d.transl[0], 'ok');
+  assert.equal(d.transl[1].closure, 'translucent');
+  assert.ok(Math.abs(d.transl[1].params.color[1] - 0.85) < 1e-5);
+  assert.equal(d.translGraph[0], 'ok');
+  assert.ok(d.translGraph[1].graph?.outputs?.color);
+  for (const k of ['ssLegacy', 'pLegacy']) {
+    assert.equal(d[k][0], 'err', `${k} 应被拒收`);
+    assert.equal(d[k][1], 'contract.unsupported-input', `${k}: ${d[k]}`);
+  }
+  for (const k of ['slotSingleSss', 'slotMultiDiff', 'slotMultiThin']) {
+    assert.equal(d[k][0], 'ok', `${k} 应放行：${JSON.stringify(d[k])}`);
+  }
+  for (const k of ['slotMultiSameSss', 'slotMultiMixedSss', 'slotMultiGraphSss']) {
+    assert.equal(d[k][0], 'err', `${k} 多材质槽实体 SSS 必须拒收`);
+    assert.equal(d[k][1], 'contract.unsupported-input', `${k}: ${JSON.stringify(d[k])}`);
   }
 });

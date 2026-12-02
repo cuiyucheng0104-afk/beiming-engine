@@ -192,7 +192,12 @@ fn path_state_next(label: i32) {
         visibility |= PATH_RAY_VISIBILITY_VOLUME_SCATTER;
     } else {
         if ((label & LABEL_TRANSMIT) != 0) { visibility |= PATH_RAY_VISIBILITY_TRANSMIT; }
-        if ((label & LABEL_DIFFUSE) != 0) { visibility |= PATH_RAY_VISIBILITY_DIFFUSE; } else { visibility |= PATH_RAY_VISIBILITY_GLOSSY; }
+        if ((label & LABEL_DIFFUSE) != 0) {
+            visibility |= PATH_RAY_VISIBILITY_DIFFUSE;
+            @if(n2_closures) { state.flag |= PATH_RAY_DIFFUSE_ANCESTOR; }
+        } else {
+            visibility |= PATH_RAY_VISIBILITY_GLOSSY;
+        }
         // 分类计数照 Cycles（kernel/integrator/path_state.h:176-209）：反射里漫反射的记漫反射，别的反射（含奇异的一瓣）记光泽，
         // 透射记透射。数到这一类的上限置 PATH_RAY_TERMINATE_AFTER_TRANSPARENT：下一个顶点只收射线路上打到的灯（主循环）
         if ((label & LABEL_REFLECT) != 0) {
@@ -258,7 +263,8 @@ fn lp_picked_closure_eval(c: Closure, Ns: vec3<f32>, wi: vec3<f32>, wo: vec3<f32
     if (ce.pdf == 0.0) { return vec3<f32>(0.0); }
     var v = ce.eval;
     if (label != LABEL_NONE && (label & LABEL_TRANSMIT) == 0) {
-        v *= bump_shadowing_term(Ns, c.N, wo, false, c.kind == CLOSURE_BSDF_DIFFUSE);
+        @if(!n2_closures) { v *= bump_shadowing_term(Ns, c.N, wo, false, c.kind == CLOSURE_BSDF_DIFFUSE); }
+        @if(n2_closures) { v *= bump_shadowing_term(Ns, c.N, wo, false, closure_is_diffuse_like(c.kind)); }
     }
     return v * c.weight;
 }
@@ -271,10 +277,347 @@ fn lp_picked_closure_eval(c: Closure, Ns: vec3<f32>, wi: vec3<f32>, wo: vec3<f32
 fn lp_picked_singular_eval(c: Closure, Ns: vec3<f32>, Ng: vec3<f32>, wi: vec3<f32>, rand: vec3<f32>) -> vec3<f32> {
     var m = bsdf_sample(c, Ng, wi, rand);
     if (m.label != LABEL_NONE && (m.label & LABEL_TRANSMIT) == 0) {
-        m.eval *= bump_shadowing_term(Ns, c.N, m.wo, false, c.kind == CLOSURE_BSDF_DIFFUSE);
+        @if(!n2_closures) { m.eval *= bump_shadowing_term(Ns, c.N, m.wo, false, c.kind == CLOSURE_BSDF_DIFFUSE); }
+        @if(n2_closures) { m.eval *= bump_shadowing_term(Ns, c.N, m.wo, false, closure_is_diffuse_like(c.kind)); }
     }
     if (m.pdf == 0.0) { return vec3<f32>(0.0); }
     return m.eval * c.weight;
+}
+
+// ------------------------------------------------------------------------------------------------
+// 北冥：N2b 次表面散射（Random Walk / Random Walk Skin / Christensen-Burley），全部游走状态留在局部变量，
+// 不膨胀 PathState、不按值传 ShadingPoint、仅在 n2_subsurface（含 F_SUBSURFACE）变体编入。
+@if(n2_subsurface) {
+    fn subsurface_local_hit_ng(h: LocalHit, object: u32, is_backfacing: bool) -> vec3<f32> {
+        let fh = Hit(h.t, h.tri, h.u, h.v, h.inst);
+        var ng: vec3<f32>;
+        if (is_proc(fh)) {
+            ng = proc_normal(fh);
+        } else {
+            let i = h.tri;
+            let v0 = tri_verts[i * 3u].xyz;
+            var e1 = tri_verts[i * 3u + 1u].xyz - v0;
+            var e2 = tri_verts[i * 3u + 2u].xyz - v0;
+            if (has(F_INST) && h.inst != NO_INST) {
+                let r = instance_at(h.inst);
+                e1 = inst_vec(r, e1);
+                e2 = inst_vec(r, e2);
+            }
+            ng = normalize(cross(e1, e2));
+            if (non_finite(ng) || dot(ng, ng) < 0.5) { ng = vec3<f32>(0.0, 1.0, 0.0); }
+            if (has(F_INST) && h.inst != NO_INST && (object_ext_at(object).object_flag & SD_OBJECT_NEGATIVE_SCALE) != 0u) {
+                ng = -ng;
+            }
+        }
+        if (is_backfacing) { ng = -ng; }
+        return ng;
+    }
+
+    // Cycles kernel/integrator/subsurface_random_walk.h:202-498
+    fn subsurface_random_walk_trace(
+        sd: ptr<function, ShadingPoint>,
+        c: Closure,
+        out_hit: ptr<function, Hit>,
+        out_exit_P: ptr<function, vec3<f32>>,
+        out_exit_D: ptr<function, vec3<f32>>,
+    ) -> bool {
+        let is_skin = c.kind == CLOSURE_BSSRDF_RANDOM_WALK_SKIN;
+        let rand_entry = path_rng_2D(PRNG_SUBSURFACE_BSDF);
+        let entry = subsurface_entry_bounce_dir(c.N, (*sd).wi, c.alpha_x, c.ior, is_skin, rand_entry);
+        if (entry.w < 0.5 || dot((*sd).Ng, entry.xyz) >= 0.0) { return false; }
+
+        let entry_P = (*sd).P;
+        let N = (*sd).N;
+        let object = (*sd).object;
+        let albedo = c.f90_or_b;
+        let radius = c.f0;
+        let aniso_in = c.exponent;
+        let van_de_hulst = (c.kind == CLOSURE_BSSRDF_RANDOM_WALK) || (aniso_in < 0.0);
+
+        let coeffs = subsurface_random_walk_coefficients(albedo, radius, aniso_in, van_de_hulst, state.throughput);
+        let sigma_t_org = coeffs.sigma_t;
+        let alpha = coeffs.alpha;
+        let sigma_s_org = sigma_t_org * alpha;
+        var throughput = coeffs.throughput;
+
+        let diffusion_length = diffusion_length_dwivedi(reduce_max(alpha));
+        if (!(diffusion_length > 1.0) || non_finite(vec3<f32>(diffusion_length))) { return false; }
+        let phase_log = log((diffusion_length + 1.0) / (diffusion_length - 1.0));
+
+        var rw_offset = rng_scramble_offset(state.rng_offset, 0xdeadbeefu);
+        let abs_g = abs(aniso_in);
+        let guided_fraction_org = 1.0 - max(0.5, select(0.0, pow(abs_g, 0.125), abs_g > 0.0));
+
+        let sigma_s_star = sigma_s_org * (1.0 - aniso_in);
+        let sigma_t_star = sigma_t_org - sigma_s_org + sigma_s_star;
+
+        var rw_P = entry_P;
+        var rw_D = entry.xyz;
+        var hit = false;
+        var last_hit = Hit(INF, 0xffffffffu, 0.0, 0.0, NO_INST);
+        var have_opposite_interface = false;
+        var opposite_distance = 0.0;
+
+        // 用运行时恒等于 BSSRDF_MAX_BOUNCES 的上界，防止 Metal LLVM 对含 rayQuery 的 256 步循环做静态展开导致编译爆炸
+        let max_bounces = min(BSSRDF_MAX_BOUNCES, P.size.x | BSSRDF_MAX_BOUNCES);
+        for (var bounce = 0u; bounce < max_bounces; bounce++) {
+            rw_offset = (rw_offset + PRNG_BOUNCE_NUM) & 0x7ffffffcu;
+            var anisotropy = aniso_in;
+            var guided_fraction = guided_fraction_org;
+            var sigma_t = sigma_t_org;
+            var sigma_s = sigma_s_org;
+            if (bounce > SUBSURFACE_RANDOM_WALK_SIMILARITY_LEVEL) {
+                anisotropy = 0.0;
+                guided_fraction = 0.75;
+                sigma_t = sigma_t_star;
+                sigma_s = sigma_s_star;
+            }
+
+            let rch = rng1((rw_offset + PRNG_SUBSURFACE_COLOR_CHANNEL) & 0x7fffffffu);
+            let ch = volume_sample_channel(alpha, throughput, rch);
+            var sample_sigma_t = volume_channel_get(sigma_t, ch.channel);
+            let randt = rng1((rw_offset + PRNG_SUBSURFACE_SCATTER_DISTANCE) & 0x7fffffffu);
+
+            var backward_fraction = 0.0;
+            var forward_pdf_factor = 0.0;
+            var forward_stretching = 1.0;
+            var backward_pdf_factor = 0.0;
+            var backward_stretching = 1.0;
+
+            if (bounce > 0u) {
+                let guided = rng1((rw_offset + PRNG_SUBSURFACE_GUIDE_STRATEGY) & 0x7fffffffu) < guided_fraction;
+                var guide_backward = false;
+                if (have_opposite_interface) {
+                    let od = max(opposite_distance, 0.0);
+                    let x = clamp(dot(rw_P - entry_P, -N), 0.0, od);
+                    backward_fraction = 1.0 / (1.0 + exp((opposite_distance - 2.0 * x) / diffusion_length));
+                    guide_backward = rng1((rw_offset + PRNG_SUBSURFACE_GUIDE_DIRECTION) & 0x7fffffffu) < backward_fraction;
+                }
+                let rand_scatter = rng2((rw_offset + PRNG_SUBSURFACE_BSDF) & 0x7fffffffu);
+                var cos_theta = 0.0;
+                var hg_pdf = 1.0;
+                if (guided) {
+                    cos_theta = sample_phase_dwivedi(diffusion_length, phase_log, rand_scatter.x);
+                    if (guide_backward) { cos_theta = -cos_theta; }
+                    let newD = direction_from_cosine(N, cos_theta, rand_scatter.y);
+                    hg_pdf = phase_henyey_greenstein(dot(rw_D, newD), anisotropy);
+                    rw_D = newD;
+                } else {
+                    let ps = phase_henyey_greenstein_sample(rw_D, anisotropy, rand_scatter);
+                    hg_pdf = ps.pdf;
+                    cos_theta = dot(ps.wo, N);
+                    rw_D = ps.wo;
+                }
+                forward_pdf_factor = M_1_2PI_F * eval_phase_dwivedi(diffusion_length, phase_log, cos_theta) / hg_pdf;
+                backward_pdf_factor = M_1_2PI_F * eval_phase_dwivedi(diffusion_length, phase_log, -cos_theta) / hg_pdf;
+                forward_stretching = 1.0 - cos_theta / diffusion_length;
+                backward_stretching = 1.0 + cos_theta / diffusion_length;
+                if (guided) {
+                    sample_sigma_t *= select(forward_stretching, backward_stretching, guide_backward);
+                }
+            }
+
+            var t = -log(max(1.0 - randt, 1e-30)) / sample_sigma_t;
+            var qray = Ray();
+            qray.P = rw_P;
+            qray.D = rw_D;
+            qray.tmin = 0.0;
+            if (bounce == 0u) {
+                qray.tmax = max(t, 10.0 / max(reduce_min(sigma_t), 1e-16));
+                let on_tri = !(has(F_PROC) && ((*sd).prim & PROC_BIT) != 0u);
+                trace_self = select(TRACE_SELF_NONE, vec2<u32>((*sd).prim, (*sd).inst), on_tri);
+            } else {
+                qray.tmax = t;
+                trace_self = TRACE_SELF_NONE;
+            }
+            last_hit = trace_local_closest(qray, object);
+            trace_self = TRACE_SELF_NONE;
+            hit = last_hit.tri != 0xffffffffu;
+            if (bounce == 0u) {
+                if (hit) {
+                    have_opposite_interface = true;
+                    opposite_distance = dot(rw_P + last_hit.t * rw_D - entry_P, -N);
+                }
+                hit = hit && (last_hit.t < t);
+            }
+            if (hit) { t = last_hit.t; }
+            rw_P += t * rw_D;
+
+            let rw_pdf = subsurface_random_walk_pdf(sigma_t, t, hit);
+            let transmittance = rw_pdf.transmittance;
+            var pdf = rw_pdf.pdf;
+            if (bounce > 0u) {
+                var guided_pdf = subsurface_random_walk_pdf(forward_stretching * sigma_t, t, hit).pdf;
+                if (have_opposite_interface) {
+                    let back_pdf = subsurface_random_walk_pdf(backward_stretching * sigma_t, t, hit).pdf;
+                    guided_pdf = mix(guided_pdf * forward_pdf_factor, back_pdf * backward_pdf_factor, backward_fraction);
+                } else {
+                    guided_pdf *= forward_pdf_factor;
+                }
+                pdf = mix(pdf, guided_pdf, guided_fraction);
+            }
+            let pdf_denom = dot(ch.pdf, pdf);
+            if (!(pdf_denom > 0.0) || non_finite(vec3<f32>(pdf_denom))) { return false; }
+            throughput *= select(sigma_s * transmittance, transmittance, hit) / pdf_denom;
+            if (hit) { break; }
+            if (reduce_max(throughput) < VOLUME_THROUGHPUT_EPSILON) { break; }
+        }
+
+        if (!hit || non_finite(throughput)) { return false; }
+        state.throughput = throughput;
+        (*out_hit) = last_hit;
+        (*out_exit_P) = rw_P;
+        (*out_exit_D) = rw_D;
+        return true;
+    }
+
+    // Cycles kernel/integrator/subsurface_disk.h:37-216
+    fn subsurface_disk_trace(
+        sd: ptr<function, ShadingPoint>,
+        c: Closure,
+        out_hit: ptr<function, Hit>,
+        out_exit_P: ptr<function, vec3<f32>>,
+        out_exit_D: ptr<function, vec3<f32>>,
+    ) -> bool {
+        var rand_disk = path_rng_2D(PRNG_SUBSURFACE_DISK);
+        let P = (*sd).P;
+        let Ng = (*sd).Ng;
+        let object = (*sd).object;
+        let is_backfacing = ((*sd).flag & SD_BACKFACING) != 0u;
+        let radius = c.f0;
+
+        var disk_N = Ng;
+        let onb = make_orthonormals(disk_N);
+        var disk_T = onb.a;
+        var disk_B = onb.b;
+        var pick_pdf_N = 0.5;
+        var pick_pdf_T = 0.25;
+        var pick_pdf_B = 0.25;
+        if (rand_disk.y < 0.5) {
+            rand_disk.y *= 2.0;
+        } else if (rand_disk.y < 0.75) {
+            let tmp = disk_N;
+            disk_N = disk_T;
+            disk_T = tmp;
+            pick_pdf_N = 0.25;
+            pick_pdf_T = 0.5;
+            pick_pdf_B = 0.25;
+            rand_disk.y = (rand_disk.y - 0.5) * 4.0;
+        } else {
+            let tmp = disk_N;
+            disk_N = disk_B;
+            disk_B = tmp;
+            pick_pdf_N = 0.25;
+            pick_pdf_T = 0.25;
+            pick_pdf_B = 0.5;
+            rand_disk.y = (rand_disk.y - 0.75) * 4.0;
+        }
+
+        let phi = M_2PI_F * rand_disk.y;
+        let srh = bssrdf_sample(radius, rand_disk.x);
+        let disk_r = srh.r;
+        let disk_height = srh.h;
+        if (!(disk_height > 0.0)) { return false; }
+        let pc = polar_to_cartesian(disk_r, phi);
+        let disk_P = pc.x * disk_T + pc.y * disk_B;
+
+        var qray = Ray();
+        qray.P = P + disk_N * disk_height + disk_P;
+        qray.D = -disk_N;
+        qray.tmin = 0.0;
+        qray.tmax = 2.0 * disk_height;
+
+        let lcg_state = lcg_state_init(state.rng_pixel, state.rng_offset, state.sample, 0x68bc21ebu);
+        trace_self = TRACE_SELF_NONE;
+        var isect = trace_local(qray, object, lcg_state, BSSRDF_MAX_HITS);
+        let num_eval_hits = min(isect.num_hits, BSSRDF_MAX_HITS);
+        if (num_eval_hits == 0u) { return false; }
+
+        for (var i = 1u; i < num_eval_hits; i++) {
+            let key = isect.hits[i];
+            var j = i;
+            while (j > 0u && isect.hits[j - 1u].t > key.t) {
+                isect.hits[j] = isect.hits[j - 1u];
+                j -= 1u;
+            }
+            isect.hits[j] = key;
+        }
+
+        var weights: array<vec3<f32>, 4>;
+        var hit_ngs: array<vec3<f32>, 4>;
+        var sum_weights = 0.0;
+        for (var h = 0u; h < num_eval_hits; h++) {
+            let lh = isect.hits[h];
+            let hit_Ng = subsurface_local_hit_ng(lh, object, is_backfacing);
+            let hit_P = qray.P + qray.D * lh.t;
+            let pdf_N = pick_pdf_N * abs(dot(disk_N, hit_Ng));
+            let pdf_T = pick_pdf_T * abs(dot(disk_T, hit_Ng));
+            let pdf_B = pick_pdf_B * abs(dot(disk_B, hit_Ng));
+            let denom = sqr(pdf_N) + sqr(pdf_T) + sqr(pdf_B);
+            var w = select(0.0, pdf_N / denom, denom > 0.0);
+            if (isect.num_hits > BSSRDF_MAX_HITS) { w *= f32(isect.num_hits) / f32(BSSRDF_MAX_HITS); }
+            let r_dist = len_ccl(hit_P - P);
+            let weight = subsurface_disk_eval(radius, disk_r, r_dist) * w;
+            hit_ngs[h] = hit_Ng;
+            weights[h] = weight;
+            sum_weights += abs(average(weight));
+        }
+        if (!(sum_weights > 0.0)) { return false; }
+
+        let rand_resample = path_rng_1D(PRNG_SUBSURFACE_DISK_RESAMPLE);
+        let w_target = rand_resample * sum_weights;
+        var partial_sum = 0.0;
+        for (var h = 0u; h < num_eval_hits; h++) {
+            let weight = weights[h];
+            let sample_weight = abs(average(weight));
+            let next_sum = partial_sum + sample_weight;
+            if (w_target < next_sum && sample_weight > 0.0) {
+                state.throughput *= weight * (sum_weights / sample_weight);
+                let lh = isect.hits[h];
+                (*out_hit) = Hit(lh.t, lh.tri, lh.u, lh.v, lh.inst);
+                (*out_exit_P) = qray.P + qray.D * lh.t;
+                (*out_exit_D) = hit_ngs[h];
+                return true;
+            }
+            partial_sum = next_sum;
+        }
+        return false;
+    }
+
+    // Cycles subsurface_bounce + subsurface_scatter 合并段：只做次表面追踪并返回出射命中，
+    // 出射着色与直接光回到 main 主循环复用唯一一份 shader_setup_from_hit / shader_eval_inputs / direct_light_p。
+    fn subsurface_trace_exit(
+        sd: ptr<function, ShadingPoint>,
+        pick_k: u32,
+        out_hit: ptr<function, Hit>,
+        out_exit_P: ptr<function, vec3<f32>>,
+        out_exit_D: ptr<function, vec3<f32>>,
+    ) -> bool {
+        var c: Closure;
+        switch (pick_k) {
+            case 0u: { c = (*sd).closure[0]; }
+            case 1u: { c = (*sd).closure[1]; }
+            case 2u: { c = (*sd).closure[2]; }
+            case 3u: { c = (*sd).closure[3]; }
+            case 4u: { c = (*sd).closure[4]; }
+            default: { c = (*sd).closure[5]; }
+        }
+        let b_weight = surface_shader_bssrdf_sample_weight_p(sd, pick_k);
+        if (all(b_weight <= vec3<f32>(0.0))) { return false; }
+        state.throughput *= b_weight;
+        state.visibility &= ~PATH_RAY_VISIBILITY_CAMERA;
+        state.rng_offset += PRNG_BOUNCE_NUM;
+
+        var ok = false;
+        if (c.kind == CLOSURE_BSSRDF_BURLEY) {
+            ok = subsurface_disk_trace(sd, c, out_hit, out_exit_P, out_exit_D);
+        } else {
+            ok = subsurface_random_walk_trace(sd, c, out_hit, out_exit_P, out_exit_D);
+        }
+        if (!ok) { return false; }
+        state.rng_offset += PRNG_BOUNCE_NUM;
+        return true;
+    }
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -367,128 +710,140 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     state.legacy.mirror_path = false;
     state.legacy.bm_surf = false;
+    @if(n2_subsurface) var sss_exit = false;
+    @if(n2_subsurface) var sss_exit_hit = Hit(INF, 0xffffffffu, 0.0, 0.0, NO_INST);
+    @if(n2_subsurface) var sss_exit_width = 0.0;
     for (var depth = 0u; depth <= P.counts.z; depth++) {
         state.bounce = depth;
         var hit: Hit;
-        // （跳过出发处自己的图元：Cycles 的 intersect_closest.h:382-385 把上一次命中记进 ray.self；trace 的签名不动，经 trace_self 传）
-        trace_self = vec2<u32>(ray.self_prim, ray.self_inst);
-        hit = trace(ray.P, ray.D, ray.tmax, TRACE_CLOSEST);
-        trace_self = TRACE_SELF_NONE;
-        // Ray tracing off: the camera ray above was the last one traced for this pixel.
-        if (depth == 0u) { state.legacy.rays_off = LIVE && P.raster.w > 0.5; }
-        if (has(F_FOG) && P.fog.x > 0.0) {
-            // Height fog on every segment (attenuation + ambient inscattering); lit volumetric scattering on camera rays.
-            let t0 = select(0.0, P.fog.w, depth == 0u);
-            let t1 = select(hit.t, 2.0e4, hit.tri == 0xffffffffu);
-            // Inside the volumetric range (camera rays) the medium is denser by the extinction scale (UE).
-            var od = fog_depth(ray.P, ray.D, t0, t1);
-            var tv = t1;
-            var trv = 1.0;
-            if (has(F_VOLUME) && depth == 0u && P.vol.x > 0.0) {
-                tv = select(t1, min(t1, P.vol2.w), P.vol2.w > 0.0);
-                let odv = fog_depth(ray.P, ray.D, t0, max(tv, t0));
-                od += odv * (P.vol.z - 1.0);
-                trv = exp(-odv * P.vol.z);
-            }
-            let tr = max(exp(-od), 1.0 - P.fog_color.w);
-            // Interleaved over 8x4 tiles (one SIMD group each, so skipped tiles really idle), rotating per sample:
-            // a quarter of the pixels at 4x weight; the low-frequency fog converges in the accumulation.
-            if (has(F_VOLUME) && depth == 0u && P.vol.x > 0.0 && (((gid.x >> 3u) + 2u * (gid.y >> 2u) + pcg(P.size.z)) & VOL_RATE_MASK) == 0u) {
-                // Firefly clamp: a fog point next to a bright sign is rare and huge; haze is a few nits.
-                var fs = f32(VOL_RATE_MASK + 1u) * fog_scatter(ray.P, ray.D, t0, max(tv, t0), trv, rng_legacy(D_FOG));
-                let fl = luminance(fs);
-                let fmax = 0.02 * clamp_v;
-                if (fl > fmax) { fs *= fmax / fl; }
-                @if(!sample_clamp) film_add_light(state.throughput * fs, depth, LIGHTGROUP_NONE);
-                @if(sample_clamp) film_add_light(film_clamp_contribution(state.throughput * fs, i32(depth)), depth, LIGHTGROUP_NONE);
-            }
-            @if(!sample_clamp) film_add_light(state.throughput * (1.0 - tr) * P.fog_color.rgb, depth, LIGHTGROUP_NONE);
-            @if(sample_clamp) film_add_light(film_clamp_contribution(state.throughput * (1.0 - tr) * P.fog_color.rgb, i32(depth) - 1), depth, LIGHTGROUP_NONE);
-            state.throughput *= tr;
+        @if(n2_subsurface) let sss_on_exit = sss_exit;
+        @if(n2_subsurface) if (sss_on_exit) {
+            sss_exit = false;
+            hit = sss_exit_hit;
         }
-        if (has(F_AERIAL) && hit.tri != 0xffffffffu) {
-            let ta = aerial_tr(ray.P, ray.D, hit.t);
-            let haze = state.throughput * (1.0 - ta) * aerial_light(ray.D);
-            @if(!sample_clamp) film_add_light(haze, depth, LIGHTGROUP_NONE);
-            @if(sample_clamp) film_add_light(film_clamp_contribution(haze, i32(depth) - 1), depth, LIGHTGROUP_NONE);
-            // Live: the camera ray's haze is light the camera sees directly, not the surface's: it joins the emission
-            // signal (left out of the diffuse one, which the denoiser divides by the albedo).
-            if (depth == 0u) { e0 += haze; }
-            state.throughput *= ta;
-        }
-        // Paths track every medium.
-        if (!LIVE && has(F_MEDIA) && P.time.w > 0.5) {
-            // Media on this segment: emission on the way; a real collision scatters the path there.
-            let tk = media_track(ray.P, ray.D, select(hit.t, 1.0e30, hit.tri == 0xffffffffu), rng_legacy(D_MEDIA));
-            @if(!sample_clamp) film_add_light(state.throughput * tk.emission, depth, LIGHTGROUP_NONE);
-            @if(sample_clamp) film_add_light(film_clamp_contribution(state.throughput * tk.emission, i32(depth) - 1), depth, LIGHTGROUP_NONE);
-            if (tk.t >= 0.0) {
-                // 散射数到了上限的路径照 Cycles 在介质里只衰减、不散射（shade_volume.h:1738-1742）：撞上就停，期望里乘的正是透过率
-                if ((state.flag & PATH_RAY_TERMINATE_AFTER_TRANSPARENT) != 0u) { break; }
-                let x = ray.P + ray.D * tk.t;
-                state.throughput *= tk.albedo;
-                if (depth == 0u) {
-                    first_t = tk.t;
-                    albedo = tk.albedo;
-                    normal = -ray.D;
+        @if(!n2_subsurface) let skip_seg = false;
+        @if(n2_subsurface) let skip_seg = sss_on_exit;
+        if (!skip_seg) {
+            // （跳过出发处自己的图元：Cycles 的 intersect_closest.h:382-385 把上一次命中记进 ray.self；trace 的签名不动，经 trace_self 传）
+            trace_self = vec2<u32>(ray.self_prim, ray.self_inst);
+            hit = trace(ray.P, ray.D, ray.tmax, TRACE_CLOSEST);
+            trace_self = TRACE_SELF_NONE;
+            // Ray tracing off: the camera ray above was the last one traced for this pixel.
+            if (depth == 0u) { state.legacy.rays_off = LIVE && P.raster.w > 0.5; }
+            if (has(F_FOG) && P.fog.x > 0.0) {
+                // Height fog on every segment (attenuation + ambient inscattering); lit volumetric scattering on camera rays.
+                let t0 = select(0.0, P.fog.w, depth == 0u);
+                let t1 = select(hit.t, 2.0e4, hit.tri == 0xffffffffu);
+                // Inside the volumetric range (camera rays) the medium is denser by the extinction scale (UE).
+                var od = fog_depth(ray.P, ray.D, t0, t1);
+                var tv = t1;
+                var trv = 1.0;
+                if (has(F_VOLUME) && depth == 0u && P.vol.x > 0.0) {
+                    tv = select(t1, min(t1, P.vol2.w), P.vol2.w > 0.0);
+                    let odv = fog_depth(ray.P, ray.D, t0, max(tv, t0));
+                    od += odv * (P.vol.z - 1.0);
+                    trv = exp(-odv * P.vol.z);
                 }
-                // 北冥：光路通道：第一次散射在介质里，之后的贡献不进任何一层
-                @if(light_passes) film_lp_scatter(LIGHT_PATH_VOLUME, vec3<f32>(0.0), vec3<f32>(0.0));
-                var c = state.throughput * phase_direct(x, ray.D, tk.g, rng_legacy(D_VOL_LIGHT));
-                if (depth > 0u && !state.legacy.straight) {
-                    let lum = luminance(c);
-                    if (lum > clamp_v) { c *= clamp_v / lum; }
+                let tr = max(exp(-od), 1.0 - P.fog_color.w);
+                // Interleaved over 8x4 tiles (one SIMD group each, so skipped tiles really idle), rotating per sample:
+                // a quarter of the pixels at 4x weight; the low-frequency fog converges in the accumulation.
+                if (has(F_VOLUME) && depth == 0u && P.vol.x > 0.0 && (((gid.x >> 3u) + 2u * (gid.y >> 2u) + pcg(P.size.z)) & VOL_RATE_MASK) == 0u) {
+                    // Firefly clamp: a fog point next to a bright sign is rare and huge; haze is a few nits.
+                    var fs = f32(VOL_RATE_MASK + 1u) * fog_scatter(ray.P, ray.D, t0, max(tv, t0), trv, rng_legacy(D_FOG));
+                    let fl = luminance(fs);
+                    let fmax = 0.02 * clamp_v;
+                    if (fl > fmax) { fs *= fmax / fl; }
+                    @if(!sample_clamp) film_add_light(state.throughput * fs, depth, LIGHTGROUP_NONE);
+                    @if(sample_clamp) film_add_light(film_clamp_contribution(state.throughput * fs, i32(depth)), depth, LIGHTGROUP_NONE);
                 }
-                @if(sample_clamp) c = film_clamp_contribution(c, i32(depth));
-                film_add_light(c, depth, LIGHTGROUP_NONE);
-                if (depth == P.counts.z) { break; }
-                let nd = sample_hg(ray.D, tk.g);
-                state.mis_ray_pdf = hg_phase(tk.g, dot(nd, ray.D));
-                state.min_ray_pdf = min(state.mis_ray_pdf, state.min_ray_pdf);
-                state.mis_ray_object = OBJECT_NONE;
-                state.mis_origin_P = x;
-                path_state_next(LABEL_VOLUME_SCATTER);
-                @if(n2_closures) state.flag &= ~PATH_RAY_TRANSPARENT;
-                state.legacy.bm_surf = false;
-                state.flag &= ~PATH_RAY_MIS_SKIP;
-                state.legacy.behind_glass = false;
-                state.legacy.bent = false;
-                state.legacy.straight = false;
-                state.legacy.mirror_path = false;
-                ray.cone_w += ray.cone_a * tk.t;
-                ray.cone_a += 2.0;
-                state.continuation_probability = 1.0;
-                if (depth >= P.counts.w) {
-                    state.continuation_probability = min(max(state.throughput.x, max(state.throughput.y, state.throughput.z)), 0.95);
-                    if (state.continuation_probability <= 0.0 || path_rng_1D(PRNG_TERMINATE) > state.continuation_probability) { break; }
-                    state.throughput /= state.continuation_probability;
-                }
-                ray.P = x;
-                ray.D = nd;
-                // （散射点不在面上，不跳过任何图元：Cycles 的介质散射点 sd->prim 是 PRIM_NONE，shade_volume.h:2628-2644）
-                ray.self_object = OBJECT_NONE;
-                ray.self_prim = OBJECT_NONE;
-                ray.self_inst = NO_INST;
-                continue;
+                @if(!sample_clamp) film_add_light(state.throughput * (1.0 - tr) * P.fog_color.rgb, depth, LIGHTGROUP_NONE);
+                @if(sample_clamp) film_add_light(film_clamp_contribution(state.throughput * (1.0 - tr) * P.fog_color.rgb, i32(depth) - 1), depth, LIGHTGROUP_NONE);
+                state.throughput *= tr;
             }
-        }
-        // 北冥：相机射线直接看到的矩形纯光（bm_rect_camera，已夹取），同一份进颜色、灯组、光路通道与发光信号 e0。
-        // 背景对相机不可见时一路都不进：输出通道契约 5.2 透明底「只算几何」，只打到灯的样本颜色与不透明度都是 0（交付的预乘
-        // 图可以安全地转直通透明度）。这一处与 Cycles 不同（Cycles 记不透明度 0、颜色是灯面的辐亮度），见 ../STRUCTURES.md
-        // 「与 Cycles、与上游不一样的地方」第 67 条。灯对相机射线照旧透明，灯后面的几何照常算；灯的照明、反射里看到的灯不受影响
-        // 只在有这种灯的场景里（场景特性位 F_RECT_CAMERA）：别的场景编译期去掉，相机射线不逐盏读本地灯
-        if (has(F_RECT_CAMERA) && !LIVE && depth == 0u && P.integrator.background_transparent == 0u) {
-            e0 += bm_rect_camera(ray.P, ray.D, select(hit.t, INF, hit.tri == 0xffffffffu));
-        }
-        if (!LIVE && state.legacy.bm_surf) {
-            // （遮挡距离 hit.t 是从挪开的起点 ray.P 量的，灯距从着色点本身 mis_origin_P 量。光源采样一侧的阴影射线从挪开的
-            // 起点打到灯上那一点为止；这里换成同一条判法：遮挡物离着色点本身的距离是 hit.t 加上两个起点之差在方向上的分量。
-            // 直接拿 hit.t 比的话，灯紧贴背后的面时这一侧会把灯判成被挡住，两侧权重加不到 1。逐盏写进颜色与灯组，见 bm_rect_hits）
-            @if(!n2_closures) bm_rect_hits(state.mis_origin_P, ray.D, select(hit.t + dot(ray.P - state.mis_origin_P, ray.D), INF, hit.tri == 0xffffffffu), state.mis_ray_pdf);
-            @if(n2_closures) {
-                let d_orig = dot(ray.P - state.mis_origin_P, ray.D);
-                let t_min_r = select(0.0, max(d_orig, 0.0), (state.flag & PATH_RAY_TRANSPARENT) != 0u);
-                bm_rect_hits_range(state.mis_origin_P, ray.D, t_min_r, select(hit.t + d_orig, INF, hit.tri == 0xffffffffu), state.mis_ray_pdf);
+            if (has(F_AERIAL) && hit.tri != 0xffffffffu) {
+                let ta = aerial_tr(ray.P, ray.D, hit.t);
+                let haze = state.throughput * (1.0 - ta) * aerial_light(ray.D);
+                @if(!sample_clamp) film_add_light(haze, depth, LIGHTGROUP_NONE);
+                @if(sample_clamp) film_add_light(film_clamp_contribution(haze, i32(depth) - 1), depth, LIGHTGROUP_NONE);
+                // Live: the camera ray's haze is light the camera sees directly, not the surface's: it joins the emission
+                // signal (left out of the diffuse one, which the denoiser divides by the albedo).
+                if (depth == 0u) { e0 += haze; }
+                state.throughput *= ta;
+            }
+            // Paths track every medium.
+            if (!LIVE && has(F_MEDIA) && P.time.w > 0.5) {
+                // Media on this segment: emission on the way; a real collision scatters the path there.
+                let tk = media_track(ray.P, ray.D, select(hit.t, 1.0e30, hit.tri == 0xffffffffu), rng_legacy(D_MEDIA));
+                @if(!sample_clamp) film_add_light(state.throughput * tk.emission, depth, LIGHTGROUP_NONE);
+                @if(sample_clamp) film_add_light(film_clamp_contribution(state.throughput * tk.emission, i32(depth) - 1), depth, LIGHTGROUP_NONE);
+                if (tk.t >= 0.0) {
+                    // 散射数到了上限的路径照 Cycles 在介质里只衰减、不散射（shade_volume.h:1738-1742）：撞上就停，期望里乘的正是透过率
+                    if ((state.flag & PATH_RAY_TERMINATE_AFTER_TRANSPARENT) != 0u) { break; }
+                    let x = ray.P + ray.D * tk.t;
+                    state.throughput *= tk.albedo;
+                    if (depth == 0u) {
+                        first_t = tk.t;
+                        albedo = tk.albedo;
+                        normal = -ray.D;
+                    }
+                    // 北冥：光路通道：第一次散射在介质里，之后的贡献不进任何一层
+                    @if(light_passes) film_lp_scatter(LIGHT_PATH_VOLUME, vec3<f32>(0.0), vec3<f32>(0.0));
+                    var c = state.throughput * phase_direct(x, ray.D, tk.g, rng_legacy(D_VOL_LIGHT));
+                    if (depth > 0u && !state.legacy.straight) {
+                        let lum = luminance(c);
+                        if (lum > clamp_v) { c *= clamp_v / lum; }
+                    }
+                    @if(sample_clamp) c = film_clamp_contribution(c, i32(depth));
+                    film_add_light(c, depth, LIGHTGROUP_NONE);
+                    if (depth == P.counts.z) { break; }
+                    let nd = sample_hg(ray.D, tk.g);
+                    state.mis_ray_pdf = hg_phase(tk.g, dot(nd, ray.D));
+                    state.min_ray_pdf = min(state.mis_ray_pdf, state.min_ray_pdf);
+                    state.mis_ray_object = OBJECT_NONE;
+                    state.mis_origin_P = x;
+                    path_state_next(LABEL_VOLUME_SCATTER);
+                    @if(n2_closures) state.flag &= ~PATH_RAY_TRANSPARENT;
+                    state.legacy.bm_surf = false;
+                    state.flag &= ~PATH_RAY_MIS_SKIP;
+                    state.legacy.behind_glass = false;
+                    state.legacy.bent = false;
+                    state.legacy.straight = false;
+                    state.legacy.mirror_path = false;
+                    ray.cone_w += ray.cone_a * tk.t;
+                    ray.cone_a += 2.0;
+                    state.continuation_probability = 1.0;
+                    if (depth >= P.counts.w) {
+                        state.continuation_probability = min(max(state.throughput.x, max(state.throughput.y, state.throughput.z)), 0.95);
+                        if (state.continuation_probability <= 0.0 || path_rng_1D(PRNG_TERMINATE) > state.continuation_probability) { break; }
+                        state.throughput /= state.continuation_probability;
+                    }
+                    ray.P = x;
+                    ray.D = nd;
+                    // （散射点不在面上，不跳过任何图元：Cycles 的介质散射点 sd->prim 是 PRIM_NONE，shade_volume.h:2628-2644）
+                    ray.self_object = OBJECT_NONE;
+                    ray.self_prim = OBJECT_NONE;
+                    ray.self_inst = NO_INST;
+                    continue;
+                }
+            }
+            // 北冥：相机射线直接看到的矩形纯光（bm_rect_camera，已夹取），同一份进颜色、灯组、光路通道与发光信号 e0。
+            // 背景对相机不可见时一路都不进：输出通道契约 5.2 透明底「只算几何」，只打到灯的样本颜色与不透明度都是 0（交付的预乘
+            // 图可以安全地转直通透明度）。这一处与 Cycles 不同（Cycles 记不透明度 0、颜色是灯面的辐亮度），见 ../STRUCTURES.md
+            // 「与 Cycles、与上游不一样的地方」第 67 条。灯对相机射线照旧透明，灯后面的几何照常算；灯的照明、反射里看到的灯不受影响
+            // 只在有这种灯的场景里（场景特性位 F_RECT_CAMERA）：别的场景编译期去掉，相机射线不逐盏读本地灯
+            if (has(F_RECT_CAMERA) && !LIVE && depth == 0u && P.integrator.background_transparent == 0u) {
+                e0 += bm_rect_camera(ray.P, ray.D, select(hit.t, INF, hit.tri == 0xffffffffu));
+            }
+            if (!LIVE && state.legacy.bm_surf) {
+                // （遮挡距离 hit.t 是从挪开的起点 ray.P 量的，灯距从着色点本身 mis_origin_P 量。光源采样一侧的阴影射线从挪开的
+                // 起点打到灯上那一点为止；这里换成同一条判法：遮挡物离着色点本身的距离是 hit.t 加上两个起点之差在方向上的分量。
+                // 直接拿 hit.t 比的话，灯紧贴背后的面时这一侧会把灯判成被挡住，两侧权重加不到 1。逐盏写进颜色与灯组，见 bm_rect_hits）
+                @if(!n2_closures) bm_rect_hits(state.mis_origin_P, ray.D, select(hit.t + dot(ray.P - state.mis_origin_P, ray.D), INF, hit.tri == 0xffffffffu), state.mis_ray_pdf);
+                @if(n2_closures) {
+                    let d_orig = dot(ray.P - state.mis_origin_P, ray.D);
+                    let t_min_r = select(0.0, max(d_orig, 0.0), (state.flag & PATH_RAY_TRANSPARENT) != 0u);
+                    bm_rect_hits_range(state.mis_origin_P, ray.D, t_min_r, select(hit.t + d_orig, INF, hit.tri == 0xffffffffu), state.mis_ray_pdf);
+                }
             }
         }
         if (hit.tri == 0xffffffffu) {
@@ -513,14 +868,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             @if(light_passes) film_lp_forward(c, true);
             break;
         }
-        let width = ray.cone_w + ray.cone_a * hit.t;
+        @if(!n2_subsurface) let width = ray.cone_w + ray.cone_a * hit.t;
+        @if(n2_subsurface) let width = select(ray.cone_w + ray.cone_a * hit.t, sss_exit_width, sss_on_exit);
         // 北冥：材质求值分三步（shader.wgsl）：几何量、材质输入值、闭包。主循环碰材质只经 shader.wgsl 的这三步与
         // closure.wgsl 的 surface_shader_* 一组函数；读 legacy 的几处是登记过的例外（closure.wgsl「上游顶替」一节）。
         var sd = ShadingPoint();
         shader_setup_from_hit(&sd, ray.P, ray.D, hit);
         let inputs = shader_eval_inputs(&sd, ray.P, ray.D, hit, width);
-        shader_setup_closures(&sd, inputs);
-        if (depth == 0u) {
+        @if(!n2_subsurface) shader_setup_closures(&sd, inputs);
+        @if(n2_subsurface) {
+            if (sss_on_exit) {
+                var exit_N = sd.N;
+                if (!all(inputs.N == sd.N)) {
+                    exit_N = maybe_ensure_valid_specular_reflection(sd.Ng, sd.wi, inputs.N);
+                }
+                sd.emission = vec3<f32>(0.0);
+                sd.num_closure = 1u;
+                var exit_bsdf = Closure();
+                exit_bsdf.kind = CLOSURE_BSDF_DIFFUSE;
+                exit_bsdf.weight = vec3<f32>(1.0);
+                exit_bsdf.sample_weight = 1.0;
+                exit_bsdf.N = exit_N;
+                closure_store(&sd, 0u, exit_bsdf);
+                sd.legacy.surface.n = exit_N;
+            } else {
+                shader_setup_closures(&sd, inputs);
+            }
+        }
+        if (depth == 0u && !skip_seg) {
             @if(aux) state.first_hit_object = sd.object;
             first_t = hit.t;
             if (has(F_LISTS)) { lt_list_start(sd.P + mv.xyz); }
@@ -625,6 +1000,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let rand_bsdf = path_rng_3D(PRNG_SURFACE_BSDF);
         @if(!n2_closures) let pick = surface_shader_bsdf_bssrdf_pick(sd, rand_bsdf);
         @if(n2_closures) let pick = surface_shader_bsdf_bssrdf_pick_p(&sd, rand_bsdf);
+        @if(n2_subsurface) if (has(F_SUBSURFACE) && closure_is_bssrdf_at_p(&sd, pick.closure)) {
+            if (depth == 0u) {
+                spec0 = state.throughput * state.legacy.dl_spec;
+                k_spec = vec3<f32>(0.0);
+                rad0 = film_sample.L;
+                split = true;
+            }
+            var sss_exit_P = vec3<f32>(0.0);
+            var sss_exit_D = vec3<f32>(0.0, 1.0, 0.0);
+            if (!subsurface_trace_exit(&sd, pick.closure, &sss_exit_hit, &sss_exit_P, &sss_exit_D)) { break; }
+            sss_exit = true;
+            sss_exit_width = width;
+            ray.P = sss_exit_P + sss_exit_D * sss_exit_hit.t;
+            ray.D = -sss_exit_D;
+            depth -= 1u;
+            continue;
+        }
         @if(!n2_closures) let bs = surface_shader_bsdf_sample_closure(sd, pick.closure, pick.rand);
         @if(n2_closures) let bs = surface_shader_bsdf_sample_closure_p(&sd, pick.closure, pick.rand);
         let l = bs.wo;
@@ -636,7 +1028,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let glossy = (bs.label & (LABEL_GLOSSY | LABEL_SINGULAR)) != 0;
         let pdf = bs.pdf;
         let wgt = bs.weight;
-        if (depth == 0u) {
+        @if(!n2_subsurface) if (depth == 0u) {
+            spec0 = state.throughput * state.legacy.dl_spec;
+            k_spec = state.legacy.split_frac;
+            rad0 = film_sample.L;
+            split = true;
+        }
+        @if(n2_subsurface) if (depth == 0u && !sss_on_exit) {
             spec0 = state.throughput * state.legacy.dl_spec;
             k_spec = state.legacy.split_frac;
             rad0 = film_sample.L;

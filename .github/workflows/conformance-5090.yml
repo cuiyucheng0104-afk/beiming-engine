@@ -91,6 +91,52 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+      - id: check-no-blender
+        name: 核查运行器无 Blender 隔离边界（防作弊：PATH 与常见路径不得存在可执行 Blender 文件）
+        run: |
+          set -euo pipefail
+          for name in blender blender-launcher blender-softwaregl; do
+            resolved="$(command -v "$name" 2>/dev/null || true)"
+            if [ -n "$resolved" ] && [ -f "$resolved" ] && [ -x "$resolved" ]; then
+              echo "::error::5090 运行器 PATH 中检测到可执行 Blender：${resolved}"
+              exit 3
+            fi
+            if command -v which >/dev/null 2>&1; then
+              w_resolved="$(which "$name" 2>/dev/null || true)"
+              if [ -n "$w_resolved" ] && [ -f "$w_resolved" ] && [ -x "$w_resolved" ]; then
+                echo "::error::5090 运行器 PATH 中检测到可执行 Blender：${w_resolved}"
+                exit 3
+              fi
+            fi
+          done
+          for env_bin in "${BEIMING_BLENDER:-}" "${BLENDER_BIN:-}"; do
+            if [ -n "$env_bin" ] && [ -f "$env_bin" ] && [ -x "$env_bin" ]; then
+              echo "::error::5090 运行器环境变量指向可执行 Blender：${env_bin}"
+              exit 3
+            fi
+          done
+          SEARCH_DIRS="${BLENDER_CHECK_DIRS:-/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin:/opt:/snap:/var/lib/flatpak:${HOME}/.local/bin:${HOME}/bin}"
+          FOUND=""
+          IFS=':' read -r -a DIRS <<< "$SEARCH_DIRS"
+          for d in "${DIRS[@]}"; do
+            [ -n "$d" ] && [ -d "$d" ] || continue
+            set +e
+            OUT="$(find "$d" -maxdepth 4 \( -name 'blender' -o -name 'blender-launcher' -o -name 'blender-softwaregl' \) \( -type f -o -type l \))"
+            find_rc=$?
+            set -e
+            if [ "$find_rc" -ne 0 ]; then
+              echo "::error::5090 运行器扫描目录失败（exit ${find_rc}）：${d}"
+              exit 3
+            fi
+            while IFS= read -r p; do
+              [ -n "$p" ] && [ -f "$p" ] && [ -x "$p" ] && FOUND="${FOUND:+$FOUND, }${p}"
+            done <<< "$OUT"
+          done
+          if [ -n "$FOUND" ]; then
+            echo "::error::5090 运行器常见路径中检测到可执行 Blender：${FOUND}"
+            exit 3
+          fi
+          echo "无 Blender 隔离核查通过（PATH 与常见路径 0 命中）"
       - name: 安装 Node 依赖（按 package-lock.json）
         run: npm ci
       - name: 确认无头浏览器可用（缺了实渲测试会自己跳过，不能当绿灯）

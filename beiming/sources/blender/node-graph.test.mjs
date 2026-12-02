@@ -77,9 +77,13 @@ SPEC = {
     'ShaderNodeTangent': ([], [('Tangent', 'VECTOR')], dict(direction_type='RADIAL', axis='Z', uv_map='')),
     'ShaderNodeBsdfPrincipled': (['Base Color', 'Metallic', 'Roughness', 'IOR', 'Normal', 'Specular IOR Level',
                                   ('Specular Tint', 'RGBA'), 'Anisotropic', 'Anisotropic Rotation', 'Tangent',
-                                  'Transmission Weight', ('Thin Wall', 'BOOLEAN'), 'Emission Color', 'Alpha'], [], {}),
+                                  'Transmission Weight', 'Subsurface Weight', ('Subsurface Radius', 'VECTOR'),
+                                  'Subsurface Scale', 'Subsurface IOR', 'Subsurface Anisotropy',
+                                  ('Thin Wall', 'BOOLEAN'), 'Emission Color', 'Alpha'], [], dict(subsurface_method='RANDOM_WALK')),
     'ShaderNodeBsdfGlass': ([('Color', 'RGBA'), 'Roughness', 'IOR', 'Normal', 'Thin Film Thickness', 'Thin Film IOR'], ['BSDF'], dict(distribution='MULTI_GGX')),
     'ShaderNodeBsdfRefraction': ([('Color', 'RGBA'), 'Roughness', 'IOR', 'Normal'], ['BSDF'], dict(distribution='GGX')),
+    'ShaderNodeSubsurfaceScattering': ([('Color', 'RGBA'), 'Scale', ('Radius', 'VECTOR'), 'IOR', 'Roughness', 'Anisotropy', 'Normal'], ['BSSRDF'], dict(falloff='RANDOM_WALK')),
+    'ShaderNodeBsdfTranslucent': ([('Color', 'RGBA'), 'Normal'], ['BSDF'], {}),
     'NodeReroute': (['Input'], ['Output'], {}),
     'NodeGroupInput': ([], [], {}),
     'NodeGroupOutput': ([], [], dict(is_active_output=True)),
@@ -89,7 +93,9 @@ OUT_TYPES = {'Fac': 'VALUE', 'Value': 'VALUE', 'Result': 'VALUE', 'AO': 'VALUE',
              'Alpha': 'VALUE', 'Color': 'RGBA'}
 VECTORS = {'Vector', 'Location', 'Rotation', 'Normal', 'Tangent', 'Vector_001', 'Vector_002', 'Color', 'Color1', 'Color2', 'Base Color', 'Emission Color'}
 PRINCIPLED_DEFAULTS = {'Specular IOR Level': 0.5, 'Anisotropic': 0.0, 'Anisotropic Rotation': 0.0,
-                       'IOR': 1.5, 'Transmission Weight': 0.0, 'Specular Tint': [1.0, 1.0, 1.0, 1.0], 'Thin Wall': False}
+                       'IOR': 1.5, 'Transmission Weight': 0.0, 'Specular Tint': [1.0, 1.0, 1.0, 1.0], 'Thin Wall': False,
+                       'Subsurface Weight': 0.0, 'Subsurface Radius': [1.0, 0.2, 0.1], 'Subsurface Scale': 0.05,
+                       'Subsurface IOR': 1.4, 'Subsurface Anisotropy': 0.0}
 
 class Node:
     count = 0
@@ -832,4 +838,63 @@ def run_glass(m, s):
 `);
   assert.equal(bad.code, 'contract.unsupported-input');
   assert.match(bad.message, /Thin Film Thickness/);
+});
+
+test('N2b：Principled 的 5 个次表面输出端口与独立 Subsurface Scattering / Translucent 节点图导出', { skip: NO_PY }, () => {
+  const r = python(`{
+    'principled': (lambda: (
+        b := bsdf(),
+        cam := Node('ShaderNodeCameraData', 'cam'),
+        comb := Node('ShaderNodeCombineXYZ', 'comb'),
+        link(cam, 'View Distance', b, 'Subsurface Weight'),
+        link(comb, 'Vector', b, 'Subsurface Radius'),
+        link(cam, 'View Distance', b, 'Subsurface Scale'),
+        link(cam, 'View Distance', b, 'Subsurface IOR'),
+        link(cam, 'View Distance', b, 'Subsurface Anisotropy'),
+        run('p', b),
+    )[-1])(),
+    'sss': (lambda: (
+        s := Node('ShaderNodeSubsurfaceScattering', 'sss'),
+        cam := Node('ShaderNodeCameraData', 'cam'),
+        comb := Node('ShaderNodeCombineXYZ', 'comb'),
+        ramp := Node('ShaderNodeValToRGB', 'ramp'),
+        bv := Node('ShaderNodeBevel', 'bv'),
+        link(ramp, 'Color', s, 'Color'),
+        link(cam, 'View Distance', s, 'Scale'),
+        link(comb, 'Vector', s, 'Radius'),
+        link(cam, 'View Distance', s, 'IOR'),
+        link(cam, 'View Distance', s, 'Roughness'),
+        link(cam, 'View Distance', s, 'Anisotropy'),
+        link(bv, 'Normal', s, 'Normal'),
+        ng.build_graph('s', s, CAPS, closure='subsurface_scattering'),
+    )[-1])(),
+    'translucent': (lambda: (
+        tr := Node('ShaderNodeBsdfTranslucent', 'tr'),
+        ramp := Node('ShaderNodeValToRGB', 'ramp'),
+        bv := Node('ShaderNodeBevel', 'bv'),
+        link(ramp, 'Color', tr, 'Color'),
+        link(bv, 'Normal', tr, 'Normal'),
+        ng.build_graph('tr', tr, CAPS, closure='translucent'),
+    )[-1])(),
+  }`);
+  assert.deepEqual(r.principled.graph.outputs, {
+    subsurfaceWeight: { node: 'cam', output: 'viewDistance' },
+    subsurfaceRadius: { node: 'comb', output: 'vector' },
+    subsurfaceScale: { node: 'cam', output: 'viewDistance' },
+    subsurfaceIor: { node: 'cam', output: 'viewDistance' },
+    subsurfaceAnisotropy: { node: 'cam', output: 'viewDistance' },
+  });
+  assert.deepEqual(r.sss[0].outputs, {
+    color: { node: 'ramp', output: 'color' },
+    subsurfaceScale: { node: 'cam', output: 'viewDistance' },
+    subsurfaceRadius: { node: 'comb', output: 'vector' },
+    subsurfaceIor: { node: 'cam', output: 'viewDistance' },
+    roughness: { node: 'cam', output: 'viewDistance' },
+    subsurfaceAnisotropy: { node: 'cam', output: 'viewDistance' },
+    normal: { node: 'bv', output: 'normal' },
+  });
+  assert.deepEqual(r.translucent[0].outputs, {
+    color: { node: 'ramp', output: 'color' },
+    normal: { node: 'bv', output: 'normal' },
+  });
 });

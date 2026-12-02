@@ -11,17 +11,6 @@ const newRoot = 'beiming';
 const legacyRoots = ['engine', 'tools', 'routes', 'films', 'site', 'cases'];
 const archives = new Set(['cases/vendor', 'cases/source']);
 const extensions = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx', '.py']);
-// 发行片单的卡指纹覆盖自测源码，保留已核验的原始字节；拆仓时重新验证这些卡。
-const lockedCardTests = new Map([
-  ['beiming/cards/assembly/explode/selftest.test.mjs', '../../../../tools/env/py.mjs'],
-  ['beiming/cards/assembly/schedule/selftest.test.mjs', '../../../../tools/env/py.mjs'],
-  ['beiming/cards/camera/fit/blender_selftest.test.mjs', '../../../../tools/env/py.mjs'],
-  ['beiming/cards/camera/shake/selftest.test.mjs', '../../../../tools/env/py.mjs'],
-  ['beiming/cards/mechanism/page-det2d/selftest.test.mjs', '../../../../engine/render/lib/gpu.mjs'],
-  ['beiming/cards/motion/snap/selftest.test.mjs', '../../../../tools/env/py.mjs'],
-  ['beiming/cards/post/bloom/selftest.test.mjs', '../../../../engine/render/lib/gpu.mjs'],
-  ['beiming/cards/post/volumetric/selftest.test.mjs', '../../../../engine/render/lib/gpu.mjs'],
-]);
 const evalRoot = 'beiming/kernel/eval';
 const evalForbiddenPaths = ['beiming/sources', 'beiming/host', 'engine/render'];
 const evalForbiddenPackages = /^(?:three(?:-stdlib)?|@react-three\/[^/]+|(?:@playwright\/[^/]+|playwright(?:-core)?)|puppeteer(?:-core)?|bpy|@babylonjs\/[^/]+|babylonjs|pixi\.js|@pixi\/[^/]+|@webgpu\/[^/]+|gl|moderngl|opengl)(?:\/|$)/i;
@@ -1110,10 +1099,7 @@ export function checkArchitecture(repoRoot, options = {}) {
         addProblem('no-reverse-import', file, `旧目录引用了 ${target}（${specifier}）`);
       }
       if (directory === newRoot && target !== undefined && !isWithin(target, newRoot)) {
-        const lockedTest = lockedCardTests.get(file) === specifier;
-        if (options?.standalone || !lockedTest) {
-          addProblem(lockedTest ? 'locked-card-test-import' : 'no-legacy-import', file, `新目录引用了目录外的仓库模块（${target || '.'}）`);
-        }
+        addProblem('no-legacy-import', file, `新目录引用了目录外的仓库模块（${target || '.'}）`);
       }
       if (evalSource && (isForbiddenPackage(specifier, isPython)
         || (target !== undefined && evalForbiddenPaths.some((forbidden) => isWithin(target, forbidden))))) {

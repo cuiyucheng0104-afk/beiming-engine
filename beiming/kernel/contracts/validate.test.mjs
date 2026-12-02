@@ -81,7 +81,7 @@ test('场景包材质的节点图：与图案节点同时出现、输出接到�
 test('场景包图案节点 mix.set：不得出现高光等级与各向异性参数', async () => {
   const { readFile } = await import('node:fs/promises');
   const text = await readFile(new URL('./scene-pack/examples/head.json', import.meta.url), 'utf8');
-  for (const [k, v] of [['specularIorLevel', 0.8], ['anisotropic', 0.5], ['anisotropicRotation', 0.25], ['ior', 1.5], ['transmissionWeight', 0.5], ['thinWall', true], ['specularTint', [1, 1, 1]], ['color', [1, 1, 1]], ['distribution', 'ggx']]) {
+  for (const [k, v] of [['specularIorLevel', 0.8], ['anisotropic', 0.5], ['anisotropicRotation', 0.25], ['ior', 1.5], ['transmissionWeight', 0.5], ['thinWall', true], ['specularTint', [1, 1, 1]], ['color', [1, 1, 1]], ['distribution', 'ggx'], ['subsurfaceWeight', 0.5], ['subsurfaceRadius', [1, 0.2, 0.1]], ['subsurfaceScale', 0.01], ['subsurfaceIor', 1.4], ['subsurfaceAnisotropy', 0.2], ['subsurfaceMethod', 'random_walk']]) {
     const pack = JSON.parse(text);
     const mat = pack.materials.find((m) => m.pattern?.some((n) => n.node === 'mix'));
     mat.pattern.find((n) => n.node === 'mix').set[k] = v;
@@ -127,6 +127,59 @@ test('场景包 N2a 材质参数与独立玻璃/折射闭包：正例通过、�
     (p) => { p.materials[0] = { name: 'g', closure: 'refraction', params: { color: [1, 1, 1], roughness: 0, ior: 1.45, thinWall: true } }; },
     (p) => { p.materials[0] = { name: 'g', closure: 'refraction', params: { color: [1, 1, 1], roughness: 0, ior: 1.45 }, pattern: [{ node: 'bevel', radius: 0.01, samples: 4, out: 'normal' }] }; },
     (p) => { p.materials[0] = { name: 'g', closure: 'refraction', params: { color: [1, 1, 1], roughness: 0, ior: 1.45 }, graph: { nodes: p.materials[0].graph.nodes, outputs: { transmissionWeight: { node: 'r', output: 'value' } } } }; },
+  ]) {
+    const pack = JSON.parse(text);
+    mutate(pack);
+    assert.notDeepEqual(loaded.validate(pack).schemaErrors, [], String(mutate));
+  }
+});
+
+test('场景包 N2b 次表面散射参数与独立 subsurface_scattering/translucent 闭包：正例通过、非法取值与不支持模式被拒', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const text = await readFile(new URL('./scene-pack/examples/graph.json', import.meta.url), 'utf8');
+  // surface 次表面 + 节点图输出
+  const okSurf = JSON.parse(text);
+  Object.assign(okSurf.materials[0].params, {
+    subsurfaceWeight: 0.8,
+    subsurfaceRadius: [1.0, 0.2, 0.1],
+    subsurfaceScale: 0.02,
+    subsurfaceIor: 1.4,
+    subsurfaceAnisotropy: 0.3,
+    subsurfaceMethod: 'random_walk_skin',
+    thinWall: false,
+  });
+  for (const k of ['subsurfaceWeight', 'subsurfaceRadius', 'subsurfaceScale', 'subsurfaceIor', 'subsurfaceAnisotropy']) {
+    okSurf.materials[0].graph.outputs[k] = { node: 'r', output: 'value' };
+  }
+  assert.deepEqual(loaded.validate(okSurf).schemaErrors, []);
+  // 独立 subsurface_scattering 与 translucent 闭包
+  for (const [closure, params, outs] of [
+    ['subsurface_scattering', { color: [0.9, 0.6, 0.5], subsurfaceRadius: [1, 0.2, 0.1], subsurfaceScale: 0.01, subsurfaceIor: 1.4, subsurfaceAnisotropy: 0.2, subsurfaceMethod: 'random_walk', roughness: 0.5 }, { color: { node: 'r', output: 'value' }, subsurfaceScale: { node: 'r', output: 'value' } }],
+    ['subsurface_scattering', { color: [0.8, 0.8, 0.8], subsurfaceMethod: 'burley' }, { normal: { node: 'r', output: 'value' } }],
+    ['translucent', { color: [0.4, 0.8, 0.3] }, { color: { node: 'r', output: 'value' }, normal: { node: 'r', output: 'value' } }],
+  ]) {
+    const pack = JSON.parse(text);
+    pack.materials[0] = { name: 's', closure, params, graph: { nodes: pack.materials[0].graph.nodes, outputs: outs } };
+    assert.deepEqual(loaded.validate(pack).schemaErrors, [], closure);
+  }
+  // 反例：非法范围、不支持模式、按闭包禁止字段/pattern/graph.outputs
+  for (const mutate of [
+    (p) => { p.materials[0].params.subsurfaceWeight = 1.1; },
+    (p) => { p.materials[0].params.subsurfaceScale = -0.01; },
+    (p) => { p.materials[0].params.subsurfaceRadius = [1, -0.1, 0.1]; },
+    (p) => { p.materials[0].params.subsurfaceIor = 0; },
+    (p) => { p.materials[0].params.subsurfaceIor = 1001; },
+    (p) => { p.materials[0].params.subsurfaceAnisotropy = 1.5; },
+    (p) => { p.materials[0].params.subsurfaceMethod = 'random_walk_legacy'; },
+    (p) => { p.materials[0] = { name: 's', closure: 'subsurface_scattering', params: { subsurfaceScale: 0.01 } }; },
+    (p) => { p.materials[0] = { name: 's', closure: 'subsurface_scattering', params: { color: [1, 1, 1], subsurfaceWeight: 0.5 } }; },
+    (p) => { p.materials[0] = { name: 's', closure: 'subsurface_scattering', params: { color: [1, 1, 1], thinWall: true } }; },
+    (p) => { p.materials[0] = { name: 's', closure: 'subsurface_scattering', params: { color: [1, 1, 1] }, pattern: [{ node: 'bevel', radius: 0.01, samples: 4, out: 'normal' }] }; },
+    (p) => { p.materials[0] = { name: 's', closure: 'subsurface_scattering', params: { color: [1, 1, 1] }, graph: { nodes: p.materials[0].graph.nodes, outputs: { baseColor: { node: 'r', output: 'value' } } } }; },
+    (p) => { p.materials[0] = { name: 't', closure: 'translucent', params: {} }; },
+    (p) => { p.materials[0] = { name: 't', closure: 'translucent', params: { color: [1, 1, 1], roughness: 0.5 } }; },
+    (p) => { p.materials[0] = { name: 't', closure: 'translucent', params: { color: [1, 1, 1] }, pattern: [{ node: 'bevel', radius: 0.01, samples: 4, out: 'normal' }] }; },
+    (p) => { p.materials[0] = { name: 't', closure: 'translucent', params: { color: [1, 1, 1] }, graph: { nodes: p.materials[0].graph.nodes, outputs: { subsurfaceScale: { node: 'r', output: 'value' } } } }; },
   ]) {
     const pack = JSON.parse(text);
     mutate(pack);

@@ -14,7 +14,10 @@
 #include "kernel/closure/bsdf.h"
 #include "kernel/closure/bsdf_diffuse.h"
 #include "kernel/closure/bsdf_microfacet.h"
+#include "kernel/closure/bssrdf.h"
 #include "kernel/closure/emissive.h"
+#include "kernel/closure/volume.h"
+#include "kernel/closure/volume_util.h"
 #include "kernel/light/area.h"
 #include "kernel/light/point.h"
 #include "kernel/light/sample.h"
@@ -1118,6 +1121,160 @@ static const Entry table[] = {
        float pdf = 0.0f, eta;
        float2 rough;
        const int label = bsdf_thin_glass_transmission_sample(kg, &tg.sc, get3(i + 3), get3(i + 6), make_float3(i[11], i[12], 0.0f), &eval, &wo, &pdf, &rough, &eta);
+       sample_out(o, label, eval, wo, pdf);
+     }},
+    // N2b 次表面散射与半透漫射（Cycles volume.h / volume_util.h / bssrdf.h / subsurface_disk.h / subsurface_random_walk.h / bsdf_diffuse.h）
+    {"volume_color_transmittance", 4, 3, [](const float *i, float *o) {
+       put3(o, volume_color_transmittance(get3(i), i[3]));
+     }},
+    {"volume_sample_channel_pdf", 6, 3, [](const float *i, float *o) {
+       put3(o, volume_sample_channel_pdf(get3(i), get3(i + 3)));
+     }},
+    {"volume_sample_channel", 7, 5, [](const float *i, float *o) {
+       float rand = i[6];
+       Spectrum pdf = zero_spectrum();
+       const int ch = volume_sample_channel(get3(i), get3(i + 3), &rand, &pdf);
+       o[0] = float(ch);
+       o[1] = rand;
+       put3(o + 2, pdf);
+     }},
+    {"phase_henyey_greenstein", 2, 1, [](const float *i, float *o) {
+       o[0] = phase_henyey_greenstein(i[0], i[1]);
+     }},
+    {"phase_henyey_greenstein_sample", 6, 4, [](const float *i, float *o) {
+       float pdf = 0.0f;
+       const float3 wo = phase_henyey_greenstein_sample(get3(i), i[3], get2(i + 4), &pdf);
+       put3(o, wo);
+       o[3] = pdf;
+     }},
+    {"bssrdf_dipole_compute_Rd", 2, 1, [](const float *i, float *o) {
+       o[0] = bssrdf_dipole_compute_Rd(i[0], i[1]);
+     }},
+    {"bssrdf_dipole_compute_alpha_prime", 2, 1, [](const float *i, float *o) {
+       o[0] = bssrdf_dipole_compute_alpha_prime(i[0], i[1]);
+     }},
+    {"bssrdf_setup_radius_random_walk", 7, 3, [](const float *i, float *o) {
+       Bssrdf b = {};
+       b.radius = get3(i);
+       b.albedo = get3(i + 3);
+       b.ior = i[6];
+       bssrdf_setup_radius(&b, CLOSURE_BSSRDF_RANDOM_WALK_ID);
+       put3(o, b.radius);
+     }},
+    {"bssrdf_setup_radius_burley", 7, 3, [](const float *i, float *o) {
+       Bssrdf b = {};
+       b.radius = get3(i);
+       b.albedo = get3(i + 3);
+       b.ior = i[6];
+       bssrdf_setup_radius(&b, CLOSURE_BSSRDF_BURLEY_ID);
+       put3(o, b.radius);
+     }},
+    {"bssrdf_setup_radius_skin", 7, 3, [](const float *i, float *o) {
+       Bssrdf b = {};
+       b.radius = get3(i);
+       b.albedo = get3(i + 3);
+       b.ior = i[6];
+       bssrdf_setup_radius(&b, CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID);
+       put3(o, b.radius);
+     }},
+    {"bssrdf_burley_fitting", 1, 1, [](const float *i, float *o) {
+       o[0] = bssrdf_burley_fitting(i[0]);
+     }},
+    {"bssrdf_burley_eval", 2, 1, [](const float *i, float *o) {
+       o[0] = bssrdf_burley_eval(i[0], i[1]);
+     }},
+    {"bssrdf_burley_pdf", 2, 1, [](const float *i, float *o) {
+       o[0] = bssrdf_burley_pdf(i[0], i[1]);
+     }},
+    {"bssrdf_burley_root_find", 1, 1, [](const float *i, float *o) {
+       o[0] = bssrdf_burley_root_find(i[0]);
+     }},
+    {"bssrdf_burley_sample", 2, 2, [](const float *i, float *o) {
+       float r = 0.0f, h = 0.0f;
+       bssrdf_burley_sample(i[0], i[1], &r, &h);
+       o[0] = r;
+       o[1] = h;
+     }},
+    {"bssrdf_num_channels", 3, 1, [](const float *i, float *o) {
+       o[0] = bssrdf_num_channels(get3(i));
+     }},
+    {"bssrdf_sample", 4, 2, [](const float *i, float *o) {
+       float r = 0.0f, h = 0.0f;
+       bssrdf_sample(get3(i), i[3], &r, &h);
+       o[0] = r;
+       o[1] = h;
+     }},
+    {"bssrdf_eval", 4, 3, [](const float *i, float *o) {
+       put3(o, bssrdf_eval(get3(i), i[3]));
+     }},
+    {"bssrdf_pdf", 4, 1, [](const float *i, float *o) {
+       o[0] = bssrdf_pdf(get3(i), i[3]);
+     }},
+    {"subsurface_disk_eval", 5, 3, [](const float *i, float *o) {
+       put3(o, subsurface_disk_eval(get3(i), i[3], i[4]));
+     }},
+    {"subsurface_random_walk_remap_chiang", 3, 2, [](const float *i, float *o) {
+       float st = 0.0f, al = 0.0f;
+       subsurface_random_walk_remap(i[0], i[1], i[2], &st, &al);
+       o[0] = st;
+       o[1] = al;
+     }},
+    {"subsurface_random_walk_remap_vdh", 7, 6, [](const float *i, float *o) {
+       Spectrum st = zero_spectrum(), al = zero_spectrum();
+       subsurface_random_walk_remap(get3(i), get3(i + 3), i[6], &st, &al);
+       put3(o, st);
+       put3(o + 3, al);
+     }},
+    {"subsurface_random_walk_coefficients_vdh", 10, 9, [](const float *i, float *o) {
+       Spectrum st = zero_spectrum(), al = zero_spectrum(), tp = get3(i + 7);
+       subsurface_random_walk_coefficients(get3(i), get3(i + 3), i[6], true, &st, &al, &tp);
+       put3(o, st);
+       put3(o + 3, al);
+       put3(o + 6, tp);
+     }},
+    {"subsurface_random_walk_coefficients_chiang", 10, 9, [](const float *i, float *o) {
+       Spectrum st = zero_spectrum(), al = zero_spectrum(), tp = get3(i + 7);
+       subsurface_random_walk_coefficients(get3(i), get3(i + 3), i[6], false, &st, &al, &tp);
+       put3(o, st);
+       put3(o + 3, al);
+       put3(o + 6, tp);
+     }},
+    {"eval_phase_dwivedi", 3, 1, [](const float *i, float *o) {
+       o[0] = eval_phase_dwivedi(i[0], i[1], i[2]);
+     }},
+    {"sample_phase_dwivedi", 3, 1, [](const float *i, float *o) {
+       o[0] = sample_phase_dwivedi(i[0], i[1], i[2]);
+     }},
+    {"diffusion_length_dwivedi", 1, 1, [](const float *i, float *o) {
+       o[0] = diffusion_length_dwivedi(i[0]);
+     }},
+    {"direction_from_cosine", 5, 3, [](const float *i, float *o) {
+       put3(o, direction_from_cosine(get3(i), i[3], i[4]));
+     }},
+    {"subsurface_random_walk_pdf", 5, 6, [](const float *i, float *o) {
+       Spectrum T = zero_spectrum();
+       const Spectrum pdf = subsurface_random_walk_pdf(get3(i), i[3], i[4] > 0.5f, &T);
+       put3(o, pdf);
+       put3(o + 3, T);
+     }},
+    {"bsdf_translucent_eval", 6, 4, [](const float *i, float *o) {
+       ShaderClosure sc = {};
+       DiffuseBsdf *bsdf = (DiffuseBsdf *)&sc;
+       bsdf->type = CLOSURE_BSDF_TRANSLUCENT_ID;
+       bsdf->N = get3(i);
+       float pdf = 0.0f;
+       const Spectrum e = bsdf_translucent_eval(&sc, make_float3(0.0f, 0.0f, 1.0f), get3(i + 3), &pdf);
+       eval_out(o, e, pdf);
+     }},
+    {"bsdf_translucent_sample", 8, 8, [](const float *i, float *o) {
+       ShaderClosure sc = {};
+       DiffuseBsdf *bsdf = (DiffuseBsdf *)&sc;
+       bsdf->type = CLOSURE_BSDF_TRANSLUCENT_ID;
+       bsdf->N = get3(i);
+       Spectrum eval = zero_spectrum();
+       float3 wo = zero_float3();
+       float pdf = 0.0f;
+       const int label = bsdf_translucent_sample(&sc, get3(i + 3), make_float3(0.0f, 0.0f, 1.0f), get2(i + 6), &eval, &wo, &pdf);
        sample_out(o, label, eval, wo, pdf);
      }},
 };
