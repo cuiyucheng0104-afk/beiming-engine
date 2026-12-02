@@ -129,7 +129,7 @@
 | 字段 | 类型 | 单位 | 必填 | 值域 | 说明 |
 |---|---|---|---|---|---|
 | `name` | 字符串 | 无 | 是 | 不空 | 材质名 |
-| `closure` | 字符串 | 无 | 是 | `surface`、`toon`、`emission`、`transparent` | 闭包 |
+| `closure` | 字符串 | 无 | 是 | `surface`、`toon`、`emission`、`transparent`、`glass`、`refraction` | 闭包 |
 | `params` | 对象 | 无 | 是 | 键只能是下面参数登记表里的名字 | 材质参数 |
 | `pattern` | 数组 | 无 | 否 | 至少 1 项；`out` 在同一个材质里不重复 | 图案节点，按数组次序求值，每项见下面的节点登记表 |
 | `graph` | 对象 | 无 | 否 | 见下面「节点图」；不得与 `pattern` 同时出现 | 材质节点图：照 Blender 材质的节点连法写，算出参数登记表里的参数和法线 |
@@ -146,8 +146,14 @@
 | `specularIorLevel` | 双精度 | 无 | `[0, 1e38]` | 高光等级：电介质高光的 F0 乘 2 倍的它（0.5 时不变；上限 `1e38` 保证 `2 × level` 落在单精度有限范围内）。可选，不写时是 0.5 |
 | `anisotropic` | 双精度 | 无 | `[0, 1]` | 各向异性：金属与电介质高光沿切线拉长的程度。可选，不写时是 0 |
 | `anisotropicRotation` | 双精度 | 无 | `[0, 1]` | 各向异性的切线绕法线转的圈数。可选，不写时是 0 |
+| `ior` | 双精度 | 无 | `(0, 1000]` | 折射率。`surface` 上可选（不写时 1.5）；`glass` 与 `refraction` 上必填 |
+| `transmissionWeight` | 双精度 | 无 | `[0, 1]` | 透射权重（仅 `surface`）。可选，不写时是 0 |
+| `thinWall` | 布尔 | 无 | | 薄壁模式（仅 `surface`）：启用于透射时按 OpenPBR 薄壁玻璃求值。可选，不写时是 `false` |
+| `specularTint` | 数组 | 无 | `[r, g, b]`，每个 ≥ 0 | 高光边缘与透射反射染色（仅 `surface`）；场景线性，Rec.709 原色。可选，不写时是 `[1, 1, 1]` |
+| `color` | 数组 | 无 | `[r, g, b]`，每个 ≥ 0 | 玻璃与折射闭包的透射/反射颜色（仅 `glass`、`refraction`）；场景线性，Rec.709 原色 |
+| `distribution` | 字符串 | 无 | `multi_ggx`、`ggx` | 微表面分布：`glass` 可选（不写时 `multi_ggx`），`refraction` 仅支持 `ggx`（不写时 `ggx`） |
 
-`closure` 是 `surface` 时 `baseColor`、`metallic`、`roughness` 都必填。`emissionColor`、`emissionStrength` 是可选的：表面自己发出的辐亮度 = `emissionColor` × `emissionStrength`，逐个分量乘，口径同 `world.color`（3.6）。`specularIorLevel`、`anisotropic`、`anisotropicRotation` 是可选的，含义同 Principled 着色器的同名输入（5.12）；各向异性要切线：`anisotropic` 不是 0 或节点图接了 `anisotropic` 时，节点图必须接 `tangent`，否则读入方报 `contract.unsupported-input`。另外三种闭包各用哪些参数：`待定：材质参数登记`；`emission` 闭包仍在这一项里，不因为有了这两个参数而定下来。
+`closure` 是 `surface` 时 `baseColor`、`metallic`、`roughness` 都必填。`emissionColor`、`emissionStrength` 是可选的：表面自己发出的辐亮度 = `emissionColor` × `emissionStrength`，逐个分量乘，口径同 `world.color`（3.6）。`specularIorLevel`、`anisotropic`、`anisotropicRotation`、`ior`、`transmissionWeight`、`thinWall`、`specularTint` 是可选的，含义同 Principled 着色器的同名输入（5.12）；各向异性要切线：`anisotropic` 不是 0 或节点图接了 `anisotropic` 时，节点图必须接 `tangent`，否则读入方报 `contract.unsupported-input`。`closure` 是 `glass` 或 `refraction` 时 `color`、`roughness`、`ior` 必填，`distribution` 可选（`glass` 取 `multi_ggx` 或 `ggx`，`refraction` 仅取 `ggx`）。其余三种闭包（`toon`、`emission`、`transparent`）各用哪些参数：`待定：材质参数登记`；`emission` 闭包仍在这一项里，不因为有了自发光参数而定下来。
 
 节点登记表。每个节点是一个对象，`node` 是节点名，其余字段见表，不得有别的字段。词汇照 Cycles 的节点：
 
@@ -482,8 +488,8 @@
 ### 5.12 节点图怎么求值
 
 - 每个节点的数学照 Cycles（Blender 5.2.3）的同名节点；每个着色点各算一遍。连线两头类型不同时照 Cycles 连线时插的转换：浮点到颜色或向量是三个分量都取它，颜色到浮点取亮度（Rec.709 的亮度系数），向量到浮点取三个分量的平均，颜色和向量互换不动。
-- 接到参数上的值照 Cycles 的原理化 BSDF 读输入时的夹取：`metallic`、`roughness`、`anisotropic` 夹到 `[0, 1]`，`baseColor` 不小于 0，`specularIorLevel` 不小于 0，`anisotropicRotation` 不夹；`normal` 单位化，长度为 0 时取原来的着色法线；`tangent` 原样交给闭包（Cycles 不单位化它，求值时与法线叉乘取正交基）。
-- `params` 与节点图里的 `specularIorLevel`、`anisotropic`、`anisotropicRotation`、`tangent` 照 Cycles（kernel/svm/closure.h 原理化分支）进金属与电介质高光：高光等级调电介质高光的 F0 与等效折射率；`anisotropic` 大于 0 时两个方向的粗糙度按 √(1 − 0.9 × anisotropic) 拉开，切线先绕法线转 `anisotropicRotation` 圈。
+- 接到参数上的值照 Cycles 的 BSDF 读输入时的夹取：`metallic`、`roughness`、`anisotropic`、`transmissionWeight` 夹到 `[0, 1]`，`baseColor`、`color`、`specularTint` 不小于 0，`specularIorLevel` 不小于 0，`ior` 下限 `1e-5`，`anisotropicRotation` 不夹；`normal` 单位化，长度为 0 时取原来的着色法线；`tangent` 原样交给闭包（Cycles 不单位化它，求值时与法线叉乘取正交基）。
+- `params` 与节点图里的 `specularIorLevel`、`anisotropic`、`anisotropicRotation`、`tangent` 照 Cycles（kernel/svm/closure.h 原理化分支）进金属与电介质高光：高光等级调电介质高光的 F0 与等效折射率；`anisotropic` 大于 0 时两个方向的粗糙度按 √(1 − 0.9 × anisotropic) 拉开，切线先绕法线转 `anisotropicRotation` 圈。`ior`、`transmissionWeight`、`thinWall`、`specularTint` 及独立 `glass`/`refraction` 闭包照 Cycles v5.2.3（`kernel/svm/closure.h`、`kernel/closure/bsdf_microfacet.h`）求值：实体玻璃与折射按 `SD_BACKFACING ? 1/ior : ior` 倒数，多重散射走四表能量补偿，薄壁透射走 OpenPBR 解析和与光滑透明阴影衰减。
 - 物体坐标是着色点在它所属实例的物体空间里的位置：用这一帧这个实例的矩阵的逆变换。
 - 凹凸要的屏幕空间偏导照 Cycles：用每个像素在着色点处的足迹宽度沿几何法线的两个切向量取。
 
@@ -493,7 +499,7 @@
 |---|---|---|
 | 每帧状态表的行和时间键的对应，`frames.count`，`reads[].frame`、`tables.frameInstances[].frame`、`normalProbes[].frame` | 第 k 行是 `{ frame: k, sub: 0 }` 的状态；`sub` 不是 0 的时刻怎么得到（在两行之间插值，还是另加行）不定 | 按倾向定，合作者不同意时再改 |
 | 功率换算之后两个帧源的亮度差 | 留空 | `待探针：同一盏矩形面光、同一个功率下核心帧源和 Cycles 的画面亮度比` |
-| `toon`、`emission`、`transparent` 三种闭包用哪些参数 | 参数登记表有 `baseColor`、`metallic`、`roughness`，加上可选的 `emissionColor`、`emissionStrength`、`specularIorLevel`、`anisotropic`、`anisotropicRotation`；这三种闭包现在写不全，`emission` 闭包的参数也还没定 | `待定：材质参数登记` |
+| `toon`、`emission`、`transparent` 三种闭包用哪些参数 | 参数登记表有 `surface`、`glass`、`refraction` 的全部参数；这三种闭包现在写不全，`emission` 闭包的参数也还没定 | `待定：材质参数登记` |
 | `frames.materials` 的列 | 字段留着，列的词汇空着，形状也不定 | `待定：材质逐帧表的列` |
 | `dynamic[].files` 的写法，动态网格用哪个材质、属于哪个实体，带 `dynamic` 的包 SP1 的文件集合怎么数 | 字段留着，写法空着 | `待定：动态网格的文件命名` |
 | 场景包清单的文件名 | 【起草者补】`pack.json` | 集成负责人确认 |
@@ -548,3 +554,4 @@
 | 2026-12-01 | 3.5 加可选字段 `graph` 与「节点图」一段，新加 5.12，第 6 节加「节点图的节点词汇」一行；结构定义加 `graph`，`graph` 与 `pattern` 同时出现由结构定义拒；加例子 `graph.json`。不变量、判定函数、格式标识没动，版本不升 | 实际工程的材质靠节点连出来，四个图案节点写不下；加可选字段不算破坏，没有 `graph` 的包读法不变 |
 | 2026-12-01 | 3.5「节点图」`type` 一行补一句：一个 Blender 节点按设置同步成不同的 Cycles 节点时写同步成的那种（Blender 的 Mix 按数据类型写三种）。只是写法的说明，结构定义、不变量、格式标识没动 | 新版 Mix 节点一个 Blender 节点对应三种 Cycles 节点，名字照哪个要写明 |
 | 2026-12-02 | 3.5 参数登记表加可选的 `specularIorLevel`、`anisotropic`、`anisotropicRotation` 与表后一句（各向异性要节点图接 `tangent`）；「节点图」的 `outputs` 加 `tangent`；5.12 写明这几项的夹取与进闭包的方式；第 6 节「三种闭包用哪些参数」一行跟着改；结构定义 `params` 加这三个键、`graph.outputs` 加这三个键与 `tangent`。不变量、判定函数、格式标识没动，版本不升 | 实际工程的材质改了高光等级、开了各向异性；照契约写法约定第 6 节，加可选字段不算破坏，当天生效。不写这几项的包读法不变 |
+| 2026-12-02 | 3.5 `closure` 枚举加 `glass`、`refraction`；参数登记表加 `ior`、`transmissionWeight`、`thinWall`、`specularTint`、`color`、`distribution`；`graph.outputs` 加 `ior`、`transmissionWeight`、`specularTint`、`color`；5.12 写明透射、薄壁与独立玻璃/折射闭包的夹取与求值口径；结构定义同步扩展。不变量、判定函数、格式标识没动，版本不升 | 补齐 Cycles Principled 透射/薄壁/IOR 与独立 Glass/Refraction BSDF；照契约写法约定第 6 节，加可选字段与新枚举值不算破坏，旧场景包读法不变 |

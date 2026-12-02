@@ -156,6 +156,17 @@ fn surface_ray_P(P: vec3<f32>, Ng: vec3<f32>, D: vec3<f32>, prim: u32, inst: u32
     return integrate_surface_ray_offset(P, Ng, lp, ld, tri_verts[prim * 3u].xyz, tri_verts[prim * 3u + 1u].xyz, tri_verts[prim * 3u + 2u].xyz);
 }
 
+// 北冥：N2a 透明穿透（光滑薄壁玻璃）后的光线推进，仅更新起点、方向、图元跳过与光线锥宽，不动 MIS 与弹射历史
+@if(n2_closures) fn ray_advance_transparent(r: ptr<function, Ray>, sd: ptr<function, ShadingPoint>, l: vec3<f32>, width: f32) {
+    (*r).cone_w = width;
+    (*r).P = surface_ray_P((*sd).P, (*sd).Ng, l, (*sd).prim, (*sd).inst);
+    (*r).D = l;
+    let on_tri = !(has(F_PROC) && ((*sd).prim & PROC_BIT) != 0u);
+    (*r).self_object = select(OBJECT_NONE, (*sd).object, on_tri);
+    (*r).self_prim = select(OBJECT_NONE, (*sd).prim, on_tri);
+    (*r).self_inst = select(NO_INST, (*sd).inst, on_tri);
+}
+
 // 弹射之后更新路径状态。照 Cycles 的 path_state_next：下一段光线的可见类、随机维度的偏移，表面散射的分类计数与各类上限。
 // 总弹射上限照旧是主循环的 `depth == P.counts.z`；其余路径标志位归移植闭包的人照 Cycles 补；PATH_RAY_MIS_SKIP 还按上游的
 // 规矩在主循环里设（上游的「镜面弹射」与 Cycles 的「奇异的一瓣」不是同一个判法）。`label`：这次采样的标签（LABEL_*）。
@@ -393,6 +404,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 state.mis_ray_object = OBJECT_NONE;
                 state.mis_origin_P = x;
                 path_state_next(LABEL_VOLUME_SCATTER);
+                @if(n2_closures) state.flag &= ~PATH_RAY_TRANSPARENT;
                 state.legacy.bm_surf = false;
                 state.flag &= ~PATH_RAY_MIS_SKIP;
                 state.legacy.behind_glass = false;
@@ -428,7 +440,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // （遮挡距离 hit.t 是从挪开的起点 ray.P 量的，灯距从着色点本身 mis_origin_P 量。光源采样一侧的阴影射线从挪开的
             // 起点打到灯上那一点为止；这里换成同一条判法：遮挡物离着色点本身的距离是 hit.t 加上两个起点之差在方向上的分量。
             // 直接拿 hit.t 比的话，灯紧贴背后的面时这一侧会把灯判成被挡住，两侧权重加不到 1。逐盏写进颜色与灯组，见 bm_rect_hits）
-            bm_rect_hits(state.mis_origin_P, ray.D, select(hit.t + dot(ray.P - state.mis_origin_P, ray.D), INF, hit.tri == 0xffffffffu), state.mis_ray_pdf);
+            @if(!n2_closures) bm_rect_hits(state.mis_origin_P, ray.D, select(hit.t + dot(ray.P - state.mis_origin_P, ray.D), INF, hit.tri == 0xffffffffu), state.mis_ray_pdf);
+            @if(n2_closures) {
+                let d_orig = dot(ray.P - state.mis_origin_P, ray.D);
+                let t_min_r = select(0.0, max(d_orig, 0.0), (state.flag & PATH_RAY_TRANSPARENT) != 0u);
+                bm_rect_hits_range(state.mis_origin_P, ray.D, t_min_r, select(hit.t + d_orig, INF, hit.tri == 0xffffffffu), state.mis_ray_pdf);
+            }
         }
         if (hit.tri == 0xffffffffu) {
             // 北冥：背景对相机不可见（P.integrator.background_transparent）时，相机射线什么都没打到的样本不透明度与颜色都记 0
@@ -465,18 +482,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (has(F_LISTS)) { lt_list_start(sd.P + mv.xyz); }
             // （降噪用的反照率：只发光的面取归一化的发光色，别的照 Cycles 取漫反射类闭包的反照率之和（closure.wgsl 的
             // surface_shader_denoising_albedo）；法线照 Cycles 取各闭包法线按反照率的加权平均（surface_shader_denoising_normal）。）
-            albedo = select(surface_shader_denoising_albedo(sd), sd.emission / max(max(sd.emission.r, max(sd.emission.g, sd.emission.b)), 1e-6), sd.num_closure == 0u);
-            normal = surface_shader_denoising_normal(sd, inputs.N);
+            @if(!n2_closures) albedo = select(surface_shader_denoising_albedo(sd), sd.emission / max(max(sd.emission.r, max(sd.emission.g, sd.emission.b)), 1e-6), sd.num_closure == 0u);
+            @if(n2_closures) albedo = select(surface_shader_denoising_albedo_p(&sd), sd.emission / max(max(sd.emission.r, max(sd.emission.g, sd.emission.b)), 1e-6), sd.num_closure == 0u);
+            @if(!n2_closures) normal = surface_shader_denoising_normal(sd, inputs.N);
+            @if(n2_closures) normal = surface_shader_denoising_normal_p(&sd, inputs.N);
             // 北冥：光路通道的三类表面颜色（Cycles 的 surface_shader_diffuse、_glossy、_transmission 乘通量）
-            @if(light_passes) film_lp_colors(state.throughput * surface_shader_diffuse(sd), state.throughput * surface_shader_glossy(sd), state.throughput * surface_shader_transmission(sd));
+            @if(light_passes && !n2_closures) film_lp_colors(state.throughput * surface_shader_diffuse(sd), state.throughput * surface_shader_glossy(sd), state.throughput * surface_shader_transmission(sd));
+            @if(light_passes && n2_closures) film_lp_colors(state.throughput * surface_shader_diffuse_p(&sd), state.throughput * surface_shader_glossy_p(&sd), state.throughput * surface_shader_transmission_p(&sd));
         }
         // Emission (one-sided for rect light cards)
-        let le = surface_shader_emission(sd);
+        @if(!n2_closures) let le = surface_shader_emission(sd);
+        @if(n2_closures) let le = surface_shader_emission_p(&sd);
         if (any(le > vec3<f32>(0.0))) {
             var wgt = 1.0;
             // Behind glass an emitter counts in full: shadow rays toward emitters stop at glass (emitter_tr).
             if (depth > 0u && (state.flag & PATH_RAY_MIS_SKIP) == 0u && !state.legacy.behind_glass) {
-                wgt = emit_mis(hit, ray.D, state.mis_ray_pdf);
+                @if(!n2_closures) wgt = emit_mis(hit, ray.D, state.mis_ray_pdf);
+                @if(n2_closures) {
+                    var h_mis = hit;
+                    if ((state.flag & PATH_RAY_TRANSPARENT) != 0u) {
+                        h_mis.t = hit.t + max(dot(ray.P - state.mis_origin_P, ray.D), 0.0);
+                    }
+                    wgt = emit_mis(h_mis, ray.D, state.mis_ray_pdf);
+                }
             }
             var c = state.throughput * le * wgt;
             if (depth > 1u && !state.legacy.straight) {
@@ -492,13 +520,44 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (sd.num_closure == 0u) { break; }
         // 某一类散射数到了上限（path_state_next）：照 Cycles 这个顶点闭包不参与（surface_shader.h:1262-1266 的 max_closures 取 0；
         // 这里闭包已经建了，不用）、不做直接光，只收上面已经加的、射线路上打到的灯，在所有编译开关的变体里都一样
-        if ((state.flag & PATH_RAY_TERMINATE_AFTER_TRANSPARENT) != 0u) { break; }
-        @if(!last_direct && !last_sun) if (depth == P.counts.z) { break; }
+        if ((state.flag & PATH_RAY_TERMINATE_AFTER_TRANSPARENT) != 0u) {
+            @if(n2_closures) {
+                let tr = surface_shader_transparency_p(&sd);
+                let max_tr = select(P.integrator.transparent_max_bounce, 8u, P.integrator.transparent_max_bounce == 0u);
+                if (any(tr > vec3<f32>(0.0)) && state.transparent_bounce < max_tr) {
+                    state.throughput *= tr;
+                    state.transparent_bounce += 1u;
+                    state.flag |= PATH_RAY_TRANSPARENT;
+                    state.rng_offset += PRNG_BOUNCE_NUM;
+                    ray_advance_transparent(&ray, &sd, ray.D, width);
+                    depth -= 1u;
+                    continue;
+                }
+            }
+            break;
+        }
+        @if(!last_direct && !last_sun) if (depth == P.counts.z) {
+            @if(n2_closures) {
+                let tr = surface_shader_transparency_p(&sd);
+                let max_tr = select(P.integrator.transparent_max_bounce, 8u, P.integrator.transparent_max_bounce == 0u);
+                if (any(tr > vec3<f32>(0.0)) && state.transparent_bounce < max_tr) {
+                    state.throughput *= tr;
+                    state.transparent_bounce += 1u;
+                    state.flag |= PATH_RAY_TRANSPARENT;
+                    state.rng_offset += PRNG_BOUNCE_NUM;
+                    ray_advance_transparent(&ray, &sd, ray.D, width);
+                    depth -= 1u;
+                    continue;
+                }
+            }
+            break;
+        }
         @if(last_sun && !last_direct) if (depth == P.counts.z) {
             // gpu.rs `KernelSwitches::last_sun`: the last vertex's light from the directional lights alone.
             if (depth > 0u) {
                 surface_shader_prepare_closures(&sd);
-                var dz = state.throughput * sun_light(sd);
+                @if(!n2_closures) var dz = state.throughput * sun_light(sd);
+                @if(n2_closures) var dz = state.throughput * sun_light_p(&sd);
                 let lum = luminance(dz);
                 if (lum > clamp_v && !state.legacy.straight) { dz *= clamp_v / lum; }
                 @if(sample_clamp) dz = film_clamp_contribution(dz, i32(depth));
@@ -511,7 +570,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // gpu.rs `KernelSwitches::last_direct`: the last vertex's direct light.
             if (depth > 0u) {
                 surface_shader_prepare_closures(&sd);
-                var dz = state.throughput * direct_light(sd);
+                @if(!n2_closures) var dz = state.throughput * direct_light(sd);
+                @if(n2_closures) var dz = state.throughput * direct_light_p(&sd);
                 let lum = luminance(dz);
                 if (lum > clamp_v && !state.legacy.straight) { dz *= clamp_v / lum; }
                 @if(sample_clamp) dz = film_clamp_contribution(dz, i32(depth));
@@ -521,7 +581,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             break;
         }
         surface_shader_prepare_closures(&sd);
-        var dl = state.throughput * direct_light(sd);
+        @if(!n2_closures) var dl = state.throughput * direct_light(sd);
+        @if(n2_closures) var dl = state.throughput * direct_light_p(&sd);
         // 北冥：光路通道：夹取之前的值，按它求光泽的份额（夹取是整个值乘一个数，份额不变）
         @if(light_passes) let dl_raw = dl;
         if (depth > 0u && !state.legacy.straight) {
@@ -538,12 +599,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // 北冥：选一个闭包，在它上面采样方向。三个随机数照 Cycles 编号（PRNG_SURFACE_BSDF）：前两个定方向，第三个选闭包
         // 并复用。上游顶替自己从上游的随机数里取（rng_legacy(D_BSDF)），不用这三个。
         let rand_bsdf = path_rng_3D(PRNG_SURFACE_BSDF);
-        let pick = surface_shader_bsdf_bssrdf_pick(sd, rand_bsdf);
-        let bs = surface_shader_bsdf_sample_closure(sd, pick.closure, pick.rand);
+        @if(!n2_closures) let pick = surface_shader_bsdf_bssrdf_pick(sd, rand_bsdf);
+        @if(n2_closures) let pick = surface_shader_bsdf_bssrdf_pick_p(&sd, rand_bsdf);
+        @if(!n2_closures) let bs = surface_shader_bsdf_sample_closure(sd, pick.closure, pick.rand);
+        @if(n2_closures) let bs = surface_shader_bsdf_sample_closure_p(&sd, pick.closure, pick.rand);
         let l = bs.wo;
         // （穿过光滑玻璃：上游顶替的奇异的透射一瓣。没有概率密度，不做多重重要性采样，后面的东西算全份。移植的闭包的奇异
-        // 一瓣（粗糙度 0 的镜面反射）不算在这里：它照 Cycles 带着乘了 1e6 的概率密度走下面普通的一支，并置 PATH_RAY_MIS_SKIP。）
-        let through = (bs.label & (LABEL_SINGULAR | LABEL_TRANSMIT)) == (LABEL_SINGULAR | LABEL_TRANSMIT);
+        // 一瓣（粗糙度 0 的镜面反射或 Cycles 玻璃奇异透射）不算在这里：它照 Cycles 带着乘了 1e6 的概率密度走下面普通的一支，并置 PATH_RAY_MIS_SKIP。）
+        @if(!n2_closures) let through = (bs.label & (LABEL_SINGULAR | LABEL_TRANSMIT)) == (LABEL_SINGULAR | LABEL_TRANSMIT);
+        @if(n2_closures) let through = (sd.closure[0].kind == CLOSURE_LEGACY) && ((bs.label & (LABEL_SINGULAR | LABEL_TRANSMIT)) == (LABEL_SINGULAR | LABEL_TRANSMIT));
         // （采到的是光泽或奇异的一瓣，不是漫反射：上游的 state.legacy.sampled_spec || state.legacy.sampled_trans。）
         let glossy = (bs.label & (LABEL_GLOSSY | LABEL_SINGULAR)) != 0;
         let pdf = bs.pdf;
@@ -559,7 +623,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // 分开的求值：透射的一瓣（标签带 LABEL_TRANSMIT）全算透射，别的照上游的高光份额 split_frac 分光泽，其余算漫反射
         @if(light_passes) if (depth == 0u) {
             if (sd.closure[0].kind != CLOSURE_LEGACY) {
-                film_lp_scatter(LIGHT_PATH_SURFACE, film_lp_share(bs.eval.diffuse, bs.eval.sum), film_lp_share(bs.eval.glossy, bs.eval.sum));
+                @if(!n2_closures) film_lp_scatter(LIGHT_PATH_SURFACE, film_lp_share(bs.eval.diffuse, bs.eval.sum), film_lp_share(bs.eval.glossy, bs.eval.sum));
+                @if(n2_closures) {
+                    let nz = bs.eval.sum != vec3<f32>(0.0);
+                    let dw_s = select(film_lp_share(bs.eval.diffuse, bs.eval.sum), vec3<f32>(1.0), (bs.eval.diffuse == bs.eval.sum) & nz);
+                    let gw_s = select(film_lp_share(bs.eval.glossy, bs.eval.sum), vec3<f32>(1.0) - dw_s, (bs.eval.diffuse + bs.eval.glossy == bs.eval.sum) & nz);
+                    film_lp_scatter(LIGHT_PATH_SURFACE, dw_s, gw_s);
+                }
             } else if ((bs.label & LABEL_TRANSMIT) != 0) {
                 film_lp_scatter(LIGHT_PATH_SURFACE, vec3<f32>(0.0), vec3<f32>(0.0));
             } else {
@@ -567,6 +637,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         state.throughput *= wgt;
+        @if(n2_closures) if ((bs.label & LABEL_TRANSPARENT) != 0) {
+            let max_tr = select(P.integrator.transparent_max_bounce, 8u, P.integrator.transparent_max_bounce == 0u);
+            if (state.transparent_bounce >= max_tr) { break; }
+            state.transparent_bounce += 1u;
+            state.flag |= PATH_RAY_TRANSPARENT;
+            state.rng_offset += PRNG_BOUNCE_NUM;
+            ray_advance_transparent(&ray, &sd, l, width);
+            depth -= 1u;
+            continue;
+        }
         if (through && dot(l, sd.Ng) < 0.0) {
             state.legacy.behind_glass = true;
             state.legacy.bent = !state.legacy.bent;
@@ -593,6 +673,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         state.legacy.straight = state.legacy.straight && through;
         state.mis_ray_object = sd.object;
         path_state_next(bs.label);
+        @if(n2_closures) state.flag &= ~PATH_RAY_TRANSPARENT;
         state.legacy.bm_surf = !through;
         ray.cone_w = width;
         ray.cone_a += 2.0 * bs.sampled_roughness.x * bs.sampled_roughness.x;

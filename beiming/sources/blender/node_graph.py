@@ -12,9 +12,13 @@ CAPS_PATH = Path(__file__).resolve().parent.parent / 'core' / 'node-caps.json'
 
 # Principled 的输入 → 契约里节点图能接的参数
 PRINCIPLED = {'Base Color': 'baseColor', 'Metallic': 'metallic', 'Roughness': 'roughness', 'Normal': 'normal',
+              'IOR': 'ior', 'Transmission Weight': 'transmissionWeight', 'Specular Tint': 'specularTint',
               'Specular IOR Level': 'specularIorLevel', 'Anisotropic': 'anisotropic',
               'Anisotropic Rotation': 'anisotropicRotation', 'Tangent': 'tangent',
               'Emission Color': 'emissionColor', 'Emission Strength': 'emissionStrength'}
+# 独立 Glass / Refraction BSDF 的输入 → 契约里节点图能接的参数
+GLASS = {'Color': 'color', 'Roughness': 'roughness', 'IOR': 'ior', 'Normal': 'normal'}
+REFRACTION = {'Color': 'color', 'Roughness': 'roughness', 'IOR': 'ior', 'Normal': 'normal'}
 # Cycles PrincipledBsdfNode::has_nonzero_weight（scene/shader_nodes.cpp:2798、kernel/svm/types.h:576 CLOSURE_WEIGHT_CUTOFF）：
 # 各向异性常数 >= float32(1e-5) 或接了线才起作用；严格小于它时 Cycles 断开 Anisotropic、Anisotropic Rotation、Tangent
 ANISOTROPIC_CUTOFF = struct.unpack('<f', struct.pack('<f', 1e-5))[0]
@@ -147,9 +151,10 @@ def mesh_texture_space(location, size):
     return out_scale, out_neg_loc
 
 
-def build_graph(material, shader, caps, scales=(1.0,), texspaces=(((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),)):
-    """返回 (graph, params, uses_object)：graph 是 {nodes, outputs}，Principled 上没有接到节点的输入时是 None；
-    params 是接了线却折叠成常数的参数，以及非默认的高光等级、起作用的各向异性与非零旋转；uses_object 表示图里用了物体坐标。
+def build_graph(material, shader, caps, scales=(1.0,), texspaces=(((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),), closure='surface'):
+    """返回 (graph, params, uses_object)：graph 是 {nodes, outputs}，没有接到节点的输入时是 None；
+    params 是接了线却折叠成常数的参数，以及 surface 上非默认的高光等级、起作用的各向异性与非零旋转、非默认 IOR/透射/高光染色；
+    uses_object 表示图里用了物体坐标。closure 支持 'surface'、'glass'、'refraction'。
     scales 是用这个材质的网格预乘进顶点的缩放（导出器把实例矩阵缩放的立方根乘进顶点），物体坐标要把它除回去；
     texspaces 是用这个材质的网格的纹理空间 ((location, size), ...) 或不支持原因字符串，切线节点算生成坐标要用。
     超出能力表或规模上限、或写出的图会和 Cycles 渲得不一样时抛 GraphError。
@@ -430,6 +435,38 @@ def build_graph(material, shader, caps, scales=(1.0,), texspaces=(((0.0, 0.0, 0.
 
     graph_outputs, params = {}, {}
     enabled_sockets = {s.identifier: s for s in shader.inputs if getattr(s, 'enabled', True)}
+
+    if closure in ('glass', 'refraction'):
+        sock_map = GLASS if closure == 'glass' else REFRACTION
+        label_prefix = 'Glass' if closure == 'glass' else 'Refraction'
+        for socket in shader.inputs:
+            if not getattr(socket, 'enabled', True):
+                continue
+            ident = socket.identifier
+            if not socket.is_linked:
+                continue
+            key = sock_map.get(ident)
+            if key is None:
+                fail('unsupported', f'{label_prefix} BSDF 的 {ident} 接了线，核心不支持')
+            got = source(socket, (), keep=True)
+            if got is DANGLING:
+                continue
+            got = at(got, caps['outputs'][key]['type'])
+            if key != 'normal':
+                refuse_core(got)
+                if got[0] == 'link':
+                    graph_outputs[key] = got[1]
+                else:
+                    params[key] = got[1]
+            else:
+                graph_outputs[key] = to_core(got, ('normal',), f'{label_prefix} Normal')
+        if not graph_outputs:
+            return None, params, False
+        depth = longest_chain(nodes)
+        if depth > limits['depth']:
+            fail('unsupported', f'连线链超过 {limits["depth"]} 个节点（含导出器补的节点）')
+        return {'nodes': nodes, 'outputs': graph_outputs}, params, state['object']
+
     # 各向异性是否起作用：Cycles PrincipledBsdfNode::has_nonzero_weight（scene/shader_nodes.cpp:2798）
     aniso_sock = enabled_sockets.get('Anisotropic')
     aniso_active, aniso_source = False, None
@@ -469,6 +506,25 @@ def build_graph(material, shader, caps, scales=(1.0,), texspaces=(((0.0, 0.0, 0.
             if val != default:
                 params[key] = val
 
+    def resolve_optional_rgb(socket, key, default):
+        if socket.is_linked:
+            got = source(socket, (), keep=True)
+            if got is DANGLING:
+                val = _constant(socket)[:3]
+                if val != default:
+                    params[key] = val
+                return
+            got = at(got, caps['outputs'][key]['type'])
+            refuse_core(got)
+            if got[0] == 'link':
+                graph_outputs[key] = got[1]
+            elif got[1][:3] != default:
+                params[key] = got[1][:3]
+        else:
+            val = _constant(socket)[:3]
+            if val != default:
+                params[key] = val
+
     def default_tangent():
         # Cycles 5.2.3 scene/shader_graph.cpp:934 + kernel/geom/primitive.h:150：未接线时接生成坐标绕 Z 的径向切线
         return synth(('default-tangent',),
@@ -499,6 +555,17 @@ def build_graph(material, shader, caps, scales=(1.0,), texspaces=(((0.0, 0.0, 0.
             continue
         if ident == 'Specular IOR Level':
             resolve_optional_float(socket, 'specularIorLevel', 0.5)
+            continue
+        if ident == 'IOR':
+            resolve_optional_float(socket, 'ior', 1.5)
+            continue
+        if ident == 'Transmission Weight':
+            resolve_optional_float(socket, 'transmissionWeight', 0.0)
+            continue
+        if ident == 'Specular Tint':
+            resolve_optional_rgb(socket, 'specularTint', [1.0, 1.0, 1.0])
+            continue
+        if ident == 'Thin Wall':
             continue
         if not socket.is_linked:
             continue

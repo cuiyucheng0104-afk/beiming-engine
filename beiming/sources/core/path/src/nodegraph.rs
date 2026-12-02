@@ -224,6 +224,10 @@ fn assign(output: &str, expr: &str) -> String {
         "anisotropic" => format!("o.anisotropic = min(max({expr}, 0.0), 1.0);"),
         "anisotropicRotation" => format!("o.anisotropic_rotation = {expr};"),
         "tangent" => format!("o.T = {expr};"),
+        "ior" => format!("o.ior = max({expr}, 1e-5);"),
+        "transmissionWeight" => format!("o.transmission_weight = min(max({expr}, 0.0), 1.0);"),
+        "specularTint" => format!("o.specular_tint = max({expr}, vec3f(0.0));"),
+        "color" => format!("o.base_color = max({expr}, vec3f(0.0));"),
         other => panic!("能力表里登记为支持的输出 {other} 没有写法"),
     }
 }
@@ -1127,5 +1131,36 @@ o.T = v5;
         assert_eq!(edit(&|g| g["nodes"][2]["axis"] = json!("w")).0, BAD_VALUE);
         assert_eq!(edit(&|g| g["nodes"][2]["inputs"]["generated"] = json!(0.5)).0, BAD_VALUE);
         assert_eq!(edit(&|g| { g["nodes"][2]["inputs"].as_object_mut().unwrap().remove("generated"); }).0, BAD_VALUE);
+    }
+
+    #[test]
+    fn n2a_transmission_ior_tint_and_color_outputs_compile() {
+        let g = json!({
+            "nodes": [
+                { "id": "m_ior", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 1.3, "b": 0.2, "c": 0.0 } },
+                { "id": "m_tr", "type": "math", "operation": "add", "clamp": false, "inputs": { "a": 0.6, "b": 0.2, "c": 0.0 } },
+                { "id": "c_tint", "type": "mix", "blend": "mix", "clamp": false, "inputs": { "fac": 0.5, "color1": [0.8, 0.9, 1.0], "color2": [1.0, 1.0, 1.0] } },
+                { "id": "c_col", "type": "mix", "blend": "mix", "clamp": false, "inputs": { "fac": 0.25, "color1": [0.9, 0.95, 1.0], "color2": [0.5, 0.8, 0.9] } }
+            ],
+            "outputs": {
+                "ior": { "node": "m_ior", "output": "value" },
+                "transmissionWeight": { "node": "m_tr", "output": "value" },
+                "specularTint": { "node": "c_tint", "output": "color" },
+                "color": { "node": "c_col", "output": "color" }
+            }
+        });
+        let got = build(&g).unwrap();
+        assert!(got.contains("o.base_color = max(v0, vec3f(0.0));\n"), "{got}");
+        assert!(got.contains("o.ior = max(v1, 1e-5);\n"), "{got}");
+        assert!(got.contains("o.specular_tint = max(v2, vec3f(0.0));\n"), "{got}");
+        assert!(got.contains("o.transmission_weight = min(max(v3, 0.0), 1.0);\n"), "{got}");
+        // mix_closure / glass_bsdf / refraction_bsdf 置于节点图内部时报 UNSUPPORTED
+        for bad in ["mix_closure", "glass_bsdf", "refraction_bsdf"] {
+            let (code, msg) = code_of(json!({
+                "nodes": [{ "id": "bad", "type": bad, "inputs": {} }],
+                "outputs": { "ior": { "node": "bad", "output": "value" } }
+            }));
+            assert_eq!(code, UNSUPPORTED, "{bad}: {msg}");
+        }
     }
 }

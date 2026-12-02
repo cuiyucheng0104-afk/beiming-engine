@@ -1070,3 +1070,499 @@ fn bsdf_microfacet_ggx_sample_generalized_schlick_aniso(N: vec3f, T: vec3f, Ng: 
   r.eval *= energy_scale;
   return r;
 }
+
+// ------------------------------------------------------------------------------------------------
+// 下面是透射 / 玻璃 / 折射 / 薄壁玻璃（OpenPBR thin glass）闭包要的函数，照 Cycles（Blender v5.2.3）
+// kernel/closure/bsdf_util.h 与 kernel/closure/bsdf_microfacet.h 逐行移植（无薄膜、各向同性）。
+// 玻璃的四张能量补偿表在存储缓冲里：偏移 table_ggx_glass_E()、table_ggx_glass_Eavg()、
+// table_ggx_glass_inv_E()、table_ggx_glass_inv_Eavg() 由引入的着色器给（内核在 path/shaders/pathtrace.wgsl，
+// 比对外壳在 fncheck/gpu.mjs）。
+
+// kernel/closure/bsdf_util.h:103-109: refract_angle
+fn refract_angle(incident: vec3f, normal: vec3f, cos_theta_t: f32, inv_eta: f32) -> vec3f {
+  return (inv_eta * dot(normal, incident) + cos_theta_t) * normal - inv_eta * incident;
+}
+
+// 电介质非偏振菲涅耳的返回：反射率 F 与折射角余弦 cos_theta_t（相对法线，折射时为负；全反射时 F = 1、cos_theta_t = 0）
+struct FresnelDielectricCosT {
+  F: f32,
+  cos_theta_t: f32,
+}
+
+// kernel/closure/bsdf_util.h:47-99: fresnel_dielectric（同时返回 r_cos_theta_t）
+fn fresnel_dielectric_ccl_cos_t(cos_theta_i_in: f32, eta: f32) -> FresnelDielectricCosT {
+  let eta_cos_theta_t_sq = sqr(eta) - (1.0 - sqr(cos_theta_i_in));
+  if (eta_cos_theta_t_sq <= 0.0) {
+    return FresnelDielectricCosT(1.0, 0.0);
+  }
+
+  let cos_theta_i = abs(cos_theta_i_in);
+  let cos_theta_t = -safe_sqrtf(eta_cos_theta_t_sq) / eta;
+
+  let r_s = (cos_theta_i + eta * cos_theta_t) / (cos_theta_i - eta * cos_theta_t);
+  let r_p = (cos_theta_t + eta * cos_theta_i) / (eta * cos_theta_i - cos_theta_t);
+
+  return FresnelDielectricCosT((sqr(r_s) + sqr(r_p)) * 0.5, cos_theta_t);
+}
+
+// 广义 Schlick 菲涅耳（带折射角余弦 cos_theta_t）：反射率、透射率、cos_theta_t
+struct GeneralizedSchlickFresnelCosT {
+  reflectance: vec3f,
+  transmittance: vec3f,
+  cos_theta_t: f32,
+}
+
+// kernel/closure/bsdf_microfacet.h:264-329: generalized_schlick_fresnel（无薄膜，同时返回 r_cos_theta_t）
+fn generalized_schlick_fresnel_cos_t(ior: f32, cos_theta_i: f32, f0: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f) -> GeneralizedSchlickFresnelCosT {
+  var F: vec3f;
+  var cos_theta_t: f32 = 0.0;
+  if (exponent < 0.0) {
+    let fr = fresnel_dielectric_ccl_cos_t(cos_theta_i, ior);
+    cos_theta_t = fr.cos_theta_t;
+    let F0_real = F0_from_ior(ior);
+    let s = saturate(inverse_lerp(F0_real, 1.0, fr.F));
+    F = f0 + s * (f90 - f0);
+  } else {
+    let cos_theta_t_sq = 1.0 - (1.0 - sqr(cos_theta_i)) / sqr(ior);
+    if (cos_theta_t_sq <= 0.0) {
+      return GeneralizedSchlickFresnelCosT(reflection_tint, vec3f(0.0), 0.0);
+    }
+    cos_theta_t = sqrt(cos_theta_t_sq);
+    let fresnel_angle = select(cos_theta_i, cos_theta_t, ior < 1.0);
+    let s = pow(1.0 - fresnel_angle, exponent);
+    F = f0 + s * (f90 - f0);
+  }
+  return GeneralizedSchlickFresnelCosT(F * reflection_tint, (vec3f(1.0) - F) * transmission_tint, cos_theta_t);
+}
+
+// kernel/closure/bsdf_microfacet.h:432-485: microfacet_ggx_preserve_energy，GGX 玻璃（CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID）那一支
+fn microfacet_ggx_preserve_energy_glass(N: vec3f, wi: vec3f, alpha: f32, ior_in: f32, Fss: vec3f) -> EnergyPreservation {
+  let mu = dot(wi, N);
+  let rough = sqrt(sqrt(alpha * alpha));
+
+  var ofs = table_ggx_glass_E();
+  var avg_ofs = table_ggx_glass_Eavg();
+  var ior = ior_in;
+  if (ior < 1.0) {
+    ior = 1.0 / ior;
+    ofs = table_ggx_glass_inv_E();
+    avg_ofs = table_ggx_glass_inv_Eavg();
+  }
+  let z = sqrt(abs((ior - 1.0) / (ior + 1.0)));
+  let E = lookup_table_read_3D(rough, mu, z, ofs, 16, 16, 16);
+  let E_avg = lookup_table_read_2D_buf(rough, z, avg_ofs, 16, 16);
+
+  let missing_factor = ((1.0 - E) / E);
+  let energy_scale = 1.0 + missing_factor;
+
+  var darkening = vec3f(1.0);
+  if (!all(Fss == vec3f(1.0))) {
+    let Fms = Fss * E_avg / (vec3f(1.0) - Fss * (1.0 - E_avg));
+    darkening = (vec3f(1.0) + Fms * missing_factor) / energy_scale;
+  }
+  return EnergyPreservation(energy_scale, darkening);
+}
+
+// kernel/closure/bsdf_microfacet.h:963-1000: bsdf_microfacet_setup_fresnel_generalized_schlick，玻璃（CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID）版
+fn bsdf_microfacet_setup_fresnel_generalized_schlick_glass(N: vec3f, wi: vec3f, alpha: f32, ior: f32, f0_in: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f, preserve_energy: bool) -> GeneralizedSchlickSetup {
+  let f0 = saturate(f0_in);
+  var r = GeneralizedSchlickSetup(f0, 1.0, vec3f(1.0));
+  if (preserve_energy) {
+    var Fss = vec3f(1.0);
+    if (all(transmission_tint == vec3f(0.0))) {
+      var s: f32;
+      if (exponent < 0.0) {
+        let F0 = F0_from_ior(ior);
+        let Fss_real = fresnel_dielectric_Fss(ior);
+        s = saturate(inverse_lerp(F0, 1.0, Fss_real));
+      } else {
+        s = 2.0 / ((exponent + 3.0) * exponent + 2.0);
+      }
+      Fss = reflection_tint * (f0 + s * (f90 - f0));
+    } else {
+      Fss = transmission_tint;
+    }
+    let e = microfacet_ggx_preserve_energy_glass(N, wi, alpha, ior, Fss);
+    r.energy_scale = e.energy_scale;
+    r.weight = e.darkening;
+  }
+  return r;
+}
+
+// kernel/closure/bsdf_microfacet.h:1025-1036: bsdf_microfacet_setup_fresnel_constant（薄壁玻璃反射叶与透射叶用）
+fn bsdf_microfacet_setup_fresnel_constant(N: vec3f, wi: vec3f, alpha: f32, color: vec3f) -> EnergyPreservation {
+  return microfacet_ggx_preserve_energy(N, wi, alpha, color);
+}
+
+// kernel/closure/bsdf_microfacet.h:585-594: bsdf_microfacet_estimate_albedo，纯折射（CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID，FRESNEL_NONE）
+fn bsdf_microfacet_estimate_albedo_refraction(N: vec3f, wi: vec3f, ior: f32, eval_transmission: bool) -> vec3f {
+  if (!eval_transmission) {
+    return vec3f(0.0);
+  }
+  let cos_NI = dot(wi, N);
+  if (fresnel_dielectric_ccl(cos_NI, ior) == 1.0) {
+    return vec3f(0.0);
+  }
+  return vec3f(1.0);
+}
+
+// kernel/closure/bsdf_microfacet.h:687-776: bsdf_microfacet_eval<GGX>，玻璃（反射 + 折射、广义 Schlick、各向同性）
+fn bsdf_microfacet_eval_ggx_glass(N: vec3f, wi: vec3f, wo: vec3f, alpha: f32, ior: f32, f0: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f) -> MicrofacetEval {
+  let zero = MicrofacetEval(vec3f(0.0), 0.0);
+  let cos_NI = dot(N, wi);
+  let cos_NO = dot(N, wo);
+
+  let is_transmission = (cos_NO < 0.0);
+
+  if ((cos_NI <= 0.0) || roughness_is_almost_specular(alpha, alpha)) {
+    return zero;
+  }
+
+  var H = select(wi + wo, -(ior * wo + wi), is_transmission);
+  let inv_len_H = inverse_len(H);
+  H *= inv_len_H;
+
+  let cos_HI = dot(H, wi);
+  let fr = generalized_schlick_fresnel(ior, cos_HI, f0, f90, exponent, reflection_tint, transmission_tint);
+  let reflectance = fr.reflectance;
+  let transmittance = fr.transmittance;
+
+  if (all(reflectance == vec3f(0.0)) && all(transmittance == vec3f(0.0))) {
+    return zero;
+  }
+
+  let cos_NH = dot(N, H);
+  let alpha2 = alpha * alpha;
+  let D = bsdf_D_ggx(alpha2, cos_NH);
+  let lambdaI = bsdf_lambda_ggx(alpha2, cos_NI);
+  let lambdaO = bsdf_lambda_ggx(alpha2, cos_NO);
+
+  let common_ = D / cos_NI * select(0.25, sqr(ior * inv_len_H) * abs(cos_HI * dot(H, wo)), is_transmission);
+
+  let pdf_reflect = average(reflectance) / average(reflectance + transmittance);
+  let lobe_pdf = select(pdf_reflect, 1.0 - pdf_reflect, is_transmission);
+
+  let pdf = common_ * lobe_pdf / (1.0 + lambdaI);
+  let eval = select(reflectance, transmittance, is_transmission) * common_ / (1.0 + lambdaO + lambdaI);
+  return MicrofacetEval(eval, pdf);
+}
+
+// kernel/closure/bsdf_microfacet.h:1106-1114: bsdf_microfacet_ggx_eval，玻璃版
+fn bsdf_microfacet_ggx_eval_glass(N: vec3f, wi: vec3f, wo: vec3f, alpha: f32, ior: f32, f0: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f, energy_scale: f32) -> MicrofacetEval {
+  let r = bsdf_microfacet_eval_ggx_glass(N, wi, wo, alpha, ior, f0, f90, exponent, reflection_tint, transmission_tint);
+  return MicrofacetEval(energy_scale * r.eval, r.pdf);
+}
+
+// kernel/closure/bsdf_microfacet.h:778-921: bsdf_microfacet_sample<GGX>，玻璃（反射 + 折射、广义 Schlick、各向同性）
+fn bsdf_microfacet_sample_ggx_glass(N: vec3f, Ng: vec3f, wi: vec3f, alpha: f32, ior: f32, f0: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f, rand: vec3f) -> MicrofacetSample {
+  let none = MicrofacetSample(LABEL_NONE, vec3f(0.0), vec3f(0.0), 0.0);
+  let cos_NI = dot(N, wi);
+  if (cos_NI <= 0.0) {
+    return none;
+  }
+
+  let m_eta = ior;
+  let m_inv_eta = safe_divide(1.0, ior);
+  var m_singular = roughness_is_almost_specular(alpha, alpha);
+
+  var H: vec3f;
+  var local_H: vec3f;
+  if (m_singular) {
+    H = N;
+  } else {
+    let XY = make_orthonormals(N);
+    let local_I = vec3f(dot(XY.a, wi), dot(XY.b, wi), cos_NI);
+    local_H = microfacet_ggx_sample_vndf(local_I, alpha, alpha, rand.xy);
+    H = to_global(local_H, XY.a, XY.b, N);
+  }
+  let cos_HI = dot(H, wi);
+
+  let fr = generalized_schlick_fresnel_cos_t(ior, cos_HI, f0, f90, exponent, reflection_tint, transmission_tint);
+  let reflectance = fr.reflectance;
+  let transmittance = fr.transmittance;
+  let cos_HO = fr.cos_theta_t;
+
+  if (all(reflectance == vec3f(0.0)) && all(transmittance == vec3f(0.0))) {
+    return none;
+  }
+
+  let pdf_reflect = average(reflectance) / average(reflectance + transmittance);
+  let do_refract = (rand.z >= pdf_reflect);
+
+  let wo = select(2.0 * cos_HI * H - wi, refract_angle(wi, H, cos_HO, m_inv_eta), do_refract);
+
+  let cos_NO = dot(N, wo);
+  let cos_NgO = dot(Ng, wo);
+  if ((cos_NgO < 0.0) != do_refract || (cos_NO < 0.0) != do_refract) {
+    return none;
+  }
+
+  var eval: vec3f;
+  var pdf: f32;
+  if (do_refract) {
+    eval = transmittance;
+    pdf = 1.0 - pdf_reflect;
+    m_singular = m_singular || (abs(m_eta - 1.0) < 1e-4);
+  } else {
+    eval = reflectance;
+    pdf = pdf_reflect;
+  }
+
+  if (m_singular) {
+    pdf *= 1e6;
+    eval *= 1e6;
+  } else {
+    let alpha2 = alpha * alpha;
+    let cos_NH = local_H.z;
+    let D = bsdf_D_ggx(alpha2, cos_NH);
+    let lambdaO = bsdf_lambda_ggx(alpha2, cos_NO);
+    let lambdaI = bsdf_lambda_ggx(alpha2, cos_NI);
+
+    let common_ = D / cos_NI * select(0.25, abs(cos_HI * cos_HO) / sqr(cos_HO + cos_HI * m_inv_eta), do_refract);
+
+    pdf *= common_ / (1.0 + lambdaI);
+    eval *= common_ / (1.0 + lambdaI + lambdaO);
+  }
+
+  let label = select(LABEL_REFLECT, LABEL_TRANSMIT, do_refract) | select(LABEL_GLOSSY, LABEL_SINGULAR, m_singular);
+  return MicrofacetSample(label, eval, wo, pdf);
+}
+
+// kernel/closure/bsdf_microfacet.h:1116-1131: bsdf_microfacet_ggx_sample，玻璃版
+fn bsdf_microfacet_ggx_sample_glass(N: vec3f, Ng: vec3f, wi: vec3f, alpha: f32, ior: f32, f0: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f, energy_scale: f32, rand: vec3f) -> MicrofacetSample {
+  var r = bsdf_microfacet_sample_ggx_glass(N, Ng, wi, alpha, ior, f0, f90, exponent, reflection_tint, transmission_tint, rand);
+  r.eval *= energy_scale;
+  return r;
+}
+
+// kernel/closure/bsdf_microfacet.h:687-776: bsdf_microfacet_eval<GGX>，纯折射（CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID，FRESNEL_NONE）
+fn bsdf_microfacet_eval_ggx_refraction(N: vec3f, wi: vec3f, wo: vec3f, alpha: f32, ior: f32) -> MicrofacetEval {
+  let zero = MicrofacetEval(vec3f(0.0), 0.0);
+  let cos_NI = dot(N, wi);
+  let cos_NO = dot(N, wo);
+
+  let is_transmission = (cos_NO < 0.0);
+
+  if ((cos_NI <= 0.0) || roughness_is_almost_specular(alpha, alpha) || !is_transmission) {
+    return zero;
+  }
+
+  var H = -(ior * wo + wi);
+  let inv_len_H = inverse_len(H);
+  H *= inv_len_H;
+
+  let cos_HI = dot(H, wi);
+  if (fresnel_dielectric_ccl(cos_HI, ior) == 1.0) {
+    return zero;
+  }
+
+  let cos_NH = dot(N, H);
+  let alpha2 = alpha * alpha;
+  let D = bsdf_D_ggx(alpha2, cos_NH);
+  let lambdaI = bsdf_lambda_ggx(alpha2, cos_NI);
+  let lambdaO = bsdf_lambda_ggx(alpha2, cos_NO);
+
+  let common_ = D / cos_NI * sqr(ior * inv_len_H) * abs(cos_HI * dot(H, wo));
+
+  let pdf = common_ / (1.0 + lambdaI);
+  let eval = vec3f(common_ / (1.0 + lambdaO + lambdaI));
+  return MicrofacetEval(eval, pdf);
+}
+
+// kernel/closure/bsdf_microfacet.h:778-921: bsdf_microfacet_sample<GGX>，纯折射（CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID，FRESNEL_NONE）
+fn bsdf_microfacet_sample_ggx_refraction(N: vec3f, Ng: vec3f, wi: vec3f, alpha: f32, ior: f32, rand: vec2f) -> MicrofacetSample {
+  let none = MicrofacetSample(LABEL_NONE, vec3f(0.0), vec3f(0.0), 0.0);
+  let cos_NI = dot(N, wi);
+  if (cos_NI <= 0.0) {
+    return none;
+  }
+
+  let m_eta = ior;
+  let m_inv_eta = safe_divide(1.0, ior);
+  var m_singular = roughness_is_almost_specular(alpha, alpha);
+
+  var H: vec3f;
+  var local_H: vec3f;
+  if (m_singular) {
+    H = N;
+  } else {
+    let XY = make_orthonormals(N);
+    let local_I = vec3f(dot(XY.a, wi), dot(XY.b, wi), cos_NI);
+    local_H = microfacet_ggx_sample_vndf(local_I, alpha, alpha, rand);
+    H = to_global(local_H, XY.a, XY.b, N);
+  }
+  let cos_HI = dot(H, wi);
+
+  let fr = fresnel_dielectric_ccl_cos_t(cos_HI, ior);
+  if (fr.F == 1.0) {
+    return none;
+  }
+  let cos_HO = fr.cos_theta_t;
+
+  let wo = refract_angle(wi, H, cos_HO, m_inv_eta);
+
+  let cos_NO = dot(N, wo);
+  let cos_NgO = dot(Ng, wo);
+  if (!(cos_NgO < 0.0) || !(cos_NO < 0.0)) {
+    return none;
+  }
+
+  m_singular = m_singular || (abs(m_eta - 1.0) < 1e-4);
+
+  var eval = vec3f(1.0);
+  var pdf = 1.0;
+
+  if (m_singular) {
+    pdf *= 1e6;
+    eval *= 1e6;
+  } else {
+    let alpha2 = alpha * alpha;
+    let cos_NH = local_H.z;
+    let D = bsdf_D_ggx(alpha2, cos_NH);
+    let lambdaO = bsdf_lambda_ggx(alpha2, cos_NO);
+    let lambdaI = bsdf_lambda_ggx(alpha2, cos_NI);
+
+    let common_ = D / cos_NI * abs(cos_HI * cos_HO) / sqr(cos_HO + cos_HI * m_inv_eta);
+
+    pdf *= common_ / (1.0 + lambdaI);
+    eval *= common_ / (1.0 + lambdaI + lambdaO);
+  }
+
+  return MicrofacetSample(LABEL_TRANSMIT | select(LABEL_GLOSSY, LABEL_SINGULAR, m_singular), eval, wo, pdf);
+}
+
+// kernel/closure/bsdf_microfacet.h:687-776: bsdf_microfacet_eval<GGX>，常菲涅耳纯反射（FRESNEL_NONE，薄壁玻璃反射叶与透射叶共用）
+fn bsdf_microfacet_eval_ggx_constant(N: vec3f, wi: vec3f, wo: vec3f, alpha: f32) -> MicrofacetEval {
+  let zero = MicrofacetEval(vec3f(0.0), 0.0);
+  let cos_NI = dot(N, wi);
+  let cos_NO = dot(N, wo);
+
+  let is_transmission = (cos_NO < 0.0);
+
+  if ((cos_NI <= 0.0) || roughness_is_almost_specular(alpha, alpha) || is_transmission) {
+    return zero;
+  }
+
+  var H = wi + wo;
+  let inv_len_H = inverse_len(H);
+  H *= inv_len_H;
+
+  let cos_NH = dot(N, H);
+  let alpha2 = alpha * alpha;
+  let D = bsdf_D_ggx(alpha2, cos_NH);
+  let lambdaI = bsdf_lambda_ggx(alpha2, cos_NI);
+  let lambdaO = bsdf_lambda_ggx(alpha2, cos_NO);
+
+  let common_ = D / cos_NI * 0.25;
+
+  return MicrofacetEval(vec3f(common_ / (1.0 + lambdaO + lambdaI)), common_ / (1.0 + lambdaI));
+}
+
+// kernel/closure/bsdf_microfacet.h:1106-1114: bsdf_microfacet_ggx_eval，常菲涅耳纯反射版
+fn bsdf_microfacet_ggx_eval_constant(N: vec3f, wi: vec3f, wo: vec3f, alpha: f32, energy_scale: f32) -> MicrofacetEval {
+  let r = bsdf_microfacet_eval_ggx_constant(N, wi, wo, alpha);
+  return MicrofacetEval(energy_scale * r.eval, r.pdf);
+}
+
+// kernel/closure/bsdf_microfacet.h:778-921: bsdf_microfacet_sample<GGX>，常菲涅耳纯反射（FRESNEL_NONE）
+fn bsdf_microfacet_sample_ggx_constant(N: vec3f, Ng: vec3f, wi: vec3f, alpha: f32, rand: vec2f) -> MicrofacetSample {
+  let none = MicrofacetSample(LABEL_NONE, vec3f(0.0), vec3f(0.0), 0.0);
+  let cos_NI = dot(N, wi);
+  if (cos_NI <= 0.0) {
+    return none;
+  }
+
+  let m_singular = roughness_is_almost_specular(alpha, alpha);
+
+  var H: vec3f;
+  var local_H: vec3f;
+  if (m_singular) {
+    H = N;
+  } else {
+    let XY = make_orthonormals(N);
+    let local_I = vec3f(dot(XY.a, wi), dot(XY.b, wi), cos_NI);
+    local_H = microfacet_ggx_sample_vndf(local_I, alpha, alpha, rand);
+    H = to_global(local_H, XY.a, XY.b, N);
+  }
+  let cos_HI = dot(H, wi);
+  let wo = 2.0 * cos_HI * H - wi;
+
+  let cos_NO = dot(N, wo);
+  let cos_NgO = dot(Ng, wo);
+  if (cos_NgO < 0.0 || cos_NO < 0.0) {
+    return none;
+  }
+
+  var eval = vec3f(1.0);
+  var pdf = 1.0;
+
+  if (m_singular) {
+    pdf *= 1e6;
+    eval *= 1e6;
+  } else {
+    let alpha2 = alpha * alpha;
+    let cos_NH = local_H.z;
+    let D = bsdf_D_ggx(alpha2, cos_NH);
+    let lambdaO = bsdf_lambda_ggx(alpha2, cos_NO);
+    let lambdaI = bsdf_lambda_ggx(alpha2, cos_NI);
+
+    let common_ = D / cos_NI * 0.25;
+
+    pdf *= common_ / (1.0 + lambdaI);
+    eval *= common_ / (1.0 + lambdaI + lambdaO);
+  }
+
+  return MicrofacetSample(LABEL_REFLECT | select(LABEL_GLOSSY, LABEL_SINGULAR, m_singular), eval, wo, pdf);
+}
+
+// kernel/closure/bsdf_microfacet.h:1116-1131: bsdf_microfacet_ggx_sample，常菲涅耳纯反射版
+fn bsdf_microfacet_ggx_sample_constant(N: vec3f, Ng: vec3f, wi: vec3f, alpha: f32, energy_scale: f32, rand: vec2f) -> MicrofacetSample {
+  var r = bsdf_microfacet_sample_ggx_constant(N, Ng, wi, alpha, rand);
+  r.eval *= energy_scale;
+  return r;
+}
+
+// kernel/closure/bsdf_microfacet.h:1210-1256: bsdf_thin_glass_fresnel（OpenPBR 薄壁电介质无限次内反射解析和，无薄膜、reflective=refractive=true）
+fn bsdf_thin_glass_fresnel(reflection_tint: vec3f, transmission_tint: vec3f, ior: f32, cos_theta_i: f32) -> FresnelRT {
+  let f0 = vec3f(F0_from_ior(ior)) * reflection_tint;
+  let fr = generalized_schlick_fresnel_cos_t(ior, cos_theta_i, f0, vec3f(1.0), -ior, vec3f(1.0), vec3f(1.0));
+  let r1 = fr.reflectance;
+  let t1 = fr.transmittance;
+  let cos_theta_t = fr.cos_theta_t;
+  if (all(r1 == vec3f(0.0)) && all(t1 == vec3f(0.0))) {
+    return FresnelRT(vec3f(0.0), vec3f(0.0));
+  }
+
+  let r2 = r1;
+  let t2 = t1;
+
+  let c = select(power_vec3(transmission_tint, -1.0 / cos_theta_t), vec3f(0.0), cos_theta_t == 0.0);
+
+  let r2c = r2 * c;
+  let r_transmittance = safe_divide_color(c * t1 * t2, vec3f(1.0) - r2c * r2c);
+  let r_reflectance = r1 + r_transmittance * r2 * c;
+  return FresnelRT(r_reflectance, r_transmittance);
+}
+
+// kernel/closure/bsdf_microfacet.h:1281-1284: bsdf_thin_glass_transmission_roughness（Kulla & Conty 二次折射等效粗糙度）
+fn bsdf_thin_glass_transmission_roughness(alpha: f32, eta: f32) -> f32 {
+  return saturate(alpha * sqrt(max(3.4 * (eta - 1.0) * sqr(eta - 0.5) / (sqr(eta) * eta), 0.0)));
+}
+
+// kernel/closure/bsdf_microfacet.h:1322-1329: bsdf_thin_glass_transmission_eval（N_neg 为 -valid_reflection_N）
+fn bsdf_thin_glass_transmission_eval(N_neg: vec3f, wi: vec3f, wo: vec3f, alpha: f32, energy_scale: f32) -> MicrofacetEval {
+  return bsdf_microfacet_ggx_eval_constant(N_neg, reflect(wi, N_neg), wo, alpha, energy_scale);
+}
+
+// kernel/closure/bsdf_microfacet.h:1331-1364: bsdf_thin_glass_transmission_sample（N_neg 为 -valid_reflection_N）
+fn bsdf_thin_glass_transmission_sample(N_neg: vec3f, Ng: vec3f, wi: vec3f, alpha: f32, energy_scale: f32, rand: vec2f) -> MicrofacetSample {
+  if (roughness_is_almost_specular(alpha, alpha)) {
+    return MicrofacetSample(LABEL_TRANSMIT | LABEL_SINGULAR, vec3f(1e6), -wi, 1e6);
+  }
+  var r = bsdf_microfacet_ggx_sample_constant(N_neg, -Ng, reflect(wi, N_neg), alpha, energy_scale, rand);
+  if (r.label == LABEL_NONE) {
+    return MicrofacetSample(LABEL_NONE, vec3f(0.0), vec3f(0.0), 0.0);
+  }
+  r.label = LABEL_TRANSMIT | LABEL_GLOSSY;
+  return r;
+}

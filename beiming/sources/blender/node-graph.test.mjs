@@ -75,8 +75,11 @@ SPEC = {
     'ShaderNodeSeparateXYZ': (['Vector'], [('X', 'VALUE'), ('Y', 'VALUE'), ('Z', 'VALUE')], {}),
     'ShaderNodeCombineXYZ': ([('X', 'VALUE'), ('Y', 'VALUE'), ('Z', 'VALUE')], ['Vector'], {}),
     'ShaderNodeTangent': ([], [('Tangent', 'VECTOR')], dict(direction_type='RADIAL', axis='Z', uv_map='')),
-    'ShaderNodeBsdfPrincipled': (['Base Color', 'Metallic', 'Roughness', 'Normal', 'Specular IOR Level',
-                                  'Anisotropic', 'Anisotropic Rotation', 'Tangent', 'Emission Color', 'Alpha'], [], {}),
+    'ShaderNodeBsdfPrincipled': (['Base Color', 'Metallic', 'Roughness', 'IOR', 'Normal', 'Specular IOR Level',
+                                  ('Specular Tint', 'RGBA'), 'Anisotropic', 'Anisotropic Rotation', 'Tangent',
+                                  'Transmission Weight', ('Thin Wall', 'BOOLEAN'), 'Emission Color', 'Alpha'], [], {}),
+    'ShaderNodeBsdfGlass': ([('Color', 'RGBA'), 'Roughness', 'IOR', 'Normal', 'Thin Film Thickness', 'Thin Film IOR'], ['BSDF'], dict(distribution='MULTI_GGX')),
+    'ShaderNodeBsdfRefraction': ([('Color', 'RGBA'), 'Roughness', 'IOR', 'Normal'], ['BSDF'], dict(distribution='GGX')),
     'NodeReroute': (['Input'], ['Output'], {}),
     'NodeGroupInput': ([], [], {}),
     'NodeGroupOutput': ([], [], dict(is_active_output=True)),
@@ -85,7 +88,8 @@ SPEC = {
 OUT_TYPES = {'Fac': 'VALUE', 'Value': 'VALUE', 'Result': 'VALUE', 'AO': 'VALUE', 'View Distance': 'VALUE', 'View Z Depth': 'VALUE',
              'Alpha': 'VALUE', 'Color': 'RGBA'}
 VECTORS = {'Vector', 'Location', 'Rotation', 'Normal', 'Tangent', 'Vector_001', 'Vector_002', 'Color', 'Color1', 'Color2', 'Base Color', 'Emission Color'}
-PRINCIPLED_DEFAULTS = {'Specular IOR Level': 0.5, 'Anisotropic': 0.0, 'Anisotropic Rotation': 0.0}
+PRINCIPLED_DEFAULTS = {'Specular IOR Level': 0.5, 'Anisotropic': 0.0, 'Anisotropic Rotation': 0.0,
+                       'IOR': 1.5, 'Transmission Weight': 0.0, 'Specular Tint': [1.0, 1.0, 1.0, 1.0], 'Thin Wall': False}
 
 class Node:
     count = 0
@@ -97,9 +101,9 @@ class Node:
         vec = lambda i: [0.5, 0.25, 0.125, 1.0] if i.startswith('Color') or i.endswith('Color') else [0.0, 0.0, 0.0]
         ident = lambda i: i if isinstance(i, str) else i[0]
         typed = lambda i: rtype if kind == 'NodeReroute' else (None if isinstance(i, str) else i[1])
-        value = lambda i, t: (0.5 if t in (None, 'VALUE') else [0.5, 0.5, 0.5, 1.0]) if not isinstance(i, str) or kind == 'NodeReroute' else \
-            (PRINCIPLED_DEFAULTS[i] if kind == 'ShaderNodeBsdfPrincipled' and i in PRINCIPLED_DEFAULTS else
-             (vec(i) if i in VECTORS and not (kind == 'ShaderNodeMapping' and i == 'Scale') else 0.5))
+        value = lambda i, t: (PRINCIPLED_DEFAULTS[ident(i)] if kind == 'ShaderNodeBsdfPrincipled' and ident(i) in PRINCIPLED_DEFAULTS else
+             ((0.5 if t in (None, 'VALUE') else (False if t == 'BOOLEAN' else [0.5, 0.5, 0.5, 1.0])) if not isinstance(i, str) or kind == 'NodeReroute' else
+             (vec(i) if i in VECTORS and not (kind == 'ShaderNodeMapping' and i == 'Scale') else 0.5)))
         self.inputs = Sockets(Sock(self, ident(i), value(i, typed(i)), hide_value=(kind, i) == ('ShaderNodeTexNoise', 'Vector'), type=typed(i))
                               for i in (ins or spec_in))
         if kind == 'ShaderNodeMapping':
@@ -762,4 +766,70 @@ CASES = {
     assert.equal(cases[name].code, code, `${name}: ${JSON.stringify(cases[name])}`);
     assert.match(cases[name].message, message, name);
   }
+});
+
+test('N2a：Principled 的 IOR/Transmission Weight/Specular Tint 与 Glass/Refraction 节点图导出', { skip: NO_PY }, () => {
+  const r = python(`{
+    'principled': (lambda: (
+        b := bsdf(),
+        cam := Node('ShaderNodeCameraData', 'cam'),
+        ramp := Node('ShaderNodeValToRGB', 'ramp'),
+        link(cam, 'View Distance', b, 'IOR'),
+        link(cam, 'View Distance', b, 'Transmission Weight'),
+        link(ramp, 'Color', b, 'Specular Tint'),
+        run('p', b),
+    )[-1])(),
+    'glass': (lambda: (
+        g := Node('ShaderNodeBsdfGlass', 'glass'),
+        cam := Node('ShaderNodeCameraData', 'cam'),
+        bv := Node('ShaderNodeBevel', 'bv'),
+        ramp := Node('ShaderNodeValToRGB', 'ramp'),
+        link(ramp, 'Color', g, 'Color'),
+        link(cam, 'View Distance', g, 'Roughness'),
+        link(cam, 'View Distance', g, 'IOR'),
+        link(bv, 'Normal', g, 'Normal'),
+        ng.build_graph('g', g, CAPS, closure='glass'),
+    )[-1])(),
+    'refraction': (lambda: (
+        rf := Node('ShaderNodeBsdfRefraction', 'refr'),
+        cam := Node('ShaderNodeCameraData', 'cam'),
+        link(cam, 'View Distance', rf, 'Roughness'),
+        ng.build_graph('r', rf, CAPS, closure='refraction'),
+    )[-1])(),
+    'glassThinFilmLink': (lambda: (
+        g := Node('ShaderNodeBsdfGlass', 'glass'),
+        cam := Node('ShaderNodeCameraData', 'cam'),
+        link(cam, 'View Distance', g, 'Thin Film Thickness'),
+        (lambda: (
+            (lambda: {'graph': ng.build_graph('g', g, CAPS, closure='glass')})()
+        ))(),
+    )[-1])() if False else None,
+  }`);
+  assert.deepEqual(r.principled.graph.outputs, {
+    ior: { node: 'cam', output: 'viewDistance' },
+    transmissionWeight: { node: 'cam', output: 'viewDistance' },
+    specularTint: { node: 'ramp', output: 'color' },
+  });
+  assert.deepEqual(r.glass[0].outputs, {
+    color: { node: 'ramp', output: 'color' },
+    roughness: { node: 'cam', output: 'viewDistance' },
+    ior: { node: 'cam', output: 'viewDistance' },
+    normal: { node: 'bv', output: 'normal' },
+  });
+  assert.deepEqual(r.refraction[0].outputs, { roughness: { node: 'cam', output: 'viewDistance' } });
+  const bad = python(`(lambda: (
+    g := Node('ShaderNodeBsdfGlass', 'glass'),
+    cam := Node('ShaderNodeCameraData', 'cam'),
+    link(cam, 'View Distance', g, 'Thin Film Thickness'),
+    run_glass('g', g),
+  )[-1])()`, `
+def run_glass(m, s):
+    try:
+        ng.build_graph(m, s, CAPS, closure='glass')
+        return None
+    except ng.GraphError as e:
+        return {'code': e.code, 'message': str(e)}
+`);
+  assert.equal(bad.code, 'contract.unsupported-input');
+  assert.match(bad.message, /Thin Film Thickness/);
 });

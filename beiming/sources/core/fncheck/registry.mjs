@@ -1431,3 +1431,203 @@ FUNCTIONS.push(
     wgsl: 'svm_node_tangent_radial', call: a => `svm_node_tangent_radial(${axisCode}u, ${a.join(', ')})`, gen: tangentRadialGen(axisCode),
   })),
 );
+
+// ------------------------------------------------------------------------------------------------
+// 透射 / 玻璃 / 折射 / 薄壁玻璃（OpenPBR thin glass）闭包与 4 张玻璃能量补偿表（N2a）。
+// 覆盖 ior > 1（入射）与 ior < 1（出射含全反射）、粗糙与纯镜面奇异分支、|ior − 1| < 1e-4 退化、
+// 反射与透射双半球以及薄壁无限内反射解析和。
+const glassIor = next => (next() < 0.5 ? logU(next, [1.05, 3]) : logU(next, [1 / 3, 1 / 1.05]));
+const glassEvalWo = next => dirIn(next, next() < 0.5 ? [-1, -0.05] : [0.05, 1]);
+const GLASS_GS_FIELDS = [['ior', 'f32'], ['f0', 'vec3f'], ['f90', 'vec3f'], ['exponent', 'f32'], ['reflection_tint', 'vec3f'], ['transmission_tint', 'vec3f']];
+const GLASS_EVAL_IN = [['N', 'dir'], ['wi', 'dir'], ['wo', 'dir'], ['alpha', 'f32'], ...GLASS_GS_FIELDS];
+const GLASS_SAMPLE_IN = [['N', 'dir'], ['Ng', 'dir'], ['wi', 'dir'], ['alpha', 'f32'], ...GLASS_GS_FIELDS];
+const REFRACT_EVAL_IN = [['N', 'dir'], ['wi', 'dir'], ['wo', 'dir'], ['alpha', 'f32'], ['ior', 'f32']];
+const REFRACT_SAMPLE_IN = [['N', 'dir'], ['Ng', 'dir'], ['wi', 'dir'], ['alpha', 'f32'], ['ior', 'f32']];
+const CONST_EVAL_IN = [['N', 'dir'], ['wi', 'dir'], ['wo', 'dir'], ['alpha', 'f32']];
+const CONST_SAMPLE_IN = [['N', 'dir'], ['Ng', 'dir'], ['wi', 'dir'], ['alpha', 'f32']];
+const glassGs = (next, fMin = 0, unitF90 = false) => ({
+  ior: glassIor(next), f0: v3(next, fMin, 1), f90: unitF90 ? [1, 1, 1] : v3(next, fMin, 1),
+  exponent: linU(next, NEG_EXP), reflection_tint: v3(next, fMin, 1), transmission_tint: v3(next, fMin, 1),
+});
+// 双半球贴地排除：只看标准答案（ref[0] 有效且 |wo.z| < 1e-2，N 固定在 ±z 轴），绝不看被测输出
+const GRAZING_BOTH = ref => ref[0] !== 0 && Math.abs(ref[6]) < 1e-2;
+// 透射出射（ior < 1）全反射临界角检测：只看输入（求值）或输入与标准答案 ref（采样），绝不看被测输出
+const tirG2FromPair = (wi, wo, ior, isT) => {
+  const hx = isT ? -(ior * wo[0] + wi[0]) : wi[0] + wo[0];
+  const hy = isT ? -(ior * wo[1] + wi[1]) : wi[1] + wo[1];
+  const hz = isT ? -(ior * wo[2] + wi[2]) : wi[2] + wo[2];
+  const hl = Math.hypot(hx, hy, hz);
+  if (!(hl > 0)) return 0;
+  const c = (hx * wi[0] + hy * wi[1] + hz * wi[2]) / hl;
+  return ior * ior - (1 - c * c);
+};
+const tirFromPair = (wi, wo, ior, isT, eps) => ior < 1 && Math.abs(tirG2FromPair(wi, wo, ior, isT)) < eps;
+// 玻璃求值的输入域（同 ALPHA_CLOSURE / wo.z ∈ [0.05, 1]）：当 ior < 1 时避开全反射临界角薄带（g² ∈ (-5e-4, 2.5e-3)，
+// 该薄带内 ∂ln(1−F)/∂cos_HI 可达数千，Cycles 本机在 float32 下 1 ULP 舍入本身即偏离双精度真值 > 1e-4）；
+// 临界角内外的全反射与折射两支均保留，叶子的临界角邻域由 fresnel_dielectric_ccl_cos_t_inside 单独覆盖
+const glassEvalGen = (next, extra = {}) => {
+  const wi = dirIn(next, [0.05, 1]);
+  const gs = glassGs(next, 0, true);
+  let wo = glassEvalWo(next);
+  while (gs.ior < 1) {
+    const g2 = tirG2FromPair(wi, wo, gs.ior, wo[2] < 0);
+    if (!(g2 > -5e-4 && g2 < 2.5e-3)) break;
+    wo = glassEvalWo(next);
+  }
+  return { N: dirIn(next, NZ), wi, wo, alpha: logU(next, ALPHA_CLOSURE), ...gs, ...extra };
+};
+// 几何法线地平线排除：只看标准答案与输入几何法线 Ng（i[3..5]），不看被测输出；dot(Ng, wo) 贴近 0 时两边 1 ULP 之差会翻过采样接收门槛
+const NG_HORIZON = (ref, i) => ref[0] !== 0 && Math.abs(i[3] * ref[4] + i[4] * ref[5] + i[5] * ref[6]) < 1e-4;
+const EVAL_TIR_REFRACT = (ref, test, i) => tirFromPair([i[3], i[4], i[5]], [i[6], i[7], i[8]], i[10], i[8] < 0, 5e-5);
+// 出射全反射临界带：反射支（仅 Fresnel 根号奇点）排 |g²| < 2e-3；透射支（d(ln|cos_HO|)/d(cos_HI) ∝ 1/g²，且出射折射方向放大 1/(ior·√g²)）排 |g²| < 8e-3
+const SAMPLE_TIR_GLASS = (ref, test, i) => GRAZING_BOTH(ref) || NG_HORIZON(ref, i) || (ref[0] !== 0 && tirFromPair([i[6], i[7], i[8]], [ref[4], ref[5], ref[6]], i[10], (ref[0] & 1) !== 0, (ref[0] & 1) !== 0 ? 8e-3 : 2e-3));
+const GLASS_SAMPLE_ZERO = woZeroed('bsdf_microfacet_sample_ggx_glass', 'N: vec3f, Ng: vec3f, wi: vec3f, alpha: f32, ior: f32, f0: vec3f, f90: vec3f, exponent: f32, reflection_tint: vec3f, transmission_tint: vec3f, rand: vec3f', 'N, Ng, wi, alpha, ior, f0, f90, exponent, reflection_tint, transmission_tint, rand');
+const REFRACT_SAMPLE_ZERO = woZeroed('bsdf_microfacet_sample_ggx_refraction', 'N: vec3f, Ng: vec3f, wi: vec3f, alpha: f32, ior: f32, rand: vec2f', 'N, Ng, wi, alpha, ior, rand');
+const CONST_SAMPLE_ZERO = woZeroed('bsdf_microfacet_sample_ggx_constant', 'N: vec3f, Ng: vec3f, wi: vec3f, alpha: f32, rand: vec2f', 'N, Ng, wi, alpha, rand');
+const THIN_SAMPLE_ZERO = woZeroed('bsdf_thin_glass_transmission_sample', 'N_neg: vec3f, Ng: vec3f, wi: vec3f, alpha: f32, energy_scale: f32, rand: vec2f', 'N_neg, Ng, wi, alpha, energy_scale, rand');
+const TIR_EDGE = (cosI, eta) => Math.abs(eta * eta - (1 - cosI * cosI)) < 5e-4;
+const TIR_NEG_FRESNEL = { from: 'if (eta_cos_theta_t_sq <= 0.0) {\n    return FresnelDielectricCosT(1.0, 0.0);', to: 'if (eta_cos_theta_t_sq <= 0.1) {\n    return FresnelDielectricCosT(1.0, 0.0);', why: '全反射门槛错成 0.1' };
+const TIR_NEG_ALBEDO = { from: 'if (fresnel_dielectric_ccl(cos_NI, ior) == 1.0) {', to: 'if (fresnel_dielectric_ccl(cos_NI, ior) > 0.5) {', why: '折射反照率全反射门槛错成 0.5' };
+const REFRACT_EVAL_NEG = { from: 'let common_ = D / cos_NI * sqr(ior * inv_len_H) * abs(cos_HI * dot(H, wo));', to: 'let common_ = D / cos_NI * sqr(ior * inv_len_H) * abs(cos_HI * dot(H, wo)) * 1.05;', why: '折射求值系数放大 5%' };
+
+FUNCTIONS.push(
+  // inv_eta 取到 4，相减项量级可达 8（4·ULP(8) = 32·ULP1）；【实测】NVIDIA 所需 abs 5.79e-7，远低于一半（1.91e-6）
+  entry('refract_angle', [['incident', 'dir', [-1, 1]], ['normal', 'dir', [-1, 1]], ['cos_theta_t', 'f32', [-1, 0]], ['inv_eta', 'f32', [0.25, 4, 'log']]], 3, 32 * ULP1),
+  entry('fresnel_dielectric_ccl_cos_t', [['cos_theta_i', 'f32', [-1, 1]], ['eta', 'f32', IOR]], { F: 1, cos_theta_t: 1 }, 4 * ULP1),
+  entry('fresnel_dielectric_ccl_cos_t_inside', [['cos_theta_i', 'f32', [0, 1]], ['eta', 'f32', [0.25, 0.99]]], { F: 1, cos_theta_t: 1 }, 4 * ULP1, {
+    wgsl: 'fresnel_dielectric_ccl_cos_t', ref: 'fresnel_dielectric_ccl_cos_t',
+    skip: (ref, test, i) => TIR_EDGE(i[0], i[1]), skipMax: 5e-3, negatives: [TIR_NEG_FRESNEL],
+    branch: i => (i[1] * i[1] - (1 - i[0] * i[0]) <= 0 ? '全反射' : '折射'),
+  }),
+  entry('generalized_schlick_fresnel_cos_t', [['ior', 'f32', IOR], ['cos_theta_i', 'f32', UNIT], ['f0', 'vec3f', UNIT], ['f90', 'vec3f', UNIT], ['exponent', 'f32', NEG_EXP], ['reflection_tint', 'vec3f', UNIT], ['transmission_tint', 'vec3f', UNIT]], { reflectance: 3, transmittance: 3, cos_theta_t: 1 }, 4 * ULP1),
+  // 4 张玻璃能量补偿查找表（存储缓冲）
+  entry('lookup_table_read_ggx_glass_E', [['x', 'f32', [-0.1, 1.1]], ['y', 'f32', [-0.1, 1.1]], ['z', 'f32', [-0.1, 1.1]]], 1, 0, {
+    file: APACHE, wgsl: 'lookup_table_read_3D', call: ([x, y, z]) => `lookup_table_read_3D(${x}, ${y}, ${z}, table_ggx_glass_E(), 16, 16, 16)`,
+  }),
+  entry('lookup_table_read_ggx_glass_Eavg', [['x', 'f32', [-0.1, 1.1]], ['y', 'f32', [-0.1, 1.1]]], 1, 0, {
+    file: APACHE, wgsl: 'lookup_table_read_2D_buf', call: ([x, y]) => `lookup_table_read_2D_buf(${x}, ${y}, table_ggx_glass_Eavg(), 16, 16)`,
+  }),
+  entry('lookup_table_read_ggx_glass_inv_E', [['x', 'f32', [-0.1, 1.1]], ['y', 'f32', [-0.1, 1.1]], ['z', 'f32', [-0.1, 1.1]]], 1, 0, {
+    file: APACHE, wgsl: 'lookup_table_read_3D', call: ([x, y, z]) => `lookup_table_read_3D(${x}, ${y}, ${z}, table_ggx_glass_inv_E(), 16, 16, 16)`,
+  }),
+  entry('lookup_table_read_ggx_glass_inv_Eavg', [['x', 'f32', [-0.1, 1.1]], ['y', 'f32', [-0.1, 1.1]]], 1, 0, {
+    file: APACHE, wgsl: 'lookup_table_read_2D_buf', call: ([x, y]) => `lookup_table_read_2D_buf(${x}, ${y}, table_ggx_glass_inv_Eavg(), 16, 16)`,
+  }),
+  // 玻璃能量补偿与建立
+  entry('microfacet_ggx_preserve_energy_glass', [['N', 'dir'], ['wi', 'dir'], ['alpha', 'f32'], ['ior', 'f32'], ['Fss', 'vec3f']], { energy_scale: 1, darkening: 3 }, 4 * ULP1, {
+    gen: next => ({ N: dirIn(next, NDIR), wi: dirIn(next, HEMI), alpha: logU(next, ALPHA), ior: glassIor(next), Fss: next() < 0.1 ? [1, 1, 1] : v3(next, 0, 1) }),
+    branch: i => (i[7] < 1 ? '出射(ior<1)' : '入射(ior>=1)'),
+  }),
+  entry('bsdf_microfacet_setup_fresnel_generalized_schlick_glass', [['N', 'dir'], ['wi', 'dir'], ['alpha', 'f32'], ...GLASS_GS_FIELDS], { f0: 3, energy_scale: 1, weight: 3 }, 4 * ULP1, {
+    call: a => `bsdf_microfacet_setup_fresnel_generalized_schlick_glass(${a.join(', ')}, true)`,
+    gen: next => ({ N: dirIn(next, NDIR), wi: dirIn(next, HEMI), alpha: logU(next, ALPHA), ...glassGs(next) }),
+    branch: i => (i[7] < 1 ? '出射(ior<1)' : '入射(ior>=1)'),
+  }),
+  entry('bsdf_microfacet_setup_fresnel_generalized_schlick_glass_plain', [['N', 'dir'], ['wi', 'dir'], ['alpha', 'f32'], ...GLASS_GS_FIELDS], { f0: 3, energy_scale: 1, weight: 3 }, 0, {
+    wgsl: 'bsdf_microfacet_setup_fresnel_generalized_schlick_glass',
+    call: a => `bsdf_microfacet_setup_fresnel_generalized_schlick_glass(${a.join(', ')}, false)`,
+    gen: next => ({ N: dirIn(next, NDIR), wi: dirIn(next, HEMI), alpha: logU(next, ALPHA), ...glassGs(next) }),
+  }),
+  entry('bsdf_microfacet_setup_fresnel_constant', [['N', 'dir'], ['wi', 'dir'], ['alpha', 'f32'], ['color', 'vec3f']], { energy_scale: 1, darkening: 3 }, 0, {
+    gen: next => ({ N: dirIn(next, NDIR), wi: dirIn(next, HEMI), alpha: logU(next, ALPHA), color: next() < 0.1 ? [1, 1, 1] : v3(next, 0, 1) }),
+  }),
+  entry('bsdf_microfacet_estimate_albedo_refraction', [['N', 'dir'], ['wi', 'dir'], ['ior', 'f32']], 3, 0, {
+    call: a => `bsdf_microfacet_estimate_albedo_refraction(${a.join(', ')}, true)`,
+    gen: next => ({ N: dirIn(next, NZ), wi: dirIn(next, HEMI), ior: glassIor(next) }),
+    skip: (ref, test, i) => TIR_EDGE(i[5], i[6]), skipMax: 5e-3, negatives: [TIR_NEG_ALBEDO],
+    branch: i => (i[6] < 1 ? '出射(ior<1)' : '入射(ior>=1)'),
+  }),
+  // 玻璃求值与采样（Cycles 玻璃与原理化透射中 f90 恒为 1，保证全反射时 transmittance == 0）
+  entry('bsdf_microfacet_eval_ggx_glass', GLASS_EVAL_IN, EVAL_OUT, 4 * ULP1, {
+    gen: next => glassEvalGen(next),
+    branch: i => `${i[8] < 0 ? '透射' : '反射'}·${i[10] < 1 ? '出射' : '入射'}`,
+  }),
+  entry('bsdf_microfacet_eval_ggx_glass_singular', GLASS_EVAL_IN, EVAL_OUT, 0, {
+    wgsl: 'bsdf_microfacet_eval_ggx_glass', ref: 'bsdf_microfacet_eval_ggx_glass',
+    gen: next => ({ N: dirIn(next, NZ), wi: dirIn(next, [0.05, 1]), wo: glassEvalWo(next), alpha: logU(next, ALPHA_SINGULAR), ...glassGs(next, 0, true) }),
+  }),
+  entry('bsdf_microfacet_ggx_eval_glass', [...GLASS_EVAL_IN, ['energy_scale', 'f32']], EVAL_OUT, 8 * ULP1, {
+    gen: next => glassEvalGen(next, { energy_scale: linU(next, [1, 2]) }),
+    branch: i => `${i[8] < 0 ? '透射' : '反射'}·${i[10] < 1 ? '出射' : '入射'}`,
+  }),
+  entry('bsdf_microfacet_sample_ggx_glass', [...GLASS_SAMPLE_IN, ['rand', 'vec3f']], SAMPLE_OUT, SAMPLE_ABS, {
+    gen: next => ({ N: dirIn(next, NZ), Ng: dirIn(next, NDIR), wi: dirIn(next, [0.05, 1]), alpha: logU(next, ALPHA_CLOSURE), ...glassGs(next, 0.01, true), rand: [linU(next, RAND), linU(next, RAND), linU(next, RAND)] }),
+    branch: i => (i[10] < 1 ? '出射(ior<1)' : '入射(ior>=1)'),
+    skip: SAMPLE_TIR_GLASS, skipMax: 5e-3, negatives: [GLASS_SAMPLE_ZERO], diagAbs: sampleAbs(4 * ULP1),
+  }),
+  entry('bsdf_microfacet_sample_ggx_glass_singular', [...GLASS_SAMPLE_IN, ['rand', 'vec3f']], SAMPLE_OUT, 8 * ULP1, {
+    wgsl: 'bsdf_microfacet_sample_ggx_glass', ref: 'bsdf_microfacet_sample_ggx_glass',
+    gen: next => ({ N: dirIn(next, NZ), Ng: dirIn(next, NDIR), wi: dirIn(next, [0.05, 1]), alpha: logU(next, ALPHA_SINGULAR), ...glassGs(next, 0.01, true), rand: [linU(next, UNIT), linU(next, UNIT), linU(next, RAND)] }),
+    skip: (ref, test, i) => GRAZING_BOTH(ref) || (i[10] < 1 && TIR_EDGE(i[8], i[10])), skipMax: 5e-3, negatives: [GLASS_SAMPLE_ZERO],
+  }),
+  entry('bsdf_microfacet_sample_ggx_glass_ior1', [...GLASS_SAMPLE_IN, ['rand', 'vec3f']], SAMPLE_OUT, SAMPLE_ABS, {
+    wgsl: 'bsdf_microfacet_sample_ggx_glass', ref: 'bsdf_microfacet_sample_ggx_glass',
+    gen: next => ({ N: dirIn(next, NZ), Ng: dirIn(next, NDIR), wi: dirIn(next, [0.05, 1]), alpha: logU(next, ALPHA_CLOSURE), ...glassGs(next, 0.01, true), ior: linU(next, [1 - 5e-5, 1 + 5e-5]), rand: [linU(next, RAND), linU(next, RAND), linU(next, RAND)] }),
+    skip: GRAZING_BOTH, skipMax: GRAZING_MAX, negatives: [GLASS_SAMPLE_ZERO],
+  }),
+  entry('bsdf_microfacet_ggx_sample_glass', [...GLASS_SAMPLE_IN, ['energy_scale', 'f32'], ['rand', 'vec3f']], SAMPLE_OUT, SAMPLE_ABS, {
+    gen: next => ({ N: dirIn(next, NZ), Ng: dirIn(next, NDIR), wi: dirIn(next, [0.05, 1]), alpha: logU(next, ALPHA_CLOSURE), ...glassGs(next, 0.01, true), energy_scale: linU(next, [1, 2]), rand: [linU(next, RAND), linU(next, RAND), linU(next, RAND)] }),
+    branch: i => (i[10] < 1 ? '出射(ior<1)' : '入射(ior>=1)'),
+    skip: SAMPLE_TIR_GLASS, skipMax: 5e-3, negatives: [GLASS_SAMPLE_ZERO], diagAbs: sampleAbs(8 * ULP1),
+  }),
+  // 纯折射求值与采样
+  entry('bsdf_microfacet_eval_ggx_refraction', REFRACT_EVAL_IN, EVAL_OUT, 4 * ULP1, {
+    gen: next => ({ N: dirIn(next, NZ), wi: dirIn(next, [0.05, 1]), wo: glassEvalWo(next), alpha: logU(next, ALPHA_CLOSURE), ior: glassIor(next) }),
+    branch: i => `${i[8] < 0 ? '透射' : '反射(拒)'}·${i[10] < 1 ? '出射' : '入射'}`,
+    skip: EVAL_TIR_REFRACT, skipMax: 5e-3, negatives: [REFRACT_EVAL_NEG],
+  }),
+  entry('bsdf_microfacet_eval_ggx_refraction_singular', REFRACT_EVAL_IN, EVAL_OUT, 0, {
+    wgsl: 'bsdf_microfacet_eval_ggx_refraction', ref: 'bsdf_microfacet_eval_ggx_refraction',
+    gen: next => ({ N: dirIn(next, NZ), wi: dirIn(next, [0.05, 1]), wo: glassEvalWo(next), alpha: logU(next, ALPHA_SINGULAR), ior: glassIor(next) }),
+  }),
+  entry('bsdf_microfacet_sample_ggx_refraction', [...REFRACT_SAMPLE_IN, ['rand', 'vec2f']], SAMPLE_OUT, SAMPLE_ABS, {
+    gen: next => ({ N: dirIn(next, NZ), Ng: dirIn(next, NDIR), wi: dirIn(next, [0.05, 1]), alpha: logU(next, ALPHA_CLOSURE), ior: glassIor(next), rand: [linU(next, RAND), linU(next, RAND)] }),
+    branch: i => (i[10] < 1 ? '出射(ior<1)' : '入射(ior>=1)'),
+    skip: SAMPLE_TIR_GLASS, skipMax: 5e-3, negatives: [REFRACT_SAMPLE_ZERO], diagAbs: sampleAbs(4 * ULP1),
+  }),
+  entry('bsdf_microfacet_sample_ggx_refraction_singular', [...REFRACT_SAMPLE_IN, ['rand', 'vec2f']], SAMPLE_OUT, 8 * ULP1, {
+    wgsl: 'bsdf_microfacet_sample_ggx_refraction', ref: 'bsdf_microfacet_sample_ggx_refraction',
+    gen: next => ({ N: dirIn(next, NZ), Ng: dirIn(next, NDIR), wi: dirIn(next, [0.05, 1]), alpha: logU(next, ALPHA_SINGULAR), ior: glassIor(next), rand: [linU(next, UNIT), linU(next, UNIT)] }),
+    skip: (ref, test, i) => GRAZING_BOTH(ref) || (i[10] < 1 && TIR_EDGE(i[8], i[10])), skipMax: 5e-3, negatives: [REFRACT_SAMPLE_ZERO],
+  }),
+  entry('bsdf_microfacet_sample_ggx_refraction_ior1', [...REFRACT_SAMPLE_IN, ['rand', 'vec2f']], SAMPLE_OUT, 8 * ULP1, {
+    wgsl: 'bsdf_microfacet_sample_ggx_refraction', ref: 'bsdf_microfacet_sample_ggx_refraction',
+    gen: next => ({ N: dirIn(next, NZ), Ng: dirIn(next, NDIR), wi: dirIn(next, [0.05, 1]), alpha: logU(next, ALPHA_CLOSURE), ior: linU(next, [1 - 5e-5, 1 + 5e-5]), rand: [linU(next, RAND), linU(next, RAND)] }),
+  }),
+  // 常菲涅耳纯反射（薄壁玻璃反射叶）
+  entry('bsdf_microfacet_eval_ggx_constant', CONST_EVAL_IN, EVAL_OUT, 0, {
+    gen: next => ({ N: dirIn(next, NZ), wi: dirIn(next, [0.05, 1]), wo: dirIn(next, [-0.2, 1]), alpha: logU(next, ALPHA_CLOSURE) }),
+  }),
+  entry('bsdf_microfacet_ggx_eval_constant', [...CONST_EVAL_IN, ['energy_scale', 'f32']], EVAL_OUT, 0, {
+    gen: next => ({ N: dirIn(next, NZ), wi: dirIn(next, [0.05, 1]), wo: dirIn(next, [-0.2, 1]), alpha: logU(next, ALPHA_CLOSURE), energy_scale: linU(next, [1, 2]) }),
+  }),
+  entry('bsdf_microfacet_sample_ggx_constant', [...CONST_SAMPLE_IN, ['rand', 'vec2f']], SAMPLE_OUT, SAMPLE_ABS, {
+    gen: next => ({ N: dirIn(next, NZ), Ng: dirIn(next, NDIR), wi: dirIn(next, [0.05, 1]), alpha: logU(next, ALPHA_CLOSURE), rand: [linU(next, RAND), linU(next, RAND)] }),
+    skip: GRAZING, skipMax: GRAZING_MAX, negatives: [CONST_SAMPLE_ZERO], diagAbs: sampleAbs(),
+  }),
+  entry('bsdf_microfacet_ggx_sample_constant', [...CONST_SAMPLE_IN, ['energy_scale', 'f32'], ['rand', 'vec2f']], SAMPLE_OUT, SAMPLE_ABS, {
+    gen: next => ({ N: dirIn(next, NZ), Ng: dirIn(next, NDIR), wi: dirIn(next, [0.05, 1]), alpha: logU(next, ALPHA_CLOSURE), energy_scale: linU(next, [1, 2]), rand: [linU(next, RAND), linU(next, RAND)] }),
+    skip: GRAZING, skipMax: GRAZING_MAX, negatives: [CONST_SAMPLE_ZERO], diagAbs: sampleAbs(),
+  }),
+  // OpenPBR 薄壁玻璃
+  entry('bsdf_thin_glass_fresnel', [['reflection_tint', 'vec3f'], ['transmission_tint', 'vec3f'], ['ior', 'f32'], ['cos_theta_i', 'f32']], { reflectance: 3, transmittance: 3 }, 32 * ULP1, {
+    gen: next => ({
+      reflection_tint: v3(next, 0, 1),
+      transmission_tint: next() < 0.05 ? [0, linU(next, UNIT), 1] : v3(next, 0, 1),
+      ior: logU(next, [1.01, 4]),
+      cos_theta_i: linU(next, [0.02, 1]),
+    }),
+  }),
+  entry('bsdf_thin_glass_transmission_roughness', [['alpha', 'f32', UNIT], ['eta', 'f32', [1, 4]]], 1, 4 * ULP1),
+  entry('bsdf_thin_glass_transmission_eval', [['N_neg', 'dir'], ['wi', 'dir'], ['wo', 'dir'], ['alpha', 'f32'], ['energy_scale', 'f32']], EVAL_OUT, 0, {
+    gen: next => ({ N_neg: dirIn(next, [-1, -1]), wi: dirIn(next, [0.05, 1]), wo: dirIn(next, [-1, 0.2]), alpha: logU(next, ALPHA_CLOSURE), energy_scale: linU(next, [1, 2]) }),
+  }),
+  entry('bsdf_thin_glass_transmission_sample', [['N_neg', 'dir'], ['Ng', 'dir'], ['wi', 'dir'], ['alpha', 'f32'], ['energy_scale', 'f32'], ['rand', 'vec2f']], SAMPLE_OUT, SAMPLE_ABS, {
+    gen: next => ({ N_neg: dirIn(next, [-1, -1]), Ng: dirIn(next, NDIR), wi: dirIn(next, [0.05, 1]), alpha: logU(next, ALPHA_CLOSURE), energy_scale: linU(next, [1, 2]), rand: [linU(next, RAND), linU(next, RAND)] }),
+    skip: GRAZING_BOTH, skipMax: GRAZING_MAX, negatives: [THIN_SAMPLE_ZERO], diagAbs: sampleAbs(),
+  }),
+  entry('bsdf_thin_glass_transmission_sample_singular', [['N_neg', 'dir'], ['Ng', 'dir'], ['wi', 'dir'], ['alpha', 'f32'], ['energy_scale', 'f32'], ['rand', 'vec2f']], SAMPLE_OUT, 8 * ULP1, {
+    wgsl: 'bsdf_thin_glass_transmission_sample', ref: 'bsdf_thin_glass_transmission_sample',
+    gen: next => ({ N_neg: dirIn(next, [-1, -1]), Ng: dirIn(next, NDIR), wi: dirIn(next, [0.05, 1]), alpha: logU(next, ALPHA_SINGULAR), energy_scale: linU(next, [1, 2]), rand: [linU(next, UNIT), linU(next, UNIT)] }),
+  }),
+);

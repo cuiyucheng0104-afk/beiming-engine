@@ -319,6 +319,30 @@ impl KernelFilterTable {
     }
 }
 
+/// 北冥：N2 一次性末尾追加扩展块（pathtrace.wgsl `KernelN2Ext`，2 个 vec4 = 32B，后续 N2b/N2c 复用本块不再改 `Params` 长度）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct KernelN2Ext {
+    /// 场景里是否有可产生透明阴影衰减的光滑薄壁玻璃（非 0 时阴影射线走透明穿透，0 时实体玻璃走快路径阻挡）。
+    pub has_thin_shadow: u32,
+    /// 预留给 N2c 体积散射弹射上限。
+    pub max_volume_bounce: u32,
+    /// 预留给 N2c 世界体积槽位（`0xffffffff` 表示无）。
+    pub world_volume: u32,
+    /// 预留给 N2c 是否有物体体积。
+    pub has_object_volumes: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+    pub reserved2: u32,
+    pub reserved3: u32,
+}
+
+impl Default for KernelN2Ext {
+    fn default() -> Self {
+        Self { has_thin_shadow: 0, max_volume_bounce: 0, world_volume: u32::MAX, has_object_volumes: 0, reserved0: 0, reserved1: 0, reserved2: 0, reserved3: 0 }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
 pub struct Params {
@@ -387,6 +411,8 @@ pub struct Params {
     pub table_first_ext: [[u32; 4]; 2],
     /// 北冥：像素滤波的表（`KernelFilterTable`），归成像一路。
     pub filter_table: KernelFilterTable,
+    /// 北冥：N2 扩展块（`KernelN2Ext`），归 N2 节点图线（N2a 薄壁阴影 + N2c 体积预留）。
+    pub n2: KernelN2Ext,
 }
 
 /// Room the live view's in-place geometry edits grow into (live/edits.rs `edit_geometry`), past the scene's own data:
@@ -826,7 +852,7 @@ impl KernelVariant {
     }
 
     /// The flags of the kernel's conditional translation (pathtrace.wgsl's head).
-    pub fn flags(&self) -> [(&'static str, bool); 15] {
+    pub fn flags(&self) -> [(&'static str, bool); 16] {
         let k = &self.switches;
         [
             ("hwrt", self.hwrt),
@@ -844,6 +870,7 @@ impl KernelVariant {
             ("pixel_filter", self.pixel_filter),
             ("sample_clamp", self.sample_clamp),
             ("light_passes", self.light_passes),
+            ("n2_closures", (self.features & F_TRANSMISSION) != 0),
         ]
     }
 
@@ -1450,6 +1477,9 @@ impl Kernel {
 
 // Kernel features (`override FEAT` in pathtrace.wgsl).
 pub const F_MASKED: u32 = 1;
+/// 北冥：Cycles 透射 / 玻璃 / 折射 / 薄壁（N2a）。同时进 `F_SOURCE` 开启 WESL `n2_closures` 变体位（`MAX_CLOSURE = 6u`）。
+/// 非 N2 场景不置此位，着色器源码与非 N2 基线逐字一致。
+pub const F_TRANSMISSION: u32 = 1 << 1;
 pub const F_FOG: u32 = 64;
 pub const F_VOLUME: u32 = 128;
 pub const F_TEX: u32 = 256;
@@ -1521,8 +1551,8 @@ fn light_tiles_of(var: Option<&str>, android: bool) -> bool {
 }
 /// Local lights the kernel sums exactly (pathtrace.wgsl `RIS_EXACT`; the test below holds the two together).
 pub const RIS_EXACT: usize = 8;
-/// The features that change the kernel's source (an `@if` flag) rather than switch code in it (`FEAT`): none.
-pub const F_SOURCE: u32 = 0;
+/// The features that change the kernel's source (an `@if` flag) rather than switch code in it (`FEAT`).
+pub const F_SOURCE: u32 = F_TRANSMISSION;
 /// The sky's aerial perspective (SkyAtmosphere `aerialPerspective`; pathtrace.wgsl `aerial_tr`) on every path segment
 /// that ends on a surface: compiled out where no scene has it. (Bit 23 is left to INSTANCE_BIT below.)
 pub const F_AERIAL: u32 = 1 << 24;
@@ -1619,6 +1649,12 @@ pub fn features_of(ms: &[crate::scene::GpuMaterial], environment: u32, textures:
     }
     if ms.iter().any(|m| m.flags & crate::scene::MATERIAL_FLAG_ANISOTROPIC != 0) {
         f |= F_ANISOTROPIC;
+    }
+    if ms.iter().any(|m| {
+        let class = (m.flags & crate::scene::MATERIAL_FLAG_CLASS_MASK) >> crate::scene::MATERIAL_FLAG_CLASS_SHIFT;
+        (m.flags & crate::scene::MATERIAL_FLAG_CYCLES_TRANSMISSION) != 0 || class == crate::scene::MATERIAL_CLASS_GLASS || class == crate::scene::MATERIAL_CLASS_REFRACTION
+    }) {
+        f |= F_TRANSMISSION;
     }
     if huge(groups, instanced) {
         f |= F_HUGE;
@@ -2021,6 +2057,7 @@ impl Gpu {
             (Table::GgxGenSchlickIorS, bytemuck::cast_slice(&crate::ggx_gen_schlick_tables()[..crate::GGX_GEN_SCHLICK_LEN]), 0),
             (Table::GgxGenSchlickS, bytemuck::cast_slice(&crate::ggx_gen_schlick_tables()[crate::GGX_GEN_SCHLICK_LEN..]), 0),
             (Table::Patterns, bytemuck::cast_slice(&scene.patterns), 0),
+            (Table::GgxGlassTables, bytemuck::cast_slice(crate::ggx_glass_tables()), 0),
         ];
         assert!(parts.iter().enumerate().all(|(k, p)| p.0.index() == k), "the tables in `Table`'s order");
         storage_fits("各张表", Heap::<Table>::size_for(&parts.map(|p| (p.1.len() + p.2) as u64)), limit)?;
@@ -2861,7 +2898,7 @@ mod tests {
     #[test]
     fn feature_bits_are_distinct() {
         let all = [
-            ("F_MASKED", F_MASKED), ("F_FOG", F_FOG), ("F_VOLUME", F_VOLUME), ("F_TEX", F_TEX), ("F_FUNC", F_FUNC),
+            ("F_MASKED", F_MASKED), ("F_TRANSMISSION", F_TRANSMISSION), ("F_FOG", F_FOG), ("F_VOLUME", F_VOLUME), ("F_TEX", F_TEX), ("F_FUNC", F_FUNC),
             ("F_GLASS", F_GLASS), ("F_COAT", F_COAT), ("F_HUGE", F_HUGE), ("F_INST", F_INST), ("F_MEDIA", F_MEDIA), ("F_PEMIT", F_PEMIT),
             ("F_HMEDIA", F_HMEDIA), ("F_PROC", F_PROC), ("F_TINT", F_TINT), ("F_UNLIT", F_UNLIT), ("F_BACKGROUND", F_BACKGROUND),
             ("F_VCOLOR", F_VCOLOR), ("F_AERIAL", F_AERIAL), ("F_GRID", F_GRID), ("F_LISTS", F_LISTS),
@@ -3783,7 +3820,7 @@ mod tests {
         };
         let d = &g.device;
         let info = g.adapter.get_info();
-        let prelude = "fn lookup_table_fetch(i: i32) -> f32 { return 0.0; }\nfn table_ggx_gen_schlick_ior_s() -> i32 { return 0; }\nfn table_ggx_gen_schlick_s() -> i32 { return 0; }\n";
+        let prelude = "fn lookup_table_fetch(i: i32) -> f32 { return 0.0; }\nfn table_ggx_gen_schlick_ior_s() -> i32 { return 0; }\nfn table_ggx_gen_schlick_s() -> i32 { return 0; }\nfn table_ggx_glass_E() -> i32 { return 0; }\nfn table_ggx_glass_Eavg() -> i32 { return 0; }\nfn table_ggx_glass_inv_E() -> i32 { return 0; }\nfn table_ggx_glass_inv_Eavg() -> i32 { return 0; }\n";
         let shared = format!(
             "{prelude}\n{}\n{}\n{}\n{}\n",
             include_str!("../../shaders/microfacet.wgsl"),

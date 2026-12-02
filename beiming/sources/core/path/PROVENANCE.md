@@ -389,6 +389,14 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 - `shaders/shader.wgsl`：`shader_eval_inputs` 前后各加一对只有注释的拼接标记（`node-graph-functions`、`node-graph-dispatch`）。
 - `src/gpu.rs`：`Kernel` 多两段节点图代码（进内核的哈希），`kernel_source` 把它们与上游的三种函数一起拼进模板；`svm.wgsl` 不在内核的文件列表里，只随节点图拼进去。`src/scene.rs`：`Scene::graphs`。`src/pack.rs`：`Material::graph`，`build` 时编译。
 
+### 原理化透射、玻璃、折射与薄壁玻璃（N2a，1.2.12）
+
+照 Cycles v5.2.3（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee`）移植实体 GGX 玻璃（含多散射 4 表能量补偿与广义 Schlick 反射+折射+全内反射+奇异态）、GGX 纯折射与 OpenPBR 薄壁玻璃（双瓣解析菲涅耳与 Kulla-Conty 透射增粗、光滑态非相机射线透明穿透与彩色衰减阴影）：
+
+- `../shaders/ggx_glass.tables`（新文件，Apache-2.0，数据）：原样提取自 Cycles `scene/shader.tables` 的 `table_ggx_glass_E[4096]`、`table_ggx_glass_Eavg[256]`、`table_ggx_glass_inv_E[4096]`、`table_ggx_glass_inv_Eavg[256]`（共 8704 个 f32），经 `src/heap.rs` `Table::GgxGlassTables` 上传至表缓冲 `table_first_ext[1].x`。
+- `../shaders/util.wgsl`（Apache-2.0）与 `../shaders/microfacet.wgsl`（BSD-3-Clause）：补充 `LABEL_TRANSMIT`、`LABEL_TRANSPARENT`、`power_vec3`、`refract_angle`（`kernel/closure/bsdf_util.h`）、`fresnel_dielectric_ccl_cos_t`、`generalized_schlick_fresnel_cos_t`、`microfacet_ggx_preserve_energy_glass`、`bsdf_microfacet_setup_fresnel_generalized_schlick_glass`、`bsdf_microfacet_setup_fresnel_constant`、`bsdf_microfacet_estimate_albedo_refraction`、`bsdf_microfacet_{eval,ggx_eval,sample,ggx_sample}_ggx_glass`、`bsdf_microfacet_{eval,sample}_ggx_refraction`、`bsdf_microfacet_{eval,ggx_eval,sample,ggx_sample}_ggx_constant`、`bsdf_thin_glass_{fresnel,transmission_roughness,transmission_eval,transmission_sample}`（`kernel/closure/bsdf_microfacet.h`）。
+- `shaders/pathtrace.wgsl`、`shaders/shader.wgsl`、`shaders/closure.wgsl`、`shaders/light.wgsl`、`shaders/integrator.wgsl`、`src/{heap,scene,lib,gpu,pack,nodegraph,merged}.rs`：启用 `Material` slot 20.z `cycles_transmission` / 20.w `volume_index`、`MATERIAL_FLAG_{CYCLES_TRANSMISSION,THIN_WALLED}`、`MATERIAL_CLASS_{GLASS,REFRACTION}`、`F_TRANSMISSION`（进 `F_SOURCE` 开 WESL 变体位 `n2_closures` 扩 `MAX_CLOSURE = 6u` 并全量按 `ptr<function, ShadingPoint>` 传递）、`Params.n2`（`KernelN2Ext` 32B）、闭包号 `5..7`；收紧 `integrator.wgsl` `through` 仅限 `CLOSURE_LEGACY` 保留光滑玻璃面光焦散；在 `n2_closures` 下把移植闭包的环境与发光面直接光改走 `film_add_direct`（不动 `film.wgsl` 即补齐 `transmissionDirect` 分账）并补光滑薄壁玻璃透明穿透与 `shadow_tr_cycles` 透明阴影。
+
 ## 沿用上游名字的地方
 
 - **环境变量**。内核读的开关仍叫上游的名字（`THREERT_` 开头），例如 `THREERT_SEED`（随机数种子）、`THREERT_HWRT`、`THREERT_MERGED`、`THREERT_LOOP_GUARD`、`THREERT_PIPELINE_CACHE`、`THREERT_INSTANCING` 等。这次不改：上游自带的 JavaScript 工具还在给它们赋值，改名要和场景入口一起换。

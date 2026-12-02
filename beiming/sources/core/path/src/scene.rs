@@ -412,18 +412,20 @@ pub struct GpuMaterial {
     pub pattern_first: u32,
     pub pattern_count: u32,
     /// 第 20 格。各向异性（0 到 1，Cycles 原理化 BSDF 的 Anisotropic）与它的旋转（圈数，Anisotropic Rotation）；
-    /// 默认 0、0。z、w 预留，全 0。
+    /// `cycles_transmission`：Cycles 原理化透射权重（与上游 ThreeRT `layer[0]` 物理隔离）；
+    /// `volume_index`：物体体积表下标（`u32::MAX` 表示无体积，预留给 N2c）。
     pub anisotropic: f32,
     pub anisotropic_rotation: f32,
-    pub reserved20: [f32; 2],
+    pub cycles_transmission: f32,
+    pub volume_index: u32,
     /// 第 21 到 25 格，预留，全 0。
     pub reserved: [[f32; 4]; 5],
 }
 
 impl Default for GpuMaterial {
-    /// 边缘色白、高光等级 0.5，其余全 0（前 18 格与上游原来的全 0 默认值一样）。
+    /// 边缘色白、高光等级 0.5、无体积（`u32::MAX`），其余全 0（前 18 格与上游原来的全 0 默认值一样）。
     fn default() -> Self {
-        GpuMaterial { specular_tint: [1.0; 3], specular_ior_level: 0.5, ..bytemuck::Zeroable::zeroed() }
+        GpuMaterial { specular_tint: [1.0; 3], specular_ior_level: 0.5, volume_index: u32::MAX, ..bytemuck::Zeroable::zeroed() }
     }
 }
 
@@ -455,17 +457,41 @@ pub const MATERIAL_FLAG_NO_LEGACY_FUNCTION: u32 = 1 << 1;
 /// 北冥：这个材质可能各向异性（参数 `anisotropic` 大于 0，或节点图接了 `anisotropic`）：节点图带切线。场景里有这样的材质时
 /// 内核编进各向异性的闭包（`gpu::F_ANISOTROPIC`）；着色器不读这一位。
 pub const MATERIAL_FLAG_ANISOTROPIC: u32 = 1 << 2;
+/// 北冥：Cycles 原理化透射（读 `cycles_transmission` 与 `layer[1]`，与 ThreeRT `F_GLASS`/`layer[0]` 物理隔离）。
+pub const MATERIAL_FLAG_CYCLES_TRANSMISSION: u32 = 1 << 3;
+/// 北冥：OpenPBR 薄壁电介质（Thin Wall），仅对 Cycles 原理化透射生效。
+pub const MATERIAL_FLAG_THIN_WALLED: u32 = 1 << 4;
 pub const MATERIAL_FLAG_CLASS_SHIFT: u32 = 8;
 pub const MATERIAL_FLAG_CLASS_MASK: u32 = 0xf << 8;
 pub const MATERIAL_CLASS_SURFACE: u32 = 0;
 pub const MATERIAL_CLASS_EMISSION: u32 = 1;
 pub const MATERIAL_CLASS_TRANSPARENT: u32 = 2;
 pub const MATERIAL_CLASS_TOON: u32 = 3;
+/// 北冥：独立 Glass BSDF（Cycles `ShaderNodeBsdfGlass`）。
+pub const MATERIAL_CLASS_GLASS: u32 = 4;
+/// 北冥：独立 Refraction BSDF（Cycles `ShaderNodeBsdfRefraction`）。
+pub const MATERIAL_CLASS_REFRACTION: u32 = 5;
 
-/// 上传用的材质表：每个材质的能量补偿位（`MATERIAL_FLAG_MULTISCATTER`）按全局开关写，别的原样。能量补偿现在是
-/// 整个渲染一个开关（预设的 `energyCompensation`，非 0 即开），所以只在这一处写，各构造处不管这一位。
+/// 上传用的材质表：每个材质的能量补偿位（`MATERIAL_FLAG_MULTISCATTER`）按全局开关写，别的原样。
+/// 独立 `MATERIAL_CLASS_GLASS` 按自身 `distribution`（`multi_ggx` / `ggx`）决定开不开能量补偿，全局开时不强行覆写；
+/// `MATERIAL_CLASS_REFRACTION` 在 Cycles 中恒不做多散射；全局关时一律清掉（供负对照关闭能量补偿）。
 pub fn with_energy_compensation(materials: &[GpuMaterial], on: bool) -> Vec<GpuMaterial> {
-    materials.iter().map(|m| GpuMaterial { flags: if on { m.flags | MATERIAL_FLAG_MULTISCATTER } else { m.flags & !MATERIAL_FLAG_MULTISCATTER }, ..*m }).collect()
+    materials
+        .iter()
+        .map(|m| {
+            let class = (m.flags & MATERIAL_FLAG_CLASS_MASK) >> MATERIAL_FLAG_CLASS_SHIFT;
+            let flags = if !on {
+                m.flags & !MATERIAL_FLAG_MULTISCATTER
+            } else if class == MATERIAL_CLASS_GLASS {
+                m.flags
+            } else if class == MATERIAL_CLASS_REFRACTION {
+                m.flags & !MATERIAL_FLAG_MULTISCATTER
+            } else {
+                m.flags | MATERIAL_FLAG_MULTISCATTER
+            };
+            GpuMaterial { flags, ..*m }
+        })
+        .collect()
 }
 
 #[repr(C)]

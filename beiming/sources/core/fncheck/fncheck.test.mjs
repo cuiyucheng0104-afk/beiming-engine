@@ -8,7 +8,7 @@ import process from 'node:process';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import { OUT, buildRenderer, sourceKey } from '../chassis/build.mjs';
-import { binDirections, binGrid, chi2Test, directionChi2, gammaQ, ggxAlbedo, gridChi2, mcMean, polygonIrradiance, reciprocity, reciprocityOf } from './checks.mjs';
+import { binDirections, binGrid, chi2Test, directionChi2, gammaQ, ggxAlbedo, ggxGlassAlbedo, gridChi2, mcMean, polygonIrradiance, reciprocity, reciprocityOf, transmissionReciprocity } from './checks.mjs';
 import { compare, ulpBias, ulpOf } from './compare.mjs';
 import { LUT_PRELUDE, PAGE, collectOutputs, runGpu } from './gpu.mjs';
 import { FILTER_TABLES, FUNCTIONS, crs, dot3, outWidth, width } from './registry.mjs';
@@ -442,6 +442,18 @@ const NEW = [
   'bsdf_microfacet_eval_ggx_generalized_schlick_aniso', 'bsdf_microfacet_eval_ggx_generalized_schlick_aniso_singular', 'bsdf_microfacet_ggx_eval_generalized_schlick_aniso',
   'bsdf_microfacet_sample_ggx_generalized_schlick_aniso', 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick_aniso',
   'svm_node_tangent_radial_x', 'svm_node_tangent_radial_y', 'svm_node_tangent_radial_z',
+  // 透射 / 玻璃 / 折射 / 薄壁玻璃与 4 张玻璃能量补偿表（N2a）
+  'refract_angle', 'fresnel_dielectric_ccl_cos_t', 'fresnel_dielectric_ccl_cos_t_inside', 'generalized_schlick_fresnel_cos_t',
+  'lookup_table_read_ggx_glass_E', 'lookup_table_read_ggx_glass_Eavg', 'lookup_table_read_ggx_glass_inv_E', 'lookup_table_read_ggx_glass_inv_Eavg',
+  'microfacet_ggx_preserve_energy_glass', 'bsdf_microfacet_setup_fresnel_generalized_schlick_glass', 'bsdf_microfacet_setup_fresnel_generalized_schlick_glass_plain',
+  'bsdf_microfacet_setup_fresnel_constant', 'bsdf_microfacet_estimate_albedo_refraction',
+  'bsdf_microfacet_eval_ggx_glass', 'bsdf_microfacet_eval_ggx_glass_singular', 'bsdf_microfacet_ggx_eval_glass',
+  'bsdf_microfacet_sample_ggx_glass', 'bsdf_microfacet_sample_ggx_glass_singular', 'bsdf_microfacet_sample_ggx_glass_ior1', 'bsdf_microfacet_ggx_sample_glass',
+  'bsdf_microfacet_eval_ggx_refraction', 'bsdf_microfacet_eval_ggx_refraction_singular',
+  'bsdf_microfacet_sample_ggx_refraction', 'bsdf_microfacet_sample_ggx_refraction_singular', 'bsdf_microfacet_sample_ggx_refraction_ior1',
+  'bsdf_microfacet_eval_ggx_constant', 'bsdf_microfacet_ggx_eval_constant', 'bsdf_microfacet_sample_ggx_constant', 'bsdf_microfacet_ggx_sample_constant',
+  'bsdf_thin_glass_fresnel', 'bsdf_thin_glass_transmission_roughness',
+  'bsdf_thin_glass_transmission_eval', 'bsdf_thin_glass_transmission_sample', 'bsdf_thin_glass_transmission_sample_singular',
 ];
 
 // 成像一路：像素滤波的滤波函数与建表（宿主一侧），查表与夹取（内核）
@@ -510,14 +522,18 @@ test('端到端：故意把一个 WGSL 函数改错一项，报出是哪个函�
     // 一般那一支（exponent ≥ 0）不经它，照旧合格
     ['return (f.x + f.y) * (1.0 / 2.0);', 'return (f.x + f.y) * 0.51;', ['fresnel_dielectric_ccl', 'fresnel_dielectric_ccl_inside', 'generalized_schlick_fresnel', 'microfacet_fresnel_generalized_schlick',
       'bsdf_microfacet_eval_ggx_generalized_schlick', 'bsdf_microfacet_ggx_eval_generalized_schlick', 'bsdf_microfacet_sample_ggx_generalized_schlick', 'bsdf_microfacet_sample_ggx_generalized_schlick_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick',
-      'bsdf_microfacet_eval_ggx_generalized_schlick_aniso', 'bsdf_microfacet_ggx_eval_generalized_schlick_aniso', 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso', 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick_aniso'], 2, 1],
+      'bsdf_microfacet_eval_ggx_generalized_schlick_aniso', 'bsdf_microfacet_ggx_eval_generalized_schlick_aniso', 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso', 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick_aniso',
+      'bsdf_microfacet_estimate_albedo_refraction', 'bsdf_microfacet_eval_ggx_glass', 'bsdf_microfacet_ggx_eval_glass'], 2, 1],
     // 电介质的 F0：(ior − 1)/(ior + 1) 的平方漏掉平方（电介质高光的 (F0, eta) 也经它）。能量补偿也用它（s = (Fss − F0)/(1 − F0)，改错之后 F0
     // 总大于 Fss、s 被夹成 0）：只有反射的那一项（transmission_tint 全 0、exponent 取负）判得出；建立闭包原来那一项的 transmission_tint
     // 在 [0, 1] 里取，走不到用 s 的那一支，所以不在名单里
     ['return sqr((ior - 1.0) / (ior + 1.0));', 'return (ior - 1.0) / (ior + 1.0);', ['F0_from_ior', 'principled_specular_f0_eta', 'generalized_schlick_fresnel', 'microfacet_fresnel_generalized_schlick', 'bsdf_microfacet_setup_fresnel_generalized_schlick_reflection',
       'bsdf_microfacet_eval_ggx_generalized_schlick', 'bsdf_microfacet_ggx_eval_generalized_schlick', 'bsdf_microfacet_sample_ggx_generalized_schlick', 'bsdf_microfacet_sample_ggx_generalized_schlick_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick',
       'bsdf_microfacet_setup_fresnel_generalized_schlick_aniso_reflection',
-      'bsdf_microfacet_eval_ggx_generalized_schlick_aniso', 'bsdf_microfacet_ggx_eval_generalized_schlick_aniso', 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso', 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick_aniso'], 1, 1],
+      'bsdf_microfacet_eval_ggx_generalized_schlick_aniso', 'bsdf_microfacet_ggx_eval_generalized_schlick_aniso', 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso', 'bsdf_microfacet_sample_ggx_generalized_schlick_aniso_singular', 'bsdf_microfacet_ggx_sample_generalized_schlick_aniso',
+      'generalized_schlick_fresnel_cos_t', 'bsdf_microfacet_eval_ggx_glass', 'bsdf_microfacet_ggx_eval_glass',
+      'bsdf_microfacet_sample_ggx_glass', 'bsdf_microfacet_sample_ggx_glass_singular', 'bsdf_microfacet_sample_ggx_glass_ior1', 'bsdf_microfacet_ggx_sample_glass',
+      'bsdf_thin_glass_fresnel'], 1, 1],
     // 层间权重：剩下的权重多乘 0.99（标准为 0 的组被测也是 0，最差一组落在标准不为 0 的组上）
     ['return weight * saturate(1.0 - reduce_max(safe_divide_color(layer_albedo, weight)));', 'return 0.99 * weight * saturate(1.0 - reduce_max(safe_divide_color(layer_albedo, weight)));', ['closure_layering_weight'], 6, 3],
     // 漫反射：求值的 1/π 改成 0.32
@@ -669,7 +685,7 @@ test('端到端：GGX 求值的 1/|H| 改回原式或故意偏半个末位、着
   // 结果故意偏半个末位（再乘 1 + 2⁻²⁴），偏 1.5 个末位，必须判不过
   const PEAK = ['bsdf_microfacet_eval_ggx_peak_bias', 'bsdf_microfacet_eval_ggx_generalized_schlick_peak_bias'];
   const site = 'let inv_len_H = inverse_len(H);', last = 'return fma(y * 0.5, fma(-l2 * y, y, 1.0), y);';
-  assert.equal(src.split(site).length, 5, 'microfacet.wgsl 的四处求值应各调一次 inverse_len');
+  assert.equal(src.split(site).length, 8, 'microfacet.wgsl 的七处求值应各调一次 inverse_len');
   assert.ok(usrc.includes(last), `util.wgsl 里找不到：${last}`);
   for (const [what, wgsl] of [
     ['改回原式', { [file]: src.replaceAll(site, 'let inv_len_H = safe_divide(1.0, len_ccl(H));') }],
@@ -1430,5 +1446,237 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
     assert.ok(row[17] > 0 && row[18] > 0 && row[19] > 0, `${label} 金属 GGX 采样丢失：label=${row[17]} eval=${row[18]} pdf=${row[19]}`);
     assert.ok(row[20] > 0 && row[21] > 0, `${label} 电介质 GGX 求值丢失：eval=${row[20]} pdf=${row[21]}`);
     assert.ok(row[22] > 0 && row[23] > 0, `${label} 电介质 GGX 采样丢失：label=${row[22]} eval=${row[23]}`);
+  }
+});
+
+// ------------------------------------------------------------------------------------------------ 透射 / 玻璃 / 折射 / 薄壁玻璃（N2a）
+
+test('端到端：N2a 透射/玻璃/折射/薄壁玻璃的 WGSL 函数逐一故意改错一项，报出是哪个函数', { timeout: 900_000 }, async t => {
+  const micro = 'shaders/microfacet.wgsl', msrc = await readFile(`${CORE}/${micro}`, 'utf8');
+  const N2A_BSDF = [
+    'refract_angle', 'fresnel_dielectric_ccl_cos_t', 'fresnel_dielectric_ccl_cos_t_inside', 'generalized_schlick_fresnel_cos_t',
+    'microfacet_ggx_preserve_energy_glass', 'bsdf_microfacet_setup_fresnel_generalized_schlick_glass', 'bsdf_microfacet_setup_fresnel_generalized_schlick_glass_plain',
+    'bsdf_microfacet_setup_fresnel_constant', 'bsdf_microfacet_estimate_albedo_refraction',
+    'bsdf_microfacet_eval_ggx_glass', 'bsdf_microfacet_eval_ggx_glass_singular', 'bsdf_microfacet_ggx_eval_glass',
+    'bsdf_microfacet_sample_ggx_glass', 'bsdf_microfacet_sample_ggx_glass_singular', 'bsdf_microfacet_sample_ggx_glass_ior1', 'bsdf_microfacet_ggx_sample_glass',
+    'bsdf_microfacet_eval_ggx_refraction', 'bsdf_microfacet_eval_ggx_refraction_singular',
+    'bsdf_microfacet_sample_ggx_refraction', 'bsdf_microfacet_sample_ggx_refraction_singular', 'bsdf_microfacet_sample_ggx_refraction_ior1',
+    'bsdf_microfacet_eval_ggx_constant', 'bsdf_microfacet_ggx_eval_constant', 'bsdf_microfacet_sample_ggx_constant', 'bsdf_microfacet_ggx_sample_constant',
+    'bsdf_thin_glass_fresnel', 'bsdf_thin_glass_transmission_roughness',
+    'bsdf_thin_glass_transmission_eval', 'bsdf_thin_glass_transmission_sample', 'bsdf_thin_glass_transmission_sample_singular',
+  ];
+  const mut = (fnName, a, b) => {
+    const body = fnBody(msrc, fnName);
+    const patched = body.replace(a, b);
+    assert.notEqual(patched, body, `${fnName} 里找不到 ${a}`);
+    return [body, patched];
+  };
+  for (const [fnName, a, b, expect, nIn, nOut] of [
+    ['refract_angle', '- inv_eta * incident;', '+ inv_eta * incident;',
+      ['refract_angle', 'bsdf_microfacet_sample_ggx_glass', 'bsdf_microfacet_sample_ggx_glass_singular', 'bsdf_microfacet_sample_ggx_glass_ior1', 'bsdf_microfacet_ggx_sample_glass', 'bsdf_microfacet_sample_ggx_refraction', 'bsdf_microfacet_sample_ggx_refraction_singular', 'bsdf_microfacet_sample_ggx_refraction_ior1'], 8, 3],
+    ['fresnel_dielectric_ccl_cos_t', 'return FresnelDielectricCosT((sqr(r_s) + sqr(r_p)) * 0.5, cos_theta_t);', 'return FresnelDielectricCosT((sqr(r_s) + sqr(r_p)) * 0.51, cos_theta_t);',
+      ['fresnel_dielectric_ccl_cos_t', 'fresnel_dielectric_ccl_cos_t_inside', 'generalized_schlick_fresnel_cos_t', 'bsdf_microfacet_sample_ggx_glass', 'bsdf_microfacet_sample_ggx_glass_singular', 'bsdf_microfacet_ggx_sample_glass', 'bsdf_thin_glass_fresnel'], 2, 2],
+    ['microfacet_ggx_preserve_energy_glass', 'let z = sqrt(abs((ior - 1.0) / (ior + 1.0)));', 'let z = abs((ior - 1.0) / (ior + 1.0));',
+      ['microfacet_ggx_preserve_energy_glass', 'bsdf_microfacet_setup_fresnel_generalized_schlick_glass'], 11, 4],
+    ['bsdf_microfacet_setup_fresnel_generalized_schlick_glass', 'let f0 = saturate(f0_in);', 'let f0 = saturate(f0_in) * 0.9;',
+      ['bsdf_microfacet_setup_fresnel_generalized_schlick_glass', 'bsdf_microfacet_setup_fresnel_generalized_schlick_glass_plain'], 21, 7],
+    ['bsdf_microfacet_setup_fresnel_constant', 'return microfacet_ggx_preserve_energy(N, wi, alpha, color);', 'return microfacet_ggx_preserve_energy(N, wi, alpha, color * 0.9);',
+      ['bsdf_microfacet_setup_fresnel_constant'], 10, 4],
+    ['bsdf_microfacet_eval_ggx_glass', 'let common_ = D / cos_NI * select(0.25, sqr(ior * inv_len_H) * abs(cos_HI * dot(H, wo)), is_transmission);', 'let common_ = D / cos_NI * select(0.26, sqr(ior * inv_len_H) * abs(cos_HI * dot(H, wo)), is_transmission);',
+      ['bsdf_microfacet_eval_ggx_glass', 'bsdf_microfacet_ggx_eval_glass'], 24, 4],
+    ['bsdf_microfacet_ggx_eval_glass', 'return MicrofacetEval(energy_scale * r.eval, r.pdf);', 'return MicrofacetEval(r.eval, r.pdf);',
+      ['bsdf_microfacet_ggx_eval_glass'], 25, 4],
+    ['bsdf_microfacet_sample_ggx_glass', 'let pdf_reflect = average(reflectance) / average(reflectance + transmittance);', 'let pdf_reflect = 0.5;',
+      ['bsdf_microfacet_sample_ggx_glass', 'bsdf_microfacet_sample_ggx_glass_singular', 'bsdf_microfacet_sample_ggx_glass_ior1', 'bsdf_microfacet_ggx_sample_glass'], 27, 8],
+    ['bsdf_microfacet_ggx_sample_glass', 'r.eval *= energy_scale;', 'r.eval *= 1.0;',
+      ['bsdf_microfacet_ggx_sample_glass'], 28, 8],
+    ['bsdf_microfacet_eval_ggx_refraction', 'let common_ = D / cos_NI * sqr(ior * inv_len_H) * abs(cos_HI * dot(H, wo));', 'let common_ = D / cos_NI * sqr(ior * inv_len_H) * abs(cos_HI * dot(H, wo)) * 1.05;',
+      ['bsdf_microfacet_eval_ggx_refraction'], 11, 4],
+    ['bsdf_microfacet_sample_ggx_refraction', 'let common_ = D / cos_NI * abs(cos_HI * cos_HO) / sqr(cos_HO + cos_HI * m_inv_eta);', 'let common_ = D / cos_NI * abs(cos_HI * cos_HO) / sqr(cos_HO + cos_HI * m_inv_eta) * 1.05;',
+      ['bsdf_microfacet_sample_ggx_refraction'], 13, 8],
+    ['bsdf_microfacet_eval_ggx_constant', 'let common_ = D / cos_NI * 0.25;', 'let common_ = D / cos_NI * 0.26;',
+      ['bsdf_microfacet_eval_ggx_constant', 'bsdf_microfacet_ggx_eval_constant', 'bsdf_thin_glass_transmission_eval'], 10, 4],
+    ['bsdf_microfacet_sample_ggx_constant', 'let common_ = D / cos_NI * 0.25;', 'let common_ = D / cos_NI * 0.26;',
+      ['bsdf_microfacet_sample_ggx_constant', 'bsdf_microfacet_ggx_sample_constant', 'bsdf_thin_glass_transmission_sample'], 12, 8],
+    ['bsdf_thin_glass_fresnel', 'let r_reflectance = r1 + r_transmittance * r2 * c;', 'let r_reflectance = r1;',
+      ['bsdf_thin_glass_fresnel'], 8, 6],
+    ['bsdf_thin_glass_transmission_roughness', '3.4 * (eta - 1.0)', '3.0 * (eta - 1.0)',
+      ['bsdf_thin_glass_transmission_roughness'], 2, 1],
+    ['bsdf_thin_glass_transmission_eval', 'reflect(wi, N_neg)', '-wi',
+      ['bsdf_thin_glass_transmission_eval'], 11, 4],
+    ['bsdf_thin_glass_transmission_sample', 'var r = bsdf_microfacet_ggx_sample_constant(N_neg, -Ng, reflect(wi, N_neg), alpha, energy_scale, rand);', 'var r = bsdf_microfacet_ggx_sample_constant(N_neg, -Ng, reflect(wi, N_neg), alpha, energy_scale * 0.9, rand);',
+      ['bsdf_thin_glass_transmission_sample'], 13, 8],
+  ]) {
+    await breakOne(t, micro, msrc, ...mut(fnName, a, b), expect, nIn, nOut, N2A_BSDF);
+  }
+});
+
+// N2a 双半球 χ²：Cycles bsdf_microfacet_eval 对透射不滤非物理折射锥（上游 TODO），而 sample 仅在合法折射锥内采样；
+// 因此 PDF 包装按物理折射锥（cos_NH·sgn(ior−1) > 0 且 cos_HI·cos_HO < 0）置零锥外，若 sample 逸出合法锥 χ² 会立即报 zeroBin (p=0)。
+const GLASS_CHI2_HELPERS = `
+fn chi2_glass_wi(cos_i: f32) -> vec3f {
+  return vec3f(sqrt(max(1.0 - cos_i * cos_i, 0.0)), 0.0, cos_i);
+}
+fn chi2_valid_refract_cone(N: vec3f, wi: vec3f, wo: vec3f, ior: f32) -> bool {
+  let H = -(ior * wo + wi);
+  let inv = inverse_len(H);
+  if (inv == 0.0) { return false; }
+  let hn = H * inv;
+  let sgn = select(-1.0, 1.0, ior > 1.0);
+  return (dot(N, hn) * sgn > 0.0) && (dot(hn, wi) * dot(hn, wo) < 0.0);
+}
+fn chi2_glass_sample(u: vec3f, alpha: f32, cos_i: f32, ior: f32) -> vec4f {
+  let N = vec3f(0.0, 0.0, 1.0);
+  let f0 = vec3f(F0_from_ior(ior));
+  let s = bsdf_microfacet_ggx_sample_glass(N, N, chi2_glass_wi(cos_i), alpha, ior, f0, vec3f(1.0), -ior, vec3f(1.0), vec3f(0.85), 1.0, u);
+  return vec4f(s.wo, f32(s.label != LABEL_NONE));
+}
+fn chi2_glass_pdf(wo: vec3f, alpha: f32, cos_i: f32, ior: f32) -> f32 {
+  let N = vec3f(0.0, 0.0, 1.0);
+  let wi = chi2_glass_wi(cos_i);
+  if (wo.z < 0.0 && !chi2_valid_refract_cone(N, wi, wo, ior)) { return 0.0; }
+  let f0 = vec3f(F0_from_ior(ior));
+  return bsdf_microfacet_ggx_eval_glass(N, wi, wo, alpha, ior, f0, vec3f(1.0), -ior, vec3f(1.0), vec3f(0.85), 1.0).pdf;
+}
+fn chi2_refract_sample(u: vec3f, alpha: f32, cos_i: f32, ior: f32) -> vec4f {
+  let N = vec3f(0.0, 0.0, 1.0);
+  let s = bsdf_microfacet_sample_ggx_refraction(N, N, chi2_glass_wi(cos_i), alpha, ior, u.xy);
+  return vec4f(s.wo, f32(s.label != LABEL_NONE));
+}
+fn chi2_refract_pdf(wo: vec3f, alpha: f32, cos_i: f32, ior: f32) -> f32 {
+  let N = vec3f(0.0, 0.0, 1.0);
+  let wi = chi2_glass_wi(cos_i);
+  if (wo.z >= 0.0 || !chi2_valid_refract_cone(N, wi, wo, ior)) { return 0.0; }
+  return bsdf_microfacet_eval_ggx_refraction(N, wi, wo, alpha, ior).pdf;
+}
+fn chi2_thin_sample(u: vec3f, alpha: f32, cos_i: f32) -> vec4f {
+  let N = vec3f(0.0, 0.0, 1.0);
+  let s = bsdf_thin_glass_transmission_sample(-N, N, chi2_glass_wi(cos_i), alpha, 1.0, u.xy);
+  return vec4f(s.wo, f32(s.label != LABEL_NONE));
+}
+fn chi2_thin_pdf(wo: vec3f, alpha: f32, cos_i: f32) -> f32 {
+  let N = vec3f(0.0, 0.0, 1.0);
+  return bsdf_thin_glass_transmission_eval(-N, chi2_glass_wi(cos_i), wo, alpha, 1.0).pdf;
+}
+`;
+
+test('端到端双半球 χ²：GGX 玻璃、纯折射与薄壁透射的采样分布与概率密度配对；故意不配对时检验不过', { timeout: 600_000 }, async t => {
+  const glassConfigs = [
+    [0.25, 0.9, 1.5], [0.5, 0.7, 1.5], [0.5, 0.85, 1 / 1.5], [0.35, 0.5, 1 / 1.5],
+  ];
+  // 纯折射 ior=1.5 取离折射锥边缘稍远的入射角（避免中点求积把 2e-4 误差算进被拒=0 桶）；出射 ior<1 含大面积全反射被拒
+  const refractConfigs = [
+    [0.25, 0.9, 1.5], [0.4, 0.9, 1.5], [0.5, 0.85, 1 / 1.5], [0.35, 0.5, 1 / 1.5],
+  ];
+  const thinConfigs = [[0.2, 0.9], [0.5, 0.5]];
+  const pairs = glassConfigs.length + refractConfigs.length + thinConfigs.length;
+  const level = 1 - (1 - 0.01) ** (1 / pairs);
+  const cases = [
+    ...glassConfigs.flatMap(([alpha, cosI, ior]) => [
+      { name: `玻璃 alpha=${alpha} cosI=${cosI} ior=${ior.toFixed(3)}`, sample: `chi2_glass_sample(u, ${alpha}, ${cosI}, ${ior})`, pdf: `chi2_glass_pdf(wo, ${alpha}, ${cosI}, ${ior})` },
+      { name: `反例（错 IOR）玻璃 alpha=${alpha} cosI=${cosI}`, bad: true, sample: `chi2_glass_sample(u, ${alpha}, ${cosI}, ${ior})`, pdf: `chi2_glass_pdf(wo, ${alpha}, ${cosI}, ${ior * 1.15})` },
+    ]),
+    ...refractConfigs.flatMap(([alpha, cosI, ior]) => [
+      { name: `折射 alpha=${alpha} cosI=${cosI} ior=${ior.toFixed(3)}`, sample: `chi2_refract_sample(u, ${alpha}, ${cosI}, ${ior})`, pdf: `chi2_refract_pdf(wo, ${alpha}, ${cosI}, ${ior})` },
+      { name: `反例（错粗糙度）折射 alpha=${alpha} cosI=${cosI}`, bad: true, sample: `chi2_refract_sample(u, ${alpha}, ${cosI}, ${ior})`, pdf: `chi2_refract_pdf(wo, ${alpha * 1.15}, ${cosI}, ${ior})` },
+    ]),
+    ...thinConfigs.flatMap(([alpha, cosI]) => [
+      { name: `薄壁透射 alpha=${alpha} cosI=${cosI}`, sample: `chi2_thin_sample(u, ${alpha}, ${cosI})`, pdf: `chi2_thin_pdf(wo, ${alpha}, ${cosI})` },
+      { name: `反例（错粗糙度）薄壁透射 alpha=${alpha} cosI=${cosI}`, bad: true, sample: `chi2_thin_sample(u, ${alpha}, ${cosI})`, pdf: `chi2_thin_pdf(wo, ${alpha * 1.15}, ${cosI})` },
+    ]),
+  ];
+  const r = await gpuOnly(t, () => directionChi2({ source: shaderSource() + GLASS_CHI2_HELPERS, cases, n: 1_000_000, seed: 1 }));
+  if (!r) return;
+  for (const c of r) {
+    t.diagnostic(`${c.name}: χ²=${c.chi2.toFixed(1)} dof=${c.dof} p=${c.p.toExponential(3)} 被拒样本 ${c.lost.observed}（期望 ${c.lost.expected.toFixed(1)}）；分不进箱的样本 ${c.invalid}`);
+    if (c.bad) assert.ok(c.p < level, `${c.name} 应当不过，p=${c.p}`);
+    else assert.ok(c.p >= level, `${c.name} 不过：p=${c.p} < ${level}`);
+  }
+});
+
+test('端到端白炉反照率：GGX 玻璃单散射 ≤ 1.001、开 4 表多散射补偿后 ≈ 1.0；薄壁玻璃无吸收 R+T = 1', { timeout: 600_000 }, async t => {
+  const ssCases = [], msCases = [];
+  for (const ior of [1.5, 1 / 1.5]) {
+    for (const roughness of [0.2, 0.5, 0.8, 1.0]) {
+      const alpha = roughness_to_alpha(roughness);
+      for (const cosI of [1, 0.7, 0.3]) {
+        ssCases.push({
+          name: `单散射玻璃 ior=${ior.toFixed(2)} r=${roughness}`, roughness, cosI, ior, alpha,
+          eval: `bsdf_microfacet_eval_ggx_glass(N, wi, wo, alpha, ior, vec3f(F0_from_ior(ior)), vec3f(1.0), -ior, vec3f(1.0), vec3f(1.0)).eval.x`,
+        });
+        msCases.push({
+          name: `多散射玻璃 ior=${ior.toFixed(2)} r=${roughness}`, roughness, cosI, ior, alpha,
+          eval: `bsdf_microfacet_ggx_eval_glass(N, wi, wo, alpha, ior, vec3f(F0_from_ior(ior)), vec3f(1.0), -ior, vec3f(1.0), vec3f(1.0), microfacet_ggx_preserve_energy_glass(N, wi, alpha, ior, vec3f(1.0)).energy_scale).eval.x`,
+        });
+      }
+    }
+  }
+  const all = await gpuOnly(t, () => ggxGlassAlbedo({ source: shaderSource(), cases: [...ssCases, ...msCases], m: 512 }));
+  if (!all) return;
+  const ss = all.slice(0, ssCases.length), ms = all.slice(ssCases.length);
+  ssCases.forEach((c, k) => {
+    t.diagnostic(`${c.name} cosI=${c.cosI}: 单散射 ${ss[k].toFixed(5)}，多散射 ${ms[k].toFixed(5)}`);
+    assert.ok(Number.isFinite(ss[k]) && ss[k] <= 1.001, `${c.name} cosI=${c.cosI} 单散射反照率 ${ss[k]} 超 1.001`);
+    // 入射（ior > 1）全档多散射落在 [0.98, 1.02]；出射（ior < 1）掠射（cosI=0.3）贴近全反射临界角，Cycles 16³ 表量化略宽至 [0.88, 1.05]
+    const lo = c.ior > 1 ? 0.98 : (c.cosI <= 0.3 ? 0.88 : 0.96);
+    const hi = c.ior > 1 ? 1.02 : 1.05;
+    assert.ok(Number.isFinite(ms[k]) && ms[k] >= lo && ms[k] <= hi, `${c.name} cosI=${c.cosI} 多散射反照率 ${ms[k]} 偏离白炉 [${lo}, ${hi}]`);
+    if (ss[k] < 0.95) assert.ok(ms[k] > ss[k] + 0.03 && Math.abs(ms[k] - 1) < Math.abs(ss[k] - 1), `${c.name} cosI=${c.cosI} 多散射(${ms[k]})未明显补回单散射损失(${ss[k]})`);
+  });
+  // 薄壁玻璃无吸收（reflection_tint = transmission_tint = 1）：解析无限内反射和必满足 R + T === 1，
+  // 且补偿后薄壁反射 + 透射方向反照率之和 = 1
+  const thinCode = `${shaderSource()}
+${LUT_PRELUDE}
+@group(0) @binding(0) var<storage, read> inp: array<f32>;
+@group(0) @binding(1) var<storage, read_write> outp: array<f32>;
+@compute @workgroup_size(64)
+fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
+  let i = gid.x;
+  let n = arrayLength(&inp) / 2u;
+  if (i >= n) { return; }
+  let fr = bsdf_thin_glass_fresnel(vec3f(1.0), vec3f(1.0), inp[i * 2u], inp[i * 2u + 1u]);
+  outp[i * 2u] = fr.reflectance.x;
+  outp[i * 2u + 1u] = fr.transmittance.x;
+}`;
+  const thinIn = [];
+  for (const ior of [1.05, 1.33, 1.5, 2.42]) for (const ci of [0.05, 0.25, 0.5, 0.8, 1.0]) thinIn.push(ior, ci);
+  const tr = await gpuOnly(t, () => runGpu([{ name: 'thin_furnace', code: thinCode, input: Float32Array.from(thinIn), n: thinIn.length / 2, nOut: 2 }]));
+  if (!tr) return;
+  for (let k = 0; k < thinIn.length / 2; k++) {
+    const sum = tr.outputs[0][2 * k] + tr.outputs[0][2 * k + 1];
+    assert.ok(Math.abs(sum - 1) < 1e-5, `薄壁无吸收 ior=${thinIn[2 * k]} cosI=${thinIn[2 * k + 1]}: R+T=${sum}`);
+  }
+});
+
+test('端到端透射互易（带 η²）：GGX 玻璃透射与纯折射满足 eval(N,wi,wo,η)/(|wo·N|·η²) == eval(-N,wo,wi,1/η)/|wi·N|；漏 η² 或乘入射能量补偿时检验不过', { timeout: 600_000 }, async t => {
+  // 正向 H = -(η·wo + wi) 与反向 H' = -((1/η)·wi + wo) 在 float32 下因 η·(1/η) 舍入差 ~1 ULP，经 D_ggx 放大约 4/alpha²；
+  // 粗糙度从 0.35（alpha ≈ 0.12，同闭包层 ALPHA_CLOSURE 下限 0.1）起测，保证 1 ULP 不超过 1e-4
+  const cases = [
+    ...[1.5, 1 / 1.5, 2.42].flatMap(ior => [0.35, 0.6, 0.9].map(r => ({
+      name: `玻璃透射 ior=${ior.toFixed(2)} r=${r}`, ior,
+      eval: `bsdf_microfacet_eval_ggx_glass(N, wi, wo, ${roughness_to_alpha(r)}, ior, vec3f(F0_from_ior(ior)), vec3f(1.0), -ior, vec3f(1.0), vec3f(1.0)).eval.x`,
+    }))),
+    ...[1.5, 1 / 1.5].flatMap(ior => [0.35, 0.7].map(r => ({
+      name: `纯折射 ior=${ior.toFixed(2)} r=${r}`, ior,
+      eval: `bsdf_microfacet_eval_ggx_refraction(N, wi, wo, ${roughness_to_alpha(r)}, ior).eval.x`,
+    }))),
+    // 反例一：漏掉 η² 缩放（scale = 1.0）
+    {
+      name: '反例（漏 η²）玻璃透射 ior=1.5', ior: 1.5, scale: 1.0, bad: true,
+      eval: `bsdf_microfacet_eval_ggx_glass(N, wi, wo, 0.25, ior, vec3f(F0_from_ior(ior)), vec3f(1.0), -ior, vec3f(1.0), vec3f(1.0)).eval.x`,
+    },
+    // 反例二：乘上随入射角变的单侧多散射能量补偿倍率
+    {
+      name: '反例（乘入射能量补偿）玻璃透射 ior=1.5', ior: 1.5, bad: true,
+      eval: `bsdf_microfacet_eval_ggx_glass(N, wi, wo, 0.25, ior, vec3f(F0_from_ior(ior)), vec3f(1.0), -ior, vec3f(1.0), vec3f(1.0)).eval.x * microfacet_ggx_preserve_energy_glass(N, wi, 0.25, ior, vec3f(1.0)).energy_scale`,
+    },
+  ];
+  const r = await gpuOnly(t, () => transmissionReciprocity({ source: shaderSource(), cases, n: 1_000_000, seed: 1 }));
+  if (!r) return;
+  for (const c of r) {
+    t.diagnostic(`${c.name}: 最大相对差 ${c.maxRel.toExponential(3)}（参与比较 ${c.counted} 组，最差 [${c.worst}]）`);
+    if (c.bad) assert.ok(c.maxRel > 1e-4, `${c.name} 应当不互易`);
+    else { assert.ok(c.maxRel <= 1e-4, `${c.name} 相对差 ${c.maxRel}`); assert.ok(c.counted > 100_000, `${c.name} 样本过少：${c.counted}`); }
+    assert.equal(c.nonFinite, 0, `${c.name} 有 ${c.nonFinite} 组出了非有限数`);
   }
 });
