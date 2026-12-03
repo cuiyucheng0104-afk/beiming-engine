@@ -20,11 +20,20 @@ const REGISTERED = {
 };
 const QUERY_LIMIT = 50;
 
-/** 声明过的输出：outputs 里出现并且取值不是 false；lightgroup:<名> 看 lightgroup:* 这个键 */
-const declared = (caps, name) => {
-  const key = name.startsWith('lightgroup:') ? 'lightgroup:*' : name;
-  return Object.hasOwn(caps.outputs, key) && caps.outputs[key] !== false;
+/** 输出通道契约 3.1 登记表里的像素输出通道和类型：ext.<名字> 的能力声明只能从这里挑（F15 的 ext 一支） */
+const PS31_OUTPUTS = { ...BASE_OUTPUTS, motion: 'f32', denoiseAlbedo: 'f32', denoiseNormal: 'f32', 'lightgroup:*': 'f32', ...LIGHT_PATHS };
+const LIGHTGROUP_NAME_RE = /^lightgroup:[a-z0-9][a-z0-9-]*$/;
+/** 输出名对应能力声明 outputs 里的键：具体的 lightgroup:<名>（名字合 3.1 的写法）看 lightgroup:*，别的输出名就是它自己 */
+export const outputKeyOf = (name) => (typeof name === 'string' && LIGHTGROUP_NAME_RE.test(name) ? 'lightgroup:*' : name);
+/** 声明过的输出：outputs 里出现并且取值不是 false；meta 要恰好是 true。登记时、规划出帧时和 F1、F3 这些条文查的是同一个判法 */
+export const isDeclaredOutput = (caps, name) => {
+  const outputs = caps?.outputs;
+  if (!outputs || typeof outputs !== 'object' || Array.isArray(outputs)) return false;
+  if (name === 'meta') return outputs.meta === true;
+  const key = outputKeyOf(name);
+  return Object.hasOwn(outputs, key) && outputs[key] !== false;
 };
+const declared = isDeclaredOutput;
 const allDeclared = (caps, want) => want.every((n) => declared(caps, n));
 const EXT_ID_RE = /^ext\.[a-z0-9][a-z0-9-]*$/;
 const EXECUTOR_DIGEST_RE = /^sha256:[a-f0-9]{64}$/;
@@ -241,11 +250,21 @@ const F31 = (obj) => {
     : [`帧源 ${caps.id} 的合规档是 full，executorDigest 是 ${caps.executorDigest === undefined ? '没写' : JSON.stringify(caps.executorDigest)}，必须是 sha256: 加 64 位小写十六进制`];
 };
 
-// 登记表（registries.source，本目录的 source.json）是上限；逐字段的「之内」见 3.4。登记表里没有的帧源不查
+// 登记表（registries.source，本目录的 source.json）是上限；逐字段的「之内」见 3.4。
+// id 不在登记表里的 ext.<名字> 没有自己那一项，只查输出：除 meta 之外取值不是 false 的每个键必须是 PS 3.1 登记表里的通道名、type 相同。
+// 登记表里没有的别的帧源（legacy-page）不查
+const isObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const extOutputProblems = (caps) => Object.entries(caps.outputs).flatMap(([name, v]) => {
+  if (name === 'meta' || v === false) return [];
+  const type = Object.hasOwn(PS31_OUTPUTS, name) ? PS31_OUTPUTS[name] : false;
+  if (type === false) return [`能力声明声明了输出 ${name}，输出通道契约 3.1 的登记表里没有它`];
+  return v?.type === type ? [] : [`输出 ${name} 的 type 是 ${v?.type}，登记表是 ${type}`];
+});
 const F15 = (obj, { registries }) => {
   const caps = capsOf(obj);
+  if (!caps) return [];
   const all = registries.source.sources;
-  if (!caps || !Object.hasOwn(all, caps.id)) return [];
+  if (!Object.hasOwn(all, caps.id)) return isExt(caps) && isObject(caps.outputs) ? extOutputProblems(caps) : [];
   const reg = all[caps.id];
   const out = [];
   for (const key of ['hosts', 'modes', 'sceneQuery']) {
@@ -255,7 +274,7 @@ const F15 = (obj, { registries }) => {
     if (name === 'meta' || v === false) continue;
     const type = Object.hasOwn(reg.outputs, name) ? reg.outputs[name] : false;
     if (type === false) out.push(`能力声明声明了输出 ${name}，登记表里 ${caps.id} 交不出它`);
-    else if (v.type !== type) out.push(`输出 ${name} 的 type 是 ${v.type}，登记表是 ${type}`);
+    else if (v?.type !== type) out.push(`输出 ${name} 的 type 是 ${v?.type}，登记表是 ${type}`);
   }
   if (caps.motionBlur.mode !== reg.motionBlur.mode) out.push(`motionBlur.mode 是 ${caps.motionBlur.mode}，登记表是 ${reg.motionBlur.mode}`);
   if (reg.determinism !== undefined && caps.determinism !== reg.determinism) out.push(`determinism 是 ${caps.determinism}，登记表是 ${reg.determinism}`);

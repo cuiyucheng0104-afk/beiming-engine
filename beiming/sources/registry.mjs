@@ -5,16 +5,20 @@
 // op 有 caps、open（带出 manifest）、render、query、close。stdin 关闭（EOF）后插件必须自己退出。
 // 子进程只拿到环境白名单里的变量（Windows 另加系统必需的几个，见 WINDOWS_INHERITED_ENV）；一行回包按字节累计、超限立即判坏；
 // 每个请求有单调时钟的时限，超时杀整棵进程树。
+// 每次 start() 起一个自己的插件进程、交回一个独立的句柄；一个句柄的 stop 只结束它自己那一个进程（别的池、别的代都不受影响）；
+// 同一个池里的并发去重由上层 sourcePool 按槽做。
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { closeSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
+import { checks as contractChecks, isDeclaredOutput, outputKeyOf } from '../kernel/contracts/source/check.mjs';
 import { startSource as startPage } from '../host/page/host.mjs';
 import { caps as blenderCaps } from './blender/caps.mjs';
 import { planRender as planBlender, startSource as startBlender } from './blender/host.mjs';
 import { sourceKey as coreSourceKey } from './core/chassis/build.mjs';
-import { caps as coreCaps } from './core/caps.mjs';
+import { caps as coreCaps, LIGHT_PATHS } from './core/caps.mjs';
 import { findRenderer, packDir, planRender as planCore, startSource as startCore } from './core/source.mjs';
 import { caps as threeCaps } from './three/caps.mjs';
 import { SourceError } from './three/hosts.mjs';
@@ -30,9 +34,21 @@ const IPC_KEYS = ['name', 'command', 'args', 'envAllowlist', 'cwd', 'maxWallMs',
 const IPC_DEFAULTS = { maxWallMs: 30_000, maxLineBytes: 8 * 1024 * 1024, stopTimeoutMs: 5_000 };
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MS_MAX = 2_147_483_647;
+const TIERS = ['draft', 'final'];
+/** 能力声明 outputs 里必填的键（结构定义 caps.schema.json） */
+const REQUIRED_OUTPUTS = ['color', 'meta', 'depth', 'objectId', 'normal', 'motion'];
+/**
+ * 通道的分量数（输出通道契约 3.1 的登记表）：层引用的 shape 第三个数必须和它一样。
+ * 编号层不列：层引用只带 id 一个分量，或者 id 加 coverage 两个分量，跟着层引用自己的 components 走。
+ */
+const COMPONENTS = {
+  color: 4, depth: 1, normal: 3, motion: 2, denoiseAlbedo: 3, denoiseNormal: 3,
+  'lightgroup:*': 3, ...Object.fromEntries(LIGHT_PATHS.map((name) => [name, 3])),
+};
 // 握手时和登记的能力声明逐项比的键：出帧计划、帧缓存键和握手义务都从这几项来，对不上就是登记的和真跑的不是同一个执行器
 const HANDSHAKE_KEYS = ['conformance', 'granularity', 'determinism', 'randomAccess', 'outputs', 'executorDigest', 'draft', 'final'];
 const STDERR_TAIL_BYTES = 64 * 1024;
+const HASH_CHUNK_BYTES = 1024 * 1024;
 
 const plain = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const show = (v) => JSON.stringify(v) ?? String(v);
@@ -40,6 +56,9 @@ const bad = (message) => new SourceError('usage.bad-argument', message);
 const broken = (message) => new SourceError('failure.source-worker', message);
 const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 const digestOf = (value) => `sha256:${createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
+const isStringList = (v) => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === 'string');
+/** 层文件的位置：工作区里的相对路径，正斜杠分隔，不带盘符、不带 ..、不含控制字符（反斜杠、冒号连同控制字符一起拒：层文件名里用不上它们） */
+const isRelativeFile = (file) => typeof file === 'string' && file.length > 0 && !/[\\:]/.test(file) && ![...file].some((ch) => ch.charCodeAt(0) < 0x20) && file.split('/').every((segment) => segment !== '' && segment !== '..');
 
 export const isValidSourceName = (name) => typeof name === 'string' && SOURCE_NAME_RE.test(name);
 export const isValidExecutorDigest = (value) => typeof value === 'string' && EXECUTOR_DIGEST_RE.test(value);
@@ -57,8 +76,52 @@ const isRegisteredCode = (code) => {
   return typeof code === 'string' && registeredCodes.has(code);
 };
 
-/** 驱动的执行器摘要：能力声明里带的优先，没有就看驱动的静态元数据（内建的 three、blender 走后者） */
-export const executorDigestOf = (driver) => driver?.caps?.().executorDigest ?? driver?.executorDigest;
+// 帧源登记表（契约 3.4、3.9）只读一次：F15 拿它当上限
+let sourceTable = null;
+const sourceRegistry = () => (sourceTable ??= JSON.parse(readFileSync(new URL('../kernel/contracts/source/source.json', import.meta.url), 'utf8')).sources);
+
+/**
+ * 驱动的执行器摘要：能力声明里带的优先（写对了才认），没有就看驱动的静态元数据（内建的 three、blender 走后者）；
+ * 两样都没有或者都不成形就是 undefined。第二个参数是已经取到的能力声明（没传、或者不是对象时自己调 driver.caps() 取）。
+ */
+export const executorDigestOf = (driver, caps) => {
+  const declared = plain(caps) ? caps : driver?.caps?.();
+  if (isValidExecutorDigest(declared?.executorDigest)) return declared.executorDigest;
+  return isValidExecutorDigest(driver?.executorDigest) ? driver.executorDigest : undefined;
+};
+
+/**
+ * 能力声明合不合契约：登记时、握手时用同一套。查结构必填项、进程外驱动只接按帧交的约束，
+ * 再把 F4、F15、F28、F29、F30、F31 的条文逐条过一遍（消息照 check.mjs 的原文），返回问题清单，空数组是没问题。
+ */
+const capsProblems = (caps, name) => {
+  if (!plain(caps)) return [`能力声明不是一个对象，是 ${show(caps)}`];
+  const out = [];
+  if (caps.format !== 'caps/0.1') out.push(`能力声明的 format 是 ${show(caps.format)}，必须是 "caps/0.1"`);
+  if (caps.id !== name) out.push(`能力声明的 id 是 ${show(caps.id)}，登记的是 ${name}`);
+  if (caps.granularity !== 'frame') out.push(`进程外驱动只接按帧交的帧源，granularity 是 ${show(caps.granularity)}`);
+  if (!['full', 'limited'].includes(caps.conformance)) out.push(`合规档是 ${show(caps.conformance)}，只能是 full 或 limited`);
+  if (typeof caps.version !== 'string' || !caps.version) out.push(`能力声明的 version 必须是非空字符串，是 ${show(caps.version)}`);
+  if (typeof caps.randomAccess !== 'boolean') out.push(`能力声明的 randomAccess 必须是布尔值，是 ${show(caps.randomAccess)}`);
+  if (typeof caps.determinism !== 'string' || !caps.determinism) out.push(`能力声明的 determinism 必须是非空字符串，是 ${show(caps.determinism)}`);
+  if (!plain(caps.motionBlur) || typeof caps.motionBlur.mode !== 'string' || !caps.motionBlur.mode) out.push(`能力声明的 motionBlur 要带 mode 字符串，是 ${show(caps.motionBlur)}`);
+  if (!Array.isArray(caps.sceneQuery) || caps.sceneQuery.some((q) => typeof q !== 'string')) out.push(`能力声明的 sceneQuery 必须是字符串数组，是 ${show(caps.sceneQuery)}`);
+  if (!plain(caps.cost)) out.push(`能力声明的 cost 必须是对象，是 ${show(caps.cost)}`);
+  for (const key of ['hosts', 'modes']) if (!isStringList(caps[key])) out.push(`能力声明的 ${key} 必须是非空的字符串数组，是 ${show(caps[key])}`);
+  for (const tier of TIERS) {
+    const preset = caps[tier];
+    const ok = plain(preset) && Number.isSafeInteger(preset.samples) && preset.samples >= 1 && typeof preset.scale === 'number' && preset.scale > 0 && preset.scale <= 1;
+    if (!ok) out.push(`${tier} 档要带不小于 1 的整数 samples 和 (0, 1] 里的 scale，是 ${show(preset)}`);
+  }
+  const outputs = plain(caps.outputs) ? caps.outputs : null;
+  if (!outputs) out.push(`能力声明的 outputs 不是对象，是 ${show(caps.outputs)}`);
+  else {
+    for (const key of REQUIRED_OUTPUTS) if (!Object.hasOwn(outputs, key)) out.push(`outputs 缺必填的 ${key}`);
+    if (!plain(outputs.color)) out.push(`按帧出图的帧源必须交颜色层：outputs.color 要是声明对象，是 ${show(outputs.color)}`);
+    for (const id of ['F4', 'F15', 'F28', 'F29', 'F30', 'F31']) out.push(...contractChecks[id](caps, { registries: { source: { sources: sourceRegistry() } } }));
+  }
+  return out;
+};
 
 const checkLanes = (lanes) => {
   if (!Array.isArray(lanes) || !lanes.length || new Set(lanes).size !== lanes.length || lanes.some((lane) => !LANES.includes(lane))) {
@@ -89,7 +152,8 @@ export function createExecutorRegistry(initialDrivers = []) {
       if (driver.executorDigest !== undefined && !isValidExecutorDigest(driver.executorDigest)) {
         throw new SourceError('contract.bad-value', `帧源 ${name} 的 executorDigest 必须是 sha256: 加 64 位小写十六进制，给的是 ${show(driver.executorDigest)}`);
       }
-      drivers.set(name, Object.freeze({ ...driver }));
+      // 存的是浅拷贝，lanes 另存一份冻结的：拿到手的东西改不动注册表里的驱动
+      drivers.set(name, Object.freeze({ ...driver, lanes: Object.freeze([...lanes]) }));
       return registry;
     },
     unregister: (name) => drivers.delete(name),
@@ -99,7 +163,7 @@ export function createExecutorRegistry(initialDrivers = []) {
       if (!driver) throw new SourceError('contract.unknown-source', `帧源 ${show(name)} 没有在执行器注册表里登记（已登记：${[...drivers.keys()].sort().join('、') || '无'}）`);
       return driver;
     },
-    /** 匹配的驱动按帧源名排序，每项是驱动的浅拷贝（不可变），改它不影响注册表 */
+    /** 匹配的驱动按帧源名排序，每项是驱动的浅拷贝（不可变，lanes 也是冻结的），改它不影响注册表 */
     list({ pool, lane } = {}) {
       return [...drivers.values()]
         .filter((d) => (pool === undefined || d.pool === pool) && (lane === undefined || d.lanes.includes(lane)))
@@ -159,13 +223,21 @@ export function createBuiltinRegistry() {
 /**
  * 进程外的外部帧源插件用的出帧计划（纯函数，不起进程）：和内建帧源同一个口径——要的输出必须声明过，快门参数、档位、缩放、采样数出值域报错，
  * 取值次序是这次调用 → 镜头条目 → 能力声明。插件那边真出帧时按同样的规则算，两边算出的画幅必须一样。
+ * 要的输出名按契约的同一个判法查：具体的 lightgroup:<名>（名字合 3.1 的写法）看能力声明里的 lightgroup:*，交付时仍按具体的名字交。
+ * 宿主和作者模式按生效的渲染器（镜头条目的 renderer 优先）校验。
  */
 export function planExtRender(caps, shot, size, tier, opts = {}, want, locked = {}) {
   const fail = (message) => { throw bad(message); };
   if (!Array.isArray(want) || want.some((n) => typeof n !== 'string') || new Set(want).size !== want.length) fail('want 必须是不重复的输出名数组');
-  const declared = (name) => name === 'meta' ? caps?.outputs?.meta === true : plain(caps?.outputs?.[name]);
-  const missing = want.filter((n) => !declared(n));
+  if (!Array.isArray(size) || size.length !== 2 || !size.every((n) => Number.isSafeInteger(n) && n >= 1)) fail(`size 必须是 [宽, 高] 两个正整数，给的是 ${show(size)}`);
+  const missing = want.filter((n) => !isDeclaredOutput(caps, n));
   if (missing.length) throw new SourceError('contract.unsupported-output', `帧源 ${caps?.id} 交不出：${missing.join('、')}`);
+  const renderer = plain(shot?.renderer) ? shot.renderer : shot;
+  for (const [key, list, what] of [['host', caps?.hosts, '宿主'], ['mode', caps?.modes, '作者模式']]) {
+    if (renderer?.[key] !== undefined && !(Array.isArray(list) && list.includes(renderer[key]))) {
+      throw new SourceError('contract.unsupported-mode', `帧源 ${caps?.id} 没有${what} ${show(renderer[key])}`);
+    }
+  }
   if (!plain(opts) || Object.keys(opts).some((k) => !['samples', 'scale', 'shutter'].includes(k))) fail(`opts 只能带 samples、scale、shutter，给的是 ${show(opts)}`);
   const box = (value, what) => (plain(value) ? value : fail(`${what} 必须是对象`));
   const optShutter = opts.shutter === undefined ? {} : box(opts.shutter, 'opts.shutter');
@@ -173,9 +245,9 @@ export function planExtRender(caps, shot, size, tier, opts = {}, want, locked = 
   const angleDeg = optShutter.angleDeg ?? shotShutter.angleDeg ?? 0;
   const shutterSamples = optShutter.samples ?? locked?.shutterSamples ?? shotShutter.samples ?? (angleDeg === 0 ? 1 : caps?.motionBlur?.samples ?? 1);
   if (typeof angleDeg !== 'number' || !(angleDeg >= 0 && angleDeg <= 360)) fail(`快门角必须是 [0, 360] 里的数（度），给的是 ${show(angleDeg)}`);
-  if (!Number.isInteger(shutterSamples) || shutterSamples < 1) fail(`子帧采样数必须是不小于 1 的整数，给的是 ${show(shutterSamples)}`);
+  if (!Number.isSafeInteger(shutterSamples) || shutterSamples < 1) fail(`子帧采样数必须是不小于 1 的整数，给的是 ${show(shutterSamples)}`);
   if (angleDeg === 0 && shutterSamples > 1) throw new SourceError('contract.shutter-conflict', `快门角是 0，子帧采样数却是 ${shutterSamples}`);
-  if (!['draft', 'final'].includes(tier) || !plain(caps?.[tier])) fail(`未知档位 ${show(tier)}`);
+  if (!TIERS.includes(tier) || !plain(caps?.[tier])) fail(`未知档位 ${show(tier)}`);
   const preset = plain(shot?.tiers?.[tier]) ? shot.tiers[tier] : {};
   const scale = opts.scale ?? preset.scale ?? caps[tier].scale;
   const samples = opts.samples ?? preset.samples ?? caps[tier].samples;
@@ -199,31 +271,31 @@ async function waitBounded(promise, ms) {
   }
 }
 
-/** 握手义务：id 对得上；full 档的 outputs.meta、randomAccess、executorDigest（F4、F29、F31）；只接按帧交；和登记的能力声明逐项一致 */
-const handshakeProblems = (caps, declared, name) => {
-  if (!plain(caps)) return [`能力声明不是一个对象，是 ${show(caps)}`];
-  const out = [];
-  if (caps.id !== name) out.push(`能力声明的 id 是 ${show(caps.id)}，登记的是 ${name}`);
-  if (caps.granularity !== 'frame') out.push(`进程外驱动只接按帧交的帧源，granularity 是 ${show(caps.granularity)}`);
-  if (caps.conformance === 'full') {
-    if (caps.outputs?.meta !== true) out.push(`合规档是 full，outputs.meta 必须是 true（F29），是 ${show(caps.outputs?.meta)}`);
-    if (caps.randomAccess !== true) out.push(`合规档是 full，randomAccess 必须是 true（F4），是 ${show(caps.randomAccess)}`);
-    if (!isValidExecutorDigest(caps.executorDigest)) out.push(`合规档是 full，executorDigest 必须是 sha256: 加 64 位小写十六进制（F31），是 ${show(caps.executorDigest)}`);
+/** 文件内容的哈希，按块读，不把整层文件一次读进内存 */
+const hashFile = (file) => {
+  const hash = createHash('sha256');
+  const fd = openSync(file, 'r');
+  try {
+    const chunk = Buffer.alloc(HASH_CHUNK_BYTES);
+    for (let n = readSync(fd, chunk, 0, chunk.length, null); n > 0; n = readSync(fd, chunk, 0, chunk.length, null)) {
+      hash.update(n === chunk.length ? chunk : chunk.subarray(0, n));
+    }
+  } finally {
+    closeSync(fd);
   }
-  for (const key of HANDSHAKE_KEYS) {
-    if (declared !== undefined && !isDeepStrictEqual(caps[key], declared[key])) out.push(`握手拿到的 ${key} 和登记的能力声明不一样：${show(caps[key])} 对 ${show(declared[key])}`);
-  }
-  return out;
+  return `sha256:${hash.digest('hex')}`;
 };
 
 /**
  * 进程外的外部帧源插件驱动（帧源名 ext.<名字>）。command、args 起插件；子进程的环境只有 envAllowlist 里的变量
  * （Windows 另加 SystemRoot、ComSpec 和 WINDOWS_INHERITED_ENV 里父进程有的那些）。
  * maxWallMs 是单个请求（含握手）的单调时钟时限，超时杀整棵进程树并报 timeout.budget；maxLineBytes 是一行回包的上限（连换行符一起算），超了立即判坏；
- * stop({ timeoutMs }) 先发 close、关 stdin 等它自己退；不退就 SIGTERM、再 SIGKILL（Windows 没有 SIGTERM 这一步，直接用 taskkill /T /F 结束整棵树）；
- * 进程退出之后再把整组/整棵树扫一遍并核实没有后代留下（插件先起后台子进程再自己退出也清得掉），核实不了就如实报 complete: false 与 source-stop-descendants。
- * 并发的 start() 共享在途的那一次启动，只起一个进程、只握手一次。
- * caps 是登记的能力声明（不起进程也拿得到，出帧计划和帧缓存键用它），握手时和插件报的逐项核对；planRender 缺省用 planExtRender。
+ * stop({ timeoutMs }) 先发 close、关 stdin 等它自己退；不退就 SIGTERM、再 SIGKILL（Windows 没有 SIGTERM 这一步，直接用 taskkill /T /F 结束整棵树），
+ * 各步共用 timeoutMs 这一个截止时间。进程退出之后再把整组/整棵树扫一遍并核实没有后代留下（插件先起后台子进程再自己退出也清得掉；
+ * Windows 上按创建时间认进程，不认可能已经被别的进程拿去用的 pid），核实不了就如实报 complete: false 与 source-stop-descendants；
+ * 没清尽时下一次 stop() 会再扫一遍。start() 每次起一个自己的进程、交回一个独立的句柄。
+ * caps 是登记的能力声明（不起进程也拿得到，出帧计划和帧缓存键用它），登记时和握手时都按契约核一遍，握手时还和插件报的逐项核对；
+ * planRender 缺省用 planExtRender。
  * 协议里出的错（回的不是 JSON、不成形、进程意外退出、报了没登记的错误码）一律封装成带已登记错误码的 Error，不往外漏原生异常。
  */
 export function createIpcSourceDriver(options) {
@@ -248,6 +320,10 @@ export function createIpcSourceDriver(options) {
   checkLanes(lanes);
   if (typeof planRender !== 'function') throw bad(`帧源 ${name} 的 planRender 必须是函数`);
   if (declared !== undefined && (!plain(declared) || declared.id !== name)) throw bad(`帧源 ${name} 登记的能力声明必须是 id 为 ${name} 的对象，给的是 ${show(declared)}`);
+  if (declared !== undefined) {
+    const problems = capsProblems(declared, name);
+    if (problems.length) throw new SourceError('contract.bad-value', `帧源 ${name} 登记的能力声明不合契约：${problems.join('；')}`);
+  }
 
   // 只透传白名单里的变量；Windows 上没有 SystemRoot、ComSpec 起不了 node 和系统程序，libuv 还会自己补 WINDOWS_INHERITED_ENV 里的那几个，
   // 这里一并显式传下去（和 libuv 补的结果一样，名字不分大小写去重）：子进程拿到什么完全由这层白名单决定
@@ -264,31 +340,40 @@ export function createIpcSourceDriver(options) {
     return env;
   };
 
-  let live = null; // 起着的那一个进程
-  let started = null; // start() 的返回值：起着期间重复 start 给同一个
-  let starting = null; // 在途的那一次启动：并发的 start() 共享它，不各起一个进程
-  let residue = null; // 上一次 stop 之后还留着后代的控制器：下次 stop 再扫一遍
-
   /** 起进程、接管道。返回这次的控制器：request、killTree、done（进程结束就落定） */
   function boot() {
-    const ctl = { phase: 'spawning', child: null, exit: null, nextId: 0, sessions: new Set(), stderr: [], stderrBytes: 0 };
+    const ctl = { phase: 'spawning', child: null, exit: null, bornMs: null, diedMs: null, nextId: 0, sessions: new Set(), stderr: [], stderrBytes: 0 };
     const pending = new Map(); // 请求编号 → { op, resolve, reject, timer }
     let settle;
     ctl.done = new Promise((resolve) => { settle = resolve; });
     const failPending = (error) => {
       for (const [id, p] of [...pending]) { pending.delete(id); clearTimeout(p.timer); p.reject(error); }
     };
-    /** 结束整棵进程树；落定的时候树 kill 已经发出去（Windows 上等 taskkill 退出），进程自己的 exit 另见 ctl.done */
-    ctl.killTree = (signal = 'SIGKILL') => {
+    /**
+     * 结束整棵进程树，落定的时候 kill 已经发出去：POSIX 上直接发给整个进程组和进程本身；Windows 上交给 taskkill /T /F，
+     * 它最多等 waitMs（taskkill 卡住就结束它，再兜底杀进程本身）。进程自己的 exit 另见 ctl.done。
+     * 发了 kill 不等于核实过：后代清没清干净一律由 sweepDescendants 再核实一遍。
+     */
+    ctl.killTree = (signal = 'SIGKILL', waitMs = 2000) => {
       const pid = ctl.child?.pid;
       const direct = () => { try { ctl.child.kill('SIGKILL'); } catch { /* 已经退出 */ } };
       if (!pid) return Promise.resolve();
       if (process.platform === 'win32') {
         // 整棵树交给 taskkill /T /F：要在父进程还活着时发，它才找得到孙进程；taskkill 退出或起不来之后，再兜底杀进程本身
         return new Promise((resolve) => {
-          const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-          killer.once('error', () => { direct(); resolve(); });
-          killer.once('exit', () => { direct(); resolve(); });
+          let timer;
+          let settled = false;
+          const finish = () => { if (settled) return; settled = true; clearTimeout(timer); resolve(); };
+          let killer;
+          try {
+            killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+          } catch {
+            direct();
+            return finish();
+          }
+          timer = setTimeout(() => { try { killer.kill(); } catch { /* 已经退了 */ } direct(); finish(); }, Math.max(1, Math.ceil(waitMs)));
+          killer.once('error', () => { direct(); finish(); });
+          killer.once('exit', () => { direct(); finish(); });
         });
       }
       // 起进程时 detached: true：插件自成进程组，连它起的子进程一起结束
@@ -303,7 +388,19 @@ export function createIpcSourceDriver(options) {
       failPending(broken(`帧源 ${name} 的进程外插件：${message}`));
       ctl.killTree('SIGKILL');
     };
-    const child = spawn(command, args, { cwd, env: childEnv(), shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
+    let child;
+    try {
+      // 记下起进程的时刻：Windows 上退出之后按 pid 找后代时要核进程的创建时间（pid 可能已经被别的进程拿去用了）
+      ctl.bornMs = Date.now();
+      child = spawn(command, args, { cwd, env: childEnv(), shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch (e) {
+      // 参数不成形这类同步抛出的原生异常不往外漏：按起不来处理
+      ctl.exit = { code: null, signal: null, error: e?.code ?? e?.message };
+      ctl.phase = 'failed';
+      failPending(broken(`帧源 ${name} 的进程外插件起不来：${command}（${e?.code ?? e?.message}）`));
+      settle();
+      return ctl;
+    }
     ctl.child = child;
     const stderrTail = () => Buffer.concat(ctl.stderr).toString('utf8').trim().split('\n').slice(-3).join(' | ');
     child.once('error', (error) => {
@@ -316,6 +413,7 @@ export function createIpcSourceDriver(options) {
     });
     child.once('exit', (code, signal) => {
       ctl.exit = { code, signal };
+      ctl.diedMs = Date.now();
       ctl.phase = 'exited';
       failPending(broken(`帧源 ${name} 的进程外插件退出了（退出码 ${code ?? signal}）${stderrTail() ? `：${stderrTail()}` : ''}`));
       for (const stream of [child.stdin, child.stdout, child.stderr]) stream.destroy();
@@ -397,32 +495,101 @@ export function createIpcSourceDriver(options) {
     return ctl;
   }
 
-  /** 回包里的层引用至少要成形：layers 是对象（没要颜色层时是空对象） */
-  const frameResult = (result) => {
-    if (!plain(result) || !plain(result.layers)) throw broken(`帧源 ${name} 的 render 回包不成形：要带 meta（声明了 meta 时）和 layers`);
+  /** 工作区的真实路径：相对路径按插件进程的工作目录（驱动没给 cwd 就是本进程的工作目录）算 */
+  const workspaceRoot = (workspace) => {
+    try {
+      return realpathSync.native(isAbsolute(workspace) ? workspace : resolve(cwd ?? process.cwd(), workspace));
+    } catch {
+      throw broken(`帧源 ${name} 的工作区 ${workspace} 不存在`);
+    }
+  };
+
+  /**
+   * 回包里的元数据和层引用逐项核过才交出去（写盘、入帧缓存之前）：声明了每帧元数据就要交回普通对象；
+   * layers 恰好是这次计划要的那些层；每个层引用的 file 是工作区里的相对路径，真实位置（解掉符号链接）也在工作区里、不是符号链接，
+   * shape 是这次出帧的画幅、分量数和通道对得上，文件字节数和 shape 算出来的一样，带了 hash 就要和文件内容的哈希一样。
+   */
+  const frameResult = (caps, result, plan, workspace) => {
+    const why = (reason) => broken(`帧源 ${name} 的 render 回包不成形：${reason}`);
+    if (!plain(result)) throw why(`要带 meta（声明了 meta 时）和 layers，是 ${show(result)}`);
+    if (caps?.outputs?.meta === true && !plain(result.meta)) throw why(`声明了每帧元数据，meta 要是普通对象，是 ${show(result.meta)}`);
+    if (!plain(result.layers)) throw why(`layers 要是对象，是 ${show(result.layers)}`);
+    const got = Object.keys(result.layers).sort();
+    const expect = [...plan.layers].sort();
+    if (got.length !== expect.length || got.some((n, i) => n !== expect[i])) throw why(`layers 是 [${got.join(', ')}]，这次要的是 [${expect.join(', ')}]`);
+    const root = workspaceRoot(workspace);
+    for (const [channel, ref] of Object.entries(result.layers)) {
+      if (!plain(ref) || !isRelativeFile(ref.file)) throw why(`${channel} 层的 file 必须是工作区里的相对路径（正斜杠分隔，不带 ..、盘符和冒号），是 ${show(ref?.file)}`);
+      const { shape, components } = ref;
+      if (!Array.isArray(shape) || shape.length !== 3 || !shape.every((n) => Number.isSafeInteger(n) && n >= 1)) throw why(`${channel} 层的 shape 必须是三个正整数 [高, 宽, 分量数]，是 ${show(shape)}`);
+      if (shape[0] !== plan.size[1] || shape[1] !== plan.size[0]) throw why(`${channel} 层的 shape 是 [${shape.join(', ')}]，这次出帧是宽 ${plan.size[0]}、高 ${plan.size[1]}`);
+      const key = outputKeyOf(channel);
+      const known = Object.hasOwn(COMPONENTS, key) ? COMPONENTS[key] : undefined;
+      if (known !== undefined && shape[2] !== known) throw why(`${channel} 层有 ${shape[2]} 个分量，这个通道是 ${known} 个`);
+      const okComponents = Array.isArray(components) && components.length === shape[2] && components.every((c) => typeof c === 'string' && c) && new Set(components).size === components.length;
+      if (!okComponents) throw why(`${channel} 层的 components 要和 shape 的第三个数一样多的不重复非空字符串，是 ${show(components)}`);
+      const abs = join(root, ref.file);
+      let info;
+      try { info = lstatSync(abs); } catch { throw why(`${channel} 层的文件 ${ref.file} 不存在`); }
+      if (!info.isFile()) throw why(`${channel} 层的 ${ref.file} 不是普通文件（不能是符号链接）`);
+      let real;
+      try { real = realpathSync.native(abs); } catch { throw why(`${channel} 层的文件 ${ref.file} 读不出真实路径`); }
+      if (real !== root && !real.startsWith(root.endsWith(sep) ? root : root + sep)) throw why(`${channel} 层的 ${ref.file} 真实位置不在工作区里`);
+      const bytes = shape[0] * shape[1] * shape[2] * 4;
+      if (info.size !== bytes) throw why(`${channel} 层的文件是 ${info.size} 字节，shape [${shape.join(', ')}] 算出来应该是 ${bytes} 字节`);
+      if (ref.hash !== undefined) {
+        let hash;
+        try { hash = hashFile(real); } catch { throw why(`${channel} 层的文件 ${ref.file} 读不出来`); }
+        if (ref.hash !== hash) throw why(`${channel} 层引用写的 hash 不是层文件内容的哈希`);
+      }
+    }
     return result;
   };
 
-  /** 起着的那一个进程上开一次会话；进程不在了（没起过、崩了、停了）报 failure.source-worker，不往外漏原生异常 */
-  async function openWith(ctl, input, env) {
-    if (!ctl || ctl.phase !== 'running' || live !== ctl) throw broken(`帧源 ${name} 的进程外驱动不在运行（${ctl ? ctl.describe() : '没起过'}）`);
+  /** 这一个进程上开一次会话；进程不在了（没起过、崩了、停了）报 failure.source-worker，不往外漏原生异常 */
+  async function openWith(ctl, caps, input, env) {
+    if (!ctl || ctl.phase !== 'running') throw broken(`帧源 ${name} 的进程外驱动不在运行（${ctl ? ctl.describe() : '没起过'}）`);
+    const usage = [];
+    const shot = plain(input?.shot) ? input.shot : null;
+    if (!shot || !Number.isSafeInteger(shot.in) || !Number.isSafeInteger(shot.out) || shot.in < 0 || shot.out <= shot.in) usage.push('input.shot 要带 in、out 两个整数帧号，out 大于 in');
+    const size = input?.output?.size;
+    if (!Array.isArray(size) || size.length !== 2 || !size.every((n) => Number.isSafeInteger(n) && n >= 1)) usage.push('input.output.size 必须是 [宽, 高] 两个正整数');
+    if (!plain(env) || !TIERS.includes(env.tier) || typeof env.workspace !== 'string' || !env.workspace) usage.push('env 要带档位 tier（draft 或 final）和放产物的目录 workspace');
+    if (usage.length) throw bad(`帧源 ${name} 的 open 参数不成形：${usage.join('；')}`);
     const opened = await ctl.request('open', { input, env });
     if (!plain(opened) || !(typeof opened.sessionId === 'string' || Number.isSafeInteger(opened.sessionId)) || !plain(opened.manifest)) {
       throw broken(`帧源 ${name} 的 open 回包不成形：要带 sessionId 和 manifest`);
     }
     const { sessionId, manifest } = opened;
-    const frames = manifest.frames;
-    if (!Number.isSafeInteger(frames) || frames < 1) throw broken(`帧源 ${name} 的 manifest.frames 必须是 ≥ 1 的整数，是 ${show(frames)}`);
+    const frames = shot.out - shot.in;
+    // 插件报的帧数必须就是镜头要它出的帧数（out 减 in）：报少了会静默少帧，报多了会放行越界帧号
+    if (manifest.frames !== frames) throw broken(`帧源 ${name} 的 manifest.frames 是 ${show(manifest.frames)}，镜头 ${show(shot.id)} 是 ${frames} 帧（out 减 in），对不上`);
     ctl.sessions.add(sessionId);
     let closed = false;
+    // 镜头局部帧号的值域 [0, frames)（契约 5.13）：出了值域不发请求就报 usage.bad-argument；render 和 query 共用
+    const frameIn = (frame) => {
+      if (!Number.isSafeInteger(frame) || frame < 0 || frame >= frames) throw bad(`帧号必须是 [0, ${frames}) 里的整数，给的是 ${show(frame)}`);
+    };
+    // 出帧计划由驱动这边按登记的能力声明算：算出来的画幅、要的层就是核回包用的标准
+    const planFor = (opts, want) => {
+      try {
+        return planRender(caps, shot, size, env.tier, opts, want, { shutterSamples: env.lock?.shots?.[shot.id]?.shutterSamples });
+      } catch (error) {
+        if (isRegisteredCode(error?.code)) throw error;
+        throw broken(`帧源 ${name} 的出帧计划算不出来：${error?.message ?? error}`);
+      }
+    };
     return {
       manifest: () => structuredClone(manifest),
       async render(frame, opts, want) {
-        // 镜头局部帧号的值域 [0, frames)（契约 5.13）：出了值域不发请求就报 usage.bad-argument
-        if (!Number.isSafeInteger(frame) || frame < 0 || frame >= frames) throw bad(`帧号必须是 [0, ${frames}) 里的整数，给的是 ${show(frame)}`);
-        return frameResult(await ctl.request('render', { sessionId, frame, opts, want }));
+        frameIn(frame);
+        const plan = planFor(opts, want);
+        return frameResult(caps, await ctl.request('render', { sessionId, frame, opts, want }), plan, env.workspace);
       },
-      query: (frame, query) => ctl.request('query', { sessionId, frame, query }),
+      async query(frame, query) {
+        frameIn(frame);
+        return await ctl.request('query', { sessionId, frame, query });
+      },
       async close() {
         if (closed) return;
         closed = true;
@@ -432,54 +599,63 @@ export function createIpcSourceDriver(options) {
     };
   }
 
-  /** 起进程、握手、给出帧源句柄。握手不过或起不来：进程树不能留着 */
-  async function launch() {
-    const ctl = boot();
-    live = ctl;
-    try {
-      const caps = await ctl.request('caps');
-      const problems = handshakeProblems(caps, declared, name);
-      if (problems.length) throw new SourceError('contract.bad-value', `帧源 ${name} 握手不过：${problems.join('；')}`);
-      const src = { caps: () => structuredClone(caps), open: (input, env) => openWith(ctl, input, env), stop };
-      started = { src, ctl };
-      return src;
-    } catch (error) {
-      await waitBounded(ctl.killTree('SIGKILL'), 2_000);
-      await waitBounded(ctl.done, 2_000);
-      live = null;
-      throw error;
-    }
-  }
-
-  /** 进程自己退了之后把还在的后代清干净，并核实一个都不剩。POSIX 上插件自成进程组（组号 -pid），父进程走了组里的后代还在；
-   *  Windows 上没有进程组，父进程退出后后代的 ParentProcessId 仍指向它，按父子关系找出来逐个 taskkill /T /F。返回是否确认清空 */
+  /**
+   * 进程自己退了之后把还在的后代清干净，并核实一个都不剩。POSIX 上插件自成进程组（组号 -pid），父进程走了组里的后代还在；
+   * Windows 上没有进程组，父进程退出后后代的 ParentProcessId 仍指向它，按父子关系找出来逐个 taskkill /T /F。
+   * Windows 上 pid 退出后可能被别的进程拿去用：按进程的创建时间认，不照着 pid 把别的进程当成它（插件生前才有它的子进程，后代都晚于自己的父进程）。
+   * 认得出的范围：POSIX 是还留在进程组里的，Windows 是父子关系还连得上插件的那一棵（中间一层已经退出、它起的进程成了孤儿的，POSIX 上靠进程组照样清得掉，
+   * Windows 上认不出来）。
+   * 枚举进程失败（查不到）就是核实不了，返回 false；返回 true 只在确认一个后代都不剩时。
+   */
   async function sweepDescendants(ctl, budgetMs) {
     const pid = ctl.child?.pid;
     if (!pid) return true;
-    const deadline = performance.now() + budgetMs;
+    const budget = Math.max(0, budgetMs);
     if (process.platform !== 'win32') {
       // 组里还有活着的（ESRCH 才是空组；EPERM 是有但不属于我们，照样算活着）
       const groupAlive = () => { try { process.kill(-pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
       if (!groupAlive()) return true;
       try { process.kill(-pid, 'SIGKILL'); } catch { /* 组已经没了 */ }
+      const deadline = performance.now() + budget;
       while (groupAlive() && performance.now() < deadline) await new Promise((resolve) => { setTimeout(resolve, 20); });
       return !groupAlive();
     }
-    // PowerShell 一次把后代树算出来、逐个 taskkill /T /F，再重新枚举核实；LEFT=0 才算清空
+    // PowerShell 一次把后代树算出来、逐个 taskkill /T /F，再重新枚举核实；LEFT=0 且脚本正常退出才算清空。
+    // 哪一步出错都让脚本带着非零退出码结束，不把查不到进程当成没有进程；枚举进程失败（Get-CimInstance 报错）另外写 ERROR=，Node 这边判核实失败。
+    // 进程的创建时间按本地时间比（CIM 给的是本地时间的 DateTime）。插件还活着时，它的 pid 上是别的进程（创建时间不在它生前）就不认；
+    // 它的子进程都生在它生前（起插件之后、它退出之前），更深的后代要晚于自己的父进程：pid 被别的进程拿去用之后留下的父子关系对不上创建时间，不照着 pid 误杀
     const script = [
-      '$ErrorActionPreference = "SilentlyContinue"',
+      '$ErrorActionPreference = "Stop"',
+      '$failed = $null',
       `$root = ${pid}`,
+      '$epoch = New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc)',
+      `$lo = $epoch.AddMilliseconds(${ctl.bornMs - 100}).ToLocalTime()`,
+      `$hi = $epoch.AddMilliseconds(${(ctl.diedMs ?? Date.now()) + 500}).ToLocalTime()`,
       '$left = -1',
       'for ($i = 0; $i -lt 3; $i++) {',
-      '  $all = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId)',
-      '  $kids = @($root)',
-      '  do { $before = $kids.Count; foreach ($p in $all) { if (($kids -contains [int]$p.ParentProcessId) -and -not ($kids -contains [int]$p.ProcessId)) { $kids += [int]$p.ProcessId } } } while ($kids.Count -ne $before)',
-      '  $live = @($all | Where-Object { $kids -contains [int]$_.ProcessId })',
+      '  $all = $null',
+      '  try { $all = @(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId, ParentProcessId, CreationDate) } catch { $failed = $_.Exception.Message; break }',
+      '  $mine = @($all | ForEach-Object { $t = $null; try { $t = ([datetime]$_.CreationDate).ToLocalTime() } catch { $t = $null }; if ($t) { [pscustomobject]@{ Id = [int]$_.ProcessId; Parent = [int]$_.ParentProcessId; Born = $t } } })',
+      '  $born = @{}',
+      '  $top = @($mine | Where-Object { $_.Id -eq $root })',
+      '  $mineRoot = ($top.Count -eq 1 -and $top[0].Born -ge $lo -and $top[0].Born -le $hi)',
+      '  if ($mineRoot) { $born[$root] = $top[0].Born }',
+      '  if ($mineRoot) { $after = $top[0].Born } else { $after = $lo }',
+      '  do {',
+      '    $before = $born.Count',
+      '    foreach ($p in $mine) {',
+      '      if ($born.ContainsKey($p.Id)) { continue }',
+      '      if ($p.Parent -eq $root) { if ($p.Born -ge $after.AddMilliseconds(-100) -and $p.Born -le $hi) { $born[$p.Id] = $p.Born }; continue }',
+      '      if ($born.ContainsKey($p.Parent) -and $p.Born -ge $born[$p.Parent].AddMilliseconds(-100)) { $born[$p.Id] = $p.Born }',
+      '    }',
+      '  } while ($born.Count -ne $before)',
+      '  $live = @($mine | Where-Object { $born.ContainsKey($_.Id) })',
       '  $left = $live.Count',
       '  if ($left -eq 0) { break }',
-      '  foreach ($p in $live) { & taskkill.exe /PID $p.ProcessId /T /F | Out-Null }',
+      '  foreach ($p in $live) { & taskkill.exe /PID $p.Id /T /F | Out-Null }',
       '  Start-Sleep -Milliseconds 150',
       '}',
+      'if ($failed) { Write-Output "ERROR=$failed"; exit 1 }',
       'Write-Output "LEFT=$left"',
     ].join('\n');
     return await new Promise((resolve) => {
@@ -495,73 +671,98 @@ export function createIpcSourceDriver(options) {
       }
       sweeper.stdout.on('data', (chunk) => { out += chunk; });
       sweeper.once('error', () => finish(false));
-      sweeper.once('close', () => { const left = out.match(/LEFT=(\d+)/); finish(Boolean(left) && Number(left[1]) === 0); });
+      sweeper.once('close', (code) => {
+        const left = out.match(/LEFT=(\d+)/);
+        finish(code === 0 && !out.includes('ERROR=') && Boolean(left) && Number(left[1]) === 0);
+      });
     });
   }
 
-  /** start() 的返回值：并发的调用共享在途的那一次启动，只起一个进程、只握手一次 */
-  function start() {
-    if (started) return Promise.resolve(started.src);
-    if (!starting) starting = launch().finally(() => { starting = null; });
-    return starting;
-  }
-
-  async function stop({ timeoutMs = stopTimeoutMs } = {}) {
+  /**
+   * 结束这一个进程并核实后代一个不剩。返回 { ok, complete, timedOut, errors }：ok 是进程退了并且核实过没有后代留下；
+   * 没清尽（超时、核实不了）时 complete 是 false、errors 里写原因，调用方可以再调一次补扫。
+   * 全部等待共用一个截止时间（timeoutMs），每一步到时限的哪个比例为止是定好的，前面没用完的都留给最后一步：
+   * graceful 时先发 close、关 stdin 等它自己退（到一半），再请它退（POSIX 的 SIGTERM，到七成），最后强杀（到八成），然后核实后代；
+   * 不 graceful（launch 失败）时直接强杀（到三成）再核实。不另外加固定的保底时间。
+   */
+  async function stopOnce(ctl, timeoutMs = stopTimeoutMs, { graceful = true } = {}) {
     // 参数不对就什么都不动：进程照常起着，调用方可以带着对的参数再停
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw bad(`stop 的 timeoutMs 必须是正数，给的是 ${show(timeoutMs)}`);
-    const ctl = started?.ctl ?? live ?? residue;
-    started = null;
-    live = null;
-    residue = null;
-    if (!ctl) return { ok: true, complete: true, timedOut: false, errors: [] };
-    const deadline = performance.now() + timeoutMs;
-    const left = () => deadline - performance.now();
-    const running = () => !['exited', 'failed'].includes(ctl.phase);
-    // treeKilled：进程还活着的时候发过整棵树的 kill（Windows 上 taskkill /T /F 只有这时找得到孙进程）
-    let treeKilled = false;
-    let exited = !running();
-    if (!exited) {
-      // 先礼：给还开着的会话发 close、关 stdin（EOF），等它自己退
-      for (const sessionId of ctl.sessions) {
-        try { ctl.child.stdin.write(`${JSON.stringify({ id: ++ctl.nextId, op: 'close', sessionId })}\n`); } catch { /* 发不出去就等下面的强杀 */ }
+    const t0 = performance.now();
+    const until = (share) => t0 + timeoutMs * share - performance.now();
+    let exited = ['exited', 'failed'].includes(ctl.phase);
+    for (const [share, step] of graceful ? [[0.5, 'eof'], [0.7, 'polite'], [0.8, 'kill']] : [[0.3, 'kill']]) {
+      if (exited) break;
+      if (step === 'eof') {
+        // 先礼：给还开着的会话发 close、关 stdin（EOF），等它自己退
+        for (const sessionId of ctl.sessions) {
+          try { ctl.child.stdin.write(`${JSON.stringify({ id: ++ctl.nextId, op: 'close', sessionId })}\n`); } catch { /* 发不出去就等下面的强杀 */ }
+        }
+        ctl.sessions.clear();
+        try { ctl.child.stdin.end(); } catch { /* 已经关了 */ }
+      } else {
+        // Windows 没有 SIGTERM 这一步，整棵树直接强杀。发 kill 本身也有上限（taskkill 卡住不拖过这一步）：这一步剩下的时间对半分
+        await ctl.killTree(step === 'polite' && process.platform !== 'win32' ? 'SIGTERM' : 'SIGKILL', until(share) / 2);
       }
-      ctl.sessions.clear();
-      try { ctl.child.stdin.end(); } catch { /* 已经关了 */ }
-      ctl.phase = 'stopping';
-      exited = await waitBounded(ctl.done, Math.floor(left() * 0.6));
-      if (!exited) {
-        // 第二步：POSIX 上先 SIGTERM 请它自己退（进程组连子进程一起）；Windows 上没有这个礼节，直接整棵树强杀。
-        // 发 kill 本身也有上限（taskkill 卡住也不拖过 stop 的时限）
-        treeKilled = running();
-        await waitBounded(ctl.killTree(process.platform === 'win32' ? 'SIGKILL' : 'SIGTERM'), 2_000);
-        exited = await waitBounded(ctl.done, Math.min(1_000, left() / 2));
-      }
-      if (!exited) {
-        treeKilled = treeKilled || running();
-        await waitBounded(ctl.killTree('SIGKILL'), 2_000);
-        exited = await waitBounded(ctl.done, left());
-      }
+      if (ctl.phase === 'running') ctl.phase = 'stopping';
+      exited = await waitBounded(ctl.done, until(share));
     }
     const timedOut = !exited;
-    // 插件自己退了（EOF、退出码、或者被我们杀了）不代表它起的后代也退了：进程退出后照样把整组/整棵树清一遍并核实
-    const swept = process.platform === 'win32' && treeKilled ? true : await sweepDescendants(ctl, Math.max(500, Math.min(left(), 5_000)));
+    // 发过强杀、进程自己退了，都不代表它起的后代也退了：不管走的哪条路，退出之后照样把整组/整棵树清一遍并核实
+    const swept = await sweepDescendants(ctl, until(1));
     const errors = [];
     if (timedOut) errors.push('source-stop-timeout');
     if (!swept) errors.push('source-stop-descendants');
     const ok = exited && swept;
-    if (!ok) residue = ctl;
     return { ok, complete: ok, timedOut, errors };
   }
 
+  /** 一个进程一个句柄：stop 只结束自己这一个进程；同一轮并发的 stop 共享在途的那一次；清尽之后再 stop 原样交回 */
+  function makeSource(ctl, caps) {
+    let stopping = null;
+    let settled = null;
+    const stop = (options) => {
+      if (settled?.ok) return Promise.resolve(settled);
+      stopping ??= stopOnce(ctl, options?.timeoutMs).then(
+        (result) => { stopping = null; settled = result; return result; },
+        (error) => { stopping = null; throw error; },
+      );
+      return stopping;
+    };
+    return Object.freeze({ caps: () => structuredClone(caps), open: (input, env) => openWith(ctl, caps, input, env), stop });
+  }
+
+  /** 起一个自己的进程、握手、给出帧源句柄。握手不过或起不来：进程树不能留着，清理核实不了就在错误上带 cleanupIncomplete */
+  async function launch() {
+    const ctl = boot();
+    try {
+      const caps = await ctl.request('caps');
+      const problems = capsProblems(caps, name);
+      if (plain(caps) && declared !== undefined) {
+        for (const key of HANDSHAKE_KEYS) {
+          if (!isDeepStrictEqual(caps[key], declared[key])) problems.push(`握手拿到的 ${key} 和登记的能力声明不一样：${show(caps[key])} 对 ${show(declared[key])}`);
+        }
+      }
+      if (problems.length) throw new SourceError('contract.bad-value', `帧源 ${name} 握手不过：${problems.join('；')}`);
+      return makeSource(ctl, caps);
+    } catch (error) {
+      const cleanup = await stopOnce(ctl, stopTimeoutMs, { graceful: false });
+      if (!cleanup.ok) {
+        error.cleanupIncomplete = true;
+        error.cleanupError = cleanup.errors[0] ?? 'launch-cleanup-incomplete';
+      }
+      throw error;
+    }
+  }
+
   return Object.freeze({
-    name, pool, lanes,
-    ...(declared !== undefined && isValidExecutorDigest(declared.executorDigest) && { executorDigest: declared.executorDigest }),
+    name, pool, lanes: Object.freeze([...lanes]),
+    ...(isValidExecutorDigest(declared?.executorDigest) && { executorDigest: declared.executorDigest }),
     caps: () => {
       if (declared === undefined) throw bad(`帧源 ${name} 没有登记能力声明：起进程之前拿不到 caps，建驱动时给 caps`);
       return structuredClone(declared);
     },
     planRender,
-    start,
+    start: () => launch(),
   });
 }
-

@@ -496,5 +496,12 @@
       "F31"
     ],
     "why": "合规档 full 的外部帧源插件 ext.full-demo 没带执行器摘要 executorDigest，帧缓存无从区分不同版本的外部执行器"
+  },
+  {
+    "file": "F15-ext-output-not-registered.json",
+    "violates": [
+      "F15"
+    ],
+    "why": "合规档 full 的外部帧源插件 ext.full-demo 声明了输出通道契约 3.1 登记表里没有的输出 unregisteredChannel"
   }
 ]

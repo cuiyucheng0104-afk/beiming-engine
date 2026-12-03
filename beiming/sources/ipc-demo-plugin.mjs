@@ -13,6 +13,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { isDeclaredOutput } from '../kernel/contracts/source/check.mjs';
 
 export const NAME = 'ext.full-demo';
 export const VERSION = '1.1.0';
@@ -62,11 +63,13 @@ const bad = (message) => Object.assign(new Error(message), { code: 'usage.bad-ar
 const coded = (code, message) => Object.assign(new Error(message), { code });
 const isPlain = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const show = (v) => JSON.stringify(v) ?? String(v);
+/** 种子：32 位无符号整数（帧源接口契约 5.11）；子帧采样数：不小于 1 的整数 */
+const isUint32 = (n) => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
 
 /** 出帧计划：和 registry.mjs 的 planExtRender 同一套规则（这次调用 → 锁文件 → 镜头条目 → 能力声明）；这个参考实现每像素只取 1 个样本、不做子帧累积 */
 export function plan(caps, shot, size, tier, opts = {}, want, locked = {}) {
   if (!Array.isArray(want) || want.some((n) => typeof n !== 'string') || new Set(want).size !== want.length) throw bad('want 必须是不重复的输出名数组');
-  const missing = want.filter((n) => (n === 'meta' ? caps.outputs.meta !== true : !isPlain(caps.outputs[n])));
+  const missing = want.filter((n) => !isDeclaredOutput(caps, n));
   if (missing.length) throw coded('contract.unsupported-output', `这个帧源交不出：${missing.join('、')}`);
   if (!isPlain(opts) || Object.keys(opts).some((k) => !['samples', 'scale', 'shutter'].includes(k))) throw bad(`opts 只能带 samples、scale、shutter，给的是 ${show(opts)}`);
   const optShutter = opts.shutter === undefined ? {} : opts.shutter;
@@ -74,7 +77,7 @@ export function plan(caps, shot, size, tier, opts = {}, want, locked = {}) {
   const angleDeg = optShutter.angleDeg ?? shotShutter.angleDeg ?? 0;
   const shutterSamples = optShutter.samples ?? locked?.shutterSamples ?? shotShutter.samples ?? (angleDeg === 0 ? 1 : caps.motionBlur.samples);
   if (typeof angleDeg !== 'number' || !(angleDeg >= 0 && angleDeg <= 360)) throw bad(`快门角必须是 [0, 360] 里的数（度），给的是 ${show(angleDeg)}`);
-  if (!Number.isInteger(shutterSamples) || shutterSamples < 1) throw bad(`子帧采样数必须是不小于 1 的整数，给的是 ${show(shutterSamples)}`);
+  if (!Number.isSafeInteger(shutterSamples) || shutterSamples < 1) throw bad(`子帧采样数必须是不小于 1 的整数，给的是 ${show(shutterSamples)}`);
   if (angleDeg === 0 && shutterSamples > 1) throw coded('contract.shutter-conflict', `快门角是 0，子帧采样数却是 ${shutterSamples}`);
   // 没做子帧累积就不能收下带快门的请求：按整数帧出一张、还把元数据的快门角写成 0，是静默交一张错的帧（F12、F18）
   if (angleDeg > 0) throw coded('contract.unsupported-option', `这个帧源不做子帧累积，接不了生效快门角 ${angleDeg} 度的请求（只接 0 度）`);
@@ -232,12 +235,15 @@ async function serve() {
     let seed;
     let locked = null;
     if (env.lock === undefined || env.lock === null) {
-      if (!Number.isSafeInteger(shot.seed)) throw coded('env.lock-required', `没有锁文件，镜头 ${show(shot.id)} 也没带整数 seed：种子必须来自锁文件`);
+      if (shot.seed === undefined) throw coded('env.lock-required', `没有锁文件，镜头 ${show(shot.id)} 也没带整数 seed：种子必须来自锁文件`);
+      if (!isUint32(shot.seed)) throw bad(`镜头条目的 seed 必须是 0 到 4294967295 里的整数，给的是 ${show(shot.seed)}`);
       seed = shot.seed;
     } else {
       seed = env.lock.seeds?.[shot.id];
       const shutterSamples = env.lock.shots?.[shot.id]?.shutterSamples;
-      if (!Number.isSafeInteger(seed) || !Number.isSafeInteger(shutterSamples)) throw bad(`锁文件里没有镜头 ${show(shot.id)} 的种子或子帧采样数`);
+      if (!isUint32(seed) || !Number.isSafeInteger(shutterSamples) || shutterSamples < 1) {
+        throw bad(`锁文件里没有镜头 ${show(shot.id)} 的种子（0 到 4294967295 里的整数）或子帧采样数（不小于 1 的整数）`);
+      }
       locked = { shutterSamples };
     }
     // 镜头的 params.piece 和 assets（片子描述契约 D16、D17 要求 ext 镜头带的「重放哪个作品」）这个参考实现只认、不用，画面都一样；
@@ -276,5 +282,8 @@ async function serve() {
   }
   // stdin 关了（EOF）：手上的句柄都放掉了，进程自己退出。不在这里 process.exit：Windows 上往管道写是异步的，会截掉还没写完的回包
 }
+
+/** 驱动的出帧计划入口：插件真出帧用的就是这一个（驱动登记它，规划期和出帧期算的是同一套规则） */
+export { plan as planRender };
 
 if (process.argv.includes('--serve')) await serve();

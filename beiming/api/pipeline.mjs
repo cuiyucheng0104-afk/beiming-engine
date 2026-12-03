@@ -30,7 +30,7 @@ import { DEFAULT_STOP_TIMEOUT_MS } from '../host/page/host.mjs';
 import { canonicalJson, checkCacheSeams, computeFrameCacheKey, seamSignature } from '../jobs/cache.mjs';
 import { eventsTable, renderingOf, shotInput, shutterSubs } from '../kernel/eval/index.mjs';
 import { audioLoudness, blackFreezeDup, buildContactSheet, buildCutStrips, cutYdif, deliverSpec, videoAliasEdge, videoNoiseResidual } from '../observe/index.mjs';
-import { createBuiltinRegistry, isValidExecutorDigest } from '../sources/index.mjs';
+import { createBuiltinRegistry, executorDigestOf } from '../sources/index.mjs';
 import { readExr, writeExr } from '../verify/exr/exr.mjs';
 import {
   checkL1, DEFAULT_MAX_ALIAS_EDGE, DEFAULT_MAX_NOISE_RESIDUAL, evaluateAssertion, evaluateFloor, guardPredicates, IOU_MIN, parseAssertion, runPureFunctionGate, scopeRange, toVerdict, verifySampledBboxes,
@@ -45,6 +45,21 @@ const jsonBytes = (value) => Buffer.from(`${JSON.stringify(value, null, 2)}\n`);
 const PAGE_FILM_DIR = join(BEIMING, 'api');
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 const coded = (code, message) => Object.assign(new Error(message), { code });
+const isRecord = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+/** 层引用至少要带文件位置和形状 */
+const isLayerRef = (l) => isRecord(l) && typeof l.file === 'string' && l.file !== '' && Array.isArray(l.shape) && l.shape.length === 3;
+/**
+ * 驱动 stop() 的返回值归一成 { ok, complete, timedOut, errors }：内建驱动不交结构化结果（交回 undefined）按清尽算；
+ * 交回的结构里有 ok: false、complete: false、timedOut: true 或者 errors 里任何一项，就如实算没清尽。
+ */
+const stopReport = (value) => {
+  if (value === undefined || value === null) return { ok: true, complete: true, timedOut: false, errors: [] };
+  if (!isRecord(value)) return { ok: false, complete: false, timedOut: false, errors: [`source-stop-failed: ${String(value)}`] };
+  const errors = Array.isArray(value.errors) ? value.errors.filter((e) => typeof e === 'string' && e) : [];
+  const timedOut = value.timedOut === true;
+  const ok = value.ok !== false && value.complete !== false && !timedOut && errors.length === 0;
+  return { ok, complete: ok, timedOut, errors: ok ? errors : (errors.length ? errors : ['source-stop-incomplete']) };
+};
 
 // 没给注册表时用内建的（three、blender、core），一个进程只建一次
 let builtin = null;
@@ -120,6 +135,14 @@ export function sourcePool({ library, blenderBin, workspace, budget, signal, sto
             launchCleanupIncomplete = true;
             if (res.error?.timedOut || String(res.error?.code ?? '').startsWith('timeout.')) launchCleanupTimedOut = true;
             launchErrors.push(String(res.error?.message ?? res.error ?? 'late-source-stop-failed'));
+          } else {
+            // 驱动没抛错，但如实报了没清尽（complete: false / timedOut / errors）：不能当成功
+            const report = stopReport(res.value);
+            if (!report.ok) {
+              launchCleanupIncomplete = true;
+              if (report.timedOut) launchCleanupTimedOut = true;
+              launchErrors.push(...report.errors);
+            }
           }
           throw signal?.reason ?? coded('signal.sigterm', '帧源池已停止');
         }
@@ -128,8 +151,8 @@ export function sourcePool({ library, blenderBin, workspace, budget, signal, sto
       (err) => {
         if (err?.cleanupIncomplete) {
           launchCleanupIncomplete = true;
-          if (err?.timedOut || String(err?.code ?? '').startsWith('timeout.')) launchCleanupTimedOut = true;
-          launchErrors.push(String(err?.message ?? err ?? 'launch-cleanup-incomplete'));
+          if (err?.timedOut || err?.cleanupError === 'source-stop-timeout' || String(err?.code ?? '').startsWith('timeout.')) launchCleanupTimedOut = true;
+          launchErrors.push(String(err.cleanupError ?? err?.message ?? err ?? 'launch-cleanup-incomplete'));
         }
         throw err;
       },
@@ -164,7 +187,7 @@ export function sourcePool({ library, blenderBin, workspace, budget, signal, sto
   };
   async function start(source, device) {
     if (stopped || signal?.aborted) throw signal?.reason ?? coded('signal.sigterm', '帧源池已停止');
-    const driver = registry.get(source); // 没登记的帧源名：contract.unknown-source
+    const { driver } = registry.resolveForShot({ source }); // 没登记的帧源名：contract.unknown-source；不服务 batch-spot 通道：contract.unsupported-mode
     const slot = source === 'blender' ? `blender:${device}` : source;
     if (slots.has(slot)) return slots.get(slot);
     if (!starting.has(slot)) {
@@ -204,37 +227,39 @@ export function sourcePool({ library, blenderBin, workspace, budget, signal, sto
           }
         }
 
-        const targets = [...slots.values()];
+        // 没清尽的帧源留在槽里：这一轮不算完，下次 stop() 再停一遍
+        const targets = [...slots.entries()];
         slots.clear();
 
-        const results = await Promise.all(targets.map(async (src) => {
+        const results = await Promise.all(targets.map(async ([slot, src]) => {
           const left = Math.max(1, deadline - monotonicMs());
           const grace = left > 120 ? Math.max(50, Math.floor(left * 0.6)) : left;
           const p = stopOne(src, grace);
           const res = await raceMonotonic(p, deadline);
           if (res.timedOut) {
             p.catch(() => {});
-            return { ok: false, timedOut: true, error: 'source-stop-timeout' };
+            return { slot, src, report: { ok: false, complete: false, timedOut: true, errors: ['source-stop-timeout'] } };
           }
           if (!res.ok) {
-            return {
-              ok: false,
-              timedOut: Boolean(res.error?.timedOut || String(res.error?.code ?? '').startsWith('timeout.')),
-              error: String(res.error?.message ?? res.error ?? 'source-stop-failed'),
-            };
+            const timedOut = Boolean(res.error?.timedOut || String(res.error?.code ?? '').startsWith('timeout.'));
+            return { slot, src, report: { ok: false, complete: false, timedOut, errors: [String(res.error?.message ?? res.error ?? 'source-stop-failed')] } };
           }
-          return { ok: true, timedOut: false };
+          // 驱动如实交回的结构化结果（没清尽）照原样透传，不能吞成成功
+          return { slot, src, report: stopReport(res.value) };
         }));
 
         for (const r of results) {
-          if (r.timedOut) timedOut = true;
-          if (!r.ok) errors.push(r.error);
+          if (r.report.timedOut) timedOut = true;
+          errors.push(...r.report.errors);
+          if (!r.report.ok) slots.set(r.slot, r.src);
         }
         if (launchCleanupIncomplete) {
           if (launchCleanupTimedOut) timedOut = true;
           errors.push(...launchErrors);
         }
         const ok = errors.length === 0 && !timedOut && !launchCleanupIncomplete;
+        // 还有没清尽的帧源：这一轮的结果不是最终结果，下次 stop() 会再停一遍
+        if (slots.size > 0) stopPromise = null;
         return { ok, complete: ok, timedOut, errors };
       })();
       return stopPromise;
@@ -485,6 +510,17 @@ const entryAbsOf = (rendering, base, registry) => {
   return pack ? pack(base, rendering.entry) : join(base, rendering.entry);
 };
 
+/**
+ * 缓存键里的镜头视图：推理锁的次序不算数。显式传的 inferLocks 参数在缓存键里是排过序的，镜头条目和 renderer 里写的那一份反序时
+ * 也应该是同一个键，所以进键之前同样排一遍（只动推理锁，别的不改）。
+ */
+const keyShotOf = (shot) => {
+  const view = { ...shot };
+  if (Array.isArray(view.inferLocks)) view.inferLocks = [...view.inferLocks].sort(byCodePoint);
+  if (isRecord(view.renderer) && Array.isArray(view.renderer.inferLocks)) view.renderer = { ...view.renderer, inferLocks: [...view.renderer.inferLocks].sort(byCodePoint) };
+  return view;
+};
+
 export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events = eventsTable(film), device, engineDigest, cardsDigest, engineRoot, registry = defaultRegistry(), inferLocks, payloadDigest }) {
   const r = renderingOf(shot), source = r.source;
   const driver = registry.get(source); // 没登记的帧源名：contract.unknown-source
@@ -544,8 +580,11 @@ export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events =
   const tracks = r.tracks ?? shot.tracks;
   const samples = r.tiers?.[tier]?.samples ?? shot.tiers?.[tier]?.samples;
   const shutter = r.shutter ?? shot.shutter ?? {};
+  // 执行器摘要：能力声明里带的优先，其次是驱动自己写的静态元数据；内建的 three、blender 的摘要只是驱动元数据（按帧源名和版本算），
+  // 不进缓存键，runtimeEnv 保持原来的五项
+  const executorDigest = source === 'three' || source === 'blender' ? undefined : executorDigestOf(driver, caps);
   return {
-    shot,
+    shot: keyShotOf(shot),
     events: events.events,
     film: { at: shot.in, fps: film.output.fps, tokens: film.style?.tokens ?? null, assets: film.assets ?? null, overlays, seed: lock.seeds?.[shot.id] ?? null },
     loadedFiles,
@@ -557,8 +596,8 @@ export function buildShotCacheInputs({ film, lock, shot, filmDir, tier, events =
       browserBuild: source === 'three' ? browserBuild() : 'none',
       gpuBackend: `${source === 'three' ? chromeArgs().join(' ') : 'auto'} ${device?.backend ?? 'unprobed'}`,
       driver: `${process.platform} ${process.arch} ${release()} ${canonicalJson(lock.machine ?? null)} ${device?.gpu ?? 'unprobed'}`,
-      // 执行器摘要：能力声明里带它的帧源（核心帧源、full 档的外部帧源插件）才进键，换了执行器的帧不得命中旧缓存
-      ...(isValidExecutorDigest(caps.executorDigest) && { executorDigest: caps.executorDigest }),
+      // 执行器摘要：能力声明里带它的帧源（核心帧源、full 档的外部帧源插件）或者驱动自己写了静态摘要的才进键，换了执行器的帧不得命中旧缓存
+      ...(executorDigest !== undefined && { executorDigest }),
     },
     ...(locks !== undefined && { inferLocks: locks }),
     ...(payload !== undefined && { payloadDigest: payload }),
@@ -732,6 +771,10 @@ export async function renderPlan({ film, lock, filmDir, tier, plan, outDir, pool
       const elapsed = Math.max(0, monotonicMs() - t0);
       gpuMs += elapsed;
       onFrame?.(elapsed / 1000);
+      // 回包在写盘、入缓存之前先核成形：meta 要是对象（jsonBytes 吃得下），颜色层、编号层的层引用要带 file 和 shape
+      if (!isRecord(r?.meta) || !isLayerRef(r?.layers?.color) || !isLayerRef(r?.layers?.objectId)) {
+        throw coded('contract.bad-value', `帧源 ${source} 第 ${frame} 帧的回包不成形：meta 要是对象，color、objectId 层引用要带 file 和 shape`);
+      }
       const metaPath = join(dir, `f${pad(frame)}.meta.json`);
       writeFileSync(metaPath, jsonBytes(r.meta));
       const { color, ...others } = r.layers;

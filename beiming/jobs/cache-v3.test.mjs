@@ -136,19 +136,29 @@ test('v3-5 经 renderShotsWithCache：执行器摘要、推理锁（换次序）
   assert.equal(hit.colorSha256, first.shots[0].frames[1].colorSha256);
 });
 
-/** 手写一个旧格式（frame-cache/0.2）的帧文件：文件头照 0.2 的写法，键是 0.2 算法才会算出来的值 */
+/** 手写一个旧格式（frame-cache/0.2）的帧文件：文件头照 0.2 的写法，文件名是条目键的十六进制（和文件头里的 key 对得上），键是 0.2 算法才会算出来的值 */
 function writeLegacyFrame(cache, entry, format = 'frame-cache/0.2') {
   const colorBytes = Buffer.alloc(16);
   const fields = { format, key: entry.key, colorSha256: createHash('sha256').update(colorBytes).digest('hex'), meta: {}, runId: 'legacy-run' };
   const header = canonicalJson({ ...fields, headerSha256: createHash('sha256').update(canonicalJson(fields)).digest('hex') });
   const dir = path.join(cache.root, entry.tier, `shot-${entry.shotId}`, sha256(`legacy ${entry.shotKey} ${format}`).slice(7));
   fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, `${sha256(`legacy ${entry.key} ${format}`).slice(7)}.frame`);
+  const file = path.join(dir, `${entry.key.slice(7)}.frame`);
   fs.writeFileSync(file, Buffer.concat([Buffer.from(`${header}\n`), colorBytes]));
   return file;
 }
 
-test('v3-6 旧格式（frame-cache/0.2）的镜头版本：不当 0.3 命中、读不崩，prune 整版清掉且不误伤 0.3', (t) => {
+/** 文件名合帧缓存的规范（<64 位十六进制>.frame）、文件头里的 key 也和文件名对得上的一个键：这个文件里的 sha256() 交回带 sha256: 前缀的摘要 */
+const frameKeyOf = tag => sha256(tag);
+/** 照旧格式的写法拼一个帧文件的字节（头一行 JSON 加颜色层）；format 换掉、头一行不带换行就成了认不出的文件 */
+const frameBytesOf = (key, { format = 'frame-cache/0.2', newline = true } = {}) => {
+  const colorBytes = Buffer.alloc(16);
+  const fields = { format, key, colorSha256: createHash('sha256').update(colorBytes).digest('hex'), meta: {}, runId: 'legacy-run' };
+  const header = canonicalJson({ ...fields, headerSha256: createHash('sha256').update(canonicalJson(fields)).digest('hex') });
+  return Buffer.from(`${header}${newline ? '\n' : ''}`);
+};
+
+test('v3-6 旧格式（frame-cache/0.2）的镜头版本：不当 0.3 命中、读不崩，prune 只清认得出是旧格式的帧文件', (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-cache-v3-legacy-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const cache = openShotCache(path.join(tmp, 'cache'));
@@ -174,17 +184,59 @@ test('v3-6 旧格式（frame-cache/0.2）的镜头版本：不当 0.3 命中、�
   assert.equal(fs.existsSync(path.dirname(legacy)), false, '旧格式的版本目录被清');
   assert.equal(cache.get(entry).colorBytes.length, 16, '0.3 的帧不受影响');
 
-  // 认不出格式的文件（写坏了的）不当旧格式误删：按「最近用过的一版」的规则留着
+  // 认不出格式的文件（写坏了的）不当旧格式误删：一个都不动，期限再长、期限已到都不动
   const garbageDir = path.join(cache.root, 'final', 'shot-s01', sha256('garbage').slice(7));
   fs.mkdirSync(garbageDir, { recursive: true });
   const garbage = path.join(garbageDir, `${sha256('garbage file').slice(7)}.frame`);
   fs.writeFileSync(garbage, Buffer.from('this is not a frame\n'));
   fs.utimesSync(garbage, new Date(past), new Date(past));
-  // 0.3 的版本刚被 get 过（算最近用过）：认不出的那版不是最近的一版，照旧规则整版清
-  assert.equal(cache.prune({ maxAgeMs: 365 * 24 * 60 * 60 * 1000 }).removed, 1);
-  assert.equal(fs.existsSync(garbage), false);
-  assert.equal(cache.get(entry).colorBytes.length, 16, '0.3 的帧还在');
+  assert.equal(cache.prune({ maxAgeMs: 365 * 24 * 60 * 60 * 1000 }).removed, 0, '认不出的文件不清');
+  assert.equal(cache.prune({ maxAgeMs: 0, now: Date.now() + 1000 }).removed, 1, '期限到了只清过了期限的 0.3 帧');
+  assert.equal(fs.existsSync(garbage), true, '写坏的帧文件留着');
+  assert.equal(fs.existsSync(garbageDir), true, '它的版本目录也留着');
   assert.equal(jobs.computeFrameCacheKey(makeBaseSpec()).key, entry.key, '出口模块给的是同一个算键函数');
+});
+
+test('v3-8 prune 在混合目录里只删认得出是旧格式的帧文件：0.3 的帧、无关文件、认不出的文件一个不动', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-cache-v3-mixed-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const cache = openShotCache(path.join(tmp, 'cache'));
+  const entry = computeFrameCacheKey(makeBaseSpec());
+  // 文件头一行超过第一次读的 4096 字节的 0.3 帧：分几次读完头一行，照样认得出是当前格式
+  const bulky = computeFrameCacheKey(makeBaseSpec({ renderSpec: { tier: 'final', samples: 1, size: [8, 8], frame: 1, subs: [0] } }));
+  cache.put(entry, { colorBytes: Buffer.alloc(16) });
+  cache.put(bulky, { colorBytes: Buffer.alloc(16), meta: { note: 'x'.repeat(10_000) } });
+  const current = [entry, bulky].map(e => path.join(cache.root, 'final', 'shot-s01', e.shotKey.slice(7), `${e.key.slice(7)}.frame`));
+  const write = (dir, name, bytes) => { const file = path.join(dir, name); fs.writeFileSync(file, bytes); return file; };
+  const dir = path.dirname(current[0]);
+  const kept = [
+    // 无关文件：不是帧缓存的命名，内容里带着旧格式号也不动
+    write(dir, 'notes.txt', '{"format":"frame-cache/0.2"}\n'),
+    // 名字不合规范（不是 64 位小写十六进制）：文件头是好好的旧格式也不动
+    write(dir, 'README.frame', frameBytesOf(frameKeyOf('readme'))),
+    write(dir, `${sha256('upper').slice(7).toUpperCase()}.frame`, frameBytesOf(`sha256:${sha256('upper').slice(7).toUpperCase()}`)),
+    // 格式不认识、文件头里的 key 和文件名对不上、不是 JSON、头一行没写完：都认不出，不动
+    write(dir, `${sha256('other format').slice(7)}.frame`, frameBytesOf(frameKeyOf('other format'), { format: 'frame-cache/0.1' })),
+    write(dir, `${sha256('other key').slice(7)}.frame`, frameBytesOf(frameKeyOf('some other key'))),
+    write(dir, `${sha256('not json').slice(7)}.frame`, 'this is not a frame\n'),
+    write(dir, `${sha256('no newline').slice(7)}.frame`, frameBytesOf(frameKeyOf('no newline'), { newline: false })),
+  ];
+  // 认得出是旧格式的帧：format 是 0.2，文件头里的 key 和文件名对得上。一个混在 0.3 的版本目录里，一个在自己的版本目录里
+  const mixedKey = frameKeyOf('legacy mixed');
+  const mixedLegacy = write(dir, `${mixedKey.slice(7)}.frame`, frameBytesOf(mixedKey));
+  const legacy = writeLegacyFrame(cache, entry);
+
+  const { removed } = cache.prune({ maxAgeMs: 365 * 24 * 60 * 60 * 1000 });
+  assert.equal(removed, 2, '只删认得出是旧格式的那两个帧文件');
+  assert.equal(fs.existsSync(mixedLegacy), false, '混在 0.3 版本目录里的旧格式帧照样删');
+  assert.equal(fs.existsSync(legacy), false);
+  assert.equal(fs.existsSync(path.dirname(legacy)), false, '只剩旧格式帧的版本目录跟着清');
+  for (const file of [...current, ...kept]) assert.equal(fs.existsSync(file), true, `${path.basename(file)} 留着`);
+  assert.equal(cache.get(entry).colorBytes.length, 16, '0.3 的帧照常命中');
+  assert.equal(cache.get(bulky).colorBytes.length, 16, '文件头很长的 0.3 帧照常命中');
+  // 认得出的当前格式帧过了期限照旧按保留策略清（文件头很长的那个也认得出）；认不出的文件还是不动
+  assert.equal(cache.prune({ maxAgeMs: 0, now: Date.now() + 1000 }).removed, 2, '0.3 的两帧过了期限');
+  for (const file of kept) assert.equal(fs.existsSync(file), true, `${path.basename(file)} 还留着`);
 });
 
 test('v3-7 写进去的文件头带 0.3 的格式号，验证记录和帧条目同一格式', (t) => {

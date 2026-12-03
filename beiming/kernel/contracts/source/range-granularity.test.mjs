@@ -189,7 +189,8 @@ test('内建帧源带 executorDigest 不触发 F31；limited 档的 ext 带了�
 
 test('0.2.0-draft 的 limited 档零回归：既有 ext 正例照旧通过、既有反例只触发原来那一条', () => {
   for (const file of ['examples/caps-ext-range.json', 'examples/check-ext.json', 'counterexamples/F28-ext-declares-meta.json',
-    'counterexamples/F30-ext-range-declares-full.json', 'counterexamples/F29-three-declares-no-meta.json', 'counterexamples/F4-caps-not-random-access.json']) {
+    'counterexamples/F30-ext-range-declares-full.json', 'counterexamples/F29-three-declares-no-meta.json', 'counterexamples/F4-caps-not-random-access.json',
+    'counterexamples/F15-ext-output-not-registered.json']) {
     const obj = JSON.parse(readFileSync(new URL(file, import.meta.url), 'utf8'));
     const res = loaded.validate(obj);
     const expected = file.startsWith('examples/') ? [] : [file.split('/').pop().split('-')[0]];
@@ -253,4 +254,44 @@ test('防御边界：非字符串或畸形 granularity、空 ext. 名称与缺�
   for (const nonCaps of [null, undefined, {}, { format: 'source/0.1', sources: {} }]) {
     assert.deepEqual(checks.F30(nonCaps), []);
   }
+});
+
+test('ext.<名字> 的能力声明只能声明输出通道契约 3.1 登记表里的输出通道：没登记的通道和类型不符的由 F15 离线拒收', () => {
+  const source = JSON.parse(readFileSync(new URL('./source.json', import.meta.url), 'utf8'));
+  const direct = (caps) => checks.F15(caps, { registries: { source } });
+  // 登记表里的通道（含具体的灯组名以外的全部键）都声明得：八条光路、运动、降噪的反照率与法线、灯组通配
+  const lightPaths = ['diffuseDirect', 'diffuseIndirect', 'glossyDirect', 'glossyIndirect', 'transmissionDirect', 'transmissionIndirect', 'emission', 'environment'];
+  const more = clone(extFullBase);
+  more.outputs = { ...more.outputs, motion: { type: 'f32' }, denoiseAlbedo: { type: 'f32' }, denoiseNormal: { type: 'f32' }, 'lightgroup:*': { type: 'f32' },
+    ...Object.fromEntries(lightPaths.map((n) => [n, { type: 'f32' }])) };
+  assert.deepEqual(loaded.validate(more), CLEAN, '登记表里的输出通道都能声明');
+  assert.deepEqual(direct(more), []);
+  // 取值 false 的键是声明「交不出」，不在登记表里也不查
+  const off = clone(extFullBase);
+  off.outputs.unregisteredChannel = false;
+  assert.deepEqual(loaded.validate(off), CLEAN);
+  // 声明了一个登记表里没有的通道：结构定义放行（outputs 的键不枚举），由 F15 拦下；核对记录里包着的同样拦
+  const unregistered = clone(extFullBase);
+  unregistered.outputs.unregisteredChannel = { type: 'f32' };
+  for (const obj of [unregistered, wrapRecord(unregistered)]) {
+    const res = loaded.validate(obj);
+    assert.deepEqual(res.schemaErrors, [], '结构合法');
+    assert.deepEqual(Object.keys(res.violations), ['F15'], '只由 F15 判');
+    assert.match(res.violations.F15[0], /unregisteredChannel.*登记表里没有它/);
+  }
+  assert.equal(direct(unregistered).length, 1, '单独调判定函数也拒');
+  // 登记表里的通道类型不符：照旧拒
+  const wrongType = clone(extFullBase);
+  wrongType.outputs.depth = { type: 'u32' };
+  const res = loaded.validate(wrongType);
+  assert.deepEqual(res.schemaErrors, [], 'u32 是合法的数值类型，结构放行');
+  assert.deepEqual(Object.keys(res.violations), ['F15']);
+  assert.match(res.violations.F15[0], /输出 depth 的 type 是 u32，登记表是 f32/);
+  assert.equal(direct(wrongType).length, 1);
+  // limited 档的 ext 也一样：声明了没登记的通道照样拒（它和握手、登记时用的是同一个判法）
+  const limited = { ...clone(extRangeBase), granularity: 'frame', outputs: { color: { type: 'f32', transfer: 'linear', primaries: 'rec709' }, meta: false, depth: false, objectId: false, normal: false, motion: false, unregisteredChannel: { type: 'f32' } } };
+  const limitedRes = loaded.validate(limited);
+  assert.deepEqual(limitedRes.schemaErrors, []);
+  assert.deepEqual(Object.keys(limitedRes.violations), ['F15']);
+  assert.equal(direct(limited).length, 1);
 });

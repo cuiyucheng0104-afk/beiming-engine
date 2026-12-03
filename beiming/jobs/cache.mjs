@@ -19,6 +19,9 @@ const ENV_KEYS = ['source', 'runtimeVersion', 'browserBuild', 'gpuBackend', 'dri
 const ENV_OPTIONAL_KEYS = ['executorDigest'];
 const RENDER_KEYS = ['tier', 'samples', 'size', 'frame', 'subs'];
 const HEADER_PEEK_BYTES = 64 * 1024;
+const HEADER_MAX_BYTES = 1024 * 1024;
+// 帧文件的名字：条目键去掉 sha256: 前缀的 64 位小写十六进制加 .frame
+const FRAME_FILE_RE = /^[a-f0-9]{64}\.frame$/;
 
 const sha256 = data => createHash('sha256').update(data).digest('hex');
 const digest = value => `sha256:${sha256(canonicalJson(value))}`;
@@ -352,15 +355,25 @@ export function openShotCache(cacheDir) {
   }
   const modified = file => lstat(file)?.mtimeMs ?? 0;
 
-  // 只为认格式读文件头的开头一段（规范化 JSON 里 format 排在第二个键，落在这段里）：读不到、认不出都算 null，不当成旧格式误删
-  function headerFormatOf(file) {
+  // 逐文件认格式：只读符合帧缓存命名（<64 位十六进制>.frame）的文件的头一行 JSON。
+  // 认得出 format 和 key、并且 key 和文件名对得上才算数；名字不合规范、读不到、认不出、对不上的都算 unknown，绝不当成旧格式误删
+  function frameHeaderOf(file) {
     let fd;
     try {
       fd = fs.openSync(file, 'r');
-      const prefix = Buffer.alloc(HEADER_PEEK_BYTES);
-      const read = fs.readSync(fd, prefix, 0, HEADER_PEEK_BYTES, 0);
-      const found = prefix.subarray(0, read).toString('latin1').match(/"format":"([^"]*)"/);
-      return found ? found[1] : null;
+      const parts = [];
+      let total = 0;
+      for (;;) {
+        const chunk = Buffer.alloc(total === 0 ? 4096 : HEADER_PEEK_BYTES);
+        const read = fs.readSync(fd, chunk, 0, chunk.length, total);
+        if (read <= 0) return null;
+        const piece = chunk.subarray(0, read);
+        total += read;
+        const nl = piece.indexOf(10);
+        if (nl >= 0) return JSON.parse(Buffer.concat([...parts, piece.subarray(0, nl)]).toString('utf8'));
+        parts.push(piece);
+        if (total >= HEADER_MAX_BYTES) return null;
+      }
     } catch {
       return null;
     } finally {
@@ -374,7 +387,16 @@ export function openShotCache(cacheDir) {
     }
   }
 
-  // 保留策略（设计文档「中间产物留多久」）：草稿由调用方在作业结束时清，终稿每个镜头只留最近用过的一版，超过期限的都删。
+  // current 是当前格式（0.3）的帧，legacy 是旧格式（0.2）的帧，unknown 是认不出的（不是帧文件、头读不出、格式不认识、key 和文件名对不上）
+  function frameKind(file, name) {
+    if (!FRAME_FILE_RE.test(name)) return 'unknown';
+    const head = frameHeaderOf(file);
+    if (!isPlainObject(head) || typeof head.format !== 'string' || !isDigest(head.key) || head.key.slice(7) !== name.slice(0, -'.frame'.length)) return 'unknown';
+    if (head.format === FORMAT) return 'current';
+    return LEGACY_FORMATS.includes(head.format) ? 'legacy' : 'unknown';
+  }
+
+  // 保留策略（设计文档「中间产物留多久」）：草稿由调用方在作业结束时清，终稿每个镜头只留最近用过的一版，超过期限的都删。删不删按每个文件自己的身份定（见 frameKind）：认得出是旧格式（0.2）的帧一律删，当前格式的帧按保留策略删，认不出的文件一个都不动。
   function prune({ maxAgeMs = WEEK_MS, clearDraft = false, now = Date.now(), lockTimeoutMs } = {}) {
     need(Number.isFinite(maxAgeMs) && maxAgeMs >= 0 && Number.isFinite(now), '清理期限无效。');
     checkRoot();
@@ -383,21 +405,23 @@ export function openShotCache(cacheDir) {
       for (const shot of list(child(root, tier, true)).filter(item => item.isDirectory())) {
         const versions = list(path.join(root, tier, shot.name)).filter(item => item.isDirectory()).map(version => {
           const dir = path.join(root, tier, shot.name, version.name);
-          const files = list(dir).filter(item => item.isFile()).map(item => path.join(dir, item.name)).map(file => {
+          const files = list(dir).filter(item => item.isFile()).map(item => {
+            const file = path.join(dir, item.name);
             const snap = stamp(file);
-            return { file, snap, at: snap ? Number(snap.mtimeNs) / 1e6 : 0 };
+            return { file, snap, at: snap ? Number(snap.mtimeNs) / 1e6 : 0, kind: frameKind(file, item.name) };
           });
-          // 旧格式（frame-cache/0.2）的镜头版本：这一版里的帧全是同一个格式写的，看头一个文件就够
-          const legacy = files.length > 0 && LEGACY_FORMATS.includes(headerFormatOf(files[0].file));
-          return { dir, files, latest: files.reduce((latest, item) => Math.max(latest, item.at), 0), legacy };
+          const current = files.filter(item => item.kind === 'current');
+          return { dir, files, current, latest: current.reduce((latest, item) => Math.max(latest, item.at), 0) };
         });
         versions.sort((a, b) => b.latest - a.latest || byText(a.dir, b.dir));
         // 旧格式的版本不参与「最近用过的一版」的排序：它再新也不会命中，不能把 0.3 的一版挤成「旧版」清掉
-        const newest = versions.find(version => !version.legacy) ?? versions[0];
+        const newest = versions.find(version => version.current.length > 0) ?? versions[0];
         for (const version of versions) {
-          const whole = version.legacy || (tier === 'draft' ? clearDraft : version !== newest);
-          for (const { file, snap, at } of version.files) {
-            if (!whole && now - at <= maxAgeMs) continue;
+          const whole = tier === 'draft' ? clearDraft : version !== newest;
+          for (const { file, snap, at, kind } of version.files) {
+            // 认不出身份的文件一个都不动；认得出是旧格式的帧一律删；当前格式的帧按保留策略删
+            if (kind === 'unknown') continue;
+            if (kind === 'current' && !whole && now - at <= maxAgeMs) continue;
             if (removeSame(file, snap, lockTimeoutMs)) removed += 1;
           }
           try {

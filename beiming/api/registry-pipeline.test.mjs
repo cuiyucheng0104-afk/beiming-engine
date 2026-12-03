@@ -8,8 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { after, before } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { openShotCache } from '../jobs/index.mjs';
-import { CAPS, EXECUTOR_DIGEST, NAME } from '../sources/ipc-demo-plugin.mjs';
+import { computeFrameCacheKey, openShotCache } from '../jobs/index.mjs';
+import { CAPS, EXECUTOR_DIGEST, NAME, planRender } from '../sources/ipc-demo-plugin.mjs';
 import { createBuiltinRegistry, createExecutorRegistry, createIpcSourceDriver } from '../sources/index.mjs';
 import * as pipeline from './pipeline.mjs';
 
@@ -31,7 +31,7 @@ after(() => { rmSync(root, { recursive: true, force: true }); });
 /** 只登记了外部帧源插件 ext.full-demo 的注册表：驱动起 process.execPath 跑参考插件 */
 const demoRegistry = () => {
   const registry = createExecutorRegistry();
-  registry.register(createIpcSourceDriver({ name: NAME, command: process.execPath, args: [PLUGIN, '--serve'], caps: CAPS }));
+  registry.register(createIpcSourceDriver({ name: NAME, command: process.execPath, args: [PLUGIN, '--serve'], caps: CAPS, planRender }));
   return registry;
 };
 
@@ -221,4 +221,143 @@ test('内建帧源的缓存键不变：three、blender 镜头的 runtimeEnv 仍�
   assert.equal(keys[0].payloadDigest, undefined);
   // 不给 registry 与给内建的算出来一样
   assert.equal(pipeline.buildShotCacheInputs({ film, lock, shot: shots[2], filmDir: join(root, 'builtin'), tier: 'draft' }).runtimeEnv.executorDigest, keys[2].runtimeEnv.executorDigest);
+});
+
+const OK_STOP = { ok: true, complete: true, timedOut: false, errors: [] };
+/** 只登记一个假驱动的注册表：start 交回 { stop }（get 只包一层计数，不会去调 open） */
+const mockRegistry = (name, { start, caps = () => ({ id: name }), ...extra } = {}) => {
+  const registry = createExecutorRegistry();
+  registry.register({ name, pool: 'graphics', lanes: ['batch-spot'], caps, planRender: () => ({}), start: async () => start(), ...extra });
+  return registry;
+};
+/** 由缓存键输入算出第 0 帧的帧缓存键（renderSpec 照出片链路的口径补齐） */
+const keyOf = (inputs) => computeFrameCacheKey({
+  shot: inputs.shot, events: inputs.events, film: inputs.film, loadedFiles: inputs.loadedFiles, tracksHash: inputs.tracksHash, cards: inputs.cards, runtimeEnv: inputs.runtimeEnv,
+  renderSpec: { tier: 'final', samples: inputs.samples, size: SIZE, frame: 0, subs: [0], layers: inputs.layers },
+  ...(inputs.inferLocks !== undefined && { inferLocks: inputs.inferLocks }),
+  ...(inputs.payloadDigest !== undefined && { payloadDigest: inputs.payloadDigest }),
+}).key;
+
+test('sourcePool 只起服务 batch-spot 通道的驱动：不服务的报 contract.unsupported-mode，池保持干净', { timeout: 60000 }, async (t) => {
+  const registry = createExecutorRegistry();
+  registry.register(createIpcSourceDriver({ name: NAME, command: process.execPath, args: [PLUGIN, '--serve'], caps: CAPS, planRender, lanes: ['interactive-warm'] }));
+  const pool = pipeline.sourcePool({ registry });
+  t.after(() => pool.stop());
+  await assert.rejects(pool.get(NAME), coded('contract.unsupported-mode'));
+  assert.equal(pool.activeCount(), 0);
+  assert.deepEqual(await pool.stop(), OK_STOP);
+});
+
+test('sourcePool.stop() 如实汇总每个帧源的结果：没清尽的留在槽里供下次补扫，清尽之后幂等', { timeout: 60000 }, async (t) => {
+  const calls = [];
+  const reports = [{ ok: false, complete: false, timedOut: true, errors: ['source-stop-descendants'] }, OK_STOP];
+  const registry = mockRegistry('ext.a', { start: () => ({ stop: async () => { calls.push('a'); return reports.shift(); } }) });
+  registry.register({ name: 'ext.b', pool: 'graphics', lanes: ['batch-spot'], caps: () => ({ id: 'ext.b' }), planRender: () => ({}), start: async () => ({ stop: async () => { calls.push('b'); } }) });
+  const pool = pipeline.sourcePool({ registry });
+  t.after(() => pool.stop());
+  await pool.get('ext.a');
+  await pool.get('ext.b');
+  assert.equal(pool.activeCount(), 2);
+  const first = await pool.stop();
+  assert.deepEqual(first, { ok: false, complete: false, timedOut: true, errors: ['source-stop-descendants'] }, '驱动如实报了没清尽：不能吞成成功');
+  assert.deepEqual(calls.sort(), ['a', 'b'], '两个帧源都停过');
+  assert.equal(pool.activeCount(), 1, '没清尽的那个留在槽里，等下一次 stop() 补扫');
+  await assert.rejects(pool.get('ext.a'), coded('signal.sigterm'), '停了的池不再起帧源');
+  const second = await pool.stop();
+  assert.deepEqual(second, OK_STOP, '补扫清尽之后如实报清尽');
+  assert.deepEqual(calls.filter((c) => c === 'a').length, 2, '没清尽的那个又停了一遍');
+  assert.equal(calls.filter((c) => c === 'b').length, 1, '已经清尽的那个不再停');
+  assert.equal(pool.activeCount(), 0);
+  assert.deepEqual(await pool.stop(), OK_STOP, '清尽之后幂等');
+  assert.equal(calls.length, 3, '幂等的那次不再调驱动的 stop');
+});
+
+test('sourcePool.stop() 同一轮并发调用共享同一次执行：驱动的 stop 只调一次，三次拿到同一个结果', { timeout: 60000 }, async () => {
+  let calls = 0;
+  const pool = pipeline.sourcePool({ registry: mockRegistry('ext.slow', { start: () => ({ stop: async () => { calls += 1; await new Promise((resolve) => { setTimeout(resolve, 50); }); return OK_STOP; } }) }) });
+  await pool.get('ext.slow');
+  const [a, b, c] = await Promise.all([pool.stop(), pool.stop(), pool.stop()]);
+  assert.equal(calls, 1, '同一轮并发只停一遍');
+  assert.ok(a === b && b === c, '共享同一次执行的结果');
+  assert.deepEqual(a, OK_STOP);
+  assert.equal(pool.activeCount(), 0);
+});
+
+test('sourcePool.stop() 期间才起完的帧源照样被停掉：驱动如实报了没清尽，池的结果也如实', { timeout: 60000 }, async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let stops = 0;
+  const pool = pipeline.sourcePool({ registry: mockRegistry('ext.late', { start: async () => {
+    await gate;
+    return { stop: async () => { stops += 1; return { ok: false, complete: false, timedOut: true, errors: ['source-stop-descendants'] }; } };
+  } }) });
+  const pending = pool.get('ext.late');
+  const stopping = pool.stop();
+  release();
+  await assert.rejects(pending, coded('signal.sigterm'));
+  assert.deepEqual(await stopping, { ok: false, complete: false, timedOut: true, errors: ['source-stop-descendants'] }, '迟到的清理没清尽：如实报');
+  assert.equal(stops, 1);
+  assert.equal(pool.activeCount(), 0);
+});
+
+test('两个 sourcePool 并发用同一个驱动：停掉一个池不影响另一个池正在用的插件进程', { timeout: 60000 }, async (t) => {
+  const registry = demoRegistry();
+  const poolA = pipeline.sourcePool({ registry });
+  const poolB = pipeline.sourcePool({ registry });
+  t.after(() => poolA.stop());
+  t.after(() => poolB.stop());
+  const a = await poolA.get(NAME);
+  const b = await poolB.get(NAME);
+  assert.deepEqual([poolA.activeCount(), poolB.activeCount()], [1, 1], '两个池各起各的插件进程');
+  const env = { tier: 'final', workspace: mkdtempSync(join(root, 'two-pools-')) };
+  const input = { film: 'f_registry_pipeline', output: { size: SIZE, fps: '24/1' }, shot: { ...extShot, out: 1 } };
+  const session = await b.open(input, env);
+  assert.deepEqual(await poolA.stop(), OK_STOP);
+  assert.equal(poolA.activeCount(), 0);
+  await assert.rejects(a.open(input, env), coded('failure.source-worker'), '停了的池的句柄不再发请求');
+  const frame = await session.render(0, {}, ['color', 'meta']);
+  assert.deepEqual([frame.meta.shotFrame, frame.meta.source.id], [0, NAME], '另一个池的会话照常出帧');
+  assert.equal(frame.layers.color.file, 'f0000/color.f32');
+  await session.close();
+  assert.deepEqual(await poolB.stop(), OK_STOP);
+  assert.equal(poolB.activeCount(), 0);
+});
+
+test('自定义驱动显式给的执行器摘要进缓存键：换一版执行器就不命中旧帧；能力声明里的摘要优先', () => {
+  const d1 = `sha256:${'1'.repeat(64)}`, d2 = `sha256:${'2'.repeat(64)}`;
+  const shot = { ...extShot, source: 'ext.custom' };
+  const film = filmOf([shot]);
+  const lock = lockOf(['s01']);
+  const inputsOf = (extra, capsDigest) => pipeline.buildShotCacheInputs({
+    film, lock, shot, filmDir: join(root, 'custom'), tier: 'final',
+    registry: mockRegistry('ext.custom', { start: () => ({}), caps: () => ({ id: 'ext.custom', determinism: 'hash-same-machine', final: { samples: 1 }, ...(capsDigest && { executorDigest: capsDigest }) }), ...extra }),
+  });
+  assert.equal(inputsOf({ executorDigest: d1 }).runtimeEnv.executorDigest, d1, '驱动自己写了静态摘要的进键');
+  assert.equal(inputsOf({ executorDigest: d2 }).runtimeEnv.executorDigest, d2);
+  assert.notEqual(keyOf(inputsOf({ executorDigest: d1 })), keyOf(inputsOf({ executorDigest: d2 })), '换一版执行器：键不同');
+  assert.equal(keyOf(inputsOf({ executorDigest: d1 })), keyOf(inputsOf({ executorDigest: d1 })), '同一版执行器：键相同');
+  assert.equal(inputsOf({ executorDigest: d1 }, d2).runtimeEnv.executorDigest, d2, '能力声明里的摘要优先于驱动的静态元数据');
+  assert.equal(inputsOf({ executorDigest: d1 }, d2).runtimeEnv.executorDigest, inputsOf({}, d2).runtimeEnv.executorDigest, '此时静态的那个不进键');
+  const none = inputsOf({});
+  assert.equal(none.runtimeEnv.executorDigest, undefined, '两样都没有：不带执行器摘要，键和以前一样');
+  assert.deepEqual(Object.keys(none.runtimeEnv), ['source', 'runtimeVersion', 'browserBuild', 'gpuBackend', 'driver']);
+  // 内建的三个不受影响：three、blender 的 runtimeEnv 仍是五项，core 带的是它能力声明里的摘要
+  const builtin = createBuiltinRegistry();
+  const three = pipeline.buildShotCacheInputs({ film: filmOf([{ ...shot, source: 'three', renderer: undefined }]), lock, shot: { ...shot, source: 'three', renderer: undefined }, filmDir: join(root, 'builtin'), tier: 'final', registry: builtin });
+  assert.equal(three.runtimeEnv.executorDigest, undefined);
+  assert.equal(Object.keys(three.runtimeEnv).length, 5);
+});
+
+test('镜头条目和 renderer 里带的推理锁次序不影响缓存键：同一组锁的两种写法是同一版', () => {
+  const registry = demoRegistry();
+  const lock = lockOf(['s01']);
+  const filmDir = join(root, 'order');
+  const inputsOf = (patch, extra = {}) => pipeline.buildShotCacheInputs({ film: filmOf([{ ...extShot, ...patch }]), lock, shot: { ...extShot, ...patch }, filmDir, tier: 'final', registry, ...extra });
+  const other = `cas://sha256/${'c'.repeat(64)}`;
+  assert.equal(keyOf(inputsOf({ inferLocks: [CAS, other] })), keyOf(inputsOf({ inferLocks: [other, CAS] })), '镜头条目里的锁反序：同一个键');
+  assert.notEqual(keyOf(inputsOf({ inferLocks: [CAS, other] })), keyOf(inputsOf({ inferLocks: [CAS] })), '少一把锁：键不同');
+  const rendererOf = (inferLocks) => ({ renderer: { source: NAME, host: 'process', mode: 'native-code', inferLocks } });
+  assert.equal(keyOf(inputsOf(rendererOf([CAS, other]))), keyOf(inputsOf(rendererOf([other, CAS]))), 'renderer 里的锁反序：同一个键');
+  // 显式传的那一组本来就在键里排过序
+  assert.equal(keyOf(inputsOf({}, { inferLocks: [CAS, other] })), keyOf(inputsOf({}, { inferLocks: [other, CAS] })));
 });

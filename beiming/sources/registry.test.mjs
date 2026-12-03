@@ -11,7 +11,7 @@ import { evaluateSourceConformance } from '../kernel/conformance/suite.mjs';
 import { loadContracts } from '../kernel/contracts/validate.mjs';
 import { checkL1, runPureFunctionGate, verifySampledBboxes } from '../verify/index.mjs';
 import { caps as coreCaps, computeCoreExecutorDigest } from './core/caps.mjs';
-import { CAPS, EXECUTOR_DIGEST, NAME, SCENE, VERSION } from './ipc-demo-plugin.mjs';
+import { CAPS, EXECUTOR_DIGEST, NAME, planRender, SCENE, VERSION } from './ipc-demo-plugin.mjs';
 import * as sources from './index.mjs';
 import { createBuiltinRegistry, createExecutorRegistry, createIpcSourceDriver, executorDigestOf, isValidExecutorDigest, isValidSourceName, planExtRender, WINDOWS_INHERITED_ENV } from './registry.mjs';
 
@@ -22,7 +22,8 @@ const PLUGIN = realpathSync.native(fileURLToPath(new URL('./ipc-demo-plugin.mjs'
 const minimalFilm = JSON.parse(readFileSync(new URL('../kernel/contracts/film/examples/minimal.json', import.meta.url), 'utf8'));
 const DIGEST_RE = /^sha256:[a-f0-9]{64}$/;
 const SIZE = [640, 360];
-const codeOf = (fn) => { try { fn(); return null; } catch (e) { return e.code ?? e; } };
+const thrownOf = (fn) => { try { fn(); return null; } catch (e) { return e; } };
+const codeOf = (fn) => { const e = thrownOf(fn); return e ? e.code ?? e : null; };
 const rejectCode = (promise) => promise.then(() => null, (e) => e.code ?? String(e));
 
 let root;
@@ -71,7 +72,10 @@ for await (const line of lines) {
 }`);
 // 坏协议的各种写法，按命令行第一个参数选
 const BAD = helper('bad', `
+import { writeFileSync } from 'node:fs';
 const MODE = process.argv[2];
+// 进程一起来就记下自己的 pid：握手被拒之后，测试据此确认进程真的结束了
+writeFileSync(PIDFILE, String(process.pid));
 const { executorDigest: _digest, ...noDigest } = CAPS;
 const variants = {
   'no-digest': noDigest,
@@ -80,6 +84,7 @@ const variants = {
   'wrong-id': { ...CAPS, id: 'ext.other' },
   'other-final': { ...CAPS, final: { samples: 2, scale: 1 } },
   'range': { ...CAPS, granularity: 'range' },
+  'limited-meta': { ...CAPS, conformance: 'limited' },
 };
 if (MODE === 'exit-before-caps') process.exit(3);
 for await (const line of lines) {
@@ -97,7 +102,7 @@ for await (const line of lines) {
     if (MODE === 'no-result') send({ id, ok: true });
     if (MODE === 'no-manifest') send({ id, ok: true, result: { sessionId: 1 } });
     if (MODE === 'garbage-on-open') process.stdout.write('{oops\\n');
-    if (MODE === 'bad-render' || MODE === 'no-layers') send({ id, ok: true, result: { sessionId: 1, manifest: { frames: 2 } } });
+    if (MODE === 'bad-render' || MODE === 'no-layers') send({ id, ok: true, result: { sessionId: 1, manifest: { frames: 1 } } });
   } else if (op === 'render' && MODE === 'bad-render') send({ id, ok: true, result: { meta: {} } });
   else if (op === 'render' && MODE === 'no-layers') send({ id, ok: true, result: { meta: { a: 1 } } });
 }
@@ -134,14 +139,107 @@ for await (const line of lines) {
   }
 }
 `);
-// 每收到一次 caps 就把自己的 pid 追加一行：起了几个进程、握手了几次，数这个文件
+// 每收到一次 caps 就把自己的 pid 追加一行：起了几个进程、握手了几次，数这个文件；open 的 manifest 里带自己的 pid，render 只交元数据
 const COUNT = helper('count', `
 import { appendFileSync } from 'node:fs';
 for await (const line of lines) {
-  const { id, op } = JSON.parse(line);
+  const { id, op, ...params } = JSON.parse(line);
   if (op === 'caps') { appendFileSync(PIDFILE, String(process.pid) + '\\n'); send({ id, ok: true, result: CAPS }); }
+  else if (op === 'open') send({ id, ok: true, result: { sessionId: 1, manifest: { frames: 1, pid: process.pid } } });
+  else if (op === 'render') send({ id, ok: true, result: { meta: { frame: params.frame }, layers: {} } });
+  else if (op === 'close') send({ id, ok: true, result: null });
+}
+`);
+// 第一次握手之前就退出（退出码 3），之后每次都正常：start() 失败之后能不能再起
+const FLAKY = helper('flaky', `
+import { existsSync, writeFileSync } from 'node:fs';
+if (!existsSync(PIDFILE)) { writeFileSync(PIDFILE, String(process.pid)); process.exit(3); }
+for await (const line of lines) {
+  const { id, op } = JSON.parse(line);
+  if (op === 'caps') send({ id, ok: true, result: CAPS });
   else if (op === 'open') send({ id, ok: true, result: { sessionId: 1, manifest: { frames: 1 } } });
   else if (op === 'close') send({ id, ok: true, result: null });
+}
+`);
+// 握手时先起一个孙进程、把两个 pid 写下来，然后不回答就退出（退出码 3）：起失败之后孙进程不能留着
+const DYING = helper('dying', `
+import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+const grandchild = spawn(process.execPath, ['--input-type=module', '-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+for await (const line of lines) {
+  const { id, op } = JSON.parse(line);
+  if (op === 'caps') { writeFileSync(PIDFILE, JSON.stringify([process.pid, grandchild.pid])); process.exit(3); }
+}
+`);
+// open 报的帧数比镜头要的多
+const LIAR = helper('liar', `
+for await (const line of lines) {
+  const { id, op } = JSON.parse(line);
+  if (op === 'caps') send({ id, ok: true, result: CAPS });
+  else if (op === 'open') send({ id, ok: true, result: { sessionId: 1, manifest: { frames: 5 } } });
+  else if (op === 'close') send({ id, ok: true, result: null });
+}
+`);
+// 照请求老实出层的脚本（要的每个像素层写一份字节全 0 的文件，层引用照实写），再按 MODE 往回包里掺一种错：
+// 命令行参数是 MODE、工作区外的目录 OUTSIDE（符号链接指向那里）、可选的能力声明文件
+const CRAFT = helper('craft', `
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+const MODE = process.argv[2];
+const OUTSIDE = process.argv[3];
+const DECLARED = process.argv[4] ? JSON.parse(readFileSync(process.argv[4], 'utf8')) : CAPS;
+const PARTS = { color: 4, depth: 1, objectId: 1, normal: 3, 'lightgroup:*': 3 };
+const keyOf = (n) => (n.startsWith('lightgroup:') ? 'lightgroup:*' : n);
+let w = 0;
+let h = 0;
+let workspace = null;
+const sha = (b) => 'sha256:' + createHash('sha256').update(b).digest('hex');
+for await (const line of lines) {
+  const { id, op, ...params } = JSON.parse(line);
+  if (op === 'caps') send({ id, ok: true, result: DECLARED });
+  else if (op === 'open') { [w, h] = params.input.output.size; workspace = params.env.workspace; send({ id, ok: true, result: { sessionId: 1, manifest: { frames: 1 } } }); }
+  else if (op === 'close') send({ id, ok: true, result: null });
+  else if (op === 'render') {
+    mkdirSync(join(workspace, 'f0000'), { recursive: true });
+    const layers = {};
+    for (const name of params.want) {
+      if (name === 'meta') continue;
+      const parts = keyOf(name) === 'lightgroup:*' && MODE === 'light-four' ? 4 : PARTS[keyOf(name)];
+      // 层文件名把输出名里不能进文件名的字符（冒号）换成下划线：层引用的 file 是工作区里的相对路径
+      const file = 'f0000/' + name.replace(/[^A-Za-z0-9_-]/g, '_') + '.f32';
+      const bytes = Buffer.alloc(w * h * parts * 4);
+      writeFileSync(join(workspace, file), bytes);
+      layers[name] = { file, shape: [h, w, parts], components: Array.from({ length: parts }, (_, i) => 'c' + i), hash: sha(bytes) };
+    }
+    const result = { meta: { format: 'meta/0.1' }, layers };
+    const color = layers.color;
+    switch (MODE) {
+      case 'meta-undefined': delete result.meta; break;
+      case 'meta-null': result.meta = null; break;
+      case 'meta-number': result.meta = 7; break;
+      case 'meta-string': result.meta = 'x'; break;
+      case 'meta-array': result.meta = []; break;
+      case 'no-layers': delete result.layers; break;
+      case 'extra-layer': layers.depth = { ...color, file: 'f0000/depth.f32' }; break;
+      case 'missing-layer': delete layers.color; break;
+      case 'ref-string': layers.color = color.file; break;
+      case 'file-empty': color.file = ''; break;
+      case 'parent': color.file = '../outside.f32'; break;
+      case 'absolute': color.file = join(OUTSIDE, 'color.f32'); break;
+      case 'backslash': color.file = 'f0000\\\\color.f32'; break;
+      case 'control': color.file = 'f0000/\\u0001color.f32'; break;
+      case 'shape-size': color.shape = [h, w + 1, 4]; break;
+      case 'shape-components': color.shape = [h, w, 3]; break;
+      case 'components': color.components = ['a', 'b', 'c']; break;
+      case 'bytes': writeFileSync(join(workspace, color.file), Buffer.alloc(w * h * 16 - 4)); break;
+      case 'hash': color.hash = 'sha256:' + '0'.repeat(64); break;
+      case 'missing-file': rmSync(join(workspace, color.file)); break;
+      case 'symlink-file': rmSync(join(workspace, color.file)); symlinkSync(join(OUTSIDE, 'color.f32'), join(workspace, color.file)); break;
+      case 'symlink-dir': rmSync(join(workspace, 'f0000'), { recursive: true }); symlinkSync(OUTSIDE, join(workspace, 'f0000'), process.platform === 'win32' ? 'junction' : 'dir'); break;
+    }
+    send({ id, ok: true, result });
+  }
 }
 `);
 
@@ -154,7 +252,9 @@ async function waitDead(pids, ms = 8000) {
   while (pids.some(alive) && performance.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
   return pids.filter(alive);
 }
-const demoDriver = (overrides = {}) => createIpcSourceDriver({ name: NAME, command: process.execPath, args: [PLUGIN, '--serve'], caps: CAPS, ...overrides });
+// 探针脚本只回握手和会话：给它们一个成形的镜头输入（帧数照给）
+const probeInput = (frames = 1, id = 'x') => ({ film: 'f', output: { size: SIZE, fps: '24/1' }, shot: { id, source: NAME, in: 0, out: frames, seed: 7 } });
+const demoDriver = (overrides = {}) => createIpcSourceDriver({ name: NAME, command: process.execPath, args: [PLUGIN, '--serve'], caps: CAPS, planRender, ...overrides });
 const f32 = (buf) => new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
 const u32 = (buf) => new Uint32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
 const median = (xs) => { const s = [...xs].sort((a, b) => a - b); return (s[s.length >> 1] + s[(s.length - 1) >> 1]) / 2; };
@@ -195,6 +295,10 @@ test('执行器注册表：增删查、重复拦截、list、resolveForShot、�
   assert.equal(codeOf(() => registry.get('three')), 'contract.unknown-source', '没登记内建帧源名也一样');
   const copy = registry.list()[0];
   assert.ok(Object.isFrozen(copy), 'list 给的是不可变的浅拷贝');
+  assert.ok(Object.isFrozen(copy.lanes) && Object.isFrozen(registry.get('ext.a').lanes), 'lanes 另存一份冻结的：拿到手的人改不动注册表里的驱动');
+  assert.throws(() => registry.get('ext.a').lanes.push('batch-spot'), TypeError);
+  assert.throws(() => registry.list({ lane: 'batch-spot' })[1].lanes.pop(), TypeError);
+  assert.deepEqual(registry.get('ext.b').lanes, ['batch-spot'], '改 list 给出的拷贝不影响登记的驱动');
   assert.notEqual(copy, registry.get('ext.a'));
   assert.equal(registry.register(driver('ext.d')), registry, 'register 返回自身，可以链式写');
   assert.equal(registry.unregister('ext.d'), true);
@@ -228,6 +332,7 @@ test('内建帧源的驱动：三个都在、带合法的执行器摘要，出�
     assert.equal(driver.caps().id, name);
     assert.equal(driver.pool, 'graphics');
     assert.deepEqual(driver.lanes, ['interactive-warm', 'batch-spot']);
+    assert.ok(Object.isFrozen(driver.lanes), '内建驱动的 lanes 也是冻结的');
     assert.equal(typeof driver.planRender, 'function');
     assert.equal(typeof driver.start, 'function');
     assert.ok(isValidExecutorDigest(executorDigestOf(driver)), `${name} 的执行器摘要`);
@@ -260,6 +365,9 @@ test('核心帧源的执行器摘要：按规范化 JSON 算，键的次序不�
   assert.equal(coreCaps('core-v1', { executorDigest: EXECUTOR_DIGEST }).executorDigest, EXECUTOR_DIGEST);
   assert.equal(coreCaps('core-v1', { binarySha256: 'b' }).executorDigest, computeCoreExecutorDigest({ version: 'core-v1', binarySha256: 'b' }));
   assert.equal(codeOf(() => coreCaps('v', { nope: 1 })), 'usage.bad-argument');
+  // 显式给的执行器摘要只认一种写法；null 当没给
+  for (const v of ['nope', 'sha256:abc', `SHA256:${'a'.repeat(64)}`, 7, {}]) assert.equal(codeOf(() => coreCaps('v', { executorDigest: v })), 'usage.bad-argument', String(v));
+  assert.equal(coreCaps('v', { executorDigest: null }).executorDigest, computeCoreExecutorDigest('v'));
 });
 
 test('进程外出帧计划 planExtRender：要的输出必须声明过，快门、档位、缩放、采样出值域报已登记的码', () => {
@@ -277,6 +385,27 @@ test('进程外出帧计划 planExtRender：要的输出必须声明过，快门
   assert.equal(codeOf(() => planExtRender(CAPS, {}, [10, 10], 'final', { nope: 1 }, ['color'])), 'usage.bad-argument');
   assert.equal(codeOf(() => planExtRender(CAPS, {}, [10, 10], 'poster', {}, ['color'])), 'usage.bad-argument');
   assert.equal(codeOf(() => planExtRender(CAPS, {}, [10, 10], 'final', { shutter: 5 }, ['color'])), 'usage.bad-argument');
+  // 画幅入口就核：[宽, 高] 两个正整数
+  for (const size of [[0, 10], [10], [10, 10, 1], [10.5, 10], [10, '10'], '10x10', undefined, null]) {
+    assert.equal(codeOf(() => planExtRender(CAPS, {}, size, 'final', {}, ['color'])), 'usage.bad-argument', `size ${JSON.stringify(size)}`);
+  }
+  // 宿主和作者模式按生效的渲染器校验：镜头条目写了 renderer 就是它（片子描述契约 3.3），顶层写错不算数
+  assert.deepEqual(planExtRender(CAPS, { host: 'page', mode: 'cards-data', renderer: { source: NAME, host: 'process', mode: 'native-code' } }, [10, 10], 'final', {}, ['color']).layers, ['color']);
+  for (const [renderer, what] of [[{ host: 'page' }, '宿主'], [{ mode: 'cards-data' }, '作者模式'], [{ host: 'page', mode: 'native-code', renderer: { host: 'page' } }, '宿主']]) {
+    const error = thrownOf(() => planExtRender(CAPS, renderer, [10, 10], 'final', {}, ['color']));
+    assert.equal(error?.code, 'contract.unsupported-mode', JSON.stringify(renderer));
+    assert.ok(error.message.includes(what), error.message);
+  }
+  // 具体的灯组名 lightgroup:<名>（名字合输出通道契约 3.1 的写法）看能力声明里的 lightgroup:*：交付的层仍按具体的名字
+  const lit = { ...CAPS, outputs: { ...CAPS.outputs, 'lightgroup:*': { type: 'f32' } } };
+  assert.deepEqual(planExtRender(lit, {}, [10, 10], 'final', {}, ['color', 'lightgroup:key', 'lightgroup:rim']).layers, ['color', 'lightgroup:key', 'lightgroup:rim']);
+  assert.deepEqual(planExtRender(lit, {}, [10, 10], 'final', {}, ['meta', 'lightgroup:key']).layers, [], '只要元数据就不出像素，灯组也一样');
+  for (const name of ['lightgroup:', 'lightgroup:Rim', 'lightgroup:-a', 'lightgroup:a_b', 'lightgroup:a/b', 'lightgroup:a.b', 'lightgroup:*key']) {
+    assert.equal(codeOf(() => planExtRender(lit, {}, [10, 10], 'final', {}, ['color', name])), 'contract.unsupported-output', `名字 ${name}`);
+  }
+  for (const [caps, why] of [[CAPS, '没声明 lightgroup:*'], [{ ...CAPS, outputs: { ...CAPS.outputs, 'lightgroup:*': false } }, '声明成 false']]) {
+    assert.equal(codeOf(() => planExtRender(caps, {}, [10, 10], 'final', {}, ['color', 'lightgroup:key'])), 'contract.unsupported-output', why);
+  }
 });
 
 test('进程外驱动的选项校验：不起进程就报 usage.bad-argument', () => {
@@ -299,9 +428,22 @@ test('进程外驱动的选项校验：不起进程就报 usage.bad-argument', (
   assert.equal(driver.caps().outputs.meta, true);
   driver.caps().outputs.meta = false;
   assert.equal(driver.caps().outputs.meta, true, 'caps() 每次给拷贝');
-  assert.equal(createIpcSourceDriver({ ...base, caps: { ...CAPS, executorDigest: 'nope' } }).executorDigest, undefined, '登记的摘要不成形时不进驱动的元数据');
+  assert.equal(thrownOf(() => createIpcSourceDriver({ ...base, caps: { ...CAPS, executorDigest: 'nope' } }))?.code, 'contract.bad-value', '登记的能力声明不合契约（执行器摘要不成形）：不起进程就报');
   assert.equal(codeOf(() => createIpcSourceDriver(base).caps()), 'usage.bad-argument', '没登记能力声明：起进程之前拿不到 caps');
-  assert.equal(typeof createIpcSourceDriver({ ...base, caps: { id: NAME, outputs: {} } }).caps().outputs, 'object');
+  // 登记时和握手时是同一套核验：limited 档声明交每帧元数据（F28）、声明输出通道契约 3.1 登记表里没有的通道（F15）、缺必填的输出，登记时就拒
+  for (const [caps, pattern] of [
+    [{ ...CAPS, conformance: 'limited' }, /limited 档的 ext\.<名字> 必须是 false/],
+    [{ ...CAPS, outputs: { ...CAPS.outputs, unregisteredChannel: { type: 'f32' } } }, /声明了输出 unregisteredChannel，输出通道契约 3\.1 的登记表里没有它/],
+    [{ ...CAPS, outputs: { ...CAPS.outputs, color: { type: 'u8' } } }, /输出 color 的 type 是 u8，登记表是 f32/],
+    [{ id: NAME, outputs: {} }, /outputs 缺必填的 color/],
+    [{ ...CAPS, granularity: 'range' }, /只接按帧交的帧源/],
+    [{ ...CAPS, hosts: [] }, /hosts 必须是非空的字符串数组/],
+  ]) {
+    const error = thrownOf(() => createIpcSourceDriver({ ...base, caps }));
+    assert.equal(error?.code, 'contract.bad-value', error?.message);
+    assert.match(error.message, /登记的能力声明不合契约/);
+    assert.match(error.message, pattern);
+  }
 });
 
 test('ext.full-demo 参考插件经进程外驱动：握手 → open → manifest → render → query → close，产出过元数据契约、L1、L2 与七项一致性套件', { timeout: 120000 }, async (t) => {
@@ -310,7 +452,11 @@ test('ext.full-demo 参考插件经进程外驱动：握手 → open → manifes
   assert.deepEqual(driver.planRender(CAPS, { in: 0, out: 6 }, SIZE, 'final', {}, ['color', 'meta', 'objectId', 'depth', 'normal']).size, SIZE);
   const source = await driver.start();
   t.after(() => source.stop());
-  assert.equal(await driver.start(), source, '起着期间重复 start 给同一个');
+  // 每次 start() 起自己的进程、交回独立的句柄；停掉一个句柄不影响另一个（同一个池里的并发去重由上层 sourcePool 按槽做）
+  const twin = await driver.start();
+  assert.notEqual(twin, source, '重复 start 给的是另一个独立的句柄');
+  assert.deepEqual(await twin.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
+  assert.equal(source.caps().id, NAME, '停掉另一个句柄之后这个照常可用');
   assert.deepEqual(source.caps(), CAPS, '握手拿到的是插件报的能力声明');
   assert.equal(source.caps().executorDigest, EXECUTOR_DIGEST);
   assert.equal(EXECUTOR_DIGEST, `sha256:${createHash('sha256').update(`${NAME} executor ${VERSION}`).digest('hex')}`);
@@ -416,10 +562,11 @@ test('ext.full-demo 参考插件经进程外驱动：握手 → open → manifes
 
   // query：能力声明里 sceneQuery 是空的，问了就报 contract.unsupported-query，不给结果
   await assert.rejects(session.query(1, { kind: 'bbox3d', of: ['demo.cube'] }), (e) => e.code === 'contract.unsupported-query' && !(e instanceof TypeError));
-  // 帧号值域在驱动这一侧就判，不发请求；要没声明的输出、要不了的采样数由插件报已登记的码
-  await assert.rejects(session.render(6, {}, want), (e) => e.code === 'usage.bad-argument');
-  await assert.rejects(session.render(-1, {}, want), (e) => e.code === 'usage.bad-argument');
-  await assert.rejects(session.render(1.5, {}, want), (e) => e.code === 'usage.bad-argument');
+  // 帧号值域在驱动这一侧就判，不发请求，render 和 query 同一个值域 [0, frames)；要没声明的输出、要不了的采样数由插件报已登记的码
+  for (const frame of [6, -1, 1.5, '3', NaN, undefined]) {
+    assert.equal(await rejectCode(session.render(frame, {}, want)), 'usage.bad-argument', `render(${String(frame)})`);
+    assert.equal(await rejectCode(session.query(frame, { kind: 'bbox3d' })), 'usage.bad-argument', `query(${String(frame)})`);
+  }
   await assert.rejects(session.render(0, {}, ['color', 'motion']), (e) => e.code === 'contract.unsupported-output');
   await assert.rejects(session.render(0, { samples: 4 }, want), (e) => e.code === 'contract.unsupported-option');
   await assert.rejects(session.render(0, { shutter: { angleDeg: 0, samples: 4 } }, want), (e) => e.code === 'contract.shutter-conflict');
@@ -489,7 +636,7 @@ test('环境白名单：子进程只拿到 envAllowlist 里的变量（Windows �
   const driver = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [ENV_PROBE], envAllowlist: ['BEIMING_IPC_TEST_PASSTHROUGH', 'BEIMING_IPC_TEST_ABSENT'], cwd, caps: CAPS });
   const source = await driver.start();
   t.after(() => source.stop());
-  const session = await source.open({ shot: { id: 'probe' } }, { tier: 'final', workspace: cwd });
+  const session = await source.open(probeInput(1, 'probe'), { tier: 'final', workspace: cwd });
   const seen = session.manifest();
   // Windows 上另加 SystemRoot、ComSpec 和 libuv 必补的那几个（父进程有就带，驱动显式传下去）；变量名不分大小写
   const win = process.platform === 'win32';
@@ -510,23 +657,25 @@ test('环境白名单：子进程只拿到 envAllowlist 里的变量（Windows �
   assert.deepEqual(await source.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
 });
 
-test('一行回包超过 maxLineBytes：立即判坏、进程被杀', { timeout: 60000 }, async () => {
+test('一行回包超过 maxLineBytes：立即判坏、进程被杀', { timeout: 60000 }, async (t) => {
   const driver = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [FLOOD], maxLineBytes: 4096, caps: CAPS });
   const source = await driver.start();
-  const opened = await source.open({ shot: { id: 'f' } }, { tier: 'final', workspace: root }).then(() => null, (e) => e);
+  t.after(() => source.stop());
+  const opened = await source.open(probeInput(1, 'f'), { tier: 'final', workspace: root }).then(() => null, (e) => e);
   assert.equal(opened?.code, 'failure.source-worker', opened?.message);
   assert.match(opened.message, /4096/);
   const [pid] = readPids('flood');
   assert.deepEqual(await waitDead([pid]), [], '写超长行的进程被结束');
   assert.deepEqual(await source.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
-  await assert.rejects(source.open({ shot: { id: 'f' } }, { tier: 'final', workspace: root }), (e) => e.code === 'failure.source-worker');
+  await assert.rejects(source.open(probeInput(1, 'f'), { tier: 'final', workspace: root }), (e) => e.code === 'failure.source-worker');
 });
 
 test('单个请求超过 maxWallMs：报 timeout.budget，整棵进程树被杀、不留孤儿', { timeout: 60000 }, async (t) => {
   const driver = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [STALL], maxWallMs: 400, caps: CAPS });
   const source = await driver.start();
+  t.after(() => source.stop());
   const started = performance.now();
-  const opened = await source.open({ shot: { id: 's' } }, { tier: 'final', workspace: root }).then(() => null, (e) => e);
+  const opened = await source.open(probeInput(1, 's'), { tier: 'final', workspace: root }).then(() => null, (e) => e);
   const elapsed = performance.now() - started;
   assert.equal(opened?.code, 'timeout.budget', opened?.message);
   assert.match(opened.message, /open/);
@@ -534,15 +683,16 @@ test('单个请求超过 maxWallMs：报 timeout.budget，整棵进程树被杀�
   const pids = readPids('stall');
   assert.equal(pids.length, 2);
   assert.deepEqual(await waitDead(pids), [], '插件和它起的孙进程都结束了');
-  await assert.rejects(source.open({ shot: { id: 's' } }, { tier: 'final', workspace: root }), (e) => e.code === 'failure.source-worker');
+  await assert.rejects(source.open(probeInput(1, 's'), { tier: 'final', workspace: root }), (e) => e.code === 'failure.source-worker');
   const stopped = await source.stop();
   assert.equal(stopped.ok, true);
   t.after(() => waitDead(pids));
 });
 
-test('握手义务：full 档缺 executorDigest、outputs.meta 不是 true、randomAccess 不是 true、id 对不上、和登记的声明不一致都拒收，并结束进程', { timeout: 120000 }, async () => {
+test('握手义务：full 档缺 executorDigest、outputs.meta 不是 true、randomAccess 不是 true、id 对不上、limited 档声明交元数据、和登记的声明不一致都拒收，并结束进程', { timeout: 120000 }, async (t) => {
   const cases = [
-    ['no-digest', /executorDigest.*F31/], ['no-meta', /outputs\.meta.*F29/], ['no-random', /randomAccess.*F4/], ['wrong-id', /id 是 "ext\.other"/], ['range', /granularity/],
+    ['no-digest', /executorDigest.*必须是 sha256/], ['no-meta', /outputs\.meta.*必须是 true/], ['no-random', /randomAccess 是 false/], ['wrong-id', /id 是 "ext\.other"/],
+    ['range', /granularity/], ['limited-meta', /limited 档的 ext\.<名字> 必须是 false/],
   ];
   for (const [mode, pattern] of cases) {
     const driver = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [BAD, mode], caps: CAPS });
@@ -550,7 +700,12 @@ test('握手义务：full 档缺 executorDigest、outputs.meta 不是 true、ran
     assert.equal(error?.code, 'contract.bad-value', `${mode}: ${error?.message}`);
     assert.match(error.message, pattern);
     assert.match(error.message, /握手不过/);
-    await assert.rejects(driver.start(), (e) => e.code === 'contract.bad-value', '拒收之后可以再 start，结果一样');
+    assert.ok(error instanceof Error && !/TypeError|RangeError|SyntaxError/.test(error.constructor.name), `${mode}：不往外漏原生异常`);
+    assert.equal(error.cleanupIncomplete, undefined, `${mode}：拒收之后进程树清干净了`);
+    assert.deepEqual(await waitDead([readPids('bad')[0]]), [], `${mode}：拒收之后进程结束`);
+    // 拒收之后可以再 start，结果一样（每次起自己的进程）
+    await assert.rejects(driver.start(), (e) => e.code === 'contract.bad-value', `${mode}：再 start`);
+    assert.deepEqual(await waitDead([readPids('bad')[0]]), [], `${mode}：第二次拒收之后进程也结束`);
   }
   // 没登记能力声明时只查义务本身；id 对不上照样拒
   const undeclared = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [BAD, 'other-final'] });
@@ -560,9 +715,23 @@ test('握手义务：full 档缺 executorDigest、outputs.meta 不是 true、ran
   const mismatch = await declared.start().then(() => null, (e) => e);
   assert.equal(mismatch?.code, 'contract.bad-value');
   assert.match(mismatch.message, /final 和登记的能力声明不一样/);
+  assert.deepEqual(await waitDead([readPids('bad')[0]]), []);
+  // limited 档的帧源不交每帧元数据：声明和握手都一致就收
+  const limitedCaps = { ...CAPS, conformance: 'limited', outputs: { ...CAPS.outputs, meta: false } };
+  const limitedCapsFile = join(root, 'limited-caps.json');
+  writeFileSync(limitedCapsFile, JSON.stringify(limitedCaps));
+  const limited = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [CRAFT, 'meta-undefined', root, limitedCapsFile], caps: limitedCaps });
+  const limitedSource = await limited.start();
+  t.after(() => limitedSource.stop());
+  const session = await limitedSource.open(probeInput(), { tier: 'final', workspace: mkdtempSync(join(root, 'ws-limited-')) });
+  const limitedFrame = await session.render(0, {}, ['color']);
+  assert.equal(limitedFrame.meta, undefined, 'limited 档不交每帧元数据：回包里没有 meta 也收');
+  assert.deepEqual(Object.keys(limitedFrame.layers), ['color'], '像素层照样逐项核过');
+  await session.close();
+  assert.deepEqual(await limitedSource.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
 });
 
-test('协议出错一律封装成带已登记错误码的 Error：回的不是 JSON、不成形、对不上编号、没登记的错误码、意外退出、起不来', { timeout: 120000 }, async () => {
+test('协议出错一律封装成带已登记错误码的 Error：回的不是 JSON、不成形、对不上编号、没登记的错误码、意外退出、起不来', { timeout: 120000 }, async (t) => {
   const startError = async (args, options = {}) => createIpcSourceDriver({ name: NAME, command: process.execPath, args: [BAD, ...args], caps: CAPS, ...options }).start().then(() => null, (e) => e);
   const notJson = await startError(['garbage']);
   assert.equal(notJson?.code, 'failure.source-worker');
@@ -578,16 +747,18 @@ test('协议出错一律封装成带已登记错误码的 Error：回的不是 J
 
   for (const [mode, pattern] of [['exit-on-open', /退出码 7/], ['bad-code', /没登记的错误码 not\.a-registered-code/], ['bad-error-shape', /error 不成形/], ['no-result', /缺 result/], ['no-manifest', /不成形|manifest/], ['garbage-on-open', /不是 JSON/]]) {
     const source = await createIpcSourceDriver({ name: NAME, command: process.execPath, args: [BAD, mode], caps: CAPS }).start();
-    const error = await source.open({ shot: { id: 'x' } }, { tier: 'final', workspace: root }).then(() => null, (e) => e);
+    t.after(() => source.stop());
+    const error = await source.open(probeInput(1, 'x'), { tier: 'final', workspace: root }).then(() => null, (e) => e);
     assert.equal(error?.code, 'failure.source-worker', `${mode}: ${error?.message}`);
     assert.match(error.message, pattern);
     assert.ok(error instanceof Error && !/TypeError|RangeError|SyntaxError/.test(error.constructor.name));
-    await assert.rejects(source.open({ shot: { id: 'x' } }, { tier: 'final', workspace: root }), (e) => e.code === 'failure.source-worker');
+    await assert.rejects(source.open(probeInput(1, 'x'), { tier: 'final', workspace: root }), (e) => e.code === 'failure.source-worker');
     assert.equal((await source.stop()).ok, true);
   }
   // render 回包不成形
   const source = await createIpcSourceDriver({ name: NAME, command: process.execPath, args: [BAD, 'no-layers'], caps: CAPS }).start();
-  const session = await source.open({ shot: { id: 'x' } }, { tier: 'final', workspace: root });
+  t.after(() => source.stop());
+  const session = await source.open(probeInput(1, 'x'), { tier: 'final', workspace: root });
   const error = await session.render(0, {}, ['color']).then(() => null, (e) => e);
   assert.equal(error?.code, 'failure.source-worker');
   assert.match(error.message, /render 回包不成形/);
@@ -597,20 +768,27 @@ test('协议出错一律封装成带已登记错误码的 Error：回的不是 J
 test('stop：timeoutMs 出值域报 usage.bad-argument 且进程不动；不理 EOF 的进程先等到宽限期满、再升级到强杀结束', { timeout: 60000 }, async (t) => {
   const plain = demoDriver();
   const source = await plain.start();
+  t.after(() => source.stop());
   assert.equal(await rejectCode(source.stop({ timeoutMs: 0 })), 'usage.bad-argument', 'timeoutMs 出值域，进程不动');
   assert.equal(await rejectCode(source.stop({ timeoutMs: NaN })), 'usage.bad-argument');
   assert.equal(source.caps().id, NAME, 'stop 报错之后进程还在');
   assert.deepEqual(await source.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
 
-  // 宽限期是时限的 60%（900 毫秒）：过了才升级；之后 POSIX 上是 SIGTERM 再 SIGKILL，Windows 上直接 taskkill 整棵树
-  const stubborn = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [STUBBORN], stopTimeoutMs: 1500, caps: CAPS });
+  // 宽限期是时限的一半：过了才升级（POSIX 上先 SIGTERM、它不理，到七成再 SIGKILL；Windows 上直接 taskkill 整棵树）。
+  // Windows 上进程退出之后还要起 PowerShell 枚举进程核实后代（要一两秒），时限给宽一点，核实的预算才够
+  const limit = process.platform === 'win32' ? 8000 : 1500;
+  const stubborn = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [STUBBORN], stopTimeoutMs: limit, caps: CAPS });
   const stubbornSource = await stubborn.start();
+  t.after(() => stubbornSource.stop());
   const started = performance.now();
   const stopped = await stubbornSource.stop();
   const elapsed = performance.now() - started;
   assert.deepEqual(stopped, { ok: true, complete: true, timedOut: false, errors: [] });
-  assert.ok(elapsed >= 800 && elapsed < 4000, `宽限期内不杀（900 毫秒），升级后及时结束（${elapsed} 毫秒）`);
+  assert.ok(elapsed >= limit * 0.5 - 50, `宽限期内不杀（时限的一半是 ${limit * 0.5} 毫秒）：${elapsed} 毫秒`);
+  if (process.platform !== 'win32') assert.ok(elapsed >= limit * 0.7 - 50, `它不理 SIGTERM，到时限的七成才 SIGKILL：${elapsed} 毫秒`);
+  assert.ok(elapsed < limit + 1000, `升级之后在时限附近结束（${elapsed} 毫秒）`);
   const again = await stubborn.start();
+  t.after(() => again.stop());
   assert.equal(again.caps().id, NAME, '停了之后能再起');
   assert.deepEqual(await again.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
 });
@@ -618,7 +796,8 @@ test('stop：timeoutMs 出值域报 usage.bad-argument 且进程不动；不理 
 test('stop：插件先起后台子进程再自己退出——父进程退出后照样把整组后代清干净，核实过才报 complete', { timeout: 60000 }, async (t) => {
   const driver = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [ORPHAN], caps: CAPS });
   const source = await driver.start();
-  const opened = await source.open({ shot: { id: 'o' } }, { tier: 'final', workspace: root }).then(() => null, (e) => e);
+  t.after(() => source.stop());
+  const opened = await source.open(probeInput(1, 'o'), { tier: 'final', workspace: root }).then(() => null, (e) => e);
   assert.equal(opened?.code, 'failure.source-worker', opened?.message);
   assert.match(opened.message, /退出码 0/);
   const pids = readPids('orphan');
@@ -630,10 +809,11 @@ test('stop：插件先起后台子进程再自己退出——父进程退出后�
   assert.deepEqual(await source.stop(), { ok: true, complete: true, timedOut: false, errors: [] }, 'stop 幂等');
 });
 
-test('一行回包带换行符超过 maxLineBytes：解析之前就判坏、进程被杀', { timeout: 60000 }, async () => {
+test('一行回包带换行符超过 maxLineBytes：解析之前就判坏、进程被杀', { timeout: 60000 }, async (t) => {
   const driver = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [PADDED], maxLineBytes: 4096, caps: CAPS });
   const source = await driver.start();
-  const opened = await source.open({ shot: { id: 'p' } }, { tier: 'final', workspace: root }).then(() => null, (e) => e);
+  t.after(() => source.stop());
+  const opened = await source.open(probeInput(1, 'p'), { tier: 'final', workspace: root }).then(() => null, (e) => e);
   assert.equal(opened?.code, 'failure.source-worker', opened?.message);
   assert.match(opened.message, /4096/);
   assert.doesNotMatch(opened.message, /不是 JSON/, '内容是合法 JSON：按上限拒收，不是因为解析失败');
@@ -642,19 +822,137 @@ test('一行回包带换行符超过 maxLineBytes：解析之前就判坏、进�
   assert.deepEqual(await source.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
 });
 
-test('并发 start()：共享在途的那一次启动，只起一个进程、握手一次，两个句柄都能用', { timeout: 60000 }, async () => {
+const OK_STOP = { ok: true, complete: true, timedOut: false, errors: [] };
+
+test('每次 start() 起自己的进程、交回独立的句柄：一个句柄的 stop 只结束它自己那个进程，另一个照常出帧；重复 stop 幂等', { timeout: 60000 }, async (t) => {
   const driver = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [COUNT], caps: CAPS });
   const [a, b] = await Promise.all([driver.start(), driver.start()]);
-  assert.equal(a, b, '两个并发调用拿到同一个帧源句柄');
-  assert.equal(await driver.start(), a);
-  const handshakes = readFileSync(join(root, 'count.pid'), 'utf8').trim().split('\n');
-  assert.equal(handshakes.length, 1, `只起了一个进程、握手了一次：${handshakes.join('、')}`);
-  for (const src of [a, b]) {
-    const session = await src.open({ shot: { id: 'c' } }, { tier: 'final', workspace: root });
-    assert.equal(session.manifest().frames, 1);
+  // 断言不过时也要把两个进程收掉，不能给测试进程留活着的子进程
+  t.after(() => a.stop());
+  t.after(() => b.stop());
+  assert.notEqual(a, b, '两个并发调用各拿到一个独立的帧源句柄');
+  const handshakes = readFileSync(join(root, 'count.pid'), 'utf8').trim().split('\n').map(Number);
+  assert.equal(handshakes.length, 2, `起了两个进程、各握手一次：${handshakes.join('、')}`);
+  const env = { tier: 'final', workspace: root };
+  const sa = await a.open(probeInput(), env);
+  const sb = await b.open(probeInput(), env);
+  const pidA = sa.manifest().pid, pidB = sb.manifest().pid;
+  assert.notEqual(pidA, pidB, '两个句柄各管一个进程');
+  // 旧代句柄的 stop 只结束它自己那一个进程：别的池正在用的那个不受影响
+  assert.deepEqual(await a.stop(), OK_STOP);
+  assert.deepEqual(await waitDead([pidA]), []);
+  assert.equal(alive(pidB), true, '另一个句柄的进程还活着');
+  assert.deepEqual(await a.stop(), OK_STOP, '重复 stop 幂等，交回同一次的结果');
+  await assert.rejects(sa.render(0, {}, ['meta']), coded('failure.source-worker'), '停了的句柄不再发请求');
+  assert.deepEqual(await sb.render(0, {}, ['meta']), { meta: { frame: 0 }, layers: {} }, '另一个句柄照常出帧');
+  await sb.close();
+  assert.deepEqual(await b.stop(), OK_STOP);
+  assert.deepEqual(await waitDead([pidB]), []);
+});
+
+test('start() 失败之后可以再 start：起失败的那一次不留进程，第二次起得来、照常出会话', { timeout: 60000 }, async (t) => {
+  const driver = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [FLAKY], caps: CAPS });
+  const error = await driver.start().then(() => null, (e) => e);
+  assert.equal(error?.code, 'failure.source-worker', error?.message);
+  assert.match(error.message, /退出码 3/);
+  assert.equal(error.cleanupIncomplete, undefined, '起失败之后的清理核实过');
+  assert.deepEqual(await waitDead(readPids('flaky')), []);
+  const source = await driver.start();
+  t.after(() => source.stop());
+  const session = await source.open(probeInput(), { tier: 'final', workspace: root });
+  assert.equal(session.manifest().frames, 1);
+  await session.close();
+  assert.deepEqual(await source.stop(), OK_STOP);
+});
+
+test('握手时插件带着后台孙进程一起退出：start() 报故障，孙进程也不留', { timeout: 60000 }, async (t) => {
+  const driver = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [DYING], caps: CAPS });
+  const error = await driver.start().then(() => null, (e) => e);
+  assert.equal(error?.code, 'failure.source-worker', error?.message);
+  assert.match(error.message, /退出码 3/);
+  const [pid, grandchild] = readPids('dying');
+  assert.ok(Number.isSafeInteger(grandchild) && grandchild > 0, `孙进程的 pid ${grandchild}`);
+  t.after(() => { for (const p of [pid, grandchild]) { try { process.kill(p, 'SIGKILL'); } catch { /* 已经不在了 */ } } });
+  assert.deepEqual(await waitDead([pid, grandchild]), [], '插件和它起的孙进程都结束了');
+  assert.equal(error.cleanupIncomplete, undefined, '起失败之后整棵树清干净了，核实过');
+  assert.deepEqual(await waitDead([pid, grandchild]), []);
+});
+
+test('插件报的帧数必须就是镜头要的帧数：对不上报故障，不放行越界帧号', { timeout: 60000 }, async (t) => {
+  const driver = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [LIAR], caps: CAPS });
+  const source = await driver.start();
+  t.after(() => source.stop());
+  const error = await source.open(probeInput(1, 'liar'), { tier: 'final', workspace: root }).then(() => null, (e) => e);
+  assert.equal(error?.code, 'failure.source-worker', error?.message);
+  assert.match(error.message, /manifest\.frames 是 5，镜头 "liar" 是 1 帧（out 减 in），对不上/);
+  assert.ok(error instanceof Error && !/TypeError|RangeError|SyntaxError/.test(error.constructor.name));
+  assert.deepEqual(await source.stop(), OK_STOP, '拒收之后进程照常能停');
+});
+
+test('render 回包逐项核过才交出去：meta 必须是对象，层引用不许越出工作区（相对路径、不是符号链接、真实位置在工作区里），形状、分量数、字节数、哈希都要对得上', { timeout: 180000 }, async (t) => {
+  const outside = mkdtempSync(join(real(root), 'outside-'));
+  const colorBytes = SIZE[0] * SIZE[1] * 16;
+  // 工作区外的那份层文件和工作区里的字节完全一样：符号链接两种情形只因为「真实位置在工作区外」被拒
+  const outsideBytes = Buffer.alloc(colorBytes);
+  const cases = [
+    ['good', null],
+    ['meta-undefined', /声明了每帧元数据，meta 要是普通对象，是 undefined/], ['meta-null', /meta 要是普通对象，是 null/], ['meta-number', /meta 要是普通对象，是 7/],
+    ['meta-string', /meta 要是普通对象，是 "x"/], ['meta-array', /meta 要是普通对象，是 \[\]/],
+    ['no-layers', /layers 要是对象，是 undefined/], ['extra-layer', /layers 是 \[color, depth\]，这次要的是 \[color\]/], ['missing-layer', /layers 是 \[\]，这次要的是 \[color\]/],
+    ['ref-string', /color 层的 file 必须是工作区里的相对路径（正斜杠分隔，不带 \.\.、盘符和冒号），是 undefined/], ['file-empty', /相对路径（正斜杠分隔，不带 \.\.、盘符和冒号），是 ""/],
+    ['parent', /相对路径（正斜杠分隔，不带 \.\.、盘符和冒号），是 "\.\.\/outside\.f32"/], ['absolute', /相对路径（正斜杠分隔，不带 \.\.、盘符和冒号）/], ['backslash', /相对路径（正斜杠分隔，不带 \.\.、盘符和冒号）/],
+    ['control', /相对路径（正斜杠分隔，不带 \.\.、盘符和冒号）/],
+    ['shape-size', /color 层的 shape 是 \[360, 641, 4\]，这次出帧是宽 640、高 360/], ['shape-components', /color 层有 3 个分量，这个通道是 4 个/],
+    ['components', /components 要和 shape 的第三个数一样多的不重复非空字符串/], ['bytes', new RegExp(`color 层的文件是 \\d+ 字节，shape \\[${SIZE[1]}, ${SIZE[0]}, 4\\] 算出来应该是 ${colorBytes} 字节`)],
+    ['hash', /hash 不是层文件内容的哈希/], ['missing-file', /color 层的文件 f0000\/color\.f32 不存在/],
+    ['symlink-file', /不是普通文件（不能是符号链接）/], ['symlink-dir', /真实位置不在工作区里/],
+  ];
+  for (const [mode, pattern] of cases) {
+    const workspace = mkdtempSync(join(real(root), `craft-${mode}-`));
+    writeFileSync(join(outside, 'color.f32'), outsideBytes);
+    const driver = createIpcSourceDriver({ name: NAME, command: process.execPath, args: [CRAFT, mode, outside], caps: CAPS });
+    const source = await driver.start();
+    t.after(() => source.stop()); // 断言不过时也要把进程收掉，不能给测试进程留活着的子进程
+    const session = await source.open(probeInput(1, mode), { tier: 'final', workspace });
+    if (!pattern) {
+      const frame = await session.render(0, {}, ['color', 'objectId', 'depth', 'normal', 'meta']);
+      assert.deepEqual(Object.keys(frame.layers).sort(), ['color', 'depth', 'normal', 'objectId'], '照实写的回包原样交回');
+      assert.deepEqual(frame.layers.normal.shape, [SIZE[1], SIZE[0], 3]);
+    } else {
+      const error = await session.render(0, {}, ['color']).then(() => null, (e) => e);
+      assert.equal(error?.code, 'failure.source-worker', `${mode}: ${error?.message}`);
+      assert.match(error.message, /render 回包不成形/);
+      assert.match(error.message, pattern);
+      assert.ok(error instanceof Error && !/TypeError|RangeError|SyntaxError/.test(error.constructor.name), `${mode}：不往外漏原生异常`);
+    }
     await session.close();
+    assert.deepEqual(await source.stop(), OK_STOP, mode);
   }
-  assert.deepEqual(await a.stop(), { ok: true, complete: true, timedOut: false, errors: [] });
+});
+
+test('灯组经真握手出帧：交付的层按具体的灯组名，分量数按输出通道契约 3.1 核', { timeout: 60000 }, async (t) => {
+  const lit = { ...CAPS, outputs: { ...CAPS.outputs, 'lightgroup:*': { type: 'f32' } } };
+  const capsFile = join(root, 'lit-caps.json');
+  writeFileSync(capsFile, JSON.stringify(lit));
+  const workspace = mkdtempSync(join(root, 'ws-lit-'));
+  const source = await createIpcSourceDriver({ name: NAME, command: process.execPath, args: [CRAFT, 'good', root, capsFile], caps: lit }).start();
+  t.after(() => source.stop());
+  const session = await source.open(probeInput(1, 'lit'), { tier: 'final', workspace });
+  const frame = await session.render(0, {}, ['color', 'meta', 'lightgroup:key', 'lightgroup:rim']);
+  assert.deepEqual(Object.keys(frame.layers).sort(), ['color', 'lightgroup:key', 'lightgroup:rim'], '交付的层名是具体的灯组名');
+  assert.deepEqual(frame.layers['lightgroup:key'].shape, [SIZE[1], SIZE[0], 3]);
+  assert.equal(readFileSync(join(workspace, frame.layers['lightgroup:key'].file)).byteLength, SIZE[0] * SIZE[1] * 12);
+  await session.close();
+  assert.deepEqual(await source.stop(), OK_STOP);
+  // 3 个分量的通道交了 4 个分量的层：拒
+  const four = await createIpcSourceDriver({ name: NAME, command: process.execPath, args: [CRAFT, 'light-four', root, capsFile], caps: lit }).start();
+  t.after(() => four.stop());
+  const fourSession = await four.open(probeInput(1, 'four'), { tier: 'final', workspace: mkdtempSync(join(root, 'ws-four-')) });
+  const error = await fourSession.render(0, {}, ['color', 'lightgroup:key']).then(() => null, (e) => e);
+  assert.equal(error?.code, 'failure.source-worker', error?.message);
+  assert.match(error.message, /lightgroup:key 层有 4 个分量，这个通道是 3 个/);
+  await fourSession.close();
+  assert.deepEqual(await four.stop(), OK_STOP);
 });
 
 test('参考插件照契约出帧：按生效渲染器校验 host/mode、有锁读锁里的种子与子帧采样数、带快门的请求拒收', { timeout: 120000 }, async (t) => {
@@ -717,6 +1015,17 @@ test('参考插件照契约出帧：按生效渲染器校验 host/mode、有锁�
   await assert.rejects(source.open(inputOf(noSeed), { tier: 'final', workspace: root, lock: null }), coded('env.lock-required'));
   await assert.rejects(source.open(inputOf(noSeed), { tier: 'final', workspace: root }), coded('env.lock-required'), 'env 里没有 lock 键等同没有锁');
   await assert.rejects(source.open(inputOf(base), { tier: 'final', workspace: root, lock: 'lock.json' }), coded('usage.bad-argument'), 'lock 不是对象也不是 null');
+  // 种子是 32 位无符号整数、锁里的子帧采样数是不小于 1 的安全整数：出了值域装不了，两端点收
+  for (const seed of [-1, 1.5, 0x100000000, '7', null]) {
+    await assert.rejects(source.open(inputOf({ ...base, seed }), { tier: 'final', workspace: root, lock: null }), coded('usage.bad-argument'), `seed ${String(seed)}`);
+  }
+  for (const seed of [0, 0xffffffff]) {
+    const edge = await source.open(inputOf({ ...base, seed }), { tier: 'final', workspace: root, lock: null });
+    await edge.close();
+  }
+  for (const shutterSamples of [0, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(source.open(inputOf(base), { tier: 'final', workspace: root, lock: lockOf(1, shutterSamples) }), coded('usage.bad-argument'), `锁里的子帧采样数 ${shutterSamples}`);
+  }
   // 锁里的子帧采样数顶替镜头条目和能力声明：快门角是 0 而锁里写 4 就是自相矛盾；这次调用给了 shutter.samples 就用它的
   const four = await source.open(inputOf(base), { tier: 'final', workspace: root, lock: lockOf(7, 4) });
   await assert.rejects(four.render(0, {}, want), coded('contract.shutter-conflict'));

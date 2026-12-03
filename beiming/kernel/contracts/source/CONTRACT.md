@@ -1,6 +1,6 @@
 # 帧源接口
 
-版本：0.3.0-draft
+版本：0.4.0-draft
 
 ## 1. 范围
 
@@ -249,7 +249,7 @@
 | `outputs` 里除 `meta` 之外的键 | 登记表写了类型的输出：能力声明要么是 `false`（或不出现），要么 `type` 和登记表相同。登记表写 `false` 或不出现的输出：能力声明必须是 `false` 或不出现 |
 | `motionBlur.mode`、`determinism` | 和登记表相同；登记表里这一格还是 `待探针` 时不比 |
 
-别的行 F15 不比。上面三行用到的格子另存成数据，放在本目录的 `source.json`，结构见 3.9；别的契约要查登记表，查的也是这一份。片子用了登记表里有、帧源的能力声明里还没有的宿主或作者模式时，`open` 报错（F16）。登记表里没有的帧源（`legacy-page`、`ext.<名字>`）F15 不查。
+别的行 F15 不比。上面三行用到的格子另存成数据，放在本目录的 `source.json`，结构见 3.9；别的契约要查登记表，查的也是这一份。片子用了登记表里有、帧源的能力声明里还没有的宿主或作者模式时，`open` 报错（F16）。登记表里没有的帧源没有自己那一项：`ext.<名字>` 的输出通道照 F15 的 `ext.<名字>` 一支查（在不在 PS 3.1 的登记表里），`legacy-page` F15 不查。
 
 已经登记的三个帧源各自的取值：
 
@@ -529,7 +529,7 @@ T2、T11 的静态扫描只扫本仓库里的文件；`limited` 帧源里第三�
 | F12 | 元数据的 `camera.shutterAngleDeg` 必须等于这次 `render` 生效的快门角。 | `renders` 里 `metaShutterAngleDeg` 出现的每一项：它必须等于 `shutterAngleDeg`，没有容差 | `F12-meta-shutter-differs.json` |
 | F13 | 生效的快门角是 0 而生效的子帧采样数大于 1 时，`render` 必须报错，错误码必须是 `contract.shutter-conflict`。 | `renders` 里 `shutterAngleDeg` 等于 0、`shutterSamples` 大于 1、并且 `want` 里的输出都声明过的每一项：`status` 必须是 `error`，`code` 必须是 `contract.shutter-conflict`。`want` 里有没声明过的输出的项归 F3 判 | `F13-zero-angle-multi-sample.json` |
 | F14 | `env.lock` 是 `null` 时，镜头条目没写 `seed`、或者镜头用了卡（叠加层展开出的卡也算）或资产，`open` 必须报错，错误码必须是 `env.lock-required`。 | `opens` 里 `hasLock` 是 `false`、`host` 在 `caps.hosts` 里、`mode` 在 `caps.modes` 里，并且 `hasSeed` 是 `false`、或 `usesCards` 是 `true`、或 `usesAssets` 是 `true` 的每一项：`status` 必须是 `error`，`code` 必须是 `env.lock-required`。`host` 或 `mode` 不在能力声明里的项归 F16 判 | `F14-no-seed-opened.json`、`F14-cards-opened.json`、`F14-assets-opened.json`、`F14-borrowed-mode-code.json`、`F14-overlays-only-input-code.json` |
-| F15 | 帧源登记表里有的帧源，能力声明必须落在登记表之内。 | 能力声明（单独的，或记录里的 `caps`）的 `id` 是登记表 `source.json` 的 `sources` 里的键时，拿那一项照 3.4 的「之内」比：`hosts`、`modes`、`sceneQuery` 的每一项登记表里都有；`outputs` 里除 `meta` 之外取值不是 `false` 的每个键，登记表里必须有这个键、取值不是 `false`，并且 `type` 相等；`motionBlur.mode` 相等；登记表有 `determinism` 时 `determinism` 相等 | `F15-host-not-registered.json`、`F15-mode-not-registered.json`、`F15-query-not-registered.json`、`F15-output-type-differs.json`、`F15-output-registered-false.json`、`F15-output-not-registered.json`、`F15-blur-mode-differs.json`、`F15-determinism-differs.json` |
+| F15 | 帧源登记表里有的帧源，能力声明必须落在登记表之内；`ext.<名字>` 声明的输出通道必须是输出通道契约 3.1 登记表里的。 | 能力声明（单独的，或记录里的 `caps`）的 `id` 是登记表 `source.json` 的 `sources` 里的键时，拿那一项照 3.4 的「之内」比：`hosts`、`modes`、`sceneQuery` 的每一项登记表里都有；`outputs` 里除 `meta` 之外取值不是 `false` 的每个键，登记表里必须有这个键、取值不是 `false`，并且 `type` 相等；`motionBlur.mode` 相等；登记表有 `determinism` 时 `determinism` 相等。`id` 不在登记表里而以 `ext.` 开头时只查输出：`outputs` 里除 `meta` 之外取值不是 `false` 的每个键，必须是 PS 3.1 登记表里的通道名（灯组只用 `lightgroup:*` 这一个键），并且 `type` 和 PS 3.1 的登记表相等。别的帧源（`legacy-page`）不查 | `F15-host-not-registered.json`、`F15-mode-not-registered.json`、`F15-query-not-registered.json`、`F15-output-type-differs.json`、`F15-output-registered-false.json`、`F15-output-not-registered.json`、`F15-ext-output-not-registered.json`、`F15-blur-mode-differs.json`、`F15-determinism-differs.json` |
 | F16 | 镜头出帧用的 `host` 不在能力声明的 `hosts` 里、或者出帧用的 `mode` 不在 `modes` 里时，`open` 必须报错，错误码必须是 `contract.unsupported-mode`。 | `opens` 里 `host` 不在 `caps.hosts` 里、或 `mode` 不在 `caps.modes` 里的每一项：`status` 必须是 `error`，`code` 必须是 `contract.unsupported-mode` | `F16-host-not-declared.json`、`F16-mode-not-declared.json`、`F16-borrowed-lock-code.json` |
 | F17 | 层引用的 `shape` 前两个数必须等于这次输出的高和宽，`hash` 必须等于层文件内容的哈希。 | `renders` 里 `layerRefs` 的每一项：`hash` 必须和 `fileHash` 逐字符相同；这次调用记了 `size` 时，`shape` 的第一个数必须等于 `size` 的第二个数（高），`shape` 的第二个数必须等于 `size` 的第一个数（宽） | `F17-shape-not-output-size.json`、`F17-hash-not-of-file.json` |
 | F18 | `RenderOpts` 给了帧源交不出的每像素采样数或缩放时，`render` 必须报错，错误码必须是 `contract.unsupported-option`，不得换一个值出帧。 | `renders` 里 `unsupportedOpts` 不空、并且 `want` 里的输出都声明过的每一项：`status` 必须是 `error`，`code` 必须是 `contract.unsupported-option`。`want` 里有没声明过的输出的项归 F3 判 | `F18-samples-substituted.json`、`F18-scale-substituted.json`、`F18-borrowed-argument-code.json` |
@@ -781,6 +781,15 @@ T2、T11 的静态扫描只扫本仓库里的文件；`limited` 帧源里第三�
 | 2026-11-28 | 3.4 `outputs` 一行的值域、`outputs` 子表「别的通道名」一行、帧源登记表 `core` 的「`outputs` 里别的键」一格；结构定义 `caps.schema.json` 的 `description`；`source.json` 与判定函数里的登记表跟着加八个光路通道 | 输出通道契约 0.3.0-draft 登记了八个可选的光路通道，`outputs` 原来只收固定通道名和 `lightgroup:*` 作键，交得出光路通道的帧源写不进能力声明：放宽成收 PS 3.1 登记表里的通道名。只是给 `outputs` 的键加可选值，已有的能力声明照旧合规，不升版 |
 | 2026-12-03 | 3.4 `granularity` 一行的值域、3.5 `ext.<名字>` 一行、第 6 节「`granularity` 的值域」一行；新立 F30，F10、F28 写明 `ext.<名字>` 且 `granularity` 为 `range` 时归 F30 判；结构定义 `caps.schema.json` 的 `granularity` 放宽为 `["frame", "range"]` | 支持整段范围出帧的外部帧源插件在能力声明里写 `granularity: "range"`；通过 F30 锁定仓内全部非外部插件帧源保持 `frame`，并要求 `ext.<名字>` 声明 `range` 时必须同时满足 `conformance: "limited"`、`randomAccess: false`、`outputs.meta: false`。对已有能力声明与核对记录完全非破坏兼容，不升版 |
 | 2026-12-03 | 版本行 0.2.0-draft 改成 0.3.0-draft；第 1、2 节，3.1、3.4 加可选字段 `executorDigest`，改 `conformance`、`granularity`、`outputs.meta` 三行的值域，3.5 加 `ext.<名字>` 的 `full` 一行和选档的一段；F4、F10、F28、F29、F30 的条文和查法改写，新立 F31；结构定义 `caps.schema.json` 加可选的 `executorDigest`；第 6 节改两行、加一行；`types.d.ts` 加 `ExecutorDigest` | 按帧交得出完整元数据的外部帧源插件原来只能声明 `limited`：交了元数据反而违反 F28，免掉 F4，帧缓存也分不出换了执行器。放开 `ext.<名字>` 声明 `full`：和内建帧源一样 F4、F29 照判、一致性套件七项全查，另立 F31 要求带执行器摘要。条文改写不是加可选字段，照写法约定第 6 节升次版本；已有的能力声明与核对记录零回归。变更说明见下 |
+| 2026-12-04 | F15 的条文和查法加 `ext.<名字>` 一支（只查输出通道在不在 PS 3.1 的登记表里），补反例 `F15-ext-output-not-registered.json`；3.4 登记表之后「登记表里没有的帧源 F15 不查」一句改写；版本行 0.3.0-draft 改成 0.4.0-draft | 3.4 的值域早就要求 `outputs` 的别的键只能是 PS 3.1 登记表里的通道名，可 `ext.<名字>` 没有登记项，F15 整条跳过，结构定义又只管写法：声明了登记表里没有的通道照样过校验，到了真握手才出错，离线和在线两头不一致。改一条不变量的查法不是加可选字段，照写法约定第 6 节升次版本；照 3.4 写的能力声明零回归。变更说明见下 |
+
+### 0.4.0-draft 的变更说明
+
+- 改了什么：F15 加 `ext.<名字>` 一支：`id` 以 `ext.` 开头、不在帧源登记表里的能力声明，`outputs` 里除 `meta` 之外取值不是 `false` 的每个键必须是 PS 3.1 登记表里的通道名（灯组只用 `lightgroup:*`），`type` 和 PS 3.1 的登记表相等。登记表里有的帧源的查法、别的条文、结构定义和格式标识（`caps/0.1`、`source/0.1`、`source-check/0.1`）都没动。
+- 为什么是破坏性修改：照写法约定第 6 节，冻结以后只有加可选字段不算破坏；这次改了一条不变量的查法，所以升次版本。3.4 的值域早就要求 `outputs` 的别的键只能是 PS 3.1 登记表里的通道名，照 3.4 写的能力声明一个不用改，既有的正例、反例原样通过；只有本来就写了登记表里没有的通道名的 `ext.<名字>` 能力声明，现在会被 F15 拒。
+- 依赖方怎么迁移：
+  - 校验能力声明的代码不用改，重新跑一遍即可。`ext.<名字>` 的能力声明写了 PS 3.1 登记表里没有的输出通道名、或者 `type` 和 PS 3.1 不一样的，改成登记表里的通道名和类型，或者删掉那个键。
+  - 外部帧源插件的驱动（`beiming/sources/registry.mjs`）：登记时和握手时用同一组判定函数核能力声明，不过的按 `contract.bad-value` 拒收，不等到算出帧计划或者出帧时才报。
 
 ### 0.3.0-draft 的变更说明
 
