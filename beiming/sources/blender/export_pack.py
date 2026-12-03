@@ -23,6 +23,9 @@ GraphError = NODE_GRAPH.GraphError
 CAPS = NODE_GRAPH.load_caps()
 FILES = sorted(['pack.json', 'geometry.glb', 'instances.u32', 'frames/instances.f32',
                 'frames/camera.f32', 'frames/lights.f32'])
+WORLD_ENV_FILE = 'world_env.f32'
+WORLD_ENV_DEFAULT_SIZE = (2048, 1024)
+WORLD_ENV_MAX_DIM = 16384
 
 
 def js_number(value):
@@ -1025,11 +1028,190 @@ def write_glb(path, meshes):
             stream.write(np.ascontiguousarray(array))
 
 
-def world_entry(scene):
+def _parse_world_env_size(raw):
+    if isinstance(raw, str):
+        text = raw.strip()
+        if 'x' in text.lower():
+            parts = text.lower().split('x')
+            if len(parts) != 2 or not all(p.strip().isdigit() for p in parts):
+                raise ValueError(f'worldEnvSize 格式非法：{raw!r}（应为 WxH 或 [W, H]）')
+            w, h = int(parts[0].strip()), int(parts[1].strip())
+        else:
+            raw = json.loads(text)
+            return _parse_world_env_size(raw)
+    elif isinstance(raw, (list, tuple)) and len(raw) == 2 and all(isinstance(v, int) and not isinstance(v, bool) for v in raw):
+        w, h = int(raw[0]), int(raw[1])
+    else:
+        raise ValueError(f'worldEnvSize 须为两个正整数 [width, height]，收到 {raw!r}')
+    if not (1 <= w <= WORLD_ENV_MAX_DIM and 1 <= h <= WORLD_ENV_MAX_DIM):
+        raise ValueError(f'worldEnvSize 超出允许范围 [1, {WORLD_ENV_MAX_DIM}]：{[w, h]}')
+    return w, h
+
+
+def _world_env_size(job=None):
+    if isinstance(job, dict) and job.get('worldEnvSize') is not None:
+        return _parse_world_env_size(job['worldEnvSize'])
+    env_override = os.environ.get('BEIMING_WORLD_ENV_SIZE')
+    if env_override:
+        return _parse_world_env_size(env_override)
+    return WORLD_ENV_DEFAULT_SIZE
+
+
+def _world_needs_bake(world):
+    if world is None or not (world.use_nodes and world.node_tree):
+        return False
+    output = active_output(world.node_tree, 'OUTPUT_WORLD')
+    source = source_node(output.inputs['Surface'])
+    if not source:
+        return False
+    node = source[0]
+    if node.type == 'BACKGROUND' and not node.inputs['Color'].is_linked and not node.inputs['Strength'].is_linked:
+        return False
+    return True
+
+
+def _socket_sig(sock):
+    if sock.is_linked:
+        return ('linked',)
+    if not hasattr(sock, 'default_value'):
+        return ('no_default',)
+    val = constant_value(sock)
+    if isinstance(val, list):
+        return tuple(round(float(x), 7) if isinstance(x, (int, float)) else x for x in val)
+    if isinstance(val, float):
+        return round(val, 7)
+    return val
+
+
+def _world_signature(scene, dg=None):
     world = scene.world
     if world is None:
-        return dict(color=[0, 0, 0], visibleToCamera=False)
+        return ('none',)
+    if dg is not None and hasattr(world, 'evaluated_get'):
+        world = world.evaluated_get(dg)
+    if not _world_needs_bake(world):
+        return ('const', world_entry(scene))
+    output = active_output(world.node_tree, 'OUTPUT_WORLD')
+    vol_sock = _enabled_socket(output, 'Volume')
+    vol_link = source_node(vol_sock) if vol_sock is not None else None
+    volume = _volume_entry('世界', vol_link[0]) if vol_link else None
+    nodes_sig = []
+    for node in sorted(world.node_tree.nodes, key=lambda n: n.name):
+        attrs = []
+        for attr in ('blend_type', 'use_clamp', 'operation', 'interpolation_type', 'clamp', 'data_type',
+                     'vector_type', 'projection', 'extension', 'sky_type', 'sun_elevation', 'sun_rotation',
+                     'altitude', 'air_density', 'dust_density', 'ozone_density'):
+            if hasattr(node, attr):
+                v = getattr(node, attr)
+                attrs.append((attr, round(float(v), 7) if isinstance(v, float) else v))
+        if hasattr(node, 'color_ramp'):
+            cr = node.color_ramp
+            attrs.append(('color_ramp', cr.color_mode, cr.interpolation,
+                          tuple((round(float(e.position), 7), tuple(round(float(c), 7) for c in e.color)) for e in cr.elements)))
+        img = getattr(node, 'image', None)
+        if img is not None:
+            attrs.append(('image', img.name, img.filepath, tuple(img.size)))
+        inputs = tuple((s.identifier, _socket_sig(s)) for s in node.inputs)
+        nodes_sig.append((node.name, getattr(node, 'bl_idname', ''), node.type, bool(getattr(node, 'mute', False)), tuple(attrs), inputs))
+    links_sig = sorted(
+        (l.from_node.name, l.from_socket.identifier, l.to_node.name, l.to_socket.identifier, bool(l.is_muted), bool(l.is_valid))
+        for l in world.node_tree.links
+    )
+    return ('linked', bool(world.cycles_visibility.camera), volume, tuple(nodes_sig), tuple(links_sig))
+
+
+def _bake_world_env(scene, world, size):
+    """用 Cycles 360° 等距柱状全景相机把连线/程序化 World 烘焙为线性 Rec.709 RGB f32（行优先 [H, W, 3]，与核心 env_uv 坐标系严格一致）。"""
+    w, h = size
+    tmp_scene = bpy.data.scenes.new('beiming-bake-world-env')
+    bake_world = world.copy()
+    cam_data = bpy.data.cameras.new('beiming-bake-world-env-cam')
+    cam_obj = bpy.data.objects.new('beiming-bake-world-env-cam', cam_data)
+    img = None
+    try:
+        bake_world.cycles_visibility.camera = True
+        if bake_world.use_nodes and bake_world.node_tree:
+            bake_out = active_output(bake_world.node_tree, 'OUTPUT_WORLD')
+            vol_sock = _enabled_socket(bake_out, 'Volume')
+            if vol_sock is not None and vol_sock.is_linked:
+                for link in list(vol_sock.links):
+                    bake_world.node_tree.links.remove(link)
+        tmp_scene.world = bake_world
+        if hasattr(scene, 'frame_current'):
+            tmp_scene.frame_set(scene.frame_current)
+
+        # 相机放在原点朝向 Blender +Y（核心 Y-up 的 -Z），+X 向右，+Z 向上：
+        # 经度 u=(x+0.5)/W -> phi=(u-0.5)*2π，纬度 v=(y+0.5)/H -> theta=v*π，与 light.wgsl::env_uv 一致。
+        cam_data.type = 'PANO'
+        cam_data.panorama_type = 'EQUIRECTANGULAR'
+        cam_data.latitude_min = -math.pi / 2.0
+        cam_data.latitude_max = math.pi / 2.0
+        cam_data.longitude_min = -math.pi
+        cam_data.longitude_max = math.pi
+        cam_obj.location = (0.0, 0.0, 0.0)
+        cam_obj.rotation_euler = (math.pi / 2.0, 0.0, 0.0)
+        tmp_scene.collection.objects.link(cam_obj)
+        tmp_scene.camera = cam_obj
+
+        tmp_scene.render.engine = 'CYCLES'
+        tmp_scene.cycles.device = 'CPU'
+        tmp_scene.cycles.samples = 4
+        tmp_scene.cycles.use_adaptive_sampling = False
+        tmp_scene.cycles.use_denoising = False
+        tmp_scene.cycles.seed = 0
+        tmp_scene.cycles.max_bounces = 0
+        tmp_scene.cycles.pixel_filter_type = 'BOX'
+        tmp_scene.cycles.filter_width = 1.0
+        tmp_scene.cycles.sample_clamp_direct = 0.0
+        tmp_scene.cycles.sample_clamp_indirect = 0.0
+        tmp_scene.render.film_transparent = False
+        tmp_scene.render.resolution_x = w
+        tmp_scene.render.resolution_y = h
+        tmp_scene.render.resolution_percentage = 100
+        tmp_scene.render.use_border = False
+        tmp_scene.render.use_compositing = False
+        tmp_scene.render.use_sequencer = False
+        tmp_scene.render.image_settings.file_format = 'OPEN_EXR'
+        tmp_scene.render.image_settings.color_mode = 'RGB'
+        tmp_scene.render.image_settings.color_depth = '32'
+        tmp_scene.render.image_settings.exr_codec = 'NONE'
+
+        with tempfile.TemporaryDirectory(prefix='beiming-world-env-') as td:
+            exr_path = str(Path(td) / 'world_env.exr')
+            tmp_scene.render.filepath = exr_path
+            bpy.ops.render.render(write_still=True, scene=tmp_scene.name)
+            img = bpy.data.images.load(exr_path, check_existing=False)
+            if tuple(img.size) != (w, h):
+                raise ValueError(f'烘焙世界贴图尺寸不符：期望 {(w, h)}，得到 {tuple(img.size)}')
+            buf = np.empty(w * h * 4, dtype=np.float32)
+            img.pixels.foreach_get(buf)
+            # Blender Image.pixels 行序自下而上，翻转到行优先自上而下（v=0 对应天顶 +Y）。
+            rgb = np.ascontiguousarray(buf.reshape(h, w, 4)[::-1, :, :3], dtype='<f4')
+    finally:
+        if img is not None:
+            bpy.data.images.remove(img)
+        bpy.data.scenes.remove(tmp_scene)
+        bpy.data.objects.remove(cam_obj)
+        bpy.data.cameras.remove(cam_data)
+        bpy.data.worlds.remove(bake_world)
+
+    if not np.isfinite(rgb).all():
+        raise ValueError('烘焙的世界环境贴图包含非有限像素')
+    rgb = np.maximum(rgb, np.float32(0.0)).astype('<f4', copy=False)
+    theta = (np.arange(h, dtype=np.float64) + 0.5) / h * math.pi
+    weights = np.sin(theta)[:, None]
+    mean_rgb = (rgb.astype(np.float64) * weights[:, :, None]).sum(axis=(0, 1)) / (weights.sum() * w)
+    fallback_color = [float(x) for x in mean_rgb]
+    return rgb, fallback_color
+
+
+def _collect_world(scene, env_size=None):
+    world = scene.world
+    if world is None:
+        return dict(color=[0, 0, 0], visibleToCamera=False), None
     volume = None
+    env_pixels = None
+    env_meta = None
     if world.use_nodes and world.node_tree:
         output = active_output(world.node_tree, 'OUTPUT_WORLD')
         vol_sock = _enabled_socket(output, 'Volume')
@@ -1042,23 +1224,44 @@ def world_entry(scene):
                 raise ValueError('世界光必须是常数 Background')
             color = [0.0, 0.0, 0.0]
         else:
-            if source[0].type != 'BACKGROUND':
-                raise ValueError('世界光必须是常数 Background')
-            power = constant(source[0].inputs['Strength'])
-            if not math.isfinite(power) or power < 0:
-                raise ValueError('世界光强度必须是非负有限数')
-            base = constant(source[0].inputs['Color'])[:3]
-            if any(not math.isfinite(c) or c < 0 for c in base):
-                raise ValueError('世界光颜色必须是非负有限数')
-            color = [power * c for c in base]
+            node = source[0]
+            if node.type == 'BACKGROUND' and not node.inputs['Color'].is_linked and not node.inputs['Strength'].is_linked:
+                power = constant(node.inputs['Strength'])
+                if not math.isfinite(power) or power < 0:
+                    raise ValueError('世界光强度必须是非负有限数')
+                base = constant(node.inputs['Color'])[:3]
+                if any(not math.isfinite(c) or c < 0 for c in base):
+                    raise ValueError('世界光颜色必须是非负有限数')
+                color = [power * c for c in base]
+            elif node.type in ('BACKGROUND', 'MIX_SHADER', 'ADD_SHADER', 'EMISSION', 'GROUP'):
+                if node.type == 'BACKGROUND':
+                    if not node.inputs['Strength'].is_linked:
+                        power = constant(node.inputs['Strength'])
+                        if not math.isfinite(power) or power < 0:
+                            raise ValueError('世界光强度必须是非负有限数')
+                    if not node.inputs['Color'].is_linked:
+                        base = constant(node.inputs['Color'])[:3]
+                        if any(not math.isfinite(c) or c < 0 for c in base):
+                            raise ValueError('世界光颜色必须是非负有限数')
+                size = WORLD_ENV_DEFAULT_SIZE if env_size is None else _parse_world_env_size(env_size)
+                env_pixels, color = _bake_world_env(scene, world, size)
+                env_meta = dict(file=WORLD_ENV_FILE, size=[size[0], size[1]], strength=1.0)
+            else:
+                raise ValueError('世界光必须是 Background 或有效的世界着色器节点树')
     else:
         color = list(world.color)
     if any(not math.isfinite(c) or c < 0 for c in color):
         raise ValueError('世界光颜色必须是非负有限数')
     entry = dict(color=color, visibleToCamera=bool(world.cycles_visibility.camera))
+    if env_meta is not None:
+        entry['env'] = env_meta
     if volume is not None:
         entry['volume'] = volume
-    return entry
+    return entry, env_pixels
+
+
+def world_entry(scene, env_size=None):
+    return _collect_world(scene, env_size=env_size)[0]
 
 
 def light_entry(obj, evaluated, owners):
@@ -1244,7 +1447,7 @@ def collect_texspaces(rows, dg):
     return {name: tuple(dict.fromkeys(vals)) for name, vals in texspaces.items()}
 
 
-def collect(scene, entities, job, pose):
+def _collect_pack(scene, entities, job, pose):
     frames = job['frames']
     repaired = dict(face=0, fallbackZ=0)
     with pose(frames[0]):
@@ -1296,7 +1499,8 @@ def collect(scene, entities, job, pose):
         lights = sorted((o for o in scene.objects if o.type == 'LIGHT' and not o.hide_render), key=lambda o: o.name)
         light_defs = [light_entry(o, o.evaluated_get(dg), owners) for o in lights]
         stats.update(lights=len(lights), lightWatts={o.name: o.evaluated_get(dg).data.energy for o in lights if o.evaluated_get(dg).data.type != 'SUN'}, frames=frames)
-        world = world_entry(scene)
+        world, world_env_pixels = _collect_world(scene, env_size=_world_env_size(job))
+        world_sig = _world_signature(scene, dg)
         guarded = {obj: geometry_signature(obj.evaluated_get(dg).data) for obj in (scene.objects[n] for n in owners)
                    if len(frames) > 1 and (obj.modifiers or obj.data.shape_keys or obj.data.animation_data)}
         mesh_data0 = {obj: obj.data for obj in (scene.objects[n] for n in owners)} if len(frames) > 1 else {}
@@ -1331,7 +1535,7 @@ def collect(scene, entities, job, pose):
                 frame_texspaces = collect_texspaces(rows, dg)
                 if any(material_entry(m.evaluated_get(dg), defaults, s, frame_texspaces[name]) != value for (name, m, s), value in material_state.items()):
                     raise ValueError(f'第 {frame} 帧材质变化，静态材质表无法表示')
-                if world_entry(scene) != world or {o for o in scene.objects if o.type == 'LIGHT' and not o.hide_render} != set(lights):
+                if _world_signature(scene, dg) != world_sig or {o for o in scene.objects if o.type == 'LIGHT' and not o.hide_render} != set(lights):
                     raise ValueError(f'第 {frame} 帧世界或可见灯集合变化')
             for i, (obj, scale, _mesh, _material, entity) in enumerate(rows):
                 matrix = AXIS @ np.array(obj.evaluated_get(dg).matrix_world) @ AXIS.T
@@ -1387,12 +1591,22 @@ def collect(scene, entities, job, pose):
                 source=dict(exporter=EXPORTER, blender=bpy.app.version_string.split()[0], sha256=job['sourceSha256']),
                 ext={'blender.sourceFrames': frames, 'blender.label': job['label'], 'blender.zeroCornerNormals': repaired,
                      'blender.unexported': unexported})
-    return pack, meshes, instances, tables, stats
+    extra_files = [(world['env']['file'], world_env_pixels)] if world_env_pixels is not None else []
+    return pack, meshes, instances, tables, stats, extra_files
 
 
-def pack_digest(path):
+def collect(scene, entities, job, pose):
+    return _collect_pack(scene, entities, job, pose)[:5]
+
+
+def pack_files(pack):
+    env = pack.get('world', {}).get('env')
+    return sorted([*FILES, env['file']]) if env else list(FILES)
+
+
+def pack_digest(path, files=None):
     lines = hashlib.sha256()
-    for name in FILES:
+    for name in (sorted(files) if files is not None else FILES):
         file_hash = hashlib.sha256()
         with (path / name).open('rb') as stream:
             for block in iter(lambda: stream.read(1024 * 1024), b''):
@@ -1405,7 +1619,8 @@ def export_scene_pack(scene, entities, job, pose):
     destination = Path(job['outDir'])
     if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
         raise ValueError('导出目录必须为空，或尚未创建')
-    pack, meshes, instances, tables, stats = collect(scene, entities, job, pose)
+    pack, meshes, instances, tables, stats, extra_files = _collect_pack(scene, entities, job, pose)
+    files = pack_files(pack)
     destination.parent.mkdir(parents=True, exist_ok=True)
     # 先完整写到同一文件系统，再用单次 rename 发布，失败时临时文件随上下文回收。
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix='.scene-pack-') as temporary:
@@ -1416,7 +1631,11 @@ def export_scene_pack(scene, entities, job, pose):
         instances.tofile(staging / 'instances.u32')
         for name, table in tables.items():
             table.tofile(staging / pack['frames'][name]['file'])
-        digest = pack_digest(staging)
+        for rel_path, array in extra_files:
+            target = staging / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            array.tofile(target)
+        digest = pack_digest(staging, files)
         # Windows 上 os.replace 不能直接覆盖已存在的空目录，先移除空目录并在替换失败时尽量恢复。
         removed = False
         if destination.exists():
@@ -1440,4 +1659,4 @@ def export_scene_pack(scene, entities, job, pose):
                 except OSError:
                     pass
             raise
-    return dict(outDir=str(destination), packPath=str(destination / 'pack.json'), files=FILES, stats=stats, digest=digest)
+    return dict(outDir=str(destination), packPath=str(destination / 'pack.json'), files=files, stats=stats, digest=digest)

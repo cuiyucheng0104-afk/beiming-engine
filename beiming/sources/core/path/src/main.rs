@@ -5,6 +5,7 @@
 //!   core-render render <bundle.js> -o out.png [--assets DIR] [--room id] [--seed n] [--state state.json]
 //!                         [--camera '{"position":[x,y,z],"target":[x,y,z],"fov":deg}'] [--spp N] [--stats out.json]
 //!                         [--preset name] [--width W --height H] [--time s] [--no-denoise] [--override JSON] [--presets DIR]
+//!                         [--max-bounces N] [--max-glossy-bounces N]
 //!                         [--runtime threert-runtime.js (the game is then an ES module importing it)]
 //!                         [--hdr out.raw] [--signals PREFIX] (linear RGB f32: the image; its diffuse / specular /
 //!                         emission apart, PREFIX-{diffuse,specular,emission}.raw)
@@ -13,6 +14,7 @@
 //!                         --upload N：从第 k 帧起 N 帧逐帧建场景并传上显卡，报每帧的分段秒数)
 //!   core-render render-pack <pack dir> -o out.png [--frame k] [--spp N] [--width W --height H] [--hdr out.raw]
 //!                         [--signals PREFIX] [--no-denoise] [--stats out.json] [--preset name] [--override JSON]
+//!                         [--max-bounces N] [--max-glossy-bounces N]
 //!                         [--denoise-device cpu|cuda|hip|metal|default]
 //!                         [--passes DIR] [--pixel-filter box|gaussian|blackman-harris] [--filter-width PX]
 //!                         [--clamp-direct X] [--clamp-indirect X] [--filter-glossy X] [--light-paths]
@@ -71,8 +73,10 @@ struct Job {
     transparent: bool,
     /// 北冥：环境做不做光源采样（直接采样一条阴影射线，与材质采样做多重重要性采样）。照 Cycles：世界着色器不随方向变、又没有入口光时，
     /// 背景灯整盏关掉（scene/light.cpp:548 `is_enabled = has_portal || (use_mis && has_surface_spatial_varying)`），环境只经材质采样逃逸的
-    /// 射线拿到、权重取 1。场景包的世界只有一个常量颜色、没有入口光（场景包契约），所以 render-pack 恒为假；场景脚本照旧（世界可以是贴图）。
+    /// 射线拿到、权重取 1。场景包常量世界恒为假，带 `world.env` 等距环境贴图且非全黑时为真；场景脚本照旧（世界可以是贴图）。
     background_light: bool,
+    /// 北冥：场景包可选 `world.env` 等距柱状环境贴图（`render-pack` 传入，`ready` 写入既有 `env_tex + env_cdf` MIS 通道）。
+    world_env: Option<std::sync::Arc<pack::WorldEnv>>,
     /// 北冥：照 Cycles 口径的成像参数（只有 render-pack 给）。给了就关掉上游的亮度夹取（`Params::misc[0]`）。
     cycles_film: Option<CyclesFilm>,
     /// 北冥：出层时求 motion 要的相邻一帧（render-pack 给；只有一帧的包是 None，motion 全 0）。
@@ -231,7 +235,11 @@ fn main() -> Result<()> {
                 stats: flag("--stats").map(PathBuf::from),
                 denoise: if args.iter().any(|a| a == "--no-denoise") { Some(false) } else { None },
                 denoise_device: (denoise::OidnDevice::Cpu, false),
-                overrides: flag("--override").map(|s| serde_json::from_str(&s)).transpose()?,
+                overrides: merge_bounce_overrides(
+                    flag("--override").map(|s| serde_json::from_str(&s)).transpose()?,
+                    flag("--max-bounces").map(|s| s.parse()).transpose()?,
+                    flag("--max-glossy-bounces").map(|s| s.parse()).transpose()?,
+                )?,
                 camera: flag("--camera").map(|s| serde_json::from_str(&s)).transpose()?,
                 preset: flag("--preset"),
                 time: flag("--time").map(|s| s.parse()).transpose()?,
@@ -241,6 +249,7 @@ fn main() -> Result<()> {
                 passes: None,
                 transparent: false,
                 background_light: true,
+                world_env: None,
                 cycles_film: None,
                 motion: None,
                 lightgroups: vec![],
@@ -406,7 +415,11 @@ fn game_request(v: &serde_json::Value, g: &gpu::Gpu, presets: &Path, init_ms: f6
         stats: None,
         denoise: v["denoise"].as_bool(),
         denoise_device: (denoise::OidnDevice::Cpu, false),
-        overrides: v.get("overrides").filter(|o| !o.is_null()).cloned(),
+        overrides: merge_bounce_overrides(
+            v.get("overrides").filter(|o| !o.is_null()).cloned(),
+            v["maxBounces"].as_u64().map(|x| u32::try_from(x).context("maxBounces out of u32 range")).transpose()?,
+            v["maxGlossyBounces"].as_u64().map(|x| u32::try_from(x).context("maxGlossyBounces out of u32 range")).transpose()?,
+        )?,
         camera: v.get("camera").filter(|c| !c.is_null()).cloned(),
         preset: v["preset"].as_str().map(String::from),
         time: v["time"].as_f64().map(|t| t as f32),
@@ -416,6 +429,7 @@ fn game_request(v: &serde_json::Value, g: &gpu::Gpu, presets: &Path, init_ms: f6
         passes: None,
         transparent: false,
         background_light: true,
+        world_env: None,
         cycles_film: None,
         motion: None,
         lightgroups: vec![],
@@ -489,6 +503,8 @@ struct PackOptions {
     preset: Option<String>,
     #[serde(rename = "override")]
     overrides: Option<serde_json::Value>,
+    max_bounces: Option<u32>,
+    max_glossy_bounces: Option<u32>,
     pixel_filter: Option<String>,
     filter_width: Option<f32>,
     clamp_direct: Option<f32>,
@@ -504,6 +520,38 @@ struct PackOptions {
 
 fn usage(at: &str, message: String) -> anyhow::Error {
     pack::PackError { code: pack::BAD_ARGUMENT, at: at.into(), message }.into()
+}
+
+/// 北冥：合并 `--max-bounces` / `--max-glossy-bounces` 到 preset `--override` JSON 的 `native` 段。
+/// 显式弹射开关覆盖 `--override` 中同名字段，其余字段原样保留；两项都未给时原样返回。
+fn merge_bounce_overrides(
+    overrides: Option<serde_json::Value>,
+    max_bounces: Option<u32>,
+    max_glossy_bounces: Option<u32>,
+) -> Result<Option<serde_json::Value>> {
+    if max_bounces.is_none() && max_glossy_bounces.is_none() {
+        return Ok(overrides);
+    }
+    let mut root = match overrides {
+        None | Some(serde_json::Value::Null) => serde_json::json!({}),
+        Some(v @ serde_json::Value::Object(_)) => v,
+        Some(_) => return Err(usage("--override", "--override 须为 JSON 对象才能与弹射上限参数合并".into())),
+    };
+    let native = root
+        .as_object_mut()
+        .unwrap()
+        .entry("native")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(native_obj) = native.as_object_mut() else {
+        return Err(usage("--override", "--override.native 须为 JSON 对象".into()));
+    };
+    if let Some(n) = max_bounces {
+        native_obj.insert("maxBounces".into(), n.into());
+    }
+    if let Some(n) = max_glossy_bounces {
+        native_obj.insert("maxGlossyBounces".into(), n.into());
+    }
+    Ok(Some(root))
 }
 
 impl PackOptions {
@@ -560,6 +608,12 @@ fn pack_command(cmd: &str, argv: &[String], presets: &Path) -> Result<()> {
     let flag = |name: &str| argv.iter().position(|a| a == name).and_then(|i| argv.get(i + 1)).cloned();
     let integer = |name: &str, s: &str| s.parse::<u32>().map_err(|_| usage(name, format!("{s:?} 不是非负整数")));
     let num = |name: &str| flag(name).map(|s| integer(name, &s)).transpose();
+    let req_num = |name: &str| {
+        argv.iter()
+            .position(|a| a == name)
+            .map(|i| argv.get(i + 1).ok_or_else(|| usage(name, "要给非负整数".into())).and_then(|s| integer(name, s)))
+            .transpose()
+    };
     let real = |name: &str| flag(name).map(|s| s.parse::<f32>().map_err(|_| usage(name, format!("{s:?} 不是数")))).transpose();
     let args = PackOptions {
         pack: PathBuf::from(argv.get(2).filter(|a| !a.starts_with('-')).ok_or_else(|| usage("", "要给场景包目录".into()))?),
@@ -568,7 +622,10 @@ fn pack_command(cmd: &str, argv: &[String], presets: &Path) -> Result<()> {
         denoise_device: argv.iter().position(|a| a == "--denoise-device").map(|i| argv.get(i + 1).cloned().ok_or_else(|| usage("--denoise-device", "要给 OIDN 设备名".into()))).transpose()?,
         out: flag("-o").map(PathBuf::from), passes: flag("--passes").map(PathBuf::from),
         hdr: flag("--hdr").map(PathBuf::from), signals: flag("--signals").map(PathBuf::from),
-        preset: flag("--preset"), overrides: flag("--override").map(|s| serde_json::from_str(&s)).transpose()?,
+        preset: flag("--preset"),
+        overrides: flag("--override").map(|s| serde_json::from_str(&s).map_err(|e| usage("--override", format!("{e}")))).transpose()?,
+        max_bounces: req_num("--max-bounces")?,
+        max_glossy_bounces: req_num("--max-glossy-bounces")?,
         pixel_filter: flag("--pixel-filter"), filter_width: real("--filter-width")?,
         clamp_direct: real("--clamp-direct")?, clamp_indirect: real("--clamp-indirect")?, filter_glossy: real("--filter-glossy")?,
         light_paths: argv.iter().any(|a| a == "--light-paths"), stats: flag("--stats").map(PathBuf::from),
@@ -591,13 +648,14 @@ fn pack_command(cmd: &str, argv: &[String], presets: &Path) -> Result<()> {
 fn pack_infos(args: &PackOptions, frames: &[u32], presets: &Path, record: Option<&str>, upload: Option<u32>) -> Result<Vec<serde_json::Value>> {
     let size = args.size()?;
     args.film()?; // 单帧 pack-info 也校验命令行给的成像参数。
+    let overrides = merge_bounce_overrides(args.overrides.clone(), args.max_bounces, args.max_glossy_bounces)?;
     let t = Instant::now();
     let p = pack::load(&args.pack)?;
     let mut load_ms = t.elapsed().as_secs_f64() * 1000.0;
     frames.iter().map(|&k| {
         let frame = k as usize;
         let t = Instant::now();
-        let b = pack::build(&p, frame, size, args.preset.as_deref(), presets, args.overrides.as_ref())?;
+        let b = pack::build(&p, frame, size, args.preset.as_deref(), presets, overrides.as_ref())?;
         let build_ms = t.elapsed().as_secs_f64() * 1000.0;
         if let Some(out) = record {
             std::fs::write(out, serde_json::to_vec_pretty(&pack::record(&p, frame, &b))?)?;
@@ -616,11 +674,13 @@ fn pack_infos(args: &PackOptions, frames: &[u32], presets: &Path, record: Option
             let mut rows = vec![];
             for k in frame..frame + n as usize {
                 let t = Instant::now();
-                let b = pack::build(&p, k, size, args.preset.as_deref(), presets, args.overrides.as_ref())?;
+                let b = pack::build(&p, k, size, args.preset.as_deref(), presets, overrides.as_ref())?;
                 let mut timings: Vec<(String, f64)> = vec![("build_ms".into(), t.elapsed().as_secs_f64() * 1000.0)];
                 let mut sc = b.scene;
                 pack::check_traversal(&sc, g.hwrt)?;
-                let prep = prepare(&g, &mut sc, &mut timings);
+                let mut prep = prepare(&g, &mut sc, &mut timings);
+                let mut params = prep.params;
+                pack::apply_world_env(p.world_env.as_deref(), &mut prep, &mut params);
                 let film = g.film_buffer(size.0, size.1, &gpu::KernelFilm::new(0))?;
                 drop(g.upload(&sc, &film, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, beiming_core_path::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, &mut timings)?);
                 timings.push(("frame_pack_ms".into(), t.elapsed().as_secs_f64() * 1000.0));
@@ -637,6 +697,7 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
     let film = args.film()?;
     let denoise_device = args.denoise_device()?;
     let shutter = args.shutter()?;
+    let overrides = merge_bounce_overrides(args.overrides, args.max_bounces, args.max_glossy_bounces)?;
     let frame = args.frame.unwrap_or(0) as usize;
     let t_total = Instant::now();
     // 清单没有钉住各个数据文件的摘要；每次重读，才能看到原目录里重新导出的包。
@@ -651,7 +712,7 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
         }
     };
     let t = Instant::now();
-    let b = pack::build(&p, frame, size, args.preset.as_deref(), presets, args.overrides.as_ref())?;
+    let b = pack::build(&p, frame, size, args.preset.as_deref(), presets, overrides.as_ref())?;
     let motion = pack::motion_step(&p, frame, size, &b)?;
     let timings = vec![("gpu_init_ms".into(), init_ms), ("pack_ms".into(), t.elapsed().as_secs_f64() * 1000.0)];
     let job = Job {
@@ -663,7 +724,7 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
         stats: args.stats,
         denoise: args.denoise,
         denoise_device,
-        overrides: args.overrides,
+        overrides,
         camera: None,
         preset: args.preset,
         time: None,
@@ -671,8 +732,9 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
         hdr: args.hdr,
         signals: args.signals,
         transparent: !p.world_visible,
-        // 场景包的世界恒是常量颜色：照 Cycles 关掉背景灯（见 Job::background_light）
-        background_light: false,
+        // 常量世界照 Cycles 关掉背景灯；带非全黑 `world.env` 环境贴图时开背景灯走既有 MIS 通道（见 Job::background_light）
+        background_light: p.world_env.as_ref().is_some_and(|e| e.brightest > 0.0),
+        world_env: p.world_env.clone(),
         cycles_film: Some(film),
         motion,
         lightgroups: if args.passes.is_some() { p.lightgroups() } else { vec![] },
@@ -876,8 +938,9 @@ struct Shutter<'a> {
 /// 不渲（`pack::check_traversal`；场景包的场景才会有这一项）：每个时刻的场景各查一遍，快门里才被移开的实例也拦得住。
 fn ready(g: &gpu::Gpu, sc: &mut scene::Scene, job: &Job, timings: &mut Vec<(String, f64)>) -> Result<(beiming_core_path::Prepared, gpu::Params)> {
     pack::check_traversal(sc, g.hwrt)?;
-    let prep = beiming_core_path::prepare_with_seed(g.hwrt, sc, timings, job.kernel_seed);
+    let mut prep = beiming_core_path::prepare_with_seed(g.hwrt, sc, timings, job.kernel_seed);
     let mut params = prep.params;
+    pack::apply_world_env(job.world_env.as_deref(), &mut prep, &mut params);
     if job.signals.is_some() {
         params.motion[1] = 1.0;
     }
@@ -1088,4 +1151,26 @@ fn flip_rows_preserves_pixels() {
         flip_rows(&mut pixels, 3);
         assert_eq!(pixels, original);
     }
+}
+
+#[test]
+fn merge_bounce_overrides_interop_and_validation() {
+    assert_eq!(merge_bounce_overrides(None, None, None).unwrap(), None);
+    let base = serde_json::json!({ "native": { "energyCompensation": 1, "maxBounces": 4, "maxDiffuseBounces": 3 } });
+    assert_eq!(merge_bounce_overrides(Some(base.clone()), None, None).unwrap(), Some(base.clone()));
+
+    // 显式弹射开关覆盖 --override 中同名字段并保留其他字段
+    let merged = merge_bounce_overrides(Some(base), Some(11), Some(9)).unwrap().unwrap();
+    assert_eq!(merged["native"]["energyCompensation"], 1);
+    assert_eq!(merged["native"]["maxDiffuseBounces"], 3);
+    assert_eq!(merged["native"]["maxBounces"], 11);
+    assert_eq!(merged["native"]["maxGlossyBounces"], 9);
+
+    // 仅传单个弹射开关时自动创建 native 对象
+    let single = merge_bounce_overrides(None, None, Some(9)).unwrap().unwrap();
+    assert_eq!(single, serde_json::json!({ "native": { "maxGlossyBounces": 9 } }));
+
+    // --override 非对象或 --override.native 非对象时报错
+    assert!(merge_bounce_overrides(Some(serde_json::json!(42)), Some(8), None).is_err());
+    assert!(merge_bounce_overrides(Some(serde_json::json!({ "native": [] })), None, Some(9)).is_err());
 }

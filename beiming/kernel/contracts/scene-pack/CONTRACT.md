@@ -67,6 +67,7 @@
 | 几何文件，`.glb` | 1 | 静态网格，见 5.3 |
 | 实例表，`.u32` | 1 | 见 3.4 |
 | 每帧状态表，`.f32` | 3 或 4 | 见 3.8 |
+| 等距环境贴图，`.f32` | 0 或 1 | 见 3.6 `world.env` |
 | 动态网格的文件 | 0 个或更多 | 见 3.9 |
 
 ### 3.2 场景包清单 `ScenePack`
@@ -255,9 +256,20 @@
 
 | 字段 | 类型 | 单位 | 必填 | 值域 | 说明 |
 |---|---|---|---|---|---|
-| `color` | 数组 | 辐亮度，和 Cycles 世界色乘强度之后的数同一个口径 | 是 | `[r, g, b]`，每个 ≥ 0 | 背景朝场景里发的光；场景线性，Rec.709 原色 |
-| `visibleToCamera` | 布尔 | 无 | 是 | | 相机能不能直接看见背景色 |
+| `color` | 数组 | 辐亮度，和 Cycles 世界色乘强度之后的数同一个口径 | 是 | `[r, g, b]`，每个 ≥ 0 | 背景朝场景里发的光；场景线性，Rec.709 原色。带 `env` 时作为兜底/平均色保留，渲染辐射度取 `env` |
+| `visibleToCamera` | 布尔 | 无 | 是 | | 相机能不能直接看见背景（常量 `color` 或环境贴图 `env`） |
 | `volume` | 对象 | 无 | 否 | 见 3.5「均质体积」 | 世界空间的均质背景体积介质 |
+| `env` | 对象 | 无 | 否 | 见下表 | 等距柱状环境贴图；存在时替代常量 `color` 作为环境辐射度并开启背景重要性采样 |
+
+`world.env`：
+
+| 字段 | 类型 | 单位 | 必填 | 值域 | 说明 |
+|---|---|---|---|---|---|
+| `file` | 字符串 | 无 | 是 | 包内相对路径，以 `.f32` 结尾（禁绝对路径、`..`、反斜杠、盘符与空段） | 等距柱状环境贴图二进制文件：小端 IEEE 754 32 位浮点，无文件头，行主序 `[高, 宽, 3]`（场景线性 Rec.709 RGB，全部像素有限且 ≥ 0），总字节数严格等于 `宽 × 高 × 3 × 4` |
+| `size` | 数组 | 像素 | 是 | `[宽, 高]`，两个 ≥ 1 的整数 | 环境贴图的分辨率 |
+| `strength` | 双精度 | 无 | 否 | 有限数，≥ 0（不写时为 `1`） | 环境辐射度全局乘系数；最终环境辐射度 = 像素 RGB × `strength` |
+
+等距柱状投影采用与场景包一致的 Y 向上右手坐标系：行号 `y ∈ [0, 高)` 从天顶（`+Y`）到天底（`−Y`），列号 `x ∈ [0, 宽)` 沿水平周向排布；像素中心 `(x + 0.5, y + 0.5)` 对应归一化坐标 `u = (x + 0.5) / 宽`、`v = (y + 0.5) / 高`、方位角 `φ = (u − 0.5) × 2π`、天顶角 `θ = v × π`，单位方向向量为 `d = (sin θ sin φ, cos θ, −sin θ cos φ)`（`u = 0.5, v = 0.5` 指向 `−Z`，`u = 0.75, v = 0.5` 指向 `+X`；逆映射 `u = atan2(d.x, −d.z) / (2π) + 0.5`、`v = acos(clamp(d.y, −1, 1)) / π`）。`world.env` 可与 `world.volume`、`world.visibleToCamera = false` 共存。
 
 ### 3.7 `camera`
 
@@ -408,14 +420,14 @@
 
 | 编号 | 条文 | 怎么查 | 反例文件 |
 |---|---|---|---|
-| SP1 | 场景包里必须只有求值后的数据：包目录里的文件必须正好是场景包清单和场景包清单引用到的文件，几何文件不得带蒙皮、动画和变形目标。 | `files` 的 `path` 作为集合必须等于 `pack.json` 加场景包清单里登记过的 `file` 字段指到的路径：3.3 的 `geometry.file`、3.4 的 `instances.file`、3.8 的 `frames` 里出现的每张表的 `file`。`ext` 里的键不算引用。`geometry` 的三个计数必须都是 0 | `SP1-script-in-pack.json` |
+| SP1 | 场景包里必须只有求值后的数据：包目录里的文件必须正好是场景包清单和场景包清单引用到的文件，几何文件不得带蒙皮、动画和变形目标。 | `files` 的 `path` 作为集合必须等于 `pack.json` 加场景包清单里登记过的 `file` 字段指到的路径：3.3 的 `geometry.file`、3.4 的 `instances.file`、3.6 的 `world.env.file`（出现时）、3.8 的 `frames` 里出现的每张表的 `file`。`ext` 里的键不算引用。`geometry` 的三个计数必须都是 0 | `SP1-script-in-pack.json` |
 | SP2 | `units` 必须正好是 `{ "meter": 1, "up": "Y", "hand": "right" }`，导出器不得换算功率。 | `pack.units` 的三个键逐个比；`exportLights` 每一项的 `packWatts` 必须等于 `sourceWatts`，没有容差 | `SP2-z-up.json` |
 | SP3 | 矩阵左上 3×3 的行列式不等于 0 的每一帧：实例表第四列是 1 的实例行列式必须为负，第四列是 0 的实例行列式必须为正；行列式等于 0 的那一帧不判。 | `tables.frameInstances` 每一项：照 5.4 算行列式，小于 0 时 `tables.instances[row]` 的第四个数必须是 1，大于 0 时必须是 0，等于 0 时这一项不判。`row` 不小于实例数的项归 SP18，第四个数不是 0 或 1 的行归 SP9，这两种在这一条里不判 | `SP3-mirror-not-flagged.json`、`SP3-flag-without-mirror.json` |
 | SP4 | 每帧状态必须只从表里读，同一个帧号读到的那一行必须逐位相同，与读的次序和次数无关。 | `reads` 里 `table` 和 `frame` 都相同的项，`digest` 必须逐位相同。`reads` 是测试工具自己读表文件得到的（3.11、5.8），所以这里判的是包：同一个帧号的那一行不论怎么读都是同一段字节。读入方照不照做这里不判，见第 6 节 | `SP4-row-drifts.json` |
 | SP5 | 导出器写出的场景包清单里，图案节点的 `node` 必须是 3.5 节点登记表里的词。 | 只看场景包清单：每个 `pattern[].node` 必须在登记表里。`loads` 至少有 1 项的核对记录不判这一条，归 SP17 | `SP5-unknown-node-dropped.json`、`SP5-unknown-node-empty-loads.json` |
 | SP6 | 包哈希必须只由包里各文件的路径和内容决定：同一个包读入再写出，包哈希必须逐位相同，锁文件里记的包哈希必须等于它。 | `roundTrip.after` 必须等于 `roundTrip.before`；`roundTrip.locked` 出现时必须等于 `roundTrip.before` | `SP6-hash-changes-on-rewrite.json` |
 | SP7 | 读入方对实例表第四列是 1 的实例必须把由顶点绕序算出的几何法线取反，对第四列是 0 的实例不得取反。 | `normalProbes` 每一项：`tables.instances[row]` 的第四个数是 1 时 `used` 和 `raw` 的点积必须小于 0，是 0 时必须大于 0。`row` 不小于实例数的项归 SP18，第四个数不是 0 或 1 的行归 SP9，这两种在这一条里不判 | `SP7-mirror-normal-not-flipped.json` |
-| SP8 | 每张表的 `shape` 必须和场景包清单对得上：实例表是 `[实例数, 4]` 并且 `names` 和 `class` 的项数都等于实例数，每帧状态表的第一维等于 `frames.count`，`instances` 表的第二维等于实例数，`lights` 表的第二维等于灯数，最后一维等于 `fields` 各列宽度之和；解出来的实例表的行数必须等于实例数。 | 照 3.4、3.8 逐张表比 `shape`；`files` 出现时，每张表文件的 `bytes` 必须等于它的 `shape` 各项之积乘以 4；`tables.instances` 出现时，它的项数必须等于实例数 | `SP8-light-table-too-short.json`、`SP8-class-too-short.json`、`SP8-observed-rows-short.json`、`SP8-observed-rows-extra.json` |
+| SP8 | 每张表的 `shape` 必须和场景包清单对得上：实例表是 `[实例数, 4]` 并且 `names` 和 `class` 的项数都等于实例数，每帧状态表的第一维等于 `frames.count`，`instances` 表的第二维等于实例数，`lights` 表的第二维等于灯数，最后一维等于 `fields` 各列宽度之和；解出来的实例表的行数必须等于实例数。 | 照 3.4、3.8 逐张表比 `shape`；`files` 出现时，每张表文件的 `bytes` 必须等于它的 `shape` 各项之积乘以 4，`world.env` 出现时其文件的 `bytes` 必须等于 `size[0] × size[1] × 3 × 4`；`tables.instances` 出现时，它的项数必须等于实例数 | `SP8-light-table-too-short.json`、`SP8-class-too-short.json`、`SP8-observed-rows-short.json`、`SP8-observed-rows-extra.json` |
 | SP9 | 实例表每一行的网格下标必须小于网格数，材质下标必须小于材质数，实体编号必须不小于 1，第四列必须是 0 或 1。 | `tables.instances` 每一行的四个数，依次和 `geometry.meshes` 的项数、`materials` 的项数、1、`{0, 1}` 比 | `SP9-material-index-out-of-range.json`、`SP9-flag-not-0-or-1.json` |
 | SP10 | 实例表里的实体编号和叶子实体的名字必须一一对应：编号相同的行实体名必须相同，编号不同的行实体名必须不同。 | 把 `tables.instances` 第 i 行的第三个数和 `instances.names[i]` 配成对，同一个编号只能配一个名字，同一个名字只能配一个编号；只配两个数组都有的下标，行数对不上归 SP8 | `SP10-two-ids-one-name.json` |
 | SP11 | 每个网格的 `attrs` 必须同时有 `position` 和 `cornerNormal`。 | `geometry.meshes` 每一项的 `attrs` 里这两个词都要出现 | `SP11-mesh-without-corner-normal.json` |
@@ -582,3 +594,4 @@
 | 2026-12-02 | 3.5 `closure` 枚举加 `glass`、`refraction`；参数登记表加 `ior`、`transmissionWeight`、`thinWall`、`specularTint`、`color`、`distribution`；`graph.outputs` 加 `ior`、`transmissionWeight`、`specularTint`、`color`；5.12 写明透射、薄壁与独立玻璃/折射闭包的夹取与求值口径；结构定义同步扩展。不变量、判定函数、格式标识没动，版本不升 | 补齐 Cycles Principled 透射/薄壁/IOR 与独立 Glass/Refraction BSDF；照契约写法约定第 6 节，加可选字段与新枚举值不算破坏，旧场景包读法不变 |
 | 2026-12-02 | 3.5 `closure` 枚举加 `subsurface_scattering`、`translucent`；参数登记表加 `subsurfaceWeight`、`subsurfaceRadius`、`subsurfaceScale`、`subsurfaceIor`、`subsurfaceAnisotropy`、`subsurfaceMethod`；`graph.outputs` 加对应 5 项次表面输出；5.12 写明次表面散射、薄壁透光与独立闭包的夹取与求值口径；结构定义同步扩展。不变量、判定函数、格式标识没动，版本不升 | 补齐 Cycles Principled 次表面散射（Random Walk / Random Walk Skin / Christensen-Burley / Thin-Wall）与独立 Subsurface Scattering / Translucent 闭包；加可选字段与新枚举值不算破坏，旧场景包读法不变 |
 | 2026-12-03 | 3.5 补齐 `emission` 与 `transparent` 参数登记，新增 `closure: "graph"` 闭包组合树；参数登记表加 `strength`；`graph.outputs` 加 `strength`、`surface` 并放开 `surface` 的 `emissionColor`、`emissionStrength`；5.12 补齐自发光、透明穿透、加法/混合闭包与透明底穿透背景的求值口径；结构定义与例子（`emission.json`、`transparent.json`、`closure-graph.json`）同步扩展。不变量、判定函数、格式标识没动，版本不升 | 补齐独立自发光与透明 BSDF、表面节点图自发光输出及 `add_closure`/`mix_closure` 任意闭包组合树；照契约写法约定第 6 节，新增可选字段与枚举值不算破坏，旧场景包读法不变 |
+| 2026-12-03 | 3.1、3.6 新增可选 `world.env` 等距柱状环境贴图（`file`、`size`、`strength` 及 Y 向上右手系投影口径）；SP1 `fileRefs` 与 SP8 字节数校验纳入 `world.env.file`；结构定义与例子（`world-env.json`、`check-world-env.json`）同步扩展。不变量数目与格式标识不变，版本不升 | 支持连线/程序化或 HDRI 世界光离线烘焙为等距柱状线性 `.f32` 环境贴图并复用背景重要性采样；照契约写法约定第 6 节，新增可选字段不算破坏，旧场景包与现有正反例完全兼容 |

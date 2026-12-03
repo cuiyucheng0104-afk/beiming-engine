@@ -143,8 +143,8 @@ export function renderSeed(bin, packDir, { frame: k, size: [w, h], spp, seed, ov
   return { dir, adapter: s.adapter ?? s.gpu ?? null, seconds };
 }
 
-/** 核心一个种子的一层（RGB 浮点）；color 在出层里是 RGBA */
-export function coreLayer(dir, name, n) {
+/** 核心一个种子的一层（RGB 浮点）；color 在出层里是 RGBA。当参考包要求 lightgroup:world 而核心未单独落盘时，按能量守恒用 color - emission - Σ(灯组分层) 派生 */
+export function coreLayer(dir, name, n, lampGroups = null) {
   if (name === 'color') {
     const rgba = readF32(path.join(dir, 'passes', 'color.f32')), rgb = new Float32Array(3 * n);
     if (rgba.length !== 4 * n) throw new Error(`color 层的大小不对：${rgba.length} 个数，要 ${4 * n}`);
@@ -152,7 +152,24 @@ export function coreLayer(dir, name, n) {
     return rgb;
   }
   const file = path.join(dir, 'passes', `${name.replace(':', '-')}.f32`);
-  if (!fs.existsSync(file)) throw new Error(`核心没有出 ${name} 这一层`);
+  if (!fs.existsSync(file)) {
+    if (name === 'lightgroup:world' && Array.isArray(lampGroups)) {
+      const world = coreLayer(dir, 'color', n);
+      const emFile = path.join(dir, 'passes', 'emission.f32');
+      if (fs.existsSync(emFile)) {
+        const em = readF32(emFile);
+        for (let i = 0; i < world.length; i++) world[i] -= em[i];
+      }
+      for (const lg of lampGroups) {
+        if (lg === 'lightgroup:world') continue;
+        const g = coreLayer(dir, lg, n);
+        for (let i = 0; i < world.length; i++) world[i] -= g[i];
+      }
+      for (let i = 0; i < world.length; i++) if (world[i] < 0) world[i] = 0;
+      return world;
+    }
+    throw new Error(`核心没有出 ${name} 这一层`);
+  }
   return readF32(file);
 }
 
@@ -262,9 +279,10 @@ export function judgeProfile(root, bin, g, profile, { seeds = SEEDS, args, welch
     log(`  ${profile} 种子 ${seed}`);
     return renderSeed(bin, packDir, { frame: g.frame, size: [w, h], spp: ref.samples, seed, override: MATCH(ref), args: args ?? coreArgs(ref), dir: path.join(WORK, 'runs', `${g.pack}-${g.frame}-${profile}`, `seed${String(seed).padStart(2, '0')}`) });
   });
+  const lampGroups = lightGroups(root, g.pack);
   try {
     const channels = names.map((name) => judgeChannel(name, w, h, {
-      cores: runs.map((r) => coreLayer(r.dir, name, n)), seeds: cyc.seeds.map((f) => cyc.load(f, name)), converged: cyc.load('converged.exr', name),
+      cores: runs.map((r) => coreLayer(r.dir, name, n, lampGroups)), seeds: cyc.seeds.map((f) => cyc.load(f, name)), converged: cyc.load('converged.exr', name),
       ref, packFloor: name === 'color', welch, exposure: name === 'color' ? null : exposure,
     }));
     const percentiles = lumaPercentiles(meanImage(runs.map((r) => coreLayer(r.dir, 'color', n))), cyc.load('converged.exr', 'color'));
@@ -304,8 +322,10 @@ export async function runLevel5({ root, only, negative = true, log = () => {} })
       log(`负对照：${g.pack} 每盏灯的功率乘 ${LIGHT_NEGATIVE}，${NEGATIVE_SEEDS.length} 个种子`);
       const scaled = scaledLightsPack(path.join(root, 'scene-packs', g.pack), LIGHT_NEGATIVE, path.join(WORK, 'negative-lights', g.pack));
       const base = rows.find((r) => r.pack === g.pack && r.frame === g.frame).profiles.production.channels;
+      const lampSet = new Set(lightGroups(root, g.pack));
       const lit = judgeProfile(root, bin, g, 'production', { seeds: NEGATIVE_SEEDS, welch: false, packDir: scaled, log }).channels
-        .filter((c) => c.name.startsWith('lightgroup:')).map((c) => ({ c, ...lightNegativeCaught(base.find((b) => b.name === c.name), c) }));
+        .filter((c) => c.name.startsWith('lightgroup:') && (lampSet.size === 0 || lampSet.has(c.name)))
+        .map((c) => ({ c, ...lightNegativeCaught(base.find((b) => b.name === c.name), c) }));
       negatives.push({ name: `每盏灯的功率乘 ${LIGHT_NEGATIVE}`, pack: g.pack, frame: g.frame, caught: lit.length > 0 && lit.every((x) => x.caught), channels: lit.map((x) => ({ ...brief(x.c), before: x.before, caught: x.caught })) });
     }
   }

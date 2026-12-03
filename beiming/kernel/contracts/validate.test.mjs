@@ -329,3 +329,55 @@ test('事件核对 EV4 拒绝指向非切点的 cut 算式', () => {
   assert.deepEqual(res.schemaErrors, []);
   assert.deepEqual(Object.keys(res.violations), ['EV4']);
 });
+
+test('场景包可选 world.env：正例与 SP1/SP8 文件引用/字节数通过，非法路径/尺寸/强度/长度被拒', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const packText = await readFile(new URL('./scene-pack/examples/world-env.json', import.meta.url), 'utf8');
+  const checkText = await readFile(new URL('./scene-pack/examples/check-world-env.json', import.meta.url), 'utf8');
+  // 正例：含 strength、省略 strength、与 world.volume 共存、核对记录 SP1+SP8 均通过
+  assert.deepEqual(loaded.validate(JSON.parse(packText)), { contract: 'scene-pack', schemaErrors: [], violations: {} });
+  assert.deepEqual(loaded.validate(JSON.parse(checkText)), { contract: 'scene-pack', schemaErrors: [], violations: {} });
+  for (const mutate of [
+    (p) => { delete p.world.env.strength; },
+    (p) => { p.world.env.strength = 0; },
+    (p) => { p.world.env.file = 'env/sky.f32'; p.world.visibleToCamera = true; },
+    (p) => { p.world.volume = { homogeneous: true, kind: 'scatter', color: [0.8, 0.85, 0.9], density: 0.1, anisotropy: 0.2 }; },
+  ]) {
+    const p = JSON.parse(packText);
+    mutate(p);
+    assert.deepEqual(loaded.validate(p), { contract: 'scene-pack', schemaErrors: [], violations: {} }, String(mutate));
+  }
+  // 反例（Schema）：路径穿越、绝对路径、反斜杠、盘符、空段、非 .f32 扩展名、尺寸非正整数、负/非有限/非数字强度、多余键、缺必填键
+  for (const mutate of [
+    (p) => { p.world.env.file = '../world_env.f32'; },
+    (p) => { p.world.env.file = '/abs/world_env.f32'; },
+    (p) => { p.world.env.file = 'sub\\world_env.f32'; },
+    (p) => { p.world.env.file = 'C:world_env.f32'; },
+    (p) => { p.world.env.file = 'a//world_env.f32'; },
+    (p) => { p.world.env.file = 'world_env.exr'; },
+    (p) => { p.world.env.file = ''; },
+    (p) => { p.world.env.size = [0, 1024]; },
+    (p) => { p.world.env.size = [2048, 0]; },
+    (p) => { p.world.env.size = [-4, 16]; },
+    (p) => { p.world.env.size = [2048.5, 1024]; },
+    (p) => { p.world.env.size = [2048]; },
+    (p) => { p.world.env.size = [2048, 1024, 3]; },
+    (p) => { p.world.env.strength = -0.1; },
+    (p) => { p.world.env.strength = '1.0'; },
+    (p) => { p.world.env.extra = 1; },
+    (p) => { delete p.world.env.file; },
+    (p) => { delete p.world.env.size; },
+  ]) {
+    const p = JSON.parse(packText);
+    mutate(p);
+    assert.notDeepEqual(loaded.validate(p).schemaErrors, [], String(mutate));
+  }
+  // 反例（SP8）：world_env.f32 字节数不等于 w * h * 3 * 4
+  const badBytes = JSON.parse(checkText);
+  badBytes.files.find((f) => f.path === 'world_env.f32').bytes -= 12;
+  assert.deepEqual(Object.keys(loaded.validate(badBytes).violations), ['SP8']);
+  // 反例（SP1）：包目录缺少 world_env.f32
+  const missingEnv = JSON.parse(checkText);
+  missingEnv.files = missingEnv.files.filter((f) => f.path !== 'world_env.f32');
+  assert.deepEqual(Object.keys(loaded.validate(missingEnv).violations), ['SP1']);
+});

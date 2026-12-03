@@ -15,6 +15,7 @@ use glam::{Mat4, Vec3, Vec3A};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// 结构不合契约（过不了结构定义，或违反了没有专用码的条文）。错误码表里没有场景包专用的通用码，借用这一个。
 pub const BAD_VALUE: &str = "contract.bad-value";
@@ -671,6 +672,26 @@ impl Table {
     }
 }
 
+/// 场景包可选等距柱状环境贴图声明（`world.env`）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldEnvSpec {
+    pub file: String,
+    pub width: u32,
+    pub height: u32,
+    pub strength: f64,
+}
+
+/// 校验并读入后的等距柱状环境贴图（线性 RGB f32 已乘 `strength`，扩展为 GPU 用的 RGBA f32）。
+#[derive(Clone, Debug)]
+pub struct WorldEnv {
+    pub spec: WorldEnvSpec,
+    pub texels: Vec<[f32; 4]>,
+    pub brightest: f32,
+}
+
+/// 等距环境贴图单边上限，防止恶意清单申请过大纹理。
+const ENV_MAX_DIM: u64 = 16384;
+
 /// 一个读进来、校验过的场景包。
 #[derive(Clone, Debug)]
 pub struct Pack {
@@ -692,6 +713,8 @@ pub struct Pack {
     pub world_color: [f64; 3],
     pub world_visible: bool,
     pub world_volume: Option<Volume>,
+    pub world_env_spec: Option<WorldEnvSpec>,
+    pub world_env: Option<Arc<WorldEnv>>,
     pub near: f64,
     pub far: f64,
     pub sensor_height: Option<f64>,
@@ -825,10 +848,11 @@ pub fn parse_manifest(v: &Value) -> R<Pack> {
 
     // world
     let w = object(&top["world"], "world")?;
-    only(w, "world", &["color", "visibleToCamera", "volume"])?;
+    only(w, "world", &["color", "visibleToCamera", "volume", "env"])?;
     let world_color = rgb(need(w, "world", "color")?, "world.color", false)?;
     let world_visible = boolean(need(w, "world", "visibleToCamera")?, "world.visibleToCamera")?;
     let world_volume = w.get("volume").map(|v| parse_volume(v, "world.volume")).transpose()?;
+    let world_env_spec = w.get("env").map(|v| parse_world_env(v, "world.env")).transpose()?;
 
     // camera
     let c = object(&top["camera"], "camera")?;
@@ -959,6 +983,8 @@ pub fn parse_manifest(v: &Value) -> R<Pack> {
         world_color,
         world_visible,
         world_volume,
+        world_env_spec,
+        world_env: None,
         near,
         far,
         sensor_height,
@@ -1084,6 +1110,32 @@ fn value_name(v: &Value, at: &str) -> R<String> {
         return Err(bad(at, format!("{s:?} 不是值名（小写字母开头的字母和数字）")));
     }
     Ok(s.to_string())
+}
+
+fn parse_world_env(v: &Value, at: &str) -> R<WorldEnvSpec> {
+    let o = object(v, at)?;
+    only(o, at, &["file", "size", "strength"])?;
+    let file = rel_path(need(o, at, "file")?, &join(at, "file"), ".f32")?;
+    let sz_at = join(at, "size");
+    let sz = array(need(o, at, "size")?, &sz_at)?;
+    if sz.len() != 2 {
+        return Err(bad(&sz_at, format!("必须正好 2 个正整数 [宽, 高]，现在有 {} 个", sz.len())));
+    }
+    let width = integer(&sz[0], &idx(&sz_at, 0), 1)?;
+    let height = integer(&sz[1], &idx(&sz_at, 1), 1)?;
+    if width > ENV_MAX_DIM || height > ENV_MAX_DIM {
+        return Err(fail(UNSUPPORTED, &sz_at, format!("环境贴图尺寸 {width}×{height} 超过单边上限 {ENV_MAX_DIM}")));
+    }
+    let bytes = width.checked_mul(height).and_then(|n| n.checked_mul(12)).ok_or_else(|| bad(&sz_at, "环境贴图字节数溢出"))?;
+    if bytes > FILE_MAX {
+        return Err(bad(&sz_at, format!("环境贴图按尺寸计 {bytes} 字节，超过单个文件上限 {FILE_MAX}")));
+    }
+    let strength = match o.get("strength") {
+        Some(x) => non_negative(x, &join(at, "strength"))?,
+        None => 1.0,
+    };
+    check_f32_finite(strength, &join(at, "strength"))?;
+    Ok(WorldEnvSpec { file, width: width as u32, height: height as u32, strength })
 }
 
 fn parse_volume(v: &Value, at: &str) -> R<Volume> {
@@ -1701,7 +1753,44 @@ pub fn load(dir: &Path) -> R<Pack> {
     let (geometry, zero) = read_glb(&glb, &p.meshes)?;
     p.geometry = geometry;
     p.zero_normals = zero;
+
+    // 等距柱状环境贴图（可选 world.env）
+    if let Some(spec) = p.world_env_spec.clone() {
+        p.world_env = Some(Arc::new(load_world_env(&root, &spec)?));
+    }
     Ok(p)
+}
+
+/// 读入并校验 `world.env` 等距柱状线性 RGB f32 文件（行主序 `[height, width, 3]`，无文件头），
+/// 逐像素校验有限非负并乘以 `strength`，构建 GPU 纹理所需的 RGBA f32 数组与最亮亮度。
+fn load_world_env(root: &Path, spec: &WorldEnvSpec) -> R<WorldEnv> {
+    let pixels = (spec.width as u64).checked_mul(spec.height as u64).ok_or_else(|| bad("world.env.size", "环境贴图像素数溢出"))?;
+    let want = pixels.checked_mul(12).ok_or_else(|| bad("world.env.size", "环境贴图字节数溢出"))?;
+    let raw = read_file(root, &spec.file, "world.env.file", Some(want))?;
+    let s = spec.strength as f32;
+    let mut texels = Vec::with_capacity(pixels as usize);
+    let mut brightest = 0.0f32;
+    for (pi, chunk) in raw.chunks_exact(12).enumerate() {
+        let mut rgb = [0.0f32; 3];
+        for c in 0..3 {
+            let b = &chunk[c * 4..c * 4 + 4];
+            let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            if !v.is_finite() || v < 0.0 {
+                return Err(bad("world.env.file", format!("{} 第 {pi} 像素分量 {c} 是 {v}，必须是有限非负 f32", spec.file)));
+            }
+            let scaled = v * s;
+            if !scaled.is_finite() {
+                return Err(fail(UNSUPPORTED, "world.env.strength", format!("{} 第 {pi} 像素分量 {c} 乘以强度 {s} 超出单精度有限范围", spec.file)));
+            }
+            rgb[c] = scaled;
+        }
+        let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        if lum > brightest {
+            brightest = lum;
+        }
+        texels.push([rgb[0], rgb[1], rgb[2], 1.0]);
+    }
+    Ok(WorldEnv { spec: spec.clone(), texels, brightest })
 }
 
 /// 每帧状态表的值域：矩阵的第 4、8、12 个数是 0、第 16 个是 1，fovY 在 (0, π)，focusDist、fstop 大于 0，watts 不小于 0；
@@ -2253,8 +2342,9 @@ pub fn world_at(p: &Pack, k: usize, size: (u32, u32)) -> Result<world::World> {
     w.set_environment(desc::Environment {
         sky: desc::Sky::Color { color: p.world_color.map(|x| x as f32), intensity: 1.0, sky_light_intensity: 1.0 },
         fog: None,
-        // 背景对相机不可见：相机直接看到黑色（透明度归输出通道）
-        background: (!p.world_visible).then_some([0.0; 3]),
+        // 背景对相机不可见：常量世界沿用既有语义；使用 world.env 时由 background_transparent 处理相机射线，
+        // 避免 F_BACKGROUND 截断光滑镜面（pdf == 0）对环境贴图的反射
+        background: (!p.world_visible && p.world_env_spec.is_none()).then_some([0.0; 3]),
         wetness: 0.0,
         rain: 0.0,
         cloud_cover: 0.0,
@@ -2456,6 +2546,30 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
     }
     sc.object_ext = ext;
     Ok(Built { scene: sc, placed })
+}
+
+/// 若场景包带 `world.env`，把已校验的等距柱状环境贴图与重要性采样 CDF 写入 `Prepared` 与 `Params`，
+/// 直接复用内核既有 `env_tex + env_cdf` MIS 通道（零着色器改动、零 FEAT 位）。
+pub fn apply_world_env(env: Option<&WorldEnv>, prep: &mut crate::Prepared, params: &mut crate::gpu::Params) {
+    let Some(env) = env else { return };
+    let map = crate::gpu::EnvMap {
+        width: env.spec.width,
+        height: env.spec.height,
+        texels: env.texels.clone(),
+    };
+    let cdf = crate::build_env_cdf(&map);
+    let baked = crate::SkyBaked {
+        env: map,
+        color: Vec3::ZERO,
+        has_env: true,
+        sun: None,
+    };
+    baked.write(params, prep.env_nee_floor);
+    if env.brightest <= 0.0 {
+        params.counts2[1] = 0;
+    }
+    prep.env = baked.env;
+    prep.env_cdf = cdf;
 }
 
 /// 渲染前查一次：软件求交（`hwrt` 为假）把实例摊平成世界空间的三角形，节点图的物体坐标拿不到实例的矩阵，会悄悄算成世界坐标，
@@ -5619,6 +5733,185 @@ mod tests {
         let (wv_rgb4, _) = run_world_vol(4, 32);
         assert!(wv_rgb4[1] > wv_rgb1[1] * 20.0, "透明面后世界散射体积在 maxTransparentBounces=1 须跳过散射：{wv_rgb1:?} vs {wv_rgb4:?}");
         assert!((wv_a1 - 0.8).abs() < 0.02, "透明面后彩色世界体积触顶时透明底 Alpha 应保留无衰减通道透射率（理论 0.8）：实测={wv_a1:.4}");
+    }
+
+    #[test]
+    fn world_env_manifest_and_file_validation() {
+        // 1. 清单正例（含 strength、省略 strength、与 world.volume 共存）
+        let mut v = manifest();
+        v["world"]["env"] = json!({ "file": "world_env.f32", "size": [16, 8], "strength": 1.5 });
+        let p = parse_manifest(&v).unwrap();
+        assert_eq!(p.world_env_spec, Some(WorldEnvSpec { file: "world_env.f32".into(), width: 16, height: 8, strength: 1.5 }));
+        v["world"]["env"] = json!({ "file": "env/sky.f32", "size": [4, 2] });
+        v["world"]["volume"] = json!({ "homogeneous": true, "kind": "absorption", "color": [0.5, 0.5, 0.5], "density": 0.2 });
+        let p2 = parse_manifest(&v).unwrap();
+        assert_eq!(p2.world_env_spec.as_ref().unwrap().strength, 1.0);
+        assert!(p2.world_volume.is_some());
+
+        // 2. 清单反例（路径穿越、绝对路径、反斜杠、非 .f32、非法尺寸、负强度、多余键、缺必填键）
+        for bad_path in ["../world_env.f32", "/abs/world_env.f32", "sub\\world_env.f32", "C:env.f32", "a//b.f32", "env.exr", ""] {
+            let e = err_of(|m| m["world"]["env"] = json!({ "file": bad_path, "size": [4, 2] }));
+            assert_eq!((e.code, e.at.as_str()), (BAD_VALUE, "world.env.file"), "{bad_path}");
+        }
+        for bad_size in [json!([0, 4]), json!([4, 0]), json!([-1, 4]), json!([4.5, 2]), json!([4]), json!([4, 2, 3])] {
+            let e = err_of(|m| m["world"]["env"] = json!({ "file": "world_env.f32", "size": bad_size }));
+            assert_eq!(e.code, BAD_VALUE, "{bad_size}");
+        }
+        assert_eq!(err_of(|m| m["world"]["env"] = json!({ "file": "world_env.f32", "size": [4, 2], "strength": -0.1 })).code, BAD_VALUE);
+        assert_eq!(err_of(|m| m["world"]["env"] = json!({ "file": "world_env.f32", "size": [4, 2], "strength": 1e300 })).code, UNSUPPORTED);
+        assert_eq!(err_of(|m| m["world"]["env"] = json!({ "file": "world_env.f32", "size": [4, 2], "extra": 1 })).code, UNKNOWN_KEY);
+        assert_eq!(err_of(|m| m["world"]["env"] = json!({ "size": [4, 2] })).code, BAD_VALUE);
+        assert_eq!(err_of(|m| m["world"]["env"] = json!({ "file": "world_env.f32" })).code, BAD_VALUE);
+
+        // 3. 二进制读取校验（正常、字节数不符、NaN、负像素、单精度溢出）
+        let dir = std::env::temp_dir().join(format!("beiming-world-env-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_f32 = |name: &str, vals: &[f32]| {
+            let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(dir.join(name), bytes).unwrap();
+        };
+        let spec = WorldEnvSpec { file: "ok.f32".into(), width: 2, height: 2, strength: 2.0 };
+        write_f32("ok.f32", &[0.1, 0.2, 0.3, 1.0, 0.5, 0.25, 0.0, 0.0, 0.0, 0.4, 0.6, 0.8]);
+        let env = load_world_env(&dir, &spec).unwrap();
+        assert_eq!(env.texels.len(), 4);
+        assert!((env.texels[0][0] - 0.2).abs() < 1e-6 && (env.texels[1][0] - 2.0).abs() < 1e-6 && env.texels[0][3] == 1.0);
+        assert!(env.brightest > 1.0);
+
+        write_f32("short.f32", &[0.1, 0.2, 0.3]);
+        assert_eq!(load_world_env(&dir, &WorldEnvSpec { file: "short.f32".into(), ..spec.clone() }).unwrap_err().code, BAD_VALUE);
+
+        write_f32("nan.f32", &[0.1, f32::NAN, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(load_world_env(&dir, &WorldEnvSpec { file: "nan.f32".into(), ..spec.clone() }).unwrap_err().code, BAD_VALUE);
+
+        write_f32("neg.f32", &[0.1, -0.01, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(load_world_env(&dir, &WorldEnvSpec { file: "neg.f32".into(), ..spec.clone() }).unwrap_err().code, BAD_VALUE);
+
+        write_f32("huge.f32", &[1e30, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(load_world_env(&dir, &WorldEnvSpec { file: "huge.f32".into(), width: 2, height: 2, strength: 1e20 }).unwrap_err().code, UNSUPPORTED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn world_env_gpu_orientation_visibility_and_volume_coexistence() {
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        // 构造方向性等距柱状贴图：按 Y-up 单位方向给五个方向区域涂不同线性色：
+        // -Z -> (2, 2, 0) 黄，+X -> (2, 0, 0) 红，-X -> (0, 2, 0) 绿，+Y -> (0, 0, 2) 蓝，-Y -> (0, 2, 2) 青，其余 (0.2, 0.2, 0.2)
+        let (ew, eh) = (64u32, 32u32);
+        let mut texels = Vec::with_capacity((ew * eh) as usize);
+        let mut brightest = 0.0f32;
+        for y in 0..eh {
+            let theta = (y as f32 + 0.5) / eh as f32 * std::f32::consts::PI;
+            for x in 0..ew {
+                let phi = ((x as f32 + 0.5) / ew as f32 - 0.5) * 2.0 * std::f32::consts::PI;
+                let d = Vec3::new(theta.sin() * phi.sin(), theta.cos(), -theta.sin() * phi.cos());
+                let rgb = if d.y > 0.7 {
+                    [0.0, 0.0, 2.0]
+                } else if d.y < -0.7 {
+                    [0.0, 2.0, 2.0]
+                } else if d.z < -0.7 {
+                    [2.0, 2.0, 0.0]
+                } else if d.x > 0.7 {
+                    [2.0, 0.0, 0.0]
+                } else if d.x < -0.7 {
+                    [0.0, 2.0, 0.0]
+                } else {
+                    [0.2, 0.2, 0.2]
+                };
+                brightest = brightest.max(0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]);
+                texels.push([rgb[0], rgb[1], rgb[2], 1.0]);
+            }
+        }
+        let env = WorldEnv { spec: WorldEnvSpec { file: "world_env.f32".into(), width: ew, height: eh, strength: 1.0 }, texels, brightest };
+        let presets = || Path::new(env!("CARGO_MANIFEST_DIR")).join("presets");
+        let render_dir = |target: Vec3, up: Vec3, visible: bool, with_mirror: bool, with_world_vol: bool| -> ([f32; 3], f32) {
+            let mut w = world::World::default();
+            // 可选一面朝 +Z 的完美镜面（roughness=0, metallic=1）放在 z=-2，相机在 (0,0,2) 看 -Z，镜面应把 +Z 反射或把环境反射回来
+            if with_mirror {
+                w.set_geometry(1, world::Geometry {
+                    positions: vec![-2.0, -2.0, -2.0, 2.0, -2.0, -2.0, 2.0, 2.0, -2.0, -2.0, 2.0, -2.0],
+                    normals: [0.0, 0.0, 1.0].repeat(4),
+                    uvs: vec![0.0; 8],
+                    indices: vec![0, 1, 2, 0, 2, 3],
+                    groups: vec![],
+                    colors: vec![],
+                }).unwrap();
+                w.set_material(1, desc::Material {
+                    name: "mirror".into(), color: [1.0, 1.0, 1.0], opacity: 1.0, metalness: 1.0, roughness: 0.0,
+                    emissive: [0.0; 3], emissive_intensity: 0.0, map: None, normal_map: None, normal_scale: None,
+                    roughness_map: None, metalness_map: None, ao_map: None, emissive_map: None, specular_intensity: None,
+                    clearcoat: None, clearcoat_roughness: None, transmission: None, transmission_map: None, ior: None,
+                    double_sided: true, alpha_test: None, transparent: false, shader: None, unlit: false, vertex_colors: false,
+                });
+                w.set_object(1, "mirror".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            } else {
+                // 空场景放一个在相机后面的极小三角形满足 build 非空几何
+                w.set_geometry(1, world::Geometry {
+                    positions: vec![0.0, 0.0, 50.0, 0.1, 0.0, 50.0, 0.0, 0.1, 50.0],
+                    normals: [0.0, 0.0, 1.0].repeat(3),
+                    uvs: vec![0.0; 6],
+                    indices: vec![0, 1, 2],
+                    groups: vec![],
+                    colors: vec![],
+                }).unwrap();
+                w.set_material(1, desc::Material {
+                    name: "m".into(), color: [0.5; 3], opacity: 1.0, metalness: 0.0, roughness: 1.0,
+                    emissive: [0.0; 3], emissive_intensity: 0.0, map: None, normal_map: None, normal_scale: None,
+                    roughness_map: None, metalness_map: None, ao_map: None, emissive_map: None, specular_intensity: None,
+                    clearcoat: None, clearcoat_roughness: None, transmission: None, transmission_map: None, ior: None,
+                    double_sided: true, alpha_test: None, transparent: false, shader: None, unlit: false, vertex_colors: false,
+                });
+                w.set_object(1, "back".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            }
+            let cam_pos = if with_mirror { Vec3::new(-4.0, 0.0, 0.0) } else { Vec3::ZERO };
+            let cam_m = Mat4::look_at_rh(cam_pos, target, up).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(2, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 10.0, near: 0.05, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(2, t, r, s).unwrap();
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: [0.0; 3], intensity: 1.0, sky_light_intensity: 1.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings { name: "env-test".into(), preset: "cinematic".into(), overrides: Some(json!({ "native": { "maxBounces": 4, "energyCompensation": 1 } })), width: 8, height: 8, time: 0.0, camera: Some(2) });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            if with_world_vol {
+                sc.cycles_volumes.push(scene::GpuCyclesVolume { sigma_t_g: [0.2, 0.2, 0.2, 0.0], sigma_s_f: [0.0; 4], emission_p: [0.0; 4] });
+                sc.world_volume = 0;
+            }
+            let mut prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let mut params = prep.params;
+            apply_world_env(Some(&env), &mut prep, &mut params);
+            params.integrator.background_transparent = (!visible) as u32;
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, params, 4, false, &mut vec![]).unwrap();
+            let mid = 4 * 8 + 4;
+            (f.color[mid], f.alpha[mid])
+        };
+        // 五向方位/仰角直视校验：-Z 黄、+X 红、-X 绿、+Y 蓝、-Y 青（64° 仰角避开极点 v=0 双线性折返）
+        let (c_nz, a_nz) = render_dir(Vec3::NEG_Z, Vec3::Y, true, false, false);
+        assert!((c_nz[0] - 2.0).abs() < 0.05 && (c_nz[1] - 2.0).abs() < 0.05 && c_nz[2] < 0.05 && (a_nz - 1.0).abs() < 1e-4, "-Z 应见黄：{c_nz:?} a={a_nz}");
+        let (c_px, _) = render_dir(Vec3::X, Vec3::Y, true, false, false);
+        assert!((c_px[0] - 2.0).abs() < 0.05 && c_px[1] < 0.05 && c_px[2] < 0.05, "+X 应见红：{c_px:?}");
+        let (c_nx, _) = render_dir(Vec3::NEG_X, Vec3::Y, true, false, false);
+        assert!(c_nx[0] < 0.05 && (c_nx[1] - 2.0).abs() < 0.05 && c_nx[2] < 0.05, "-X 应见绿：{c_nx:?}");
+        let (c_py, _) = render_dir(Vec3::new(0.0, 0.9, -0.436), Vec3::Y, true, false, false);
+        assert!(c_py[0] < 0.05 && c_py[1] < 0.05 && (c_py[2] - 2.0).abs() < 0.05, "+Y 应见蓝：{c_py:?}");
+        let (c_ny, _) = render_dir(Vec3::new(0.0, -0.9, -0.436), Vec3::Y, true, false, false);
+        assert!(c_ny[0] < 0.05 && (c_ny[1] - 2.0).abs() < 0.05 && (c_ny[2] - 2.0).abs() < 0.05, "-Y 应见青：{c_ny:?}");
+
+        // visibleToCamera=false：相机直视背景输出黑且 alpha=0
+        let (c_inv, a_inv) = render_dir(Vec3::NEG_Z, Vec3::Y, false, false, false);
+        assert_eq!(c_inv, [0.0, 0.0, 0.0], "不可见背景相机应输出黑");
+        assert_eq!(a_inv, 0.0, "不可见背景相机 alpha 应为 0");
+
+        // visibleToCamera=false 下完美镜面（roughness=0, pdf=0）仍应正常反射 +X 红环境！
+        // 相机在 (-2, 0, 0) 看向 (0, 0, -2)（入射方向 (+1, 0, -1)/√2），z=-2 镜面（法线 +Z）反射方向 (+1, 0, +1)/√2 -> 改看 (-0.2, 0, -2) 更偏向 +X：
+        // 相机在 (-2, 0, 0) 看 (0, 0, -2) 时 d_in=(0.707, 0, -0.707)，反射 d_out=(0.707, 0, +0.707)，d.x=0.707 > 0.7 -> 落入 +X 红色区！
+        let (c_mir, a_mir) = render_dir(Vec3::new(0.0, 0.0, -2.0), Vec3::Y, false, true, false);
+        assert!((c_mir[0] - 2.0).abs() < 0.1 && c_mir[1] < 0.1 && c_mir[2] < 0.1 && (a_mir - 1.0).abs() < 1e-4, "visibleToCamera=false 下完美镜面须正常反射 world.env：{c_mir:?} a={a_mir}");
+
+        // world.env 与 world.volume 共存不崩溃且有限
+        let (c_vol, _) = render_dir(Vec3::NEG_Z, Vec3::Y, true, false, true);
+        assert!(c_vol.iter().all(|x| x.is_finite() && *x >= 0.0), "world.env + world.volume 共存应有限非负：{c_vol:?}");
     }
 
     #[test]
