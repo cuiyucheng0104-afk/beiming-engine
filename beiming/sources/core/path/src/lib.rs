@@ -482,8 +482,10 @@ pub fn prepare_with_seed(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(S
     for f in &sc.tri_flags {
         groups[group_of(*f)] += 1;
     }
-    let mut tri_verts: Vec<[f32; 4]> = Vec::with_capacity(sc.tris.len() * 3);
-    let mut attrs = Vec::with_capacity(sc.attrs.len());
+    // 北冥：两份数组按最后的长度一次分配（逐个追加时倍增，中途新旧两份同时在、最后还多留近一倍的容量）。三角形属性是平铺的
+    // （遍历次序）在前、池在后；没有平铺的三角形时（场景包都是这样）直接接过池的那一份，不另拷
+    let mut tri_verts: Vec<[f32; 4]> = Vec::with_capacity((bvh.order.len() + sc.pool_tris.len()) * 3);
+    let mut attrs = if bvh.order.is_empty() { std::mem::take(&mut sc.pool_attrs) } else { Vec::with_capacity(bvh.order.len() + sc.pool_attrs.len()) };
     // 北冥：硬件求交的 BLAS 直接从这份顶点建（gpu.rs `BLAS_VERTEX_STRIDE`）：带非有限坐标的三角形在这里就换成原点上的三个顶点
     // （`scene::blas_tri`）。软件求交照旧，它的树自己跳过这样的三角形
     let corners = |t: [glam::Vec3A; 3]| {
@@ -501,13 +503,13 @@ pub fn prepare_with_seed(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(S
     let pool_first = tri_verts.len() / 3;
     // Deforming meshes come first (scene build): flagged dynamic, their previous vertices kept for motion vectors.
     let deforming = scene::deforming_pool(&sc.meshes);
-    for (k, (t, a)) in sc.pool_tris.iter().zip(&sc.pool_attrs).enumerate() {
+    for (k, t) in sc.pool_tris.iter().enumerate() {
         let [a0, b, c] = corners(*t);
         tri_verts.push([a0[0], a0[1], a0[2], f32::from_bits(if k < deforming { scene::TRI_DYNAMIC } else { 0 })]);
         tri_verts.push([b[0], b[1], b[2], 0.0]);
         tri_verts.push([c[0], c[1], c[2], 0.0]);
-        attrs.push(*a);
     }
+    attrs.extend_from_slice(&sc.pool_attrs);
     sc.gpu_instances = sc.instances.iter().map(|i| { let m = sc.meshes[i.mesh as usize]; i.gpu(pool_first as u32 + m.first, m.opaque) }).collect();
     let nodes = bvh.nodes;
     // Procedural geometry: its records after the model instances', its boxes / materials / data in `proc_data`.
@@ -587,7 +589,7 @@ pub fn prepare_with_seed(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(S
     // material that starts emitting in the live view (tables.rs `apply`): its emitter entries are made from them in
     // place. Materials that also cover pool or dynamic triangles cannot (`fixed_mats`).
     let mut mat_runs: std::collections::HashMap<u32, Vec<[u32; 3]>> = std::collections::HashMap::new();
-    let mut fixed_mats: std::collections::HashSet<u32> = sc.pool_attrs.iter().map(|a| a.uv[3].to_bits()).collect();
+    let mut fixed_mats: std::collections::HashSet<u32> = sc.attrs[pool_first..].iter().map(|a| a.uv[3].to_bits()).collect();
     for (k, a) in sc.attrs[..pool_first].iter().enumerate() {
         let (mat, obj) = (a.uv[3].to_bits(), a.x[1].to_bits());
         if tri_verts[k * 3][3].to_bits() & scene::TRI_DYNAMIC != 0 {
@@ -600,6 +602,8 @@ pub fn prepare_with_seed(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(S
             _ => runs.push([k as u32, k as u32 + 1, obj]),
         }
     }
+    // 北冥：池里的三角形已经拼进了 `tri_verts` 与 `sc.attrs`，原来那份不再用，放掉（大场景约 1 GB）
+    (sc.pool_tris, sc.pool_attrs, sc.pool_vcolors) = (Vec::new(), Vec::new(), Vec::new());
     let tri_order = bvh.order[..pool_first.min(bvh.order.len())].to_vec();
     // Many static emitters: a light tree samples them by importance at the shading point (`ltree`); each one's path
     // code with its triangle in the list (emit_mis). THREERT_LTREE=0: the CDF alone (A/B).

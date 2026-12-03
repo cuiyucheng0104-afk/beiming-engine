@@ -713,7 +713,7 @@ pub struct Scene {
     /// (`object_stride`).
     pub tinted: bool,
     /// Instanced static glTF meshes (model-space triangles, flags, attributes) and their placements. `prepare` appends
-    /// the pool after the flattened triangles (hardware RT) or flattens the instances (software traversal).
+    /// the pool after the flattened triangles (hardware RT) or flattens the instances (software traversal). 北冥：拼完就放掉。
     pub pool_tris: Vec<[Vec3A; 3]>,
     pub pool_attrs: Vec<GpuTriAttr>,
     pub meshes: Vec<InstMesh>,
@@ -2332,7 +2332,8 @@ fn append_arrays(g: &world::Geometry, world: Mat4, mat: u32, flags: u32, per_tri
     let mirrored = world.determinant() < 0.0;
     let p = |i: usize| world.transform_point3(Vec3::new(g.positions[i * 3], g.positions[i * 3 + 1], g.positions[i * 3 + 2]));
     let n = |i: usize| (nm * Vec3::new(g.normals[i * 3], g.normals[i * 3 + 1], g.normals[i * 3 + 2])).normalize_or_zero();
-    let uv = |i: usize| Vec2::new(g.uvs[i * 2], 1.0 - g.uvs[i * 2 + 1]);
+    // 北冥：没有贴图坐标的几何（`uvs` 空）当 (0, 0) 读：与存一份全 0 的逐位相同
+    let uv = |i: usize| if g.uvs.is_empty() { Vec2::new(0.0, 1.0) } else { Vec2::new(g.uvs[i * 2], 1.0 - g.uvs[i * 2 + 1]) };
     tris.reserve(g.indices.len() / 3);
     for (k, t) in g.indices.chunks_exact(3).enumerate() {
         let mat = match per_tri {
@@ -2416,7 +2417,7 @@ mod instance_tests {
     /// placement's swapped vertices, groups' skipped triangles skipped; white where the geometry has none.
     #[test]
     fn tri_colors_follow_the_triangles() {
-        let g = world::Geometry { positions: vec![0.0; 12], normals: vec![0.0; 12], uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3], groups: vec![], colors: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0] };
+        let g = world::Geometry { positions: vec![0.0; 12].into(), normals: vec![0.0; 12], uvs: vec![0.0; 8], indices: vec![0, 1, 2, 0, 2, 3].into(), groups: vec![], colors: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0] };
         let (r, gr, half, black) = (0xff0000ffu32, 0xff00ff00u32, 0xffbcbcbcu32, 0xff000000u32);
         assert_eq!(tri_colors(&g, false, None), vec![[r, gr, half], [r, half, black]]);
         assert_eq!(tri_colors(&g, true, None), vec![[r, half, gr], [r, black, half]]);
@@ -2430,10 +2431,10 @@ mod instance_tests {
     #[test]
     fn swapped_corners_match_a_mirrored_flattening() {
         let g = world::Geometry {
-            positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into(),
             normals: vec![0.0, 0.0, 1.0, 0.6, 0.0, 0.8, 0.0, 0.6, 0.8],
             uvs: vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
-            indices: vec![0, 1, 2],
+            indices: vec![0, 1, 2].into(),
             groups: vec![],
             colors: vec![],
         };
@@ -2573,7 +2574,7 @@ mod instance_tests {
     fn instanced_objects_share_one_mesh() {
         let mut w = World::default();
         w.set_material(1, serde_json::from_value(serde_json::json!({ "name": "m", "color": [1, 1, 1], "opacity": 1, "metalness": 0, "roughness": 1, "emissive": [0, 0, 0], "emissiveIntensity": 0, "doubleSided": false })).unwrap());
-        let g = world::Geometry { positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], normals: vec![0.0, 0.0, 1.0].repeat(3), uvs: vec![0.0; 6], indices: vec![0, 1, 2], groups: vec![], colors: vec![] };
+        let g = world::Geometry { positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into(), normals: vec![0.0, 0.0, 1.0].repeat(3), uvs: vec![0.0; 6], indices: vec![0, 1, 2].into(), groups: vec![], colors: vec![] };
         w.set_geometry(1, g).unwrap();
         w.set_object(2, "copies".into(), None, Kind::Instanced { geometry: 1, procedural: false, materials: vec![1], capacity: 4 }, true, false).unwrap();
         let cam = serde_json::from_value(serde_json::json!({ "fov": 50, "near": 0.1, "far": 100, "exposure": { "mode": "manual", "ev100": 0 } })).unwrap();

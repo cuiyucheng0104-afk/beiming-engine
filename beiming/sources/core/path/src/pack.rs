@@ -1883,8 +1883,9 @@ pub fn det3(m: &[f32]) -> f64 {
     m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5])
 }
 
-/// 一个访问器的数：只认 GLB 自带的二进制块，每一个读取都先查边界。
-fn accessor_values(a: &gltf::Accessor, blob: &[u8], at: &str, what: &str, comps: usize, float: bool) -> R<Vec<f64>> {
+/// 一个访问器的数：只认 GLB 自带的二进制块，每一个读取都先查边界。北冥：直接解成原生的类型（`f32` 或 `u32`），不经双精度中转
+/// （值不变：单精度与 32 位以内的无符号整数换成双精度再换回来本来就逐位相同）。
+fn accessor_values<T: Copy>(a: &gltf::Accessor, blob: &[u8], at: &str, what: &str, comps: usize, float: bool, get: fn(&[u8]) -> T) -> R<Vec<T>> {
     use gltf::accessor::{DataType, Dimensions};
     let dims_ok = matches!((comps, a.dimensions()), (3, Dimensions::Vec3) | (1, Dimensions::Scalar));
     let size = match (a.data_type(), float) {
@@ -1916,12 +1917,7 @@ fn accessor_values(a: &gltf::Accessor, blob: &[u8], at: &str, what: &str, comps:
         for c in 0..comps {
             let o = start + i * stride + c * size;
             let b = o.checked_add(size).and_then(|e| blob.get(o..e)).ok_or_else(|| bad(at, format!("{what} 的访问器越出了二进制块")))?;
-            out.push(match (size, float) {
-                (4, true) => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
-                (4, false) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
-                (2, _) => u16::from_le_bytes([b[0], b[1]]) as f64,
-                _ => b[0] as f64,
-            });
+            out.push(get(b));
         }
     }
     Ok(out)
@@ -1955,14 +1951,22 @@ pub fn read_glb(bytes: &[u8], meshes: &[Mesh]) -> R<(Vec<world::Geometry>, usize
         }
         let pos_a = pr.get(&gltf::Semantic::Positions).ok_or_else(|| bad(&mat, format!("网格 {} 没有 POSITION", m.name)))?;
         let nrm_a = pr.get(&gltf::Semantic::Normals).ok_or_else(|| bad(&mat, format!("网格 {} 没有 NORMAL", m.name)))?;
-        let pos = accessor_values(&pos_a, blob, &mat, "POSITION", 3, true)?;
-        let nrm = accessor_values(&nrm_a, blob, &mat, "NORMAL", 3, true)?;
+        let f32s = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let pos = accessor_values(&pos_a, blob, &mat, "POSITION", 3, true, f32s)?;
+        let nrm = accessor_values(&nrm_a, blob, &mat, "NORMAL", 3, true, f32s)?;
         let n = pos.len() / 3;
         if nrm.len() != pos.len() {
             return Err(bad(&mat, format!("网格 {} 的 NORMAL 有 {} 个、POSITION 有 {n} 个", m.name, nrm.len() / 3)));
         }
         let indices: Vec<u32> = match pr.indices() {
-            Some(ia) => accessor_values(&ia, blob, &mat, "下标", 1, false)?.into_iter().map(|x| x as u32).collect(),
+            Some(ia) => {
+                let get: fn(&[u8]) -> u32 = match ia.data_type() {
+                    gltf::accessor::DataType::U32 => |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    gltf::accessor::DataType::U16 => |b| u16::from_le_bytes([b[0], b[1]]) as u32,
+                    _ => |b| b[0] as u32,
+                };
+                accessor_values(&ia, blob, &mat, "下标", 1, false, get)?
+            }
             None => (0..n as u32).collect(),
         };
         if indices.len() % 3 != 0 {
@@ -1978,9 +1982,9 @@ pub fn read_glb(bytes: &[u8], meshes: &[Mesh]) -> R<(Vec<world::Geometry>, usize
         if tris != m.tris {
             return Err(bad(&join(&mat, "tris"), format!("清单写 {} 个三角形，几何文件里的网格 {} 是 {tris} 个", m.tris, m.name)));
         }
-        let normals: Vec<f32> = nrm.iter().map(|x| *x as f32).collect();
-        zero += indices.iter().filter(|&&k| normals[k as usize * 3..k as usize * 3 + 3] == [0.0; 3]).count();
-        out.push(world::Geometry { positions: pos.iter().map(|x| *x as f32).collect(), normals, uvs: vec![0.0; n * 2], indices, groups: vec![], colors: vec![] });
+        zero += indices.iter().filter(|&&k| nrm[k as usize * 3..k as usize * 3 + 3] == [0.0; 3]).count();
+        // 北冥：场景包没有贴图坐标，`uvs` 留空（不分配一份全 0）
+        out.push(world::Geometry { positions: pos.into(), normals: nrm, uvs: vec![], indices: indices.into(), groups: vec![], colors: vec![] });
     }
     Ok((out, zero))
 }
@@ -2187,7 +2191,8 @@ fn kernel_geometry(p: &Pack, k: usize) -> Vec<world::Geometry> {
         .iter()
         .enumerate()
         .map(|(gi, g)| {
-            let mut g = g.clone();
+            // 北冥：顶点与下标共享包里的那一份（`Arc`），只有法线每帧另算一份
+            let mut g = world::Geometry { positions: g.positions.clone(), normals: g.normals.clone(), uvs: g.uvs.clone(), indices: g.indices.clone(), groups: g.groups.clone(), colors: g.colors.clone() };
             if !CYCLES_NORMAL_PACKING {
                 return g;
             }
@@ -3005,7 +3010,7 @@ mod tests {
     fn geometry_is_read_and_checked() {
         let meshes = [Mesh { name: "ramp".into(), tris: 1 }];
         let (g, zero) = read_glb(&glb(2), &meshes).unwrap();
-        assert_eq!((g[0].indices.clone(), g[0].positions.len(), zero), (vec![0, 1, 2], 9, 1), "第二个角的法线长度是 0");
+        assert_eq!((g[0].indices.to_vec(), g[0].positions.len(), zero), (vec![0, 1, 2], 9, 1), "第二个角的法线长度是 0");
         assert_eq!(read_glb(&glb(7), &meshes).unwrap_err().code, BAD_VALUE, "下标越界");
         assert_eq!(read_glb(&glb(2), &[Mesh { name: "ramp".into(), tris: 2 }]).unwrap_err().at, "geometry.meshes[0].tris");
         let mut cut = glb(2);
@@ -3055,21 +3060,20 @@ mod tests {
         let mut p = pack(1, true);
         let n = 128usize;
         let at = |i: usize, j: usize| [i as f32 / n as f32 - 0.5, j as f32 / n as f32 - 0.5, 0.02 * ((i * 7 + j * 13) % 17) as f32 / 17.0];
-        let mut g = world::Geometry { positions: vec![], normals: vec![], uvs: vec![], indices: vec![], groups: vec![], colors: vec![] };
+        let (mut positions, mut normals, mut indices) = (vec![], vec![], vec![]);
         for i in 0..=n {
             for j in 0..=n {
-                g.positions.extend_from_slice(&at(i, j));
-                g.normals.extend_from_slice(&[0.0, 0.0, 1.0]);
-                g.uvs.extend_from_slice(&[0.0, 0.0]);
+                positions.extend_from_slice(&at(i, j));
+                normals.extend_from_slice(&[0.0, 0.0, 1.0]);
             }
         }
         let v = |i: usize, j: usize| (i * (n + 1) + j) as u32;
         for i in 0..n {
             for j in 0..n {
-                g.indices.extend_from_slice(&[v(i, j), v(i + 1, j), v(i + 1, j + 1), v(i, j), v(i + 1, j + 1), v(i, j + 1)]);
+                indices.extend_from_slice(&[v(i, j), v(i + 1, j), v(i + 1, j + 1), v(i, j), v(i + 1, j + 1), v(i, j + 1)]);
             }
         }
-        p.geometry[0] = g;
+        p.geometry[0] = world::Geometry { positions: positions.into(), normals, uvs: vec![], indices: indices.into(), groups: vec![], colors: vec![] };
         let render = |g: &crate::gpu::Gpu| {
             let mut sc = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
             let prep = crate::prepare(g, &mut sc, &mut vec![]);
@@ -3889,10 +3893,10 @@ mod tests {
         let quad = |size: f32| {
             let h = size * 0.5;
             world::Geometry {
-                positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+                positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0].into(),
                 normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
                 uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-                indices: vec![0, 1, 2, 0, 2, 3],
+                indices: vec![0, 1, 2, 0, 2, 3].into(),
                 groups: vec![],
                 colors: vec![],
             }
@@ -4030,10 +4034,10 @@ mod tests {
         let horiz_quad = |size: f32| {
             let h = size * 0.5;
             world::Geometry {
-                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h],
+                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h].into(),
                 normals: vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
                 uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-                indices: vec![0, 1, 2, 0, 2, 3],
+                indices: vec![0, 1, 2, 0, 2, 3].into(),
                 groups: vec![],
                 colors: vec![],
             }
@@ -4158,10 +4162,10 @@ mod tests {
         let nx = deg(60.0).sin();
         let nz = deg(60.0).cos();
         let tilted_quad = world::Geometry {
-            positions: vec![-4.0, -4.0, 0.0, 4.0, -4.0, 0.0, 4.0, 4.0, 0.0, -4.0, 4.0, 0.0],
+            positions: vec![-4.0, -4.0, 0.0, 4.0, -4.0, 0.0, 4.0, 4.0, 0.0, -4.0, 4.0, 0.0].into(),
             normals: vec![nx, 0.0, nz, nx, 0.0, nz, nx, 0.0, nz, nx, 0.0, nz],
             uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-            indices: vec![0, 1, 2, 0, 2, 3],
+            indices: vec![0, 1, 2, 0, 2, 3].into(),
             groups: vec![],
             colors: vec![],
         };
@@ -4261,10 +4265,10 @@ mod tests {
         let horiz_quad = |size: f32| {
             let h = size * 0.5;
             world::Geometry {
-                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h],
+                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h].into(),
                 normals: vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
                 uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-                indices: vec![0, 1, 2, 0, 2, 3],
+                indices: vec![0, 1, 2, 0, 2, 3].into(),
                 groups: vec![],
                 colors: vec![],
             }
@@ -4297,7 +4301,7 @@ mod tests {
                     }
                 }
             }
-            world::Geometry { positions, normals, uvs, indices, groups: vec![], colors: vec![] }
+            world::Geometry { positions: positions.into(), normals, uvs, indices: indices.into(), groups: vec![], colors: vec![] }
         };
         let make_mat = |name: &str, color: [f32; 3], roughness: f32, emissive: [f32; 3], emissive_intensity: f32| desc::Material {
             name: name.into(),
@@ -4412,10 +4416,10 @@ mod tests {
         let horiz_quad = |size: f32| {
             let h = size * 0.5;
             world::Geometry {
-                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h],
+                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h].into(),
                 normals: vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
                 uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-                indices: vec![0, 1, 2, 0, 2, 3],
+                indices: vec![0, 1, 2, 0, 2, 3].into(),
                 groups: vec![],
                 colors: vec![],
             }
@@ -4683,13 +4687,13 @@ mod tests {
                 uv.extend_from_slice(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
                 idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
-            world::Geometry { positions: pos, normals: nor, uvs: uv, indices: idx, groups: vec![], colors: vec![] }
+            world::Geometry { positions: pos.into(), normals: nor, uvs: uv, indices: idx.into(), groups: vec![], colors: vec![] }
         };
         let quad_geom = |h: f32| world::Geometry {
-            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0].into(),
             normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
             uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-            indices: vec![0, 1, 2, 0, 2, 3],
+            indices: vec![0, 1, 2, 0, 2, 3].into(),
             groups: vec![],
             colors: vec![],
         };
@@ -4918,13 +4922,13 @@ mod tests {
                 uv.extend_from_slice(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
                 idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
-            world::Geometry { positions: pos, normals: nor, uvs: uv, indices: idx, groups: vec![], colors: vec![] }
+            world::Geometry { positions: pos.into(), normals: nor, uvs: uv, indices: idx.into(), groups: vec![], colors: vec![] }
         };
         let quad_geom = |h: f32| world::Geometry {
-            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0].into(),
             normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
             uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-            indices: vec![0, 1, 2, 0, 2, 3],
+            indices: vec![0, 1, 2, 0, 2, 3].into(),
             groups: vec![],
             colors: vec![],
         };
@@ -5070,13 +5074,13 @@ mod tests {
                 uv.extend_from_slice(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
                 idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
-            world::Geometry { positions: pos, normals: nor, uvs: uv, indices: idx, groups: vec![], colors: vec![] }
+            world::Geometry { positions: pos.into(), normals: nor, uvs: uv, indices: idx.into(), groups: vec![], colors: vec![] }
         };
         let quad_geom = |h: f32| world::Geometry {
-            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0].into(),
             normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
             uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-            indices: vec![0, 1, 2, 0, 2, 3],
+            indices: vec![0, 1, 2, 0, 2, 3].into(),
             groups: vec![],
             colors: vec![],
         };
@@ -5563,10 +5567,10 @@ mod tests {
         let make_quad = |w: f32, h: f32| {
             let (hw, hh) = (w * 0.5, h * 0.5);
             world::Geometry {
-                positions: vec![-hw, -hh, 0.0, hw, -hh, 0.0, hw, hh, 0.0, -hw, hh, 0.0],
+                positions: vec![-hw, -hh, 0.0, hw, -hh, 0.0, hw, hh, 0.0, -hw, hh, 0.0].into(),
                 normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
                 uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-                indices: vec![0, 1, 2, 0, 2, 3],
+                indices: vec![0, 1, 2, 0, 2, 3].into(),
                 groups: vec![],
                 colors: vec![],
             }
@@ -5590,7 +5594,7 @@ mod tests {
                 }
                 idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
             }
-            world::Geometry { positions: pos, normals: nrm, uvs, indices: idx, groups: vec![], colors: vec![] }
+            world::Geometry { positions: pos.into(), normals: nrm, uvs, indices: idx.into(), groups: vec![], colors: vec![] }
         };
         let empty_mat = |name: &str, color: [f32; 3], metal: f32, rough: f32, em: [f32; 3], em_s: f32| desc::Material {
             name: name.into(), color, opacity: 1.0, metalness: metal, roughness: rough,
@@ -5957,10 +5961,10 @@ mod tests {
             // 可选一面朝 +Z 的完美镜面（roughness=0, metallic=1）放在 z=-2，相机在 (0,0,2) 看 -Z，镜面应把 +Z 反射或把环境反射回来
             if with_mirror {
                 w.set_geometry(1, world::Geometry {
-                    positions: vec![-2.0, -2.0, -2.0, 2.0, -2.0, -2.0, 2.0, 2.0, -2.0, -2.0, 2.0, -2.0],
+                    positions: vec![-2.0, -2.0, -2.0, 2.0, -2.0, -2.0, 2.0, 2.0, -2.0, -2.0, 2.0, -2.0].into(),
                     normals: [0.0, 0.0, 1.0].repeat(4),
                     uvs: vec![0.0; 8],
-                    indices: vec![0, 1, 2, 0, 2, 3],
+                    indices: vec![0, 1, 2, 0, 2, 3].into(),
                     groups: vec![],
                     colors: vec![],
                 }).unwrap();
@@ -5975,10 +5979,10 @@ mod tests {
             } else {
                 // 空场景放一个在相机后面的极小三角形满足 build 非空几何
                 w.set_geometry(1, world::Geometry {
-                    positions: vec![0.0, 0.0, 50.0, 0.1, 0.0, 50.0, 0.0, 0.1, 50.0],
+                    positions: vec![0.0, 0.0, 50.0, 0.1, 0.0, 50.0, 0.0, 0.1, 50.0].into(),
                     normals: [0.0, 0.0, 1.0].repeat(3),
                     uvs: vec![0.0; 6],
-                    indices: vec![0, 1, 2],
+                    indices: vec![0, 1, 2].into(),
                     groups: vec![],
                     colors: vec![],
                 }).unwrap();

@@ -1007,7 +1007,7 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
     if denoise && explicit_device && !has_oidn {
         return Err(anyhow!("--denoise-device 需要编进 OIDN（cargo 特性 oidn 或 oidn23）"));
     }
-    let (prep, params) = ready(g, &mut sc, job, &mut timings)?;
+    let (mut prep, params) = ready(g, &mut sc, job, &mut timings)?;
     let spp = job.spp.unwrap_or(preset.native.spp);
     // 运动模糊：第 i 段（共 steps 段）的时刻在窗口里的位置是 (i + 相位) ÷ steps，渲第 ⌊i·spp ÷ steps⌋ 到 ⌊(i + 1)·spp ÷ steps⌋ 个样本
     let steps = shutter.as_ref().map(|sh| sh.steps.unwrap_or(spp).clamp(1, spp.max(1)));
@@ -1025,7 +1025,12 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
             Ok(Some(gpu::ShutterStep { scene: sc, prep, params, samples }))
         }
     });
-    let frame = g.render_shutter(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, beiming_core_path::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, params, spp, job.passes.is_some(), &mut timings, next_step.as_mut().map(|f| f as &mut dyn FnMut() -> Result<Option<gpu::ShutterStep>>))?;
+    let up = g.upload(&sc, &g.film_buffer(sc.width, sc.height, &params.film)?, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, beiming_core_path::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, &mut timings)?;
+    // 北冥：离线出图：三角形已经在显卡上，处理器这边的副本（顶点、属性、平铺的三角形与软件求交的树）不再用，渲之前先放掉
+    let (flat_triangles, bvh_nodes) = (sc.tris.len(), prep.nodes.len());
+    (sc.tris, sc.tri_flags, sc.attrs, prep.tri_verts, prep.nodes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let frame = g.render_uploaded(&up, sc.width, sc.height, params, spp, job.passes.is_some(), &mut timings, next_step.as_mut().map(|f| f as &mut dyn FnMut() -> Result<Option<gpu::ShutterStep>>))?;
+    drop(up);
     let passes = match &job.passes {
         Some(dir) => Some(write_passes(dir, &frame, &params, job.motion.as_ref(), &job.lightgroups)?),
         None => None,
@@ -1119,8 +1124,8 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
         "scene": sc.name,
         "out": job.out,
         "width": w, "height": h, "spp": spp,
-        "triangles": sc.stats.get("triangles").map_or(sc.tris.len(), |t| *t as usize), "instances": sc.instances.len(),
-        "instanced_triangles": sc.stats.get("instanced_triangles").copied().unwrap_or(0.0) as u64, "flat_triangles": sc.tris.len(), "bvh_nodes": prep.nodes.len(), "emitters": prep.emitter_tris.len(), "lights": sc.lights.len(), "textures": sc.textures.len(),
+        "triangles": sc.stats.get("triangles").map_or(flat_triangles, |t| *t as usize), "instances": sc.instances.len(),
+        "instanced_triangles": sc.stats.get("instanced_triangles").copied().unwrap_or(0.0) as u64, "flat_triangles": flat_triangles, "bvh_nodes": bvh_nodes, "emitters": prep.emitter_tris.len(), "lights": sc.lights.len(), "textures": sc.textures.len(),
         "adapter": g.adapter_info.name, "backend": format!("{:?}", g.adapter_info.backend), "hwrt": g.hwrt,
         "ev100": ev100, "denoise": denoiser, "preset": preset.name,
         "samples_per_sec": (w * h) as f64 * spp as f64 / (trace_ms / 1000.0).max(1e-9),

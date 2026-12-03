@@ -2726,8 +2726,16 @@ impl Gpu {
     /// 步数等于样本数时每个样本一个时刻，期望相同。代价是每一步要重建并重传一次场景。
     #[allow(clippy::too_many_arguments)]
     pub fn render_shutter(&self, scene: &Scene, tri_verts: &[[f32; 4]], groups: [usize; GROUPS], nodes: &[u8], emitters: &[[f32; 4]], emitter_tris: &[crate::GpuEmitterTri], light_tree: &[[f32; 4]], env: &EnvMap, env_cdf: &[f32], energy: &[[f32; 4]], base: Params, spp: u32, aux: bool, timings: &mut Vec<(String, f64)>, shutter: Option<&mut dyn FnMut() -> Result<Option<ShutterStep>>>) -> Result<Frame> {
+        let up = self.upload(scene, &self.film_buffer(scene.width, scene.height, &base.film)?, tri_verts, groups, nodes, emitters, emitter_tris, light_tree, env, env_cdf, energy, timings)?;
+        self.render_uploaded(&up, scene.width, scene.height, base, spp, aux, timings, shutter)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// 北冥：`render_shutter` 在场景传上显卡（`upload`，输出缓冲 `film_buffer(w, h, &base.film)`）之后的那一段。离线出图的调用方
+    /// 在两步之间放掉处理器这边的三角形副本（main.rs `finish`）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_uploaded(&self, up: &Uploaded, w: u32, h: u32, base: Params, spp: u32, aux: bool, timings: &mut Vec<(String, f64)>, shutter: Option<&mut dyn FnMut() -> Result<Option<ShutterStep>>>) -> Result<Frame> {
         let d = &self.device;
-        let (w, h) = (scene.width, scene.height);
         // 北冥：掩码为 0 时每个样本取的是同一个点，画面不收敛而不报错，且 sample_clamp 保值舍入屏障依赖其非零，
         // 所以开渲前及快门每一步上传前均拦住。
         let check_sobol_mask = |p: &Params, who: &str| -> Result<()> {
@@ -2745,7 +2753,6 @@ impl Gpu {
                 _ => return Err(anyhow!("BEIMING_CORE_BATCH 要填 1 到 {MAX_BATCH} 的整数，收到 {value:?}")),
             },
         };
-        let up = self.upload(scene, &self.film_buffer(w, h, &base.film)?, tri_verts, groups, nodes, emitters, emitter_tris, light_tree, env, env_cdf, energy, timings)?;
         // 北冥：颜色与光路通道（请求了光路通道时）合在同一个管线里一趟出图，见 `FilmSwitches`
         let film = FilmSwitches::of(&base, aux);
         let pipeline = self.pipeline_of(&up.kernel, film, COLOR_ENTRY);
