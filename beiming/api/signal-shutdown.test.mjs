@@ -16,7 +16,7 @@ import { issueAccountToken } from './auth.mjs';
 import { sourcePool } from './pipeline.mjs';
 import { loadCardLibrary } from './runtime.mjs';
 import { startServer } from './server.mjs';
-import { checkUsageTargetSafety, killManagedProcessTrees, writeUsageReceipt } from './shutdown.mjs';
+import { checkUsageTargetSafety, FINALIZE_BUDGET_MS, killManagedProcessTrees, WATCHDOG_LAG_MS, writeUsageReceipt } from './shutdown.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, '../..');
@@ -1448,4 +1448,120 @@ test('18) installServerShutdown 硬截止退场绝不因慢速枚举（ps/PowerS
   assert.equal(rc.cost, undefined);
   assert.equal(rc.costGap, 'shutdown-timeout');
   assert.deepEqual(rc.partialCost, { gpuSeconds: 0.42, renderedFrames: 2 });
+});
+
+// 第 19、20 条共用：子进程装好收尾守卫后等看门狗回报就绪（握手一），收到 go 才在同一段同步代码里触发停机；
+// 汇总桩被收尾调用时先把调用参数同步写进分支文件（握手二：证明走的是哪条收尾），再按 hold 卡住主线程。
+// hold：'past-watchdog' 卡到「原看门狗时限之后再过 HOLD_MS」（按子进程自己的单调时钟算，与调度快慢无关）；'forever' 永不返回。
+const SHUTDOWN_LIMIT_MS = 200, HOLD_MS = 600;
+async function runFinalizeChild(t, dir, name, { trigger, hold, sleepers = false }) {
+  const receiptFile = join(dir, `${name}.receipt.json`), branchFile = join(dir, `${name}.branch.json`), pidFile = join(dir, `${name}.pids.json`);
+  const holdSrc = hold === 'forever'
+    ? 'for (;;) {}'
+    : `const until = armedBy + ${BigInt(SHUTDOWN_LIMIT_MS + WATCHDOG_LAG_MS + HOLD_MS) * 1_000_000n}n; while (process.hrtime.bigint() < until) {}`;
+  const script = `
+    import { spawn } from 'node:child_process';
+    import { writeFileSync } from 'node:fs';
+    import { installServerShutdown } from ${JSON.stringify(SHUTDOWN_URL)};
+    import { registerManagedPid } from ${JSON.stringify(GPU_URL)};
+    if (${sleepers}) {
+      const sleep = () => spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+      const managed = sleep(), loose = sleep();
+      managed.unref(); loose.unref();
+      registerManagedPid(managed.pid, { detached: true });
+      writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ managed: managed.pid, loose: loose.pid }));
+    }
+    let armedBy = null;
+    const usageSummary = (args) => {
+      writeFileSync(${JSON.stringify(branchFile)}, JSON.stringify(args));
+      ${holdSrc}
+      return args.complete
+        ? { complete: true, cost: { gpuSeconds: 0.5, renderedFrames: 4 }, costGap: null }
+        : { complete: false, cost: null, costGap: args.costGap, partialCost: { gpuSeconds: 0.75, renderedFrames: 5 } };
+    };
+    const close = ${trigger === 'close-done' ? 'async () => ({ complete: true })' : '() => new Promise(() => {})'};
+    const shutdown = installServerShutdown({ api: { close, usageSummary }, stopDeadlineMs: ${SHUTDOWN_LIMIT_MS}, receiptFile: ${JSON.stringify(receiptFile)} });
+    const ready = await shutdown.watchdogReady();
+    process.on('message', (m) => {
+      if (m?.type !== 'go') return;
+      process.emit('SIGTERM'); // 开始停机：看门狗按「截止 + ${WATCHDOG_LAG_MS}ms」上弦
+      armedBy = process.hrtime.bigint(); // 上弦时刻的上界
+      ${trigger === 'second-signal' ? "process.emit('SIGTERM'); // 无监督时二次停止信号：同一段同步代码里进入强退收尾并交接" : '// close 已完成：接下来的微任务里进入定稿收尾并交接，先于任何计时器'}
+    });
+    setInterval(() => {}, 60_000);
+    process.stdout.write(\`READY \${ready}\\n\`);
+    await new Promise(() => {});
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) { try { child.kill('SIGKILL'); } catch {} } });
+  let err = '';
+  child.stderr.on('data', (d) => { err += d; });
+  const ready = await new Promise((resolve, reject) => {
+    let out = '';
+    child.on('error', reject);
+    child.once('exit', (c, sg) => reject(new Error(`${name}: 提前退出 code=${c} sig=${sg} err=${err}`)));
+    child.stdout.on('data', (d) => { out += d; const m = /READY (\w+)/.exec(out); if (m) resolve(m[1]); });
+  });
+  assert.equal(ready, 'true', `${name}: 看门狗没有回报就绪，err=${err}`);
+  const pids = sleepers ? JSON.parse(readFileSync(pidFile, 'utf8')) : null;
+  if (pids) t.after(() => { for (const p of [pids.managed, pids.loose]) { try { process.kill(POSIX ? -p : p, 'SIGKILL'); } catch {} } });
+  const t0 = performance.now();
+  const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+  child.send({ type: 'go' });
+  const res = await exited;
+  return {
+    ...res, err, pids, elapsed: performance.now() - t0,
+    branch: existsSync(branchFile) ? JSON.parse(readFileSync(branchFile, 'utf8')) : null,
+    receipt: JSON.parse(readFileSync(receiptFile, 'utf8')),
+  };
+}
+
+test('19) 主线程进入收尾后与看门狗原子交接：同步收尾跨过原看门狗时限也写完回执并精确返回 143，收尾卡死仍在上限后被强杀（握手确认看门狗就绪与收尾分支）', { timeout: 60000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-api-finalize-handover-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const HELD_MS = SHUTDOWN_LIMIT_MS + WATCHDOG_LAG_MS + HOLD_MS;
+  const expectClean = (r, name) => {
+    assert.equal(r.signal, null, `${name}: 收尾中的主线程被看门狗 SIGKILL 抢杀 err=${r.err}`);
+    assert.equal(r.code, 143, `${name}: 收尾中的主线程被看门狗以退出码 ${r.code} 抢杀 err=${r.err}`);
+    assert.ok(r.elapsed >= HELD_MS, `${name}: 主线程应卡过原看门狗时限后自行退出，实测 ${r.elapsed.toFixed(1)}ms`);
+  };
+
+  await t.test('强退收尾（二次停止信号同步触发 forceExitWithGap）：同步汇总卡过原看门狗时限，写完缺口回执再以 143 退出', async () => {
+    const r = await runFinalizeChild(t, dir, 'force', { trigger: 'second-signal', hold: 'past-watchdog' });
+    assert.deepEqual(r.branch, { complete: false, costGap: 'interrupted-force-exit' }, '应由强退收尾调用汇总');
+    expectClean(r, 'force');
+    assert.equal(r.receipt.final, true);
+    assert.equal(r.receipt.cost, undefined);
+    assert.equal(r.receipt.costGap, 'interrupted-force-exit');
+    assert.deepEqual(r.receipt.partialCost, { gpuSeconds: 0.75, renderedFrames: 5 });
+  });
+
+  await t.test('定稿收尾（close 已完成，微任务里进入 finalizeClose）：同步汇总卡过原看门狗时限，写完完整回执再以 143 退出', async () => {
+    const r = await runFinalizeChild(t, dir, 'close', { trigger: 'close-done', hold: 'past-watchdog' });
+    assert.deepEqual(r.branch, { complete: true, costGap: null }, '应由定稿收尾调用汇总');
+    expectClean(r, 'close');
+    assert.equal(r.receipt.final, true);
+    assert.equal(r.receipt.costGap, undefined);
+    assert.deepEqual(r.receipt.cost, { gpuSeconds: 0.5, renderedFrames: 4 });
+  });
+
+  await t.test('收尾卡死：强退收尾里的同步汇总永不返回，看门狗不早于收尾上限动手、动手后宿主退出，绝不挂住', async () => {
+    const r = await runFinalizeChild(t, dir, 'stuck', { trigger: 'second-signal', hold: 'forever' });
+    assert.deepEqual(r.branch, { complete: false, costGap: 'interrupted-force-exit' }, '应已在强退收尾里交接');
+    if (POSIX) assert.equal(r.signal, 'SIGKILL', JSON.stringify({ code: r.code, signal: r.signal, err: r.err }));
+    else assert.equal(r.code, 1, JSON.stringify({ code: r.code, signal: r.signal, err: r.err }));
+    assert.ok(r.elapsed >= FINALIZE_BUDGET_MS, `看门狗应给收尾留满上限 ${FINALIZE_BUDGET_MS}ms，实测 ${r.elapsed.toFixed(1)}ms 就动手`);
+    assert.ok(r.elapsed < FINALIZE_BUDGET_MS + 5000, `收尾卡死须在上限后被强杀，实测 ${r.elapsed.toFixed(1)}ms`);
+    assert.equal(r.receipt.final, false, `卡死时回执停在未定稿占位：${JSON.stringify(r.receipt)}`);
+  });
+});
+
+// Windows 上看门狗只等一次 250ms 的 taskkill /T 清理整棵树（既有做法，另案改），这里只在 POSIX 上核对
+test('20) 收尾卡死被看门狗强杀时清理进程树：已登记的独立进程组子进程与未登记子进程都不留', { skip: !POSIX ? '需要 POSIX 进程组；Windows 上的树清理另案处理' : false, timeout: 60000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'beiming-api-watchdog-tree-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = await runFinalizeChild(t, dir, 'tree', { trigger: 'second-signal', hold: 'forever', sleepers: true });
+  assert.equal(r.signal, 'SIGKILL', JSON.stringify({ code: r.code, signal: r.signal, err: r.err }));
+  assert.equal(await waitPidsExit([r.pids.managed], 3000), true, `已登记子进程必须被清理 (${r.pids.managed})`);
+  assert.equal(await waitPidsExit([r.pids.loose], 3000), true, `未登记子进程必须被清理 (${r.pids.loose})`);
 });
