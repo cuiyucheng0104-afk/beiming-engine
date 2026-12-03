@@ -54,7 +54,8 @@ export function redactLocalPaths(value) {
 // 治理说明里的空格、标点和换行都可能属于路径，命中后整段隐去（同时识别反斜杠与正斜杠 UNC，保留 https:// 与斜杠分数）。
 const GOVERNANCE_PATH_RE = /^\s*[\\/]|file:\/\/|~[\\/]|\\\\|(?<![a-z\d+.-]:)\/\/(?=[^\s/])|(?<![a-z\d])[a-z]:[\\/]|(?<![a-z\d_./-])\/(?=[^\s/])/iu;
 export function redactGovernanceText(value) {
-  const withoutFractions = value.replace(/(\d)[ \t]+\/(?=\d+(?:\s|[.,;!?，。；、）)]|$))/gu, '$1 ');
+  const normalized = value.normalize('NFKC').replace(/\p{Cf}/gu, '');
+  const withoutFractions = normalized.replace(/(\d)[ \t]+\/(?=\d+(?:\s|[.,;!?，。；、）)]|$))/gu, '$1 ');
   return GOVERNANCE_PATH_RE.test(withoutFractions) ? '<路径已隐去>' : value;
 }
 

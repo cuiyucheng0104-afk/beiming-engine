@@ -1986,5 +1986,123 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   assert.equal(gitUndefRes.ok, false);
   assert.equal(gitUndefRes.exitCode, 1);
   assert.equal(gitUndefRes.error.code, 'nightly.governance-git-failed');
+
+  // 8. R2 回归：同日已有完整夜跑红灯时，--probe-only 绝不覆盖总态与同机哈希统计；成片墙明确标「仅探针」；全角路径 NFKC 脱敏与孤立代理码元拦截
+  const { buildFilmWall } = await import(pathToFileURL(path.join(REPO, 'beiming/bench/wall.mjs')).href);
+  const redFullNightly = {
+    ok: false,
+    date: '2026-12-07',
+    recordedAt: '2026-12-07T02:00:00Z',
+    reportPath: 'out/nightly-rebuild/report.json',
+    coverage: { mode: 'full', totalWorks: 3, coveredWorks: ['beiming-10s', 'chendu', 'du'], nextDayWorks: [], passedWorks: 2, splitHalfActive: false, policyMode: 'alternate-half-nightly' },
+    hashStatus: 'fail',
+    toleranceStatus: 'not-applicable',
+    wallMs: 5000,
+    budgetMaxWallSec: 7200,
+    budgetUtilizationRatio: 0.000694,
+    withinBudget: true,
+    deadlineTriggered: false,
+  };
+  for (const standalone of [false, true]) {
+    const redBoardDir = path.join(dir, `red-full-${standalone ? 'standalone' : 'merge'}`);
+    fs.mkdirSync(redBoardDir, { recursive: true });
+    const baseRedBoard = buildBoard({
+      asOf: '2026-12-07',
+      rebuild: { exact: { passed: 3, total: 4 }, nightlyLegacy: { passed: 2, total: 3 } },
+      nightlyRebuild: redFullNightly,
+    });
+    const toSave = standalone ? { ...baseRedBoard, standaloneNightlyBoard: true } : baseRedBoard;
+    fs.writeFileSync(path.join(redBoardDir, 'board.json'), `${JSON.stringify(toSave, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(path.join(redBoardDir, 'history.json'), `${JSON.stringify(baseRedBoard.history, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(path.join(redBoardDir, 'index.html'), renderBoardHtml(toSave), 'utf8');
+
+    const probeOverRed = await runNightlyRebuild({
+      outDir: path.join(dir, `out-probe-over-red-${standalone ? 'standalone' : 'merge'}`),
+      boardOutDir: redBoardDir,
+      frames: 3,
+      size: [16, 9],
+      date: '2026-12-07',
+      includePublished: false,
+      governanceInput: { commits: [{ sha: 'g1', subject: 'feat ok' }] },
+      renderLocked: makeSyntheticRenderer(),
+    });
+    assert.equal(probeOverRed.ok, true, JSON.stringify(probeOverRed.error));
+    assert.equal(probeOverRed.boardPublish.preservedPublishedNightly, true);
+    const afterBoard = JSON.parse(fs.readFileSync(path.join(redBoardDir, 'board.json'), 'utf8'));
+    assert.equal(afterBoard.fourIndicators.controllability.nightlyRebuild.ok, false, '仅探针运行绝不得把同日完整夜跑红灯改绿');
+    assert.equal(afterBoard.fourIndicators.controllability.nightlyRebuild.coverage.mode, 'full');
+    assert.equal(afterBoard.fourIndicators.controllability.rebuild.exact.passed, 3);
+    assert.equal(afterBoard.fourIndicators.controllability.rebuild.exact.total, 4);
+    assert.equal(afterBoard.fourIndicators.controllability.governance.alignmentCommits.totalCount, 1);
+    const wallAfter = buildFilmWall({ date: '2026-12-07', films: [], scoreboard: afterBoard });
+    assert.match(wallAfter.fourIndicators.controllability.display, /红灯/);
+  }
+
+  // 成片墙展示纯探针绿灯时明确标注「仅探针」
+  const probeBoardObj = buildBoard({ asOf: '2026-12-07', nightlyRebuild: probeGovRes.boardControllability.nightlyRebuild });
+  const probeWall = buildFilmWall({ date: '2026-12-07', films: [], scoreboard: probeBoardObj });
+  assert.match(probeWall.fourIndicators.controllability.display, /夜间重建 通过（仅探针）/);
+
+  // 全角路径 ／tmp／job 经 NFKC 脱敏后完整报告可被 board.mjs 正常导入；含孤立代理码元的预制快照退出 2
+  const fullWidthOut = path.join(dir, 'nightly-fullwidth-path');
+  const fullWidthRes = await runNightlyRebuild({
+    outDir: fullWidthOut,
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-07',
+    includePublished: false,
+    governanceInput: {
+      entries: [{ id: 'chg-fw', date: '2026-12-07', contract: 'source', kind: 'optional', summary: '读取 ／tmp／job 失败' }],
+    },
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(fullWidthRes.ok, true, JSON.stringify(fullWidthRes.error));
+  assert.equal(fullWidthRes.governance.breakingChanges.entries[0].summary, '<路径已隐去>');
+  const rFwImport = spawnSync(
+    process.execPath,
+    [boardCli, 'build', '--as-of', '2026-12-07', '--out-dir', path.join(dir, 'board-from-fw'), '--nightly-report', path.join(fullWidthOut, 'report.json')],
+    { encoding: 'utf8', timeout: 30_000 },
+  );
+  assert.equal(rFwImport.status, 0, `全角路径脱敏后报告应能导入看板：${rFwImport.stderr}`);
+
+  const badSurrogateSnap = structuredClone(validSnap);
+  badSurrogateSnap.breakingChanges.entries = [{ id: 'bad', date: '2026-12-07', contract: 'source', kind: 'optional', summary: 'bad\uD800text' }];
+  const surrogateRes = await runNightlyRebuild({
+    outDir: sentinelOut,
+    date: '2026-12-07',
+    governance: badSurrogateSnap,
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(surrogateRes.exitCode, 2);
+  assert.equal(surrogateRes.error.code, 'usage.invalid-governance-input');
+
+  // appendControllabilityRow 锁内软链防跟随
+  const { appendControllabilityRow, buildControllabilityRow } = await import(pathToFileURL(path.join(REPO, 'beiming/verify/controllability.mjs')).href);
+  const symJsonlTarget = path.join(dir, 'jsonl-victim.txt');
+  fs.writeFileSync(symJsonlTarget, 'keep-jsonl\n', 'utf8');
+  const symJsonl = path.join(dir, 'sym-controllability.jsonl');
+  fs.symlinkSync(symJsonlTarget, symJsonl);
+  const fakeRow = buildControllabilityRow({
+    filmId: 'probe',
+    recordedAt: '2026-12-07T00:00:00Z',
+    rebuild: {
+      format: 'rebuild-regression/0.1',
+      filmId: 'probe',
+      pass: true,
+      reason: 'ok',
+      tier: 'hash-same-machine',
+      gate: { psnrMinDb: 50, maxDiffFrac: 0.001, diffLevel: 5 / 255 },
+      rev: 0,
+      lockCheck: 'full',
+      totalFrames: 1,
+      identicalFrames: 1,
+      failedFrames: [],
+      mismatchedDeliverables: [],
+      worstPsnrDb: Infinity,
+      worstFracGt5: 0,
+    },
+  });
+  await assert.rejects(() => appendControllabilityRow(symJsonl, fakeRow), (e) => e?.code === 'usage.invalid-out' || e?.code === 'ELOOP');
+  assert.equal(fs.readFileSync(symJsonlTarget, 'utf8'), 'keep-jsonl\n');
   assert.equal(fs.readFileSync(sentinelFile, 'utf8'), '{"sentinel":true}\n');
 });

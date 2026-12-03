@@ -728,7 +728,28 @@ function normalizeGovernanceSnapshot(raw) {
   };
 }
 
-function assertPublicGovernanceSnapshot(snapshot, inspectRawJsonLeaks) {
+function assertPublicGovernanceSnapshot(snapshot, { date, boardMod, hasLocalPath, inspectRawJsonLeaks }) {
+  const walk = (val) => {
+    if (typeof val === 'string') {
+      if (!val.isWellFormed() || hasLocalPath(val)) {
+        throw Object.assign(new Error('治理快照含有非公开本机路径或非法字符，已拒绝写入报告'), {
+          code: 'usage.invalid-governance-input',
+          exitCode: 2,
+        });
+      }
+      return;
+    }
+    if (val === null || typeof val !== 'object') return;
+    if (Array.isArray(val)) {
+      for (const item of val) walk(item);
+      return;
+    }
+    for (const [k, v] of Object.entries(val)) {
+      walk(k);
+      walk(v);
+    }
+  };
+  walk(snapshot);
   const { overflow, leaks } = inspectRawJsonLeaks(JSON.stringify(snapshot));
   if (overflow) {
     throw Object.assign(new Error('治理快照含有超长词元，无法完成公开内容扫描'), {
@@ -741,6 +762,14 @@ function assertPublicGovernanceSnapshot(snapshot, inspectRawJsonLeaks) {
       new Error(`治理快照含有非公开内容（${leaks.slice(0, 4).map((l) => l.code).join('、')}），已拒绝写入报告`),
       { code: 'usage.invalid-governance-input', exitCode: 2 },
     );
+  }
+  try {
+    boardMod.buildBoard({ asOf: date, governance: toBoardGovernanceInput(snapshot) });
+  } catch (e) {
+    throw Object.assign(new Error(`治理快照未通过看板公开校验：${redactGovernanceText(e?.message ?? '格式无效')}`), {
+      code: 'usage.invalid-governance-input',
+      exitCode: 2,
+    });
   }
 }
 
@@ -820,6 +849,8 @@ function resolveNightlyGovernance({
   boardHistory,
   repoRoot,
   readGitCommits,
+  boardMod,
+  hasLocalPath,
   inspectRawJsonLeaks,
 }) {
   if (collectGovernance !== undefined && typeof collectGovernance !== 'boolean') {
@@ -839,6 +870,8 @@ function resolveNightlyGovernance({
     return undefined;
   }
 
+  const publicCheckCtx = { date, boardMod, hasLocalPath, inspectRawJsonLeaks };
+
   if (governance !== undefined) {
     let safe;
     try {
@@ -852,7 +885,7 @@ function resolveNightlyGovernance({
         exitCode: 2,
       });
     }
-    assertPublicGovernanceSnapshot(safe, inspectRawJsonLeaks);
+    assertPublicGovernanceSnapshot(safe, publicCheckCtx);
     return safe;
   }
 
@@ -931,7 +964,7 @@ function resolveNightlyGovernance({
         exitCode: 1,
       });
     }
-    assertPublicGovernanceSnapshot(snapshot, inspectRawJsonLeaks);
+    assertPublicGovernanceSnapshot(snapshot, publicCheckCtx);
     return snapshot;
   }
 
@@ -945,7 +978,7 @@ function resolveNightlyGovernance({
       exitCode: 2,
     });
   }
-  assertPublicGovernanceSnapshot(snapshot, inspectRawJsonLeaks);
+  assertPublicGovernanceSnapshot(snapshot, publicCheckCtx);
   return snapshot;
 }
 
@@ -1153,8 +1186,8 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
       ? readBoardHistoryForGovernance(dir, date, boardMod, { filterFuture: false })
       : undefined;
 
+    let existingBoard = null;
     if (existing.includes('board.json')) {
-      let existingBoard;
       try {
         existingBoard = JSON.parse(fs.readFileSync(path.join(dir, 'board.json'), 'utf8'));
       } catch {
@@ -1174,7 +1207,8 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
             { code: 'nightly.board-overwrite-refused' },
           );
         }
-        // 同日已有看板：无损原地合并 fourIndicators.controllability，完整保留 packParity / 考题 / 卡 / history.json
+        // 同日已有看板：无损原地合并 fourIndicators.controllability，完整保留 packParity / 考题 / 卡 / history.json；
+        // 若同日已有已发布作品完整夜跑结果，仅探针运行绝不得覆盖原有总态或同机哈希统计
         const validated = boardMod.buildBoard({
           asOf: date,
           ...(boardControllability.rebuild ? { rebuild: boardControllability.rebuild } : {}),
@@ -1184,17 +1218,30 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
         const mergedBoard = structuredClone(existingBoard);
         const curControl = mergedBoard.fourIndicators?.controllability ?? {};
         const curRebuild = curControl.rebuild ?? {};
+        const curNightly = curControl.nightlyRebuild;
+        const incomingIsProbeOnly = boardControllability.nightlyRebuild?.coverage?.mode === 'probe-only';
+        const preservePublishedNightly = incomingIsProbeOnly
+          && isPlainObj(curNightly)
+          && curNightly.coverage?.mode !== 'probe-only';
+        if (preservePublishedNightly && boardControllability.nightlyRebuild?.ok === false && curNightly.ok === true) {
+          throw Object.assign(
+            new Error('同日看板已存在通过的完整夜跑结果，仅探针红灯不能覆盖或忽略'),
+            { code: 'nightly.board-overwrite-refused' },
+          );
+        }
         const nextRebuild = validated.fourIndicators.controllability.rebuild;
         mergedBoard.fourIndicators = {
           ...mergedBoard.fourIndicators,
           controllability: {
             ...curControl,
-            rebuild: {
-              exact: nextRebuild.exact.status === 'not-run' ? (curRebuild.exact ?? nextRebuild.exact) : nextRebuild.exact,
-              tolerance: nextRebuild.tolerance.status === 'not-run' ? (curRebuild.tolerance ?? nextRebuild.tolerance) : nextRebuild.tolerance,
-              nightlyLegacy: nextRebuild.nightlyLegacy.status === 'not-run' ? (curRebuild.nightlyLegacy ?? nextRebuild.nightlyLegacy) : nextRebuild.nightlyLegacy,
-            },
-            nightlyRebuild: validated.fourIndicators.controllability.nightlyRebuild,
+            rebuild: preservePublishedNightly
+              ? curRebuild
+              : {
+                  exact: nextRebuild.exact.status === 'not-run' ? (curRebuild.exact ?? nextRebuild.exact) : nextRebuild.exact,
+                  tolerance: nextRebuild.tolerance.status === 'not-run' ? (curRebuild.tolerance ?? nextRebuild.tolerance) : nextRebuild.tolerance,
+                  nightlyLegacy: nextRebuild.nightlyLegacy.status === 'not-run' ? (curRebuild.nightlyLegacy ?? nextRebuild.nightlyLegacy) : nextRebuild.nightlyLegacy,
+                },
+            nightlyRebuild: preservePublishedNightly ? curNightly : validated.fourIndicators.controllability.nightlyRebuild,
             ...(validated.fourIndicators.controllability.governance !== undefined
               ? { governance: validated.fourIndicators.controllability.governance }
               : {}),
@@ -1209,17 +1256,48 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
         return {
           ok: true,
           mode: 'in-place-merge',
+          ...(preservePublishedNightly ? { preservedPublishedNightly: true } : {}),
           boardFiles: mergeNames.map((n) => sanitizePublicPath(path.join(dir, n), REPO)),
         };
       }
     }
 
+    const curStandaloneControl = existingBoard?.asOf === date ? existingBoard.fourIndicators?.controllability : null;
+    const curStandaloneNightly = curStandaloneControl?.nightlyRebuild;
+    const incomingIsProbeOnly = boardControllability.nightlyRebuild?.coverage?.mode === 'probe-only';
+    const preserveStandalonePublished = incomingIsProbeOnly
+      && isPlainObj(curStandaloneNightly)
+      && curStandaloneNightly.coverage?.mode !== 'probe-only';
+    if (preserveStandalonePublished && boardControllability.nightlyRebuild?.ok === false && curStandaloneNightly.ok === true) {
+      throw Object.assign(
+        new Error('同日独立夜跑看板已存在通过的完整夜跑结果，仅探针红灯不能覆盖或忽略'),
+        { code: 'nightly.board-overwrite-refused' },
+      );
+    }
+    const tallyToInput = (t) => (isPlainObj(t) && t.status !== 'not-run' && Number.isSafeInteger(t.passed) && Number.isSafeInteger(t.total)
+      ? { passed: t.passed, total: t.total }
+      : undefined);
+    const preservedRebuild = preserveStandalonePublished && isPlainObj(curStandaloneControl?.rebuild)
+      ? Object.fromEntries(
+          ['exact', 'tolerance', 'nightlyLegacy']
+            .map((k) => [k, tallyToInput(curStandaloneControl.rebuild[k])])
+            .filter(([, v]) => v !== undefined),
+        )
+      : null;
+    const effectiveRebuild = preserveStandalonePublished
+      ? (preservedRebuild && Object.keys(preservedRebuild).length > 0 ? preservedRebuild : undefined)
+      : boardControllability.rebuild;
+    const effectiveNightly = preserveStandalonePublished ? curStandaloneNightly : boardControllability.nightlyRebuild;
+    const effectiveGovernance = boardControllability.governance !== undefined
+      ? boardControllability.governance
+      : (preserveStandalonePublished && curStandaloneControl?.governance !== undefined ? curStandaloneControl.governance : undefined);
+
     const board = boardMod.buildBoard({
       asOf: date,
       ...(validatedHistory ? { history: validatedHistory } : {}),
-      ...(boardControllability.rebuild ? { rebuild: boardControllability.rebuild } : {}),
-      nightlyRebuild: boardControllability.nightlyRebuild,
-      ...(boardControllability.governance !== undefined ? { governance: boardControllability.governance } : {}),
+      ...(effectiveRebuild ? { rebuild: effectiveRebuild } : {}),
+      nightlyRebuild: effectiveNightly,
+      ...(effectiveGovernance !== undefined ? { governance: effectiveGovernance } : {}),
     });
     const standaloneBoard = { ...board, standaloneNightlyBoard: true };
     publishFilesAtomic(dir, allNames, {
@@ -1230,6 +1308,7 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
     return {
       ok: true,
       mode: 'standalone',
+      ...(preserveStandalonePublished ? { preservedPublishedNightly: true } : {}),
       boardFiles: allNames.map((n) => sanitizePublicPath(path.join(dir, n), REPO)),
     };
   });
@@ -1271,6 +1350,7 @@ export async function runNightlyRebuild(options = {}) {
     : 'out/nightly-rebuild/report.json';
 
   const {
+    hasLocalPath,
     inspectRawJsonLeaks,
     listRegularTargets,
     publishFilesAtomic,
@@ -1417,11 +1497,12 @@ export async function runNightlyRebuild(options = {}) {
       }
     }
     assertSafeOutTargets([...outReportNames, 'controllability.jsonl']);
-    let boardHistory = [];
-    if (options.boardOutDir) {
-      const boardMod = await loadRepoModule('beiming', 'bench', 'board.mjs');
-      boardHistory = readBoardHistoryForGovernance(options.boardOutDir, date, boardMod);
-    }
+    const boardMod = options.boardOutDir || governanceRequested
+      ? await loadRepoModule('beiming', 'bench', 'board.mjs')
+      : null;
+    const boardHistory = options.boardOutDir
+      ? readBoardHistoryForGovernance(options.boardOutDir, date, boardMod)
+      : [];
     prevTiming = readPreviousNightlyTiming({
       prevReportFile: options.prevReportFile ?? null,
       prevReport: options.prevReport ?? null,
@@ -1437,6 +1518,8 @@ export async function runNightlyRebuild(options = {}) {
       boardHistory,
       repoRoot: options.repoRoot ?? REPO,
       readGitCommits: options.readGitCommits,
+      boardMod,
+      hasLocalPath,
       inspectRawJsonLeaks,
     });
   } catch (e) {
@@ -1950,6 +2033,9 @@ export async function runNightlyRebuild(options = {}) {
           boardControllability,
         });
       } catch (e) {
+        if (e?.exitCode === 2) {
+          return failReport(2, e.code ?? 'usage.invalid-board-out', redactLocalPaths(`写入看板目录失败：${e.message}`));
+        }
         finalPass = false;
         boardPublishError = {
           code: e.code ?? 'nightly.board-publish-failed',
