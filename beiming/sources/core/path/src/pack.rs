@@ -3131,6 +3131,29 @@ mod tests {
         assert!(plain == render(&poisoned), "紧凑的内核读了省掉的格子");
     }
 
+    /// 软件求交（THREERT_HWRT=0）的设备不开光追特性，上传与出图不能用只有开了它才许的缓冲用途（如 BLAS_INPUT）。开设备之前就要
+    /// 设好环境变量，所以在子进程里只跑这一条（要显卡，没有就跳过）
+    #[test]
+    fn software_traversal_renders_without_ray_tracing_features() {
+        const NAME: &str = "pack::tests::software_traversal_renders_without_ray_tracing_features";
+        if std::env::var("THREERT_HWRT").as_deref() != Ok("0") {
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args([NAME, "--exact"]).env("THREERT_HWRT", "0").output().unwrap();
+            let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && stdout.contains("1 passed"), "软件求交没跑通：\n{stdout}\n{stderr}");
+            return;
+        }
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        assert!(!g.hwrt, "THREERT_HWRT=0 开的是软件求交的设备");
+        let p = pack(1, true);
+        let mut sc = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+        let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, false, &mut vec![]).unwrap();
+        assert!(f.color.iter().flatten().any(|x| *x > 0.0), "画面不是全黑");
+    }
+
     /// 节点图端到端（要显卡，没有就跳过）：一张算出常数的图渲出来，与把那几个常数直接写进材质参数的包逐字节相同；
     /// 拿掉图、参数不动就不同（图确实改了材质）。图里的数都取二进制下精确的，两边的浮点结果相同。
     /// 没有节点图的包编出的内核不带节点图的代码；清单里的 graph 读得出来，带了图而又带图案节点的材质读入时就不收。

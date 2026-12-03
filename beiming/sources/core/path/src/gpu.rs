@@ -2107,8 +2107,9 @@ impl Gpu {
         storage_fits("加速结构节点", nodes.len() as u64, limit)?;
         let st = wgpu::BufferUsages::STORAGE;
         let edit = st | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-        // 北冥：硬件求交的 BLAS 直接从这块建（`BLAS_VERTEX_STRIDE`），不另存一份顶点
-        let b_verts = buf("verts", bytemuck::cast_slice(tri_verts), edit | wgpu::BufferUsages::BLAS_INPUT);
+        // 北冥：硬件求交的 BLAS 直接从这块建（`BLAS_VERTEX_STRIDE`），不另存一份顶点；软件求交的设备没开光追特性，不能带这个用途
+        let blas_input = if self.hwrt { wgpu::BufferUsages::BLAS_INPUT } else { wgpu::BufferUsages::empty() };
+        let b_verts = buf("verts", bytemuck::cast_slice(tri_verts), edit | blas_input);
         let dynamic_first: usize = groups[..4].iter().sum();
         // The dynamic tail (groups 4..8; the instanced pool follows it, its deforming meshes first: theirs too).
         let dynamic_end: usize = groups.iter().sum::<usize>() + crate::scene::deforming_pool(&scene.meshes);
