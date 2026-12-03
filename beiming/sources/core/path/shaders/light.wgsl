@@ -989,24 +989,28 @@ fn shadow_ray(t: ShadowTri, P: vec3<f32>, N: vec3<f32>, Ng: vec3<f32>, L: vec3<f
     return r;
 }
 
-// 北冥：N2a 光滑薄壁玻璃阴影透传（仅在 n2_closures 变体且 P.n2.has_thin_shadow != 0 时调用）。
-// 实体玻璃返回 0（不透明阻挡）；光滑薄壁玻璃按 bsdf_thin_glass_fresnel 彩色衰减后继续步进，受 transparent_max_bounce（默认 8）封顶。
+// 北冥：Cycles 透明与光滑薄壁玻璃阴影透传（仅在 n2_closures 变体且 has_cycles_shadow() 时调用）。
+// 实体玻璃返回 0（不透明阻挡）；透明闭包、闭包组合图精简阴影与光滑薄壁玻璃按 RGB 权重衰减后继续步进，受剩余透明弹射预算封顶。
 // 调用前可已设 trace_self（跳过出发三角形）；返回前统一清回 TRACE_SELF_NONE。
+@if(n2_closures) fn has_cycles_shadow() -> bool {
+    return (P.n2.has_thin_shadow | P.n2.has_transparent_shadow) != 0u;
+}
+
 @if(n2_closures) fn tr3_cycles(v: vec3<f32>) -> vec3<f32> {
-    if (has(F_TRANSMISSION) || has(F_SUBSURFACE) || has(F_VOL_HOMO)) { return v; }
+    if (has(F_TRANSMISSION) || has(F_SUBSURFACE) || has(F_VOL_HOMO) || has(F_CLOSURE_GRAPH)) { return v; }
     return tr3(v);
 }
 
 // mode: 0u = 解析灯（shadow_ray_vis，保留 ThreeRT 旧玻璃染色衰减与 castShadow=false 穿透）
 //       1u = 天空光（shadow_ray_sky，额外保留 ThreeRT 旧玻璃奇数层阻挡）
-//       2u = 发光三角形（对标 emitter_tr，ThreeRT 旧玻璃 / TRI_NO_SHADOW 不透明阻挡，仅 N2a 光滑薄壁透传）
+//       2u = 发光三角形（对标 emitter_tr，ThreeRT 旧玻璃 / TRI_NO_SHADOW 不透明阻挡，仅 Cycles 透明与薄壁透传）
 @if(n2_closures) fn shadow_tr_cycles(o_in: vec3<f32>, d: vec3<f32>, tmax_in: f32, shadows: bool, mode: u32, rd: u32) -> vec3<f32> {
     state.legacy.shadow_hole = false;
     if (!shadows) {
         trace_self = TRACE_SELF_NONE;
         return vec3<f32>(1.0);
     }
-    let max_tr = select(P.integrator.transparent_max_bounce, 8u, P.integrator.transparent_max_bounce == 0u);
+    let max_tr = select(0u, P.integrator.transparent_max_bounce - state.transparent_bounce, P.integrator.transparent_max_bounce > state.transparent_bounce);
     var att = vec3<f32>(1.0);
     var glass_odd = false;
     var glass_steps = 0u;
@@ -1059,7 +1063,7 @@ fn shadow_ray(t: ShadowTri, P: vec3<f32>, N: vec3<f32>, Ng: vec3<f32>, L: vec3<f
             continue;
         }
         var hit_ng = vec3<f32>(0.0);
-        let tr = shader_eval_thin_shadow(h, o, d, &hit_ng);
+        let tr = shader_eval_shadow_cycles(h, o, d, &hit_ng);
         if (!any(tr > vec3<f32>(0.0)) || tr_steps >= max_tr) {
             trace_self = TRACE_SELF_NONE;
             return vec3<f32>(0.0);
@@ -1092,7 +1096,7 @@ fn shadow_ray(t: ShadowTri, P: vec3<f32>, N: vec3<f32>, Ng: vec3<f32>, L: vec3<f
 // 阴影射线的可见性（light_vis），跳过自己的图元时把它记进 trace_self、测完清掉
 fn shadow_ray_vis(t: ShadowTri, r: ShadowRay, shadows: bool, rd: u32) -> vec3<f32> {
     if (r.skip_self) { trace_self = vec2<u32>(t.prim, t.inst); }
-    @if(n2_closures) if (P.n2.has_thin_shadow != 0u) {
+    @if(n2_closures) if (has_cycles_shadow()) {
         return shadow_tr_cycles(r.P, r.D, r.tmax, shadows, 0u, rd);
     }
     let vis = light_vis(shadows, r.P, r.D, r.tmax, rd);
@@ -1103,7 +1107,7 @@ fn shadow_ray_vis(t: ShadowTri, r: ShadowRay, shadows: bool, rd: u32) -> vec3<f3
 // 阴影射线朝环境的可见性（sky_tr），跳过自己的图元同上
 fn shadow_ray_sky(t: ShadowTri, r: ShadowRay, rd: u32) -> vec3<f32> {
     if (r.skip_self) { trace_self = vec2<u32>(t.prim, t.inst); }
-    @if(n2_closures) if (P.n2.has_thin_shadow != 0u) {
+    @if(n2_closures) if (has_cycles_shadow()) {
         return shadow_tr_cycles(r.P, r.D, INF, true, 1u, rd);
     }
     let vis = sky_tr(r.P, r.D, rd);
@@ -1111,7 +1115,7 @@ fn shadow_ray_sky(t: ShadowTri, r: ShadowRay, rd: u32) -> vec3<f32> {
     return vis;
 }
 
-// 北冥：均质体积分段 RGB Beer-Lambert 阴影透传（合并纯体积边界栈更新 + 光滑薄壁玻璃阴影透传 + 远距世界体积清理）。
+// 北冥：均质体积分段 RGB Beer-Lambert 阴影透传（合并纯体积边界栈更新 + 透明/薄壁阴影透传 + 远距世界体积清理）。
 // 仅在 n2_vol_homo 变体编入，非均质体积变体零改动。
 @if(n2_vol_homo) {
     fn shadow_tr_cycles_vol(
@@ -1128,7 +1132,7 @@ fn shadow_ray_sky(t: ShadowTri, r: ShadowRay, rd: u32) -> vec3<f32> {
             trace_self = TRACE_SELF_NONE;
             return vec3<f32>(1.0);
         }
-        let max_tr = select(P.integrator.transparent_max_bounce, 8u, P.integrator.transparent_max_bounce == 0u);
+        let max_tr = select(0u, P.integrator.transparent_max_bounce - state.transparent_bounce, P.integrator.transparent_max_bounce > state.transparent_bounce);
         var att = vec3<f32>(1.0);
         var glass_odd = false;
         var glass_steps = 0u;
@@ -1224,15 +1228,18 @@ fn shadow_ray_sky(t: ShadowTri, r: ShadowRay, rd: u32) -> vec3<f32> {
                 if (left < INF) { left = max(left - (h.t + 1e-4), 0.0); }
                 continue;
             }
-            @if(n2_closures) if (P.n2.has_thin_shadow != 0u) {
+            @if(n2_closures) if (has_cycles_shadow()) {
                 var hit_ng = vec3<f32>(0.0);
-                let tr = shader_eval_thin_shadow(h, o, d, &hit_ng);
+                let tr = shader_eval_shadow_cycles(h, o, d, &hit_ng);
                 if (any(tr > vec3<f32>(0.0)) && tr_steps < max_tr) {
                     tr_steps += 1u;
                     att *= tr;
                     if (all(att <= vec3<f32>(0.0))) {
                         trace_self = TRACE_SELF_NONE;
                         return vec3<f32>(0.0);
+                    }
+                    if (hit_has_solid_volume(vc)) {
+                        st = vol_stack_enter_exit_val(st, vc.object, vc.volume_index, vc.backfacing);
                     }
                     let hit_p = o + d * h.t;
                     if (vc.on_tri) {
@@ -1553,7 +1560,7 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
             trace_self = TRACE_SELF_NONE;
             return shadow_tr_cycles_vol(o, d, tmax, shadows, 0u, rd, state.volume_stack);
         }
-        if (P.n2.has_thin_shadow != 0u) {
+        if (has_cycles_shadow()) {
             trace_self = TRACE_SELF_NONE;
             return shadow_tr_cycles(o, d, tmax, shadows, 0u, rd);
         }
@@ -1565,7 +1572,7 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
             trace_self = TRACE_SELF_NONE;
             return shadow_tr_cycles_vol(o, d, INF, true, 1u, rd, state.volume_stack);
         }
-        if (P.n2.has_thin_shadow != 0u) {
+        if (has_cycles_shadow()) {
             trace_self = TRACE_SELF_NONE;
             return shadow_tr_cycles(o, d, INF, true, 1u, rd);
         }
@@ -1577,7 +1584,7 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
             trace_self = TRACE_SELF_NONE;
             return shadow_tr_cycles_vol(o, d, tmax, true, 2u, rd, state.volume_stack);
         }
-        if (P.n2.has_thin_shadow != 0u) {
+        if (has_cycles_shadow()) {
             trace_self = TRACE_SELF_NONE;
             return shadow_tr_cycles(o, d, tmax, true, 2u, rd);
         }
@@ -1585,7 +1592,7 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
     }
 
     fn light_origin_p(sd: ptr<function, ShadingPoint>, o: vec3<f32>, l: vec3<f32>) -> vec3<f32> {
-        if ((has(F_GLASS) || has(F_TRANSMISSION) || has(F_SUBSURFACE)) && dot(l, (*sd).Ng) < 0.0) { return offset_origin((*sd).P, -(*sd).Ng); }
+        if ((has(F_GLASS) || has(F_TRANSMISSION) || has(F_SUBSURFACE) || has(F_CLOSURE_GRAPH)) && dot(l, (*sd).Ng) < 0.0) { return offset_origin((*sd).P, -(*sd).Ng); }
         return o;
     }
 
@@ -1941,7 +1948,7 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
                             let sr_em = shadow_ray(tri, (*sd).P, (*sd).N, (*sd).Ng, es.l, (*sd).P + es.l * (es.dist * 0.999), false);
                             if (sr_em.skip_self) { trace_self = vec2<u32>(tri.prim, tri.inst); }
                             vis_rgb = shadow_tr_cycles_vol(sr_em.P, sr_em.D, sr_em.tmax, true, 2u, rng_legacy(D_EMIT_VIS), sh_st);
-                        } else if (P.n2.has_thin_shadow != 0u) {
+                        } else if (has_cycles_shadow()) {
                             let sr_em = shadow_ray(tri, (*sd).P, (*sd).N, (*sd).Ng, es.l, (*sd).P + es.l * (es.dist * 0.999), false);
                             if (sr_em.skip_self) { trace_self = vec2<u32>(tri.prim, tri.inst); }
                             vis_rgb = shadow_tr_cycles(sr_em.P, sr_em.D, sr_em.tmax, true, 2u, rng_legacy(D_EMIT_VIS));
@@ -1949,7 +1956,7 @@ fn direct_light(sd: ShadingPoint) -> vec3<f32> {
                             let vis = emitter_tr(light_origin_p(sd, o, es.l), es.l, es.dist * 0.999, rng_legacy(D_EMIT_VIS));
                             vis_rgb = vec3<f32>(tr1(vis));
                         }
-                        @if(!n2_vol_homo) if (P.n2.has_thin_shadow != 0u) {
+                        @if(!n2_vol_homo) if (has_cycles_shadow()) {
                             let sr_em = shadow_ray(tri, (*sd).P, (*sd).N, (*sd).Ng, es.l, (*sd).P + es.l * (es.dist * 0.999), false);
                             if (sr_em.skip_self) { trace_self = vec2<u32>(tri.prim, tri.inst); }
                             vis_rgb = shadow_tr_cycles(sr_em.P, sr_em.D, sr_em.tmax, true, 2u, rng_legacy(D_EMIT_VIS));

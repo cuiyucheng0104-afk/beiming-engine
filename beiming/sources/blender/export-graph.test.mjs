@@ -183,7 +183,7 @@ test('节点图导出：噪声、色带、凹凸写成 graph，旧链照旧写 p
   assert.equal(JSON.parse(rejected.stderr.trim().split('\n').at(-1)).error.code, 'contract.unknown-node');
 });
 
-test('节点图导出：自发光材质用了物体坐标时报不支持', { skip: SKIP, timeout: 60000 }, () => {
+test('节点图导出：自发光材质与物体坐标节点图可正常导出（保持实例矩阵不摊平）', { skip: SKIP, timeout: 60000 }, () => {
   const code = `
 import json, sys
 sys.path.insert(0, ${JSON.stringify(HERE)})
@@ -192,18 +192,16 @@ ${MATERIALS}
 defaults = export_pack.principled_defaults()
 m, bsdf = grain_material(bpy)
 bsdf.inputs['Emission Strength'].default_value = 2.0
-try:
-    export_pack.material_entry(m, defaults)
-    out = None
-except export_pack.GraphError as e:
-    out = [e.code, str(e)]
-print('GRAPHJSON' + json.dumps(out, ensure_ascii=False))
+entry, unexp = export_pack.material_entry(m, defaults)
+print('GRAPHJSON' + json.dumps([entry, unexp], ensure_ascii=False))
 `;
   const r = spawnSync(BLENDER, ['-b', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
-  const [errCode, message] = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('GRAPHJSON')).slice(9));
-  assert.equal(errCode, 'contract.unsupported-input');
-  assert.match(message, /grain 是自发光材质，节点图又用了物体坐标/);
+  const [entry, unexp] = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('GRAPHJSON')).slice(9));
+  assert.equal(entry.closure, 'surface');
+  assert.equal(entry.params.emissionStrength, 2);
+  assert.ok(entry.graph.nodes.some((n) => n.type === 'texture_coordinate'));
+  assert.deepEqual(unexp, {});
 });
 
 test('节点图导出：两个物体共用一个网格、其中一个用物体坐标材质时，几何与实例矩阵和都用普通材质时逐字节相同', { skip: SKIP, timeout: 60000 }, async (t) => {
@@ -510,12 +508,13 @@ test('Principled BSDF 材质输入：全默认导出与改前逐字节相同，�
     );
     await badLink.close();
 
-    const badEmLink = await open('bademlink', 'emission-link.py');
-    await assert.rejects(
-      badEmLink.exportScenePack({ frames: [0], packId: 'pack:bademlink@1', label: 'bademlink', outDir: join(root, 'bademlink') }),
-      (e) => e.code === 'contract.unsupported-input' && /em_link/.test(e.message) && /Emission Color/.test(e.message),
-    );
-    await badEmLink.close();
+    const emLinkSession = await open('emlink', 'emission-link.py');
+    const emLink = await emLinkSession.exportScenePack({ frames: [0], packId: 'pack:emlink@1', label: 'emlink', outDir: join(root, 'emlink') });
+    const emLinkVerified = await verifyScenePackDir(emLink.outDir, { blenderStats: emLink.stats });
+    const emLinkMat = emLinkVerified.pack.materials.find((m) => m.name === 'em_link');
+    assert.equal(emLinkMat.params.emissionStrength, 2);
+    assert.ok(emLinkMat.graph?.outputs?.emissionColor);
+    await emLinkSession.close();
   } finally {
     await src.stop();
   }
@@ -537,7 +536,7 @@ assert defaults == fresh_defaults, 'principled_defaults 必须与新建 Principl
 
 recognized = set(export_pack.NODE_GRAPH.PRINCIPLED) | {'Thin Wall'}
 assert recognized == {'Base Color', 'Metallic', 'Roughness', 'Normal', 'IOR', 'Transmission Weight', 'Specular Tint', 'Thin Wall', 'Subsurface Weight', 'Subsurface Radius', 'Subsurface Scale', 'Subsurface IOR', 'Subsurface Anisotropy', 'Specular IOR Level', 'Anisotropic', 'Anisotropic Rotation', 'Tangent', 'Emission Color', 'Emission Strength'}
-assert (set(export_pack.NODE_GRAPH.PRINCIPLED.values()) | set(export_pack.NODE_GRAPH.GLASS.values()) | set(export_pack.NODE_GRAPH.REFRACTION.values()) | set(export_pack.NODE_GRAPH.SUBSURFACE.values()) | set(export_pack.NODE_GRAPH.TRANSLUCENT.values())) == set(export_pack.CAPS['outputs'])
+assert (set(export_pack.NODE_GRAPH.PRINCIPLED.values()) | set(export_pack.NODE_GRAPH.GLASS.values()) | set(export_pack.NODE_GRAPH.REFRACTION.values()) | set(export_pack.NODE_GRAPH.SUBSURFACE.values()) | set(export_pack.NODE_GRAPH.TRANSLUCENT.values()) | set(export_pack.NODE_GRAPH.EMISSION.values()) | set(export_pack.NODE_GRAPH.TRANSPARENT.values()) | {'surface'}) == set(export_pack.CAPS['outputs'])
 
 def mutate(socket):
     v = export_pack.constant(socket)
@@ -617,9 +616,10 @@ esmat = bpy.data.materials.new('link_em_strength')
 esmat.use_nodes = True
 est = esmat.node_tree
 esbsdf = next(n for n in est.nodes if n.type == 'BSDF_PRINCIPLED')
+esbsdf.inputs['Emission Color'].default_value = (0.8, 0.2, 0.1, 1.0)
 escam = est.nodes.new('ShaderNodeCameraData')
 est.links.new(escam.outputs['View Distance'], esbsdf.inputs['Emission Strength'])
-emission_strength_link = try_entry(esmat)
+emission_strength_link = export_pack.material_entry(esmat, defaults)[0]
 
 print('PRINCIPLEDJSON' + json.dumps({
     'checkedValues': checked_values,
@@ -648,8 +648,9 @@ print('PRINCIPLEDJSON' + json.dumps({
   assert.ok(data.plainIgnoredLink?.[1].includes('link_alpha') && data.plainIgnoredLink?.[1].includes('Alpha'));
   assert.equal(data.graphIgnoredLink?.[0], 'contract.unsupported-input');
   assert.ok(data.graphIgnoredLink?.[1].includes('grain_alpha') && data.graphIgnoredLink?.[1].includes('Alpha'));
-  assert.equal(data.emissionStrengthLink?.[0], 'contract.unsupported-input');
-  assert.ok(data.emissionStrengthLink?.[1].includes('link_em_strength') && data.emissionStrengthLink?.[1].includes('Emission Strength'));
+  assert.equal(data.emissionStrengthLink?.closure, 'surface');
+  assert.ok(data.emissionStrengthLink?.graph?.outputs?.emissionStrength);
+  assert.ok(Math.abs(data.emissionStrengthLink?.params?.emissionColor?.[0] - 0.8) < 1e-5);
 });
 
 test('Principled BSDF 材质输入：单精度误差与权重为零的从属输入不报，权重非零或连了线时照报', { skip: SKIP, timeout: 60000 }, () => {
@@ -1142,8 +1143,8 @@ print('ANISOBAD' + json.dumps({
   const r = spawnSync(BLENDER, ['-b', '-noaudio', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr + r.stdout);
   const data = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('ANISOBAD')).slice(8));
-  for (const ok of ['diffTexPlainOk', 'modifierPlainOk', 'shapekeyPlainOk', 'texcoMeshPlainOk']) {
-    assert.equal(data[ok], null, `${ok} 不用各向异性时应照常导出：${JSON.stringify(data[ok])}`);
+  for (const ok of ['diffTexPlainOk', 'modifierPlainOk', 'shapekeyPlainOk', 'texcoMeshPlainOk', 'emissive']) {
+    assert.equal(data[ok], null, `${ok} 应照常导出：${JSON.stringify(data[ok])}`);
   }
   for (const [key, pattern] of [
     ['uv', /directionType uv_map 登记为不支持/],
@@ -1151,7 +1152,6 @@ print('ANISOBAD' + json.dumps({
     ['modifier', /带修改器或形状键/],
     ['shapekey', /带修改器或形状键/],
     ['texcoMesh', /texco_mesh/],
-    ['emissive', /自发光材质，节点图又用了物体坐标/],
   ]) {
     assert.equal(data[key]?.[0], 'graph', `${key}: ${JSON.stringify(data[key])}`);
     assert.equal(data[key]?.[1], 'contract.unsupported-input', key);
@@ -1409,8 +1409,8 @@ rf.inputs['Roughness'].default_value = 0.15
 rf.inputs['IOR'].default_value = 1.45
 out['refrGgx'] = try_entry(m)
 
-# 6. Mix Shader / Add Shader 显式拒收 contract.unsupported-input
-for key, cls in (('mixShader', 'ShaderNodeMixShader'), ('addShader', 'ShaderNodeAddShader')):
+# 6. Mix Shader / Add Shader 悬空口已作为 closure: "graph" 导出；不支持的着色器（Sheen BSDF）显式拒收
+for key, cls in (('mixShader', 'ShaderNodeMixShader'), ('addShader', 'ShaderNodeAddShader'), ('sheenShader', 'ShaderNodeBsdfSheen')):
     m, t, sh = new_surf(key, cls)
     out[key] = try_entry(m)
 
@@ -1439,7 +1439,11 @@ print('N2AJSON' + json.dumps(out, ensure_ascii=False))
   assert.equal(d.refrGgx[0], 'ok');
   assert.equal(d.refrGgx[1].closure, 'refraction');
   assert.equal(d.refrGgx[1].params.distribution, 'ggx');
-  for (const k of ['glassBeckmann', 'glassFilm', 'refrDefault', 'mixShader', 'addShader']) {
+  assert.equal(d.mixShader[0], 'ok');
+  assert.equal(d.mixShader[1].closure, 'graph');
+  assert.equal(d.addShader[0], 'ok');
+  assert.equal(d.addShader[1].closure, 'graph');
+  for (const k of ['glassBeckmann', 'glassFilm', 'refrDefault', 'sheenShader']) {
     assert.equal(d[k][0], 'err', `${k} 应被拒收`);
     assert.equal(d[k][1], 'contract.unsupported-input', `${k}: ${d[k]}`);
   }
@@ -1895,4 +1899,142 @@ print('VOLJSON' + json.dumps(out, ensure_ascii=False))
   assert.match(d.mirroredInwardVol[2], /朝向错误|整壳反向/, `镜像整壳反向立方体应报朝向错误：${d.mirroredInwardVol[2]}`);
   assert.match(d.hollowBadCavityVol[2], /内腔壳/, `错误内腔朝向应报内腔壳朝向错误：${d.hollowBadCavityVol[2]}`);
   assert.match(d.zeroAreaVolMesh[2], /零面积/, `零面积网格应报零面积退化：${d.zeroAreaVolMesh[2]}`);
+});
+
+test('自发光、透明与多闭包组合图导出：覆盖独立节点、Add/Mix 组合树、悬空口与节点组展开，并通过契约与核心校验', { skip: SKIP, timeout: 120000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'beiming-pack-closure-graph-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const code = `
+import contextlib, json, sys
+sys.path.insert(0, ${JSON.stringify(HERE)})
+import bpy, export_pack
+
+scene = bpy.context.scene
+for o in list(scene.objects):
+    bpy.data.objects.remove(o, do_unlink=True)
+bpy.ops.object.camera_add(location=(0, -6, 2))
+scene.camera = bpy.context.object
+
+def make_cube(name, loc, mat):
+    bpy.ops.mesh.primitive_cube_add(location=loc)
+    o = bpy.context.object
+    o.name = name
+    o.data.materials.append(mat)
+    return o
+
+# 1. 独立 Emission（节点图驱动颜色与强度）
+m_em = bpy.data.materials.new('mat_emit')
+m_em.use_nodes = True
+t = m_em.node_tree
+t.nodes.clear()
+out_em = t.nodes.new('ShaderNodeOutputMaterial')
+em = t.nodes.new('ShaderNodeEmission')
+co = t.nodes.new('ShaderNodeTexCoord')
+nz = t.nodes.new('ShaderNodeTexNoise')
+ramp = t.nodes.new('ShaderNodeValToRGB')
+t.links.new(co.outputs['Object'], nz.inputs['Vector'])
+t.links.new(nz.outputs['Fac'], ramp.inputs['Fac'])
+t.links.new(ramp.outputs['Color'], em.inputs['Color'])
+em.inputs['Strength'].default_value = 3.5
+t.links.new(em.outputs['Emission'], out_em.inputs['Surface'])
+
+# 2. 独立 Transparent BSDF
+m_tr = bpy.data.materials.new('mat_trans')
+m_tr.use_nodes = True
+t = m_tr.node_tree
+t.nodes.clear()
+out_tr = t.nodes.new('ShaderNodeOutputMaterial')
+tr = t.nodes.new('ShaderNodeBsdfTransparent')
+tr.inputs['Color'].default_value = (0.8, 0.4, 0.2, 1.0)
+t.links.new(tr.outputs['BSDF'], out_tr.inputs['Surface'])
+
+# 3. closure: "graph" — Add(Emission, Transparent)
+m_add = bpy.data.materials.new('mat_add_em_tr')
+m_add.use_nodes = True
+t = m_add.node_tree
+t.nodes.clear()
+out_a = t.nodes.new('ShaderNodeOutputMaterial')
+add_s = t.nodes.new('ShaderNodeAddShader')
+em_a = t.nodes.new('ShaderNodeEmission')
+em_a.inputs['Color'].default_value = (1.0, 0.5, 0.2, 1.0)
+em_a.inputs['Strength'].default_value = 2.0
+tr_a = t.nodes.new('ShaderNodeBsdfTransparent')
+tr_a.inputs['Color'].default_value = (0.5, 0.5, 0.5, 1.0)
+t.links.new(em_a.outputs['Emission'], add_s.inputs[0])
+t.links.new(tr_a.outputs['BSDF'], add_s.inputs[1])
+t.links.new(add_s.outputs['Shader'], out_a.inputs['Surface'])
+
+# 4. closure: "graph" — Mix(Principled, dangling)
+m_mix = bpy.data.materials.new('mat_mix_dangle')
+m_mix.use_nodes = True
+t = m_mix.node_tree
+t.nodes.clear()
+out_m = t.nodes.new('ShaderNodeOutputMaterial')
+mx = t.nodes.new('ShaderNodeMixShader')
+mx.inputs['Fac'].default_value = 0.4
+pr = t.nodes.new('ShaderNodeBsdfPrincipled')
+pr.inputs['Base Color'].default_value = (0.3, 0.6, 0.9, 1.0)
+t.links.new(pr.outputs['BSDF'], mx.inputs[1])
+t.links.new(mx.outputs['Shader'], out_m.inputs['Surface'])
+
+# 5. closure: "graph" — 经 ShaderNodeGroup 包装的 Mix(Glass, Transparent)
+grp_tree = bpy.data.node_groups.new('GlassMixGroup', 'ShaderNodeTree')
+grp_tree.interface.new_socket(name='Shader', in_out='OUTPUT', socket_type='NodeSocketShader')
+g_out = grp_tree.nodes.new('NodeGroupOutput')
+g_mx = grp_tree.nodes.new('ShaderNodeMixShader')
+g_gl = grp_tree.nodes.new('ShaderNodeBsdfGlass')
+g_tr = grp_tree.nodes.new('ShaderNodeBsdfTransparent')
+grp_tree.links.new(g_gl.outputs['BSDF'], g_mx.inputs[1])
+grp_tree.links.new(g_tr.outputs['BSDF'], g_mx.inputs[2])
+grp_tree.links.new(g_mx.outputs['Shader'], g_out.inputs['Shader'])
+
+m_grp = bpy.data.materials.new('mat_group_closure')
+m_grp.use_nodes = True
+t = m_grp.node_tree
+t.nodes.clear()
+out_g = t.nodes.new('ShaderNodeOutputMaterial')
+g_node = t.nodes.new('ShaderNodeGroup')
+g_node.node_tree = grp_tree
+t.links.new(g_node.outputs['Shader'], out_g.inputs['Surface'])
+
+objs = [
+    make_cube('c_em', (-4, 0, 1), m_em),
+    make_cube('c_tr', (-2, 0, 1), m_tr),
+    make_cube('c_add', (0, 0, 1), m_add),
+    make_cube('c_mix', (2, 0, 1), m_mix),
+    make_cube('c_grp', (4, 0, 1), m_grp),
+]
+@contextlib.contextmanager
+def pose(_f):
+    yield
+entities = [{'name': o.name, 'id': i + 1, 'class': 'part', '_roots': [o.name]} for i, o in enumerate(objs)]
+job = {'outDir': ${JSON.stringify(join(root, 'pack'))}, 'frames': [0], 'packId': 'pack:cg@1', 'label': 'cg', 'sourceSha256': '0' * 64}
+res = export_pack.export_scene_pack(scene, entities, job, pose)
+print('CGPACK' + json.dumps(res['stats'], ensure_ascii=False))
+`;
+  const r = spawnSync(BLENDER, ['-b', '-noaudio', '--factory-startup', '--python-exit-code', '1', '--python-expr', code], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const stats = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('CGPACK')).slice(6));
+  const { pack } = await verifyScenePackDir(join(root, 'pack'), { blenderStats: stats });
+  const byName = Object.fromEntries(pack.materials.map((m) => [m.name, m]));
+  assert.equal(byName.mat_emit.closure, 'emission');
+  assert.equal(byName.mat_emit.params.strength, 3.5);
+  assert.ok(byName.mat_emit.graph?.outputs?.color);
+  assert.equal(byName.mat_trans.closure, 'transparent');
+  assert.deepEqual(byName.mat_trans.params.color.map((x) => Math.round(x * 10) / 10), [0.8, 0.4, 0.2]);
+  assert.equal(byName.mat_add_em_tr.closure, 'graph');
+  assert.deepEqual(byName.mat_add_em_tr.params, {});
+  assert.ok(byName.mat_add_em_tr.graph.outputs.surface);
+  assert.equal(byName.mat_mix_dangle.closure, 'graph');
+  const mxNode = byName.mat_mix_dangle.graph.nodes.find((n) => n.type === 'mix_closure');
+  assert.ok(mxNode.inputs.shader1);
+  assert.equal(mxNode.inputs.shader2, undefined);
+  assert.equal(byName.mat_group_closure.closure, 'graph');
+  assert.ok(byName.mat_group_closure.graph.nodes.some((n) => n.type === 'glass_bsdf'));
+
+  const bin = coreRenderer();
+  if (!bin.skip) {
+    const info = spawnSync(bin, ['pack-info', join(root, 'pack'), '--width', '64', '--height', '64', '--presets', PRESETS], { encoding: 'utf8' });
+    assert.equal(info.status, 0, info.stderr);
+  }
 });

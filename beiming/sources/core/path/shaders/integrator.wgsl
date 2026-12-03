@@ -180,16 +180,21 @@ fn surface_ray_P(P: vec3<f32>, Ng: vec3<f32>, D: vec3<f32>, prim: u32, inst: u32
     (*r).self_inst = select(NO_INST, inst, on_tri);
 }
 
-// 北冥：N2a 透明续行（在弹射上限与分类上限终止处由三套末跳变体共用，不消耗弹射深度且保留 MIS 状态含光树法线）
+// 北冥：透明续行（在弹射上限与分类上限终止处由三套末跳变体共用，不消耗弹射深度且保留 MIS 状态含光树法线）
 @if(n2_closures) fn try_continue_transparent(r: ptr<function, Ray>, sd: ptr<function, ShadingPoint>, width: f32, prev_mis_n: vec3<f32>) -> bool {
     let tr = surface_shader_transparency_p(sd);
-    let max_tr = select(P.integrator.transparent_max_bounce, 8u, P.integrator.transparent_max_bounce == 0u);
-    if (any(tr > vec3<f32>(0.0)) && state.transparent_bounce < max_tr) {
+    if (any(tr > vec3<f32>(0.0))) {
+        state.transparent_bounce += 1u;
+        if (state.transparent_bounce >= P.integrator.transparent_max_bounce) {
+            state.flag |= PATH_RAY_TERMINATE_ON_NEXT_SURFACE;
+        }
         state.legacy.mis_n = prev_mis_n;
         state.throughput *= tr;
-        state.transparent_bounce += 1u;
         state.flag |= PATH_RAY_TRANSPARENT;
         state.rng_offset += PRNG_BOUNCE_NUM;
+        @if(n2_vol_homo) if (has(F_VOL_HOMO)) {
+            state.volume_stack = volume_stack_update_on_surface(state.volume_stack, (*sd).object, (*sd).prim, (*sd).inst, (*sd).flag);
+        }
         ray_advance_transparent(r, sd, (*r).D, width);
         return true;
     }
@@ -927,6 +932,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     film_sample.alpha = select(1.0 - tr_avg, 0.0, non_finite(state.throughput));
                     break;
                 }
+                @if(n2_closures) if (has(F_CLOSURE_GRAPH) && state.transparent_bounce > 0u) {
+                    // 对齐 Cycles kernel/integrator/shade_background.h:103-114：相机射线穿透透明层逃逸背景时，
+                    // 保留已累加的前景发光/散射贡献，按剩余透过率均值记单样本不透明度（读取时再整体夹取到 [0, 1] 保多闭包无偏）。
+                    let tr_avg = (state.throughput.x + state.throughput.y + state.throughput.z) / 3.0;
+                    film_sample.alpha = select(1.0 - tr_avg, 0.0, non_finite(state.throughput));
+                    break;
+                }
                 film_sample.alpha = 0.0;
                 film_sample.L = vec3<f32>(0.0);
                 break;
@@ -972,7 +984,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var sd = ShadingPoint();
         shader_setup_from_hit(&sd, ray.P, ray.D, hit);
         let inputs = shader_eval_inputs(&sd, ray.P, ray.D, hit, width);
-        @if(!n2_subsurface) shader_setup_closures(&sd, inputs);
+        @if(!n2_subsurface && !n2_closures) shader_setup_closures(&sd, inputs);
+        @if(!n2_subsurface && n2_closures) {
+            if (has(F_CLOSURE_GRAPH) && ((inputs.flags & MATERIAL_FLAG_CLASS_MASK) >> MATERIAL_FLAG_CLASS_SHIFT) == MATERIAL_CLASS_CLOSURE_GRAPH) {
+                shader_setup_closures_graph(&sd, hit, width, inputs.flags);
+            } else {
+                shader_setup_closures(&sd, inputs);
+            }
+        }
         @if(n2_subsurface) {
             if (sss_on_exit) {
                 var exit_N = sd.N;
@@ -988,24 +1007,37 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 exit_bsdf.N = exit_N;
                 closure_store(&sd, 0u, exit_bsdf);
                 sd.legacy.surface.n = exit_N;
+            } else if (has(F_CLOSURE_GRAPH) && ((inputs.flags & MATERIAL_FLAG_CLASS_MASK) >> MATERIAL_FLAG_CLASS_SHIFT) == MATERIAL_CLASS_CLOSURE_GRAPH) {
+                shader_setup_closures_graph(&sd, hit, width, inputs.flags);
             } else {
                 shader_setup_closures(&sd, inputs);
             }
         }
         if (depth == 0u && !skip_seg) {
-            @if(aux && !n2_vol_homo) state.first_hit_object = sd.object;
-            @if(aux && n2_vol_homo) if (state.first_hit_object == OBJECT_NONE) { state.first_hit_object = sd.object; }
+            @if(aux && !n2_vol_homo && !n2_closures) state.first_hit_object = sd.object;
+            @if(aux && (n2_vol_homo || n2_closures)) if (state.first_hit_object == OBJECT_NONE) { state.first_hit_object = sd.object; }
             first_t = hit.t;
             if (has(F_LISTS)) { lt_list_start(sd.P + mv.xyz); }
             // （降噪用的反照率：只发光的面取归一化的发光色，别的照 Cycles 取漫反射类闭包的反照率之和（closure.wgsl 的
             // surface_shader_denoising_albedo）；法线照 Cycles 取各闭包法线按反照率的加权平均（surface_shader_denoising_normal）。）
             @if(!n2_closures) albedo = select(surface_shader_denoising_albedo(sd), sd.emission / max(max(sd.emission.r, max(sd.emission.g, sd.emission.b)), 1e-6), sd.num_closure == 0u);
-            @if(n2_closures) albedo = select(surface_shader_denoising_albedo_p(&sd), sd.emission / max(max(sd.emission.r, max(sd.emission.g, sd.emission.b)), 1e-6), sd.num_closure == 0u);
             @if(!n2_closures) normal = surface_shader_denoising_normal(sd, inputs.N);
-            @if(n2_closures) normal = surface_shader_denoising_normal_p(&sd, inputs.N);
+            @if(n2_closures) {
+                if (has(F_CLOSURE_GRAPH)) {
+                    if ((state.flag & PATH_RAY_TERMINATE_ON_NEXT_SURFACE) == 0u) {
+                        let hit_albedo = select(surface_shader_denoising_albedo_p(&sd), sd.emission / max(max(sd.emission.r, max(sd.emission.g, sd.emission.b)), 1e-6), sd.num_closure == 0u && any(sd.emission > vec3<f32>(0.0)));
+                        albedo += state.throughput * hit_albedo;
+                        let hit_n = surface_shader_denoising_normal_p(&sd, inputs.N);
+                        if (all(normal == vec3<f32>(0.0)) && any(hit_n != vec3<f32>(0.0))) { normal = hit_n; }
+                    }
+                } else {
+                    albedo = select(surface_shader_denoising_albedo_p(&sd), sd.emission / max(max(sd.emission.r, max(sd.emission.g, sd.emission.b)), 1e-6), sd.num_closure == 0u);
+                    normal = surface_shader_denoising_normal_p(&sd, inputs.N);
+                }
+            }
             // 北冥：光路通道的三类表面颜色（Cycles 的 surface_shader_diffuse、_glossy、_transmission 乘通量）
             @if(light_passes && !n2_closures) film_lp_colors(state.throughput * surface_shader_diffuse(sd), state.throughput * surface_shader_glossy(sd), state.throughput * surface_shader_transmission(sd));
-            @if(light_passes && n2_closures) film_lp_colors(state.throughput * surface_shader_diffuse_p(&sd), state.throughput * surface_shader_glossy_p(&sd), state.throughput * surface_shader_transmission_p(&sd));
+            @if(light_passes && n2_closures) if (!has(F_CLOSURE_GRAPH) || (state.flag & PATH_RAY_TERMINATE_ON_NEXT_SURFACE) == 0u) { film_lp_colors(state.throughput * surface_shader_diffuse_p(&sd), state.throughput * surface_shader_glossy_p(&sd), state.throughput * surface_shader_transmission_p(&sd)); }
         }
         // Emission (one-sided for rect light cards)
         @if(!n2_closures) let le = surface_shader_emission(sd);
@@ -1033,8 +1065,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             film_add_light(c, depth, LIGHTGROUP_NONE);
             @if(light_passes) film_lp_forward(c, false);
         }
-        // （没有闭包的面只发光、不散射：上游的发光卡片。）
+        // （没有闭包的面只发光、不散射：上游的发光卡片与独立自发光材质。）
         if (sd.num_closure == 0u) { break; }
+        // 对齐 Cycles shade_surface.h:827：透明弹射触顶后仅保留上一句的自发光贡献，立即终止后续直接光与弹射
+        @if(n2_closures) if ((state.flag & PATH_RAY_TERMINATE_ON_NEXT_SURFACE) != 0u) { break; }
         // 北冥：保存上一真实散射点的光树法线，透明续行前恢复（防 last_direct 或常规弹射里的 direct_light_p 覆写后失配 emit_mis）
         @if(n2_closures) let prev_mis_n = state.legacy.mis_n;
         // 某一类散射数到了上限（path_state_next）：照 Cycles 这个顶点闭包不参与（surface_shader.h:1262-1266 的 max_closures 取 0；
@@ -1129,6 +1163,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let glossy = (bs.label & (LABEL_GLOSSY | LABEL_SINGULAR)) != 0;
         let pdf = bs.pdf;
         let wgt = bs.weight;
+        @if(n2_closures) if ((bs.label & LABEL_TRANSPARENT) != 0) {
+            if (pdf <= 0.0 || all(wgt <= vec3<f32>(0.0))) { break; }
+            state.throughput *= wgt;
+            state.transparent_bounce += 1u;
+            if (state.transparent_bounce >= P.integrator.transparent_max_bounce) {
+                state.flag |= PATH_RAY_TERMINATE_ON_NEXT_SURFACE;
+            }
+            state.legacy.mis_n = prev_mis_n;
+            state.flag |= PATH_RAY_TRANSPARENT;
+            state.rng_offset += PRNG_BOUNCE_NUM;
+            @if(n2_vol_homo) if (has(F_VOL_HOMO)) {
+                state.volume_stack = volume_stack_update_on_surface(state.volume_stack, sd.object, sd.prim, sd.inst, sd.flag);
+            }
+            ray_advance_transparent(&ray, &sd, l, width);
+            depth -= 1u;
+            continue;
+        }
         @if(!n2_subsurface) if (depth == 0u) {
             spec0 = state.throughput * state.legacy.dl_spec;
             k_spec = state.legacy.split_frac;
@@ -1222,17 +1273,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         state.throughput *= wgt;
-        @if(n2_closures) if ((bs.label & LABEL_TRANSPARENT) != 0) {
-            let max_tr = select(P.integrator.transparent_max_bounce, 8u, P.integrator.transparent_max_bounce == 0u);
-            if (state.transparent_bounce >= max_tr) { break; }
-            state.legacy.mis_n = prev_mis_n;
-            state.transparent_bounce += 1u;
-            state.flag |= PATH_RAY_TRANSPARENT;
-            state.rng_offset += PRNG_BOUNCE_NUM;
-            ray_advance_transparent(&ray, &sd, l, width);
-            depth -= 1u;
-            continue;
-        }
         if (through && dot(l, sd.Ng) < 0.0) {
             state.legacy.behind_glass = true;
             state.legacy.bent = !state.legacy.bent;

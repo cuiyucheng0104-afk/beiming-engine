@@ -512,4 +512,88 @@ static const Entry svm_table[] = {
        put3(o + 3, sigma_s);
        put3(o + 6, emission);
      }},
+    /* 自发光、透明与混合闭包权重（调 Cycles kernel/svm/closure.h 与 bsdf_transparent.h / surface_shader.h 真函数） */
+    {"svm_closure_emission_weight", 5, 3, [](const float *i, float *o) {
+       const float mix_weight = i[4];
+       if (mix_weight <= 0.0f) {
+         put3(o, zero_float3());
+         return;
+       }
+       ShaderData sd = {};
+       float stack[SVM_STACK_SIZE] = {};
+       stack[0] = mix_weight;
+       const float3 color = max(get3(i), zero_float3());
+       const float strength = fmaxf(i[3], 0.0f);
+       Spectrum closure_weight = zero_spectrum();
+       SVMNodeEmissionWeight wn = {};
+       wn.color = {svm_const(color.x), svm_const(color.y), svm_const(color.z)};
+       wn.strength = svm_const(strength);
+       svm_node_emission_weight(stack, &closure_weight, wn);
+       SVMNodeClosureEmission en = {};
+       en.mix_weight_offset = 0;
+       svm_node_closure_emission(kg, &sd, stack, closure_weight, en);
+       put3(o, (sd.flag & SD_EMISSION) ? sd.closure_emission_background : zero_spectrum());
+     }},
+    {"svm_closure_transparent_weight", 4, 3, [](const float *i, float *o) {
+       const float mix_weight = i[3];
+       if (mix_weight <= 0.0f) {
+         put3(o, zero_float3());
+         return;
+       }
+       ShaderData sd = {};
+       sd.num_closure_left = MAX_CLOSURE;
+       const Spectrum weight = rgb_to_spectrum(max(get3(i), zero_float3())) * mix_weight;
+       bsdf_transparent_setup(&sd, weight, 0);
+       put3(o, (sd.flag & SD_TRANSPARENT) ? sd.closure_transparent_extinction : zero_spectrum());
+     }},
+    {"svm_mix_closure_weights", 2, 2, [](const float *i, float *o) {
+       float stack[SVM_STACK_SIZE] = {};
+       stack[0] = i[1];
+       SVMNodeMixClosure node = {};
+       node.fac = svm_const(i[0]);
+       node.in_weight_offset = 0;
+       node.weight1_offset = 1;
+       node.weight2_offset = 2;
+       svm_node_mix_closure(stack, node);
+       o[0] = stack[1];
+       o[1] = stack[2];
+     }},
+    {"closure_transparent_pick_weight", 5, 3, [](const float *i, float *o) {
+       const float3 c_weight = get3(i);
+       const float c_sw = i[3];
+       const float sum_sw = i[4];
+       if (c_sw <= 0.0f) {
+         put3(o, zero_float3());
+         return;
+       }
+       ThreadKernelGlobalsCPU *g = reinterpret_cast<ThreadKernelGlobalsCPU *>(kg_storage);
+       tangent_object = {};
+       g->objects.data = &tangent_object;
+       g->objects.width = 1;
+       ShaderData sd = {};
+       sd.object = 0;
+       sd.wi = make_float3(0.0f, 0.0f, 1.0f);
+       sd.N = make_float3(0.0f, 0.0f, 1.0f);
+       sd.Ng = make_float3(0.0f, 0.0f, 1.0f);
+       sd.num_closure = 1;
+       sd.closure[0].type = CLOSURE_BSDF_TRANSPARENT_ID;
+       sd.closure[0].weight = rgb_to_spectrum(c_weight);
+       sd.closure[0].sample_weight = c_sw;
+       sd.closure[0].N = sd.N;
+       const float other_sw = sum_sw - c_sw;
+       if (other_sw > 0.0f) {
+         sd.num_closure = 2;
+         sd.closure[1].type = CLOSURE_BSDF_DIFFUSE_ID;
+         sd.closure[1].weight = one_spectrum();
+         sd.closure[1].sample_weight = other_sw;
+         sd.closure[1].N = sd.N;
+       }
+       BsdfEval bsdf_eval = {};
+       float3 wo = zero_float3();
+       float pdf = 0.0f, eta = 1.0f, avg_r2 = 0.0f;
+       float2 rough = zero_float2();
+       surface_shader_bsdf_sample_closure(
+           kg, &sd, &sd.closure[0], make_float3(0.5f, 0.5f, 0.5f), &bsdf_eval, &wo, &pdf, &rough, &eta, avg_r2);
+       put3(o, (pdf > 0.0f) ? (bsdf_eval_sum(&bsdf_eval) / pdf) : zero_spectrum());
+     }},
 };

@@ -154,6 +154,8 @@ mod tests {
                 ("MATERIAL_FLAG_CLASS_MASK", scene::MATERIAL_FLAG_CLASS_MASK),
                 ("MATERIAL_FLAG_SSS_METHOD_SHIFT", scene::MATERIAL_FLAG_SSS_METHOD_SHIFT),
                 ("MATERIAL_FLAG_SSS_METHOD_MASK", scene::MATERIAL_FLAG_SSS_METHOD_MASK),
+                ("MATERIAL_FLAG_HAS_TRANSPARENT", scene::MATERIAL_FLAG_HAS_TRANSPARENT),
+                ("MATERIAL_FLAG_HAS_EMISSION", scene::MATERIAL_FLAG_HAS_EMISSION),
                 ("MATERIAL_SSS_RANDOM_WALK", scene::MATERIAL_SSS_RANDOM_WALK),
                 ("MATERIAL_SSS_BURLEY", scene::MATERIAL_SSS_BURLEY),
                 ("MATERIAL_SSS_RANDOM_WALK_SKIN", scene::MATERIAL_SSS_RANDOM_WALK_SKIN),
@@ -165,12 +167,13 @@ mod tests {
                 ("MATERIAL_CLASS_REFRACTION", scene::MATERIAL_CLASS_REFRACTION),
                 ("MATERIAL_CLASS_SUBSURFACE", scene::MATERIAL_CLASS_SUBSURFACE),
                 ("MATERIAL_CLASS_VOLUME_ONLY", scene::MATERIAL_CLASS_VOLUME_ONLY),
+                ("MATERIAL_CLASS_CLOSURE_GRAPH", scene::MATERIAL_CLASS_CLOSURE_GRAPH),
             ] {
                 assert_eq!(constant(&m, name), value, "{name}");
             }
         }
         assert_eq!(std::mem::size_of::<GpuMaterial>(), 26 * 16);
-        assert_eq!((scene::MATERIAL_FLAG_MULTISCATTER, scene::MATERIAL_FLAG_NO_LEGACY_FUNCTION, scene::MATERIAL_FLAG_ANISOTROPIC, scene::MATERIAL_FLAG_CYCLES_TRANSMISSION, scene::MATERIAL_FLAG_THIN_WALLED, scene::MATERIAL_FLAG_SUBSURFACE, scene::MATERIAL_FLAG_VOLUME_ONLY, scene::MATERIAL_FLAG_HAS_VOLUME, scene::MATERIAL_FLAG_CLASS_MASK, scene::MATERIAL_FLAG_SSS_METHOD_MASK), (1, 2, 4, 8, 16, 32, 64, 128, 0xf00, 0x3000));
+        assert_eq!((scene::MATERIAL_FLAG_MULTISCATTER, scene::MATERIAL_FLAG_NO_LEGACY_FUNCTION, scene::MATERIAL_FLAG_ANISOTROPIC, scene::MATERIAL_FLAG_CYCLES_TRANSMISSION, scene::MATERIAL_FLAG_THIN_WALLED, scene::MATERIAL_FLAG_SUBSURFACE, scene::MATERIAL_FLAG_VOLUME_ONLY, scene::MATERIAL_FLAG_HAS_VOLUME, scene::MATERIAL_FLAG_CLASS_MASK, scene::MATERIAL_FLAG_SSS_METHOD_MASK, scene::MATERIAL_FLAG_HAS_TRANSPARENT, scene::MATERIAL_FLAG_HAS_EMISSION), (1, 2, 4, 8, 16, 32, 64, 128, 0xf00, 0x3000, 0x4000, 0x8000));
         // 默认值：边缘色白、高光等级 0.5、volume_index 为 0xffffffffu，其余每个字节都是 0。
         let d = GpuMaterial::default();
         assert_eq!((d.specular_tint, d.specular_ior_level, d.volume_index), ([1.0; 3], 0.5, u32::MAX));
@@ -204,10 +207,10 @@ mod tests {
         assert_eq!(members(&m, "KernelIntegrator"), (want, std::mem::size_of::<KernelIntegrator>()));
         let want = fields!(KernelFilm; film_stride, film_lightgroup_first, num_lightgroups, film_lightpath_first);
         assert_eq!(members(&m, "KernelFilm"), (want, std::mem::size_of::<KernelFilm>()));
-        let want = fields!(KernelN2Ext; has_thin_shadow, max_volume_bounce, world_volume, has_object_volumes, reserved0, cam_near_bits, reserved2, reserved3);
+        let want = fields!(KernelN2Ext; has_thin_shadow, max_volume_bounce, world_volume, has_object_volumes, has_transparent_shadow, cam_near_bits, reserved2, reserved3);
         assert_eq!(members(&m, "KernelN2Ext"), (want, std::mem::size_of::<KernelN2Ext>()));
         assert_eq!((std::mem::size_of::<KernelIntegrator>(), std::mem::size_of::<KernelFilm>(), std::mem::size_of::<KernelN2Ext>()), (4 * 16, 16, 2 * 16));
-        assert_eq!(KernelN2Ext::default(), KernelN2Ext { has_thin_shadow: 0, max_volume_bounce: 0, world_volume: u32::MAX, has_object_volumes: 0, reserved0: 0, cam_near_bits: 0, reserved2: 0, reserved3: 0 });
+        assert_eq!(KernelN2Ext::default(), KernelN2Ext { has_thin_shadow: 0, max_volume_bounce: 0, world_volume: u32::MAX, has_object_volumes: 0, has_transparent_shadow: 0, cam_near_bits: 0, reserved2: 0, reserved3: 0 });
         let want = fields!(KernelFilterTable; use_filter_table, reserved0, reserved1, reserved2, table);
         assert_eq!(members(&m, "KernelFilterTable"), (want, std::mem::size_of::<KernelFilterTable>()));
         assert_eq!(std::mem::size_of::<KernelFilterTable>(), 257 * 16);

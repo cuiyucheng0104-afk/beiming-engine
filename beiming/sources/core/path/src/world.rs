@@ -339,6 +339,9 @@ pub struct World {
     /// 北冥：建场景的人自己给镜像的副本写物体扩展表的镜像位（场景包读入器），`Kind::Instanced` 镜像的副本就共用网格，不平铺。
     /// 场景脚本那一路不写镜像位（扩展表全 0），照旧平铺、换绕序。
     pub mirror_flag_by_caller: bool,
+    /// 北冥：关闭发光三角形灯光采样（`emission_sampling = NONE`）时，`Kind::Instanced` 的自发光材质不再强制摊平，
+    /// 保留模型空间实例记录供 `texture_coordinate` / `tangent` 正常取逆变换。
+    pub keep_emissive_instanced: bool,
 }
 
 impl Default for World {
@@ -360,6 +363,7 @@ impl Default for World {
             settings: Settings::default(),
             changes: Changes { structural: true, ..Default::default() },
             mirror_flag_by_caller: false,
+            keep_emissive_instanced: false,
         }
     }
 }

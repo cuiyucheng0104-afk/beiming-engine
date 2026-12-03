@@ -465,6 +465,8 @@ const NEW = [
   'subsurface_random_walk_coefficients_vdh', 'subsurface_random_walk_coefficients_chiang',
   'eval_phase_dwivedi', 'sample_phase_dwivedi', 'diffusion_length_dwivedi', 'direction_from_cosine',
   'subsurface_random_walk_pdf', 'bsdf_translucent_eval', 'bsdf_translucent_sample',
+  // 自发光、透明、混合闭包权重与多闭包透明瓣精确采样权重
+  'svm_closure_emission_weight', 'svm_closure_transparent_weight', 'svm_mix_closure_weights', 'closure_transparent_pick_weight',
 ];
 
 // 成像一路：像素滤波的滤波函数与建表（宿主一侧），查表与夹取（内核）
@@ -2227,4 +2229,119 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
   assert.ok(eqBadChi.p < 1e-12, `等角采样负对照应被 χ² 明确抓出：p=${eqBadChi.p}`);
   assert.ok(maxPdfRelErr < 1e-5, `等角采样与 PDF 复算相对残差超限：${maxPdfRelErr}`);
   assert.ok(misZ < 4.0, `距离+等角 50/50 幂启发 MIS 积分有偏：mean=${misMean} ref=${refInt} z=${misZ}`);
+});
+
+test('端到端：自发光/透明/混合与加法闭包权重（含两项故障注入负对照、白炉反照率=1与边界端点）', { timeout: 600_000 }, async t => {
+  const util = 'shaders/util.wgsl';
+  const usrc = await readFile(`${CORE}/${util}`, 'utf8');
+  const CLOSURE_UTIL = ['svm_closure_emission_weight', 'svm_closure_transparent_weight', 'svm_mix_closure_weights', 'closure_transparent_pick_weight'];
+  // 故障注入负对照 1：去掉 svm_closure_emission_weight 的 max(strength, 0.0) 截断，必须精准检出
+  {
+    const from = 'return max(color, vec3f(0.0)) * max(strength, 0.0) * mix_weight;';
+    const to = 'return max(color, vec3f(0.0)) * strength * mix_weight;';
+    assert.ok(usrc.includes(from), `util.wgsl 里找不到：${from}`);
+    const r = await e2e(t, { n: 100_000, seed: 3, wgsl: { [util]: usrc.replace(from, to) }, names: CLOSURE_UTIL });
+    if (!r) return;
+    assert.equal(r.ok, false);
+    assert.deepEqual(r.results.filter(x => !passes(x)).map(x => x.name), ['svm_closure_emission_weight']);
+  }
+  // 故障注入负对照 2：去掉 svm_mix_closure_weights 的 saturate(fac) 夹取，必须精准检出
+  {
+    const from = 'let t = saturate(fac);';
+    const to = 'let t = fac;';
+    assert.ok(usrc.includes(from), `util.wgsl 里找不到：${from}`);
+    const r = await e2e(t, { n: 100_000, seed: 3, wgsl: { [util]: usrc.replace(from, to) }, names: CLOSURE_UTIL });
+    if (!r) return;
+    assert.equal(r.ok, false);
+    assert.deepEqual(r.results.filter(x => !passes(x)).map(x => x.name), ['svm_mix_closure_weights']);
+  }
+  // GPU 端白炉反照率=1 与加法/混合闭包能量边界测试
+  const N = 200_000;
+  const furnaceWgsl = `${shaderSource()}
+${LUT_PRELUDE}
+@group(0) @binding(0) var<storage, read> fin: array<f32>;
+@group(0) @binding(1) var<storage, read_write> fout: array<f32>;
+@compute @workgroup_size(64)
+fn fncheck_main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+  let k = gid.y * nwg.x * 64u + gid.x;
+  let n = arrayLength(&fin) / 3u;
+  if (k >= n) { return; }
+  let u0 = fin[k * 3u];
+  let u1 = fin[k * 3u + 1u];
+  let u2 = fin[k * 3u + 2u];
+  // 场景 1：mix_closure(fac=0.37, diffuse(1), transparent(1)) 在单位白炉中的反照率必须严格等于 1
+  let mw = svm_mix_closure_weights(0.37, 1.0);
+  let w_diff = vec3f(mw.x);
+  let w_tr = svm_closure_transparent_weight(vec3f(1.0), mw.y);
+  let sw_diff = average(w_diff);
+  let sw_tr = average(w_tr);
+  let sum_sw = sw_diff + sw_tr;
+  var furnace_mix = 0.0;
+  if (u2 * sum_sw < sw_diff) {
+    let s = bsdf_diffuse_sample(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, 1.0), vec2f(u0, u1));
+    let pdf_total = s.pdf * (sw_diff / sum_sw);
+    furnace_mix = select(0.0, average(w_diff * s.eval) / pdf_total, pdf_total > 0.0);
+  } else {
+    let w_pick = closure_transparent_pick_weight(w_tr, sw_tr, sum_sw);
+    furnace_mix = average(w_pick);
+  }
+  // 场景 2：add_closure(diffuse(0.7), diffuse(0.7)) 不归一化，白炉反照率等于 1.4
+  let w_add = vec3f(0.7);
+  let s_add = bsdf_diffuse_sample(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 0.0, 1.0), vec2f(u0, u1));
+  let furnace_add = select(0.0, average((w_add + w_add) * s_add.eval) / s_add.pdf, s_add.pdf > 0.0);
+  // 场景 3：add_closure(transparent(0.6), transparent(0.6)) 合并权重为 1.2 不上截
+  let w_tr_sum = svm_closure_transparent_weight(vec3f(0.6), 1.0) + svm_closure_transparent_weight(vec3f(0.6), 1.0);
+  let o = k * 3u;
+  fout[o] = furnace_mix;
+  fout[o + 1u] = furnace_add;
+  fout[o + 2u] = average(w_tr_sum);
+}`;
+  const edgeWgsl = `${shaderSource()}
+${LUT_PRELUDE}
+@group(0) @binding(0) var<storage, read> fin: array<f32>;
+@group(0) @binding(1) var<storage, read_write> fout: array<f32>;
+@compute @workgroup_size(64)
+fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x > 0u) { return; }
+  // 边界端点：fac = -0.5, 0, 1, 1.5；负强度自发光；低于 cutoff 透明
+  let m_neg = svm_mix_closure_weights(-0.5, 1.0);
+  let m_0 = svm_mix_closure_weights(0.0, 1.0);
+  let m_1 = svm_mix_closure_weights(1.0, 1.0);
+  let m_hi = svm_mix_closure_weights(1.5, 1.0);
+  let e_neg = svm_closure_emission_weight(vec3f(1.0, 2.0, 3.0), -2.0, 1.0);
+  let e_zero = svm_closure_emission_weight(vec3f(1.0, 2.0, 3.0), 5.0, 0.0);
+  let t_cut = svm_closure_transparent_weight(vec3f(1e-6), 1.0);
+  let p_zero = closure_transparent_pick_weight(vec3f(1.0), 0.0, 1.0);
+  fout[0] = m_neg.x; fout[1] = m_neg.y;
+  fout[2] = m_0.x; fout[3] = m_0.y;
+  fout[4] = m_1.x; fout[5] = m_1.y;
+  fout[6] = m_hi.x; fout[7] = m_hi.y;
+  fout[8] = average(e_neg);
+  fout[9] = average(e_zero);
+  fout[10] = average(t_cut);
+  fout[11] = average(p_zero);
+}`;
+  const inp = new Float32Array(N * 3);
+  let st = 0x13579bdf;
+  const rnd = () => { st = (Math.imul(st, 1664525) + 1013904223) >>> 0; return (st + 0.5) / 4294967296; };
+  for (let i = 0; i < N * 3; i++) inp[i] = rnd();
+  const sr = await gpuOnly(t, () => runGpu([
+    { name: 'closure_furnace', code: furnaceWgsl, input: inp, n: N, nOut: 3 },
+    { name: 'closure_edges', code: edgeWgsl, input: new Float32Array([0]), n: 1, nOut: 12 },
+  ]));
+  if (!sr) return;
+  const out = sr.outputs[0];
+  let sumMix = 0, sumAdd = 0, maxTrErr = 0;
+  for (let k = 0; k < N; k++) {
+    sumMix += out[k * 3];
+    sumAdd += out[k * 3 + 1];
+    maxTrErr = Math.max(maxTrErr, Math.abs(out[k * 3 + 2] - 1.2));
+  }
+  const mixAlbedo = sumMix / N, addAlbedo = sumAdd / N;
+  const edge = sr.outputs[1];
+  t.diagnostic(`mix(diffuse,transparent) 白炉反照率=${mixAlbedo.toFixed(6)} | add(0.7,0.7) 白炉反照率=${addAlbedo.toFixed(6)} | add(tr0.6,tr0.6) maxErr=${maxTrErr.toExponential(2)}`);
+  assert.ok(Math.abs(mixAlbedo - 1.0) < 1e-4, `mix 白炉反照率偏离 1：${mixAlbedo}`);
+  assert.ok(Math.abs(addAlbedo - 1.4) < 1e-4, `add(0.7,0.7) 反照率偏离 1.4：${addAlbedo}`);
+  assert.ok(maxTrErr < 1e-5, `add(transparent(0.6), transparent(0.6)) 偏离 1.2：${maxTrErr}`);
+  assert.deepEqual([...edge], [1, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
 });

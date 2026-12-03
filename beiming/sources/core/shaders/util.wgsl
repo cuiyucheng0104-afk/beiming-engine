@@ -699,3 +699,40 @@ const LABEL_TRANSPARENT: i32 = 32;
 fn power_vec3(v: vec3f, e: f32) -> vec3f {
   return select(vec3f(0.0), pow(max(v, vec3f(1e-30)), vec3f(e)), v > vec3f(0.0));
 }
+
+// kernel/svm/closure.h svm_node_emission_weight + svm_node_closure_emission：
+// 自发光闭包的非负辐射亮度权重按混合权重线性缩放
+fn svm_closure_emission_weight(color: vec3f, strength: f32, mix_weight: f32) -> vec3f {
+  if (mix_weight <= 0.0) {
+    return vec3f(0.0);
+  }
+  return max(color, vec3f(0.0)) * max(strength, 0.0) * mix_weight;
+}
+
+// kernel/closure/bsdf_transparent.h bsdf_transparent_setup：
+// 透明闭包权重计算（低于 CLOSURE_WEIGHT_CUTOFF = 1e-5 截断返回 0；超过 1 不截断，保持加法闭包线性叠加语义）
+fn svm_closure_transparent_weight(color: vec3f, mix_weight: f32) -> vec3f {
+  if (mix_weight <= 0.0) {
+    return vec3f(0.0);
+  }
+  let w = max(color, vec3f(0.0)) * mix_weight;
+  if (!(abs(average(w)) >= 1e-5)) {
+    return vec3f(0.0);
+  }
+  return w;
+}
+
+// kernel/svm/closure.h svm_node_mix_closure：混合闭包系数夹取至 [0, 1] 后按 (1 - t, t) 线性分配权重
+fn svm_mix_closure_weights(fac: f32, w: f32) -> vec2f {
+  let t = saturate(fac);
+  return vec2f(w * (1.0 - t), w * t);
+}
+
+// kernel/integrator/surface_shader.h surface_shader_bsdf_sample_closure：
+// 多闭包选中透明瓣时的精确通量权重（消去 1e6 代理权重，避免与透射闭包混叠）
+fn closure_transparent_pick_weight(c_weight: vec3f, c_sw: f32, sum_sw: f32) -> vec3f {
+  if (c_sw <= 0.0) {
+    return vec3f(0.0);
+  }
+  return c_weight * (sum_sw / c_sw);
+}

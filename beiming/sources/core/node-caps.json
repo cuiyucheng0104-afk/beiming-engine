@@ -25,8 +25,10 @@
     "subsurfaceIor": { "type": "float", "status": "supported" },
     "subsurfaceAnisotropy": { "type": "float", "status": "supported" },
     "color": { "type": "color", "status": "supported" },
-    "emissionColor": { "type": "color", "status": "unsupported", "reason": "自发光接节点时发光面的采样口径还没定" },
-    "emissionStrength": { "type": "float", "status": "unsupported", "reason": "同 emissionColor" }
+    "emissionColor": { "type": "color", "status": "supported" },
+    "emissionStrength": { "type": "float", "status": "supported" },
+    "strength": { "type": "float", "status": "supported" },
+    "surface": { "type": "closure", "status": "supported" }
   },
   "nodes": {
     "math": {
@@ -295,13 +297,97 @@
       },
       "outputs": { "tangent": { "type": "vector", "emit": "node_graph_tangent_radial(sd, {axis}u, {generated})" } }
     },
+    "emission": {
+      "blender": "ShaderNodeEmission",
+      "status": "supported",
+      "source": "kernel/svm/closure.h svm_node_closure_emission",
+      "inputs": { "color": "color", "strength": "float" },
+      "outputs": { "emission": { "type": "closure" } }
+    },
+    "transparent_bsdf": {
+      "blender": "ShaderNodeBsdfTransparent",
+      "status": "supported",
+      "source": "kernel/svm/closure.h svm_node_closure_bsdf、kernel/closure/bsdf_transparent.h bsdf_transparent_setup",
+      "inputs": { "color": "color" },
+      "outputs": { "bsdf": { "type": "closure" } }
+    },
+    "add_closure": {
+      "blender": "ShaderNodeAddShader",
+      "status": "supported",
+      "source": "kernel/svm/closure.h NODE_ADD_CLOSURE",
+      "inputs": {
+        "shader1": { "type": "closure", "optional": true },
+        "shader2": { "type": "closure", "optional": true }
+      },
+      "outputs": { "shader": { "type": "closure" } }
+    },
+    "mix_closure": {
+      "blender": "ShaderNodeMixShader",
+      "status": "supported",
+      "source": "kernel/svm/closure.h NODE_MIX_CLOSURE",
+      "inputs": {
+        "fac": "float",
+        "shader1": { "type": "closure", "optional": true },
+        "shader2": { "type": "closure", "optional": true }
+      },
+      "outputs": { "shader": { "type": "closure" } }
+    },
+    "glass_bsdf": {
+      "blender": "ShaderNodeBsdfGlass",
+      "status": "supported",
+      "source": "kernel/svm/closure.h svm_node_closure_bsdf、kernel/closure/bsdf_microfacet.h",
+      "options": {
+        "distribution": { "enum": { "multi_ggx": 0, "ggx": 1 }, "unsupported": ["beckmann"] }
+      },
+      "inputs": {
+        "color": "color",
+        "roughness": "float",
+        "ior": "float",
+        "normal": { "type": "vector", "optional": true, "worldNormal": "世界坐标里的法线；未接线时取着色法线" }
+      },
+      "outputs": { "bsdf": { "type": "closure" } }
+    },
+    "refraction_bsdf": {
+      "blender": "ShaderNodeBsdfRefraction",
+      "status": "supported",
+      "source": "kernel/svm/closure.h svm_node_closure_bsdf、kernel/closure/bsdf_microfacet.h",
+      "options": {
+        "distribution": { "enum": { "ggx": 1 }, "unsupported": ["beckmann"] }
+      },
+      "inputs": {
+        "color": "color",
+        "roughness": "float",
+        "ior": "float",
+        "normal": { "type": "vector", "optional": true, "worldNormal": "世界坐标里的法线；未接线时取着色法线" }
+      },
+      "outputs": { "bsdf": { "type": "closure" } }
+    },
+    "principled_bsdf": {
+      "blender": "ShaderNodeBsdfPrincipled",
+      "status": "supported",
+      "source": "kernel/svm/closure.h svm_node_closure_principled",
+      "options": {
+        "distribution": { "enum": { "multi_ggx": 0 }, "unsupported": ["ggx"] },
+        "thinWall": { "bool": [false, true] }
+      },
+      "inputs": {
+        "baseColor": "color",
+        "metallic": "float",
+        "roughness": "float",
+        "ior": "float",
+        "specularIorLevel": "float",
+        "specularTint": "color",
+        "anisotropic": "float",
+        "anisotropicRotation": "float",
+        "transmissionWeight": "float",
+        "emissionColor": "color",
+        "emissionStrength": "float",
+        "normal": { "type": "vector", "optional": true, "worldNormal": "世界坐标里的法线；未接线时取着色法线" },
+        "tangent": { "type": "vector", "optional": true, "worldTangent": "世界坐标里的切线；开启各向异性时必填" }
+      },
+      "outputs": { "bsdf": { "type": "closure" } }
+    },
     "attribute": { "blender": "ShaderNodeAttribute", "status": "unsupported", "reason": "场景包的几何属性只有位置与角法线，没有自定义属性" },
-    "emission": { "blender": "ShaderNodeEmission", "status": "unsupported", "reason": "闭包节点：节点图现在只接原理化 BSDF 的输入" },
-    "transparent_bsdf": { "blender": "ShaderNodeBsdfTransparent", "status": "unsupported", "reason": "闭包节点：节点图现在只接原理化 BSDF 的输入" },
-    "add_closure": { "blender": "ShaderNodeAddShader", "status": "unsupported", "reason": "闭包混合节点：不支持 Mix/Add Shader 任意闭包组合" },
-    "mix_closure": { "blender": "ShaderNodeMixShader", "status": "unsupported", "reason": "闭包混合节点：不支持 Mix/Add Shader 任意闭包组合" },
-    "glass_bsdf": { "blender": "ShaderNodeBsdfGlass", "status": "unsupported", "reason": "闭包节点：仅支持直接连到 Material Output（closure: glass），不能置于节点图内部" },
-    "refraction_bsdf": { "blender": "ShaderNodeBsdfRefraction", "status": "unsupported", "reason": "闭包节点：仅支持直接连到 Material Output（closure: refraction），不能置于节点图内部" },
     "subsurface_scattering": { "blender": "ShaderNodeSubsurfaceScattering", "status": "unsupported", "reason": "闭包节点：仅支持直接连到 Material Output（closure: subsurface_scattering），不能置于节点图内部" },
     "translucent_bsdf": { "blender": "ShaderNodeBsdfTranslucent", "status": "unsupported", "reason": "闭包节点：仅支持直接连到 Material Output（closure: translucent），不能置于节点图内部" },
     "volume_absorption": { "blender": "ShaderNodeVolumeAbsorption", "status": "unsupported", "reason": "体积闭包节点：仅支持以均质体积直接连到 Material/World Output 的 Volume 插口，不能置于表面节点图内部" },

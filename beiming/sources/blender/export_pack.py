@@ -365,6 +365,53 @@ def _translucent_entry(material, shader, scales, texspaces):
     return entry, {}
 
 
+def _emission_entry(material, shader, scales, texspaces):
+    for sock in shader.inputs:
+        if not getattr(sock, 'enabled', True) or sock.identifier in NODE_GRAPH.EMISSION:
+            continue
+        if sock.is_linked:
+            raise GraphError('contract.unsupported-input', f'材质 {material.name}：Emission 的 {sock.identifier} 不支持连线')
+    graph, folded, _uses_object = NODE_GRAPH.build_graph(material.name, shader, CAPS, scales, texspaces, closure='emission')
+    color_sock = _enabled_socket(shader, 'Color')
+    strength_sock = _enabled_socket(shader, 'Strength')
+    color = folded.get('color', constant_value(color_sock) if color_sock is not None else [1.0, 1.0, 1.0])[:3]
+    strength = float(folded.get('strength', constant_value(strength_sock) if strength_sock is not None else 1.0))
+    if any(not math.isfinite(x) or x < 0 for x in color):
+        raise ValueError(f'{material.name} 的 color 分量必须有限且不小于 0')
+    if not math.isfinite(strength) or strength < 0:
+        raise ValueError(f'{material.name} 的 strength 必须有限且不小于 0')
+    params = dict(color=color, strength=strength)
+    entry = dict(name=material.name, closure='emission', params=params)
+    if graph:
+        entry['graph'] = graph
+    return entry, {}
+
+
+def _transparent_entry(material, shader, scales, texspaces):
+    for sock in shader.inputs:
+        if not getattr(sock, 'enabled', True) or sock.identifier in NODE_GRAPH.TRANSPARENT:
+            continue
+        if sock.is_linked:
+            raise GraphError('contract.unsupported-input', f'材质 {material.name}：Transparent BSDF 的 {sock.identifier} 不支持连线')
+    graph, folded, _uses_object = NODE_GRAPH.build_graph(material.name, shader, CAPS, scales, texspaces, closure='transparent')
+    color_sock = _enabled_socket(shader, 'Color')
+    color = folded.get('color', constant_value(color_sock) if color_sock is not None else [1.0, 1.0, 1.0])[:3]
+    if any(not math.isfinite(x) or x < 0 for x in color):
+        raise ValueError(f'{material.name} 的 color 分量必须有限且不小于 0')
+    params = dict(color=color)
+    entry = dict(name=material.name, closure='transparent', params=params)
+    if graph:
+        entry['graph'] = graph
+    return entry, {}
+
+
+def _closure_graph_entry(material, surface_sock, defaults, scales, texspaces):
+    graph, _folded, _uses_object = NODE_GRAPH.build_graph(
+        material.name, surface_sock, CAPS, scales, texspaces, closure='graph', principled_defaults=defaults
+    )
+    return dict(name=material.name, closure='graph', params={}, graph=graph), {}
+
+
 def _read_volume_rgb(owner, shader, name, default):
     sock = _enabled_socket(shader, name)
     val = list(default) if sock is None else list(constant_value(sock))[:3]
@@ -594,7 +641,8 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
     vol_sock = _enabled_socket(output, 'Volume')
     vol_link = source_node(vol_sock) if vol_sock is not None else None
     volume = _volume_entry(f'材质 {material.name}', vol_link[0]) if vol_link else None
-    surface = source_node(output.inputs['Surface'])
+    surface_sock = _enabled_socket(output, 'Surface')
+    surface = source_node(surface_sock) if surface_sock is not None else None
     if not surface:
         if volume is not None:
             return dict(name=material.name, closure='volume_only', params={}, volume=volume), {}
@@ -615,10 +663,14 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
         return with_volume(_subsurface_entry(material, shader, scales, texspaces))
     if shader.type == 'BSDF_TRANSLUCENT':
         return with_volume(_translucent_entry(material, shader, scales, texspaces))
-    if shader.type in ('MIX_SHADER', 'ADD_SHADER'):
-        raise GraphError('contract.unsupported-input', f'材质 {material.name} 的 Surface 连接了闭包混合节点 {shader.bl_idname}（{shader.name}），核心不支持 Mix/Add Shader 任意闭包组合')
+    if shader.type == 'EMISSION':
+        return with_volume(_emission_entry(material, shader, scales, texspaces))
+    if shader.type == 'BSDF_TRANSPARENT':
+        return with_volume(_transparent_entry(material, shader, scales, texspaces))
+    if shader.type in ('MIX_SHADER', 'ADD_SHADER', 'GROUP'):
+        return with_volume(_closure_graph_entry(material, surface_sock, defaults, scales, texspaces))
     if shader.type != 'BSDF_PRINCIPLED':
-        raise GraphError('contract.unsupported-input', f'材质 {material.name} 的 Surface 必须直接连接 Principled / Glass / Refraction / Subsurface Scattering / Translucent 着色器（当前是 {shader.bl_idname}）')
+        raise GraphError('contract.unsupported-input', f'材质 {material.name} 的 Surface 必须连接 Principled / Glass / Refraction / Subsurface Scattering / Translucent / Emission / Transparent 或闭包组合着色器（当前是 {shader.bl_idname}）')
     dist = getattr(shader, 'distribution', 'MULTI_GGX')
     if dist != 'MULTI_GGX':
         raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 distribution={dist} 核心不支持，仅支持 MULTI_GGX')
@@ -632,11 +684,17 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
     n2b_linked = sss_maybe_on and any(
         (sock := _enabled_socket(shader, n)) is not None and sock.is_linked
         for n in ('Subsurface Weight', 'Subsurface Radius', 'Subsurface Scale', 'Subsurface IOR', 'Subsurface Anisotropy'))
+    em_strength_sock = _enabled_socket(shader, 'Emission Strength')
+    em_color_sock = _enabled_socket(shader, 'Emission Color')
+    em_linked = (
+        (em_strength_sock is not None and em_strength_sock.is_linked)
+        or (em_color_sock is not None and em_color_sock.is_linked and not gated_off(shader, 'Emission Color'))
+    )
     thin_sock = _enabled_socket(shader, 'Thin Wall')
     if thin_sock is not None and thin_sock.is_linked and not gated_off(shader, 'Thin Wall'):
         raise GraphError('contract.unsupported-input', f'材质 {material.name}：Principled 的 Thin Wall 不支持连线')
     linked = any(shader.inputs[n].is_linked for n in ('Base Color', 'Metallic', 'Roughness', 'Normal'))
-    graph, uses_object = None, False
+    graph, uses_object, em_folded = None, False, {}
 
     def apply_thin_wall(p, g):
         if thin_sock is None or thin_sock.is_linked:
@@ -667,13 +725,14 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
                     'subsurfaceWeight', 'subsurfaceRadius', 'subsurfaceScale', 'subsurfaceIor', 'subsurfaceAnisotropy'):
             if key in folded:
                 p[key] = folded[key]
+        em_f = {k: folded[k] for k in ('emissionColor', 'emissionStrength') if k in folded}
         apply_thin_wall(p, g)
         apply_sss_method(p, g)
-        return g, p, obj
+        return g, p, obj, em_f
 
-    if spec_linked or aniso_maybe_on or n2a_linked or n2b_linked:
+    if spec_linked or aniso_maybe_on or n2a_linked or n2b_linked or em_linked:
         # 新输入接了线或各向异性可能起作用（起作用时必须写 graph.outputs.tangent，不与 pattern 共存）：整棵树进节点图
-        graph, params, uses_object = as_graph()
+        graph, params, uses_object, em_folded = as_graph()
         pattern, mix = [], {}
     else:
         try:
@@ -719,7 +778,7 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
             if not linked:
                 raise
             # 不是「倒角加勾线」那条固定链：整棵树改写成节点图（graph 与 pattern 不同时出现）
-            graph, params, uses_object = as_graph()
+            graph, params, uses_object, em_folded = as_graph()
             pattern, mix = [], {}
     linked_bad, changed_bad = [], []
     for socket in shader.inputs:
@@ -727,6 +786,8 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
             continue
         off = gated_off(shader, socket.identifier)
         if socket.is_linked:
+            if socket.identifier in ('Emission Color', 'Emission Strength'):
+                continue
             if not off:
                 linked_bad.append(socket.identifier)
             continue
@@ -769,20 +830,30 @@ def material_entry(material, defaults, scales=(1.0,), texspaces=DEFAULT_TEXSPACE
             elif any(not 0 <= x <= 1 for x in (value if isinstance(value, list) else [value])):
                 raise ValueError(f'{material.name} 的材质参数超出 [0, 1]')
     # 场景包契约 3.5：自发光 = emissionColor × emissionStrength；取缺省值（强度 0、颜色 [1, 1, 1]）的不写。
-    # 强度是 0 时不发光，颜色照旧留在 unexported，没有自发光的场景导出结果（含 ext）和加这两项之前相同
-    strength = unexported.pop('Emission Strength', 0)
-    if strength < 0:
-        raise ValueError(f'{material.name} 的自发光强度是负的')
-    if strength:
-        color = unexported.pop('Emission Color', [1, 1, 1, 1])[:3]
-        if min(color) < 0:
-            raise ValueError(f'{material.name} 的自发光颜色是负的')
-        params['emissionStrength'] = strength
-        if color != [1, 1, 1]:
+    # 强度是 0 且未连线时不发光，颜色照旧留在 unexported，没有自发光的场景导出结果（含 ext）和加这两项之前相同
+    em_strength_graph = bool(graph and 'emissionStrength' in graph['outputs'])
+    em_color_graph = bool(graph and 'emissionColor' in graph['outputs'])
+    strength = em_folded.get('emissionStrength', unexported.pop('Emission Strength', 0))
+    if not math.isfinite(strength) or strength < 0:
+        raise ValueError(f'{material.name} 的自发光强度是负的或非有限')
+    if strength or em_strength_graph:
+        if 'emissionColor' in em_folded:
+            color = em_folded['emissionColor'][:3]
+            unexported.pop('Emission Color', None)
+        else:
+            unexp_color = unexported.pop('Emission Color', None)
+            if unexp_color is not None:
+                color = unexp_color[:3]
+            elif em_color_sock is not None:
+                color = constant_value(em_color_sock)[:3]
+            else:
+                color = [1, 1, 1]
+        if any(not math.isfinite(c) or c < 0 for c in color):
+            raise ValueError(f'{material.name} 的自发光颜色是负的或非有限')
+        if strength:
+            params['emissionStrength'] = strength
+        if not em_color_graph and color != [1, 1, 1]:
             params['emissionColor'] = color
-    if graph and uses_object and strength:
-        # 核心把发光材质摊平成世界空间三角形，物体坐标在那里取不到，读入时会拒收
-        raise GraphError('contract.unsupported-input', f'{material.name} 是自发光材质，节点图又用了物体坐标，核心不支持')
     entry = dict(name=material.name, closure='surface', params=params)
     if pattern:
         entry['pattern'] = pattern
