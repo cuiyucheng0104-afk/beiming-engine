@@ -272,19 +272,50 @@ def _imported(path, kind, scene):
     return [o for o in bpy.data.objects if o not in before]
 
 
+class LoadedParts(dict):
+    """载入资产交回的零件映射（只含可渲物体），附加 .armatures 暴露骨架映射 { 骨架名: Armature 物体 }。"""
+
+    def __init__(self, parts=(), armatures=None):
+        super().__init__(parts)
+        self.armatures = dict(armatures or {})
+
+
+def _unique_name(raw, used, fallback):
+    base = re.sub(r'[^A-Za-z0-9_]', '_', raw) or fallback
+    name, n = base, 1
+    while name in used:
+        n += 1
+        name = '%s_%d' % (base, n)
+    return name
+
+
+def _is_gltf_helper(obj):
+    colls = getattr(obj, 'users_collection', ())
+    return bool(colls) and all(c.name == 'glTF_not_exported' or c.name.startswith('glTF_not_exported.') for c in colls)
+
+
 def load(path, kind, alias, scene):
-    """载入一个资产，交回 { 零件名: 物体 }。零件名只有字母、数字、下划线；零件的物体都改名叫 <别名>.<零件名>"""
+    """载入一个资产，交回 { 零件名: 物体 }（附 .armatures = { 骨架名: Armature 物体 }）。
+    零件名只有字母、数字、下划线；零件的物体改名叫 <别名>.<零件名>，骨架改名叫 <别名>.armature.<骨架名>。"""
     if kind == 'kit':
-        return _kit(path, alias, scene)
+        return LoadedParts(_kit(path, alias, scene))
+    imported = _imported(path, kind, scene)
     parts = {}
-    for obj in sorted((o for o in _imported(path, kind, scene) if o.type in RENDERABLE), key=lambda o: o.name.encode('utf-8')):
-        base = re.sub(r'[^A-Za-z0-9_]', '_', obj.name) or 'part'
-        name, n = base, 1
-        while name in parts:
-            n += 1
-            name = '%s_%d' % (base, n)
+    for obj in sorted((o for o in imported if o.type in RENDERABLE and not _is_gltf_helper(o)), key=lambda o: o.name.encode('utf-8')):
+        name = _unique_name(obj.name, parts, 'part')
         obj.name = '%s.%s' % (alias, name)
         parts[name] = obj
+    armatures = {}
+    for obj in sorted((o for o in imported if o.type == 'ARMATURE'), key=lambda o: o.name.encode('utf-8')):
+        name = _unique_name(obj.name, armatures, 'armature')
+        obj.name = '%s.armature.%s' % (alias, name)
+        armatures[name] = obj
     if not parts:
         raise ValueError('资产 %s 里没有可渲的物体' % os.path.basename(path))
-    return parts
+    return LoadedParts(parts, armatures)
+
+
+def load_rigged(path, kind, alias, scene):
+    """载入带骨骼资产，返回 {'parts': {...}, 'armatures': {...}}。"""
+    loaded = load(path, kind, alias, scene)
+    return {'parts': dict(loaded), 'armatures': dict(loaded.armatures)}

@@ -1,0 +1,1 @@
+- Blender 帧源支持带骨骼蒙皮角色镜头：`worker.py` 的 `world_boxes` 新增 `_is_deforming` 检测并在每帧对形变网格求值包围盒且严格释放临时网格；`runtime.py` 的 `StateKernel` 支持 `pose_bones` / `PoseBone` 骨骼姿态三键（`f-1, f, f+1`）与 `query_pose` 临时姿态覆盖；`assets.py` 在保持 `parts` 仅含可渲物体与既有 `pass_index` 行为不变的前提下通过 `LoadedParts.armatures` 与 `load_rigged` 暴露导入资产的骨架引用；新增离线自足端到端单测 `beiming/sources/blender/rigged-shot.test.mjs`。

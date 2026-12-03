@@ -195,31 +195,46 @@ _TRANSFORM = {'location', 'rotation_euler', 'rotation_quaternion', 'scale'}
 _VISIBILITY = {'hide_render', 'hide_viewport'}
 
 
+def _is_pose_bone(target):
+    rna = getattr(target, 'bl_rna', None)
+    return (getattr(rna, 'identifier', None) == 'PoseBone' or
+            (rna is None and type(target).__name__ == 'PoseBone'))
+
+
+def _expand_transform(target, props, out, allow_visibility):
+    allowed = (_TRANSFORM | _VISIBILITY | {'matrix'}) if allow_visibility else (_TRANSFORM | {'matrix'})
+    _fields(props, allowed)
+    if 'matrix' in props:
+        if props.keys() & _TRANSFORM:
+            raise ValueError('matrix 不与其他变换混用')
+        from mathutils import Matrix
+        m = props['matrix']
+        if len(m) != 4:
+            raise ValueError('matrix 要 4×4（局部 TRS，行优先）')
+        loc, rot, scale = Matrix([_vec(r, 4) for r in m]).decompose()
+        props = {**{p: props[p] for p in props.keys() & _VISIBILITY},
+                 'location': loc, 'rotation_quaternion': rot, 'scale': scale}
+    if 'rotation_quaternion' in props and 'rotation_euler' in props:
+        raise ValueError('旋转只能使用一种表示')
+    for p, v in props.items():
+        if p in _VISIBILITY:
+            if type(v) is not bool:
+                raise ValueError(f'{p} 要布尔值')
+        else:
+            v = _vec(v, 4 if p == 'rotation_quaternion' else 3)
+        if (target, p) in out:
+            raise ValueError(f'重复声明通道 {p}')
+        out[target, p] = v
+
+
 def _channels(row):
     """展开一个完整的局部姿态快照；先复制数值，再接触场景。"""
-    _fields(row, {'objects', 'sockets'})
+    _fields(row, {'objects', 'pose_bones', 'sockets'})
     out = {}
     for obj, props in _dict(row.get('objects', {}), 'objects').items():
-        _fields(props, _TRANSFORM | _VISIBILITY | {'matrix'})
-        if 'matrix' in props:
-            if props.keys() & _TRANSFORM:
-                raise ValueError('matrix 不与其他变换混用')
-            from mathutils import Matrix
-            m = props['matrix']
-            if len(m) != 4:
-                raise ValueError('matrix 要 4×4（局部 TRS，行优先）')
-            loc, rot, scale = Matrix([_vec(r, 4) for r in m]).decompose()
-            props = {**{p: props[p] for p in props.keys() & _VISIBILITY},
-                     'location': loc, 'rotation_quaternion': rot, 'scale': scale}
-        if 'rotation_quaternion' in props and 'rotation_euler' in props:
-            raise ValueError('旋转只能使用一种表示')
-        for p, v in props.items():
-            if p in _VISIBILITY:
-                if type(v) is not bool:
-                    raise ValueError(f'{p} 要布尔值')
-            else:
-                v = _vec(v, 4 if p == 'rotation_quaternion' else 3)
-            out[obj, p] = v
+        _expand_transform(obj, props, out, allow_visibility=not _is_pose_bone(obj))
+    for bone, props in _dict(row.get('pose_bones', {}), 'pose_bones').items():
+        _expand_transform(bone, props, out, allow_visibility=False)
     for key, v in _dict(row.get('sockets', {}), 'sockets').items():
         if not isinstance(key, tuple) or len(key) != 3 or not isinstance(key[2], str):
             raise ValueError('sockets 键要 (node, index, expected_type)')
