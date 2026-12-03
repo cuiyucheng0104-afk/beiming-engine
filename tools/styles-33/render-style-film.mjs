@@ -10,7 +10,6 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
 import { chromium } from 'playwright-core';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -217,8 +216,8 @@ globalThis.__renderStyleSession = async (cfg) => {
 </html>`;
 
 function resolveChromiumExecutable() {
-  if (process.env.BEIMING_CHROMIUM && fs.existsSync(process.env.BEIMING_CHROMIUM)) {
-    return process.env.BEIMING_CHROMIUM;
+  if (process.env.BEIMING_CHROME && fs.existsSync(process.env.BEIMING_CHROME)) {
+    return process.env.BEIMING_CHROME;
   }
   try {
     const pwPath = chromium.executablePath();
@@ -690,27 +689,39 @@ async function runPool(items, concurrency, worker) {
   return results;
 }
 
+function parseCliFlags(argv) {
+  const values = {
+    'out-dir': path.join(REPO_ROOT, 'out', 'styles-33'),
+    concurrency: '3',
+    duration: '10.0',
+    width: '1280',
+    height: '720',
+    'poster-sec': '9.1',
+    crf: '19',
+    preset: 'fast',
+    json: false,
+    help: false,
+  };
+  const boolFlags = new Set(['json', 'help']);
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '-h' || arg === '--help') { values.help = true; continue; }
+    if (!arg.startsWith('--')) continue;
+    const eq = arg.indexOf('=');
+    const key = eq >= 0 ? arg.slice(2, eq) : arg.slice(2);
+    if (boolFlags.has(key)) {
+      values[key] = eq >= 0 ? arg.slice(eq + 1) !== 'false' : true;
+    } else if (eq >= 0) {
+      values[key] = arg.slice(eq + 1);
+    } else if (i + 1 < argv.length) {
+      values[key] = argv[++i];
+    }
+  }
+  return values;
+}
+
 async function main() {
-  const { values } = parseArgs({
-    options: {
-      style: { type: 'string' },
-      batch: { type: 'string' },
-      'out-dir': { type: 'string', default: path.join(REPO_ROOT, 'out', 'styles-33') },
-      'out-mp4': { type: 'string' },
-      'out-poster': { type: 'string' },
-      'out-sheet': { type: 'string' },
-      concurrency: { type: 'string', default: '3' },
-      fps: { type: 'string' },
-      duration: { type: 'string', default: '10.0' },
-      width: { type: 'string', default: '1280' },
-      height: { type: 'string', default: '720' },
-      'poster-sec': { type: 'string', default: '9.1' },
-      crf: { type: 'string', default: '19' },
-      preset: { type: 'string', default: 'fast' },
-      json: { type: 'boolean', default: false },
-      help: { type: 'boolean', short: 'h', default: false },
-    },
-  });
+  const values = parseCliFlags(process.argv.slice(2));
 
   if (values.help || (!values.style && !values.batch)) {
     process.stdout.write(
