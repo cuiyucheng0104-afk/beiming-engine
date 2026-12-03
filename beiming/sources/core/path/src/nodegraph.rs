@@ -179,14 +179,17 @@ fn lit(x: f64) -> String {
     if s.starts_with('-') { format!("({s})") } else { s }
 }
 
-/// 色带的色标（选项写法 `elements`，个数是 n）：每项 `{ position, color }`，位置在 0 到 1 之间、从小到大，颜色三个数。
-/// 填进模板的是「位置, 颜色, 位置, 颜色……」。
-fn elements(v: &Value, n: usize, at: &str) -> R<String> {
+/// 色带的色标（选项写法 `elements: [lo, hi]`，个数在 `lo..=hi` 之间，最大 16）：每项 `{ position, color }`，
+/// 位置在 0 到 1 之间、单调不减（允许重合），颜色三个有限单精度数。
+/// 恰好 2 个色标时保留既有紧凑格式「p0, vec3f(...), p1, vec3f(...)」（供 `svm_rgb_ramp_linear2`，旧图逐字节不变）；
+/// 3..=hi 个色标时填 `hi` 个 `vec4f(r, g, b, position)`（不足 `hi` 个时末尾以最后一个色标补齐，供 `svm_rgb_ramp_linear16`，
+/// 与 Blender `BKE_colorband_evaluate` 逐位等价）。
+fn elements(v: &Value, lo: usize, hi: usize, at: &str) -> R<String> {
     let a = v.as_array().ok_or_else(|| fail(BAD_VALUE, at, "必须是数组"))?;
-    if a.len() != n {
-        return Err(fail(UNSUPPORTED, at, format!("{} 个色标核心还不支持，只支持正好 {n} 个", a.len())));
+    if a.len() < lo || a.len() > hi {
+        return Err(fail(UNSUPPORTED, at, format!("{} 个色标核心还不支持，只支持 {lo} 到 {hi} 个", a.len())));
     }
-    let mut parts = vec![];
+    let mut stops = Vec::with_capacity(a.len());
     let mut last = 0.0;
     for (k, e) in a.iter().enumerate() {
         let eat = format!("{at}[{k}]");
@@ -194,12 +197,31 @@ fn elements(v: &Value, n: usize, at: &str) -> R<String> {
         if let Some(key) = o.keys().find(|k| !matches!(k.as_str(), "position" | "color")) {
             return Err(fail(UNKNOWN_KEY, &format!("{eat}.{key}"), "色标只有 position 与 color 两个键"));
         }
-        let p = o.get("position").and_then(Value::as_f64).filter(|p| (last..=1.0).contains(p)).ok_or_else(|| fail(BAD_VALUE, &format!("{eat}.position"), "必须是 0 到 1 之间、不小于前一个色标的数"))?;
+        let p = o
+            .get("position")
+            .and_then(Value::as_f64)
+            .filter(|p| p.is_finite() && (*p as f32).is_finite() && (last..=1.0).contains(p))
+            .ok_or_else(|| fail(BAD_VALUE, &format!("{eat}.position"), "必须是 0 到 1 之间、不小于前一个色标的有限数"))?;
         let Ok(Input::Vec3(c)) = o.get("color").ok_or_else(|| fail(BAD_VALUE, &format!("{eat}.color"), "必须有 color")).and_then(|c| input(c, &format!("{eat}.color"))) else {
-            return Err(fail(BAD_VALUE, &format!("{eat}.color"), "必须是三个数"));
+            return Err(fail(BAD_VALUE, &format!("{eat}.color"), "必须是三个有限的数"));
         };
         last = p;
-        parts.push(format!("{}, vec3f({}, {}, {})", lit(p), lit(c[0]), lit(c[1]), lit(c[2])));
+        stops.push((p, c));
+    }
+    if stops.len() == 2 {
+        return Ok(stops
+            .iter()
+            .map(|(p, c)| format!("{}, vec3f({}, {}, {})", lit(*p), lit(c[0]), lit(c[1]), lit(c[2])))
+            .collect::<Vec<_>>()
+            .join(", "));
+    }
+    let mut parts: Vec<String> = stops
+        .iter()
+        .map(|(p, c)| format!("vec4f({}, {}, {}, {})", lit(c[0]), lit(c[1]), lit(c[2]), lit(*p)))
+        .collect();
+    let tail = parts.last().expect("lo >= 2 保证至少有一个色标").clone();
+    while parts.len() < hi {
+        parts.push(tail.clone());
     }
     Ok(parts.join(", "))
 }
@@ -295,8 +317,10 @@ impl<'a> Compiler<'a> {
                     None if o.get("unsupported").and_then(Value::as_array).is_some_and(|u| u.iter().any(|x| x == s)) => return Err(unsupported(s.to_string())),
                     None => return Err(fail(BAD_VALUE, &oat, format!("{}的 {name} 没有 {s:?} 这个取值", self.who(i)))),
                 }
-            } else if let Some(n) = o.get("elements").and_then(Value::as_u64) {
-                elements(v, n as usize, &oat)?
+            } else if let Some(range) = o.get("elements").and_then(Value::as_array) {
+                let lo = range[0].as_u64().expect("能力表的 elements 下限是整数") as usize;
+                let hi = range[1].as_u64().expect("能力表的 elements 上限是整数") as usize;
+                elements(v, lo, hi, &oat)?
             } else if let Some(allowed) = o.get("bool").and_then(Value::as_array) {
                 let b = v.as_bool().ok_or_else(|| fail(BAD_VALUE, &oat, "必须是布尔"))?;
                 if !allowed.iter().any(|x| x == b) {
@@ -455,6 +479,10 @@ impl<'a> Compiler<'a> {
                         "(*sd).N".to_string()
                     } else if self.shadow_mode && self.graph.nodes[i].kind == "ambient_occlusion" {
                         "1.0".to_string()
+                    } else if self.graph.nodes[i].kind == "rgb_ramp"
+                        && self.graph.nodes[i].options.get("elements").and_then(Value::as_array).is_some_and(|a| a.len() == 2)
+                    {
+                        "svm_rgb_ramp_linear2({fac}, {elements})".to_string()
                     } else {
                         spec["outputs"][&output]["emit"].as_str().expect("能力表的输出有 emit").to_string()
                     };
@@ -486,14 +514,22 @@ impl<'a> Compiler<'a> {
                 f.emit = f.emit.replace(placeholder.as_str(), &convert(var, from, *t));
                 f.k += 1;
             }
-            // 填常数，遇到连线就去要它的值
+            // 填常数，遇到连线就去要它的值；可选输入未提供时按能力表缺省表达展开
             while f.k < f.todo.len() {
                 let (placeholder, name, pass, _) = f.todo[f.k].clone();
                 let i = f.key.0;
-                match &self.graph.nodes[i].inputs[&name] {
-                    Input::Float(x) => f.emit = f.emit.replace(&placeholder, &lit(*x)),
-                    Input::Vec3(v) => f.emit = f.emit.replace(&placeholder, &format!("vec3f({}, {}, {})", lit(v[0]), lit(v[1]), lit(v[2]))),
-                    Input::Link { node, output } => {
+                match self.graph.nodes[i].inputs.get(&name) {
+                    None => {
+                        let def = if self.spec(i)["inputs"][&name].get("worldNormal").is_some() {
+                            "(*sd).N"
+                        } else {
+                            unreachable!("可选输入缺省值未登记：{name}")
+                        };
+                        f.emit = f.emit.replace(&placeholder, def);
+                    }
+                    Some(Input::Float(x)) => f.emit = f.emit.replace(&placeholder, &lit(*x)),
+                    Some(Input::Vec3(v)) => f.emit = f.emit.replace(&placeholder, &format!("vec3f({}, {}, {})", lit(v[0]), lit(v[1]), lit(v[2]))),
+                    Some(Input::Link { node, output }) => {
                         let (j, _) = self.target(node, output, "").expect("compile 先查过每条连线");
                         want = Some((j, output.clone(), pass, format!("{}.nodes[{i}].inputs.{name}", self.at)));
                         break;
@@ -2221,17 +2257,93 @@ o.roughness = min(max(v12, 0.0), 1.0);
         });
         assert_eq!(code, UNSUPPORTED);
         assert!(msg.contains("接在另一个凹凸节点的高度上"), "{msg}");
-        // 色带：色标个数、次序、写法
+        // 色带：色标个数（< 2 或 > 16 报 contract.unsupported-input）、次序、写法与有限性
         let ramp = |elements: Value| {
             code_of(json!({ "nodes": [{ "id": "c", "type": "rgb_ramp", "interpolation": "linear", "colorMode": "rgb", "elements": elements, "inputs": { "fac": 0.5 } }],
                             "outputs": { "baseColor": { "node": "c", "output": "color" } } })).0
         };
         let stop = |p: f64| json!({ "position": p, "color": [1.0, 0.0, 0.0] });
-        assert_eq!(ramp(json!([stop(0.2), stop(0.5), stop(0.9)])), UNSUPPORTED);
+        assert_eq!(ramp(json!([])), UNSUPPORTED);
+        assert_eq!(ramp(json!([stop(0.2)])), UNSUPPORTED);
+        let stops17: Vec<Value> = (0..17).map(|k| stop(k as f64 / 16.0)).collect();
+        assert_eq!(ramp(Value::Array(stops17)), UNSUPPORTED);
         assert_eq!(ramp(json!([stop(0.6), stop(0.5)])), BAD_VALUE);
+        assert_eq!(ramp(json!([stop(-0.1), stop(0.5)])), BAD_VALUE);
+        assert_eq!(ramp(json!([stop(0.2), stop(1.1)])), BAD_VALUE);
         assert_eq!(ramp(json!([stop(0.2), { "position": 0.5, "color": [1.0, 0.0] }])), BAD_VALUE);
+        assert_eq!(ramp(json!([stop(0.2), { "position": 0.5, "color": [1e39, 0.0, 0.0] }])), BAD_VALUE);
         assert_eq!(ramp(json!([stop(0.2), { "position": 0.5, "color": [1.0, 0.0, 0.0], "alpha": 1.0 }])), UNKNOWN_KEY);
         assert_eq!(ramp(json!({})), BAD_VALUE);
+    }
+
+    /// 多色标色带（2/4/8/16 色标与重合色标）与 `bump.normal` 串联（Bevel → Bump、两级 Bump → Bump）。
+    #[test]
+    fn multi_stop_rgb_ramp_and_chained_bump_normal_compile_cleanly() {
+        let ramp_graph = |stops: Vec<(f64, [f64; 3])>| {
+            let els: Vec<Value> = stops.into_iter().map(|(p, c)| json!({ "position": p, "color": c })).collect();
+            json!({
+                "nodes": [{ "id": "r", "type": "rgb_ramp", "interpolation": "linear", "colorMode": "rgb", "elements": els, "inputs": { "fac": 0.35 } }],
+                "outputs": { "baseColor": { "node": "r", "output": "color" } }
+            })
+        };
+        // 2 色标保留紧凑 svm_rgb_ramp_linear2
+        let g2 = build(&ramp_graph(vec![(0.0, [0.0, 0.0, 0.0]), (1.0, [1.0, 0.5, 0.25])])).unwrap();
+        assert!(g2.contains("svm_rgb_ramp_linear2(0.35, 0.0, vec3f(0.0, 0.0, 0.0), 1.0, vec3f(1.0, 0.5, 0.25))"), "{g2}");
+        // 4 色标含重合色标走 svm_rgb_ramp_linear16 并用末色标补齐至 16 个 vec4f
+        let g4 = build(&ramp_graph(vec![
+            (0.0, [0.1, 0.2, 0.3]),
+            (0.4, [0.4, 0.5, 0.6]),
+            (0.4, [0.7, 0.8, 0.9]),
+            (1.0, [1.0, 0.0, 0.5]),
+        ])).unwrap();
+        assert!(g4.contains("svm_rgb_ramp_linear16(0.35, "), "{g4}");
+        assert_eq!(g4.matches("vec4f(").count(), 16, "{g4}");
+        assert!(g4.contains("vec4f(0.4, 0.5, 0.6, 0.4), vec4f(0.7, 0.8, 0.9, 0.4)"), "{g4}");
+        // 8 色标与 16 色标均可编译
+        let stops8: Vec<(f64, [f64; 3])> = (0..8).map(|k| (k as f64 / 7.0, [k as f64 / 7.0, 0.2, 1.0 - k as f64 / 7.0])).collect();
+        let g8 = build(&ramp_graph(stops8)).unwrap();
+        assert!(g8.contains("svm_rgb_ramp_linear16(") && g8.matches("vec4f(").count() == 16, "{g8}");
+        let stops16: Vec<(f64, [f64; 3])> = (0..16).map(|k| (k as f64 / 15.0, [k as f64 / 15.0, 0.5, 0.0])).collect();
+        let g16 = build(&ramp_graph(stops16)).unwrap();
+        assert!(g16.contains("svm_rgb_ramp_linear16(") && g16.matches("vec4f(").count() == 16, "{g16}");
+
+        // Bevel → Bump.Normal → Bump2.Normal 串联编译，且阴影精简模式下 Bevel 回退 (*sd).N
+        let co = json!({ "node": "co", "output": "object" });
+        let chained = json!({
+            "nodes": [
+                { "id": "co", "type": "texture_coordinate", "inputs": {} },
+                { "id": "n1", "type": "noise_texture", "dimensions": "3d", "noiseType": "fbm", "normalize": true,
+                  "inputs": { "vector": co, "scale": 3.0, "detail": 2.0, "roughness": 0.5, "lacunarity": 2.0, "distortion": 0.0 } },
+                { "id": "n2", "type": "noise_texture", "dimensions": "3d", "noiseType": "fbm", "normalize": true,
+                  "inputs": { "vector": co, "scale": 12.0, "detail": 2.0, "roughness": 0.5, "lacunarity": 2.0, "distortion": 0.0 } },
+                { "id": "bev", "type": "bevel", "samples": 4, "inputs": { "radius": 0.02 } },
+                { "id": "b1", "type": "bump", "invert": false,
+                  "inputs": { "strength": 0.8, "distance": 0.2, "filterWidth": 0.1, "height": { "node": "n1", "output": "fac" }, "normal": { "node": "bev", "output": "normal" } } },
+                { "id": "b2", "type": "bump", "invert": true,
+                  "inputs": { "strength": 0.6, "distance": 0.05, "filterWidth": 0.1, "height": { "node": "n2", "output": "fac" }, "normal": { "node": "b1", "output": "normal" } } }
+            ],
+            "outputs": { "normal": { "node": "b2", "output": "normal" } }
+        });
+        let cbody = build(&chained).unwrap();
+        assert!(cbody.contains("svm_bevel(sd, 0.02, 4u);"), "{cbody}");
+        assert!(cbody.contains("svm_node_set_bump(v"), "{cbody}");
+        assert_eq!(cbody.matches("svm_node_set_bump(").count(), 2, "{cbody}");
+        assert!(!cbody.contains("svm_node_set_bump((*sd).N,"), "两级 Bump 均接了输入法线，不应回退 (*sd).N：\n{cbody}");
+
+        // 合法串联（Bevel → Bump1 → Bump2）的产出接入第三个 Bump 的高度仍被防嵌套守卫拦截
+        let mut nested = chained.clone();
+        nested["nodes"].as_array_mut().unwrap().push(json!({
+            "id": "len", "type": "vector_math", "operation": "length",
+            "inputs": { "a": { "node": "b2", "output": "normal" }, "b": [0.0, 0.0, 0.0] }
+        }));
+        nested["nodes"].as_array_mut().unwrap().push(json!({
+            "id": "b3", "type": "bump", "invert": false,
+            "inputs": { "strength": 1.0, "distance": 0.1, "filterWidth": 0.1, "height": { "node": "len", "output": "value" } }
+        }));
+        nested["outputs"]["normal"] = json!({ "node": "b3", "output": "normal" });
+        let (code, msg) = code_of(nested);
+        assert_eq!(code, UNSUPPORTED);
+        assert!(msg.contains("接在另一个凹凸节点的高度上"), "{msg}");
     }
 
     /// 一条 n 个加法节点的链，末端接粗糙度。

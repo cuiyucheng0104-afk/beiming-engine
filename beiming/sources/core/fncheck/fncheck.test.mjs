@@ -796,7 +796,7 @@ test('端到端：材质节点的数学故意改错一项，报出是哪个函�
   const file = 'shaders/svm.wgsl';
   const src = await readFile(`${CORE}/${file}`, 'utf8');
   const names = FUNCTIONS.filter(f => f.file === file).map(f => f.name);
-  assert.equal(names.length, 78);
+  assert.equal(names.length, 83);
   for (const [from, to, expect, nIn, nOut] of [
     // 乘加的加号改成减号：这一项与勾了夹取的 Math 节点不合格，别的运算不动
     ['case NODE_MATH_MULTIPLY_ADD: { return a * b + c; }', 'case NODE_MATH_MULTIPLY_ADD: { return a * b - c; }', ['svm_math_multiply_add', 'svm_node_math_clamped'], 3, 1],
@@ -837,10 +837,17 @@ test('端到端：材质节点的数学故意改错一项，报出是哪个函�
     ['return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);', 'return t * t * t * (t * (t * 6.0 - 14.0) + 10.0);', ['svm_node_tex_noise_fbm_3d', 'svm_node_tex_noise_fbm_3d_raw', 'svm_node_tex_noise_fbm_3d_distorted', 'svm_node_tex_wave_distorted', 'noise_fbm_3d_wave', 'noise_fbm_3d_wave_far', 'noise_fbm_3d_wave_legacy', 'svm_node_tex_wave_detail31'], 8, 1],
     // hash_uint2 的初值写成了 hash_uint3 的：只有扭曲用到它
     ['var a = 0xdeadbeefu + (2u << 2u) + 13u;', 'var a = 0xdeadbeefu + (3u << 2u) + 13u;', ['svm_node_tex_noise_fbm_3d_distorted'], 8, 1],
-    // 色带格的插值把两个色标对调
-    ['return (1.0 - fac) * c1 + fac * c0;', 'return (1.0 - fac) * c0 + fac * c1;', ['svm_rgb_ramp_linear2'], 9, 3],
-    // 凹凸的强度不夹到 0 以上：负的强度那些组不合格
-    ['let strength = max(strength_in, 0.0);', 'let strength = strength_in;', ['svm_node_set_bump', 'svm_node_set_bump_inverted'], 13, 3],
+    // 色带格的插值把两个色标对调：2 色标与多色标两项均不合格
+    ['return (1.0 - fac) * c1 + fac * c0;', 'return (1.0 - fac) * c0 + fac * c1;', ['svm_rgb_ramp_linear2', 'svm_rgb_ramp_linear16'], 9, 3],
+    // 多色标色带丢弃中间段插值、重合色标判据误用 >=：仅多色标项不合格
+    ['if (s7.w > x) { return ramp_linear_seg(x, s6.w, s6.xyz, s7.w, s7.xyz); }', 'if (s7.w > x) { return s7.xyz; }', ['svm_rgb_ramp_linear16'], 66, 3],
+    ['if (s2.w > x) { return ramp_linear_seg(x, s1.w, s1.xyz, s2.w, s2.xyz); }', 'if (s2.w >= x) { return ramp_linear_seg(x, s1.w, s1.xyz, s2.w, s2.xyz); }', ['svm_rgb_ramp_linear16'], 66, 3],
+    // 光线微分传输、粗糙度平方与二次弹射展宽各改错一项：分别精准检出
+    ['return ray_dP + ray_t * ray_dD;', 'return ray_dP + 0.5 * ray_t * ray_dD;', ['differential_transfer_compact'], 3, 1],
+    ['return max(prev_dD, widen_scale * sqrt(avg_roughness_squared));', 'return max(prev_dD, widen_scale * (2.0 * avg_roughness_squared));', ['bsdf_widen_dD'], 3, 1],
+    ['if ((label & LABEL_DIFFUSE) != 0) { return 1.0; }', 'if ((label & LABEL_DIFFUSE) != 0) { return 0.5; }', ['bsdf_specular_roughness_squared'], 3, 1],
+    // 凹凸的强度不夹到 0 以上：负的强度那些组不合格（含外接 Normal 串联项）
+    ['let strength = max(strength_in, 0.0);', 'let strength = strength_in;', ['svm_node_set_bump', 'svm_node_set_bump_inverted', 'svm_node_set_bump_linked_normal'], 13, 3],
     // 切线节点（径向）：三轴各改错一个符号，再改错法线正交化的叉积次序
     ['tangent = vec3f(0.0, -(generated.z - 0.5), generated.y - 0.5);', 'tangent = vec3f(0.0, generated.z - 0.5, generated.y - 0.5);', ['svm_node_tangent_radial_x'], 15, 3],
     ['tangent = vec3f(-(generated.z - 0.5), 0.0, generated.x - 0.5);', 'tangent = vec3f(generated.z - 0.5, 0.0, generated.x - 0.5);', ['svm_node_tangent_radial_y'], 15, 3],
@@ -2344,4 +2351,13 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
   assert.ok(Math.abs(addAlbedo - 1.4) < 1e-4, `add(0.7,0.7) 反照率偏离 1.4：${addAlbedo}`);
   assert.ok(maxTrErr < 1e-5, `add(transparent(0.6), transparent(0.6)) 偏离 1.2：${maxTrErr}`);
   assert.deepEqual([...edge], [1, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
+});
+
+test('积分器二次弹射微分展宽与 svm.wgsl 登记函数口径一致（含重合色标边界与越界夹取）', async () => {
+  const integ = await readFile(`${CORE}/path/shaders/integrator.wgsl`, 'utf8');
+  assert.match(integ, /fn ray_bounce_widen_dD\(prev_dD: f32, label: i32, sampled_roughness: vec2<f32>, filter_glossy_inv: f32\) -> f32/);
+  assert.match(integ, /if \(\(label & LABEL_SINGULAR\) != 0\) \{\s*avg_r2 = 0\.0;/);
+  assert.match(integ, /else if \(\(label & LABEL_DIFFUSE\) != 0\) \{\s*avg_r2 = 1\.0;/);
+  assert.match(integ, /let scale = min\(1\.0, 1\.0 \/ filter_glossy_inv\);\s*return max\(prev_dD, scale \* sqrt\(avg_r2\)\);/);
+  assert.match(integ, /if \(!has\(F_TEX\) && !has\(F_FUNC\) && sd\.closure\[0\]\.kind != CLOSURE_LEGACY\)/);
 });

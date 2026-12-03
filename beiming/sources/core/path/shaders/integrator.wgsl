@@ -159,6 +159,27 @@ fn surface_ray_P(P: vec3<f32>, Ng: vec3<f32>, D: vec3<f32>, prim: u32, inst: u32
     return integrate_surface_ray_offset(P, Ng, lp, ld, tri_verts[prim * 3u].xyz, tri_verts[prim * 3u + 1u].xyz, tri_verts[prim * 3u + 2u].xyz);
 }
 
+// 北冥：二次弹射紧凑光线微分展宽，照 Cycles v5.2.3 kernel/integrator/shade_surface.h:589 + kernel/closure/bsdf.h:29-41,77-87
+// + scene/integrator.cpp:270（与 ../../shaders/svm.wgsl 的 bsdf_specular_roughness_squared / differential_widen_scale / bsdf_widen_dD 同式）。
+// 奇异瓣（LABEL_SINGULAR）保持原角展宽；漫反射（LABEL_DIFFUSE）取粗糙度平方 1；微表面取 alpha_x * alpha_y = (r_x * r_y)^2；
+// widen_scale = min(1, filter_glossy)（P.integrator.filter_glossy 存 1 / filter_glossy，0 表示关闭，此时不展宽）。
+fn ray_bounce_widen_dD(prev_dD: f32, label: i32, sampled_roughness: vec2<f32>, filter_glossy_inv: f32) -> f32 {
+    var avg_r2: f32;
+    if ((label & LABEL_SINGULAR) != 0) {
+        avg_r2 = 0.0;
+    } else if ((label & LABEL_DIFFUSE) != 0) {
+        avg_r2 = 1.0;
+    } else {
+        let r_xy = sampled_roughness.x * sampled_roughness.y;
+        avg_r2 = r_xy * r_xy;
+    }
+    if (!(avg_r2 > 0.0) || !(filter_glossy_inv > 0.0)) {
+        return prev_dD;
+    }
+    let scale = min(1.0, 1.0 / filter_glossy_inv);
+    return max(prev_dD, scale * sqrt(avg_r2));
+}
+
 // 北冥：N2a 透明穿透（光滑薄壁玻璃）后的光线推进，仅更新起点、方向、图元跳过与光线锥宽，不动 MIS 与弹射历史
 @if(n2_closures) fn ray_advance_transparent(r: ptr<function, Ray>, sd: ptr<function, ShadingPoint>, l: vec3<f32>, width: f32) {
     (*r).cone_w = width;
@@ -1150,6 +1171,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             sss_exit = true;
             sss_exit_width = width;
+            if (!has(F_TEX) && !has(F_FUNC)) {
+                // 对齐 Cycles kernel/integrator/subsurface.h:90-91：次表面进入处传递 dP 并清零 dD
+                ray.cone_w = width;
+                ray.cone_a = 0.0;
+            }
             ray.P = sss_exit_P + sss_exit_D * sss_exit_hit.t;
             ray.D = -sss_exit_D;
             depth -= 1u;
@@ -1305,7 +1331,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         @if(n2_closures || n2_vol_homo) state.flag &= ~PATH_RAY_TRANSPARENT;
         state.legacy.bm_surf = !through;
         ray.cone_w = width;
-        ray.cone_a += 2.0 * bs.sampled_roughness.x * bs.sampled_roughness.x;
+        if (!has(F_TEX) && !has(F_FUNC) && sd.closure[0].kind != CLOSURE_LEGACY) {
+            ray.cone_a = ray_bounce_widen_dD(ray.cone_a, bs.label, bs.sampled_roughness, P.integrator.filter_glossy);
+        } else {
+            ray.cone_a += 2.0 * bs.sampled_roughness.x * bs.sampled_roughness.x;
+        }
         state.legacy.mirror_path = (depth == 0u || state.legacy.mirror_path) && bs.sampled_roughness.x < MIRROR_ROUGHNESS && glossy;
         state.continuation_probability = 1.0;
         if (depth >= P.counts.w) {

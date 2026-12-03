@@ -51,7 +51,7 @@ const ULP1 = 2 ** -23;
 const F82_GAIN = 7 / (6 / 7) ** 6;
 
 /** 一个输入占几个 float32 */
-export const size = type => ({ f32: 1, vec2f: 2, vec3f: 3, dir: 3 })[type];
+export const size = type => ({ f32: 1, vec2f: 2, vec3f: 3, vec4f: 4, dir: 3 })[type];
 /** 一组输入有几个 float32 */
 export const width = f => f.inputs.reduce((s, [, type]) => s + size(type), 0);
 /** 一组输出有几个 float32 */
@@ -1077,6 +1077,55 @@ const rampGen = next => {
   return { fac: linU(next, [-0.25, 1.25]), p0: Math.min(a, b), c0: [next(), next(), next()], p1: Math.max(a, b), c1: [next(), next(), next()] };
 };
 const RAMP = [['fac', 'f32'], ['p0', 'f32'], ['c0', 'vec3f'], ['p1', 'f32'], ['c1', 'vec3f']];
+// 多色标色带（2..16 色标）：随机选 2..16 个色标（覆盖 2/3/4/5/8/12/16 与重合色标），末端以最后一个色标补齐至 16 个 vec4f；
+// ref 一侧只按 count 读真实色标，WGSL 一侧不接 count 直接展平求值，同时检验补齐等价性与重合色标次序。
+const RAMP16_COUNTS = [2, 3, 4, 5, 6, 8, 12, 16];
+const RAMP16 = [['fac', 'f32'], ['count', 'f32'], ...Array.from({ length: 16 }, (_, k) => [`s${k}`, 'vec4f'])];
+const ramp16Gen = next => {
+  const count = RAMP16_COUNTS[Math.floor(next() * RAMP16_COUNTS.length)];
+  const pos = Array.from({ length: count }, () => next()).sort((a, b) => a - b);
+  // 1/3 的组人为制造至少一对重合色标（覆盖首、中、尾重合，其中一半精确落在表格 k/255 上以检验严格 > 判据防 0/0），
+  // 并把部分 fac 直接落在重合色标位置上
+  const dup = next() < 1 / 3 && count >= 3;
+  let dupIdx = Math.min(2, count - 1);
+  if (dup) {
+    dupIdx = Math.floor(next() * (count - 1));
+    if (next() < 0.5) {
+      const lo = dupIdx > 0 ? pos[dupIdx - 1] : 0;
+      const hi = dupIdx + 2 < count ? pos[dupIdx + 2] : 1;
+      const kLo = Math.ceil(lo * 255), kHi = Math.floor(hi * 255);
+      if (kLo <= kHi) {
+        const p = Math.fround((kLo + Math.floor(next() * (kHi - kLo + 1))) / 255);
+        if (p >= Math.fround(lo) && p <= Math.fround(hi)) pos[dupIdx] = p;
+      }
+    }
+    pos[dupIdx + 1] = pos[dupIdx];
+  }
+  const uFac = next();
+  const fac = uFac < 0.1 ? linU(next, [-0.3, -1e-4])
+    : uFac < 0.2 ? linU(next, [1.0001, 1.3])
+    : (dup && uFac < 0.55) ? pos[dupIdx]
+    : linU(next, [0, 1]);
+  const stops = Array.from({ length: count }, (_, k) => [next(), next(), next(), pos[k]]);
+  const out = { fac, count };
+  for (let k = 0; k < 16; k++) out[`s${k}`] = stops[Math.min(k, count - 1)];
+  return out;
+};
+const widenGen = next => {
+  const prev_dD = next() < 0.1 ? 0 : logU(next, [1e-5, 0.5]);
+  const ur = next();
+  const avg_r2 = ur < 0.2 ? 0 : ur < 0.4 ? 1 : logU(next, [1e-6, 1]);
+  const uf = next();
+  const fg_inv = uf < 0.2 ? 0 : uf < 0.6 ? linU(next, [1, 10]) : linU(next, [0.2, 1]);
+  return { prev_dD, avg_r2, fg_inv };
+};
+const roughSqGen = next => {
+  const u = next();
+  const mode = u < 0.25 ? 0 : u < 0.5 ? 1 : 2;
+  const ax = logU(next, [1e-4, 1]);
+  const ay = next() < 0.5 ? ax : logU(next, [1e-4, 1]);
+  return { mode, ax, ay };
+};
 // 凹凸：高度在 h_c 附近、偏一点。着色法线 N 在几何法线 Ng 附近（Ng 加一个每分量不过 0.5 的扰动再单位化，夹角不到 60°）：
 // N 与 Ng 垂直时 det = dot(N, dx × dy) 趋于 0、符号随舍入翻，结果病态，实际网格上的插值法线不会偏到那里。
 const bumpGen = next => {
@@ -1089,6 +1138,17 @@ const TEXCO = [['P', 'vec3f', [-10, 10]], ['dx', 'vec3f', [-0.1, 0.1]], ['dy', '
 FUNCTIONS.push(
   // 切向量由法线的两分量相减再单位化得来（make_orthonormals），分量接近 0 时相消，量级 1
   svm('differential_from_compact', [['D', 'dir', [-1, 1]], ['dD', 'f32', [0, 1]]], { dx: 3, dy: 3 }, 4 * ULP1),
+  svm('differential_transfer_compact', [['ray_dP', 'f32', [0, 0.5]], ['ray_dD', 'f32', [0, 0.5]], ['ray_t', 'f32', [0, 50]]], 1, 0),
+  svm('bsdf_widen_dD', [['prev_dD', 'f32'], ['avg_r2', 'f32'], ['fg_inv', 'f32']], 1, 0, {
+    call: ([p, r2, fg]) => `bsdf_widen_dD(${p}, ${r2}, differential_widen_scale(${fg}))`,
+    gen: widenGen,
+    branch: i => (i[1] <= 0 ? '奇异保持' : i[2] <= 0 ? '滤光泽关不展宽' : i[1] >= 1 ? '漫反射展宽' : '光泽展宽'),
+  }),
+  svm('bsdf_specular_roughness_squared', [['mode', 'f32'], ['ax', 'f32'], ['ay', 'f32']], 1, 0, {
+    call: ([m, ax, ay]) => `bsdf_specular_roughness_squared(select(select(LABEL_GLOSSY, LABEL_DIFFUSE, ${m} == 1.0), LABEL_SINGULAR, ${m} == 0.0), sqrt(vec2f(${ax}, ${ay})))`,
+    gen: roughSqGen,
+    branch: i => (i[0] === 0 ? '奇异归零' : i[0] === 1 ? '漫反射为1' : '微表面αx·αy'),
+  }),
   // 坐标加偏移，结果接近 0 时相消，量级 16
   svm('svm_texco_bump_offset_dx', TEXCO, 3, 4 * 16 * ULP1, { wgsl: 'svm_texco_bump_offset', call: ([P, dx, dy, fw]) => `svm_texco_bump_offset(${P}, ${dx}, ${dy}, 1u, ${fw})` }),
   svm('svm_texco_bump_offset_dy', TEXCO, 3, 4 * 16 * ULP1, { wgsl: 'svm_texco_bump_offset', call: ([P, dx, dy, fw]) => `svm_texco_bump_offset(${P}, ${dx}, ${dy}, 2u, ${fw})` }),
@@ -1100,6 +1160,12 @@ FUNCTIONS.push(
   svm('svm_node_tex_noise_fbm_3d_raw', NOISE, 1, 4 * 16 * ULP1, { wgsl: 'svm_node_tex_noise_fbm_3d', call: a => `svm_node_tex_noise_fbm_3d(${a.join(', ')}, false)`, gen: noiseGen(false) }),
   svm('svm_node_tex_noise_fbm_3d_distorted', NOISE, 1, 512 * ULP1 * 2, { wgsl: 'svm_node_tex_noise_fbm_3d', call: a => `svm_node_tex_noise_fbm_3d(${a.join(', ')}, true)`, gen: noiseGen(true) }),
   svm('svm_rgb_ramp_linear2', RAMP, 3, 0, { gen: rampGen }),
+  svm('svm_rgb_ramp_linear16', RAMP16, 3, 0, {
+    n: 200_000,
+    call: ([fac, _cnt, ...stops]) => `svm_rgb_ramp_linear16(${fac}, ${stops.join(', ')})`,
+    gen: ramp16Gen,
+    branch: i => (i[0] < 0 ? 'fac<0夹取' : i[0] > 1 ? 'fac>1夹取' : i[1] >= 8 ? '8..16色标' : '2..6色标'),
+  }),
   svm('svm_vector_math_multiply', [['a', 'vec3f', V5], ['b', 'vec3f', V5]], 3, 0, { wgsl: 'svm_vector_math_vector', call: a => `svm_vector_math_vector(2u, ${a.join(', ')})` }),
   svm('svm_vector_math_length', [['a', 'vec3f', V5], ['b', 'vec3f', V5]], 1, 0, { wgsl: 'svm_vector_math_value', call: a => `svm_vector_math_value(9u, ${a.join(', ')})` }),
   // 相机矩阵带转动：Cycles 用 worldtocamera 变到相机空间再取长度，我方取到相机位置的距离；转动不改长度
@@ -1107,6 +1173,7 @@ FUNCTIONS.push(
   // 结果是单位向量，分量接近 0 时相消，量级 1
   svm('svm_node_set_bump', BUMP, 3, 4 * ULP1, { call: ([N, Ng, dP, hc, hx, hy, s, d, fw]) => `svm_node_set_bump(${N}, ${Ng}, ${dP}, ${hc}, ${hx}, ${hy}, ${s}, ${d}, false, ${fw})`, gen: bumpGen }),
   svm('svm_node_set_bump_inverted', BUMP, 3, 4 * ULP1, { wgsl: 'svm_node_set_bump', call: ([N, Ng, dP, hc, hx, hy, s, d, fw]) => `svm_node_set_bump(${N}, ${Ng}, ${dP}, ${hc}, ${hx}, ${hy}, ${s}, ${d}, true, ${fw})`, gen: bumpGen }),
+  svm('svm_node_set_bump_linked_normal', BUMP, 3, 4 * ULP1, { wgsl: 'svm_node_set_bump', call: ([N, Ng, dP, hc, hx, hy, s, d, fw]) => `svm_node_set_bump(${N}, ${Ng}, ${dP}, ${hc}, ${hx}, ${hy}, ${s}, ${d}, false, ${fw})`, gen: bumpGen }),
 );
 
 // 第四批（波纹、Voronoi 三维 F1、层权重、几何法线）。标准答案同在 cycles/ref_svm.h：调 wave.h、voronoi.h、fresnel.h、geometry.h 的
