@@ -1,0 +1,296 @@
+// Pixel rows start at the top. Depth is forward WebGPU device Z or positive view-axis metres.
+export function projection(camera, width, height) {
+  const { near, far, isOrthographicCamera: ortho = false } = camera;
+  if (![near, far].every(Number.isFinite) || near < 0 || (!ortho && near === 0) || near >= far || camera.reversedDepth) {
+    throw new RangeError('Expected forward depth and finite clip planes');
+  }
+  camera.updateProjectionMatrix?.();
+  const m = camera.projectionMatrix?.elements ?? camera.projectionMatrix;
+  const iy = m ? 1 / m[5] : Math.tan(camera.fov * Math.PI / 360);
+  const ix = m ? 1 / m[0] : iy * (camera.aspect ?? width / height);
+  const ox = m ? (ortho ? -m[12] : m[8]) : 0;
+  const oy = m ? (ortho ? -m[13] : m[9]) : 0;
+  if (!(ix > 0 && iy > 0) || ![ix, iy, ox, oy].every(Number.isFinite) || (ortho && !m)) {
+    throw new RangeError('Invalid camera projection');
+  }
+  return { near, far, ortho, ix, iy, ox, oy };
+}
+
+export function checkEncoding(encoding) {
+  if (!['device', 'linear-meters'].includes(encoding)) throw new RangeError('Unknown depth encoding');
+}
+
+export function viewDepth(d, encoding, { near, far, ortho }) {
+  checkEncoding(encoding);
+  if (encoding === 'linear-meters') return d > 0 && d < far ? d : far;
+  if (!(d >= 0 && d < 1)) return far;
+  return ortho ? near + d * (far - near) : near * far / (near + (1 - d) * (far - near));
+}
+
+export function viewPosition(u, v, z, p) {
+  const scale = p.ortho ? 1 : z;
+  return [(2 * u - 1 + p.ox) * p.ix * scale, (1 - 2 * v + p.oy) * p.iy * scale, -z];
+}
+
+export function checkTarget(color, depth, target) {
+  const { width, height } = target ?? {};
+  if (!target?.isRenderTarget || ![width, height].every(n => Number.isSafeInteger(n) && n > 0) ||
+      ![color, depth].every(t => t?.isTexture && t.image?.width === width && t.image?.height === height &&
+        !target.textures.includes(t) && t !== target.depthTexture)) throw new RangeError('Expected matching inputs and a separate output');
+}
+
+export function withTarget(renderer, draw) {
+  const before = renderer.getRenderTarget(), face = renderer.getActiveCubeFace?.(), level = renderer.getActiveMipmapLevel?.();
+  const mrt = renderer.getMRT?.();
+  try {
+    if (mrt) renderer.setMRT(null);
+    return draw();
+  } finally {
+    renderer.setRenderTarget(before, face, level);
+    renderer.setMRT?.(mrt ?? null);
+  }
+}
+
+export function screenPass(THREE, fragmentNode) {
+  const material = new THREE.NodeMaterial();
+  Object.assign(material, { fragmentNode, depthWrite: false, depthTest: false, toneMapped: false, blending: THREE.NoBlending });
+  return new THREE.QuadMesh(material);
+}
+
+// The host may draw the composite mesh in its own scene, with an unrelated camera.
+export function compositeMesh(THREE, pass, prepare) {
+  const { vec4, positionLocal } = THREE.TSL;
+  const object = new THREE.QuadMesh(pass.material);
+  object.frustumCulled = false;
+  object.material.vertexNode = vec4(positionLocal.xy, 0, 1);
+  object.material.uniforms = { tInput: { value: null }, tDepth: { value: null } };
+  object.onBeforeRender = renderer => {
+    const { tInput, tDepth } = object.material.uniforms;
+    prepare(renderer, { color: tInput.value, depth: tDepth.value, target: renderer.getRenderTarget() });
+  };
+  return object;
+}
+
+// Both post passes share this depth decoder. Loads are nearest even for a filterable color texture.
+export function depthNodes(THREE) {
+  const { uniformTexture, uniform, vec2, vec3, vec4, ivec2, textureSize, select } = THREE.TSL;
+  const depth = uniformTexture(), clip = uniform(new THREE.Vector2()), lens = uniform(new THREE.Vector4());
+  const ortho = uniform(false), device = uniform(false);
+  const near = clip.x, far = clip.y;
+  function unpack(uv) {
+    const size = vec2(textureSize(depth));
+    return vec4(depth.load(ivec2(uv.mul(size).floor().clamp(0, size.sub(1)))).setUpdateMatrix(false));
+  }
+  function meters(d) {
+    const fromDevice = select(ortho, near.add(d.mul(far.sub(near))), near.mul(far).div(near.add(d.oneMinus().mul(far.sub(near)))));
+    return select(device,
+      select(d.greaterThanEqual(0).and(d.lessThan(1)), fromDevice, far),
+      select(d.greaterThan(0).and(d.lessThan(far)), d, far));
+  }
+  function position(uv, z) {
+    const xy = uv.mul(vec2(2, -2)).add(vec2(-1, 1)).add(lens.zw).mul(lens.xy);
+    return vec3(xy.mul(select(ortho, 1, z)), z.negate());
+  }
+  function sync(p, encoding, map) {
+    clip.value.set(p.near, p.far);
+    lens.value.set(p.ix, p.iy, p.ox, p.oy);
+    ortho.value = p.ortho;
+    device.value = encoding === 'device';
+    depth.value = map;
+  }
+  return { unpack, meters, position, sync, near, far, lens, ortho, device };
+}
+
+const defaults = { enabled: true, radius: 1, bias: 0.03, strength: 0.9, samples: 12 };
+function controls(p) {
+  const within = (n, lo, hi) => Number.isFinite(n) && n >= lo && n <= hi;
+  if (!['obscurance', 'hbao'].includes(p.method) || typeof p.enabled !== 'boolean' || !within(p.radius, 0.01, 10) || !within(p.bias, 0, 2) ||
+      !within(p.strength, 0, 1) || !Number.isInteger(p.samples) || !within(p.samples, 1, 32)) throw new RangeError('Invalid AO controls');
+  return p;
+}
+
+// One weighted obscurance sample from the original card.
+export function horizonTap(delta, normal, z, radius, bias) {
+  const len = Math.hypot(...normal), dd = delta.reduce((sum, v) => sum + v * v, 0);
+  if (!(len > 0) || !Number.isFinite(len + dd)) return 0;
+  const lift = delta.reduce((sum, v, i) => sum + v * normal[i], 0) / len - 0.0004 * z - bias;
+  const t = Math.max(0, Math.min(1, (2.5 - dd / (radius * radius)) / 1.9));
+  return Math.max(0, lift) / (dd + 0.02) * t * t * (3 - 2 * t);
+}
+
+/** Replay one raw half-resolution texel, before half-float storage and bilateral filtering. */
+export function evaluateAOPixel({ depth, width, height, camera, depthEncoding = 'linear-meters', ...params }, x, y) {
+  const p = projection(camera, width, height), c = controls({ ...defaults, method: 'obscurance', ...params });
+  const w = Math.max(2, Math.floor(width/2)), h = Math.max(2, Math.floor(height/2));
+  if (![width,height].every(n => Number.isSafeInteger(n) && n > 0) || depth.length !== width*height ||
+      !Number.isInteger(x) || !Number.isInteger(y) || x < 0 || x >= w || y < 0 || y >= h) throw new RangeError('Invalid AO pixel');
+  const u = (x+0.5)/w, v = (y+0.5)/h;
+  const index = (s, n) => Math.min(n-1, Math.max(0, Math.floor(s*n)));
+  const read = (s,t) => viewDepth(depth[index(t,height)*width + index(s,width)], depthEncoding, p);
+  const surface = (s,t) => viewPosition(s,t,read(s,t),p);
+  const z = read(u,v), center = viewPosition(u,v,z,p);
+  const guide = p.ortho ? (p.far-z)/(p.far-p.near) : Math.min(1,p.near*(p.far/z-1)/(p.far-p.near));
+  if (guide <= 1e-5) return [1,0];
+  const sub = (a,b) => a.map((n,i) => n-b[i]);
+  function tangent(du,dv) {
+    const a = sub(surface(u+du,v+dv),center), b = sub(center,surface(u-du,v-dv));
+    return Math.abs(a[2]) < Math.abs(b[2]) ? a : b;
+  }
+  const a = tangent(1/w,0), b = tangent(0,-1/h);
+  const normal = [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+  const normalLength = Math.max(1e-20, Math.hypot(...normal)), hbao = c.method === 'hbao';
+  const r = c.radius*Math.max(0.5, Math.min(5,z*0.035)), fract = n => n-Math.floor(n), f = Math.fround;
+  const noise = fract(f(52.9829189*fract(f(f((x+0.5)*0.06711056)+f((h-y-0.5)*0.00583715)))));
+  let sum = 0;
+  for (let j=0; j<c.samples; j++) {
+    const t = (j+0.5)/c.samples, angle = 2*Math.PI*(noise+(hbao ? t : 3.7*t));
+    const taps = hbao ? 4 : 1;
+    let horizon = 0;
+    for (let k=1; k<=taps; k++) {
+      const step = (hbao ? k/taps : Math.sqrt(t))*0.5*r/(p.ortho ? 1 : z);
+      const s = u+Math.cos(angle)*step/p.ix, row = v-Math.sin(angle)*step/p.iy;
+      if (hbao && (s < 0 || s >= 1 || row < 0 || row >= 1)) continue;
+      if (read(s,row) >= p.far) continue;
+      const delta = sub(surface(s,row),center);
+      if (hbao) {
+        const distance = Math.hypot(...delta);
+        if (distance <= 0 || distance >= r) continue;
+        const height = delta.reduce((v,d,i) => v+d*normal[i],0)/normalLength;
+        const sine = Math.max(0,(height-z*0.0004-c.bias)/distance);
+        sum += Math.max(0,sine-horizon)*(1-(distance/r)**2);
+        horizon = Math.max(horizon,sine);
+      } else {
+        sum += horizonTap(delta,normal,z,r,c.bias);
+      }
+    }
+  }
+  const fade = Math.min(1, Math.max(0, (z-180)/240));
+  return [1-Math.min(1,sum*(hbao ? 1 : r*1.5)/c.samples)*(1-fade*fade*(3-2*fade)),guide];
+}
+
+export function create({ THREE, camera: sceneCamera, tracks }, params = {}) {
+  const { Fn, Loop, If, float, vec2, vec3, vec4, uv, uniform, uniformTexture, select, smoothstep, mix, screenCoordinate } = THREE.TSL;
+  let state = controls({ ...defaults, method: 'obscurance', ...params }), disposed = false;
+  const fallback = new THREE.PerspectiveCamera(params.fovYDeg ?? 40, 1, params.nearM ?? 0.1, params.farM ?? 100);
+  projection(fallback, 1, 1);
+  const uniforms = Object.fromEntries(Object.keys(defaults).map(k => [k, uniform(state[k], k === 'samples' ? 'int' : undefined)]));
+  const { radius, bias, samples, strength, enabled } = uniforms;
+  const cam = depthNodes(THREE), color = uniformTexture(), pixel = uniform(new THREE.Vector2());
+  const rt = () => new THREE.RenderTarget(1, 1, {
+    type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false,
+  });
+  const raw = rt(), blurX = rt(), filtered = rt();
+  const read = at => cam.meters(cam.unpack(at).r);
+  const surface = at => cam.position(at, read(at));
+  function guide(z) {
+    return select(cam.ortho, cam.far.sub(z).div(cam.far.sub(cam.near)),
+      cam.near.mul(cam.far.div(z.max(1e-20)).sub(1)).div(cam.far.sub(cam.near))).saturate();
+  }
+  const rawNode = (hbao = state.method === 'hbao') => Fn(() => {
+    const at = uv(), z = read(at).toVar(), g = guide(z).toVar();
+    const blocked = float(0).toVar();
+    If(g.greaterThan(1e-5), () => {
+      const center = cam.position(at, z).toVar();
+      const tangent = offset => {
+        const a = surface(at.add(offset)).sub(center), b = center.sub(surface(at.sub(offset)));
+        return select(a.z.abs().lessThan(b.z.abs()), a, b);
+      };
+      const n = tangent(vec2(pixel.x, 0)).cross(tangent(vec2(0, pixel.y.negate()))).toVar();
+      const normal = n.div(n.length().max(1e-20));
+      const r = radius.mul(z.mul(0.035).clamp(0.5, 5)).toVar();
+      const frag = vec2(screenCoordinate.x, pixel.y.reciprocal().sub(screenCoordinate.y));
+      const noise = frag.dot(vec2(0.06711056, 0.00583715)).fract().mul(52.9829189).fract();
+      Loop(samples, ({ i }) => {
+        const t = float(i).add(0.5).div(float(samples)), angle = t.mul(hbao ? 1 : 3.7).add(noise).mul(2 * Math.PI);
+        const stride = vec2(angle.cos(), angle.sin().negate()).mul(r).mul(0.5)
+          .div(cam.lens.xy.mul(select(cam.ortho, 1, z).max(1e-20)));
+        const horizon = hbao ? float(0).toVar() : null;
+        function accumulate(fraction) {
+          const tap = at.add(stride.mul(fraction)), distance = read(tap).toVar();
+          const delta = cam.position(tap, distance).sub(center).toVar(), dd = delta.dot(delta);
+          const lift = delta.dot(normal).sub(z.mul(0.0004)).sub(bias).max(0);
+          const hit = distance.lessThan(cam.far), relative = dd.div(r.mul(r));
+          if (hbao) {
+            const inside = tap.x.greaterThanEqual(0).and(tap.y.greaterThanEqual(0)).and(tap.x.lessThan(1)).and(tap.y.lessThan(1));
+            const sine = select(inside.and(hit).and(relative.lessThan(1)), lift.div(dd.max(1e-20).sqrt()), 0);
+            blocked.addAssign(sine.sub(horizon).max(0).mul(relative.oneMinus().saturate()));
+            horizon.assign(horizon.max(sine));
+          } else {
+            const fade = smoothstep(0.6, 2.5, relative).oneMinus();
+            // The original kernel extends the edge depth while reconstructing along the requested ray.
+            blocked.addAssign(select(hit, lift.mul(fade).div(dd.add(0.02)), 0));
+          }
+        }
+        if (hbao) Loop({ start: 1, end: 5, name: 'k' }, ({ k }) => accumulate(float(k).mul(0.25)));
+        else accumulate(t.sqrt());
+      });
+      blocked.assign(blocked.mul(hbao ? 1 : r.mul(1.5)).div(float(samples)).saturate().mul(smoothstep(180, 420, z).oneMinus()));
+    });
+    return vec4(blocked.oneMinus(), select(g.greaterThan(1e-5), g, 0), 0, 1);
+  })();
+  const rawPass = screenPass(THREE, rawNode());
+  const blur = (input, axis) => {
+    const field = uniformTexture(input);
+    return screenPass(THREE, Fn(() => {
+      const center = field.sample(uv()).rg, sum = center.r.mul(0.3).toVar(), weight = float(0.3).toVar();
+      for (const side of [-1, 1]) for (const [j, band] of [0.22, 0.10, 0.03].entries()) {
+        const tap = field.sample(uv().add(axis.mul(side * 1.35 * (j + 1)))).rg;
+        const w = select(tap.g.sub(center.g).abs().lessThanEqual(center.g.mul(0.035).add(1e-7)), band, 0);
+        sum.addAssign(tap.r.mul(w)); weight.addAssign(w);
+      }
+      return vec4(sum.div(weight), center.g, 0, 1);
+    })());
+  };
+  const horizontal = blur(raw.texture, vec2(pixel.x, 0)), vertical = blur(blurX.texture, vec2(0, pixel.y));
+  const field = uniformTexture(filtered.texture);
+  const compose = () => Fn(() => {
+    const base = color.load(screenCoordinate.xy).setUpdateMatrix(false), visible = select(guide(read(uv())).greaterThan(1e-5), field.sample(uv()).r, 1);
+    return select(enabled, vec4(base.rgb.mul(mix(1, visible, strength)).min(vec3(250)), base.a), base);
+  })();
+  const finish = screenPass(THREE, compose());
+  const object = compositeMesh(THREE, finish, (renderer, args) => passes(renderer, args, false));
+  object.name = 'post.ao';
+  let nativeDepth;
+  function setState(patch) {
+    if (disposed) throw new Error('AO disposed');
+    const next = controls({ ...state, ...patch });
+    for (const k of Object.keys(uniforms)) uniforms[k].value = next[k];
+    if (next.method !== state.method) {
+      rawPass.material.fragmentNode = rawNode(next.method === 'hbao');
+      rawPass.material.needsUpdate = true;
+    }
+    state = next;
+  }
+  function passes(renderer, { color: input, depth, camera = tracks?.camera ?? sceneCamera ?? fallback,
+    depthEncoding = depth?.isDepthTexture ? 'device' : 'linear-meters', target }, composeOutput) {
+    if (disposed) throw new Error('AO disposed');
+    checkTarget(input, depth, target); checkEncoding(depthEncoding);
+    const { width, height } = target;
+    if (camera === fallback) fallback.aspect = width / height;
+    const p = projection(camera, width, height), w = Math.max(2, Math.floor(width/2)), h = Math.max(2, Math.floor(height/2));
+    for (const layer of [raw, blurX, filtered]) {
+      if ([input, depth, target.texture].includes(layer.texture)) throw new RangeError('AO target feedback');
+    }
+    cam.sync(p, depthEncoding, depth); color.value = input;
+    if (nativeDepth !== Boolean(depth.isDepthTexture)) {
+      rawPass.material.fragmentNode = rawNode(); object.material.fragmentNode = compose();
+      rawPass.material.needsUpdate = object.material.needsUpdate = true;
+      nativeDepth = Boolean(depth.isDepthTexture);
+    }
+    pixel.value.set(1 / w, 1 / h);
+    for (const layer of [raw, blurX, filtered]) layer.setSize(w, h);
+    withTarget(renderer, () => {
+      for (const [pass, dest] of [[rawPass, raw], [horizontal, blurX], [vertical, filtered]]) {
+        renderer.setRenderTarget(dest); pass.render(renderer);
+      }
+      if (composeOutput) { renderer.setRenderTarget(target); finish.render(renderer); }
+    });
+    return { raw, blurX, filtered };
+  }
+  return { object, uniforms, setState, render: (renderer, args) => passes(renderer, args, true), dispose() {
+    if (disposed) return;
+    disposed = true;
+    for (const layer of [raw, blurX, filtered]) layer.dispose();
+    for (const pass of [rawPass, horizontal, vertical, object]) pass.material.dispose();
+  } };
+}
