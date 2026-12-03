@@ -1,5 +1,5 @@
 // 北冥引擎 · 离屏出片 · 出片宿主：在 Node + Dawn 里替作品模块建渲染器与渲染目标，按帧号渲一帧并读回像素。没有画布，也没有浏览器。
-//   createHost({ gpu, width, height, fps = 24, device, query = '' }) → Promise<Host>
+//   createHost({ gpu, width, height, fps = 24, device, query = '', depthBuffer = true }) → Promise<Host>
 //       query：交给作品 build 的查询串（同页面的 location.search，不带 ?），作品按它切预演、调试等模式
 //       gpu 来自 load.mjs 的 loadGpu()；给了 device 就共用它（一张卡上同时出多部片时共用一个 GPUDevice）
 //   Host.load(file)             动态导入作品模块（绝对路径）并调用（await）build({ THREE, TSL, renderer, width, height, fps, pipeline, query })；
@@ -23,7 +23,57 @@ function withInitLock(fn) {
   return run;
 }
 
-export async function createHost({ gpu, width, height, fps = 24, device, query = '' } = {}) {
+export function createRgbaReader({ device, width, height }) {
+  const rowBytes = width * 4;
+  const bytesPerRow = Math.ceil(rowBytes / 256) * 256;
+  const bufferSize = bytesPerRow * height;
+  const aligned = bytesPerRow === rowBytes;
+  const free = [];
+  let disposed = false;
+
+  return {
+    async readTexture(texture) {
+      if (disposed) throw new Error('RgbaReader 已释放');
+      const staging = free.pop() ?? device.createBuffer({
+        size: bufferSize, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      let reusable = false;
+      try {
+        const encoder = device.createCommandEncoder();
+        encoder.copyTextureToBuffer({ texture }, { buffer: staging, bytesPerRow }, { width, height, depthOrArrayLayers: 1 });
+        // 在第一次 await 前提交，下一帧可以立即复用渲染目标。
+        device.queue.submit([encoder.finish()]);
+        await staging.mapAsync(GPUMapMode.READ);
+        let pixels;
+        try {
+          const mapped = new Uint8Array(staging.getMappedRange());
+          if (aligned) {
+            pixels = mapped.slice();
+          } else {
+            pixels = new Uint8Array(rowBytes * height);
+            for (let row = 0; row < height; row++) {
+              const offset = row * bytesPerRow;
+              pixels.set(mapped.subarray(offset, offset + rowBytes), row * rowBytes);
+            }
+          }
+        } finally {
+          staging.unmap();
+        }
+        reusable = true;
+        return pixels;
+      } finally {
+        if (!reusable || disposed) staging.destroy();
+        else free.push(staging);
+      }
+    },
+    dispose() {
+      disposed = true;
+      while (free.length) free.pop().destroy();
+    },
+  };
+}
+
+export async function createHost({ gpu, width, height, fps = 24, device, query = '', depthBuffer = true } = {}) {
   const { THREE, TSL } = gpu;
   let ownsDevice = false;
   if (!device) {
@@ -68,9 +118,17 @@ export async function createHost({ gpu, width, height, fps = 24, device, query =
   device.addEventListener('uncapturederror', onGpuError);
   const check = () => { if (fault) throw fault; };
   renderer.setSize(width, height, false);
-  const target = new THREE.RenderTarget(width, height, { colorSpace: THREE.SRGBColorSpace });
+  const target = new THREE.RenderTarget(width, height, {
+    colorSpace: THREE.SRGBColorSpace, ...(depthBuffer === false ? { depthBuffer: false } : {}),
+  });
+  let targetNoDepth = null;
+  const targetFor = work => {
+    if (depthBuffer === false || work?.depthBuffer !== false) return target;
+    return targetNoDepth ??= new THREE.RenderTarget(width, height, { colorSpace: THREE.SRGBColorSpace, depthBuffer: false });
+  };
   const pipelines = [], works = [];
-  let yuvPacker = null;
+  let yuvPacker = null, rgbaReader = null;
+  const defaultReadback = renderer.readRenderTargetPixelsAsync;
   const pipeline = node => {
     const p = new THREE.RenderPipeline(renderer, node);
     p.outputColorTransform = false;
@@ -94,24 +152,35 @@ export async function createHost({ gpu, width, height, fps = 24, device, query =
     stepFrame(work, f) {
       check();
       clock.tick((f * 1000) / fps);
-      renderer.setRenderTarget(target);
+      const rt = targetFor(work);
+      renderer.setRenderTarget(rt);
       work.render(f);
       check();
     },
     renderFrame(work, f) {
       check();
       clock.tick((f * 1000) / fps);
-      renderer.setRenderTarget(target);
+      const rt = targetFor(work);
+      renderer.setRenderTarget(rt);
       work.render(f);
-      return renderer.readRenderTargetPixelsAsync(target, 0, 0, width, height).then(px => { check(); return px; });
+      const gpuTex = renderer.backend?.get?.(rt.texture)?.texture;
+      // 作品可以覆盖渲染器读回方法，自定义读回沿用原接口。
+      if (renderer.readRenderTargetPixelsAsync === defaultReadback && gpuTex &&
+          typeof device.createCommandEncoder === 'function' && globalThis.GPUBufferUsage && globalThis.GPUMapMode &&
+          (!gpuTex.format || gpuTex.format === 'rgba8unorm' || gpuTex.format === 'rgba8unorm-srgb')) {
+        rgbaReader ??= createRgbaReader({ device: renderer.backend.device, width, height });
+        return rgbaReader.readTexture(gpuTex).then(px => { check(); return px; });
+      }
+      return renderer.readRenderTargetPixelsAsync(rt, 0, 0, width, height).then(px => { check(); return px; });
     },
     renderFrameYuv(work, f) {
       check();
       clock.tick((f * 1000) / fps);
-      renderer.setRenderTarget(target);
+      const rt = targetFor(work);
+      renderer.setRenderTarget(rt);
       work.render(f);
       yuvPacker ??= createYuvPacker({ device: renderer.backend.device, width, height });
-      const gpuTex = renderer.backend.get(target.texture)?.texture;
+      const gpuTex = renderer.backend.get(rt.texture)?.texture;
       if (!gpuTex) throw new CliError('failure.gpu', '渲染目标未分配 GPU 纹理（作品 render(f) 没有向目标绘制任何内容）', null);
       return yuvPacker.packTexture(gpuTex).then(px => { check(); return px; });
     },
@@ -129,8 +198,10 @@ export async function createHost({ gpu, width, height, fps = 24, device, query =
       for (const w of works) { const p = run(() => w.dispose?.()); if (p) await p; }
       for (const p of pipelines) { const pr = run(() => p.dispose?.()); if (pr) await pr; }
       { const pr = run(() => yuvPacker?.dispose()); if (pr) await pr; }
+      { const pr = run(() => rgbaReader?.dispose()); if (pr) await pr; }
       { const pr = run(() => device.removeEventListener('uncapturederror', onGpuError)); if (pr) await pr; }
       { const pr = run(() => target.dispose()); if (pr) await pr; }
+      { const pr = run(() => targetNoDepth?.dispose()); if (pr) await pr; }
       { const pr = run(() => renderer.dispose()); if (pr) await pr; }
       if (ownsDevice) { const pr = run(() => device.destroy()); if (pr) await pr; }
       if (firstErr !== undefined) throw firstErr;
