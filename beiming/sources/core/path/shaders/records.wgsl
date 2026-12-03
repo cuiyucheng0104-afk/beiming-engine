@@ -7,6 +7,9 @@
 // tangent (w: bitangent sign), x: (texel density, object (bits), a particle's area, its emitter entry + 1 (bits; 0: it
 // is not light-sampled)).
 struct TriAttr { n0: vec4<f32>, n1: vec4<f32>, n2: vec4<f32>, uv: vec4<f32>, t: vec4<f32>, x: vec4<f32> };
+// 北冥：三角形属性的紧凑存法（编译开关 compact_attrs，scene.rs GpuTriAttrCompact）：三个角的法线，w 依次是材质号、物体号、
+// 发光表的号加 1（都是位）。读它的只有 pathtrace.wgsl 的 tri_attr
+struct TriAttrCompact { n0: vec4<f32>, n1: vec4<f32>, n2: vec4<f32> };
 
 // （北冥：上游每个像素一个写死的 `Pixel`（5 个 vec4）换成了步长可变的输出缓冲 film，定义在 film.wgsl。）
 

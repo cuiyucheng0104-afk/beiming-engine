@@ -3047,6 +3047,37 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("presets")
     }
 
+    /// 紧凑的三角形属性（gpu.rs `compact_attrs`）只省掉这样的内核不读的几格（要显卡，没有就跳过）：包里镜像实例、图案节点（倒角、
+    /// 遮蔽要查同一个物体）、三种灯都有，没有贴图与材质函数，走紧凑的存法；把补进省掉那几格的 0 换成随三角形变的 NaN，渲出来的颜色、
+    /// 降噪特征与辅助层逐位相同
+    #[test]
+    fn compact_attrs_leave_out_only_what_the_kernel_does_not_read() {
+        let p = pack(1, true);
+        let sc0 = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        assert!(crate::gpu::compact_attrs(crate::gpu::Kernel::new(&sc0, [0; crate::GROUPS]).features), "这个包要走紧凑的存法");
+        assert!(sc0.materials.iter().any(|m| m.pattern_count > 0), "要有图案节点");
+        let render = |g: &crate::gpu::Gpu| {
+            let mut sc = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+            let prep = crate::prepare(g, &mut sc, &mut vec![]);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, true, &mut vec![]).unwrap();
+            let aux = f.aux.as_ref().unwrap();
+            let bits = |v: &[[f32; 3]]| v.iter().flatten().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            (bits(&f.color), bits(&f.albedo), bits(&f.normal), bits(&aux.normal), aux.id.clone(), aux.depth.iter().map(|x| x.to_bits()).collect::<Vec<u32>>())
+        };
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let plain = render(&g);
+        assert!(plain.0.iter().any(|b| f32::from_bits(*b) > 0.0), "画面不是全黑");
+        let zeros = "    var a = TriAttr();\n    a.n0 = vec4<f32>(c.n0.xyz, 0.0);\n    a.n1 = vec4<f32>(c.n1.xyz, 0.0);\n    a.n2 = vec4<f32>(c.n2.xyz, 0.0);\n";
+        let nans = "    let q = bitcast<f32>(0x7fc00000u + i % 7u);\n    var a = TriAttr(vec4<f32>(q), vec4<f32>(q), vec4<f32>(q), vec4<f32>(q), vec4<f32>(q), vec4<f32>(q));\n    a.n0 = vec4<f32>(c.n0.xyz, q);\n    a.n1 = vec4<f32>(c.n1.xyz, q);\n    a.n2 = vec4<f32>(c.n2.xyz, q);\n";
+        let template = crate::gpu::kernel_template();
+        assert_eq!(template.matches(zeros).count(), 1, "紧凑存法的读法改了，这条测试跟着改");
+        let poisoned = crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()).unwrap().with_template(template.replace(zeros, nans));
+        assert!(plain == render(&poisoned), "紧凑的内核读了省掉的格子");
+    }
+
     /// 节点图端到端（要显卡，没有就跳过）：一张算出常数的图渲出来，与把那几个常数直接写进材质参数的包逐字节相同；
     /// 拿掉图、参数不动就不同（图确实改了材质）。图里的数都取二进制下精确的，两边的浮点结果相同。
     /// 没有节点图的包编出的内核不带节点图的代码；清单里的 graph 读得出来，带了图而又带图案节点的材质读入时就不收。

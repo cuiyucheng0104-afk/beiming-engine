@@ -385,6 +385,22 @@ pub struct GpuTriAttr {
     pub x: [f32; 4],  // texture LOD constant 0.5*log2(uv area / world area), object index (bits), a particle's area, its emitter entry + 1 (bits; 0: not light-sampled)
 }
 
+/// 北冥：三角形属性的紧凑存法（records.wgsl `TriAttrCompact`，gpu.rs `compact_attrs`）：三个角的法线，w 依次是材质号、物体号、
+/// 发光表的号加 1（都是位），每个三角形 48 字节。没有贴图、材质函数、不透明粒子的内核只读 `GpuTriAttr` 里的这几样。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuTriAttrCompact {
+    pub n0: [f32; 4],
+    pub n1: [f32; 4],
+    pub n2: [f32; 4],
+}
+
+impl From<&GpuTriAttr> for GpuTriAttrCompact {
+    fn from(a: &GpuTriAttr) -> Self {
+        GpuTriAttrCompact { n0: [a.n0[0], a.n0[1], a.n0[2], a.uv[3]], n1: [a.n1[0], a.n1[1], a.n1[2], a.x[1]], n2: [a.n2[0], a.n2[1], a.n2[2], a.x[3]] }
+    }
+}
+
 /// 北冥：材质记录（pathtrace.wgsl `Material`）是进缓冲的格式，26 个 vec4，总长度冻结：前 18 个是上游的，后 8 个
 /// 是照 Cycles 移植的闭包要的，以后只能往 `reserved` 里填。默认值是手写的（下面的 `Default`）：新字段的正确默认值
 /// 不全是 0，所以每个构造处都要以 `..Default::default()` 收尾。

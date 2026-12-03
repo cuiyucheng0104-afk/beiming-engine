@@ -18,11 +18,11 @@
 
 use beiming_core_path::bvh;
 use beiming_core_path::gpu::{
-    kernel_template, kernel_wgsl, tlas_rows, Gpu, GpuOptions, KernelSwitches, KernelVariant, Params,
+    compact_attrs, kernel_template, kernel_wgsl, tlas_rows, Gpu, GpuOptions, KernelSwitches, KernelVariant, Params,
     F_INST, F_PROC, F_SUBSURFACE,
 };
 use beiming_core_path::procasset::ProcBlob;
-use beiming_core_path::scene::{proc_layout, GpuTriAttr, Instance, ProcObject};
+use beiming_core_path::scene::{proc_layout, GpuTriAttr, GpuTriAttrCompact, Instance, ProcObject};
 use glam::{Mat4, Vec3, Vec3A};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -163,6 +163,12 @@ fn trace_local_closest_static_and_codegen_checks() {
         let entry_name = msl_info.entry_point_names[0].as_ref().unwrap();
         assert!(msl_src.contains(&format!("kernel void {entry_name}(")));
     }
+}
+
+/// 三角形属性按探针内核的存法上传（这里的特性位没有贴图、材质函数、不透明粒子：紧凑的存法，`compact_attrs`）
+fn attr_bytes(attrs: &[GpuTriAttr]) -> Vec<u8> {
+    assert!(compact_attrs(F_SUBSURFACE | F_PROC | F_INST));
+    attrs.iter().flat_map(|a| bytemuck::bytes_of(&GpuTriAttrCompact::from(a)).to_vec()).collect()
 }
 
 fn tri_attr(object: u32) -> GpuTriAttr {
@@ -427,7 +433,7 @@ fn trace_local_closest_sw_and_hw_parity_on_gpu() {
         });
         let params_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&params), usage: wgpu::BufferUsages::UNIFORM });
         let verts_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&ordered_verts), usage: wgpu::BufferUsages::STORAGE });
-        let attrs_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&ordered_attrs), usage: wgpu::BufferUsages::STORAGE });
+        let attrs_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: &attr_bytes(&ordered_attrs), usage: wgpu::BufferUsages::STORAGE });
         let nodes_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&tree.nodes), usage: wgpu::BufferUsages::STORAGE });
         let tables_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: &tables_bytes, usage: wgpu::BufferUsages::STORAGE });
         let words_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&proc_words), usage: wgpu::BufferUsages::STORAGE });
@@ -711,7 +717,7 @@ fn trace_local_closest_sw_and_hw_parity_on_gpu() {
         source: wgpu::ShaderSource::Wgsl(hw_wgsl.into()),
     });
     let params_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&params), usage: wgpu::BufferUsages::UNIFORM });
-    let attrs_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&hw_attrs), usage: wgpu::BufferUsages::STORAGE });
+    let attrs_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: &attr_bytes(&hw_attrs), usage: wgpu::BufferUsages::STORAGE });
     let tables_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: &tables_bytes, usage: wgpu::BufferUsages::STORAGE });
     let words_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&proc_words), usage: wgpu::BufferUsages::STORAGE });
 

@@ -41,6 +41,8 @@
 //                         将 `MAX_CLOSURE` 扩至 6 并按指针传着色点，非此类场景关闭保持 `MAX_CLOSURE = 4` 与逐字不变的着色器源码
 //   n2_vol_homo           北冥：场景含 Cycles 均质体积（`FEAT & F_VOL_HOMO != 0`）：启均质体积表、体积堆栈、Beer-Lambert 阴影与等角/距离 MIS，
 //                         与上游 ThreeRT 的 `F_MEDIA` 物理隔离，无均质体积场景逐字不变
+//   compact_attrs         北冥：场景没有贴图、材质函数、不透明粒子（`FEAT & (F_TEX | F_FUNC | F_PEMIT) == 0`，gpu.rs `compact_attrs`）：
+//                         三角形属性用紧凑的存法（records.wgsl `TriAttrCompact`），内核经 `tri_attr` 读
 // The numbers a variant is compiled for are WESL constants (`import constants::`, gpu.rs `KernelVariant::constants`): the
 // uniform tables' lengths, the loop guard's limit.
 //
@@ -317,7 +319,22 @@ struct Light { pos: vec4<f32>, dir: vec4<f32>, color: vec4<f32>, ext: vec4<f32>,
 
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read> tri_verts: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> attrs: array<TriAttr>;
+@if(!compact_attrs) @group(0) @binding(2) var<storage, read> attrs: array<TriAttr>;
+@if(compact_attrs) @group(0) @binding(2) var<storage, read> attrs: array<TriAttrCompact>;
+// 北冥：三角形 i 的属性。内核读三角形属性都经这里。紧凑的存法只有三个角的法线、材质号、物体号与发光表的号：贴图坐标、切线、
+// 贴图取级常数与粒子的面积只在贴图（F_TEX）、材质函数（F_FUNC）、不透明粒子（F_PEMIT）之下读，没有这三样的内核用不着，补 0
+@if(!compact_attrs) fn tri_attr(i: u32) -> TriAttr { return attrs[i]; }
+@if(compact_attrs) fn tri_attr(i: u32) -> TriAttr {
+    let c = attrs[i];
+    var a = TriAttr();
+    a.n0 = vec4<f32>(c.n0.xyz, 0.0);
+    a.n1 = vec4<f32>(c.n1.xyz, 0.0);
+    a.n2 = vec4<f32>(c.n2.xyz, 0.0);
+    a.uv.w = c.n0.w;
+    a.x.y = c.n1.w;
+    a.x.w = c.n2.w;
+    return a;
+}
 // (Software traversal's trees: hardware traversal has no binding for them.)
 @if(!hwrt) @group(0) @binding(3) var<storage, read> nodes: array<Node>;
 @group(0) @binding(7) var textures: texture_2d_array<f32>;

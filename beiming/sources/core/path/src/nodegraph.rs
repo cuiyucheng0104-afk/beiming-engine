@@ -1505,7 +1505,7 @@ pub fn kernel_code(graphs: &[(u32, String)]) -> (String, String) {
         cases.push_str(&format!("            case {list}: {{ return node_graph_{k}(sd, r.inputs, width); }}\n"));
     }
     let dispatch = format!(
-        "    if (!is_proc(h)) {{\n        var graph_attr = attrs[h.tri];\n        if (has(F_INST) && h.inst != NO_INST) {{ graph_attr = inst_attr(instance_at(h.inst), graph_attr); }}\n        switch (bitcast<u32>(graph_attr.uv.w)) {{\n{cases}            default: {{}}\n        }}\n    }}\n"
+        "    if (!is_proc(h)) {{\n        var graph_attr = tri_attr(h.tri);\n        if (has(F_INST) && h.inst != NO_INST) {{ graph_attr = inst_attr(instance_at(h.inst), graph_attr); }}\n        switch (bitcast<u32>(graph_attr.uv.w)) {{\n{cases}            default: {{}}\n        }}\n    }}\n"
     );
     (functions, dispatch)
 }

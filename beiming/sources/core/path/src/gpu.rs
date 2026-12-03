@@ -810,7 +810,7 @@ impl KernelVariant {
     }
 
     /// The flags of the kernel's conditional translation (pathtrace.wgsl's head).
-    pub fn flags(&self) -> [(&'static str, bool); 18] {
+    pub fn flags(&self) -> [(&'static str, bool); 19] {
         let k = &self.switches;
         [
             ("hwrt", self.hwrt),
@@ -831,6 +831,7 @@ impl KernelVariant {
             ("n2_closures", (self.features & (F_TRANSMISSION | F_SUBSURFACE | F_CLOSURE_GRAPH)) != 0),
             ("n2_subsurface", (self.features & F_SUBSURFACE) != 0),
             ("n2_vol_homo", (self.features & F_VOL_HOMO) != 0),
+            ("compact_attrs", compact_attrs(self.features)),
         ]
     }
 
@@ -1569,8 +1570,16 @@ fn light_tiles_of(var: Option<&str>, android: bool) -> bool {
 }
 /// Local lights the kernel sums exactly (pathtrace.wgsl `RIS_EXACT`; the test below holds the two together).
 pub const RIS_EXACT: usize = 8;
-/// The features that change the kernel's source (an `@if` flag) rather than switch code in it (`FEAT`).
-pub const F_SOURCE: u32 = F_TRANSMISSION | F_SUBSURFACE | F_VOL_HOMO | F_CLOSURE_GRAPH;
+/// The features that change the kernel's source (an `@if` flag) rather than switch code in it (`FEAT`). 北冥：贴图、材质函数、
+/// 不透明粒子也在内（它们都没有的内核用紧凑的三角形属性，`compact_attrs`）。
+pub const F_SOURCE: u32 = F_TRANSMISSION | F_SUBSURFACE | F_VOL_HOMO | F_CLOSURE_GRAPH | F_TEX | F_FUNC | F_PEMIT;
+
+/// 北冥：内核读三角形属性里的贴图坐标、切线、贴图取级常数与粒子面积，只在贴图（`F_TEX`）、材质函数（`F_FUNC`）、不透明粒子
+/// （`F_PEMIT`）之下。三样都没有的场景，三角形属性用紧凑的存法（`scene::GpuTriAttrCompact`，每个三角形 48 字节，原来 96 字节；
+/// WESL 开关 `compact_attrs`，pathtrace.wgsl `tri_attr`）：内核读到的各格与完整存法逐位相同，画面不变。
+pub fn compact_attrs(features: u32) -> bool {
+    features & (F_TEX | F_FUNC | F_PEMIT) == 0
+}
 /// The sky's aerial perspective (SkyAtmosphere `aerialPerspective`; pathtrace.wgsl `aerial_tr`) on every path segment
 /// that ends on a surface: compiled out where no scene has it. (Bit 23 is left to INSTANCE_BIT below.)
 pub const F_AERIAL: u32 = 1 << 24;
@@ -1960,6 +1969,15 @@ impl Gpu {
         })
     }
 
+    /// 北冥：测试用：内核模板换成 `src`，共用的模块照它重编（比对两种内核写法渲出来是否逐位相同的测试用）。
+    #[cfg(test)]
+    pub(crate) fn with_template(mut self, src: String) -> Gpu {
+        let wgsl = kernel_wgsl(&src, &KernelVariant { merged: self.merged, uniform_tables: self.uniform_tables, whole_tables: self.whole_tables, guard: loop_guard_of(false), ..KernelVariant::new(self.hwrt, self.switches, 0) });
+        self.module = unsafe { self.device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some("pathtrace"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) }, kernel_checks()) };
+        self.source = src;
+        self
+    }
+
     /// 北冥：只读校验内核与可选材质函数的 WESL 翻译及真实 GPU/Naga 着色器编译，
     /// 不污染常驻模块或管线缓存、不 panic、不毒化锁；成功返回校验耗时（毫秒）。
     #[cfg(not(target_arch = "wasm32"))]
@@ -2070,11 +2088,15 @@ impl Gpu {
             d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: data, usage })
         };
         let records: Vec<crate::scene::GpuInstance> = scene.gpu_instances.iter().chain(&scene.proc_records).copied().collect();
+        let kernel = Kernel::new(scene, groups);
+        // 北冥：三角形属性的存法跟着内核走（`compact_attrs`）
+        let compact = compact_attrs(kernel.features);
+        let attr_bytes = (scene.attrs.len() * if compact { std::mem::size_of::<crate::scene::GpuTriAttrCompact>() } else { std::mem::size_of::<crate::scene::GpuTriAttr>() }) as u64;
         // 北冥：最大的三块在建之前先对设备的上限（`storage_fits`；过程几何那一块 `upload_words` 自己查）。离线渲染不在原地改几何，
         // 三角形、实例记录、物体表都不留编辑余量
         let limit = d.limits().max_storage_buffer_binding_size as u64;
         storage_fits("三角形顶点", std::mem::size_of_val(tri_verts) as u64, limit)?;
-        storage_fits("三角形属性", std::mem::size_of_val(&scene.attrs[..]) as u64, limit)?;
+        storage_fits("三角形属性", attr_bytes, limit)?;
         storage_fits("加速结构节点", nodes.len() as u64, limit)?;
         let st = wgpu::BufferUsages::STORAGE;
         let edit = st | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
@@ -2087,14 +2109,26 @@ impl Gpu {
         let b_prev = buf("prev verts", bytemuck::cast_slice(prev), edit);
         // The vertex colours' bytes on the GPU.
         timings.push(("vcolor_mb".into(), (scene.gpu_vcolors.len() * 4) as f64 / (1 << 20) as f64));
-        let b_attrs = buf("attrs", bytemuck::cast_slice(&scene.attrs), edit);
+        // 北冥：紧凑的存法直接写进新缓冲的映射，不在处理器上另拷一份
+        let b_attrs = if compact && !scene.attrs.is_empty() {
+            let b = d.create_buffer(&wgpu::BufferDescriptor { label: Some("attrs"), size: attr_bytes, usage: edit, mapped_at_creation: true });
+            {
+                let mut m = b.slice(..).get_mapped_range_mut().expect("mapped at creation");
+                let (records, _) = m.slice(..).into_chunks::<{ std::mem::size_of::<crate::scene::GpuTriAttrCompact>() }>();
+                records.write_iter(scene.attrs.iter().map(|a| bytemuck::cast(crate::scene::GpuTriAttrCompact::from(a))));
+            }
+            b.unmap();
+            b
+        } else {
+            buf("attrs", bytemuck::cast_slice(&scene.attrs), edit)
+        };
         // 北冥：三角形两块缓冲实际分配的字节数（`pack-info --upload` 的显存账）
         timings.push(("verts_bytes".into(), b_verts.size() as f64));
         timings.push(("attrs_bytes".into(), b_attrs.size() as f64));
         let b_nodes = buf("nodes", nodes, st);
         // What the triangles hold on the GPU besides their BLASes: vertices (a, b, c), attributes, the software BVH's nodes
         // (ROADMAP § 6 step 2's table: a meshed representation against voxel data).
-        timings.push(("tri_data_mb".into(), (std::mem::size_of_val(tri_verts) + std::mem::size_of_val(&scene.attrs[..]) + nodes.len()) as f64 / (1 << 20) as f64));
+        timings.push(("tri_data_mb".into(), (std::mem::size_of_val(tri_verts) as u64 + attr_bytes + nodes.len() as u64) as f64 / (1 << 20) as f64));
         let (words, region_words) = self.upload_words(scene, env_cdf, timings)?;
         // Density grids: field A of each in the atlas (stacked along z), their data.
         let grids = (!scene.grids.is_empty()).then(|| {
@@ -2408,7 +2442,6 @@ impl Gpu {
         });
         let bg_parts = BindParts { nodes: b_nodes, tex_view, env_view, sampler, grid_view };
         let bg = self.scene_bind_group(&SceneBuffers { params: &b_params, verts: &b_verts, attrs: &b_attrs, heap: &heap, words: &words, prev_verts: &b_prev, film: &b_film, parts: &bg_parts, accel: accel.as_ref(), uniform: uniform.as_ref() });
-        let kernel = Kernel::new(scene, groups);
         self.queue.submit([]);
         self.device.poll(wgpu::PollType::wait_indefinitely())?;
         timings.push(("upload_ms".into(), t0.elapsed().as_secs_f64() * 1000.0));
