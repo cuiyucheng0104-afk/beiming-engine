@@ -11,9 +11,13 @@ function positive(value, name) {
 function projectionScale(camera) {
   if (!camera?.isPerspectiveCamera && !camera?.isOrthographicCamera) throw bad('camera');
   positive(camera.zoom, 'zoom');
-  const y = camera.projectionMatrix?.elements?.[5];
-  if (!Number.isFinite(y) || y === 0) throw bad('projection scale');
-  return Math.abs(y);
+  const elements = camera.projectionMatrix?.elements;
+  if (elements?.length !== 16) throw bad('projection matrix');
+  for (let i = 0; i < 16; i++) {
+    if (!Number.isFinite(elements[i])) throw bad('projection matrix');
+  }
+  if (elements[0] === 0 || elements[5] === 0) throw bad('projection scale');
+  return Math.abs(elements[5]);
 }
 
 export function computeMinPxClamp({

@@ -11,13 +11,16 @@ function checkLens(near, far, orthographic) {
 }
 
 /** Invert normalized WebGPU depth to positive view-space metres. */
-export function linearizeDeviceDepth(depth, near, far, projection = 'perspective') {
+export function linearizeDeviceDepth(depth, near, far, projection = 'perspective', reversedDepth = false) {
   if (!Number.isFinite(depth) || depth < 0 || depth > 1) throw bad('device depth');
   if (projection !== 'perspective' && projection !== 'orthographic') throw bad('projection');
+  if (typeof reversedDepth !== 'boolean') throw bad('reversedDepth');
   const ortho = projection === 'orthographic';
   checkLens(near, far, ortho);
-  if (ortho) return (1 - depth) * near + depth * far;
-  return far * (near / ((1 - depth) * far + depth * near));
+  const nearWeight = reversedDepth ? depth : 1 - depth;
+  const farWeight = reversedDepth ? 1 - depth : depth;
+  if (ortho) return nearWeight * near + farWeight * far;
+  return far * (near / (nearWeight * far + farWeight * near));
 }
 
 // Point-load a single opaque texel. Interpolation across silhouettes mixes unrelated surfaces.
@@ -28,11 +31,15 @@ function fragment(TSL, depthTexture, mode, { uNear, uFar, uSoftness }) {
   let sceneDepth = sample;
   if (mode === 'deviceDepth') {
     const projection = TSL.cameraProjectionMatrix;
-    const d = TSL.select(projection.element(2).z.greaterThan(0), sample.oneMinus(), sample);
+    const reversed = projection.element(2).z.greaterThan(0);
+    // Preserve small reversed-depth samples; 1 - (1 - sample) loses distant intersections in f32.
+    const complement = sample.oneMinus();
+    const nearWeight = TSL.select(reversed, sample, complement);
+    const farWeight = TSL.select(reversed, complement, sample);
     const ortho = projection.element(3).w.equal(1);
-    const denominator = d.oneMinus().mul(uFar).add(d.mul(uNear));
+    const denominator = nearWeight.mul(uFar).add(farWeight.mul(uNear));
     const perspectiveDepth = uFar.mul(uNear.div(TSL.select(ortho, 1, denominator)));
-    sceneDepth = TSL.select(ortho, TSL.mix(uNear, uFar, d), perspectiveDepth);
+    sceneDepth = TSL.select(ortho, nearWeight.mul(uNear).add(farWeight.mul(uFar)), perspectiveDepth);
   }
   const fade = sceneDepth.add(TSL.positionView.z).div(uSoftness).saturate();
   return TSL.vec4(TSL.vec3(fade), fade);

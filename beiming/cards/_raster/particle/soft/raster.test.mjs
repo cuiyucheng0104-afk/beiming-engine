@@ -18,6 +18,8 @@ test('device depth round trips through WebGPU projections, including both clippi
     const projection = camera.isOrthographicCamera ? 'orthographic' : 'perspective';
     for (const d of [0, 0.1, 0.5, 0.92, 0.999, 1]) {
       const meters = linearizeDeviceDepth(d, near, far, projection);
+      const reversed = linearizeDeviceDepth(1 - d, near, far, projection, true);
+      assert.ok(Math.abs(reversed - meters) < 1e-10);
       const point = new THREE.Vector3(0.2, -0.1, -meters).project(camera);
       assert.ok(Math.abs(point.z - d) < 1e-12);
       if (camera.isPerspectiveCamera) {
@@ -33,6 +35,30 @@ test('device depth round trips through WebGPU projections, including both clippi
     assert.equal(computeSoftDepthFade(scene, 10, 2), expected);
     assert.equal(computeSoftDepthFade(scene, 10, 2), original.computeSoftViewZ(-10, -scene, 2));
   }
+});
+
+test('f32 reversed depth preserves both sides of a 2000 m occluder', () => {
+  const f32 = Math.fround;
+  const near = f32(0.3), far = 4000, softness = f32(0.1);
+  const projection = new THREE.Matrix4().makePerspective(-1, 1, 1, -1, 0.3, far, THREE.WebGPUCoordinateSystem, true);
+  const sample = f32(new THREE.Vector3(0, 0, -2000).applyMatrix4(projection).z);
+  const complement = f32(1 - sample);
+  const denominator = f32(f32(sample * far) + f32(complement * near));
+  const meters = f32(far * f32(near / denominator));
+  assert.equal(meters, 2000);
+  const cpuMeters = linearizeDeviceDepth(sample, near, far, 'perspective', true);
+  assert.equal(f32(cpuMeters), meters);
+  assert.equal(computeSoftDepthFade(cpuMeters, 1999.9, softness), 1);
+  assert.equal(computeSoftDepthFade(cpuMeters, 2000.1, softness), 0);
+
+  const fade = (surface, particle) => Math.max(0, Math.min(1, f32(f32(surface - f32(particle)) / softness)));
+  const front = fade(meters, 1999.9);
+  // The front vertex rounds up to 1999.9000244140625 m in f32, within one position ULP of full opacity.
+  assert.ok(Math.abs(front - 1) <= 2 ** -13 / softness);
+  assert.equal(Math.round(front * 255), 255);
+  assert.equal(fade(meters, 2000.1), 0);
+  const lossy = f32(linearizeDeviceDepth(complement, near, far));
+  assert.equal(fade(lossy, 2000.1), 1);
 });
 
 test('uniform changes are atomic, camera clipping stays live, borrowed textures survive disposal', () => {
@@ -81,34 +107,42 @@ test('uniform changes are atomic, camera clipping stays live, borrowed textures 
 
 test('missing inputs, undefined projections and non-positive soft distances fail closed', () => {
   for (const args of [[-0.01, 1, 2], [1.01, 1, 2], [NaN, 1, 2], [0, 0, 2],
-    [0.5, 1, Infinity], [0.5, 1, 2, 'unknown']]) {
+    [0.5, 1, Infinity], [0.5, 1, 2, 'unknown'], [0.5, 1, 2, 'perspective', 'true']]) {
     assert.throws(() => linearizeDeviceDepth(...args), invalid);
   }
   for (const softness of [0, -1, NaN, Infinity]) assert.throws(() => computeSoftDepthFade(2, 1, softness), invalid);
   assert.throws(() => create({ THREE }), invalid);
 });
 
-test('WebGPU opaque depth and linear metres yield the same continuous intersection', async (t) => {
-  const size = 64;
+async function openPixelRenderer(t, size, reversedDepthBuffer = false) {
   const probe = await probeOffscreenGpu();
   if (!probe.available) return t.skip(probe.reason);
   assert.equal(probe.THREE.REVISION, '187');
-  const device = await probe.adapter.requestDevice({ requiredFeatures: [...probe.adapter.features] });
   const prevSelf = Object.getOwnPropertyDescriptor(globalThis, 'self');
-  globalThis.self = { requestAnimationFrame: () => 1, cancelAnimationFrame() {} };
-  const canvas = { width: size, height: size, style: {}, addEventListener() {}, removeEventListener() {} };
-  const renderer = new THREE.WebGPURenderer({ canvas, device, antialias: false });
+  let renderer;
+  const device = await probe.adapter.requestDevice({ requiredFeatures: [...probe.adapter.features] });
   t.after(async () => {
-    try { if (renderer.initialized) await renderer.dispose(); }
+    try { if (renderer?.initialized) await renderer.dispose(); }
     finally {
       device.destroy();
       if (prevSelf) Object.defineProperty(globalThis, 'self', prevSelf);
       else delete globalThis.self;
     }
   });
+  globalThis.self = { requestAnimationFrame: () => 1, cancelAnimationFrame() {} };
+  const canvas = { width: size, height: size, style: {}, addEventListener() {}, removeEventListener() {} };
+  renderer = new THREE.WebGPURenderer({ canvas, device, antialias: false, reversedDepthBuffer });
   await renderer.init();
   assert.equal(renderer.backend.isWebGPUBackend, true);
   device.pushErrorScope('validation');
+  return { renderer, device };
+}
+
+test('WebGPU opaque depth and linear metres yield the same continuous intersection', async (t) => {
+  const size = 64;
+  const gpu = await openPixelRenderer(t, size);
+  if (!gpu) return;
+  const { renderer, device } = gpu;
 
   const depthTexture = new THREE.DepthTexture(size, size, THREE.UnsignedIntType);
   const opaqueTarget = new THREE.RenderTarget(size, size, { type: THREE.HalfFloatType, depthTexture });
@@ -158,6 +192,44 @@ test('WebGPU opaque depth and linear metres yield the same continuous intersecti
     card.dispose();
     surface.material.dispose();
     surface.geometry.dispose();
+    opaqueTarget.dispose();
+    target.dispose();
+  }
+});
+
+test('WebGPU reversed float depth keeps the front particle opaque and hides the one behind', async (t) => {
+  const size = 8;
+  const gpu = await openPixelRenderer(t, size, true);
+  if (!gpu) return;
+  const { renderer, device } = gpu;
+  const camera = new THREE.PerspectiveCamera(60, 1, 0.3, 4000);
+  const depthTexture = new THREE.DepthTexture(size, size, THREE.FloatType);
+  const opaqueTarget = new THREE.RenderTarget(size, size, { depthTexture });
+  const target = new THREE.RenderTarget(size, size);
+  const wall = new THREE.Mesh(new THREE.PlaneGeometry(4000, 4000), new THREE.MeshBasicNodeMaterial());
+  const opaque = new THREE.Scene(), particles = new THREE.Scene();
+  wall.position.z = -2000;
+  opaque.add(wall);
+  const card = create({ THREE, depthTexture }, { softnessM: 0.1 });
+  card.object.scale.setScalar(4000);
+  particles.add(card.object);
+  try {
+    renderer.setClearColor(0, 0);
+    renderer.setRenderTarget(opaqueTarget);
+    renderer.render(opaque, camera);
+    assert.equal(camera.reversedDepth, true);
+    renderer.setRenderTarget(target);
+    for (const [distance, alpha] of [[1999.9, 255], [2000.1, 0]]) {
+      card.object.position.z = -distance;
+      renderer.render(particles, camera);
+      const pixel = await renderer.readRenderTargetPixelsAsync(target, size / 2, size / 2, 1, 1);
+      assert.equal(pixel[3], alpha, `particle at ${distance} m`);
+    }
+    assert.equal(await device.popErrorScope(), null);
+  } finally {
+    card.dispose();
+    wall.geometry.dispose();
+    wall.material.dispose();
     opaqueTarget.dispose();
     target.dispose();
   }

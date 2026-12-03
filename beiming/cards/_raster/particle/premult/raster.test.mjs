@@ -76,19 +76,20 @@ test('WebGPU blends sparks and smoke over translucent color including radial fal
   const probe = await probeOffscreenGpu();
   if (!probe.available) return t.skip(probe.reason);
   assert.equal(probe.THREE.REVISION, '187');
-  const device = await probe.adapter.requestDevice({ requiredFeatures: [...probe.adapter.features] });
   const prevSelf = Object.getOwnPropertyDescriptor(globalThis, 'self');
-  globalThis.self = { requestAnimationFrame: () => 1, cancelAnimationFrame() {} };
-  const canvas = { width: size, height: size, style: {}, addEventListener() {}, removeEventListener() {} };
-  const renderer = new THREE.WebGPURenderer({ canvas, device, antialias: false });
+  let renderer;
+  const device = await probe.adapter.requestDevice({ requiredFeatures: [...probe.adapter.features] });
   t.after(async () => {
-    try { if (renderer.initialized) await renderer.dispose(); }
+    try { if (renderer?.initialized) await renderer.dispose(); }
     finally {
       device.destroy();
       if (prevSelf) Object.defineProperty(globalThis, 'self', prevSelf);
       else delete globalThis.self;
     }
   });
+  globalThis.self = { requestAnimationFrame: () => 1, cancelAnimationFrame() {} };
+  const canvas = { width: size, height: size, style: {}, addEventListener() {}, removeEventListener() {} };
+  renderer = new THREE.WebGPURenderer({ canvas, device, antialias: false });
   await renderer.init();
   assert.equal(renderer.backend.isWebGPUBackend, true);
   device.pushErrorScope('validation');

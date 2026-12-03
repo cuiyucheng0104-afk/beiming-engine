@@ -71,24 +71,52 @@ test('zero area, singular projections and non-finite dimensions fail closed', ()
   card.dispose();
 });
 
+test('degenerate horizontal scales and malformed projection matrices fail before drawing', () => {
+  const card = create({ THREE });
+  const camera = new THREE.PerspectiveCamera();
+  try {
+    for (const invalidCamera of [new THREE.PerspectiveCamera(60, 0, 0.1, 100),
+      new THREE.OrthographicCamera(1, 1, 2, -2, 0, 100)]) {
+      assert.throws(() => create({ THREE, camera: invalidCamera }), invalid);
+      assert.throws(() => card.object.onBeforeRender(null, null, invalidCamera), invalid);
+    }
+    const evaluate = () => computeMinPxClamp({ worldSize: 0.08, depth: 20, camera });
+    const elements = camera.projectionMatrix.elements;
+    for (let i = 0; i < 16; i++) {
+      const originalValue = elements[i];
+      elements[i] = NaN;
+      assert.throws(evaluate, invalid);
+      elements[i] = originalValue;
+    }
+    elements[0] = 0;
+    assert.throws(evaluate, invalid);
+    camera.updateProjectionMatrix();
+    elements.pop();
+    assert.throws(evaluate, invalid);
+  } finally {
+    card.dispose();
+  }
+});
+
 test('WebGPU keeps a four-pixel billboard and conserves integrated light under both projections', async (t) => {
   const size = 64;
   const probe = await probeOffscreenGpu();
   if (!probe.available) return t.skip(probe.reason);
   assert.equal(probe.THREE.REVISION, '187');
-  const device = await probe.adapter.requestDevice({ requiredFeatures: [...probe.adapter.features] });
   const prevSelf = Object.getOwnPropertyDescriptor(globalThis, 'self');
-  globalThis.self = { requestAnimationFrame: () => 1, cancelAnimationFrame() {} };
-  const canvas = { width: size, height: size, style: {}, addEventListener() {}, removeEventListener() {} };
-  const renderer = new THREE.WebGPURenderer({ canvas, device, antialias: false });
+  let renderer;
+  const device = await probe.adapter.requestDevice({ requiredFeatures: [...probe.adapter.features] });
   t.after(async () => {
-    try { if (renderer.initialized) await renderer.dispose(); }
+    try { if (renderer?.initialized) await renderer.dispose(); }
     finally {
       device.destroy();
       if (prevSelf) Object.defineProperty(globalThis, 'self', prevSelf);
       else delete globalThis.self;
     }
   });
+  globalThis.self = { requestAnimationFrame: () => 1, cancelAnimationFrame() {} };
+  const canvas = { width: size, height: size, style: {}, addEventListener() {}, removeEventListener() {} };
+  renderer = new THREE.WebGPURenderer({ canvas, device, antialias: false });
   await renderer.init();
   assert.equal(renderer.backend.isWebGPUBackend, true);
   device.pushErrorScope('validation');
