@@ -11,6 +11,12 @@ export function checkRange(name, value, lo, hi) {
   if (!Number.isFinite(value) || value < lo || value > hi) throw new RangeError(`${name} outside [${lo}, ${hi}]`);
 }
 
+// Test exponent bits before shader arithmetic so NaN and either infinity become zero.
+export function finiteChannel(T, value) {
+  const bits = T.floatBitsToUint(value).bitAnd(T.uint(0x7fffffff));
+  return T.select(bits.lessThan(T.uint(0x7f800000)), value, 0);
+}
+
 export function hdrTarget(THREE, width, height, depth = false) {
   checkSize(width, height);
   return new THREE.RenderTarget(width, height, {
@@ -101,10 +107,18 @@ function ordered(passes) {
   return passes.slice();
 }
 
-/** Render the scene into sceneTarget, then call render(renderer) to get the final texture.
+/** Pass the device or renderer in ctx to enforce its size limit before the first draw.
+ * Render the scene into sceneTarget, then call render(renderer) to get the final texture.
  * Passes are borrowed. Intermediate color targets are owned and reused until dispose(). */
-export function create({ THREE, size: [width, height] }, { passes = [], ao = false, bloom = false } = {}) {
+export function create({ THREE, size: [width, height], device, renderer: hostRenderer }, { passes = [], ao = false, bloom = false } = {}) {
   if (ao !== false || bloom !== false) throw new Error('supply effects as explicit passes');
+  function checkTargetSize(w, h, renderer) {
+    checkSize(w, h);
+    const limit = Math.min(device?.limits?.maxTextureDimension2D ?? Infinity,
+      renderer?.backend?.device?.limits?.maxTextureDimension2D ?? Infinity);
+    if (w > limit || h > limit) throw new RangeError(`${w}x${h} exceeds maxTextureDimension2D ${limit}`);
+  }
+  checkTargetSize(width, height, hostRenderer);
   let steps = ordered(passes);
   const sceneTarget = hdrTarget(THREE, width, height, true);
   const { ivec2, screenCoordinate } = THREE.TSL;
@@ -118,7 +132,7 @@ export function create({ THREE, size: [width, height] }, { passes = [], ao = fal
     setPasses(next) { live(); steps = ordered(next); },
     resize(w, h) {
       live();
-      checkSize(w, h);
+      checkTargetSize(w, h, hostRenderer);
       if (w === sceneTarget.width && h === sceneTarget.height) return;
       for (const rt of [sceneTarget, ...buffers]) rt.setSize(w, h);
       Object.assign(sceneTarget.depthTexture.image, { width: w, height: h });
@@ -126,6 +140,8 @@ export function create({ THREE, size: [width, height] }, { passes = [], ao = fal
     render(renderer, source = sceneTarget.texture) {
       live();
       const { width: w, height: h } = sceneTarget;
+      checkTargetSize(w, h, renderer);
+      hostRenderer = renderer;
       if (!source?.isTexture || source.image?.width !== w || source.image?.height !== h) throw new RangeError('source size mismatch');
       let index = buffers[0]?.texture === source ? 1 : 0;
       const previous = renderer.getRenderTarget(), face = renderer.getActiveCubeFace(), mip = renderer.getActiveMipmapLevel();

@@ -59,7 +59,7 @@ export function writeLensUniforms(u, p) {
 }
 
 // The authored ring angle and centers use lower-left UVs. Flip only at the sampling boundary.
-export function lensNodes(T, input, u) {
+export function lensNodes(T, input, u, decode) {
   const origin = T.screenUV.flipY(), q = origin.sub(u.center), r2 = q.dot(q);
   const aspect = T.screenSize.x.div(T.screenSize.y);
   const axes = T.vec2(aspect, 1), d = origin.sub(u.ring.xy).mul(axes);
@@ -68,7 +68,7 @@ export function lensNodes(T, input, u) {
   const x = rr.sub(u.ring.z).div(u.shape.w);
   const wave = x.mul(x.mul(x).negate().exp()).mul(u.ring.w).mul(ex.abs().div(rr.max(1e-4)).mul(0.75).add(0.25));
   const uv = origin.sub(q.mul(r2).mul(u.kick).mul(0.20)).sub(d.div(d.length().max(1e-4)).div(axes).mul(wave));
-  const read = pos => bilinear(T, input, pos.flipY());
+  const read = pos => bilinear(T, input, pos.flipY(), decode);
   const center = read(uv), ca = q.mul(r2).mul(u.ca), rb = q.mul(r2).mul(u.smear);
   const split = T.vec3(read(uv.sub(ca)).r, center.g, read(uv.add(ca)).b);
   const blurred = split.mul(1.4).add(read(uv.sub(rb)).rgb.mul(1.2))

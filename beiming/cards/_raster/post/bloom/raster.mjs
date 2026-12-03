@@ -1,4 +1,4 @@
-import { checkFrame, checkRange, checkSize, fullscreen, hdrTarget } from '../hdr-chain/raster.mjs';
+import { checkFrame, checkRange, checkSize, finiteChannel, fullscreen, hdrTarget } from '../hdr-chain/raster.mjs';
 import { bilinear } from '../lens-fx/raster.mjs';
 
 const limit = 65504;
@@ -33,7 +33,16 @@ function pyramid(width,height,levels) {
   return sizes;
 }
 
-const clean = v => Number.isFinite(v) ? Math.min(limit,Math.max(0,v)) : 0;
+export function f16Fallback(value) {
+  if (value === 0 || !Number.isFinite(value)) return value;
+  const magnitude = Math.abs(value);
+  if (magnitude >= 65520) return Math.sign(value) * Infinity;
+  const step = 2 ** Math.max(-24, Math.floor(Math.log2(magnitude)) - 10);
+  const units = magnitude / step, lower = Math.floor(units);
+  const rounded = units - lower === 0.5 ? lower + lower % 2 : Math.round(units);
+  return Math.sign(value) * rounded * step;
+}
+const roundHalf = typeof Math.f16round === 'function' ? Math.f16round : f16Fallback;
 
 function sample(src, x, y, c) {
   x = Math.max(0, Math.min(src.width-1,x));
@@ -54,7 +63,7 @@ function filter(src,width,height,taps,p,base) {
       const rgb = [0,1,2].map(c => sample(src,sx+dx*radius,sy+dy*radius,c));
       let fraction = 1, weight = gain;
       if (taps === first) {
-        for (let c=0; c<3; c++) rgb[c] = Math.min(rgb[c],p.clamp);
+        for (let c=0; c<3; c++) rgb[c] = Math.min(p.clamp, Math.max(0, rgb[c]));
         const peak = Math.max(...rgb), soft = Math.min(2*p.knee,Math.max(0,peak-p.threshold+p.knee));
         const kept = Math.max(peak-p.threshold,p.knee ? soft*soft/(4*p.knee) : 0);
         fraction = peak ? Math.min(1,kept/peak) : 0;
@@ -65,7 +74,7 @@ function filter(src,width,height,taps,p,base) {
     }
     for (let c=0; c<3; c++) {
       const i = 3*(y*width+x)+c, value = sum[c]/total;
-      data[i] = Math.f16round(base ? base.data[i]*0.38+value*0.62 : value);
+      data[i] = roundHalf(base ? base.data[i]*0.38+value*0.62 : value);
     }
   }
   return { width,height,stride:3,data };
@@ -78,7 +87,7 @@ export function bloomReference({ width,height,color }, params = {}) {
   if (!(color instanceof Float32Array) || ![3,4].includes(stride)) throw new TypeError('expected float RGB or RGBA');
   const down = [], up = [];
   if (!p.enabled || p.strength === 0) return { color:color.slice(), down, up };
-  const out = color.map(clean);
+  const out = color.map(v => Number.isFinite(v) ? v : 0);
   let src = {width,height,data:out,stride};
   for (const [w,h] of pyramid(width,height,p.mipLevels)) {
     src = filter(src,w,h,down.length ? wide : first,p);
@@ -88,9 +97,14 @@ export function bloomReference({ width,height,color }, params = {}) {
     const base = down[i];
     src = up[i] = filter(src,base.width,base.height,tent,p,base);
   }
-  for (let y=0; y<height; y++) for (let x=0; x<width; x++) for (let c=0; c<3; c++) {
-    const i = stride*(y*width+x)+c, glow = sample(src,(x+0.5)*src.width/width-0.5,(y+0.5)*src.height/height-0.5,c);
-    out[i] = Math.min(limit,out[i]*(p.additive ? 1 : 1-p.strength)+p.strength*glow);
+  for (let y=0; y<height; y++) for (let x=0; x<width; x++) {
+    const i = stride*(y*width+x);
+    for (let c=0; c<3; c++) {
+      const glow = sample(src,(x+0.5)*src.width/width-0.5,(y+0.5)*src.height/height-0.5,c);
+      const value = out[i+c]*(p.additive ? 1 : 1-p.strength)+p.strength*glow;
+      out[i+c] = Math.min(limit, Math.max(-limit, value));
+    }
+    if (stride === 4) out[i+3] = Math.min(limit,Math.max(0,out[i+3]));
   }
   return { color:out,down,up };
 }
@@ -99,14 +113,13 @@ export function create({ THREE }, params = {}) {
   const p = settings(params), T = THREE.TSL, off = !p.enabled || p.strength === 0;
   const down = [], up = [], id = 'post.bloom';
   const base = T.uniformTexture(), glow = T.uniformTexture();
-  // Only positive finite float encodings lie below the positive infinity bit pattern.
-  const sanitize = v => T.select(T.floatBitsToUint(v).lessThan(T.uint(0x7f800000)),v.min(limit),0);
+  const sanitize = v => finiteChannel(T, v);
   const safeRgb = v => T.vec3(sanitize(v.r),sanitize(v.g),sanitize(v.b));
   const karis = fullscreen(THREE,id,input => {
     let sum = T.vec3(0), total = T.float(0);
     for (const [x,y] of first) {
       const uv = T.screenUV.add(T.vec2(x,y).div(T.vec2(T.textureSize(input))));
-      const rgb = bilinear(T,input,uv,safeRgb).min(p.clamp);
+      const rgb = bilinear(T,input,uv,safeRgb).clamp(0,p.clamp);
       const peak = rgb.r.max(rgb.g).max(rgb.b);
       const soft = peak.sub(p.threshold).add(p.knee).clamp(0,2*p.knee);
       const kept = peak.sub(p.threshold).max(p.knee ? soft.mul(soft).div(4*p.knee) : 0);
@@ -134,7 +147,7 @@ export function create({ THREE }, params = {}) {
     const src = input.load(T.ivec2(T.screenCoordinate));
     if (off) return src;
     const rgb = safeRgb(src).mul(p.additive ? 1 : 1-p.strength).add(glow.sample(T.screenUV).rgb.mul(p.strength));
-    return T.vec4(rgb.min(limit),sanitize(src.a));
+    return T.vec4(rgb.clamp(-limit,limit),sanitize(src.a).clamp(0,limit));
   }, off ? [] : [glow]);
   let disposed = false;
   function resize(width,height) {

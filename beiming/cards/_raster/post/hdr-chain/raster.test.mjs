@@ -92,6 +92,29 @@ export async function withGpu(t, run) {
 
 // The other three suites import the framebuffer fixtures above.
 if (import.meta.main) {
+  test('device limit rejects either oversized dimension before resizing any attachment', () => {
+    const {renderer} = buildRenderer(), device = renderer.backend.device;
+    device.limits.maxTextureDimension2D = 8;
+    assert.throws(() => create({THREE,device,size:[9,3]}),/maxTextureDimension2D 8/);
+    const early = create({THREE,renderer,size:[2,2]});
+    assert.throws(() => early.resize(1,9),/maxTextureDimension2D 8/);
+    early.dispose();
+
+    const chain = create({THREE,size:[2,2]}), scene = chain.sceneTarget;
+    const first = chain.render(renderer).renderTarget;
+    const second = chain.render(renderer,first.texture).renderTarget;
+    chain.resize(8,8);
+    const attachments = [scene.texture, scene.depthTexture, first.texture, second.texture];
+    let disposals = 0;
+    for (const target of [scene,first,second]) target.addEventListener('dispose',() => disposals++);
+    for (const size of [[9,4],[4,9]]) assert.throws(() => chain.resize(...size),/maxTextureDimension2D 8/);
+    assert.equal(disposals,0);
+    for (const attachment of attachments) assert.deepEqual([attachment.image.width,attachment.image.height],[8,8]);
+    assert.equal(chain.render(renderer),first.texture);
+    assert.equal(chain.render(renderer,first.texture),second.texture);
+    chain.dispose();
+  });
+
   test('HDR graph owns half-float color, float depth and two reusable full-size targets', () => {
     const {renderer} = buildRenderer(), seen = [];
     const passes = ['blur','lens','grade'].map((id,i) => ({

@@ -1,5 +1,5 @@
 import { DEFAULT_GRADE_PARAMS, evaluate } from '../../../post/grade-cl/comp.mjs';
-import { checkFrame, checkRange, checkSize, fullscreen } from '../hdr-chain/raster.mjs';
+import { checkFrame, checkRange, checkSize, finiteChannel, fullscreen } from '../hdr-chain/raster.mjs';
 import { bilinear, lensNodes, lensUniforms, writeLensUniforms } from '../lens-fx/raster.mjs';
 
 const bounds = {
@@ -9,8 +9,20 @@ const bounds = {
 };
 const vectors = ['shadowTint','highlightTint','shaftColor','ring','ringShape'];
 
-function settings(patch, base = DEFAULT_GRADE_PARAMS) {
-  const p = { ...base, ...patch };
+function settings(patch = {}, base = DEFAULT_GRADE_PARAMS) {
+  const { ca, lens, ...fields } = patch;
+  const p = { ...base, ...fields };
+  if (fields.caBase === undefined) p.caBase = ca === undefined ? base.caBase : ca;
+  const optics = lens ?? fields;
+  for (const key of ['kick','fringe','ring']) p[key] = optics[key] === undefined ? base[key] : optics[key];
+  const ring = p.ring;
+  if (ring && typeof ring === 'object' && !Array.isArray(ring)) {
+    const degrees = ring.angleDeg ?? 0;
+    if (!Number.isFinite(degrees)) throw new RangeError('ring angleDeg must be finite');
+    const angle = degrees * (Math.PI / 180);
+    p.ring = [ring.x ?? 0.5, ring.y ?? 0.5, ring.radius ?? 0, ring.strength ?? 0];
+    p.ringShape = [ring.squash ?? 1, Math.cos(angle), Math.sin(angle), ring.width ?? 0.05];
+  }
   for (const [key, [lo,hi]] of Object.entries(bounds)) checkRange(key,p[key],lo,hi);
   for (const key of vectors) {
     const length = key.startsWith('ring') ? 4 : 3;
@@ -27,6 +39,7 @@ function settings(patch, base = DEFAULT_GRADE_PARAMS) {
 /** Returns display-encoded RGBA bytes using the same CPU compositor as the locked card. */
 export function evaluateGrade(inputs, params, size) {
   checkSize(...size);
+  const layers = {};
   for (const key of ['color','bloom','god','shaft']) {
     const layer = inputs[key];
     if (layer == null && key !== 'color') continue;
@@ -34,11 +47,15 @@ export function evaluateGrade(inputs, params, size) {
     checkSize(w,h);
     const channels = data?.length / (w*h);
     if (!(data instanceof Float32Array || data instanceof Float64Array) || ![1,3,4].includes(channels)
-      || (layer.channels !== undefined && layer.channels !== channels) || !data.every(Number.isFinite)) {
-      throw new TypeError(key + ' must contain finite, tightly packed HDR pixels');
+      || (layer.channels !== undefined && layer.channels !== channels)) {
+      throw new TypeError(key + ' must contain tightly packed HDR pixels');
     }
+    // Bound each source texel to the chain's signed binary16 range before filtering or exposure.
+    const clean = data.every(v => Math.abs(v) <= 65504) ? data
+      : data.map(v => Number.isFinite(v) ? Math.max(-65504, Math.min(65504, v)) : 0);
+    layers[key] = { width:w, height:h, channels, data:clean };
   }
-  return evaluate(inputs, settings(params), size);
+  return evaluate(layers, settings(params), size);
 }
 
 function aces(T, rgb) {
@@ -76,13 +93,15 @@ export function create({ THREE }, params = {}) {
   black.needsUpdate = true;
   const layers = Object.fromEntries(['bloom','god','shaft'].map(key => [key,T.uniformTexture(black)]));
   const u = uniforms;
+  const clean = T.Fn(([v]) => T.vec4(finiteChannel(T,v.r),finiteChannel(T,v.g),finiteChannel(T,v.b),1).clamp(-65504,65504))
+    .setLayout({name:'gradeCleanTexel',type:'vec4',inputs:[{name:'pixel',type:'vec4'}]});
   const pass = fullscreen(THREE, 'post.grade-cl', input => {
-    const { color, uv, r2 } = lensNodes(T,input,lens);
-    const coord = uv.flipY(), bloom = bilinear(T,layers.bloom,coord).rgb, god = bilinear(T,layers.god,coord).rgb;
+    const { color, uv, r2 } = lensNodes(T,input,lens,clean);
+    const coord = uv.flipY(), bloom = bilinear(T,layers.bloom,coord,clean).rgb, god = bilinear(T,layers.god,coord,clean).rgb;
     const step = T.vec2(4).div(T.screenSize);
     let shaft = T.float(0);
     for (const x of [-1,1]) for (const y of [-1,1]) {
-      shaft = shaft.add(bilinear(T,layers.shaft,coord.add(step.mul(T.vec2(x,y)))).r);
+      shaft = shaft.add(bilinear(T,layers.shaft,coord.add(step.mul(T.vec2(x,y))),clean).r);
     }
     let rgb = T.mix(color.rgb,bloom,u.bloom).add(god.mul(u.god).mul(T.vec3(1,0.72,0.46)))
       .add(shaft.mul(0.25).mul(u.shaftColor)).max(0).add(bloom.mul(u.flash).mul(0.25));
