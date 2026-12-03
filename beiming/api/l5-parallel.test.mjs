@@ -85,42 +85,63 @@ test('L5-PAR-1: concurrency 参数校验与 BEIMING_REVIEW_CONCURRENCY 环境变
   }
 });
 
-test('L5-PAR-2: 真实并发提速与乱序返回严格按 slotIndex 保序（9 票 concurrency: 3）', async () => {
+// 9 票的槽位顺序：视角 × 票号，与评审器派票、ballots 排序同一口径
+const PAR_SLOTS = ['composition-readability', 'motion-rhythm', 'look-consistency'].flatMap((p) => [0, 1, 2].map((v) => `${p}:${v}`));
+
+test('L5-PAR-2: concurrency 3 同时在跑恰好 3 票、从不超过 3 票，乱序完成仍严格按 slotIndex 保序，全部跑完且结算一致（9 票，不看墙钟）', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'bm-l5-par-2-'));
   const ledgerPath = join(dir, 'external-ledger.jsonl');
-  let inFlight = 0;
-  let maxInFlight = 0;
-  const completionOrder = [];
-
+  // 闸门桩服务，不用计时器：在途凑满闸宽（本轮并发数）才放行，每次放行在途里槽位最大的一张；票都到齐后依次放完。
+  // 放行只看槽位，完成顺序因此确定且乱序；评审器凑不满闸宽时闸门不放行，由卡住保护改为全部放行并如实报出
+  let gate = null;
+  const openGate = (width) => {
+    const held = new Map();
+    const g = {
+      width, arrived: 0, maxHeld: 0, completed: [], stalled: false,
+      arrive(tag, respond) {
+        g.arrived++;
+        held.set(tag, respond);
+        g.maxHeld = Math.max(g.maxHeld, held.size);
+        g.pump();
+      },
+      pump() {
+        while (held.size > 0 && (g.stalled || held.size >= width || g.arrived === PAR_SLOTS.length)) {
+          const tag = [...held.keys()].sort((a, b) => PAR_SLOTS.indexOf(b) - PAR_SLOTS.indexOf(a))[0];
+          const respond = held.get(tag);
+          held.delete(tag);
+          g.completed.push(tag);
+          respond();
+        }
+      },
+    };
+    return g;
+  };
   const mockVision = createServer(async (req, res) => {
-    const body = await readJsonBody(req);
-    const { perspective, voteIndex } = parseVoteTag(body);
-    inFlight++;
-    maxInFlight = Math.max(maxInFlight, inFlight);
-    const isFirst = perspective === 'composition-readability' && voteIndex === 0;
-    const delayMs = isFirst ? 220 : 40;
-    await new Promise((r) => setTimeout(r, delayMs));
-    inFlight--;
-    completionOrder.push(`${perspective}:${voteIndex}`);
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({
-      model: 'vision-par',
-      choices: [{
-        message: {
-          content: JSON.stringify({
-            grade: '好',
-            opinions: [],
-            suggestedPredicates: [],
-          }),
-        },
-      }],
-      usage: { prompt_tokens: 120, completion_tokens: 30 },
-    }));
+    const { perspective, voteIndex } = parseVoteTag(await readJsonBody(req));
+    gate.arrive(`${perspective}:${voteIndex}`, () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        model: 'vision-par',
+        choices: [{ message: { content: JSON.stringify({ grade: '好', opinions: [], suggestedPredicates: [] }) } }],
+        usage: { prompt_tokens: 120, completion_tokens: 30 },
+      }));
+    });
   });
   await new Promise((r) => mockVision.listen(0, '127.0.0.1', r));
+  // 客户端一侧数同时在跑的请求：评审器若越过并发上限，会在任何响应回来之前就多发，这里一定数得到
+  const realFetch = globalThis.fetch;
+  let clientInFlight = 0;
+  let clientMax = 0;
+  globalThis.fetch = async (...args) => {
+    clientInFlight++;
+    clientMax = Math.max(clientMax, clientInFlight);
+    try { return await realFetch(...args); } finally { clientInFlight--; }
+  };
 
   try {
-    const timedReview = async (concurrency, path) => {
+    const runReview = async (concurrency, path) => {
+      gate = openGate(concurrency);
+      clientMax = 0;
       const reviewer = createOpenAiVisionReviewer({
         endpoint: `http://127.0.0.1:${mockVision.address().port}/v1`,
         apiKey: 'test-key',
@@ -128,49 +149,39 @@ test('L5-PAR-2: 真实并发提速与乱序返回严格按 slotIndex 保序（9 
         ledgerPath: path,
         concurrency,
       });
-      const t0 = performance.now();
-      const res = await reviewer.review({ brief: '并发与保序测试', images: [], film: FILM, filmId: FILM.id });
-      return { res, ms: performance.now() - t0 };
+      // 卡住保护只在失败时起作用：20 秒内没跑完就记下并从此全部放行，正常通过的路径不经过它
+      const guard = setTimeout(() => { gate.stalled = true; gate.pump(); }, 20_000);
+      try {
+        const res = await reviewer.review({ brief: '并发与保序测试', images: [], film: FILM, filmId: FILM.id });
+        return { res, gate, clientMax };
+      } finally { clearTimeout(guard); }
     };
-    // 对照：同一进程、同一个桩服务、同样 9 票，串行跑一遍；提速按两者之比判，机器快慢与负载对两遍同样起作用
-    const serial = await timedReview(1, join(dir, 'serial-ledger.jsonl'));
-    assert.equal(maxInFlight, 1, '对照组 concurrency: 1 不应并发');
-    maxInFlight = 0;
-    completionOrder.length = 0;
-    const { res, ms: elapsedMs } = await timedReview(3, ledgerPath);
+    const order = (r) => r.res.ballots.map((b) => `${b.perspective}:${b.voteIndex}`);
 
-    assert.equal(res.ballots.length, 9);
-    assert.equal(res.invalidBallots.length, 0);
-    assert.equal(res.executedBallots, 9);
-    assert.ok(maxInFlight >= 2 && maxInFlight <= 3, `期望 maxInFlight 在 2..3 之间，实际 ${maxInFlight}`);
-    // 串行理论下限 220 + 8 * 40 = 540ms，并发 3 约 220~270ms；比例门 430 / 540 与原先的绝对门一致
-    assert.ok(elapsedMs < serial.ms * (430 / 540),
-      `并发 3 总耗时 ${elapsedMs.toFixed(0)}ms 应显著低于同一次运行里串行对照的 ${serial.ms.toFixed(0)}ms（门槛为其 430/540）`);
-    assert.notEqual(
-      completionOrder[0],
-      'composition-readability:0',
-      `第 0 票延迟最长，应晚于更快的票完成，实际完成序: ${completionOrder.join(', ')}`,
-    );
-    assert.deepEqual(
-      res.ballots.map((b) => `${b.perspective}:${b.voteIndex}`),
-      [
-        'composition-readability:0',
-        'composition-readability:1',
-        'composition-readability:2',
-        'motion-rhythm:0',
-        'motion-rhythm:1',
-        'motion-rhythm:2',
-        'look-consistency:0',
-        'look-consistency:1',
-        'look-consistency:2',
-      ],
-      '即使乱序返回，ballots 顺序必须严格按视角×票号升序确定性排列',
-    );
-    assert.equal(res.usage.totalTokens, 9 * 150);
+    // 串行基线：concurrency 1 时一次只有 1 张在跑，按槽位顺序依次完成
+    const serial = await runReview(1, join(dir, 'serial-ledger.jsonl'));
+    assert.equal(serial.gate.stalled, false, '串行基线卡住了');
+    assert.equal(serial.clientMax, 1, 'concurrency: 1 不应并发');
+    assert.equal(serial.gate.maxHeld, 1);
+    assert.deepEqual(serial.gate.completed, PAR_SLOTS);
+    assert.deepEqual(order(serial), PAR_SLOTS);
+
+    const par = await runReview(3, ledgerPath);
+    assert.equal(par.gate.stalled, false, `闸门等不到 3 张同时在跑：客户端同时最多 ${par.clientMax} 张`);
+    assert.equal(par.clientMax, 3, `同时在跑应恰好到 3 张且从不超过 3 张，实际最多 ${par.clientMax} 张`);
+    assert.equal(par.gate.maxHeld, 3);
+    // 每次放行槽位最大的一张：第 2 票最先完成，第 1、0 票留到最后
+    assert.deepEqual(par.gate.completed, [...PAR_SLOTS.slice(2), PAR_SLOTS[1], PAR_SLOTS[0]]);
+    assert.equal(par.res.ballots.length, 9);
+    assert.equal(par.res.invalidBallots.length, 0);
+    assert.equal(par.res.executedBallots, 9);
+    assert.deepEqual(order(par), PAR_SLOTS, '即使乱序返回，ballots 顺序必须严格按视角×票号升序确定性排列');
+    assert.equal(par.res.usage.totalTokens, 9 * 150);
     const ledgerRows = readFileSync(ledgerPath, 'utf8').trim().split('\n').map(JSON.parse);
     assert.equal(ledgerRows.length, 9);
     assert.equal(ledgerRows.reduce((s, x) => s + x.inputTokens + x.outputTokens, 0), 9 * 150);
   } finally {
+    globalThis.fetch = realFetch;
     await new Promise((r) => mockVision.close(r));
     rmSync(dir, { recursive: true, force: true });
   }
@@ -202,6 +213,7 @@ test('L5-PAR-3: 带 settle 原子预留的严格预算（concurrency: 3 不越�
     let settled = 0;
     let seq = 0;
     let peakCommitted = 0;
+    let peakActive = 0;
     let deniedForTokensCount = 0;
     const check = ({ estimatedInputTokens = 0, maxOutputTokens = 0, maxObservedTokens = 0, estimatedNextTokens = 0 } = {}) => {
       const activeSum = [...active.values()].reduce((a, b) => a + b, 0);
@@ -221,6 +233,7 @@ test('L5-PAR-3: 带 settle 原子预留的严格预算（concurrency: 3 不越�
       peakCommitted = Math.max(peakCommitted, used + reserveAmount);
       const id = ++seq;
       active.set(id, reserveAmount);
+      peakActive = Math.max(peakActive, active.size);
       let done = false;
       return {
         ok: true,
@@ -239,6 +252,7 @@ test('L5-PAR-3: 带 settle 原子预留的严格预算（concurrency: 3 不越�
       active,
       get settled() { return settled; },
       get peakCommitted() { return peakCommitted; },
+      get peakActive() { return peakActive; },
       get deniedForTokensCount() { return deniedForTokensCount; },
     };
   }
@@ -252,8 +266,8 @@ test('L5-PAR-3: 带 settle 原子预留的严格预算（concurrency: 3 不越�
       concurrency: 3,
     });
 
-    // 1) cap=9,500：单票预估 ~2,500、实耗 800（9 票总实耗 7,200 <= 9,500）
-    //    在途 3 票同时预留 ~7,500 后暂满，第 4 票必须等在途结算释放后继续，不得提前假停机！
+    // 1) cap=9,500：单票预留 ~3,800、实耗 800（9 票总实耗 7,200 <= 9,500）
+    //    首票结算后在途 2 票同时预留 ~7,600 即暂满，下一票必须等在途结算释放后继续，不得提前假停机！
     const lease1 = makeLease(9_500);
     const res1 = await layerL5({
       reviewer,
@@ -266,7 +280,9 @@ test('L5-PAR-3: 带 settle 原子预留的严格预算（concurrency: 3 不越�
     assert.equal(res1.status, 'ok');
     assert.equal(res1.stoppedReason, undefined);
     assert.equal(res1.totalBallots, 9, '在途预留暂满等待结算后，全部 9 票应完成而不假停机');
-    assert.ok(maxInFlight >= 2 && maxInFlight <= 3, `期望并发度在 2..3，实际 ${maxInFlight}`);
+    // 并发度按租约里同时在途的预留数判：首票结算后同一轮里额度允许几张就连续预留几张，任何响应回来之前就已占上，与机器快慢无关
+    assert.ok(lease1.peakActive >= 2 && lease1.peakActive <= 3, `同时在途的预留应在 2..3 张，实际 ${lease1.peakActive}`);
+    assert.ok(maxInFlight <= 3, `桩服务同时收到的请求不得超过 3，实际 ${maxInFlight}`);
     assert.ok(lease1.deniedForTokensCount >= 1, '测试应真实触发至少一次在途预留暂满后等待重试');
     assert.ok(lease1.peakCommitted <= 9_500, `峰值已承诺预留 ${lease1.peakCommitted} 不得越过 cap 9,500`);
     assert.equal(lease1.settled, 9 * 800);
