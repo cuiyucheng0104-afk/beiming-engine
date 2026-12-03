@@ -52,10 +52,14 @@ export function withTarget(renderer, draw) {
   }
 }
 
-export function screenPass(THREE, fragmentNode) {
+function screenMaterial(THREE, fragmentNode) {
   const material = new THREE.NodeMaterial();
   Object.assign(material, { fragmentNode, depthWrite: false, depthTest: false, toneMapped: false, blending: THREE.NoBlending });
-  return new THREE.QuadMesh(material);
+  return material;
+}
+
+export function screenPass(THREE, fragmentNode) {
+  return new THREE.QuadMesh(screenMaterial(THREE,fragmentNode));
 }
 
 // r187 builds both the WGSL declaration and the bind-group layout from the bound texture.
@@ -97,21 +101,28 @@ export function depthNodes(THREE) {
   const depth = uniformTexture(), clip = uniform(new THREE.Vector2()), lens = uniform(new THREE.Vector4());
   const ortho = uniform(false), device = uniform(false), reversed = uniform(false);
   const near = clip.x, far = clip.y;
+  const load = coord => vec4(depth.load(coord).setUpdateMatrix(false));
   function unpack(uv) {
     const size = vec2(textureSize(depth));
-    return vec4(depth.load(ivec2(uv.mul(size).floor().clamp(0, size.sub(1)))).setUpdateMatrix(false));
+    return load(ivec2(uv.mul(size).floor().clamp(0, size.sub(1))));
   }
-  function meters(d) {
-    const fromFar = select(reversed, d, d.oneMinus());
-    const fromDevice = select(ortho, near.add(select(reversed, d.oneMinus(), d).mul(far.sub(near))),
-      near.mul(far).div(near.add(fromFar.mul(far.sub(near)))));
-    return select(device,
-      select(d.greaterThanEqual(0).and(d.lessThanEqual(1)).and(fromFar.greaterThan(0)), fromDevice, far),
-      select(d.greaterThan(0).and(d.lessThan(far)), d, far));
-  }
+  // Pass the sampled scalar by value. Inlining it into nested TSL selects
+  // re-emits the same texture read in both the XY and Z paths of each tangent.
+  const decode = THREE.TSL.wgslFn(`fn postViewDepth(d:f32, clip:vec2f, device:bool, ortho:bool, reversed:bool)->f32 {
+    let n=clip.x; let f=clip.y;
+    if (!device) { return select(f,d,d>0. && d<f); }
+    let fromFar=select(1.-d,d,reversed);
+    if (!(d>=0. && d<=1. && fromFar>0.)) { return f; }
+    if (ortho) { return n+select(d,1.-d,reversed)*(f-n); }
+    return n*f/select(f-(f-n)*d,n+d*(f-n),reversed);
+  }`);
+  const meters = d => decode(d,clip,device,ortho,reversed);
   function position(uv, z) {
     const xy = uv.mul(vec2(2, -2)).add(vec2(-1, 1)).add(lens.zw).mul(lens.xy);
     return vec3(xy.mul(select(ortho, 1, z)), z.negate());
+  }
+  function glPosition(uv,z) {
+    return vec3(uv.mul(2).sub(1).add(lens.zw).mul(lens.xy).mul(select(ortho,1,z)),z.negate());
   }
   function sync(p, encoding, map) {
     clip.value.set(p.near, p.far);
@@ -121,7 +132,74 @@ export function depthNodes(THREE) {
     device.value = encoding === 'device';
     depth.value = map;
   }
-  return { unpack, meters, position, sync, near, far, lens, ortho, device };
+  return { load, unpack, meters, position, glPosition, sync, near, far, lens, ortho, device, reversed };
+}
+
+// ANGLE rasterizes this triangle bottom-up. Matching the physical rasterization
+// preserves the interpolated UV at texel boundaries on both axes.
+export function glDepthSampler(THREE, cam) {
+  const T = THREE.TSL, geometry = new THREE.BufferGeometry(), material = screenMaterial(THREE,null);
+  geometry.setAttribute('position',new THREE.Float32BufferAttribute([-1,-1,0, 3,-1,0, -1,3,0],3));
+  material.vertexNode = T.vec4(T.positionGeometry.x,T.positionGeometry.y.negate(),0,1);
+  material.side = THREE.DoubleSide;
+  const mesh = new THREE.Mesh(geometry,material), scene = new THREE.Scene();
+  const camera = new THREE.OrthographicCamera(-1,1,1,-1,0,1), flip = screenPass(THREE,null);
+  mesh.frustumCulled = false; scene.add(mesh);
+  let scratch, disposed = false;
+  function axis(vertical) {
+    const tex = new THREE.DataTexture(new Uint8Array(2),1,1,THREE.RGFormat);
+    // r187 lowers NearestFilter/NearestFilter to floor(uv*size) + textureLoad.
+    // Nearest-mipmap-nearest at explicit LOD zero emits a real point sampler.
+    tex.minFilter = THREE.NearestMipmapNearestFilter;
+    tex.magFilter = THREE.NearestFilter;
+    tex.needsUpdate = true;
+    const map = T.texture(tex);
+    return {
+      resize(n) {
+        if (n===(vertical ? tex.image.height : tex.image.width)) return;
+        const data = new Uint8Array(n*2);
+        for (let i=0; i<n; i++) { data[2*i]=i&255; data[2*i+1]=i>>8; }
+        tex.dispose();
+        tex.image = {width:vertical ? 1 : n,height:vertical ? n : 1,data};
+        tex.needsUpdate = true;
+      },
+      index(u) {
+        const uv = vertical ? T.vec2(0.5,u) : T.vec2(u,0.5);
+        const bytes = map.sample(uv).level(0).rg.mul(255).round();
+        return T.int(bytes.dot(T.vec2(1,256)));
+      },
+      dispose() { tex.dispose(); },
+    };
+  }
+  const x = axis(false), y = axis(true), lastRow = T.uniform(0,'int'), frag = T.screenCoordinate.xy;
+  return {
+    mesh, frag,
+    uv:T.varying(T.positionGeometry.xy.mul(0.5).add(0.5)),
+    sample(at) { return cam.load(T.ivec2(x.index(at.x),lastRow.sub(y.index(at.y)))); },
+    resize(w,h) { x.resize(w); y.resize(h); lastRow.value=h-1; },
+    render(renderer,dest) {
+      if (disposed) throw new Error('Depth sampler disposed');
+      const {width,height,texture:{type,format}} = dest;
+      if (!scratch || scratch.texture.type!==type || scratch.texture.format!==format) {
+        scratch?.dispose();
+        scratch = new THREE.RenderTarget(width,height,{type,format,depthBuffer:false,
+          minFilter:THREE.NearestFilter,magFilter:THREE.NearestFilter});
+        const src = T.texture(scratch.texture), pixel = T.ivec2(frag);
+        const row = T.int(T.textureSize(src).y).sub(1).sub(pixel.y);
+        flip.material.fragmentNode = src.load(T.ivec2(pixel.x,row)).setUpdateMatrix(false);
+        flip.material.needsUpdate = true;
+      } else scratch.setSize(width,height);
+      withTarget(renderer,()=>{
+        renderer.setRenderTarget(scratch); renderer.render(scene,camera);
+        renderer.setRenderTarget(dest); flip.render(renderer);
+      });
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      x.dispose(); y.dispose(); scratch?.dispose(); flip.material.dispose(); geometry.dispose(); material.dispose();
+    },
+  };
 }
 
 const defaults = { enabled: true, radius: 1, bias: 0.03, strength: 0.9, samples: 12 };
@@ -198,38 +276,43 @@ export function create({ THREE, camera: sceneCamera, tracks }, params = {}) {
   const uniforms = Object.fromEntries(Object.keys(defaults).map(k => [k, uniform(state[k], k === 'samples' ? 'int' : undefined)]));
   const { radius, bias, samples, strength, enabled } = uniforms;
   const cam = depthNodes(THREE), color = uniformTexture(), pixel = uniform(new THREE.Vector2());
+  const gl = glDepthSampler(THREE,cam);
   const rt = () => new THREE.RenderTarget(1, 1, {
     type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false,
   });
   const raw = rt(), blurX = rt(), filtered = rt();
-  const read = at => cam.meters(cam.unpack(at).r);
-  const surface = at => cam.position(at, read(at));
   function guide(z) {
     return select(cam.ortho, cam.far.sub(z).div(cam.far.sub(cam.near)),
       cam.near.mul(cam.far.div(z.max(1e-20)).sub(1)).div(cam.far.sub(cam.near))).saturate();
   }
   const rawNode = (hbao = state.method === 'hbao') => Fn(() => {
-    const at = uv(), z = read(at).toVar(), g = guide(z).toVar();
+    const at = hbao ? vec2(gl.uv.x,gl.uv.y.oneMinus()) : gl.uv;
+    const unpack = hbao ? cam.unpack : gl.sample, position = hbao ? cam.position : cam.glPosition;
+    const d = unpack(at).r.toVar(), z = cam.meters(d).toVar();
+    const deviceGuide = select(d.greaterThanEqual(0).and(d.lessThanEqual(1)), select(cam.reversed,d,d.oneMinus()), 0);
+    const g = select(cam.device,deviceGuide,guide(z)).toVar();
     const blocked = float(0).toVar();
     If(g.greaterThan(1e-5), () => {
-      const center = cam.position(at, z).toVar();
+      const center = position(at, z).toVar();
+      const surface = st => position(st,cam.meters(unpack(st).r).toVar());
       const tangent = offset => {
-        const a = surface(at.add(offset)).sub(center), b = center.sub(surface(at.sub(offset)));
+        const a = surface(at.add(offset)).sub(center).toVar(), b = center.sub(surface(at.sub(offset))).toVar();
         return select(a.z.abs().lessThan(b.z.abs()), a, b);
       };
-      const n = tangent(vec2(pixel.x, 0)).cross(tangent(vec2(0, pixel.y.negate()))).toVar();
+      const n = tangent(vec2(pixel.x, 0)).cross(tangent(vec2(0, hbao ? pixel.y.negate() : pixel.y))).toVar();
       const normal = n.div(n.length().max(1e-20));
       const r = radius.mul(z.mul(0.035).clamp(0.5, 5)).toVar();
-      const frag = vec2(screenCoordinate.x, pixel.y.reciprocal().sub(screenCoordinate.y));
-      const noise = frag.dot(vec2(0.06711056, 0.00583715)).fract().mul(52.9829189).fract();
+      const noise = gl.frag.dot(vec2(0.06711056, 0.00583715)).fract().mul(52.9829189).fract();
       Loop(samples, ({ i }) => {
-        const t = float(i).add(0.5).div(float(samples)), angle = t.mul(hbao ? 1 : 3.7).add(noise).mul(2 * Math.PI);
-        const stride = vec2(angle.cos(), angle.sin().negate()).mul(r).mul(0.5)
-          .div(cam.lens.xy.mul(select(cam.ortho, 1, z).max(1e-20)));
+        const t = float(i).add(0.5).div(float(samples)), tau = 2*Math.PI;
+        const angle = noise.mul(tau).add(t.mul(tau).mul(hbao ? 1 : 3.7));
+        const direction = vec2(angle.cos(),hbao ? angle.sin().negate() : angle.sin());
+        const scale = r.mul(0.5).div(select(cam.ortho,1,z).max(1e-20));
         const horizon = hbao ? float(0).toVar() : null;
         function accumulate(fraction) {
-          const tap = at.add(stride.mul(fraction)), distance = read(tap).toVar();
-          const delta = cam.position(tap, distance).sub(center).toVar(), dd = delta.dot(delta);
+          const tap = at.add(direction.mul(fraction).mul(scale).div(cam.lens.xy));
+          const distance = cam.meters(unpack(tap).r).toVar();
+          const delta = position(tap, distance).sub(center).toVar(), dd = delta.dot(delta);
           const lift = delta.dot(normal).sub(z.mul(0.0004)).sub(bias).max(0);
           const relative = dd.div(r.mul(r));
           if (hbao) {
@@ -238,9 +321,9 @@ export function create({ THREE, camera: sceneCamera, tracks }, params = {}) {
             blocked.addAssign(sine.sub(horizon).max(0).mul(relative.oneMinus().saturate()));
             horizon.assign(horizon.max(sine));
           } else {
-            const fade = smoothstep(0.6, 2.5, relative).oneMinus();
+            const rr = r.mul(r), fade = smoothstep(rr.mul(0.6),rr.mul(2.5),dd).oneMinus();
             // The original kernel extends the edge depth while reconstructing along the requested ray.
-            blocked.addAssign(lift.mul(fade).div(dd.add(0.02)));
+            blocked.addAssign(lift.div(dd.add(0.02)).mul(fade));
           }
         }
         if (hbao) Loop({ start: 1, end: 5, name: 'k' }, ({ k }) => accumulate(float(k).mul(0.25)));
@@ -250,7 +333,6 @@ export function create({ THREE, camera: sceneCamera, tracks }, params = {}) {
     });
     return vec4(blocked.oneMinus(), select(g.greaterThan(1e-5), g, 0), 0, 1);
   })();
-  const rawPass = screenPass(THREE, rawNode());
   const blur = (input, axis) => {
     const field = uniformTexture(input);
     return screenPass(THREE, Fn(() => {
@@ -266,13 +348,13 @@ export function create({ THREE, camera: sceneCamera, tracks }, params = {}) {
   const horizontal = blur(raw.texture, vec2(pixel.x, 0)), vertical = blur(blurX.texture, vec2(0, pixel.y));
   const field = uniformTexture(filtered.texture);
   const compose = () => Fn(() => {
-    const base = color.load(screenCoordinate.xy).setUpdateMatrix(false), visible = select(guide(read(uv())).greaterThan(1e-5), field.sample(uv()).r, 1);
+    const base = color.load(screenCoordinate.xy).setUpdateMatrix(false), visible = field.sample(uv()).r;
     return select(enabled, vec4(base.rgb.mul(mix(1, visible, strength)).min(vec3(250)), base.a), base);
   })();
   const finish = screenPass(THREE, compose());
   const object = compositeMesh(THREE, finish, (renderer, args) => passes(renderer, args, false));
   object.name = 'post.ao';
-  const bindRaw = passVariant(rawPass, rawNode), bindFinish = passVariant(finish, compose);
+  const bindRaw = passVariant(gl.mesh, rawNode), bindFinish = passVariant(finish, compose);
   function setState(patch) {
     if (disposed) throw new Error('AO disposed');
     const next = controls({ ...state, ...patch });
@@ -289,14 +371,15 @@ export function create({ THREE, camera: sceneCamera, tracks }, params = {}) {
     for (const layer of [raw, blurX, filtered]) {
       if ([input, depth, target.texture].includes(layer.texture)) throw new RangeError('AO target feedback');
     }
-    cam.sync(p, depthEncoding, depth); color.value = input;
+    cam.sync(p, depthEncoding, depth); gl.resize(width,height); color.value = input;
     const depthKey = textureBindingKey(renderer, depth);
     bindRaw([depthKey, state.method].join('/'));
-    bindFinish([depthKey, textureBindingKey(renderer, input)].join('/'));
+    bindFinish(textureBindingKey(renderer, input));
     pixel.value.set(1 / w, 1 / h);
     for (const layer of [raw, blurX, filtered]) layer.setSize(w, h);
     withTarget(renderer, () => {
-      for (const [pass, dest] of [[rawPass, raw], [horizontal, blurX], [vertical, filtered]]) {
+      gl.render(renderer,raw);
+      for (const [pass, dest] of [[horizontal, blurX], [vertical, filtered]]) {
         renderer.setRenderTarget(dest); pass.render(renderer);
       }
       if (composeOutput) { renderer.setRenderTarget(target); finish.render(renderer); }
@@ -306,7 +389,8 @@ export function create({ THREE, camera: sceneCamera, tracks }, params = {}) {
   return { object, uniforms, setState, render: (renderer, args) => passes(renderer, args, true), dispose() {
     if (disposed) return;
     disposed = true;
+    gl.dispose();
     for (const layer of [raw, blurX, filtered]) layer.dispose();
-    for (const pass of [rawPass, horizontal, vertical, object]) pass.material.dispose();
+    for (const pass of [horizontal, vertical, object]) pass.material.dispose();
   } };
 }
