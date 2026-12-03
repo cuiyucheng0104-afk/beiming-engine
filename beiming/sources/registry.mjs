@@ -3,7 +3,8 @@
 // 镜头条目写了没登记的帧源名时整条链路报 contract.unknown-source。
 // 进程外协议：JSON lines。一行一个请求 { id, op, ...参数 }，一行一个响应 { id, ok, result | error: { code, message } }；
 // op 有 caps、open（带出 manifest）、render、query、close。stdin 关闭（EOF）后插件必须自己退出。
-// 子进程只拿到环境白名单里的变量；一行回包按字节累计、超限立即判坏；每个请求有单调时钟的时限，超时杀整棵进程树。
+// 子进程只拿到环境白名单里的变量（Windows 另加系统必需的几个，见 WINDOWS_INHERITED_ENV）；一行回包按字节累计、超限立即判坏；
+// 每个请求有单调时钟的时限，超时杀整棵进程树。
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -42,6 +43,12 @@ const digestOf = (value) => `sha256:${createHash('sha256').update(JSON.stringify
 
 export const isValidSourceName = (name) => typeof name === 'string' && SOURCE_NAME_RE.test(name);
 export const isValidExecutorDigest = (value) => typeof value === 'string' && EXECUTOR_DIGEST_RE.test(value);
+
+/**
+ * Windows 上 libuv 保证这 11 个环境变量：传给子进程的环境块里没有，就从父进程补上（winsock 没有 SYSTEMROOT 起不来，有的 API 读 TEMP）。
+ * 驱动自己把它们显式传下去，子进程拿到什么就完全由这层白名单决定，不靠 libuv 在背后补。
+ */
+export const WINDOWS_INHERITED_ENV = Object.freeze(['HOMEDRIVE', 'HOMEPATH', 'LOGONSERVER', 'PATH', 'SYSTEMDRIVE', 'SYSTEMROOT', 'TEMP', 'USERDOMAIN', 'USERNAME', 'USERPROFILE', 'WINDIR']);
 
 // 错误码表只读一次：插件报上来的错误码不在表里的，不原样往外传
 let registeredCodes = null;
@@ -210,7 +217,8 @@ const handshakeProblems = (caps, declared, name) => {
 };
 
 /**
- * 进程外的外部帧源插件驱动（帧源名 ext.<名字>）。command、args 起插件；子进程的环境只有 envAllowlist 里的变量（Windows 另留 SystemRoot、ComSpec）。
+ * 进程外的外部帧源插件驱动（帧源名 ext.<名字>）。command、args 起插件；子进程的环境只有 envAllowlist 里的变量
+ * （Windows 另加 SystemRoot、ComSpec 和 WINDOWS_INHERITED_ENV 里父进程有的那些）。
  * maxWallMs 是单个请求（含握手）的单调时钟时限，超时杀整棵进程树并报 timeout.budget；maxLineBytes 是一行回包的上限，超了立即判坏；
  * stop({ timeoutMs }) 先发 close、关 stdin 等它自己退；不退就 SIGTERM、再 SIGKILL（Windows 没有 SIGTERM 这一步，直接用 taskkill /T /F 结束整棵树）。
  * caps 是登记的能力声明（不起进程也拿得到，出帧计划和帧缓存键用它），握手时和插件报的逐项核对；planRender 缺省用 planExtRender。
@@ -239,11 +247,18 @@ export function createIpcSourceDriver(options) {
   if (typeof planRender !== 'function') throw bad(`帧源 ${name} 的 planRender 必须是函数`);
   if (declared !== undefined && (!plain(declared) || declared.id !== name)) throw bad(`帧源 ${name} 登记的能力声明必须是 id 为 ${name} 的对象，给的是 ${show(declared)}`);
 
-  // 只透传白名单里的变量；Windows 上没有 SystemRoot、ComSpec 起不了 node 和系统程序
+  // 只透传白名单里的变量；Windows 上没有 SystemRoot、ComSpec 起不了 node 和系统程序，libuv 还会自己补 WINDOWS_INHERITED_ENV 里的那几个，
+  // 这里一并显式传下去（和 libuv 补的结果一样，名字不分大小写去重）：子进程拿到什么完全由这层白名单决定
   const childEnv = () => {
     const env = {};
     for (const key of envAllowlist) if (process.env[key] !== undefined) env[key] = process.env[key];
-    if (process.platform === 'win32') for (const key of ['SystemRoot', 'ComSpec']) if (process.env[key] !== undefined) env[key] = process.env[key];
+    if (process.platform !== 'win32') return env;
+    const present = new Set(Object.keys(env).map((key) => key.toUpperCase()));
+    for (const key of ['SystemRoot', 'ComSpec', ...WINDOWS_INHERITED_ENV]) {
+      if (present.has(key.toUpperCase()) || process.env[key] === undefined) continue;
+      env[key] = process.env[key];
+      present.add(key.toUpperCase());
+    }
     return env;
   };
 

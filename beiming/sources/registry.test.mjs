@@ -13,7 +13,7 @@ import { checkL1, runPureFunctionGate, verifySampledBboxes } from '../verify/ind
 import { caps as coreCaps, computeCoreExecutorDigest } from './core/caps.mjs';
 import { CAPS, EXECUTOR_DIGEST, NAME, SCENE, VERSION } from './ipc-demo-plugin.mjs';
 import * as sources from './index.mjs';
-import { createBuiltinRegistry, createExecutorRegistry, createIpcSourceDriver, executorDigestOf, isValidExecutorDigest, isValidSourceName, planExtRender } from './registry.mjs';
+import { createBuiltinRegistry, createExecutorRegistry, createIpcSourceDriver, executorDigestOf, isValidExecutorDigest, isValidSourceName, planExtRender, WINDOWS_INHERITED_ENV } from './registry.mjs';
 
 // 超时在时限附近就报、宽限期满才升级到强杀，都是对墙钟耗时的上界断言：和别的测试并发时互相挤占处理器，判法就不准，所以这个文件单独跑
 export const BEIMING_TEST_SERIAL = '进程外驱动的超时与强杀按墙钟计时，和别的测试同时跑会互相挤占处理器';
@@ -436,7 +436,7 @@ test('L1 对 ext.full-demo 镜头：片子描述过检，第三方作品源码�
   assert.equal(entry.ok, false, 'D17：ext 镜头的 mode 必须是 native-code');
 });
 
-test('环境白名单：子进程只拿到 envAllowlist 里的变量（Windows 另留 SystemRoot、ComSpec），cwd 照给的', { timeout: 60000 }, async (t) => {
+test('环境白名单：子进程只拿到 envAllowlist 里的变量（Windows 另加 SystemRoot、ComSpec 与 libuv 必补的那几个），cwd 照给的', { timeout: 60000 }, async (t) => {
   const cwd = mkdtempSync(join(root, 'cwd with spaces-'));
   const prev = process.env.BEIMING_IPC_TEST_PASSTHROUGH;
   process.env.BEIMING_IPC_TEST_PASSTHROUGH = 'yes';
@@ -450,10 +450,19 @@ test('环境白名单：子进程只拿到 envAllowlist 里的变量（Windows �
   t.after(() => source.stop());
   const session = await source.open({ shot: { id: 'probe' } }, { tier: 'final', workspace: cwd });
   const seen = session.manifest();
-  const allowed = new Set(['BEIMING_IPC_TEST_PASSTHROUGH', ...(process.platform === 'win32' ? ['SystemRoot', 'ComSpec'] : [])]);
-  assert.deepEqual(seen.env.filter((k) => !allowed.has(k)), [], `子进程多拿到了：${seen.env.join('、')}`);
+  // Windows 上另加 SystemRoot、ComSpec 和 libuv 必补的那几个（父进程有就带，驱动显式传下去）；变量名不分大小写
+  const win = process.platform === 'win32';
+  const allowed = new Set(['BEIMING_IPC_TEST_PASSTHROUGH', ...(win ? ['SystemRoot', 'ComSpec', ...WINDOWS_INHERITED_ENV] : [])].map((key) => key.toUpperCase()));
+  assert.deepEqual(seen.env.filter((key) => !allowed.has(key.toUpperCase())), [], `子进程多拿到了：${seen.env.join('、')}`);
   assert.ok(seen.env.includes('BEIMING_IPC_TEST_PASSTHROUGH'));
-  assert.ok(!seen.env.includes('PATH') && !seen.env.includes('BEIMING_IPC_TEST_BLOCKED'), '没进白名单的一律不透传');
+  assert.ok(!seen.env.includes('BEIMING_IPC_TEST_BLOCKED'), '没进白名单的一律不透传');
+  assert.equal(seen.env.some((key) => key.toUpperCase() === 'PATH'), win, win ? 'Windows 上 PATH 是驱动显式传下去的' : 'POSIX 上 PATH 不透传');
+  if (win) {
+    const got = new Set(seen.env.map((key) => key.toUpperCase()));
+    for (const key of ['SystemRoot', 'ComSpec', ...WINDOWS_INHERITED_ENV]) {
+      if (process.env[key] !== undefined) assert.ok(got.has(key.toUpperCase()), `Windows 上 ${key} 传下去了`);
+    }
+  }
   assert.equal(seen.cwd && real(seen.cwd), real(cwd), 'cwd 照给的（临时目录按真实路径比）');
   assert.equal(seen.args, 'probe');
   await session.close();
