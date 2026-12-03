@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "infer/infer-job.schema.json",
+  "title": "异步推理作业 infer-job/0.1",
+  "description": "只管结构。file:// 引用的 UNC 与穿越（IJ1）、幂等键与派生键一致（IJ2）、输入 role 不重复（IJ3）由 check.mjs 管。",
+  "type": "object",
+  "required": ["format", "task", "model", "determinism", "params", "budget"],
+  "additionalProperties": false,
+  "$defs": {
+    "sha256Digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "modelId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]*$"
+    },
+    "role": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "safeInteger": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "artifactRef": {
+      "type": "object",
+      "required": ["uri", "bytes"],
+      "additionalProperties": false,
+      "properties": {
+        "uri": {
+          "type": "string",
+          "pattern": "^(cas://sha256/[0-9a-f]{64}|file://\\S+)$"
+        },
+        "bytes": {
+          "$ref": "#/$defs/safeInteger"
+        },
+        "mime": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s/]+/[^\\s]+$"
+        }
+      }
+    },
+    "ext": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9-]*\\.[A-Za-z0-9_.-]+$"
+      }
+    }
+  },
+  "properties": {
+    "format": {
+      "const": "infer-job/0.1"
+    },
+    "idempotencyKey": {
+      "$ref": "#/$defs/sha256Digest"
+    },
+    "task": {
+      "enum": ["image-gen", "video-gen", "audio-tts", "audio-sfx", "denoise", "upscale", "vlm-qa", "llm-plan"]
+    },
+    "model": {
+      "type": "object",
+      "required": ["id", "digest"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/modelId"
+        },
+        "digest": {
+          "$ref": "#/$defs/sha256Digest"
+        }
+      }
+    },
+    "determinism": {
+      "enum": ["hash-same-machine", "tolerance"]
+    },
+    "seed": {
+      "$ref": "#/$defs/safeInteger"
+    },
+    "params": {
+      "type": "object"
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["role", "ref"],
+        "additionalProperties": false,
+        "properties": {
+          "role": {
+            "$ref": "#/$defs/role"
+          },
+          "ref": {
+            "$ref": "#/$defs/artifactRef"
+          }
+        }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "required": ["maxWallMs"],
+      "additionalProperties": false,
+      "properties": {
+        "maxWallMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "maxCostUnits": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "ext": {
+      "$ref": "#/$defs/ext"
+    }
+  }
+}

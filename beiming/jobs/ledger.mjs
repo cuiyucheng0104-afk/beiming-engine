@@ -1,6 +1,7 @@
 // 作业成本账本：每个作业的每一轮终态往 ledger.jsonl 追加一行（墙钟、显卡秒、按模型档位分的 token、渲帧数、交付帧数、磁盘字节），
 // 外加渲染前按草稿实测耗时的报价。数值原样落盘、不做四舍五入，汇总时逐行相加就不会累积舍入漂移。
 // 写入与读回过同一套校验：坏入参不落盘，坏行带物理行号报错，账本不静默丢行、也不静默改数。
+// job-ledger/0.2 在 0.1 之上多一项可选的多池用量 poolUsage（推理、媒体编码等不走显卡秒的用量）；没有 poolUsage 的行仍写成 0.1，两版读写无损。
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10,6 +11,11 @@ import process from 'node:process';
 import { checkJobId, instancePattern, locateOwned, processIsAlive, retrySharing } from './workspace.mjs';
 
 const FORMAT = 'job-ledger/0.1';
+const FORMAT_V2 = 'job-ledger/0.2';
+// 多池用量的池与单位：单位与推理内容锁的 usage.unit 是同一张表（beiming/infer/protocol.mjs 的 INFER_USAGE_UNITS），两边不许各自加。
+const POOLS = ['graphics', 'infer', 'media'];
+export const POOL_USAGE_UNITS = ['gpu-sec', 'npu-sec', 'vpu-sec', 'encode-sec', 'image', 'audio-sec', 'video-sec', 'token'];
+const POOL_USAGE_KEYS = ['accelClass', 'cacheHit', 'pool', 'quantity', 'unit', 'wallMs'];
 export const PROCESS_AUDIT_FORMAT = 'process-audit/0.1';
 const TIERS = ['fable', 'opus', 'sonnet', 'haiku', 'other'];
 const STATUSES = ['succeeded', 'failed', 'stopped', 'canceled'];
@@ -78,8 +84,38 @@ function checkCosts(row) {
   count(row.renderedFrames, 'renderedFrames');
   count(row.deliveredFrames, 'deliveredFrames');
   count(row.diskBytes, 'diskBytes');
+  if (row.poolUsage !== undefined) {
+    if (row.format !== FORMAT_V2) throw new RangeError('poolUsage 只属于 job-ledger/0.2 行。');
+    checkPoolUsage(row.poolUsage);
+  } else if (row.format === FORMAT_V2) {
+    throw new RangeError('job-ledger/0.2 行必须带 poolUsage。');
+  }
   return row;
 }
+
+/**
+ * 多池用量条目（job-ledger/0.2 的 poolUsage）：每项六个键齐全、不多不少，池与单位只认登记过的值，数量与墙钟是非负有限数，cacheHit 是布尔值。
+ * 返回逐项抄过的普通对象；写入前与读回后都过这一关，坏入参不落盘。
+ */
+export function checkPoolUsage(list, name = 'poolUsage') {
+  if (!Array.isArray(list)) throw new TypeError(`${name} 必须是数组。`);
+  return list.map((item, index) => {
+    const at = `${name}[${index}]`;
+    if (!isPlainObject(item)) throw new TypeError(`${at} 必须是普通对象。`);
+    for (const key of Object.keys(item)) {
+      if (!POOL_USAGE_KEYS.includes(key)) throw new RangeError(`${at} 不得出现未定义的键 ${key}。`);
+    }
+    if (!POOLS.includes(item.pool)) throw new RangeError(`${at}.pool 必须是 ${POOLS.join('、')} 之一。`);
+    if (typeof item.accelClass !== 'string' || item.accelClass === '') throw new TypeError(`${at}.accelClass 必须是非空字符串。`);
+    if (!POOL_USAGE_UNITS.includes(item.unit)) throw new RangeError(`${at}.unit 必须是 ${POOL_USAGE_UNITS.join('、')} 之一。`);
+    amount(item.quantity, `${at}.quantity`);
+    amount(item.wallMs, `${at}.wallMs`);
+    if (typeof item.cacheHit !== 'boolean') throw new TypeError(`${at}.cacheHit 必须是布尔值。`);
+    return { pool: item.pool, accelClass: item.accelClass, unit: item.unit, quantity: item.quantity, wallMs: item.wallMs, cacheHit: item.cacheHit };
+  });
+}
+
+const poolUsageKey = (item) => `${item.pool}\u0000${item.accelClass}\u0000${item.unit}`;
 
 function checkSettlement(row) {
   checkCosts(row);
@@ -97,6 +133,7 @@ function checkSettlement(row) {
 
 /**
  * 两份用量按字段合并：update 里有的字段为准，缺的保留 base 的值；分档 token 逐档合并，update 只覆盖它实际回报的档位。
+ * 多池用量按 池|加速器类别|单位 合并：update 覆盖同键的条目，base 独有的条目排在前面。
  * 已收到的部分用量与后到的运行记录合并、待补账累积已收到的值，都用它。
  */
 export function mergeUsage(base, update) {
@@ -104,6 +141,11 @@ export function mergeUsage(base, update) {
   const b = isPlainObject(update) ? update : {};
   const merged = { ...a, ...b };
   if (isPlainObject(a.tokensByTier) && isPlainObject(b.tokensByTier)) merged.tokensByTier = { ...a.tokensByTier, ...b.tokensByTier };
+  if (Array.isArray(a.poolUsage) && Array.isArray(b.poolUsage)) {
+    const items = new Map(a.poolUsage.map((item) => [poolUsageKey(item), item]));
+    for (const item of b.poolUsage) items.set(poolUsageKey(item), item);
+    merged.poolUsage = [...items.values()];
+  }
   return merged;
 }
 
@@ -143,17 +185,17 @@ function directoryBytes(dir, topLevel) {
 }
 
 /**
- * 把一行解析后的 JSON 认成账本记录：job-ledger/0.1 行逐字段校验后原样交回。
+ * 把一行解析后的 JSON 认成账本记录：job-ledger/0.1 与 job-ledger/0.2 行逐字段校验后原样交回。
  * allowLegacyApiRows 时兼容 beiming/api 的旧账本（<数据目录>/meta/<片子>.ledger.jsonl）：作业终态行映射成同样的六维并标 legacyApiRow，
  * 请求流水行与钩子行交回 null（不是作业成本）。旧行只有不分档的 tokens 与 modelTokens，两者都归进 other 档。
  */
 export function normalizeLedgerEntry(raw, { allowLegacyApiRows = false } = {}) {
   plain(raw, '账本记录');
-  if (raw.format === FORMAT) {
+  if (raw.format === FORMAT || raw.format === FORMAT_V2) {
     positiveCount(raw.seq, 'seq');
     return checkSettlement(raw);
   }
-  if (!allowLegacyApiRows) throw new TypeError(`不是 ${FORMAT} 行（旧 API 账本用 allowLegacyApiRows 读）。`);
+  if (!allowLegacyApiRows) throw new TypeError(`不是 ${FORMAT} 或 ${FORMAT_V2} 行（旧 API 账本用 allowLegacyApiRows 读）。`);
   const step = typeof raw.step === 'string' && raw.step.startsWith('job.') ? raw.step.slice('job.'.length) : undefined;
   if (step === undefined && raw.kind !== 'job') {
     if (typeof raw.step === 'string' || raw.kind === 'request') return null;
@@ -200,7 +242,7 @@ function load(ledgerPath, options) {
   return { content, rows };
 }
 
-/** 读回账本的全部行；文件不存在是空账本，坏行直接报错。默认只认 job-ledger/0.1，旧 API 账本传 { allowLegacyApiRows: true }。 */
+/** 读回账本的全部行；文件不存在是空账本，坏行直接报错。默认只认 job-ledger/0.1 与 0.2，旧 API 账本传 { allowLegacyApiRows: true }。 */
 export function readJobLedger(ledgerPath, options) {
   return load(ledgerPath, options).rows;
 }
@@ -454,13 +496,14 @@ export function withFileLock(file, run, timeoutMs = 10_000, label = '账本') {
  * 清理前采样并校验结算载荷。只有实际追加账本时才分配 seq。
  * 显卡秒：给了 gpuSeconds 就用它（调用方的实测优先，不与帧元数据相加，免得重复计）；没给就把 frameMetas 每帧的 timing.renderMs 加起来；
  * 两样都没给记 0 并标 gpuKnown: false。磁盘字节：给了 diskBytes 就用它；没给就实测 workspaceDir。
+ * 给了 poolUsage 才写 job-ledger/0.2 行；没有的仍写 0.1，读账不认旧版的调用方照旧读得懂。
  */
 export function prepareSettlement(entry) {
-  const { frameMetas, tokensByTier = {}, workspaceDir } = plain(entry, '账本记录');
+  const { frameMetas, tokensByTier = {}, workspaceDir, poolUsage } = plain(entry, '账本记录');
   if (frameMetas !== undefined && !Array.isArray(frameMetas)) throw new TypeError('frameMetas 必须是数组。');
   const tokens = { ...zeroTiers(), ...plain(tokensByTier, 'tokensByTier') };
   return checkSettlement({
-    format: FORMAT,
+    format: poolUsage === undefined ? FORMAT : FORMAT_V2,
     ...(entry.instance !== undefined && { instance: entry.instance }),
     jobId: entry.jobId,
     attempt: entry.attempt === undefined ? 1 : entry.attempt,
@@ -478,6 +521,7 @@ export function prepareSettlement(entry) {
     renderedFrames: entry.renderedFrames,
     deliveredFrames: entry.deliveredFrames,
     diskBytes: entry.diskBytes !== undefined || workspaceDir === undefined ? entry.diskBytes : measureDiskBytes(workspaceDir),
+    ...(poolUsage !== undefined && { poolUsage: checkPoolUsage(poolUsage) }),
   });
 }
 
@@ -513,10 +557,13 @@ export function appendJobLedger(ledgerPath, entry, options) {
 /**
  * 汇总账本：传行数组，或账本路径（options 同 readJobLedger）。磁盘是存量不是流量，所以取峰值 maxDiskBytes，其余各维相加。
  * gpuUnknownRows 是没有显卡秒实测的行数：它不为 0 时，gpuSeconds 合计只是下限。
+ * poolUsageSummary 汇总 0.2 行的多池用量：整体、按池（byPool）、按单位（byUnit）各记条目数、缓存命中数、数量与墙钟合计；池与单位栏位齐全，没有的记 0。
  */
 export function summarizeJobLedger(rowsOrPath, options) {
   const rows = typeof rowsOrPath === 'string' ? readJobLedger(rowsOrPath, options) : rowsOrPath;
   if (!Array.isArray(rows)) throw new TypeError('汇总需要账本路径或行数组。');
+  const bucket = () => ({ calls: 0, cacheHits: 0, totalQuantity: 0, totalWallMs: 0 });
+  const poolUsageSummary = { ...bucket(), byPool: Object.fromEntries(POOLS.map(pool => [pool, bucket()])), byUnit: Object.fromEntries(POOL_USAGE_UNITS.map(unit => [unit, bucket()])) };
   const sum = {
     count: rows.length,
     ...Object.fromEntries(STATUSES.map(status => [status, 0])),
@@ -547,6 +594,14 @@ export function summarizeJobLedger(rowsOrPath, options) {
     sum.renderedFrames += row.renderedFrames;
     sum.deliveredFrames += row.deliveredFrames;
     sum.maxDiskBytes = Math.max(sum.maxDiskBytes, row.diskBytes);
+    for (const item of row.poolUsage ?? []) {
+      for (const into of [poolUsageSummary, poolUsageSummary.byPool[item.pool], poolUsageSummary.byUnit[item.unit]]) {
+        into.calls += 1;
+        if (item.cacheHit) into.cacheHits += 1;
+        into.totalQuantity += item.quantity;
+        into.totalWallMs += item.wallMs;
+      }
+    }
   });
   // 各档都不超过合计，所以查这三项就够了。
   for (const name of ['totalTokens', 'renderedFrames', 'deliveredFrames']) {
@@ -554,6 +609,11 @@ export function summarizeJobLedger(rowsOrPath, options) {
   }
   finite(sum.wallMs, 'wallMs 累计');
   finite(sum.gpuSeconds, 'gpuSeconds 累计');
+  for (const into of [poolUsageSummary, ...Object.values(poolUsageSummary.byPool), ...Object.values(poolUsageSummary.byUnit)]) {
+    finite(into.totalQuantity, 'poolUsage quantity 累计');
+    finite(into.totalWallMs, 'poolUsage wallMs 累计');
+  }
+  sum.poolUsageSummary = poolUsageSummary;
   return sum;
 }
 

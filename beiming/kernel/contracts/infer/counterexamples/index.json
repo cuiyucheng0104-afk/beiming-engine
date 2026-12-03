@@ -1,0 +1,58 @@
+[
+  {
+    "file": "IJ1-unc-host.json",
+    "violates": [
+      "IJ1"
+    ],
+    "why": "file:// 引用带了主机段（UNC 路径）"
+  },
+  {
+    "file": "IJ1-dotdot-segment.json",
+    "violates": [
+      "IJ1"
+    ],
+    "why": "file:// 路径含 .. 段（穿越）"
+  },
+  {
+    "file": "IJ1-encoded-backslash.json",
+    "violates": [
+      "IJ1"
+    ],
+    "why": "file:// 路径段解码后含反斜杠"
+  },
+  {
+    "file": "IJ2-key-mismatch.json",
+    "violates": [
+      "IJ2"
+    ],
+    "why": "idempotencyKey 与按 5.1 派生的请求键不一致"
+  },
+  {
+    "file": "IJ3-duplicate-role.json",
+    "violates": [
+      "IJ3"
+    ],
+    "why": "两项输入的 role 都是 reference"
+  },
+  {
+    "file": "IL1-duplicate-role.json",
+    "violates": [
+      "IL1"
+    ],
+    "why": "两项输出的 role 都是 image"
+  },
+  {
+    "file": "IL2-cache-hit-with-usage.json",
+    "violates": [
+      "IL2"
+    ],
+    "why": "cacheHit 为 true 却登记了墙钟与用量"
+  },
+  {
+    "file": "IL3-impossible-date.json",
+    "violates": [
+      "IL3"
+    ],
+    "why": "createdAt 是 2 月 30 日，不是真实存在的时刻"
+  }
+]
