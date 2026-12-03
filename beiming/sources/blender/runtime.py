@@ -195,31 +195,71 @@ _TRANSFORM = {'location', 'rotation_euler', 'rotation_quaternion', 'scale'}
 _VISIBILITY = {'hide_render', 'hide_viewport'}
 
 
+def _is_pose_bone(target):
+    rna = getattr(target, 'bl_rna', None)
+    return (getattr(rna, 'identifier', None) == 'PoseBone' or
+            (rna is None and type(target).__name__ == 'PoseBone'))
+
+
+def _target_key(target, require_pose_bone=False):
+    if require_pose_bone and not _is_pose_bone(target):
+        raise ValueError('pose_bones 的键必须是 PoseBone 目标')
+    if _is_pose_bone(target):
+        owner = getattr(target, 'id_data', None)
+        path_from_id = getattr(target, 'path_from_id', None)
+        if owner is None or not callable(path_from_id):
+            raise ValueError('骨骼目标缺少 id_data 或 path_from_id()')
+        try:
+            path = path_from_id()
+        except TypeError:
+            path = path_from_id('location')
+        if not isinstance(path, str) or not path:
+            raise ValueError('骨骼目标的 RNA 路径无效')
+        return (owner, path)
+    return target
+
+
+def _expand_transform(target, props, out, seen_channels, rot_kind, allow_visibility, require_pose_bone=False):
+    allowed = (_TRANSFORM | _VISIBILITY | {'matrix'}) if allow_visibility else (_TRANSFORM | {'matrix'})
+    _fields(props, allowed)
+    if 'matrix' in props:
+        if props.keys() & _TRANSFORM:
+            raise ValueError('matrix 不与其他变换混用')
+        from mathutils import Matrix
+        m = props['matrix']
+        if len(m) != 4:
+            raise ValueError('matrix 要 4×4（局部 TRS，行优先）')
+        loc, rot, scale = Matrix([_vec(r, 4) for r in m]).decompose()
+        props = {**{p: props[p] for p in props.keys() & _VISIBILITY},
+                 'location': loc, 'rotation_quaternion': rot, 'scale': scale}
+    if 'rotation_quaternion' in props and 'rotation_euler' in props:
+        raise ValueError('旋转只能使用一种表示')
+    tkey = _target_key(target, require_pose_bone=require_pose_bone)
+    for p, v in props.items():
+        if p in _VISIBILITY:
+            if type(v) is not bool:
+                raise ValueError(f'{p} 要布尔值')
+        else:
+            v = _vec(v, 4 if p == 'rotation_quaternion' else 3)
+        if p in ('rotation_euler', 'rotation_quaternion'):
+            prev = rot_kind.get(tkey)
+            if prev is not None and prev != p:
+                raise ValueError('旋转只能使用一种表示')
+            rot_kind[tkey] = p
+        if (tkey, p) in seen_channels:
+            raise ValueError(f'重复声明通道 {p}')
+        seen_channels.add((tkey, p))
+        out[target, p] = v
+
+
 def _channels(row):
     """展开一个完整的局部姿态快照；先复制数值，再接触场景。"""
-    _fields(row, {'objects', 'sockets'})
-    out = {}
+    _fields(row, {'objects', 'pose_bones', 'sockets'})
+    out, seen_channels, rot_kind = {}, set(), {}
     for obj, props in _dict(row.get('objects', {}), 'objects').items():
-        _fields(props, _TRANSFORM | _VISIBILITY | {'matrix'})
-        if 'matrix' in props:
-            if props.keys() & _TRANSFORM:
-                raise ValueError('matrix 不与其他变换混用')
-            from mathutils import Matrix
-            m = props['matrix']
-            if len(m) != 4:
-                raise ValueError('matrix 要 4×4（局部 TRS，行优先）')
-            loc, rot, scale = Matrix([_vec(r, 4) for r in m]).decompose()
-            props = {**{p: props[p] for p in props.keys() & _VISIBILITY},
-                     'location': loc, 'rotation_quaternion': rot, 'scale': scale}
-        if 'rotation_quaternion' in props and 'rotation_euler' in props:
-            raise ValueError('旋转只能使用一种表示')
-        for p, v in props.items():
-            if p in _VISIBILITY:
-                if type(v) is not bool:
-                    raise ValueError(f'{p} 要布尔值')
-            else:
-                v = _vec(v, 4 if p == 'rotation_quaternion' else 3)
-            out[obj, p] = v
+        _expand_transform(obj, props, out, seen_channels, rot_kind, allow_visibility=not _is_pose_bone(obj))
+    for bone, props in _dict(row.get('pose_bones', {}), 'pose_bones').items():
+        _expand_transform(bone, props, out, seen_channels, rot_kind, allow_visibility=False, require_pose_bone=True)
     for key, v in _dict(row.get('sockets', {}), 'sockets').items():
         if not isinstance(key, tuple) or len(key) != 3 or not isinstance(key[2], str):
             raise ValueError('sockets 键要 (node, index, expected_type)')
