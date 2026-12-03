@@ -109,7 +109,9 @@ test('still.mjs：页面报错、着色器错误、参数写错都以约定的�
 });
 
 test('video.mjs：收到 SIGTERM / SIGINT、FFmpeg 中途被杀，都能收尾退出（143 / 130 / 1）', { skip: skip || (!posix && '需要 POSIX 信号与 pgrep'), timeout: 180000 }, async t => {
-  const isFfmpeg = pid => { try { return /ffmpeg/.test(execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' })); } catch { return false; } };
+  // 只认正在编码的 FFmpeg（从标准输入收帧，命令行带 -i -）：开渲前预检跑的 ffmpeg -version / -encoders 也是 FFmpeg 子进程，
+  // 杀中它就成了「缺 FFmpeg」退出 3，信号也会在开渲前就发出去
+  const isEncoder = pid => { try { return /ffmpeg.* -i - /.test(execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' })); } catch { return false; } };
   for (const [name, code, pattern] of [['SIGTERM', 143, /收到 SIGTERM/], ['SIGINT', 130, /收到 SIGINT/], ['SIGHUP', 143, /收到 SIGHUP/], ['FFmpeg 被 SIGKILL', 1, /FFmpeg/]]) {
     await t.test(name, async () => {
       const dir = tmp();
@@ -120,7 +122,7 @@ test('video.mjs：收到 SIGTERM / SIGINT、FFmpeg 中途被杀，都能收尾�
           onStart: (p, kids) => {
             const poll = setInterval(() => {
               if (injected || p.exitCode !== null) return clearInterval(poll);
-              const ff = kids().find(isFfmpeg);
+              const ff = kids().find(isEncoder);
               if (!ff) return;                       // 等到 FFmpeg 起来（正在渲染）再注入
               if (name === 'FFmpeg 被 SIGKILL') process.kill(ff, 'SIGKILL'); else process.kill(p.pid, name);
               injected = true;
