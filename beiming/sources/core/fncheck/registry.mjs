@@ -1084,7 +1084,7 @@ const RAMP16 = [['fac', 'f32'], ['count', 'f32'], ...Array.from({ length: 16 }, 
 const ramp16Gen = next => {
   const count = RAMP16_COUNTS[Math.floor(next() * RAMP16_COUNTS.length)];
   const pos = Array.from({ length: count }, () => next()).sort((a, b) => a - b);
-  // 1/3 的组人为制造至少一对重合色标（覆盖首、中、尾重合，其中一半精确落在表格 k/255 上以检验严格 > 判据防 0/0），
+  // 1/3 的组人为制造至少一对重合色标（覆盖首、中、尾重合，其中一半精确落在表格 k/256 上以检验严格 > 判据防 0/0），
   // 并把部分 fac 直接落在重合色标位置上
   const dup = next() < 1 / 3 && count >= 3;
   let dupIdx = Math.min(2, count - 1);
@@ -1093,9 +1093,9 @@ const ramp16Gen = next => {
     if (next() < 0.5) {
       const lo = dupIdx > 0 ? pos[dupIdx - 1] : 0;
       const hi = dupIdx + 2 < count ? pos[dupIdx + 2] : 1;
-      const kLo = Math.ceil(lo * 255), kHi = Math.floor(hi * 255);
+      const kLo = Math.ceil(lo * 256), kHi = Math.floor(hi * 256);
       if (kLo <= kHi) {
-        const p = Math.fround((kLo + Math.floor(next() * (kHi - kLo + 1))) / 255);
+        const p = Math.fround((kLo + Math.floor(next() * (kHi - kLo + 1))) / 256);
         if (p >= Math.fround(lo) && p <= Math.fround(hi)) pos[dupIdx] = p;
       }
     }

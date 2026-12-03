@@ -294,6 +294,14 @@ fn local_hit_geometry(h: LocalHit) -> LocalGeom {
     return g;
 }
 
+// The two tangent projection axes affect the finite-sample bevel normal. Construct them in
+// Cycles' Z-up frame, then rotate them back with the same axis conversion as the scene exporter.
+fn bevel_disk_basis(N: vec3f) -> Orthonormals {
+    let basis = make_orthonormals(vec3f(N.x, -N.z, N.y));
+    return Orthonormals(vec3f(basis.a.x, basis.a.z, -basis.a.y),
+                        vec3f(basis.b.x, basis.b.z, -basis.b.y));
+}
+
 // kernel/svm/bevel.h:97-288: svm_bevel。在着色点周围的同一个物体表面上取点，平均那里的法线。Cycles 的镜像物体把 hit_Ng 取反，
 // 它只进 |dot|，这里不翻。返回闭包用的法线
 fn svm_bevel(sd: ptr<function, ShadingPoint>, radius: f32, num_samples: u32) -> vec3<f32> {
@@ -302,11 +310,11 @@ fn svm_bevel(sd: ptr<function, ShadingPoint>, radius: f32, num_samples: u32) -> 
     if (state.min_ray_pdf < 8.0) { return (*sd).N; }
     var lcg_state = lcg_state_init(state.rng_pixel, state.rng_offset, state.sample, 0x64c6a40eu);
     var sum_N = vec3<f32>(0.0);
+    let onb = bevel_disk_basis((*sd).Ng);
     for (var sample = 0u; sample < num_samples; sample++) {
         var rand_disk = path_branched_rng_2D(sample, num_samples, PRNG_SURFACE_BEVEL);
         // 在局部坐标系里随机取一根轴，再在圆盘上取点
         var disk_N = (*sd).Ng;
-        let onb = make_orthonormals(disk_N);
         var disk_T = onb.a;
         var disk_B = onb.b;
         var pick_pdf_N: f32;
