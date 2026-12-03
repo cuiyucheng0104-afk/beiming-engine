@@ -15,7 +15,7 @@ import { defineCommand, isMain, runCli, usageError } from '../lib/cli.mjs';
 import { loadGpu } from '../../engine/offscreen/load.mjs';
 import { createHost } from '../../engine/offscreen/host.mjs';
 import { renderFrames } from '../../engine/offscreen/frames.mjs';
-import { startEncoder } from '../../engine/offscreen/encode.mjs';
+import { AMF_MASTER_QP, ENCODERS, startEncoder } from '../../engine/offscreen/encode.mjs';
 import { resolveWork, parseSize } from '../../engine/offscreen/cli.mjs';
 
 const sha16 = buf => createHash('sha256').update(buf).digest('hex').slice(0, 16);
@@ -28,7 +28,7 @@ export function parseFilms(s) {
 }
 
 /** 一个进程里同时出 n 部片；返回 { seconds, hashes: string[][]（每部片的逐帧哈希） } */
-export async function runFilms({ gpu, n, file, width, height, fps, frames, inflight, encode, tmp, verify = false, encoder = 'x264', pixFmt = 'rgba' }) {
+export async function runFilms({ gpu, n, file, width, height, fps, frames, inflight, encode, tmp, verify = false, encoder = 'x264', qp = AMF_MASTER_QP, pixFmt = 'rgba' }) {
   const hosts = [];
   const encoders = [];
   let t0, hashes, adapter;
@@ -41,7 +41,7 @@ export async function runFilms({ gpu, n, file, width, height, fps, frames, infli
     for (const h of hosts) works.push(await h.load(file));
     if (encode) {
       for (let i = 0; i < hosts.length; i++) {
-        encoders.push(startEncoder({ width, height, fps, out: path.join(tmp, `film-${n}-${i}.mp4`), encoder, pixFmt }));
+        encoders.push(startEncoder({ width, height, fps, out: path.join(tmp, `film-${n}-${i}.mp4`), encoder, qp, pixFmt }));
       }
     }
     hashes = hosts.map(() => []);
@@ -66,7 +66,7 @@ export async function runFilms({ gpu, n, file, width, height, fps, frames, infli
 export const command = defineCommand({
   name: 'offscreen-bench',
   summary: '离屏出片的单卡并发基准：同一进程、同一 GPUDevice 里同时出 N 部片，量总吞吐并核对并发不改变像素',
-  usage: ['node tools/offscreen/bench.mjs <作品.mjs> [--films 1,2,4,8] [--frames 96] [--size 1920x1080] [--fps 24] [--inflight 3] [--pix-fmt rgba|yuv420p] [--encode [--encoder x264|nvenc]] [--json]'],
+  usage: ['node tools/offscreen/bench.mjs <作品.mjs> [--films 1,2,4,8] [--frames 96] [--size 1920x1080] [--fps 24] [--inflight 3] [--pix-fmt rgba|yuv420p] [--encode [--encoder x264|nvenc|amf] [--qp 12]] [--json]'],
   positionals: [{ name: 'work', label: '<作品.mjs>', describe: '作品模块（仓库内）', required: true }],
   options: {
     films: { type: 'string', default: '1,2,4,8', arg: '<n,n,…>', describe: '要测的并发部数（默认 1,2,4,8）' },
@@ -76,7 +76,8 @@ export const command = defineCommand({
     inflight: { type: 'integer', default: 3, arg: '<n>', describe: '每部片同时在途的读回帧数（默认 3）' },
     'pix-fmt': { type: 'string', default: 'rgba', choices: ['rgba', 'yuv420p'], arg: '<格式>', describe: '读回与编码输入像素格式（默认 rgba；yuv420p 在 GPU 侧转 BT.709 限范围）' },
     encode: { type: 'boolean', describe: '每部片各接一个 FFmpeg 编码器（输出到临时目录，测完删掉）' },
-    encoder: { type: 'string', default: 'x264', choices: ['x264', 'nvenc'], arg: '<名字>', describe: '--encode 用的编码器（默认 x264；nvenc 走显卡）' },
+    encoder: { type: 'string', default: 'x264', choices: ENCODERS, arg: '<名字>', describe: '--encode 用的编码器（默认 x264；nvenc / amf 走显卡）' },
+    qp: { type: 'integer', default: AMF_MASTER_QP, min: 0, max: 51, arg: '<n>', describe: `amf cqp 量化值（默认 ${AMF_MASTER_QP}，范围 0..51）` },
   },
   exitCodes: { 0: '成功', 1: '渲染失败', 2: '用法错误', 3: '缺可选依赖或拿不到 GPU' },
   examples: ['node tools/offscreen/bench.mjs lab/offscreen/ink.mjs --films 1,2,4,8 --frames 96'],
@@ -84,14 +85,14 @@ export const command = defineCommand({
     const file = resolveWork(ctx.args.work);
     const [width, height] = parseSize(ctx.opts.size);
     const films = parseFilms(ctx.opts.films);
-    const { frames, fps, inflight, encode, encoder } = ctx.opts;
+    const { frames, fps, inflight, encode, encoder, qp } = ctx.opts;
     const pixFmt = ctx.opts['pix-fmt'] || 'rgba';
     if (!(frames >= 1)) throw usageError('bad-value', `--frames 要是正整数，收到 ${frames}`, null);
     if (!(inflight >= 1)) throw usageError('bad-value', `--inflight 要 ≥ 1，收到 ${inflight}`, null);
     const gpu = await loadGpu();
     const tmp = encode ? fs.mkdtempSync(path.join(os.tmpdir(), 'beiming-offscreen-bench-')) : null;
     const undo = ctx.onCleanup(() => { if (tmp) fs.rmSync(tmp, { recursive: true, force: true }); });
-    const common = { gpu, file, width, height, fps, frames, inflight, encode, tmp, encoder, pixFmt };
+    const common = { gpu, file, width, height, fps, frames, inflight, encode, tmp, encoder, qp, pixFmt };
     let baseline, adapter;
     const runs = [];
     try {

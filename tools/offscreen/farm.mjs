@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { defineCommand, isMain, runCli, usageError, CliError } from '../lib/cli.mjs';
 import { tryReadFilmDocument } from '../lib/film-json.mjs';
 import { resolveWork, parseSize } from '../../engine/offscreen/cli.mjs';
-import { MASTER_CQ, MODES, ENCODER_CHOICES, STITCHABLE_TIMESCALE, selectStitchableH264Level, withStitchableEncoding } from '../../engine/offscreen/encode.mjs';
+import { AMF_MASTER_QP, MASTER_CQ, MODES, ENCODER_CHOICES, STITCHABLE_TIMESCALE, selectStitchableH264Level, withStitchableEncoding } from '../../engine/offscreen/encode.mjs';
 import { concatChunks } from '../../engine/render/lib/chunks.mjs';
 import { FFMPEG, FFPROBE, probe, streamSignature, frameMd5, run } from '../../engine/render/lib/ffmpeg.mjs';
 
@@ -213,8 +213,8 @@ export const command = defineCommand({
   summary: '离屏出片的切片分发编排器：[from,to) 按镜头切点分片、多槽位并发渲染编码、ffmpeg 无损合并并核验帧数/PTS/色彩/逐段 sha256（单块失败只重试该块）',
   usage: [
     'node tools/offscreen/farm.mjs render <作品.mjs> --out <成片.mp4> --frames a:b [--slots 2] [--shards <n>] [--seams <帧,…>] [--block 240]',
-    '                                   [--size WxH] [--fps 24] [--inflight 3] [--mode pro|fast] [--encoder auto|x264|nvenc] [--pix-fmt rgba|yuv420p]',
-    '                                   [--crf 14] [--preset medium] [--cq 7] [--query k=v&…] [--retries 1] [--transport local] [--stitchable] [--normalize-pts] [--work-dir <目录>] [--keep] [--json]',
+    '                                   [--size WxH] [--fps 24] [--inflight 3] [--mode pro|fast] [--encoder auto|x264|nvenc|amf] [--pix-fmt rgba|yuv420p]',
+    '                                   [--crf 14] [--preset medium] [--cq 7] [--qp 12] [--daemon off|auto|on|<socket>] [--socket <路径>] [--query k=v&…] [--retries 1] [--transport local] [--stitchable] [--normalize-pts] [--work-dir <目录>] [--keep] [--json]',
   ],
   description: [
     '  切片规则：优先对齐镜头切点（--seams 显式给出，缺省读作品旁的 film.json 镜头表）；单镜超过 --block（默认 240 帧）按块长均分',
@@ -244,11 +244,14 @@ export const command = defineCommand({
     size: { type: 'string', default: '1920x1080', arg: '<WxH>', describe: '画幅（默认 1920x1080，与 offscreen render 相同）' },
     fps: { type: 'integer', default: 24, min: 1, arg: '<n>', describe: '帧率（默认 24）' },
     inflight: { type: 'integer', default: 3, min: 1, arg: '<n>', describe: '每片同时在途的读回帧数（默认 3，与 offscreen render 相同）' },
-    mode: { type: 'string', default: 'pro', choices: MODES, arg: '<档>', describe: '编码档（默认 pro：x264 High + rgba；fast：NVENC cq 7）' },
-    encoder: { type: 'string', default: 'auto', choices: ENCODER_CHOICES, arg: '<名>', describe: '编码器（默认 auto 跟随 --mode；混卡/跨机拼接建议显式 x264 或 nvenc，避免各片回退不一致）' },
+    mode: { type: 'string', default: 'pro', choices: MODES, arg: '<档>', describe: '编码档（默认 pro：x264 High + rgba；fast：优先 NVENC cq 7，其次 AMF qp 12）' },
+    encoder: { type: 'string', default: 'auto', choices: ENCODER_CHOICES, arg: '<名>', describe: '编码器（默认 auto 跟随 --mode；混卡/跨机拼接建议显式 x264、nvenc 或 amf，避免各片回退不一致）' },
     'pix-fmt': { type: 'string', choices: ['rgba', 'yuv420p'], arg: '<格式>', describe: '读回与管道像素格式（不写跟随 --mode，与 offscreen render 相同）' },
     crf: { type: 'integer', default: 14, min: 0, arg: '<n>', describe: 'x264 crf（默认 14）' },
     cq: { type: 'integer', default: MASTER_CQ, min: 0, arg: '<n>', describe: `nvenc cq（默认 ${MASTER_CQ}）` },
+    qp: { type: 'integer', default: AMF_MASTER_QP, min: 0, max: 51, arg: '<n>', describe: `amf cqp 量化值（默认 ${AMF_MASTER_QP}，范围 0..51）` },
+    daemon: { type: 'string', default: 'off', arg: '<目标>', describe: '透传给各切片子进程的常驻守护进程目标（默认 off；可选 off、auto、on 或 socket 路径；与 --stitchable 互斥）' },
+    socket: { type: 'string', arg: '<路径>', describe: '透传给各切片子进程的守护进程 IPC 路径（须与 --daemon on|auto 一起用；与 --stitchable 互斥）' },
     preset: { type: 'string', default: 'medium', arg: '<名>', describe: 'x264 preset（默认 medium）' },
     query: { type: 'string', default: '', arg: '<k=v&…>', describe: '交给作品 build 的查询串（与 offscreen render 相同）' },
     'work-dir': { type: 'string', arg: '<目录>', describe: '切片工作目录的父目录（默认系统临时目录）；每次运行在其下新建独占子目录 .offscreen-farm-*，这个目录本身和里面原有的东西都不会被删' },
@@ -276,7 +279,13 @@ export const command = defineCommand({
     const normalizePts = stitchable || o['normalize-pts'] === true;
     const timescale = normalizePts ? STITCHABLE_TIMESCALE : fps * 512;
     if (normalizePts && timescale % fps !== 0) throw usageError('bad-value', `帧率 ${fps} 必须整除切片时间基 ${timescale}`, '例如 --fps 24');
-    if (stitchable && o.encoder === 'nvenc') throw usageError('bad-value', '--stitchable 使用 x264 编码器', '例如 --encoder x264');
+    if (stitchable && o.encoder !== 'auto' && o.encoder !== 'x264') throw usageError('bad-value', '--stitchable 只支持 x264 编码器', '例如 --encoder x264');
+    if (stitchable && ((o.daemon && o.daemon !== 'off') || o.socket)) {
+      throw usageError('bad-value', '--stitchable 与 --daemon / --socket 互斥（切片协议要求独立冷启动进程）', '去掉 --daemon / --socket 或改用非 --stitchable 模式');
+    }
+    if (!stitchable && o.socket && (!o.daemon || o.daemon === 'off')) {
+      throw usageError('socket-without-daemon', `--socket ${o.socket} 只在接入守护进程时有用，当前 --daemon 为 off`, '加 --daemon on（连不上就失败）或 --daemon auto（连不上退回冷启动）');
+    }
     if (stitchable) selectStitchableH264Level({ width, height, fps });
     const encoder = stitchable ? 'x264' : o.encoder;
 
@@ -303,10 +312,13 @@ export const command = defineCommand({
     const gop = block;
     const entry = stitchable ? [fileURLToPath(import.meta.url), STITCHABLE_SHARD] : [OFFSCREEN_CLI];
     const shardFile = (a, b) => path.join(workDir, `shard-${pad(a)}-${pad(b)}.mp4`);
+    const daemonArgs = stitchable
+      ? ['--daemon', 'off']
+      : (o.daemon && o.daemon !== 'off' ? ['--daemon', o.daemon, ...(o.socket ? ['--socket', o.socket] : [])] : []);
     const argvFor = (a, b) => [...entry, 'render', repoRel(file), '--out', shardFile(a, b), '--frames', `${a}:${b}`,
       '--size', `${width}x${height}`, '--fps', String(fps), '--inflight', String(inflight),
-      '--mode', o.mode, '--encoder', encoder, ...(stitchable ? ['--daemon', 'off'] : []), ...(o['pix-fmt'] ? ['--pix-fmt', o['pix-fmt']] : []),
-      '--crf', String(o.crf), '--cq', String(o.cq), '--preset', o.preset, ...(o.query ? ['--query', o.query] : []),
+      '--mode', o.mode, '--encoder', encoder, ...daemonArgs, ...(o['pix-fmt'] ? ['--pix-fmt', o['pix-fmt']] : []),
+      '--crf', String(o.crf), '--cq', String(o.cq), '--qp', String(o.qp), '--preset', o.preset, ...(o.query ? ['--query', o.query] : []),
       '--gop', String(gop), '--timescale', String(timescale), '--frame-hashes', 'on', '--json'];
     const t0 = process.hrtime.bigint();
     ctx.out(`切片计划：${shards.length} 段 / ${slots} 槽位 / 块长上限 ${block}（${shards.map(([a, b]) => `${a}:${b}`).join('、')}）`);
@@ -325,7 +337,7 @@ export const command = defineCommand({
         const d = env.data;
         if (d.frames !== b - a) return { ok: false, from: a, to: b, file: f, error: { code: 'contract.frame-count', message: `切片 ${a}:${b} 编出来是 ${d.frames} 帧，应为 ${b - a} 帧` } };
         return { ok: true, from: a, to: b, file: f, frames: d.frames, seconds: d.seconds, renderFps: d.renderFps,
-          encode: { encoder: d.encoder, mode: d.mode, pixFmt: d.pixFmt, cq: d.cq ?? null }, adapter: d.adapter ?? null, sha256: sha256File(f), frameHashes: d.frameHashes ?? null };
+          encode: { encoder: d.encoder, mode: d.mode, pixFmt: d.pixFmt, cq: d.cq ?? null, qp: d.qp ?? null }, adapter: d.adapter ?? null, sha256: sha256File(f), frameHashes: d.frameHashes ?? null };
       },
       onDone: r => { if (r.ok) ctx.log.info(`切片 ${r.from}:${r.to} 完成（${r.frames} 帧，${r.seconds}s${r.attempts > 1 ? `，重试 ${r.attempts - 1} 次` : ''}）`); else ctx.log.warn('failure.shard', r.error.message, null); },
     });
@@ -341,8 +353,8 @@ export const command = defineCommand({
     const first = results[0];
     for (const r of results) {
       const diff = ['encoder', 'pixFmt', 'mode'].filter(k => r.encode[k] !== first.encode[k]);
-      if (diff.length || (r.encode.cq ?? null) !== (first.encode.cq ?? null)) {
-        throw new CliError('contract.shard-encode-mismatch', `切片 ${r.from}:${r.to} 实际编码（${r.encode.encoder}/${r.encode.pixFmt}）与首片（${first.encode.encoder}/${first.encode.pixFmt}）不同，不能无损拼接`, { hint: '显式 --encoder x264 或 nvenc 固定编码器（缺卡回退会让各片不一致）' });
+      if (diff.length || (r.encode.cq ?? null) !== (first.encode.cq ?? null) || (r.encode.qp ?? null) !== (first.encode.qp ?? null)) {
+        throw new CliError('contract.shard-encode-mismatch', `切片 ${r.from}:${r.to} 实际编码（${r.encode.encoder}/${r.encode.pixFmt}）与首片（${first.encode.encoder}/${first.encode.pixFmt}）不同，不能无损拼接`, { hint: '显式 --encoder x264、nvenc 或 amf 固定编码器（缺卡回退会让各片不一致）' });
       }
     }
 
