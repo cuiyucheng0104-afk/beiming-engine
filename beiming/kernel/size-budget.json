@@ -36,6 +36,11 @@
       "baselineLines": 1447,
       "maxLines": 1900
     },
+    "beiming/infer": {
+      "baselineLines": 848,
+      "maxLines": 1800,
+      "reason": "新增异步推理协议层：作业与内容锁的严格校验、请求键派生、内容寻址缓存、OpenAI 兼容与异步媒体两类适配器，以及受预算与取消约束的客户端出口"
+    },
     "beiming/jobs": {
       "baselineLines": 5523,
       "maxLines": 7600,

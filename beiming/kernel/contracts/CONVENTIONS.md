@@ -92,6 +92,8 @@ kernel/contracts/<名字>/
 | `SP` | 场景包 | `scene-pack/` |
 | `PS` | 输出通道 | `passes/` |
 | `RP` | 参考包 | `ref-pack/` |
+| `IJ` | 推理作业 | `infer/` |
+| `IL` | 推理内容锁 | `infer/` |
 
 格式标识总表。写法见第 5 节「格式标识」；「收 `ext`」见第 5 节「未知字段」。新的格式标识由集成负责人登记到这张表。
 
@@ -126,6 +128,8 @@ kernel/contracts/<名字>/
 | `passes-check/0.1` | 通道核对记录 | PS | 收 |
 | `ref-pack/0.1` | 参考包的清单 | RP | 收 |
 | `ref-pack-check/0.1` | 参考包核对记录 | RP | 收 |
+| `infer-job/0.1` | 推理作业 | IJ | 收 |
+| `infer-lock/0.1` | 推理内容锁 | IL | 收 |
 
 ## 5. 通用口径
 

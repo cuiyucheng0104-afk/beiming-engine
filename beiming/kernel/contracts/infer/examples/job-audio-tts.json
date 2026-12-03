@@ -1,0 +1,18 @@
+{
+  "format": "infer-job/0.1",
+  "task": "audio-tts",
+  "model": {
+    "id": "speech-model",
+    "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "determinism": "hash-same-machine",
+  "params": {
+    "input": "北冥有鱼，其名为鲲。",
+    "voice": "narrator",
+    "response_format": "wav"
+  },
+  "budget": {
+    "maxWallMs": 30000,
+    "maxCostUnits": 1000
+  }
+}
