@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bloomReference as locked } from '../../../post/bloom/three.js';
 import { hdrTarget } from '../hdr-chain/raster.mjs';
-import { THREE,buildRenderer,maxError,pixels,read,texture,withGpu } from '../hdr-chain/raster.test.mjs';
+import { THREE,buildRenderer,maxError,pixels,read,texture,withGpu } from '../hdr-chain/fixture.mjs';
 import { bloomReference,create,f16Fallback } from './raster.mjs';
 
 const width = 41, height = 27;

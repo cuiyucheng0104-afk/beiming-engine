@@ -107,7 +107,7 @@ function ordered(passes) {
   return passes.slice();
 }
 
-/** Pass the device or renderer in ctx to enforce its size limit before the first draw.
+/** Target descriptors may be created before renderer.init(). Resize and draw require device limits.
  * Render the scene into sceneTarget, then call render(renderer) to get the final texture.
  * Passes are borrowed. Intermediate color targets are owned and reused until dispose(). */
 export function create({ THREE, size: [width, height], device, renderer: hostRenderer }, { passes = [], ao = false, bloom = false } = {}) {
@@ -116,9 +116,12 @@ export function create({ THREE, size: [width, height], device, renderer: hostRen
     checkSize(w, h);
     const limit = Math.min(device?.limits?.maxTextureDimension2D ?? Infinity,
       renderer?.backend?.device?.limits?.maxTextureDimension2D ?? Infinity);
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new Error('maxTextureDimension2D unavailable: await renderer.init() or supply a device');
+    }
     if (w > limit || h > limit) throw new RangeError(`${w}x${h} exceeds maxTextureDimension2D ${limit}`);
   }
-  checkTargetSize(width, height, hostRenderer);
+  if (device || hostRenderer?.backend?.device) checkTargetSize(width, height, hostRenderer);
   let steps = ordered(passes);
   const sceneTarget = hdrTarget(THREE, width, height, true);
   const { ivec2, screenCoordinate } = THREE.TSL;

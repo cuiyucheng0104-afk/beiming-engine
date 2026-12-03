@@ -7,10 +7,19 @@ const bounds = {
   fade: [0,1], shake: [0,8], kick: [0,4], fringe: [0,2], saturation: [0,2], contrast: [0,1],
   gamma: [1,3], grain: [0,0.2], time: [-Number.MAX_SAFE_INTEGER,Number.MAX_SAFE_INTEGER],
 };
+// Event envelopes accumulate after the card's authored parameter ranges are checked.
+const stateBounds = {
+  ...bounds, exposure: [0,Infinity], god: [0,Infinity],
+  flash: [-Infinity,Infinity], shake: [-Infinity,Infinity], kick: [-Infinity,Infinity],
+};
 const vectors = ['shadowTint','highlightTint','shaftColor','ring','ringShape'];
 
-function settings(patch = {}, base = DEFAULT_GRADE_PARAMS) {
-  const { ca, lens, ...fields } = patch;
+function settings(patch = {}, base = DEFAULT_GRADE_PARAMS, limits = stateBounds) {
+  const { ca, lens, ao, shaft, white, ...fields } = patch;
+  if (ao !== undefined) checkRange('ao',ao,0,1);
+  if (shaft !== undefined) checkRange('shaft',shaft,0,Infinity);
+  if (white !== undefined) checkRange('white',white,-Infinity,Infinity);
+  if (lens?.fringe !== undefined) checkRange('lens.fringe',lens.fringe,0,1);
   const p = { ...base, ...fields };
   if (fields.caBase === undefined) p.caBase = ca === undefined ? base.caBase : ca;
   const optics = lens ?? fields;
@@ -23,11 +32,12 @@ function settings(patch = {}, base = DEFAULT_GRADE_PARAMS) {
     p.ring = [ring.x ?? 0.5, ring.y ?? 0.5, ring.radius ?? 0, ring.strength ?? 0];
     p.ringShape = [ring.squash ?? 1, Math.cos(angle), Math.sin(angle), ring.width ?? 0.05];
   }
-  for (const [key, [lo,hi]] of Object.entries(bounds)) checkRange(key,p[key],lo,hi);
+  for (const [key, [lo,hi]] of Object.entries(limits)) checkRange(key,p[key],lo,hi);
   for (const key of vectors) {
-    const length = key.startsWith('ring') ? 4 : 3;
+    const isRing = key.startsWith('ring'), length = isRing ? 4 : 3;
     if (!Array.isArray(p[key]) || p[key].length !== length) throw new TypeError(key + ' size');
-    p[key] = Array.from(p[key], v => { checkRange(key,v,-65504,65504); return v; });
+    const limit = isRing ? Infinity : 65504;
+    p[key] = Array.from(p[key], v => { checkRange(key,v,-limit,limit); return v; });
   }
   if (p.ring[2] < 0 || p.ring[3] < 0 || p.ringShape[0] <= 0 || p.ringShape[3] <= 0) throw new RangeError('ring shape');
   if (p.useLensFx !== null && typeof p.useLensFx !== 'boolean') throw new TypeError('useLensFx');
@@ -67,7 +77,7 @@ function aces(T, rgb) {
 }
 
 export function create({ THREE }, params = {}) {
-  let current = settings(params);
+  let current = settings(params,DEFAULT_GRADE_PARAMS,bounds);
   const T = THREE.TSL, lens = lensUniforms(THREE);
   const uniforms = Object.fromEntries(Object.keys(bounds).map(key => [key,T.uniform(current[key])]));
   for (const key of ['shadowTint','highlightTint','shaftColor']) uniforms[key] = T.uniform(new THREE.Vector3());

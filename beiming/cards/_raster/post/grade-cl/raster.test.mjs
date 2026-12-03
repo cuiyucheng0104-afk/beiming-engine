@@ -2,20 +2,21 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { evaluate as lockedGrade, gradePixel } from '../../../post/grade-cl/comp.mjs';
 import { create as lockedPass } from '../../../post/grade-cl/three.js';
-import { evaluatePostState } from '../../../time/fx-post-state/index.mjs';
+import { evaluate as evaluateTracks } from '../../../time/fx-post-state/index.mjs';
 import { hdrTarget } from '../hdr-chain/raster.mjs';
-import { THREE,buildRenderer,maxError,pixels,read,texture,withGpu } from '../hdr-chain/raster.test.mjs';
+import { THREE,buildRenderer,maxError,pixels,read,texture,withGpu } from '../hdr-chain/fixture.mjs';
 import { create,evaluateGrade } from './raster.mjs';
 
 const width = 47, height = 23, size = [width,height];
 const image = pixels(width,height,(x,y,c) => c === 3 ? 0.25 : [x%7/8, (y+1)/16, (x+y)%2*1.2][c]);
 const params = {grain:0,exposure:1.3,saturation:1.4,vignette:0.7,caBase:0.05,contrast:0.62,gamma:1.7};
 
-test('post-state CA and nested lens updates follow the locked pass, including conflicts and partial events', () => {
-  const state = evaluatePostState(0.025,{ca:0.03, events:[
-    {kind:'hit',at:0,kick:1,amp:0.8},
+test('a peak hit frame reaches both grade paths with kick 5 and preserves partial lens updates', () => {
+  const {postState:state} = evaluateTracks({fps:50},{ca:0.03, events:[
+    {kind:'hit',at:0,kick:5,amp:0.8},
     {kind:'ring',at:0,center:[0.22,0.71],strength:0.18,squash:1.6,angleDeg:37},
-  ]});
+  ]},1);
+  assert.equal(state.lens.kick,5);
   const ref = lockedPass({THREE,size},params), pass = create({THREE},params);
   try {
     for (const patch of [state, {ca:0.04,caBase:0.01,kick:3,fringe:1,lens:{ring:{strength:0.2}}},
@@ -30,13 +31,39 @@ test('post-state CA and nested lens updates follow the locked pass, including co
     ref.setState(state);
     const u = ref.object.material.uniforms, flat = {...state, caBase:state.ca, kick:state.lens.kick, fringe:state.lens.fringe,
       ring:u.uRing.value.toArray(), ringShape:u.uRingS.value.toArray(), grain:0};
-    assert.deepEqual(evaluateGrade({color:image},{...state,grain:0},size),lockedGrade({color:image},flat,size));
+    const actual = evaluateGrade({color:image},{...state,grain:0},size);
+    assert.deepEqual(actual,lockedGrade({color:image},flat,size));
+    assert.ok(maxError(actual,lockedGrade({color:image},{...flat,kick:0},size)) > 1);
     assert.ok(maxError(lockedGrade({color:image},flat,size),lockedGrade({color:image},{...flat,ring:[0,0,0,0]},size)) > 1);
     for (const patch of [{ca:NaN},{lens:{fringe:Infinity}},{lens:{ring:{angleDeg:NaN}}}]) {
       assert.throws(() => pass.setState(patch),RangeError);
     }
     assert.equal(pass.uniforms.caBase.value,0.005);
   } finally { pass.dispose(); ref.dispose(); }
+});
+
+test('accumulated post-state values follow event output bounds across consecutive frames', () => {
+  const pass = create({THREE});
+  try {
+    for (const gain of [20,-20]) {
+      const {postState:state} = evaluateTracks({fps:50},{events:[
+        {kind:'pulse',at:0,attack:0,flash:gain,shake:gain,kick:gain,white:gain,exposure:gain,god:gain,bloom:gain,ao:gain},
+        {kind:'window',at:0,attack:0,shaft:gain},
+        {kind:'ring',at:0,attack:0,center:[-70000,70000],radius0:70000,widthMin:70000,squash:70000,strength:70000},
+      ]},0);
+      assert.equal(state.lens.ring.radius,70000);
+      pass.setState(state);
+      pass.setState({fade:0.75});
+      const u = pass.uniforms;
+      assert.deepEqual([u.flash.value,u.shake.value,u.kick.value],[gain,gain,gain]);
+      assert.deepEqual([u.exposure.value,u.god.value,u.bloom.value],
+        [Math.max(0,1+5*gain),Math.max(0,0.55+gain),gain > 0 ? 1 : 0]);
+      const {kick,fringe} = state.lens;
+      const flat = {...state,caBase:state.ca,kick,fringe,ring:[-70000,70000,70000,70000],ringShape:[70000,1,0,70000]};
+      assert.deepEqual(evaluateGrade({color:image},state,size),lockedGrade({color:image},flat,size));
+    }
+    assert.throws(() => create({THREE},{kick:5}),RangeError);
+  } finally { pass.dispose(); }
 });
 
 test('clamps finite HDR texels and zeros nonfinite channels before filtering all grade layers', () => {
@@ -82,7 +109,9 @@ test('radial red and blue offsets match analytic bilinear sampling on a horizont
 test('invalid updates leave all uniforms untouched and valid updates reuse the node graph', () => {
   const pass = create({THREE},params), u = pass.uniforms, node = pass.object.material.fragmentNode;
   for (const patch of [{gamma:0},{exposure:NaN},{vignette:Infinity},{grain:-0.01},{caBase:0.1},{ditherMode:'bad'},
-    {highlightTint:[0,NaN,0]},{shadowTint:[0,1]},{ringShape:[0,1,0,1]},{kick:null}]) {
+    {highlightTint:[0,NaN,0]},{shadowTint:[0,1]},{ringShape:[0,1,0,1]},{kick:null},{lens:{fringe:1.1}},
+    {exposure:-1},{god:-1},{bloom:2},{fade:-1},{ao:2},{shaft:-1},{white:NaN},{flash:-Infinity},{shake:NaN},
+    {lens:{ring:{x:Infinity}}},{lens:{ring:{radius:-1}}},{lens:{ring:{strength:-1}}},{lens:{ring:{width:0}}}]) {
     assert.throws(() => pass.setState({exposure:2,...patch}));
     assert.equal(u.exposure.value,params.exposure);
     assert.throws(() => evaluateGrade({color:image},patch,size));
