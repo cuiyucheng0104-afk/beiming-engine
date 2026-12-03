@@ -26,6 +26,9 @@ pub const UNKNOWN_NODE: &str = "contract.unknown-node";
 pub const UNSUPPORTED: &str = "contract.unsupported-input";
 /// 调用参数出了值域（例如帧号不在包里）。
 pub const BAD_ARGUMENT: &str = "usage.bad-argument";
+/// 北冥：core-render 以 `--pack-only`（纯数据模式）或没有编特性 script-runtime 运行时，收到脚本 / 场景包之外的请求（错误码表
+/// `contract.pack-only-violation`，退出码 4）。见 main.rs `pack_only_violation`。
+pub const PACK_ONLY_VIOLATION: &str = "contract.pack-only-violation";
 
 /// 读入场景包时的一个错：错误码、出错字段的路径（如 `lights[2].watts`，整个包的毛病是空串）、说明。
 #[derive(Debug, Clone, PartialEq)]

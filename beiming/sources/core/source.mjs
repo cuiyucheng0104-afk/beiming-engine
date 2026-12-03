@@ -47,7 +47,8 @@ export function findRenderer() {
   throw new SourceError('env.missing-tool', `没有编好的渲染程序 core-render（${basename(bin)}）：先用 chassis/build.mjs 的 buildRenderer 编一份（要 cargo），或设 BEIMING_CORE_RENDER 指向编好的程序`);
 }
 
-const packError = (e) => new SourceError(e.code, `场景包 ${e.at}：${e.message}`);
+/** core-render 交回的错误信封 {code,at,message}（命令行 stderr 最后一行、serve 应答的 error）：报同一个码的 SourceError，信息里带上出错的位置 */
+export const packError = (e) => new SourceError(e.code, `场景包 ${e.at}：${e.message}`);
 function rendererEnv() {
   const { THREERT_SEED: _s, THREERT_HWRT: _h, ...env } = process.env;
   return env;
@@ -62,14 +63,16 @@ function failure(stderr, cmd, code) {
 
 const budgetError = (e) => Object.assign(new SourceError('timeout.budget', 'timeout.budget：核心作业用完了声明的墙钟预算 maxWallMs'), { killed: e?.killed ?? [], survivors: e?.survivors ?? [] });
 
-/** 看门狗从进程启动管到退出，握手、两次请求之间的空闲都算进同一个作业的墙钟预算。 */
+/** 看门狗从进程启动管到退出，握手、两次请求之间的空闲都算进同一个作业的墙钟预算。
+ *  北冥：帧源只交场景包，常驻进程一律以 `--pack-only` 起（纯数据模式）：游戏作业与别的 op 由 core-render 答 contract.pack-only-violation，
+ *  渲染进程照常活着（`request` 里带码的应答不 stop()），后面的场景包作业不受影响。 */
 function serve(bin, deadline) {
   const left = deadline === undefined ? undefined : Math.ceil(deadline - performance.now());
   if (left <= 0) throw budgetError();
   const watchdog = createJobWatchdog({ quotas: left === undefined ? {} : { frameTimeoutMs: Math.min(2 ** 31 - 1, left) } });
   let child;
   try {
-    child = watchdog.spawnManaged(bin, ['serve', '--presets', PRESETS], { stdio: 'pipe', env: rendererEnv() });
+    child = watchdog.spawnManaged(bin, ['serve', '--pack-only', '--presets', PRESETS], { stdio: 'pipe', env: rendererEnv() });
   } catch (e) { watchdog.close(); throw e; }
 
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();

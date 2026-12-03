@@ -18,7 +18,7 @@ pub mod pack;
 pub mod post;
 pub mod procasset;
 pub mod scene;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "script-runtime"))]
 pub mod script;
 pub mod skin;
 pub mod cycles_hash;
