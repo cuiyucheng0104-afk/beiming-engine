@@ -15,7 +15,12 @@ import { command, indexNodeSweeps, judgePack, measuredNodeFloor, nodeNegative, n
 
 const script = fileURLToPath(new URL('./level3.mjs', import.meta.url));
 const generator = fileURLToPath(new URL('../../blender/gen_l3_nodes.py', import.meta.url));
-const pyRunner = fileURLToPath(new URL('../../../../tools/env/py.mjs', import.meta.url));
+const pythonCmd = () => {
+  const env = process.env.BEIMING_PYTHON || process.env.BEIMING_PY || process.env.PYTHON;
+  if (env) return [env, []];
+  const tries = process.platform === 'win32' ? [['py', ['-3']], ['python', []], ['python3', []]] : [['python3', []], ['python', []]];
+  return tries.find(([cmd, pre]) => spawnSync(cmd, [...pre, '--version'], { encoding: 'utf8' }).status === 0) ?? tries[0];
+};
 const specs = nodeSweepSpecs();
 const hash = data => createHash('sha256').update(data).digest('hex');
 const write = (file, data) => fs.writeFileSync(file, JSON.stringify(data));
@@ -84,7 +89,8 @@ test('suite selection preserves the materials default, accepts balls alias, and 
 
 test('generator compiles, lists all packs, and detects drift in the supported catalog without Blender', t => {
   const root = scratch(t);
-  const python = (...args) => spawnSync(process.execPath, [pyRunner, ...args], { encoding: 'utf8', env: { ...process.env, PYTHONPYCACHEPREFIX: root } });
+  const [py, pre] = pythonCmd();
+  const python = (...args) => spawnSync(py, [...pre, ...args], { encoding: 'utf8', env: { ...process.env, PYTHONPYCACHEPREFIX: root, PYTHONUTF8: '1' } });
   assert.equal(python('-m', 'py_compile', generator).status, 0);
   assert.deepEqual(python(generator, '--list-packs').stdout.trim().split(/\r?\n/), specs.map(s => s.id));
   const declared = JSON.parse(python(generator, '--check-coverage').stdout);
