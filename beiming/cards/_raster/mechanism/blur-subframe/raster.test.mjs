@@ -57,6 +57,26 @@ test('ordered ping-pong WGSL, weight validation before drawing, retry, resize an
   input.dispose();
 });
 
+test('first and additive passes track their own input binding across frames and within a shutter', () => {
+  const {renderer,draws}=offlineRenderer(), card=create({THREE},{samples:3});
+  const half=dataTexture(null,1,1,THREE.RGBAFormat,THREE.HalfFloatType), full=dataTexture(null,1,1);
+  const last=new Map();
+  try {
+    for (const sources of [[half,half,full],[full,full,half],[half,full,half]]) {
+      card.renderFrame(renderer,0,(_,s)=>sources[s.index]);
+      for (const [i,draw] of draws.splice(0).entries()) {
+        const prior=last.get(draw.material);
+        if (prior) {
+          assert.equal(draw.version!==prior.draw.version,prior.source!==sources[i]);
+          assert.equal(draw.program!==prior.draw.program,prior.source!==sources[i]);
+        }
+        last.set(draw.material,{draw,source:sources[i]});
+      }
+    }
+    assert.equal(last.size,2);
+  } finally { card.dispose(); half.dispose(); full.dispose(); }
+});
+
 test('Dawn pixels conserve weighted HDR and alpha in both float formats across frames and resize', t=>withGpu(t,async renderer=>{
   for (const type of [THREE.HalfFloatType,THREE.FloatType]) {
     const card=create({THREE,shot,size:[4,2]},{samples:3,type});
@@ -66,12 +86,15 @@ test('Dawn pixels conserve weighted HDR and alpha in both float formats across f
         const len=4*width*height;
         const frames=Array.from({length:3},(_,j)=>Float32Array.from({length:len},(_,i)=>
           i%4===3 ? (j+1)/4 : (i+1)*(j+1)/2));
-        const texture=dataTexture(new Float32Array(len),width,height);
+        const full=dataTexture(new Float32Array(len),width,height);
+        const half=dataTexture(new Uint16Array(len),width,height,THREE.RGBAFormat,THREE.HalfFloatType);
         try {
-          for (const weights of [[1,1,1],[1,2,5],[1,2,5]]) {
+          for (const [i,weights] of [[1,1,1],[1,2,5],[1,2,5]].entries()) {
             const wanted=accumulateLinear(frames.map((rgba,i)=>({rgba,weight:weights[i]})));
             const out=card.renderFrame(renderer,0,(_,s)=>{
-              texture.image.data.set(frames[s.index]); texture.needsUpdate=true;
+              const texture=(i+s.index)%2 ? full : half;
+              texture.image.data.set(texture===half ? frames[s.index].map(THREE.DataUtils.toHalfFloat) : frames[s.index]);
+              texture.needsUpdate=true;
               return texture;
             },weights);
             const pixels=await renderer.readRenderTargetPixelsAsync(out,0,0,width,height);
@@ -80,7 +103,7 @@ test('Dawn pixels conserve weighted HDR and alpha in both float formats across f
               close(v,wanted[i],type===THREE.HalfFloatType ? 0.03 : 0.00001);
             }
           }
-        } finally { texture.dispose(); }
+        } finally { half.dispose(); full.dispose(); }
       }
     } finally { card.dispose(); }
   }

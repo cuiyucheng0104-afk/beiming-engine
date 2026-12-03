@@ -16,7 +16,8 @@ export function offlineRenderer() {
     b.scene = new THREE.Scene(); b.camera = camera; b.context.material = quad.material;
     b.build();
     assert.match(b.fragmentShader, /@fragment/);
-    draws.push({ material: quad.material, target: renderer.getRenderTarget(), shader: b.fragmentShader });
+    draws.push({ material: quad.material, target: renderer.getRenderTarget(), shader: b.fragmentShader,
+      program: quad.material.customProgramCacheKey(), version: quad.material.version });
   };
   return { renderer, draws };
 }
@@ -30,7 +31,7 @@ async function bounded(promise) {
   } finally { clearTimeout(timer); }
 }
 
-export async function withGpu(t, run) {
+export async function withGpu(t, run, options = {}) {
   let gpu, device;
   try { gpu = await bounded(probeOffscreenGpu()); } catch (err) { t.skip(err.message); return; }
   if (!gpu.available) { t.skip(gpu.reason); return; }
@@ -41,15 +42,16 @@ export async function withGpu(t, run) {
   }
   const prev = globalThis.self;
   globalThis.self = { requestAnimationFrame: () => 0, cancelAnimationFrame() {} };
-  const renderer = new THREE.WebGPURenderer({ canvas: canvas(), device, antialias: false });
+  let renderer;
   try {
+    renderer = new THREE.WebGPURenderer({ canvas: canvas(), device, antialias: false, ...options });
     await bounded(renderer.init());
     device.pushErrorScope('validation');
     await run(renderer);
     const error = await device.popErrorScope();
     assert.equal(error?.message ?? null, null);
   } finally {
-    try { renderer.dispose(); } finally {
+    try { await renderer?.dispose(); } finally {
       device.destroy();
       if (prev === undefined) delete globalThis.self;
       else globalThis.self = prev;
@@ -57,13 +59,17 @@ export async function withGpu(t, run) {
   }
 }
 
-export function dataTexture(data, w, h, format = THREE.RGBAFormat) {
-  const tex = new THREE.DataTexture(data, w, h, format, THREE.FloatType);
+export function dataTexture(data, w, h, format = THREE.RGBAFormat, type = THREE.FloatType) {
+  const tex = new THREE.DataTexture(data, w, h, format, type);
   tex.needsUpdate = true;
   return tex;
 }
 export function target(w, h) {
   return new THREE.RenderTarget(w, h, { type: THREE.FloatType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: false });
+}
+export function nativeDepthTarget(w, h, samples) {
+  return new THREE.RenderTarget(w,h,{ type:THREE.HalfFloatType, samples,
+    depthTexture:new THREE.DepthTexture(w,h,THREE.FloatType) });
 }
 export function watchDisposal(resources) {
   const events = resources.map(() => 0);

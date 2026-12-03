@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyAO } from '../../../post/ao/three.js';
-import { THREE, close, dataTexture, offlineRenderer, target, watchDisposal, withGpu } from '../../raster-test-utils.mjs';
+import { THREE, close, dataTexture, nativeDepthTarget, offlineRenderer, target, watchDisposal, withGpu } from '../../raster-test-utils.mjs';
 import { create, evaluateAOPixel, horizonTap, projection, viewDepth, viewPosition } from './raster.mjs';
 
 function flipRows(array, w, h) {
@@ -21,17 +21,36 @@ test('device depth and off-axis inverse projection recover both camera types in 
   for (const camera of [new THREE.PerspectiveCamera(53, 1.6, 0.3, 80), new THREE.OrthographicCamera(-3, 5, 4, -2, 0, 80)]) {
     camera.coordinateSystem = THREE.WebGPUCoordinateSystem;
     camera.setViewOffset(160, 100, 11, 17, 85, 60);
-    const p = projection(camera, 85, 60);
-    for (const device of [0,0.1,0.77,0.999]) {
-      const expected = new THREE.Vector3(-0.58, 0.32, device).applyMatrix4(camera.projectionMatrixInverse);
-      const z = viewDepth(device,'device',p);
-      close(z, -expected.z);
-      viewPosition(0.21,0.34,z,p).forEach((v,i) => close(v,expected.getComponent(i)));
+    for (const reversed of [false,true]) {
+      camera._reversedDepth = reversed;
+      const p = projection(camera, 85, 60);
+      for (const device of [0,1e-8,0.1,0.77,0.999,1]) {
+        const expected = new THREE.Vector3(-0.58, 0.32, device).applyMatrix4(camera.projectionMatrixInverse);
+        const z = viewDepth(device,'device',p);
+        close(z, -expected.z);
+        viewPosition(0.21,0.34,z,p).forEach((v,i) => close(v,expected.getComponent(i)));
+      }
+      for (const d of [reversed ? 0 : 1, 2, NaN, Infinity, -0.1]) assert.equal(viewDepth(d,'device',p),80);
+      for (const d of [0,-1,80,81,NaN,Infinity]) assert.equal(viewDepth(d,'linear-meters',p),80);
+      assert.equal(viewDepth(5,'linear-meters',p),5);
+      assert.throws(() => viewDepth(1,'unknown',p));
     }
-    for (const d of [1, 2, NaN, Infinity, -0.1]) assert.equal(viewDepth(d,'device',p),80);
-    for (const d of [0,-1,80,81,NaN,Infinity]) assert.equal(viewDepth(d,'linear-meters',p),80);
-    assert.throws(() => viewDepth(1,'unknown',p));
   }
+});
+
+function shortClipRamp() {
+  const camera = new THREE.PerspectiveCamera(45,1,0.1,2);
+  const depth = Float32Array.from({length:1024}, (_,i) => i%32 <= 14 ? 1.95+(i%32-14)*0.1 : camera.far);
+  return {camera,depth,width:32,height:32,color:new Float32Array(4096).fill(1)};
+}
+
+test('short-clip ramp includes far-plane neighbours in locked obscurance and leaves the sky center clear', () => {
+  const f = shortClipRamp();
+  const ref = applyAO(f);
+  const expected = ref.raw[2*((ref.halfHeight-1-14)*ref.halfWidth+6)];
+  assert.ok(expected < 0.75);
+  close(evaluateAOPixel(f,6,14)[0],expected,0.0003);
+  assert.deepEqual(evaluateAOPixel(f,8,14),[1,0]);
 });
 
 test('raw visibility and depth guide agree with the locked AO kernel; invalid normals and backgrounds have no occlusion', () => {
@@ -84,6 +103,27 @@ test('four WGSL passes, atomic controls, binding restoration and owned resource 
   h.dispose(); h.dispose(); released();
   assert.throws(() => h.render(renderer,args),/disposed/);
   for (const r of [args.color,args.depth,dst,before]) r.dispose();
+});
+
+test('AO switches live color and native depth bindings independently, including the return to single-sampled depth', () => {
+  const {renderer,draws}=offlineRenderer(), card=create({THREE}), dst=target(8,8);
+  const half=dataTexture(null,8,8,THREE.RGBAFormat,THREE.HalfFloatType), full=dataTexture(null,8,8);
+  const one=nativeDepthTarget(8,8,1), four=nativeDepthTarget(8,8,4);
+  try {
+    let previous;
+    for (const [color,capture] of [[half,one],[full,one],[half,one],[half,four],[half,one]]) {
+      card.render(renderer,{color,depth:capture.depthTexture,target:dst});
+      const [raw,,,finish]=draws.splice(0);
+      assert.ok(raw.shader.includes(capture===four ? 'texture_depth_multisampled_2d' : 'texture_depth_2d'));
+      if (previous) {
+        assert.equal(raw.version!==previous.raw.version,capture!==previous.capture);
+        assert.equal(raw.program!==previous.raw.program,capture!==previous.capture);
+        assert.ok(finish.version>previous.finish.version);
+        assert.notEqual(finish.program,previous.finish.program);
+      }
+      previous={raw,finish,capture};
+    }
+  } finally { card.dispose(); half.dispose(); full.dispose(); dst.dispose(); one.dispose(); four.dispose(); }
 });
 
 test('HBAO integrates only newly visible horizon angles along each radial slice', () => {
@@ -162,5 +202,14 @@ test('Dawn pixels darken a recess, preserve alpha and keep sky and flat surfaces
     map.image.data.fill(1); map.needsUpdate=true;
     card.render(r,{color:input,depth:map,camera:f.camera,target:dst,depthEncoding:'device'});
     assert.deepEqual(await r.readRenderTargetPixelsAsync(dst,0,0,w,h),f.color);
+    const ramp=shortClipRamp(), depth=dataTexture(ramp.depth,32,32,THREE.RedFormat);
+    const color=dataTexture(ramp.color,32,32), output=target(32,32);
+    try {
+      card.setState({method:'obscurance'});
+      const {raw}=card.render(r,{color,depth,target:output,camera:ramp.camera});
+      const pixels=await r.readRenderTargetPixelsAsync(raw,6,14,3,1), ref=applyAO(ramp);
+      close(THREE.DataUtils.fromHalfFloat(pixels[0]),ref.raw[2*((ref.halfHeight-1-14)*ref.halfWidth+6)],0.002);
+      assert.equal(THREE.DataUtils.fromHalfFloat(pixels[8]),1);
+    } finally { depth.dispose(); color.dispose(); output.dispose(); }
   } finally { card.dispose(); map.dispose(); input.dispose(); dst.dispose(); }
 }));

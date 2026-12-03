@@ -1,5 +1,5 @@
 // One quarter-size texel stores signed inscattering and the metric end-depth guide.
-import { checkEncoding, checkTarget, compositeMesh, depthNodes, projection, screenPass, withTarget } from '../ao/raster.mjs';
+import { checkEncoding, checkTarget, compositeMesh, depthNodes, passVariant, projection, screenPass, textureBindingKey, withTarget } from '../ao/raster.mjs';
 
 function settings({ enabled = true, steps = 14, intensity = 1, beamGain = 7, mode = 'correction', extinction = 0, anisotropy = 0 } = {}) {
   if (typeof enabled !== 'boolean' || !Number.isInteger(steps) || steps < 0 || steps > 128 ||
@@ -12,6 +12,19 @@ function settings({ enabled = true, steps = 14, intensity = 1, beamGain = 7, mod
 function vector(v, length, name) {
   if (!v || v.length !== length || !Array.from(v).every(Number.isFinite)) throw new RangeError('Invalid ' + name);
   return v;
+}
+
+function cameraData(frame, camera, width, height) {
+  let lens = camera;
+  if (!camera) {
+    const focal = vector(frame.inverseFocal, 2, 'inverseFocal');
+    if (focal.some(v => v <= 0)) throw new RangeError('Invalid inverse focal length');
+    lens = { near: frame.near ?? 0.1, far: frame.far ?? 1e10,
+      fov: Math.atan(focal[1]) * 360 / Math.PI, aspect: focal[0] / focal[1] };
+  }
+  const proj = projection(lens, width, height);
+  camera?.updateWorldMatrix?.(true, false);
+  return { proj, matrix: vector(camera?.matrixWorld?.elements ?? frame.cameraWorld, 16, 'camera world matrix') };
 }
 
 // CPU quadrature of one world-space ray. The light field returns visible light minus the fog baseline.
@@ -44,7 +57,7 @@ export function create({ THREE, camera: sceneCamera }, params = {}) {
   const segments = Array.from({ length: 6 }, () => uniform(new THREE.Vector4()));
   const shaft = new THREE.RenderTarget(1, 1, { type: THREE.FloatType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: false });
   const low = uniformTexture(shaft.texture), fullSize = uniform(new THREE.Vector2()), lowSize = uniform(new THREE.Vector2());
-  let frame, disposed = false, variant;
+  let frame, disposed = false;
   const baseline = p.mode === 'correction' ? 1 : 0;
   function scatter(point, shadow, packed, clouds) {
     let vis = float(1);
@@ -83,7 +96,7 @@ export function create({ THREE, camera: sceneCamera }, params = {}) {
     return Fn(() => {
       const at = uv(), pixel = fullSize.reciprocal(), guide = float(0).toVar();
       for (const x of [-1, 1]) for (const y of [-1, 1]) guide.assign(guide.max(distanceAt(at.add(pixel.mul(vec2(x, y))), hasHitMask)));
-      const end = select(guide.greaterThanEqual(skyDepth), cam.far.min(110), guide.min(240)).toVar();
+      const end = select(guide.greaterThanEqual(skyDepth), 110, guide.min(240)).toVar();
       const originView = cam.position(at, float(0)), dirView = cam.position(at, float(1)).sub(originView);
       const origin = world.mul(vec4(originView, 1)).xyz, ray = world.mul(vec4(dirView, 0)).xyz;
       const meters = ray.length(), g = p.anisotropy, cosine = ray.dot(sun).div(meters.max(1e-20)).clamp(-1, 1);
@@ -117,6 +130,7 @@ export function create({ THREE, camera: sceneCamera }, params = {}) {
     })();
   }
   const finish = screenPass(THREE, compose());
+  const bindMarch = passVariant(marcher, march), bindFinish = passVariant(finish, compose);
   const object = compositeMesh(THREE, finish, (renderer, args) => passes(renderer, args, false));
   object.name = 'post.volumetric';
 
@@ -140,19 +154,12 @@ export function create({ THREE, camera: sceneCamera }, params = {}) {
       if (!(clouds.edge > 0)) throw new RangeError('Invalid cloud edge');
     }
     const camera = next.camera ?? sceneCamera;
-    if (!camera) {
-      vector(next.cameraWorld, 16, 'cameraWorld'); vector(next.inverseFocal, 2, 'inverseFocal');
-      if (next.inverseFocal.some(v => v <= 0)) throw new RangeError('Invalid inverse focal length');
-    }
+    cameraData(next, camera, 1, 1);
     frame = { ...next, camera };
     light.value.fromArray(next.lightColor);
     if (next.sunDirection) sun.value.fromArray(next.sunDirection).normalize();
-    if (shadow) {
-      shadowMap.value = shadow.texture;
-      shadowMatrix.value.fromArray(shadow.matrix.elements ?? shadow.matrix);
-    }
+    if (shadow) shadowMatrix.value.fromArray(shadow.matrix.elements ?? shadow.matrix);
     if (clouds) {
-      cloudMap.value = clouds.texture;
       for (const [node, data] of [[slope, clouds.slope], [azimuth, clouds.azimuth], [offset, clouds.offset], [radii, clouds.radii], [storm, clouds.storm]]) node.value.fromArray(data);
       for (const [i, node] of segments.entries()) node.value.fromArray(clouds.segments, i * 4);
       field.value.set(clouds.frequency, clouds.cover, clouds.ceiling, clouds.edge);
@@ -163,29 +170,26 @@ export function create({ THREE, camera: sceneCamera }, params = {}) {
     if (disposed) throw new Error('Volumetric disposed');
     checkTarget(input, depth, target); checkEncoding(depthEncoding);
     if ([input, depth, target.texture].includes(shaft.texture)) throw new RangeError('Volumetric target feedback');
+    const colorKey = textureBindingKey(renderer, input);
     if (active) {
       if (!frame) throw new Error('Call setFrame before rendering');
       const { width, height } = target;
       const { shadow, clouds } = frame;
-      const proj = camera ? projection(camera, width, height) : projection({
-        near: frame.near ?? 0.1, far: frame.far ?? 1e10,
-        fov: Math.atan(frame.inverseFocal[1]) * 360 / Math.PI, aspect: frame.inverseFocal[0] / frame.inverseFocal[1],
-      }, width, height);
-      camera?.updateWorldMatrix?.(true, false);
-      const matrix = vector(camera?.matrixWorld?.elements ?? frame.cameraWorld, 16, 'camera world matrix');
+      const { proj, matrix } = cameraData(frame, camera, width, height);
       world.value.fromArray(matrix); cam.sync(proj, depthEncoding, depth);
       skyDepth.value = Math.min(frame.skyDepth ?? proj.far, proj.far);
       fullSize.value.set(width, height);
       lowSize.value.set(Math.max(2, Math.floor(width/4)), Math.max(2, Math.floor(height/4)));
       shaft.setSize(lowSize.value.x, lowSize.value.y);
       const hasHitMask = depth.format === THREE.RGBAFormat;
-      const key = [!!shadow, !!shadow?.packed, !!clouds, !!depth.isDepthTexture, !!shadow?.texture.isDepthTexture, hasHitMask].join('/');
-      if (variant !== key) {
-        marcher.material.fragmentNode = march(!!shadow, !!shadow?.packed, !!clouds, hasHitMask);
-        object.material.fragmentNode = compose(hasHitMask);
-        marcher.material.needsUpdate = object.material.needsUpdate = true;
-        variant = key;
-      }
+      const depthKey = textureBindingKey(renderer, depth);
+      if (shadow) shadowMap.value = shadow.texture;
+      if (clouds) cloudMap.value = clouds.texture;
+      const key = [depthKey, textureBindingKey(renderer, shadow?.texture), !!shadow?.packed, textureBindingKey(renderer, clouds?.texture)].join('/');
+      bindMarch(key, !!shadow, !!shadow?.packed, !!clouds, hasHitMask);
+      bindFinish([colorKey, depthKey].join('/'), hasHitMask);
+    } else {
+      bindFinish(colorKey, false);
     }
     color.value = input;
     withTarget(renderer, () => {

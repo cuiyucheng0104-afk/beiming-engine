@@ -1,8 +1,8 @@
-// Pixel rows start at the top. Depth is forward WebGPU device Z or positive view-axis metres.
+// Pixel rows start at the top. Device Z follows the scene camera; metric depth is positive view-axis distance.
 export function projection(camera, width, height) {
   const { near, far, isOrthographicCamera: ortho = false } = camera;
-  if (![near, far].every(Number.isFinite) || near < 0 || (!ortho && near === 0) || near >= far || camera.reversedDepth) {
-    throw new RangeError('Expected forward depth and finite clip planes');
+  if (![near, far].every(Number.isFinite) || near < 0 || (!ortho && near === 0) || near >= far) {
+    throw new RangeError('Expected finite, ordered clip planes');
   }
   camera.updateProjectionMatrix?.();
   const m = camera.projectionMatrix?.elements ?? camera.projectionMatrix;
@@ -13,18 +13,19 @@ export function projection(camera, width, height) {
   if (!(ix > 0 && iy > 0) || ![ix, iy, ox, oy].every(Number.isFinite) || (ortho && !m)) {
     throw new RangeError('Invalid camera projection');
   }
-  return { near, far, ortho, ix, iy, ox, oy };
+  return { near, far, ortho, ix, iy, ox, oy, reversed: camera.reversedDepth === true || camera.reversedDepthBuffer === true };
 }
 
 export function checkEncoding(encoding) {
   if (!['device', 'linear-meters'].includes(encoding)) throw new RangeError('Unknown depth encoding');
 }
 
-export function viewDepth(d, encoding, { near, far, ortho }) {
+export function viewDepth(d, encoding, { near, far, ortho, reversed }) {
   checkEncoding(encoding);
   if (encoding === 'linear-meters') return d > 0 && d < far ? d : far;
-  if (!(d >= 0 && d < 1)) return far;
-  return ortho ? near + d * (far - near) : near * far / (near + (1 - d) * (far - near));
+  const fromFar = reversed ? d : 1 - d;
+  if (!(d >= 0 && d <= 1 && fromFar > 0)) return far;
+  return ortho ? near + (reversed ? 1 - d : d) * (far - near) : near * far / (near + fromFar * (far - near));
 }
 
 export function viewPosition(u, v, z, p) {
@@ -57,6 +58,25 @@ export function screenPass(THREE, fragmentNode) {
   return new THREE.QuadMesh(material);
 }
 
+// r187 builds both the WGSL declaration and the bind-group layout from the bound texture.
+export function textureBindingKey(renderer, t) {
+  if (!t) return '';
+  const { primarySamples } = renderer.backend.utils.getTextureSampleData(t);
+  return [t.format, t.internalFormat, t.type, t.normalized, !!t.isDepthTexture, t.compareFunction,
+    primarySamples, t.minFilter, t.magFilter, t.wrapS, t.wrapT, t.colorSpace,
+    renderer.hasFeature('float32-filterable'), renderer.backend.compatibilityMode].join(':');
+}
+
+export function passVariant(pass, build) {
+  let previous;
+  return (key, ...args) => {
+    if (key === previous) return;
+    pass.material.fragmentNode = build(...args);
+    pass.material.needsUpdate = true;
+    previous = key;
+  };
+}
+
 // The host may draw the composite mesh in its own scene, with an unrelated camera.
 export function compositeMesh(THREE, pass, prepare) {
   const { vec4, positionLocal } = THREE.TSL;
@@ -75,16 +95,18 @@ export function compositeMesh(THREE, pass, prepare) {
 export function depthNodes(THREE) {
   const { uniformTexture, uniform, vec2, vec3, vec4, ivec2, textureSize, select } = THREE.TSL;
   const depth = uniformTexture(), clip = uniform(new THREE.Vector2()), lens = uniform(new THREE.Vector4());
-  const ortho = uniform(false), device = uniform(false);
+  const ortho = uniform(false), device = uniform(false), reversed = uniform(false);
   const near = clip.x, far = clip.y;
   function unpack(uv) {
     const size = vec2(textureSize(depth));
     return vec4(depth.load(ivec2(uv.mul(size).floor().clamp(0, size.sub(1)))).setUpdateMatrix(false));
   }
   function meters(d) {
-    const fromDevice = select(ortho, near.add(d.mul(far.sub(near))), near.mul(far).div(near.add(d.oneMinus().mul(far.sub(near)))));
+    const fromFar = select(reversed, d, d.oneMinus());
+    const fromDevice = select(ortho, near.add(select(reversed, d.oneMinus(), d).mul(far.sub(near))),
+      near.mul(far).div(near.add(fromFar.mul(far.sub(near)))));
     return select(device,
-      select(d.greaterThanEqual(0).and(d.lessThan(1)), fromDevice, far),
+      select(d.greaterThanEqual(0).and(d.lessThanEqual(1)).and(fromFar.greaterThan(0)), fromDevice, far),
       select(d.greaterThan(0).and(d.lessThan(far)), d, far));
   }
   function position(uv, z) {
@@ -95,6 +117,7 @@ export function depthNodes(THREE) {
     clip.value.set(p.near, p.far);
     lens.value.set(p.ix, p.iy, p.ox, p.oy);
     ortho.value = p.ortho;
+    reversed.value = p.reversed;
     device.value = encoding === 'device';
     depth.value = map;
   }
@@ -149,8 +172,7 @@ export function evaluateAOPixel({ depth, width, height, camera, depthEncoding = 
     for (let k=1; k<=taps; k++) {
       const step = (hbao ? k/taps : Math.sqrt(t))*0.5*r/(p.ortho ? 1 : z);
       const s = u+Math.cos(angle)*step/p.ix, row = v-Math.sin(angle)*step/p.iy;
-      if (hbao && (s < 0 || s >= 1 || row < 0 || row >= 1)) continue;
-      if (read(s,row) >= p.far) continue;
+      if (hbao && (s < 0 || s >= 1 || row < 0 || row >= 1 || read(s,row) >= p.far)) continue;
       const delta = sub(surface(s,row),center);
       if (hbao) {
         const distance = Math.hypot(...delta);
@@ -209,16 +231,16 @@ export function create({ THREE, camera: sceneCamera, tracks }, params = {}) {
           const tap = at.add(stride.mul(fraction)), distance = read(tap).toVar();
           const delta = cam.position(tap, distance).sub(center).toVar(), dd = delta.dot(delta);
           const lift = delta.dot(normal).sub(z.mul(0.0004)).sub(bias).max(0);
-          const hit = distance.lessThan(cam.far), relative = dd.div(r.mul(r));
+          const relative = dd.div(r.mul(r));
           if (hbao) {
             const inside = tap.x.greaterThanEqual(0).and(tap.y.greaterThanEqual(0)).and(tap.x.lessThan(1)).and(tap.y.lessThan(1));
-            const sine = select(inside.and(hit).and(relative.lessThan(1)), lift.div(dd.max(1e-20).sqrt()), 0);
+            const sine = select(inside.and(distance.lessThan(cam.far)).and(relative.lessThan(1)), lift.div(dd.max(1e-20).sqrt()), 0);
             blocked.addAssign(sine.sub(horizon).max(0).mul(relative.oneMinus().saturate()));
             horizon.assign(horizon.max(sine));
           } else {
             const fade = smoothstep(0.6, 2.5, relative).oneMinus();
             // The original kernel extends the edge depth while reconstructing along the requested ray.
-            blocked.addAssign(select(hit, lift.mul(fade).div(dd.add(0.02)), 0));
+            blocked.addAssign(lift.mul(fade).div(dd.add(0.02)));
           }
         }
         if (hbao) Loop({ start: 1, end: 5, name: 'k' }, ({ k }) => accumulate(float(k).mul(0.25)));
@@ -250,15 +272,11 @@ export function create({ THREE, camera: sceneCamera, tracks }, params = {}) {
   const finish = screenPass(THREE, compose());
   const object = compositeMesh(THREE, finish, (renderer, args) => passes(renderer, args, false));
   object.name = 'post.ao';
-  let nativeDepth;
+  const bindRaw = passVariant(rawPass, rawNode), bindFinish = passVariant(finish, compose);
   function setState(patch) {
     if (disposed) throw new Error('AO disposed');
     const next = controls({ ...state, ...patch });
     for (const k of Object.keys(uniforms)) uniforms[k].value = next[k];
-    if (next.method !== state.method) {
-      rawPass.material.fragmentNode = rawNode(next.method === 'hbao');
-      rawPass.material.needsUpdate = true;
-    }
     state = next;
   }
   function passes(renderer, { color: input, depth, camera = tracks?.camera ?? sceneCamera ?? fallback,
@@ -272,11 +290,9 @@ export function create({ THREE, camera: sceneCamera, tracks }, params = {}) {
       if ([input, depth, target.texture].includes(layer.texture)) throw new RangeError('AO target feedback');
     }
     cam.sync(p, depthEncoding, depth); color.value = input;
-    if (nativeDepth !== Boolean(depth.isDepthTexture)) {
-      rawPass.material.fragmentNode = rawNode(); object.material.fragmentNode = compose();
-      rawPass.material.needsUpdate = object.material.needsUpdate = true;
-      nativeDepth = Boolean(depth.isDepthTexture);
-    }
+    const depthKey = textureBindingKey(renderer, depth);
+    bindRaw([depthKey, state.method].join('/'));
+    bindFinish([depthKey, textureBindingKey(renderer, input)].join('/'));
     pixel.value.set(1 / w, 1 / h);
     for (const layer of [raw, blurX, filtered]) layer.setSize(w, h);
     withTarget(renderer, () => {

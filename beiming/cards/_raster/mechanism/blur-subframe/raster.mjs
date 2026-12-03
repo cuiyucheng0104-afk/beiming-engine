@@ -1,6 +1,6 @@
 // Both ping-pong targets are owned by the handle. The returned target is borrowed until the next frame or resize.
 import { create as createTimeline } from '../../../mechanism/blur-subframe/index.mjs';
-import { screenPass, withTarget } from '../../post/ao/raster.mjs';
+import { passVariant, screenPass, textureBindingKey, withTarget } from '../../post/ao/raster.mjs';
 
 function bad(message) {
   return Object.assign(new RangeError(message), { code: 'usage.bad-argument' });
@@ -47,8 +47,10 @@ export function create({ THREE, size = [1, 1], shot, fps }, { type = THREE.Float
     type, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: false,
   }));
   const current = uniformTexture(), previous = uniformTexture(), weight = uniform(1);
-  const contribution = current.load(screenCoordinate.xy).setUpdateMatrix(false).mul(weight);
-  const first = screenPass(THREE, contribution), add = screenPass(THREE, previous.load(screenCoordinate.xy).setUpdateMatrix(false).add(contribution));
+  const contribution = () => current.load(screenCoordinate.xy).setUpdateMatrix(false).mul(weight);
+  const first = screenPass(THREE, null), add = screenPass(THREE, null);
+  const bindFirst = passVariant(first, contribution);
+  const bindAdd = passVariant(add, () => previous.load(screenCoordinate.xy).setUpdateMatrix(false).add(contribution()));
   let busy = false, disposed = false;
   function available() {
     if (disposed || busy) throw bad(disposed ? 'Accumulator disposed' : 'Accumulation in progress');
@@ -75,7 +77,13 @@ export function create({ THREE, size = [1, 1], shot, fps }, { type = THREE.Float
           if (!input?.isTexture || input.image?.width !== dest.width || input.image?.height !== dest.height ||
               targets.some(t => input === t.texture)) throw bad('Expected a separate, matching subframe texture');
           current.value = input; weight.value = factors[i];
-          if (i) previous.value = targets[(i - 1) % 2].texture;
+          const key = textureBindingKey(renderer, input);
+          if (i) {
+            previous.value = targets[(i - 1) % 2].texture;
+            bindAdd(key);
+          } else {
+            bindFirst(key);
+          }
           renderer.setMRT?.(null);
           renderer.setRenderTarget(dest);
           (i ? add : first).render(renderer);

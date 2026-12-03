@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { volumetricCPU } from '../../../post/volumetric/three.js';
-import { THREE, close, dataTexture, offlineRenderer, target, watchDisposal, withGpu } from '../../raster-test-utils.mjs';
+import { THREE, close, dataTexture, nativeDepthTarget, offlineRenderer, target, watchDisposal, withGpu } from '../../raster-test-utils.mjs';
+import { create as createAO } from '../ao/raster.mjs';
 import { create, integrateRay } from './raster.mjs';
 
 const w = 64, h = 32, sw = w/4, sh = h/4;
@@ -53,6 +54,8 @@ test('WGSL marches a shadowed cloud field, restores bindings on failure and rele
   const clouds={texture:tile,slope:[0,0],azimuth:[1,0],offset:[0,0],radii:[4,5],storm:[20,0.7,15,0.5],
     segments:Array(6).fill([-10,-25,10,-25]).flat(),frequency:0.02,cover:0.8,ceiling:35,edge:10};
   card.setFrame({...f,shadow,clouds});
+  assert.throws(()=>card.setFrame({...f,lightColor:[0,0,0],camera:new THREE.PerspectiveCamera(45,1,0,20)}),/clip planes/);
+  assert.throws(()=>card.setFrame({...f,camera:undefined,cameraWorld:new THREE.Matrix4().elements,inverseFocal:[1,1],near:2,far:1}),/clip planes/);
   assert.throws(()=>card.setFrame({...f,sunDirection:[0,0,0]}),/sunDirection|sun direction/);
   assert.throws(()=>card.setFrame({...f,shadow:undefined}),/shadow/);
   assert.throws(()=>card.setFrame({...f,clouds:{...clouds,segments:[]}}),/segments/);
@@ -61,6 +64,10 @@ test('WGSL marches a shadowed cloud field, restores bindings on failure and rele
   assert.deepEqual(draws.map(d=>d.target),[shaft,dst]);
   assert.deepEqual([shaft.width,shaft.height],[sw,sh]);
   assert.match(draws[0].shader,/textureSampleLevel/);
+  cam.near=0;
+  assert.throws(()=>card.render(renderer,args),/clip planes/);
+  assert.equal(draws.length,2);
+  cam.near=0.5;
   cam.far=300; cam.position.y=12;
   const nativeDepth=new THREE.DepthTexture(w,h);
   card.setFrame(f); card.render(renderer,{...args,depthEncoding:'device',depth:nativeDepth});
@@ -76,13 +83,45 @@ test('WGSL marches a shadowed cloud field, restores bindings on failure and rele
 
 test('disabled, zero steps and zero intensity draw only a direct copy', () => {
   const color=dataTexture(null,4,4),depth=dataTexture(null,4,4),dst=target(4,4);
+  const half=dataTexture(null,4,4,THREE.RGBAFormat,THREE.HalfFloatType);
   for (const opts of [{steps:0},{intensity:0},{enabled:false}]) {
     const card=create({THREE},opts), {renderer,draws}=offlineRenderer();
-    card.render(renderer,{color,depth,target:dst});
-    assert.deepEqual(draws.map(d=>d.target),[dst]); assert.doesNotMatch(draws[0].shader,/textureDimensions/);
+    for (const input of [half,color,half]) card.render(renderer,{color:input,depth,target:dst});
+    assert.deepEqual(draws.map(d=>d.target),[dst,dst,dst]); assert.doesNotMatch(draws[0].shader,/textureDimensions/);
+    assert.ok(draws[0].version<draws[1].version && draws[1].version<draws[2].version);
     card.dispose();
   }
-  dst.dispose(); depth.dispose(); color.dispose();
+  dst.dispose(); depth.dispose(); color.dispose(); half.dispose();
+});
+
+test('volumetric passes invalidate the bindings they read when color, depth, shadow or cloud changes', () => {
+  const {renderer,draws}=offlineRenderer(), card=create({THREE}), f=frame(camera()), dst=target(8,8);
+  const half=dataTexture(null,8,8,THREE.RGBAFormat,THREE.HalfFloatType), full=dataTexture(null,8,8);
+  for (const texture of [half,full]) texture.minFilter=texture.magFilter=THREE.LinearFilter;
+  const one=nativeDepthTarget(8,8,1), four=nativeDepthTarget(8,8,4);
+  const shadow={matrix:new THREE.Matrix4(),texture:half}, clouds={texture:half,slope:[0,0],azimuth:[1,0],offset:[0,0],radii:[4,5],
+    storm:[20,0.7,15,0.5],segments:Array(24).fill(0),frequency:0.02,cover:0.8,ceiling:35,edge:10};
+  const initial={color:half,depth:one.depthTexture,shadow:half,cloud:half};
+  let previous;
+  try {
+    card.setFrame({...f,shadow,clouds});
+    for (const patch of [{},{color:full},{},{depth:four.depthTexture},{},{shadow:full},{},
+      {shadow:one.depthTexture},{shadow:four.depthTexture},{},{cloud:full},{}]) {
+      const inputs={...initial,...patch};
+      shadow.texture=inputs.shadow; clouds.texture=inputs.cloud;
+      card.render(renderer,{color:inputs.color,depth:inputs.depth,target:dst});
+      const [march,finish]=draws.splice(0);
+      assert.equal(march.shader.includes('texture_depth_multisampled_2d'),[inputs.depth,inputs.shadow].includes(four.depthTexture));
+      if (previous) {
+        const changed=k=>inputs[k]!==previous.inputs[k];
+        for (const [pass,prior,keys] of [[march,previous.march,['depth','shadow','cloud']],[finish,previous.finish,['color','depth']]]) {
+          assert.equal(pass.version!==prior.version,keys.some(changed));
+          assert.equal(pass.program!==prior.program,keys.some(changed));
+        }
+      }
+      previous={inputs,march,finish};
+    }
+  } finally { for (const resource of [card,dst,half,full,one,four]) resource.dispose(); }
 });
 
 test('only RGBA metric captures compile an alpha hit test, including format switches on a live card', () => {
@@ -101,6 +140,48 @@ test('only RGBA metric captures compile an alpha hit test, including format swit
     }
   } finally { card.dispose(); rgba.dispose(); scalar.dispose(); dst.dispose(); }
 });
+
+test('Dawn reversed-Z captures agree with metres across color and MSAA switches and keep the short-clip sky at 110 metres', t=>withGpu(t,async r=>{
+  const cam=camera(); cam.far=20;
+  const geometry=new THREE.PlaneGeometry(100,100), material=new THREE.MeshBasicNodeMaterial();
+  const plane=new THREE.Mesh(geometry,material), scene=new THREE.Scene();
+  plane.position.z=-5; scene.add(plane);
+  const one=nativeDepthTarget(w,h,1), four=nativeDepthTarget(w,h,4), dst=target(w,h);
+  const data=new Float32Array(w*h).fill(5), metric=dataTexture(data,w,h,THREE.RedFormat);
+  const sky=dataTexture(new Float32Array(4*w*h),w,h); // RGBA alpha zero means no hit, including when red is zero.
+  const full=dataTexture(new Float32Array(4*w*h).fill(1),w,h);
+  const half=dataTexture(new Uint16Array(4*w*h).fill(THREE.DataUtils.toHalfFloat(0.5)),w,h,THREE.RGBAFormat,THREE.HalfFloatType);
+  const opts={mode:'standalone'}, ao=createAO({THREE}), vol=create({THREE},opts);
+  try {
+    for (const capture of [one,four]) {
+      r.setRenderTarget(capture); r.render(scene,cam);
+    }
+    assert.equal(cam.reversedDepth,true);
+    r.setRenderTarget(null);
+    vol.setFrame(frame(cam));
+    assert.throws(()=>vol.setFrame({...frame(new THREE.PerspectiveCamera(45,1,0,20)),lightColor:[0,0,0]}),/clip planes/);
+    const expected=volumetricCPU(reference(cam,data),opts).shaft[(sh-1)*sw];
+    for (const [color,depth] of [[half,metric],[half,one.depthTexture],[full,one.depthTexture],[half,one.depthTexture],
+      [half,four.depthTexture],[half,one.depthTexture]]) {
+      const args={color,depth,camera:cam,target:dst};
+      const {raw}=ao.render(r,args);
+      const pixel=await r.readRenderTargetPixelsAsync(raw,0,0,1,1);
+      close(THREE.DataUtils.fromHalfFloat(pixel[0]),1);
+      close(THREE.DataUtils.fromHalfFloat(pixel[1]),cam.near*(cam.far/5-1)/(cam.far-cam.near),0.00005);
+      const base=color===half ? 0.5 : 1;
+      close((await r.readRenderTargetPixelsAsync(dst,0,0,1,1))[0],base);
+      const shaft=vol.render(r,args), low=await r.readRenderTargetPixelsAsync(shaft,0,0,1,1);
+      close(low[0],expected,0.0008); close(low[1],5,0.0001);
+      close((await r.readRenderTargetPixelsAsync(dst,0,0,1,1))[0],base+2*base*expected,0.002);
+    }
+    const shaft=vol.render(r,{color:full,depth:sky,target:dst}), low=await r.readRenderTargetPixelsAsync(shaft,0,0,1,1);
+    const noHit=volumetricCPU(reference(cam,data.fill(Infinity)),opts);
+    close(low[0],noHit.shaft[(sh-1)*sw],0.001); close(low[1],cam.far);
+  } finally {
+    r.setRenderTarget(null);
+    for (const resource of [ao,vol,one,four,dst,metric,sky,full,half,geometry,material]) resource.dispose();
+  }
+},{reversedDepthBuffer:true}));
 
 test('Dawn pixels resolve depth-limited beams with bilateral edge isolation, top-row rays and changing clip planes', t => withGpu(t,async r=>{
   const cam=camera(), f=frame(cam), p={mode:'standalone',anisotropy:0.35,extinction:0.01};
