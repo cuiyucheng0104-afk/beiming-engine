@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -45,6 +46,51 @@ test('对齐提交支持默认主题、自定义匹配和严格的阈值边界',
   assert.equal(typeof head.subject, 'string');
   assert.deepEqual(readGitCommitsSince({ maxCount: 0 }), []);
   assert.throws(() => readGitCommitsSince({ maxCount: '--all' }));
+  assert.throws(() => readGitCommitsSince({ since: '--all' }));
+  assert.throws(() => readGitCommitsSince({ until: ' --all' }));
+  assert.throws(() => readGitCommitsSince({ noMerges: 'true' }));
+  assert.throws(() => readGitCommitsSince({ cwd: '   ' }));
+});
+
+test('readGitCommitsSince 按 UTC 时间窗与 noMerges 精确筛选提交', t => {
+  const dir = fs.mkdtempSync(join(tmpdir(), 'beiming-gov-git-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const git = (args, dateIso) => execFileSync('git', args, {
+    cwd: dir,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+      ...(dateIso ? { GIT_AUTHOR_DATE: dateIso, GIT_COMMITTER_DATE: dateIso } : {}),
+    },
+  });
+  git(['init', '-b', 'main']);
+  const commit = (file, body, msg, dateIso) => {
+    fs.writeFileSync(join(dir, file), body, 'utf8');
+    git(['add', file]);
+    git(['commit', '-m', msg], dateIso);
+  };
+  commit('a.txt', '1\n', 'prev-day', '2026-12-02T23:59:59Z');
+  commit('b.txt', '1\n', 'day-start align docs', '2026-12-03T00:00:00Z');
+  git(['checkout', '-b', 'side']);
+  commit('c.txt', '1\n', 'side-branch feat', '2026-12-03T11:00:00Z');
+  git(['checkout', 'main']);
+  git(['merge', '--no-ff', 'side', '-m', 'merge side'], '2026-12-03T12:00:00Z');
+  commit('d.txt', '1\n', 'day-end feat', '2026-12-03T23:59:59Z');
+  commit('e.txt', '1\n', 'next-day', '2026-12-04T00:00:00Z');
+
+  const withMerges = readGitCommitsSince({ cwd: dir, since: '2026-12-03T00:00:00Z', until: '2026-12-03T23:59:59Z' });
+  assert.deepEqual(withMerges.map(c => c.subject), ['day-end feat', 'merge side', 'side-branch feat', 'day-start align docs']);
+  const noMerges = readGitCommitsSince({ cwd: dir, since: '2026-12-03T00:00:00Z', until: '2026-12-03T23:59:59Z', noMerges: true });
+  assert.deepEqual(noMerges.map(c => c.subject), ['day-end feat', 'side-branch feat', 'day-start align docs']);
+
+  // 提交时间倒序（子提交早于 since、祖先提交在日窗内）时，--since-as-filter 仍能命中祖先提交
+  commit('f.txt', '1\n', 'out-of-order child', '2026-12-01T12:00:00Z');
+  const afterOutOfOrder = readGitCommitsSince({ cwd: dir, since: '2026-12-03T00:00:00Z', until: '2026-12-03T23:59:59Z', noMerges: true });
+  assert.deepEqual(afterOutOfOrder.map(c => c.subject), ['day-end feat', 'side-branch feat', 'day-start align docs']);
 });
 
 test('CLI JSON 整段遮蔽紧贴中文的绝对路径及带空格、中文逗号的后缀', () => {

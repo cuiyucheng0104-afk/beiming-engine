@@ -1433,5 +1433,66 @@ test('成片墙可控栏恒显夜间重建总态（含仅超预算红灯），�
   });
   assert.match(normalizedDeadlineWall.fourIndicators.controllability.display, /夜间重建 红灯（触发截止时间）/);
   assert.equal(normalizedDeadlineWall.fourIndicators.controllability.value, 0);
+
+  // 4. 预格式化输入已含旧「夜间重建 通过」但结构化 mode 为 probe-only 时，成片墙与渲染 HTML 均须替换为「夜间重建 通过（仅探针）」
+  const preformattedProbeWall = buildFilmWall({
+    date: '2026-12-07',
+    films: [],
+    scoreboard: {
+      fourIndicators: {
+        controllability: {
+          value: 1,
+          display: '同机重建 100.0% · 夜间重建 通过',
+          detail: {
+            nightlyRebuild: {
+              ok: true,
+              recordedAt: '2026-12-07T01:00:00Z',
+              reportPath: 'out/nightly-rebuild/probe-report.json',
+              coverage: {
+                mode: 'probe-only',
+                totalWorks: 0,
+                coveredWorks: [],
+                nextDayWorks: [],
+                passedWorks: 0,
+                splitHalfActive: false,
+                policyMode: 'alternate-half-nightly',
+              },
+              hashStatus: 'pass',
+              toleranceStatus: 'not-run',
+              wallMs: 500,
+              budgetMaxWallSec: 7200,
+              budgetUtilizationRatio: 0.000069,
+              withinBudget: true,
+              deadlineTriggered: false,
+            },
+          },
+        },
+      },
+    },
+  });
+  assert.equal(preformattedProbeWall.fourIndicators.controllability.display, '同机重建 100.0% · 夜间重建 通过（仅探针）');
+  const preformattedProbeHtml = renderFilmWallHtml(preformattedProbeWall);
+  assert.match(preformattedProbeHtml, /夜间重建 通过（仅探针）/);
+  assert.doesNotMatch(preformattedProbeHtml, /夜间重建 通过(?!（仅探针）)/);
+
+  // 5. 预格式化 display 用 | 分隔且含旧「夜间重建 红灯」与「旧作品夜间重建」时，替换旧红灯并完整保留「旧作品夜间重建」
+  const pipeProbeWall = buildFilmWall({
+    date: '2026-12-07',
+    films: [],
+    scoreboard: {
+      fourIndicators: {
+        controllability: {
+          value: 1,
+          display: '旧作品夜间重建 100.0% | 夜间重建 红灯',
+          detail: preformattedProbeWall.fourIndicators.controllability.detail,
+        },
+      },
+    },
+  });
+  assert.equal(pipeProbeWall.fourIndicators.controllability.display, '旧作品夜间重建 100.0% · 夜间重建 通过（仅探针）');
+  const pipeProbeHtml = renderFilmWallHtml(pipeProbeWall);
+  assert.match(pipeProbeHtml, /旧作品夜间重建 100\.0%/);
+  assert.match(pipeProbeHtml, /夜间重建 通过（仅探针）/);
+  assert.doesNotMatch(pipeProbeHtml, /夜间重建 红灯/);
 });
 

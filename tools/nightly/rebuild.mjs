@@ -16,6 +16,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { commandEnvelope, isMain, scanArgv } from '../lib/cli.mjs';
+import { CONTENT_RULES } from '../compliance/lib/patterns.mjs';
 import { readFilmDocument } from '../lib/film-json.mjs';
 import {
   DEFAULT_BASELINES_FILE,
@@ -27,11 +28,19 @@ import {
   runPublishedWorksRebuild,
 } from './published.mjs';
 import {
+  DAY_TYPE_PLANS,
+  buildGovernanceSnapshot,
+  readGitCommitsSince,
+  toBoardGovernanceInput,
+} from './governance.mjs';
+import {
   buildBoardControllabilityPayload,
   buildSerialPipelineReport,
   collectBlockingAlerts,
+  governanceFields,
   hasDuplicateJsonKeys,
   normalizeExternalStageResults,
+  redactGovernanceText,
   redactLocalPaths,
   redactObjectLocalPaths,
   renderNightlyMarkdownReport,
@@ -65,6 +74,8 @@ const HELP = `北冥夜间加锁重建与串行流水线核验入口
   --probe-only                  仅跑加锁探针样片重建，跳过已发布作品核验
   --stage-results <文件>        注入上游串行阶段结果 JSON（进入完整流水线模式，阻断属性固定且拒缺项/重复）
   --run-pipeline                进入完整流水线模式，按串行顺序执行 5 阶段（集成测试→小卷→终渲→作品重建→实验室汇总）
+  --governance                  自动采集当日（--date UTC 全日）治理遥测（git 非合并提交与看板历史）并写入报告与看板
+  --governance-input <文件>     注入治理输入 JSON（契约变更明细、日预算实耗、打回率样本等，可与 --governance 组合补齐未填项）
   --board-out <目录>            写入独立夜跑看板，或对同日已有完整看板执行无损可控栏合并（跨日完整看板拒覆）
   --json                        标准输出打印 JSON 报告
   --help, -h                    打印本帮助信息
@@ -589,6 +600,449 @@ export function parseStageResultsJson(raw) {
   }
 }
 
+const GOVERNANCE_INPUT_JSON_KEYS = Object.freeze([
+  'entries',
+  'commits',
+  'dailyUsage',
+  'historyRows',
+  'samples',
+  'breakingThreshold',
+  'alignmentThreshold',
+  'windowDays',
+]);
+const GOVERNANCE_INPUT_API_KEYS = Object.freeze([...GOVERNANCE_INPUT_JSON_KEYS, 'matcher']);
+
+/** 解析 --governance-input 原文（拦截重复键、非法转义、原型污染、非对象及未知字段）。 */
+export function parseGovernanceInputJson(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw Object.assign(new Error('--governance-input 文件为空'), { code: 'usage.invalid-governance-input', exitCode: 2 });
+  }
+  let duplicateKeys;
+  let parsed;
+  try {
+    duplicateKeys = hasDuplicateJsonKeys(raw);
+    if (!duplicateKeys) parsed = JSON.parse(raw);
+  } catch (e) {
+    throw Object.assign(new Error(`--governance-input 不是合法 JSON（${e.name}）`), {
+      code: 'usage.invalid-governance-input',
+      exitCode: 2,
+    });
+  }
+  if (duplicateKeys) {
+    throw Object.assign(new Error('--governance-input JSON 含有重复键'), {
+      code: 'usage.duplicate-governance-key',
+      exitCode: 2,
+    });
+  }
+  try {
+    return governanceFields(parsed, GOVERNANCE_INPUT_JSON_KEYS);
+  } catch (e) {
+    throw Object.assign(new Error(`--governance-input 字段无效：${redactGovernanceText(e.message)}`), {
+      code: 'usage.invalid-governance-input',
+      exitCode: 2,
+    });
+  }
+}
+
+const SNAPSHOT_KEYS = Object.freeze([
+  'format',
+  'breakingChanges',
+  'alignmentCommits',
+  'usageBudget',
+  'capability',
+  'boardRejectionCorrelation',
+]);
+const BREAKING_KEYS = Object.freeze(['count', 'threshold', 'limitExceeded', 'entries']);
+const ENTRY_KEYS = Object.freeze(['id', 'date', 'contract', 'kind', 'fromVersion', 'toVersion', 'summary']);
+const ALIGNMENT_KEYS = Object.freeze(['alignmentCount', 'totalCount', 'ratio', 'threshold', 'fanoutPaused']);
+const BUDGET_KEYS = Object.freeze([
+  'dayType',
+  'columns',
+  'totalPlanned',
+  'knownSpent',
+  'totalActual',
+  'remainingRatio',
+  'reserveWarning',
+  'overBudget',
+  'autoMetered',
+  'cutoverSteps',
+]);
+const BUDGET_COL_KEYS = Object.freeze(['planned', 'actual', 'delta']);
+const CAPABILITY_KEYS = Object.freeze([
+  'windowDays',
+  'observedDays',
+  'deltaPassed',
+  'newPassingCount',
+  'status',
+  'stalledWeek',
+  'stopNonCapabilityItems',
+]);
+const CORR_KEYS = Object.freeze(['sampleCount', 'pearsonR', 'status']);
+
+/** 按严格字段白名单递归拷贝预制治理快照，只读自有可枚举数据属性，绝不触发未声明访问器。 */
+function normalizeGovernanceSnapshot(raw) {
+  const root = governanceFields(raw, SNAPSHOT_KEYS);
+  const bcRaw = governanceFields(root.breakingChanges, BREAKING_KEYS);
+  const entries = governanceFields(bcRaw.entries, null, true).map((item) => {
+    const row = governanceFields(item, ENTRY_KEYS);
+    for (const key of ['id', 'date', 'contract', 'kind']) {
+      if (typeof row[key] !== 'string') throw new TypeError(`契约变更字段 ${key} 必须是字符串`);
+    }
+    for (const key of ['fromVersion', 'toVersion', 'summary']) {
+      if (Object.hasOwn(row, key) && typeof row[key] !== 'string') {
+        throw new TypeError(`契约变更字段 ${key} 必须是字符串`);
+      }
+    }
+    return { ...row };
+  });
+  const acRaw = governanceFields(root.alignmentCommits, ALIGNMENT_KEYS);
+  let usageBudget = null;
+  if (root.usageBudget !== null) {
+    const ubRaw = governanceFields(root.usageBudget, BUDGET_KEYS);
+    if (typeof ubRaw.dayType !== 'string' || !Object.hasOwn(DAY_TYPE_PLANS, ubRaw.dayType)) {
+      throw new TypeError('未知的日预算类型');
+    }
+    const planKeys = Object.keys(DAY_TYPE_PLANS[ubRaw.dayType]);
+    const colsRaw = governanceFields(ubRaw.columns, planKeys);
+    const columns = {};
+    for (const key of planKeys) {
+      if (!Object.hasOwn(colsRaw, key)) throw new TypeError(`缺少日预算分栏 ${key}`);
+      columns[key] = { ...governanceFields(colsRaw[key], BUDGET_COL_KEYS) };
+    }
+    const cutoverSteps = Object.hasOwn(ubRaw, 'cutoverSteps')
+      ? governanceFields(ubRaw.cutoverSteps, null, true).map((step) => {
+          if (typeof step !== 'string') throw new TypeError('cutoverSteps 项必须是字符串');
+          return step;
+        })
+      : [];
+    usageBudget = { ...ubRaw, columns, cutoverSteps };
+  }
+  const capRaw = governanceFields(root.capability, CAPABILITY_KEYS);
+  const corrRaw = governanceFields(root.boardRejectionCorrelation, CORR_KEYS);
+  return {
+    format: root.format,
+    breakingChanges: { ...bcRaw, entries },
+    alignmentCommits: { ...acRaw },
+    usageBudget,
+    capability: { ...capRaw },
+    boardRejectionCorrelation: { ...corrRaw },
+  };
+}
+
+const GOVERNANCE_COMPLIANCE_RULES = CONTENT_RULES.filter((r) => r.id !== 'comp.fsl-boundary');
+const GOVERNANCE_PRE_REDACT_RULES = GOVERNANCE_COMPLIANCE_RULES.filter((r) => r.id !== 'comp.local-paths');
+// eslint-disable-next-line no-control-regex
+const GOVERNANCE_CTRL_RE = /[\u0000-\u001F\u007F]/;
+// eslint-disable-next-line no-control-regex
+const GOVERNANCE_CTRL_GLOBAL_RE = /[\u0000-\u001F\u007F]+/g;
+const LOOPBACK_URL_RE = /https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+)?(?![a-z0-9.-])/i;
+
+function scanGovernanceTextViews(val, rules) {
+  const base = val.normalize('NFKC').replace(/\p{Cf}/gu, '');
+  const views = [
+    base.replace(GOVERNANCE_CTRL_GLOBAL_RE, ' '),
+    base.replace(GOVERNANCE_CTRL_GLOBAL_RE, ''),
+  ];
+  for (const plain of views) {
+    if (LOOPBACK_URL_RE.test(plain)) {
+      throw Object.assign(new Error('治理快照含有本机回环地址，已拒绝写入报告'), {
+        code: 'usage.invalid-governance-input',
+        exitCode: 2,
+      });
+    }
+    for (const rule of rules) {
+      if (rule.scan(plain, 'nightly-governance.json').length > 0) {
+        throw Object.assign(new Error(`治理快照命中仓库公开合规规则（${rule.id}），已拒绝写入报告`), {
+          code: 'usage.invalid-governance-input',
+          exitCode: 2,
+        });
+      }
+    }
+  }
+}
+
+function assertPublicGovernanceSnapshot(snapshot, { date, boardMod, hasLocalPath, inspectRawJsonLeaks, rawSnapshot = null }) {
+  if (rawSnapshot !== null) {
+    const walkRaw = (val) => {
+      if (typeof val === 'string') {
+        if (!val.isWellFormed()) {
+          throw Object.assign(new Error('治理快照含有非法代理码元，已拒绝写入报告'), {
+            code: 'usage.invalid-governance-input',
+            exitCode: 2,
+          });
+        }
+        scanGovernanceTextViews(val, GOVERNANCE_PRE_REDACT_RULES);
+        return;
+      }
+      if (val === null || typeof val !== 'object') return;
+      if (Array.isArray(val)) {
+        for (const item of val) walkRaw(item);
+        return;
+      }
+      for (const [k, v] of Object.entries(val)) {
+        walkRaw(k);
+        walkRaw(v);
+      }
+    };
+    walkRaw(rawSnapshot);
+  }
+  const walk = (val) => {
+    if (typeof val === 'string') {
+      if (!val.isWellFormed() || GOVERNANCE_CTRL_RE.test(val) || hasLocalPath(val)) {
+        throw Object.assign(new Error('治理快照含有非公开本机路径或非法控制字符，已拒绝写入报告'), {
+          code: 'usage.invalid-governance-input',
+          exitCode: 2,
+        });
+      }
+      scanGovernanceTextViews(val, GOVERNANCE_COMPLIANCE_RULES);
+      return;
+    }
+    if (val === null || typeof val !== 'object') return;
+    if (Array.isArray(val)) {
+      for (const item of val) walk(item);
+      return;
+    }
+    for (const [k, v] of Object.entries(val)) {
+      walk(k);
+      walk(v);
+    }
+  };
+  walk(snapshot);
+  const { overflow, leaks } = inspectRawJsonLeaks(JSON.stringify(snapshot));
+  if (overflow) {
+    throw Object.assign(new Error('治理快照含有超长词元，无法完成公开内容扫描'), {
+      code: 'usage.invalid-governance-input',
+      exitCode: 2,
+    });
+  }
+  if (leaks.length > 0) {
+    throw Object.assign(
+      new Error(`治理快照含有非公开内容（${leaks.slice(0, 4).map((l) => l.code).join('、')}），已拒绝写入报告`),
+      { code: 'usage.invalid-governance-input', exitCode: 2 },
+    );
+  }
+  try {
+    boardMod.buildBoard({ asOf: date, governance: toBoardGovernanceInput(snapshot) });
+  } catch (e) {
+    throw Object.assign(new Error(`治理快照未通过看板公开校验：${redactGovernanceText(e?.message ?? '格式无效')}`), {
+      code: 'usage.invalid-governance-input',
+      exitCode: 2,
+    });
+  }
+}
+
+function readBoardHistoryForGovernance(boardOutDir, date, boardMod, { filterFuture = true } = {}) {
+  const historyFile = path.join(path.resolve(boardOutDir), 'history.json');
+  let st;
+  try {
+    st = fs.lstatSync(historyFile);
+  } catch (e) {
+    if (e?.code === 'ENOENT') return [];
+    throw Object.assign(new Error(`无法检查看板历史文件（${e?.code ?? e?.name ?? 'error'}）`), {
+      code: 'usage.invalid-governance-history',
+      exitCode: 2,
+    });
+  }
+  if (!st.isFile()) {
+    throw Object.assign(new Error('看板历史文件 history.json 必须是普通文件'), {
+      code: 'usage.invalid-governance-history',
+      exitCode: 2,
+    });
+  }
+  let raw;
+  try {
+    raw = fs.readFileSync(historyFile, 'utf8');
+  } catch (e) {
+    throw Object.assign(new Error(`无法读取看板历史文件（${e?.code ?? e?.name ?? 'error'}）`), {
+      code: 'usage.invalid-governance-history',
+      exitCode: 2,
+    });
+  }
+  let duplicateKeys;
+  let parsed;
+  try {
+    duplicateKeys = hasDuplicateJsonKeys(raw);
+    if (!duplicateKeys) parsed = JSON.parse(raw);
+  } catch (e) {
+    throw Object.assign(new Error(`看板历史文件 history.json 不是合法 JSON（${e.name}）`), {
+      code: 'usage.invalid-governance-history',
+      exitCode: 2,
+    });
+  }
+  if (duplicateKeys) {
+    throw Object.assign(new Error('看板历史文件 history.json 含有重复键'), {
+      code: 'usage.invalid-governance-history',
+      exitCode: 2,
+    });
+  }
+  try {
+    // 与看板发布路径共用完整 history 校验（含 passRateByLevel、计数、校准记录与泄露检查）
+    boardMod.buildBoard({ asOf: date, history: parsed });
+    const rows = governanceFields(parsed, null, true).map((row) => governanceFields(row));
+    let prevAsOf = '';
+    for (const row of rows) {
+      if (typeof row.asOf !== 'string' || !isCalendarDate(row.asOf)) {
+        throw new TypeError('看板历史条目缺少合法的 YYYY-MM-DD asOf 日期');
+      }
+      if (prevAsOf && row.asOf <= prevAsOf) {
+        throw new TypeError('看板历史日期必须严格升序且不重复');
+      }
+      prevAsOf = row.asOf;
+    }
+    return filterFuture ? rows.filter((row) => row.asOf <= date) : rows;
+  } catch (e) {
+    throw Object.assign(new Error(`看板历史文件 history.json 无效：${redactGovernanceText(e.message)}`), {
+      code: 'usage.invalid-governance-history',
+      exitCode: 2,
+    });
+  }
+}
+
+function resolveNightlyGovernance({
+  governance,
+  governanceInput,
+  collectGovernance,
+  date,
+  boardOutDir,
+  boardHistory,
+  repoRoot,
+  readGitCommits,
+  boardMod,
+  hasLocalPath,
+  inspectRawJsonLeaks,
+}) {
+  if (collectGovernance !== undefined && typeof collectGovernance !== 'boolean') {
+    throw Object.assign(new TypeError('collectGovernance 必须是布尔值'), {
+      code: 'usage.invalid-governance-input',
+      exitCode: 2,
+    });
+  }
+  const wantCollect = Boolean(collectGovernance);
+  if (governance !== undefined && (governanceInput !== undefined || wantCollect)) {
+    throw Object.assign(new Error('governance 快照与 governanceInput / --governance 不能同时提供'), {
+      code: 'usage.conflicting-governance',
+      exitCode: 2,
+    });
+  }
+  if (governance === undefined && governanceInput === undefined && !wantCollect) {
+    return undefined;
+  }
+
+  const publicCheckCtx = { date, boardMod, hasLocalPath, inspectRawJsonLeaks };
+
+  if (governance !== undefined) {
+    let clean;
+    let safe;
+    try {
+      clean = normalizeGovernanceSnapshot(governance);
+      toBoardGovernanceInput(clean);
+      safe = redactObjectLocalPaths({ governance: clean }).governance;
+      toBoardGovernanceInput(safe);
+    } catch (e) {
+      throw Object.assign(new Error(`governance 快照无效：${redactGovernanceText(e.message)}`), {
+        code: 'usage.invalid-governance-input',
+        exitCode: 2,
+      });
+    }
+    assertPublicGovernanceSnapshot(safe, { ...publicCheckCtx, rawSnapshot: clean });
+    return safe;
+  }
+
+  let baseInput = Object.create(null);
+  if (governanceInput !== undefined) {
+    try {
+      baseInput = governanceFields(governanceInput, GOVERNANCE_INPUT_API_KEYS);
+      for (const key of Object.keys(baseInput)) {
+        if (baseInput[key] === undefined) {
+          throw new TypeError(`governanceInput.${key} 不能为 undefined`);
+        }
+      }
+      buildGovernanceSnapshot(baseInput);
+    } catch (e) {
+      throw Object.assign(new Error(`governanceInput 无效：${redactGovernanceText(e.message)}`), {
+        code: 'usage.invalid-governance-input',
+        exitCode: 2,
+      });
+    }
+  }
+
+  const merged = Object.create(null);
+  for (const key of Object.keys(baseInput)) merged[key] = baseInput[key];
+
+  if (wantCollect && !Object.hasOwn(baseInput, 'historyRows') && boardOutDir) {
+    merged.historyRows = boardHistory ?? [];
+    try {
+      buildGovernanceSnapshot({
+        historyRows: merged.historyRows,
+        ...(Object.hasOwn(baseInput, 'windowDays') ? { windowDays: baseInput.windowDays } : {}),
+      });
+    } catch (e) {
+      throw Object.assign(new Error(`看板历史文件 history.json 无效：${redactGovernanceText(e.message)}`), {
+        code: 'usage.invalid-governance-history',
+        exitCode: 2,
+      });
+    }
+  }
+
+  if (wantCollect && !Object.hasOwn(baseInput, 'commits')) {
+    if (readGitCommits !== undefined && typeof readGitCommits !== 'function') {
+      throw Object.assign(new TypeError('readGitCommits 必须是函数'), {
+        code: 'usage.invalid-governance-input',
+        exitCode: 2,
+      });
+    }
+    const gitReader = readGitCommits ?? readGitCommitsSince;
+    let commits;
+    try {
+      commits = gitReader({
+        cwd: repoRoot,
+        since: `${date}T00:00:00Z`,
+        until: `${date}T23:59:59Z`,
+        noMerges: true,
+      });
+    } catch (e) {
+      throw Object.assign(new Error(`无法读取治理所需的 git 提交记录：${redactGovernanceText(e?.message ?? 'git 执行失败')}`), {
+        code: 'nightly.governance-git-failed',
+        exitCode: 1,
+      });
+    }
+    if (!Array.isArray(commits)) {
+      throw Object.assign(new Error('自动采集的治理提交数据必须是数组'), {
+        code: 'nightly.governance-git-failed',
+        exitCode: 1,
+      });
+    }
+    merged.commits = commits;
+    let snapshot;
+    try {
+      snapshot = buildGovernanceSnapshot(merged);
+      toBoardGovernanceInput(snapshot);
+    } catch (e) {
+      throw Object.assign(new Error(`自动采集的治理提交数据无效：${redactGovernanceText(e.message)}`), {
+        code: 'nightly.governance-git-failed',
+        exitCode: 1,
+      });
+    }
+    const rawPublicFields = Object.hasOwn(merged, 'entries') ? { entries: merged.entries } : null;
+    assertPublicGovernanceSnapshot(snapshot, { ...publicCheckCtx, rawSnapshot: rawPublicFields });
+    return snapshot;
+  }
+
+  let snapshot;
+  try {
+    snapshot = buildGovernanceSnapshot(merged);
+    toBoardGovernanceInput(snapshot);
+  } catch (e) {
+    throw Object.assign(new Error(`治理输入无效：${redactGovernanceText(e.message)}`), {
+      code: 'usage.invalid-governance-input',
+      exitCode: 2,
+    });
+  }
+  const rawPublicFields = Object.hasOwn(merged, 'entries') ? { entries: merged.entries } : null;
+  assertPublicGovernanceSnapshot(snapshot, { ...publicCheckCtx, rawSnapshot: rawPublicFields });
+  return snapshot;
+}
+
 /** 核验 tools/run-tests.mjs --json 输出：除退出码外，同时核对必跑测试域无 fail / timeout / env / 意外 skip。 */
 export function evaluateIntegrationTestJson(rawStdout, exitCode, { allowedSkippedDomains = [] } = {}) {
   const allowed = new Set(allowedSkippedDomains);
@@ -781,17 +1235,46 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
   const boardMod = await loadRepoModule('beiming', 'bench', 'board.mjs');
   const { withFileLock } = await loadRepoModule('beiming', 'jobs', 'ledger.mjs');
   const { listRegularTargets, publishFilesAtomic } = await loadRepoModule('beiming', 'bench', 'publish.mjs');
-  fs.mkdirSync(boardOutDir, { recursive: true });
+  let dirSt = null;
+  try { dirSt = fs.lstatSync(boardOutDir); } catch (e) {
+    if (e?.code !== 'ENOENT') {
+      throw Object.assign(new Error(`无法检查看板输出目录（${e?.code ?? e?.name ?? 'error'}）`), {
+        code: 'usage.invalid-board-out',
+        exitCode: 2,
+      });
+    }
+  }
+  if (dirSt && !dirSt.isDirectory()) {
+    throw Object.assign(new Error('--board-out 必须是普通目录（禁止符号链接或非目录目标）'), {
+      code: 'usage.invalid-board-out',
+      exitCode: 2,
+    });
+  }
+  try {
+    fs.mkdirSync(boardOutDir, { recursive: true });
+    fs.accessSync(boardOutDir, fs.constants.W_OK | fs.constants.X_OK);
+  } catch (e) {
+    throw Object.assign(new Error(`无法创建或写入看板输出目录（${e?.code ?? e?.name ?? 'error'}）`), {
+      code: 'usage.invalid-board-out',
+      exitCode: 2,
+    });
+  }
   return withFileLock(path.join(boardOutDir, 'history.json'), (locked) => {
     const historyFile = locked();
     const dir = path.dirname(historyFile);
     const allNames = ['board.json', 'index.html', 'history.json'];
     const existing = listRegularTargets(dir, allNames, () => {
-      throw new TypeError('看板输出目标必须是普通文件');
+      throw Object.assign(new Error('看板输出目标必须是普通文件（禁止符号链接或目录）'), {
+        code: 'usage.invalid-board-out',
+        exitCode: 2,
+      });
     });
+    const validatedHistory = existing.includes('history.json')
+      ? readBoardHistoryForGovernance(dir, date, boardMod, { filterFuture: false })
+      : undefined;
 
+    let existingBoard = null;
     if (existing.includes('board.json')) {
-      let existingBoard = null;
       try {
         existingBoard = JSON.parse(fs.readFileSync(path.join(dir, 'board.json'), 'utf8'));
       } catch {
@@ -811,26 +1294,44 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
             { code: 'nightly.board-overwrite-refused' },
           );
         }
-        // 同日已有看板：无损原地合并 fourIndicators.controllability，完整保留 packParity / 考题 / 卡 / history.json
+        // 同日已有看板：无损原地合并 fourIndicators.controllability，完整保留 packParity / 考题 / 卡 / history.json；
+        // 若同日已有已发布作品完整夜跑结果，仅探针运行绝不得覆盖原有总态或同机哈希统计
         const validated = boardMod.buildBoard({
           asOf: date,
           ...(boardControllability.rebuild ? { rebuild: boardControllability.rebuild } : {}),
           nightlyRebuild: boardControllability.nightlyRebuild,
+          ...(boardControllability.governance !== undefined ? { governance: boardControllability.governance } : {}),
         });
         const mergedBoard = structuredClone(existingBoard);
         const curControl = mergedBoard.fourIndicators?.controllability ?? {};
         const curRebuild = curControl.rebuild ?? {};
+        const curNightly = curControl.nightlyRebuild;
+        const incomingIsProbeOnly = boardControllability.nightlyRebuild?.coverage?.mode === 'probe-only';
+        const preservePublishedNightly = incomingIsProbeOnly
+          && isPlainObj(curNightly)
+          && curNightly.coverage?.mode !== 'probe-only';
+        if (preservePublishedNightly && boardControllability.nightlyRebuild?.ok === false && curNightly.ok === true) {
+          throw Object.assign(
+            new Error('同日看板已存在通过的完整夜跑结果，仅探针红灯不能覆盖或忽略'),
+            { code: 'nightly.board-overwrite-refused' },
+          );
+        }
         const nextRebuild = validated.fourIndicators.controllability.rebuild;
         mergedBoard.fourIndicators = {
           ...mergedBoard.fourIndicators,
           controllability: {
             ...curControl,
-            rebuild: {
-              exact: nextRebuild.exact.status === 'not-run' ? (curRebuild.exact ?? nextRebuild.exact) : nextRebuild.exact,
-              tolerance: nextRebuild.tolerance.status === 'not-run' ? (curRebuild.tolerance ?? nextRebuild.tolerance) : nextRebuild.tolerance,
-              nightlyLegacy: nextRebuild.nightlyLegacy.status === 'not-run' ? (curRebuild.nightlyLegacy ?? nextRebuild.nightlyLegacy) : nextRebuild.nightlyLegacy,
-            },
-            nightlyRebuild: validated.fourIndicators.controllability.nightlyRebuild,
+            rebuild: preservePublishedNightly
+              ? curRebuild
+              : {
+                  exact: nextRebuild.exact.status === 'not-run' ? (curRebuild.exact ?? nextRebuild.exact) : nextRebuild.exact,
+                  tolerance: nextRebuild.tolerance.status === 'not-run' ? (curRebuild.tolerance ?? nextRebuild.tolerance) : nextRebuild.tolerance,
+                  nightlyLegacy: nextRebuild.nightlyLegacy.status === 'not-run' ? (curRebuild.nightlyLegacy ?? nextRebuild.nightlyLegacy) : nextRebuild.nightlyLegacy,
+                },
+            nightlyRebuild: preservePublishedNightly ? curNightly : validated.fourIndicators.controllability.nightlyRebuild,
+            ...(validated.fourIndicators.controllability.governance !== undefined
+              ? { governance: validated.fourIndicators.controllability.governance }
+              : {}),
           },
         };
         const mergedHtml = boardMod.renderBoardHtml(mergedBoard);
@@ -842,19 +1343,48 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
         return {
           ok: true,
           mode: 'in-place-merge',
+          ...(preservePublishedNightly ? { preservedPublishedNightly: true } : {}),
           boardFiles: mergeNames.map((n) => sanitizePublicPath(path.join(dir, n), REPO)),
         };
       }
     }
 
-    const history = existing.includes('history.json')
-      ? JSON.parse(fs.readFileSync(historyFile, 'utf8'))
-      : undefined;
+    const curStandaloneControl = existingBoard?.asOf === date ? existingBoard.fourIndicators?.controllability : null;
+    const curStandaloneNightly = curStandaloneControl?.nightlyRebuild;
+    const incomingIsProbeOnly = boardControllability.nightlyRebuild?.coverage?.mode === 'probe-only';
+    const preserveStandalonePublished = incomingIsProbeOnly
+      && isPlainObj(curStandaloneNightly)
+      && curStandaloneNightly.coverage?.mode !== 'probe-only';
+    if (preserveStandalonePublished && boardControllability.nightlyRebuild?.ok === false && curStandaloneNightly.ok === true) {
+      throw Object.assign(
+        new Error('同日独立夜跑看板已存在通过的完整夜跑结果，仅探针红灯不能覆盖或忽略'),
+        { code: 'nightly.board-overwrite-refused' },
+      );
+    }
+    const tallyToInput = (t) => (isPlainObj(t) && t.status !== 'not-run' && Number.isSafeInteger(t.passed) && Number.isSafeInteger(t.total)
+      ? { passed: t.passed, total: t.total }
+      : undefined);
+    const preservedRebuild = preserveStandalonePublished && isPlainObj(curStandaloneControl?.rebuild)
+      ? Object.fromEntries(
+          ['exact', 'tolerance', 'nightlyLegacy']
+            .map((k) => [k, tallyToInput(curStandaloneControl.rebuild[k])])
+            .filter(([, v]) => v !== undefined),
+        )
+      : null;
+    const effectiveRebuild = preserveStandalonePublished
+      ? (preservedRebuild && Object.keys(preservedRebuild).length > 0 ? preservedRebuild : undefined)
+      : boardControllability.rebuild;
+    const effectiveNightly = preserveStandalonePublished ? curStandaloneNightly : boardControllability.nightlyRebuild;
+    const effectiveGovernance = boardControllability.governance !== undefined
+      ? boardControllability.governance
+      : (preserveStandalonePublished && curStandaloneControl?.governance !== undefined ? curStandaloneControl.governance : undefined);
+
     const board = boardMod.buildBoard({
       asOf: date,
-      ...(history ? { history } : {}),
-      ...(boardControllability.rebuild ? { rebuild: boardControllability.rebuild } : {}),
-      nightlyRebuild: boardControllability.nightlyRebuild,
+      ...(validatedHistory ? { history: validatedHistory } : {}),
+      ...(effectiveRebuild ? { rebuild: effectiveRebuild } : {}),
+      nightlyRebuild: effectiveNightly,
+      ...(effectiveGovernance !== undefined ? { governance: effectiveGovernance } : {}),
     });
     const standaloneBoard = { ...board, standaloneNightlyBoard: true };
     publishFilesAtomic(dir, allNames, {
@@ -865,6 +1395,7 @@ async function publishNightlyToBoardDir(boardOutDir, { date, boardControllabilit
     return {
       ok: true,
       mode: 'standalone',
+      ...(preserveStandalonePublished ? { preservedPublishedNightly: true } : {}),
       boardFiles: allNames.map((n) => sanitizePublicPath(path.join(dir, n), REPO)),
     };
   });
@@ -895,33 +1426,192 @@ export async function runNightlyRebuild(options = {}) {
         || options.prevReport
         || options.boardOutDir,
       );
+  const governanceRequested = options.governance !== undefined
+    || options.governanceInput !== undefined
+    || Boolean(options.collectGovernance);
   const runMode = strictPipeline ? 'full-pipeline' : includePublished ? 'published-rebuild' : 'legacy-probe';
-  const writeMarkdown = options.writeMarkdown ?? includePublished;
-  const writeBoardExtra = options.writeBoardExtra ?? includePublished;
-  const publicReportPath = outDir
-    ? sanitizePublicPath(path.join(outDir, 'report.json'), REPO)
-    : 'out/nightly-rebuild/report.json';
+  const writeMarkdown = options.writeMarkdown ?? (includePublished || governanceRequested);
+  const writeBoardExtra = options.writeBoardExtra ?? (includePublished || governanceRequested);
+  const hasSameDayPublishedReport = (dirPath, targetDate, boardDir) => {
+    if (dirPath) {
+      try {
+        const repFile = path.join(dirPath, 'report.json');
+        const st = fs.lstatSync(repFile);
+        if (st.isFile()) {
+          const prev = JSON.parse(fs.readFileSync(repFile, 'utf8'));
+          if (isPlainObj(prev)
+            && prev.format === NIGHTLY_REBUILD_FORMAT
+            && prev.date === targetDate
+            && (isPlainObj(prev.published) || prev.mode === 'published-rebuild' || prev.mode === 'full-pipeline')) {
+            return true;
+          }
+        }
+      } catch { /* 读取失败不阻断，由正常路径校验 */ }
+    }
+    if (boardDir) {
+      try {
+        const boardFile = path.join(path.resolve(boardDir), 'board.json');
+        const st = fs.lstatSync(boardFile);
+        if (st.isFile()) {
+          const prevBoard = JSON.parse(fs.readFileSync(boardFile, 'utf8'));
+          const prevNightly = prevBoard?.fourIndicators?.controllability?.nightlyRebuild;
+          if (isPlainObj(prevBoard) && prevBoard.asOf === targetDate && isPlainObj(prevNightly) && prevNightly.coverage?.mode !== 'probe-only') {
+            return true;
+          }
+        }
+      } catch { /* 读取失败不阻断，由看板发布校验 */ }
+    }
+    return false;
+  };
+  let useProbeOutPrefix = !includePublished && hasSameDayPublishedReport(outDir, date, options.boardOutDir);
+  const reportFileName = (prefix) => `${prefix}report.json`;
+  const reportMdName = (prefix) => `${prefix}report.md`;
+  const reportBcName = (prefix) => `${prefix}board-controllability.json`;
+  const publicReportPathFor = (prefix) => (outDir
+    ? sanitizePublicPath(path.join(outDir, reportFileName(prefix)), REPO)
+    : `out/nightly-rebuild/${reportFileName(prefix)}`);
+  const publicReportPath = publicReportPathFor(useProbeOutPrefix ? 'probe-' : '');
+
+  const {
+    hasLocalPath,
+    inspectRawJsonLeaks,
+    listRegularTargets,
+    publishFilesAtomic,
+  } = await loadRepoModule('beiming', 'bench', 'publish.mjs');
+  const outPrefix0 = useProbeOutPrefix ? 'probe-' : '';
+  const outReportNames = [
+    reportFileName(outPrefix0),
+    ...(writeMarkdown || useProbeOutPrefix ? [reportMdName(outPrefix0)] : []),
+    ...(writeBoardExtra || useProbeOutPrefix ? [reportBcName(outPrefix0)] : []),
+  ];
+  const assertSafeOutTargets = (names) => {
+    if (!outDir) return [];
+    let dirStat;
+    try {
+      dirStat = fs.lstatSync(outDir);
+    } catch (e) {
+      if (e?.code === 'ENOENT') return [];
+      throw Object.assign(new Error(`无法检查输出目录（${e?.code ?? e?.name ?? 'error'}）`), {
+        code: 'usage.invalid-out',
+        exitCode: 2,
+      });
+    }
+    if (!dirStat.isDirectory()) {
+      throw Object.assign(new Error('--out 必须是普通目录（禁止符号链接或非目录目标）'), {
+        code: 'usage.invalid-out',
+        exitCode: 2,
+      });
+    }
+    return listRegularTargets(outDir, names, () => {
+      throw Object.assign(new Error('输出目录中的目标报告文件必须是普通文件（禁止符号链接）'), {
+        code: 'usage.invalid-out',
+        exitCode: 2,
+      });
+    });
+  };
+  const assertSafeBoardOutTargets = (boardDir, { includeHistory = true } = {}) => {
+    if (!boardDir) return;
+    const resolved = path.resolve(boardDir);
+    let dirStat = null;
+    try {
+      dirStat = fs.lstatSync(resolved);
+    } catch (e) {
+      if (e?.code !== 'ENOENT') {
+        throw Object.assign(new Error(`无法检查看板输出目录（${e?.code ?? e?.name ?? 'error'}）`), {
+          code: 'usage.invalid-board-out',
+          exitCode: 2,
+        });
+      }
+      // 目录尚未存在：向上找最近已存在的祖先目录，检查其可写性与类型（拦截 EACCES 等无权创建情况）
+      let anc = path.dirname(resolved);
+      while (true) {
+        let ancStat = null;
+        try { ancStat = fs.lstatSync(anc); } catch (ae) {
+          if (ae?.code !== 'ENOENT') {
+            throw Object.assign(new Error(`无法创建看板输出目录（${ae?.code ?? ae?.name ?? 'error'}）`), {
+              code: 'usage.invalid-board-out',
+              exitCode: 2,
+            });
+          }
+        }
+        if (ancStat) {
+          if (!ancStat.isDirectory()) {
+            throw Object.assign(new Error('--board-out 祖先路径不是目录'), {
+              code: 'usage.invalid-board-out',
+              exitCode: 2,
+            });
+          }
+          try { fs.accessSync(anc, fs.constants.W_OK); } catch (we) {
+            throw Object.assign(new Error(`无权创建看板输出目录（${we?.code ?? we?.name ?? 'EACCES'}）`), {
+              code: 'usage.invalid-board-out',
+              exitCode: 2,
+            });
+          }
+          return;
+        }
+        const parent = path.dirname(anc);
+        if (parent === anc) return;
+        anc = parent;
+      }
+    }
+    if (!dirStat.isDirectory()) {
+      throw Object.assign(new Error('--board-out 必须是普通目录（禁止符号链接或非目录目标）'), {
+        code: 'usage.invalid-board-out',
+        exitCode: 2,
+      });
+    }
+    try {
+      fs.accessSync(resolved, fs.constants.W_OK | fs.constants.X_OK);
+    } catch (we) {
+      throw Object.assign(new Error(`看板输出目录不可写（${we?.code ?? we?.name ?? 'EACCES'}）`), {
+        code: 'usage.invalid-board-out',
+        exitCode: 2,
+      });
+    }
+    const targets = includeHistory ? ['board.json', 'index.html', 'history.json'] : ['board.json', 'index.html'];
+    listRegularTargets(resolved, targets, () => {
+      throw Object.assign(new Error('看板输出目标必须是普通文件（禁止符号链接或目录）'), {
+        code: 'usage.invalid-board-out',
+        exitCode: 2,
+      });
+    });
+  };
 
   const writeOut = (report) => {
     if (!outDir) return [];
-    fs.mkdirSync(outDir, { recursive: true });
+    if (!includePublished && !useProbeOutPrefix
+      && (report?.boardPublish?.preservedPublishedNightly === true || hasSameDayPublishedReport(outDir, date, options.boardOutDir))) {
+      useProbeOutPrefix = true;
+    }
+    const prefix = useProbeOutPrefix ? 'probe-' : '';
     const safeReport = redactObjectLocalPaths(report);
-    const files = [];
-    const reportFile = path.join(outDir, 'report.json');
-    fs.writeFileSync(reportFile, `${JSON.stringify(safeReport, null, 2)}\n`, 'utf8');
-    files.push(reportFile);
-    if (writeMarkdown) {
-      const mdFile = path.join(outDir, 'report.md');
-      fs.writeFileSync(mdFile, renderNightlyMarkdownReport(safeReport), 'utf8');
-      files.push(mdFile);
+    if (useProbeOutPrefix && safeReport.boardControllability?.nightlyRebuild) {
+      safeReport.boardControllability.nightlyRebuild.reportPath = publicReportPathFor('probe-');
     }
-    if (writeBoardExtra && safeReport.boardControllability) {
-      const boardFile = path.join(outDir, 'board-controllability.json');
-      fs.writeFileSync(boardFile, `${JSON.stringify(safeReport.boardControllability, null, 2)}\n`, 'utf8');
-      files.push(boardFile);
-    }
-    return files;
+    const writeMdNow = writeMarkdown || useProbeOutPrefix;
+    const writeBcNow = (writeBoardExtra || useProbeOutPrefix) && Boolean(safeReport.boardControllability);
+    const repName = reportFileName(prefix);
+    const mdName = reportMdName(prefix);
+    const bcName = reportBcName(prefix);
+    const names = [
+      repName,
+      ...(writeMdNow ? [mdName] : []),
+      ...(writeBcNow ? [bcName] : []),
+    ];
+    const existing = assertSafeOutTargets(names);
+    fs.mkdirSync(outDir, { recursive: true });
+    const contents = {
+      [repName]: `${JSON.stringify(safeReport, null, 2)}\n`,
+      ...(writeMdNow ? { [mdName]: renderNightlyMarkdownReport(safeReport) } : {}),
+      ...(writeBcNow
+        ? { [bcName]: `${JSON.stringify(safeReport.boardControllability, null, 2)}\n` }
+        : {}),
+    };
+    publishFilesAtomic(outDir, names, contents, { prefix: '.nightly-', existing });
+    return names.map((name) => path.join(outDir, name));
   };
+
+  let governanceSnapshot;
 
   const failReport = (exitCode, code, message, extra = {}) => {
     const recordedAt = new Date().toISOString();
@@ -947,6 +1637,7 @@ export async function runNightlyRebuild(options = {}) {
       published: extra.published ?? null,
       budget: budgetObj,
       wallMs,
+      ...(governanceSnapshot !== undefined ? { governance: governanceSnapshot } : {}),
     });
     const alerts = extra.alerts ?? collectBlockingAlerts({
       pipeline: basePipeline,
@@ -969,6 +1660,7 @@ export async function runNightlyRebuild(options = {}) {
       pipeline: basePipeline,
       budget: budgetObj,
       alerts,
+      ...(governanceSnapshot !== undefined ? { governance: governanceSnapshot } : {}),
       boardControllability,
       ...extra,
       error: errorObj,
@@ -981,10 +1673,10 @@ export async function runNightlyRebuild(options = {}) {
     return redacted;
   };
 
-  // 先校验日期、后端口径、外部阶段结果与预算参数，用法错误直接 exit 2 且绝不覆写已有报告
+  // 先校验日期、后端口径、外部阶段结果、预算与治理输入，用法错误直接 exit 2 且绝不覆写已有报告
   let externalStages;
   let backendProfile;
-  let prevTiming = null;
+  let prevTiming;
   try {
     if (!isCalendarDate(date)) {
       throw Object.assign(new RangeError(`--date 必须是合法的 YYYY-MM-DD 日历日期，收到 ${String(date)}`), {
@@ -1008,11 +1700,33 @@ export async function runNightlyRebuild(options = {}) {
         });
       }
     }
+    assertSafeOutTargets([...outReportNames, 'controllability.jsonl']);
+    assertSafeBoardOutTargets(options.boardOutDir, { includeHistory: false });
+    const boardMod = options.boardOutDir || governanceRequested
+      ? await loadRepoModule('beiming', 'bench', 'board.mjs')
+      : null;
+    const boardHistory = options.boardOutDir
+      ? readBoardHistoryForGovernance(options.boardOutDir, date, boardMod)
+      : [];
+    assertSafeBoardOutTargets(options.boardOutDir, { includeHistory: true });
     prevTiming = readPreviousNightlyTiming({
       prevReportFile: options.prevReportFile ?? null,
       prevReport: options.prevReport ?? null,
       outDir: options.readPrevFromOutDir === false ? null : outDir,
       repoRoot: REPO,
+    });
+    governanceSnapshot = resolveNightlyGovernance({
+      governance: options.governance,
+      governanceInput: options.governanceInput,
+      collectGovernance: options.collectGovernance,
+      date,
+      boardOutDir: options.boardOutDir ?? null,
+      boardHistory,
+      repoRoot: options.repoRoot ?? REPO,
+      readGitCommits: options.readGitCommits,
+      boardMod,
+      hasLocalPath,
+      inspectRawJsonLeaks,
     });
   } catch (e) {
     return failReport(e.exitCode ?? 2, e.code ?? 'usage.bad-argument', e.message);
@@ -1512,6 +2226,7 @@ export async function runNightlyRebuild(options = {}) {
       published: publishedResult,
       budget,
       wallMs: totalWallMs,
+      ...(governanceSnapshot !== undefined ? { governance: governanceSnapshot } : {}),
     });
 
     let boardPublish = null;
@@ -1524,6 +2239,9 @@ export async function runNightlyRebuild(options = {}) {
           boardControllability,
         });
       } catch (e) {
+        if (e?.exitCode === 2) {
+          return failReport(2, e.code ?? 'usage.invalid-board-out', redactLocalPaths(`写入看板目录失败：${e.message}`));
+        }
         finalPass = false;
         boardPublishError = {
           code: e.code ?? 'nightly.board-publish-failed',
@@ -1544,6 +2262,7 @@ export async function runNightlyRebuild(options = {}) {
           published: publishedResult,
           budget,
           wallMs: totalWallMs,
+          ...(governanceSnapshot !== undefined ? { governance: governanceSnapshot } : {}),
         });
     if (boardPublishError) {
       return failReport(
@@ -1613,6 +2332,7 @@ export async function runNightlyRebuild(options = {}) {
       pipeline,
       labStatus,
       alerts,
+      ...(governanceSnapshot !== undefined ? { governance: governanceSnapshot } : {}),
       controllabilityRow,
       boardControllability: finalBoardControllability,
       ...(boardPublish ? { boardPublish } : {}),
@@ -1624,6 +2344,7 @@ export async function runNightlyRebuild(options = {}) {
     const redactedReport = redactObjectLocalPaths(report);
     const outputs = writeOut(redactedReport);
     if (outDir) {
+      assertSafeOutTargets(['controllability.jsonl']);
       const jsonlFile = path.join(outDir, 'controllability.jsonl');
       await appendControllabilityRow(jsonlFile, controllabilityRow);
       outputs.push(jsonlFile);
@@ -1660,11 +2381,14 @@ export function parseRebuildArgs(argv) {
     probeOnly: false,
     stageResultsFile: null,
     runPipeline: false,
+    collectGovernance: false,
+    governanceInputFile: null,
     boardOutDir: null,
     json: false,
     help: false,
   };
   let splitFlagSeen = false;
+  let governanceInputSeen = false;
   const positionals = scanArgv(argv, {
     isOption: (arg) => arg.startsWith('-'),
     delimiterAsValue: false,
@@ -1693,6 +2417,7 @@ export function parseRebuildArgs(argv) {
       if (flag === '--published') { noInline(); opts.published = true; return; }
       if (flag === '--published-2x') { noInline(); opts.published2x = true; return; }
       if (flag === '--run-pipeline') { noInline(); opts.runPipeline = true; return; }
+      if (flag === '--governance') { noInline(); opts.collectGovernance = true; return; }
       if (flag === '--split-half') {
         noInline();
         if (splitFlagSeen && opts.splitHalf === false) {
@@ -1797,6 +2522,17 @@ export function parseRebuildArgs(argv) {
         opts.stageResultsFile = path.resolve(requireRawPath('usage.missing-stage-results', '--stage-results 需要指定 JSON 文件路径'));
         return;
       }
+      if (flag === '--governance-input') {
+        if (governanceInputSeen) {
+          throw Object.assign(new Error('--governance-input 不能重复指定'), {
+            exitCode: 2,
+            code: 'usage.duplicate-governance-input',
+          });
+        }
+        governanceInputSeen = true;
+        opts.governanceInputFile = path.resolve(requireRawPath('usage.missing-governance-input', '--governance-input 需要指定 JSON 文件路径'));
+        return;
+      }
       throw Object.assign(new Error(`未知参数：${arg}`), { exitCode: 2, code: 'usage.unknown-option' });
     },
   });
@@ -1858,6 +2594,37 @@ export async function main(argv = process.argv.slice(2)) {
     }
   }
 
+  let governanceInput;
+  if (opts.governanceInputFile) {
+    try {
+      const st = fs.lstatSync(opts.governanceInputFile);
+      if (!st.isFile()) {
+        throw Object.assign(new Error('--governance-input 必须指向普通 JSON 文件（禁止符号链接）'), {
+          code: 'usage.invalid-governance-input',
+          exitCode: 2,
+        });
+      }
+      const raw = fs.readFileSync(opts.governanceInputFile, 'utf8');
+      governanceInput = parseGovernanceInputJson(raw);
+    } catch (e) {
+      const msg = e.code?.startsWith('usage.')
+        ? e.message
+        : `无法读取或解析 --governance-input 文件（${e.code ?? e.name}）`;
+      if (wantJson) {
+        const errObj = commandEnvelope({
+          command: 'tools/nightly/rebuild.mjs',
+          exitCode: 2,
+          error: { code: e.code ?? 'usage.invalid-governance-input', message: redactLocalPaths(msg), hint: '检查 --governance-input 指向的 JSON 文件' },
+          format: NIGHTLY_REBUILD_FORMAT,
+          pass: false,
+        });
+        process.stdout.write(`${JSON.stringify(errObj, null, 2)}\n`);
+      }
+      process.stderr.write(`${redactLocalPaths(msg)}\n`);
+      return 2;
+    }
+  }
+
   // 阻断 #1：无参旧入口默认保持纯探针 legacy-probe 语义；已发布作品与完整 5 阶段夜跑由显式参数驱动
   const wantPublished = !opts.probeOnly && Boolean(
     opts.published
@@ -1871,6 +2638,7 @@ export async function main(argv = process.argv.slice(2)) {
     || opts.prevReportFile
     || opts.boardOutDir,
   );
+  const wantGovernance = Boolean(opts.collectGovernance || opts.governanceInputFile);
 
   const report = await runNightlyRebuild({
     outDir: opts.outDir,
@@ -1888,9 +2656,11 @@ export async function main(argv = process.argv.slice(2)) {
     includePublished: wantPublished,
     runPipeline: opts.runPipeline,
     stageResults,
+    collectGovernance: opts.collectGovernance,
+    ...(governanceInput !== undefined ? { governanceInput } : {}),
     boardOutDir: opts.boardOutDir,
-    writeMarkdown: wantPublished,
-    writeBoardExtra: wantPublished,
+    writeMarkdown: wantPublished || wantGovernance || Boolean(opts.boardOutDir),
+    writeBoardExtra: wantPublished || wantGovernance || Boolean(opts.boardOutDir),
   });
 
   const pubSuffix = report.published
