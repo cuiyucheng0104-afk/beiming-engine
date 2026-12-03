@@ -1729,12 +1729,14 @@ test('同日夜跑 --board-out 合并含硬表面接管面板的看板：无记�
   assert.equal(afterBoard.fourIndicators.controllability.nightlyRebuild.ok, true);
   assert.match(fs.readFileSync(path.join(boardDir, 'index.html'), 'utf8'), /已过门（默认走 core）/);
 
-  // 3) --takeover-record 与 --out/report.json、--out/controllability.jsonl.lock、--board-out/history.json.lock 碰撞时全部退出 2 且逐字节保留原记录
+  // 3) --takeover-record 与 --out/report.json、--out/controllability.jsonl.lock、--board-out/history.json.lock、硬链接及锁软链碰撞时，早于浏览器预检（browserOk: false，无注入渲染器）即退出 2 且逐字节保留原记录
   const origRecBytes = fs.readFileSync(recFile, 'utf8');
   for (const [label, makeTarget] of [
     ['out-report', (base) => { const o = path.join(base, 'out'); fs.mkdirSync(o, { recursive: true }); const p = path.join(o, 'report.json'); fs.writeFileSync(p, origRecBytes, 'utf8'); return { outDir: o, boardOutDir: boardDir, recPath: p }; }],
     ['out-lock', (base) => { const o = path.join(base, 'out'); fs.mkdirSync(o, { recursive: true }); const p = path.join(o, 'controllability.jsonl.lock'); fs.writeFileSync(p, origRecBytes, 'utf8'); fs.utimesSync(p, new Date(0), new Date(0)); return { outDir: o, boardOutDir: boardDir, recPath: p }; }],
     ['board-lock', (base) => { const o = path.join(base, 'out'); const b = path.join(base, 'board'); fs.mkdirSync(o, { recursive: true }); fs.mkdirSync(b, { recursive: true }); const p = path.join(b, 'history.json.lock'); fs.writeFileSync(p, origRecBytes, 'utf8'); return { outDir: o, boardOutDir: b, recPath: p }; }],
+    ['out-hardlink', (base) => { const o = path.join(base, 'out'); fs.mkdirSync(o, { recursive: true }); const p = path.join(base, 'src-takeover.json'); fs.writeFileSync(p, origRecBytes, 'utf8'); fs.linkSync(p, path.join(o, 'report.json')); return { outDir: o, boardOutDir: boardDir, recPath: p }; }],
+    ['board-lock-symlink', (base) => { const o = path.join(base, 'out'); const b = path.join(base, 'board'); fs.mkdirSync(o, { recursive: true }); fs.mkdirSync(b, { recursive: true }); const p = path.join(base, 'src-takeover.json'); fs.writeFileSync(p, origRecBytes, 'utf8'); fs.symlinkSync(p, path.join(b, 'history.json.lock')); return { outDir: o, boardOutDir: b, recPath: p }; }],
   ]) {
     const cDir = path.join(dir, `collision-${label}`);
     fs.mkdirSync(cDir, { recursive: true });
@@ -1753,13 +1755,50 @@ test('同日夜跑 --board-out 合并含硬表面接管面板的看板：无记�
       takeoverRecordMeta: { realPath: fs.realpathSync(recPath), dev: st.dev, ino: st.ino },
       takeoverExpectedDigest: record.recordDigest,
       takeoverExpectedCommit: record.coreCommit,
-      renderLocked: makeSyntheticRenderer(),
-      renderPublishedWork: mockPublishedWork,
     });
-    assert.equal(cRes.exitCode, 2, `${label} 碰撞应退出 2`);
+    assert.equal(cRes.exitCode, 2, `${label} 碰撞应退出 2（不走到 exit 3 浏览器失败）`);
     assert.equal(cRes.error.code, 'usage.invalid-takeover-record');
     assert.equal(fs.readFileSync(recPath, 'utf8'), origRecBytes, `${label} 原始接管记录必须逐字节保留`);
   }
+
+  // 3b) 运行中切换 --out 目录软链指向存放接管记录（名为 report.json）的目录时，看板发布与落盘前均复查 --out 并返回 exit 2、逐字节保留原记录
+  const swapBase = path.join(dir, 'midrun-out-swap');
+  const safeOutReal = path.join(swapBase, 'safe-out');
+  const recHolderDir = path.join(swapBase, 'rec-holder');
+  fs.mkdirSync(safeOutReal, { recursive: true });
+  fs.mkdirSync(recHolderDir, { recursive: true });
+  const swappedRecPath = path.join(recHolderDir, 'report.json');
+  fs.writeFileSync(swappedRecPath, origRecBytes, 'utf8');
+  const swapOutLink = path.join(swapBase, 'active-out');
+  fs.symlinkSync(safeOutReal, swapOutLink);
+  const swappedStat = fs.statSync(swappedRecPath);
+  const baseSynth = makeSyntheticRenderer();
+  let swappedOnce = false;
+  const swapRes = await runNightlyRebuild({
+    outDir: swapOutLink,
+    boardOutDir: boardDir,
+    frames: 3,
+    size: [16, 9],
+    date: '2028-02-01',
+    backend: 'mac-metal',
+    includePublished: true,
+    takeoverRecord: record,
+    takeoverRecordMeta: { realPath: fs.realpathSync(swappedRecPath), dev: swappedStat.dev, ino: swappedStat.ino },
+    takeoverExpectedDigest: record.recordDigest,
+    takeoverExpectedCommit: record.coreCommit,
+    renderLocked: (...args) => {
+      if (!swappedOnce) {
+        swappedOnce = true;
+        fs.unlinkSync(swapOutLink);
+        fs.symlinkSync(recHolderDir, swapOutLink);
+      }
+      return baseSynth(...args);
+    },
+    renderPublishedWork: mockPublishedWork,
+  });
+  assert.equal(swapRes.exitCode, 2, '运行中切换 --out 软链指向原记录目录必须退出 2');
+  assert.equal(swapRes.error.code, 'usage.invalid-takeover-record');
+  assert.equal(fs.readFileSync(swappedRecPath, 'utf8'), origRecBytes, '原始接管记录必须逐字节保留');
 
   // 4) CLI --help 列出接管参数；孤立钉值与碰撞均退出 2；且 parseRebuildArgs 完整解析四个接管参数
   const rebuildCli = path.join(REPO, 'tools/nightly/rebuild.mjs');
@@ -1797,25 +1836,98 @@ test('同日夜跑 --board-out 合并含硬表面接管面板的看板：无记�
   assert.equal(parsedTakeoverOpts.takeoverRecordFile, path.resolve(recFile));
   assert.equal(parsedTakeoverOpts.takeoverExpectedDigest, record.recordDigest);
   assert.equal(parsedTakeoverOpts.takeoverExpectedCommit, record.coreCommit);
+});
 
-  // 5) 本机具备无头浏览器且平台匹配基线时，实跑一次完整 CLI --board-out --takeover-record 端到端合并
+test('真实 CLI --board-out --takeover-record 同日合并含硬表面接管面板的看板', async (t) => {
   const { browserOk } = await import(pathToFileURL(path.join(REPO, 'tests', 'ci', 'browser.mjs')).href);
   const { loadPublishedBaselines } = await import(pathToFileURL(path.join(HERE, 'published.mjs')).href);
   const wantEnv = loadPublishedBaselines().works.du.env;
-  if (browserOk && process.platform === wantEnv.platform && process.arch === wantEnv.arch) {
-    const cliOut = path.join(dir, 'cli-real-merge-out');
-    const rCliOk = spawnSync(process.execPath, [
-      rebuildCli, '--frames', '1', '--works', 'du', '--date', '2028-02-01',
-      '--out', cliOut, '--board-out', boardDir,
-      '--takeover-record', recFile,
-      '--takeover-expected-digest', record.recordDigest,
-      '--takeover-expected-commit', record.coreCommit,
-      '--json',
-    ], { cwd: REPO, encoding: 'utf8', timeout: 120_000 });
-    assert.equal(rCliOk.status, 0, `CLI 同日合并含接管面板看板应成功：${rCliOk.stderr}`);
-    const cliParsed = JSON.parse(rCliOk.stdout);
-    assert.equal(cliParsed.ok, true);
-    assert.equal(cliParsed.boardPublish.mode, 'in-place-merge');
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(boardDir, 'board.json'), 'utf8')).hardSurfaceTakeover, expectedSummary);
+  if (!browserOk || process.platform !== wantEnv.platform || process.arch !== wantEnv.arch) {
+    t.skip('当前环境与 Mac 基线平台不一致或无无头浏览器，跳过真机 CLI 接管合并测试');
+    return;
   }
+  const { createHash } = await import('node:crypto');
+  const { evaluateTakeoverGate, toPublicTakeoverSummary } = await import(
+    pathToFileURL(path.join(REPO, 'beiming/bench/takeover.mjs')).href
+  );
+  const dir = makeTempDir(t);
+  const canon = (v) => (Array.isArray(v)
+    ? `[${v.map(canon).join(',')}]`
+    : (v === null || typeof v !== 'object'
+        ? JSON.stringify(v)
+        : `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(',')}}`));
+  const sha = (v) => `sha256:${createHash('sha256').update(canon(v)).digest('hex')}`;
+  const hA = `sha256:${'a'.repeat(64)}`;
+  const hB = `sha256:${'b'.repeat(64)}`;
+  const commit = 'acde123';
+  const prereg = {
+    preregCommit: 'a0fac13', preregCommittedAt: '2024-01-01T01:00:00Z', pairManifestDigest: hB,
+    preregisteredAt: '2024-01-01T09:00:00+08:00', effectiveSampleSize: 30, kCritFailAtOrAbove: 20, negativeCalibrationTotal: 2, dynamicClipsCount: 3,
+  };
+  const chNames = ['color', 'diffuseDirect', 'diffuseIndirect', 'glossyDirect', 'glossyIndirect',
+    'transmissionDirect', 'transmissionIndirect', 'emission', 'environment', 'lightgroup:key', 'lightgroup:fill', 'lightgroup:rim'];
+  const refProfile = () => ({
+    hdrFlipRatio: 1.25, energyRatioMin: 0.95, energyRatioMax: 1.05, lumaP01Diff: 0.01, lumaP50Diff: 0.01, lumaP99Diff: 0.01,
+    channelsChecked: chNames.length, failedChannels: 0, blackChannelMismatches: 0,
+    channels: chNames.map((name) => (name === 'emission'
+      ? { name, refBlack: true, coreBlack: true, energyRatio: null, hdrFlipRatio: null }
+      : (name === 'color'
+          ? { name, refBlack: false, coreBlack: false, energyRatio: 1, floorMean: 0.04, hdrFlipValue: 0.045, hdrFlipRatio: 1.125 }
+          : { name, refBlack: false, coreBlack: false, energyRatio: 1, hdrFlipRatio: 1.2 }))),
+  });
+  const packSpec = { requiredScenes: ['scene-a', 'scene-b'], minFramesPerScene: 2 };
+  const hiddenSpec = { scenes: ['hidden-1', 'hidden-2', 'hidden-3'].map((sceneId) => ({ sceneId, lightgroups: ['key', 'fill', 'rim'] })) };
+  const runBase = {
+    sceneId: 'hard-surface-heavy', frame: 70, width: 1920, height: 1080, spp: 256,
+    platform: 'linux', backend: 'vulkan', device: 'RTX 5090', hash: hA, steadySecPerFrame: 1.2, packSecPerFrame: 2.0, coreCommit: commit,
+  };
+  const record = evaluateTakeoverGate({
+    decidedAt: '2028-02-01T12:00:00Z', coreCommit: commit, blindPrereg: prereg, expectedPreregDigest: sha(prereg),
+    packParitySpec: packSpec, expectedPackParitySpecDigest: sha(packSpec), hiddenSpec, expectedHiddenSpecDigest: sha(hiddenSpec),
+    blind: { ...prereg, preregDigest: sha(prereg), firstViewedAt: '2024-01-02T00:00:00Z', correctCount: 16, negativeCalibrationCaught: 2, dynamicClipsPassed: true },
+    speed: {
+      width: 1920, height: 1080, spp: 256, steadySecPerFrame: 1.2, packSecPerFrame: 2.0, twoRunBitExact: true, run1Hash: hA, run2Hash: hA,
+      run1: { ...runBase, runId: 'r1', statsDigest: hA, startedAt: '2024-01-01T00:00:00Z', finishedAt: '2024-01-01T00:00:10Z' },
+      run2: { ...runBase, runId: 'r2', statsDigest: hB, startedAt: '2024-01-01T00:00:10Z', finishedAt: '2024-01-01T00:00:20Z' },
+    },
+    packParity: {
+      coreCommit: commit,
+      scenes: [
+        { id: 'scene-a', frameCount: 2, mismatchCount: 0, enginePackHash: hA, referencePackHash: hB, maxChannelDiff: 0.0002 },
+        { id: 'scene-b', frameCount: 2, mismatchCount: 0, enginePackHash: `sha256:${'c'.repeat(64)}`, referencePackHash: `sha256:${'d'.repeat(64)}`, maxChannelDiff: 0.0003 },
+      ],
+    },
+    hiddenLevel5: {
+      coreCommit: commit,
+      scenes: ['hidden-1', 'hidden-2', 'hidden-3'].map((sceneId) => ({
+        sceneId, physical: refProfile(), production: refProfile(), renderNegativeCaught: true, lightNegativeCaught: true,
+      })),
+    },
+  });
+  const recFile = path.join(dir, 'takeover.json');
+  fs.writeFileSync(recFile, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
+  const boardDir = path.join(dir, 'board');
+  const rBuild = spawnSync(process.execPath, [
+    path.join(REPO, 'beiming/bench/board.mjs'), 'build', '--as-of', '2028-02-01', '--out-dir', boardDir,
+    '--takeover-record', recFile, '--takeover-expected-digest', record.recordDigest, '--takeover-expected-commit', record.coreCommit,
+  ], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rBuild.status, 0, rBuild.stderr);
+
+  const cliOut = path.join(dir, 'cli-real-merge-out');
+  const rCliOk = spawnSync(process.execPath, [
+    REBUILD_CLI, '--frames', '1', '--works', 'du', '--date', '2028-02-01',
+    '--out', cliOut, '--board-out', boardDir,
+    '--takeover-record', recFile,
+    '--takeover-expected-digest', record.recordDigest,
+    '--takeover-expected-commit', record.coreCommit,
+    '--json',
+  ], { cwd: REPO, encoding: 'utf8', timeout: 120_000 });
+  assert.equal(rCliOk.status, 0, `CLI 同日合并含接管面板看板应成功：${rCliOk.stderr}`);
+  const cliParsed = JSON.parse(rCliOk.stdout);
+  assert.equal(cliParsed.ok, true);
+  assert.equal(cliParsed.boardPublish.mode, 'in-place-merge');
+  const expectedSummary = toPublicTakeoverSummary(record, {
+    asOf: '2028-02-01', expectedDigest: record.recordDigest, expectedCommit: record.coreCommit,
+  });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(boardDir, 'board.json'), 'utf8')).hardSurfaceTakeover, expectedSummary);
 });

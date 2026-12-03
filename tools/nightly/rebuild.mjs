@@ -822,16 +822,18 @@ const NIGHTLY_OUT_PROTECTED_NAMES = [
 ];
 const BOARD_OUT_PROTECTED_NAMES = ['board.json', 'index.html', 'history.json', 'history.json.lock'];
 
-async function publishNightlyToBoardDir(boardOutDir, { date, boardControllability, takeoverVerify = null, takeoverRecordMeta = null }) {
+async function publishNightlyToBoardDir(boardOutDir, { date, boardControllability, takeoverVerify = null, takeoverRecordMeta = null, outDir = null }) {
   const boardMod = await loadRepoModule('beiming', 'bench', 'board.mjs');
   const { withFileLock } = await loadRepoModule('beiming', 'jobs', 'ledger.mjs');
   const { listRegularTargets, publishFilesAtomic } = await loadRepoModule('beiming', 'bench', 'publish.mjs');
+  assertNoTakeoverRecordCollision(outDir, NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
   assertNoTakeoverRecordCollision(boardOutDir, BOARD_OUT_PROTECTED_NAMES, takeoverRecordMeta);
   fs.mkdirSync(boardOutDir, { recursive: true });
   return withFileLock(path.join(boardOutDir, 'history.json'), (locked) => {
     const historyFile = locked();
     const dir = path.dirname(historyFile);
     const allNames = ['board.json', 'index.html', 'history.json'];
+    assertNoTakeoverRecordCollision(outDir, NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
     assertNoTakeoverRecordCollision(dir, BOARD_OUT_PROTECTED_NAMES, takeoverRecordMeta);
     const existing = listRegularTargets(dir, allNames, () => {
       throw new TypeError('看板输出目标必须是普通文件');
@@ -949,8 +951,10 @@ export async function runNightlyRebuild(options = {}) {
     ? sanitizePublicPath(path.join(outDir, 'report.json'), REPO)
     : 'out/nightly-rebuild/report.json';
 
+  const takeoverRecordMeta = options.takeoverRecordMeta ?? null;
   const writeOut = (report) => {
     if (!outDir) return [];
+    assertNoTakeoverRecordCollision(outDir, NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
     fs.mkdirSync(outDir, { recursive: true });
     const safeReport = redactObjectLocalPaths(report);
     const files = [];
@@ -1024,7 +1028,16 @@ export async function runNightlyRebuild(options = {}) {
     delete report.hint;
     delete report.probeOk;
     const redacted = redactObjectLocalPaths(report);
-    if (exitCode !== 2) redacted.outputs = writeOut(redacted);
+    if (exitCode !== 2) {
+      try {
+        redacted.outputs = writeOut(redacted);
+      } catch (e) {
+        if (e?.exitCode === 2) {
+          return failReport(2, e.code ?? 'usage.invalid-takeover-record', e.message);
+        }
+        throw e;
+      }
+    }
     return redacted;
   };
 
@@ -1039,7 +1052,6 @@ export async function runNightlyRebuild(options = {}) {
   } else if (options.takeoverExpectedDigest !== undefined || options.takeoverExpectedCommit !== undefined || options.takeoverAllowUntrustedOffline) {
     return failReport(2, 'usage.invalid-takeover-record', '--takeover-expected-digest / --takeover-expected-commit / --takeover-allow-untrusted-offline 必须配合 --takeover-record 使用');
   }
-  const takeoverRecordMeta = options.takeoverRecordMeta ?? null;
   if (takeoverRecordMeta) {
     try {
       assertNoTakeoverRecordCollision(outDir, NIGHTLY_OUT_PROTECTED_NAMES, takeoverRecordMeta);
@@ -1592,6 +1604,7 @@ export async function runNightlyRebuild(options = {}) {
           boardControllability,
           takeoverVerify,
           takeoverRecordMeta,
+          outDir,
         });
       } catch (e) {
         if (e?.exitCode === 2) {
@@ -1695,11 +1708,20 @@ export async function runNightlyRebuild(options = {}) {
     };
 
     const redactedReport = redactObjectLocalPaths(report);
-    const outputs = writeOut(redactedReport);
-    if (outDir) {
-      const jsonlFile = path.join(outDir, 'controllability.jsonl');
-      await appendControllabilityRow(jsonlFile, controllabilityRow);
-      outputs.push(jsonlFile);
+    let outputs;
+    try {
+      outputs = writeOut(redactedReport);
+      if (outDir) {
+        assertNoTakeoverRecordCollision(outDir, ['controllability.jsonl', 'controllability.jsonl.lock'], takeoverRecordMeta);
+        const jsonlFile = path.join(outDir, 'controllability.jsonl');
+        await appendControllabilityRow(jsonlFile, controllabilityRow);
+        outputs.push(jsonlFile);
+      }
+    } catch (e) {
+      if (e?.exitCode === 2) {
+        return failReport(2, e.code ?? 'usage.invalid-takeover-record', e.message);
+      }
+      throw e;
     }
     redactedReport.outputs = outputs;
     return redactedReport;
