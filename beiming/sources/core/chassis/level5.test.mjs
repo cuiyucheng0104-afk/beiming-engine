@@ -70,6 +70,17 @@ test('亮度分位：核心整幅亮 2% 过，亮 4% 不过', () => {
   assert.ok(bad.every((q) => !q.pass && Math.abs(q.rel - 0.04) < 1e-5));
 });
 
+test('亮度分位：世界对相机不可见、背景全黑时参考的低分位是 0，核心也是 0 才过', () => {
+  const n = 1000, ref = new Float32Array(3 * n);
+  for (let i = 0; i < 3 * n; i++) ref[i] = Math.floor(i / 3) % 10 < 2 ? 0 : 0.01 + (i % 97) / 50;
+  const same = lumaPercentiles(ref.slice(), ref);
+  assert.equal(same[0].ref, 0);
+  assert.ok(same.every((q) => q.pass) && same[0].rel === 0, JSON.stringify(same));
+  const lifted = lumaPercentiles(ref.map((x) => x + 1e-3), ref);
+  assert.ok(!lifted[0].pass && lifted[0].rel === null, JSON.stringify(lifted[0]));
+  assert.ok(lifted.slice(1).every((q) => q.pass));
+});
+
 test('逐层判法：能量比出界不过；参考包全黑时核心也要全黑', () => {
   const w = 16, h = 16, n = 3 * w * h;
   const noise = (seed, s = 1) => { let x = seed * 9973 + 1; return Float32Array.from({ length: n }, () => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return s * (0.2 + 0.1 * ((x >>> 0) / 4294967296)); }); };

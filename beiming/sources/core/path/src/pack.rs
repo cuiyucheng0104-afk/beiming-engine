@@ -3473,6 +3473,119 @@ mod tests {
         assert!(plain == render(&poisoned), "紧凑的内核读了省掉的格子");
     }
 
+    /// 按功率挑灯的测试场景：一块 4 × 2.4 米、朝 +z 的漫反射板（两个实例拼成），上方 0.5 米处 12 盏 0.6 米见方、朝下的矩形面光，
+    /// 功率从 1 瓦到 100 瓦按对数等分、强弱交错摆；相机在 3 米外正对着板。`glass`：多一个用不到的透射材质（内核换成 n2_closures
+    /// 那一套函数）；`fog`：世界加均质散射体积（体积的直接光与 bm_rect_hits_range_vol）
+    fn lamp_pick_pack(glass: bool, fog: bool) -> Pack {
+        const N: usize = 12;
+        let lights: Vec<Value> = (0..N).map(|k| json!({ "name": format!("l{k}"), "type": "area-rect", "size": [0.6, 0.6], "watts": 1, "color": [1, 1, 1], "visibleToCamera": false })).collect();
+        let mut materials = vec![json!({ "name": "board", "closure": "surface", "params": { "baseColor": [0.5, 0.5, 0.5], "metallic": 0, "roughness": 1 } })];
+        if glass {
+            materials.push(json!({ "name": "glass", "closure": "surface", "params": { "baseColor": [1, 1, 1], "metallic": 0, "roughness": 0, "transmissionWeight": 1 } }));
+        }
+        let mut world = json!({ "color": [0, 0, 0], "visibleToCamera": true });
+        if fog {
+            world["volume"] = json!({ "homogeneous": true, "kind": "scatter", "color": [0.8, 0.8, 0.8], "density": 0.2 });
+        }
+        let mut p = parse_manifest(&json!({
+            "format": "scene-pack/0.1", "id": "pack:lamp-pick@1", "units": { "meter": 1, "up": "Y", "hand": "right" },
+            "geometry": { "file": "g.glb", "meshes": [{ "name": "board", "tris": 2, "attrs": ["position", "cornerNormal"] }] },
+            "instances": { "file": "i.u32", "shape": [2, 4], "names": ["kit.a", "kit.b"], "class": ["part", "part"] },
+            "materials": materials, "lights": lights, "world": world,
+            "camera": { "type": "persp", "near": 0.1, "far": 100, "sensorHeight": 0.024 },
+            "frames": { "count": 1,
+                "instances": { "file": "f/i.f32", "shape": [1, 2, 16], "fields": ["mat16"] },
+                "camera": { "file": "f/c.f32", "shape": [1, 17], "fields": ["mat16", "fovY"] },
+                "lights": { "file": "f/l.f32", "shape": [1, N, 17], "fields": ["mat16", "watts"] } },
+            "source": { "exporter": "unit@1", "blender": "5.2.3", "sha256": "0".repeat(64) }
+        })).unwrap();
+        let positions = vec![-1.0f32, -1.2, 0.0, 1.0, -1.2, 0.0, 1.0, 1.2, 0.0, -1.0, 1.2, 0.0];
+        p.geometry = vec![world::Geometry { positions: positions.into(), normals: [0.0f32, 0.0, 1.0].repeat(4), uvs: vec![], indices: vec![0u32, 1, 2, 0, 2, 3].into(), groups: vec![], colors: vec![] }];
+        p.rows = vec![[0, 0, 1, 0], [0, 0, 2, 0]];
+        p.frames_instances.data = [-1.0f32, 1.0].iter().flat_map(|&x| Mat4::from_translation(Vec3::new(x, 0.0, 0.0)).to_cols_array()).collect();
+        let mut cam = Mat4::from_translation(Vec3::new(0.0, 0.0, 3.0)).to_cols_array().to_vec();
+        cam.push(0.8);
+        p.frames_camera.data = cam;
+        let rank = [0, 7, 3, 10, 5, 1, 8, 11, 2, 9, 4, 6];
+        p.frames_lights.data = (0..N).flat_map(|k| {
+            let mut r = Mat4::from_translation(Vec3::new(-1.5 + (k % 4) as f32, -0.8 + 0.8 * (k / 4) as f32, 0.5)).to_cols_array().to_vec();
+            r.push(100f32.powf(rank[k] as f32 / 11.0));
+            r
+        }).collect();
+        p
+    }
+
+    /// 12 盏本地灯（多于 RIS_EXACT：每个着色点挑一盏）功率差 100 倍时，按功率挑（灯表 x.w 是累积分布）与均匀挑（同一份灯表把 x.w
+    /// 清成 0）收敛到同一个均值：两张图逐像素之差的均值在 4 个标准误以内，分成 8 块每块在 5 个标准误以内；按功率挑同一个种子两遍
+    /// 逐位相同。普通、n2_closures、均质体积三套内核各跑一遍。把挑中概率从多重重要性采样的权重里拿掉，光源一侧（direct_light 与
+    /// 体积的直接光）或材质一侧（bm_rect_hits 那三个）只拿一侧，两侧权重之和就不再是 1：普通内核上均值偏出 8 个标准误以上，这条
+    /// 测试拦得住（实测偏约 36%）。夹取全关（夹取之后的期望随两侧权重变）。要显卡，没有就跳过
+    #[test]
+    fn power_picked_lamps_converge_to_the_uniform_mean() {
+        const SIZE: (u32, u32) = (64, 32);
+        const SPP: u32 = 256;
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let template = crate::gpu::kernel_template();
+        let nee = [("select(ls.pdf, ls.pdf * pick_p, k == lamp_end)", "ls.pdf"), ("power_heuristic(ls.pdf * pick_p, phase_pdf_mis)", "power_heuristic(ls.pdf, phase_pdf_mis)")];
+        let fwd = ("if (pick_on) { e.pdf *= lamp_pick_share(i); }", "");
+        assert_eq!((template.matches(nee[0].0).count(), template.matches(nee[1].0).count(), template.matches(fwd.0).count()), (2, 1, 3), "挑中概率进权重的写法改了，这条测试跟着改");
+        let mutant = |src: String| crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()).unwrap().with_template(src);
+        let no_nee = mutant(nee.iter().fold(template.clone(), |s, (a, b)| s.replace(a, b)));
+        let no_fwd = mutant(template.replace(fwd.0, fwd.1));
+        // 每个像素三个通道的平均
+        let render = |g: &crate::gpu::Gpu, p: &Pack, uniform: bool, seed: u64| -> Vec<f64> {
+            let mut sc = build(p, 0, SIZE, None, &presets(), None).unwrap().scene;
+            let prep = crate::prepare_with_seed(g.hwrt, &mut sc, &mut vec![], Some(seed));
+            assert!(sc.lights.iter().any(|l| l.x[3] > 0.0), "功率不全相同，灯表要写累积分布");
+            if uniform {
+                sc.lights.iter_mut().for_each(|l| l.x[3] = 0.0);
+            }
+            let mut params = prep.params;
+            params.misc[0] = f32::MAX;
+            params.integrator.sample_clamp_direct = 0.0;
+            params.integrator.sample_clamp_indirect = 0.0;
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, params, SPP, false, &mut vec![]).unwrap();
+            f.color.iter().map(|c| (c[0] as f64 + c[1] as f64 + c[2] as f64) / 3.0).collect()
+        };
+        // 两张图逐像素之差的均值与它的标准误（各像素的随机数互不相关，两张图的种子不同）
+        let diff = |a: &[f64], b: &[f64]| {
+            let d: Vec<f64> = a.iter().zip(b).map(|(x, y)| x - y).collect();
+            let n = d.len() as f64;
+            let m = d.iter().sum::<f64>() / n;
+            (m, (d.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (n - 1.0) / n).sqrt())
+        };
+        for (glass, fog, switch) in [(false, false, 0), (true, false, crate::gpu::F_TRANSMISSION), (false, true, crate::gpu::F_VOL_HOMO)] {
+            let p = lamp_pick_pack(glass, fog);
+            let features = crate::gpu::Kernel::new(&build(&p, 0, SIZE, None, &presets(), None).unwrap().scene, [0; crate::GROUPS]).features;
+            assert!(features & crate::gpu::F_MANY_LOCAL != 0 && features & switch == switch, "内核特性 {features:#x}");
+            let uniform = render(&g, &p, true, 1);
+            let mean = uniform.iter().sum::<f64>() / uniform.len() as f64;
+            let power = render(&g, &p, false, 2);
+            assert!(power == render(&g, &p, false, 2), "按功率挑灯同一个种子两遍不同");
+            let (d, se) = diff(&power, &uniform);
+            eprintln!("glass {glass} fog {fog}：均匀挑的均值 {mean:.5}，按功率挑减均匀挑 {d:.6}（标准误 {se:.6}）");
+            assert!(se < 0.01 * mean, "标准误 {se} 对均值 {mean} 太大，判不出几个百分点的偏差");
+            assert!(d.abs() < 4.0 * se, "按功率挑与均匀挑的均值差 {d}，超过 4 个标准误（{se}）");
+            // 分块再比一遍（4 × 2 块，每块底下主要是一两盏灯）：挑灯的概率与补偿对不上时，光会在灯与灯之间挪，整幅的和不一定变
+            for (bx, by) in (0..8).map(|k| (k % 4, k / 4)) {
+                let block = |img: &[f64]| (0..16 * 16).map(|k| img[(by * 16 + k / 16) * SIZE.0 as usize + bx * 16 + k % 16]).collect::<Vec<f64>>();
+                let (db, sb) = diff(&block(&power), &block(&uniform));
+                assert!(db.abs() < 5.0 * sb, "第 ({bx}, {by}) 块按功率挑与均匀挑的均值差 {db}，超过 5 个标准误（{sb}）");
+            }
+            if switch != 0 {
+                continue;
+            }
+            for (side, bad) in [("光源一侧", &no_nee), ("材质一侧", &no_fwd)] {
+                let (d, se) = diff(&render(bad, &p, false, 2), &uniform);
+                eprintln!("  {side}的权重不乘挑中概率：差 {d:.6}（标准误 {se:.6}）");
+                assert!(d.abs() > 8.0 * se, "{side}的权重不乘挑中概率，均值只偏了 {d}（标准误 {se}）：这条测试拦不住");
+            }
+        }
+    }
+
     /// 软件求交（THREERT_HWRT=0）的设备不开光追特性，上传与出图不能用只有开了它才许的缓冲用途（如 BLAS_INPUT）。开设备之前就要
     /// 设好环境变量，所以在子进程里只跑这一条（要显卡，没有就跳过）
     #[test]

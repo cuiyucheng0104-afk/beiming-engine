@@ -137,7 +137,7 @@ const F_VCOLOR: u32 = 4194304u; // vertex colours (`vcolor`)
 const F_GRID: u32 = 33554432u; // density grids (`vgrid`)
 const F_LISTS: u32 = 134217728u; // light tiles (`lt_list_start`): a scene whose shadow-casting local lights are resampled
 const F_PATTERN: u32 = 536870912u; // 北冥：有材质带图案节点（Material.pattern_count 不为 0）：材质求值走图案节点的解释器（shader_eval_pattern）
-const F_MANY_LOCAL: u32 = 67108864u; // 北冥：本地灯多于 RIS_EXACT 盏：direct_light 均匀抽一盏本地灯
+const F_MANY_LOCAL: u32 = 67108864u; // 北冥：本地灯多于 RIS_EXACT 盏：direct_light 挑一盏本地灯（功率不全相同时按功率，见 lamp_pick_on）
 const F_RECT_CAMERA: u32 = 1073741824u; // 北冥：有对相机可见的矩形纯光（灯记录不带 SHADER_EXCLUDE_CAMERA）：相机射线逐盏看本地灯（bm_rect_camera）
 const F_ANISOTROPIC: u32 = 2147483648u; // 北冥：有材质可能各向异性（flags 带 MATERIAL_FLAG_ANISOTROPIC）：材质求值读各向异性与切线，闭包走各向异性的 GGX
 const F_SPECULAR_TINT: u32 = 268435456u; // 北冥：有材质的边缘色（Material.specular_tint）不是白：材质求值从材质记录读它
@@ -313,7 +313,8 @@ const MATERIAL_CLASS_CLOSURE_GRAPH: u32 = 8u;            // 北冥：多闭包�
 const VOLUME_NONE: u32 = 0xffffffffu;                    // 无均质体积槽位
 const VOLUME_STACK_SIZE: u32 = 8u;                       // 体积堆栈深度（含末尾哨兵槽）
 const VOLUME_BOUNDS_MAX: u32 = 1024u;                    // 纯体积边界穿透次数硬上限（防异常几何死循环）
-// See scene::GpuLight (x = volumetric scattering scale, specular scale, rect barn-door cosine, -).
+// See scene::GpuLight (x = volumetric scattering scale, specular scale, rect barn-door cosine, 北冥：本地灯按功率挑的累积分布
+// （lib.rs `lamp_pick_cdf`，light.wgsl `lamp_pick_on`）).
 // 北冥：cy 是照 Cycles 的 KernelLight 加的一格（src/scene.rs GpuLight 的 cy）：eval_fac 与 one_minus_cosangle 的位、灯光链接的
 // 成员掩码、灯组槽位与 SHADER_USE_MIS。存成整数：浮点格里放小整数的位会被驱动冲成 0
 struct Light { pos: vec4<f32>, dir: vec4<f32>, color: vec4<f32>, ext: vec4<f32>, x: vec4<f32>, cy: vec4<u32> };
