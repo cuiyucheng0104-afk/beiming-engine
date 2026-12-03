@@ -2,6 +2,7 @@
 // 严禁在公开报告字段、阶段摘要、错误信息或看板输入中泄露本机绝对路径、用户名或裸 SHA-256 哈希；
 // 5 个串行阶段的阻断属性由代码内固定定义，严禁外部 JSON 覆写或重复阶段 ID 覆盖失败态。
 import path from 'node:path';
+import { isDeepStrictEqual, types } from 'node:util';
 
 export const SERIAL_PIPELINE_STAGES = Object.freeze([
   Object.freeze({ id: 'integration-tests', label: '全量集成测试', order: 1, blocking: true, defaultCommand: 'node tools/run-tests.mjs --json' }),
@@ -50,21 +51,33 @@ export function redactLocalPaths(value) {
   return value.replace(LOCAL_PATH_RE, '<路径已隐去>');
 }
 
+// 治理说明里的空格、标点和换行都可能属于路径，命中后整段隐去（同时识别反斜杠与正斜杠 UNC，保留 https:// 与斜杠分数）。
+const GOVERNANCE_PATH_RE = /^\s*[\\/]|file:\/\/|~[\\/]|\\\\|(?<![a-z\d+.-]:)\/\/(?=[^\s/])|(?<![a-z\d])[a-z]:[\\/]|(?<![a-z\d_./-])\/(?=[^\s/])/iu;
+export function redactGovernanceText(value) {
+  const withoutFractions = value.replace(/(\d)[ \t]+\/(?=\d+(?:\s|[.,;!?，。；、）)]|$))/gu, '$1 ');
+  return GOVERNANCE_PATH_RE.test(withoutFractions) ? '<路径已隐去>' : value;
+}
+
 /** 在 JSON 输出边界递归脱敏报告对象中的全部字符串（避免浏览器错误、作品明细或阶段摘要带出任意本机绝对路径）。 */
-export function redactObjectLocalPaths(value, memo = new WeakMap()) {
-  if (typeof value === 'string') return redactLocalPaths(value);
+export function redactObjectLocalPaths(value, memo, redact = redactLocalPaths) {
+  if (typeof value === 'string') return redact(value);
   if (value === null || typeof value !== 'object') return value;
+  const root = !memo;
+  if (root) {
+    if (Object.hasOwn(value, 'governance') || Object.hasOwn(value, 'boardControllability')) resolveReportGovernance(value);
+    memo = new WeakMap();
+  }
   if (memo.has(value)) return memo.get(value);
   if (Array.isArray(value)) {
     const arr = [];
     memo.set(value, arr);
-    for (const item of value) arr.push(redactObjectLocalPaths(item, memo));
+    for (const item of value) arr.push(redactObjectLocalPaths(item, memo, redact));
     return arr;
   }
   const out = {};
   memo.set(value, out);
   for (const [k, v] of Object.entries(value)) {
-    out[k] = redactObjectLocalPaths(v, memo);
+    out[k] = root && k === 'governance' ? redactObjectLocalPaths(v, new WeakMap(), redactGovernanceText) : redactObjectLocalPaths(v, memo, redact);
   }
   return out;
 }
@@ -96,7 +109,7 @@ export function sanitizePublicPath(filePath, repoRoot) {
 export function normalizeExternalStageResults(raw) {
   if (raw === undefined || raw === null) return new Map();
   const map = new Map();
-  let entries = [];
+  let entries;
   if (Array.isArray(raw)) {
     entries = raw;
   } else if (isPlainObj(raw) && Array.isArray(raw.stages)) {
@@ -313,20 +326,179 @@ export function collectBlockingAlerts({ pipeline, probe, published, budget, topE
   return alerts;
 }
 
+// 只投影公开的标量。契约说明、交接步骤与原始提交不会进入可控栏。
+const panelFields = {
+  breakingChanges: ['count', 'threshold', 'limitExceeded'],
+  alignmentCommits: ['alignmentCount', 'totalCount', 'ratio', 'threshold', 'fanoutPaused'],
+  usageBudget: ['dayType', 'totalPlanned', 'totalActual', 'knownSpent', 'remainingRatio', 'autoMetered', 'reserveWarning', 'overBudget'],
+  capability: ['windowDays', 'observedDays', 'deltaPassed', 'newPassingCount', 'status', 'stalledWeek', 'stopNonCapabilityItems'],
+  boardRejectionCorrelation: ['sampleCount', 'pearsonR', 'status'],
+};
+
+function ownField(raw, key, optional = false) {
+  if (types.isProxy(raw)) throw new TypeError('治理摘要需要普通对象');
+  if (optional && raw != null && !Object.hasOwn(raw, key)) return undefined;
+  if (!raw || typeof raw !== 'object' || ![null, Object.prototype].includes(Object.getPrototypeOf(raw))) {
+    throw new TypeError('治理摘要需要普通对象');
+  }
+  const slot = Object.getOwnPropertyDescriptor(raw, key);
+  if (!slot?.enumerable || !Object.hasOwn(slot, 'value')) throw new TypeError(`治理摘要缺少数据字段 ${key}`);
+  return slot.value;
+}
+
+export function requireValue(ok, message) {
+  if (!ok) throw new TypeError(message);
+}
+
+// 仅读取自有数据属性。数组必须稠密，拒绝代理、访问器与可改写原型的键。
+export function governanceFields(raw, allowed, array = false) {
+  requireValue(raw !== null && typeof raw === 'object' && !types.isProxy(raw), '需要普通数据');
+  const proto = Object.getPrototypeOf(raw);
+  requireValue(Array.isArray(raw) === array && (array ? proto === Array.prototype : proto === null || proto === Object.prototype), '数据原型无效');
+  const copy = array ? [] : Object.create(null);
+  for (const key of Reflect.ownKeys(raw)) {
+    if (array && key === 'length') continue;
+    requireValue(typeof key === 'string' && !['__proto__', 'constructor', 'prototype'].includes(key), '数据键无效');
+    requireValue(array ? String(copy.length) === key : !allowed || allowed.includes(key), '未定义的字段或数组空洞');
+    const slot = Object.getOwnPropertyDescriptor(raw, key);
+    requireValue(slot.enumerable && Object.hasOwn(slot, 'value'), '只接受可枚举的数据属性');
+    Object.defineProperty(copy, key, { __proto__: null, value: slot.value, enumerable: true });
+  }
+  if (array) requireValue(copy.length === raw.length, '数组有空洞');
+  return copy;
+}
+
+const plan = (impl, verify, integrate, buffer) => Object.freeze({ impl, verify, integrate, buffer });
+export const DAY_TYPE_PLANS = Object.freeze({
+  'contract-day': plan(360, 480, 300, 60),
+  'sprint-day': plan(720, 300, 120, 60),
+  'regular-a': plan(600, 420, 120, 60),
+  'exam-day': plan(300, 720, 120, 60),
+  'regular-b': plan(564, 480, 96, 60),
+  'regular-c': plan(540, 504, 96, 60),
+  'closeout-day': plan(240, 720, 180, 60),
+  'core-sprint': Object.freeze({ coreTrack: 1500 }),
+});
+
+export function budgetTokens(value) {
+  if (typeof value !== 'number' || value < 0) throw new TypeError('实耗必须为非负数');
+  const tokens = Number(value.toFixed(4).replace('.', ''));
+  if (!Number.isSafeInteger(tokens) || tokens / 10_000 !== value) throw new TypeError('预算金额必须能精确表示为整数 token');
+  return tokens;
+}
+
+export function budgetTotals(totalPlanned, spentTokens, complete) {
+  const knownSpent = spentTokens / 10_000;
+  if (budgetTokens(knownSpent) !== spentTokens) throw new TypeError('实耗合计超出精确范围');
+  const plannedTokens = budgetTokens(totalPlanned);
+  const remaining = plannedTokens - spentTokens;
+  return { knownSpent, totalActual: complete ? knownSpent : null, remainingRatio: complete ? remaining / plannedTokens : null,
+    reserveWarning: remaining < 0 || remaining * 100 < plannedTokens * 15, overBudget: spentTokens > plannedTokens };
+}
+
+function projectGovernance(raw, snapshot = false) {
+  const panel = Object.fromEntries(Object.entries(panelFields).map(([section, keys]) => {
+    const source = ownField(raw, section);
+    if (section === 'usageBudget' && source === null) return [section, null];
+    const data = Object.create(null);
+    for (const key of keys) {
+      const optional = key === 'knownSpent' || key === 'newPassingCount' || (section === 'capability' && key === 'status');
+      const value = ownField(source, key, optional);
+      if (optional && !Object.hasOwn(source, key)) continue;
+      let valid;
+      if (key === 'dayType') valid = typeof value === 'string' && Object.hasOwn(DAY_TYPE_PLANS, value);
+      else if (key === 'status') valid = section === 'capability' ? value === 'inconclusive' : ['computed', 'insufficient-data'].includes(value);
+      else if (['limitExceeded', 'fanoutPaused', 'autoMetered', 'reserveWarning', 'overBudget', 'stalledWeek', 'stopNonCapabilityItems'].includes(key)) valid = typeof value === 'boolean';
+      else valid = Number.isFinite(value) || (value === null && ['totalActual', 'remainingRatio', 'pearsonR'].includes(key));
+      if (!valid) throw new TypeError(`治理摘要字段 ${key} 无效`);
+      data[key] = value;
+    }
+    if (!snapshot && Reflect.ownKeys(source).some(key => !keys.includes(key))) throw new TypeError('看板治理摘要含有未知字段');
+    return [section, { ...data }];
+  }));
+  if (!snapshot && Reflect.ownKeys(raw).some(key => !Object.hasOwn(panelFields, key))) throw new TypeError('看板治理摘要含有未知分区');
+  const { breakingChanges: b, alignmentCommits: a, usageBudget: u, capability: c, boardRejectionCorrelation: r } = panel;
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  if (!count(b.count) || !count(b.threshold) || b.limitExceeded !== (b.count > b.threshold)) throw new TypeError('治理摘要的变更次数或超限状态不一致');
+  const changes = ownField(raw, 'breakingChanges');
+  if (snapshot) {
+    const entries = governanceFields(ownField(changes, 'entries'), null, true);
+    const ids = new Set();
+    const breaking = entries.filter(entry => {
+      const { id, kind } = governanceFields(entry);
+      requireValue(typeof id === 'string' && id.trim().length > 0 && !ids.has(id), '契约变更 id 缺失或重复');
+      ids.add(id);
+      requireValue(kind === 'breaking' || kind === 'optional', '契约变更 kind 无效');
+      return kind === 'breaking';
+    }).length;
+    requireValue(b.count === breaking, '治理摘要的变更次数与明细不一致');
+  }
+  if (!count(a.alignmentCount) || !count(a.totalCount) || a.alignmentCount > a.totalCount || a.threshold < 0 || a.threshold > 1
+    || a.ratio !== (a.totalCount ? a.alignmentCount / a.totalCount : 0) || a.fanoutPaused !== (a.ratio > a.threshold)) {
+    throw new TypeError('治理摘要的对齐提交占比或暂停状态不一致');
+  }
+  if (u) {
+    const plan = DAY_TYPE_PLANS[u.dayType];
+    if (u.totalPlanned !== Object.values(plan).reduce((sum, n) => sum + n, 0)) throw new TypeError('治理摘要的计划预算不一致');
+    let complete = u.totalActual !== null;
+    let spent = budgetTokens(u.knownSpent ?? u.totalActual ?? 0);
+    const budget = ownField(raw, 'usageBudget');
+    if (snapshot) {
+      const columns = governanceFields(ownField(budget, 'columns'), Object.keys(plan));
+      complete = true;
+      spent = 0;
+      for (const [key, planned] of Object.entries(plan)) {
+        const column = governanceFields(columns[key], ['planned', 'actual', 'delta']);
+        const tokens = column.actual === null ? null : budgetTokens(column.actual);
+        requireValue(column.planned === planned && column.delta === (tokens === null ? null : (tokens - planned * 10_000) / 10_000),
+          '治理摘要的分栏计划或差额与实耗不一致');
+        if (tokens === null) complete = false;
+        else spent += tokens;
+      }
+    }
+    const expected = budgetTotals(u.totalPlanned, spent, complete);
+    u.knownSpent ??= expected.knownSpent;
+    if ((!complete && u.autoMetered) || Object.entries(expected).some(([key, value]) => u[key] !== value)) {
+      throw new TypeError('治理摘要的日预算余量或告警不一致');
+    }
+  }
+  const newPassingCount = c.newPassingCount ?? 0;
+  const inconclusive = c.status === 'inconclusive';
+  const stalled = !inconclusive && c.observedDays === c.windowDays && c.deltaPassed === 0 && newPassingCount === 0;
+  if (!count(c.windowDays) || !c.windowDays || !count(c.observedDays) || c.observedDays > c.windowDays
+    || !count(c.deltaPassed) || !count(newPassingCount) || (c.observedDays < 2 && (c.deltaPassed || newPassingCount))
+    || (inconclusive && (c.observedDays < 2 || c.deltaPassed || newPassingCount))
+    || c.stalledWeek !== stalled || c.stopNonCapabilityItems !== stalled) throw new TypeError('治理摘要的能力窗口或停滞状态不一致');
+  if (!count(r.sampleCount) || (r.pearsonR === null ? r.status !== 'insufficient-data'
+    : r.status !== 'computed' || r.sampleCount < 3 || Math.abs(r.pearsonR) > 1 || Number(r.pearsonR.toFixed(6)) !== r.pearsonR)) {
+    throw new TypeError('治理摘要的相关系数或样本状态不一致');
+  }
+  return panel;
+}
+
+export function toBoardGovernanceInput(snapshot) {
+  if (ownField(snapshot, 'format') !== 'nightly-governance/0.1') throw new TypeError('治理快照版本无效');
+  return projectGovernance(snapshot, true);
+}
+
+function resolveReportGovernance(report) {
+  const raw = ownField(report, 'governance', true);
+  const board = ownField(report, 'boardControllability', true);
+  const attached = board == null ? undefined : ownField(board, 'governance', true);
+  const summary = raw === undefined ? undefined : toBoardGovernanceInput(raw);
+  if (attached === undefined) return summary;
+  const panel = projectGovernance(attached);
+  if (summary && !isDeepStrictEqual(summary, panel)) throw new TypeError('夜间报告与看板的治理摘要不一致');
+  return panel;
+}
+
 /**
  * 组装可供 beiming/bench/board.mjs 直接消费的看板可控栏数据（--extra 或 --nightly-report）。
  * 100% 公开安全（无本机绝对路径、无裸哈希），并严格保持与 buildBoard 的 rebuild / nightlyRebuild 口径一致。
  */
-export function buildBoardControllabilityPayload({
-  ok,
-  date,
-  recordedAt,
-  reportPath,
-  probe = null,
-  published = null,
-  budget = null,
-  wallMs = 0,
-} = {}) {
+export function buildBoardControllabilityPayload(options = {}) {
+  const panel = resolveReportGovernance(options);
+  const { ok, date, recordedAt, reportPath, probe = null, published = null, budget = null, wallMs = 0 } = options;
   const safeWallMs = typeof wallMs === 'number' && Number.isFinite(wallMs) && wallMs >= 0 ? Math.round(wallMs) : 0;
   const maxWallSec = budget?.maxWallSec ?? 7200;
   const utilizationRatio = round(safeWallMs / (maxWallSec * 1000), 6);
@@ -374,6 +546,7 @@ export function buildBoardControllabilityPayload({
   }
 
   return {
+    ...(panel === undefined ? {} : { governance: panel }),
     ...(Object.keys(rebuild).length > 0 ? { rebuild } : {}),
     nightlyRebuild: {
       ok: Boolean(ok),
@@ -412,6 +585,7 @@ const statusBadge = (status) => ({
 
 /** 渲染每日夜间重建 Markdown 摘要报告（全量本机路径脱敏 + 阻断告警置顶 + 串行阶段清单 + 预算轮跑策略 + 作品明细 + 看板可控栏字段）。 */
 export function renderNightlyMarkdownReport(report) {
+  const governance = resolveReportGovernance(report);
   const lines = [];
   const overallLabel = report.ok ? '通过（GREEN）' : `红灯阻断（RED，exit ${report.exitCode}）`;
 
@@ -507,5 +681,14 @@ export function renderNightlyMarkdownReport(report) {
   }
   lines.push('');
 
+  if (governance) {
+    const { breakingChanges: b, alignmentCommits: a, usageBudget: u, capability: c, boardRejectionCorrelation: r } = governance;
+    lines.push('## 治理与风控摘要', '',
+      `- 契约破坏性变更 ${b.count} 次，上限 ${b.threshold} 次${b.limitExceeded ? '，已超限' : ''}。`,
+      `- 对齐提交 ${a.alignmentCount}/${a.totalCount}（${fmtPct(a.ratio)}）${a.fanoutPaused ? '，暂停扇出' : ''}。`,
+      `- 日预算（万 token）计划 ${u?.totalPlanned ?? '未测量'}，实耗 ${u?.totalActual ?? '未测量'}${u?.totalActual === null && u.knownSpent > 0 ? `（已知至少 ${u.knownSpent}）` : ''}，余量 ${fmtPct(u?.remainingRatio)}${u?.overBudget ? '，已超预算' : ''}${u?.reserveWarning ? '，停止派发新任务' : ''}。`,
+      `- 连续观测 ${c.observedDays}/${c.windowDays} 天，通过题进展 ${Math.max(c.deltaPassed, c.newPassingCount ?? 0)} 题${c.newPassingCount ? `，窗首未通过的题中有 ${c.newPassingCount} 题通过` : ''}${c.status === 'inconclusive' ? '，题号记录不全，停滞未判定' : c.stalledWeek ? '，能力停滞，停止非能力事项' : ''}。`,
+      `- 看板与打回率相关系数 ${r.pearsonR ?? '未测量'}（${r.sampleCount} 个样本）。`, '');
+  }
   return `${lines.join('\n')}`;
 }

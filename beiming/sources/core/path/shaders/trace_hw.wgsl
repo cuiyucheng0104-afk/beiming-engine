@@ -194,7 +194,7 @@
 // triangles carry no flags).
 // 北冥：直接读材质记录（Material）的已知例外，上游留下的；清单在 closure.wgsl「读 legacy 的例外清单」。
 @if(hwrt) fn cutout(ti: u32) -> bool {
-    return material_at(bitcast<u32>(attrs[ti].uv.w)).uv2.w > 0.0;
+    return material_at(bitcast<u32>(tri_attr(ti).uv.w)).uv2.w > 0.0;
 }
 
 // The model-instance record a hit's custom data names (F_INST), or NO_INST for a traversal group.

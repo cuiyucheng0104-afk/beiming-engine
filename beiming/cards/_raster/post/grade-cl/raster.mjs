@@ -93,7 +93,6 @@ export function create({ THREE }, params = {}) {
     });
     for (const key of Object.keys(bounds)) uniforms[key].value = p[key];
     for (const key of ['shadowTint','highlightTint','shaftColor']) uniforms[key].value.fromArray(p[key]);
-    uniforms.time.value = p.time - Math.floor(p.time);
     uniforms.grain.value = p.ditherMode === 'none' ? 0 : p.grain;
     uniforms.triangular.value = p.ditherMode === 'triangular';
   }
@@ -121,8 +120,9 @@ export function create({ THREE }, params = {}) {
     rgb = T.mix(T.vec3(luma),rgb,u.saturation).add(T.mix(u.shadowTint,u.highlightTint,luma));
     rgb = T.mix(rgb,rgb.mul(rgb).mul(T.vec3(3).sub(rgb.mul(2))),u.contrast).max(0).pow(T.float(1).div(u.gamma));
     const frag = T.vec2(T.screenCoordinate.x,T.screenSize.y.sub(T.screenCoordinate.y));
-    const hash = frag.add(u.time.mul(91.7)).dot(T.vec2(12.9898,78.233)).sin().mul(43758.5453).fract().sub(0.5);
-    const noise = offset => frag.add(offset).add(u.time.mul(19.37)).dot(T.vec2(0.06711056,0.00583715)).fract().mul(52.9829189).fract();
+    const phase = u.time.fract();
+    const hash = frag.add(phase.mul(91.7)).dot(T.vec2(12.9898,78.233)).sin().mul(43758.5453).fract().sub(0.5);
+    const noise = offset => frag.add(offset).add(phase.mul(19.37)).dot(T.vec2(0.06711056,0.00583715)).fract().mul(52.9829189).fract();
     const grain = T.select(u.triangular,noise(0).sub(noise(T.vec2(17,31))),hash).mul(u.grain);
     return T.vec4(rgb.add(grain).mul(u.fade).clamp(),1);
   }, Object.values(layers));

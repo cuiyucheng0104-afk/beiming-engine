@@ -43,7 +43,7 @@ test('quarter-size quadrature matches the locked density, jitter, signed visibil
   }
 });
 
-test('WGSL marches a shadowed cloud field, restores bindings on failure and releases both passes once', () => {
+test('WGSL marches a shadowed cloud field, flips the shaft and restores bindings on failure', () => {
   const {renderer,draws}=offlineRenderer(), cam=camera(), card=create({THREE},{mode:'standalone',anisotropy:0.2});
   const color=dataTexture(null,w,h), depth=dataTexture(null,w,h), dst=target(w,h);
   const args={color,depth,target:dst}, f=frame(cam);
@@ -61,22 +61,26 @@ test('WGSL marches a shadowed cloud field, restores bindings on failure and rele
   assert.throws(()=>card.setFrame({...f,clouds:{...clouds,segments:[]}}),/segments/);
   const before=target(2,2); renderer.setRenderTarget(before);
   const shaft=card.render(renderer,args);
-  assert.deepEqual(draws.map(d=>d.target),[shaft,dst]);
+  const scratch=draws[0].target;
+  assert.notEqual(scratch,shaft);
+  assert.deepEqual(draws.map(d=>d.target),[scratch,shaft,dst]);
   assert.deepEqual([shaft.width,shaft.height],[sw,sh]);
   assert.match(draws[0].shader,/textureSampleLevel/);
+  assert.match(draws[1].shader,/textureLoad\(/);
+  assert.doesNotMatch(draws[1].shader,/textureSample/);
   cam.near=0;
   assert.throws(()=>card.render(renderer,args),/clip planes/);
-  assert.equal(draws.length,2);
+  assert.equal(draws.length,3);
   cam.near=0.5;
   cam.far=300; cam.position.y=12;
   const nativeDepth=new THREE.DepthTexture(w,h);
   card.setFrame(f); card.render(renderer,{...args,depthEncoding:'device',depth:nativeDepth});
-  assert.match(draws[2].shader,/texture_depth_2d/);
+  assert.match(draws[3].shader,/texture_depth_2d/);
   assert.equal(cam.matrixWorld.elements[13],12);
   assert.throws(()=>card.render(renderer,{...args,color:dst.texture}));
   renderer.render=()=>{throw new Error('draw failure');};
   assert.throws(()=>card.render(renderer,args),/draw failure/); assert.equal(renderer.getRenderTarget(),before);
-  const released=watchDisposal([shaft,draws[0].material,draws[1].material]);
+  const released=watchDisposal([scratch,shaft,...new Set(draws.map(d=>d.material))]);
   card.dispose(); card.dispose(); released(); assert.throws(()=>card.setFrame(f),/disposed/);
   for (const t of [dst,before,color,depth,nativeDepth,tile]) t.dispose();
 });
@@ -110,7 +114,7 @@ test('volumetric passes invalidate the bindings they read when color, depth, sha
       const inputs={...initial,...patch};
       shadow.texture=inputs.shadow; clouds.texture=inputs.cloud;
       card.render(renderer,{color:inputs.color,depth:inputs.depth,target:dst});
-      const [march,finish]=draws.splice(0);
+      const [march,,finish]=draws.splice(0);
       assert.equal(march.shader.includes('texture_depth_multisampled_2d'),[inputs.depth,inputs.shadow].includes(four.depthTexture));
       if (previous) {
         const changed=k=>inputs[k]!==previous.inputs[k];
@@ -134,7 +138,9 @@ test('only RGBA metric captures compile an alpha hit test, including format swit
       card.render(renderer,{color:rgba,depth,target:dst});
       assert.notEqual(card.object.material.fragmentNode,last);
       last=card.object.material.fragmentNode;
-      for (const pass of draws.splice(0)) {
+      const [march,flip,finish]=draws.splice(0);
+      assert.doesNotMatch(flip.shader,/\.w > 0\.0/);
+      for (const pass of [march,finish]) {
         assert.equal(/\.w > 0\.0/.test(pass.shader),depth===rgba,'only a stored alpha can mark a miss');
       }
     }

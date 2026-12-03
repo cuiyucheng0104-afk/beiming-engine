@@ -553,7 +553,7 @@ Cycles 里「材质」是两层：每个材质一份的输入参数，和每个�
 几条写死的语义（通道的名字、单位、取法照仓库里已经冻结的通道契约，这里只定它们在缓冲里的位置）：
 
 - 深度是相机 Z 方向的平面深度，不是到相机的距离。什么都没打到：编号 0、深度 1e10、法线与运动全 0，命中点那一格全 0。
-- **motion 层在宿主一侧求**（输出通道契约 5.6，快门角为 0）：内核只把辅助样本的命中点（`sd.P`，世界坐标）与物体表下标加 1 写进 `FILM_AUX_HIT`；`render-pack --passes` 读回之后，按场景包第 F 帧与另一帧（F + 1，场景包的最后一帧取 F − 1）的实例矩阵求出另一帧的位置（M_G × M_F⁻¹ × X），两帧各用自己的相机投到屏幕上相减，全用双精度（`src/motion.rs`，物体下标到实例行的对应在 `pack::motion_step`）。不在内核里求：另一帧的矩阵与相机要多一张表进缓冲，单精度投影的舍入在 1280 宽时到 1e-4 像素的量级（估算，没在内核里量过）。另一帧里实例被隐藏（左上 3×3 九个数全 0）的像素写 0（`motion::rigid`）。动态网格按重心坐标取点的那一支（`motion::dynamic_point`）只有库测试调：读入器不收带 `dynamic` 的包；要接端到端，除了场景包契约定下动态网格的文件写法，内核的辅助样本还要把命中的三角形号与重心坐标写进第 9 格（现在预留），这是破坏性的改动，冻结标记升版本。
+- **motion 层在宿主一侧求**（输出通道契约 5.6）：内核只把辅助样本的命中点（`sd.P`，世界坐标）与物体表下标加 1 写进 `FILM_AUX_HIT`；`render-pack --passes` 读回之后，按场景包第 F 帧与另一帧（F + 1，场景包的最后一帧取 F − 1）的实例矩阵求出另一帧的位置（M_G × M_F⁻¹ × X），两帧各用自己的相机投到屏幕上相减，全用双精度（`src/motion.rs`，物体下标到实例行的对应在 `pack::motion_step`）。开着快门时两个时刻换成快门打开与关上的那一刻，矩阵照颜色样本的快门插值（双精度的同一种插值，小转角也走球面插值），fovY 在相邻两行之间按半视角的正切线性插值、落在整帧上取那一行，差再除以快门角 ÷ 360。不在内核里求：另一帧的矩阵与相机要多一张表进缓冲，单精度投影的舍入在 1280 宽时到 1e-4 像素的量级（估算，没在内核里量过）。另一帧里实例被隐藏（左上 3×3 九个数全 0）的像素写 0（`motion::rigid`）。动态网格按重心坐标取点的那一支（`motion::dynamic_point`）只有库测试调：读入器不收带 `dynamic` 的包；要接端到端，除了场景包契约定下动态网格的文件写法，内核的辅助样本还要把命中的三角形号与重心坐标写进第 9 格（现在预留），这是破坏性的改动，冻结标记升版本。
 - 深度、编号、法线、运动四个量每个像素取同一个**辅助样本**，不做平均。辅助样本是独立的一条射线：过像素中心、孔径按 0、快门按 0；它不是颜色样本里的某一个，也不计入样本数；不取任何随机数、不调图案节点，两遍必须逐位相同。它在清零之后、第一个颜色样本之前跑，是内核的另一个入口（`aux_sample`），只在要辅助层的变体里有（编译开关 `aux`，见「编号登记表」的「编译开关与入口」）。
 - 覆盖率 = 颜色样本里「首次命中的编号（没打到或打到非实体记 0）等于辅助样本的编号」的个数，除以颜色样本数。每个颜色样本在 `film_write_sample` 里拿 `state.first_hit_object` 的实体编号与辅助那一格的编号比，相等就给 `FILM_DENOISE_NORMAL.w` 加 1；读回时除以样本数。只在要辅助层的变体里数（首次命中的物体也只在那里写）：不要辅助层时编出来的颜色样本不读辅助那一格，`FILM_DENOISE_NORMAL.w` 恒 0。
 - 不透明度（颜色的 A）：每个样本 1；背景对相机不可见（`background_transparent`）而相机射线什么都没打到时这个样本记 0，颜色也记 0（路上加过的雾不算）。累加在 `FILM_DENOISE_ALBEDO.w`，读回时除以样本数。颜色不除以它（预乘）。
@@ -859,6 +859,7 @@ Cycles 的体积散射与表面复用 3 到 9 这一段（同一次弹射要么�
 | `light_passes` | 开关 | 已落地（1.2.8 加；1.2.11 起恢复一趟合流） | 输出通道：这次渲染请求了光路通道。开了与颜色、灯组、降噪特征在同一趟里把每次贡献按光路分进光路通道那一块，相机首次命中处写三类表面颜色；第 0 次弹射份额不读 `bs.eval` 以保持三家显卡颜色逐位相同。关着时内核里没有这几样，与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `film.film_lightpath_first` 不是 0 决定，见「输出通道」的「光路通道」；库测试 `the_light_passes_switch_is_only_the_light_paths` 守着 |
 | `sample_clamp` | 开关 | 已落地（1.2.0 加） | 成像：这次渲染照 Cycles 的口径夹取。开了每次贡献经 `film_clamp_contribution`；关着时只有上游的亮度夹取，内核与加这个开关之前逐字相同。由 `FilmSwitches::of` 按 `integrator` 的两个夹取上限有没有一个不是 0 决定 |
 | `n2_closures` | 开关 | 已落地（1.2.12 加；1.2.13 扩展至次表面；1.2.15 扩展至多闭包组合图） | 闭包扩容与按指针传递：仅 `FEAT & (F_TRANSMISSION | F_SUBSURFACE | F_CLOSURE_GRAPH) != 0` 时打开，把 `MAX_CLOSURE` 从 `4u` 升到 `6u` 并启用按 `ptr<function, ShadingPoint>` 传递的分发与直接光入口、透明与薄壁穿透、次表面散射及多闭包组合图（闭包追加辅助函数仅在场景含闭包组合图时按需拼入），关着时非此类场景着色器源码逐字不变 |
+| `compact_attrs` | 开关 | 已落地（1.2.15 加） | 三角形属性的存法：仅 `FEAT & (F_TEX | F_FUNC | F_PEMIT) == 0`（没有贴图、材质函数、不透明粒子，`src/gpu.rs` 的 `compact_attrs`），而且场景没有拼进内核的体积函数、几何函数（游戏自己写的 WGSL 可能直接读 `attrs`；`Kernel::compact_attrs`，内核变体的 `full_attrs`）时打开，三角形属性用紧凑的存法（`records.wgsl` 的 `TriAttrCompact`：三个角的法线，w 依次是材质号、物体号、发光表的号加 1），内核经 `pathtrace.wgsl` 的 `tri_attr` 读，省掉的贴图坐标、切线、贴图取级常数与粒子面积补 0（这样的内核不读它们）；关着时 `tri_attr` 原样读完整的 `TriAttr`。三样特性因此进 `F_SOURCE`。库测试 `compact_attrs_leave_out_only_what_the_kernel_does_not_read` 守着：把补的 0 换成 NaN 渲出来逐位相同；`scenes_with_their_own_wgsl_keep_the_full_attrs` 守着带自己的 WGSL 的场景照完整的存法 |
 | `n2_vol_homo` | 开关 | 已落地（1.2.14 加） | 均质体积独立变体：仅 `FEAT & F_VOL_HOMO != 0` 时打开，启用 `CyclesVolume` 表读法、`PathState` 体积堆栈与计数、均质体积解析自发光/直接光 MIS/相函数散射及分段 RGB Beer-Lambert 阴影透射；关着时非均质体积场景着色器源码逐字不变、零额外寄存器与分支开销 |
 | `main` | 入口 | 已落地（上游） | 颜色样本，每个变体都有 |
 | `aux_sample` | 入口 | 已落地（1.1.0 加），只在 `aux` 的变体里 | 输出通道：辅助样本 |
@@ -990,7 +991,7 @@ node beiming/sources/core/chassis/level2.mjs            # 对 Cycles 的读数�
 | `path_rng_2D`（`PRNG_SURFACE_AO`、`PRNG_SURFACE_BEVEL`、`path_branched_rng_2D` 1.2.6 起有调用者） | 已定义、无调用者 | 用到的人 |
 | `MATERIAL_FLAG_NO_LEGACY_FUNCTION`；倒角一侧对 `ObjectExt.object_flag` 镜像位的读法（几何法线一侧 1.2.5 已读；倒角里 Cycles 拿它翻 `hit_Ng`，只进绝对值，这里不读）（材质记录的 `pattern_first`、`pattern_count` 与图案节点表 1.2.6 落地） | 已定义 | 节点图编译器 |
 | 图案节点在过程几何上（Cycles 里没有这种几何）；遮蔽节点在带镂空的场景里打阴影射线时上游的 `shadow_hole` 标志不存不还；图案节点只认场景包的四种，three.js 场景描述的入口没有 | 没做 | 用到的人 |
-| `AuxSample.motion`、`FILM_AUX_DATA` 的 zw（运动矢量） | 已定义，恒 0：快门角为 0 的 motion 层已经由宿主从 `FILM_AUX_HIT` 求（见「输出通道」）；快门角大于 0 要快门窗口里的状态，内核没有运动模糊 | 运动模糊 |
+| `AuxSample.motion`、`FILM_AUX_DATA` 的 zw（运动矢量） | 已定义，恒 0：motion 层（快门角为 0 与开着快门两种）由宿主从 `FILM_AUX_HIT` 求（见「输出通道」） | 变形网格的运动模糊 |
 | 请求灯组的任务描述字段（命令行 `render-pack --passes` 已出全部组） | 没有 | 帧源接口 |
 | `FILM_DENOISE_NORMAL` 换成 Cycles 的口径；降噪反照率的「跟反射」与按粗糙度加权；`FILM_LEGACY_VARIANCE`；`denoising_feature_throughput`；`PATH_RAY_DENOISING_FEATURES` | 只取相机首次命中那一点。反照率已照 Cycles 取漫反射类闭包的 `bsdf_albedo` 之和（上游顶替取底色，只发光的面取归一化的发光色），法线是闭包用的法线（含法线贴图）。Cycles（`kernel/film/denoising_passes.h`）开着「跟反射」时沿光滑的反射、透射一直跟到够粗糙的面才写，乘降噪特征的通量，法线是全部闭包按权重的平均。只有法线的坐标系出层时换成了 Cycles 的（见「输出通道」的「降噪特征的规则」）；两侧的差由第 6 级（`chassis/level6.mjs` 的 features）逐个参考包记读数，只记不判 | 降噪与采样 |
 | `sobol_index_mask` 的算法、`sampling_pattern`、分支版取数的有效样本数 | 上游写死的值 | 降噪与采样 |

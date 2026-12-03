@@ -83,6 +83,10 @@
       "meaning": "作业声明的预算超过这一档的上限，或者镜头、场景包要的超过声明的预算（准入本身到了时限也报这个码）"
     },
     {
+      "code": "contract.pack-only-violation",
+      "meaning": "core-render 以 --pack-only 或无 script-runtime 特性运行时收到脚本/非场景包请求"
+    },
+    {
       "code": "contract.patch-not-applicable",
       "meaning": "补丁里有一个操作不可作用"
     },

@@ -261,6 +261,19 @@ export async function verifyScenePackDir(packDir, { blenderStats, secondPassDir 
       for (const observation of await frameReads(join(packDir, table.file), name, table.shape)) record.reads.push(observation);
     }
   }
+  if (pack.world?.env) {
+    const envSpec = pack.world.env;
+    if (envSpec.strength !== undefined) {
+      need(typeof envSpec.strength === 'number' && Number.isFinite(envSpec.strength) && envSpec.strength >= 0, 'SP8: world.env.strength 必须是有限非负数');
+    }
+    const bytes = data.get(envSpec.file), rewritten = Buffer.alloc(bytes.length);
+    for (let i = 0; i < bytes.length; i += 4) {
+      const value = bytes.readFloatLE(i);
+      if (!Number.isFinite(value) || value < 0) throw new Error(`SP8: ${envSpec.file} 第 ${i / 4} 个数不是有限非负数`);
+      rewritten.writeFloatLE(value, i);
+    }
+    after.set(envSpec.file, sha(rewritten));
+  }
   const frameWatts = frameTables(record, data, samples);
   const stats = reconcile(record, meshTris, frameWatts, blenderStats);
   const digest = packDigest(inventoryRows, before);

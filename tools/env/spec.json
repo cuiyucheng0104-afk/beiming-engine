@@ -1197,6 +1197,15 @@
       ]
     },
     {
+      "name": "BEIMING_WORLD_ENV_SIZE",
+      "group": "Blender（帧源 / 标准答案机 / 资产工具）",
+      "purpose": "Blender 场景包导出器烘焙连线程序化/HDRI 世界环境贴图的默认等距分辨率（如 1024x512）；job.worldEnvSize 优先",
+      "default": "1024x512",
+      "readBy": [
+        "beiming/sources/blender/export_pack.py"
+      ]
+    },
+    {
       "name": "CARGO_NET_OFFLINE",
       "group": "北冥核心光追内核（beiming/sources/core）",
       "purpose": "设为 true 或 1 时，chassis/build.mjs 调 cargo 构建显式附带 --offline，禁止访问 crates.io",
@@ -1215,16 +1224,6 @@
         "beiming/sources/core/fncheck/cycles/build.mjs"
       ],
       "external": "C++ 编译器"
-    },
-    {
-      "name": "THREERT_EDIT_RESERVE",
-      "group": "北冥核心光追内核（beiming/sources/core）",
-      "purpose": "硬件光追下可编辑几何体预留增长空间的缩放系数（0 表示不预留）",
-      "default": "1.0",
-      "readBy": [
-        "beiming/sources/core/path/src/gpu.rs"
-      ],
-      "external": "ThreeRT"
     },
     {
       "name": "THREERT_LOOP_GUARD",

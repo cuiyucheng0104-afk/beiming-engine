@@ -2,12 +2,16 @@
 #   filter         轻量路径分类（仅直接 pull_request 计算三点差异）：纯文档 / 作品站 PR 跳过重型 unit-node24 / render / env-smoke-matrix（run_render=false），
 #                  仅触及非跨平台文档/许可/作品站静态资源/样式元数据/案例说明的 PR 跳过 windows-paths-matrix（run_windows=false），
 #                  始终保留 check 与 unit (Node 22)；push main、schedule、workflow_dispatch、workflow_call（如 release.yml）一律跑全套（含 Windows）。
-#   unit           Node 22、Python 3.12，不装浏览器与 FFmpeg：node tools/run-tests.mjs --parallel（= npm test）。
+#   unit-matrix    Node 22、Python 3.12，不装浏览器与 FFmpeg，四片并行（matrix.part，检查名 unit-shard (tests-*)）：四片合起来 = node tools/run-tests.mjs --parallel（= npm test）。
+#                  tests-beiming（--only beiming）、tests-audio（--only audio）、tests-media（--only env,beiming-bench,film）、
+#                  其余各域一片（--skip 前三片的并集，新增的域自动落进此片，不会漏）；各片上传自己的报告 unit-node22-<part>。
 #                  需要浏览器 / FFmpeg 的测试在这里自己跳过，到 render (tests-*) 里跑。
+#   unit           汇总 unit-matrix 各片：都通过才绿，任一片失败、超时或被取消都失败；检查名沿用拆分前的 unit (Node 22)，分支保护只需要选它。
+#                  不挂 filter：文档类 PR 也始终跑这一项。
 #   unit-node24    Node 24、Python 3.12，轻量作业（不装浏览器、FFmpeg 与字体）：只跑不依赖浏览器与 FFmpeg 的纯单测域
 #                  （agent-layer、assets、ci、cli、governance、lab、pathtrace、routes），避免在重型渲染容器里重复安装浏览器与 FFmpeg；
 #                  与 render (tests-*) 五片合起来不重不漏覆盖 Node 24 全部测试域（由 tests/ci/workflows.test.mjs 程序化扫描守卫）。
-#   check          node tools/check-all.mjs --skip tests（= npm run check，测试在 unit、unit-node24 与 render 里跑）：仓库规范、工程计划、风格索引、案例库、
+#   check          node tools/check-all.mjs --skip tests（= npm run check，测试在 unit-matrix、unit-node24 与 render 里跑）：仓库规范、工程计划、风格索引、案例库、
 #                  导演规范、语法、更新日志；eslint 与 ruff 只报告告警数、不阻塞。
 #   render         无显卡（SwiftShader 软件 WebGL）+ FFmpeg 8 + 按需锁定版本的 headless shell，六路并行（matrix.part，只装本路需要的环境）：
 #                  tests-beiming / tests-beiming-api / tests-beiming-bench / tests-engine / tests-rest  只跑真正依赖浏览器或 FFmpeg 的媒体/渲染测试域：
@@ -103,14 +107,25 @@ jobs:
           fi
           git diff -z --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | node tests/ci/ci-filter.mjs --null --tree-ref HEAD >> "$GITHUB_OUTPUT"
 
-  unit:
-    name: unit (Node ${{ matrix.node }})
+  unit-matrix:
+    name: unit-shard (${{ matrix.part }})
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
-      fail-fast: false
+      fail-fast: false   # 一片红了其他片照样跑完，各片的结果都要看到
       matrix:
-        node: ['22']
+        # 按 run-tests 报告里各域的实际耗时配平（Node 组各域顺序跑，Python 组与之并行；每片测试部分约 3 到 4 分钟）：
+        #   beiming 216 秒；audio 的 Python 组约 245 秒；env 89 + beiming-bench 89 + film 43；其余各域合计约 180 秒。
+        #   新增的域自动落进 tests-rest，不会漏
+        include:
+          - part: tests-beiming
+            tests_args: --only beiming
+          - part: tests-audio
+            tests_args: --only audio
+          - part: tests-media
+            tests_args: --only env,beiming-bench,film
+          - part: tests-rest
+            tests_args: --skip beiming,audio,env,beiming-bench,film
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -119,7 +134,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: ${{ matrix.node }}
+          node-version: '22'
           cache: npm
       - id: py
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -140,18 +155,151 @@ jobs:
           node tools/fonts/fetch.mjs --only barlow-condensed-black,manrope,noto-serif-cjk-sc,noto-sans-cjk-sc
           node tools/fonts/subset.mjs films/wonderx-m0
           node tools/fonts/subset.mjs films/wonderx
-      - name: 测试（= npm test）
+      - name: 测试（四片合起来 = npm test）
         env:
           BEIMING_PY: ${{ steps.py.outputs.python-path }}
-        run: node tools/run-tests.mjs --parallel --report out/ci/unit-node${{ matrix.node }}.json
+          TESTS_ARGS: ${{ matrix.tests_args }}
+        run: node tools/run-tests.mjs --parallel $TESTS_ARGS --report out/ci/unit-node22-${{ matrix.part }}.json
       - name: 上传测试报告
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unit-node${{ matrix.node }}
+          name: unit-node22-${{ matrix.part }}
           path: out/ci/
           if-no-files-found: ignore
           retention-days: 14
+
+  # 汇总：矩阵各片的检查名是 unit-shard (tests-*)，这里收成沿用旧名的 unit (Node 22)，分支保护只需要选它。
+  # 不挂路径过滤：文档类 PR 也始终跑这一项（与拆分前一致）
+  unit:
+    name: unit (Node 22)
+    needs: unit-matrix
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: 工作流被取消时强制失败
+        if: cancelled()
+        run: |
+          echo "::error::工作流已取消，unit (Node 22) 汇总门不得通过"
+          exit 1
+      - name: unit-shard 各片都要通过（任一片失败、超时或被取消必拒）
+        if: always() && !cancelled()
+        env:
+          UNIT_RESULT: ${{ needs.unit-matrix.result }}
+          NEEDS_RESULTS: ${{ toJson(needs.*.result) }}
+          GH_TOKEN: ${{ github.token }}
+          GATE_PREFIX: unit-shard
+          EXPECTED_LEGS: |
+            unit-shard (tests-beiming)
+            unit-shard (tests-audio)
+            unit-shard (tests-media)
+            unit-shard (tests-rest)
+        run: |
+          set -euo pipefail
+          echo "unit-matrix: $UNIT_RESULT"
+          case "${NEEDS_RESULTS:-}" in
+            *cancelled*|*failure*) echo "::error::上游依赖存在 cancelled 或 failure（$NEEDS_RESULTS）"; exit 1 ;;
+          esac
+          test "$UNIT_RESULT" = success
+          if [ -n "${JOBS_JSON_FILE:-}" ] || [ "${GITHUB_ACTIONS:-}" = true ]; then
+            check_legs() {
+              node --input-type=module -e '
+                import fs from "node:fs";
+                const raw = JSON.parse(fs.readFileSync(0, "utf8"));
+                const allJobs = Array.isArray(raw) ? raw.flatMap(p => p.jobs || []) : (raw.jobs || []);
+                const maxAttempt = Number(process.env.GITHUB_RUN_ATTEMPT) || Infinity;
+                const latestByName = new Map();
+                allJobs.forEach((j, idx) => {
+                  const name = j?.name || "";
+                  if (!name) return;
+                  const attempt = Number(j.run_attempt) || 1;
+                  if (attempt > maxAttempt) return;
+                  const id = Number.isFinite(Number(j.id)) ? Number(j.id) : idx;
+                  const prev = latestByName.get(name);
+                  if (!prev || attempt > prev.attempt || (attempt === prev.attempt && id >= prev.id)) {
+                    latestByName.set(name, { attempt, id, job: j });
+                  }
+                });
+                const jobs = [...latestByName.values()].map(x => x.job);
+                const expected = (process.env.EXPECTED_LEGS || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+                if (!expected.length) { console.error("::error::EXPECTED_LEGS 不能为空"); process.exit(1); }
+                const prefix = process.env.GATE_PREFIX;
+                const matchLeg = (name, leg) => name === leg || name.endsWith(` / ${leg}`);
+                const pendingStatuses = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
+                const hardProblems = [];
+                const pendingProblems = [];
+                const classifyJob = j => {
+                  if (j.status === "completed" && j.conclusion === "success") return;
+                  const msg = `${j.name} 未通过（status=${j.status}, conclusion=${j.conclusion}）`;
+                  const isPendingOnly = pendingStatuses.has(j.status) && (j.conclusion === null || j.conclusion === undefined);
+                  const target = isPendingOnly ? pendingProblems : hardProblems;
+                  if (!target.includes(msg)) target.push(msg);
+                };
+                for (const leg of expected) {
+                  const hits = jobs.filter(j => matchLeg(j.name || "", leg));
+                  if (!hits.length) hardProblems.push(`缺少矩阵一路：${leg}`);
+                  else for (const j of hits) classifyJob(j);
+                }
+                const prefRe = new RegExp(`(?:^| / )${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`);
+                for (const j of jobs) {
+                  if (!prefRe.test(j.name || "")) continue;
+                  classifyJob(j);
+                }
+                if (hardProblems.length) {
+                  for (const p of [...hardProblems, ...pendingProblems]) console.error(`::error::${p}`);
+                  process.exit(1);
+                }
+                if (pendingProblems.length) {
+                  if (process.env.GATE_ALLOW_PENDING_RETRY === "1") {
+                    for (const p of pendingProblems) console.error(`等待 API 状态同步：${p}`);
+                    process.exit(75);
+                  }
+                  for (const p of pendingProblems) console.error(`::error::${p}`);
+                  process.exit(1);
+                }
+              '
+            }
+            if [ -n "${JOBS_JSON_FILE:-}" ]; then
+              GATE_ALLOW_PENDING_RETRY=0 check_legs < "$JOBS_JSON_FILE"
+            else
+              max_retries="${GATE_POLL_MAX_RETRIES:-5}"
+              poll_interval="${GATE_POLL_INTERVAL_SEC:-5}"
+              attempt=0
+              tmp_jobs=""
+              trap '[ -n "${tmp_jobs:-}" ] && rm -f "$tmp_jobs"' EXIT
+              while true; do
+                allow_retry=0
+                if [ "$attempt" -lt "$max_retries" ]; then
+                  allow_retry=1
+                fi
+                tmp_jobs=$(mktemp)
+                if ! gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=100" > "$tmp_jobs"; then
+                  rm -f "$tmp_jobs"
+                  tmp_jobs=""
+                  echo "::error::查询 GitHub Actions 运行作业状态失败"
+                  exit 1
+                fi
+                rc=0
+                GATE_ALLOW_PENDING_RETRY="$allow_retry" check_legs < "$tmp_jobs" || rc=$?
+                rm -f "$tmp_jobs"
+                tmp_jobs=""
+                if [ "$rc" -eq 0 ]; then
+                  break
+                fi
+                if [ "$rc" -eq 75 ] && [ "$allow_retry" -eq 1 ]; then
+                  attempt=$((attempt + 1))
+                  echo "GitHub REST API 状态尚未完全同步，${poll_interval} 秒后进行第 ${attempt}/${max_retries} 次只读复查..." >&2
+                  sleep "$poll_interval"
+                  continue
+                fi
+                exit 1
+              done
+            fi
+          fi
 
   unit-node24:
     name: unit-node24

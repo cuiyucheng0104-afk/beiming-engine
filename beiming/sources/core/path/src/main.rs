@@ -5,6 +5,7 @@
 //!   core-render render <bundle.js> -o out.png [--assets DIR] [--room id] [--seed n] [--state state.json]
 //!                         [--camera '{"position":[x,y,z],"target":[x,y,z],"fov":deg}'] [--spp N] [--stats out.json]
 //!                         [--preset name] [--width W --height H] [--time s] [--no-denoise] [--override JSON] [--presets DIR]
+//!                         [--max-bounces N] [--max-glossy-bounces N]
 //!                         [--runtime threert-runtime.js (the game is then an ES module importing it)]
 //!                         [--hdr out.raw] [--signals PREFIX] (linear RGB f32: the image; its diffuse / specular /
 //!                         emission apart, PREFIX-{diffuse,specular,emission}.raw)
@@ -13,39 +14,51 @@
 //!                         --upload N：从第 k 帧起 N 帧逐帧建场景并传上显卡，报每帧的分段秒数)
 //!   core-render render-pack <pack dir> -o out.png [--frame k] [--spp N] [--width W --height H] [--hdr out.raw]
 //!                         [--signals PREFIX] [--no-denoise] [--stats out.json] [--preset name] [--override JSON]
+//!                         [--max-bounces N] [--max-glossy-bounces N]
 //!                         [--denoise-device cpu|cuda|hip|metal|default]
 //!                         [--passes DIR] [--pixel-filter box|gaussian|blackman-harris] [--filter-width PX]
 //!                         [--clamp-direct X] [--clamp-indirect X] [--filter-glossy X] [--light-paths]
-//!                         [--shutter-angle DEG [--shutter-samples N]]
+//!                         [--shutter-angle DEG [--shutter-samples N] [--shutter-position start|center|end]]
 //!                         (北冥：读场景包、渲一帧。读不对时 stderr 一行 {"error":{code,at,message}}，退出码照错误码的前缀。
 //!                         --passes：照输出通道出层，每个通道一个文件，加通道声明 passes.json，见 write_passes；
 //!                         --light-paths（要同时给 --passes）：另出八个光路通道，只在这时内核才多写光路通道那一块。
 //!                         像素滤波、夹取、滤光泽照 Cycles 的口径，见 CyclesFilm；上游的亮度夹取在这一路关掉；
-//!                         --shutter-angle：运动模糊的快门角（度，0 到 360，0 或不给就是不开），窗口从这一帧的起点打开，
-//!                         --shutter-samples：窗口里取几个时刻（不给就是每个颜色样本一个），见 Shutter)
+//!                         --shutter-angle：运动模糊的快门角（度，0 到 360，0 或不给就是不开），
+//!                         --shutter-samples：窗口里取几个时刻（不给就是每个颜色样本一个），见 Shutter；
+//!                         --shutter-position：窗口从这一帧的起点打开（start，缺省）、以帧起点为中心（center）、在帧起点关上（end）)
 //!   core-render denoise --width W --height H --color c.f32 --albedo a.f32 --normal n.f32 -o out.f32 [--device cpu|cuda|hip|metal|default]
 //!                         [--prefilter accurate|fast|none]   # 北冥：现成的三张图走同一个 OIDN 降噪（编进了 oidn 或 oidn23 特性时），给对拍用
 //!   core-render fncheck-host <函数标识>   # 北冥：宿主一侧照 Cycles 移植的函数，给函数级比对外壳逐组算（stdin 进 f32，stdout 出 f32）
-//!   core-render serve [--presets DIR]      # JSON-lines jobs on stdin, keeps the GPU, its caches and game runtimes warm
+//!   core-render serve [--presets DIR] [--pack-only]   # JSON-lines jobs on stdin, keeps the GPU, its caches and game runtimes warm
 //!                         北冥：无 op 的行是游戏作业；场景包示例（各答一行，id 原样交回）：
 //!                         {"id":1,"op":"pack-info","pack":"dir","frames":[0,1]} → {id,ok,info:[…]}
 //!                         {"id":2,"op":"render-pack","pack":"dir","frame":1,"seed":7,"out":"a.png","denoiseDevice":"cuda"} → {id,ok,stats}
 //!                         选项与命令行共用，字段用小驼峰；失败答 {id,ok:false,error} 后继续。
+//!                         --pack-only：纯数据模式（场景包只读模式），只答 check-wgsl、pack-info、render-pack；游戏作业与别的 op
+//!                         一律答 {id,ok:false,error:{code:"contract.pack-only-violation",…}}，进程不退出。握手行带 pack_only 与
+//!                         script_runtime；没有编特性 script-runtime 的构建（--no-default-features）恒为纯数据模式，没有脚本引擎
 //!   core-render setup <bundle.js>          # setup cost in the embedded runtime
 //!   core-render info [--limits]            # print adapter info (北冥：--limits 打适配器与设备的上限、特性全文的 JSON)
 //!   core-render as-size --blas N,N,… [--instances K]   # 北冥：问驱动这些三角形数的 BLAS 与 K 个实例的 TLAS 各占多少字节（不建）
+//!
+//! 北冥：render、setup 与 serve 的游戏作业要内嵌脚本运行时（特性 script-runtime，默认开着）。没有这个特性的构建是纯数据构建
+//! （--no-default-features）：只认场景包，render、setup 在 stderr 报 contract.pack-only-violation 并以退出码 4 结束。
 
+#[cfg(feature = "script-runtime")]
 use beiming_core_path::script::ScriptHost;
-use beiming_core_path::{default_presets_dir, denoise, gpu, pack, post, prepare, scene};
+use beiming_core_path::{default_presets_dir, denoise, gpu, pack, post, prepare_once, scene};
 
 use anyhow::{anyhow, Context, Result};
 use glam::Vec3;
+#[cfg(feature = "script-runtime")]
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 struct Job {
+    /// 北冥：纯数据构建里只有场景包渲染（`render_pack`），`finish` 不读 `game`，这一格编进去也没人读。
+    #[cfg_attr(not(feature = "script-runtime"), allow(dead_code))]
     game: GameJob,
     out: PathBuf,
     spp: Option<u32>,
@@ -58,7 +71,9 @@ struct Job {
     /// Viewpoint instead of the game camera's: {position, target, fov?}.
     camera: Option<serde_json::Value>,
     /// Render preset / image size / scene time (animated materials, rain) instead of the game's.
+    /// 北冥：`time` 只有脚本那一路（`render`）读，纯数据构建里没人读。
     preset: Option<String>,
+    #[cfg_attr(not(feature = "script-runtime"), allow(dead_code))]
     time: Option<f32>,
     size: (Option<u32>, Option<u32>),
     hdr: Option<PathBuf>,
@@ -71,8 +86,10 @@ struct Job {
     transparent: bool,
     /// 北冥：环境做不做光源采样（直接采样一条阴影射线，与材质采样做多重重要性采样）。照 Cycles：世界着色器不随方向变、又没有入口光时，
     /// 背景灯整盏关掉（scene/light.cpp:548 `is_enabled = has_portal || (use_mis && has_surface_spatial_varying)`），环境只经材质采样逃逸的
-    /// 射线拿到、权重取 1。场景包的世界只有一个常量颜色、没有入口光（场景包契约），所以 render-pack 恒为假；场景脚本照旧（世界可以是贴图）。
+    /// 射线拿到、权重取 1。场景包常量世界恒为假，带 `world.env` 等距环境贴图且非全黑时为真；场景脚本照旧（世界可以是贴图）。
     background_light: bool,
+    /// 北冥：场景包可选 `world.env` 等距柱状环境贴图（`render-pack` 传入，`ready` 写入既有 `env_tex + env_cdf` MIS 通道）。
+    world_env: Option<std::sync::Arc<pack::WorldEnv>>,
     /// 北冥：照 Cycles 口径的成像参数（只有 render-pack 给）。给了就关掉上游的亮度夹取（`Params::misc[0]`）。
     cycles_film: Option<CyclesFilm>,
     /// 北冥：出层时求 motion 要的相邻一帧（render-pack 给；只有一帧的包是 None，motion 全 0）。
@@ -106,6 +123,8 @@ impl CyclesFilm {
 }
 
 /// The game state to render: a bundle's scene for a room, at its initial state or a room's committed state.
+/// 北冥：纯数据构建里只有 `assets` 被读到（场景包渲染拿它当资产根），其余几格留给脚本运行时。
+#[cfg_attr(not(feature = "script-runtime"), allow(dead_code))]
 struct GameJob {
     /// The game: a bundle (game + runtime in one script), or with `runtime` the game's ES module.
     bundle: PathBuf,
@@ -120,6 +139,7 @@ struct GameJob {
 }
 
 impl GameJob {
+    #[cfg(feature = "script-runtime")]
     fn from_json(v: &serde_json::Value) -> Result<GameJob> {
         Ok(GameJob {
             bundle: PathBuf::from(v["game"].as_str().context("job: game bundle path required")?),
@@ -134,11 +154,14 @@ impl GameJob {
 }
 
 /// Game runtimes of a warm `serve`: one per bundle version / room / seed, set up once, then only given new states.
+/// 北冥：要脚本运行时，纯数据构建不编。
+#[cfg(feature = "script-runtime")]
 #[derive(Default)]
 struct Hosts {
     hosts: HashMap<String, (ScriptHost, serde_json::Value)>,
 }
 
+#[cfg(feature = "script-runtime")]
 impl Hosts {
     /// The runtime with the job's scene: setup on first use, then the job's state (or the initial one) applied.
     fn scene(&mut self, job: &GameJob) -> Result<(&ScriptHost, f64)> {
@@ -169,16 +192,39 @@ impl Hosts {
 }
 
 /// Files the scene reads that are not under the asset root yet (a render node fetches them and retries).
+/// 北冥：只有游戏作业（脚本运行时）会缺文件，纯数据构建不编。
+#[cfg(feature = "script-runtime")]
 #[derive(Debug)]
 struct MissingFiles(Vec<String>);
 
+#[cfg(feature = "script-runtime")]
 impl std::fmt::Display for MissingFiles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "missing files under the asset root: {}", self.0.join(", "))
     }
 }
 
+#[cfg(feature = "script-runtime")]
 impl std::error::Error for MissingFiles {}
+
+/// 北冥：纯数据模式（`--pack-only`，或没有编特性 script-runtime）收到要脚本运行时的请求：`contract.pack-only-violation` 的错误
+/// （`serve` 里随应答交回、进程继续；命令行上打 stderr 一行信封、退出码照前缀是 4）。
+fn pack_only_violation(at: &str, message: impl Into<String>) -> pack::PackError {
+    pack::PackError { code: pack::PACK_ONLY_VIOLATION, at: at.into(), message: message.into() }
+}
+
+/// 北冥：命令行上要脚本运行时的子命令（render、setup）在纯数据模式下被拒：stderr 一行错误信封，以退出码 4 结束。
+/// 信息照实说原因：命令行带了 `--pack-only`（构建里有脚本运行时），还是这个构建本来就没有编特性 script-runtime。
+fn pack_only_cli(cmd: &str) -> ! {
+    let message = if cfg!(feature = "script-runtime") {
+        format!("core-render {cmd} 在 --pack-only 纯数据模式下不执行脚本：只认场景包（pack-info、render-pack、serve --pack-only）")
+    } else {
+        format!("core-render {cmd} 要内嵌脚本运行时，这个构建是纯数据构建（没有编特性 script-runtime）：只认场景包（pack-info、render-pack、serve --pack-only）")
+    };
+    let pe = pack_only_violation(cmd, message);
+    eprintln!("{}", pe.json());
+    std::process::exit(pack::exit_code(pe.code));
+}
 
 /// `--camera {position, target, fov?}` (fov in degrees, vertical).
 fn override_camera(c: &mut scene::CameraData, v: &serde_json::Value) -> Result<()> {
@@ -211,7 +257,14 @@ fn main() -> Result<()> {
             }
             println!("{}", serde_json::json!({ "adapter": g.adapter_info.name, "hwrt": g.hwrt, "backend": format!("{:?}", g.adapter_info.backend), "hwrt": g.hwrt, "device_type": format!("{:?}", g.adapter_info.device_type), "driver": g.adapter_info.driver }));
         }
+        // 北冥：--pack-only（纯数据模式）下命令行的 render 同样拒绝脚本；没有编特性 script-runtime 的构建恒为纯数据模式。
+        #[cfg(feature = "script-runtime")]
+        "render" if args.iter().any(|a| a == "--pack-only") => pack_only_cli("render"),
+        #[cfg(not(feature = "script-runtime"))]
+        "render" => pack_only_cli("render"),
+        #[cfg(feature = "script-runtime")]
         "render" => {
+            let (max_bounces, max_glossy_bounces) = parse_bounce_flags(&args).unwrap_or_else(|e| exit_pack_error(&e));
             let t0 = Instant::now();
             let g = gpu::Gpu::new()?;
             let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -231,7 +284,11 @@ fn main() -> Result<()> {
                 stats: flag("--stats").map(PathBuf::from),
                 denoise: if args.iter().any(|a| a == "--no-denoise") { Some(false) } else { None },
                 denoise_device: (denoise::OidnDevice::Cpu, false),
-                overrides: flag("--override").map(|s| serde_json::from_str(&s)).transpose()?,
+                overrides: merge_bounce_overrides(
+                    flag("--override").map(|s| serde_json::from_str(&s)).transpose()?,
+                    max_bounces,
+                    max_glossy_bounces,
+                )?,
                 camera: flag("--camera").map(|s| serde_json::from_str(&s)).transpose()?,
                 preset: flag("--preset"),
                 time: flag("--time").map(|s| s.parse()).transpose()?,
@@ -241,6 +298,7 @@ fn main() -> Result<()> {
                 passes: None,
                 transparent: false,
                 background_light: true,
+                world_env: None,
                 cycles_film: None,
                 motion: None,
                 lightgroups: vec![],
@@ -252,10 +310,7 @@ fn main() -> Result<()> {
         "pack-info" | "render-pack" => {
             if let Err(e) = pack_command(cmd, &args, &presets) {
                 match e.downcast_ref::<pack::PackError>() {
-                    Some(pe) => {
-                        eprintln!("{}", pe.json());
-                        std::process::exit(pack::exit_code(pe.code));
-                    }
+                    Some(pe) => exit_pack_error(pe),
                     None => return Err(e),
                 }
             }
@@ -275,6 +330,11 @@ fn main() -> Result<()> {
             let (_, ev) = post::exposure_scale(&px, &exp, &pre.post);
             println!("{{\"ev100\":{ev}}}");
         }
+        #[cfg(feature = "script-runtime")]
+        "setup" if args.iter().any(|a| a == "--pack-only") => pack_only_cli("setup"),
+        #[cfg(not(feature = "script-runtime"))]
+        "setup" => pack_only_cli("setup"),
+        #[cfg(feature = "script-runtime")]
         "setup" => {
             // Setup cost of a game bundle in the embedded runtime (as on a render node).
             let t0 = Instant::now();
@@ -304,13 +364,18 @@ fn main() -> Result<()> {
             // RGB linear radiance, nits), live? (not supported: the offline core has no real-time renderer)}; one result line
             // each: {id, ok, stats} or
             // {id, ok: false, error, missing?: [files to put under the asset root before retrying]}.
+            // 北冥：--pack-only（纯数据模式）只答 check-wgsl、pack-info、render-pack；游戏作业与别的 op 答 contract.pack-only-violation
+            // 后继续，不碰脚本运行时。没有编特性 script-runtime 的构建恒为纯数据模式（关不掉）。握手行：
+            // {ready, adapter, init_ms, pack_only, script_runtime}。
             let t0 = Instant::now();
+            let pack_only = !cfg!(feature = "script-runtime") || args.iter().any(|a| a == "--pack-only");
             // pack-info 和场景包校验只用 CPU；取不到设备的错随渲染请求交回。
             let g = gpu::Gpu::new();
             let mut init_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            #[cfg(feature = "script-runtime")]
             let mut hosts = Hosts::default();
             let device = || g.as_ref().map_err(|e| anyhow!("{e:#}"));
-            println!("{}", serde_json::json!({ "ready": true, "adapter": g.as_ref().ok().map(|g| &g.adapter_info.name), "init_ms": init_ms }));
+            println!("{}", serde_json::json!({ "ready": true, "adapter": g.as_ref().ok().map(|g| &g.adapter_info.name), "init_ms": init_ms, "pack_only": pack_only, "script_runtime": cfg!(feature = "script-runtime") }));
             for line in std::io::stdin().lock().lines() {
                 let line = line?;
                 if line.trim().is_empty() {
@@ -323,8 +388,31 @@ fn main() -> Result<()> {
                         continue;
                     }
                 };
+                // 北冥：纯数据模式的守卫。无 op 的行是游戏作业（要脚本运行时）；op 不是三个场景包作业的也不放行。都在解析作业之前
+                // 拒掉，game_request 与脚本运行时根本不会被调用；进程不退出，接着答后面的行。
+                if pack_only && !matches!(v.get("op").and_then(|op| op.as_str()), Some("check-wgsl") | Some("pack-info") | Some("render-pack")) {
+                    let mut reply = pack_only_violation(
+                        "serve",
+                        if v.get("op").is_none() {
+                            "core-render serve 运行在 --pack-only 纯数据模式，禁止执行脚本/game 请求".to_string()
+                        } else {
+                            format!("core-render serve 运行在 --pack-only 纯数据模式，禁止执行脚本/game 请求；不认识的作业 op：{}", v["op"])
+                        },
+                    )
+                    .json();
+                    reply["ok"] = false.into();
+                    reply["id"] = v["id"].clone();
+                    println!("{reply}");
+                    continue;
+                }
                 let result = match v.get("op") {
-                    None => device().and_then(|gpu| game_request(&v, gpu, &presets, std::mem::take(&mut init_ms), &mut hosts)),
+                    None => {
+                        // （纯数据构建里 pack_only 恒为真，上面已经拒掉，到不了这里。）
+                        #[cfg(feature = "script-runtime")]
+                        { device().and_then(|gpu| game_request(&v, gpu, &presets, std::mem::take(&mut init_ms), &mut hosts)) }
+                        #[cfg(not(feature = "script-runtime"))]
+                        { Err(anyhow!("unreachable: 没有特性 script-runtime 的 serve 恒为 --pack-only")) }
+                    }
                     Some(op) => (|| match op.as_str() {
                         Some("check-wgsl") => check_wgsl_request(&v, device()?),
                         Some("pack-info") => {
@@ -348,6 +436,7 @@ fn main() -> Result<()> {
                             Some(pe) => pe.json(),
                             None => serde_json::json!({ "error": format!("{e:#}") }),
                         };
+                        #[cfg(feature = "script-runtime")]
                         if v.get("op").is_none() {
                             reply["missing"] = serde_json::json!(e.downcast_ref::<MissingFiles>().map(|m| &m.0));
                         }
@@ -374,7 +463,8 @@ fn main() -> Result<()> {
         "fncheck-host" => fncheck_host(args.get(2).map(String::as_str).unwrap_or(""))?,
         "denoise" => denoise_files(&flag)?,
         _ => {
-            eprintln!("usage: core-render render <bundle.js> -o out.png [--assets DIR] [--state f.json] [--camera JSON] [--spp N] | pack-info <pack dir> | render-pack <pack dir> -o out.png | serve | setup | info | fncheck-host <id>");
+            eprintln!("usage: core-render render <bundle.js> -o out.png [--assets DIR] [--state f.json] [--camera JSON] [--spp N] | pack-info <pack dir> | render-pack <pack dir> -o out.png | serve [--pack-only] | setup | info | fncheck-host <id>");
+            eprintln!("render / render-pack: [--max-bounces N] [--max-glossy-bounces N]. maxGlossyBounces values 0 and 1 both stop after the first glossy hit.");
             std::process::exit(2);
         }
     }
@@ -396,6 +486,8 @@ fn check_wgsl_request(v: &serde_json::Value, gpu: &gpu::Gpu) -> Result<serde_jso
     Ok(serde_json::json!({ "compile_ms": compile_ms, "hwrt": hwrt }))
 }
 
+/// 游戏作业（serve 里无 op 的行）：要脚本运行时，纯数据构建不编。
+#[cfg(feature = "script-runtime")]
 fn game_request(v: &serde_json::Value, g: &gpu::Gpu, presets: &Path, init_ms: f64, hosts: &mut Hosts) -> Result<serde_json::Value> {
     let game = GameJob::from_json(v)?;
     let job = Job {
@@ -406,7 +498,11 @@ fn game_request(v: &serde_json::Value, g: &gpu::Gpu, presets: &Path, init_ms: f6
         stats: None,
         denoise: v["denoise"].as_bool(),
         denoise_device: (denoise::OidnDevice::Cpu, false),
-        overrides: v.get("overrides").filter(|o| !o.is_null()).cloned(),
+        overrides: merge_bounce_overrides(
+            v.get("overrides").filter(|o| !o.is_null()).cloned(),
+            parse_opt_u32_field(v, "maxBounces")?,
+            parse_opt_u32_field(v, "maxGlossyBounces")?,
+        )?,
         camera: v.get("camera").filter(|c| !c.is_null()).cloned(),
         preset: v["preset"].as_str().map(String::from),
         time: v["time"].as_f64().map(|t| t as f32),
@@ -416,6 +512,7 @@ fn game_request(v: &serde_json::Value, g: &gpu::Gpu, presets: &Path, init_ms: f6
         passes: None,
         transparent: false,
         background_light: true,
+        world_env: None,
         cycles_film: None,
         motion: None,
         lightgroups: vec![],
@@ -489,6 +586,8 @@ struct PackOptions {
     preset: Option<String>,
     #[serde(rename = "override")]
     overrides: Option<serde_json::Value>,
+    max_bounces: Option<u32>,
+    max_glossy_bounces: Option<u32>,
     pixel_filter: Option<String>,
     filter_width: Option<f32>,
     clamp_direct: Option<f32>,
@@ -498,12 +597,80 @@ struct PackOptions {
     light_paths: bool,
     shutter_angle: Option<f32>,
     shutter_samples: Option<u32>,
+    shutter_position: Option<String>,
     #[serde(skip)]
     stats: Option<PathBuf>,
 }
 
 fn usage(at: &str, message: String) -> anyhow::Error {
     pack::PackError { code: pack::BAD_ARGUMENT, at: at.into(), message }.into()
+}
+
+fn exit_pack_error(e: &pack::PackError) -> ! {
+    eprintln!("{}", e.json());
+    std::process::exit(pack::exit_code(e.code))
+}
+
+fn parse_bounce_flags(argv: &[String]) -> Result<(Option<u32>, Option<u32>), pack::PackError> {
+    let number = |name: &str| -> Result<Option<u32>, pack::PackError> {
+        let bad = |message| pack::PackError { code: pack::BAD_ARGUMENT, at: name.into(), message };
+        let mut first = None;
+        for (i, _) in argv.iter().enumerate().filter(|(_, arg)| *arg == name) {
+            let value = argv.get(i + 1).ok_or_else(|| bad("要给非负整数".into()))?;
+            first.get_or_insert(value.parse().map_err(|_| bad(format!("{value:?} 不是非负整数")))?);
+        }
+        Ok(first)
+    };
+    Ok((number("--max-bounces")?, number("--max-glossy-bounces")?))
+}
+
+/// 北冥：从 JSON 请求中读取可选的非负整数（`u32`）字段；缺失或 `null` 返回 `Ok(None)`，
+/// 负数、小数、字符串、布尔值或超出 `u32` 范围时返回 `BAD_ARGUMENT` 错误，与 `render-pack` 命令行口径一致。
+/// 北冥：只有游戏作业（脚本运行时）读它，纯数据构建里没人读。
+#[cfg_attr(not(feature = "script-runtime"), allow(dead_code))]
+fn parse_opt_u32_field(v: &serde_json::Value, key: &str) -> Result<Option<u32>> {
+    match v.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(val) => match val.as_u64() {
+            Some(n) => u32::try_from(n).map(Some).map_err(|_| usage(key, format!("{key} 超出 u32 范围：{n}"))),
+            None => Err(usage(key, format!("{key} 须为非负整数，收到 {val}"))),
+        },
+    }
+}
+
+/// 北冥：合并 `--max-bounces` / `--max-glossy-bounces` 到 preset `--override` JSON 的 `native` 段。
+/// 显式弹射开关覆盖 `--override` 中同名字段，其余字段原样保留；两项都未给时原样返回。
+/// 弹射计数采用内核口径（`NativePreset::max_bounces` / `max_glossy_bounces`，即 Cycles 界面上限 + 1；
+/// 注意 `integrator.wgsl` 在光泽散射后以 `glossy_bounce >= max_glossy_bounce` 终止，因此内核值 `0` 与 `1`
+/// 均在首次光泽反射后触顶，对应 Cycles 界面 `glossy_bounces = 0`）。
+fn merge_bounce_overrides(
+    overrides: Option<serde_json::Value>,
+    max_bounces: Option<u32>,
+    max_glossy_bounces: Option<u32>,
+) -> Result<Option<serde_json::Value>> {
+    if max_bounces.is_none() && max_glossy_bounces.is_none() {
+        return Ok(overrides);
+    }
+    let mut root = match overrides {
+        None | Some(serde_json::Value::Null) => serde_json::json!({}),
+        Some(v @ serde_json::Value::Object(_)) => v,
+        Some(_) => return Err(usage("--override", "--override 须为 JSON 对象才能与弹射上限参数合并".into())),
+    };
+    let native = root
+        .as_object_mut()
+        .unwrap()
+        .entry("native")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(native_obj) = native.as_object_mut() else {
+        return Err(usage("--override", "--override.native 须为 JSON 对象".into()));
+    };
+    if let Some(n) = max_bounces {
+        native_obj.insert("maxBounces".into(), n.into());
+    }
+    if let Some(n) = max_glossy_bounces {
+        native_obj.insert("maxGlossyBounces".into(), n.into());
+    }
+    Ok(Some(root))
 }
 
 impl PackOptions {
@@ -513,16 +680,20 @@ impl PackOptions {
         Ok((denoise::OidnDevice::parse(v).ok_or_else(|| usage("--denoise-device", format!("{v:?} 不是 {}", denoise::OidnDevice::NAMES)))?, true))
     }
 
-    /// 运动模糊：快门角（度）与窗口里取几个时刻；快门角是 0 或没给时 None。
-    fn shutter(&self) -> Result<Option<(f32, Option<u32>)>> {
+    /// 运动模糊：快门角（度）、窗口里取几个时刻与快门位置（不给是从帧起点打开）；快门角是 0 或没给时 None。
+    fn shutter(&self) -> Result<Option<(f32, Option<u32>, pack::ShutterPosition)>> {
         let angle = self.shutter_angle.unwrap_or(0.0);
         if !(0.0..=360.0).contains(&angle) {
             return Err(usage("--shutter-angle", format!("{angle} 不是 [0, 360] 里的度数")));
         }
+        let position = match self.shutter_position.as_deref() {
+            None => pack::ShutterPosition::Start,
+            Some(s) => pack::ShutterPosition::parse(s).ok_or_else(|| usage("--shutter-position", format!("{s:?} 不是 {}", pack::ShutterPosition::NAMES)))?,
+        };
         match self.shutter_samples {
             Some(0) => Err(usage("--shutter-samples", "快门窗口里至少取 1 个时刻".into())),
             Some(n) if angle == 0.0 && n > 1 => Err(usage("--shutter-samples", format!("快门角是 0，却要取 {n} 个时刻"))),
-            n => Ok((angle > 0.0).then_some((angle, n))),
+            n => Ok((angle > 0.0).then_some((angle, n, position))),
         }
     }
 
@@ -560,6 +731,7 @@ fn pack_command(cmd: &str, argv: &[String], presets: &Path) -> Result<()> {
     let flag = |name: &str| argv.iter().position(|a| a == name).and_then(|i| argv.get(i + 1)).cloned();
     let integer = |name: &str, s: &str| s.parse::<u32>().map_err(|_| usage(name, format!("{s:?} 不是非负整数")));
     let num = |name: &str| flag(name).map(|s| integer(name, &s)).transpose();
+    let (max_bounces, max_glossy_bounces) = parse_bounce_flags(argv)?;
     let real = |name: &str| flag(name).map(|s| s.parse::<f32>().map_err(|_| usage(name, format!("{s:?} 不是数")))).transpose();
     let args = PackOptions {
         pack: PathBuf::from(argv.get(2).filter(|a| !a.starts_with('-')).ok_or_else(|| usage("", "要给场景包目录".into()))?),
@@ -568,11 +740,14 @@ fn pack_command(cmd: &str, argv: &[String], presets: &Path) -> Result<()> {
         denoise_device: argv.iter().position(|a| a == "--denoise-device").map(|i| argv.get(i + 1).cloned().ok_or_else(|| usage("--denoise-device", "要给 OIDN 设备名".into()))).transpose()?,
         out: flag("-o").map(PathBuf::from), passes: flag("--passes").map(PathBuf::from),
         hdr: flag("--hdr").map(PathBuf::from), signals: flag("--signals").map(PathBuf::from),
-        preset: flag("--preset"), overrides: flag("--override").map(|s| serde_json::from_str(&s)).transpose()?,
+        preset: flag("--preset"),
+        overrides: flag("--override").map(|s| serde_json::from_str(&s).map_err(|e| usage("--override", format!("{e}")))).transpose()?,
+        max_bounces,
+        max_glossy_bounces,
         pixel_filter: flag("--pixel-filter"), filter_width: real("--filter-width")?,
         clamp_direct: real("--clamp-direct")?, clamp_indirect: real("--clamp-indirect")?, filter_glossy: real("--filter-glossy")?,
         light_paths: argv.iter().any(|a| a == "--light-paths"), stats: flag("--stats").map(PathBuf::from),
-        shutter_angle: real("--shutter-angle")?, shutter_samples: num("--shutter-samples")?,
+        shutter_angle: real("--shutter-angle")?, shutter_samples: num("--shutter-samples")?, shutter_position: flag("--shutter-position"),
     };
     if cmd == "render-pack" {
         println!("{}", render_pack(args, presets, None)?);
@@ -591,13 +766,14 @@ fn pack_command(cmd: &str, argv: &[String], presets: &Path) -> Result<()> {
 fn pack_infos(args: &PackOptions, frames: &[u32], presets: &Path, record: Option<&str>, upload: Option<u32>) -> Result<Vec<serde_json::Value>> {
     let size = args.size()?;
     args.film()?; // 单帧 pack-info 也校验命令行给的成像参数。
+    let overrides = merge_bounce_overrides(args.overrides.clone(), args.max_bounces, args.max_glossy_bounces)?;
     let t = Instant::now();
     let p = pack::load(&args.pack)?;
     let mut load_ms = t.elapsed().as_secs_f64() * 1000.0;
     frames.iter().map(|&k| {
         let frame = k as usize;
         let t = Instant::now();
-        let b = pack::build(&p, frame, size, args.preset.as_deref(), presets, args.overrides.as_ref())?;
+        let b = pack::build(&p, frame, size, args.preset.as_deref(), presets, overrides.as_ref())?;
         let build_ms = t.elapsed().as_secs_f64() * 1000.0;
         if let Some(out) = record {
             std::fs::write(out, serde_json::to_vec_pretty(&pack::record(&p, frame, &b))?)?;
@@ -616,11 +792,14 @@ fn pack_infos(args: &PackOptions, frames: &[u32], presets: &Path, record: Option
             let mut rows = vec![];
             for k in frame..frame + n as usize {
                 let t = Instant::now();
-                let b = pack::build(&p, k, size, args.preset.as_deref(), presets, args.overrides.as_ref())?;
+                let b = pack::build(&p, k, size, args.preset.as_deref(), presets, overrides.as_ref())?;
                 let mut timings: Vec<(String, f64)> = vec![("build_ms".into(), t.elapsed().as_secs_f64() * 1000.0)];
                 let mut sc = b.scene;
                 pack::check_traversal(&sc, g.hwrt)?;
-                let prep = prepare(&g, &mut sc, &mut timings);
+                pack::check_world_env_limits(p.world_env.as_deref(), g.device.limits().max_texture_dimension_2d)?;
+                let mut prep = prepare_once(g.hwrt, &mut sc, &mut timings, None);
+                let mut params = prep.params;
+                pack::apply_world_env(p.world_env.as_deref(), &mut prep, &mut params);
                 let film = g.film_buffer(size.0, size.1, &gpu::KernelFilm::new(0))?;
                 drop(g.upload(&sc, &film, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, beiming_core_path::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, &mut timings)?);
                 timings.push(("frame_pack_ms".into(), t.elapsed().as_secs_f64() * 1000.0));
@@ -637,6 +816,7 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
     let film = args.film()?;
     let denoise_device = args.denoise_device()?;
     let shutter = args.shutter()?;
+    let overrides = merge_bounce_overrides(args.overrides, args.max_bounces, args.max_glossy_bounces)?;
     let frame = args.frame.unwrap_or(0) as usize;
     let t_total = Instant::now();
     // 清单没有钉住各个数据文件的摘要；每次重读，才能看到原目录里重新导出的包。
@@ -651,8 +831,15 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
         }
     };
     let t = Instant::now();
-    let b = pack::build(&p, frame, size, args.preset.as_deref(), presets, args.overrides.as_ref())?;
-    let motion = pack::motion_step(&p, frame, size, &b)?;
+    // 快门窗口：快门角 ÷ 360 帧长，打开的时刻照快门位置（时间键契约 5.5）；窗口要的行包里没有的，渲之前就报错。窗口里动的实例
+    // 照 Cycles 不把法线烘进世界空间（`Pack::in_motion`），快门里各个时刻的场景只差实例在哪
+    let window = shutter.map(|(angle, _, position)| (f64::from(angle) / 360.0, position));
+    if let Some((_, position)) = window {
+        pack::check_shutter_window(&p, frame, position)?;
+        p.in_motion = pack::rows_in_motion(&p, frame, position);
+    }
+    let b = pack::build(&p, frame, size, args.preset.as_deref(), presets, overrides.as_ref())?;
+    let motion = pack::motion_step(&p, frame, size, &b, window)?;
     let timings = vec![("gpu_init_ms".into(), init_ms), ("pack_ms".into(), t.elapsed().as_secs_f64() * 1000.0)];
     let job = Job {
         // （场景来自场景包，不来自游戏脚本：`finish` 不读 `game`）
@@ -663,7 +850,7 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
         stats: args.stats,
         denoise: args.denoise,
         denoise_device,
-        overrides: args.overrides,
+        overrides,
         camera: None,
         preset: args.preset,
         time: None,
@@ -671,21 +858,25 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
         hdr: args.hdr,
         signals: args.signals,
         transparent: !p.world_visible,
-        // 场景包的世界恒是常量颜色：照 Cycles 关掉背景灯（见 Job::background_light）
-        background_light: false,
+        // 常量世界照 Cycles 关掉背景灯；带非全黑 `world.env` 环境贴图时开背景灯走既有 MIS 通道（见 Job::background_light）
+        background_light: p.world_env.as_ref().is_some_and(|e| e.brightest > 0.0),
+        world_env: p.world_env.clone(),
         cycles_film: Some(film),
         motion,
         lightgroups: if args.passes.is_some() { p.lightgroups() } else { vec![] },
         passes: args.passes,
         light_paths: args.light_paths,
     };
-    // 运动模糊：快门窗口是 [第 frame 帧起点, 起点 + 快门时长)（时间键契约 5.5），窗口里位置 u（[0, 1)）处的场景由
-    // `pack::build_at` 从第 frame、frame + 1 两行状态插值出来
-    let open = shutter.map_or(0.0, |(angle, _)| f64::from(angle) / 360.0);
-    let mut scene_at = |u: f64| Ok(pack::build_at(&mut p, frame, (u * open) as f32, size, job.preset.as_deref(), presets, job.overrides.as_ref())?.scene);
-    let mut stats = finish(g, b.scene, &job, init_ms, timings, t_total, shutter.map(|(_, steps)| Shutter { steps, scene_at: &mut scene_at }))?;
-    if let Some((angle, _)) = shutter {
+    // 运动模糊：快门窗口是 [打开, 打开 + 快门时长)，打开的时刻照快门位置（时间键契约 5.5），窗口里位置 u（[0, 1)）处的场景由
+    // `pack::build_at` 从相邻两行状态插值出来
+    let (open, length) = window.map_or((0.0, 0.0), |(w, position)| (position.open(w), w));
+    let mut scene_at = |u: f64| Ok(pack::build_at(&mut p, frame, open + u * length, size, job.preset.as_deref(), presets, job.overrides.as_ref())?.scene);
+    let mut stats = finish(g, b.scene, &job, init_ms, timings, t_total, shutter.map(|(_, steps, _)| Shutter { steps, scene_at: &mut scene_at }))?;
+    if let Some((angle, _, position)) = shutter {
         stats["shutter"]["angleDeg"] = angle.into();
+        if position != pack::ShutterPosition::Start {
+            stats["shutter"]["position"] = position.name().into();
+        }
     }
     stats["pack"] = serde_json::json!({ "id": p.id, "frame": frame, "frames": p.count });
     if let Some(f) = &job.stats {
@@ -700,8 +891,8 @@ fn render_pack(args: PackOptions, presets: &Path, warm: Option<(Result<&gpu::Gpu
 /// 通道的数值照输出通道契约：color 是 RGBA（RGB 是样本均值，已经预乘 A）；depth、objectId、normal 取辅助样本；
 /// denoiseAlbedo 是首次命中处漫反射类闭包的反照率之和的均值（照 Cycles 的降噪特征，不跟反射、不按粗糙度加权）；denoiseNormal 照 Cycles 的降噪特征换到它的相机空间（看 +Z、Y 向上：
 /// kernel/film/denoising_passes.h 把世界空间的法线经 worldtocamera 变过去），见 STRUCTURES.md「输出通道」。
-/// motion 照输出通道契约 5.6（快门角为 0）：辅助样本的命中点在相邻一帧的屏幕位置之差，宿主一侧用双精度求（`motion::layer`），
-/// `motion` 是 None（只有一帧的包）时全 0。分灯组 `lightgroup:<名>` 每组一个文件 `lightgroup-<名>.f32`（RGB；文件名里冒号换成连字符，
+/// motion 照输出通道契约 5.6：辅助样本的命中点在相邻一帧（开着快门时是快门打开、关上两个时刻）的屏幕位置之差，宿主一侧用双精度求
+/// （`motion::layer`），`motion` 是 None（只有一帧的包、不开快门）时全 0。分灯组 `lightgroup:<名>` 每组一个文件 `lightgroup-<名>.f32`（RGB；文件名里冒号换成连字符，
 /// Windows 不收冒号），名字与次序照 `lightgroups`（场景包里的全部组）。另写一份通道声明 passes.json（passes/0.1，列交出的七个固定通道
 /// 与各分灯组）。带 --light-paths 时另出八个光路通道 `<通道名>.f32`（RGB，照输出通道契约 5.11：直接光、间接光是光的累加和除以同类表面颜色的
 /// 累加和），三类表面颜色（样本均值，不是登记的通道）写进 `diffuseColor.f32`、`glossyColor.f32`、`transmissionColor.f32`，文件名记在通道声明的
@@ -829,6 +1020,8 @@ fn write_signals(prefix: &Path, diffuse: &[f32], specular: &[f32], emission: &[f
     Ok(())
 }
 
+/// 脚本 bundle 的渲染（场景由脚本运行时建起来）：要特性 script-runtime，纯数据构建不编（场景包那一路是 `render_pack`）。
+#[cfg(feature = "script-runtime")]
 fn render(g: &gpu::Gpu, job: &Job, presets: &Path, init_ms: f64, hosts: &mut Hosts) -> Result<serde_json::Value> {
     let t_total = Instant::now();
     let mut timings: Vec<(String, f64)> = vec![("gpu_init_ms".into(), init_ms)];
@@ -876,8 +1069,10 @@ struct Shutter<'a> {
 /// 不渲（`pack::check_traversal`；场景包的场景才会有这一项）：每个时刻的场景各查一遍，快门里才被移开的实例也拦得住。
 fn ready(g: &gpu::Gpu, sc: &mut scene::Scene, job: &Job, timings: &mut Vec<(String, f64)>) -> Result<(beiming_core_path::Prepared, gpu::Params)> {
     pack::check_traversal(sc, g.hwrt)?;
-    let prep = beiming_core_path::prepare_with_seed(g.hwrt, sc, timings, job.kernel_seed);
+    pack::check_world_env_limits(job.world_env.as_deref(), g.device.limits().max_texture_dimension_2d)?;
+    let mut prep = prepare_once(g.hwrt, sc, timings, job.kernel_seed);
     let mut params = prep.params;
+    pack::apply_world_env(job.world_env.as_deref(), &mut prep, &mut params);
     if job.signals.is_some() {
         params.motion[1] = 1.0;
     }
@@ -915,7 +1110,7 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
     if denoise && explicit_device && !has_oidn {
         return Err(anyhow!("--denoise-device 需要编进 OIDN（cargo 特性 oidn 或 oidn23）"));
     }
-    let (prep, params) = ready(g, &mut sc, job, &mut timings)?;
+    let (mut prep, params) = ready(g, &mut sc, job, &mut timings)?;
     let spp = job.spp.unwrap_or(preset.native.spp);
     // 运动模糊：第 i 段（共 steps 段）的时刻在窗口里的位置是 (i + 相位) ÷ steps，渲第 ⌊i·spp ÷ steps⌋ 到 ⌊(i + 1)·spp ÷ steps⌋ 个样本
     let steps = shutter.as_ref().map(|sh| sh.steps.unwrap_or(spp).clamp(1, spp.max(1)));
@@ -933,7 +1128,16 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
             Ok(Some(gpu::ShutterStep { scene: sc, prep, params, samples }))
         }
     });
-    let frame = g.render_shutter(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, beiming_core_path::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, params, spp, job.passes.is_some(), &mut timings, next_step.as_mut().map(|f| f as &mut dyn FnMut() -> Result<Option<gpu::ShutterStep>>))?;
+    let mut up = g.upload(&sc, &g.film_buffer(sc.width, sc.height, &params.film)?, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, beiming_core_path::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, &mut timings)?;
+    // 北冥：离线出图：三角形已经在显卡上，处理器这边的副本（顶点、属性、平铺的三角形与软件求交的树）不再用，渲之前先放掉。开着快门时
+    // 顶点、属性与树留给快门的各步比（只动了实例的那一步原位改，`Gpu::update_shutter_step`）
+    let (flat_triangles, bvh_nodes) = (sc.tris.len(), prep.nodes.len());
+    if next_step.is_some() {
+        up.shutter = Some(gpu::ShutterCopy::take(&mut sc, &mut prep));
+    }
+    (sc.tris, sc.tri_flags, sc.attrs, prep.tri_verts, prep.nodes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let frame = g.render_uploaded(&mut up, sc.width, sc.height, params, spp, job.passes.is_some(), &mut timings, next_step.as_mut().map(|f| f as &mut dyn FnMut() -> Result<Option<gpu::ShutterStep>>))?;
+    drop(up);
     let passes = match &job.passes {
         Some(dir) => Some(write_passes(dir, &frame, &params, job.motion.as_ref(), &job.lightgroups)?),
         None => None,
@@ -1027,8 +1231,8 @@ fn finish(g: &gpu::Gpu, mut sc: scene::Scene, job: &Job, init_ms: f64, mut timin
         "scene": sc.name,
         "out": job.out,
         "width": w, "height": h, "spp": spp,
-        "triangles": sc.stats.get("triangles").map_or(sc.tris.len(), |t| *t as usize), "instances": sc.instances.len(),
-        "instanced_triangles": sc.stats.get("instanced_triangles").copied().unwrap_or(0.0) as u64, "flat_triangles": sc.tris.len(), "bvh_nodes": prep.nodes.len(), "emitters": prep.emitter_tris.len(), "lights": sc.lights.len(), "textures": sc.textures.len(),
+        "triangles": sc.stats.get("triangles").map_or(flat_triangles, |t| *t as usize), "instances": sc.instances.len(),
+        "instanced_triangles": sc.stats.get("instanced_triangles").copied().unwrap_or(0.0) as u64, "flat_triangles": flat_triangles, "bvh_nodes": bvh_nodes, "emitters": prep.emitter_tris.len(), "lights": sc.lights.len(), "textures": sc.textures.len(),
         "adapter": g.adapter_info.name, "backend": format!("{:?}", g.adapter_info.backend), "hwrt": g.hwrt,
         "ev100": ev100, "denoise": denoiser, "preset": preset.name,
         "samples_per_sec": (w * h) as f64 * spp as f64 / (trace_ms / 1000.0).max(1e-9),
@@ -1087,5 +1291,58 @@ fn flip_rows_preserves_pixels() {
         assert!(pixels.chunks_exact(3).eq(original.chunks_exact(3).rev()));
         flip_rows(&mut pixels, 3);
         assert_eq!(pixels, original);
+    }
+}
+
+#[test]
+fn bounce_flags_require_a_value() {
+    for name in ["--max-bounces", "--max-glossy-bounces"] {
+        let err = parse_bounce_flags(&[name.into()]).unwrap_err();
+        assert_eq!((err.code, err.at.as_str()), (pack::BAD_ARGUMENT, name));
+        assert!(parse_bounce_flags(&[name.into(), "3".into(), name.into()]).is_err());
+    }
+}
+
+#[test]
+fn merge_bounce_overrides_interop_and_validation() {
+    assert_eq!(merge_bounce_overrides(None, None, None).unwrap(), None);
+    let base = serde_json::json!({ "native": { "energyCompensation": 1, "maxBounces": 4, "maxDiffuseBounces": 3 } });
+    assert_eq!(merge_bounce_overrides(Some(base.clone()), None, None).unwrap(), Some(base.clone()));
+
+    // 显式弹射开关覆盖 --override 中同名字段并保留其他字段
+    let merged = merge_bounce_overrides(Some(base), Some(11), Some(9)).unwrap().unwrap();
+    assert_eq!(merged["native"]["energyCompensation"], 1);
+    assert_eq!(merged["native"]["maxDiffuseBounces"], 3);
+    assert_eq!(merged["native"]["maxBounces"], 11);
+    assert_eq!(merged["native"]["maxGlossyBounces"], 9);
+
+    // 仅传单个弹射开关时自动创建 native 对象
+    let single = merge_bounce_overrides(None, None, Some(9)).unwrap().unwrap();
+    assert_eq!(single, serde_json::json!({ "native": { "maxGlossyBounces": 9 } }));
+
+    // --override 非对象或 --override.native 非对象时报错
+    assert!(merge_bounce_overrides(Some(serde_json::json!(42)), Some(8), None).is_err());
+    assert!(merge_bounce_overrides(Some(serde_json::json!({ "native": [] })), None, Some(9)).is_err());
+
+    // serve JSON 弹射字段统一校验：接受缺失/null/非负 u32，拒绝负数、小数、字符串、布尔、u64 溢出
+    assert_eq!(parse_opt_u32_field(&serde_json::json!({}), "maxBounces").unwrap(), None);
+    assert_eq!(parse_opt_u32_field(&serde_json::json!({ "maxBounces": null }), "maxBounces").unwrap(), None);
+    assert_eq!(parse_opt_u32_field(&serde_json::json!({ "maxGlossyBounces": 0 }), "maxGlossyBounces").unwrap(), Some(0));
+    assert_eq!(parse_opt_u32_field(&serde_json::json!({ "maxGlossyBounces": 9 }), "maxGlossyBounces").unwrap(), Some(9));
+    for bad in [
+        serde_json::json!({ "maxBounces": -1 }),
+        serde_json::json!({ "maxBounces": 1.5 }),
+        serde_json::json!({ "maxBounces": 1.0 }),
+        serde_json::json!({ "maxBounces": "8" }),
+        serde_json::json!({ "maxBounces": true }),
+        serde_json::json!({ "maxBounces": u64::MAX }),
+    ] {
+        assert!(parse_opt_u32_field(&bad, "maxBounces").is_err(), "{bad}");
+    }
+
+    // maxGlossyBounces=0 与 1 在预设解析后分别写入 0 与 1（内核 integrator.wgsl 以 glossy_bounce >= max_glossy_bounce 判停，二者均在首次光泽反射后触顶）
+    for v in [0u32, 1u32, 9u32] {
+        let ov = merge_bounce_overrides(None, None, Some(v)).unwrap().unwrap();
+        assert_eq!(ov["native"]["maxGlossyBounces"], v);
     }
 }

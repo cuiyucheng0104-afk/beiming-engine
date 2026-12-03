@@ -95,6 +95,31 @@ test('ACES matrices, exposure, split tone, contrast, vignette and gamma follow t
   }
 });
 
+test('dither modes use fractional time at negative and integer timestamps', async t => {
+  async function check(grade) {
+    for (const ditherMode of ['none','triangular','hash']) {
+      const at = time => grade({ditherMode,time,grain:0.018});
+      // These times and their phases are exactly representable in the WGSL f32 uniform.
+      const zero = await at(0), fraction = await at(0.75);
+      assert.deepEqual(await at(-0.25),fraction);
+      assert.deepEqual(await at(-1),zero);
+      assert.deepEqual(await at(47),zero);
+      assert.equal(maxError(zero,fraction)>0,ditherMode!=='none');
+    }
+  }
+  await check(p => evaluateGrade({color:image},p,size));
+  await t.test('WGSL readback', t => withGpu(t,async renderer => {
+    const pass = create({THREE}), src = texture(image,width,height), dst = hdrTarget(THREE,width,height);
+    try {
+      await check(p => {
+        pass.setState(p);
+        pass.render(renderer,src,dst);
+        return read(renderer,dst);
+      });
+    } finally { pass.dispose(); src.dispose(); dst.dispose(); }
+  }));
+});
+
 test('radial red and blue offsets match analytic bilinear sampling on a horizontal ramp', () => {
   const w = 65, h = 9, color = pixels(w,h,(x,y,c) => c === 3 ? 1 : x/64);
   const p = {...params,caBase:0.05,bloom:0,shadowTint:[0,0,0],highlightTint:[0,0,0]};
@@ -128,9 +153,13 @@ test('invalid updates leave all uniforms untouched and valid updates reuse the n
   assert.throws(() => evaluateGrade({color:{width:1,height:1,channels:4,data:Float32Array.of(1)}},params,[1,1]));
   assert.throws(() => pass.setLayers({shaft:2}),/texture/);
   const {renderer,shaders} = buildRenderer(), dst = hdrTarget(THREE,width,height), src = texture(image,width,height);
+  pass.setState({time:46.6});
+  assert.equal(u.time.value,46.6);
+  u.time.setName('ditherTime');
   pass.render(renderer,src,dst);
   assert.match(shaders[0],/textureLoad/);
   assert.match(shaders[0],/smoothstep\(/);
+  assert.match(shaders[0],/fract\(\s*object\.ditherTime\s*\)/);
   const blackLayout = pass.object.material.customProgramCacheKey();
   pass.setLayers({bloom:src});
   pass.render(renderer,src,dst);
@@ -164,7 +193,7 @@ test('Dawn matches display bytes before and after live updates and auxiliary HDR
     };
     const initial = await check(params);
     const updated = {...params,exposure:0.8,kick:1.2,fringe:0.8,ring:[0.25,0.7,0.15,0.1],ringShape:[1.8,0.8,0.6,0.1],
-      flash:0.7,bloom:0.25,shaftColor:[0.3,0.1,0.01],grain:0.012,ditherMode:'triangular',time:0.25};
+      flash:0.7,bloom:0.25,shaftColor:[0.3,0.1,0.01],grain:0.018,ditherMode:'triangular',time:46.6};
     const {caBase,kick,fringe,ring,ringShape,...grade} = updated;
     pass.setState({...grade, ca:caBase, lens:{kick,fringe,ring:{
       x:ring[0],y:ring[1],radius:ring[2],strength:ring[3],squash:ringShape[0],

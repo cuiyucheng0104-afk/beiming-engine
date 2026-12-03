@@ -10,12 +10,34 @@ import vm from 'node:vm';
 import { OUT, buildRenderer, sourceKey } from '../chassis/build.mjs';
 import { binDirections, binGrid, chi2Test, directionChi2, gammaQ, ggxAlbedo, ggxGlassAlbedo, gridChi2, mcMean, polygonIrradiance, reciprocity, reciprocityOf, transmissionReciprocity } from './checks.mjs';
 import { compare, ulpBias, ulpOf } from './compare.mjs';
+import { buildRef, runRef } from './cycles/build.mjs';
 import { LUT_PRELUDE, PAGE, collectOutputs, runGpu } from './gpu.mjs';
 import { FILTER_TABLES, FUNCTIONS, crs, dot3, outWidth, width } from './registry.mjs';
 import { CORE, check, expectedFail, filterTables, functionOk, judge, makeInputs, passes, runHost, shaderSource } from './run.mjs';
 
 const E2E = process.env.BEIMING_FNCHECK_E2E === '1';
 const byName = name => FUNCTIONS.find(f => f.name === name);
+
+test('Cycles 5.2.3 fixed probes for a ramp discontinuity and a quadratic bump', t => {
+  let bin;
+  try { bin = buildRef({ allowFetch: E2E }); } catch (e) {
+    if (e.missing && !E2E) return t.skip(e.missing);
+    throw e;
+  }
+  const ref = (name, input, size) => runRef(bin, name, Float32Array.from(input), size);
+  const stops = [[1, 0, 0, 0], [1, 0, 0, .5], [0, 1, 0, .5], [0, 1, 0, 1]];
+  const ramp = [127 / 256, 127.5 / 256, .5].flatMap(fac =>
+    [fac, stops.length, ...stops.flat(), ...Array(12).fill(stops.at(-1)).flat()]);
+  assert.deepEqual([...ref('svm_rgb_ramp_linear16', ramp, 9)], [1, 0, 0, .5, .5, 0, 0, 1, 0]);
+
+  const dP = .016, fw = .1;
+  const [dx, , , dy] = ref('differential_from_compact', [0, 0, 1, dP], 6);
+  // Object height x² on the horizontal plane. DX and DY both tilt the normal towards world -X.
+  const bump = [0, 1, 0, 0, 1, 0, dP, 0, (fw * dx) ** 2, (fw * dy) ** 2, .85, .1, fw];
+  const [x, y, z] = ref('svm_node_set_bump', bump, 3);
+  assert.ok(Math.abs(x + .00009616653) < 1e-10 && y === 1 && z === 0);
+  assert.equal(ref('bsdf_widen_dD', [dP, 1, 0], 1)[0], Math.fround(dP));
+});
 
 /** 宿主一侧的渲染程序：E2E=1 时现编；否则只用编好的（chassis/build.mjs 的 out/bin），没有就返回 null。
  *  不设 E2E 时不现编：CI 上从头编带 wgpu 的 release 要好几分钟，会拖垮整组测试的时限 */
@@ -2359,9 +2381,10 @@ test('积分器与闭包多瓣 MIS 二次微分展宽口径一致，且 svm_rgb_
   const svm = await readFile(`${CORE}/shaders/svm.wgsl`, 'utf8');
   assert.match(integ, /fn ray_bounce_widen_dD\(prev_dD: f32, avg_r2: f32, filter_glossy_inv: f32\) -> f32/);
   assert.match(integ, /let scale = min\(1\.0, 1\.0 \/ filter_glossy_inv\);\s*return max\(prev_dD, scale \* sqrt\(avg_r2\)\);/);
-  // 采样（_r2）、次表面入口与二次展宽严格共用 !has(F_TEX) && !has(F_FUNC) && P.integrator.filter_glossy > 0.0
-  assert.equal((integ.match(/!has\(F_TEX\) && !has\(F_FUNC\) && P\.integrator\.filter_glossy > 0\.0/g) ?? []).length, 3);
-  assert.match(integ, /if \(!has\(F_TEX\) && !has\(F_FUNC\) && P\.integrator\.filter_glossy > 0\.0 && sd\.closure\[0\]\.kind != CLOSURE_LEGACY\) \{\s*ray\.cone_a = ray_bounce_widen_dD\(ray\.cone_a, bs_avg_r2, P\.integrator\.filter_glossy\);/);
+  assert.match(integ, /if \(!has\(F_TEX\) && !has\(F_FUNC\) && P\.integrator\.filter_glossy > 0\.0\) \{\s*@if\(!n2_closures\) \{ bs = surface_shader_bsdf_sample_closure_r2/);
+  assert.match(integ, /if \(!has\(F_TEX\) && !has\(F_FUNC\)\) \{\s*(?:\/\/[^\n]*\n\s*)?ray\.cone_w = width;\s*ray\.cone_a = 0\.0;/);
+  assert.match(integ, /if \(!has\(F_TEX\) && !has\(F_FUNC\) && sd\.closure\[0\]\.kind != CLOSURE_LEGACY\) \{\s*ray\.cone_a = ray_bounce_widen_dD\(ray\.cone_a, bs_avg_r2, P\.integrator\.filter_glossy\);\s*\} else \{\s*ray\.cone_a \+= 2\.0 \* bs\.sampled_roughness\.x \* bs\.sampled_roughness\.x;/);
+  assert.match(integ, /if \(!\(avg_r2 > 0\.0\) \|\| !\(filter_glossy_inv > 0\.0\)\) \{\s*return prev_dD;/);
   assert.match(svm, /let bits = bitcast<u32>\(fac\);\s*let non_fin = \(bits & 0x7f800000u\) == 0x7f800000u;/);
   assert.match(clos, /fn closure_specular_roughness_squared\(c: Closure\) -> f32/);
   assert.match(clos, /fn surface_shader_bsdf_eval_mis_r2\(/);
@@ -2379,18 +2402,18 @@ ${LUT_PRELUDE}
 @compute @workgroup_size(64)
 fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
   let k = gid.x;
-  if (k >= 5u) { return; }
+  if (k >= arrayLength(&fin)) { return; }
   let fac = fin[k];
   let s0 = vec4f(0.1, 0.2, 0.3, 0.0);
-  let s1 = vec4f(0.4, 0.5, 0.6, 0.4);
-  let s2 = vec4f(0.7, 0.8, 0.9, 0.4);
+  let s1 = vec4f(s0.xyz, 0.5);
   let s3 = vec4f(0.9, 0.3, 0.1, 1.0);
+  let s2 = vec4f(s3.xyz, 0.5);
   let c = svm_rgb_ramp_linear16(fac, s0, s1, s2, s3, s3, s3, s3, s3, s3, s3, s3, s3, s3, s3, s3, s3);
   let o = k * 3u;
   fout[o] = c.x; fout[o + 1u] = c.y; fout[o + 2u] = c.z;
 }`;
-  const facIn = new Float32Array([Number.NaN, -Infinity, Infinity, -0.5, 1.5]);
-  const sr = await gpuOnly(t, () => runGpu([{ name: 'ramp16_nan_edges', code: wgsl, input: facIn, n: 5, nOut: 3 }]));
+  const facIn = new Float32Array([Number.NaN, -Infinity, Infinity, -0.5, 1.5, 127 / 256, 127.5 / 256, .5]);
+  const sr = await gpuOnly(t, () => runGpu([{ name: 'ramp16_nan_edges', code: wgsl, input: facIn, n: facIn.length, nOut: 3 }]));
   if (!sr) return;
   const out = sr.outputs[0];
   for (let i = 0; i < out.length; i++) {
@@ -2398,11 +2421,12 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
   }
   const near = (a, b) => Math.abs(a - b) < 1e-6;
   // NaN、-Inf、-0.5 均确定返回 s0 = (0.1, 0.2, 0.3)；+Inf、1.5 均返回 s3 = (0.9, 0.3, 0.1)
-  for (const idx of [0, 1, 3]) {
+  for (const idx of [0, 1, 3, 5]) {
     assert.ok(near(out[idx * 3], 0.1) && near(out[idx * 3 + 1], 0.2) && near(out[idx * 3 + 2], 0.3),
       `idx=${idx} 期望 s0=(0.1,0.2,0.3)，实得 ${[out[idx * 3], out[idx * 3 + 1], out[idx * 3 + 2]]}`);
   }
-  for (const idx of [2, 4]) {
+  assert.ok(near(out[18], .5) && near(out[19], .25) && near(out[20], .2), 'fac = 127.5/256');
+  for (const idx of [2, 4, 7]) {
     assert.ok(near(out[idx * 3], 0.9) && near(out[idx * 3 + 1], 0.3) && near(out[idx * 3 + 2], 0.1),
       `idx=${idx} 期望 s3=(0.9,0.3,0.1)，实得 ${[out[idx * 3], out[idx * 3 + 1], out[idx * 3 + 2]]}`);
   }

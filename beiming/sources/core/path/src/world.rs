@@ -14,13 +14,14 @@ use glam::{Mat4, Quat, Vec3};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-/// Triangle mesh data as the scene code built it (three.js conventions: UV v up).
+/// Triangle mesh data as the scene code built it (three.js conventions: UV v up). 北冥：顶点与下标是共享的（`Arc`），
+/// 同一份几何建很多帧（场景包每帧只换法线）不各拷一份；`uvs` 可以是空的：没有贴图坐标（当 (0, 0) 读）。
 #[derive(Clone, Debug, Default)]
 pub struct Geometry {
-    pub positions: Vec<f32>,
+    pub positions: Arc<[f32]>,
     pub normals: Vec<f32>,
     pub uvs: Vec<f32>,
-    pub indices: Vec<u32>,
+    pub indices: Arc<[u32]>,
     /// (first index, index count, material index) per group: a mesh with several materials (`Kind::Mesh::materials`)
     /// draws each group's triangles with its material; none: one material for all.
     pub groups: Vec<[u32; 3]>,
@@ -405,7 +406,7 @@ impl World {
             return Err(anyhow!("geometry {id}: positions / indices must come in triples"));
         }
         let n = g.positions.len() / 3;
-        if g.normals.len() != n * 3 || g.uvs.len() != n * 2 || !(g.colors.is_empty() || g.colors.len() == n * 3) || g.indices.iter().any(|&i| i as usize >= n) {
+        if g.normals.len() != n * 3 || !(g.uvs.is_empty() || g.uvs.len() == n * 2) || !(g.colors.is_empty() || g.colors.len() == n * 3) || g.indices.iter().any(|&i| i as usize >= n) {
             return Err(anyhow!("geometry {id}: attribute sizes or indices out of range"));
         }
         if g.groups.iter().any(|&[start, count, _]| start % 3 != 0 || count % 3 != 0 || start as u64 + count as u64 > g.indices.len() as u64) {
@@ -1079,7 +1080,7 @@ mod tests {
     #[test]
     fn what_the_kernel_walks_is_finite_where_it_enters() {
         let mut w = World::default();
-        let tri = |x: f32| Geometry { positions: vec![x, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], normals: vec![0.0; 9], uvs: vec![0.0; 6], indices: vec![0, 1, 2], groups: vec![], colors: vec![] };
+        let tri = |x: f32| Geometry { positions: vec![x, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into(), normals: vec![0.0; 9], uvs: vec![0.0; 6], indices: vec![0, 1, 2].into(), groups: vec![], colors: vec![] };
         assert!(w.set_geometry(1, tri(f32::NAN)).unwrap_err().to_string().contains("not finite"));
         assert!(w.set_geometry(1, tri(f32::INFINITY)).is_err());
         w.set_geometry(1, tri(0.0)).unwrap();
@@ -1234,7 +1235,7 @@ mod tests {
     /// rigid body will drive is placed in place and is movable from the start; its body's moves are moves in place.
     #[test]
     fn driven_objects_and_new_materials_in_place() {
-        let tri = || Geometry { positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], normals: vec![0.0; 9], uvs: vec![0.0; 6], indices: vec![0, 1, 2], groups: vec![], colors: vec![] };
+        let tri = || Geometry { positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into(), normals: vec![0.0; 9], uvs: vec![0.0; 6], indices: vec![0, 1, 2].into(), groups: vec![], colors: vec![] };
         let mesh = |material, own_blas| Kind::Mesh { geometry: 1, material, own_blas, materials: vec![] };
         let mut w = World::default();
         w.set_material(1, mat());
@@ -1264,7 +1265,7 @@ mod tests {
 
     #[test]
     fn geometry_edits_in_place() {
-        let tri = || Geometry { positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], normals: vec![0.0; 9], uvs: vec![0.0; 6], indices: vec![0, 1, 2], groups: vec![], colors: vec![] };
+        let tri = || Geometry { positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into(), normals: vec![0.0; 9], uvs: vec![0.0; 6], indices: vec![0, 1, 2].into(), groups: vec![], colors: vec![] };
         let mut w = World::default();
         w.set_material(1, mat());
         w.set_geometry(1, tri()).unwrap();
@@ -1333,7 +1334,7 @@ mod tests {
     /// colours appearing rebuild (a kernel feature).
     #[test]
     fn instanced_objects_change_in_place() {
-        let tri = Geometry { positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], normals: vec![0.0; 9], uvs: vec![0.0; 6], indices: vec![0, 1, 2], groups: vec![], colors: vec![] };
+        let tri = Geometry { positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into(), normals: vec![0.0; 9], uvs: vec![0.0; 6], indices: vec![0, 1, 2].into(), groups: vec![], colors: vec![] };
         let mut w = World::default();
         w.set_material(1, mat());
         w.set_geometry(1, tri).unwrap();
@@ -1356,7 +1357,7 @@ mod tests {
         assert_eq!(w.instanced[&2].color(0), [2.0, 1.0, 0.0]);
         w.set_instances(2, 2, None, Some(vec![0.5; 6]), None).unwrap();
         assert!(!w.take_changes().structural, "new colours");
-        w.set_geometry(1, Geometry { positions: vec![0.0; 9], normals: vec![0.0; 9], uvs: vec![0.0; 6], indices: vec![0, 1, 2], groups: vec![], colors: vec![] }).unwrap();
+        w.set_geometry(1, Geometry { positions: vec![0.0; 9].into(), normals: vec![0.0; 9], uvs: vec![0.0; 6], indices: vec![0, 1, 2].into(), groups: vec![], colors: vec![] }).unwrap();
         assert!(w.take_changes().structural, "an instanced mesh's geometry");
         w.remove(2);
         assert!(w.instanced.is_empty());
@@ -1429,7 +1430,7 @@ mod tests {
     #[test]
     fn classifies_edits() {
         let mut w = World::default();
-        w.set_geometry(1, Geometry { positions: vec![0.0; 9], normals: vec![0.0; 9], uvs: vec![0.0; 6], indices: vec![0, 1, 2], groups: vec![], colors: vec![] }).unwrap();
+        w.set_geometry(1, Geometry { positions: vec![0.0; 9].into(), normals: vec![0.0; 9], uvs: vec![0.0; 6], indices: vec![0, 1, 2].into(), groups: vec![], colors: vec![] }).unwrap();
         w.set_material(1, mat());
         w.set_object(1, "a".into(), None, Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
         w.set_object(2, "cam".into(), None, Kind::Group, false, false).unwrap();

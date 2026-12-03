@@ -86,7 +86,7 @@ export const caps = (version, opts = {}) => {
       depth: { type: 'f32', note: '平面深度，米；辅助样本（sub = 0、针孔、像素中心，一个）；什么都没打到写 1e10' },
       objectId: { type: 'u32', note: '辅助样本打到的实体编号，0 表示没打到；覆盖率另放在同目录的 objectId.coverage.f32（形状相同，f32），层引用只带 id 一个分量' },
       normal: { type: 'f32', note: '相机空间（看 −Z、Y 向上）的着色法线，背对相机的翻向相机；辅助样本；什么都没打到写 (0, 0, 0)' },
-      motion: false,
+      motion: { type: 'f32', note: '像素每帧（原点左上、y 向下），取辅助样本的命中点（sub = 0、针孔、像素中心）：快门角为 0 时是它在下一帧的屏幕位置减这一帧的（场景包的最后一帧向后差分，只有一帧的包写 0），开着快门时是快门关上那一刻的减打开那一刻的、再除以快门角 ÷ 360；没打到、落到相机背后或另一时刻被隐藏写 (0, 0)。只有刚体' },
       denoiseAlbedo: { type: 'f32', note: 'Cycles 降噪特征的反照率：相机首次命中处漫反射类闭包的反照率之和，样本均值；不跟反射、不按粗糙度加权（Cycles 默认两样都开），上游顶替的闭包取底色' },
       denoiseNormal: { type: 'f32', note: 'Cycles 降噪特征的相机空间（看 +Z、Y 向上），世界法线样本均值换过去，不归一' },
       'lightgroup:*': false,
@@ -94,8 +94,7 @@ export const caps = (version, opts = {}) => {
       ...Object.fromEntries(LIGHT_PATHS.map((n) => [n, { type: 'f32', note: LIGHT_PATH_NOTE[n] }])),
     },
     sceneQuery: ['bbox3d', 'belowGround'],
-    // 内核有运动模糊（render-pack 的 shutterAngle，见 README.md「运动模糊」），帧源这一侧还没把快门交给它：生效的快门角大于 0 的
-    // render 照旧报 contract.unsupported-option。接上之前要契约先定的三件事写在 README.md 里
+    // 原生运动模糊：生效的快门交给内核（render-pack 的 shutterAngle、shutterSamples，快门从帧起点打开），见 README.md「运动模糊」
     motionBlur: { mode: 'native', auxAt: 'sub0' },
     determinism: 'hash-same-machine',
     // 颜色层是不降噪的样本均值，所以两档都不写 denoise

@@ -56,7 +56,7 @@ fn local_record(r: ptr<function, LocalIntersection>, h: LocalHit, max_hits: u32)
 // 一个命中落在哪个物体上（着色点的 object 的取法，shader_setup_from_hit）
 fn hit_object(h: Hit) -> u32 {
     if (is_proc(h)) { return instance_at(h.inst).info.y; }
-    var a = attrs[h.tri];
+    var a = tri_attr(h.tri);
     if (has(F_INST) && h.inst != NO_INST) { a = inst_attr(instance_at(h.inst), a); }
     return object_of(a);
 }
@@ -75,7 +75,7 @@ fn hit_object(h: Hit) -> u32 {
         if (n.count > 0u) {
             for (var k = 0u; k < n.count; k++) {
                 let ti = n.left_or_first + k;
-                if (hit_self(ti, NO_INST) || object_of(attrs[ti]) != object) { continue; }
+                if (hit_self(ti, NO_INST) || object_of(tri_attr(ti)) != object) { continue; }
                 let x = intersect_tri(o, d, ti, ray.tmax);
                 if (!(x.x > ray.tmin && x.x < ray.tmax)) { continue; }
                 if (max_hits == 0u) {
@@ -148,7 +148,7 @@ fn hit_object(h: Hit) -> u32 {
         if (n.count > 0u) {
             for (var k = 0u; k < n.count; k++) {
                 let ti = n.left_or_first + k;
-                if (hit_self(ti, NO_INST) || object_of(attrs[ti]) != object) { continue; }
+                if (hit_self(ti, NO_INST) || object_of(tri_attr(ti)) != object) { continue; }
                 let x = intersect_tri(o, d, ti, hit.t);
                 if (x.x > t0 && x.x < hit.t) {
                     hit = Hit(x.x, ti, x.y, x.z, NO_INST);
@@ -604,7 +604,7 @@ fn glass_hit(h: Hit, d: vec3<f32>, t: f32) -> GlassAt {
 
 // 北冥：直接读材质记录（Material）的已知例外，上游留下的；清单在 closure.wgsl「读 legacy 的例外清单」。
 fn glass_at(h: Hit, d: vec3<f32>, t: f32) -> GlassAt {
-    var a = attrs[h.tri];
+    var a = tri_attr(h.tri);
     let v0 = tri_verts[h.tri * 3u].xyz;
     var e1 = tri_verts[h.tri * 3u + 1u].xyz - v0;
     var e2 = tri_verts[h.tri * 3u + 2u].xyz - v0;

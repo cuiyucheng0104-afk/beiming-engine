@@ -1589,6 +1589,116 @@ test('--mask-hidden-ids 开关不吞后续参数，紧跟本机路径、私有�
   assert.equal(ok.code, 0, ok.stderr);
 });
 
+const governancePanel = () => ({
+  breakingChanges: { count: 3, threshold: 2, limitExceeded: true },
+  alignmentCommits: { alignmentCount: 1, totalCount: 4, ratio: 0.25, threshold: 0.15, fanoutPaused: true },
+  usageBudget: { dayType: 'regular-b', totalPlanned: 1200, totalActual: 1212, remainingRatio: -0.01, autoMetered: true, reserveWarning: true, overBudget: true },
+  capability: { windowDays: 7, observedDays: 7, deltaPassed: 0, stalledWeek: true, stopNonCapabilityItems: true },
+  boardRejectionCorrelation: { sampleCount: 3, pearsonR: -0.5, status: 'computed' },
+});
+
+test('可控栏只在传入治理数据时展示五项指标，并按题记录当日通过数', () => {
+  const inputs = matrixInputs();
+  inputs.results.push(result('1-1', 'three', 'another', 'pass', 1));
+  const base = buildBoard(inputs);
+  assert.equal(Object.hasOwn(base.fourIndicators.controllability, 'governance'), false);
+  assert.equal(Object.hasOwn(base.history[0], 'passed'), false);
+  assert.doesNotMatch(renderBoardHtml(base), /对齐提交占比/);
+  const governance = governancePanel();
+  assert.equal(Object.hasOwn(buildBoard({ asOf: AS_OF, governance }).history[0], 'passed'), false);
+  const board = buildBoard({ ...inputs, governance });
+  assert.deepEqual(board.fourIndicators.controllability.governance, governance);
+  assert.equal(board.history[0].passed, 2);
+  const next = buildBoard({ asOf: '2026-11-24', history: board.history });
+  assert.equal(next.history[0].passed, 2);
+  const html = renderBoardHtml(board);
+  for (const text of ['3 次（上限 2 次，已超限', '25%，暂停扇出', '余量 -1%，已超预算，停止派发新任务', '产出停滞', '-0.5（3 个样本）']) assert.ok(html.includes(text), text);
+  governance.usageBudget = { ...governance.usageBudget, totalActual: null, remainingRatio: null, autoMetered: false, reserveWarning: false, overBudget: false };
+  governance.boardRejectionCorrelation = { sampleCount: 4, pearsonR: null, status: 'insufficient-data' };
+  assert.match(renderBoardHtml(buildBoard({ ...inputs, governance })), /实耗 未测量/);
+  governance.usageBudget = null;
+  assert.ok(renderBoardHtml(buildBoard({ ...inputs, governance })).includes('日预算'));
+});
+
+test('治理摘要从输入与已落盘看板回读时都拒绝矛盾的计数、状态和未知键', () => {
+  const board = buildBoard({ asOf: AS_OF, governance: governancePanel() });
+  for (const [section, edits] of [
+    ['breakingChanges', { count: -1 }], ['breakingChanges', { limitExceeded: false }],
+    ['alignmentCommits', { ratio: 2 }], ['alignmentCommits', { ratio: 0.2 }], ['alignmentCommits', { threshold: -1 }],
+    ['alignmentCommits', { fanoutPaused: false }], ['alignmentCommits', { totalCount: 0 }],
+    ['usageBudget', { totalPlanned: 1500 }], ['usageBudget', { remainingRatio: 0 }], ['usageBudget', { totalActual: null }],
+    ['usageBudget', { overBudget: false }], ['usageBudget', { reserveWarning: false }], ['usageBudget', { spare: 0 }],
+    ['capability', { observedDays: 8 }], ['capability', { stalledWeek: false }], ['capability', { stopNonCapabilityItems: false }],
+    ['capability', { status: 'inconclusive' }], ['capability', { status: 'unknown' }],
+    ['capability', { status: 'inconclusive', deltaPassed: 1, stalledWeek: false, stopNonCapabilityItems: false }],
+    ['boardRejectionCorrelation', { pearsonR: -2 }], ['boardRejectionCorrelation', { sampleCount: 2 }],
+    ['boardRejectionCorrelation', { pearsonR: null }], ['boardRejectionCorrelation', { status: 'insufficient-data' }],
+  ]) {
+    const governance = governancePanel();
+    Object.assign(governance[section], edits);
+    const bad = structuredClone(board);
+    bad.fourIndicators.controllability.governance = governance;
+    assert.throws(() => buildBoard({ asOf: AS_OF, governance }), isBadArgument);
+    assert.throws(() => renderBoardHtml(bad), isBadArgument);
+  }
+  for (const governance of [null, { ...governancePanel(), extra: true }, Object.create(governancePanel()),
+    { ...governancePanel(), capability: new Proxy({}, { ownKeys() { assert.fail(); } }) },
+    { ...governancePanel(), get usageBudget() { return assert.fail(); } }, JSON.parse('{"__proto__":{}}')]) {
+    assert.throws(() => buildBoard({ asOf: AS_OF, governance }), isBadArgument);
+  }
+});
+
+test('看板保留混合题号历史的未判定态', () => {
+  const governance = governancePanel();
+  Object.assign(governance.capability, { status: 'inconclusive', stalledWeek: false, stopNonCapabilityItems: false });
+  const board = buildBoard({ asOf: AS_OF, governance });
+  assert.deepEqual(board.fourIndicators.controllability.governance.capability, governance.capability);
+  const html = renderBoardHtml(board);
+  assert.match(html, /题号记录不全，停滞未判定/);
+  assert.doesNotMatch(html, /停止非能力事项/);
+});
+
+test('同日重跑和追加历史都用最新成绩重算通过数，缺成绩时保留已有值', () => {
+  const inputs = matrixInputs();
+  const initial = buildBoard({ ...inputs, governance: governancePanel() }).history;
+  const failed = [result('1-1', 'three', 'model-a', 'fail', 0)];
+  for (const [results, expected] of [[inputs.results, 2], [failed, 0], [[], 2]]) {
+    const board = buildBoard({ ...inputs, results });
+    assert.equal(Object.hasOwn(board.history[0], 'passed'), false);
+    const rebuilt = buildBoard({ ...inputs, results, history: initial });
+    assert.equal(rebuilt.history[0].passed, expected);
+    assert.equal(appendBoardHistory(initial, board)[0].passed, expected);
+    assert.equal(appendBoardHistory([], rebuilt)[0].passed, expected);
+  }
+  const zero = buildBoard({ ...inputs, results: failed, history: initial }).history;
+  assert.equal(buildBoard({ asOf: AS_OF, history: zero }).history[0].passed, 0);
+  assert.equal(Object.hasOwn(appendBoardHistory([{ asOf: AS_OF }], buildBoard(inputs))[0], 'passed'), false);
+});
+
+test('看板按整数 token 校验实耗下限与告警，支持通过题号变化', () => {
+  for (const [knownSpent, reserveWarning, overBudget] of [
+    [1020, false, false], [1020.0001, true, false], [1200, true, false], [1200.0001, true, true],
+  ]) {
+    for (const complete of [false, true]) {
+      const governance = governancePanel();
+      Object.assign(governance.capability, { newPassingCount: 1, stalledWeek: false, stopNonCapabilityItems: false });
+      Object.assign(governance.usageBudget, { knownSpent, totalActual: complete ? knownSpent : null, autoMetered: complete,
+        remainingRatio: complete ? (12_000_000 - Math.round(knownSpent * 10_000)) / 12_000_000 : null, reserveWarning, overBudget });
+      const board = buildBoard({ asOf: AS_OF, governance });
+      const html = renderBoardHtml(board);
+      assert.match(html, /窗首未通过的题中有 1 题通过/);
+      assert.equal(html.includes('实耗 未测量'), !complete);
+      assert.equal(html.includes('停止派发新任务'), reserveWarning);
+      assert.equal(html.includes('已超预算'), overBudget);
+      for (const key of ['reserveWarning', 'overBudget']) {
+        const bad = structuredClone(board);
+        bad.fourIndicators.controllability.governance.usageBudget[key] = !governance.usageBudget[key];
+        assert.throws(() => renderBoardHtml(bad), isBadArgument);
+      }
+    }
+  }
+});
+
 test('可控与可复现栏接入每日夜间重建结果：纯函数、静态页、防篡改门禁与 CLI --nightly-report 均向后兼容', (t) => {
   const sampleNightly = {
     ok: true,
@@ -1702,6 +1812,7 @@ test('可控与可复现栏接入每日夜间重建结果：纯函数、静态�
     boardControllability: {
       rebuild: { exact: { passed: 3, total: 3 }, tolerance: { passed: 2, total: 2 }, nightlyLegacy: { passed: 2, total: 2 } },
       nightlyRebuild: sampleNightly,
+      governance: governancePanel(),
     },
   }, null, 2));
   writeFileSync(mismatchReportJson, JSON.stringify({
@@ -1719,6 +1830,7 @@ test('可控与可复现栏接入每日夜间重建结果：纯函数、静态�
   assert.equal(okCli.code, 0, okCli.stderr);
   const written = JSON.parse(readFileSync(join(outDir1, 'board.json'), 'utf8'));
   assert.equal(written.fourIndicators.controllability.nightlyRebuild.ok, true);
+  assert.deepEqual(written.fourIndicators.controllability.governance, governancePanel());
   assert.deepEqual(written.fourIndicators.controllability.rebuild.exact, { passed: 3, total: 3, rate: 1 });
   assert.deepEqual(written.fourIndicators.controllability.rebuild.tolerance, { passed: 2, total: 2, rate: 1 });
 
@@ -1727,6 +1839,44 @@ test('可控与可复现栏接入每日夜间重建结果：纯函数、静态�
 
   const mismatchCli = run(['build', '--as-of', AS_OF, '--out-dir', outDir3, '--nightly-report', mismatchReportJson]);
   assert.equal(mismatchCli.code, 2, '顶层 ok=false 与嵌入 nightlyRebuild.ok=true 矛盾必须拒收');
+
+  const report = JSON.parse(readFileSync(reportJson, 'utf8'));
+  report.governance = { format: 'nightly-governance/0.1', ...governancePanel() };
+  report.governance.breakingChanges.entries = ['one', 'two', 'three'].map(id => ({ id, date: AS_OF, contract: 'render', kind: 'breaking' }));
+  report.governance.usageBudget.columns = {
+    impl: { planned: 564, actual: 1200, delta: 636 }, verify: { planned: 480, actual: 12, delta: -468 },
+    integrate: { planned: 96, actual: 0, delta: -96 }, buffer: { planned: 60, actual: 0, delta: -60 },
+  };
+  const fromReport = () => {
+    writeFileSync(reportJson, JSON.stringify(report));
+    return run(['build', '--as-of', AS_OF, '--out-dir', outDir2, '--nightly-report', reportJson]);
+  };
+  assert.equal(fromReport().code, 0);
+  const details = report.governance, attached = report.boardControllability.governance;
+  for (const g of [details, attached]) Object.assign(g.breakingChanges, { count: 0, limitExceeded: false });
+  assert.equal(fromReport().code, 2, '两份摘要一致也须核对契约明细');
+  for (const g of [details, attached]) Object.assign(g.breakingChanges, { count: 3, limitExceeded: true });
+  const { impl } = details.usageBudget.columns;
+  impl.delta = -636;
+  assert.equal(fromReport().code, 2, '差额符号与实耗矛盾必须拒收');
+  Object.assign(impl, { planned: 600, delta: 600 });
+  assert.equal(fromReport().code, 2, '合计不变也须核对日类型的分栏计划');
+  Object.assign(impl, { planned: 564, delta: 636 });
+  report.boardControllability.governance.breakingChanges.threshold = 1;
+  assert.equal(fromReport().code, 2, '独立合法但不同的治理摘要必须拒收');
+  report.boardControllability.governance.breakingChanges.threshold = 2;
+  report.governance.usageBudget.columns.impl.actual = null;
+  assert.equal(fromReport().code, 2, '分栏缺测时不能采信旧总额');
+  report.governance.usageBudget.columns.impl.actual = 1200;
+  report.governance.breakingChanges.entries[2].id = 'two';
+  assert.equal(fromReport().code, 2, '重复契约变更 id 必须拒收');
+  report.governance.breakingChanges.entries[2].id = '   ';
+  assert.equal(fromReport().code, 2, '纯空白契约变更 id 必须拒收');
+  report.governance.breakingChanges.entries[2].id = 'three';
+  delete report.governance.breakingChanges.entries;
+  assert.equal(fromReport().code, 2, '完整治理快照缺少契约明细必须拒收');
+  for (const g of [details, attached]) Object.assign(g.breakingChanges, { count: 0, limitExceeded: false });
+  assert.equal(fromReport().code, 2, 'count 为 0 时缺少契约明细同样必须拒收');
 });
 
 

@@ -167,7 +167,7 @@ fn shader_setup_from_hit(sd: ptr<function, ShadingPoint>, o: vec3<f32>, d: vec3<
         let v0 = tri_verts[i * 3u].xyz;
         var e1 = tri_verts[i * 3u + 1u].xyz - v0;
         var e2 = tri_verts[i * 3u + 2u].xyz - v0;
-        var a = attrs[i];
+        var a = tri_attr(i);
         var p = v0 + h.u * e1 + h.v * e2;
         if (has(F_INST) && h.inst != NO_INST) {
             let r = instance_at(h.inst);
@@ -216,7 +216,7 @@ fn shader_eval_inputs(sd: ptr<function, ShadingPoint>, o: vec3<f32>, d: vec3<f32
     // @node-graph-dispatch-end
     // 图案节点（F_PATTERN 的内核）：贴图与材质函数之后、闭包之前，照材质记录的 pattern_first、pattern_count 依次求值
     if (has(F_PATTERN) && !is_proc(h)) {
-        var a = attrs[h.tri];
+        var a = tri_attr(h.tri);
         if (has(F_INST) && h.inst != NO_INST) { a = inst_attr(instance_at(h.inst), a); }
         let m = material_at(bitcast<u32>(a.uv.w));
         if (m.pattern_count > 0u) { return shader_eval_pattern(sd, r.inputs, m.pattern_first, m.pattern_count); }
@@ -275,7 +275,7 @@ fn local_hit_geometry(h: LocalHit) -> LocalGeom {
     let v0 = tri_verts[i * 3u].xyz;
     var e1 = tri_verts[i * 3u + 1u].xyz - v0;
     var e2 = tri_verts[i * 3u + 2u].xyz - v0;
-    var a = attrs[i];
+    var a = tri_attr(i);
     var p = v0 + h.u * e1 + h.v * e2;
     if (has(F_INST) && h.inst != NO_INST) {
         let r = instance_at(h.inst);
@@ -294,6 +294,14 @@ fn local_hit_geometry(h: LocalHit) -> LocalGeom {
     return g;
 }
 
+// The two tangent projection axes affect the finite-sample bevel normal. Construct them in
+// Cycles' Z-up frame, then rotate them back with the same axis conversion as the scene exporter.
+fn bevel_disk_basis(N: vec3f) -> Orthonormals {
+    let basis = make_orthonormals(vec3f(N.x, -N.z, N.y));
+    return Orthonormals(vec3f(basis.a.x, basis.a.z, -basis.a.y),
+                        vec3f(basis.b.x, basis.b.z, -basis.b.y));
+}
+
 // kernel/svm/bevel.h:97-288: svm_bevel。在着色点周围的同一个物体表面上取点，平均那里的法线。Cycles 的镜像物体把 hit_Ng 取反，
 // 它只进 |dot|，这里不翻。返回闭包用的法线
 fn svm_bevel(sd: ptr<function, ShadingPoint>, radius: f32, num_samples: u32) -> vec3<f32> {
@@ -302,11 +310,11 @@ fn svm_bevel(sd: ptr<function, ShadingPoint>, radius: f32, num_samples: u32) -> 
     if (state.min_ray_pdf < 8.0) { return (*sd).N; }
     var lcg_state = lcg_state_init(state.rng_pixel, state.rng_offset, state.sample, 0x64c6a40eu);
     var sum_N = vec3<f32>(0.0);
+    let onb = bevel_disk_basis((*sd).Ng);
     for (var sample = 0u; sample < num_samples; sample++) {
         var rand_disk = path_branched_rng_2D(sample, num_samples, PRNG_SURFACE_BEVEL);
         // 在局部坐标系里随机取一根轴，再在圆盘上取点
         var disk_N = (*sd).Ng;
-        let onb = make_orthonormals(disk_N);
         var disk_T = onb.a;
         var disk_B = onb.b;
         var pick_pdf_N: f32;
@@ -926,7 +934,7 @@ fn shader_setup_closures(sd: ptr<function, ShadingPoint>, inputs: ShaderInputs) 
         (*sd).emission = vec3<f32>(0.0);
         (*sd).num_closure = 0u;
         if (is_proc(h)) { return; }
-        var a = attrs[h.tri];
+        var a = tri_attr(h.tri);
         if (has(F_INST) && h.inst != NO_INST) { a = inst_attr(instance_at(h.inst), a); }
         let mi = bitcast<u32>(a.uv.w);
         // @closure-graph-dispatch-begin
@@ -949,7 +957,7 @@ fn shader_eval_shadow(h: Hit, d: vec3<f32>, t: f32) -> vec3<f32> {
 // 北冥：统一 Cycles 透明与光滑薄壁玻璃阴影求值入口（仅在 n2_closures 变体编入，复用单份着色点与几何法线，零二次光线）。
 @if(n2_closures) fn shader_eval_shadow_cycles(h: Hit, o: vec3<f32>, d: vec3<f32>, out_ng: ptr<function, vec3<f32>>) -> vec3<f32> {
     if (is_proc(h)) { return vec3<f32>(0.0); }
-    var a = attrs[h.tri];
+    var a = tri_attr(h.tri);
     if (has(F_INST) && h.inst != NO_INST) { a = inst_attr(instance_at(h.inst), a); }
     let mi = bitcast<u32>(a.uv.w);
     let m = material_at(mi);
@@ -1123,7 +1131,7 @@ fn obj_power(a: TriAttr) -> f32 { return object_at(object_of(a) * OBJECT_STRIDE)
 
 // Inputs at a point of triangle ti (barycentrics u, v) for material functions outside full shading (alpha, NEE).
 fn mat_in_at(ti: u32, u: f32, v: f32, view: vec3<f32>, lod: f32) -> MatIn {
-    let a = attrs[ti];
+    let a = tri_attr(ti);
     let m = material_at(bitcast<u32>(a.uv.w));
     let w = 1.0 - u - v;
     let v0 = tri_verts[ti * 3u].xyz;
@@ -1163,7 +1171,7 @@ const MIRROR_ROUGHNESS: f32 = 0.3;
 // the model instance a pool triangle belongs to (its scale shifts the texel density, as in `inst_attr`), or NO_INST.
 // 北冥：直接读材质记录（Material）的已知例外，上游留下的；清单在 closure.wgsl「读 legacy 的例外清单」。
 fn alpha_pass(ti: u32, inst: u32, u: f32, v: f32, t: f32) -> bool {
-    let a = attrs[ti];
+    let a = tri_attr(ti);
     let m = material_at(bitcast<u32>(a.uv.w));
     var alpha = m.base_color.a;
     var lod = mesh_lod(a, m) + log2(max(t * 2.0 * P.cam_pos.w / lod_height(), 1e-7)) - LOD_BIAS;
@@ -1238,7 +1246,7 @@ fn surface(o: vec3<f32>, d: vec3<f32>, h: Hit, width: f32) -> SurfaceEval {
     let v0 = tri_verts[i * 3u].xyz;
     var e1 = tri_verts[i * 3u + 1u].xyz - v0;
     var e2 = tri_verts[i * 3u + 2u].xyz - v0;
-    var a = attrs[i];
+    var a = tri_attr(i);
     if (has(F_INST) && h.inst != NO_INST) {
         let r = instance_at(h.inst);
         e1 = inst_vec(r, e1);

@@ -152,15 +152,15 @@ static float ref_noise_fbm_3d(const float *i, const bool normalize)
   return stack[3];
 }
 
-/* 色带：Cycles 的 rgb_ramp_lookup（插值、不外推）查一张 RAMP_TABLE_SIZE 格的表。表照 Blender 同步色带时的取法建（两个色标、
+/* 色带：Blender 同步色带时将 RAMP_TABLE_SIZE 个区间的两个端点都纳入表。表照 Blender 同步色带时的取法建（两个色标、
  * 线性；Blender 的 BKE_colorband_evaluate 不在 Cycles 源码里，这一段与 svm.wgsl 的 ramp_linear2_at 同一个式子） */
 static float3 ref_ramp(const float *i)
 {
   const float p0 = i[1], p1 = i[5];
   const float3 c0 = get3(i + 2), c1 = get3(i + 6);
-  packed_float3 table[RAMP_TABLE_SIZE];
-  for (int k = 0; k < RAMP_TABLE_SIZE; k++) {
-    const float x = float(k) / float(RAMP_TABLE_SIZE - 1);
+  packed_float3 table[RAMP_TABLE_SIZE + 1];
+  for (int k = 0; k <= RAMP_TABLE_SIZE; k++) {
+    const float x = float(k) / float(RAMP_TABLE_SIZE);
     float3 c;
     if (x <= p0) {
       c = c0;
@@ -174,7 +174,7 @@ static float3 ref_ramp(const float *i)
     }
     table[k] = c;
   }
-  return rgb_ramp_lookup(table, i[0], true, false, RAMP_TABLE_SIZE);
+  return rgb_ramp_lookup(table, i[0], true, false, RAMP_TABLE_SIZE + 1);
 }
 
 /* 多色标色带（2..16 色标，LINEAR / RGB）：i[0]=fac，i[1]=实际色标数 count（2..16），
@@ -189,9 +189,9 @@ static float3 ref_ramp16(const float *i)
     col[s] = get3(i + 2 + 4 * s);
     pos[s] = i[2 + 4 * s + 3];
   }
-  packed_float3 table[RAMP_TABLE_SIZE];
-  for (int k = 0; k < RAMP_TABLE_SIZE; k++) {
-    const float x = float(k) / float(RAMP_TABLE_SIZE - 1);
+  packed_float3 table[RAMP_TABLE_SIZE + 1];
+  for (int k = 0; k <= RAMP_TABLE_SIZE; k++) {
+    const float x = float(k) / float(RAMP_TABLE_SIZE);
     float3 c;
     if (x <= pos[0]) {
       c = col[0];
@@ -213,7 +213,7 @@ static float3 ref_ramp16(const float *i)
     }
     table[k] = c;
   }
-  return rgb_ramp_lookup(table, i[0], true, false, RAMP_TABLE_SIZE);
+  return rgb_ramp_lookup(table, i[0], true, false, RAMP_TABLE_SIZE + 1);
 }
 
 /* 相机数据的 View Distance：worldtocamera 取「平移到 t = i[3..5]、照 i[6..8] 的欧拉角转 R」的相机矩阵的逆，即 [Rᵀ | −Rᵀ·t]
@@ -247,15 +247,17 @@ static float ref_camera_distance(const float *i)
 static float3 ref_bump(const float *i, const bool invert, const bool linked_normal = false)
 {
   ShaderData sd = {};
-  sd.N = linked_normal ? make_float3(0.0f, 0.0f, 1.0f) : get3(i);
-  sd.Ng = get3(i + 3);
+  // The graph supplies Y-up normals; the Cycles kernel constructs its tangent frame in Z-up.
+  const float3 normal = make_float3(i[0], -i[2], i[1]);
+  sd.N = linked_normal ? make_float3(0.0f, 0.0f, 1.0f) : normal;
+  sd.Ng = make_float3(i[3], -i[5], i[4]);
   sd.dP = i[6];
   float stack[SVM_STACK_SIZE] = {};
   stack[0] = i[7];
   stack[1] = i[8];
   stack[2] = i[9];
   if (linked_normal) {
-    stack_store_float3(stack, 6, get3(i));
+    stack_store_float3(stack, 6, normal);
   }
   SVMNodeSetBump node = {};
   node.strength = svm_const(i[10]);
@@ -270,7 +272,8 @@ static float3 ref_bump(const float *i, const bool invert, const bool linked_norm
   node.out_offset = 3;
   node.bump_state_offset = SVM_STACK_INVALID;
   svm_node_set_bump<KERNEL_FEATURE_NODE_BUMP>(kg, &sd, stack, node);
-  return stack_load_float3(stack, 3);
+  const float3 n = stack_load_float3(stack, 3);
+  return make_float3(n.x, n.z, -n.y);
 }
 
 static float3 ref_vector_math_vector(const NodeVectorMathType type, const float *i)

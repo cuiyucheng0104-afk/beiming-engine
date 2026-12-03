@@ -197,6 +197,10 @@ fn differential_from_compact(D: vec3f, dD: f32) -> Differential3 {
   return Differential3(dD * o.a, dD * o.b);
 }
 
+// make_orthonormals chooses an axis in Cycles' Z-up frame; finite height offsets depend on that choice.
+fn svm_world_to_cycles(v: vec3f) -> vec3f { return vec3f(v.x, -v.z, v.y); }
+fn svm_world_from_cycles(v: vec3f) -> vec3f { return vec3f(v.x, v.z, -v.y); }
+
 // kernel/util/differential.h: differential_transfer_compact。沿射线传输距离 ray_t 后的紧凑微分宽度。
 fn differential_transfer_compact(ray_dP: f32, ray_dD: f32, ray_t: f32) -> f32 {
   return ray_dP + ray_t * ray_dD;
@@ -661,16 +665,11 @@ fn svm_geometry_normal(N: vec3f) -> vec3f {
 // ------------------------------------------------------------------------------------------------
 // 色带、向量数学、相机数据
 
-// kernel/types.h: RAMP_TABLE_SIZE
-const RAMP_TABLE_SIZE: i32 = 256;
+// Blender samples both ends of 256 intervals. RGBRampNode::compile passes the sample count to SVM.
+const RAMP_TABLE_SIZE: i32 = 257;
 
-// 色带表第 i 格的位置：与处理器上的 float(i) / 255 逐位相同。两个色标挨得近时色带很陡，位置差一个末位颜色就差到 1e-4。
-// WGSL 的除法不保证正确舍入，用 fma 求出精确余数再修一次。
 fn ramp_table_x(i: i32) -> f32 {
-  let n = f32(i);
-  let d = f32(RAMP_TABLE_SIZE - 1);
-  let q = n / d;
-  return q + fma(-q, d, n) / d;
+  return f32(i) / f32(RAMP_TABLE_SIZE - 1);
 }
 
 // 色带单段线性插值（Blender BKE_colorband_evaluate，LINEAR / RGB）：p0 <= x < p1，fac = (x − p1) / (p0 − p1)。
@@ -793,8 +792,9 @@ fn signf(f: f32) -> f32 {
 // kernel/svm/displace.h: svm_node_set_bump。不在物体空间（use_object_space 为假）；没有置换，取 bump_state_offset 无效那一支：
 // dP 由紧凑微分沿几何法线展开（differential_from_compact(sd->Ng, sd->dP)）。normal_in 是 Normal 输入（没接时是着色法线），
 // scale 是 Distance 输入，h_c、h_x、h_y 是高度在中心与偏 dx、dy 处的值。
-fn svm_node_set_bump(normal_in: vec3f, Ng: vec3f, dP_compact: f32, h_c: f32, h_x: f32, h_y: f32, strength_in: f32, scale_in: f32, invert: bool, bump_filter_width: f32) -> vec3f {
-  let dP = differential_from_compact(Ng, dP_compact);
+fn svm_node_set_bump(normal_world: vec3f, Ng: vec3f, dP_compact: f32, h_c: f32, h_x: f32, h_y: f32, strength_in: f32, scale_in: f32, invert: bool, bump_filter_width: f32) -> vec3f {
+  let normal_in = svm_world_to_cycles(normal_world);
+  let dP = differential_from_compact(svm_world_to_cycles(Ng), dP_compact);
   let Rx = cross(dP.dy, normal_in);
   let Ry = cross(normal_in, dP.dx);
   let det = dot(dP.dx, Rx);
@@ -804,9 +804,9 @@ fn svm_node_set_bump(normal_in: vec3f, Ng: vec3f, dP_compact: f32, h_c: f32, h_x
   let strength = max(strength_in, 0.0);
   var normal_out = safe_normalize_fallback(bump_filter_width * absdet * normal_in - scale * signf(det) * surfgrad, vec3f(0.0));
   if (all(normal_out == vec3f(0.0))) {
-    return normal_in;
+    return normal_world;
   }
-  return normalize_ccl(strength * normal_out + (1.0 - strength) * normal_in);
+  return svm_world_from_cycles(normalize_ccl(strength * normal_out + (1.0 - strength) * normal_in));
 }
 
 // ------------------------------------------------------------------------------------------------

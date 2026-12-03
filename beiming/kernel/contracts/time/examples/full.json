@@ -214,6 +214,45 @@
         }
       ],
       "accumulation": {}
+    },
+    {
+      "frame": 63,
+      "shot": "s02",
+      "f": 15,
+      "shutterAngleDeg": 180,
+      "shutterPosition": "center",
+      "samples": [
+        {
+          "frame": 62,
+          "sub": 0.875,
+          "shot": "s02"
+        },
+        {
+          "frame": 63,
+          "sub": 0.125,
+          "shot": "s02"
+        }
+      ],
+      "accumulation": {}
+    },
+    {
+      "frame": 64,
+      "shot": "s02",
+      "f": 16,
+      "shutterAngleDeg": 180,
+      "shutterPosition": "end",
+      "samples": [
+        {
+          "frame": 63,
+          "sub": 0.5,
+          "shot": "s02"
+        },
+        {
+          "frame": 63,
+          "sub": 0.9,
+          "shot": "s02"
+        }
+      ]
     }
   ],
   "holds": [

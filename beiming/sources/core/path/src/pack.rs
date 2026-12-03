@@ -15,6 +15,7 @@ use glam::{Mat4, Vec3, Vec3A};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// 结构不合契约（过不了结构定义，或违反了没有专用码的条文）。错误码表里没有场景包专用的通用码，借用这一个。
 pub const BAD_VALUE: &str = "contract.bad-value";
@@ -26,6 +27,9 @@ pub const UNKNOWN_NODE: &str = "contract.unknown-node";
 pub const UNSUPPORTED: &str = "contract.unsupported-input";
 /// 调用参数出了值域（例如帧号不在包里）。
 pub const BAD_ARGUMENT: &str = "usage.bad-argument";
+/// 北冥：core-render 以 `--pack-only`（纯数据模式）或没有编特性 script-runtime 运行时，收到脚本 / 场景包之外的请求（错误码表
+/// `contract.pack-only-violation`，退出码 4）。见 main.rs `pack_only_violation`。
+pub const PACK_ONLY_VIOLATION: &str = "contract.pack-only-violation";
 
 /// 读入场景包时的一个错：错误码、出错字段的路径（如 `lights[2].watts`，整个包的毛病是空串）、说明。
 #[derive(Debug, Clone, PartialEq)]
@@ -671,6 +675,29 @@ impl Table {
     }
 }
 
+/// 场景包可选等距柱状环境贴图声明（`world.env`）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldEnvSpec {
+    pub file: String,
+    pub width: u32,
+    pub height: u32,
+    pub strength: f64,
+}
+
+/// 校验并读入后的等距柱状环境贴图（线性 RGB f32 已乘 `strength`，扩展为 GPU 用的 RGBA f32）。
+#[derive(Clone, Debug)]
+pub struct WorldEnv {
+    pub spec: WorldEnvSpec,
+    pub texels: Vec<[f32; 4]>,
+    pub brightest: f32,
+}
+
+/// 等距环境贴图单边上限，防止恶意清单申请过大纹理。
+const ENV_MAX_DIM: u64 = 16384;
+/// GPU `env_tex` 使用 `Rgba16Float` 纹理（见 `gpu::Gpu::write_env_texels`），单通道最大可表示辐射度 65000.0；
+/// 超限时显式拒收而非静默削平，且加载时经 `f16` 往返量化，确保重要性采样 CDF 与 GPU 纹理完全一致。
+pub const ENV_MAX_TEXEL: f32 = 65000.0;
+
 /// 一个读进来、校验过的场景包。
 #[derive(Clone, Debug)]
 pub struct Pack {
@@ -692,6 +719,8 @@ pub struct Pack {
     pub world_color: [f64; 3],
     pub world_visible: bool,
     pub world_volume: Option<Volume>,
+    pub world_env_spec: Option<WorldEnvSpec>,
+    pub world_env: Option<Arc<WorldEnv>>,
     pub near: f64,
     pub far: f64,
     pub sensor_height: Option<f64>,
@@ -699,6 +728,9 @@ pub struct Pack {
     pub frames_instances: Table,
     pub frames_camera: Table,
     pub frames_lights: Table,
+    /// 北冥：开着快门渲的这一帧里每行实例在快门窗口里动不动（`rows_in_motion`）；不开快门时空的。动的那一行的网格只被它用时
+    /// 也不把法线烘进世界空间（`kernel_geometry`）。
+    pub in_motion: Vec<bool>,
 }
 
 // ------------------------------------------------------------------------------------------ 清单
@@ -825,10 +857,11 @@ pub fn parse_manifest(v: &Value) -> R<Pack> {
 
     // world
     let w = object(&top["world"], "world")?;
-    only(w, "world", &["color", "visibleToCamera", "volume"])?;
+    only(w, "world", &["color", "visibleToCamera", "volume", "env"])?;
     let world_color = rgb(need(w, "world", "color")?, "world.color", false)?;
     let world_visible = boolean(need(w, "world", "visibleToCamera")?, "world.visibleToCamera")?;
     let world_volume = w.get("volume").map(|v| parse_volume(v, "world.volume")).transpose()?;
+    let world_env_spec = w.get("env").map(|v| parse_world_env(v, "world.env")).transpose()?;
 
     // camera
     let c = object(&top["camera"], "camera")?;
@@ -959,6 +992,8 @@ pub fn parse_manifest(v: &Value) -> R<Pack> {
         world_color,
         world_visible,
         world_volume,
+        world_env_spec,
+        world_env: None,
         near,
         far,
         sensor_height,
@@ -966,6 +1001,7 @@ pub fn parse_manifest(v: &Value) -> R<Pack> {
         frames_instances,
         frames_camera,
         frames_lights,
+        in_motion: vec![],
     })
 }
 
@@ -1084,6 +1120,32 @@ fn value_name(v: &Value, at: &str) -> R<String> {
         return Err(bad(at, format!("{s:?} 不是值名（小写字母开头的字母和数字）")));
     }
     Ok(s.to_string())
+}
+
+fn parse_world_env(v: &Value, at: &str) -> R<WorldEnvSpec> {
+    let o = object(v, at)?;
+    only(o, at, &["file", "size", "strength"])?;
+    let file = rel_path(need(o, at, "file")?, &join(at, "file"), ".f32")?;
+    let sz_at = join(at, "size");
+    let sz = array(need(o, at, "size")?, &sz_at)?;
+    if sz.len() != 2 {
+        return Err(bad(&sz_at, format!("必须正好 2 个正整数 [宽, 高]，现在有 {} 个", sz.len())));
+    }
+    let width = integer(&sz[0], &idx(&sz_at, 0), 1)?;
+    let height = integer(&sz[1], &idx(&sz_at, 1), 1)?;
+    if width > ENV_MAX_DIM || height > ENV_MAX_DIM {
+        return Err(fail(UNSUPPORTED, &sz_at, format!("环境贴图尺寸 {width}×{height} 超过单边上限 {ENV_MAX_DIM}")));
+    }
+    let bytes = width.checked_mul(height).and_then(|n| n.checked_mul(12)).ok_or_else(|| bad(&sz_at, "环境贴图字节数溢出"))?;
+    if bytes > FILE_MAX {
+        return Err(bad(&sz_at, format!("环境贴图按尺寸计 {bytes} 字节，超过单个文件上限 {FILE_MAX}")));
+    }
+    let strength = match o.get("strength") {
+        Some(x) => non_negative(x, &join(at, "strength"))?,
+        None => 1.0,
+    };
+    check_f32_finite(strength, &join(at, "strength"))?;
+    Ok(WorldEnvSpec { file, width: width as u32, height: height as u32, strength })
 }
 
 fn parse_volume(v: &Value, at: &str) -> R<Volume> {
@@ -1701,7 +1763,51 @@ pub fn load(dir: &Path) -> R<Pack> {
     let (geometry, zero) = read_glb(&glb, &p.meshes)?;
     p.geometry = geometry;
     p.zero_normals = zero;
+
+    // 等距柱状环境贴图（可选 world.env）
+    if let Some(spec) = p.world_env_spec.clone() {
+        p.world_env = Some(Arc::new(load_world_env(&root, &spec)?));
+    }
     Ok(p)
+}
+
+/// 读入并校验 `world.env` 等距柱状线性 RGB f32 文件（行主序 `[height, width, 3]`，无文件头），
+/// 逐像素校验有限非负并乘以 `strength`，构建 GPU 纹理所需的 RGBA f32 数组与最亮亮度。
+fn load_world_env(root: &Path, spec: &WorldEnvSpec) -> R<WorldEnv> {
+    let pixels = (spec.width as u64).checked_mul(spec.height as u64).ok_or_else(|| bad("world.env.size", "环境贴图像素数溢出"))?;
+    let want = pixels.checked_mul(12).ok_or_else(|| bad("world.env.size", "环境贴图字节数溢出"))?;
+    let raw = read_file(root, &spec.file, "world.env.file", Some(want))?;
+    let s = spec.strength as f32;
+    let mut texels = Vec::with_capacity(pixels as usize);
+    let mut brightest = 0.0f32;
+    for (pi, chunk) in raw.chunks_exact(12).enumerate() {
+        let mut rgb = [0.0f32; 3];
+        for c in 0..3 {
+            let b = &chunk[c * 4..c * 4 + 4];
+            let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            if !v.is_finite() || v < 0.0 {
+                return Err(bad("world.env.file", format!("{} 第 {pi} 像素分量 {c} 是 {v}，必须是有限非负 f32", spec.file)));
+            }
+            let scaled = v * s;
+            if !scaled.is_finite() || scaled > ENV_MAX_TEXEL {
+                return Err(fail(
+                    UNSUPPORTED,
+                    "world.env.file",
+                    format!(
+                        "{} 第 {pi} 像素分量 {c} 乘以强度 {s} 后为 {scaled}，超出 GPU 环境纹理（Rgba16Float）上限 {ENV_MAX_TEXEL}",
+                        spec.file
+                    ),
+                ));
+            }
+            rgb[c] = half::f16::from_f32(scaled).to_f32();
+        }
+        let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        if lum > brightest {
+            brightest = lum;
+        }
+        texels.push([rgb[0], rgb[1], rgb[2], 1.0]);
+    }
+    Ok(WorldEnv { spec: spec.clone(), texels, brightest })
 }
 
 /// 每帧状态表的值域：矩阵的第 4、8、12 个数是 0、第 16 个是 1，fovY 在 (0, π)，focusDist、fstop 大于 0，watts 不小于 0；
@@ -1784,8 +1890,9 @@ pub fn det3(m: &[f32]) -> f64 {
     m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5])
 }
 
-/// 一个访问器的数：只认 GLB 自带的二进制块，每一个读取都先查边界。
-fn accessor_values(a: &gltf::Accessor, blob: &[u8], at: &str, what: &str, comps: usize, float: bool) -> R<Vec<f64>> {
+/// 一个访问器的数：只认 GLB 自带的二进制块，每一个读取都先查边界。北冥：直接解成原生的类型（`f32` 或 `u32`），不经双精度中转
+/// （值不变：单精度与 32 位以内的无符号整数换成双精度再换回来本来就逐位相同）。
+fn accessor_values<T: Copy>(a: &gltf::Accessor, blob: &[u8], at: &str, what: &str, comps: usize, float: bool, get: fn(&[u8]) -> T) -> R<Vec<T>> {
     use gltf::accessor::{DataType, Dimensions};
     let dims_ok = matches!((comps, a.dimensions()), (3, Dimensions::Vec3) | (1, Dimensions::Scalar));
     let size = match (a.data_type(), float) {
@@ -1817,12 +1924,7 @@ fn accessor_values(a: &gltf::Accessor, blob: &[u8], at: &str, what: &str, comps:
         for c in 0..comps {
             let o = start + i * stride + c * size;
             let b = o.checked_add(size).and_then(|e| blob.get(o..e)).ok_or_else(|| bad(at, format!("{what} 的访问器越出了二进制块")))?;
-            out.push(match (size, float) {
-                (4, true) => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
-                (4, false) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
-                (2, _) => u16::from_le_bytes([b[0], b[1]]) as f64,
-                _ => b[0] as f64,
-            });
+            out.push(get(b));
         }
     }
     Ok(out)
@@ -1856,14 +1958,22 @@ pub fn read_glb(bytes: &[u8], meshes: &[Mesh]) -> R<(Vec<world::Geometry>, usize
         }
         let pos_a = pr.get(&gltf::Semantic::Positions).ok_or_else(|| bad(&mat, format!("网格 {} 没有 POSITION", m.name)))?;
         let nrm_a = pr.get(&gltf::Semantic::Normals).ok_or_else(|| bad(&mat, format!("网格 {} 没有 NORMAL", m.name)))?;
-        let pos = accessor_values(&pos_a, blob, &mat, "POSITION", 3, true)?;
-        let nrm = accessor_values(&nrm_a, blob, &mat, "NORMAL", 3, true)?;
+        let f32s = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let pos = accessor_values(&pos_a, blob, &mat, "POSITION", 3, true, f32s)?;
+        let nrm = accessor_values(&nrm_a, blob, &mat, "NORMAL", 3, true, f32s)?;
         let n = pos.len() / 3;
         if nrm.len() != pos.len() {
             return Err(bad(&mat, format!("网格 {} 的 NORMAL 有 {} 个、POSITION 有 {n} 个", m.name, nrm.len() / 3)));
         }
         let indices: Vec<u32> = match pr.indices() {
-            Some(ia) => accessor_values(&ia, blob, &mat, "下标", 1, false)?.into_iter().map(|x| x as u32).collect(),
+            Some(ia) => {
+                let get: fn(&[u8]) -> u32 = match ia.data_type() {
+                    gltf::accessor::DataType::U32 => |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    gltf::accessor::DataType::U16 => |b| u16::from_le_bytes([b[0], b[1]]) as u32,
+                    _ => |b| b[0] as u32,
+                };
+                accessor_values(&ia, blob, &mat, "下标", 1, false, get)?
+            }
             None => (0..n as u32).collect(),
         };
         if indices.len() % 3 != 0 {
@@ -1879,9 +1989,9 @@ pub fn read_glb(bytes: &[u8], meshes: &[Mesh]) -> R<(Vec<world::Geometry>, usize
         if tris != m.tris {
             return Err(bad(&join(&mat, "tris"), format!("清单写 {} 个三角形，几何文件里的网格 {} 是 {tris} 个", m.tris, m.name)));
         }
-        let normals: Vec<f32> = nrm.iter().map(|x| *x as f32).collect();
-        zero += indices.iter().filter(|&&k| normals[k as usize * 3..k as usize * 3 + 3] == [0.0; 3]).count();
-        out.push(world::Geometry { positions: pos.iter().map(|x| *x as f32).collect(), normals, uvs: vec![0.0; n * 2], indices, groups: vec![], colors: vec![] });
+        zero += indices.iter().filter(|&&k| nrm[k as usize * 3..k as usize * 3 + 3] == [0.0; 3]).count();
+        // 北冥：场景包没有贴图坐标，`uvs` 留空（不分配一份全 0）
+        out.push(world::Geometry { positions: pos.into(), normals: nrm, uvs: vec![], indices: indices.into(), groups: vec![], colors: vec![] });
     }
     Ok((out, zero))
 }
@@ -2070,7 +2180,7 @@ pub const CYCLES_NORMAL_PACKING: bool = true;
 
 /// 第 `k` 帧给内核的几何：法线照 Cycles 过一遍存储精度。每个顶点法线编成 `packed_normal` 的码（blender/mesh.cpp:672、:765）；
 /// 只被一行实例用的网格（Cycles 的 `apply_static_transforms`，scene/object.cpp:1172-1238：几何只有一个使用者、没有次表面、
-/// 没有真位移、不细分、不开运动模糊，场景包都满足；变换是恒等时 Object::apply_transform 直接返回）再照 `Mesh::apply_transform`
+/// 没有真位移、不细分，场景包都满足；开着运动模糊时快门里动的物体不烘（`Pack::in_motion`）；变换是恒等时 Object::apply_transform 直接返回）再照 `Mesh::apply_transform`
 /// 把码烘进世界空间（解码、乘逆转置、归一化、再编码）。内核拿到的是 SIMD 版解码出来的法线（Cycles 在处理器上取法线用它）。
 /// 内核仍按实例矩阵在渲染时变换法线，所以烘过的世界空间法线 nw 换回模型空间存：n′ = normalize(Lᵀ·nw)（L 是实例矩阵的线性
 /// 部分），内核的法线矩阵 (L⁻¹)ᵀ 乘回去就是 nw（只差单精度的舍入，远小于编码的步长）。位置不烘（照旧由实例矩阵变换）：
@@ -2088,7 +2198,8 @@ fn kernel_geometry(p: &Pack, k: usize) -> Vec<world::Geometry> {
         .iter()
         .enumerate()
         .map(|(gi, g)| {
-            let mut g = g.clone();
+            // 北冥：顶点与下标共享包里的那一份（`Arc`），只有法线每帧另算一份
+            let mut g = world::Geometry { positions: g.positions.clone(), normals: g.normals.clone(), uvs: g.uvs.clone(), indices: g.indices.clone(), groups: g.groups.clone(), colors: g.colors.clone() };
             if !CYCLES_NORMAL_PACKING {
                 return g;
             }
@@ -2096,7 +2207,7 @@ fn kernel_geometry(p: &Pack, k: usize) -> Vec<world::Geometry> {
             const UNIT: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
             let m = if users[gi] == 0 { &UNIT[..] } else { p.frames_instances.row(k, user[gi]) };
             let l = glam::DMat3::from_cols_array(&[m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]].map(|x| x as f64));
-            let bake = users[gi] == 1 && l.determinant() != 0.0 && m.iter().zip(&UNIT).any(|(a, b)| a != b);
+            let bake = users[gi] == 1 && !p.in_motion.get(user[gi]).copied().unwrap_or(false) && l.determinant() != 0.0 && m.iter().zip(&UNIT).any(|(a, b)| a != b);
             // 逆转置的行（transform_direction 按行乘），双精度求再存成单精度
             let nt = l.inverse().transpose();
             let ntfm = [0, 1, 2].map(|r| [0, 1, 2].map(|c| nt.col(c)[r] as f32));
@@ -2253,8 +2364,9 @@ pub fn world_at(p: &Pack, k: usize, size: (u32, u32)) -> Result<world::World> {
     w.set_environment(desc::Environment {
         sky: desc::Sky::Color { color: p.world_color.map(|x| x as f32), intensity: 1.0, sky_light_intensity: 1.0 },
         fog: None,
-        // 背景对相机不可见：相机直接看到黑色（透明度归输出通道）
-        background: (!p.world_visible).then_some([0.0; 3]),
+        // 背景对相机不可见：常量世界沿用既有语义；使用 world.env 时由 background_transparent 处理相机射线，
+        // 避免 F_BACKGROUND 截断光滑镜面（pdf == 0）对环境贴图的反射
+        background: (!p.world_visible && p.world_env_spec.is_none()).then_some([0.0; 3]),
         wetness: 0.0,
         rain: 0.0,
         cloud_cover: 0.0,
@@ -2458,6 +2570,46 @@ pub fn build(p: &Pack, k: usize, size: (u32, u32), preset: Option<&str>, presets
     Ok(Built { scene: sc, placed })
 }
 
+/// 若场景包带 `world.env`，把已校验的等距柱状环境贴图与重要性采样 CDF 写入 `Prepared` 与 `Params`，
+/// 直接复用内核既有 `env_tex + env_cdf` MIS 通道（零着色器改动、零 FEAT 位）。
+pub fn apply_world_env(env: Option<&WorldEnv>, prep: &mut crate::Prepared, params: &mut crate::gpu::Params) {
+    let Some(env) = env else { return };
+    let map = crate::gpu::EnvMap {
+        width: env.spec.width,
+        height: env.spec.height,
+        texels: env.texels.clone(),
+    };
+    let cdf = crate::build_env_cdf(&map);
+    let baked = crate::SkyBaked {
+        env: map,
+        color: Vec3::ZERO,
+        has_env: true,
+        sun: None,
+    };
+    baked.write(params, prep.env_nee_floor);
+    if env.brightest <= 0.0 {
+        params.counts2[1] = 0;
+    }
+    prep.env = baked.env;
+    prep.env_cdf = cdf;
+}
+
+/// 渲染/上传前校验 `world.env` 尺寸不超过当前显卡设备的 2D 纹理单边上限，避免创建纹理时驱动报错。
+pub fn check_world_env_limits(env: Option<&WorldEnv>, max_texture_dimension_2d: u32) -> std::result::Result<(), PackError> {
+    let Some(env) = env else { return Ok(()) };
+    if env.spec.width > max_texture_dimension_2d || env.spec.height > max_texture_dimension_2d {
+        return Err(fail(
+            UNSUPPORTED,
+            "world.env.size",
+            format!(
+                "环境贴图尺寸 {}×{} 超出当前显卡 2D 纹理上限 {max_texture_dimension_2d}",
+                env.spec.width, env.spec.height
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// 渲染前查一次：软件求交（`hwrt` 为假）把实例摊平成世界空间的三角形，节点图的物体坐标拿不到实例的矩阵，会悄悄算成世界坐标，
 /// 噪声与凹凸在物体表面上滑动。`build` 记下了这种实例（`Scene::object_space`）时报 `contract.unsupported-input`。
 pub fn check_traversal(sc: &scene::Scene, hwrt: bool) -> std::result::Result<(), PackError> {
@@ -2467,47 +2619,193 @@ pub fn check_traversal(sc: &scene::Scene, hwrt: bool) -> std::result::Result<(),
     }
 }
 
-/// 北冥：运动模糊的一个时刻（快门开着时颜色样本用的场景）：第 `k` 帧起点之后 `t` 帧（[0, 1)）的状态建成内核的场景。
-/// 每帧状态表的第 k 行是第 k 帧起点的状态（场景包契约第 6 节），帧与帧之间的时刻取相邻两行插值：实例与相机的矩阵照 Cycles
-/// 变换分解后插值（`cycles_transform::interpolate`：旋转走球面插值、平移与缩放线性，不是矩阵逐项线性插值）。Cycles 自己的
-/// 关键帧是快门打开、正中、关闭三个时刻各求一次场景（blender/object.cpp 第 601 到 688 行，物体的运动步数默认 1），在它们之间
-/// 用同一个插值；场景包里只有整帧的状态，所以这里的两个关键帧是第 k、k + 1 帧。匀速的平移与绕定轴的转动两边相同，一帧之内
-/// 有加速度的运动两边不同。
-/// - 两行逐位相同的不插值、原样用第 k 行的：不动的东西和不开快门时逐位相同。
-/// - 第 k 行或第 k + 1 行被隐藏（左上 3×3 九个数全 0）的实例整个快门窗口取第 k 行的：显隐不插值。
+/// 北冥：快门在帧里的位置（时间键契约 5.5）：从帧起点打开（缺省）、以帧起点为中心、在帧起点关上。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShutterPosition {
+    Start,
+    Center,
+    End,
+}
+
+impl ShutterPosition {
+    pub const NAMES: &'static str = "start、center、end";
+
+    pub fn parse(s: &str) -> Option<ShutterPosition> {
+        match s {
+            "start" => Some(ShutterPosition::Start),
+            "center" => Some(ShutterPosition::Center),
+            "end" => Some(ShutterPosition::End),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ShutterPosition::Start => "start",
+            ShutterPosition::Center => "center",
+            ShutterPosition::End => "end",
+        }
+    }
+
+    /// 快门打开的时刻，相对第 F 帧起点（帧）：开着 `w`（快门角 ÷ 360）帧的窗口是 [打开, 打开 + w)。
+    pub fn open(self, w: f64) -> f64 {
+        match self {
+            ShutterPosition::Start => 0.0,
+            ShutterPosition::Center => -w / 2.0,
+            ShutterPosition::End => -w,
+        }
+    }
+}
+
+fn before_first() -> PackError {
+    fail(BAD_ARGUMENT, "frame", "快门窗口伸到第 0 帧之前（以帧起点为中心或在帧起点关上），要读第 −1 帧的状态，包从第 0 帧起")
+}
+
+fn after_last(k: usize, count: usize) -> PackError {
+    fail(BAD_ARGUMENT, "frame", format!("开着快门渲第 {k} 帧要读第 {} 帧的状态，包只有 {count} 帧", k + 1))
+}
+
+/// 北冥：开着快门渲第 `k` 帧，窗口要的行包里都有：窗口伸到这一帧之前（以帧起点为中心、在帧起点关上）要第 k − 1 行，伸到之后（从帧起点、
+/// 以帧为中心）要第 k + 1 行；缺了报 `usage.bad-argument`（`at` 是 `frame`）。渲之前查，不等取到那个时刻。
+pub fn check_shutter_window(p: &Pack, k: usize, position: ShutterPosition) -> std::result::Result<(), PackError> {
+    if k >= p.count {
+        return Err(fail(BAD_ARGUMENT, "frame", format!("帧号 {k} 不在 [0, {}) 里", p.count)));
+    }
+    if position != ShutterPosition::Start && k == 0 {
+        return Err(before_first());
+    }
+    if position != ShutterPosition::End && k + 1 >= p.count {
+        return Err(after_last(k, p.count));
+    }
+    Ok(())
+}
+
+/// 北冥：开着快门渲第 `k` 帧时每行实例在快门窗口里动不动：窗口要插值的相邻两行（伸到这一帧之前的是第 k − 1、k 行，之后的是第 k、
+/// k + 1 行）都没被隐藏、又不逐位相同，就是动的（Cycles 的 `Object::use_motion`）。
+pub fn rows_in_motion(p: &Pack, k: usize, position: ShutterPosition) -> Vec<bool> {
+    let pairs: Vec<(usize, usize)> = [(position != ShutterPosition::Start && k > 0).then(|| (k - 1, k)), (position != ShutterPosition::End && k + 1 < p.count).then_some((k, k + 1))].into_iter().flatten().collect();
+    (0..p.rows.len()).map(|i| pairs.iter().any(|&(a, b)| {
+        let (ma, mb) = (p.instance_matrix(a, i), p.instance_matrix(b, i));
+        !hidden(ma) && !hidden(mb) && ma != mb
+    })).collect()
+}
+
+/// 快门里第 `k` 帧起点之后 `t` 帧（[−1, 1)，负的在这一帧之前）那一刻要插值的两行与插值的位置：t > 0 取第 k、k + 1 行，t < 0 取
+/// 第 k − 1、k 行；t 是 0 就是第 k 行，不插值（None）。
+fn moment_rows(p: &Pack, k: usize, t: f64) -> std::result::Result<Option<(usize, usize, f64)>, PackError> {
+    if t == 0.0 {
+        return Ok(None);
+    }
+    if t < 0.0 {
+        return if k == 0 { Err(before_first()) } else { Ok(Some((k - 1, k, 1.0 + t))) };
+    }
+    if k + 1 >= p.count {
+        return Err(after_last(k, p.count));
+    }
+    Ok(Some((k, k + 1, t)))
+}
+
+/// 北冥：快门里某一刻的矩阵：就是某一行的，或照 Cycles 在两行之间 s 处变换分解后插值（`cycles_transform::interpolate`）。
+/// 颜色样本的快门用 32 位浮点的插值（和 Cycles 一样，`f32`），motion 层用双精度的同一种（`f64`）。
+#[derive(Clone, Copy, Debug)]
+pub enum Moment {
+    Row(Mat4),
+    Between(Mat4, Mat4, f64),
+}
+
+impl Moment {
+    pub fn f32(self) -> Mat4 {
+        match self {
+            Moment::Row(m) => m,
+            Moment::Between(a, b, s) => crate::cycles_transform::interpolate(a, b, s as f32),
+        }
+    }
+
+    pub fn f64(self) -> glam::DMat4 {
+        match self {
+            Moment::Row(m) => m.as_dmat4(),
+            Moment::Between(a, b, s) => crate::cycles_transform::double::interpolate(a.as_dmat4(), b.as_dmat4(), s),
+        }
+    }
+}
+
+/// 第 `fa`、`fb` 帧的矩阵 `a`、`b` 之间 `s` 处：两行逐位相同的、`s` 落在整帧上（0 或 1）的原样用那一行；要插值的矩阵拆了再合回
+/// 不到原样（`cycles_transform::recomposes`）报不支持，`at` 是报错的路径。
+fn between_rows(a: Mat4, b: Mat4, (fa, fb): (usize, usize), s: f64, at: &str) -> Result<Moment> {
+    if a == b || s == 0.0 {
+        return Ok(Moment::Row(a));
+    }
+    if s == 1.0 {
+        return Ok(Moment::Row(b));
+    }
+    if let Some(f) = [(a, fa), (b, fb)].into_iter().find(|(m, _)| !crate::cycles_transform::recomposes(*m)).map(|(_, f)| f) {
+        return Err(fail(UNSUPPORTED, at, format!("第 {f} 帧的矩阵拆成旋转、缩放与切变后合不回原样（行列式为负又带切变，或某一轴缩放为 0），Cycles 的运动模糊在这里本来就渲错，不支持")).into());
+    }
+    Ok(Moment::Between(a, b, s))
+}
+
+fn hidden(m: Mat4) -> bool {
+    [m.x_axis, m.y_axis, m.z_axis].iter().all(|c| c.truncate() == Vec3::ZERO)
+}
+
+/// 北冥：快门里第 `k` 帧起点之后 `t` 帧那一刻第 `i` 行实例的矩阵（取法见 `build_at`）。相邻两行有一行被隐藏的整个窗口取第 k 行的：
+/// 显隐不插值。
+pub fn instance_at(p: &Pack, k: usize, i: usize, t: f64) -> Result<Moment> {
+    let here = p.instance_matrix(k, i);
+    let Some((a, b, s)) = moment_rows(p, k, t)? else { return Ok(Moment::Row(here)) };
+    let (ma, mb) = (p.instance_matrix(a, i), p.instance_matrix(b, i));
+    if hidden(ma) || hidden(mb) {
+        return Ok(Moment::Row(here));
+    }
+    between_rows(ma, mb, (a, b), s, &format!("frames.instances[{i}]"))
+}
+
+/// 北冥：快门里那一刻相机的矩阵（取法见 `build_at`）。两行各自合法、插值出的却压扁的（比如前后两帧镜像相反时窗口正中左上 3×3
+/// 全 0），相机的朝向会算出非数值，报不支持。
+pub fn camera_at(p: &Pack, k: usize, t: f64) -> Result<Moment> {
+    let Some((a, b, s)) = moment_rows(p, k, t)? else { return Ok(Moment::Row(p.camera_matrix(k))) };
+    let cam = between_rows(p.camera_matrix(a), p.camera_matrix(b), (a, b), s, "frames.camera")?;
+    if !used_axes_ok(&cam.f32().to_cols_array(), None) {
+        return Err(fail(UNSUPPORTED, "frames.camera", format!("第 {a}、{b} 帧之间快门里位置 {s} 处插值出的相机矩阵 -Z 列、Y 列有压扁成 0 的或两列共线，定不出相机的朝向，这个读入器不收")).into());
+    }
+    Ok(cam)
+}
+
+/// 北冥：motion 层在快门里那一刻的 fovY：相邻两行之间按半视角的正切线性插值（Cycles 的透视运动插值光栅到相机的矩阵，变的是
+/// 这个正切），落在整帧上就是那一行的，所以 360 度从帧起点打开的读数等于整帧差分。颜色样本的快门里 fovY 照旧取第 k 行（一帧之内
+/// 变焦不支持）。
+fn fov_at(p: &Pack, k: usize, t: f64) -> Result<f64> {
+    let fov = |f: usize| p.frames_camera.field(p.frames_camera.row(f, 0), "fovY").map_or(1.0, |x| x[0] as f64);
+    Ok(match moment_rows(p, k, t)? {
+        None => fov(k),
+        Some((a, _, s)) if s == 0.0 => fov(a),
+        Some((_, b, s)) if s == 1.0 => fov(b),
+        Some((a, b, s)) => {
+            let (ta, tb) = ((fov(a) * 0.5).tan(), (fov(b) * 0.5).tan());
+            2.0 * (ta + (tb - ta) * s).atan()
+        }
+    })
+}
+
+/// 北冥：运动模糊的一个时刻（快门开着时颜色样本用的场景）：第 `k` 帧起点之后 `t` 帧（[−1, 1)，以帧起点为中心、在帧起点关上的快门窗口
+/// 伸到这一帧之前，t 是负的）的状态建成内核的场景。每帧状态表的第 k 行是第 k 帧起点的状态（场景包契约第 6 节），帧与帧之间的
+/// 时刻取相邻两行插值（t > 0 取第 k、k + 1 行，t < 0 取第 k − 1、k 行）：实例与相机的矩阵照 Cycles 变换分解后插值
+/// （`cycles_transform::interpolate`：旋转走球面插值、平移与缩放线性，不是矩阵逐项线性插值）。Cycles 自己的关键帧是快门打开、
+/// 正中、关闭三个时刻各求一次场景（blender/object.cpp 第 601 到 688 行，物体的运动步数默认 1），在它们之间用同一个插值；场景包里
+/// 只有整帧的状态，所以这里的关键帧是相邻的整帧。匀速的平移与绕定轴的转动两边相同，一帧之内有加速度的运动两边不同。
+/// - t 是 0、两行逐位相同的不插值，原样用第 k 行的：不动的东西和不开快门时逐位相同。
+/// - 相邻两行有一行被隐藏（左上 3×3 九个数全 0）的实例整个快门窗口取第 k 行的：显隐不插值。
 /// - 相机的 fovY 与景深两列、灯、材质取第 k 行的。
-/// - 最后一帧没有下一行，报 `usage.bad-argument`。
+/// - 要读的行包里没有（第 0 帧之前、最后一帧之后），报 `usage.bad-argument`。
 /// - 要插值的矩阵拆了再合回不到原样（`cycles_transform::recomposes`），报 `contract.unsupported-input`。
 /// 做法是把第 k 帧那一行临时换成插值的结果、走 `build`、再换回来，包别的地方不动。
-pub fn build_at(p: &mut Pack, k: usize, t: f32, size: (u32, u32), preset: Option<&str>, presets: &Path, overrides: Option<&Value>) -> Result<Built> {
-    if k + 1 >= p.count {
-        return Err(fail(BAD_ARGUMENT, "frame", format!("开着快门渲第 {k} 帧要读第 {} 帧的状态，包只有 {} 帧", k + 1, p.count)).into());
-    }
+pub fn build_at(p: &mut Pack, k: usize, t: f64, size: (u32, u32), preset: Option<&str>, presets: &Path, overrides: Option<&Value>) -> Result<Built> {
+    moment_rows(p, k, t)?;
+    let mats = (0..p.rows.len()).map(|i| Ok(instance_at(p, k, i, t)?.f32())).collect::<Result<Vec<_>>>()?;
+    let cam = camera_at(p, k, t)?.f32();
     let (ri, rc) = (p.frames_instances.frame_range(k), p.frames_camera.frame_range(k));
     let saved = (p.frames_instances.data[ri.clone()].to_vec(), p.frames_camera.data[rc.clone()].to_vec());
-    let between = |a: Mat4, b: Mat4, at: &str| -> Result<Mat4> {
-        if a == b {
-            return Ok(a);
-        }
-        if let Some(f) = [(a, k), (b, k + 1)].into_iter().find(|(m, _)| !crate::cycles_transform::recomposes(*m)).map(|(_, f)| f) {
-            return Err(fail(UNSUPPORTED, at, format!("第 {f} 帧的矩阵拆成旋转、缩放与切变后合不回原样（行列式为负又带切变，或某一轴缩放为 0），Cycles 的运动模糊在这里本来就渲错，不支持")).into());
-        }
-        Ok(crate::cycles_transform::interpolate(a, b, t))
-    };
-    let hidden = |m: Mat4| [m.x_axis, m.y_axis, m.z_axis].iter().all(|c| c.truncate() == Vec3::ZERO);
-    let mut mats = Vec::new();
-    for i in 0..p.rows.len() {
-        let (a, b) = (p.instance_matrix(k, i), p.instance_matrix(k + 1, i));
-        if !hidden(a) && !hidden(b) {
-            mats.push((i, between(a, b, &format!("frames.instances[{i}]"))?));
-        }
-    }
-    let cam = between(p.camera_matrix(k), p.camera_matrix(k + 1), "frames.camera")?;
-    // 两行各自过了 `check_tables`，插值出来的却可能压扁（前后两帧镜像相反时窗口正中左上 3×3 全 0），相机的朝向会算出非数值
-    if !used_axes_ok(&cam.to_cols_array(), None) {
-        return Err(fail(UNSUPPORTED, "frames.camera", format!("第 {k}、{} 帧之间快门里位置 {t} 处插值出的相机矩阵 -Z 列、Y 列有压扁成 0 的或两列共线，定不出相机的朝向，这个读入器不收", k + 1)).into());
-    }
-    for (i, m) in mats {
+    for (i, m) in mats.iter().enumerate() {
         p.frames_instances.data[ri.start + i * 16..][..16].copy_from_slice(&m.to_cols_array());
     }
     let at: usize = p.frames_camera.fields.iter().take_while(|f| *f != "mat16").filter_map(|f| field_width(f)).sum();
@@ -2518,25 +2816,45 @@ pub fn build_at(p: &mut Pack, k: usize, t: f32, size: (u32, u32), preset: Option
     built
 }
 
-/// 北冥：第 `k` 帧的 motion 要的东西（输出通道契约 5.6）。另一帧取第 k + 1 帧，第 k 帧是最后一帧时取第 k − 1 帧（向后差分），
-/// 只有一帧的包返回 None（motion 全 0）；最后一帧按场景包的帧号（`frames.count`）判，不看镜头的 `out`。每个这一帧画出来的
-/// 实例行：它在内核物体表里的下标 → 两帧实例矩阵给出的刚体变换，另一帧里被隐藏的是 None（motion 写 0，见 `motion::rigid`）；
-/// 两行落到同一个物体上时分不出命中的是哪一行，报错。
-pub fn motion_step(p: &Pack, k: usize, size: (u32, u32), b: &Built) -> Result<Option<crate::motion::Step>> {
-    let Some(g) = (if k + 1 < p.count { Some(k + 1) } else { k.checked_sub(1) }) else { return Ok(None) };
+/// 北冥：第 `k` 帧的 motion 要的东西（输出通道契约 5.6）。快门角为 0（`shutter` 是 None）：另一帧取第 k + 1 帧，第 k 帧是最后一帧时
+/// 取第 k − 1 帧（向后差分），只有一帧的包返回 None（motion 全 0）；最后一帧按场景包的帧号（`frames.count`）判，不看镜头的 `out`。
+/// 开着快门（`shutter` 是快门角 ÷ 360 与快门位置）：两个时刻是快门打开与关上的那一刻（时间键契约 5.5），实例与相机的矩阵照颜色
+/// 样本的快门取（`instance_at`、`camera_at`，插值用双精度的同一种），fovY 照 `fov_at`，两个屏幕位置之差除以快门角 ÷ 360；相邻行
+/// 被隐藏的实例和颜色一样整个窗口取第 k 行，只剩相机的运动，端点正好落在它被隐藏的那一帧时和整帧差分一样写 0。每个这一帧画出来的实例行：它在内核物体表里的下标 → 命中点到两个时刻
+/// 的刚体变换（快门角为 0 时另一帧里被隐藏的是 None，motion 写 0，见 `motion::rigid`）；两行落到同一个物体上时分不出命中的是哪一行，报错。
+pub fn motion_step(p: &Pack, k: usize, size: (u32, u32), b: &Built, shutter: Option<(f64, ShutterPosition)>) -> Result<Option<crate::motion::Step>> {
     let aspect = size.0 as f64 / size.1.max(1) as f64;
-    let cam = |f: usize| {
-        let t = &p.frames_camera;
-        crate::motion::Cam::new(p.camera_matrix(f), t.field(t.row(f, 0), "fovY").map_or(1.0, |x| x[0] as f64), aspect)
-    };
+    let cam = |m: glam::DMat4, fov: f64| crate::motion::Cam::new(m, fov, aspect);
+    let drawn = || b.placed.iter().filter(|x| x.drawn).filter_map(|x| x.object.map(|o| (o, x.row)));
     let mut objects = HashMap::new();
-    for x in b.placed.iter().filter(|x| x.drawn) {
-        let Some(o) = x.object else { continue };
-        if objects.insert(o, crate::motion::rigid(p.instance_matrix(k, x.row), p.instance_matrix(g, x.row))).is_some() {
-            return Err(anyhow::anyhow!("实例表第 {} 行与另一行落到了内核的同一个物体 {o} 上，motion 分不出命中的是哪一行", x.row));
+    let (here, there, forward, window) = match shutter {
+        Some((w, position)) => {
+            let (open, close) = (position.open(w), position.open(w) + w);
+            // 端点落在另一个整帧上、这个实例在那一帧被隐藏：和整帧差分一样没有定义，写 0
+            let hidden_at = |row: usize, t: f64| t != 0.0 && t.fract() == 0.0 && hidden(p.instance_matrix((k as f64 + t) as usize, row));
+            for (o, row) in drawn() {
+                let f = p.instance_matrix(k, row);
+                let moved = match (crate::motion::rigid(f, instance_at(p, k, row, open)?.f64()), crate::motion::rigid(f, instance_at(p, k, row, close)?.f64())) {
+                    (Some(a), Some(b)) if !hidden_at(row, open) && !hidden_at(row, close) => Some((Some(a), b)),
+                    _ => None,
+                };
+                if objects.insert(o, moved).is_some() {
+                    return Err(anyhow::anyhow!("实例表第 {row} 行与另一行落到了内核的同一个物体 {o} 上，motion 分不出命中的是哪一行"));
+                }
+            }
+            (cam(camera_at(p, k, open)?.f64(), fov_at(p, k, open)?), cam(camera_at(p, k, close)?.f64(), fov_at(p, k, close)?), true, Some(w))
         }
-    }
-    Ok(Some(crate::motion::Step { here: cam(k), there: cam(g), forward: g > k, objects }))
+        None => {
+            let Some(g) = (if k + 1 < p.count { Some(k + 1) } else { k.checked_sub(1) }) else { return Ok(None) };
+            for (o, row) in drawn() {
+                if objects.insert(o, crate::motion::rigid(p.instance_matrix(k, row), p.instance_matrix(g, row).as_dmat4()).map(|d| (None, d))).is_some() {
+                    return Err(anyhow::anyhow!("实例表第 {row} 行与另一行落到了内核的同一个物体 {o} 上，motion 分不出命中的是哪一行"));
+                }
+            }
+            (cam(p.camera_matrix(k).as_dmat4(), fov_at(p, k, 0.0)?), cam(p.camera_matrix(g).as_dmat4(), fov_at(p, g, 0.0)?), g > k, None)
+        }
+    };
+    Ok(Some(crate::motion::Step { here, there, forward, window, objects }))
 }
 
 // ------------------------------------------------------------------------------------------ 统计与核对记录
@@ -2865,7 +3183,7 @@ mod tests {
     fn geometry_is_read_and_checked() {
         let meshes = [Mesh { name: "ramp".into(), tris: 1 }];
         let (g, zero) = read_glb(&glb(2), &meshes).unwrap();
-        assert_eq!((g[0].indices.clone(), g[0].positions.len(), zero), (vec![0, 1, 2], 9, 1), "第二个角的法线长度是 0");
+        assert_eq!((g[0].indices.to_vec(), g[0].positions.len(), zero), (vec![0, 1, 2], 9, 1), "第二个角的法线长度是 0");
         assert_eq!(read_glb(&glb(7), &meshes).unwrap_err().code, BAD_VALUE, "下标越界");
         assert_eq!(read_glb(&glb(2), &[Mesh { name: "ramp".into(), tris: 2 }]).unwrap_err().at, "geometry.meshes[0].tris");
         let mut cut = glb(2);
@@ -2905,6 +3223,152 @@ mod tests {
 
     fn presets() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("presets")
+    }
+
+    /// 静止的 BLAS 建完就压缩（gpu.rs `upload`，要硬件求交，没有就跳过）：包里原件与镜像件共用的网格的 BLAS 压缩之后，渲出来的颜色、
+    /// 降噪特征与辅助层与不压缩的逐位相同，同一个 Gpu 再传一次（全部复用压缩过的）也相同
+    #[test]
+    fn compacted_blases_render_as_the_built_ones() {
+        // 原件与镜像件共用的网格换成一块 128×128 格、3 万多个三角形的起伏板
+        let mut p = pack(1, true);
+        let n = 128usize;
+        let at = |i: usize, j: usize| [i as f32 / n as f32 - 0.5, j as f32 / n as f32 - 0.5, 0.02 * ((i * 7 + j * 13) % 17) as f32 / 17.0];
+        let (mut positions, mut normals, mut indices) = (vec![], vec![], vec![]);
+        for i in 0..=n {
+            for j in 0..=n {
+                positions.extend_from_slice(&at(i, j));
+                normals.extend_from_slice(&[0.0, 0.0, 1.0]);
+            }
+        }
+        let v = |i: usize, j: usize| (i * (n + 1) + j) as u32;
+        for i in 0..n {
+            for j in 0..n {
+                indices.extend_from_slice(&[v(i, j), v(i + 1, j), v(i + 1, j + 1), v(i, j), v(i + 1, j + 1), v(i, j + 1)]);
+            }
+        }
+        p.geometry[0] = world::Geometry { positions: positions.into(), normals, uvs: vec![], indices: indices.into(), groups: vec![], colors: vec![] };
+        let render = |g: &crate::gpu::Gpu| {
+            let mut sc = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+            let prep = crate::prepare(g, &mut sc, &mut vec![]);
+            let mut timings = vec![];
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, true, &mut timings).unwrap();
+            let aux = f.aux.as_ref().unwrap();
+            let bits = |v: &[[f32; 3]]| v.iter().flatten().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            let compacted = timings.iter().find(|t| t.0 == "blas_compacted").map_or(0.0, |t| t.1);
+            ((bits(&f.color), bits(&f.albedo), bits(&f.normal), bits(&aux.normal), aux.id.clone(), aux.depth.iter().map(|x| x.to_bits()).collect::<Vec<u32>>()), compacted)
+        };
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) if g.hwrt => g,
+            Ok(_) => return eprintln!("skipped: 没有硬件求交"),
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let (packed, compacted) = render(&g);
+        assert!(compacted > 0.0, "静止的网格 BLAS 要压缩");
+        assert!(packed.0.iter().any(|b| f32::from_bits(*b) > 0.0), "画面不是全黑");
+        let mut plain = crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()).unwrap();
+        plain.keep_blases = true;
+        let (built, none) = render(&plain);
+        assert_eq!(none, 0.0);
+        assert!(packed == built, "压缩过的 BLAS 渲出来与不压缩的不同");
+        assert!(render(&g).0 == built, "再传一次（复用压缩过的 BLAS）不同");
+    }
+
+    /// 紧凑的三角形属性（gpu.rs `compact_attrs`）只省掉这样的内核不读的几格（要显卡，没有就跳过）：包里镜像实例、图案节点（倒角、
+    /// 遮蔽要查同一个物体）、三种灯都有，没有贴图与材质函数，走紧凑的存法；把补进省掉那几格的 0 换成随三角形变的 NaN，渲出来的颜色、
+    /// 降噪特征与辅助层逐位相同
+    #[test]
+    fn compact_attrs_leave_out_only_what_the_kernel_does_not_read() {
+        let p = pack(1, true);
+        let sc0 = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        assert!(crate::gpu::compact_attrs(crate::gpu::Kernel::new(&sc0, [0; crate::GROUPS]).features), "这个包要走紧凑的存法");
+        assert!(sc0.materials.iter().any(|m| m.pattern_count > 0), "要有图案节点");
+        let render = |g: &crate::gpu::Gpu| {
+            let mut sc = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+            let prep = crate::prepare(g, &mut sc, &mut vec![]);
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, true, &mut vec![]).unwrap();
+            let aux = f.aux.as_ref().unwrap();
+            let bits = |v: &[[f32; 3]]| v.iter().flatten().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            (bits(&f.color), bits(&f.albedo), bits(&f.normal), bits(&aux.normal), aux.id.clone(), aux.depth.iter().map(|x| x.to_bits()).collect::<Vec<u32>>())
+        };
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let plain = render(&g);
+        assert!(plain.0.iter().any(|b| f32::from_bits(*b) > 0.0), "画面不是全黑");
+        let zeros = "    var a = TriAttr();\n    a.n0 = vec4<f32>(c.n0.xyz, 0.0);\n    a.n1 = vec4<f32>(c.n1.xyz, 0.0);\n    a.n2 = vec4<f32>(c.n2.xyz, 0.0);\n";
+        let nans = "    let q = bitcast<f32>(0x7fc00000u + i % 7u);\n    var a = TriAttr(vec4<f32>(q), vec4<f32>(q), vec4<f32>(q), vec4<f32>(q), vec4<f32>(q), vec4<f32>(q));\n    a.n0 = vec4<f32>(c.n0.xyz, q);\n    a.n1 = vec4<f32>(c.n1.xyz, q);\n    a.n2 = vec4<f32>(c.n2.xyz, q);\n";
+        let template = crate::gpu::kernel_template();
+        assert_eq!(template.matches(zeros).count(), 1, "紧凑存法的读法改了，这条测试跟着改");
+        let poisoned = crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()).unwrap().with_template(template.replace(zeros, nans));
+        assert!(plain == render(&poisoned), "紧凑的内核读了省掉的格子");
+    }
+
+    /// 软件求交（THREERT_HWRT=0）的设备不开光追特性，上传与出图不能用只有开了它才许的缓冲用途（如 BLAS_INPUT）。开设备之前就要
+    /// 设好环境变量，所以在子进程里只跑这一条（要显卡，没有就跳过）
+    #[test]
+    fn software_traversal_renders_without_ray_tracing_features() {
+        const NAME: &str = "pack::tests::software_traversal_renders_without_ray_tracing_features";
+        if std::env::var("THREERT_HWRT").as_deref() != Ok("0") {
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args([NAME, "--exact"]).env("THREERT_HWRT", "0").output().unwrap();
+            let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && stdout.contains("1 passed"), "软件求交没跑通：\n{stdout}\n{stderr}");
+            return;
+        }
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        assert!(!g.hwrt, "THREERT_HWRT=0 开的是软件求交的设备");
+        let p = pack(1, true);
+        let mut sc = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+        let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, prep.params, 16, false, &mut vec![]).unwrap();
+        assert!(f.color.iter().flatten().any(|x| *x > 0.0), "画面不是全黑");
+    }
+
+    /// 同一份全是实例的场景用 `prepare_as` 准备两次，两次的顶点、三角形属性与实例记录逐位相同；`prepare_once` 准备出的也一样，
+    /// 之后网格池放掉了
+    #[test]
+    fn preparing_a_scene_twice_gives_the_same_arrays() {
+        let p = pack(1, true);
+        let mut sc = build(&p, 0, (64, 32), None, &presets(), None).unwrap().scene;
+        assert!(sc.tris.is_empty() && !sc.instances.is_empty() && !sc.pool_tris.is_empty(), "全是实例的场景");
+        let bits = |p: &crate::Prepared, sc: &crate::scene::Scene| {
+            (bytemuck::cast_slice::<_, u32>(&p.tri_verts).to_vec(), bytemuck::cast_slice::<_, u32>(&sc.attrs).to_vec(), bytemuck::cast_slice::<_, u32>(&sc.gpu_instances).to_vec())
+        };
+        let first = crate::prepare_as(true, &mut sc, &mut vec![]);
+        let a = bits(&first, &sc);
+        let again = crate::prepare_as(true, &mut sc, &mut vec![]);
+        assert!(a == bits(&again, &sc), "再准备一次，数组不同");
+        let once = crate::prepare_once(true, &mut sc, &mut vec![], None);
+        assert!(a == bits(&once, &sc), "prepare_once 准备出的数组不同");
+        assert!(sc.pool_tris.is_empty() && sc.pool_attrs.is_empty(), "prepare_once 之后网格池放掉了");
+    }
+
+    /// 拼进内核的几何函数、体积函数与材质函数是游戏自己写的 WGSL，可能直接读 `attrs`：带它们的场景三角形属性照完整的存法，读
+    /// `uv` 的函数编得过（要显卡，没有就跳过）
+    #[test]
+    fn scenes_with_their_own_wgsl_keep_the_full_attrs() {
+        let scene = || build(&pack(1, true), 0, (64, 32), None, &presets(), None).unwrap().scene;
+        assert!(crate::gpu::Kernel::new(&scene(), [0; crate::GROUPS]).compact_attrs(), "这个包本来走紧凑的存法");
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let geometry = "fn gf_probe(i: GIn) -> GOut { var o = GOut(-1.0, vec3<f32>(0.0, 1.0, 0.0), 0u, vec2<f32>(0.0)); if attrs[0].uv.x > 0.5 { o.t = i.tmin; } return o; }";
+        let volume = "fn vf_probe(i: VIn, p: array<vec4<f32>, 8>) -> VOut { return VOut(attrs[0].uv.x, vec3<f32>(1.0), vec3<f32>(0.0)); }";
+        for (geometry_fns, volume_fns) in [(vec![("probe".to_string(), geometry.to_string(), String::new())], vec![]), (vec![], vec![("probe".to_string(), volume.to_string(), String::new())])] {
+            let mut sc = scene();
+            (sc.geometry_fns, sc.volume_fns) = (geometry_fns, volume_fns);
+            let k = crate::gpu::Kernel::new(&sc, [0; crate::GROUPS]);
+            assert!(!k.compact_attrs(), "带自己的 WGSL 的场景照完整的存法");
+            let v = g.kernel_variant(&k, crate::gpu::FilmSwitches::default());
+            assert!(v.flags().contains(&("compact_attrs", false)), "内核的编译开关与上传的格式不一致");
+            crate::gpu::try_kernel_wgsl(&crate::gpu::kernel_source(&crate::gpu::kernel_template(), &k), &v).unwrap();
+        }
+        let material = "fn material_function(f: i32, i: MatIn, m: Material, base: MatOut) -> MatOut { var o = base; o.roughness = attrs[0].uv.x; return o; }";
+        g.check_wgsl(Some(material), crate::gpu::KernelSwitches::default(), g.hwrt).unwrap();
     }
 
     /// 节点图端到端（要显卡，没有就跳过）：一张算出常数的图渲出来，与把那几个常数直接写进材质参数的包逐字节相同；
@@ -2963,6 +3427,41 @@ mod tests {
         assert!(want.chunks(4).any(|x| f32::from_le_bytes(x.try_into().unwrap()) > 0.0), "场景是黑的，比不出东西");
         assert_eq!(render(&graphed), want, "节点图算出的常数与写进参数的常数应渲得逐字节相同");
         assert_ne!(render(&bare), want, "拿掉节点图画面应不同");
+
+        // Blender 5.2.3 bakes samples at k/256. At the interior tie, sample 128 takes the last tied stop.
+        let mut step = json!({
+            "nodes": [{"id": "step", "type": "rgb_ramp", "interpolation": "linear", "colorMode": "rgb",
+                "elements": [
+                    {"position": 0, "color": [1, 0, 0]}, {"position": 0.5, "color": [1, 0, 0]},
+                    {"position": 0.5, "color": [0, 1, 0]}, {"position": 1, "color": [0, 1, 0]}],
+                "inputs": {"fac": 0.5}}],
+            "outputs": {"baseColor": {"node": "step", "output": "color"}}
+        });
+        for (fac, color) in [(127.0/256.0, [1.0, 0.0, 0.0]), (127.5/256.0, [0.5, 0.5, 0.0]), (0.5, [0.0, 1.0, 0.0])] {
+            step["nodes"][0]["inputs"]["fac"] = json!(fac);
+            let mut expected = plain.clone();
+            expected.materials[0].params.base_color = Some(color);
+            let mut from_graph = plain.clone();
+            from_graph.materials[0].graph = Some(crate::nodegraph::Graph::parse(&step, "g").unwrap());
+            assert_eq!(render(&from_graph), render(&expected), "ColorRamp fac={fac}");
+        }
+    }
+
+    #[test]
+    fn exported_bump_width_reaches_both_height_offsets_and_normal_reconstruction() {
+        let mut graph = crate::nodegraph::tests::grainy();
+        let bump = graph["nodes"].as_array().unwrap().iter().position(|n| n["type"] == "bump").unwrap();
+        for (width, invert) in [(0.05, false), (0.1, true), (0.5, false)] {
+            graph["nodes"][bump]["inputs"]["filterWidth"] = json!(width);
+            graph["nodes"][bump]["invert"] = json!(invert);
+            let parsed = crate::nodegraph::Graph::parse(&graph, "graph").unwrap();
+            let code = crate::nodegraph::compile(&parsed, "ball", "graph").unwrap();
+            for offset in [1, 2] {
+                assert!(code.contains(&format!("node_graph_texco_object(sd, width, {offset}u, {width})")));
+            }
+            let normal = code.lines().find(|line| line.contains("svm_node_set_bump(")).unwrap();
+            assert!(normal.ends_with(&format!("0.01, {invert}, {width});")), "{normal}");
+        }
     }
 
     /// 高光等级与各向异性/切线端到端（要显卡，没有就跳过）：
@@ -3177,7 +3676,7 @@ mod tests {
             if i == steps {
                 return Ok(None);
             }
-            let mut sc = build_at(&mut moving, 0, (i as f32 + 0.5) / steps as f32, (64, 32), None, &presets(), None)?.scene;
+            let mut sc = build_at(&mut moving, 0, (f64::from(i) + 0.5) / f64::from(steps), (64, 32), None, &presets(), None)?.scene;
             check_traversal(&sc, true)?;
             let prep = crate::prepare(&g, &mut sc, &mut vec![]);
             let params = prep.params;
@@ -3454,12 +3953,12 @@ mod tests {
             *x = 0.0;
         }
         let b0 = build(&p, 0, (64, 32), None, &presets(), None).unwrap();
-        let s = motion_step(&p, 0, (64, 32), &b0).unwrap().unwrap();
+        let s = motion_step(&p, 0, (64, 32), &b0, None).unwrap().unwrap();
         let obj = |r: usize| b0.placed[r].object.unwrap();
         assert!(s.forward && s.objects[&obj(0)].is_some() && s.objects[&obj(1)].is_none(), "{:?}", s.objects);
         // 第 1 帧是场景包的最后一帧：向后差分
         let b1 = build(&p, 1, (64, 32), None, &presets(), None).unwrap();
-        assert!(!motion_step(&p, 1, (64, 32), &b1).unwrap().unwrap().forward);
+        assert!(!motion_step(&p, 1, (64, 32), &b1, None).unwrap().unwrap().forward);
     }
 
     /// 运动模糊的一个时刻（`build_at`）：实例与相机取第 k、k + 1 两行的插值，旋转沿圆弧；不动的、被隐藏的实例原样用第 k 行的；
@@ -3516,6 +4015,230 @@ mod tests {
         let e = build_at(&mut p, 0, 0.5, (64, 32), None, &presets(), None).map(|_| ()).unwrap_err();
         assert_eq!(e.downcast_ref::<PackError>().map(|e| (e.code, e.at.as_str())), Some((UNSUPPORTED, "frames.instances[1]")));
         assert_eq!(p.frames_instances.data, before);
+    }
+
+    /// 三帧的包：第 0 行不动，第 1 行第 k 帧的矩阵是 `moving(k)`，相机与灯不动。
+    fn three_frames(moving: impl Fn(f64) -> glam::DMat4) -> Pack {
+        let mut p = pack(0, false);
+        let rows = |k: f64| [Mat4::from_translation(Vec3::new(-1.0, 0.0, 0.0)), moving(k).as_mat4()].map(|m| m.to_cols_array()).concat();
+        p.count = 3;
+        p.frames_instances.data = (0..3).flat_map(|k| rows(f64::from(k))).collect();
+        for t in [&mut p.frames_instances, &mut p.frames_camera, &mut p.frames_lights] {
+            t.shape[0] = 3;
+        }
+        p.frames_camera.data = p.frames_camera.data.repeat(3);
+        p.frames_lights.data = p.frames_lights.data.repeat(3);
+        check_tables(&p).unwrap();
+        p
+    }
+
+    /// 快门位置（时间键契约 5.5）：以帧起点为中心、在帧起点关上的窗口伸到这一帧之前，那一段取第 k − 1、k 两行插值（和第 k − 1 帧的同一时刻
+    /// 逐位相同）；t 是 0 就是第 k 行。窗口要的行包里没有时，渲之前就报 `usage.bad-argument`。
+    #[test]
+    fn a_moment_before_the_frame_takes_the_rows_before_it() {
+        let mut p = three_frames(|k| glam::DMat4::from_translation(glam::DVec3::new(1.0 + 0.2 * k, 0.1 * k, 0.0)) * glam::DMat4::from_rotation_z(0.3 * k));
+        let world = |b: &Built| b.scene.instances[b.scene.retained.instanced(row_id(1)).unwrap().first as usize].world;
+        let at = |p: &mut Pack, k: usize, t: f64| world(&build_at(p, k, t, (64, 32), None, &presets(), None).unwrap());
+        assert_eq!(at(&mut p, 2, -0.75), at(&mut p, 1, 0.25), "第 2 帧之前 0.75 帧就是第 1 帧之后 0.25 帧");
+        assert_eq!(at(&mut p, 1, 0.0), p.instance_matrix(1, 1), "t 是 0 就是第 k 行，不插值");
+        let e = build_at(&mut p, 0, -0.25, (64, 32), None, &presets(), None).map(|_| ()).unwrap_err();
+        assert_eq!(e.downcast_ref::<PackError>().map(|e| (e.code, e.at.as_str())), Some((BAD_ARGUMENT, "frame")));
+        use ShutterPosition::{Center, End, Start};
+        let ok = |k: usize, pos: ShutterPosition| check_shutter_window(&p, k, pos).is_ok();
+        assert_eq!([Start, Center, End].map(|pos| ok(0, pos)), [true, false, false], "第 0 帧之前没有行");
+        assert_eq!([Start, Center, End].map(|pos| ok(1, pos)), [true, true, true]);
+        assert_eq!([Start, Center, End].map(|pos| ok(2, pos)), [false, false, true], "最后一帧之后没有行");
+        assert_eq!(check_shutter_window(&p, 2, Start).unwrap_err().code, BAD_ARGUMENT);
+        assert_eq!([Start, Center, End].map(|pos| pos.open(0.5)), [0.0, -0.25, -0.5]);
+        assert_eq!(["start", "center", "end", "middle"].map(ShutterPosition::parse), [Some(Start), Some(Center), Some(End), None]);
+    }
+
+    /// 开着快门的 motion（输出通道契约 5.6）：命中点在快门关上那一刻的屏幕位置减打开那一刻的，除以快门角 ÷ 360。第 1 行匀速平移、
+    /// 绕 z 轴（视线）匀速转，相机不动：Cycles 的插值在这种运动下就是解析的运动，三种快门位置、四分之一帧到整帧的窗口，读数都在解析值的
+    /// 1e-4 像素以内；每帧只转 0.06 弧度、离转轴近千像素的点也是（Cycles 这里走四元数线性插值，motion 层的双精度插值不走）。拿从帧起点
+    /// 打开的读数当以帧为中心的（窗口放错位置）对不上。
+    #[test]
+    fn motion_with_the_shutter_open_spans_the_window() {
+        use glam::{DMat4, DVec2, DVec3};
+        let mut got_of = std::collections::HashMap::new();
+        for spin in [0.3, 0.06] {
+            let moving = |k: f64| DMat4::from_translation(DVec3::new(1.0 + 0.2 * k, 0.1 * k, 0.0)) * DMat4::from_rotation_z(spin * k);
+            let p = three_frames(moving);
+            let size = (1280u32, 640u32);
+            let b = build(&p, 1, size, None, &presets(), None).unwrap();
+            let o = b.placed[1].object.unwrap();
+            let fov = p.frames_camera.field(p.frames_camera.row(1, 0), "fovY").unwrap()[0] as f64;
+            let cam = crate::motion::Cam::new(p.camera_matrix(1).as_dmat4(), fov, 2.0);
+            let mf = p.instance_matrix(1, 1).as_dmat4();
+            for (pos, w) in [(ShutterPosition::Start, 0.5), (ShutterPosition::Center, 0.5), (ShutterPosition::End, 0.5), (ShutterPosition::Center, 1.0), (ShutterPosition::End, 1.0), (ShutterPosition::Start, 0.25)] {
+                let s = motion_step(&p, 1, size, &b, Some((w, pos))).unwrap().unwrap();
+                let mut worst = 0.0f64;
+                for local in [DVec3::new(0.3, -0.2, 0.0), DVec3::new(-0.4, 0.5, 0.1), DVec3::new(0.0, 0.0, 0.0), DVec3::new(-5.0, 0.0, 0.0)] {
+                    let hit = moving(1.0).transform_point3(local).as_vec3();
+                    let x = hit.as_dvec3();
+                    let screen = |t: f64| cam.screen((moving(1.0 + t) * mf.inverse()).transform_point3(x), size.0, size.1).unwrap();
+                    let want = (screen(pos.open(w) + w) - screen(pos.open(w))) / w;
+                    let got = s.motion([hit.x, hit.y, hit.z, (o + 1) as f32], size.0, size.1).unwrap();
+                    worst = worst.max((DVec2::new(got[0] as f64, got[1] as f64) - want).abs().max_element());
+                    got_of.insert((spin.to_bits(), pos, (w * 4.0) as u32, (local * 10.0).as_ivec3().to_array()), want);
+                }
+                assert!(worst < 1e-4, "每帧转 {spin} 弧度，{pos:?} 快门 {w} 帧：和解析值最多差 {worst} 像素");
+            }
+        }
+        // 负对照：窗口放错位置，读数差出来远大于 1e-4 像素
+        let key = |pos| (0.3f64.to_bits(), pos, 2u32, [3, -2, 0]);
+        let shift: f64 = (got_of[&key(ShutterPosition::Start)] - got_of[&key(ShutterPosition::Center)]).abs().max_element();
+        assert!(shift > 1e-2, "从帧起点打开与以帧为中心的读数只差 {shift} 像素");
+    }
+
+    /// 快门开满一整帧时，motion 的两个端点落在整帧上，取的就是那两行（矩阵与 fovY）：360 度从帧起点打开等于往后差分，在帧起点关上
+    /// 的最后一帧等于向后差分（输出通道契约 5.6），相邻两帧变焦时也是。
+    #[test]
+    fn shutter_motion_over_a_whole_frame_is_the_frame_difference() {
+        let moving = |k: f64| glam::DMat4::from_translation(glam::DVec3::new(1.0 + 0.2 * k, 0.1 * k, 0.0)) * glam::DMat4::from_rotation_z(0.3 * k);
+        let mut p = three_frames(moving);
+        for (k, fov) in [0.8f32, 0.9, 1.05].into_iter().enumerate() {
+            p.frames_camera.data[k * 19 + 16] = fov;
+        }
+        let size = (640u32, 320u32);
+        for (k, position) in [(1, ShutterPosition::Start), (2, ShutterPosition::End)] {
+            let b = build(&p, k, size, None, &presets(), None).unwrap();
+            let o = b.placed[1].object.unwrap();
+            let (whole, diff) = (motion_step(&p, k, size, &b, Some((1.0, position))).unwrap().unwrap(), motion_step(&p, k, size, &b, None).unwrap().unwrap());
+            for local in [glam::DVec3::new(0.3, -0.2, 0.0), glam::DVec3::new(-0.4, 0.5, 0.1)] {
+                let x = moving(k as f64).transform_point3(local).as_vec3();
+                let hit = [x.x, x.y, x.z, (o + 1) as f32];
+                let (a, b) = (whole.motion(hit, size.0, size.1).unwrap(), diff.motion(hit, size.0, size.1).unwrap());
+                assert!((a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4, "第 {k} 帧 {position:?}：{a:?} 对整帧差分 {b:?}");
+            }
+        }
+    }
+
+    /// 快门端点正好落在实例被隐藏的那一帧：motion 和整帧差分一样写 0，不只剩相机的运动。第 1 行第 2 帧被隐藏、相机第 2 帧横移，
+    /// 第 1 帧 360 度从帧起点打开的快门在第 2 帧关上；半帧的窗口碰不到第 2 帧，实例照颜色样本整个窗口取第 1 帧的，只剩相机的运动。
+    #[test]
+    fn a_shutter_ending_on_a_frame_that_hides_the_row_gives_no_motion() {
+        let moving = |k: f64| glam::DMat4::from_translation(glam::DVec3::new(1.0 + 0.2 * k, 0.1 * k, 0.0));
+        let mut p = three_frames(moving);
+        for x in &mut p.frames_instances.data[2 * 32 + 16..2 * 32 + 16 + 12] {
+            *x = 0.0;
+        }
+        p.frames_camera.data[2 * 19 + 12] += 0.3;
+        let size = (640u32, 320u32);
+        let b = build(&p, 1, size, None, &presets(), None).unwrap();
+        let o = b.placed[1].object.unwrap();
+        let x = moving(1.0).transform_point3(glam::DVec3::new(0.3, -0.2, 0.0)).as_vec3();
+        let read = |shutter| motion_step(&p, 1, size, &b, shutter).unwrap().unwrap().motion([x.x, x.y, x.z, (o + 1) as f32], size.0, size.1).unwrap();
+        assert_eq!(read(None), [0.0, 0.0], "整帧差分：第 2 帧被隐藏");
+        assert_eq!(read(Some((1.0, ShutterPosition::Start))), [0.0, 0.0], "关上那一刻落在第 2 帧");
+        assert!(read(Some((0.5, ShutterPosition::Start)))[0].abs() > 1.0, "半帧的窗口只剩相机的运动");
+    }
+
+    /// 快门里变焦：motion 层那一刻的 fovY 在相邻两行之间按半视角的正切线性插值（`fov_at`），落在整帧上就是那一行的。第 1 帧 180 度从
+    /// 帧起点打开，关上那一刻在两行正中：不动的点的读数等于两个 fovY 下屏幕位置之差除以 0.5；照角度线性插值的 fovY 差得开。
+    #[test]
+    fn zoom_inside_the_shutter_interpolates_the_half_angle_tangent() {
+        let mut p = three_frames(|_| glam::DMat4::from_translation(glam::DVec3::new(1.0, 0.0, 0.0)));
+        for (k, fov) in [0.8f32, 0.9, 1.05].into_iter().enumerate() {
+            p.frames_camera.data[k * 19 + 16] = fov;
+        }
+        let (f1, f2) = (f64::from(0.9f32), f64::from(1.05f32));
+        let half = 2.0 * (((f1 * 0.5).tan() + (f2 * 0.5).tan()) * 0.5).atan();
+        assert_eq!([fov_at(&p, 1, 0.0).unwrap(), fov_at(&p, 1, 1.0).unwrap(), fov_at(&p, 2, -1.0).unwrap()], [f1, f2, f1]);
+        assert!((fov_at(&p, 1, 0.5).unwrap() - half).abs() < 1e-12 && (fov_at(&p, 2, -0.5).unwrap() - half).abs() < 1e-12);
+        assert!((half - (f1 + f2) * 0.5).abs() > 1e-4, "照角度线性插值差得开");
+        let size = (640u32, 320u32);
+        let b = build(&p, 1, size, None, &presets(), None).unwrap();
+        let o = b.placed[1].object.unwrap();
+        let x = glam::DVec3::new(1.3, -0.2, 0.0);
+        let got = motion_step(&p, 1, size, &b, Some((0.5, ShutterPosition::Start))).unwrap().unwrap().motion([x.x as f32, x.y as f32, x.z as f32, (o + 1) as f32], size.0, size.1).unwrap();
+        let at = |fov: f64| crate::motion::Cam::new(p.camera_matrix(1).as_dmat4(), fov, 2.0).screen(x, size.0, size.1).unwrap();
+        let want = (at(half) - at(f1)) / 0.5;
+        assert!((f64::from(got[0]) - want.x).abs() < 1e-4 && (f64::from(got[1]) - want.y).abs() < 1e-4 && want.length() > 1.0, "{got:?} 对 {want:?}");
+    }
+
+    /// 窗口里动不动（`rows_in_motion`）：窗口要插值的相邻两行不同就动，有一行被隐藏的不动。只被一行用的网格，照 Cycles 开着运动模糊时
+    /// 动的不把法线烘进世界空间：快门里两个时刻的三角形属性相同；没标动的照旧按那一刻的矩阵烘，两个时刻不同。
+    #[test]
+    fn rows_moving_in_the_shutter_keep_their_normals_unbaked() {
+        let moving = |k: f64| glam::DMat4::from_translation(glam::DVec3::new(1.0 + 0.2 * k, 0.1 * k, 0.0)) * glam::DMat4::from_rotation_z(0.3 * k);
+        let mut p = three_frames(moving);
+        assert_eq!(rows_in_motion(&p, 1, ShutterPosition::Center), [false, true], "第 0 行不动");
+        assert_eq!(rows_in_motion(&p, 0, ShutterPosition::End), [false, false], "第 0 帧之前没有行可读");
+        for x in &mut p.frames_instances.data[32 + 16..32 + 16 + 12] {
+            *x = 0.0;
+        }
+        assert_eq!(rows_in_motion(&p, 1, ShutterPosition::End), [false, false], "第 1 行在第 1 帧被隐藏");
+        let mut p = three_frames(moving);
+        p.rows[0][0] = 1;
+        p.geometry.push(p.geometry[0].clone());
+        p.meshes.push(Mesh { name: "ramp2".into(), tris: 1 });
+        let attrs = |p: &mut Pack, t: f64| {
+            let mut sc = build_at(p, 1, t, (64, 32), None, &presets(), None).unwrap().scene;
+            crate::prepare_as(true, &mut sc, &mut vec![]);
+            bytemuck::cast_slice::<_, u8>(&sc.attrs).to_vec()
+        };
+        assert_ne!(attrs(&mut p, -0.25), attrs(&mut p, 0.25), "烘进世界空间的法线跟着那一刻的矩阵变");
+        p.in_motion = rows_in_motion(&p, 1, ShutterPosition::Center);
+        assert_eq!(attrs(&mut p, -0.25), attrs(&mut p, 0.25), "动的不烘，两个时刻相同");
+    }
+
+    /// 快门的各步原位改（gpu.rs `update_shutter_step`）与每步整份重传逐字节相同（要显卡，没有就跳过）：第 1 行在快门里匀速平移并
+    /// 转动，八个样本分四步，中间两步故意让三角形属性不同、整份重传，之后接着和重传的那一份比、原位改。软件求交摊平的三角形挪了，
+    /// 每步照旧整份重传。
+    #[test]
+    fn shutter_steps_updated_in_place_render_as_full_uploads() {
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let moving = |k: f64| glam::DMat4::from_translation(glam::DVec3::new(1.0 + 0.2 * k, 0.1 * k, 0.0)) * glam::DMat4::from_rotation_z(0.3 * k);
+        let (spp, steps, size) = (8u32, 4u32, (64u32, 32u32));
+        let render = |keyed: bool| {
+            // 只留动的那一行：它的网格只被它用，照 Cycles 开着运动模糊时不烘法线，各个时刻的三角形属性才相同
+            let mut p = three_frames(moving);
+            p.rows.truncate(1);
+            p.rows[0] = [0, 0, 2, 0];
+            p.frames_instances.shape[1] = 1;
+            p.frames_instances.data = (0..3).flat_map(|k| moving(f64::from(k)).as_mat4().to_cols_array()).collect();
+            check_tables(&p).unwrap();
+            p.in_motion = rows_in_motion(&p, 1, ShutterPosition::Center);
+            assert_eq!(p.in_motion, [true]);
+            let mut sc = build(&p, 1, size, None, &presets(), None).unwrap().scene;
+            let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let mut up = g.upload(&sc, &g.film_buffer(size.0, size.1, &prep.params.film).unwrap(), &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, &mut vec![]).unwrap();
+            let (mut sc, mut prep) = (sc, prep);
+            if keyed {
+                up.shutter = Some(crate::gpu::ShutterCopy::take(&mut sc, &mut prep));
+            }
+            let mut i = 0u32;
+            let mut next = || -> Result<Option<crate::gpu::ShutterStep>> {
+                if i == steps {
+                    return Ok(None);
+                }
+                // 第 1 步把法线照旧烘进世界空间：三角形属性和前一份不同，整份重传；第 2 步又和重传的那一份不同；第 3 步接着原位改
+                let saved = std::mem::take(&mut p.in_motion);
+                if i != 1 {
+                    p.in_motion = saved.clone();
+                }
+                let built = build_at(&mut p, 1, -0.25 + (f64::from(i) + 0.5) / f64::from(steps) * 0.5, size, None, &presets(), None);
+                p.in_motion = saved;
+                let mut sc = built?.scene;
+                let prep = crate::prepare(&g, &mut sc, &mut vec![]);
+                let params = prep.params;
+                i += 1;
+                Ok(Some(crate::gpu::ShutterStep { scene: sc, prep, params, samples: spp / steps }))
+            };
+            let mut timings = vec![];
+            let color = g.render_uploaded(&mut up, size.0, size.1, prep.params, spp, false, &mut timings, Some(&mut next)).unwrap().color;
+            (bytemuck::cast_slice::<_, u8>(&color).to_vec(), timings.iter().find(|t| t.0 == "shutter_in_place").map(|t| t.1))
+        };
+        let (fast, in_place) = render(true);
+        let (full, none) = render(false);
+        assert!(bytemuck::cast_slice::<_, f32>(&fast).iter().any(|c| *c > 0.0), "画面是黑的，比不出东西");
+        assert!(fast == full, "原位改与整份重传的颜色应逐字节相同");
+        // 第 0、3 步原位改，第 1、2 步整份重传（软件求交摊平的三角形挪了，每步都重传）
+        assert_eq!((in_place, none), (Some(if g.hwrt { 2.0 } else { 0.0 }), Some(0.0)));
     }
 
     /// 查「只列叶子实体」（SP14）的耗时与名字总长度成正比：二十万个实例的清单也在几秒内校验完。
@@ -3669,10 +4392,10 @@ mod tests {
         let quad = |size: f32| {
             let h = size * 0.5;
             world::Geometry {
-                positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+                positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0].into(),
                 normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
                 uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-                indices: vec![0, 1, 2, 0, 2, 3],
+                indices: vec![0, 1, 2, 0, 2, 3].into(),
                 groups: vec![],
                 colors: vec![],
             }
@@ -3810,10 +4533,10 @@ mod tests {
         let horiz_quad = |size: f32| {
             let h = size * 0.5;
             world::Geometry {
-                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h],
+                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h].into(),
                 normals: vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
                 uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-                indices: vec![0, 1, 2, 0, 2, 3],
+                indices: vec![0, 1, 2, 0, 2, 3].into(),
                 groups: vec![],
                 colors: vec![],
             }
@@ -3938,10 +4661,10 @@ mod tests {
         let nx = deg(60.0).sin();
         let nz = deg(60.0).cos();
         let tilted_quad = world::Geometry {
-            positions: vec![-4.0, -4.0, 0.0, 4.0, -4.0, 0.0, 4.0, 4.0, 0.0, -4.0, 4.0, 0.0],
+            positions: vec![-4.0, -4.0, 0.0, 4.0, -4.0, 0.0, 4.0, 4.0, 0.0, -4.0, 4.0, 0.0].into(),
             normals: vec![nx, 0.0, nz, nx, 0.0, nz, nx, 0.0, nz, nx, 0.0, nz],
             uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-            indices: vec![0, 1, 2, 0, 2, 3],
+            indices: vec![0, 1, 2, 0, 2, 3].into(),
             groups: vec![],
             colors: vec![],
         };
@@ -4041,10 +4764,10 @@ mod tests {
         let horiz_quad = |size: f32| {
             let h = size * 0.5;
             world::Geometry {
-                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h],
+                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h].into(),
                 normals: vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
                 uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-                indices: vec![0, 1, 2, 0, 2, 3],
+                indices: vec![0, 1, 2, 0, 2, 3].into(),
                 groups: vec![],
                 colors: vec![],
             }
@@ -4077,7 +4800,7 @@ mod tests {
                     }
                 }
             }
-            world::Geometry { positions, normals, uvs, indices, groups: vec![], colors: vec![] }
+            world::Geometry { positions: positions.into(), normals, uvs, indices: indices.into(), groups: vec![], colors: vec![] }
         };
         let make_mat = |name: &str, color: [f32; 3], roughness: f32, emissive: [f32; 3], emissive_intensity: f32| desc::Material {
             name: name.into(),
@@ -4192,10 +4915,10 @@ mod tests {
         let horiz_quad = |size: f32| {
             let h = size * 0.5;
             world::Geometry {
-                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h],
+                positions: vec![-h, 0.0, h, h, 0.0, h, h, 0.0, -h, -h, 0.0, -h].into(),
                 normals: vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
                 uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-                indices: vec![0, 1, 2, 0, 2, 3],
+                indices: vec![0, 1, 2, 0, 2, 3].into(),
                 groups: vec![],
                 colors: vec![],
             }
@@ -4463,13 +5186,13 @@ mod tests {
                 uv.extend_from_slice(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
                 idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
-            world::Geometry { positions: pos, normals: nor, uvs: uv, indices: idx, groups: vec![], colors: vec![] }
+            world::Geometry { positions: pos.into(), normals: nor, uvs: uv, indices: idx.into(), groups: vec![], colors: vec![] }
         };
         let quad_geom = |h: f32| world::Geometry {
-            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0].into(),
             normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
             uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-            indices: vec![0, 1, 2, 0, 2, 3],
+            indices: vec![0, 1, 2, 0, 2, 3].into(),
             groups: vec![],
             colors: vec![],
         };
@@ -4698,13 +5421,13 @@ mod tests {
                 uv.extend_from_slice(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
                 idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
-            world::Geometry { positions: pos, normals: nor, uvs: uv, indices: idx, groups: vec![], colors: vec![] }
+            world::Geometry { positions: pos.into(), normals: nor, uvs: uv, indices: idx.into(), groups: vec![], colors: vec![] }
         };
         let quad_geom = |h: f32| world::Geometry {
-            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0].into(),
             normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
             uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-            indices: vec![0, 1, 2, 0, 2, 3],
+            indices: vec![0, 1, 2, 0, 2, 3].into(),
             groups: vec![],
             colors: vec![],
         };
@@ -4850,13 +5573,13 @@ mod tests {
                 uv.extend_from_slice(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
                 idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
-            world::Geometry { positions: pos, normals: nor, uvs: uv, indices: idx, groups: vec![], colors: vec![] }
+            world::Geometry { positions: pos.into(), normals: nor, uvs: uv, indices: idx.into(), groups: vec![], colors: vec![] }
         };
         let quad_geom = |h: f32| world::Geometry {
-            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0],
+            positions: vec![-h, -h, 0.0, h, -h, 0.0, h, h, 0.0, -h, h, 0.0].into(),
             normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
             uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-            indices: vec![0, 1, 2, 0, 2, 3],
+            indices: vec![0, 1, 2, 0, 2, 3].into(),
             groups: vec![],
             colors: vec![],
         };
@@ -5343,10 +6066,10 @@ mod tests {
         let make_quad = |w: f32, h: f32| {
             let (hw, hh) = (w * 0.5, h * 0.5);
             world::Geometry {
-                positions: vec![-hw, -hh, 0.0, hw, -hh, 0.0, hw, hh, 0.0, -hw, hh, 0.0],
+                positions: vec![-hw, -hh, 0.0, hw, -hh, 0.0, hw, hh, 0.0, -hw, hh, 0.0].into(),
                 normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
                 uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
-                indices: vec![0, 1, 2, 0, 2, 3],
+                indices: vec![0, 1, 2, 0, 2, 3].into(),
                 groups: vec![],
                 colors: vec![],
             }
@@ -5370,7 +6093,7 @@ mod tests {
                 }
                 idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
             }
-            world::Geometry { positions: pos, normals: nrm, uvs, indices: idx, groups: vec![], colors: vec![] }
+            world::Geometry { positions: pos.into(), normals: nrm, uvs, indices: idx.into(), groups: vec![], colors: vec![] }
         };
         let empty_mat = |name: &str, color: [f32; 3], metal: f32, rough: f32, em: [f32; 3], em_s: f32| desc::Material {
             name: name.into(), color, opacity: 1.0, metalness: metal, roughness: rough,
@@ -5619,6 +6342,205 @@ mod tests {
         let (wv_rgb4, _) = run_world_vol(4, 32);
         assert!(wv_rgb4[1] > wv_rgb1[1] * 20.0, "透明面后世界散射体积在 maxTransparentBounces=1 须跳过散射：{wv_rgb1:?} vs {wv_rgb4:?}");
         assert!((wv_a1 - 0.8).abs() < 0.02, "透明面后彩色世界体积触顶时透明底 Alpha 应保留无衰减通道透射率（理论 0.8）：实测={wv_a1:.4}");
+    }
+
+    #[test]
+    fn world_env_manifest_and_file_validation() {
+        // 1. 清单正例（含 strength、省略 strength、与 world.volume 共存）
+        let mut v = manifest();
+        v["world"]["env"] = json!({ "file": "world_env.f32", "size": [16, 8], "strength": 1.5 });
+        let p = parse_manifest(&v).unwrap();
+        assert_eq!(p.world_env_spec, Some(WorldEnvSpec { file: "world_env.f32".into(), width: 16, height: 8, strength: 1.5 }));
+        v["world"]["env"] = json!({ "file": "env/sky.f32", "size": [4, 2] });
+        v["world"]["volume"] = json!({ "homogeneous": true, "kind": "absorption", "color": [0.5, 0.5, 0.5], "density": 0.2 });
+        let p2 = parse_manifest(&v).unwrap();
+        assert_eq!(p2.world_env_spec.as_ref().unwrap().strength, 1.0);
+        assert!(p2.world_volume.is_some());
+
+        // 2. 清单反例（路径穿越、绝对路径、反斜杠、非 .f32、非法尺寸、负强度、多余键、缺必填键）
+        for bad_path in ["../world_env.f32", "/abs/world_env.f32", "sub\\world_env.f32", "C:env.f32", "a//b.f32", "env.exr", ""] {
+            let e = err_of(|m| m["world"]["env"] = json!({ "file": bad_path, "size": [4, 2] }));
+            assert_eq!((e.code, e.at.as_str()), (BAD_VALUE, "world.env.file"), "{bad_path}");
+        }
+        for bad_size in [json!([0, 4]), json!([4, 0]), json!([-1, 4]), json!([4.5, 2]), json!([4]), json!([4, 2, 3])] {
+            let e = err_of(|m| m["world"]["env"] = json!({ "file": "world_env.f32", "size": bad_size }));
+            assert_eq!(e.code, BAD_VALUE, "{bad_size}");
+        }
+        assert_eq!(err_of(|m| m["world"]["env"] = json!({ "file": "world_env.f32", "size": [4, 2], "strength": -0.1 })).code, BAD_VALUE);
+        assert_eq!(err_of(|m| m["world"]["env"] = json!({ "file": "world_env.f32", "size": [4, 2], "strength": 1e300 })).code, UNSUPPORTED);
+        assert_eq!(err_of(|m| m["world"]["env"] = json!({ "file": "world_env.f32", "size": [4, 2], "extra": 1 })).code, UNKNOWN_KEY);
+        assert_eq!(err_of(|m| m["world"]["env"] = json!({ "size": [4, 2] })).code, BAD_VALUE);
+        assert_eq!(err_of(|m| m["world"]["env"] = json!({ "file": "world_env.f32" })).code, BAD_VALUE);
+
+        // 3. 二进制读取校验（正常、字节数不符、NaN、负像素、单精度溢出）
+        let dir = std::env::temp_dir().join(format!("beiming-world-env-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_f32 = |name: &str, vals: &[f32]| {
+            let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(dir.join(name), bytes).unwrap();
+        };
+        let spec = WorldEnvSpec { file: "ok.f32".into(), width: 2, height: 2, strength: 2.0 };
+        write_f32("ok.f32", &[0.1, 0.2, 0.3, 1.0, 0.5, 0.25, 0.0, 0.0, 0.0, 0.4, 0.6, 0.8]);
+        let env = load_world_env(&dir, &spec).unwrap();
+        assert_eq!(env.texels.len(), 4);
+        // 加载后的 texels 已按 f16 量化，保证 env_cdf 与 GPU Rgba16Float 上传数据逐位一致
+        assert_eq!(env.texels[0][0], half::f16::from_f32(0.2).to_f32());
+        assert_eq!(env.texels[1][0], half::f16::from_f32(2.0).to_f32());
+        assert_eq!(env.texels[0][3], 1.0);
+        assert!(env.brightest > 1.0);
+
+        // 合法上限 65000.0 允许且按 f16 精确表示；超过 65000.0（含乘 strength 后超限）显式拒收而非静默削平
+        write_f32("max_ok.f32", &[65000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let max_env = load_world_env(&dir, &WorldEnvSpec { file: "max_ok.f32".into(), width: 2, height: 2, strength: 1.0 }).unwrap();
+        assert_eq!(max_env.texels[0][0], half::f16::from_f32(65000.0).to_f32());
+
+        write_f32("over_raw.f32", &[70000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(load_world_env(&dir, &WorldEnvSpec { file: "over_raw.f32".into(), width: 2, height: 2, strength: 1.0 }).unwrap_err().code, UNSUPPORTED);
+
+        write_f32("over_scaled.f32", &[40000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(load_world_env(&dir, &WorldEnvSpec { file: "over_scaled.f32".into(), width: 2, height: 2, strength: 2.0 }).unwrap_err().code, UNSUPPORTED);
+
+        // 设备 2D 纹理单边上限校验
+        assert!(check_world_env_limits(Some(&env), 2).is_ok());
+        assert_eq!(check_world_env_limits(Some(&env), 1).unwrap_err().code, UNSUPPORTED);
+        assert!(check_world_env_limits(None, 1).is_ok());
+
+        write_f32("short.f32", &[0.1, 0.2, 0.3]);
+        assert_eq!(load_world_env(&dir, &WorldEnvSpec { file: "short.f32".into(), ..spec.clone() }).unwrap_err().code, BAD_VALUE);
+
+        write_f32("nan.f32", &[0.1, f32::NAN, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(load_world_env(&dir, &WorldEnvSpec { file: "nan.f32".into(), ..spec.clone() }).unwrap_err().code, BAD_VALUE);
+
+        write_f32("neg.f32", &[0.1, -0.01, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(load_world_env(&dir, &WorldEnvSpec { file: "neg.f32".into(), ..spec.clone() }).unwrap_err().code, BAD_VALUE);
+
+        write_f32("huge.f32", &[1e30, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(load_world_env(&dir, &WorldEnvSpec { file: "huge.f32".into(), width: 2, height: 2, strength: 1e20 }).unwrap_err().code, UNSUPPORTED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn world_env_gpu_orientation_visibility_and_volume_coexistence() {
+        let g = match crate::gpu::Gpu::new_with(crate::gpu::GpuOptions::default()) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        // 构造方向性等距柱状贴图：按 Y-up 单位方向给五个方向区域涂不同线性色：
+        // -Z -> (2, 2, 0) 黄，+X -> (2, 0, 0) 红，-X -> (0, 2, 0) 绿，+Y -> (0, 0, 2) 蓝，-Y -> (0, 2, 2) 青，其余 (0.2, 0.2, 0.2)
+        let (ew, eh) = (64u32, 32u32);
+        let mut texels = Vec::with_capacity((ew * eh) as usize);
+        let mut brightest = 0.0f32;
+        for y in 0..eh {
+            let theta = (y as f32 + 0.5) / eh as f32 * std::f32::consts::PI;
+            for x in 0..ew {
+                let phi = ((x as f32 + 0.5) / ew as f32 - 0.5) * 2.0 * std::f32::consts::PI;
+                let d = Vec3::new(theta.sin() * phi.sin(), theta.cos(), -theta.sin() * phi.cos());
+                let rgb = if d.y > 0.7 {
+                    [0.0, 0.0, 2.0]
+                } else if d.y < -0.7 {
+                    [0.0, 2.0, 2.0]
+                } else if d.z < -0.7 {
+                    [2.0, 2.0, 0.0]
+                } else if d.x > 0.7 {
+                    [2.0, 0.0, 0.0]
+                } else if d.x < -0.7 {
+                    [0.0, 2.0, 0.0]
+                } else {
+                    [0.2, 0.2, 0.2]
+                };
+                brightest = brightest.max(0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]);
+                texels.push([rgb[0], rgb[1], rgb[2], 1.0]);
+            }
+        }
+        let env = WorldEnv { spec: WorldEnvSpec { file: "world_env.f32".into(), width: ew, height: eh, strength: 1.0 }, texels, brightest };
+        let presets = || Path::new(env!("CARGO_MANIFEST_DIR")).join("presets");
+        let render_dir = |target: Vec3, up: Vec3, visible: bool, with_mirror: bool, with_world_vol: bool| -> ([f32; 3], f32) {
+            let mut w = world::World::default();
+            // 可选一面朝 +Z 的完美镜面（roughness=0, metallic=1）放在 z=-2，相机在 (0,0,2) 看 -Z，镜面应把 +Z 反射或把环境反射回来
+            if with_mirror {
+                w.set_geometry(1, world::Geometry {
+                    positions: vec![-2.0, -2.0, -2.0, 2.0, -2.0, -2.0, 2.0, 2.0, -2.0, -2.0, 2.0, -2.0].into(),
+                    normals: [0.0, 0.0, 1.0].repeat(4),
+                    uvs: vec![0.0; 8],
+                    indices: vec![0, 1, 2, 0, 2, 3].into(),
+                    groups: vec![],
+                    colors: vec![],
+                }).unwrap();
+                w.set_material(1, desc::Material {
+                    name: "mirror".into(), color: [1.0, 1.0, 1.0], opacity: 1.0, metalness: 1.0, roughness: 0.0,
+                    emissive: [0.0; 3], emissive_intensity: 0.0, map: None, normal_map: None, normal_scale: None,
+                    roughness_map: None, metalness_map: None, ao_map: None, emissive_map: None, specular_intensity: None,
+                    clearcoat: None, clearcoat_roughness: None, transmission: None, transmission_map: None, ior: None,
+                    double_sided: true, alpha_test: None, transparent: false, shader: None, unlit: false, vertex_colors: false,
+                });
+                w.set_object(1, "mirror".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            } else {
+                // 空场景放一个在相机后面的极小三角形满足 build 非空几何
+                w.set_geometry(1, world::Geometry {
+                    positions: vec![0.0, 0.0, 50.0, 0.1, 0.0, 50.0, 0.0, 0.1, 50.0].into(),
+                    normals: [0.0, 0.0, 1.0].repeat(3),
+                    uvs: vec![0.0; 6],
+                    indices: vec![0, 1, 2].into(),
+                    groups: vec![],
+                    colors: vec![],
+                }).unwrap();
+                w.set_material(1, desc::Material {
+                    name: "m".into(), color: [0.5; 3], opacity: 1.0, metalness: 0.0, roughness: 1.0,
+                    emissive: [0.0; 3], emissive_intensity: 0.0, map: None, normal_map: None, normal_scale: None,
+                    roughness_map: None, metalness_map: None, ao_map: None, emissive_map: None, specular_intensity: None,
+                    clearcoat: None, clearcoat_roughness: None, transmission: None, transmission_map: None, ior: None,
+                    double_sided: true, alpha_test: None, transparent: false, shader: None, unlit: false, vertex_colors: false,
+                });
+                w.set_object(1, "back".into(), None, world::Kind::Mesh { geometry: 1, material: 1, own_blas: false, materials: vec![] }, true, false).unwrap();
+            }
+            let cam_pos = if with_mirror { Vec3::new(-4.0, 0.0, 0.0) } else { Vec3::ZERO };
+            let cam_m = Mat4::look_at_rh(cam_pos, target, up).inverse();
+            let (s, r, t) = cam_m.to_scale_rotation_translation();
+            w.set_object(2, "cam".into(), None, world::Kind::Camera(desc::Camera { fov: 10.0, near: 0.05, far: 100.0, exposure: desc::Exposure::Manual { ev100: 0.0 }, dof: None }), false, false).unwrap();
+            w.set_transform(2, t, r, s).unwrap();
+            w.set_environment(desc::Environment { sky: desc::Sky::Color { color: [0.0; 3], intensity: 1.0, sky_light_intensity: 1.0 }, fog: None, background: None, wetness: 0.0, rain: 0.0, cloud_cover: 0.0 });
+            w.set_settings(world::Settings { name: "env-test".into(), preset: "cinematic".into(), overrides: Some(json!({ "native": { "maxBounces": 4, "energyCompensation": 1 } })), width: 8, height: 8, time: 0.0, camera: Some(2) });
+            let mut sc = scene::build(&w, Path::new("."), &presets(), None).unwrap();
+            if with_world_vol {
+                sc.cycles_volumes.push(scene::GpuCyclesVolume { sigma_t_g: [0.2, 0.2, 0.2, 0.0], sigma_s_f: [0.0; 4], emission_p: [0.0; 4] });
+                sc.world_volume = 0;
+            }
+            let mut prep = crate::prepare(&g, &mut sc, &mut vec![]);
+            let mut params = prep.params;
+            apply_world_env(Some(&env), &mut prep, &mut params);
+            params.integrator.background_transparent = (!visible) as u32;
+            let f = g.render(&sc, &prep.tri_verts, prep.groups, bytemuck::cast_slice(&prep.nodes), &prep.emitters, &prep.gpu_emitter_tris, crate::ltree::nodes_of(prep.light_tree.as_ref()), &prep.env, &prep.env_cdf, &prep.energy, params, 4, false, &mut vec![]).unwrap();
+            let mid = 4 * 8 + 4;
+            (f.color[mid], f.alpha[mid])
+        };
+        // 五向方位/仰角直视校验：-Z 黄、+X 红、-X 绿、+Y 蓝、-Y 青
+        // （共享采样器 address_mode_v 保持 Repeat 以守住上游金标 sky/aerial-perspective 逐像素回归基线，故仰角取 64° 避开极点半纹素折返）
+        let (c_nz, a_nz) = render_dir(Vec3::NEG_Z, Vec3::Y, true, false, false);
+        assert!((c_nz[0] - 2.0).abs() < 0.05 && (c_nz[1] - 2.0).abs() < 0.05 && c_nz[2] < 0.05 && (a_nz - 1.0).abs() < 1e-4, "-Z 应见黄：{c_nz:?} a={a_nz}");
+        let (c_px, _) = render_dir(Vec3::X, Vec3::Y, true, false, false);
+        assert!((c_px[0] - 2.0).abs() < 0.05 && c_px[1] < 0.05 && c_px[2] < 0.05, "+X 应见红：{c_px:?}");
+        let (c_nx, _) = render_dir(Vec3::NEG_X, Vec3::Y, true, false, false);
+        assert!(c_nx[0] < 0.05 && (c_nx[1] - 2.0).abs() < 0.05 && c_nx[2] < 0.05, "-X 应见绿：{c_nx:?}");
+        let (c_py, _) = render_dir(Vec3::new(0.0, 0.9, -0.436), Vec3::Y, true, false, false);
+        assert!(c_py[0] < 0.05 && c_py[1] < 0.05 && (c_py[2] - 2.0).abs() < 0.05, "+Y 应见蓝：{c_py:?}");
+        let (c_ny, _) = render_dir(Vec3::new(0.0, -0.9, -0.436), Vec3::Y, true, false, false);
+        assert!(c_ny[0] < 0.05 && (c_ny[1] - 2.0).abs() < 0.05 && (c_ny[2] - 2.0).abs() < 0.05, "-Y 应见青：{c_ny:?}");
+
+        // visibleToCamera=false：相机直视背景输出黑且 alpha=0
+        let (c_inv, a_inv) = render_dir(Vec3::NEG_Z, Vec3::Y, false, false, false);
+        assert_eq!(c_inv, [0.0, 0.0, 0.0], "不可见背景相机应输出黑");
+        assert_eq!(a_inv, 0.0, "不可见背景相机 alpha 应为 0");
+
+        // visibleToCamera=false 下完美镜面（roughness=0, pdf=0）仍应正常反射 +X 红环境！
+        // 相机在 (-2, 0, 0) 看向 (0, 0, -2)（入射方向 (+1, 0, -1)/√2），z=-2 镜面（法线 +Z）反射方向 (+1, 0, +1)/√2 -> 改看 (-0.2, 0, -2) 更偏向 +X：
+        // 相机在 (-2, 0, 0) 看 (0, 0, -2) 时 d_in=(0.707, 0, -0.707)，反射 d_out=(0.707, 0, +0.707)，d.x=0.707 > 0.7 -> 落入 +X 红色区！
+        let (c_mir, a_mir) = render_dir(Vec3::new(0.0, 0.0, -2.0), Vec3::Y, false, true, false);
+        assert!((c_mir[0] - 2.0).abs() < 0.1 && c_mir[1] < 0.1 && c_mir[2] < 0.1 && (a_mir - 1.0).abs() < 1e-4, "visibleToCamera=false 下完美镜面须正常反射 world.env：{c_mir:?} a={a_mir}");
+
+        // world.env 与 world.volume 共存不崩溃且有限
+        let (c_vol, _) = render_dir(Vec3::NEG_Z, Vec3::Y, true, false, true);
+        assert!(c_vol.iter().all(|x| x.is_finite() && *x >= 0.0), "world.env + world.volume 共存应有限非负：{c_vol:?}");
     }
 
     #[test]

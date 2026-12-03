@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { types } from 'node:util';
+import { isDeepStrictEqual, types } from 'node:util';
 import { contractError, runCli, usageError } from './session/cli.mjs';
 import { isCalendarDate } from '../cards/status.mjs';
 import { normalizeLedgerEntry, summarizeJobLedger, withFileLock } from '../jobs/ledger.mjs';
@@ -54,7 +54,7 @@ const CARD_STATUS = { read: 'read-only', 'read-only': 'read-only', candidate: 'c
 const STATUS_ORDER = ['read-only', 'candidate', 'reproduced', 'verified', 'production-proven'];
 const RULERS = ['noise.residual', 'clip.highlight-ratio', 'alias.edge'];
 const MASKED_HIDDEN_ID_RE = /^hidden-L[1-9]\d*-[1-9]\d*$/;
-const INPUT_KEYS = ['asOf', 'questions', 'results', 'cards', 'sourceCapabilities', 'ledger', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'nightlyRebuild', 'priors', 'packParity', 'harvest', 'history', 'historyIdentities', 'scoreboardMetric', 'frameMeta', 'coreVsCycles', 'maskHiddenIds'];
+const INPUT_KEYS = ['asOf', 'questions', 'results', 'cards', 'sourceCapabilities', 'ledger', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'nightlyRebuild', 'governance', 'priors', 'packParity', 'harvest', 'history', 'historyIdentities', 'scoreboardMetric', 'frameMeta', 'coreVsCycles', 'maskHiddenIds'];
 
 /* ---------------- 入参门禁 ---------------- */
 
@@ -307,7 +307,7 @@ function readHistory(input, at) {
     const where = `${at}/${i}`;
     const row = obj(raw, where);
     day(row.asOf, `${where}/asOf`);
-    const counts = ['scoredCells', 'unsupportedCells', 'cardsReproducedOrAbove', 'cardsVerifiedOrAbove', 'readOnlyPlaceholders', 'verifiedPacks', 'ablatedSwitches', 'expectedFailQuestions', 'staleReproducedCards'];
+    const counts = ['passed', 'scoredCells', 'unsupportedCells', 'cardsReproducedOrAbove', 'cardsVerifiedOrAbove', 'readOnlyPlaceholders', 'verifiedPacks', 'ablatedSwitches', 'expectedFailQuestions', 'staleReproducedCards'];
     const rates = ['overallMean', 'unattendedRate', 'wallSecPerFilmSec', 'priorsVerifiedRatio'];
     only(row, ['asOf', ...counts, ...rates, 'passRateByLevel', 'calibration', 'calibrationChanged'], where);
     for (const key of counts) if (Object.hasOwn(row, key)) count(row[key], `${where}/${key}`);
@@ -650,6 +650,77 @@ function readNightlyRebuild(input, at = '/nightlyRebuild') {
     withinBudget,
     deadlineTriggered,
   };
+}
+
+const dailyPlan = (impl, verify, integrate, buffer) => ({ impl, verify, integrate, buffer });
+const DAY_TYPE_PLANS = {
+  'contract-day': dailyPlan(360, 480, 300, 60),
+  'sprint-day': dailyPlan(720, 300, 120, 60),
+  'regular-a': dailyPlan(600, 420, 120, 60),
+  'exam-day': dailyPlan(300, 720, 120, 60),
+  'regular-b': dailyPlan(564, 480, 96, 60),
+  'regular-c': dailyPlan(540, 504, 96, 60),
+  'closeout-day': dailyPlan(240, 720, 180, 60),
+  'core-sprint': { coreTrack: 1500 },
+};
+const budgetPlan = (dayType, at) => DAY_TYPE_PLANS[oneOf(dayType, Object.keys(DAY_TYPE_PLANS), `${at}/dayType`)];
+
+function budgetTokens(value, at) {
+  const tokens = Number(amount(value, at).toFixed(4).replace('.', ''));
+  if (!Number.isSafeInteger(tokens) || tokens / 10_000 !== value) bad(`${at} 必须能精确表示为整数 token`);
+  return tokens;
+}
+
+// buildBoard 和 checkBoard 均先经 intake，只在普通数据副本上验证派生量。
+function readGovernance(raw, at) {
+  const keys = ['breakingChanges', 'alignmentCommits', 'usageBudget', 'capability', 'boardRejectionCorrelation'];
+  const g = only(obj(raw, at), keys, at);
+  const section = (key, names) => only(obj(g[key], `${at}/${key}`), names, `${at}/${key}`);
+  const b = section('breakingChanges', ['count', 'threshold', 'limitExceeded']);
+  count(b.count, `${at}/breakingChanges/count`);
+  count(b.threshold, `${at}/breakingChanges/threshold`);
+  if (b.limitExceeded !== (b.count > b.threshold)) bad(`${at} 的变更次数与超限状态不一致`);
+
+  const a = section('alignmentCommits', ['alignmentCount', 'totalCount', 'ratio', 'threshold', 'fanoutPaused']);
+  count(a.alignmentCount, `${at}/alignmentCount`);
+  count(a.totalCount, `${at}/totalCount`);
+  if (a.alignmentCount > a.totalCount || amount(a.threshold, `${at}/threshold`) > 1
+    || a.ratio !== (a.totalCount ? a.alignmentCount / a.totalCount : 0)
+    || a.fanoutPaused !== (a.ratio > a.threshold)) bad(`${at} 的对齐提交计数、占比或暂停状态不一致`);
+
+  if (g.usageBudget !== null) {
+    const u = section('usageBudget', ['dayType', 'totalPlanned', 'totalActual', 'knownSpent', 'remainingRatio', 'autoMetered', 'reserveWarning', 'overBudget']);
+    const plan = budgetPlan(u.dayType, at);
+    if (u.totalPlanned !== Object.values(plan).reduce((sum, n) => sum + n, 0)) bad(`${at} 的日类型与计划预算不符`);
+    const actual = u.totalActual === null ? null : amount(u.totalActual, `${at}/totalActual`);
+    // 旧摘要缺少已知实耗下限，只有总实耗可作依据。
+    const known = Object.hasOwn(u, 'knownSpent') ? u.knownSpent : actual ?? 0;
+    const spentTokens = budgetTokens(known, at), plannedTokens = u.totalPlanned * 10_000;
+    const remaining = plannedTokens - spentTokens;
+    if (typeof u.autoMetered !== 'boolean' || (actual === null && u.autoMetered)
+      || (actual !== null && actual !== known)
+      || u.remainingRatio !== (actual === null ? null : remaining / plannedTokens)
+      || u.reserveWarning !== (remaining < 0 || remaining * 100 < plannedTokens * 15)
+      || u.overBudget !== (spentTokens > plannedTokens)) bad(`${at} 的日预算余量或收尾状态不一致`);
+  }
+
+  const c = section('capability', ['windowDays', 'observedDays', 'deltaPassed', 'newPassingCount', 'status', 'stalledWeek', 'stopNonCapabilityItems']);
+  level(c.windowDays, `${at}/windowDays`);
+  count(c.observedDays, `${at}/observedDays`);
+  count(c.deltaPassed, `${at}/deltaPassed`);
+  const newPassingCount = Object.hasOwn(c, 'newPassingCount') ? count(c.newPassingCount, `${at}/newPassingCount`) : 0;
+  const inconclusive = c.status === 'inconclusive';
+  const stalled = !inconclusive && c.observedDays === c.windowDays && c.deltaPassed === 0 && newPassingCount === 0;
+  if (c.observedDays > c.windowDays || (c.observedDays < 2 && (c.deltaPassed !== 0 || newPassingCount !== 0))
+    || (Object.hasOwn(c, 'status') && (!inconclusive || c.observedDays < 2 || c.deltaPassed !== 0 || newPassingCount !== 0))
+    || c.stalledWeek !== stalled || c.stopNonCapabilityItems !== stalled) bad(`${at} 的能力窗口或停滞状态不一致`);
+
+  const r = section('boardRejectionCorrelation', ['sampleCount', 'pearsonR', 'status']);
+  count(r.sampleCount, `${at}/sampleCount`);
+  if (r.pearsonR === null ? r.status !== 'insufficient-data'
+    : r.status !== 'computed' || r.sampleCount < 3 || typeof r.pearsonR !== 'number'
+      || Math.abs(r.pearsonR) > 1 || Number(r.pearsonR.toFixed(6)) !== r.pearsonR) bad(`${at} 的相关系数或样本状态不一致`);
+  return g;
 }
 
 /* ---------------- 整合进度与反向指标 ---------------- */
@@ -1150,10 +1221,13 @@ function readCoreVsCyclesSnapshot(input, at = '看板的 coreVsCycles') {
 
 /* ---------------- 历史 ---------------- */
 
-function historyRow(board, datedIds = new Set()) {
+function historyRow(board, datedIds, previousPassed) {
   const { matrix, fourIndicators: four, integrationProgress: progress, reverseIndicators: reverse } = board;
+  const passed = (Object.hasOwn(four.controllability ?? {}, 'governance') || previousPassed !== undefined) && matrix.scoredCells > 0
+    ? matrix.rows.filter(row => row.cells.some(cell => cell.kind === 'scored' && cell.pass)).length : previousPassed;
   return {
     asOf: board.asOf,
+    ...(passed === undefined ? {} : { passed }),
     scoredCells: matrix.scoredCells, unsupportedCells: matrix.unsupportedCells, overallMean: matrix.overallMean,
     passRateByLevel: Object.fromEntries(Object.entries(four.ceiling.passRateByLevel).map(([n, { rate }]) => [n, rate])),
     unattendedRate: four.unattended.rate,
@@ -1246,7 +1320,11 @@ function maskHistoryRows(rows, hiddenIdMap, { knownPublicIds = null, strict = fa
   });
 }
 
-function upsert(rows, row) {
+function upsert(rows, board, datedIds) {
+  const old = rows.find(row => row.asOf === board.asOf);
+  const embedded = Object.hasOwn(board, 'history') && Array.isArray(board.history) ? board.history.find(row => row?.asOf === board.asOf) : null;
+  const row = shaped(() => historyRow(board, datedIds, old?.passed ?? embedded?.passed));
+  readHistory(toPlain([row]), '当日摘要');
   const sorted = [...rows.filter((old) => old.asOf !== row.asOf), row].sort((a, b) => cmp(a.asOf, b.asOf));
   return sorted.map((cur, i) => {
     if (!Array.isArray(cur.calibration)) return cur;
@@ -1293,6 +1371,9 @@ function checkBoard(board) {
   if (b.coreVsCycles !== undefined) readCoreVsCyclesSnapshot(b.coreVsCycles, '看板的 coreVsCycles');
   if (b.fourIndicators?.controllability?.nightlyRebuild !== undefined) {
     readNightlyRebuild(b.fourIndicators.controllability.nightlyRebuild, '看板的 fourIndicators/controllability/nightlyRebuild');
+  }
+  if (b.fourIndicators?.controllability?.governance !== undefined) {
+    readGovernance(b.fourIndicators.controllability.governance, '看板的 fourIndicators/controllability/governance');
   }
   return b;
 }
@@ -1347,6 +1428,7 @@ export function buildBoard(inputs) {
         locality: tally(input.locality, '/locality'),
         rebuild: { exact: tally(rebuild.exact, '/rebuild/exact'), tolerance: tally(rebuild.tolerance, '/rebuild/tolerance'), nightlyLegacy: tally(nightlyLegacyInput, '/rebuild/nightlyLegacy') },
         ...(nightlyRebuild ? { nightlyRebuild } : {}),
+        ...(input.governance === undefined ? {} : { governance: readGovernance(input.governance, '/governance') }),
       },
     },
     coreFrameShare,
@@ -1363,7 +1445,7 @@ export function buildBoard(inputs) {
   const datedIds = new Set(sorted.filter((q) => q.calibration?.updatedAt === asOf).map((q) => idMap.get(q.id) ?? q.id));
   const knownPublicIds = maskHiddenIds ? new Set([...priorPublicIds, ...sorted.filter((q) => !q.hidden).map((q) => q.id)]) : null;
   const normalizedEarlier = maskHiddenIds ? maskHistoryRows(earlier, hiddenIdMap, { knownPublicIds, strict: true }) : earlier;
-  return freezeOut({ ...board, history: upsert(normalizedEarlier, historyRow(board, datedIds)) });
+  return freezeOut({ ...board, history: upsert(normalizedEarlier, board, datedIds) });
 }
 
 /** 把看板当天的摘要行并进历史：同一天覆盖，不同天追加，按日期升序。回新数组（深冻结），不改传入的。 */
@@ -1386,14 +1468,12 @@ export function appendBoardHistory(history, board, options) {
     }
   }
   const datedIds = datedCalibrationIds(checked);
-  const today = shaped(() => historyRow(checked, datedIds));
-  readHistory(toPlain([today]), '当日摘要');
   const boardPublicIds = Array.isArray(checked.matrix?.rows)
     ? checked.matrix.rows.filter((r) => isObj(r) && r.hidden === false && typeof r.questionId === 'string').map((r) => r.questionId)
     : [];
   const knownPublicIds = maskMode ? new Set([...extraPublicIds, ...boardPublicIds]) : null;
   const normalizedRows = maskMode ? maskHistoryRows(rows, hiddenIdMap, { knownPublicIds, strict: true }) : rows;
-  return freezeOut(upsert(normalizedRows, today));
+  return freezeOut(upsert(normalizedRows, checked, datedIds));
 }
 
 /* ---------------- 静态页 ---------------- */
@@ -1454,6 +1534,16 @@ function cellHtml(cell) {
   return h`<td class="${cell.status}">${fmt(cell.score)}<br><small>${label(STATUS_LABEL, cell.status)}</small></td>`;
 }
 
+function governanceFacts({ breakingChanges: b, alignmentCommits: a, usageBudget: u, capability: c, boardRejectionCorrelation: r }) {
+  return [
+    ['契约破坏性变更', `${b.count} 次（上限 ${b.threshold} 次${b.limitExceeded ? '，已超限' : '，限内'}）`],
+    ['对齐提交占比', `${a.alignmentCount}/${a.totalCount}（${pct(a.ratio)}，${a.fanoutPaused ? '暂停扇出' : '未暂停扇出'}）`],
+    ['日预算（万 token）', u ? `实耗 ${u.totalActual ?? '未测量'}${u.totalActual === null && u.knownSpent > 0 ? `（已知至少 ${u.knownSpent}）` : ''} / 计划 ${u.totalPlanned}，余量 ${pct(u.remainingRatio)}${u.overBudget ? '，已超预算' : ''}${u.reserveWarning ? '，停止派发新任务' : ''}` : '未测量'],
+    ['周度能力产出', `连续观测 ${c.observedDays}/${c.windowDays} 天，通过题进展 ${Math.max(c.deltaPassed, c.newPassingCount ?? 0)} 题${c.newPassingCount ? `，窗首未通过的题中有 ${c.newPassingCount} 题通过` : ''}${c.status === 'inconclusive' ? '，题号记录不全，停滞未判定' : c.stalledWeek ? '，产出停滞，停止非能力事项' : c.observedDays < c.windowDays ? '，观测不足' : ''}`],
+    ['看板与打回率相关系数', `${r.pearsonR ?? '未测量'}（${r.sampleCount} 个样本）`],
+  ];
+}
+
 function page(board) {
   const { fourIndicators: four, matrix, integrationProgress: progress, reverseIndicators: reverse } = board;
   const { ceiling, unattended: un, speedAndCost: cost, controllability: control } = four;
@@ -1485,6 +1575,7 @@ function page(board) {
     ['重建：同机比哈希', frac(control.rebuild.exact)],
     ['重建：跨机容差', frac(control.rebuild.tolerance)],
     ['旧作品夜间重建', frac(control.rebuild.nightlyLegacy)],
+    ...(control.governance ? governanceFacts(control.governance) : []),
     ...(control.nightlyRebuild
       ? [
         ['夜间重建总态', control.nightlyRebuild.ok ? '通过' : control.nightlyRebuild.deadlineTriggered ? '红灯（触发截止时间）' : control.nightlyRebuild.withinBudget === false ? '红灯（超预算）' : '红灯'],
@@ -1650,7 +1741,7 @@ export function renderBoardHtml(board) {
 // 做题目录等是做题方能写的地方，里面的 JSON 不当成绩读
 const RUN_PRIVATE_DIRS = new Set(['worktree', 'session', 'tmp', 'transcript', '.git', 'node_modules']);
 const CARD_SKIP_DIRS = new Set(['.git', 'node_modules', 'priors-data']);
-const EXTRA_KEYS = ['sourceCapabilities', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'nightlyRebuild', 'packParity', 'harvest', 'scoreboardMetric', 'frameMeta', 'coreVsCycles'];
+const EXTRA_KEYS = ['sourceCapabilities', 'jobs', 'parity', 'energy', 'blindPicks', 'pureFunctionGate', 'locality', 'rebuild', 'nightlyRebuild', 'governance', 'packParity', 'harvest', 'scoreboardMetric', 'frameMeta', 'coreVsCycles'];
 function shownPath(s) {
   return /^(?:[\\/]|file:|~[\\/]|[a-z]:[\\/])/i.test(s) || hasPrivateText(s) ? '<路径已隐去>' : s;
 }
@@ -1747,6 +1838,59 @@ function extractCoreVsCyclesFileEntries(data) {
   throw wrong('核心对 Cycles 结果文件必须是条目数组、单条场景对象或含 entries 数组的对象');
 }
 
+function nightlyReportGovernance(data) {
+  const attached = data.boardControllability.governance;
+  if (data.governance === undefined) return attached;
+  const at = '夜间报告的治理快照';
+  const panel = obj(intake(data.governance, at), at);
+  if (panel.format !== 'nightly-governance/0.1') throw wrong('夜间报告的治理快照版本无效');
+  delete panel.format;
+  const changes = obj(panel.breakingChanges, at);
+  if (!Array.isArray(changes.entries)) throw wrong('夜间报告缺少契约变更明细');
+  const entries = list(changes.entries, at);
+  const ids = new Set();
+  const breaking = entries.filter(entry => {
+    const row = obj(entry, at);
+    const id = text(row.id, at);
+    if (!id.trim() || ids.has(id)) throw wrong('夜间报告的契约变更 id 缺失或重复');
+    ids.add(id);
+    return oneOf(row.kind, ['breaking', 'optional'], at) === 'breaking';
+  }).length;
+  if (changes.count !== breaking) throw wrong('夜间报告的变更次数与明细不符');
+  delete changes.entries;
+  const u = panel.usageBudget;
+  if (u !== null) {
+    obj(u, at);
+    const plan = budgetPlan(u.dayType, at);
+    const columns = only(obj(u.columns, at), Object.keys(plan), at);
+    let spent = 0, complete = true;
+    for (const [key, planned] of Object.entries(plan)) {
+      const column = only(obj(columns[key], at), ['planned', 'actual', 'delta'], at);
+      const tokens = column.actual === null ? null : budgetTokens(column.actual, at);
+      if (column.planned !== planned || column.delta !== (tokens === null ? null : (tokens - planned * 10_000) / 10_000)) {
+        throw wrong('夜间报告的分栏计划或差额与实耗不符');
+      }
+      if (tokens === null) complete = false;
+      else spent += tokens;
+    }
+    if (!Object.hasOwn(u, 'knownSpent')) u.knownSpent = spent / 10_000;
+    if (budgetTokens(u.knownSpent, at) !== spent || u.totalActual !== (complete ? u.knownSpent : null)) {
+      throw wrong('夜间报告的日预算合计与分栏实耗不符');
+    }
+    delete u.columns;
+    delete u.cutoverSteps;
+  }
+  readGovernance(panel, at);
+  if (attached !== undefined) {
+    const other = readGovernance(intake(attached, at), at);
+    for (const summary of [panel, other]) {
+      if (summary.usageBudget) summary.usageBudget.knownSpent ??= summary.usageBudget.totalActual ?? 0;
+    }
+    if (!isDeepStrictEqual(panel, other)) throw wrong('夜间报告与看板的治理摘要不一致');
+  }
+  return panel;
+}
+
 function extractNightlyReportInput(data) {
   if (!isObj(data)) throw wrong('夜间重建报告文件必须是 JSON 对象');
   if (data.format === 'nightly-rebuild-report/0.1') {
@@ -1767,12 +1911,14 @@ function extractNightlyReportInput(data) {
     }
     return {
       nightlyRebuild: data.boardControllability.nightlyRebuild,
+      governance: nightlyReportGovernance(data),
       rebuild: isObj(data.boardControllability.rebuild) ? data.boardControllability.rebuild : null,
     };
   }
   if (isObj(data.nightlyRebuild)) {
     return {
       nightlyRebuild: data.nightlyRebuild,
+      governance: data.governance,
       rebuild: isObj(data.rebuild) ? data.rebuild : null,
     };
   }
@@ -1868,6 +2014,10 @@ const BUILD = {
       if (!statSafe(target, '夜间重建报告')?.isFile()) throw wrong(`读不到夜间重建报告 ${shownPath(target)}`);
       const extracted = extractNightlyReportInput(readJsonFile(target, '夜间重建报告').data);
       inputs.nightlyRebuild = extracted.nightlyRebuild;
+      if (extracted.governance !== undefined) {
+        if (inputs.governance !== undefined) throw wrong('--nightly-report 与 --extra.governance 不能同时提供');
+        inputs.governance = extracted.governance;
+      }
       if (extracted.rebuild) {
         const cur = isObj(inputs.rebuild) ? inputs.rebuild : {};
         inputs.rebuild = {
