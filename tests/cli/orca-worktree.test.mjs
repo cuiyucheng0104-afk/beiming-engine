@@ -387,13 +387,15 @@ test('setup.mjs：.venv 为不一致软链/目录联接、悬空软链或带 --r
   }
 
   const repoVenv = path.join(REPO, '.venv');
+  // 先判存在再取 realpath：realpathSync.native 在目标缺失（无 .venv 的 CI、全新检出、悬空软链）时会直接抛 ENOENT
   if (fs.existsSync(path.join(repoVenv, '.beiming-setup.json'))) {
+    const repoVenvReal = fs.realpathSync.native(repoVenv);
     const probe = runNode(path.join(REPO, 'tools', 'env', 'setup.mjs'), ['--skip-npm', '--skip-browser', '--no-hooks', '--dry-run', '--json'], { cwd: REPO });
     const repoVenvReady = probe.status === 0 && JSON.parse(probe.stdout).steps?.find(s => s.id === 'python')?.status === 'skipped';
     if (repoVenvReady) {
       removeLinkOnly(dangling.linkPath);
       // 源目标先取 realpath：否则在本仓库自身就是 Orca 共享软链工作树时会构造出「软链套软链」
-      linkDir(fs.realpathSync.native(repoVenv), venvLink);
+      linkDir(repoVenvReal, venvLink);
       for (const extra of [[], ['--dry-run']]) {
         const r = runNode(setupScript, ['--skip-npm', '--skip-browser', '--no-hooks', '--json', ...extra], { cwd: ws });
         assert.equal(r.status, 0, `一致共享 .venv（${extra.join(' ')}）应幂等跳过：\n${r.stdout}\n${r.stderr}`);
@@ -441,10 +443,13 @@ test('setup.mjs：node_modules 为不一致软链/目录联接或悬空软链时
     assert.equal(fs.lstatSync(dangling.linkPath).isSymbolicLink(), true);
   }
 
-  if (checkNpm(REPO).ok) {
+  const repoNodeModules = path.join(REPO, 'node_modules');
+  // 先判存在再取 realpath：悬空软链下 realpathSync.native 会直接抛 ENOENT
+  if (fs.existsSync(repoNodeModules) && checkNpm(REPO).ok) {
+    const repoNodeModulesReal = fs.realpathSync.native(repoNodeModules);
     removeLinkOnly(dangling.linkPath);
     // 源目标先取 realpath：否则在本仓库自身就是 Orca 共享软链工作树时会构造出「软链套软链」
-    linkDir(fs.realpathSync.native(path.join(REPO, 'node_modules')), nmLink);
+    linkDir(repoNodeModulesReal, nmLink);
     for (const extra of [[], ['--dry-run']]) {
       const r = runNode(setupScript, ['--skip-browser', '--skip-python', '--no-hooks', '--json', ...extra], { cwd: ws });
       assert.equal(r.status, 0, `一致共享 node_modules（${extra.join(' ')}）应幂等跳过：\n${r.stdout}\n${r.stderr}`);
@@ -483,8 +488,10 @@ test('setup.mjs：一致共享 .venv（内部无 .gitignore）必须零写入—
 });
 
 test('setup.mjs：真实共享 .venv（复制到临时目录并去掉 .gitignore）一致时同样零写入', t => {
-  const repoVenvReal = fs.realpathSync.native(path.join(REPO, '.venv'));
-  if (!fs.existsSync(path.join(repoVenvReal, '.beiming-setup.json'))) return;
+  const repoVenv = path.join(REPO, '.venv');
+  // 先判存在再取 realpath：realpathSync.native 在目标缺失（无 .venv 的 CI、全新检出、悬空软链）时会直接抛 ENOENT
+  if (!fs.existsSync(path.join(repoVenv, '.beiming-setup.json'))) return;
+  const repoVenvReal = fs.realpathSync.native(repoVenv);
   const probe = runNode(path.join(REPO, 'tools', 'env', 'setup.mjs'), ['--skip-npm', '--skip-browser', '--no-hooks', '--dry-run', '--json'], { cwd: REPO });
   const repoVenvReady = probe.status === 0 && JSON.parse(probe.stdout).steps?.find(s => s.id === 'python')?.status === 'skipped';
   if (!repoVenvReady) return;
@@ -495,8 +502,15 @@ test('setup.mjs：真实共享 .venv（复制到临时目录并去掉 .gitignore
     const src = path.join(repoVenvReal, name);
     const dst = path.join(staged, name);
     const st = fs.lstatSync(src);
-    if (st.isSymbolicLink() && fs.statSync(fs.realpathSync.native(src)).isDirectory()) linkDir(fs.realpathSync.native(src), dst);
-    else if (st.isDirectory()) linkDir(src, dst);
+    if (st.isSymbolicLink()) {
+      // 悬空软链取不到 realpath：直接跳过，避免 realpathSync.native 抛 ENOENT
+      if (!fs.existsSync(src)) continue;
+      const real = fs.realpathSync.native(src);
+      if (fs.statSync(real).isDirectory()) linkDir(real, dst);
+      else fs.copyFileSync(src, dst);
+      continue;
+    }
+    if (st.isDirectory()) linkDir(src, dst);
     else fs.copyFileSync(src, dst);
   }
   assert.equal(fs.existsSync(path.join(staged, '.gitignore')), false, '暂存的共享 .venv 不得含 .gitignore');
