@@ -11,6 +11,8 @@ import { Worker } from 'node:worker_threads';
 import { listManagedEntries, listManagedPids, onManagedPidChange } from '../host/page/gpu.mjs';
 
 export const STOP_DEADLINE_MS = 30_000;
+// 主线程接手收尾后汇总、写回执等同步工作的上限：Windows CI 上实测同步写回执最长约 0.4 秒，留足余量；超过仍由看门狗强杀并清理进程树
+export const FINALIZE_BUDGET_MS = 2_000;
 export const USAGE_RECEIPT_ENV = 'BEIMING_USAGE_RECEIPT';
 
 const EXIT_SIGINT = 130, EXIT_SIGTERM = 143, EXISTING_USAGE_MAX_BYTES = 2 << 20, WATCHDOG_MAX_PIDS = 64;
@@ -279,9 +281,10 @@ for (;;) {
     } else Atomics.wait(ctrl, 0, 0);
     continue;
   }
+  // st 为 1（守候截止）或 3（主线程收尾中）；动手前用 CAS 把所见状态改成 2，主线程同时接手收尾时只有一方成功
   const leftMs = Number(Atomics.load(dl, 0) - process.hrtime.bigint()) / 1e6;
-  if (leftMs <= 0) { killTrees(); break; }
-  Atomics.wait(ctrl, 0, 1, Math.max(1, Math.min(250, Math.ceil(leftMs))));
+  if (leftMs <= 0) { if (Atomics.compareExchange(ctrl, 0, st, 2) === st) { killTrees(); break; } continue; }
+  Atomics.wait(ctrl, 0, st, Math.max(1, Math.min(250, Math.ceil(leftMs))));
 }`;
     const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(script)}`), {
       workerData: {
@@ -305,10 +308,21 @@ for (;;) {
         }
         Atomics.store(ctrl, 1, n);
       },
-      arm(deadlineNs) { Atomics.store(deadlineView, 0, deadlineNs); Atomics.store(ctrl, 0, 1); Atomics.notify(ctrl, 0, 1); },
+      arm(deadlineNs) {
+        if (Atomics.load(ctrl, 0) !== 0) return; // 收尾已在 runShutdown 里同步接手或停掉时不再重新上弦
+        Atomics.store(deadlineView, 0, deadlineNs);
+        if (Atomics.compareExchange(ctrl, 0, 0, 1) === 0) Atomics.notify(ctrl, 0, 1);
+      },
+      // 主线程接手收尾：强杀时限只延后不提前，原子地从守候换成收尾中；看门狗已经动手（状态 2）就不再换
+      finalizing(budgetMs) {
+        const want = process.hrtime.bigint() + BigInt(budgetMs) * 1_000_000n;
+        if (want > Atomics.load(deadlineView, 0)) Atomics.store(deadlineView, 0, want);
+        const st = Atomics.load(ctrl, 0);
+        if ((st === 0 || st === 1) && Atomics.compareExchange(ctrl, 0, st, 3) === st) Atomics.notify(ctrl, 0, 1);
+      },
       stop() { Atomics.store(ctrl, 0, 2); Atomics.notify(ctrl, 0, 1); worker.terminate().catch(() => {}); },
     };
-  } catch { return { setManaged() {}, arm() {}, stop() {} }; }
+  } catch { return { setManaged() {}, arm() {}, finalizing() {}, stop() {} }; }
 }
 
 function receiptBodyFromSummary(command, summary, fallbackGap, { final = true, overrideInflightGap = false } = {}) {
@@ -546,13 +560,15 @@ export function installServerShutdown({
     }
     onDone();
   };
-  // 看门狗只管主线程到不了收尾（同步死锁）；主线程一进收尾就先停它，再做汇总、写回执等同步工作，否则这段工作（慢盘写回执）一超过 200ms 滞后窗就被以退出码 1 抢杀
+  // 主线程一进收尾就与看门狗交接：截止后 200ms 的强杀时限延后到收尾上限，慢盘上同步写回执能写完再按原码退出，真卡住的仍被强杀
   const forceExitWithGap = (code, gap) => {
     if (finalized) return;
     finalized = true;
     clearTimeout(mainTimer);
-    watchdog.stop();
+    watchdog.finalizing(FINALIZE_BUDGET_MS);
     try { if (receiptFile) writeUsageReceipt(receiptBodyFromSummary(command, readSummary({ complete: false, costGap: gap }), gap, { final: true, overrideInflightGap: true }), { file: receiptFile }); } catch {}
+    // 主线程已进入有界终结收尾，先停看门狗防止看门狗与 realExit(code) 竞态以退出码 1 抢杀
+    watchdog.stop();
     killOwnChildrenFast(() => realExit(code), { allowPosixFallback: gap === 'interrupted-force-exit' });
   };
   const finalizeClose = (code, closeRes) => {
@@ -560,7 +576,7 @@ export function installServerShutdown({
     if (activeDeadlineNs !== null && process.hrtime.bigint() >= activeDeadlineNs) { forceExitWithGap(code, 'shutdown-timeout'); return; }
     finalized = true;
     clearTimeout(mainTimer);
-    watchdog.stop();
+    watchdog.finalizing(FINALIZE_BUDGET_MS);
     const complete = Boolean(closeRes?.complete), costGap = closeRes?.costGap ?? (complete ? null : 'cleanup-failed');
     const summary = closeRes?.usage ?? readSummary({ complete, costGap });
     const trulyComplete = Boolean(complete && summary?.complete !== false && !summary?.costGap);
@@ -572,6 +588,7 @@ export function installServerShutdown({
         writeUsageReceipt(body, { file: receiptFile });
       }
     } catch {}
+    watchdog.stop();
     const expired = activeDeadlineNs !== null && process.hrtime.bigint() >= activeDeadlineNs;
     if (!trulyComplete || expired) {
       killOwnChildrenFast(() => (expired ? realExit(code) : exitFlushed(code)));

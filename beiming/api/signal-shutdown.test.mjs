@@ -16,7 +16,7 @@ import { issueAccountToken } from './auth.mjs';
 import { sourcePool } from './pipeline.mjs';
 import { loadCardLibrary } from './runtime.mjs';
 import { startServer } from './server.mjs';
-import { checkUsageTargetSafety, killManagedProcessTrees, writeUsageReceipt } from './shutdown.mjs';
+import { checkUsageTargetSafety, FINALIZE_BUDGET_MS, killManagedProcessTrees, writeUsageReceipt } from './shutdown.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, '../..');
@@ -1450,20 +1450,25 @@ test('18) installServerShutdown 硬截止退场绝不因慢速枚举（ps/PowerS
   assert.deepEqual(rc.partialCost, { gpuSeconds: 0.42, renderedFrames: 2 });
 });
 
-test('19) 主线程已进入收尾（截止强退或 close 刚完成）后，汇总与回执写入等同步工作超过看门狗 200ms 滞后窗也不被看门狗抢杀，精确返回 143 与定稿回执', { timeout: 30000 }, async (t) => {
+test('19) 主线程进入收尾后与看门狗交接：同步汇总与写回执慢过 200ms 滞后窗也写完并精确返回 143，卡死超过收尾上限仍被强杀并清理子进程树', { timeout: 60000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'beiming-api-slow-finalize-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  // 收尾里的同步工作人为拉长到 1000ms（远超看门狗滞后窗），模拟慢盘上写回执：看门狗若还在守候，必在这段时间里动手（Windows 退出码 1，POSIX SIGKILL）
-  const SPIN_MS = 1000;
-  const runCase = async (name, stopDeadlineMs, closeSrc, summarySrc) => {
-    const receiptFile = join(dir, `${name}.receipt.json`);
+  // 汇总桩按传入的 complete 返回：定稿收尾拿到完整用量（回执带 cost），截止强退拿到缺口（回执带 costGap），回执内容即可证明实际走了哪条收尾
+  const summaryFor = (spin) => `({ complete }) => { ${spin} return complete
+    ? { complete: true, cost: { gpuSeconds: 0.5, renderedFrames: 4 }, costGap: null }
+    : { complete: false, cost: null, costGap: 'shutdown-timeout', partialCost: { gpuSeconds: 0.75, renderedFrames: 5 } }; }`;
+  const runCase = async (name, { stopDeadlineMs, closeSrc, spin, sleeper = false }) => {
+    const receiptFile = join(dir, `${name}.receipt.json`), pidFile = join(dir, `${name}.sleeper.pid`);
     const script = `
+      import { spawn } from 'node:child_process';
+      import { writeFileSync } from 'node:fs';
       import { installServerShutdown } from ${JSON.stringify(SHUTDOWN_URL)};
-      const fakeApi = {
-        close: ${closeSrc},
-        usageSummary: () => { const until = performance.now() + ${SPIN_MS}; while (performance.now() < until) {} return ${summarySrc}; },
-      };
-      installServerShutdown({ api: fakeApi, stopDeadlineMs: ${stopDeadlineMs}, receiptFile: ${JSON.stringify(receiptFile)} });
+      if (${sleeper}) {
+        const s = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+        s.unref();
+        writeFileSync(${JSON.stringify(pidFile)}, String(s.pid));
+      }
+      installServerShutdown({ api: { close: ${closeSrc}, usageSummary: ${summaryFor(spin)} }, stopDeadlineMs: ${stopDeadlineMs}, receiptFile: ${JSON.stringify(receiptFile)} });
       setInterval(() => {}, 60_000);
       process.stdout.write('READY\\n');
       await new Promise(() => {});
@@ -1478,29 +1483,46 @@ test('19) 主线程已进入收尾（截止强退或 close 刚完成）后，汇
       child.once('exit', (c, s) => reject(new Error(`${name}: 提前退出 code=${c} sig=${s} err=${err}`)));
       child.stdout.on('data', (d) => { out += d; if (out.includes('READY')) resolve(); });
     });
+    const sleeperPid = sleeper ? Number(readFileSync(pidFile, 'utf8').trim()) : null;
+    if (sleeperPid) t.after(() => { try { process.kill(POSIX ? -sleeperPid : sleeperPid, 'SIGKILL'); } catch {} });
     const t0 = performance.now();
     const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
     child.send({ type: 'stop' });
     const res = await exited;
-    const elapsed = performance.now() - t0;
-    assert.equal(res.signal, null, `${name}: 收尾中的主线程被看门狗 SIGKILL 抢杀，elapsed=${elapsed.toFixed(1)}ms err=${err}`);
-    assert.equal(res.code, 143, `${name}: 收尾中的主线程被看门狗以退出码 ${res.code} 抢杀，elapsed=${elapsed.toFixed(1)}ms err=${err}`);
-    assert.ok(elapsed >= SPIN_MS, `${name}: 应由主线程做完同步收尾后自行退出，实测 ${elapsed.toFixed(1)}ms`);
-    return JSON.parse(readFileSync(receiptFile, 'utf8'));
+    return { ...res, elapsed: performance.now() - t0, err, sleeperPid, receipt: JSON.parse(readFileSync(receiptFile, 'utf8')) };
+  };
+  // 收尾里的同步工作拉长到 1000ms：远超看门狗 200ms 滞后窗（交接前必被抢杀：Windows 退出码 1，POSIX SIGKILL），又在收尾上限之内
+  const SLOW = 'const until = performance.now() + 1000; while (performance.now() < until) {}';
+  const expectClean = (r, name) => {
+    assert.equal(r.signal, null, `${name}: 收尾中的主线程被看门狗 SIGKILL 抢杀，elapsed=${r.elapsed.toFixed(1)}ms err=${r.err}`);
+    assert.equal(r.code, 143, `${name}: 收尾中的主线程被看门狗以退出码 ${r.code} 抢杀，elapsed=${r.elapsed.toFixed(1)}ms err=${r.err}`);
+    assert.ok(r.elapsed >= 1000, `${name}: 应由主线程做完同步收尾后自行退出，实测 ${r.elapsed.toFixed(1)}ms`);
   };
 
-  // 1) 截止强退路径：close 异步挂死，200ms 截止到点后主线程进入强退收尾，同步汇总 + 写回执用时 1000ms
-  const rcDeadline = await runCase('deadline', 200, '() => new Promise(() => {})',
-    "{ complete: false, cost: null, costGap: 'shutdown-timeout', partialCost: { gpuSeconds: 0.75, renderedFrames: 5 } }");
-  assert.equal(rcDeadline.final, true);
-  assert.equal(rcDeadline.cost, undefined);
-  assert.equal(rcDeadline.costGap, 'shutdown-timeout');
-  assert.deepEqual(rcDeadline.partialCost, { gpuSeconds: 0.75, renderedFrames: 5 });
+  await t.test('截止强退：close 异步挂死，200ms 截止后同步收尾 1000ms，写完缺口回执再以 143 退出', async () => {
+    const r = await runCase('deadline', { stopDeadlineMs: 200, closeSrc: '() => new Promise(() => {})', spin: SLOW });
+    expectClean(r, 'deadline');
+    assert.equal(r.receipt.final, true);
+    assert.equal(r.receipt.cost, undefined);
+    assert.equal(r.receipt.costGap, 'shutdown-timeout');
+    assert.deepEqual(r.receipt.partialCost, { gpuSeconds: 0.75, renderedFrames: 5 });
+  });
 
-  // 2) close 完成路径：close 在 400ms 截止前 300ms 完成，主线程进入定稿收尾，同步汇总 + 写回执跨过截止与看门狗时刻
-  const rcClose = await runCase('close-done', 400, '() => new Promise((r) => setTimeout(() => r({ complete: true }), 100))',
-    "{ complete: true, cost: { gpuSeconds: 0.5, renderedFrames: 4 }, costGap: null }");
-  assert.equal(rcClose.final, true);
-  assert.equal(rcClose.costGap, undefined);
-  assert.deepEqual(rcClose.cost, { gpuSeconds: 0.5, renderedFrames: 4 });
+  await t.test('定稿收尾：close 在 400ms 截止前 300ms 完成，同步收尾 1000ms 跨过截止与看门狗时刻，写完完整回执再以 143 退出', async () => {
+    const r = await runCase('close-done', { stopDeadlineMs: 400, closeSrc: '() => new Promise((ok) => setTimeout(() => ok({ complete: true }), 100))', spin: SLOW });
+    expectClean(r, 'close-done');
+    assert.equal(r.receipt.final, true);
+    assert.equal(r.receipt.costGap, undefined, `应走定稿收尾而非截止强退：${JSON.stringify(r.receipt)}`);
+    assert.deepEqual(r.receipt.cost, { gpuSeconds: 0.5, renderedFrames: 4 });
+  });
+
+  await t.test('收尾卡死：同步汇总永不返回时，看门狗在收尾上限后仍强杀宿主并清理子进程树，绝不挂住', async () => {
+    const r = await runCase('stuck', { stopDeadlineMs: 200, closeSrc: '() => new Promise(() => {})', spin: 'for (;;) {}', sleeper: true });
+    if (POSIX) assert.equal(r.signal, 'SIGKILL', JSON.stringify({ code: r.code, signal: r.signal, err: r.err }));
+    else assert.equal(r.code, 1, JSON.stringify({ code: r.code, signal: r.signal, err: r.err }));
+    assert.ok(r.elapsed >= FINALIZE_BUDGET_MS, `看门狗应给收尾留满上限 ${FINALIZE_BUDGET_MS}ms，实测 ${r.elapsed.toFixed(1)}ms 就动手`);
+    assert.ok(r.elapsed < FINALIZE_BUDGET_MS + 5000, `收尾卡死须在上限后被强杀，实测 ${r.elapsed.toFixed(1)}ms`);
+    assert.equal(await waitPidsExit([r.sleeperPid], 3000), true, `看门狗强杀时必须清理子进程树 (${r.sleeperPid})`);
+    assert.equal(r.receipt.final, false, `卡死时回执停在未定稿占位：${JSON.stringify(r.receipt)}`);
+  });
 });
