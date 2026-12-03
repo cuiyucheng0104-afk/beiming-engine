@@ -85,31 +85,31 @@ Cycles 是 Blender v5.2.3 的（提交 `e13b728c6880d3084d9d57c30031ed5df8b39dee
 
 | 本目录 | 上游路径 | 相对上游 |
 |---|---|---|
-| `src/api.rs` | `renderer/src/api.rs` | 删去切掉的几类 |
+| `src/api.rs` | `renderer/src/api.rs` | 删去切掉的几类；几何的顶点与下标改成共享的之后跟着改了构造（见下一节「规模」） |
 | `src/bvh.rs` | `renderer/src/bvh.rs` | 没改 |
 | `src/denoise.rs` | `renderer/src/denoise.rs` | 小波降噪没改；`oidn()` 改照 Cycles 的口径（见 [README.md](README.md)「降噪的口径」）：不设 `inputScale`（库自己估），签名去掉曝光、加上设备与预过滤，法线由调用方给降噪特征的相机空间均值；过滤器改走 `oidn::sys` 的 C 接口（`cleanAux` 照 OIDN 的参数名设，`ACCURATE` 先单独降噪反照率与法线），返回带原因的错误 |
 | `src/desc.rs` | `renderer/src/desc.rs` | 删去切掉的几类 |
 | `src/files.rs` | `renderer/src/files.rs` | 删去切掉的几类；预设的内嵌路径改指本目录的 `presets/` |
-| `src/gpu.rs` | `renderer/src/gpu.rs` | 删去切掉的几类；接进北冥的五个着色器（见下一节）；全局参数追加四块（第四块是像素滤波表，见下一节「像素滤波与夹取」）、成像的两个编译开关、材质表与物体扩展表的上传、输出缓冲的分配与读回（见下一节末）；加了守着内核结构的测试（见下一节「四样内部结构的冻结」）；显卡上限与特性的全文：`limits_json`、`features_json` 与 `Gpu::limits_report`（`info --limits` 打的那一份），加测试 `limits_json_takes_every_limit`；运动模糊的分步渲染 `render_shutter`（`render` 改成它不带快门的情形，见下一节「运动模糊」） |
+| `src/gpu.rs` | `renderer/src/gpu.rs` | 删去切掉的几类；接进北冥的五个着色器（见下一节）；全局参数追加四块（第四块是像素滤波表，见下一节「像素滤波与夹取」）、成像的两个编译开关、材质表与物体扩展表的上传、输出缓冲的分配与读回（见下一节末）；加了守着内核结构的测试（见下一节「四样内部结构的冻结」）；显卡上限与特性的全文：`limits_json`、`features_json` 与 `Gpu::limits_report`（`info --limits` 打的那一份），加测试 `limits_json_takes_every_limit`；运动模糊的分步渲染 `render_shutter`（`render` 改成它不带快门的情形，见下一节「运动模糊」）；显存：去掉编辑余量、BLAS 直接从内核的顶点建并压缩、三角形属性的紧凑存法、`render_uploaded`（见下一节「规模」） |
 | `src/heap.rs` | `renderer/src/heap.rs` | 删去切掉的几类；多一张物体扩展表（见下一节末） |
-| `src/lib.rs` | `renderer/src/lib.rs` | 删去切掉的几类；文档里的程序名；填全局参数追加的四块；薄透镜口径的出处注释（算式没改） |
+| `src/lib.rs` | `renderer/src/lib.rs` | 删去切掉的几类；文档里的程序名；填全局参数追加的四块；薄透镜口径的出处注释（算式没改）；`prepare` 拼装顶点与属性的写法（见下一节「规模」） |
 | `src/ltree.rs` | `renderer/src/ltree.rs` | 删去切掉的几类 |
-| `src/main.rs` | `renderer/src/main.rs` | 删去切掉的几类；库名与程序名；`render-pack` 的像素滤波、夹取、滤光泽参数与关掉上游的亮度夹取（见下一节「像素滤波与夹取」）；比对外壳用的 `fncheck-host` 子命令；`info --limits`；`camera_normals`（降噪特征的法线换到 Cycles 降噪特征的相机空间，出层的 `denoiseNormal` 与编进 OIDN 时的引导用同一份）；编进 OIDN 时 `render-pack` 照 Cycles 的行序、CPU 设备、`ACCURATE` 预过滤降噪；`denoise` 子命令（现成的三张图走同一个 `oidn()`）；`render-pack` 的快门参数（`--shutter-angle`、`--shutter-samples`，见下一节「运动模糊」） |
+| `src/main.rs` | `renderer/src/main.rs` | 删去切掉的几类；库名与程序名；`render-pack` 的像素滤波、夹取、滤光泽参数与关掉上游的亮度夹取（见下一节「像素滤波与夹取」）；比对外壳用的 `fncheck-host` 子命令；`info --limits`；`camera_normals`（降噪特征的法线换到 Cycles 降噪特征的相机空间，出层的 `denoiseNormal` 与编进 OIDN 时的引导用同一份）；编进 OIDN 时 `render-pack` 照 Cycles 的行序、CPU 设备、`ACCURATE` 预过滤降噪；`denoise` 子命令（现成的三张图走同一个 `oidn()`）；`render-pack` 的快门参数（`--shutter-angle`、`--shutter-samples`，见下一节「运动模糊」）；`render-pack` 传上显卡之后放掉处理器这边的三角形副本（见下一节「规模」） |
 | `src/merged.rs` | `renderer/src/merged.rs` | 删去切掉的几类；加了锁住两侧格式与编号的测试（见下一节末与「四样内部结构的冻结」） |
 | `src/pipeline_cache.rs` | `renderer/src/pipeline_cache.rs` | 没改 |
 | `src/post.rs` | `renderer/src/post.rs` | 没改 |
 | `src/procasset.rs` | `renderer/src/procasset.rs` | 没改 |
 | `src/sample.rs` | `renderer/src/sample.rs` | 索引掩码换成具名常数，数值没变 |
-| `src/scene.rs` | `renderer/src/scene.rs` | 删去切掉的几类；一个测试读夹具的根目录改成本目录；材质记录加长（见下一节末） |
+| `src/scene.rs` | `renderer/src/scene.rs` | 删去切掉的几类；一个测试读夹具的根目录改成本目录；材质记录加长（见下一节末）；三角形属性的紧凑存法与没有贴图坐标的几何（见下一节「规模」） |
 | `src/script.rs` | `renderer/src/script.rs` | 删去切掉的几类 |
 | `src/skin.rs` | `renderer/src/skin.rs` | 没改 |
 | `src/sky.rs` | `renderer/src/sky.rs` | 没改 |
 | `src/texpack.rs` | `renderer/src/texpack.rs` | 删去切掉的几类 |
-| `src/world.rs` | `renderer/src/world.rs` | 删去切掉的几类 |
+| `src/world.rs` | `renderer/src/world.rs` | 删去切掉的几类；`Geometry` 的顶点与下标改成共享的、贴图坐标可以为空（见下一节「规模」） |
 | `shaders/pathtrace.wgsl`、`intersect.wgsl`、`shader.wgsl`、`closure.wgsl`、`light.wgsl`、`volume.wgsl`、`integrator.wgsl`、`film.wgsl` | `renderer/shaders/pathtrace.wgsl` | 删去只有实时才走的段；加了北冥的接线（见下一节）；按阶段分成八个文件（见下一节末） |
 | `shaders/sample.wgsl` | `renderer/shaders/sample.wgsl` | 少两个只给辐射缓存用的采样维度常量；随机数的状态换成读路径状态；种子的第一次哈希挪到 CPU 上；加了照 Cycles 的取数接口与维度枚举；编号办法、像素种子的算法换成 Cycles 的，上游的 `rng_dim` 换成 `rng_legacy`，索引掩码改读全局参数（见下一节「随机维度」） |
 | `shaders/trace_hw.wgsl` | `renderer/shaders/trace_hw.wgsl` | `trace_opaque` 的跳过自己（见下文阴影射线一条）；`trace_opaque` 的身体挪进加了起始距离参数的 `trace_opaque_from`（图案节点一节），查询语句仍只有一处；三处坏输入的守卫（「坏输入的守卫」一节）；过程几何 AABB 候选循环改为局部 `(tmax, pg, pprim, pinst)` 择近、循环外再与已提交三角形比较（绕开 naga SPIR-V 后端两处射线查询缺陷） |
-| `shaders/records.wgsl` | `renderer/shaders/records.wgsl` | 去掉每个像素的输出结构 `Pixel`（换成了 `film.wgsl` 的输出缓冲，见下一节末） |
+| `shaders/records.wgsl` | `renderer/shaders/records.wgsl` | 去掉每个像素的输出结构 `Pixel`（换成了 `film.wgsl` 的输出缓冲，见下一节末）；加三角形属性的紧凑存法 `TriAttrCompact`（见下一节「规模」） |
 | `presets/cinematic.json`、`presets/preview.json` | `presets/` 下同名文件 | 没改 |
 | `tests/render/data/panel-decal.glb` | `tests/render/data/panel-decal.glb` | 没改。库测试里一个实例拍平的用例要读它，3232 字节，是上游仓库 `tests/render/data/` 下的测试素材 |
 | `Cargo.toml` | `renderer/Cargo.toml` | 包名、程序名、说明；去掉切掉的几类的依赖与特性 |
@@ -346,6 +346,10 @@ Cycles 的原理化 BSDF 给金属与电介质高光的闭包用的是 `valid_re
 - `src/main.rs`：`pack-info` 加 `--upload N`：同一个进程里从第 k 帧起逐帧建场景、整理三角形、传上显卡（含加速结构），不渲，stdout 多一段 `upload`，每帧一行分段秒数。
 - `src/gpu.rs`：`upload` 多报展开三角形（`blas_verts_ms`）；`Gpu::time_tlas` 开着时（只有 `pack-info --upload` 开）建完加速结构之后单独把 TLAS 再建一遍、量它，报 `tlas_build_ms` 与 `accel_minus_tlas_ms`（从展开之后到建完减去这一遍，含顶点缓冲、键、BLAS 描述、提交与等待，不只是建 BLAS）。不拆成两次提交来量：拆开之后苹果显卡上 BLAS 那一次慢了约 60 毫秒。
 - `src/gpu.rs`：三角形 BLAS 跨上传复用（`Gpu::tri_blases`）：键是分组号（网格另记一个号）、建法、各段三角形数与是否不透明、各段顶点字节的 SHA-256，键相同就用上一次建好的，只建新的；每次上传之后只留这一次用到的。`upload` 多报 `blas_key_ms`、`blas_built`、`blas_reused`。库测试 `blases_are_reused_across_uploads`：再传一次全部复用、画面逐位相同；挪动一块之后那一组重建，画面与新开一个 `Gpu` 渲的逐位相同。
+- 大规模实例化场景的显存（读数与量法见 [README.md](README.md)「大规模实例化场景的显存」）：
+  - `src/gpu.rs`：去掉上游给实时视图原地编辑留的余量（`EditRoom`、环境变量 `THREERT_EDIT_RESERVE`），离线渲染不用。三角形 BLAS 直接从内核的三角形顶点缓冲建（`BLAS_VERTEX_STRIDE`，步长 16），不另存一份顶点；`src/lib.rs` 的 `prepare` 在硬件求交下拼装顶点时就把带非有限坐标的三角形换成原点上的三个顶点（`scene::blas_tri`）。静止的 BLAS 建完就压缩（`compact_blas`），新建的分批建（`BLAS_BATCH_TRIS`），最后一批的压缩拷贝做完才建 TLAS。`pack-info --upload` 多报各缓冲与加速结构的字节数（`accel_bytes`）。
+  - 三角形属性的紧凑存法：编译开关 `compact_attrs`（`src/gpu.rs` 的 `compact_attrs`，贴图、材质函数、不透明粒子三种特性进 `F_SOURCE`），`shaders/records.wgsl` 加 `TriAttrCompact`，`shaders/pathtrace.wgsl` 加 `tri_attr`，内核里读三角形属性的各处（`shaders/` 下五个文件与 `src/nodegraph.rs` 拼的分发）改经它读；`src/scene.rs` 加 `GpuTriAttrCompact`。
+  - 处理器一侧：`src/world.rs` 的 `Geometry` 顶点与下标改成共享的（`Arc`），贴图坐标可以为空；`src/pack.rs` 读几何文件直接解成 32 位浮点与整数、不存全 0 的贴图坐标，每帧只另算一份法线；`src/lib.rs` 的 `prepare` 两份数组按最后的长度一次分配、拼完放掉池里的三角形；`src/main.rs` 的 `render-pack` 传上显卡之后放掉处理器这边的顶点与属性（`Gpu::render_uploaded`）。
 - `src/scene.rs`：`Kind::Instanced` 的镜像副本不再平铺，与原件共用网格；加 `swap_corners`。`src/lib.rs` 的 `flatten_instances`（软件求交）对带镜像位的实例换绕序。`shaders/shader.wgsl` 的 `shader_setup_from_hit` 与 `surface`：命中实例、物体扩展表带镜像位时几何法线取反。`src/pack.rs` 的核对记录照内核的做法对调镜像实例的顶点次序。条文见 [STRUCTURES.md](STRUCTURES.md)「与 Cycles、与上游不一样的地方」第 56 条。
 
 ### 光路通道与场景包的自发光
