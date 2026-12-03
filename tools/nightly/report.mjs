@@ -656,8 +656,9 @@ export function renderNightlyMarkdownReport(report) {
       lines.push(`| 上次实测耗时 | ${b.previousActualWallSec} 秒（来源：${b.previousReportSource ?? '历史记录'}） |`);
     }
     lines.push(`| 实测耗时 / 占比 | ${b.actualWallSec} 秒 / ${fmtPct(b.actualUtilizationRatio)} |`);
-    lines.push(`| 本晚覆盖集 | ${b.selectedWorks?.length ? b.selectedWorks.map((w) => `\`${w}\``).join('、') : '无'} |`);
-    lines.push(`| 次日待跑集 | ${b.nextDayWorks?.length ? b.nextDayWorks.map((w) => `\`${w}\``).join('、') : '无（本晚已全量覆盖）'} |`);
+    const isProbeOnly = report.boardControllability?.nightlyRebuild?.coverage?.mode === 'probe-only' || !report.published;
+    lines.push(`| 本晚覆盖集 | ${b.selectedWorks?.length ? b.selectedWorks.map((w) => `\`${w}\``).join('、') : (isProbeOnly ? '未跑已发布作品（仅探针）' : '无')} |`);
+    lines.push(`| 次日待跑集 | ${b.nextDayWorks?.length ? b.nextDayWorks.map((w) => `\`${w}\``).join('、') : (isProbeOnly ? '未跑已发布作品（仅探针）' : '无（本晚已全量覆盖）')} |`);
     lines.push('');
   }
 

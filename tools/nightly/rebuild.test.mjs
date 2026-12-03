@@ -2138,6 +2138,22 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   assert.equal(fullWidthRes.governance.breakingChanges.entries[1].summary, '正常 变更说明');
   assert.equal(fullWidthRes.governance.breakingChanges.entries[2].summary, '<路径已隐去>');
   assert.equal(/[\u0000-\u001F\u007F]/.test(fullWidthRes.governance.breakingChanges.entries[1].summary), false);
+  assert.match(fs.readFileSync(path.join(fullWidthOut, 'report.md'), 'utf8'), /未跑已发布作品（仅探针）/);
+  assert.doesNotMatch(fs.readFileSync(path.join(fullWidthOut, 'report.md'), 'utf8'), /本晚已全量覆盖/);
+
+  // 仅用于计数的 git 提交标题包含 http://localhost:8080 时不得误拦截 --governance 正常更新
+  const commitWithUrlRes = await runNightlyRebuild({
+    outDir: path.join(dir, 'commit-localhost-out'),
+    frames: 3,
+    size: [16, 9],
+    date: '2026-12-07',
+    includePublished: false,
+    collectGovernance: true,
+    readGitCommits: () => [{ sha: 'c1', subject: 'fix: local preview at http://localhost:8080' }],
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(commitWithUrlRes.ok, true, JSON.stringify(commitWithUrlRes.error));
+  assert.equal(commitWithUrlRes.governance.alignmentCommits.totalCount, 1);
   const rFwImport = spawnSync(
     process.execPath,
     [boardCli, 'build', '--as-of', '2026-12-07', '--out-dir', path.join(dir, 'board-from-fw'), '--nightly-report', path.join(fullWidthOut, 'report.json')],

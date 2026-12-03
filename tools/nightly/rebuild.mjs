@@ -1023,7 +1023,8 @@ function resolveNightlyGovernance({
         exitCode: 1,
       });
     }
-    assertPublicGovernanceSnapshot(snapshot, { ...publicCheckCtx, rawSnapshot: merged });
+    const rawPublicFields = Object.hasOwn(merged, 'entries') ? { entries: merged.entries } : null;
+    assertPublicGovernanceSnapshot(snapshot, { ...publicCheckCtx, rawSnapshot: rawPublicFields });
     return snapshot;
   }
 
@@ -1037,7 +1038,8 @@ function resolveNightlyGovernance({
       exitCode: 2,
     });
   }
-  assertPublicGovernanceSnapshot(snapshot, { ...publicCheckCtx, rawSnapshot: merged });
+  const rawPublicFields = Object.hasOwn(merged, 'entries') ? { entries: merged.entries } : null;
+  assertPublicGovernanceSnapshot(snapshot, { ...publicCheckCtx, rawSnapshot: rawPublicFields });
   return snapshot;
 }
 
