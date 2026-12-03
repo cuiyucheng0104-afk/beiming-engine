@@ -420,6 +420,10 @@ pub struct Params {
 /// The acceleration structure's binding in the scene's group (trace_hw.wgsl `acc`): the last, after every buffer.
 const ACC_BINDING: u32 = 19;
 
+/// 北冥：三角形 BLAS 的顶点步长：BLAS 直接从内核的三角形顶点（`tri_verts`，每个顶点一行 vec4，第一行的 w 是三角形的标志位）建，
+/// 驱动按 32 位浮点三分量只读每行前 12 字节，不另存一份顶点。
+pub const BLAS_VERTEX_STRIDE: u64 = 16;
+
 /// What the kernel's bind group layouts follow: the device's traversal and binding layout, and whether group 1 has
 /// the loop guard's count (`guard_room`).
 #[derive(Clone, Copy, Debug)]
@@ -631,11 +635,9 @@ fn grid_halves(data: &[f32]) -> Vec<half::f16> {
 /// their BLASes).
 pub struct Accel {
     pub tlas: wgpu::Tlas,
-    /// Triangle vertices the BLASes are built from (12 B per vertex, 3 per triangle).
-    pub verts: wgpu::Buffer,
     /// The TLAS index of model instance 0 (the traversal groups' instances come first).
     pub inst_base: usize,
-    /// The build's triangle BLAS bytes per triangle (Metal's sizes): edits' memory estimates (live/mod.rs `room_stats`).
+    /// The build's triangle BLAS bytes per triangle (the driver's sizes): edits' memory estimates (live/mod.rs `room_stats`).
     pub blas_per_tri: f64,
     /// The TLAS index of the first procedural object's instance (after the model instances; each has its own AABB
     /// BLAS, which its TLAS instance keeps).
@@ -2076,7 +2078,8 @@ impl Gpu {
         storage_fits("加速结构节点", nodes.len() as u64, limit)?;
         let st = wgpu::BufferUsages::STORAGE;
         let edit = st | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-        let b_verts = buf("verts", bytemuck::cast_slice(tri_verts), edit);
+        // 北冥：硬件求交的 BLAS 直接从这块建（`BLAS_VERTEX_STRIDE`），不另存一份顶点
+        let b_verts = buf("verts", bytemuck::cast_slice(tri_verts), edit | wgpu::BufferUsages::BLAS_INPUT);
         let dynamic_first: usize = groups[..4].iter().sum();
         // The dynamic tail (groups 4..8; the instanced pool follows it, its deforming meshes first: theirs too).
         let dynamic_end: usize = groups.iter().sum::<usize>() + crate::scene::deforming_pool(&scene.meshes);
@@ -2159,14 +2162,6 @@ impl Gpu {
         let mut accel = None;
         if self.hwrt {
             let tb = Instant::now();
-            let verts: Vec<[f32; 3]> = tri_verts
-                .chunks(3)
-                .flat_map(|t| crate::scene::blas_tri(crate::ltree::tri_vertices(t)))
-                .collect();
-            // 北冥：分段计时：展开三角形（之后是建 BLAS、建 TLAS）
-            timings.push(("blas_verts_ms".into(), tb.elapsed().as_secs_f64() * 1000.0));
-            let tblas = Instant::now();
-            let vbuf = buf("blas_verts", bytemuck::cast_slice(&verts), wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::STORAGE);
             let huge_scene = huge(groups, !scene.gpu_instances.is_empty());
             let mut first = 0usize;
             let groups: Vec<(usize, usize, u8, bool)> = groups
@@ -2206,7 +2201,7 @@ impl Gpu {
                 for &(first, count, opaque) in ps {
                     h.update(count.to_le_bytes());
                     h.update([opaque as u8]);
-                    h.update(bytemuck::cast_slice(&verts[first as usize..(first + count) as usize]));
+                    h.update(bytemuck::cast_slice(&tri_verts[first as usize..(first + count) as usize]));
                 }
                 h.finalize().into()
             };
@@ -2281,21 +2276,18 @@ impl Gpu {
             timings.push(("blas_reused".into(), (blases.len() + meshes.len() - fresh) as f64));
             *cache = kept;
             drop(cache);
-            // What the triangle BLASes hold (Metal's own sizes; each instanced mesh once) and their vertex buffer.
+            // What the triangle BLASes hold (the driver's sizes; each instanced mesh once).
             let group_parts = groups.iter().filter(|g| g.1 > 0).map(|&(first, count, _, opaque)| vec![((first * 3) as u32, (count * 3) as u32, opaque)]);
             let mesh_vertex_parts = mesh_parts.iter().map(|ps| ps.iter().map(|&(first, count, opaque)| ((pool_first as u32 + first) * 3, count * 3, opaque)).collect::<Vec<_>>());
             let mut blas_per_tri = 0.0;
             let parts: Vec<Vec<(u32, u32, bool)>> = group_parts.chain(mesh_vertex_parts).collect();
-            if let Some(bytes) = parts.iter().map(|ps| self.tri_blas_bytes(&vbuf, ps)).sum::<Option<u64>>() {
-                timings.push(("tri_blas_mb".into(), (bytes + vbuf.size()) as f64 / (1 << 20) as f64));
-                let tris: u64 = parts.iter().flatten().map(|p| p.1 as u64 / 3).sum();
-                blas_per_tri = bytes as f64 / tris.max(1) as f64;
-            }
-            // 北冥：显存账：BLAS 的顶点缓冲实际分配的字节数；BLAS、TLAS 与一次建完全部 BLAS 的临时缓冲照这次建的写法问驱动（预建尺寸）
-            timings.push(("blas_verts_bytes".into(), vbuf.size() as f64));
+            // 北冥：显存账：BLAS、TLAS 与一次建完全部 BLAS 的临时缓冲，照这次建的写法问驱动（预建尺寸）
             let fast_build = groups.iter().enumerate().filter(|g| g.1 .1 > 0).map(|(i, _)| i >= 4).chain(scene.meshes.iter().map(|m| m.deforms));
             let blas_list: Vec<(Vec<(u32, u32, bool)>, bool)> = parts.iter().cloned().zip(fast_build).collect();
-            if let Some((blas, scratch, tlas)) = accel_bytes(d, &vbuf, 12, &blas_list, (GROUPS + scene.instances.len() + scene.procs.len()) as u32) {
+            if let Some((blas, scratch, tlas)) = accel_bytes(d, &b_verts, BLAS_VERTEX_STRIDE, &blas_list, (GROUPS + scene.instances.len() + scene.procs.len()) as u32) {
+                timings.push(("tri_blas_mb".into(), blas as f64 / (1 << 20) as f64));
+                let tris: u64 = parts.iter().flatten().map(|p| p.1 as u64 / 3).sum();
+                blas_per_tri = blas as f64 / tris.max(1) as f64;
                 timings.push(("blas_bytes".into(), blas as f64));
                 timings.push(("blas_scratch_bytes".into(), scratch as f64));
                 timings.push(("tlas_bytes".into(), tlas as f64));
@@ -2350,9 +2342,9 @@ impl Gpu {
                     blas,
                     geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
                         size,
-                        vertex_buffer: &vbuf,
+                        vertex_buffer: &b_verts,
                         first_vertex: (*first * 3) as u32,
-                        vertex_stride: 12,
+                        vertex_stride: BLAS_VERTEX_STRIDE,
                         index_buffer: None,
                         first_index: None,
                         transform_buffer: None,
@@ -2367,9 +2359,9 @@ impl Gpu {
                             .zip(parts)
                             .map(|(size, &(first, _, _))| wgpu::BlasTriangleGeometry {
                                 size,
-                                vertex_buffer: &vbuf,
+                                vertex_buffer: &b_verts,
                                 first_vertex: ((pool_first + first as usize) * 3) as u32,
-                                vertex_stride: 12,
+                                vertex_stride: BLAS_VERTEX_STRIDE,
                                 index_buffer: None,
                                 first_index: None,
                                 transform_buffer: None,
@@ -2392,7 +2384,7 @@ impl Gpu {
             // TLAS，里面有顶点缓冲、键、BLAS 描述、提交与等待，不只是建 BLAS（一个也不建时也有十几毫秒），所以叫 accel_minus_tlas_ms。
             // 不在建的时候拆成两次提交：拆开之后苹果显卡上 BLAS 那一次就慢了约 60 毫秒，量的就不是平时的数了
             if self.time_tlas {
-                let all = tblas.elapsed().as_secs_f64() * 1000.0;
+                let all = tb.elapsed().as_secs_f64() * 1000.0;
                 let ttlas = Instant::now();
                 let mut enc = d.create_command_encoder(&Default::default());
                 enc.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry>(), [&t]);
@@ -2402,7 +2394,7 @@ impl Gpu {
                 timings.push(("accel_minus_tlas_ms".into(), all - tlas));
                 timings.push(("tlas_build_ms".into(), tlas));
             }
-            accel = Some(Accel { tlas: t, verts: vbuf, inst_base: base, proc_base, blas_per_tri });
+            accel = Some(Accel { tlas: t, inst_base: base, proc_base, blas_per_tri });
             timings.push(("accel_build_ms".into(), tb.elapsed().as_secs_f64() * 1000.0));
         }
         // The uniform tables: four tables' sections again in uniform buffers (merged.rs `UNIFORM_TABLES`).
@@ -2461,37 +2453,6 @@ impl Gpu {
         #[allow(unreachable_code)]
         {
             let _ = (dummy, blases, instances);
-            None
-        }
-    }
-
-    fn tri_blas_bytes(&self, verts: &wgpu::Buffer, parts: &[(u32, u32, bool)]) -> Option<u64> {
-        #[cfg(target_vendor = "apple")]
-        {
-            use wgpu::hal::{api::Metal, Device as _};
-            let d = unsafe { self.device.as_hal::<Metal>() }?;
-            let b = unsafe { verts.as_hal::<Metal>() }?;
-            let entries = wgpu::hal::AccelerationStructureEntries::Triangles(
-                parts
-                    .iter()
-                    .map(|&(first_vertex, vertex_count, opaque)| wgpu::hal::AccelerationStructureTriangles {
-                        vertex_buffer: Some(&*b),
-                        vertex_format: wgpu::VertexFormat::Float32x3,
-                        first_vertex,
-                        vertex_count,
-                        vertex_stride: 12,
-                        indices: None,
-                        transform: None,
-                        flags: if opaque { wgpu::hal::AccelerationStructureGeometryFlags::OPAQUE } else { wgpu::hal::AccelerationStructureGeometryFlags::empty() },
-                    })
-                    .collect(),
-            );
-            let s = unsafe { d.get_acceleration_structure_build_sizes(&wgpu::hal::GetAccelerationStructureBuildSizesDescriptor { entries: &entries, flags: wgpu::hal::AccelerationStructureBuildFlags::PREFER_FAST_TRACE }) };
-            return Some(s.acceleration_structure_size);
-        }
-        #[allow(unreachable_code)]
-        {
-            let _ = (verts, parts);
             None
         }
     }
@@ -3019,7 +2980,7 @@ fn as_sizes_on<A: wgpu::hal::Api>(device: &wgpu::Device, buf: &wgpu::Buffer, bla
     let mut scratch = 0;
     let mut blas = vec![];
     for parts in blases {
-        let tris = parts.iter().map(|&n| hal::AccelerationStructureTriangles { vertex_buffer: Some(&*b), vertex_format: wgpu::VertexFormat::Float32x3, first_vertex: 0, vertex_count: n * 3, vertex_stride: 12, indices: None, transform: None, flags: hal::AccelerationStructureGeometryFlags::OPAQUE }).collect();
+        let tris = parts.iter().map(|&n| hal::AccelerationStructureTriangles { vertex_buffer: Some(&*b), vertex_format: wgpu::VertexFormat::Float32x3, first_vertex: 0, vertex_count: n * 3, vertex_stride: BLAS_VERTEX_STRIDE, indices: None, transform: None, flags: hal::AccelerationStructureGeometryFlags::OPAQUE }).collect();
         let s = size(&hal::AccelerationStructureEntries::Triangles(tris));
         scratch = scratch.max(s.build_scratch_size);
         blas.push(s.acceleration_structure_size);

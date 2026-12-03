@@ -484,11 +484,17 @@ pub fn prepare_with_seed(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(S
     }
     let mut tri_verts: Vec<[f32; 4]> = Vec::with_capacity(sc.tris.len() * 3);
     let mut attrs = Vec::with_capacity(sc.attrs.len());
+    // 北冥：硬件求交的 BLAS 直接从这份顶点建（gpu.rs `BLAS_VERTEX_STRIDE`）：带非有限坐标的三角形在这里就换成原点上的三个顶点
+    // （`scene::blas_tri`）。软件求交照旧，它的树自己跳过这样的三角形
+    let corners = |t: [glam::Vec3A; 3]| {
+        let v = t.map(|p| [p.x, p.y, p.z]);
+        if hwrt { scene::blas_tri(v) } else { v }
+    };
     for &i in &bvh.order {
-        let [a, b, c] = sc.tris[i as usize];
-        tri_verts.push([a.x, a.y, a.z, f32::from_bits(sc.tri_flags[i as usize])]);
-        tri_verts.push([b.x, b.y, b.z, 0.0]);
-        tri_verts.push([c.x, c.y, c.z, 0.0]);
+        let [a, b, c] = corners(sc.tris[i as usize]);
+        tri_verts.push([a[0], a[1], a[2], f32::from_bits(sc.tri_flags[i as usize])]);
+        tri_verts.push([b[0], b[1], b[2], 0.0]);
+        tri_verts.push([c[0], c[1], c[2], 0.0]);
         attrs.push(sc.attrs[i as usize]);
     }
     // Instanced meshes (hardware RT): the model-space pool after every traversal group, one BLAS per mesh.
@@ -496,10 +502,10 @@ pub fn prepare_with_seed(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(S
     // Deforming meshes come first (scene build): flagged dynamic, their previous vertices kept for motion vectors.
     let deforming = scene::deforming_pool(&sc.meshes);
     for (k, (t, a)) in sc.pool_tris.iter().zip(&sc.pool_attrs).enumerate() {
-        let [a0, b, c] = *t;
-        tri_verts.push([a0.x, a0.y, a0.z, f32::from_bits(if k < deforming { scene::TRI_DYNAMIC } else { 0 })]);
-        tri_verts.push([b.x, b.y, b.z, 0.0]);
-        tri_verts.push([c.x, c.y, c.z, 0.0]);
+        let [a0, b, c] = corners(*t);
+        tri_verts.push([a0[0], a0[1], a0[2], f32::from_bits(if k < deforming { scene::TRI_DYNAMIC } else { 0 })]);
+        tri_verts.push([b[0], b[1], b[2], 0.0]);
+        tri_verts.push([c[0], c[1], c[2], 0.0]);
         attrs.push(*a);
     }
     sc.gpu_instances = sc.instances.iter().map(|i| { let m = sc.meshes[i.mesh as usize]; i.gpu(pool_first as u32 + m.first, m.opaque) }).collect();

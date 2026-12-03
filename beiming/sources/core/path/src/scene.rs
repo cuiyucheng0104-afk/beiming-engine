@@ -205,7 +205,7 @@ pub fn proc_object(w: &World, id: u32, m: Mat4, object: u32, materials: &HashMap
 /// A triangle as the hardware traversal's acceleration structures take it: as it is, or, with a vertex that is not
 /// finite, three vertices at the origin. DXR and Vulkan leave a non-finite vertex undefined behaviour (only NaN in x
 /// is defined, as an inactive primitive), and a degenerate triangle is one they define as never hit; the triangle
-/// keeps its index. World positions are finite where they enter (world.rs: geometry checked, `world_matrix` and
+/// keeps its index. 北冥：BLAS 直接从内核的三角形顶点建，lib.rs `prepare` 在硬件求交下拼装顶点时就换。 World positions are finite where they enter (world.rs: geometry checked, `world_matrix` and
 /// `instance_world` place what is not at a point): this is for what overflows on the way (docs/RUNTIME.md "What the
 /// kernel trusts"). Software traversal's tree leaves such a triangle out by itself (bvh.rs `build_tris`).
 pub fn blas_tri(t: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
