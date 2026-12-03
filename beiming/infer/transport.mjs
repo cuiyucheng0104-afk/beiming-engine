@@ -1,6 +1,6 @@
 // 推理适配器共用的出口：墙钟预算包住一次调用、带字节上限的 HTTP 读取，以及把网络层的失败翻成登记过的错误码。
 import { setTimeout as sleep } from 'node:timers/promises';
-import { abortError, badValue, unreachable } from './errors.mjs';
+import { abortError, badValue, InferError, unreachable } from './errors.mjs';
 
 const MAX_TIMER_MS = 2 ** 31 - 1; // setTimeout 的上限（约 24.8 天），再大的预算也只能按这个设
 const NEVER = new AbortController().signal;
@@ -67,12 +67,18 @@ async function readBytes(response, maxBytes, what) {
 export async function request(fetchImpl, url, { method = 'GET', headers, body, signal, maxBytes, what }) {
   let response;
   try {
-    response = await fetchImpl(url, { method, headers, body, signal });
+    response = await fetchImpl(url, { method, headers, body, signal, redirect: 'error' });
   } catch (error) {
-    if (signal.aborted) throw error;
+    if (signal?.aborted) throw error;
     throw unreachable(`${what} 连不上：${describe(error)}`, '确认 baseUrl 与网络；异步作业重提前先查后端是否已收下上一次提交。');
   }
-  const bytes = await readBytes(response, maxBytes, what);
+  let bytes;
+  try {
+    bytes = await readBytes(response, maxBytes, what);
+  } catch (error) {
+    if (signal?.aborted || error instanceof InferError) throw error;
+    throw unreachable(`${what} 读取响应体中断：${describe(error)}`, '确认后端连接稳定后重试。');
+  }
   if (!response.ok) throw unreachable(`${what} 回了 HTTP ${response.status}：${detail(bytes)}`);
   return { status: response.status, headers: response.headers, bytes };
 }

@@ -40,11 +40,18 @@ async function materialize(adapter, record, signal) {
     if (typeof output.data === 'string') {
       bytes = Buffer.from(output.data, 'base64');
     } else if (typeof output.url === 'string' && output.url !== '') {
-      const target = new URL(output.url, `${adapter.baseUrl}/`).href;
-      if (!/^https?:\/\//.test(target)) throw unreachable(`${at}.url 不是 http(s) 地址。`);
-      const fetched = await request(adapter.fetchImpl, target, { signal, maxBytes: adapter.maxResponseBytes, what: at });
+      let targetUrl;
+      try {
+        targetUrl = new URL(output.url, `${adapter.baseUrl}/`);
+      } catch {
+        throw unreachable(`${at}.url 不是合法 URL。`);
+      }
+      if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') throw unreachable(`${at}.url 不是 http(s) 地址。`);
+      const sameOrigin = targetUrl.origin === new URL(adapter.baseUrl).origin;
+      const headers = sameOrigin && adapter.headers.authorization ? { authorization: adapter.headers.authorization } : undefined;
+      const fetched = await request(adapter.fetchImpl, targetUrl.href, { headers, signal, maxBytes: adapter.maxResponseBytes, what: at });
       bytes = fetched.bytes;
-      mime ??= fetched.headers.get('content-type')?.split(';')[0] || null;
+      mime ??= fetched.headers.get('content-type')?.split(';')[0]?.trim() || null;
     } else {
       throw unreachable(`${at} 既没有 data 也没有 url。`);
     }

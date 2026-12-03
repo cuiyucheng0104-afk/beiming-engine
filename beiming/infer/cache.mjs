@@ -39,11 +39,11 @@ export function openInferCas(casDir) {
       if (stat.isSymbolicLink() || (last ? !stat.isFile() : !stat.isDirectory())) throw badValue(`缓存路径 ${current} 是符号链接或类型不对（末级要普通文件，其余要目录）。`);
     });
   }
-  function write(file, bytes) {
+  function write(file, bytes, { create = false } = {}) {
     guard(file);
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     guard(file);
-    atomicWrite(file, bytes);
+    atomicWrite(file, bytes, { create });
   }
   function blobOf(uri) {
     const hex = parseCasUri(uri);
@@ -71,9 +71,10 @@ export function openInferCas(casDir) {
     read(uri) {
       return fs.readFileSync(blobOf(uri).file);
     },
-    /** 按请求键取内容锁；没有或锁坏了返回 null。 */
-    getLock(requestKey) {
-      const file = lockPath(hexOf(requestKey));
+    /** 按请求键取内容锁；没有或锁坏了返回 null。可指定 storageKey 区分本地 file:// 输入的内容指纹。 */
+    getLock(requestKey, { storageKey = requestKey } = {}) {
+      hexOf(requestKey);
+      const file = lockPath(hexOf(storageKey));
       guard(file);
       let text;
       try {
@@ -90,10 +91,15 @@ export function openInferCas(casDir) {
         return null;
       }
     },
-    /** 落一把内容锁（先过契约校验，文件名就是它的请求键），返回原对象。 */
-    putLock(lock) {
+    /** 落一把内容锁（先过契约校验），返回原对象；createOnly 为 true 且目标已存在时不覆盖并返回 null。 */
+    putLock(lock, { createOnly = false, storageKey = lock?.requestKey } = {}) {
       validateInferLock(lock);
-      write(lockPath(hexOf(lock.requestKey)), Buffer.from(`${canonicalJson(lock)}\n`, 'utf8'));
+      try {
+        write(lockPath(hexOf(storageKey)), Buffer.from(`${canonicalJson(lock)}\n`, 'utf8'), { create: createOnly });
+      } catch (error) {
+        if (createOnly && error?.code === 'EEXIST') return null;
+        throw error;
+      }
       return lock;
     },
   });

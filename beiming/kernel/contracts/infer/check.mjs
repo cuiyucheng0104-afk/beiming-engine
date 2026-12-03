@@ -42,7 +42,7 @@ function fileUriProblems(uri, at) {
       continue;
     }
     if (segment === '.' || segment === '..') problems.push(`${at} 路径含 ${segment} 段。`);
-    if (/[\\\0]/.test(segment)) problems.push(`${at} 路径段解码后含反斜杠或空字节。`);
+    if (/[\/\\\0]/.test(segment)) problems.push(`${at} 路径段解码后含斜杠、反斜杠或空字节。`);
   }
   return problems;
 }

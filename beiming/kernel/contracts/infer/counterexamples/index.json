@@ -21,6 +21,13 @@
     "why": "file:// 路径段解码后含反斜杠"
   },
   {
+    "file": "IJ1-encoded-slash.json",
+    "violates": [
+      "IJ1"
+    ],
+    "why": "file:// 路径段解码后含斜杠（%2F）"
+  },
+  {
     "file": "IJ2-key-mismatch.json",
     "violates": [
       "IJ2"

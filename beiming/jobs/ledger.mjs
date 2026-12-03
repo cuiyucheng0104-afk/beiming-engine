@@ -142,9 +142,26 @@ export function mergeUsage(base, update) {
   const merged = { ...a, ...b };
   if (isPlainObject(a.tokensByTier) && isPlainObject(b.tokensByTier)) merged.tokensByTier = { ...a.tokensByTier, ...b.tokensByTier };
   if (Array.isArray(a.poolUsage) && Array.isArray(b.poolUsage)) {
-    const items = new Map(a.poolUsage.map((item) => [poolUsageKey(item), item]));
-    for (const item of b.poolUsage) items.set(poolUsageKey(item), item);
-    merged.poolUsage = [...items.values()];
+    const groups = new Map();
+    for (const item of a.poolUsage) {
+      if (!isPlainObject(item)) continue;
+      const key = poolUsageKey(item);
+      const list = groups.get(key);
+      if (list) list.push(item);
+      else groups.set(key, [item]);
+    }
+    const overridden = new Set();
+    for (const item of b.poolUsage) {
+      if (!isPlainObject(item)) continue;
+      const key = poolUsageKey(item);
+      if (!overridden.has(key)) {
+        overridden.add(key);
+        groups.set(key, [item]);
+      } else {
+        groups.get(key).push(item);
+      }
+    }
+    merged.poolUsage = [...groups.values()].flat();
   }
   return merged;
 }

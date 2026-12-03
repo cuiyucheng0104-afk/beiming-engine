@@ -220,8 +220,9 @@ test('infer 客户端：输入引用 cas:// 要在 CAS 里，file:// 读本地�
   await run(local);
   assert.deepEqual(echo.state.inputs[2], refBytes);
   await assert.rejects(run({ ...local, bytes: 1 }), bad(new RegExp(`声明 1 字节，实际 ${refBytes.length} 字节`)));
-  await assert.rejects(run({ uri: 'file:///nonexistent-dir/ref.bin', bytes: refBytes.length }), bad(/不存在/));
-  await assert.rejects(run({ uri: `file://${dir}`, bytes: refBytes.length }), bad(/不是普通文件/));
+  await assert.rejects(run({ uri: pathToFileURL(join(dir, 'nonexistent', 'ref.bin')).href, bytes: refBytes.length }), bad(/不存在/));
+  await assert.rejects(run({ uri: pathToFileURL(dir).href, bytes: refBytes.length }), bad(/不是普通文件/));
+  await assert.rejects(run({ uri: 'file://localhost', bytes: refBytes.length }), bad(/不是有效的本地文件 URI|不是普通文件/));
   try {
     symlinkSync(file, join(dir, 'link.bin'));
   } catch (error) {
@@ -352,4 +353,89 @@ test('infer 客户端：锁文件与产出在 CAS 里的落点跨平台一致，
   const files = readdirSync(cas.root, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => relative(cas.root, join(entry.parentPath ?? entry.path, entry.name)).split('\\').join('/'));
   assert.deepEqual(files.sort(), [`locks/${lock.requestKey.slice(7, 9)}/${lock.requestKey.slice(7)}.json`, `sha256/${hexOf(Buffer.from('声音')).slice(0, 2)}/${hexOf(Buffer.from('声音'))}`]);
   assert.equal(readFileSync(join(cas.root, 'locks', lock.requestKey.slice(7, 9), `${lock.requestKey.slice(7)}.json`), 'utf8').endsWith('}\n'), true);
+});
+
+test('infer 客户端：cas:// 输入磁盘等长篡改 fail-closed 报 contract.infer-digest-mismatch', async (t) => {
+  const { cas } = casFixture(t);
+  const original = Buffer.from('abcdef01');
+  const ref = cas.put(original);
+  const hex = ref.uri.slice('cas://sha256/'.length);
+  writeFileSync(join(cas.root, 'sha256', hex.slice(0, 2), hex), Buffer.from('abcdef02'));
+  const adapter = stub({ result: ({ readInput }) => { readInput(ref); return text('ok'); } });
+  const client = createInferClient({ cas, adapters: [adapter] });
+  await assert.rejects(
+    client.run(makeJob({ inputs: [{ role: 'reference', ref }] })),
+    (error) => error.code === 'contract.infer-digest-mismatch' && /实际内容摘要与 URI 不一致/.test(error.message),
+  );
+});
+
+test('infer 客户端：file:// 输入原地等长改写不命中旧缓存', async (t) => {
+  const { cas, dir } = casFixture(t);
+  const file = join(dir, 'in-place.bin');
+  writeFileSync(file, Buffer.from('aaaa'));
+  const ref = { uri: pathToFileURL(file).href, bytes: 4 };
+  let calls = 0;
+  const adapter = {
+    id: 'file-echo',
+    tasks: ['llm-plan'],
+    accelClass: 'test-class',
+    driverFingerprint: 'file-echo/0',
+    async run(_job, { readInput }) {
+      calls += 1;
+      return text(readInput(ref).toString('utf8'));
+    },
+  };
+  const client = createInferClient({ cas, adapters: [adapter] });
+  const job = makeJob({ inputs: [{ role: 'reference', ref }] });
+  const first = await client.run(job);
+  assert.deepEqual([first.cacheHit, first.outputs[0].bytes.toString(), calls], [false, 'aaaa', 1]);
+  const hit = await client.run(job);
+  assert.deepEqual([hit.cacheHit, hit.outputs[0].bytes.toString(), calls], [true, 'aaaa', 1]);
+  // 原地等长改写：长度与 URI 都不变，但内容变了，不能静默命中旧缓存
+  writeFileSync(file, Buffer.from('bbbb'));
+  const updated = await client.run(job);
+  assert.deepEqual([updated.cacheHit, updated.outputs[0].bytes.toString(), calls], [false, 'bbbb', 2]);
+});
+
+test('infer 客户端：外部传入 lock 的 modelId/modelDigest/seed 与作业不符报 contract.infer-digest-mismatch', async (t) => {
+  const { cas } = casFixture(t);
+  const client = createInferClient({ cas, adapters: [stub()] });
+  const job = makeJob({ seed: 7 });
+  const { lock } = await client.run(job);
+  for (const patch of [{ modelId: 'other-model' }, { modelDigest: digest('f') }, { seed: 8 }]) {
+    await assert.rejects(
+      client.run(job, { lock: { ...lock, ...patch } }),
+      (error) => error.code === 'contract.infer-digest-mismatch',
+    );
+  }
+});
+
+test('infer 客户端：并发首次 strictLock 双跑漂移不静默覆盖先落盘锁', async (t) => {
+  const { cas } = casFixture(t);
+  let releaseSecond;
+  const secondGate = new Promise((resolve) => { releaseSecond = resolve; });
+  let count = 0;
+  const adapter = {
+    id: 'race',
+    tasks: ['llm-plan'],
+    accelClass: 'test-class',
+    driverFingerprint: 'race/0',
+    async run() {
+      const turn = ++count;
+      if (turn === 1) return text('winner');
+      await secondGate;
+      return text('drifted');
+    },
+  };
+  const client = createInferClient({ cas, adapters: [adapter] });
+  const job = makeJob();
+  const p1 = client.run(job, { strictLock: true });
+  const p2 = client.run(job, { strictLock: true });
+  const first = await p1;
+  assert.equal(first.outputs[0].bytes.toString(), 'winner');
+  releaseSecond();
+  await assert.rejects(p2, (error) => error.code === 'contract.infer-digest-mismatch');
+  // 磁盘上的锁仍是先落盘的 winner
+  const stored = cas.getLock(first.requestKey);
+  assert.equal(stored.outputs[0].ref.uri, first.outputs[0].ref.uri);
 });

@@ -245,3 +245,55 @@ test('async-media 适配器：连不上、提交回的不是 JSON、产出超过
   await assert.rejects(adapter.run(mediaJob(), {}), unreachable(/outputs\[0\] (声明 2048|超过上限 1024)/));
   await assert.rejects(createAsyncMediaAdapter({ baseUrl: await closedPort() }).run(mediaJob(), {}), unreachable(/提交作业 连不上/));
 });
+
+test('transport：流式读体中途断连与 302 跨源重定向均映射为 env.infer-backend-unreachable', async (t) => {
+  const broken = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json', 'content-length': '1024' });
+    res.write('{"partial":');
+    setTimeout(() => res.socket.destroy(), 10);
+  });
+  const other = await listen((req, res) => sendJson(res, 200, { ok: true }));
+  const redirector = await listen((req, res) => {
+    res.writeHead(302, { location: `${other.baseUrl}/secret` });
+    res.end();
+  });
+  t.after(() => Promise.all([broken.close(), other.close(), redirector.close()]));
+  await assert.rejects(createOpenAiAdapter({ baseUrl: broken.baseUrl }).run(makeJob(), {}), unreachable(/读取响应体中断/));
+  await assert.rejects(createOpenAiAdapter({ baseUrl: redirector.baseUrl }).run(makeJob(), {}), unreachable(/连不上/));
+  assert.equal(other.requests.length, 0, '302 跨源重定向未被跟随');
+});
+
+test('openai 适配器：截断 WAV（20 字节 fmt 块不完整）报 env.infer-backend-unreachable', async (t) => {
+  const truncated = Buffer.alloc(20);
+  truncated.write('RIFF', 0, 'ascii');
+  truncated.writeUInt32LE(12, 4);
+  truncated.write('WAVE', 8, 'ascii');
+  truncated.write('fmt ', 12, 'ascii');
+  truncated.writeUInt32LE(16, 16);
+  const server = await listen((req, res) => sendRaw(res, 200, truncated, { 'content-type': 'audio/wav' }));
+  t.after(server.close);
+  const job = makeJob({ task: 'audio-tts', params: { input: 'hi', voice: 'alloy', response_format: 'wav' } });
+  await assert.rejects(createOpenAiAdapter({ baseUrl: server.baseUrl }).run(job, {}), unreachable(/RIFF\/WAVE/));
+});
+
+test('async-media 适配器：非法 URL、同源鉴权 / 跨源不泄凭据、带尾空格 Content-Type', async (t) => {
+  const external = await listen((req, res) => sendRaw(res, 200, Buffer.from('ext-img'), { 'content-type': 'image/png ; charset=binary' }));
+  const origin = await listen((req, res) => {
+    if (req.url === '/files/auth') {
+      if (req.headers.authorization !== 'Bearer secret-token') return sendJson(res, 401, { error: { message: 'unauthorized' } });
+      return sendRaw(res, 200, Buffer.from('same-origin-img'), { 'content-type': 'image/png ; charset=binary' });
+    }
+    const mode = JSON.parse(req.body.toString('utf8')).model.id;
+    if (mode === 'bad-url') return sendJson(res, 200, record({ outputs: [{ role: 'image', url: 'http://[::1' }] }));
+    if (mode === 'same-origin') return sendJson(res, 200, record({ outputs: [{ role: 'image', url: '/files/auth' }] }));
+    return sendJson(res, 200, record({ outputs: [{ role: 'image', url: `${external.baseUrl}/out.png` }] }));
+  });
+  t.after(() => Promise.all([external.close(), origin.close()]));
+  const adapter = createAsyncMediaAdapter({ baseUrl: origin.baseUrl, apiKey: 'secret-token' });
+  await assert.rejects(adapter.run(withModel(mediaJob(), 'bad-url'), {}), unreachable(/不是合法 URL/));
+  const same = await adapter.run(withModel(mediaJob(), 'same-origin'), {});
+  assert.deepEqual([same.outputs[0].bytes.toString(), same.outputs[0].mime], ['same-origin-img', 'image/png']);
+  const cross = await adapter.run(withModel(mediaJob(), 'cross-origin'), {});
+  assert.deepEqual([cross.outputs[0].bytes.toString(), cross.outputs[0].mime], ['ext-img', 'image/png']);
+  assert.equal(external.requests[0].headers.authorization, undefined, '跨源下载绝不透传 authorization');
+});

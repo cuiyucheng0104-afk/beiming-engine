@@ -148,3 +148,19 @@ test('A15-28 汇总多池用量：整体、按池、按单位各记条目数、�
   assert.throws(() => jobs.summarizeJobLedger([prepareSettlement({ ...base, poolUsage: [item('infer', 'x', 'token', 1e308, 0)] }), prepareSettlement({ ...base, poolUsage: [item('infer', 'x', 'token', 1e308, 0)] })]), /poolUsage quantity 累计 超出可表示的范围/);
   assert.throws(() => jobs.summarizeJobLedger([prepareSettlement({ ...base, poolUsage: [item('infer', 'x', 'token', 0, 1e308)] }), prepareSettlement({ ...base, poolUsage: [item('infer', 'x', 'token', 0, 1e308)] })]), /poolUsage wallMs 累计 超出可表示的范围/);
 });
+
+test('A15-29: mergeUsage 保留同键多条 poolUsage 且安全跳过非普通对象，jobs/index 统一转出', () => {
+  assert.equal(jobs.checkPoolUsage, checkPoolUsage);
+  assert.equal(jobs.POOL_USAGE_UNITS, POOL_USAGE_UNITS);
+  assert.equal(jobs.mergeUsage, mergeUsage);
+  const g1 = item('graphics', 'gpu-a', 'gpu-sec', 1, 10);
+  const g2 = item('graphics', 'gpu-a', 'gpu-sec', 2, 20);
+  const iOld = item('infer', 'remote-a', 'token', 5, 50);
+  const iNew1 = item('infer', 'remote-a', 'token', 10, 100);
+  const iNew2 = item('infer', 'remote-a', 'token', 20, 200);
+  const merged = mergeUsage(
+    { poolUsage: [g1, g2, iOld, null, 'bad'] },
+    { poolUsage: [iNew1, iNew2, undefined, 42] },
+  );
+  assert.deepEqual(merged.poolUsage, [g1, g2, iNew1, iNew2]);
+});

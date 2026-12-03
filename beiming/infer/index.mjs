@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { canonicalJson } from '../jobs/cache.mjs';
 import { abortError, badValue, InferError } from './errors.mjs';
 import { computeInferKey, INFER_LOCK_FORMAT, INFER_USAGE_UNITS, parseCasUri, sha256Hex, validateInferJob, validateInferLock, verifyInferLock } from './protocol.mjs';
 
@@ -19,14 +20,25 @@ const isPlainObject = (value) => {
 const isBuffer = (bytes) => Buffer.isBuffer(bytes) || bytes instanceof Uint8Array;
 const isAmount = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 
-// 读一份输入引用：cas:// 从 CAS 读（先确认在），file:// 从本地读（协议已拒 UNC 与穿越，这里再拒符号链接）；读回的字节数必须等于声明的 bytes。
+// 读一份输入引用：cas:// 从 CAS 读并核验 sha256 摘要，file:// 从本地读（协议已拒 UNC 与穿越，这里再拒非法路径与符号链接）；读回的字节数必须等于声明的 bytes。
 function readInput(cas, ref) {
   let bytes;
-  if (parseCasUri(ref.uri)) {
+  const casHex = parseCasUri(ref.uri);
+  if (casHex) {
     if (!cas.has(ref.uri)) throw badValue(`输入 ${ref.uri} 不在 CAS 里。`);
     bytes = cas.read(ref.uri);
+    if (sha256Hex(bytes) !== casHex) {
+      throw new InferError('contract.infer-digest-mismatch', `CAS 输入 ${ref.uri} 的实际内容摘要与 URI 不一致。`, {
+        hint: '缓存对象可能已被篡改或损坏，重新写入该输入后再运行。',
+      });
+    }
   } else {
-    const file = fileURLToPath(ref.uri);
+    let file;
+    try {
+      file = fileURLToPath(ref.uri);
+    } catch {
+      throw badValue(`输入 ${ref.uri} 不是有效的本地文件 URI。`);
+    }
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     if (!stat) throw badValue(`输入 ${ref.uri} 不存在。`);
     if (!stat.isFile()) throw badValue(`输入 ${ref.uri} 不是普通文件（符号链接不算）。`);
@@ -115,8 +127,25 @@ export function createInferClient({ cas, adapters, defaultAdapter } = {}) {
       if (provided !== undefined) {
         validateInferLock(provided);
         if (provided.requestKey !== requestKey) throw badValue('传入的内容锁与这个作业的请求键不一致。');
+        if (provided.modelId !== job.model.id || provided.modelDigest !== job.model.digest || (provided.seed ?? null) !== (job.seed ?? null)) {
+          throw new InferError('contract.infer-digest-mismatch', '传入的内容锁与作业的模型标识、摘要或种子不一致。', {
+            hint: '确认内容锁是由同一模型与种子签发的，或重新运行推理生成新锁。',
+          });
+        }
       }
-      const reference = provided ?? cas.getLock(requestKey);
+      // file:// 输入的实际内容指纹参与缓存查找键，避免本地文件原地等长改写后静默命中旧缓存。
+      const fileBytes = new Map();
+      const fileBindings = [];
+      for (const input of job.inputs ?? []) {
+        if (parseCasUri(input.ref.uri)) continue;
+        const bytes = readInput(cas, input.ref);
+        fileBytes.set(input.ref.uri, bytes);
+        fileBindings.push({ role: input.role, uri: input.ref.uri, sha256: sha256Hex(bytes) });
+      }
+      const storageKey = fileBindings.length > 0
+        ? `sha256:${sha256Hex(Buffer.from(canonicalJson({ requestKey, fileInputs: fileBindings }), 'utf8'))}`
+        : requestKey;
+      const reference = provided ?? cas.getLock(requestKey, { storageKey });
 
       const cached = reference ? loadOutputs(cas, reference) : null;
       if (cached) {
@@ -128,9 +157,9 @@ export function createInferClient({ cas, adapters, defaultAdapter } = {}) {
 
       const chosen = requested !== undefined ? explicitPick(job.task, requested) : autoPick(job.task);
       if (!chosen) throw new InferError('env.missing-tool', `没有配置能执行 ${job.task} 的适配器。`, { hint: '给 createInferClient 加一个 tasks 含这项任务的适配器，或设 defaultAdapter。' });
-      const result = normalizeResult(await chosen.run(job, { signal, readInput: (ref) => readInput(cas, ref) }), chosen);
+      const result = normalizeResult(await chosen.run(job, { signal, readInput: (ref) => fileBytes.get(ref.uri) ?? readInput(cas, ref) }), chosen);
       const outputs = result.outputs.map((output) => ({ role: output.role, ref: cas.put(output.bytes, output.mime ? { mime: output.mime } : {}), bytes: output.bytes }));
-      const drift = reference ? verifyInferLock(reference, outputs, { strictLock }) : null;
+      let drift = reference ? verifyInferLock(reference, outputs, { strictLock }) : null;
       const lock = validateInferLock({
         format: INFER_LOCK_FORMAT,
         requestKey,
@@ -143,9 +172,23 @@ export function createInferClient({ cas, adapters, defaultAdapter } = {}) {
         usage: { wallMs: wallMs(), unit: result.unit, quantity: result.quantity, cacheHit: false },
         createdAt: new Date().toISOString(),
       });
-      cas.putLock(lock);
+      let finalLock = lock;
+      if (!reference) {
+        const created = cas.putLock(lock, { createOnly: true, storageKey });
+        if (!created) {
+          const existing = cas.getLock(requestKey, { storageKey });
+          if (existing) {
+            drift = verifyInferLock(existing, outputs, { strictLock });
+            finalLock = existing;
+          } else {
+            cas.putLock(lock, { storageKey });
+          }
+        }
+      } else {
+        cas.putLock(lock, { storageKey });
+      }
       return {
-        requestKey, lock, outputs, cacheHit: false,
+        requestKey, lock: finalLock, outputs, cacheHit: false,
         poolUsage: [{ pool: 'infer', accelClass: chosen.accelClass, unit: result.unit, quantity: result.quantity, wallMs: lock.usage.wallMs, cacheHit: false }],
         ...(drift && !drift.matched ? { drift: drift.mismatches } : {}),
         ...(result.detail !== undefined ? { detail: result.detail } : {}),

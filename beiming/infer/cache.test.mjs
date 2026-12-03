@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
@@ -108,7 +108,7 @@ test('infer CAS：目录不存在就建，已存在的目录直接复用，非�
   const base = tempDir(t, 'open');
   const nested = join(base, 'a', 'b', 'c');
   const cas = openInferCas(nested);
-  assert.equal(cas.root, join(base, 'a', 'b', 'c'));
+  assert.equal(cas.root, realpathSync.native(nested));
   assert.equal(openInferCas(nested).root, cas.root);
   assert.throws(() => openInferCas(''), bad(/非空字符串/));
   assert.throws(() => openInferCas('  '), bad(/非空字符串/));

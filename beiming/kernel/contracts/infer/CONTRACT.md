@@ -108,7 +108,7 @@
 
 | 编号 | 条文 | 怎么查 | 反例文件 |
 |---|---|---|---|
-| IJ1 | `inputs[].ref.uri` 是 `file://` 时不得带主机段（`localhost` 除外），路径任何一段不得是 `.` 或 `..`，解码后也不得含反斜杠或空字节。 | 按 5.3 解析原始串，看主机段与逐段解码后的路径 | `IJ1-unc-host.json`、`IJ1-dotdot-segment.json`、`IJ1-encoded-backslash.json` |
+| IJ1 | `inputs[].ref.uri` 是 `file://` 时不得带主机段（`localhost` 除外），路径任何一段不得是 `.` 或 `..`，解码后也不得含斜杠、反斜杠或空字节。 | 按 5.3 解析原始串，看主机段与逐段解码后的路径 | `IJ1-unc-host.json`、`IJ1-dotdot-segment.json`、`IJ1-encoded-backslash.json`、`IJ1-encoded-slash.json` |
 | IJ2 | `idempotencyKey` 出现时必须等于按 5.1 派生的请求键。 | 对 `{ task, model, determinism, seed, params, inputs }` 按 5.2 规范化后算 sha256，与字段逐字符比 | `IJ2-key-mismatch.json` |
 | IJ3 | `inputs` 里不得有两项 `role` 相同。 | 逐字符比 | `IJ3-duplicate-role.json` |
 | IL1 | `outputs` 里不得有两项 `role` 相同。 | 逐字符比 | `IL1-duplicate-role.json` |
@@ -119,7 +119,7 @@
 
 - **5.1 请求键**：`requestKey = 'sha256:' + sha256(canonical({ task, model, determinism, seed, params, inputs }))`。`seed` 不出现按 `null`，`inputs` 不出现按 `[]`；`inputs` 保持原顺序；`model` 原样（含 `id` 与 `digest`）。`idempotencyKey`、`budget`、`ext` 不参与：它们约束这一次调用，不定义请求内容。
 - **5.2 规范化 JSON**：无空白；对象键按 UTF-16 码元序升序；数组保持原顺序；数按 `JSON.stringify` 的写法，`-0` 写 `-0`；不允许 `NaN`、无穷、`undefined`、循环引用与非普通对象（遇到即拒，不算弱）。
-- **5.3 `file://` 引用**：`uri` 以 `file://` 开头，其后到第一个 `/` 之前是主机段（空串或 `localhost`）；主机段之后的路径按 `/` 切段、逐段 `decodeURIComponent`（解不开即拒），每段不得是 `.` 或 `..`，也不得含反斜杠或空字节。
+- **5.3 `file://` 引用**：`uri` 以 `file://` 开头，其后到第一个 `/` 之前是主机段（空串或 `localhost`）；主机段之后的路径按 `/` 切段、逐段 `decodeURIComponent`（解不开即拒），每段不得是 `.` 或 `..`，也不得含斜杠（`/`，如 `%2F`）、反斜杠或空字节。
 - **5.4 时刻**：`createdAt` 只收 UTC `Z` 写法，毫秒段可省略或 1 到 3 位。判定：`Date.parse` 不是 `NaN`，且把原串与 `new Date(值).toISOString()` 的毫秒段都去掉后逐字符相同。
 
 ## 6. 待定

@@ -76,7 +76,7 @@ test('infer：validateInferJob 严格查结构，没定义的键报 contract.unk
 test('infer：IJ1 拒 UNC、路径穿越、编码后的反斜杠与解不开的段；localhost 与普通路径放行', () => {
   const withUri = (uri) => makeJob({ inputs: [{ role: 'reference', ref: { uri, bytes: 1 } }] });
   for (const uri of ['file://remote-host/share/ref.png', 'file://localhost./share/ref.png', 'file:///data/in/../ref.png', 'file:///data/./ref.png', 'file:///data/ref%5C..%5Cref.png',
-    'file:///data/ref%00.png', 'file:///data/%E0%A4%A', 'file:///data/%2e%2e/ref.png', 'file:///data/%2E/ref.png']) {
+    'file:///data/..%2Fref.png', 'file:///data/a%2Fb.png', 'file:///data/ref%00.png', 'file:///data/%E0%A4%A', 'file:///data/%2e%2e/ref.png', 'file:///data/%2E/ref.png']) {
     assert.throws(() => validateInferJob(withUri(uri)), (error) => error.code === 'contract.bad-value' && /^IJ1：inputs\[0\]\.ref\.uri /.test(error.message), `应拒 ${uri}`);
   }
   for (const uri of ['file:///data/ref.png', 'file://localhost/data/ref.png', 'file://LOCALHOST/data/ref.png', 'file:///data/ref%20%E5%9B%BE.png', 'file:///data/%2Eref.png']) {

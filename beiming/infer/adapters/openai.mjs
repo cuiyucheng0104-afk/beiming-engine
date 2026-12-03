@@ -24,7 +24,10 @@ export function wavSeconds(bytes) {
   for (let offset = 12; offset + 8 <= bytes.length;) {
     const id = bytes.toString('ascii', offset, offset + 4);
     const size = bytes.readUInt32LE(offset + 4);
-    if (id === 'fmt ' && size >= 16) byteRate = bytes.readUInt32LE(offset + 16);
+    if (id === 'fmt ' && size >= 16) {
+      if (offset + 20 > bytes.length) bad();
+      byteRate = bytes.readUInt32LE(offset + 16);
+    }
     if (id === 'data') dataBytes = Math.min(size, bytes.length - offset - 8);
     offset += 8 + size + (size % 2);
   }
