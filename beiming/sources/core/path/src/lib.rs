@@ -457,6 +457,8 @@ pub fn prepare_as(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, 
 }
 
 /// 常驻进程按作业取种子。内核只收 u32，超出时和把同一个数写进 THREERT_SEED 一样取缺省。
+/// 北冥：一份场景只准备一次：准备会改动场景（三角形属性按遍历的次序重排，实例用的网格池拼进内核的数组后放掉），要再准备就
+/// 重新建一份场景。
 pub fn prepare_with_seed(hwrt: bool, sc: &mut scene::Scene, timings: &mut Vec<(String, f64)>, seed: Option<u64>) -> Prepared {
     let t = Instant::now();
     // Software traversal: the instances become ordinary world-space triangles.

@@ -416,8 +416,8 @@ BEIMING_BLENDER=<Blender 4.5 的可执行文件> node -e "import('./beiming/sour
 | 键 | 是什么 |
 |---|---|
 | `verts_bytes`、`attrs_bytes`、`instances_bytes` | 三角形顶点、三角形属性两块缓冲与实例表那一段实际分配的字节数 |
-| `blas_bytes`、`tlas_bytes` | 驱动照这次建的写法给的预建尺寸（压缩之前；与 `core-render as-size` 问的是同一个接口） |
-| `blas_scratch_bytes` | 建 BLAS 的临时缓冲：一次提交里各 BLAS 的临时缓冲排成一块，分批建时取各批里最大的那一批 |
+| `blas_bytes`、`tlas_bytes` | 驱动照这次建的写法给的预建尺寸（压缩之前；与 `core-render as-size` 问的是同一个接口；只有 Metal、Vulkan 问得到，别的后端不报） |
+| `blas_scratch_bytes` | 建 BLAS 的临时缓冲：一次提交里各 BLAS 的临时缓冲排成一块，分批建时取各批里最大的那一批。按驱动给的各 BLAS 的尺寸相加；wgpu 还把每个补齐到设备要求的对齐（Vulkan 的 `minAccelerationStructureScratchOffsetAlignment`，每个最多多 255 字节；Metal 不补），这几个字节不在里面。问不到尺寸的后端不报 |
 | `blas_compacted` | 建完压缩了的 BLAS 个数 |
 | `blas_alloc_bytes`、`tlas_alloc_bytes` | 加速结构实际分配的字节数（压缩之后），读显存分配器的报告；只有有这个报告的后端有（Vulkan） |
 
@@ -441,15 +441,15 @@ BEIMING_BLENDER=<Blender 4.5 的可执行文件> node -e "import('./beiming/sour
 - 离线渲染不在原地改几何，不留编辑余量（上游给实时视图留的 `EditRoom`）。场景包这一路本来就不留（实例都不是 `own_blas` 网格）；带 `own_blas` 网格或过程几何的场景少分配四分之一。
 - BLAS 直接从内核的三角形顶点建（步长 16，驱动只读每行前 12 字节），不另存一份顶点；带非有限坐标的三角形在拼装顶点时就换成原点上的三个顶点。驱动给的 BLAS 尺寸与步长无关。
 - 没有贴图、材质函数、不透明粒子的场景（场景包都是），三角形属性用紧凑的存法（`src/scene.rs` 的 `GpuTriAttrCompact`，编译开关 `compact_attrs`）：只存三个角的法线与材质号、物体号、发光表的号，法线照原样存 32 位浮点，不编码。内核读三角形属性都经 `tri_attr`，读到的各格与完整存法逐位相同。
-- 静止的 BLAS 建完就压缩（`ALLOW_COMPACTION`，wgpu 的 `compact_blas`；压缩不成的后端留着原件，不看厂商），新建的分批建（`BLAS_BATCH_TRIS`，每批不超过 2^20 个三角形），一批压缩完再建下一批；最后一批的压缩拷贝做完才建 TLAS。
+- 静止的 BLAS 建完就压缩（`ALLOW_COMPACTION`，wgpu 的 `compact_blas`；压缩不成的后端留着原件，不看厂商），新建的分批建（`BLAS_BATCH_TRIS`，每批不超过 2^20 个三角形），一批的压缩拷贝做完再建下一批（拷贝执行完原件才放得掉），没压缩的原件与临时缓冲只多出一批的量；最后一批做完才建 TLAS。
 - 处理器一侧：几何文件直接解成 32 位浮点与整数，不经双精度；没有贴图坐标的几何不存一份全 0；几何的顶点与下标在包与每一帧的场景之间共享（`world::Geometry` 的 `Arc`），每帧只另算一份法线；`prepare` 拼完就放掉池里的三角形，`render-pack` 传上显卡之后放掉处理器这边的顶点与属性。
 
 另：
 
 - 上传的秒数（`upload_ms`，上面那个程序生成的包、640×360）：RTX 5090 388.5 → 206.5 毫秒；Apple M5 Pro 405.9 → 1,105.9 毫秒，多出的是分批建与压缩（一批建完要等它做完才能压缩）。
-- 输出缓冲 film（1920×1080）每个像素 `film_stride` 个 vec4：没有灯组 12、4 个灯组 16、8 个灯组 20，即 398,131,200、530,841,600、663,552,000 字节；读回用的缓冲每个 `Gpu` 保留一块（`MAP_READ | COPY_DST`），首次按 film 大小分配，容量不够才增大，独立显卡上在主机内存一侧。都不在上面的合计里。
+- 输出缓冲 film（1920×1080）每个像素 `film_stride` 个 vec4：没有灯组 12、4 个灯组 16、8 个灯组 20，即 398,131,200、530,841,600、663,552,000 字节；请求了光路通道（`--light-paths`）时多 11 个、再补齐到 4 的倍数，是 24、28、32 个，即 796,262,400、928,972,800、1,061,683,200 字节；读回用的缓冲每个 `Gpu` 保留一块（`MAP_READ | COPY_DST`），首次按 film 大小分配，容量不够才增大，独立显卡上在主机内存一侧。都不在上面的合计里。
 - 软件求交（`THREERT_HWRT=0`，上面那个程序生成的包，RTX 5090 实测）：实例全部平铺，15,951,312 个三角形：顶点 765,662,976、属性 765,662,976（紧凑的存法；改前与带贴图的场景 1,531,325,952），BVH 10,061,559 个节点、每个 32 字节共 321,969,888；合计 1,853,295,840（改前 2,618,958,816），再加 film。改前改后同种子渲出的全部层逐位相同。
-- 对上限（`chassis/limits/`）：单个缓冲上限两台都是 4 GiB（`max_buffer_size` 4,294,967,295）；单个存储缓冲绑定上限 Metal 4 GiB、RTX 5090 2 GiB（`max_storage_buffer_binding_size` 2,147,483,644），最大的单个缓冲（软件求交的属性 0.77 GB、带贴图时 1.53 GB；8 个灯组的 film 0.66 GB）都在 2 GiB 以内；一个 BLAS 的三角形上限 Metal 268,435,456、Vulkan 536,870,911，TLAS 实例上限约 1,677 万，都远在上面。显存总量不在上限记录里（wgpu 不报）：RTX 5090 是 32,607 MiB（`nvidia-smi`），苹果 M5 Pro 是统一内存。
+- 对上限（`chassis/limits/`）：单个缓冲上限两台都是 4 GiB（`max_buffer_size` 4,294,967,295）；单个存储缓冲绑定上限 Metal 4 GiB、RTX 5090 2 GiB（`max_storage_buffer_binding_size` 2,147,483,644），最大的单个缓冲（软件求交的属性 0.77 GB、带贴图时 1.53 GB；8 个灯组、带光路通道的 film 1.06 GB）都在 2 GiB 以内；一个 BLAS 的三角形上限 Metal 268,435,456、Vulkan 536,870,911，TLAS 实例上限约 1,677 万，都远在上面。显存总量不在上限记录里（wgpu 不报）：RTX 5090 是 32,607 MiB（`nvidia-smi`），苹果 M5 Pro 是统一内存。
 
 ## 03B 全机：打包秒数
 

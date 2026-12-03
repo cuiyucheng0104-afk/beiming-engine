@@ -2301,8 +2301,8 @@ impl Gpu {
                 timings.push(("tlas_bytes".into(), *tlas as f64));
             }
             // 北冥：要新建的分批建（每批不超过 `BLAS_BATCH_TRIS` 个三角形，一个网格超过就单独一批），静止的建完就压缩：驱动给出
-            // 压缩后的尺寸，再拷一份紧凑的、放掉原件（`compact_blas`）。压缩不成（这个后端不支持）的留着原件。一批压缩完再建下一批，
-            // 没压缩的原件与建的临时缓冲只多出一批的量。键相同的只建一个。
+            // 压缩后的尺寸，再拷一份紧凑的、放掉原件（`compact_blas`）。压缩不成（这个后端不支持）的留着原件。一批的压缩拷贝做完
+            // （原件这时才放得掉）再建下一批，没压缩的原件与建的临时缓冲只多出一批的量。键相同的只建一个。
             let mut cache = self.tri_blases.lock().unwrap();
             let mut kept: std::collections::HashMap<[u8; 32], wgpu::Blas> = Default::default();
             let mut slots: Vec<Option<wgpu::Blas>> = vec![None; GROUPS + scene.meshes.len()];
@@ -2364,9 +2364,10 @@ impl Gpu {
                     }
                 }
                 self.device.poll(wgpu::PollType::wait_indefinitely())?;
+                let mut batch_compacted = 0;
                 for (j, blas) in batch.iter().zip(made) {
                     let blas = if blas.ready_for_compaction() {
-                        compacted += 1;
+                        batch_compacted += 1;
                         self.queue.compact_blas(&blas)
                     } else {
                         blas
@@ -2376,17 +2377,21 @@ impl Gpu {
                         slots[slot] = Some(blas.clone());
                     }
                 }
+                // 北冥：压缩拷贝只是排进了队列，执行完原件才放得掉：先做完再建下一批，不然两批的原件叠在一起；最后一批做完了
+                // 才能建 TLAS（建 TLAS 要读各 BLAS 的包围盒）
+                if batch_compacted > 0 {
+                    self.queue.submit([]);
+                    self.device.poll(wgpu::PollType::wait_indefinitely())?;
+                }
+                compacted += batch_compacted;
                 start = end;
-            }
-            // 北冥：最后一批的压缩拷贝先做完，再建 TLAS（建 TLAS 要读各 BLAS 的包围盒）
-            if compacted > 0 {
-                self.queue.submit([]);
-                self.device.poll(wgpu::PollType::wait_indefinitely())?;
             }
             *cache = kept;
             drop(cache);
             timings.push(("blas_compacted".into(), compacted as f64));
-            timings.push(("blas_scratch_bytes".into(), scratch_peak as f64));
+            if sizes_of.is_some() {
+                timings.push(("blas_scratch_bytes".into(), scratch_peak as f64));
+            }
             let blas_at = |slot: usize| slots[slot].as_ref().expect("every triangle BLAS made or reused");
             let mut base = 0;
             for (i, &(first, count, mask, _)) in groups.iter().enumerate() {
