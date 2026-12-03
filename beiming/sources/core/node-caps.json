@@ -177,16 +177,17 @@
     "bump": {
       "blender": "ShaderNodeBump",
       "status": "supported",
-      "source": "kernel/svm/displace.h svm_node_set_bump（不在物体空间；Normal 输入不接，取着色法线；偏导由光线锥宽度当紧凑微分展开，见 kernel/util/differential.h）",
+      "source": "kernel/svm/displace.h svm_node_set_bump（不在物体空间；Normal 可选、未接时取着色法线；偏导由光线锥宽度当紧凑微分展开，见 kernel/util/differential.h）",
       "options": { "invert": { "bool": [false, true] } },
       "bump": { "height": "height", "filterWidth": "filterWidth" },
       "inputs": {
         "strength": "float",
         "distance": "float",
         "filterWidth": { "type": "float", "constantOnly": "凹凸的偏移量在编译时定，滤波宽度只收常数" },
-        "height": "float"
+        "height": "float",
+        "normal": { "type": "vector", "optional": true, "worldNormal": "世界坐标里的输入法线（支持 Bevel → Bump 与多级 Bump 串联）；未接线时省略，核心取着色法线" }
       },
-      "outputs": { "normal": { "type": "vector", "emit": "svm_node_set_bump((*sd).N, (*sd).Ng, width, {height}, {height_dx}, {height_dy}, {strength}, {distance}, {invert}, {filterWidth})" } }
+      "outputs": { "normal": { "type": "vector", "emit": "svm_node_set_bump({normal}, (*sd).Ng, width, {height}, {height_dx}, {height_dy}, {strength}, {distance}, {invert}, {filterWidth})" } }
     },
     "camera": {
       "blender": "ShaderNodeCameraData",
@@ -198,14 +199,14 @@
     "rgb_ramp": {
       "blender": "ShaderNodeValToRGB",
       "status": "supported",
-      "source": "kernel/svm/ramp.h svm_node_rgb_ramp、rgb_ramp_lookup（插值、不外推）；表的格照 Blender 同步色带时的取法现算（Color 输出；Alpha 没移植）",
+      "source": "kernel/svm/ramp.h svm_node_rgb_ramp、rgb_ramp_lookup（插值、不外推）；表的格照 Blender 同步色带时的取法现算（2 到 16 个色标，Color 输出；Alpha 没移植）",
       "options": {
         "interpolation": { "enum": { "linear": 1 }, "unsupported": ["constant", "ease", "b_spline", "cardinal"] },
         "colorMode": { "enum": { "rgb": 0 }, "unsupported": ["hsv", "hsl"] },
-        "elements": { "elements": 2 }
+        "elements": { "elements": [2, 16] }
       },
       "inputs": { "fac": "float" },
-      "outputs": { "color": { "type": "color", "emit": "svm_rgb_ramp_linear2({fac}, {elements})" } }
+      "outputs": { "color": { "type": "color", "emit": "svm_rgb_ramp_linear16({fac}, {elements})" } }
     },
     "vector_math": {
       "blender": "ShaderNodeVectorMath",

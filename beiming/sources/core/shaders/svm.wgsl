@@ -197,6 +197,33 @@ fn differential_from_compact(D: vec3f, dD: f32) -> Differential3 {
   return Differential3(dD * o.a, dD * o.b);
 }
 
+// kernel/util/differential.h: differential_transfer_compact。沿射线传输距离 ray_t 后的紧凑微分宽度。
+fn differential_transfer_compact(ray_dP: f32, ray_dD: f32, ray_t: f32) -> f32 {
+  return ray_dP + ray_t * ray_dD;
+}
+
+// scene/integrator.cpp:270: differential_widen_scale = min(1.0f, filter_glossy)。
+// 全局参数 filter_glossy_inv 存 1 / filter_glossy（0 表示关闭），正值时还原为 min(1.0, 1.0 / filter_glossy_inv)。
+fn differential_widen_scale(filter_glossy_inv: f32) -> f32 {
+  if (!(filter_glossy_inv > 0.0)) { return 0.0; }
+  return min(1.0, 1.0 / filter_glossy_inv);
+}
+
+// kernel/closure/bsdf.h:29-41: bsdf_get_specular_roughness_squared。
+// 奇异瓣（LABEL_SINGULAR）为 0，漫反射（LABEL_DIFFUSE）为 1，微表面为 alpha_x * alpha_y = (r_x * r_y)^2。
+fn bsdf_specular_roughness_squared(label: i32, sampled_roughness: vec2f) -> f32 {
+  if ((label & LABEL_SINGULAR) != 0) { return 0.0; }
+  if ((label & LABEL_DIFFUSE) != 0) { return 1.0; }
+  let r_xy = sampled_roughness.x * sampled_roughness.y;
+  return r_xy * r_xy;
+}
+
+// kernel/closure/bsdf.h:77-87: bsdf_widen_dD（kernel/integrator/shade_surface.h:589 二次弹射微分展宽）。
+fn bsdf_widen_dD(prev_dD: f32, avg_roughness_squared: f32, widen_scale: f32) -> f32 {
+  if (!(avg_roughness_squared > 0.0)) { return prev_dD; }
+  return max(prev_dD, widen_scale * sqrt(avg_roughness_squared));
+}
+
 // kernel/svm/types.h: NodeBumpOffset
 const NODE_BUMP_OFFSET_CENTER: u32 = 0u;
 const NODE_BUMP_OFFSET_DX: u32 = 1u;
@@ -637,30 +664,100 @@ fn svm_geometry_normal(N: vec3f) -> vec3f {
 // kernel/types.h: RAMP_TABLE_SIZE
 const RAMP_TABLE_SIZE: i32 = 256;
 
-// 色带交给 Cycles 时是一张 RAMP_TABLE_SIZE 格的表：Blender 同步时在 i / (RAMP_TABLE_SIZE − 1) 处求色带的颜色（Blender 的
-// BKE_colorband_evaluate，不在 Cycles 源码里）。这里只有两个色标（p0 ≤ p1）、线性插值、RGB 混色的那种：不大于 p0 取 c0；
-// 找第一个位置大于 x 的色标，找不到（x ≥ p1）取 c1；否则 fac = (x − p1) / (p0 − p1)，颜色 = (1 − fac)·c1 + fac·c0。
-// 格的位置要与处理器上的 float(i) / 255 逐位相同：两个色标挨得近时色带很陡，位置差一个末位颜色就差到 1e-4。WGSL 的除法不保证
-// 正确舍入，所以用 fma 求出余数再修一次（余数是精确的）。
-fn ramp_linear2_at(i: i32, p0: f32, c0: vec3f, p1: f32, c1: vec3f) -> vec3f {
+// 色带表第 i 格的位置：与处理器上的 float(i) / 255 逐位相同。两个色标挨得近时色带很陡，位置差一个末位颜色就差到 1e-4。
+// WGSL 的除法不保证正确舍入，用 fma 求出精确余数再修一次。
+fn ramp_table_x(i: i32) -> f32 {
   let n = f32(i);
   let d = f32(RAMP_TABLE_SIZE - 1);
   let q = n / d;
-  let x = q + fma(-q, d, n) / d;
-  if (x <= p0 || x >= p1) { return select(c1, c0, x <= p0); }
+  return q + fma(-q, d, n) / d;
+}
+
+// 色带单段线性插值（Blender BKE_colorband_evaluate，LINEAR / RGB）：p0 <= x < p1，fac = (x − p1) / (p0 − p1)。
+// x == p0 时直接返回 c0，避免显卡近似除法 (p0 - p1)/(p0 - p1) 差 1 ULP 渗入 c1。
+fn ramp_linear_seg(x: f32, p0: f32, c0: vec3f, p1: f32, c1: vec3f) -> vec3f {
+  if (x == p0) { return c0; }
   let fac = (x - p1) / (p0 - p1);
   return (1.0 - fac) * c1 + fac * c0;
 }
 
-// ColorRamp 节点的 Color 输出：kernel/svm/ramp.h 的 svm_node_rgb_ramp 与 rgb_ramp_lookup（插值、不外推），表的格现算
-// （ramp_linear2_at），不另存一张表。Alpha 输出没移植。
+// 色带交给 Cycles 时是一张 RAMP_TABLE_SIZE 格的表：Blender 同步时在 i / (RAMP_TABLE_SIZE − 1) 处求色带的颜色（Blender 的
+// BKE_colorband_evaluate，不在 Cycles 源码里）。两色标（p0 ≤ p1）、线性插值、RGB 混色：不大于 p0 取 c0；不小于 p1 取 c1；
+// 否则按 ramp_linear_seg 插值。
+fn ramp_linear2_at(i: i32, p0: f32, c0: vec3f, p1: f32, c1: vec3f) -> vec3f {
+  let x = ramp_table_x(i);
+  if (x <= p0 || x >= p1) { return select(c1, c0, x <= p0); }
+  return ramp_linear_seg(x, p0, c0, p1, c1);
+}
+
+// 色带查表下标两头夹（NaN 转整数在各家显卡行为不同，必须先夹到 [0, RAMP_TABLE_SIZE - 1]）。
+fn ramp_table_index(f: f32) -> i32 {
+  let i = clamp(i32(f), 0, RAMP_TABLE_SIZE - 1);
+  return i;
+}
+
+// ColorRamp 节点的 Color 输出（2 色标）：kernel/svm/ramp.h 的 svm_node_rgb_ramp 与 rgb_ramp_lookup（插值、不外推），
+// 表的格现算（ramp_linear2_at），不另存一张表。Alpha 输出没移植。
 fn svm_rgb_ramp_linear2(fac: f32, p0: f32, c0: vec3f, p1: f32, c1: vec3f) -> vec3f {
   let f = min(max(fac, 0.0), 1.0) * f32(RAMP_TABLE_SIZE - 1);
-  let i = clamp(i32(f), 0, RAMP_TABLE_SIZE - 1);
+  let i = ramp_table_index(f);
   let t = f - f32(i);
   var result = ramp_linear2_at(i, p0, c0, p1, c1);
   if (t > 0.0) {
     result = (1.0 - t) * result + t * ramp_linear2_at(i + 1, p0, c0, p1, c1);
+  }
+  return result;
+}
+
+// 多色标色带（2..16 色标，LINEAR / RGB）：每个色标打包为 vec4f(r, g, b, position)，按 position 单调不减排布；
+// 实际色标数小于 16 时末尾以最后一个色标补齐（颜色与位置均同末色标，与 Blender BKE_colorband_evaluate 逐位等价，
+// 含首/中/尾任意重合色标：x <= s0.w 取首色标，否则找首个严格大于 x 的色标 s_k 与 s_{k-1} 插值，找不到取末色标）。
+// 全展开分支、无动态数组下标、无大结构按值传参，避免 Metal/SPIR-V 栈溢出。
+fn ramp_linear16_at(
+  i: i32,
+  s0: vec4f, s1: vec4f, s2: vec4f, s3: vec4f,
+  s4: vec4f, s5: vec4f, s6: vec4f, s7: vec4f,
+  s8: vec4f, s9: vec4f, s10: vec4f, s11: vec4f,
+  s12: vec4f, s13: vec4f, s14: vec4f, s15: vec4f,
+) -> vec3f {
+  let x = ramp_table_x(i);
+  if (x <= s0.w) { return s0.xyz; }
+  if (s1.w > x) { return ramp_linear_seg(x, s0.w, s0.xyz, s1.w, s1.xyz); }
+  if (s2.w > x) { return ramp_linear_seg(x, s1.w, s1.xyz, s2.w, s2.xyz); }
+  if (s3.w > x) { return ramp_linear_seg(x, s2.w, s2.xyz, s3.w, s3.xyz); }
+  if (s4.w > x) { return ramp_linear_seg(x, s3.w, s3.xyz, s4.w, s4.xyz); }
+  if (s5.w > x) { return ramp_linear_seg(x, s4.w, s4.xyz, s5.w, s5.xyz); }
+  if (s6.w > x) { return ramp_linear_seg(x, s5.w, s5.xyz, s6.w, s6.xyz); }
+  if (s7.w > x) { return ramp_linear_seg(x, s6.w, s6.xyz, s7.w, s7.xyz); }
+  if (s8.w > x) { return ramp_linear_seg(x, s7.w, s7.xyz, s8.w, s8.xyz); }
+  if (s9.w > x) { return ramp_linear_seg(x, s8.w, s8.xyz, s9.w, s9.xyz); }
+  if (s10.w > x) { return ramp_linear_seg(x, s9.w, s9.xyz, s10.w, s10.xyz); }
+  if (s11.w > x) { return ramp_linear_seg(x, s10.w, s10.xyz, s11.w, s11.xyz); }
+  if (s12.w > x) { return ramp_linear_seg(x, s11.w, s11.xyz, s12.w, s12.xyz); }
+  if (s13.w > x) { return ramp_linear_seg(x, s12.w, s12.xyz, s13.w, s13.xyz); }
+  if (s14.w > x) { return ramp_linear_seg(x, s13.w, s13.xyz, s14.w, s14.xyz); }
+  if (s15.w > x) { return ramp_linear_seg(x, s14.w, s14.xyz, s15.w, s15.xyz); }
+  return s15.xyz;
+}
+
+// ColorRamp 节点的 Color 输出（2..16 色标，LINEAR / RGB）：照 Cycles kernel/svm/ramp.h rgb_ramp_lookup（插值、不外推）。
+// 首次浮点比较前先按 IEEE-754 位型归一化非有限值（NaN / -Inf → 0，+Inf → 1），在 WGSL 有限数学假设下跨 Metal/Vulkan/DX12 确定有限。
+fn svm_rgb_ramp_linear16(
+  fac: f32,
+  s0: vec4f, s1: vec4f, s2: vec4f, s3: vec4f,
+  s4: vec4f, s5: vec4f, s6: vec4f, s7: vec4f,
+  s8: vec4f, s9: vec4f, s10: vec4f, s11: vec4f,
+  s12: vec4f, s13: vec4f, s14: vec4f, s15: vec4f,
+) -> vec3f {
+  let bits = bitcast<u32>(fac);
+  let non_fin = (bits & 0x7f800000u) == 0x7f800000u;
+  let safe_fac = select(fac, select(0.0, 1.0, bits == 0x7f800000u), non_fin);
+  let f = min(max(safe_fac, 0.0), 1.0) * f32(RAMP_TABLE_SIZE - 1);
+  let i = ramp_table_index(f);
+  let t = f - f32(i);
+  var result = ramp_linear16_at(i, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15);
+  if (t > 0.0) {
+    result = (1.0 - t) * result + t * ramp_linear16_at(i + 1, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15);
   }
   return result;
 }

@@ -74,6 +74,7 @@ test('支持的节点：值节点与闭包节点严格分流校验；枚举的�
     ['constantOnly', 'max', 'type'],
     ['constantOnly', 'legacyBelowMin', 'max', 'min', 'type'],
     ['type', 'worldNormal'],
+    ['optional', 'type', 'worldNormal'],
     ['generated', 'type'],
   ];
   const CLOSURE_OPTIONAL_SHAPES = [
@@ -84,6 +85,7 @@ test('支持的节点：值节点与闭包节点严格分流校验；枚举的�
   const matchKeys = (obj, shapes) => shapes.some(keys => JSON.stringify(Object.keys(obj).sort()) === JSON.stringify(keys));
   const checkValueInputObj = (name, k, v) => {
     assert.ok(matchKeys(v, VALUE_SHAPES) && (v.constantOnly || v.worldNormal || v.generated), `${name}.inputs.${k}`);
+    if ('optional' in v) assert.equal(v.optional, true, `${name}.inputs.${k}.optional`);
     if ('max' in v) assert.ok(Number.isFinite(v.max) && v.type === 'float', `${name}.inputs.${k}.max`);
     if ('min' in v) assert.ok(Number.isFinite(v.min) && v.min <= v.max && typeof v.legacyBelowMin === 'string' && v.legacyBelowMin, `${name}.inputs.${k}.min`);
     if (v.worldNormal || v.generated) assert.equal(v.type, 'vector', `${name}.inputs.${k}`);
@@ -92,6 +94,7 @@ test('支持的节点：值节点与闭包节点严格分流校验；枚举的�
     const hasEnum = 'enum' in spec;
     const hasBool = 'bool' in spec;
     const hasUnsup = 'unsupported' in spec;
+    const hasElements = 'elements' in spec;
     assert.ok(!(hasEnum && hasBool), `${name}.options.${optKey}: enum 与 bool 不能同时出现`);
     assert.ok(!(hasBool && hasUnsup), `${name}.options.${optKey}: bool 选项不得同时声明 unsupported`);
     if (closureOnly) {
@@ -99,6 +102,12 @@ test('支持的节点：值节点与闭包节点严格分流校验；枚举的�
       for (const k of Object.keys(spec)) {
         assert.ok(['enum', 'unsupported', 'bool'].includes(k), `${name}.options.${optKey}.${k}: 闭包节点选项不支持该键`);
       }
+    }
+    if (hasElements) {
+      assert.ok(Array.isArray(spec.elements) && spec.elements.length === 2
+        && Number.isInteger(spec.elements[0]) && Number.isInteger(spec.elements[1])
+        && spec.elements[0] >= 2 && spec.elements[0] <= spec.elements[1] && spec.elements[1] <= 16,
+        `${name}.options.${optKey}.elements 须为 [lo, hi] 且 2 <= lo <= hi <= 16`);
     }
     if (hasEnum) {
       assert.ok(spec.enum && typeof spec.enum === 'object' && !Array.isArray(spec.enum), `${name}.options.${optKey}.enum`);

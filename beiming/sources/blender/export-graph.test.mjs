@@ -265,18 +265,32 @@ test('实渲对照：Cycles 与核心对同一棵节点树渲出的漫反射颜�
   const results = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('PARITY')).slice(6));
   // 门：漫反射颜色逐像素平均差。核心与 Cycles 在平涂材质上就差约 0.003（cal），错一处（例如组接口取了亮度）差 0.3 以上
   const COLOR = 0.015;
-  // 法线：平面上两边几乎相同（约 0.001）；凹凸与常数法线上 Cycles 会把背离视线的法线拉回来、核心的凹凸偏导用光线锥估，
-  // 两样都在核心一侧，量得 0.02 到 0.04；轴换错或凹凸方向反了差 0.5 以上
-  const NORMAL = { c: 0.04, c0: 0.04, g: 0.05 };
+  // 法线：平面上两边几乎相同（约 0.001）；统一 BOX 1.0px 滤波后 c/c0 实测约 0.007–0.009（凹凸偏转斜率收敛至 1.00 ± 0.02），
+  // bevel_bump / bump_chain 约 0.008–0.011；常数法线 g 因背向拉回约 0.04；轴换错或凹凸方向反了差 0.5 以上
+  const NORMAL = { c: 0.02, c0: 0.02, bevel_bump: 0.02, bump_chain: 0.02, g: 0.05 };
   // 光泽通道（高光等级、各向异性、切线）：glossyColor 实测 0.00013–0.00032，glossyDirect 实测 0.0016–0.0027；
   // 负对照（高光等级改回 0.5 使 glossyColor 差 0.028–0.045；关各向异性/去旋转/切线轴 X→Z 使 glossyDirect 差 0.076–0.166）
   const GLOSSY_COLOR = 0.005;
   const GLOSSY_DIRECT = 0.015;
   const NEG_SPEC = { n1_spec_hi: 'spec05', n1_spec_lo: 'spec05', n1_spec_link: 'spec05' };
   const NEG_DIR = { n1_aniso_metal: ['iso'], n1_aniso_diel: ['rot0', 'iso'], n1_tan_x: ['axisZ'], n1_tan_degen_yz: ['rot25', 'iso'], n1_tan_degen_yz_sx10: ['rot25', 'iso'] };
+  const REFLECT_BUMP = new Set(['mirror_bump', 'glossy_bump_fg0', 'glossy_bump_fg', 'dielectric_bump_fg']);
+  const SKIP_NORMAL_MIRROR = new Set(['mirror_bump', 'glossy_bump_fg0', 'glossy_bump_fg']);
+  const maxMeanDiff = (ch) => Math.max(...ch.cycles.map((v, idx) => Math.abs(v - ch.core[idx])));
   for (const row of results) {
     const isDegen = row.case === 'n1_tan_degen_yz' || row.case === 'n1_tan_degen_yz_sx10';
-    t.diagnostic(`${row.case}：${JSON.stringify(row.export ?? { color: row.color, normal: row.normal, ...(row.case.startsWith('n1_') ? { glossyColor: row.glossyColor, glossyDirect: row.glossyDirect, negatives: row.negatives, ...(isDegen ? { coreGlossyDirectFinite: row.coreGlossyDirectFinite, coreGlossyDirectZeroFrac: row.coreGlossyDirectZeroFrac, ...(row.zeroTangent ? { zeroTangent: row.zeroTangent } : {}) } : {}) } : {}) })}`);
+    t.diagnostic(`${row.case}：${JSON.stringify(row.export ?? {
+      color: row.color,
+      normal: row.normal,
+      ...(row.bumpSlope ? { bumpSlope: row.bumpSlope } : {}),
+      ...(row.case.startsWith('n1_') || REFLECT_BUMP.has(row.case) ? {
+        glossyColor: row.glossyColor,
+        glossyDirect: row.glossyDirect,
+        ...(REFLECT_BUMP.has(row.case) ? { glossyIndirect: row.glossyIndirect } : {}),
+      } : {}),
+      ...(row.negatives ? { negatives: row.negatives } : {}),
+      ...(isDegen ? { coreGlossyDirectFinite: row.coreGlossyDirectFinite, coreGlossyDirectZeroFrac: row.coreGlossyDirectZeroFrac, ...(row.zeroTangent ? { zeroTangent: row.zeroTangent } : {}) } : {}),
+    })}`);
     if (row.case === 'f') {
       assert.equal(row.export?.code, 'contract.unsupported-input', 'f：悬空的转接点接噪声的向量必须报不支持');
       assert.ok(Math.max(...row.cyclesColorStd) > 0.01, 'f：Cycles 用生成坐标，表面上的颜色有变化');
@@ -290,7 +304,56 @@ test('实渲对照：Cycles 与核心对同一棵节点树渲出的漫反射颜�
     assert.equal(row.export, undefined, `${row.case} 应能导出：${row.export?.message}`);
     assert.ok(row.pixels > 300, `${row.case} 的取样像素太少`);
     assert.ok(row.color.meanAbs < COLOR, `${row.case} 的颜色差 ${row.color.meanAbs}`);
-    assert.ok(row.normal.meanAbs < (NORMAL[row.case] ?? 0.01), `${row.case} 的法线差 ${row.normal.meanAbs}`);
+    // 光滑金属镜面反射用例中 Cycles 的 Denoising Normal 会穿透镜面记被反射体法线，核心记首跳表面法线，改为在 glossyIndirect 上对拍反射凹凸
+    if (!SKIP_NORMAL_MIRROR.has(row.case)) {
+      assert.ok(row.normal.meanAbs < (NORMAL[row.case] ?? 0.01), `${row.case} 的法线差 ${row.normal.meanAbs}`);
+    }
+    if (row.case === 'c0' || row.case === 'c') {
+      assert.ok(row.bumpSlope, `${row.case} 应输出凹凸偏转斜率`);
+      for (const k of ['all', 'center', 'edge', 'rmsRatio']) {
+        assert.ok(Math.abs(row.bumpSlope[k] - 1.0) <= 0.02, `${row.case} 凹凸偏转 ${k}=${row.bumpSlope[k]} 超出 1.00 ± 0.02`);
+      }
+    }
+    if (row.case === 'ramp4' || row.case === 'ramp8') {
+      assert.ok(row.color.meanAbs < 0.005, `${row.case} 多色标渐变颜色差 ${row.color.meanAbs}`);
+      assert.ok(row.negatives.dropMid.color.meanAbs > 0.03, `${row.case} 去掉中间色标负对照应显著偏离：${row.negatives.dropMid.color.meanAbs}`);
+    }
+    if (row.case === 'bevel_bump') {
+      assert.ok(row.negatives.dropBevel.normal.meanAbs > 0.012, `bevel_bump 去掉 Bevel 负对照应偏离：${row.negatives.dropBevel.normal.meanAbs}`);
+      assert.ok(row.negatives.bevelOnly.normal.meanAbs > 0.08, `bevel_bump 去掉 Bump 负对照应显著偏离：${row.negatives.bevelOnly.normal.meanAbs}`);
+    }
+    if (row.case === 'bump_chain') {
+      assert.ok(row.negatives.dropFirst.normal.meanAbs > 0.08, `bump_chain 去掉首级 Bump 负对照应显著偏离：${row.negatives.dropFirst.normal.meanAbs}`);
+    }
+    if (row.case === 'mirror_bump') {
+      assert.ok(row.glossyIndirect.meanAbs < 0.03, `mirror_bump 反射凹凸 glossyIndirect 差 ${row.glossyIndirect.meanAbs}`);
+      assert.ok(maxMeanDiff(row.glossyIndirect) < 0.01, `mirror_bump 反射均值差 ${maxMeanDiff(row.glossyIndirect)}`);
+      assert.ok(row.negatives.flatTarget.glossyIndirect.meanAbs > 0.08, `mirror_bump 去掉目标凹凸负对照应显著偏离：${row.negatives.flatTarget.glossyIndirect.meanAbs}`);
+    }
+    if (row.case === 'glossy_bump_fg0') {
+      assert.ok(row.glossyDirect.meanAbs < 0.005, `glossy_bump_fg0 直接光泽差 ${row.glossyDirect.meanAbs}`);
+      assert.ok(maxMeanDiff(row.glossyIndirect) < 0.035, `glossy_bump_fg0 默认关滤光泽反射均值差 ${maxMeanDiff(row.glossyIndirect)}`);
+      assert.ok(maxMeanDiff(row.negatives.flatTarget.glossyIndirect) > 0.05,
+        `glossy_bump_fg0 去掉目标凹凸均值差应显著偏离：${maxMeanDiff(row.negatives.flatTarget.glossyIndirect)}`);
+      assert.ok(row.vsFg1CoreMeanAbs > 0.05, `glossy_bump_fg0（filter_glossy=0）与 filter_glossy=1 应有明确区分：${row.vsFg1CoreMeanAbs}`);
+    }
+    if (row.case === 'glossy_bump_fg') {
+      assert.ok(row.glossyDirect.meanAbs < 0.005, `glossy_bump_fg 直接光泽差 ${row.glossyDirect.meanAbs}`);
+      assert.ok(row.glossyIndirect.meanAbs < 0.09, `glossy_bump_fg 粗糙反射凹凸差 ${row.glossyIndirect.meanAbs}`);
+      assert.ok(maxMeanDiff(row.glossyIndirect) < 0.015, `glossy_bump_fg 粗糙反射均值差 ${maxMeanDiff(row.glossyIndirect)}`);
+      assert.ok(row.negatives.flatTarget.glossyIndirect.meanAbs > row.glossyIndirect.meanAbs + 0.02,
+        `glossy_bump_fg 去掉目标凹凸负对照应显著偏离：${row.negatives.flatTarget.glossyIndirect.meanAbs} vs ${row.glossyIndirect.meanAbs}`);
+      assert.ok(maxMeanDiff(row.negatives.flatTarget.glossyIndirect) > 0.03,
+        `glossy_bump_fg 去掉目标凹凸均值差应显著偏离：${maxMeanDiff(row.negatives.flatTarget.glossyIndirect)}`);
+    }
+    if (row.case === 'dielectric_bump_fg') {
+      assert.ok(row.glossyColor.meanAbs < GLOSSY_COLOR, `dielectric_bump_fg 光泽颜色差 ${row.glossyColor.meanAbs}`);
+      assert.ok(row.glossyDirect.meanAbs < 0.01, `dielectric_bump_fg 直接光泽差 ${row.glossyDirect.meanAbs}`);
+      assert.ok(row.glossyIndirect.meanAbs < 0.14, `dielectric_bump_fg 混合电介质反射凹凸差 ${row.glossyIndirect.meanAbs}`);
+      assert.ok(maxMeanDiff(row.glossyIndirect) < 0.015, `dielectric_bump_fg 混合电介质反射均值差 ${maxMeanDiff(row.glossyIndirect)}`);
+      assert.ok(maxMeanDiff(row.negatives.flatTarget.glossyIndirect) > 0.025,
+        `dielectric_bump_fg 去掉目标凹凸均值差应显著偏离：${maxMeanDiff(row.negatives.flatTarget.glossyIndirect)}`);
+    }
     if (row.case.startsWith('n1_')) {
       assert.ok(row.glossyColor.meanAbs < GLOSSY_COLOR, `${row.case} 的光泽颜色差 ${row.glossyColor.meanAbs}`);
       assert.ok(row.glossyDirect.meanAbs < GLOSSY_DIRECT, `${row.case} 的光泽直接光差 ${row.glossyDirect.meanAbs}`);
@@ -315,8 +378,10 @@ test('实渲对照：Cycles 与核心对同一棵节点树渲出的漫反射颜�
     }
   }
   assert.deepEqual(results.map((x) => x.case).sort(), [
-    'a1', 'a2', 'b', 'b0', 'c', 'c0', 'cal', 'd1', 'd2', 'd3', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',
+    'a1', 'a2', 'b', 'b0', 'bc', 'bevel_bump', 'bump_chain', 'c', 'c0', 'cal', 'd1', 'd2', 'd3', 'dielectric_bump_fg', 'e', 'f', 'g',
+    'glossy_bump_fg', 'glossy_bump_fg0', 'h', 'i', 'j', 'k', 'l', 'm', 'mirror_bump',
     'n1_aniso_diel', 'n1_aniso_metal', 'n1_spec_hi', 'n1_spec_link', 'n1_spec_lo', 'n1_tan_degen_yz', 'n1_tan_degen_yz_sx10', 'n1_tan_uv', 'n1_tan_x',
+    'ramp4', 'ramp8',
   ]);
 });
 

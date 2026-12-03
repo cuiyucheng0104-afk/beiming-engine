@@ -796,7 +796,7 @@ test('端到端：材质节点的数学故意改错一项，报出是哪个函�
   const file = 'shaders/svm.wgsl';
   const src = await readFile(`${CORE}/${file}`, 'utf8');
   const names = FUNCTIONS.filter(f => f.file === file).map(f => f.name);
-  assert.equal(names.length, 78);
+  assert.equal(names.length, 83);
   for (const [from, to, expect, nIn, nOut] of [
     // 乘加的加号改成减号：这一项与勾了夹取的 Math 节点不合格，别的运算不动
     ['case NODE_MATH_MULTIPLY_ADD: { return a * b + c; }', 'case NODE_MATH_MULTIPLY_ADD: { return a * b - c; }', ['svm_math_multiply_add', 'svm_node_math_clamped'], 3, 1],
@@ -837,10 +837,17 @@ test('端到端：材质节点的数学故意改错一项，报出是哪个函�
     ['return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);', 'return t * t * t * (t * (t * 6.0 - 14.0) + 10.0);', ['svm_node_tex_noise_fbm_3d', 'svm_node_tex_noise_fbm_3d_raw', 'svm_node_tex_noise_fbm_3d_distorted', 'svm_node_tex_wave_distorted', 'noise_fbm_3d_wave', 'noise_fbm_3d_wave_far', 'noise_fbm_3d_wave_legacy', 'svm_node_tex_wave_detail31'], 8, 1],
     // hash_uint2 的初值写成了 hash_uint3 的：只有扭曲用到它
     ['var a = 0xdeadbeefu + (2u << 2u) + 13u;', 'var a = 0xdeadbeefu + (3u << 2u) + 13u;', ['svm_node_tex_noise_fbm_3d_distorted'], 8, 1],
-    // 色带格的插值把两个色标对调
-    ['return (1.0 - fac) * c1 + fac * c0;', 'return (1.0 - fac) * c0 + fac * c1;', ['svm_rgb_ramp_linear2'], 9, 3],
-    // 凹凸的强度不夹到 0 以上：负的强度那些组不合格
-    ['let strength = max(strength_in, 0.0);', 'let strength = strength_in;', ['svm_node_set_bump', 'svm_node_set_bump_inverted'], 13, 3],
+    // 色带格的插值把两个色标对调：2 色标与多色标两项均不合格
+    ['return (1.0 - fac) * c1 + fac * c0;', 'return (1.0 - fac) * c0 + fac * c1;', ['svm_rgb_ramp_linear2', 'svm_rgb_ramp_linear16'], 9, 3],
+    // 多色标色带丢弃中间段插值、重合色标判据误用 >=：仅多色标项不合格
+    ['if (s7.w > x) { return ramp_linear_seg(x, s6.w, s6.xyz, s7.w, s7.xyz); }', 'if (s7.w > x) { return s7.xyz; }', ['svm_rgb_ramp_linear16'], 66, 3],
+    ['if (s2.w > x) { return ramp_linear_seg(x, s1.w, s1.xyz, s2.w, s2.xyz); }', 'if (s2.w >= x) { return ramp_linear_seg(x, s1.w, s1.xyz, s2.w, s2.xyz); }', ['svm_rgb_ramp_linear16'], 66, 3],
+    // 光线微分传输、粗糙度平方与二次弹射展宽各改错一项：分别精准检出
+    ['return ray_dP + ray_t * ray_dD;', 'return ray_dP + 0.5 * ray_t * ray_dD;', ['differential_transfer_compact'], 3, 1],
+    ['return max(prev_dD, widen_scale * sqrt(avg_roughness_squared));', 'return max(prev_dD, widen_scale * (2.0 * avg_roughness_squared));', ['bsdf_widen_dD'], 3, 1],
+    ['if ((label & LABEL_DIFFUSE) != 0) { return 1.0; }', 'if ((label & LABEL_DIFFUSE) != 0) { return 0.5; }', ['bsdf_specular_roughness_squared'], 3, 1],
+    // 凹凸的强度不夹到 0 以上：负的强度那些组不合格（含外接 Normal 串联项）
+    ['let strength = max(strength_in, 0.0);', 'let strength = strength_in;', ['svm_node_set_bump', 'svm_node_set_bump_inverted', 'svm_node_set_bump_linked_normal'], 13, 3],
     // 切线节点（径向）：三轴各改错一个符号，再改错法线正交化的叉积次序
     ['tangent = vec3f(0.0, -(generated.z - 0.5), generated.y - 0.5);', 'tangent = vec3f(0.0, generated.z - 0.5, generated.y - 0.5);', ['svm_node_tangent_radial_x'], 15, 3],
     ['tangent = vec3f(-(generated.z - 0.5), 0.0, generated.x - 0.5);', 'tangent = vec3f(generated.z - 0.5, 0.0, generated.x - 0.5);', ['svm_node_tangent_radial_y'], 15, 3],
@@ -2344,4 +2351,59 @@ fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
   assert.ok(Math.abs(addAlbedo - 1.4) < 1e-4, `add(0.7,0.7) 反照率偏离 1.4：${addAlbedo}`);
   assert.ok(maxTrErr < 1e-5, `add(transparent(0.6), transparent(0.6)) 偏离 1.2：${maxTrErr}`);
   assert.deepEqual([...edge], [1, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
+});
+
+test('积分器与闭包多瓣 MIS 二次微分展宽口径一致，且 svm_rgb_ramp_linear16 对 NaN/越界 fac 产生确定有限输出', async (t) => {
+  const integ = await readFile(`${CORE}/path/shaders/integrator.wgsl`, 'utf8');
+  const clos = await readFile(`${CORE}/path/shaders/closure.wgsl`, 'utf8');
+  const svm = await readFile(`${CORE}/shaders/svm.wgsl`, 'utf8');
+  assert.match(integ, /fn ray_bounce_widen_dD\(prev_dD: f32, avg_r2: f32, filter_glossy_inv: f32\) -> f32/);
+  assert.match(integ, /let scale = min\(1\.0, 1\.0 \/ filter_glossy_inv\);\s*return max\(prev_dD, scale \* sqrt\(avg_r2\)\);/);
+  // 采样（_r2）、次表面入口与二次展宽严格共用 !has(F_TEX) && !has(F_FUNC) && P.integrator.filter_glossy > 0.0
+  assert.equal((integ.match(/!has\(F_TEX\) && !has\(F_FUNC\) && P\.integrator\.filter_glossy > 0\.0/g) ?? []).length, 3);
+  assert.match(integ, /if \(!has\(F_TEX\) && !has\(F_FUNC\) && P\.integrator\.filter_glossy > 0\.0 && sd\.closure\[0\]\.kind != CLOSURE_LEGACY\) \{\s*ray\.cone_a = ray_bounce_widen_dD\(ray\.cone_a, bs_avg_r2, P\.integrator\.filter_glossy\);/);
+  assert.match(svm, /let bits = bitcast<u32>\(fac\);\s*let non_fin = \(bits & 0x7f800000u\) == 0x7f800000u;/);
+  assert.match(clos, /fn closure_specular_roughness_squared\(c: Closure\) -> f32/);
+  assert.match(clos, /fn surface_shader_bsdf_eval_mis_r2\(/);
+  assert.match(clos, /fn surface_shader_bsdf_eval_mis_p_r2\(/);
+  assert.match(clos, /\*avg_r2_out = select\(0\.0, sum\.z \/ sum\.x, sum\.x > 0\.0\);/);
+  // 定向数值验证：roughness = 0.25 混合电介质（漫反射 r² = 1，GGX r² = 0.25⁴ = 0.00390625），等权重 MIS 加权展宽 ≈ 0.7085
+  const avgR2 = (1.0 + Math.pow(0.25, 4)) / 2.0;
+  assert.ok(Math.abs(Math.sqrt(avgR2) - 0.7084865) < 1e-6);
+
+  // GPU 实测 svm_rgb_ramp_linear16 在 fac = NaN / -Inf / +Inf / -0.5 / 1.5 时全有限且确定夹取到首末色标
+  const wgsl = `${shaderSource()}
+${LUT_PRELUDE}
+@group(0) @binding(0) var<storage, read> fin: array<f32>;
+@group(0) @binding(1) var<storage, read_write> fout: array<f32>;
+@compute @workgroup_size(64)
+fn fncheck_main(@builtin(global_invocation_id) gid: vec3u) {
+  let k = gid.x;
+  if (k >= 5u) { return; }
+  let fac = fin[k];
+  let s0 = vec4f(0.1, 0.2, 0.3, 0.0);
+  let s1 = vec4f(0.4, 0.5, 0.6, 0.4);
+  let s2 = vec4f(0.7, 0.8, 0.9, 0.4);
+  let s3 = vec4f(0.9, 0.3, 0.1, 1.0);
+  let c = svm_rgb_ramp_linear16(fac, s0, s1, s2, s3, s3, s3, s3, s3, s3, s3, s3, s3, s3, s3, s3, s3);
+  let o = k * 3u;
+  fout[o] = c.x; fout[o + 1u] = c.y; fout[o + 2u] = c.z;
+}`;
+  const facIn = new Float32Array([Number.NaN, -Infinity, Infinity, -0.5, 1.5]);
+  const sr = await gpuOnly(t, () => runGpu([{ name: 'ramp16_nan_edges', code: wgsl, input: facIn, n: 5, nOut: 3 }]));
+  if (!sr) return;
+  const out = sr.outputs[0];
+  for (let i = 0; i < out.length; i++) {
+    assert.ok(Number.isFinite(out[i]), `ramp16 边界输出第 ${i} 分量非有限：${out[i]}`);
+  }
+  const near = (a, b) => Math.abs(a - b) < 1e-6;
+  // NaN、-Inf、-0.5 均确定返回 s0 = (0.1, 0.2, 0.3)；+Inf、1.5 均返回 s3 = (0.9, 0.3, 0.1)
+  for (const idx of [0, 1, 3]) {
+    assert.ok(near(out[idx * 3], 0.1) && near(out[idx * 3 + 1], 0.2) && near(out[idx * 3 + 2], 0.3),
+      `idx=${idx} 期望 s0=(0.1,0.2,0.3)，实得 ${[out[idx * 3], out[idx * 3 + 1], out[idx * 3 + 2]]}`);
+  }
+  for (const idx of [2, 4]) {
+    assert.ok(near(out[idx * 3], 0.9) && near(out[idx * 3 + 1], 0.3) && near(out[idx * 3 + 2], 0.1),
+      `idx=${idx} 期望 s3=(0.9,0.3,0.1)，实得 ${[out[idx * 3], out[idx * 3 + 1], out[idx * 3 + 2]]}`);
+  }
 });

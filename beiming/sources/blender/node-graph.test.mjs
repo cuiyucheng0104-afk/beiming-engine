@@ -514,12 +514,16 @@ test('不支持的情形导出时就报带错误码的错，写明材质与节�
     'unknownOption': lambda: (b := bsdf(), n := Node('ShaderNodeMath', 'odd', operation='BOGUS'), link(n, 'Value', b, 'Roughness'), run('m', b))[-1],
     'output': lambda: (b := bsdf(), c := Node('ShaderNodeTexCoord', 'co'), n := Node('ShaderNodeTexNoise', 'noise'), link(c, 'Object', n, 'Vector'),
                        link(n, 'Color', b, 'Base Color'), run('m', b))[-1],
-    'bumpNormal': lambda: (b := bsdf(), bp := Node('ShaderNodeBump', 'bump'), bv := Node('ShaderNodeBevel', 'bev'),
-                           link(bv, 'Normal', bp, 'Normal'), link(bp, 'Normal', b, 'Normal'), run('m', b))[-1],
+    'bumpNormalTangent': lambda: (b := bsdf(), bp := Node('ShaderNodeBump', 'bump'), tn := Node('ShaderNodeTangent', 'tan'),
+                                  link(tn, 'Tangent', bp, 'Normal'), link(bp, 'Normal', b, 'Normal'), run('m', b))[-1],
     'filterWidth': lambda: (b := bsdf(), bp := Node('ShaderNodeBump', 'bump'), c := Node('ShaderNodeCameraData', 'cam'),
                             link(c, 'View Distance', bp, 'Filter Width'), link(bp, 'Normal', b, 'Normal'), run('m', b))[-1],
-    'rampStops': lambda: (b := bsdf(), r := Node('ShaderNodeValToRGB', 'ramp', color_ramp=Ramp([El(0, [0]*4), El(0.5, [0]*4), El(1, [1]*4)])),
-                          link(r, 'Color', b, 'Base Color'), run('m', b))[-1],
+    'rampTooFew': lambda: (b := bsdf(), r := Node('ShaderNodeValToRGB', 'ramp', color_ramp=Ramp([El(0, [0]*4)])),
+                           link(r, 'Color', b, 'Base Color'), run('m', b))[-1],
+    'rampTooMany': lambda: (b := bsdf(), r := Node('ShaderNodeValToRGB', 'ramp', color_ramp=Ramp([El(k / 16.0, [0]*4) for k in range(17)])),
+                            link(r, 'Color', b, 'Base Color'), run('m', b))[-1],
+    'rampUnsorted': lambda: (b := bsdf(), r := Node('ShaderNodeValToRGB', 'ramp', color_ramp=Ramp([El(0.7, [0]*4), El(0.3, [1]*4)])),
+                             link(r, 'Color', b, 'Base Color'), run('m', b))[-1],
     'rampHsv': lambda: (b := bsdf(), r := Node('ShaderNodeValToRGB', 'ramp', color_ramp=Ramp([El(0, [0]*4), El(1, [1]*4)], color_mode='HSV')),
                         link(r, 'Color', b, 'Base Color'), run('m', b))[-1],
     'noiseVector': lambda: (b := bsdf(), n := Node('ShaderNodeTexNoise', 'noise'), link(n, 'Fac', b, 'Roughness'), run('m', b))[-1],
@@ -568,9 +572,11 @@ test('不支持的情形导出时就报带错误码的错，写明材质与节�
     option: [unsupported, /节点 sin：operation sine 登记为不支持/],
     unknownOption: [unsupported, /节点 odd：operation bogus 不在能力表里/],
     output: [unsupported, /节点 noise：Color 输出能力表里没有/],
-    bumpNormal: [unsupported, /节点 bump：Normal 接了线/],
+    bumpNormalTangent: [unsupported, /tan 算出的切线在核心的世界坐标里/],
     filterWidth: [unsupported, /节点 bump：Filter Width 接了线，核心只收常数：凹凸的偏移量在编译时定/],
-    rampStops: [unsupported, /色标有 3 个/],
+    rampTooFew: [unsupported, /色标有 1 个，只支持 2 到 16 个/],
+    rampTooMany: [unsupported, /色标有 17 个，只支持 2 到 16 个/],
+    rampUnsorted: [unsupported, /非法或未按非降序排列/],
     rampHsv: [unsupported, /colorMode hsv 登记为不支持/],
     noiseVector: [unsupported, /节点 noise：向量输入没接线/],
     aoInside: [unsupported, /inside true 不受支持/],
@@ -1045,4 +1051,77 @@ test('自发光、透明与多闭包组合图节点导出：悬空口省略、�
   for (const k of ['badClosureToValue', 'badValueToClosure', 'badInnerCoat', 'badInnerThinFilm']) {
     assert.equal(r[k].code, 'contract.unsupported-input', `${k}: ${JSON.stringify(r[k])}`);
   }
+});
+
+test('多色标 rgb_ramp（2..16 色标与重合色标）与 bump.normal 串联（Bevel → Bump、Bump → Bump、Blender 向量换轴与悬空省略）', { skip: NO_PY }, () => {
+  const r = python(`{
+    'ramp4': (lambda: (
+        b := bsdf(),
+        rp := Node('ShaderNodeValToRGB', 'ramp4', color_ramp=Ramp([
+            El(0.0, [0.1, 0.2, 0.3, 1.0]),
+            El(0.5, [0.4, 0.5, 0.6, 1.0]),
+            El(0.5, [0.7, 0.8, 0.9, 1.0]),
+            El(1.0, [1.0, 0.2, 0.0, 1.0]),
+        ])),
+        link(rp, 'Color', b, 'Base Color'),
+        run('m', b),
+    )[-1])(),
+    'ramp16': (lambda: (
+        b := bsdf(),
+        rp := Node('ShaderNodeValToRGB', 'ramp16', color_ramp=Ramp([El(k / 15.0, [k / 15.0, 0.5, 1.0 - k / 15.0, 1.0]) for k in range(16)])),
+        link(rp, 'Color', b, 'Base Color'),
+        run('m', b),
+    )[-1])(),
+    'bevelBump': (lambda: (
+        b := bsdf(),
+        bv := Node('ShaderNodeBevel', 'bev'),
+        bp := Node('ShaderNodeBump', 'bump'),
+        link(bv, 'Normal', bp, 'Normal'),
+        link(bp, 'Normal', b, 'Normal'),
+        run('m', b),
+    )[-1])(),
+    'bumpChain': (lambda: (
+        b := bsdf(),
+        b1 := Node('ShaderNodeBump', 'b1'),
+        b2 := Node('ShaderNodeBump', 'b2'),
+        link(b1, 'Normal', b2, 'Normal'),
+        link(b2, 'Normal', b, 'Normal'),
+        run('m', b),
+    )[-1])(),
+    'bumpBlenderVec': (lambda: (
+        b := bsdf(),
+        co := Node('ShaderNodeTexCoord', 'co'),
+        bp := Node('ShaderNodeBump', 'bump'),
+        link(co, 'Object', bp, 'Normal'),
+        link(bp, 'Normal', b, 'Normal'),
+        run('m', b),
+    )[-1])(),
+    'bumpDanglingNormal': (lambda: (
+        b := bsdf(),
+        rr := Node('NodeReroute', 'rr'),
+        bp := Node('ShaderNodeBump', 'bump'),
+        link(rr, 'Output', bp, 'Normal'),
+        link(bp, 'Normal', b, 'Normal'),
+        run('m', b),
+    )[-1])(),
+    'mathFract': (lambda: (
+        b := bsdf(),
+        cam := Node('ShaderNodeCameraData', 'cam'),
+        m := Node('ShaderNodeMath', 'fract', operation='FRACT'),
+        link(cam, 'View Distance', m, 'Value'),
+        link(m, 'Value', b, 'Roughness'),
+        run('m', b),
+    )[-1])(),
+  }`);
+  const byId = g => Object.fromEntries(g.nodes.map(n => [n.id, n]));
+  assert.equal(byId(r.ramp4.graph).ramp4.elements.length, 4);
+  assert.equal(byId(r.ramp4.graph).ramp4.elements[1].position, 0.5);
+  assert.equal(byId(r.ramp4.graph).ramp4.elements[2].position, 0.5);
+  assert.equal(byId(r.ramp16.graph).ramp16.elements.length, 16);
+  assert.deepEqual(byId(r.bevelBump.graph).bump.inputs.normal, { node: 'bev', output: 'normal' });
+  assert.deepEqual(byId(r.bumpChain.graph).b2.inputs.normal, { node: 'b1', output: 'normal' });
+  assert.equal(byId(r.bumpChain.graph).b1.inputs.normal, undefined);
+  assert.equal(byId(r.bumpBlenderVec.graph).bump.inputs.normal.node, 'bump Normal#core-axes');
+  assert.equal(byId(r.bumpDanglingNormal.graph).bump.inputs.normal, undefined);
+  assert.equal(byId(r.mathFract.graph).fract.operation, 'fraction');
 });
