@@ -513,7 +513,9 @@ export function buildBoardControllabilityPayload(options = {}) {
   const rawPolicy = published?.schedule?.policyMode ?? 'alternate-half-nightly';
   const policyMode = ['alternate-half-nightly', 'full-nightly'].includes(rawPolicy) ? rawPolicy : 'alternate-half-nightly';
   const coverageMode = published?.schedule?.coverageMode
-    ?? (splitHalfActive ? 'split-half' : (totalWorks > 0 && coveredWorks.length < totalWorks ? 'subset' : 'full'));
+    ?? (published == null
+      ? 'probe-only'
+      : (splitHalfActive ? 'split-half' : (totalWorks > 0 && coveredWorks.length < totalWorks ? 'subset' : 'full')));
 
   const probeOk = probe ? Boolean(probe.ok) : null;
   const pubHash = published?.hashStatus ?? 'not-run';

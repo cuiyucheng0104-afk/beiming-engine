@@ -72,7 +72,7 @@ export function readGitCommitsSince(options = {}) {
   if (noMerges) args.push('--no-merges');
   if (since !== undefined) {
     requireValue(nonblank(since) && !since.trimStart().startsWith('-'), 'since 必须是日期');
-    args.push(`--since=${since}`);
+    args.push(`--since-as-filter=${since}`);
   }
   if (until !== undefined) {
     requireValue(nonblank(until) && !until.trimStart().startsWith('-'), 'until 必须是日期');

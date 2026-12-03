@@ -1791,6 +1791,32 @@ test('可控与可复现栏接入每日夜间重建结果：纯函数、静态�
   const subsetHtml = renderBoardHtml(subsetBoard);
   assert.match(subsetHtml, /指定子集 du/);
   assert.doesNotMatch(subsetHtml, /全量覆盖/);
+
+  // 仅探针模式（mode='probe-only'）：合法时通过并显示「仅探针（未跑已发布作品）」，伪造作品数或容差状态必拒收
+  const probeOnlyNightly = {
+    ...sampleNightly,
+    hashStatus: 'pass',
+    toleranceStatus: 'not-run',
+    coverage: {
+      mode: 'probe-only',
+      totalWorks: 0,
+      coveredWorks: [],
+      nextDayWorks: [],
+      passedWorks: 0,
+      splitHalfActive: false,
+      policyMode: 'alternate-half-nightly',
+    },
+  };
+  const probeBoard = buildBoard({ asOf: AS_OF, nightlyRebuild: probeOnlyNightly });
+  assert.match(renderBoardHtml(probeBoard), /仅探针（未跑已发布作品）/);
+  for (const badProbe of [
+    { ...probeOnlyNightly, toleranceStatus: 'pass' },
+    { ...probeOnlyNightly, hashStatus: 'fail' },
+    { ...probeOnlyNightly, coverage: { ...probeOnlyNightly.coverage, totalWorks: 1 } },
+    { ...probeOnlyNightly, coverage: { ...probeOnlyNightly.coverage, splitHalfActive: true } },
+  ]) {
+    assert.throws(() => buildBoard({ asOf: AS_OF, nightlyRebuild: badProbe }), isBadArgument);
+  }
   const tamperedSnapshot = structuredClone(board);
   tamperedSnapshot.fourIndicators.controllability.nightlyRebuild.hashStatus = 'fail';
   assert.throws(() => renderBoardHtml(tamperedSnapshot), isBadArgument);

@@ -1606,7 +1606,9 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   assert.equal(parsed.governanceInputFile, path.resolve('gov.json'));
   assert.throws(() => parseRebuildArgs(['--governance=true']), (e) => e.exitCode === 2);
   assert.throws(() => parseRebuildArgs(['--governance-input']), (e) => e.exitCode === 2 && e.code === 'usage.missing-governance-input');
+  assert.throws(() => parseRebuildArgs(['--governance-input', 'a.json', '--governance-input', 'b.json']), (e) => e.exitCode === 2 && e.code === 'usage.duplicate-governance-input');
   assert.throws(() => parseGovernanceInputJson(''), (e) => e.exitCode === 2);
+  assert.throws(() => parseGovernanceInputJson('{"\\uZZZZ":1}'), (e) => e.exitCode === 2 && e.code === 'usage.invalid-governance-input');
   assert.throws(() => parseGovernanceInputJson('{"entries":[],"entries":[]}'), (e) => e.exitCode === 2 && e.code === 'usage.duplicate-governance-key');
   assert.throws(() => parseGovernanceInputJson('[]'), (e) => e.exitCode === 2);
   assert.throws(() => parseGovernanceInputJson('{"format":"nightly-governance/0.1"}'), (e) => e.exitCode === 2);
@@ -1742,9 +1744,21 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
     renderLocked: makeSyntheticRenderer(),
   });
   assert.equal(probeGovRes.ok, true, JSON.stringify(probeGovRes.error));
+  assert.equal(probeGovRes.boardControllability.nightlyRebuild.coverage.mode, 'probe-only');
   assert.equal(fs.existsSync(path.join(outProbeGov, 'report.md')), true);
   assert.equal(fs.existsSync(path.join(outProbeGov, 'board-controllability.json')), true);
   assert.match(fs.readFileSync(path.join(outProbeGov, 'report.md'), 'utf8'), /治理与风控摘要/);
+  // 仅探针模式的 report.json 与 board-controllability.json 都能被 board.mjs --nightly-report 无阻滞回读
+  for (const name of ['report.json', 'board-controllability.json']) {
+    const outProbeBoard = path.join(dir, `board-from-probe-${name.replace(/\W+/g, '-')}`);
+    const r = spawnSync(
+      process.execPath,
+      [boardCli, 'build', '--as-of', '2026-12-07', '--out-dir', outProbeBoard, '--nightly-report', path.join(outProbeGov, name)],
+      { encoding: 'utf8', timeout: 30_000 },
+    );
+    assert.equal(r.status, 0, `probe-only ${name} 导入看板失败：${r.stderr}`);
+    assert.match(fs.readFileSync(path.join(outProbeBoard, 'index.html'), 'utf8'), /仅探针（未跑已发布作品）/);
+  }
 
   // 4. 跨日看板拒覆（下游失败）仍保持 report.governance 与 boardControllability.governance 严格一致，可被 board.mjs 导入
   const outCrossRed = path.join(dir, 'nightly-gov-cross-red');
@@ -1871,5 +1885,106 @@ test('治理管线接线：--governance / --governance-input 解析、自动采�
   );
   assert.equal(dirGovCli.status, 2);
   assert.equal(JSON.parse(dirGovCli.stdout).error.code, 'usage.invalid-governance-input');
+
+  const realGovInput = path.join(dir, 'real-gov.json');
+  fs.writeFileSync(realGovInput, '{"windowDays":7}\n', 'utf8');
+  const symGovInput = path.join(dir, 'sym-gov.json');
+  fs.symlinkSync(realGovInput, symGovInput);
+  const symGovCli = spawnSync(
+    process.execPath,
+    [REBUILD_CLI, '--out', sentinelOut, '--governance-input', symGovInput, '--json'],
+    { encoding: 'utf8', timeout: 15_000 },
+  );
+  assert.equal(symGovCli.status, 2);
+  assert.equal(JSON.parse(symGovCli.stdout).error.code, 'usage.invalid-governance-input');
+
+  // 7. R1 回归：公开泄露拦截（裸 SHA-256）、未声明 getter 零触发、outDir 符号链接禁覆写、双路径坏历史统一 exit 2、git undefined 禁假绿
+  const rawHash = 'a'.repeat(64);
+  const leakGovRes = await runNightlyRebuild({
+    outDir: sentinelOut,
+    date: '2026-12-07',
+    governanceInput: { entries: [{ id: 'chg-h', date: '2026-12-07', contract: 'source', kind: 'optional', fromVersion: rawHash }] },
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(leakGovRes.exitCode, 2);
+  assert.equal(leakGovRes.error.code, 'usage.invalid-governance-input');
+
+  let extraGetterCalls = 0;
+  const snapWithExtra = structuredClone(validSnap);
+  Object.defineProperty(snapWithExtra, 'extraTrap', {
+    enumerable: true,
+    get() { extraGetterCalls += 1; return 'boom'; },
+  });
+  const extraTrapRes = await runNightlyRebuild({
+    outDir: sentinelOut,
+    date: '2026-12-07',
+    governance: snapWithExtra,
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(extraTrapRes.exitCode, 2);
+  assert.equal(extraGetterCalls, 0, '未声明字段的 getter 绝不得被触发');
+
+  const symOutDir = path.join(dir, 'sym-out');
+  fs.mkdirSync(symOutDir, { recursive: true });
+  const victimFile = path.join(dir, 'victim.txt');
+  fs.writeFileSync(victimFile, 'keep-me\n', 'utf8');
+  fs.symlinkSync(victimFile, path.join(symOutDir, 'report.md'));
+  const symOutRes = await runNightlyRebuild({
+    outDir: symOutDir,
+    date: '2026-12-07',
+    governanceInput: { commits: [] },
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(symOutRes.exitCode, 2);
+  assert.equal(symOutRes.error.code, 'usage.invalid-out');
+  assert.equal(fs.readFileSync(victimFile, 'utf8'), 'keep-me\n', '符号链接指向的原文件绝不得被截断或覆写');
+
+  const badRateHistory = JSON.stringify([{ asOf: '2026-12-07', passed: 10, passRateByLevel: { 1: 'not-a-number' } }]);
+  for (const mode of ['merge', 'standalone']) {
+    const bDir = path.join(dir, `bad-rate-${mode}`);
+    fs.mkdirSync(bDir, { recursive: true });
+    if (mode === 'merge') {
+      fs.writeFileSync(path.join(bDir, 'board.json'), `${JSON.stringify(existingBoard, null, 2)}\n`, 'utf8');
+    }
+    fs.writeFileSync(path.join(bDir, 'history.json'), badRateHistory, 'utf8');
+    const r = await runNightlyRebuild({
+      outDir: sentinelOut,
+      boardOutDir: bDir,
+      frames: 3,
+      size: [16, 9],
+      date: '2026-12-07',
+      backend: 'mac-metal',
+      includePublished: true,
+      collectGovernance: true,
+      readGitCommits: () => [],
+      renderLocked: makeSyntheticRenderer(),
+      renderPublishedWork: okPublished,
+    });
+    assert.equal(r.exitCode, 2, `${mode} 路径对坏 history.json 必须统一返回 exit 2`);
+    assert.equal(r.error.code, 'usage.invalid-governance-history');
+  }
+
+  const undefCommitsRes = await runNightlyRebuild({
+    outDir: sentinelOut,
+    date: '2026-12-07',
+    collectGovernance: true,
+    governanceInput: { commits: undefined },
+    readGitCommits: () => [],
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(undefCommitsRes.exitCode, 2);
+  assert.equal(undefCommitsRes.error.code, 'usage.invalid-governance-input');
+
+  const gitUndefDir = path.join(dir, 'git-undef-out');
+  const gitUndefRes = await runNightlyRebuild({
+    outDir: gitUndefDir,
+    date: '2026-12-07',
+    collectGovernance: true,
+    readGitCommits: () => undefined,
+    renderLocked: makeSyntheticRenderer(),
+  });
+  assert.equal(gitUndefRes.ok, false);
+  assert.equal(gitUndefRes.exitCode, 1);
+  assert.equal(gitUndefRes.error.code, 'nightly.governance-git-failed');
   assert.equal(fs.readFileSync(sentinelFile, 'utf8'), '{"sentinel":true}\n');
 });

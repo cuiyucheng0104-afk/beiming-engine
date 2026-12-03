@@ -86,6 +86,11 @@ test('readGitCommitsSince 按 UTC 时间窗与 noMerges 精确筛选提交', t =
   assert.deepEqual(withMerges.map(c => c.subject), ['day-end feat', 'merge side', 'side-branch feat', 'day-start align docs']);
   const noMerges = readGitCommitsSince({ cwd: dir, since: '2026-12-03T00:00:00Z', until: '2026-12-03T23:59:59Z', noMerges: true });
   assert.deepEqual(noMerges.map(c => c.subject), ['day-end feat', 'side-branch feat', 'day-start align docs']);
+
+  // 提交时间倒序（子提交早于 since、祖先提交在日窗内）时，--since-as-filter 仍能命中祖先提交
+  commit('f.txt', '1\n', 'out-of-order child', '2026-12-01T12:00:00Z');
+  const afterOutOfOrder = readGitCommitsSince({ cwd: dir, since: '2026-12-03T00:00:00Z', until: '2026-12-03T23:59:59Z', noMerges: true });
+  assert.deepEqual(afterOutOfOrder.map(c => c.subject), ['day-end feat', 'side-branch feat', 'day-start align docs']);
 });
 
 test('CLI JSON 整段遮蔽紧贴中文的绝对路径及带空格、中文逗号的后缀', () => {
