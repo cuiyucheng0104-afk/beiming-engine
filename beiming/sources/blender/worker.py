@@ -248,42 +248,169 @@ def op_open(job):
     return out
 
 
+_DEFORM_MODIFIERS = frozenset({
+    'ARMATURE', 'MESH_DEFORM', 'LATTICE', 'CURVE', 'SURFACE_DEFORM',
+    'SIMPLE_DEFORM', 'WAVE', 'CAST', 'DISPLACE', 'NODES',
+})
+# Blender 5.2.3 的 Object.to_mesh() 仅支持以下对象类型；新式毛发 CURVES 必须走 bound_box 路径。
+_TO_MESH_TYPES = frozenset({'MESH', 'CURVE', 'SURFACE', 'FONT', 'META'})
+
+
+def _is_deforming(obj):
+    """检测物体是否带有形变/程序化修改器或形态键（不依赖首帧开关，覆盖关键帧逐帧切换 show_render）。"""
+    return any(m.type in _DEFORM_MODIFIERS for m in getattr(obj, 'modifiers', ())) or bool(
+        getattr(getattr(obj, 'data', None), 'shape_keys', None)
+    )
+
+
+def _evaluated_local_points(ev):
+    """读取已求值物体的局部顶点坐标；带网格求值时严格释放临时网格；零顶点网格返回 None。"""
+    if ev.type in _TO_MESH_TYPES:
+        mesh = ev.to_mesh()
+        if mesh is None:
+            return None
+        try:
+            if not len(mesh.vertices):
+                return None
+            co = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
+            mesh.vertices.foreach_get('co', co)
+            return co.reshape(-1, 3)
+        finally:
+            ev.to_mesh_clear()
+    return np.array([list(v) for v in ev.bound_box], dtype=np.float64)
+
+
+def _world_minmax(pts, matrix_world):
+    if pts is None or not len(pts):
+        return None
+    m = np.array(matrix_world, dtype=np.float64)
+    world = (pts @ m[:3, :3].T + m[:3, 3]) @ AXIS.T
+    return world.min(axis=0), world.max(axis=0)
+
+
+@contextmanager
+def _render_depsgraph_stepper(scene):
+    """在真正的 RENDER 依赖图（depsgraph.mode == 'RENDER'）下逐帧求值，零像素渲染且不改动任何修改器开关。"""
+    state = {'cb': None, 'err': None, 'called': False}
+
+    class _ProbeEngine(bpy.types.RenderEngine):
+        bl_idname = 'BEIMING_BBOX_PROBE'
+        bl_label = 'Beiming BBox Probe'
+
+        def render(self, depsgraph):
+            state['called'] = True
+            try:
+                state['cb'](depsgraph)
+            except BaseException as exc:  # noqa: BLE001
+                state['err'] = exc
+
+    temp_cam_obj = temp_cam_data = None
+    prev_cam = scene.camera
+    r = scene.render
+    prev_render = (
+        r.engine, r.resolution_x, r.resolution_y,
+        r.use_motion_blur, r.use_persistent_data,
+        r.use_compositing, r.use_sequencer,
+    )
+    registered = False
+    try:
+        bpy.utils.register_class(_ProbeEngine)
+        registered = True
+        if prev_cam is None:
+            temp_cam_data = bpy.data.cameras.new('_beiming_bbox_probe_cam')
+            temp_cam_obj = bpy.data.objects.new('_beiming_bbox_probe_cam', temp_cam_data)
+            scene.collection.objects.link(temp_cam_obj)
+            scene.camera = temp_cam_obj
+        r.engine = _ProbeEngine.bl_idname
+        r.resolution_x = r.resolution_y = 4
+        r.use_motion_blur = False
+        r.use_persistent_data = False
+        r.use_compositing = r.use_sequencer = False
+
+        def run(frame, cb):
+            state['cb'] = cb
+            state['err'] = None
+            state['called'] = False
+            scene.frame_set(frame, subframe=0.0)
+            bpy.ops.render.render(write_still=False, scene=scene.name)
+            if state['err'] is not None:
+                raise state['err']
+            if not state['called']:
+                raise RuntimeError('渲染依赖图探针未触发求值')
+
+        yield run
+    finally:
+        (
+            r.engine, r.resolution_x, r.resolution_y,
+            r.use_motion_blur, r.use_persistent_data,
+            r.use_compositing, r.use_sequencer,
+        ) = prev_render
+        if temp_cam_obj is not None:
+            scene.camera = prev_cam
+            bpy.data.objects.remove(temp_cam_obj, do_unlink=True)
+            bpy.data.cameras.remove(temp_cam_data, do_unlink=True)
+        if registered:
+            bpy.utils.unregister_class(_ProbeEngine)
+
+
 def world_boxes(scene, entities, frames):
     """每个实体在第 −1 到第 frames 帧（含两头：tracks 要算 f − 1 和 f + 1）的世界包围盒 [x0, y0, z0, x1, y1, z1]，米，北冥坐标。
-    交给求值核当 inputs.bbox。物体的局部顶点在装载完时取一次，逐帧只换世界矩阵。
-    shortcut: 顶点随帧变的物体（形变动画、随帧变的修改器）这里量不准；出现时改成逐帧取求值后的网格"""
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    local = {}
+    交给求值核当 inputs.bbox。刚性物体的局部顶点在装载完时取一次，逐帧只换世界矩阵；
+    带形变/程序化修改器或形态键的物体逐帧在 RENDER 依赖图中取求值后的网格顶点。"""
+    names = []
+    seen = set()
     for e in entities:
         for name in e['_objects']:
-            if name in local:
-                continue
-            ev = scene.objects[name].evaluated_get(depsgraph)
-            mesh = ev.to_mesh() if ev.type == 'MESH' else None
-            if mesh is not None and len(mesh.vertices):
-                co = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
-                mesh.vertices.foreach_get('co', co)
-                local[name] = co.reshape(-1, 3)
-            else:
-                local[name] = np.array([list(v) for v in ev.bound_box], dtype=np.float64)
-            if mesh is not None:
-                ev.to_mesh_clear()
+            if name not in seen:
+                seen.add(name)
+                names.append(name)
+    deforming = {name for name in names if _is_deforming(scene.objects[name])}
+    rigid_names = [name for name in names if name not in deforming]
+    rigid_has_mods = any(bool(getattr(scene.objects[n], 'modifiers', ())) for n in rigid_names)
+    local = {}
     out = {e['name']: [] for e in entities}
-    for t in range(-1, frames + 1):
-        scene.frame_set(t, subframe=0.0)
-        depsgraph = bpy.context.evaluated_depsgraph_get()
+
+    def record_frame(depsgraph):
         world = {}
         for name, pts in local.items():
-            m = np.array(scene.objects[name].evaluated_get(depsgraph).matrix_world, dtype=np.float64)
-            world[name] = (pts @ m[:3, :3].T + m[:3, 3]) @ AXIS.T
+            world[name] = _world_minmax(pts, scene.objects[name].evaluated_get(depsgraph).matrix_world)
+        for name in deforming:
+            ev = scene.objects[name].evaluated_get(depsgraph)
+            world[name] = _world_minmax(_evaluated_local_points(ev), ev.matrix_world)
         for e in entities:
-            if e['_objects']:
-                pts = np.concatenate([world[n] for n in e['_objects']])
-                out[e['name']].append(pts.min(axis=0).tolist() + pts.max(axis=0).tolist())
+            boxes = [world[n] for n in e['_objects'] if world[n] is not None]
+            if boxes:
+                lo = np.minimum.reduce([b[0] for b in boxes])
+                hi = np.maximum.reduce([b[1] for b in boxes])
+                out[e['name']].append(lo.tolist() + hi.tolist())
             else:
                 out[e['name']].append(None)
-    scene.frame_set(0, subframe=0.0)
-    return out
+
+    try:
+        if deforming or rigid_has_mods:
+            with _render_depsgraph_stepper(scene) as step:
+                if rigid_names:
+                    def capture_rigid(depsgraph):
+                        for name in rigid_names:
+                            local[name] = _evaluated_local_points(scene.objects[name].evaluated_get(depsgraph))
+                    step(0, capture_rigid)
+                if deforming:
+                    for t in range(-1, frames + 1):
+                        step(t, record_frame)
+                else:
+                    for t in range(-1, frames + 1):
+                        scene.frame_set(t, subframe=0.0)
+                        record_frame(bpy.context.evaluated_depsgraph_get())
+        else:
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            for name in rigid_names:
+                local[name] = _evaluated_local_points(scene.objects[name].evaluated_get(depsgraph))
+            for t in range(-1, frames + 1):
+                scene.frame_set(t, subframe=0.0)
+                record_frame(bpy.context.evaluated_depsgraph_get())
+        return out
+    finally:
+        scene.frame_set(0, subframe=0.0)
 
 
 def measure(scene, size):

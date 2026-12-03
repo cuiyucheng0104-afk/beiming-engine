@@ -1,7 +1,7 @@
 // 北冥引擎 · 离屏出片 · 物体 / 实例 ID 通道（TSL）：engine/look/ids.js 的对应。按 userData 开关把场景临时换成 ID 材质渲一遍，供屏幕空间墨线做边缘检测。
 // 输出 RGBA = (id 低 11 位, id 高位, 线宽系数, 线可见度)，HalfFloat 能精确存 0..2048 的整数，拆两段可放 400 万个 ID，与 GLSL 版同一编码。
 //
-//   createIdPass({ THREE, TSL, renderer }) → { collect(scene), render(scene, camera, target, plan?), renderMrt(scene, camera, target, plan?) → 预填 ID 源或 null, dispose() }
+//   createIdPass({ THREE, TSL, renderer }) → { collect(scene), render(scene, camera, target, plan?), renderMrt(scene, camera, target, plan?) → 预填 ID 源或 null, createAuxTarget(w, h), renderAux(scene, camera, target, plan?), syncSkeletons(scene, entries?), dispose() }
 //   target：THREE.RenderTarget，HalfFloat、Nearest、带 DepthTexture（墨线用它做深度检测；FloatType 与 GLSL 版同精度）。渲完还原渲染目标、清屏色与场景背景。
 //   renderMrt 接受双附件目标（output + inkId）或按需创建目标的工厂函数；只在全部物体满足与双遍等价的严格条件时才调用工厂并同遍写 ID，否则返回 null。
 //
@@ -16,13 +16,54 @@
 // 无 soft/own/outlineVertex/noId、无 overrideMaterial/纹理背景）；任一不满足即回退双遍，且不修改主材质的 mrtNode，避免着色器缓存跨路径污染。
 
 export function createIdPass({ THREE, TSL, renderer }) {
-  const { Fn, If, Discard, uniform, texture, float, vec4, floor, instanceIndex, mrt, output } = TSL;
+  const { Fn, If, Discard, uniform, texture, float, vec4, floor, max, normalize, instanceIndex, positionView, normalView, mrt, output } = TSL;
   const cache = new WeakMap();   // 物体 → { mat, u, sig }：签名不变就复用同一个 ID 材质
+  const auxCache = new WeakMap(); // 物体 → { mat, u, sig }：辅助通道（objectId + 线性深度 + 视图法线）缓存
   const objKey = new WeakMap();  // 引用对象 → 递增序号（拼缓存签名用）
   let seq = 1;
   const keyOf = x => { if (!x) return 0; if (!objKey.has(x)) objKey.set(x, seq++); return objKey.get(x); };
   const made = new Set();
   const HIDE = new THREE.MeshBasicNodeMaterial({ visible: false });
+
+  // 若场景或已收集条目中存在可见 SkinnedMesh，先更新场景及独立骨树根的世界矩阵，再逐具 Skeleton 刷新 boneMatrices / boneTexture；
+  // 静态场景仅线性扫描可见节点/条目后直接早退（0 分配、不触发矩阵或纹理更新）。
+  function syncSkeletons(scene, entries = null) {
+    let skeletons = null;
+    const collectSkel = o => {
+      if (o?.isSkinnedMesh && o.skeleton) {
+        skeletons ??= new Set();
+        skeletons.add(o.skeleton);
+      }
+    };
+    if (entries) {
+      for (const e of entries) {
+        const o = e?.o ?? e;
+        if (o?.visible !== false) collectSkel(o);
+      }
+    } else if (scene) {
+      const visit = o => {
+        if (!o || o.visible === false) return;
+        collectSkel(o);
+        for (const c of o.children) visit(c);
+      };
+      visit(scene);
+    }
+    if (!skeletons) return 0;
+    scene?.updateMatrixWorld?.();
+    const roots = new Set(scene ? [scene] : []);
+    for (const skel of skeletons) {
+      for (const bone of skel.bones ?? []) {
+        let root = bone;
+        while (root.parent) root = root.parent;
+        if (!roots.has(root)) {
+          roots.add(root);
+          root.updateMatrixWorld?.();
+        }
+      }
+      skel.update();
+    }
+    return skeletons.size;
+  }
   // 全局 MRT 节点用 objectGroup 级别 vec4 uniform 的 onObjectUpdate 按当帧 WeakMap 查表填 ID：
   // 1) 绝不改写主材质 mrtNode，单附件回退（mrt=null）与双附件 MRT（mrt=sceneMrt）在 three RenderContexts 中天然分桶；
   // 2) onObjectUpdate 在 updateBefore（嵌套阴影遍）之后、updateForRender 之前执行，从根上免疫嵌套渲染遍覆写；
@@ -56,9 +97,10 @@ export function createIdPass({ THREE, TSL, renderer }) {
     const side = m0 ? m0.side : THREE.FrontSide;
     const cut = !!(m0 && m0.map && (m0.alphaTest > 0 || m0.transparent));
     const inst = !!o.isInstancedMesh;
+    const skelKey = o.isSkinnedMesh ? keyOf(o.skeleton) : 0;
     const posInit = m0?.toonPosInit ?? null;
     const posSrc = ov ? ov.tsl : (m0?.positionNode ?? null);
-    const sig = `${side}|${inst ? 1 : 0}|${cut ? m0.map.uuid : ''}|${keyOf(posSrc)}|${keyOf(posInit)}`;
+    const sig = `${side}|${inst ? 1 : 0}|${skelKey}|${cut ? m0.map.uuid : ''}|${keyOf(posSrc)}|${keyOf(posInit)}`;
     let e = cache.get(o);
     if (!e || e.sig !== sig) {
       if (e) { e.mat.dispose(); made.delete(e.mat); }
@@ -169,6 +211,7 @@ export function createIdPass({ THREE, TSL, renderer }) {
         swaps.push([e.o, e.o.material]); e.o.material = id.mat;
         guard(e.o);
       }
+      syncSkeletons(scene, entries);
       scene.background = null; renderer.shadowMap.autoUpdate = false;
       renderer.setRenderTarget(target);
       renderer.setClearColor(0x000000, 0);
@@ -203,6 +246,7 @@ export function createIdPass({ THREE, TSL, renderer }) {
     const prevEntries = mrtEntries;
     try {
       mrtEntries = map;
+      syncSkeletons(scene, p.entries);
       const rt = typeof target === 'function' ? target() : target;
       renderer.setMRT(sceneMrt); renderer.setRenderTarget(rt);
       renderer.clear(true, true, true); renderer.render(scene, camera);
@@ -214,7 +258,105 @@ export function createIdPass({ THREE, TSL, renderer }) {
     }
   }
 
+  // 辅助通道（objectId + 线性视图深度 + 视图空间法线）：2 附件 RGBA32Float（32 B/sample，满足 WebGPU 默认上限）
+  function createAuxTarget(width, height) {
+    const rt = new THREE.RenderTarget(width, height, {
+      count: 2,
+      type: THREE.FloatType,
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      depthTexture: new THREE.DepthTexture(width, height, THREE.FloatType),
+    });
+    rt.textures[0].name = 'auxIdDepth';
+    rt.textures[1].name = 'auxNormal';
+    return rt;
+  }
+
+  function auxMaterialFor(o, m0, ov) {
+    const side = m0 ? m0.side : THREE.FrontSide;
+    const hasAlphaCut = !!(m0 && (m0.alphaTest > 0 || m0.transparent));
+    const cutMap = hasAlphaCut && m0.map ? m0.map : null;
+    const cutAlphaMap = hasAlphaCut && m0.alphaMap ? m0.alphaMap : null;
+    const cutOpacity = !!(m0 && m0.alphaTest > 0);
+    const hasCut = !!(cutMap || cutAlphaMap || cutOpacity);
+    const inst = !!o.isInstancedMesh;
+    const skelKey = o.isSkinnedMesh ? keyOf(o.skeleton) : 0;
+    const posInit = m0?.toonPosInit ?? null;
+    const normInit = m0?.toonNormalInit ?? null;
+    const posSrc = ov ? ov.tsl : (m0?.positionNode ?? null);
+    const sig = `${side}|${inst ? 1 : 0}|${skelKey}|${cutMap ? cutMap.uuid : ''}|${cutAlphaMap ? cutAlphaMap.uuid : ''}|${cutOpacity ? 1 : 0}|${keyOf(posSrc)}|${keyOf(posInit)}|${keyOf(normInit)}`;
+    let e = auxCache.get(o);
+    if (!e || e.sig !== sig) {
+      if (e) { e.mat.dispose(); made.delete(e.mat); }
+      const u = { baseId: uniform(0), perInstance: uniform(0), width: uniform(1), alpha: uniform(1), cutRef: uniform(0.5), matOpacity: uniform(1) };
+      class AuxNodeMaterial extends THREE.MeshBasicNodeMaterial {
+        setupPosition(builder) {
+          if (normInit) TSL.normalLocal.assign(normInit);
+          if (posInit) TSL.positionLocal.assign(posInit);
+          return super.setupPosition(builder);
+        }
+      }
+      const mat = (posInit || normInit) ? new AuxNodeMaterial({ side }) : new THREE.MeshBasicNodeMaterial({ side });
+      if (posSrc) mat.positionNode = typeof posSrc === 'function' ? posSrc({ THREE, TSL }) : posSrc;
+      const idDepthNode = Fn(() => {
+        if (hasCut) {
+          let a = u.matOpacity;
+          if (cutMap) a = a.mul(texture(cutMap).a);
+          if (cutAlphaMap) a = a.mul(texture(cutAlphaMap).g);
+          If(a.lessThanEqual(u.cutRef), () => { Discard(); });
+        }
+        const id = idNode(u, inst);
+        const depth = max(positionView.z.negate(), float(0));
+        return vec4(id.x, id.y, depth, id.w);
+      })();
+      const normalNode = Fn(() => vec4(normalize(normalView), u.width))();
+      mat.mrtNode = mrt({ auxIdDepth: idDepthNode, auxNormal: normalNode });
+      mat.fog = false; mat.toneMapped = false;
+      e = { mat, u, sig };
+      auxCache.set(o, e); made.add(mat);
+    }
+    if (hasCut) {
+      e.u.cutRef.value = m0.alphaTest > 0 ? m0.alphaTest : 0.5;
+      e.u.matOpacity.value = m0.opacity ?? 1;
+    }
+    return e;
+  }
+
+  function renderAux(scene, camera, target, plan = null) {
+    const swaps = [], cbs = [];
+    const guard = o => {
+      const f = o.onBeforeRender;
+      if (f === THREE.Object3D.prototype.onBeforeRender) return;
+      cbs.push([o, f]); o.onBeforeRender = function (...a) { try { f.apply(this, a); } catch { /* 辅助通道期间忽略原材质 uniform 写入 */ } };
+    };
+    const { entries, maxWidth } = plan ?? collect(scene);
+    const prevTarget = renderer.getRenderTarget(), prevClear = renderer.getClearColor(new THREE.Color()), prevAlpha = renderer.getClearAlpha(), prevMrt = renderer.getMRT();
+    const bg = scene.background, bgNode = scene.backgroundNode, sm = renderer.shadowMap.autoUpdate;
+    try {
+      for (const e of entries) {
+        if (e.mode === 'hide' || e.mode === 'soft') { swaps.push([e.o, e.o.material]); e.o.material = HIDE; continue; }
+        const aux = auxMaterialFor(e.o, e.m0, e.ov);
+        setU(aux.u, e.baseId ?? 0, e.perInst ?? 0, e.wmul ?? 0, e.alpha ?? 0);
+        swaps.push([e.o, e.o.material]); e.o.material = aux.mat;
+        guard(e.o);
+      }
+      syncSkeletons(scene, entries);
+      scene.background = null; scene.backgroundNode = null; renderer.shadowMap.autoUpdate = false;
+      renderer.setMRT(null);
+      renderer.setRenderTarget(target);
+      renderer.setClearColor(0x000000, 0);
+      renderer.clear(true, true, true);
+      renderer.render(scene, camera);
+    } finally {
+      for (let i = swaps.length - 1; i >= 0; i--) swaps[i][0].material = swaps[i][1];
+      for (const [o, f] of cbs) o.onBeforeRender = f;
+      scene.background = bg; scene.backgroundNode = bgNode; renderer.shadowMap.autoUpdate = sm;
+      renderer.setMRT(prevMrt); renderer.setClearColor(prevClear, prevAlpha); renderer.setRenderTarget(prevTarget);
+    }
+    return maxWidth;
+  }
+
   function dispose() { for (const m of made) m.dispose(); made.clear(); HIDE.dispose(); }
 
-  return { collect, render, renderMrt, dispose };
+  return { collect, render, renderMrt, createAuxTarget, renderAux, syncSkeletons, dispose };
 }

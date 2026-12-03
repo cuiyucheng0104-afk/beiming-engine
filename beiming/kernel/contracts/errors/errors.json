@@ -63,6 +63,10 @@
       "meaning": "改了创建之后不得改的键"
     },
     {
+      "code": "contract.locality-wan-budget-exceeded",
+      "meaning": "合成作业跨亲和域执行且输入产物总字节数超过允许的跨广域网传输预算"
+    },
+    {
       "code": "contract.order-cycle",
       "meaning": "卡的先后要求排不出次序：成环，或提到了镜头里没有的卡"
     },
@@ -77,6 +81,10 @@
     {
       "code": "contract.patch-not-applicable",
       "meaning": "补丁里有一个操作不可作用"
+    },
+    {
+      "code": "contract.proxy-profile-forbidden-for-master",
+      "meaning": "母版交付禁止使用代理编码族或未列入母版白名单的编码族"
     },
     {
       "code": "contract.runtime-shadows-param",
@@ -137,6 +145,10 @@
     {
       "code": "env.missing-tool",
       "meaning": "找不到执行当前操作所需的外部工具"
+    },
+    {
+      "code": "failure.comp-worker",
+      "meaning": "独立合成编码工作进程启动、通信或执行失败"
     },
     {
       "code": "failure.ffmpeg",
