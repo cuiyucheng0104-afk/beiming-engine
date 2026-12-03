@@ -13,7 +13,7 @@ import { clearTimeout, setTimeout } from 'node:timers';
 import { URL, fileURLToPath } from 'node:url';
 import { eventsTable } from '../kernel/eval/index.mjs';
 import { checkContract } from './audio.mjs';
-import { deliver } from './deliver.mjs';
+import { deliver, publishDirectory } from './deliver.mjs';
 import { encode } from './encode.mjs';
 import { assertSafeSegment, checkLocalityGuard, errorExitCode, resolveEncoderProfile, resolveExecutionEncoder } from './profiles.mjs';
 import { framePath, stitchGraph } from './stitch.mjs';
@@ -27,7 +27,7 @@ const SYNC_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 const sha256File = (p) => createHash('sha256').update(readFileSync(p)).digest('hex');
 const serializeError = (err) => ({ code: typeof err?.code === 'string' ? err.code : 'failure.comp-worker', message: String(err?.message ?? err), hint: typeof err?.hint === 'string' ? err.hint : '' });
 const deserializeError = (obj) => new CompError(obj?.code || 'failure.comp-worker', obj?.message || 'comp-worker 执行失败', obj?.hint || '');
-const sleepAsync = (ms) => new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); });
+const sleepAsync = (ms) => new Promise((r) => { setTimeout(r, ms); });
 const sleepSync = (ms) => Atomics.wait(SYNC_SLEEP_BUF, 0, 0, ms);
 const monoMs = () => Number(process.hrtime.bigint()) / 1e6;
 
@@ -107,7 +107,7 @@ function inferSequenceKind(seq, artifacts, defaultKind) {
   return probeExt(first?.localPath) ?? probeExt(first?.name) ?? probeExt(first?.uri) ?? defaultKind ?? 'exr';
 }
 
-function resolveSequence(seq, { casRoot, verifySha256, ensureStageDir, label, defaultKind }) {
+function resolveSequence(seq, { casRoot, verifySha256, ensureStageDir, ns, shotId, defaultKind }) {
   const { artifacts, overlay, ...rest } = seq;
   const start = seq.start ?? 0;
   let pattern = seq.pattern;
@@ -115,7 +115,9 @@ function resolveSequence(seq, { casRoot, verifySha256, ensureStageDir, label, de
     const resolved = artifacts.map((r) => resolveArtifactRef(r, { casRoot, verifySha256 }));
     const ext = inferSequenceKind(seq, artifacts, defaultKind);
     if (!(Boolean(pattern) && resolved.every((r, i) => resolve(framePath(pattern, start + i)) === r.path))) {
-      const dir = safeChildPath(ensureStageDir(), label, '帧暂存目录');
+      const nsDir = safeChildPath(ensureStageDir(), ns, '暂存命名空间', { mustNotExist: false });
+      mkdirSync(nsDir, { recursive: true });
+      const dir = safeChildPath(nsDir, shotId, '帧暂存目录');
       mkdirSync(dir);
       for (let i = 0; i < resolved.length; i++) {
         const dst = safeChildPath(dir, `f${String(i).padStart(4, '0')}.${ext}`, '帧暂存文件');
@@ -127,37 +129,63 @@ function resolveSequence(seq, { casRoot, verifySha256, ensureStageDir, label, de
     }
   }
   const out = { ...rest, pattern };
-  if (overlay) out.overlay = resolveSequence(overlay, { casRoot, verifySha256, ensureStageDir, label: `${label}-overlay`, defaultKind: 'png' });
+  if (overlay) out.overlay = resolveSequence(overlay, { casRoot, verifySha256, ensureStageDir, ns: 'overlays', shotId, defaultKind: 'png' });
   return out;
 }
 
-function runPreviewEncode({ film, lock, frames, view, outDir, execEnc, timeoutMs }) {
+function runPreviewEncode({ film, lock, frames, view, tracks, audioScript, outDir, execEnc, timeoutMs, ensureStageDir }) {
+  if (typeof outDir !== 'string' || !outDir.trim() || outDir.includes('\0')) throw bad('outDir 必须是不含空字节的非空路径');
   const destination = resolve(outDir);
   const st = lstatSync(destination, { throwIfNoEntry: false });
   if (st) {
     if (!st.isDirectory()) throw bad('输出路径已存在且不是目录');
     if (readdirSync(destination).length) throw bad('输出目录必须为空');
-  } else {
-    mkdirSync(destination, { recursive: true });
+  }
+  const audioMode = film.audio ? (film.audio.mode ?? 'script') : 'none';
+  if (audioMode !== 'none' || tracks.length > 0 || audioScript !== undefined) {
+    throw new CompError('contract.unsupported-option', 'preview 独立快速预览编码暂不支持音轨/混音，请使用完整交付模式或将 audio 置为 none');
   }
   const lockObj = typeof lock === 'string' ? JSON.parse(readFileSync(lock, 'utf8')) : lock;
   checkContract({ format: 'lock-check/0.1', film, lock: lockObj }, 'lock-check/0.1');
   const hasScene = film.shots.some((s) => s.colorRef === 'scene');
+  let chain;
   const lockedChain = lockObj.viewChain?.[film.style.view.scene];
-  const chain = hasScene && lockedChain && view.chainDir ? { dir: resolve(view.chainDir), chain: lockedChain } : undefined;
+  if (hasScene && lockedChain) {
+    if (typeof view.chainDir !== 'string' || !view.chainDir.trim()) {
+      throw bad(`锁里 ${film.style.view.scene} 是算子链（viewChain），要给算子文件所在的目录 view.chainDir`);
+    }
+    chain = { dir: resolve(view.chainDir), chain: lockedChain };
+  } else if (hasScene) {
+    if (!view.lutPath) throw bad(`有场景参考镜头，要显式给 style.view.scene（${film.style.view.scene}）对应的 .cube 查找表 view.lutPath`);
+    let lutSha;
+    try { lutSha = `sha256:${sha256File(view.lutPath)}`; }
+    catch (err) { throw bad(`无法读取查找表 ${view.lutPath}：${err.message}`); }
+    const locked = lockObj.view?.[film.style.view.scene];
+    if (locked !== lutSha) throw new CompError('contract.delivery-mismatch', `查找表 ${film.style.view.scene} 的哈希 ${lutSha} 和锁文件里的 ${locked} 不同`);
+  }
   const shots = film.shots.map((s) => ({ ...frames[s.id], id: s.id, in: s.in, out: s.out, colorRef: s.colorRef }));
   const graph = stitchGraph({
     shots, size: film.output.size, fps: film.output.fps, view: { ...view, chain },
     finish: film.style?.finish, transitions: film.transitions ?? [], shotSeeds: lockObj.seeds,
   });
-  const previewPath = join(destination, 'preview.mp4');
-  encode({ graph, outputs: [{ preset: 'preview', path: previewPath }], tier: execEnc.compTier, hwEncoder: execEnc.hwEncoder, timeoutMs });
-  const buf = readFileSync(previewPath);
+  const stageOut = safeChildPath(ensureStageDir(), 'preview-out', 'preview 暂存目录');
+  mkdirSync(stageOut);
+  const stagedPreview = join(stageOut, 'preview.mp4');
+  encode({ graph, outputs: [{ preset: 'preview', path: stagedPreview }], tier: execEnc.compTier, hwEncoder: execEnc.hwEncoder, timeoutMs });
+  const buf = readFileSync(stagedPreview);
+  mkdirSync(dirname(destination), { recursive: true });
+  try {
+    publishDirectory(stageOut, destination);
+  } catch (err) {
+    if (err?.code !== 'EXDEV') throw err;
+    mkdirSync(destination, { recursive: true });
+    copyFileSync(stagedPreview, join(destination, 'preview.mp4'));
+  }
   return { dir: destination, files: { 'preview.mp4': { bytes: buf.length, sha256: createHash('sha256').update(buf).digest('hex') } } };
 }
 
 /** 在当前进程内校验并执行一条 comp-job/0.1 合成作业。 */
-export function executeCompJob(job, { localityGroup, verifySha256 = true } = {}) {
+export function executeCompJob(job, { localityGroup, verifySha256 = true, stageDir: providedStageDir } = {}) {
   if (!job || typeof job !== 'object' || Array.isArray(job) || job.format !== 'comp-job/0.1') throw bad('输入须为 comp-job/0.1 对象');
   const profile = resolveEncoderProfile({ deliveryTier: job.deliveryTier, encoder: job.encoder });
   const locality = checkLocalityGuard(job, { workerLocalityGroup: localityGroup });
@@ -166,8 +194,12 @@ export function executeCompJob(job, { localityGroup, verifySha256 = true } = {})
 
   const { inputs, output } = job;
   const casRoot = output.casRoot;
-  let stageDir = null;
-  const ensureStageDir = () => (stageDir ??= mkdtempSync(join(tmpdir(), 'beiming-comp-stage-')));
+  let ownedStageDir = null;
+  let usedProvidedStage = false;
+  const ensureStageDir = () => {
+    if (providedStageDir) { usedProvidedStage = true; mkdirSync(providedStageDir, { recursive: true }); return providedStageDir; }
+    return (ownedStageDir ??= mkdtempSync(join(tmpdir(), 'beiming-comp-stage-')));
+  };
   try {
     const declaredShots = new Set(inputs.film.shots.map((s) => s.id));
     for (const key of Object.keys(inputs.frames)) {
@@ -178,7 +210,7 @@ export function executeCompJob(job, { localityGroup, verifySha256 = true } = {})
     const frames = {};
     for (const shot of inputs.film.shots) {
       const shotId = assertSafeSegment(shot.id, 'shot.id');
-      frames[shotId] = resolveSequence(inputs.frames[shotId], { casRoot, verifySha256, ensureStageDir, label: `shot-${shotId}` });
+      frames[shotId] = resolveSequence(inputs.frames[shotId], { casRoot, verifySha256, ensureStageDir, ns: 'frames', shotId });
     }
     const view = {};
     if (inputs.view?.shaper) view.shaper = inputs.view.shaper;
@@ -214,7 +246,7 @@ export function executeCompJob(job, { localityGroup, verifySha256 = true } = {})
     }));
     const events = inputs.events ?? eventsTable(inputs.film);
     const result = execEnc.mode === 'preview'
-      ? runPreviewEncode({ film: inputs.film, lock, frames, view, outDir: output.outDir, execEnc, timeoutMs: job.timeoutMs })
+      ? runPreviewEncode({ film: inputs.film, lock, frames, view, tracks, audioScript: inputs.audioScript, outDir: output.outDir, execEnc, timeoutMs: job.timeoutMs, ensureStageDir })
       : deliver({
         film: inputs.film, events, lock, frames, view, outDir: output.outDir, tier: execEnc.compTier, tracks,
         ...(inputs.bed !== undefined ? { bed: inputs.bed } : {}),
@@ -223,7 +255,8 @@ export function executeCompJob(job, { localityGroup, verifySha256 = true } = {})
       });
     return { ...result, workerPid: process.pid, profile, effectiveEncoder: execEnc.effectiveEncoder, locality };
   } finally {
-    if (stageDir) rmSync(stageDir, { recursive: true, force: true });
+    if (ownedStageDir) rmSync(ownedStageDir, { recursive: true, force: true });
+    if (usedProvidedStage && providedStageDir) rmSync(providedStageDir, { recursive: true, force: true });
   }
 }
 
@@ -292,14 +325,14 @@ export function runCompWorkerJob(job, { localityGroup, signal, timeoutMs, onSpaw
   if (signal?.aborted) return Promise.reject(signal.reason ?? new CompError('failure.comp-worker', '合成作业已取消'));
   const effectiveTimeout = timeoutMs ?? job?.timeoutMs;
   const work = mkdtempSync(join(tmpdir(), 'beiming-comp-worker-'));
-  const jobPath = join(work, 'job.json'), outPath = join(work, 'result.json');
+  const jobPath = join(work, 'job.json'), outPath = join(work, 'result.json'), stagePath = join(work, 'stage');
   try {
     writeFileSync(jobPath, JSON.stringify(job));
   } catch (err) {
     rmSync(work, { recursive: true, force: true });
     return Promise.reject(err);
   }
-  const args = [WORKER_PATH, '--job', jobPath, '--out', outPath, ...(localityGroup ? ['--locality', localityGroup] : [])];
+  const args = [WORKER_PATH, '--job', jobPath, '--out', outPath, '--stage-dir', stagePath, ...(localityGroup ? ['--locality', localityGroup] : [])];
 
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false, aborted = false, timedOut = false, timeoutHandle = null, reapPromise = null, stderr = '';
@@ -337,14 +370,14 @@ export function runCompWorkerJob(job, { localityGroup, signal, timeoutMs, onSpaw
   });
 }
 
-/** 宿主同步调用入口：在脱离进程组的独立 Node 子进程执行 comp-worker，超时/异常时完整清理进程树。 */
+/** 宿主同步调用入口：在脱离进程组的独立 Node 子进程执行 comp-worker，超时/异常时清理进程树（Windows 同步超时无法遍历已退出父进程的孤儿后代，长作业或可取消场景请使用异步 runCompWorkerJob）。 */
 export function runCompWorkerJobSync(job, { localityGroup, timeoutMs } = {}) {
   const effectiveTimeout = timeoutMs ?? job?.timeoutMs;
   const work = mkdtempSync(join(tmpdir(), 'beiming-comp-worker-'));
-  const jobPath = join(work, 'job.json'), outPath = join(work, 'result.json');
+  const jobPath = join(work, 'job.json'), outPath = join(work, 'result.json'), stagePath = join(work, 'stage');
   try {
     writeFileSync(jobPath, JSON.stringify(job));
-    const args = [WORKER_PATH, '--job', jobPath, '--out', outPath, ...(localityGroup ? ['--locality', localityGroup] : [])];
+    const args = [WORKER_PATH, '--job', jobPath, '--out', outPath, '--stage-dir', stagePath, ...(localityGroup ? ['--locality', localityGroup] : [])];
     const run = spawnSync(process.execPath, args, {
       stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8', timeout: effectiveTimeout,
       detached: process.platform !== 'win32', windowsHide: true,
@@ -361,13 +394,14 @@ export function runCompWorkerJobSync(job, { localityGroup, timeoutMs } = {}) {
 }
 
 function parseCliArgs(argv) {
-  const opts = { serve: false, job: null, out: null, locality: null, maxLineBytes: MAX_SERVE_LINE_BYTES };
+  const opts = { serve: false, job: null, out: null, locality: null, stageDir: null, maxLineBytes: MAX_SERVE_LINE_BYTES };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--serve') opts.serve = true;
     else if (a === '--job' && argv[i + 1]) opts.job = argv[++i];
     else if (a === '--out' && argv[i + 1]) opts.out = argv[++i];
     else if (a === '--locality' && argv[i + 1]) opts.locality = argv[++i];
+    else if (a === '--stage-dir' && argv[i + 1]) opts.stageDir = argv[++i];
     else if (a === '--max-line-bytes' && argv[i + 1]) {
       const n = Number(argv[++i]);
       if (!Number.isSafeInteger(n) || n < 64) throw bad(`--max-line-bytes 必须是 >= 64 的整数，给的是 ${n}`);
@@ -447,7 +481,7 @@ async function runCli() {
     let job;
     try { job = JSON.parse(readFileSync(opts.job, 'utf8')); }
     catch (err) { throw bad(`无法读取或解析作业清单 ${opts.job}：${err.message}`); }
-    const result = executeCompJob(job, { localityGroup: opts.locality });
+    const result = executeCompJob(job, { localityGroup: opts.locality, stageDir: opts.stageDir });
     const text = `${JSON.stringify({ ok: true, result }, null, 2)}\n`;
     if (opts.out) { mkdirSync(dirname(resolve(opts.out)), { recursive: true }); writeFileSync(opts.out, text); }
     else process.stdout.write(text);

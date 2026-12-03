@@ -516,6 +516,121 @@ describe('亲和分组、WAN 预算与安全边界负向单测（无 FFmpeg 依�
       const gcSyncPid = Number(rawSyncPid);
       assert.equal(await waitPidDead(gcSyncPid, 400), true, `同步超时后孙进程 ${gcSyncPid} 不得残留`);
     }
+
+    // C) [R2-1 & R2-4] 独立子进程顶层 await 取消（无测试运行器 ref 句柄）+ CAS 作业强杀零暂存目录泄漏
+    const pidFileTla = join(root, 'grandchild-tla.pid');
+    const tlaJobPath = join(root, 'tla-cas-job.json');
+    const tlaJob = {
+      format: 'comp-job/0.1',
+      deliveryTier: 'master',
+      encoder: { family: 'ffmpeg-cpu' },
+      locality: { group: 'studio-a', hardAffinity: true },
+      inputs: {
+        film: audioFilm,
+        events: eventsTable(audioFilm),
+        lock: fileRef(audioLockPath, 'application/json', 'studio-a'),
+        frames: { s01: { kind: 'exr', transfer: 'linear', start: 0, artifacts: casRefs.frames } },
+        view: { lut: casRefs.lut, shaper: SHAPER },
+        audioScript: { script: makeSleeperScript(pidFileTla), python: PYTHON_BIN },
+      },
+      output: { outDir: join(root, 'tla-cancel-out'), casRoot },
+    };
+    writeFileSync(tlaJobPath, JSON.stringify(tlaJob));
+    const beforeStages = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith('beiming-comp-stage-') || n.startsWith('beiming-comp-worker-')));
+    const tlaScript = `
+      import { existsSync, readFileSync } from 'node:fs';
+      import { pathToFileURL } from 'node:url';
+      const { runCompWorkerJob } = await import(${JSON.stringify(pathToFileURL(WORKER_PATH).href)});
+      const job = JSON.parse(readFileSync(${JSON.stringify(tlaJobPath)}, 'utf8'));
+      const pidFile = ${JSON.stringify(pidFileTla)};
+      const ac = new AbortController();
+      let onExitCalled = false, gcPid = null, onExitSawAlive = null;
+      const alive = (p) => { try { process.kill(p, 0); return true; } catch (e) { return e?.code === 'EPERM'; } };
+      const poll = setInterval(() => {
+        if (existsSync(pidFile)) {
+          const raw = readFileSync(pidFile, 'utf8').trim();
+          if (raw) { gcPid = Number(raw); clearInterval(poll); ac.abort('tla-cancel'); }
+        }
+      }, 20);
+      poll.unref();
+      let caught = null;
+      try {
+        await runCompWorkerJob(job, {
+          localityGroup: 'studio-a',
+          signal: ac.signal,
+          onExit() { onExitCalled = true; onExitSawAlive = gcPid ? alive(gcPid) : null; },
+        });
+      } catch (err) {
+        caught = err;
+      }
+      process.stdout.write(JSON.stringify({ caught, onExitCalled, onExitSawAlive, gcPid }) + '\\n');
+    `;
+    const tlaRun = spawnSync(process.execPath, ['--input-type=module', '-e', tlaScript], {
+      encoding: 'utf8', windowsHide: true, timeout: 15000,
+    });
+    assert.equal(tlaRun.status, 0, `独立顶层 await 取消不得以退出码 13 提前终止：status=${tlaRun.status}, stderr=${tlaRun.stderr}`);
+    const tlaOut = JSON.parse(tlaRun.stdout.trim());
+    assert.equal(tlaOut.caught, 'tla-cancel');
+    assert.equal(tlaOut.onExitCalled, true, 'onExit 必须在顶层 await 收敛前被触发');
+    assert.equal(tlaOut.onExitSawAlive, false, 'onExit 触发时忽略 SIGTERM 的孙进程必须已死亡');
+    assert.ok(Number.isInteger(tlaOut.gcPid) && tlaOut.gcPid > 1);
+    assert.equal(pidAlive(tlaOut.gcPid), false);
+    const leakedAfterKill = readdirSync(tmpdir()).filter(
+      (n) => (n.startsWith('beiming-comp-stage-') || n.startsWith('beiming-comp-worker-')) && !beforeStages.has(n),
+    );
+    assert.deepEqual(leakedAfterKill, [], `强杀 CAS 作业后不得残留暂存或工作目录：${leakedAfterKill.join(', ')}`);
+  });
+
+  test('[R2-2] preview 模式校验色彩锁、拒收未支持音轨且失败不留空目录（无 FFmpeg 依赖）', () => {
+    // 1) 错误 LUT 哈希 -> contract.delivery-mismatch，且目标目录不留空目录
+    const wrongLutLock = { ...structuredClone(lock), view: { 'agx-mhc': `sha256:${'0'.repeat(64)}` } };
+    const badLutOut = join(root, 'preview-bad-lut-out');
+    assert.throws(
+      () => executeCompJob(makeJob(badLutOut, {
+        deliveryTier: 'preview',
+        encoder: { family: 'ffmpeg-cpu', preset: 'preview' },
+        inputs: { ...makeJob(badLutOut).inputs, lock: wrongLutLock },
+      }), { localityGroup: 'studio-a' }),
+      isCode('contract.delivery-mismatch'),
+    );
+    assert.equal(existsSync(badLutOut), false, 'LUT 哈希不符失败后不得留空目录');
+
+    // 2) 锁声明 viewChain 但缺 view.chainDir -> usage.bad-argument，且不留空目录
+    const chainLock = {
+      ...structuredClone(lock),
+      viewChain: { 'agx-mhc': [{ file: '00-step.json', sha256: '1'.repeat(64) }] },
+    };
+    delete chainLock.view;
+    const missingChainOut = join(root, 'preview-missing-chain-out');
+    assert.throws(
+      () => executeCompJob(makeJob(missingChainOut, {
+        deliveryTier: 'preview',
+        encoder: { family: 'ffmpeg-cpu', preset: 'preview' },
+        inputs: { ...makeJob(missingChainOut).inputs, lock: chainLock, view: { shaper: SHAPER } },
+      }), { localityGroup: 'studio-a' }),
+      isCode('usage.bad-argument'),
+    );
+    assert.equal(existsSync(missingChainOut), false, '缺少 chainDir 失败后不得留空目录');
+
+    // 3) 带音轨（audio.mode !== none 或 tracks）-> contract.unsupported-option，绝不静默出无声片且不留空目录
+    const audioFilm = { ...structuredClone(film), audio: { mode: 'script' } };
+    const audioLock = {
+      ...structuredClone(lock),
+      cards: {
+        ...structuredClone(lock.cards),
+        'audio.master': { version: '1.0.0', impl: ['comp'], sha256: 'a'.repeat(64), from: 'audio', verified: { level: 'measured', host: 'ffmpeg', source: 'locked-build', gpu: 'none' } },
+      },
+    };
+    const previewAudioOut = join(root, 'preview-audio-out');
+    assert.throws(
+      () => executeCompJob(makeJob(previewAudioOut, {
+        deliveryTier: 'preview',
+        encoder: { family: 'ffmpeg-cpu', preset: 'preview' },
+        inputs: { ...makeJob(previewAudioOut).inputs, film: audioFilm, events: eventsTable(audioFilm), lock: audioLock },
+      }), { localityGroup: 'studio-a' }),
+      isCode('contract.unsupported-option'),
+    );
+    assert.equal(existsSync(previewAudioOut), false, '带音轨 preview 拒收后不得留空目录');
   });
 });
 
@@ -642,6 +757,45 @@ describe('FFmpeg 端到端出片、deliverSpec 对拍、PNG 推断与多镜头�
     const multiSpec = await deliverSpec(join(multiOut, 'master.mp4'));
     assert.equal(multiSpec.value.frames, 4);
     assert.equal(multiRes.effectiveEncoder.codec, 'libx264');
+
+    // 3) [R2-3] s01（带 CAS overlay）与 s01-overlay（带 CAS 帧）同片共存：frames/ 与 overlays/ 命名空间隔离不碰撞
+    const coFilm = {
+      ...structuredClone(film),
+      id: 'f_overlay_ns',
+      shots: [
+        { id: 's01', in: 0, out: 2, seed: 11, source: 'three', host: 'page', mode: 'cards-data', colorRef: 'display' },
+        { id: 's01-overlay', in: 2, out: 4, seed: 22, source: 'three', host: 'page', mode: 'cards-data', colorRef: 'display' },
+      ],
+      transitions: [{ id: 't01', at: 2, type: 'cut' }],
+    };
+    const coLock = {
+      ...structuredClone(pngLock),
+      film: coFilm.id,
+      seeds: { film: 7, s01: 11, 's01-overlay': 22 },
+      shots: { s01: { shutterSamples: 1 }, 's01-overlay': { shutterSamples: 1 } },
+    };
+    const coOut = join(root, 'overlay-ns-out');
+    const coJob = {
+      format: 'comp-job/0.1',
+      deliveryTier: 'master',
+      encoder: { family: 'ffmpeg-cpu' },
+      locality: { group: 'studio-a', hardAffinity: true },
+      inputs: {
+        film: coFilm,
+        lock: coLock,
+        frames: {
+          s01: {
+            kind: 'png', transfer: 'srgb', start: 0, artifacts: casRefs.pngFrames.slice(0, 2),
+            overlay: { kind: 'png', start: 0, opacity: 0.5, artifacts: casRefs.pngFrames.slice(0, 2) },
+          },
+          's01-overlay': { kind: 'png', transfer: 'srgb', start: 0, artifacts: casRefs.pngFrames.slice(2, 4) },
+        },
+      },
+      output: { outDir: coOut, casRoot },
+    };
+    const coRes = await runCompWorkerJob(coJob, { localityGroup: 'studio-a' });
+    assert.equal(Object.keys(verifyDeliveryBundle(coOut).files).length, 6);
+    assert.equal(coRes.effectiveEncoder.codec, 'libx264');
   });
 
   test('--serve 常驻模式：端到端完成母版交付与非母版 preview 预设编码', NEED_FFMPEG, async () => {
