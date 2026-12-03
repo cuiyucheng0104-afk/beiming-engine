@@ -1,0 +1,308 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "comp-job/comp-job.schema.json",
+  "title": "合成编码作业清单 comp-job/0.1",
+  "description": "只管结构。编码族白名单、母版硬件编码限制、镜头帧数一致、CAS 摘要一致与帧源定位由 CJ1 到 CJ5 管。",
+  "type": "object",
+  "required": [
+    "format",
+    "deliveryTier",
+    "encoder",
+    "locality",
+    "inputs",
+    "output"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "artifactRef": {
+      "type": "object",
+      "required": [
+        "uri",
+        "bytes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "uri": {
+          "type": "string",
+          "pattern": "^(cas://sha256/[0-9a-f]{64}|file://.+)$"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mime": {
+          "type": "string",
+          "minLength": 1
+        },
+        "localityGroup": {
+          "type": "string",
+          "minLength": 1
+        },
+        "localPath": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "overlaySeq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "png"
+        },
+        "start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "opacity": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "pattern": {
+          "type": "string",
+          "minLength": 1
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/artifactRef"
+          }
+        }
+      }
+    },
+    "frameSeq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "exr",
+            "png"
+          ]
+        },
+        "transfer": {
+          "enum": [
+            "linear",
+            "srgb"
+          ]
+        },
+        "start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pattern": {
+          "type": "string",
+          "minLength": 1
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/artifactRef"
+          }
+        },
+        "overlay": {
+          "$ref": "#/$defs/overlaySeq"
+        }
+      }
+    }
+  },
+  "properties": {
+    "format": {
+      "const": "comp-job/0.1"
+    },
+    "jobId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "deliveryTier": {
+      "enum": [
+        "master",
+        "preview",
+        "proxy",
+        "social"
+      ]
+    },
+    "encoder": {
+      "type": "object",
+      "required": [
+        "family"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "family": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]*$"
+        },
+        "hwEncoder": {
+          "type": "string",
+          "minLength": 1
+        },
+        "preset": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "locality": {
+      "type": "object",
+      "required": [
+        "group"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "group": {
+          "type": "string",
+          "minLength": 1
+        },
+        "hardAffinity": {
+          "type": "boolean"
+        },
+        "maxWanBytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "inputs": {
+      "type": "object",
+      "required": [
+        "film",
+        "lock",
+        "frames"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "film": {
+          "$ref": "../film/film.schema.json"
+        },
+        "events": {
+          "$ref": "../events/events.schema.json"
+        },
+        "lock": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/artifactRef"
+            },
+            {
+              "$ref": "../lock/lock.schema.json"
+            }
+          ]
+        },
+        "frames": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/frameSeq"
+          }
+        },
+        "view": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "lut": {
+              "$ref": "#/$defs/artifactRef"
+            },
+            "shaper": {
+              "type": "object",
+              "required": [
+                "minEv",
+                "maxEv",
+                "mid"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "minEv": {
+                  "type": "number"
+                },
+                "maxEv": {
+                  "type": "number"
+                },
+                "mid": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                }
+              }
+            },
+            "chainDir": {
+              "type": "string",
+              "minLength": 1
+            },
+            "chainArtifacts": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/artifactRef"
+              }
+            }
+          }
+        },
+        "tracks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "artifact"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "artifact": {
+                "$ref": "#/$defs/artifactRef"
+              },
+              "at": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "gainDb": {
+                "type": "number"
+              }
+            }
+          }
+        },
+        "bed": {
+          "enum": [
+            "silence",
+            "room"
+          ]
+        },
+        "audioScript": {
+          "type": "object"
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "required": [
+        "outDir"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "outDir": {
+          "type": "string",
+          "minLength": 1
+        },
+        "casRoot": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "timeoutMs": {
+      "type": "integer",
+      "minimum": 1000
+    },
+    "ext": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9-]*\\.[A-Za-z0-9_.-]+$"
+      }
+    }
+  }
+}

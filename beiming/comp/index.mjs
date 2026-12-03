@@ -10,3 +10,5 @@ export { composeMixedFilm, measureOverlayAnchorCenter, renderAnchoredOverlayFram
 export { composeLayerLookFilm } from './layer-look.mjs';
 export { bakeAgxLut, SHAPER } from './lut/bake-agx.mjs';
 export { ensureViewChain } from './lut/view-chain.mjs';
+export * from './profiles.mjs';
+export { WORKER_PATH, executeCompJob, resolveArtifactRef, runCompWorkerJob, runCompWorkerJobSync } from './worker.mjs';
